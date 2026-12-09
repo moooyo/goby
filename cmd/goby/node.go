@@ -526,17 +526,20 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	jobsRunner := jobs.NewRunner(jobQueue, eventBus, jobsCfg)
 
 	diagnostics := playback.NewDecisionLog(256)
+	serverVideoCodecs := probeLocalVideoEncoders(cfg.FFmpegBin)
 
 	apiV1Handler := apiv1.NewHandler(apiv1.Config{
-		NodeID:      cfg.NodeID,
-		Identity:    identitySvc,
-		Catalog:     catalogSvc,
-		Playstate:   playstateSvc,
-		MediaPlane:  mediaPlaneSvc,
-		Workers:     workers,
-		WorkerAuth:  workerAuth,
-		Diagnostics: diagnostics,
-		Now:         nowFn,
+		NodeID:            cfg.NodeID,
+		Identity:          identitySvc,
+		Catalog:           catalogSvc,
+		Playstate:         playstateSvc,
+		MediaPlane:        mediaPlaneSvc,
+		Workers:           workers,
+		WorkerAuth:        workerAuth,
+		Diagnostics:       diagnostics,
+		ServerVideoCodecs: serverVideoCodecs,
+		GridDurationMS:    cfg.TranscodeGridMS,
+		Now:               nowFn,
 	})
 
 	adminAPIHandler := adminapi.NewHandler(adminapi.Config{

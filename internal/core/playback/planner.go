@@ -127,6 +127,10 @@ type PlanRequest struct {
 	PreferredSubIdx   *int
 	UserMaxBitrateBPS int64
 	AllowTranscode    bool
+	// ServerVideoCodecs optionally restricts Tier 3 target video codecs to encoders
+	// available on the transcode host (e.g. ["av1"] on free-codec Linux builds).
+	// When empty, all standard target codecs ("hevc", "h264", "av1") are allowed.
+	ServerVideoCodecs []string
 }
 
 // RenditionRung is one discrete canonical tier on the standard ladder so
@@ -373,7 +377,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	if video != nil && video.Width > 0 && video.Height > 0 {
 		srcW, srcH = video.Width, video.Height
 	}
-	targetVideo := pickTargetVideoCodec(client)
+	targetVideo := pickTargetVideoCodec(client, req.ServerVideoCodecs)
 	targetAudio := pickTargetAudioCodec(client)
 	targetMaxW, targetMaxH := effectiveMaxVideoDims(client, targetVideo)
 	rung := SnapToLadder(srcW, srcH, targetMaxW, targetMaxH, effectiveBitrate)
@@ -756,7 +760,12 @@ func isCMAFAudioCodec(a *AudioStream) bool {
 	}
 }
 
-func pickTargetVideoCodec(c ClientCapability) string {
+func pickTargetVideoCodec(c ClientCapability, serverCodecs []string) string {
+	for _, want := range []string{"hevc", "h264", "av1"} {
+		if clientSupportsVideoCodec(c, want) && (len(serverCodecs) == 0 || hasCodec(serverCodecs, want)) {
+			return want
+		}
+	}
 	for _, want := range []string{"hevc", "h264", "av1"} {
 		if clientSupportsVideoCodec(c, want) {
 			return want

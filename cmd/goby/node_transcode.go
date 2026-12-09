@@ -535,3 +535,45 @@ func mapMetadataAdminError(err error) error {
 	}
 	return err
 }
+
+// probeLocalVideoEncoders inspects the local ffmpeg binary once at node startup to
+// discover which canonical Tier 3 software video encoders ("h264", "hevc", "av1")
+// are compiled in. Returns nil when ffmpeg is unavailable or probing fails so callers
+// fall back to default codec preference.
+func probeLocalVideoEncoders(ffmpegBin string) []string {
+	bin := strings.TrimSpace(ffmpegBin)
+	if bin == "" {
+		return nil
+	}
+	if _, err := exec.LookPath(bin); err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "-hide_banner", "-encoders").Output()
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	text := string(out)
+	var codecs []string
+	if hasFFmpegEncoderToken(text, "libx264") {
+		codecs = append(codecs, "h264")
+	}
+	if hasFFmpegEncoderToken(text, "libx265") {
+		codecs = append(codecs, "hevc")
+	}
+	if hasFFmpegEncoderToken(text, "libaom-av1") {
+		codecs = append(codecs, "av1")
+	}
+	return codecs
+}
+
+func hasFFmpegEncoderToken(output, encoderName string) bool {
+	for line := range strings.SplitSeq(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == encoderName {
+			return true
+		}
+	}
+	return false
+}

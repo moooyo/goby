@@ -477,3 +477,45 @@ func TestProfileHashCollisionFreeAcrossAudioSubsBitDepthAndToneMap(t *testing.T)
 		t.Fatalf("HDR keep and HDR->SDR tone-map collided: hdr=%q sdr=%q", pHDRKeep.ProfileHash, pNoSub.ProfileHash)
 	}
 }
+
+func TestServerVideoCodecsIntersection(t *testing.T) {
+	asset := AssetDescriptor{
+		AssetID:      42,
+		Container:    "mp4",
+		DurationMS:   16_000,
+		BitrateBPS:   4_000_000,
+		Video:        &VideoStream{Index: 0, Codec: "av1", Width: 1280, Height: 720, BitDepth: 8},
+		AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+	}
+	client := ClientCapability{
+		Containers:    []string{"mp4", "cmaf"},
+		VideoCodecs:   []string{"h264", "av1"},
+		AudioCodecs:   []string{"aac", "opus"},
+		MaxWidth:      854,
+		MaxHeight:     480,
+		MaxBitrateBPS: 1_500_000,
+	}
+
+	// Without ServerVideoCodecs restriction, planner prefers h264 over av1.
+	pDefault, err := Plan(PlanRequest{Asset: asset, Client: client, AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("default Plan failed: %v", err)
+	}
+	if pDefault.TargetVideoCodec != "h264" {
+		t.Fatalf("default TargetVideoCodec = %q, want h264", pDefault.TargetVideoCodec)
+	}
+
+	// On a host with only AV1 encoder compiled in, planner intersects and selects av1.
+	pAV1Only, err := Plan(PlanRequest{
+		Asset:             asset,
+		Client:            client,
+		AllowTranscode:    true,
+		ServerVideoCodecs: []string{"av1"},
+	})
+	if err != nil {
+		t.Fatalf("AV1-only Plan failed: %v", err)
+	}
+	if pAV1Only.Tier != TierWindowTranscode || pAV1Only.TargetVideoCodec != "av1" {
+		t.Fatalf("AV1-only plan = %+v, want TierWindowTranscode + av1", pAV1Only)
+	}
+}

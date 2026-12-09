@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
   api,
   type ItemDetail,
   type MarkerDTO,
   type PlaybackSessionResponse,
+  type RenditionInfo,
   type SubtitleTrackDTO,
 } from '../lib/api.ts';
 import { buildClientCapability } from '../lib/capabilities.ts';
@@ -15,8 +16,19 @@ import {
   msToSeconds,
   secondsToMs,
 } from '../lib/format.ts';
+import {
+  buildQualityOptions,
+  DEFAULT_RENDITION_LADDER,
+  extractSourceVideoMeta,
+  resolveSubtitleSwitchAction,
+  type HlsLevelSummary,
+  type QualityCap,
+} from '../lib/quality.ts';
 import { loadJassubRuntime, type JassubInstanceLike } from '../lib/subtitles/ass/jassubRuntime.ts';
-import { disableClientASS } from '../lib/subtitles/subtitleCapabilities.ts';
+import {
+  detectSubtitleCapabilities,
+  disableClientASS,
+} from '../lib/subtitles/subtitleCapabilities.ts';
 import { isAssCodec, isVttOrSrtCodec, srtToWebVtt } from '../lib/subtitles/vtt.ts';
 import { Icon } from '../components/Icons';
 
@@ -61,13 +73,39 @@ export function PlayerPage({
   const [vttBlobUrl, setVttBlobUrl] = useState<string>('');
   const [renegotiateNonce, setRenegotiateNonce] = useState(0);
 
+  const [renditionLadder, setRenditionLadder] = useState<readonly RenditionInfo[]>(DEFAULT_RENDITION_LADDER);
+  const [qualityCap, setQualityCap] = useState<QualityCap | null>(null);
+  const [selectedQualityId, setSelectedQualityId] = useState<string>('auto');
+  const [hlsLevels, setHlsLevels] = useState<HlsLevelSummary[]>([]);
+  const [activeHlsLevelIdx, setActiveHlsLevelIdx] = useState<number>(-1);
+  const [videoHeightPx, setVideoHeightPx] = useState<number>(0);
+
+  const hlsRef = useRef<Hls | null>(null);
+  const qualityCapRef = useRef<QualityCap | null>(null);
+  const subPreferenceTouchedRef = useRef(false);
   const latestPosMsRef = useRef(0);
   const latestDurMsRef = useRef(0);
   const resumeTargetMsRef = useRef<number | undefined>(restart ? 0 : undefined);
   const activeSessionRef = useRef<PlaybackSessionResponse | null>(null);
   const stoppedRef = useRef(false);
 
-  // Load item metadata for title + watched/favorite header buttons.
+  qualityCapRef.current = qualityCap;
+
+  // Fetch canonical rendition ladder once for quality switching.
+  useEffect(() => {
+    const controller = new AbortController();
+    api
+      .getPlaybackCapabilities(controller.signal)
+      .then((caps) => {
+        if (caps.rendition_ladder && caps.rendition_ladder.length > 0) {
+          setRenditionLadder(caps.rendition_ladder);
+        }
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, []);
+
+  // Load item metadata for title + watched/favorite header buttons + source dimensions.
   useEffect(() => {
     const controller = new AbortController();
     api
@@ -87,14 +125,20 @@ export function PlayerPage({
     const capability = buildClientCapability({
       supportsMseHls: Hls.isSupported(),
       supportsNativeHls: Boolean(videoRef.current?.canPlayType('application/vnd.apple.mpegurl')),
+      maxWidth: qualityCap?.width,
+      maxHeight: qualityCap?.height,
+      maxBitrateBps: qualityCap?.bitrateBps,
     });
+
+    const preferredSubIdx =
+      selectedSubIdx >= 0 ? selectedSubIdx : subPreferenceTouchedRef.current ? -1 : undefined;
 
     api
       .startPlaybackSession(
         {
           item_id: itemId,
           preferred_audio_idx: selectedAudioIdx,
-          preferred_sub_idx: selectedSubIdx >= 0 ? selectedSubIdx : undefined,
+          preferred_sub_idx: preferredSubIdx,
           start_position_ms: resumeTargetMsRef.current,
           client: capability,
         },
@@ -110,7 +154,7 @@ export function PlayerPage({
         if (selectedAudioIdx === undefined && resp.selected_audio_idx >= 0) {
           setSelectedAudioIdx(resp.selected_audio_idx);
         }
-        if (resp.selected_sub_idx >= 0 && selectedSubIdx < 0) {
+        if (!subPreferenceTouchedRef.current && resp.selected_sub_idx >= 0 && selectedSubIdx < 0) {
           setSelectedSubIdx(resp.selected_sub_idx);
         }
       })
@@ -126,9 +170,9 @@ export function PlayerPage({
       });
 
     return () => controller.abort();
-    // Only re-negotiate when itemId, audio track, or explicit renegotiation changes.
+    // Only re-negotiate when itemId, audio track, quality cap, or explicit renegotiation changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [itemId, selectedAudioIdx, renegotiateNonce]);
+  }, [itemId, selectedAudioIdx, qualityCap, renegotiateNonce]);
 
   const sendStopOnce = useCallback(() => {
     if (stoppedRef.current) return;
@@ -163,6 +207,10 @@ export function PlayerPage({
     let mediaRecoveryCount = 0;
     const startSec = msToSeconds(session.position_ms);
 
+    setHlsLevels([]);
+    setActiveHlsLevelIdx(-1);
+    setVideoHeightPx(0);
+
     let resolvedUrl: string;
     try {
       resolvedUrl = api.resolveMediaUrl(session.stream_url);
@@ -182,6 +230,9 @@ export function PlayerPage({
         setDurationMs(dur);
         latestDurMsRef.current = dur;
       }
+      if (video.videoHeight > 0) {
+        setVideoHeightPx(video.videoHeight);
+      }
     };
 
     if (useHls && Hls.isSupported()) {
@@ -190,6 +241,7 @@ export function PlayerPage({
         backBufferLength: 45,
         startPosition: startSec > 0 ? startSec : -1,
       });
+      hlsRef.current = hls;
       // hls.js v1.7 parses av1C into bare 4CC "av01" on muxed fMP4 tracks, which
       // Chromium MSE rejects unless qualified with the manifest's RFC 6381 codec.
       const hlsInstance = hls;
@@ -214,7 +266,30 @@ export function PlayerPage({
       hls.loadSource(resolvedUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        const parsedLevels: HlsLevelSummary[] = hlsInstance.levels.map((lvl, index) => ({
+          index,
+          width: lvl.width || 0,
+          height: lvl.height || 0,
+          bitrate: lvl.bitrate || 0,
+        }));
+        setHlsLevels(parsedLevels);
+        if (qualityCapRef.current && parsedLevels.length > 0) {
+          // Top variant in a capped Tier 3 master.m3u8 matches the requested cap.
+          hlsInstance.currentLevel = 0;
+          setActiveHlsLevelIdx(0);
+        } else if (hlsInstance.currentLevel >= 0) {
+          setActiveHlsLevelIdx(hlsInstance.currentLevel);
+        } else if (parsedLevels.length > 0) {
+          setActiveHlsLevelIdx(0);
+        }
         void video.play().catch(() => undefined);
+      });
+      hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+        setActiveHlsLevelIdx(data.level);
+        const lvl = hlsInstance.levels[data.level];
+        if (lvl?.height && lvl.height > 0) {
+          setVideoHeightPx(lvl.height);
+        }
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal) return;
@@ -240,6 +315,11 @@ export function PlayerPage({
       if (hls) {
         hls.destroy();
       }
+      if (hlsRef.current === hls) {
+        hlsRef.current = null;
+      }
+      setHlsLevels([]);
+      setActiveHlsLevelIdx(-1);
       video.pause();
       video.removeAttribute('src');
       video.load();
@@ -345,6 +425,35 @@ export function PlayerPage({
     };
   }, [session, selectedSubIdx, onNotify]);
 
+  // Synchronize HTMLMediaElement.textTracks mode so dynamically mounted/removed WebVTT
+  // <track> elements immediately display cues or turn completely off in Chromium/WebKit.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const syncTracks = () => {
+      const tracks = video.textTracks;
+      if (!tracks) return;
+      if (!vttBlobUrl) {
+        for (let i = 0; i < tracks.length; i += 1) {
+          tracks[i]!.mode = 'disabled';
+        }
+        return;
+      }
+      // Show the most recently attached subtitle track and disable stale ones.
+      for (let i = 0; i < tracks.length; i += 1) {
+        tracks[i]!.mode = i === tracks.length - 1 ? 'showing' : 'disabled';
+      }
+    };
+
+    syncTracks();
+    const list = video.textTracks;
+    list?.addEventListener?.('addtrack', syncTracks);
+    return () => {
+      list?.removeEventListener?.('addtrack', syncTracks);
+    };
+  }, [vttBlobUrl, selectedSubIdx, session]);
+
   // Write-through progress heartbeat via POST /api/v1/playback/progress.
   useEffect(() => {
     if (!session) return;
@@ -416,6 +525,132 @@ export function PlayerPage({
     }
   }, []);
 
+  const sourceVideoMeta = useMemo(
+    () => extractSourceVideoMeta(item, session?.asset_id),
+    [item, session?.asset_id],
+  );
+
+  const qualityOptions = useMemo(
+    () =>
+      buildQualityOptions({
+        ladder: renditionLadder,
+        source: sourceVideoMeta,
+        session,
+        hlsLevels,
+        activeHlsLevelIdx,
+        hasManualCap: qualityCap !== null,
+      }),
+    [renditionLadder, sourceVideoMeta, session, hlsLevels, activeHlsLevelIdx, qualityCap],
+  );
+
+  const activeQualityOptionId = useMemo(() => {
+    if (qualityOptions.some((o) => o.id === selectedQualityId)) {
+      return selectedQualityId;
+    }
+    return 'auto';
+  }, [qualityOptions, selectedQualityId]);
+
+  const activeSubtitleTrack: SubtitleTrackDTO | undefined = useMemo(
+    () =>
+      selectedSubIdx >= 0
+        ? session?.subtitle_tracks.find((t) => t.index === selectedSubIdx)
+        : undefined,
+    [session, selectedSubIdx],
+  );
+
+  const activeHeightBadge = useMemo(() => {
+    if (activeHlsLevelIdx >= 0) {
+      const lvl = hlsLevels.find((l) => l.index === activeHlsLevelIdx);
+      if (lvl?.height && lvl.height > 0) return `${lvl.height}p`;
+    }
+    if (videoHeightPx > 0) return `${videoHeightPx}p`;
+    if (qualityCap?.height && qualityCap.height > 0) return `${qualityCap.height}p`;
+    if (sourceVideoMeta?.height && sourceVideoMeta.height > 0) return `${sourceVideoMeta.height}p`;
+    return '';
+  }, [activeHlsLevelIdx, hlsLevels, videoHeightPx, qualityCap, sourceVideoMeta]);
+
+  const handleSubtitleChange = useCallback(
+    (nextIdx: number) => {
+      subPreferenceTouchedRef.current = true;
+      setSelectedSubIdx(nextIdx);
+      const clientAssEnabled = detectSubtitleCapabilities().ass;
+      const decision = resolveSubtitleSwitchAction({
+        nextIdx,
+        session,
+        clientAssEnabled,
+      });
+      if (decision.mode === 'renegotiate') {
+        resumeTargetMsRef.current = latestPosMsRef.current;
+        setRenegotiateNonce((n) => n + 1);
+        if (decision.reason === 'server_burn_in' || decision.reason === 'missing_external_url') {
+          onNotify('Enabling server-rendered subtitles…');
+        } else {
+          onNotify('Updating subtitle stream…');
+        }
+      }
+    },
+    [session, onNotify],
+  );
+
+  const cycleSubtitles = useCallback(() => {
+    const tracks = session?.subtitle_tracks;
+    if (!tracks || tracks.length === 0) return;
+    if (selectedSubIdx < 0) {
+      handleSubtitleChange(tracks[0]!.index);
+      return;
+    }
+    const curPos = tracks.findIndex((t) => t.index === selectedSubIdx);
+    if (curPos < 0 || curPos === tracks.length - 1) {
+      handleSubtitleChange(-1);
+      onNotify('Subtitles Off');
+      return;
+    }
+    const next = tracks[curPos + 1]!;
+    handleSubtitleChange(next.index);
+    onNotify(`Subtitles: ${formatSubtitleLabel(next)}`);
+  }, [session, selectedSubIdx, handleSubtitleChange, onNotify]);
+
+  const handleQualityChange = useCallback(
+    (nextId: string) => {
+      const opt = qualityOptions.find((o) => o.id === nextId);
+      if (!opt) return;
+
+      if (nextId === 'auto') {
+        setSelectedQualityId('auto');
+        if (qualityCap !== null) {
+          resumeTargetMsRef.current = latestPosMsRef.current;
+          setQualityCap(null);
+          onNotify('Quality: Auto');
+          return;
+        }
+        if (hlsRef.current) {
+          hlsRef.current.currentLevel = -1;
+        }
+        onNotify('Quality: Auto');
+        return;
+      }
+
+      if (opt.hlsLevelIndex !== undefined && hlsRef.current) {
+        hlsRef.current.currentLevel = opt.hlsLevelIndex;
+        setActiveHlsLevelIdx(opt.hlsLevelIndex);
+        setSelectedQualityId(opt.id);
+        onNotify(`Quality: ${opt.label}`);
+        return;
+      }
+
+      resumeTargetMsRef.current = latestPosMsRef.current;
+      setSelectedQualityId(opt.id);
+      setQualityCap({
+        id: opt.id,
+        width: opt.width ?? 0,
+        height: opt.height ?? 0,
+        bitrateBps: opt.bitrateBps ?? 0,
+      });
+      onNotify(`Switching quality to ${opt.label}…`);
+    },
+    [qualityOptions, qualityCap, onNotify],
+  );
+
   // Keyboard shortcuts while player is mounted.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -442,6 +677,11 @@ export function PlayerPage({
             setMuted(videoRef.current.muted);
           }
           break;
+        case 'c':
+        case 'C':
+          event.preventDefault();
+          cycleSubtitles();
+          break;
         case 'f':
         case 'F':
           toggleFullscreen();
@@ -453,7 +693,7 @@ export function PlayerPage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [togglePlayPause, seekByMs, toggleFullscreen, handleExit]);
+  }, [togglePlayPause, seekByMs, cycleSubtitles, toggleFullscreen, handleExit]);
 
   async function handleToggleWatched() {
     if (!item) return;
@@ -488,16 +728,6 @@ export function PlayerPage({
     setSelectedAudioIdx(nextIdx);
   }
 
-  function handleSubtitleChange(nextIdx: number) {
-    setSelectedSubIdx(nextIdx);
-    const track = session?.subtitle_tracks.find((t) => t.index === nextIdx);
-    // Renegotiate if switching to a track without an external blob URL or leaving burn-in mode.
-    if ((nextIdx >= 0 && track && !track.url) || session?.subtitle_delivery === 'burn_in') {
-      resumeTargetMsRef.current = latestPosMsRef.current;
-      setRenegotiateNonce((n) => n + 1);
-    }
-  }
-
   const activeMarker: MarkerDTO | undefined = session?.markers.find(
     (m) =>
       (m.kind === 'intro' || m.kind === 'recap' || m.kind === 'credits') &&
@@ -519,6 +749,14 @@ export function PlayerPage({
             <strong>{item?.title ?? `Item #${itemId}`}</strong>
             {session && (
               <span className="tier-pill">{formatTierLabel(session.tier)}</span>
+            )}
+            {session && activeHeightBadge && (
+              <span className="tier-pill tier-pill--muted" data-testid="active-quality-badge">
+                {activeHeightBadge}
+              </span>
+            )}
+            {session?.subtitle_delivery === 'burn_in' && (
+              <span className="tier-pill tier-pill--muted">Sub Burn-in</span>
             )}
           </div>
         </div>
@@ -582,6 +820,11 @@ export function PlayerPage({
               setDurationMs(dur);
             }
           }}
+          onResize={(e) => {
+            if (e.currentTarget.videoHeight > 0) {
+              setVideoHeightPx(e.currentTarget.videoHeight);
+            }
+          }}
           onSeeked={(e) => {
             const ms = secondsToMs(e.currentTarget.currentTime);
             latestPosMsRef.current = ms;
@@ -605,7 +848,20 @@ export function PlayerPage({
           }}
         >
           {vttBlobUrl && (
-            <track key={vttBlobUrl} kind="subtitles" src={vttBlobUrl} default label="Subtitles" />
+            <track
+              key={vttBlobUrl}
+              kind="subtitles"
+              src={vttBlobUrl}
+              srcLang={activeSubtitleTrack?.language || 'und'}
+              label={activeSubtitleTrack ? formatSubtitleLabel(activeSubtitleTrack) : 'Subtitles'}
+              default
+              onLoad={(e) => {
+                const tt = e.currentTarget.track;
+                if (tt) {
+                  tt.mode = 'showing';
+                }
+              }}
+            />
           )}
         </video>
 
@@ -730,6 +986,23 @@ export function PlayerPage({
           </div>
 
           <div className="player-bar__group">
+            {session && qualityOptions.length > 1 && (
+              <label className="track-picker">
+                <Icon name="quality" size={16} />
+                <select
+                  aria-label="Video quality"
+                  value={activeQualityOptionId}
+                  onChange={(e) => handleQualityChange(e.target.value)}
+                >
+                  {qualityOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
             {session && session.audio_tracks.length > 0 && (
               <label className="track-picker">
                 <Icon name="audio" size={16} />

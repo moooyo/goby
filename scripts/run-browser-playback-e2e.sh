@@ -136,14 +136,27 @@ if [[ -z "${GOBY_E2E_TRANSCODE_ACODEC:-}" ]]; then
   fi
 fi
 
-echo "==> Synthesizing 16s 640x360 24fps fixture (${FIXTURE_CODEC_LABEL} + AAC, Tier 3 target=${GOBY_E2E_TRANSCODE_VCODEC}/${GOBY_E2E_TRANSCODE_ACODEC})"
+echo "==> Synthesizing 16s 1280x720 24fps fixture (${FIXTURE_CODEC_LABEL} + AAC, Tier 3 target=${GOBY_E2E_TRANSCODE_VCODEC}/${GOBY_E2E_TRANSCODE_ACODEC}) + EN/ZH sidecar subtitles"
 ffmpeg -hide_banner -loglevel error -y \
-  -f lavfi -i "testsrc2=size=640x360:rate=24:duration=16" \
+  -f lavfi -i "testsrc2=size=1280x720:rate=24:duration=16" \
   -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=16" \
   "${FIXTURE_VCODEC_ARGS[@]}" \
   -c:a aac -b:a 128k -ac 2 \
   -movflags +faststart \
   "$FIXTURE_PATH"
+
+cat >"${MEDIA_DIR}/Cosmos Demo (2025)/Cosmos Demo (2025).en.srt" <<'EOF'
+1
+00:00:00,000 --> 00:00:16,000
+Hello from English SRT
+EOF
+
+cat >"${MEDIA_DIR}/Cosmos Demo (2025)/Cosmos Demo (2025).zh.vtt" <<'EOF'
+WEBVTT
+
+00:00:00.000 --> 00:00:16.000
+你好，中文字幕
+EOF
 
 echo "==> Starting goby server on 127.0.0.1:${GOBY_E2E_API_PORT}"
 GOBY_NODE_ID="goby-browser-e2e" \

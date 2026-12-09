@@ -266,12 +266,16 @@ func (h *Handler) handlePlaybackCapabilities(w http.ResponseWriter, _ *http.Requ
 			BitrateBPS: r.BitrateBPS,
 		}
 	}
+	gridMS := h.gridDurationMS
+	if gridMS <= 0 {
+		gridMS = cmaf.DefaultGridDurationMS
+	}
 	writeJSON(w, http.StatusOK, CapabilitiesResponse{
 		APIVersion:       "v1",
 		MediaBasePath:    "/media/v1",
 		TicketQueryParam: ticket.QueryParam,
 		TicketMaxTTLMS:   ticket.MaxTTL.Milliseconds(),
-		GridDurationMS:   cmaf.DefaultGridDurationMS,
+		GridDurationMS:   gridMS,
 		SupportedTiers: []playback.DeliveryTier{
 			playback.TierDirectPlay,
 			playback.TierCMAFRemux,
@@ -347,6 +351,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		PreferredSubIdx:   req.PreferredSubIdx,
 		UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
 		AllowTranscode:    principal.User.AllowTranscode,
+		ServerVideoCodecs: h.serverVideoCodecs,
 	})
 	planDur := time.Since(planStart)
 	if err != nil {

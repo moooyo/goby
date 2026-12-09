@@ -963,6 +963,12 @@ p {
   white-space: nowrap;
 }
 
+.tier-pill--muted {
+  background: var(--s2);
+  color: var(--ink2);
+  border: 1px solid var(--line);
+}
+
 .player-viewport {
   position: relative;
   flex: 1;
@@ -1084,13 +1090,41 @@ p {
   background: var(--s2);
   border: 1px solid var(--line2);
   font-size: 13px;
+  color: var(--ink);
 }
 
 .track-picker select {
   border: 0;
   background: transparent;
+  color: var(--ink);
   outline: none;
-  max-width: 200px;
+  max-width: 210px;
+  cursor: pointer;
+}
+
+.track-picker select option {
+  background: #17171a;
+  color: var(--ink);
+}
+
+@media (max-width: 640px) {
+  .player-topbar {
+    padding: 10px 12px;
+  }
+
+  .player-controls {
+    padding: 10px 12px 14px;
+  }
+
+  .track-picker {
+    height: 36px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+
+  .track-picker select {
+    max-width: 145px;
+  }
 }
 
 /* Toast */

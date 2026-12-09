@@ -855,4 +855,187 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
     await page.unroute('**/api/v1/playback/sessions');
     expect(forbiddenRequests).toEqual([]);
   });
+
+  test('live quality switching (Auto <-> 480p Tier 3) and live sidecar subtitle switching (EN SRT -> ZH VTT -> Off)', async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    const forbiddenRequests = attachForbiddenRequestGuard(page);
+
+    // 1. Sign in, open item, and wait until background subtitle extraction populates both sidecar blob URLs.
+    const login = await signInAndOpenItem(page);
+    await expect
+      .poll(
+        async () => {
+          const homeRes = await page.request.get(`${PLAYER_URL}/api/v1/home`, {
+            headers: { Authorization: `Bearer ${login.access_token}` },
+          });
+          if (homeRes.status() !== 200) return 0;
+          const home = (await homeRes.json()) as HomeResponse;
+          const item = [...home.latest, ...home.resume].find((it) => it.title === EXPECTED_ITEM);
+          if (!item) return 0;
+          const detailRes = await page.request.get(`${PLAYER_URL}/api/v1/items/${item.id}`, {
+            headers: { Authorization: `Bearer ${login.access_token}` },
+          });
+          if (detailRes.status() !== 200) return 0;
+          const detail = (await detailRes.json()) as {
+            versions?: Array<{ assets?: Array<{ streams?: Array<{ kind?: string; blob_key?: string }> }> }>;
+          };
+          const subStreams =
+            detail.versions?.[0]?.assets?.[0]?.streams?.filter(
+              (s) => s.kind === 'subtitle' && Boolean(s.blob_key),
+            ) ?? [];
+          return subStreams.length;
+        },
+        {
+          timeout: 20_000,
+          intervals: [500, 1000],
+          message: 'Expected both sidecar subtitles (EN SRT + ZH VTT) to finish BlobStore extraction',
+        },
+      )
+      .toBeGreaterThanOrEqual(2);
+
+    // 2. Start playback and verify real Chromium playback advances cleanly.
+    const initialSession = await startPlaybackFromDetail(page);
+    await ensureMutedPlayingAndReady(page, 10);
+    await verifyPlaybackAdvances(page, 0.8, 1200);
+
+    // 3. Subtitle live switching: EN SRT -> ZH VTT -> Subtitles Off (zero session renegotiation).
+    const subtitleSelect = page.getByLabel('Subtitle track');
+    await expect(subtitleSelect).toBeVisible();
+
+    const subOptions = await subtitleSelect.locator('option').evaluateAll((els) =>
+      els.map((el) => ({
+        value: (el as HTMLOptionElement).value,
+        text: (el.textContent ?? '').trim(),
+      })),
+    );
+    const enOption = subOptions.find((o) => o.value !== '-1' && /en|srt|subrip/i.test(o.text));
+    const zhOption = subOptions.find((o) => o.value !== '-1' && /zh|vtt|webvtt/i.test(o.text));
+    expect(enOption, `Expected EN SRT subtitle option in ${JSON.stringify(subOptions)}`).toBeDefined();
+    expect(zhOption, `Expected ZH VTT subtitle option in ${JSON.stringify(subOptions)}`).toBeDefined();
+
+    let sessionPostCount = 0;
+    const onSessionReq = (req: { method: () => string; url: () => string }) => {
+      if (req.method() === 'POST' && req.url().includes('/api/v1/playback/sessions')) {
+        sessionPostCount += 1;
+      }
+    };
+    page.on('request', onSessionReq);
+
+    const readActiveCueTexts = () =>
+      page.evaluate(() => {
+        const video = document.querySelector('video');
+        if (!video) return { showingCount: 0, cues: [] as string[] };
+        let showingCount = 0;
+        const cues: string[] = [];
+        for (let i = 0; i < video.textTracks.length; i += 1) {
+          const tt = video.textTracks[i]!;
+          if (tt.mode === 'showing') {
+            showingCount += 1;
+            const active = tt.activeCues;
+            if (active) {
+              for (let j = 0; j < active.length; j += 1) {
+                const cue = active[j] as VTTCue;
+                if (typeof cue.text === 'string') {
+                  cues.push(cue.text.trim());
+                }
+              }
+            }
+          }
+        }
+        return { showingCount, cues };
+      });
+
+    await subtitleSelect.selectOption(enOption!.value);
+    await expect
+      .poll(async () => (await readActiveCueTexts()).cues.join(' '), {
+        timeout: 10_000,
+        intervals: [200, 400],
+        message: 'Expected English SRT subtitle cue to become active in <video>.textTracks',
+      })
+      .toContain('Hello from English SRT');
+
+    await subtitleSelect.selectOption(zhOption!.value);
+    await expect
+      .poll(async () => (await readActiveCueTexts()).cues.join(' '), {
+        timeout: 10_000,
+        intervals: [200, 400],
+        message: 'Expected Chinese VTT subtitle cue to replace English cue',
+      })
+      .toContain('你好，中文字幕');
+
+    await subtitleSelect.selectOption('-1');
+    await expect
+      .poll(async () => {
+        const res = await readActiveCueTexts();
+        return res.showingCount === 0 && res.cues.length === 0;
+      }, {
+        timeout: 10_000,
+        intervals: [200, 400],
+        message: 'Expected Subtitles Off to disable all textTracks and clear active cues',
+      })
+      .toBe(true);
+
+    // Switching external client subtitles must not renegotiate the video stream.
+    expect(sessionPostCount).toBe(0);
+    page.off('request', onSessionReq);
+
+    // 4. Quality live switching: switch to 480p (1.5 Mbps), verify active playback & 480p badge, then switch back to Auto.
+    const failedMediaResponses: string[] = [];
+    page.on('response', async (res) => {
+      if (res.status() >= 400 && res.url().includes('/media/v1/')) {
+        const body = await res.text().catch(() => '');
+        failedMediaResponses.push(`${res.status()} ${res.url()} ${body.slice(0, 200)}`);
+      }
+    });
+
+    const qualitySelect = page.getByLabel('Video quality');
+    await expect(qualitySelect).toBeVisible();
+
+    const qualityOptions = await qualitySelect.locator('option').evaluateAll((els) =>
+      els.map((el) => ({
+        value: (el as HTMLOptionElement).value,
+        text: (el.textContent ?? '').trim(),
+      })),
+    );
+    const rung480 = qualityOptions.find((o) => o.value === 'rung:480p-1500k' || /480p/i.test(o.text));
+    expect(rung480, `Expected 480p option in ${JSON.stringify(qualityOptions)}`).toBeDefined();
+
+    // If initial session is not already multi-rung HLS, selecting 480p triggers a Tier 3 session renegotiation.
+    const renegotiate480Promise =
+      initialSession.tier !== 'window_transcode'
+        ? page.waitForResponse(
+            (res) => res.url().includes('/api/v1/playback/sessions') && res.request().method() === 'POST',
+            { timeout: 15_000 },
+          )
+        : Promise.resolve(null);
+
+    await qualitySelect.selectOption(rung480!.value);
+    const renegotiated480Res = await renegotiate480Promise;
+    let body480: PlaybackSessionResponse | null = null;
+    if (renegotiated480Res) {
+      expect(renegotiated480Res.status()).toBe(200);
+      body480 = (await renegotiated480Res.json()) as PlaybackSessionResponse;
+      expect(body480.tier).toBe('window_transcode');
+    }
+
+    try {
+      await ensureMutedPlayingAndReady(page, 10);
+    } catch (e) {
+      throw new Error(
+        `${e instanceof Error ? e.message : String(e)}\nsession480=${JSON.stringify(body480)} failedMedia=${JSON.stringify(failedMediaResponses)}`,
+      );
+    }
+    await expect(page.getByTestId('active-quality-badge')).toHaveText('480p', { timeout: 15_000 });
+    await verifyPlaybackAdvances(page, 0.7, 1200);
+
+    // Switch back to Auto and verify continuous playback with zero errors.
+    await qualitySelect.selectOption('auto');
+    await ensureMutedPlayingAndReady(page, 10);
+    await verifyPlaybackAdvances(page, 0.7, 1200);
+    await expect(page.locator('.player-overlay .alert--error')).toHaveCount(0);
+
+    expect(forbiddenRequests).toEqual([]);
+  });
 });
