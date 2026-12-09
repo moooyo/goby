@@ -1,6 +1,6 @@
 # Goby Clean-Room Architecture Specification (Final RFC)
 
-- **Status**: Finalized Design (Clean-Room Specification v1.1)
+- **Status**: Finalized & Frozen (Clean-Room Specification v1.2)
 - **Date**: 2026-12-09
 - **Supersedes**: Incremental refactor assumptions in `modernization-roadmap.md` for next-generation architecture work.
 - **Foundational Premise**: **Pure clean-room architecture with zero legacy code or legacy data compatibility.** No backward-compatibility shims, no legacy schema or environment-variable migrations, and no structural compromises inherited from the current `internal/library` (111k LOC) or `internal/server` (70.6k LOC) monoliths. Only proven low-level kernel algorithms (pure-Go CMAF/prober, validated GPU filter matrices, hardened OCI/seccomp practices) are carried forward cleanly.
@@ -149,7 +149,7 @@ flowchart TB
 All writes use standard concurrent PostgreSQL MVCC transactions. The legacy single-connection `scanOwnership` funnel and `notification_journal_state` single-row lock are permanently eliminated.
 
 #### A. Identity, Normalized RBAC & Revocations (4 Tables)
-- `users (id int64 PK, username unique, password_hash, role, disabled, is_hidden, max_parental_rating, blocked_tags text[], max_bitrate_bps, max_active_sessions, allow_transcode, allow_download, policy_version int, created_at, updated_at)`
+- `users (id int64 PK, username unique, password_hash, role, disabled, max_parental_rating, blocked_tags text[], max_bitrate_bps, max_active_sessions, allow_transcode, allow_download, ui_prefs jsonb, policy_version int, created_at, updated_at)` — protocol-specific login UX preferences (such as login-picker visibility) live in `ui_prefs` rather than polluting core RBAC columns.
 - `user_library_grants (user_id, library_id, PRIMARY KEY (user_id, library_id))`
 - `auth_sessions (id int64 PK, user_id FK, client_name, device_id, token_hash unique, protocol, expires_at, revoked_at, last_seen_at)`
 - `revocations (id bigserial PK, scope [user|session|policy], target_id int64, min_epoch int, expires_at)` — compact revocation table broadcast immediately over the event bus.
@@ -183,8 +183,9 @@ All writes use standard concurrent PostgreSQL MVCC transactions. The legacy sing
   - Covering index `(user_id, last_played_at DESC) INCLUDE (item_id, position_ms) WHERE position_ms > 0 AND NOT watched` for instant Resume hydration.
 - `jobs (id bigserial PK, kind text, resource_key text, priority smallint, state [queued|running|done|failed], payload jsonb, attempts int, max_attempts int, run_after timestamptz, lease_owner text, lease_until timestamptz, created_at, updated_at)`
   - Partial unique index `(kind, resource_key) WHERE state IN ('queued', 'running')` for natural deduplication; claimed concurrently across homogeneous `goby` nodes via `FOR UPDATE SKIP LOCKED`.
+  - **PostgreSQL Workload Isolation**: Foreground API/playback traffic and background `jobs` use strictly isolated connection pools; `jobs` runners wake via `LISTEN/NOTIFY` events (no high-frequency empty polling); `compute_workers` heartbeats run at 10–15s intervals; `platform/bus` remains abstract so very large clusters can swap in NATS without changing Core.
 - `compute_workers (worker_id text PK, advertise_url text, capabilities jsonb, encode_slots int, free_slots int, ewma_load real, draining bool, last_heartbeat_at timestamptz)` with `FILLFACTOR=50` for HOT updates.
-- **Ephemeral live playback sessions** (`GET /emby/Sessions`, `/embywebsocket` remote control) are **not stored in PostgreSQL**; each `goby` node tracks its local live sessions in memory and broadcasts compact summaries over the event bus.
+- **Ephemeral Active Playback Observation vs. Protocol Remote Control**: Core (`core/playstate`) maintains only a minimal read-only active-playback observation table in memory + event bus (who is playing what, tier, position — used for concurrency enforcement and Admin observability). Bidirectional Emby remote-control signaling and device capability announcements live strictly inside `internal/compat/emby` over the event bus and never enter Core.
 
 ### 3.2 Content-Addressed BlobStore (`platform/blob`) & Safe GC
 
@@ -258,13 +259,13 @@ flowchart LR
 
 Because Emby consumption traffic is first-class, the per-library sharded copy-on-write CQRS index (`core/catalog`) serves **~95% of deterministic Emby + Native read traffic**:
 
-1. Home aggregation (`Views`, `Resume`, `NextUp`, `Latest`)
+1. Home aggregation (`Views`, `Resume`, `NextUp`, `Latest`) — both `Resume` and `NextUp` entries expose `last_played_at`, enabling future `compat/plex` to merge them in O(k) memory into a unified `Continue Watching` hub.
 2. Single-library standard-sort grids (`SortName`, `DateCreated`, `PremiereDate`, `CommunityRating`)
 3. Series -> Season -> Episode tree drill-down + **O(1) Euler-Tour `UnplayedItemCount` & `PlayedPercentage`**
 4. Prefix & EN/CJK N-gram search
 
 - **No 4,096-User Limit**: Active user bitsets and pointers live in an unbounded-registration, bounded-RAM LRU cache with lazy singleflight hydration.
-- **Sharded Incremental Updates**: Single-library scans swap only that library's shard atomically; no full-catalog rebuilds.
+- **Sharded Incremental Updates & Explicit Memory Budget**: Single-library scans swap only that library's shard atomically (no full-catalog rebuilds). Each `goby` node enforces an explicit CQRS RAM budget; cold/oversized libraries or low-RAM nodes gracefully fall back per-library to normalized PostgreSQL 17 queries so horizontal scaling is never hard-capped by per-node RAM.
 - **Long-Tail Queries**: Arbitrary multi-facet combinations (year range + codec + resolution + person + genre + watched state) and admin reports execute directly against normalized PostgreSQL 17 indexes.
 
 ### 5.3 Zero-Redundancy Projection (`ItemSummary` vs. `ItemDetail`)
@@ -290,11 +291,12 @@ All playback delivery runs through a single unified media engine with **four cle
 | **Tier 2: Demuxed Hybrid** *(Emby's #1 half-transcode case)* | **Video supported (H.264/HEVC/AV1), only audio incompatible (TrueHD/DTS-HD/EAC3)** | Video track served by **Tier 1 Pure-Go `kernel/cmaf` (zero FFmpeg)**; only the incompatible audio track runs lightweight Audio-Only FFmpeg -> AAC/Opus CMAF segments | **<5% CPU of full transcode**; instant video frame on seek |
 | **Tier 3: Windowed Deterministic Transcode** | Video transcode, resize, HDR/DV tone-mapping, or subtitle burn-in required | Single `kernel/ffmpeg` builder running locally (GPU/CPU) or on remote `goby-worker` via Demux-at-Edge | Sub-second TTFS; zero sequential pre-roll waste; 100% cross-user segment reuse |
 
-*Legacy Progressive Fallback*: Older Emby clients explicitly requesting progressive streams or `StartTimeTicks` reuse the exact same `kernel/ffmpeg` builder as a thin mode rather than a separate engine.
+*Protocol-Agnostic Progressive Fallback*: Clients explicitly requesting a single-stream progressive transcode from an offset reuse the exact same `kernel/ffmpeg` builder via a neutral `start_ms` parameter (Emby's `StartTimeTicks -> start_ms` translation remains strictly inside `internal/compat/emby`).
 
 ### 6.1 Windowed Continuous-Stream Execution on a 4s Deterministic Grid (Tier 3)
 
 - **0ms Deterministic VOD Manifest**: `main.m3u8` is generated deterministically in 0ms from `duration_ms` on a fixed 4.0s segment grid before spawning FFmpeg.
+- **Standard Rendition Ladder Quantization**: `core/playback` snaps arbitrary client-reported bitrates and resolutions downward onto a compact canonical rendition ladder (e.g., `1080p@8M`, `1080p@4M`, `720p@3M`, `480p@1.5M`). This guarantees `transcode_profile_hash` converges to a small set of standard buckets so cross-user segment sharing achieves high hit rates instead of fragmenting per client.
 - **Zero Sequential Pre-Roll Waste**: During normal sequential playback, a single FFmpeg process encodes continuously forward along `-force_key_frames` 4.0s boundaries. When lookahead reaches the buffer watermark (24–32s ahead of the playback cursor), **stdout pipe backpressure pauses FFmpeg at ~0% CPU** instead of killing and restarting it.
 - **Instant Seek Preemption**: When a user scrubs outside the active window, the session's obsolete FFmpeg process is canceled immediately and **a single short pre-roll** from the nearest preceding source keyframe aligns the new target grid boundary before streaming forward again.
 - **Stateless Cross-User Sharing**: Every emitted 4s segment is keyed by `(asset_id, media_rev, profile_hash, seg_index)` in `SegmentStore` with `singleflight` deduplication. Sequential playback and random seeks produce grid-compatible segments reusable across all users and all `goby` nodes.
@@ -307,7 +309,8 @@ All playback delivery runs through a single unified media engine with **four cle
 
 ### 6.3 Demux-at-Edge Remote Workers (`cmd/goby-worker`)
 
-- **No Whole-File Downloads & No Chatty FFmpeg HTTP Seeks**: Using the container keyframe index already cached in `goby`, the requesting node reads only the target window byte range (1 pre-roll GOP + window GOPs) and streams a lightweight demuxed chunk directly into `goby-worker`.
+- **No Whole-File Downloads & No Chatty FFmpeg HTTP Seeks (Mainstream 95%)**: For pure-Go indexable containers (MP4/MKV), the requesting `goby` node uses its cached container keyframe index to read only the target window byte range (1 pre-roll GOP + window GOPs) and streams a lightweight demuxed chunk directly into `goby-worker`.
+- **Exotic Container Fallback (~5%)**: For containers without a pure-Go keyframe index (e.g., AVI, WMV, MPEG-TS, or cue-less MKV), the scheduler transparently falls back to local-node direct-read transcode or issues a scoped read-only HTTP Range fallback ticket to `goby-worker` so obscure media never dead-ends.
 - **Pure Stateless Compute Function**: `goby-worker` executes `f(demuxed_window_stream, transcode_spec) -> cmaf_segments` via the shared `kernel/ffmpeg` builder and publishes segments to `SegmentStore` (or streams them back over the same connection). It holds **zero DB credentials, zero media mounts, and zero persistent state**.
 - **Real Hardware Capability Matrix**: Workers execute real startup encode/decode micro-probes and register an exact `(codec, profile, bit_depth, chroma, hdr_tonemap, deinterlace)` matrix in `compute_workers` (capturing hardware realities such as AMD `radeonsi` `deinterlace_vaapi` -> Vulkan YADIF and 10-bit 4:2:0 vs. 4:2:2).
 
