@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moooyo/goby/internal/embydto"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 )
@@ -121,27 +122,18 @@ func (s *Server) playbackProgressWithFastPath(standard http.HandlerFunc) http.Ha
 }
 
 func userDataDTO(data library.UserData, includeItemID bool) map[string]any {
-	result := map[string]any{"PlaybackPositionTicks": data.PlaybackPositionTicks, "PlayCount": data.PlayCount,
-		"IsFavorite": data.IsFavorite, "Played": data.Played}
-	if includeItemID {
-		result["ItemId"] = data.ItemID
-	}
-	if data.LastPlayedDate != nil {
-		result["LastPlayedDate"] = data.LastPlayedDate.UTC()
-	}
-	if data.UnplayedItemCount != nil {
-		result["UnplayedItemCount"] = *data.UnplayedItemCount
-	}
-	if data.Rating != nil {
-		result["Rating"] = *data.Rating
-	}
-	if data.Likes != nil {
-		result["Likes"] = *data.Likes
-	}
-	if data.HideFromResume {
-		result["HideFromResume"] = true
-	}
-	return result
+	return embydto.BuildUserDataDTO(embydto.UserData{
+		ItemID:                data.ItemID,
+		PlaybackPositionTicks: data.PlaybackPositionTicks,
+		PlayCount:             data.PlayCount,
+		IsFavorite:            data.IsFavorite,
+		Played:                data.Played,
+		LastPlayedDate:        data.LastPlayedDate,
+		UnplayedItemCount:     data.UnplayedItemCount,
+		Rating:                data.Rating,
+		Likes:                 data.Likes,
+		HideFromResume:        data.HideFromResume,
+	}, includeItemID)
 }
 
 func (s *Server) playbackReport(event string) http.HandlerFunc {

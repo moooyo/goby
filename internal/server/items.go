@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/moooyo/goby/internal/embydto"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
@@ -100,12 +101,11 @@ func (s *Server) embyViews(w http.ResponseWriter, r *http.Request) {
 		sort.SliceStable(libraries, func(left, right int) bool { return rank(libraries[left].ID) < rank(libraries[right].ID) })
 	} else {
 		sortBy, sortOrder := r.URL.Query().Get("SortBy"), r.URL.Query().Get("SortOrder")
-		if sortBy != "" && !strings.EqualFold(sortBy, "Name") && !strings.EqualFold(sortBy, "SortName") ||
-			sortOrder != "" && !strings.EqualFold(sortOrder, "Ascending") && !strings.EqualFold(sortOrder, "Descending") && !strings.EqualFold(sortOrder, "ASC") && !strings.EqualFold(sortOrder, "DESC") {
+		descending, validOrder := embydto.ParseSortOrderFlexible(sortOrder)
+		if sortBy != "" && !strings.EqualFold(sortBy, "Name") && !strings.EqualFold(sortBy, "SortName") || !validOrder {
 			apiError(w, r, http.StatusBadRequest, "invalid_input", "Views support name ordering only.")
 			return
 		}
-		descending := strings.EqualFold(sortOrder, "Descending") || strings.EqualFold(sortOrder, "DESC")
 		sort.SliceStable(libraries, func(left, right int) bool {
 			a, b := strings.ToLower(libraries[left].Name), strings.ToLower(libraries[right].Name)
 			if descending {
@@ -165,19 +165,13 @@ func readItemQuery(w http.ResponseWriter, r *http.Request, userID string) (libra
 		}
 		query.Recursive = value
 	}
-	for name, target := range map[string]*int{"StartIndex": &query.StartIndex, "Limit": &query.Limit} {
-		if raw := values.Get(name); raw != "" {
-			value, err := strconv.Atoi(raw)
-			if err != nil || value < 0 {
-				apiError(w, r, 400, "invalid_input", "Pagination must use non-negative integers.")
-				return query, false
-			}
-			*target = value
-		}
+	startIndex, limit, validPage := embydto.ParsePagination(values, 100, 1000)
+	if !validPage {
+		apiError(w, r, 400, "invalid_input", "Pagination must use non-negative integers.")
+		return query, false
 	}
-	if query.Limit > 1000 {
-		query.Limit = 1000
-	}
+	query.StartIndex = startIndex
+	query.Limit = limit
 	query.IncludeItemTypes = queryValues(values["IncludeItemTypes"])
 	query.Ids = queryValues(values["Ids"])
 	query.MediaTypes = queryValues(values["MediaTypes"])
@@ -202,47 +196,31 @@ func readItemQuery(w http.ResponseWriter, r *http.Request, userID string) (libra
 			*flag.target = &value
 		}
 	}
-	for _, raw := range values["Filters"] {
-		for _, part := range strings.Split(raw, ",") {
-			if strings.TrimSpace(part) == "" {
-				apiError(w, r, 400, "invalid_input", "Filters must contain nonempty selector names.")
-				return query, false
-			}
-		}
-	}
-	for _, filter := range queryValues(values["Filters"]) {
-		var target **bool
-		var value bool
-		switch strings.ToLower(filter) {
-		case "isplayed":
-			target, value = &query.IsPlayed, true
-		case "isunplayed":
-			target, value = &query.IsPlayed, false
-		case "isfavorite":
-			target, value = &query.IsFavorite, true
-		case "isfavoriteorlikes":
-			target, value = &query.IsFavoriteOrLikes, true
-		case "likes":
-			target, value = &query.Likes, true
-		case "dislikes":
-			target, value = &query.Likes, false
-		case "isfolder":
-			target, value = &query.IsFolder, true
-		case "isnotfolder":
-			target, value = &query.IsFolder, false
-		case "isresumable":
-			query.Resumable = true
-			continue
-		default:
+	filters, filterErr := embydto.ParseFilters(values["Filters"], embydto.UserDataFilters{
+		IsPlayed:          query.IsPlayed,
+		IsFavorite:        query.IsFavorite,
+		IsFavoriteOrLikes: query.IsFavoriteOrLikes,
+		Likes:             query.Likes,
+		IsFolder:          query.IsFolder,
+		Resumable:         query.Resumable,
+	})
+	if filterErr != nil {
+		switch {
+		case errors.Is(filterErr, embydto.ErrEmptyFilter):
+			apiError(w, r, 400, "invalid_input", "Filters must contain nonempty selector names.")
+		case errors.Is(filterErr, embydto.ErrUnsupportedFilter):
 			apiError(w, r, 400, "unsupported_filter", "The requested user-data filter is not supported.")
-			return query, false
-		}
-		if *target != nil && **target != value {
+		default:
 			apiError(w, r, 400, "invalid_input", "User-data filters must agree.")
-			return query, false
 		}
-		*target = &value
+		return query, false
 	}
+	query.IsPlayed = filters.IsPlayed
+	query.IsFavorite = filters.IsFavorite
+	query.IsFavoriteOrLikes = filters.IsFavoriteOrLikes
+	query.Likes = filters.Likes
+	query.IsFolder = filters.IsFolder
+	query.Resumable = filters.Resumable
 	if !readEntityFilters(w, r, &query) {
 		return query, false
 	}
@@ -256,15 +234,7 @@ func readItemQuery(w http.ResponseWriter, r *http.Request, userID string) (libra
 }
 
 func queryValues(values []string) []string {
-	var result []string
-	for _, value := range values {
-		for _, part := range strings.Split(value, ",") {
-			if part = strings.TrimSpace(part); part != "" {
-				result = append(result, part)
-			}
-		}
-	}
-	return result
+	return embydto.QueryValues(values)
 }
 
 func (s *Server) embyItems(w http.ResponseWriter, r *http.Request) {
@@ -809,12 +779,7 @@ func requestListQueryProjection(r *http.Request) library.QueryProjection {
 }
 
 func hasField(fields []string, name string) bool {
-	for _, field := range fields {
-		if strings.EqualFold(field, name) {
-			return true
-		}
-	}
-	return false
+	return embydto.HasField(fields, name)
 }
 
 func mediaStreamsDTO(streams []media.Stream) []map[string]any {

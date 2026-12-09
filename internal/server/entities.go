@@ -3,8 +3,8 @@ package server
 import (
 	"net/http"
 	"strconv"
-	"strings"
 
+	"github.com/moooyo/goby/internal/embydto"
 	"github.com/moooyo/goby/internal/library"
 )
 
@@ -85,19 +85,11 @@ func (s *Server) entityDTO(entity library.Entity, fields []string, detail bool) 
 		"Name": entity.Name, "Id": strconv.FormatInt(entity.ID, 10), "Type": entity.Type, "ServerId": s.serverID,
 		"ImageTags": map[string]string{}, "BackdropImageTags": []string{},
 	}
-	tags := make(map[string]string)
-	backdrops := make([]string, 0)
+	builder := embydto.NewImageTagBuilder(-1, nil)
 	for _, image := range entity.Images {
-		if image.ImageType == "Backdrop" {
-			backdrops = append(backdrops, image.Tag)
-		} else if _, exists := tags[image.ImageType]; !exists {
-			tags[image.ImageType] = image.Tag
-			if image.ImageType == "Primary" && image.Height > 0 && (detail || hasField(fields, "PrimaryImageAspectRatio")) {
-				dto["PrimaryImageAspectRatio"] = float64(image.Width) / float64(image.Height)
-			}
-		}
+		builder.Add(image.ImageType, image.Tag, image.Width, image.Height)
 	}
-	dto["ImageTags"], dto["BackdropImageTags"] = tags, backdrops
+	builder.Apply(dto, detail || hasField(fields, "PrimaryImageAspectRatio"))
 	if entity.UserData != nil {
 		dto["UserData"] = userDataDTO(*entity.UserData, false)
 	}
@@ -162,45 +154,13 @@ func readEntityFilters(w http.ResponseWriter, r *http.Request, query *library.Qu
 }
 
 func entityNameValues(values []string) []string {
-	var names []string
-	for _, value := range values {
-		for _, name := range strings.Split(value, "|") {
-			if name = strings.TrimSpace(name); name != "" {
-				names = append(names, name)
-			}
-		}
-	}
-	return names
+	return embydto.EntityNameValues(values)
 }
 
 func entityIDValues(values []string) ([]int64, bool) {
-	var ids []int64
-	for _, value := range values {
-		if strings.TrimSpace(value) == "" {
-			continue
-		}
-		// StudioIds is documented as pipe-separated. Other clients also use
-		// comma-separated entity IDs, so both delimiters share strict parsing.
-		for _, raw := range strings.Split(strings.ReplaceAll(value, "|", ","), ",") {
-			id, valid := positiveEntityID(strings.TrimSpace(raw))
-			if !valid {
-				return nil, false
-			}
-			ids = append(ids, id)
-		}
-	}
-	return ids, true
+	return embydto.EntityIDValues(values)
 }
 
 func positiveEntityID(value string) (int64, bool) {
-	if value == "" {
-		return 0, false
-	}
-	for _, digit := range value {
-		if digit < '0' || digit > '9' {
-			return 0, false
-		}
-	}
-	id, err := strconv.ParseInt(value, 10, 64)
-	return id, err == nil && id > 0
+	return embydto.PositiveEntityID(value)
 }

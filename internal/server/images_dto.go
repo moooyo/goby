@@ -2,8 +2,8 @@ package server
 
 import (
 	"net/http"
-	"strings"
 
+	"github.com/moooyo/goby/internal/embydto"
 	"github.com/moooyo/goby/internal/library"
 )
 
@@ -66,25 +66,10 @@ func (s *Server) applyIndexedImagesWithCapabilities(w http.ResponseWriter, r *ht
 }
 
 func (presentation itemPresentation) applyIndexedImageTags(item map[string]any, images []library.Image, detail bool) {
-	tags := make(map[string]string)
-	backdrops := make([]string, 0)
+	builder := embydto.NewImageTagBuilder(presentation.imageTypeLimit, presentation.enabledImageTypes)
 	for _, source := range images {
-		if presentation.imageTypeLimit == 0 || (len(presentation.enabledImageTypes) > 0 && !presentation.enabledImageTypes[strings.ToLower(source.ImageType)]) {
-			continue
-		}
-		if source.ImageType == "Backdrop" {
-			if len(backdrops) < presentation.imageTypeLimit {
-				backdrops = append(backdrops, source.Tag)
-			}
-		} else if _, found := tags[source.ImageType]; !found {
-			tags[source.ImageType] = source.Tag
-			if source.ImageType == "Primary" && source.Height > 0 &&
-				(detail || hasField(presentation.fields, "PrimaryImageAspectRatio")) {
-				item["PrimaryImageAspectRatio"] = float64(source.Width) / float64(source.Height)
-			}
-		}
+		builder.Add(source.ImageType, source.Tag, source.Width, source.Height)
 	}
-	item["ImageTags"] = tags
-	item["BackdropImageTags"] = backdrops
+	builder.Apply(item, detail || hasField(presentation.fields, "PrimaryImageAspectRatio"))
 	presentation.applyFieldExclusions(item)
 }

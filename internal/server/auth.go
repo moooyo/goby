@@ -6,7 +6,6 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,8 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
+	"github.com/moooyo/goby/internal/embydto"
 	"github.com/moooyo/goby/internal/identity"
 )
 
@@ -145,107 +144,16 @@ func (s *Server) requireEmby(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func parseEmbyCredentials(r *http.Request) (string, identity.Client, error) {
-	parsedQuery, err := url.ParseQuery(r.URL.RawQuery)
+	creds, err := embydto.ParseCredentials(r)
 	if err != nil {
-		// ParseQuery can return a partial result together with an error. Never
-		// authenticate from that partial result after discarding a conflicting
-		// or malformed credential carrier. Error text must not retain the URL.
-		return "", identity.Client{}, fmt.Errorf("invalid authorization query")
+		return "", identity.Client{}, err
 	}
-	query := make(url.Values)
-	for name, entries := range parsedQuery {
-		name = strings.ToLower(name)
-		switch name {
-		case "x-emby-client", "x-emby-client-version", "x-emby-device-id", "x-emby-device-name", "x-emby-token", "api_key":
-			for _, value := range entries {
-				if !utf8.ValidString(value) || strings.ContainsRune(value, '\x00') {
-					return "", identity.Client{}, fmt.Errorf("invalid authorization query value")
-				}
-				query[name] = append(query[name], value)
-			}
-		}
-	}
-	values := map[string]string{}
-	for _, header := range []string{"Authorization", "X-Emby-Authorization"} {
-		for _, value := range r.Header.Values(header) {
-			if value == "" {
-				continue
-			}
-			prefix, rest, found := strings.Cut(value, " ")
-			if !found || (!strings.EqualFold(prefix, "Emby") && !strings.EqualFold(prefix, "MediaBrowser")) {
-				return "", identity.Client{}, fmt.Errorf("unsupported authorization scheme")
-			}
-			for rest != "" {
-				rest = strings.TrimSpace(rest)
-				key, tail, ok := strings.Cut(rest, "=")
-				if !ok {
-					return "", identity.Client{}, fmt.Errorf("invalid authorization attributes")
-				}
-				key = strings.ToLower(strings.TrimSpace(key))
-				tail = strings.TrimSpace(tail)
-				var attribute string
-				if strings.HasPrefix(tail, "\"") {
-					end := strings.Index(tail[1:], "\"")
-					if end < 0 {
-						return "", identity.Client{}, fmt.Errorf("unterminated authorization attribute")
-					}
-					attribute = tail[1 : 1+end]
-					rest = strings.TrimSpace(tail[end+2:])
-					if rest != "" {
-						if rest[0] != ',' {
-							return "", identity.Client{}, fmt.Errorf("invalid authorization delimiter")
-						}
-						rest = rest[1:]
-					}
-				} else {
-					attribute, rest, _ = strings.Cut(tail, ",")
-					attribute = strings.TrimSpace(attribute)
-				}
-				if prior, exists := values[key]; exists && prior != attribute {
-					return "", identity.Client{}, fmt.Errorf("conflicting authorization attributes")
-				}
-				values[key] = attribute
-			}
-		}
-	}
-	for _, field := range []struct{ header, attribute string }{
-		{header: "X-Emby-Client", attribute: "client"},
-		{header: "X-Emby-Client-Version", attribute: "version"},
-		{header: "X-Emby-Device-Id", attribute: "deviceid"},
-		{header: "X-Emby-Device-Name", attribute: "device"},
-	} {
-		// The original Web Client moves only these four metadata fields into
-		// the query for simple requests. Query values never become arbitrary
-		// headers, body credentials, or an authenticated user identity.
-		entries := append([]string(nil), r.Header.Values(field.header)...)
-		entries = append(entries, query[strings.ToLower(field.header)]...)
-		for _, value := range entries {
-			if value == "" {
-				continue
-			}
-			if prior, exists := values[field.attribute]; exists && prior != value {
-				return "", identity.Client{}, fmt.Errorf("conflicting authorization attributes")
-			}
-			values[field.attribute] = value
-		}
-	}
-	token := values["token"]
-	var candidates []string
-	for _, header := range []string{"X-Emby-Token", "X-MediaBrowser-Token"} {
-		candidates = append(candidates, r.Header.Values(header)...)
-	}
-	candidates = append(candidates, query["x-emby-token"]...)
-	candidates = append(candidates, query["api_key"]...)
-	for _, candidate := range candidates {
-		if candidate == "" {
-			continue
-		}
-		if token != "" && token != candidate {
-			return "", identity.Client{}, fmt.Errorf("conflicting access tokens")
-		}
-		token = candidate
-	}
-	return token, identity.Client{Name: values["client"], DeviceID: values["deviceid"], Device: values["device"], Version: values["version"]}, nil
+	return creds.Token, identity.Client{
+		Name:     creds.Client.Name,
+		DeviceID: creds.Client.DeviceID,
+		Device:   creds.Client.Device,
+		Version:  creds.Client.Version,
+	}, nil
 }
 
 type loginWindow struct {
