@@ -267,6 +267,9 @@ func writeError(w http.ResponseWriter, err error) {
 	}
 	var raErr retryAfterError
 	var peErr poolExhaustedError
+	var preemptErr requestPreemptedError
+	var idleErr streamIdleError
+	var workerErr workerUnavailableError
 	switch {
 	case errors.Is(err, ErrPoolExhausted),
 		(errors.As(err, &peErr) && peErr.PoolExhausted()),
@@ -277,9 +280,17 @@ func writeError(w http.ResponseWriter, err error) {
 		}
 		w.Header().Set("Retry-After", strconv.Itoa(retrySec))
 		http.Error(w, "service busy", http.StatusServiceUnavailable)
-	case errors.Is(err, ErrNoTranscoder):
+	case errors.Is(err, ErrNoTranscoder),
+		errors.Is(err, ErrWorkerUnavailable),
+		(errors.As(err, &workerErr) && workerErr.WorkerUnavailable()):
 		w.Header().Set("Retry-After", strconv.Itoa(defaultRetryAfterSeconds))
 		http.Error(w, "transcoder unavailable", http.StatusServiceUnavailable)
+	case errors.Is(err, ErrRequestPreempted),
+		(errors.As(err, &preemptErr) && preemptErr.RequestPreempted()):
+		http.Error(w, "request preempted", http.StatusConflict)
+	case errors.Is(err, ErrStreamIdle),
+		(errors.As(err, &idleErr) && idleErr.StreamIdle()):
+		http.Error(w, "stream idle timeout", http.StatusGatewayTimeout)
 	case errors.Is(err, ErrUnauthorized), errors.Is(err, ErrTicketRevoked):
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	case errors.Is(err, ErrForbidden):

@@ -24,12 +24,13 @@ export function MediaCard({
   onSelect,
   onQuickPlay,
 }: MediaCardProps) {
-  const [imgFailed, setImgFailed] = useState(false);
+  const [failedSrc, setFailedSrc] = useState('');
   const blobKey =
     variant === 'landscape'
       ? item.backdrop_blob_key || item.poster_blob_key
       : item.poster_blob_key || item.backdrop_blob_key;
-  const imageSrc = blobKey && !imgFailed ? api.blobUrl(blobKey) : '';
+  const rawImageSrc = blobKey ? api.blobUrl(blobKey) : '';
+  const imageSrc = rawImageSrc && failedSrc !== rawImageSrc ? rawImageSrc : '';
   const pct = progressPercent(item);
   const episodeCode = item.kind === 'episode' ? formatEpisodeCode(item.group_num, item.item_num) : '';
   const remaining = showResumeMeta ? formatRemainingMs(item.user_state?.position_ms, item.duration_ms) : '';
@@ -57,7 +58,7 @@ export function MediaCard({
               alt=""
               loading="lazy"
               decoding="async"
-              onError={() => setImgFailed(true)}
+              onError={() => setFailedSrc(rawImageSrc)}
             />
           ) : (
             <div className="media-card__placeholder" aria-hidden="true">

@@ -22,12 +22,17 @@ const (
 	defaultWorkerStaleTTL = 45 * time.Second
 )
 
+type noMatchingWorkerError string
+
+func (e noMatchingWorkerError) Error() string           { return string(e) }
+func (e noMatchingWorkerError) WorkerUnavailable() bool { return true }
+
 var (
 	// ErrWorkerNotFound indicates the target worker ID does not exist in the repository.
 	ErrWorkerNotFound = errors.New("compute: worker not found")
 	// ErrNoMatchingWorker indicates no healthy, non-draining remote worker satisfies
 	// the requested capability matrix with available encode slots.
-	ErrNoMatchingWorker = errors.New("compute: no matching remote worker available")
+	ErrNoMatchingWorker error = noMatchingWorkerError("compute: no matching remote worker available")
 )
 
 // WorkerRecord represents one registered stateless goby-worker node and its

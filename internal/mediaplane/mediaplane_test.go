@@ -1184,6 +1184,49 @@ func (customRetryErr) Error() string          { return "busy" }
 func (customRetryErr) PoolExhausted() bool    { return true }
 func (customRetryErr) RetryAfterSeconds() int { return 5 }
 
+type customPreemptedErr struct{}
+
+func (customPreemptedErr) Error() string          { return "preempted" }
+func (customPreemptedErr) RequestPreempted() bool { return true }
+
+type customStreamIdleErr struct{}
+
+func (customStreamIdleErr) Error() string    { return "idle" }
+func (customStreamIdleErr) StreamIdle() bool { return true }
+
+type customWorkerUnavailableErr struct{}
+
+func (customWorkerUnavailableErr) Error() string           { return "no worker" }
+func (customWorkerUnavailableErr) WorkerUnavailable() bool { return true }
+
+func TestWriteErrorComputeSentinelAndInterfaceMapping(t *testing.T) {
+	cases := []struct {
+		name           string
+		err            error
+		wantStatus     int
+		wantRetryAfter string
+	}{
+		{name: "sentinel_preempted", err: ErrRequestPreempted, wantStatus: http.StatusConflict},
+		{name: "iface_preempted", err: fmt.Errorf("wrapped: %w", customPreemptedErr{}), wantStatus: http.StatusConflict},
+		{name: "sentinel_stream_idle", err: ErrStreamIdle, wantStatus: http.StatusGatewayTimeout},
+		{name: "iface_stream_idle", err: fmt.Errorf("wrapped: %w", customStreamIdleErr{}), wantStatus: http.StatusGatewayTimeout},
+		{name: "sentinel_worker_unavailable", err: ErrWorkerUnavailable, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "2"},
+		{name: "iface_worker_unavailable", err: fmt.Errorf("wrapped: %w", customWorkerUnavailableErr{}), wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeError(rec, tc.err)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantRetryAfter != "" && rec.Header().Get("Retry-After") != tc.wantRetryAfter {
+				t.Fatalf("Retry-After = %q, want %q", rec.Header().Get("Retry-After"), tc.wantRetryAfter)
+			}
+		})
+	}
+}
+
 func TestServeHybridMasterSubpathAndPrefixResolution(t *testing.T) {
 	mp4Bytes := buildSyntheticAVMP4()
 	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{

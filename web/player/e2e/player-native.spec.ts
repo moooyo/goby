@@ -11,6 +11,7 @@ test.describe('Goby Player clean-room native SPA', () => {
     page,
   }) => {
     const forbiddenRequests: string[] = [];
+    const blobAuthFailures: Array<{ url: string; status: number }> = [];
     const mediaV1OkResponses: Array<{ url: string; status: number }> = [];
 
     page.on('request', (req) => {
@@ -23,6 +24,9 @@ test.describe('Goby Player clean-room native SPA', () => {
     page.on('response', (res) => {
       try {
         const url = new URL(res.url());
+        if (url.pathname.startsWith('/media/v1/blobs/') && (res.status() === 401 || res.status() === 403)) {
+          blobAuthFailures.push({ url: `${url.pathname}${url.search}`, status: res.status() });
+        }
         if (url.pathname.startsWith('/media/v1/') && res.status() === 200) {
           mediaV1OkResponses.push({ url: url.pathname, status: res.status() });
         }
@@ -44,6 +48,8 @@ test.describe('Goby Player clean-room native SPA', () => {
     await page.getByRole('button', { name: /Sign In/i }).click();
     const loginResponse = await loginResponsePromise;
     expect(loginResponse.status()).toBe(200);
+    const loginBody = (await loginResponse.json()) as { blob_ticket?: string };
+    expect(loginBody.blob_ticket).toBeTruthy();
 
     await expect(page.locator('.user-pill')).toHaveText(USERNAME);
 
@@ -83,7 +89,8 @@ test.describe('Goby Player clean-room native SPA', () => {
       })
       .toBeGreaterThan(0);
 
-    // 5. Assert strictly ZERO requests ever hit /emby/ or /admin/v1.
+    // 5. Assert strictly ZERO requests ever hit /emby/ or /admin/v1, and ZERO blob 401/403s.
     expect(forbiddenRequests).toEqual([]);
+    expect(blobAuthFailures).toEqual([]);
   });
 });

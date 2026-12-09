@@ -110,8 +110,9 @@ type warmHelper struct {
 	ready      helperwire.ReadyPayload
 	jobsServed int
 
-	stopOnce sync.Once
-	killOnce sync.Once
+	stopOnce       sync.Once
+	killOnce       sync.Once
+	closeStdinOnce sync.Once
 }
 
 type syncLimitedBuffer struct {
@@ -430,33 +431,22 @@ func (e *WarmPoolExecutor) ExecuteWindow(
 	pr, pw := io.Pipe()
 
 	var (
-		emittedAny    atomic.Bool
-		inputConsumed atomic.Bool
-		stopInputOnce sync.Once
+		emittedAny       atomic.Bool
+		inputConsumed    atomic.Bool
+		stopInputOnce    sync.Once
+		inputPumpStarted bool
 	)
 	inputStop := make(chan struct{})
 
-	// stopInput closes inputStop while holding h.stdinMu so the input pump
-	// goroutine can never write another frame to h.stdin after stopInput returns.
-	stopInput := func() {
-		stopInputOnce.Do(func() {
-			h.stdinMu.Lock()
-			close(inputStop)
-			h.stdinMu.Unlock()
-		})
-	}
-
-	// stopInputAndCancel atomically stops the input pump and sends MsgJobCancel
-	// under h.stdinMu so no stray MsgInputChunk can interleave after cancel.
-	stopInputAndCancel := func() error {
-		var sendErr error
-		h.stdinMu.Lock()
+	// signalInputStop closes inputStop immediately without acquiring h.stdinMu
+	// so the input pump stops reading new chunks even if a write to h.stdin is
+	// currently blocked on a full OS pipe. Because writeFrameGuarded checks
+	// inputStop under h.stdinMu before writing, no MsgInputChunk can interleave
+	// after any subsequent h.stdinMu acquisition (such as MsgJobCancel).
+	signalInputStop := func() {
 		stopInputOnce.Do(func() {
 			close(inputStop)
 		})
-		sendErr = helperwire.WriteFrame(h.stdin, helperwire.MsgJobCancel, nil)
-		h.stdinMu.Unlock()
-		return sendErr
 	}
 
 	type cmafResult struct {
@@ -486,6 +476,7 @@ func (e *WarmPoolExecutor) ExecuteWindow(
 
 	// Pump demux_stream request body into helper stdin in 64 KiB binary frames.
 	if job.InputMode == inputModeDemuxStream && input != nil {
+		inputPumpStarted = true
 		go func() {
 			buf := make([]byte, warmHelperInputChunkBytes)
 			for {
@@ -577,9 +568,24 @@ func (e *WarmPoolExecutor) ExecuteWindow(
 	}
 
 	// Normal helper termination (MsgJobDone or MsgJobError).
-	stopInput()
+	signalInputStop()
 	if !cmafResReceived {
 		cmafRes = <-cmafDone
+	}
+	if inputPumpStarted {
+		idleTimer := time.NewTimer(e.cfg.CancelTimeout)
+		idleOK := h.waitStdinIdle(idleTimer.C)
+		idleTimer.Stop()
+		if !idleOK {
+			e.retireAndRespawn(h, true)
+			if helperErrPay != nil {
+				return fmt.Errorf("gpu helper job error (%s): %s", helperErrPay.Code, helperErrPay.Message)
+			}
+			if cmafRes.err != nil && !cmafRes.windowReached {
+				return cmafRes.err
+			}
+			return nil
+		}
 	}
 
 	if helperErrPay != nil {
@@ -606,11 +612,17 @@ func (e *WarmPoolExecutor) ExecuteWindow(
 
 handleCancel:
 	{
+		signalInputStop()
 		_ = pw.Close()
 		if !cmafResReceived {
 			cmafRes = <-cmafDone
 			cmafResReceived = true
 		}
+
+		// Start CancelTimeout FIRST, before attempting to acquire h.stdinMu or
+		// write MsgJobCancel, so a full OS stdin pipe can never wedge cancellation.
+		cancelTimer := time.NewTimer(e.cfg.CancelTimeout)
+		defer cancelTimer.Stop()
 
 		// If windowReached finished just as the helper sent MsgJobDone, check
 		// buffered frames before sending MsgJobCancel to avoid a redundant cancel.
@@ -619,17 +631,79 @@ handleCancel:
 			alreadyDone = drainAlreadyDoneNonBlocking(h.frames, &helperDonePay)
 		}
 
-		if !alreadyDone {
-			if sendErr := stopInputAndCancel(); sendErr != nil {
-				e.retireAndRespawn(h, true)
-				return cancelReturnError(cmafRes.windowReached, cmafRes.err, ctx.Err(), sendErr)
-			}
-			if !drainUntilCancelAck(h.frames, e.cfg.CancelTimeout, &helperDonePay) {
-				e.retireAndRespawn(h, true)
-				return cancelReturnError(cmafRes.windowReached, cmafRes.err, ctx.Err(), errors.New("gpu helper cancel timed out"))
+		cancelOK := false
+		if alreadyDone {
+			if inputPumpStarted {
+				cancelOK = h.waitStdinIdle(cancelTimer.C)
+			} else {
+				cancelOK = true
 			}
 		} else {
-			stopInput()
+			// Send MsgJobCancel asynchronously under h.stdinMu while continuing to
+			// drain h.frames so the helper is never blocked writing to stdout while
+			// waiting for stdin backpressure to clear.
+			cancelSent := make(chan error, 1)
+			go func() {
+				h.stdinMu.Lock()
+				err := helperwire.WriteFrame(h.stdin, helperwire.MsgJobCancel, nil)
+				h.stdinMu.Unlock()
+				cancelSent <- err
+			}()
+
+			cancelSendDone := false
+			cancelAck := false
+			cancelOK = true
+
+			for !cancelSendDone || !cancelAck {
+				var framesCh <-chan helperReadResult
+				if !cancelAck {
+					framesCh = h.frames
+				}
+				select {
+				case sendErr := <-cancelSent:
+					cancelSent = nil
+					if sendErr != nil {
+						cancelOK = false
+					} else {
+						cancelSendDone = true
+					}
+				case res, ok := <-framesCh:
+					if !ok || res.err != nil {
+						cancelOK = false
+					} else {
+						switch res.frame.Type {
+						case helperwire.MsgOutputChunk, helperwire.MsgPong:
+							// Discard output chunks while draining so helper stdout never stalls.
+						case helperwire.MsgJobDone:
+							_ = helperwire.DecodeJSON(res.frame, &helperDonePay)
+							cancelAck = true
+						case helperwire.MsgJobError:
+							cancelAck = true
+						default:
+							cancelOK = false
+						}
+					}
+				case <-cancelTimer.C:
+					cancelOK = false
+				}
+				if !cancelOK {
+					break
+				}
+			}
+
+			if !cancelOK {
+				// Immediately kill the wedged helper and close stdin to unblock any
+				// stuck inputPump or cancelSent goroutine before returning.
+				h.kill()
+				if cancelSent != nil {
+					<-cancelSent
+				}
+			}
+		}
+
+		if !cancelOK {
+			e.retireAndRespawn(h, true)
+			return cancelReturnError(cmafRes.windowReached, cmafRes.err, ctx.Err(), errors.New("gpu helper cancel timed out"))
 		}
 
 		h.jobsServed++
@@ -650,11 +724,12 @@ handleCancel:
 	}
 
 handleIPCError:
-	stopInput()
+	signalInputStop()
 	if !cmafResReceived {
 		cmafRes = <-cmafDone
 	}
 	stderrMsg := strings.TrimSpace(h.stderr.String())
+	h.kill()
 	e.retireAndRespawn(h, true)
 	if stderrMsg != "" {
 		return fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
@@ -694,32 +769,6 @@ func drainAlreadyDoneNonBlocking(frames <-chan helperReadResult, donePay *helper
 				return false
 			}
 		default:
-			return false
-		}
-	}
-}
-
-func drainUntilCancelAck(frames <-chan helperReadResult, timeout time.Duration, donePay *helperwire.JobDonePayload) bool {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	for {
-		select {
-		case res, ok := <-frames:
-			if !ok || res.err != nil {
-				return false
-			}
-			switch res.frame.Type {
-			case helperwire.MsgOutputChunk, helperwire.MsgPong:
-				continue
-			case helperwire.MsgJobDone:
-				_ = helperwire.DecodeJSON(res.frame, donePay)
-				return true
-			case helperwire.MsgJobError:
-				return true
-			default:
-				return false
-			}
-		case <-timer.C:
 			return false
 		}
 	}
@@ -1026,16 +1075,46 @@ func (h *warmHelper) writeFrameGuarded(stop <-chan struct{}, msgType helperwire.
 	return helperwire.WriteFrame(h.stdin, msgType, payload)
 }
 
-func (h *warmHelper) shutdown(timeout time.Duration) {
-	h.stopOnce.Do(func() {
-		h.stdinMu.Lock()
-		_ = helperwire.WriteFrame(h.stdin, helperwire.MsgShutdown, nil)
+func (h *warmHelper) closeStdin() {
+	h.closeStdinOnce.Do(func() {
 		_ = h.stdin.Close()
-		h.stdinMu.Unlock()
 	})
+}
+
+// waitStdinIdle waits until any in-flight writeFrameGuarded holding h.stdinMu
+// finishes, bounded by timerC. If timerC fires first, it kills the helper to
+// unblock the stuck stdin writer and waits for the probe goroutine to exit.
+func (h *warmHelper) waitStdinIdle(timerC <-chan time.Time) bool {
+	idle := make(chan struct{})
+	go func() {
+		h.stdinMu.Lock()
+		h.stdinMu.Unlock()
+		close(idle)
+	}()
+	select {
+	case <-idle:
+		return true
+	case <-timerC:
+		h.kill()
+		<-idle
+		return false
+	}
+}
+
+func (h *warmHelper) shutdown(timeout time.Duration) {
 	if timeout <= 0 {
 		timeout = defaultWarmCancelTimeout
 	}
+	done := make(chan struct{})
+	go func() {
+		h.stopOnce.Do(func() {
+			h.stdinMu.Lock()
+			_ = helperwire.WriteFrame(h.stdin, helperwire.MsgShutdown, nil)
+			h.closeStdin()
+			h.stdinMu.Unlock()
+		})
+		close(done)
+	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
@@ -1043,18 +1122,19 @@ func (h *warmHelper) shutdown(timeout time.Duration) {
 	case <-timer.C:
 		h.kill()
 	}
+	<-done
 }
 
 func (h *warmHelper) kill() {
 	h.killOnce.Do(func() {
 		close(h.stopRead)
-		h.stdinMu.Lock()
-		_ = h.stdin.Close()
-		h.stdinMu.Unlock()
 		h.procCancel()
 		if h.cmd.Process != nil {
 			_ = h.cmd.Process.Kill()
 		}
+		// Close stdin without acquiring h.stdinMu so a blocked inputPump or
+		// cancel writer unblocks immediately instead of deadlocking kill().
+		h.closeStdin()
 	})
 	<-h.waitDone
 }

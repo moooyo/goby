@@ -48,13 +48,13 @@ export function DetailPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [busyAction, setBusyAction] = useState(false);
-  const [posterFailed, setPosterFailed] = useState(false);
+  const [failedPosterSrc, setFailedPosterSrc] = useState('');
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
     setError('');
-    setPosterFailed(false);
+    setFailedPosterSrc('');
     setSeasons([]);
     setEpisodes([]);
     setSelectedSeasonId(null);
@@ -197,7 +197,8 @@ export function DetailPage({
     detail.kind === 'series'
       ? episodes.find((ep) => !ep.user_state?.watched) ?? episodes[0]
       : undefined;
-  const posterSrc = !posterFailed && detail.poster_blob_key ? api.blobUrl(detail.poster_blob_key) : '';
+  const rawPosterSrc = detail.poster_blob_key ? api.blobUrl(detail.poster_blob_key) : '';
+  const posterSrc = rawPosterSrc && failedPosterSrc !== rawPosterSrc ? rawPosterSrc : '';
   const backdropSrc = detail.backdrop_blob_key ? api.blobUrl(detail.backdrop_blob_key) : '';
   const asset = primaryAsset(detail);
   const resumeMs = detail.user_state?.position_ms ?? 0;
@@ -227,7 +228,7 @@ export function DetailPage({
       <section className="detail-hero">
         <div className="detail-poster">
           {posterSrc ? (
-            <img src={posterSrc} alt={detail.title} onError={() => setPosterFailed(true)} />
+            <img src={posterSrc} alt={detail.title} onError={() => setFailedPosterSrc(rawPosterSrc)} />
           ) : (
             <div className="media-card__placeholder detail-poster__placeholder" aria-hidden="true">
               <span className="media-card__kind-tag">{formatKindLabel(detail.kind)}</span>

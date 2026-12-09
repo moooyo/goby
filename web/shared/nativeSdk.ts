@@ -26,6 +26,8 @@ export interface LoginResponse {
   token_type: string;
   session_id: number;
   user: NativeUser;
+  blob_ticket?: string;
+  blob_ticket_expires_at_unix_ms?: number;
 }
 
 export interface MeResponse {
@@ -34,6 +36,14 @@ export interface MeResponse {
   client_name?: string;
   device_id?: string;
   user: NativeUser;
+  blob_ticket?: string;
+  blob_ticket_expires_at_unix_ms?: number;
+}
+
+export interface BlobTicketResponse {
+  ticket: string;
+  allowed_prefix: string;
+  expires_at_unix_ms: number;
 }
 
 export type ItemKind =
@@ -444,6 +454,10 @@ export class GobyNativeClient {
 
   async getMe(signal?: AbortSignal): Promise<MeResponse> {
     return this.request<MeResponse>('GET', '/api/v1/auth/me', undefined, { signal });
+  }
+
+  async getBlobTicket(signal?: AbortSignal): Promise<BlobTicketResponse> {
+    return this.request<BlobTicketResponse>('GET', '/api/v1/media/blob-ticket', undefined, { signal });
   }
 
   async getHome(limit = 20, signal?: AbortSignal): Promise<HomeResponse> {

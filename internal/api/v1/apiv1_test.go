@@ -835,3 +835,90 @@ func TestWorkerControlPlaneMutualHMAC(t *testing.T) {
 		t.Fatalf("expected 0 active workers after delete, got %+v", active)
 	}
 }
+
+func TestBlobTicketAuthorizesBlobsRejectsAssetsAndRevokes(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// 1. Login returns a scoped read-only blob_ticket immediately (0 extra RTT).
+	loginRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
+		"username":    "alice",
+		"password":    "secret123",
+		"client_name": "goby-web-player",
+		"device_id":   "web-blob-test",
+	})
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp apiv1.LoginResponse
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil {
+		t.Fatalf("decode login: %v", err)
+	}
+	if loginResp.BlobTicket == "" || loginResp.BlobTicketExpiresAtUnixMS <= env.now.UnixMilli() {
+		t.Fatalf("expected valid blob_ticket in login response, got %+v", loginResp)
+	}
+
+	// 2. GET /api/v1/auth/me also includes blob_ticket for page reload refresh.
+	meRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/auth/me", loginResp.AccessToken, nil)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("me status=%d body=%s", meRec.Code, meRec.Body.String())
+	}
+	var meResp apiv1.MeResponse
+	if err := json.Unmarshal(meRec.Body.Bytes(), &meResp); err != nil {
+		t.Fatalf("decode me: %v", err)
+	}
+	if meResp.BlobTicket == "" || meResp.BlobTicketExpiresAtUnixMS <= env.now.UnixMilli() {
+		t.Fatalf("expected valid blob_ticket in /auth/me response, got %+v", meResp)
+	}
+
+	// 3. Dedicated GET /api/v1/media/blob-ticket endpoint mints a fresh /media/v1/blobs/ ticket.
+	btRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/media/blob-ticket", loginResp.AccessToken, nil)
+	if btRec.Code != http.StatusOK {
+		t.Fatalf("blob-ticket status=%d body=%s", btRec.Code, btRec.Body.String())
+	}
+	var btResp apiv1.BlobTicketResponse
+	if err := json.Unmarshal(btRec.Body.Bytes(), &btResp); err != nil {
+		t.Fatalf("decode blob-ticket: %v", err)
+	}
+	if btResp.Ticket == "" || btResp.AllowedPrefix != "/media/v1/blobs/" || btResp.ExpiresAtUnixMS <= env.now.UnixMilli() {
+		t.Fatalf("unexpected blob-ticket response: %+v", btResp)
+	}
+
+	// 4. Unsigned /media/v1/blobs/{key} returns 401 Unauthorized.
+	unsignedBlob := httptest.NewRecorder()
+	env.mux.ServeHTTP(unsignedBlob, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/"+env.subBlobKey, nil))
+	if unsignedBlob.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unsigned blob request, got %d", unsignedBlob.Code)
+	}
+
+	// 5. Signed /media/v1/blobs/{key}?ticket=<blob_ticket> returns 200 with exact blob bytes.
+	for _, tok := range []string{loginResp.BlobTicket, meResp.BlobTicket, btResp.Ticket} {
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/"+env.subBlobKey+"?ticket="+tok, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for signed blob request, got %d body=%q", rec.Code, rec.Body.String())
+		}
+		if !bytes.Equal(rec.Body.Bytes(), env.subBytes) {
+			t.Fatalf("blob body mismatch: got %q want %q", rec.Body.String(), string(env.subBytes))
+		}
+	}
+
+	// 6. Blob ticket MUST be rejected with 403 Forbidden on non-blob paths (including asset ID 1 and 1001).
+	for _, assetPath := range []string{"/media/v1/assets/1/direct", "/media/v1/assets/1001/direct"} {
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, assetPath+"?ticket="+btResp.Ticket, nil))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when using blob ticket on %s, got %d", assetPath, rec.Code)
+		}
+	}
+
+	// 7. Revoking the session via logout immediately invalidates the blob ticket (401).
+	logoutRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/auth/logout", loginResp.AccessToken, nil)
+	if logoutRec.Code != http.StatusNoContent {
+		t.Fatalf("logout status=%d", logoutRec.Code)
+	}
+	revokedBlob := httptest.NewRecorder()
+	env.mux.ServeHTTP(revokedBlob, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/"+env.subBlobKey+"?ticket="+btResp.Ticket, nil))
+	if revokedBlob.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for blob ticket after session revocation, got %d", revokedBlob.Code)
+	}
+}

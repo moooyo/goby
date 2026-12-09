@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -66,6 +67,7 @@ enum {
     MSG_PONG           = 0x85,
 
     INPUT_QUEUE_CAP    = 4u * 1024u * 1024u,
+    INPUT_STASH_CAP    = 256u * 1024u,
     AVIO_BUF_SIZE      = 65536
 };
 
@@ -330,40 +332,58 @@ static void input_queue_set_eof(input_queue_t *q) {
     pthread_mutex_unlock(&q->mu);
 }
 
-static void input_queue_wake(input_queue_t *q) {
-    pthread_mutex_lock(&q->mu);
-    pthread_cond_broadcast(&q->not_empty);
-    pthread_cond_broadcast(&q->not_full);
-    pthread_mutex_unlock(&q->mu);
+static struct timespec realtime_after_ms(int ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return ts;
 }
 
-static void input_queue_push(input_queue_t *q, const uint8_t *data, size_t n) {
-    size_t off = 0;
-    while (off < n) {
-        pthread_mutex_lock(&q->mu);
-        while (q->len == q->cap && !q->discard && !is_canceled_or_shutdown()) {
-            pthread_cond_wait(&q->not_full, &q->mu);
-        }
-        if (q->discard || is_canceled_or_shutdown()) {
-            pthread_mutex_unlock(&q->mu);
-            return;
-        }
-        size_t avail = q->cap - q->len;
-        size_t take = (n - off < avail) ? (n - off) : avail;
-        size_t first = q->cap - q->tail;
-        if (first > take) {
-            first = take;
-        }
-        memcpy(q->buf + q->tail, data + off, first);
-        if (take > first) {
-            memcpy(q->buf, data + off + first, take - first);
-        }
-        q->tail = (q->tail + take) % q->cap;
-        q->len += take;
-        off += take;
-        pthread_cond_signal(&q->not_empty);
+static size_t input_queue_push_nonblock(input_queue_t *q, const uint8_t *data, size_t n, bool *aborted) {
+    *aborted = false;
+    pthread_mutex_lock(&q->mu);
+    if (q->discard || is_canceled_or_shutdown()) {
+        *aborted = true;
         pthread_mutex_unlock(&q->mu);
+        return 0;
     }
+    size_t avail = q->cap - q->len;
+    if (avail == 0) {
+        pthread_mutex_unlock(&q->mu);
+        return 0;
+    }
+    size_t take = (n < avail) ? n : avail;
+    size_t first = q->cap - q->tail;
+    if (first > take) {
+        first = take;
+    }
+    memcpy(q->buf + q->tail, data, first);
+    if (take > first) {
+        memcpy(q->buf, data + first, take - first);
+    }
+    q->tail = (q->tail + take) % q->cap;
+    q->len += take;
+    pthread_cond_signal(&q->not_empty);
+    pthread_mutex_unlock(&q->mu);
+    return take;
+}
+
+static bool input_queue_wait_space_ms(input_queue_t *q, int timeout_ms) {
+    pthread_mutex_lock(&q->mu);
+    if (q->len < q->cap || q->discard || is_canceled_or_shutdown()) {
+        pthread_mutex_unlock(&q->mu);
+        return true;
+    }
+    struct timespec deadline = realtime_after_ms(timeout_ms);
+    (void)pthread_cond_timedwait(&q->not_full, &q->mu, &deadline);
+    bool ready = (q->len < q->cap || q->discard || is_canceled_or_shutdown());
+    pthread_mutex_unlock(&q->mu);
+    return ready;
 }
 
 static int stdin_avio_read(void *opaque, uint8_t *dst, int buf_size) {
@@ -3588,9 +3608,127 @@ static void execute_job(const uint8_t *payload, uint32_t payload_len) {
 /* Persistent background stdin reader thread                                  */
 /* -------------------------------------------------------------------------- */
 
+typedef struct input_stash_node {
+    uint8_t                 *data;
+    size_t                   len;
+    size_t                   off;
+    struct input_stash_node *next;
+} input_stash_node_t;
+
+typedef struct {
+    input_stash_node_t *head;
+    input_stash_node_t *tail;
+    size_t              bytes;
+    bool                pending_eof;
+} input_stash_t;
+
+static void input_stash_clear(input_stash_t *st) {
+    input_stash_node_t *cur = st->head;
+    while (cur) {
+        input_stash_node_t *next = cur->next;
+        free(cur->data);
+        free(cur);
+        cur = next;
+    }
+    st->head = NULL;
+    st->tail = NULL;
+    st->bytes = 0;
+    st->pending_eof = false;
+}
+
+/* Takes ownership of heap-allocated data[0..len), retaining bytes from off. */
+static void input_stash_append(input_stash_t *st, uint8_t *data, size_t len, size_t off) {
+    if (!data || off >= len) {
+        free(data);
+        return;
+    }
+    input_stash_node_t *node = (input_stash_node_t *)malloc(sizeof(*node));
+    if (!node) {
+        free(data);
+        return;
+    }
+    node->data = data;
+    node->len = len;
+    node->off = off;
+    node->next = NULL;
+    if (st->tail) {
+        st->tail->next = node;
+    } else {
+        st->head = node;
+    }
+    st->tail = node;
+    st->bytes += (len - off);
+}
+
+/* Drains stashed input chunks into q without blocking. Returns true once the
+ * stash is empty or discarded due to job cancellation/shutdown. */
+static bool input_stash_flush(input_stash_t *st, input_queue_t *q) {
+    while (st->head) {
+        input_stash_node_t *node = st->head;
+        bool aborted = false;
+        size_t rem = node->len - node->off;
+        size_t pushed = input_queue_push_nonblock(q, node->data + node->off, rem, &aborted);
+        if (aborted) {
+            input_stash_clear(st);
+            return true;
+        }
+        node->off += pushed;
+        st->bytes -= pushed;
+        if (node->off < node->len) {
+            return false;
+        }
+        st->head = node->next;
+        if (!st->head) {
+            st->tail = NULL;
+        }
+        free(node->data);
+        free(node);
+    }
+    if (st->pending_eof) {
+        st->pending_eof = false;
+        input_queue_set_eof(q);
+    }
+    return true;
+}
+
+static void trigger_reader_shutdown(void) {
+    atomic_store(&g_shutdown, 1);
+    atomic_store(&g_cancel, 1);
+    input_queue_discard(&g_input_q);
+    pthread_mutex_lock(&g_state_mu);
+    pthread_cond_broadcast(&g_job_ready_cond);
+    pthread_cond_broadcast(&g_job_done_cond);
+    pthread_mutex_unlock(&g_state_mu);
+}
+
 static void *stdin_reader_main(void *arg) {
     (void)arg;
+    input_stash_t stash;
+    memset(&stash, 0, sizeof(stash));
+
     for (;;) {
+        /* Drain any stashed input into g_input_q without blocking stdin
+         * control frames (MSG_JOB_CANCEL, MSG_SHUTDOWN, MSG_PING) or EOF. */
+        while (!input_stash_flush(&stash, &g_input_q)) {
+            struct pollfd pfd;
+            pfd.fd = STDIN_FILENO;
+            pfd.events = (stash.bytes < INPUT_STASH_CAP) ? POLLIN : 0;
+            pfd.revents = 0;
+
+            int prc = poll(&pfd, 1, 0);
+            if (prc > 0) {
+                if (pfd.revents & POLLIN) {
+                    break;
+                }
+                if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                    input_stash_clear(&stash);
+                    trigger_reader_shutdown();
+                    return NULL;
+                }
+            }
+            (void)input_queue_wait_space_ms(&g_input_q, 10);
+        }
+
         uint8_t msg_type = 0;
         uint8_t *payload = NULL;
         uint32_t payload_len = 0;
@@ -3598,13 +3736,8 @@ static void *stdin_reader_main(void *arg) {
         int rc = read_frame(&msg_type, &payload, &payload_len);
         if (rc <= 0) {
             /* Stdin EOF or fatal framing error: trigger clean shutdown. */
-            atomic_store(&g_shutdown, 1);
-            atomic_store(&g_cancel, 1);
-            input_queue_discard(&g_input_q);
-            pthread_mutex_lock(&g_state_mu);
-            pthread_cond_broadcast(&g_job_ready_cond);
-            pthread_cond_broadcast(&g_job_done_cond);
-            pthread_mutex_unlock(&g_state_mu);
+            input_stash_clear(&stash);
+            trigger_reader_shutdown();
             break;
         }
 
@@ -3616,27 +3749,43 @@ static void *stdin_reader_main(void *arg) {
 
         case MSG_INPUT_CHUNK:
             if (payload && payload_len > 0) {
-                input_queue_push(&g_input_q, payload, payload_len);
+                if (stash.head) {
+                    input_stash_append(&stash, payload, payload_len, 0);
+                    payload = NULL;
+                } else {
+                    bool aborted = false;
+                    size_t pushed = input_queue_push_nonblock(&g_input_q, payload, payload_len, &aborted);
+                    if (!aborted && pushed < payload_len) {
+                        input_stash_append(&stash, payload, payload_len, pushed);
+                        payload = NULL;
+                    }
+                }
             }
             free(payload);
             break;
 
         case MSG_INPUT_EOF:
-            input_queue_set_eof(&g_input_q);
+            if (stash.head) {
+                stash.pending_eof = true;
+            } else {
+                input_queue_set_eof(&g_input_q);
+            }
             free(payload);
             break;
 
         case MSG_JOB_CANCEL:
+            input_stash_clear(&stash);
             pthread_mutex_lock(&g_state_mu);
             if (g_job_running || g_has_pending) {
                 atomic_store(&g_cancel, 1);
-                input_queue_wake(&g_input_q);
+                input_queue_discard(&g_input_q);
             }
             pthread_mutex_unlock(&g_state_mu);
             free(payload);
             break;
 
         case MSG_JOB_START:
+            input_stash_clear(&stash);
             pthread_mutex_lock(&g_state_mu);
             while ((g_job_running || g_has_pending) && atomic_load(&g_shutdown) == 0) {
                 pthread_cond_wait(&g_job_done_cond, &g_state_mu);
@@ -3657,13 +3806,8 @@ static void *stdin_reader_main(void *arg) {
 
         case MSG_SHUTDOWN:
             free(payload);
-            atomic_store(&g_shutdown, 1);
-            atomic_store(&g_cancel, 1);
-            input_queue_discard(&g_input_q);
-            pthread_mutex_lock(&g_state_mu);
-            pthread_cond_broadcast(&g_job_ready_cond);
-            pthread_cond_broadcast(&g_job_done_cond);
-            pthread_mutex_unlock(&g_state_mu);
+            input_stash_clear(&stash);
+            trigger_reader_shutdown();
             return NULL;
 
         default:
@@ -3672,6 +3816,7 @@ static void *stdin_reader_main(void *arg) {
             break;
         }
     }
+    input_stash_clear(&stash);
     return NULL;
 }
 

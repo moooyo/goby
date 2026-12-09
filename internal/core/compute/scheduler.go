@@ -28,6 +28,16 @@ const (
 	defaultIdleTimeout             = 30 * time.Second
 )
 
+type preemptedError string
+
+func (e preemptedError) Error() string          { return string(e) }
+func (e preemptedError) RequestPreempted() bool { return true }
+
+type streamIdleError string
+
+func (e streamIdleError) Error() string    { return string(e) }
+func (e streamIdleError) StreamIdle() bool { return true }
+
 var (
 	// ErrPoolBusy maps to HTTP 503 + Retry-After when distinct concurrent
 	// sessions exceed the physical hardware transcode pool capacity.
@@ -36,11 +46,11 @@ var (
 	ErrUnsupportedInput = errors.New("compute: unsupported input")
 	// ErrPreempted indicates a pending seek request was superseded by a newer seek
 	// for the same playback session.
-	ErrPreempted = errors.New("compute: request preempted by newer seek")
+	ErrPreempted error = preemptedError("compute: request preempted by newer seek")
 	// ErrSchedulerClosed is returned when the scheduler has been shut down.
 	ErrSchedulerClosed = errors.New("compute: scheduler closed")
 	// ErrStreamIdle indicates a paused stream timed out without playback cursor progress.
-	ErrStreamIdle = errors.New("compute: active stream idle timeout")
+	ErrStreamIdle error = streamIdleError("compute: active stream idle timeout")
 )
 
 // SegmentRequest describes a deterministic CMAF init (-1) or media (>=0) segment request.
@@ -235,6 +245,13 @@ func (st *activeStream) markPreempted() {
 	st.mu.Unlock()
 }
 
+func (st *activeStream) hasEmitted(segIdx int) bool {
+	st.mu.Lock()
+	_, ok := st.emitted[segIdx]
+	st.mu.Unlock()
+	return ok
+}
+
 func (st *activeStream) covers(segIdx int, lookahead int) bool {
 	select {
 	case <-st.done:
@@ -266,6 +283,17 @@ func (st *activeStream) covers(segIdx int, lookahead int) bool {
 	return segIdx <= high+lookahead
 }
 
+func pendingStartCovers(pendingKey streamIdentity, pendingStartSeg int, reqKey streamIdentity, reqSegIdx int, lookahead int) bool {
+	if pendingKey != reqKey {
+		return false
+	}
+	if reqSegIdx == -1 {
+		// Every newly launched stream emits init.mp4 (-1) first regardless of startSeg.
+		return true
+	}
+	return reqSegIdx >= pendingStartSeg && reqSegIdx <= pendingStartSeg+lookahead
+}
+
 type sessionState struct {
 	id           int64
 	holdsSlot    bool
@@ -273,6 +301,13 @@ type sessionState struct {
 	genCh        chan struct{}
 	pendingCount int
 	stream       *activeStream
+
+	// In-flight start tracking so concurrent cold-start requests for the same
+	// session and stream (e.g., init.mp4 + seg/0.m4s) coalesce instead of
+	// preempting each other.
+	pendingStreamKey streamIdentity
+	pendingStartSeg  int
+	pendingStartCh   chan struct{}
 }
 
 // Scheduler coordinates windowed CMAF transcoding across sessions with:
@@ -375,6 +410,7 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 		return data, nil
 	}
 
+	var checkedEvictedStream *activeStream
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -394,19 +430,49 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 		sess := s.sessions[req.SessionID]
 
 		// 1. In-window sequential playback on the session's existing active stream.
-		if sess != nil && sess.stream != nil && sess.stream.streamKey == sKey && sess.stream.covers(req.SegmentIndex, s.cfg.LookaheadSegments) {
+		if sess != nil && sess.stream != nil && sess.stream.streamKey == sKey {
 			st := sess.stream
+			if st.covers(req.SegmentIndex, s.cfg.LookaheadSegments) {
+				s.mu.Unlock()
+				st.advanceCursor(req.SegmentIndex)
+				data, ok, waitErr := s.waitForSegment(ctx, st, key)
+				if ok {
+					return data, nil
+				}
+				if waitErr != nil {
+					return nil, waitErr
+				}
+				// Stream ended cleanly before producing key; re-check cache or restart.
+				continue
+			}
+			// Guard against the race where st emitted key into segcache after our
+			// pre-lock cache check and before we acquired s.mu.
+			if st != checkedEvictedStream && st.hasEmitted(req.SegmentIndex) {
+				s.mu.Unlock()
+				if data, err := s.cache.Get(ctx, key); err == nil {
+					s.cacheHits.Add(1)
+					st.advanceCursor(req.SegmentIndex)
+					return data, nil
+				}
+				checkedEvictedStream = st
+				continue
+			}
+		}
+
+		// 1b. Same-session cold-start / in-flight start coalescing: if this session
+		// already has a stream start in flight for the same streamKey whose output
+		// window covers req.SegmentIndex (e.g., concurrent init.mp4 + seg/0.m4s),
+		// wait for that start to launch instead of preempting it.
+		if sess != nil && sess.pendingStartCh != nil && pendingStartCovers(sess.pendingStreamKey, sess.pendingStartSeg, sKey, req.SegmentIndex, s.cfg.LookaheadSegments) {
+			waitCh := sess.pendingStartCh
 			s.mu.Unlock()
-			st.advanceCursor(req.SegmentIndex)
-			data, ok, waitErr := s.waitForSegment(ctx, st, key)
-			if ok {
-				return data, nil
+			s.coalescedWaits.Add(1)
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
-			if waitErr != nil {
-				return nil, waitErr
-			}
-			// Stream ended cleanly before producing key; re-check cache or restart.
-			continue
 		}
 
 		// 2. Cross-user coalescing: reuse another active session's in-flight stream
@@ -455,6 +521,18 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 		myGenCh := sess.genCh
 		sess.pendingCount++
 
+		normalizedStartSeg := req.SegmentIndex
+		if normalizedStartSeg < 0 {
+			normalizedStartSeg = 0
+		}
+		if sess.pendingStartCh != nil {
+			close(sess.pendingStartCh)
+		}
+		myPendingStartCh := make(chan struct{})
+		sess.pendingStreamKey = sKey
+		sess.pendingStartSeg = normalizedStartSeg
+		sess.pendingStartCh = myPendingStartCh
+
 		oldStream := sess.stream
 		if oldStream != nil {
 			oldStream.markPreempted()
@@ -485,6 +563,10 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 		abortPending := func() {
 			s.mu.Lock()
 			sess.pendingCount--
+			if sess.pendingStartCh == myPendingStartCh {
+				close(sess.pendingStartCh)
+				sess.pendingStartCh = nil
+			}
 			s.maybeReleaseSlotLocked(sess)
 			if myStartCh != nil && s.starting[key] == myStartCh {
 				delete(s.starting, key)
@@ -595,6 +677,10 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 		st := newActiveStream(s.baseCtx, req.SessionID, sKey, startReq.SegmentIndex)
 		sess.stream = st
 		sess.pendingCount--
+		if sess.pendingStartCh == myPendingStartCh {
+			close(sess.pendingStartCh)
+			sess.pendingStartCh = nil
+		}
 		if s.byStream[sKey] == nil {
 			s.byStream[sKey] = make(map[*activeStream]struct{})
 		}
@@ -633,6 +719,10 @@ func (s *Scheduler) ReleaseSession(sessionID int64) {
 	sess.gen++
 	close(sess.genCh)
 	sess.genCh = make(chan struct{})
+	if sess.pendingStartCh != nil {
+		close(sess.pendingStartCh)
+		sess.pendingStartCh = nil
+	}
 	oldStream := sess.stream
 	if oldStream != nil {
 		oldStream.markPreempted()
@@ -660,6 +750,10 @@ func (s *Scheduler) Close() error {
 		sess.gen++
 		close(sess.genCh)
 		sess.genCh = make(chan struct{})
+		if sess.pendingStartCh != nil {
+			close(sess.pendingStartCh)
+			sess.pendingStartCh = nil
+		}
 		if sess.stream != nil {
 			sess.stream.cancel()
 		}

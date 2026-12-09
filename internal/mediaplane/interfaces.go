@@ -20,16 +20,19 @@ const (
 
 // Sentinel errors returned by mediaplane operations and mapped to HTTP status codes.
 var (
-	ErrUnauthorized   = errors.New("mediaplane: unauthorized")
-	ErrForbidden      = errors.New("mediaplane: forbidden")
-	ErrTicketRevoked  = errors.New("mediaplane: ticket revoked")
-	ErrAssetNotFound  = errors.New("mediaplane: asset not found")
-	ErrBlobNotFound   = errors.New("mediaplane: blob not found")
-	ErrTrackNotFound  = errors.New("mediaplane: track not found")
-	ErrInvalidRequest = errors.New("mediaplane: invalid request")
-	ErrInvalidSegment = errors.New("mediaplane: invalid segment")
-	ErrPoolExhausted  = errors.New("mediaplane: transcode pool exhausted")
-	ErrNoTranscoder   = errors.New("mediaplane: transcode provider unavailable")
+	ErrUnauthorized      = errors.New("mediaplane: unauthorized")
+	ErrForbidden         = errors.New("mediaplane: forbidden")
+	ErrTicketRevoked     = errors.New("mediaplane: ticket revoked")
+	ErrAssetNotFound     = errors.New("mediaplane: asset not found")
+	ErrBlobNotFound      = errors.New("mediaplane: blob not found")
+	ErrTrackNotFound     = errors.New("mediaplane: track not found")
+	ErrInvalidRequest    = errors.New("mediaplane: invalid request")
+	ErrInvalidSegment    = errors.New("mediaplane: invalid segment")
+	ErrPoolExhausted     = errors.New("mediaplane: transcode pool exhausted")
+	ErrNoTranscoder      = errors.New("mediaplane: transcode provider unavailable")
+	ErrRequestPreempted  = errors.New("mediaplane: request preempted")
+	ErrStreamIdle        = errors.New("mediaplane: stream idle timeout")
+	ErrWorkerUnavailable = errors.New("mediaplane: no matching worker available")
 )
 
 // AssetMeta describes the immutable, protocol-neutral technical metadata of a
@@ -166,4 +169,25 @@ type poolExhaustedError interface {
 type retryAfterError interface {
 	error
 	RetryAfterSeconds() int
+}
+
+// requestPreemptedError allows decoupled compute providers to signal that a
+// segment request was superseded by a newer seek on the same session.
+type requestPreemptedError interface {
+	error
+	RequestPreempted() bool
+}
+
+// streamIdleError allows decoupled compute providers to signal an idle transcode
+// stream timeout without importing mediaplane directly.
+type streamIdleError interface {
+	error
+	StreamIdle() bool
+}
+
+// workerUnavailableError allows decoupled compute providers to signal that no
+// matching remote worker is currently available.
+type workerUnavailableError interface {
+	error
+	WorkerUnavailable() bool
 }

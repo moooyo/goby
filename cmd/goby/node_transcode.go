@@ -210,10 +210,18 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 
 	data, err := a.scheduler.FetchSegment(ctx, segReq)
 	if err != nil {
-		if errors.Is(err, compute.ErrPoolBusy) {
+		switch {
+		case errors.Is(err, compute.ErrPoolBusy):
 			return nil, poolBusyError{err: err, retryAfterSec: 2}
+		case errors.Is(err, compute.ErrPreempted):
+			return nil, fmt.Errorf("%w: %w", mediaplane.ErrRequestPreempted, err)
+		case errors.Is(err, compute.ErrStreamIdle):
+			return nil, fmt.Errorf("%w: %w", mediaplane.ErrStreamIdle, err)
+		case errors.Is(err, compute.ErrNoMatchingWorker):
+			return nil, fmt.Errorf("%w: %w", mediaplane.ErrWorkerUnavailable, err)
+		default:
+			return nil, err
 		}
-		return nil, err
 	}
 	return data, nil
 }

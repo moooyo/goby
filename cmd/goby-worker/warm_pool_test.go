@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -136,6 +137,81 @@ func runTestWarmHelperProcess() int {
 					_ = helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, initSeg)
 				}
 				return 42
+
+			case strings.HasPrefix(job.JobID, "stall-stdin-"):
+				// Emit init + frag[0] so ExecuteWindow enters streaming, then stop
+				// draining inCh (filling the OS stdin pipe) while flooding stdout
+				// to simulate a 4-way wedged helper until SIGKILL.
+				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 2, 4000)
+				if err != nil {
+					return 15
+				}
+				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, initSeg); err != nil {
+					return 16
+				}
+				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, frags[0]); err != nil {
+					return 17
+				}
+				flood := make([]byte, 16*1024)
+				// Valid 16 KiB MP4 'free' box so the CMAF parser stays alive while stdout floods.
+				flood[2] = 0x40
+				copy(flood[4:8], "free")
+				for {
+					if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, flood); err != nil {
+						return 18
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+
+			case strings.HasPrefix(job.JobID, "flood-stdout-cancel-"):
+				// Continuously flood stdout while still observing stdin cancel/input,
+				// verifying handleCancel drains h.frames so stdout never stalls.
+				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 3, 4000)
+				if err != nil {
+					return 19
+				}
+				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, initSeg); err != nil {
+					return 20
+				}
+				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, frags[0]); err != nil {
+					return 21
+				}
+				canceled := false
+				sent := int64(1)
+				for !canceled {
+					for !canceled {
+						select {
+						case m, ok := <-inCh:
+							if !ok || m.err != nil {
+								return 0
+							}
+							switch m.frame.Type {
+							case helperwire.MsgJobCancel:
+								canceled = true
+							case helperwire.MsgShutdown:
+								return 0
+							}
+						default:
+							goto emitMore
+						}
+					}
+				emitMore:
+					if canceled {
+						break
+					}
+					if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, frags[1]); err != nil {
+						return 22
+					}
+					sent++
+					time.Sleep(2 * time.Millisecond)
+				}
+				if err := helperwire.WriteJSON(bw, helperwire.MsgJobDone, helperwire.JobDonePayload{
+					JobID:    job.JobID,
+					Canceled: true,
+					Frames:   sent,
+				}); err != nil {
+					return 23
+				}
 
 			case strings.HasPrefix(job.JobID, "stream-cancel-"):
 				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 20, 4000)
@@ -584,6 +660,197 @@ func TestWarmPoolFastSeekCancelKeepsHelperWarm(t *testing.T) {
 	pidLog := readHelperPIDLog(t, logPath)
 	if pidLog["stream-cancel-1"] != firstPID || pidLog["after-cancel-1"] != firstPID {
 		t.Fatalf("expected identical PID in log, got %+v", pidLog)
+	}
+}
+
+type trackingChunkReader struct {
+	remaining int
+	readCount atomic.Int64
+}
+
+func (r *trackingChunkReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if n > r.remaining {
+		n = r.remaining
+	}
+	r.remaining -= n
+	r.readCount.Add(1)
+	return n, nil
+}
+
+func TestWarmPoolCancelDeadlockFullStdinKillsAndRespawns(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "helper-jobs.log")
+	cacheDir := filepath.Join(tmpDir, "gpu-cache")
+
+	t.Setenv(envWantWarmHelper, "1")
+	t.Setenv(envWarmHelperLog, logPath)
+
+	const cancelTimeout = 150 * time.Millisecond
+	pool := NewWarmPoolExecutor(WarmPoolConfig{
+		HelperBin:        os.Args[0],
+		HelperArgs:       []string{"-test.run=^TestWarmHelperSubprocess$"},
+		PoolSize:         1,
+		MaxJobsPerHelper: 256,
+		StartupTimeout:   5 * time.Second,
+		CancelTimeout:    cancelTimeout,
+		CacheDir:         cacheDir,
+		Hardware: ffmpeg.HardwareMatrix{
+			Backend:    ffmpeg.BackendVAAPI,
+			DevicePath: "/dev/dri/renderD128",
+			Encode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
+			Decode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
+			Filters:    ffmpeg.FilterCap{ScaleVAAPI: true},
+		},
+		Logger: testLogger(),
+	})
+
+	startCtx, startCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer startCancel()
+	if err := pool.Start(startCtx); err != nil {
+		t.Fatalf("WarmPoolExecutor.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		_ = pool.Close(closeCtx)
+	})
+
+	initialPIDs := pool.ActiveHelperPIDs()
+	if len(initialPIDs) != 1 {
+		t.Fatalf("expected 1 active helper PID, got %v", initialPIDs)
+	}
+	wedgedPID := initialPIDs[0]
+
+	// Record baseline goroutine count after pool startup has settled.
+	runtime.GC()
+	baselineGoroutines := runtime.NumGoroutine()
+
+	// Feed 16 MiB via demux_stream while stall-stdin stops draining stdin,
+	// filling the helper's channel + OS stdin pipe so inputPump blocks inside
+	// write(h.stdin) while holding h.stdinMu.
+	reader := &trackingChunkReader{remaining: 16 << 20}
+	jobCtx, jobCancel := context.WithCancel(context.Background())
+	defer jobCancel()
+
+	gotSeg0 := make(chan struct{})
+	var gotSeg0Once sync.Once
+	execErrCh := make(chan error, 1)
+	go func() {
+		job := makeWindowJob("stall-stdin-deadlock-1", inputModeDemuxStream, 0, 10)
+		execErrCh <- pool.ExecuteWindow(jobCtx, job, reader, func(f workerwire.SegmentFrame) error {
+			if f.Index == 0 {
+				gotSeg0Once.Do(func() { close(gotSeg0) })
+			}
+			return nil
+		})
+	}()
+
+	select {
+	case <-gotSeg0:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for segment 0 from stall-stdin helper")
+	}
+
+	// Wait until inputPump has pumped > 4 MiB (>64 chunks) and stalled on the full OS stdin pipe.
+	waitForCondition(t, 5*time.Second, "inputPump stalled on full stdin pipe", func() bool {
+		c1 := reader.readCount.Load()
+		if c1 < 64 {
+			return false
+		}
+		time.Sleep(30 * time.Millisecond)
+		return reader.readCount.Load() == c1
+	})
+
+	cancelAt := time.Now()
+	jobCancel()
+
+	var execErr error
+	select {
+	case execErr = <-execErrCh:
+	case <-time.After(cancelTimeout + 2*time.Second):
+		t.Fatalf("ExecuteWindow deadlocked past CancelTimeout (%s)", cancelTimeout)
+	}
+	cancelElapsed := time.Since(cancelAt)
+
+	if !errors.Is(execErr, context.Canceled) {
+		t.Fatalf("ExecuteWindow error = %v, want context.Canceled", execErr)
+	}
+	if cancelElapsed > cancelTimeout+750*time.Millisecond {
+		t.Fatalf("ExecuteWindow took %s after cancel, want <= %s", cancelElapsed, cancelTimeout+750*time.Millisecond)
+	}
+
+	// Wedged helper must be retired, slot released (Busy==0), and fresh helper respawned.
+	waitForCondition(t, 5*time.Second, "respawned helper after wedged cancel", func() bool {
+		st := pool.Stats()
+		pids := pool.ActiveHelperPIDs()
+		return st.Busy == 0 && st.WarmReady == 1 && st.Respawns >= 1 && len(pids) == 1 && pids[0] != wedgedPID
+	})
+
+	// Follow-up job must succeed cleanly on the freshly respawned helper.
+	nextCtx, nextCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer nextCancel()
+	var nextFrames int
+	if err := pool.ExecuteWindow(nextCtx, makeWindowJob("post-deadlock-1", inputModeDemuxStream, 0, 3), bytes.NewReader([]byte("fresh-demux")), func(workerwire.SegmentFrame) error {
+		nextFrames++
+		return nil
+	}); err != nil {
+		t.Fatalf("follow-up job after wedged helper kill failed: %v", err)
+	}
+	if nextFrames != 4 {
+		t.Fatalf("follow-up job emitted %d frames, want 4", nextFrames)
+	}
+	if got := pool.LastHelperPID(); got <= 0 || got == wedgedPID {
+		t.Fatalf("follow-up job PID = %d, want freshly respawned PID != %d", got, wedgedPID)
+	}
+
+	// Verify zero leaked goroutines (inputPump, cancelSent, readLoop all exited).
+	waitForCondition(t, 2*time.Second, "goroutine count returns to baseline", func() bool {
+		runtime.GC()
+		return runtime.NumGoroutine() <= baselineGoroutines+2
+	})
+}
+
+func TestWarmPoolCancelDrainsStdoutFloodKeepsHelperWarm(t *testing.T) {
+	pool, _ := newTestWarmPool(t, 1, 256, nil)
+	initialPIDs := pool.ActiveHelperPIDs()
+	if len(initialPIDs) != 1 {
+		t.Fatalf("expected 1 active helper PID, got %v", initialPIDs)
+	}
+	initialPID := initialPIDs[0]
+
+	jobCtx, jobCancel := context.WithCancel(context.Background())
+	defer jobCancel()
+
+	reader := &trackingChunkReader{remaining: 512 << 10}
+	var cancelAt time.Time
+	var cancelOnce sync.Once
+	job := makeWindowJob("flood-stdout-cancel-1", inputModeDemuxStream, 0, 10)
+	err := pool.ExecuteWindow(jobCtx, job, reader, func(f workerwire.SegmentFrame) error {
+		if f.Index == 0 {
+			cancelOnce.Do(func() {
+				cancelAt = time.Now()
+				jobCancel()
+			})
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ExecuteWindow error = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(cancelAt); elapsed > 500*time.Millisecond {
+		t.Fatalf("cancel under stdout flood took %s, want <= 500ms", elapsed)
+	}
+
+	st := pool.Stats()
+	if st.FastCancels != 1 || st.Respawns != 0 || st.Busy != 0 || st.WarmReady != 1 {
+		t.Fatalf("expected clean fast cancel keeping helper warm, got %+v", st)
+	}
+	if got := pool.LastHelperPID(); got != initialPID {
+		t.Fatalf("LastHelperPID = %d, want %d", got, initialPID)
 	}
 }
 

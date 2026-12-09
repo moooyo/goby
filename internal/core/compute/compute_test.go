@@ -689,6 +689,211 @@ func TestSchedulerCrossUserPoolSaturationReturnsErrPoolBusy(t *testing.T) {
 	}
 }
 
+func TestSchedulerColdStartInitAndSeg0NoSelfPreemption(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Case 1: init.mp4 (-1) and seg/0.m4s (0) arrive concurrently on a cold session
+	// while the initial stream is starting (including under slot contention so
+	// sess.stream == nil and sess.pendingCount == 1 when the second request hits).
+	t.Run("concurrent_init_and_seg0_coalesce_without_preemption", func(t *testing.T) {
+		cache, err := segcache.NewRingStore(16<<20, "")
+		if err != nil {
+			t.Fatalf("NewRingStore: %v", err)
+		}
+		runner := newSyntheticStreamRunner(20, 15*time.Millisecond)
+		sched, err := NewScheduler(runner, cache, SchedulerConfig{
+			MaxPoolSlots:      1,
+			QueueTimeout:      2 * time.Second,
+			SeekDebounce:      80 * time.Millisecond,
+			LookaheadSegments: 6,
+			IdleTimeout:       5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewScheduler: %v", err)
+		}
+		defer sched.Close()
+
+		// Occupy the single slot briefly with another session so cold-start request A
+		// stays in acquireSlot (sess.stream == nil, sess.pendingCount == 1) when
+		// request B arrives for the same session.
+		if _, err := sched.FetchSegment(ctx, SegmentRequest{
+			SessionID:      900,
+			AssetID:        900,
+			MediaRevision:  1,
+			ProfileHash:    "1080p-h264-aac",
+			Track:          "muxed",
+			SegmentIndex:   0,
+			GridDurationMS: 4000,
+			Mode:           ModeWindowCMAF,
+		}); err != nil {
+			t.Fatalf("blocker session: %v", err)
+		}
+
+		startsBefore := runner.starts.Load()
+		type fetchRes struct {
+			data []byte
+			err  error
+		}
+		initCh := make(chan fetchRes, 1)
+		seg0Ch := make(chan fetchRes, 1)
+		seg1Ch := make(chan fetchRes, 1)
+
+		baseReq := SegmentRequest{
+			SessionID:      42,
+			AssetID:        4200,
+			MediaRevision:  1,
+			ProfileHash:    "1080p-h264-aac",
+			Track:          "muxed",
+			GridDurationMS: 4000,
+			Mode:           ModeWindowCMAF,
+		}
+
+		go func() {
+			r := baseReq
+			r.SegmentIndex = -1
+			d, e := sched.FetchSegment(ctx, r)
+			initCh <- fetchRes{data: d, err: e}
+		}()
+
+		// Let init.mp4 enter pending state before firing seg/0.m4s and seg/1.m4s.
+		time.Sleep(15 * time.Millisecond)
+
+		go func() {
+			r := baseReq
+			r.SegmentIndex = 0
+			d, e := sched.FetchSegment(ctx, r)
+			seg0Ch <- fetchRes{data: d, err: e}
+		}()
+		go func() {
+			r := baseReq
+			r.SegmentIndex = 1
+			d, e := sched.FetchSegment(ctx, r)
+			seg1Ch <- fetchRes{data: d, err: e}
+		}()
+
+		// Give seg/0 and seg/1 time to coalesce onto init's pendingStartCh, then free the slot.
+		time.Sleep(25 * time.Millisecond)
+		sched.ReleaseSession(900)
+
+		initRes := <-initCh
+		seg0Res := <-seg0Ch
+		seg1Res := <-seg1Ch
+
+		if initRes.err != nil || string(initRes.data) != "init:a4200:1080p-h264-aac" {
+			t.Fatalf("init.mp4 failed: data=%q err=%v", string(initRes.data), initRes.err)
+		}
+		if seg0Res.err != nil || string(seg0Res.data) != "seg:a4200:1080p-h264-aac:0" {
+			t.Fatalf("seg/0.m4s failed: data=%q err=%v", string(seg0Res.data), seg0Res.err)
+		}
+		if seg1Res.err != nil || string(seg1Res.data) != "seg:a4200:1080p-h264-aac:1" {
+			t.Fatalf("seg/1.m4s failed: data=%q err=%v", string(seg1Res.data), seg1Res.err)
+		}
+
+		if delta := runner.starts.Load() - startsBefore; delta != 1 {
+			t.Fatalf("expected exactly 1 stream start for concurrent init+seg0+seg1, got %d", delta)
+		}
+		stats := sched.Stats()
+		if stats.Preemptions != 0 {
+			t.Fatalf("expected 0 preemptions on cold-start init+seg0+seg1, got %d", stats.Preemptions)
+		}
+		if stats.CoalescedWaits < 2 {
+			t.Fatalf("expected >= 2 coalesced waits, got %d", stats.CoalescedWaits)
+		}
+	})
+
+	// Case 2: Reverse order (seg/0.m4s arrives before init.mp4) and repeated race stress.
+	t.Run("reverse_order_seg0_then_init_and_genuine_seek_still_preempts", func(t *testing.T) {
+		cache, err := segcache.NewRingStore(16<<20, "")
+		if err != nil {
+			t.Fatalf("NewRingStore: %v", err)
+		}
+		runner := newSyntheticStreamRunner(100, 10*time.Millisecond)
+		sched, err := NewScheduler(runner, cache, SchedulerConfig{
+			MaxPoolSlots:      4,
+			QueueTimeout:      2 * time.Second,
+			SeekDebounce:      15 * time.Millisecond,
+			LookaheadSegments: 6,
+			IdleTimeout:       5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewScheduler: %v", err)
+		}
+		defer sched.Close()
+
+		for round := 0; round < 5; round++ {
+			sessID := int64(500 + round)
+			assetID := int64(5000 + round)
+			startsBefore := runner.starts.Load()
+			preemptsBefore := sched.Stats().Preemptions
+
+			var wg sync.WaitGroup
+			var seg0Err, initErr error
+			var seg0Data, initData []byte
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				seg0Data, seg0Err = sched.FetchSegment(ctx, SegmentRequest{
+					SessionID:      sessID,
+					AssetID:        assetID,
+					MediaRevision:  1,
+					ProfileHash:    "720p-h264-aac",
+					Track:          "muxed",
+					SegmentIndex:   0,
+					GridDurationMS: 4000,
+					Mode:           ModeWindowCMAF,
+				})
+			}()
+			go func() {
+				defer wg.Done()
+				initData, initErr = sched.FetchSegment(ctx, SegmentRequest{
+					SessionID:      sessID,
+					AssetID:        assetID,
+					MediaRevision:  1,
+					ProfileHash:    "720p-h264-aac",
+					Track:          "muxed",
+					SegmentIndex:   -1,
+					GridDurationMS: 4000,
+					Mode:           ModeWindowCMAF,
+				})
+			}()
+			wg.Wait()
+
+			if seg0Err != nil || string(seg0Data) != fmt.Sprintf("seg:a%d:720p-h264-aac:0", assetID) {
+				t.Fatalf("round %d seg0: data=%q err=%v", round, string(seg0Data), seg0Err)
+			}
+			if initErr != nil || string(initData) != fmt.Sprintf("init:a%d:720p-h264-aac", assetID) {
+				t.Fatalf("round %d init: data=%q err=%v", round, string(initData), initErr)
+			}
+			if delta := runner.starts.Load() - startsBefore; delta != 1 {
+				t.Fatalf("round %d expected 1 runner start, got %d", round, delta)
+			}
+			if pDelta := sched.Stats().Preemptions - preemptsBefore; pDelta != 0 {
+				t.Fatalf("round %d expected 0 preemptions, got %d", round, pDelta)
+			}
+
+			// Genuine seek far outside LookaheadSegments (0 -> 50) MUST still preempt cleanly.
+			seg50, err := sched.FetchSegment(ctx, SegmentRequest{
+				SessionID:      sessID,
+				AssetID:        assetID,
+				MediaRevision:  1,
+				ProfileHash:    "720p-h264-aac",
+				Track:          "muxed",
+				SegmentIndex:   50,
+				GridDurationMS: 4000,
+				Mode:           ModeWindowCMAF,
+			})
+			if err != nil || string(seg50) != fmt.Sprintf("seg:a%d:720p-h264-aac:50", assetID) {
+				t.Fatalf("round %d genuine seek to seg 50 failed: data=%q err=%v", round, string(seg50), err)
+			}
+			if pDelta := sched.Stats().Preemptions - preemptsBefore; pDelta < 1 {
+				t.Fatalf("round %d expected genuine seek seg 0->50 to preempt old stream, preemptions delta=%d", round, pDelta)
+			}
+			sched.ReleaseSession(sessID)
+		}
+	})
+}
+
 func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
