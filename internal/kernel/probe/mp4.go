@@ -491,7 +491,15 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 			case "dvcC", "dvvC", "dvwC", "mdcv", "clli", "sinf":
 				return false
 			case "fiel":
-				if len(child.payload) < 1 || child.payload[0] != 1 {
+				if len(child.payload) < 1 {
+					return false
+				}
+				switch child.payload[0] {
+				case 1:
+					stream.Interlaced = false
+				case 2:
+					stream.Interlaced = true
+				default:
 					return false
 				}
 			case "colr":

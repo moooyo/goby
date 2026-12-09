@@ -9,57 +9,77 @@ import (
 )
 
 const (
-	mkvIDHeader             = 0x1A45DFA3
-	mkvIDDocType            = 0x4282
-	mkvIDSegment            = 0x18538067
-	mkvIDSeekHead           = 0x114D9B74
-	mkvIDSeek               = 0x4DBB
-	mkvIDSeekID             = 0x53AB
-	mkvIDSeekPosition       = 0x53AC
-	mkvIDInfo               = 0x1549A966
-	mkvIDTimestampScale     = 0x2AD7B1
-	mkvIDDuration           = 0x4489
-	mkvIDTracks             = 0x1654AE6B
-	mkvIDTrackEntry         = 0xAE
-	mkvIDTrackNumber        = 0xD7
-	mkvIDTrackType          = 0x83
-	mkvIDDefaultDuration    = 0x23E383
-	mkvIDLanguage           = 0x22B59C
-	mkvIDLanguageBCP47      = 0x22B59D
-	mkvIDCodecID            = 0x86
-	mkvIDCodecPrivate       = 0x63A2
-	mkvIDContentEncodings   = 0x6D80
-	mkvIDVideo              = 0xE0
-	mkvIDPixelWidth         = 0xB0
-	mkvIDPixelHeight        = 0xBA
-	mkvIDColour             = 0x55B0
-	mkvIDMatrixCoeffs       = 0x55B1
-	mkvIDColorRange         = 0x55B9
-	mkvIDTransferChars      = 0x55BA
-	mkvIDPrimaries          = 0x55BB
-	mkvIDAudio              = 0xE1
-	mkvIDSamplingFreq       = 0xB5
-	mkvIDOutputSamplingFreq = 0x78B5
-	mkvIDChannels           = 0x9F
-	mkvIDBitDepth           = 0x6264
-	mkvIDCues               = 0x1C53BB6B
-	mkvIDCuePoint           = 0xBB
-	mkvIDCueTime            = 0xB3
-	mkvIDCueTrackPositions  = 0xB7
-	mkvIDCueTrack           = 0xF7
-	mkvIDCueClusterPosition = 0xF1
-	mkvIDCluster            = 0x1F43B675
-	mkvIDClusterTimestamp   = 0xE7
-	mkvIDSimpleBlock        = 0xA3
-	mkvIDBlockGroup         = 0xA0
-	mkvIDBlock              = 0xA1
-	mkvIDBlockDuration      = 0x9B
-	mkvIDReferenceBlock     = 0xFB
-	mkvIDChapters           = 0x1043A770
-	mkvIDAttachments        = 0x1941A469
-	mkvIDTags               = 0x1254C367
-	mkvIDVoid               = 0xEC
-	mkvIDCRC32              = 0xBF
+	mkvIDHeader              = 0x1A45DFA3
+	mkvIDDocType             = 0x4282
+	mkvIDSegment             = 0x18538067
+	mkvIDSeekHead            = 0x114D9B74
+	mkvIDSeek                = 0x4DBB
+	mkvIDSeekID              = 0x53AB
+	mkvIDSeekPosition        = 0x53AC
+	mkvIDInfo                = 0x1549A966
+	mkvIDTimestampScale      = 0x2AD7B1
+	mkvIDDuration            = 0x4489
+	mkvIDTracks              = 0x1654AE6B
+	mkvIDTrackEntry          = 0xAE
+	mkvIDTrackNumber         = 0xD7
+	mkvIDTrackType           = 0x83
+	mkvIDDefaultDuration     = 0x23E383
+	mkvIDLanguage            = 0x22B59C
+	mkvIDLanguageBCP47       = 0x22B59D
+	mkvIDCodecID             = 0x86
+	mkvIDCodecPrivate        = 0x63A2
+	mkvIDBlockAddMapping     = 0x41E4
+	mkvIDBlockAddIDType      = 0x41E7
+	mkvIDBlockAddIDExtraData = 0x41ED
+	mkvIDContentEncodings    = 0x6D80
+	mkvIDContentEncoding     = 0x6240
+	mkvIDContentEncodingType = 0x5033
+	mkvIDContentCompression  = 0x5034
+	mkvIDContentEncryption   = 0x5035
+	mkvIDVideo               = 0xE0
+	mkvIDPixelWidth          = 0xB0
+	mkvIDPixelHeight         = 0xBA
+	mkvIDColour              = 0x55B0
+	mkvIDMatrixCoeffs        = 0x55B1
+	mkvIDColorRange          = 0x55B9
+	mkvIDTransferChars       = 0x55BA
+	mkvIDPrimaries           = 0x55BB
+	mkvIDMaxCLL              = 0x55BC
+	mkvIDMaxFALL             = 0x55BD
+	mkvIDMasteringMetadata   = 0x55D0
+	mkvIDPrimaryRX           = 0x55D1
+	mkvIDPrimaryRY           = 0x55D2
+	mkvIDPrimaryGX           = 0x55D3
+	mkvIDPrimaryGY           = 0x55D4
+	mkvIDPrimaryBX           = 0x55D5
+	mkvIDPrimaryBY           = 0x55D6
+	mkvIDWhitePointX         = 0x55D7
+	mkvIDWhitePointY         = 0x55D8
+	mkvIDLuminanceMax        = 0x55D9
+	mkvIDLuminanceMin        = 0x55DA
+	mkvIDAudio               = 0xE1
+	mkvIDSamplingFreq        = 0xB5
+	mkvIDOutputSamplingFreq  = 0x78B5
+	mkvIDChannels            = 0x9F
+	mkvIDBitDepth            = 0x6264
+	mkvIDCues                = 0x1C53BB6B
+	mkvIDCuePoint            = 0xBB
+	mkvIDCueTime             = 0xB3
+	mkvIDCueTrackPositions   = 0xB7
+	mkvIDCueTrack            = 0xF7
+	mkvIDCueClusterPosition  = 0xF1
+	mkvIDCluster             = 0x1F43B675
+	mkvIDClusterTimestamp    = 0xE7
+	mkvIDSimpleBlock         = 0xA3
+	mkvIDBlockGroup          = 0xA0
+	mkvIDBlock               = 0xA1
+	mkvIDBlockDuration       = 0x9B
+	mkvIDReferenceBlock      = 0xFB
+	mkvIDChapters            = 0x1043A770
+	mkvIDAttachments         = 0x1941A469
+	mkvIDTags                = 0x1254C367
+	mkvIDVoid                = 0xEC
+	mkvIDCRC32               = 0xBF
 )
 
 // MKVLacingMode identifies the Matroska block lacing mode (RFC 9559 Section 10.3).
@@ -559,23 +579,30 @@ func parseMKVTracksBox(data []byte, timestampScale uint64, videoTrackIdx, audioT
 
 func parseMKVTrackEntryBox(data []byte, timestampScale uint64, wantVideo bool) (*mkvTrackInfo, error) {
 	var (
-		trackNumber  uint64
-		trackType    uint64
-		defaultDurNs uint64
-		language     string
-		langBCP47    string
-		codecID      string
-		codecPrivate []byte
-		videoPayload []byte
-		audioPayload []byte
-		encrypted    bool
+		trackNumber           uint64
+		trackType             uint64
+		defaultDurNs          uint64
+		language              string
+		langBCP47             string
+		codecID               string
+		codecPrivate          []byte
+		videoPayload          []byte
+		audioPayload          []byte
+		dvConfigBoxType       string
+		dvConfigPayload       []byte
+		contentEncodingReason string
 	)
 
 	ok := walkEBML(data, func(id uint32, payload []byte) bool {
 		switch id {
 		case mkvIDContentEncodings:
-			encrypted = true
+			contentEncodingReason = classifyMKVContentEncodings(payload)
 			return false
+		case mkvIDBlockAddMapping:
+			if boxType, dvData := parseMKVBlockAddMappingDV(payload); boxType != "" {
+				dvConfigBoxType = boxType
+				dvConfigPayload = dvData
+			}
 		case mkvIDTrackNumber:
 			if v, ok := ebmlUint(payload); ok {
 				trackNumber = v
@@ -603,8 +630,8 @@ func parseMKVTrackEntryBox(data []byte, timestampScale uint64, wantVideo bool) (
 		}
 		return true
 	})
-	if encrypted {
-		return nil, ErrFallback{Reason: "mkv_encrypted"}
+	if contentEncodingReason != "" {
+		return nil, ErrFallback{Reason: contentEncodingReason}
 	}
 	if !ok || trackNumber == 0 || codecID == "" {
 		return nil, ErrFallback{Reason: "mkv_invalid_track_entry"}
@@ -621,6 +648,8 @@ func parseMKVTrackEntryBox(data []byte, timestampScale uint64, wantVideo bool) (
 		}
 		var pixelW, pixelH uint16
 		var colorInfo *ColorInfo
+		var masteringDisplay []byte
+		var contentLightLevel []byte
 		if len(videoPayload) > 0 {
 			walkEBML(videoPayload, func(vid uint32, vp []byte) bool {
 				switch vid {
@@ -635,6 +664,8 @@ func parseMKVTrackEntryBox(data []byte, timestampScale uint64, wantVideo bool) (
 				case mkvIDColour:
 					ci := &ColorInfo{}
 					var hasAny bool
+					var maxCLL, maxFALL uint64
+					var hasCLL bool
 					walkEBML(vp, func(cid uint32, cp []byte) bool {
 						switch cid {
 						case mkvIDPrimaries:
@@ -657,11 +688,31 @@ func parseMKVTrackEntryBox(data []byte, timestampScale uint64, wantVideo bool) (
 								ci.FullRange = v == 2
 								hasAny = true
 							}
+						case mkvIDMaxCLL:
+							if v, ok := ebmlUint(cp); ok {
+								maxCLL = v
+								hasCLL = true
+							}
+						case mkvIDMaxFALL:
+							if v, ok := ebmlUint(cp); ok {
+								maxFALL = v
+								hasCLL = true
+							}
+						case mkvIDMasteringMetadata:
+							if mdcv := parseMKVMasteringMetadata(cp); len(mdcv) == 24 {
+								masteringDisplay = mdcv
+							}
 						}
 						return true
 					})
 					if hasAny {
 						colorInfo = ci
+					}
+					if hasCLL && (maxCLL > 0 || maxFALL > 0) {
+						clli := make([]byte, 4)
+						binary.BigEndian.PutUint16(clli[0:2], uint16(min(maxCLL, math.MaxUint16)))
+						binary.BigEndian.PutUint16(clli[2:4], uint16(min(maxFALL, math.MaxUint16)))
+						contentLightLevel = clli
 					}
 				}
 				return true
@@ -677,12 +728,16 @@ func parseMKVTrackEntryBox(data []byte, timestampScale uint64, wantVideo bool) (
 		}
 
 		cfg := TrackConfig{
-			Timescale:   videoTS,
-			Language:    lang,
-			Width:       pixelW,
-			Height:      pixelH,
-			ColorInfo:   colorInfo,
-			CodecConfig: codecPrivate,
+			Timescale:         videoTS,
+			Language:          lang,
+			Width:             pixelW,
+			Height:            pixelH,
+			ColorInfo:         colorInfo,
+			MasteringDisplay:  masteringDisplay,
+			ContentLightLevel: contentLightLevel,
+			DVConfigBoxType:   dvConfigBoxType,
+			DVConfig:          dvConfigPayload,
+			CodecConfig:       codecPrivate,
 		}
 		switch codecID {
 		case "V_MPEG4/ISO/AVC":
@@ -847,6 +902,158 @@ func parseMKVTrackEntryBox(data []byte, timestampScale uint64, wantVideo bool) (
 		defaultDurNs:    defaultDurNs,
 		needFrameConfig: needFrameConfig,
 	}, nil
+}
+
+func classifyMKVContentEncodings(data []byte) string {
+	hasEncryption := false
+	hasCompression := false
+	hasAnyEncoding := false
+	ok := walkEBML(data, func(id uint32, payload []byte) bool {
+		if id != mkvIDContentEncoding {
+			return true
+		}
+		hasAnyEncoding = true
+		var (
+			encType uint64
+			sawType bool
+			sawComp bool
+			sawEnc  bool
+		)
+		if !walkEBML(payload, func(cid uint32, cp []byte) bool {
+			switch cid {
+			case mkvIDContentEncodingType:
+				if v, ok := ebmlUint(cp); ok {
+					encType = v
+					sawType = true
+				}
+			case mkvIDContentCompression:
+				sawComp = true
+			case mkvIDContentEncryption:
+				sawEnc = true
+			}
+			return true
+		}) {
+			return false
+		}
+		if sawEnc || (sawType && encType == 1) {
+			hasEncryption = true
+		} else if sawComp || (sawType && encType == 0) {
+			hasCompression = true
+		} else {
+			// Matroska spec default for ContentEncodingType is 0 (Compression).
+			hasCompression = true
+		}
+		return true
+	})
+	if !ok || !hasAnyEncoding || hasEncryption {
+		return "mkv_encrypted"
+	}
+	if hasCompression {
+		return "mkv_compressed_track"
+	}
+	return "mkv_encrypted"
+}
+
+func parseMKVMasteringMetadata(data []byte) []byte {
+	var (
+		rx, ry, gx, gy, bx, by, wx, wy float64
+		lumMax, lumMin                 float64
+		hasAny                         bool
+	)
+	walkEBML(data, func(id uint32, p []byte) bool {
+		v, ok := ebmlFloat(p)
+		if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
+			return true
+		}
+		switch id {
+		case mkvIDPrimaryRX:
+			rx, hasAny = v, true
+		case mkvIDPrimaryRY:
+			ry, hasAny = v, true
+		case mkvIDPrimaryGX:
+			gx, hasAny = v, true
+		case mkvIDPrimaryGY:
+			gy, hasAny = v, true
+		case mkvIDPrimaryBX:
+			bx, hasAny = v, true
+		case mkvIDPrimaryBY:
+			by, hasAny = v, true
+		case mkvIDWhitePointX:
+			wx, hasAny = v, true
+		case mkvIDWhitePointY:
+			wy, hasAny = v, true
+		case mkvIDLuminanceMax:
+			lumMax, hasAny = v, true
+		case mkvIDLuminanceMin:
+			lumMin, hasAny = v, true
+		}
+		return true
+	})
+	if !hasAny {
+		return nil
+	}
+	scaleChroma := func(v float64) uint16 {
+		if v <= 0 {
+			return 0
+		}
+		scaled := math.Round(v * 50000.0)
+		if scaled > math.MaxUint16 {
+			return math.MaxUint16
+		}
+		return uint16(scaled)
+	}
+	scaleLum := func(v float64) uint32 {
+		if v <= 0 {
+			return 0
+		}
+		scaled := math.Round(v * 10000.0)
+		if scaled > math.MaxUint32 {
+			return math.MaxUint32
+		}
+		return uint32(scaled)
+	}
+	// ISO/IEC 14496-12 mdcv primary order is G, B, R (matching SMPTE ST 2086 / H.265).
+	mdcv := make([]byte, 24)
+	binary.BigEndian.PutUint16(mdcv[0:2], scaleChroma(gx))
+	binary.BigEndian.PutUint16(mdcv[2:4], scaleChroma(gy))
+	binary.BigEndian.PutUint16(mdcv[4:6], scaleChroma(bx))
+	binary.BigEndian.PutUint16(mdcv[6:8], scaleChroma(by))
+	binary.BigEndian.PutUint16(mdcv[8:10], scaleChroma(rx))
+	binary.BigEndian.PutUint16(mdcv[10:12], scaleChroma(ry))
+	binary.BigEndian.PutUint16(mdcv[12:14], scaleChroma(wx))
+	binary.BigEndian.PutUint16(mdcv[14:16], scaleChroma(wy))
+	binary.BigEndian.PutUint32(mdcv[16:20], scaleLum(lumMax))
+	binary.BigEndian.PutUint32(mdcv[20:24], scaleLum(lumMin))
+	return mdcv
+}
+
+func parseMKVBlockAddMappingDV(data []byte) (string, []byte) {
+	var idType uint64
+	var extra []byte
+	walkEBML(data, func(id uint32, p []byte) bool {
+		switch id {
+		case mkvIDBlockAddIDType:
+			if v, ok := ebmlUint(p); ok {
+				idType = v
+			}
+		case mkvIDBlockAddIDExtraData:
+			extra = p
+		}
+		return true
+	})
+	if len(extra) < 4 {
+		return "", nil
+	}
+	switch idType {
+	case 0x64766343: // "dvcC"
+		return "dvcC", append([]byte(nil), extra...)
+	case 0x64767643: // "dvvC"
+		return "dvvC", append([]byte(nil), extra...)
+	case 0x64767743: // "dvwC"
+		return "dvwC", append([]byte(nil), extra...)
+	default:
+		return "", nil
+	}
 }
 
 func parseMKVCuesBox(data []byte, segDataOffset, segEndOffset int64, timestampScale uint64, targetTrack uint64) ([]mkvCueEntry, error) {
@@ -1174,18 +1381,25 @@ type mkvRawAudioFrame struct {
 	data  []byte
 }
 
+type mkvVideoSliceState int
+
+const (
+	mkvVideoBeforeStart mkvVideoSliceState = iota
+	mkvVideoCollecting
+	mkvVideoDone
+)
+
 func (idx *Index) readMKVSegment(r io.ReaderAt, seg SegmentSpec) ([]SegmentTrack, error) {
 	m := idx.mkv
 	if m == nil || len(m.cues) == 0 {
 		return nil, ErrFallback{Reason: "mkv_not_indexed"}
 	}
 
-	isLastSeg := seg.EndMS >= idx.DurationMS ||
-		(seg.EndCueIndex > 0 && seg.EndCueIndex >= len(m.cues))
-
 	startCue := 0
 	if seg.StartCueIndex > 0 && seg.StartCueIndex < len(m.cues) {
 		startCue = seg.StartCueIndex
+	} else if seg.StartCueIndex == 0 && seg.EndCueIndex > 0 {
+		startCue = 0
 	} else {
 		pos := sort.Search(len(m.cues), func(i int) bool {
 			return m.cues[i].timeMS > seg.StartMS
@@ -1194,23 +1408,48 @@ func (idx *Index) readMKVSegment(r io.ReaderAt, seg SegmentSpec) ([]SegmentTrack
 			startCue = pos
 		}
 	}
+
+	isLastSeg := (seg.EndCueIndex > 0 && seg.EndCueIndex >= len(m.cues)) ||
+		(seg.EndCueIndex == 0 && seg.EndMS >= idx.DurationMS)
+
+	endCue := len(m.cues)
+	if !isLastSeg {
+		if seg.EndCueIndex > startCue && seg.EndCueIndex < len(m.cues) {
+			endCue = seg.EndCueIndex
+		} else {
+			cand := sort.Search(len(m.cues), func(i int) bool {
+				return m.cues[i].timeMS >= seg.EndMS
+			})
+			if cand <= startCue && startCue+1 < len(m.cues) {
+				cand = startCue + 1
+			}
+			if cand < len(m.cues) {
+				endCue = cand
+			} else {
+				isLastSeg = true
+			}
+		}
+	}
+
+	startClusterOffset := m.cues[startCue].clusterOffset
+	endClusterOffset := m.segEndOffset
+	if !isLastSeg && endCue < len(m.cues) {
+		endClusterOffset = m.cues[endCue].clusterOffset
+	}
+
 	scanStartCue := startCue
-	if scanStartCue > 0 {
+	if m.audio != nil && scanStartCue > 0 {
 		scanStartCue--
 	}
 
 	scanEndOffset := m.segEndOffset
-	if !isLastSeg {
-		endCue := sort.Search(len(m.cues), func(i int) bool {
-			return m.cues[i].timeMS >= seg.EndMS
-		})
-		if endCue+1 < len(m.cues) {
-			scanEndOffset = m.cues[endCue+1].clusterOffset
-		}
+	if !isLastSeg && endCue+1 < len(m.cues) {
+		scanEndOffset = m.cues[endCue+1].clusterOffset
 	}
 
 	var videoFrames []mkvRawVideoFrame
 	var audioFrames []mkvRawAudioFrame
+	videoState := mkvVideoBeforeStart
 
 	curOffset := m.cues[scanStartCue].clusterOffset
 	const postEndMarginMS = 2 * MillisecondsPerSecond
@@ -1263,11 +1502,22 @@ func (idx *Index) readMKVSegment(r io.ReaderAt, seg SegmentSpec) ([]SegmentTrack
 			nextOffset = upper
 		}
 
-		_, stopScan, err := m.scanClusterPayload(clusterPayload, seg, isLastSeg, postEndMarginMS, &videoFrames, &audioFrames)
+		_, stopScan, err := m.scanClusterPayload(
+			clusterPayload,
+			curOffset,
+			startClusterOffset,
+			endClusterOffset,
+			seg,
+			isLastSeg,
+			postEndMarginMS,
+			&videoState,
+			&videoFrames,
+			&audioFrames,
+		)
 		if err != nil {
 			return nil, err
 		}
-		if stopScan {
+		if stopScan || (m.audio == nil && videoState == mkvVideoDone) {
 			break
 		}
 		if nextOffset <= curOffset {
@@ -1302,9 +1552,13 @@ func (idx *Index) readMKVSegment(r io.ReaderAt, seg SegmentSpec) ([]SegmentTrack
 
 func (m *mkvIndex) scanClusterPayload(
 	payload []byte,
+	clusterOffset int64,
+	startClusterOffset int64,
+	endClusterOffset int64,
 	seg SegmentSpec,
 	isLastSeg bool,
 	postEndMarginMS int64,
+	videoState *mkvVideoSliceState,
 	videoOut *[]mkvRawVideoFrame,
 	audioOut *[]mkvRawAudioFrame,
 ) (clusterTS int64, stopScan bool, err error) {
@@ -1329,7 +1583,7 @@ func (m *mkvIndex) scanClusterPayload(
 			if v, ok := ebmlUint(payload[pStart:pEnd]); ok && v <= math.MaxInt64 {
 				clusterTS = int64(v)
 				hasClusterTS = true
-				if !isLastSeg && mkvTimeToMS(clusterTS, m.timestampScale) > seg.EndMS+postEndMarginMS {
+				if !isLastSeg && (m.video == nil || *videoState == mkvVideoDone) && mkvTimeToMS(clusterTS, m.timestampScale) > seg.EndMS+postEndMarginMS {
 					return clusterTS, true, nil
 				}
 			}
@@ -1340,7 +1594,7 @@ func (m *mkvIndex) scanClusterPayload(
 				if err != nil {
 					return 0, false, err
 				}
-				m.collectBlockFrames(blk, clusterTS, 0, seg, isLastSeg, videoOut, audioOut)
+				m.collectBlockFrames(blk, clusterTS, 0, clusterOffset, startClusterOffset, endClusterOffset, seg, isLastSeg, videoState, videoOut, audioOut)
 			}
 
 		case mkvIDBlockGroup:
@@ -1367,7 +1621,7 @@ func (m *mkvIndex) scanClusterPayload(
 						return 0, false, err
 					}
 					blk.Keyframe = !hasRef
-					m.collectBlockFrames(blk, clusterTS, blockDur, seg, isLastSeg, videoOut, audioOut)
+					m.collectBlockFrames(blk, clusterTS, blockDur, clusterOffset, startClusterOffset, endClusterOffset, seg, isLastSeg, videoState, videoOut, audioOut)
 				}
 			}
 
@@ -1377,7 +1631,7 @@ func (m *mkvIndex) scanClusterPayload(
 				if err != nil {
 					return 0, false, err
 				}
-				m.collectBlockFrames(blk, clusterTS, 0, seg, isLastSeg, videoOut, audioOut)
+				m.collectBlockFrames(blk, clusterTS, 0, clusterOffset, startClusterOffset, endClusterOffset, seg, isLastSeg, videoState, videoOut, audioOut)
 			}
 		}
 
@@ -1398,14 +1652,24 @@ func (m *mkvIndex) collectBlockFrames(
 	blk MKVDecodedBlock,
 	clusterTS int64,
 	blockDur uint64,
+	clusterOffset int64,
+	startClusterOffset int64,
+	endClusterOffset int64,
 	seg SegmentSpec,
 	isLastSeg bool,
+	videoState *mkvVideoSliceState,
 	videoOut *[]mkvRawVideoFrame,
 	audioOut *[]mkvRawAudioFrame,
 ) {
 	blockTS := clusterTS + int64(blk.RelativeTS)
 
 	if m.video != nil && blk.TrackNumber == m.video.trackNumber {
+		// Slice video by GOP / decode-order cluster boundaries rather than PTS
+		// window filtering so open-GOP leading B-frames and boundary frames keep
+		// their decode references intact.
+		if *videoState == mkvVideoDone || clusterOffset < startClusterOffset {
+			return
+		}
 		vTS := int64(m.video.cfg.Timescale)
 		frameDurNs := int64(m.video.defaultDurNs)
 		if blockDur > 0 && len(blk.Frames) > 0 {
@@ -1413,15 +1677,22 @@ func (m *mkvIndex) collectBlockFrames(
 		}
 		baseNs := blockTS * int64(m.timestampScale)
 		for i, frame := range blk.Frames {
+			isKey := blk.Keyframe && i == 0
+			if *videoState == mkvVideoBeforeStart {
+				if !isKey {
+					continue
+				}
+				*videoState = mkvVideoCollecting
+			} else if !isLastSeg && clusterOffset >= endClusterOffset && isKey {
+				*videoState = mkvVideoDone
+				return
+			}
 			ptsNs := baseNs + int64(i)*frameDurNs
 			ptsMS := nsToMS(ptsNs)
-			if ptsMS < seg.StartMS || (!isLastSeg && ptsMS >= seg.EndMS) {
-				continue
-			}
 			*videoOut = append(*videoOut, mkvRawVideoFrame{
 				ptsMS: ptsMS,
 				ptsTS: rescaleInt64(ptsNs, vTS, 1_000_000_000),
-				isKey: blk.Keyframe && i == 0,
+				isKey: isKey,
 				data:  frame,
 			})
 		}
@@ -1555,23 +1826,30 @@ func buildMKVVideoSegmentTrack(video *mkvTrackInfo, frames []mkvRawVideoFrame, s
 	}
 	gops = append(gops, gopRange{gStart, n})
 
-	dts := make([]int64, n)
-	cts := make([]int32, n)
-	dur := make([]uint32, n)
+	pts := make([]int64, n)
+	for i, f := range frames {
+		if f.ptsTS < 0 {
+			pts[i] = 0
+		} else {
+			pts[i] = f.ptsTS
+		}
+	}
+
+	rawDTS := make([]int64, n)
+	var segReorderShift int64
 
 	for _, g := range gops {
 		gLen := g.end - g.start
 		ordered := true
 		for i := g.start + 1; i < g.end; i++ {
-			if frames[i].ptsTS < frames[i-1].ptsTS {
+			if pts[i] < pts[i-1] {
 				ordered = false
 				break
 			}
 		}
 		if ordered {
 			for i := g.start; i < g.end; i++ {
-				dts[i] = frames[i].ptsTS
-				cts[i] = 0
+				rawDTS[i] = pts[i]
 			}
 			continue
 		}
@@ -1582,7 +1860,7 @@ func buildMKVVideoSegmentTrack(video *mkvTrackInfo, frames []mkvRawVideoFrame, s
 		}
 		ranked := make([]ptsRank, gLen)
 		for i := 0; i < gLen; i++ {
-			ranked[i] = ptsRank{pts: frames[g.start+i].ptsTS, origIdx: i}
+			ranked[i] = ptsRank{pts: pts[g.start+i], origIdx: i}
 		}
 		sort.SliceStable(ranked, func(i, j int) bool {
 			return ranked[i].pts < ranked[j].pts
@@ -1604,18 +1882,66 @@ func buildMKVVideoSegmentTrack(video *mkvTrackInfo, frames []mkvRawVideoFrame, s
 
 		for i := 0; i < gLen; i++ {
 			d := ranked[i].pts
-			p := frames[g.start+i].ptsTS
-			dts[g.start+i] = d
-			cts[g.start+i] = int32(p - d)
+			p := pts[g.start+i]
+			rawDTS[g.start+i] = d
+			if d-p > segReorderShift {
+				segReorderShift = d - p
+			}
 		}
 	}
 
+	// Shift DTS earlier by segReorderShift so DTS <= PTS (CTS >= 0) holds for every
+	// frame without negative trun composition offsets or edit lists, clamping near
+	// zero only when a leading GOP's shifted DTS would become negative.
+	dts := make([]int64, n)
+	cts := make([]int32, n)
+	for i := 0; i < n; i++ {
+		d := rawDTS[i] - segReorderShift
+		if i == 0 {
+			if d < 0 {
+				d = 0
+			}
+		} else if d <= dts[i-1] {
+			if dts[i-1]+1 <= pts[i] {
+				d = dts[i-1] + 1
+			} else {
+				d = pts[i]
+			}
+		}
+		if d > pts[i] {
+			d = pts[i]
+		}
+		dts[i] = d
+		cts[i] = int32(pts[i] - d)
+	}
+
+	dur := make([]uint32, n)
 	segEndTS := rescaleInt64(seg.EndMS, vTS, MillisecondsPerSecond)
 	for i := 0; i < n; i++ {
 		if i+1 < n && dts[i+1] > dts[i] {
 			dur[i] = uint32(dts[i+1] - dts[i])
-		} else if i == n-1 && !isLastSeg && segEndTS > dts[i] {
-			dur[i] = uint32(segEndTS - dts[i])
+		} else if i == n-1 {
+			if segReorderShift > 0 {
+				if defaultDurTS > 0 {
+					dur[i] = defaultDurTS
+				} else if i > 0 && dur[i-1] > 0 {
+					dur[i] = dur[i-1]
+				} else if !isLastSeg && segEndTS-segReorderShift > dts[i] {
+					dur[i] = uint32(segEndTS - segReorderShift - dts[i])
+				} else {
+					dur[i] = 1
+				}
+			} else {
+				if !isLastSeg && segEndTS > dts[i] && (defaultDurTS == 0 || segEndTS-dts[i] <= int64(defaultDurTS)*2) {
+					dur[i] = uint32(segEndTS - dts[i])
+				} else if defaultDurTS > 0 {
+					dur[i] = defaultDurTS
+				} else if i > 0 && dur[i-1] > 0 {
+					dur[i] = dur[i-1]
+				} else {
+					dur[i] = 1
+				}
+			}
 		} else if defaultDurTS > 0 {
 			dur[i] = defaultDurTS
 		} else if i > 0 && dur[i-1] > 0 {

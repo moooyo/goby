@@ -603,6 +603,7 @@ type synthMP4Track struct {
 	useCO64     bool
 	pasp        [2]uint32
 	colr        *ColorInfo
+	extraSTSD   []byte
 }
 
 func buildSyntheticMP4(movieTS uint32, movieDur uint32, tracks []synthMP4Track, extraTopBoxes []byte, extraMoovBoxes []byte, gapBetweenChunks int) []byte {
@@ -789,6 +790,9 @@ func buildSyntheticMP4(movieTS uint32, movieDur uint32, tracks []synthMP4Track, 
 			s := w.beginBox("sinf")
 			w.u32(0)
 			w.endBox(s)
+		}
+		if len(tr.extraSTSD) > 0 {
+			w.raw(tr.extraSTSD)
 		}
 		w.endBox(se)
 		w.endBox(stsd)
@@ -1552,14 +1556,17 @@ func TestMKVEndToEndIndexBFramesAndAudioBoundary(t *testing.T) {
 			wantPTS0 := []int64{0, 300, 100, 200, 600, 400, 500}
 			curDTS := int64(tr0[0].BaseMediaDecodeTime)
 			for i, s := range tr0[0].Samples {
+				if s.CTSOffset < 0 {
+					t.Fatalf("seg0 frame %d has negative CTSOffset=%d (DTS=%d > PTS=%d)", i, s.CTSOffset, curDTS, curDTS+int64(s.CTSOffset))
+				}
 				gotPTS := curDTS + int64(s.CTSOffset)
 				if gotPTS != wantPTS0[i] {
 					t.Fatalf("seg0 frame %d: DTS=%d + CTS=%d = %d, want PTS=%d", i, curDTS, s.CTSOffset, gotPTS, wantPTS0[i])
 				}
 				curDTS += int64(s.Duration)
 			}
-			if curDTS != 700 {
-				t.Fatalf("seg0 total video duration = %d, want 700", curDTS)
+			if curDTS != 600 {
+				t.Fatalf("seg0 end video DTS = %d, want 600 (reorder-shifted to match seg1 tfdt)", curDTS)
 			}
 			wantAudio0 := []byte{0x01, 0x02, 0x66, 0x68}
 			if len(tr0[1].Samples) != len(wantAudio0) {
@@ -1575,9 +1582,20 @@ func TestMKVEndToEndIndexBFramesAndAudioBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ReadSegment[1]: %v", err)
 			}
-			if tr1[0].BaseMediaDecodeTime != 700 || len(tr1[0].Samples) != 4 || !tr1[0].Samples[0].IsSync {
-				t.Fatalf("seg1 video unexpected: bmdt=%d len=%d sync0=%v",
-					tr1[0].BaseMediaDecodeTime, len(tr1[0].Samples), tr1[0].Samples[0].IsSync)
+			if tr1[0].BaseMediaDecodeTime != uint64(curDTS) || len(tr1[0].Samples) != 4 || !tr1[0].Samples[0].IsSync {
+				t.Fatalf("seg1 video unexpected: bmdt=%d (want %d) len=%d sync0=%v",
+					tr1[0].BaseMediaDecodeTime, curDTS, len(tr1[0].Samples), tr1[0].Samples[0].IsSync)
+			}
+			wantPTS1 := []int64{700, 1000, 800, 900}
+			curDTS1 := int64(tr1[0].BaseMediaDecodeTime)
+			for i, s := range tr1[0].Samples {
+				if s.CTSOffset < 0 {
+					t.Fatalf("seg1 frame %d has negative CTSOffset=%d", i, s.CTSOffset)
+				}
+				if gotPTS := curDTS1 + int64(s.CTSOffset); gotPTS != wantPTS1[i] {
+					t.Fatalf("seg1 frame %d: DTS=%d + CTS=%d = %d, want PTS=%d", i, curDTS1, s.CTSOffset, gotPTS, wantPTS1[i])
+				}
+				curDTS1 += int64(s.Duration)
 			}
 			wantAudio1 := []byte{0x70, 0x72}
 			if len(tr1[1].Samples) != len(wantAudio1) {
@@ -1593,12 +1611,20 @@ func TestMKVEndToEndIndexBFramesAndAudioBoundary(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BuildMediaSegment(1): %v", err)
 			}
-			parseBoxTree(t, m0)
+			m0Tree := parseBoxTree(t, m0)
+			m0Trun := findBox(findAllBoxes(findBox(m0Tree, "moof").children, "traf")[0].children, "trun")
+			if m0Trun == nil || m0Trun.payload[0] != 0 {
+				t.Fatalf("seg0 video trun expected v0 (non-negative CTO), got %v", m0Trun)
+			}
 			m1, err := BuildMediaSegment(2, tr1)
 			if err != nil {
 				t.Fatalf("BuildMediaSegment(2): %v", err)
 			}
-			parseBoxTree(t, m1)
+			m1Tree := parseBoxTree(t, m1)
+			m1Trun := findBox(findAllBoxes(findBox(m1Tree, "moof").children, "traf")[0].children, "trun")
+			if m1Trun == nil || m1Trun.payload[0] != 0 {
+				t.Fatalf("seg1 video trun expected v0 (non-negative CTO), got %v", m1Trun)
+			}
 		})
 	}
 }
@@ -1664,7 +1690,7 @@ func TestMKVFallbackCases(t *testing.T) {
 		}
 	})
 
-	t.Run("ContentEncodings -> mkv_encrypted", func(t *testing.T) {
+	t.Run("ContentEncodings malformed -> mkv_encrypted", func(t *testing.T) {
 		encEntry := ebmlElem(mkvIDTrackEntry, bytes.Join([][]byte{
 			ebmlUintElem(mkvIDTrackNumber, 1),
 			ebmlUintElem(mkvIDTrackType, 1),
@@ -1680,6 +1706,52 @@ func TestMKVFallbackCases(t *testing.T) {
 		_, err := IndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
 		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ErrFallback{Reason: "mkv_encrypted"}) {
 			t.Fatalf("expected mkv_encrypted, got %v", err)
+		}
+	})
+
+	t.Run("ContentEncryption 0x5035 -> mkv_encrypted", func(t *testing.T) {
+		ce := ebmlElem(mkvIDContentEncoding, bytes.Join([][]byte{
+			ebmlUintElem(mkvIDContentEncodingType, 1),
+			ebmlElem(mkvIDContentEncryption, ebmlUintElem(0x47E1, 5)),
+		}, nil))
+		encEntry := ebmlElem(mkvIDTrackEntry, bytes.Join([][]byte{
+			ebmlUintElem(mkvIDTrackNumber, 1),
+			ebmlUintElem(mkvIDTrackType, 1),
+			ebmlElem(mkvIDCodecID, []byte("V_MPEG4/ISO/AVC")),
+			ebmlElem(mkvIDCodecPrivate, sampleAVCC(4)),
+			ebmlElem(mkvIDContentEncodings, ce),
+			ebmlElem(mkvIDVideo, append(ebmlUintElem(mkvIDPixelWidth, 1280), ebmlUintElem(mkvIDPixelHeight, 720)...)),
+		}, nil))
+		tracksEl := ebmlElem(mkvIDTracks, encEntry)
+		c0 := ebmlElem(mkvIDCluster, ebmlUintElem(mkvIDClusterTimestamp, 0))
+		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
+		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
+		_, err := IndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
+		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ErrFallback{Reason: "mkv_encrypted"}) {
+			t.Fatalf("expected mkv_encrypted, got %v", err)
+		}
+	})
+
+	t.Run("ContentCompression 0x5034 header removal -> mkv_compressed_track", func(t *testing.T) {
+		ce := ebmlElem(mkvIDContentEncoding, bytes.Join([][]byte{
+			ebmlUintElem(mkvIDContentEncodingType, 0),
+			ebmlElem(mkvIDContentCompression, append(ebmlUintElem(0x4254, 3), ebmlElem(0x4255, []byte{0x00, 0x00, 0x01})...)),
+		}, nil))
+		compEntry := ebmlElem(mkvIDTrackEntry, bytes.Join([][]byte{
+			ebmlUintElem(mkvIDTrackNumber, 1),
+			ebmlUintElem(mkvIDTrackType, 1),
+			ebmlElem(mkvIDCodecID, []byte("V_MPEG4/ISO/AVC")),
+			ebmlElem(mkvIDCodecPrivate, sampleAVCC(4)),
+			ebmlElem(mkvIDContentEncodings, ce),
+			ebmlElem(mkvIDVideo, append(ebmlUintElem(mkvIDPixelWidth, 1280), ebmlUintElem(mkvIDPixelHeight, 720)...)),
+		}, nil))
+		tracksEl := ebmlElem(mkvIDTracks, compEntry)
+		c0 := ebmlElem(mkvIDCluster, ebmlUintElem(mkvIDClusterTimestamp, 0))
+		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
+		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
+		_, err := IndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
+		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ErrFallback{Reason: "mkv_compressed_track"}) {
+			t.Fatalf("expected mkv_compressed_track, got %v", err)
 		}
 	})
 
@@ -1889,6 +1961,472 @@ func TestCapsAndAdditionalEdgeCases(t *testing.T) {
 		}
 		if cr.calls != 2 {
 			t.Fatalf("expected 2 coalesced ReadAt calls (256 KiB + 128 KiB), got %d", cr.calls)
+		}
+	})
+}
+
+func TestMKVBFramePyramidAndOpenGOPSlicing(t *testing.T) {
+	nal4 := func(tag byte, isIDR bool) []byte {
+		nalType := byte(1 << 1)
+		if isIDR {
+			nalType = byte(19 << 1)
+		}
+		nal := []byte{nalType, 0x01, tag}
+		return append(binary.BigEndian.AppendUint32(nil, uint32(len(nal))), nal...)
+	}
+
+	hvcc := sampleHVCC(1, false, 0x60000000, 93, 0xB0, 4)
+	infoEl := ebmlElem(mkvIDInfo, append(
+		ebmlUintElem(mkvIDTimestampScale, 1_000_000),
+		ebmlFloat64Elem(mkvIDDuration, 1100.0)...,
+	))
+	videoEntry := ebmlElem(mkvIDTrackEntry, bytes.Join([][]byte{
+		ebmlUintElem(mkvIDTrackNumber, 1),
+		ebmlUintElem(mkvIDTrackType, 1),
+		ebmlUintElem(mkvIDDefaultDuration, 100_000_000),
+		ebmlElem(mkvIDCodecID, []byte("V_MPEGH/ISO/HEVC")),
+		ebmlElem(mkvIDCodecPrivate, hvcc),
+		ebmlElem(mkvIDVideo, append(ebmlUintElem(mkvIDPixelWidth, 1920), ebmlUintElem(mkvIDPixelHeight, 1080)...)),
+	}, nil))
+	tracksEl := ebmlElem(mkvIDTracks, videoEntry)
+
+	t.Run("open_gop_leading_bframes_preserved_and_cts_non_negative", func(t *testing.T) {
+		// Cluster 0: I(0), P(300), B(100), B(200), P(400)
+		c0 := ebmlElem(mkvIDCluster, bytes.Join([][]byte{
+			ebmlUintElem(mkvIDClusterTimestamp, 0),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, MKVLacingNone, nal4(0x00, true))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 300, false, MKVLacingNone, nal4(0x03, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 100, false, MKVLacingNone, nal4(0x01, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 200, false, MKVLacingNone, nal4(0x02, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 400, false, MKVLacingNone, nal4(0x04, false))),
+		}, nil))
+		// Cluster 1 (Open-GOP): I(700), B(500), B(600), P(1000), B(800), B(900)
+		// Leading B(500) and B(600) have PTS < Cluster 1's keyframe PTS (700) and MUST stay in seg 1!
+		c1 := ebmlElem(mkvIDCluster, bytes.Join([][]byte{
+			ebmlUintElem(mkvIDClusterTimestamp, 700),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, MKVLacingNone, nal4(0x07, true))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, -200, false, MKVLacingNone, nal4(0x05, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, -100, false, MKVLacingNone, nal4(0x06, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 300, false, MKVLacingNone, nal4(0x0A, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 100, false, MKVLacingNone, nal4(0x08, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 200, false, MKVLacingNone, nal4(0x09, false))),
+		}, nil))
+
+		c0Off := uint64(len(infoEl) + len(tracksEl))
+		c1Off := c0Off + uint64(len(c0))
+		cuesEl := ebmlElem(mkvIDCues, append(makeMKVCuePoint(0, 1, c0Off), makeMKVCuePoint(700, 1, c1Off)...))
+		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, c1, cuesEl}, nil)
+
+		r := bytes.NewReader(mkvBytes)
+		idx, err := IndexMKV(r, int64(len(mkvBytes)), 0, -1)
+		if err != nil {
+			t.Fatalf("IndexMKV: %v", err)
+		}
+		segs := idx.Segments(500)
+		if len(segs) != 2 {
+			t.Fatalf("Segments len = %d, want 2", len(segs))
+		}
+
+		tr0, err := idx.ReadSegment(r, segs[0])
+		if err != nil {
+			t.Fatalf("ReadSegment[0]: %v", err)
+		}
+		wantPTS0 := []int64{0, 300, 100, 200, 400}
+		if len(tr0[0].Samples) != len(wantPTS0) {
+			t.Fatalf("seg0 sample count = %d, want %d", len(tr0[0].Samples), len(wantPTS0))
+		}
+		dts0 := int64(tr0[0].BaseMediaDecodeTime)
+		for i, s := range tr0[0].Samples {
+			if s.CTSOffset < 0 {
+				t.Fatalf("seg0 sample %d negative CTS=%d", i, s.CTSOffset)
+			}
+			if got := dts0 + int64(s.CTSOffset); got != wantPTS0[i] {
+				t.Fatalf("seg0 sample %d PTS=%d, want %d", i, got, wantPTS0[i])
+			}
+			dts0 += int64(s.Duration)
+		}
+
+		tr1, err := idx.ReadSegment(r, segs[1])
+		if err != nil {
+			t.Fatalf("ReadSegment[1]: %v", err)
+		}
+		wantPTS1 := []int64{700, 500, 600, 1000, 800, 900}
+		if len(tr1[0].Samples) != len(wantPTS1) {
+			t.Fatalf("seg1 sample count = %d, want %d (open-GOP leading B-frames must not be dropped)", len(tr1[0].Samples), len(wantPTS1))
+		}
+		if tr1[0].BaseMediaDecodeTime != uint64(dts0) {
+			t.Fatalf("open-GOP tfdt discontinuity: seg0 endDTS=%d, seg1 baseDTS=%d", dts0, tr1[0].BaseMediaDecodeTime)
+		}
+		dts1 := int64(tr1[0].BaseMediaDecodeTime)
+		for i, s := range tr1[0].Samples {
+			if s.CTSOffset < 0 {
+				t.Fatalf("seg1 sample %d negative CTS=%d", i, s.CTSOffset)
+			}
+			if got := dts1 + int64(s.CTSOffset); got != wantPTS1[i] {
+				t.Fatalf("seg1 sample %d PTS=%d, want %d", i, got, wantPTS1[i])
+			}
+			dts1 += int64(s.Duration)
+		}
+	})
+
+	t.Run("trailing_non_keyframe_in_next_cluster_belongs_to_prev_gop", func(t *testing.T) {
+		// Cluster 0 has I(0), P(300), B(100); Cluster 1 starts with B(200) before I(400), P(500).
+		c0 := ebmlElem(mkvIDCluster, bytes.Join([][]byte{
+			ebmlUintElem(mkvIDClusterTimestamp, 0),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, MKVLacingNone, nal4(0x00, true))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 300, false, MKVLacingNone, nal4(0x03, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 100, false, MKVLacingNone, nal4(0x01, false))),
+		}, nil))
+		c1 := ebmlElem(mkvIDCluster, bytes.Join([][]byte{
+			ebmlUintElem(mkvIDClusterTimestamp, 400),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, -200, false, MKVLacingNone, nal4(0x02, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, MKVLacingNone, nal4(0x04, true))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 100, false, MKVLacingNone, nal4(0x05, false))),
+		}, nil))
+
+		c0Off := uint64(len(infoEl) + len(tracksEl))
+		c1Off := c0Off + uint64(len(c0))
+		cuesEl := ebmlElem(mkvIDCues, append(makeMKVCuePoint(0, 1, c0Off), makeMKVCuePoint(400, 1, c1Off)...))
+		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, c1, cuesEl}, nil)
+
+		r := bytes.NewReader(mkvBytes)
+		idx, err := IndexMKV(r, int64(len(mkvBytes)), 0, -1)
+		if err != nil {
+			t.Fatalf("IndexMKV: %v", err)
+		}
+		segs := idx.Segments(300)
+		if len(segs) != 2 {
+			t.Fatalf("Segments len = %d, want 2", len(segs))
+		}
+		tr0, err := idx.ReadSegment(r, segs[0])
+		if err != nil {
+			t.Fatalf("ReadSegment[0]: %v", err)
+		}
+		if len(tr0[0].Samples) != 4 {
+			t.Fatalf("seg0 sample count = %d, want 4 (including trailing B(200) from cluster 1)", len(tr0[0].Samples))
+		}
+		tr1, err := idx.ReadSegment(r, segs[1])
+		if err != nil {
+			t.Fatalf("ReadSegment[1]: %v", err)
+		}
+		if len(tr1[0].Samples) != 2 || !tr1[0].Samples[0].IsSync {
+			t.Fatalf("seg1 expected 2 samples starting at keyframe, got len=%d sync0=%v", len(tr1[0].Samples), tr1[0].Samples[0].IsSync)
+		}
+	})
+
+	t.Run("multi_gop_segment_with_b_pyramid_depth_2", func(t *testing.T) {
+		// GOP 0: ordered I(0), P(100); GOP 1: B-pyramid I(200), P(600), B(400), B(300), B(500)
+		c0 := ebmlElem(mkvIDCluster, bytes.Join([][]byte{
+			ebmlUintElem(mkvIDClusterTimestamp, 0),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, MKVLacingNone, nal4(0x00, true))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 100, false, MKVLacingNone, nal4(0x01, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 200, true, MKVLacingNone, nal4(0x02, true))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 600, false, MKVLacingNone, nal4(0x06, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 400, false, MKVLacingNone, nal4(0x04, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 300, false, MKVLacingNone, nal4(0x03, false))),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 500, false, MKVLacingNone, nal4(0x05, false))),
+		}, nil))
+		c0Off := uint64(len(infoEl) + len(tracksEl))
+		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, c0Off))
+		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
+
+		r := bytes.NewReader(mkvBytes)
+		idx, err := IndexMKV(r, int64(len(mkvBytes)), 0, -1)
+		if err != nil {
+			t.Fatalf("IndexMKV: %v", err)
+		}
+		tr, err := idx.ReadSegment(r, SegmentSpec{StartMS: 0, EndMS: 1100, StartCueIndex: 0, EndCueIndex: 1})
+		if err != nil {
+			t.Fatalf("ReadSegment: %v", err)
+		}
+		wantPTS := []int64{0, 100, 200, 600, 400, 300, 500}
+		if len(tr[0].Samples) != len(wantPTS) {
+			t.Fatalf("sample count = %d, want %d", len(tr[0].Samples), len(wantPTS))
+		}
+		curDTS := int64(tr[0].BaseMediaDecodeTime)
+		prevDTS := int64(-1)
+		for i, s := range tr[0].Samples {
+			if s.CTSOffset < 0 {
+				t.Fatalf("sample %d negative CTS=%d", i, s.CTSOffset)
+			}
+			if curDTS <= prevDTS {
+				t.Fatalf("sample %d non-monotonic DTS=%d <= prev=%d", i, curDTS, prevDTS)
+			}
+			if got := curDTS + int64(s.CTSOffset); got != wantPTS[i] {
+				t.Fatalf("sample %d PTS=%d, want %d (DTS=%d CTS=%d)", i, got, wantPTS[i], curDTS, s.CTSOffset)
+			}
+			prevDTS = curDTS
+			curDTS += int64(s.Duration)
+		}
+	})
+}
+
+func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
+	makeBox := func(typ string, payload []byte) []byte {
+		w := newBoxWriter(8 + len(payload))
+		b := w.beginBox(typ)
+		w.raw(payload)
+		w.endBox(b)
+		return w.bytes()
+	}
+
+	// Build deterministic 24-byte mdcv (Display P3 / 1000 nits) and 4-byte clli (1000 / 400).
+	mdcvPayload := make([]byte, 24)
+	binary.BigEndian.PutUint16(mdcvPayload[0:2], 13250)      // Gx = 0.265
+	binary.BigEndian.PutUint16(mdcvPayload[2:4], 34500)      // Gy = 0.690
+	binary.BigEndian.PutUint16(mdcvPayload[4:6], 7500)       // Bx = 0.150
+	binary.BigEndian.PutUint16(mdcvPayload[6:8], 3000)       // By = 0.060
+	binary.BigEndian.PutUint16(mdcvPayload[8:10], 34000)     // Rx = 0.680
+	binary.BigEndian.PutUint16(mdcvPayload[10:12], 16000)    // Ry = 0.320
+	binary.BigEndian.PutUint16(mdcvPayload[12:14], 15635)    // Wx = 0.3127
+	binary.BigEndian.PutUint16(mdcvPayload[14:16], 16450)    // Wy = 0.3290
+	binary.BigEndian.PutUint32(mdcvPayload[16:20], 10000000) // Lmax = 1000 cd/m^2
+	binary.BigEndian.PutUint32(mdcvPayload[20:24], 50)       // Lmin = 0.005 cd/m^2
+
+	clliPayload := []byte{0x03, 0xE8, 0x01, 0x90} // MaxCLL=1000, MaxFALL=400
+
+	// Build 24-byte DOVIDecoderConfigurationRecord for Profile 5, Level 6 (dvh1.05.06).
+	makeDVConfig := func(profile, level byte) []byte {
+		b := make([]byte, 24)
+		b[0] = 1
+		b[1] = 0
+		b[2] = (profile << 1) | ((level >> 5) & 0x01)
+		b[3] = ((level & 0x1F) << 3) | 0x05 // rpu=1, el=0, bl=1
+		return b
+	}
+
+	extractVideoSTSDChildren := func(t *testing.T, initSeg []byte) (entryType string, children map[string][]byte) {
+		t.Helper()
+		top := parseBoxTree(t, initSeg)
+		moov := findBox(top, "moov")
+		trak := findBox(moov.children, "trak")
+		stbl := findBox(findBox(findBox(trak.children, "mdia").children, "minf").children, "stbl")
+		stsd := findBox(stbl.children, "stsd")
+		if stsd == nil || len(stsd.payload) < 16 {
+			t.Fatal("missing stsd in init segment")
+		}
+		entrySize := int(binary.BigEndian.Uint32(stsd.payload[8:12]))
+		entryType = string(stsd.payload[12:16])
+		entryPayload := stsd.payload[16 : 8+entrySize]
+		children = make(map[string][]byte)
+		if err := walkMP4Boxes(entryPayload[78:], func(box mp4Box) error {
+			children[box.typ] = append([]byte(nil), box.payload...)
+			return nil
+		}); err != nil {
+			t.Fatalf("walk video sample entry children: %v", err)
+		}
+		return entryType, children
+	}
+
+	t.Run("MP4 HDR10 + DV Profile 8.1 hvc1 preserves mdcv clli dvvC", func(t *testing.T) {
+		dv8 := makeDVConfig(8, 6)
+		extra := bytes.Join([][]byte{
+			makeBox("mdcv", mdcvPayload),
+			makeBox("clli", clliPayload),
+			makeBox("dvvC", dv8),
+		}, nil)
+		mp4Bytes := buildSyntheticMP4(1000, 1000, []synthMP4Track{
+			{
+				handler:    "vide",
+				timescale:  90000,
+				width:      3840,
+				height:     2160,
+				fourCC:     "hvc1",
+				cfgBoxType: "hvcC",
+				cfgPayload: sampleHVCC(2, true, 0x20000000, 150, 0x90, 4),
+				colr:       &ColorInfo{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9},
+				extraSTSD:  extra,
+				stts:       []mp4STTSEntry{{count: 1, delta: 3750}},
+				stss:       []uint32{1},
+				samples:    [][]byte{{0, 0, 0, 3, 19 << 1, 0x01, 0x10}},
+			},
+		}, nil, nil, 0)
+
+		idx, err := IndexMP4(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, -1)
+		if err != nil {
+			t.Fatalf("IndexMP4 HDR10+DV: %v", err)
+		}
+		initSeg, err := BuildInitSegment(idx.Tracks())
+		if err != nil {
+			t.Fatalf("BuildInitSegment HDR10+DV: %v", err)
+		}
+		entryType, children := extractVideoSTSDChildren(t, initSeg)
+		if entryType != "hvc1" {
+			t.Fatalf("entryType = %q, want hvc1", entryType)
+		}
+		if !bytes.Equal(children["mdcv"], mdcvPayload) {
+			t.Fatalf("mdcv mismatch: got %x want %x", children["mdcv"], mdcvPayload)
+		}
+		if !bytes.Equal(children["clli"], clliPayload) {
+			t.Fatalf("clli mismatch: got %x want %x", children["clli"], clliPayload)
+		}
+		if !bytes.Equal(children["dvvC"], dv8) {
+			t.Fatalf("dvvC mismatch: got %x want %x", children["dvvC"], dv8)
+		}
+		if len(children["colr"]) == 0 {
+			t.Fatal("missing colr box")
+		}
+	})
+
+	for _, tc := range []struct {
+		name          string
+		fourCC        string
+		wantEntryType string
+		cfgBoxType    string
+		cfgPayload    []byte
+		dvBoxType     string
+		dvProfile     byte
+		dvLevel       byte
+		wantCodecStr  string
+		sample        []byte
+	}{
+		{
+			name:          "MP4 dvh1 + dvcC",
+			fourCC:        "dvh1",
+			wantEntryType: "dvh1",
+			cfgBoxType:    "hvcC",
+			cfgPayload:    sampleHVCC(2, true, 0x20000000, 150, 0x90, 4),
+			dvBoxType:     "dvcC",
+			dvProfile:     5,
+			dvLevel:       6,
+			wantCodecStr:  "dvh1.05.06",
+			sample:        []byte{0, 0, 0, 3, 19 << 1, 0x01, 0x10},
+		},
+		{
+			name:          "MP4 dvhe + dvcC normalized to dvh1",
+			fourCC:        "dvhe",
+			wantEntryType: "dvh1",
+			cfgBoxType:    "hvcC",
+			cfgPayload:    sampleHVCC(2, true, 0x20000000, 150, 0x90, 4),
+			dvBoxType:     "dvcC",
+			dvProfile:     5,
+			dvLevel:       9,
+			wantCodecStr:  "dvh1.05.09",
+			sample:        []byte{0, 0, 0, 3, 19 << 1, 0x01, 0x10},
+		},
+		{
+			name:          "MP4 dav1 + dvvC",
+			fourCC:        "dav1",
+			wantEntryType: "dav1",
+			cfgBoxType:    "av1C",
+			cfgPayload:    sampleAV1C(0, 8, false, true, false),
+			dvBoxType:     "dvvC",
+			dvProfile:     10,
+			dvLevel:       6,
+			wantCodecStr:  "dav1.10.06",
+			sample:        []byte{0x0A, 0x02, 0xAA, 0xBB},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dvCfg := makeDVConfig(tc.dvProfile, tc.dvLevel)
+			mp4Bytes := buildSyntheticMP4(1000, 1000, []synthMP4Track{
+				{
+					handler:    "vide",
+					timescale:  90000,
+					width:      3840,
+					height:     2160,
+					fourCC:     tc.fourCC,
+					cfgBoxType: tc.cfgBoxType,
+					cfgPayload: tc.cfgPayload,
+					extraSTSD:  makeBox(tc.dvBoxType, dvCfg),
+					stts:       []mp4STTSEntry{{count: 1, delta: 3750}},
+					stss:       []uint32{1},
+					samples:    [][]byte{tc.sample},
+				},
+			}, nil, nil, 0)
+
+			idx, err := IndexMP4(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, -1)
+			if err != nil {
+				t.Fatalf("IndexMP4(%s): %v", tc.fourCC, err)
+			}
+			gotCodecStr, err := CodecString(*idx.VideoTrack)
+			if err != nil || gotCodecStr != tc.wantCodecStr {
+				t.Fatalf("CodecString = %q (err=%v), want %q", gotCodecStr, err, tc.wantCodecStr)
+			}
+			initSeg, err := BuildInitSegment(idx.Tracks())
+			if err != nil {
+				t.Fatalf("BuildInitSegment(%s): %v", tc.fourCC, err)
+			}
+			entryType, children := extractVideoSTSDChildren(t, initSeg)
+			if entryType != tc.wantEntryType {
+				t.Fatalf("entryType = %q, want %q", entryType, tc.wantEntryType)
+			}
+			if !bytes.Equal(children[tc.dvBoxType], dvCfg) {
+				t.Fatalf("%s payload mismatch: got %x want %x", tc.dvBoxType, children[tc.dvBoxType], dvCfg)
+			}
+		})
+	}
+
+	t.Run("MKV Colour MasteringMetadata MaxCLL MaxFALL and BlockAdditionMapping dvvC", func(t *testing.T) {
+		dv8 := makeDVConfig(8, 6)
+		infoEl := ebmlElem(mkvIDInfo, append(
+			ebmlUintElem(mkvIDTimestampScale, 1_000_000),
+			ebmlFloat64Elem(mkvIDDuration, 1000.0)...,
+		))
+		masteringEl := ebmlElem(mkvIDMasteringMetadata, bytes.Join([][]byte{
+			ebmlFloat64Elem(mkvIDPrimaryRX, 0.680),
+			ebmlFloat64Elem(mkvIDPrimaryRY, 0.320),
+			ebmlFloat64Elem(mkvIDPrimaryGX, 0.265),
+			ebmlFloat64Elem(mkvIDPrimaryGY, 0.690),
+			ebmlFloat64Elem(mkvIDPrimaryBX, 0.150),
+			ebmlFloat64Elem(mkvIDPrimaryBY, 0.060),
+			ebmlFloat64Elem(mkvIDWhitePointX, 0.3127),
+			ebmlFloat64Elem(mkvIDWhitePointY, 0.3290),
+			ebmlFloat64Elem(mkvIDLuminanceMax, 1000.0),
+			ebmlFloat64Elem(mkvIDLuminanceMin, 0.005),
+		}, nil))
+		colourEl := ebmlElem(mkvIDColour, bytes.Join([][]byte{
+			ebmlUintElem(mkvIDPrimaries, 9),
+			ebmlUintElem(mkvIDTransferChars, 16),
+			ebmlUintElem(mkvIDMatrixCoeffs, 9),
+			ebmlUintElem(mkvIDMaxCLL, 1000),
+			ebmlUintElem(mkvIDMaxFALL, 400),
+			masteringEl,
+		}, nil))
+		blockAddEl := ebmlElem(mkvIDBlockAddMapping, bytes.Join([][]byte{
+			ebmlUintElem(mkvIDBlockAddIDType, 0x64767643), // "dvvC"
+			ebmlElem(mkvIDBlockAddIDExtraData, dv8),
+		}, nil))
+		videoEntry := ebmlElem(mkvIDTrackEntry, bytes.Join([][]byte{
+			ebmlUintElem(mkvIDTrackNumber, 1),
+			ebmlUintElem(mkvIDTrackType, 1),
+			ebmlElem(mkvIDCodecID, []byte("V_MPEGH/ISO/HEVC")),
+			ebmlElem(mkvIDCodecPrivate, sampleHVCC(2, true, 0x20000000, 150, 0x90, 4)),
+			blockAddEl,
+			ebmlElem(mkvIDVideo, bytes.Join([][]byte{
+				ebmlUintElem(mkvIDPixelWidth, 3840),
+				ebmlUintElem(mkvIDPixelHeight, 2160),
+				colourEl,
+			}, nil)),
+		}, nil))
+		tracksEl := ebmlElem(mkvIDTracks, videoEntry)
+		c0 := ebmlElem(mkvIDCluster, append(
+			ebmlUintElem(mkvIDClusterTimestamp, 0),
+			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, MKVLacingNone, []byte{0, 0, 0, 3, 19 << 1, 0x01, 0x10}))...,
+		))
+		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
+		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
+
+		idx, err := IndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
+		if err != nil {
+			t.Fatalf("IndexMKV HDR10+DV: %v", err)
+		}
+		initSeg, err := BuildInitSegment(idx.Tracks())
+		if err != nil {
+			t.Fatalf("BuildInitSegment MKV HDR10+DV: %v", err)
+		}
+		entryType, children := extractVideoSTSDChildren(t, initSeg)
+		if entryType != "hvc1" {
+			t.Fatalf("entryType = %q, want hvc1", entryType)
+		}
+		if !bytes.Equal(children["mdcv"], mdcvPayload) {
+			t.Fatalf("MKV->mdcv mismatch: got %x want %x", children["mdcv"], mdcvPayload)
+		}
+		if !bytes.Equal(children["clli"], clliPayload) {
+			t.Fatalf("MKV->clli mismatch: got %x want %x", children["clli"], clliPayload)
+		}
+		if !bytes.Equal(children["dvvC"], dv8) {
+			t.Fatalf("MKV->dvvC mismatch: got %x want %x", children["dvvC"], dv8)
 		}
 	})
 }

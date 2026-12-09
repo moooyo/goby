@@ -21,6 +21,12 @@ const (
 
 	streamSplitReadBufferSize = 64 << 10 // 64 KiB
 
+	// timestampRebaseDeadbandMS is the maximum anchor discrepancy tolerated
+	// before rebasing fragment tfdt values. Kept at 20ms (well inside ITU-R
+	// BT.1359 lip-sync bounds of +45ms/-125ms) to absorb sub-frame rounding
+	// jitter while correcting any audible/visible A/V anchor drift.
+	timestampRebaseDeadbandMS int64 = 20
+
 	// Additional tfhd flags (ISO/IEC 14496-12 Section 8.8.7).
 	tfhdFlagBaseDataOffsetPresent         uint32 = 0x000001
 	tfhdFlagSampleDescriptionIndexPresent uint32 = 0x000002
@@ -243,7 +249,7 @@ func (s *StreamSplitter) NextFragment() (StreamFragment, error) {
 				if s.anchorStartMS > 0 && moofRes.timescale > 0 {
 					actualStartMS := rescaleInt64(int64(moofRes.baseDecodeTime), MillisecondsPerSecond, int64(moofRes.timescale))
 					diff := s.anchorStartMS - actualStartMS
-					if diff > 250 || diff < -250 {
+					if diff > timestampRebaseDeadbandMS || diff < -timestampRebaseDeadbandMS {
 						s.rebaseDeltaMS = diff
 					}
 				}

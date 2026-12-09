@@ -1887,3 +1887,52 @@ func TestTVBulkHierarchyDeduplicationAndOrdering(t *testing.T) {
 		t.Fatalf("unexpected Severance S01E02 ordering: %+v", o)
 	}
 }
+
+func TestBulkMediaStreamColumnsPreservesInterlaced(t *testing.T) {
+	assets := []ScannedAsset{
+		{
+			RelPath: "Interlaced (2004).mkv",
+			Facts: probe.AssetFacts{
+				Streams: []probe.StreamFacts{
+					{Index: 0, Kind: probe.KindVideo, Codec: "h264", Width: 1920, Height: 1080, Interlaced: false},
+					// Duplicate stream index 0 should overwrite prior entry including Interlaced.
+					{Index: 0, Kind: probe.KindVideo, Codec: "hevc", Width: 1920, Height: 1080, Interlaced: true},
+					{Index: 1, Kind: probe.KindAudio, Codec: "aac", Channels: 2, SampleRate: 48000, Interlaced: false},
+				},
+			},
+		},
+		{
+			RelPath: "Progressive (2024).mp4",
+			Facts: probe.AssetFacts{
+				Streams: []probe.StreamFacts{
+					{Index: 0, Kind: probe.KindVideo, Codec: "h264", Width: 1920, Height: 1080, Interlaced: false},
+				},
+			},
+		},
+	}
+	assetIDByPath := map[string]int64{
+		"Interlaced (2004).mkv":  101,
+		"Progressive (2024).mp4": 102,
+	}
+	revByPath := map[string]int32{
+		"Interlaced (2004).mkv":  1,
+		"Progressive (2024).mp4": 2,
+	}
+
+	cols, allIDs, anyUpdated := buildBulkMediaStreamColumns(assets, assetIDByPath, revByPath)
+	if !anyUpdated || len(allIDs) != 2 {
+		t.Fatalf("unexpected metadata: anyUpdated=%v allIDs=%v", anyUpdated, allIDs)
+	}
+	if len(cols.assetIDs) != 3 || len(cols.interlaced) != 3 {
+		t.Fatalf("expected 3 stream rows, got assetIDs=%d interlaced=%d", len(cols.assetIDs), len(cols.interlaced))
+	}
+	if cols.codecs[0] != "hevc" || !cols.interlaced[0] {
+		t.Fatalf("row 0 expected codec=hevc interlaced=true, got codec=%q interlaced=%v", cols.codecs[0], cols.interlaced[0])
+	}
+	if cols.codecs[1] != "aac" || cols.interlaced[1] {
+		t.Fatalf("row 1 expected codec=aac interlaced=false, got codec=%q interlaced=%v", cols.codecs[1], cols.interlaced[1])
+	}
+	if cols.codecs[2] != "h264" || cols.interlaced[2] {
+		t.Fatalf("row 2 expected codec=h264 interlaced=false, got codec=%q interlaced=%v", cols.codecs[2], cols.interlaced[2])
+	}
+}

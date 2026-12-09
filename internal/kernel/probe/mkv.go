@@ -445,8 +445,13 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 			vok := walkEBML(videoPayload, func(vid uint32, vp []byte) bool {
 				switch vid {
 				case ebmlIDFlagInterlaced:
-					if v, ok := ebmlUint(vp); ok && v == 1 {
-						return false
+					if v, ok := ebmlUint(vp); ok {
+						switch v {
+						case 1:
+							stream.Interlaced = true
+						case 2:
+							stream.Interlaced = false
+						}
 					}
 				case ebmlIDStereoMode:
 					if v, ok := ebmlUint(vp); ok && v > 0 {

@@ -21,6 +21,11 @@ func CodecString(cfg TrackConfig) (string, error) {
 		if len(cfg.CodecConfig) < 23 || cfg.CodecConfig[0] != 1 {
 			return "", ErrFallback{Reason: "hevc_invalid_hvcc"}
 		}
+		if (cfg.SampleEntryType == "dvh1" || cfg.SampleEntryType == "dvhe") && len(cfg.DVConfig) >= 4 {
+			dvProfile := (cfg.DVConfig[2] >> 1) & 0x7F
+			dvLevel := ((cfg.DVConfig[2] & 0x01) << 5) | (cfg.DVConfig[3] >> 3)
+			return fmt.Sprintf("dvh1.%02d.%02d", dvProfile, dvLevel), nil
+		}
 		c := cfg.CodecConfig
 		space := ""
 		switch (c[1] >> 6) & 0x03 {
@@ -58,6 +63,11 @@ func CodecString(cfg TrackConfig) (string, error) {
 	case CodecAV1:
 		if len(cfg.CodecConfig) < 4 || cfg.CodecConfig[0] != 0x81 {
 			return "", ErrFallback{Reason: "av1_invalid_av1c"}
+		}
+		if cfg.SampleEntryType == "dav1" && len(cfg.DVConfig) >= 4 {
+			dvProfile := (cfg.DVConfig[2] >> 1) & 0x7F
+			dvLevel := ((cfg.DVConfig[2] & 0x01) << 5) | (cfg.DVConfig[3] >> 3)
+			return fmt.Sprintf("dav1.%02d.%02d", dvProfile, dvLevel), nil
 		}
 		c := cfg.CodecConfig
 		profile := (c[1] >> 5) & 0x07
@@ -826,7 +836,11 @@ func writeVideoSampleEntry(w *boxWriter, cfg TrackConfig) error {
 		if len(cfg.CodecConfig) < 23 || cfg.CodecConfig[0] != 1 {
 			return ErrFallback{Reason: "hevc_invalid_hvcc"}
 		}
-		entryType = "hvc1"
+		if cfg.SampleEntryType == "dvh1" || cfg.SampleEntryType == "dvhe" {
+			entryType = "dvh1"
+		} else {
+			entryType = "hvc1"
+		}
 		cfgBoxType = "hvcC"
 		cfgPayload = make([]byte, len(cfg.CodecConfig))
 		copy(cfgPayload, cfg.CodecConfig)
@@ -836,7 +850,11 @@ func writeVideoSampleEntry(w *boxWriter, cfg TrackConfig) error {
 		if len(cfg.CodecConfig) < 4 || cfg.CodecConfig[0] != 0x81 {
 			return ErrFallback{Reason: "av1_invalid_av1c"}
 		}
-		entryType = "av01"
+		if cfg.SampleEntryType == "dav1" {
+			entryType = "dav1"
+		} else {
+			entryType = "av01"
+		}
 		cfgBoxType = "av1C"
 		cfgPayload = cfg.CodecConfig
 
@@ -881,6 +899,24 @@ func writeVideoSampleEntry(w *boxWriter, cfg TrackConfig) error {
 			w.u8(0x00)
 		}
 		w.endBox(colr)
+	}
+
+	if len(cfg.MasteringDisplay) >= 24 {
+		mdcv := w.beginBox("mdcv")
+		w.raw(cfg.MasteringDisplay[:24])
+		w.endBox(mdcv)
+	}
+
+	if len(cfg.ContentLightLevel) >= 4 {
+		clli := w.beginBox("clli")
+		w.raw(cfg.ContentLightLevel[:4])
+		w.endBox(clli)
+	}
+
+	if len(cfg.DVConfig) > 0 && (cfg.DVConfigBoxType == "dvcC" || cfg.DVConfigBoxType == "dvvC" || cfg.DVConfigBoxType == "dvwC") {
+		dvc := w.beginBox(cfg.DVConfigBoxType)
+		w.raw(cfg.DVConfig)
+		w.endBox(dvc)
 	}
 
 	w.endBox(entry)

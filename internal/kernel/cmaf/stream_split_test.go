@@ -818,12 +818,12 @@ func TestStreamSplitterIdempotentAnchorRebasingAndStartSequence(t *testing.T) {
 		}
 	})
 
-	t.Run("noop_when_stream_already_anchored_within_250ms", func(t *testing.T) {
+	t.Run("noop_when_stream_already_anchored_within_20ms", func(t *testing.T) {
 		var stream bytes.Buffer
 		stream.Write(initBytes)
-		// FFmpeg already honored -output_ts_offset (within 100ms of 60,000ms).
-		frag1 := buildMultiTrackV0Fragment(1, 5_409_000, 2_884_800, videoPayload, audioPayload)
-		frag2 := buildMultiTrackV0Fragment(2, 5_769_000, 3_076_800, videoPayload, audioPayload)
+		// FFmpeg already honored -output_ts_offset (+10ms jitter from 60,000ms: within 20ms deadband).
+		frag1 := buildMultiTrackV0Fragment(1, 5_400_900, 2_880_480, videoPayload, audioPayload)
+		frag2 := buildMultiTrackV0Fragment(2, 5_760_900, 3_072_480, videoPayload, audioPayload)
 		stream.Write(frag1)
 		stream.Write(frag2)
 
@@ -839,11 +839,11 @@ func TestStreamSplitterIdempotentAnchorRebasingAndStartSequence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NextFragment[1]: %v", err)
 		}
-		if f1.Sequence != 16 || f1.BaseDecodeTime != 5_409_000 {
+		if f1.Sequence != 16 || f1.BaseDecodeTime != 5_400_900 {
 			t.Fatalf("frag 1 must not double-offset: seq=%d bdt=%d", f1.Sequence, f1.BaseDecodeTime)
 		}
 		info1 := inspectFragment(t, f1.Bytes)
-		if info1.seq != 16 || info1.trafs[0].baseDTS != 5_409_000 || info1.trafs[1].baseDTS != 2_884_800 {
+		if info1.seq != 16 || info1.trafs[0].baseDTS != 5_400_900 || info1.trafs[1].baseDTS != 2_880_480 {
 			t.Fatalf("frag 1 bytes double-offset or wrong seq: %+v", info1)
 		}
 
@@ -851,12 +851,60 @@ func TestStreamSplitterIdempotentAnchorRebasingAndStartSequence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NextFragment[2]: %v", err)
 		}
-		if f2.Sequence != 17 || f2.BaseDecodeTime != 5_769_000 {
+		if f2.Sequence != 17 || f2.BaseDecodeTime != 5_760_900 {
 			t.Fatalf("frag 2 must not double-offset: seq=%d bdt=%d", f2.Sequence, f2.BaseDecodeTime)
 		}
 		info2 := inspectFragment(t, f2.Bytes)
-		if info2.seq != 17 || info2.trafs[0].baseDTS != 5_769_000 || info2.trafs[1].baseDTS != 3_076_800 {
+		if info2.seq != 17 || info2.trafs[0].baseDTS != 5_760_900 || info2.trafs[1].baseDTS != 3_072_480 {
 			t.Fatalf("frag 2 bytes double-offset or wrong seq: %+v", info2)
+		}
+	})
+
+	t.Run("rebases_60ms_drift_to_exact_anchor", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			vStartTicks uint32
+			aStartTicks uint32
+		}{
+			// +60ms drift from 60,000ms (60,060ms)
+			{"positive_60ms_drift", 5_405_400, 2_882_880},
+			// -60ms drift from 60,000ms (59,940ms)
+			{"negative_60ms_drift", 5_394_600, 2_877_120},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var stream bytes.Buffer
+				stream.Write(initBytes)
+				stream.Write(buildMultiTrackV0Fragment(1, tc.vStartTicks, tc.aStartTicks, videoPayload, audioPayload))
+				stream.Write(buildMultiTrackV0Fragment(2, tc.vStartTicks+360_000, tc.aStartTicks+192_000, videoPayload, audioPayload))
+
+				splitter := NewStreamSplitter(&stream, StreamSplitOptions{
+					AnchorStartMS: 60_000,
+					StartSequence: 16,
+				})
+				f1, err := splitter.NextFragment()
+				if err != nil {
+					t.Fatalf("NextFragment[1]: %v", err)
+				}
+				if f1.Sequence != 16 || f1.BaseDecodeTime != 5_400_000 {
+					t.Fatalf("frag 1 got seq=%d bdt=%d, want seq=16 bdt=5400000", f1.Sequence, f1.BaseDecodeTime)
+				}
+				info1 := inspectFragment(t, f1.Bytes)
+				if info1.trafs[0].baseDTS != 5_400_000 || info1.trafs[1].baseDTS != 2_880_000 {
+					t.Fatalf("frag 1 bytes not rebased accurately: %+v", info1)
+				}
+
+				f2, err := splitter.NextFragment()
+				if err != nil {
+					t.Fatalf("NextFragment[2]: %v", err)
+				}
+				if f2.Sequence != 17 || f2.BaseDecodeTime != 5_760_000 {
+					t.Fatalf("frag 2 got seq=%d bdt=%d, want seq=17 bdt=5760000", f2.Sequence, f2.BaseDecodeTime)
+				}
+				info2 := inspectFragment(t, f2.Bytes)
+				if info2.trafs[0].baseDTS != 5_760_000 || info2.trafs[1].baseDTS != 3_072_000 {
+					t.Fatalf("frag 2 bytes not rebased accurately: %+v", info2)
+				}
+			})
 		}
 	})
 }

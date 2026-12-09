@@ -491,7 +491,7 @@ func parseMP4TrakTable(trak []byte, expectedHandler string, memAlready int64) (*
 		cfg:     cfg,
 		rawELST: rawELST,
 	}
-	mem := int64(256 + len(cfg.CodecConfig))
+	mem := int64(256 + len(cfg.CodecConfig) + len(cfg.MasteringDisplay) + len(cfg.ContentLightLevel) + len(cfg.DVConfig))
 
 	constSize, sampleCount, sampleSizes, stszMem, err := parseSTSZBox(stszPayload, memAlready+mem)
 	if err != nil {
@@ -756,6 +756,19 @@ func parseSTSDBox(b []byte, handlerType string, cfg *TrackConfig) error {
 					}
 					cfg.ColorInfo = ci
 				}
+			case "mdcv":
+				if len(child.payload) >= 24 {
+					cfg.MasteringDisplay = append([]byte(nil), child.payload[:24]...)
+				}
+			case "clli":
+				if len(child.payload) >= 4 {
+					cfg.ContentLightLevel = append([]byte(nil), child.payload[:4]...)
+				}
+			case "dvcC", "dvvC", "dvwC":
+				if len(child.payload) >= 4 {
+					cfg.DVConfigBoxType = child.typ
+					cfg.DVConfig = append([]byte(nil), child.payload...)
+				}
 			case "avcC":
 				if fourCC != "avc1" && fourCC != "avc3" {
 					return ErrFallback{Reason: "mp4_unsupported_video_codec"}
@@ -768,7 +781,7 @@ func parseSTSDBox(b []byte, handlerType string, cfg *TrackConfig) error {
 				cfg.NALLengthSize = int(child.payload[4]&0x03) + 1
 				foundCfg = true
 			case "hvcC":
-				if fourCC != "hvc1" && fourCC != "hev1" {
+				if fourCC != "hvc1" && fourCC != "hev1" && fourCC != "dvh1" && fourCC != "dvhe" {
 					return ErrFallback{Reason: "mp4_unsupported_video_codec"}
 				}
 				if len(child.payload) < 23 || child.payload[0] != 1 {
@@ -777,9 +790,12 @@ func parseSTSDBox(b []byte, handlerType string, cfg *TrackConfig) error {
 				cfg.Codec = CodecHEVC
 				cfg.CodecConfig = append([]byte(nil), child.payload...)
 				cfg.NALLengthSize = int(child.payload[21]&0x03) + 1
+				if fourCC == "dvh1" || fourCC == "dvhe" {
+					cfg.SampleEntryType = "dvh1"
+				}
 				foundCfg = true
 			case "av1C":
-				if fourCC != "av01" {
+				if fourCC != "av01" && fourCC != "dav1" {
 					return ErrFallback{Reason: "mp4_unsupported_video_codec"}
 				}
 				if len(child.payload) < 4 || child.payload[0] != 0x81 {
@@ -787,6 +803,9 @@ func parseSTSDBox(b []byte, handlerType string, cfg *TrackConfig) error {
 				}
 				cfg.Codec = CodecAV1
 				cfg.CodecConfig = append([]byte(nil), child.payload...)
+				if fourCC == "dav1" {
+					cfg.SampleEntryType = "dav1"
+				}
 				foundCfg = true
 			}
 			return nil

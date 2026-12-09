@@ -587,14 +587,14 @@ func (r *PGRepository) replaceMediaStreams(ctx context.Context, tx pgx.Tx, asset
 	const insertStreamSQL = `
 		INSERT INTO media_streams (
 			asset_id, stream_index, kind, codec, profile, bit_depth, chroma,
-			width, height, color_space, color_transfer, dv_profile,
+			width, height, is_interlaced, color_space, color_transfer, dv_profile,
 			channels, channel_layout, sample_rate, language, title,
 			is_default, is_forced, is_external, blob_key
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
-			$8, $9, $10, $11, $12,
-			$13, $14, $15, $16, $17,
-			$18, $19, $20, $21
+			$8, $9, $10, $11, $12, $13,
+			$14, $15, $16, $17, $18,
+			$19, $20, $21, $22
 		)
 		ON CONFLICT (asset_id, stream_index) DO UPDATE SET
 			kind           = EXCLUDED.kind,
@@ -604,6 +604,7 @@ func (r *PGRepository) replaceMediaStreams(ctx context.Context, tx pgx.Tx, asset
 			chroma         = EXCLUDED.chroma,
 			width          = EXCLUDED.width,
 			height         = EXCLUDED.height,
+			is_interlaced  = EXCLUDED.is_interlaced,
 			color_space    = EXCLUDED.color_space,
 			color_transfer = EXCLUDED.color_transfer,
 			dv_profile     = EXCLUDED.dv_profile,
@@ -634,7 +635,7 @@ func (r *PGRepository) replaceMediaStreams(ctx context.Context, tx pgx.Tx, asset
 		}
 		pgBatch.Queue(insertStreamSQL,
 			assetID, idx, st.Kind, codec, st.Profile, int16(st.BitDepth), st.Chroma,
-			st.Width, st.Height, st.ColorSpace, st.ColorTransfer, int16(st.DVProfile),
+			st.Width, st.Height, st.Interlaced, st.ColorSpace, st.ColorTransfer, int16(st.DVProfile),
 			int16(st.Channels), st.ChannelLayout, st.SampleRate, st.Language, st.Title,
 			st.IsDefault, st.IsForced, false, "",
 		)
@@ -648,7 +649,7 @@ func (r *PGRepository) replaceMediaStreams(ctx context.Context, tx pgx.Tx, asset
 		}
 		pgBatch.Queue(insertStreamSQL,
 			assetID, nextExternalIdx, "subtitle", info.Codec, "", int16(0), "",
-			0, 0, "", "", int16(0),
+			0, 0, false, "", "", int16(0),
 			int16(0), "", 0, info.Language, info.Title,
 			info.IsDefault, info.IsForced, true, "",
 		)

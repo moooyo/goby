@@ -285,7 +285,7 @@ func TestAudioScheduleAlignerSeekedStartAndIdempotentAnchor(t *testing.T) {
 	})
 
 	t.Run("preserves_exact_alignment_when_ffmpeg_honored_output_ts_offset", func(t *testing.T) {
-		// FFmpeg already honored -output_ts_offset (~8128ms = 390144 ticks, within 250ms of 8120ms).
+		// FFmpeg already honored -output_ts_offset (~8128ms = 390144 ticks, within 20ms of 8120ms).
 		const ffmpegStartUnits uint64 = 390144
 		_, streamBytes, origPayloads := buildSyntheticAACAudioStream(t, ffmpegStartUnits, 2, 188, 1024, true)
 
@@ -308,6 +308,43 @@ func TestAudioScheduleAlignerSeekedStartAndIdempotentAnchor(t *testing.T) {
 		gotPayloads := append(inspectFragment(t, f1.Bytes).mdatData, inspectFragment(t, f2.Bytes).mdatData...)
 		if !bytes.Equal(gotPayloads, origPayloads) {
 			t.Fatalf("idempotent sample conservation mismatch: got %d bytes, want %d", len(gotPayloads), len(origPayloads))
+		}
+	})
+
+	t.Run("rebases_60ms_drift_to_schedule_anchor", func(t *testing.T) {
+		wantStartUnits := uint64(rescaleInt64(8120, 48000, 1000)) // 389760
+		for _, tc := range []struct {
+			name       string
+			startUnits uint64
+		}{
+			// +60ms drift (8180ms = 392640 ticks)
+			{"positive_60ms_drift", uint64(rescaleInt64(8180, 48000, 1000))},
+			// -60ms drift (8060ms = 386880 ticks)
+			{"negative_60ms_drift", uint64(rescaleInt64(8060, 48000, 1000))},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, streamBytes, origPayloads := buildSyntheticAACAudioStream(t, tc.startUnits, 2, 188, 1024, true)
+				aligner := NewAudioScheduleAligner(bytes.NewReader(streamBytes), schedule, 3)
+
+				f1, err := aligner.NextAlignedFragment()
+				if err != nil {
+					t.Fatalf("NextAlignedFragment[0]: %v", err)
+				}
+				f2, err := aligner.NextAlignedFragment()
+				if err != nil {
+					t.Fatalf("NextAlignedFragment[1]: %v", err)
+				}
+				if f1.Sequence != 3 || f1.BaseDecodeTime != wantStartUnits {
+					t.Fatalf("frag[0] got seq=%d bdt=%d, want seq=3 bdt=%d", f1.Sequence, f1.BaseDecodeTime, wantStartUnits)
+				}
+				if f2.Sequence != 4 || f2.BaseDecodeTime != f1.BaseDecodeTime+f1.DurationUnits {
+					t.Fatalf("frag[1] continuity failed: got seq=%d bdt=%d, want %d", f2.Sequence, f2.BaseDecodeTime, f1.BaseDecodeTime+f1.DurationUnits)
+				}
+				gotPayloads := append(inspectFragment(t, f1.Bytes).mdatData, inspectFragment(t, f2.Bytes).mdatData...)
+				if !bytes.Equal(gotPayloads, origPayloads) {
+					t.Fatalf("sample conservation mismatch: got %d bytes, want %d", len(gotPayloads), len(origPayloads))
+				}
+			})
 		}
 	})
 }

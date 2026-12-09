@@ -21,15 +21,15 @@ const (
 	KindSubtitle = "subtitle"
 
 	// Bounded resource caps so corrupted or massive headers fall back cleanly.
-	maxMoovBytes            = 16 << 20 // 16 MiB
-	maxEBMLBlockBytes       = 4 << 20  // 4 MiB
-	maxAudioHeaderBytes     = 64 << 10 // 64 KiB
-	maxVorbisCommentBytes   = 1 << 20  // 1 MiB
-	maxOggHeaderScanBytes   = 1 << 20  // 1 MiB
-	oggTailWindowBytes      = 64 << 10 // 64 KiB
-	maxOggPageBytes         = 65307
-	maxFLACMetadataBlocks   = 256
-	maxVorbisCommentCount   = 4096
+	maxMoovBytes          = 16 << 20 // 16 MiB
+	maxEBMLBlockBytes     = 4 << 20  // 4 MiB
+	maxAudioHeaderBytes   = 64 << 10 // 64 KiB
+	maxVorbisCommentBytes = 1 << 20  // 1 MiB
+	maxOggHeaderScanBytes = 1 << 20  // 1 MiB
+	oggTailWindowBytes    = 64 << 10 // 64 KiB
+	maxOggPageBytes       = 65307
+	maxFLACMetadataBlocks = 256
+	maxVorbisCommentCount = 4096
 )
 
 // AssetFacts holds protocol-neutral technical container facts extracted from a

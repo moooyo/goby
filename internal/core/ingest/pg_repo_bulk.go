@@ -688,13 +688,79 @@ func (r *PGRepository) bulkPersistMediaForItems(
 	}
 
 	// 3. Bulk replace media_streams (DELETE + UNNEST INSERT).
-	var sAssetIDs []int64
-	var sIdx []int
-	var sKinds, sCodecs, sProfiles, sChromas, sColorSp, sColorTr, sChLay, sLangs, sTitles []string
-	var sDepths, sDV, sChs []int16
-	var sWidths, sHeights, sRates []int
-	var sDefs, sForced []bool
-	allAssetIDs := make([]int64, n)
+	cols, allAssetIDs, anyUpdated := buildBulkMediaStreamColumns(assets, assetIDByPath, revByPath)
+	if len(cols.assetIDs) > 0 || anyUpdated {
+		sort.Slice(allAssetIDs, func(i, j int) bool { return allAssetIDs[i] < allAssetIDs[j] })
+		if _, err := tx.Exec(ctx, `DELETE FROM media_streams WHERE asset_id = ANY($1::bigint[])`, allAssetIDs); err != nil {
+			return nil, err
+		}
+	}
+	if len(cols.assetIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO media_streams (
+				asset_id, stream_index, kind, codec, profile, bit_depth, chroma,
+				width, height, is_interlaced, color_space, color_transfer, dv_profile, channels,
+				channel_layout, sample_rate, language, title, is_default, is_forced, is_external, blob_key
+			)
+			SELECT aid, idx, k, c, pr, bd, chm, w, h, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, false, ''
+			FROM unnest(
+				$1::bigint[], $2::integer[], $3::text[], $4::text[], $5::text[],
+				$6::smallint[], $7::text[], $8::integer[], $9::integer[], $10::boolean[],
+				$11::text[], $12::text[], $13::smallint[], $14::smallint[], $15::text[],
+				$16::integer[], $17::text[], $18::text[], $19::boolean[], $20::boolean[]
+			) AS u(aid, idx, k, c, pr, bd, chm, w, h, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc)`,
+			cols.assetIDs, cols.indices, cols.kinds, cols.codecs, cols.profiles, cols.bitDepths, cols.chromas,
+			cols.widths, cols.heights, cols.interlaced, cols.colorSpaces, cols.colorTransfers, cols.dvProfiles,
+			cols.channels, cols.channelLayouts, cols.sampleRates, cols.languages, cols.titles,
+			cols.isDefaults, cols.isForced,
+		); err != nil {
+			return nil, err
+		}
+	}
+
+	records := make([]UpsertedRecord, n)
+	for i, a := range assets {
+		records[i] = UpsertedRecord{
+			ItemID:        itemIDs[i],
+			VersionID:     versionIDs[i],
+			AssetID:       assetIDByPath[a.RelPath],
+			RelPath:       a.RelPath,
+			MediaRevision: revByPath[a.RelPath],
+		}
+	}
+	return records, nil
+}
+
+type bulkMediaStreamColumns struct {
+	assetIDs       []int64
+	indices        []int
+	kinds          []string
+	codecs         []string
+	profiles       []string
+	bitDepths      []int16
+	chromas        []string
+	widths         []int
+	heights        []int
+	interlaced     []bool
+	colorSpaces    []string
+	colorTransfers []string
+	dvProfiles     []int16
+	channels       []int16
+	channelLayouts []string
+	sampleRates    []int
+	languages      []string
+	titles         []string
+	isDefaults     []bool
+	isForced       []bool
+}
+
+func buildBulkMediaStreamColumns(
+	assets []ScannedAsset,
+	assetIDByPath map[string]int64,
+	revByPath map[string]int32,
+) (bulkMediaStreamColumns, []int64, bool) {
+	var cols bulkMediaStreamColumns
+	allAssetIDs := make([]int64, len(assets))
 	anyUpdated := false
 	for i, a := range assets {
 		aid := assetIDByPath[a.RelPath]
@@ -719,84 +785,48 @@ func (r *PGRepository) bulkPersistMediaForItems(
 				codec = "unknown"
 			}
 			if pos, dup := seenIdxPos[idx]; dup {
-				sKinds[pos] = string(st.Kind)
-				sCodecs[pos] = codec
-				sProfiles[pos] = st.Profile
-				sDepths[pos] = int16(st.BitDepth)
-				sChromas[pos] = st.Chroma
-				sWidths[pos] = st.Width
-				sHeights[pos] = st.Height
-				sColorSp[pos] = st.ColorSpace
-				sColorTr[pos] = st.ColorTransfer
-				sDV[pos] = int16(st.DVProfile)
-				sChs[pos] = int16(st.Channels)
-				sChLay[pos] = st.ChannelLayout
-				sRates[pos] = st.SampleRate
-				sLangs[pos] = st.Language
-				sTitles[pos] = st.Title
-				sDefs[pos] = st.IsDefault
-				sForced[pos] = st.IsForced
+				cols.kinds[pos] = string(st.Kind)
+				cols.codecs[pos] = codec
+				cols.profiles[pos] = st.Profile
+				cols.bitDepths[pos] = int16(st.BitDepth)
+				cols.chromas[pos] = st.Chroma
+				cols.widths[pos] = st.Width
+				cols.heights[pos] = st.Height
+				cols.interlaced[pos] = st.Interlaced
+				cols.colorSpaces[pos] = st.ColorSpace
+				cols.colorTransfers[pos] = st.ColorTransfer
+				cols.dvProfiles[pos] = int16(st.DVProfile)
+				cols.channels[pos] = int16(st.Channels)
+				cols.channelLayouts[pos] = st.ChannelLayout
+				cols.sampleRates[pos] = st.SampleRate
+				cols.languages[pos] = st.Language
+				cols.titles[pos] = st.Title
+				cols.isDefaults[pos] = st.IsDefault
+				cols.isForced[pos] = st.IsForced
 				continue
 			}
-			seenIdxPos[idx] = len(sAssetIDs)
-			sAssetIDs = append(sAssetIDs, aid)
-			sIdx = append(sIdx, idx)
-			sKinds = append(sKinds, string(st.Kind))
-			sCodecs = append(sCodecs, codec)
-			sProfiles = append(sProfiles, st.Profile)
-			sDepths = append(sDepths, int16(st.BitDepth))
-			sChromas = append(sChromas, st.Chroma)
-			sWidths = append(sWidths, st.Width)
-			sHeights = append(sHeights, st.Height)
-			sColorSp = append(sColorSp, st.ColorSpace)
-			sColorTr = append(sColorTr, st.ColorTransfer)
-			sDV = append(sDV, int16(st.DVProfile))
-			sChs = append(sChs, int16(st.Channels))
-			sChLay = append(sChLay, st.ChannelLayout)
-			sRates = append(sRates, st.SampleRate)
-			sLangs = append(sLangs, st.Language)
-			sTitles = append(sTitles, st.Title)
-			sDefs = append(sDefs, st.IsDefault)
-			sForced = append(sForced, st.IsForced)
+			seenIdxPos[idx] = len(cols.assetIDs)
+			cols.assetIDs = append(cols.assetIDs, aid)
+			cols.indices = append(cols.indices, idx)
+			cols.kinds = append(cols.kinds, string(st.Kind))
+			cols.codecs = append(cols.codecs, codec)
+			cols.profiles = append(cols.profiles, st.Profile)
+			cols.bitDepths = append(cols.bitDepths, int16(st.BitDepth))
+			cols.chromas = append(cols.chromas, st.Chroma)
+			cols.widths = append(cols.widths, st.Width)
+			cols.heights = append(cols.heights, st.Height)
+			cols.interlaced = append(cols.interlaced, st.Interlaced)
+			cols.colorSpaces = append(cols.colorSpaces, st.ColorSpace)
+			cols.colorTransfers = append(cols.colorTransfers, st.ColorTransfer)
+			cols.dvProfiles = append(cols.dvProfiles, int16(st.DVProfile))
+			cols.channels = append(cols.channels, int16(st.Channels))
+			cols.channelLayouts = append(cols.channelLayouts, st.ChannelLayout)
+			cols.sampleRates = append(cols.sampleRates, st.SampleRate)
+			cols.languages = append(cols.languages, st.Language)
+			cols.titles = append(cols.titles, st.Title)
+			cols.isDefaults = append(cols.isDefaults, st.IsDefault)
+			cols.isForced = append(cols.isForced, st.IsForced)
 		}
 	}
-	if len(sAssetIDs) > 0 || anyUpdated {
-		sort.Slice(allAssetIDs, func(i, j int) bool { return allAssetIDs[i] < allAssetIDs[j] })
-		if _, err := tx.Exec(ctx, `DELETE FROM media_streams WHERE asset_id = ANY($1::bigint[])`, allAssetIDs); err != nil {
-			return nil, err
-		}
-	}
-	if len(sAssetIDs) > 0 {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO media_streams (
-				asset_id, stream_index, kind, codec, profile, bit_depth, chroma,
-				width, height, color_space, color_transfer, dv_profile, channels,
-				channel_layout, sample_rate, language, title, is_default, is_forced, is_external, blob_key
-			)
-			SELECT aid, idx, k, c, pr, bd, chm, w, h, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, false, ''
-			FROM unnest(
-				$1::bigint[], $2::integer[], $3::text[], $4::text[], $5::text[],
-				$6::smallint[], $7::text[], $8::integer[], $9::integer[], $10::text[],
-				$11::text[], $12::smallint[], $13::smallint[], $14::text[], $15::integer[],
-				$16::text[], $17::text[], $18::boolean[], $19::boolean[]
-			) AS u(aid, idx, k, c, pr, bd, chm, w, h, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc)`,
-			sAssetIDs, sIdx, sKinds, sCodecs, sProfiles, sDepths, sChromas,
-			sWidths, sHeights, sColorSp, sColorTr, sDV, sChs, sChLay, sRates,
-			sLangs, sTitles, sDefs, sForced,
-		); err != nil {
-			return nil, err
-		}
-	}
-
-	records := make([]UpsertedRecord, n)
-	for i, a := range assets {
-		records[i] = UpsertedRecord{
-			ItemID:        itemIDs[i],
-			VersionID:     versionIDs[i],
-			AssetID:       assetIDByPath[a.RelPath],
-			RelPath:       a.RelPath,
-			MediaRevision: revByPath[a.RelPath],
-		}
-	}
-	return records, nil
+	return cols, allAssetIDs, anyUpdated
 }

@@ -115,6 +115,13 @@ type TrackConfig struct {
 	PixelAspect [2]uint32  // optional [hSpacing, vSpacing] for pasp
 	ColorInfo   *ColorInfo // optional nclx colr box
 
+	// Optional HDR10 / Dolby Vision sample entry metadata preserved in stsd.
+	SampleEntryType   string // optional override ("dvh1", "dav1"); empty uses codec default
+	MasteringDisplay  []byte // optional raw 24-byte mdcv box payload (SMPTE ST 2086)
+	ContentLightLevel []byte // optional raw 4-byte clli box payload (CEA-861.3)
+	DVConfigBoxType   string // optional Dolby Vision config box type ("dvcC", "dvvC", "dvwC")
+	DVConfig          []byte // optional raw Dolby Vision configuration record payload
+
 	// Audio fields
 	SampleRate uint32
 	Channels   uint16

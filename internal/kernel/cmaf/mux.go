@@ -219,8 +219,10 @@ func writeInitTrak(w *boxWriter, cfg TrackConfig) error {
 }
 
 // BuildMediaSegment constructs a CMAF/fMP4 media segment containing styp
-// (msdh/msix/cmfc), moof (mfhd + per-track traf/tfhd/tfdt v1/trun v1 with exact
+// (msdh/msix/cmfc), moof (mfhd + per-track traf/tfhd/tfdt v1/trun with exact
 // data_offset), and a contiguous mdat box holding all track sample payloads.
+// Tracks with only non-negative composition offsets emit trun v0 (unsigned CTO);
+// tracks with any negative composition offset emit trun v1 (signed int32 CTO).
 func BuildMediaSegment(seq uint32, tracks []SegmentTrack) ([]byte, error) {
 	if len(tracks) == 0 {
 		return nil, ErrFallback{Reason: "segment_no_tracks"}
@@ -288,10 +290,14 @@ func BuildMediaSegment(seq uint32, tracks []SegmentTrack) ([]byte, error) {
 		w.endBox(tfdt)
 
 		hasCTO := false
+		hasNegCTO := false
 		hasLaterSync := false
 		for idx, s := range tr.Samples {
 			if s.CTSOffset != 0 {
 				hasCTO = true
+				if s.CTSOffset < 0 {
+					hasNegCTO = true
+				}
 			}
 			if idx > 0 && s.IsSync {
 				hasLaterSync = true
@@ -314,8 +320,13 @@ func BuildMediaSegment(seq uint32, tracks []SegmentTrack) ([]byte, error) {
 			trunFlags |= trunFlagSampleCTOPresent
 		}
 
-		// trun v1 (signed int32 composition time offset when present)
-		trun := w.beginFullBox("trun", 1, trunFlags)
+		// Use trun v0 (unsigned CTO) when all composition offsets are non-negative,
+		// and trun v1 (signed int32 CTO) only when a negative offset is present.
+		trunVersion := uint8(0)
+		if hasNegCTO {
+			trunVersion = 1
+		}
+		trun := w.beginFullBox("trun", trunVersion, trunFlags)
 		w.u32(uint32(len(tr.Samples)))
 		dataOffsetPositions[i] = w.len()
 		w.i32(0) // patched once mdat starts
@@ -333,7 +344,11 @@ func BuildMediaSegment(seq uint32, tracks []SegmentTrack) ([]byte, error) {
 				}
 			}
 			if hasCTO {
-				w.i32(s.CTSOffset)
+				if trunVersion == 0 {
+					w.u32(uint32(s.CTSOffset))
+				} else {
+					w.i32(s.CTSOffset)
+				}
 			}
 		}
 		w.endBox(trun)

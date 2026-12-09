@@ -673,3 +673,84 @@ func TestProbeFallbackOnUnknownAndInvalidInputs(t *testing.T) {
 		t.Fatal("expected ok=false for nil reader")
 	}
 }
+
+func TestProbeInterlacedMP4AndMKV(t *testing.T) {
+	avcc := buildTestH264AVCC(1920, 1080, 1)
+
+	t.Run("MP4 fiel field_count=2 marks Interlaced=true", func(t *testing.T) {
+		mp4Bytes := buildSyntheticMP4("isom", 1000, 5_000, avcc, mp4BoxBytes("fiel", []byte{2, 9}), nil)
+		facts, ok := Probe(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)))
+		if !ok {
+			t.Fatal("Probe(interlaced MP4) returned ok=false")
+		}
+		if !facts.Streams[0].Interlaced {
+			t.Fatalf("expected video stream Interlaced=true, got %+v", facts.Streams[0])
+		}
+		if facts.Streams[1].Interlaced {
+			t.Fatalf("expected audio stream Interlaced=false, got %+v", facts.Streams[1])
+		}
+	})
+
+	t.Run("MP4 fiel field_count=1 marks Interlaced=false", func(t *testing.T) {
+		mp4Bytes := buildSyntheticMP4("isom", 1000, 5_000, avcc, mp4BoxBytes("fiel", []byte{1, 0}), nil)
+		facts, ok := Probe(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)))
+		if !ok {
+			t.Fatal("Probe(progressive MP4) returned ok=false")
+		}
+		if facts.Streams[0].Interlaced {
+			t.Fatalf("expected video stream Interlaced=false, got %+v", facts.Streams[0])
+		}
+	})
+
+	t.Run("MP4 fiel invalid field_count falls back", func(t *testing.T) {
+		mp4Bytes := buildSyntheticMP4("isom", 1000, 5_000, avcc, mp4BoxBytes("fiel", []byte{0, 0}), nil)
+		if _, ok := Probe(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes))); ok {
+			t.Fatal("expected invalid fiel box to return ok=false")
+		}
+	})
+
+	buildMKVWithFlagInterlaced := func(flag uint64) []byte {
+		infoEl := testEBMLElem(ebmlIDInfo, append(
+			testEBMLUint(ebmlIDTimestampScale, 1_000_000),
+			testEBMLFloat64(ebmlIDDuration, 10_000.0)...,
+		))
+		videoTrack := testEBMLElem(ebmlIDTrackEntry, bytes.Join([][]byte{
+			testEBMLUint(ebmlIDTrackNumber, 1),
+			testEBMLUint(ebmlIDTrackType, 1),
+			testEBMLElem(ebmlIDCodecID, []byte("V_MPEGH/ISO/HEVC")),
+			testEBMLElem(ebmlIDCodecPrivate, sampleHEVC8BitHVCC()),
+			testEBMLElem(ebmlIDVideo, bytes.Join([][]byte{
+				testEBMLUint(ebmlIDFlagInterlaced, flag),
+				testEBMLUint(ebmlIDPixelWidth, 1920),
+				testEBMLUint(ebmlIDPixelHeight, 1080),
+			}, nil)),
+		}, nil))
+		tracksEl := testEBMLElem(ebmlIDTracks, videoTrack)
+		return append(
+			testEBMLElem(ebmlIDHeader, testEBMLElem(ebmlIDDocType, []byte("matroska"))),
+			testEBMLElem(ebmlIDSegment, bytes.Join([][]byte{infoEl, tracksEl}, nil))...,
+		)
+	}
+
+	t.Run("MKV FlagInterlaced=1 marks Interlaced=true", func(t *testing.T) {
+		mkvBytes := buildMKVWithFlagInterlaced(1)
+		facts, ok := Probe(bytes.NewReader(mkvBytes), int64(len(mkvBytes)))
+		if !ok {
+			t.Fatal("Probe(interlaced MKV) returned ok=false")
+		}
+		if len(facts.Streams) != 1 || !facts.Streams[0].Interlaced {
+			t.Fatalf("expected MKV video Interlaced=true, got %+v", facts.Streams)
+		}
+	})
+
+	t.Run("MKV FlagInterlaced=2 marks Interlaced=false", func(t *testing.T) {
+		mkvBytes := buildMKVWithFlagInterlaced(2)
+		facts, ok := Probe(bytes.NewReader(mkvBytes), int64(len(mkvBytes)))
+		if !ok {
+			t.Fatal("Probe(progressive MKV) returned ok=false")
+		}
+		if len(facts.Streams) != 1 || facts.Streams[0].Interlaced {
+			t.Fatalf("expected MKV video Interlaced=false, got %+v", facts.Streams)
+		}
+	})
+}

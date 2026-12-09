@@ -456,7 +456,7 @@ func (a *AudioScheduleAligner) ingestAudioTraf(
 		if a.timescale > 0 && anchorStartMS > 0 {
 			actualStartMS := rescaleInt64(int64(rawBaseDTS), MillisecondsPerSecond, int64(a.timescale))
 			diffMS := anchorStartMS - actualStartMS
-			if diffMS > 250 || diffMS < -250 {
+			if diffMS > timestampRebaseDeadbandMS || diffMS < -timestampRebaseDeadbandMS {
 				targetUnits := uint64(rescaleInt64(anchorStartMS, int64(a.timescale), MillisecondsPerSecond))
 				a.anchorDeltaUnits = int64(targetUnits) - int64(rawBaseDTS)
 			}
