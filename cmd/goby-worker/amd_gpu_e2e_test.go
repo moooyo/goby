@@ -860,7 +860,8 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 	}
 
 	// Workload 3: 4K HDR10 (PQ) Vulkan libplacebo -> 1080p H.264 SDR:
-	// Cold empty shader cache vs pre-warmed WarmupGPUCaches disk cache.
+	// Compare cold empty shader cache CLI vs pre-warmed CLI vs resident C11 GPU Warm Pool
+	// with persistent g_vulkan_ctx + libplacebo (5 consecutive seeks + ffprobe/signalstats check).
 	if len(raw4kHDR) > 0 {
 		coldCacheDir := filepath.Join(tmpDir, "cold-hdr-cache")
 		_, coldEnv, err := PrepareGPUCacheEnv(coldCacheDir)
@@ -868,19 +869,19 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 			t.Fatalf("PrepareGPUCacheEnv cold: %v", err)
 		}
 		coldExec := NewFFmpegStreamExecutor(ffmpegBin, matrix).WithEnv(coldEnv)
-		makeHDRJob := func(id string) workerwire.WindowJobHeader {
+		makeHDRJob := func(id string, startSeg int) workerwire.WindowJobHeader {
 			return workerwire.WindowJobHeader{
 				JobID:          id,
 				Mode:           modeWindowCMAF,
 				InputMode:      inputModeRangeURL,
 				SourceRangeURL: fileSrv.URL + "/4k_hdr10.mp4",
-				StartSegment:   0,
+				StartSegment:   startSeg,
 				WindowSegments: 1,
 				WindowSpec: &ffmpeg.WindowTranscodeSpec{
 					Input:            fileSrv.URL + "/4k_hdr10.mp4",
 					VideoStreamIndex: 0,
 					AudioStreamIndex: 1,
-					StartMS:          0,
+					StartMS:          int64(startSeg) * 4000,
 					DurationMS:       4000,
 					GridDurationMS:   4000,
 					VideoCodec:       "h264",
@@ -899,12 +900,102 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 				},
 			}
 		}
-		coldTTFS, coldWall, _ := measureTTFS(coldExec, makeHDRJob("hdr10-cold-shader"))
-		warmTTFS, warmWall, _ := measureTTFS(cliExec, makeHDRJob("hdr10-warm-shader"))
-		t.Logf("AMD_AB_4K_HDR10_SHADER_CACHE cold_ttfs=%s(wall=%s) prewarmed_ttfs=%s(wall=%s) speedup=%.2fx",
+
+		coldTTFS, coldWall, _ := measureTTFS(coldExec, makeHDRJob("hdr10-cold-shader", 0))
+
+		hdrSeeks := []int{0, 1, 0, 1, 0}
+		var cliHDR, warmHDR []time.Duration
+		for i, seg := range hdrSeeks {
+			ttfs, _, _ := measureTTFS(cliExec, makeHDRJob(fmt.Sprintf("hdr10-cli-%d-s%d", i, seg), seg))
+			cliHDR = append(cliHDR, ttfs)
+		}
+
+		var warmHDRInit, warmHDRSeg0 []byte
+		for i, seg := range hdrSeeks {
+			t0 := time.Now()
+			var gotFirst bool
+			var ttfs time.Duration
+			if err := warmPool.ExecuteWindow(ctx, makeHDRJob(fmt.Sprintf("hdr10-warm-%d-s%d", i, seg), seg), nil, func(f workerwire.SegmentFrame) error {
+				if f.Index == -1 && i == 0 {
+					warmHDRInit = append([]byte(nil), f.Data...)
+				} else if f.Index >= 0 && len(f.Data) > 0 {
+					if !gotFirst {
+						ttfs = time.Since(t0)
+						gotFirst = true
+						if i == 0 {
+							warmHDRSeg0 = append([]byte(nil), f.Data...)
+						}
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("warmPool HDR job %d failed: %v", i, err)
+			}
+			if !gotFirst {
+				t.Fatalf("warmPool HDR job %d produced 0 media segments", i)
+			}
+			warmHDR = append(warmHDR, ttfs)
+		}
+
+		stAfterHDR := warmPool.Stats()
+		if stAfterHDR.FallbackJobs != 0 || stAfterHDR.Respawns != 0 {
+			t.Fatalf("expected resident C11 Vulkan libplacebo HDR jobs to run with 0 fallbacks and 0 respawns, got %+v", stAfterHDR)
+		}
+		if warmPool.LastHelperPID() != residentPID {
+			t.Fatalf("expected resident PID %d for 4K HDR10 jobs, got %d", residentPID, warmPool.LastHelperPID())
+		}
+
+		// Verify frame integrity of resident C11 Vulkan libplacebo 4K HDR10 -> 1080p SDR output.
+		ffprobeBin := strings.TrimSpace(os.Getenv("GOBY_FFPROBE"))
+		if ffprobeBin == "" {
+			ffprobeBin = "ffprobe"
+		}
+		outHDR := filepath.Join(tmpDir, "warm_c11_hdr10_seg0.mp4")
+		if err := os.WriteFile(outHDR, append(warmHDRInit, warmHDRSeg0...), 0o644); err != nil {
+			t.Fatalf("write warm HDR output: %v", err)
+		}
+		probeOut, err := exec.CommandContext(ctx, ffprobeBin,
+			"-v", "error", "-select_streams", "v:0",
+			"-show_entries", "stream=codec_name,width,height,pix_fmt,color_space,color_transfer,color_primaries",
+			"-of", "default=noprint_wrappers=1", outHDR,
+		).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ffprobe warm HDR output failed: %v\n%s", err, string(probeOut))
+		}
+		probeStr := strings.TrimSpace(string(probeOut))
+		for _, want := range []string{"codec_name=h264", "width=1920", "height=1080", "pix_fmt=yuv420p", "color_space=bt709", "color_transfer=bt709", "color_primaries=bt709"} {
+			if !strings.Contains(probeStr, want) {
+				t.Fatalf("warm C11 HDR output missing %q:\n%s", want, probeStr)
+			}
+		}
+		if strings.Contains(probeStr, "smpte2084") || strings.Contains(probeStr, "arib-std-b67") {
+			t.Fatalf("HDR transfer leaked into warm C11 SDR output:\n%s", probeStr)
+		}
+		sigOut, err := exec.CommandContext(ctx, ffprobeBin,
+			"-v", "error", "-f", "lavfi", "-i", "movie="+outHDR+",signalstats",
+			"-show_entries", "frame_tags=lavfi.signalstats.YMIN,lavfi.signalstats.YAVG,lavfi.signalstats.YMAX",
+			"-read_intervals", "%+#1", "-of", "compact",
+		).CombinedOutput()
+		if err != nil {
+			t.Fatalf("signalstats warm HDR output failed: %v\n%s", err, string(sigOut))
+		}
+		sigStr := strings.TrimSpace(string(sigOut))
+		if strings.Contains(sigStr, "YMAX=16") || strings.Contains(sigStr, "YAVG=16") {
+			t.Fatalf("warm C11 Vulkan libplacebo rendered blank/black frame: %s", sigStr)
+		}
+
+		cMinH, cMedH, cAvgH := summarize(cliHDR)
+		wMinH, wMedH, wAvgH := summarize(warmHDR)
+		t.Logf("AMD_AB_4K_HDR10_VULKAN_LIBPLACEBO seeks=%d cold_cli_ttfs=%s(wall=%s) cli_warmcache_ttfs(min=%s,med=%s,avg=%s) resident_c11_ttfs(min=%s,med=%s,avg=%s) speedup_vs_cli=%.2fx speedup_vs_cold=%.2fx delta_med=%s pid=%d stats=%+v | %s | %s",
+			len(hdrSeeks),
 			coldTTFS.Round(time.Millisecond), coldWall.Round(time.Millisecond),
-			warmTTFS.Round(time.Millisecond), warmWall.Round(time.Millisecond),
-			float64(coldTTFS)/float64(max(warmTTFS, time.Millisecond)),
+			cMinH.Round(time.Millisecond), cMedH.Round(time.Millisecond), cAvgH.Round(time.Millisecond),
+			wMinH.Round(time.Millisecond), wMedH.Round(time.Millisecond), wAvgH.Round(time.Millisecond),
+			float64(cMedH)/float64(max(wMedH, time.Millisecond)),
+			float64(coldTTFS)/float64(max(wMedH, time.Millisecond)),
+			(cMedH - wMedH).Round(time.Millisecond),
+			residentPID, stAfterHDR,
+			strings.ReplaceAll(probeStr, "\n", " "), sigStr,
 		)
 	}
 }

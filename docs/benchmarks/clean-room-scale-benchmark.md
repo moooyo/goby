@@ -97,16 +97,16 @@ Verified on the same `homelab-pve` AMD Radeon Graphics (`RADV GFX1150`, `/dev/dr
 
 Verified on `homelab-pve` (`/dev/dri/renderD128`, render GID `993`, Debian Trixie FFmpeg `7.1.6`) inside the hardened multi-stage worker OCI container (`deploy/oci/Dockerfile.worker`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`, `--security-opt seccomp=deploy/oci/seccomp.amd.json`, `--user 10001:10001`, zero `gcc` in runtime, **zero NAS access**) via `TestAMDGPUWarmPoolTTFSBenchmark`:
 
-- **Startup GPU Cache Pre-Warm (`WarmupGPUCaches`)**: Pre-compiled `2` pipelines (`h264_vaapi` + Vulkan `libplacebo` HDR10 BT.2390) in **`258 ms`** into `MESA_SHADER_CACHE_DIR` / `XDG_CACHE_HOME`.
-- **Single Resident GPU Context**: One `68 KB` stripped C11 `goby-gpu-helper` process (`hw_backend=vaapi`, `hw_context_warm=true`, PID `575`) served all **10 consecutive VA-API seek jobs** (`5×` 1080p→720p + `5×` 4K 10-bit HEVC→1080p) with **`0` fallbacks** and **`0` respawns**.
+- **Startup GPU Cache Pre-Warm (`WarmupGPUCaches`)**: Pre-compiled `2` pipelines (`h264_vaapi` + Vulkan `libplacebo` HDR10 BT.2390) in **`258 – 284 ms`** into `MESA_SHADER_CACHE_DIR` / `XDG_CACHE_HOME`.
+- **Single Resident GPU Context (VA-API + Pre-Derived Persistent Vulkan)**: One `68 KB` stripped C11 `goby-gpu-helper` process (`hw_backend=vaapi`, `hw_context_warm=true`, PID `576`) served all **15 consecutive hardware seek jobs** (`5×` 1080p→720p VA-API + `5×` 4K 10-bit HEVC→1080p VA-API + `5×` 4K HDR10 PQ Vulkan `libplacebo` BT.2390 → 1080p BT.709 SDR) with **`0` fallbacks** and **`0` respawns**, producing verified non-blank BT.709 SDR frames (`YMIN=20`, `YAVG=154.204`, `YMAX=228`, zero leaked HDR metadata).
 
-| AMD Radeon Real Hardware A/B Workload (`5` consecutive seeks `[0s, 4s, 8s, 4s, 0s]`) | Cold Per-Seek CLI FFmpeg TTFS | Resident C11 GPU Warm Pool TTFS | Speedup / Delta |
+| AMD Radeon Real Hardware A/B Workload (`5` consecutive seeks) | Cold Per-Seek CLI FFmpeg TTFS | Resident C11 GPU Warm Pool TTFS | Speedup / Delta |
 | --- | ---: | ---: | ---: |
-| **1080p H.264 8-bit SDR → 720p H.264 VA-API** | med **`341 ms`** (`min 324 ms`, `avg 340 ms`) | med **`247 ms`** (`min 241 ms`, `avg 246 ms`) | **`1.38×`** (**`-94 ms` / `-27.6%`**) |
-| **4K HEVC 10-bit SDR → 1080p H.264 8-bit VA-API** | med **`687 ms`** (`min 648 ms`, `avg 686 ms`) | med **`627 ms`** (`min 617 ms`, `avg 627 ms`) | **`1.10×`** (**`-61 ms` / `-8.9%`**) |
-| **4K HDR10 (PQ) Vulkan `libplacebo` → 1080p H.264 SDR** *(cold vs pre-warmed disk shader cache)* | `1,075 ms` (`wall 1,091 ms`) | **`1,035 ms`** (`wall 1,049 ms`) | **`1.04×`** (`-40 ms`) |
+| **1080p H.264 8-bit SDR → 720p H.264 VA-API** | med **`326 – 341 ms`** (`min 315 ms`) | med **`247 – 250 ms`** (`min 241 ms`) | **`1.30× – 1.38×`** (**`-76 to -94 ms`**) |
+| **4K HEVC 10-bit SDR → 1080p H.264 8-bit VA-API** | med **`682 – 687 ms`** (`min 640 ms`) | med **`627 – 629 ms`** (`min 617 ms`) | **`1.08× – 1.10×`** (**`-53 to -61 ms`**) |
+| **4K HDR10 (PQ) Vulkan `libplacebo` → 1080p H.264 SDR** | cold **`1,093 ms`** / warm-cache CLI med **`1,006 ms`** (`min 963 ms`) | med **`918 ms`** (`min 858 ms`, `avg 908 ms`) | **`1.19×` vs cold (`-175 ms`)** / **`1.10×` vs warm CLI (`-88 ms`)** |
 
-*Note: For 4K 10-bit SDR/HDR on a 4.0s (96-frame) segment grid, ~550–950ms is raw GPU decode/tone-map/encode silicon time; the resident helper eliminates the ~61–94ms per-seek dynamic-linker / LLVM / VA-API device open overhead cleanly.*
+*Note: Reusing the pre-derived persistent Vulkan + VA-API contexts inside `goby-gpu-helper` eliminates ~76–175 ms of per-seek process/LLVM/Vulkan/VA-API initialization; remaining TTFS (~850ms for 4K HDR10) is pure 4.0s (96-frame) 4K decode + BT.2390 tone-map + encode silicon time on the GPU.*
 
 ---
 

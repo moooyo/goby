@@ -2119,14 +2119,36 @@ static enum AVPixelFormat hw_get_format(AVCodecContext *ctx,
     return pix_fmts[0];
 }
 
-static bool has_unsupported_filter_graph(const char *fg) {
+static bool is_hdr_source(const char *hdr) {
+    return hdr && hdr[0] != '\0' && strcasecmp(hdr, "none") != 0;
+}
+
+static bool is_dolby_vision_source(const char *hdr) {
+    if (!hdr || !hdr[0]) return false;
+    return strcasecmp(hdr, "dolby_vision") == 0 ||
+           strcasecmp(hdr, "dovi") == 0 ||
+           strcasecmp(hdr, "dv") == 0;
+}
+
+static bool can_run_vulkan_hdr(const job_start_t *job) {
+    if (!job || !is_hdr_source(job->source_hdr)) return false;
+    if (job->source_interlaced) return false;
+    if (!g_vulkan_ctx) return false;
+    if (strcasecmp(job->filter_backend, "vulkan") != 0) return false;
+    if (!avfilter_get_by_name("libplacebo")) return false;
+    return true;
+}
+
+static bool has_unsupported_filter_graph(const char *fg, bool allow_vulkan_hdr) {
     if (!fg || !fg[0]) return false;
     if (strstr(fg, "subtitles=") != NULL) return true;
-    if (strstr(fg, "libplacebo") != NULL) return true;
     if (strstr(fg, "zscale") != NULL) return true;
-    if (strstr(fg, "tonemap") != NULL) return true;
     if (strstr(fg, "bwdif") != NULL) return true;
     if (strstr(fg, "yadif") != NULL) return true;
+    if (!allow_vulkan_hdr) {
+        if (strstr(fg, "libplacebo") != NULL) return true;
+        if (strstr(fg, "tonemap") != NULL) return true;
+    }
     return false;
 }
 
@@ -2209,10 +2231,62 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
     int target_h = job->target_height;
     bool need_scale = (target_w > 0 && target_h > 0 &&
                        (target_w != first_frame->width || target_h != first_frame->height));
+    bool use_vulkan_hdr = can_run_vulkan_hdr(job);
 
-    char filter_descr[512];
-    if (decoded_hw && first_frame->format == AV_PIX_FMT_VAAPI &&
-        use_hw_encode && strcasecmp(job->encode_backend, "vaapi") == 0) {
+    char filter_descr[1024];
+    if (use_vulkan_hdr) {
+        /* Persistent Vulkan libplacebo HDR->SDR BT.2390 tone-mapping + fused GPU scale.
+         * Uses plain 'hwmap' (not derive_device=vulkan) and 'hwupload' (not derive_device=vaapi)
+         * because each filter node receives a ref to the already-open persistent g_vulkan_ctx
+         * or g_hw_device_ctx, eliminating per-job vkCreateDevice / vaInitialize overhead.
+         * Keeps post-downscale hwdownload before VA-API upload to avoid the AMD RADV gfx1150
+         * reverse-hwmap target->texture.renderable bug. */
+        const char *lp_fmt = use_hw_encode ? dst_hw_fmt : dst_sw_fmt;
+        int apply_dv = is_dolby_vision_source(job->source_hdr) ? 1 : 0;
+        char scale_part[64];
+        if (target_w > 0 && target_h > 0) {
+            snprintf(scale_part, sizeof(scale_part), "w=%d:h=%d:", target_w, target_h);
+        } else {
+            scale_part[0] = '\0';
+        }
+        const char *hdr_strip =
+            "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,"
+            "sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL,"
+            "sidedata=mode=delete:type=DYNAMIC_HDR_PLUS,"
+            "sidedata=mode=delete:type=DOVI_RPU_BUFFER,"
+            "sidedata=mode=delete:type=DOVI_METADATA";
+
+        char upload_part[96];
+        if (use_hw_encode && (strcasecmp(job->encode_backend, "vaapi") == 0 ||
+                              strcasecmp(job->encode_backend, "qsv") == 0)) {
+            snprintf(upload_part, sizeof(upload_part), ",hwupload=extra_hw_frames=64");
+        } else {
+            upload_part[0] = '\0';
+        }
+
+        if (decoded_hw && first_frame->format == AV_PIX_FMT_VAAPI) {
+            snprintf(filter_descr, sizeof(filter_descr),
+                     "hwmap,libplacebo=%sformat=%s:colorspace=bt709:color_primaries=bt709:"
+                     "color_trc=bt709:range=tv:apply_dolbyvision=%d:tonemapping=bt.2390:peak_detect=0,"
+                     "hwdownload,format=%s,%s%s",
+                     scale_part, lp_fmt, apply_dv, lp_fmt, hdr_strip, upload_part);
+        } else if (decoded_hw) {
+            const char *dl_fmt = av_get_pix_fmt_name(src_sw_fmt);
+            if (!dl_fmt) dl_fmt = "p010le";
+            snprintf(filter_descr, sizeof(filter_descr),
+                     "hwdownload,format=%s,libplacebo=%sformat=%s:colorspace=bt709:color_primaries=bt709:"
+                     "color_trc=bt709:range=tv:apply_dolbyvision=%d:tonemapping=bt.2390:peak_detect=0,"
+                     "format=%s,%s%s",
+                     dl_fmt, scale_part, lp_fmt, apply_dv, lp_fmt, hdr_strip, upload_part);
+        } else {
+            snprintf(filter_descr, sizeof(filter_descr),
+                     "libplacebo=%sformat=%s:colorspace=bt709:color_primaries=bt709:"
+                     "color_trc=bt709:range=tv:apply_dolbyvision=%d:tonemapping=bt.2390:peak_detect=0,"
+                     "format=%s,%s%s",
+                     scale_part, lp_fmt, apply_dv, lp_fmt, hdr_strip, upload_part);
+        }
+    } else if (decoded_hw && first_frame->format == AV_PIX_FMT_VAAPI &&
+               use_hw_encode && strcasecmp(job->encode_backend, "vaapi") == 0) {
         /* 100% zero-copy GPU VA-API decode -> scale_vaapi -> VA-API encode */
         enum AVPixelFormat want_sw = (dst_depth == 10) ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
         if (need_scale) {
@@ -2321,6 +2395,14 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
     par->height = first_frame->height;
     par->sample_aspect_ratio = first_frame->sample_aspect_ratio;
     par->frame_rate = av_guess_frame_rate(ifmt, in_vstream, NULL);
+#if LIBAVFILTER_VERSION_MAJOR >= 9
+    par->color_space = first_frame->colorspace != AVCOL_SPC_UNSPECIFIED
+                           ? first_frame->colorspace
+                           : in_vstream->codecpar->color_space;
+    par->color_range = first_frame->color_range != AVCOL_RANGE_UNSPECIFIED
+                           ? first_frame->color_range
+                           : in_vstream->codecpar->color_range;
+#endif
     /* Borrowed pointer: av_buffersrc_parameters_set creates its own av_buffer_ref. */
     par->hw_frames_ctx = first_frame->hw_frames_ctx;
 
@@ -2390,11 +2472,20 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
         return -1;
     }
 
-    /* Attach persistent GPU device context to every filter node (zero device re-open). */
-    if (g_hw_device_ctx) {
-        for (unsigned int i = 0; i < vp->graph->nb_filters; i++) {
-            av_buffer_unref(&vp->graph->filters[i]->hw_device_ctx);
-            vp->graph->filters[i]->hw_device_ctx = av_buffer_ref(g_hw_device_ctx);
+    /* Attach persistent GPU device contexts per filter node (zero device re-open).
+     * For Vulkan HDR graphs, hwmap and libplacebo bind directly to persistent
+     * g_vulkan_ctx while hwupload binds to persistent VA-API/QSV g_hw_device_ctx. */
+    for (unsigned int i = 0; i < vp->graph->nb_filters; i++) {
+        AVFilterContext *fc = vp->graph->filters[i];
+        const char *fname = (fc->filter && fc->filter->name) ? fc->filter->name : "";
+        AVBufferRef *dev = g_hw_device_ctx;
+        if (use_vulkan_hdr && g_vulkan_ctx &&
+            (strcmp(fname, "hwmap") == 0 || strcmp(fname, "libplacebo") == 0)) {
+            dev = g_vulkan_ctx;
+        }
+        if (dev) {
+            av_buffer_unref(&fc->hw_device_ctx);
+            fc->hw_device_ctx = av_buffer_ref(dev);
         }
     }
 
@@ -2458,6 +2549,13 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
     vp->enc_ctx->flags |= AV_CODEC_FLAG_CLOSED_GOP;
     if (ofmt->oformat->flags & AVFMT_GLOBALHEADER) {
         vp->enc_ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    }
+
+    if (use_vulkan_hdr) {
+        vp->enc_ctx->color_primaries = AVCOL_PRI_BT709;
+        vp->enc_ctx->color_trc = AVCOL_TRC_BT709;
+        vp->enc_ctx->colorspace = AVCOL_SPC_BT709;
+        vp->enc_ctx->color_range = AVCOL_RANGE_MPEG;
     }
 
     AVBufferRef *sink_hw_frames = av_buffersink_get_hw_frames_ctx(vp->sink_ctx);
@@ -2664,9 +2762,10 @@ static int video_pull_and_encode(video_enc_pipe_t *vp, const job_start_t *job,
 
 static void run_window_cmaf(const job_start_t *job, job_result_t *res) {
     /* Graceful fallback checks for complex paths better handled by CLI FFmpeg. */
-    if (job->source_hdr[0] != '\0' && strcasecmp(job->source_hdr, "none") != 0) {
+    bool allow_vk_hdr = can_run_vulkan_hdr(job);
+    if (is_hdr_source(job->source_hdr) && !allow_vk_hdr) {
         set_job_error(res, "unsupported", true,
-                      "HDR source '%s' requires full tone-mapping pipeline; fallback to CLI",
+                      "HDR source '%s' requires Vulkan libplacebo or CLI tone-mapping fallback",
                       job->source_hdr);
         return;
     }
@@ -2675,8 +2774,8 @@ static void run_window_cmaf(const job_start_t *job, job_result_t *res) {
                       "interlaced source requires deinterlace pipeline; fallback to CLI");
         return;
     }
-    if (strcasecmp(job->filter_backend, "vulkan") == 0 ||
-        has_unsupported_filter_graph(job->filter_graph)) {
+    if ((strcasecmp(job->filter_backend, "vulkan") == 0 && !allow_vk_hdr) ||
+        has_unsupported_filter_graph(job->filter_graph, allow_vk_hdr)) {
         set_job_error(res, "unsupported", true,
                       "custom/vulkan filter graph requires CLI FFmpeg fallback");
         return;
