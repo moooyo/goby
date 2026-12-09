@@ -89,6 +89,18 @@ func run(fallback slog.Handler) (runErr error) {
 	}
 	logger = slog.New(diagnostics.NewHandler(diagnosticStore, fallback))
 	slog.SetDefault(logger)
+	if cfg.NodeRole.Effective() == config.NodeRoleDataPlane {
+		logger.Info("server starting in stateless dataplane mode", "version", version, "node_role", cfg.NodeRole.Effective())
+		if err := runDataPlane(ctx, cfg, logger, diagnosticStore); err != nil {
+			if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+				shutdownStarted = time.Now()
+				return nil
+			}
+			return err
+		}
+		shutdownStarted = time.Now()
+		return nil
+	}
 	logger.Info("server starting", "version", version, "database", "postgresql")
 	startup, cancelStartup := context.WithTimeout(ctx, cfg.StartupTimeout)
 	runtime, err := recovery.Open(startup, cfg)
