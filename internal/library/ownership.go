@@ -40,27 +40,47 @@ type scanOwnership struct {
 	scanStagingPasses     map[string]*scanReconciliationStaging
 }
 
+func readCatalogScopeKey(ctx context.Context, query func(context.Context, string, ...any) pgx.Row) (int64, error) {
+	var databaseName, schemaName, catalogSchema string
+	if err := query(ctx, `SELECT current_database(), current_schema(),
+		COALESCE((SELECT namespace.nspname FROM pg_class relation
+			JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+			WHERE relation.oid = to_regclass('scan_jobs')), '')`).Scan(&databaseName, &schemaName, &catalogSchema); err != nil {
+		return 0, fmt.Errorf("read library ownership scope: %w", err)
+	}
+	if catalogSchema != "" && catalogSchema != schemaName {
+		return 0, fmt.Errorf("%w: scan catalog must belong to the current schema", ErrInvalidInput)
+	}
+	// Include a namespace and unambiguous separators. Different test schemas
+	// and databases must not block one another's independent catalogs.
+	digest := sha256.Sum256([]byte("goby.library.owner\x00" + databaseName + "\x00" + schemaName))
+	return int64(binary.BigEndian.Uint64(digest[:8])), nil
+}
+
+func (s *Store) effectiveCatalogScopeKey() (int64, bool) {
+	if s == nil {
+		return 0, false
+	}
+	if s.ownership != nil {
+		return s.ownership.key, true
+	}
+	if s.statelessReplica && s.catalogScopeKey != 0 {
+		return s.catalogScopeKey, true
+	}
+	return 0, false
+}
+
 func acquireScanOwnership(ctx context.Context, pool *pgxpool.Pool) (*scanOwnership, error) {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("acquire library ownership session: %w", err)
 	}
-	var databaseName, schemaName, catalogSchema string
-	if err := conn.QueryRow(ctx, `SELECT current_database(), current_schema(),
-		COALESCE((SELECT namespace.nspname FROM pg_class relation
-			JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
-			WHERE relation.oid = to_regclass('scan_jobs')), '')`).Scan(&databaseName, &schemaName, &catalogSchema); err != nil {
+	key, err := readCatalogScopeKey(ctx, conn.QueryRow)
+	if err != nil {
 		conn.Release()
-		return nil, fmt.Errorf("read library ownership scope: %w", err)
+		return nil, err
 	}
-	if catalogSchema != "" && catalogSchema != schemaName {
-		conn.Release()
-		return nil, fmt.Errorf("%w: scan catalog must belong to the current schema", ErrInvalidInput)
-	}
-	// Include a namespace and unambiguous separators. Different test schemas
-	// and databases must not block one another's independent catalogs.
-	digest := sha256.Sum256([]byte("goby.library.owner\x00" + databaseName + "\x00" + schemaName))
-	ownership := &scanOwnership{conn: conn, key: int64(binary.BigEndian.Uint64(digest[:8]))}
+	ownership := &scanOwnership{conn: conn, key: key}
 	var acquired bool
 	if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1::bigint)", ownership.key).Scan(&acquired); err != nil {
 		// A cancelled request can have an uncertain server-side result, so this

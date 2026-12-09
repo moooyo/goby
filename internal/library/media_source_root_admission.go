@@ -149,7 +149,10 @@ func (s *Store) readMediaSourceRootHint(ctx context.Context, itemID string) (med
 // is configured-domain isolation, not proof that separate paths use independent
 // physical storage. Explicit binding replacement retains the same logical lane.
 func (s *Store) mediaSourceRootLane(hint mediaSourceRootHint) (mediaSourceRootKey, string, error) {
-	if s == nil || s.pool == nil || s.ownership == nil || hint.root.id == "" || hint.bindingRevision <= 0 {
+	if s == nil || s.pool == nil || hint.root.id == "" || hint.bindingRevision <= 0 {
+		return mediaSourceRootKey{}, "", ErrUnavailable
+	}
+	if _, ok := s.effectiveCatalogScopeKey(); !ok {
 		return mediaSourceRootKey{}, "", ErrUnavailable
 	}
 	s.mediaSourceOwners.mu.Lock()
@@ -198,11 +201,11 @@ func (s *Store) beginMediaSourceLifetime(ctx context.Context) (context.Context, 
 	if runtime.ctx == nil {
 		runtime.ctx, runtime.cancel = context.WithCancel(context.Background())
 	}
-	if runtime.catalogScope == "" && s.pool != nil && s.ownership != nil {
+	if scopeKey, ok := s.effectiveCatalogScopeKey(); runtime.catalogScope == "" && s.pool != nil && ok {
 		configuration := s.pool.Config().ConnConfig
-		// The ownership key includes the actual database and schema captured
+		// The catalog scope key includes the actual database and schema captured
 		// at startup. No credential or Store generation enters a lane key.
-		runtime.catalogScope = configuration.Host + "\x00" + strconv.Itoa(int(configuration.Port)) + "\x00" + strconv.FormatInt(s.ownership.key, 10)
+		runtime.catalogScope = configuration.Host + "\x00" + strconv.Itoa(int(configuration.Port)) + "\x00" + strconv.FormatInt(scopeKey, 10)
 	}
 	lifetime := runtime.ctx
 	runtime.owners.Add(1)

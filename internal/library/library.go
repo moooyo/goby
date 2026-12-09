@@ -202,6 +202,7 @@ type Store struct {
 	pool                   *pgxpool.Pool
 	playbackControlPool    *pgxpool.Pool
 	statelessReplica       bool
+	catalogScopeKey        int64
 	ownership              *scanOwnership
 	scanEvidence           *scanEvidenceManager
 	prober                 Prober

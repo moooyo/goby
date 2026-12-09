@@ -178,8 +178,11 @@ func (s *Store) runSourceMetadata(ctx context.Context, snapshot indexedMediaSour
 		return failed(operation.Context(context.WithoutCancel(ctx)), err)
 	}
 	// Private fixtures without an owned catalog keep their original adapter.
-	// Every production Store has both the catalog pool and ownership fence.
-	if s == nil || s.pool == nil || s.ownership == nil {
+	// Every production Store has both the catalog pool and a catalog scope key.
+	if s == nil || s.pool == nil {
+		return failed(ctx, work(ctx))
+	}
+	if _, ok := s.effectiveCatalogScopeKey(); !ok {
 		return failed(ctx, work(ctx))
 	}
 	reservation, _ := ctx.Value(sourceMetadataReservationKey{}).(*sourceMetadataReservation)

@@ -106,6 +106,12 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	if settings.statelessReplica {
+		scopeKey, err := readCatalogScopeKey(ctx, pool.QueryRow)
+		if err != nil {
+			s.cancel()
+			return nil, err
+		}
+		s.catalogScopeKey = scopeKey
 		started = true
 		return s, nil
 	}
@@ -115,6 +121,7 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 		return nil, err
 	}
 	s.ownership = ownership
+	s.catalogScopeKey = ownership.key
 	if err := s.restoreLocalBackdropLock(ctx); err != nil {
 		s.cancel()
 		return nil, errors.Join(fmt.Errorf("restore local backdrop execution lock: %w", err), ownership.release())
