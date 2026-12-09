@@ -344,5 +344,28 @@ func (s *Server) renderOpenMetrics() string {
 		fmt.Fprintf(&b, "goby_remote_workers_slots{kind=\"analysis\",state=\"limit\"} %d\n", analysisMax)
 	}
 
+	// CQRS in-memory catalog read model
+	cqrsStats := s.cqrsStatus()
+	cqrsReadyVal := 0
+	if cqrsStats.Ready {
+		cqrsReadyVal = 1
+	}
+	fmt.Fprintf(&b, "# HELP goby_cqrs_index_ready Whether the in-memory CQRS catalog read model is populated and enabled (1 = ready, 0 = not ready).\n# TYPE goby_cqrs_index_ready gauge\n")
+	fmt.Fprintf(&b, "goby_cqrs_index_ready %d\n", cqrsReadyVal)
+	fmt.Fprintf(&b, "# HELP goby_cqrs_index_items Active catalog items indexed in the in-memory CQRS read model.\n# TYPE goby_cqrs_index_items gauge\n")
+	fmt.Fprintf(&b, "goby_cqrs_index_items %d\n", cqrsStats.DocCount)
+	fmt.Fprintf(&b, "# HELP goby_cqrs_index_tracked_users Users whose playback state is currently cached in the CQRS read model.\n# TYPE goby_cqrs_index_tracked_users gauge\n")
+	fmt.Fprintf(&b, "goby_cqrs_index_tracked_users %d\n", cqrsStats.TrackedUsers)
+	fmt.Fprintf(&b, "# HELP goby_cqrs_hits_total Cumulative read requests served by the in-memory CQRS fast path.\n# TYPE goby_cqrs_hits_total counter\n")
+	fmt.Fprintf(&b, "goby_cqrs_hits_total %d\n", cqrsStats.Hits)
+	fmt.Fprintf(&b, "# HELP goby_cqrs_fallbacks_total Cumulative eligible read requests that fell back to PostgreSQL.\n# TYPE goby_cqrs_fallbacks_total counter\n")
+	fmt.Fprintf(&b, "goby_cqrs_fallbacks_total %d\n", cqrsStats.Fallbacks)
+	fmt.Fprintf(&b, "# HELP goby_cqrs_user_seeds_total Cumulative lazy per-user playback state hydrations into the CQRS read model.\n# TYPE goby_cqrs_user_seeds_total counter\n")
+	fmt.Fprintf(&b, "goby_cqrs_user_seeds_total %d\n", cqrsStats.UserSeeds)
+	fmt.Fprintf(&b, "# HELP goby_cqrs_notify_received_total Cumulative PostgreSQL LISTEN/NOTIFY invalidation events processed by the CQRS runtime.\n# TYPE goby_cqrs_notify_received_total counter\n")
+	fmt.Fprintf(&b, "goby_cqrs_notify_received_total %d\n", cqrsStats.NotifyReceived)
+	fmt.Fprintf(&b, "# HELP goby_cqrs_notify_published_total Cumulative PostgreSQL LISTEN/NOTIFY invalidation events published by the CQRS runtime.\n# TYPE goby_cqrs_notify_published_total counter\n")
+	fmt.Fprintf(&b, "goby_cqrs_notify_published_total %d\n", cqrsStats.NotifyPublished)
+
 	return b.String()
 }

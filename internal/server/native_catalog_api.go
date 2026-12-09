@@ -329,35 +329,43 @@ func (s *Server) handleNativeHome(w http.ResponseWriter, r *http.Request, deps n
 	)
 
 	if resumeLimit > 0 {
-		resumeRes, err := deps.queryResume(ctx, library.Query{
-			UserID:                  userID,
-			ApplicationCredentialID: subject.ApplicationCredentialID,
-			Limit:                   resumeLimit,
-			Projection:              projection,
-		})
-		if err != nil {
-			s.libraryError(w, r, err)
-			return
+		if items, handled := s.tryNativeHomeResumeCQRS(ctx, principal, userID, libraries, resumeLimit); handled {
+			resumeItems = items
+		} else {
+			resumeRes, err := deps.queryResume(ctx, library.Query{
+				UserID:                  userID,
+				ApplicationCredentialID: subject.ApplicationCredentialID,
+				Limit:                   resumeLimit,
+				Projection:              projection,
+			})
+			if err != nil {
+				s.libraryError(w, r, err)
+				return
+			}
+			resumeItems = resumeRes.Items
 		}
-		resumeItems = resumeRes.Items
 	}
 
 	if nextUpLimit > 0 {
-		nextUpRes, err := deps.queryNextUp(ctx, library.NextUpQuery{
-			UserID:                  userID,
-			ApplicationCredentialID: subject.ApplicationCredentialID,
-			Limit:                   nextUpLimit,
-			Projection:              projection,
-		})
-		if err != nil {
-			s.libraryError(w, r, err)
-			return
+		if items, handled := s.tryNativeHomeNextUpCQRS(ctx, principal, userID, libraries, nextUpLimit); handled {
+			nextUpItems = items
+		} else {
+			nextUpRes, err := deps.queryNextUp(ctx, library.NextUpQuery{
+				UserID:                  userID,
+				ApplicationCredentialID: subject.ApplicationCredentialID,
+				Limit:                   nextUpLimit,
+				Projection:              projection,
+			})
+			if err != nil {
+				s.libraryError(w, r, err)
+				return
+			}
+			nextUpItems = nextUpRes.Items
 		}
-		nextUpItems = nextUpRes.Items
 	}
 
 	if latestLimit > 0 {
-		if items, handled := s.tryNativeHomeLatestCQRS(principal, userID, libraries, preferences, parentID, latestLimit); handled {
+		if items, handled := s.tryNativeHomeLatestCQRS(ctx, principal, userID, libraries, preferences, parentID, latestLimit); handled {
 			latestItems = items
 		} else {
 			latestQuery := library.Query{
@@ -657,7 +665,90 @@ func (s *Server) tryNativeCatalogSearchCQRS(
 	}, true, nil
 }
 
+func (s *Server) tryNativeHomeResumeCQRS(
+	ctx context.Context,
+	principal identity.Principal,
+	userID string,
+	libraries []library.Library,
+	limit int,
+) ([]library.Item, bool) {
+	if s.cqrs == nil {
+		return nil, false
+	}
+	if !s.cqrs.Ready() {
+		s.cqrs.recordFallback()
+		return nil, false
+	}
+	if principal.IsApplicationKey() || !cqrsPolicyEligible(principal) {
+		s.cqrs.recordFallback()
+		return nil, false
+	}
+	if !s.cqrs.EnsureUserSeeded(ctx, userID) {
+		s.cqrs.recordFallback()
+		return nil, false
+	}
+
+	allowedLibIDs := cqrsAllowedLibraryIDs(libraries, nil)
+	if len(allowedLibIDs) == 0 {
+		s.cqrs.recordHit()
+		return []library.Item{}, true
+	}
+
+	rawEntries := s.cqrs.engine.Resume(catalogindex.ResumeQuery{
+		UserID:            userID,
+		AllowedLibraryIDs: allowedLibIDs,
+		Limit:             0,
+	})
+	filtered := cqrsFilterResumeEntries(s.cqrs, userID, rawEntries)
+	if limit > 0 && len(filtered) > limit {
+		filtered = filtered[:limit]
+	}
+	items := cqrsResumeEntriesToLibraryItems(s.cqrs, userID, filtered)
+	s.cqrs.recordHit()
+	return items, true
+}
+
+func (s *Server) tryNativeHomeNextUpCQRS(
+	ctx context.Context,
+	principal identity.Principal,
+	userID string,
+	libraries []library.Library,
+	limit int,
+) ([]library.Item, bool) {
+	if s.cqrs == nil {
+		return nil, false
+	}
+	if !s.cqrs.Ready() {
+		s.cqrs.recordFallback()
+		return nil, false
+	}
+	if principal.IsApplicationKey() || !cqrsPolicyEligible(principal) || s.cqrs.hasCustomDisplayOrders.Load() {
+		s.cqrs.recordFallback()
+		return nil, false
+	}
+	if !s.cqrs.EnsureUserSeeded(ctx, userID) {
+		s.cqrs.recordFallback()
+		return nil, false
+	}
+
+	allowedLibIDs := cqrsAllowedLibraryIDs(libraries, nil)
+	if len(allowedLibIDs) == 0 {
+		s.cqrs.recordHit()
+		return []library.Item{}, true
+	}
+
+	records := s.cqrs.engine.NextUp(catalogindex.NextUpQuery{
+		UserID:            userID,
+		AllowedLibraryIDs: allowedLibIDs,
+		Limit:             limit,
+	})
+	items := cqrsRecordsToLibraryItemsWithRuntime(s.cqrs, userID, records, false, true)
+	s.cqrs.recordHit()
+	return items, true
+}
+
 func (s *Server) tryNativeHomeLatestCQRS(
+	ctx context.Context,
 	principal identity.Principal,
 	userID string,
 	libraries []library.Library,
@@ -677,9 +768,13 @@ func (s *Server) tryNativeHomeLatestCQRS(
 		return nil, false
 	}
 	excludePlayed := !principal.IsApplicationKey() && preferences.HidePlayedInLatest
-	if excludePlayed && !s.cqrs.engine.HasTrackedUser(userID) {
-		s.cqrs.recordFallback()
-		return nil, false
+	if excludePlayed {
+		if !s.cqrs.EnsureUserSeeded(ctx, userID) {
+			s.cqrs.recordFallback()
+			return nil, false
+		}
+	} else if !principal.IsApplicationKey() && s.cqrs.canSeedUser() {
+		s.cqrs.EnsureUserSeeded(ctx, userID)
 	}
 
 	excluded := make(map[string]struct{})
@@ -721,7 +816,7 @@ func (s *Server) tryNativeHomeLatestCQRS(
 		GroupBySeries:     true,
 		Limit:             limit,
 	})
-	items := cqrsRecordsToLibraryItems(s.cqrs.engine, userID, records, true)
+	items := cqrsRecordsToLibraryItemsWithRuntime(s.cqrs, userID, records, true, s.cqrs.engine.HasTrackedUser(userID))
 	s.cqrs.recordHit()
 	return items, true
 }

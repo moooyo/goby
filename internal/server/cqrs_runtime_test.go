@@ -745,3 +745,158 @@ func TestCQRSConcurrentReadsInvalidationAndCloseRace(t *testing.T) {
 		t.Fatalf("Close failed under concurrency: %v", err)
 	}
 }
+
+func TestCQRSEnsureUserSeededSingleflightEvictionAndToggle(t *testing.T) {
+	t.Run("10 concurrent goroutines coalesce into 1 seed call and re-seed after eviction", func(t *testing.T) {
+		var seedCalls atomic.Int32
+		releaseSeed := make(chan struct{})
+		seedStarted := make(chan struct{}, 1)
+
+		rt := newCQRSRuntimeWithOptions(context.Background(), nil, nil, testDiscardLogger(), cqrsRuntimeOptions{
+			disableDebounce: true,
+			userSeedFn: func(ctx context.Context, userID string) ([]catalogindex.UserItemState, error) {
+				call := seedCalls.Add(1)
+				if call == 1 {
+					select {
+					case seedStarted <- struct{}{}:
+					default:
+					}
+					<-releaseSeed
+				}
+				return []catalogindex.UserItemState{
+					{
+						ItemID:                "movie-1",
+						PlaybackPositionTicks: 600 * media.TicksPerSecond,
+						PlayCount:             0,
+						LastPlayedUnix:        1700000000,
+						Favorite:              true,
+					},
+				}, nil
+			},
+		})
+		defer func() { _ = rt.Close(context.Background()) }()
+
+		rt.Rebuild([]catalogindex.ItemRecord{
+			{
+				ID:           "movie-1",
+				LibraryID:    "lib-1",
+				ParentID:     "lib-1",
+				Type:         "Movie",
+				Name:         "Dune",
+				RunTimeTicks: 3600 * media.TicksPerSecond,
+				Playable:     true,
+			},
+		}, 1)
+
+		const workers = 10
+		results := make([]bool, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				results[idx] = rt.EnsureUserSeeded(context.Background(), "user-sf")
+			}(i)
+		}
+
+		<-seedStarted
+		time.Sleep(15 * time.Millisecond)
+		close(releaseSeed)
+		wg.Wait()
+
+		for i, ok := range results {
+			if !ok {
+				t.Fatalf("worker %d EnsureUserSeeded = false, want true", i)
+			}
+		}
+		if got := seedCalls.Load(); got != 1 {
+			t.Fatalf("userSeedFn called %d times for 10 concurrent goroutines, want 1", got)
+		}
+		if st := rt.Stats(); st.UserSeeds != 1 || st.TrackedUsers != 1 {
+			t.Fatalf("unexpected stats after singleflight seed: %+v", st)
+		}
+
+		// Subsequent calls hit O(1) tracked fast path without invoking userSeedFn.
+		if !rt.EnsureUserSeeded(context.Background(), "user-sf") {
+			t.Fatal("expected already-seeded user to return true")
+		}
+		if got := seedCalls.Load(); got != 1 {
+			t.Fatalf("userSeedFn called %d times after cached hit, want 1", got)
+		}
+
+		// User data invalidation evicts tracked state and auxiliary metadata.
+		rt.handleInvalidation(database.InvalidationMessage{
+			Version: database.NotifyProtocolVersion,
+			Origin:  "remote-peer",
+			Kind:    database.InvalidationKindUserData,
+			UserID:  "user-sf",
+		})
+		if rt.engine.HasTrackedUser("user-sf") {
+			t.Fatal("expected user-sf to be evicted after user_data invalidation")
+		}
+		if _, ok := rt.getUserItemMeta("user-sf", "movie-1"); ok {
+			t.Fatal("expected auxiliary user metadata to be evicted")
+		}
+
+		// Next request lazily re-seeds.
+		if !rt.EnsureUserSeeded(context.Background(), "user-sf") {
+			t.Fatal("expected re-seed after eviction to succeed")
+		}
+		if got := seedCalls.Load(); got != 2 {
+			t.Fatalf("userSeedFn called %d times after eviction re-seed, want 2", got)
+		}
+		if st := rt.Stats(); st.UserSeeds != 2 {
+			t.Fatalf("UserSeeds = %d, want 2", st.UserSeeds)
+		}
+	})
+
+	t.Run("eviction during in-flight seed prevents stale commit", func(t *testing.T) {
+		inSeed := make(chan struct{})
+		finishSeed := make(chan struct{})
+		rt := newCQRSRuntimeWithOptions(context.Background(), nil, nil, testDiscardLogger(), cqrsRuntimeOptions{
+			disableDebounce: true,
+			userSeedFn: func(ctx context.Context, userID string) ([]catalogindex.UserItemState, error) {
+				close(inSeed)
+				<-finishSeed
+				return []catalogindex.UserItemState{{ItemID: "movie-1", Played: true}}, nil
+			},
+		})
+		defer func() { _ = rt.Close(context.Background()) }()
+		rt.Rebuild([]catalogindex.ItemRecord{{ID: "movie-1", LibraryID: "lib-1", Type: "Movie", Name: "Dune", Playable: true}}, 1)
+
+		done := make(chan bool, 1)
+		go func() {
+			done <- rt.EnsureUserSeeded(context.Background(), "user-race")
+		}()
+		<-inSeed
+		rt.PublishUserDataChange(context.Background(), "user-race")
+		close(finishSeed)
+
+		if ok := <-done; ok {
+			t.Fatal("expected EnsureUserSeeded to return false when invalidated mid-flight")
+		}
+		if rt.engine.HasTrackedUser("user-race") {
+			t.Fatal("stale in-flight seed must not populate engine after concurrent eviction")
+		}
+	})
+
+	t.Run("env toggle and runtime SetDisabled control Ready()", func(t *testing.T) {
+		t.Setenv(cqrsEnvIndexEnabled, "false")
+		rt := newCQRSRuntime(context.Background(), nil, nil, testDiscardLogger())
+		defer func() { _ = rt.Close(context.Background()) }()
+		rt.Rebuild([]catalogindex.ItemRecord{{ID: "m1", LibraryID: "lib-1", Type: "Movie", Name: "Dune", Playable: true}}, 1)
+		if rt.Ready() || rt.Enabled() {
+			t.Fatal("expected Ready() == false and Enabled() == false when GOBY_CQRS_INDEX=false")
+		}
+
+		rt.SetEnabled(true)
+		if !rt.Ready() || !rt.Enabled() {
+			t.Fatal("expected Ready() == true after SetEnabled(true)")
+		}
+
+		rt.SetDisabled(true)
+		if rt.Ready() || rt.Enabled() {
+			t.Fatal("expected Ready() == false after SetDisabled(true)")
+		}
+	})
+}

@@ -306,6 +306,9 @@ func (s *Server) resumeItems(w http.ResponseWriter, r *http.Request) {
 	if zeroLimit {
 		query.Limit = 1
 	}
+	if s.tryEmbyResumeCQRS(w, r, userID, query, zeroLimit) {
+		return
+	}
 	result, err := s.library.QueryResume(r.Context(), query)
 	if err != nil {
 		s.libraryError(w, r, err)

@@ -261,6 +261,9 @@ func (s *Server) sendItemQuery(w http.ResponseWriter, r *http.Request, query lib
 	}
 	attachApplicationCredentialID(r, &query)
 	zeroLimit := query.Limit == 0
+	if s.tryEmbyItemsSearchCQRS(w, r, query, bare, zeroLimit) {
+		return
+	}
 	readItems := s.library.QueryItems
 	if zeroLimit {
 		readItems = s.library.CountQueryItems
@@ -413,6 +416,9 @@ func (s *Server) embyLatest(w http.ResponseWriter, r *http.Request) {
 		query.Limit = 1
 	}
 	attachApplicationCredentialID(r, &query)
+	if s.tryEmbyLatestCQRS(w, r, query, group, latestPreferences, zeroLimit) {
+		return
+	}
 	result, err := s.library.QueryLatest(r.Context(), query, group, latestPreferences)
 	if err != nil {
 		s.libraryError(w, r, err)

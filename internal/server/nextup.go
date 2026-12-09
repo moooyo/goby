@@ -24,6 +24,9 @@ func (s *Server) nextUpItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	attachApplicationCredentialID(r, &query)
+	if s.tryEmbyNextUpCQRS(w, r, userID, query) {
+		return
+	}
 	result, err := s.library.NextUp(r.Context(), library.NextUpQuery{
 		UserID: userID, SeriesID: r.URL.Query().Get("SeriesId"), ParentID: query.ParentID,
 		ApplicationCredentialID: query.ApplicationCredentialID,
