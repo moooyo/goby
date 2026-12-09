@@ -1,0 +1,318 @@
+package ticket
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"hash/fnv"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// QueryParam is the protocol-neutral query parameter carrying signed media tickets.
+	QueryParam = "ticket"
+
+	// DefaultTTL is the default capability ticket lifetime (10 minutes).
+	DefaultTTL = 10 * time.Minute
+
+	// MaxTTL caps signed media ticket lifetime to 15 minutes per RFC v1.2.
+	MaxTTL = 15 * time.Minute
+
+	minSecretLen = 32
+	cacheShards  = 16
+	shardCap     = 64
+)
+
+var (
+	ErrInvalidTicket = errors.New("ticket: invalid ticket")
+	ErrExpiredTicket = errors.New("ticket: expired ticket")
+	ErrScopeMismatch = errors.New("ticket: path prefix mismatch")
+	ErrUnknownEpoch  = errors.New("ticket: unknown key epoch")
+	ErrWeakSecret    = errors.New("ticket: signing secret must be at least 32 bytes")
+)
+
+// Claims defines the stateless, protocol-neutral capability payload signed into
+// a media plane URL ticket.
+type Claims struct {
+	UserID        int64  `json:"u"`
+	SessionID     int64  `json:"s"`
+	AssetID       int64  `json:"a"`
+	MediaRevision int32  `json:"r"`
+	PolicyVersion int32  `json:"p"`
+	AllowedPrefix string `json:"x"`
+	KeyEpoch      uint32 `json:"k"`
+	ExpiresUnix   int64  `json:"e"`
+}
+
+// KeyRing holds one active signing key and optional previous verification keys
+// for zero-downtime cluster-wide key-epoch rotation.
+type KeyRing struct {
+	ActiveEpoch uint32
+	Keys        map[uint32][]byte
+}
+
+type cacheEntry struct {
+	token  string
+	claims Claims
+}
+
+type cacheShard struct {
+	mu      sync.RWMutex
+	entries map[string]Claims
+	order   []string
+}
+
+// Signer signs and verifies stateless HMAC-SHA256 media capability tickets.
+type Signer struct {
+	mu          sync.RWMutex
+	activeEpoch uint32
+	keys        map[uint32][]byte
+	shards      [cacheShards]cacheShard
+}
+
+// NewSigner creates a Signer initialized with the given key ring.
+func NewSigner(ring KeyRing) (*Signer, error) {
+	s := &Signer{}
+	if err := s.Rotate(ring); err != nil {
+		return nil, err
+	}
+	for i := range s.shards {
+		s.shards[i].entries = make(map[string]Claims, shardCap)
+	}
+	return s, nil
+}
+
+// Rotate atomically swaps the active and accepted verification key epochs.
+func (s *Signer) Rotate(ring KeyRing) error {
+	if len(ring.Keys) == 0 {
+		return ErrWeakSecret
+	}
+	activeKey, ok := ring.Keys[ring.ActiveEpoch]
+	if !ok || len(activeKey) < minSecretLen {
+		return ErrWeakSecret
+	}
+	copied := make(map[uint32][]byte, len(ring.Keys))
+	for ep, key := range ring.Keys {
+		if len(key) < minSecretLen {
+			return ErrWeakSecret
+		}
+		buf := make([]byte, len(key))
+		copy(buf, key)
+		copied[ep] = buf
+	}
+	s.mu.Lock()
+	s.activeEpoch = ring.ActiveEpoch
+	s.keys = copied
+	s.mu.Unlock()
+	s.clearCache()
+	return nil
+}
+
+// Sign mints a compact "<payload_b64url>.<sig_b64url>" ticket string.
+func (s *Signer) Sign(claims Claims, now time.Time, ttl time.Duration) (string, Claims, error) {
+	if claims.UserID <= 0 || claims.AssetID <= 0 {
+		return "", Claims{}, ErrInvalidTicket
+	}
+	if !IsValidPrefix(claims.AllowedPrefix) {
+		return "", Claims{}, ErrScopeMismatch
+	}
+	if ttl <= 0 {
+		ttl = DefaultTTL
+	}
+	if ttl > MaxTTL {
+		ttl = MaxTTL
+	}
+
+	s.mu.RLock()
+	epoch := s.activeEpoch
+	secret := s.keys[epoch]
+	s.mu.RUnlock()
+	if len(secret) < minSecretLen {
+		return "", Claims{}, ErrWeakSecret
+	}
+
+	claims.KeyEpoch = epoch
+	claims.ExpiresUnix = now.UTC().Add(ttl).Unix()
+
+	payloadJSON, err := json.Marshal(claims)
+	if err != nil {
+		return "", Claims{}, err
+	}
+	payloadB64 := base64.RawURLEncoding.EncodeToString(payloadJSON)
+	mac := computeMAC(secret, payloadB64)
+	sigB64 := base64.RawURLEncoding.EncodeToString(mac[:])
+	token := payloadB64 + "." + sigB64
+	return token, claims, nil
+}
+
+// VerifyPath validates the ticket signature, expiry, and path prefix containment
+// against requestPath. Hot valid tickets are served from a bounded 16-shard
+// cache with live expiry and prefix re-validation on every call.
+func (s *Signer) VerifyPath(token, requestPath string, now time.Time) (Claims, error) {
+	if token == "" || !isCleanRequestPath(requestPath) {
+		return Claims{}, ErrInvalidTicket
+	}
+	if cached, ok := s.lookupCache(token); ok {
+		if now.UTC().Unix() >= cached.ExpiresUnix {
+			return Claims{}, ErrExpiredTicket
+		}
+		if !strings.HasPrefix(requestPath, cached.AllowedPrefix) {
+			return Claims{}, ErrScopeMismatch
+		}
+		return cached, nil
+	}
+
+	dot := strings.IndexByte(token, '.')
+	if dot <= 0 || dot >= len(token)-1 || strings.IndexByte(token[dot+1:], '.') >= 0 {
+		return Claims{}, ErrInvalidTicket
+	}
+	payloadB64 := token[:dot]
+	sigB64 := token[dot+1:]
+
+	sigBytes, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil || len(sigBytes) != sha256.Size {
+		return Claims{}, ErrInvalidTicket
+	}
+	payloadJSON, err := base64.RawURLEncoding.DecodeString(payloadB64)
+	if err != nil {
+		return Claims{}, ErrInvalidTicket
+	}
+	var claims Claims
+	if err := json.Unmarshal(payloadJSON, &claims); err != nil {
+		return Claims{}, ErrInvalidTicket
+	}
+	if claims.UserID <= 0 || claims.AssetID <= 0 || !IsValidPrefix(claims.AllowedPrefix) {
+		return Claims{}, ErrInvalidTicket
+	}
+
+	s.mu.RLock()
+	secret, ok := s.keys[claims.KeyEpoch]
+	s.mu.RUnlock()
+	if !ok {
+		return Claims{}, ErrUnknownEpoch
+	}
+
+	expected := computeMAC(secret, payloadB64)
+	if !hmac.Equal(sigBytes, expected[:]) {
+		return Claims{}, ErrInvalidTicket
+	}
+	if now.UTC().Unix() >= claims.ExpiresUnix {
+		return Claims{}, ErrExpiredTicket
+	}
+	s.storeCache(token, claims)
+	if !strings.HasPrefix(requestPath, claims.AllowedPrefix) {
+		return Claims{}, ErrScopeMismatch
+	}
+	return claims, nil
+}
+
+// ExtractQueryParam extracts the raw ticket value from a URL raw query string
+// without allocating a map on the common unescaped fast path.
+func ExtractQueryParam(rawQuery, key string) string {
+	for len(rawQuery) > 0 {
+		seg := rawQuery
+		if amp := strings.IndexByte(rawQuery, '&'); amp >= 0 {
+			seg = rawQuery[:amp]
+			rawQuery = rawQuery[amp+1:]
+		} else {
+			rawQuery = ""
+		}
+		eq := strings.IndexByte(seg, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := seg[:eq]
+		v := seg[eq+1:]
+		if k == key {
+			if strings.IndexByte(v, '%') >= 0 || strings.IndexByte(v, '+') >= 0 {
+				if unescaped, err := url.QueryUnescape(v); err == nil {
+					return unescaped
+				}
+			}
+			return v
+		}
+	}
+	return ""
+}
+
+// IsValidPrefix checks that prefix is a clean absolute path ending with '/' and
+// containing no traversal or query characters.
+func IsValidPrefix(prefix string) bool {
+	if len(prefix) < 2 || prefix[0] != '/' || prefix[len(prefix)-1] != '/' {
+		return false
+	}
+	return isCleanRequestPath(prefix)
+}
+
+func isCleanRequestPath(p string) bool {
+	if len(p) == 0 || p[0] != '/' {
+		return false
+	}
+	if strings.ContainsAny(p, "?#\\") {
+		return false
+	}
+	if strings.Contains(p, "//") || strings.Contains(p, "/../") || strings.HasSuffix(p, "/..") || strings.Contains(p, "/./") {
+		return false
+	}
+	lower := strings.ToLower(p)
+	if strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
+		return false
+	}
+	return true
+}
+
+func computeMAC(secret []byte, payloadB64 string) [sha256.Size]byte {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte("goby.ticket.v1:"))
+	mac.Write([]byte(payloadB64))
+	var sum [sha256.Size]byte
+	mac.Sum(sum[:0])
+	return sum
+}
+
+func shardIndex(token string) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(token))
+	return int(h.Sum32() & (cacheShards - 1))
+}
+
+func (s *Signer) lookupCache(token string) (Claims, bool) {
+	sh := &s.shards[shardIndex(token)]
+	sh.mu.RLock()
+	c, ok := sh.entries[token]
+	sh.mu.RUnlock()
+	return c, ok
+}
+
+func (s *Signer) storeCache(token string, claims Claims) {
+	sh := &s.shards[shardIndex(token)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if _, exists := sh.entries[token]; exists {
+		return
+	}
+	if len(sh.order) >= shardCap {
+		evict := sh.order[0]
+		delete(sh.entries, evict)
+		copy(sh.order, sh.order[1:])
+		sh.order[len(sh.order)-1] = token
+	} else {
+		sh.order = append(sh.order, token)
+	}
+	sh.entries[token] = claims
+}
+
+func (s *Signer) clearCache() {
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		clear(sh.entries)
+		sh.order = sh.order[:0]
+		sh.mu.Unlock()
+	}
+}

@@ -1,0 +1,95 @@
+package ticket
+
+import (
+	"bytes"
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestSignerSignVerifyAndRotate(t *testing.T) {
+	k1 := bytes.Repeat([]byte("a"), 32)
+	k2 := bytes.Repeat([]byte("b"), 32)
+	signer, err := NewSigner(KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: k1}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	tok, claims, err := signer.Sign(Claims{
+		UserID:        10,
+		SessionID:     20,
+		AssetID:       30,
+		MediaRevision: 2,
+		PolicyVersion: 5,
+		AllowedPrefix: "/media/v1/assets/30/",
+	}, now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	if claims.KeyEpoch != 1 {
+		t.Fatalf("KeyEpoch = %d, want 1", claims.KeyEpoch)
+	}
+
+	// Valid path (cold + warm cache hit).
+	for i := 0; i < 2; i++ {
+		got, err := signer.VerifyPath(tok, "/media/v1/assets/30/cmaf/seg0.m4s", now.Add(time.Minute))
+		if err != nil {
+			t.Fatalf("VerifyPath(%d): %v", i, err)
+		}
+		if got.UserID != 10 || got.AssetID != 30 || got.PolicyVersion != 5 {
+			t.Fatalf("unexpected claims: %+v", got)
+		}
+	}
+
+	// Scope mismatch and traversal must be rejected.
+	if _, err := signer.VerifyPath(tok, "/media/v1/assets/31/cmaf/seg0.m4s", now.Add(time.Minute)); !errors.Is(err, ErrScopeMismatch) {
+		t.Fatalf("expected ErrScopeMismatch, got %v", err)
+	}
+	if _, err := signer.VerifyPath(tok, "/media/v1/assets/30/../31/seg0.m4s", now.Add(time.Minute)); !errors.Is(err, ErrInvalidTicket) {
+		t.Fatalf("expected ErrInvalidTicket on traversal, got %v", err)
+	}
+
+	// Expiry must be enforced even on cached entry.
+	if _, err := signer.VerifyPath(tok, "/media/v1/assets/30/cmaf/seg0.m4s", now.Add(6*time.Minute)); !errors.Is(err, ErrExpiredTicket) {
+		t.Fatalf("expected ErrExpiredTicket, got %v", err)
+	}
+
+	// Key rotation keeping epoch 1 verifies old tokens while minting epoch 2.
+	if err := signer.Rotate(KeyRing{ActiveEpoch: 2, Keys: map[uint32][]byte{1: k1, 2: k2}}); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if _, err := signer.VerifyPath(tok, "/media/v1/assets/30/cmaf/seg0.m4s", now.Add(time.Minute)); err != nil {
+		t.Fatalf("old epoch should still verify during overlap: %v", err)
+	}
+	tok2, claims2, err := signer.Sign(Claims{
+		UserID:        10,
+		SessionID:     20,
+		AssetID:       30,
+		AllowedPrefix: "/media/v1/assets/30/",
+	}, now, 5*time.Minute)
+	if err != nil || claims2.KeyEpoch != 2 {
+		t.Fatalf("Sign epoch 2: (%+v, %v)", claims2, err)
+	}
+
+	// Dropping epoch 1 rejects epoch 1 token while accepting epoch 2 token.
+	if err := signer.Rotate(KeyRing{ActiveEpoch: 2, Keys: map[uint32][]byte{2: k2}}); err != nil {
+		t.Fatalf("Rotate drop 1: %v", err)
+	}
+	if _, err := signer.VerifyPath(tok, "/media/v1/assets/30/cmaf/seg0.m4s", now.Add(time.Minute)); !errors.Is(err, ErrUnknownEpoch) {
+		t.Fatalf("expected ErrUnknownEpoch, got %v", err)
+	}
+	if _, err := signer.VerifyPath(tok2, "/media/v1/assets/30/cmaf/seg0.m4s", now.Add(time.Minute)); err != nil {
+		t.Fatalf("epoch 2 token should verify: %v", err)
+	}
+}
+
+func TestExtractQueryParam(t *testing.T) {
+	got := ExtractQueryParam("foo=1&ticket=abc.def&bar=2", QueryParam)
+	if got != "abc.def" {
+		t.Fatalf("got %q, want abc.def", got)
+	}
+	if got := ExtractQueryParam("a=1&b=2", QueryParam); got != "" {
+		t.Fatalf("expected empty, got %q", got)
+	}
+}

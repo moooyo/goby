@@ -1,0 +1,824 @@
+package ffmpeg
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func amdVAAPIMatrix() HardwareMatrix {
+	return HardwareMatrix{
+		Backend:    BackendVAAPI,
+		DevicePath: "/dev/dri/renderD128",
+		Vendor:     VendorAMD,
+		Decode: []CodecCap{
+			{Codec: "h264", Profiles: []string{"main", "high"}, MaxBitDepth: 8, Chroma: []string{Chroma420}},
+			{Codec: "hevc", Profiles: []string{"main", "main10"}, MaxBitDepth: 10, Chroma: []string{Chroma420}},
+			{Codec: "av1", Profiles: []string{"main"}, MaxBitDepth: 10, Chroma: []string{Chroma420}},
+		},
+		Encode: []CodecCap{
+			{Codec: "h264", Profiles: []string{"main", "high"}, MaxBitDepth: 8, Chroma: []string{Chroma420}},
+			{Codec: "hevc", Profiles: []string{"main", "main10"}, MaxBitDepth: 10, Chroma: []string{Chroma420}},
+			{Codec: "av1", Profiles: []string{"main"}, MaxBitDepth: 10, Chroma: []string{Chroma420}},
+		},
+		Filters: FilterCap{
+			ScaleVAAPI:       true,
+			DeinterlaceVAAPI: false, // AMD radeonsi gfx1150 broken VPP deinterlace
+			VulkanLibplacebo: true,
+			VulkanYadif:      true,
+		},
+	}
+}
+
+func flagValue(t *testing.T, args []string, flag string) string {
+	t.Helper()
+	idx := slices.Index(args, flag)
+	if idx < 0 || idx+1 >= len(args) {
+		t.Fatalf("flag %q not found in args: %v", flag, args)
+	}
+	return args[idx+1]
+}
+
+func allFlagValues(args []string, flag string) []string {
+	var vals []string
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == flag {
+			vals = append(vals, args[i+1])
+		}
+	}
+	return vals
+}
+
+func TestVAAPIZeroCopy8BitAnd10BitSDR(t *testing.T) {
+	t.Run("8-bit SDR uses scale_vaapi=1920:1080:nv12 without hwdownload/hwupload", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/movie.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			TargetWidth:      1920,
+			TargetHeight:     1080,
+			TargetBitDepth:   8,
+			SourceCodec:      "h264",
+			SourceBitDepth:   8,
+			SourceChroma:     Chroma420,
+			Hardware:         amdVAAPIMatrix(),
+			Threads:          4,
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+
+		vf := flagValue(t, args, "-vf")
+		if vf != "scale_vaapi=1920:1080:nv12" {
+			t.Fatalf("-vf = %q, want %q", vf, "scale_vaapi=1920:1080:nv12")
+		}
+		if strings.Contains(vf, "hwdownload") || strings.Contains(vf, "hwupload") {
+			t.Fatalf("zero-copy VA-API filter must not transfer via CPU: %q", vf)
+		}
+		if got := flagValue(t, args, "-hwaccel"); got != "vaapi" {
+			t.Fatalf("-hwaccel = %q, want vaapi", got)
+		}
+		if got := flagValue(t, args, "-c:v"); got != "h264_vaapi" {
+			t.Fatalf("-c:v = %q, want h264_vaapi", got)
+		}
+	})
+
+	t.Run("10-bit SDR uses scale_vaapi=1920:1080:p010le without hwdownload/hwupload", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/anime10bit.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "hevc",
+			TargetWidth:      1920,
+			TargetHeight:     1080,
+			TargetBitDepth:   10,
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceChroma:     Chroma420,
+			Hardware:         amdVAAPIMatrix(),
+			Threads:          4,
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+
+		vf := flagValue(t, args, "-vf")
+		if vf != "scale_vaapi=1920:1080:p010le" {
+			t.Fatalf("-vf = %q, want %q", vf, "scale_vaapi=1920:1080:p010le")
+		}
+		if strings.Contains(vf, "hwdownload") || strings.Contains(vf, "hwupload") {
+			t.Fatalf("zero-copy 10-bit VA-API filter must not transfer via CPU: %q", vf)
+		}
+		if got := flagValue(t, args, "-c:v"); got != "hevc_vaapi" {
+			t.Fatalf("-c:v = %q, want hevc_vaapi", got)
+		}
+		if got := flagValue(t, args, "-profile:v"); got != "main10" {
+			t.Fatalf("-profile:v = %q, want main10", got)
+		}
+		if got := flagValue(t, args, "-tag:v"); got != "hev1" {
+			t.Fatalf("-tag:v = %q, want hev1 for vaapi hevc", got)
+		}
+	})
+}
+
+func TestAMDDeinterlaceSafety(t *testing.T) {
+	t.Run("AMD DeinterlaceVAAPI=false routes interlaced through Vulkan YADIF", func(t *testing.T) {
+		hw := amdVAAPIMatrix()
+		hw.Filters.DeinterlaceVAAPI = false
+		hw.Filters.VulkanYadif = true
+
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/interlaced.ts",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			SourceCodec:      "h264",
+			SourceBitDepth:   8,
+			SourceChroma:     Chroma420,
+			SourceInterlaced: true,
+			Hardware:         hw,
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+
+		vf := flagValue(t, args, "-vf")
+		if strings.Contains(vf, "deinterlace_vaapi") {
+			t.Fatalf("AMD with DeinterlaceVAAPI=false must never emit deinterlace_vaapi: %q", vf)
+		}
+		if !strings.Contains(vf, "libplacebo=") || !strings.Contains(vf, "deinterlace=yadif:send_fields=0") {
+			t.Fatalf("expected Vulkan libplacebo YADIF filter, got %q", vf)
+		}
+		if got := flagValue(t, args, "-field_order"); got != "progressive" {
+			t.Fatalf("-field_order = %q, want progressive", got)
+		}
+	})
+
+	t.Run("AMD DeinterlaceVAAPI=false without VulkanYadif falls back to software bwdif", func(t *testing.T) {
+		hw := amdVAAPIMatrix()
+		hw.Filters.DeinterlaceVAAPI = false
+		hw.Filters.VulkanYadif = false
+
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/interlaced.ts",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			SourceCodec:      "h264",
+			SourceBitDepth:   8,
+			SourceChroma:     Chroma420,
+			SourceInterlaced: true,
+			Hardware:         hw,
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+
+		vf := flagValue(t, args, "-vf")
+		if strings.Contains(vf, "deinterlace_vaapi") {
+			t.Fatalf("must never emit deinterlace_vaapi when DeinterlaceVAAPI=false: %q", vf)
+		}
+		if !strings.Contains(vf, "bwdif=mode=send_frame:parity=auto:deint=all") {
+			t.Fatalf("expected software bwdif fallback, got %q", vf)
+		}
+	})
+
+	t.Run("verified DeinterlaceVAAPI=true allows zero-copy deinterlace_vaapi", func(t *testing.T) {
+		hw := amdVAAPIMatrix()
+		hw.Vendor = VendorIntel
+		hw.Filters.DeinterlaceVAAPI = true
+
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/interlaced.ts",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			TargetWidth:      1920,
+			TargetHeight:     1080,
+			SourceCodec:      "h264",
+			SourceBitDepth:   8,
+			SourceChroma:     Chroma420,
+			SourceInterlaced: true,
+			Hardware:         hw,
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+
+		vf := flagValue(t, args, "-vf")
+		want := "deinterlace_vaapi=mode=default:rate=frame:auto=0,scale_vaapi=1920:1080:nv12"
+		if vf != want {
+			t.Fatalf("-vf = %q, want %q", vf, want)
+		}
+	})
+}
+
+func TestHDRToneMappingVulkanAndSoftwareFallback(t *testing.T) {
+	t.Run("HDR10 uses Vulkan libplacebo when supported", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/hdr10.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			TargetWidth:      1920,
+			TargetHeight:     1080,
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceChroma:     Chroma420,
+			SourceHDR:        HDR10,
+			Hardware:         amdVAAPIMatrix(),
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+
+		vf := flagValue(t, args, "-vf")
+		if !strings.Contains(vf, "libplacebo=format=yuv420p:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:apply_dolbyvision=0:tonemapping=bt.2390:peak_detect=0") {
+			t.Fatalf("expected Vulkan libplacebo HDR10 tone-map, got %q", vf)
+		}
+		if !strings.Contains(vf, "hwupload=derive_device=vaapi:extra_hw_frames=64") {
+			t.Fatalf("expected derived VA-API upload after Vulkan libplacebo, got %q", vf)
+		}
+		initDevs := allFlagValues(args, "-init_hw_device")
+		if !slices.Contains(initDevs, "vulkan=gobyvk@gobydrm") {
+			t.Fatalf("expected derived Vulkan hw device, got %v", initDevs)
+		}
+		if got := flagValue(t, args, "-color_primaries"); got != "bt709" {
+			t.Fatalf("-color_primaries = %q, want bt709", got)
+		}
+	})
+
+	t.Run("Dolby Vision forces software decode and Vulkan libplacebo apply_dolbyvision=1", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/dovi.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceChroma:     Chroma420,
+			SourceHDR:        HDRDolbyVision,
+			Hardware:         amdVAAPIMatrix(),
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+
+		if slices.Contains(args, "-hwaccel") {
+			t.Fatalf("Dolby Vision must decode in software to preserve RPU side data: %v", args)
+		}
+		vf := flagValue(t, args, "-vf")
+		if !strings.Contains(vf, "apply_dolbyvision=1") {
+			t.Fatalf("expected apply_dolbyvision=1 in libplacebo filter, got %q", vf)
+		}
+		if !strings.Contains(vf, "sidedata=mode=delete:type=DOVI_RPU_BUFFER") {
+			t.Fatalf("expected DOVI_RPU_BUFFER side-data deletion, got %q", vf)
+		}
+	})
+
+	t.Run("HDR10 falls back to software zscale+tonemap when VulkanLibplacebo is false", func(t *testing.T) {
+		hw := amdVAAPIMatrix()
+		hw.Filters.VulkanLibplacebo = false
+
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/hdr10.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceChroma:     Chroma420,
+			SourceHDR:        HDR10,
+			Hardware:         hw,
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+
+		vf := flagValue(t, args, "-vf")
+		if strings.Contains(vf, "libplacebo") {
+			t.Fatalf("must not emit libplacebo when VulkanLibplacebo=false: %q", vf)
+		}
+		if !strings.Contains(vf, "zscale=transferin=smpte2084") || !strings.Contains(vf, "tonemap=tonemap=hable:desat=2.0") {
+			t.Fatalf("expected software zscale/tonemap HDR fallback, got %q", vf)
+		}
+	})
+}
+
+func Test10Bit422GracefulFallbackOn420OnlyGPU(t *testing.T) {
+	hw := amdVAAPIMatrix()
+
+	if hw.SupportsDecode("hevc", 10, Chroma422) {
+		t.Fatalf("4:2:0-only GPU must report SupportsDecode(hevc, 10, 422) == false")
+	}
+	if !hw.SupportsDecode("hevc", 10, Chroma420) {
+		t.Fatalf("GPU must report SupportsDecode(hevc, 10, 420) == true")
+	}
+
+	sel := hw.SelectBackend(BackendRequest{
+		SourceCodec:    "hevc",
+		SourceBitDepth: 10,
+		SourceChroma:   Chroma422,
+		TargetCodec:    "hevc",
+		TargetBitDepth: 10,
+	})
+	if sel.Decode != BackendSoftware {
+		t.Fatalf("Decode = %q, want software fallback for 10-bit 4:2:2", sel.Decode)
+	}
+	if sel.Encode != BackendVAAPI {
+		t.Fatalf("Encode = %q, want vaapi (GPU still supports 10-bit HEVC encode)", sel.Encode)
+	}
+	if sel.ZeroCopyVAAPI {
+		t.Fatalf("ZeroCopyVAAPI = true, want false when decode falls back to software")
+	}
+
+	args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+		Input:            "/media/prores_hevc_422_10bit.mkv",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+		VideoCodec:       "hevc",
+		TargetWidth:      1920,
+		TargetHeight:     1080,
+		TargetBitDepth:   10,
+		SourceCodec:      "hevc",
+		SourceBitDepth:   10,
+		SourceChroma:     "4:2:2",
+		Hardware:         hw,
+	})
+	if err != nil {
+		t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+	}
+	if slices.Contains(args, "-hwaccel") {
+		t.Fatalf("10-bit 4:2:2 must not emit -hwaccel on 4:2:0-only GPU: %v", args)
+	}
+	vf := flagValue(t, args, "-vf")
+	if strings.Contains(vf, "scale_vaapi") || strings.Contains(vf, "hwdownload") {
+		t.Fatalf("software decode fallback must not use scale_vaapi or hwdownload: %q", vf)
+	}
+	if !strings.Contains(vf, "format=p010le,hwupload=extra_hw_frames=64") {
+		t.Fatalf("expected p010le upload to VA-API encoder, got %q", vf)
+	}
+}
+
+func TestTier2AudioOnlyCMAF(t *testing.T) {
+	t.Run("file input with pre-roll seek and accurate trim to pipe:1", func(t *testing.T) {
+		args, err := BuildAudioCMAFArgs(AudioTranscodeSpec{
+			Input:             "/media/truehd.mkv",
+			InputFormat:       "matroska",
+			AudioStreamIndex:  2,
+			AudioCodec:        "aac",
+			Channels:          6,
+			BitrateBPS:        384_000,
+			SampleRate:        48000,
+			StartMS:           60_000,
+			PreRollMS:         1_500,
+			SegmentDurationMS: 4_000,
+			Threads:           2,
+		})
+		if err != nil {
+			t.Fatalf("BuildAudioCMAFArgs failed: %v", err)
+		}
+
+		for _, flag := range []string{"-vn", "-sn", "-dn"} {
+			if !slices.Contains(args, flag) {
+				t.Fatalf("expected %q in audio CMAF args: %v", flag, args)
+			}
+		}
+		if got := flagValue(t, args, "-movflags"); got != "frag_keyframe+empty_moov+default_base_moof+frag_discont" {
+			t.Fatalf("-movflags = %q, want CMAF flags", got)
+		}
+		if got := flagValue(t, args, "-frag_duration"); got != "4000000" {
+			t.Fatalf("-frag_duration = %q, want 4000000", got)
+		}
+		if got := flagValue(t, args, "-map"); got != "0:2" {
+			t.Fatalf("-map = %q, want 0:2", got)
+		}
+		if got := flagValue(t, args, "-c:a"); got != "aac" {
+			t.Fatalf("-c:a = %q, want aac", got)
+		}
+		if args[len(args)-1] != "pipe:1" {
+			t.Fatalf("output = %q, want pipe:1", args[len(args)-1])
+		}
+
+		// Verify pre-input seek is 58.500 and post-input trim is 1.500.
+		ssVals := allFlagValues(args, "-ss")
+		if !slices.Equal(ssVals, []string{"58.500", "1.500"}) {
+			t.Fatalf("-ss values = %v, want [58.500 1.500]", ssVals)
+		}
+		iIdx := slices.Index(args, "-i")
+		firstSS := slices.Index(args, "-ss")
+		if firstSS >= iIdx {
+			t.Fatalf("expected fast seek -ss before -i: %v", args)
+		}
+	})
+
+	t.Run("pipe:0 opus input applies only post-input pre-roll trim", func(t *testing.T) {
+		args, err := BuildAudioCMAFArgs(AudioTranscodeSpec{
+			Input:            "pipe:0",
+			InputFormat:      "matroska",
+			AudioStreamIndex: 0,
+			AudioCodec:       "opus",
+			StartMS:          120_000,
+			PreRollMS:        500,
+		})
+		if err != nil {
+			t.Fatalf("BuildAudioCMAFArgs failed: %v", err)
+		}
+		if got := flagValue(t, args, "-c:a"); got != "libopus" {
+			t.Fatalf("-c:a = %q, want libopus", got)
+		}
+		ssVals := allFlagValues(args, "-ss")
+		if !slices.Equal(ssVals, []string{"0.500"}) {
+			t.Fatalf("pipe:0 -ss values = %v, want [0.500]", ssVals)
+		}
+		iIdx := slices.Index(args, "-i")
+		ssIdx := slices.Index(args, "-ss")
+		if ssIdx <= iIdx {
+			t.Fatalf("pipe:0 pre-roll -ss must come after -i: %v", args)
+		}
+	})
+}
+
+func TestTier3DeterministicGridAndPreRoll(t *testing.T) {
+	args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+		Input:            "/media/movie.mkv",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: 1,
+		StartMS:          120_000,
+		PreRollMS:        2_500,
+		DurationMS:       24_000,
+		GridDurationMS:   4_000,
+		VideoCodec:       "h264",
+		VideoBitrateBPS:  6_000_000,
+		AudioCodec:       "aac",
+		AudioChannels:    2,
+		AudioBitrateBPS:  192_000,
+		Threads:          4,
+	})
+	if err != nil {
+		t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+	}
+
+	if got := flagValue(t, args, "-force_key_frames"); got != "expr:gte(t,n_forced*4.000)" {
+		t.Fatalf("-force_key_frames = %q, want expr:gte(t,n_forced*4.000)", got)
+	}
+	if got := flagValue(t, args, "-t"); got != "24.000" {
+		t.Fatalf("-t = %q, want 24.000", got)
+	}
+	ssVals := allFlagValues(args, "-ss")
+	if !slices.Equal(ssVals, []string{"117.500", "2.500"}) {
+		t.Fatalf("-ss values = %v, want [117.500 2.500]", ssVals)
+	}
+	if got := flagValue(t, args, "-movflags"); got != cmafMovFlags {
+		t.Fatalf("-movflags = %q, want %q", got, cmafMovFlags)
+	}
+	if got := flagValue(t, args, "-threads"); got != "4" {
+		t.Fatalf("-threads = %q, want 4", got)
+	}
+	if args[len(args)-1] != "pipe:1" {
+		t.Fatalf("output = %q, want pipe:1", args[len(args)-1])
+	}
+}
+
+func TestHardwareBackendsNVENCQSVAndSoftwareEncoders(t *testing.T) {
+	t.Run("NVENC full hardware", func(t *testing.T) {
+		hw := HardwareMatrix{
+			Backend:    BackendNVENC,
+			DevicePath: "0",
+			Vendor:     VendorNVIDIA,
+			Decode:     []CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{Chroma420}}},
+			Encode:     []CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{Chroma420}}},
+		}
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/test.mp4",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			SourceCodec:      "h264",
+			Hardware:         hw,
+		})
+		if err != nil {
+			t.Fatalf("NVENC build failed: %v", err)
+		}
+		if got := flagValue(t, args, "-hwaccel"); got != "cuda" {
+			t.Fatalf("-hwaccel = %q, want cuda", got)
+		}
+		if got := flagValue(t, args, "-c:v"); got != "h264_nvenc" {
+			t.Fatalf("-c:v = %q, want h264_nvenc", got)
+		}
+	})
+
+	t.Run("QSV full hardware", func(t *testing.T) {
+		hw := HardwareMatrix{
+			Backend:    BackendQSV,
+			DevicePath: "/dev/dri/renderD128",
+			Vendor:     VendorIntel,
+			Decode:     []CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{Chroma420}}},
+			Encode:     []CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{Chroma420}}},
+		}
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/test.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "hevc",
+			TargetBitDepth:   10,
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			Hardware:         hw,
+		})
+		if err != nil {
+			t.Fatalf("QSV build failed: %v", err)
+		}
+		if got := flagValue(t, args, "-hwaccel"); got != "qsv" {
+			t.Fatalf("-hwaccel = %q, want qsv", got)
+		}
+		if got := flagValue(t, args, "-c:v"); got != "hevc_qsv" {
+			t.Fatalf("-c:v = %q, want hevc_qsv", got)
+		}
+	})
+
+	t.Run("software AV1 and subtitle burn-in disables VA-API zero-copy", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/sub.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "av1",
+			SourceCodec:      "h264",
+			BurnSubtitlePath: "/tmp/sub:1 [en].ass",
+			Threads:          6,
+		})
+		if err != nil {
+			t.Fatalf("software AV1 build failed: %v", err)
+		}
+		if got := flagValue(t, args, "-c:v"); got != "libaom-av1" {
+			t.Fatalf("-c:v = %q, want libaom-av1", got)
+		}
+		vf := flagValue(t, args, "-vf")
+		if !strings.Contains(vf, `subtitles=filename=/tmp/sub\:1 \[en\].ass`) {
+			t.Fatalf("subtitle burn-in path not properly escaped: %q", vf)
+		}
+	})
+}
+
+func TestBuildProgressiveArgs(t *testing.T) {
+	args, err := BuildProgressiveArgs(ProgressiveSpec{
+		Input:            "/media/movie.mkv",
+		Container:        "webm",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: 1,
+		StartMS:          45_250,
+		DurationMS:       60_000,
+		VideoCodec:       "vp9",
+		TargetWidth:      1280,
+		TargetHeight:     720,
+		AudioCodec:       "opus",
+		AudioChannels:    2,
+		Threads:          4,
+	})
+	if err != nil {
+		t.Fatalf("BuildProgressiveArgs failed: %v", err)
+	}
+	if got := flagValue(t, args, "-ss"); got != "45.250" {
+		t.Fatalf("-ss = %q, want 45.250", got)
+	}
+	if got := flagValue(t, args, "-t"); got != "60.000" {
+		t.Fatalf("-t = %q, want 60.000", got)
+	}
+	if got := flagValue(t, args, "-c:v"); got != "libvpx-vp9" {
+		t.Fatalf("-c:v = %q, want libvpx-vp9", got)
+	}
+	if got := flagValue(t, args, "-c:a"); got != "libopus" {
+		t.Fatalf("-c:a = %q, want libopus", got)
+	}
+	if got := flagValue(t, args, "-f"); got != "webm" {
+		t.Fatalf("-f = %q, want webm", got)
+	}
+	if args[len(args)-1] != "pipe:1" {
+		t.Fatalf("output = %q, want pipe:1", args[len(args)-1])
+	}
+}
+
+func TestBuildSubtitleExtractArgs(t *testing.T) {
+	args, err := BuildSubtitleExtractArgs(SubtitleExtractSpec{
+		Input:       "/media/anime.mkv",
+		InputFormat: "matroska",
+		Attachments: []AttachmentExtractTarget{
+			{StreamIndex: 5, OutputPath: "/tmp/fonts/NotoSans.ttf"},
+			{StreamIndex: 6, OutputPath: "/tmp/fonts/NotoSerif.otf"},
+		},
+		Tracks: []SubtitleExtractTrack{
+			{StreamIndex: 2, Codec: "copy", OutputPath: "/tmp/subs/en.ass"},
+			{StreamIndex: 3, Codec: "webvtt", OutputPath: "/tmp/subs/zh.vtt"},
+		},
+		Threads: 2,
+	})
+	if err != nil {
+		t.Fatalf("BuildSubtitleExtractArgs failed: %v", err)
+	}
+
+	iIdx := slices.Index(args, "-i")
+	if iIdx < 0 {
+		t.Fatalf("missing -i in %v", args)
+	}
+	att5Idx := slices.Index(args, "-dump_attachment:5")
+	att6Idx := slices.Index(args, "-dump_attachment:6")
+	if att5Idx < 0 || att6Idx < 0 || att5Idx >= iIdx || att6Idx >= iIdx {
+		t.Fatalf("-dump_attachment options must precede -i: %v", args)
+	}
+	maps := allFlagValues(args, "-map")
+	if !slices.Equal(maps, []string{"0:2", "0:3"}) {
+		t.Fatalf("-map values = %v, want [0:2 0:3]", maps)
+	}
+	if !slices.Contains(args, "/tmp/subs/en.ass") || !slices.Contains(args, "/tmp/subs/zh.vtt") {
+		t.Fatalf("missing subtitle output paths in %v", args)
+	}
+}
+
+func TestProbeCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		backend   string
+		device    string
+		encoder   string
+		wantFlags []string
+	}{
+		{
+			name:      "vaapi h264",
+			backend:   BackendVAAPI,
+			device:    "/dev/dri/renderD128",
+			encoder:   "h264_vaapi",
+			wantFlags: []string{"vaapi=probe:/dev/dri/renderD128", "color=c=black:s=256x144:d=0.2:r=25", "h264_vaapi", "null"},
+		},
+		{
+			name:      "vaapi deinterlace probe",
+			backend:   BackendVAAPI,
+			device:    "/dev/dri/renderD128",
+			encoder:   "deinterlace_vaapi",
+			wantFlags: []string{"deinterlace_vaapi=mode=default:rate=frame:auto=0", "rawvideo", "null"},
+		},
+		{
+			name:      "vulkan libplacebo",
+			backend:   BackendVulkan,
+			device:    "/dev/dri/renderD128",
+			encoder:   "libplacebo",
+			wantFlags: []string{"vulkan=probevk@probedrm", "libplacebo=format=yuv420p", "null"},
+		},
+		{
+			name:      "nvenc hevc",
+			backend:   BackendNVENC,
+			device:    "0",
+			encoder:   "hevc_nvenc",
+			wantFlags: []string{"cuda=probe:0", "hevc_nvenc", "null"},
+		},
+		{
+			name:      "qsv h264",
+			backend:   BackendQSV,
+			device:    "/dev/dri/renderD128",
+			encoder:   "h264_qsv",
+			wantFlags: []string{"qsv=probe@probeva", "h264_qsv", "null"},
+		},
+		{
+			name:      "software libx264",
+			backend:   BackendSoftware,
+			encoder:   "libx264",
+			wantFlags: []string{"libx264", "null"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := ProbeCommand(tc.backend, tc.device, tc.encoder)
+			joined := strings.Join(args, " ")
+			for _, want := range tc.wantFlags {
+				if !strings.Contains(joined, want) {
+					t.Fatalf("ProbeCommand(%s) = %q, missing %q", tc.name, joined, want)
+				}
+			}
+			if args[len(args)-1] != "-" {
+				t.Fatalf("ProbeCommand(%s) must output to null '-', got %v", tc.name, args)
+			}
+		})
+	}
+}
+
+func TestValidationRejectsInvalidSpecs(t *testing.T) {
+	t.Run("AudioTranscodeSpec validation", func(t *testing.T) {
+		base := AudioTranscodeSpec{
+			Input:            "/media/a.mkv",
+			AudioStreamIndex: 0,
+			AudioCodec:       "aac",
+		}
+		cases := []struct {
+			name   string
+			mutate func(*AudioTranscodeSpec)
+		}{
+			{"empty input", func(s *AudioTranscodeSpec) { s.Input = "" }},
+			{"leading dash input", func(s *AudioTranscodeSpec) { s.Input = "-evil" }},
+			{"unsupported codec", func(s *AudioTranscodeSpec) { s.AudioCodec = "flac" }},
+			{"negative start", func(s *AudioTranscodeSpec) { s.StartMS = -1 }},
+			{"negative preroll", func(s *AudioTranscodeSpec) { s.PreRollMS = -50 }},
+			{"negative duration", func(s *AudioTranscodeSpec) { s.DurationMS = -100 }},
+			{"negative segment duration", func(s *AudioTranscodeSpec) { s.SegmentDurationMS = -4000 }},
+			{"negative stream index", func(s *AudioTranscodeSpec) { s.AudioStreamIndex = -1 }},
+			{"opus invalid sample rate", func(s *AudioTranscodeSpec) { s.AudioCodec = "opus"; s.SampleRate = 44100 }},
+			{"threads out of bounds", func(s *AudioTranscodeSpec) { s.Threads = 128 }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				spec := base
+				tc.mutate(&spec)
+				_, err := BuildAudioCMAFArgs(spec)
+				if !errors.Is(err, ErrInvalidSpec) {
+					t.Fatalf("expected ErrInvalidSpec for %s, got %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("WindowTranscodeSpec validation", func(t *testing.T) {
+		base := WindowTranscodeSpec{
+			Input:            "/media/v.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+		}
+		cases := []struct {
+			name   string
+			mutate func(*WindowTranscodeSpec)
+		}{
+			{"empty input", func(s *WindowTranscodeSpec) { s.Input = "" }},
+			{"unsupported video codec", func(s *WindowTranscodeSpec) { s.VideoCodec = "mpeg2video" }},
+			{"negative duration", func(s *WindowTranscodeSpec) { s.DurationMS = -1 }},
+			{"negative grid duration", func(s *WindowTranscodeSpec) { s.GridDurationMS = -4000 }},
+			{"odd width", func(s *WindowTranscodeSpec) { s.TargetWidth = 1921; s.TargetHeight = 1080 }},
+			{"width without height", func(s *WindowTranscodeSpec) { s.TargetWidth = 1920; s.TargetHeight = 0 }},
+			{"h264 10-bit", func(s *WindowTranscodeSpec) { s.VideoCodec = "h264"; s.TargetBitDepth = 10 }},
+			{"unsupported hdr", func(s *WindowTranscodeSpec) { s.SourceHDR = "unknown_hdr" }},
+			{"unsupported chroma", func(s *WindowTranscodeSpec) { s.SourceChroma = "411" }},
+			{"same video and audio stream index", func(s *WindowTranscodeSpec) { s.AudioCodec = "aac"; s.AudioStreamIndex = 0 }},
+			{"unsupported audio codec", func(s *WindowTranscodeSpec) { s.AudioCodec = "dts"; s.AudioStreamIndex = 1 }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				spec := base
+				tc.mutate(&spec)
+				_, err := BuildWindowCMAFArgs(spec)
+				if !errors.Is(err, ErrInvalidSpec) {
+					t.Fatalf("expected ErrInvalidSpec for %s, got %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("ProgressiveSpec validation", func(t *testing.T) {
+		base := ProgressiveSpec{
+			Input:            "/media/v.mkv",
+			Container:        "mp4",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+		}
+		cases := []struct {
+			name   string
+			mutate func(*ProgressiveSpec)
+		}{
+			{"empty input", func(s *ProgressiveSpec) { s.Input = "" }},
+			{"unsupported container", func(s *ProgressiveSpec) { s.Container = "avi" }},
+			{"webm with h264", func(s *ProgressiveSpec) { s.Container = "webm"; s.VideoCodec = "h264" }},
+			{"webm with aac", func(s *ProgressiveSpec) { s.Container = "webm"; s.VideoCodec = "vp9"; s.AudioStreamIndex = 1; s.AudioCodec = "aac" }},
+			{"negative duration", func(s *ProgressiveSpec) { s.DurationMS = -10 }},
+			{"no streams enabled", func(s *ProgressiveSpec) { s.VideoStreamIndex = -1; s.VideoCodec = "" }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				spec := base
+				tc.mutate(&spec)
+				_, err := BuildProgressiveArgs(spec)
+				if !errors.Is(err, ErrInvalidSpec) {
+					t.Fatalf("expected ErrInvalidSpec for %s, got %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("SubtitleExtractSpec validation", func(t *testing.T) {
+		cases := []struct {
+			name string
+			spec SubtitleExtractSpec
+		}{
+			{"empty input", SubtitleExtractSpec{Tracks: []SubtitleExtractTrack{{StreamIndex: 2, OutputPath: "/tmp/a.srt"}}}},
+			{"no tracks or attachments", SubtitleExtractSpec{Input: "/media/a.mkv"}},
+			{"negative track stream", SubtitleExtractSpec{Input: "/media/a.mkv", Tracks: []SubtitleExtractTrack{{StreamIndex: -1, OutputPath: "/tmp/a.srt"}}}},
+			{"unsupported sub codec", SubtitleExtractSpec{Input: "/media/a.mkv", Tracks: []SubtitleExtractTrack{{StreamIndex: 2, Codec: "h264", OutputPath: "/tmp/a.srt"}}}},
+			{"empty output path", SubtitleExtractSpec{Input: "/media/a.mkv", Tracks: []SubtitleExtractTrack{{StreamIndex: 2, OutputPath: ""}}}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := BuildSubtitleExtractArgs(tc.spec)
+				if !errors.Is(err, ErrInvalidSpec) {
+					t.Fatalf("expected ErrInvalidSpec for %s, got %v", tc.name, err)
+				}
+			})
+		}
+	})
+}
