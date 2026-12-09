@@ -170,6 +170,7 @@ type hlsRuntime struct {
 	generatedWindowsEnabled  bool
 	nativeIndex              *hlsruntime.NativeIndexCache
 	nativeSegments           *hlsruntime.NativeSegmentRing
+	pipeFMP4                 *hlsPipeFMP4Runtime
 }
 
 func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
@@ -226,7 +227,8 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 		windowSharedCache:       hlsruntime.NewGeneratedWindowSharedCache[hlsGeneratedWindowBinding](managerOptions.Root, managerOptions.MaxBytes, managerOptions.MinFreeBytes),
 		generatedWindowsEnabled: server.cfg.Transcoding.GeneratedHLSWindows,
 		nativeIndex:             hlsruntime.NewNativeIndexCache(),
-		nativeSegments:          hlsruntime.NewNativeSegmentRing()}
+		nativeSegments:          hlsruntime.NewNativeSegmentRing(),
+		pipeFMP4:                newHLSPipeFMP4Runtime()}
 	runtime.verify = server.authorizeHLS
 	runtime.verifyCached = server.authorizeHLSCached
 	runtime.workers.Add(1)
@@ -447,6 +449,7 @@ func (h *hlsRuntime) retireLocked(session *hlsSession) {
 	for _, producer := range session.producers {
 		h.releaseProducer(session.key.scope, producer)
 	}
+	h.pipeFMP4.stopSessionAsync(session.id)
 	// Pending workers and source loans retain their independent descendants.
 	// Releasing the registry parent never stands in for their actual join.
 	session.playbackReference.release()
@@ -500,6 +503,7 @@ func (h *hlsRuntime) cancelCredential(authID string) {
 		return
 	}
 	h.cancelMatching(authID, "")
+	h.pipeFMP4.stopPlaybackAsync(authID, "")
 	h.mu.RLock()
 	manager := h.manager
 	h.mu.RUnlock()
@@ -515,6 +519,7 @@ func (h *hlsRuntime) cancelPlayback(authID, playID string) {
 		return
 	}
 	h.cancelMatching(authID, playID)
+	h.pipeFMP4.stopPlaybackAsync(authID, playID)
 	h.mu.RLock()
 	manager := h.manager
 	h.mu.RUnlock()
@@ -1092,6 +1097,7 @@ func (h *hlsRuntime) maintainSessions(cycle context.Context, sessions []*hlsSess
 		session.mu.Lock()
 		idle := time.Since(session.accessed) > hlsIdleTTL
 		active := !session.closed && (len(session.producers) > 0 ||
+			h.pipeFMP4.hasSession(session.id) ||
 			(session.windowGraph != nil && !session.windowGraph.fallback && session.windowGraph.published && len(session.windowGraph.slots) > 0))
 		checked := session.maintenanceChecked
 		session.mu.Unlock()
@@ -1190,6 +1196,15 @@ func (h *hlsRuntime) nativeRemuxMetrics() (index hlsruntime.NativeCacheMetrics, 
 	return h.nativeIndex.Metrics(), h.nativeSegments.Metrics()
 }
 
+// pipeFMP4Metrics returns a zero-I/O point-in-time snapshot of the zero-disk
+// stdout-pipe fMP4 transcoding runtime counters.
+func (h *hlsRuntime) pipeFMP4Metrics() hlsPipeFMP4MetricsSnapshot {
+	if h == nil {
+		return hlsPipeFMP4MetricsSnapshot{}
+	}
+	return h.pipeFMP4.metrics()
+}
+
 // invalidateNativeRemuxSource evicts all cached native remux indices and
 // segments belonging to sourceIdentity.
 func (h *hlsRuntime) invalidateNativeRemuxSource(sourceIdentity string) {
@@ -1220,10 +1235,17 @@ func (h *hlsRuntime) Close(ctx context.Context) error {
 				h.retire(session)
 			}
 			h.initializationBudget.close()
-			h.closeErr = h.manager.Close(context.Background())
+			if h.pipeFMP4 != nil {
+				_ = h.pipeFMP4.Close(context.Background())
+			}
+			if h.manager != nil {
+				h.closeErr = h.manager.Close(context.Background())
+			}
 			h.requests.Wait()
 			h.workers.Wait()
-			h.windowSharedCache.Close(context.Background())
+			if h.windowSharedCache != nil {
+				h.windowSharedCache.Close(context.Background())
+			}
 			close(h.done)
 		}()
 	})

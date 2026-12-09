@@ -288,6 +288,20 @@ func (s *Server) renderOpenMetrics() string {
 		fmt.Fprintf(&b, "goby_hls_native_remux_segments_misses_total %d\n", nativeSeg.Misses)
 		fmt.Fprintf(&b, "# HELP goby_hls_native_remux_segments_evictions_total Cumulative native fMP4 remux segment ring LRU evictions.\n# TYPE goby_hls_native_remux_segments_evictions_total counter\n")
 		fmt.Fprintf(&b, "goby_hls_native_remux_segments_evictions_total %d\n", nativeSeg.Evictions)
+
+		pipeMetrics := s.hls.pipeFMP4Metrics()
+		fmt.Fprintf(&b, "# HELP goby_hls_pipe_fmp4_sessions_started_total Cumulative zero-disk pipe fMP4 HLS sessions started.\n# TYPE goby_hls_pipe_fmp4_sessions_started_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_pipe_fmp4_sessions_started_total %d\n", pipeMetrics.SessionsStarted)
+		fmt.Fprintf(&b, "# HELP goby_hls_pipe_fmp4_sessions_active Currently active zero-disk pipe fMP4 HLS sessions.\n# TYPE goby_hls_pipe_fmp4_sessions_active gauge\n")
+		fmt.Fprintf(&b, "goby_hls_pipe_fmp4_sessions_active %d\n", pipeMetrics.SessionsActive)
+		fmt.Fprintf(&b, "# HELP goby_hls_pipe_fmp4_init_served_total Cumulative pipe fMP4 initialization segments served from RAM.\n# TYPE goby_hls_pipe_fmp4_init_served_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_pipe_fmp4_init_served_total %d\n", pipeMetrics.InitServed)
+		fmt.Fprintf(&b, "# HELP goby_hls_pipe_fmp4_segments_served_total Cumulative pipe fMP4 media segments served from RAM.\n# TYPE goby_hls_pipe_fmp4_segments_served_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_pipe_fmp4_segments_served_total %d\n", pipeMetrics.SegmentsServed)
+		fmt.Fprintf(&b, "# HELP goby_hls_pipe_fmp4_fallbacks_total Cumulative fMP4 HLS requests that fell back to disk-backed transcoding.\n# TYPE goby_hls_pipe_fmp4_fallbacks_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_pipe_fmp4_fallbacks_total %d\n", pipeMetrics.Fallbacks)
+		fmt.Fprintf(&b, "# HELP goby_hls_pipe_fmp4_bytes_served_total Cumulative bytes served from pipe fMP4 RAM segment rings.\n# TYPE goby_hls_pipe_fmp4_bytes_served_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_pipe_fmp4_bytes_served_total %d\n", pipeMetrics.BytesServed)
 	}
 
 	// Stream / subtitle admission slots

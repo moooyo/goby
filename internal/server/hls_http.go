@@ -20,8 +20,9 @@ func (s *Server) registerHLSRoutes(mux *http.ServeMux) {
 	for _, kind := range []string{"Videos", "Audio"} {
 		mux.HandleFunc("GET /emby/"+kind+"/{Id}/master.m3u8", s.requireEmbyOrMediaTicket(s.hlsPlaylist(kind == "Audio", true)))
 		mux.HandleFunc("GET /emby/"+kind+"/{Id}/main.m3u8", s.requireEmbyOrMediaTicket(s.hlsPlaylist(kind == "Audio", false)))
+		mux.HandleFunc("GET /emby/"+kind+"/{Id}/live.m3u8", s.requireEmbyOrMediaTicket(s.hlsPlaylist(kind == "Audio", false)))
 		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls1/{PlaylistId}/{SegmentFile}", s.requireEmbyOrMediaTicket(s.hlsSegment(kind == "Audio")))
-		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls2/{PlaylistId}/{Artifact}", s.requireEmbyOrMediaTicket(s.hlsArtifactWithNativeRemux(kind == "Audio")))
+		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls2/{PlaylistId}/{Artifact}", s.requireEmbyOrMediaTicket(s.hlsArtifactWithPipeFMP4(kind == "Audio")))
 	}
 	// Dispatch /emby/Videos/{Id}/hls2/{PlaylistId}/multiaudio/... using wildcard
 	// segment placeholders so Go's ServeMux keeps /emby/Videos/{Id}/{MediaSourceId}/
@@ -497,7 +498,12 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 						body = []byte(renderNativeRemuxPlaylistWithBase(nativeState, basePath, hlsNativeRemuxQuery(session, token, start), start))
 					}
 				}
-				if !usedNative && err == nil {
+				var usedPipeFMP4 bool
+				if !usedNative && err == nil && values["gobyhlsproducerid"] == "" && values["gobyhlswindowgraphid"] == "" {
+					_, explicitStart := values["starttimeticks"]
+					body, usedPipeFMP4, err = s.tryRenderPipeFMP4Playlist(ctx, session, source, resource, token, start, explicitStart || values["gobyhlsid"] == "")
+				}
+				if !usedNative && !usedPipeFMP4 && err == nil {
 					playlistCtx := ctx
 					if s.hls.waitsForWholeTSAccounting(r, session, audioOnly, values) {
 						playlistCtx = transcode.WithCacheAccountingWait(ctx)
@@ -510,6 +516,11 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 				}
 				if err != nil && r.Method != http.MethodHead {
 					s.failHLSMediaPolicy(ctx, session)
+				}
+				if usedPipeFMP4 && err != nil {
+					s.logPlaybackFailure(ctx, "hls_media_manifest", err)
+					s.writePipeFMP4Error(w, r, err)
+					return
 				}
 				if err == nil && r.Method != http.MethodHead {
 					s.touchMediaPolicy(ctx, r.Context().Value(principalKey).(identity.Principal), session.key.scope)
