@@ -14,30 +14,25 @@ import (
 	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/diagnostics"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/lifecycle"
-	"github.com/moooyo/goby/internal/recovery"
 	"github.com/moooyo/goby/internal/server"
 )
 
 const generationShutdownTimeout = 15 * time.Second
 
 // A prepared generation owns its application, database resources and reserved
-// listener, but serves no clients until Start. Runtime and diagnostics remain
-// process-owned and must outlive this generation's complete Close pipeline.
+// listener, but serves no clients until Start. Diagnostics remain process-owned
+// and must outlive this generation's complete Close pipeline.
 type generation struct {
 	cfg                 config.Config
 	pool                *pgxpool.Pool
 	playbackControlPool *pgxpool.Pool
 	lease               *database.Lease
-	manager             *recovery.Manager
+	leaseCheck          func() bool
 	app                 *server.Server
 	server              *http.Server
 	listener            net.Listener
 	ctx                 context.Context
 	cancel              context.CancelFunc
-	state               lifecycle.State
-	pendingSwitch       string
-	switchActivated     bool
 
 	mu              sync.Mutex
 	started         bool
@@ -64,18 +59,14 @@ type generation struct {
 
 // On failure, a non-nil result is only a cleanup handle: its context is already
 // cancelled and Start cannot serve. It is returned only when cleanup outlives
-// the bounded failure wait, so the coordinator can join it before Runtime.Close.
-func prepareGeneration(ctx context.Context, runtime *recovery.Runtime, logger *slog.Logger, diag *diagnostics.Store, version string,
-	suppliedPool *pgxpool.Pool, suppliedLease *database.Lease) (prepared *generation, resultErr error) {
-	// Ownership transfers at entry, including on invalid or failed startup.
-	// A private child context prevents one failed generation from cancelling
-	// the signal context needed to prepare a retained recovery generation.
+// the bounded failure wait, so the owner can join it before process exit.
+func prepareGeneration(ctx context.Context, cfg config.Config, logger *slog.Logger, diag *diagnostics.Store, version string) (prepared *generation, resultErr error) {
 	parent := ctx
 	if parent == nil {
 		parent = context.Background()
 	}
 	lifetime, cancelLifetime := context.WithCancel(parent)
-	g := &generation{pool: suppliedPool, lease: suppliedLease, ctx: lifetime, cancel: cancelLifetime, restartRequests: make(chan struct{}, 1)}
+	g := &generation{cfg: cfg, ctx: lifetime, cancel: cancelLifetime, restartRequests: make(chan struct{}, 1)}
 	defer func() {
 		if recover() != nil {
 			prepared = nil
@@ -92,32 +83,17 @@ func prepareGeneration(ctx context.Context, runtime *recovery.Runtime, logger *s
 			}
 		}
 	}()
-	if ctx == nil || runtime == nil || logger == nil || (suppliedPool == nil) != (suppliedLease == nil) {
+	if ctx == nil || logger == nil {
 		return nil, errors.New("application generation dependencies are invalid")
-	}
-	if g.lease != nil {
-		if !g.lease.Protects(g.pool) {
-			return nil, generationLeaseError()
-		}
-		g.watchLease()
 	}
 	startedAt := time.Now()
 	if err := g.ctx.Err(); err != nil {
 		return nil, err
 	}
-	cfg, state, err := runtime.ActiveConfig(g.ctx)
-	if err != nil {
-		return nil, generationError("active generation configuration is unavailable", err)
-	}
-	g.cfg = cfg
-	g.state = state
 	if cfg.StartupTimeout < time.Second || cfg.StartupTimeout > 30*time.Minute {
 		return nil, errors.New("application generation startup timeout is invalid")
 	}
 	startup, cancelStartup := context.WithDeadline(g.ctx, startedAt.Add(cfg.StartupTimeout))
-	// NewManager intentionally receives the generation lifetime, while its
-	// constructor must still stop if preparation runs out of time. Remove this
-	// temporary bridge before cancelling the successful startup context.
 	startupCancelled := make(chan struct{})
 	stopStartupBridge := context.AfterFunc(startup, func() { defer close(startupCancelled); g.cancel() })
 	var bridgeOnce sync.Once
@@ -132,36 +108,21 @@ func prepareGeneration(ctx context.Context, runtime *recovery.Runtime, logger *s
 	if err := startup.Err(); err != nil {
 		return nil, err
 	}
-	if g.pool == nil {
-		g.pool, err = database.Open(startup, cfg.DatabaseURL)
-		if err != nil {
-			return nil, generationError("PostgreSQL connection failed; check database availability and deployment configuration", err)
-		}
-		g.lease, err = database.AcquireLease(startup, g.pool)
-		if err != nil {
-			return nil, generationError("database generation ownership could not be acquired", err)
-		}
-		g.watchLease()
+	var err error
+	g.pool, err = database.Open(startup, cfg.DatabaseURL)
+	if err != nil {
+		return nil, generationError("PostgreSQL connection failed; check database availability and deployment configuration", err)
 	}
-	if err := g.checkStartup(startup); err != nil {
-		return nil, err
+	g.lease, err = database.AcquireLease(startup, g.pool)
+	if err != nil {
+		return nil, generationError("database generation ownership could not be acquired", err)
 	}
-	// The retained slot marker must be checked before any migration can write
-	// to the selected database. Bind only the successfully migrated generation.
-	if err := runtime.CheckDatabase(startup, cfg, g.pool, g.lease); err != nil {
-		return nil, generationError("database generation identity check failed", err)
-	}
+	g.watchLease()
 	if err := g.checkStartup(startup); err != nil {
 		return nil, err
 	}
 	if err := database.Migrate(startup, g.pool); err != nil {
 		return nil, generationError("database schema initialization failed", err)
-	}
-	if err := g.checkStartup(startup); err != nil {
-		return nil, err
-	}
-	if err := runtime.BindDatabase(startup, cfg, g.pool, g.lease); err != nil {
-		return nil, generationError("database generation binding failed", err)
 	}
 	if err := g.checkStartup(startup); err != nil {
 		return nil, err
@@ -178,42 +139,6 @@ func prepareGeneration(ctx context.Context, runtime *recovery.Runtime, logger *s
 	if err := g.checkStartup(startup); err != nil {
 		return nil, err
 	}
-	g.manager, err = recovery.NewManager(g.ctx, runtime, cfg, g.pool, g.lease, vault, version)
-	if err != nil {
-		return nil, generationError("backup and recovery manager initialization failed", err)
-	}
-	if err := g.checkStartup(startup); err != nil {
-		return nil, err
-	}
-	if err := g.manager.Reconcile(startup); err != nil {
-		return nil, generationError("backup and recovery startup reconciliation failed", err)
-	}
-	if err := g.checkStartup(startup); err != nil {
-		return nil, err
-	}
-	g.pendingSwitch, g.switchActivated, err = g.manager.PendingSwitch(startup)
-	if err != nil {
-		return nil, generationError("pending recovery transition could not be resolved", err)
-	}
-	if g.pendingSwitch != "" && !g.switchActivated {
-		// A retiring source must remain free of scheduler, retention and media
-		// startup writers until PrepareSwitch captures its retained facts.
-		stopBridge()
-		if err := g.checkStartup(startup); err != nil {
-			return nil, err
-		}
-		return g, nil
-	}
-	if g.switchActivated {
-		// Validate the exact staged facts before application initialization can
-		// write. The manager durably records that initialization has begun.
-		if err := g.manager.ValidateSwitch(startup); err != nil {
-			return nil, generationError("activated recovery generation validation failed", err)
-		}
-		if err := g.checkStartup(startup); err != nil {
-			return nil, err
-		}
-	}
 	g.playbackControlPool, err = database.OpenPlaybackControlFor(startup, g.pool)
 	if err != nil {
 		return nil, generationError("playback control database capacity is unavailable", err)
@@ -228,7 +153,7 @@ func prepareGeneration(ctx context.Context, runtime *recovery.Runtime, logger *s
 		return nil, generationError("administrator assets are unavailable", err)
 	}
 	g.app, err = server.New(startup, cfg, g.pool, users, logger, version,
-		server.WithDiagnostics(diag), server.WithRecovery(g.manager), server.WithDashboardAssets(assets),
+		server.WithDiagnostics(diag), server.WithDashboardAssets(assets),
 		server.WithPlaybackControlPool(g.playbackControlPool), server.WithAdministratorRestart(g.requestAdministratorRestart),
 		server.WithBackgroundPreviewMetadataCache(5*time.Minute))
 	if err != nil {
@@ -288,6 +213,13 @@ func reserveGenerationHTTPBinding(ctx context.Context, binding server.HTTPBindin
 	return listener, nil
 }
 
+func (g *generation) leaseProtected() bool {
+	if g.leaseCheck != nil {
+		return g.leaseCheck()
+	}
+	return g.lease.Protects(g.pool)
+}
+
 func (g *generation) watchLease() {
 	g.watchDone = make(chan struct{})
 	go func() {
@@ -307,7 +239,7 @@ func (g *generation) watchLease() {
 }
 
 func (g *generation) checkStartup(ctx context.Context) error {
-	if !g.lease.Protects(g.pool) {
+	if !g.leaseProtected() {
 		return generationLeaseError()
 	}
 	if err := ctx.Err(); err != nil {
@@ -333,13 +265,11 @@ func (g *generation) Start() <-chan error {
 	g.serveResult, g.serveDone = make(chan error, 1), make(chan struct{})
 	var err error
 	switch {
-	case g.pendingSwitch != "":
-		err = recovery.ErrConflict
 	case g.stopping || g.server == nil || g.listener == nil:
 		err = http.ErrServerClosed
 	case g.ctx.Err() != nil:
 		err = g.ctx.Err()
-	case !g.lease.Protects(g.pool):
+	case !g.leaseProtected():
 		err = generationLeaseError()
 	}
 	if err != nil {
@@ -393,8 +323,8 @@ func (g *generation) failureError(cause error) error {
 	return diagnostics.WithErrorClass(cause, class)
 }
 
-// StopServing stops ingress and closes ordinary HTTP connections. It leaves the
-// application, recovery manager and database fence available to the coordinator.
+// StopServing stops ingress and closes ordinary HTTP connections while leaving
+// the application and database fence available until Close drains them.
 func (g *generation) StopServing(ctx context.Context) error {
 	if g == nil {
 		return nil
@@ -414,8 +344,7 @@ func (g *generation) StopServing(ctx context.Context) error {
 				g.stopResourceErr = generationCall("HTTP generation connection close failed", g.server.Close)
 			}
 			// Put Server into its shutdown state before closing an unserved
-			// reservation. Otherwise Serve can report a raw accept failure and
-			// incorrectly cancel the manager during an intentional ingress stop.
+			// reservation so Serve cannot report a raw accept failure.
 			g.stopResourceErr = errors.Join(g.stopResourceErr, generationCall("HTTP listener close failed", func() error {
 				if g.listener == nil {
 					return nil
@@ -462,8 +391,7 @@ func (g *generation) CloseApplication(ctx context.Context) error {
 // Close starts one complete cleanup pipeline. It retains the lease until both
 // application workers and every borrowed pool connection have drained. Lease
 // connections are hijacked out of the pool, so closing the pool first does not
-// wait for its own ownership connection. Shared Runtime must not close before
-// this pipeline completes; after a timeout, a later Close may join it again.
+// wait for its own ownership connection.
 func (g *generation) Close(ctx context.Context) error {
 	if g == nil {
 		return nil
@@ -476,13 +404,7 @@ func (g *generation) Close(ctx context.Context) error {
 			_ = g.StopServing(ctx)
 			<-g.stopDone
 			g.closeErr = g.stopErr
-			g.resourceCloseErr = generationCall("backup and recovery cleanup failed", func() error {
-				if g.manager == nil {
-					return nil
-				}
-				return g.manager.Close(context.Background())
-			})
-			g.resourceCloseErr = errors.Join(g.resourceCloseErr, g.CloseApplication(context.Background()))
+			g.resourceCloseErr = g.CloseApplication(context.Background())
 			g.resourceCloseErr = errors.Join(g.resourceCloseErr, generationCall("playback control database pool cleanup failed", func() error {
 				if g.playbackControlPool != nil {
 					g.playbackControlPool.Close()
@@ -537,8 +459,7 @@ func generationError(stage string, err error) error {
 	}
 	class := diagnostics.ErrorClass(err)
 	safe := error(errors.New(stage))
-	for _, known := range []error{context.Canceled, context.DeadlineExceeded, database.ErrLeaseBusy, database.ErrLeaseUnavailable,
-		http.ErrServerClosed, recovery.ErrInvalid, recovery.ErrUnavailable, recovery.ErrConflict, recovery.ErrBusy} {
+	for _, known := range []error{context.Canceled, context.DeadlineExceeded, database.ErrLeaseBusy, database.ErrLeaseUnavailable, http.ErrServerClosed} {
 		if diagnostics.ErrorMatches(err, known) {
 			safe = errors.Join(safe, known)
 			if class == "unclassified" {

@@ -2,8 +2,6 @@ package config
 
 import (
 	"testing"
-
-	"github.com/moooyo/goby/internal/backupstore"
 )
 
 func TestLoadIgnoresMetadataDirEnvironmentVariable(t *testing.T) {
@@ -25,11 +23,6 @@ func TestValidateMetadataDirAndExclusions(t *testing.T) {
 		MediaDiagnostics: MediaDiagnosticsConfig{ScratchDirectory: "/var/lib/goby/diagnostics"},
 		ScanEvidence:     ScanEvidenceConfig{Directory: "/var/lib/goby/scan-evidence"},
 		WebDirectory:     "/srv/goby/web",
-		Recovery: RecoveryConfig{
-			Directory:           "/var/lib/goby/recovery",
-			OperationsDirectory: "/var/lib/goby/recovery-ops",
-			Backups:             backupstore.Config{Directory: "/var/lib/goby/backups"},
-		},
 	}
 	exclusions := cfg.MetadataDirExclusions()
 	for _, invalid := range []string{
@@ -40,7 +33,6 @@ func TestValidateMetadataDirAndExclusions(t *testing.T) {
 		"/var/cache/goby/timeshift", "/var/cache/goby/subtitles",
 		"/var/lib/goby/analysis", "/var/lib/goby/operations",
 		"/var/lib/goby/diagnostics", "/var/lib/goby/scan-evidence",
-		"/var/lib/goby/recovery", "/var/lib/goby/recovery-ops", "/var/lib/goby/backups",
 		"/srv/goby/web",
 	} {
 		if err := ValidateMetadataDir(invalid, exclusions); err == nil {

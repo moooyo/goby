@@ -19,6 +19,70 @@ import (
 	"time"
 )
 
+type boundsTestLockedBody struct {
+	mu                     sync.Mutex
+	entered                chan struct{}
+	unblocked              chan struct{}
+	enterOnce, releaseOnce sync.Once
+	closed                 atomic.Bool
+}
+
+func newBoundsTestLockedBody() *boundsTestLockedBody {
+	return &boundsTestLockedBody{entered: make(chan struct{}), unblocked: make(chan struct{})}
+}
+func (b *boundsTestLockedBody) release() { b.releaseOnce.Do(func() { close(b.unblocked) }) }
+func (b *boundsTestLockedBody) Read([]byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.enterOnce.Do(func() { close(b.entered) })
+	<-b.unblocked
+	return 0, os.ErrDeadlineExceeded
+}
+func (b *boundsTestLockedBody) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed.Store(true)
+	return nil
+}
+
+type boundsTestBodyDeadline struct {
+	*httptest.ResponseRecorder
+	body  *boundsTestLockedBody
+	mu    sync.Mutex
+	timer *time.Timer
+	last  time.Time
+}
+
+func (w *boundsTestBodyDeadline) SetReadDeadline(deadline time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	w.last = deadline
+	if !deadline.IsZero() {
+		w.timer = time.AfterFunc(max(time.Duration(0), time.Until(deadline)), w.body.release)
+	}
+	return nil
+}
+
+type boundsTestCompletionResponse struct {
+	*httptest.ResponseRecorder
+	mu      sync.Mutex
+	expired int
+	last    time.Time
+}
+
+func (w *boundsTestCompletionResponse) SetReadDeadline(deadline time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.last = deadline
+	if !deadline.IsZero() && !deadline.After(time.Now()) {
+		w.expired++
+	}
+	return nil
+}
+
 func TestBoundedRequestBodiesInterruptStalledReadsAndClearDeadlines(t *testing.T) {
 	for _, reason := range []string{"request cancellation", "body lifetime"} {
 		t.Run(reason, func(t *testing.T) {
@@ -26,8 +90,8 @@ func TestBoundedRequestBodiesInterruptStalledReadsAndClearDeadlines(t *testing.T
 				const lifetime = 5 * time.Second
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				body := newBackupTestLockedBody()
-				response := &backupTestBodyDeadline{ResponseRecorder: httptest.NewRecorder(), body: body}
+				body := newBoundsTestLockedBody()
+				response := &boundsTestBodyDeadline{ResponseRecorder: httptest.NewRecorder(), body: body}
 				request := httptest.NewRequest(http.MethodPost, "/emby/Items/owned/PlaybackInfo", nil).WithContext(ctx)
 				request.Body, request.ContentLength = body, -1
 				finished := make(chan error, 1)
@@ -67,7 +131,7 @@ func TestBoundedRequestBodiesInterruptStalledReadsAndClearDeadlines(t *testing.T
 func TestBoundedRequestBodiesStartOnReadAndRetireAtEOF(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const lifetime = time.Second
-		response := &backupTestCompletionResponse{ResponseRecorder: httptest.NewRecorder()}
+		response := &boundsTestCompletionResponse{ResponseRecorder: httptest.NewRecorder()}
 		request := httptest.NewRequest(http.MethodPost, "/admin/v1/session", strings.NewReader(`{"complete":true}`))
 		handler := boundedRequestBodies(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(2 * lifetime)
@@ -104,13 +168,13 @@ func TestBoundedRequestBodiesStartOnReadAndRetireAtEOF(t *testing.T) {
 }
 
 func TestBoundedRequestBodiesPreserveBackupBodyOwnership(t *testing.T) {
-	for _, path := range []string{"/admin/v1/backups", "/admin/v1/backups/import", "/admin/v1/backup-operations/owned/cancel", "/admin/v1/restores/plans"} {
+	for _, path := range []string{"/admin/v1/detached-metadata/backup/import"} {
 		t.Run(path, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader("owned backup body"))
+			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader("owned upload body"))
 			original := request.Body
 			handler := boundedRequestBodies(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Body != original {
-					t.Fatal("normal API lifetime replaced the independent backup body owner")
+					t.Fatal("normal API lifetime replaced the independent upload body owner")
 				}
 				w.WriteHeader(http.StatusAccepted)
 			}), time.Nanosecond)
@@ -245,15 +309,16 @@ func TestBoundedRequestBodiesLoopbackStalledAndUnreadBodiesFinish(t *testing.T) 
 
 func TestBoundedRequestBodiesDoNotExemptUnmatchedBackupRoutes(t *testing.T) {
 	for _, target := range []struct{ method, path string }{
-		{http.MethodPost, "/admin/v1/backups/a/unknown"},
-		{http.MethodPut, "/admin/v1/backups"},
-		{http.MethodPost, "/admin/v1/backups//unknown"},
-		{http.MethodPost, "/admin/v1/backups/"},
-		{http.MethodPost, "/admin%2Fv1/backups/import"},
+		{http.MethodPost, "/admin/v1/detached-metadata/backup/unknown"},
+		{http.MethodPut, "/admin/v1/detached-metadata/backup/import"},
+		{http.MethodPost, "/admin/v1/detached-metadata//backup/import"},
+		{http.MethodPost, "/admin/v1/detached-metadata/backup/"},
+		{http.MethodPost, "/admin%2Fv1/detached-metadata/backup/import"},
+		{http.MethodPost, "/admin/v1/backups/import"},
 	} {
 		t.Run(target.method+target.path, func(t *testing.T) {
 			mux := http.NewServeMux()
-			mux.HandleFunc("POST /admin/v1/backups/import", func(w http.ResponseWriter, _ *http.Request) {
+			mux.HandleFunc("POST /admin/v1/detached-metadata/backup/import", func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusAccepted)
 			})
 			mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })

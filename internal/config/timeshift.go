@@ -77,7 +77,7 @@ func (c TimeshiftConfig) Validate() error {
 	if c == (TimeshiftConfig{}) {
 		return nil
 	}
-	if !recoveryDirectory(c.CacheDirectory) {
+	if !canonicalLinuxDirectory(c.CacheDirectory) {
 		return fmt.Errorf("GOBY_TIMESHIFT_CACHE must be a bounded canonical absolute Linux directory other than the filesystem root")
 	}
 	// Keep these bounds within the store's resource and retention limits.
@@ -107,7 +107,7 @@ func (c Config) validateTimeshift() error {
 	if c.Timeshift == (TimeshiftConfig{}) || c.Transcoding.CacheDirectory == "" {
 		return nil
 	}
-	if recoveryDirectoriesOverlap(c.Timeshift.CacheDirectory, c.Transcoding.CacheDirectory) {
+	if directoriesOverlap(c.Timeshift.CacheDirectory, c.Transcoding.CacheDirectory) {
 		return fmt.Errorf("GOBY_TIMESHIFT_CACHE and GOBY_TRANSCODE_CACHE must be separate non-overlapping directories")
 	}
 	return nil

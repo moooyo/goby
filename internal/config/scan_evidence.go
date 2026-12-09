@@ -35,7 +35,7 @@ func loadScanEvidence() (ScanEvidenceConfig, error) {
 	if name == "" {
 		return ScanEvidenceConfig{}, nil
 	}
-	if !recoveryPathText(name) {
+	if !validPathText(name) {
 		return ScanEvidenceConfig{}, errors.New("GOBY_SCAN_EVIDENCE_FILE must name a bounded configuration file")
 	}
 	before, err := os.Lstat(name)
@@ -61,7 +61,7 @@ func loadScanEvidence() (ScanEvidenceConfig, error) {
 func parseScanEvidence(data []byte) (ScanEvidenceConfig, error) {
 	var value ScanEvidenceConfig
 	invalid := errors.New("scan evidence configuration must contain one exact bounded JSON object")
-	if len(data) > maxScanEvidenceConfigBytes || !utf8.Valid(data) || !backupDefaultsUnicode(data) {
+	if len(data) > maxScanEvidenceConfigBytes || !utf8.Valid(data) || !validJSONUnicode(data) {
 		return value, invalid
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -119,7 +119,7 @@ func (value ScanEvidenceConfig) Validate() error {
 		}
 		return nil
 	}
-	if !recoveryDirectory(value.Directory) {
+	if !canonicalLinuxDirectory(value.Directory) {
 		return errors.New("scan evidence directory must be a canonical absolute private directory")
 	}
 	if value.MaxBytes < 64<<10 || value.MaxBytes > defaultScanEvidenceMaxBytes ||
@@ -139,10 +139,6 @@ func (c Config) ScanEvidenceExcludedRoots() []string {
 		c.MediaAnalysis.CacheDirectory, c.MediaOperations.ScratchDirectory,
 		c.MediaDiagnostics.ScratchDirectory, c.Diagnostics.WithDefaults().Directory,
 		c.WebDirectory}, c.MediaRoots...)
-	if c.Recovery != (RecoveryConfig{}) {
-		recovery := c.Recovery.WithDefaults()
-		roots = append(roots, recovery.Directory, recovery.OperationsDirectory, recovery.Backups.Directory)
-	}
 	result := make([]string, 0, len(roots))
 	seen := make(map[string]bool, len(roots))
 	for _, root := range roots {
@@ -162,8 +158,8 @@ func (c Config) validateScanEvidence() error {
 		return nil
 	}
 	for _, other := range c.ScanEvidenceExcludedRoots() {
-		if recoveryDirectoriesOverlap(c.ScanEvidence.Directory, path.Clean(other)) {
-			return errors.New("scan evidence directory must not overlap media, caches, scratch, logs, web assets, or recovery stores")
+		if directoriesOverlap(c.ScanEvidence.Directory, path.Clean(other)) {
+			return errors.New("scan evidence directory must not overlap media, caches, scratch, logs, or web assets")
 		}
 	}
 	return nil

@@ -17,7 +17,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/diagnostics"
-	"github.com/moooyo/goby/internal/recovery"
 )
 
 type generationTestListener struct {
@@ -58,22 +57,21 @@ func generationTestReserved(listener net.Listener) *generation {
 	return &generation{ctx: ctx, cancel: cancel, listener: listener, server: newHTTPServer("127.0.0.1:12345", http.NotFoundHandler(), logger)}
 }
 
-func TestGenerationPendingAcceptanceNeverStartsItsReservedListener(t *testing.T) {
+func TestGenerationStartRefusesUnleasedReservationAndIsIdempotent(t *testing.T) {
 	listener := newGenerationTestListener(false)
 	g := generationTestReserved(listener)
-	g.pendingSwitch, g.switchActivated = "0123456789abcdef0123456789abcdef", true
 	result := g.Start()
-	if result != g.Start() || !errors.Is(<-result, recovery.ErrConflict) || listener.accepts.Load() != 0 {
-		t.Fatal("an unaccepted generation started serving or repeated Start created another result")
+	if result != g.Start() || !errors.Is(<-result, database.ErrLeaseUnavailable) || listener.accepts.Load() != 0 {
+		t.Fatal("an unleased generation started serving or repeated Start created another result")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if err := g.Close(ctx); err != nil {
-		t.Fatal("close unserved acceptance reservation")
+		t.Fatal("close unserved reservation")
 	}
 }
 
-func TestGenerationStopServingClosesAnUnservedReservationWithoutCancellingManagerLifetime(t *testing.T) {
+func TestGenerationStopServingClosesAnUnservedReservationWithoutCancellingLifetime(t *testing.T) {
 	listener := newGenerationTestListener(false)
 	g := generationTestReserved(listener)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)

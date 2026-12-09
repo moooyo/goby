@@ -121,10 +121,5 @@ func (s *Server) managementTaskExecutors() (*tasks.ExecutorRegistry, error) {
 		tasks.ExecutorRegistration{Key: library.TaskSubtitleTimelineGenerationKey, Name: "Generate subtitle timelines", Description: "Generate persistent display intervals for embedded PGS/DVD subtitles, external SUP files, and multilingual IDX/SUB pairs. Existing artifacts are retained unless explicitly regenerated.", Category: "Media analysis", Executor: subtitleTimelineTaskExecutor{s}},
 		s.onlineImagesTaskRegistration(),
 	}
-	if manager, ok := s.recovery.(interface {
-		BackupPolicyTaskRegistration(library.OwnedTransactions) tasks.ExecutorRegistration
-	}); ok {
-		registrations = append(registrations, manager.BackupPolicyTaskRegistration(s.library))
-	}
 	return tasks.NewExecutorRegistry(registrations...)
 }

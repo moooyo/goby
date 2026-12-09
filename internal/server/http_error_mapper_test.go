@@ -14,7 +14,6 @@ import (
 
 	"github.com/moooyo/goby/internal/activity"
 	"github.com/moooyo/goby/internal/artwork"
-	"github.com/moooyo/goby/internal/backupstore"
 	"github.com/moooyo/goby/internal/diagnostics"
 	"github.com/moooyo/goby/internal/dynamicsource"
 	"github.com/moooyo/goby/internal/events"
@@ -26,7 +25,6 @@ import (
 	"github.com/moooyo/goby/internal/playback"
 	"github.com/moooyo/goby/internal/providerconfig"
 	"github.com/moooyo/goby/internal/providers"
-	"github.com/moooyo/goby/internal/recovery"
 	"github.com/moooyo/goby/internal/settings"
 	"github.com/moooyo/goby/internal/subtitle"
 	"github.com/moooyo/goby/internal/subtitlecache"
@@ -193,29 +191,6 @@ func TestConsolidatedDomainErrorMappers(t *testing.T) {
 		wantCode       string
 		wantRetryAfter string
 	}{
-		{
-			name:       "adminBackup timeout",
-			path:       "/admin/v1/backups",
-			invoke:     func(w http.ResponseWriter, r *http.Request) { s.adminBackupError(w, r, context.DeadlineExceeded) },
-			wantStatus: http.StatusRequestTimeout,
-			wantCode:   "request_timeout",
-		},
-		{
-			name:       "adminBackup fallback unavailable",
-			path:       "/admin/v1/backups",
-			invoke:     func(w http.ResponseWriter, r *http.Request) { s.adminBackupError(w, r, errors.New("storage down")) },
-			wantStatus: http.StatusServiceUnavailable,
-			wantCode:   "backup_unavailable",
-		},
-		{
-			name: "adminBackup precedence conflict over busy",
-			path: "/admin/v1/backups",
-			invoke: func(w http.ResponseWriter, r *http.Request) {
-				s.adminBackupError(w, r, errors.Join(recovery.ErrConflict, backupstore.ErrBusy))
-			},
-			wantStatus: http.StatusConflict,
-			wantCode:   "conflict",
-		},
 		{
 			name:       "device native projection limit",
 			path:       "/admin/v1/devices",

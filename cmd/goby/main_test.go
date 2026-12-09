@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,15 +13,17 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/moooyo/goby/internal/config"
 	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/diagnostics"
 )
 
 func TestRunSanitizesBootstrapFailuresAndDefaultLogging(t *testing.T) {
-	_ = cliTestConfig(t)
 	previousLogger := slog.Default()
 	previousOutput, previousFlags := log.Writer(), log.Flags()
 	t.Cleanup(func() {
@@ -106,6 +109,127 @@ func TestStoppedDiagnosticsRetainSafeGenerationFailureClasses(t *testing.T) {
 				t.Fatal("the final process event exposed error, panic, or stage text")
 			}
 		})
+	}
+}
+
+func TestRunGenerationLoopAdministratorRestartAndShutdown(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var builds atomic.Int32
+	var listeners []*generationTestListener
+	prepared := make(chan *generation, 2)
+
+	owned := &generationOwner{
+		generations: make(map[*generation]bool),
+		prepareFn: func(pctx context.Context, _ config.Config, log *slog.Logger, _ *diagnostics.Store, _ string) (*generation, error) {
+			builds.Add(1)
+			l := newGenerationTestListener(false)
+			listeners = append(listeners, l)
+			gctx, gcancel := context.WithCancel(pctx)
+			g := &generation{
+				ctx:             gctx,
+				cancel:          gcancel,
+				listener:        l,
+				server:          newHTTPServer("127.0.0.1:12345", http.NotFoundHandler(), log),
+				restartRequests: make(chan struct{}, 1),
+				leaseCheck:      func() bool { return true },
+			}
+			prepared <- g
+			return g, nil
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runGenerationLoop(ctx, config.Config{}, owned, logger, nil)
+	}()
+
+	var first *generation
+	select {
+	case first = <-prepared:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first generation was not prepared")
+	}
+
+	first.requestAdministratorRestart()
+
+	select {
+	case <-prepared:
+	case <-time.After(2 * time.Second):
+		t.Fatal("administrator restart did not rebuild the generation")
+	}
+	select {
+	case <-listeners[0].closed:
+	default:
+		t.Fatal("first generation listener was not closed before rebuild")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on shutdown, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("generation loop did not stop on context cancellation")
+	}
+	if err := owned.Close(); err != nil {
+		t.Fatalf("owned.Close failed: %v", err)
+	}
+	if builds.Load() != 2 {
+		t.Fatalf("expected 2 generation builds, got %d", builds.Load())
+	}
+	select {
+	case <-listeners[1].closed:
+	default:
+		t.Fatal("second generation listener was not closed by owned.Close")
+	}
+}
+
+func TestRunGenerationLoopStopsOnLeaseLoss(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var leased atomic.Bool
+	leased.Store(true)
+	prepared := make(chan *generation, 1)
+
+	owned := &generationOwner{
+		generations: make(map[*generation]bool),
+		prepareFn: func(pctx context.Context, _ config.Config, log *slog.Logger, _ *diagnostics.Store, _ string) (*generation, error) {
+			gctx, gcancel := context.WithCancel(pctx)
+			g := &generation{
+				ctx:             gctx,
+				cancel:          gcancel,
+				listener:        newGenerationTestListener(false),
+				server:          newHTTPServer("127.0.0.1:12345", http.NotFoundHandler(), log),
+				restartRequests: make(chan struct{}, 1),
+				leaseCheck:      leased.Load,
+			}
+			prepared <- g
+			return g, nil
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runGenerationLoop(context.Background(), config.Config{}, owned, logger, nil)
+	}()
+
+	g := <-prepared
+	leased.Store(false)
+	g.cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, database.ErrLeaseUnavailable) || diagnostics.ErrorClass(err) != "database_lease_unavailable" {
+			t.Fatalf("expected lease unavailable error, got %v (class=%s)", err, diagnostics.ErrorClass(err))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("generation loop did not stop on lease loss")
+	}
+	if err := owned.Close(); err != nil {
+		t.Fatalf("owned.Close failed: %v", err)
 	}
 }
 

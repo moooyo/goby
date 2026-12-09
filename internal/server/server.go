@@ -95,7 +95,6 @@ type Server struct {
 	notificationRuntime           *notifications.Runtime
 	notificationOptions           notifications.RuntimeOptions
 	dashboardFiles                fs.FS
-	recovery                      adminRecoveryManager
 	activityCancel                context.CancelFunc
 	activityDone                  chan struct{}
 	hostStatus                    systemStatusReader
@@ -542,7 +541,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerAdminServerPolicyRoutes(mux)
 	s.registerCoreUpdateRoutes(mux)
 	s.registerCoreRestartRoutes(mux)
-	s.registerAdminBackupRoutes(mux)
+	s.registerAdminLogicalBackupRoutes(mux)
 	s.registerAdminDetachedMetadataRoutes(mux)
 	s.registerConfigurationRoutes(mux)
 	s.registerUserSettingsRoutes(mux)

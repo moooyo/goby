@@ -23,8 +23,8 @@ func ValidateTranscodingTempPath(value string, excludedRoots []string) error {
 		return fmt.Errorf("use a canonical absolute Linux directory other than the filesystem root")
 	}
 	for _, root := range excludedRoots {
-		if root != "" && recoveryDirectoriesOverlap(value, path.Clean(root)) {
-			return fmt.Errorf("use a dedicated directory separate from media, other caches, scratch, logs, web assets, and recovery stores")
+		if root != "" && directoriesOverlap(value, path.Clean(root)) {
+			return fmt.Errorf("use a dedicated directory separate from media, other caches, scratch, logs, and web assets")
 		}
 	}
 	return nil
@@ -38,10 +38,6 @@ func (c Config) TranscodingTempPathExclusions() []string {
 	roots := append([]string{c.Timeshift.CacheDirectory, c.MediaAnalysis.CacheDirectory,
 		c.MediaOperations.ScratchDirectory, c.MediaDiagnostics.ScratchDirectory,
 		c.Diagnostics.WithDefaults().Directory, c.ScanEvidence.Directory, c.WebDirectory}, c.MediaRoots...)
-	if c.Recovery != (RecoveryConfig{}) {
-		recovery := c.Recovery.WithDefaults()
-		roots = append(roots, recovery.Directory, recovery.OperationsDirectory, recovery.Backups.Directory)
-	}
 	result := make([]string, 0, len(roots))
 	seen := make(map[string]bool, len(roots))
 	for _, root := range roots {

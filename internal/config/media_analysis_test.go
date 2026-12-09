@@ -125,8 +125,4 @@ func TestMediaAnalysisCacheCannotOverlapIndependentStoresOrSourceRoots(t *testin
 	if err := configuration.validateMediaAnalysis(); err != nil {
 		t.Fatal("a lexical prefix without a directory boundary is not overlap")
 	}
-	configuration.Recovery = RecoveryConfig{Directory: "/srv/goby", OperationsDirectory: "/recovery-ops"}
-	if err := configuration.validateMediaAnalysis(); err == nil {
-		t.Fatal("analysis cache overlaps recovery state")
-	}
 }

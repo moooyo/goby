@@ -5,10 +5,13 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/moooyo/goby/internal/diagnostics"
 )
@@ -42,7 +45,6 @@ type Config struct {
 	MediaAnalysis         MediaAnalysisConfig
 	ScanEvidence          ScanEvidenceConfig
 	Diagnostics           diagnostics.Config
-	Recovery              RecoveryConfig
 	ActivityRetentionDays int
 	Updates               UpdateConfig              `json:"-"`
 	OnlineProviders       OnlineProvidersConfig     `json:"-"`
@@ -154,10 +156,6 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	c.Recovery, err = loadRecovery()
-	if err != nil {
-		return Config{}, err
-	}
 	c.Updates, err = loadUpdates()
 	if err != nil {
 		return Config{}, err
@@ -215,9 +213,6 @@ func (c Config) Validate() error {
 	if err := validateObservability(c.Diagnostics.WithDefaults(), c.ActivityRetentionDays); err != nil {
 		return err
 	}
-	if err := c.validateRecovery(); err != nil {
-		return err
-	}
 	if err := c.MediaDiagnostics.Validate(); err != nil {
 		return err
 	}
@@ -270,4 +265,67 @@ func env(name, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func canonicalLinuxDirectory(value string) bool {
+	return validPathText(value) && path.IsAbs(value) && path.Clean(value) == value && value != "/"
+}
+
+func canonicalExecutablePath(value string) bool {
+	if !validPathText(value) || path.Clean(value) != value || value == "." || value == ".." || value == "/" {
+		return false
+	}
+	return path.IsAbs(value) || path.Base(value) == value
+}
+
+func validPathText(value string) bool {
+	return len(value) <= 4096 && utf8.ValidString(value) && strings.TrimSpace(value) != "" &&
+		!strings.Contains(value, "\\") && strings.IndexFunc(value, unicode.IsControl) < 0
+}
+
+func directoriesOverlap(first, second string) bool {
+	return first == second || strings.HasPrefix(first, strings.TrimRight(second, "/")+"/") ||
+		strings.HasPrefix(second, strings.TrimRight(first, "/")+"/")
+}
+
+// encoding/json replaces unpaired escaped UTF-16 surrogates. Reject them before
+// decoding so structured configuration files cannot silently mutate names.
+func validJSONUnicode(data []byte) bool {
+	for index := 0; index < len(data); index++ {
+		if data[index] != '"' {
+			continue
+		}
+		for index++; index < len(data) && data[index] != '"'; index++ {
+			if data[index] != '\\' {
+				continue
+			}
+			index++
+			if index >= len(data) {
+				return false
+			}
+			if data[index] != 'u' {
+				continue
+			}
+			if index+4 >= len(data) {
+				return false
+			}
+			unit, err := strconv.ParseUint(string(data[index+1:index+5]), 16, 16)
+			if err != nil || unit >= 0xdc00 && unit <= 0xdfff {
+				return false
+			}
+			index += 4
+			if unit < 0xd800 || unit > 0xdbff {
+				continue
+			}
+			if index+6 >= len(data) || data[index+1] != '\\' || data[index+2] != 'u' {
+				return false
+			}
+			low, err := strconv.ParseUint(string(data[index+3:index+7]), 16, 16)
+			if err != nil || low < 0xdc00 || low > 0xdfff {
+				return false
+			}
+			index += 6
+		}
+	}
+	return true
 }

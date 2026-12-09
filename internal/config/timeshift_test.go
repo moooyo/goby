@@ -12,7 +12,7 @@ import (
 
 func timeshiftConfigEnvironment(t *testing.T) {
 	t.Helper()
-	recoveryConfigEnvironment(t)
+	observabilityConfigEnvironment(t)
 	for _, name := range []string{
 		"GOBY_TIMESHIFT_ENABLED", "GOBY_TIMESHIFT_CACHE", "GOBY_TIMESHIFT_WINDOW_SECONDS",
 		"GOBY_TIMESHIFT_MAX_WINDOW_BYTES", "GOBY_TIMESHIFT_MAX_CACHE_BYTES",

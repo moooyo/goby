@@ -27,8 +27,6 @@ jobs:
             ./internal/analysiscache \
             ./internal/archlint \
             ./internal/artwork \
-            ./internal/backupformat \
-            ./internal/backupstore \
             ./internal/bif \
             ./internal/cachebus \
             ./internal/catalogowner \
@@ -43,8 +41,8 @@ jobs:
             ./internal/library/catalogmodel \
             ./internal/library/spool \
             ./internal/library/storagepaths \
-            ./internal/lifecycle \
             ./internal/literaldial \
+            ./internal/logicalbackup \
             ./internal/metadata \
             ./internal/notificationjournal \
             ./internal/pinnedfs \
@@ -52,7 +50,6 @@ jobs:
             ./internal/primaryio \
             ./internal/providerext \
             ./internal/providers \
-            ./internal/recoverycontrol \
             ./internal/storagebinding \
             ./internal/subtitle \
             ./internal/subtitlecache \
@@ -91,20 +88,17 @@ jobs:
           sudo apt-get install -y -qq postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y -qq postgresql-client-17
-      - name: PostgreSQL 17 integration and race tests (core & recovery)
+      - name: PostgreSQL 17 integration and race tests (core)
         env:
           GOBY_TEST_DATABASE_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
         run: |
           export PATH="/usr/lib/postgresql/17/bin:$PATH"
           go test -mod=readonly -race \
             ./internal/activity \
-            ./internal/backuppg \
             ./internal/database \
             ./internal/diagnostics \
             ./internal/notifications \
             ./internal/providerconfig \
-            ./internal/recovery \
-            ./internal/recoverydb \
             ./internal/settings
           go test -mod=readonly -race \
             -run "TestClassifyHTTPSurface|TestRenderOpenMetricsFormat|TestServeLookupAndCPUProfileValidation|TestHTTPAdminObservabilityMetricsAndPprof|TestHTTPAdminSystemStatus" \

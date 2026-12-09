@@ -15,7 +15,13 @@ import (
 	"github.com/moooyo/goby/internal/library"
 )
 
-const maxDetachedMetadataUploadBytes int64 = 16 << 30
+const (
+	maxDetachedMetadataUploadBytes int64 = 16 << 30
+	detachedMetadataUploadIdle           = 30 * time.Second
+	detachedMetadataUploadLifetime       = 30 * time.Minute
+)
+
+var errDetachedMetadataPayloadLarge = errors.New("detached metadata upload body exceeds its HTTP limit")
 
 func (s *Server) registerAdminDetachedMetadataRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/v1/detached-metadata/status", s.requireAdmin(s.adminDetachedMetadataStatus))
@@ -205,7 +211,7 @@ func (s *Server) adminDetachedMetadataBackupImport(w http.ResponseWriter, r *htt
 		return
 	}
 
-	uploadCtx, cancelUpload := context.WithTimeout(r.Context(), adminBackupDownloadLifetime)
+	uploadCtx, cancelUpload := context.WithTimeout(r.Context(), detachedMetadataUploadLifetime)
 	defer cancelUpload()
 	body := newDetachedMetadataUploadBody(w, r.Body, uploadCtx, maxDetachedMetadataUploadBytes)
 	defer body.Close()
@@ -217,7 +223,7 @@ func (s *Server) adminDetachedMetadataBackupImport(w http.ResponseWriter, r *htt
 		if !body.complete() && r.ProtoMajor == 1 {
 			w.Header().Set("Connection", "close")
 		}
-		if errors.Is(err, errAdminBackupPayloadLarge) {
+		if errors.Is(err, errDetachedMetadataPayloadLarge) {
 			apiError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "The uploaded metadata archive exceeds the maximum allowed size.")
 			return
 		}
@@ -255,7 +261,7 @@ func (b *detachedMetadataUploadBody) Read(p []byte) (int, error) {
 	if err := b.ctx.Err(); err != nil {
 		return 0, err
 	}
-	deadline := time.Now().Add(adminBackupUploadIdle)
+	deadline := time.Now().Add(detachedMetadataUploadIdle)
 	if bound, ok := b.ctx.Deadline(); ok && bound.Before(deadline) {
 		deadline = bound
 	}
@@ -267,7 +273,7 @@ func (b *detachedMetadataUploadBody) Read(p []byte) (int, error) {
 	}
 	n, err := b.body.Read(p)
 	if int64(n) > b.remaining {
-		return 0, errAdminBackupPayloadLarge
+		return 0, errDetachedMetadataPayloadLarge
 	}
 	b.remaining -= int64(n)
 	if errors.Is(err, io.EOF) {

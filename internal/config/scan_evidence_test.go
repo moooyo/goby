@@ -109,9 +109,6 @@ func TestScanEvidenceDeploymentSeparatesEveryOwnedRoot(t *testing.T) {
 		{"media_diagnostics", func(c *Config, root string) { c.MediaDiagnostics.ScratchDirectory = root }},
 		{"logs", func(c *Config, root string) { c.Diagnostics.Directory = root }},
 		{"web", func(c *Config, root string) { c.WebDirectory = root }},
-		{"recovery", func(c *Config, root string) { c.Recovery.Directory = root }},
-		{"recovery_operations", func(c *Config, root string) { c.Recovery.OperationsDirectory = root }},
-		{"backups", func(c *Config, root string) { c.Recovery.Backups.Directory = root }},
 	} {
 		t.Run(field.name, func(t *testing.T) {
 			for _, root := range []string{"/srv/goby", value.Directory, value.Directory + "/child"} {
@@ -138,9 +135,7 @@ func TestScanEvidenceExcludedRootsPreserveDefaultsAndCallerOwnership(t *testing.
 	configuration.MediaOperations.ScratchDirectory = "/operations"
 	configuration.MediaDiagnostics.ScratchDirectory = "/media-diagnostics"
 	configuration.Diagnostics.Directory = "/logs"
-	configuration.Recovery.Directory = "/recovery"
-	configuration.Recovery.Backups.Directory = "/backups"
-	want := []string{"/transcoding", "/timeshift", "/analysis", "/operations", "/media-diagnostics", "/logs", "/web", "/media", "/recovery", "/recovery-operations", "/backups"}
+	want := []string{"/transcoding", "/timeshift", "/analysis", "/operations", "/media-diagnostics", "/logs", "/web", "/media"}
 	roots := configuration.ScanEvidenceExcludedRoots()
 	if !reflect.DeepEqual(roots, want) {
 		t.Fatalf("runtime exclusion inventory = %v, want %v", roots, want)
@@ -188,7 +183,7 @@ func TestScanEvidenceLoadBindsOnlyItsBoundedDeploymentFile(t *testing.T) {
 }
 
 func TestScanEvidenceLoadAndValidateUseTheDeploymentConfiguration(t *testing.T) {
-	recoveryConfigEnvironment(t)
+	observabilityConfigEnvironment(t)
 	for _, name := range []string{"GOBY_SCAN_EVIDENCE_FILE", "GOBY_MEDIA_ANALYSIS_FILE", "GOBY_MEDIA_OPERATIONS_FILE", "GOBY_MEDIA_DIAGNOSTICS_CGROUP", "GOBY_MEDIA_DIAGNOSTICS_SCRATCH"} {
 		t.Setenv(name, "")
 	}

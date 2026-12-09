@@ -109,23 +109,26 @@ All irreplaceable user and operator state that cannot be reconstructed by re-sca
 - Document PostgreSQL 17 `pg_basebackup` and WAL archiving recipes in `deploy/oci/` companion docs.
 - Optionally add a lightweight scheduled task writing encrypted `goby.logical.v1` bundles to a configured directory if operators want in-app scheduled exports without retaining `backup_policy` / `backupstore`.
 
-### Stage C — CLI & Generation-Swap Decoupling
-- Remove `cmd/goby/recovery_cli.go`, `cmd/goby/recovery_cli_linux.go`, and their test files.
-- Collapse `cmd/goby/generation.go` into a single-generation startup/shutdown loop (matching `cmd/goby/dataplane.go`), removing live database generation switching, recovery runtime wiring, and rollback generation tracking from `cmd/goby/main.go`.
-- Stop instantiating `recovery.Manager` in `cmd/goby`.
+### Stage C — CLI & Generation-Swap Decoupling (Complete)
+- Removed `cmd/goby/recovery_cli.go`, `cmd/goby/recovery_cli_linux.go`, and their test files, leaving only static `--help` / `--version` handling and `goby [serve]`.
+- Collapsed `cmd/goby/generation.go` and `cmd/goby/main.go` into a clean single-generation startup/shutdown and administrator-restart loop, removing live database generation switching, recovery runtime wiring, and rollback generation tracking.
+- Stopped instantiating `recovery.Manager` in `cmd/goby`.
 
-### Stage D — Package Deletion & Schema/Archlint Cleanup
-Delete the retired packages and adapters once all retirement gates pass:
+### Stage D — Package Deletion & Archlint Cleanup (Complete)
+Deleted all retired physical recovery packages, legacy HTTP handlers, config types, and helper scripts (Goby is unreleased, so legacy compatibility shims were not retained):
 - `internal/backuppg/`
 - `internal/recovery/`
 - `internal/recoverydb/`
 - `internal/recoverycontrol/`
 - `internal/backupformat/`
 - `internal/backupstore/`
-- `internal/server/admin_backups.go` (after moving `registerAdminLogicalBackupRoutes` registration directly into `server.go`)
-- `internal/server/admin_backup_policy.go`
-- Remove retired package entries (`internal/backupformat`, `internal/backupstore`, `internal/recoverycontrol`) from `internal/archlint/archlint_test.go` while keeping `internal/logicalbackup` isolation rules intact.
-- Add a forward SQL migration dropping legacy `backup_policy`, `backup_policy_runs`, and `backup_publication_receipts` tables once no live deployment references them.
+- `internal/lifecycle/`
+- `internal/config/recovery*.go`
+- `internal/server/admin_backups*.go` (with `registerAdminLogicalBackupRoutes` registered directly in `internal/server/server.go`)
+- `internal/server/admin_backup_policy*.go` and `internal/server/admin_task_backup_results_integration_test.go`
+- `scripts/test-env/generate-backuppg-catalog.go`
+- Removed retired package entries (`internal/backupformat`, `internal/backupstore`, `internal/recoverycontrol`) from `internal/archlint/archlint_test.go` while keeping `internal/logicalbackup` isolation rules intact, and updated `.github/workflows/ci.yml`.
+- Future optional cleanup: add a forward SQL migration dropping unused `backup_policy`, `backup_policy_runs`, and `backup_publication_receipts` tables if schema compaction is desired.
 
 ---
 

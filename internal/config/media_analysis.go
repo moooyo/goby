@@ -35,7 +35,7 @@ func loadMediaAnalysis() (MediaAnalysisConfig, error) {
 	if name == "" {
 		return MediaAnalysisConfig{}, nil
 	}
-	if !recoveryPathText(name) {
+	if !validPathText(name) {
 		return MediaAnalysisConfig{}, errors.New("GOBY_MEDIA_ANALYSIS_FILE must name a bounded configuration file")
 	}
 	before, err := os.Lstat(name)
@@ -61,7 +61,7 @@ func loadMediaAnalysis() (MediaAnalysisConfig, error) {
 func parseMediaAnalysis(data []byte) (MediaAnalysisConfig, error) {
 	var value MediaAnalysisConfig
 	invalid := errors.New("media analysis configuration must contain one exact bounded JSON object")
-	if len(data) > maxMediaAnalysisConfigBytes || !utf8.Valid(data) || !backupDefaultsUnicode(data) {
+	if len(data) > maxMediaAnalysisConfigBytes || !utf8.Valid(data) || !validJSONUnicode(data) {
 		return value, invalid
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -121,7 +121,7 @@ func (value MediaAnalysisConfig) Validate() error {
 		}
 		return nil
 	}
-	if !recoveryDirectory(value.CacheDirectory) {
+	if !canonicalLinuxDirectory(value.CacheDirectory) {
 		return errors.New("media analysis cacheDirectory must be a canonical absolute private directory")
 	}
 	if value.CacheMaxBytes < 4096 || value.CacheMaxBytes > 16<<30 || value.CacheMaxEntries < 1 || value.CacheMaxEntries > 65536 ||
@@ -129,7 +129,7 @@ func (value MediaAnalysisConfig) Validate() error {
 		value.MaxFileBytes < 72 || value.MaxFileBytes > 128<<20 || value.MaxFileBytes > value.MaxEntryBytes {
 		return errors.New("media analysis cache and artifact budgets are inconsistent or out of bounds")
 	}
-	if value.IntroFFmpegPath != "" && (!recoveryExecutable(value.IntroFFmpegPath) || !path.IsAbs(value.IntroFFmpegPath)) {
+	if value.IntroFFmpegPath != "" && (!canonicalExecutablePath(value.IntroFFmpegPath) || !path.IsAbs(value.IntroFFmpegPath)) {
 		return errors.New("introFFmpegPath must be a canonical absolute executable path")
 	}
 	if value.IntroFFmpegSHA256 != "" {
@@ -156,13 +156,9 @@ func (c Config) validateMediaAnalysis() error {
 	}
 	others := append([]string{c.Transcoding.CacheDirectory, c.Timeshift.CacheDirectory,
 		c.MediaOperations.ScratchDirectory, c.Diagnostics.WithDefaults().Directory}, c.MediaRoots...)
-	if c.Recovery != (RecoveryConfig{}) {
-		recovery := c.Recovery.WithDefaults()
-		others = append(others, recovery.Directory, recovery.OperationsDirectory, recovery.Backups.Directory)
-	}
 	for _, other := range others {
-		if other != "" && recoveryDirectoriesOverlap(c.MediaAnalysis.CacheDirectory, path.Clean(other)) {
-			return errors.New("media analysis cache must not overlap media, other caches, diagnostics, operations, or recovery stores")
+		if other != "" && directoriesOverlap(c.MediaAnalysis.CacheDirectory, path.Clean(other)) {
+			return errors.New("media analysis cache must not overlap media, other caches, diagnostics, or operations")
 		}
 	}
 	return nil

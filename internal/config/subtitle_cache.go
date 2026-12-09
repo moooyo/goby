@@ -65,7 +65,7 @@ func (c SubtitleCacheConfig) Validate() error {
 	if c.Directory == "" && c.Preextract {
 		return fmt.Errorf("GOBY_SUBTITLE_PREEXTRACT_ENABLED requires GOBY_SUBTITLE_CACHE_DIR")
 	}
-	if c.Directory != "" && !recoveryDirectory(c.Directory) {
+	if c.Directory != "" && !canonicalLinuxDirectory(c.Directory) {
 		return fmt.Errorf("GOBY_SUBTITLE_CACHE_DIR must be a bounded canonical absolute Linux directory other than the filesystem root")
 	}
 	if c.MaxBytes != 0 && (c.MaxBytes < MinSubtitleCacheMaxBytes || c.MaxBytes > MaxSubtitleCacheMaxBytes) {
@@ -88,11 +88,8 @@ func (c Config) validateSubtitleCache() error {
 		{"GOBY_TRANSCODE_CACHE", c.Transcoding.CacheDirectory},
 		{"GOBY_TIMESHIFT_CACHE", c.Timeshift.CacheDirectory},
 		{"media analysis cache", c.MediaAnalysis.CacheDirectory},
-		{"GOBY_RECOVERY_STATE_DIR", c.Recovery.Directory},
-		{"GOBY_RECOVERY_OPERATIONS_DIR", c.Recovery.OperationsDirectory},
-		{"GOBY_BACKUP_DIR", c.Recovery.Backups.Directory},
 	} {
-		if peer.dir != "" && recoveryDirectoriesOverlap(c.SubtitleCache.Directory, peer.dir) {
+		if peer.dir != "" && directoriesOverlap(c.SubtitleCache.Directory, peer.dir) {
 			return fmt.Errorf("GOBY_SUBTITLE_CACHE_DIR and %s must be separate non-overlapping directories", peer.name)
 		}
 	}

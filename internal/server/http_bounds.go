@@ -36,24 +36,10 @@ func separateBackupBody(r *http.Request) bool {
 			return false
 		}
 	}
-	read := r.Method == http.MethodGet || r.Method == http.MethodHead
-	// Exempt only actual backup handlers. Unmatched methods, descendant paths,
-	// and mux-cleaning redirects still need ordinary unread-body retirement.
+	// Exempt only long-upload handlers that own their own read deadlines.
+	// Unmatched methods, descendant paths, and mux-cleaning redirects still
+	// need ordinary unread-body retirement.
 	switch parts[0] {
-	case "backups":
-		if len(parts) == 1 {
-			return read || r.Method == http.MethodPost
-		}
-		if len(parts) == 2 {
-			return read || r.Method == http.MethodDelete || r.Method == http.MethodPost && parts[1] == "import"
-		}
-		return len(parts) == 3 && read && parts[2] == "file"
-	case "backup-operations":
-		return read && (len(parts) == 1 || len(parts) == 2) ||
-			r.Method == http.MethodPost && len(parts) == 3 && parts[2] == "cancel"
-	case "restores":
-		return r.Method == http.MethodPost && (len(parts) == 2 && (parts[1] == "plans" || parts[1] == "rollback") ||
-			len(parts) == 3 && parts[2] == "apply")
 	case "detached-metadata":
 		return r.Method == http.MethodPost && len(parts) == 3 && parts[1] == "backup" && parts[2] == "import"
 	default:

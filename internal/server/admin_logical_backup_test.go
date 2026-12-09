@@ -511,7 +511,7 @@ func TestAdminLogicalBackupAuthEnforcement(t *testing.T) {
 	t.Run("real requireAdmin rejects unauthenticated callers with 401", func(t *testing.T) {
 		srv := &Server{serverID: "srv-1", version: "1.0.0"}
 		mux := http.NewServeMux()
-		srv.registerAdminBackupRoutes(mux)
+		srv.registerAdminLogicalBackupRoutes(mux)
 
 		for _, route := range routes {
 			req := newAdminLogicalRequest(http.MethodPost, route, nil, "", false)

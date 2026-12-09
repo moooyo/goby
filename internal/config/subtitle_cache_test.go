@@ -3,8 +3,6 @@ package config
 import (
 	"strings"
 	"testing"
-
-	"github.com/moooyo/goby/internal/backupstore"
 )
 
 func TestSubtitleCacheConfigLoadAndValidate(t *testing.T) {
@@ -72,7 +70,7 @@ func TestSubtitleCacheConfigLoadAndValidate(t *testing.T) {
 		base := Config{
 			Transcoding:   TranscodingConfig{CacheDirectory: "/var/cache/goby/transcodes"},
 			Timeshift:     TimeshiftConfig{CacheDirectory: "/var/cache/goby/timeshift"},
-			Recovery:      RecoveryConfig{Directory: "/var/lib/goby/recovery", OperationsDirectory: "/var/lib/goby/recovery-operations", Backups: backupstore.Config{Directory: "/var/lib/goby/backups"}},
+			MediaAnalysis: MediaAnalysisConfig{CacheDirectory: "/var/lib/goby/analysis"},
 			SubtitleCache: SubtitleCacheConfig{Directory: "/var/lib/goby/subtitle-cache", MaxBytes: DefaultSubtitleCacheMaxBytes},
 		}
 		if err := base.validateSubtitleCache(); err != nil {
@@ -81,7 +79,7 @@ func TestSubtitleCacheConfigLoadAndValidate(t *testing.T) {
 		for _, bad := range []string{
 			"/var/cache/goby/transcodes",
 			"/var/cache/goby/transcodes/sub",
-			"/var/lib/goby/recovery",
+			"/var/lib/goby/analysis",
 			"/var/lib/goby",
 		} {
 			dup := base

@@ -76,28 +76,6 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 	root := repoRoot(t)
 
 	forbiddenByPkg := map[string][]string{
-		// Streaming container layer: no filesystem, database, or HTTP server access.
-		"internal/backupformat": {
-			"os",
-			"io/fs",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/backuppg",
-			modulePath + "/internal/backupstore",
-			modulePath + "/internal/server",
-		},
-		// Object storage layer: no age encryption, database, audit, or auth coupling.
-		"internal/backupstore": {
-			"filippo.io/age",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/backuppg",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/activity",
-			modulePath + "/internal/server",
-		},
 		// Pure image transform renderer: never opens URLs or filesystem paths.
 		"internal/artwork": {
 			"os",
@@ -112,16 +90,6 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/subtitle",
 			modulePath + "/internal/identity",
 			modulePath + "/internal/database",
-			modulePath + "/internal/server",
-		},
-		// Recovery control record: no DB, HTTP, or backup payload coupling.
-		"internal/recoverycontrol": {
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/backuppg",
-			modulePath + "/internal/backupstore",
 			modulePath + "/internal/server",
 		},
 		// Managed provider credentials: no direct HTTP or provider adapter coupling.

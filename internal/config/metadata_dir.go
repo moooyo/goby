@@ -14,12 +14,12 @@ func ValidateMetadataDir(value string, excludedRoots []string) error {
 	if value == "" {
 		return nil
 	}
-	if !recoveryDirectory(value) || strings.TrimSpace(value) != value {
+	if !canonicalLinuxDirectory(value) || strings.TrimSpace(value) != value {
 		return fmt.Errorf("use a canonical absolute Linux directory other than the filesystem root")
 	}
 	for _, root := range excludedRoots {
-		if root != "" && recoveryDirectoriesOverlap(value, path.Clean(root)) {
-			return fmt.Errorf("use a dedicated directory separate from media, caches, scratch, logs, web assets, and recovery stores")
+		if root != "" && directoriesOverlap(value, path.Clean(root)) {
+			return fmt.Errorf("use a dedicated directory separate from media, caches, scratch, logs, and web assets")
 		}
 	}
 	return nil
@@ -39,10 +39,6 @@ func (c Config) MetadataDirExclusions() []string {
 		c.ScanEvidence.Directory,
 		c.WebDirectory,
 	}, c.MediaRoots...)
-	if c.Recovery != (RecoveryConfig{}) {
-		recovery := c.Recovery.WithDefaults()
-		roots = append(roots, recovery.Directory, recovery.OperationsDirectory, recovery.Backups.Directory)
-	}
 	result := make([]string, 0, len(roots))
 	seen := make(map[string]bool, len(roots))
 	for _, root := range roots {
