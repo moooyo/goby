@@ -258,4 +258,34 @@ func (r *MemoryRepository) PruneRevocations(_ context.Context, now time.Time) (i
 	return pruned, nil
 }
 
-var _ Repository = (*MemoryRepository)(nil)
+func (r *MemoryRepository) PruneExpiredSessions(_ context.Context, now time.Time) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	cutoff := now.UTC()
+	var pruned int64
+	prunedIDs := make(map[int64]struct{})
+	for id, s := range r.sessionsByID {
+		if s.ExpiresAt.Before(cutoff) {
+			delete(r.sessionsByID, id)
+			prunedIDs[id] = struct{}{}
+			pruned++
+			if pruned >= sessionPruneBatchLimit {
+				break
+			}
+		}
+	}
+	if len(prunedIDs) > 0 {
+		for hashKey, id := range r.sessionByToken {
+			if _, ok := prunedIDs[id]; ok {
+				delete(r.sessionByToken, hashKey)
+			}
+		}
+	}
+	return pruned, nil
+}
+
+var (
+	_ Repository    = (*MemoryRepository)(nil)
+	_ SessionPruner = (*MemoryRepository)(nil)
+)

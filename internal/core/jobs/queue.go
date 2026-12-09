@@ -17,8 +17,11 @@ var (
 	_ BatchEnqueuer = (*PGQueue)(nil)
 	_ PrunableQueue = (*PGQueue)(nil)
 	_ Queue         = (*MemoryQueue)(nil)
+	_ BatchEnqueuer = (*MemoryQueue)(nil)
 	_ PrunableQueue = (*MemoryQueue)(nil)
 )
+
+const maintenanceBatchLimit = 500
 
 // PGQueue implements Queue over PostgreSQL 17 using FOR UPDATE SKIP LOCKED on
 // the dedicated background connection pool.
@@ -184,31 +187,45 @@ func (q *PGQueue) ClaimNext(ctx context.Context, workerID string, kinds []string
 	return &j, nil
 }
 
-// ExtendLease renews the worker's lease on a running job.
+// ExtendLease renews the worker's lease on a running job. Returns ErrLeaseLost
+// if the job is no longer running or owned by workerID.
 func (q *PGQueue) ExtendLease(ctx context.Context, jobID int64, workerID string, lease time.Duration) error {
-	_, err := q.pool.Exec(ctx, `
+	tag, err := q.pool.Exec(ctx, `
 		UPDATE jobs
 		SET lease_until = $3, updated_at = now()
 		WHERE id = $1 AND state = 'running' AND lease_owner = $2`,
 		jobID, workerID, time.Now().UTC().Add(lease),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
 }
 
-// Complete marks a running job as done.
+// Complete marks a running job as done. Returns ErrLeaseLost if workerID no longer owns the lease.
 func (q *PGQueue) Complete(ctx context.Context, jobID int64, workerID string) error {
-	_, err := q.pool.Exec(ctx, `
+	tag, err := q.pool.Exec(ctx, `
 		UPDATE jobs
 		SET state = 'done', lease_owner = '', lease_until = NULL, updated_at = now()
 		WHERE id = $1 AND state = 'running' AND lease_owner = $2`,
 		jobID, workerID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
 }
 
 // Fail records an error and either requeues with backoff or transitions to failed.
+// Returns ErrLeaseLost if workerID no longer owns the lease.
 func (q *PGQueue) Fail(ctx context.Context, jobID int64, workerID string, errMsg string, retryAfter time.Duration) error {
-	_, err := q.pool.Exec(ctx, `
+	tag, err := q.pool.Exec(ctx, `
 		UPDATE jobs
 		SET state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
 		    run_after = CASE WHEN attempts >= max_attempts THEN run_after ELSE $4 END,
@@ -219,10 +236,18 @@ func (q *PGQueue) Fail(ctx context.Context, jobID int64, workerID string, errMsg
 		WHERE id = $1 AND state = 'running' AND lease_owner = $2`,
 		jobID, workerID, errMsg, time.Now().UTC().Add(retryAfter),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
 }
 
-// ReclaimExpired returns expired running jobs back to queued state.
+// ReclaimExpired returns up to maintenanceBatchLimit expired running jobs back
+// to queued (or failed) state using FOR UPDATE SKIP LOCKED to avoid multi-node
+// lock contention or statement timeouts.
 func (q *PGQueue) ReclaimExpired(ctx context.Context) (int64, error) {
 	tag, err := q.pool.Exec(ctx, `
 		UPDATE jobs
@@ -231,14 +256,23 @@ func (q *PGQueue) ReclaimExpired(ctx context.Context) (int64, error) {
 		    lease_until = NULL,
 		    last_error = 'lease expired',
 		    updated_at = now()
-		WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < now()`)
+		WHERE ctid IN (
+			SELECT ctid
+			FROM jobs
+			WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < now()
+			FOR UPDATE SKIP LOCKED
+			LIMIT $1
+		)`,
+		maintenanceBatchLimit,
+	)
 	if err != nil {
 		return 0, err
 	}
 	return tag.RowsAffected(), nil
 }
 
-// PruneFinished deletes done and failed jobs whose updated_at is older than olderThan.
+// PruneFinished deletes up to maintenanceBatchLimit done and failed jobs whose
+// updated_at is older than olderThan using FOR UPDATE SKIP LOCKED.
 func (q *PGQueue) PruneFinished(ctx context.Context, olderThan time.Duration) (int64, error) {
 	if olderThan <= 0 {
 		return 0, nil
@@ -246,8 +280,14 @@ func (q *PGQueue) PruneFinished(ctx context.Context, olderThan time.Duration) (i
 	cutoff := time.Now().UTC().Add(-olderThan)
 	tag, err := q.pool.Exec(ctx, `
 		DELETE FROM jobs
-		WHERE state IN ('done', 'failed') AND updated_at < $1`,
-		cutoff,
+		WHERE ctid IN (
+			SELECT ctid
+			FROM jobs
+			WHERE state IN ('done', 'failed') AND updated_at < $1
+			FOR UPDATE SKIP LOCKED
+			LIMIT $2
+		)`,
+		cutoff, maintenanceBatchLimit,
 	)
 	if err != nil {
 		return 0, err
@@ -359,43 +399,64 @@ func (m *MemoryQueue) ClaimNext(_ context.Context, workerID string, kinds []stri
 	return &cp, nil
 }
 
+func (m *MemoryQueue) EnqueueBatch(ctx context.Context, reqs []EnqueueRequest) (int, error) {
+	inserted := 0
+	for _, req := range reqs {
+		_, ok, err := m.Enqueue(ctx, req)
+		if err != nil {
+			return inserted, err
+		}
+		if ok {
+			inserted++
+		}
+	}
+	return inserted, nil
+}
+
 func (m *MemoryQueue) ExtendLease(_ context.Context, jobID int64, workerID string, lease time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if j := m.jobs[jobID]; j != nil && j.State == StateRunning && j.LeaseOwner == workerID {
-		j.LeaseUntil = time.Now().UTC().Add(lease)
-		j.UpdatedAt = time.Now().UTC()
+	j := m.jobs[jobID]
+	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID {
+		return ErrLeaseLost
 	}
+	now := time.Now().UTC()
+	j.LeaseUntil = now.Add(lease)
+	j.UpdatedAt = now
 	return nil
 }
 
 func (m *MemoryQueue) Complete(_ context.Context, jobID int64, workerID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if j := m.jobs[jobID]; j != nil && j.State == StateRunning && j.LeaseOwner == workerID {
-		j.State = StateDone
-		j.LeaseOwner = ""
-		j.LeaseUntil = time.Time{}
-		j.UpdatedAt = time.Now().UTC()
+	j := m.jobs[jobID]
+	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID {
+		return ErrLeaseLost
 	}
+	j.State = StateDone
+	j.LeaseOwner = ""
+	j.LeaseUntil = time.Time{}
+	j.UpdatedAt = time.Now().UTC()
 	return nil
 }
 
 func (m *MemoryQueue) Fail(_ context.Context, jobID int64, workerID string, errMsg string, retryAfter time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if j := m.jobs[jobID]; j != nil && j.State == StateRunning && j.LeaseOwner == workerID {
-		if j.Attempts >= j.MaxAttempts {
-			j.State = StateFailed
-		} else {
-			j.State = StateQueued
-			j.RunAfter = time.Now().UTC().Add(retryAfter)
-		}
-		j.LeaseOwner = ""
-		j.LeaseUntil = time.Time{}
-		j.LastError = errMsg
-		j.UpdatedAt = time.Now().UTC()
+	j := m.jobs[jobID]
+	if j == nil || j.State != StateRunning || j.LeaseOwner != workerID {
+		return ErrLeaseLost
 	}
+	if j.Attempts >= j.MaxAttempts {
+		j.State = StateFailed
+	} else {
+		j.State = StateQueued
+		j.RunAfter = time.Now().UTC().Add(retryAfter)
+	}
+	j.LeaseOwner = ""
+	j.LeaseUntil = time.Time{}
+	j.LastError = errMsg
+	j.UpdatedAt = time.Now().UTC()
 	return nil
 }
 
@@ -416,12 +477,16 @@ func (m *MemoryQueue) ReclaimExpired(_ context.Context) (int64, error) {
 			j.LastError = "lease expired"
 			j.UpdatedAt = now
 			count++
+			if count >= maintenanceBatchLimit {
+				break
+			}
 		}
 	}
 	return count, nil
 }
 
-// PruneFinished deletes done and failed jobs whose UpdatedAt is older than olderThan.
+// PruneFinished deletes up to maintenanceBatchLimit done and failed jobs whose
+// UpdatedAt is older than olderThan.
 func (m *MemoryQueue) PruneFinished(_ context.Context, olderThan time.Duration) (int64, error) {
 	if olderThan <= 0 {
 		return 0, nil
@@ -434,6 +499,9 @@ func (m *MemoryQueue) PruneFinished(_ context.Context, olderThan time.Duration) 
 		if (j.State == StateDone || j.State == StateFailed) && j.UpdatedAt.Before(cutoff) {
 			delete(m.jobs, id)
 			count++
+			if count >= maintenanceBatchLimit {
+				break
+			}
 		}
 	}
 	return count, nil

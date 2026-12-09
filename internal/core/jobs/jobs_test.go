@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -201,4 +202,238 @@ func TestRunnerPeriodicPruneFinished(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestRunnerLeaseLossCancelsJobContext(t *testing.T) {
+	q := NewMemoryQueue()
+	b := bus.NewMemoryBus("node-lease")
+	defer b.Close()
+
+	r := NewRunner(q, b, RunnerConfig{
+		NodeID:           "node-lease",
+		Concurrency:      1,
+		LeaseDuration:    45 * time.Millisecond, // renew every 15ms
+		FallbackInterval: time.Hour,
+		RetryBaseDelay:   10 * time.Millisecond,
+	})
+
+	startedCh := make(chan int64, 1)
+	canceledCh := make(chan struct{}, 1)
+	r.Register(KindMediaAnalysis, func(jobCtx context.Context, j Job) error {
+		startedCh <- j.ID
+		<-jobCtx.Done()
+		canceledCh <- struct{}{}
+		return jobCtx.Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.Start(ctx)
+	defer r.Stop()
+
+	id, ok, err := r.Enqueue(ctx, EnqueueRequest{
+		Kind:        KindMediaAnalysis,
+		ResourceKey: "asset:42",
+	})
+	if err != nil || !ok {
+		t.Fatalf("Enqueue: ok=%v err=%v", ok, err)
+	}
+
+	select {
+	case gotID := <-startedCh:
+		if gotID != id {
+			t.Fatalf("started job %d, want %d", gotID, id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for job start")
+	}
+
+	// Simulate lease loss: another node took ownership of the running job.
+	q.mu.Lock()
+	q.jobs[id].LeaseOwner = "other-node-w0"
+	q.mu.Unlock()
+
+	// Next lease renewal tick must observe ErrLeaseLost and cancel jobCtx immediately.
+	select {
+	case <-canceledCh:
+	case <-time.After(time.Second):
+		t.Fatal("jobCtx was not canceled after lease loss")
+	}
+
+	// Verify MemoryQueue returns ErrLeaseLost to the displaced worker and preserves new owner's state.
+	if err := q.ExtendLease(ctx, id, "node-lease-w0", time.Second); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("ExtendLease(displaced worker) = %v, want ErrLeaseLost", err)
+	}
+	if err := q.Complete(ctx, id, "node-lease-w0"); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Complete(displaced worker) = %v, want ErrLeaseLost", err)
+	}
+	if err := q.Fail(ctx, id, "node-lease-w0", "err", time.Second); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("Fail(displaced worker) = %v, want ErrLeaseLost", err)
+	}
+
+	q.mu.Lock()
+	gotState := q.jobs[id].State
+	gotOwner := q.jobs[id].LeaseOwner
+	q.mu.Unlock()
+	if gotState != StateRunning || gotOwner != "other-node-w0" {
+		t.Fatalf("job state/owner mutated after lease loss: state=%q owner=%q", gotState, gotOwner)
+	}
+}
+
+type countingQueue struct {
+	*MemoryQueue
+	reclaimCalls atomic.Int64
+	pruneCalls   atomic.Int64
+}
+
+func (c *countingQueue) ReclaimExpired(ctx context.Context) (int64, error) {
+	c.reclaimCalls.Add(1)
+	return c.MemoryQueue.ReclaimExpired(ctx)
+}
+
+func (c *countingQueue) PruneFinished(ctx context.Context, olderThan time.Duration) (int64, error) {
+	c.pruneCalls.Add(1)
+	return c.MemoryQueue.PruneFinished(ctx, olderThan)
+}
+
+func TestRunnerSingleMaintenanceLoop(t *testing.T) {
+	cq := &countingQueue{MemoryQueue: NewMemoryQueue()}
+	b := bus.NewMemoryBus("node-maint")
+	defer b.Close()
+
+	// High worker concurrency (8) with short maintenance interval (25ms):
+	// previously 8 workers would each call Reclaim/Prune every 25ms (~32 calls in 110ms).
+	// With a single dedicated maintenance loop, we expect ~4 calls, far below 8x.
+	r := NewRunner(cq, b, RunnerConfig{
+		NodeID:              "node-maint",
+		Concurrency:         8,
+		LeaseDuration:       time.Second,
+		FallbackInterval:    25 * time.Millisecond,
+		MaintenanceInterval: 25 * time.Millisecond,
+		FinishedRetention:   time.Hour,
+	})
+	r.Register(KindLibraryScan, func(_ context.Context, _ Job) error { return nil })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.Start(ctx)
+
+	time.Sleep(120 * time.Millisecond)
+	r.Stop()
+
+	reclaims := cq.reclaimCalls.Load()
+	prunes := cq.pruneCalls.Load()
+	if reclaims < 2 {
+		t.Fatalf("expected >= 2 ReclaimExpired calls from maintenance loop, got %d", reclaims)
+	}
+	if prunes < 2 {
+		t.Fatalf("expected >= 2 PruneFinished calls from maintenance loop, got %d", prunes)
+	}
+	// 120ms / 25ms ~= 4-5 ticks with +-12.5% jitter; 8 workers would have produced ~32-40 calls.
+	if reclaims > 10 || prunes > 10 {
+		t.Fatalf("too many maintenance sweeps (reclaims=%d prunes=%d); expected single maintenance loop, not per-worker sweeps", reclaims, prunes)
+	}
+
+	// Ensure Stop halted the maintenance loop completely.
+	time.Sleep(60 * time.Millisecond)
+	if cq.reclaimCalls.Load() != reclaims || cq.pruneCalls.Load() != prunes {
+		t.Fatalf("maintenance loop continued running after Stop()")
+	}
+}
+
+func TestRunnerParallelWorkerWakeupOnBatchEnqueue(t *testing.T) {
+	const workers = 4
+
+	runCase := func(t *testing.T, useBusBroadcast bool) {
+		q := NewMemoryQueue()
+		b := bus.NewMemoryBus("node-parallel")
+		defer b.Close()
+
+		// Huge FallbackInterval guarantees workers only wake via parallel wakeup signals.
+		r := NewRunner(q, b, RunnerConfig{
+			NodeID:           "node-parallel",
+			Concurrency:      workers,
+			LeaseDuration:    2 * time.Second,
+			FallbackInterval: time.Hour,
+		})
+
+		var inFlight atomic.Int32
+		allRunning := make(chan struct{})
+		release := make(chan struct{})
+		var completed atomic.Int32
+
+		r.Register(KindMetadataImport, func(ctx context.Context, _ Job) error {
+			if inFlight.Add(1) == workers {
+				close(allRunning)
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			completed.Add(1)
+			return nil
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r.Start(ctx)
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+			r.Stop()
+		}()
+
+		// Give workers a moment to settle into idle sleep on <-r.wakeup.
+		time.Sleep(25 * time.Millisecond)
+
+		reqs := make([]EnqueueRequest, workers)
+		for i := 0; i < workers; i++ {
+			reqs[i] = EnqueueRequest{
+				Kind:        KindMetadataImport,
+				ResourceKey: fmt.Sprintf("item:%d", i+1),
+			}
+		}
+
+		if useBusBroadcast {
+			// Simulate Scanner inserting a batch into PGQueue and publishing one TopicJobsWakeup event.
+			inserted, err := q.EnqueueBatch(ctx, reqs)
+			if err != nil || inserted != workers {
+				t.Fatalf("q.EnqueueBatch: inserted=%d err=%v", inserted, err)
+			}
+			if err := b.Publish(ctx, bus.TopicJobsWakeup, map[string]any{"jobs_enqueued": inserted}); err != nil {
+				t.Fatalf("bus.Publish: %v", err)
+			}
+		} else {
+			inserted, err := r.EnqueueBatch(ctx, reqs)
+			if err != nil || inserted != workers {
+				t.Fatalf("r.EnqueueBatch: inserted=%d err=%v", inserted, err)
+			}
+		}
+
+		select {
+		case <-allRunning:
+		case <-time.After(time.Second):
+			t.Fatalf("only %d/%d workers woke up in parallel on batch enqueue", inFlight.Load(), workers)
+		}
+
+		close(release)
+		deadline := time.Now().Add(time.Second)
+		for completed.Load() < workers && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if completed.Load() != workers {
+			t.Fatalf("completed = %d, want %d", completed.Load(), workers)
+		}
+	}
+
+	t.Run("runner_enqueue_batch", func(t *testing.T) {
+		runCase(t, false)
+	})
+	t.Run("bus_wakeup_jobs_enqueued", func(t *testing.T) {
+		runCase(t, true)
+	})
 }

@@ -505,6 +505,28 @@ func (r *PGRepository) PruneRevocations(ctx context.Context, now time.Time) (int
 	return tag.RowsAffected(), nil
 }
 
+// PruneExpiredSessions deletes up to sessionPruneBatchLimit expired auth_sessions
+// rows using the auth_sessions_expires_idx index so the sessions table stays bounded.
+func (r *PGRepository) PruneExpiredSessions(ctx context.Context, now time.Time) (int64, error) {
+	if r == nil || r.pool == nil {
+		return 0, errors.New("identity: nil pg pool")
+	}
+	tag, err := r.pool.Exec(ctx, `
+		DELETE FROM auth_sessions
+		WHERE id IN (
+			SELECT id
+			FROM auth_sessions
+			WHERE expires_at < $1
+			LIMIT $2
+		)`,
+		now.UTC(), sessionPruneBatchLimit,
+	)
+	if err != nil {
+		return 0, mapPGError(err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 func scanUserRow(row pgx.Row) (User, error) {
 	var (
 		u           User
@@ -638,4 +660,7 @@ func maxInt32(a, b int32) int32 {
 	return b
 }
 
-var _ Repository = (*PGRepository)(nil)
+var (
+	_ Repository    = (*PGRepository)(nil)
+	_ SessionPruner = (*PGRepository)(nil)
+)

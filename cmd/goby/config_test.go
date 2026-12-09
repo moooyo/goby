@@ -13,6 +13,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -345,5 +346,74 @@ func TestNodeZeroDowntimeKeyRotationAndLocalHardware(t *testing.T) {
 	}
 	if wid, err := node.workerAuth.VerifyRequest(reqOld, "abc", now); err != nil || wid != "worker-1" {
 		t.Fatalf("VerifyRequest(old worker during overlap): wid=%q err=%v", wid, err)
+	}
+}
+
+func TestLoadConfigPGPoolsAndSimpleProtocol(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg, err := LoadConfig(func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("LoadConfig default: %v", err)
+		}
+		if cfg.PGForegroundConns != pg.DefaultForegroundConns {
+			t.Fatalf("PGForegroundConns = %d, want %d", cfg.PGForegroundConns, pg.DefaultForegroundConns)
+		}
+		if cfg.PGBackgroundConns != pg.DefaultBackgroundConns {
+			t.Fatalf("PGBackgroundConns = %d, want %d", cfg.PGBackgroundConns, pg.DefaultBackgroundConns)
+		}
+		if cfg.PGSimpleProtocol {
+			t.Fatal("expected PGSimpleProtocol default false")
+		}
+		pgCfg := cfg.pgConfig()
+		if pgCfg.ForegroundConns != pg.DefaultForegroundConns || pgCfg.BackgroundConns != pg.DefaultBackgroundConns || pgCfg.SimpleProtocol {
+			t.Fatalf("unexpected default pgConfig: %+v", pgCfg)
+		}
+	})
+
+	t.Run("overrides", func(t *testing.T) {
+		env := map[string]string{
+			"GOBY_DATABASE_URL":       "postgres://goby:pass@127.0.0.1:6432/goby",
+			"GOBY_PG_FG_CONNS":        "48",
+			"GOBY_PG_BG_CONNS":        "16",
+			"GOBY_PG_SIMPLE_PROTOCOL": "true",
+		}
+		cfg, err := LoadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("LoadConfig overrides: %v", err)
+		}
+		if cfg.PGForegroundConns != 48 || cfg.PGBackgroundConns != 16 || !cfg.PGSimpleProtocol {
+			t.Fatalf("unexpected PG config: %+v", cfg)
+		}
+		pgCfg := cfg.pgConfig()
+		if pgCfg.DatabaseURL != env["GOBY_DATABASE_URL"] ||
+			pgCfg.ForegroundConns != 48 ||
+			pgCfg.BackgroundConns != 16 ||
+			!pgCfg.SimpleProtocol {
+			t.Fatalf("unexpected pgConfig(): %+v", pgCfg)
+		}
+	})
+
+	for _, tc := range []struct {
+		key string
+		val string
+	}{
+		{"GOBY_PG_FG_CONNS", "0"},
+		{"GOBY_PG_FG_CONNS", "-4"},
+		{"GOBY_PG_FG_CONNS", "abc"},
+		{"GOBY_PG_BG_CONNS", "0"},
+		{"GOBY_PG_BG_CONNS", "-1"},
+		{"GOBY_PG_BG_CONNS", "xyz"},
+		{"GOBY_PG_SIMPLE_PROTOCOL", "maybe"},
+	} {
+		t.Run("invalid_"+tc.key+"_"+tc.val, func(t *testing.T) {
+			if _, err := LoadConfig(func(k string) string {
+				if k == tc.key {
+					return tc.val
+				}
+				return ""
+			}); err == nil {
+				t.Fatalf("expected error for %s=%q", tc.key, tc.val)
+			}
+		})
 	}
 }

@@ -5,11 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/moooyo/goby/internal/platform/bus"
 )
+
+// ErrLeaseLost is returned by Queue.ExtendLease, Queue.Complete, and Queue.Fail
+// when the calling worker no longer owns the active lease on the job.
+var ErrLeaseLost = errors.New("jobs: lease lost")
 
 // JobState represents the persisted lifecycle state of a distributed background job.
 type JobState string
@@ -23,12 +30,12 @@ const (
 
 // Common job kinds across homogeneous goby nodes.
 const (
-	KindLibraryScan      = "library_scan"
-	KindMetadataImport   = "metadata_import"
-	KindMetadataExport   = "metadata_export"
-	KindSubtitleExtract  = "subtitle_extract"
-	KindMediaAnalysis    = "media_analysis"
-	KindBlobGC           = "blob_gc"
+	KindLibraryScan     = "library_scan"
+	KindMetadataImport  = "metadata_import"
+	KindMetadataExport  = "metadata_export"
+	KindSubtitleExtract = "subtitle_extract"
+	KindMediaAnalysis   = "media_analysis"
+	KindBlobGC          = "blob_gc"
 )
 
 // Job represents one unit of work claimed via PostgreSQL FOR UPDATE SKIP LOCKED.
@@ -82,12 +89,14 @@ type Handler func(ctx context.Context, job Job) error
 
 // RunnerConfig controls the event-driven homogeneous background job runner.
 type RunnerConfig struct {
-	NodeID            string
-	Concurrency       int
-	LeaseDuration     time.Duration
-	FallbackInterval  time.Duration // Long safety fallback only; primary wake is bus.TopicJobsWakeup.
-	RetryBaseDelay    time.Duration
-	FinishedRetention time.Duration // Retention for done/failed jobs; defaults to 24h when 0, disabled when < 0.
+	NodeID              string
+	Concurrency         int
+	LeaseDuration       time.Duration
+	FallbackInterval    time.Duration // Long safety fallback only; primary wake is bus.TopicJobsWakeup.
+	MaintenanceInterval time.Duration // Interval for the single maintenance loop; defaults to FallbackInterval.
+	RetryBaseDelay      time.Duration
+	FinishedRetention   time.Duration // Retention for done/failed jobs; defaults to 24h when 0, disabled when < 0.
+	Logger              *slog.Logger
 }
 
 // Runner executes jobs claimed from Queue, waking immediately via bus.TopicJobsWakeup
@@ -119,6 +128,9 @@ func NewRunner(queue Queue, eventBus bus.Bus, cfg RunnerConfig) *Runner {
 	if cfg.FallbackInterval <= 0 {
 		cfg.FallbackInterval = 30 * time.Second
 	}
+	if cfg.MaintenanceInterval <= 0 {
+		cfg.MaintenanceInterval = cfg.FallbackInterval
+	}
 	if cfg.RetryBaseDelay <= 0 {
 		cfg.RetryBaseDelay = 5 * time.Second
 	}
@@ -130,7 +142,7 @@ func NewRunner(queue Queue, eventBus bus.Bus, cfg RunnerConfig) *Runner {
 		eventBus: eventBus,
 		cfg:      cfg,
 		handlers: make(map[string]Handler),
-		wakeup:   make(chan struct{}, 1),
+		wakeup:   make(chan struct{}, cfg.Concurrency),
 	}
 }
 
@@ -149,12 +161,48 @@ func (r *Runner) Enqueue(ctx context.Context, req EnqueueRequest) (int64, bool, 
 		return 0, false, err
 	}
 	if inserted {
-		r.signalLocal()
+		r.signalLocalN(1)
 		if r.eventBus != nil {
 			_ = r.eventBus.Publish(ctx, bus.TopicJobsWakeup, map[string]any{"kind": req.Kind, "job_id": id})
 		}
 	}
 	return id, inserted, nil
+}
+
+// EnqueueBatch persists a slice of deduplicated jobs and wakes up to inserted
+// idle workers in parallel across the local runner and peer nodes.
+func (r *Runner) EnqueueBatch(ctx context.Context, reqs []EnqueueRequest) (int, error) {
+	if len(reqs) == 0 {
+		return 0, nil
+	}
+	var (
+		inserted int
+		err      error
+	)
+	if be, ok := r.queue.(BatchEnqueuer); ok {
+		inserted, err = be.EnqueueBatch(ctx, reqs)
+	} else {
+		for _, req := range reqs {
+			_, ok, e := r.queue.Enqueue(ctx, req)
+			if e != nil {
+				err = e
+				break
+			}
+			if ok {
+				inserted++
+			}
+		}
+	}
+	if err != nil {
+		return inserted, err
+	}
+	if inserted > 0 {
+		r.signalLocalN(inserted)
+		if r.eventBus != nil {
+			_ = r.eventBus.Publish(ctx, bus.TopicJobsWakeup, map[string]any{"jobs_enqueued": inserted})
+		}
+	}
+	return inserted, nil
 }
 
 // Start begins claiming and executing jobs until Stop is called or ctx cancels.
@@ -164,17 +212,20 @@ func (r *Runner) Start(ctx context.Context) {
 
 	var unsub func()
 	if r.eventBus != nil {
-		unsub = r.eventBus.Subscribe(bus.TopicJobsWakeup, func(_ context.Context, _ bus.Event) {
-			r.signalLocal()
+		unsub = r.eventBus.Subscribe(bus.TopicJobsWakeup, func(_ context.Context, ev bus.Event) {
+			r.handleWakeupEvent(ev)
 		})
 	}
 
-	r.signalLocal()
+	r.signalAll()
 	for i := 0; i < r.cfg.Concurrency; i++ {
 		workerID := fmt.Sprintf("%s-w%d", r.cfg.NodeID, i)
 		r.wg.Add(1)
 		go r.workerLoop(runCtx, workerID)
 	}
+
+	r.wg.Add(1)
+	go r.maintenanceLoop(runCtx)
 
 	r.wg.Add(1)
 	go func() {
@@ -186,7 +237,8 @@ func (r *Runner) Start(ctx context.Context) {
 	}()
 }
 
-// Stop gracefully stops claiming new jobs and waits for in-flight handlers to finish.
+// Stop gracefully stops claiming new jobs, halts maintenance, and waits for
+// in-flight handlers to finish.
 func (r *Runner) Stop() {
 	if r.cancel != nil {
 		r.cancel()
@@ -194,10 +246,53 @@ func (r *Runner) Stop() {
 	r.wg.Wait()
 }
 
-func (r *Runner) signalLocal() {
-	select {
-	case r.wakeup <- struct{}{}:
-	default:
+func (r *Runner) handleWakeupEvent(ev bus.Event) {
+	if len(ev.Payload) > 0 {
+		var payload struct {
+			JobsEnqueued int   `json:"jobs_enqueued"`
+			Count        int   `json:"count"`
+			JobID        int64 `json:"job_id"`
+		}
+		if err := json.Unmarshal(ev.Payload, &payload); err == nil {
+			switch {
+			case payload.JobsEnqueued > 0:
+				r.signalLocalN(payload.JobsEnqueued)
+				return
+			case payload.Count > 0:
+				r.signalLocalN(payload.Count)
+				return
+			case payload.JobID > 0:
+				r.signalLocalN(1)
+				return
+			}
+		}
+	}
+	r.signalAll()
+}
+
+func (r *Runner) signalLocalN(n int) {
+	if n <= 0 {
+		return
+	}
+	if n > r.cfg.Concurrency {
+		n = r.cfg.Concurrency
+	}
+	for i := 0; i < n; i++ {
+		select {
+		case r.wakeup <- struct{}{}:
+		default:
+			return
+		}
+	}
+}
+
+func (r *Runner) signalAll() {
+	r.signalLocalN(r.cfg.Concurrency)
+}
+
+func (r *Runner) logWarn(msg string, args ...any) {
+	if r.cfg.Logger != nil {
+		r.cfg.Logger.Warn(msg, args...)
 	}
 }
 
@@ -218,6 +313,55 @@ func (r *Runner) lookupHandler(kind string) (Handler, bool) {
 	return h, ok
 }
 
+func (r *Runner) jitteredInterval(base time.Duration) time.Duration {
+	if base <= 0 {
+		return time.Second
+	}
+	// Apply +-12.5% jitter so peer nodes do not synchronize maintenance sweeps.
+	spread := base / 4
+	if spread <= 0 {
+		return base
+	}
+	offset := time.Duration(rand.Int64N(int64(spread))) - spread/2
+	d := base + offset
+	if d < time.Millisecond {
+		return time.Millisecond
+	}
+	return d
+}
+
+// maintenanceLoop runs a single periodic ReclaimExpired + PruneFinished loop per Runner
+// rather than multiplying maintenance sweeps across every worker goroutine.
+func (r *Runner) maintenanceLoop(ctx context.Context) {
+	defer r.wg.Done()
+	timer := time.NewTimer(r.jitteredInterval(r.cfg.MaintenanceInterval))
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			reclaimed, err := r.queue.ReclaimExpired(ctx)
+			if err != nil && ctx.Err() == nil {
+				r.logWarn("jobs: reclaim expired leases failed", "node_id", r.cfg.NodeID, "err", err)
+			} else if reclaimed > 0 {
+				r.signalLocalN(int(reclaimed))
+			}
+
+			if r.cfg.FinishedRetention > 0 {
+				if pq, ok := r.queue.(PrunableQueue); ok {
+					if _, err := pq.PruneFinished(ctx, r.cfg.FinishedRetention); err != nil && ctx.Err() == nil {
+						r.logWarn("jobs: prune finished jobs failed", "node_id", r.cfg.NodeID, "err", err)
+					}
+				}
+			}
+
+			timer.Reset(r.jitteredInterval(r.cfg.MaintenanceInterval))
+		}
+	}
+}
+
 func (r *Runner) workerLoop(ctx context.Context, workerID string) {
 	defer r.wg.Done()
 	timer := time.NewTimer(r.cfg.FallbackInterval)
@@ -231,6 +375,8 @@ func (r *Runner) workerLoop(ctx context.Context, workerID string) {
 		if len(kinds) > 0 {
 			job, err := r.queue.ClaimNext(ctx, workerID, kinds, r.cfg.LeaseDuration)
 			if err == nil && job != nil {
+				// Cascade-wake another idle worker in case more jobs are queued.
+				r.signalLocalN(1)
 				r.executeOne(ctx, workerID, *job)
 				continue
 			}
@@ -249,12 +395,6 @@ func (r *Runner) workerLoop(ctx context.Context, workerID string) {
 			return
 		case <-r.wakeup:
 		case <-timer.C:
-			_, _ = r.queue.ReclaimExpired(ctx)
-			if r.cfg.FinishedRetention > 0 {
-				if pq, ok := r.queue.(PrunableQueue); ok {
-					_, _ = pq.PruneFinished(ctx, r.cfg.FinishedRetention)
-				}
-			}
 		}
 	}
 }
@@ -262,17 +402,27 @@ func (r *Runner) workerLoop(ctx context.Context, workerID string) {
 func (r *Runner) executeOne(ctx context.Context, workerID string, job Job) {
 	h, ok := r.lookupHandler(job.Kind)
 	if !ok {
-		_ = r.queue.Fail(ctx, job.ID, workerID, "unregistered job kind", r.cfg.RetryBaseDelay)
+		if fErr := r.queue.Fail(ctx, job.ID, workerID, "unregistered job kind", r.cfg.RetryBaseDelay); fErr != nil && !errors.Is(fErr, ErrLeaseLost) {
+			r.logWarn("jobs: fail unregistered job error", "job_id", job.ID, "worker_id", workerID, "err", fErr)
+		}
 		return
 	}
 
-	// Keep lease alive in background while handler runs.
+	// Derive a cancellable jobCtx so lease loss immediately aborts the handler
+	// instead of permitting split-brain duplicate execution.
+	jobCtx, cancelJob := context.WithCancel(ctx)
+	defer cancelJob()
+
 	leaseCtx, stopLease := context.WithCancel(ctx)
 	renewInterval := r.cfg.LeaseDuration / 3
-	if renewInterval < 50*time.Millisecond {
-		renewInterval = 50 * time.Millisecond
+	if renewInterval < 10*time.Millisecond {
+		renewInterval = 10 * time.Millisecond
 	}
-	var renewWG sync.WaitGroup
+
+	var (
+		renewWG   sync.WaitGroup
+		leaseLost atomic.Bool
+	)
 	renewWG.Add(1)
 	go func() {
 		defer renewWG.Done()
@@ -283,22 +433,38 @@ func (r *Runner) executeOne(ctx context.Context, workerID string, job Job) {
 			case <-leaseCtx.Done():
 				return
 			case <-tk.C:
-				_ = r.queue.ExtendLease(ctx, job.ID, workerID, r.cfg.LeaseDuration)
+				if err := r.queue.ExtendLease(leaseCtx, job.ID, workerID, r.cfg.LeaseDuration); err != nil {
+					if leaseCtx.Err() != nil {
+						return
+					}
+					leaseLost.Store(true)
+					r.logWarn("jobs: lease renewal failed; canceling in-flight job",
+						"job_id", job.ID, "kind", job.Kind, "worker_id", workerID, "err", err)
+					cancelJob()
+					return
+				}
 			}
 		}
 	}()
 
-	err := h(ctx, job)
+	err := h(jobCtx, job)
 	stopLease()
 	renewWG.Wait()
 
+	if leaseLost.Load() {
+		return
+	}
 	if err == nil {
-		_ = r.queue.Complete(ctx, job.ID, workerID)
+		if cErr := r.queue.Complete(ctx, job.ID, workerID); cErr != nil {
+			r.logWarn("jobs: complete job failed", "job_id", job.ID, "kind", job.Kind, "worker_id", workerID, "err", cErr)
+		}
 		return
 	}
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 		return
 	}
 	backoff := r.cfg.RetryBaseDelay * time.Duration(1<<min(job.Attempts, 5))
-	_ = r.queue.Fail(ctx, job.ID, workerID, err.Error(), backoff)
+	if fErr := r.queue.Fail(ctx, job.ID, workerID, err.Error(), backoff); fErr != nil {
+		r.logWarn("jobs: fail job error", "job_id", job.ID, "kind", job.Kind, "worker_id", workerID, "err", fErr)
+	}
 }

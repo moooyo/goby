@@ -174,7 +174,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	pools, err := pg.Open(ctx, pg.DefaultConfig(cfg.DatabaseURL))
+	pools, err := pg.Open(ctx, cfg.pgConfig())
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: open postgres pools: %w", err)
 	}

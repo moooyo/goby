@@ -4,6 +4,9 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestEmbeddedCleanRoomSchema(t *testing.T) {
@@ -11,20 +14,29 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 1 || migrations[0].Version != 1 {
-		t.Fatalf("expected 1 migration v1, got %d", len(migrations))
+	if len(migrations) != 2 {
+		t.Fatalf("expected 2 migrations (v1..v2), got %d", len(migrations))
 	}
-	sql := migrations[0].SQL
+	if migrations[0].Version != 1 || migrations[1].Version != 2 {
+		t.Fatalf("expected consecutive versions [1, 2], got [%d, %d]", migrations[0].Version, migrations[1].Version)
+	}
+	if migrations[1].Name != "0002_p3_indexes_and_constraints.sql" {
+		t.Fatalf("unexpected v2 migration name %q", migrations[1].Name)
+	}
 
-	// Verify RFC v1.2 clean-room invariants on the SQL itself.
+	sqlV1 := migrations[0].SQL
+	sqlV2 := migrations[1].SQL
+	allSQL := sqlV1 + "\n" + sqlV2
+
+	// Verify RFC v1.2 clean-room invariants on all migrations.
 	for _, forbidden := range []string{"ticks", "EnableAllFolders", "is_hidden", "notification_journal_state", "auth_epoch", "catalog_epoch", "UNLOGGED"} {
-		if strings.Contains(sql, forbidden) {
+		if strings.Contains(allSQL, forbidden) {
 			t.Errorf("clean-room schema contains forbidden legacy token %q", forbidden)
 		}
 	}
 
 	re := regexp.MustCompile(`CREATE TABLE IF NOT EXISTS ([a-z_]+)`)
-	matches := re.FindAllStringSubmatch(sql, -1)
+	matches := re.FindAllStringSubmatch(sqlV1, -1)
 	tables := make(map[string]bool, len(matches))
 	for _, m := range matches {
 		tables[m[1]] = true
@@ -44,7 +56,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		}
 	}
 
-	// Verify hardened schema constraints, columns, and indexes.
+	// Verify hardened schema constraints, columns, and indexes in v1.
 	for _, mustContain := range []string{
 		"UNIQUE (library_id, canonical_key)",
 		"bitrate_bps    BIGINT NOT NULL DEFAULT 0 CHECK (bitrate_bps >= 0)",
@@ -54,11 +66,84 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"jobs_expired_lease_idx",
 		"cluster_events_created_idx",
 	} {
-		if !strings.Contains(sql, mustContain) {
-			t.Errorf("clean-room schema missing required clause %q", mustContain)
+		if !strings.Contains(sqlV1, mustContain) {
+			t.Errorf("clean-room schema v1 missing required clause %q", mustContain)
 		}
 	}
-	if strings.Contains(sql, "canonical_key    TEXT UNIQUE") {
+	if strings.Contains(sqlV1, "canonical_key    TEXT UNIQUE") {
 		t.Error("catalog_items.canonical_key must be scoped per-library, not globally UNIQUE")
+	}
+
+	// Verify P3 performance & integrity indexes in v2 and ensure all CREATE INDEX statements are idempotent.
+	for _, mustContain := range []string{
+		"CREATE INDEX IF NOT EXISTS catalog_metadata_genres_gin_idx",
+		"USING GIN (genres)",
+		"CREATE INDEX IF NOT EXISTS catalog_metadata_tags_gin_idx",
+		"USING GIN (tags)",
+		"CREATE INDEX IF NOT EXISTS catalog_items_lib_premiere_year_idx",
+		"CREATE INDEX IF NOT EXISTS catalog_items_release_year_idx",
+		"CREATE INDEX IF NOT EXISTS media_streams_video_codec_height_idx",
+		"CREATE INDEX IF NOT EXISTS jobs_claim_kind_idx",
+		"CREATE INDEX IF NOT EXISTS jobs_finished_updated_idx",
+		"CREATE INDEX IF NOT EXISTS auth_sessions_expires_idx",
+		"CREATE UNIQUE INDEX IF NOT EXISTS media_versions_item_label_uidx",
+	} {
+		if !strings.Contains(sqlV2, mustContain) {
+			t.Errorf("migration v2 missing required clause %q", mustContain)
+		}
+	}
+	nonIdempotentIdx := regexp.MustCompile(`CREATE\s+(?:UNIQUE\s+)?INDEX\s+[^I]`)
+	if nonIdempotentIdx.MatchString(sqlV2) {
+		t.Errorf("migration v2 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+}
+
+func TestDefaultConfigAndPoolConfigBuilder(t *testing.T) {
+	const dsn = "postgres://goby:secret@127.0.0.1:5432/goby?sslmode=disable"
+	cfg := DefaultConfig(dsn)
+	if cfg.DatabaseURL != dsn {
+		t.Fatalf("DatabaseURL = %q, want %q", cfg.DatabaseURL, dsn)
+	}
+	if DefaultForegroundConns != 24 || cfg.ForegroundConns != DefaultForegroundConns {
+		t.Fatalf("ForegroundConns = %d (default %d), want 24", cfg.ForegroundConns, DefaultForegroundConns)
+	}
+	if DefaultBackgroundConns != 12 || cfg.BackgroundConns != DefaultBackgroundConns {
+		t.Fatalf("BackgroundConns = %d (default %d), want 12", cfg.BackgroundConns, DefaultBackgroundConns)
+	}
+	if cfg.SimpleProtocol {
+		t.Fatal("SimpleProtocol default must be false")
+	}
+
+	// Default mode uses statement caching for direct PostgreSQL 17 connections.
+	cachedCfg, err := buildPoolConfig(dsn, 32, 15*time.Second, 30*time.Second, "goby-fg", false)
+	if err != nil {
+		t.Fatalf("buildPoolConfig(cache): %v", err)
+	}
+	if cachedCfg.MaxConns != 32 {
+		t.Fatalf("MaxConns = %d, want 32", cachedCfg.MaxConns)
+	}
+	if cachedCfg.ConnConfig.DefaultQueryExecMode != pgx.QueryExecModeCacheStatement {
+		t.Fatalf("DefaultQueryExecMode = %v, want QueryExecModeCacheStatement", cachedCfg.ConnConfig.DefaultQueryExecMode)
+	}
+	if cachedCfg.ConnConfig.RuntimeParams["application_name"] != "goby-fg" {
+		t.Fatalf("application_name = %q, want goby-fg", cachedCfg.ConnConfig.RuntimeParams["application_name"])
+	}
+	if cachedCfg.ConnConfig.RuntimeParams["jit"] != "off" {
+		t.Fatalf("jit = %q, want off", cachedCfg.ConnConfig.RuntimeParams["jit"])
+	}
+	if cachedCfg.ConnConfig.RuntimeParams["statement_timeout"] != "15000" {
+		t.Fatalf("statement_timeout = %q, want 15000", cachedCfg.ConnConfig.RuntimeParams["statement_timeout"])
+	}
+
+	// SimpleProtocol mode enables PgBouncer transaction pooling without prepared statements.
+	simpleCfg, err := buildPoolConfig(dsn, 16, 30*time.Second, 30*time.Second, "goby-bg", true)
+	if err != nil {
+		t.Fatalf("buildPoolConfig(simple): %v", err)
+	}
+	if simpleCfg.MaxConns != 16 {
+		t.Fatalf("MaxConns = %d, want 16", simpleCfg.MaxConns)
+	}
+	if simpleCfg.ConnConfig.DefaultQueryExecMode != pgx.QueryExecModeSimpleProtocol {
+		t.Fatalf("DefaultQueryExecMode = %v, want QueryExecModeSimpleProtocol", simpleCfg.ConnConfig.DefaultQueryExecMode)
 	}
 }

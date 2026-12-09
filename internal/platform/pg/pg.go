@@ -18,12 +18,26 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
+const (
+	// DefaultForegroundConns is the default max connection count for the
+	// latency-sensitive foreground API/playback pool.
+	DefaultForegroundConns int32 = 24
+	// DefaultBackgroundConns is the default max connection count for the
+	// background jobs, ingest, and PGBus LISTEN pool.
+	DefaultBackgroundConns int32 = 12
+	// DefaultStatementTimeout bounds per-statement execution on the foreground pool.
+	DefaultStatementTimeout = 15 * time.Second
+	// DefaultIdleTxTimeout terminates abandoned open transactions.
+	DefaultIdleTxTimeout = 30 * time.Second
+)
+
 // Config configures the isolated foreground and background PostgreSQL 17 pools
 // required by RFC v1.2 (foreground API/playback vs. background jobs).
 type Config struct {
 	DatabaseURL      string
 	ForegroundConns  int32
 	BackgroundConns  int32
+	SimpleProtocol   bool
 	StatementTimeout time.Duration
 	IdleTxTimeout    time.Duration
 }
@@ -32,10 +46,11 @@ type Config struct {
 func DefaultConfig(databaseURL string) Config {
 	return Config{
 		DatabaseURL:      databaseURL,
-		ForegroundConns:  24,
-		BackgroundConns:  8,
-		StatementTimeout: 15 * time.Second,
-		IdleTxTimeout:    30 * time.Second,
+		ForegroundConns:  DefaultForegroundConns,
+		BackgroundConns:  DefaultBackgroundConns,
+		SimpleProtocol:   false,
+		StatementTimeout: DefaultStatementTimeout,
+		IdleTxTimeout:    DefaultIdleTxTimeout,
 	}
 }
 
@@ -52,23 +67,23 @@ func Open(ctx context.Context, cfg Config) (*Pools, error) {
 		return nil, errors.New("pg: empty database URL")
 	}
 	if cfg.ForegroundConns <= 0 {
-		cfg.ForegroundConns = 24
+		cfg.ForegroundConns = DefaultForegroundConns
 	}
 	if cfg.BackgroundConns <= 0 {
-		cfg.BackgroundConns = 8
+		cfg.BackgroundConns = DefaultBackgroundConns
 	}
 	if cfg.StatementTimeout <= 0 {
-		cfg.StatementTimeout = 15 * time.Second
+		cfg.StatementTimeout = DefaultStatementTimeout
 	}
 	if cfg.IdleTxTimeout <= 0 {
-		cfg.IdleTxTimeout = 30 * time.Second
+		cfg.IdleTxTimeout = DefaultIdleTxTimeout
 	}
 
-	fg, err := openPool(ctx, cfg.DatabaseURL, cfg.ForegroundConns, cfg.StatementTimeout, cfg.IdleTxTimeout, "goby-fg")
+	fg, err := openPool(ctx, cfg.DatabaseURL, cfg.ForegroundConns, cfg.StatementTimeout, cfg.IdleTxTimeout, "goby-fg", cfg.SimpleProtocol)
 	if err != nil {
 		return nil, fmt.Errorf("open foreground pool: %w", err)
 	}
-	bg, err := openPool(ctx, cfg.DatabaseURL, cfg.BackgroundConns, cfg.StatementTimeout*2, cfg.IdleTxTimeout, "goby-bg")
+	bg, err := openPool(ctx, cfg.DatabaseURL, cfg.BackgroundConns, cfg.StatementTimeout*2, cfg.IdleTxTimeout, "goby-bg", cfg.SimpleProtocol)
 	if err != nil {
 		fg.Close()
 		return nil, fmt.Errorf("open background pool: %w", err)
@@ -89,14 +104,18 @@ func (p *Pools) Close() {
 	}
 }
 
-func openPool(ctx context.Context, url string, maxConns int32, stmtTimeout, idleTxTimeout time.Duration, appName string) (*pgxpool.Pool, error) {
+func buildPoolConfig(url string, maxConns int32, stmtTimeout, idleTxTimeout time.Duration, appName string, simpleProtocol bool) (*pgxpool.Config, error) {
 	pcfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, err
 	}
 	pcfg.MaxConns = maxConns
 	pcfg.MinConns = 1
-	pcfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
+	if simpleProtocol {
+		pcfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	} else {
+		pcfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
+	}
 	if pcfg.ConnConfig.RuntimeParams == nil {
 		pcfg.ConnConfig.RuntimeParams = make(map[string]string)
 	}
@@ -104,6 +123,14 @@ func openPool(ctx context.Context, url string, maxConns int32, stmtTimeout, idle
 	pcfg.ConnConfig.RuntimeParams["jit"] = "off"
 	pcfg.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(stmtTimeout.Milliseconds(), 10)
 	pcfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = strconv.FormatInt(idleTxTimeout.Milliseconds(), 10)
+	return pcfg, nil
+}
+
+func openPool(ctx context.Context, url string, maxConns int32, stmtTimeout, idleTxTimeout time.Duration, appName string, simpleProtocol bool) (*pgxpool.Pool, error) {
+	pcfg, err := buildPoolConfig(url, maxConns, stmtTimeout, idleTxTimeout, appName, simpleProtocol)
+	if err != nil {
+		return nil, err
+	}
 	return pgxpool.NewWithConfig(ctx, pcfg)
 }
 

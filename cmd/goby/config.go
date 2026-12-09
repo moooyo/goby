@@ -10,6 +10,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 const (
@@ -34,6 +35,9 @@ type Config struct {
 	EnableEmby             bool
 	EnablePlex             bool
 	DatabaseURL            string
+	PGForegroundConns      int32
+	PGBackgroundConns      int32
+	PGSimpleProtocol       bool
 	TicketSecret           string
 	TicketKeys             string
 	WorkerSharedSecret     string
@@ -158,6 +162,33 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		s3PathStyle = b
 	}
 
+	pgFGConns := pg.DefaultForegroundConns
+	if raw := strings.TrimSpace(getenv("GOBY_PG_FG_CONNS")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || v <= 0 {
+			return Config{}, fmt.Errorf("config: invalid GOBY_PG_FG_CONNS %q: must be positive integer", raw)
+		}
+		pgFGConns = int32(v)
+	}
+
+	pgBGConns := pg.DefaultBackgroundConns
+	if raw := strings.TrimSpace(getenv("GOBY_PG_BG_CONNS")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || v <= 0 {
+			return Config{}, fmt.Errorf("config: invalid GOBY_PG_BG_CONNS %q: must be positive integer", raw)
+		}
+		pgBGConns = int32(v)
+	}
+
+	pgSimpleProtocol := false
+	if raw := strings.TrimSpace(getenv("GOBY_PG_SIMPLE_PROTOCOL")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: invalid GOBY_PG_SIMPLE_PROTOCOL %q: %w", raw, err)
+		}
+		pgSimpleProtocol = b
+	}
+
 	var peerURLs []string
 	if raw := strings.TrimSpace(getenv("GOBY_PEER_URLS")); raw != "" {
 		for part := range strings.SplitSeq(raw, ",") {
@@ -175,6 +206,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		EnableEmby:             enableEmby,
 		EnablePlex:             enablePlex,
 		DatabaseURL:            strings.TrimSpace(getenv("GOBY_DATABASE_URL")),
+		PGForegroundConns:      pgFGConns,
+		PGBackgroundConns:      pgBGConns,
+		PGSimpleProtocol:       pgSimpleProtocol,
 		TicketSecret:           getenv("GOBY_TICKET_SECRET"),
 		TicketKeys:             getenv("GOBY_TICKET_KEYS"),
 		WorkerSharedSecret:     getenv("GOBY_WORKER_SHARED_SECRET"),
@@ -228,6 +262,12 @@ func (c Config) Validate() error {
 	}
 	if c.CQRSMaxMB <= 0 {
 		return errors.New("config: GOBY_CQRS_MAX_MB must be > 0")
+	}
+	if c.PGForegroundConns <= 0 {
+		return errors.New("config: GOBY_PG_FG_CONNS must be > 0")
+	}
+	if c.PGBackgroundConns <= 0 {
+		return errors.New("config: GOBY_PG_BG_CONNS must be > 0")
 	}
 	if strings.TrimSpace(c.FFmpegBin) == "" {
 		return errors.New("config: GOBY_FFMPEG must not be empty")
@@ -292,5 +332,23 @@ func (c Config) withDefaults() Config {
 	if c.TranscodeGridMS <= 0 {
 		c.TranscodeGridMS = defaultTranscodeGridMS
 	}
+	if c.PGForegroundConns <= 0 {
+		c.PGForegroundConns = pg.DefaultForegroundConns
+	}
+	if c.PGBackgroundConns <= 0 {
+		c.PGBackgroundConns = pg.DefaultBackgroundConns
+	}
 	return c
+}
+
+func (c Config) pgConfig() pg.Config {
+	pgCfg := pg.DefaultConfig(c.DatabaseURL)
+	if c.PGForegroundConns > 0 {
+		pgCfg.ForegroundConns = c.PGForegroundConns
+	}
+	if c.PGBackgroundConns > 0 {
+		pgCfg.BackgroundConns = c.PGBackgroundConns
+	}
+	pgCfg.SimpleProtocol = c.PGSimpleProtocol
+	return pgCfg
 }

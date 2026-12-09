@@ -66,6 +66,14 @@ type Repository interface {
 	PruneRevocations(ctx context.Context, now time.Time) (int64, error)
 }
 
+// SessionPruner is an optional extension implemented by repositories that
+// prune expired auth_sessions rows in bounded batches.
+type SessionPruner interface {
+	PruneExpiredSessions(ctx context.Context, now time.Time) (int64, error)
+}
+
+const sessionPruneBatchLimit = 1000
+
 // Option customizes a Service instance.
 type Option func(*Service)
 
@@ -183,14 +191,23 @@ func (s *Service) Close() error {
 }
 
 // PruneExpired purges expired revocation entries from both the in-memory
-// RevocationCache and durable repository storage so revocations stay bounded.
+// RevocationCache and durable repository storage, and prunes expired
+// auth_sessions rows in bounded batches when supported by the repository.
 func (s *Service) PruneExpired(ctx context.Context) (memPruned int, dbPruned int64, err error) {
 	now := s.now().UTC()
 	memPruned = s.revocations.PruneExpired(now)
-	if s.repo != nil {
-		dbPruned, err = s.repo.PruneRevocations(ctx, now)
+	if s.repo == nil {
+		return memPruned, 0, nil
 	}
-	return memPruned, dbPruned, err
+	revPruned, revErr := s.repo.PruneRevocations(ctx, now)
+	dbPruned += revPruned
+	var sessErr error
+	if sp, ok := s.repo.(SessionPruner); ok {
+		var sessPruned int64
+		sessPruned, sessErr = sp.PruneExpiredSessions(ctx, now)
+		dbPruned += sessPruned
+	}
+	return memPruned, dbPruned, errors.Join(revErr, sessErr)
 }
 
 // StartPruneLoop runs periodic PruneExpired sweeps until ctx is canceled or

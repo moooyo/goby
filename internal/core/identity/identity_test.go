@@ -745,3 +745,91 @@ func TestServicePruneLoopAndEnableUser(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 }
+
+func TestPruneExpiredSessions(t *testing.T) {
+	ctx := context.Background()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	repo := NewMemoryRepository()
+	svc := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer svc.Close()
+
+	_, err := svc.CreateUser(ctx, CreateUserInput{
+		Username: "heidi",
+		Password: "secret",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	expiredTok1, expiredP1, err := svc.Authenticate(ctx, "heidi", "secret", "Web", "dev-1", "native", 10*time.Minute)
+	if err != nil {
+		t.Fatalf("Authenticate #1: %v", err)
+	}
+	expiredTok2, expiredP2, err := svc.Authenticate(ctx, "heidi", "secret", "TV", "dev-2", "emby", 20*time.Minute)
+	if err != nil {
+		t.Fatalf("Authenticate #2: %v", err)
+	}
+	activeTok, activeP, err := svc.Authenticate(ctx, "heidi", "secret", "Mobile", "dev-3", "native", 2*time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate #3: %v", err)
+	}
+
+	// Before expiry, pruning must leave all 3 sessions intact.
+	if _, dbPruned, err := svc.PruneExpired(ctx); err != nil || dbPruned != 0 {
+		t.Fatalf("initial PruneExpired = (dbPruned=%d, err=%v), want 0/nil", dbPruned, err)
+	}
+
+	// Advance past the first two sessions' TTL while keeping the third active.
+	advance(30 * time.Minute)
+	_, dbPruned, err := svc.PruneExpired(ctx)
+	if err != nil {
+		t.Fatalf("PruneExpired: %v", err)
+	}
+	if dbPruned != 2 {
+		t.Fatalf("PruneExpired dbPruned = %d, want 2", dbPruned)
+	}
+
+	repo.mu.RLock()
+	_, hasExp1 := repo.sessionsByID[expiredP1.SessionID]
+	_, hasExp2 := repo.sessionsByID[expiredP2.SessionID]
+	_, hasActive := repo.sessionsByID[activeP.SessionID]
+	tokenMapLen := len(repo.sessionByToken)
+	sessionMapLen := len(repo.sessionsByID)
+	repo.mu.RUnlock()
+
+	if hasExp1 || hasExp2 {
+		t.Fatalf("expired sessions were not removed from MemoryRepository (exp1=%v exp2=%v)", hasExp1, hasExp2)
+	}
+	if !hasActive || sessionMapLen != 1 || tokenMapLen != 1 {
+		t.Fatalf("unexpected remaining session counts: hasActive=%v sessions=%d tokens=%d", hasActive, sessionMapLen, tokenMapLen)
+	}
+
+	if _, err := svc.ResolveToken(ctx, expiredTok1); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("ResolveToken(expiredTok1) = %v, want ErrUnauthorized", err)
+	}
+	if _, err := svc.ResolveToken(ctx, expiredTok2); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("ResolveToken(expiredTok2) = %v, want ErrUnauthorized", err)
+	}
+	resolved, err := svc.ResolveToken(ctx, activeTok)
+	if err != nil || resolved.SessionID != activeP.SessionID {
+		t.Fatalf("active session should remain valid after prune: resolved=%+v err=%v", resolved, err)
+	}
+
+	// A second prune pass with no newly expired sessions must be a no-op.
+	if _, dbPruned, err := svc.PruneExpired(ctx); err != nil || dbPruned != 0 {
+		t.Fatalf("second PruneExpired = (dbPruned=%d, err=%v), want 0/nil", dbPruned, err)
+	}
+}
