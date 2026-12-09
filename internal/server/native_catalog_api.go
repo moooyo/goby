@@ -10,9 +10,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/moooyo/goby/internal/catalogindex"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
+	"github.com/moooyo/goby/internal/metadata"
 )
 
 const (
@@ -355,35 +357,39 @@ func (s *Server) handleNativeHome(w http.ResponseWriter, r *http.Request, deps n
 	}
 
 	if latestLimit > 0 {
-		latestQuery := library.Query{
-			UserID:                  userID,
-			ApplicationCredentialID: subject.ApplicationCredentialID,
-			ParentID:                parentID,
-			Recursive:               true,
-			SortBy:                  "DateCreated",
-			SortOrder:               "Descending",
-			Limit:                   latestLimit,
-			IncludeItemTypes:        []string{"Movie", "Episode", "Audio", "Video"},
-			Projection:              projection,
-		}
-		latestPrefs := library.LatestPreferences{}
-		if !principal.IsApplicationKey() {
-			if preferences.HidePlayedInLatest {
-				unplayed := false
-				latestQuery.IsPlayed = &unplayed
+		if items, handled := s.tryNativeHomeLatestCQRS(principal, userID, libraries, preferences, parentID, latestLimit); handled {
+			latestItems = items
+		} else {
+			latestQuery := library.Query{
+				UserID:                  userID,
+				ApplicationCredentialID: subject.ApplicationCredentialID,
+				ParentID:                parentID,
+				Recursive:               true,
+				SortBy:                  "DateCreated",
+				SortOrder:               "Descending",
+				Limit:                   latestLimit,
+				IncludeItemTypes:        []string{"Movie", "Episode", "Audio", "Video"},
+				Projection:              projection,
 			}
-			if parentID == "" {
-				latestPrefs.ExcludedLibraryIDs = preferences.LatestItemsExcludes
+			latestPrefs := library.LatestPreferences{}
+			if !principal.IsApplicationKey() {
+				if preferences.HidePlayedInLatest {
+					unplayed := false
+					latestQuery.IsPlayed = &unplayed
+				}
+				if parentID == "" {
+					latestPrefs.ExcludedLibraryIDs = preferences.LatestItemsExcludes
+				}
 			}
-		}
-		latestEntries, err := deps.queryLatest(ctx, latestQuery, true, latestPrefs)
-		if err != nil {
-			s.libraryError(w, r, err)
-			return
-		}
-		latestItems = make([]library.Item, 0, len(latestEntries))
-		for _, entry := range latestEntries {
-			latestItems = append(latestItems, entry.Item)
+			latestEntries, err := deps.queryLatest(ctx, latestQuery, true, latestPrefs)
+			if err != nil {
+				s.libraryError(w, r, err)
+				return
+			}
+			latestItems = make([]library.Item, 0, len(latestEntries))
+			for _, entry := range latestEntries {
+				latestItems = append(latestItems, entry.Item)
+			}
 		}
 	}
 
@@ -461,6 +467,14 @@ func (s *Server) handleNativeCatalogSearch(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	if resp, handled, err := s.tryNativeCatalogSearchCQRS(ctx, principal, subject, preferences, searchTerm, types, parentID, limit, offset, deps); err != nil {
+		s.libraryError(w, r, err)
+		return
+	} else if handled {
+		jsonResponse(w, http.StatusOK, resp)
+		return
+	}
+
 	query := library.Query{
 		UserID:                  userID,
 		ApplicationCredentialID: subject.ApplicationCredentialID,
@@ -535,6 +549,247 @@ func (s *Server) handleNativeCatalogItem(w http.ResponseWriter, r *http.Request,
 	}
 
 	jsonResponse(w, http.StatusOK, buildNativeCatalogItemDetail(item, imagesByID[item.ID]))
+}
+
+func cqrsPolicyEligible(principal identity.Principal) bool {
+	if principal.IsApplicationKey() {
+		return true
+	}
+	if len(principal.User.Policy) == 0 {
+		return true
+	}
+	policy, err := identity.ParseRuntimePolicy(principal.User.Policy)
+	if err != nil {
+		return false
+	}
+	return len(policy.ExcludedSubFolders) == 0 &&
+		policy.MaxParentalRating == nil &&
+		len(policy.BlockUnratedItems) == 0 &&
+		len(policy.BlockedTags) == 0 &&
+		len(policy.IncludeTags) == 0
+}
+
+func cqrsSearchTypesEligible(types []string, hasCollections bool) bool {
+	if len(types) == 0 {
+		return !hasCollections
+	}
+	for _, kind := range types {
+		switch kind {
+		case "CollectionFolder", "Playlist", "BoxSet", "Trailer":
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) tryNativeCatalogSearchCQRS(
+	ctx context.Context,
+	principal identity.Principal,
+	subject library.Subject,
+	preferences identity.UserConfiguration,
+	searchTerm string,
+	types []string,
+	parentID string,
+	limit int,
+	offset int,
+	deps nativeCatalogDeps,
+) (nativeCatalogSearchResponse, bool, error) {
+	if s.cqrs == nil {
+		return nativeCatalogSearchResponse{}, false, nil
+	}
+	if !s.cqrs.Ready() {
+		s.cqrs.recordFallback()
+		return nativeCatalogSearchResponse{}, false, nil
+	}
+	if preferences.DisplayMissingEpisodes ||
+		!cqrsPolicyEligible(principal) ||
+		!cqrsSearchTypesEligible(types, s.cqrs.hasCollections.Load()) ||
+		deps.listUserLibraries == nil {
+		s.cqrs.recordFallback()
+		return nativeCatalogSearchResponse{}, false, nil
+	}
+
+	libraries, err := deps.listUserLibraries(ctx, subject)
+	if err != nil {
+		return nativeCatalogSearchResponse{}, false, err
+	}
+	allowedLibIDs := make([]string, 0, len(libraries))
+	for _, entry := range libraries {
+		if entry.ID != "" {
+			allowedLibIDs = append(allowedLibIDs, entry.ID)
+		}
+	}
+	if len(allowedLibIDs) == 0 {
+		s.cqrs.recordHit()
+		return nativeCatalogSearchResponse{
+			Query:      searchTerm,
+			TotalCount: 0,
+			Limit:      limit,
+			Offset:     offset,
+			Items:      []nativeCatalogItemDTO{},
+		}, true, nil
+	}
+
+	res := s.cqrs.engine.Search(catalogindex.SearchQuery{
+		UserID:            subject.UserID,
+		Query:             searchTerm,
+		AllowedLibraryIDs: allowedLibIDs,
+		IncludeTypes:      types,
+		ParentID:          parentID,
+		Offset:            offset,
+		Limit:             limit,
+	})
+
+	items := cqrsRecordsToLibraryItems(s.cqrs.engine, subject.UserID, res.Items, false)
+	itemIDs := collectUniqueNativeItemIDs(items)
+	itemImages, err := fetchNativeImagesBatched(ctx, subject, itemIDs, deps.imagesForItems)
+	if err != nil {
+		return nativeCatalogSearchResponse{}, false, err
+	}
+
+	s.cqrs.recordHit()
+	return nativeCatalogSearchResponse{
+		Query:      searchTerm,
+		TotalCount: res.TotalCount,
+		Limit:      limit,
+		Offset:     offset,
+		Items:      buildNativeCatalogItems(items, itemImages),
+	}, true, nil
+}
+
+func (s *Server) tryNativeHomeLatestCQRS(
+	principal identity.Principal,
+	userID string,
+	libraries []library.Library,
+	preferences identity.UserConfiguration,
+	parentID string,
+	limit int,
+) ([]library.Item, bool) {
+	if s.cqrs == nil {
+		return nil, false
+	}
+	if !s.cqrs.Ready() {
+		s.cqrs.recordFallback()
+		return nil, false
+	}
+	if !cqrsPolicyEligible(principal) {
+		s.cqrs.recordFallback()
+		return nil, false
+	}
+	excludePlayed := !principal.IsApplicationKey() && preferences.HidePlayedInLatest
+	if excludePlayed && !s.cqrs.engine.HasTrackedUser(userID) {
+		s.cqrs.recordFallback()
+		return nil, false
+	}
+
+	excluded := make(map[string]struct{})
+	if parentID == "" && !principal.IsApplicationKey() {
+		for _, id := range preferences.LatestItemsExcludes {
+			excluded[id] = struct{}{}
+		}
+	}
+
+	allowedLibIDs := make([]string, 0, len(libraries))
+	parentIsAllowedLibrary := false
+	for _, entry := range libraries {
+		if entry.ID == "" {
+			continue
+		}
+		if entry.ID == parentID {
+			parentIsAllowedLibrary = true
+		}
+		if _, skip := excluded[entry.ID]; skip {
+			continue
+		}
+		allowedLibIDs = append(allowedLibIDs, entry.ID)
+	}
+	if parentID != "" && !parentIsAllowedLibrary {
+		s.cqrs.recordFallback()
+		return nil, false
+	}
+	if len(allowedLibIDs) == 0 {
+		s.cqrs.recordHit()
+		return []library.Item{}, true
+	}
+
+	records := s.cqrs.engine.Latest(catalogindex.LatestQuery{
+		UserID:            userID,
+		AllowedLibraryIDs: allowedLibIDs,
+		LibraryID:         parentID,
+		IncludeTypes:      []string{"Movie", "Episode", "Audio", "Video"},
+		ExcludePlayed:     excludePlayed,
+		GroupBySeries:     true,
+		Limit:             limit,
+	})
+	items := cqrsRecordsToLibraryItems(s.cqrs.engine, userID, records, true)
+	s.cqrs.recordHit()
+	return items, true
+}
+
+func cqrsRecordsToLibraryItems(engine *catalogindex.Engine, userID string, records []catalogindex.ItemRecord, includeUnplayedCounts bool) []library.Item {
+	items := make([]library.Item, 0, len(records))
+	var containerIDs []string
+	trackUnplayed := includeUnplayedCounts && engine != nil && userID != "" && engine.HasTrackedUser(userID)
+	if trackUnplayed {
+		for _, rec := range records {
+			if rec.IsFolder {
+				containerIDs = append(containerIDs, rec.ID)
+			}
+		}
+	}
+	var unplayedByID map[string]int
+	if len(containerIDs) > 0 {
+		unplayedByID = engine.UnplayedCounts(userID, containerIDs)
+	}
+	for _, rec := range records {
+		item := library.Item{
+			ID:                rec.ID,
+			ParentID:          rec.ParentID,
+			LibraryID:         rec.LibraryID,
+			Name:              rec.Name,
+			Type:              rec.Type,
+			IsFolder:          rec.IsFolder,
+			CanPlay:           rec.Playable,
+			IndexNumber:       rec.EpisodeNumber,
+			ParentIndexNumber: rec.SeasonNumber,
+		}
+		if rec.PremiereYear > 0 {
+			y := rec.PremiereYear
+			item.Metadata = &metadata.Metadata{
+				OriginalTitle:  rec.OriginalTitle,
+				ProductionYear: &y,
+			}
+		}
+		if rec.RunTimeTicks > 0 {
+			item.Media = &media.Info{
+				DurationTicks: rec.RunTimeTicks,
+			}
+		}
+		if engine != nil {
+			if rec.SeriesID != "" {
+				if sRec, ok := engine.GetItem(rec.SeriesID); ok {
+					item.Series = &library.TVParentRef{ID: sRec.ID, Name: sRec.Name}
+				} else {
+					item.Series = &library.TVParentRef{ID: rec.SeriesID}
+				}
+			}
+			if rec.SeasonID != "" {
+				if seRec, ok := engine.GetItem(rec.SeasonID); ok {
+					item.Season = &library.TVParentRef{ID: seRec.ID, Name: seRec.Name}
+				} else {
+					item.Season = &library.TVParentRef{ID: rec.SeasonID}
+				}
+			}
+		}
+		if unplayedByID != nil {
+			if count, ok := unplayedByID[rec.ID]; ok {
+				c := count
+				item.UserData = &library.UserData{UnplayedItemCount: &c}
+			}
+		}
+		items = append(items, item)
+	}
+	return items
 }
 
 func requireNativePrincipal(w http.ResponseWriter, r *http.Request) (identity.Principal, bool) {

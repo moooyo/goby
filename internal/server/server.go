@@ -53,6 +53,7 @@ type Server struct {
 	sockets                   *socketRuntime
 	notifier                  *userDataNotifier
 	catalogNotifier           *libraryNotifier
+	cqrs                      *cqrsRuntime
 	hls                       *hlsRuntime
 	mediaTickets              *mediaTicketSigner
 	remoteWorkers             *remoteWorkerRuntime
@@ -272,6 +273,9 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	if app.subtitlePreextractor != nil {
 		app.catalogNotifier.SetOnChange(app.subtitlePreextractor.TriggerSweep)
 	}
+	app.cqrs = newCQRSRuntime(ctx, db, catalog, logger)
+	app.catalogNotifier.AddOnChange(app.cqrs.enqueueLocalCatalogChange)
+	app.notifier.AddOnChange(app.cqrs.enqueueLocalUserDataChange)
 	app.serverPolicy, err = settings.NewServerPolicy(ctx, app.library)
 	if err != nil {
 		closeStartupFailure()
@@ -468,6 +472,10 @@ func (s *Server) Close(ctx context.Context) error {
 			if s.notifier != nil {
 				s.notifier.Close()
 			}
+			var cqrsErr error
+			if s.cqrs != nil {
+				cqrsErr = s.cqrs.Close(context.Background())
+			}
 			s.waitSockets()
 			s.originals.wait()
 			// Cleanup continues even if an individual Close caller times out.
@@ -486,7 +494,7 @@ func (s *Server) Close(ctx context.Context) error {
 			if s.library != nil {
 				libraryErr = s.library.Close(context.Background())
 			}
-			s.shutdownErr = errors.Join(diagnosticErr, operationErr, notificationErr, <-hlsDone, <-dynamicDone, taskErr, analysisErr, preextractErr, subtitleErr, libraryErr)
+			s.shutdownErr = errors.Join(diagnosticErr, operationErr, notificationErr, <-hlsDone, <-dynamicDone, taskErr, analysisErr, preextractErr, subtitleErr, cqrsErr, libraryErr)
 		}()
 	})
 

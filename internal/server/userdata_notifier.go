@@ -56,6 +56,7 @@ type userDataNotifier struct {
 	ready chan struct{}
 
 	mu         sync.Mutex
+	onChange   []func(userID string)
 	closed     bool
 	pending    map[userDataNotificationKey]*userDataNotificationMarker
 	userQueues map[string][]*userDataNotificationMarker
@@ -79,12 +80,39 @@ func newUserDataNotifier(store userDataNotificationStore, hub *events.Hub) *user
 	return notifier
 }
 
+func (n *userDataNotifier) AddOnChange(fn func(userID string)) {
+	if n == nil || fn == nil {
+		return
+	}
+	n.mu.Lock()
+	next := make([]func(userID string), len(n.onChange)+1)
+	copy(next, n.onChange)
+	next[len(n.onChange)] = fn
+	n.onChange = next
+	n.mu.Unlock()
+}
+
 // Enqueue performs no database work and never waits for queue capacity. Pending
 // identifiers coalesce; recursive requests dominate non-recursive requests.
 // A lost notification requires a fresh client snapshot, so overflow disconnects
 // only the affected user's sockets and removes that user's remaining markers.
 func (n *userDataNotifier) Enqueue(userID, itemID string, recursive bool) {
-	if n == nil || n.hub == nil || n.store == nil || !validNotificationID(userID) || n.hub.CountForUser(userID) == 0 {
+	if n == nil || !validNotificationID(userID) {
+		return
+	}
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return
+	}
+	callbacks := n.onChange
+	n.mu.Unlock()
+	for _, fn := range callbacks {
+		if fn != nil {
+			fn(userID)
+		}
+	}
+	if n.hub == nil || n.store == nil || n.hub.CountForUser(userID) == 0 {
 		return
 	}
 	n.mu.Lock()
