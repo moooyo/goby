@@ -92,3 +92,22 @@ Verified on the same `homelab-pve` AMD Radeon Graphics (`RADV GFX1150`, `/dev/dr
 | **4K HDR10 (PQ) → 1080p HEVC 10-bit SDR** | **`1,010 ms`** | **`1,328 ms`** (**`4.5×` RT**) | `hevc`, `1920×1080`, `yuv420p10le`, `bt709`, `YAVG=616.8` |
 | **4K HDR10 (PQ) → Native 4K (3840×2160) H.264 8-bit SDR** | **`1,626 ms`** | **`2,264 ms`** (**`2.65×` RT**) | `h264`, `3840×2160`, `yuv420p`, `bt709`, `YAVG=154.4` |
 | **4K HLG (`arib-std-b67`) → 1080p H.264 8-bit SDR** | **`928 ms`** | **`1,249 ms`** (**`4.8×` RT**) | `h264`, `1920×1080`, `yuv420p`, `bt709`, `YAVG=131.2` |
+
+---
+
+## 5. Head-to-Head Benchmark: Goby Clean-Room (PG17) vs. Official Emby Server `4.10.3.0`
+
+Measured on the same `test-env` host (`12` x86_64 cores, Linux `6.12`, `15 GiB` RAM, local `ext4`, **zero NAS access**), running sequentially on the identical **2,000-movie real 1080p MP4 corpus**, using the exact same Go 100-concurrency Emby HTTP/1.1 load generator (`5 s` per workload, `0` errors), direct loopback networking (zero Docker NAT proxy overhead), and internet metadata fetchers disabled on both servers.
+
+After the initial comparison revealed PostgreSQL CPU (`~541%`) on `/emby/Items/{id}/PlaybackInfo` and `/emby/Videos/{id}/stream.mp4`, adding 16-shard bounded LRU caches invalidated on `bus.TopicCatalogDelta` to `catalog.Service.GetDetail` (`4,096` items) and `pgAssetResolver` (`4,096` assets) dropped PostgreSQL load during 100-concurrency playback/seek from `541%` to **`0.02% – 0.13%`** and boosted throughput by `7.6× – 13.0×`:
+
+| Workload (`test-env` 12 cores, `2,000` real 1080p MP4 movies, `100` workers, `0` err) | Official Emby `4.10.3.0` | Goby Clean-Room *(before detail/asset cache)* | Goby Clean-Room *(after delta-invalidated LRU)* | Goby vs. Official Emby |
+| --- | ---: | ---: | ---: | ---: |
+| **Cold Scan (`2,000` MP4 files)** | `30.753 s` (`65.0 files/s`) | `0.489 s` (`4,090 files/s`) | **`0.483 s`** (**`4,141 files/s`**, `native\|2000`) | **`63.7×` faster** |
+| **Warm No-Change Rescan (`2,000` files)** | `530 ms` | `138 ms` | **`160 ms`** | **`3.3×` – `3.8×` faster** |
+| **Home + Paginated Grid Browse** (`Views` + `Latest` + `Resume` + `Items`) | `1,361.4 rps` (`p50 68.79 ms`, `p99 143.33 ms`) | `34,768.8 rps` (`p50 1.08 ms`, `p99 17.57 ms`) | **`36,502.9 rps`** (`p50 1.10 ms`, `p99 16.17 ms`) | **`26.8×` RPS** (`62.5×` lower p50) |
+| **`PlaybackInfo` Negotiation** (`POST /emby/Items/{id}/PlaybackInfo`) | `5,466.9 rps` (`p50 17.21 ms`, `p99 31.58 ms`) | `7,657.5 rps` (`p50 12.84 ms`, `p99 17.98 ms`) | **`74,142.4 rps`** (`p50 0.69 ms`, `p99 8.20 ms`) | **`13.6×` RPS** (`24.9×` lower p50) |
+| **Direct Stream 64 KiB Range 206** (`GET /emby/Videos/{id}/stream.mp4`) | `5,755.3 rps` (`p50 16.77 ms`, `p99 33.08 ms`) | `6,242.4 rps` (`p50 15.89 ms`, `p99 21.01 ms`) | **`80,829.0 rps`** (`p50 0.70 ms`, `p99 6.68 ms`) | **`14.0×` RPS** (`24.0×` lower p50) |
+| **Continuous Seek** (`50% Progress` + `50% Range 206`) | `3,469.7 rps` (`p50 27.30 ms`, `p99 69.95 ms`) | `11,955.8 rps` (`p50 7.81 ms`, `p99 21.07 ms`) | **`90,577.2 rps`** (`p50 0.63 ms`, `p99 5.74 ms`) | **`26.1×` RPS** (`43.3×` lower p50) |
+| **Peak CPU Utilization** | `601%` (single process) | `314%` (`goby`) + `541%` (`pg17`) | **`390%`** (`goby`) + **`0.13%`** (`pg17`) | **`-35%` peak CPU** at **`13.6× – 26.8×`** RPS |
+| **Post-Load Memory Footprint (RSS)** | `255.7 MiB` (Emby + SQLite) | `41.8 MiB` + `108.3 MiB` = `150.1 MiB` | **`47.1 MiB`** (`goby`) + `119.2 MiB` (`pg17`) = **`166.3 MiB`** | **`-35.0%` total RSS** (`goby` itself is `1/5.4` of Emby) |

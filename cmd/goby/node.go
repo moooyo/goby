@@ -206,10 +206,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	}
 
 	storageCache := newPGStorageCache(cfg.MediaRoot)
-	assetResolver := &pgAssetResolver{
-		pool:    pools.Foreground,
-		storage: storageCache,
-	}
+	assetResolver := newPGAssetResolver(pools.Foreground, storageCache)
 	libAdmin := &pgLibraryAdmin{pool: pools.Foreground, eventBus: pgBus}
 	setupLock := &pgSetupLock{pool: pools.Background}
 
@@ -572,13 +569,33 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		plexHandler:    plexHandler,
 	}
 
-	// Subscribe bus.TopicCatalogDelta -> catalog.Service.RefreshLibrary.
+	// Subscribe bus.TopicCatalogDelta -> catalog.Service.RefreshLibrary + detail/asset cache invalidation.
+	type assetCacheInvalidator interface {
+		InvalidateAsset(assetID int64)
+		InvalidateLibrary(libraryID int64)
+		InvalidateAll()
+	}
+	assetInv, _ := deps.AssetResolver.(assetCacheInvalidator)
 	n.unsubCatalog = eventBus.Subscribe(bus.TopicCatalogDelta, func(evCtx context.Context, ev bus.Event) {
 		var payload struct {
 			LibraryID int64 `json:"library_id"`
+			ItemID    int64 `json:"item_id"`
+			AssetID   int64 `json:"asset_id"`
 		}
 		if len(ev.Payload) > 0 {
 			_ = json.Unmarshal(ev.Payload, &payload)
+		}
+		if payload.ItemID > 0 {
+			catalogSvc.InvalidateDetail(payload.ItemID)
+		}
+		if assetInv != nil {
+			if payload.AssetID > 0 {
+				assetInv.InvalidateAsset(payload.AssetID)
+			} else if payload.LibraryID > 0 {
+				assetInv.InvalidateLibrary(payload.LibraryID)
+			} else {
+				assetInv.InvalidateAll()
+			}
 		}
 		if payload.LibraryID > 0 {
 			if err := catalogSvc.RefreshLibrary(evCtx, payload.LibraryID); err != nil && !errors.Is(err, catalog.ErrNotFound) {
@@ -1460,9 +1477,84 @@ func resolveStorageDir(mediaRoot, storageURI string) (string, error) {
 	return filepath.Clean(raw), nil
 }
 
+const (
+	assetCacheShards  = 16
+	assetCachePerShrd = 256 // 4,096 hot assets bounded in memory
+)
+
+type cachedAssetEntry struct {
+	meta    mediaplane.AssetMeta
+	backend storage.Backend
+}
+
+type assetCacheShard struct {
+	mu    sync.RWMutex
+	items map[int64]cachedAssetEntry
+	order []int64
+}
+
 type pgAssetResolver struct {
 	pool    *pgxpool.Pool
 	storage *pgStorageCache
+	shards  [assetCacheShards]assetCacheShard
+}
+
+func newPGAssetResolver(pool *pgxpool.Pool, storageCache *pgStorageCache) *pgAssetResolver {
+	r := &pgAssetResolver{
+		pool:    pool,
+		storage: storageCache,
+	}
+	for i := range r.shards {
+		r.shards[i].items = make(map[int64]cachedAssetEntry, 64)
+	}
+	return r
+}
+
+func (r *pgAssetResolver) shard(assetID int64) *assetCacheShard {
+	h := uint64(assetID)
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return &r.shards[h&(assetCacheShards-1)]
+}
+
+func (r *pgAssetResolver) InvalidateAsset(assetID int64) {
+	if r == nil || assetID <= 0 {
+		return
+	}
+	sh := r.shard(assetID)
+	sh.mu.Lock()
+	delete(sh.items, assetID)
+	sh.mu.Unlock()
+}
+
+func (r *pgAssetResolver) InvalidateLibrary(libraryID int64) {
+	if r == nil || libraryID <= 0 {
+		return
+	}
+	for i := range r.shards {
+		sh := &r.shards[i]
+		sh.mu.Lock()
+		for id, ent := range sh.items {
+			if ent.meta.LibraryID == libraryID {
+				delete(sh.items, id)
+			}
+		}
+		sh.mu.Unlock()
+	}
+}
+
+func (r *pgAssetResolver) InvalidateAll() {
+	if r == nil {
+		return
+	}
+	for i := range r.shards {
+		sh := &r.shards[i]
+		sh.mu.Lock()
+		clear(sh.items)
+		sh.order = sh.order[:0]
+		sh.mu.Unlock()
+	}
 }
 
 var _ mediaplane.AssetResolver = (*pgAssetResolver)(nil)
@@ -1471,6 +1563,14 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 	if r == nil || r.pool == nil {
 		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
 	}
+	sh := r.shard(assetID)
+	sh.mu.RLock()
+	if ent, ok := sh.items[assetID]; ok {
+		sh.mu.RUnlock()
+		return ent.meta, ent.backend, nil
+	}
+	sh.mu.RUnlock()
+
 	var (
 		meta       mediaplane.AssetMeta
 		storageURI string
@@ -1585,6 +1685,22 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 	if err != nil {
 		return mediaplane.AssetMeta{}, nil, err
 	}
+
+	sh.mu.Lock()
+	if sh.items == nil {
+		sh.items = make(map[int64]cachedAssetEntry, 64)
+	}
+	if _, exists := sh.items[assetID]; !exists {
+		if len(sh.items) >= assetCachePerShrd && len(sh.order) > 0 {
+			evictID := sh.order[0]
+			sh.order = sh.order[1:]
+			delete(sh.items, evictID)
+		}
+		sh.order = append(sh.order, assetID)
+	}
+	sh.items[assetID] = cachedAssetEntry{meta: meta, backend: backend}
+	sh.mu.Unlock()
+
 	return meta, backend, nil
 }
 

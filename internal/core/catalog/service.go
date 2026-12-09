@@ -22,8 +22,9 @@ type Repository interface {
 // Service combines the sharded Copy-on-Write CQRS Index with Repository fallbacks
 // to serve protocol-neutral catalog queries.
 type Service struct {
-	index *Index
-	repo  Repository
+	index       *Index
+	repo        Repository
+	detailCache *detailCache
 }
 
 // NewService creates a catalog Service backed by idx and repo.
@@ -32,8 +33,23 @@ func NewService(idx *Index, repo Repository) *Service {
 		idx = NewIndex(DefaultIndexConfig())
 	}
 	return &Service{
-		index: idx,
-		repo:  repo,
+		index:       idx,
+		repo:        repo,
+		detailCache: newDetailCache(defaultDetailCacheCap),
+	}
+}
+
+// InvalidateDetail evicts a single item's cached ItemDetail on catalog delta events.
+func (s *Service) InvalidateDetail(itemID int64) {
+	if s != nil && s.detailCache != nil {
+		s.detailCache.InvalidateItem(itemID)
+	}
+}
+
+// InvalidateLibraryDetails evicts all cached ItemDetails belonging to libraryID.
+func (s *Service) InvalidateLibraryDetails(libraryID int64) {
+	if s != nil && s.detailCache != nil {
+		s.detailCache.InvalidateLibrary(libraryID)
 	}
 }
 
@@ -58,6 +74,9 @@ func (s *Service) RefreshAll(ctx context.Context) error {
 		}
 		s.index.ReplaceLibrary(data)
 	}
+	if s.detailCache != nil {
+		s.detailCache.InvalidateAll()
+	}
 	return nil
 }
 
@@ -71,6 +90,9 @@ func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 		return err
 	}
 	s.index.ReplaceLibrary(data)
+	if s.detailCache != nil {
+		s.detailCache.InvalidateLibrary(libraryID)
+	}
 	return nil
 }
 
@@ -570,24 +592,37 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 	return out, nil
 }
 
-// GetDetail performs on-demand ItemDetail hydration from Repository while enforcing
-// UserAccess policies and overlaying live UserState from the active-user LRU.
+// GetDetail performs on-demand ItemDetail hydration backed by a bounded sharded
+// LRU cache invalidated on catalog deltas, while always enforcing UserAccess
+// policies and overlaying live UserState from the active-user LRU.
 func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64) (*ItemDetail, error) {
 	if s.repo == nil {
 		return nil, ErrNotFound
 	}
-	detail, err := s.repo.GetItemDetail(ctx, itemID)
-	if err != nil {
-		return nil, err
+	var detail *ItemDetail
+	if s.detailCache != nil {
+		if cached, ok := s.detailCache.Get(itemID); ok {
+			detail = cached
+		}
 	}
 	if detail == nil {
-		return nil, ErrNotFound
-	}
-
-	if len(detail.Tags) == 0 && len(detail.ItemSummary.Tags) > 0 {
-		detail.Tags = detail.ItemSummary.Tags
-	} else if len(detail.ItemSummary.Tags) == 0 && len(detail.Tags) > 0 {
-		detail.ItemSummary.Tags = detail.Tags
+		loaded, err := s.repo.GetItemDetail(ctx, itemID)
+		if err != nil {
+			return nil, err
+		}
+		if loaded == nil {
+			return nil, ErrNotFound
+		}
+		if len(loaded.Tags) == 0 && len(loaded.ItemSummary.Tags) > 0 {
+			loaded.Tags = loaded.ItemSummary.Tags
+		} else if len(loaded.ItemSummary.Tags) == 0 && len(loaded.Tags) > 0 {
+			loaded.ItemSummary.Tags = loaded.Tags
+		}
+		if s.detailCache != nil {
+			s.detailCache.Set(loaded)
+		}
+		cp := *loaded
+		detail = &cp
 	}
 
 	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
