@@ -31,6 +31,17 @@ const (
 	// MediaTicketQueryParam is the query parameter carrying signed Goby media tickets.
 	MediaTicketQueryParam = "goby_ticket"
 
+	// TranscodeOutputModeSingle writes a single container artifact (default).
+	TranscodeOutputModeSingle = ""
+	// TranscodeOutputModeHLSFMP4 writes an HLS v7 fragmented MP4 playlist
+	// (main.m3u8), initialization segment (init.mp4), and media segments
+	// (seg%05d.m4s) inside the lease artifact directory.
+	TranscodeOutputModeHLSFMP4 = "hls_fmp4"
+
+	defaultHLSSegmentSeconds = 3
+	minHLSSegmentSeconds     = 1
+	maxHLSSegmentSeconds     = 10
+
 	maxArtifactNameLength  = 128
 	maxStderrCaptureBytes  = 32 << 10
 	maxAnalysisOutputBytes = 16 << 20
@@ -65,6 +76,8 @@ type JobExecutor interface {
 // accepted on the wire.
 type TranscodePlan struct {
 	Container       string  `json:"container,omitempty"`
+	OutputMode      string  `json:"output_mode,omitempty"`
+	SegmentSeconds  int     `json:"segment_seconds,omitempty"`
 	VideoCodec      string  `json:"video_codec,omitempty"`
 	VideoCodecAlt   string  `json:"VideoCodec,omitempty"`
 	AudioCodec      string  `json:"audio_codec,omitempty"`
@@ -289,11 +302,20 @@ func (e *FFmpegExecutor) executeTranscode(ctx context.Context, req workerproto.J
 	}
 
 	if err := runFFmpegWithProgress(ctx, e.ffmpegPath, args, totalDuration, progress); err != nil {
-		_ = os.Remove(outputPath)
+		if plan.OutputMode == TranscodeOutputModeHLSFMP4 {
+			removeHLSArtifacts(artifactDir)
+		} else {
+			_ = os.Remove(outputPath)
+		}
 		return err
 	}
 
-	if err := verifyArtifactBounds(artifactDir, plan.OutputFilename, e.maxArtifactBytes); err != nil {
+	if plan.OutputMode == TranscodeOutputModeHLSFMP4 {
+		if err := verifyHLSArtifactBounds(artifactDir, e.maxArtifactBytes); err != nil {
+			removeHLSArtifacts(artifactDir)
+			return err
+		}
+	} else if err := verifyArtifactBounds(artifactDir, plan.OutputFilename, e.maxArtifactBytes); err != nil {
 		_ = os.Remove(outputPath)
 		return err
 	}
@@ -542,22 +564,43 @@ func (e *FFmpegExecutor) buildTranscodeArgs(plan TranscodePlan, inputTarget, pro
 		}
 	}
 
-	switch plan.Container {
-	case "fmp4":
-		args = append(args, "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4")
-	case "mp4":
-		args = append(args, "-movflags", "+faststart", "-f", "mp4")
-	case "mkv", "matroska":
-		args = append(args, "-f", "matroska")
-	case "mpegts", "ts":
-		args = append(args, "-f", "mpegts")
-	case "webm":
-		args = append(args, "-f", "webm")
+	switch plan.OutputMode {
+	case TranscodeOutputModeSingle:
+		switch plan.Container {
+		case "fmp4":
+			args = append(args, "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4")
+		case "mp4":
+			args = append(args, "-movflags", "+faststart", "-f", "mp4")
+		case "mkv", "matroska":
+			args = append(args, "-f", "matroska")
+		case "mpegts", "ts":
+			args = append(args, "-f", "mpegts")
+		case "webm":
+			args = append(args, "-f", "webm")
+		default:
+			return nil, fmt.Errorf("%w: unsupported container %q", ErrInvalidPlan, plan.Container)
+		}
+		args = append(args, "-progress", "pipe:1", "-y", outputPath)
+	case TranscodeOutputModeHLSFMP4:
+		if filepath.Base(outputPath) != "main.m3u8" {
+			return nil, fmt.Errorf("%w: hls_fmp4 output path must end with main.m3u8", ErrInvalidPlan)
+		}
+		segSeconds := clampHLSSegmentSeconds(plan.SegmentSeconds)
+		segPattern := filepath.Join(filepath.Dir(outputPath), "seg%05d.m4s")
+		args = append(args,
+			"-progress", "pipe:1",
+			"-y",
+			"-f", "hls",
+			"-hls_segment_type", "fmp4",
+			"-hls_fmp4_init_filename", "init.mp4",
+			"-hls_time", strconv.Itoa(segSeconds),
+			"-hls_playlist_type", "vod",
+			"-hls_segment_filename", segPattern,
+			outputPath,
+		)
 	default:
-		return nil, fmt.Errorf("%w: unsupported container %q", ErrInvalidPlan, plan.Container)
+		return nil, fmt.Errorf("%w: unsupported output_mode %q", ErrInvalidPlan, plan.OutputMode)
 	}
-
-	args = append(args, "-progress", "pipe:1", "-y", outputPath)
 	return args, nil
 }
 
@@ -629,9 +672,29 @@ func parseTranscodePlan(raw json.RawMessage, requiredBackend, requiredEncoder st
 	if plan.AudioCodec == "" && plan.AudioCodecAlt != "" {
 		plan.AudioCodec = plan.AudioCodecAlt
 	}
+	plan.OutputMode = strings.ToLower(strings.TrimSpace(plan.OutputMode))
+	switch plan.OutputMode {
+	case TranscodeOutputModeSingle, TranscodeOutputModeHLSFMP4:
+	default:
+		return TranscodePlan{}, fmt.Errorf("%w: unsupported output_mode %q", ErrInvalidPlan, plan.OutputMode)
+	}
+
+	if plan.SegmentSeconds < 0 {
+		return TranscodePlan{}, fmt.Errorf("%w: segment_seconds out of bounds", ErrInvalidPlan)
+	}
+	if plan.OutputMode == TranscodeOutputModeHLSFMP4 {
+		plan.SegmentSeconds = clampHLSSegmentSeconds(plan.SegmentSeconds)
+	} else if plan.SegmentSeconds > maxHLSSegmentSeconds {
+		plan.SegmentSeconds = maxHLSSegmentSeconds
+	}
+
 	plan.Container = strings.ToLower(strings.TrimSpace(plan.Container))
 	if plan.Container == "" {
-		plan.Container = "mp4"
+		if plan.OutputMode == TranscodeOutputModeHLSFMP4 {
+			plan.Container = "fmp4"
+		} else {
+			plan.Container = "mp4"
+		}
 	}
 	switch plan.Container {
 	case "mp4", "fmp4", "mkv", "matroska", "mpegts", "ts", "webm":
@@ -691,7 +754,14 @@ func parseTranscodePlan(raw json.RawMessage, requiredBackend, requiredEncoder st
 		}
 	}
 
-	if plan.OutputFilename == "" {
+	if plan.OutputMode == TranscodeOutputModeHLSFMP4 {
+		if plan.OutputFilename == "" {
+			plan.OutputFilename = "main.m3u8"
+		}
+		if plan.OutputFilename != "main.m3u8" {
+			return TranscodePlan{}, fmt.Errorf("%w: hls_fmp4 output_filename must be main.m3u8", ErrInvalidPlan)
+		}
+	} else if plan.OutputFilename == "" {
 		plan.OutputFilename = defaultOutputFilename(plan.Container)
 	}
 	if err := ValidateArtifactName(plan.OutputFilename); err != nil {
@@ -960,6 +1030,73 @@ func verifyArtifactBounds(artifactDir, name string, maxBytes int64) error {
 		return ErrArtifactTooLarge
 	}
 	return nil
+}
+
+func clampHLSSegmentSeconds(segSeconds int) int {
+	if segSeconds == 0 {
+		return defaultHLSSegmentSeconds
+	}
+	if segSeconds < minHLSSegmentSeconds {
+		return minHLSSegmentSeconds
+	}
+	if segSeconds > maxHLSSegmentSeconds {
+		return maxHLSSegmentSeconds
+	}
+	return segSeconds
+}
+
+func verifyHLSArtifactBounds(artifactDir string, maxTotalBytes int64) error {
+	root, err := os.OpenRoot(artifactDir)
+	if err != nil {
+		return fmt.Errorf("%w: open artifact root", ErrExecutionFailed)
+	}
+	defer root.Close()
+
+	entries, err := os.ReadDir(artifactDir)
+	if err != nil {
+		return fmt.Errorf("%w: read artifact directory", ErrExecutionFailed)
+	}
+	var (
+		hasPlaylist bool
+		totalBytes  int64
+	)
+	for _, entry := range entries {
+		name := entry.Name()
+		if err := ValidateArtifactName(name); err != nil {
+			return err
+		}
+		info, err := root.Lstat(name)
+		if err != nil {
+			return fmt.Errorf("%w: stat output artifact", ErrExecutionFailed)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: output artifact is not a regular file", ErrInvalidArtifactName)
+		}
+		totalBytes += info.Size()
+		if totalBytes > maxTotalBytes {
+			return ErrArtifactTooLarge
+		}
+		if name == "main.m3u8" {
+			hasPlaylist = true
+		}
+	}
+	if !hasPlaylist {
+		return fmt.Errorf("%w: main.m3u8 output artifact missing", ErrExecutionFailed)
+	}
+	return nil
+}
+
+func removeHLSArtifacts(artifactDir string) {
+	entries, err := os.ReadDir(artifactDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if ValidateArtifactName(name) == nil {
+			_ = os.Remove(filepath.Join(artifactDir, name))
+		}
+	}
 }
 
 func writeArtifactFile(artifactDir, name string, data []byte, maxBytes int64) error {

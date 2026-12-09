@@ -1199,3 +1199,121 @@ shutdown:
 		t.Fatalf("unregisterCount = %d, want 1", unregisterCount)
 	}
 }
+
+func TestTranscodePlanHLSFMP4Mode(t *testing.T) {
+	exec := NewFFmpegExecutor(FFmpegExecutorConfig{
+		FFmpegPath:  "/usr/bin/ffmpeg",
+		VAAPIDevice: "/dev/dri/renderD128",
+	})
+
+	t.Run("defaults segment_seconds to 3 and output_filename to main.m3u8", func(t *testing.T) {
+		plan, err := parseTranscodePlan(
+			json.RawMessage(`{"output_mode":"hls_fmp4","video_codec":"h264","audio_codec":"aac","video_bitrate_kbps":2500,"audio_bitrate_kbps":128,"width":1280,"height":720}`),
+			workerproto.BackendVAAPI,
+			"h264_vaapi",
+		)
+		if err != nil {
+			t.Fatalf("parseTranscodePlan hls_fmp4: %v", err)
+		}
+		if plan.OutputMode != TranscodeOutputModeHLSFMP4 {
+			t.Fatalf("OutputMode = %q, want %q", plan.OutputMode, TranscodeOutputModeHLSFMP4)
+		}
+		if plan.SegmentSeconds != 3 {
+			t.Fatalf("SegmentSeconds = %d, want 3", plan.SegmentSeconds)
+		}
+		if plan.OutputFilename != "main.m3u8" {
+			t.Fatalf("OutputFilename = %q, want main.m3u8", plan.OutputFilename)
+		}
+
+		artifactDir := t.TempDir()
+		outPath, err := safeArtifactPath(artifactDir, plan.OutputFilename)
+		if err != nil {
+			t.Fatalf("safeArtifactPath: %v", err)
+		}
+		args, err := exec.buildTranscodeArgs(plan, "/tmp/src.media", "file", outPath)
+		if err != nil {
+			t.Fatalf("buildTranscodeArgs hls_fmp4: %v", err)
+		}
+
+		joined := strings.Join(args, " ")
+		wantSeq := []string{
+			"-f", "hls",
+			"-hls_segment_type", "fmp4",
+			"-hls_fmp4_init_filename", "init.mp4",
+			"-hls_time", "3",
+			"-hls_playlist_type", "vod",
+			"-hls_segment_filename", filepath.Join(filepath.Dir(outPath), "seg%05d.m4s"),
+			outPath,
+		}
+		wantJoined := strings.Join(wantSeq, " ")
+		if !strings.Contains(joined, wantJoined) {
+			t.Fatalf("buildTranscodeArgs missing expected HLS fMP4 sequence:\ngot:  %s\nwant: %s", joined, wantJoined)
+		}
+		if !strings.Contains(joined, "-vaapi_device /dev/dri/renderD128") || !strings.Contains(joined, "-c:v h264_vaapi") {
+			t.Fatalf("expected VAAPI args in %s", joined)
+		}
+	})
+
+	t.Run("clamps segment_seconds into [1, 10] and rejects invalid modes", func(t *testing.T) {
+		clampedHigh, err := parseTranscodePlan(json.RawMessage(`{"output_mode":"hls_fmp4","segment_seconds":42}`), "", "")
+		if err != nil {
+			t.Fatalf("parseTranscodePlan clamp high: %v", err)
+		}
+		if clampedHigh.SegmentSeconds != 10 {
+			t.Fatalf("SegmentSeconds = %d, want 10", clampedHigh.SegmentSeconds)
+		}
+
+		exactOne, err := parseTranscodePlan(json.RawMessage(`{"output_mode":"hls_fmp4","segment_seconds":1}`), "", "")
+		if err != nil {
+			t.Fatalf("parseTranscodePlan segment_seconds=1: %v", err)
+		}
+		if exactOne.SegmentSeconds != 1 {
+			t.Fatalf("SegmentSeconds = %d, want 1", exactOne.SegmentSeconds)
+		}
+
+		if _, err := parseTranscodePlan(json.RawMessage(`{"output_mode":"hls_fmp4","segment_seconds":-2}`), "", ""); !errors.Is(err, ErrInvalidPlan) {
+			t.Fatalf("negative segment_seconds err = %v, want ErrInvalidPlan", err)
+		}
+		if _, err := parseTranscodePlan(json.RawMessage(`{"output_mode":"dash"}`), "", ""); !errors.Is(err, ErrInvalidPlan) {
+			t.Fatalf("unsupported output_mode err = %v, want ErrInvalidPlan", err)
+		}
+		if _, err := parseTranscodePlan(json.RawMessage(`{"output_mode":"hls_fmp4","output_filename":"other.m3u8"}`), "", ""); !errors.Is(err, ErrInvalidPlan) {
+			t.Fatalf("non-main.m3u8 output_filename err = %v, want ErrInvalidPlan", err)
+		}
+	})
+
+	t.Run("single-file mode remains untouched", func(t *testing.T) {
+		plan, err := parseTranscodePlan(json.RawMessage(`{"container":"fmp4","video_codec":"h264","audio_codec":"aac"}`), "", "")
+		if err != nil {
+			t.Fatalf("parseTranscodePlan single-file: %v", err)
+		}
+		if plan.OutputMode != TranscodeOutputModeSingle || plan.OutputFilename != "output.mp4" {
+			t.Fatalf("unexpected single-file plan: %+v", plan)
+		}
+		outPath := filepath.Join(t.TempDir(), "output.mp4")
+		args, err := exec.buildTranscodeArgs(plan, "/tmp/src.media", "file", outPath)
+		if err != nil {
+			t.Fatalf("buildTranscodeArgs single-file: %v", err)
+		}
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "-f hls") || !strings.Contains(joined, "-movflags frag_keyframe+empty_moov+default_base_moof -f mp4") {
+			t.Fatalf("single-file args unexpectedly altered: %s", joined)
+		}
+	})
+
+	t.Run("verifyHLSArtifactBounds enforces main.m3u8 presence and total byte cap", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := verifyHLSArtifactBounds(dir, 1024); !errors.Is(err, ErrExecutionFailed) {
+			t.Fatalf("missing main.m3u8 err = %v, want ErrExecutionFailed", err)
+		}
+		_ = os.WriteFile(filepath.Join(dir, "main.m3u8"), []byte("#EXTM3U\n"), 0600)
+		_ = os.WriteFile(filepath.Join(dir, "init.mp4"), bytes.Repeat([]byte("a"), 100), 0600)
+		_ = os.WriteFile(filepath.Join(dir, "seg00000.m4s"), bytes.Repeat([]byte("b"), 100), 0600)
+		if err := verifyHLSArtifactBounds(dir, 512); err != nil {
+			t.Fatalf("valid HLS artifacts failed bounds check: %v", err)
+		}
+		if err := verifyHLSArtifactBounds(dir, 150); !errors.Is(err, ErrArtifactTooLarge) {
+			t.Fatalf("oversized HLS artifacts err = %v, want ErrArtifactTooLarge", err)
+		}
+	})
+}

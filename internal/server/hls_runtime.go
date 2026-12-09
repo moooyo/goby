@@ -171,6 +171,7 @@ type hlsRuntime struct {
 	nativeIndex              *hlsruntime.NativeIndexCache
 	nativeSegments           *hlsruntime.NativeSegmentRing
 	pipeFMP4                 *hlsPipeFMP4Runtime
+	remoteWorker             *hlsRemoteWorkerRuntime
 }
 
 func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
@@ -228,7 +229,8 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 		generatedWindowsEnabled: server.cfg.Transcoding.GeneratedHLSWindows,
 		nativeIndex:             hlsruntime.NewNativeIndexCache(),
 		nativeSegments:          hlsruntime.NewNativeSegmentRing(),
-		pipeFMP4:                newHLSPipeFMP4Runtime()}
+		pipeFMP4:                newHLSPipeFMP4Runtime(),
+		remoteWorker:            newHLSRemoteWorkerRuntime()}
 	runtime.verify = server.authorizeHLS
 	runtime.verifyCached = server.authorizeHLSCached
 	runtime.workers.Add(1)
@@ -450,6 +452,7 @@ func (h *hlsRuntime) retireLocked(session *hlsSession) {
 		h.releaseProducer(session.key.scope, producer)
 	}
 	h.pipeFMP4.stopSessionAsync(session.id)
+	h.remoteWorker.stopSessionAsync(session.id)
 	// Pending workers and source loans retain their independent descendants.
 	// Releasing the registry parent never stands in for their actual join.
 	session.playbackReference.release()
@@ -504,6 +507,7 @@ func (h *hlsRuntime) cancelCredential(authID string) {
 	}
 	h.cancelMatching(authID, "")
 	h.pipeFMP4.stopPlaybackAsync(authID, "")
+	h.remoteWorker.stopPlaybackAsync(authID, "")
 	h.mu.RLock()
 	manager := h.manager
 	h.mu.RUnlock()
@@ -520,6 +524,7 @@ func (h *hlsRuntime) cancelPlayback(authID, playID string) {
 	}
 	h.cancelMatching(authID, playID)
 	h.pipeFMP4.stopPlaybackAsync(authID, playID)
+	h.remoteWorker.stopPlaybackAsync(authID, playID)
 	h.mu.RLock()
 	manager := h.manager
 	h.mu.RUnlock()
@@ -1098,6 +1103,7 @@ func (h *hlsRuntime) maintainSessions(cycle context.Context, sessions []*hlsSess
 		idle := time.Since(session.accessed) > hlsIdleTTL
 		active := !session.closed && (len(session.producers) > 0 ||
 			h.pipeFMP4.hasSession(session.id) ||
+			h.remoteWorker.hasSession(session.id) ||
 			(session.windowGraph != nil && !session.windowGraph.fallback && session.windowGraph.published && len(session.windowGraph.slots) > 0))
 		checked := session.maintenanceChecked
 		session.mu.Unlock()
@@ -1205,6 +1211,15 @@ func (h *hlsRuntime) pipeFMP4Metrics() hlsPipeFMP4MetricsSnapshot {
 	return h.pipeFMP4.metrics()
 }
 
+// remoteWorkerMetrics returns a zero-I/O point-in-time snapshot of the remote
+// worker HLS transcode offload counters.
+func (h *hlsRuntime) remoteWorkerMetrics() hlsRemoteWorkerMetricsSnapshot {
+	if h == nil {
+		return hlsRemoteWorkerMetricsSnapshot{}
+	}
+	return h.remoteWorker.metrics()
+}
+
 // invalidateNativeRemuxSource evicts all cached native remux indices and
 // segments belonging to sourceIdentity.
 func (h *hlsRuntime) invalidateNativeRemuxSource(sourceIdentity string) {
@@ -1235,6 +1250,9 @@ func (h *hlsRuntime) Close(ctx context.Context) error {
 				h.retire(session)
 			}
 			h.initializationBudget.close()
+			if h.remoteWorker != nil {
+				_ = h.remoteWorker.Close(context.Background())
+			}
 			if h.pipeFMP4 != nil {
 				_ = h.pipeFMP4.Close(context.Background())
 			}

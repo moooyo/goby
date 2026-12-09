@@ -302,6 +302,18 @@ func (s *Server) renderOpenMetrics() string {
 		fmt.Fprintf(&b, "goby_hls_pipe_fmp4_fallbacks_total %d\n", pipeMetrics.Fallbacks)
 		fmt.Fprintf(&b, "# HELP goby_hls_pipe_fmp4_bytes_served_total Cumulative bytes served from pipe fMP4 RAM segment rings.\n# TYPE goby_hls_pipe_fmp4_bytes_served_total counter\n")
 		fmt.Fprintf(&b, "goby_hls_pipe_fmp4_bytes_served_total %d\n", pipeMetrics.BytesServed)
+
+		remoteMetrics := s.hls.remoteWorkerMetrics()
+		fmt.Fprintf(&b, "# HELP goby_hls_remote_worker_dispatched_total Cumulative HLS transcode jobs dispatched to remote workers.\n# TYPE goby_hls_remote_worker_dispatched_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_remote_worker_dispatched_total %d\n", remoteMetrics.Dispatched)
+		fmt.Fprintf(&b, "# HELP goby_hls_remote_worker_active Currently active remote worker HLS transcode sessions.\n# TYPE goby_hls_remote_worker_active gauge\n")
+		fmt.Fprintf(&b, "goby_hls_remote_worker_active %d\n", remoteMetrics.Active)
+		fmt.Fprintf(&b, "# HELP goby_hls_remote_worker_artifacts_served_total Cumulative HLS artifacts served from remote workers.\n# TYPE goby_hls_remote_worker_artifacts_served_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_remote_worker_artifacts_served_total %d\n", remoteMetrics.ArtifactsServed)
+		fmt.Fprintf(&b, "# HELP goby_hls_remote_worker_fallbacks_total Cumulative remote worker HLS offload attempts that fell back to local transcoding.\n# TYPE goby_hls_remote_worker_fallbacks_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_remote_worker_fallbacks_total %d\n", remoteMetrics.Fallbacks)
+		fmt.Fprintf(&b, "# HELP goby_hls_remote_worker_errors_total Cumulative remote worker HLS execution or artifact fetch errors.\n# TYPE goby_hls_remote_worker_errors_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_remote_worker_errors_total %d\n", remoteMetrics.Errors)
 	}
 
 	// Stream / subtitle admission slots
