@@ -718,7 +718,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 		t.Fatalf("Tier 2 hybrid master unexpected body: %s", hybridBody)
 	}
 
-	// Tier 3: Windowed Transcode (bitrate cap forces downscale -> /transcode/{profile}/main.m3u8).
+	// Tier 3: Windowed Transcode (bitrate cap forces downscale -> /transcode/{profile}/master.m3u8).
 	resp = doReq(http.MethodPost, "/emby/Items/"+movieHex+"/PlaybackInfo", playbackInfoRequest{
 		MaxStreamingBitrate: 1_500_000,
 		DeviceProfile: &embyDeviceProfile{
@@ -734,7 +734,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	var pb3 playbackInfoResponse
 	decodeJSON(t, resp, &pb3)
 	transcodeURL := pb3.MediaSources[0].TranscodingURL
-	if !strings.Contains(transcodeURL, fmt.Sprintf("/media/v1/assets/%d/transcode/", movieAssetID)) || !strings.Contains(transcodeURL, "main.m3u8?ticket=") {
+	if !strings.Contains(transcodeURL, fmt.Sprintf("/media/v1/assets/%d/transcode/", movieAssetID)) || !strings.Contains(transcodeURL, "master.m3u8?ticket=") {
 		t.Fatalf("Tier 3 unexpected TranscodingUrl: %q", transcodeURL)
 	}
 
@@ -763,12 +763,24 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	}
 	resp = doReq(http.MethodGet, transcodeURL, nil, nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET Tier 3 transcode playlist status = %d, want 200", resp.StatusCode)
+		t.Fatalf("GET Tier 3 transcode master status = %d, want 200", resp.StatusCode)
 	}
 	tcBody, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if !strings.Contains(string(tcBody), "#EXTM3U") || !strings.Contains(string(tcBody), "seg/0.m4s") {
-		t.Fatalf("Tier 3 transcode playlist unexpected body: %s", tcBody)
+	if !strings.Contains(string(tcBody), "#EXTM3U") ||
+		!strings.Contains(string(tcBody), "#EXT-X-STREAM-INF") ||
+		!strings.Contains(string(tcBody), `CODECS="`) {
+		t.Fatalf("Tier 3 transcode master unexpected body: %s", tcBody)
+	}
+	tcMediaURL := strings.Replace(transcodeURL, "/master.m3u8?", "/main.m3u8?", 1)
+	resp = doReq(http.MethodGet, tcMediaURL, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET Tier 3 transcode media playlist status = %d, want 200", resp.StatusCode)
+	}
+	tcMediaBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(tcMediaBody), "#EXTM3U") || !strings.Contains(string(tcMediaBody), "seg/0.m4s") {
+		t.Fatalf("Tier 3 transcode media playlist unexpected body: %s", tcMediaBody)
 	}
 
 	// --- Step F: Direct in-process zero-copy stream & image delivery (NO HTTP 302!) ---
@@ -1820,7 +1832,7 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 	if !ok {
 		t.Fatalf("unexpected TranscodingURL %q", tcURL)
 	}
-	profileHash, _, ok := strings.Cut(rest, "/main.m3u8")
+	profileHash, _, ok := strings.Cut(rest, "/master.m3u8")
 	if !ok || profileHash == "" {
 		t.Fatalf("could not extract profileHash from %q", tcURL)
 	}

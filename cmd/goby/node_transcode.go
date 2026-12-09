@@ -1,0 +1,537 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	adminapi "github.com/moooyo/goby/internal/api/admin"
+	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+// --- Adapter: compute.Scheduler -> mediaplane.TranscodeProvider ---
+
+type poolBusyError struct {
+	err           error
+	retryAfterSec int
+}
+
+func (e poolBusyError) Error() string          { return e.err.Error() }
+func (e poolBusyError) Unwrap() error          { return e.err }
+func (e poolBusyError) PoolExhausted() bool    { return true }
+func (e poolBusyError) RetryAfterSeconds() int { return e.retryAfterSec }
+
+type schedulerTranscodeAdapter struct {
+	scheduler   *compute.Scheduler
+	blobs       blob.Store
+	ffmpegBin   string
+	internalURL string
+	signer      *ticket.Signer
+	now         func() time.Time
+}
+
+var _ mediaplane.TranscodeProvider = (*schedulerTranscodeAdapter)(nil)
+
+func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
+	if a.scheduler == nil {
+		return nil, mediaplane.ErrNoTranscoder
+	}
+
+	inputPath := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
+	segReq := compute.SegmentRequest{
+		SessionID:       req.Claims.SessionID,
+		AssetID:         req.Asset.AssetID,
+		MediaRevision:   req.Asset.MediaRevision,
+		ProfileHash:     req.ProfileHash,
+		Track:           req.Track,
+		SegmentIndex:    req.SegmentIndex,
+		GridDurationMS:  req.GridMS,
+		TotalDurationMS: req.Asset.DurationMS,
+		Mode:            req.Mode,
+		SegmentSchedule: req.SegmentSchedule,
+	}
+
+	// Mint a short-lived internal read-only HTTP Range URL when InternalURL is
+	// configured so stateless remote goby-worker nodes can seek exotic (~5%)
+	// containers without mounting media volumes.
+	if a.internalURL != "" && a.signer != nil && req.Asset.AssetID > 0 {
+		now := time.Now().UTC()
+		if a.now != nil {
+			now = a.now().UTC()
+		}
+		claims := req.Claims
+		claims.AssetID = req.Asset.AssetID
+		claims.MediaRevision = req.Asset.MediaRevision
+		claims.AllowedPrefix = fmt.Sprintf("/media/v1/assets/%d/", req.Asset.AssetID)
+		if tok, _, err := a.signer.Sign(claims, now, ticket.InternalTTL); err == nil {
+			segReq.SourceRangeURL = fmt.Sprintf("%s/media/v1/assets/%d/direct?%s=%s",
+				a.internalURL, req.Asset.AssetID, ticket.QueryParam, url.QueryEscape(tok))
+		}
+	}
+
+	// Prefer true Demux-at-Edge bounded GOP window streaming from mediaplane
+	// when available; only fall back to whole-file OpenRange if neither a local
+	// POSIX path nor an internal HTTP Range URL exists.
+	if req.DemuxWindowReader != nil {
+		segReq.DemuxWindowReader = req.DemuxWindowReader
+		segReq.DemuxInputFormat = req.DemuxInputFormat
+		segReq.DemuxRemapped = true
+		if inputPath == "" {
+			inputPath = "pipe:0"
+		}
+	} else if req.Backend != nil && (inputPath == "" || segReq.SourceRangeURL == "") {
+		backend := req.Backend
+		relPath := req.Asset.RelPath
+		segReq.DemuxWindowReader = func(readCtx context.Context, _, _ int64) (io.ReadCloser, error) {
+			return backend.OpenRange(readCtx, relPath, 0, 0)
+		}
+		if inputPath == "" {
+			inputPath = "pipe:0"
+		}
+	}
+
+	switch req.Mode {
+	case mediaplane.TranscodeModeAudioCMAF:
+		audioCodec := "aac"
+		channels := 2
+		if req.Spec != nil {
+			if req.Spec.AudioCodec != "" {
+				audioCodec = req.Spec.AudioCodec
+			}
+			if req.Spec.AudioChannels > 0 {
+				channels = req.Spec.AudioChannels
+			}
+		} else if strings.Contains(strings.ToLower(req.ProfileHash), "opus") {
+			audioCodec = "opus"
+		}
+		audioIdx := req.AudioTrackIdx
+		if audioIdx < 0 {
+			audioIdx = 0
+		}
+		segReq.AudioSpec = &ffmpeg.AudioTranscodeSpec{
+			Input:             inputPath,
+			AudioStreamIndex:  audioIdx,
+			AudioCodec:        audioCodec,
+			Channels:          channels,
+			StartMS:           req.StartMS,
+			SegmentDurationMS: req.GridMS,
+		}
+	case mediaplane.TranscodeModeWindowCMAF:
+		vcodec, acodec, w, h, bps := inferTranscodeProfile(req.ProfileHash)
+		targetBitDepth := 8
+		audioChannels := 2
+		audioIdx := req.AudioTrackIdx
+		burnSubPath := ""
+
+		if req.Spec != nil {
+			if req.Spec.VideoCodec != "" {
+				vcodec = req.Spec.VideoCodec
+			}
+			if req.Spec.AudioCodec != "" {
+				acodec = req.Spec.AudioCodec
+			}
+			if req.Spec.TargetWidth > 0 {
+				w = req.Spec.TargetWidth
+			}
+			if req.Spec.TargetHeight > 0 {
+				h = req.Spec.TargetHeight
+			}
+			if req.Spec.VideoBitrateBPS > 0 {
+				bps = req.Spec.VideoBitrateBPS
+			}
+			if req.Spec.AudioChannels > 0 {
+				audioChannels = req.Spec.AudioChannels
+			}
+			if req.Spec.TargetBitDepth > 0 {
+				targetBitDepth = req.Spec.TargetBitDepth
+			}
+			if req.Spec.SelectedAudioIdx >= 0 {
+				audioIdx = req.Spec.SelectedAudioIdx
+			}
+			if req.Spec.BurnSubtitleIdx >= 0 {
+				if p, bErr := a.materializeBurnSubtitle(ctx, req.Asset.Subtitles, req.Spec.BurnSubtitleIdx); bErr == nil && p != "" {
+					burnSubPath = p
+					// Subtitle burn-in references a local materialized file on this node.
+					segReq.DemuxWindowReader = nil
+					segReq.DemuxInputFormat = ""
+					segReq.DemuxRemapped = false
+					segReq.SourceRangeURL = ""
+				}
+			}
+		} else if strings.Contains(strings.ToLower(req.ProfileHash), "10bit") && (vcodec == "hevc" || vcodec == "av1") {
+			targetBitDepth = 10
+		}
+
+		wSpec := &ffmpeg.WindowTranscodeSpec{
+			Input:            inputPath,
+			VideoStreamIndex: 0,
+			AudioStreamIndex: audioIdx,
+			StartMS:          req.StartMS,
+			GridDurationMS:   req.GridMS,
+			VideoCodec:       vcodec,
+			TargetWidth:      w,
+			TargetHeight:     h,
+			VideoBitrateBPS:  bps,
+			TargetBitDepth:   targetBitDepth,
+			AudioCodec:       acodec,
+			AudioChannels:    audioChannels,
+			BurnSubtitlePath: burnSubPath,
+		}
+		if v := req.Asset.Video; v != nil {
+			wSpec.VideoStreamIndex = v.Index
+			wSpec.SourceCodec = v.Codec
+			wSpec.SourceBitDepth = v.BitDepth
+			wSpec.SourceChroma = v.Chroma
+			wSpec.SourceHDR = classifySourceHDR(v.ColorTransfer, v.DVProfile)
+		}
+		segReq.WindowSpec = wSpec
+	default:
+		return nil, mediaplane.ErrInvalidRequest
+	}
+
+	data, err := a.scheduler.FetchSegment(ctx, segReq)
+	if err != nil {
+		if errors.Is(err, compute.ErrPoolBusy) {
+			return nil, poolBusyError{err: err, retryAfterSec: 2}
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
+// materializeBurnSubtitle writes a content-addressed subtitle blob into a
+// deterministic temp cache path under os.TempDir() (writable tmpfs even on
+// read-only OCI containers) so FFmpeg's subtitles filter can burn it in.
+func (a *schedulerTranscodeAdapter) materializeBurnSubtitle(ctx context.Context, subs []mediaplane.SubtitleMeta, subIdx int) (string, error) {
+	if a.blobs == nil || subIdx < 0 {
+		return "", nil
+	}
+	var target *mediaplane.SubtitleMeta
+	for i := range subs {
+		if subs[i].Index == subIdx {
+			target = &subs[i]
+			break
+		}
+	}
+	if target == nil || !blob.IsValidKey(target.BlobKey) {
+		return "", nil
+	}
+	ext := ".srt"
+	switch strings.ToLower(strings.TrimSpace(target.Codec)) {
+	case "ass":
+		ext = ".ass"
+	case "ssa":
+		ext = ".ssa"
+	case "vtt", "webvtt":
+		ext = ".vtt"
+	case "srt", "subrip":
+		ext = ".srt"
+	default:
+		// Only text subtitles can be passed to FFmpeg's subtitles= filter.
+		return "", nil
+	}
+
+	dir := filepath.Join(os.TempDir(), "goby-burn-subs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(dir, target.BlobKey+ext)
+	if _, err := os.Stat(dst); err == nil {
+		return dst, nil
+	}
+
+	rc, _, err := a.blobs.Get(ctx, target.BlobKey)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = rc.Close() }()
+
+	tmp, err := os.CreateTemp(dir, target.BlobKey+"-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	if _, err := io.Copy(tmp, rc); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		if _, statErr := os.Stat(dst); statErr == nil {
+			return dst, nil
+		}
+		return "", err
+	}
+	return dst, nil
+}
+
+func (a *schedulerTranscodeAdapter) ServeProgressive(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	req mediaplane.ProgressiveRequest,
+) error {
+	bin := strings.TrimSpace(a.ffmpegBin)
+	if bin == "" {
+		bin = defaultFFmpegBin
+	}
+	inputPath := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
+	var stdin io.ReadCloser
+	if inputPath == "" {
+		if req.Backend == nil {
+			return mediaplane.ErrAssetNotFound
+		}
+		rc, err := req.Backend.OpenRange(ctx, req.Asset.RelPath, 0, 0)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rc.Close() }()
+		stdin = rc
+		inputPath = "pipe:0"
+	}
+
+	container := strings.ToLower(strings.TrimSpace(req.Container))
+	if container == "" {
+		container = "mp4"
+	}
+	vcodec, acodec, wPx, hPx, bps := inferTranscodeProfile(req.ProfileHash)
+	progSpec := ffmpeg.ProgressiveSpec{
+		Input:            inputPath,
+		Container:        container,
+		VideoStreamIndex: 0,
+		AudioStreamIndex: req.AudioTrackIdx,
+		StartMS:          req.StartMS,
+		VideoCodec:       vcodec,
+		TargetWidth:      wPx,
+		TargetHeight:     hPx,
+		VideoBitrateBPS:  bps,
+		AudioCodec:       acodec,
+		AudioChannels:    2,
+	}
+	if v := req.Asset.Video; v != nil {
+		progSpec.VideoStreamIndex = v.Index
+		progSpec.SourceCodec = v.Codec
+		progSpec.SourceBitDepth = v.BitDepth
+		progSpec.SourceChroma = v.Chroma
+		progSpec.SourceHDR = classifySourceHDR(v.ColorTransfer, v.DVProfile)
+	}
+	args, err := ffmpeg.BuildProgressiveArgs(progSpec)
+	if err != nil {
+		return err
+	}
+
+	cmd := exec.CommandContext(ctx, bin, args...)
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	switch container {
+	case "mkv":
+		w.Header().Set("Content-Type", "video/x-matroska")
+	case "webm":
+		w.Header().Set("Content-Type", "video/webm")
+	default:
+		w.Header().Set("Content-Type", "video/mp4")
+	}
+	w.WriteHeader(http.StatusOK)
+	if r != nil && r.Method == http.MethodHead {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil
+	}
+
+	_, copyErr := io.Copy(w, stdout)
+	waitErr := cmd.Wait()
+	if copyErr != nil {
+		return copyErr
+	}
+	return waitErr
+}
+
+func resolvePOSIXInputPath(backend storage.Backend, relPath string) string {
+	posix, ok := backend.(*storage.POSIXBackend)
+	if !ok || posix == nil {
+		return ""
+	}
+	clean, err := storage.CleanRelPath(relPath)
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(posix.RootDir(), filepath.FromSlash(clean))
+}
+
+func inferTranscodeProfile(profileHash string) (vcodec, acodec string, width, height int, bitrateBPS int64) {
+	lower := strings.ToLower(profileHash)
+	vcodec = "h264"
+	switch {
+	case strings.Contains(lower, "hevc"), strings.Contains(lower, "h265"):
+		vcodec = "hevc"
+	case strings.Contains(lower, "av1"):
+		vcodec = "av1"
+	}
+	acodec = "aac"
+	if strings.Contains(lower, "opus") {
+		acodec = "opus"
+	}
+	switch {
+	case strings.HasPrefix(lower, "2160p"):
+		return vcodec, acodec, 3840, 2160, 20_000_000
+	case strings.HasPrefix(lower, "1080p-8m"):
+		return vcodec, acodec, 1920, 1080, 8_000_000
+	case strings.HasPrefix(lower, "1080p"):
+		return vcodec, acodec, 1920, 1080, 4_000_000
+	case strings.HasPrefix(lower, "720p"):
+		return vcodec, acodec, 1280, 720, 3_000_000
+	case strings.HasPrefix(lower, "480p"):
+		return vcodec, acodec, 854, 480, 1_500_000
+	default:
+		return vcodec, acodec, 1920, 1080, 4_000_000
+	}
+}
+
+func classifySourceHDR(colorTransfer string, dvProfile int) string {
+	if dvProfile > 0 {
+		return ffmpeg.HDRDolbyVision
+	}
+	switch strings.ToLower(strings.TrimSpace(colorTransfer)) {
+	case "smpte2084", "pq":
+		return ffmpeg.HDR10
+	case "arib-std-b67", "hlg":
+		return ffmpeg.HDRHLG
+	default:
+		return ffmpeg.HDRNone
+	}
+}
+
+// --- Adapter: catalog.Service -> adminapi.CatalogStatsProvider ---
+
+type catalogMetricsAdapter struct {
+	svc *catalog.Service
+}
+
+func (a catalogMetricsAdapter) CatalogMetrics() adminapi.CatalogMetricsSnapshot {
+	if a.svc == nil {
+		return adminapi.CatalogMetricsSnapshot{}
+	}
+	st := a.svc.Stats()
+	return adminapi.CatalogMetricsSnapshot{
+		LoadedShards:   st.LoadedShards,
+		DegradedShards: st.DegradedShards,
+		TotalItems:     st.TotalItems,
+		MemoryBytes:    st.MemoryBytes,
+		MaxMemoryBytes: st.MaxMemoryBytes,
+		CachedUsers:    st.CachedUsers,
+		PatchCount:     st.PatchCount,
+		RebuildCount:   st.RebuildCount,
+	}
+}
+
+// --- Adapter: metadata.Service -> adminapi.MetadataAdmin ---
+
+type metadataAdminAdapter struct {
+	svc *metadata.Service
+}
+
+var _ adminapi.MetadataAdmin = (*metadataAdminAdapter)(nil)
+
+func (a *metadataAdminAdapter) GetMetadata(ctx context.Context, itemID int64) (adminapi.MetadataDocument, error) {
+	stored, err := a.svc.Get(ctx, itemID)
+	if err != nil {
+		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
+	}
+	return toAdminMetadataDocument(stored), nil
+}
+
+func (a *metadataAdminAdapter) UpdateMetadata(
+	ctx context.Context,
+	itemID int64,
+	doc metacodec.CanonicalMetadata,
+	lockFields []string,
+) (adminapi.MetadataDocument, error) {
+	stored, err := a.svc.UpdateManual(ctx, itemID, doc, lockFields)
+	if err != nil {
+		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
+	}
+	return toAdminMetadataDocument(stored), nil
+}
+
+func (a *metadataAdminAdapter) ImportMetadata(
+	ctx context.Context,
+	itemID int64,
+	format string,
+	r io.Reader,
+) (adminapi.MetadataDocument, error) {
+	stored, err := a.svc.ImportReader(ctx, itemID, format, r)
+	if err != nil {
+		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
+	}
+	return toAdminMetadataDocument(stored), nil
+}
+
+func (a *metadataAdminAdapter) ExportMetadata(
+	ctx context.Context,
+	itemID int64,
+	format string,
+	w io.Writer,
+) (string, error) {
+	if err := a.svc.ExportItem(ctx, itemID, format, w); err != nil {
+		return "", mapMetadataAdminError(err)
+	}
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "emby_nfo":
+		return "application/xml; charset=utf-8", nil
+	default:
+		// Both "goby" and "plex" codecs encode JSON documents.
+		return "application/json; charset=utf-8", nil
+	}
+}
+
+func toAdminMetadataDocument(stored metadata.StoredMetadata) adminapi.MetadataDocument {
+	locks := stored.LockedFields
+	if locks == nil {
+		locks = []string{}
+	}
+	return adminapi.MetadataDocument{
+		ItemID:       stored.ItemID,
+		Metadata:     stored.Canonical,
+		LockedFields: locks,
+	}
+}
+
+func mapMetadataAdminError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, metadata.ErrNotFound) {
+		return fmt.Errorf("%w: %v", adminapi.ErrMetadataNotFound, err)
+	}
+	return err
+}

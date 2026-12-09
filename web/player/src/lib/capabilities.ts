@@ -56,8 +56,8 @@ function defaultScreenDimension(axis: 'width' | 'height'): number | undefined {
 export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapability {
   const probe = env.canPlayType ?? defaultCanPlayType();
   const containers: string[] = ['mp4'];
-  const videoCodecs: string[] = ['h264'];
-  const audioCodecs: string[] = ['aac'];
+  const videoCodecs: string[] = [];
+  const audioCodecs: string[] = [];
 
   if (supports(probe, 'video/webm; codecs="vp9, opus"') || supports(probe, 'video/webm; codecs="vp8"')) {
     containers.push('webm');
@@ -73,6 +73,12 @@ export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapab
   }
 
   if (
+    supports(probe, 'video/mp4; codecs="avc1.640028"') ||
+    supports(probe, 'video/mp4; codecs="avc1.42E01E"')
+  ) {
+    videoCodecs.push('h264');
+  }
+  if (
     supports(probe, 'video/mp4; codecs="hvc1.1.6.L120.90"') ||
     supports(probe, 'video/mp4; codecs="hev1.1.6.L120.90"')
   ) {
@@ -84,8 +90,11 @@ export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapab
   if (supports(probe, 'video/webm; codecs="vp9"')) {
     videoCodecs.push('vp9');
   }
+  if (videoCodecs.length === 0) {
+    videoCodecs.push('h264');
+  }
 
-  if (supports(probe, 'audio/mp4; codecs="mp4a.40.2"') && !audioCodecs.includes('aac')) {
+  if (supports(probe, 'audio/mp4; codecs="mp4a.40.2"')) {
     audioCodecs.push('aac');
   }
   if (supports(probe, 'audio/webm; codecs="opus"') || supports(probe, 'audio/mp4; codecs="opus"')) {
@@ -102,6 +111,9 @@ export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapab
   }
   if (supports(probe, 'audio/mp4; codecs="ec-3"')) {
     audioCodecs.push('eac3');
+  }
+  if (audioCodecs.length === 0) {
+    audioCodecs.push('aac');
   }
 
   const subCaps = detectSubtitleCapabilities(env.subtitleEnv);

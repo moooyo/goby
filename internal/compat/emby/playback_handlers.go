@@ -569,7 +569,7 @@ func buildPlannedMediaSource(
 		ms.TranscodingContainer = "mp4"
 
 	default: // playback.TierWindowTranscode
-		transcodeURL := fmt.Sprintf("/media/v1/assets/%d/transcode/%s/main.m3u8?%s=%s%s",
+		transcodeURL := fmt.Sprintf("/media/v1/assets/%d/transcode/%s/master.m3u8?%s=%s%s",
 			asset.ID, url.PathEscape(plan.ProfileHash), ticket.QueryParam, escapedTok, startParam)
 		ms.SupportsDirectPlay = false
 		ms.SupportsDirectStream = false

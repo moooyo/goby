@@ -259,9 +259,11 @@ function primaryTrackTfdtMs(
 function parseMediaPlaylist(
   playlistText: string,
   playlistUrl: string,
-): { initUrl: string; segmentUrls: string[] } {
+): { initUrl: string; segmentUrls: string[]; segmentDurationsSec: number[] } {
   let initUri = '';
   const segmentUris: string[] = [];
+  const segmentDurationsSec: number[] = [];
+  let pendingExtinfSec: number | null = null;
 
   for (const rawLine of playlistText.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -273,17 +275,40 @@ function parseMediaPlaylist(
       }
       continue;
     }
+    if (line.startsWith('#EXTINF:')) {
+      const match = line.match(/^#EXTINF:([0-9]+(?:\.[0-9]+)?)/);
+      if (!match) {
+        throw new Error(`Malformed #EXTINF line in HLS playlist: "${line}"`);
+      }
+      const dur = Number.parseFloat(match[1]);
+      if (!Number.isFinite(dur) || dur <= 0) {
+        throw new Error(`Invalid #EXTINF duration "${match[1]}" in HLS playlist`);
+      }
+      pendingExtinfSec = dur;
+      continue;
+    }
     if (line.startsWith('#')) continue;
+    if (pendingExtinfSec === null) {
+      throw new Error(`HLS playlist segment "${line}" missing preceding #EXTINF duration`);
+    }
     segmentUris.push(line);
+    segmentDurationsSec.push(pendingExtinfSec);
+    pendingExtinfSec = null;
   }
 
   if (!initUri) {
     throw new Error(`HLS playlist missing #EXT-X-MAP URI:\n${playlistText}`);
   }
+  if (segmentUris.length !== segmentDurationsSec.length) {
+    throw new Error(
+      `HLS playlist segment/EXTINF count mismatch (${segmentUris.length} vs ${segmentDurationsSec.length})`,
+    );
+  }
 
   return {
     initUrl: new URL(initUri, playlistUrl).toString(),
     segmentUrls: segmentUris.map((u) => new URL(u, playlistUrl).toString()),
+    segmentDurationsSec,
   };
 }
 
@@ -382,7 +407,7 @@ async function ensureMutedPlayingAndReady(page: Page, minDurationSec: number): P
     video.muted = true;
   });
 
-  let lastState: VideoPlaybackState | null = null;
+  let lastState: VideoState | null = null;
   let lastOverlayErr = '';
   try {
     await expect
@@ -678,32 +703,43 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
       expect(playlistRes.status()).toBe(200);
       playlistText = await playlistRes.text();
     }
-    const { initUrl, segmentUrls } = parseMediaPlaylist(playlistText, playlistUrl);
+    const { initUrl, segmentUrls, segmentDurationsSec } = parseMediaPlaylist(playlistText, playlistUrl);
     expect(segmentUrls.length).toBeGreaterThanOrEqual(3);
+    expect(segmentDurationsSec.length).toBe(segmentUrls.length);
+    const expectedStartMs = (idx: number): number => {
+      let sumSec = 0;
+      for (let i = 0; i < idx; i += 1) {
+        sumSec += segmentDurationsSec[i];
+      }
+      return Math.round(sumSec * 1000);
+    };
+    const seekIdx = Math.max(2, Math.min(segmentUrls.length - 2, Math.floor(segmentUrls.length / 2)));
+    const expectedSeekStartMs = expectedStartMs(seekIdx);
+    const expectedSeg1StartMs = expectedStartMs(1);
+
     expect(segmentUrls[0]).toContain('/seg/0.m4s');
     expect(segmentUrls[1]).toContain('/seg/1.m4s');
-    expect(segmentUrls[2]).toContain('/seg/2.m4s');
+    expect(segmentUrls[seekIdx]).toContain(`/seg/${seekIdx}.m4s`);
 
     // 4. Critical Cache-Pollution Regression Test:
-    //    Fetch init.mp4, then fetch random-seek seg/2.m4s (8s) FIRST before seg/0.m4s!
+    //    Fetch init.mp4, then fetch random-seek seg/<seekIdx>.m4s FIRST before seg/0.m4s!
     const initRes = await page.request.get(initUrl);
     expect(initRes.status()).toBe(200);
     const initBytes = new Uint8Array(await initRes.body());
     const trackTimescales = parseInitTrackTimescales(initBytes);
 
-    const seg2FirstRes = await page.request.get(segmentUrls[2]);
-    expect(seg2FirstRes.status()).toBe(200);
-    const seg2FirstBuf = await seg2FirstRes.body();
-    const seg2Moof = parseSegmentMoof(new Uint8Array(seg2FirstBuf));
-    const seg2Timing = primaryTrackTfdtMs(seg2Moof, trackTimescales);
-    expect(seg2Moof.sequenceNumber).toBe(3);
+    const seekFirstRes = await page.request.get(segmentUrls[seekIdx]);
+    expect(seekFirstRes.status()).toBe(200);
+    const seekFirstBuf = await seekFirstRes.body();
+    const seekMoof = parseSegmentMoof(new Uint8Array(seekFirstBuf));
+    const seekTiming = primaryTrackTfdtMs(seekMoof, trackTimescales);
+    expect(seekMoof.sequenceNumber).toBe(seekIdx + 1);
     expect(
-      seg2Timing.tfdtMs,
-      `Random-seek seg/2.m4s must carry canonical ~8000ms tfdt (got ${seg2Timing.tfdtMs}ms)`,
-    ).toBeGreaterThanOrEqual(7000);
-    expect(seg2Timing.tfdtMs).toBeLessThanOrEqual(9000);
+      Math.abs(seekTiming.tfdtMs - expectedSeekStartMs),
+      `Random-seek seg/${seekIdx}.m4s must carry canonical ~${expectedSeekStartMs}ms tfdt (got ${seekTiming.tfdtMs}ms)`,
+    ).toBeLessThanOrEqual(1000);
 
-    // 5. Now fetch seg/0.m4s (0s) and seg/1.m4s (4s) and verify canonical sequence + tfdt.
+    // 5. Now fetch seg/0.m4s (0ms) and seg/1.m4s (playlist-derived grid duration) and verify canonical sequence + tfdt.
     const seg0Res = await page.request.get(segmentUrls[0]);
     expect(seg0Res.status()).toBe(200);
     const seg0Moof = parseSegmentMoof(new Uint8Array(await seg0Res.body()));
@@ -716,14 +752,16 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
     const seg1Moof = parseSegmentMoof(new Uint8Array(await seg1Res.body()));
     const seg1Timing = primaryTrackTfdtMs(seg1Moof, trackTimescales);
     expect(seg1Moof.sequenceNumber).toBe(2);
-    expect(seg1Timing.tfdtMs).toBeGreaterThanOrEqual(3000);
-    expect(seg1Timing.tfdtMs).toBeLessThanOrEqual(5000);
+    expect(
+      Math.abs(seg1Timing.tfdtMs - expectedSeg1StartMs),
+      `seg/1.m4s must carry canonical ~${expectedSeg1StartMs}ms tfdt (got ${seg1Timing.tfdtMs}ms)`,
+    ).toBeLessThanOrEqual(1000);
 
-    // 6. Re-fetch seg/2.m4s and verify segcache serves the exact canonical cached segment.
-    const seg2SecondRes = await page.request.get(segmentUrls[2]);
-    expect(seg2SecondRes.status()).toBe(200);
-    const seg2SecondBuf = await seg2SecondRes.body();
-    expect(Buffer.compare(seg2FirstBuf, seg2SecondBuf)).toBe(0);
+    // 6. Re-fetch seg/<seekIdx>.m4s and verify segcache serves the exact canonical cached segment.
+    const seekSecondRes = await page.request.get(segmentUrls[seekIdx]);
+    expect(seekSecondRes.status()).toBe(200);
+    const seekSecondBuf = await seekSecondRes.body();
+    expect(Buffer.compare(seekFirstBuf, seekSecondBuf)).toBe(0);
 
     const mseCalls: string[] = [];
     await page.addInitScript(() => {

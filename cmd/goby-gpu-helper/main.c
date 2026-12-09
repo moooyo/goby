@@ -150,6 +150,60 @@ static bool                g_hw_context_warm = false;
 static char                g_hw_backend[64] = "software";
 static char                g_hw_device[256] = "";
 
+typedef struct {
+    AVBufferRef        *frames_ctx;
+    enum AVHWDeviceType hw_type;
+    enum AVPixelFormat  sw_format;
+    int                 width;
+    int                 height;
+} cached_dec_hw_frames_t;
+
+typedef struct {
+    AVFilterGraph      *graph;
+    AVFilterContext    *src_ctx;
+    AVFilterContext    *sink_ctx;
+    const void         *hw_frames_data;
+    char                filter_descr[1024];
+    int                 width;
+    int                 height;
+    int                 format;
+    enum AVPixelFormat  sw_format;
+    enum AVColorSpace   color_space;
+    enum AVColorRange   color_range;
+    int                 tb_num;
+    int                 tb_den;
+    int                 sar_num;
+    int                 sar_den;
+    int                 fr_num;
+    int                 fr_den;
+    bool                use_vulkan_hdr;
+    int64_t             last_pushed_pts;
+    bool                valid;
+} cached_vgraph_t;
+
+static cached_dec_hw_frames_t g_cached_dec_hw_frames;
+static cached_vgraph_t        g_cached_vgraph;
+
+static void cached_vgraph_invalidate(void) {
+    if (g_cached_vgraph.graph) {
+        avfilter_graph_free(&g_cached_vgraph.graph);
+    }
+    memset(&g_cached_vgraph, 0, sizeof(g_cached_vgraph));
+    g_cached_vgraph.last_pushed_pts = AV_NOPTS_VALUE;
+}
+
+static void cached_dec_hw_frames_invalidate(void) {
+    av_buffer_unref(&g_cached_dec_hw_frames.frames_ctx);
+    memset(&g_cached_dec_hw_frames, 0, sizeof(g_cached_dec_hw_frames));
+    g_cached_dec_hw_frames.hw_type = AV_HWDEVICE_TYPE_NONE;
+    g_cached_dec_hw_frames.sw_format = AV_PIX_FMT_NONE;
+}
+
+static void release_persistent_caches(void) {
+    cached_vgraph_invalidate();
+    cached_dec_hw_frames_invalidate();
+}
+
 static pthread_mutex_t     g_stdout_mu      = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int          g_cancel         = 0;
 static atomic_int          g_shutdown       = 0;
@@ -1005,6 +1059,10 @@ static bool is_hw_backend_name(const char *name) {
 }
 
 static void init_persistent_hw(const hello_payload_t *hello) {
+    release_persistent_caches();
+    av_buffer_unref(&g_vulkan_ctx);
+    av_buffer_unref(&g_hw_device_ctx);
+
     if (hello->cache_dir[0] != '\0') {
         setenv("XDG_CACHE_HOME", hello->cache_dir, 1);
     }
@@ -2105,12 +2163,85 @@ typedef struct {
     enum AVPixelFormat hw_pix_fmt;
 } hw_decode_opaque_t;
 
+static void attach_cached_vaapi_dec_frames(AVCodecContext *ctx) {
+    int w = ctx->coded_width > 0 ? ctx->coded_width : ctx->width;
+    int h = ctx->coded_height > 0 ? ctx->coded_height : ctx->height;
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+
+    enum AVPixelFormat sw_fmt = AV_PIX_FMT_NV12;
+    if (ctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10LE ||
+        ctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10BE ||
+        ctx->sw_pix_fmt == AV_PIX_FMT_P010LE ||
+        ctx->sw_pix_fmt == AV_PIX_FMT_P010BE) {
+        sw_fmt = AV_PIX_FMT_P010LE;
+    } else if (ctx->sw_pix_fmt != AV_PIX_FMT_NONE) {
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(ctx->sw_pix_fmt);
+        if (desc && desc->nb_components > 0) {
+            if (desc->log2_chroma_w != 1 || desc->log2_chroma_h != 1) {
+                /* Non-4:2:0 chroma subsampling: let libavcodec allocate default frames. */
+                return;
+            }
+            if (desc->comp[0].depth == 10) {
+                sw_fmt = AV_PIX_FMT_P010LE;
+            } else if (desc->comp[0].depth > 10) {
+                return;
+            }
+        }
+    }
+
+    if (g_cached_dec_hw_frames.frames_ctx != NULL &&
+        g_cached_dec_hw_frames.hw_type == AV_HWDEVICE_TYPE_VAAPI &&
+        g_cached_dec_hw_frames.sw_format == sw_fmt &&
+        g_cached_dec_hw_frames.width == w &&
+        g_cached_dec_hw_frames.height == h) {
+        av_buffer_unref(&ctx->hw_frames_ctx);
+        ctx->hw_frames_ctx = av_buffer_ref(g_cached_dec_hw_frames.frames_ctx);
+        return;
+    }
+
+    AVBufferRef *frames_ref = av_hwframe_ctx_alloc(g_hw_device_ctx);
+    if (!frames_ref) {
+        return;
+    }
+    AVHWFramesContext *frames_ctx = (AVHWFramesContext *)frames_ref->data;
+    frames_ctx->format = AV_PIX_FMT_VAAPI;
+    frames_ctx->sw_format = sw_fmt;
+    frames_ctx->width = w;
+    frames_ctx->height = h;
+    frames_ctx->initial_pool_size = 32;
+
+    if (av_hwframe_ctx_init(frames_ref) < 0) {
+        av_buffer_unref(&frames_ref);
+        av_buffer_unref(&ctx->hw_frames_ctx);
+        return;
+    }
+
+    /* New decoder surface pool: invalidate cached filter graph before replacing pool. */
+    cached_vgraph_invalidate();
+    av_buffer_unref(&g_cached_dec_hw_frames.frames_ctx);
+    g_cached_dec_hw_frames.frames_ctx = frames_ref;
+    g_cached_dec_hw_frames.hw_type = AV_HWDEVICE_TYPE_VAAPI;
+    g_cached_dec_hw_frames.sw_format = sw_fmt;
+    g_cached_dec_hw_frames.width = w;
+    g_cached_dec_hw_frames.height = h;
+
+    av_buffer_unref(&ctx->hw_frames_ctx);
+    ctx->hw_frames_ctx = av_buffer_ref(g_cached_dec_hw_frames.frames_ctx);
+}
+
 static enum AVPixelFormat hw_get_format(AVCodecContext *ctx,
                                         const enum AVPixelFormat *pix_fmts) {
     const hw_decode_opaque_t *op = (const hw_decode_opaque_t *)ctx->opaque;
     if (op && op->hw_pix_fmt != AV_PIX_FMT_NONE) {
         for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
             if (*p == op->hw_pix_fmt) {
+                if (*p == AV_PIX_FMT_VAAPI &&
+                    g_hw_device_ctx != NULL &&
+                    g_hw_device_type == AV_HWDEVICE_TYPE_VAAPI) {
+                    attach_cached_vaapi_dec_frames(ctx);
+                }
                 return *p;
             }
         }
@@ -2187,6 +2318,11 @@ typedef struct {
     AVFilterGraph   *graph;
     AVFilterContext *src_ctx;
     AVFilterContext *sink_ctx;
+    bool             owns_graph;
+    bool             filter_failed;
+    AVRational       src_tb;
+    int64_t          pts_offset;
+    bool             pts_offset_set;
     AVCodecContext  *enc_ctx;
     AVStream        *out_stream;
     bool             initialized;
@@ -2198,9 +2334,41 @@ typedef struct {
 
 static void video_enc_pipe_cleanup(video_enc_pipe_t *vp) {
     if (!vp) return;
-    avfilter_graph_free(&vp->graph);
+    if (vp->owns_graph) {
+        avfilter_graph_free(&vp->graph);
+    } else if (vp->graph) {
+        if (vp->filter_failed) {
+            cached_vgraph_invalidate();
+        } else if (vp->sink_ctx) {
+            AVFrame *tmp = av_frame_alloc();
+            bool drained = false;
+            if (tmp) {
+                for (int i = 0; i < 32; i++) {
+                    int rc = av_buffersink_get_frame(vp->sink_ctx, tmp);
+                    av_frame_unref(tmp);
+                    if (rc == AVERROR(EAGAIN)) {
+                        drained = true;
+                        break;
+                    }
+                    if (rc < 0) {
+                        break;
+                    }
+                }
+                av_frame_free(&tmp);
+            }
+            if (!drained) {
+                /* Unexpected error, EOF, or un-drained frames: invalidate cache. */
+                cached_vgraph_invalidate();
+            }
+        }
+        vp->graph = NULL;
+    }
     vp->src_ctx = NULL;
     vp->sink_ctx = NULL;
+    vp->owns_graph = false;
+    vp->filter_failed = false;
+    vp->pts_offset = 0;
+    vp->pts_offset_set = false;
     avcodec_free_context(&vp->enc_ctx);
     vp->initialized = false;
 }
@@ -2361,142 +2529,193 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
         }
     }
 
-    vp->graph = avfilter_graph_alloc();
-    if (!vp->graph) {
-        set_job_error(res, "oom", false, "failed to allocate AVFilterGraph");
-        return -1;
-    }
-    vp->graph->nb_threads = job->threads > 0 ? job->threads : 2;
+    const void *hw_frames_data = first_frame->hw_frames_ctx ? first_frame->hw_frames_ctx->data : NULL;
+    AVRational src_tb = in_vstream->time_base;
+    AVRational src_sar = first_frame->sample_aspect_ratio;
+    AVRational src_fr = av_guess_frame_rate(ifmt, in_vstream, NULL);
+    enum AVColorSpace color_space = first_frame->colorspace != AVCOL_SPC_UNSPECIFIED
+                                        ? first_frame->colorspace
+                                        : in_vstream->codecpar->color_space;
+    enum AVColorRange color_range = first_frame->color_range != AVCOL_RANGE_UNSPECIFIED
+                                        ? first_frame->color_range
+                                        : in_vstream->codecpar->color_range;
 
-    const AVFilter *buffersrc = avfilter_get_by_name("buffer");
-    const AVFilter *buffersink = avfilter_get_by_name("buffersink");
-    if (!buffersrc || !buffersink) {
-        set_job_error(res, "filter_init_failed", true, "buffer/buffersink filters unavailable");
-        video_enc_pipe_cleanup(vp);
-        return -1;
+    vp->src_tb = src_tb;
+    vp->pts_offset = 0;
+    vp->pts_offset_set = false;
+    vp->filter_failed = false;
+
+    if (g_cached_vgraph.valid &&
+        g_cached_vgraph.last_pushed_pts != AV_NOPTS_VALUE &&
+        g_cached_vgraph.last_pushed_pts > (INT64_MAX / 4)) {
+        cached_vgraph_invalidate();
     }
 
-    vp->src_ctx = avfilter_graph_alloc_filter(vp->graph, buffersrc, "in");
-    if (!vp->src_ctx) {
-        set_job_error(res, "oom", false, "failed to alloc buffer filter");
-        video_enc_pipe_cleanup(vp);
-        return -1;
-    }
+    int err = 0;
+    bool graph_cache_hit =
+        g_cached_vgraph.valid &&
+        g_cached_vgraph.graph != NULL &&
+        g_cached_vgraph.src_ctx != NULL &&
+        g_cached_vgraph.sink_ctx != NULL &&
+        g_cached_vgraph.hw_frames_data == hw_frames_data &&
+        g_cached_vgraph.width == first_frame->width &&
+        g_cached_vgraph.height == first_frame->height &&
+        g_cached_vgraph.format == first_frame->format &&
+        g_cached_vgraph.sw_format == src_sw_fmt &&
+        g_cached_vgraph.color_space == color_space &&
+        g_cached_vgraph.color_range == color_range &&
+        g_cached_vgraph.tb_num == src_tb.num &&
+        g_cached_vgraph.tb_den == src_tb.den &&
+        g_cached_vgraph.sar_num == src_sar.num &&
+        g_cached_vgraph.sar_den == src_sar.den &&
+        g_cached_vgraph.fr_num == src_fr.num &&
+        g_cached_vgraph.fr_den == src_fr.den &&
+        g_cached_vgraph.use_vulkan_hdr == use_vulkan_hdr &&
+        strcmp(g_cached_vgraph.filter_descr, filter_descr) == 0;
 
-    AVBufferSrcParameters *par = av_buffersrc_parameters_alloc();
-    if (!par) {
-        set_job_error(res, "oom", false, "failed to alloc AVBufferSrcParameters");
-        video_enc_pipe_cleanup(vp);
-        return -1;
-    }
-    par->format = first_frame->format;
-    par->time_base = in_vstream->time_base;
-    par->width = first_frame->width;
-    par->height = first_frame->height;
-    par->sample_aspect_ratio = first_frame->sample_aspect_ratio;
-    par->frame_rate = av_guess_frame_rate(ifmt, in_vstream, NULL);
+    if (graph_cache_hit) {
+        /* Reuse resident AVFilterGraph (zero parse/config/libplacebo pipeline creation). */
+        vp->graph = g_cached_vgraph.graph;
+        vp->src_ctx = g_cached_vgraph.src_ctx;
+        vp->sink_ctx = g_cached_vgraph.sink_ctx;
+        vp->owns_graph = false;
+    } else {
+        cached_vgraph_invalidate();
+        vp->owns_graph = true;
+
+        vp->graph = avfilter_graph_alloc();
+        if (!vp->graph) {
+            set_job_error(res, "oom", false, "failed to allocate AVFilterGraph");
+            return -1;
+        }
+        vp->graph->nb_threads = job->threads > 0 ? job->threads : 2;
+
+        const AVFilter *buffersrc = avfilter_get_by_name("buffer");
+        const AVFilter *buffersink = avfilter_get_by_name("buffersink");
+        if (!buffersrc || !buffersink) {
+            set_job_error(res, "filter_init_failed", true, "buffer/buffersink filters unavailable");
+            video_enc_pipe_cleanup(vp);
+            return -1;
+        }
+
+        vp->src_ctx = avfilter_graph_alloc_filter(vp->graph, buffersrc, "in");
+        if (!vp->src_ctx) {
+            set_job_error(res, "oom", false, "failed to alloc buffer filter");
+            video_enc_pipe_cleanup(vp);
+            return -1;
+        }
+
+        AVBufferSrcParameters *par = av_buffersrc_parameters_alloc();
+        if (!par) {
+            set_job_error(res, "oom", false, "failed to alloc AVBufferSrcParameters");
+            video_enc_pipe_cleanup(vp);
+            return -1;
+        }
+        par->format = first_frame->format;
+        par->time_base = src_tb;
+        par->width = first_frame->width;
+        par->height = first_frame->height;
+        par->sample_aspect_ratio = src_sar;
+        par->frame_rate = src_fr;
 #if LIBAVFILTER_VERSION_MAJOR >= 9
-    par->color_space = first_frame->colorspace != AVCOL_SPC_UNSPECIFIED
-                           ? first_frame->colorspace
-                           : in_vstream->codecpar->color_space;
-    par->color_range = first_frame->color_range != AVCOL_RANGE_UNSPECIFIED
-                           ? first_frame->color_range
-                           : in_vstream->codecpar->color_range;
+        par->color_space = color_space;
+        par->color_range = color_range;
 #endif
-    /* Borrowed pointer: av_buffersrc_parameters_set creates its own av_buffer_ref. */
-    par->hw_frames_ctx = first_frame->hw_frames_ctx;
+        /* Borrowed pointer: av_buffersrc_parameters_set creates its own av_buffer_ref. */
+        par->hw_frames_ctx = first_frame->hw_frames_ctx;
 
-    int err = av_buffersrc_parameters_set(vp->src_ctx, par);
-    av_free(par);
-    if (err < 0) {
-        char errbuf[128];
-        format_av_err(err, errbuf, sizeof(errbuf));
-        set_job_error(res, "filter_init_failed", true, "buffersrc_parameters_set failed: %s", errbuf);
-        video_enc_pipe_cleanup(vp);
-        return -1;
-    }
-    err = avfilter_init_str(vp->src_ctx, NULL);
-    if (err < 0) {
-        char errbuf[128];
-        format_av_err(err, errbuf, sizeof(errbuf));
-        set_job_error(res, "filter_init_failed", true, "buffersrc init failed: %s", errbuf);
-        video_enc_pipe_cleanup(vp);
-        return -1;
-    }
-
-    err = avfilter_graph_create_filter(&vp->sink_ctx, buffersink, "out", NULL, NULL, vp->graph);
-    if (err < 0) {
-        char errbuf[128];
-        format_av_err(err, errbuf, sizeof(errbuf));
-        set_job_error(res, "filter_init_failed", true, "buffersink create failed: %s", errbuf);
-        video_enc_pipe_cleanup(vp);
-        return -1;
-    }
-
-    AVFilterInOut *outputs = avfilter_inout_alloc();
-    AVFilterInOut *inputs = avfilter_inout_alloc();
-    if (!outputs || !inputs) {
-        avfilter_inout_free(&outputs);
-        avfilter_inout_free(&inputs);
-        set_job_error(res, "oom", false, "failed to alloc AVFilterInOut");
-        video_enc_pipe_cleanup(vp);
-        return -1;
-    }
-    outputs->name = av_strdup("in");
-    outputs->filter_ctx = vp->src_ctx;
-    outputs->pad_idx = 0;
-    outputs->next = NULL;
-
-    inputs->name = av_strdup("out");
-    inputs->filter_ctx = vp->sink_ctx;
-    inputs->pad_idx = 0;
-    inputs->next = NULL;
-
-    if (!outputs->name || !inputs->name) {
-        avfilter_inout_free(&inputs);
-        avfilter_inout_free(&outputs);
-        set_job_error(res, "oom", false, "failed to duplicate filter pad names");
-        video_enc_pipe_cleanup(vp);
-        return -1;
-    }
-
-    err = avfilter_graph_parse_ptr(vp->graph, filter_descr, &inputs, &outputs, NULL);
-    avfilter_inout_free(&inputs);
-    avfilter_inout_free(&outputs);
-    if (err < 0) {
-        char errbuf[128];
-        format_av_err(err, errbuf, sizeof(errbuf));
-        set_job_error(res, "filter_init_failed", true,
-                      "filter graph '%s' parse failed: %s", filter_descr, errbuf);
-        video_enc_pipe_cleanup(vp);
-        return -1;
-    }
-
-    /* Attach persistent GPU device contexts per filter node (zero device re-open).
-     * For Vulkan HDR graphs, hwmap and libplacebo bind directly to persistent
-     * g_vulkan_ctx while hwupload binds to persistent VA-API/QSV g_hw_device_ctx. */
-    for (unsigned int i = 0; i < vp->graph->nb_filters; i++) {
-        AVFilterContext *fc = vp->graph->filters[i];
-        const char *fname = (fc->filter && fc->filter->name) ? fc->filter->name : "";
-        AVBufferRef *dev = g_hw_device_ctx;
-        if (use_vulkan_hdr && g_vulkan_ctx &&
-            (strcmp(fname, "hwmap") == 0 || strcmp(fname, "libplacebo") == 0)) {
-            dev = g_vulkan_ctx;
+        err = av_buffersrc_parameters_set(vp->src_ctx, par);
+        av_free(par);
+        if (err < 0) {
+            char errbuf[128];
+            format_av_err(err, errbuf, sizeof(errbuf));
+            set_job_error(res, "filter_init_failed", true, "buffersrc_parameters_set failed: %s", errbuf);
+            video_enc_pipe_cleanup(vp);
+            return -1;
         }
-        if (dev) {
-            av_buffer_unref(&fc->hw_device_ctx);
-            fc->hw_device_ctx = av_buffer_ref(dev);
+        err = avfilter_init_str(vp->src_ctx, NULL);
+        if (err < 0) {
+            char errbuf[128];
+            format_av_err(err, errbuf, sizeof(errbuf));
+            set_job_error(res, "filter_init_failed", true, "buffersrc init failed: %s", errbuf);
+            video_enc_pipe_cleanup(vp);
+            return -1;
         }
-    }
 
-    err = avfilter_graph_config(vp->graph, NULL);
-    if (err < 0) {
-        char errbuf[128];
-        format_av_err(err, errbuf, sizeof(errbuf));
-        set_job_error(res, "filter_init_failed", true,
-                      "filter graph '%s' config failed: %s", filter_descr, errbuf);
-        video_enc_pipe_cleanup(vp);
-        return -1;
+        err = avfilter_graph_create_filter(&vp->sink_ctx, buffersink, "out", NULL, NULL, vp->graph);
+        if (err < 0) {
+            char errbuf[128];
+            format_av_err(err, errbuf, sizeof(errbuf));
+            set_job_error(res, "filter_init_failed", true, "buffersink create failed: %s", errbuf);
+            video_enc_pipe_cleanup(vp);
+            return -1;
+        }
+
+        AVFilterInOut *outputs = avfilter_inout_alloc();
+        AVFilterInOut *inputs = avfilter_inout_alloc();
+        if (!outputs || !inputs) {
+            avfilter_inout_free(&outputs);
+            avfilter_inout_free(&inputs);
+            set_job_error(res, "oom", false, "failed to alloc AVFilterInOut");
+            video_enc_pipe_cleanup(vp);
+            return -1;
+        }
+        outputs->name = av_strdup("in");
+        outputs->filter_ctx = vp->src_ctx;
+        outputs->pad_idx = 0;
+        outputs->next = NULL;
+
+        inputs->name = av_strdup("out");
+        inputs->filter_ctx = vp->sink_ctx;
+        inputs->pad_idx = 0;
+        inputs->next = NULL;
+
+        if (!outputs->name || !inputs->name) {
+            avfilter_inout_free(&inputs);
+            avfilter_inout_free(&outputs);
+            set_job_error(res, "oom", false, "failed to duplicate filter pad names");
+            video_enc_pipe_cleanup(vp);
+            return -1;
+        }
+
+        err = avfilter_graph_parse_ptr(vp->graph, filter_descr, &inputs, &outputs, NULL);
+        avfilter_inout_free(&inputs);
+        avfilter_inout_free(&outputs);
+        if (err < 0) {
+            char errbuf[128];
+            format_av_err(err, errbuf, sizeof(errbuf));
+            set_job_error(res, "filter_init_failed", true,
+                          "filter graph '%s' parse failed: %s", filter_descr, errbuf);
+            video_enc_pipe_cleanup(vp);
+            return -1;
+        }
+
+        /* Attach persistent GPU device contexts per filter node (zero device re-open).
+         * For Vulkan HDR graphs, hwmap and libplacebo bind directly to persistent
+         * g_vulkan_ctx while hwupload binds to persistent VA-API/QSV g_hw_device_ctx. */
+        for (unsigned int i = 0; i < vp->graph->nb_filters; i++) {
+            AVFilterContext *fc = vp->graph->filters[i];
+            const char *fname = (fc->filter && fc->filter->name) ? fc->filter->name : "";
+            AVBufferRef *dev = g_hw_device_ctx;
+            if (use_vulkan_hdr && g_vulkan_ctx &&
+                (strcmp(fname, "hwmap") == 0 || strcmp(fname, "libplacebo") == 0)) {
+                dev = g_vulkan_ctx;
+            }
+            if (dev) {
+                av_buffer_unref(&fc->hw_device_ctx);
+                fc->hw_device_ctx = av_buffer_ref(dev);
+            }
+        }
+
+        err = avfilter_graph_config(vp->graph, NULL);
+        if (err < 0) {
+            char errbuf[128];
+            format_av_err(err, errbuf, sizeof(errbuf));
+            set_job_error(res, "filter_init_failed", true,
+                          "filter graph '%s' config failed: %s", filter_descr, errbuf);
+            video_enc_pipe_cleanup(vp);
+            return -1;
+        }
     }
 
     /* Open video encoder reusing persistent g_hw_device_ctx & buffersink hw_frames_ctx. */
@@ -2645,8 +2864,65 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
         vp->out_stream->codecpar->codec_tag = 0;
     }
 
+    if (vp->owns_graph) {
+        g_cached_vgraph.graph = vp->graph;
+        g_cached_vgraph.src_ctx = vp->src_ctx;
+        g_cached_vgraph.sink_ctx = vp->sink_ctx;
+        g_cached_vgraph.hw_frames_data = hw_frames_data;
+        copy_cstr(g_cached_vgraph.filter_descr, sizeof(g_cached_vgraph.filter_descr), filter_descr);
+        g_cached_vgraph.width = first_frame->width;
+        g_cached_vgraph.height = first_frame->height;
+        g_cached_vgraph.format = first_frame->format;
+        g_cached_vgraph.sw_format = src_sw_fmt;
+        g_cached_vgraph.color_space = color_space;
+        g_cached_vgraph.color_range = color_range;
+        g_cached_vgraph.tb_num = src_tb.num;
+        g_cached_vgraph.tb_den = src_tb.den;
+        g_cached_vgraph.sar_num = src_sar.num;
+        g_cached_vgraph.sar_den = src_sar.den;
+        g_cached_vgraph.fr_num = src_fr.num;
+        g_cached_vgraph.fr_den = src_fr.den;
+        g_cached_vgraph.use_vulkan_hdr = use_vulkan_hdr;
+        g_cached_vgraph.last_pushed_pts = AV_NOPTS_VALUE;
+        g_cached_vgraph.valid = true;
+        vp->owns_graph = false;
+    }
+
     vp->initialized = true;
     return 0;
+}
+
+static int video_push_frame_to_graph(video_enc_pipe_t *vp, AVFrame *frame) {
+    if (!vp->owns_graph && frame->pts != AV_NOPTS_VALUE) {
+        if (!vp->pts_offset_set) {
+            vp->pts_offset_set = true;
+            if (g_cached_vgraph.valid &&
+                g_cached_vgraph.last_pushed_pts != AV_NOPTS_VALUE &&
+                frame->pts <= g_cached_vgraph.last_pushed_pts) {
+                int64_t step = 1;
+                if (vp->src_tb.num > 0 && vp->src_tb.den > 0) {
+                    step = av_rescale_q(1, (AVRational){1, 1}, vp->src_tb);
+                    if (step < 1) step = 1;
+                }
+                vp->pts_offset = (g_cached_vgraph.last_pushed_pts + step) - frame->pts;
+            } else {
+                vp->pts_offset = 0;
+            }
+        }
+        frame->pts += vp->pts_offset;
+        if (g_cached_vgraph.valid &&
+            (g_cached_vgraph.last_pushed_pts == AV_NOPTS_VALUE ||
+             frame->pts > g_cached_vgraph.last_pushed_pts)) {
+            g_cached_vgraph.last_pushed_pts = frame->pts;
+        }
+    }
+    int err = av_buffersrc_add_frame_flags(vp->src_ctx, frame,
+                                           AV_BUFFERSRC_FLAG_KEEP_REF |
+                                           AV_BUFFERSRC_FLAG_PUSH);
+    if (err < 0) {
+        vp->filter_failed = true;
+    }
+    return err;
 }
 
 static int video_drain_encoder(video_enc_pipe_t *vp, AVFormatContext *ofmt, AVPacket *enc_pkt) {
@@ -2683,10 +2959,21 @@ static int video_pull_and_encode(video_enc_pipe_t *vp, const job_start_t *job,
         }
         int err = av_buffersink_get_frame(vp->sink_ctx, filt_frame);
         if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) {
+            if (err == AVERROR_EOF && !vp->owns_graph) {
+                vp->filter_failed = true;
+            }
             return 0;
         }
         if (err < 0) {
+            vp->filter_failed = true;
             return err;
+        }
+
+        if (vp->pts_offset != 0 && filt_frame->pts != AV_NOPTS_VALUE) {
+            int64_t off_sink = (sink_tb.num == vp->src_tb.num && sink_tb.den == vp->src_tb.den)
+                                   ? vp->pts_offset
+                                   : av_rescale_q(vp->pts_offset, vp->src_tb, sink_tb);
+            filt_frame->pts -= off_sink;
         }
 
         int64_t frame_us = 0;
@@ -3054,8 +3341,7 @@ static void run_window_cmaf(const job_start_t *job, job_result_t *res) {
                     }
                 }
 
-                err = av_buffersrc_add_frame_flags(vp.src_ctx, vdec_frame,
-                                                   AV_BUFFERSRC_FLAG_KEEP_REF);
+                err = video_push_frame_to_graph(&vp, vdec_frame);
                 av_frame_unref(vdec_frame);
                 if (err < 0) {
                     char errbuf[128];
@@ -3162,8 +3448,7 @@ static void run_window_cmaf(const job_start_t *job, job_result_t *res) {
                     (void)audio_pipe_flush_pending(&ap, ofmt);
                 }
             }
-            err = av_buffersrc_add_frame_flags(vp.src_ctx, vdec_frame,
-                                               AV_BUFFERSRC_FLAG_KEEP_REF);
+            err = video_push_frame_to_graph(&vp, vdec_frame);
             av_frame_unref(vdec_frame);
             if (err < 0) break;
             err = video_pull_and_encode(&vp, job, ofmt, vfilt_frame, venc_pkt,
@@ -3175,11 +3460,16 @@ static void run_window_cmaf(const job_start_t *job, job_result_t *res) {
 
     if (vp.initialized && !is_canceled_or_shutdown()) {
         if (!video_reached_end) {
-            int flush_rc = av_buffersrc_add_frame_flags(vp.src_ctx, NULL, 0);
-            (void)flush_rc;
-            (void)video_pull_and_encode(&vp, job, ofmt, vfilt_frame, venc_pkt,
-                                        target_start_us, &rel_origin_set,
-                                        &rel_origin_us, &video_reached_end);
+            if (vp.owns_graph) {
+                int flush_rc = av_buffersrc_add_frame_flags(vp.src_ctx, NULL, 0);
+                (void)flush_rc;
+            }
+            int pull_rc = video_pull_and_encode(&vp, job, ofmt, vfilt_frame, venc_pkt,
+                                                target_start_us, &rel_origin_set,
+                                                &rel_origin_us, &video_reached_end);
+            if (pull_rc < 0 && !is_canceled_or_shutdown()) {
+                vp.filter_failed = true;
+            }
         }
         (void)avcodec_send_frame(vp.enc_ctx, NULL);
         err = video_drain_encoder(&vp, ofmt, venc_pkt);
@@ -3431,6 +3721,7 @@ int main(void) {
             free(payload);
             init_persistent_hw(&hello);
             if (emit_ready() != 0) {
+                release_persistent_caches();
                 av_buffer_unref(&g_vulkan_ctx);
                 av_buffer_unref(&g_hw_device_ctx);
                 input_queue_destroy(&g_input_q);
@@ -3447,6 +3738,7 @@ int main(void) {
     pthread_t reader_tid;
     if (pthread_create(&reader_tid, NULL, stdin_reader_main, NULL) != 0) {
         fprintf(stderr, "goby-gpu-helper: failed to start stdin reader thread\n");
+        release_persistent_caches();
         av_buffer_unref(&g_vulkan_ctx);
         av_buffer_unref(&g_hw_device_ctx);
         input_queue_destroy(&g_input_q);
@@ -3481,6 +3773,7 @@ int main(void) {
 
     pthread_join(reader_tid, NULL);
 
+    release_persistent_caches();
     av_buffer_unref(&g_vulkan_ctx);
     av_buffer_unref(&g_hw_device_ctx);
     input_queue_destroy(&g_input_q);

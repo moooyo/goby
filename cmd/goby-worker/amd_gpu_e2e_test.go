@@ -997,6 +997,123 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 			residentPID, stAfterHDR,
 			strings.ReplaceAll(probeStr, "\n", " "), sigStr,
 		)
+
+		// Workload 4: 4K HDR10 (PQ) Vulkan libplacebo on 2.0s Short Grid
+		// (GridDurationMS=2000, DurationMS=2000, 5 consecutive seeks [0, 1, 2, 1, 0]),
+		// reusing the same resident PID + persistent Vulkan libplacebo filtergraph.
+		makeHDR2sJob := func(id string, startSeg int) workerwire.WindowJobHeader {
+			return workerwire.WindowJobHeader{
+				JobID:          id,
+				Mode:           modeWindowCMAF,
+				InputMode:      inputModeRangeURL,
+				SourceRangeURL: fileSrv.URL + "/4k_hdr10.mp4",
+				StartSegment:   startSeg,
+				WindowSegments: 1,
+				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+					Input:            fileSrv.URL + "/4k_hdr10.mp4",
+					VideoStreamIndex: 0,
+					AudioStreamIndex: 1,
+					StartMS:          int64(startSeg) * 2000,
+					DurationMS:       2000,
+					GridDurationMS:   2000,
+					VideoCodec:       "h264",
+					TargetWidth:      1920,
+					TargetHeight:     1080,
+					VideoBitrateBPS:  8_000_000,
+					TargetBitDepth:   8,
+					SourceCodec:      "hevc",
+					SourceBitDepth:   10,
+					SourceChroma:     "420",
+					SourceHDR:        ffmpeg.HDR10,
+					AudioCodec:       "aac",
+					AudioChannels:    2,
+					AudioBitrateBPS:  128_000,
+					Threads:          2,
+				},
+			}
+		}
+
+		hdr2sSeeks := []int{0, 1, 2, 1, 0}
+		var warmHDR2s []time.Duration
+		var warmHDR2sInit, warmHDR2sSeg0 []byte
+		for i, seg := range hdr2sSeeks {
+			t0 := time.Now()
+			var gotFirst bool
+			var ttfs time.Duration
+			if err := warmPool.ExecuteWindow(ctx, makeHDR2sJob(fmt.Sprintf("hdr10-2s-warm-%d-s%d", i, seg), seg), nil, func(f workerwire.SegmentFrame) error {
+				if f.Index == -1 && i == 0 {
+					warmHDR2sInit = append([]byte(nil), f.Data...)
+				} else if f.Index >= 0 && len(f.Data) > 0 {
+					if !gotFirst {
+						ttfs = time.Since(t0)
+						gotFirst = true
+						if i == 0 {
+							warmHDR2sSeg0 = append([]byte(nil), f.Data...)
+						}
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("warmPool 2s HDR job %d failed: %v", i, err)
+			}
+			if !gotFirst {
+				t.Fatalf("warmPool 2s HDR job %d produced 0 media segments", i)
+			}
+			warmHDR2s = append(warmHDR2s, ttfs)
+		}
+
+		stAfterHDR2s := warmPool.Stats()
+		if stAfterHDR2s.FallbackJobs != 0 || stAfterHDR2s.Respawns != 0 {
+			t.Fatalf("expected resident C11 2s short-grid HDR jobs to run with 0 fallbacks and 0 respawns, got %+v", stAfterHDR2s)
+		}
+		if warmPool.LastHelperPID() != residentPID {
+			t.Fatalf("expected resident PID %d for 2s short-grid 4K HDR10 jobs, got %d", residentPID, warmPool.LastHelperPID())
+		}
+
+		// Verify frame integrity of 2.0s short-grid 4K HDR10 -> 1080p SDR output.
+		outHDR2s := filepath.Join(tmpDir, "warm_c11_hdr10_2s_seg0.mp4")
+		if err := os.WriteFile(outHDR2s, append(warmHDR2sInit, warmHDR2sSeg0...), 0o644); err != nil {
+			t.Fatalf("write warm 2s HDR output: %v", err)
+		}
+		probe2sOut, err := exec.CommandContext(ctx, ffprobeBin,
+			"-v", "error", "-select_streams", "v:0",
+			"-show_entries", "stream=codec_name,width,height,pix_fmt,color_space,color_transfer,color_primaries",
+			"-of", "default=noprint_wrappers=1", outHDR2s,
+		).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ffprobe warm 2s HDR output failed: %v\n%s", err, string(probe2sOut))
+		}
+		probe2sStr := strings.TrimSpace(string(probe2sOut))
+		for _, want := range []string{"codec_name=h264", "width=1920", "height=1080", "pix_fmt=yuv420p", "color_space=bt709", "color_transfer=bt709", "color_primaries=bt709"} {
+			if !strings.Contains(probe2sStr, want) {
+				t.Fatalf("warm C11 2s HDR output missing %q:\n%s", want, probe2sStr)
+			}
+		}
+		if strings.Contains(probe2sStr, "smpte2084") || strings.Contains(probe2sStr, "arib-std-b67") {
+			t.Fatalf("HDR transfer leaked into warm C11 2s SDR output:\n%s", probe2sStr)
+		}
+		sig2sOut, err := exec.CommandContext(ctx, ffprobeBin,
+			"-v", "error", "-f", "lavfi", "-i", "movie="+outHDR2s+",signalstats",
+			"-show_entries", "frame_tags=lavfi.signalstats.YMIN,lavfi.signalstats.YAVG,lavfi.signalstats.YMAX",
+			"-read_intervals", "%+#1", "-of", "compact",
+		).CombinedOutput()
+		if err != nil {
+			t.Fatalf("signalstats warm 2s HDR output failed: %v\n%s", err, string(sig2sOut))
+		}
+		sig2sStr := strings.TrimSpace(string(sig2sOut))
+		if strings.Contains(sig2sStr, "YMAX=16") || strings.Contains(sig2sStr, "YAVG=16") {
+			t.Fatalf("warm C11 2s Vulkan libplacebo rendered blank/black frame: %s", sig2sStr)
+		}
+
+		w2MinH, w2MedH, w2AvgH := summarize(warmHDR2s)
+		t.Logf("AMD_AB_4K_HDR10_2S_SHORT_GRID seeks=%d resident_c11_2s_ttfs(min=%s,med=%s,avg=%s) speedup_vs_4s_cold=%.2fx speedup_vs_4s_resident=%.2fx pid=%d stats=%+v | %s | %s",
+			len(hdr2sSeeks),
+			w2MinH.Round(time.Millisecond), w2MedH.Round(time.Millisecond), w2AvgH.Round(time.Millisecond),
+			float64(coldTTFS)/float64(max(w2MedH, time.Millisecond)),
+			float64(wMedH)/float64(max(w2MedH, time.Millisecond)),
+			residentPID, stAfterHDR2s,
+			strings.ReplaceAll(probe2sStr, "\n", " "), sig2sStr,
+		)
 	}
 }
 

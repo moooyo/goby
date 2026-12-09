@@ -97,16 +97,17 @@ Verified on the same `homelab-pve` AMD Radeon Graphics (`RADV GFX1150`, `/dev/dr
 
 Verified on `homelab-pve` (`/dev/dri/renderD128`, render GID `993`, Debian Trixie FFmpeg `7.1.6`) inside the hardened multi-stage worker OCI container (`deploy/oci/Dockerfile.worker`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`, `--security-opt seccomp=deploy/oci/seccomp.amd.json`, `--user 10001:10001`, zero `gcc` in runtime, **zero NAS access**) via `TestAMDGPUWarmPoolTTFSBenchmark`:
 
-- **Startup GPU Cache Pre-Warm (`WarmupGPUCaches`)**: Pre-compiled `2` pipelines (`h264_vaapi` + Vulkan `libplacebo` HDR10 BT.2390) in **`258 – 284 ms`** into `MESA_SHADER_CACHE_DIR` / `XDG_CACHE_HOME`.
-- **Single Resident GPU Context (VA-API + Pre-Derived Persistent Vulkan)**: One `68 KB` stripped C11 `goby-gpu-helper` process (`hw_backend=vaapi`, `hw_context_warm=true`, PID `576`) served all **15 consecutive hardware seek jobs** (`5×` 1080p→720p VA-API + `5×` 4K 10-bit HEVC→1080p VA-API + `5×` 4K HDR10 PQ Vulkan `libplacebo` BT.2390 → 1080p BT.709 SDR) with **`0` fallbacks** and **`0` respawns**, producing verified non-blank BT.709 SDR frames (`YMIN=20`, `YAVG=154.204`, `YMAX=228`, zero leaked HDR metadata).
+- **Startup GPU Cache Pre-Warm (`WarmupGPUCaches`)**: Pre-compiled `2` pipelines (`h264_vaapi` + Vulkan `libplacebo` HDR10 BT.2390) in **`197 – 284 ms`** into `MESA_SHADER_CACHE_DIR` / `XDG_CACHE_HOME`.
+- **Single Resident GPU Context + Persistent `AVFilterGraph` + VA-API Surface Pool**: One stripped C11 `goby-gpu-helper` process (`hw_backend=vaapi`, `hw_context_warm=true`, PID `583`) keeps the VA-API device context (`g_hw_device_ctx`), pre-derived Vulkan device context (`g_vulkan_ctx`), VA-API decoder surface pool (`g_cached_dec_hw_frames`, 32 surfaces), and configured video `AVFilterGraph` (`g_cached_vgraph`, including Vulkan `libplacebo` BT.2390 shader graph) warm across seeks with monotonic PTS offsets. It served all **20 consecutive hardware seek jobs** (`5×` 1080p→720p VA-API + `5×` 4K 10-bit HEVC→1080p VA-API + `5×` 4K HDR10 PQ 4s-grid + `5×` 4K HDR10 PQ 2s short-grid) with **`0` fallbacks** and **`0` respawns**, producing verified non-blank BT.709 SDR frames (`YMIN=17–20`, `YAVG=154.08–154.20`, `YMAX=228–229`, zero leaked HDR metadata).
 
 | AMD Radeon Real Hardware A/B Workload (`5` consecutive seeks) | Cold Per-Seek CLI FFmpeg TTFS | Resident C11 GPU Warm Pool TTFS | Speedup / Delta |
 | --- | ---: | ---: | ---: |
-| **1080p H.264 8-bit SDR → 720p H.264 VA-API** | med **`326 – 341 ms`** (`min 315 ms`) | med **`247 – 250 ms`** (`min 241 ms`) | **`1.30× – 1.38×`** (**`-76 to -94 ms`**) |
-| **4K HEVC 10-bit SDR → 1080p H.264 8-bit VA-API** | med **`682 – 687 ms`** (`min 640 ms`) | med **`627 – 629 ms`** (`min 617 ms`) | **`1.08× – 1.10×`** (**`-53 to -61 ms`**) |
-| **4K HDR10 (PQ) Vulkan `libplacebo` → 1080p H.264 SDR** | cold **`1,093 ms`** / warm-cache CLI med **`1,006 ms`** (`min 963 ms`) | med **`918 ms`** (`min 858 ms`, `avg 908 ms`) | **`1.19×` vs cold (`-175 ms`)** / **`1.10×` vs warm CLI (`-88 ms`)** |
+| **1080p H.264 8-bit SDR → 720p H.264 VA-API** (`4s` grid) | med **`322 ms`** (`min 308 ms`) | med **`246 ms`** (`min 240 ms`) | **`1.31×`** (**`-76 ms`**) |
+| **4K HEVC 10-bit SDR → 1080p H.264 8-bit VA-API** (`4s` grid) | med **`690 ms`** (`min 664 ms`) | med **`627 ms`** (`min 617 ms`) | **`1.10×`** (**`-63 ms`**) |
+| **4K HDR10 (PQ) Vulkan `libplacebo` → 1080p H.264 SDR** (`4s` grid, persistent `AVFilterGraph` + surface pool) | cold **`1,115 ms`** / warm-cache CLI med **`1,047 ms`** (`min 982 ms`) | med **`756 ms`** (`min 586 ms`, `avg 723 ms`) | **`1.47×` vs cold (`-359 ms`)** / **`1.38×` vs warm CLI (`-290 ms`)** |
+| **4K HDR10 (PQ) Vulkan `libplacebo` → 1080p H.264 SDR** (**`2.0s` short grid** + persistent `AVFilterGraph` + surface pool) | *(vs `4s` cold CLI `1,115 ms` / `4s` resident `756 ms`)* | med **`406 ms`** (**`min 218 ms`**, `avg 333 ms`) | **`2.75×` vs 4s cold (`-709 ms`)** / **`1.86×` vs 4s resident (`-350 ms`)** |
 
-*Note: Reusing the pre-derived persistent Vulkan + VA-API contexts inside `goby-gpu-helper` eliminates ~76–175 ms of per-seek process/LLVM/Vulkan/VA-API initialization; remaining TTFS (~850ms for 4K HDR10) is pure 4.0s (96-frame) 4K decode + BT.2390 tone-map + encode silicon time on the GPU.*
+*Note: Adding persistent `AVFilterGraph` + VA-API decoder surface pool reuse saved an additional `162 ms` median (`918 ms -> 756 ms`) on the 4s 4K HDR10 grid, and pairing it with the default `2.0s` short transcode grid (`GOBY_TRANSCODE_GRID_MS=2000`) brought real AMD Radeon 4K HDR10 BT.2020 PQ → 1080p BT.709 SDR seek TTFS down to **`406 ms` median (`218 ms` min)** — a **`2.75×`** total reduction from cold CLI FFmpeg.*
 
 ---
 
@@ -157,9 +158,9 @@ Measured on `test-env` (`12` x86_64 cores, Linux `6.12`, real `postgres:17-bookw
 
 Executed via `./scripts/run-browser-playback-e2e.sh` on `test-env` (ephemeral PG17 + `goby` + built `web/player` + Playwright Chromium `1243`, **zero NAS access**):
 
-| E2E Suite (`3/3 PASS` in `12.6 s`) | Verified Invariants |
+| E2E Suite (`3/3 PASS` in `11.9 s`) | Verified Invariants |
 | --- | --- |
-| **`e2e/playback-timeline.spec.ts` (Test 1 — `6.0 s`)** | Real Chromium `<video>` playback advance, forward seek (`8.5s`) & backward seek (`2.0s`) timeline continuity, `>= 5h` ticket TTL, Read-Your-Writes `resume.position_ms`, zero `/emby/` or `/admin/v1/` calls |
-| **`e2e/playback-timeline.spec.ts` (Test 2 — `5.3 s`)** | Forced Tier 3 `window_transcode` (`av1/opus`), `master.m3u8` RFC 6381 `CODECS`, random-seek `seg/2.m4s` canonical `seq=3` + `tfdt ~ 8000ms` (zero `tfdt=0` cache pollution), `delay_moov` complete `av1C`, real Chromium `hls.js` MSE playback + `8.5s` seek |
+| **`e2e/playback-timeline.spec.ts` (Test 1 — `5.6 s`)** | Real Chromium `<video>` playback advance, forward seek (`8.5s`) & backward seek (`2.0s`) timeline continuity, `>= 5h` ticket TTL, Read-Your-Writes `resume.position_ms`, zero `/emby/` or `/admin/v1/` calls |
+| **`e2e/playback-timeline.spec.ts` (Test 2 — `4.9 s`)** | Forced Tier 3 `window_transcode` (`av1/opus`) on `2.0s` short grid, multi-rung ABR `master.m3u8` RFC 6381 `CODECS`, random-seek middle segment canonical `seq` + `tfdt` (zero `tfdt=0` cache pollution), `delay_moov` complete `av1C`, real Chromium `hls.js` MSE playback + `8.5s` seek |
 | **`e2e/player-native.spec.ts` (`577 ms`)** | Clean-room standalone native SPA auth, library browse, detail view, `/media/v1/` CMAF delivery, zero `/emby/` or `/admin/v1/` leakage |
 

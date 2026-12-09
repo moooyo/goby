@@ -401,7 +401,13 @@ test('buildClientCapability probes codecs, prefers CMAF HLS, and honors ASS circ
   resetClientSubtitleCircuitBreakers();
   const cap = buildClientCapability({
     canPlayType: (mime) => {
-      if (mime.includes('hvc1') || mime.includes('opus') || mime.includes('webm')) {
+      if (
+        mime.includes('avc1') ||
+        mime.includes('hvc1') ||
+        mime.includes('mp4a.40.2') ||
+        mime.includes('opus') ||
+        mime.includes('webm')
+      ) {
         return 'probably';
       }
       return '';
@@ -443,7 +449,43 @@ test('buildClientCapability probes codecs, prefers CMAF HLS, and honors ASS circ
     },
   });
   assert.equal(fallbackCap.client_ass, false);
+  assert.deepEqual(fallbackCap.video_codecs, ['h264']);
+  assert.deepEqual(fallbackCap.audio_codecs, ['aac']);
   resetClientSubtitleCircuitBreakers();
+});
+
+test('buildClientCapability omits h264/aac when open-source browser probe supports only av1/vp9 and opus/flac', () => {
+  const cap = buildClientCapability({
+    canPlayType: (mime) => {
+      if (
+        mime.includes('av01') ||
+        mime.includes('vp9') ||
+        mime.includes('opus') ||
+        mime.includes('flac') ||
+        mime.includes('fLaC')
+      ) {
+        return 'probably';
+      }
+      return '';
+    },
+    supportsMseHls: true,
+    supportsNativeHls: false,
+  });
+
+  assert.deepEqual(cap.containers, ['mp4', 'webm', 'cmaf']);
+  assert.deepEqual(cap.video_codecs, ['av1', 'vp9']);
+  assert.deepEqual(cap.audio_codecs, ['opus', 'flac']);
+  assert.equal(cap.video_codecs.includes('h264'), false);
+  assert.equal(cap.audio_codecs.includes('aac'), false);
+
+  const minimalCap = buildClientCapability({
+    canPlayType: () => '',
+    supportsMseHls: false,
+    supportsNativeHls: false,
+  });
+  assert.deepEqual(minimalCap.containers, ['mp4']);
+  assert.deepEqual(minimalCap.video_codecs, ['h264']);
+  assert.deepEqual(minimalCap.audio_codecs, ['aac']);
 });
 
 test('subtitle codec helpers classify ASS/VTT/SRT and convert SRT timestamps to WebVTT', () => {

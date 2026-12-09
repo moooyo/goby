@@ -9,26 +9,29 @@ import (
 )
 
 const (
-	defaultListenAddr     = ":8096"
-	defaultPlexListenAddr = ":32400"
-	defaultSegCacheMaxMB  = 256
-	defaultCQRSMaxMB      = 256
-	defaultFFmpegBin      = "ffmpeg"
-	minSecretBytes        = 32
+	defaultListenAddr            = ":8096"
+	defaultPlexListenAddr        = ":32400"
+	defaultSegCacheMaxMB         = 256
+	defaultCQRSMaxMB             = 256
+	defaultFFmpegBin             = "ffmpeg"
+	defaultTranscodeGridMS int64 = 2000
+	minTranscodeGridMS     int64 = 1000
+	maxTranscodeGridMS     int64 = 10000
+	minSecretBytes               = 32
 )
 
 // Config holds runtime settings for a homogeneous stateless goby-next node.
 // All nodes in a cluster run identical binaries and configuration shapes,
 // sharing PostgreSQL 17, event bus, segment cache, blob CAS, and signing keys.
 type Config struct {
-	NodeID             string
-	ListenAddr         string
-	PlexListenAddr     string
-	EnableEmby         bool
-	EnablePlex         bool
-	DatabaseURL        string
-	TicketSecret       string
-	WorkerSharedSecret string
+	NodeID                 string
+	ListenAddr             string
+	PlexListenAddr         string
+	EnableEmby             bool
+	EnablePlex             bool
+	DatabaseURL            string
+	TicketSecret           string
+	WorkerSharedSecret     string
 	MediaRoot              string
 	BlobDir                string
 	SegCacheMaxMB          int
@@ -36,6 +39,7 @@ type Config struct {
 	CQRSMaxMB              int
 	FFmpegBin              string
 	FFprobeBin             string
+	TranscodeGridMS        int64
 	InternalURL            string
 	PeerURLs               []string
 	S3Endpoint             string
@@ -127,6 +131,15 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ffmpegBin = defaultFFmpegBin
 	}
 
+	transcodeGridMS := defaultTranscodeGridMS
+	if raw := strings.TrimSpace(getenv("GOBY_TRANSCODE_GRID_MS")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v <= 0 {
+			return Config{}, fmt.Errorf("config: invalid GOBY_TRANSCODE_GRID_MS %q: must be positive integer", raw)
+		}
+		transcodeGridMS = v
+	}
+
 	s3PathStyle := false
 	if raw := strings.TrimSpace(getenv("GOBY_S3_PATH_STYLE")); raw != "" {
 		b, err := strconv.ParseBool(raw)
@@ -162,6 +175,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		CQRSMaxMB:              cqrsMaxMB,
 		FFmpegBin:              ffmpegBin,
 		FFprobeBin:             strings.TrimSpace(getenv("GOBY_FFPROBE")),
+		TranscodeGridMS:        transcodeGridMS,
 		InternalURL:            strings.TrimRight(strings.TrimSpace(getenv("GOBY_INTERNAL_URL")), "/"),
 		PeerURLs:               peerURLs,
 		S3Endpoint:             strings.TrimSpace(getenv("GOBY_S3_ENDPOINT")),
@@ -204,6 +218,9 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.FFmpegBin) == "" {
 		return errors.New("config: GOBY_FFMPEG must not be empty")
 	}
+	if c.TranscodeGridMS < minTranscodeGridMS || c.TranscodeGridMS > maxTranscodeGridMS {
+		return fmt.Errorf("config: GOBY_TRANSCODE_GRID_MS must be in [%d, %d], got %d", minTranscodeGridMS, maxTranscodeGridMS, c.TranscodeGridMS)
+	}
 	if c.TicketSecret != "" && len(c.TicketSecret) < minSecretBytes {
 		return fmt.Errorf("config: GOBY_TICKET_SECRET must be at least %d bytes", minSecretBytes)
 	}
@@ -239,6 +256,9 @@ func (c Config) withDefaults() Config {
 	}
 	if strings.TrimSpace(c.FFmpegBin) == "" {
 		c.FFmpegBin = defaultFFmpegBin
+	}
+	if c.TranscodeGridMS <= 0 {
+		c.TranscodeGridMS = defaultTranscodeGridMS
 	}
 	return c
 }

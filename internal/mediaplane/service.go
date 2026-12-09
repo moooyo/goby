@@ -3,6 +3,8 @@ package mediaplane
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -645,9 +647,39 @@ func (s *Service) ServeHybridAudioSegment(
 	return nil
 }
 
+// abrLadderRung defines one canonical Tier 3 adaptive bitrate rendition tier.
+type abrLadderRung struct {
+	name       string
+	width      int
+	height     int
+	bitrateBPS int64
+}
+
+var canonicalABRLadder = []abrLadderRung{
+	{name: "2160p-20m", width: 3840, height: 2160, bitrateBPS: 20_000_000},
+	{name: "1080p-8m", width: 1920, height: 1080, bitrateBPS: 8_000_000},
+	{name: "1080p-4m", width: 1920, height: 1080, bitrateBPS: 4_000_000},
+	{name: "720p-3m", width: 1280, height: 720, bitrateBPS: 3_000_000},
+	{name: "480p-1500k", width: 854, height: 480, bitrateBPS: 1_500_000},
+}
+
+type transcodeMasterMeta struct {
+	vcodec           string
+	acodec           string
+	width            int
+	height           int
+	bps              int64
+	bitDepth         int
+	audioChannels    int
+	selectedAudioIdx int
+	toneMapSDR       bool
+	burnSubtitleIdx  int
+}
+
 // ServeTranscodeMaster implements Tier 3 Windowed Deterministic Transcode
-// HLS v7 master.m3u8 generation with explicit RFC 6381 CODECS so MSE clients
-// (hls.js / AVPlayer) initialize SourceBuffers accurately for AV1/HEVC/Opus/AAC.
+// HLS v7 master.m3u8 generation with explicit RFC 6381 CODECS and multi-rung
+// ABR ladder variants so MSE clients (hls.js / AVPlayer) initialize
+// SourceBuffers accurately and can step down smoothly under congestion.
 func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, profile, rawQuery string) error {
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
@@ -663,8 +695,8 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 		return err
 	}
 
-	vcodec, acodec, width, height, bps, bitDepth := resolveTranscodeMasterMeta(s, profile, asset)
-	codecs := buildTranscodeRFC6381Codecs(vcodec, acodec, bitDepth, len(asset.AudioTracks) > 0)
+	meta := resolveTranscodeMasterMeta(s, profile, asset)
+	codecs := buildTranscodeRFC6381Codecs(meta.vcodec, meta.acodec, meta.bitDepth, len(asset.AudioTracks) > 0)
 
 	query := ticketQueryOnly(rawQuery)
 	if rawStart := ticket.ExtractQueryParam(rawQuery, "start_ms"); rawStart != "" {
@@ -675,15 +707,57 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 		}
 	}
 
+	variants := make([]cmaf.VideoRendition, 0, len(canonicalABRLadder)+1)
+	variants = append(variants, cmaf.VideoRendition{
+		BandwidthBPS: meta.bps,
+		Width:        meta.width,
+		Height:       meta.height,
+		Codec:        codecs,
+		URI:          "main.m3u8",
+	})
+
+	if meta.burnSubtitleIdx < 0 && !isAtOrBelowLowestABRRung(meta.width, meta.height, meta.bps) {
+		for _, rung := range canonicalABRLadder {
+			if rung.bitrateBPS >= meta.bps {
+				continue
+			}
+			if meta.width > 0 && meta.height > 0 && rung.width > meta.width && rung.height > meta.height {
+				continue
+			}
+			rungW, rungH := fitEvenDimensions(meta.width, meta.height, rung.width, rung.height)
+			if rungW <= 0 || rungH <= 0 {
+				continue
+			}
+			rungSpec := TranscodeSpec{
+				VideoCodec:       meta.vcodec,
+				AudioCodec:       meta.acodec,
+				TargetWidth:      rungW,
+				TargetHeight:     rungH,
+				VideoBitrateBPS:  rung.bitrateBPS,
+				AudioChannels:    meta.audioChannels,
+				TargetBitDepth:   meta.bitDepth,
+				ToneMapSDR:       meta.toneMapSDR,
+				SelectedAudioIdx: meta.selectedAudioIdx,
+				BurnSubtitleIdx:  -1,
+			}
+			rungProfile := buildABRRungProfileHash(rung.name, rungSpec)
+			if !isValidProfileHash(rungProfile) || rungProfile == profile {
+				continue
+			}
+			s.RegisterTranscodeSpec(rungProfile, rungSpec)
+			variants = append(variants, cmaf.VideoRendition{
+				BandwidthBPS: rung.bitrateBPS,
+				Width:        rungW,
+				Height:       rungH,
+				Codec:        codecs,
+				URI:          resolveTranscodeSiblingURI(r, assetID, profile, rungProfile),
+			})
+		}
+	}
+
 	body, err := cmaf.BuildMasterPlaylist(cmaf.MasterPlaylistSpec{
-		Video: cmaf.VideoRendition{
-			BandwidthBPS: bps,
-			Width:        width,
-			Height:       height,
-			Codec:        codecs,
-			URI:          "main.m3u8",
-		},
-		Query: query,
+		Variants: variants,
+		Query:    query,
 	})
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
@@ -692,75 +766,188 @@ func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWrite
 	return nil
 }
 
-func resolveTranscodeMasterMeta(s *Service, profile string, asset AssetMeta) (vcodec, acodec string, width, height int, bps int64, bitDepth int) {
+func resolveTranscodeMasterMeta(s *Service, profile string, asset AssetMeta) transcodeMasterMeta {
+	meta := transcodeMasterMeta{
+		selectedAudioIdx: defaultAudioTrackIndex(asset),
+		burnSubtitleIdx:  -1,
+	}
+	if len(asset.AudioTracks) > 0 {
+		meta.audioChannels = 2
+	}
 	if spec, ok := s.LookupTranscodeSpec(profile); ok {
-		vcodec = strings.ToLower(strings.TrimSpace(spec.VideoCodec))
-		acodec = strings.ToLower(strings.TrimSpace(spec.AudioCodec))
-		width = spec.TargetWidth
-		height = spec.TargetHeight
-		bps = spec.VideoBitrateBPS
-		bitDepth = spec.TargetBitDepth
+		meta.vcodec = strings.ToLower(strings.TrimSpace(spec.VideoCodec))
+		meta.acodec = strings.ToLower(strings.TrimSpace(spec.AudioCodec))
+		meta.width = spec.TargetWidth
+		meta.height = spec.TargetHeight
+		meta.bps = spec.VideoBitrateBPS
+		meta.bitDepth = spec.TargetBitDepth
+		if spec.AudioChannels > 0 {
+			meta.audioChannels = spec.AudioChannels
+		}
+		meta.toneMapSDR = spec.ToneMapSDR
+		meta.selectedAudioIdx = spec.SelectedAudioIdx
+		meta.burnSubtitleIdx = spec.BurnSubtitleIdx
 	}
 	lower := strings.ToLower(profile)
-	if vcodec == "" {
+	if meta.vcodec == "" {
 		switch {
 		case strings.Contains(lower, "av1"):
-			vcodec = "av1"
+			meta.vcodec = "av1"
 		case strings.Contains(lower, "hevc"), strings.Contains(lower, "h265"):
-			vcodec = "hevc"
+			meta.vcodec = "hevc"
 		default:
-			vcodec = "h264"
+			meta.vcodec = "h264"
 		}
 	}
-	if acodec == "" {
+	if meta.acodec == "" {
 		if strings.Contains(lower, "opus") {
-			acodec = "opus"
+			meta.acodec = "opus"
 		} else {
-			acodec = "aac"
+			meta.acodec = "aac"
 		}
 	}
-	if bitDepth <= 0 {
+	if meta.bitDepth <= 0 {
 		if strings.Contains(lower, "10bit") {
-			bitDepth = 10
+			meta.bitDepth = 10
 		} else {
-			bitDepth = 8
+			meta.bitDepth = 8
 		}
 	}
-	if bps <= 0 {
+	if meta.bps <= 0 {
 		switch {
 		case strings.HasPrefix(lower, "2160p"):
-			bps = 20_000_000
+			meta.bps = 20_000_000
 		case strings.HasPrefix(lower, "1080p-8m"):
-			bps = 8_000_000
+			meta.bps = 8_000_000
 		case strings.HasPrefix(lower, "1080p"):
-			bps = 4_000_000
+			meta.bps = 4_000_000
 		case strings.HasPrefix(lower, "720p"):
-			bps = 3_000_000
+			meta.bps = 3_000_000
 		case strings.HasPrefix(lower, "480p"):
-			bps = 1_500_000
+			meta.bps = 1_500_000
 		default:
-			bps = estimateBandwidthBPS(asset, asset.DurationMS)
+			meta.bps = estimateBandwidthBPS(asset, asset.DurationMS)
 		}
 	}
-	if width <= 0 || height <= 0 {
+	if meta.width <= 0 || meta.height <= 0 {
 		switch {
 		case strings.HasPrefix(lower, "2160p"):
-			width, height = 3840, 2160
+			meta.width, meta.height = 3840, 2160
 		case strings.HasPrefix(lower, "1080p"):
-			width, height = 1920, 1080
+			meta.width, meta.height = 1920, 1080
 		case strings.HasPrefix(lower, "720p"):
-			width, height = 1280, 720
+			meta.width, meta.height = 1280, 720
 		case strings.HasPrefix(lower, "480p"):
-			width, height = 854, 480
+			meta.width, meta.height = 854, 480
 		default:
 			if asset.Video != nil && asset.Video.Width > 0 && asset.Video.Height > 0 {
-				width, height = asset.Video.Width, asset.Video.Height
+				meta.width, meta.height = asset.Video.Width, asset.Video.Height
 			} else {
-				width, height = 1920, 1080
+				meta.width, meta.height = 1920, 1080
 			}
 		}
 	}
-	return vcodec, acodec, width, height, bps, bitDepth
+	return meta
+}
+
+func isAtOrBelowLowestABRRung(width, height int, bps int64) bool {
+	lowest := canonicalABRLadder[len(canonicalABRLadder)-1]
+	if bps <= lowest.bitrateBPS {
+		return true
+	}
+	if width > 0 && height > 0 && width <= lowest.width && height <= lowest.height {
+		return true
+	}
+	return false
+}
+
+func buildABRRungProfileHash(rungName string, spec TranscodeSpec) string {
+	raw := fmt.Sprintf(
+		"%s|v=%s|a=%s|ai=%d|ch=%d|%dx%d@%d|bd=%d|tm=%t|burn=%d",
+		rungName, spec.VideoCodec, spec.AudioCodec, spec.SelectedAudioIdx, spec.AudioChannels,
+		spec.TargetWidth, spec.TargetHeight, spec.VideoBitrateBPS, spec.TargetBitDepth,
+		spec.ToneMapSDR, spec.BurnSubtitleIdx,
+	)
+	sum := sha256.Sum256([]byte(raw))
+	parts := make([]string, 0, 6)
+	parts = append(parts, rungName)
+	if spec.VideoCodec != "" {
+		parts = append(parts, spec.VideoCodec)
+	}
+	if spec.AudioCodec != "" {
+		parts = append(parts, spec.AudioCodec)
+	}
+	if spec.TargetBitDepth >= 10 {
+		parts = append(parts, "10bit")
+	}
+	parts = append(parts, "abr", hex.EncodeToString(sum[:4]))
+	return strings.Join(parts, "-")
+}
+
+func fitEvenDimensions(srcW, srcH, maxW, maxH int) (int, int) {
+	if srcW <= 0 || srcH <= 0 {
+		return roundEvenDown(maxW), roundEvenDown(maxH)
+	}
+	if maxW <= 0 && maxH <= 0 {
+		return roundEvenDown(srcW), roundEvenDown(srcH)
+	}
+	if maxW > 0 && maxH > 0 {
+		if srcW <= maxW && srcH <= maxH {
+			return roundEvenDown(srcW), roundEvenDown(srcH)
+		}
+		boundW := roundEvenDown(maxW)
+		boundH := roundEvenDown(maxH)
+		if int64(srcW)*int64(boundH) >= int64(boundW)*int64(srcH) {
+			outW := boundW
+			outH := roundEvenRatio(int64(outW)*int64(srcH), int64(srcW))
+			if outH > boundH {
+				outH = boundH
+			}
+			return outW, outH
+		}
+		outH := boundH
+		outW := roundEvenRatio(int64(outH)*int64(srcW), int64(srcH))
+		if outW > boundW {
+			outW = boundW
+		}
+		return outW, outH
+	}
+	if maxW > 0 {
+		if srcW <= maxW {
+			return roundEvenDown(srcW), roundEvenDown(srcH)
+		}
+		outW := roundEvenDown(maxW)
+		outH := roundEvenRatio(int64(outW)*int64(srcH), int64(srcW))
+		return outW, outH
+	}
+	if srcH <= maxH {
+		return roundEvenDown(srcW), roundEvenDown(srcH)
+	}
+	outH := roundEvenDown(maxH)
+	outW := roundEvenRatio(int64(outH)*int64(srcW), int64(srcH))
+	return outW, outH
+}
+
+func roundEvenDown(v int) int {
+	if v <= 0 {
+		return 0
+	}
+	if v < 2 {
+		return 2
+	}
+	return v &^ 1
+}
+
+func roundEvenRatio(num, den int64) int {
+	if num <= 0 || den <= 0 {
+		return 2
+	}
+	units := (num + den) / (2 * den)
+	res := int(units * 2)
+	if res < 2 {
+		return 2
+	}
+	return res
 }
 
 func buildTranscodeRFC6381Codecs(vcodec, acodec string, bitDepth int, hasAudio bool) string {
@@ -1536,6 +1723,43 @@ func resolveHybridVideoURI(r *http.Request, assetID int64, profile string) strin
 		}
 	}
 	return fmt.Sprintf("/media/v1/assets/%d/remux/video/main.m3u8", assetID)
+}
+
+func resolveTranscodeSiblingURI(r *http.Request, assetID int64, profile, rungProfile string) string {
+	if r != nil && r.URL != nil && r.URL.Path != "" {
+		p := path.Clean(r.URL.Path)
+		var (
+			base    string
+			matched bool
+		)
+		if prefix, ok := strings.CutSuffix(p, "/"+profile+"/master.m3u8"); ok {
+			base = prefix
+			matched = true
+		} else if idx := strings.LastIndex(p, "/transcode/"); idx >= 0 && strings.HasSuffix(p, "/master.m3u8") {
+			base = p[:idx+len("/transcode")]
+			matched = true
+		}
+		if matched {
+			if fwd := sanitizeForwardedPrefix(r.Header.Get("X-Forwarded-Prefix")); fwd != "" &&
+				base != fwd && !strings.HasPrefix(base, fwd+"/") {
+				base = fwd + base
+			}
+			candidate := path.Clean(base + "/" + rungProfile + "/main.m3u8")
+			if cmaf.ValidManifestURI(candidate) {
+				return candidate
+			}
+		}
+	}
+	fallback := fmt.Sprintf("/media/v1/assets/%d/transcode/%s/main.m3u8", assetID, rungProfile)
+	if r != nil {
+		if fwd := sanitizeForwardedPrefix(r.Header.Get("X-Forwarded-Prefix")); fwd != "" {
+			candidate := path.Clean(fwd + fallback)
+			if cmaf.ValidManifestURI(candidate) {
+				return candidate
+			}
+		}
+	}
+	return fallback
 }
 
 func sanitizeForwardedPrefix(raw string) string {

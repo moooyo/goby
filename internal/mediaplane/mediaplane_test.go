@@ -1397,7 +1397,7 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	// window is provably much smaller than the full file.
 	mp4Bytes := buildMultiGOPSyntheticAVMP4(4, 4, 4096, 512)
 	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
-		"movies/4gop.mp4": mp4Bytes,
+		"movies/4gop.mp4":   mp4Bytes,
 		"movies/exotic.avi": bytes.Repeat([]byte("RIFF-AVI-EXOTIC-"), 64),
 	})
 	if err != nil {
@@ -2201,5 +2201,368 @@ func TestTier2HybridAudioNaturalGOPPlaylistAndScheduleAlignment(t *testing.T) {
 	aviExtInf := extractExtInfLines(aviRec.Body.String())
 	if len(aviExtInf) != 3 || aviExtInf[0] != "#EXTINF:4.000," || aviExtInf[1] != "#EXTINF:4.000," || aviExtInf[2] != "#EXTINF:2.000," {
 		t.Fatalf("expected fixed-grid fallback for non-indexable AVI, got %v", aviExtInf)
+	}
+}
+
+type parsedMasterVariant struct {
+	streamInf string
+	uri       string
+}
+
+func parseMasterVariants(playlist string) []parsedMasterVariant {
+	lines := strings.Split(playlist, "\n")
+	var out []parsedMasterVariant
+	for i := 0; i < len(lines); i++ {
+		if strings.HasPrefix(lines[i], "#EXT-X-STREAM-INF:") && i+1 < len(lines) {
+			out = append(out, parsedMasterVariant{
+				streamInf: lines[i],
+				uri:       strings.TrimSpace(lines[i+1]),
+			})
+		}
+	}
+	return out
+}
+
+func TestServeTranscodeMasterMultiRungABRLadder(t *testing.T) {
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/scope.mkv": []byte("synthetic-scope-media"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				701: {
+					AssetID:       701,
+					LibraryID:     1,
+					RelPath:       "movies/scope.mkv",
+					FileSize:      21,
+					Container:     "mkv",
+					DurationMS:    12_000,
+					MediaRevision: 1,
+					Video:         &VideoTrackMeta{Index: 0, Codec: "hevc", Width: 3840, Height: 1600, BitDepth: 10},
+					AudioTracks: []TrackMeta{
+						{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true},
+						{Index: 2, Codec: "eac3", Language: "jpn", Channels: 6},
+					},
+				},
+			},
+			backend: memStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID:        11,
+		SessionID:     22,
+		AssetID:       701,
+		MediaRevision: 1,
+	}, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	const primaryProfile = "1080p-8m-hevc-opus-10bit-deadbeefcafe"
+	primarySpec := TranscodeSpec{
+		VideoCodec:       "hevc",
+		AudioCodec:       "opus",
+		TargetWidth:      1920,
+		TargetHeight:     800,
+		VideoBitrateBPS:  8_000_000,
+		AudioChannels:    6,
+		TargetBitDepth:   10,
+		ToneMapSDR:       true,
+		SelectedAudioIdx: 2,
+		BurnSubtitleIdx:  -1,
+	}
+	svc.RegisterTranscodeSpec(primaryProfile, primarySpec)
+
+	handler := svc.Handler()
+	reqURL := fmt.Sprintf("/media/v1/assets/701/transcode/%s/master.m3u8?ticket=%s", primaryProfile, tok)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, reqURL, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET master.m3u8 status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	body := rec.Body.String()
+	if strings.Contains(body, "..") {
+		t.Fatalf("master playlist must not contain '..' path segments:\n%s", body)
+	}
+
+	variants := parseMasterVariants(body)
+	if len(variants) != 4 {
+		t.Fatalf("expected 4 ABR variants (primary + 1080p-4m, 720p-3m, 480p-1500k), got %d:\n%s", len(variants), body)
+	}
+
+	wantCodecs := `CODECS="hvc1.2.4.L120.B0,opus"`
+
+	// Variant 0 must be the planned primary rendition at relative "main.m3u8".
+	if !strings.Contains(variants[0].streamInf, "BANDWIDTH=8000000") ||
+		!strings.Contains(variants[0].streamInf, "RESOLUTION=1920x800") ||
+		!strings.Contains(variants[0].streamInf, wantCodecs) {
+		t.Fatalf("unexpected primary STREAM-INF: %s", variants[0].streamInf)
+	}
+	if variants[0].uri != "main.m3u8?ticket="+tok {
+		t.Fatalf("unexpected primary URI: %q", variants[0].uri)
+	}
+
+	wantLower := []struct {
+		rungPrefix string
+		bps        int64
+		width      int
+		height     int
+	}{
+		{rungPrefix: "1080p-4m-hevc-opus-10bit-abr-", bps: 4_000_000, width: 1920, height: 800},
+		{rungPrefix: "720p-3m-hevc-opus-10bit-abr-", bps: 3_000_000, width: 1280, height: 534},
+		{rungPrefix: "480p-1500k-hevc-opus-10bit-abr-", bps: 1_500_000, width: 854, height: 356},
+	}
+
+	for i, want := range wantLower {
+		v := variants[i+1]
+		wantBW := fmt.Sprintf("BANDWIDTH=%d", want.bps)
+		wantRes := fmt.Sprintf("RESOLUTION=%dx%d", want.width, want.height)
+		if !strings.Contains(v.streamInf, wantBW) ||
+			!strings.Contains(v.streamInf, wantRes) ||
+			!strings.Contains(v.streamInf, wantCodecs) {
+			t.Fatalf("variant %d STREAM-INF = %q, want %s %s %s", i+1, v.streamInf, wantBW, wantRes, wantCodecs)
+		}
+		pathPart, queryPart, ok := strings.Cut(v.uri, "?")
+		if !ok || queryPart != "ticket="+tok {
+			t.Fatalf("variant %d URI %q missing expected ticket query", i+1, v.uri)
+		}
+		rest, ok := strings.CutPrefix(pathPart, "/media/v1/assets/701/transcode/")
+		if !ok {
+			t.Fatalf("variant %d URI %q missing expected asset prefix", i+1, v.uri)
+		}
+		rungProfile, ok := strings.CutSuffix(rest, "/main.m3u8")
+		if !ok || !strings.HasPrefix(rungProfile, want.rungPrefix) {
+			t.Fatalf("variant %d rungProfile = %q, want prefix %q", i+1, rungProfile, want.rungPrefix)
+		}
+		if !isValidProfileHash(rungProfile) {
+			t.Fatalf("variant %d rungProfile %q fails isValidProfileHash", i+1, rungProfile)
+		}
+
+		// Verify auto-registered TranscodeSpec matches exact aspect-ratio & codec settings.
+		regSpec, found := svc.LookupTranscodeSpec(rungProfile)
+		if !found {
+			t.Fatalf("expected auto-registered TranscodeSpec for %q", rungProfile)
+		}
+		if regSpec.VideoCodec != "hevc" || regSpec.AudioCodec != "opus" ||
+			regSpec.TargetWidth != want.width || regSpec.TargetHeight != want.height ||
+			regSpec.VideoBitrateBPS != want.bps || regSpec.AudioChannels != 6 ||
+			regSpec.TargetBitDepth != 10 || !regSpec.ToneMapSDR ||
+			regSpec.SelectedAudioIdx != 2 || regSpec.BurnSubtitleIdx != -1 {
+			t.Fatalf("unexpected auto-registered TranscodeSpec for %q: %+v", rungProfile, regSpec)
+		}
+
+		// Verify sibling variant playlist is immediately servable with the same asset ticket.
+		subRec := httptest.NewRecorder()
+		handler.ServeHTTP(subRec, httptest.NewRequest(http.MethodGet, v.uri, nil))
+		if subRec.Code != http.StatusOK {
+			t.Fatalf("GET sibling ABR playlist %q status = %d, body = %s", v.uri, subRec.Code, subRec.Body.String())
+		}
+		if !strings.Contains(subRec.Body.String(), "seg/0.m4s") {
+			t.Fatalf("sibling ABR playlist %q missing segments:\n%s", v.uri, subRec.Body.String())
+		}
+	}
+}
+
+func TestServeTranscodeMasterSingleVariantForBurnInAndLowestRung(t *testing.T) {
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/demo.mkv": []byte("synthetic-demo-media"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				702: {
+					AssetID:       702,
+					LibraryID:     1,
+					RelPath:       "movies/demo.mkv",
+					FileSize:      20,
+					Container:     "mkv",
+					DurationMS:    10_000,
+					MediaRevision: 1,
+					AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+				},
+			},
+			backend: memStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	t.Run("burn_in_subtitle_emits_single_variant", func(t *testing.T) {
+		const burnProfile = "1080p-8m-h264-aac-burnsub01"
+		svc.RegisterTranscodeSpec(burnProfile, TranscodeSpec{
+			VideoCodec:       "h264",
+			AudioCodec:       "aac",
+			TargetWidth:      1920,
+			TargetHeight:     1080,
+			VideoBitrateBPS:  8_000_000,
+			AudioChannels:    2,
+			TargetBitDepth:   8,
+			SelectedAudioIdx: 1,
+			BurnSubtitleIdx:  3,
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/702/transcode/"+burnProfile+"/master.m3u8?ticket=tok1", nil)
+		rec := httptest.NewRecorder()
+		if err := svc.ServeTranscodeMaster(context.Background(), rec, req, 702, burnProfile, "ticket=tok1"); err != nil {
+			t.Fatalf("ServeTranscodeMaster: %v", err)
+		}
+		variants := parseMasterVariants(rec.Body.String())
+		if len(variants) != 1 {
+			t.Fatalf("expected 1 variant when BurnSubtitleIdx >= 0, got %d:\n%s", len(variants), rec.Body.String())
+		}
+		if variants[0].uri != "main.m3u8?ticket=tok1" {
+			t.Fatalf("unexpected primary URI: %q", variants[0].uri)
+		}
+	})
+
+	t.Run("lowest_rung_emits_single_variant", func(t *testing.T) {
+		const lowProfile = "480p-1500k-h264-aac-low01"
+		svc.RegisterTranscodeSpec(lowProfile, TranscodeSpec{
+			VideoCodec:       "h264",
+			AudioCodec:       "aac",
+			TargetWidth:      854,
+			TargetHeight:     480,
+			VideoBitrateBPS:  1_500_000,
+			AudioChannels:    2,
+			TargetBitDepth:   8,
+			SelectedAudioIdx: 1,
+			BurnSubtitleIdx:  -1,
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/702/transcode/"+lowProfile+"/master.m3u8?ticket=tok2", nil)
+		rec := httptest.NewRecorder()
+		if err := svc.ServeTranscodeMaster(context.Background(), rec, req, 702, lowProfile, "ticket=tok2"); err != nil {
+			t.Fatalf("ServeTranscodeMaster: %v", err)
+		}
+		variants := parseMasterVariants(rec.Body.String())
+		if len(variants) != 1 {
+			t.Fatalf("expected 1 variant for 480p/1.5M primary, got %d:\n%s", len(variants), rec.Body.String())
+		}
+		if variants[0].uri != "main.m3u8?ticket=tok2" {
+			t.Fatalf("unexpected primary URI: %q", variants[0].uri)
+		}
+	})
+}
+
+func TestServeTranscodeMasterABRForwardedPrefixAndSubpath(t *testing.T) {
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/demo.mkv": []byte("synthetic-demo-media"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				703: {
+					AssetID:       703,
+					LibraryID:     1,
+					RelPath:       "movies/demo.mkv",
+					FileSize:      20,
+					Container:     "mkv",
+					DurationMS:    10_000,
+					MediaRevision: 1,
+					AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+				},
+			},
+			backend: memStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	const profile = "1080p-8m-h264-aac-proxy01"
+	svc.RegisterTranscodeSpec(profile, TranscodeSpec{
+		VideoCodec:       "h264",
+		AudioCodec:       "aac",
+		TargetWidth:      1920,
+		TargetHeight:     1080,
+		VideoBitrateBPS:  8_000_000,
+		AudioChannels:    2,
+		TargetBitDepth:   8,
+		SelectedAudioIdx: 1,
+		BurnSubtitleIdx:  -1,
+	})
+
+	cases := []struct {
+		name            string
+		reqPath         string
+		forwardedPrefix string
+		wantSiblingBase string
+	}{
+		{
+			name:            "x_forwarded_prefix",
+			reqPath:         "/media/v1/assets/703/transcode/" + profile + "/master.m3u8",
+			forwardedPrefix: "/goby",
+			wantSiblingBase: "/goby/media/v1/assets/703/transcode/",
+		},
+		{
+			name:            "reverse_proxy_subpath",
+			reqPath:         "/proxy/goby/media/v1/assets/703/transcode/" + profile + "/master.m3u8",
+			wantSiblingBase: "/proxy/goby/media/v1/assets/703/transcode/",
+		},
+		{
+			name:            "x_forwarded_prefix_not_duplicated",
+			reqPath:         "/goby/media/v1/assets/703/transcode/" + profile + "/master.m3u8",
+			forwardedPrefix: "/goby",
+			wantSiblingBase: "/goby/media/v1/assets/703/transcode/",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.reqPath+"?ticket=tok99", nil)
+			if tc.forwardedPrefix != "" {
+				req.Header.Set("X-Forwarded-Prefix", tc.forwardedPrefix)
+			}
+			rec := httptest.NewRecorder()
+			if err := svc.ServeTranscodeMaster(context.Background(), rec, req, 703, profile, "ticket=tok99"); err != nil {
+				t.Fatalf("ServeTranscodeMaster: %v", err)
+			}
+			body := rec.Body.String()
+			if strings.Contains(body, "..") {
+				t.Fatalf("playlist must not contain '..':\n%s", body)
+			}
+			variants := parseMasterVariants(body)
+			if len(variants) != 4 {
+				t.Fatalf("expected 4 variants, got %d:\n%s", len(variants), body)
+			}
+			if variants[0].uri != "main.m3u8?ticket=tok99" {
+				t.Fatalf("expected primary relative URI, got %q", variants[0].uri)
+			}
+			for i := 1; i < len(variants); i++ {
+				if !strings.HasPrefix(variants[i].uri, tc.wantSiblingBase) {
+					t.Fatalf("variant %d URI = %q, want prefix %q", i, variants[i].uri, tc.wantSiblingBase)
+				}
+				if strings.HasPrefix(variants[i].uri, "/goby/goby/") {
+					t.Fatalf("variant %d URI duplicated forwarded prefix: %q", i, variants[i].uri)
+				}
+				if !strings.HasSuffix(variants[i].uri, "/main.m3u8?ticket=tok99") {
+					t.Fatalf("variant %d URI missing main.m3u8?ticket=tok99: %q", i, variants[i].uri)
+				}
+			}
+		})
 	}
 }
