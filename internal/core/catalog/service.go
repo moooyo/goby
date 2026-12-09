@@ -4,6 +4,8 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"sync"
+	"unicode/utf8"
 )
 
 // Repository defines the persistence and fallback boundary for core/catalog.
@@ -25,10 +27,30 @@ type HomeFallbackRepository interface {
 	QueryHomeFallback(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) (resume []ItemSummary, nextUp []ItemSummary, latest []ItemSummary, err error)
 }
 
+// SearchFallbackRepository is an optional extension of Repository that executes
+// full-text / trigram search directly against persistence for degraded or unloaded shards.
+type SearchFallbackRepository interface {
+	QuerySearchFallback(ctx context.Context, access UserAccess, libraryIDs []int64, query string, limit int) ([]ItemSummary, error)
+}
+
+// DrillDownFallbackRepository is an optional extension of Repository that serves
+// SeriesDrillDown and GetItemSummary directly from persistence when an item lives
+// in a degraded or unloaded shard.
+type DrillDownFallbackRepository interface {
+	QuerySeriesDrillDownFallback(ctx context.Context, access UserAccess, seriesID, seasonID int64) ([]ItemSummary, error)
+	QueryItemSummaryFallback(ctx context.Context, access UserAccess, itemID int64) (ItemSummary, error)
+}
+
 // ItemSummaryLoader is an optional extension of Repository that loads a small targeted
 // set of compact ItemSummary projections for incremental Copy-on-Write shard patching.
 type ItemSummaryLoader interface {
 	LoadItemSummaries(ctx context.Context, libraryID int64, itemIDs []int64) ([]ItemSummary, error)
+}
+
+type detailLoadCall struct {
+	done   chan struct{}
+	detail *ItemDetail // immutable canonical detail (UserState cleared)
+	err    error
 }
 
 // Service combines the sharded Copy-on-Write CQRS Index with Repository fallbacks
@@ -37,6 +59,9 @@ type Service struct {
 	index       *Index
 	repo        Repository
 	detailCache *detailCache
+
+	detailFlightMu sync.Mutex
+	detailInflight map[int64]*detailLoadCall
 }
 
 // NewService creates a catalog Service backed by idx and repo.
@@ -45,9 +70,10 @@ func NewService(idx *Index, repo Repository) *Service {
 		idx = NewIndex(DefaultIndexConfig())
 	}
 	return &Service{
-		index:       idx,
-		repo:        repo,
-		detailCache: newDetailCache(defaultDetailCacheCap),
+		index:          idx,
+		repo:           repo,
+		detailCache:    newDetailCache(defaultDetailCacheCap),
+		detailInflight: make(map[int64]*detailLoadCall),
 	}
 }
 
@@ -70,12 +96,18 @@ func (s *Service) Index() *Index {
 	return s.index
 }
 
-// Stats returns live operational metrics from the underlying sharded CQRS Index.
+// Stats returns live operational metrics from the underlying sharded CQRS Index,
+// including user-state and detail-cache memory estimates.
 func (s *Service) Stats() IndexStats {
 	if s == nil || s.index == nil {
 		return IndexStats{}
 	}
-	return s.index.Stats()
+	stats := s.index.Stats()
+	if s.detailCache != nil {
+		stats.DetailCacheBytes = s.detailCache.EstimatedBytes()
+		stats.TotalMemoryBytes += stats.DetailCacheBytes
+	}
+	return stats
 }
 
 // RefreshAll loads every library from the Repository and replaces its shard in Index.
@@ -116,11 +148,11 @@ func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 	return nil
 }
 
-// RefreshItems incrementally patches a small set of changed/added items (<= 32)
-// into an already-loaded non-degraded library shard without reloading the full
-// library. Whenever the patch is ineligible (degraded/unloaded shard, > 32 items,
-// missing/deleted items, hierarchical tree changes, or memory budget pressure),
-// it transparently falls back to RefreshLibrary.
+// RefreshItems incrementally patches a small set of changed, added, or removed
+// items (<= maxPatchItems, including hierarchical series/season/episode/album/track
+// changes) into an already-loaded non-degraded library shard without reloading the
+// full library. Whenever the delta is ineligible (degraded/unloaded shard, > maxPatchItems,
+// or single-shard memory budget exceeded), it transparently falls back to RefreshLibrary.
 func (s *Service) RefreshItems(ctx context.Context, libraryID int64, itemIDs []int64) error {
 	if s.detailCache != nil {
 		for _, id := range itemIDs {
@@ -158,8 +190,20 @@ func (s *Service) RefreshItems(ctx context.Context, libraryID int64, itemIDs []i
 
 	if loader, ok := s.repo.(ItemSummaryLoader); ok {
 		loaded, err := loader.LoadItemSummaries(ctx, libraryID, uniqueIDs)
-		if err == nil && len(loaded) == len(uniqueIDs) {
-			if s.index.PatchItems(libraryID, loaded) {
+		if err == nil {
+			var missingIDs []int64
+			if len(loaded) < len(uniqueIDs) {
+				present := make(map[int64]struct{}, len(loaded))
+				for i := range loaded {
+					present[loaded[i].ID] = struct{}{}
+				}
+				for _, id := range uniqueIDs {
+					if _, ok := present[id]; !ok {
+						missingIDs = append(missingIDs, id)
+					}
+				}
+			}
+			if s.index.ApplyDelta(libraryID, loaded, missingIDs) {
 				return nil
 			}
 		}
@@ -189,6 +233,25 @@ func (s *Service) hydrateUser(ctx context.Context, userID int64) (*userEntry, er
 		loader = s.repo.LoadUserState
 	}
 	return s.index.getOrLoadUser(ctx, userID, loader)
+}
+
+func overlayFallbackItemState(it *ItemSummary, u *userEntry) {
+	if u == nil {
+		return
+	}
+	st, ok := u.getState(it.ID)
+	if !ok {
+		return
+	}
+	if it.Kind.IsContainer() {
+		// Preserve SQL-computed container progress unless userEntry holds explicit values.
+		st.UnplayedCount = it.UserState.UnplayedCount
+		st.PlayedPercent = it.UserState.PlayedPercent
+		if it.UserState.Watched {
+			st.Watched = true
+		}
+	}
+	it.UserState = st
 }
 
 // Home aggregates Views, Resume, NextUp, and Latest for the authenticated user.
@@ -235,6 +298,7 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 		if sh.degraded {
 			degradedLibIDs = append(degradedLibIDs, sh.library.ID)
 		} else {
+			s.index.touchShard(sh)
 			activeShards = append(activeShards, sh)
 		}
 	}
@@ -435,9 +499,7 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 			if len(fbLatest) > 0 {
 				if u != nil {
 					for i := range fbLatest {
-						if st, ok := u.getState(fbLatest[i].ID); ok {
-							fbLatest[i].UserState = st
-						}
+						overlayFallbackItemState(&fbLatest[i], u)
 					}
 				}
 				res.Latest = append(res.Latest, fbLatest...)
@@ -482,9 +544,46 @@ func sortLatest(items []ItemSummary) {
 	})
 }
 
+// sortedIndexAt returns the item index at rank k (0 <= k < len(sh.items)) for the
+// requested sort order and direction, matching PostgreSQL NULLS LAST semantics for
+// ascending PremiereDate and CommunityRating.
+func (sh *libraryShard) sortedIndexAt(sortBy SortField, desc bool, k int) int32 {
+	n := len(sh.items)
+	switch sortBy {
+	case SortByAddedAt:
+		if desc {
+			return sh.byAddedDesc[k]
+		}
+		return sh.byAddedDesc[n-1-k]
+	case SortByPremiereDate:
+		if desc {
+			return sh.byPremiereDesc[k]
+		}
+		if k < sh.premiereNonEmpty {
+			return sh.byPremiereDesc[sh.premiereNonEmpty-1-k]
+		}
+		return sh.byPremiereDesc[k]
+	case SortByCommunityRating:
+		if desc {
+			return sh.byRatingDesc[k]
+		}
+		if k < sh.ratingNonZero {
+			return sh.byRatingDesc[sh.ratingNonZero-1-k]
+		}
+		return sh.byRatingDesc[k]
+	default: // SortBySortTitle
+		if !desc {
+			return sh.bySortTitle[k]
+		}
+		return sh.bySortTitle[n-1-k]
+	}
+}
+
 // BrowseLibrary returns a sorted, paginated slice of items in libraryID.
 // Uses the pre-sorted CQRS shard when loaded and non-degraded; seamlessly falls
 // back to Repository.QueryLibraryFallback when the library is degraded or unloaded.
+// Unfiltered reads (no parental rating / tag restrictions and either kind == ""
+// or a homogeneous-kind shard) execute in O(1) total + O(limit) slice time.
 func (s *Service) BrowseLibrary(
 	ctx context.Context,
 	access UserAccess,
@@ -522,32 +621,91 @@ func (s *Service) BrowseLibrary(
 				return nil, 0, err
 			}
 			for i := range items {
-				if st, ok := u.getState(items[i].ID); ok {
-					items[i].UserState = st
-				}
+				overlayFallbackItemState(&items[i], u)
 			}
 		}
 		return items, total, nil
 	}
+
+	s.index.touchShard(sh)
 
 	u, err := s.hydrateUser(ctx, access.UserID)
 	if err != nil {
 		return nil, 0, err
 	}
 
+	n := len(sh.items)
+
+	// Fast path when no parental-rating or blocked-tag filters are active.
+	if !access.HasItemFilters() {
+		unfiltered := kind == ""
+		knownKindTotal := n
+		knownKind := unfiltered
+		if !unfiltered {
+			if kc, ok := sh.kindCount(kind); ok {
+				knownKindTotal = kc
+				knownKind = true
+				if kc == 0 {
+					return nil, 0, nil
+				}
+				if kc == n {
+					unfiltered = true
+				}
+			}
+		}
+
+		// O(1) total + O(limit) direct slice path.
+		if unfiltered {
+			if offset >= n || limit == 0 {
+				return nil, n, nil
+			}
+			end := min(offset+limit, n)
+			result := make([]ItemSummary, 0, end-offset)
+			for k := offset; k < end; k++ {
+				it := &sh.items[sh.sortedIndexAt(sortBy, desc, k)]
+				cp := *it
+				cp.UserState = hydrateItemUserState(sh, it, u, access)
+				result = append(result, cp)
+			}
+			return result, n, nil
+		}
+
+		// Mixed-kind shard with O(1) known total: stop scanning as soon as the page is filled.
+		if knownKind {
+			if offset >= knownKindTotal || limit == 0 {
+				return nil, knownKindTotal, nil
+			}
+			result := make([]ItemSummary, 0, min(limit, knownKindTotal-offset))
+			matched := 0
+			for k := 0; k < n && len(result) < limit; k++ {
+				it := &sh.items[sh.sortedIndexAt(sortBy, desc, k)]
+				if it.Kind != kind {
+					continue
+				}
+				if matched >= offset {
+					cp := *it
+					cp.UserState = hydrateItemUserState(sh, it, u, access)
+					result = append(result, cp)
+				}
+				matched++
+			}
+			return result, knownKindTotal, nil
+		}
+	}
+
+	// Filtered scan path (parental rating / blocked tags or custom item kind active).
 	var result []ItemSummary
 	if limit > 0 {
-		result = make([]ItemSummary, 0, min(limit, len(sh.items)))
+		result = make([]ItemSummary, 0, min(limit, n))
 	}
 	total := 0
-
-	visit := func(pos int32) {
-		it := &sh.items[pos]
+	for k := 0; k < n; k++ {
+		it := &sh.items[sh.sortedIndexAt(sortBy, desc, k)]
 		if kind != "" && it.Kind != kind {
-			return
+			continue
 		}
 		if !access.AllowsItem(it) {
-			return
+			continue
 		}
 		if total >= offset && len(result) < limit {
 			cp := *it
@@ -557,66 +715,34 @@ func (s *Service) BrowseLibrary(
 		total++
 	}
 
-	switch sortBy {
-	case SortByAddedAt:
-		if desc {
-			for _, pos := range sh.byAddedDesc {
-				visit(pos)
-			}
-		} else {
-			for i := len(sh.byAddedDesc) - 1; i >= 0; i-- {
-				visit(sh.byAddedDesc[i])
-			}
-		}
-	case SortByPremiereDate:
-		if desc {
-			for _, pos := range sh.byPremiereDesc {
-				visit(pos)
-			}
-		} else {
-			// Ascending with NULLS LAST to match PostgreSQL index semantics.
-			for i := sh.premiereNonEmpty - 1; i >= 0; i-- {
-				visit(sh.byPremiereDesc[i])
-			}
-			for i := sh.premiereNonEmpty; i < len(sh.byPremiereDesc); i++ {
-				visit(sh.byPremiereDesc[i])
-			}
-		}
-	case SortByCommunityRating:
-		if desc {
-			for _, pos := range sh.byRatingDesc {
-				visit(pos)
-			}
-		} else {
-			// Ascending with NULLS LAST to match PostgreSQL index semantics.
-			for i := sh.ratingNonZero - 1; i >= 0; i-- {
-				visit(sh.byRatingDesc[i])
-			}
-			for i := sh.ratingNonZero; i < len(sh.byRatingDesc); i++ {
-				visit(sh.byRatingDesc[i])
-			}
-		}
-	default: // SortBySortTitle
-		if !desc {
-			for _, pos := range sh.bySortTitle {
-				visit(pos)
-			}
-		} else {
-			for i := len(sh.bySortTitle) - 1; i >= 0; i-- {
-				visit(sh.bySortTitle[i])
-			}
-		}
-	}
-
 	return result, total, nil
 }
 
 // SeriesDrillDown returns the seasons of seriesID (when seasonID == 0) or the episodes
 // of seasonID (when seasonID != 0), each hydrated with exact UserState and Euler-Tour
-// UnplayedCount / PlayedPercent.
+// UnplayedCount / PlayedPercent. Falls back to DrillDownFallbackRepository when the
+// series lives in a degraded or unloaded shard.
 func (s *Service) SeriesDrillDown(ctx context.Context, access UserAccess, seriesID, seasonID int64) ([]ItemSummary, error) {
 	sh, pos, ok := s.index.findItem(seriesID)
 	if !ok {
+		if s.repo != nil {
+			if fbRepo, ok := s.repo.(DrillDownFallbackRepository); ok {
+				items, err := fbRepo.QuerySeriesDrillDownFallback(ctx, access, seriesID, seasonID)
+				if err != nil {
+					return nil, err
+				}
+				if access.UserID != 0 && len(items) > 0 {
+					u, err := s.hydrateUser(ctx, access.UserID)
+					if err != nil {
+						return nil, err
+					}
+					for i := range items {
+						overlayFallbackItemState(&items[i], u)
+					}
+				}
+				return items, nil
+			}
+		}
 		return nil, ErrNotFound
 	}
 	series := &sh.items[pos]
@@ -675,10 +801,30 @@ func (s *Service) SeriesDrillDown(ctx context.Context, access UserAccess, series
 }
 
 // GetItemSummary returns a single item's compact CQRS summary with live UserState
-// (including Euler-Tour UnplayedCount and PlayedPercent for containers).
+// (including Euler-Tour UnplayedCount and PlayedPercent for containers). Falls back
+// to DrillDownFallbackRepository when the item lives in a degraded or unloaded shard.
 func (s *Service) GetItemSummary(ctx context.Context, access UserAccess, itemID int64) (ItemSummary, error) {
 	sh, pos, ok := s.index.findItem(itemID)
 	if !ok {
+		if s.repo != nil {
+			if fbRepo, ok := s.repo.(DrillDownFallbackRepository); ok {
+				it, err := fbRepo.QueryItemSummaryFallback(ctx, access, itemID)
+				if err != nil {
+					return ItemSummary{}, err
+				}
+				if !access.AllowsItem(&it) {
+					return ItemSummary{}, ErrForbidden
+				}
+				if access.UserID != 0 {
+					u, err := s.hydrateUser(ctx, access.UserID)
+					if err != nil {
+						return ItemSummary{}, err
+					}
+					overlayFallbackItemState(&it, u)
+				}
+				return it, nil
+			}
+		}
 		return ItemSummary{}, ErrNotFound
 	}
 	it := sh.items[pos]
@@ -693,7 +839,9 @@ func (s *Service) GetItemSummary(ctx context.Context, access UserAccess, itemID 
 	return it, nil
 }
 
-// Search executes EN + CJK bigram/trigram search across all authorized non-degraded shards.
+// Search executes EN + CJK bigram/trigram search (with diacritic/Trad->Simp CJK folding
+// and bounded typo-tolerant fallback) across all authorized non-degraded shards, and
+// merges results from SearchFallbackRepository for any authorized degraded/unloaded shards.
 func (s *Service) Search(ctx context.Context, access UserAccess, query string, kinds []ItemKind, limit int) ([]ItemSummary, error) {
 	if limit <= 0 {
 		limit = 25
@@ -714,34 +862,128 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 	}
 
 	shards := s.index.snapshotShards()
-	var candidates []searchCandidate
-	for _, sh := range shards {
-		if sh.degraded || !access.AllowsLibrary(sh.library.ID) {
-			continue
+	var activeShards []*libraryShard
+	var degradedLibIDs []int64
+
+	if len(shards) > 0 {
+		for _, sh := range shards {
+			if !access.AllowsLibrary(sh.library.ID) {
+				continue
+			}
+			if sh.degraded {
+				degradedLibIDs = append(degradedLibIDs, sh.library.ID)
+			} else {
+				s.index.touchShard(sh)
+				activeShards = append(activeShards, sh)
+			}
 		}
+	} else if s.repo != nil {
+		libs, err := s.repo.ListLibraries(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, lib := range libs {
+			if access.AllowsLibrary(lib.ID) {
+				degradedLibIDs = append(degradedLibIDs, lib.ID)
+			}
+		}
+	}
+
+	var candidates []searchCandidate
+	for _, sh := range activeShards {
 		hits := sh.search(qNorm, qTokens, qGrams, access, kindSet)
 		candidates = append(candidates, hits...)
 	}
 
-	if len(candidates) == 0 {
+	// Typo-tolerant fuzzy fallback when exact AND-intersection returns 0 hits and query >= 4 runes.
+	if len(candidates) == 0 && utf8.RuneCountInString(qNorm) >= 4 {
+		for _, sh := range activeShards {
+			hits := sh.searchFuzzy(qNorm, qTokens, access, kindSet)
+			candidates = append(candidates, hits...)
+		}
+	}
+
+	type mergedHit struct {
+		shard    *libraryShard
+		idx      int32
+		fallback ItemSummary
+		score    int
+		sortKey  string
+		id       int64
+	}
+
+	merged := make([]mergedHit, 0, len(candidates))
+	seenIDs := make(map[int64]struct{}, len(candidates))
+	for _, c := range candidates {
+		it := &c.shard.items[c.idx]
+		if _, dup := seenIDs[it.ID]; dup {
+			continue
+		}
+		seenIDs[it.ID] = struct{}{}
+		merged = append(merged, mergedHit{
+			shard:   c.shard,
+			idx:     c.idx,
+			score:   c.score,
+			sortKey: strings.ToLower(it.SortTitle),
+			id:      it.ID,
+		})
+	}
+
+	// Degraded-shard search fallback: query Repository for authorized degraded/unloaded
+	// libraries and merge/deduplicate/rank with in-memory hits.
+	if len(degradedLibIDs) > 0 && s.repo != nil {
+		if fbRepo, ok := s.repo.(SearchFallbackRepository); ok {
+			fbItems, err := fbRepo.QuerySearchFallback(ctx, access, degradedLibIDs, query, limit)
+			if err != nil {
+				return nil, err
+			}
+			for _, it := range fbItems {
+				if len(kindSet) > 0 {
+					if _, ok := kindSet[it.Kind]; !ok {
+						continue
+					}
+				}
+				if !access.AllowsItem(&it) {
+					continue
+				}
+				if _, dup := seenIDs[it.ID]; dup {
+					continue
+				}
+				seenIDs[it.ID] = struct{}{}
+				score := scoreSearchMatch(&it, normalizeSearchText(it.Title), normalizeSearchText(it.OriginalTitle), qNorm, qTokens)
+				if score == 0 {
+					score = 10
+				}
+				sortKey := strings.ToLower(it.SortTitle)
+				if sortKey == "" {
+					sortKey = strings.ToLower(it.Title)
+				}
+				merged = append(merged, mergedHit{
+					fallback: it,
+					score:    score,
+					sortKey:  sortKey,
+					id:       it.ID,
+				})
+			}
+		}
+	}
+
+	if len(merged) == 0 {
 		return nil, nil
 	}
 
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].score != candidates[j].score {
-			return candidates[i].score > candidates[j].score
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].score != merged[j].score {
+			return merged[i].score > merged[j].score
 		}
-		a := &candidates[i].shard.items[candidates[i].idx]
-		b := &candidates[j].shard.items[candidates[j].idx]
-		la, lb := strings.ToLower(a.SortTitle), strings.ToLower(b.SortTitle)
-		if la != lb {
-			return la < lb
+		if merged[i].sortKey != merged[j].sortKey {
+			return merged[i].sortKey < merged[j].sortKey
 		}
-		return a.ID < b.ID
+		return merged[i].id < merged[j].id
 	})
 
-	if len(candidates) > limit {
-		candidates = candidates[:limit]
+	if len(merged) > limit {
+		merged = merged[:limit]
 	}
 
 	u, err := s.hydrateUser(ctx, access.UserID)
@@ -749,18 +991,25 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 		return nil, err
 	}
 
-	out := make([]ItemSummary, len(candidates))
-	for i, c := range candidates {
-		it := c.shard.items[c.idx]
-		it.UserState = hydrateItemUserState(c.shard, &it, u, access)
-		out[i] = it
+	out := make([]ItemSummary, len(merged))
+	for i, m := range merged {
+		if m.shard != nil {
+			it := m.shard.items[m.idx]
+			it.UserState = hydrateItemUserState(m.shard, &it, u, access)
+			out[i] = it
+		} else {
+			it := m.fallback
+			overlayFallbackItemState(&it, u)
+			out[i] = it
+		}
 	}
 	return out, nil
 }
 
 // GetDetail performs on-demand ItemDetail hydration backed by a bounded sharded
-// LRU cache invalidated on catalog deltas, while always enforcing UserAccess
-// policies and overlaying live UserState from the active-user LRU.
+// LRU cache with safety TTL, deep-copy isolation, and per-item singleflight
+// coalescing on cache misses, while always enforcing UserAccess policies and
+// overlaying live UserState from the active-user LRU.
 func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64) (*ItemDetail, error) {
 	if s.repo == nil {
 		return nil, ErrNotFound
@@ -772,23 +1021,11 @@ func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64
 		}
 	}
 	if detail == nil {
-		loaded, err := s.repo.GetItemDetail(ctx, itemID)
+		loaded, err := s.loadDetailSingleflight(ctx, itemID)
 		if err != nil {
 			return nil, err
 		}
-		if loaded == nil {
-			return nil, ErrNotFound
-		}
-		if len(loaded.Tags) == 0 && len(loaded.ItemSummary.Tags) > 0 {
-			loaded.Tags = loaded.ItemSummary.Tags
-		} else if len(loaded.ItemSummary.Tags) == 0 && len(loaded.Tags) > 0 {
-			loaded.ItemSummary.Tags = loaded.Tags
-		}
-		if s.detailCache != nil {
-			s.detailCache.Set(loaded)
-		}
-		cp := *loaded
-		detail = &cp
+		detail = loaded
 	}
 
 	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
@@ -810,6 +1047,70 @@ func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64
 	return detail, nil
 }
 
+func (s *Service) loadDetailSingleflight(ctx context.Context, itemID int64) (*ItemDetail, error) {
+	s.detailFlightMu.Lock()
+	if s.detailCache != nil {
+		if cached, ok := s.detailCache.Get(itemID); ok {
+			s.detailFlightMu.Unlock()
+			return cached, nil
+		}
+	}
+	if call, ok := s.detailInflight[itemID]; ok {
+		s.detailFlightMu.Unlock()
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return nil, call.err
+			}
+			if call.detail == nil {
+				return nil, ErrNotFound
+			}
+			return cloneItemDetail(call.detail), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	var shardEpoch uint64
+	if s.detailCache != nil {
+		shardEpoch = s.detailCache.ShardEpoch(itemID)
+	}
+	call := &detailLoadCall{done: make(chan struct{})}
+	s.detailInflight[itemID] = call
+	s.detailFlightMu.Unlock()
+
+	loaded, err := s.repo.GetItemDetail(ctx, itemID)
+	if err == nil && loaded == nil {
+		err = ErrNotFound
+	}
+
+	var canonical *ItemDetail
+	if err == nil {
+		if len(loaded.Tags) == 0 && len(loaded.ItemSummary.Tags) > 0 {
+			loaded.Tags = loaded.ItemSummary.Tags
+		} else if len(loaded.ItemSummary.Tags) == 0 && len(loaded.Tags) > 0 {
+			loaded.ItemSummary.Tags = loaded.Tags
+		}
+		canonical = cloneItemDetail(loaded)
+		canonical.UserState = UserItemSummary{}
+		if s.detailCache != nil {
+			s.detailCache.SetIfEpoch(canonical, shardEpoch)
+		}
+	}
+
+	s.detailFlightMu.Lock()
+	delete(s.detailInflight, itemID)
+	call.detail = canonical
+	call.err = err
+	close(call.done)
+	s.detailFlightMu.Unlock()
+
+	if err != nil {
+		return nil, err
+	}
+	return cloneItemDetail(canonical), nil
+}
+
 // QueryLongTail routes multi-facet queries directly to Repository and overlays live UserState.
 func (s *Service) QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error) {
 	if s.repo == nil {
@@ -827,8 +1128,8 @@ func (s *Service) QueryLongTail(ctx context.Context, access UserAccess, filter L
 		for i := range items {
 			if sh, _, ok := s.index.findItem(items[i].ID); ok {
 				items[i].UserState = hydrateItemUserState(sh, &items[i], u, access)
-			} else if st, ok := u.getState(items[i].ID); ok {
-				items[i].UserState = st
+			} else {
+				overlayFallbackItemState(&items[i], u)
 			}
 		}
 	}
