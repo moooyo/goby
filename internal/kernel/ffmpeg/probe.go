@@ -140,21 +140,26 @@ func ProbeHardwareWithRunner(ctx context.Context, run ProbeRunner, backend, devi
 	filters.VulkanLibplacebo = vkFilters.VulkanLibplacebo
 	filters.VulkanYadif = vkFilters.VulkanYadif
 
-	if normBackend == BackendVAAPI && filters.VulkanLibplacebo && ctx.Err() == nil {
+	outBackend := normBackend
+	if outBackend == BackendCUDA {
+		outBackend = BackendNVENC
+	}
+	vendor := detectGPUVendor(outBackend, dev)
+
+	// AMD RADV/radeonsi VA-API+Vulkan drivers fail or hang on 10-bit libplacebo ->
+	// reverse hwmap=derive_device=vaapi:reverse=1 -> h264_vaapi even when an 8-bit
+	// hwdownload probe succeeds; keep AMD on the verified post-downscale hwdownload
+	// -> hwupload path and only probe reverse hwmap on non-AMD VA-API drivers.
+	if normBackend == BackendVAAPI && filters.VulkanLibplacebo && vendor != "amd" && ctx.Err() == nil {
 		if out, err := run(ctx, VAAPIVulkanReverseHWMapProbeCommand(dev), nil); err == nil && isNonBlankProbeOutput(out) {
 			filters.VAAPIVulkanReverseHWMap = true
 		}
 	}
 
-	outBackend := normBackend
-	if outBackend == BackendCUDA {
-		outBackend = BackendNVENC
-	}
-
 	return HardwareMatrix{
 		Backend:    outBackend,
 		DevicePath: dev,
-		Vendor:     detectGPUVendor(outBackend, dev),
+		Vendor:     vendor,
 		Decode:     decodeCaps,
 		Encode:     encodeCaps,
 		Filters:    filters,

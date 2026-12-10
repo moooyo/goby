@@ -441,7 +441,7 @@ func VAAPIVulkanReverseHWMapProbeCommand(devicePath string) []string {
 		"-filter_hw_device", "probeva",
 		"-f", "lavfi",
 		"-i", "color=c=white:s=256x144:d=0.2:r=25",
-		"-vf", "format=nv12,hwupload,hwmap=derive_device=vulkan,libplacebo=w=128:h=72:format=nv12:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,hwmap=derive_device=vaapi:reverse=1,hwdownload,format=nv12",
+		"-vf", "format=p010le,hwupload,hwmap=derive_device=vulkan,libplacebo=w=256:h=144:format=nv12:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:tonemapping=bt.2390:peak_detect=0,hwmap=derive_device=vaapi:reverse=1,hwdownload,format=nv12",
 		"-c:v", "rawvideo",
 		"-pix_fmt", "nv12",
 		"-frames:v", "1",
