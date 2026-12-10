@@ -117,6 +117,18 @@ type PGPoolStatsProvider interface {
 	PGPoolStats() []PGPoolStatsSnapshot
 }
 
+// IndexBlobStatsSnapshot captures precomputed goby.idx.v1 L2 index blob counters.
+type IndexBlobStatsSnapshot struct {
+	Hits    uint64
+	Misses  uint64
+	Corrupt uint64
+}
+
+// IndexBlobStatsProvider exposes precomputed index blob telemetry for OpenMetrics rendering.
+type IndexBlobStatsProvider interface {
+	IndexBlobStats() IndexBlobStatsSnapshot
+}
+
 // Config wires core services and clean interfaces into the /admin/v1 HTTP edge.
 type Config struct {
 	NodeID              string
@@ -138,6 +150,7 @@ type Config struct {
 	CatalogStats        CatalogStatsProvider
 	HTTPMetrics         HTTPMetricsProvider
 	PGPoolStats         PGPoolStatsProvider
+	IndexBlobStats      IndexBlobStatsProvider
 	Now                 func() time.Time
 }
 
@@ -163,6 +176,7 @@ type Handler struct {
 	catalogStats        CatalogStatsProvider
 	httpMetrics         HTTPMetricsProvider
 	pgPoolStats         PGPoolStatsProvider
+	indexBlobStats      IndexBlobStatsProvider
 	now                 func() time.Time
 }
 
@@ -200,6 +214,7 @@ func NewHandler(cfg Config) *Handler {
 		catalogStats:        cfg.CatalogStats,
 		httpMetrics:         cfg.HTTPMetrics,
 		pgPoolStats:         cfg.PGPoolStats,
+		indexBlobStats:      cfg.IndexBlobStats,
 		now:                 nowFn,
 	}
 }

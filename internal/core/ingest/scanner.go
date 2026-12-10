@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ const (
 	prioritySeasonMetadataImport int16 = 75
 	priorityMetadataImport       int16 = 80
 	prioritySubtitleExtract      int16 = 120
+	priorityBuildMediaIndex      int16 = 130
 )
 
 // ExistingAsset captures the persisted file metadata needed for O(1) skip
@@ -156,6 +158,14 @@ type SubtitleExtractPayload struct {
 	MediaRevision         int32    `json:"media_revision"`
 	EmbeddedStreamIndices []int    `json:"embedded_stream_indices,omitempty"`
 	SidecarSubtitles      []string `json:"sidecar_subtitles,omitempty"`
+}
+
+// BuildMediaIndexPayload is the job payload enqueued for jobs.KindBuildMediaIndex.
+type BuildMediaIndexPayload struct {
+	LibraryID     int64  `json:"library_id"`
+	AssetID       int64  `json:"asset_id"`
+	RelPath       string `json:"rel_path"`
+	MediaRevision int32  `json:"media_revision"`
 }
 
 // ScannerConfig tunes worker concurrency, transaction batch size, and Walk pagination.
@@ -1284,9 +1294,41 @@ func (s *Scanner) flushBatch(
 				},
 			})
 		}
+
+		// Enqueue precomputed CMAF container index build for indexable containers.
+		if isCMAFIndexableContainer(asset.Facts.Container, asset.RelPath) {
+			idxKey := fmt.Sprintf("lib:%d:asset:%s:rev:%d", libraryID, asset.RelPath, rev)
+			if rec.AssetID > 0 {
+				idxKey = "asset:" + strconv.FormatInt(rec.AssetID, 10)
+			}
+			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
+				Kind:        jobs.KindBuildMediaIndex,
+				ResourceKey: idxKey,
+				Priority:    priorityBuildMediaIndex,
+				Payload: BuildMediaIndexPayload{
+					LibraryID:     libraryID,
+					AssetID:       rec.AssetID,
+					RelPath:       asset.RelPath,
+					MediaRevision: rev,
+				},
+			})
+		}
 	}
 
 	return s.enqueueJobs(ctx, libraryID, pendingJobs, stats)
+}
+
+func isCMAFIndexableContainer(container, relPath string) bool {
+	key := strings.ToLower(strings.TrimSpace(container))
+	if key == "" {
+		key = strings.TrimPrefix(strings.ToLower(path.Ext(relPath)), ".")
+	}
+	switch key {
+	case "mp4", "m4v", "mov", "mkv", "matroska", "webm":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Scanner) enqueueJobs(

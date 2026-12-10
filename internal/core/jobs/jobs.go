@@ -34,6 +34,7 @@ const (
 	KindMetadataImport  = "metadata_import"
 	KindMetadataExport  = "metadata_export"
 	KindSubtitleExtract = "subtitle_extract"
+	KindBuildMediaIndex = "build_media_index"
 	KindMediaAnalysis   = "media_analysis"
 	KindBlobGC          = "blob_gc"
 )

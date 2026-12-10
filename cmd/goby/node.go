@@ -100,6 +100,7 @@ type Dependencies struct {
 	LibraryTargetResolver LibraryTargetResolver
 	LiveBlobKeyLister     LiveBlobKeyLister
 	ExternalSubtitleStore ExternalSubtitleStore
+	MediaIndexStore       MediaIndexStore
 	AssetLibraryResolver  func(ctx context.Context, assetID int64) (int64, bool)
 	AssetItemResolver     func(ctx context.Context, assetID int64) (int64, bool)
 	LibraryAdmin          adminapi.LibraryAdmin
@@ -136,8 +137,9 @@ type Node struct {
 	scanner    *ingest.Scanner
 	jobsRunner *jobs.Runner
 	workers    *compute.WorkerRegistry
-	scheduler  *compute.Scheduler
-	mediaPlane *mediaplane.Service
+	scheduler     *compute.Scheduler
+	assetResolver mediaplane.AssetResolver
+	mediaPlane    *mediaplane.Service
 
 	apiV1       *apiv1.Handler
 	adminAPI    *adminapi.Handler
@@ -288,6 +290,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 			return listPGLiveBlobKeys(listCtx, pools.Background)
 		},
 		ExternalSubtitleStore: &pgExternalSubtitleStore{pool: pools.Background},
+		MediaIndexStore:       &pgMediaIndexStore{pool: pools.Background},
 		AssetLibraryResolver:  assetResolver.ResolveAssetLibraryID,
 		AssetItemResolver:     assetResolver.ResolveAssetItemID,
 		LibraryAdmin:          libAdmin,
@@ -547,26 +550,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	transcodeAdapter.SetLocalHardware(localHW)
 
-	mediaPlaneSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer:         signer,
-		Revocations:    identitySvc.RevocationCache(),
-		Assets:         deps.AssetResolver,
-		Segments:       segments,
-		Blobs:          blobs,
-		Transcoder:     transcodeAdapter,
-		GridDurationMS: cfg.TranscodeGridMS,
-		Now:            nowFn,
-	})
-	if err != nil {
-		_ = scheduler.Close()
-		_ = workers.Close()
-		_ = identitySvc.Close()
-		if ownsBus {
-			_ = eventBus.Close()
-		}
-		return nil, fmt.Errorf("goby-next: init mediaplane: %w", err)
-	}
-
 	jobQueue := deps.JobQueue
 	if jobQueue == nil {
 		jobQueue = jobs.NewMemoryQueue()
@@ -578,6 +561,51 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		jobsCfg.NodeID = cfg.NodeID
 	}
 	jobsRunner := jobs.NewRunner(jobQueue, eventBus, jobsCfg)
+
+	mediaPlaneSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:         signer,
+		Revocations:    identitySvc.RevocationCache(),
+		Assets:         deps.AssetResolver,
+		Segments:       segments,
+		Blobs:          blobs,
+		Transcoder:     transcodeAdapter,
+		GridDurationMS: cfg.TranscodeGridMS,
+		OnIndexMiss: func(missCtx context.Context, asset mediaplane.AssetMeta) {
+			if asset.AssetID <= 0 {
+				return
+			}
+			enqCtx, cancel := context.WithTimeout(missCtx, 5*time.Second)
+			defer cancel()
+			_, _, enqErr := jobsRunner.Enqueue(enqCtx, jobs.EnqueueRequest{
+				Kind:        jobs.KindBuildMediaIndex,
+				ResourceKey: fmt.Sprintf("asset:%d", asset.AssetID),
+				Priority:    130,
+				Payload: ingest.BuildMediaIndexPayload{
+					LibraryID:     asset.LibraryID,
+					AssetID:       asset.AssetID,
+					RelPath:       asset.RelPath,
+					MediaRevision: asset.MediaRevision,
+				},
+			})
+			if enqErr != nil && !errors.Is(enqErr, context.Canceled) {
+				logger.Warn("enqueue build_media_index on miss failed",
+					"node_id", cfg.NodeID,
+					"asset_id", asset.AssetID,
+					"err", enqErr,
+				)
+			}
+		},
+		Now: nowFn,
+	})
+	if err != nil {
+		_ = scheduler.Close()
+		_ = workers.Close()
+		_ = identitySvc.Close()
+		if ownsBus {
+			_ = eventBus.Close()
+		}
+		return nil, fmt.Errorf("goby-next: init mediaplane: %w", err)
+	}
 
 	diagnostics := playback.NewDecisionLog(256)
 	serverVideoCodecs := mergeHardwareEncodeCodecs(probeServerVideoCodecs(context.Background(), cfg.FFmpegBin, workers), localHW)
@@ -627,6 +655,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		CatalogStats:   catalogMetricsAdapter{svc: catalogSvc},
 		HTTPMetrics:    httpStats,
 		PGPoolStats:    pgPoolStats,
+		IndexBlobStats: indexBlobStatsAdapter{svc: mediaPlaneSvc},
 		Diagnostics:    diagnostics,
 		Now:            nowFn,
 	})
@@ -734,6 +763,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		jobsRunner:     jobsRunner,
 		workers:        workers,
 		scheduler:      scheduler,
+		assetResolver:  deps.AssetResolver,
 		mediaPlane:     mediaPlaneSvc,
 		apiV1:          apiV1Handler,
 		adminAPI:       adminAPIHandler,
@@ -814,7 +844,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	})
 
 	// Register homogeneous background job handlers.
-	n.registerJobHandlers(deps.LibraryTargetResolver, deps.LiveBlobKeyLister, deps.ExternalSubtitleStore)
+	n.registerJobHandlers(deps.LibraryTargetResolver, deps.LiveBlobKeyLister, deps.ExternalSubtitleStore, deps.MediaIndexStore)
 
 	return n, nil
 }

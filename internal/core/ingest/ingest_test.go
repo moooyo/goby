@@ -836,15 +836,16 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	// MetadataImport: Dune (1, deduped across 2 versions), Matrix (1, deduped across 2 parts),
 	//                 Andor Series (1), Andor Season 1 (1), Andor E1 (1), Andor E2 (1) = 6
 	// SubtitleExtract: Dune 4K (embedded ASS + sidecar SRT), Andor E1 (embedded ASS), Andor E2 (embedded tx3g) = 3
-	// Total = 9 jobs.
+	// BuildMediaIndex: 4 movie assets + 2 TV episode assets (all MKV/MP4) = 6
+	// Total = 15 jobs.
 	totalColdJobs := movieCold.JobsEnqueued + tvCold.JobsEnqueued
-	if totalColdJobs != 9 {
-		t.Fatalf("total cold JobsEnqueued = %d, want 9 (movie=%d tv=%d)", totalColdJobs, movieCold.JobsEnqueued, tvCold.JobsEnqueued)
+	if totalColdJobs != 15 {
+		t.Fatalf("total cold JobsEnqueued = %d, want 15 (movie=%d tv=%d)", totalColdJobs, movieCold.JobsEnqueued, tvCold.JobsEnqueued)
 	}
 
-	var metaJobs, subJobs int
+	var metaJobs, subJobs, idxJobs int
 	for {
-		j, err := queue.ClaimNext(ctx, "test-worker", []string{jobs.KindMetadataImport, jobs.KindSubtitleExtract}, time.Minute)
+		j, err := queue.ClaimNext(ctx, "test-worker", []string{jobs.KindMetadataImport, jobs.KindSubtitleExtract, jobs.KindBuildMediaIndex}, time.Minute)
 		if err != nil {
 			t.Fatalf("ClaimNext: %v", err)
 		}
@@ -856,11 +857,19 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 			metaJobs++
 		case jobs.KindSubtitleExtract:
 			subJobs++
+		case jobs.KindBuildMediaIndex:
+			idxJobs++
+			if j.Priority != priorityBuildMediaIndex {
+				t.Fatalf("build_media_index priority = %d, want %d", j.Priority, priorityBuildMediaIndex)
+			}
+			if !strings.HasPrefix(j.ResourceKey, "asset:") {
+				t.Fatalf("build_media_index resource_key = %q, want asset:<id>", j.ResourceKey)
+			}
 		}
 		_ = queue.Complete(ctx, j.ID, "test-worker")
 	}
-	if metaJobs != 6 || subJobs != 3 {
-		t.Fatalf("claimed jobs: metadata_import=%d subtitle_extract=%d, want 6 and 3", metaJobs, subJobs)
+	if metaJobs != 6 || subJobs != 3 || idxJobs != 6 {
+		t.Fatalf("claimed jobs: metadata_import=%d subtitle_extract=%d build_media_index=%d, want 6, 3, and 6", metaJobs, subJobs, idxJobs)
 	}
 
 	// Verify TopicCatalogDelta published for both libraries.
@@ -937,9 +946,9 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	if len(deltaEvents) != 1 || deltaEvents[0].LibraryID != 1 || deltaEvents[0].Upserted != 2 || deltaEvents[0].MarkedMissing != 1 {
 		t.Fatalf("unexpected delta bus events: %+v", deltaEvents)
 	}
-	if deltaStats.JobsEnqueued != 4 {
-		// 2 MetadataImport (Inception + Dune) + 2 SubtitleExtract (Inception + modified Dune 1080p with sub)
-		t.Fatalf("delta JobsEnqueued = %d, want 4", deltaStats.JobsEnqueued)
+	if deltaStats.JobsEnqueued != 6 {
+		// 2 MetadataImport (Inception + Dune) + 2 SubtitleExtract (Inception + modified Dune 1080p with sub) + 2 BuildMediaIndex
+		t.Fatalf("delta JobsEnqueued = %d, want 6", deltaStats.JobsEnqueued)
 	}
 }
 
@@ -1041,9 +1050,9 @@ func TestScannerMultiLibraryCanonicalKeyIsolation(t *testing.T) {
 		t.Fatalf("unexpected library IDs: lib10=%d lib20=%d", itemLib10.LibraryID, itemLib20.LibraryID)
 	}
 
-	// Both libraries should enqueue independent metadata import jobs.
-	if stats[0].JobsEnqueued != 1 || stats[1].JobsEnqueued != 1 {
-		t.Fatalf("expected 1 metadata job per library, got lib10=%d lib20=%d", stats[0].JobsEnqueued, stats[1].JobsEnqueued)
+	// Both libraries should enqueue independent metadata import and build_media_index jobs.
+	if stats[0].JobsEnqueued != 2 || stats[1].JobsEnqueued != 2 {
+		t.Fatalf("expected 2 jobs (metadata + build_media_index) per library, got lib10=%d lib20=%d", stats[0].JobsEnqueued, stats[1].JobsEnqueued)
 	}
 }
 
@@ -1297,9 +1306,9 @@ func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
 	if coldStats.Upserted != 1 || coldStats.Relocated != 0 || coldStats.MarkedMissing != 0 {
 		t.Fatalf("unexpected cold stats: %+v", coldStats)
 	}
-	// Expect 1 MetadataImport + 1 SubtitleExtract job on initial ingest.
-	if coldStats.JobsEnqueued != 2 {
-		t.Fatalf("cold JobsEnqueued = %d, want 2", coldStats.JobsEnqueued)
+	// Expect 1 MetadataImport + 1 SubtitleExtract + 1 BuildMediaIndex job on initial ingest.
+	if coldStats.JobsEnqueued != 3 {
+		t.Fatalf("cold JobsEnqueued = %d, want 3", coldStats.JobsEnqueued)
 	}
 
 	origAsset := repo.assetsByLibPath["1:"+origPath]
@@ -1315,7 +1324,7 @@ func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
 
 	// Drain initial jobs and clear delta events before moving the file.
 	for {
-		j, err := queue.ClaimNext(ctx, "worker-1", []string{jobs.KindMetadataImport, jobs.KindSubtitleExtract}, time.Minute)
+		j, err := queue.ClaimNext(ctx, "worker-1", []string{jobs.KindMetadataImport, jobs.KindSubtitleExtract, jobs.KindBuildMediaIndex}, time.Minute)
 		if err != nil {
 			t.Fatalf("ClaimNext: %v", err)
 		}
@@ -2164,8 +2173,8 @@ func TestScannerParallelRelocationAndSidecarChangeDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cold scan: %v", err)
 	}
-	if coldStats.Upserted != 2 || coldStats.JobsEnqueued != 4 {
-		t.Fatalf("expected 2 upserts and 4 metadata jobs (series+season+2eps), got %+v", coldStats)
+	if coldStats.Upserted != 2 || coldStats.JobsEnqueued != 6 {
+		t.Fatalf("expected 2 upserts and 6 jobs (series+season+2eps metadata + 2 build_media_index), got %+v", coldStats)
 	}
 
 	// Inspect claimed jobs: series, season, and 2 episodes with SidecarHintsKnown=true.

@@ -260,7 +260,8 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 	err := r.pool.QueryRow(ctx, `
 		SELECT
 			ma.id, mv.item_id, ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
-			ma.container, ma.duration_ms, ma.media_revision, l.storage_uri
+			ma.container, ma.duration_ms, ma.media_revision,
+			ma.index_blob_key, ma.index_version, l.storage_uri
 		FROM media_assets ma
 		JOIN media_versions mv ON mv.id = ma.version_id
 		JOIN libraries l ON l.id = ma.library_id
@@ -275,6 +276,8 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 		&meta.Container,
 		&meta.DurationMS,
 		&meta.MediaRevision,
+		&meta.IndexBlobKey,
+		&meta.IndexVersion,
 		&storageURI,
 	)
 	if err != nil {
@@ -499,6 +502,8 @@ func listPGLiveBlobKeys(ctx context.Context, pool *pgxpool.Pool) (map[string]str
 			UNION
 			SELECT blob_key AS key FROM media_attachments WHERE blob_key <> ''
 			UNION
+			SELECT index_blob_key AS key FROM media_assets WHERE index_blob_key <> ''
+			UNION
 			SELECT image_blob_key AS key FROM entities WHERE image_blob_key <> ''
 			UNION
 			SELECT poster_blob_key AS key FROM collections WHERE poster_blob_key <> ''
@@ -610,5 +615,30 @@ func (s *pgExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, a
 		SET blob_key = $3
 		WHERE asset_id = $1 AND stream_index = $2 AND kind = 'subtitle' AND is_external = FALSE
 	`, assetID, streamIndex, blobKey)
+	return err
+}
+
+// MediaIndexStore persists precomputed goby.idx.v1 blob keys on media_assets.
+type MediaIndexStore interface {
+	SetMediaIndexBlob(ctx context.Context, assetID int64, mediaRev int32, blobKey string, indexVersion int16) error
+}
+
+type pgMediaIndexStore struct {
+	pool *pgxpool.Pool
+}
+
+var _ MediaIndexStore = (*pgMediaIndexStore)(nil)
+
+func (s *pgMediaIndexStore) SetMediaIndexBlob(ctx context.Context, assetID int64, mediaRev int32, blobKey string, indexVersion int16) error {
+	if s == nil || s.pool == nil || assetID <= 0 || strings.TrimSpace(blobKey) == "" {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE media_assets
+		SET index_blob_key = $3,
+		    index_version  = $4,
+		    updated_at     = now()
+		WHERE id = $1 AND media_revision = $2
+	`, assetID, mediaRev, blobKey, indexVersion)
 	return err
 }

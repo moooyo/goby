@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/playback"
@@ -35,6 +36,13 @@ const (
 	cacheControlPlaylist  = "private, max-age=60"
 )
 
+// IndexStats captures precomputed goby.idx.v1 L2 index cache telemetry.
+type IndexStats struct {
+	BlobHits    uint64
+	BlobMisses  uint64
+	BlobCorrupt uint64
+}
+
 // Config configures a protocol-neutral mediaplane Service.
 type Config struct {
 	Signer             *ticket.Signer
@@ -46,6 +54,7 @@ type Config struct {
 	IndexCacheMaxItems int
 	IndexCacheMaxBytes int64
 	GridDurationMS     int64
+	OnIndexMiss        func(ctx context.Context, asset AssetMeta)
 	Now                func() time.Time
 }
 
@@ -62,6 +71,12 @@ type Service struct {
 	gridMS      int64
 	now         func() time.Time
 	indexCache  *mediaIndexCache
+
+	onIndexMiss      func(ctx context.Context, asset AssetMeta)
+	onIndexMissSem   chan struct{}
+	indexBlobHits    atomic.Uint64
+	indexBlobMisses  atomic.Uint64
+	indexBlobCorrupt atomic.Uint64
 }
 
 // NewService constructs a Service with bounded index caching and segment storage.
@@ -86,16 +101,30 @@ func NewService(cfg Config) (*Service, error) {
 		nowFn = time.Now
 	}
 	return &Service{
-		signer:      cfg.Signer,
-		revocations: cfg.Revocations,
-		assets:      cfg.Assets,
-		segments:    segStore,
-		blobs:       cfg.Blobs,
-		transcoder:  cfg.Transcoder,
-		gridMS:      gridMS,
-		now:         nowFn,
-		indexCache:  newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
+		signer:         cfg.Signer,
+		revocations:    cfg.Revocations,
+		assets:         cfg.Assets,
+		segments:       segStore,
+		blobs:          cfg.Blobs,
+		transcoder:     cfg.Transcoder,
+		gridMS:         gridMS,
+		now:            nowFn,
+		indexCache:     newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
+		onIndexMiss:    cfg.OnIndexMiss,
+		onIndexMissSem: make(chan struct{}, 16),
 	}, nil
+}
+
+// IndexStats returns cumulative precomputed goby.idx.v1 L2 index blob counters.
+func (s *Service) IndexStats() IndexStats {
+	if s == nil {
+		return IndexStats{}
+	}
+	return IndexStats{
+		BlobHits:    s.indexBlobHits.Load(),
+		BlobMisses:  s.indexBlobMisses.Load(),
+		BlobCorrupt: s.indexBlobCorrupt.Load(),
+	}
 }
 
 // LookupTranscodeSpec statelessly reconstructs the structured TranscodeSpec
@@ -351,21 +380,35 @@ func (s *Service) ServeRemuxInit(ctx context.Context, w http.ResponseWriter, r *
 		return err
 	}
 
-	key := segcache.SegmentKey{
-		AssetID:       asset.AssetID,
-		MediaRevision: asset.MediaRevision,
-		ProfileHash:   "cmaf-remux",
-		Track:         canonicalTrack,
-		Index:         -1,
-	}
-	data, err := s.segments.GetOrCompute(ctx, key, func(_ context.Context) ([]byte, error) {
+	var prebuilt []byte
+	if cached.prebuiltInits != nil {
 		if isVideo {
-			return cached.index.BuildVideoInitSegment()
+			prebuilt = cached.prebuiltInits.Video
+		} else if audioPos >= 0 && audioPos < len(cached.prebuiltInits.Audios) {
+			prebuilt = cached.prebuiltInits.Audios[audioPos]
 		}
-		return cached.index.BuildAudioInitSegment(audioPos)
-	})
-	if err != nil {
-		return err
+	}
+
+	var data []byte
+	if len(prebuilt) > 0 {
+		data = prebuilt
+	} else {
+		key := segcache.SegmentKey{
+			AssetID:       asset.AssetID,
+			MediaRevision: asset.MediaRevision,
+			ProfileHash:   "cmaf-remux",
+			Track:         canonicalTrack,
+			Index:         -1,
+		}
+		data, err = s.segments.GetOrCompute(ctx, key, func(_ context.Context) ([]byte, error) {
+			if isVideo {
+				return cached.index.BuildVideoInitSegment()
+			}
+			return cached.index.BuildAudioInitSegment(audioPos)
+		})
+		if err != nil {
+			return err
+		}
 	}
 
 	ct := contentTypeMP4Video
@@ -1317,14 +1360,26 @@ func (s *Service) gridSlotBounds(durationMS int64, segIndex int) (startMS, durMS
 func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta, backend storage.Backend) (*cachedMediaIndex, error) {
 	key := indexCacheKey{assetID: asset.AssetID, mediaRev: asset.MediaRevision}
 	return s.indexCache.getOrLoad(ctx, key, func(loadCtx context.Context) (*cachedMediaIndex, error) {
+		videoIdx := resolveVideoTrackIndex(asset)
+		audioIdxs := selectCMAFAudioTrackIndices(asset)
+
+		// L2: load precomputed goby.idx.v1 from BlobStore without opening source media.
+		if s.blobs != nil && asset.IndexBlobKey != "" {
+			if idx, prebuilt, ok := s.loadPrecomputedIndexBlob(loadCtx, asset, videoIdx, audioIdxs); ok {
+				s.indexBlobHits.Add(1)
+				return s.buildCachedMediaIndex(idx, prebuilt), nil
+			}
+			s.indexBlobCorrupt.Add(1)
+		}
+
+		// L3: fall back to direct source container indexing via storage.Backend.
+		s.indexBlobMisses.Add(1)
 		ra, size, err := backend.OpenReaderAt(loadCtx, asset.RelPath)
 		if err != nil {
 			return nil, mapStorageError(err)
 		}
 		defer func() { _ = ra.Close() }()
 
-		videoIdx := resolveVideoTrackIndex(asset)
-		audioIdxs := selectCMAFAudioTrackIndices(asset)
 		idx, err := cmaf.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
 		if err != nil && len(audioIdxs) > 0 {
 			// Fall back to video-only indexing so Tier 2 Demuxed Hybrid can still
@@ -1335,30 +1390,116 @@ func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta, backend s
 			return nil, err
 		}
 
-		var videoCodec string
-		if idx.VideoTrack != nil {
-			if cs, csErr := cmaf.CodecString(*idx.VideoTrack); csErr == nil {
-				videoCodec = cs
+		if s.onIndexMiss != nil && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+			select {
+			case s.onIndexMissSem <- struct{}{}:
+				missCtx := context.WithoutCancel(loadCtx)
+				go func(a AssetMeta) {
+					defer func() { <-s.onIndexMissSem }()
+					s.onIndexMiss(missCtx, a)
+				}(asset)
+			default:
 			}
 		}
-		audioCodecs := make([]string, len(idx.AudioTracks))
-		for i, tr := range idx.AudioTracks {
-			if cs, csErr := cmaf.CodecString(tr.Config); csErr == nil {
-				audioCodecs[i] = cs
-			}
-		}
-		memBytes := idx.MemoryBytes()
-		if memBytes < 1024 {
-			memBytes = 1024
-		}
-		return &cachedMediaIndex{
-			index:       idx,
-			segments:    idx.Segments(s.gridMS),
-			videoCodec:  videoCodec,
-			audioCodecs: audioCodecs,
-			sizeBytes:   memBytes,
-		}, nil
+
+		return s.buildCachedMediaIndex(idx, nil), nil
 	})
+}
+
+func (s *Service) loadPrecomputedIndexBlob(
+	ctx context.Context,
+	asset AssetMeta,
+	expectedVideoIdx int,
+	expectedAudioIdxs []int,
+) (*cmaf.MultiAudioIndex, *cmaf.PrebuiltInits, bool) {
+	rc, size, err := s.blobs.Get(ctx, asset.IndexBlobKey)
+	if err != nil {
+		return nil, nil, false
+	}
+	if size > cmaf.MaxIndexMemoryBytes {
+		_ = rc.Close()
+		return nil, nil, false
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(rc, cmaf.MaxIndexMemoryBytes+1))
+	_ = rc.Close()
+	if readErr != nil || int64(len(raw)) > cmaf.MaxIndexMemoryBytes {
+		return nil, nil, false
+	}
+	idx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(raw, asset.FileSize)
+	if err != nil {
+		return nil, nil, false
+	}
+	if !indexMatchesSelectedTracks(idx, expectedVideoIdx, expectedAudioIdxs) {
+		return nil, nil, false
+	}
+	return idx, prebuilt, true
+}
+
+func indexMatchesSelectedTracks(idx *cmaf.MultiAudioIndex, expectedVideoIdx int, expectedAudioIdxs []int) bool {
+	if idx == nil || idx.VideoTrackIdx != expectedVideoIdx {
+		return false
+	}
+	if expectedVideoIdx >= 0 && idx.VideoTrack == nil {
+		return false
+	}
+	if len(idx.AudioTracks) == 0 {
+		// Video-only fallback index is valid when audio tracks are non-CMAF or omitted.
+		return true
+	}
+	if len(idx.AudioTracks) != len(expectedAudioIdxs) {
+		return false
+	}
+	for i, tr := range idx.AudioTracks {
+		if tr.ContainerTrackIndex != expectedAudioIdxs[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) buildCachedMediaIndex(idx *cmaf.MultiAudioIndex, prebuilt *cmaf.PrebuiltInits) *cachedMediaIndex {
+	var videoCodec string
+	if idx.VideoTrack != nil {
+		if cs, csErr := cmaf.CodecString(*idx.VideoTrack); csErr == nil {
+			videoCodec = cs
+		}
+	}
+	audioCodecs := make([]string, len(idx.AudioTracks))
+	for i, tr := range idx.AudioTracks {
+		if cs, csErr := cmaf.CodecString(tr.Config); csErr == nil {
+			audioCodecs[i] = cs
+		}
+	}
+	memBytes := idx.MemoryBytes()
+	if prebuilt != nil {
+		memBytes += int64(len(prebuilt.Video))
+		for _, a := range prebuilt.Audios {
+			memBytes += int64(len(a))
+		}
+	}
+	if memBytes < 1024 {
+		memBytes = 1024
+	}
+	return &cachedMediaIndex{
+		index:         idx,
+		segments:      idx.Segments(s.gridMS),
+		videoCodec:    videoCodec,
+		audioCodecs:   audioCodecs,
+		prebuiltInits: prebuilt,
+		sizeBytes:     memBytes,
+	}
+}
+
+// ResolveIndexTrackSelection computes the deterministic 0-based video and CMAF-compatible
+// audio container track indices selected when indexing asset.
+func ResolveIndexTrackSelection(asset AssetMeta) (videoIdx int, audioIdxs []int) {
+	return resolveVideoTrackIndex(asset), selectCMAFAudioTrackIndices(asset)
+}
+
+// IsCMAFIndexableContainer reports whether container/relPath is a CMAF-indexable
+// MP4/MOV/MKV/WebM container.
+func IsCMAFIndexableContainer(container, relPath string) bool {
+	return isCMAFIndexableContainer(container, relPath)
 }
 
 func resolveVideoTrackIndex(asset AssetMeta) int {
@@ -1650,11 +1791,12 @@ type indexCacheKey struct {
 }
 
 type cachedMediaIndex struct {
-	index       *cmaf.MultiAudioIndex
-	segments    []cmaf.SegmentSpec
-	videoCodec  string
-	audioCodecs []string
-	sizeBytes   int64
+	index         *cmaf.MultiAudioIndex
+	segments      []cmaf.SegmentSpec
+	videoCodec    string
+	audioCodecs   []string
+	prebuiltInits *cmaf.PrebuiltInits
+	sizeBytes     int64
 }
 
 type indexCacheEntry struct {

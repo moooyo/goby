@@ -14,19 +14,23 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 2 {
-		t.Fatalf("expected 2 migrations (v1..v2), got %d", len(migrations))
+	if len(migrations) != 3 {
+		t.Fatalf("expected 3 migrations (v1..v3), got %d", len(migrations))
 	}
-	if migrations[0].Version != 1 || migrations[1].Version != 2 {
-		t.Fatalf("expected consecutive versions [1, 2], got [%d, %d]", migrations[0].Version, migrations[1].Version)
+	if migrations[0].Version != 1 || migrations[1].Version != 2 || migrations[2].Version != 3 {
+		t.Fatalf("expected consecutive versions [1, 2, 3], got [%d, %d, %d]", migrations[0].Version, migrations[1].Version, migrations[2].Version)
 	}
 	if migrations[1].Name != "0002_p3_indexes_and_constraints.sql" {
 		t.Fatalf("unexpected v2 migration name %q", migrations[1].Name)
 	}
+	if migrations[2].Name != "0003_p0_precomputed_index.sql" {
+		t.Fatalf("unexpected v3 migration name %q", migrations[2].Name)
+	}
 
 	sqlV1 := migrations[0].SQL
 	sqlV2 := migrations[1].SQL
-	allSQL := sqlV1 + "\n" + sqlV2
+	sqlV3 := migrations[2].SQL
+	allSQL := sqlV1 + "\n" + sqlV2 + "\n" + sqlV3
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
 	for _, forbidden := range []string{"ticks", "EnableAllFolders", "is_hidden", "notification_journal_state", "auth_epoch", "catalog_epoch", "UNLOGGED"} {
@@ -95,6 +99,15 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	nonIdempotentIdx := regexp.MustCompile(`CREATE\s+(?:UNIQUE\s+)?INDEX\s+[^I]`)
 	if nonIdempotentIdx.MatchString(sqlV2) {
 		t.Errorf("migration v2 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+
+	for _, mustContain := range []string{
+		"ADD COLUMN IF NOT EXISTS index_blob_key TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS index_version SMALLINT NOT NULL DEFAULT 0",
+	} {
+		if !strings.Contains(sqlV3, mustContain) {
+			t.Errorf("migration v3 missing required clause %q", mustContain)
+		}
 	}
 }
 

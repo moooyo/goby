@@ -561,6 +561,8 @@ func (r *PGRepository) upsertMediaAsset(
 			duration_ms    = EXCLUDED.duration_ms,
 			bitrate_bps    = EXCLUDED.bitrate_bps,
 			media_revision = GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision),
+			index_blob_key = '',
+			index_version  = 0,
 			status         = 'active',
 			probe_source   = EXCLUDED.probe_source,
 			updated_at     = now()

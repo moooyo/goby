@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +20,8 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -402,7 +407,7 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 	resolver := func(_ context.Context, libID int64) (ingest.LibraryTarget, error) {
 		return ingest.LibraryTarget{LibraryID: libID, Kind: ingest.LibraryKindMovie, Backend: memBackend}, nil
 	}
-	node.registerJobHandlers(resolver, nil, subStore)
+	node.registerJobHandlers(resolver, nil, subStore, nil)
 
 	runCtx, cancelRunner := context.WithCancel(ctx)
 	runner.Start(runCtx)
@@ -492,6 +497,274 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 		}
 		if up, ok := ev["upserted"].(float64); ok && int(up) != 1 {
 			t.Fatalf("prefix scan should only upsert 1 file under Scoped/, got upserted=%v", up)
+		}
+	}
+}
+
+type countingStorageBackend struct {
+	storage.Backend
+	opens atomic.Int64
+}
+
+func (c *countingStorageBackend) OpenReaderAt(ctx context.Context, relPath string) (storage.ReaderAtCloser, int64, error) {
+	c.opens.Add(1)
+	return c.Backend.OpenReaderAt(ctx, relPath)
+}
+
+type memMediaIndexResolverAndStore struct {
+	mu          sync.RWMutex
+	assets      map[int64]mediaplane.AssetMeta
+	backend     storage.Backend
+	invalidated atomic.Int64
+}
+
+func (m *memMediaIndexResolverAndStore) ResolveAsset(_ context.Context, assetID int64) (mediaplane.AssetMeta, storage.Backend, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	a, ok := m.assets[assetID]
+	if !ok {
+		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
+	}
+	return a, m.backend, nil
+}
+
+func (m *memMediaIndexResolverAndStore) SetMediaIndexBlob(_ context.Context, assetID int64, mediaRev int32, blobKey string, indexVersion int16) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.assets[assetID]
+	if !ok || a.MediaRevision != mediaRev {
+		return nil
+	}
+	a.IndexBlobKey = blobKey
+	a.IndexVersion = indexVersion
+	m.assets[assetID] = a
+	return nil
+}
+
+func (m *memMediaIndexResolverAndStore) InvalidateAsset(_ int64) {
+	m.invalidated.Add(1)
+}
+
+func (m *memMediaIndexResolverAndStore) liveKeys() map[string]struct{} {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]struct{})
+	for _, a := range m.assets {
+		if a.IndexBlobKey != "" {
+			out[a.IndexBlobKey] = struct{}{}
+		}
+	}
+	return out
+}
+
+func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
+	ctx := context.Background()
+	mp4Bytes := buildSyntheticAVMP4()
+
+	memBackend := storage.NewMemoryBackend()
+	if err := memBackend.Put("Movies/Demo.mp4", mp4Bytes, 1735689600_000000000, "video/mp4"); err != nil {
+		t.Fatalf("memBackend.Put: %v", err)
+	}
+	counting := &countingStorageBackend{Backend: memBackend}
+
+	const assetID int64 = 77
+	resolverStore := &memMediaIndexResolverAndStore{
+		backend: counting,
+		assets: map[int64]mediaplane.AssetMeta{
+			assetID: {
+				AssetID:       assetID,
+				ItemID:        700,
+				LibraryID:     1,
+				RelPath:       "Movies/Demo.mp4",
+				FileSize:      int64(len(mp4Bytes)),
+				MtimeNS:       1735689600_000000000,
+				Container:     "mp4",
+				DurationMS:    4000,
+				MediaRevision: 1,
+				Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720},
+				AudioTracks:   []mediaplane.TrackMeta{{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true}},
+			},
+		},
+	}
+
+	blobStore := blob.NewMemoryStore()
+	evBus := bus.NewMemoryBus("node-1")
+	defer func() { _ = evBus.Close() }()
+	jobQueue := jobs.NewMemoryQueue()
+
+	now := time.Now().UTC()
+	nowMu := sync.Mutex{}
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	baseCfg := Config{
+		NodeID:       "node-1",
+		TicketSecret: "test-ticket-secret-0123456789abcdef",
+		MetricsToken: "metrics-secret",
+	}
+
+	node1, err := NewNode(baseCfg, Dependencies{
+		Now:             nowFn,
+		Bus:             evBus,
+		Blobs:           blobStore,
+		JobQueue:        jobQueue,
+		AssetResolver:   resolverStore,
+		MediaIndexStore: resolverStore,
+		LiveBlobKeyLister: func(_ context.Context) (map[string]struct{}, error) {
+			return resolverStore.liveKeys(), nil
+		},
+		JobsConfig: jobs.RunnerConfig{
+			Concurrency:      1,
+			LeaseDuration:    5 * time.Second,
+			FallbackInterval: 10 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode(node1): %v", err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	node1.jobsRunner.Start(runCtx)
+	defer func() {
+		cancelRun()
+		node1.jobsRunner.Stop()
+	}()
+
+	// 1. Cold playback on node1 misses L2 (empty IndexBlobKey), opens storage once,
+	// and fires OnIndexMiss -> enqueues KindBuildMediaIndex -> populates BlobStore + MediaIndexStore.
+	rec := httptest.NewRecorder()
+	if err := node1.MediaPlane().ServeRemuxMaster(ctx, rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/77/remux/master.m3u8", nil), assetID, ""); err != nil {
+		t.Fatalf("node1 ServeRemuxMaster: %v", err)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("node1 master status = %d, want 200", rec.Code)
+	}
+
+	var persistedKey string
+	var persistedVer int16
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		resolverStore.mu.RLock()
+		persistedKey = resolverStore.assets[assetID].IndexBlobKey
+		persistedVer = resolverStore.assets[assetID].IndexVersion
+		resolverStore.mu.RUnlock()
+		if persistedKey != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if persistedKey == "" || persistedVer != int16(cmaf.IndexFormatVersion) {
+		t.Fatalf("expected build_media_index job to persist index_blob_key & version=%d, got key=%q ver=%d",
+			cmaf.IndexFormatVersion, persistedKey, persistedVer)
+	}
+	if resolverStore.invalidated.Load() == 0 {
+		t.Fatal("expected build_media_index job to invalidate local asset resolver cache")
+	}
+
+	// Verify stored blob decodes cleanly with prebuilt inits.
+	rc, _, err := blobStore.Get(ctx, persistedKey)
+	if err != nil {
+		t.Fatalf("blobs.Get(%s): %v", persistedKey, err)
+	}
+	rawBlob, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	decodedIdx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(rawBlob, int64(len(mp4Bytes)))
+	if err != nil {
+		t.Fatalf("UnmarshalMultiAudioIndex: %v", err)
+	}
+	if decodedIdx.VideoTrack == nil || prebuilt == nil || len(prebuilt.Video) == 0 || len(prebuilt.Audios) != 1 {
+		t.Fatalf("unexpected decoded index/prebuilt inits: video=%v prebuilt=%+v", decodedIdx.VideoTrack != nil, prebuilt)
+	}
+
+	// 2. Verify Blob GC protects live index_blob_key while sweeping orphan blobs.
+	orphanKey, _, err := blobStore.Put(ctx, bytes.NewReader([]byte("orphan-blob")))
+	if err != nil {
+		t.Fatalf("blobs.Put(orphan): %v", err)
+	}
+	nowMu.Lock()
+	now = now.Add(48 * time.Hour)
+	nowMu.Unlock()
+	if _, _, err := node1.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
+		Kind:        jobs.KindBlobGC,
+		ResourceKey: "gc-test",
+		Payload:     map[string]any{"grace_period_seconds": 60},
+	}); err != nil {
+		t.Fatalf("Enqueue blob_gc: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := blobStore.Stat(ctx, orphanKey); err != nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := blobStore.Stat(ctx, orphanKey); err == nil {
+		t.Fatal("expected orphan blob to be swept by blob_gc")
+	}
+	if _, err := blobStore.Stat(ctx, persistedKey); err != nil {
+		t.Fatalf("live index_blob_key was unexpectedly deleted by blob_gc: %v", err)
+	}
+
+	// 3. Spin up a brand-new cold Node2 (empty L1 cache) sharing BlobStore + resolverStore.
+	// Reset storage open counter and verify master.m3u8, main.m3u8, and init.mp4 require 0 source opens!
+	counting.opens.Store(0)
+	node2Cfg := baseCfg
+	node2Cfg.NodeID = "node-2"
+	node2, err := NewNode(node2Cfg, Dependencies{
+		Now:           nowFn,
+		Bus:           evBus,
+		Blobs:         blobStore,
+		AssetResolver: resolverStore,
+	})
+	if err != nil {
+		t.Fatalf("NewNode(node2): %v", err)
+	}
+
+	for _, fn := range []func(*httptest.ResponseRecorder) error{
+		func(w *httptest.ResponseRecorder) error {
+			return node2.MediaPlane().ServeRemuxMaster(ctx, w, httptest.NewRequest(http.MethodGet, "/media/v1/assets/77/remux/master.m3u8", nil), assetID, "")
+		},
+		func(w *httptest.ResponseRecorder) error {
+			return node2.MediaPlane().ServeRemuxPlaylist(ctx, w, httptest.NewRequest(http.MethodGet, "/media/v1/assets/77/remux/video/main.m3u8", nil), assetID, "video", "")
+		},
+		func(w *httptest.ResponseRecorder) error {
+			return node2.MediaPlane().ServeRemuxInit(ctx, w, httptest.NewRequest(http.MethodGet, "/media/v1/assets/77/remux/video/init.mp4", nil), assetID, "video")
+		},
+		func(w *httptest.ResponseRecorder) error {
+			return node2.MediaPlane().ServeRemuxInit(ctx, w, httptest.NewRequest(http.MethodGet, "/media/v1/assets/77/remux/audio-1/init.mp4", nil), assetID, "audio-1")
+		},
+	} {
+		w := httptest.NewRecorder()
+		if err := fn(w); err != nil {
+			t.Fatalf("cold node2 remux serve error: %v", err)
+		}
+		if w.Code != http.StatusOK || w.Body.Len() == 0 {
+			t.Fatalf("cold node2 unexpected response: code=%d len=%d", w.Code, w.Body.Len())
+		}
+	}
+	if opens := counting.opens.Load(); opens != 0 {
+		t.Fatalf("cold node2 should perform 0 source storage OpenReaderAt calls, got %d", opens)
+	}
+
+	// 4. Verify OpenMetrics /admin/v1/metrics exports goby_index_blob_* counters.
+	mReq := httptest.NewRequest(http.MethodGet, "/admin/v1/metrics", nil)
+	mReq.Header.Set("Authorization", "Bearer metrics-secret")
+	mRec := httptest.NewRecorder()
+	node2.Handler().ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusOK {
+		t.Fatalf("GET /admin/v1/metrics status = %d, want 200", mRec.Code)
+	}
+	metricsBody := mRec.Body.String()
+	for _, want := range []string{
+		"goby_index_blob_hits_total 1",
+		"goby_index_blob_misses_total 0",
+		"goby_index_blob_corrupt_total 0",
+	} {
+		if !strings.Contains(metricsBody, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, metricsBody)
 		}
 	}
 }

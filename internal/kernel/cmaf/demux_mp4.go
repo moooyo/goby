@@ -1002,6 +1002,29 @@ func parseCO64Box(b []byte, memSoFar int64) ([]uint64, int64, error) {
 	return offsets, mem, nil
 }
 
+func populateSTSCFirstSamples(entries []mp4STSCEntry) error {
+	if len(entries) == 0 {
+		return ErrFallback{Reason: "mp4_truncated_stsc"}
+	}
+	var cumSamples uint64
+	for i := range entries {
+		firstChunk := entries[i].firstChunk
+		spc := entries[i].samplesPerChunk
+		if firstChunk == 0 || spc == 0 || (i > 0 && firstChunk <= entries[i-1].firstChunk) {
+			return ErrFallback{Reason: "mp4_invalid_stsc"}
+		}
+		if i > 0 {
+			chunksInPrev := uint64(firstChunk - entries[i-1].firstChunk)
+			cumSamples += chunksInPrev * uint64(entries[i-1].samplesPerChunk)
+			if cumSamples > math.MaxUint32 {
+				return ErrFallback{Reason: "mp4_invalid_stsc"}
+			}
+		}
+		entries[i].firstSample = uint32(cumSamples)
+	}
+	return nil
+}
+
 func parseSTSCBox(b []byte, chunkCount uint32, memSoFar int64) ([]mp4STSCEntry, int64, error) {
 	if len(b) < 8 {
 		return nil, 0, ErrFallback{Reason: "mp4_invalid_stsc"}
@@ -1016,26 +1039,55 @@ func parseSTSCBox(b []byte, chunkCount uint32, memSoFar int64) ([]mp4STSCEntry, 
 	}
 	entries := make([]mp4STSCEntry, count)
 	off := 8
-	var cumSamples uint64
 	for i := uint32(0); i < count; i++ {
-		firstChunk := binary.BigEndian.Uint32(b[off : off+4])
-		spc := binary.BigEndian.Uint32(b[off+4 : off+8])
-		off += 12
-		if firstChunk == 0 || spc == 0 || (i > 0 && firstChunk <= entries[i-1].firstChunk) {
-			return nil, 0, ErrFallback{Reason: "mp4_invalid_stsc"}
-		}
-		if i > 0 {
-			chunksInPrev := uint64(firstChunk - entries[i-1].firstChunk)
-			cumSamples += chunksInPrev * uint64(entries[i-1].samplesPerChunk)
-		}
 		entries[i] = mp4STSCEntry{
-			firstChunk:      firstChunk,
-			samplesPerChunk: spc,
-			firstSample:     uint32(cumSamples),
+			firstChunk:      binary.BigEndian.Uint32(b[off : off+4]),
+			samplesPerChunk: binary.BigEndian.Uint32(b[off+4 : off+8]),
 		}
+		off += 12
+	}
+	if err := populateSTSCFirstSamples(entries); err != nil {
+		return nil, 0, err
 	}
 	_ = chunkCount
 	return entries, mem, nil
+}
+
+func buildSTTSCheckpoints(entries []mp4STTSEntry, memSoFar int64) ([]mp4TimeCheckpoint, int64, int64, error) {
+	var checkpoints []mp4TimeCheckpoint
+	var curSample uint32
+	var curDTS int64
+	var nextCk uint32
+
+	for i, e := range entries {
+		if e.count == 0 {
+			continue
+		}
+		runEnd := curSample + e.count
+		if runEnd < curSample {
+			return nil, 0, 0, ErrFallback{Reason: "mp4_invalid_stts"}
+		}
+		for nextCk < runEnd {
+			inRun := nextCk - curSample
+			checkpoints = append(checkpoints, mp4TimeCheckpoint{
+				sampleIdx:   nextCk,
+				entryIdx:    uint32(i),
+				entryOffset: inRun,
+				cumDTS:      curDTS + int64(inRun)*int64(e.delta),
+			})
+			if memSoFar+int64(len(checkpoints))*24 > MaxIndexMemoryBytes {
+				return nil, 0, 0, ErrFallback{Reason: "mp4_index_too_large"}
+			}
+			if nextCk > math.MaxUint32-MP4TimeCheckpointInterval {
+				nextCk = math.MaxUint32
+				break
+			}
+			nextCk += MP4TimeCheckpointInterval
+		}
+		curSample = runEnd
+		curDTS += int64(e.count) * int64(e.delta)
+	}
+	return checkpoints, curDTS, int64(len(checkpoints)) * 24, nil
 }
 
 func parseSTTSBox(b []byte, memSoFar int64) ([]mp4STTSEntry, []mp4TimeCheckpoint, int64, int64, error) {
@@ -1051,11 +1103,6 @@ func parseSTTSBox(b []byte, memSoFar int64) ([]mp4STTSEntry, []mp4TimeCheckpoint
 		return nil, nil, 0, 0, ErrFallback{Reason: "mp4_index_too_large"}
 	}
 	entries := make([]mp4STTSEntry, 0, count)
-	var checkpoints []mp4TimeCheckpoint
-	var curSample uint32
-	var curDTS int64
-	var nextCk uint32
-
 	off := 8
 	for i := uint32(0); i < count; i++ {
 		cnt := binary.BigEndian.Uint32(b[off : off+4])
@@ -1064,28 +1111,47 @@ func parseSTTSBox(b []byte, memSoFar int64) ([]mp4STTSEntry, []mp4TimeCheckpoint
 		if cnt == 0 {
 			continue
 		}
-		entryIdx := uint32(len(entries))
 		entries = append(entries, mp4STTSEntry{count: cnt, delta: delta})
+	}
+	checkpoints, curDTS, ckMem, err := buildSTTSCheckpoints(entries, memSoFar+mem)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	mem += ckMem
+	return entries, checkpoints, curDTS, mem, nil
+}
 
-		runEnd := curSample + cnt
+func buildCTTSCheckpoints(entries []mp4CTTSEntry, memSoFar int64) ([]mp4CTSCheckpoint, int64, error) {
+	var checkpoints []mp4CTSCheckpoint
+	var curSample uint32
+	var nextCk uint32
+
+	for i, e := range entries {
+		if e.count == 0 {
+			continue
+		}
+		runEnd := curSample + e.count
+		if runEnd < curSample {
+			return nil, 0, ErrFallback{Reason: "mp4_invalid_ctts"}
+		}
 		for nextCk < runEnd {
-			inRun := nextCk - curSample
-			checkpoints = append(checkpoints, mp4TimeCheckpoint{
+			checkpoints = append(checkpoints, mp4CTSCheckpoint{
 				sampleIdx:   nextCk,
-				entryIdx:    entryIdx,
-				entryOffset: inRun,
-				cumDTS:      curDTS + int64(inRun)*int64(delta),
+				entryIdx:    uint32(i),
+				entryOffset: nextCk - curSample,
 			})
-			nextCk += MP4TimeCheckpointInterval
-			if memSoFar+mem+int64(len(checkpoints))*24 > MaxIndexMemoryBytes {
-				return nil, nil, 0, 0, ErrFallback{Reason: "mp4_index_too_large"}
+			if memSoFar+int64(len(checkpoints))*12 > MaxIndexMemoryBytes {
+				return nil, 0, ErrFallback{Reason: "mp4_index_too_large"}
 			}
+			if nextCk > math.MaxUint32-MP4TimeCheckpointInterval {
+				nextCk = math.MaxUint32
+				break
+			}
+			nextCk += MP4TimeCheckpointInterval
 		}
 		curSample = runEnd
-		curDTS += int64(cnt) * int64(delta)
 	}
-	mem += int64(len(checkpoints)) * 24
-	return entries, checkpoints, curDTS, mem, nil
+	return checkpoints, int64(len(checkpoints)) * 12, nil
 }
 
 func parseCTTSBox(b []byte, memSoFar int64) ([]mp4CTTSEntry, []mp4CTSCheckpoint, int64, error) {
@@ -1101,10 +1167,6 @@ func parseCTTSBox(b []byte, memSoFar int64) ([]mp4CTTSEntry, []mp4CTSCheckpoint,
 		return nil, nil, 0, ErrFallback{Reason: "mp4_index_too_large"}
 	}
 	entries := make([]mp4CTTSEntry, 0, count)
-	var checkpoints []mp4CTSCheckpoint
-	var curSample uint32
-	var nextCk uint32
-
 	off := 8
 	for i := uint32(0); i < count; i++ {
 		cnt := binary.BigEndian.Uint32(b[off : off+4])
@@ -1113,24 +1175,13 @@ func parseCTTSBox(b []byte, memSoFar int64) ([]mp4CTTSEntry, []mp4CTSCheckpoint,
 		if cnt == 0 {
 			continue
 		}
-		entryIdx := uint32(len(entries))
 		entries = append(entries, mp4CTTSEntry{count: cnt, offset: cts})
-
-		runEnd := curSample + cnt
-		for nextCk < runEnd {
-			checkpoints = append(checkpoints, mp4CTSCheckpoint{
-				sampleIdx:   nextCk,
-				entryIdx:    entryIdx,
-				entryOffset: nextCk - curSample,
-			})
-			nextCk += MP4TimeCheckpointInterval
-			if memSoFar+mem+int64(len(checkpoints))*12 > MaxIndexMemoryBytes {
-				return nil, nil, 0, ErrFallback{Reason: "mp4_index_too_large"}
-			}
-		}
-		curSample = runEnd
 	}
-	mem += int64(len(checkpoints)) * 12
+	checkpoints, ckMem, err := buildCTTSCheckpoints(entries, memSoFar+mem)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	mem += ckMem
 	return entries, checkpoints, mem, nil
 }
 

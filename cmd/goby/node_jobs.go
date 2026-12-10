@@ -17,8 +17,10 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
+	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -98,7 +100,12 @@ func (n *Node) stopPeriodicJobs() {
 	n.bgWG.Wait()
 }
 
-func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlobLister LiveBlobKeyLister, subStore ExternalSubtitleStore) {
+func (n *Node) registerJobHandlers(
+	targetResolver LibraryTargetResolver,
+	liveBlobLister LiveBlobKeyLister,
+	subStore ExternalSubtitleStore,
+	indexStore MediaIndexStore,
+) {
 	n.jobsRunner.Register(jobs.KindLibraryScan, func(ctx context.Context, job jobs.Job) error {
 		var payload struct {
 			LibraryID int64  `json:"library_id"`
@@ -269,6 +276,85 @@ func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlo
 		}
 		_, err = blob.MarkAndSweep(ctx, n.blobs, liveKeys, n.now().UTC(), grace)
 		return err
+	})
+
+	n.jobsRunner.Register(jobs.KindBuildMediaIndex, func(ctx context.Context, job jobs.Job) error {
+		var payload ingest.BuildMediaIndexPayload
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode build_media_index payload: %w", err)
+			}
+		}
+		if payload.AssetID <= 0 || n.blobs == nil || n.assetResolver == nil {
+			return nil
+		}
+
+		asset, backend, err := n.assetResolver.ResolveAsset(ctx, payload.AssetID)
+		if err != nil {
+			if errors.Is(err, mediaplane.ErrAssetNotFound) {
+				return nil
+			}
+			return err
+		}
+		if payload.MediaRevision > 0 && asset.MediaRevision < payload.MediaRevision {
+			if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
+				inv.InvalidateAsset(payload.AssetID)
+				asset, backend, err = n.assetResolver.ResolveAsset(ctx, payload.AssetID)
+				if err != nil {
+					if errors.Is(err, mediaplane.ErrAssetNotFound) {
+						return nil
+					}
+					return err
+				}
+			}
+		}
+		if backend == nil || !mediaplane.IsCMAFIndexableContainer(asset.Container, asset.RelPath) {
+			return nil
+		}
+
+		ra, size, err := backend.OpenReaderAt(ctx, asset.RelPath)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		defer func() { _ = ra.Close() }()
+
+		videoIdx, audioIdxs := mediaplane.ResolveIndexTrackSelection(asset)
+		idx, err := cmaf.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
+		if err != nil && len(audioIdxs) > 0 {
+			idx, err = cmaf.IndexMultiAudio(ra, size, videoIdx, nil)
+		}
+		if err != nil {
+			if errors.Is(err, cmaf.ErrUnsupported) {
+				return nil
+			}
+			return err
+		}
+
+		raw, err := cmaf.MarshalMultiAudioIndex(idx, asset.MtimeNS, cmaf.IndexEncodeOptions{
+			IncludePrebuiltInits: true,
+		})
+		if err != nil {
+			return fmt.Errorf("jobs: marshal media index for asset %d: %w", asset.AssetID, err)
+		}
+
+		blobKey, _, err := n.blobs.Put(ctx, bytes.NewReader(raw))
+		if err != nil {
+			return fmt.Errorf("jobs: store media index blob for asset %d: %w", asset.AssetID, err)
+		}
+
+		if indexStore != nil {
+			if err := indexStore.SetMediaIndexBlob(ctx, asset.AssetID, asset.MediaRevision, blobKey, int16(cmaf.IndexFormatVersion)); err != nil {
+				return fmt.Errorf("jobs: persist media index blob key for asset %d: %w", asset.AssetID, err)
+			}
+		}
+
+		if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
+			inv.InvalidateAsset(asset.AssetID)
+		}
+		return nil
 	})
 }
 

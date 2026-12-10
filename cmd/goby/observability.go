@@ -17,6 +17,7 @@ import (
 	"time"
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
+	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
@@ -438,4 +439,20 @@ func (a pgPoolStatsAdapter) PGPoolStats() []adminapi.PGPoolStatsSnapshot {
 		})
 	}
 	return out
+}
+
+type indexBlobStatsAdapter struct {
+	svc *mediaplane.Service
+}
+
+func (a indexBlobStatsAdapter) IndexBlobStats() adminapi.IndexBlobStatsSnapshot {
+	if a.svc == nil {
+		return adminapi.IndexBlobStatsSnapshot{}
+	}
+	st := a.svc.IndexStats()
+	return adminapi.IndexBlobStatsSnapshot{
+		Hits:    st.BlobHits,
+		Misses:  st.BlobMisses,
+		Corrupt: st.BlobCorrupt,
+	}
 }

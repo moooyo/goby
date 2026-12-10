@@ -600,6 +600,21 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 		}
 	}
 
+	if h.indexBlobStats != nil {
+		idxStats := h.indexBlobStats.IndexBlobStats()
+		sb.WriteString("# HELP goby_index_blob_hits_total Total precomputed goby.idx.v1 L2 index blob hits.\n")
+		sb.WriteString("# TYPE goby_index_blob_hits_total counter\n")
+		fmt.Fprintf(&sb, "goby_index_blob_hits_total %d\n", idxStats.Hits)
+
+		sb.WriteString("# HELP goby_index_blob_misses_total Total precomputed goby.idx.v1 L2 index blob misses.\n")
+		sb.WriteString("# TYPE goby_index_blob_misses_total counter\n")
+		fmt.Fprintf(&sb, "goby_index_blob_misses_total %d\n", idxStats.Misses)
+
+		sb.WriteString("# HELP goby_index_blob_corrupt_total Total corrupt or mismatched precomputed goby.idx.v1 index blobs rejected.\n")
+		sb.WriteString("# TYPE goby_index_blob_corrupt_total counter\n")
+		fmt.Fprintf(&sb, "goby_index_blob_corrupt_total %d\n", idxStats.Corrupt)
+	}
+
 	var memStats runtime.MemStats
 	runtime.ReadMemStats(&memStats)
 	sb.WriteString("# HELP goby_go_goroutines Current number of active Go goroutines.\n")

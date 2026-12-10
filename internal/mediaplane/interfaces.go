@@ -47,6 +47,8 @@ type AssetMeta struct {
 	Container     string
 	DurationMS    int64
 	MediaRevision int32
+	IndexBlobKey  string
+	IndexVersion  int16
 	ContentType   string
 	Video         *VideoTrackMeta
 	AudioTracks   []TrackMeta
