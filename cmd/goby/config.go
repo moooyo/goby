@@ -58,6 +58,12 @@ type Config struct {
 	FFprobeBin             string
 	HWBackend              string
 	HWDevice               string
+	HelperBin              string
+	HelperArgs             []string
+	WarmPoolDisabled       bool
+	WarmPoolSize           int
+	MaxJobsPerHelper       int
+	GPUCacheDir            string
 	TranscodeGridMS        int64
 	InternalURL            string
 	PeerURLs               []string
@@ -196,6 +202,33 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		pgSimpleProtocol = b
 	}
 
+	warmPoolDisabled := false
+	if raw := strings.TrimSpace(getenv("GOBY_WARM_POOL")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: invalid GOBY_WARM_POOL %q: %w", raw, err)
+		}
+		warmPoolDisabled = !b
+	}
+
+	warmPoolSize := 0
+	if raw := strings.TrimSpace(getenv("GOBY_WARM_POOL_SIZE")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return Config{}, fmt.Errorf("config: invalid GOBY_WARM_POOL_SIZE %q: must be positive integer", raw)
+		}
+		warmPoolSize = v
+	}
+
+	maxJobsPerHelper := 0
+	if raw := strings.TrimSpace(getenv("GOBY_MAX_JOBS_PER_HELPER")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return Config{}, fmt.Errorf("config: invalid GOBY_MAX_JOBS_PER_HELPER %q: must be positive integer", raw)
+		}
+		maxJobsPerHelper = v
+	}
+
 	var peerURLs []string
 	if raw := strings.TrimSpace(getenv("GOBY_PEER_URLS")); raw != "" {
 		for part := range strings.SplitSeq(raw, ",") {
@@ -245,6 +278,11 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		FFprobeBin:             strings.TrimSpace(getenv("GOBY_FFPROBE")),
 		HWBackend:              strings.ToLower(strings.TrimSpace(getenv("GOBY_HW_BACKEND"))),
 		HWDevice:               strings.TrimSpace(getenv("GOBY_HW_DEVICE")),
+		HelperBin:              strings.TrimSpace(getenv("GOBY_HELPER_BIN")),
+		WarmPoolDisabled:       warmPoolDisabled,
+		WarmPoolSize:           warmPoolSize,
+		MaxJobsPerHelper:       maxJobsPerHelper,
+		GPUCacheDir:            strings.TrimSpace(getenv("GOBY_GPU_CACHE_DIR")),
 		TranscodeGridMS:        transcodeGridMS,
 		InternalURL:            strings.TrimRight(strings.TrimSpace(getenv("GOBY_INTERNAL_URL")), "/"),
 		PeerURLs:               peerURLs,
@@ -321,6 +359,18 @@ func (c Config) Validate() error {
 	}
 	if strings.ContainsAny(c.HWDevice, "\x00\r\n") {
 		return errors.New("config: GOBY_HW_DEVICE contains control characters")
+	}
+	if strings.ContainsAny(c.HelperBin, "\x00\r\n") {
+		return errors.New("config: GOBY_HELPER_BIN contains control characters")
+	}
+	if strings.ContainsAny(c.GPUCacheDir, "\x00\r\n") {
+		return errors.New("config: GOBY_GPU_CACHE_DIR contains control characters")
+	}
+	if c.WarmPoolSize < 0 {
+		return errors.New("config: GOBY_WARM_POOL_SIZE must be >= 0")
+	}
+	if c.MaxJobsPerHelper < 0 {
+		return errors.New("config: GOBY_MAX_JOBS_PER_HELPER must be >= 0")
 	}
 	switch strings.ToLower(strings.TrimSpace(c.LogLevel)) {
 	case "", "debug", "info", "warn", "error":

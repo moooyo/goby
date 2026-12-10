@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::queue::{CancelState, InputQueue, ReadOutcome};
-use crate::wire::{FrameWriter, JobResult, JobStartPayload, MSG_OUTPUT_CHUNK};
+use crate::wire::{JobResult, JobStartPayload, SocketFrameWriter, MSG_OUTPUT_CHUNK};
 
 #[allow(
     non_upper_case_globals,
@@ -21,10 +21,6 @@ pub const AVIO_BUF_SIZE: usize = 65536;
 
 pub fn ignore_sigpipe() {
     unsafe { ffi::goby_ignore_sigpipe() };
-}
-
-pub fn poll_stdin(want_in: bool) -> i32 {
-    unsafe { ffi::goby_poll_stdin(if want_in { 1 } else { 0 }) }
 }
 
 pub fn av_err_eagain() -> c_int {
@@ -458,17 +454,18 @@ unsafe extern "C" fn avio_interrupt_cb(opaque: *mut c_void) -> c_int {
     }
 }
 
-struct StdinAvioOpaque {
+struct DataAvioOpaque {
     queue: Arc<InputQueue>,
+    job_seq: u64,
 }
 
-unsafe extern "C" fn stdin_avio_read(opaque: *mut c_void, dst: *mut u8, buf_size: c_int) -> c_int {
+unsafe extern "C" fn data_avio_read(opaque: *mut c_void, dst: *mut u8, buf_size: c_int) -> c_int {
     if buf_size <= 0 || opaque.is_null() || dst.is_null() {
         return 0;
     }
-    let st = &*(opaque as *const StdinAvioOpaque);
+    let st = &*(opaque as *const DataAvioOpaque);
     let slice = std::slice::from_raw_parts_mut(dst, buf_size as usize);
-    match st.queue.read_into(slice) {
+    match st.queue.read_into(st.job_seq, slice) {
         ReadOutcome::Data(n) => n as c_int,
         ReadOutcome::Eof => av_err_eof(),
         ReadOutcome::Canceled => av_err_exit(),
@@ -476,12 +473,12 @@ unsafe extern "C" fn stdin_avio_read(opaque: *mut c_void, dst: *mut u8, buf_size
 }
 
 pub struct OutputAvioState {
-    writer: Arc<FrameWriter>,
+    writer: Arc<SocketFrameWriter>,
     cancel: Arc<CancelState>,
     write_failed: AtomicBool,
 }
 
-unsafe extern "C" fn stdout_avio_write(
+unsafe extern "C" fn data_avio_write(
     opaque: *mut c_void,
     buf: *const u8,
     buf_size: c_int,
@@ -509,7 +506,7 @@ unsafe extern "C" fn stdout_avio_write(
 pub struct AvFormatInput {
     fmt: *mut ffi::AVFormatContext,
     pb: Option<AvIoCtx>,
-    _read_opaque: Option<Box<StdinAvioOpaque>>,
+    _read_opaque: Option<Box<DataAvioOpaque>>,
     _cancel: Arc<CancelState>,
 }
 
@@ -517,6 +514,7 @@ impl AvFormatInput {
     pub fn open(
         job: &JobStartPayload,
         queue: &Arc<InputQueue>,
+        job_seq: u64,
         cancel: &Arc<CancelState>,
     ) -> Result<Self, JobResult> {
         let mut fmt = unsafe { ffi::avformat_alloc_context() };
@@ -542,7 +540,7 @@ impl AvFormatInput {
         };
 
         let mut pb_guard: Option<AvIoCtx> = None;
-        let mut read_opaque: Option<Box<StdinAvioOpaque>> = None;
+        let mut read_opaque: Option<Box<DataAvioOpaque>> = None;
 
         let err = if job.input_mode == "demux_stream" {
             let io_buf = unsafe { ffi::av_malloc(AVIO_BUF_SIZE) as *mut u8 };
@@ -554,17 +552,18 @@ impl AvFormatInput {
                     "failed to allocate input AVIO buffer",
                 ));
             }
-            let opaque = Box::new(StdinAvioOpaque {
+            let opaque = Box::new(DataAvioOpaque {
                 queue: Arc::clone(queue),
+                job_seq,
             });
-            let opaque_ptr = (&*opaque as *const StdinAvioOpaque) as *mut c_void;
+            let opaque_ptr = (&*opaque as *const DataAvioOpaque) as *mut c_void;
             let pb = unsafe {
                 ffi::avio_alloc_context(
                     io_buf,
                     AVIO_BUF_SIZE as c_int,
                     0,
                     opaque_ptr,
-                    Some(stdin_avio_read),
+                    Some(data_avio_read),
                     None,
                     None,
                 )
@@ -588,13 +587,13 @@ impl AvFormatInput {
             read_opaque = Some(opaque);
 
             unsafe { ffi::avformat_open_input(&mut fmt, ptr::null(), ifmt, ptr::null_mut()) }
-        } else if job.input_mode == "range_url" {
+        } else if job.input_mode == "range_url" || job.input_mode == "local_file" {
             if job.input_url.is_empty() {
                 unsafe { ffi::avformat_free_context(fmt) };
                 return Err(JobResult::error(
                     "invalid_request",
                     false,
-                    "range_url requires non-empty input_url",
+                    format!("{} requires non-empty input_url", job.input_mode),
                 ));
             }
             let url = match to_cstring(&job.input_url) {
@@ -604,12 +603,16 @@ impl AvFormatInput {
                     return Err(JobResult::error(
                         "invalid_request",
                         false,
-                        "range_url contains embedded NUL byte",
+                        "input_url contains embedded NUL byte",
                     ));
                 }
             };
             let mut opts = AvDict::new();
-            opts.set("protocol_whitelist", "http,https,tcp,tls");
+            if job.input_mode == "range_url" {
+                opts.set("protocol_whitelist", "http,https,tcp,tls");
+            } else {
+                opts.set("protocol_whitelist", "file");
+            }
             unsafe {
                 ffi::avformat_open_input(&mut fmt, url.as_ptr(), ifmt, opts.as_mut_ptr_ptr())
             }
@@ -686,7 +689,7 @@ pub struct AvFormatOutput {
 
 impl AvFormatOutput {
     pub fn open_cmaf(
-        writer: &Arc<FrameWriter>,
+        writer: &Arc<SocketFrameWriter>,
         cancel: &Arc<CancelState>,
     ) -> Result<Self, JobResult> {
         let mut ofmt: *mut ffi::AVFormatContext = ptr::null_mut();
@@ -724,7 +727,7 @@ impl AvFormatOutput {
                 out_buf,
                 AVIO_BUF_SIZE as c_int,
                 opaque_ptr,
-                Some(stdout_avio_write),
+                Some(data_avio_write),
             )
         };
         if pb.is_null() {

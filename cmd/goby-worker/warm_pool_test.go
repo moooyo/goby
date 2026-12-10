@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -69,10 +70,42 @@ func runTestWarmHelperProcess() int {
 		}
 	}
 
-	br := bufio.NewReaderSize(os.Stdin, 64*1024)
-	bw := bufio.NewWriterSize(os.Stdout, 64*1024)
+	ctrlPath, dataPath, err := helperwire.ParseSocketFlags(os.Args[1:])
+	if err != nil {
+		return 1
+	}
+	ctrlConn, err := net.Dial("unix", ctrlPath)
+	if err != nil {
+		return 2
+	}
+	defer ctrlConn.Close()
+	dataConn, err := net.Dial("unix", dataPath)
+	if err != nil {
+		return 2
+	}
+	defer dataConn.Close()
 
-	helloFrame, err := helperwire.ReadFrame(br)
+	ctrlR := bufio.NewReaderSize(ctrlConn, 64*1024)
+	dataR := bufio.NewReaderSize(dataConn, 64*1024)
+
+	var ctrlMu, dataMu sync.Mutex
+	writeCtrlJSON := func(mt helperwire.MsgType, v any) error {
+		ctrlMu.Lock()
+		defer ctrlMu.Unlock()
+		return helperwire.WriteJSON(ctrlConn, mt, v)
+	}
+	writeCtrlFrame := func(mt helperwire.MsgType, p []byte) error {
+		ctrlMu.Lock()
+		defer ctrlMu.Unlock()
+		return helperwire.WriteFrame(ctrlConn, mt, p)
+	}
+	writeDataFrame := func(mt helperwire.MsgType, p []byte) error {
+		dataMu.Lock()
+		defer dataMu.Unlock()
+		return helperwire.WriteFrame(dataConn, mt, p)
+	}
+
+	helloFrame, err := helperwire.ReadFrame(ctrlR)
 	if err != nil || helloFrame.Type != helperwire.MsgHello {
 		return 2
 	}
@@ -88,7 +121,7 @@ func runTestWarmHelperProcess() int {
 		HWContextWarm: true,
 		LibavVersion:  "test-warm-helper/1.0",
 	}
-	if err := helperwire.WriteJSON(bw, helperwire.MsgReady, ready); err != nil {
+	if err := writeCtrlJSON(helperwire.MsgReady, ready); err != nil {
 		return 4
 	}
 
@@ -96,14 +129,31 @@ func runTestWarmHelperProcess() int {
 		frame helperwire.Frame
 		err   error
 	}
-	inCh := make(chan inMsg, 64)
+	ctrlCh := make(chan inMsg, 64)
 	go func() {
 		for {
-			f, rerr := helperwire.ReadFrame(br)
-			inCh <- inMsg{frame: f, err: rerr}
+			f, rerr := helperwire.ReadFrame(ctrlR)
+			ctrlCh <- inMsg{frame: f, err: rerr}
 			if rerr != nil {
-				close(inCh)
+				close(ctrlCh)
 				return
+			}
+		}
+	}()
+
+	var pauseData atomic.Bool
+	dataEOFCh := make(chan struct{}, 64)
+	go func() {
+		for {
+			for pauseData.Load() {
+				time.Sleep(10 * time.Millisecond)
+			}
+			f, rerr := helperwire.ReadFrame(dataR)
+			if rerr != nil {
+				return
+			}
+			if f.Type == helperwire.MsgInputEOF {
+				dataEOFCh <- struct{}{}
 			}
 		}
 	}()
@@ -121,7 +171,7 @@ func runTestWarmHelperProcess() int {
 		_ = f.Close()
 	}
 
-	for msg := range inCh {
+	for msg := range ctrlCh {
 		if msg.err != nil {
 			return 0
 		}
@@ -129,15 +179,16 @@ func runTestWarmHelperProcess() int {
 		case helperwire.MsgShutdown:
 			return 0
 		case helperwire.MsgPing:
-			if err := helperwire.WriteFrame(bw, helperwire.MsgPong, nil); err != nil {
+			if err := writeCtrlFrame(helperwire.MsgPong, nil); err != nil {
 				return 5
 			}
-		case helperwire.MsgJobCancel, helperwire.MsgInputChunk, helperwire.MsgInputEOF:
+		case helperwire.MsgJobCancel:
 			// Safe no-op if a stale frame arrives after a job already completed.
 		case helperwire.MsgJobStart:
 			var job helperwire.JobStartPayload
 			if err := helperwire.DecodeJSON(msg.frame, &job); err != nil {
-				_ = helperwire.WriteJSON(bw, helperwire.MsgJobError, helperwire.JobErrorPayload{
+				_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
+				_ = writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{
 					Code:    "invalid_job",
 					Message: err.Error(),
 				})
@@ -147,7 +198,11 @@ func runTestWarmHelperProcess() int {
 
 			switch {
 			case strings.HasPrefix(job.JobID, "unsupported-"):
-				if err := helperwire.WriteJSON(bw, helperwire.MsgJobError, helperwire.JobErrorPayload{
+				if job.InputMode == inputModeDemuxStream {
+					<-dataEOFCh
+				}
+				_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
+				if err := writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{
 					JobID:      job.JobID,
 					Code:       "unsupported",
 					Message:    "requested pipeline not supported by helper",
@@ -160,46 +215,47 @@ func runTestWarmHelperProcess() int {
 				// Emit an init chunk then crash abruptly mid-job.
 				initSeg, _, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 1, 4000)
 				if err == nil {
-					_ = helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, initSeg)
+					_ = writeDataFrame(helperwire.MsgOutputChunk, initSeg)
 				}
 				return 42
 
 			case strings.HasPrefix(job.JobID, "stall-stdin-"):
 				// Emit init + frag[0] so ExecuteWindow enters streaming, then stop
-				// draining inCh (filling the OS stdin pipe) while flooding stdout
-				// to simulate a 4-way wedged helper until SIGKILL.
+				// draining data socket (filling OS socket buffer) while flooding output
+				// and ignoring ctrl cancels to simulate a wedged helper until SIGKILL.
+				pauseData.Store(true)
 				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 2, 4000)
 				if err != nil {
 					return 15
 				}
-				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, initSeg); err != nil {
+				if err := writeDataFrame(helperwire.MsgOutputChunk, initSeg); err != nil {
 					return 16
 				}
-				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, frags[0]); err != nil {
+				if err := writeDataFrame(helperwire.MsgOutputChunk, frags[0]); err != nil {
 					return 17
 				}
 				flood := make([]byte, 16*1024)
-				// Valid 16 KiB MP4 'free' box so the CMAF parser stays alive while stdout floods.
+				// Valid 16 KiB MP4 'free' box so the CMAF parser stays alive while data floods.
 				flood[2] = 0x40
 				copy(flood[4:8], "free")
 				for {
-					if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, flood); err != nil {
+					if err := writeDataFrame(helperwire.MsgOutputChunk, flood); err != nil {
 						return 18
 					}
 					time.Sleep(5 * time.Millisecond)
 				}
 
 			case strings.HasPrefix(job.JobID, "flood-stdout-cancel-"):
-				// Continuously flood stdout while still observing stdin cancel/input,
-				// verifying handleCancel drains h.frames so stdout never stalls.
+				// Continuously flood data output while still observing ctrl cancel,
+				// verifying handleCancel drains data frames so output never stalls.
 				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 3, 4000)
 				if err != nil {
 					return 19
 				}
-				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, initSeg); err != nil {
+				if err := writeDataFrame(helperwire.MsgOutputChunk, initSeg); err != nil {
 					return 20
 				}
-				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, frags[0]); err != nil {
+				if err := writeDataFrame(helperwire.MsgOutputChunk, frags[0]); err != nil {
 					return 21
 				}
 				canceled := false
@@ -207,7 +263,7 @@ func runTestWarmHelperProcess() int {
 				for !canceled {
 					for !canceled {
 						select {
-						case m, ok := <-inCh:
+						case m, ok := <-ctrlCh:
 							if !ok || m.err != nil {
 								return 0
 							}
@@ -225,13 +281,19 @@ func runTestWarmHelperProcess() int {
 					if canceled {
 						break
 					}
-					if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, frags[1]); err != nil {
+					if err := writeDataFrame(helperwire.MsgOutputChunk, frags[1]); err != nil {
 						return 22
 					}
 					sent++
 					time.Sleep(2 * time.Millisecond)
 				}
-				if err := helperwire.WriteJSON(bw, helperwire.MsgJobDone, helperwire.JobDonePayload{
+				if job.InputMode == inputModeDemuxStream {
+					<-dataEOFCh
+				}
+				if err := writeDataFrame(helperwire.MsgOutputChunk, nil); err != nil {
+					return 22
+				}
+				if err := writeCtrlJSON(helperwire.MsgJobDone, helperwire.JobDonePayload{
 					JobID:    job.JobID,
 					Canceled: true,
 					Frames:   sent,
@@ -242,17 +304,18 @@ func runTestWarmHelperProcess() int {
 			case strings.HasPrefix(job.JobID, "stream-cancel-"):
 				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 20, 4000)
 				if err != nil {
-					_ = helperwire.WriteJSON(bw, helperwire.MsgJobError, helperwire.JobErrorPayload{
+					_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
+					_ = writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{
 						JobID:   job.JobID,
 						Code:    "synth_error",
 						Message: err.Error(),
 					})
 					continue
 				}
-				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, initSeg); err != nil {
+				if err := writeDataFrame(helperwire.MsgOutputChunk, initSeg); err != nil {
 					return 7
 				}
-				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, frags[0]); err != nil {
+				if err := writeDataFrame(helperwire.MsgOutputChunk, frags[0]); err != nil {
 					return 8
 				}
 
@@ -263,7 +326,7 @@ func runTestWarmHelperProcess() int {
 				waitTick:
 					for {
 						select {
-						case m, ok := <-inCh:
+						case m, ok := <-ctrlCh:
 							if !ok || m.err != nil {
 								timer.Stop()
 								return 0
@@ -284,13 +347,19 @@ func runTestWarmHelperProcess() int {
 					if canceled {
 						break
 					}
-					if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, frags[i]); err != nil {
+					if err := writeDataFrame(helperwire.MsgOutputChunk, frags[i]); err != nil {
 						return 9
 					}
 					sent++
 				}
 
-				if err := helperwire.WriteJSON(bw, helperwire.MsgJobDone, helperwire.JobDonePayload{
+				if job.InputMode == inputModeDemuxStream {
+					<-dataEOFCh
+				}
+				if err := writeDataFrame(helperwire.MsgOutputChunk, nil); err != nil {
+					return 9
+				}
+				if err := writeCtrlJSON(helperwire.MsgJobDone, helperwire.JobDonePayload{
 					JobID:    job.JobID,
 					Canceled: canceled,
 					Frames:   sent,
@@ -302,25 +371,21 @@ func runTestWarmHelperProcess() int {
 				// Consume demux_stream input until EOF (or cancel).
 				canceled := false
 				if job.InputMode == inputModeDemuxStream {
-					for {
-						m, ok := <-inCh
-						if !ok || m.err != nil {
+					select {
+					case <-dataEOFCh:
+					case m, ok := <-ctrlCh:
+						if !ok || m.err != nil || m.frame.Type == helperwire.MsgShutdown {
 							return 0
-						}
-						if m.frame.Type == helperwire.MsgInputEOF {
-							break
 						}
 						if m.frame.Type == helperwire.MsgJobCancel {
 							canceled = true
-							break
-						}
-						if m.frame.Type == helperwire.MsgShutdown {
-							return 0
+							<-dataEOFCh
 						}
 					}
 				}
 				if canceled {
-					if err := helperwire.WriteJSON(bw, helperwire.MsgJobDone, helperwire.JobDonePayload{
+					_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
+					if err := writeCtrlJSON(helperwire.MsgJobDone, helperwire.JobDonePayload{
 						JobID:    job.JobID,
 						Canceled: true,
 					}); err != nil {
@@ -331,22 +396,26 @@ func runTestWarmHelperProcess() int {
 
 				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 3, 4000)
 				if err != nil {
-					_ = helperwire.WriteJSON(bw, helperwire.MsgJobError, helperwire.JobErrorPayload{
+					_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
+					_ = writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{
 						JobID:   job.JobID,
 						Code:    "synth_error",
 						Message: err.Error(),
 					})
 					continue
 				}
-				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, initSeg); err != nil {
+				if err := writeDataFrame(helperwire.MsgOutputChunk, initSeg); err != nil {
 					return 12
 				}
 				for _, frag := range frags {
-					if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, frag); err != nil {
+					if err := writeDataFrame(helperwire.MsgOutputChunk, frag); err != nil {
 						return 13
 					}
 				}
-				if err := helperwire.WriteJSON(bw, helperwire.MsgJobDone, helperwire.JobDonePayload{
+				if err := writeDataFrame(helperwire.MsgOutputChunk, nil); err != nil {
+					return 13
+				}
+				if err := writeCtrlJSON(helperwire.MsgJobDone, helperwire.JobDonePayload{
 					JobID:  job.JobID,
 					Frames: int64(len(frags)),
 				}); err != nil {
@@ -452,7 +521,7 @@ func newTestWarmPool(t *testing.T, poolSize, maxJobs int, fallback StreamExecuto
 
 	pool := NewWarmPoolExecutor(WarmPoolConfig{
 		HelperBin:        os.Args[0],
-		HelperArgs:       []string{"-test.run=^TestWarmHelperSubprocess$"},
+		HelperArgs:       []string{"-test.run=^TestWarmHelperSubprocess$", "--"},
 		PoolSize:         poolSize,
 		MaxJobsPerHelper: maxJobs,
 		StartupTimeout:   5 * time.Second,
@@ -719,7 +788,7 @@ func TestWarmPoolCancelDeadlockFullStdinKillsAndRespawns(t *testing.T) {
 	const cancelTimeout = 150 * time.Millisecond
 	pool := NewWarmPoolExecutor(WarmPoolConfig{
 		HelperBin:        os.Args[0],
-		HelperArgs:       []string{"-test.run=^TestWarmHelperSubprocess$"},
+		HelperArgs:       []string{"-test.run=^TestWarmHelperSubprocess$", "--"},
 		PoolSize:         1,
 		MaxJobsPerHelper: 256,
 		StartupTimeout:   5 * time.Second,
@@ -782,10 +851,10 @@ func TestWarmPoolCancelDeadlockFullStdinKillsAndRespawns(t *testing.T) {
 		t.Fatal("timed out waiting for segment 0 from stall-stdin helper")
 	}
 
-	// Wait until inputPump has pumped > 4 MiB (>64 chunks) and stalled on the full OS stdin pipe.
-	waitForCondition(t, 5*time.Second, "inputPump stalled on full stdin pipe", func() bool {
+	// Wait until inputPump has started writing and stalled on the full OS data socket buffer.
+	waitForCondition(t, 5*time.Second, "inputPump stalled on full data socket", func() bool {
 		c1 := reader.readCount.Load()
-		if c1 < 64 {
+		if c1 < 1 {
 			return false
 		}
 		time.Sleep(30 * time.Millisecond)
@@ -1460,7 +1529,7 @@ func TestWarmPoolRecoversFullSlotsAfterFiveTransientStartupFailures(t *testing.T
 
 	pool := NewWarmPoolExecutor(WarmPoolConfig{
 		HelperBin:          os.Args[0],
-		HelperArgs:         []string{"-test.run=^TestWarmHelperSubprocess$"},
+		HelperArgs:         []string{"-test.run=^TestWarmHelperSubprocess$", "--"},
 		PoolSize:           2,
 		MaxJobsPerHelper:   256,
 		StartupTimeout:     5 * time.Second,

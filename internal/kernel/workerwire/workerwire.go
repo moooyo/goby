@@ -83,6 +83,7 @@ type SegmentWindow struct {
 // streaming a Demux-at-Edge chunk (or fallback Range URL) to a remote worker.
 type WindowJobHeader struct {
 	JobID            string                      `json:"job_id"`
+	StreamKey        string                      `json:"stream_key,omitempty"`
 	Mode             string                      `json:"mode"`       // "window_cmaf" | "audio_cmaf"
 	InputMode        string                      `json:"input_mode"` // "demux_stream" | "range_url"
 	DemuxInputFormat string                      `json:"demux_input_format,omitempty"`

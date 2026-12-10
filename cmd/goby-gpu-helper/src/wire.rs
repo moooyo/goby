@@ -1,5 +1,7 @@
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -83,6 +85,8 @@ pub struct HelloPayload {
     pub hw_device: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub cache_dir: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub vaapi_vulkan_reverse_hwmap: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -98,6 +102,8 @@ pub struct ReadyPayload {
 pub struct JobStartPayload {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub job_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stream_key: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mode: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -148,6 +154,8 @@ pub struct JobStartPayload {
     pub source_interlaced: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub preserve_hdr: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub vaapi_vulkan_reverse_hwmap: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub decode_backend: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -272,13 +280,18 @@ pub fn read_frame<R: Read>(r: &mut R) -> Result<Option<Frame>, WireError> {
 }
 
 /// Thread-safe binary IPC frame writer serialized by an internal mutex.
-pub struct FrameWriter<W: Write = io::Stdout> {
+pub struct FrameWriter<W: Write = UnixStream> {
     inner: Mutex<W>,
 }
 
-impl FrameWriter<io::Stdout> {
-    pub fn stdout() -> Self {
-        Self::new(io::stdout())
+/// Concrete `FrameWriter` targeting a Unix domain socket stream.
+pub type SocketFrameWriter = FrameWriter<UnixStream>;
+
+impl FrameWriter<UnixStream> {
+    pub fn shutdown_both(&self) {
+        if let Ok(guard) = self.inner.lock() {
+            let _ = guard.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -382,17 +395,34 @@ mod tests {
     #[test]
     fn parse_job_start_distinguishes_missing_and_present_stream_indices() {
         let j1 = parse_job_start_payload(
-            br#"{"job_id":"j1","mode":"window_cmaf","video_stream_index":0,"audio_stream_index":-1,"chunk_duration_ms":500,"preserve_hdr":true}"#,
+            br#"{"job_id":"j1","stream_key":"a1:r2:h264:v","mode":"window_cmaf","video_stream_index":0,"audio_stream_index":-1,"chunk_duration_ms":500,"preserve_hdr":true,"vaapi_vulkan_reverse_hwmap":true}"#,
         )
         .unwrap();
         assert_eq!(j1.job_id, "j1");
+        assert_eq!(j1.stream_key, "a1:r2:h264:v");
         assert_eq!(j1.video_stream_index, Some(0));
         assert_eq!(j1.audio_stream_index, Some(-1));
         assert_eq!(j1.chunk_duration_ms, 500);
         assert!(j1.preserve_hdr);
+        assert!(j1.vaapi_vulkan_reverse_hwmap);
 
         let j2 = parse_job_start_payload(br#"{"job_id":"j2","mode":"audio_cmaf"}"#).unwrap();
+        assert_eq!(j2.stream_key, "");
+        assert!(!j2.vaapi_vulkan_reverse_hwmap);
         assert_eq!(j2.video_stream_index, None);
         assert_eq!(j2.audio_stream_index, None);
+    }
+
+    #[test]
+    fn unix_socket_frame_writer_round_trip() {
+        let (tx, mut rx) = UnixStream::pair().unwrap();
+        let writer = FrameWriter::new(tx);
+        writer.write_frame(MSG_PONG, b"ok").unwrap();
+        writer.shutdown_both();
+
+        let frame = read_frame(&mut rx).unwrap().unwrap();
+        assert_eq!(frame.msg_type, MSG_PONG);
+        assert_eq!(frame.payload, b"ok");
+        assert!(read_frame(&mut rx).unwrap().is_none());
     }
 }

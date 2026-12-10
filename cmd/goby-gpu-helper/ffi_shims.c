@@ -3,11 +3,9 @@
 #include "ffi_shims.h"
 
 #include <errno.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 
 #include <libavfilter/avfilter.h>
 #include <libavformat/avformat.h>
@@ -17,24 +15,6 @@
 
 void goby_ignore_sigpipe(void) {
     signal(SIGPIPE, SIG_IGN);
-}
-
-int goby_poll_stdin(int want_in) {
-    struct pollfd pfd;
-    pfd.fd = STDIN_FILENO;
-    pfd.events = want_in ? POLLIN : 0;
-    pfd.revents = 0;
-
-    int rc = poll(&pfd, 1, 0);
-    if (rc > 0) {
-        if (pfd.revents & POLLIN) {
-            return 1;
-        }
-        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
-            return -1;
-        }
-    }
-    return 0;
 }
 
 int goby_averror_eagain(void)  { return AVERROR(EAGAIN); }

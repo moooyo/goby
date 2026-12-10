@@ -109,13 +109,26 @@ func ProbeHardwareWithRunner(ctx context.Context, run ProbeRunner, backend, devi
 	}
 
 	var filters FilterCap
-	if normBackend == BackendVAAPI {
+	switch normBackend {
+	case BackendVAAPI:
 		filters.ScaleVAAPI = true
 		// Explicitly test deinterlace_vaapi; AMD radeonsi VPP deinterlacing can
 		// fail on gfx1150 so DeinterlaceVAAPI must only be true when verified.
 		deintArgs := ProbeCommand(BackendVAAPI, dev, "deinterlace_vaapi")
 		if _, err := run(ctx, deintArgs, nil); err == nil {
 			filters.DeinterlaceVAAPI = true
+		}
+	case BackendNVENC, BackendCUDA:
+		if _, err := run(ctx, ProbeCommand(normBackend, dev, "scale_cuda"), nil); err == nil {
+			filters.ScaleCUDA = true
+		} else if ctx.Err() == nil {
+			if _, err := run(ctx, ProbeCommand(normBackend, dev, "scale_npp"), nil); err == nil {
+				filters.ScaleCUDA = true
+			}
+		}
+	case BackendQSV:
+		if _, err := run(ctx, ProbeCommand(BackendQSV, dev, "scale_qsv"), nil); err == nil {
+			filters.ScaleQSV = true
 		}
 	}
 
@@ -126,6 +139,12 @@ func ProbeHardwareWithRunner(ctx context.Context, run ProbeRunner, backend, devi
 	vkFilters := probeVulkanFilters(ctx, run, vkDev)
 	filters.VulkanLibplacebo = vkFilters.VulkanLibplacebo
 	filters.VulkanYadif = vkFilters.VulkanYadif
+
+	if normBackend == BackendVAAPI && filters.VulkanLibplacebo && ctx.Err() == nil {
+		if out, err := run(ctx, VAAPIVulkanReverseHWMapProbeCommand(dev), nil); err == nil && isNonBlankProbeOutput(out) {
+			filters.VAAPIVulkanReverseHWMap = true
+		}
+	}
 
 	outBackend := normBackend
 	if outBackend == BackendCUDA {
@@ -198,6 +217,8 @@ func probeDecodeCodecs(ctx context.Context, run ProbeRunner, backend, dev string
 		{codec: "h264", depths: []int{8}},
 		{codec: "hevc", depths: []int{8, 10}},
 		{codec: "av1", depths: []int{8, 10}},
+		{codec: "vp9", depths: []int{8, 10}},
+		{codec: "mpeg2video", depths: []int{8}},
 	}
 
 	var caps []CodecCap
@@ -210,8 +231,8 @@ func probeDecodeCodecs(ctx context.Context, run ProbeRunner, backend, dev string
 			if ctx.Err() != nil {
 				return caps
 			}
-			sample, err := generateDecodeProbeSample(ctx, run, spec.codec, depth)
-			if err != nil {
+			_, sample, ok := StaticDecodeProbeSample(spec.codec, depth)
+			if !ok || len(sample) == 0 {
 				continue
 			}
 			decArgs := DecodeProbeCommand(backend, dev, spec.codec, depth)
@@ -230,23 +251,23 @@ func probeDecodeCodecs(ctx context.Context, run ProbeRunner, backend, dev string
 	return caps
 }
 
-func generateDecodeProbeSample(ctx context.Context, run ProbeRunner, codec string, bitDepth int) ([]byte, error) {
-	cmds := decodeProbeSampleCommands(codec, bitDepth)
-	var lastErr error
-	for _, args := range cmds {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		out, err := run(ctx, args, nil)
-		if err == nil {
-			return out, nil
-		}
-		lastErr = err
+func isNonBlankProbeOutput(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
 	}
-	if lastErr == nil {
-		lastErr = errors.New("ffmpeg: no decode probe sample generator configured")
+	// Check the NV12 luma plane (128x72 = 9216 bytes) so TV-black frames
+	// (Y=16, UV=128) or all-zero uninitialized surfaces are rejected as blank.
+	const probeLumaBytes = 128 * 72
+	yLen := len(raw)
+	if yLen > probeLumaBytes {
+		yLen = probeLumaBytes
 	}
-	return nil, lastErr
+	for _, b := range raw[:yLen] {
+		if b > 32 {
+			return true
+		}
+	}
+	return false
 }
 
 func buildCodecCap(codec string, ok8, ok10 bool) (CodecCap, bool) {
@@ -269,6 +290,15 @@ func buildCodecCap(codec string, ok8, ok10 bool) (CodecCap, bool) {
 			profiles = append(profiles, "main10")
 		}
 	case "av1":
+		profiles = []string{"main"}
+	case "vp9":
+		if ok8 {
+			profiles = append(profiles, "profile0")
+		}
+		if ok10 {
+			profiles = append(profiles, "profile2")
+		}
+	case "mpeg2video":
 		profiles = []string{"main"}
 	}
 	return CodecCap{

@@ -8,7 +8,7 @@ use crate::av::{
     AvFormatOutput, AvFrame, AvPacket, AvSamplesBuf, SwrCtx,
 };
 use crate::queue::{CancelState, InputQueue};
-use crate::wire::{FrameWriter, JobResult, JobStartPayload};
+use crate::wire::{JobResult, JobStartPayload, SocketFrameWriter};
 
 const MAX_PENDING_AUDIO_PKTS: usize = 4096;
 
@@ -912,10 +912,11 @@ impl AudioPipe {
 pub fn run_audio_cmaf(
     job: &JobStartPayload,
     queue: &Arc<InputQueue>,
-    writer: &Arc<FrameWriter>,
+    job_seq: u64,
+    writer: &Arc<SocketFrameWriter>,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
-    let mut ifmt = match AvFormatInput::open(job, queue, cancel) {
+    let mut ifmt = match AvFormatInput::open(job, queue, job_seq, cancel) {
         Ok(i) => i,
         Err(res) => return res,
     };
@@ -953,13 +954,13 @@ pub fn run_audio_cmaf(
     };
 
     let nopts = av_nopts();
-    let is_range = job.input_mode == "range_url";
+    let is_seekable = job.input_mode == "range_url" || job.input_mode == "local_file";
     let start_time = unsafe { (*ifmt.as_mut_ptr()).start_time };
     let mut base_us = if start_time != nopts { start_time } else { 0 };
     let mut trim_enabled = false;
     let mut target_start_us = base_us;
 
-    if is_range && job.start_ms > 0 {
+    if is_seekable && job.start_ms > 0 {
         let mut seek_ms = job.start_ms;
         if job.pre_roll_ms > 0 {
             seek_ms = if job.pre_roll_ms < job.start_ms {
@@ -980,7 +981,7 @@ pub fn run_audio_cmaf(
         }
         trim_enabled = true;
         target_start_us = base_us + job.start_ms * 1000;
-    } else if !is_range && job.pre_roll_ms > 0 {
+    } else if !is_seekable && job.pre_roll_ms > 0 {
         trim_enabled = true;
         target_start_us = base_us + job.pre_roll_ms * 1000;
     }
@@ -1055,7 +1056,7 @@ pub fn run_audio_cmaf(
                 base_us = unsafe {
                     ffi::av_rescale_q(pkt_ts, (*ap.in_stream).time_base, rational(1, 1_000_000))
                 };
-                target_start_us = if !is_range && job.pre_roll_ms > 0 {
+                target_start_us = if !is_seekable && job.pre_roll_ms > 0 {
                     base_us + job.pre_roll_ms * 1000
                 } else {
                     base_us
@@ -1125,6 +1126,6 @@ pub fn run_audio_cmaf(
     } else if !ofmt.write_failed() {
         JobResult::success(ap.encoded_frames)
     } else {
-        JobResult::error("output_write_failed", false, "stdout pipe write failed")
+        JobResult::error("output_write_failed", false, "data socket write failed")
     }
 }

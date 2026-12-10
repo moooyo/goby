@@ -12,7 +12,6 @@
 #include <libavutil/samplefmt.h>
 
 void goby_ignore_sigpipe(void);
-int goby_poll_stdin(int want_in);
 
 int goby_averror_eagain(void);
 int goby_averror_enomem(void);

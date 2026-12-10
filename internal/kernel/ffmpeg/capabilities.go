@@ -49,11 +49,16 @@ type CodecCap struct {
 // FilterCap describes verified GPU filter capabilities obtained via startup
 // micro-probes. In particular, AMD radeonsi VA-API VPP deinterlacing is known
 // to fail on gfx1150, so DeinterlaceVAAPI must remain false unless verified.
+// Similarly, VAAPIVulkanReverseHWMap must only be true when a real micro-probe
+// confirms non-blank output through Vulkan libplacebo -> reverse VA-API hwmap.
 type FilterCap struct {
-	ScaleVAAPI       bool `json:"scale_vaapi"`
-	DeinterlaceVAAPI bool `json:"deinterlace_vaapi"`
-	VulkanLibplacebo bool `json:"vulkan_libplacebo"`
-	VulkanYadif      bool `json:"vulkan_yadif"`
+	ScaleVAAPI              bool `json:"scale_vaapi"`
+	DeinterlaceVAAPI        bool `json:"deinterlace_vaapi"`
+	VulkanLibplacebo        bool `json:"vulkan_libplacebo"`
+	VulkanYadif             bool `json:"vulkan_yadif"`
+	VAAPIVulkanReverseHWMap bool `json:"vaapi_vulkan_reverse_hwmap"`
+	ScaleCUDA               bool `json:"scale_cuda"`
+	ScaleQSV                bool `json:"scale_qsv"`
 }
 
 // HardwareMatrix captures the verified hardware decode, encode, and filter
@@ -259,6 +264,12 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 			!req.BurnSubtitle && m.Filters.ScaleVAAPI && (dstDepth == 8 || dstDepth == 10) {
 			sel.Filter = BackendVAAPI
 			sel.ZeroCopyVAAPI = true
+		} else if sel.Decode == BackendCUDA && sel.Encode == BackendNVENC &&
+			!req.BurnSubtitle && m.Filters.ScaleCUDA && (dstDepth == 8 || dstDepth == 10) {
+			sel.Filter = BackendNVENC
+		} else if sel.Decode == BackendQSV && sel.Encode == BackendQSV &&
+			!req.BurnSubtitle && m.Filters.ScaleQSV && (dstDepth == 8 || dstDepth == 10) {
+			sel.Filter = BackendQSV
 		} else {
 			sel.Filter = BackendSoftware
 		}
@@ -312,34 +323,52 @@ func ProbeCommand(backend, devicePath, encoder string) []string {
 		if dev == "" {
 			dev = defaultDRIDevice
 		}
-		if enc == "" {
-			enc = "h264_qsv"
-		}
 		args = append(args,
 			"-init_hw_device", "vaapi=probeva:"+dev,
 			"-init_hw_device", "qsv=probe@probeva",
 			"-filter_hw_device", "probe",
 			"-f", "lavfi",
 			"-i", "color=c=black:s=256x144:d=0.2:r=25",
-			"-vf", "format=nv12,hwupload=extra_hw_frames=16",
-			"-c:v", enc,
 		)
+		if enc == "scale_qsv" {
+			args = append(args,
+				"-vf", "format=nv12,hwupload=extra_hw_frames=16,scale_qsv=w=128:h=72:format=nv12,hwdownload,format=nv12",
+				"-c:v", "rawvideo",
+			)
+		} else {
+			if enc == "" {
+				enc = "h264_qsv"
+			}
+			args = append(args,
+				"-vf", "format=nv12,hwupload=extra_hw_frames=16",
+				"-c:v", enc,
+			)
+		}
 
 	case BackendNVENC, BackendCUDA:
 		if dev == "" {
 			dev = defaultCUDADevice
-		}
-		if enc == "" {
-			enc = "h264_nvenc"
 		}
 		args = append(args,
 			"-init_hw_device", "cuda=probe:"+dev,
 			"-filter_hw_device", "probe",
 			"-f", "lavfi",
 			"-i", "color=c=black:s=256x144:d=0.2:r=25",
-			"-vf", "format=nv12",
-			"-c:v", enc,
 		)
+		if enc == "scale_cuda" || enc == "scale_npp" {
+			args = append(args,
+				"-vf", "format=nv12,hwupload_cuda,"+enc+"=w=128:h=72:format=nv12,hwdownload,format=nv12",
+				"-c:v", "rawvideo",
+			)
+		} else {
+			if enc == "" {
+				enc = "h264_nvenc"
+			}
+			args = append(args,
+				"-vf", "format=nv12",
+				"-c:v", enc,
+			)
+		}
 
 	case BackendVulkan:
 		if dev != "" {
@@ -389,6 +418,36 @@ func ProbeCommand(backend, devicePath, encoder string) []string {
 	}
 
 	return append(args, "-frames:v", "5", "-f", "null", "-")
+}
+
+// VAAPIVulkanReverseHWMapProbeCommand constructs a real startup micro-probe
+// FFmpeg argv slice that uploads a non-black synthetic frame to VA-API, maps
+// zero-copy into Vulkan libplacebo, reverse-maps back to VA-API via
+// hwmap=derive_device=vaapi:reverse=1, and writes 1 raw NV12 frame to pipe:1 so
+// the prober can verify both driver acceptance and non-blank pixel output.
+func VAAPIVulkanReverseHWMapProbeCommand(devicePath string) []string {
+	dev := strings.TrimSpace(devicePath)
+	if dev == "" {
+		dev = defaultDRIDevice
+	}
+	return []string{
+		"-hide_banner",
+		"-nostdin",
+		"-nostats",
+		"-loglevel", "error",
+		"-init_hw_device", "drm=probedrm:" + dev,
+		"-init_hw_device", "vaapi=probeva@probedrm",
+		"-init_hw_device", "vulkan=probevk@probedrm",
+		"-filter_hw_device", "probeva",
+		"-f", "lavfi",
+		"-i", "color=c=white:s=256x144:d=0.2:r=25",
+		"-vf", "format=nv12,hwupload,hwmap=derive_device=vulkan,libplacebo=w=128:h=72:format=nv12:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,hwmap=derive_device=vaapi:reverse=1,hwdownload,format=nv12",
+		"-c:v", "rawvideo",
+		"-pix_fmt", "nv12",
+		"-frames:v", "1",
+		"-f", "rawvideo",
+		"pipe:1",
+	}
 }
 
 // EncodeProbeCommand constructs a minimal real hardware encode micro-probe
@@ -484,17 +543,6 @@ func EncodeProbeCommand(backend, devicePath, encoder string, bitDepth int) []str
 // files, zero shell pipes).
 func DecodeProbeSampleCommand(codec string, bitDepth int) []string {
 	return decodeProbeSampleCommandWithEncoder(codec, bitDepth, "")
-}
-
-func decodeProbeSampleCommands(codec string, bitDepth int) [][]string {
-	c := normalizeCodec(codec)
-	if c == "av1" {
-		return [][]string{
-			decodeProbeSampleCommandWithEncoder(c, bitDepth, "libaom-av1"),
-			decodeProbeSampleCommandWithEncoder(c, bitDepth, "libsvtav1"),
-		}
-	}
-	return [][]string{decodeProbeSampleCommandWithEncoder(c, bitDepth, "")}
 }
 
 func decodeProbeSampleCommandWithEncoder(codec string, bitDepth int, encoderOverride string) []string {
@@ -649,7 +697,7 @@ func DecodeProbeCommand(backend, devicePath, codec string, bitDepth int) []strin
 
 	args = append(args,
 		"-protocol_whitelist", "file,pipe",
-		"-f", "matroska",
+		"-f", decodeProbeInputFormat(c),
 		"-c:v", c,
 		"-i", "pipe:0",
 	)

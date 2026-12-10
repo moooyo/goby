@@ -29,6 +29,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -135,7 +136,8 @@ type Node struct {
 	computeRing   *cluster.Ring
 	computeRouter *computeRouter
 	localHW       ffmpeg.HardwareMatrix
-	identity     *identity.Service
+	warmPool      *gpupool.Pool
+	identity      *identity.Service
 	catalog    *catalog.Service
 	playstate  *playstate.Service
 	metadata   *metadata.Service
@@ -533,11 +535,37 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		)
 	}
 
+	var warmPool *gpupool.Pool
 	tcRunner := deps.TranscodeRunner
 	if tcRunner == nil {
-		localRunner := &compute.LocalFFmpegRunner{
+		localFFmpeg := &compute.LocalFFmpegRunner{
 			FFmpegBin: cfg.FFmpegBin,
 			Hardware:  localHW,
+		}
+		var localExec interface {
+			compute.BackendRunner
+			compute.ProgressiveBackendRunner
+		} = localFFmpeg
+		if helperBin := resolveLocalHelperBin(cfg, localHW); helperBin != "" {
+			resolvedCacheDir, cacheEnv, cacheErr := gpupool.PrepareGPUCacheEnv(cfg.GPUCacheDir)
+			if cacheErr != nil {
+				logger.Warn("failed to prepare local GPU shader cache directory",
+					"node_id", cfg.NodeID,
+					"cache_dir", cfg.GPUCacheDir,
+					"err", cacheErr,
+				)
+			}
+			localFFmpeg.ExtraEnv = cacheEnv
+			warmPool = gpupool.New(gpupool.Config{
+				HelperBin:        helperBin,
+				HelperArgs:       cfg.HelperArgs,
+				PoolSize:         cfg.WarmPoolSize,
+				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+				CacheDir:         resolvedCacheDir,
+				Hardware:         localHW,
+				Logger:           logger,
+			})
+			localExec = newLocalWarmPoolRunner(warmPool, localFFmpeg, localHW)
 		}
 		if workerAuth != nil {
 			tcRunner = &compute.HybridRunner{
@@ -547,10 +575,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 					CallerID: cfg.NodeID,
 					Now:      nowFn,
 				},
-				Local: localRunner,
+				Local: localExec,
 			}
 		} else {
-			tcRunner = localRunner
+			tcRunner = localExec
 		}
 	}
 	schedCfg := deps.SchedulerConfig
@@ -847,6 +875,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		computeRing:    computeRing,
 		computeRouter:  cRouter,
 		localHW:        localHW,
+		warmPool:       warmPool,
 		identity:       identitySvc,
 		catalog:        catalogSvc,
 		playstate:      playstateSvc,
@@ -1050,6 +1079,16 @@ func (n *Node) ComputeRing() *cluster.Ring { return n.computeRing }
 // hardware transcoding (or a software matrix when GPU acceleration is disabled).
 func (n *Node) LocalHardware() ffmpeg.HardwareMatrix { return n.localHW }
 
+// WarmPoolStats returns live operational stats for the local resident Rust GPU
+// helper pool when configured, or nil when running CLI FFmpeg only.
+func (n *Node) WarmPoolStats() *gpupool.Stats {
+	if n.warmPool == nil {
+		return nil
+	}
+	st := n.warmPool.Stats()
+	return &st
+}
+
 // RotateTicketKeys atomically swaps the node's media capability ticket signing
 // and verification key ring for zero-downtime key-epoch rotation.
 func (n *Node) RotateTicketKeys(ring ticket.KeyRing) error {
@@ -1133,6 +1172,32 @@ func (n *Node) Start(ctx context.Context) error {
 		if err := n.plexAdapter.Start(ctx); err != nil {
 			return fmt.Errorf("goby-next: start plex adapter: %w", err)
 		}
+	}
+
+	if n.warmPool != nil {
+		if n.localHW.Backend != "" && n.localHW.Backend != ffmpeg.BackendSoftware {
+			warmCtx, warmCancel := context.WithTimeout(ctx, 15*time.Second)
+			warmRes := gpupool.WarmupGPUCaches(warmCtx, n.cfg.FFmpegBin, n.localHW, n.warmPool.CacheDir())
+			warmCancel()
+			n.warmPool.SetWarmupResult(warmRes)
+		}
+		startCtx, startCancel := context.WithTimeout(ctx, 15*time.Second)
+		if startErr := n.warmPool.Start(startCtx); startErr != nil {
+			n.logger.Warn("local warm GPU helper pool startup had errors; LocalFFmpegRunner fallback remains active",
+				"node_id", n.cfg.NodeID,
+				"err", startErr,
+			)
+		} else {
+			st := n.warmPool.Stats()
+			n.logger.Info("local warm GPU helper pool initialized",
+				"node_id", n.cfg.NodeID,
+				"pool_size", st.PoolSize,
+				"warm_ready", st.WarmReady,
+				"shaders_warmed", st.ShadersWarmed,
+				"cache_dir", st.CacheDir,
+			)
+		}
+		startCancel()
 	}
 
 	n.playstate.Start(ctx)
@@ -1278,6 +1343,11 @@ func (n *Node) Close(ctx context.Context) error {
 	}
 	if n.scheduler != nil {
 		if err := n.scheduler.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.warmPool != nil {
+		if err := n.warmPool.Close(ctx); err != nil {
 			errs = append(errs, err)
 		}
 	}

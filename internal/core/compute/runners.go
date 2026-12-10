@@ -20,6 +20,7 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
 
@@ -60,6 +61,7 @@ type LocalFFmpegRunner struct {
 	FFmpegBin    string
 	Hardware     ffmpeg.HardwareMatrix
 	SplitterOpts cmaf.StreamSplitOptions
+	ExtraEnv     []string
 }
 
 var (
@@ -239,6 +241,9 @@ func (r *LocalFFmpegRunner) RunStreamProgressive(ctx context.Context, rawReq Seg
 	defer cmdCancel()
 
 	cmd := exec.CommandContext(cmdCtx, bin, args...)
+	if len(r.ExtraEnv) > 0 {
+		cmd.Env = gpupool.MergeEnv(os.Environ(), r.ExtraEnv)
+	}
 	if demuxRC != nil {
 		cmd.Stdin = demuxRC
 	}
@@ -525,6 +530,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 ) (emittedAny bool, retryable bool, err error) {
 	jobHdr := workerwire.WindowJobHeader{
 		JobID:          fmt.Sprintf("s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
+		StreamKey:      StreamKeyForRequest(req),
 		Mode:           req.Mode,
 		StartSegment:   startSeg,
 		WindowSegments: windowSegs,
@@ -751,13 +757,24 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	}
 }
 
+// StreamKeyForRequest returns the canonical per-stream identity key used to
+// scope warm AVFilterGraph reuse strictly to consecutive seeks/continuations of
+// the same asset, revision, profile, and track.
+func StreamKeyForRequest(req SegmentRequest) string {
+	if req.AssetID <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("a%d:r%d:%s:%s", req.AssetID, req.MediaRevision, req.ProfileHash, req.Track)
+}
+
 // HybridRunner dispatches transcode streams to healthy remote goby-worker nodes
-// via Remote when available, and seamlessly falls back to Local FFmpeg execution
-// when no healthy remote worker is available, all remote workers are busy, or
-// remote workers are unreachable before any segment is emitted.
+// via Remote when available, and seamlessly falls back to Local execution
+// (warm Rust GPU pool or local FFmpeg) when no healthy remote worker is
+// available, all remote workers are busy, or remote workers are unreachable
+// before any segment is emitted.
 type HybridRunner struct {
 	Remote *RemoteWorkerRunner
-	Local  *LocalFFmpegRunner
+	Local  ProgressiveBackendRunner
 }
 
 // RunStream attempts remote worker execution first (preferring GPU/stateless

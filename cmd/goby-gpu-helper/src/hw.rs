@@ -17,6 +17,7 @@ pub struct CachedVideoGraph {
     pub _graph: AvFilterGraph,
     pub src_ctx: *mut ffi::AVFilterContext,
     pub sink_ctx: *mut ffi::AVFilterContext,
+    pub stream_key: String,
     pub hw_frames_data: usize,
     pub filter_descr: String,
     pub width: i32,
@@ -35,12 +36,14 @@ pub struct CachedVideoGraph {
     pub fr_den: i32,
     pub use_vulkan_hdr: bool,
     pub preserve_hdr: bool,
+    pub vaapi_vulkan_reverse_hwmap: bool,
     pub threads: i32,
     pub last_pushed_pts: i64,
 }
 
 #[derive(Debug, Clone)]
 pub struct VideoGraphKey {
+    pub stream_key: String,
     pub hw_frames_data: usize,
     pub filter_descr: String,
     pub width: i32,
@@ -59,12 +62,19 @@ pub struct VideoGraphKey {
     pub fr_den: i32,
     pub use_vulkan_hdr: bool,
     pub preserve_hdr: bool,
+    pub vaapi_vulkan_reverse_hwmap: bool,
     pub threads: i32,
 }
 
 impl CachedVideoGraph {
+    /// Matches a cached `AVFilterGraph` strictly for the same non-empty
+    /// `stream_key` and identical frame/filter parameters. Different movies,
+    /// tracks, or empty `stream_key` values always force a clean rebuild.
     pub fn matches(&self, key: &VideoGraphKey) -> bool {
-        self.hw_frames_data == key.hw_frames_data
+        !self.stream_key.is_empty()
+            && !key.stream_key.is_empty()
+            && self.stream_key == key.stream_key
+            && self.hw_frames_data == key.hw_frames_data
             && self.width == key.width
             && self.height == key.height
             && self.format == key.format
@@ -81,6 +91,7 @@ impl CachedVideoGraph {
             && self.fr_den == key.fr_den
             && self.use_vulkan_hdr == key.use_vulkan_hdr
             && self.preserve_hdr == key.preserve_hdr
+            && self.vaapi_vulkan_reverse_hwmap == key.vaapi_vulkan_reverse_hwmap
             && self.threads == key.threads
             && self.filter_descr == key.filter_descr
     }
@@ -98,6 +109,7 @@ pub struct PersistentHwState {
     pub hw_context_warm: bool,
     pub hw_backend: String,
     pub hw_device: String,
+    pub vaapi_vulkan_reverse_hwmap: bool,
     pub cached_dec_hw_frames: RefCell<Option<CachedDecHwFrames>>,
     pub cached_vgraph: RefCell<Option<CachedVideoGraph>>,
 }
@@ -111,6 +123,7 @@ impl PersistentHwState {
             hw_context_warm: false,
             hw_backend: "software".to_string(),
             hw_device: String::new(),
+            vaapi_vulkan_reverse_hwmap: false,
             cached_dec_hw_frames: RefCell::new(None),
             cached_vgraph: RefCell::new(None),
         }
@@ -150,6 +163,7 @@ impl PersistentHwState {
             "software".to_string()
         };
         self.hw_device = hello.hw_device.clone();
+        self.vaapi_vulkan_reverse_hwmap = hello.vaapi_vulkan_reverse_hwmap;
 
         let req_type = parse_hw_backend_type(&self.hw_backend);
         if req_type == ffi::AV_HWDEVICE_TYPE_NONE {
@@ -361,6 +375,7 @@ impl PersistentHwState {
             _graph: graph,
             src_ctx,
             sink_ctx,
+            stream_key: key.stream_key,
             hw_frames_data: key.hw_frames_data,
             filter_descr: key.filter_descr,
             width: key.width,
@@ -379,6 +394,7 @@ impl PersistentHwState {
             fr_den: key.fr_den,
             use_vulkan_hdr: key.use_vulkan_hdr,
             preserve_hdr: key.preserve_hdr,
+            vaapi_vulkan_reverse_hwmap: key.vaapi_vulkan_reverse_hwmap,
             threads: key.threads,
             last_pushed_pts: av_nopts(),
         });

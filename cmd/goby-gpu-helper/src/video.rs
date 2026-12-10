@@ -13,7 +13,7 @@ use crate::hw::{
     VideoGraphKey,
 };
 use crate::queue::{CancelState, InputQueue};
-use crate::wire::{FrameWriter, JobResult, JobStartPayload};
+use crate::wire::{JobResult, JobStartPayload, SocketFrameWriter};
 
 pub fn is_hdr_source(hdr: &str) -> bool {
     !hdr.is_empty() && !hdr.eq_ignore_ascii_case("none") && !hdr.eq_ignore_ascii_case("sdr")
@@ -278,6 +278,8 @@ impl<'a> VideoEncPipe<'a> {
         let target_h = job.target_height;
         let need_scale = target_w > 0 && target_h > 0 && (target_w != frame_w || target_h != frame_h);
         let use_vulkan_hdr = can_run_vulkan_hdr(job, self.hw);
+        let use_reverse_hwmap =
+            job.vaapi_vulkan_reverse_hwmap || self.hw.vaapi_vulkan_reverse_hwmap;
 
         let filter_descr = build_filter_descr(
             job,
@@ -286,6 +288,7 @@ impl<'a> VideoEncPipe<'a> {
             src_sw_fmt,
             use_hw_encode,
             use_vulkan_hdr,
+            use_reverse_hwmap,
             need_scale,
             target_w,
             target_h,
@@ -307,6 +310,10 @@ impl<'a> VideoEncPipe<'a> {
                 .cached_dec_frames_data_addr()
                 .map(|addr| addr == hw_frames_data && hw_frames_data != 0)
                 .unwrap_or(false);
+        // Scope cached AVFilterGraph reuse strictly to consecutive jobs/seeks
+        // sharing the same non-empty stream_key. Persistent device contexts,
+        // shader cache, and decoder surface pool stay warm across ALL jobs.
+        let graph_cacheable = hw_frames_cacheable && !job.stream_key.is_empty();
 
         let (src_tb, src_sar, src_fr, color_space, color_range, color_primaries, color_trc) = unsafe {
             let f = &*first_frame;
@@ -358,6 +365,7 @@ impl<'a> VideoEncPipe<'a> {
         }
 
         let graph_key = VideoGraphKey {
+            stream_key: job.stream_key.clone(),
             hw_frames_data,
             filter_descr: filter_descr.clone(),
             width: frame_w,
@@ -376,10 +384,11 @@ impl<'a> VideoEncPipe<'a> {
             fr_den: src_fr.den,
             use_vulkan_hdr,
             preserve_hdr,
+            vaapi_vulkan_reverse_hwmap: use_reverse_hwmap,
             threads: graph_threads,
         };
 
-        let cached_hit = if hw_frames_cacheable {
+        let cached_hit = if graph_cacheable {
             self.hw.cached_vgraph.borrow().as_ref().and_then(|g| {
                 if g.matches(&graph_key) && !g.src_ctx.is_null() && !g.sink_ctx.is_null() {
                     Some((g.src_ctx, g.sink_ctx))
@@ -392,15 +401,14 @@ impl<'a> VideoEncPipe<'a> {
         };
 
         if let Some((src_ctx, sink_ctx)) = cached_hit {
-            // Reuse resident AVFilterGraph (zero parse/config/libplacebo pipeline creation).
+            // Reuse resident AVFilterGraph for same stream_key (zero parse/config/libplacebo rebuild).
             self.owned_graph = None;
             self.borrowed_graph = true;
             self.src_ctx = src_ctx;
             self.sink_ctx = sink_ctx;
         } else {
-            if hw_frames_cacheable {
-                self.hw.invalidate_vgraph();
-            }
+            // Drop any previous stream's cached filter graph cleanly before rebuilding.
+            self.hw.invalidate_vgraph();
 
             let mut graph = AvFilterGraph::alloc().ok_or_else(|| {
                 JobResult::error("oom", false, "failed to allocate AVFilterGraph")
@@ -559,11 +567,13 @@ impl<'a> VideoEncPipe<'a> {
             }
 
             // Attach persistent GPU device contexts per filter node (zero device re-open).
-            // For Vulkan HDR graphs, hwmap and libplacebo bind directly to persistent
-            // vulkan_ctx while hwupload binds to persistent VA-API/QSV hw_device_ctx.
+            // For Vulkan HDR graphs, forward hwmap and libplacebo bind directly to
+            // persistent vulkan_ctx, while post-libplacebo reverse hwmap and hwupload
+            // bind to persistent VA-API/QSV hw_device_ctx.
             unsafe {
                 let nb_filters = (*graph.as_mut_ptr()).nb_filters;
                 let filters = (*graph.as_mut_ptr()).filters;
+                let mut seen_libplacebo = false;
                 for i in 0..nb_filters {
                     let fc = *filters.add(i as usize);
                     let fname = if !(*fc).filter.is_null() && !(*(*fc).filter).name.is_null() {
@@ -571,9 +581,12 @@ impl<'a> VideoEncPipe<'a> {
                     } else {
                         ""
                     };
+                    if fname == "libplacebo" {
+                        seen_libplacebo = true;
+                    }
                     let dev = if use_vulkan_hdr
                         && self.hw.vulkan_ctx.is_some()
-                        && (fname == "hwmap" || fname == "libplacebo")
+                        && (fname == "libplacebo" || (fname == "hwmap" && !seen_libplacebo))
                     {
                         self.hw.vulkan_ctx.as_ref()
                     } else {
@@ -801,7 +814,7 @@ impl<'a> VideoEncPipe<'a> {
 
         self.enc_ctx = Some(enc_ctx);
 
-        if hw_frames_cacheable {
+        if graph_cacheable {
             if let Some(graph) = self.owned_graph.take() {
                 self.hw
                     .store_cached_vgraph(graph, self.src_ctx, self.sink_ctx, graph_key);
@@ -1111,6 +1124,7 @@ fn build_filter_descr(
     src_sw_fmt: ffi::AVPixelFormat,
     use_hw_encode: bool,
     use_vulkan_hdr: bool,
+    use_reverse_hwmap: bool,
     need_scale: bool,
     target_w: i32,
     target_h: i32,
@@ -1120,11 +1134,12 @@ fn build_filter_descr(
 ) -> String {
     if use_vulkan_hdr {
         // Persistent Vulkan libplacebo HDR->SDR BT.2390 tone-mapping + fused GPU scale.
-        // Uses plain 'hwmap' (not derive_device=vulkan) and 'hwupload' (not derive_device=vaapi)
-        // because each filter node receives a ref to the already-open persistent vulkan_ctx
-        // or hw_device_ctx, eliminating per-job vkCreateDevice / vaInitialize overhead.
-        // Keeps post-downscale hwdownload before VA-API upload to avoid the AMD RADV gfx1150
-        // reverse-hwmap target->texture.renderable bug.
+        // Forward 'hwmap' and 'libplacebo' bind to persistent vulkan_ctx while
+        // post-libplacebo reverse hwmap / hwupload bind to persistent hw_device_ctx.
+        // When vaapi_vulkan_reverse_hwmap is verified true by startup micro-probe,
+        // stay 100% zero-copy in GPU VRAM via hwmap=derive_device=vaapi:reverse=1;
+        // otherwise (e.g., AMD RADV gfx1150) fall back to safe post-downscale
+        // hwdownload -> hwupload.
         let lp_fmt = if use_hw_encode { dst_hw_fmt } else { dst_sw_fmt };
         let apply_dv = if is_dolby_vision_source(&job.source_hdr) {
             1
@@ -1152,12 +1167,24 @@ fn build_filter_descr(
         };
 
         if decoded_hw && frame_fmt == ffi::AV_PIX_FMT_VAAPI {
-            format!(
-                "hwmap,libplacebo={}format={}:colorspace=bt709:color_primaries=bt709:\
-                color_trc=bt709:range=tv:apply_dolbyvision={}:tonemapping=bt.2390:peak_detect=0,\
-                hwdownload,format={},{}{}",
-                scale_part, lp_fmt, apply_dv, lp_fmt, hdr_strip, upload_part
-            )
+            if use_reverse_hwmap
+                && use_hw_encode
+                && job.encode_backend.eq_ignore_ascii_case("vaapi")
+            {
+                format!(
+                    "hwmap,libplacebo={}format={}:colorspace=bt709:color_primaries=bt709:\
+                    color_trc=bt709:range=tv:apply_dolbyvision={}:tonemapping=bt.2390:peak_detect=0,\
+                    {},hwmap=derive_device=vaapi:reverse=1",
+                    scale_part, lp_fmt, apply_dv, hdr_strip
+                )
+            } else {
+                format!(
+                    "hwmap,libplacebo={}format={}:colorspace=bt709:color_primaries=bt709:\
+                    color_trc=bt709:range=tv:apply_dolbyvision={}:tonemapping=bt.2390:peak_detect=0,\
+                    hwdownload,format={},{}{}",
+                    scale_part, lp_fmt, apply_dv, lp_fmt, hdr_strip, upload_part
+                )
+            }
         } else if decoded_hw {
             let dl_fmt = pix_fmt_name(src_sw_fmt).unwrap_or_else(|| "p010le".to_string());
             format!(
@@ -1272,7 +1299,8 @@ pub fn run_window_cmaf(
     job: &JobStartPayload,
     hw: &PersistentHwState,
     queue: &Arc<InputQueue>,
-    writer: &Arc<FrameWriter>,
+    job_seq: u64,
+    writer: &Arc<SocketFrameWriter>,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
     // Graceful fallback checks for complex paths better handled by CLI FFmpeg.
@@ -1365,7 +1393,7 @@ pub fn run_window_cmaf(
 
     // Declaration order guarantees exact LIFO teardown:
     // frames/pkts -> vp -> ap -> vdec_ctx -> hw_dec_op -> ofmt -> ifmt.
-    let mut ifmt = match AvFormatInput::open(job, queue, cancel) {
+    let mut ifmt = match AvFormatInput::open(job, queue, job_seq, cancel) {
         Ok(i) => i,
         Err(res) => return res,
     };
@@ -1498,13 +1526,13 @@ pub fn run_window_cmaf(
     };
 
     let nopts = av_nopts();
-    let is_range = job.input_mode == "range_url";
+    let is_seekable = job.input_mode == "range_url" || job.input_mode == "local_file";
     let start_time = unsafe { (*ifmt.as_mut_ptr()).start_time };
     let mut base_us = if start_time != nopts { start_time } else { 0 };
     let mut trim_enabled = false;
     let mut target_start_us = base_us;
 
-    if is_range && job.start_ms > 0 {
+    if is_seekable && job.start_ms > 0 {
         let mut seek_ms = job.start_ms;
         if job.pre_roll_ms > 0 {
             seek_ms = if job.pre_roll_ms < job.start_ms {
@@ -1525,7 +1553,7 @@ pub fn run_window_cmaf(
         }
         trim_enabled = true;
         target_start_us = base_us + job.start_ms * 1000;
-    } else if !is_range && job.pre_roll_ms > 0 {
+    } else if !is_seekable && job.pre_roll_ms > 0 {
         trim_enabled = true;
         target_start_us = base_us + job.pre_roll_ms * 1000;
     }
@@ -1590,7 +1618,7 @@ pub fn run_window_cmaf(
                             rational(1, 1_000_000),
                         )
                     };
-                    target_start_us = if !is_range && job.pre_roll_ms > 0 {
+                    target_start_us = if !is_seekable && job.pre_roll_ms > 0 {
                         base_us + job.pre_roll_ms * 1000
                     } else {
                         base_us
@@ -1744,7 +1772,7 @@ pub fn run_window_cmaf(
                             rational(1, 1_000_000),
                         )
                     };
-                    target_start_us = if !is_range && job.pre_roll_ms > 0 {
+                    target_start_us = if !is_seekable && job.pre_roll_ms > 0 {
                         base_us + job.pre_roll_ms * 1000
                     } else {
                         base_us
@@ -1935,7 +1963,7 @@ pub fn run_window_cmaf(
     if cancel.is_canceled_or_shutdown() {
         JobResult::canceled(frames)
     } else if ofmt.write_failed() {
-        JobResult::error("output_write_failed", false, "stdout pipe write failed")
+        JobResult::error("output_write_failed", false, "data socket write failed")
     } else if !header_written {
         JobResult::error(
             "no_frames",
@@ -1997,5 +2025,121 @@ mod tests {
         job.video_codec = "hevc".to_string();
         job.source_hdr = "dolbyvision".to_string();
         assert!(!should_preserve_hdr(&job));
+    }
+
+    #[test]
+    fn vulkan_hdr_filter_descr_honors_vaapi_reverse_hwmap_flag() {
+        let job = JobStartPayload {
+            source_hdr: "hdr10".to_string(),
+            video_codec: "h264".to_string(),
+            encode_backend: "vaapi".to_string(),
+            filter_backend: "vulkan".to_string(),
+            ..Default::default()
+        };
+
+        let zero_copy = build_filter_descr(
+            &job,
+            true,
+            ffi::AV_PIX_FMT_VAAPI,
+            ffi::AV_PIX_FMT_P010LE,
+            true,
+            true,
+            true,
+            true,
+            1920,
+            1080,
+            8,
+            "nv12",
+            "yuv420p",
+        );
+        assert!(zero_copy.contains("hwmap=derive_device=vaapi:reverse=1"));
+        assert!(!zero_copy.contains("hwdownload"));
+        assert!(!zero_copy.contains("hwupload"));
+
+        let safe_fallback = build_filter_descr(
+            &job,
+            true,
+            ffi::AV_PIX_FMT_VAAPI,
+            ffi::AV_PIX_FMT_P010LE,
+            true,
+            true,
+            false,
+            true,
+            1920,
+            1080,
+            8,
+            "nv12",
+            "yuv420p",
+        );
+        assert!(!safe_fallback.contains("reverse=1"));
+        assert!(safe_fallback.contains("hwdownload,format=nv12"));
+        assert!(safe_fallback.contains("hwupload=extra_hw_frames=64"));
+    }
+
+    #[test]
+    fn cached_vgraph_matches_requires_matching_non_empty_stream_key() {
+        use crate::hw::CachedVideoGraph;
+
+        let graph = AvFilterGraph::alloc().expect("alloc filter graph");
+        let base_key = VideoGraphKey {
+            stream_key: "a10:r1:h264_1080p:video".to_string(),
+            hw_frames_data: 0x1000,
+            filter_descr: "scale_vaapi=w=1920:h=1080:format=nv12".to_string(),
+            width: 3840,
+            height: 2160,
+            format: ffi::AV_PIX_FMT_VAAPI as i32,
+            sw_format: ffi::AV_PIX_FMT_NV12,
+            color_space: ffi::AVCOL_SPC_BT709,
+            color_range: ffi::AVCOL_RANGE_MPEG,
+            color_primaries: ffi::AVCOL_PRI_BT709,
+            color_trc: ffi::AVCOL_TRC_BT709,
+            tb_num: 1,
+            tb_den: 90000,
+            sar_num: 1,
+            sar_den: 1,
+            fr_num: 24,
+            fr_den: 1,
+            use_vulkan_hdr: false,
+            preserve_hdr: false,
+            vaapi_vulkan_reverse_hwmap: false,
+            threads: 2,
+        };
+        let cached = CachedVideoGraph {
+            _graph: graph,
+            src_ctx: ptr::null_mut(),
+            sink_ctx: ptr::null_mut(),
+            stream_key: base_key.stream_key.clone(),
+            hw_frames_data: base_key.hw_frames_data,
+            filter_descr: base_key.filter_descr.clone(),
+            width: base_key.width,
+            height: base_key.height,
+            format: base_key.format,
+            sw_format: base_key.sw_format,
+            color_space: base_key.color_space,
+            color_range: base_key.color_range,
+            color_primaries: base_key.color_primaries,
+            color_trc: base_key.color_trc,
+            tb_num: base_key.tb_num,
+            tb_den: base_key.tb_den,
+            sar_num: base_key.sar_num,
+            sar_den: base_key.sar_den,
+            fr_num: base_key.fr_num,
+            fr_den: base_key.fr_den,
+            use_vulkan_hdr: base_key.use_vulkan_hdr,
+            preserve_hdr: base_key.preserve_hdr,
+            vaapi_vulkan_reverse_hwmap: base_key.vaapi_vulkan_reverse_hwmap,
+            threads: base_key.threads,
+            last_pushed_pts: av_nopts(),
+        };
+
+        assert!(cached.matches(&base_key));
+
+        let mut other_movie = base_key.clone();
+        other_movie.stream_key = "a99:r1:h264_1080p:video".to_string();
+        assert!(!cached.matches(&other_movie));
+
+        let mut empty_key = base_key.clone();
+        empty_key.stream_key = String::new();
+        assert!(!cached.matches(&empty_key));
     }
 }
