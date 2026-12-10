@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,11 +20,17 @@ const (
 	maxTrackedCritical           = 65536
 )
 
+// shutdownFlushTimeout bounds the final heartbeat flush during Service.Stop so
+// an unreachable database cannot hang graceful node shutdown indefinitely.
+var shutdownFlushTimeout = 5 * time.Second
+
 var (
-	_ Store         = (*PGStore)(nil)
-	_ ProgressStore = (*PGStore)(nil)
-	_ Store         = (*MemoryStore)(nil)
-	_ ProgressStore = (*MemoryStore)(nil)
+	_ Store            = (*PGStore)(nil)
+	_ ProgressStore    = (*PGStore)(nil)
+	_ FieldUpdateStore = (*PGStore)(nil)
+	_ Store            = (*MemoryStore)(nil)
+	_ ProgressStore    = (*MemoryStore)(nil)
+	_ FieldUpdateStore = (*MemoryStore)(nil)
 )
 
 // ItemState is the protocol-neutral persisted playstate for one (user, item).
@@ -82,6 +89,15 @@ type ProgressStore interface {
 	UpsertProgressBatch(ctx context.Context, deltas []ProgressDelta) error
 }
 
+// FieldUpdateStore is an optional extension of Store supporting decoupled
+// column-level updates so favorite and explicit watched transitions are never
+// suppressed by a concurrent playback heartbeat's newer last_played_at.
+type FieldUpdateStore interface {
+	SetFavoriteState(ctx context.Context, userID, itemID int64, favorite bool, updatedAt time.Time) (ItemState, error)
+	SetWatchedState(ctx context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error)
+	RecordStoppedState(ctx context.Context, userID, itemID, positionMS, durationMS int64, updatedAt time.Time) (ItemState, error)
+}
+
 // Config controls coalesced heartbeat flush cadence, active stream TTL, and
 // cross-node live-session broadcast throttling.
 type Config struct {
@@ -117,9 +133,10 @@ type Service struct {
 	hooks         []DeltaHook
 	progressHooks []ProgressDeltaHook
 
-	pendingMu       sync.Mutex
-	pendingProgress map[userItemKey]ProgressDelta
-	lastCritical    map[userItemKey]int64 // highest critical LastPlayedUnix (ms) committed or observed per (user, item)
+	pendingMu          sync.Mutex
+	pendingProgress    map[userItemKey]ProgressDelta
+	lastCritical       map[userItemKey]int64 // highest critical LastPlayedUnix (ms) committed or observed per (user, item)
+	maxCriticalEntries int                   // defaults to maxTrackedCritical; overridable in tests
 
 	activeMu      sync.RWMutex
 	active        map[int64]ActiveStream // keyed by session_id
@@ -248,7 +265,9 @@ func (s *Service) Start(ctx context.Context) {
 		for {
 			select {
 			case <-runCtx.Done():
-				_ = s.Flush(context.Background())
+				flushCtx, flushCancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
+				_ = s.Flush(flushCtx)
+				flushCancel()
 				return
 			case <-tk.C:
 				_ = s.Flush(runCtx)
@@ -339,6 +358,32 @@ func (s *Service) ReportStopped(ctx context.Context, sessionID, userID, itemID, 
 		})
 	}
 
+	if fs, ok := s.store.(FieldUpdateStore); ok {
+		st, err := fs.RecordStoppedState(ctx, userID, itemID, max(positionMS, 0), durationMS, now)
+		if err != nil {
+			return ItemState{}, err
+		}
+		critTS := max(st.LastPlayedUnix, now.UnixMilli())
+		key := userItemKey{userID: userID, itemID: itemID}
+		s.pendingMu.Lock()
+		s.recordCriticalLocked(key, critTS)
+		if cur, hasPending := s.pendingProgress[key]; hasPending {
+			if cur.LastPlayedUnix <= critTS {
+				delete(s.pendingProgress, key)
+			} else if cur.LastPlayedUnix > st.LastPlayedUnix {
+				st.PositionMS = cur.PositionMS
+				st.LastPlayedUnix = cur.LastPlayedUnix
+			}
+		}
+		s.pendingMu.Unlock()
+
+		s.emitLocalHooks(st)
+		if s.eventBus != nil {
+			_ = s.eventBus.Publish(ctx, bus.TopicPlaystate, st)
+		}
+		return st, nil
+	}
+
 	st, err := s.loadCurrent(ctx, userID, itemID)
 	if err != nil {
 		return ItemState{}, err
@@ -361,6 +406,37 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	if fs, ok := s.store.(FieldUpdateStore); ok {
+		st, err := fs.SetWatchedState(ctx, userID, itemID, watched, now)
+		if err != nil {
+			return ItemState{}, err
+		}
+		key := userItemKey{userID: userID, itemID: itemID}
+		s.pendingMu.Lock()
+		if watched {
+			critTS := max(st.LastPlayedUnix, now.UnixMilli())
+			s.recordCriticalLocked(key, critTS)
+			if cur, hasPending := s.pendingProgress[key]; hasPending {
+				if cur.LastPlayedUnix <= critTS {
+					delete(s.pendingProgress, key)
+				} else if cur.LastPlayedUnix > st.LastPlayedUnix {
+					st.PositionMS = cur.PositionMS
+					st.LastPlayedUnix = cur.LastPlayedUnix
+				}
+			}
+		} else if cur, hasPending := s.pendingProgress[key]; hasPending && (st.LastPlayedUnix == 0 || cur.LastPlayedUnix > st.LastPlayedUnix) {
+			st.PositionMS = cur.PositionMS
+			st.LastPlayedUnix = cur.LastPlayedUnix
+		}
+		s.pendingMu.Unlock()
+
+		s.emitLocalHooks(st)
+		if s.eventBus != nil {
+			_ = s.eventBus.Publish(ctx, bus.TopicPlaystate, st)
+		}
+		return st, nil
+	}
+
 	st, err := s.loadCurrent(ctx, userID, itemID)
 	if err != nil {
 		return ItemState{}, err
@@ -380,6 +456,26 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 
 // SetFavorite toggles favorite state immediately with synchronous write-through.
 func (s *Service) SetFavorite(ctx context.Context, userID, itemID int64, favorite bool) (ItemState, error) {
+	if fs, ok := s.store.(FieldUpdateStore); ok {
+		st, err := fs.SetFavoriteState(ctx, userID, itemID, favorite, time.Now().UTC())
+		if err != nil {
+			return ItemState{}, err
+		}
+		key := userItemKey{userID: userID, itemID: itemID}
+		s.pendingMu.Lock()
+		if cur, hasPending := s.pendingProgress[key]; hasPending && (st.LastPlayedUnix == 0 || cur.LastPlayedUnix > st.LastPlayedUnix) {
+			st.PositionMS = cur.PositionMS
+			st.LastPlayedUnix = cur.LastPlayedUnix
+		}
+		s.pendingMu.Unlock()
+
+		s.emitLocalHooks(st)
+		if s.eventBus != nil {
+			_ = s.eventBus.Publish(ctx, bus.TopicPlaystate, st)
+		}
+		return st, nil
+	}
+
 	st, err := s.loadCurrent(ctx, userID, itemID)
 	if err != nil {
 		return ItemState{}, err
@@ -530,12 +626,7 @@ func (s *Service) commitCritical(ctx context.Context, st ItemState) (ItemState, 
 
 	key := userItemKey{userID: st.UserID, itemID: st.ItemID}
 	s.pendingMu.Lock()
-	if st.LastPlayedUnix > 0 && st.LastPlayedUnix > s.lastCritical[key] {
-		if len(s.lastCritical) >= maxTrackedCritical {
-			clear(s.lastCritical)
-		}
-		s.lastCritical[key] = st.LastPlayedUnix
-	}
+	s.recordCriticalLocked(key, st.LastPlayedUnix)
 	if cur, ok := s.pendingProgress[key]; ok && (st.LastPlayedUnix == 0 || cur.LastPlayedUnix <= st.LastPlayedUnix) {
 		delete(s.pendingProgress, key)
 	}
@@ -546,6 +637,67 @@ func (s *Service) commitCritical(ctx context.Context, st ItemState) (ItemState, 
 		_ = s.eventBus.Publish(ctx, bus.TopicPlaystate, st)
 	}
 	return st, nil
+}
+
+// recordCriticalLocked inserts or advances key's critical timestamp while
+// bounding map growth by pruning the oldest 25% of entries instead of a
+// wholesale clear that would open a regression window for recent stops.
+// Caller must hold s.pendingMu.
+func (s *Service) recordCriticalLocked(key userItemKey, ts int64) {
+	if ts <= 0 {
+		return
+	}
+	if cur, ok := s.lastCritical[key]; ok {
+		if ts > cur {
+			s.lastCritical[key] = ts
+		}
+		return
+	}
+	limit := s.maxCriticalEntries
+	if limit <= 0 {
+		limit = maxTrackedCritical
+	}
+	if len(s.lastCritical) >= limit {
+		s.pruneOldestCriticalLocked(limit)
+	}
+	s.lastCritical[key] = ts
+}
+
+func (s *Service) pruneOldestCriticalLocked(limit int) {
+	n := len(s.lastCritical)
+	if n == 0 {
+		return
+	}
+	evictCount := max(limit/4, 1)
+	keep := limit - evictCount
+	if keep < 0 {
+		keep = 0
+	}
+	if n <= keep {
+		return
+	}
+	vals := make([]int64, 0, n)
+	for _, v := range s.lastCritical {
+		vals = append(vals, v)
+	}
+	slices.Sort(vals)
+	cutoff := vals[n-keep-1]
+
+	for k, v := range s.lastCritical {
+		if v < cutoff {
+			delete(s.lastCritical, k)
+		}
+	}
+	if len(s.lastCritical) > keep {
+		for k, v := range s.lastCritical {
+			if v == cutoff {
+				delete(s.lastCritical, k)
+				if len(s.lastCritical) <= keep {
+					break
+				}
+			}
+		}
+	}
 }
 
 // recordPeerCritical rejects stale cross-node critical deltas (older than an
@@ -559,12 +711,7 @@ func (s *Service) recordPeerCritical(st ItemState) bool {
 	if critTS, ok := s.lastCritical[key]; ok && st.LastPlayedUnix > 0 && st.LastPlayedUnix < critTS {
 		return false
 	}
-	if st.LastPlayedUnix > 0 && st.LastPlayedUnix > s.lastCritical[key] {
-		if len(s.lastCritical) >= maxTrackedCritical {
-			clear(s.lastCritical)
-		}
-		s.lastCritical[key] = st.LastPlayedUnix
-	}
+	s.recordCriticalLocked(key, st.LastPlayedUnix)
 	if cur, ok := s.pendingProgress[key]; ok && st.LastPlayedUnix > 0 && cur.LastPlayedUnix <= st.LastPlayedUnix {
 		delete(s.pendingProgress, key)
 	}
@@ -638,6 +785,184 @@ func (s *Service) pruneActive(now time.Time) {
 	s.activeMu.Unlock()
 }
 
+const (
+	pgUpsertBatchSQL = `
+		INSERT INTO user_item_state (
+			user_id, item_id, watched, position_ms, play_count, favorite,
+			last_played_at, position_updated_at, watched_updated_at, favorite_updated_at, updated_at
+		)
+		SELECT u.user_id, u.item_id, u.watched, u.pos, u.play_count, u.favorite, u.lp, u.lp, u.lp, u.lp, now()
+		FROM unnest($1::bigint[], $2::bigint[], $3::boolean[], $4::bigint[], $5::integer[], $6::boolean[], $7::timestamptz[])
+		     AS u(user_id, item_id, watched, pos, play_count, favorite, lp)
+		ON CONFLICT (user_id, item_id) DO UPDATE SET
+			watched = CASE
+				WHEN COALESCE(user_item_state.watched_updated_at, user_item_state.last_played_at) IS NULL
+				  OR EXCLUDED.watched_updated_at IS NULL
+				  OR COALESCE(user_item_state.watched_updated_at, user_item_state.last_played_at) <= EXCLUDED.watched_updated_at
+				THEN EXCLUDED.watched
+				ELSE user_item_state.watched
+			END,
+			play_count = CASE
+				WHEN COALESCE(user_item_state.watched_updated_at, user_item_state.last_played_at) IS NULL
+				  OR EXCLUDED.watched_updated_at IS NULL
+				  OR COALESCE(user_item_state.watched_updated_at, user_item_state.last_played_at) <= EXCLUDED.watched_updated_at
+				THEN EXCLUDED.play_count
+				ELSE user_item_state.play_count
+			END,
+			watched_updated_at = CASE
+				WHEN EXCLUDED.watched_updated_at IS NULL THEN user_item_state.watched_updated_at
+				ELSE GREATEST(COALESCE(user_item_state.watched_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at)
+			END,
+			position_ms = CASE
+				WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+				  OR EXCLUDED.position_updated_at IS NULL
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+				THEN EXCLUDED.position_ms
+				ELSE user_item_state.position_ms
+			END,
+			last_played_at = CASE
+				WHEN EXCLUDED.last_played_at IS NULL THEN user_item_state.last_played_at
+				ELSE GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at)
+			END,
+			position_updated_at = CASE
+				WHEN EXCLUDED.position_updated_at IS NULL THEN user_item_state.position_updated_at
+				ELSE GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at)
+			END,
+			favorite = CASE
+				WHEN COALESCE(user_item_state.favorite_updated_at, user_item_state.last_played_at) IS NULL
+				  OR EXCLUDED.favorite_updated_at IS NULL
+				  OR COALESCE(user_item_state.favorite_updated_at, user_item_state.last_played_at) <= EXCLUDED.favorite_updated_at
+				THEN EXCLUDED.favorite
+				ELSE user_item_state.favorite
+			END,
+			favorite_updated_at = CASE
+				WHEN EXCLUDED.favorite_updated_at IS NULL THEN user_item_state.favorite_updated_at
+				ELSE GREATEST(COALESCE(user_item_state.favorite_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.favorite_updated_at)
+			END,
+			updated_at = now()`
+
+	pgUpsertProgressBatchSQL = `
+		INSERT INTO user_item_state (user_id, item_id, position_ms, last_played_at, position_updated_at, updated_at)
+		SELECT u.user_id, u.item_id, u.pos, u.lp, u.lp, now()
+		FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::timestamptz[])
+		     AS u(user_id, item_id, pos, lp)
+		JOIN catalog_items ci ON ci.id = u.item_id
+		ON CONFLICT (user_id, item_id) DO UPDATE SET
+			position_ms = EXCLUDED.position_ms,
+			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
+			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
+			updated_at = now()
+		WHERE COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+		   OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at`
+
+	pgSetFavoriteStateSQL = `
+		INSERT INTO user_item_state (user_id, item_id, favorite, favorite_updated_at, updated_at)
+		VALUES ($1, $2, $3, $4, now())
+		ON CONFLICT (user_id, item_id) DO UPDATE SET
+			favorite = CASE
+				WHEN user_item_state.favorite_updated_at IS NULL
+				  OR user_item_state.favorite_updated_at <= EXCLUDED.favorite_updated_at
+				THEN EXCLUDED.favorite
+				ELSE user_item_state.favorite
+			END,
+			favorite_updated_at = GREATEST(COALESCE(user_item_state.favorite_updated_at, '-infinity'::timestamptz), EXCLUDED.favorite_updated_at),
+			updated_at = now()
+		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
+
+	pgSetWatchedTrueSQL = `
+		INSERT INTO user_item_state (
+			user_id, item_id, watched, position_ms, play_count,
+			last_played_at, position_updated_at, watched_updated_at, updated_at
+		)
+		VALUES ($1, $2, TRUE, 0, 1, $3, $3, $3, now())
+		ON CONFLICT (user_id, item_id) DO UPDATE SET
+			watched = CASE
+				WHEN user_item_state.watched_updated_at IS NULL
+				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
+				THEN TRUE
+				ELSE user_item_state.watched
+			END,
+			play_count = CASE
+				WHEN user_item_state.watched_updated_at IS NULL
+				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
+				THEN GREATEST(user_item_state.play_count, 1)
+				ELSE user_item_state.play_count
+			END,
+			watched_updated_at = GREATEST(COALESCE(user_item_state.watched_updated_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at),
+			position_ms = CASE
+				WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+				THEN 0
+				ELSE user_item_state.position_ms
+			END,
+			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
+			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
+			updated_at = now()
+		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
+
+	pgSetWatchedFalseSQL = `
+		INSERT INTO user_item_state (user_id, item_id, watched, watched_updated_at, updated_at)
+		VALUES ($1, $2, FALSE, $3, now())
+		ON CONFLICT (user_id, item_id) DO UPDATE SET
+			watched = CASE
+				WHEN user_item_state.watched_updated_at IS NULL
+				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
+				THEN FALSE
+				ELSE user_item_state.watched
+			END,
+			watched_updated_at = GREATEST(COALESCE(user_item_state.watched_updated_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at),
+			updated_at = now()
+		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
+
+	pgRecordStoppedCompletedSQL = `
+		INSERT INTO user_item_state (
+			user_id, item_id, watched, position_ms, play_count,
+			last_played_at, position_updated_at, watched_updated_at, updated_at
+		)
+		VALUES ($1, $2, TRUE, 0, 1, $3, $3, $3, now())
+		ON CONFLICT (user_id, item_id) DO UPDATE SET
+			watched = CASE
+				WHEN user_item_state.watched_updated_at IS NULL
+				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
+				THEN TRUE
+				ELSE user_item_state.watched
+			END,
+			play_count = CASE
+				WHEN user_item_state.watched_updated_at IS NULL
+				  OR user_item_state.watched_updated_at <= EXCLUDED.watched_updated_at
+				THEN user_item_state.play_count + 1
+				ELSE user_item_state.play_count
+			END,
+			watched_updated_at = GREATEST(COALESCE(user_item_state.watched_updated_at, '-infinity'::timestamptz), EXCLUDED.watched_updated_at),
+			position_ms = CASE
+				WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+				THEN 0
+				ELSE user_item_state.position_ms
+			END,
+			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
+			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
+			updated_at = now()
+		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
+
+	pgRecordStoppedProgressSQL = `
+		INSERT INTO user_item_state (
+			user_id, item_id, position_ms, last_played_at, position_updated_at, updated_at
+		)
+		VALUES ($1, $2, $3, $4, $4, now())
+		ON CONFLICT (user_id, item_id) DO UPDATE SET
+			position_ms = CASE
+				WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+				  OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) <= EXCLUDED.position_updated_at
+				THEN EXCLUDED.position_ms
+				ELSE user_item_state.position_ms
+			END,
+			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
+			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
+			updated_at = now()
+		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
+)
+
 // PGStore persists playstate batches using bulk UNNEST into user_item_state.
 type PGStore struct {
 	pool *pgxpool.Pool
@@ -646,6 +971,18 @@ type PGStore struct {
 // NewPGStore returns a PostgreSQL 17 playstate store.
 func NewPGStore(pool *pgxpool.Pool) *PGStore {
 	return &PGStore{pool: pool}
+}
+
+func scanItemState(row pgx.Row) (ItemState, error) {
+	var st ItemState
+	var lp *time.Time
+	if err := row.Scan(&st.UserID, &st.ItemID, &st.Watched, &st.PositionMS, &st.PlayCount, &st.Favorite, &lp); err != nil {
+		return ItemState{}, err
+	}
+	if lp != nil {
+		st.LastPlayedUnix = lp.UTC().UnixMilli()
+	}
+	return st, nil
 }
 
 func (p *PGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
@@ -671,28 +1008,16 @@ func (p *PGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
 			lastPlayed[i] = &ts
 		}
 	}
-	_, err := p.pool.Exec(ctx, `
-		INSERT INTO user_item_state (user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, updated_at)
-		SELECT u, i, w, pos, pc, fav, lp, now()
-		FROM unnest($1::bigint[], $2::bigint[], $3::boolean[], $4::bigint[], $5::integer[], $6::boolean[], $7::timestamptz[])
-		     AS t(u, i, w, pos, pc, fav, lp)
-		ON CONFLICT (user_id, item_id) DO UPDATE SET
-			watched = EXCLUDED.watched,
-			position_ms = EXCLUDED.position_ms,
-			play_count = EXCLUDED.play_count,
-			favorite = EXCLUDED.favorite,
-			last_played_at = COALESCE(EXCLUDED.last_played_at, user_item_state.last_played_at),
-			updated_at = now()
-		WHERE user_item_state.last_played_at IS NULL
-		   OR EXCLUDED.last_played_at IS NULL
-		   OR user_item_state.last_played_at <= EXCLUDED.last_played_at`,
+	_, err := p.pool.Exec(ctx, pgUpsertBatchSQL,
 		userIDs, itemIDs, watched, posMS, playCounts, favorites, lastPlayed,
 	)
 	return err
 }
 
 // UpsertProgressBatch persists coalesced playback position heartbeats via bulk UNNEST
-// without ever modifying watched, favorite, or play_count columns.
+// without ever modifying watched, favorite, or play_count columns. Deleted or merged
+// item_ids are silently skipped via INNER JOIN catalog_items so one stale item never
+// poisons the entire flush batch with FK violation 23503.
 func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelta) error {
 	if len(deltas) == 0 {
 		return nil
@@ -710,52 +1035,111 @@ func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelt
 			lastPlayed[i] = &ts
 		}
 	}
-	_, err := p.pool.Exec(ctx, `
-		INSERT INTO user_item_state (user_id, item_id, position_ms, last_played_at, updated_at)
-		SELECT u, i, pos, lp, now()
-		FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::timestamptz[])
-		     AS t(u, i, pos, lp)
-		ON CONFLICT (user_id, item_id) DO UPDATE SET
-			position_ms = EXCLUDED.position_ms,
-			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
-			updated_at = now()
-		WHERE user_item_state.last_played_at IS NULL OR user_item_state.last_played_at < EXCLUDED.last_played_at`,
+	_, err := p.pool.Exec(ctx, pgUpsertProgressBatchSQL,
 		userIDs, itemIDs, posMS, lastPlayed,
 	)
 	return err
 }
 
+func (p *PGStore) SetFavoriteState(ctx context.Context, userID, itemID int64, favorite bool, updatedAt time.Time) (ItemState, error) {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	return scanItemState(p.pool.QueryRow(ctx, pgSetFavoriteStateSQL, userID, itemID, favorite, updatedAt.UTC()))
+}
+
+func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error) {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	if watched {
+		return scanItemState(p.pool.QueryRow(ctx, pgSetWatchedTrueSQL, userID, itemID, updatedAt.UTC()))
+	}
+	return scanItemState(p.pool.QueryRow(ctx, pgSetWatchedFalseSQL, userID, itemID, updatedAt.UTC()))
+}
+
+func (p *PGStore) RecordStoppedState(ctx context.Context, userID, itemID, positionMS, durationMS int64, updatedAt time.Time) (ItemState, error) {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	pos := max(positionMS, 0)
+	if durationMS > 0 && pos*100 >= durationMS*90 {
+		return scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, updatedAt.UTC()))
+	}
+	return scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedProgressSQL, userID, itemID, pos, updatedAt.UTC()))
+}
+
 func (p *PGStore) Get(ctx context.Context, userID, itemID int64) (ItemState, bool, error) {
-	var st ItemState
-	var lp *time.Time
-	err := p.pool.QueryRow(ctx, `
+	st, err := scanItemState(p.pool.QueryRow(ctx, `
 		SELECT user_id, item_id, watched, position_ms, play_count, favorite, last_played_at
 		FROM user_item_state
 		WHERE user_id = $1 AND item_id = $2`,
 		userID, itemID,
-	).Scan(&st.UserID, &st.ItemID, &st.Watched, &st.PositionMS, &st.PlayCount, &st.Favorite, &lp)
+	))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ItemState{}, false, nil
 		}
 		return ItemState{}, false, err
 	}
-	if lp != nil {
-		st.LastPlayedUnix = lp.UTC().UnixMilli()
-	}
 	return st, true, nil
 }
 
-// MemoryStore is an in-memory Store + ProgressStore for unit tests.
+type memoryRecord struct {
+	state             ItemState
+	positionUpdatedMS int64
+	watchedUpdatedMS  int64
+	favoriteUpdatedMS int64
+}
+
+func (r memoryRecord) effectivePositionTS() int64 {
+	if r.positionUpdatedMS > 0 {
+		return r.positionUpdatedMS
+	}
+	return r.state.LastPlayedUnix
+}
+
+func (r memoryRecord) effectiveWatchedTS() int64 {
+	if r.watchedUpdatedMS > 0 {
+		return r.watchedUpdatedMS
+	}
+	return r.state.LastPlayedUnix
+}
+
+func (r memoryRecord) effectiveFavoriteTS() int64 {
+	if r.favoriteUpdatedMS > 0 {
+		return r.favoriteUpdatedMS
+	}
+	return r.state.LastPlayedUnix
+}
+
+// MemoryStore is an in-memory Store + ProgressStore + FieldUpdateStore for unit tests.
 type MemoryStore struct {
-	mu      sync.RWMutex
-	batches int
-	gets    atomic.Int64
-	data    map[userItemKey]ItemState
+	mu           sync.RWMutex
+	batches      int
+	gets         atomic.Int64
+	data         map[userItemKey]memoryRecord
+	deletedItems map[int64]bool
 }
 
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{data: make(map[userItemKey]ItemState)}
+	return &MemoryStore{
+		data:         make(map[userItemKey]memoryRecord),
+		deletedItems: make(map[int64]bool),
+	}
+}
+
+// MarkItemDeleted simulates a deleted/merged catalog_items row so unit tests can
+// verify UpsertProgressBatch silently skips missing items without failing surviving items.
+func (m *MemoryStore) MarkItemDeleted(itemID int64) {
+	m.mu.Lock()
+	m.deletedItems[itemID] = true
+	for k := range m.data {
+		if k.itemID == itemID {
+			delete(m.data, k)
+		}
+	}
+	m.mu.Unlock()
 }
 
 func (m *MemoryStore) UpsertBatch(_ context.Context, states []ItemState) error {
@@ -764,10 +1148,39 @@ func (m *MemoryStore) UpsertBatch(_ context.Context, states []ItemState) error {
 	m.batches++
 	for _, st := range states {
 		key := userItemKey{userID: st.UserID, itemID: st.ItemID}
-		if cur, ok := m.data[key]; ok && cur.LastPlayedUnix > 0 && st.LastPlayedUnix > 0 && st.LastPlayedUnix < cur.LastPlayedUnix {
+		cur, ok := m.data[key]
+		if !ok {
+			m.data[key] = memoryRecord{
+				state:             st,
+				positionUpdatedMS: st.LastPlayedUnix,
+				watchedUpdatedMS:  st.LastPlayedUnix,
+				favoriteUpdatedMS: st.LastPlayedUnix,
+			}
 			continue
 		}
-		m.data[key] = st
+		if posTS := cur.effectivePositionTS(); posTS == 0 || st.LastPlayedUnix == 0 || posTS <= st.LastPlayedUnix {
+			cur.state.PositionMS = st.PositionMS
+			if st.LastPlayedUnix > cur.state.LastPlayedUnix {
+				cur.state.LastPlayedUnix = st.LastPlayedUnix
+			}
+			if st.LastPlayedUnix > cur.positionUpdatedMS {
+				cur.positionUpdatedMS = st.LastPlayedUnix
+			}
+		}
+		if watTS := cur.effectiveWatchedTS(); watTS == 0 || st.LastPlayedUnix == 0 || watTS <= st.LastPlayedUnix {
+			cur.state.Watched = st.Watched
+			cur.state.PlayCount = st.PlayCount
+			if st.LastPlayedUnix > cur.watchedUpdatedMS {
+				cur.watchedUpdatedMS = st.LastPlayedUnix
+			}
+		}
+		if favTS := cur.effectiveFavoriteTS(); favTS == 0 || st.LastPlayedUnix == 0 || favTS <= st.LastPlayedUnix {
+			cur.state.Favorite = st.Favorite
+			if st.LastPlayedUnix > cur.favoriteUpdatedMS {
+				cur.favoriteUpdatedMS = st.LastPlayedUnix
+			}
+		}
+		m.data[key] = cur
 	}
 	return nil
 }
@@ -777,26 +1190,160 @@ func (m *MemoryStore) UpsertProgressBatch(_ context.Context, deltas []ProgressDe
 	defer m.mu.Unlock()
 	m.batches++
 	for _, d := range deltas {
+		if m.deletedItems[d.ItemID] {
+			continue
+		}
 		key := userItemKey{userID: d.UserID, itemID: d.ItemID}
-		st, ok := m.data[key]
+		rec, ok := m.data[key]
 		if !ok {
-			st = ItemState{UserID: d.UserID, ItemID: d.ItemID}
+			rec = memoryRecord{state: ItemState{UserID: d.UserID, ItemID: d.ItemID}}
 		}
-		if st.LastPlayedUnix == 0 || d.LastPlayedUnix > st.LastPlayedUnix {
-			st.PositionMS = max(d.PositionMS, 0)
-			st.LastPlayedUnix = d.LastPlayedUnix
+		posTS := rec.effectivePositionTS()
+		if posTS == 0 || d.LastPlayedUnix > posTS {
+			rec.state.PositionMS = max(d.PositionMS, 0)
+			if d.LastPlayedUnix > rec.state.LastPlayedUnix {
+				rec.state.LastPlayedUnix = d.LastPlayedUnix
+			}
+			rec.positionUpdatedMS = max(rec.positionUpdatedMS, d.LastPlayedUnix)
 		}
-		m.data[key] = st
+		m.data[key] = rec
 	}
 	return nil
+}
+
+func (m *MemoryStore) SetFavoriteState(_ context.Context, userID, itemID int64, favorite bool, updatedAt time.Time) (ItemState, error) {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	ts := updatedAt.UTC().UnixMilli()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.batches++
+	key := userItemKey{userID: userID, itemID: itemID}
+	rec, ok := m.data[key]
+	if !ok {
+		rec = memoryRecord{
+			state:             ItemState{UserID: userID, ItemID: itemID, Favorite: favorite},
+			favoriteUpdatedMS: ts,
+		}
+		m.data[key] = rec
+		return rec.state, nil
+	}
+	if rec.favoriteUpdatedMS == 0 || rec.favoriteUpdatedMS <= ts {
+		rec.state.Favorite = favorite
+	}
+	if ts > rec.favoriteUpdatedMS {
+		rec.favoriteUpdatedMS = ts
+	}
+	m.data[key] = rec
+	return rec.state, nil
+}
+
+func (m *MemoryStore) SetWatchedState(_ context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error) {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	ts := updatedAt.UTC().UnixMilli()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.batches++
+	key := userItemKey{userID: userID, itemID: itemID}
+	rec, ok := m.data[key]
+	if !ok {
+		st := ItemState{UserID: userID, ItemID: itemID, Watched: watched}
+		rec = memoryRecord{state: st, watchedUpdatedMS: ts}
+		if watched {
+			rec.state.PlayCount = 1
+			rec.state.LastPlayedUnix = ts
+			rec.positionUpdatedMS = ts
+		}
+		m.data[key] = rec
+		return rec.state, nil
+	}
+	if rec.watchedUpdatedMS == 0 || rec.watchedUpdatedMS <= ts {
+		rec.state.Watched = watched
+		if watched && rec.state.PlayCount == 0 {
+			rec.state.PlayCount = 1
+		}
+	}
+	if ts > rec.watchedUpdatedMS {
+		rec.watchedUpdatedMS = ts
+	}
+	if watched {
+		posTS := rec.effectivePositionTS()
+		if posTS == 0 || posTS <= ts {
+			rec.state.PositionMS = 0
+		}
+		if ts > rec.state.LastPlayedUnix {
+			rec.state.LastPlayedUnix = ts
+		}
+		if ts > rec.positionUpdatedMS {
+			rec.positionUpdatedMS = ts
+		}
+	}
+	m.data[key] = rec
+	return rec.state, nil
+}
+
+func (m *MemoryStore) RecordStoppedState(_ context.Context, userID, itemID, positionMS, durationMS int64, updatedAt time.Time) (ItemState, error) {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	ts := updatedAt.UTC().UnixMilli()
+	pos := max(positionMS, 0)
+	completed := durationMS > 0 && pos*100 >= durationMS*90
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.batches++
+	key := userItemKey{userID: userID, itemID: itemID}
+	rec, ok := m.data[key]
+	if !ok {
+		st := ItemState{UserID: userID, ItemID: itemID, PositionMS: pos, LastPlayedUnix: ts}
+		rec = memoryRecord{state: st, positionUpdatedMS: ts}
+		if completed {
+			rec.state.Watched = true
+			rec.state.PositionMS = 0
+			rec.state.PlayCount = 1
+			rec.watchedUpdatedMS = ts
+		}
+		m.data[key] = rec
+		return rec.state, nil
+	}
+	if completed {
+		if rec.watchedUpdatedMS == 0 || rec.watchedUpdatedMS <= ts {
+			rec.state.Watched = true
+			rec.state.PlayCount++
+		}
+		if ts > rec.watchedUpdatedMS {
+			rec.watchedUpdatedMS = ts
+		}
+		posTS := rec.effectivePositionTS()
+		if posTS == 0 || posTS <= ts {
+			rec.state.PositionMS = 0
+		}
+	} else {
+		posTS := rec.effectivePositionTS()
+		if posTS == 0 || posTS <= ts {
+			rec.state.PositionMS = pos
+		}
+	}
+	if ts > rec.state.LastPlayedUnix {
+		rec.state.LastPlayedUnix = ts
+	}
+	if ts > rec.positionUpdatedMS {
+		rec.positionUpdatedMS = ts
+	}
+	m.data[key] = rec
+	return rec.state, nil
 }
 
 func (m *MemoryStore) Get(_ context.Context, userID, itemID int64) (ItemState, bool, error) {
 	m.gets.Add(1)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	st, ok := m.data[userItemKey{userID: userID, itemID: itemID}]
-	return st, ok, nil
+	rec, ok := m.data[userItemKey{userID: userID, itemID: itemID}]
+	return rec.state, ok, nil
 }
 
 func (m *MemoryStore) BatchCount() int {

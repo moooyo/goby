@@ -14,11 +14,11 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 4 {
-		t.Fatalf("expected 4 migrations (v1..v4), got %d", len(migrations))
+	if len(migrations) != 5 {
+		t.Fatalf("expected 5 migrations (v1..v5), got %d", len(migrations))
 	}
-	if migrations[0].Version != 1 || migrations[1].Version != 2 || migrations[2].Version != 3 || migrations[3].Version != 4 {
-		t.Fatalf("expected consecutive versions [1, 2, 3, 4], got [%d, %d, %d, %d]", migrations[0].Version, migrations[1].Version, migrations[2].Version, migrations[3].Version)
+	if migrations[0].Version != 1 || migrations[1].Version != 2 || migrations[2].Version != 3 || migrations[3].Version != 4 || migrations[4].Version != 5 {
+		t.Fatalf("expected consecutive versions [1, 2, 3, 4, 5], got [%d, %d, %d, %d, %d]", migrations[0].Version, migrations[1].Version, migrations[2].Version, migrations[3].Version, migrations[4].Version)
 	}
 	if migrations[1].Name != "0002_p3_indexes_and_constraints.sql" {
 		t.Fatalf("unexpected v2 migration name %q", migrations[1].Name)
@@ -29,12 +29,16 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if migrations[3].Name != "0004_p3_playable_segments_and_identity.sql" {
 		t.Fatalf("unexpected v4 migration name %q", migrations[3].Name)
 	}
+	if migrations[4].Name != "0005_wave0_playstate_and_jobs.sql" {
+		t.Fatalf("unexpected v5 migration name %q", migrations[4].Name)
+	}
 
 	sqlV1 := migrations[0].SQL
 	sqlV2 := migrations[1].SQL
 	sqlV3 := migrations[2].SQL
 	sqlV4 := migrations[3].SQL
-	allSQL := sqlV1 + "\n" + sqlV2 + "\n" + sqlV3 + "\n" + sqlV4
+	sqlV5 := migrations[4].SQL
+	allSQL := sqlV1 + "\n" + sqlV2 + "\n" + sqlV3 + "\n" + sqlV4 + "\n" + sqlV5
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
 	for _, forbidden := range []string{"ticks", "EnableAllFolders", "is_hidden", "notification_journal_state", "auth_epoch", "catalog_epoch", "UNLOGGED"} {
@@ -129,6 +133,23 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	}
 	if nonIdempotentIdx.MatchString(sqlV4) {
 		t.Errorf("migration v4 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+
+	// Verify Wave 0 PR-0B playstate column timestamps and queued-only job dedup index in v5.
+	for _, mustContain := range []string{
+		"ADD COLUMN IF NOT EXISTS position_updated_at TIMESTAMPTZ",
+		"ADD COLUMN IF NOT EXISTS watched_updated_at  TIMESTAMPTZ",
+		"ADD COLUMN IF NOT EXISTS favorite_updated_at TIMESTAMPTZ",
+		"DROP INDEX IF EXISTS jobs_active_dedup_idx",
+		"CREATE UNIQUE INDEX IF NOT EXISTS jobs_queued_dedup_idx",
+		"WHERE state = 'queued'",
+	} {
+		if !strings.Contains(sqlV5, mustContain) {
+			t.Errorf("migration v5 missing required clause %q", mustContain)
+		}
+	}
+	if nonIdempotentIdx.MatchString(sqlV5) {
+		t.Errorf("migration v5 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 

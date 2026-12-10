@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -653,5 +654,223 @@ func TestClearActiveStreamBroadcastsRemoval(t *testing.T) {
 	}
 	if len(nodeB.ActiveStreams(now)) != 0 {
 		t.Fatalf("peer nodeB still has active stream after ClearActiveStream broadcast")
+	}
+}
+
+func TestProgressBatchDeletedItemDoesNotPoisonSurvivingItems(t *testing.T) {
+	if !strings.Contains(pgUpsertProgressBatchSQL, "JOIN catalog_items ci ON ci.id = u.item_id") {
+		t.Fatalf("pgUpsertProgressBatchSQL must guard UNNEST with INNER JOIN catalog_items ci ON ci.id = u.item_id")
+	}
+
+	ctx := context.Background()
+	store := NewMemoryStore()
+	svc := NewService(store, nil, Config{NodeID: "node-1", FlushInterval: time.Hour})
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	svc.ReportHeartbeat(ctx, ActiveStream{SessionID: 1, UserID: 7, ItemID: 101, PositionMS: 11_000}, now)
+	svc.ReportHeartbeat(ctx, ActiveStream{SessionID: 2, UserID: 7, ItemID: 999, PositionMS: 99_000}, now.Add(time.Second))
+	svc.ReportHeartbeat(ctx, ActiveStream{SessionID: 3, UserID: 8, ItemID: 102, PositionMS: 22_000}, now.Add(2*time.Second))
+
+	// Item 999 is deleted/merged before Flush executes.
+	store.MarkItemDeleted(999)
+
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("Flush failed on deleted item (poison pill): %v", err)
+	}
+
+	// Surviving items persisted cleanly, deleted item skipped, pending queue drained.
+	st1, ok1, err := store.Get(ctx, 7, 101)
+	if err != nil || !ok1 || st1.PositionMS != 11_000 {
+		t.Fatalf("surviving item 101 = (%+v, %v, %v), want pos=11000", st1, ok1, err)
+	}
+	st2, ok2, err := store.Get(ctx, 8, 102)
+	if err != nil || !ok2 || st2.PositionMS != 22_000 {
+		t.Fatalf("surviving item 102 = (%+v, %v, %v), want pos=22000", st2, ok2, err)
+	}
+	if _, okDel, _ := store.Get(ctx, 7, 999); okDel {
+		t.Fatal("deleted item 999 should have been silently skipped")
+	}
+	svc.pendingMu.Lock()
+	remaining := len(svc.pendingProgress)
+	svc.pendingMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected pendingProgress to drain to 0 after Flush, got %d", remaining)
+	}
+}
+
+func TestSetFavoriteAndSetWatchedFalseSucceedDuringNewerHeartbeats(t *testing.T) {
+	// Verify PGStore SQL decouples favorite & watched(false) from last_played_at.
+	if strings.Contains(pgSetFavoriteStateSQL, "user_item_state.last_played_at") {
+		t.Fatalf("pgSetFavoriteStateSQL must gate on favorite_updated_at, not last_played_at")
+	}
+	if strings.Contains(pgSetWatchedFalseSQL, "user_item_state.last_played_at") {
+		t.Fatalf("pgSetWatchedFalseSQL must gate on watched_updated_at, not last_played_at")
+	}
+
+	ctx := context.Background()
+	store := NewMemoryStore()
+	svc := NewService(store, nil, Config{NodeID: "node-1", FlushInterval: time.Hour})
+
+	tSeed := time.Now().UTC().Add(-10 * time.Minute)
+	if err := store.UpsertBatch(ctx, []ItemState{{
+		UserID:         7,
+		ItemID:         42,
+		Watched:        true,
+		Favorite:       false,
+		PlayCount:      2,
+		PositionMS:     10_000,
+		LastPlayedUnix: tSeed.UnixMilli(),
+	}}); err != nil {
+		t.Fatalf("seed UpsertBatch: %v", err)
+	}
+
+	// Flush a playback heartbeat with a strictly newer (future-skewed) last_played_at.
+	tHeartbeat := time.Now().UTC().Add(time.Hour)
+	svc.ReportHeartbeat(ctx, ActiveStream{
+		SessionID:  301,
+		UserID:     7,
+		ItemID:     42,
+		PositionMS: 75_000,
+	}, tHeartbeat)
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("Flush heartbeat: %v", err)
+	}
+
+	// SetFavorite must succeed even though DB last_played_at is 1h in the future.
+	favSt, err := svc.SetFavorite(ctx, 7, 42, true)
+	if err != nil {
+		t.Fatalf("SetFavorite: %v", err)
+	}
+	if !favSt.Favorite || favSt.PositionMS != 75_000 {
+		t.Fatalf("SetFavorite returned unexpected state: %+v", favSt)
+	}
+	got, ok, err := store.Get(ctx, 7, 42)
+	if err != nil || !ok || !got.Favorite || got.PositionMS != 75_000 || got.LastPlayedUnix != tHeartbeat.UnixMilli() {
+		t.Fatalf("store.Get after SetFavorite = %+v (ok=%v err=%v)", got, ok, err)
+	}
+
+	// SetWatched(false) with a timestamp older than the heartbeat's last_played_at
+	// must also succeed without regressing PositionMS or LastPlayedUnix.
+	tUnwatch := tSeed.Add(time.Minute)
+	unwatchSt, err := svc.SetWatched(ctx, 7, 42, false, tUnwatch)
+	if err != nil {
+		t.Fatalf("SetWatched(false): %v", err)
+	}
+	if unwatchSt.Watched || !unwatchSt.Favorite || unwatchSt.PositionMS != 75_000 {
+		t.Fatalf("SetWatched(false) returned unexpected state: %+v", unwatchSt)
+	}
+	got, ok, err = store.Get(ctx, 7, 42)
+	if err != nil || !ok || got.Watched || !got.Favorite || got.PositionMS != 75_000 || got.LastPlayedUnix != tHeartbeat.UnixMilli() {
+		t.Fatalf("store.Get after SetWatched(false) = %+v (ok=%v err=%v)", got, ok, err)
+	}
+
+	// A subsequent newer heartbeat must preserve Favorite=true and Watched=false.
+	tNext := tHeartbeat.Add(15 * time.Second)
+	svc.ReportHeartbeat(ctx, ActiveStream{
+		SessionID:  301,
+		UserID:     7,
+		ItemID:     42,
+		PositionMS: 90_000,
+	}, tNext)
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("Flush next heartbeat: %v", err)
+	}
+	got, ok, _ = store.Get(ctx, 7, 42)
+	if !ok || got.Watched || !got.Favorite || got.PositionMS != 90_000 || got.PlayCount != 2 {
+		t.Fatalf("subsequent heartbeat clobbered favorite/watched: %+v", got)
+	}
+}
+
+type blockingProgressStore struct {
+	*MemoryStore
+	sawDeadline atomic.Bool
+	entered     chan struct{}
+}
+
+func (b *blockingProgressStore) UpsertProgressBatch(ctx context.Context, _ []ProgressDelta) error {
+	if _, ok := ctx.Deadline(); ok {
+		b.sawDeadline.Store(true)
+	}
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestShutdownFlushRespectsTimeout(t *testing.T) {
+	origTimeout := shutdownFlushTimeout
+	shutdownFlushTimeout = 60 * time.Millisecond
+	t.Cleanup(func() { shutdownFlushTimeout = origTimeout })
+
+	store := &blockingProgressStore{
+		MemoryStore: NewMemoryStore(),
+		entered:     make(chan struct{}, 1),
+	}
+	svc := NewService(store, nil, Config{
+		NodeID:        "node-timeout",
+		FlushInterval: time.Hour,
+	})
+
+	ctx := context.Background()
+	svc.Start(ctx)
+	svc.ReportHeartbeat(ctx, ActiveStream{
+		SessionID:  1,
+		UserID:     7,
+		ItemID:     42,
+		PositionMS: 12_000,
+	}, time.Now().UTC())
+
+	start := time.Now()
+	svc.Stop()
+	elapsed := time.Since(start)
+
+	if !store.sawDeadline.Load() {
+		t.Fatal("shutdown Flush context must carry a bounded timeout deadline")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("Stop took %v, expected bounded shutdown flush timeout", elapsed)
+	}
+}
+
+func TestLastCriticalPrunesOldestWithoutRegressionWindow(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	svc := NewService(store, nil, Config{NodeID: "node-prune-crit", FlushInterval: time.Hour})
+	svc.maxCriticalEntries = 8
+
+	base := time.Unix(1_700_000_000, 0).UTC()
+	for i := int64(1); i <= 9; i++ {
+		if _, err := svc.ReportStopped(ctx, i, 1, i, 950_000, 1_000_000, base.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatalf("ReportStopped item %d: %v", i, err)
+		}
+	}
+
+	svc.pendingMu.Lock()
+	count := len(svc.lastCritical)
+	_, hasOldest := svc.lastCritical[userItemKey{userID: 1, itemID: 1}]
+	_, hasRecent := svc.lastCritical[userItemKey{userID: 1, itemID: 8}]
+	_, hasNewest := svc.lastCritical[userItemKey{userID: 1, itemID: 9}]
+	svc.pendingMu.Unlock()
+
+	if count > 8 || count < 6 {
+		t.Fatalf("expected pruned lastCritical count in [6,8], got %d", count)
+	}
+	if hasOldest {
+		t.Fatal("expected oldest critical entry (item 1) to be pruned")
+	}
+	if !hasRecent || !hasNewest {
+		t.Fatalf("expected recent critical entries to survive pruning (hasRecent=%v hasNewest=%v)", hasRecent, hasNewest)
+	}
+
+	// Delayed heartbeat for recently stopped item 8 must still be rejected (no regression window).
+	var progressHookFired atomic.Int64
+	svc.OnProgressDelta(func(ProgressDelta) { progressHookFired.Add(1) })
+	svc.ReportHeartbeat(ctx, ActiveStream{
+		SessionID: 8, UserID: 1, ItemID: 8, PositionMS: 800_000,
+	}, base.Add(7*time.Second))
+	if progressHookFired.Load() != 0 {
+		t.Fatalf("delayed heartbeat for recently stopped item 8 was accepted after pruning")
 	}
 }

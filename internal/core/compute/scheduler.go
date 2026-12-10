@@ -279,11 +279,27 @@ func (st *activeStream) getCursor() int {
 	return c
 }
 
-func (st *activeStream) advanceCursor(segIdx int) {
+func (st *activeStream) advanceCursorIfInWindow(segIdx, lookahead int) bool {
 	if segIdx < 0 {
-		return
+		return true
 	}
 	st.mu.Lock()
+	if st.preempted {
+		st.mu.Unlock()
+		return false
+	}
+	if segIdx < st.startSeg {
+		st.mu.Unlock()
+		return false
+	}
+	high := st.cursor
+	if st.hasMedia && st.maxEmitted > high {
+		high = st.maxEmitted
+	}
+	if segIdx > high+lookahead {
+		st.mu.Unlock()
+		return false
+	}
 	if segIdx > st.cursor {
 		st.cursor = segIdx
 	}
@@ -292,6 +308,7 @@ func (st *activeStream) advanceCursor(segIdx int) {
 	case st.cursorWake <- struct{}{}:
 	default:
 	}
+	return true
 }
 
 func (st *activeStream) recordEmit(segIdx int) {
@@ -307,10 +324,12 @@ func (st *activeStream) recordEmit(segIdx int) {
 	st.mu.Unlock()
 }
 
-func (st *activeStream) markPreempted() {
+func (st *activeStream) markPreempted() bool {
 	st.mu.Lock()
+	wasPreempted := st.preempted
 	st.preempted = true
 	st.mu.Unlock()
+	return !wasPreempted
 }
 
 func (st *activeStream) hasEmitted(segIdx int) bool {
@@ -404,6 +423,7 @@ type Scheduler struct {
 
 	wg sync.WaitGroup
 
+	ephemeralSeq    atomic.Uint64
 	cacheHits       atomic.Int64
 	coalescedWaits  atomic.Int64
 	preemptions     atomic.Int64
@@ -555,14 +575,17 @@ func (s *Scheduler) StreamSegment(
 			return false, 0, ErrSchedulerClosed
 		}
 
-		sess := s.sessions[req.SessionID]
+		var sess *sessionState
+		if req.SessionID > 0 {
+			sess = s.sessions[req.SessionID]
+		}
 
 		// 1. In-window sequential playback on the session's existing active stream.
 		if sess != nil && sess.stream != nil && sess.stream.streamKey == sKey {
 			st := sess.stream
 			if st.covers(req.SegmentIndex, s.cfg.LookaheadSegments) {
 				s.mu.Unlock()
-				st.advanceCursor(req.SegmentIndex)
+				st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
 				wrote, ok, waitErr := s.streamFromActive(ctx, st, key, writeChunk)
 				if ok {
 					return false, wrote, nil
@@ -582,7 +605,7 @@ func (s *Scheduler) StreamSegment(
 				s.mu.Unlock()
 				if data, cerr := s.cache.Get(ctx, key); cerr == nil {
 					s.cacheHits.Add(1)
-					st.advanceCursor(req.SegmentIndex)
+					st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
 					if werr := writeChunk(data); werr != nil {
 						return true, 0, werr
 					}
@@ -609,49 +632,74 @@ func (s *Scheduler) StreamSegment(
 			}
 		}
 
-		// 2. Cross-user coalescing: reuse another active session's in-flight stream
-		// covering this exact segment when this session does not already own a slot.
-		if sess == nil || (!sess.holdsSlot && sess.stream == nil && sess.pendingCount == 0) {
-			if peer := s.findCoveringPeerLocked(sKey, req.SegmentIndex); peer != nil {
-				s.mu.Unlock()
-				s.coalescedWaits.Add(1)
-				peer.advanceCursor(req.SegmentIndex)
-				wrote, ok, waitErr := s.streamFromActive(ctx, peer, key, writeChunk)
-				if ok {
-					return false, wrote, nil
-				}
-				if ctx.Err() != nil {
-					return false, wrote, ctx.Err()
-				}
-				if wrote > 0 {
-					if waitErr != nil {
-						return false, wrote, waitErr
-					}
-					return false, wrote, io.ErrUnexpectedEOF
-				}
-				// Peer was preempted, failed, or ended before emitting any chunk; retry cleanly.
-				_ = waitErr
-				continue
+		// 2. Cross-user coalescing: reuse an existing in-flight stream covering
+		// (sKey, req.SegmentIndex) even when this session currently holds a slot
+		// for an obsolete stream (retiring the obsolete stream first so its slot
+		// is returned to the pool instead of spawning a duplicate transcode).
+		var ownStream *activeStream
+		if sess != nil {
+			ownStream = sess.stream
+		}
+		if peer := s.findCoveringPeerLocked(sKey, req.SegmentIndex, ownStream); peer != nil {
+			var preemptEv *seekPreemptEvent
+			if sess != nil {
+				preemptEv = s.retireObsoleteSessionLocked(sess, sKey, req.SegmentIndex)
 			}
-			if startCh, ok := s.starting[key]; ok {
-				s.mu.Unlock()
-				s.coalescedWaits.Add(1)
-				select {
-				case <-startCh:
-					continue
-				case <-ctx.Done():
-					return false, 0, ctx.Err()
+			s.mu.Unlock()
+			if preemptEv != nil {
+				s.publishSeekPreempt(*preemptEv)
+			}
+			s.coalescedWaits.Add(1)
+			peer.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
+			wrote, ok, waitErr := s.streamFromActive(ctx, peer, key, writeChunk)
+			if ok {
+				return false, wrote, nil
+			}
+			if ctx.Err() != nil {
+				return false, wrote, ctx.Err()
+			}
+			if wrote > 0 {
+				if waitErr != nil {
+					return false, wrote, waitErr
 				}
+				return false, wrote, io.ErrUnexpectedEOF
+			}
+			// Peer was preempted, failed, or ended before emitting any chunk; retry cleanly.
+			_ = waitErr
+			continue
+		}
+		if startCh, ok := s.starting[key]; ok {
+			var preemptEv *seekPreemptEvent
+			if sess != nil {
+				preemptEv = s.retireObsoleteSessionLocked(sess, sKey, req.SegmentIndex)
+			}
+			s.mu.Unlock()
+			if preemptEv != nil {
+				s.publishSeekPreempt(*preemptEv)
+			}
+			s.coalescedWaits.Add(1)
+			select {
+			case <-startCh:
+				continue
+			case <-ctx.Done():
+				return false, 0, ctx.Err()
 			}
 		}
 
 		// 3. Cold start or same-session seek preemption.
+		// Anonymous / zero-session requests receive an isolated negative ephemeral
+		// session ID so concurrent SessionID==0 callers never collide on s.sessions[0]
+		// or preempt one another.
 		if sess == nil {
+			sessID := req.SessionID
+			if sessID <= 0 {
+				sessID = -int64(s.ephemeralSeq.Add(1))
+			}
 			sess = &sessionState{
-				id:    req.SessionID,
+				id:    sessID,
 				genCh: make(chan struct{}),
 			}
-			s.sessions[req.SessionID] = sess
+			s.sessions[sessID] = sess
 		}
 		isSeek := sess.stream != nil || sess.pendingCount > 0 || sess.holdsSlot
 		sess.gen++
@@ -675,9 +723,10 @@ func (s *Scheduler) StreamSegment(
 
 		oldStream := sess.stream
 		if oldStream != nil {
-			oldStream.markPreempted()
-			oldStream.cancel()
-			s.preemptions.Add(1)
+			if oldStream.markPreempted() {
+				oldStream.cancel()
+				s.preemptions.Add(1)
+			}
 		}
 
 		var myStartCh chan struct{}
@@ -828,7 +877,7 @@ func (s *Scheduler) StreamSegment(
 		if startReq.SegmentIndex < 0 {
 			startReq.SegmentIndex = 0
 		}
-		st := newActiveStream(s.baseCtx, req.SessionID, sKey, startReq.SegmentIndex)
+		st := newActiveStream(s.baseCtx, sess.id, sKey, startReq.SegmentIndex)
 		sess.stream = st
 		sess.pendingCount--
 		if sess.pendingStartCh == myPendingStartCh {
@@ -864,6 +913,9 @@ func (s *Scheduler) StreamSegment(
 // ReleaseSession immediately cancels any active stream or pending seek for
 // sessionID, waits for clean runner teardown, and returns its compute slot.
 func (s *Scheduler) ReleaseSession(sessionID int64) {
+	if sessionID <= 0 {
+		return
+	}
 	s.mu.Lock()
 	sess, ok := s.sessions[sessionID]
 	if !ok {
@@ -962,7 +1014,7 @@ func (s *Scheduler) Close() error {
 }
 
 func (s *Scheduler) publishSeekPreempt(ev seekPreemptEvent) {
-	if s.preemptPubCh == nil || ev.SessionID == 0 {
+	if s.preemptPubCh == nil || ev.SessionID <= 0 {
 		return
 	}
 	select {
@@ -993,7 +1045,7 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 	if err := json.Unmarshal(ev.Payload, &pe); err != nil {
 		return
 	}
-	if pe.SessionID == 0 || pe.NodeID == "" || pe.NodeID == s.nodeID {
+	if pe.SessionID <= 0 || pe.NodeID == "" || pe.NodeID == s.nodeID {
 		return
 	}
 
@@ -1035,9 +1087,10 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 		sess.pendingStartCh = nil
 	}
 	if preemptStream && sess.stream != nil {
-		sess.stream.markPreempted()
-		sess.stream.cancel()
-		s.preemptions.Add(1)
+		if sess.stream.markPreempted() {
+			sess.stream.cancel()
+			s.preemptions.Add(1)
+		}
 	}
 	s.mu.Unlock()
 }
@@ -1354,24 +1407,74 @@ func (s *Scheduler) streamFromActive(
 }
 
 func (s *Scheduler) advanceSessionCursorIfMatching(sessionID int64, sKey streamIdentity, segIdx int) {
-	if segIdx < 0 {
+	if sessionID <= 0 || segIdx < 0 {
 		return
 	}
 	s.mu.Lock()
 	sess := s.sessions[sessionID]
-	var st *activeStream
-	if sess != nil && sess.stream != nil && sess.stream.streamKey == sKey {
-		st = sess.stream
+	if sess == nil || sess.stream == nil || sess.stream.streamKey != sKey {
+		s.mu.Unlock()
+		return
+	}
+	st := sess.stream
+	if !st.advanceCursorIfInWindow(segIdx, s.cfg.LookaheadSegments) {
+		// Session sought outside the active stream's sequential window into cached
+		// segments; cancel/retire the obsolete stream cleanly rather than waking
+		// it to encode wasted intermediate segments.
+		if st.markPreempted() {
+			st.cancel()
+			s.preemptions.Add(1)
+		}
 	}
 	s.mu.Unlock()
-	if st != nil {
-		st.advanceCursor(segIdx)
+}
+
+// retireObsoleteSessionLocked cancels any obsolete active stream or pending
+// seek owned by sess before coalescing onto a peer's in-flight computation.
+// Caller must hold s.mu.
+func (s *Scheduler) retireObsoleteSessionLocked(sess *sessionState, targetKey streamIdentity, targetSeg int) *seekPreemptEvent {
+	if sess == nil {
+		return nil
+	}
+	retired := sess.stream != nil || sess.pendingCount > 0 || sess.pendingStartCh != nil
+	if retired {
+		sess.gen++
+		close(sess.genCh)
+		sess.genCh = make(chan struct{})
+		if sess.pendingStartCh != nil {
+			close(sess.pendingStartCh)
+			sess.pendingStartCh = nil
+		}
+		if sess.stream != nil {
+			if sess.stream.markPreempted() {
+				sess.stream.cancel()
+				s.preemptions.Add(1)
+			}
+		}
+	}
+	s.maybeReleaseSlotLocked(sess)
+	if !retired || sess.id <= 0 {
+		return nil
+	}
+	normSeg := targetSeg
+	if normSeg < 0 {
+		normSeg = 0
+	}
+	return &seekPreemptEvent{
+		NodeID:        s.nodeID,
+		SessionID:     sess.id,
+		StreamKey:     targetKey.String(),
+		TargetSegment: normSeg,
+		Gen:           sess.gen,
 	}
 }
 
-func (s *Scheduler) findCoveringPeerLocked(sKey streamIdentity, segIdx int) *activeStream {
+func (s *Scheduler) findCoveringPeerLocked(sKey streamIdentity, segIdx int, exclude *activeStream) *activeStream {
 	streams := s.byStream[sKey]
 	for st := range streams {
+		if st == exclude {
+			continue
+		}
 		if st.covers(segIdx, s.cfg.LookaheadSegments) {
 			return st
 		}

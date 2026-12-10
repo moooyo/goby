@@ -73,6 +73,7 @@ type Queue interface {
 	ClaimNext(ctx context.Context, workerID string, kinds []string, lease time.Duration) (*Job, error)
 	ExtendLease(ctx context.Context, jobID int64, workerID string, lease time.Duration) error
 	Complete(ctx context.Context, jobID int64, workerID string) error
+	Release(ctx context.Context, jobID int64, workerID string) error
 	Fail(ctx context.Context, jobID int64, workerID string, errMsg string, retryAfter time.Duration) error
 	ReclaimExpired(ctx context.Context) (int64, error)
 	ListRecent(ctx context.Context, limit int, state JobState, kind string) ([]Job, error)
@@ -85,6 +86,9 @@ type PrunableQueue interface {
 }
 
 const defaultFinishedRetention = 24 * time.Hour
+
+// shutdownReleaseTimeout bounds final Complete/Release calls during Runner.Stop.
+var shutdownReleaseTimeout = 5 * time.Second
 
 // Handler executes a single claimed job.
 type Handler func(ctx context.Context, job Job) error
@@ -358,6 +362,9 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 				r.logWarn("jobs: reclaim expired leases failed", "node_id", r.cfg.NodeID, "err", err)
 			} else if reclaimed > 0 {
 				r.signalLocalN(int(reclaimed))
+				if r.eventBus != nil {
+					_ = r.eventBus.Publish(ctx, bus.TopicJobsWakeup, map[string]any{"count": int(reclaimed)})
+				}
 			}
 
 			if r.cfg.FinishedRetention > 0 {
@@ -385,7 +392,11 @@ func (r *Runner) workerLoop(ctx context.Context, workerID string) {
 		kinds := r.registeredKinds()
 		if len(kinds) > 0 {
 			job, err := r.queue.ClaimNext(ctx, workerID, kinds, r.cfg.LeaseDuration)
-			if err == nil && job != nil {
+			if err != nil {
+				if ctx.Err() == nil {
+					r.logWarn("jobs: claim next job failed", "node_id", r.cfg.NodeID, "worker_id", workerID, "err", err)
+				}
+			} else if job != nil {
 				// Cascade-wake another idle worker in case more jobs are queued.
 				r.signalLocalN(1)
 				r.executeOne(ctx, workerID, *job)
@@ -466,12 +477,29 @@ func (r *Runner) executeOne(ctx context.Context, workerID string, job Job) {
 		return
 	}
 	if err == nil {
-		if cErr := r.queue.Complete(ctx, job.ID, workerID); cErr != nil {
+		compCtx := ctx
+		var compCancel context.CancelFunc
+		if ctx.Err() != nil {
+			compCtx, compCancel = context.WithTimeout(context.Background(), shutdownReleaseTimeout)
+		}
+		if cErr := r.queue.Complete(compCtx, job.ID, workerID); cErr != nil {
 			r.logWarn("jobs: complete job failed", "job_id", job.ID, "kind", job.Kind, "worker_id", workerID, "err", cErr)
+		}
+		if compCancel != nil {
+			compCancel()
 		}
 		return
 	}
-	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, ctx.Err())) {
+		relCtx, relCancel := context.WithTimeout(context.Background(), shutdownReleaseTimeout)
+		if rErr := r.queue.Release(relCtx, job.ID, workerID); rErr != nil {
+			if !errors.Is(rErr, ErrLeaseLost) {
+				r.logWarn("jobs: release job on shutdown failed", "job_id", job.ID, "kind", job.Kind, "worker_id", workerID, "err", rErr)
+			}
+		} else if r.eventBus != nil {
+			_ = r.eventBus.Publish(relCtx, bus.TopicJobsWakeup, map[string]any{"kind": job.Kind, "job_id": job.ID})
+		}
+		relCancel()
 		return
 	}
 	backoff := r.cfg.RetryBaseDelay * time.Duration(1<<min(job.Attempts, 5))

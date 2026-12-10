@@ -175,8 +175,9 @@ func LoadMigrations() ([]Migration, error) {
 }
 
 // Migrate applies all pending clean-room schema migrations idempotently under a
-// PostgreSQL transaction-scoped advisory lock so homogeneous nodes racing at
-// startup coordinate safely without a dedicated leader process.
+// session-level PostgreSQL advisory lock on a dedicated connection with
+// statement_timeout disabled so large backfills never fail under the 15s
+// foreground timeout. Each pending migration executes in its own transaction.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return errors.New("pg: nil pool")
@@ -187,16 +188,45 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	const migrationLockKey int64 = 0x676f6279_6d696772 // "gobymigr"
 
-	tx, err := pool.Begin(ctx)
+	conn, err := pool.Acquire(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("acquire migration connection: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	var (
+		timeoutDisabled bool
+		lockHeld        bool
+	)
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		dirty := false
+		if lockHeld {
+			if _, unlockErr := conn.Exec(cleanCtx, "SELECT pg_advisory_unlock($1)", migrationLockKey); unlockErr != nil {
+				dirty = true
+			}
+		}
+		if timeoutDisabled && !dirty {
+			if _, resetErr := conn.Exec(cleanCtx, "RESET statement_timeout"); resetErr != nil {
+				dirty = true
+			}
+		}
+		if dirty {
+			_ = conn.Conn().Close(cleanCtx)
+		}
+		conn.Release()
+	}()
 
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", migrationLockKey); err != nil {
+	if _, err := conn.Exec(ctx, "SET statement_timeout = 0"); err != nil {
+		return fmt.Errorf("disable migration statement_timeout: %w", err)
+	}
+	timeoutDisabled = true
+
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", migrationLockKey); err != nil {
 		return fmt.Errorf("acquire migration lock: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `
+	lockHeld = true
+
+	if _, err := conn.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS goby_schema_migrations (
 			version INTEGER PRIMARY KEY,
 			applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -205,7 +235,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 
 	applied := make(map[int]bool)
-	rows, err := tx.Query(ctx, "SELECT version FROM goby_schema_migrations")
+	rows, err := conn.Query(ctx, "SELECT version FROM goby_schema_migrations")
 	if err != nil {
 		return err
 	}
@@ -226,12 +256,28 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 		if applied[m.Version] {
 			continue
 		}
-		if _, err := tx.Exec(ctx, m.SQL); err != nil {
-			return fmt.Errorf("apply migration %s: %w", m.Name, err)
-		}
-		if _, err := tx.Exec(ctx, "INSERT INTO goby_schema_migrations (version) VALUES ($1)", m.Version); err != nil {
-			return fmt.Errorf("record migration %s: %w", m.Name, err)
+		if err := applyMigrationTx(ctx, conn, m); err != nil {
+			return err
 		}
 	}
-	return tx.Commit(ctx)
+	return nil
+}
+
+func applyMigrationTx(ctx context.Context, conn *pgxpool.Conn, m Migration) error {
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin migration %s: %w", m.Name, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, m.SQL); err != nil {
+		return fmt.Errorf("apply migration %s: %w", m.Name, err)
+	}
+	if _, err := tx.Exec(ctx, "INSERT INTO goby_schema_migrations (version) VALUES ($1)", m.Version); err != nil {
+		return fmt.Errorf("record migration %s: %w", m.Name, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit migration %s: %w", m.Name, err)
+	}
+	return nil
 }

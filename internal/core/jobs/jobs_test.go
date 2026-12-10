@@ -1,9 +1,14 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,9 +42,9 @@ func TestRunnerEventDrivenWakeupAndDedup(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	r.Start(ctx)
-	defer r.Stop()
 
+	// Enqueue and verify queued dedup before starting workers so id1 stays queued
+	// for the duplicate check (running jobs deliberately allow 1 queued follow-up).
 	id1, ok1, err := r.Enqueue(ctx, EnqueueRequest{
 		Kind:        KindLibraryScan,
 		ResourceKey: "lib:1",
@@ -48,7 +53,7 @@ func TestRunnerEventDrivenWakeupAndDedup(t *testing.T) {
 	if err != nil || !ok1 || id1 <= 0 {
 		t.Fatalf("Enqueue 1: id=%d ok=%v err=%v", id1, ok1, err)
 	}
-	// Duplicate active job for same (kind, resource_key) must deduplicate.
+	// Duplicate queued job for same (kind, resource_key) must deduplicate.
 	_, ok2, err := r.Enqueue(ctx, EnqueueRequest{
 		Kind:        KindLibraryScan,
 		ResourceKey: "lib:1",
@@ -56,6 +61,9 @@ func TestRunnerEventDrivenWakeupAndDedup(t *testing.T) {
 	if err != nil || ok2 {
 		t.Fatalf("expected dedup ok2=false, got ok2=%v err=%v", ok2, err)
 	}
+
+	r.Start(ctx)
+	defer r.Stop()
 
 	// Trigger wakeup after retry delay for the second attempt.
 	time.Sleep(40 * time.Millisecond)
@@ -491,5 +499,259 @@ func TestMemoryQueueListRecentFiltersAndOrdering(t *testing.T) {
 	limited, err := q.ListRecent(ctx, 1, "", "")
 	if err != nil || len(limited) != 1 {
 		t.Fatalf("ListRecent limit=1 = (%d, %v), want 1", len(limited), err)
+	}
+}
+
+func TestEnqueueWhileRunningQueuesOneFollowUp(t *testing.T) {
+	ctx := context.Background()
+	q := NewMemoryQueue()
+
+	id1, ok1, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:42"})
+	if err != nil || !ok1 {
+		t.Fatalf("Enqueue 1: ok=%v err=%v", ok1, err)
+	}
+	claimed, err := q.ClaimNext(ctx, "w1", []string{KindLibraryScan}, time.Minute)
+	if err != nil || claimed == nil || claimed.ID != id1 {
+		t.Fatalf("ClaimNext: j=%+v err=%v", claimed, err)
+	}
+
+	// While job 1 is running, a rescan/webhook MUST queue 1 pending follow-up job.
+	id2, ok2, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:42"})
+	if err != nil || !ok2 || id2 == id1 {
+		t.Fatalf("Enqueue while running: id2=%d ok2=%v err=%v (want inserted=true, new id)", id2, ok2, err)
+	}
+
+	// A 3rd enqueue while job 2 is already queued MUST deduplicate cleanly.
+	_, ok3, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:42"})
+	if err != nil || ok3 {
+		t.Fatalf("Enqueue 3rd duplicate while follow-up queued: ok3=%v err=%v (want ok3=false)", ok3, err)
+	}
+
+	// Failing job 1 while follow-up job 2 is queued must not violate queued-only uniqueness.
+	if err := q.Fail(ctx, id1, "w1", "transient error", time.Second); err != nil {
+		t.Fatalf("Fail job 1 with queued follow-up: %v", err)
+	}
+	queued, err := q.ListRecent(ctx, 10, StateQueued, KindLibraryScan)
+	if err != nil || len(queued) != 1 || queued[0].ID != id2 {
+		t.Fatalf("expected exactly 1 queued follow-up job %d, got %+v err=%v", id2, queued, err)
+	}
+}
+
+func TestRunnerGracefulStopRequeuesCanceledJobImmediately(t *testing.T) {
+	q := NewMemoryQueue()
+	b := bus.NewMemoryBus("node-stop")
+	defer b.Close()
+
+	var wakeupCount atomic.Int64
+	unsub := b.Subscribe(bus.TopicJobsWakeup, func(_ context.Context, _ bus.Event) {
+		wakeupCount.Add(1)
+	})
+	defer unsub()
+
+	r := NewRunner(q, b, RunnerConfig{
+		NodeID:           "node-stop",
+		Concurrency:      1,
+		LeaseDuration:    2 * time.Minute, // long lease proves requeue is immediate, not expiry
+		FallbackInterval: time.Hour,
+	})
+
+	started := make(chan int64, 1)
+	r.Register(KindLibraryScan, func(jobCtx context.Context, j Job) error {
+		started <- j.ID
+		<-jobCtx.Done()
+		return jobCtx.Err()
+	})
+
+	ctx := context.Background()
+	r.Start(ctx)
+
+	id, ok, err := r.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:graceful"})
+	if err != nil || !ok {
+		t.Fatalf("Enqueue: ok=%v err=%v", ok, err)
+	}
+	select {
+	case got := <-started:
+		if got != id {
+			t.Fatalf("started job %d, want %d", got, id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for job to start")
+	}
+
+	// Stop runner while job is in-flight: must release job back to queued immediately
+	// without burning an attempt.
+	r.Stop()
+
+	q.mu.Lock()
+	j := q.jobs[id]
+	gotState := j.State
+	gotOwner := j.LeaseOwner
+	gotLease := j.LeaseUntil
+	gotAttempts := j.Attempts
+	q.mu.Unlock()
+
+	if gotState != StateQueued {
+		t.Fatalf("job state after Stop() = %q, want %q", gotState, StateQueued)
+	}
+	if gotOwner != "" || !gotLease.IsZero() {
+		t.Fatalf("lease not cleared after Stop(): owner=%q until=%v", gotOwner, gotLease)
+	}
+	if gotAttempts != 0 {
+		t.Fatalf("attempts = %d after graceful Stop(), want 0 (must not burn attempt)", gotAttempts)
+	}
+
+	// Another node can immediately claim the released job without waiting 2 minutes.
+	reclaimed, err := q.ClaimNext(ctx, "peer-node-w0", []string{KindLibraryScan}, time.Minute)
+	if err != nil || reclaimed == nil || reclaimed.ID != id {
+		t.Fatalf("peer ClaimNext after Stop() = (%+v, %v), want job %d", reclaimed, err, id)
+	}
+	if wakeupCount.Load() < 2 {
+		t.Fatalf("expected wakeup publish on Enqueue and Release (count >= 2), got %d", wakeupCount.Load())
+	}
+}
+
+func TestMaintenanceReclaimPublishesBusWakeup(t *testing.T) {
+	ctx := context.Background()
+	q := NewMemoryQueue()
+	b := bus.NewMemoryBus("node-reclaim")
+	defer b.Close()
+
+	// Seed a running job whose lease is already expired.
+	id, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindMediaAnalysis, ResourceKey: "asset:expired"})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if _, err := q.ClaimNext(ctx, "dead-node-w0", []string{KindMediaAnalysis}, time.Second); err != nil {
+		t.Fatalf("ClaimNext: %v", err)
+	}
+	q.mu.Lock()
+	q.jobs[id].LeaseUntil = time.Now().UTC().Add(-time.Minute)
+	q.mu.Unlock()
+
+	wakeupCh := make(chan int, 4)
+	unsub := b.Subscribe(bus.TopicJobsWakeup, func(_ context.Context, ev bus.Event) {
+		var p struct {
+			Count int `json:"count"`
+		}
+		if err := json.Unmarshal(ev.Payload, &p); err == nil && p.Count > 0 {
+			wakeupCh <- p.Count
+		}
+	})
+	defer unsub()
+
+	r := NewRunner(q, b, RunnerConfig{
+		NodeID:              "node-reclaim",
+		Concurrency:         1,
+		FallbackInterval:    time.Hour,
+		MaintenanceInterval: 20 * time.Millisecond,
+	})
+	// Do not register KindMediaAnalysis on this node so it only runs maintenance
+	// and publishes TopicJobsWakeup for idle peer nodes.
+	r.Start(ctx)
+	defer r.Stop()
+
+	select {
+	case cnt := <-wakeupCh:
+		if cnt != 1 {
+			t.Fatalf("reclaim wakeup count = %d, want 1", cnt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for bus.TopicJobsWakeup after ReclaimExpired")
+	}
+}
+
+type failingClaimQueue struct {
+	*MemoryQueue
+	claimErr error
+}
+
+func (f *failingClaimQueue) ClaimNext(_ context.Context, _ string, _ []string, _ time.Duration) (*Job, error) {
+	return nil, f.claimErr
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func TestWorkerLogsClaimNextError(t *testing.T) {
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	fq := &failingClaimQueue{
+		MemoryQueue: NewMemoryQueue(),
+		claimErr:    errors.New("pg connection reset"),
+	}
+	r := NewRunner(fq, nil, RunnerConfig{
+		NodeID:              "node-log",
+		Concurrency:         1,
+		FallbackInterval:    20 * time.Millisecond,
+		MaintenanceInterval: time.Hour,
+		Logger:              logger,
+	})
+	r.Register(KindLibraryScan, func(_ context.Context, _ Job) error { return nil })
+
+	r.Start(context.Background())
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logBuf.String(), "pg connection reset") {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	r.Stop()
+
+	if !strings.Contains(logBuf.String(), "claim next job failed") || !strings.Contains(logBuf.String(), "pg connection reset") {
+		t.Fatalf("expected ClaimNext error to be logged, got logs: %q", logBuf.String())
+	}
+}
+
+func TestPGQueueSQLUsesServerSideNowAndQueuedDedup(t *testing.T) {
+	for name, sql := range map[string]string{
+		"Enqueue":        pgEnqueueSQL,
+		"EnqueueBatch":   pgEnqueueBatchSQL,
+		"ClaimNext":      pgClaimNextSQL,
+		"ExtendLease":    pgExtendLeaseSQL,
+		"Fail":           pgFailSQL,
+		"PruneFinished":  pgPruneFinishedSQL,
+		"ReclaimExpired": pgReclaimExpiredSQL,
+		"Release":        pgReleaseSQL,
+	} {
+		if !strings.Contains(sql, "now()") {
+			t.Errorf("%s SQL must use PostgreSQL server-side now()", name)
+		}
+	}
+	for name, sql := range map[string]string{
+		"ClaimNext":     pgClaimNextSQL,
+		"ExtendLease":   pgExtendLeaseSQL,
+		"Fail":          pgFailSQL,
+		"PruneFinished": pgPruneFinishedSQL,
+	} {
+		if !strings.Contains(sql, "interval '1 second'") {
+			t.Errorf("%s SQL must use PostgreSQL interval arithmetic", name)
+		}
+	}
+	for name, sql := range map[string]string{
+		"Enqueue":      pgEnqueueSQL,
+		"EnqueueBatch": pgEnqueueBatchSQL,
+	} {
+		if !strings.Contains(sql, "WHERE state = 'queued'") {
+			t.Errorf("%s SQL must deduplicate on WHERE state = 'queued'", name)
+		}
+		if strings.Contains(sql, "WHERE state IN ('queued', 'running')") {
+			t.Errorf("%s SQL must not deduplicate running jobs", name)
+		}
 	}
 }

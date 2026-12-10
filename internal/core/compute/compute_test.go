@@ -2722,3 +2722,359 @@ func TestSchedulerMidSegmentSeekPreemptionDoesNotPolluteCache(t *testing.T) {
 		t.Fatalf("seg10 cache = %q err=%v, want %q", gotCached, cerr, runner.seekChunk)
 	}
 }
+
+func TestSchedulerCachedSeekFarAheadRetiresObsoleteStreamWithoutRunaway(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := newSyntheticStreamRunner(600, 1*time.Millisecond)
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:      4,
+		QueueTimeout:      500 * time.Millisecond,
+		SeekDebounce:      5 * time.Millisecond,
+		LookaheadSegments: 6,
+		IdleTimeout:       5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	baseReq := SegmentRequest{
+		SessionID:      101,
+		AssetID:        42,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "muxed",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+
+	if _, err := sched.FetchSegment(ctx, baseReq); err != nil {
+		t.Fatalf("FetchSegment(0): %v", err)
+	}
+
+	// Wait for stream to pause at lookahead watermark seg 6.
+	deadline := time.Now().Add(2 * time.Second)
+	for runner.maxEmitted(101) < 6 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := runner.maxEmitted(101); got != 6 {
+		t.Fatalf("expected backpressure pause at seg 6, got %d", got)
+	}
+
+	// Pre-populate seg/500 in shared segcache (warm hit far outside sequential window).
+	seg500Payload := []byte("cached-seg-500")
+	if err := cache.Put(ctx, baseReq.CacheKey(500), seg500Payload); err != nil {
+		t.Fatalf("cache.Put(500): %v", err)
+	}
+
+	seekReq := baseReq
+	seekReq.SegmentIndex = 500
+	var gotBuf bytes.Buffer
+	fromCache, _, err := sched.StreamSegment(ctx, seekReq, func(chunk []byte) error {
+		_, _ = gotBuf.Write(chunk)
+		return nil
+	})
+	if err != nil || !fromCache || !bytes.Equal(gotBuf.Bytes(), seg500Payload) {
+		t.Fatalf("StreamSegment(500) = (fromCache=%v data=%q err=%v), want cached %q", fromCache, gotBuf.Bytes(), err, seg500Payload)
+	}
+
+	// The obsolete stream at seg 6 MUST be retired (0 active runners, 0 used slots)
+	// and MUST NOT wake up to encode wasted segments 7..506!
+	deadline = time.Now().Add(2 * time.Second)
+	for (runner.active.Load() != 0 || sched.Stats().UsedSlots != 0) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if active := runner.active.Load(); active != 0 {
+		t.Fatalf("expected obsolete stream to be retired (active=0), got %d", active)
+	}
+	if used := sched.Stats().UsedSlots; used != 0 {
+		t.Fatalf("expected obsolete stream's compute slot to be released (UsedSlots=0), got %d", used)
+	}
+	if maxEm := runner.maxEmitted(101); maxEm > 6 {
+		t.Fatalf("cached seek far ahead triggered runaway encoding past watermark 6: maxEmitted=%d", maxEm)
+	}
+}
+
+type multiAssetGatedRunner struct {
+	mu          sync.Mutex
+	starts      atomic.Int64
+	startedCh   chan int64
+	releaseGate chan struct{}
+}
+
+func (r *multiAssetGatedRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	r.starts.Add(1)
+	if r.startedCh != nil {
+		r.startedCh <- req.AssetID
+	}
+	select {
+	case <-r.releaseGate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := emit(-1, []byte(fmt.Sprintf("init:%d", req.AssetID))); err != nil {
+		return err
+	}
+	return emit(req.SegmentIndex, []byte(fmt.Sprintf("seg:%d:%d", req.AssetID, req.SegmentIndex)))
+}
+
+func TestSchedulerZeroSessionConcurrentRequestsDoNotPreemptEachOther(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := &multiAssetGatedRunner{
+		startedCh:   make(chan int64, 4),
+		releaseGate: make(chan struct{}),
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:      4,
+		QueueTimeout:      time.Second,
+		SeekDebounce:      -1,
+		LookaheadSegments: 4,
+		IdleTimeout:       time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	reqA := SegmentRequest{
+		SessionID:      0,
+		AssetID:        1001,
+		MediaRevision:  1,
+		ProfileHash:    "720p",
+		Track:          "muxed",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+	reqB := reqA
+	reqB.AssetID = 1002
+
+	type result struct {
+		data []byte
+		err  error
+	}
+	resA := make(chan result, 1)
+	resB := make(chan result, 1)
+	resACoalesced := make(chan result, 1)
+
+	go func() {
+		d, e := sched.FetchSegment(ctx, reqA)
+		resA <- result{d, e}
+	}()
+	go func() {
+		d, e := sched.FetchSegment(ctx, reqB)
+		resB <- result{d, e}
+	}()
+
+	// Wait until BOTH SessionID==0 streams are concurrently active in the runner.
+	seen := make(map[int64]bool)
+	for len(seen) < 2 {
+		select {
+		case aid := <-runner.startedCh:
+			seen[aid] = true
+		case <-time.After(2 * time.Second):
+			t.Fatalf("expected 2 concurrent SessionID==0 runners to start without preempting each other; saw %v", seen)
+		}
+	}
+
+	// A third concurrent SessionID==0 request for the SAME (AssetID=1001, seg 0)
+	// must coalesce cleanly onto reqA's active stream (no 3rd runner start).
+	go func() {
+		d, e := sched.FetchSegment(ctx, reqA)
+		resACoalesced <- result{d, e}
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Calling ReleaseSession(0) must be a safe no-op and not kill active zero-session streams.
+	sched.ReleaseSession(0)
+
+	close(runner.releaseGate)
+
+	rA := <-resA
+	rB := <-resB
+	rA2 := <-resACoalesced
+	if rA.err != nil || string(rA.data) != "seg:1001:0" {
+		t.Fatalf("reqA = (%q, %v), want seg:1001:0", rA.data, rA.err)
+	}
+	if rB.err != nil || string(rB.data) != "seg:1002:0" {
+		t.Fatalf("reqB = (%q, %v), want seg:1002:0", rB.data, rB.err)
+	}
+	if rA2.err != nil || string(rA2.data) != "seg:1001:0" {
+		t.Fatalf("reqA coalesced = (%q, %v), want seg:1001:0", rA2.data, rA2.err)
+	}
+	if starts := runner.starts.Load(); starts != 2 {
+		t.Fatalf("runner starts = %d, want 2 (2 distinct assets, 3rd coalesced)", starts)
+	}
+	if stats := sched.Stats(); stats.Preemptions != 0 {
+		t.Fatalf("SessionID==0 requests must not preempt each other; got Preemptions=%d", stats.Preemptions)
+	}
+}
+
+type perSegGatedRunner struct {
+	starts      atomic.Int64
+	seg50Ready  chan struct{}
+	seg50Gate   chan struct{}
+	seg0Started chan struct{}
+	seg0Done    chan struct{}
+}
+
+func (r *perSegGatedRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	r.starts.Add(1)
+	if err := emit(-1, []byte("init")); err != nil {
+		return err
+	}
+	if req.SegmentIndex == 0 {
+		defer close(r.seg0Done)
+		select {
+		case r.seg0Started <- struct{}{}:
+		default:
+		}
+		for seg := 0; seg < 10; seg++ {
+			if err := emit(seg, []byte(fmt.Sprintf("seg:%d", seg))); err != nil {
+				return err
+			}
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	// seg 50: hold in-flight until test releases seg50Gate so Session A can coalesce onto it.
+	select {
+	case r.seg50Ready <- struct{}{}:
+	default:
+	}
+	select {
+	case <-r.seg50Gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return emit(req.SegmentIndex, []byte(fmt.Sprintf("seg:%d", req.SegmentIndex)))
+}
+
+func TestSchedulerSlotHolderCoalescesOntoPeerInFlightStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := &perSegGatedRunner{
+		seg50Ready:  make(chan struct{}, 1),
+		seg50Gate:   make(chan struct{}),
+		seg0Started: make(chan struct{}, 1),
+		seg0Done:    make(chan struct{}),
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:      4,
+		QueueTimeout:      time.Second,
+		SeekDebounce:      5 * time.Millisecond,
+		LookaheadSegments: 4,
+		IdleTimeout:       5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	baseReq := SegmentRequest{
+		AssetID:        77,
+		MediaRevision:  1,
+		ProfileHash:    "1080p",
+		Track:          "muxed",
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+
+	// Session A (101) acquires a pool slot on seg 0.
+	reqA0 := baseReq
+	reqA0.SessionID = 101
+	reqA0.SegmentIndex = 0
+	if _, err := sched.FetchSegment(ctx, reqA0); err != nil {
+		t.Fatalf("Session A FetchSegment(0): %v", err)
+	}
+	<-runner.seg0Started
+	if used := sched.Stats().UsedSlots; used != 1 {
+		t.Fatalf("expected 1 used slot for Session A, got %d", used)
+	}
+
+	// Session B (202) starts an in-flight stream on seg 50 (blocked on seg50Gate).
+	reqB50 := baseReq
+	reqB50.SessionID = 202
+	reqB50.SegmentIndex = 50
+	bDone := make(chan struct {
+		data []byte
+		err  error
+	}, 1)
+	go func() {
+		d, e := sched.FetchSegment(ctx, reqB50)
+		bDone <- struct {
+			data []byte
+			err  error
+		}{d, e}
+	}()
+	<-runner.seg50Ready
+
+	// Session A (currently holding a slot on seg 0) seeks to seg 50!
+	// It MUST retire its obsolete seg 0 stream and coalesce onto Session B's
+	// in-flight seg 50 stream instead of starting a 3rd duplicate runner.
+	reqA50 := baseReq
+	reqA50.SessionID = 101
+	reqA50.SegmentIndex = 50
+	aDone := make(chan struct {
+		data []byte
+		err  error
+	}, 1)
+	go func() {
+		d, e := sched.FetchSegment(ctx, reqA50)
+		aDone <- struct {
+			data []byte
+			err  error
+		}{d, e}
+	}()
+
+	// Obsolete seg 0 stream must be canceled immediately.
+	select {
+	case <-runner.seg0Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Session A's obsolete seg 0 stream to be canceled when coalescing onto peer")
+	}
+
+	// Wait for obsolete slot to be returned so only Session B's 1 slot remains in use.
+	deadline := time.Now().Add(2 * time.Second)
+	for sched.Stats().UsedSlots != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if used := sched.Stats().UsedSlots; used != 1 {
+		t.Fatalf("expected UsedSlots=1 after Session A retired its obsolete stream, got %d", used)
+	}
+
+	close(runner.seg50Gate)
+
+	resA := <-aDone
+	resB := <-bDone
+	if resA.err != nil || string(resA.data) != "seg:50" {
+		t.Fatalf("Session A seek to seg 50 = (%q, %v), want seg:50", resA.data, resA.err)
+	}
+	if resB.err != nil || string(resB.data) != "seg:50" {
+		t.Fatalf("Session B seg 50 = (%q, %v), want seg:50", resB.data, resB.err)
+	}
+	if starts := runner.starts.Load(); starts != 2 {
+		t.Fatalf("expected 2 total runner starts (no duplicate transcode for seg 50), got %d", starts)
+	}
+	if coalesced := sched.Stats().CoalescedWaits; coalesced < 1 {
+		t.Fatalf("expected CoalescedWaits >= 1, got %d", coalesced)
+	}
+}
