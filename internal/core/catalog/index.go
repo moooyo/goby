@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"container/list"
 	"context"
 	"maps"
 	"math"
@@ -36,17 +35,19 @@ type IndexConfig struct {
 
 // IndexStats reports live operational metrics for the sharded CQRS Index.
 type IndexStats struct {
-	LoadedShards     int
-	DegradedShards   int
-	TotalItems       int
-	MemoryBytes      int64
-	UserStateBytes   int64
-	DetailCacheBytes int64
-	TotalMemoryBytes int64
-	MaxMemoryBytes   int64
-	CachedUsers      int
-	PatchCount       int64
-	RebuildCount     int64
+	LoadedShards      int
+	CoreOnlyShards    int
+	DegradedShards    int
+	TotalItems        int
+	MemoryBytes       int64
+	SearchMemoryBytes int64
+	UserStateBytes    int64
+	DetailCacheBytes  int64
+	TotalMemoryBytes  int64
+	MaxMemoryBytes    int64
+	CachedUsers       int
+	PatchCount        int64
+	RebuildCount      int64
 }
 
 // DefaultIndexConfig returns production defaults for Index.
@@ -64,27 +65,79 @@ type eulerInterval struct {
 	tout int32
 }
 
-const kindCountSlots = 8
+const (
+	kindCodeMovie uint8 = iota
+	kindCodeSeries
+	kindCodeSeason
+	kindCodeEpisode
+	kindCodeAlbum
+	kindCodeTrack
+	kindCodeOther
+	kindCodeCustom
+	kindCountSlots = 8
+)
 
-func kindSlot(k ItemKind) int {
+var canonicalKinds = [7]ItemKind{
+	KindMovie,
+	KindSeries,
+	KindSeason,
+	KindEpisode,
+	KindAlbum,
+	KindTrack,
+	KindOther,
+}
+
+func kindCodeFor(k ItemKind) uint8 {
 	switch k {
 	case KindMovie:
-		return 0
+		return kindCodeMovie
 	case KindSeries:
-		return 1
+		return kindCodeSeries
 	case KindSeason:
-		return 2
+		return kindCodeSeason
 	case KindEpisode:
-		return 3
+		return kindCodeEpisode
 	case KindAlbum:
-		return 4
+		return kindCodeAlbum
 	case KindTrack:
-		return 5
+		return kindCodeTrack
 	case KindOther:
-		return 6
+		return kindCodeOther
 	default:
-		return 7
+		return kindCodeCustom
 	}
+}
+
+func kindSlot(k ItemKind) int {
+	return int(kindCodeFor(k))
+}
+
+// compactItem is a pointer-free (noscan) 128-byte item record stored inside libraryShard.
+// All variable-length text is packed into sh.arena (stringArena), reducing GC pointers
+// from ~10 per item to 0 per item.
+type compactItem struct {
+	id              int64
+	addedAtUnix     int64
+	durationMS      int64
+	seriesID        int64
+	parentID        int64
+	title           arenaSpan
+	sortTitle       arenaSpan
+	originalTitle   arenaSpan
+	premiereDate    arenaSpan
+	posterBlobKey   arenaSpan
+	backdropBlobKey arenaSpan
+	normTitle       arenaSpan
+	normOrigTitle   arenaSpan
+	groupNum        int32
+	itemNum         int32
+	communityRating float32
+	tagOff          uint32
+	tagLen          uint16
+	releaseYear     int16
+	parentalRating  int16
+	kindCode        uint8
+	_               uint8
 }
 
 // libraryShard is an immutable copy-on-write CQRS snapshot for a single library.
@@ -93,14 +146,18 @@ type libraryShard struct {
 	generation     uint64
 	library        LibraryView
 	degraded       bool
+	searchDegraded bool
+	coreBytes      int64
+	searchBytes    int64
 	estimatedBytes int64
 	lastAccessUnix atomic.Int64
 
-	items          []ItemSummary
-	normTitles     []string
-	normOrigTitles []string
-	byID           map[int64]int32
-	kindCounts     [kindCountSlots]int
+	arena       stringArena
+	items       []compactItem
+	tagSpans    []arenaSpan
+	customKinds map[int32]arenaSpan // nil unless non-canonical ItemKind is present
+	byID        int64Int32Map
+	kindCounts  [kindCountSlots]int
 
 	// Compact pre-sorted index slices (4 bytes per entry).
 	bySortTitle      []int32
@@ -110,19 +167,21 @@ type libraryShard struct {
 	byRatingDesc     []int32
 	ratingNonZero    int
 
-	// Tree adjacency and Euler-Tour intervals.
+	// Tree adjacency (CSR) and Euler-Tour intervals (pointer-free flat tables).
 	seriesIndices    []int32
-	seasonsBySeries  map[int64][]int32
-	episodesByParent map[int64][]int32
-	episodesBySeries map[int64][]int32
-	tracksByAlbum    map[int64][]int32
-	eulerByID        map[int64]eulerInterval
+	seasonsBySeries  csrInt32Index
+	episodesByParent csrInt32Index
+	episodesBySeries csrInt32Index
+	tracksByAlbum    csrInt32Index
+	eulerByID        int64EulerMap
 	leafItemIDs      []int64
 	leafItemIdx      []int32
-	leafPosByID      map[int64]int32
+	leafPosByID      int64Int32Map
 
-	// Compact EN + CJK bigram/trigram inverted index (sorted item indices).
-	ngrams map[string][]int32
+	// Search Tier: compact CSR inverted index + small immutable CoW delta overlay.
+	// Both are nil when searchDegraded == true.
+	searchIdx   *ngramCSR
+	searchDelta *searchDeltaOverlay
 }
 
 func cloneShardShell(old *libraryShard) *libraryShard {
@@ -130,10 +189,14 @@ func cloneShardShell(old *libraryShard) *libraryShard {
 		generation:       old.generation,
 		library:          old.library,
 		degraded:         old.degraded,
+		searchDegraded:   old.searchDegraded,
+		coreBytes:        old.coreBytes,
+		searchBytes:      old.searchBytes,
 		estimatedBytes:   old.estimatedBytes,
+		arena:            old.arena,
 		items:            old.items,
-		normTitles:       old.normTitles,
-		normOrigTitles:   old.normOrigTitles,
+		tagSpans:         old.tagSpans,
+		customKinds:      old.customKinds,
 		byID:             old.byID,
 		kindCounts:       old.kindCounts,
 		bySortTitle:      old.bySortTitle,
@@ -151,10 +214,19 @@ func cloneShardShell(old *libraryShard) *libraryShard {
 		leafItemIDs:      old.leafItemIDs,
 		leafItemIdx:      old.leafItemIdx,
 		leafPosByID:      old.leafPosByID,
-		ngrams:           old.ngrams,
+		searchIdx:        old.searchIdx,
+		searchDelta:      old.searchDelta,
 	}
 	next.lastAccessUnix.Store(old.lastAccessUnix.Load())
 	return next
+}
+
+func (sh *libraryShard) dropSearchTier() {
+	sh.searchIdx = nil
+	sh.searchDelta = nil
+	sh.searchDegraded = true
+	sh.searchBytes = 0
+	sh.estimatedBytes = sh.coreBytes
 }
 
 func (sh *libraryShard) kindCount(k ItemKind) (int, bool) {
@@ -165,9 +237,125 @@ func (sh *libraryShard) kindCount(k ItemKind) (int, bool) {
 	return sh.kindCounts[slot], true
 }
 
+func (sh *libraryShard) itemKind(pos int32) ItemKind {
+	c := sh.items[pos].kindCode
+	if c < 7 {
+		return canonicalKinds[c]
+	}
+	if sh.customKinds != nil {
+		if sp, ok := sh.customKinds[pos]; ok {
+			return ItemKind(sh.arena.Get(sp))
+		}
+	}
+	return ""
+}
+
+func (sh *libraryShard) itemTitle(pos int32) string {
+	return sh.arena.Get(sh.items[pos].title)
+}
+
+func (sh *libraryShard) itemSortTitle(pos int32) string {
+	return sh.arena.Get(sh.items[pos].sortTitle)
+}
+
+func (sh *libraryShard) itemOriginalTitle(pos int32) string {
+	return sh.arena.Get(sh.items[pos].originalTitle)
+}
+
+func (sh *libraryShard) itemPremiereDate(pos int32) string {
+	return sh.arena.Get(sh.items[pos].premiereDate)
+}
+
+func (sh *libraryShard) itemNormTitle(pos int32) string {
+	return sh.arena.Get(sh.items[pos].normTitle)
+}
+
+func (sh *libraryShard) itemNormOrigTitle(pos int32) string {
+	return sh.arena.Get(sh.items[pos].normOrigTitle)
+}
+
+func (sh *libraryShard) materializeItem(pos int32) ItemSummary {
+	it := &sh.items[pos]
+	var tags []string
+	if it.tagLen > 0 {
+		tags = make([]string, it.tagLen)
+		base := int(it.tagOff)
+		for i := 0; i < int(it.tagLen); i++ {
+			tags[i] = sh.arena.Get(sh.tagSpans[base+i])
+		}
+	}
+	return ItemSummary{
+		ID:              it.id,
+		LibraryID:       sh.library.ID,
+		Kind:            sh.itemKind(pos),
+		Title:           sh.arena.Get(it.title),
+		SortTitle:       sh.arena.Get(it.sortTitle),
+		OriginalTitle:   sh.arena.Get(it.originalTitle),
+		ReleaseYear:     it.releaseYear,
+		PremiereDate:    sh.arena.Get(it.premiereDate),
+		ParentalRating:  it.parentalRating,
+		CommunityRating: it.communityRating,
+		AddedAtUnix:     it.addedAtUnix,
+		PosterBlobKey:   sh.arena.Get(it.posterBlobKey),
+		BackdropBlobKey: sh.arena.Get(it.backdropBlobKey),
+		DurationMS:      it.durationMS,
+		SeriesID:        it.seriesID,
+		ParentID:        it.parentID,
+		GroupNum:        it.groupNum,
+		ItemNum:         it.itemNum,
+		Tags:            tags,
+	}
+}
+
+// allowsCompactItem evaluates UserAccess directly against a compactItem in sh
+// without materializing an ItemSummary or allocating a tag slice.
+func allowsCompactItem(access UserAccess, sh *libraryShard, pos int32) bool {
+	if !access.AllowsLibrary(sh.library.ID) {
+		return false
+	}
+	it := &sh.items[pos]
+	if access.MaxParentalRating != nil && it.parentalRating > *access.MaxParentalRating {
+		return false
+	}
+	if len(access.BlockedTags) > 0 && it.tagLen > 0 {
+		base := int(it.tagOff)
+		for i := 0; i < int(it.tagLen); i++ {
+			tag := sh.arena.Get(sh.tagSpans[base+i])
+			for _, blocked := range access.BlockedTags {
+				if strings.EqualFold(tag, blocked) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (sh *libraryShard) lookupGram(gram string) []int32 {
+	if sh.searchDegraded {
+		return nil
+	}
+	return sh.searchDelta.LookupMerged(sh.searchIdx, gram)
+}
+
+func compactTagsEqual(sh *libraryShard, pos int32, tags []string) bool {
+	it := &sh.items[pos]
+	if int(it.tagLen) != len(tags) {
+		return false
+	}
+	base := int(it.tagOff)
+	for i, tag := range tags {
+		if sh.arena.Get(sh.tagSpans[base+i]) != tag {
+			return false
+		}
+	}
+	return true
+}
+
 // Index is a per-library sharded Copy-on-Write CQRS index with an explicit RAM
-// budget, cold-shard LRU eviction, Euler-Tour subtree progress counters, EN+CJK
-// N-gram search, and an active-user LRU playstate cache with lazy singleflight hydration.
+// budget, two-tier progressive memory eviction (Search Tier shed before Core Tier),
+// Euler-Tour subtree progress bitsets, EN+CJK CSR N-gram search, and a 16-shard
+// active-user LRU playstate cache with lazy singleflight hydration.
 type Index struct {
 	cfg     IndexConfig
 	nowNano func() int64
@@ -225,9 +413,10 @@ func (idx *Index) allocGen() uint64 {
 
 // ReplaceLibrary builds an immutable shard for data.Library.ID and atomically swaps
 // it in. Stale out-of-order snapshots (generation <= current) are discarded cleanly.
-// If the single shard exceeds MaxMemoryBytes, only that library is marked degraded.
-// If adding/replacing a fitting shard would exceed MaxMemoryBytes, least-recently-used
-// cold shards are evicted (marked degraded) until the new hot shard fits.
+// Under memory pressure it applies two-tier progressive eviction:
+//  1. Shed cold shards' Search Tiers first (keeping their Core Tiers hot in RAM).
+//  2. If still over budget, drop the candidate's own Search Tier (Core-Only).
+//  3. Only if Core Tiers themselves exceed budget, evict cold shards' Core Tiers.
 func (idx *Index) ReplaceLibrary(data LibraryShardData) (degraded bool) {
 	if data.Library.ItemCount == 0 && len(data.Items) > 0 {
 		data.Library.ItemCount = len(data.Items)
@@ -235,8 +424,8 @@ func (idx *Index) ReplaceLibrary(data LibraryShardData) (degraded bool) {
 
 	gen := idx.allocGen()
 
-	// Pre-allocation lower-bound budget check to avoid transient heap spikes on oversized shards.
-	if preEstimateMinShardBytes(data.Items) > idx.cfg.MaxMemoryBytes {
+	// Pre-allocation Core Tier lower-bound check to avoid transient heap spikes on oversized shards.
+	if preEstimateMinCoreBytes(data.Items) > idx.cfg.MaxMemoryBytes {
 		return idx.commitShard(data.Library, nil, gen)
 	}
 
@@ -264,11 +453,12 @@ func (idx *Index) commitShard(lib LibraryView, candidate *libraryShard, gen uint
 		oldBytes = cur.estimatedBytes
 	}
 
-	if candidate == nil || candidate.estimatedBytes > idx.cfg.MaxMemoryBytes {
+	if candidate == nil || candidate.coreBytes > idx.cfg.MaxMemoryBytes {
 		ptr.Store(&libraryShard{
 			generation:     gen,
 			library:        lib,
 			degraded:       true,
+			searchDegraded: true,
 			estimatedBytes: 0,
 		})
 		idx.totalMemoryBytes -= oldBytes
@@ -278,13 +468,28 @@ func (idx *Index) commitShard(lib LibraryView, candidate *libraryShard, gen uint
 
 	projected := idx.totalMemoryBytes - oldBytes + candidate.estimatedBytes
 	if projected > idx.cfg.MaxMemoryBytes {
-		idx.evictColdShardsLocked(lib.ID, projected-idx.cfg.MaxMemoryBytes)
+		// Phase 1: Shed cold shards' Search Tiers first, keeping their Core Tiers hot in RAM.
+		idx.shedColdSearchTiersLocked(lib.ID, projected-idx.cfg.MaxMemoryBytes)
 		projected = idx.totalMemoryBytes - oldBytes + candidate.estimatedBytes
+
+		// Phase 2: If still over budget, drop candidate's own Search Tier (Core-Only).
+		if projected > idx.cfg.MaxMemoryBytes && !candidate.searchDegraded {
+			candidate.dropSearchTier()
+			projected = idx.totalMemoryBytes - oldBytes + candidate.estimatedBytes
+		}
+
+		// Phase 3: Evict cold shards' Core Tiers only if Core Tiers still exceed budget.
+		if projected > idx.cfg.MaxMemoryBytes {
+			idx.evictColdShardsLocked(lib.ID, projected-idx.cfg.MaxMemoryBytes)
+			projected = idx.totalMemoryBytes - oldBytes + candidate.estimatedBytes
+		}
+
 		if projected > idx.cfg.MaxMemoryBytes {
 			ptr.Store(&libraryShard{
 				generation:     gen,
 				library:        lib,
 				degraded:       true,
+				searchDegraded: true,
 				estimatedBytes: 0,
 			})
 			idx.totalMemoryBytes -= oldBytes
@@ -300,9 +505,64 @@ func (idx *Index) commitShard(lib LibraryView, candidate *libraryShard, gen uint
 	return false
 }
 
-// evictColdShardsLocked evicts least-recently-used non-degraded shards other than
-// excludeLibID, marking them degraded and freeing their RAM until at least bytesNeeded
-// bytes have been reclaimed (or no evictable shards remain). Caller holds idx.shardsMu.
+// shedColdSearchTiersLocked unloads only the Search Tier (ngramCSR + searchDelta)
+// of least-recently-used non-degraded shards other than excludeLibID, keeping their
+// Core Tiers 100% resident in RAM until at least bytesNeeded bytes are freed.
+// Caller holds idx.shardsMu.
+func (idx *Index) shedColdSearchTiersLocked(excludeLibID int64, bytesNeeded int64) {
+	if bytesNeeded <= 0 {
+		return
+	}
+	type evictCand struct {
+		libID      int64
+		ptr        *atomic.Pointer[libraryShard]
+		sh         *libraryShard
+		lastAccess int64
+	}
+	cands := make([]evictCand, 0, len(idx.shards))
+	for libID, ptr := range idx.shards {
+		if libID == excludeLibID {
+			continue
+		}
+		sh := ptr.Load()
+		if sh == nil || sh.degraded || sh.searchDegraded || sh.searchBytes <= 0 {
+			continue
+		}
+		cands = append(cands, evictCand{
+			libID:      libID,
+			ptr:        ptr,
+			sh:         sh,
+			lastAccess: sh.lastAccessUnix.Load(),
+		})
+	}
+	if len(cands) == 0 {
+		return
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].lastAccess != cands[j].lastAccess {
+			return cands[i].lastAccess < cands[j].lastAccess
+		}
+		return cands[i].libID < cands[j].libID
+	})
+
+	var freed int64
+	for _, c := range cands {
+		if freed >= bytesNeeded {
+			break
+		}
+		coreOnly := cloneShardShell(c.sh)
+		idx.nextGen++
+		coreOnly.generation = idx.nextGen
+		coreOnly.dropSearchTier()
+		c.ptr.Store(coreOnly)
+		idx.totalMemoryBytes -= c.sh.searchBytes
+		freed += c.sh.searchBytes
+	}
+}
+
+// evictColdShardsLocked evicts least-recently-used non-degraded shards' Core Tiers
+// other than excludeLibID, marking them fully degraded and freeing their RAM until
+// at least bytesNeeded bytes have been reclaimed. Caller holds idx.shardsMu.
 func (idx *Index) evictColdShardsLocked(excludeLibID int64, bytesNeeded int64) {
 	if bytesNeeded <= 0 {
 		return
@@ -349,6 +609,7 @@ func (idx *Index) evictColdShardsLocked(excludeLibID int64, bytesNeeded int64) {
 			generation:     idx.nextGen,
 			library:        c.sh.library,
 			degraded:       true,
+			searchDegraded: true,
 			estimatedBytes: 0,
 		})
 		idx.totalMemoryBytes -= c.sh.estimatedBytes
@@ -372,6 +633,11 @@ func (idx *Index) Stats() IndexStats {
 		} else {
 			stats.LoadedShards++
 			stats.TotalItems += len(sh.items)
+			if sh.searchDegraded {
+				stats.CoreOnlyShards++
+			} else {
+				stats.SearchMemoryBytes += sh.searchBytes
+			}
 		}
 	}
 	idx.shardsMu.RUnlock()
@@ -397,12 +663,21 @@ func isHierarchicalOrLinked(it *ItemSummary) bool {
 	return isHierarchicalKind(it.Kind) || (it.Kind == KindTrack && it.ParentID != 0)
 }
 
+func isCompactHierarchicalOrLinked(sh *libraryShard, pos int32) bool {
+	it := &sh.items[pos]
+	switch it.kindCode {
+	case kindCodeSeries, kindCodeSeason, kindCodeEpisode, kindCodeAlbum:
+		return true
+	case kindCodeTrack:
+		return it.parentID != 0
+	default:
+		return false
+	}
+}
+
 // PatchItems applies a small incremental batch of flat or hierarchical item upserts
 // (<= maxPatchItems) to an already-loaded, non-degraded shard using Copy-on-Write
-// structural sharing. Unchanged sorted slices, unaffected N-gram posting lists, and
-// (when tree topology is unchanged) Euler-Tour / adjacency maps are shared directly.
-// Returns false when a full ReplaceLibrary rebuild is required (missing/degraded
-// shard, batch > maxPatchItems, or single-shard memory budget exceeded).
+// structural sharing. Returns false when a full ReplaceLibrary rebuild is required.
 func (idx *Index) PatchItems(libraryID int64, items []ItemSummary) (patched bool) {
 	if len(items) == 0 {
 		return false
@@ -421,14 +696,13 @@ func (idx *Index) RemoveItems(libraryID int64, itemIDs []int64) (removed bool) {
 
 // ApplyDelta atomically applies a small incremental batch of item upserts and/or
 // removals (combined <= maxPatchItems) to a non-degraded library shard via
-// Copy-on-Write, rebuilding only hierarchy/Euler-Tour structures when hierarchical
-// items or tree links change.
+// Copy-on-Write, using searchDeltaOverlay for incremental N-gram updates and
+// rebuilding hierarchy/Euler-Tour structures only when tree links change.
 func (idx *Index) ApplyDelta(libraryID int64, upserts []ItemSummary, removeIDs []int64) bool {
 	if len(upserts) == 0 && len(removeIDs) == 0 {
 		return false
 	}
 
-	// Deduplicate incoming upserts by ID (last write wins) and validate basic invariants.
 	dedupUpserts := make([]ItemSummary, 0, len(upserts))
 	upsertIdx := make(map[int64]int, len(upserts))
 	for _, it := range upserts {
@@ -457,7 +731,6 @@ func (idx *Index) ApplyDelta(libraryID int64, upserts []ItemSummary, removeIDs [
 		}
 	}
 
-	// Deduplicate removals, excluding any ID that is also being upserted.
 	dedupRemovals := make([]int64, 0, len(removeIDs))
 	remSeen := make(map[int64]struct{}, len(removeIDs))
 	for _, id := range removeIDs {
@@ -503,7 +776,6 @@ func (idx *Index) ApplyDelta(libraryID int64, upserts []ItemSummary, removeIDs [
 			changed = true
 		}
 		if !changed {
-			// All requested removals were already absent and there were no upserts.
 			return true
 		}
 
@@ -523,15 +795,26 @@ func (idx *Index) ApplyDelta(libraryID int64, upserts []ItemSummary, removeIDs [
 			continue
 		}
 
-		if next.estimatedBytes > idx.cfg.MaxMemoryBytes {
+		if next.coreBytes > idx.cfg.MaxMemoryBytes {
 			idx.shardsMu.Unlock()
 			return false
 		}
 
 		projected := idx.totalMemoryBytes - old.estimatedBytes + next.estimatedBytes
 		if projected > idx.cfg.MaxMemoryBytes {
-			idx.evictColdShardsLocked(libraryID, projected-idx.cfg.MaxMemoryBytes)
+			idx.shedColdSearchTiersLocked(libraryID, projected-idx.cfg.MaxMemoryBytes)
 			projected = idx.totalMemoryBytes - old.estimatedBytes + next.estimatedBytes
+
+			if projected > idx.cfg.MaxMemoryBytes && !next.searchDegraded {
+				next.dropSearchTier()
+				projected = idx.totalMemoryBytes - old.estimatedBytes + next.estimatedBytes
+			}
+
+			if projected > idx.cfg.MaxMemoryBytes {
+				idx.evictColdShardsLocked(libraryID, projected-idx.cfg.MaxMemoryBytes)
+				projected = idx.totalMemoryBytes - old.estimatedBytes + next.estimatedBytes
+			}
+
 			if projected > idx.cfg.MaxMemoryBytes {
 				idx.shardsMu.Unlock()
 				return false
@@ -551,29 +834,33 @@ func (idx *Index) ApplyDelta(libraryID int64, upserts []ItemSummary, removeIDs [
 }
 
 type patchOp struct {
-	pos      int32
-	isNew    bool
-	item     ItemSummary
-	normTit  string
-	normOrig string
+	pos         int32
+	isNew       bool
+	item        ItemSummary
+	normTit     string
+	normOrig    string
+	tagsChanged bool
 }
 
 func buildPatchedShard(old *libraryShard, incoming []ItemSummary) (*libraryShard, bool) {
 	ops := make([]patchOp, len(incoming))
 	newCount := 0
 	var (
-		normTitleChanged bool
-		normOrigChanged  bool
 		ngramsChanged    bool
 		sortTitleChanged bool
 		addedChanged     bool
 		premiereChanged  bool
 		ratingChanged    bool
 		hierarchyChanged bool
+		anyTagsChanged   bool
+		anyCustomKind    bool
 	)
 
 	for i, it := range incoming {
-		existingPos, exists := old.byID[it.ID]
+		if kindCodeFor(it.Kind) == kindCodeCustom {
+			anyCustomKind = true
+		}
+		existingPos, exists := old.byID.Get(it.ID)
 		if !exists {
 			if isHierarchicalOrLinked(&it) {
 				hierarchyChanged = true
@@ -585,15 +872,18 @@ func buildPatchedShard(old *libraryShard, incoming []ItemSummary) (*libraryShard
 			if it.OriginalTitle != "" {
 				normOrig = normalizeSearchText(it.OriginalTitle)
 			}
-			ops[i] = patchOp{
-				pos:      pos,
-				isNew:    true,
-				item:     it,
-				normTit:  normTit,
-				normOrig: normOrig,
+			tChanged := len(it.Tags) > 0
+			if tChanged {
+				anyTagsChanged = true
 			}
-			normTitleChanged = true
-			normOrigChanged = true
+			ops[i] = patchOp{
+				pos:         pos,
+				isNew:       true,
+				item:        it,
+				normTit:     normTit,
+				normOrig:    normOrig,
+				tagsChanged: tChanged,
+			}
 			ngramsChanged = true
 			sortTitleChanged = true
 			addedChanged = true
@@ -603,162 +893,170 @@ func buildPatchedShard(old *libraryShard, incoming []ItemSummary) (*libraryShard
 		}
 
 		prev := &old.items[existingPos]
-		if isHierarchicalOrLinked(prev) || isHierarchicalOrLinked(&it) {
-			if prev.Kind != it.Kind ||
-				prev.ParentID != it.ParentID ||
-				prev.SeriesID != it.SeriesID ||
-				prev.GroupNum != it.GroupNum ||
-				prev.ItemNum != it.ItemNum {
+		prevKind := old.itemKind(existingPos)
+		if isCompactHierarchicalOrLinked(old, existingPos) || isHierarchicalOrLinked(&it) {
+			if prevKind != it.Kind ||
+				prev.parentID != it.ParentID ||
+				prev.seriesID != it.SeriesID ||
+				prev.groupNum != it.GroupNum ||
+				prev.itemNum != it.ItemNum {
 				hierarchyChanged = true
 			}
 		}
 
-		normTit := old.normTitles[existingPos]
-		if prev.Title != it.Title {
+		normTit := old.itemNormTitle(existingPos)
+		if old.itemTitle(existingPos) != it.Title {
 			normTit = normalizeSearchText(it.Title)
-			normTitleChanged = true
 			ngramsChanged = true
 		}
-		normOrig := old.normOrigTitles[existingPos]
-		if prev.OriginalTitle != it.OriginalTitle {
+		normOrig := old.itemNormOrigTitle(existingPos)
+		if old.itemOriginalTitle(existingPos) != it.OriginalTitle {
 			if it.OriginalTitle != "" {
 				normOrig = normalizeSearchText(it.OriginalTitle)
 			} else {
 				normOrig = ""
 			}
-			normOrigChanged = true
 			ngramsChanged = true
 		}
-		if prev.ReleaseYear != it.ReleaseYear || !slices.Equal(prev.Tags, it.Tags) {
+		tChanged := !compactTagsEqual(old, existingPos, it.Tags)
+		if tChanged {
+			anyTagsChanged = true
 			ngramsChanged = true
 		}
-		if strings.ToLower(prev.SortTitle) != strings.ToLower(it.SortTitle) {
+		if prev.releaseYear != it.ReleaseYear {
+			ngramsChanged = true
+		}
+		if strings.ToLower(old.itemSortTitle(existingPos)) != strings.ToLower(it.SortTitle) {
 			sortTitleChanged = true
 		}
-		if prev.AddedAtUnix != it.AddedAtUnix {
+		if prev.addedAtUnix != it.AddedAtUnix {
 			addedChanged = true
 		}
-		if prev.PremiereDate != it.PremiereDate || prev.ReleaseYear != it.ReleaseYear {
+		if old.itemPremiereDate(existingPos) != it.PremiereDate || prev.releaseYear != it.ReleaseYear {
 			premiereChanged = true
 		}
-		if prev.CommunityRating != it.CommunityRating {
+		if prev.communityRating != it.CommunityRating {
 			ratingChanged = true
 		}
 
 		ops[i] = patchOp{
-			pos:      existingPos,
-			isNew:    false,
-			item:     it,
-			normTit:  normTit,
-			normOrig: normOrig,
+			pos:         existingPos,
+			isNew:       false,
+			item:        it,
+			normTit:     normTit,
+			normOrig:    normOrig,
+			tagsChanged: tChanged,
 		}
 	}
 
 	next := cloneShardShell(old)
 
 	nextLen := len(old.items) + newCount
-	nextItems := make([]ItemSummary, nextLen)
+	nextItems := make([]compactItem, nextLen)
 	copy(nextItems, old.items)
 
-	var nextByID map[int64]int32
+	var nextByID int64Int32Map
 	if newCount > 0 {
-		nextByID = make(map[int64]int32, len(old.byID)+newCount)
-		maps.Copy(nextByID, old.byID)
+		nextByID = old.byID.CloneWithExtra(newCount)
 	} else {
 		nextByID = old.byID
 	}
 
-	var nextNormTitles []string
-	if normTitleChanged {
-		nextNormTitles = make([]string, nextLen)
-		copy(nextNormTitles, old.normTitles)
+	ab := newStringArenaAppender(old.arena, len(ops)*128)
+	var nextTagSpans []arenaSpan
+	if anyTagsChanged {
+		extraTags := 0
+		for i := range ops {
+			if ops[i].tagsChanged {
+				extraTags += len(ops[i].item.Tags)
+			}
+		}
+		nextTagSpans = make([]arenaSpan, len(old.tagSpans), len(old.tagSpans)+extraTags)
+		copy(nextTagSpans, old.tagSpans)
 	} else {
-		nextNormTitles = old.normTitles
+		nextTagSpans = old.tagSpans
 	}
 
-	var nextNormOrigTitles []string
-	if normOrigChanged {
-		nextNormOrigTitles = make([]string, nextLen)
-		copy(nextNormOrigTitles, old.normOrigTitles)
-	} else {
-		nextNormOrigTitles = old.normOrigTitles
-	}
-
-	var bytesDelta int64
-	if newCount > 0 {
-		// Four int32 pre-sorted slices (4 * 4 = 16 bytes) + byID map entry (32 bytes) per new item.
-		bytesDelta += int64(newCount) * (16 + 32)
+	var nextCustomKinds map[int32]arenaSpan
+	if anyCustomKind || old.customKinds != nil {
+		nextCustomKinds = make(map[int32]arenaSpan, len(old.customKinds)+1)
+		maps.Copy(nextCustomKinds, old.customKinds)
 	}
 
 	for i := range ops {
 		op := &ops[i]
+		kc := kindCodeFor(op.item.Kind)
+		var ci compactItem
 		if op.isNew {
-			bytesDelta += quickEstimateItemBytes(&op.item)
-			bytesDelta += 16 + int64(len(op.normTit))
-			bytesDelta += 16 + int64(len(op.normOrig))
-			nextByID[op.item.ID] = op.pos
-			next.kindCounts[kindSlot(op.item.Kind)]++
+			ci = encodeCompactItem(ab, &op.item, op.normTit, op.normOrig, kc, &nextTagSpans)
+			nextByID.Set(op.item.ID, op.pos)
+			next.kindCounts[int(kc)]++
 		} else {
 			prev := &old.items[op.pos]
-			bytesDelta += quickEstimateItemBytes(&op.item) - quickEstimateItemBytes(prev)
-			bytesDelta += int64(len(op.normTit)) - int64(len(old.normTitles[op.pos]))
-			bytesDelta += int64(len(op.normOrig)) - int64(len(old.normOrigTitles[op.pos]))
-			if prev.Kind != op.item.Kind {
-				next.kindCounts[kindSlot(prev.Kind)]--
-				next.kindCounts[kindSlot(op.item.Kind)]++
+			ci = encodeUpdatedCompactItem(old, ab, op.pos, &op.item, op.normTit, op.normOrig, kc, op.tagsChanged, &nextTagSpans)
+			if prev.kindCode != kc {
+				next.kindCounts[int(prev.kindCode)]--
+				next.kindCounts[int(kc)]++
 			}
 		}
-		nextItems[op.pos] = op.item
-		if normTitleChanged {
-			nextNormTitles[op.pos] = op.normTit
+		if kc == kindCodeCustom {
+			nextCustomKinds[op.pos] = ab.Add(string(op.item.Kind))
+		} else if nextCustomKinds != nil {
+			delete(nextCustomKinds, op.pos)
 		}
-		if normOrigChanged {
-			nextNormOrigTitles[op.pos] = op.normOrig
-		}
+		nextItems[op.pos] = ci
 	}
 
+	next.arena = ab.Build()
 	next.items = nextItems
+	next.tagSpans = nextTagSpans
+	if len(nextCustomKinds) == 0 {
+		next.customKinds = nil
+	} else {
+		next.customKinds = nextCustomKinds
+	}
 	next.byID = nextByID
-	next.normTitles = nextNormTitles
-	next.normOrigTitles = nextNormOrigTitles
 	next.library.ItemCount = nextLen
 
-	// Update N-gram inverted index with Copy-on-Write cloning of only affected posting lists.
-	if ngramsChanged {
-		removals := make(map[string][]int32)
-		additions := make(map[string][]int32)
-		oldGrams := make(map[string]struct{}, 32)
-		newGrams := make(map[string]struct{}, 32)
+	// Update Search Tier (only if Search Tier is currently loaded).
+	if !old.searchDegraded && ngramsChanged {
+		if old.searchDelta.OpsCount()+len(ops) > maxPatchItems {
+			next.searchIdx = buildNgramCSRFromShard(next)
+			next.searchDelta = nil
+		} else {
+			removals := make(map[string][]int32)
+			additions := make(map[string][]int32)
+			oldGrams := make(map[string]struct{}, 32)
+			newGrams := make(map[string]struct{}, 32)
 
-		for i := range ops {
-			op := &ops[i]
-			clear(oldGrams)
-			clear(newGrams)
-			if !op.isNew {
-				prev := &old.items[op.pos]
-				if prev.Title == op.item.Title &&
-					prev.OriginalTitle == op.item.OriginalTitle &&
-					prev.ReleaseYear == op.item.ReleaseYear &&
-					slices.Equal(prev.Tags, op.item.Tags) {
-					continue
+			for i := range ops {
+				op := &ops[i]
+				clear(oldGrams)
+				clear(newGrams)
+				if !op.isNew {
+					if old.itemTitle(op.pos) == op.item.Title &&
+						old.itemOriginalTitle(op.pos) == op.item.OriginalTitle &&
+						old.items[op.pos].releaseYear == op.item.ReleaseYear &&
+						!op.tagsChanged {
+						continue
+					}
+					collectCompactItemGrams(old, op.pos, oldGrams)
 				}
-				collectItemGrams(prev, old.normTitles[op.pos], old.normOrigTitles[op.pos], oldGrams)
-			}
-			collectItemGrams(&op.item, op.normTit, op.normOrig, newGrams)
+				collectCompactItemGrams(next, op.pos, newGrams)
 
-			for g := range oldGrams {
-				if _, still := newGrams[g]; !still {
-					removals[g] = append(removals[g], op.pos)
+				for g := range oldGrams {
+					if _, still := newGrams[g]; !still {
+						removals[g] = append(removals[g], op.pos)
+					}
+				}
+				for g := range newGrams {
+					if _, had := oldGrams[g]; !had {
+						additions[g] = append(additions[g], op.pos)
+					}
 				}
 			}
-			for g := range newGrams {
-				if _, had := oldGrams[g]; !had {
-					additions[g] = append(additions[g], op.pos)
-				}
-			}
+			next.searchDelta = old.searchDelta.Apply(old.searchIdx, removals, additions, len(ops))
 		}
-
-		bytesDelta += applyNgramPatches(old, next, removals, additions)
 	}
 
 	// Patch only the pre-sorted slices whose keys changed (O(N) merge; untouched slices shared).
@@ -769,18 +1067,18 @@ func buildPatchedShard(old *libraryShard, incoming []ItemSummary) (*libraryShard
 			op := &ops[i]
 			if op.isNew {
 				inserted = append(inserted, op.pos)
-			} else if strings.ToLower(old.items[op.pos].SortTitle) != strings.ToLower(op.item.SortTitle) {
+			} else if strings.ToLower(old.itemSortTitle(op.pos)) != strings.ToLower(op.item.SortTitle) {
 				removed[op.pos] = struct{}{}
 				inserted = append(inserted, op.pos)
 			}
 		}
 		next.bySortTitle = patchSortedSlice(old.bySortTitle, removed, inserted, func(a, b int32) bool {
-			la := strings.ToLower(nextItems[a].SortTitle)
-			lb := strings.ToLower(nextItems[b].SortTitle)
+			la := strings.ToLower(next.itemSortTitle(a))
+			lb := strings.ToLower(next.itemSortTitle(b))
 			if la != lb {
 				return la < lb
 			}
-			return nextItems[a].ID < nextItems[b].ID
+			return nextItems[a].id < nextItems[b].id
 		})
 	}
 
@@ -791,16 +1089,16 @@ func buildPatchedShard(old *libraryShard, incoming []ItemSummary) (*libraryShard
 			op := &ops[i]
 			if op.isNew {
 				inserted = append(inserted, op.pos)
-			} else if old.items[op.pos].AddedAtUnix != op.item.AddedAtUnix {
+			} else if old.items[op.pos].addedAtUnix != op.item.AddedAtUnix {
 				removed[op.pos] = struct{}{}
 				inserted = append(inserted, op.pos)
 			}
 		}
 		next.byAddedDesc = patchSortedSlice(old.byAddedDesc, removed, inserted, func(a, b int32) bool {
-			if nextItems[a].AddedAtUnix != nextItems[b].AddedAtUnix {
-				return nextItems[a].AddedAtUnix > nextItems[b].AddedAtUnix
+			if nextItems[a].addedAtUnix != nextItems[b].addedAtUnix {
+				return nextItems[a].addedAtUnix > nextItems[b].addedAtUnix
 			}
-			return nextItems[a].ID > nextItems[b].ID
+			return nextItems[a].id > nextItems[b].id
 		})
 	}
 
@@ -817,11 +1115,12 @@ func buildPatchedShard(old *libraryShard, incoming []ItemSummary) (*libraryShard
 					nonEmpty++
 				}
 			} else {
-				prev := &old.items[op.pos]
-				if prev.PremiereDate != op.item.PremiereDate || prev.ReleaseYear != op.item.ReleaseYear {
+				oldPrem := old.itemPremiereDate(op.pos)
+				oldYear := old.items[op.pos].releaseYear
+				if oldPrem != op.item.PremiereDate || oldYear != op.item.ReleaseYear {
 					removed[op.pos] = struct{}{}
 					inserted = append(inserted, op.pos)
-					oldHas := prev.PremiereDate != "" || prev.ReleaseYear > 0
+					oldHas := oldPrem != "" || oldYear > 0
 					if newHas && !oldHas {
 						nonEmpty++
 					} else if !newHas && oldHas {
@@ -831,18 +1130,20 @@ func buildPatchedShard(old *libraryShard, incoming []ItemSummary) (*libraryShard
 			}
 		}
 		next.byPremiereDesc = patchSortedSlice(old.byPremiereDesc, removed, inserted, func(a, b int32) bool {
-			aHas := nextItems[a].PremiereDate != "" || nextItems[a].ReleaseYear > 0
-			bHas := nextItems[b].PremiereDate != "" || nextItems[b].ReleaseYear > 0
+			aPrem := next.itemPremiereDate(a)
+			bPrem := next.itemPremiereDate(b)
+			aHas := aPrem != "" || nextItems[a].releaseYear > 0
+			bHas := bPrem != "" || nextItems[b].releaseYear > 0
 			if aHas != bHas {
 				return aHas
 			}
-			if nextItems[a].PremiereDate != nextItems[b].PremiereDate {
-				return nextItems[a].PremiereDate > nextItems[b].PremiereDate
+			if aPrem != bPrem {
+				return aPrem > bPrem
 			}
-			if nextItems[a].ReleaseYear != nextItems[b].ReleaseYear {
-				return nextItems[a].ReleaseYear > nextItems[b].ReleaseYear
+			if nextItems[a].releaseYear != nextItems[b].releaseYear {
+				return nextItems[a].releaseYear > nextItems[b].releaseYear
 			}
-			return nextItems[a].ID > nextItems[b].ID
+			return nextItems[a].id > nextItems[b].id
 		})
 		next.premiereNonEmpty = nonEmpty
 	}
@@ -860,11 +1161,11 @@ func buildPatchedShard(old *libraryShard, incoming []ItemSummary) (*libraryShard
 					nonZero++
 				}
 			} else {
-				prev := &old.items[op.pos]
-				if prev.CommunityRating != op.item.CommunityRating {
+				oldRating := old.items[op.pos].communityRating
+				if oldRating != op.item.CommunityRating {
 					removed[op.pos] = struct{}{}
 					inserted = append(inserted, op.pos)
-					oldHas := prev.CommunityRating > 0
+					oldHas := oldRating > 0
 					if newHas && !oldHas {
 						nonZero++
 					} else if !newHas && oldHas {
@@ -874,39 +1175,181 @@ func buildPatchedShard(old *libraryShard, incoming []ItemSummary) (*libraryShard
 			}
 		}
 		next.byRatingDesc = patchSortedSlice(old.byRatingDesc, removed, inserted, func(a, b int32) bool {
-			aHas := nextItems[a].CommunityRating > 0
-			bHas := nextItems[b].CommunityRating > 0
+			aHas := nextItems[a].communityRating > 0
+			bHas := nextItems[b].communityRating > 0
 			if aHas != bHas {
 				return aHas
 			}
-			if nextItems[a].CommunityRating != nextItems[b].CommunityRating {
-				return nextItems[a].CommunityRating > nextItems[b].CommunityRating
+			if nextItems[a].communityRating != nextItems[b].communityRating {
+				return nextItems[a].communityRating > nextItems[b].communityRating
 			}
-			return nextItems[a].ID > nextItems[b].ID
+			return nextItems[a].id > nextItems[b].id
 		})
 		next.ratingNonZero = nonZero
 	}
 
 	if hierarchyChanged {
-		oldHierBytes := estimateHierarchyBytes(old)
 		buildHierarchyAndEuler(next)
-		bytesDelta += estimateHierarchyBytes(next) - oldHierBytes
 	}
 
-	next.estimatedBytes = old.estimatedBytes + bytesDelta
-	if next.estimatedBytes < 0 {
-		next.estimatedBytes = 0
-	}
+	next.coreBytes = estimateCoreBytes(next)
+	next.searchBytes = estimateSearchBytes(next)
+	next.estimatedBytes = next.coreBytes + next.searchBytes
 	return next, true
+}
+
+func encodeCompactItem(
+	ab *stringArenaBuilder,
+	it *ItemSummary,
+	normTitle, normOrig string,
+	kc uint8,
+	tagSpans *[]arenaSpan,
+) compactItem {
+	titleSp := ab.Add(it.Title)
+	var sortSp arenaSpan
+	if it.SortTitle == it.Title {
+		sortSp = titleSp
+	} else {
+		sortSp = ab.Add(it.SortTitle)
+	}
+	origSp := ab.Add(it.OriginalTitle)
+	var normTitSp arenaSpan
+	if normTitle == it.Title {
+		normTitSp = titleSp
+	} else {
+		normTitSp = ab.Add(normTitle)
+	}
+	var normOrigSp arenaSpan
+	if normOrig == it.OriginalTitle {
+		normOrigSp = origSp
+	} else {
+		normOrigSp = ab.Add(normOrig)
+	}
+
+	var tagOff uint32
+	var tagLen uint16
+	if len(it.Tags) > 0 {
+		tagOff = uint32(len(*tagSpans))
+		nTags := min(len(it.Tags), math.MaxUint16)
+		tagLen = uint16(nTags)
+		for i := 0; i < nTags; i++ {
+			*tagSpans = append(*tagSpans, ab.Add(it.Tags[i]))
+		}
+	}
+
+	return compactItem{
+		id:              it.ID,
+		addedAtUnix:     it.AddedAtUnix,
+		durationMS:      it.DurationMS,
+		seriesID:        it.SeriesID,
+		parentID:        it.ParentID,
+		title:           titleSp,
+		sortTitle:       sortSp,
+		originalTitle:   origSp,
+		premiereDate:    ab.Add(it.PremiereDate),
+		posterBlobKey:   ab.Add(it.PosterBlobKey),
+		backdropBlobKey: ab.Add(it.BackdropBlobKey),
+		normTitle:       normTitSp,
+		normOrigTitle:   normOrigSp,
+		groupNum:        it.GroupNum,
+		itemNum:         it.ItemNum,
+		communityRating: it.CommunityRating,
+		tagOff:          tagOff,
+		tagLen:          tagLen,
+		releaseYear:     it.ReleaseYear,
+		parentalRating:  it.ParentalRating,
+		kindCode:        kc,
+	}
+}
+
+func encodeUpdatedCompactItem(
+	old *libraryShard,
+	ab *stringArenaBuilder,
+	pos int32,
+	it *ItemSummary,
+	normTitle, normOrig string,
+	kc uint8,
+	tagsChanged bool,
+	tagSpans *[]arenaSpan,
+) compactItem {
+	prev := &old.items[pos]
+
+	reuseOrAdd := func(prevSp arenaSpan, newVal string) arenaSpan {
+		if old.arena.Get(prevSp) == newVal {
+			return prevSp
+		}
+		return ab.Add(newVal)
+	}
+
+	titleSp := reuseOrAdd(prev.title, it.Title)
+	var sortSp arenaSpan
+	if it.SortTitle == it.Title {
+		sortSp = titleSp
+	} else {
+		sortSp = reuseOrAdd(prev.sortTitle, it.SortTitle)
+	}
+	origSp := reuseOrAdd(prev.originalTitle, it.OriginalTitle)
+	var normTitSp arenaSpan
+	if normTitle == it.Title {
+		normTitSp = titleSp
+	} else {
+		normTitSp = reuseOrAdd(prev.normTitle, normTitle)
+	}
+	var normOrigSp arenaSpan
+	if normOrig == it.OriginalTitle {
+		normOrigSp = origSp
+	} else {
+		normOrigSp = reuseOrAdd(prev.normOrigTitle, normOrig)
+	}
+
+	tagOff := prev.tagOff
+	tagLen := prev.tagLen
+	if tagsChanged {
+		if len(it.Tags) == 0 {
+			tagOff = 0
+			tagLen = 0
+		} else {
+			tagOff = uint32(len(*tagSpans))
+			nTags := min(len(it.Tags), math.MaxUint16)
+			tagLen = uint16(nTags)
+			for i := 0; i < nTags; i++ {
+				*tagSpans = append(*tagSpans, ab.Add(it.Tags[i]))
+			}
+		}
+	}
+
+	return compactItem{
+		id:              it.ID,
+		addedAtUnix:     it.AddedAtUnix,
+		durationMS:      it.DurationMS,
+		seriesID:        it.SeriesID,
+		parentID:        it.ParentID,
+		title:           titleSp,
+		sortTitle:       sortSp,
+		originalTitle:   origSp,
+		premiereDate:    reuseOrAdd(prev.premiereDate, it.PremiereDate),
+		posterBlobKey:   reuseOrAdd(prev.posterBlobKey, it.PosterBlobKey),
+		backdropBlobKey: reuseOrAdd(prev.backdropBlobKey, it.BackdropBlobKey),
+		normTitle:       normTitSp,
+		normOrigTitle:   normOrigSp,
+		groupNum:        it.GroupNum,
+		itemNum:         it.ItemNum,
+		communityRating: it.CommunityRating,
+		tagOff:          tagOff,
+		tagLen:          tagLen,
+		releaseYear:     it.ReleaseYear,
+		parentalRating:  it.ParentalRating,
+		kindCode:        kc,
+	}
 }
 
 // buildRemovedShard incrementally removes the specified itemIDs from old using
 // swap-with-last compaction so only removed items and at most len(removeIDs)
-// relocated tail items touch the N-gram postings, while preserving CoW immutability.
+// relocated tail items touch the N-gram delta overlay, while preserving CoW immutability.
 func buildRemovedShard(old *libraryShard, removeIDs []int64) (*libraryShard, bool) {
 	removedPosSet := make(map[int32]struct{}, len(removeIDs))
 	for _, id := range removeIDs {
-		if pos, ok := old.byID[id]; ok {
+		if pos, ok := old.byID.Get(id); ok {
 			removedPosSet[pos] = struct{}{}
 		}
 	}
@@ -918,7 +1361,6 @@ func buildRemovedShard(old *libraryShard, removeIDs []int64) (*libraryShard, boo
 	remCount := len(removedPosSet)
 	nextLen := oldLen - remCount
 
-	// Pair vacated slots in [0, nextLen) with surviving tail items in [nextLen, oldLen).
 	vacated := make([]int32, 0, remCount)
 	for pos := range removedPosSet {
 		if int(pos) < nextLen {
@@ -941,127 +1383,100 @@ func buildRemovedShard(old *libraryShard, removeIDs []int64) (*libraryShard, boo
 	}
 
 	next := cloneShardShell(old)
-	nextItems := make([]ItemSummary, nextLen)
+	nextItems := make([]compactItem, nextLen)
 	copy(nextItems, old.items[:nextLen])
-	nextNormTitles := make([]string, nextLen)
-	copy(nextNormTitles, old.normTitles[:nextLen])
-	nextNormOrigTitles := make([]string, nextLen)
-	copy(nextNormOrigTitles, old.normOrigTitles[:nextLen])
+	nextByID := old.byID.CloneWithExtra(0)
 
-	nextByID := make(map[int64]int32, nextLen)
-	maps.Copy(nextByID, old.byID)
+	var nextCustomKinds map[int32]arenaSpan
+	if old.customKinds != nil {
+		nextCustomKinds = make(map[int32]arenaSpan, len(old.customKinds))
+		maps.Copy(nextCustomKinds, old.customKinds)
+	}
 
-	var bytesDelta int64 = -int64(remCount) * (16 + 32)
 	var hierarchyChanged bool
-
 	for pos := range removedPosSet {
 		remItem := &old.items[pos]
-		delete(nextByID, remItem.ID)
-		next.kindCounts[kindSlot(remItem.Kind)]--
-		bytesDelta -= quickEstimateItemBytes(remItem)
-		bytesDelta -= 16 + int64(len(old.normTitles[pos]))
-		bytesDelta -= 16 + int64(len(old.normOrigTitles[pos]))
-		if remItem.PremiereDate != "" || remItem.ReleaseYear > 0 {
+		nextByID.Delete(remItem.id)
+		next.kindCounts[int(remItem.kindCode)]--
+		if remItem.premiereDate.len > 0 || remItem.releaseYear > 0 {
 			next.premiereNonEmpty--
 		}
-		if remItem.CommunityRating > 0 {
+		if remItem.communityRating > 0 {
 			next.ratingNonZero--
 		}
-		if isHierarchicalOrLinked(remItem) {
+		if isCompactHierarchicalOrLinked(old, pos) {
 			hierarchyChanged = true
+		}
+		if nextCustomKinds != nil {
+			delete(nextCustomKinds, pos)
 		}
 	}
 
 	for oldTailPos, newPos := range remapOldToNew {
 		moved := old.items[oldTailPos]
 		nextItems[newPos] = moved
-		nextNormTitles[newPos] = old.normTitles[oldTailPos]
-		nextNormOrigTitles[newPos] = old.normOrigTitles[oldTailPos]
-		nextByID[moved.ID] = newPos
-		if isHierarchicalOrLinked(&moved) {
+		nextByID.Set(moved.id, newPos)
+		if isCompactHierarchicalOrLinked(old, oldTailPos) {
 			hierarchyChanged = true
+		}
+		if nextCustomKinds != nil {
+			if sp, ok := old.customKinds[oldTailPos]; ok {
+				nextCustomKinds[newPos] = sp
+				delete(nextCustomKinds, oldTailPos)
+			}
 		}
 	}
 
 	next.items = nextItems
-	next.normTitles = nextNormTitles
-	next.normOrigTitles = nextNormOrigTitles
 	next.byID = nextByID
+	if len(nextCustomKinds) == 0 {
+		next.customKinds = nil
+	} else {
+		next.customKinds = nextCustomKinds
+	}
 	next.library.ItemCount = nextLen
 
-	// Update N-grams only for removed items and relocated tail items.
-	removals := make(map[string][]int32)
-	additions := make(map[string][]int32)
-	gramBuf := make(map[string]struct{}, 32)
+	// Update Search Tier via delta overlay (or compact CSR if delta exceeds threshold).
+	if !old.searchDegraded {
+		deltaOps := len(removedPosSet) + len(remapOldToNew)
+		if old.searchDelta.OpsCount()+deltaOps > maxPatchItems {
+			next.searchIdx = buildNgramCSRFromShard(next)
+			next.searchDelta = nil
+		} else {
+			removals := make(map[string][]int32)
+			additions := make(map[string][]int32)
+			gramBuf := make(map[string]struct{}, 32)
 
-	for pos := range removedPosSet {
-		collectItemGrams(&old.items[pos], old.normTitles[pos], old.normOrigTitles[pos], gramBuf)
-		for g := range gramBuf {
-			removals[g] = append(removals[g], pos)
+			for pos := range removedPosSet {
+				collectCompactItemGrams(old, pos, gramBuf)
+				for g := range gramBuf {
+					removals[g] = append(removals[g], pos)
+				}
+			}
+			for oldTailPos, newPos := range remapOldToNew {
+				collectCompactItemGrams(old, oldTailPos, gramBuf)
+				for g := range gramBuf {
+					removals[g] = append(removals[g], oldTailPos)
+					additions[g] = append(additions[g], newPos)
+				}
+			}
+			next.searchDelta = old.searchDelta.Apply(old.searchIdx, removals, additions, deltaOps)
 		}
 	}
-	for oldTailPos, newPos := range remapOldToNew {
-		collectItemGrams(&old.items[oldTailPos], old.normTitles[oldTailPos], old.normOrigTitles[oldTailPos], gramBuf)
-		for g := range gramBuf {
-			removals[g] = append(removals[g], oldTailPos)
-			additions[g] = append(additions[g], newPos)
-		}
-	}
-	bytesDelta += applyNgramPatches(old, next, removals, additions)
 
-	// Filter removed positions and remap moved tail positions in-place across sorted slices.
 	next.bySortTitle = filterAndRemapSortedSlice(old.bySortTitle, removedPosSet, remapOldToNew, nextLen)
 	next.byAddedDesc = filterAndRemapSortedSlice(old.byAddedDesc, removedPosSet, remapOldToNew, nextLen)
 	next.byPremiereDesc = filterAndRemapSortedSlice(old.byPremiereDesc, removedPosSet, remapOldToNew, nextLen)
 	next.byRatingDesc = filterAndRemapSortedSlice(old.byRatingDesc, removedPosSet, remapOldToNew, nextLen)
 
 	if hierarchyChanged {
-		oldHierBytes := estimateHierarchyBytes(old)
 		buildHierarchyAndEuler(next)
-		bytesDelta += estimateHierarchyBytes(next) - oldHierBytes
 	}
 
-	next.estimatedBytes = old.estimatedBytes + bytesDelta
-	if next.estimatedBytes < 0 {
-		next.estimatedBytes = 0
-	}
+	next.coreBytes = estimateCoreBytes(next)
+	next.searchBytes = estimateSearchBytes(next)
+	next.estimatedBytes = next.coreBytes + next.searchBytes
 	return next, true
-}
-
-func applyNgramPatches(old, next *libraryShard, removals, additions map[string][]int32) int64 {
-	if len(removals) == 0 && len(additions) == 0 {
-		return 0
-	}
-	nextNgrams := make(map[string][]int32, len(old.ngrams)+len(additions))
-	maps.Copy(nextNgrams, old.ngrams)
-
-	affected := make(map[string]struct{}, len(removals)+len(additions))
-	for g := range removals {
-		affected[g] = struct{}{}
-	}
-	for g := range additions {
-		affected[g] = struct{}{}
-	}
-
-	var bytesDelta int64
-	for g := range affected {
-		oldList, existed := old.ngrams[g]
-		var oldBytes int64
-		if existed {
-			oldBytes = 48 + int64(len(g)) + int64(len(oldList))*4
-		}
-		updatedList := patchSortedInt32(oldList, removals[g], additions[g])
-		if len(updatedList) == 0 {
-			delete(nextNgrams, g)
-			bytesDelta -= oldBytes
-		} else {
-			nextNgrams[g] = updatedList
-			newBytes := 48 + int64(len(g)) + int64(len(updatedList))*4
-			bytesDelta += newBytes - oldBytes
-		}
-	}
-	next.ngrams = nextNgrams
-	return bytesDelta
 }
 
 func filterAndRemapSortedSlice(oldSlice []int32, removed map[int32]struct{}, remap map[int32]int32, nextLen int) []int32 {
@@ -1079,20 +1494,41 @@ func filterAndRemapSortedSlice(oldSlice []int32, removed map[int32]struct{}, rem
 	return out
 }
 
-func collectItemGrams(it *ItemSummary, normTitle, normOrig string, dst map[string]struct{}) {
+func collectCompactItemGrams(sh *libraryShard, pos int32, dst map[string]struct{}) {
 	clear(dst)
-	collectIndexGrams(normTitle, dst)
-	if normOrig != "" {
-		collectIndexGrams(normOrig, dst)
+	it := &sh.items[pos]
+	collectIndexGrams(sh.arena.Get(it.normTitle), dst)
+	if it.normOrigTitle.len > 0 {
+		collectIndexGrams(sh.arena.Get(it.normOrigTitle), dst)
 	}
-	for _, tag := range it.Tags {
-		if nt := normalizeSearchText(tag); nt != "" {
-			collectIndexGrams(nt, dst)
+	if it.tagLen > 0 {
+		base := int(it.tagOff)
+		for i := 0; i < int(it.tagLen); i++ {
+			if nt := normalizeSearchText(sh.arena.Get(sh.tagSpans[base+i])); nt != "" {
+				collectIndexGrams(nt, dst)
+			}
 		}
 	}
-	if it.ReleaseYear > 0 {
-		collectIndexGrams(strconv.Itoa(int(it.ReleaseYear)), dst)
+	if it.releaseYear > 0 {
+		collectIndexGrams(strconv.Itoa(int(it.releaseYear)), dst)
 	}
+}
+
+func buildNgramCSRFromShard(sh *libraryShard) *ngramCSR {
+	n := len(sh.items)
+	if n == 0 {
+		return &ngramCSR{}
+	}
+	gramMap := make(map[string][]int32)
+	seen := make(map[string]struct{}, 32)
+	for i := 0; i < n; i++ {
+		collectCompactItemGrams(sh, int32(i), seen)
+		idx32 := int32(i)
+		for g := range seen {
+			gramMap[g] = append(gramMap[g], idx32)
+		}
+	}
+	return buildNgramCSR(gramMap)
 }
 
 func patchSortedSlice(oldSlice []int32, removed map[int32]struct{}, inserted []int32, less func(a, b int32) bool) []int32 {
@@ -1206,11 +1642,18 @@ func (idx *Index) MemoryUsageBytes() int64 {
 	return idx.totalMemoryBytes
 }
 
-// IsDegraded reports whether libraryID is registered in the index as degraded
-// (exceeded the RAM budget or evicted as cold and must fall back to Repository).
+// IsDegraded reports whether libraryID is registered in the index as fully degraded
+// (Core Tier unloaded; all operations must fall back to Repository).
 func (idx *Index) IsDegraded(libraryID int64) bool {
 	sh := idx.getShard(libraryID)
 	return sh != nil && sh.degraded
+}
+
+// IsSearchDegraded reports whether libraryID's Search Tier is unloaded (either
+// Core-Only or fully degraded), requiring Search to fall back to Repository.
+func (idx *Index) IsSearchDegraded(libraryID int64) bool {
+	sh := idx.getShard(libraryID)
+	return sh != nil && (sh.degraded || sh.searchDegraded)
 }
 
 // ShardGeneration returns the monotonic generation of a loaded shard (0 if absent).
@@ -1276,7 +1719,7 @@ func (idx *Index) findItem(itemID int64) (*libraryShard, int32, bool) {
 		if sh.degraded {
 			continue
 		}
-		if pos, ok := sh.byID[itemID]; ok {
+		if pos, ok := sh.byID.Get(itemID); ok {
 			idx.touchShard(sh)
 			return sh, pos, true
 		}
@@ -1291,57 +1734,54 @@ func (idx *Index) getOrLoadUser(ctx context.Context, userID int64, loader func(c
 	return idx.users.GetOrLoad(ctx, userID, loader)
 }
 
-// buildHierarchyAndEuler constructs fresh Series -> Season -> Episode and Album -> Track
-// adjacency maps and Euler-Tour DFS intervals on sh from sh.items and sh.byID.
+// buildHierarchyAndEuler constructs pointer-free CSR Series -> Season -> Episode and
+// Album -> Track adjacency tables and Euler-Tour DFS intervals on sh from sh.items.
 func buildHierarchyAndEuler(sh *libraryShard) {
 	items := sh.items
-	byID := sh.byID
 	n := len(items)
 
 	sh.seriesIndices = nil
-	sh.seasonsBySeries = make(map[int64][]int32)
-	sh.episodesByParent = make(map[int64][]int32)
-	sh.episodesBySeries = make(map[int64][]int32)
-	sh.tracksByAlbum = make(map[int64][]int32)
-	sh.eulerByID = make(map[int64]eulerInterval)
 	sh.leafItemIDs = nil
 	sh.leafItemIdx = nil
-	sh.leafPosByID = make(map[int64]int32)
 
-	var albumIndices []int32
+	seasonsBySeriesTmp := make(map[int64][]int32)
+	episodesByParentTmp := make(map[int64][]int32)
+	episodesBySeriesTmp := make(map[int64][]int32)
+	tracksByAlbumTmp := make(map[int64][]int32)
 	directEpisodesBySeries := make(map[int64][]int32)
+	var albumIndices []int32
 
 	for i := 0; i < n; i++ {
 		it := &items[i]
 		idx32 := int32(i)
-		switch it.Kind {
-		case KindSeries:
+		switch it.kindCode {
+		case kindCodeSeries:
 			sh.seriesIndices = append(sh.seriesIndices, idx32)
-		case KindSeason:
-			sid := it.SeriesID
+		case kindCodeSeason:
+			sid := it.seriesID
 			if sid == 0 {
-				sid = it.ParentID
+				sid = it.parentID
 			}
 			if sid != 0 {
-				sh.seasonsBySeries[sid] = append(sh.seasonsBySeries[sid], idx32)
+				seasonsBySeriesTmp[sid] = append(seasonsBySeriesTmp[sid], idx32)
 			}
-		case KindEpisode:
-			if it.ParentID != 0 {
-				if pIdx, ok := byID[it.ParentID]; ok && items[pIdx].Kind == KindSeason {
-					sh.episodesByParent[it.ParentID] = append(sh.episodesByParent[it.ParentID], idx32)
-				} else if it.SeriesID != 0 {
-					directEpisodesBySeries[it.SeriesID] = append(directEpisodesBySeries[it.SeriesID], idx32)
+		case kindCodeEpisode:
+			if it.parentID != 0 {
+				if pIdx, ok := sh.byID.Get(it.parentID); ok && items[pIdx].kindCode == kindCodeSeason {
+					episodesByParentTmp[it.parentID] = append(episodesByParentTmp[it.parentID], idx32)
+				} else if it.seriesID != 0 {
+					directEpisodesBySeries[it.seriesID] = append(directEpisodesBySeries[it.seriesID], idx32)
 				} else {
-					sh.episodesByParent[it.ParentID] = append(sh.episodesByParent[it.ParentID], idx32)
+					episodesByParentTmp[it.parentID] = append(episodesByParentTmp[it.parentID], idx32)
 				}
-			} else if it.SeriesID != 0 {
-				directEpisodesBySeries[it.SeriesID] = append(directEpisodesBySeries[it.SeriesID], idx32)
+			} else if it.seriesID != 0 {
+				directEpisodesBySeries[it.seriesID] = append(directEpisodesBySeries[it.seriesID], idx32)
 			}
-		case KindAlbum:
+		case kindCodeAlbum:
 			albumIndices = append(albumIndices, idx32)
-		case KindTrack:
-			if it.ParentID != 0 {
-				sh.tracksByAlbum[it.ParentID] = append(sh.tracksByAlbum[it.ParentID], idx32)
+		case kindCodeTrack:
+			if it.parentID != 0 {
+				tracksByAlbumTmp[it.parentID] = append(tracksByAlbumTmp[it.parentID], idx32)
 			}
 		}
 	}
@@ -1349,127 +1789,146 @@ func buildHierarchyAndEuler(sh *libraryShard) {
 	sortByOrder := func(list []int32) {
 		sort.Slice(list, func(i, j int) bool {
 			a, b := &items[list[i]], &items[list[j]]
-			if a.GroupNum != b.GroupNum {
-				return a.GroupNum < b.GroupNum
+			if a.groupNum != b.groupNum {
+				return a.groupNum < b.groupNum
 			}
-			if a.ItemNum != b.ItemNum {
-				return a.ItemNum < b.ItemNum
+			if a.itemNum != b.itemNum {
+				return a.itemNum < b.itemNum
 			}
-			return a.ID < b.ID
+			return a.id < b.id
 		})
 	}
 
 	sort.Slice(sh.seriesIndices, func(i, j int) bool {
-		return items[sh.seriesIndices[i]].ID < items[sh.seriesIndices[j]].ID
+		return items[sh.seriesIndices[i]].id < items[sh.seriesIndices[j]].id
 	})
-	for _, list := range sh.seasonsBySeries {
+	for _, list := range seasonsBySeriesTmp {
 		sortByOrder(list)
 	}
-	for _, list := range sh.episodesByParent {
+	for _, list := range episodesByParentTmp {
 		sortByOrder(list)
 	}
 	for _, list := range directEpisodesBySeries {
 		sortByOrder(list)
 	}
 	sort.Slice(albumIndices, func(i, j int) bool {
-		return items[albumIndices[i]].ID < items[albumIndices[j]].ID
+		return items[albumIndices[i]].id < items[albumIndices[j]].id
 	})
-	for _, list := range sh.tracksByAlbum {
+	for _, list := range tracksByAlbumTmp {
 		sortByOrder(list)
 	}
 
+	estContainers := len(sh.seriesIndices) + len(albumIndices)
+	for _, list := range seasonsBySeriesTmp {
+		estContainers += len(list)
+	}
+	eulerMap := newInt64EulerMap(estContainers)
+
 	// Build Euler-Tour DFS intervals over playable leaves for Series -> Season -> Episode.
 	for _, sIdx := range sh.seriesIndices {
-		seriesID := items[sIdx].ID
+		seriesID := items[sIdx].id
 		seriesTin := int32(len(sh.leafItemIDs))
 		var allEps []int32
 
-		for _, seaIdx := range sh.seasonsBySeries[seriesID] {
-			seasonID := items[seaIdx].ID
+		for _, seaIdx := range seasonsBySeriesTmp[seriesID] {
+			seasonID := items[seaIdx].id
 			seasonTin := int32(len(sh.leafItemIDs))
-			for _, epIdx := range sh.episodesByParent[seasonID] {
-				pos := int32(len(sh.leafItemIDs))
-				epID := items[epIdx].ID
+			for _, epIdx := range episodesByParentTmp[seasonID] {
+				epID := items[epIdx].id
 				sh.leafItemIDs = append(sh.leafItemIDs, epID)
 				sh.leafItemIdx = append(sh.leafItemIdx, epIdx)
-				sh.leafPosByID[epID] = pos
 				allEps = append(allEps, epIdx)
 			}
 			seasonTout := int32(len(sh.leafItemIDs))
-			sh.eulerByID[seasonID] = eulerInterval{tin: seasonTin, tout: seasonTout}
+			eulerMap.Set(seasonID, eulerInterval{tin: seasonTin, tout: seasonTout})
 		}
 
 		for _, epIdx := range directEpisodesBySeries[seriesID] {
-			pos := int32(len(sh.leafItemIDs))
-			epID := items[epIdx].ID
+			epID := items[epIdx].id
 			sh.leafItemIDs = append(sh.leafItemIDs, epID)
 			sh.leafItemIdx = append(sh.leafItemIdx, epIdx)
-			sh.leafPosByID[epID] = pos
 			allEps = append(allEps, epIdx)
 		}
 
 		seriesTout := int32(len(sh.leafItemIDs))
-		sh.eulerByID[seriesID] = eulerInterval{tin: seriesTin, tout: seriesTout}
+		eulerMap.Set(seriesID, eulerInterval{tin: seriesTin, tout: seriesTout})
 		if len(allEps) > 0 {
-			sh.episodesBySeries[seriesID] = allEps
+			episodesBySeriesTmp[seriesID] = allEps
 		}
 	}
 
 	// Build Euler-Tour intervals for Album -> Track.
 	for _, albIdx := range albumIndices {
-		albumID := items[albIdx].ID
+		albumID := items[albIdx].id
 		albTin := int32(len(sh.leafItemIDs))
-		for _, trIdx := range sh.tracksByAlbum[albumID] {
-			pos := int32(len(sh.leafItemIDs))
-			trID := items[trIdx].ID
+		for _, trIdx := range tracksByAlbumTmp[albumID] {
+			trID := items[trIdx].id
 			sh.leafItemIDs = append(sh.leafItemIDs, trID)
 			sh.leafItemIdx = append(sh.leafItemIdx, trIdx)
-			sh.leafPosByID[trID] = pos
 		}
 		albTout := int32(len(sh.leafItemIDs))
-		sh.eulerByID[albumID] = eulerInterval{tin: albTin, tout: albTout}
+		eulerMap.Set(albumID, eulerInterval{tin: albTin, tout: albTout})
 	}
+
+	leafPosMap := newInt64Int32Map(len(sh.leafItemIDs))
+	for pos, id := range sh.leafItemIDs {
+		leafPosMap.Set(id, int32(pos))
+	}
+
+	sh.seasonsBySeries = buildCSRInt32Index(seasonsBySeriesTmp)
+	sh.episodesByParent = buildCSRInt32Index(episodesByParentTmp)
+	sh.episodesBySeries = buildCSRInt32Index(episodesBySeriesTmp)
+	sh.tracksByAlbum = buildCSRInt32Index(tracksByAlbumTmp)
+	sh.eulerByID = eulerMap
+	sh.leafPosByID = leafPosMap
 }
 
-// buildLibraryShard constructs an immutable libraryShard with pre-sorted slices,
-// Series -> Season -> Episode adjacency, Euler-Tour intervals, and EN+CJK N-gram index.
-// When maxMemoryBytes > 0, it checks base footprint before allocating N-grams and aborts
-// early during N-gram construction if the shard exceeds maxMemoryBytes, returning nil.
+// buildLibraryShard constructs an immutable compact libraryShard with flat
+// pointer-free tables, stringArena, CSR hierarchy, Euler-Tour intervals, and
+// CSR EN+CJK N-gram index.
+// When maxMemoryBytes > 0:
+//   - If Core Tier itself exceeds maxMemoryBytes, returns nil (fully degraded).
+//   - If Core Tier fits but Core + Search exceeds maxMemoryBytes, aborts N-gram
+//     construction early and returns a Core-Only shard (searchDegraded == true).
 func buildLibraryShard(data LibraryShardData, gen uint64, maxMemoryBytes int64) *libraryShard {
 	n := len(data.Items)
-	items := make([]ItemSummary, n)
-	normTitles := make([]string, n)
-	normOrigTitles := make([]string, n)
-	byID := make(map[int64]int32, n)
+	items := make([]compactItem, n)
+	byID := newInt64Int32Map(n)
 	var kindCounts [kindCountSlots]int
+	var customKinds map[int32]arenaSpan
+
+	ab := newStringArenaBuilder(n*96, true)
+	var tagSpans []arenaSpan
 
 	for i, it := range data.Items {
 		if it.SortTitle == "" {
 			it.SortTitle = it.Title
 		}
-		if len(it.Tags) > 0 {
-			tagsCopy := make([]string, len(it.Tags))
-			copy(tagsCopy, it.Tags)
-			it.Tags = tagsCopy
-		}
-		// CQRS shard holds protocol-neutral shared metadata; user playstate is overlaid per user.
-		it.UserState = UserItemSummary{}
-		items[i] = it
-		normTitles[i] = normalizeSearchText(it.Title)
+		normTitle := normalizeSearchText(it.Title)
+		var normOrig string
 		if it.OriginalTitle != "" {
-			normOrigTitles[i] = normalizeSearchText(it.OriginalTitle)
+			normOrig = normalizeSearchText(it.OriginalTitle)
 		}
-		byID[it.ID] = int32(i)
-		kindCounts[kindSlot(it.Kind)]++
+		kc := kindCodeFor(it.Kind)
+		items[i] = encodeCompactItem(ab, &it, normTitle, normOrig, kc, &tagSpans)
+		if kc == kindCodeCustom {
+			if customKinds == nil {
+				customKinds = make(map[int32]arenaSpan)
+			}
+			customKinds[int32(i)] = ab.Add(string(it.Kind))
+		}
+		byID.Set(it.ID, int32(i))
+		kindCounts[int(kc)]++
 	}
 
 	sh := &libraryShard{
 		generation:     gen,
 		library:        data.Library,
 		degraded:       false,
+		arena:          ab.Build(),
 		items:          items,
-		normTitles:     normTitles,
-		normOrigTitles: normOrigTitles,
+		tagSpans:       tagSpans,
+		customKinds:    customKinds,
 		byID:           byID,
 		kindCounts:     kindCounts,
 		bySortTitle:    make([]int32, n),
@@ -1485,7 +1944,7 @@ func buildLibraryShard(data LibraryShardData, gen uint64, maxMemoryBytes int64) 
 		sh.byAddedDesc[i] = idx32
 		sh.byPremiereDesc[i] = idx32
 		sh.byRatingDesc[i] = idx32
-		lowerSortTitles[i] = strings.ToLower(items[i].SortTitle)
+		lowerSortTitles[i] = strings.ToLower(sh.itemSortTitle(idx32))
 	}
 
 	sort.Slice(sh.bySortTitle, func(i, j int) bool {
@@ -1493,34 +1952,36 @@ func buildLibraryShard(data LibraryShardData, gen uint64, maxMemoryBytes int64) 
 		if lowerSortTitles[a] != lowerSortTitles[b] {
 			return lowerSortTitles[a] < lowerSortTitles[b]
 		}
-		return items[a].ID < items[b].ID
+		return items[a].id < items[b].id
 	})
 
 	sort.Slice(sh.byAddedDesc, func(i, j int) bool {
 		a, b := sh.byAddedDesc[i], sh.byAddedDesc[j]
-		if items[a].AddedAtUnix != items[b].AddedAtUnix {
-			return items[a].AddedAtUnix > items[b].AddedAtUnix
+		if items[a].addedAtUnix != items[b].addedAtUnix {
+			return items[a].addedAtUnix > items[b].addedAtUnix
 		}
-		return items[a].ID > items[b].ID
+		return items[a].id > items[b].id
 	})
 
 	sort.Slice(sh.byPremiereDesc, func(i, j int) bool {
 		a, b := sh.byPremiereDesc[i], sh.byPremiereDesc[j]
-		aHas := items[a].PremiereDate != "" || items[a].ReleaseYear > 0
-		bHas := items[b].PremiereDate != "" || items[b].ReleaseYear > 0
+		aPrem := sh.itemPremiereDate(a)
+		bPrem := sh.itemPremiereDate(b)
+		aHas := aPrem != "" || items[a].releaseYear > 0
+		bHas := bPrem != "" || items[b].releaseYear > 0
 		if aHas != bHas {
 			return aHas
 		}
-		if items[a].PremiereDate != items[b].PremiereDate {
-			return items[a].PremiereDate > items[b].PremiereDate
+		if aPrem != bPrem {
+			return aPrem > bPrem
 		}
-		if items[a].ReleaseYear != items[b].ReleaseYear {
-			return items[a].ReleaseYear > items[b].ReleaseYear
+		if items[a].releaseYear != items[b].releaseYear {
+			return items[a].releaseYear > items[b].releaseYear
 		}
-		return items[a].ID > items[b].ID
+		return items[a].id > items[b].id
 	})
 	for _, pos := range sh.byPremiereDesc {
-		if items[pos].PremiereDate != "" || items[pos].ReleaseYear > 0 {
+		if items[pos].premiereDate.len > 0 || items[pos].releaseYear > 0 {
 			sh.premiereNonEmpty++
 		} else {
 			break
@@ -1529,18 +1990,18 @@ func buildLibraryShard(data LibraryShardData, gen uint64, maxMemoryBytes int64) 
 
 	sort.Slice(sh.byRatingDesc, func(i, j int) bool {
 		a, b := sh.byRatingDesc[i], sh.byRatingDesc[j]
-		aHas := items[a].CommunityRating > 0
-		bHas := items[b].CommunityRating > 0
+		aHas := items[a].communityRating > 0
+		bHas := items[b].communityRating > 0
 		if aHas != bHas {
 			return aHas
 		}
-		if items[a].CommunityRating != items[b].CommunityRating {
-			return items[a].CommunityRating > items[b].CommunityRating
+		if items[a].communityRating != items[b].communityRating {
+			return items[a].communityRating > items[b].communityRating
 		}
-		return items[a].ID > items[b].ID
+		return items[a].id > items[b].id
 	})
 	for _, pos := range sh.byRatingDesc {
-		if items[pos].CommunityRating > 0 {
+		if items[pos].communityRating > 0 {
 			sh.ratingNonZero++
 		} else {
 			break
@@ -1549,62 +2010,70 @@ func buildLibraryShard(data LibraryShardData, gen uint64, maxMemoryBytes int64) 
 
 	buildHierarchyAndEuler(sh)
 
-	// Check exact base footprint BEFORE allocating the N-gram inverted index.
-	runningBytes := estimateShardBytesWithoutNgrams(sh)
-	if maxMemoryBytes > 0 && runningBytes > maxMemoryBytes {
+	// Exact Core Tier footprint check before allocating Search Tier.
+	sh.coreBytes = estimateCoreBytes(sh)
+	if maxMemoryBytes > 0 && sh.coreBytes > maxMemoryBytes {
 		return nil
 	}
 
-	// Build compact EN + CJK bigram/trigram inverted index with streaming budget check.
-	sh.ngrams = make(map[string][]int32)
+	// Build compact EN + CJK bigram/trigram CSR index with streaming budget check.
+	// If Search Tier pushes this single shard over maxMemoryBytes, drop Search Tier
+	// early and return a Core-Only shard instead of failing completely.
+	runningSearchBytes := int64(unsafe.Sizeof(ngramCSR{})) + 8 // sentinel offsets
+	gramMap := make(map[string][]int32)
 	seen := make(map[string]struct{}, 32)
+	searchAborted := false
 	for i := 0; i < n; i++ {
-		collectItemGrams(&items[i], normTitles[i], normOrigTitles[i], seen)
+		collectCompactItemGrams(sh, int32(i), seen)
 		idx32 := int32(i)
 		for g := range seen {
-			prev := sh.ngrams[g]
+			prev := gramMap[g]
 			if prev == nil {
-				runningBytes += 48 + int64(len(g))
+				runningSearchBytes += int64(len(g)) + 8 // keyData + keyOff + postOff
 			}
-			sh.ngrams[g] = append(prev, idx32)
-			runningBytes += 4
+			gramMap[g] = append(prev, idx32)
+			runningSearchBytes += 4
 		}
-		if maxMemoryBytes > 0 && runningBytes > maxMemoryBytes {
-			return nil
+		if maxMemoryBytes > 0 && sh.coreBytes+runningSearchBytes > maxMemoryBytes {
+			searchAborted = true
+			break
 		}
 	}
 
-	sh.estimatedBytes = runningBytes
+	if searchAborted {
+		sh.dropSearchTier()
+	} else {
+		sh.searchIdx = buildNgramCSR(gramMap)
+		sh.searchBytes = sh.searchIdx.MemoryBytes()
+		sh.estimatedBytes = sh.coreBytes + sh.searchBytes
+	}
 	return sh
 }
 
-func quickEstimateItemBytes(it *ItemSummary) int64 {
-	total := int64(unsafe.Sizeof(ItemSummary{}))
-	total += int64(len(it.Title) + len(it.SortTitle) + len(it.OriginalTitle) +
-		len(it.PremiereDate) + len(it.PosterBlobKey) + len(it.BackdropBlobKey))
-	for _, t := range it.Tags {
-		total += 16 + int64(len(t))
-	}
-	return total
-}
-
-func quickEstimateItemsBytes(items []ItemSummary) int64 {
-	var total int64
-	for i := range items {
-		total += quickEstimateItemBytes(&items[i])
-	}
-	return total
-}
-
-// preEstimateMinShardBytes computes a conservative lower bound on the full shard
-// footprint (items + sorted slices + byID + norm string headers) before any allocation.
-// Never overestimates so tight budgets that fit exact shard size are never rejected.
-func preEstimateMinShardBytes(items []ItemSummary) int64 {
+// preEstimateMinCoreBytes computes a conservative lower bound on the Core Tier
+// footprint before any allocation. Never overestimates so tight budgets that fit
+// exact Core Tier size are never rejected prematurely.
+func preEstimateMinCoreBytes(items []ItemSummary) int64 {
 	n := int64(len(items))
 	total := int64(unsafe.Sizeof(libraryShard{}))
-	total += quickEstimateItemsBytes(items)
-	// normTitles + normOrigTitles string headers (32B) + 4 int32 sorted slices (16B) + byID (32B).
-	total += n * (32 + 16 + 32)
+	total += n * int64(unsafe.Sizeof(compactItem{}))
+	total += n * 16 // 4 int32 sorted slices
+	if n > 0 {
+		total += int64(tableCapFor(int(n))) * 12 // byID int64Int32Map
+	}
+	for i := range items {
+		it := &items[i]
+		// Strings > arenaMaxDedupLen are never deduplicated, so their raw byte lengths are a strict lower bound.
+		if len(it.Title) > arenaMaxDedupLen {
+			total += int64(len(it.Title))
+		}
+		if len(it.PosterBlobKey) > arenaMaxDedupLen {
+			total += int64(len(it.PosterBlobKey))
+		}
+		if len(it.BackdropBlobKey) > arenaMaxDedupLen {
+			total += int64(len(it.BackdropBlobKey))
+		}
+	}
 	return total
 }
 
@@ -1613,47 +2082,41 @@ func estimateHierarchyBytes(sh *libraryShard) int64 {
 	total += int64(len(sh.seriesIndices)) * 4
 	total += int64(len(sh.leafItemIDs)) * 8
 	total += int64(len(sh.leafItemIdx)) * 4
-	total += int64(len(sh.eulerByID)) * 32
-	total += int64(len(sh.leafPosByID)) * 32
-	for _, list := range sh.seasonsBySeries {
-		total += 48 + int64(len(list))*4
-	}
-	for _, list := range sh.episodesByParent {
-		total += 48 + int64(len(list))*4
-	}
-	for _, list := range sh.episodesBySeries {
-		total += 48 + int64(len(list))*4
-	}
-	for _, list := range sh.tracksByAlbum {
-		total += 48 + int64(len(list))*4
-	}
+	total += sh.eulerByID.MemoryBytes()
+	total += sh.leafPosByID.MemoryBytes()
+	total += sh.seasonsBySeries.MemoryBytes()
+	total += sh.episodesByParent.MemoryBytes()
+	total += sh.episodesBySeries.MemoryBytes()
+	total += sh.tracksByAlbum.MemoryBytes()
 	return total
 }
 
-func estimateShardBytesWithoutNgrams(sh *libraryShard) int64 {
+func estimateCoreBytes(sh *libraryShard) int64 {
+	if sh == nil || sh.degraded {
+		return 0
+	}
 	var total int64 = int64(unsafe.Sizeof(*sh))
-	total += quickEstimateItemsBytes(sh.items)
-
-	for _, s := range sh.normTitles {
-		total += 16 + int64(len(s))
+	total += int64(len(sh.items)) * int64(unsafe.Sizeof(compactItem{}))
+	total += sh.arena.MemoryBytes()
+	total += int64(len(sh.tagSpans)) * int64(unsafe.Sizeof(arenaSpan{}))
+	if len(sh.customKinds) > 0 {
+		total += int64(len(sh.customKinds)) * 32
 	}
-	for _, s := range sh.normOrigTitles {
-		total += 16 + int64(len(s))
-	}
-
-	// Four int32 pre-sorted slices + byID map + hierarchy/Euler structures.
 	total += int64(len(sh.bySortTitle)+len(sh.byAddedDesc)+len(sh.byPremiereDesc)+len(sh.byRatingDesc)) * 4
-	total += int64(len(sh.byID)) * 32
+	total += sh.byID.MemoryBytes()
 	total += estimateHierarchyBytes(sh)
 	return total
 }
 
-func estimateShardBytes(sh *libraryShard) int64 {
-	total := estimateShardBytesWithoutNgrams(sh)
-	for g, postings := range sh.ngrams {
-		total += 48 + int64(len(g)) + int64(len(postings))*4
+func estimateSearchBytes(sh *libraryShard) int64 {
+	if sh == nil || sh.degraded || sh.searchDegraded {
+		return 0
 	}
-	return total
+	return sh.searchIdx.MemoryBytes() + sh.searchDelta.MemoryBytes()
+}
+
+func estimateShardBytes(sh *libraryShard) int64 {
+	return estimateCoreBytes(sh) + estimateSearchBytes(sh)
 }
 
 // -----------------------------------------------------------------------------
@@ -1701,7 +2164,6 @@ func collectIndexGrams(norm string, dst map[string]struct{}) {
 			continue
 		}
 
-		// Latin / numeric run: index all bigrams (fixing interior 2-char blind spot) and trigrams.
 		j := i
 		for j < len(runes) && runes[j] != ' ' && !isCJKRune(runes[j]) {
 			j++
@@ -1839,7 +2301,7 @@ type searchCandidate struct {
 }
 
 func (sh *libraryShard) search(qNorm string, qTokens []string, qGrams []string, access UserAccess, kindSet map[ItemKind]struct{}) []searchCandidate {
-	if sh.degraded || len(sh.items) == 0 || !access.AllowsLibrary(sh.library.ID) {
+	if sh.degraded || sh.searchDegraded || len(sh.items) == 0 || !access.AllowsLibrary(sh.library.ID) {
 		return nil
 	}
 
@@ -1847,7 +2309,7 @@ func (sh *libraryShard) search(qNorm string, qTokens []string, qGrams []string, 
 	if len(qGrams) > 0 {
 		lists := make([][]int32, 0, len(qGrams))
 		for _, g := range qGrams {
-			p := sh.ngrams[g]
+			p := sh.lookupGram(g)
 			if len(p) == 0 {
 				return nil
 			}
@@ -1861,7 +2323,6 @@ func (sh *libraryShard) search(qNorm string, qTokens []string, qGrams []string, 
 			return nil
 		}
 	} else {
-		// Single-rune query (e.g. single CJK kanji or single letter): fast scan over shard.
 		candidates = make([]int32, len(sh.items))
 		for i := range sh.items {
 			candidates[i] = int32(i)
@@ -1870,16 +2331,15 @@ func (sh *libraryShard) search(qNorm string, qTokens []string, qGrams []string, 
 
 	out := make([]searchCandidate, 0, min(len(candidates), 32))
 	for _, pos := range candidates {
-		it := &sh.items[pos]
 		if len(kindSet) > 0 {
-			if _, ok := kindSet[it.Kind]; !ok {
+			if _, ok := kindSet[sh.itemKind(pos)]; !ok {
 				continue
 			}
 		}
-		if !access.AllowsItem(it) {
+		if !allowsCompactItem(access, sh, pos) {
 			continue
 		}
-		score := scoreSearchMatch(it, sh.normTitles[pos], sh.normOrigTitles[pos], qNorm, qTokens)
+		score := scoreCompactSearchMatch(sh, pos, qNorm, qTokens)
 		if score <= 0 {
 			continue
 		}
@@ -1892,7 +2352,7 @@ func (sh *libraryShard) search(qNorm string, qTokens []string, qGrams []string, 
 // capped candidate evaluation) scored with Levenshtein edit distance <= 1
 // (or <= 2 for queries >= 8 runes).
 func (sh *libraryShard) searchFuzzy(qNorm string, qTokens []string, access UserAccess, kindSet map[ItemKind]struct{}) []searchCandidate {
-	if sh.degraded || len(sh.items) == 0 || !access.AllowsLibrary(sh.library.ID) {
+	if sh.degraded || sh.searchDegraded || len(sh.items) == 0 || !access.AllowsLibrary(sh.library.ID) {
 		return nil
 	}
 	qRuneLen := utf8.RuneCountInString(qNorm)
@@ -1912,7 +2372,7 @@ func (sh *libraryShard) searchFuzzy(qNorm string, qTokens []string, access UserA
 
 	counts := make(map[int32]int, 64)
 	for _, g := range fuzzyGrams {
-		for _, pos := range sh.ngrams[g] {
+		for _, pos := range sh.lookupGram(g) {
 			counts[pos]++
 		}
 	}
@@ -1955,16 +2415,15 @@ func (sh *libraryShard) searchFuzzy(qNorm string, qTokens []string, access UserA
 
 	out := make([]searchCandidate, 0, min(len(cands), 16))
 	for _, c := range cands {
-		it := &sh.items[c.pos]
 		if len(kindSet) > 0 {
-			if _, ok := kindSet[it.Kind]; !ok {
+			if _, ok := kindSet[sh.itemKind(c.pos)]; !ok {
 				continue
 			}
 		}
-		if !access.AllowsItem(it) {
+		if !allowsCompactItem(access, sh, c.pos) {
 			continue
 		}
-		score := scoreFuzzyMatch(sh.normTitles[c.pos], sh.normOrigTitles[c.pos], qRunes, qTokRunes, maxDist)
+		score := scoreFuzzyMatch(sh.itemNormTitle(c.pos), sh.itemNormOrigTitle(c.pos), qRunes, qTokRunes, maxDist)
 		if score <= 0 {
 			continue
 		}
@@ -2038,6 +2497,73 @@ func scoreFuzzyField(field string, qRunes []rune, qTokRunes [][]rune, maxDist in
 	return best
 }
 
+func scoreCompactSearchMatch(sh *libraryShard, pos int32, qNorm string, qTokens []string) int {
+	it := &sh.items[pos]
+	normTitle := sh.arena.Get(it.normTitle)
+	normOrig := sh.arena.Get(it.normOrigTitle)
+
+	best := scoreFieldMatch(normTitle, qNorm, qTokens)
+	if normOrig != "" {
+		if s := scoreFieldMatch(normOrig, qNorm, qTokens); s > best {
+			best = s
+		}
+	}
+	if best == 0 && len(qTokens) > 1 && normOrig != "" {
+		combined := normTitle + " " + normOrig
+		if allTokensPresent(combined, qTokens) {
+			best = 35
+		}
+	}
+
+	if it.releaseYear > 0 {
+		yearStr := strconv.Itoa(int(it.releaseYear))
+		if yearStr == qNorm && best < 30 {
+			best = 30
+		}
+	}
+	if it.tagLen > 0 {
+		base := int(it.tagOff)
+		for i := 0; i < int(it.tagLen); i++ {
+			nt := normalizeSearchText(sh.arena.Get(sh.tagSpans[base+i]))
+			if nt == "" {
+				continue
+			}
+			if nt == qNorm && best < 30 {
+				best = 30
+			} else if strings.HasPrefix(nt, qNorm) && best < 28 {
+				best = 28
+			} else if strings.Contains(nt, qNorm) && best < 25 {
+				best = 25
+			}
+		}
+	}
+	if best == 0 && len(qTokens) > 1 && (it.tagLen > 0 || it.releaseYear > 0) {
+		var b strings.Builder
+		b.WriteString(normTitle)
+		if normOrig != "" {
+			b.WriteByte(' ')
+			b.WriteString(normOrig)
+		}
+		if it.tagLen > 0 {
+			base := int(it.tagOff)
+			for i := 0; i < int(it.tagLen); i++ {
+				if nt := normalizeSearchText(sh.arena.Get(sh.tagSpans[base+i])); nt != "" {
+					b.WriteByte(' ')
+					b.WriteString(nt)
+				}
+			}
+		}
+		if it.releaseYear > 0 {
+			b.WriteByte(' ')
+			b.WriteString(strconv.Itoa(int(it.releaseYear)))
+		}
+		if allTokensPresent(b.String(), qTokens) {
+			best = 32
+		}
+	}
+	return best
+}
+
 func scoreSearchMatch(it *ItemSummary, normTitle, normOrig, qNorm string, qTokens []string) int {
 	best := scoreFieldMatch(normTitle, qNorm, qTokens)
 	if normOrig != "" {
@@ -2052,7 +2578,6 @@ func scoreSearchMatch(it *ItemSummary, normTitle, normOrig, qNorm string, qToken
 		}
 	}
 
-	// Score release year and tags when matched directly.
 	if it != nil {
 		if it.ReleaseYear > 0 {
 			yearStr := strconv.Itoa(int(it.ReleaseYear))
@@ -2073,7 +2598,6 @@ func scoreSearchMatch(it *ItemSummary, normTitle, normOrig, qNorm string, qToken
 				best = 25
 			}
 		}
-		// Multi-token cross-field match combining title, original title, tags, and release year.
 		if best == 0 && len(qTokens) > 1 && (len(it.Tags) > 0 || it.ReleaseYear > 0) {
 			var b strings.Builder
 			b.WriteString(normTitle)
@@ -2158,181 +2682,9 @@ func intersectSortedInt32(lists [][]int32) []int32 {
 	return cur
 }
 
-// -----------------------------------------------------------------------------
-// Active-User LRU Cache with Singleflight Hydration & Euler-Tour Cache
-// -----------------------------------------------------------------------------
-
-type cachedEulerWatched struct {
-	watchedVer uint64
-	positions  []int32 // immutable sorted Euler-Tour leaf positions watched by user
-}
-
-type userEntry struct {
-	userID   int64
-	estBytes atomic.Int64
-
-	mu         sync.RWMutex
-	states     map[int64]UserItemSummary
-	resumeIDs  map[int64]struct{} // itemIDs with PositionMS > 0 && !Watched
-	watchedIDs map[int64]struct{} // itemIDs with Watched == true
-	watchedVer uint64
-	eulerCache map[uint64]cachedEulerWatched
-}
-
-func newUserEntry(userID int64, states map[int64]UserItemSummary) *userEntry {
-	if states == nil {
-		states = make(map[int64]UserItemSummary)
-	}
-	resumeIDs := make(map[int64]struct{})
-	watchedIDs := make(map[int64]struct{})
-	for itemID, st := range states {
-		if st.Watched {
-			watchedIDs[itemID] = struct{}{}
-		} else if st.PositionMS > 0 {
-			resumeIDs[itemID] = struct{}{}
-		}
-	}
-	u := &userEntry{
-		userID:     userID,
-		states:     states,
-		resumeIDs:  resumeIDs,
-		watchedIDs: watchedIDs,
-		eulerCache: make(map[uint64]cachedEulerWatched),
-	}
-	u.recomputeEstBytesLocked()
-	return u
-}
-
-func (u *userEntry) recomputeEstBytesLocked() {
-	total := int64(unsafe.Sizeof(*u)) + 128
-	total += int64(len(u.states)) * (int64(unsafe.Sizeof(UserItemSummary{})) + 32)
-	total += int64(len(u.resumeIDs)) * 24
-	total += int64(len(u.watchedIDs)) * 24
-	for _, c := range u.eulerCache {
-		total += 48 + int64(len(c.positions))*4
-	}
-	u.estBytes.Store(total)
-}
-
-func (u *userEntry) updateSecondaryLocked(itemID int64, st UserItemSummary) {
-	if st.Watched {
-		u.watchedIDs[itemID] = struct{}{}
-		delete(u.resumeIDs, itemID)
-	} else {
-		delete(u.watchedIDs, itemID)
-		if st.PositionMS > 0 {
-			u.resumeIDs[itemID] = struct{}{}
-		} else {
-			delete(u.resumeIDs, itemID)
-		}
-	}
-}
-
-func (u *userEntry) getState(itemID int64) (UserItemSummary, bool) {
-	if u == nil {
-		return UserItemSummary{}, false
-	}
-	u.mu.RLock()
-	st, ok := u.states[itemID]
-	u.mu.RUnlock()
-	return st, ok
-}
-
-func (u *userEntry) applyDelta(itemID int64, state UserItemSummary) {
-	u.mu.Lock()
-	prev := u.states[itemID]
-	if prev.LastPlayedUnix > 0 && state.LastPlayedUnix > 0 && state.LastPlayedUnix < prev.LastPlayedUnix {
-		u.mu.Unlock()
-		return
-	}
-	u.states[itemID] = state
-	u.updateSecondaryLocked(itemID, state)
-	if prev.Watched != state.Watched {
-		u.watchedVer++
-	}
-	u.recomputeEstBytesLocked()
-	u.mu.Unlock()
-}
-
-func (u *userEntry) applyProgressDelta(itemID, positionMS, lastPlayedUnix int64) {
-	pos := max(positionMS, 0)
-	u.mu.Lock()
-	st := u.states[itemID]
-	if lastPlayedUnix == 0 || st.LastPlayedUnix == 0 || lastPlayedUnix >= st.LastPlayedUnix {
-		st.PositionMS = pos
-		if lastPlayedUnix > st.LastPlayedUnix {
-			st.LastPlayedUnix = lastPlayedUnix
-		}
-		u.states[itemID] = st
-		u.updateSecondaryLocked(itemID, st)
-		u.recomputeEstBytesLocked()
-	}
-	u.mu.Unlock()
-}
-
-// withReadLock invokes fn while holding u's read lock, exposing the underlying
-// state map and secondary resume/watched ID sets without cloning. Callers must
-// not mutate the passed maps, perform I/O, or re-enter u's methods inside fn.
-func (u *userEntry) withReadLock(fn func(states map[int64]UserItemSummary, resumeIDs, watchedIDs map[int64]struct{})) {
-	if u == nil {
-		return
-	}
-	u.mu.RLock()
-	fn(u.states, u.resumeIDs, u.watchedIDs)
-	u.mu.RUnlock()
-}
-
-// watchedPositionsForShard returns an immutable sorted slice of Euler-Tour leaf positions
-// watched by this user in shard, cached per (shard.generation, user.watchedVer).
-func (u *userEntry) watchedPositionsForShard(sh *libraryShard) []int32 {
-	if u == nil || len(sh.leafItemIDs) == 0 {
-		return nil
-	}
-
-	u.mu.RLock()
-	if c, ok := u.eulerCache[sh.generation]; ok && c.watchedVer == u.watchedVer {
-		u.mu.RUnlock()
-		return c.positions
-	}
-	u.mu.RUnlock()
-
-	u.mu.Lock()
-	defer u.mu.Unlock()
-
-	if c, ok := u.eulerCache[sh.generation]; ok && c.watchedVer == u.watchedVer {
-		return c.positions
-	}
-
-	var positions []int32
-	if len(u.watchedIDs) <= len(sh.leafItemIDs) {
-		for itemID := range u.watchedIDs {
-			if pos, ok := sh.leafPosByID[itemID]; ok {
-				positions = append(positions, pos)
-			}
-		}
-		slices.Sort(positions)
-	} else {
-		for pos, itemID := range sh.leafItemIDs {
-			if _, ok := u.watchedIDs[itemID]; ok {
-				positions = append(positions, int32(pos))
-			}
-		}
-	}
-
-	// Keep per-user euler cache bounded so obsolete shard generations are reclaimed.
-	if len(u.eulerCache) >= 32 {
-		clear(u.eulerCache)
-	}
-	u.eulerCache[sh.generation] = cachedEulerWatched{
-		watchedVer: u.watchedVer,
-		positions:  positions,
-	}
-	u.recomputeEstBytesLocked()
-	return positions
-}
-
-// hydrateItemUserState populates UserState for a single item, using Euler-Tour intervals
-// for containers (series, season, album) and direct map lookup for playable items.
+// hydrateItemUserState populates UserState for a single item, using chunkedBitset
+// Euler-Tour range counting for containers (series, season, album) and direct
+// lookup for playable items.
 func hydrateItemUserState(sh *libraryShard, it *ItemSummary, u *userEntry, access UserAccess) UserItemSummary {
 	var st UserItemSummary
 	if u != nil {
@@ -2343,7 +2695,7 @@ func hydrateItemUserState(sh *libraryShard, it *ItemSummary, u *userEntry, acces
 		return st
 	}
 
-	iv, ok := sh.eulerByID[it.ID]
+	iv, ok := sh.eulerByID.Get(it.ID)
 	if !ok {
 		return st
 	}
@@ -2355,13 +2707,8 @@ func hydrateItemUserState(sh *libraryShard, it *ItemSummary, u *userEntry, acces
 	}
 
 	if !access.HasItemFilters() {
-		watchedPos := u.watchedPositionsForShard(sh)
-		var watchedCount int32
-		if len(watchedPos) > 0 {
-			lo := sort.Search(len(watchedPos), func(i int) bool { return watchedPos[i] >= iv.tin })
-			hi := sort.Search(len(watchedPos), func(i int) bool { return watchedPos[i] >= iv.tout })
-			watchedCount = int32(hi - lo)
-		}
+		bs := u.watchedBitsetForShard(sh)
+		watchedCount := bs.CountRange(iv.tin, iv.tout)
 		st.UnplayedCount = total - watchedCount
 		st.PlayedPercent = float32(watchedCount) * 100.0 / float32(total)
 		st.Watched = st.UnplayedCount == 0 && total > 0
@@ -2369,21 +2716,19 @@ func hydrateItemUserState(sh *libraryShard, it *ItemSummary, u *userEntry, acces
 	}
 
 	// Policy-filtered subtree count (parental rating / blocked tags active):
-	// scan only this container's contiguous Euler-Tour leaf slice with zero recursion.
+	// scan only this container's contiguous Euler-Tour leaf slice with zero allocations.
 	var accessibleTotal, watchedCount int32
 	if u != nil {
 		u.mu.RLock()
 	}
 	for p := iv.tin; p < iv.tout; p++ {
-		leaf := &sh.items[sh.leafItemIdx[p]]
-		if !access.AllowsItem(leaf) {
+		leafPos := sh.leafItemIdx[p]
+		if !allowsCompactItem(access, sh, leafPos) {
 			continue
 		}
 		accessibleTotal++
-		if u != nil {
-			if lst, ok := u.states[leaf.ID]; ok && lst.Watched {
-				watchedCount++
-			}
+		if u != nil && u.isWatchedLocked(sh.items[leafPos].id) {
+			watchedCount++
 		}
 	}
 	if u != nil {
@@ -2400,224 +2745,4 @@ func hydrateItemUserState(sh *libraryShard, it *ItemSummary, u *userEntry, acces
 	st.PlayedPercent = float32(watchedCount) * 100.0 / float32(accessibleTotal)
 	st.Watched = st.UnplayedCount == 0
 	return st
-}
-
-type userLoadCall struct {
-	done  chan struct{}
-	entry *userEntry
-	err   error
-}
-
-type pendingItemDelta struct {
-	hasFull        bool
-	full           UserItemSummary
-	hasProgress    bool
-	positionMS     int64
-	lastPlayedUnix int64
-}
-
-type userStateCache struct {
-	maxUsers int
-
-	mu           sync.Mutex
-	ll           *list.List
-	entries      map[int64]*list.Element
-	pending      map[int64]map[int64]pendingItemDelta
-	pendingOrder []int64
-	inflight     map[int64]*userLoadCall
-}
-
-func newUserStateCache(maxUsers int) *userStateCache {
-	if maxUsers <= 0 {
-		maxUsers = DefaultMaxCachedUsers
-	}
-	return &userStateCache{
-		maxUsers: maxUsers,
-		ll:       list.New(),
-		entries:  make(map[int64]*list.Element),
-		pending:  make(map[int64]map[int64]pendingItemDelta),
-		inflight: make(map[int64]*userLoadCall),
-	}
-}
-
-func (c *userStateCache) Len() int {
-	c.mu.Lock()
-	n := len(c.entries)
-	c.mu.Unlock()
-	return n
-}
-
-func (c *userStateCache) EstimatedBytes() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var total int64
-	for _, elem := range c.entries {
-		entry := elem.Value.(*userEntry)
-		total += entry.estBytes.Load() + 64 // list.Element + map entry overhead
-	}
-	for _, m := range c.pending {
-		total += 64 + int64(len(m))*(int64(unsafe.Sizeof(pendingItemDelta{}))+32)
-	}
-	return total
-}
-
-func (c *userStateCache) getOrCreatePendingLocked(userID int64) map[int64]pendingItemDelta {
-	m, ok := c.pending[userID]
-	if !ok {
-		for len(c.pending) >= c.maxUsers && len(c.pendingOrder) > 0 {
-			oldest := c.pendingOrder[0]
-			c.pendingOrder = c.pendingOrder[1:]
-			delete(c.pending, oldest)
-		}
-		m = make(map[int64]pendingItemDelta, 4)
-		c.pending[userID] = m
-		c.pendingOrder = append(c.pendingOrder, userID)
-	}
-	return m
-}
-
-func (c *userStateCache) ApplyDelta(userID, itemID int64, state UserItemSummary) {
-	if userID == 0 {
-		return
-	}
-	c.mu.Lock()
-	if elem, ok := c.entries[userID]; ok {
-		entry := elem.Value.(*userEntry)
-		c.ll.MoveToFront(elem)
-		c.mu.Unlock()
-		entry.applyDelta(itemID, state)
-		return
-	}
-
-	// User not yet hydrated in LRU: record full delta so it is overlaid atomically upon hydration.
-	m := c.getOrCreatePendingLocked(userID)
-	if cur, ok := m[itemID]; ok && cur.hasFull && cur.full.LastPlayedUnix > 0 && state.LastPlayedUnix > 0 && state.LastPlayedUnix < cur.full.LastPlayedUnix {
-		c.mu.Unlock()
-		return
-	}
-	m[itemID] = pendingItemDelta{
-		hasFull: true,
-		full:    state,
-	}
-	c.mu.Unlock()
-}
-
-func (c *userStateCache) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix int64) {
-	if userID == 0 {
-		return
-	}
-	pos := max(positionMS, 0)
-	c.mu.Lock()
-	if elem, ok := c.entries[userID]; ok {
-		entry := elem.Value.(*userEntry)
-		c.ll.MoveToFront(elem)
-		c.mu.Unlock()
-		entry.applyProgressDelta(itemID, pos, lastPlayedUnix)
-		return
-	}
-
-	// User not yet hydrated in LRU: record incremental progress delta without clobbering
-	// persisted watched/favorite/play_count fields when hydration runs.
-	m := c.getOrCreatePendingLocked(userID)
-	d := m[itemID]
-	if d.hasFull {
-		if lastPlayedUnix == 0 || d.full.LastPlayedUnix == 0 || lastPlayedUnix >= d.full.LastPlayedUnix {
-			d.full.PositionMS = pos
-			if lastPlayedUnix > d.full.LastPlayedUnix {
-				d.full.LastPlayedUnix = lastPlayedUnix
-			}
-		}
-	} else if !d.hasProgress || lastPlayedUnix == 0 || d.lastPlayedUnix == 0 || lastPlayedUnix >= d.lastPlayedUnix {
-		d.hasProgress = true
-		d.positionMS = pos
-		if lastPlayedUnix > d.lastPlayedUnix {
-			d.lastPlayedUnix = lastPlayedUnix
-		}
-	}
-	m[itemID] = d
-	c.mu.Unlock()
-}
-
-func (c *userStateCache) GetOrLoad(ctx context.Context, userID int64, loader func(context.Context, int64) (map[int64]UserItemSummary, error)) (*userEntry, error) {
-	c.mu.Lock()
-	if elem, ok := c.entries[userID]; ok {
-		entry := elem.Value.(*userEntry)
-		c.ll.MoveToFront(elem)
-		c.mu.Unlock()
-		return entry, nil
-	}
-
-	if call, ok := c.inflight[userID]; ok {
-		c.mu.Unlock()
-		select {
-		case <-call.done:
-			return call.entry, call.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-
-	call := &userLoadCall{done: make(chan struct{})}
-	c.inflight[userID] = call
-	c.mu.Unlock()
-
-	var loaded map[int64]UserItemSummary
-	var err error
-	if loader != nil {
-		loaded, err = loader(ctx, userID)
-	}
-
-	c.mu.Lock()
-	delete(c.inflight, userID)
-	if err != nil {
-		call.err = err
-		close(call.done)
-		c.mu.Unlock()
-		return nil, err
-	}
-
-	if loaded == nil {
-		loaded = make(map[int64]UserItemSummary)
-	}
-	// Overlay any synchronous deltas written before or during hydration.
-	if deltas, ok := c.pending[userID]; ok {
-		for itemID, d := range deltas {
-			if d.hasFull {
-				loaded[itemID] = d.full
-			} else if d.hasProgress {
-				st := loaded[itemID]
-				if d.lastPlayedUnix == 0 || st.LastPlayedUnix == 0 || d.lastPlayedUnix >= st.LastPlayedUnix {
-					st.PositionMS = d.positionMS
-					if d.lastPlayedUnix > st.LastPlayedUnix {
-						st.LastPlayedUnix = d.lastPlayedUnix
-					}
-					loaded[itemID] = st
-				}
-			}
-		}
-		delete(c.pending, userID)
-	}
-
-	entry := newUserEntry(userID, loaded)
-	if existing, ok := c.entries[userID]; ok {
-		c.ll.MoveToFront(existing)
-		entry = existing.Value.(*userEntry)
-	} else {
-		elem := c.ll.PushFront(entry)
-		c.entries[userID] = elem
-		for c.ll.Len() > c.maxUsers {
-			tail := c.ll.Back()
-			if tail == nil {
-				break
-			}
-			evicted := tail.Value.(*userEntry)
-			delete(c.entries, evicted.userID)
-			c.ll.Remove(tail)
-		}
-	}
-
-	call.entry = entry
-	close(call.done)
-	c.mu.Unlock()
-	return entry, nil
 }
