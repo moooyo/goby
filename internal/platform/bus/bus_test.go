@@ -355,9 +355,10 @@ func TestSeqTrackerMaxWindowBoundsMemory(t *testing.T) {
 	}
 	tr.Seed(1)
 
-	deliver, gapOpened := tr.Accept(100_000)
-	if !deliver || !gapOpened {
-		t.Fatalf("Accept(100_000) = (deliver=%v, gapOpened=%v), want (true, true)", deliver, gapOpened)
+	deliver, gapOpened, overflowed, overflowFrom, overflowTo := tr.Accept(100_000)
+	if !deliver || !gapOpened || !overflowed || overflowFrom != 1 || overflowTo != 100_000 {
+		t.Fatalf("Accept(100_000) = (deliver=%v, gapOpened=%v, overflowed=%v, from=%d, to=%d), want (true, true, true, 1, 100000)",
+			deliver, gapOpened, overflowed, overflowFrom, overflowTo)
 	}
 	contig, high, seenLen, gapLen := tr.Stats()
 	if high != 100_000 || contig != 100_000-64 {
@@ -368,10 +369,10 @@ func TestSeqTrackerMaxWindowBoundsMemory(t *testing.T) {
 	}
 
 	// An event within the window (99_999) is still delivered; one below floor (100) is rejected.
-	if ok, _ := tr.Accept(99_999); !ok {
+	if ok, _, _, _, _ := tr.Accept(99_999); !ok {
 		t.Fatal("expected seq 99_999 inside window to be delivered")
 	}
-	if ok, _ := tr.Accept(100); ok {
+	if ok, _, _, _, _ := tr.Accept(100); ok {
 		t.Fatal("expected seq 100 below evicted floor to be rejected")
 	}
 
@@ -436,5 +437,282 @@ func TestIsUndefinedTableErr(t *testing.T) {
 	}
 	if isUndefinedTableErr(errors.New("other error")) {
 		t.Fatalf("expected false for generic error")
+	}
+}
+
+func TestIsDurableTopicClassification(t *testing.T) {
+	durable := []Topic{TopicRevocation, TopicCatalogDelta, TopicPlaystate}
+	for _, topic := range durable {
+		if !IsDurableTopic(topic) {
+			t.Errorf("IsDurableTopic(%q) = false, want true", topic)
+		}
+	}
+	ephemeral := []Topic{TopicJobsWakeup, TopicLiveSession, TopicWorkerState, TopicSeekPreempt, TopicEpochReset, Topic("custom_signal")}
+	for _, topic := range ephemeral {
+		if IsDurableTopic(topic) {
+			t.Errorf("IsDurableTopic(%q) = true, want false", topic)
+		}
+	}
+}
+
+func TestPGBusDualChannelLargeDurableAndEphemeralPublish(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+
+	outbox := make(map[int64]Event)
+	var nextSeq int64
+	var outboxInserts atomic.Int32
+	var notifiedPayloads []string
+
+	b := &PGBus{
+		nodeID: "node-a",
+		local:  NewMemoryBus("node-a"),
+		insertOutboxFn: func(_ context.Context, topic Topic, nodeID, payloadJSON string) (int64, time.Time, error) {
+			outboxInserts.Add(1)
+			nextSeq++
+			outbox[nextSeq] = Event{
+				Seq:       nextSeq,
+				Topic:     topic,
+				NodeID:    nodeID,
+				Timestamp: now,
+				Payload:   json.RawMessage(payloadJSON),
+			}
+			return nextSeq, now, nil
+		},
+		execNotifyFn: func(_ context.Context, channel, payload string) error {
+			if channel != pgNotifyChannel {
+				t.Errorf("unexpected notify channel %q", channel)
+			}
+			notifiedPayloads = append(notifiedPayloads, payload)
+			return nil
+		},
+		fetchBySeqFn: func(_ context.Context, seq int64) (Event, bool, error) {
+			ev, ok := outbox[seq]
+			return ev, ok, nil
+		},
+	}
+	defer b.local.Close()
+
+	// 1. Durable topic with >10 KB payload succeeds with zero 7,500-byte error and emits tiny ref:true pointer.
+	largeIDs := make([]int64, 2500)
+	for i := range largeIDs {
+		largeIDs[i] = int64(100_000 + i)
+	}
+	largePayload := map[string]any{"library_id": 7, "item_ids": largeIDs}
+	rawCheck, _ := json.Marshal(largePayload)
+	if len(rawCheck) <= 10_240 {
+		t.Fatalf("test setup error: payload only %d bytes, want >10KB", len(rawCheck))
+	}
+
+	if err := b.Publish(ctx, TopicCatalogDelta, largePayload); err != nil {
+		t.Fatalf("Publish(>10KB durable topic) failed: %v", err)
+	}
+	if outboxInserts.Load() != 1 {
+		t.Fatalf("outboxInserts = %d, want 1", outboxInserts.Load())
+	}
+	if len(notifiedPayloads) != 1 {
+		t.Fatalf("notifiedPayloads len = %d, want 1", len(notifiedPayloads))
+	}
+	if len(notifiedPayloads[0]) >= 160 {
+		t.Fatalf("durable pg_notify pointer too large (%d bytes): %s", len(notifiedPayloads[0]), notifiedPayloads[0])
+	}
+	var ref pgNotifyRef
+	if err := json.Unmarshal([]byte(notifiedPayloads[0]), &ref); err != nil {
+		t.Fatalf("unmarshal ref pointer: %v", err)
+	}
+	if !ref.Ref || ref.Seq != 1 || ref.Topic != TopicCatalogDelta || ref.NodeID != "node-a" {
+		t.Fatalf("unexpected ref pointer: %+v", ref)
+	}
+
+	// Receiver resolves ref:true pointer from cluster_events and dispatches full >10KB payload.
+	var gotCatalog Event
+	var gotCatalogCount atomic.Int32
+	b.Subscribe(TopicCatalogDelta, func(_ context.Context, ev Event) {
+		gotCatalogCount.Add(1)
+		gotCatalog = ev
+	})
+	if err := b.handleNotificationPayload(ctx, notifiedPayloads[0]); err != nil {
+		t.Fatalf("handleNotificationPayload(ref): %v", err)
+	}
+	if gotCatalogCount.Load() != 1 || gotCatalog.Seq != 1 || len(gotCatalog.Payload) != len(rawCheck) {
+		t.Fatalf("dispatched durable event mismatch: count=%d seq=%d payloadLen=%d want=%d",
+			gotCatalogCount.Load(), gotCatalog.Seq, len(gotCatalog.Payload), len(rawCheck))
+	}
+
+	// 2. Ephemeral signaling topics NEVER insert into cluster_events and deliver inline via pg_notify.
+	var gotWakeup Event
+	var gotWakeupCount atomic.Int32
+	b.Subscribe(TopicJobsWakeup, func(_ context.Context, ev Event) {
+		gotWakeupCount.Add(1)
+		gotWakeup = ev
+	})
+	for _, topic := range []Topic{TopicJobsWakeup, TopicLiveSession, TopicWorkerState, TopicSeekPreempt} {
+		if err := b.Publish(ctx, topic, map[string]any{"kind": string(topic)}); err != nil {
+			t.Fatalf("Publish(ephemeral %s): %v", topic, err)
+		}
+	}
+	if outboxInserts.Load() != 1 {
+		t.Fatalf("ephemeral topics unexpectedly wrote to cluster_events: inserts=%d, want 1", outboxInserts.Load())
+	}
+	if len(notifiedPayloads) != 5 {
+		t.Fatalf("notifiedPayloads len = %d, want 5", len(notifiedPayloads))
+	}
+	// Deliver the inline TopicJobsWakeup notification (index 1).
+	if err := b.handleNotificationPayload(ctx, notifiedPayloads[1]); err != nil {
+		t.Fatalf("handleNotificationPayload(ephemeral): %v", err)
+	}
+	if gotWakeupCount.Load() != 1 || gotWakeup.Topic != TopicJobsWakeup || gotWakeup.Seq != 0 {
+		t.Fatalf("ephemeral dispatch mismatch: count=%d ev=%+v", gotWakeupCount.Load(), gotWakeup)
+	}
+}
+
+func TestPGBusEpochResetOnWindowOverflowAndPurgedGap(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 11, 0, 0, 0, time.UTC)
+
+	// Part A: seqTracker window overflow emits TopicEpochReset instead of silently dropping.
+	bOverflow := &PGBus{
+		nodeID: "node-a",
+		local:  NewMemoryBus("node-a"),
+		tracker: seqTracker{
+			maxWindow: 32,
+			now:       func() time.Time { return now },
+		},
+	}
+	defer bOverflow.local.Close()
+	bOverflow.tracker.Seed(10)
+
+	var resets []EpochResetPayload
+	bOverflow.Subscribe(TopicEpochReset, func(_ context.Context, ev Event) {
+		var p EpochResetPayload
+		if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			t.Errorf("unmarshal EpochResetPayload: %v", err)
+		}
+		resets = append(resets, p)
+	})
+	var delivered []int64
+	bOverflow.Subscribe(TopicRevocation, func(_ context.Context, ev Event) {
+		delivered = append(delivered, ev.Seq)
+	})
+
+	if err := bOverflow.dispatchDedup(ctx, Event{Seq: 500, Topic: TopicRevocation, NodeID: "node-b", Timestamp: now}); err != nil {
+		t.Fatalf("dispatchDedup(500): %v", err)
+	}
+	if len(resets) != 1 || resets[0].Reason != "seq_window_overflow" || resets[0].FromSeq != 10 || resets[0].ToSeq != 500 {
+		t.Fatalf("unexpected overflow EpochReset: %+v", resets)
+	}
+	if len(delivered) != 1 || delivered[0] != 500 {
+		t.Fatalf("expected seq 500 to still be delivered, got %v", delivered)
+	}
+
+	// Part B: catchUp detects purged gap (MIN(seq) > lastSeq+1) and emits TopicEpochReset,
+	// then cleanly replays surviving rows >= MIN(seq) with zero spurious gaps.
+	bPurged := &PGBus{
+		nodeID: "node-a",
+		local:  NewMemoryBus("node-a"),
+		tracker: seqTracker{
+			now: func() time.Time { return now },
+		},
+		fetchMinSeqFn: func(_ context.Context) (int64, error) {
+			return 1001, nil // rows 1..1000 purged after >1h partition
+		},
+		fetchCatchUpFn: func(_ context.Context, afterSeq int64) ([]Event, error) {
+			if afterSeq < 1001 {
+				return []Event{
+					{Seq: 1001, Topic: TopicCatalogDelta, NodeID: "node-b", Timestamp: now, Payload: json.RawMessage(`{"library_id":1}`)},
+					{Seq: 1002, Topic: TopicCatalogDelta, NodeID: "node-b", Timestamp: now, Payload: json.RawMessage(`{"library_id":2}`)},
+				}, nil
+			}
+			return nil, nil
+		},
+	}
+	defer bPurged.local.Close()
+	bPurged.tracker.Seed(250)
+
+	var purgeResets []EpochResetPayload
+	bPurged.Subscribe(TopicEpochReset, func(_ context.Context, ev Event) {
+		var p EpochResetPayload
+		_ = json.Unmarshal(ev.Payload, &p)
+		purgeResets = append(purgeResets, p)
+	})
+	var replayed []int64
+	bPurged.Subscribe(TopicCatalogDelta, func(_ context.Context, ev Event) {
+		replayed = append(replayed, ev.Seq)
+	})
+
+	if err := bPurged.catchUp(ctx); err != nil {
+		t.Fatalf("catchUp: %v", err)
+	}
+	if len(purgeResets) != 1 || purgeResets[0].Reason != "outbox_purged" || purgeResets[0].FromSeq != 250 || purgeResets[0].ToSeq != 1001 {
+		t.Fatalf("unexpected purged-gap EpochReset: %+v", purgeResets)
+	}
+	if len(replayed) != 2 || replayed[0] != 1001 || replayed[1] != 1002 {
+		t.Fatalf("replayed seqs = %v, want [1001 1002]", replayed)
+	}
+	if bPurged.tracker.HasGaps() || bPurged.tracker.ContiguousSeq() != 1002 {
+		t.Fatalf("expected contiguousSeq=1002 with zero gaps, got contig=%d hasGaps=%v",
+			bPurged.tracker.ContiguousSeq(), bPurged.tracker.HasGaps())
+	}
+}
+
+func TestPGBusStartFromWatermarkReplaysStrictlyAfterW0(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	allRows := []Event{
+		{Seq: 48, Topic: TopicRevocation, NodeID: "node-b", Timestamp: now},
+		{Seq: 49, Topic: TopicRevocation, NodeID: "node-b", Timestamp: now},
+		{Seq: 50, Topic: TopicRevocation, NodeID: "node-b", Timestamp: now}, // W0
+		{Seq: 51, Topic: TopicRevocation, NodeID: "node-b", Timestamp: now}, // committed during WarmRevocations
+		{Seq: 52, Topic: TopicRevocation, NodeID: "node-b", Timestamp: now}, // committed during RefreshAll
+	}
+
+	b := &PGBus{
+		nodeID: "node-a",
+		local:  NewMemoryBus("node-a"),
+		fetchMinSeqFn: func(_ context.Context) (int64, error) {
+			return 48, nil
+		},
+		fetchCatchUpFn: func(_ context.Context, afterSeq int64) ([]Event, error) {
+			var out []Event
+			for _, ev := range allRows {
+				if ev.Seq > afterSeq {
+					out = append(out, ev)
+				}
+			}
+			return out, nil
+		},
+	}
+	defer func() { _ = b.Close() }()
+
+	var got []int64
+	var resets int
+	b.Subscribe(TopicRevocation, func(_ context.Context, ev Event) {
+		got = append(got, ev.Seq)
+	})
+	b.Subscribe(TopicEpochReset, func(_ context.Context, _ Event) {
+		resets++
+	})
+
+	const w0 int64 = 50
+	if err := b.StartFrom(ctx, w0); err != nil {
+		t.Fatalf("StartFrom(%d): %v", w0, err)
+	}
+	if resets != 0 {
+		t.Fatalf("unexpected EpochReset during normal StartFrom replay: %d", resets)
+	}
+	if len(got) != 2 || got[0] != 51 || got[1] != 52 {
+		t.Fatalf("StartFrom(50) replayed %v, want [51 52]", got)
+	}
+	if b.tracker.ContiguousSeq() != 52 {
+		t.Fatalf("ContiguousSeq = %d, want 52", b.tracker.ContiguousSeq())
+	}
+
+	// Duplicate delivery of seq 51 via LISTEN after StartFrom must be deduplicated.
+	if err := b.dispatchDedup(ctx, allRows[3]); err != nil {
+		t.Fatalf("dispatchDedup duplicate 51: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("duplicate seq 51 was delivered twice: %v", got)
 	}
 }

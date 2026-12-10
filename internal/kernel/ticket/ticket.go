@@ -49,6 +49,7 @@ type Claims struct {
 	AssetID        int64  `json:"a"`
 	MediaRevision  int32  `json:"r"`
 	PolicyVersion  int32  `json:"p"`
+	AuthGen        int64  `json:"ag,omitempty"`
 	AllowedPrefix  string `json:"x"`
 	KeyEpoch       uint32 `json:"k"`
 	ExpiresUnix    int64  `json:"e"`
@@ -315,7 +316,7 @@ func IsValidPrefix(prefix string) bool {
 }
 
 func isValidGrantClaims(c Claims) bool {
-	if c.MaxVideoWidth < 0 || c.MaxVideoHeight < 0 || c.MaxBitrateBPS < 0 {
+	if c.AuthGen < 0 || c.MaxVideoWidth < 0 || c.MaxVideoHeight < 0 || c.MaxBitrateBPS < 0 {
 		return false
 	}
 	if len(c.AllowedProfile) > 128 || strings.ContainsAny(c.AllowedProfile, "\x00\r\n/?#\\") {

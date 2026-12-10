@@ -41,6 +41,7 @@ type Config struct {
 	EnableEmby             bool
 	EnablePlex             bool
 	DatabaseURL            string
+	DirectDatabaseURL      string
 	PGForegroundConns      int32
 	PGBackgroundConns      int32
 	PGSimpleProtocol       bool
@@ -210,6 +211,12 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		logLevel = defaultLogLevel
 	}
 
+	databaseURL := strings.TrimSpace(getenv("GOBY_DATABASE_URL"))
+	directDatabaseURL := strings.TrimSpace(getenv("GOBY_DATABASE_DIRECT_URL"))
+	if directDatabaseURL == "" {
+		directDatabaseURL = databaseURL
+	}
+
 	cfg := Config{
 		NodeID:                 nodeID,
 		ListenAddr:             listenAddr,
@@ -220,7 +227,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		WebhookToken:           strings.TrimSpace(getenv("GOBY_WEBHOOK_TOKEN")),
 		EnableEmby:             enableEmby,
 		EnablePlex:             enablePlex,
-		DatabaseURL:            strings.TrimSpace(getenv("GOBY_DATABASE_URL")),
+		DatabaseURL:            databaseURL,
+		DirectDatabaseURL:      directDatabaseURL,
 		PGForegroundConns:      pgFGConns,
 		PGBackgroundConns:      pgBGConns,
 		PGSimpleProtocol:       pgSimpleProtocol,
@@ -367,6 +375,9 @@ func (c Config) withDefaults() Config {
 	if c.PGBackgroundConns <= 0 {
 		c.PGBackgroundConns = pg.DefaultBackgroundConns
 	}
+	if strings.TrimSpace(c.DirectDatabaseURL) == "" {
+		c.DirectDatabaseURL = strings.TrimSpace(c.DatabaseURL)
+	}
 	if strings.TrimSpace(c.LogLevel) == "" {
 		c.LogLevel = defaultLogLevel
 	}
@@ -388,6 +399,9 @@ func parseSlogLevel(raw string) slog.Level {
 
 func (c Config) pgConfig() pg.Config {
 	pgCfg := pg.DefaultConfig(c.DatabaseURL)
+	if direct := strings.TrimSpace(c.DirectDatabaseURL); direct != "" {
+		pgCfg.DirectDatabaseURL = direct
+	}
 	if c.PGForegroundConns > 0 {
 		pgCfg.ForegroundConns = c.PGForegroundConns
 	}

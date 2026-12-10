@@ -44,9 +44,36 @@ type User struct {
 	AllowDownload     bool           `json:"allow_download"`
 	UIPrefs           map[string]any `json:"ui_prefs,omitempty"`
 	PolicyVersion     int32          `json:"policy_version"`
+	AuthGen           int64          `json:"auth_gen"`
 	AllowedLibraries  []int64        `json:"allowed_libraries,omitempty"`
 	CreatedAt         time.Time      `json:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at"`
+}
+
+// AuthState returns the compact monotonic UserAuthState snapshot for u.
+func (u User) AuthState() UserAuthState {
+	gen := u.AuthGen
+	if gen <= 0 {
+		gen = 1
+	}
+	return UserAuthState{
+		UserID:        u.ID,
+		AuthGen:       gen,
+		Disabled:      u.Disabled,
+		PolicyVersion: u.PolicyVersion,
+	}
+}
+
+// UserAuthState is the compact, monotonic authorization snapshot for one user
+// backed by users.(auth_gen, disabled, policy_version). It replaces TTL-bound
+// user/policy revocation blacklists so disables, re-enables, password resets,
+// policy updates, and library grant changes converge identically across all
+// nodes and restarts with zero TTL blind spots.
+type UserAuthState struct {
+	UserID        int64 `json:"user_id"`
+	AuthGen       int64 `json:"auth_gen"`
+	Disabled      bool  `json:"disabled"`
+	PolicyVersion int32 `json:"policy_version"`
 }
 
 // IsAdmin reports whether the user holds the admin role.
@@ -132,14 +159,16 @@ func (s RevocationScope) Valid() bool {
 }
 
 // RevocationEntry is a compact revocation event stored in the revocations table
-// and broadcast over bus.TopicRevocation. When Clear is true, peer nodes remove
-// any active in-memory revocation for (Scope, TargetID) instead of recording one.
+// and broadcast over bus.TopicRevocation. When AuthState is non-nil, peer nodes
+// apply the monotonic UserAuthState snapshot directly; when Clear is true, peer
+// nodes remove any explicit user-scoped revocation entry.
 type RevocationEntry struct {
 	Scope     RevocationScope `json:"scope"`
 	TargetID  int64           `json:"target_id"`
 	MinEpoch  int32           `json:"min_epoch,omitempty"`
 	ExpiresAt time.Time       `json:"expires_at,omitempty"`
 	Clear     bool            `json:"clear,omitempty"`
+	AuthState *UserAuthState  `json:"auth_state,omitempty"`
 }
 
 // CreateUserInput defines parameters for creating a new user.

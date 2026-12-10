@@ -19,7 +19,32 @@ const (
 	TopicLiveSession  Topic = "goby_live_session"
 	TopicWorkerState  Topic = "goby_worker_state"
 	TopicSeekPreempt  Topic = "seek.preempt"
+	TopicEpochReset   Topic = "goby_epoch_reset"
 )
+
+// IsDurableTopic reports whether t carries durable cluster state that must be
+// persisted in cluster_events for reconnect catch-up and gap recovery.
+// Ephemeral signaling topics (job wakeups, live sessions, worker heartbeats,
+// seek preemption) use pure pg_notify with zero outbox writes.
+func IsDurableTopic(t Topic) bool {
+	switch t {
+	case TopicRevocation, TopicCatalogDelta, TopicPlaystate:
+		return true
+	default:
+		return false
+	}
+}
+
+// EpochResetPayload is emitted locally on TopicEpochReset whenever a node
+// detects that durable cluster_events between FromSeq and ToSeq could not be
+// replayed (for example due to outbox retention purge after a long partition
+// or a sequence jump exceeding the bounded tracking window). Subscribers must
+// reload their authoritative snapshot from PostgreSQL.
+type EpochResetPayload struct {
+	Reason  string `json:"reason"`
+	FromSeq int64  `json:"from_seq"`
+	ToSeq   int64  `json:"to_seq"`
+}
 
 // Event is a compact cross-node notification envelope.
 type Event struct {

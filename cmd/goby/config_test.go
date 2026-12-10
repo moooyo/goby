@@ -10,10 +10,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -374,10 +379,11 @@ func TestLoadConfigPGPoolsAndSimpleProtocol(t *testing.T) {
 
 	t.Run("overrides", func(t *testing.T) {
 		env := map[string]string{
-			"GOBY_DATABASE_URL":       "postgres://goby:pass@127.0.0.1:6432/goby",
-			"GOBY_PG_FG_CONNS":        "48",
-			"GOBY_PG_BG_CONNS":        "16",
-			"GOBY_PG_SIMPLE_PROTOCOL": "true",
+			"GOBY_DATABASE_URL":        "postgres://goby:pass@127.0.0.1:6432/goby",
+			"GOBY_DATABASE_DIRECT_URL": "postgres://goby:pass@127.0.0.1:5432/goby",
+			"GOBY_PG_FG_CONNS":         "48",
+			"GOBY_PG_BG_CONNS":         "16",
+			"GOBY_PG_SIMPLE_PROTOCOL":  "true",
 		}
 		cfg, err := LoadConfig(func(k string) string { return env[k] })
 		if err != nil {
@@ -386,12 +392,33 @@ func TestLoadConfigPGPoolsAndSimpleProtocol(t *testing.T) {
 		if cfg.PGForegroundConns != 48 || cfg.PGBackgroundConns != 16 || !cfg.PGSimpleProtocol {
 			t.Fatalf("unexpected PG config: %+v", cfg)
 		}
+		if cfg.DirectDatabaseURL != env["GOBY_DATABASE_DIRECT_URL"] {
+			t.Fatalf("DirectDatabaseURL = %q, want %q", cfg.DirectDatabaseURL, env["GOBY_DATABASE_DIRECT_URL"])
+		}
 		pgCfg := cfg.pgConfig()
 		if pgCfg.DatabaseURL != env["GOBY_DATABASE_URL"] ||
+			pgCfg.DirectDatabaseURL != env["GOBY_DATABASE_DIRECT_URL"] ||
+			!pgCfg.UsesDistinctDirectPool() ||
 			pgCfg.ForegroundConns != 48 ||
 			pgCfg.BackgroundConns != 16 ||
 			!pgCfg.SimpleProtocol {
 			t.Fatalf("unexpected pgConfig(): %+v", pgCfg)
+		}
+	})
+
+	t.Run("direct_url_defaults_to_database_url", func(t *testing.T) {
+		env := map[string]string{
+			"GOBY_DATABASE_URL": "postgres://goby:pass@127.0.0.1:5432/goby",
+		}
+		cfg, err := LoadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.DirectDatabaseURL != env["GOBY_DATABASE_URL"] {
+			t.Fatalf("DirectDatabaseURL = %q, want %q", cfg.DirectDatabaseURL, env["GOBY_DATABASE_URL"])
+		}
+		if cfg.pgConfig().UsesDistinctDirectPool() {
+			t.Fatal("default DirectDatabaseURL matching DatabaseURL must not allocate distinct direct pool")
 		}
 	})
 
@@ -526,5 +553,79 @@ func TestInternalListenAddrIsolatesPeerRoutesFromPublicHandler(t *testing.T) {
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("internal listener %s status = %d, want 401", p, resp.StatusCode)
 		}
+	}
+}
+
+func TestNodeTopicEpochResetRefreshesCatalogAndRevocations(t *testing.T) {
+	ctx := context.Background()
+	psStore := playstate.NewMemoryStore()
+	metaRepo := metadata.NewMemoryRepository()
+	catRepo := newMemCatalogStore(psStore, metaRepo)
+	idRepo := identity.NewMemoryRepository()
+	evBus := bus.NewMemoryBus("epoch-node")
+	defer func() { _ = evBus.Close() }()
+
+	catRepo.AddLibrary(catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKind("movie")}, nil)
+	item1, _ := catRepo.SeedMovie(1, "Dune", 2021, "Movies/Dune (2021).mp4", []byte("stub"))
+
+	node, err := NewNode(Config{
+		NodeID:       "epoch-node",
+		TicketSecret: strings.Repeat("e", 32),
+	}, Dependencies{
+		Bus:            evBus,
+		IdentityRepo:   idRepo,
+		CatalogRepo:    catRepo,
+		PlaystateStore: psStore,
+		MetadataRepo:   metaRepo,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = node.Close(context.Background()) }()
+
+	user, err := node.Identity().CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "secret-pass",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	// Simulate mutations applied while this node was partitioned (directly in repos, bypassing evBus).
+	item2, _ := catRepo.SeedMovie(1, "Dune Part Two", 2024, "Movies/Dune2 (2024).mp4", []byte("stub"))
+	if _, err := idRepo.SetUserDisabled(ctx, user.ID, true, time.Now().UTC()); err != nil {
+		t.Fatalf("SetUserDisabled direct: %v", err)
+	}
+
+	access := catalog.UserAccess{UserID: user.ID, AllLibraries: true}
+	if _, err := node.Catalog().GetItemSummary(ctx, access, item1); err != nil {
+		t.Fatalf("expected item1 before epoch reset: %v", err)
+	}
+	if _, err := node.Catalog().GetItemSummary(ctx, access, item2); err == nil {
+		t.Fatal("expected item2 to be absent before TopicEpochReset")
+	}
+	if node.Identity().RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, AuthGen: 1}, time.Now().UTC()) {
+		t.Fatal("expected user not yet revoked before TopicEpochReset")
+	}
+
+	// Fire TopicEpochReset -> Node must reload BOTH catalog RefreshAll AND identity WarmRevocations.
+	if err := evBus.Publish(ctx, bus.TopicEpochReset, bus.EpochResetPayload{
+		Reason:  "outbox_purged",
+		FromSeq: 5,
+		ToSeq:   100,
+	}); err != nil {
+		t.Fatalf("Publish(TopicEpochReset): %v", err)
+	}
+
+	if _, err := node.Catalog().GetItemSummary(ctx, access, item2); err != nil {
+		t.Fatalf("expected item2 visible after TopicEpochReset catalog RefreshAll: %v", err)
+	}
+	if !node.Identity().RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, AuthGen: 1}, time.Now().UTC()) {
+		t.Fatal("expected disabled user revoked after TopicEpochReset identity WarmRevocations")
 	}
 }

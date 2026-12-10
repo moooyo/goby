@@ -422,6 +422,13 @@ func TestWarmRevocationsPruneAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	_, sessP, err := nodeA.Authenticate(ctx, "erin", "secret", "Web", "dev-1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	if err := nodeA.RevokeSession(ctx, sessP.SessionID); err != nil {
+		t.Fatalf("RevokeSession: %v", err)
+	}
 	if err := nodeA.DisableUser(ctx, user.ID); err != nil {
 		t.Fatalf("DisableUser: %v", err)
 	}
@@ -433,21 +440,22 @@ func TestWarmRevocationsPruneAndConcurrency(t *testing.T) {
 		t.Fatalf("WarmRevocations: %v", err)
 	}
 
-	claims := ticket.Claims{UserID: user.ID, SessionID: 1, AssetID: 1, PolicyVersion: 1}
+	claims := ticket.Claims{UserID: user.ID, SessionID: sessP.SessionID, AssetID: 1, PolicyVersion: 1, AuthGen: 1}
 	if !nodeB.RevocationCache().IsTicketRevoked(claims, now) {
 		t.Fatalf("cold-booted node B should observe warmed revocation")
 	}
 
-	// Expiry + PruneExpired restores empty state.
+	// Expiry + PruneExpired prunes the TTL-bounded session revocation, while the
+	// monotonic disabled UserAuthState stays enforced forever (zero TTL blind spot).
 	expiredAt := now.Add(11 * time.Minute)
-	if nodeB.RevocationCache().IsTicketRevoked(claims, expiredAt) {
-		t.Fatalf("expired revocation should not match")
-	}
 	if pruned := nodeB.RevocationCache().PruneExpired(expiredAt); pruned != 1 {
-		t.Fatalf("PruneExpired = %d, want 1", pruned)
+		t.Fatalf("PruneExpired = %d, want 1 (session revocation)", pruned)
 	}
 	if nodeB.RevocationCache().Len() != 0 {
 		t.Fatalf("Len after prune = %d, want 0", nodeB.RevocationCache().Len())
+	}
+	if !nodeB.RevocationCache().IsTicketRevoked(claims, expiredAt) {
+		t.Fatalf("disabled user must remain revoked past TTL via monotonic UserAuthState")
 	}
 
 	// Concurrent stress test for -race.
@@ -585,11 +593,8 @@ func TestTokenCacheRevalidatesAfterTTLWhenRevocationExpired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PruneExpired: %v", err)
 	}
-	if memPruned != 0 || dbPruned < 2 {
-		// WarmRevocations happened after original revocations were still active; verify DB entries pruned.
-		if dbPruned < 2 {
-			t.Fatalf("expected >=2 DB revocations pruned, got mem=%d db=%d", memPruned, dbPruned)
-		}
+	if dbPruned < 1 {
+		t.Fatalf("expected >=1 DB session revocation pruned, got mem=%d db=%d", memPruned, dbPruned)
 	}
 	if _, err := nodeB.ResolveToken(ctx, tokDisable); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("ResolveToken after revocation expiry = %v, want ErrDisabled", err)
@@ -1006,25 +1011,27 @@ func TestEnableUserClearsPersistedRevocationAndBroadcastsToPeer(t *testing.T) {
 		t.Fatal("expected peer nodeB to immediately unblock user after EnableUser broadcast")
 	}
 
-	// Verify persisted revocations retain policy revocations but removed scope='user'.
+	// Verify persisted user auth states reflect monotonic unban (Disabled=false, PolicyVersion=2)
+	// with zero stale scope='user' rows left in revocations.
 	active, err := repo.ListActiveRevocations(ctx, now)
 	if err != nil {
 		t.Fatalf("ListActiveRevocations: %v", err)
 	}
-	sawPolicy := false
 	for _, e := range active {
 		if e.Scope == RevocationUser && e.TargetID == user.ID {
 			t.Fatalf("stale user revocation remained persisted after EnableUser: %+v", e)
 		}
-		if e.Scope == RevocationPolicy && e.TargetID == user.ID {
-			sawPolicy = true
-		}
 	}
-	if !sawPolicy {
-		t.Fatalf("EnableUser unexpectedly deleted policy-scoped revocation; remaining=%+v", active)
+	states, err := repo.ListUserAuthStates(ctx)
+	if err != nil {
+		t.Fatalf("ListUserAuthStates: %v", err)
+	}
+	if len(states) != 1 || states[0].UserID != user.ID || states[0].Disabled || states[0].PolicyVersion != 2 || states[0].AuthGen != 4 {
+		t.Fatalf("unexpected ListUserAuthStates after policy+disable+enable: %+v", states)
 	}
 
-	// Simulate node restart: a brand-new nodeC warming from repo must NOT reload the stale ban.
+	// Simulate node restart: a brand-new nodeC warming from repo must NOT reload the stale ban
+	// and MUST still enforce PolicyVersion=2 and AuthGen=4.
 	nodeC := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
 	defer nodeC.Close()
 	if err := nodeC.WarmRevocations(ctx); err != nil {
@@ -1032,6 +1039,10 @@ func TestEnableUserClearsPersistedRevocationAndBroadcastsToPeer(t *testing.T) {
 	}
 	if nodeC.RevocationCache().IsTicketRevoked(claims, now) {
 		t.Fatal("restarted nodeC reloaded stale user ban after EnableUser")
+	}
+	stalePolicyClaims := ticket.Claims{UserID: user.ID, SessionID: 1, PolicyVersion: 1, AuthGen: 1}
+	if !nodeC.RevocationCache().IsTicketRevoked(stalePolicyClaims, now) {
+		t.Fatal("restarted nodeC failed to reject stale policy/auth_gen ticket")
 	}
 }
 
@@ -1073,5 +1084,241 @@ func TestAuthenticateMissingUserRunsDummyBcrypt(t *testing.T) {
 	// Require missingDur to be at least 25% of existingDur (real bcrypt execution).
 	if missingDur < existingDur/4 {
 		t.Fatalf("missing-user auth (%v) was far faster than wrong-password auth (%v); dummy bcrypt not executed", missingDur, existingDur)
+	}
+}
+
+func TestMonotonicAuthGenDisableEnablePeerAndRestart(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	repo := NewMemoryRepository()
+	evBus := bus.NewMemoryBus("cluster-bus")
+	defer evBus.Close()
+
+	nodeA := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeA.Close()
+	nodeB := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeB.Close()
+
+	user, err := nodeA.CreateUser(ctx, CreateUserInput{
+		Username: "liam",
+		Password: "secret",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if user.AuthGen != 1 {
+		t.Fatalf("initial AuthGen = %d, want 1", user.AuthGen)
+	}
+
+	ticketGen1 := ticket.Claims{UserID: user.ID, SessionID: 10, AssetID: 1, PolicyVersion: 1, AuthGen: 1}
+	if nodeB.RevocationCache().IsTicketRevoked(ticketGen1, now) {
+		t.Fatal("auth_gen=1 ticket must be valid before disable")
+	}
+
+	// DisableUser -> auth_gen=2, disabled=true.
+	if err := nodeA.DisableUser(ctx, user.ID); err != nil {
+		t.Fatalf("DisableUser: %v", err)
+	}
+	u2, err := nodeA.GetUser(ctx, user.ID)
+	if err != nil || u2.AuthGen != 2 || !u2.Disabled {
+		t.Fatalf("after DisableUser: user=(%+v, %v), want AuthGen=2 Disabled=true", u2, err)
+	}
+	if !nodeA.RevocationCache().IsTicketRevoked(ticketGen1, now.Add(48*time.Hour)) {
+		t.Fatal("disabled user ticket must stay revoked even 48h later (zero TTL blind spot)")
+	}
+	if !nodeB.RevocationCache().IsTicketRevoked(ticketGen1, now.Add(48*time.Hour)) {
+		t.Fatal("peer nodeB must keep disabled user ticket revoked 48h later")
+	}
+
+	// EnableUser -> auth_gen=3, disabled=false.
+	// Old auth_gen=1 ticket MUST STAY REVOKED, while new auth_gen=3 ticket is IMMEDIATELY ALLOWED.
+	if err := nodeA.EnableUser(ctx, user.ID); err != nil {
+		t.Fatalf("EnableUser: %v", err)
+	}
+	u3, err := nodeA.GetUser(ctx, user.ID)
+	if err != nil || u3.AuthGen != 3 || u3.Disabled {
+		t.Fatalf("after EnableUser: user=(%+v, %v), want AuthGen=3 Disabled=false", u3, err)
+	}
+	ticketGen3 := ticket.Claims{UserID: user.ID, SessionID: 11, AssetID: 1, PolicyVersion: 1, AuthGen: 3}
+
+	for name, svc := range map[string]*Service{"nodeA": nodeA, "nodeB": nodeB} {
+		if !svc.RevocationCache().IsTicketRevoked(ticketGen1, now) {
+			t.Fatalf("%s: old auth_gen=1 ticket must remain revoked after EnableUser (auth_gen=3)", name)
+		}
+		if svc.RevocationCache().IsTicketRevoked(ticketGen3, now) {
+			t.Fatalf("%s: new auth_gen=3 ticket must be immediately allowed after EnableUser", name)
+		}
+	}
+
+	// Out-of-order delayed DisableUser (auth_gen=2) must NOT overwrite auth_gen=3.
+	nodeB.RevocationCache().ApplyUserAuthState(UserAuthState{
+		UserID:        user.ID,
+		AuthGen:       2,
+		Disabled:      true,
+		PolicyVersion: 1,
+	})
+	if nodeB.RevocationCache().IsTicketRevoked(ticketGen3, now) {
+		t.Fatal("out-of-order lower auth_gen=2 event overwrote auth_gen=3 unban state")
+	}
+
+	// Cold restart (nodeC): WarmRevocations loads UserAuthState from repository.
+	nodeC := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeC.Close()
+	if err := nodeC.WarmRevocations(ctx); err != nil {
+		t.Fatalf("nodeC WarmRevocations: %v", err)
+	}
+	if !nodeC.RevocationCache().IsTicketRevoked(ticketGen1, now) {
+		t.Fatal("restarted nodeC must reject old auth_gen=1 ticket")
+	}
+	if nodeC.RevocationCache().IsTicketRevoked(ticketGen3, now) {
+		t.Fatal("restarted nodeC must accept fresh auth_gen=3 ticket")
+	}
+}
+
+func TestAuthGenIncrementsOnPolicyLibraryGrantsResetPasswordAndDelete(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	repo := NewMemoryRepository()
+	evBus := bus.NewMemoryBus("cluster-bus")
+	defer evBus.Close()
+
+	nodeA := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeA.Close()
+	nodeB := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeB.Close()
+
+	user, err := nodeA.CreateUser(ctx, CreateUserInput{
+		Username:         "mia",
+		Password:         "pass-1",
+		Role:             RoleUser,
+		AllowedLibraries: []int64{1, 2},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if user.AuthGen != 1 {
+		t.Fatalf("AuthGen = %d, want 1", user.AuthGen)
+	}
+
+	// 1. UpdateUserPolicy increments auth_gen (1 -> 2) and invalidates gen=1 ticket on peer.
+	dl := true
+	user, err = nodeA.UpdateUserPolicy(ctx, user.ID, PolicyUpdate{AllowDownload: &dl})
+	if err != nil || user.AuthGen != 2 {
+		t.Fatalf("UpdateUserPolicy: auth_gen=%d err=%v, want 2", user.AuthGen, err)
+	}
+	if !nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, AuthGen: 1}, now) {
+		t.Fatal("gen=1 ticket not revoked after UpdateUserPolicy")
+	}
+	if nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, AuthGen: 2, PolicyVersion: user.PolicyVersion}, now) {
+		t.Fatal("gen=2 ticket unexpectedly revoked after UpdateUserPolicy")
+	}
+
+	// 2. SetLibraryGrants increments auth_gen (2 -> 3) and invalidates gen=2 ticket on peer.
+	user, err = nodeA.SetLibraryGrants(ctx, user.ID, []int64{2, 5})
+	if err != nil || user.AuthGen != 3 || !slices.Equal(user.AllowedLibraries, []int64{2, 5}) {
+		t.Fatalf("SetLibraryGrants: user=(%+v, %v), want AuthGen=3 AllowedLibraries=[2 5]", user, err)
+	}
+	if !nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, AuthGen: 2, PolicyVersion: user.PolicyVersion}, now) {
+		t.Fatal("gen=2 ticket not revoked after SetLibraryGrants")
+	}
+	if nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, AuthGen: 3, PolicyVersion: user.PolicyVersion}, now) {
+		t.Fatal("gen=3 ticket unexpectedly revoked after SetLibraryGrants")
+	}
+
+	// 3. ResetPassword increments auth_gen (3 -> 4) and invalidates gen=3 ticket (even with SessionID=0).
+	if err := nodeA.ResetPassword(ctx, user.ID, "pass-2"); err != nil {
+		t.Fatalf("ResetPassword: %v", err)
+	}
+	u4, err := nodeA.GetUser(ctx, user.ID)
+	if err != nil || u4.AuthGen != 4 {
+		t.Fatalf("GetUser after ResetPassword: auth_gen=%d err=%v, want 4", u4.AuthGen, err)
+	}
+	if !nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, AuthGen: 3, PolicyVersion: u4.PolicyVersion}, now) {
+		t.Fatal("gen=3 ticket not revoked after ResetPassword")
+	}
+	if nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, AuthGen: 4, PolicyVersion: u4.PolicyVersion}, now) {
+		t.Fatal("gen=4 ticket unexpectedly revoked after ResetPassword")
+	}
+
+	// 4. DeleteUser increments auth_gen (4 -> 5, disabled=true) and revokes tickets on peer + restart.
+	if err := nodeA.DeleteUser(ctx, user.ID); err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+	if !nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, AuthGen: 4, PolicyVersion: u4.PolicyVersion}, now) {
+		t.Fatal("gen=4 ticket not revoked on peer after DeleteUser")
+	}
+	nodeC := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeC.Close()
+	if err := nodeC.WarmRevocations(ctx); err != nil {
+		t.Fatalf("nodeC WarmRevocations: %v", err)
+	}
+	if !nodeC.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, AuthGen: 4, PolicyVersion: u4.PolicyVersion}, now) {
+		t.Fatal("restarted nodeC must reject deleted user's in-flight ticket")
+	}
+}
+
+func TestTopicEpochResetTriggersWarmRevocations(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	repo := NewMemoryRepository()
+	busA := bus.NewMemoryBus("node-a")
+	defer busA.Close()
+	busB := bus.NewMemoryBus("node-b") // isolated bus simulating partition on node B
+	defer busB.Close()
+
+	nodeA := NewService(repo, busA, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeA.Close()
+	nodeB := NewService(repo, busB, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeB.Close()
+
+	u1, err := nodeA.CreateUser(ctx, CreateUserInput{Username: "noah", Password: "secret", Role: RoleUser})
+	if err != nil {
+		t.Fatalf("CreateUser u1: %v", err)
+	}
+	u2, err := nodeA.CreateUser(ctx, CreateUserInput{Username: "olivia", Password: "secret", Role: RoleUser})
+	if err != nil {
+		t.Fatalf("CreateUser u2: %v", err)
+	}
+
+	// Mutations happen on nodeA while nodeB is partitioned (separate bus).
+	if err := nodeA.DisableUser(ctx, u1.ID); err != nil {
+		t.Fatalf("DisableUser: %v", err)
+	}
+	if _, err := nodeA.SetLibraryGrants(ctx, u2.ID, []int64{9}); err != nil {
+		t.Fatalf("SetLibraryGrants: %v", err)
+	}
+
+	// Before EpochReset, partitioned nodeB has not seen either update.
+	if nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: u1.ID, AuthGen: 1}, now) {
+		t.Fatal("expected partitioned nodeB to not yet see u1 disable")
+	}
+	if nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: u2.ID, AuthGen: 1}, now) {
+		t.Fatal("expected partitioned nodeB to not yet see u2 grant bump")
+	}
+
+	// Emit TopicEpochReset on nodeB's bus -> identity.Service automatically runs WarmRevocations!
+	if err := busB.Publish(ctx, bus.TopicEpochReset, bus.EpochResetPayload{
+		Reason:  "outbox_purged",
+		FromSeq: 10,
+		ToSeq:   500,
+	}); err != nil {
+		t.Fatalf("Publish(TopicEpochReset): %v", err)
+	}
+
+	if !nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: u1.ID, AuthGen: 1}, now) {
+		t.Fatal("nodeB failed to warm u1 disabled state on TopicEpochReset")
+	}
+	if !nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: u2.ID, AuthGen: 1}, now) {
+		t.Fatal("nodeB failed to warm u2 auth_gen bump on TopicEpochReset")
+	}
+	if nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: u2.ID, AuthGen: 2, PolicyVersion: 2}, now) {
+		t.Fatal("nodeB unexpectedly rejected fresh u2 auth_gen=2 ticket after TopicEpochReset")
 	}
 }

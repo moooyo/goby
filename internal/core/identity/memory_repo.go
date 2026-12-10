@@ -53,6 +53,9 @@ func (r *MemoryRepository) CreateUser(_ context.Context, user User) (User, error
 	if u.PolicyVersion <= 0 {
 		u.PolicyVersion = 1
 	}
+	if u.AuthGen <= 0 {
+		u.AuthGen = 1
+	}
 	if u.BlockedTags == nil {
 		u.BlockedTags = []string{}
 	}
@@ -102,6 +105,18 @@ func (r *MemoryRepository) ListUsers(_ context.Context) ([]User, error) {
 	return out, nil
 }
 
+func (r *MemoryRepository) ListUserAuthStates(_ context.Context) ([]UserAuthState, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	out := make([]UserAuthState, 0, len(r.usersByID))
+	for _, u := range r.usersByID {
+		out = append(out, u.AuthState())
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UserID < out[j].UserID })
+	return out, nil
+}
+
 func (r *MemoryRepository) UpdateUserPolicy(_ context.Context, userID int64, update PolicyUpdate, now time.Time) (User, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -113,38 +128,93 @@ func (r *MemoryRepository) UpdateUserPolicy(_ context.Context, userID int64, upd
 	u = u.Clone()
 	applyPolicyUpdate(&u, update)
 	u.PolicyVersion++
+	u.AuthGen++
 	u.UpdatedAt = now.UTC()
 
 	r.usersByID[userID] = u
 	return u.Clone(), nil
 }
 
-func (r *MemoryRepository) UpdatePasswordHash(_ context.Context, userID int64, passwordHash string, now time.Time) error {
+func (r *MemoryRepository) SetLibraryGrants(_ context.Context, userID int64, libraryIDs []int64, now time.Time) (User, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	u, ok := r.usersByID[userID]
 	if !ok {
-		return ErrNotFound
+		return User{}, ErrNotFound
 	}
-	u.PasswordHash = passwordHash
+	u = u.Clone()
+	u.AllowedLibraries = normalizeLibraryIDs(libraryIDs)
+	u.PolicyVersion++
+	u.AuthGen++
 	u.UpdatedAt = now.UTC()
+
 	r.usersByID[userID] = u
-	return nil
+	return u.Clone(), nil
 }
 
-func (r *MemoryRepository) SetUserDisabled(_ context.Context, userID int64, disabled bool, now time.Time) error {
+func (r *MemoryRepository) UpdatePasswordHash(_ context.Context, userID int64, passwordHash string, now time.Time) (UserAuthState, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	u, ok := r.usersByID[userID]
 	if !ok {
-		return ErrNotFound
+		return UserAuthState{}, ErrNotFound
 	}
-	u.Disabled = disabled
+	u.PasswordHash = passwordHash
+	u.AuthGen++
 	u.UpdatedAt = now.UTC()
 	r.usersByID[userID] = u
-	return nil
+	return u.AuthState(), nil
+}
+
+func (r *MemoryRepository) SetUserDisabled(_ context.Context, userID int64, disabled bool, now time.Time) (UserAuthState, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	u, ok := r.usersByID[userID]
+	if !ok {
+		return UserAuthState{}, ErrNotFound
+	}
+	u.Disabled = disabled
+	u.AuthGen++
+	u.UpdatedAt = now.UTC()
+	r.usersByID[userID] = u
+	return u.AuthState(), nil
+}
+
+func (r *MemoryRepository) DeleteUser(_ context.Context, userID int64, _ time.Time) (UserAuthState, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	u, ok := r.usersByID[userID]
+	if !ok {
+		return UserAuthState{}, ErrNotFound
+	}
+	st := UserAuthState{
+		UserID:        u.ID,
+		AuthGen:       u.AuthGen + 1,
+		Disabled:      true,
+		PolicyVersion: u.PolicyVersion,
+	}
+	delete(r.usersByID, userID)
+	delete(r.userIDByKey, u.Username)
+
+	deletedSessions := make(map[int64]struct{})
+	for sid, sess := range r.sessionsByID {
+		if sess.UserID == userID {
+			delete(r.sessionsByID, sid)
+			deletedSessions[sid] = struct{}{}
+		}
+	}
+	if len(deletedSessions) > 0 {
+		for h, sid := range r.sessionByToken {
+			if _, ok := deletedSessions[sid]; ok {
+				delete(r.sessionByToken, h)
+			}
+		}
+	}
+	return st, nil
 }
 
 func (r *MemoryRepository) CreateSession(_ context.Context, session Session, tokenHash []byte) (Session, error) {

@@ -140,6 +140,7 @@ func (a *Adapter) handleUniversalTranscodeStart(w http.ResponseWriter, r *http.R
 		AssetID:        asset.ID,
 		MediaRevision:  asset.MediaRevision,
 		PolicyVersion:  principal.User.PolicyVersion,
+		AuthGen:        principal.User.AuthGen,
 		AllowDirect:    plan.Tier == playback.TierDirectPlay || principal.User.AllowDownload,
 		AllowTranscode: principal.User.AllowTranscode,
 		AllowDownload:  principal.User.AllowDownload,

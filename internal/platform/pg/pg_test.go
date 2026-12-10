@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 6 {
-		t.Fatalf("expected 6 migrations (v1..v6), got %d", len(migrations))
+	if len(migrations) != 7 {
+		t.Fatalf("expected 7 migrations (v1..v7), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -42,6 +42,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[6].Name != "0006_wave0_sidecar_digest.sql" {
 		t.Fatalf("unexpected v6 migration name %q", byVersion[6].Name)
 	}
+	if byVersion[7].Name != "0007_wave1_auth_gen.sql" {
+		t.Fatalf("unexpected v7 migration name %q", byVersion[7].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -49,6 +52,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV4 := byVersion[4].SQL
 	sqlV5 := byVersion[5].SQL
 	sqlV6 := byVersion[6].SQL
+	sqlV7 := byVersion[7].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -167,6 +171,11 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if !strings.Contains(sqlV6, "ADD COLUMN IF NOT EXISTS sidecar_digest TEXT NOT NULL DEFAULT ''") {
 		t.Errorf("migration v6 missing required sidecar_digest column clause")
 	}
+
+	// Verify Wave 1 PR-C1 monotonic users.auth_gen column in v7.
+	if !strings.Contains(sqlV7, "ADD COLUMN IF NOT EXISTS auth_gen BIGINT NOT NULL DEFAULT 1") {
+		t.Errorf("migration v7 missing required auth_gen column clause")
+	}
 }
 
 func TestDefaultConfigAndPoolConfigBuilder(t *testing.T) {
@@ -175,15 +184,73 @@ func TestDefaultConfigAndPoolConfigBuilder(t *testing.T) {
 	if cfg.DatabaseURL != dsn {
 		t.Fatalf("DatabaseURL = %q, want %q", cfg.DatabaseURL, dsn)
 	}
+	if cfg.DirectDatabaseURL != dsn {
+		t.Fatalf("DirectDatabaseURL = %q, want %q", cfg.DirectDatabaseURL, dsn)
+	}
+	if cfg.EffectiveDirectURL() != dsn {
+		t.Fatalf("EffectiveDirectURL = %q, want %q", cfg.EffectiveDirectURL(), dsn)
+	}
+	if cfg.UsesDistinctDirectPool() {
+		t.Fatal("default config with matching DirectDatabaseURL must not allocate a distinct direct pool")
+	}
 	if DefaultForegroundConns != 24 || cfg.ForegroundConns != DefaultForegroundConns {
 		t.Fatalf("ForegroundConns = %d (default %d), want 24", cfg.ForegroundConns, DefaultForegroundConns)
 	}
 	if DefaultBackgroundConns != 12 || cfg.BackgroundConns != DefaultBackgroundConns {
 		t.Fatalf("BackgroundConns = %d (default %d), want 12", cfg.BackgroundConns, DefaultBackgroundConns)
 	}
+	if DefaultDirectConns != 6 || cfg.DirectConns != DefaultDirectConns {
+		t.Fatalf("DirectConns = %d (default %d), want 6", cfg.DirectConns, DefaultDirectConns)
+	}
 	if cfg.SimpleProtocol {
 		t.Fatal("SimpleProtocol default must be false")
 	}
+
+	// Empty DirectDatabaseURL falls back cleanly to DatabaseURL.
+	noDirect := Config{DatabaseURL: dsn}
+	if noDirect.EffectiveDirectURL() != dsn {
+		t.Fatalf("empty DirectDatabaseURL EffectiveDirectURL = %q, want %q", noDirect.EffectiveDirectURL(), dsn)
+	}
+	if noDirect.UsesDistinctDirectPool() {
+		t.Fatal("empty DirectDatabaseURL must not mark distinct direct pool")
+	}
+
+	// Distinct DirectDatabaseURL (e.g. direct PostgreSQL bypassing PgBouncer) builds a
+	// dedicated session-mode pool with SimpleProtocol=false even when SimpleProtocol=true.
+	const pgbouncerDSN = "postgres://goby:secret@pgbouncer.internal:6432/goby?sslmode=disable"
+	const directDSN = "postgres://goby:secret@pg-primary.internal:5432/goby?sslmode=disable"
+	splitCfg := DefaultConfig(pgbouncerDSN)
+	splitCfg.DirectDatabaseURL = directDSN
+	splitCfg.SimpleProtocol = true
+	if !splitCfg.UsesDistinctDirectPool() {
+		t.Fatal("distinct DirectDatabaseURL must mark UsesDistinctDirectPool=true")
+	}
+	if splitCfg.EffectiveDirectURL() != directDSN {
+		t.Fatalf("split EffectiveDirectURL = %q, want %q", splitCfg.EffectiveDirectURL(), directDSN)
+	}
+	directPoolCfg, err := buildDirectPoolConfig(splitCfg)
+	if err != nil {
+		t.Fatalf("buildDirectPoolConfig: %v", err)
+	}
+	if directPoolCfg.ConnConfig.Host != "pg-primary.internal" || directPoolCfg.ConnConfig.Port != 5432 {
+		t.Fatalf("direct pool target = %s:%d, want pg-primary.internal:5432", directPoolCfg.ConnConfig.Host, directPoolCfg.ConnConfig.Port)
+	}
+	if directPoolCfg.ConnConfig.DefaultQueryExecMode != pgx.QueryExecModeCacheStatement {
+		t.Fatalf("direct pool DefaultQueryExecMode = %v, want QueryExecModeCacheStatement (session mode)", directPoolCfg.ConnConfig.DefaultQueryExecMode)
+	}
+	if directPoolCfg.ConnConfig.RuntimeParams["application_name"] != "goby-direct" {
+		t.Fatalf("direct pool application_name = %q, want goby-direct", directPoolCfg.ConnConfig.RuntimeParams["application_name"])
+	}
+	if directPoolCfg.MaxConns != DefaultDirectConns {
+		t.Fatalf("direct pool MaxConns = %d, want %d", directPoolCfg.MaxConns, DefaultDirectConns)
+	}
+
+	// Pools.DirectPool fallback behavior and Close() nil safety.
+	var nilPools *Pools
+	if nilPools.DirectPool() != nil {
+		t.Fatal("nil Pools.DirectPool() must return nil")
+	}
+	nilPools.Close()
 
 	// Default mode uses statement caching for direct PostgreSQL 17 connections.
 	cachedCfg, err := buildPoolConfig(dsn, 32, 15*time.Second, 30*time.Second, "goby-fg", false)

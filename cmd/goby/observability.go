@@ -438,6 +438,16 @@ func (a pgPoolStatsAdapter) PGPoolStats() []adminapi.PGPoolStatsSnapshot {
 			MaxConns:      st.MaxConns(),
 		})
 	}
+	if a.pools.Direct != nil && a.pools.Direct != a.pools.Background && a.pools.Direct != a.pools.Foreground {
+		st := a.pools.Direct.Stat()
+		out = append(out, adminapi.PGPoolStatsSnapshot{
+			Pool:          "direct",
+			AcquiredConns: st.AcquiredConns(),
+			IdleConns:     st.IdleConns(),
+			TotalConns:    st.TotalConns(),
+			MaxConns:      st.MaxConns(),
+		})
+	}
 	return out
 }
 

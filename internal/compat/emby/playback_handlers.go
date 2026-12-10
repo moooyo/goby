@@ -288,6 +288,7 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				AssetID:        asset.ID,
 				MediaRevision:  asset.MediaRevision,
 				PolicyVersion:  principal.User.PolicyVersion,
+				AuthGen:        principal.User.AuthGen,
 				AllowedPrefix:  allowedPrefix,
 				AllowDirect:    plan.Tier == playback.TierDirectPlay || principal.User.AllowDownload,
 				AllowTranscode: allowTranscode && plan.Tier != playback.TierDirectPlay,

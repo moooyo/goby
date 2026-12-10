@@ -189,12 +189,13 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: open postgres pools: %w", err)
 	}
 
-	if err := pg.Migrate(ctx, pools.Foreground); err != nil {
+	directPool := pools.DirectPool()
+	if err := pg.Migrate(ctx, directPool); err != nil {
 		pools.Close()
 		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
 	}
 
-	pgBus, err := bus.NewPGBus(ctx, pools.Background, cfg.NodeID)
+	pgBus, err := bus.NewPGBusDeferred(directPool, cfg.NodeID)
 	if err != nil {
 		pools.Close()
 		return nil, fmt.Errorf("goby-next: start postgres event bus: %w", err)
@@ -258,7 +259,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	storageCache := newPGStorageCache(cfg.MediaRoot)
 	assetResolver := newPGAssetResolver(pools.Foreground, storageCache)
 	libAdmin := &pgLibraryAdmin{pool: pools.Foreground, eventBus: pgBus, mediaRoot: cfg.MediaRoot}
-	setupLock := &pgSetupLock{pool: pools.Background}
+	setupLock := newPGSetupLock(pools)
 
 	var localHW *ffmpeg.HardwareMatrix
 	if backend := strings.ToLower(strings.TrimSpace(cfg.HWBackend)); backend != "" && backend != ffmpeg.BackendSoftware {
@@ -945,6 +946,24 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			logger.Warn("catalog full refresh failed", "node_id", cfg.NodeID, "err", err)
 		}
 	})
+	unsubEpoch := eventBus.Subscribe(bus.TopicEpochReset, func(evCtx context.Context, ev bus.Event) {
+		logger.Warn("event bus epoch reset received; reloading full catalog snapshot",
+			"node_id", cfg.NodeID,
+			"payload", string(ev.Payload),
+		)
+		catalogSvc.Index().InvalidateAllUsers()
+		if assetInv != nil {
+			assetInv.InvalidateAll()
+		}
+		if err := catalogSvc.RefreshAll(evCtx); err != nil {
+			logger.Warn("catalog epoch-reset full refresh failed", "node_id", cfg.NodeID, "err", err)
+		}
+	})
+	unsubDelta := n.unsubCatalog
+	n.unsubCatalog = func() {
+		unsubDelta()
+		unsubEpoch()
+	}
 
 	// Register homogeneous background job handlers.
 	n.registerJobHandlers(deps.LibraryTargetResolver, deps.LiveBlobKeyLister, deps.ExternalSubtitleStore, deps.MediaIndexStore)
@@ -1078,12 +1097,31 @@ func (n *Node) Start(ctx context.Context) error {
 	n.started = true
 	n.mu.Unlock()
 
+	var (
+		pgBus     *bus.PGBus
+		watermark int64
+	)
+	if pb, ok := n.eventBus.(*bus.PGBus); ok {
+		pgBus = pb
+		var err error
+		watermark, err = pgBus.CurrentWatermark(ctx)
+		if err != nil {
+			return fmt.Errorf("goby-next: capture event bus watermark: %w", err)
+		}
+	}
+
 	if err := n.identity.WarmRevocations(ctx); err != nil {
 		return fmt.Errorf("goby-next: warm revocations: %w", err)
 	}
 	n.identity.StartPruneLoop(ctx, 0)
 	if err := n.catalog.RefreshAll(ctx); err != nil {
 		return fmt.Errorf("goby-next: initial catalog refresh: %w", err)
+	}
+
+	if pgBus != nil {
+		if err := pgBus.StartFrom(ctx, watermark); err != nil {
+			return fmt.Errorf("goby-next: start event bus from watermark: %w", err)
+		}
 	}
 
 	if n.embyAdapter != nil {

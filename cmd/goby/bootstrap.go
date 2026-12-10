@@ -13,14 +13,20 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 const pgSetupAdvisoryLockKey int64 = 0x676f6279_73657475 // "gobysetu"
 
 // pgSetupLock serializes first-run initialization across homogeneous goby
-// replicas using a PostgreSQL session advisory lock on an acquired connection.
+// replicas using a PostgreSQL session advisory lock on a direct session-mode
+// connection (pools.Direct, falling back to pools.Background in tests).
 type pgSetupLock struct {
 	pool *pgxpool.Pool
+}
+
+func newPGSetupLock(pools *pg.Pools) *pgSetupLock {
+	return &pgSetupLock{pool: pools.DirectPool()}
 }
 
 func (l *pgSetupLock) WithSetupLock(ctx context.Context, fn func(context.Context) error) error {

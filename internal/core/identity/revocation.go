@@ -16,29 +16,36 @@ type policyRevocation struct {
 	expiresNano int64
 }
 
-// RevocationCache is a compact, low-contention in-memory revocation table checked
-// on the hot media ticket verification path with zero database round trips.
+// RevocationCache is a compact, low-contention in-memory authorization and
+// revocation table checked on the hot media ticket verification path with zero
+// database round trips. User/policy state converges monotonically via UserAuthState
+// (users.auth_gen), while single-session logouts use TTL-bounded session entries.
 type RevocationCache struct {
-	// activeCount enables an atomic lock-free fast path when no revocations are active.
+	// activeCount enables an atomic lock-free fast path when no states or revocations exist.
 	activeCount atomic.Int64
+	// ttlCount tracks TTL-bounded revocation entries (sessions + explicit Record entries).
+	ttlCount atomic.Int64
 
-	mu       sync.RWMutex
-	users    map[int64]int64
-	sessions map[int64]int64
-	policies map[int64]policyRevocation
+	mu         sync.RWMutex
+	userStates map[int64]UserAuthState
+	users      map[int64]int64
+	sessions   map[int64]int64
+	policies   map[int64]policyRevocation
 }
 
 // NewRevocationCache allocates an empty RevocationCache.
 func NewRevocationCache() *RevocationCache {
 	return &RevocationCache{
-		users:    make(map[int64]int64),
-		sessions: make(map[int64]int64),
-		policies: make(map[int64]policyRevocation),
+		userStates: make(map[int64]UserAuthState),
+		users:      make(map[int64]int64),
+		sessions:   make(map[int64]int64),
+		policies:   make(map[int64]policyRevocation),
 	}
 }
 
-// Subscribe attaches the cache to bus.TopicRevocation so cross-node revocations
-// are applied within milliseconds. It returns an idempotent unsubscribe function.
+// Subscribe attaches the cache to bus.TopicRevocation so cross-node auth state
+// updates and session revocations are applied within milliseconds. It returns
+// an idempotent unsubscribe function.
 func (c *RevocationCache) Subscribe(eventBus bus.Bus) func() {
 	if c == nil || eventBus == nil {
 		return func() {}
@@ -51,6 +58,20 @@ func (c *RevocationCache) Subscribe(eventBus bus.Bus) func() {
 		if err := json.Unmarshal(ev.Payload, &entry); err != nil {
 			return
 		}
+		if entry.AuthState != nil {
+			c.ApplyUserAuthState(*entry.AuthState)
+			if !entry.AuthState.Disabled {
+				c.ClearUser(entry.AuthState.UserID)
+			}
+			return
+		}
+		if entry.Scope == "" {
+			var st UserAuthState
+			if err := json.Unmarshal(ev.Payload, &st); err == nil && st.UserID > 0 && st.AuthGen > 0 {
+				c.ApplyUserAuthState(st)
+				return
+			}
+		}
 		if entry.Clear {
 			if entry.Scope == RevocationUser {
 				c.ClearUser(entry.TargetID)
@@ -61,7 +82,62 @@ func (c *RevocationCache) Subscribe(eventBus bus.Bus) func() {
 	})
 }
 
-// Record inserts or monotonically extends a revocation entry.
+func (c *RevocationCache) updateCountsLocked() {
+	ttl := int64(len(c.users) + len(c.sessions) + len(c.policies))
+	c.ttlCount.Store(ttl)
+	c.activeCount.Store(int64(len(c.userStates)) + ttl)
+}
+
+// ApplyUserAuthState monotonically updates the cached authorization state for
+// st.UserID whenever st.AuthGen >= cur.AuthGen. A strictly higher AuthGen
+// overwrites Disabled, PolicyVersion, and AuthGen (allowing immediate cross-node
+// unban on EnableUser with zero TTL blind spots while still rejecting older
+// tickets minted under prior AuthGen values).
+func (c *RevocationCache) ApplyUserAuthState(st UserAuthState) {
+	if c == nil || st.UserID <= 0 || st.AuthGen <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.applyUserAuthStateLocked(st)
+	c.updateCountsLocked()
+	c.mu.Unlock()
+}
+
+// LoadUserAuthStates merges a batch of authoritative UserAuthState snapshots
+// (for example on node startup or TopicEpochReset) using the same monotonic rules.
+func (c *RevocationCache) LoadUserAuthStates(states []UserAuthState) {
+	if c == nil || len(states) == 0 {
+		return
+	}
+	c.mu.Lock()
+	for _, st := range states {
+		c.applyUserAuthStateLocked(st)
+	}
+	c.updateCountsLocked()
+	c.mu.Unlock()
+}
+
+func (c *RevocationCache) applyUserAuthStateLocked(st UserAuthState) {
+	if st.UserID <= 0 || st.AuthGen <= 0 {
+		return
+	}
+	cur, ok := c.userStates[st.UserID]
+	if !ok || st.AuthGen > cur.AuthGen {
+		c.userStates[st.UserID] = st
+		return
+	}
+	if st.AuthGen == cur.AuthGen {
+		if st.Disabled {
+			cur.Disabled = true
+		}
+		if st.PolicyVersion > cur.PolicyVersion {
+			cur.PolicyVersion = st.PolicyVersion
+		}
+		c.userStates[st.UserID] = cur
+	}
+}
+
+// Record inserts or monotonically extends a TTL-bounded revocation entry.
 func (c *RevocationCache) Record(entry RevocationEntry) {
 	if c == nil || entry.TargetID <= 0 || entry.ExpiresAt.IsZero() || !entry.Scope.Valid() {
 		return
@@ -70,7 +146,7 @@ func (c *RevocationCache) Record(entry RevocationEntry) {
 
 	c.mu.Lock()
 	c.recordLocked(entry.Scope, entry.TargetID, entry.MinEpoch, expNano)
-	c.activeCount.Store(int64(len(c.users) + len(c.sessions) + len(c.policies)))
+	c.updateCountsLocked()
 	c.mu.Unlock()
 }
 
@@ -87,7 +163,7 @@ func (c *RevocationCache) LoadSnapshot(entries []RevocationEntry) {
 		}
 		c.recordLocked(entry.Scope, entry.TargetID, entry.MinEpoch, entry.ExpiresAt.UTC().UnixNano())
 	}
-	c.activeCount.Store(int64(len(c.users) + len(c.sessions) + len(c.policies)))
+	c.updateCountsLocked()
 	c.mu.Unlock()
 }
 
@@ -117,8 +193,7 @@ func (c *RevocationCache) recordLocked(scope RevocationScope, targetID int64, mi
 	}
 }
 
-// ClearUser removes any active user-scoped revocation for userID (for example
-// when a previously disabled account is explicitly re-enabled).
+// ClearUser removes any active explicit user-scoped revocation entry for userID.
 func (c *RevocationCache) ClearUser(userID int64) {
 	if c == nil || userID <= 0 {
 		return
@@ -126,13 +201,14 @@ func (c *RevocationCache) ClearUser(userID int64) {
 	c.mu.Lock()
 	if _, ok := c.users[userID]; ok {
 		delete(c.users, userID)
-		c.activeCount.Store(int64(len(c.users) + len(c.sessions) + len(c.policies)))
+		c.updateCountsLocked()
 	}
 	c.mu.Unlock()
 }
 
-// PruneExpired removes all entries whose expiry is at or before now and returns
-// the number of removed entries.
+// PruneExpired removes all TTL-bounded revocation entries whose expiry is at or
+// before now and returns the number of removed entries. Monotonic UserAuthState
+// entries are never TTL-expired.
 func (c *RevocationCache) PruneExpired(now time.Time) int {
 	if c == nil {
 		return 0
@@ -159,13 +235,14 @@ func (c *RevocationCache) PruneExpired(now time.Time) int {
 			pruned++
 		}
 	}
-	c.activeCount.Store(int64(len(c.users) + len(c.sessions) + len(c.policies)))
+	c.updateCountsLocked()
 	c.mu.Unlock()
 	return pruned
 }
 
-// IsTicketRevoked reports whether claims have been invalidated by an active user,
-// session, or policy-version revocation at time now.
+// IsTicketRevoked reports whether claims have been invalidated by an active
+// session revocation, monotonic UserAuthState (disabled, stale auth_gen, or
+// stale policy_version), or explicit TTL revocation entry at time now.
 func (c *RevocationCache) IsTicketRevoked(claims ticket.Claims, now time.Time) bool {
 	if c == nil || c.activeCount.Load() == 0 {
 		return false
@@ -175,13 +252,24 @@ func (c *RevocationCache) IsTicketRevoked(claims ticket.Claims, now time.Time) b
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	if exp, ok := c.users[claims.UserID]; ok && exp > nowNano {
-		return true
-	}
 	if claims.SessionID > 0 {
 		if exp, ok := c.sessions[claims.SessionID]; ok && exp > nowNano {
 			return true
 		}
+	}
+	if st, ok := c.userStates[claims.UserID]; ok {
+		if st.Disabled {
+			return true
+		}
+		if claims.AuthGen > 0 && claims.AuthGen < st.AuthGen {
+			return true
+		}
+		if claims.PolicyVersion > 0 && claims.PolicyVersion < st.PolicyVersion {
+			return true
+		}
+	}
+	if exp, ok := c.users[claims.UserID]; ok && exp > nowNano {
+		return true
 	}
 	if pol, ok := c.policies[claims.UserID]; ok && pol.expiresNano > nowNano && claims.PolicyVersion < pol.minEpoch {
 		return true
@@ -189,10 +277,21 @@ func (c *RevocationCache) IsTicketRevoked(claims ticket.Claims, now time.Time) b
 	return false
 }
 
-// Len returns the total number of stored entries currently tracked in the cache.
+// Len returns the number of active TTL-bounded revocation entries tracked in the cache.
 func (c *RevocationCache) Len() int {
 	if c == nil {
 		return 0
 	}
-	return int(c.activeCount.Load())
+	return int(c.ttlCount.Load())
+}
+
+// UserStateLen returns the number of monotonic UserAuthState entries cached.
+func (c *RevocationCache) UserStateLen() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	n := len(c.userStates)
+	c.mu.RUnlock()
+	return n
 }

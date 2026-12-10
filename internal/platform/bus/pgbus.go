@@ -20,6 +20,7 @@ const (
 	maxPGPayload           = 7500
 	catchUpBatchSize       = 500
 	outboxCleanupInterval  = 5 * time.Minute
+	outboxCleanupLockKey   = int64(0x676f6279_6576636c) // "gobyevcl"
 	pgCodeUndefinedTable   = "42P01"
 	defaultGapGraceWindow  = 30 * time.Second
 	defaultGapRetryDelay   = 150 * time.Millisecond
@@ -28,6 +29,26 @@ const (
 )
 
 var maxTimestampForSizeCheck = time.Date(2026, 12, 31, 23, 59, 59, 999999999, time.UTC)
+
+// pgNotifyRef is the tiny (<160 byte) pointer envelope sent over pg_notify for
+// durable state topics so arbitrary-sized payloads live exclusively in cluster_events.
+type pgNotifyRef struct {
+	Seq    int64  `json:"seq"`
+	Topic  Topic  `json:"topic"`
+	NodeID string `json:"node_id,omitempty"`
+	Ref    bool   `json:"ref"`
+}
+
+// pgNotifyEnvelope decodes both durable seq-only pointer notifications (Ref=true)
+// and inline ephemeral signaling notifications (Ref=false).
+type pgNotifyEnvelope struct {
+	Seq       int64           `json:"seq,omitempty"`
+	Topic     Topic           `json:"topic"`
+	NodeID    string          `json:"node_id,omitempty"`
+	Timestamp time.Time       `json:"ts"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+	Ref       bool            `json:"ref,omitempty"`
+}
 
 // seqTracker enforces at-most-once delivery while tolerating out-of-order PostgreSQL
 // BIGSERIAL commits. Missing sequence numbers between contiguousSeq and highSeq are
@@ -65,7 +86,7 @@ func (t *seqTracker) nowTime() time.Time {
 	return time.Now().UTC()
 }
 
-// Seed initializes the high-water and contiguous watermarks on startup.
+// Seed initializes the high-water and contiguous watermarks on startup or epoch reset.
 func (t *seqTracker) Seed(maxSeq int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -78,21 +99,36 @@ func (t *seqTracker) Seed(maxSeq int64) {
 	clear(t.gaps)
 }
 
-// Accept records seq and reports whether the event should be delivered and
-// whether a new sequence gap was detected.
-func (t *seqTracker) Accept(seq int64) (deliver bool, gapOpened bool) {
+// IsDuplicate reports whether seq has already been accepted without mutating state.
+func (t *seqTracker) IsDuplicate(seq int64) bool {
 	if seq <= 0 {
-		return true, false
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if seq <= t.contiguousSeq {
+		return true
+	}
+	_, already := t.seen[seq]
+	return already
+}
+
+// Accept records seq and reports whether the event should be delivered, whether
+// a new sequence gap was opened, and whether the bounded tracking window overflowed
+// (requiring subscribers to resynchronize via TopicEpochReset).
+func (t *seqTracker) Accept(seq int64) (deliver bool, gapOpened bool, overflowed bool, overflowFrom int64, overflowTo int64) {
+	if seq <= 0 {
+		return true, false, false, 0, 0
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if seq <= t.contiguousSeq {
-		return false, false
+		return false, false, false, 0, 0
 	}
 	if _, already := t.seen[seq]; already {
-		return false, false
+		return false, false, false, 0, 0
 	}
 
 	now := t.nowTime()
@@ -103,7 +139,7 @@ func (t *seqTracker) Accept(seq int64) (deliver bool, gapOpened bool) {
 			t.highSeq = seq
 		}
 		t.advanceContiguousLocked()
-		return true, false
+		return true, false, false, 0, 0
 	}
 
 	if t.seen == nil {
@@ -115,6 +151,9 @@ func (t *seqTracker) Accept(seq int64) (deliver bool, gapOpened bool) {
 	if seq > t.highSeq {
 		w := int64(t.maxWindowSize())
 		if seq-t.contiguousSeq > w {
+			overflowed = true
+			overflowFrom = t.contiguousSeq
+			overflowTo = seq
 			floor := seq - w
 			for s := range t.gaps {
 				if s <= floor {
@@ -147,7 +186,7 @@ func (t *seqTracker) Accept(seq int64) (deliver bool, gapOpened bool) {
 	}
 
 	t.advanceContiguousLocked()
-	return true, gapOpened
+	return true, gapOpened, overflowed, overflowFrom, overflowTo
 }
 
 // RetireGaps expires missing sequence numbers older than gapGrace (e.g. rolled-back
@@ -244,9 +283,11 @@ func (t *seqTracker) Stats() (contiguous, high int64, seenLen, gapLen int) {
 	return contiguous, high, seenLen, gapLen
 }
 
-// PGBus bridges Bus across homogeneous goby nodes via PostgreSQL LISTEN/NOTIFY
-// backed by a durable cluster_events outbox for reconnect catch-up and out-of-order
-// commit-safe gap recovery.
+// PGBus bridges Bus across homogeneous goby nodes via dual-channel PostgreSQL
+// LISTEN/NOTIFY:
+//   - Durable state topics persist arbitrary-size JSON payloads in cluster_events
+//     and send only a tiny (<160 byte) seq pointer envelope via pg_notify.
+//   - Ephemeral signaling topics use pure pg_notify with zero cluster_events writes.
 type PGBus struct {
 	pool   *pgxpool.Pool
 	nodeID string
@@ -258,39 +299,134 @@ type PGBus struct {
 	gapCh           chan struct{}
 	gapRetryDelay   time.Duration
 	gapPollInterval time.Duration
-	fetchRangeFn    func(ctx context.Context, afterSeq, maxSeq int64) ([]Event, error)
 
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	once   sync.Once
+	// Test hooks for deterministic in-process verification without a live PG socket.
+	fetchRangeFn   func(ctx context.Context, afterSeq, maxSeq int64) ([]Event, error)
+	fetchBySeqFn   func(ctx context.Context, seq int64) (Event, bool, error)
+	fetchCatchUpFn func(ctx context.Context, afterSeq int64) ([]Event, error)
+	fetchMinSeqFn  func(ctx context.Context) (int64, error)
+	execNotifyFn   func(ctx context.Context, channel, payload string) error
+	insertOutboxFn func(ctx context.Context, topic Topic, nodeID, payloadJSON string) (int64, time.Time, error)
+
+	startMu sync.Mutex
+	started bool
+	closed  bool
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	once    sync.Once
 }
 
-// NewPGBus starts background LISTEN, gap-fill, and outbox cleanup loops on pool
-// and returns a distributed Bus. The listener lifecycle is owned by the PGBus
-// and terminated by Close(), rather than being tied to a short-lived startup context.
-func NewPGBus(_ context.Context, pool *pgxpool.Pool, nodeID string) (*PGBus, error) {
+// NewPGBusDeferred constructs a PGBus without launching background LISTEN/catch-up
+// loops so callers can capture CurrentWatermark, load initial snapshots
+// (WarmRevocations / RefreshAll), and then invoke StartFrom(ctx, W0) with zero
+// events lost between snapshot load and LISTEN start. Publish works immediately.
+func NewPGBusDeferred(pool *pgxpool.Pool, nodeID string) (*PGBus, error) {
 	if pool == nil {
 		return nil, errors.New("bus: nil pgxpool")
 	}
-	runCtx, cancel := context.WithCancel(context.Background())
-	b := &PGBus{
+	return &PGBus{
 		pool:            pool,
 		nodeID:          nodeID,
 		local:           NewMemoryBus(nodeID),
 		gapCh:           make(chan struct{}, 1),
 		gapRetryDelay:   defaultGapRetryDelay,
 		gapPollInterval: defaultGapPollInterval,
-		cancel:          cancel,
+	}, nil
+}
+
+// NewPGBus starts background LISTEN, gap-fill, and outbox cleanup loops on pool
+// and returns a distributed Bus. The listener lifecycle is owned by the PGBus
+// and terminated by Close(), rather than being tied to a short-lived startup context.
+func NewPGBus(_ context.Context, pool *pgxpool.Pool, nodeID string) (*PGBus, error) {
+	b, err := NewPGBusDeferred(pool, nodeID)
+	if err != nil {
+		return nil, err
 	}
+	b.startLoops()
+	return b, nil
+}
+
+// NewPGBusWithStartSeq constructs a PGBus and immediately starts consuming
+// durable events strictly after startSeq.
+func NewPGBusWithStartSeq(ctx context.Context, pool *pgxpool.Pool, nodeID string, startSeq int64) (*PGBus, error) {
+	b, err := NewPGBusDeferred(pool, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.StartFrom(ctx, startSeq); err != nil {
+		_ = b.Close()
+		return nil, err
+	}
+	return b, nil
+}
+
+// CurrentWatermark returns the current maximum committed sequence number in
+// cluster_events (0 if the table is empty or does not exist yet). Callers capture
+// W0 := CurrentWatermark(ctx) before warming in-memory caches and then call
+// StartFrom(ctx, W0) so no event committed during warmup can ever be missed.
+func (b *PGBus) CurrentWatermark(ctx context.Context) (int64, error) {
+	if b == nil || b.pool == nil {
+		return 0, nil
+	}
+	var maxSeq int64
+	err := b.pool.QueryRow(ctx, "SELECT COALESCE(MAX(seq), 0) FROM cluster_events").Scan(&maxSeq)
+	if err != nil {
+		if isUndefinedTableErr(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return maxSeq, nil
+}
+
+// StartFrom locks the initial consumption cursor at watermark and launches the
+// background LISTEN, catch-up, gap-fill, and cleanup loops. Every durable event
+// with seq > watermark is guaranteed to be replayed upon LISTEN start.
+func (b *PGBus) StartFrom(ctx context.Context, watermark int64) error {
+	b.startMu.Lock()
+	if b.closed {
+		b.startMu.Unlock()
+		return ErrClosed
+	}
+	if b.started {
+		b.startMu.Unlock()
+		return nil
+	}
+	if watermark > 0 {
+		b.tracker.Seed(watermark)
+	}
+	b.seeded.Store(true)
+	if b.pool == nil {
+		b.started = true
+		b.startMu.Unlock()
+		return b.catchUp(ctx)
+	}
+	b.startLoopsLocked()
+	b.startMu.Unlock()
+	return nil
+}
+
+func (b *PGBus) startLoops() {
+	b.startMu.Lock()
+	defer b.startMu.Unlock()
+	if b.started || b.closed {
+		return
+	}
+	b.startLoopsLocked()
+}
+
+func (b *PGBus) startLoopsLocked() {
+	runCtx, cancel := context.WithCancel(context.Background())
+	b.cancel = cancel
+	b.started = true
 	b.wg.Add(3)
 	go b.listenLoop(runCtx)
 	go b.gapFillLoop(runCtx)
 	go b.cleanupLoop(runCtx)
-	return b, nil
 }
 
-// validatePGEventSize checks that ev will fit within maxPGPayload even after a
-// worst-case int64 sequence number and nanosecond timestamp are populated.
+// validatePGEventSize checks that an inline ephemeral pg_notify event will fit
+// within maxPGPayload even after worst-case sequence and nanosecond timestamp fields.
 func validatePGEventSize(ev Event) error {
 	probe := ev
 	probe.Seq = math.MaxInt64
@@ -305,35 +441,143 @@ func validatePGEventSize(ev Event) error {
 	return nil
 }
 
-// Publish atomically persists the event into cluster_events (when the table exists)
-// and emits pg_notify within the same PostgreSQL transaction so notifications are
-// never orphaned and are only delivered upon commit.
-func (b *PGBus) Publish(ctx context.Context, topic Topic, payload any) error {
-	var raw json.RawMessage
-	if payload != nil {
-		if rm, ok := payload.(json.RawMessage); ok {
-			raw = rm
-		} else {
-			data, err := json.Marshal(payload)
-			if err != nil {
-				return err
-			}
-			raw = data
+func marshalPayload(payload any) (json.RawMessage, error) {
+	if payload == nil {
+		return nil, nil
+	}
+	if rm, ok := payload.(json.RawMessage); ok {
+		return rm, nil
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(data), nil
+}
+
+// PublishTx publishes an event inside an existing PostgreSQL transaction.
+//   - For durable state topics (IsDurableTopic == true), it inserts the full
+//     arbitrary-sized JSON payload into cluster_events and emits only a tiny
+//     (<160 byte) seq pointer envelope via pg_notify in the same transaction,
+//     returning the assigned BIGSERIAL seq.
+//   - For ephemeral signaling topics, it emits an inline pg_notify directly in
+//     tx with zero cluster_events writes and returns seq 0.
+func (b *PGBus) PublishTx(ctx context.Context, tx pgx.Tx, topic Topic, payload any) (int64, error) {
+	if b == nil {
+		return 0, errors.New("bus: nil PGBus")
+	}
+	if tx == nil {
+		return 0, errors.New("bus: nil pgx.Tx")
+	}
+	raw, err := marshalPayload(payload)
+	if err != nil {
+		return 0, err
+	}
+
+	if !IsDurableTopic(topic) {
+		ev := Event{
+			Topic:     topic,
+			NodeID:    b.nodeID,
+			Timestamp: time.Now().UTC(),
+			Payload:   raw,
 		}
+		if err := validatePGEventSize(ev); err != nil {
+			return 0, err
+		}
+		encoded, err := json.Marshal(ev)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(ctx, "SELECT pg_notify($1, $2)", pgNotifyChannel, string(encoded)); err != nil {
+			return 0, err
+		}
+		return 0, nil
 	}
-	ev := Event{
-		Topic:     topic,
-		NodeID:    b.nodeID,
-		Timestamp: time.Now().UTC(),
-		Payload:   raw,
+
+	payloadJSON := "{}"
+	if len(raw) > 0 {
+		payloadJSON = string(raw)
 	}
-	if err := validatePGEventSize(ev); err != nil {
+	var seq int64
+	if err := tx.QueryRow(
+		ctx,
+		"INSERT INTO cluster_events (topic, node_id, payload) VALUES ($1, $2, $3::jsonb) RETURNING seq",
+		string(topic), b.nodeID, payloadJSON,
+	).Scan(&seq); err != nil {
+		return 0, err
+	}
+
+	refJSON, err := json.Marshal(pgNotifyRef{
+		Seq:    seq,
+		Topic:  topic,
+		NodeID: b.nodeID,
+		Ref:    true,
+	})
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, "SELECT pg_notify($1, $2)", pgNotifyChannel, string(refJSON)); err != nil {
+		return 0, err
+	}
+	return seq, nil
+}
+
+// Publish emits an event over the dual-channel PostgreSQL bus:
+//   - Durable topics (TopicRevocation, TopicCatalogDelta, TopicPlaystate) write
+//     full JSON payloads of any size into cluster_events and send a tiny seq
+//     pointer envelope over pg_notify in the same transaction.
+//   - Ephemeral topics (TopicJobsWakeup, TopicLiveSession, TopicWorkerState,
+//     TopicSeekPreempt) send compact JSON directly over pg_notify with zero
+//     writes to cluster_events.
+func (b *PGBus) Publish(ctx context.Context, topic Topic, payload any) error {
+	raw, err := marshalPayload(payload)
+	if err != nil {
+		return err
+	}
+
+	if !IsDurableTopic(topic) {
+		ev := Event{
+			Topic:     topic,
+			NodeID:    b.nodeID,
+			Timestamp: time.Now().UTC(),
+			Payload:   raw,
+		}
+		if err := validatePGEventSize(ev); err != nil {
+			return err
+		}
+		encoded, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		if b.execNotifyFn != nil {
+			return b.execNotifyFn(ctx, pgNotifyChannel, string(encoded))
+		}
+		_, err = b.pool.Exec(ctx, "SELECT pg_notify($1, $2)", pgNotifyChannel, string(encoded))
 		return err
 	}
 
 	payloadJSON := "{}"
 	if len(raw) > 0 {
 		payloadJSON = string(raw)
+	}
+	if b.insertOutboxFn != nil {
+		seq, _, err := b.insertOutboxFn(ctx, topic, b.nodeID, payloadJSON)
+		if err != nil {
+			return err
+		}
+		refJSON, err := json.Marshal(pgNotifyRef{
+			Seq:    seq,
+			Topic:  topic,
+			NodeID: b.nodeID,
+			Ref:    true,
+		})
+		if err != nil {
+			return err
+		}
+		if b.execNotifyFn != nil {
+			return b.execNotifyFn(ctx, pgNotifyChannel, string(refJSON))
+		}
+		return nil
 	}
 
 	tx, err := b.pool.Begin(ctx)
@@ -342,42 +586,25 @@ func (b *PGBus) Publish(ctx context.Context, topic Topic, payload any) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var (
-		seq       int64
-		createdAt time.Time
-	)
-	if err := tx.QueryRow(
-		ctx,
-		"INSERT INTO cluster_events (topic, node_id, payload) VALUES ($1, $2, $3::jsonb) RETURNING seq, created_at",
-		string(topic), b.nodeID, payloadJSON,
-	).Scan(&seq, &createdAt); err != nil {
+	if _, err := b.PublishTx(ctx, tx, topic, raw); err != nil {
 		if isUndefinedTableErr(err) {
 			_ = tx.Rollback(ctx)
+			ev := Event{
+				Topic:     topic,
+				NodeID:    b.nodeID,
+				Timestamp: time.Now().UTC(),
+				Payload:   raw,
+			}
+			if vErr := validatePGEventSize(ev); vErr != nil {
+				return vErr
+			}
 			encoded, mErr := json.Marshal(ev)
 			if mErr != nil {
 				return mErr
 			}
-			if len(encoded) > maxPGPayload {
-				return fmt.Errorf("bus: payload %d bytes exceeds pg_notify limit %d", len(encoded), maxPGPayload)
-			}
 			_, nErr := b.pool.Exec(ctx, "SELECT pg_notify($1, $2)", pgNotifyChannel, string(encoded))
 			return nErr
 		}
-		return err
-	}
-
-	ev.Seq = seq
-	if !createdAt.IsZero() {
-		ev.Timestamp = createdAt.UTC()
-	}
-	encoded, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
-	if len(encoded) > maxPGPayload {
-		return fmt.Errorf("bus: payload %d bytes exceeds pg_notify limit %d", len(encoded), maxPGPayload)
-	}
-	if _, err := tx.Exec(ctx, "SELECT pg_notify($1, $2)", pgNotifyChannel, string(encoded)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -391,8 +618,12 @@ func (b *PGBus) Subscribe(topic Topic, handler Handler) func() {
 // Close stops the LISTEN, gap-fill, and cleanup loops and closes local dispatch.
 func (b *PGBus) Close() error {
 	b.once.Do(func() {
-		if b.cancel != nil {
-			b.cancel()
+		b.startMu.Lock()
+		b.closed = true
+		cancel := b.cancel
+		b.startMu.Unlock()
+		if cancel != nil {
+			cancel()
 		}
 		b.wg.Wait()
 		_ = b.local.Close()
@@ -408,6 +639,23 @@ func (b *PGBus) signalGapFill() {
 	case b.gapCh <- struct{}{}:
 	default:
 	}
+}
+
+func (b *PGBus) emitEpochReset(ctx context.Context, reason string, fromSeq, toSeq int64) {
+	raw, err := json.Marshal(EpochResetPayload{
+		Reason:  reason,
+		FromSeq: fromSeq,
+		ToSeq:   toSeq,
+	})
+	if err != nil {
+		return
+	}
+	_ = b.local.Dispatch(ctx, Event{
+		Topic:     TopicEpochReset,
+		NodeID:    b.nodeID,
+		Timestamp: b.tracker.nowTime(),
+		Payload:   raw,
+	})
 }
 
 func (b *PGBus) listenLoop(ctx context.Context) {
@@ -466,22 +714,52 @@ func (b *PGBus) listenOnce(ctx context.Context) error {
 			}
 			return err
 		}
-		var ev Event
-		if err := json.Unmarshal([]byte(notif.Payload), &ev); err != nil {
-			continue
-		}
-		_ = b.dispatchDedup(ctx, ev)
+		_ = b.handleNotificationPayload(ctx, notif.Payload)
 	}
 }
 
-func (b *PGBus) seedLastSeq(ctx context.Context) error {
-	var maxSeq int64
-	err := b.pool.QueryRow(ctx, "SELECT COALESCE(MAX(seq), 0) FROM cluster_events").Scan(&maxSeq)
-	if err != nil {
-		if isUndefinedTableErr(err) {
-			b.seeded.Store(true)
+func (b *PGBus) handleNotificationPayload(ctx context.Context, rawPayload string) error {
+	var env pgNotifyEnvelope
+	if err := json.Unmarshal([]byte(rawPayload), &env); err != nil {
+		return nil
+	}
+	if env.Ref && env.Seq > 0 {
+		if b.tracker.IsDuplicate(env.Seq) {
 			return nil
 		}
+		ev, found, err := b.fetchBySeq(ctx, env.Seq)
+		if err != nil {
+			if isUndefinedTableErr(err) {
+				return nil
+			}
+			b.signalGapFill()
+			return err
+		}
+		if !found {
+			// pg_notify only fires after commit; a missing row means retention cleanup
+			// already purged it. Run catchUp to detect/emit TopicEpochReset cleanly.
+			prev := b.tracker.ContiguousSeq()
+			_ = b.catchUp(ctx)
+			if b.tracker.ContiguousSeq() < env.Seq {
+				b.tracker.Seed(env.Seq)
+				b.emitEpochReset(ctx, "outbox_purged", prev, env.Seq)
+			}
+			return nil
+		}
+		return b.dispatchDedup(ctx, ev)
+	}
+	return b.dispatchDedup(ctx, Event{
+		Seq:       env.Seq,
+		Topic:     env.Topic,
+		NodeID:    env.NodeID,
+		Timestamp: env.Timestamp,
+		Payload:   env.Payload,
+	})
+}
+
+func (b *PGBus) seedLastSeq(ctx context.Context) error {
+	maxSeq, err := b.CurrentWatermark(ctx)
+	if err != nil {
 		return err
 	}
 	b.tracker.Seed(maxSeq)
@@ -491,6 +769,23 @@ func (b *PGBus) seedLastSeq(ctx context.Context) error {
 
 func (b *PGBus) catchUp(ctx context.Context) error {
 	cursor := b.tracker.ContiguousSeq()
+
+	minSeq, err := b.fetchMinSeq(ctx)
+	if err != nil {
+		if isUndefinedTableErr(err) {
+			return nil
+		}
+		return err
+	}
+	if minSeq > cursor+1 {
+		// Outbox rows in [cursor+1, minSeq-1] were already purged (for example
+		// after a >1h partition). Advance past the purged range and notify all
+		// subscribers via TopicEpochReset so they reload full snapshots.
+		b.tracker.Seed(minSeq - 1)
+		b.emitEpochReset(ctx, "outbox_purged", cursor, minSeq)
+		cursor = minSeq - 1
+	}
+
 	for {
 		batch, err := b.fetchCatchUpBatch(ctx, cursor)
 		if err != nil {
@@ -517,7 +812,55 @@ func (b *PGBus) catchUp(ctx context.Context) error {
 	return nil
 }
 
+func (b *PGBus) fetchMinSeq(ctx context.Context) (int64, error) {
+	if b.fetchMinSeqFn != nil {
+		return b.fetchMinSeqFn(ctx)
+	}
+	if b.pool == nil {
+		return 0, nil
+	}
+	var minSeq int64
+	err := b.pool.QueryRow(ctx, "SELECT COALESCE(MIN(seq), 0) FROM cluster_events").Scan(&minSeq)
+	return minSeq, err
+}
+
+func (b *PGBus) fetchBySeq(ctx context.Context, seq int64) (Event, bool, error) {
+	if b.fetchBySeqFn != nil {
+		return b.fetchBySeqFn(ctx, seq)
+	}
+	if b.pool == nil {
+		return Event{}, false, nil
+	}
+	var (
+		ev           Event
+		topicStr     string
+		payloadBytes []byte
+		createdAt    time.Time
+	)
+	err := b.pool.QueryRow(
+		ctx,
+		"SELECT seq, topic, node_id, payload, created_at FROM cluster_events WHERE seq = $1",
+		seq,
+	).Scan(&ev.Seq, &topicStr, &ev.NodeID, &payloadBytes, &createdAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Event{}, false, nil
+		}
+		return Event{}, false, err
+	}
+	ev.Topic = Topic(topicStr)
+	ev.Payload = payloadBytes
+	ev.Timestamp = createdAt.UTC()
+	return ev, true, nil
+}
+
 func (b *PGBus) fetchCatchUpBatch(ctx context.Context, afterSeq int64) ([]Event, error) {
+	if b.fetchCatchUpFn != nil {
+		return b.fetchCatchUpFn(ctx, afterSeq)
+	}
+	if b.pool == nil {
+		return nil, nil
+	}
 	rows, err := b.pool.Query(
 		ctx,
 		"SELECT seq, topic, node_id, payload, created_at FROM cluster_events WHERE seq > $1 ORDER BY seq ASC LIMIT 500",
@@ -651,11 +994,14 @@ func (b *PGBus) fillGapsOnce(ctx context.Context) error {
 
 // dispatchDedup enforces at-most-once out-of-order-safe delivery for outbox-backed
 // events so LISTEN notifications, reconnect catch-up, and gap-fill never drop
-// late-committing transactions or double-deliver, then forwards the event via
-// local.Dispatch preserving its originating metadata.
+// late-committing transactions or double-deliver, emitting TopicEpochReset if
+// the bounded tracking window overflows, then forwards the event via local.Dispatch.
 func (b *PGBus) dispatchDedup(ctx context.Context, ev Event) error {
 	if ev.Seq > 0 {
-		deliver, gapOpened := b.tracker.Accept(ev.Seq)
+		deliver, gapOpened, overflowed, overflowFrom, overflowTo := b.tracker.Accept(ev.Seq)
+		if overflowed {
+			b.emitEpochReset(ctx, "seq_window_overflow", overflowFrom, overflowTo)
+		}
 		if gapOpened {
 			b.signalGapFill()
 		}
@@ -676,10 +1022,42 @@ func (b *PGBus) cleanupLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			cleanCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			_, _ = b.pool.Exec(cleanCtx, "DELETE FROM cluster_events WHERE created_at < now() - interval '1 hour'")
+			_ = b.cleanupOutboxOnce(cleanCtx)
 			cancel()
 		}
 	}
+}
+
+// cleanupOutboxOnce acquires a non-blocking PostgreSQL session advisory lock on
+// a single connection before deleting expired cluster_events rows so N homogeneous
+// replicas never execute concurrent duplicate outbox purges.
+func (b *PGBus) cleanupOutboxOnce(ctx context.Context) error {
+	if b == nil || b.pool == nil {
+		return nil
+	}
+	conn, err := b.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+
+	var locked bool
+	if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", outboxCleanupLockKey).Scan(&locked); err != nil {
+		return err
+	}
+	if !locked {
+		return nil
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, unlockErr := conn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", outboxCleanupLockKey); unlockErr != nil {
+			_ = conn.Conn().Close(unlockCtx)
+		}
+	}()
+
+	_, err = conn.Exec(ctx, "DELETE FROM cluster_events WHERE created_at < now() - interval '1 hour'")
+	return err
 }
 
 func isUndefinedTableErr(err error) bool {

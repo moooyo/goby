@@ -54,13 +54,13 @@ func (r *PGRepository) CreateUser(ctx context.Context, user User) (User, error) 
 		INSERT INTO users (
 			username, password_hash, role, disabled, max_parental_rating,
 			blocked_tags, max_bitrate_bps, max_active_sessions, allow_transcode,
-			allow_download, ui_prefs, policy_version, created_at, updated_at
+			allow_download, ui_prefs, policy_version, auth_gen, created_at, updated_at
 		) VALUES (
 			$1, $2, $3, $4, $5,
 			$6, $7, $8, $9,
-			$10, $11, $12, $13, $14
+			$10, $11, $12, $13, $14, $15
 		)
-		RETURNING id, policy_version, created_at, updated_at`,
+		RETURNING id, policy_version, auth_gen, created_at, updated_at`,
 		out.Username,
 		out.PasswordHash,
 		string(out.Role),
@@ -73,9 +73,10 @@ func (r *PGRepository) CreateUser(ctx context.Context, user User) (User, error) 
 		out.AllowDownload,
 		uiPrefsJSON,
 		maxInt32(out.PolicyVersion, 1),
+		maxInt64(out.AuthGen, 1),
 		out.CreatedAt.UTC(),
 		out.UpdatedAt.UTC(),
-	).Scan(&out.ID, &out.PolicyVersion, &out.CreatedAt, &out.UpdatedAt)
+	).Scan(&out.ID, &out.PolicyVersion, &out.AuthGen, &out.CreatedAt, &out.UpdatedAt)
 	if err != nil {
 		return User{}, mapPGError(err)
 	}
@@ -108,7 +109,7 @@ func (r *PGRepository) GetUser(ctx context.Context, userID int64) (User, error) 
 			u.id, u.username, u.password_hash, u.role, u.disabled,
 			u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
 			u.max_active_sessions, u.allow_transcode, u.allow_download,
-			u.ui_prefs, u.policy_version, u.created_at, u.updated_at,
+			u.ui_prefs, u.policy_version, u.auth_gen, u.created_at, u.updated_at,
 			ARRAY(
 				SELECT g.library_id
 				FROM user_library_grants g
@@ -129,7 +130,7 @@ func (r *PGRepository) GetUserByUsername(ctx context.Context, username string) (
 			u.id, u.username, u.password_hash, u.role, u.disabled,
 			u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
 			u.max_active_sessions, u.allow_transcode, u.allow_download,
-			u.ui_prefs, u.policy_version, u.created_at, u.updated_at,
+			u.ui_prefs, u.policy_version, u.auth_gen, u.created_at, u.updated_at,
 			ARRAY(
 				SELECT g.library_id
 				FROM user_library_grants g
@@ -151,7 +152,7 @@ func (r *PGRepository) ListUsers(ctx context.Context) ([]User, error) {
 			id, username, password_hash, role, disabled,
 			max_parental_rating, blocked_tags, max_bitrate_bps,
 			max_active_sessions, allow_transcode, allow_download,
-			ui_prefs, policy_version, created_at, updated_at
+			ui_prefs, policy_version, auth_gen, created_at, updated_at
 		FROM users
 		ORDER BY id ASC`)
 	if err != nil {
@@ -201,6 +202,33 @@ func (r *PGRepository) ListUsers(ctx context.Context) ([]User, error) {
 	return users, nil
 }
 
+func (r *PGRepository) ListUserAuthStates(ctx context.Context) ([]UserAuthState, error) {
+	if r == nil || r.pool == nil {
+		return nil, errors.New("identity: nil pg pool")
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, auth_gen, disabled, policy_version
+		FROM users
+		ORDER BY id ASC`)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
+
+	out := make([]UserAuthState, 0)
+	for rows.Next() {
+		var st UserAuthState
+		if err := rows.Scan(&st.UserID, &st.AuthGen, &st.Disabled, &st.PolicyVersion); err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (r *PGRepository) UpdateUserPolicy(ctx context.Context, userID int64, update PolicyUpdate, now time.Time) (User, error) {
 	if r == nil || r.pool == nil {
 		return User{}, errors.New("identity: nil pg pool")
@@ -217,7 +245,7 @@ func (r *PGRepository) UpdateUserPolicy(ctx context.Context, userID int64, updat
 			id, username, password_hash, role, disabled,
 			max_parental_rating, blocked_tags, max_bitrate_bps,
 			max_active_sessions, allow_transcode, allow_download,
-			ui_prefs, policy_version, created_at, updated_at
+			ui_prefs, policy_version, auth_gen, created_at, updated_at
 		FROM users
 		WHERE id = $1
 		FOR UPDATE`, userID))
@@ -246,9 +274,10 @@ func (r *PGRepository) UpdateUserPolicy(ctx context.Context, userID int64, updat
 			allow_download = $8,
 			ui_prefs = $9,
 			policy_version = policy_version + 1,
+			auth_gen = auth_gen + 1,
 			updated_at = $10
 		WHERE id = $1
-		RETURNING policy_version, updated_at`,
+		RETURNING policy_version, auth_gen, updated_at`,
 		userID,
 		string(u.Role),
 		u.MaxParentalRating,
@@ -259,7 +288,7 @@ func (r *PGRepository) UpdateUserPolicy(ctx context.Context, userID int64, updat
 		u.AllowDownload,
 		uiPrefsJSON,
 		now.UTC(),
-	).Scan(&u.PolicyVersion, &u.UpdatedAt)
+	).Scan(&u.PolicyVersion, &u.AuthGen, &u.UpdatedAt)
 	if err != nil {
 		return User{}, mapPGError(err)
 	}
@@ -292,42 +321,71 @@ func (r *PGRepository) UpdateUserPolicy(ctx context.Context, userID int64, updat
 	return u, nil
 }
 
-func (r *PGRepository) UpdatePasswordHash(ctx context.Context, userID int64, passwordHash string, now time.Time) error {
-	if r == nil || r.pool == nil {
-		return errors.New("identity: nil pg pool")
-	}
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE users
-		SET password_hash = $2, updated_at = $3
-		WHERE id = $1`,
-		userID, passwordHash, now.UTC(),
-	)
-	if err != nil {
-		return mapPGError(err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+func (r *PGRepository) SetLibraryGrants(ctx context.Context, userID int64, libraryIDs []int64, now time.Time) (User, error) {
+	libs := normalizeLibraryIDs(libraryIDs)
+	return r.UpdateUserPolicy(ctx, userID, PolicyUpdate{AllowedLibraries: &libs}, now)
 }
 
-func (r *PGRepository) SetUserDisabled(ctx context.Context, userID int64, disabled bool, now time.Time) error {
+func (r *PGRepository) UpdatePasswordHash(ctx context.Context, userID int64, passwordHash string, now time.Time) (UserAuthState, error) {
 	if r == nil || r.pool == nil {
-		return errors.New("identity: nil pg pool")
+		return UserAuthState{}, errors.New("identity: nil pg pool")
 	}
-	tag, err := r.pool.Exec(ctx, `
+	var st UserAuthState
+	err := r.pool.QueryRow(ctx, `
 		UPDATE users
-		SET disabled = $2, updated_at = $3
-		WHERE id = $1`,
-		userID, disabled, now.UTC(),
-	)
+		SET password_hash = $2, auth_gen = auth_gen + 1, updated_at = $3
+		WHERE id = $1
+		RETURNING id, auth_gen, disabled, policy_version`,
+		userID, passwordHash, now.UTC(),
+	).Scan(&st.UserID, &st.AuthGen, &st.Disabled, &st.PolicyVersion)
 	if err != nil {
-		return mapPGError(err)
+		return UserAuthState{}, mapPGError(err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+	return st, nil
+}
+
+func (r *PGRepository) SetUserDisabled(ctx context.Context, userID int64, disabled bool, now time.Time) (UserAuthState, error) {
+	if r == nil || r.pool == nil {
+		return UserAuthState{}, errors.New("identity: nil pg pool")
 	}
-	return nil
+	var st UserAuthState
+	err := r.pool.QueryRow(ctx, `
+		UPDATE users
+		SET disabled = $2, auth_gen = auth_gen + 1, updated_at = $3
+		WHERE id = $1
+		RETURNING id, auth_gen, disabled, policy_version`,
+		userID, disabled, now.UTC(),
+	).Scan(&st.UserID, &st.AuthGen, &st.Disabled, &st.PolicyVersion)
+	if err != nil {
+		return UserAuthState{}, mapPGError(err)
+	}
+	return st, nil
+}
+
+func (r *PGRepository) DeleteUser(ctx context.Context, userID int64, _ time.Time) (UserAuthState, error) {
+	if r == nil || r.pool == nil {
+		return UserAuthState{}, errors.New("identity: nil pg pool")
+	}
+	var (
+		id        int64
+		authGen   int64
+		policyVer int32
+	)
+	err := r.pool.QueryRow(ctx, `
+		DELETE FROM users
+		WHERE id = $1
+		RETURNING id, auth_gen, policy_version`,
+		userID,
+	).Scan(&id, &authGen, &policyVer)
+	if err != nil {
+		return UserAuthState{}, mapPGError(err)
+	}
+	return UserAuthState{
+		UserID:        id,
+		AuthGen:       authGen + 1,
+		Disabled:      true,
+		PolicyVersion: policyVer,
+	}, nil
 }
 
 func (r *PGRepository) CreateSession(ctx context.Context, session Session, tokenHash []byte) (Session, error) {
@@ -373,7 +431,7 @@ func (r *PGRepository) GetSessionByTokenHash(ctx context.Context, tokenHash []by
 			u.id, u.username, u.password_hash, u.role, u.disabled,
 			u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
 			u.max_active_sessions, u.allow_transcode, u.allow_download,
-			u.ui_prefs, u.policy_version, u.created_at, u.updated_at,
+			u.ui_prefs, u.policy_version, u.auth_gen, u.created_at, u.updated_at,
 			ARRAY(
 				SELECT g.library_id
 				FROM user_library_grants g
@@ -389,7 +447,7 @@ func (r *PGRepository) GetSessionByTokenHash(ctx context.Context, tokenHash []by
 		&user.ID, &user.Username, &user.PasswordHash, &roleStr, &user.Disabled,
 		&user.MaxParentalRating, &user.BlockedTags, &user.MaxBitrateBPS,
 		&user.MaxActiveSessions, &user.AllowTranscode, &user.AllowDownload,
-		&uiPrefsJSON, &user.PolicyVersion, &user.CreatedAt, &user.UpdatedAt,
+		&uiPrefsJSON, &user.PolicyVersion, &user.AuthGen, &user.CreatedAt, &user.UpdatedAt,
 		&user.AllowedLibraries,
 	)
 	if err != nil {
@@ -602,7 +660,7 @@ func scanUserRow(row pgx.Row) (User, error) {
 		&u.ID, &u.Username, &u.PasswordHash, &roleStr, &u.Disabled,
 		&u.MaxParentalRating, &u.BlockedTags, &u.MaxBitrateBPS,
 		&u.MaxActiveSessions, &u.AllowTranscode, &u.AllowDownload,
-		&uiPrefsJSON, &u.PolicyVersion, &u.CreatedAt, &u.UpdatedAt,
+		&uiPrefsJSON, &u.PolicyVersion, &u.AuthGen, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if err != nil {
 		return User{}, mapPGError(err)
@@ -628,7 +686,7 @@ func scanUserWithLibraries(row pgx.Row) (User, error) {
 		&u.ID, &u.Username, &u.PasswordHash, &roleStr, &u.Disabled,
 		&u.MaxParentalRating, &u.BlockedTags, &u.MaxBitrateBPS,
 		&u.MaxActiveSessions, &u.AllowTranscode, &u.AllowDownload,
-		&uiPrefsJSON, &u.PolicyVersion, &u.CreatedAt, &u.UpdatedAt,
+		&uiPrefsJSON, &u.PolicyVersion, &u.AuthGen, &u.CreatedAt, &u.UpdatedAt,
 		&u.AllowedLibraries,
 	)
 	if err != nil {
@@ -719,6 +777,13 @@ func mapPGError(err error) error {
 }
 
 func maxInt32(a, b int32) int32 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func maxInt64(a, b int64) int64 {
 	if a > b {
 		return a
 	}

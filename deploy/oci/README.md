@@ -81,11 +81,12 @@ Reserves `GOBY_NVIDIA_GPU_COUNT` GPU(s) (`GOBY_WORKER_HW_BACKEND=nvenc`, `GOBY_N
 
 ## PostgreSQL 17 HA & PgBouncer Transaction Pooling
 
-Goby separates interactive user traffic from background scan/enrichment jobs across two independent `pgxpool` pools:
+Goby separates interactive user traffic, background scan/enrichment jobs, and session-mode coordination across isolated `pgxpool` pools:
 
 - `GOBY_PG_FG_CONNS` (default `24`): foreground API, catalog, auth, and playstate queries.
 - `GOBY_PG_BG_CONNS` (default `12`): background `SKIP LOCKED` job workers, scanner ingest, and metadata enrichment.
-- `GOBY_PG_SIMPLE_PROTOCOL` (default `false`): set to `true` when connecting through **PgBouncer in transaction pooling mode** so `pgx` disables server-side prepared statements across pooled transactions.
+- `GOBY_DATABASE_DIRECT_URL` (optional; defaults to `GOBY_DATABASE_URL`): dedicated session-mode PostgreSQL URL (always `SimpleProtocol=false`) used exclusively for schema migrations, `PGBus` `LISTEN`/`NOTIFY`, and session advisory locks (`pgSetupLock`, outbox cleanup).
+- `GOBY_PG_SIMPLE_PROTOCOL` (default `false`): set to `true` when `GOBY_DATABASE_URL` routes through **PgBouncer in transaction pooling mode** so `pgx` disables server-side prepared statements across pooled transactions while `GOBY_DATABASE_DIRECT_URL` connects directly to PostgreSQL (or a session-mode pooler).
 
 To connect `goby` replicas to an external PostgreSQL 17 HA cluster (e.g., Patroni + HAProxy + PgBouncer):
 
@@ -93,12 +94,11 @@ To connect `goby` replicas to an external PostgreSQL 17 HA cluster (e.g., Patron
 GOBY_POSTGRES_HOST=pgbouncer.internal
 GOBY_POSTGRES_PORT=6432
 GOBY_POSTGRES_SSLMODE=verify-full
+GOBY_DATABASE_DIRECT_URL=postgres://goby:<password>@pg-primary.internal:5432/goby?sslmode=verify-full
 GOBY_PG_FG_CONNS=24
 GOBY_PG_BG_CONNS=8
 GOBY_PG_SIMPLE_PROTOCOL=true
 ```
-
-Note: PostgreSQL `LISTEN`/`NOTIFY` cross-node cache invalidation requires a direct session connection (or PgBouncer session-pool listener endpoint) if used outside the bundled `postgres` service.
 
 ## Zero-Downtime HMAC Key Rotation & Prometheus Scraping
 

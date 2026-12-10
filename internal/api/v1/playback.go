@@ -786,6 +786,7 @@ func buildPlaybackTicketClaims(principal identity.Principal, assetID int64, medi
 		AssetID:        assetID,
 		MediaRevision:  mediaRev,
 		PolicyVersion:  principal.User.PolicyVersion,
+		AuthGen:        principal.User.AuthGen,
 		AllowedPrefix:  fmt.Sprintf("/media/v1/assets/%d/", assetID),
 		AllowDirect:    plan.Tier == playback.TierDirectPlay || principal.User.AllowDownload,
 		AllowTranscode: principal.User.AllowTranscode && plan.Tier != playback.TierDirectPlay,

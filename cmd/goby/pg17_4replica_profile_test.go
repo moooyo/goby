@@ -21,6 +21,7 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
+	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -134,6 +135,15 @@ func TestPG17FourReplicaAndScanBottleneckProfile(t *testing.T) {
 		}
 		nodes[i] = n
 		defer func(nd *Node) { _ = nd.Close(context.Background()) }(n)
+		if pb, ok := n.eventBus.(*bus.PGBus); ok {
+			w0, err := pb.CurrentWatermark(ctx)
+			if err != nil {
+				t.Fatalf("CurrentWatermark %d: %v", i+1, err)
+			}
+			if err := pb.StartFrom(ctx, w0); err != nil {
+				t.Fatalf("StartFrom %d: %v", i+1, err)
+			}
+		}
 		n.jobsRunner.Start(ctx)
 		defer n.jobsRunner.Stop()
 		n.playstate.Start(ctx)

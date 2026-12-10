@@ -286,6 +286,7 @@ func TestTicketClaimsGrantFieldsRoundTripAndValidation(t *testing.T) {
 		AssetID:        101,
 		MediaRevision:  3,
 		PolicyVersion:  2,
+		AuthGen:        5,
 		AllowedPrefix:  "/media/v1/assets/101/",
 		AllowDirect:    false,
 		AllowTranscode: true,
@@ -303,7 +304,8 @@ func TestTicketClaimsGrantFieldsRoundTripAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyPath: %v", err)
 	}
-	if got.AllowDirect != want.AllowDirect ||
+	if got.AuthGen != want.AuthGen ||
+		got.AllowDirect != want.AllowDirect ||
 		got.AllowTranscode != want.AllowTranscode ||
 		got.AllowDownload != want.AllowDownload ||
 		got.MaxVideoWidth != want.MaxVideoWidth ||
@@ -313,8 +315,9 @@ func TestTicketClaimsGrantFieldsRoundTripAndValidation(t *testing.T) {
 		t.Fatalf("round-trip grant mismatch: got=%+v want=%+v", got, want)
 	}
 
-	// Reject negative grant bounds and unsafe AllowedProfile characters.
+	// Reject negative auth_gen / grant bounds and unsafe AllowedProfile characters.
 	for _, bad := range []Claims{
+		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", AuthGen: -1},
 		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", MaxVideoWidth: -1},
 		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", MaxVideoHeight: -1},
 		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", MaxBitrateBPS: -100},
