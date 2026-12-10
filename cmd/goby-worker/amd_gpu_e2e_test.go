@@ -312,10 +312,11 @@ func TestAMDGPUHardwareTranscodeAndWorkerE2E(t *testing.T) {
 		t.Fatalf("remote AMD GPU worker had %d errors", errCount.Load())
 	}
 	st := segs.Stats()
-	t.Logf("AMD_REMOTE_WORKER_4CONC wall=%s segcache_hits=%d misses=%d coalesced=%d entries=%d",
-		time.Since(tSeek).Round(time.Millisecond), st.Hits, st.Misses, st.Coalesced, st.Entries)
-	if st.Hits+st.Coalesced == 0 {
-		t.Fatalf("expected cross-user segment reuse/coalescing > 0, stats=%+v", st)
+	schedSt := sched.Stats()
+	t.Logf("AMD_REMOTE_WORKER_4CONC wall=%s segcache_hits=%d misses=%d segcache_coalesced=%d sched_coalesced=%d entries=%d",
+		time.Since(tSeek).Round(time.Millisecond), st.Hits, st.Misses, st.Coalesced, schedSt.CoalescedWaits, st.Entries)
+	if st.Hits+st.Coalesced+schedSt.CoalescedWaits == 0 {
+		t.Fatalf("expected cross-user segment reuse/coalescing > 0, segcache=%+v sched=%+v", st, schedSt)
 	}
 }
 

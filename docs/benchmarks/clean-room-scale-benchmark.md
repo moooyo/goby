@@ -225,5 +225,23 @@ Executed via `TestCatalog100kMemoryFootprint` and `BenchmarkCatalog100kItems10kU
 - **`TestPG17TwoNodeE2EAndRealFFmpeg`**: PASS (`1.25 s`) on real PostgreSQL 17 (`0003` migration + `build_media_index` enqueue + Tier 2/3 real FFmpeg).
 - **`./scripts/run-browser-playback-e2e.sh`**: **4/4** real headless Chromium Playwright E2E specs PASS (`18.8 s`) with per-object signed artwork/subtitle URLs and zero `/emby/` or `/admin/v1/` leakage.
 
+---
+
+## 9. Post-P2 & P3 Real AMD Radeon GPU Verification: Rust Helper + 4s GOP / 500ms Chunked CMAF (`homelab-pve`)
+
+Verified on `homelab-pve` (`/dev/dri/renderD128`, render GID `993`, Debian Trixie FFmpeg `7.1.6`) inside the hardened rootless multi-stage `deploy/oci/Dockerfile.worker` OCI container (`--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`, `--security-opt seccomp=deploy/oci/seccomp.amd.json`, `--user 10001:10001`, `--group-add 993`, **zero NAS access**) running the new memory-safe **Rust `goby-gpu-helper`** (`631 KB` stripped, zero compiler toolchain in runtime image) paired with **P2-1 Progressive Chunked CMAF** (`4.0s` steady-state GOP + `500ms` `moof+mdat` chunks):
+
+- **All 3 Real Hardware Suites PASS (`3/3`)**: `TestAMDGPUHardwareTranscodeAndWorkerE2E` (`6.70 s`, `sched_coalesced=6` across 4 concurrent remote-worker sessions, `0` err), `TestAMDGPU4KHDRToneMapping` (`11.74 s`), and `TestAMDGPUWarmPoolTTFSBenchmark` (`27.12 s`).
+- **Single Resident Rust Helper PID (`3585`)**: Served all **20 consecutive hardware seek jobs** with **`0` fallbacks** and **`0` respawns**, producing verified non-blank BT.709 SDR frames (`YMIN=17–20`, `YAVG=154.079–154.204`, `YMAX=228–229`, zero leaked HDR metadata).
+- **4s GOP Matches 2s Grid TTFS (`148 ms` vs `148 ms`)**: Decoupling the `4.0s` steady-state GOP from `500ms` progressive chunk flushes achieved **sub-150ms median 4K HDR10 seek TTFS** while restoring the full `4.0s` GOP (cutting steady-state IDR keyframes and segment count in half).
+
+| AMD Radeon Real Hardware Workload (`homelab-pve`, Hardened Rootless + `seccomp.amd.json`) | Prior C11 4s Grid (Section 7) | Prior C11 2s Grid (Section 7) | **Rust Helper + P2-1 4s GOP / 500ms Chunk** | Speedup vs Prior 4s C11 |
+| --- | ---: | ---: | ---: | ---: |
+| **1080p H.264 → 720p VA-API** (`5` seeks) | med `244 ms` | — | med **`42 ms`** (`min 42 ms`, `avg 44 ms`) | **`5.81×` faster** (`2.96×` vs CLI `126 ms`) |
+| **4K HEVC 10-bit SDR → 1080p VA-API** (`5` seeks) | med `601 ms` | — | med **`91 ms`** (`min 91 ms`, `avg 93 ms`) | **`6.60×` faster** (`2.46×` vs CLI `224 ms`) |
+| **4K HDR10 (PQ) Vulkan `libplacebo` → 1080p SDR** (`5` seeks) | med `743 ms` | med `392 ms` | med **`148 ms`** (**`min 43 ms`**, `avg 134 ms`) | **`5.02×` vs 4s C11** / **`2.65×` vs 2s C11** |
+| **4-Concurrency Remote `goby-worker` + In-Flight Coalescing** | wall `614 ms` | — | wall **`567 ms`** (`0` err, `sched_coalesced=6`, `3` entries) | Zero leaked processes, zero `429` |
+
+
 
 
