@@ -1522,13 +1522,25 @@ func (r *chaosCatalogRepo) QueryHomeFallback(_ context.Context, _ catalog.UserAc
 	return nil, nil, latest, nil
 }
 
-func (r *chaosCatalogRepo) QuerySearchFallback(_ context.Context, _ catalog.UserAccess, libraryIDs []int64, query string, limit int) ([]catalog.ItemSummary, error) {
+func (r *chaosCatalogRepo) QuerySearchFallback(_ context.Context, _ catalog.UserAccess, libraryIDs []int64, query string, kinds []catalog.ItemKind, limit int) ([]catalog.ItemSummary, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	q := strings.ToLower(strings.TrimSpace(query))
+	var kindSet map[catalog.ItemKind]struct{}
+	if len(kinds) > 0 {
+		kindSet = make(map[catalog.ItemKind]struct{}, len(kinds))
+		for _, k := range kinds {
+			kindSet[k] = struct{}{}
+		}
+	}
 	var out []catalog.ItemSummary
 	for _, libID := range libraryIDs {
 		for _, it := range r.items[libID] {
+			if len(kindSet) > 0 {
+				if _, ok := kindSet[it.Kind]; !ok {
+					continue
+				}
+			}
 			if strings.Contains(strings.ToLower(it.Title), q) {
 				out = append(out, it)
 				if limit > 0 && len(out) >= limit {
