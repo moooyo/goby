@@ -13,3 +13,4 @@ web/admin/test-results-*/
 web/admin/playwright-report/
 .artifacts/
 .DS_Store
+cmd/goby-gpu-helper/target/

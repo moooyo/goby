@@ -15,8 +15,11 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/goby-wo
 FROM debian:trixie-slim AS helper-builder
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      gcc \
-      libc6-dev \
+      ca-certificates \
+      rustc \
+      cargo \
+      bindgen \
+      clang \
       pkg-config \
       libavformat-dev \
       libavcodec-dev \
@@ -24,11 +27,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavutil-dev \
       libswresample-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY cmd/goby-gpu-helper/main.c ./cmd/goby-gpu-helper/main.c
+COPY cmd/goby-gpu-helper ./cmd/goby-gpu-helper
 RUN mkdir -p /out \
-    && gcc -O2 -std=c11 -Wall -Wextra -Werror cmd/goby-gpu-helper/main.c -o /out/goby-gpu-helper \
-         $(pkg-config --cflags --libs libavformat libavcodec libavfilter libavutil libswresample) -lpthread \
-    && strip /out/goby-gpu-helper
+    && cd cmd/goby-gpu-helper \
+    && cargo build --release --locked \
+    && cp target/release/goby-gpu-helper /out/goby-gpu-helper
 
 FROM debian:trixie-slim AS runtime
 ARG ENABLE_INTEL_QSV=0

@@ -1185,13 +1185,13 @@ func TestConfigWarmPoolEnvVars(t *testing.T) {
 	}
 }
 
-// TestRealC11HelperBinaryEndToEnd drives the real compiled C11 goby-gpu-helper
+// TestRealC11HelperBinaryEndToEnd drives the real compiled Rust goby-gpu-helper
 // binary through WarmPoolExecutor against real FFmpeg-synthesized MP4 media when
 // GOBY_TEST_REAL_HELPER_BIN is set (for example inside the hardened worker OCI image).
 func TestRealC11HelperBinaryEndToEnd(t *testing.T) {
 	helperBin := strings.TrimSpace(os.Getenv("GOBY_TEST_REAL_HELPER_BIN"))
 	if helperBin == "" {
-		t.Skip("set GOBY_TEST_REAL_HELPER_BIN to test real compiled C11 goby-gpu-helper binary")
+		t.Skip("set GOBY_TEST_REAL_HELPER_BIN to test real compiled goby-gpu-helper binary")
 	}
 	ffmpegBin, err := exec.LookPath("ffmpeg")
 	if err != nil {
@@ -1242,11 +1242,11 @@ func TestRealC11HelperBinaryEndToEnd(t *testing.T) {
 
 	pids := pool.ActiveHelperPIDs()
 	if len(pids) != 1 || pids[0] <= 0 {
-		t.Fatalf("expected 1 resident C11 helper PID, got %v", pids)
+		t.Fatalf("expected 1 resident helper PID, got %v", pids)
 	}
 	residentPID := pids[0]
 
-	// Job 1: Tier 3 window_cmaf over range_url on the resident C11 helper.
+	// Job 1: Tier 3 window_cmaf over range_url on the resident helper.
 	var j1Init []byte
 	var j1Segs int
 	job1 := workerwire.WindowJobHeader{
@@ -1291,7 +1291,7 @@ func TestRealC11HelperBinaryEndToEnd(t *testing.T) {
 		t.Fatalf("Job 1 ran on PID %d, want resident PID %d", gotPID, residentPID)
 	}
 
-	// Job 2: Tier 2 audio_cmaf over demux_stream reusing the EXACT SAME resident C11 helper PID.
+	// Job 2: Tier 2 audio_cmaf over demux_stream reusing the EXACT SAME resident helper PID.
 	var j2Init []byte
 	var j2Segs int
 	job2 := workerwire.WindowJobHeader{
@@ -1332,9 +1332,9 @@ func TestRealC11HelperBinaryEndToEnd(t *testing.T) {
 
 	st := pool.Stats()
 	if st.JobsServed != 2 || st.FallbackJobs != 0 || st.Respawns != 0 {
-		t.Fatalf("expected 2 resident C11 jobs with 0 fallbacks and 0 respawns, got %+v", st)
+		t.Fatalf("expected 2 resident helper jobs with 0 fallbacks and 0 respawns, got %+v", st)
 	}
-	t.Logf("Real C11 goby-gpu-helper E2E verified on resident PID %d: job1(init=%dB segs=%d) job2(init=%dB segs=%d) stats=%+v",
+	t.Logf("Real Rust goby-gpu-helper E2E verified on resident PID %d: job1(init=%dB segs=%d) job2(init=%dB segs=%d) stats=%+v",
 		residentPID, len(j1Init), j1Segs, len(j2Init), j2Segs, st)
 }
 

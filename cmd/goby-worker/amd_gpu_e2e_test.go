@@ -568,7 +568,7 @@ func TestAMDGPU4KHDRToneMapping(t *testing.T) {
 // TestAMDGPUWarmPoolTTFSBenchmark measures apples-to-apples first-segment TTFS
 // on real AMD Radeon VA-API/Vulkan hardware comparing:
 //   - Cold per-seek CLI FFmpeg (FFmpegStreamExecutor)
-//   - Persistent pre-warmed C11 libav GPU helper pool (WarmPoolExecutor)
+//   - Persistent pre-warmed Rust/libav GPU helper pool (WarmPoolExecutor)
 //   - 4K HDR10 Vulkan libplacebo cold shader cache vs WarmupGPUCaches pre-warmed cache
 //
 // Run with GOBY_AMD_GPU_TEST=1 and GOBY_TEST_REAL_HELPER_BIN=/usr/local/bin/goby-gpu-helper.
@@ -860,8 +860,8 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 	}
 
 	// Workload 3: 4K HDR10 (PQ) Vulkan libplacebo -> 1080p H.264 SDR:
-	// Compare cold empty shader cache CLI vs pre-warmed CLI vs resident C11 GPU Warm Pool
-	// with persistent g_vulkan_ctx + libplacebo (5 consecutive seeks + ffprobe/signalstats check).
+	// Compare cold empty shader cache CLI vs pre-warmed CLI vs resident Rust GPU Warm Pool
+	// with persistent vulkan_ctx + libplacebo (5 consecutive seeks + ffprobe/signalstats check).
 	if len(raw4kHDR) > 0 {
 		coldCacheDir := filepath.Join(tmpDir, "cold-hdr-cache")
 		_, coldEnv, err := PrepareGPUCacheEnv(coldCacheDir)
@@ -939,18 +939,18 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 
 		stAfterHDR := warmPool.Stats()
 		if stAfterHDR.FallbackJobs != 0 || stAfterHDR.Respawns != 0 {
-			t.Fatalf("expected resident C11 Vulkan libplacebo HDR jobs to run with 0 fallbacks and 0 respawns, got %+v", stAfterHDR)
+			t.Fatalf("expected resident Vulkan libplacebo HDR jobs to run with 0 fallbacks and 0 respawns, got %+v", stAfterHDR)
 		}
 		if warmPool.LastHelperPID() != residentPID {
 			t.Fatalf("expected resident PID %d for 4K HDR10 jobs, got %d", residentPID, warmPool.LastHelperPID())
 		}
 
-		// Verify frame integrity of resident C11 Vulkan libplacebo 4K HDR10 -> 1080p SDR output.
+		// Verify frame integrity of resident Vulkan libplacebo 4K HDR10 -> 1080p SDR output.
 		ffprobeBin := strings.TrimSpace(os.Getenv("GOBY_FFPROBE"))
 		if ffprobeBin == "" {
 			ffprobeBin = "ffprobe"
 		}
-		outHDR := filepath.Join(tmpDir, "warm_c11_hdr10_seg0.mp4")
+		outHDR := filepath.Join(tmpDir, "warm_helper_hdr10_seg0.mp4")
 		if err := os.WriteFile(outHDR, append(warmHDRInit, warmHDRSeg0...), 0o644); err != nil {
 			t.Fatalf("write warm HDR output: %v", err)
 		}
@@ -965,11 +965,11 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 		probeStr := strings.TrimSpace(string(probeOut))
 		for _, want := range []string{"codec_name=h264", "width=1920", "height=1080", "pix_fmt=yuv420p", "color_space=bt709", "color_transfer=bt709", "color_primaries=bt709"} {
 			if !strings.Contains(probeStr, want) {
-				t.Fatalf("warm C11 HDR output missing %q:\n%s", want, probeStr)
+				t.Fatalf("warm helper HDR output missing %q:\n%s", want, probeStr)
 			}
 		}
 		if strings.Contains(probeStr, "smpte2084") || strings.Contains(probeStr, "arib-std-b67") {
-			t.Fatalf("HDR transfer leaked into warm C11 SDR output:\n%s", probeStr)
+			t.Fatalf("HDR transfer leaked into warm helper SDR output:\n%s", probeStr)
 		}
 		sigOut, err := exec.CommandContext(ctx, ffprobeBin,
 			"-v", "error", "-f", "lavfi", "-i", "movie="+outHDR+",signalstats",
@@ -981,7 +981,7 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 		}
 		sigStr := strings.TrimSpace(string(sigOut))
 		if strings.Contains(sigStr, "YMAX=16") || strings.Contains(sigStr, "YAVG=16") {
-			t.Fatalf("warm C11 Vulkan libplacebo rendered blank/black frame: %s", sigStr)
+			t.Fatalf("warm helper Vulkan libplacebo rendered blank/black frame: %s", sigStr)
 		}
 
 		cMinH, cMedH, cAvgH := summarize(cliHDR)
@@ -1064,14 +1064,14 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 
 		stAfterHDR2s := warmPool.Stats()
 		if stAfterHDR2s.FallbackJobs != 0 || stAfterHDR2s.Respawns != 0 {
-			t.Fatalf("expected resident C11 2s short-grid HDR jobs to run with 0 fallbacks and 0 respawns, got %+v", stAfterHDR2s)
+			t.Fatalf("expected resident 2s short-grid HDR jobs to run with 0 fallbacks and 0 respawns, got %+v", stAfterHDR2s)
 		}
 		if warmPool.LastHelperPID() != residentPID {
 			t.Fatalf("expected resident PID %d for 2s short-grid 4K HDR10 jobs, got %d", residentPID, warmPool.LastHelperPID())
 		}
 
 		// Verify frame integrity of 2.0s short-grid 4K HDR10 -> 1080p SDR output.
-		outHDR2s := filepath.Join(tmpDir, "warm_c11_hdr10_2s_seg0.mp4")
+		outHDR2s := filepath.Join(tmpDir, "warm_helper_hdr10_2s_seg0.mp4")
 		if err := os.WriteFile(outHDR2s, append(warmHDR2sInit, warmHDR2sSeg0...), 0o644); err != nil {
 			t.Fatalf("write warm 2s HDR output: %v", err)
 		}
@@ -1086,11 +1086,11 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 		probe2sStr := strings.TrimSpace(string(probe2sOut))
 		for _, want := range []string{"codec_name=h264", "width=1920", "height=1080", "pix_fmt=yuv420p", "color_space=bt709", "color_transfer=bt709", "color_primaries=bt709"} {
 			if !strings.Contains(probe2sStr, want) {
-				t.Fatalf("warm C11 2s HDR output missing %q:\n%s", want, probe2sStr)
+				t.Fatalf("warm helper 2s HDR output missing %q:\n%s", want, probe2sStr)
 			}
 		}
 		if strings.Contains(probe2sStr, "smpte2084") || strings.Contains(probe2sStr, "arib-std-b67") {
-			t.Fatalf("HDR transfer leaked into warm C11 2s SDR output:\n%s", probe2sStr)
+			t.Fatalf("HDR transfer leaked into warm helper 2s SDR output:\n%s", probe2sStr)
 		}
 		sig2sOut, err := exec.CommandContext(ctx, ffprobeBin,
 			"-v", "error", "-f", "lavfi", "-i", "movie="+outHDR2s+",signalstats",
@@ -1102,7 +1102,7 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 		}
 		sig2sStr := strings.TrimSpace(string(sig2sOut))
 		if strings.Contains(sig2sStr, "YMAX=16") || strings.Contains(sig2sStr, "YAVG=16") {
-			t.Fatalf("warm C11 2s Vulkan libplacebo rendered blank/black frame: %s", sig2sStr)
+			t.Fatalf("warm helper 2s Vulkan libplacebo rendered blank/black frame: %s", sig2sStr)
 		}
 
 		w2MinH, w2MedH, w2AvgH := summarize(warmHDR2s)

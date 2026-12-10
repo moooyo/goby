@@ -1,0 +1,804 @@
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::queue::{CancelState, InputQueue, ReadOutcome};
+use crate::wire::{FrameWriter, JobResult, JobStartPayload, MSG_OUTPUT_CHUNK};
+
+#[allow(
+    non_upper_case_globals,
+    non_camel_case_types,
+    non_snake_case,
+    dead_code,
+    clippy::all
+)]
+pub mod ffi {
+    include!(concat!(env!("OUT_DIR"), "/libav_bindings.rs"));
+}
+
+pub const AVIO_BUF_SIZE: usize = 65536;
+
+pub fn ignore_sigpipe() {
+    unsafe { ffi::goby_ignore_sigpipe() };
+}
+
+pub fn poll_stdin(want_in: bool) -> i32 {
+    unsafe { ffi::goby_poll_stdin(if want_in { 1 } else { 0 }) }
+}
+
+pub fn av_err_eagain() -> c_int {
+    unsafe { ffi::goby_averror_eagain() }
+}
+
+pub fn av_err_enomem() -> c_int {
+    unsafe { ffi::goby_averror_enomem() }
+}
+
+pub fn av_err_epipe() -> c_int {
+    unsafe { ffi::goby_averror_epipe() }
+}
+
+pub fn av_err_eof() -> c_int {
+    unsafe { ffi::goby_averror_eof() }
+}
+
+pub fn av_err_exit() -> c_int {
+    unsafe { ffi::goby_averror_exit() }
+}
+
+pub fn av_err_unknown() -> c_int {
+    unsafe { ffi::goby_averror_unknown() }
+}
+
+pub fn av_nopts() -> i64 {
+    unsafe { ffi::goby_av_nopts_value() }
+}
+
+pub fn mktag_hvc1() -> u32 {
+    unsafe { ffi::goby_mktag_hvc1() }
+}
+
+pub fn rational(num: i32, den: i32) -> ffi::AVRational {
+    ffi::AVRational { num, den }
+}
+
+pub fn av_inv_q(q: ffi::AVRational) -> ffi::AVRational {
+    ffi::AVRational {
+        num: q.den,
+        den: q.num,
+    }
+}
+
+pub fn av_err_string(errnum: c_int) -> String {
+    let mut buf = [0u8; 128];
+    let rc = unsafe {
+        ffi::av_strerror(errnum, buf.as_mut_ptr() as *mut c_char, buf.len())
+    };
+    if rc < 0 {
+        return format!("libav error {}", errnum);
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..nul]).into_owned()
+}
+
+pub fn libav_version_string() -> String {
+    let mut buf = [0u8; 128];
+    unsafe {
+        ffi::goby_libav_version_string(buf.as_mut_ptr() as *mut c_char, buf.len());
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..nul]).into_owned()
+}
+
+pub fn to_cstring(s: &str) -> Option<CString> {
+    CString::new(s).ok()
+}
+
+pub fn pix_fmt_name(fmt: ffi::AVPixelFormat) -> Option<String> {
+    let ptr = unsafe { ffi::av_get_pix_fmt_name(fmt) };
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// RAII wrappers around libav* heap allocations
+// ---------------------------------------------------------------------------
+
+pub struct AvBufferRef {
+    ptr: *mut ffi::AVBufferRef,
+}
+
+impl AvBufferRef {
+    pub fn from_raw(ptr: *mut ffi::AVBufferRef) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn try_clone(&self) -> Option<Self> {
+        Self::from_raw(unsafe { ffi::av_buffer_ref(self.ptr) })
+    }
+
+    pub fn as_ptr(&self) -> *mut ffi::AVBufferRef {
+        self.ptr
+    }
+
+    pub fn data_addr(&self) -> usize {
+        unsafe { (*self.ptr).data as usize }
+    }
+}
+
+impl Drop for AvBufferRef {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::av_buffer_unref(&mut self.ptr) };
+        }
+    }
+}
+
+pub struct AvPacket {
+    ptr: *mut ffi::AVPacket,
+}
+
+impl AvPacket {
+    pub fn alloc() -> Option<Self> {
+        let ptr = unsafe { ffi::av_packet_alloc() };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn as_ptr(&self) -> *const ffi::AVPacket {
+        self.ptr
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut ffi::AVPacket {
+        self.ptr
+    }
+
+    pub fn unref(&mut self) {
+        unsafe { ffi::av_packet_unref(self.ptr) };
+    }
+}
+
+impl Drop for AvPacket {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::av_packet_free(&mut self.ptr) };
+        }
+    }
+}
+
+pub struct AvFrame {
+    ptr: *mut ffi::AVFrame,
+}
+
+impl AvFrame {
+    pub fn alloc() -> Option<Self> {
+        let ptr = unsafe { ffi::av_frame_alloc() };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn as_ptr(&self) -> *const ffi::AVFrame {
+        self.ptr
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut ffi::AVFrame {
+        self.ptr
+    }
+
+    pub fn unref(&mut self) {
+        unsafe { ffi::av_frame_unref(self.ptr) };
+    }
+}
+
+impl Drop for AvFrame {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::av_frame_free(&mut self.ptr) };
+        }
+    }
+}
+
+pub struct AvCodecCtx {
+    ptr: *mut ffi::AVCodecContext,
+}
+
+impl AvCodecCtx {
+    pub fn alloc(codec: *const ffi::AVCodec) -> Option<Self> {
+        let ptr = unsafe { ffi::avcodec_alloc_context3(codec) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn as_ptr(&self) -> *const ffi::AVCodecContext {
+        self.ptr
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut ffi::AVCodecContext {
+        self.ptr
+    }
+}
+
+impl Drop for AvCodecCtx {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::avcodec_free_context(&mut self.ptr) };
+        }
+    }
+}
+
+pub struct AvFilterGraph {
+    ptr: *mut ffi::AVFilterGraph,
+}
+
+impl AvFilterGraph {
+    pub fn alloc() -> Option<Self> {
+        let ptr = unsafe { ffi::avfilter_graph_alloc() };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut ffi::AVFilterGraph {
+        self.ptr
+    }
+}
+
+impl Drop for AvFilterGraph {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::avfilter_graph_free(&mut self.ptr) };
+        }
+    }
+}
+
+pub struct AvDict {
+    ptr: *mut ffi::AVDictionary,
+}
+
+impl AvDict {
+    pub fn new() -> Self {
+        Self {
+            ptr: ptr::null_mut(),
+        }
+    }
+
+    pub fn set(&mut self, key: &str, val: &str) {
+        if let (Some(k), Some(v)) = (to_cstring(key), to_cstring(val)) {
+            unsafe {
+                ffi::av_dict_set(&mut self.ptr, k.as_ptr(), v.as_ptr(), 0);
+            }
+        }
+    }
+
+    pub fn as_mut_ptr_ptr(&mut self) -> *mut *mut ffi::AVDictionary {
+        &mut self.ptr
+    }
+}
+
+impl Drop for AvDict {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::av_dict_free(&mut self.ptr) };
+        }
+    }
+}
+
+pub struct SwrCtx {
+    ptr: *mut ffi::SwrContext,
+}
+
+impl SwrCtx {
+    pub fn from_raw(ptr: *mut ffi::SwrContext) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut ffi::SwrContext {
+        self.ptr
+    }
+}
+
+impl Drop for SwrCtx {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::swr_free(&mut self.ptr) };
+        }
+    }
+}
+
+pub struct AvAudioFifo {
+    ptr: *mut ffi::AVAudioFifo,
+}
+
+impl AvAudioFifo {
+    pub fn alloc(sample_fmt: ffi::AVSampleFormat, channels: c_int, nb_samples: c_int) -> Option<Self> {
+        let ptr = unsafe { ffi::av_audio_fifo_alloc(sample_fmt, channels, nb_samples) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut ffi::AVAudioFifo {
+        self.ptr
+    }
+
+    pub fn size(&self) -> c_int {
+        unsafe { ffi::av_audio_fifo_size(self.ptr) }
+    }
+}
+
+impl Drop for AvAudioFifo {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::av_audio_fifo_free(self.ptr) };
+        }
+    }
+}
+
+pub struct AvChannelLayout {
+    pub inner: ffi::AVChannelLayout,
+}
+
+impl AvChannelLayout {
+    pub fn zeroed() -> Self {
+        Self {
+            inner: unsafe { std::mem::zeroed() },
+        }
+    }
+}
+
+impl Drop for AvChannelLayout {
+    fn drop(&mut self) {
+        unsafe { ffi::av_channel_layout_uninit(&mut self.inner) };
+    }
+}
+
+pub struct AvSamplesBuf {
+    pub data: *mut *mut u8,
+}
+
+impl AvSamplesBuf {
+    pub fn alloc(
+        nb_channels: c_int,
+        nb_samples: c_int,
+        sample_fmt: ffi::AVSampleFormat,
+    ) -> Result<Self, c_int> {
+        let mut data: *mut *mut u8 = ptr::null_mut();
+        let mut linesize: c_int = 0;
+        let err = unsafe {
+            ffi::av_samples_alloc_array_and_samples(
+                &mut data,
+                &mut linesize,
+                nb_channels,
+                nb_samples,
+                sample_fmt,
+                0,
+            )
+        };
+        if err < 0 {
+            Err(err)
+        } else {
+            Ok(Self { data })
+        }
+    }
+}
+
+impl Drop for AvSamplesBuf {
+    fn drop(&mut self) {
+        if !self.data.is_null() {
+            unsafe {
+                ffi::av_freep(self.data as *mut c_void);
+                ffi::av_freep((&mut self.data) as *mut *mut *mut u8 as *mut c_void);
+            }
+        }
+    }
+}
+
+pub struct AvIoCtx {
+    ptr: *mut ffi::AVIOContext,
+}
+
+impl AvIoCtx {
+    pub fn from_raw(ptr: *mut ffi::AVIOContext) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+}
+
+impl Drop for AvIoCtx {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                ffi::av_freep(&mut (*self.ptr).buffer as *mut *mut u8 as *mut c_void);
+                ffi::avio_context_free(&mut self.ptr);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom AVIO callbacks and RAII input/output format contexts
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn avio_interrupt_cb(opaque: *mut c_void) -> c_int {
+    if opaque.is_null() {
+        return 0;
+    }
+    let cancel = &*(opaque as *const CancelState);
+    if cancel.is_canceled_or_shutdown() {
+        1
+    } else {
+        0
+    }
+}
+
+struct StdinAvioOpaque {
+    queue: Arc<InputQueue>,
+}
+
+unsafe extern "C" fn stdin_avio_read(opaque: *mut c_void, dst: *mut u8, buf_size: c_int) -> c_int {
+    if buf_size <= 0 || opaque.is_null() || dst.is_null() {
+        return 0;
+    }
+    let st = &*(opaque as *const StdinAvioOpaque);
+    let slice = std::slice::from_raw_parts_mut(dst, buf_size as usize);
+    match st.queue.read_into(slice) {
+        ReadOutcome::Data(n) => n as c_int,
+        ReadOutcome::Eof => av_err_eof(),
+        ReadOutcome::Canceled => av_err_exit(),
+    }
+}
+
+pub struct OutputAvioState {
+    writer: Arc<FrameWriter>,
+    cancel: Arc<CancelState>,
+    write_failed: AtomicBool,
+}
+
+unsafe extern "C" fn stdout_avio_write(
+    opaque: *mut c_void,
+    buf: *const u8,
+    buf_size: c_int,
+) -> c_int {
+    if opaque.is_null() {
+        return av_err_epipe();
+    }
+    let st = &*(opaque as *const OutputAvioState);
+    if st.cancel.is_canceled_or_shutdown() {
+        return av_err_exit();
+    }
+    if buf_size <= 0 {
+        return 0;
+    }
+    let slice = std::slice::from_raw_parts(buf, buf_size as usize);
+    if st.writer.write_frame(MSG_OUTPUT_CHUNK, slice).is_err() {
+        st.write_failed.store(true, Ordering::SeqCst);
+        return av_err_epipe();
+    }
+    buf_size
+}
+
+/// RAII wrapper around an opened input `AVFormatContext` and optional custom `AVIOContext`.
+/// Guarantees `avformat_close_input` runs BEFORE freeing custom `AVIOContext` and opaques.
+pub struct AvFormatInput {
+    fmt: *mut ffi::AVFormatContext,
+    pb: Option<AvIoCtx>,
+    _read_opaque: Option<Box<StdinAvioOpaque>>,
+    _cancel: Arc<CancelState>,
+}
+
+impl AvFormatInput {
+    pub fn open(
+        job: &JobStartPayload,
+        queue: &Arc<InputQueue>,
+        cancel: &Arc<CancelState>,
+    ) -> Result<Self, JobResult> {
+        let mut fmt = unsafe { ffi::avformat_alloc_context() };
+        if fmt.is_null() {
+            return Err(JobResult::error(
+                "oom",
+                false,
+                "failed to allocate input format context",
+            ));
+        }
+
+        unsafe {
+            (*fmt).interrupt_callback.callback = Some(avio_interrupt_cb);
+            (*fmt).interrupt_callback.opaque = Arc::as_ptr(cancel) as *mut c_void;
+        }
+
+        let ifmt = if !job.input_format.is_empty() {
+            to_cstring(&job.input_format)
+                .map(|cs| unsafe { ffi::av_find_input_format(cs.as_ptr()) })
+                .unwrap_or(ptr::null())
+        } else {
+            ptr::null()
+        };
+
+        let mut pb_guard: Option<AvIoCtx> = None;
+        let mut read_opaque: Option<Box<StdinAvioOpaque>> = None;
+
+        let err = if job.input_mode == "demux_stream" {
+            let io_buf = unsafe { ffi::av_malloc(AVIO_BUF_SIZE) as *mut u8 };
+            if io_buf.is_null() {
+                unsafe { ffi::avformat_free_context(fmt) };
+                return Err(JobResult::error(
+                    "oom",
+                    false,
+                    "failed to allocate input AVIO buffer",
+                ));
+            }
+            let opaque = Box::new(StdinAvioOpaque {
+                queue: Arc::clone(queue),
+            });
+            let opaque_ptr = (&*opaque as *const StdinAvioOpaque) as *mut c_void;
+            let pb = unsafe {
+                ffi::avio_alloc_context(
+                    io_buf,
+                    AVIO_BUF_SIZE as c_int,
+                    0,
+                    opaque_ptr,
+                    Some(stdin_avio_read),
+                    None,
+                    None,
+                )
+            };
+            if pb.is_null() {
+                unsafe {
+                    ffi::av_free(io_buf as *mut c_void);
+                    ffi::avformat_free_context(fmt);
+                }
+                return Err(JobResult::error(
+                    "oom",
+                    false,
+                    "failed to allocate input AVIOContext",
+                ));
+            }
+            unsafe {
+                (*fmt).pb = pb;
+                (*fmt).flags |= ffi::AVFMT_FLAG_CUSTOM_IO as c_int;
+            }
+            pb_guard = AvIoCtx::from_raw(pb);
+            read_opaque = Some(opaque);
+
+            unsafe { ffi::avformat_open_input(&mut fmt, ptr::null(), ifmt, ptr::null_mut()) }
+        } else if job.input_mode == "range_url" {
+            if job.input_url.is_empty() {
+                unsafe { ffi::avformat_free_context(fmt) };
+                return Err(JobResult::error(
+                    "invalid_request",
+                    false,
+                    "range_url requires non-empty input_url",
+                ));
+            }
+            let url = match to_cstring(&job.input_url) {
+                Some(u) => u,
+                None => {
+                    unsafe { ffi::avformat_free_context(fmt) };
+                    return Err(JobResult::error(
+                        "invalid_request",
+                        false,
+                        "range_url contains embedded NUL byte",
+                    ));
+                }
+            };
+            unsafe { ffi::avformat_open_input(&mut fmt, url.as_ptr(), ifmt, ptr::null_mut()) }
+        } else {
+            unsafe { ffi::avformat_free_context(fmt) };
+            return Err(JobResult::error(
+                "unsupported",
+                true,
+                format!("unsupported input_mode '{}'", job.input_mode),
+            ));
+        };
+
+        if err < 0 {
+            // avformat_open_input already freed `fmt` on error; pb_guard drops automatically.
+            drop(pb_guard);
+            drop(read_opaque);
+            if cancel.is_canceled_or_shutdown() {
+                return Err(JobResult::canceled(0));
+            }
+            return Err(JobResult::error(
+                "input_open_failed",
+                true,
+                format!("avformat_open_input failed: {}", av_err_string(err)),
+            ));
+        }
+
+        let input = Self {
+            fmt,
+            pb: pb_guard,
+            _read_opaque: read_opaque,
+            _cancel: Arc::clone(cancel),
+        };
+
+        let probe_err = unsafe { ffi::avformat_find_stream_info(input.fmt, ptr::null_mut()) };
+        if probe_err < 0 {
+            if cancel.is_canceled_or_shutdown() {
+                return Err(JobResult::canceled(0));
+            }
+            return Err(JobResult::error(
+                "probe_failed",
+                true,
+                format!(
+                    "avformat_find_stream_info failed: {}",
+                    av_err_string(probe_err)
+                ),
+            ));
+        }
+
+        Ok(input)
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut ffi::AVFormatContext {
+        self.fmt
+    }
+}
+
+impl Drop for AvFormatInput {
+    fn drop(&mut self) {
+        if !self.fmt.is_null() {
+            unsafe { ffi::avformat_close_input(&mut self.fmt) };
+        }
+        // Drop custom AVIOContext AFTER avformat_close_input.
+        let _ = self.pb.take();
+    }
+}
+
+/// RAII wrapper around an output CMAF MP4 `AVFormatContext` and custom stdout `AVIOContext`.
+/// Guarantees `avformat_free_context` runs BEFORE freeing `AVIOContext` and `OutputAvioState`.
+pub struct AvFormatOutput {
+    fmt: *mut ffi::AVFormatContext,
+    pb: Option<AvIoCtx>,
+    io_state: Box<OutputAvioState>,
+}
+
+impl AvFormatOutput {
+    pub fn open_cmaf(
+        writer: &Arc<FrameWriter>,
+        cancel: &Arc<CancelState>,
+    ) -> Result<Self, JobResult> {
+        let mut ofmt: *mut ffi::AVFormatContext = ptr::null_mut();
+        let mp4 = CString::new("mp4").unwrap();
+        let err = unsafe {
+            ffi::avformat_alloc_output_context2(&mut ofmt, ptr::null(), mp4.as_ptr(), ptr::null())
+        };
+        if err < 0 || ofmt.is_null() {
+            return Err(JobResult::error(
+                "mux_init_failed",
+                true,
+                format!("alloc mp4 output failed: {}", av_err_string(err)),
+            ));
+        }
+
+        let out_buf = unsafe { ffi::av_malloc(AVIO_BUF_SIZE) as *mut u8 };
+        if out_buf.is_null() {
+            unsafe { ffi::avformat_free_context(ofmt) };
+            return Err(JobResult::error(
+                "oom",
+                false,
+                "failed to allocate output AVIO buffer",
+            ));
+        }
+
+        let io_state = Box::new(OutputAvioState {
+            writer: Arc::clone(writer),
+            cancel: Arc::clone(cancel),
+            write_failed: AtomicBool::new(false),
+        });
+        let opaque_ptr = (&*io_state as *const OutputAvioState) as *mut c_void;
+
+        let pb = unsafe {
+            ffi::goby_avio_alloc_write_ctx(
+                out_buf,
+                AVIO_BUF_SIZE as c_int,
+                opaque_ptr,
+                Some(stdout_avio_write),
+            )
+        };
+        if pb.is_null() {
+            unsafe {
+                ffi::av_free(out_buf as *mut c_void);
+                ffi::avformat_free_context(ofmt);
+            }
+            return Err(JobResult::error(
+                "oom",
+                false,
+                "failed to allocate output AVIOContext",
+            ));
+        }
+
+        unsafe {
+            (*ofmt).pb = pb;
+            (*ofmt).flags |= ffi::AVFMT_FLAG_CUSTOM_IO as c_int;
+        }
+
+        Ok(Self {
+            fmt: ofmt,
+            pb: AvIoCtx::from_raw(pb),
+            io_state,
+        })
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut ffi::AVFormatContext {
+        self.fmt
+    }
+
+    pub fn flush_pb(&mut self) {
+        unsafe {
+            if !self.fmt.is_null() && !(*self.fmt).pb.is_null() {
+                ffi::avio_flush((*self.fmt).pb);
+            }
+        }
+    }
+
+    pub fn write_failed(&self) -> bool {
+        self.io_state.write_failed.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for AvFormatOutput {
+    fn drop(&mut self) {
+        if !self.fmt.is_null() {
+            unsafe { ffi::avformat_free_context(self.fmt) };
+            self.fmt = ptr::null_mut();
+        }
+        // Drop custom AVIOContext AFTER avformat_free_context, BEFORE io_state.
+        let _ = self.pb.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libav_version_and_constants_work() {
+        let ver = libav_version_string();
+        assert!(ver.starts_with("ffmpeg-"), "unexpected version: {}", ver);
+        assert!(av_err_eof() < 0);
+        assert!(av_err_eagain() < 0);
+        assert!(av_err_exit() < 0);
+        assert_eq!(mktag_hvc1(), u32::from_le_bytes(*b"hvc1"));
+        assert!(!av_err_string(av_err_eof()).is_empty());
+    }
+
+    #[test]
+    fn raii_packet_frame_dict_lifecycle() {
+        let mut pkt = AvPacket::alloc().expect("packet alloc");
+        pkt.unref();
+        let mut frame = AvFrame::alloc().expect("frame alloc");
+        frame.unref();
+        let mut dict = AvDict::new();
+        dict.set("preset", "veryfast");
+        let q = av_inv_q(rational(24, 1));
+        assert_eq!((q.num, q.den), (1, 24));
+    }
+}

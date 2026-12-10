@@ -10,7 +10,7 @@ import (
 )
 
 // Binary frame wire format shared between goby-worker (Go) and resident
-// goby-gpu-helper subprocesses (C11/libav):
+// goby-gpu-helper subprocesses (Rust/libav):
 //
 //	[1 byte: MsgType][4 bytes: big-endian uint32 PayloadLen][PayloadLen bytes]
 //
