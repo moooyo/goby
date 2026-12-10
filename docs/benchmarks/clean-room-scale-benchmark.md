@@ -186,4 +186,44 @@ Re-verified after completing the full P0–P4 architectural refactoring on `home
 | **4K HDR10 (PQ) → 1080p HEVC 10-bit SDR (`hvc1` VA-API)** | TTFS `1,010 ms` / wall `1,328 ms` | TTFS **`910 ms`** / wall **`1,207 ms`** | **`-100 ms` TTFS**, `yuv420p10le`, `bt709` |
 | **4-Concurrency Remote `goby-worker` + `segcache` Reuse** | wall `461 ms` (`0` err) | wall **`614 ms`** (`0` err, `8` hits / `3` entries) | Zero leaked FFmpeg processes, zero `429` |
 
+---
+
+## 8. Post-P0 & P1 Architectural Upgrade Benchmarks (`test-env`)
+
+Measured on `test-env` (`12` x86_64 cores, Linux `6.12`, Go `1.27.4`, real `postgres:17-bookworm`, real `ffmpeg 7.1.5`, local `ext4` synthetic fixtures only, **zero NAS access**) after landing:
+- **P0-1 (`c6d77faa`)**: Persistent precomputed binary container index (`goby.idx.v1`) with prebuilt `init.mp4` segments, `media_assets.index_blob_key` migration (`0003`), async `build_media_index` jobs, Blob GC protection, and zero-storage-read L2 cold index loading.
+- **P0-2 (`034534f8`)**: Object-scoped `b1.` HMAC blob tickets (strict `403` on cross-object replay, `401` on revocation) and unified `mediaplane/imaging` quantized L1/L2 + singleflight service (eliminating duplicate Emby/Plex image resizers).
+- **P1-1 (`828757e0`)**: Shared `platform/cluster` consistent-hash ring + circuit breaker, stream-keyed Compute Owner routing (`POST /internal/v1/compute/segment`), and Worker-owned slot admission (zero PostgreSQL `free_slots` write contention).
+- **P1-2 (`3da1034f`, `5d3a7717`)**: Pointer-free flat catalog index (`int64Int32Map`, CSR adjacency, `stringArena`, `ngramCSR` + CoW overlay), two-tier progressive memory shedding (Search Tier before Core Tier), 16-shard `userStateCache`, Chunked Bitset `bits.OnesCount64` Euler counting, cached `NextUp` watched series, and bounded top-K zero-alloc search ranking.
+
+### 8A. Four Core Scale Benchmarks (`TestPG17ScaleBenchmarks`, Real 8s AV1+AAC MP4s)
+
+| Workload (`test-env`, real PG17, `0` errors, per-request JSON access logs enabled) | Prior Baseline (Section 6A) | Post-P0 & P1 Measured | Delta / Notes |
+| --- | ---: | ---: | --- |
+| **1A. 10,000-Item Mixed Cold Scan** (`2.5k` Movies + `7.5k` TV Episodes, real 8s MP4 + `pf1:`) | `2.462 s` (`4,062.4 files/s`) | **`2.131 s`** (**`4,692.6 files/s`**, `native=10,000`) | **`-13.4%` wall time** (includes `build_media_index` job enqueue) |
+| **1B. 10,000-Item Warm No-Change Rescan** (`0` changes, `0` probes) | `0.046 – 0.050 s` | **`0.091 s`** (`109,348 files/s`, `0` probes) | Single-pass `os.Root` streaming walk |
+| **2A. 50k-Item × 5,000-User Emby Home + Grid Mix** (`100` workers) | `38,690.8 – 76,750.6 rps` | **`49,457.4 rps`** (`p50 1.39 ms`, `p99 8.65 ms`) | Pointer-free compact shard + 16-shard bitset user cache |
+| **2B. 50k-Item × 5,000-User Native `/api/v1/home` + CJK Search** (`100` workers) | `13,404.2 – 13,819.9 rps` (`p50 4.73 ms`) | **`23,097.3 rps`** (`p50 3.28 ms`, `p99 18.01 ms`) | **`+67.1%` RPS**, **`-30.7%` p50** (bounded top-K zero-alloc search + `ngramCSR`) |
+| **3. 100-Concurrency Pure-Go CMAF Remux Delivery** (`?ticket=`, zero DB RTT) | `42,544.0 – 43,463.8 rps` (`p50 2.29 ms`) | **`49,272.7 rps`** (`p50 1.08 ms`, `p99 7.77 ms`) | **`+13.4%` RPS**, **`2.1×` lower p50** |
+| **4. 100-Concurrency Continuous Seek + Go Heap** (`Progress` + CMAF jump) | `65,311.8 – 75,871.2 rps`, **`99.6 MiB` heap** | **`72,900.3 rps`** (`p50 0.89 ms`, `0` err), **`54.7 MiB` heap** | **`-45.1%` `HeapAlloc`** across 50k items + 5k users + 200k playstate rows |
+
+### 8B. 100,000-Item Single-Library Memory Footprint & Microbenchmarks (`test-env` x86_64)
+
+Executed via `TestCatalog100kMemoryFootprint` and `BenchmarkCatalog100kItems10kUsers` on `internal/core/catalog`:
+
+| Metric (`100,000` items in a single library, default `256 MiB` CQRS budget) | Measured Result | Notes |
+| --- | ---: | --- |
+| **Total Shard Memory Footprint** | **`37.63 MiB`** (`Core = 23.77 MiB`, `Search = 13.86 MiB`) | `Loaded=1, CoreOnly=0, Degraded=0` (default `256 MiB` budget fits `>600k` full items) |
+| **`EulerSeriesSummary`** (Chunked Bitset `bits.OnesCount64` range popcount) | **`196.1 ns/op`** (`64 B/op`, `3 allocs/op`) | Replaces sorted `[]int32` binary search & per-shard `eulerCache` |
+| **`HomeWarmSeriesCache`** (cached watched series tips on 100k catalog) | **`2,904 ns/op`** (`7,648 B/op`, `15 allocs/op`) | Avoids O(N) full `watchedIDs` scan on `NextUp` |
+| **`BrowseLibrary`** (`50`-item page on 100k catalog) | **`5,513 ns/op`** (`15,616 B/op`, `51 allocs/op`) | On-demand `compactItem` materialization |
+| **`SearchEN`** (CSR `ngramCSR` + bounded top-K on 100k catalog) | **`40.8 µs/op`** (`3,752 B/op`, `27 allocs/op`) | Zero-pointer CSR inverted index |
+
+### 8C. Regression Gates Re-Verified Post-P0 & P1
+
+- **`./scripts/verify-arch.sh` & `go test -race ./...`**: All 14 `archlint` suites (including `TestOpenAPIRouteCoverage`) and all 31 Go packages pass on both macOS and Linux `test-env`.
+- **`TestPG17TwoNodeE2EAndRealFFmpeg`**: PASS (`1.25 s`) on real PostgreSQL 17 (`0003` migration + `build_media_index` enqueue + Tier 2/3 real FFmpeg).
+- **`./scripts/run-browser-playback-e2e.sh`**: **4/4** real headless Chromium Playwright E2E specs PASS (`18.8 s`) with per-object signed artwork/subtitle URLs and zero `/emby/` or `/admin/v1/` leakage.
+
+
 
