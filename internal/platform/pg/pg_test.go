@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 9 {
-		t.Fatalf("expected 9 migrations (v1..v9), got %d", len(migrations))
+	if len(migrations) != 10 {
+		t.Fatalf("expected 10 migrations (v1..v10), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -51,6 +51,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[9].Name != "0009_wave3_cluster_leases.sql" {
 		t.Fatalf("unexpected v9 migration name %q", byVersion[9].Name)
 	}
+	if byVersion[10].Name != "0010_wave3_catalog_sql_parity.sql" {
+		t.Fatalf("unexpected v10 migration name %q", byVersion[10].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -61,6 +64,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV7 := byVersion[7].SQL
 	sqlV8 := byVersion[8].SQL
 	sqlV9 := byVersion[9].SQL
+	sqlV10 := byVersion[10].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -210,6 +214,20 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	}
 	if nonIdempotentIdx.MatchString(sqlV9) {
 		t.Errorf("migration v9 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+
+	// Verify Wave 3 PR-C3 catalog SQL parity view, tag normalization, and pg_trgm guard in v10.
+	for _, mustContain := range []string{
+		"v_version_playable_summary",
+		"playable_segments_version_part_idx",
+		"pg_trgm",
+	} {
+		if !strings.Contains(sqlV10, mustContain) {
+			t.Errorf("migration v10 missing required clause %q", mustContain)
+		}
+	}
+	if nonIdempotentIdx.MatchString(sqlV10) {
+		t.Errorf("migration v10 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 
