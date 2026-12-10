@@ -2300,18 +2300,196 @@ type searchCandidate struct {
 	score int
 }
 
-func (sh *libraryShard) search(qNorm string, qTokens []string, qGrams []string, access UserAccess, kindSet map[ItemKind]struct{}) []searchCandidate {
+func parseQueryYear(qNorm string) int16 {
+	if len(qNorm) != 4 {
+		return 0
+	}
+	var y int
+	for i := 0; i < 4; i++ {
+		c := qNorm[i]
+		if c < '0' || c > '9' {
+			return 0
+		}
+		y = y*10 + int(c-'0')
+	}
+	if y <= 0 || y > math.MaxInt16 {
+		return 0
+	}
+	return int16(y)
+}
+
+// compareLowerASCII compares strings a and b in lowercase order (matching
+// strings.ToLower(a) < strings.ToLower(b)) with zero allocations when both
+// strings are ASCII, falling back to strings.ToLower on non-ASCII bytes.
+func compareLowerASCII(a, b string) int {
+	n := min(len(a), len(b))
+	for i := 0; i < n; i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 0x80 || cb >= 0x80 {
+			la, lb := strings.ToLower(a), strings.ToLower(b)
+			if la < lb {
+				return -1
+			}
+			if la > lb {
+				return 1
+			}
+			return 0
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			if ca < cb {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
+}
+
+type searchTopHit struct {
+	shard     *libraryShard
+	idx       int32
+	score     int
+	sortTitle string
+	id        int64
+}
+
+// searchTopK maintains the best `limit` search hits in a min-heap ordered so
+// index 0 is the worst retained hit (lowest score, or highest sortTitle/id on tie).
+type searchTopK struct {
+	limit int
+	hits  []searchTopHit
+}
+
+func newSearchTopK(limit int) searchTopK {
+	if limit <= 0 {
+		limit = 25
+	}
+	return searchTopK{
+		limit: limit,
+		hits:  make([]searchTopHit, 0, min(limit, 64)),
+	}
+}
+
+// hitBetter reports whether a ranks strictly ahead of b in final search order.
+func hitBetter(a, b searchTopHit) bool {
+	if a.score != b.score {
+		return a.score > b.score
+	}
+	if cmp := compareLowerASCII(a.sortTitle, b.sortTitle); cmp != 0 {
+		return cmp < 0
+	}
+	return a.id < b.id
+}
+
+func (k *searchTopK) push(sh *libraryShard, pos int32, score int) {
+	if len(k.hits) >= k.limit && score < k.hits[0].score {
+		return
+	}
+	cand := searchTopHit{
+		shard:     sh,
+		idx:       pos,
+		score:     score,
+		sortTitle: sh.itemSortTitle(pos),
+		id:        sh.items[pos].id,
+	}
+	if len(k.hits) < k.limit {
+		k.hits = append(k.hits, cand)
+		k.siftUp(len(k.hits) - 1)
+		return
+	}
+	if hitBetter(cand, k.hits[0]) {
+		k.hits[0] = cand
+		k.siftDown(0)
+	}
+}
+
+func (k *searchTopK) siftUp(i int) {
+	for i > 0 {
+		p := (i - 1) / 2
+		// Min-heap of quality: parent must be worse than (or equal to) child.
+		if hitBetter(k.hits[p], k.hits[i]) {
+			k.hits[p], k.hits[i] = k.hits[i], k.hits[p]
+			i = p
+		} else {
+			break
+		}
+	}
+}
+
+func (k *searchTopK) siftDown(i int) {
+	n := len(k.hits)
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		worst := l
+		if r := l + 1; r < n && hitBetter(k.hits[l], k.hits[r]) {
+			worst = r
+		}
+		if hitBetter(k.hits[i], k.hits[worst]) {
+			k.hits[i], k.hits[worst] = k.hits[worst], k.hits[i]
+			i = worst
+		} else {
+			break
+		}
+	}
+}
+
+func (k *searchTopK) sortedHits() []searchTopHit {
+	sort.Slice(k.hits, func(i, j int) bool {
+		return hitBetter(k.hits[i], k.hits[j])
+	})
+	return k.hits
+}
+
+func (sh *libraryShard) searchInto(qNorm string, qTokens []string, qGrams []string, qYear int16, access UserAccess, kindSet map[ItemKind]struct{}, top *searchTopK) {
 	if sh.degraded || sh.searchDegraded || len(sh.items) == 0 || !access.AllowsLibrary(sh.library.ID) {
-		return nil
+		return
 	}
 
 	var candidates []int32
-	if len(qGrams) > 0 {
+	switch len(qGrams) {
+	case 0:
+		for i := range sh.items {
+			pos := int32(i)
+			if len(kindSet) > 0 {
+				if _, ok := kindSet[sh.itemKind(pos)]; !ok {
+					continue
+				}
+			}
+			if !allowsCompactItem(access, sh, pos) {
+				continue
+			}
+			score := scoreCompactSearchMatch(sh, pos, qNorm, qTokens, qYear)
+			if score > 0 {
+				top.push(sh, pos, score)
+			}
+		}
+		return
+	case 1:
+		candidates = sh.lookupGram(qGrams[0])
+		if len(candidates) == 0 {
+			return
+		}
+	default:
 		lists := make([][]int32, 0, len(qGrams))
 		for _, g := range qGrams {
 			p := sh.lookupGram(g)
 			if len(p) == 0 {
-				return nil
+				return
 			}
 			lists = append(lists, p)
 		}
@@ -2320,16 +2498,10 @@ func (sh *libraryShard) search(qNorm string, qTokens []string, qGrams []string, 
 		})
 		candidates = intersectSortedInt32(lists)
 		if len(candidates) == 0 {
-			return nil
-		}
-	} else {
-		candidates = make([]int32, len(sh.items))
-		for i := range sh.items {
-			candidates[i] = int32(i)
+			return
 		}
 	}
 
-	out := make([]searchCandidate, 0, min(len(candidates), 32))
 	for _, pos := range candidates {
 		if len(kindSet) > 0 {
 			if _, ok := kindSet[sh.itemKind(pos)]; !ok {
@@ -2339,13 +2511,11 @@ func (sh *libraryShard) search(qNorm string, qTokens []string, qGrams []string, 
 		if !allowsCompactItem(access, sh, pos) {
 			continue
 		}
-		score := scoreCompactSearchMatch(sh, pos, qNorm, qTokens)
-		if score <= 0 {
-			continue
+		score := scoreCompactSearchMatch(sh, pos, qNorm, qTokens, qYear)
+		if score > 0 {
+			top.push(sh, pos, score)
 		}
-		out = append(out, searchCandidate{shard: sh, idx: pos, score: score})
 	}
-	return out
 }
 
 // searchFuzzy performs a bounded relaxed-gram union (>= 60% query bigram overlap,
@@ -2497,7 +2667,7 @@ func scoreFuzzyField(field string, qRunes []rune, qTokRunes [][]rune, maxDist in
 	return best
 }
 
-func scoreCompactSearchMatch(sh *libraryShard, pos int32, qNorm string, qTokens []string) int {
+func scoreCompactSearchMatch(sh *libraryShard, pos int32, qNorm string, qTokens []string, qYear int16) int {
 	it := &sh.items[pos]
 	normTitle := sh.arena.Get(it.normTitle)
 	normOrig := sh.arena.Get(it.normOrigTitle)
@@ -2515,25 +2685,26 @@ func scoreCompactSearchMatch(sh *libraryShard, pos int32, qNorm string, qTokens 
 		}
 	}
 
-	if it.releaseYear > 0 {
-		yearStr := strconv.Itoa(int(it.releaseYear))
-		if yearStr == qNorm && best < 30 {
+	// Year and tag boosts cap at score 30; skip them when title/original title already scored >= 30.
+	if best < 30 {
+		if qYear > 0 && it.releaseYear == qYear {
 			best = 30
 		}
-	}
-	if it.tagLen > 0 {
-		base := int(it.tagOff)
-		for i := 0; i < int(it.tagLen); i++ {
-			nt := normalizeSearchText(sh.arena.Get(sh.tagSpans[base+i]))
-			if nt == "" {
-				continue
-			}
-			if nt == qNorm && best < 30 {
-				best = 30
-			} else if strings.HasPrefix(nt, qNorm) && best < 28 {
-				best = 28
-			} else if strings.Contains(nt, qNorm) && best < 25 {
-				best = 25
+		if best < 30 && it.tagLen > 0 {
+			base := int(it.tagOff)
+			for i := 0; i < int(it.tagLen); i++ {
+				nt := normalizeSearchText(sh.arena.Get(sh.tagSpans[base+i]))
+				if nt == "" {
+					continue
+				}
+				if nt == qNorm && best < 30 {
+					best = 30
+					break
+				} else if strings.HasPrefix(nt, qNorm) && best < 28 {
+					best = 28
+				} else if strings.Contains(nt, qNorm) && best < 25 {
+					best = 25
+				}
 			}
 		}
 	}

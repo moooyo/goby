@@ -894,81 +894,97 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 		}
 	}
 
-	var candidates []searchCandidate
+	qYear := parseQueryYear(qNorm)
+	top := newSearchTopK(limit)
 	for _, sh := range activeShards {
-		hits := sh.search(qNorm, qTokens, qGrams, access, kindSet)
-		candidates = append(candidates, hits...)
+		sh.searchInto(qNorm, qTokens, qGrams, qYear, access, kindSet, &top)
 	}
 
 	// Typo-tolerant fuzzy fallback when exact AND-intersection returns 0 hits and query >= 4 runes.
-	if len(candidates) == 0 && utf8.RuneCountInString(qNorm) >= 4 {
+	if len(top.hits) == 0 && utf8.RuneCountInString(qNorm) >= 4 {
 		for _, sh := range activeShards {
-			hits := sh.searchFuzzy(qNorm, qTokens, access, kindSet)
-			candidates = append(candidates, hits...)
+			for _, c := range sh.searchFuzzy(qNorm, qTokens, access, kindSet) {
+				top.push(c.shard, c.idx, c.score)
+			}
 		}
+	}
+
+	// Fast path: all authorized libraries served from RAM with zero degraded fallback.
+	// Items across shards have globally unique IDs, so no dedup map or lowercase copy is needed.
+	if len(degradedLibIDs) == 0 || s.repo == nil {
+		ranked := top.sortedHits()
+		if len(ranked) == 0 {
+			return nil, nil
+		}
+		u, err := s.hydrateUser(ctx, access.UserID)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]ItemSummary, len(ranked))
+		for i, m := range ranked {
+			it := m.shard.materializeItem(m.idx)
+			it.UserState = hydrateItemUserState(m.shard, &it, u, access)
+			out[i] = it
+		}
+		return out, nil
 	}
 
 	type mergedHit struct {
-		shard    *libraryShard
-		idx      int32
-		fallback ItemSummary
-		score    int
-		sortKey  string
-		id       int64
+		shard     *libraryShard
+		idx       int32
+		fallback  ItemSummary
+		score     int
+		sortTitle string
+		id        int64
 	}
 
-	merged := make([]mergedHit, 0, len(candidates))
-	seenIDs := make(map[int64]struct{}, len(candidates))
-	for _, c := range candidates {
-		it := &c.shard.items[c.idx]
-		if _, dup := seenIDs[it.id]; dup {
-			continue
-		}
-		seenIDs[it.id] = struct{}{}
+	rankedRAM := top.sortedHits()
+	merged := make([]mergedHit, 0, len(rankedRAM)+limit)
+	seenIDs := make(map[int64]struct{}, len(rankedRAM)+limit)
+	for _, m := range rankedRAM {
+		seenIDs[m.id] = struct{}{}
 		merged = append(merged, mergedHit{
-			shard:   c.shard,
-			idx:     c.idx,
-			score:   c.score,
-			sortKey: strings.ToLower(c.shard.itemSortTitle(c.idx)),
-			id:      it.id,
+			shard:     m.shard,
+			idx:       m.idx,
+			score:     m.score,
+			sortTitle: m.sortTitle,
+			id:        m.id,
 		})
 	}
 
 	// Degraded or Core-Only shard search fallback: query Repository and merge/rank with RAM hits.
-	if len(degradedLibIDs) > 0 && s.repo != nil {
-		if fbRepo, ok := s.repo.(SearchFallbackRepository); ok {
-			fbItems, err := fbRepo.QuerySearchFallback(ctx, access, degradedLibIDs, query, limit)
-			if err != nil {
-				return nil, err
-			}
-			for _, it := range fbItems {
-				if len(kindSet) > 0 {
-					if _, ok := kindSet[it.Kind]; !ok {
-						continue
-					}
-				}
-				if !access.AllowsItem(&it) {
+	if fbRepo, ok := s.repo.(SearchFallbackRepository); ok {
+		fbItems, err := fbRepo.QuerySearchFallback(ctx, access, degradedLibIDs, query, limit)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range fbItems {
+			if len(kindSet) > 0 {
+				if _, ok := kindSet[it.Kind]; !ok {
 					continue
 				}
-				if _, dup := seenIDs[it.ID]; dup {
-					continue
-				}
-				seenIDs[it.ID] = struct{}{}
-				score := scoreSearchMatch(&it, normalizeSearchText(it.Title), normalizeSearchText(it.OriginalTitle), qNorm, qTokens)
-				if score == 0 {
-					score = 10
-				}
-				sortKey := strings.ToLower(it.SortTitle)
-				if sortKey == "" {
-					sortKey = strings.ToLower(it.Title)
-				}
-				merged = append(merged, mergedHit{
-					fallback: it,
-					score:    score,
-					sortKey:  sortKey,
-					id:       it.ID,
-				})
 			}
+			if !access.AllowsItem(&it) {
+				continue
+			}
+			if _, dup := seenIDs[it.ID]; dup {
+				continue
+			}
+			seenIDs[it.ID] = struct{}{}
+			score := scoreSearchMatch(&it, normalizeSearchText(it.Title), normalizeSearchText(it.OriginalTitle), qNorm, qTokens)
+			if score == 0 {
+				score = 10
+			}
+			sortTitle := it.SortTitle
+			if sortTitle == "" {
+				sortTitle = it.Title
+			}
+			merged = append(merged, mergedHit{
+				fallback:  it,
+				score:     score,
+				sortTitle: sortTitle,
+				id:        it.ID,
+			})
 		}
 	}
 
@@ -980,8 +996,8 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 		if merged[i].score != merged[j].score {
 			return merged[i].score > merged[j].score
 		}
-		if merged[i].sortKey != merged[j].sortKey {
-			return merged[i].sortKey < merged[j].sortKey
+		if cmp := compareLowerASCII(merged[i].sortTitle, merged[j].sortTitle); cmp != 0 {
+			return cmp < 0
 		}
 		return merged[i].id < merged[j].id
 	})
