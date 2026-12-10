@@ -858,26 +858,36 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 
 	// Single-library or container drill-down when ParentId is provided.
 	if parentID > 0 {
+		// libraries.id and catalog_items.id are independent sequences that both start
+		// at 1. When ParentId matches an accessible library, treat it as a library-root
+		// grid unless the caller is explicitly drilling down non-recursively into
+		// hierarchical child types (Season/Episode).
+		recursive := strings.EqualFold(strings.TrimSpace(queryParam(q, "Recursive")), "true")
+		isLib := a.isAccessibleLibrary(r.Context(), access, parentID)
+		tryContainerDrillDown := !isLib || (!recursive && requestsOnlyContainerChildren(queryParam(q, "IncludeItemTypes"), kinds))
+
 		// Check if ParentId refers to an existing container item (Series or Season).
-		if parentSummary, err := a.catalog.GetItemSummary(r.Context(), access, parentID); err == nil {
-			var children []catalog.ItemSummary
-			switch parentSummary.Kind {
-			case catalog.KindSeries:
-				children, err = a.catalog.SeriesDrillDown(r.Context(), access, parentSummary.ID, 0)
-			case catalog.KindSeason:
-				children, err = a.catalog.SeriesDrillDown(r.Context(), access, parentSummary.SeriesID, parentSummary.ID)
-			}
-			if err == nil && (parentSummary.Kind == catalog.KindSeries || parentSummary.Kind == catalog.KindSeason) {
-				filtered := filterSummaries(children, 0, kinds)
-				filtered = a.applyItemListFilter(r.Context(), access, filtered, listFilter)
-				total := len(filtered)
-				paged := slicePage(filtered, startIndex, limit)
-				writeJSON(w, http.StatusOK, itemsResultDto{
-					Items:            a.projectItems(r.Context(), access, paged, fields),
-					TotalRecordCount: total,
-					StartIndex:       startIndex,
-				})
-				return
+		if tryContainerDrillDown {
+			if parentSummary, err := a.catalog.GetItemSummary(r.Context(), access, parentID); err == nil {
+				var children []catalog.ItemSummary
+				switch parentSummary.Kind {
+				case catalog.KindSeries:
+					children, err = a.catalog.SeriesDrillDown(r.Context(), access, parentSummary.ID, 0)
+				case catalog.KindSeason:
+					children, err = a.catalog.SeriesDrillDown(r.Context(), access, parentSummary.SeriesID, parentSummary.ID)
+				}
+				if err == nil && (parentSummary.Kind == catalog.KindSeries || parentSummary.Kind == catalog.KindSeason) {
+					filtered := filterSummaries(children, 0, kinds)
+					filtered = a.applyItemListFilter(r.Context(), access, filtered, listFilter)
+					total := len(filtered)
+					paged := slicePage(filtered, startIndex, limit)
+					writeJSON(w, http.StatusOK, itemsResultDto{
+						Items:            a.projectItems(r.Context(), access, paged, fields),
+						TotalRecordCount: total,
+						StartIndex:       startIndex,
+					})
+					return
+				}
 			}
 		}
 
@@ -1535,6 +1545,56 @@ func mapLibraryKindToCollectionType(kind catalog.LibraryKind) string {
 	default:
 		return ""
 	}
+}
+
+func (a *Adapter) isAccessibleLibrary(ctx context.Context, access catalog.UserAccess, id int64) bool {
+	if id <= 0 || !access.AllowsLibrary(id) || a.catalog == nil {
+		return false
+	}
+	if idx := a.catalog.Index(); idx != nil {
+		if idx.ShardGeneration(id) > 0 {
+			return true
+		}
+		stats := idx.Stats()
+		if stats.LoadedShards > 0 || stats.DegradedShards > 0 {
+			return false
+		}
+	}
+	home, err := a.catalog.Home(ctx, access, 1)
+	if err != nil {
+		return false
+	}
+	for _, v := range home.Views {
+		if v.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// requestsOnlyContainerChildren reports whether IncludeItemTypes explicitly and
+// exclusively asks for hierarchical series/season child types (Season, Episode)
+// rather than top-level library entries (Movie, Series, BoxSet, MusicAlbum, etc.).
+func requestsOnlyContainerChildren(rawIncludeTypes string, kinds []catalog.ItemKind) bool {
+	rawIncludeTypes = strings.TrimSpace(rawIncludeTypes)
+	if rawIncludeTypes == "" || len(kinds) == 0 {
+		return false
+	}
+	for _, part := range strings.Split(rawIncludeTypes, ",") {
+		p := strings.ToLower(strings.TrimSpace(part))
+		if p == "" {
+			continue
+		}
+		if p != "season" && p != "episode" {
+			return false
+		}
+	}
+	for _, k := range kinds {
+		if k != catalog.KindSeason && k != catalog.KindEpisode {
+			return false
+		}
+	}
+	return true
 }
 
 func parseIncludeItemTypes(raw string) []catalog.ItemKind {

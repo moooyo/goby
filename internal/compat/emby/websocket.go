@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -19,15 +20,17 @@ import (
 )
 
 const (
-	wsGUID          = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	wsMaxFrameSize  = 64 << 10 // 64 KiB max incoming WebSocket message/frame size
-	wsWriteTimeout  = 5 * time.Second
-	wsOpContinuation = 0x0
-	wsOpText         = 0x1
-	wsOpBinary       = 0x2
-	wsOpClose        = 0x8
-	wsOpPing         = 0x9
-	wsOpPong         = 0xA
+	wsGUID                = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsMaxFrameSize        = 64 << 10 // 64 KiB max incoming WebSocket message/frame size
+	wsWriteTimeout        = 5 * time.Second
+	defaultWSPingInterval = 30 * time.Second
+	defaultWSReadTimeout  = 75 * time.Second
+	wsOpContinuation      = 0x0
+	wsOpText              = 0x1
+	wsOpBinary            = 0x2
+	wsOpClose             = 0x8
+	wsOpPing              = 0x9
+	wsOpPong              = 0xA
 )
 
 var (
@@ -182,6 +185,11 @@ func (a *Adapter) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !validateWebSocketOrigin(r) {
+		writeEmbyError(w, http.StatusForbidden, "cross-origin websocket request rejected")
+		return
+	}
+
 	if !headerContainsToken(r.Header, "Connection", "upgrade") ||
 		!strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
 		writeEmbyError(w, http.StatusBadRequest, "websocket upgrade required")
@@ -247,10 +255,46 @@ func (a *Adapter) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Adapter) serveWSLoop(r *http.Request, principal identity.Principal, wc *wsConn) {
+	readTimeout := a.wsReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultWSReadTimeout
+	}
+	pingInterval := a.wsPingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultWSPingInterval
+	}
+
+	// Send periodic WebSocket Ping frames and rely on the read deadline so dead
+	// or idle hijacked connections always terminate and reclaim their goroutines.
+	stopPing := make(chan struct{})
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPing:
+				return
+			case <-ticker.C:
+				if err := wc.writeFrame(wsOpPing, nil); err != nil {
+					wc.close()
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(stopPing)
+		wc.close()
+		<-pingDone
+	}()
+
 	var fragBuf []byte
 	var fragOpcode byte
 
 	for {
+		_ = wc.conn.SetReadDeadline(time.Now().Add(readTimeout))
 		fin, op, payload, err := wc.readFrame()
 		if err != nil {
 			switch {
@@ -458,6 +502,94 @@ func canonicalEmbyPlaystateCommand(raw string) string {
 	default:
 		return strings.TrimSpace(raw)
 	}
+}
+
+func validateWebSocketOrigin(r *http.Request) bool {
+	rawOrigin := strings.TrimSpace(r.Header.Get("Origin"))
+	if rawOrigin == "" {
+		// Native / non-browser Emby clients omit the Origin header.
+		return true
+	}
+	u, err := url.Parse(rawOrigin)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" {
+		return false
+	}
+	reqHost := strings.TrimSpace(r.Host)
+	if reqHost == "" {
+		return false
+	}
+	return sameOriginHost(u.Host, scheme, reqHost, requestScheme(r))
+}
+
+func requestScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	if proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]); strings.EqualFold(proto, "https") {
+		return "https"
+	}
+	return "http"
+}
+
+func defaultPortForScheme(scheme string) string {
+	if strings.EqualFold(scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func sameOriginHost(originHost, originScheme, reqHost, reqScheme string) bool {
+	oHost, oPort, ok := splitHostOptionalPort(originHost)
+	if !ok {
+		return false
+	}
+	rHost, rPort, ok := splitHostOptionalPort(reqHost)
+	if !ok {
+		return false
+	}
+	if !strings.EqualFold(oHost, rHost) {
+		return false
+	}
+	if oPort == "" && rPort == "" {
+		return true
+	}
+	if oPort == "" {
+		oPort = defaultPortForScheme(originScheme)
+	}
+	if rPort == "" {
+		rPort = defaultPortForScheme(reqScheme)
+	}
+	return oPort == rPort
+}
+
+func splitHostOptionalPort(hostport string) (string, string, bool) {
+	hostport = strings.TrimSpace(hostport)
+	if hostport == "" {
+		return "", "", false
+	}
+	if strings.HasPrefix(hostport, "[") {
+		if strings.HasSuffix(hostport, "]") {
+			inner := hostport[1 : len(hostport)-1]
+			return inner, "", inner != ""
+		}
+		h, p, err := net.SplitHostPort(hostport)
+		if err != nil || h == "" || p == "" {
+			return "", "", false
+		}
+		return h, p, true
+	}
+	if strings.Contains(hostport, ":") {
+		h, p, err := net.SplitHostPort(hostport)
+		if err != nil || h == "" || p == "" {
+			return "", "", false
+		}
+		return h, p, true
+	}
+	return hostport, "", true
 }
 
 func headerContainsToken(h http.Header, name, token string) bool {

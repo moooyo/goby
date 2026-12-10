@@ -89,9 +89,11 @@ type Adapter struct {
 	remoteCaps map[int64]sessionCapabilities
 
 	// Active RFC 6455 WebSocket connections keyed by auth session ID.
-	wsMu     sync.RWMutex
-	wsConns  map[int64]map[*wsConn]struct{}
-	wsClosed bool
+	wsMu           sync.RWMutex
+	wsConns        map[int64]map[*wsConn]struct{}
+	wsClosed       bool
+	wsPingInterval time.Duration
+	wsReadTimeout  time.Duration
 
 	busMu   sync.Mutex
 	unsubRC func()

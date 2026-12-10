@@ -72,8 +72,9 @@ type Stats struct {
 type Config struct {
 	MaxBytes        int64
 	SpillDir        string
-	MaxSpillBytes   int64 // default 1 GiB when SpillDir != ""
-	MaxSpillEntries int   // optional safety cap on spilled file count (default 16384)
+	NodeID          string // optional per-node identifier isolating spill files into <SpillDir>/<sanitizedNodeID>
+	MaxSpillBytes   int64  // default 1 GiB when SpillDir != ""
+	MaxSpillEntries int    // optional safety cap on spilled file count (default 16384)
 }
 
 type spillState uint8
@@ -234,23 +235,63 @@ func NewRingStoreWithConfig(cfg Config) (*RingStore, error) {
 	if maxSpillEntries <= 0 {
 		maxSpillEntries = defaultMaxSpillEntries
 	}
-	if cfg.SpillDir != "" {
-		if err := os.MkdirAll(cfg.SpillDir, 0o700); err != nil {
+	spillDir := cfg.SpillDir
+	if spillDir != "" {
+		if sub := sanitizeNodeID(cfg.NodeID); sub != "" {
+			spillDir = filepath.Join(spillDir, sub)
+		}
+		if err := os.MkdirAll(spillDir, 0o700); err != nil {
 			return nil, err
 		}
-		if err := sweepOrphanSpillFiles(cfg.SpillDir); err != nil {
+		if err := sweepOrphanSpillFiles(spillDir); err != nil {
 			return nil, err
 		}
 	}
 	return &RingStore{
 		maxBytes:        maxBytes,
-		spillDir:        cfg.SpillDir,
+		spillDir:        spillDir,
 		maxSpillBytes:   maxSpillBytes,
 		maxSpillEntries: maxSpillEntries,
 		items:           make(map[string]*list.Element),
 		lru:             list.New(),
 		flights:         newFlightGroup(),
 	}, nil
+}
+
+func sanitizeNodeID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(len(trimmed))
+	modified := false
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			sb.WriteByte(c)
+		} else {
+			sb.WriteByte('_')
+			modified = true
+		}
+	}
+	clean := strings.TrimLeft(sb.String(), ".")
+	if clean != sb.String() {
+		modified = true
+	}
+	if clean == "" || clean == "." || clean == ".." {
+		sum := sha256.Sum256([]byte(trimmed))
+		return "node-" + hex.EncodeToString(sum[:8])
+	}
+	if len(clean) > 64 {
+		clean = clean[:64]
+		modified = true
+	}
+	if modified {
+		sum := sha256.Sum256([]byte(trimmed))
+		return clean + "-" + hex.EncodeToString(sum[:4])
+	}
+	return clean
 }
 
 func sweepOrphanSpillFiles(dir string) error {
@@ -316,8 +357,20 @@ func (s *RingStore) Get(_ context.Context, key SegmentKey) ([]byte, error) {
 		s.hits++
 		s.mu.Unlock()
 		return raw, nil
+	case stateSpilling:
+		// Segment bytes remain resident in memory until executeSpills completes;
+		// serve them directly from RAM instead of returning a spurious miss.
+		if len(entry.data) == 0 {
+			s.misses++
+			s.mu.Unlock()
+			return nil, ErrNotFound
+		}
+		s.lru.MoveToFront(el)
+		s.hits++
+		out := append([]byte(nil), entry.data...)
+		s.mu.Unlock()
+		return out, nil
 	default:
-		// stateSpilling: data is being flushed to disk unlocked; treat as transient miss.
 		s.misses++
 		s.mu.Unlock()
 		return nil, ErrNotFound
@@ -456,7 +509,8 @@ func (s *RingStore) selectEvictionsLocked(removePaths *[]string) []spillTask {
 		if s.spillDir != "" && entry.size <= s.maxSpillBytes {
 			data := entry.data
 			s.usedBytes -= entry.size
-			entry.data = nil
+			// Keep entry.data intact until executeSpills finishes writing so concurrent
+			// Get calls continue serving hits from RAM while the spill is in flight.
 			entry.state = stateSpilling
 			tasks = append(tasks, spillTask{
 				key:   entry.key,
@@ -519,6 +573,7 @@ func (s *RingStore) executeSpills(tasks []spillTask) {
 			s.removeElementLocked(oldest, &removePaths)
 		}
 
+		task.entry.data = nil
 		task.entry.state = stateSpilled
 		task.entry.spillPath = task.path
 		s.spilled++
@@ -561,6 +616,7 @@ func (s *RingStore) removeElementLocked(el *list.Element, removePaths *[]string)
 	case stateSpilling:
 		// In-flight spiller will observe entry removal and delete its own file.
 	}
+	entry.data = nil
 	delete(s.items, entry.key)
 	s.lru.Remove(el)
 }

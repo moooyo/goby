@@ -217,8 +217,8 @@ func (h *Handler) handleResetUserPassword(w http.ResponseWriter, r *http.Request
 		h.audit(w, r, principal, "user.reset_password", target, http.StatusBadRequest)
 		return
 	}
-	if req.Password == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "password must not be empty")
+	if len(req.Password) < 8 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "password must be at least 8 characters")
 		h.audit(w, r, principal, "user.reset_password", target, http.StatusBadRequest)
 		return
 	}

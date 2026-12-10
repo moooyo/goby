@@ -1195,3 +1195,222 @@ func TestEmbySubtitleConversionAndStartPosTicksShift(t *testing.T) {
 		t.Fatalf("unexpected shifted SRT: %q", srtBody)
 	}
 }
+
+func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
+	ctx := context.Background()
+	evBus := bus.NewMemoryBus("node-parent-collision")
+	defer evBus.Close()
+
+	idRepo := identity.NewMemoryRepository()
+	idSvc := identity.NewService(idRepo, evBus, identity.WithBcryptCost(4))
+	defer idSvc.Close()
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "viewer-pass-1",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, principal, err := idSvc.Authenticate(ctx, "viewer", "viewer-pass-1", "Infuse", "dev-1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	// Simulate fresh PostgreSQL sequence collision:
+	// libraries.id = 1 AND catalog_items.id = 1 (a Series!).
+	idx := catalog.NewIndex(catalog.DefaultIndexConfig())
+	idx.ReplaceLibrary(catalog.LibraryShardData{
+		Library: catalog.LibraryView{ID: 1, Name: "Mixed Media", Kind: catalog.LibraryKindMixed, ItemCount: 6},
+		Items: []catalog.ItemSummary{
+			{ID: 1, LibraryID: 1, Kind: catalog.KindSeries, Title: "Andor", SortTitle: "andor"},
+			{ID: 2, LibraryID: 1, Kind: catalog.KindSeason, ParentID: 1, SeriesID: 1, GroupNum: 1, Title: "Season 1", SortTitle: "season 01"},
+			{ID: 3, LibraryID: 1, Kind: catalog.KindEpisode, ParentID: 2, SeriesID: 1, GroupNum: 1, ItemNum: 1, Title: "Kassa", SortTitle: "kassa"},
+			{ID: 4, LibraryID: 1, Kind: catalog.KindMovie, Title: "Rogue One", SortTitle: "rogue one", ReleaseYear: 2016},
+			{ID: 100, LibraryID: 1, Kind: catalog.KindSeries, Title: "Severance", SortTitle: "severance"},
+			{ID: 101, LibraryID: 1, Kind: catalog.KindSeason, ParentID: 100, SeriesID: 100, GroupNum: 1, Title: "Season 1", SortTitle: "season 01"},
+		},
+	})
+	catSvc := catalog.NewService(idx, nil)
+
+	adapter := NewAdapter(Config{
+		ServerName: "Goby",
+		Identity:   idSvc,
+		Catalog:    catSvc,
+	})
+	defer adapter.Close()
+	handler := adapter.Handler()
+
+	userHex := idcodec.EncodeHex32(principal.User.ID)
+	lib1Hex := idcodec.EncodeHex32(1)
+	season2Hex := idcodec.EncodeHex32(2)
+	series100Hex := idcodec.EncodeHex32(100)
+
+	fetchItems := func(query string) []baseItemDto {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/emby/Users/"+userHex+"/Items?"+query, nil)
+		req.Header.Set("X-Emby-Token", tok)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET Items?%s status=%d body=%s", query, rec.Code, rec.Body.String())
+		}
+		var out itemsResultDto
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode Items?%s: %v", query, err)
+		}
+		return out.Items
+	}
+
+	// 1. ParentId=1 with IncludeItemTypes=Movie must resolve Library #1 (returning Rogue One), NOT Series #1.
+	movies := fetchItems("ParentId=" + lib1Hex + "&IncludeItemTypes=Movie")
+	if len(movies) != 1 || movies[0].Name != "Rogue One" {
+		t.Fatalf("ParentId=1&IncludeItemTypes=Movie = %+v, want [Rogue One]", movies)
+	}
+
+	// 2. ParentId=1 with IncludeItemTypes=Series must resolve Library #1 (returning Andor & Severance).
+	series := fetchItems("ParentId=" + lib1Hex + "&IncludeItemTypes=Series")
+	if len(series) != 2 || series[0].Name != "Andor" || series[1].Name != "Severance" {
+		t.Fatalf("ParentId=1&IncludeItemTypes=Series = %+v, want [Andor, Severance]", series)
+	}
+
+	// 3. ParentId=1 with NO IncludeItemTypes must resolve Library #1 root grid (includes Rogue One), NOT Series #1's seasons.
+	allLib1 := fetchItems("ParentId=" + lib1Hex)
+	foundMovie := false
+	for _, it := range allLib1 {
+		if it.Name == "Rogue One" {
+			foundMovie = true
+		}
+	}
+	if !foundMovie || len(allLib1) < 2 {
+		t.Fatalf("ParentId=1 (bare) resolved Series #1 instead of Library #1: %+v", allLib1)
+	}
+
+	// 4. Explicit non-recursive child drill-down ParentId=1&IncludeItemTypes=Season still drills into Series #1.
+	seasonsOf1 := fetchItems("ParentId=" + lib1Hex + "&IncludeItemTypes=Season")
+	if len(seasonsOf1) != 1 || seasonsOf1[0].ID != season2Hex {
+		t.Fatalf("ParentId=1&IncludeItemTypes=Season = %+v, want [Season 1 (#2)]", seasonsOf1)
+	}
+
+	// 5. Non-colliding Series #100 and Season #2 drill-downs work even without IncludeItemTypes.
+	seasonsOf100 := fetchItems("ParentId=" + series100Hex)
+	if len(seasonsOf100) != 1 || seasonsOf100[0].ID != idcodec.EncodeHex32(101) {
+		t.Fatalf("ParentId=100 = %+v, want [Season 1 (#101)]", seasonsOf100)
+	}
+	episodesOf2 := fetchItems("ParentId=" + season2Hex)
+	if len(episodesOf2) != 1 || episodesOf2[0].Name != "Kassa" {
+		t.Fatalf("ParentId=2 = %+v, want [Kassa]", episodesOf2)
+	}
+}
+
+func TestEmbyWebSocketOriginValidationAndIdleDeadline(t *testing.T) {
+	env := newP4EmbyEnv(t)
+	env.adapter.wsPingInterval = 30 * time.Millisecond
+	env.adapter.wsReadTimeout = 110 * time.Millisecond
+
+	srv := httptest.NewServer(env.handler)
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+
+	sendUpgrade := func(origin string) string {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", addr, err)
+		}
+		defer conn.Close()
+		key := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+		var req strings.Builder
+		req.WriteString("GET /embywebsocket?api_key=" + env.aliceToken + " HTTP/1.1\r\n")
+		req.WriteString("Host: " + addr + "\r\n")
+		req.WriteString("Upgrade: websocket\r\n")
+		req.WriteString("Connection: Upgrade\r\n")
+		req.WriteString("Sec-WebSocket-Key: " + key + "\r\n")
+		req.WriteString("Sec-WebSocket-Version: 13\r\n")
+		if origin != "" {
+			req.WriteString("Origin: " + origin + "\r\n")
+		}
+		req.WriteString("\r\n")
+		if _, err := conn.Write([]byte(req.String())); err != nil {
+			t.Fatalf("write handshake: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		statusLine, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read status line: %v", err)
+		}
+		return statusLine
+	}
+
+	// 1. Cross-origin, null-origin, and wrong-port browser requests MUST be rejected with 403.
+	for _, badOrigin := range []string{
+		"https://evil.example.com",
+		"http://" + addr + ".evil.com",
+		"null",
+		"http://127.0.0.1:65432",
+	} {
+		status := sendUpgrade(badOrigin)
+		if !strings.Contains(status, "403") {
+			t.Fatalf("Origin=%q status=%q, want 403 Forbidden", badOrigin, status)
+		}
+	}
+
+	// 2. Matching Origin is accepted (101 Switching Protocols).
+	sameOriginConn, sameOriginBR := dialTestWS(t, addr, "/embywebsocket?api_key="+env.aliceToken, map[string]string{
+		"Origin": "http://" + addr,
+	})
+
+	// 3. Idle connection receives server Ping frames and is closed + unregistered after wsReadTimeout.
+	op, _ := readServerWSFrame(t, sameOriginConn, sameOriginBR)
+	if op != wsOpPing {
+		t.Fatalf("expected periodic server Ping frame (0x9), got opcode=0x%x", op)
+	}
+
+	// Do not send Pong; wait for server read deadline to close and unregister the connection.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		env.adapter.wsMu.RLock()
+		active := len(env.adapter.wsConns[env.alicePrincipal.SessionID])
+		env.adapter.wsMu.RUnlock()
+		if active == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("idle WebSocket connection was not closed/unregistered after read timeout (active=%d)", active)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	_ = sameOriginConn.Close()
+
+	// 4. Healthy native client (empty Origin) responding with Pong stays alive past 2x wsReadTimeout.
+	aliveConn, aliveBR := dialTestWS(t, addr, "/socket", map[string]string{"X-Emby-Token": env.aliceToken})
+	defer aliveConn.Close()
+
+	keepAliveUntil := time.Now().Add(240 * time.Millisecond)
+	pongsSent := 0
+	for time.Now().Before(keepAliveUntil) {
+		op, payload := readServerWSFrame(t, aliveConn, aliveBR)
+		if op == wsOpPing {
+			writeMaskedClientFrame(t, aliveConn, wsOpPong, payload)
+			pongsSent++
+		}
+	}
+	if pongsSent < 2 {
+		t.Fatalf("expected >=2 ping/pong cycles to keep connection alive, got %d", pongsSent)
+	}
+	writeMaskedClientFrame(t, aliveConn, wsOpText, []byte(`{"MessageType":"KeepAlive","MessageId":"alive-1"}`))
+	for {
+		op, payload := readServerWSFrame(t, aliveConn, aliveBR)
+		if op == wsOpPing {
+			writeMaskedClientFrame(t, aliveConn, wsOpPong, payload)
+			continue
+		}
+		if op != wsOpText || !strings.Contains(string(payload), `"KeepAlive"`) {
+			t.Fatalf("expected KeepAlive response after Pong keepalive, got op=0x%x payload=%q", op, string(payload))
+		}
+		break
+	}
+}

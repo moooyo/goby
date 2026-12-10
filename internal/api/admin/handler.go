@@ -166,6 +166,7 @@ type Config struct {
 	PGPoolStats         PGPoolStatsProvider
 	IndexBlobStats      IndexBlobStatsProvider
 	ComputeRouterStats  ComputeRouterStatsProvider
+	HealthChecker       func(ctx context.Context) error
 	Now                 func() time.Time
 }
 
@@ -195,6 +196,7 @@ type Handler struct {
 	pgPoolStats         PGPoolStatsProvider
 	indexBlobStats      IndexBlobStatsProvider
 	computeRouterStats  ComputeRouterStatsProvider
+	healthChecker       func(ctx context.Context) error
 	now                 func() time.Time
 }
 
@@ -236,6 +238,7 @@ func NewHandler(cfg Config) *Handler {
 		pgPoolStats:         cfg.PGPoolStats,
 		indexBlobStats:      cfg.IndexBlobStats,
 		computeRouterStats:  cfg.ComputeRouterStats,
+		healthChecker:       cfg.HealthChecker,
 		now:                 nowFn,
 	}
 }
@@ -299,7 +302,18 @@ type HealthResponse struct {
 	NodeID string `json:"node_id"`
 }
 
-func (h *Handler) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+func (h *Handler) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if h.healthChecker != nil {
+		checkCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := h.healthChecker(checkCtx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, HealthResponse{
+				Status: "unavailable",
+				NodeID: h.nodeID,
+			})
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, HealthResponse{
 		Status: "ok",
 		NodeID: h.nodeID,

@@ -392,13 +392,14 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     setError(null);
     setNotice(null);
     try {
-      const updated = await client.enableUser(user.id);
-      setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
-      if (editingUser?.id === updated.id) {
-        setEditingUser(updated);
-        setPolicyDraft(userToPolicyDraft(updated));
+      await client.enableUser(user.id);
+      setUsers((prev) =>
+        prev.map((u) => (u.id === user.id ? { ...u, disabled: false } : u)),
+      );
+      if (editingUser?.id === user.id) {
+        setEditingUser((prev) => (prev ? { ...prev, disabled: false } : prev));
       }
-      setNotice(`Re-enabled user "${updated.username}" (#${updated.id}).`);
+      setNotice(`Re-enabled user "${user.username}" (#${user.id}).`);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();

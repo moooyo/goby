@@ -477,8 +477,8 @@ export class AdminClient {
     await this.requestEmpty('POST', `/admin/v1/users/${encodeId(userId)}/disable`);
   }
 
-  async enableUser(userId: number): Promise<AdminUser> {
-    return this.requestJson<AdminUser>('POST', `/admin/v1/users/${encodeId(userId)}/enable`);
+  async enableUser(userId: number): Promise<void> {
+    await this.requestEmpty('POST', `/admin/v1/users/${encodeId(userId)}/enable`);
   }
 
   async resetUserPassword(userId: number, password: string): Promise<void> {

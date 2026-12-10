@@ -445,21 +445,7 @@ test('AdminClient covers library scan, playback, worker drain/evict, metadata co
 test('AdminClient covers P4 operational endpoints (enable/password/sessions, library patch/delete/prefix scan, jobs, diagnostics, stop stream, catalog search)', async () => {
   const { fetchImpl, calls } = createMockFetch((call) => {
     if (call.method === 'POST' && call.url === '/admin/v1/users/9/enable') {
-      return {
-        body: {
-          id: 9,
-          username: 'alice',
-          role: 'user',
-          disabled: false,
-          max_bitrate_bps: 0,
-          max_active_sessions: 0,
-          allow_transcode: true,
-          allow_download: false,
-          policy_version: 3,
-          created_at: '2026-01-01T00:00:00Z',
-          updated_at: '2026-01-03T00:00:00Z',
-        },
-      };
+      return { status: 204 };
     }
     if (call.method === 'POST' && call.url === '/admin/v1/users/9/password') {
       return { status: 204 };
@@ -573,7 +559,9 @@ test('AdminClient covers P4 operational endpoints (enable/password/sessions, lib
   client.setSession('adm-token');
 
   const enabled = await client.enableUser(9);
-  assert.equal(enabled.disabled, false);
+  assert.equal(enabled, undefined);
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url, '/admin/v1/users/9/enable');
 
   await client.resetUserPassword(9, 'new-strong-pass');
   assert.deepEqual(JSON.parse(calls[1].body ?? '{}'), { password: 'new-strong-pass' });
@@ -636,6 +624,35 @@ test('AdminClient surfaces structured API errors and validates positive IDs', as
   await assert.rejects(
     () => client.disableUser(0),
     (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+});
+
+test('AdminClient.enableUser handles 204 No Content and UsersPage updates state without dereferencing void result', async () => {
+  const { fetchImpl, calls } = createMockFetch(() => ({ status: 204 }));
+  const client = new AdminClient('http://node.local', fetchImpl);
+  client.setSession('adm-token');
+
+  const res = await client.enableUser(42);
+  assert.equal(res, undefined);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url, 'http://node.local/admin/v1/users/42/enable');
+  assert.equal(calls[0].headers.Authorization, 'Bearer adm-token');
+
+  const srcRoot = dirname(fileURLToPath(import.meta.url));
+  const usersPageSrc = readFileSync(join(srcRoot, 'pages', 'UsersPage.tsx'), 'utf8');
+  assert.equal(
+    /=\s*await\s+client\.enableUser\s*\(/.test(usersPageSrc),
+    false,
+    'UsersPage.tsx must not assign void return value of client.enableUser()',
+  );
+  assert.ok(
+    /await\s+client\.enableUser\s*\(\s*user\.id\s*\)/.test(usersPageSrc),
+    'UsersPage.tsx must await client.enableUser(user.id)',
+  );
+  assert.ok(
+    usersPageSrc.includes('disabled: false'),
+    'UsersPage.tsx must update user disabled state to false on re-enable',
   );
 });
 

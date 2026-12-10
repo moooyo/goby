@@ -51,15 +51,23 @@
 		respond 404
 	}
 
-	# Stateless Goby backend replicas (native API, MediaPlane CMAF/Range, Emby compat, WebSockets).
+	# Stateless Goby backend replicas (native API, MediaPlane CMAF/Range, Emby compat —
+	# both /emby/* and bare Emby client paths — and WebSockets).
 	# Caddy v2 automatically passes WebSocket Upgrade/Connection headers on reverse_proxy.
-	@goby_backend path /api/v1 /api/v1/* /media/v1 /media/v1/* /emby /emby/* /embywebsocket /healthz
+	@goby_backend path_regexp goby_backend (?i)^/(api/v1|media/v1|emby|embywebsocket|socket|healthz|system|users|items|videos|shows|sessions|audio|search|branding|mediasegments|episode)(/|$)
 	handle @goby_backend {
-		reverse_proxy {$GOBY_UPSTREAMS:goby:8096} {
+		reverse_proxy {
+			# Dynamic DNS A-record resolution discovers all Docker Compose replicas behind
+			# the "goby" service name. For explicit static upstream lists (e.g.
+			# "goby-1:8096 goby-2:8096"), replace the dynamic block with
+			# `to {$GOBY_UPSTREAMS:goby:8096}` and enable `health_uri /healthz`.
+			dynamic a {$GOBY_UPSTREAM_HOST:goby} {$GOBY_UPSTREAM_PORT:8096} {
+				refresh 10s
+			}
 			lb_policy round_robin
-			health_uri /healthz
-			health_interval 10s
-			health_timeout 3s
+			fail_duration 15s
+			max_fails 3
+			unhealthy_status 5xx
 			flush_interval -1
 			header_up X-Real-IP {remote_host}
 			transport http {
@@ -91,11 +99,14 @@
 
 	@goby_admin_backend path /admin/v1 /admin/v1/* /api/v1/auth /api/v1/auth/* /api/v1/search /healthz
 	handle @goby_admin_backend {
-		reverse_proxy {$GOBY_UPSTREAMS:goby:8096} {
+		reverse_proxy {
+			dynamic a {$GOBY_UPSTREAM_HOST:goby} {$GOBY_UPSTREAM_PORT:8096} {
+				refresh 10s
+			}
 			lb_policy round_robin
-			health_uri /healthz
-			health_interval 10s
-			health_timeout 3s
+			fail_duration 15s
+			max_fails 3
+			unhealthy_status 5xx
 			flush_interval -1
 			header_up X-Real-IP {remote_host}
 			transport http {

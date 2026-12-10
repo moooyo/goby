@@ -101,12 +101,12 @@ func (h *Handler) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "identity service unavailable")
 		return
 	}
-	users, err := h.identity.ListUsers(r.Context())
+	initialized, err := h.identity.HasAnyUser(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to inspect initialization status")
 		return
 	}
-	writeJSON(w, http.StatusOK, SetupStatusResponse{Initialized: len(users) > 0})
+	writeJSON(w, http.StatusOK, SetupStatusResponse{Initialized: initialized})
 }
 
 func (h *Handler) handleSetupInitialize(w http.ResponseWriter, r *http.Request) {
@@ -127,11 +127,11 @@ func (h *Handler) handleSetupInitialize(w http.ResponseWriter, r *http.Request) 
 
 	var resp InitializeSetupResponse
 	run := func(lockCtx context.Context) error {
-		users, err := h.identity.ListUsers(lockCtx)
+		initialized, err := h.identity.HasAnyUser(lockCtx)
 		if err != nil {
 			return err
 		}
-		if len(users) > 0 {
+		if initialized {
 			return ErrAlreadyInitialized
 		}
 
@@ -294,13 +294,17 @@ func (h *Handler) handleCreateLibrary(w http.ResponseWriter, r *http.Request, pr
 	}
 	created, err := h.libraries.CreateLibrary(r.Context(), req)
 	if err != nil {
-		if errors.Is(err, ErrInvalidStorageURI) {
+		switch {
+		case errors.Is(err, ErrInvalidStorageURI):
 			writeError(w, http.StatusBadRequest, "invalid_storage_uri", err.Error())
 			h.audit(w, r, principal, "library.create", "name:"+req.Name, http.StatusBadRequest)
-			return
+		case errors.Is(err, ErrLibraryConflict):
+			writeError(w, http.StatusConflict, "conflict", "library name already exists")
+			h.audit(w, r, principal, "library.create", "name:"+req.Name, http.StatusConflict)
+		default:
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to create library")
+			h.audit(w, r, principal, "library.create", "name:"+req.Name, http.StatusInternalServerError)
 		}
-		writeError(w, http.StatusConflict, "conflict", err.Error())
-		h.audit(w, r, principal, "library.create", "name:"+req.Name, http.StatusConflict)
 		return
 	}
 	writeJSON(w, http.StatusCreated, created)

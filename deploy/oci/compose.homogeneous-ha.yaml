@@ -79,6 +79,7 @@ services:
       GOBY_ENABLE_PLEX: "${GOBY_ENABLE_PLEX:-false}"
       GOBY_LOG_LEVEL: ${GOBY_LOG_LEVEL:-info}
       GOBY_METRICS_TOKEN: ${GOBY_METRICS_TOKEN:-}
+      GOBY_WEBHOOK_TOKEN: ${GOBY_WEBHOOK_TOKEN:-}
       GOBY_DATABASE_URL: "postgres://${GOBY_POSTGRES_USER:-goby}:${GOBY_POSTGRES_PASSWORD:?Set a private PostgreSQL password}@${GOBY_POSTGRES_HOST:-postgres}:${GOBY_POSTGRES_PORT:-5432}/${GOBY_POSTGRES_DB:-goby}?sslmode=${GOBY_POSTGRES_SSLMODE:-disable}"
       GOBY_PG_FG_CONNS: ${GOBY_PG_FG_CONNS:-24}
       GOBY_PG_BG_CONNS: ${GOBY_PG_BG_CONNS:-12}
@@ -128,8 +129,8 @@ services:
       - type: volume
         source: goby-blobs
         target: /var/lib/goby/blobs
+      # Per-replica ephemeral NVMe spillover storage (anonymous volume; never shared across replicas).
       - type: volume
-        source: goby-segcache
         target: /var/cache/goby/segcache
       - type: bind
         source: ${GOBY_MEDIA_DIR:?Set the read-only host media directory}
@@ -262,5 +263,4 @@ networks:
 volumes:
   goby-pgdata:
   goby-blobs:
-  goby-segcache:
   goby-gpu-cache:

@@ -477,3 +477,172 @@ func TestRingStoreStartupSweepsOrphanSegFiles(t *testing.T) {
 		t.Fatalf("unrelated directory should be preserved, info=%v err=%v", info, err)
 	}
 }
+
+func TestRingStoreNodeIDSpillIsolation(t *testing.T) {
+	sharedParent := t.TempDir()
+	ctx := context.Background()
+
+	storeA, err := NewRingStoreWithConfig(Config{
+		MaxBytes:      512,
+		SpillDir:      sharedParent,
+		NodeID:        "goby-replica-1",
+		MaxSpillBytes: 4096,
+	})
+	if err != nil {
+		t.Fatalf("NewRingStoreWithConfig node A: %v", err)
+	}
+
+	k0 := SegmentKey{AssetID: 10, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	k1 := SegmentKey{AssetID: 10, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 1}
+	payloadA0 := bytes.Repeat([]byte{0xAA}, 400)
+	payloadA1 := bytes.Repeat([]byte{0xAB}, 400)
+
+	if err := storeA.Put(ctx, k0, payloadA0); err != nil {
+		t.Fatalf("storeA Put k0: %v", err)
+	}
+	if err := storeA.Put(ctx, k1, payloadA1); err != nil {
+		t.Fatalf("storeA Put k1: %v", err)
+	}
+	if st := storeA.Stats(); st.SpillFiles != 1 {
+		t.Fatalf("expected storeA SpillFiles=1, got %+v", st)
+	}
+
+	// Second replica starts up pointing at the SAME parent SpillDir with a different NodeID.
+	// Its startup orphan sweep MUST NOT wipe node A's *.seg files, and identical SegmentKeys
+	// must never collide on disk.
+	storeB, err := NewRingStoreWithConfig(Config{
+		MaxBytes:      512,
+		SpillDir:      sharedParent,
+		NodeID:        "goby-replica-2",
+		MaxSpillBytes: 4096,
+	})
+	if err != nil {
+		t.Fatalf("NewRingStoreWithConfig node B: %v", err)
+	}
+
+	payloadB0 := bytes.Repeat([]byte{0xBB}, 400)
+	payloadB1 := bytes.Repeat([]byte{0xBC}, 400)
+	if err := storeB.Put(ctx, k0, payloadB0); err != nil {
+		t.Fatalf("storeB Put k0: %v", err)
+	}
+	if err := storeB.Put(ctx, k1, payloadB1); err != nil {
+		t.Fatalf("storeB Put k1: %v", err)
+	}
+
+	// Both replicas must read back their own intact spilled segments.
+	gotA0, err := storeA.Get(ctx, k0)
+	if err != nil || !bytes.Equal(gotA0, payloadA0) {
+		t.Fatalf("storeA Get(k0) after storeB startup/spill failed: err=%v len=%d", err, len(gotA0))
+	}
+	gotB0, err := storeB.Get(ctx, k0)
+	if err != nil || !bytes.Equal(gotB0, payloadB0) {
+		t.Fatalf("storeB Get(k0) failed: err=%v len=%d", err, len(gotB0))
+	}
+
+	// Restarting node A sweeps only goby-replica-1 and preserves goby-replica-2's files.
+	if _, err := NewRingStoreWithConfig(Config{
+		MaxBytes:      512,
+		SpillDir:      sharedParent,
+		NodeID:        "goby-replica-1",
+		MaxSpillBytes: 4096,
+	}); err != nil {
+		t.Fatalf("restart node A: %v", err)
+	}
+	gotB0After, err := storeB.Get(ctx, k0)
+	if err != nil || !bytes.Equal(gotB0After, payloadB0) {
+		t.Fatalf("storeB Get(k0) after node A restart failed: err=%v len=%d", err, len(gotB0After))
+	}
+
+	// Path-traversal NodeIDs must remain confined under sharedParent.
+	storeWeird, err := NewRingStoreWithConfig(Config{
+		MaxBytes:      512,
+		SpillDir:      sharedParent,
+		NodeID:        "../../etc/evil",
+		MaxSpillBytes: 4096,
+	})
+	if err != nil {
+		t.Fatalf("NewRingStoreWithConfig traversal NodeID: %v", err)
+	}
+	rel, err := filepath.Rel(sharedParent, storeWeird.spillDir)
+	if err != nil || strings.HasPrefix(rel, "..") || strings.Contains(rel, string(filepath.Separator)) {
+		t.Fatalf("traversal NodeID escaped parent dir: parent=%q spillDir=%q rel=%q err=%v", sharedParent, storeWeird.spillDir, rel, err)
+	}
+}
+
+func TestRingStoreStateSpillingServesRAMHits(t *testing.T) {
+	spill := t.TempDir()
+	store, err := NewRingStoreWithConfig(Config{
+		MaxBytes:      512,
+		SpillDir:      spill,
+		NodeID:        "node-spilling",
+		MaxSpillBytes: 4096,
+	})
+	if err != nil {
+		t.Fatalf("NewRingStoreWithConfig: %v", err)
+	}
+	ctx := context.Background()
+
+	k0 := SegmentKey{AssetID: 55, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	k1 := SegmentKey{AssetID: 55, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 1}
+	payload0 := bytes.Repeat([]byte{0x5A}, 400)
+	payload1 := bytes.Repeat([]byte{0x7C}, 400)
+
+	if err := store.Put(ctx, k0, payload0); err != nil {
+		t.Fatalf("Put k0: %v", err)
+	}
+
+	// Simulate the exact in-flight window between selectEvictionsLocked and executeSpills:
+	// insert k1 under lock and select k0 for spilling without flushing it to disk yet.
+	store.mu.Lock()
+	store.genSeq++
+	el1 := store.lru.PushFront(&ringEntry{
+		key:      k1.String(),
+		assetID:  k1.AssetID,
+		mediaRev: k1.MediaRevision,
+		gen:      store.genSeq,
+		data:     append([]byte(nil), payload1...),
+		state:    stateInRAM,
+		size:     int64(len(payload1)),
+	})
+	store.items[k1.String()] = el1
+	store.usedBytes += int64(len(payload1))
+
+	var removePaths []string
+	tasks := store.selectEvictionsLocked(&removePaths)
+	el0 := store.items[k0.String()]
+	entry0 := el0.Value.(*ringEntry)
+	if len(tasks) != 1 || entry0.state != stateSpilling {
+		store.mu.Unlock()
+		t.Fatalf("expected 1 spill task for k0 in stateSpilling, got tasks=%d state=%v", len(tasks), entry0.state)
+	}
+	store.mu.Unlock()
+
+	// Get while k0 is in stateSpilling MUST serve the segment from RAM as a cache hit.
+	got, err := store.Get(ctx, k0)
+	if err != nil {
+		t.Fatalf("Get(k0) while stateSpilling returned error: %v", err)
+	}
+	if !bytes.Equal(got, payload0) {
+		t.Fatalf("Get(k0) while stateSpilling returned wrong bytes")
+	}
+	stDuring := store.Stats()
+	if stDuring.Hits != 1 || stDuring.Misses != 0 {
+		t.Fatalf("expected Hits=1 Misses=0 during stateSpilling, got %+v", stDuring)
+	}
+
+	// Complete the spill: entry transitions to stateSpilled, RAM slice is released,
+	// and subsequent Get serves from disk.
+	store.executeSpills(tasks)
+
+	store.mu.Lock()
+	if entry0.state != stateSpilled || entry0.data != nil {
+		store.mu.Unlock()
+		t.Fatalf("expected k0 transitioned to stateSpilled with nil RAM data, got state=%v dataLen=%d", entry0.state, len(entry0.data))
+	}
+	store.mu.Unlock()
+
+	gotAfter, err := store.Get(ctx, k0)
+	if err != nil || !bytes.Equal(gotAfter, payload0) {
+		t.Fatalf("Get(k0) after executeSpills failed: err=%v len=%d", err, len(gotAfter))
+	}
+}

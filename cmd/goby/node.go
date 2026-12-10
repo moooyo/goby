@@ -197,7 +197,11 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: start postgres event bus: %w", err)
 	}
 
-	ringStore, err := segcache.NewRingStore(int64(cfg.SegCacheMaxMB)<<20, cfg.SegCacheSpillDir)
+	ringStore, err := segcache.NewRingStoreWithConfig(segcache.Config{
+		MaxBytes: int64(cfg.SegCacheMaxMB) << 20,
+		SpillDir: cfg.SegCacheSpillDir,
+		NodeID:   cfg.NodeID,
+	})
 	if err != nil {
 		_ = pgBus.Close()
 		pools.Close()
@@ -350,7 +354,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	segments := deps.Segments
 	if segments == nil {
 		var err error
-		segments, err = segcache.NewRingStore(int64(cfg.SegCacheMaxMB)<<20, cfg.SegCacheSpillDir)
+		segments, err = segcache.NewRingStoreWithConfig(segcache.Config{
+			MaxBytes: int64(cfg.SegCacheMaxMB) << 20,
+			SpillDir: cfg.SegCacheSpillDir,
+			NodeID:   cfg.NodeID,
+		})
 		if err != nil {
 			if ownsBus {
 				_ = eventBus.Close()
@@ -670,9 +678,18 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	})
 
 	httpStats := newHTTPMetrics()
-	var pgPoolStats adminapi.PGPoolStatsProvider
+	var (
+		pgPoolStats   adminapi.PGPoolStatsProvider
+		healthChecker func(ctx context.Context) error
+	)
 	if deps.Pools != nil {
 		pgPoolStats = pgPoolStatsAdapter{pools: deps.Pools}
+		if deps.Pools.Foreground != nil {
+			fgPool := deps.Pools.Foreground
+			healthChecker = func(ctx context.Context) error {
+				return fgPool.Ping(ctx)
+			}
+		}
 	}
 
 	adminAPIHandler := adminapi.NewHandler(adminapi.Config{
@@ -705,6 +722,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		IndexBlobStats:     indexBlobStatsAdapter{svc: mediaPlaneSvc},
 		ComputeRouterStats: computeRouterStatsAdapter{router: cRouter},
 		Diagnostics:        diagnostics,
+		HealthChecker:      healthChecker,
 		Now:                nowFn,
 	})
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	runtimemetrics "runtime/metrics"
 	"sort"
 	"strconv"
 	"strings"
@@ -630,19 +631,38 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 		fmt.Fprintf(&sb, "goby_compute_owner_local_total %d\n", crStats.Local)
 	}
 
-	var memStats runtime.MemStats
-	runtime.ReadMemStats(&memStats)
+	samples := []runtimemetrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/gc/cycles/total:gc-cycles"},
+	}
+	runtimemetrics.Read(samples)
+	var heapAllocBytes, memoryTotalBytes, gcCycles uint64
+	if samples[0].Value.Kind() == runtimemetrics.KindUint64 {
+		heapAllocBytes = samples[0].Value.Uint64()
+	}
+	if samples[1].Value.Kind() == runtimemetrics.KindUint64 {
+		memoryTotalBytes = samples[1].Value.Uint64()
+	}
+	if samples[2].Value.Kind() == runtimemetrics.KindUint64 {
+		gcCycles = samples[2].Value.Uint64()
+	}
+
 	sb.WriteString("# HELP goby_go_goroutines Current number of active Go goroutines.\n")
 	sb.WriteString("# TYPE goby_go_goroutines gauge\n")
 	fmt.Fprintf(&sb, "goby_go_goroutines %d\n", runtime.NumGoroutine())
 
 	sb.WriteString("# HELP goby_go_heap_alloc_bytes Current bytes of allocated heap objects.\n")
 	sb.WriteString("# TYPE goby_go_heap_alloc_bytes gauge\n")
-	fmt.Fprintf(&sb, "goby_go_heap_alloc_bytes %d\n", memStats.HeapAlloc)
+	fmt.Fprintf(&sb, "goby_go_heap_alloc_bytes %d\n", heapAllocBytes)
+
+	sb.WriteString("# HELP goby_go_memory_total_bytes Total bytes of memory mapped by the Go runtime.\n")
+	sb.WriteString("# TYPE goby_go_memory_total_bytes gauge\n")
+	fmt.Fprintf(&sb, "goby_go_memory_total_bytes %d\n", memoryTotalBytes)
 
 	sb.WriteString("# HELP goby_go_gc_cycles_total Total completed Go garbage collection cycles.\n")
 	sb.WriteString("# TYPE goby_go_gc_cycles_total counter\n")
-	fmt.Fprintf(&sb, "goby_go_gc_cycles_total %d\n", memStats.NumGC)
+	fmt.Fprintf(&sb, "goby_go_gc_cycles_total %d\n", gcCycles)
 
 	sb.WriteString("# EOF\n")
 
