@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 8 {
-		t.Fatalf("expected 8 migrations (v1..v8), got %d", len(migrations))
+	if len(migrations) != 9 {
+		t.Fatalf("expected 9 migrations (v1..v9), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -48,6 +48,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[8].Name != "0008_wave2_decouple_media_assets.sql" {
 		t.Fatalf("unexpected v8 migration name %q", byVersion[8].Name)
 	}
+	if byVersion[9].Name != "0009_wave3_cluster_leases.sql" {
+		t.Fatalf("unexpected v9 migration name %q", byVersion[9].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -57,6 +60,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV6 := byVersion[6].SQL
 	sqlV7 := byVersion[7].SQL
 	sqlV8 := byVersion[8].SQL
+	sqlV9 := byVersion[9].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -190,6 +194,22 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		if !strings.Contains(sqlV8, mustContain) {
 			t.Errorf("migration v8 missing required clause %q", mustContain)
 		}
+	}
+
+	// Verify Wave 3 PR-M4 dynamic cluster peer leases in v9.
+	for _, mustContain := range []string{
+		"CREATE TABLE IF NOT EXISTS cluster_nodes",
+		"node_id           TEXT PRIMARY KEY",
+		"internal_url      TEXT NOT NULL",
+		"lease_until       TIMESTAMPTZ NOT NULL",
+		"CREATE INDEX IF NOT EXISTS cluster_nodes_lease_until_idx",
+	} {
+		if !strings.Contains(sqlV9, mustContain) {
+			t.Errorf("migration v9 missing required clause %q", mustContain)
+		}
+	}
+	if nonIdempotentIdx.MatchString(sqlV9) {
+		t.Errorf("migration v9 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 

@@ -43,9 +43,10 @@ type Config struct {
 	Version           string
 	Platform          string
 	PlatformVersion   string
-	TicketTTL         time.Duration
-	ServerVideoCodecs []string
-	GridDurationMS    int64
+	TicketTTL                 time.Duration
+	ServerVideoCodecs         []string
+	ServerVideoCodecsProvider func() []string
+	GridDurationMS            int64
 	Now               func() time.Time
 
 	Identity       *identity.Service

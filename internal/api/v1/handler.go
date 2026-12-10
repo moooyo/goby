@@ -34,9 +34,10 @@ type Config struct {
 	MediaPlane        *mediaplane.Service
 	Workers           *compute.WorkerRegistry
 	WorkerAuth        *workerwire.Authenticator
-	Diagnostics       *playback.DecisionLog
-	ServerVideoCodecs []string
-	GridDurationMS    int64
+	Diagnostics               *playback.DecisionLog
+	ServerVideoCodecs         []string
+	ServerVideoCodecsProvider func() []string
+	GridDurationMS            int64
 	TicketTTL         time.Duration
 	SessionTTL        time.Duration
 	Now               func() time.Time
@@ -51,9 +52,10 @@ type Handler struct {
 	mediaPlane        *mediaplane.Service
 	workers           *compute.WorkerRegistry
 	workerAuth        *workerwire.Authenticator
-	diagnostics       *playback.DecisionLog
-	serverVideoCodecs []string
-	gridDurationMS    int64
+	diagnostics               *playback.DecisionLog
+	serverVideoCodecs         []string
+	serverVideoCodecsProvider func() []string
+	gridDurationMS            int64
 	ticketTTL         time.Duration
 	sessionTTL        time.Duration
 	now               func() time.Time
@@ -88,9 +90,10 @@ func NewHandler(cfg Config) *Handler {
 		mediaPlane:        cfg.MediaPlane,
 		workers:           cfg.Workers,
 		workerAuth:        cfg.WorkerAuth,
-		diagnostics:       cfg.Diagnostics,
-		serverVideoCodecs: append([]string(nil), cfg.ServerVideoCodecs...),
-		gridDurationMS:    cfg.GridDurationMS,
+		diagnostics:               cfg.Diagnostics,
+		serverVideoCodecs:         append([]string(nil), cfg.ServerVideoCodecs...),
+		serverVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
+		gridDurationMS:            cfg.GridDurationMS,
 		ticketTTL:         ticketTTL,
 		sessionTTL:        sessionTTL,
 		now:               nowFn,

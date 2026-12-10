@@ -9,20 +9,46 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/moooyo/goby/internal/platform/s3client"
 )
 
+const (
+	defaultS3UploadQueueSize = 128
+	defaultS3UploadWorkers   = 4
+	defaultS3UploadTimeout   = 30 * time.Second
+	deletePrefixBatchSize    = 500
+)
+
 var _ Store = (*TieredStore)(nil)
+
+type tieredUploadTask struct {
+	key    SegmentKey
+	keyStr string
+	data   []byte
+}
 
 // TieredStore combines a fast local L1 RingStore (RAM + optional NVMe spill)
 // with a shared S3/MinIO L2 object store so homogeneous cluster nodes reuse
-// immutable CMAF segments without duplicate FFmpeg transcoding.
+// immutable CMAF segments without duplicate FFmpeg transcoding. L2 write-through
+// uploads run asynchronously on a bounded worker pool so S3 latency never
+// stalls hot segment delivery.
 type TieredStore struct {
 	l1     *RingStore
 	s3     *s3client.Client
 	prefix string
+
+	uploadCh      chan tieredUploadTask
+	pendingMu     sync.Mutex
+	pending       map[string]struct{}
+	uploadPending int64
+	uploadIdleCh  chan struct{}
+	closed        atomic.Bool
+	closeOnce     sync.Once
+	workerWG      sync.WaitGroup
 
 	l2Hits   atomic.Int64
 	l2Writes atomic.Int64
@@ -41,11 +67,21 @@ func NewTieredStore(l1 *RingStore, s3 *s3client.Client, prefix string) (*TieredS
 			return nil, err
 		}
 	}
-	return &TieredStore{
-		l1:     l1,
-		s3:     s3,
-		prefix: strings.Trim(strings.TrimSpace(prefix), "/"),
-	}, nil
+	idleCh := make(chan struct{})
+	close(idleCh)
+	st := &TieredStore{
+		l1:           l1,
+		s3:           s3,
+		prefix:       strings.Trim(strings.TrimSpace(prefix), "/"),
+		uploadCh:     make(chan tieredUploadTask, defaultS3UploadQueueSize),
+		pending:      make(map[string]struct{}, defaultS3UploadQueueSize),
+		uploadIdleCh: idleCh,
+	}
+	for i := 0; i < defaultS3UploadWorkers; i++ {
+		st.workerWG.Add(1)
+		go st.runUploadWorker()
+	}
+	return st, nil
 }
 
 // Get checks L1 first (0 network RTT). On L1 miss, it fetches from L2 S3,
@@ -65,8 +101,9 @@ func (s *TieredStore) Get(ctx context.Context, key SegmentKey) ([]byte, error) {
 	return data, nil
 }
 
-// Put stores an immutable segment in L1 and writes it through to L2 S3 with
-// a precomputed SHA-256 payload digest so peer nodes immediately observe it.
+// Put stores an immutable segment in L1 and enqueues an asynchronous bounded
+// write-through upload to L2 S3 so hot segment delivery is never stalled by
+// object-store latency or backpressure.
 func (s *TieredStore) Put(ctx context.Context, key SegmentKey, data []byte) error {
 	if len(data) == 0 {
 		return errors.New("segcache: empty segment")
@@ -74,13 +111,14 @@ func (s *TieredStore) Put(ctx context.Context, key SegmentKey, data []byte) erro
 	if err := s.l1.Put(ctx, key, data); err != nil {
 		return err
 	}
-	return s.putToL2(ctx, key, data)
+	s.enqueueL2Upload(key, data)
+	return nil
 }
 
 // GetOrCompute checks L1 first, then coalesces concurrent callers via
 // reference-counted singleflight. Inside the coalesced flight, it checks L2 S3
-// before invoking compute; on L2 miss it invokes compute and writes through to
-// both L1 and L2 S3.
+// before invoking compute; on L2 miss it invokes compute and enqueues an
+// asynchronous L2 write-through upload.
 func (s *TieredStore) GetOrCompute(ctx context.Context, key SegmentKey, compute func(context.Context) ([]byte, error)) ([]byte, error) {
 	return s.l1.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		if data, err := s.getFromL2(computeCtx, key); err == nil && len(data) > 0 {
@@ -93,28 +131,83 @@ func (s *TieredStore) GetOrCompute(ctx context.Context, key SegmentKey, compute 
 		if err != nil || len(data) == 0 {
 			return data, err
 		}
-		_ = s.putToL2(computeCtx, key, data)
+		s.enqueueL2Upload(key, data)
 		return data, nil
 	})
 }
 
+// WaitUploads blocks until all currently queued and in-flight asynchronous S3
+// uploads reach idle or ctx expires. Safe for concurrent calls alongside Put.
+func (s *TieredStore) WaitUploads(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.pendingMu.Lock()
+	if s.uploadPending == 0 {
+		s.pendingMu.Unlock()
+		return nil
+	}
+	ch := s.uploadIdleCh
+	s.pendingMu.Unlock()
+
+	if ctx == nil {
+		<-ch
+		return nil
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close drains all queued asynchronous S3 uploads and stops background upload
+// workers cleanly.
+func (s *TieredStore) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		s.pendingMu.Lock()
+		s.closed.Store(true)
+		close(s.uploadCh)
+		s.pendingMu.Unlock()
+		s.workerWG.Wait()
+	})
+	return nil
+}
+
 // DeletePrefix deletes all segments for (assetID, mediaRevision) from both L1
-// and L2 S3 under <prefix>/segments/a<assetID>/r<mediaRev>/.
+// and L2 S3 under <prefix>/segments/a<assetID>/r<mediaRev>/ in bounded batches
+// instead of buffering all keys in memory first.
 func (s *TieredStore) DeletePrefix(ctx context.Context, assetID int64, mediaRevision int32) error {
 	l1Err := s.l1.DeletePrefix(ctx, assetID, mediaRevision)
 
 	prefix := s.objectPrefix(assetID, mediaRevision)
-	var keys []string
+	batch := make([]string, 0, deletePrefixBatchSize)
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := s.s3.DeleteObjects(ctx, batch); err != nil {
+			return err
+		}
+		batch = batch[:0]
+		return nil
+	}
+
 	if err := s.s3.ListObjectsV2(ctx, prefix, func(obj s3client.ObjectInfo) error {
-		keys = append(keys, obj.Key)
+		batch = append(batch, obj.Key)
+		if len(batch) >= deletePrefixBatchSize {
+			return flush()
+		}
 		return nil
 	}); err != nil && !errors.Is(err, s3client.ErrNotFound) {
 		return err
 	}
-	if len(keys) > 0 {
-		if err := s.s3.DeleteObjects(ctx, keys); err != nil {
-			return err
-		}
+	if err := flush(); err != nil {
+		return err
 	}
 	return l1Err
 }
@@ -125,6 +218,53 @@ func (s *TieredStore) Stats() Stats {
 	st.L2Hits = s.l2Hits.Load()
 	st.L2Writes = s.l2Writes.Load()
 	return st
+}
+
+func (s *TieredStore) enqueueL2Upload(key SegmentKey, data []byte) {
+	if s.closed.Load() || len(data) == 0 {
+		return
+	}
+	k := key.String()
+	s.pendingMu.Lock()
+	if s.closed.Load() {
+		s.pendingMu.Unlock()
+		return
+	}
+	if _, dup := s.pending[k]; dup {
+		s.pendingMu.Unlock()
+		return
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	task := tieredUploadTask{key: key, keyStr: k, data: cp}
+	select {
+	case s.uploadCh <- task:
+		s.pending[k] = struct{}{}
+		if s.uploadPending == 0 {
+			s.uploadIdleCh = make(chan struct{})
+		}
+		s.uploadPending++
+	default:
+		// Bounded upload queue saturated; drop cleanly without stalling hot segment delivery.
+	}
+	s.pendingMu.Unlock()
+}
+
+func (s *TieredStore) runUploadWorker() {
+	defer s.workerWG.Done()
+	for task := range s.uploadCh {
+		upCtx, cancel := context.WithTimeout(context.Background(), defaultS3UploadTimeout)
+		_ = s.putToL2(upCtx, task.key, task.data)
+		cancel()
+
+		s.pendingMu.Lock()
+		delete(s.pending, task.keyStr)
+		s.uploadPending--
+		if s.uploadPending == 0 {
+			close(s.uploadIdleCh)
+		}
+		s.pendingMu.Unlock()
+	}
 }
 
 func (s *TieredStore) objectPrefix(assetID int64, mediaRevision int32) string {

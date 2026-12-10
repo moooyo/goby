@@ -151,9 +151,12 @@ func TestImageQuantizationSingleflightAndTwoTierCache(t *testing.T) {
 		}
 	}
 
-	// Verify L2 segcache was populated.
-	if st := segStore.Stats(); st.Entries < 1 {
-		t.Fatalf("expected L2 segcache to be populated, stats=%+v", st)
+	// Verify dedicated L2 image cache was populated while video segStore remained untouched.
+	if st := svc.imageL2.Stats(); st.Entries < 1 {
+		t.Fatalf("expected dedicated imageL2 cache to be populated, stats=%+v", st)
+	}
+	if st := segStore.Stats(); st.Entries != 0 {
+		t.Fatalf("expected video segStore to remain untouched by image resizing, stats=%+v", st)
 	}
 
 	// Clear L1 cache to prove L2 serves subsequent request with zero re-decode!
@@ -362,3 +365,145 @@ func TestServeImageRejectsPNGPixelBomb(t *testing.T) {
 		t.Fatalf("HTTP GET PNG pixel bomb status = %d, want 400", httpRec.Code)
 	}
 }
+
+func TestImagingL2IsolationNeverEvictsVideoSegments(t *testing.T) {
+	ctx := context.Background()
+	blobStore := blob.NewMemoryStore()
+
+	// Tightly bounded video segment cache holding 4 x 2 KiB video segments (8 KiB total).
+	videoSegCache, err := segcache.NewRingStore(8<<10, "")
+	if err != nil {
+		t.Fatalf("NewRingStore video: %v", err)
+	}
+	var videoKeys []segcache.SegmentKey
+	for i := 0; i < 4; i++ {
+		k := segcache.SegmentKey{AssetID: 100, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: i}
+		videoKeys = append(videoKeys, k)
+		if err := videoSegCache.Put(ctx, k, bytes.Repeat([]byte{byte(0xA0 + i)}, 2048)); err != nil {
+			t.Fatalf("videoSegCache.Put %d: %v", i, err)
+		}
+	}
+
+	svc, err := NewService(Config{
+		Signer:          newTestSigner(t),
+		Blobs:           blobStore,
+		Segments:        videoSegCache,
+		ImageL2MaxBytes: 16 << 10, // intentionally small image L2 to force heavy image evictions
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Resize 12 distinct posters across multiple bucket widths, far exceeding both
+	// videoSegCache (8 KiB) and ImageL2MaxBytes (16 KiB).
+	for i := 0; i < 12; i++ {
+		poster := makeTestPNG(t, 800, 600, color.RGBA{R: uint8(10 + i*15), G: uint8(50 + i*10), B: uint8(100 + i*8), A: 255})
+		key, _, err := blobStore.Put(ctx, bytes.NewReader(poster))
+		if err != nil {
+			t.Fatalf("blobStore.Put poster %d: %v", i, err)
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/media/v1/images/"+key+"?w=480", nil)
+		if err := svc.ServeImage(ctx, rec, req, ImageRequest{BlobKey: key, MaxWidth: 480}); err != nil {
+			t.Fatalf("ServeImage %d: %v", i, err)
+		}
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("ServeImage %d status=%d len=%d", i, rec.Code, rec.Body.Len())
+		}
+	}
+
+	// Every single video segment must still be resident in videoSegCache with 0 evictions.
+	if st := videoSegCache.Stats(); st.Entries != 4 || st.UsedBytes != 8192 {
+		t.Fatalf("videoSegCache was perturbed by poster resizing: %+v", st)
+	}
+	for i, k := range videoKeys {
+		got, err := videoSegCache.Get(ctx, k)
+		if err != nil || len(got) != 2048 || got[0] != byte(0xA0+i) {
+			t.Fatalf("video segment %d evicted or corrupted: len=%d err=%v", i, len(got), err)
+		}
+	}
+}
+
+func TestDownscaleAreaRowMajorFloat32Accuracy(t *testing.T) {
+	// 1. Solid color preservation on non-power-of-two odd aspect ratio.
+	solid := image.NewRGBA(image.Rect(0, 0, 503, 317))
+	wantColor := color.RGBA{R: 123, G: 77, B: 211, A: 255}
+	for y := 0; y < 317; y++ {
+		for x := 0; x < 503; x++ {
+			solid.SetRGBA(x, y, wantColor)
+		}
+	}
+	outSolid := downscaleArea(solid, 137, 89)
+	if outSolid.Bounds().Dx() != 137 || outSolid.Bounds().Dy() != 89 {
+		t.Fatalf("solid bounds = %v, want 137x89", outSolid.Bounds())
+	}
+	for y := 0; y < 89; y++ {
+		for x := 0; x < 137; x++ {
+			got := outSolid.RGBAAt(x, y)
+			if got != wantColor {
+				t.Fatalf("solid pixel (%d,%d) = %+v, want %+v", x, y, got, wantColor)
+			}
+		}
+	}
+
+	// 2. Exact 2x2 area averaging on a 4-quadrant block image (tests box integration).
+	blocks := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			if (x+y)%2 == 0 {
+				blocks.SetRGBA(x, y, color.RGBA{R: 200, G: 100, B: 40, A: 255})
+			} else {
+				blocks.SetRGBA(x, y, color.RGBA{R: 40, G: 200, B: 120, A: 255})
+			}
+		}
+	}
+	outBlocks := downscaleArea(blocks, 2, 2)
+	if outBlocks.Bounds().Dx() != 2 || outBlocks.Bounds().Dy() != 2 {
+		t.Fatalf("blocks bounds = %v, want 2x2", outBlocks.Bounds())
+	}
+	wantAvg := color.RGBA{R: 120, G: 150, B: 80, A: 255}
+	for y := 0; y < 2; y++ {
+		for x := 0; x < 2; x++ {
+			got := outBlocks.RGBAAt(x, y)
+			if got != wantAvg {
+				t.Fatalf("block avg (%d,%d) = %+v, want %+v", x, y, got, wantAvg)
+			}
+		}
+	}
+
+	// 3. Non-zero-origin sub-image gradient downscale accuracy.
+	big := image.NewRGBA(image.Rect(0, 0, 300, 200))
+	for y := 0; y < 200; y++ {
+		for x := 0; x < 300; x++ {
+			big.SetRGBA(x, y, color.RGBA{
+				R: uint8(x * 255 / 299),
+				G: uint8(y * 255 / 199),
+				B: 128,
+				A: 255,
+			})
+		}
+	}
+	sub := big.SubImage(image.Rect(20, 10, 260, 170))
+	outSub := downscaleArea(sub, 60, 40)
+	if outSub.Bounds().Dx() != 60 || outSub.Bounds().Dy() != 40 {
+		t.Fatalf("sub bounds = %v, want 60x40", outSub.Bounds())
+	}
+	// Verify monotonic horizontal R ramp and vertical G ramp with constant B=128.
+	prevR := outSub.RGBAAt(0, 20).R
+	for x := 1; x < 60; x++ {
+		c := outSub.RGBAAt(x, 20)
+		if c.R < prevR || c.B != 128 || c.A != 255 {
+			t.Fatalf("sub gradient horizontal anomaly at x=%d: prevR=%d got=%+v", x, prevR, c)
+		}
+		prevR = c.R
+	}
+	prevG := outSub.RGBAAt(30, 0).G
+	for y := 1; y < 40; y++ {
+		c := outSub.RGBAAt(30, y)
+		if c.G < prevG || c.B != 128 || c.A != 255 {
+			t.Fatalf("sub gradient vertical anomaly at y=%d: prevG=%d got=%+v", y, prevG, c)
+		}
+		prevG = c.G
+	}
+}
+

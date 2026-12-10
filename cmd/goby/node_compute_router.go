@@ -60,11 +60,16 @@ func isForwardedComputeHop(ctx context.Context) bool {
 	return v
 }
 
-// computeOwnerKey constructs the canonical stream-level ownership key so that
-// sequential playback (seg/0..EOF) and continuous seeks stay pinned to one
-// primary Compute Owner node with uninterrupted lookahead and instant slot reuse.
+// computeOwnerKey constructs the canonical stream-level ownership key shared
+// with segcache.PeerStore so Compute Owner == Segment Owner, keeping sequential
+// playback (seg/0..EOF) and continuous seeks pinned to one primary owner node.
 func computeOwnerKey(assetID int64, mediaRev int32, profileHash, track string) string {
-	return fmt.Sprintf("stream:%d:%d:%s:%s", assetID, mediaRev, profileHash, track)
+	return segcache.StreamOwnerKey(segcache.SegmentKey{
+		AssetID:       assetID,
+		MediaRevision: mediaRev,
+		ProfileHash:   profileHash,
+		Track:         track,
+	})
 }
 
 // internalComputeSegmentRequest is the compact zero-media-byte JSON payload

@@ -186,6 +186,8 @@ type Config struct {
 	Revocations             RevocationChecker
 	Assets                  AssetResolver
 	Segments                segcache.Store
+	ImageL2Cache            segcache.Store // optional dedicated L2 image cache; defaults to an isolated bounded RingStore
+	ImageL2MaxBytes         int64          // defaults to 64 MiB when ImageL2Cache is nil
 	Blobs                   blob.Store
 	Transcoder              TranscodeProvider
 	IndexCacheMaxItems      int
@@ -204,6 +206,7 @@ type Service struct {
 	revocations  RevocationChecker
 	assets       AssetResolver
 	segments     segcache.Store
+	imageL2      segcache.Store
 	blobs        blob.Store
 	transcoder   TranscodeProvider
 	gridMS       int64
@@ -219,7 +222,8 @@ type Service struct {
 	indexBlobCorrupt atomic.Uint64
 }
 
-// NewService constructs a Service with bounded index caching and segment storage.
+// NewService constructs a Service with bounded index caching, isolated image L2
+// caching, and video segment storage.
 func NewService(cfg Config) (*Service, error) {
 	if cfg.Signer == nil {
 		return nil, errors.New("mediaplane: ticket signer is required")
@@ -228,6 +232,18 @@ func NewService(cfg Config) (*Service, error) {
 	if segStore == nil {
 		var err error
 		segStore, err = segcache.NewRingStore(256<<20, "")
+		if err != nil {
+			return nil, err
+		}
+	}
+	imageL2 := cfg.ImageL2Cache
+	if imageL2 == nil {
+		imgMaxBytes := cfg.ImageL2MaxBytes
+		if imgMaxBytes <= 0 {
+			imgMaxBytes = defaultImageL2CacheBytes
+		}
+		var err error
+		imageL2, err = segcache.NewRingStore(imgMaxBytes, "")
 		if err != nil {
 			return nil, err
 		}
@@ -245,6 +261,7 @@ func NewService(cfg Config) (*Service, error) {
 		revocations:    cfg.Revocations,
 		assets:         cfg.Assets,
 		segments:       segStore,
+		imageL2:        imageL2,
 		blobs:          cfg.Blobs,
 		transcoder:     cfg.Transcoder,
 		gridMS:         gridMS,

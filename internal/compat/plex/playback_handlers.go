@@ -623,6 +623,10 @@ func (a *Adapter) planUniversalTranscode(
 		}
 	}
 
+	serverVideoCodecs := a.cfg.ServerVideoCodecs
+	if a.cfg.ServerVideoCodecsProvider != nil {
+		serverVideoCodecs = a.cfg.ServerVideoCodecsProvider()
+	}
 	planStart := time.Now()
 	plan, err := playback.Plan(playback.PlanRequest{
 		Asset:             desc,
@@ -631,7 +635,7 @@ func (a *Adapter) planUniversalTranscode(
 		PreferredSubIdx:   prefSub,
 		UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
 		AllowTranscode:    principal.User.AllowTranscode,
-		ServerVideoCodecs: a.cfg.ServerVideoCodecs,
+		ServerVideoCodecs: serverVideoCodecs,
 		GridDurationMS:    a.cfg.GridDurationMS,
 	})
 	if err != nil {

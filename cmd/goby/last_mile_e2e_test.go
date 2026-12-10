@@ -834,7 +834,8 @@ func TestNodePeerSegmentFetchAndScheduleForwarding(t *testing.T) {
 	}
 	var ownedByA int64
 	for id := int64(1); id < 200; id++ {
-		if peerStoreB.OwnerURL(id) == srvA.URL {
+		probeKey := segcache.SegmentKey{AssetID: id, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: 2}
+		if peerStoreB.OwnerURL(probeKey) == srvA.URL {
 			ownedByA = id
 			break
 		}

@@ -93,10 +93,11 @@ func TestPeerStoreWriteThroughReplicationToOwner(t *testing.T) {
 		t.Fatalf("NewPeerStore C: %v", err)
 	}
 
-	// Find an asset deterministically owned by Node A.
+	// Find a stream deterministically owned by Node A.
 	var assetOwnedByA int64 = -1
 	for id := int64(1); id <= 2000; id++ {
-		if peerA.OwnerURL(id) == srvA.URL {
+		probeKey := SegmentKey{AssetID: id, MediaRevision: 1, ProfileHash: "1080p-8m-h264", Track: "video", Index: 0}
+		if peerA.OwnerURL(probeKey) == srvA.URL {
 			assetOwnedByA = id
 			break
 		}
@@ -340,7 +341,8 @@ func TestPeerStoreCircuitBreakerTripsFastFailsAndRecovers(t *testing.T) {
 
 	var assetOwnedByA int64 = -1
 	for id := int64(1); id <= 2000; id++ {
-		if peerB.OwnerURL(id) == srvA.URL {
+		probeKey := SegmentKey{AssetID: id, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+		if peerB.OwnerURL(probeKey) == srvA.URL {
 			assetOwnedByA = id
 			break
 		}
@@ -455,3 +457,105 @@ func TestPeerStoreCircuitBreakerTripsFastFailsAndRecovers(t *testing.T) {
 		t.Fatalf("expected exactly 1 concurrent half-open probe, got %d", delta)
 	}
 }
+
+func TestPeerStoreUnifiedStreamKeyAndBackupOwnerFailover(t *testing.T) {
+	auth := newTestAuthenticator(t, "0123456789abcdef0123456789abcdef-failover-secret")
+
+	localA, _ := NewRingStore(4<<20, "")
+	localB, _ := NewRingStore(4<<20, "")
+	localC, _ := NewRingStore(4<<20, "")
+
+	var peerA, peerB, peerC *PeerStore
+	var failA atomic.Bool
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failA.Load() {
+			http.Error(w, "primary down", http.StatusBadGateway)
+			return
+		}
+		peerA.ServeInternalSegment(w, r)
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerB.ServeInternalSegment(w, r)
+	}))
+	defer srvB.Close()
+
+	srvC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerC.ServeInternalSegment(w, r)
+	}))
+	defer srvC.Close()
+
+	allPeers := []string{srvA.URL, srvB.URL, srvC.URL}
+	var err error
+	peerA, err = NewPeerStore(localA, PeerConfig{SelfURL: srvA.URL, PeerURLs: allPeers, Auth: auth, NodeID: "node-a", HTTPClient: srvA.Client(), BreakerThreshold: 1})
+	if err != nil {
+		t.Fatalf("NewPeerStore A: %v", err)
+	}
+	peerB, err = NewPeerStore(localB, PeerConfig{SelfURL: srvB.URL, PeerURLs: allPeers, Auth: auth, NodeID: "node-b", HTTPClient: srvB.Client(), BreakerThreshold: 1})
+	if err != nil {
+		t.Fatalf("NewPeerStore B: %v", err)
+	}
+	peerC, err = NewPeerStore(localC, PeerConfig{SelfURL: srvC.URL, PeerURLs: allPeers, Auth: auth, NodeID: "node-c", HTTPClient: srvC.Client(), BreakerThreshold: 1})
+	if err != nil {
+		t.Fatalf("NewPeerStore C: %v", err)
+	}
+
+	// Verify StreamOwnerKey matches computeRouter canonical format "stream:<assetID>:<mediaRev>:<profileHash>:<track>".
+	sampleKey := SegmentKey{AssetID: 42, MediaRevision: 3, ProfileHash: "1080p-8m", Track: "video", Index: 9}
+	if got := StreamOwnerKey(sampleKey); got != "stream:42:3:1080p-8m:video" {
+		t.Fatalf("StreamOwnerKey = %q, want stream:42:3:1080p-8m:video", got)
+	}
+	// All segments of the same stream map to the exact same owner URL.
+	initSameStream := sampleKey
+	initSameStream.Index = -1
+	if peerB.OwnerURL(sampleKey) != peerB.OwnerURL(initSameStream) {
+		t.Fatalf("init and media segments of same stream mapped to different owners: %q vs %q",
+			peerB.OwnerURL(sampleKey), peerB.OwnerURL(initSameStream))
+	}
+
+	// Find a stream whose primary owner is srvA and clockwise backup owner is srvC.
+	var targetKey SegmentKey
+	found := false
+	for id := int64(1); id <= 4000; id++ {
+		k := SegmentKey{AssetID: id, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: 0}
+		owners := peerB.ring.OwnersForKey(StreamOwnerKey(k), 2)
+		if len(owners) == 2 && owners[0] == srvA.URL && owners[1] == srvC.URL {
+			targetKey = k
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("failed to locate stream with primary=srvA and backup=srvC")
+	}
+
+	// Seed backup owner C with the segment (e.g. after compute failover ran on C).
+	ctx := context.Background()
+	wantPayload := []byte("backup-owner-segment-payload")
+	if err := localC.Put(ctx, targetKey, wantPayload); err != nil {
+		t.Fatalf("localC.Put: %v", err)
+	}
+
+	// 1) Primary returns HTTP 502: peerB must fail over to backup owner C in the same Get!
+	failA.Store(true)
+	got, err := peerB.Get(ctx, targetKey)
+	if err != nil || !bytes.Equal(got, wantPayload) {
+		t.Fatalf("peerB.Get failover on 502 = (%q, %v), want %q", string(got), err, string(wantPayload))
+	}
+
+	// 2) Primary's circuit is now OPEN (threshold=1): next key on the same stream must
+	// skip primary immediately and fetch from backup owner C via HealthyOwnersForKey.
+	targetKey2 := targetKey
+	targetKey2.Index = 1
+	wantPayload2 := []byte("backup-owner-open-circuit-payload")
+	if err := localC.Put(ctx, targetKey2, wantPayload2); err != nil {
+		t.Fatalf("localC.Put 2: %v", err)
+	}
+	got2, err := peerB.Get(ctx, targetKey2)
+	if err != nil || !bytes.Equal(got2, wantPayload2) {
+		t.Fatalf("peerB.Get failover on open circuit = (%q, %v), want %q", string(got2), err, string(wantPayload2))
+	}
+}
+

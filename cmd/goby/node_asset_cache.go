@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -165,14 +166,16 @@ const (
 )
 
 type cachedAssetEntry struct {
+	assetID int64
 	meta    mediaplane.AssetMeta
 	backend storage.Backend
+	el      *list.Element
 }
 
 type assetCacheShard struct {
 	mu    sync.RWMutex
-	items map[int64]cachedAssetEntry
-	order []int64
+	items map[int64]*cachedAssetEntry
+	order *list.List // front = newest, back = oldest
 }
 
 type pgAssetResolver struct {
@@ -187,7 +190,8 @@ func newPGAssetResolver(pool *pgxpool.Pool, storageCache *pgStorageCache) *pgAss
 		storage: storageCache,
 	}
 	for i := range r.shards {
-		r.shards[i].items = make(map[int64]cachedAssetEntry, 64)
+		r.shards[i].items = make(map[int64]*cachedAssetEntry, 64)
+		r.shards[i].order = list.New()
 	}
 	return r
 }
@@ -200,13 +204,60 @@ func (r *pgAssetResolver) shard(assetID int64) *assetCacheShard {
 	return &r.shards[h&(assetCacheShards-1)]
 }
 
+func (r *pgAssetResolver) putCached(assetID int64, meta mediaplane.AssetMeta, backend storage.Backend) {
+	if r == nil || assetID <= 0 {
+		return
+	}
+	sh := r.shard(assetID)
+	sh.mu.Lock()
+	if sh.items == nil {
+		sh.items = make(map[int64]*cachedAssetEntry, 64)
+	}
+	if sh.order == nil {
+		sh.order = list.New()
+	}
+	if existing, exists := sh.items[assetID]; exists {
+		existing.meta = meta
+		existing.backend = backend
+		if existing.el != nil {
+			sh.order.MoveToFront(existing.el)
+		} else {
+			existing.el = sh.order.PushFront(existing)
+		}
+	} else {
+		for len(sh.items) >= assetCachePerShrd {
+			back := sh.order.Back()
+			if back == nil {
+				break
+			}
+			evict := back.Value.(*cachedAssetEntry)
+			sh.order.Remove(back)
+			delete(sh.items, evict.assetID)
+		}
+		ent := &cachedAssetEntry{
+			assetID: assetID,
+			meta:    meta,
+			backend: backend,
+		}
+		ent.el = sh.order.PushFront(ent)
+		sh.items[assetID] = ent
+	}
+	sh.mu.Unlock()
+}
+
 func (r *pgAssetResolver) InvalidateAsset(assetID int64) {
 	if r == nil || assetID <= 0 {
 		return
 	}
 	sh := r.shard(assetID)
 	sh.mu.Lock()
-	delete(sh.items, assetID)
+	if ent, ok := sh.items[assetID]; ok {
+		if sh.order != nil && ent.el != nil {
+			sh.order.Remove(ent.el)
+			ent.el = nil
+		}
+		delete(sh.items, assetID)
+	}
 	sh.mu.Unlock()
 }
 
@@ -219,6 +270,10 @@ func (r *pgAssetResolver) InvalidateLibrary(libraryID int64) {
 		sh.mu.Lock()
 		for id, ent := range sh.items {
 			if ent.meta.LibraryID == libraryID {
+				if sh.order != nil && ent.el != nil {
+					sh.order.Remove(ent.el)
+					ent.el = nil
+				}
 				delete(sh.items, id)
 			}
 		}
@@ -234,7 +289,9 @@ func (r *pgAssetResolver) InvalidateAll() {
 		sh := &r.shards[i]
 		sh.mu.Lock()
 		clear(sh.items)
-		sh.order = sh.order[:0]
+		if sh.order != nil {
+			sh.order.Init()
+		}
 		sh.mu.Unlock()
 	}
 }
@@ -408,20 +465,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 		return mediaplane.AssetMeta{}, nil, err
 	}
 
-	sh.mu.Lock()
-	if sh.items == nil {
-		sh.items = make(map[int64]cachedAssetEntry, 64)
-	}
-	if _, exists := sh.items[assetID]; !exists {
-		if len(sh.items) >= assetCachePerShrd && len(sh.order) > 0 {
-			evictID := sh.order[0]
-			sh.order = sh.order[1:]
-			delete(sh.items, evictID)
-		}
-		sh.order = append(sh.order, assetID)
-	}
-	sh.items[assetID] = cachedAssetEntry{meta: meta, backend: backend}
-	sh.mu.Unlock()
+	r.putCached(assetID, meta, backend)
 
 	return meta, backend, nil
 }

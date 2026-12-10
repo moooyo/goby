@@ -99,9 +99,10 @@ services:
       GOBY_HW_BACKEND: ${GOBY_HW_BACKEND:-software}
       GOBY_HW_DEVICE: ${GOBY_HW_DEVICE:-}
       GOBY_TRANSCODE_GRID_MS: ${GOBY_TRANSCODE_GRID_MS:-4000}
-      # Multi-replica HA with LAN Peer-Fetch requires a unique per-replica addressable
-      # GOBY_INTERNAL_URL (e.g. per-pod IP/DNS or dedicated goby-1/goby-2 services) so
-      # peer-fetch does not loop back to a shared load-balanced service VIP.
+      # Multi-replica HA with LAN Peer-Fetch and Compute Owner routing discovers peers
+      # dynamically via PostgreSQL cluster_nodes leases when each replica advertises a
+      # unique addressable GOBY_INTERNAL_URL (e.g. per-pod IP/DNS or dedicated services).
+      # GOBY_PEER_URLS is optional and merged with dynamic leases when set.
       GOBY_INTERNAL_URL: ${GOBY_INTERNAL_URL:-http://goby:8096}
       GOBY_PEER_URLS: ${GOBY_PEER_URLS:-}
       GOBY_S3_ENDPOINT: ${GOBY_S3_ENDPOINT:-}

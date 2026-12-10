@@ -34,7 +34,7 @@ func TestPG17Wave0Hardening(t *testing.T) {
 	pool := resetCleanRoomDB(t, ctx, dbURL)
 	defer pool.Close()
 
-	// 1. Verify v1..v8 idempotency.
+	// 1. Verify migration idempotency.
 	if err := pg.Migrate(ctx, pool); err != nil {
 		t.Fatalf("second pg.Migrate: %v", err)
 	}
@@ -42,8 +42,8 @@ func TestPG17Wave0Hardening(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT MAX(version) FROM goby_schema_migrations`).Scan(&maxVer); err != nil {
 		t.Fatalf("query max migration version: %v", err)
 	}
-	if maxVer != 8 {
-		t.Fatalf("max migration version = %d, want 8", maxVer)
+	if maxVer < 9 {
+		t.Fatalf("max migration version = %d, want >= 9", maxVer)
 	}
 
 	// 2. Identity HasAnyUser + EnableUser persisted revocation cleanup across restart.

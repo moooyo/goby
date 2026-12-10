@@ -17,6 +17,9 @@ const (
 	DefaultBreakerThreshold = 2
 	// DefaultBreakerCooldown is the open-circuit duration before allowing one half-open probe.
 	DefaultBreakerCooldown = 15 * time.Second
+	// DefaultHalfOpenTimeout is the maximum duration a half-open probe may remain
+	// unsettled before allowing a fresh probe instead of permanently blocking the peer.
+	DefaultHalfOpenTimeout = 15 * time.Second
 )
 
 // RingConfig configures a deterministic consistent-hash ring and per-peer circuit breaker.
@@ -26,6 +29,7 @@ type RingConfig struct {
 	VirtualNodes     int
 	BreakerThreshold int
 	BreakerCooldown  time.Duration
+	HalfOpenTimeout  time.Duration
 	Now              func() time.Time
 }
 
@@ -46,6 +50,7 @@ type peerHealth struct {
 	state               circuitState
 	consecutiveFailures int
 	openUntil           time.Time
+	halfOpenSince       time.Time
 }
 
 // Ring maps arbitrary string keys deterministically to cluster peer URLs using
@@ -56,6 +61,7 @@ type Ring struct {
 	virtualNodes     int
 	breakerThreshold int
 	breakerCooldown  time.Duration
+	halfOpenTimeout  time.Duration
 	now              func() time.Time
 
 	mu     sync.RWMutex
@@ -78,6 +84,10 @@ func NewRing(cfg RingConfig) *Ring {
 	if cooldown <= 0 {
 		cooldown = DefaultBreakerCooldown
 	}
+	halfOpenTimeout := cfg.HalfOpenTimeout
+	if halfOpenTimeout <= 0 {
+		halfOpenTimeout = DefaultHalfOpenTimeout
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -88,6 +98,7 @@ func NewRing(cfg RingConfig) *Ring {
 		virtualNodes:     vnodes,
 		breakerThreshold: threshold,
 		breakerCooldown:  cooldown,
+		halfOpenTimeout:  halfOpenTimeout,
 		now:              nowFn,
 		health:           make(map[string]*peerHealth),
 	}
@@ -266,16 +277,17 @@ func (r *Ring) isCandidateHealthyLocked(peer string, now time.Time) bool {
 	case circuitOpen:
 		return !now.Before(h.openUntil)
 	case circuitHalfOpen:
-		return false
+		return !h.halfOpenSince.IsZero() && !now.Before(h.halfOpenSince.Add(r.halfOpenTimeout))
 	default:
 		return true
 	}
 }
 
 // Allow checks whether requests to peerURL are currently permitted by its circuit
-// breaker. When an open circuit's cooldown has elapsed, exactly one concurrent
-// caller receives (true, true) and transitions the peer to half-open until
-// RecordSuccess, RecordFailure, or ReleaseProbe is called.
+// breaker. When an open circuit's cooldown has elapsed (or an unsettled half-open
+// probe has exceeded HalfOpenTimeout), exactly one concurrent caller receives
+// (true, true) and transitions the peer to half-open until RecordSuccess,
+// RecordFailure, or ReleaseProbe is called.
 func (r *Ring) Allow(peerURL string) (allowed bool, isProbe bool) {
 	if r == nil {
 		return false, false
@@ -295,16 +307,22 @@ func (r *Ring) Allow(peerURL string) (allowed bool, isProbe bool) {
 	if !ok {
 		return true, false
 	}
+	now := r.now()
 	switch h.state {
 	case circuitClosed:
 		return true, false
 	case circuitOpen:
-		if r.now().Before(h.openUntil) {
+		if now.Before(h.openUntil) {
 			return false, false
 		}
 		h.state = circuitHalfOpen
+		h.halfOpenSince = now
 		return true, true
 	case circuitHalfOpen:
+		if !h.halfOpenSince.IsZero() && !now.Before(h.halfOpenSince.Add(r.halfOpenTimeout)) {
+			h.halfOpenSince = now
+			return true, true
+		}
 		return false, false
 	default:
 		return true, false
@@ -331,6 +349,7 @@ func (r *Ring) RecordSuccess(peerURL string) {
 	h.state = circuitClosed
 	h.consecutiveFailures = 0
 	h.openUntil = time.Time{}
+	h.halfOpenSince = time.Time{}
 }
 
 // RecordFailure records a transport/5xx failure for peerURL, opening the circuit
@@ -356,12 +375,14 @@ func (r *Ring) RecordFailure(peerURL string) {
 	if h.state == circuitHalfOpen {
 		h.state = circuitOpen
 		h.openUntil = r.now().Add(r.breakerCooldown)
+		h.halfOpenSince = time.Time{}
 		return
 	}
 	h.consecutiveFailures++
 	if h.consecutiveFailures >= r.breakerThreshold {
 		h.state = circuitOpen
 		h.openUntil = r.now().Add(r.breakerCooldown)
+		h.halfOpenSince = time.Time{}
 	}
 }
 
@@ -386,6 +407,7 @@ func (r *Ring) ReleaseProbe(peerURL string) {
 	}
 	h.state = circuitOpen
 	h.openUntil = time.Time{}
+	h.halfOpenSince = time.Time{}
 }
 
 func hashRingKey(s string) uint64 {

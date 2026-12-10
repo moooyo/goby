@@ -25,6 +25,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -987,6 +988,105 @@ func mapIdentityGraphAdminError(err error) error {
 	default:
 		return err
 	}
+}
+
+const defaultServerVideoCodecsTTL = 5 * time.Second
+
+// serverVideoCodecProvider dynamically unions local probed encoders (software +
+// local GPU hardware) with live healthy remote compute_workers encode
+// capabilities, caching briefly and invalidating immediately on TopicWorkerState
+// so GPU workers that start AFTER goby are immediately visible to PlaybackPlanner.
+type serverVideoCodecProvider struct {
+	localCodecs []string
+	registry    *compute.WorkerRegistry
+	now         func() time.Time
+	ttl         time.Duration
+
+	mu       sync.Mutex
+	cached   []string
+	cachedAt time.Time
+	unsub    func()
+}
+
+func newServerVideoCodecProvider(
+	ffmpegBin string,
+	localHW ffmpeg.HardwareMatrix,
+	registry *compute.WorkerRegistry,
+	eventBus bus.Bus,
+	now func() time.Time,
+) *serverVideoCodecProvider {
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	baseLocal := mergeHardwareEncodeCodecs(probeLocalVideoEncoders(ffmpegBin), localHW)
+	p := &serverVideoCodecProvider{
+		localCodecs: baseLocal,
+		registry:    registry,
+		now:         now,
+		ttl:         defaultServerVideoCodecsTTL,
+	}
+	if eventBus != nil {
+		p.unsub = eventBus.Subscribe(bus.TopicWorkerState, func(context.Context, bus.Event) {
+			p.Invalidate()
+		})
+	}
+	return p
+}
+
+// Invalidate clears the cached cluster codec union so the next Codecs() call
+// queries live worker capabilities immediately.
+func (p *serverVideoCodecProvider) Invalidate() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.cachedAt = time.Time{}
+	p.mu.Unlock()
+}
+
+// Close detaches the bus.TopicWorkerState subscription cleanly.
+func (p *serverVideoCodecProvider) Close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	unsub := p.unsub
+	p.unsub = nil
+	p.mu.Unlock()
+	if unsub != nil {
+		unsub()
+	}
+}
+
+// Codecs returns the live canonical union of local and healthy remote worker
+// video encode codecs.
+func (p *serverVideoCodecProvider) Codecs() []string {
+	if p == nil {
+		return nil
+	}
+	now := p.now()
+	p.mu.Lock()
+	if !p.cachedAt.IsZero() && now.Sub(p.cachedAt) < p.ttl {
+		out := append([]string(nil), p.cached...)
+		p.mu.Unlock()
+		return out
+	}
+	p.mu.Unlock()
+
+	var clusterCodecs []string
+	if p.registry != nil {
+		qCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		clusterCodecs = p.registry.ClusterVideoCodecs(qCtx)
+		cancel()
+	}
+	merged := mergeVideoCodecs(p.localCodecs, clusterCodecs)
+
+	p.mu.Lock()
+	p.cached = merged
+	p.cachedAt = p.now()
+	out := append([]string(nil), merged...)
+	p.mu.Unlock()
+	return out
 }
 
 // probeServerVideoCodecs returns the canonical union of locally compiled FFmpeg

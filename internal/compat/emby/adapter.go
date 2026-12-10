@@ -45,9 +45,10 @@ type Config struct {
 	ServerName        string
 	Version           string
 	ListenAddr        string
-	TicketTTL         time.Duration
-	ServerVideoCodecs []string
-	GridDurationMS    int64
+	TicketTTL                 time.Duration
+	ServerVideoCodecs         []string
+	ServerVideoCodecsProvider func() []string
+	GridDurationMS            int64
 
 	Identity       *identity.Service
 	Catalog        *catalog.Service
@@ -68,9 +69,10 @@ type Adapter struct {
 	serverName        string
 	version           string
 	listenAddr        string
-	ticketTTL         time.Duration
-	serverVideoCodecs []string
-	gridDurationMS    int64
+	ticketTTL                 time.Duration
+	serverVideoCodecs         []string
+	serverVideoCodecsProvider func() []string
+	gridDurationMS            int64
 
 	identity       *identity.Service
 	catalog        *catalog.Service
@@ -154,9 +156,10 @@ func NewAdapter(cfg Config) *Adapter {
 		serverName:        serverName,
 		version:           version,
 		listenAddr:        listenAddr,
-		ticketTTL:         ticketTTL,
-		serverVideoCodecs: append([]string(nil), cfg.ServerVideoCodecs...),
-		gridDurationMS:    cfg.GridDurationMS,
+		ticketTTL:                 ticketTTL,
+		serverVideoCodecs:         append([]string(nil), cfg.ServerVideoCodecs...),
+		serverVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
+		gridDurationMS:            cfg.GridDurationMS,
 		identity:          cfg.Identity,
 		catalog:           cfg.Catalog,
 		playstate:         cfg.Playstate,

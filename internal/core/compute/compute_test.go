@@ -3195,3 +3195,290 @@ func TestRemoteWorkerRunnerRejectsTruncatedEOFAndStreamError(t *testing.T) {
 		}
 	})
 }
+
+func TestRemoteWorkerShortBatchReleasesSlotsImmediatelyAndPrefetchesAt50Percent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	auth, err := workerwire.NewAuthenticator([]byte("short-batch-test-secret-0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	var (
+		workerActiveSlots atomic.Int32
+		workerDispatches  atomic.Int32
+		dispatchedStarts  []int
+		dispatchedWindows []int
+		dispatchMu        sync.Mutex
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		workerActiveSlots.Add(1)
+		defer workerActiveSlots.Add(-1)
+
+		var hdr workerwire.WindowJobHeader
+		if err := json.Unmarshal([]byte(r.Header.Get(HeaderJobSpec)), &hdr); err != nil {
+			http.Error(w, "bad job spec", http.StatusBadRequest)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+
+		dispatchMu.Lock()
+		dispatchedStarts = append(dispatchedStarts, hdr.StartSegment)
+		dispatchedWindows = append(dispatchedWindows, hdr.WindowSegments)
+		dispatchMu.Unlock()
+		workerDispatches.Add(1)
+
+		w.WriteHeader(http.StatusOK)
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
+			Index: -1,
+			Data:  []byte("init-short-batch"),
+		})
+		for i := 0; i < hdr.WindowSegments; i++ {
+			segIdx := hdr.StartSegment + i
+			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
+				Index: int32(segIdx),
+				Data:  []byte(fmt.Sprintf("batch-seg-%d", segIdx)),
+			})
+		}
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
+			Index: -1,
+			Flags: workerwire.FlagStreamEndOK,
+		})
+	}))
+	defer srv.Close()
+
+	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, time.Minute)
+	defer reg.Close()
+	if err := reg.Heartbeat(ctx, WorkerRecord{
+		WorkerID:     "gpu-short-batch-1",
+		AdvertiseURL: srv.URL,
+		EncodeSlots:  2,
+		FreeSlots:    2,
+		Capabilities: ffmpeg.HardwareMatrix{
+			Backend: ffmpeg.BackendVAAPI,
+			Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+		},
+	}); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+
+	runner := &RemoteWorkerRunner{
+		Registry: reg,
+		Auth:     auth,
+		Client:   srv.Client(),
+		// Leave BatchSegments == 0 to verify default DefaultRemoteBatchSegments (4).
+	}
+	if runner.BatchSize() != DefaultRemoteBatchSegments {
+		t.Fatalf("default BatchSize = %d, want %d", runner.BatchSize(), DefaultRemoteBatchSegments)
+	}
+
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:      4,
+		SeekDebounce:      -1,
+		LookaheadSegments: 2, // intentionally smaller than batch size 4 to prove batch does NOT stall on backpressure!
+		IdleTimeout:       30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	baseReq := SegmentRequest{
+		SessionID:       202,
+		AssetID:         88,
+		MediaRevision:   1,
+		ProfileHash:     "1080p-h264",
+		Track:           "video",
+		GridDurationMS:  4000,
+		TotalDurationMS: 120_000, // 30 segments
+		Mode:            ModeWindowCMAF,
+		SourceRangeURL:  "http://edge/media/v1/assets/88/direct?ticket=tok",
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			GridDurationMS:   4000,
+		},
+	}
+
+	// 1. Client fetches seg 0 and pauses: worker must finish batch [0..3] at full
+	// speed and release BOTH worker GPU slot and scheduler pool slot immediately!
+	req0 := baseReq
+	req0.SegmentIndex = 0
+	got0, err := sched.FetchSegment(ctx, req0)
+	if err != nil || string(got0) != "batch-seg-0" {
+		t.Fatalf("FetchSegment(0) = (%q, %v), want batch-seg-0", string(got0), err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := sched.Stats()
+		if workerActiveSlots.Load() == 0 && st.UsedSlots == 0 && st.ActiveStreams == 0 {
+			if _, cerr := cache.Get(ctx, baseReq.CacheKey(3)); cerr == nil {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if slots := workerActiveSlots.Load(); slots != 0 {
+		t.Fatalf("worker still holds %d active GPU slot(s) while client is paused, want 0", slots)
+	}
+	if st := sched.Stats(); st.UsedSlots != 0 || st.ActiveStreams != 0 {
+		t.Fatalf("scheduler did not release slot immediately after short batch completion: %+v", st)
+	}
+	for i := 0; i < 4; i++ {
+		data, cerr := cache.Get(ctx, baseReq.CacheKey(i))
+		if cerr != nil || string(data) != fmt.Sprintf("batch-seg-%d", i) {
+			t.Fatalf("expected batch segment %d warm in cache, got (%q, %v)", i, string(data), cerr)
+		}
+	}
+
+	// 2. Client fetches seg 1 (below 50% watermark 0 + 4/2 = 2): MUST NOT prefetch yet.
+	req1 := baseReq
+	req1.SegmentIndex = 1
+	if got1, err := sched.FetchSegment(ctx, req1); err != nil || string(got1) != "batch-seg-1" {
+		t.Fatalf("FetchSegment(1) = (%q, %v)", string(got1), err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := workerDispatches.Load(); got != 1 {
+		t.Fatalf("unexpected prefetch before 50%% watermark: dispatches=%d, want 1", got)
+	}
+
+	// 3. Client fetches seg 2 (reaches 50% watermark): MUST asynchronously prefetch batch [4..7]!
+	req2 := baseReq
+	req2.SegmentIndex = 2
+	if got2, err := sched.FetchSegment(ctx, req2); err != nil || string(got2) != "batch-seg-2" {
+		t.Fatalf("FetchSegment(2) = (%q, %v)", string(got2), err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, cerr := cache.Get(ctx, baseReq.CacheKey(7)); cerr == nil &&
+			workerActiveSlots.Load() == 0 &&
+			sched.Stats().UsedSlots == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if workerDispatches.Load() != 2 {
+		t.Fatalf("expected 2 worker dispatches after 50%% watermark prefetch, got %d", workerDispatches.Load())
+	}
+	dispatchMu.Lock()
+	gotStarts := append([]int(nil), dispatchedStarts...)
+	gotWindows := append([]int(nil), dispatchedWindows...)
+	dispatchMu.Unlock()
+	if len(gotStarts) != 2 || gotStarts[0] != 0 || gotStarts[1] != 4 || gotWindows[0] != 4 || gotWindows[1] != 4 {
+		t.Fatalf("unexpected batch dispatch sequence: starts=%v windows=%v, want [0 4] / [4 4]", gotStarts, gotWindows)
+	}
+	if workerActiveSlots.Load() != 0 || sched.Stats().UsedSlots != 0 {
+		t.Fatalf("slots not released after prefetched batch completed: worker=%d sched=%+v", workerActiveSlots.Load(), sched.Stats())
+	}
+
+	// 4. Subsequent fetch of seg 4 must be a warm cache hit with zero extra dispatch.
+	hitsBefore := sched.Stats().CacheHits
+	req4 := baseReq
+	req4.SegmentIndex = 4
+	got4, err := sched.FetchSegment(ctx, req4)
+	if err != nil || string(got4) != "batch-seg-4" {
+		t.Fatalf("FetchSegment(4) = (%q, %v), want batch-seg-4", string(got4), err)
+	}
+	if sched.Stats().CacheHits <= hitsBefore {
+		t.Fatalf("expected warm cache hit on prefetched seg 4")
+	}
+	if workerDispatches.Load() != 2 {
+		t.Fatalf("expected no extra dispatch on warm seg 4, got %d", workerDispatches.Load())
+	}
+}
+
+func TestCrossNodeReleaseSessionCancelsPeerComputeOwnerStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sharedBus := bus.NewMemoryBus("cluster")
+	defer sharedBus.Close()
+	sharedCache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+
+	runnerA := newSyntheticStreamRunner(100, 2*time.Millisecond)
+	runnerB := newSyntheticStreamRunner(100, 2*time.Millisecond)
+
+	schedA, err := NewScheduler(runnerA, sharedCache, SchedulerConfig{
+		MaxPoolSlots:      2,
+		SeekDebounce:      -1,
+		LookaheadSegments: 3,
+		IdleTimeout:       30 * time.Second,
+		EventBus:          sharedBus,
+		NodeID:            "node-owner",
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler A: %v", err)
+	}
+	defer schedA.Close()
+
+	schedB, err := NewScheduler(runnerB, sharedCache, SchedulerConfig{
+		MaxPoolSlots:      2,
+		SeekDebounce:      -1,
+		LookaheadSegments: 3,
+		IdleTimeout:       30 * time.Second,
+		EventBus:          sharedBus,
+		NodeID:            "node-edge",
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler B: %v", err)
+	}
+	defer schedB.Close()
+
+	// Session 77 runs on Compute Owner node-owner (plus unrelated Session 88).
+	req77 := SegmentRequest{
+		SessionID:      77,
+		AssetID:        600,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "muxed",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+	if _, err := schedA.FetchSegment(ctx, req77); err != nil {
+		t.Fatalf("schedA FetchSegment(77): %v", err)
+	}
+	req88 := req77
+	req88.SessionID = 88
+	req88.AssetID = 601
+	if _, err := schedA.FetchSegment(ctx, req88); err != nil {
+		t.Fatalf("schedA FetchSegment(88): %v", err)
+	}
+	if st := schedA.Stats(); st.UsedSlots != 2 || st.ActiveStreams != 2 {
+		t.Fatalf("expected 2 active streams on node-owner before cross-node stop, got %+v", st)
+	}
+
+	// Stop request lands on node-edge (which has NO local state for session 77).
+	// node-edge publishes StopAll over TopicSeekPreempt, and node-owner must cancel
+	// session 77 immediately while leaving session 88 running!
+	schedB.ReleaseSession(77)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		stA := schedA.Stats()
+		if stA.UsedSlots == 1 && stA.ActiveStreams == 1 && stA.Preemptions >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	stA := schedA.Stats()
+	if stA.UsedSlots != 1 || stA.ActiveStreams != 1 || stA.Preemptions < 1 {
+		t.Fatalf("node-owner did not cancel session 77 on cross-node ReleaseSession: %+v", stA)
+	}
+	if runnerA.active.Load() != 1 {
+		t.Fatalf("expected 1 active runner (session 88) remaining on node-owner, got %d", runnerA.active.Load())
+	}
+}
+

@@ -31,7 +31,23 @@ const (
 	defaultSeekDebounce            = 100 * time.Millisecond
 	defaultLookaheadSegments       = 6 // 24s lookahead on a 4s deterministic grid
 	defaultIdleTimeout             = 30 * time.Second
+	maxSessionBatchTrackers        = 4096
 )
+
+type batchModeContextKey struct{}
+
+func withBatchModeRecorder(ctx context.Context, rec *atomic.Int32) context.Context {
+	return context.WithValue(ctx, batchModeContextKey{}, rec)
+}
+
+func setActiveBatchSize(ctx context.Context, batchSize int) {
+	if ctx == nil {
+		return
+	}
+	if rec, ok := ctx.Value(batchModeContextKey{}).(*atomic.Int32); ok && rec != nil {
+		rec.Store(int32(batchSize))
+	}
+}
 
 type preemptedError string
 
@@ -155,13 +171,23 @@ type ProgressiveBackendRunner interface {
 	RunStreamProgressive(ctx context.Context, req SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error
 }
 
+// BatchRunner is optionally implemented by BackendRunner implementations (such
+// as RemoteWorkerRunner) that produce bounded short batches at full speed and
+// immediately release GPU slots upon batch completion instead of holding slots
+// across client pauses.
+type BatchRunner interface {
+	BatchSize() int
+}
+
 // SchedulerConfig configures capacity governance, seek debouncing,
-// lookahead backpressure, and optional cross-node seek preemption for Scheduler.
+// lookahead backpressure, short-batch prefetching, and optional cross-node seek
+// preemption for Scheduler.
 type SchedulerConfig struct {
 	MaxPoolSlots      int           // defaults to 8
 	QueueTimeout      time.Duration // defaults to 2s
 	SeekDebounce      time.Duration // defaults to 100ms; negative disables debounce
 	LookaheadSegments int           // defaults to 6 (24s on 4s grid)
+	BatchSegments     int           // optional short-batch length override (inferred from BatchRunner when 0)
 	IdleTimeout       time.Duration // defaults to 30s; negative disables idle expiry
 	EventBus          bus.Bus       // optional cross-node event bus for bus.TopicSeekPreempt
 	NodeID            string        // local node identifier to ignore self-originated seek.preempt events
@@ -170,9 +196,10 @@ type SchedulerConfig struct {
 type seekPreemptEvent struct {
 	NodeID        string `json:"node_id"`
 	SessionID     int64  `json:"session_id"`
-	StreamKey     string `json:"stream_key"`
-	TargetSegment int    `json:"target_segment"`
-	Gen           uint64 `json:"gen"`
+	StreamKey     string `json:"stream_key,omitempty"`
+	TargetSegment int    `json:"target_segment,omitempty"`
+	Gen           uint64 `json:"gen,omitempty"`
+	StopAll       bool   `json:"stop_all,omitempty"`
 }
 
 // SchedulerStats captures point-in-time scheduler utilization and event counters.
@@ -397,9 +424,22 @@ type sessionState struct {
 	pendingStartCh   chan struct{}
 }
 
+type sessionStreamKey struct {
+	sessionID int64
+	streamKey streamIdentity
+}
+
+type batchTracker struct {
+	batchStart      int
+	batchLen        int
+	prefetchedStart int
+	cancels         map[uint64]context.CancelFunc
+}
+
 // Scheduler coordinates windowed CMAF transcoding across sessions with:
 //   - shared segcache.Store reuse and cross-user in-flight coalescing,
 //   - continuous sequential streaming paused at the lookahead watermark via emit backpressure,
+//   - short-batch worker production with 50%-watermark async prefetching,
 //   - seek debounce and same-session preemption with zero-429 slot reuse,
 //   - bounded cross-user hardware pool protection returning ErrPoolBusy on saturation.
 type Scheduler struct {
@@ -412,14 +452,17 @@ type Scheduler struct {
 	baseCancel context.CancelFunc
 
 	poolSem      chan struct{}
+	prefetchSem  chan struct{}
 	preemptPubCh chan seekPreemptEvent
 
-	mu           sync.Mutex
-	closed       bool
-	unsubPreempt func()
-	sessions     map[int64]*sessionState
-	byStream     map[streamIdentity]map[*activeStream]struct{}
-	starting     map[segcache.SegmentKey]chan struct{}
+	mu             sync.Mutex
+	closed         bool
+	unsubPreempt   func()
+	sessions       map[int64]*sessionState
+	byStream       map[streamIdentity]map[*activeStream]struct{}
+	starting       map[segcache.SegmentKey]chan struct{}
+	sessionBatches map[sessionStreamKey]*batchTracker
+	prefetchSeq    uint64
 
 	wg sync.WaitGroup
 
@@ -467,17 +510,20 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
+	prefetchCap := max(cfg.MaxPoolSlots, 4)
 	s := &Scheduler{
-		runner:     runner,
-		cache:      cache,
-		cfg:        cfg,
-		nodeID:     nodeID,
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
-		poolSem:    make(chan struct{}, cfg.MaxPoolSlots),
-		sessions:   make(map[int64]*sessionState),
-		byStream:   make(map[streamIdentity]map[*activeStream]struct{}),
-		starting:   make(map[segcache.SegmentKey]chan struct{}),
+		runner:         runner,
+		cache:          cache,
+		cfg:            cfg,
+		nodeID:         nodeID,
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
+		poolSem:        make(chan struct{}, cfg.MaxPoolSlots),
+		prefetchSem:    make(chan struct{}, prefetchCap),
+		sessions:       make(map[int64]*sessionState),
+		byStream:       make(map[streamIdentity]map[*activeStream]struct{}),
+		starting:       make(map[segcache.SegmentKey]chan struct{}),
+		sessionBatches: make(map[sessionStreamKey]*batchTracker),
 	}
 	if cfg.EventBus != nil {
 		s.preemptPubCh = make(chan seekPreemptEvent, 64)
@@ -549,6 +595,7 @@ func (s *Scheduler) StreamSegment(
 	if data, cerr := s.cache.Get(ctx, key); cerr == nil {
 		s.cacheHits.Add(1)
 		s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
+		s.maybePrefetchNextBatch(req, sKey)
 		if werr := writeChunk(data); werr != nil {
 			return true, 0, werr
 		}
@@ -563,6 +610,7 @@ func (s *Scheduler) StreamSegment(
 		if data, cerr := s.cache.Get(ctx, key); cerr == nil {
 			s.cacheHits.Add(1)
 			s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
+			s.maybePrefetchNextBatch(req, sKey)
 			if werr := writeChunk(data); werr != nil {
 				return true, 0, werr
 			}
@@ -586,6 +634,7 @@ func (s *Scheduler) StreamSegment(
 			if st.covers(req.SegmentIndex, s.cfg.LookaheadSegments) {
 				s.mu.Unlock()
 				st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
+				s.maybePrefetchNextBatch(req, sKey)
 				wrote, ok, waitErr := s.streamFromActive(ctx, st, key, writeChunk)
 				if ok {
 					return false, wrote, nil
@@ -606,6 +655,7 @@ func (s *Scheduler) StreamSegment(
 				if data, cerr := s.cache.Get(ctx, key); cerr == nil {
 					s.cacheHits.Add(1)
 					st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
+					s.maybePrefetchNextBatch(req, sKey)
 					if werr := writeChunk(data); werr != nil {
 						return true, 0, werr
 					}
@@ -727,6 +777,9 @@ func (s *Scheduler) StreamSegment(
 				oldStream.cancel()
 				s.preemptions.Add(1)
 			}
+		}
+		if req.SessionID > 0 {
+			s.cancelObsoleteSessionPrefetchesLocked(req.SessionID, sKey, normalizedStartSeg)
 		}
 
 		var myStartCh chan struct{}
@@ -910,32 +963,42 @@ func (s *Scheduler) StreamSegment(
 	}
 }
 
-// ReleaseSession immediately cancels any active stream or pending seek for
-// sessionID, waits for clean runner teardown, and returns its compute slot.
+// ReleaseSession immediately cancels any active stream, pending seek, or
+// background batch prefetch for sessionID, broadcasts a cross-node StopAll
+// preemption event over the ephemeral bus so peer Compute Owner nodes also stop
+// the session immediately, waits for clean local runner teardown, and returns
+// its compute slot.
 func (s *Scheduler) ReleaseSession(sessionID int64) {
 	if sessionID <= 0 {
 		return
 	}
+
 	s.mu.Lock()
+	s.cancelSessionPrefetchesLocked(sessionID)
 	sess, ok := s.sessions[sessionID]
-	if !ok {
-		s.mu.Unlock()
-		return
+	var oldStream *activeStream
+	if ok {
+		sess.gen++
+		close(sess.genCh)
+		sess.genCh = make(chan struct{})
+		if sess.pendingStartCh != nil {
+			close(sess.pendingStartCh)
+			sess.pendingStartCh = nil
+		}
+		oldStream = sess.stream
+		if oldStream != nil {
+			oldStream.markPreempted()
+			oldStream.cancel()
+		}
+		s.maybeReleaseSlotLocked(sess)
 	}
-	sess.gen++
-	close(sess.genCh)
-	sess.genCh = make(chan struct{})
-	if sess.pendingStartCh != nil {
-		close(sess.pendingStartCh)
-		sess.pendingStartCh = nil
-	}
-	oldStream := sess.stream
-	if oldStream != nil {
-		oldStream.markPreempted()
-		oldStream.cancel()
-	}
-	s.maybeReleaseSlotLocked(sess)
 	s.mu.Unlock()
+
+	s.publishSeekPreempt(seekPreemptEvent{
+		NodeID:    s.nodeID,
+		SessionID: sessionID,
+		StopAll:   true,
+	})
 
 	if oldStream != nil {
 		<-oldStream.done
@@ -1003,6 +1066,12 @@ func (s *Scheduler) Close() error {
 		delete(s.starting, k)
 		close(ch)
 	}
+	for k, bt := range s.sessionBatches {
+		for _, cancelFn := range bt.cancels {
+			cancelFn()
+		}
+		delete(s.sessionBatches, k)
+	}
 	s.mu.Unlock()
 
 	if unsub != nil {
@@ -1054,6 +1123,33 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 		s.mu.Unlock()
 		return
 	}
+	if pe.StopAll {
+		s.cancelSessionPrefetchesLocked(pe.SessionID)
+		sess := s.sessions[pe.SessionID]
+		if sess == nil {
+			s.mu.Unlock()
+			return
+		}
+		sess.gen++
+		close(sess.genCh)
+		sess.genCh = make(chan struct{})
+		if sess.pendingStartCh != nil {
+			close(sess.pendingStartCh)
+			sess.pendingStartCh = nil
+		}
+		if sess.stream != nil {
+			if sess.stream.markPreempted() {
+				sess.stream.cancel()
+				s.preemptions.Add(1)
+			}
+		}
+		s.maybeReleaseSlotLocked(sess)
+		s.mu.Unlock()
+		return
+	}
+
+	s.cancelSessionPrefetchesByKeyLocked(pe.SessionID, pe.StreamKey, pe.TargetSegment)
+
 	sess := s.sessions[pe.SessionID]
 	if sess == nil {
 		s.mu.Unlock()
@@ -1144,15 +1240,44 @@ func (s *Scheduler) acquireSlot(ctx context.Context, preemptCh <-chan struct{}) 
 	}
 }
 
+var errBatchComplete = errors.New("compute: short batch complete")
+
+func (s *Scheduler) defaultBatchSize() int {
+	if s.cfg.BatchSegments > 0 {
+		return s.cfg.BatchSegments
+	}
+	if br, ok := s.runner.(BatchRunner); ok {
+		return br.BatchSize()
+	}
+	return 0
+}
+
 func (s *Scheduler) runActiveStream(sess *sessionState, st *activeStream, req SegmentRequest) {
 	defer s.wg.Done()
 
+	runErr := s.runStreamCore(st, req)
+	s.finishStream(st, runErr, sess)
+}
+
+func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
+	var batchMode atomic.Int32
+	if b := s.defaultBatchSize(); b > 0 {
+		batchMode.Store(int32(b))
+	}
+	runCtx := withBatchModeRecorder(st.ctx, &batchMode)
+
+	recordedBatch := false
 	emitChunk := func(segIdx int, chunk []byte, isFinal bool) error {
 		if err := st.ctx.Err(); err != nil {
 			return err
 		}
 		if st.isPreempted() {
 			return ErrPreempted
+		}
+
+		curBatch := int(batchMode.Load())
+		if curBatch > 0 && segIdx >= st.startSeg+curBatch {
+			return errBatchComplete
 		}
 
 		seg, alreadyEmitted := st.getOrCreateInFlight(segIdx)
@@ -1226,7 +1351,20 @@ func (s *Scheduler) runActiveStream(sess *sessionState, st *activeStream, req Se
 			return nil
 		}
 
-		// Apply backpressure once lookahead watermark (cursor + LookaheadSegments) is reached.
+		curBatch = int(batchMode.Load())
+		if curBatch > 0 {
+			if !recordedBatch && req.SessionID > 0 {
+				recordedBatch = true
+				s.mu.Lock()
+				s.recordBatchWindowLocked(req.SessionID, st.streamKey, st.startSeg, curBatch)
+				s.mu.Unlock()
+			}
+			// Short-batch mode: never stall on lookahead backpressure so the worker
+			// completes the batch at full speed and releases its GPU slot immediately.
+			return nil
+		}
+
+		// Continuous mode: apply backpressure once lookahead watermark (cursor + LookaheadSegments) is reached.
 		for {
 			if err := st.ctx.Err(); err != nil {
 				return err
@@ -1257,13 +1395,19 @@ func (s *Scheduler) runActiveStream(sess *sessionState, st *activeStream, req Se
 
 	var runErr error
 	if progRunner, ok := s.runner.(ProgressiveBackendRunner); ok {
-		runErr = progRunner.RunStreamProgressive(st.ctx, req, emitChunk)
+		runErr = progRunner.RunStreamProgressive(runCtx, req, emitChunk)
 	} else {
-		runErr = s.runner.RunStream(st.ctx, req, func(segIdx int, data []byte) error {
+		runErr = s.runner.RunStream(runCtx, req, func(segIdx int, data []byte) error {
 			return emitChunk(segIdx, data, true)
 		})
 	}
+	if errors.Is(runErr, errBatchComplete) {
+		return nil
+	}
+	return runErr
+}
 
+func (s *Scheduler) finishStream(st *activeStream, runErr error, sess *sessionState) {
 	st.mu.Lock()
 	st.err = runErr
 	finalSegErr := runErr
@@ -1294,13 +1438,303 @@ func (s *Scheduler) runActiveStream(sess *sessionState, st *activeStream, req Se
 			delete(s.byStream, st.streamKey)
 		}
 	}
-	if sess.stream == st {
-		sess.stream = nil
+	if sess != nil {
+		if sess.stream == st {
+			sess.stream = nil
+		}
+		s.maybeReleaseSlotLocked(sess)
 	}
-	s.maybeReleaseSlotLocked(sess)
 	s.mu.Unlock()
 
 	close(st.done)
+}
+
+func (s *Scheduler) recordBatchWindowLocked(sessionID int64, sKey streamIdentity, batchStart, batchLen int) {
+	if sessionID <= 0 || batchLen <= 0 || s.closed {
+		return
+	}
+	k := sessionStreamKey{sessionID: sessionID, streamKey: sKey}
+	bt := s.sessionBatches[k]
+	if bt == nil {
+		if len(s.sessionBatches) >= maxSessionBatchTrackers {
+			for evictKey, evictBT := range s.sessionBatches {
+				if len(evictBT.cancels) == 0 {
+					delete(s.sessionBatches, evictKey)
+					break
+				}
+			}
+		}
+		bt = &batchTracker{
+			batchStart:      batchStart,
+			batchLen:        batchLen,
+			prefetchedStart: -1,
+			cancels:         make(map[uint64]context.CancelFunc),
+		}
+		s.sessionBatches[k] = bt
+		return
+	}
+	if batchStart != bt.batchStart {
+		// Only overwrite batchStart when advancing to a non-prefetched cold/seek batch,
+		// not when a background prefetch records its own window ahead of current playback.
+		if bt.prefetchedStart != batchStart {
+			bt.batchStart = batchStart
+			bt.prefetchedStart = -1
+		}
+	}
+	bt.batchLen = batchLen
+}
+
+func (s *Scheduler) cancelSessionPrefetchesLocked(sessionID int64) {
+	if sessionID <= 0 {
+		return
+	}
+	for k, bt := range s.sessionBatches {
+		if k.sessionID != sessionID {
+			continue
+		}
+		for _, cancelFn := range bt.cancels {
+			cancelFn()
+		}
+		delete(s.sessionBatches, k)
+	}
+}
+
+func (s *Scheduler) cancelObsoleteSessionPrefetchesLocked(sessionID int64, sKey streamIdentity, targetSeg int) {
+	if sessionID <= 0 {
+		return
+	}
+	for k, bt := range s.sessionBatches {
+		if k.sessionID != sessionID {
+			continue
+		}
+		if k.streamKey == sKey && targetSeg >= bt.batchStart && targetSeg < bt.batchStart+2*bt.batchLen {
+			continue
+		}
+		for _, cancelFn := range bt.cancels {
+			cancelFn()
+		}
+		delete(s.sessionBatches, k)
+	}
+}
+
+func (s *Scheduler) cancelSessionPrefetchesByKeyLocked(sessionID int64, streamKeyStr string, targetSeg int) {
+	if sessionID <= 0 {
+		return
+	}
+	for k, bt := range s.sessionBatches {
+		if k.sessionID != sessionID {
+			continue
+		}
+		if k.streamKey.String() == streamKeyStr && targetSeg >= bt.batchStart && targetSeg < bt.batchStart+2*bt.batchLen {
+			continue
+		}
+		for _, cancelFn := range bt.cancels {
+			cancelFn()
+		}
+		delete(s.sessionBatches, k)
+	}
+}
+
+func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdentity) {
+	if req.SessionID <= 0 || req.SegmentIndex < 0 {
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	k := sessionStreamKey{sessionID: req.SessionID, streamKey: sKey}
+	bt := s.sessionBatches[k]
+	if bt == nil {
+		bLen := s.defaultBatchSize()
+		if bLen <= 0 {
+			s.mu.Unlock()
+			return
+		}
+		bt = &batchTracker{
+			batchStart:      (req.SegmentIndex / bLen) * bLen,
+			batchLen:        bLen,
+			prefetchedStart: -1,
+			cancels:         make(map[uint64]context.CancelFunc),
+		}
+		s.sessionBatches[k] = bt
+	}
+	batchLen := bt.batchLen
+	if batchLen <= 0 {
+		s.mu.Unlock()
+		return
+	}
+
+	if req.SegmentIndex < bt.batchStart {
+		// Backward seek into cached history: re-anchor tracker and cancel obsolete forward prefetches.
+		for id, cancelFn := range bt.cancels {
+			cancelFn()
+			delete(bt.cancels, id)
+		}
+		bt.batchStart = req.SegmentIndex
+		bt.prefetchedStart = -1
+	} else if req.SegmentIndex >= bt.batchStart+batchLen {
+		if req.SegmentIndex < bt.batchStart+2*batchLen {
+			bt.batchStart += batchLen
+		} else {
+			for id, cancelFn := range bt.cancels {
+				cancelFn()
+				delete(bt.cancels, id)
+			}
+			bt.batchStart = req.SegmentIndex
+			bt.prefetchedStart = -1
+		}
+	}
+
+	watermark := bt.batchStart + batchLen/2
+	if req.SegmentIndex < watermark {
+		s.mu.Unlock()
+		return
+	}
+
+	nextStart := bt.batchStart + batchLen
+	if req.Mode == ModeAudioCMAF && len(req.SegmentSchedule) > 0 && nextStart >= len(req.SegmentSchedule) {
+		s.mu.Unlock()
+		return
+	}
+	if req.TotalDurationMS > 0 && req.GridDurationMS > 0 {
+		totalSegs := int((req.TotalDurationMS + req.GridDurationMS - 1) / req.GridDurationMS)
+		if nextStart >= totalSegs {
+			s.mu.Unlock()
+			return
+		}
+	}
+	if bt.prefetchedStart == nextStart {
+		s.mu.Unlock()
+		return
+	}
+	nextKey := req.CacheKey(nextStart)
+	if s.findCoveringPeerLocked(sKey, nextStart, nil) != nil {
+		bt.prefetchedStart = nextStart
+		s.mu.Unlock()
+		return
+	}
+	if _, starting := s.starting[nextKey]; starting {
+		bt.prefetchedStart = nextStart
+		s.mu.Unlock()
+		return
+	}
+
+	pfCtx, pfCancel := context.WithCancel(s.baseCtx)
+	s.prefetchSeq++
+	pfID := s.prefetchSeq
+	bt.prefetchedStart = nextStart
+	bt.cancels[pfID] = pfCancel
+	s.mu.Unlock()
+
+	cleanupPrefetch := func(resetMark bool) {
+		pfCancel()
+		s.mu.Lock()
+		if curBT := s.sessionBatches[k]; curBT != nil {
+			delete(curBT.cancels, pfID)
+			if resetMark && curBT.prefetchedStart == nextStart {
+				curBT.prefetchedStart = -1
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	// Skip prefetch if nextStart is already warm in segcache.
+	if _, err := s.cache.Get(pfCtx, nextKey); err == nil {
+		cleanupPrefetch(false)
+		return
+	}
+
+	select {
+	case s.prefetchSem <- struct{}{}:
+	default:
+		cleanupPrefetch(true)
+		return
+	}
+
+	prefetchReq := cloneRequestForSegment(req, nextStart)
+
+	s.wg.Add(1)
+	go func() {
+		defer func() {
+			<-s.prefetchSem
+			cleanupPrefetch(false)
+			s.wg.Done()
+		}()
+
+		acquired, err := s.acquireSlot(pfCtx, nil)
+		if !acquired || err != nil {
+			s.mu.Lock()
+			if curBT := s.sessionBatches[k]; curBT != nil && curBT.prefetchedStart == nextStart {
+				curBT.prefetchedStart = -1
+			}
+			s.mu.Unlock()
+			return
+		}
+		slotReleased := false
+		releaseSlot := func() {
+			if !slotReleased {
+				slotReleased = true
+				<-s.poolSem
+			}
+		}
+		defer releaseSlot()
+
+		// Re-check cache and active streams after acquiring slot to avoid duplicate work.
+		if _, cerr := s.cache.Get(pfCtx, nextKey); cerr == nil {
+			return
+		}
+
+		s.mu.Lock()
+		if s.closed || pfCtx.Err() != nil || s.findCoveringPeerLocked(sKey, nextStart, nil) != nil {
+			s.mu.Unlock()
+			return
+		}
+		st := newActiveStream(pfCtx, req.SessionID, sKey, nextStart)
+		if s.byStream[sKey] == nil {
+			s.byStream[sKey] = make(map[*activeStream]struct{})
+		}
+		s.byStream[sKey][st] = struct{}{}
+		s.mu.Unlock()
+
+		runErr := s.runStreamCore(st, prefetchReq)
+		// Release compute slot BEFORE closing st.done so callers observe updated slot usage.
+		releaseSlot()
+		s.finishStream(st, runErr, nil)
+	}()
+}
+
+func cloneRequestForSegment(req SegmentRequest, targetSeg int) SegmentRequest {
+	cp := req
+	origSeg := req.SegmentIndex
+	if origSeg < 0 {
+		origSeg = 0
+	}
+	cp.SegmentIndex = targetSeg
+	deltaMS := int64(targetSeg-origSeg) * cp.GridDurationMS
+	if cp.WindowSpec != nil {
+		ws := *cp.WindowSpec
+		if ws.StartMS > 0 {
+			ws.StartMS = max(int64(0), ws.StartMS+deltaMS)
+		} else {
+			ws.StartMS = int64(targetSeg) * cp.GridDurationMS
+		}
+		cp.WindowSpec = &ws
+	}
+	if cp.AudioSpec != nil {
+		as := *cp.AudioSpec
+		if len(cp.SegmentSchedule) > targetSeg {
+			as.StartMS = cp.SegmentSchedule[targetSeg].StartMS
+		} else if as.StartMS > 0 {
+			as.StartMS = max(int64(0), as.StartMS+deltaMS)
+		} else {
+			as.StartMS = int64(targetSeg) * cp.GridDurationMS
+		}
+		cp.AudioSpec = &as
+	}
+	return cp
 }
 
 func (s *Scheduler) streamFromActive(

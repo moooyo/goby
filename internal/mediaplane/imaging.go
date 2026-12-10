@@ -32,6 +32,7 @@ const (
 	imageCacheShards         = 16
 	defaultImageCacheEntries = 512
 	defaultImageCacheBytes   = 64 << 20 // 64 MiB L1 in-memory LRU budget
+	defaultImageL2CacheBytes = 64 << 20 // 64 MiB isolated L2 cache budget (decoupled from video segments)
 )
 
 var (
@@ -319,7 +320,7 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 		rendered []byte
 		err      error
 	)
-	if s.segments != nil {
+	if s.imageL2 != nil {
 		segKey := segcache.SegmentKey{
 			AssetID:       0,
 			MediaRevision: 0,
@@ -327,7 +328,7 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 			Track:         "img",
 			Index:         0,
 		}
-		rendered, err = s.segments.GetOrCompute(ctx, segKey, compute)
+		rendered, err = s.imageL2.GetOrCompute(ctx, segKey, compute)
 	} else {
 		rendered, err = s.imaging.doFlight(ctx, derivedHex, compute)
 	}
@@ -477,10 +478,15 @@ func computeImageDownscaleDims(srcW, srcH, maxW, maxH int) (dstW, dstH int, down
 	return dstW, dstH, true
 }
 
+type areaSpan struct {
+	i0, i1 int
+	s0, s1 float32
+	inv    float32
+}
+
 // downscaleArea performs a pure-Go two-pass separable box/area-averaging
-// downscale from src to (dstW, dstH). Integrating every contributing source
-// pixel eliminates the moire/aliasing artifacts of 4-tap bilinear downscaling
-// when shrinking high-resolution posters/backdrops to thumbnail buckets.
+// downscale from src to (dstW, dstH) using row-major memory access and a
+// []float32 intermediate buffer to halve temporary RAM and avoid cache thrashing.
 func downscaleArea(src image.Image, dstW, dstH int) *image.RGBA {
 	b := src.Bounds()
 	srcW, srcH := b.Dx(), b.Dy()
@@ -491,8 +497,7 @@ func downscaleArea(src image.Image, dstW, dstH int) *image.RGBA {
 		draw.Draw(rgba, rgba.Bounds(), src, b.Min, draw.Src)
 	}
 
-	// Pass 1: Horizontal area average (srcW x srcH -> dstW x srcH) in float64 RGBA.
-	inter := make([]float64, dstW*srcH*4)
+	xSpans := make([]areaSpan, dstW)
 	xScale := float64(srcW) / float64(dstW)
 	for dx := 0; dx < dstW; dx++ {
 		sx0 := float64(dx) * xScale
@@ -502,34 +507,55 @@ func downscaleArea(src image.Image, dstW, dstH int) *image.RGBA {
 		if ix1 > srcW {
 			ix1 = srcW
 		}
-		invW := 1.0 / (sx1 - sx0)
+		xSpans[dx] = areaSpan{
+			i0:  ix0,
+			i1:  ix1,
+			s0:  float32(sx0),
+			s1:  float32(sx1),
+			inv: float32(1.0 / (sx1 - sx0)),
+		}
+	}
 
-		for sy := 0; sy < srcH; sy++ {
-			rowBase := sy * rgba.Stride
-			var rSum, gSum, bSum, aSum float64
-			for sx := ix0; sx < ix1; sx++ {
-				left := math.Max(sx0, float64(sx))
-				right := math.Min(sx1, float64(sx+1))
+	// Pass 1: Row-major horizontal area average (srcW x srcH -> dstW x srcH) in float32 RGBA.
+	rowFloats := dstW * 4
+	inter := make([]float32, srcH*rowFloats)
+	for sy := 0; sy < srcH; sy++ {
+		srcRow := rgba.Pix[sy*rgba.Stride:]
+		dstRow := inter[sy*rowFloats : (sy+1)*rowFloats]
+		for dx := 0; dx < dstW; dx++ {
+			sp := xSpans[dx]
+			var rSum, gSum, bSum, aSum float32
+			for sx := sp.i0; sx < sp.i1; sx++ {
+				fsx := float32(sx)
+				left := sp.s0
+				if fsx > left {
+					left = fsx
+				}
+				right := sp.s1
+				if fsx+1 < right {
+					right = fsx + 1
+				}
 				w := right - left
 				if w <= 0 {
 					continue
 				}
-				p := rowBase + sx*4
-				rSum += float64(rgba.Pix[p+0]) * w
-				gSum += float64(rgba.Pix[p+1]) * w
-				bSum += float64(rgba.Pix[p+2]) * w
-				aSum += float64(rgba.Pix[p+3]) * w
+				p := sx * 4
+				rSum += float32(srcRow[p+0]) * w
+				gSum += float32(srcRow[p+1]) * w
+				bSum += float32(srcRow[p+2]) * w
+				aSum += float32(srcRow[p+3]) * w
 			}
-			dp := (sy*dstW + dx) * 4
-			inter[dp+0] = rSum * invW
-			inter[dp+1] = gSum * invW
-			inter[dp+2] = bSum * invW
-			inter[dp+3] = aSum * invW
+			dp := dx * 4
+			dstRow[dp+0] = rSum * sp.inv
+			dstRow[dp+1] = gSum * sp.inv
+			dstRow[dp+2] = bSum * sp.inv
+			dstRow[dp+3] = aSum * sp.inv
 		}
 	}
 
-	// Pass 2: Vertical area average (dstW x srcH -> dstW x dstH) into final *image.RGBA.
+	// Pass 2: Row-major vertical area average (dstW x srcH -> dstW x dstH) into final *image.RGBA.
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	rowAcc := make([]float32, rowFloats)
 	yScale := float64(srcH) / float64(dstH)
 	for dy := 0; dy < dstH; dy++ {
 		sy0 := float64(dy) * yScale
@@ -539,43 +565,44 @@ func downscaleArea(src image.Image, dstW, dstH int) *image.RGBA {
 		if iy1 > srcH {
 			iy1 = srcH
 		}
-		invH := 1.0 / (sy1 - sy0)
-		dstRow := dy * dst.Stride
+		invH := float32(1.0 / (sy1 - sy0))
+		clear(rowAcc)
 
-		for dx := 0; dx < dstW; dx++ {
-			var rSum, gSum, bSum, aSum float64
-			for sy := iy0; sy < iy1; sy++ {
-				top := math.Max(sy0, float64(sy))
-				bot := math.Min(sy1, float64(sy+1))
-				w := bot - top
-				if w <= 0 {
-					continue
-				}
-				sp := (sy*dstW + dx) * 4
-				rSum += inter[sp+0] * w
-				gSum += inter[sp+1] * w
-				bSum += inter[sp+2] * w
-				aSum += inter[sp+3] * w
+		for sy := iy0; sy < iy1; sy++ {
+			top := sy0
+			if float64(sy) > top {
+				top = float64(sy)
 			}
-			dp := dstRow + dx*4
-			dst.Pix[dp+0] = clampImageByte(rSum * invH)
-			dst.Pix[dp+1] = clampImageByte(gSum * invH)
-			dst.Pix[dp+2] = clampImageByte(bSum * invH)
-			dst.Pix[dp+3] = clampImageByte(aSum * invH)
+			bot := sy1
+			if float64(sy+1) < bot {
+				bot = float64(sy + 1)
+			}
+			w := float32(bot - top)
+			if w <= 0 {
+				continue
+			}
+			srcRow := inter[sy*rowFloats : (sy+1)*rowFloats]
+			for i := 0; i < rowFloats; i++ {
+				rowAcc[i] += srcRow[i] * w
+			}
+		}
+
+		dstRow := dst.Pix[dy*dst.Stride : dy*dst.Stride+rowFloats]
+		for i := 0; i < rowFloats; i++ {
+			dstRow[i] = clampImageByte(rowAcc[i] * invH)
 		}
 	}
 	return dst
 }
 
-func clampImageByte(v float64) byte {
-	iv := int(math.Round(v))
-	if iv <= 0 {
+func clampImageByte(v float32) byte {
+	if v <= 0 {
 		return 0
 	}
-	if iv >= 255 {
+	if v >= 255 {
 		return 255
 	}
-	return byte(iv)
+	return byte(v + 0.5)
 }
 
 func parseImageQueryRequest(r *http.Request, blobKey string) ImageRequest {

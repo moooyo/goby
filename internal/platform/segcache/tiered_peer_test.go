@@ -248,10 +248,12 @@ func TestTieredStoreCrossNodeL2HitAndBackfill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTieredStore A: %v", err)
 	}
+	defer func() { _ = nodeA.Close() }()
 	nodeB, err := NewTieredStore(l1B, s3B, "cluster-prod")
 	if err != nil {
 		t.Fatalf("NewTieredStore B: %v", err)
 	}
+	defer func() { _ = nodeB.Close() }()
 
 	ctx := context.Background()
 	key := SegmentKey{
@@ -268,7 +270,7 @@ func TestTieredStoreCrossNodeL2HitAndBackfill(t *testing.T) {
 		t.Fatalf("cold Get err = %v, want ErrNotFound", err)
 	}
 
-	// Node A computes the segment and writes through to L1 + L2 S3.
+	// Node A computes the segment and writes through asynchronously to L2 S3.
 	var computeA atomic.Int32
 	gotA, err := nodeA.GetOrCompute(ctx, key, func(context.Context) ([]byte, error) {
 		computeA.Add(1)
@@ -279,6 +281,9 @@ func TestTieredStoreCrossNodeL2HitAndBackfill(t *testing.T) {
 	}
 	if !bytes.Equal(gotA, payload) || computeA.Load() != 1 {
 		t.Fatalf("nodeA unexpected result: len=%d computeA=%d", len(gotA), computeA.Load())
+	}
+	if err := nodeA.WaitUploads(ctx); err != nil {
+		t.Fatalf("nodeA.WaitUploads: %v", err)
 	}
 
 	wantObjKey := "cluster-prod/segments/a77/r3/" + key.String() + ".m4s"
@@ -327,10 +332,12 @@ func TestTieredStoreDeletePrefix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTieredStore A: %v", err)
 	}
+	defer func() { _ = storeA.Close() }()
 	storeB, err := NewTieredStore(nil, newTestS3Client(t, srv.URL), "")
 	if err != nil {
 		t.Fatalf("NewTieredStore B: %v", err)
 	}
+	defer func() { _ = storeB.Close() }()
 
 	ctx := context.Background()
 	targetKeys := []SegmentKey{
@@ -347,6 +354,9 @@ func TestTieredStoreDeletePrefix(t *testing.T) {
 		if err := storeA.Put(ctx, k, []byte("seg-"+k.String())); err != nil {
 			t.Fatalf("Put %s: %v", k.String(), err)
 		}
+	}
+	if err := storeA.WaitUploads(ctx); err != nil {
+		t.Fatalf("storeA.WaitUploads: %v", err)
 	}
 
 	if err := storeA.DeletePrefix(ctx, 42, 1); err != nil {
@@ -525,8 +535,9 @@ func TestPeerStoreCrossNodeFetchAuthAndFallback(t *testing.T) {
 	var assetOwnedByA int64 = -1
 	var assetOwnedByB int64 = -1
 	for id := int64(1); id <= 1000; id++ {
-		ownerA := peerA.OwnerURL(id)
-		ownerB := peerB.OwnerURL(id)
+		probeKey := SegmentKey{AssetID: id, MediaRevision: 2, ProfileHash: "1080p-8m-h264", Track: "video", Index: 0}
+		ownerA := peerA.OwnerURL(probeKey)
+		ownerB := peerB.OwnerURL(probeKey)
 		if ownerA != ownerB {
 			t.Fatalf("consistent hash mismatch for asset %d: A=%q B=%q", id, ownerA, ownerB)
 		}
@@ -755,3 +766,73 @@ func TestPeerStoreSingleflightWaiterCancellation(t *testing.T) {
 		t.Fatal("timed out waiting for caller 2")
 	}
 }
+
+func TestTieredStoreAsyncWriteThroughDoesNotBlockPut(t *testing.T) {
+	putStarted := make(chan struct{}, 1)
+	releaseS3Put := make(chan struct{})
+	var putCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case putStarted <- struct{}{}:
+			default:
+			}
+			<-releaseS3Put
+			putCount.Add(1)
+			w.Header().Set("ETag", `"async-etag"`)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	store, err := NewTieredStore(nil, newTestS3Client(t, srv.URL), "async")
+	if err != nil {
+		t.Fatalf("NewTieredStore: %v", err)
+	}
+	defer func() {
+		select {
+		case <-releaseS3Put:
+		default:
+			close(releaseS3Put)
+		}
+		_ = store.Close()
+	}()
+
+	ctx := context.Background()
+	key := SegmentKey{AssetID: 500, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	payload := bytes.Repeat([]byte{0x44}, 4096)
+
+	start := time.Now()
+	if err := store.Put(ctx, key, payload); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 100*time.Millisecond {
+		t.Fatalf("TieredStore.Put blocked on stalled S3 PUT: elapsed=%v", elapsed)
+	}
+
+	// Segment is immediately readable from L1 while S3 PUT is still blocked.
+	got, err := store.Get(ctx, key)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("immediate L1 Get failed: len=%d err=%v", len(got), err)
+	}
+
+	// Confirm the background upload started, then release S3 and drain via WaitUploads.
+	select {
+	case <-putStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background S3 upload never started")
+	}
+	close(releaseS3Put)
+	if err := store.WaitUploads(ctx); err != nil {
+		t.Fatalf("WaitUploads: %v", err)
+	}
+	if putCount.Load() != 1 || store.Stats().L2Writes != 1 {
+		t.Fatalf("expected 1 completed async S3 write, putCount=%d L2Writes=%d", putCount.Load(), store.Stats().L2Writes)
+	}
+}
+

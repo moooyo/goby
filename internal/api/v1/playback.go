@@ -357,6 +357,10 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 			desc.DurationMS = segEndMS - segStartMS
 		}
 	}
+	serverVideoCodecs := h.serverVideoCodecs
+	if h.serverVideoCodecsProvider != nil {
+		serverVideoCodecs = h.serverVideoCodecsProvider()
+	}
 	planStart := time.Now()
 	plan, err := playback.Plan(playback.PlanRequest{
 		Asset:             desc,
@@ -365,7 +369,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		PreferredSubIdx:   req.PreferredSubIdx,
 		UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
 		AllowTranscode:    principal.User.AllowTranscode,
-		ServerVideoCodecs: h.serverVideoCodecs,
+		ServerVideoCodecs: serverVideoCodecs,
 		GridDurationMS:    h.effectiveGridDurationMS(),
 	})
 	planDur := time.Since(planStart)

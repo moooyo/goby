@@ -354,6 +354,14 @@ func (n *Node) registerJobHandlers(
 		if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
 			inv.InvalidateAsset(asset.AssetID)
 		}
+		if n.eventBus != nil {
+			_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+				"asset_id":   asset.AssetID,
+				"library_id": asset.LibraryID,
+				"asset_only": true,
+				"reason":     "build_media_index",
+			})
+		}
 		return nil
 	})
 }

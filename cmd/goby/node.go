@@ -85,6 +85,7 @@ type Dependencies struct {
 	TicketSigner      *ticket.Signer
 	WorkerAuth        *workerwire.Authenticator
 	ComputeRing       *cluster.Ring
+	ClusterLeaseStore cluster.LeaseStore
 	ComputeHTTPClient *http.Client
 
 	IdentityRepo   identity.Repository
@@ -129,13 +130,18 @@ type Node struct {
 	ownsBus      bool
 	ownedStorage *pgStorageCache
 
-	blobs        blob.Store
-	segments     segcache.Store
-	ticketSigner  *ticket.Signer
-	workerAuth    *workerwire.Authenticator
-	computeRing   *cluster.Ring
-	computeRouter *computeRouter
-	localHW       ffmpeg.HardwareMatrix
+	blobs            blob.Store
+	segments         segcache.Store
+	peerStore        *segcache.PeerStore
+	ownedTieredStore *segcache.TieredStore
+	ownedRingStore   *segcache.RingStore
+	ticketSigner     *ticket.Signer
+	workerAuth       *workerwire.Authenticator
+	computeRing      *cluster.Ring
+	leaseManager     *cluster.LeaseManager
+	computeRouter    *computeRouter
+	codecProvider    *serverVideoCodecProvider
+	localHW          ffmpeg.HardwareMatrix
 	warmPool      *gpupool.Pool
 	identity      *identity.Service
 	catalog    *catalog.Service
@@ -215,8 +221,9 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	}
 
 	var (
-		blobStore blob.Store
-		segStore  segcache.Store = ringStore
+		blobStore   blob.Store
+		segStore    segcache.Store = ringStore
+		tieredStore *segcache.TieredStore
 	)
 	if cfg.S3Endpoint != "" && cfg.S3Bucket != "" {
 		s3c, s3Err := s3client.New(s3client.Config{
@@ -229,22 +236,26 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 			UsePathStyle:    cfg.S3PathStyle,
 		})
 		if s3Err != nil {
+			_ = ringStore.Close()
 			_ = pgBus.Close()
 			pools.Close()
 			return nil, fmt.Errorf("goby-next: init S3 client: %w", s3Err)
 		}
 		blobStore, err = blob.NewS3Store(s3c, cfg.S3Prefix)
 		if err != nil {
+			_ = ringStore.Close()
 			_ = pgBus.Close()
 			pools.Close()
 			return nil, fmt.Errorf("goby-next: init S3 blob store: %w", err)
 		}
-		segStore, err = segcache.NewTieredStore(ringStore, s3c, cfg.S3Prefix)
+		tieredStore, err = segcache.NewTieredStore(ringStore, s3c, cfg.S3Prefix)
 		if err != nil {
+			_ = ringStore.Close()
 			_ = pgBus.Close()
 			pools.Close()
 			return nil, fmt.Errorf("goby-next: init S3 tiered segcache: %w", err)
 		}
+		segStore = tieredStore
 	} else {
 		blobDir := cfg.BlobDir
 		if blobDir == "" {
@@ -252,6 +263,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		}
 		blobStore, err = blob.NewLocalCAS(blobDir)
 		if err != nil {
+			_ = ringStore.Close()
 			_ = pgBus.Close()
 			pools.Close()
 			return nil, fmt.Errorf("goby-next: init local blob CAS: %w", err)
@@ -280,13 +292,19 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		)
 	}
 
+	var leaseStore cluster.LeaseStore
+	if strings.TrimSpace(cfg.InternalURL) != "" {
+		leaseStore = cluster.NewPGLeaseStore(pools.Foreground)
+	}
+
 	deps := Dependencies{
-		Logger:         logger,
-		Pools:          pools,
-		Bus:            pgBus,
-		Blobs:          blobStore,
-		Segments:       segStore,
-		LocalHardware:  localHW,
+		Logger:            logger,
+		Pools:             pools,
+		Bus:               pgBus,
+		Blobs:             blobStore,
+		Segments:          segStore,
+		ClusterLeaseStore: leaseStore,
+		LocalHardware:     localHW,
 		IdentityRepo:   identity.NewPGRepository(pools.Foreground),
 		CatalogRepo:    catalog.NewPGRepository(pools.Foreground),
 		PlaystateStore: playstate.NewPGStore(pools.Foreground),
@@ -314,6 +332,10 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 
 	node, err := NewNode(cfg, deps)
 	if err != nil {
+		if tieredStore != nil {
+			_ = tieredStore.Close()
+		}
+		_ = ringStore.Close()
 		storageCache.Close()
 		_ = pgBus.Close()
 		pools.Close()
@@ -322,6 +344,8 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	node.ownsPools = true
 	node.ownsBus = true
 	node.ownedStorage = storageCache
+	node.ownedRingStore = ringStore
+	node.ownedTieredStore = tieredStore
 	if err := applyEnvBootstrap(ctx, cfg, node, setupLock, libAdmin); err != nil {
 		_ = node.Close(context.Background())
 		return nil, err
@@ -357,10 +381,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		blobs = blob.NewMemoryStore()
 	}
 
+	var ownedRingStore *segcache.RingStore
 	segments := deps.Segments
 	if segments == nil {
 		var err error
-		segments, err = segcache.NewRingStoreWithConfig(segcache.Config{
+		ownedRingStore, err = segcache.NewRingStoreWithConfig(segcache.Config{
 			MaxBytes: int64(cfg.SegCacheMaxMB) << 20,
 			SpillDir: cfg.SegCacheSpillDir,
 			NodeID:   cfg.NodeID,
@@ -371,6 +396,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			}
 			return nil, fmt.Errorf("goby-next: init segment cache: %w", err)
 		}
+		segments = ownedRingStore
 	}
 
 	signer := deps.TicketSigner
@@ -409,8 +435,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 	}
 
+	enableClusterMesh := workerAuth != nil && cfg.InternalURL != "" &&
+		(len(cfg.PeerURLs) > 0 || deps.ClusterLeaseStore != nil || deps.ComputeRing != nil)
+
 	computeRing := deps.ComputeRing
-	if computeRing == nil && len(cfg.PeerURLs) > 0 && workerAuth != nil && cfg.InternalURL != "" {
+	if computeRing == nil && enableClusterMesh {
 		computeRing = cluster.NewRing(cluster.RingConfig{
 			SelfURL:  cfg.InternalURL,
 			PeerURLs: cfg.PeerURLs,
@@ -418,9 +447,14 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		})
 	}
 
-	var peerSegHandler http.Handler
-	if len(cfg.PeerURLs) > 0 && workerAuth != nil && cfg.InternalURL != "" {
-		peerStore, err := segcache.NewPeerStore(segments, segcache.PeerConfig{
+	var (
+		peerStore      *segcache.PeerStore
+		peerSegHandler http.Handler
+		leaseManager   *cluster.LeaseManager
+	)
+	if enableClusterMesh {
+		var err error
+		peerStore, err = segcache.NewPeerStore(segments, segcache.PeerConfig{
 			Ring:       computeRing,
 			SelfURL:    cfg.InternalURL,
 			PeerURLs:   cfg.PeerURLs,
@@ -437,6 +471,21 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 		segments = peerStore
 		peerSegHandler = http.HandlerFunc(peerStore.ServeInternalSegment)
+	}
+	if deps.ClusterLeaseStore != nil && computeRing != nil && cfg.InternalURL != "" {
+		var err error
+		leaseManager, err = cluster.NewLeaseManager(deps.ClusterLeaseStore, computeRing, cluster.LeaseConfig{
+			NodeID:         cfg.NodeID,
+			InternalURL:    cfg.InternalURL,
+			StaticPeerURLs: cfg.PeerURLs,
+			Logger:         logger,
+		})
+		if err != nil {
+			if ownsBus {
+				_ = eventBus.Close()
+			}
+			return nil, fmt.Errorf("goby-next: init cluster lease manager: %w", err)
+		}
 	}
 
 	identityRepo := deps.IdentityRepo
@@ -693,20 +742,20 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	diagnostics := playback.NewDecisionLog(256)
-	serverVideoCodecs := mergeHardwareEncodeCodecs(probeServerVideoCodecs(context.Background(), cfg.FFmpegBin, workers), localHW)
+	codecProvider := newServerVideoCodecProvider(cfg.FFmpegBin, localHW, workers, eventBus, nowFn)
 
 	apiV1Handler := apiv1.NewHandler(apiv1.Config{
-		NodeID:            cfg.NodeID,
-		Identity:          identitySvc,
-		Catalog:           catalogSvc,
-		Playstate:         playstateSvc,
-		MediaPlane:        mediaPlaneSvc,
-		Workers:           workers,
-		WorkerAuth:        workerAuth,
-		Diagnostics:       diagnostics,
-		ServerVideoCodecs: serverVideoCodecs,
-		GridDurationMS:    cfg.TranscodeGridMS,
-		Now:               nowFn,
+		NodeID:                    cfg.NodeID,
+		Identity:                  identitySvc,
+		Catalog:                   catalogSvc,
+		Playstate:                 playstateSvc,
+		MediaPlane:                mediaPlaneSvc,
+		Workers:                   workers,
+		WorkerAuth:                workerAuth,
+		Diagnostics:               diagnostics,
+		ServerVideoCodecsProvider: codecProvider.Codecs,
+		GridDurationMS:            cfg.TranscodeGridMS,
+		Now:                       nowFn,
 	})
 
 	httpStats := newHTTPMetrics()
@@ -762,19 +811,19 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	var embyHandler http.Handler
 	if cfg.EnableEmby {
 		embyAdapter = emby.NewAdapter(emby.Config{
-			ServerName:        "Goby",
-			ListenAddr:        cfg.ListenAddr,
-			ServerVideoCodecs: serverVideoCodecs,
-			GridDurationMS:    cfg.TranscodeGridMS,
-			Identity:          identitySvc,
-			Catalog:           catalogSvc,
-			Playstate:         playstateSvc,
-			MediaPlane:        mediaPlaneSvc,
-			Blobs:             blobs,
-			Bus:               eventBus,
-			Diagnostics:       diagnostics,
-			ReleaseSession:    scheduler.ReleaseSession,
-			Now:               nowFn,
+			ServerName:                "Goby",
+			ListenAddr:                cfg.ListenAddr,
+			ServerVideoCodecsProvider: codecProvider.Codecs,
+			GridDurationMS:            cfg.TranscodeGridMS,
+			Identity:                  identitySvc,
+			Catalog:                   catalogSvc,
+			Playstate:                 playstateSvc,
+			MediaPlane:                mediaPlaneSvc,
+			Blobs:                     blobs,
+			Bus:                       eventBus,
+			Diagnostics:               diagnostics,
+			ReleaseSession:            scheduler.ReleaseSession,
+			Now:                       nowFn,
 		})
 		embyHandler = embyAdapter.Handler()
 	}
@@ -805,18 +854,18 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			}
 		}
 		plexAdapter = plex.NewAdapter(plex.Config{
-			FriendlyName:      "Goby",
-			ServerVideoCodecs: serverVideoCodecs,
-			GridDurationMS:    cfg.TranscodeGridMS,
-			Identity:          identitySvc,
-			Catalog:           catalogSvc,
-			Playstate:         playstateSvc,
-			MediaPlane:        mediaPlaneSvc,
-			Diagnostics:       diagnostics,
-			ReleaseSession:    scheduler.ReleaseSession,
-			AssetLibraryID:    assetLibFn,
-			AssetItemID:       assetItemFn,
-			Now:               nowFn,
+			FriendlyName:              "Goby",
+			ServerVideoCodecsProvider: codecProvider.Codecs,
+			GridDurationMS:            cfg.TranscodeGridMS,
+			Identity:                  identitySvc,
+			Catalog:                   catalogSvc,
+			Playstate:                 playstateSvc,
+			MediaPlane:                mediaPlaneSvc,
+			Diagnostics:               diagnostics,
+			ReleaseSession:            scheduler.ReleaseSession,
+			AssetLibraryID:            assetLibFn,
+			AssetItemID:               assetItemFn,
+			Now:                       nowFn,
 		})
 		plexHandler = plexAdapter.Handler()
 	}
@@ -862,19 +911,23 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	n := &Node{
-		cfg:            cfg,
-		logger:         logger,
-		now:            nowFn,
-		pools:          deps.Pools,
-		eventBus:       eventBus,
-		ownsBus:        ownsBus,
-		blobs:          blobs,
-		segments:       segments,
-		ticketSigner:   signer,
-		workerAuth:     workerAuth,
-		computeRing:    computeRing,
-		computeRouter:  cRouter,
-		localHW:        localHW,
+		cfg:             cfg,
+		logger:          logger,
+		now:             nowFn,
+		pools:           deps.Pools,
+		eventBus:        eventBus,
+		ownsBus:         ownsBus,
+		blobs:           blobs,
+		segments:        segments,
+		peerStore:       peerStore,
+		ownedRingStore:  ownedRingStore,
+		ticketSigner:    signer,
+		workerAuth:      workerAuth,
+		computeRing:     computeRing,
+		leaseManager:    leaseManager,
+		computeRouter:   cRouter,
+		codecProvider:   codecProvider,
+		localHW:         localHW,
 		warmPool:       warmPool,
 		identity:       identitySvc,
 		catalog:        catalogSvc,
@@ -912,6 +965,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			ItemID          int64   `json:"item_id"`
 			ItemIDs         []int64 `json:"item_ids"`
 			AssetID         int64   `json:"asset_id"`
+			AssetOnly       bool    `json:"asset_only"`
 			AffectedUserIDs []int64 `json:"affected_user_ids"`
 			InvalidateUsers bool    `json:"invalidate_users"`
 		}
@@ -950,6 +1004,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			} else {
 				assetInv.InvalidateAll()
 			}
+		}
+		if payload.AssetOnly {
+			return
 		}
 		if payload.LibraryID > 0 {
 			targetIDs := payload.ItemIDs
@@ -1293,6 +1350,13 @@ func (n *Node) Start(ctx context.Context) error {
 		}()
 	}
 
+	if n.leaseManager != nil {
+		if err := n.leaseManager.Start(ctx); err != nil {
+			_ = n.Close(context.Background())
+			return fmt.Errorf("goby-next: start cluster lease manager: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -1316,6 +1380,11 @@ func (n *Node) Close(ctx context.Context) error {
 	n.mu.Unlock()
 
 	var errs []error
+	if n.leaseManager != nil {
+		if err := n.leaseManager.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if primarySrv != nil {
 		if err := primarySrv.Shutdown(ctx); err != nil {
 			_ = primarySrv.Close()
@@ -1346,10 +1415,28 @@ func (n *Node) Close(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	if n.peerStore != nil {
+		if err := n.peerStore.WaitReplications(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.ownedTieredStore != nil {
+		if err := n.ownedTieredStore.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.ownedRingStore != nil {
+		if err := n.ownedRingStore.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if n.warmPool != nil {
 		if err := n.warmPool.Close(ctx); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if n.codecProvider != nil {
+		n.codecProvider.Close()
 	}
 	if n.workers != nil {
 		if err := n.workers.Close(); err != nil {

@@ -270,6 +270,10 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 					assetForDTO.DurationMS = segEndMS - segStartMS
 				}
 			}
+			serverVideoCodecs := a.serverVideoCodecs
+			if a.serverVideoCodecsProvider != nil {
+				serverVideoCodecs = a.serverVideoCodecsProvider()
+			}
 			planStart := time.Now()
 			plan, err := playback.Plan(playback.PlanRequest{
 				Asset:             desc,
@@ -278,7 +282,7 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				PreferredSubIdx:   req.SubtitleStreamIndex,
 				UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
 				AllowTranscode:    allowTranscode,
-				ServerVideoCodecs: a.serverVideoCodecs,
+				ServerVideoCodecs: serverVideoCodecs,
 				GridDurationMS:    a.gridDurationMS,
 			})
 			planDur := time.Since(planStart)

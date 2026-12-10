@@ -36,6 +36,11 @@ const (
 	// InputModeRangeURL supplies a scoped read-only HTTP Range URL for exotic containers.
 	InputModeRangeURL = "range_url"
 
+	// DefaultRemoteBatchSegments is the default short-batch length (16s at 4s grid)
+	// dispatched to stateless remote workers so GPU encode slots are released
+	// immediately after each batch completes rather than held across client pauses.
+	DefaultRemoteBatchSegments = 4
+
 	maxStderrCaptureBytes            = 64 << 10
 	defaultRemoteCallerID            = "goby-node"
 	defaultMaxRemoteFailoverAttempts = 3
@@ -68,6 +73,7 @@ var (
 	_ ProgressiveBackendRunner = (*LocalFFmpegRunner)(nil)
 	_ ProgressiveBackendRunner = (*RemoteWorkerRunner)(nil)
 	_ ProgressiveBackendRunner = (*HybridRunner)(nil)
+	_ BatchRunner              = (*RemoteWorkerRunner)(nil)
 )
 
 // assembleChunkEmitter adapts a whole-segment emit callback to a progressive
@@ -344,7 +350,7 @@ func (r *LocalFFmpegRunner) RunStreamProgressive(ctx context.Context, rawReq Seg
 	return nil
 }
 
-// RemoteWorkerRunner dispatches windowed CMAF transcode streams to healthy
+// RemoteWorkerRunner dispatches short-batch CMAF transcode jobs to healthy
 // stateless goby-worker nodes selected from WorkerRegistry over mutual HMAC-SHA256
 // authenticated HTTP streaming with worker-owned slot admission and ranked failover.
 type RemoteWorkerRunner struct {
@@ -352,7 +358,8 @@ type RemoteWorkerRunner struct {
 	Auth             *workerwire.Authenticator
 	CallerID         string
 	Client           *http.Client
-	WindowSegments   int           // hint placed in WindowJobHeader; defaults to 8
+	BatchSegments    int           // short-batch size per dispatch; defaults to DefaultRemoteBatchSegments (4)
+	WindowSegments   int           // optional fallback when BatchSegments == 0
 	RequireHardware  bool
 	MaxAttempts      int           // max candidate HTTP dispatch attempts; defaults to 3
 	UnhealthyBackoff time.Duration // local backoff duration on transport/5xx error; defaults to 15s
@@ -360,6 +367,21 @@ type RemoteWorkerRunner struct {
 	Now              func() time.Time
 
 	jobSeq atomic.Uint64
+}
+
+// BatchSize returns the short-batch segment count produced per remote worker
+// dispatch (defaulting to DefaultRemoteBatchSegments = 4).
+func (r *RemoteWorkerRunner) BatchSize() int {
+	if r == nil {
+		return 0
+	}
+	if r.BatchSegments > 0 {
+		return r.BatchSegments
+	}
+	if r.WindowSegments > 0 {
+		return r.WindowSegments
+	}
+	return DefaultRemoteBatchSegments
 }
 
 func (r *RemoteWorkerRunner) unhealthyBackoff() time.Duration {
@@ -454,10 +476,8 @@ func (r *RemoteWorkerRunner) RunStreamProgressive(ctx context.Context, rawReq Se
 		return err
 	}
 
-	windowSegs := r.WindowSegments
-	if windowSegs <= 0 {
-		windowSegs = 8
-	}
+	windowSegs := r.BatchSize()
+	setActiveBatchSize(ctx, windowSegs)
 	windowMS := int64(windowSegs) * req.GridDurationMS
 	if useAudioSchedule {
 		endIdx := min(len(req.SegmentSchedule), startSeg+windowSegs+2)
@@ -807,6 +827,11 @@ func (h *HybridRunner) RunStreamProgressive(ctx context.Context, req SegmentRequ
 	if h.Local == nil {
 		return ErrNoMatchingWorker
 	}
+	localBatch := 0
+	if br, ok := h.Local.(BatchRunner); ok {
+		localBatch = br.BatchSize()
+	}
+	setActiveBatchSize(ctx, localBatch)
 	localReq := req
 	localReq.SourceRangeURL = ""
 	if localInputAvailable(localReq) {

@@ -19,6 +19,7 @@ func TestRingStoreSingleflightAndSpill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRingStore: %v", err)
 	}
+	defer func() { _ = store.Close() }()
 
 	key := SegmentKey{AssetID: 1, MediaRevision: 2, ProfileHash: "1080p-8m", Track: "video", Index: 0}
 	var calls atomic.Int32
@@ -48,6 +49,9 @@ func TestRingStoreSingleflightAndSpill(t *testing.T) {
 		if err := store.Put(context.Background(), k, bytes.Repeat([]byte{byte(i)}, 512)); err != nil {
 			t.Fatalf("Put %d: %v", i, err)
 		}
+	}
+	if err := store.WaitSpills(context.Background()); err != nil {
+		t.Fatalf("WaitSpills: %v", err)
 	}
 	st := store.Stats()
 	if st.SpillFiles == 0 {
@@ -225,6 +229,7 @@ func TestRingStoreConcurrentSpillPutGetDeleteRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRingStore: %v", err)
 	}
+	defer func() { _ = store.Close() }()
 
 	ctx := context.Background()
 	const workers = 8
@@ -290,6 +295,7 @@ func TestRingStoreByteBoundedSpillEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRingStoreWithConfig: %v", err)
 	}
+	defer func() { _ = store.Close() }()
 	ctx := context.Background()
 
 	// Insert 5 x 500B segments: 2 stay in RAM (1000B), 3 spill to disk (1500B).
@@ -298,6 +304,9 @@ func TestRingStoreByteBoundedSpillEviction(t *testing.T) {
 		if err := store.Put(ctx, k, bytes.Repeat([]byte{byte(i + 1)}, 500)); err != nil {
 			t.Fatalf("Put %d: %v", i, err)
 		}
+	}
+	if err := store.WaitSpills(ctx); err != nil {
+		t.Fatalf("WaitSpills: %v", err)
 	}
 	st := store.Stats()
 	if st.SpillFiles != 3 || st.SpillBytes != 1500 {
@@ -313,6 +322,9 @@ func TestRingStoreByteBoundedSpillEviction(t *testing.T) {
 	}
 	if err := store.Put(ctx, big2, bytes.Repeat([]byte{0xBB}, 1100)); err != nil {
 		t.Fatalf("Put big2: %v", err)
+	}
+	if err := store.WaitSpills(ctx); err != nil {
+		t.Fatalf("WaitSpills big: %v", err)
 	}
 
 	st = store.Stats()
@@ -365,11 +377,15 @@ func TestRingStoreByteBoundedSpillEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRingStoreWithConfig entryCap: %v", err)
 	}
+	defer func() { _ = entryCapStore.Close() }()
 	for i := 0; i < 6; i++ {
 		k := SegmentKey{AssetID: 2, MediaRevision: 1, ProfileHash: "720p", Track: "video", Index: i}
 		if err := entryCapStore.Put(ctx, k, bytes.Repeat([]byte{byte(i + 1)}, 150)); err != nil {
 			t.Fatalf("Put entryCap %d: %v", i, err)
 		}
+	}
+	if err := entryCapStore.WaitSpills(ctx); err != nil {
+		t.Fatalf("WaitSpills entryCap: %v", err)
 	}
 	stCap := entryCapStore.Stats()
 	if stCap.SpillFiles > 2 {
@@ -387,6 +403,7 @@ func TestRingStoreMissingAndCorruptedSpillFileCountsMissAndPrunesEntry(t *testin
 	if err != nil {
 		t.Fatalf("NewRingStoreWithConfig: %v", err)
 	}
+	defer func() { _ = store.Close() }()
 	ctx := context.Background()
 
 	k0 := SegmentKey{AssetID: 7, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
@@ -396,6 +413,9 @@ func TestRingStoreMissingAndCorruptedSpillFileCountsMissAndPrunesEntry(t *testin
 		if err := store.Put(ctx, k, bytes.Repeat([]byte{byte(k.Index + 1)}, 400)); err != nil {
 			t.Fatalf("Put %s: %v", k.String(), err)
 		}
+	}
+	if err := store.WaitSpills(ctx); err != nil {
+		t.Fatalf("WaitSpills: %v", err)
 	}
 
 	stBefore := store.Stats()
@@ -491,6 +511,7 @@ func TestRingStoreNodeIDSpillIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRingStoreWithConfig node A: %v", err)
 	}
+	defer func() { _ = storeA.Close() }()
 
 	k0 := SegmentKey{AssetID: 10, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
 	k1 := SegmentKey{AssetID: 10, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 1}
@@ -502,6 +523,9 @@ func TestRingStoreNodeIDSpillIsolation(t *testing.T) {
 	}
 	if err := storeA.Put(ctx, k1, payloadA1); err != nil {
 		t.Fatalf("storeA Put k1: %v", err)
+	}
+	if err := storeA.WaitSpills(ctx); err != nil {
+		t.Fatalf("storeA WaitSpills: %v", err)
 	}
 	if st := storeA.Stats(); st.SpillFiles != 1 {
 		t.Fatalf("expected storeA SpillFiles=1, got %+v", st)
@@ -519,6 +543,7 @@ func TestRingStoreNodeIDSpillIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRingStoreWithConfig node B: %v", err)
 	}
+	defer func() { _ = storeB.Close() }()
 
 	payloadB0 := bytes.Repeat([]byte{0xBB}, 400)
 	payloadB1 := bytes.Repeat([]byte{0xBC}, 400)
@@ -527,6 +552,9 @@ func TestRingStoreNodeIDSpillIsolation(t *testing.T) {
 	}
 	if err := storeB.Put(ctx, k1, payloadB1); err != nil {
 		t.Fatalf("storeB Put k1: %v", err)
+	}
+	if err := storeB.WaitSpills(ctx); err != nil {
+		t.Fatalf("storeB WaitSpills: %v", err)
 	}
 
 	// Both replicas must read back their own intact spilled segments.
@@ -580,42 +608,41 @@ func TestRingStoreStateSpillingServesRAMHits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRingStoreWithConfig: %v", err)
 	}
+	defer func() { _ = store.Close() }()
 	ctx := context.Background()
 
 	k0 := SegmentKey{AssetID: 55, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
-	k1 := SegmentKey{AssetID: 55, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 1}
 	payload0 := bytes.Repeat([]byte{0x5A}, 400)
-	payload1 := bytes.Repeat([]byte{0x7C}, 400)
 
 	if err := store.Put(ctx, k0, payload0); err != nil {
 		t.Fatalf("Put k0: %v", err)
 	}
 
-	// Simulate the exact in-flight window between selectEvictionsLocked and executeSpills:
-	// insert k1 under lock and select k0 for spilling without flushing it to disk yet.
-	store.mu.Lock()
-	store.genSeq++
-	el1 := store.lru.PushFront(&ringEntry{
-		key:      k1.String(),
-		assetID:  k1.AssetID,
-		mediaRev: k1.MediaRevision,
-		gen:      store.genSeq,
-		data:     append([]byte(nil), payload1...),
-		state:    stateInRAM,
-		size:     int64(len(payload1)),
-	})
-	store.items[k1.String()] = el1
-	store.usedBytes += int64(len(payload1))
-
-	var removePaths []string
-	tasks := store.selectEvictionsLocked(&removePaths)
-	el0 := store.items[k0.String()]
-	entry0 := el0.Value.(*ringEntry)
-	if len(tasks) != 1 || entry0.state != stateSpilling {
-		store.mu.Unlock()
-		t.Fatalf("expected 1 spill task for k0 in stateSpilling, got tasks=%d state=%v", len(tasks), entry0.state)
+	// Simulate the exact in-flight window while k0 is transitioning to disk
+	// before processSpillTask completes.
+	k0Str := k0.String()
+	shIdx := ringShardIndex(k0Str)
+	sh := &store.shards[shIdx]
+	sh.mu.Lock()
+	entry0 := sh.items[k0Str]
+	if entry0 == nil || entry0.state != stateInRAM {
+		sh.mu.Unlock()
+		t.Fatalf("expected k0 in stateInRAM, got %+v", entry0)
 	}
-	store.mu.Unlock()
+	sh.ramLRU.Remove(entry0.ramEl)
+	entry0.ramEl = nil
+	sh.updateOldestTouchLocked()
+	store.usedBytes.Add(-entry0.size)
+	entry0.state = stateSpilling
+	task := spillTask{
+		key:      entry0.key,
+		shardIdx: shIdx,
+		entry:    entry0,
+		gen:      entry0.gen,
+		path:     store.spillFilePath(entry0.key, entry0.gen),
+		data:     entry0.data,
+	}
+	sh.mu.Unlock()
 
 	// Get while k0 is in stateSpilling MUST serve the segment from RAM as a cache hit.
 	got, err := store.Get(ctx, k0)
@@ -632,17 +659,98 @@ func TestRingStoreStateSpillingServesRAMHits(t *testing.T) {
 
 	// Complete the spill: entry transitions to stateSpilled, RAM slice is released,
 	// and subsequent Get serves from disk.
-	store.executeSpills(tasks)
+	store.processSpillTask(task)
 
-	store.mu.Lock()
+	sh.mu.Lock()
 	if entry0.state != stateSpilled || entry0.data != nil {
-		store.mu.Unlock()
+		sh.mu.Unlock()
 		t.Fatalf("expected k0 transitioned to stateSpilled with nil RAM data, got state=%v dataLen=%d", entry0.state, len(entry0.data))
 	}
-	store.mu.Unlock()
+	sh.mu.Unlock()
 
 	gotAfter, err := store.Get(ctx, k0)
 	if err != nil || !bytes.Equal(gotAfter, payload0) {
-		t.Fatalf("Get(k0) after executeSpills failed: err=%v len=%d", err, len(gotAfter))
+		t.Fatalf("Get(k0) after processSpillTask failed: err=%v len=%d", err, len(gotAfter))
 	}
 }
+
+func TestRingStore64ShardZeroCopyImmutableAndConcurrentRace(t *testing.T) {
+	store, err := NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ctx := context.Background()
+	key := SegmentKey{AssetID: 99, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: 7}
+	input := bytes.Repeat([]byte{0x33}, 8192)
+	if err := store.Put(ctx, key, input); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	// Mutating caller's input buffer after Put MUST NOT affect cached bytes.
+	input[0] = 0xFF
+	input[len(input)-1] = 0xEE
+
+	got1, err := store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get #1: %v", err)
+	}
+	got2, err := store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get #2: %v", err)
+	}
+	if got1[0] != 0x33 || got1[len(got1)-1] != 0x33 {
+		t.Fatalf("caller mutation leaked into cache: first=0x%x last=0x%x", got1[0], got1[len(got1)-1])
+	}
+	// Zero-copy read verification: both Get calls return the exact same backing array.
+	if &got1[0] != &got2[0] {
+		t.Fatalf("expected zero-copy identical backing slice on repeated Get, got %p vs %p", &got1[0], &got2[0])
+	}
+
+	// Verify 64-shard concurrent read/write/evict safety under -race.
+	spill := t.TempDir()
+	sharded, err := NewRingStoreWithConfig(Config{
+		MaxBytes:      32 << 10,
+		SpillDir:      spill,
+		MaxSpillBytes: 256 << 10,
+	})
+	if err != nil {
+		t.Fatalf("NewRingStoreWithConfig: %v", err)
+	}
+	defer func() { _ = sharded.Close() }()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			payload := bytes.Repeat([]byte{byte(gid + 1)}, 1024)
+			for i := 0; i < 80; i++ {
+				k := SegmentKey{
+					AssetID:       int64(gid + 1),
+					MediaRevision: 1,
+					ProfileHash:   "720p",
+					Track:         "video",
+					Index:         i,
+				}
+				if err := sharded.Put(ctx, k, payload); err != nil {
+					t.Errorf("Put: %v", err)
+				}
+				if b, err := sharded.Get(ctx, k); err == nil {
+					if len(b) != len(payload) || b[0] != payload[0] {
+						t.Errorf("corrupted Get for %s: len=%d first=0x%x", k.String(), len(b), b[0])
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if err := sharded.WaitSpills(ctx); err != nil {
+		t.Fatalf("WaitSpills: %v", err)
+	}
+	if st := sharded.Stats(); st.UsedBytes > 32<<10 {
+		t.Fatalf("UsedBytes %d exceeded MaxBytes %d", st.UsedBytes, 32<<10)
+	}
+}
+

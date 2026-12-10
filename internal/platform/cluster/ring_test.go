@@ -225,3 +225,100 @@ func TestRingUpdatePeersPreservesHealthAndDropsRemoved(t *testing.T) {
 		t.Fatalf("re-added node-c Allow = (%v, %v), want (true, false)", ok, probe)
 	}
 }
+
+func TestRingHalfOpenTimeoutRecoversStuckProbe(t *testing.T) {
+	var clockMu sync.Mutex
+	cur := time.Unix(1_730_000_000, 0).UTC()
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		cur = cur.Add(d)
+		clockMu.Unlock()
+	}
+
+	self := "http://node-a:8096"
+	peerB := "http://node-b:8096"
+	peerC := "http://node-c:8096"
+
+	r := NewRing(RingConfig{
+		SelfURL:          self,
+		PeerURLs:         []string{peerB, peerC},
+		BreakerThreshold: 1,
+		BreakerCooldown:  10 * time.Second,
+		HalfOpenTimeout:  15 * time.Second,
+		Now:              nowFn,
+	})
+
+	var keyForB string
+	for i := 0; i < 1000; i++ {
+		k := fmt.Sprintf("stream:%d:1:1080p:video", i)
+		if r.OwnerForKey(k) == peerB {
+			keyForB = k
+			break
+		}
+	}
+	if keyForB == "" {
+		t.Fatal("failed to locate key owned by peerB")
+	}
+
+	// Open peerB, advance past cooldown, and acquire half-open probe that never settles
+	// (simulating a leaked/stalled probe without RecordSuccess/RecordFailure/ReleaseProbe).
+	r.RecordFailure(peerB)
+	advance(11 * time.Second)
+	if ok, isProbe := r.Allow(peerB); !ok || !isProbe {
+		t.Fatalf("first probe Allow(peerB) = (%v, %v), want (true, true)", ok, isProbe)
+	}
+
+	// Before HalfOpenTimeout elapses, peerB stays blocked for concurrent callers.
+	advance(10 * time.Second)
+	if ok, isProbe := r.Allow(peerB); ok || isProbe {
+		t.Fatalf("before HalfOpenTimeout Allow(peerB) = (%v, %v), want (false, false)", ok, isProbe)
+	}
+	for _, u := range r.HealthyOwnersForKey(keyForB, 3) {
+		if u == peerB {
+			t.Fatalf("HealthyOwnersForKey included peerB before HalfOpenTimeout elapsed")
+		}
+	}
+
+	// Advance past HalfOpenTimeout (15s total): peerB must become probeable again
+	// and allow exactly one fresh probe concurrently.
+	advance(6 * time.Second)
+	healthy := r.HealthyOwnersForKey(keyForB, 2)
+	if len(healthy) == 0 || healthy[0] != peerB {
+		t.Fatalf("HealthyOwnersForKey after HalfOpenTimeout = %v, want peerB first", healthy)
+	}
+
+	var (
+		wg         sync.WaitGroup
+		probeWins  atomic.Int32
+		allowCount atomic.Int32
+	)
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, isProbe := r.Allow(peerB)
+			if ok {
+				allowCount.Add(1)
+			}
+			if isProbe {
+				probeWins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if allowCount.Load() != 1 || probeWins.Load() != 1 {
+		t.Fatalf("concurrent HalfOpenTimeout recovery: allow=%d probe=%d, want 1, 1", allowCount.Load(), probeWins.Load())
+	}
+
+	// Settling the fresh probe closes the circuit cleanly.
+	r.RecordSuccess(peerB)
+	if ok, isProbe := r.Allow(peerB); !ok || isProbe {
+		t.Fatalf("after RecordSuccess Allow(peerB) = (%v, %v), want (true, false)", ok, isProbe)
+	}
+}
+

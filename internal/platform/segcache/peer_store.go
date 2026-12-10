@@ -66,8 +66,10 @@ type PeerStore struct {
 	syncReplicate    bool
 	now              func() time.Time
 
-	repSem chan struct{}
-	repWG  sync.WaitGroup
+	repSem     chan struct{}
+	repMu      sync.Mutex
+	repPending int64
+	repIdleCh  chan struct{}
 
 	flights  *flightGroup
 	peerHits atomic.Int64
@@ -133,6 +135,9 @@ func NewPeerStore(local Store, cfg PeerConfig) (*PeerStore, error) {
 		hc = &http.Client{}
 	}
 
+	idleCh := make(chan struct{})
+	close(idleCh)
+
 	return &PeerStore{
 		local:            local,
 		selfURL:          selfURL,
@@ -145,16 +150,18 @@ func NewPeerStore(local Store, cfg PeerConfig) (*PeerStore, error) {
 		syncReplicate:    cfg.SyncReplicate,
 		now:              nowFn,
 		repSem:           make(chan struct{}, repConcurrency),
+		repIdleCh:        idleCh,
 		flights:          newFlightGroup(),
 	}, nil
 }
 
-// OwnerURL returns the deterministic consistent-hash owner URL for assetID.
-func (s *PeerStore) OwnerURL(assetID int64) string {
+// OwnerURL returns the deterministic consistent-hash primary owner URL for key
+// using canonical StreamOwnerKey so Compute Owner == Segment Owner.
+func (s *PeerStore) OwnerURL(key SegmentKey) string {
 	if s.ring == nil {
 		return ""
 	}
-	return s.ring.OwnerForKey(fmt.Sprintf("asset:%d", assetID))
+	return s.ring.OwnerForKey(StreamOwnerKey(key))
 }
 
 // PutLocal writes strictly to the underlying local store without triggering
@@ -231,15 +238,25 @@ func (s *PeerStore) GetOrCompute(ctx context.Context, key SegmentKey, compute fu
 }
 
 // WaitReplications blocks until all currently in-flight asynchronous owner
-// replications complete or ctx expires.
+// replications complete or ctx expires. Safe for concurrent calls alongside Put.
 func (s *PeerStore) WaitReplications(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
-		s.repWG.Wait()
-		close(done)
-	}()
+	if s == nil {
+		return nil
+	}
+	s.repMu.Lock()
+	if s.repPending == 0 {
+		s.repMu.Unlock()
+		return nil
+	}
+	ch := s.repIdleCh
+	s.repMu.Unlock()
+
+	if ctx == nil {
+		<-ch
+		return nil
+	}
 	select {
-	case <-done:
+	case <-ch:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -346,8 +363,15 @@ func (s *PeerStore) ServeInternalSegment(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *PeerStore) replicateToOwner(ctx context.Context, key SegmentKey, data []byte) {
-	owner := s.OwnerURL(key.AssetID)
-	if owner == "" || owner == s.selfURL || s.auth == nil || len(data) == 0 || int64(len(data)) > maxSegmentBytes {
+	if s.ring == nil || s.auth == nil || len(data) == 0 || int64(len(data)) > maxSegmentBytes {
+		return
+	}
+	owners := s.ring.HealthyOwnersForKey(StreamOwnerKey(key), 2)
+	if len(owners) == 0 {
+		return
+	}
+	owner := owners[0]
+	if owner == "" || owner == s.selfURL {
 		return
 	}
 	if s.syncReplicate {
@@ -357,12 +381,23 @@ func (s *PeerStore) replicateToOwner(ctx context.Context, key SegmentKey, data [
 
 	select {
 	case s.repSem <- struct{}{}:
-		cp := append([]byte(nil), data...)
-		s.repWG.Add(1)
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		s.repMu.Lock()
+		if s.repPending == 0 {
+			s.repIdleCh = make(chan struct{})
+		}
+		s.repPending++
+		s.repMu.Unlock()
 		go func() {
 			defer func() {
 				<-s.repSem
-				s.repWG.Done()
+				s.repMu.Lock()
+				s.repPending--
+				if s.repPending == 0 {
+					close(s.repIdleCh)
+				}
+				s.repMu.Unlock()
 			}()
 			s.pushToPeer(context.Background(), owner, key, cp)
 		}()
@@ -423,14 +458,35 @@ func (s *PeerStore) pushToPeer(ctx context.Context, owner string, key SegmentKey
 }
 
 func (s *PeerStore) fetchFromPeer(ctx context.Context, key SegmentKey) ([]byte, error) {
-	owner := s.OwnerURL(key.AssetID)
-	if owner == "" || owner == s.selfURL || s.auth == nil {
+	if s.ring == nil || s.auth == nil {
 		return nil, ErrNotFound
 	}
+	owners := s.ring.HealthyOwnersForKey(StreamOwnerKey(key), 2)
+	for _, owner := range owners {
+		if owner == "" || owner == s.selfURL {
+			continue
+		}
+		if ctx.Err() != nil {
+			return nil, ErrNotFound
+		}
+		data, retryBackup := s.fetchFromSinglePeer(ctx, owner, key)
+		if len(data) > 0 {
+			return data, nil
+		}
+		if !retryBackup {
+			return nil, ErrNotFound
+		}
+	}
+	return nil, ErrNotFound
+}
 
+// fetchFromSinglePeer attempts an authenticated GET from owner. It returns
+// retryBackup=true when the peer's circuit is unavailable or the peer failed
+// with a transport/5xx error so fetchFromPeer fails over to a backup owner.
+func (s *PeerStore) fetchFromSinglePeer(ctx context.Context, owner string, key SegmentKey) (data []byte, retryBackup bool) {
 	allowed, isProbe := s.allowPeer(owner)
 	if !allowed {
-		return nil, ErrNotFound
+		return nil, true
 	}
 	settled := false
 	defer func() {
@@ -445,10 +501,10 @@ func (s *PeerStore) fetchFromPeer(ctx context.Context, key SegmentKey) ([]byte, 
 	reqURL := owner + internalSegmentPath(key)
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return nil, ErrNotFound
+		return nil, true
 	}
 	if err := s.auth.SignRequest(req, s.nodeID, "", s.now().UTC()); err != nil {
-		return nil, ErrNotFound
+		return nil, false
 	}
 
 	resp, err := s.httpClient.Do(req)
@@ -457,8 +513,9 @@ func (s *PeerStore) fetchFromPeer(ctx context.Context, key SegmentKey) ([]byte, 
 		if ctx.Err() == nil {
 			s.recordPeerFailure(owner)
 			settled = true
+			return nil, true
 		}
-		return nil, ErrNotFound
+		return nil, false
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -466,31 +523,31 @@ func (s *PeerStore) fetchFromPeer(ctx context.Context, key SegmentKey) ([]byte, 
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 		s.recordPeerFailure(owner)
 		settled = true
-		return nil, ErrNotFound
+		return nil, true
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 		s.recordPeerSuccess(owner)
 		settled = true
-		return nil, ErrNotFound
+		return nil, false
 	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
-		return nil, ErrNotFound
+		return nil, false
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSegmentBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSegmentBytes+1))
 	if err != nil {
 		s.recordPeerFailure(owner)
 		settled = true
-		return nil, ErrNotFound
+		return nil, true
 	}
 	s.recordPeerSuccess(owner)
 	settled = true
-	if len(data) == 0 || int64(len(data)) > maxSegmentBytes {
-		return nil, ErrNotFound
+	if len(body) == 0 || int64(len(body)) > maxSegmentBytes {
+		return nil, false
 	}
-	return data, nil
+	return body, false
 }
 
 func (s *PeerStore) allowPeer(peer string) (allowed bool, isProbe bool) {
