@@ -21,7 +21,7 @@ const (
 	defaultSegCacheMaxMB         = 256
 	defaultCQRSMaxMB             = 256
 	defaultFFmpegBin             = "ffmpeg"
-	defaultTranscodeGridMS int64 = 2000
+	defaultTranscodeGridMS int64 = 4000
 	minTranscodeGridMS     int64 = 1000
 	maxTranscodeGridMS     int64 = 10000
 	minSecretBytes               = 32

@@ -1269,10 +1269,12 @@ func (s *Service) ServeTranscodeSegment(
 		Track:         "muxed",
 		Index:         segIndex,
 	}
-	data, err := s.getOrEnsureTranscodedSegment(ctx, key, func(computeCtx context.Context) ([]byte, error) {
-		if s.transcoder == nil {
-			return nil, ErrNoTranscoder
-		}
+	ct := contentTypeISOSegment
+	if segIndex == -1 {
+		ct = contentTypeMP4Video
+	}
+
+	buildReq := func(computeCtx context.Context) TranscodeRequest {
 		var specPtr *TranscodeSpec
 		if spec, ok := s.LookupTranscodeSpec(profile); ok {
 			specCopy := spec
@@ -1317,16 +1319,74 @@ func (s *Service) ServeTranscodeSegment(
 				}
 			}
 		}
-		return s.transcoder.EnsureSegment(computeCtx, req)
+		return req
+	}
+
+	// Warm segcache fast path: serve with exact Content-Length and zero chunked overhead.
+	if s.segments != nil {
+		if data, hitErr := s.segments.Get(ctx, key); hitErr == nil {
+			writeBytesResponse(w, r, ct, cacheControlImmutable, data)
+			return nil
+		}
+	}
+
+	// Cold miss progressive streaming path for media segments when supported by transcoder.
+	if prog, ok := s.transcoder.(ProgressiveTranscodeProvider); ok && segIndex >= 0 && (r == nil || r.Method != http.MethodHead) {
+		req := buildReq(ctx)
+		flusher, _ := w.(http.Flusher)
+		headersWritten := false
+		cacher, hasCacher := s.transcoder.(segmentCachingTranscoder)
+		shouldPutCache := s.segments != nil && (!hasCacher || !cacher.CachesSegments())
+		var cacheBuf []byte
+
+		_, streamErr := prog.StreamSegment(ctx, req, func(chunk []byte) error {
+			if len(chunk) == 0 {
+				return nil
+			}
+			if !headersWritten {
+				w.Header().Set("Content-Type", ct)
+				w.Header().Set("Cache-Control", cacheControlImmutable)
+				w.WriteHeader(http.StatusOK)
+				headersWritten = true
+			}
+			if shouldPutCache {
+				cacheBuf = append(cacheBuf, chunk...)
+			}
+			if _, werr := w.Write(chunk); werr != nil {
+				return werr
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return nil
+		})
+		if streamErr != nil {
+			if !headersWritten {
+				return streamErr
+			}
+			return nil
+		}
+		if shouldPutCache && len(cacheBuf) > 0 {
+			_ = s.segments.Put(context.WithoutCancel(ctx), key, cacheBuf)
+		}
+		if !headersWritten {
+			w.Header().Set("Content-Type", ct)
+			w.Header().Set("Cache-Control", cacheControlImmutable)
+			w.WriteHeader(http.StatusOK)
+		}
+		return nil
+	}
+
+	data, err := s.getOrEnsureTranscodedSegment(ctx, key, func(computeCtx context.Context) ([]byte, error) {
+		if s.transcoder == nil {
+			return nil, ErrNoTranscoder
+		}
+		return s.transcoder.EnsureSegment(computeCtx, buildReq(computeCtx))
 	})
 	if err != nil {
 		return err
 	}
 
-	ct := contentTypeISOSegment
-	if segIndex == -1 {
-		ct = contentTypeMP4Video
-	}
 	writeBytesResponse(w, r, ct, cacheControlImmutable, data)
 	return nil
 }

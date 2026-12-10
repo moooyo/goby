@@ -76,6 +76,7 @@ type JobStartPayload struct {
 	PreRollMS        int64  `json:"pre_roll_ms,omitempty"`
 	DurationMS       int64  `json:"duration_ms,omitempty"`
 	GridDurationMS   int64  `json:"grid_duration_ms,omitempty"`
+	ChunkDurationMS  int64  `json:"chunk_duration_ms,omitempty"`
 	VideoStreamIndex int    `json:"video_stream_index"`
 	AudioStreamIndex int    `json:"audio_stream_index"`
 	VideoCodec       string `json:"video_codec,omitempty"`

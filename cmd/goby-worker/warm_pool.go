@@ -1225,6 +1225,7 @@ func buildHelperJobStartPayload(job workerwire.WindowJobHeader, hw ffmpeg.Hardwa
 		payload.PreRollMS = s.PreRollMS
 		payload.DurationMS = s.DurationMS
 		payload.GridDurationMS = gridMS
+		payload.ChunkDurationMS = s.ChunkDurationMS
 		payload.VideoStreamIndex = s.VideoStreamIndex
 		payload.AudioStreamIndex = s.AudioStreamIndex
 		payload.VideoCodec = s.VideoCodec

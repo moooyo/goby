@@ -264,6 +264,9 @@ func (s *StreamSplitter) NextFragment() (StreamFragment, error) {
 				s.lastSeq = seq
 			} else {
 				seq = s.nextMonotonicSequence(moofRes.hasMFHD, moofRes.sequence)
+				if moofRes.hasMFHD && seq != moofRes.sequence {
+					rewriteSeq = seq
+				}
 			}
 			s.emittedCount++
 
@@ -1142,4 +1145,114 @@ func applyDeltaU64(oldBase uint64, deltaUnits int64) uint64 {
 		return 0
 	}
 	return oldBase - uAbs
+}
+
+// SegmentChunk holds one progressive CMAF chunk (moof+mdat) or finalization
+// signal belonging to deterministic segment Index.
+type SegmentChunk struct {
+	Index    int
+	Data     []byte
+	IsFinal  bool
+	Fragment StreamFragment
+}
+
+// SegmentChunker groups live StreamSplitter fragments into deterministic
+// gridMS segments while emitting each moof+mdat fragment immediately.
+type SegmentChunker struct {
+	splitter    *StreamSplitter
+	gridMS      int64
+	chunked     bool
+	currentSeg  int
+	active      bool
+	segDurMS    int64
+	pendingFrag *StreamFragment
+	eof         bool
+}
+
+// NewSegmentChunker wraps splitter to map fragments onto deterministic segment
+// indices starting at startSeg. When chunked is false, every fragment is emitted
+// directly as a final single-fragment segment with zero overhead.
+func NewSegmentChunker(splitter *StreamSplitter, startSeg int, gridMS int64, chunked bool) *SegmentChunker {
+	if startSeg < 0 {
+		startSeg = 0
+	}
+	return &SegmentChunker{
+		splitter:   splitter,
+		gridMS:     gridMS,
+		chunked:    chunked,
+		currentSeg: startSeg,
+	}
+}
+
+// NextChunk returns the next progressive CMAF chunk or io.EOF when complete.
+// On a keyframe rollover or EOF, it emits a finalization chunk (IsFinal=true,
+// Data=nil) for the completed segment before emitting the next segment's first chunk.
+func (c *SegmentChunker) NextChunk() (SegmentChunk, error) {
+	if c == nil || c.splitter == nil {
+		return SegmentChunk{}, fmt.Errorf("%w: nil chunker", ErrStreamMalformed)
+	}
+	if !c.chunked {
+		frag, err := c.splitter.NextFragment()
+		if err != nil {
+			return SegmentChunk{}, err
+		}
+		segIdx := c.currentSeg
+		c.currentSeg++
+		return SegmentChunk{Index: segIdx, Data: frag.Bytes, IsFinal: true, Fragment: frag}, nil
+	}
+	if c.pendingFrag != nil {
+		frag := *c.pendingFrag
+		c.pendingFrag = nil
+		return c.emitFresh(frag), nil
+	}
+	if c.eof {
+		return SegmentChunk{}, io.EOF
+	}
+	frag, err := c.splitter.NextFragment()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			c.eof = true
+			if c.active {
+				segIdx := c.currentSeg
+				c.active = false
+				c.currentSeg++
+				c.segDurMS = 0
+				return SegmentChunk{Index: segIdx, IsFinal: true}, nil
+			}
+			return SegmentChunk{}, io.EOF
+		}
+		return SegmentChunk{}, err
+	}
+	if !c.active {
+		return c.emitFresh(frag), nil
+	}
+	if c.shouldRollover(frag) {
+		prevSeg := c.currentSeg
+		c.currentSeg++
+		c.active = false
+		c.segDurMS = 0
+		fcopy := frag
+		c.pendingFrag = &fcopy
+		return SegmentChunk{Index: prevSeg, IsFinal: true}, nil
+	}
+	c.segDurMS += frag.DurationMS
+	return SegmentChunk{Index: c.currentSeg, Data: frag.Bytes, IsFinal: false, Fragment: frag}, nil
+}
+
+func (c *SegmentChunker) emitFresh(frag StreamFragment) SegmentChunk {
+	segIdx := c.currentSeg
+	if c.gridMS > 0 && frag.DurationMS >= c.gridMS-250 {
+		c.currentSeg++
+		return SegmentChunk{Index: segIdx, Data: frag.Bytes, IsFinal: true, Fragment: frag}
+	}
+	c.active = true
+	c.segDurMS = frag.DurationMS
+	return SegmentChunk{Index: segIdx, Data: frag.Bytes, IsFinal: false, Fragment: frag}
+}
+
+func (c *SegmentChunker) shouldRollover(frag StreamFragment) bool {
+	if frag.Keyframe {
+		return c.gridMS <= 0 || c.segDurMS >= c.gridMS-250 || (c.segDurMS == 0 && frag.DurationMS == 0)
+	}
+	return c.gridMS > 0 && c.segDurMS >= c.gridMS+500
 }

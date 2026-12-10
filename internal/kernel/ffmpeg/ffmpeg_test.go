@@ -483,8 +483,14 @@ func TestTier3DeterministicGridAndPreRoll(t *testing.T) {
 	if !slices.Equal(ssVals, []string{"117.500", "2.500"}) {
 		t.Fatalf("-ss values = %v, want [117.500 2.500]", ssVals)
 	}
-	if got := flagValue(t, args, "-movflags"); got != cmafMovFlags {
-		t.Fatalf("-movflags = %q, want %q", got, cmafMovFlags)
+	if got := flagValue(t, args, "-movflags"); got != cmafChunkedMovFlags {
+		t.Fatalf("-movflags = %q, want %q", got, cmafChunkedMovFlags)
+	}
+	if got := flagValue(t, args, "-frag_duration"); got != "500000" {
+		t.Fatalf("-frag_duration = %q, want 500000", got)
+	}
+	if got := flagValue(t, args, "-flush_packets"); got != "1" {
+		t.Fatalf("-flush_packets = %q, want 1", got)
 	}
 	if got := flagValue(t, args, "-output_ts_offset"); got != "120.000" {
 		t.Fatalf("-output_ts_offset = %q, want 120.000", got)
@@ -510,6 +516,73 @@ func TestTier3DeterministicGridAndPreRoll(t *testing.T) {
 	if args[len(args)-1] != "pipe:1" {
 		t.Fatalf("output = %q, want pipe:1", args[len(args)-1])
 	}
+}
+
+func TestWindowCMAFChunkDurationModes(t *testing.T) {
+	t.Run("disabled_negative_uses_frag_keyframe", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/movie.mkv",
+			VideoStreamIndex: 0,
+			GridDurationMS:   4_000,
+			ChunkDurationMS:  -1,
+			VideoCodec:       "h264",
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs: %v", err)
+		}
+		if got := flagValue(t, args, "-movflags"); got != cmafMovFlags {
+			t.Fatalf("-movflags = %q, want %q", got, cmafMovFlags)
+		}
+		if slices.Contains(args, "-frag_duration") {
+			t.Fatalf("expected no -frag_duration when chunking disabled: %v", args)
+		}
+		if slices.Contains(args, "-flush_packets") {
+			t.Fatalf("expected no -flush_packets when chunking disabled: %v", args)
+		}
+	})
+
+	t.Run("custom_chunk_duration_emits_chunked_flags", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/movie.mkv",
+			VideoStreamIndex: 0,
+			GridDurationMS:   4_000,
+			ChunkDurationMS:  1_000,
+			VideoCodec:       "h264",
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs: %v", err)
+		}
+		if got := flagValue(t, args, "-force_key_frames"); got != "expr:gte(t,n_forced*4.000)" {
+			t.Fatalf("-force_key_frames = %q, want 4.000 grid", got)
+		}
+		if got := flagValue(t, args, "-movflags"); got != cmafChunkedMovFlags {
+			t.Fatalf("-movflags = %q, want %q", got, cmafChunkedMovFlags)
+		}
+		if got := flagValue(t, args, "-frag_duration"); got != "1000000" {
+			t.Fatalf("-frag_duration = %q, want 1000000", got)
+		}
+		if got := flagValue(t, args, "-flush_packets"); got != "1" {
+			t.Fatalf("-flush_packets = %q, want 1", got)
+		}
+	})
+
+	t.Run("short_grid_under_2s_defaults_to_non_chunked", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/movie.mkv",
+			VideoStreamIndex: 0,
+			GridDurationMS:   1_000,
+			VideoCodec:       "h264",
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs: %v", err)
+		}
+		if got := flagValue(t, args, "-movflags"); got != cmafMovFlags {
+			t.Fatalf("-movflags = %q, want %q", got, cmafMovFlags)
+		}
+		if slices.Contains(args, "-frag_duration") {
+			t.Fatalf("expected no -frag_duration on 1s grid by default: %v", args)
+		}
+	})
 }
 
 func TestClosedGOPBFramesAndQualityCappedVBV(t *testing.T) {

@@ -11,6 +11,7 @@ var ErrInvalidSpec = errors.New("ffmpeg: invalid spec")
 
 const (
 	defaultGridDurationMS    int64 = 4000
+	defaultChunkDurationMS   int64 = 500
 	defaultSegmentDurationMS int64 = 4000
 	defaultVideoBitrateBPS   int64 = 4_000_000
 	defaultAACBitrateBPS     int64 = 192_000
@@ -21,6 +22,7 @@ const (
 
 	minGridDurationMS    int64 = 500
 	maxGridDurationMS    int64 = 30_000
+	minChunkDurationMS   int64 = 100
 	minSegmentDurationMS int64 = 500
 	maxSegmentDurationMS int64 = 30_000
 	maxDurationMS        int64 = 30 * 24 * 60 * 60 * 1000
@@ -127,6 +129,7 @@ type WindowTranscodeSpec struct {
 	PreRollMS        int64
 	DurationMS       int64 // optional; 0 streams continuously forward
 	GridDurationMS   int64 // defaults to 4000
+	ChunkDurationMS  int64 // optional progressive CMAF fragment duration in ms; 0 defaults to 500 when GridDurationMS >= 2000, < 0 disables chunking
 
 	VideoCodec      string // "h264", "hevc", or "av1"
 	TargetWidth     int    // optional even width; requires TargetHeight
@@ -261,6 +264,9 @@ func (s WindowTranscodeSpec) Validate() error {
 	}
 	if s.GridDurationMS < 0 || (s.GridDurationMS > 0 && (s.GridDurationMS < minGridDurationMS || s.GridDurationMS > maxGridDurationMS)) {
 		return invalidSpec("grid duration ms")
+	}
+	if s.ChunkDurationMS > 0 && (s.ChunkDurationMS < minChunkDurationMS || s.ChunkDurationMS > maxGridDurationMS) {
+		return invalidSpec("chunk duration ms")
 	}
 
 	vcodec := normalizeCodec(s.VideoCodec)

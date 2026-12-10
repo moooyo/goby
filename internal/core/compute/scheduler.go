@@ -136,12 +136,23 @@ func (r SegmentRequest) normalized() (SegmentRequest, error) {
 	return r, nil
 }
 
+// SegmentChunkSink receives progressive CMAF chunk bytes as they arrive during
+// an in-flight transcode segment, or the complete cached segment on a warm hit.
+type SegmentChunkSink func(chunk []byte) error
+
 // BackendRunner executes a continuous CMAF transcode stream (either via local
 // FFmpeg or a remote goby-worker) and invokes emit for each init (-1) and media
 // (>=0) segment. Blocking inside emit applies stdout/TCP backpressure so FFmpeg
 // pauses at ~0% CPU when lookahead reaches the configured watermark.
 type BackendRunner interface {
 	RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error
+}
+
+// ProgressiveBackendRunner is optionally implemented by BackendRunner
+// implementations capable of streaming sub-segment CMAF moof+mdat chunks
+// progressively before the full deterministic segment completes.
+type ProgressiveBackendRunner interface {
+	RunStreamProgressive(ctx context.Context, req SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error
 }
 
 // SchedulerConfig configures capacity governance, seek debouncing,
@@ -188,6 +199,15 @@ func (k streamIdentity) String() string {
 	return fmt.Sprintf("%d:%d:%s:%s:%s", k.assetID, k.mediaRevision, k.profileHash, k.track, k.mode)
 }
 
+type inFlightSegment struct {
+	mu        sync.Mutex
+	chunks    [][]byte
+	totalSize int
+	complete  bool
+	err       error
+	notify    chan struct{}
+}
+
 type activeStream struct {
 	sessionID int64
 	streamKey streamIdentity
@@ -202,6 +222,7 @@ type activeStream struct {
 	maxEmitted int
 	hasMedia   bool
 	emitted    map[int]struct{}
+	inFlight   map[int]*inFlightSegment
 	preempted  bool
 	err        error
 	emitCh     chan struct{}
@@ -220,9 +241,35 @@ func newActiveStream(parent context.Context, sessionID int64, key streamIdentity
 		cursor:     startSeg,
 		maxEmitted: -2,
 		emitted:    make(map[int]struct{}),
+		inFlight:   make(map[int]*inFlightSegment),
 		emitCh:     make(chan struct{}),
 		cursorWake: make(chan struct{}, 1),
 	}
+}
+
+func (st *activeStream) getOrCreateInFlightLocked(segIdx int) *inFlightSegment {
+	seg := st.inFlight[segIdx]
+	if seg == nil {
+		seg = &inFlightSegment{notify: make(chan struct{})}
+		st.inFlight[segIdx] = seg
+	}
+	return seg
+}
+
+func (st *activeStream) getOrCreateInFlight(segIdx int) (*inFlightSegment, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if _, alreadyEmitted := st.emitted[segIdx]; alreadyEmitted {
+		return nil, true
+	}
+	return st.getOrCreateInFlightLocked(segIdx), false
+}
+
+func (st *activeStream) isPreempted() bool {
+	st.mu.Lock()
+	p := st.preempted
+	st.mu.Unlock()
+	return p
 }
 
 func (st *activeStream) getCursor() int {
@@ -250,6 +297,7 @@ func (st *activeStream) advanceCursor(segIdx int) {
 func (st *activeStream) recordEmit(segIdx int) {
 	st.mu.Lock()
 	st.emitted[segIdx] = struct{}{}
+	delete(st.inFlight, segIdx)
 	if segIdx >= 0 && (!st.hasMedia || segIdx > st.maxEmitted) {
 		st.hasMedia = true
 		st.maxEmitted = segIdx
@@ -425,9 +473,48 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 // advancing sequential streams smoothly, or preempting same-session obsolete
 // streams on seek while reusing the session's already-held pool slot.
 func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]byte, error) {
-	req, err := rawReq.normalized()
+	var (
+		chunks [][]byte
+		total  int
+	)
+	_, _, err := s.StreamSegment(ctx, rawReq, func(chunk []byte) error {
+		if len(chunk) == 0 {
+			return nil
+		}
+		cp := make([]byte, len(chunk))
+		copy(cp, chunk)
+		chunks = append(chunks, cp)
+		total += len(cp)
+		return nil
+	})
 	if err != nil {
 		return nil, err
+	}
+	if len(chunks) == 1 {
+		return chunks[0], nil
+	}
+	out := make([]byte, 0, total)
+	for _, c := range chunks {
+		out = append(out, c...)
+	}
+	return out, nil
+}
+
+// StreamSegment streams the requested CMAF init (-1) or media (>=0) segment to
+// writeChunk. Warm cache hits invoke writeChunk once with fromCache=true; cold
+// and coalesced in-flight requests invoke writeChunk progressively as each
+// sub-segment moof+mdat chunk arrives until the segment completes.
+func (s *Scheduler) StreamSegment(
+	ctx context.Context,
+	rawReq SegmentRequest,
+	writeChunk func(chunk []byte) error,
+) (fromCache bool, totalBytes int, err error) {
+	if writeChunk == nil {
+		return false, 0, fmt.Errorf("%w: writeChunk callback is required", ErrUnsupportedInput)
+	}
+	req, err := rawReq.normalized()
+	if err != nil {
+		return false, 0, err
 	}
 	key := req.CacheKey(req.SegmentIndex)
 	sKey := streamIdentity{
@@ -438,28 +525,34 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 		mode:          req.Mode,
 	}
 
-	// Fast path: warm segment hit in shared segcache.
-	if data, err := s.cache.Get(ctx, key); err == nil {
+	// Fast path: warm segment hit in shared segcache (zero chunked overhead).
+	if data, cerr := s.cache.Get(ctx, key); cerr == nil {
 		s.cacheHits.Add(1)
 		s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
-		return data, nil
+		if werr := writeChunk(data); werr != nil {
+			return true, 0, werr
+		}
+		return true, len(data), nil
 	}
 
 	var checkedEvictedStream *activeStream
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return false, 0, err
 		}
-		if data, err := s.cache.Get(ctx, key); err == nil {
+		if data, cerr := s.cache.Get(ctx, key); cerr == nil {
 			s.cacheHits.Add(1)
 			s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
-			return data, nil
+			if werr := writeChunk(data); werr != nil {
+				return true, 0, werr
+			}
+			return true, len(data), nil
 		}
 
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
-			return nil, ErrSchedulerClosed
+			return false, 0, ErrSchedulerClosed
 		}
 
 		sess := s.sessions[req.SessionID]
@@ -470,12 +563,15 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 			if st.covers(req.SegmentIndex, s.cfg.LookaheadSegments) {
 				s.mu.Unlock()
 				st.advanceCursor(req.SegmentIndex)
-				data, ok, waitErr := s.waitForSegment(ctx, st, key)
+				wrote, ok, waitErr := s.streamFromActive(ctx, st, key, writeChunk)
 				if ok {
-					return data, nil
+					return false, wrote, nil
 				}
 				if waitErr != nil {
-					return nil, waitErr
+					return false, wrote, waitErr
+				}
+				if wrote > 0 {
+					return false, wrote, io.ErrUnexpectedEOF
 				}
 				// Stream ended cleanly before producing key; re-check cache or restart.
 				continue
@@ -484,10 +580,13 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 			// pre-lock cache check and before we acquired s.mu.
 			if st != checkedEvictedStream && st.hasEmitted(req.SegmentIndex) {
 				s.mu.Unlock()
-				if data, err := s.cache.Get(ctx, key); err == nil {
+				if data, cerr := s.cache.Get(ctx, key); cerr == nil {
 					s.cacheHits.Add(1)
 					st.advanceCursor(req.SegmentIndex)
-					return data, nil
+					if werr := writeChunk(data); werr != nil {
+						return true, 0, werr
+					}
+					return true, len(data), nil
 				}
 				checkedEvictedStream = st
 				continue
@@ -506,7 +605,7 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 			case <-waitCh:
 				continue
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return false, 0, ctx.Err()
 			}
 		}
 
@@ -517,14 +616,20 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 				s.mu.Unlock()
 				s.coalescedWaits.Add(1)
 				peer.advanceCursor(req.SegmentIndex)
-				data, ok, waitErr := s.waitForSegment(ctx, peer, key)
+				wrote, ok, waitErr := s.streamFromActive(ctx, peer, key, writeChunk)
 				if ok {
-					return data, nil
+					return false, wrote, nil
 				}
 				if ctx.Err() != nil {
-					return nil, ctx.Err()
+					return false, wrote, ctx.Err()
 				}
-				// Peer was preempted, failed, or ended before our segment; retry cleanly.
+				if wrote > 0 {
+					if waitErr != nil {
+						return false, wrote, waitErr
+					}
+					return false, wrote, io.ErrUnexpectedEOF
+				}
+				// Peer was preempted, failed, or ended before emitting any chunk; retry cleanly.
 				_ = waitErr
 				continue
 			}
@@ -535,7 +640,7 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 				case <-startCh:
 					continue
 				case <-ctx.Done():
-					return nil, ctx.Err()
+					return false, 0, ctx.Err()
 				}
 			}
 		}
@@ -630,11 +735,11 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 			case <-myGenCh:
 				timer.Stop()
 				abortPending()
-				return nil, ErrPreempted
+				return false, 0, ErrPreempted
 			case <-ctx.Done():
 				timer.Stop()
 				abortPending()
-				return nil, ctx.Err()
+				return false, 0, ctx.Err()
 			}
 		}
 
@@ -645,18 +750,21 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 			case <-oldStream.done:
 			case <-myGenCh:
 				abortPending()
-				return nil, ErrPreempted
+				return false, 0, ErrPreempted
 			case <-ctx.Done():
 				abortPending()
-				return nil, ctx.Err()
+				return false, 0, ctx.Err()
 			}
 		}
 
 		// Re-check segcache in case another session filled this segment during debounce.
-		if data, err := s.cache.Get(ctx, key); err == nil {
+		if data, cerr := s.cache.Get(ctx, key); cerr == nil {
 			s.cacheHits.Add(1)
 			abortPending()
-			return data, nil
+			if werr := writeChunk(data); werr != nil {
+				return true, 0, werr
+			}
+			return true, len(data), nil
 		}
 
 		// Determine whether this session must acquire a new global pool slot or can
@@ -665,12 +773,12 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 		if s.closed {
 			s.mu.Unlock()
 			abortPending()
-			return nil, ErrSchedulerClosed
+			return false, 0, ErrSchedulerClosed
 		}
 		if sess.gen != myGen {
 			s.mu.Unlock()
 			abortPending()
-			return nil, ErrPreempted
+			return false, 0, ErrPreempted
 		}
 		needSlot := !sess.holdsSlot
 		s.mu.Unlock()
@@ -679,7 +787,7 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 			acquired, acqErr := s.acquireSlot(ctx, myGenCh)
 			if !acquired {
 				abortPending()
-				return nil, acqErr
+				return false, 0, acqErr
 			}
 
 			s.mu.Lock()
@@ -687,13 +795,13 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 				<-s.poolSem
 				s.mu.Unlock()
 				abortPending()
-				return nil, ErrSchedulerClosed
+				return false, 0, ErrSchedulerClosed
 			}
 			if sess.gen != myGen {
 				<-s.poolSem
 				s.mu.Unlock()
 				abortPending()
-				return nil, ErrPreempted
+				return false, 0, ErrPreempted
 			}
 			if sess.holdsSlot {
 				<-s.poolSem
@@ -708,12 +816,12 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 		if s.closed {
 			s.mu.Unlock()
 			abortPending()
-			return nil, ErrSchedulerClosed
+			return false, 0, ErrSchedulerClosed
 		}
 		if sess.gen != myGen {
 			s.mu.Unlock()
 			abortPending()
-			return nil, ErrPreempted
+			return false, 0, ErrPreempted
 		}
 
 		startReq := req
@@ -742,14 +850,14 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 
 		go s.runActiveStream(sess, st, startReq)
 
-		data, ok, waitErr := s.waitForSegment(ctx, st, key)
+		wrote, ok, waitErr := s.streamFromActive(ctx, st, key, writeChunk)
 		if ok {
-			return data, nil
+			return false, wrote, nil
 		}
 		if waitErr != nil {
-			return nil, waitErr
+			return false, wrote, waitErr
 		}
-		return nil, io.ErrUnexpectedEOF
+		return false, wrote, io.ErrUnexpectedEOF
 	}
 }
 
@@ -986,16 +1094,78 @@ func (s *Scheduler) acquireSlot(ctx context.Context, preemptCh <-chan struct{}) 
 func (s *Scheduler) runActiveStream(sess *sessionState, st *activeStream, req SegmentRequest) {
 	defer s.wg.Done()
 
-	emit := func(segIdx int, data []byte) error {
+	emitChunk := func(segIdx int, chunk []byte, isFinal bool) error {
 		if err := st.ctx.Err(); err != nil {
 			return err
 		}
+		if st.isPreempted() {
+			return ErrPreempted
+		}
+
+		seg, alreadyEmitted := st.getOrCreateInFlight(segIdx)
+		if alreadyEmitted {
+			return nil
+		}
+
+		var chunkCopy []byte
+		if len(chunk) > 0 {
+			chunkCopy = make([]byte, len(chunk))
+			copy(chunkCopy, chunk)
+		}
+
+		if !isFinal {
+			if len(chunkCopy) > 0 {
+				seg.mu.Lock()
+				seg.chunks = append(seg.chunks, chunkCopy)
+				seg.totalSize += len(chunkCopy)
+				close(seg.notify)
+				seg.notify = make(chan struct{})
+				seg.mu.Unlock()
+			}
+			return nil
+		}
+
+		// Final chunk/marker for segIdx: assemble the complete immutable segment,
+		// verify the stream was not canceled/preempted, commit ONCE to segcache,
+		// then mark complete and wake all progressive subscribers.
+		seg.mu.Lock()
+		if len(chunkCopy) > 0 {
+			seg.chunks = append(seg.chunks, chunkCopy)
+			seg.totalSize += len(chunkCopy)
+		}
+		var completeBytes []byte
+		switch len(seg.chunks) {
+		case 0:
+		case 1:
+			completeBytes = seg.chunks[0]
+		default:
+			completeBytes = make([]byte, 0, seg.totalSize)
+			for _, c := range seg.chunks {
+				completeBytes = append(completeBytes, c...)
+			}
+		}
+		seg.mu.Unlock()
+
+		if err := st.ctx.Err(); err != nil {
+			return err
+		}
+		if st.isPreempted() {
+			return ErrPreempted
+		}
+
 		key := req.CacheKey(segIdx)
-		if len(data) > 0 {
-			if err := s.cache.Put(context.WithoutCancel(st.ctx), key, data); err != nil {
+		if len(completeBytes) > 0 {
+			if err := s.cache.Put(context.WithoutCancel(st.ctx), key, completeBytes); err != nil {
 				return err
 			}
 		}
+
+		seg.mu.Lock()
+		seg.complete = true
+		close(seg.notify)
+		seg.notify = make(chan struct{})
+		seg.mu.Unlock()
+
 		st.recordEmit(segIdx)
 
 		// Init segment does not count toward the media lookahead watermark.
@@ -1032,10 +1202,33 @@ func (s *Scheduler) runActiveStream(sess *sessionState, st *activeStream, req Se
 		}
 	}
 
-	runErr := s.runner.RunStream(st.ctx, req, emit)
+	var runErr error
+	if progRunner, ok := s.runner.(ProgressiveBackendRunner); ok {
+		runErr = progRunner.RunStreamProgressive(st.ctx, req, emitChunk)
+	} else {
+		runErr = s.runner.RunStream(st.ctx, req, func(segIdx int, data []byte) error {
+			return emitChunk(segIdx, data, true)
+		})
+	}
 
 	st.mu.Lock()
 	st.err = runErr
+	finalSegErr := runErr
+	if st.preempted {
+		finalSegErr = ErrPreempted
+	}
+	for idx, seg := range st.inFlight {
+		seg.mu.Lock()
+		if !seg.complete && seg.err == nil {
+			if finalSegErr != nil && !errors.Is(finalSegErr, context.Canceled) {
+				seg.err = finalSegErr
+			}
+			close(seg.notify)
+			seg.notify = make(chan struct{})
+		}
+		seg.mu.Unlock()
+		delete(st.inFlight, idx)
+	}
 	st.mu.Unlock()
 	st.cancel()
 
@@ -1057,43 +1250,105 @@ func (s *Scheduler) runActiveStream(sess *sessionState, st *activeStream, req Se
 	close(st.done)
 }
 
-func (s *Scheduler) waitForSegment(ctx context.Context, st *activeStream, key segcache.SegmentKey) ([]byte, bool, error) {
+func (s *Scheduler) streamFromActive(
+	ctx context.Context,
+	st *activeStream,
+	key segcache.SegmentKey,
+	writeChunk SegmentChunkSink,
+) (wroteBytes int, ok bool, err error) {
+	seg, alreadyEmitted := st.getOrCreateInFlight(key.Index)
+	if alreadyEmitted {
+		if data, cerr := s.cache.Get(ctx, key); cerr == nil {
+			if werr := writeChunk(data); werr != nil {
+				return 0, false, werr
+			}
+			return len(data), true, nil
+		}
+		return 0, false, nil
+	}
+
+	nextIdx := 0
 	for {
-		if data, err := s.cache.Get(ctx, key); err == nil {
-			return data, true, nil
+		seg.mu.Lock()
+		var pending [][]byte
+		if nextIdx < len(seg.chunks) {
+			pending = append(pending, seg.chunks[nextIdx:]...)
+			nextIdx = len(seg.chunks)
+		}
+		complete := seg.complete
+		segErr := seg.err
+		notify := seg.notify
+		seg.mu.Unlock()
+
+		for _, chunk := range pending {
+			if len(chunk) == 0 {
+				continue
+			}
+			if werr := writeChunk(chunk); werr != nil {
+				return wroteBytes, false, werr
+			}
+			wroteBytes += len(chunk)
 		}
 
-		st.mu.Lock()
-		_, wasEmitted := st.emitted[key.Index]
-		emitCh := st.emitCh
-		st.mu.Unlock()
-
-		if wasEmitted {
-			if data, err := s.cache.Get(ctx, key); err == nil {
-				return data, true, nil
-			}
-			return nil, false, nil
+		if complete {
+			return wroteBytes, true, nil
+		}
+		if segErr != nil {
+			return wroteBytes, false, segErr
 		}
 
 		select {
 		case <-ctx.Done():
-			return nil, false, ctx.Err()
+			return wroteBytes, false, ctx.Err()
+		case <-notify:
 		case <-st.done:
-			if data, err := s.cache.Get(ctx, key); err == nil {
-				return data, true, nil
+			seg.mu.Lock()
+			var tail [][]byte
+			if nextIdx < len(seg.chunks) {
+				tail = append(tail, seg.chunks[nextIdx:]...)
+				nextIdx = len(seg.chunks)
+			}
+			complete = seg.complete
+			segErr = seg.err
+			seg.mu.Unlock()
+
+			for _, chunk := range tail {
+				if len(chunk) == 0 {
+					continue
+				}
+				if werr := writeChunk(chunk); werr != nil {
+					return wroteBytes, false, werr
+				}
+				wroteBytes += len(chunk)
+			}
+			if complete {
+				return wroteBytes, true, nil
+			}
+			if wroteBytes == 0 {
+				if data, cerr := s.cache.Get(ctx, key); cerr == nil {
+					if werr := writeChunk(data); werr != nil {
+						return 0, false, werr
+					}
+					return len(data), true, nil
+				}
+			}
+			if segErr != nil {
+				return wroteBytes, false, segErr
 			}
 			st.mu.Lock()
 			preempted := st.preempted
 			streamErr := st.err
 			st.mu.Unlock()
 			if preempted {
-				return nil, false, ErrPreempted
+				return wroteBytes, false, ErrPreempted
 			}
 			if streamErr != nil && !errors.Is(streamErr, context.Canceled) {
-				return nil, false, streamErr
+				return wroteBytes, false, streamErr
 			}
-			return nil, false, nil
-		case <-emitCh:
+			if wroteBytes > 0 {
+				return wroteBytes, false, io.ErrUnexpectedEOF
+			}
+			return 0, false, nil
 		}
 	}
 }

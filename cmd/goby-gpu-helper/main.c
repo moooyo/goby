@@ -91,6 +91,7 @@ typedef struct {
     int64_t pre_roll_ms;
     int64_t duration_ms;
     int64_t grid_duration_ms;
+    int64_t chunk_duration_ms;
     int     video_stream_index;
     bool    has_video_stream_index;
     int     audio_stream_index;
@@ -953,6 +954,8 @@ static int parse_job_start_payload(const uint8_t *buf, uint32_t len, job_start_t
             rc = json_parse_int64(&p, end, &out->duration_ms);
         } else if (strcmp(key, "grid_duration_ms") == 0) {
             rc = json_parse_int64(&p, end, &out->grid_duration_ms);
+        } else if (strcmp(key, "chunk_duration_ms") == 0) {
+            rc = json_parse_int64(&p, end, &out->chunk_duration_ms);
         } else if (strcmp(key, "video_stream_index") == 0) {
             rc = json_parse_int(&p, end, &out->video_stream_index);
             out->has_video_stream_index = true;
@@ -2408,7 +2411,41 @@ typedef struct {
     int64_t          last_enc_pts;
     int64_t          encoded_frames;
     int64_t          grid_ms;
+    int64_t          chunk_ms;
+    int64_t          next_chunk_flush_us;
+    bool             has_unflushed_video;
 } video_enc_pipe_t;
+
+static int64_t resolve_chunk_duration_ms(int64_t grid_ms, int64_t chunk_ms) {
+    if (grid_ms <= 0) {
+        grid_ms = 4000;
+    }
+    if (chunk_ms < 0) {
+        return 0;
+    }
+    if (chunk_ms == 0) {
+        return (grid_ms >= 2000) ? 500 : 0;
+    }
+    return (chunk_ms < grid_ms) ? chunk_ms : 0;
+}
+
+static int write_window_cmaf_header(AVFormatContext *ofmt, int64_t chunk_ms) {
+    AVDictionary *mux_opts = NULL;
+    if (chunk_ms > 0) {
+        char frag_us_buf[32];
+        snprintf(frag_us_buf, sizeof(frag_us_buf), "%" PRId64, chunk_ms * 1000);
+        av_dict_set(&mux_opts, "movflags",
+                    "empty_moov+delay_moov+default_base_moof+frag_discont", 0);
+        av_dict_set(&mux_opts, "frag_duration", frag_us_buf, 0);
+        ofmt->flush_packets = 1;
+    } else {
+        av_dict_set(&mux_opts, "movflags",
+                    "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont", 0);
+    }
+    int err = avformat_write_header(ofmt, &mux_opts);
+    av_dict_free(&mux_opts);
+    return err;
+}
 
 static void video_enc_pipe_cleanup(video_enc_pipe_t *vp) {
     if (!vp) return;
@@ -2457,7 +2494,10 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
                                const char *enc_name, bool use_hw_encode,
                                job_result_t *res) {
     vp->grid_ms = job->grid_duration_ms > 0 ? job->grid_duration_ms : 4000;
+    vp->chunk_ms = resolve_chunk_duration_ms(vp->grid_ms, job->chunk_duration_ms);
     vp->next_kf_rel_us = 0;
+    vp->next_chunk_flush_us = AV_NOPTS_VALUE;
+    vp->has_unflushed_video = false;
     vp->last_enc_pts = AV_NOPTS_VALUE;
 
     bool preserve_hdr = should_preserve_hdr(job);
@@ -3048,10 +3088,38 @@ static int video_drain_encoder(video_enc_pipe_t *vp, AVFormatContext *ofmt, AVPa
         }
         av_packet_rescale_ts(enc_pkt, vp->enc_ctx->time_base, vp->out_stream->time_base);
         enc_pkt->stream_index = vp->out_stream->index;
+        int64_t pkt_ts = (enc_pkt->dts != AV_NOPTS_VALUE) ? enc_pkt->dts : enc_pkt->pts;
+        int64_t pkt_us = (pkt_ts != AV_NOPTS_VALUE)
+                             ? av_rescale_q(pkt_ts, vp->out_stream->time_base, (AVRational){1, 1000000})
+                             : AV_NOPTS_VALUE;
+        if (vp->chunk_ms > 0 && vp->has_unflushed_video) {
+            bool is_kf = (enc_pkt->flags & AV_PKT_FLAG_KEY) != 0;
+            bool hit_chunk = (pkt_us != AV_NOPTS_VALUE &&
+                              vp->next_chunk_flush_us != AV_NOPTS_VALUE &&
+                              pkt_us >= vp->next_chunk_flush_us);
+            if (is_kf || hit_chunk) {
+                err = av_write_frame(ofmt, NULL);
+                if (err < 0) {
+                    av_packet_unref(enc_pkt);
+                    return err;
+                }
+                if (ofmt->pb) {
+                    avio_flush(ofmt->pb);
+                }
+                vp->has_unflushed_video = false;
+                vp->next_chunk_flush_us = AV_NOPTS_VALUE;
+            }
+        }
         err = av_interleaved_write_frame(ofmt, enc_pkt);
         av_packet_unref(enc_pkt);
         if (err < 0) {
             return err;
+        }
+        if (vp->chunk_ms > 0) {
+            vp->has_unflushed_video = true;
+            if (vp->next_chunk_flush_us == AV_NOPTS_VALUE && pkt_us != AV_NOPTS_VALUE) {
+                vp->next_chunk_flush_us = pkt_us + vp->chunk_ms * 1000;
+            }
         }
     }
 }
@@ -3421,11 +3489,7 @@ static void run_window_cmaf(const job_start_t *job, job_result_t *res) {
                         av_frame_unref(vdec_frame);
                         goto cleanup;
                     }
-                    AVDictionary *mux_opts = NULL;
-                    av_dict_set(&mux_opts, "movflags",
-                                "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont", 0);
-                    err = avformat_write_header(ofmt, &mux_opts);
-                    av_dict_free(&mux_opts);
+                    err = write_window_cmaf_header(ofmt, vp.chunk_ms);
                     if (err < 0) {
                         av_frame_unref(vdec_frame);
                         if (is_canceled_or_shutdown()) {
@@ -3549,11 +3613,7 @@ static void run_window_cmaf(const job_start_t *job, job_result_t *res) {
                     av_frame_unref(vdec_frame);
                     goto cleanup;
                 }
-                AVDictionary *mux_opts = NULL;
-                av_dict_set(&mux_opts, "movflags",
-                            "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont", 0);
-                err = avformat_write_header(ofmt, &mux_opts);
-                av_dict_free(&mux_opts);
+                err = write_window_cmaf_header(ofmt, vp.chunk_ms);
                 if (err < 0) {
                     av_frame_unref(vdec_frame);
                     set_job_error(res, "mux_header_failed", true, "avformat_write_header failed");

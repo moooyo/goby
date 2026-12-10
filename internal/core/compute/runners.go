@@ -61,9 +61,45 @@ type LocalFFmpegRunner struct {
 	SplitterOpts cmaf.StreamSplitOptions
 }
 
+var (
+	_ ProgressiveBackendRunner = (*LocalFFmpegRunner)(nil)
+	_ ProgressiveBackendRunner = (*RemoteWorkerRunner)(nil)
+	_ ProgressiveBackendRunner = (*HybridRunner)(nil)
+)
+
+// assembleChunkEmitter adapts a whole-segment emit callback to a progressive
+// chunk emitter by buffering partial chunks per segIndex until isFinal is true.
+func assembleChunkEmitter(emit func(segIndex int, data []byte) error) func(segIndex int, chunk []byte, isFinal bool) error {
+	pending := make(map[int][]byte)
+	return func(segIndex int, chunk []byte, isFinal bool) error {
+		if !isFinal {
+			if len(chunk) > 0 {
+				pending[segIndex] = append(pending[segIndex], chunk...)
+			}
+			return nil
+		}
+		buf, had := pending[segIndex]
+		if had {
+			delete(pending, segIndex)
+			if len(chunk) > 0 {
+				buf = append(buf, chunk...)
+			}
+			return emit(segIndex, buf)
+		}
+		return emit(segIndex, chunk)
+	}
+}
+
 // RunStream executes one continuous local FFmpeg transcode stream and emits
-// init.mp4 (index -1) followed by media segments starting at startSeg.
+// init.mp4 (index -1) followed by complete media segments starting at startSeg.
 func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	return r.RunStreamProgressive(ctx, rawReq, assembleChunkEmitter(emit))
+}
+
+// RunStreamProgressive executes one continuous local FFmpeg transcode stream,
+// emitting init.mp4 (index -1) followed by progressive moof+mdat chunks grouped
+// onto the deterministic GridDurationMS segment boundaries.
+func (r *LocalFFmpegRunner) RunStreamProgressive(ctx context.Context, rawReq SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
 	req, err := rawReq.normalized()
 	if err != nil {
 		return err
@@ -82,6 +118,8 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 	var (
 		args    []string
 		demuxRC io.ReadCloser
+		gridMS  = req.GridDurationMS
+		chunked bool
 	)
 
 	switch req.Mode {
@@ -92,6 +130,10 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 		spec := *req.WindowSpec
 		if spec.GridDurationMS <= 0 {
 			spec.GridDurationMS = req.GridDurationMS
+		}
+		gridMS = spec.GridDurationMS
+		if chunkMS := ffmpeg.EffectiveChunkDurationMS(spec.GridDurationMS, spec.ChunkDurationMS); chunkMS > 0 && chunkMS < spec.GridDurationMS {
+			chunked = true
 		}
 		if spec.StartMS == 0 && startMS > 0 {
 			spec.StartMS = startMS
@@ -205,33 +247,20 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 		splitOpts.StartSequence = uint32(startSeg + 1)
 	}
 
-	var (
-		streamErr error
-		readInit  func() ([]byte, error)
-		nextFrag  func() (cmaf.StreamFragment, error)
-	)
+	var streamErr error
 	if useAudioSchedule {
 		aligner := cmaf.NewAudioScheduleAligner(stdout, req.SegmentSchedule[startSeg:], uint32(startSeg+1), splitOpts)
-		readInit = aligner.ReadInit
-		nextFrag = aligner.NextAlignedFragment
-	} else {
-		splitter := cmaf.NewStreamSplitter(stdout, splitOpts)
-		readInit = splitter.ReadInit
-		nextFrag = splitter.NextFragment
-	}
-
-	initSeg, err := readInit()
-	if err != nil {
-		if !errors.Is(err, io.EOF) {
-			streamErr = err
-		}
-	} else {
-		if err := emit(-1, initSeg); err != nil {
+		initSeg, ierr := aligner.ReadInit()
+		if ierr != nil {
+			if !errors.Is(ierr, io.EOF) {
+				streamErr = ierr
+			}
+		} else if err := emitChunk(-1, initSeg, true); err != nil {
 			streamErr = err
 		} else {
 			segIdx := startSeg
 			for {
-				frag, ferr := nextFrag()
+				frag, ferr := aligner.NextAlignedFragment()
 				if errors.Is(ferr, io.EOF) {
 					break
 				}
@@ -239,11 +268,37 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 					streamErr = ferr
 					break
 				}
-				if err := emit(segIdx, frag.Bytes); err != nil {
+				if err := emitChunk(segIdx, frag.Bytes, true); err != nil {
 					streamErr = err
 					break
 				}
 				segIdx++
+			}
+		}
+	} else {
+		splitter := cmaf.NewStreamSplitter(stdout, splitOpts)
+		initSeg, ierr := splitter.ReadInit()
+		if ierr != nil {
+			if !errors.Is(ierr, io.EOF) {
+				streamErr = ierr
+			}
+		} else if err := emitChunk(-1, initSeg, true); err != nil {
+			streamErr = err
+		} else {
+			chunker := cmaf.NewSegmentChunker(splitter, startSeg, gridMS, chunked)
+			for {
+				ch, ferr := chunker.NextChunk()
+				if errors.Is(ferr, io.EOF) {
+					break
+				}
+				if ferr != nil {
+					streamErr = ferr
+					break
+				}
+				if err := emitChunk(ch.Index, ch.Data, ch.IsFinal); err != nil {
+					streamErr = err
+					break
+				}
 			}
 		}
 	}
@@ -308,13 +363,19 @@ func JobSpecDigestHex(specJSON []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// RunStream selects ranked matching remote workers, streams either a
+// RunStream selects ranked matching remote workers and emits complete CMAF
+// segments by delegating to RunStreamProgressive.
+func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	return r.RunStreamProgressive(ctx, rawReq, assembleChunkEmitter(emit))
+}
+
+// RunStreamProgressive selects ranked matching remote workers, streams either a
 // Demux-at-Edge chunk (demux_stream) or a scoped fallback Range URL (range_url)
 // to POST <advertise_url>/worker/v1/transcode/window where the worker itself
-// enforces encode-slot admission with zero database writes, and seamlessly fails
-// over across candidates on HTTP 503/5xx or transport errors before any segment
-// frame has been emitted.
-func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentRequest, emit func(segIndex int, data []byte) error) error {
+// enforces encode-slot admission with zero database writes, forwards each
+// progressive SegmentFrame chunk immediately, and seamlessly fails over across
+// candidates on HTTP 503/5xx or transport errors before any frame is emitted.
+func (r *RemoteWorkerRunner) RunStreamProgressive(ctx context.Context, rawReq SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
 	if r.Registry == nil {
 		return errors.New("compute: worker registry is required")
 	}
@@ -398,7 +459,7 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 
 		attempts++
 		emittedAny, retryable, attemptErr := r.runCandidateStream(
-			ctx, req, worker, startSeg, startMS, useAudioSchedule, windowSegs, windowMS, emit,
+			ctx, req, worker, startSeg, startMS, useAudioSchedule, windowSegs, windowMS, emitChunk,
 		)
 		if attemptErr == nil {
 			return nil
@@ -437,7 +498,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	useAudioSchedule bool,
 	windowSegs int,
 	windowMS int64,
-	emit func(segIndex int, data []byte) error,
+	emitChunk func(segIndex int, chunk []byte, isFinal bool) error,
 ) (emittedAny bool, retryable bool, err error) {
 	jobHdr := workerwire.WindowJobHeader{
 		JobID:          fmt.Sprintf("s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
@@ -632,7 +693,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 			return true, false, fmt.Errorf("compute: read remote segment frame: %w", ferr)
 		}
 		emittedAny = true
-		if emitErr := emit(int(frame.Index), frame.Data); emitErr != nil {
+		if emitErr := emitChunk(int(frame.Index), frame.Data, frame.IsFinal()); emitErr != nil {
 			return true, false, emitErr
 		}
 	}
@@ -651,12 +712,19 @@ type HybridRunner struct {
 // pool capacity) and falls back to Local on ErrNoMatchingWorker, ErrPoolBusy,
 // or unreachable/502 worker errors before any segment has been emitted.
 func (h *HybridRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	return h.RunStreamProgressive(ctx, req, assembleChunkEmitter(emit))
+}
+
+// RunStreamProgressive attempts progressive remote worker streaming first and
+// falls back to Local on ErrNoMatchingWorker, ErrPoolBusy, or unreachable/502
+// worker errors before any chunk has been emitted.
+func (h *HybridRunner) RunStreamProgressive(ctx context.Context, req SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
 	if h.Remote != nil && h.Remote.Registry != nil && h.Remote.Auth != nil &&
 		(strings.TrimSpace(req.SourceRangeURL) != "" || req.DemuxWindowReader != nil) {
 		emitted := false
-		err := h.Remote.RunStream(ctx, req, func(segIndex int, data []byte) error {
+		err := h.Remote.RunStreamProgressive(ctx, req, func(segIndex int, chunk []byte, isFinal bool) error {
 			emitted = true
-			return emit(segIndex, data)
+			return emitChunk(segIndex, chunk, isFinal)
 		})
 		if err == nil {
 			return nil
@@ -673,7 +741,7 @@ func (h *HybridRunner) RunStream(ctx context.Context, req SegmentRequest, emit f
 	if localInputAvailable(localReq) {
 		localReq.DemuxWindowReader = nil
 	}
-	return h.Local.RunStream(ctx, localReq, emit)
+	return h.Local.RunStreamProgressive(ctx, localReq, emitChunk)
 }
 
 func shouldFallbackToLocal(err error) bool {

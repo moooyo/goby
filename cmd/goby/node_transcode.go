@@ -53,7 +53,10 @@ type schedulerTranscodeAdapter struct {
 	localHW ffmpeg.HardwareMatrix
 }
 
-var _ mediaplane.TranscodeProvider = (*schedulerTranscodeAdapter)(nil)
+var (
+	_ mediaplane.TranscodeProvider            = (*schedulerTranscodeAdapter)(nil)
+	_ mediaplane.ProgressiveTranscodeProvider = (*schedulerTranscodeAdapter)(nil)
+)
 
 // CachesSegments reports that compute.Scheduler already writes emitted segments
 // into the shared segcache.Store and coalesces in-flight segment requests, so
@@ -88,14 +91,73 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 	return a.ensureSegmentLocal(ctx, req)
 }
 
+func (a *schedulerTranscodeAdapter) StreamSegment(
+	ctx context.Context,
+	req mediaplane.TranscodeRequest,
+	writeChunk func([]byte) error,
+) (bool, error) {
+	if a.scheduler == nil {
+		return false, mediaplane.ErrNoTranscoder
+	}
+	if a.computeRouter != nil {
+		return a.computeRouter.RouteOrLocalStream(ctx, req, writeChunk)
+	}
+	return a.streamSegmentLocal(ctx, req, writeChunk)
+}
+
 func (a *schedulerTranscodeAdapter) ensureSegmentLocal(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
 	if a.scheduler == nil {
 		return nil, mediaplane.ErrNoTranscoder
 	}
-
-	inputPath, err := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
+	segReq, err := a.buildSegmentRequest(ctx, req)
 	if err != nil {
 		return nil, err
+	}
+	data, err := a.scheduler.FetchSegment(ctx, segReq)
+	if err != nil {
+		return nil, mapComputeError(err)
+	}
+	return data, nil
+}
+
+func (a *schedulerTranscodeAdapter) streamSegmentLocal(
+	ctx context.Context,
+	req mediaplane.TranscodeRequest,
+	writeChunk func([]byte) error,
+) (bool, error) {
+	if a.scheduler == nil {
+		return false, mediaplane.ErrNoTranscoder
+	}
+	segReq, err := a.buildSegmentRequest(ctx, req)
+	if err != nil {
+		return false, err
+	}
+	fromCache, _, err := a.scheduler.StreamSegment(ctx, segReq, writeChunk)
+	if err != nil {
+		return fromCache, mapComputeError(err)
+	}
+	return fromCache, nil
+}
+
+func mapComputeError(err error) error {
+	switch {
+	case errors.Is(err, compute.ErrPoolBusy):
+		return poolBusyError{err: err, retryAfterSec: 2}
+	case errors.Is(err, compute.ErrPreempted):
+		return fmt.Errorf("%w: %w", mediaplane.ErrRequestPreempted, err)
+	case errors.Is(err, compute.ErrStreamIdle):
+		return fmt.Errorf("%w: %w", mediaplane.ErrStreamIdle, err)
+	case errors.Is(err, compute.ErrNoMatchingWorker):
+		return fmt.Errorf("%w: %w", mediaplane.ErrWorkerUnavailable, err)
+	default:
+		return err
+	}
+}
+
+func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req mediaplane.TranscodeRequest) (compute.SegmentRequest, error) {
+	inputPath, err := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
+	if err != nil {
+		return compute.SegmentRequest{}, err
 	}
 	segReq := compute.SegmentRequest{
 		SessionID:       req.Claims.SessionID,
@@ -262,25 +324,10 @@ func (a *schedulerTranscodeAdapter) ensureSegmentLocal(ctx context.Context, req 
 		}
 		segReq.WindowSpec = wSpec
 	default:
-		return nil, mediaplane.ErrInvalidRequest
+		return compute.SegmentRequest{}, mediaplane.ErrInvalidRequest
 	}
 
-	data, err := a.scheduler.FetchSegment(ctx, segReq)
-	if err != nil {
-		switch {
-		case errors.Is(err, compute.ErrPoolBusy):
-			return nil, poolBusyError{err: err, retryAfterSec: 2}
-		case errors.Is(err, compute.ErrPreempted):
-			return nil, fmt.Errorf("%w: %w", mediaplane.ErrRequestPreempted, err)
-		case errors.Is(err, compute.ErrStreamIdle):
-			return nil, fmt.Errorf("%w: %w", mediaplane.ErrStreamIdle, err)
-		case errors.Is(err, compute.ErrNoMatchingWorker):
-			return nil, fmt.Errorf("%w: %w", mediaplane.ErrWorkerUnavailable, err)
-		default:
-			return nil, err
-		}
-	}
-	return data, nil
+	return segReq, nil
 }
 
 // materializeBurnSubtitle writes a content-addressed subtitle blob into a

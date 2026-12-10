@@ -908,3 +908,207 @@ func TestStreamSplitterIdempotentAnchorRebasingAndStartSequence(t *testing.T) {
 		}
 	})
 }
+
+func TestSegmentChunkerMultiFragment4sGrid(t *testing.T) {
+	tracks := []TrackConfig{
+		{
+			TrackID:     1,
+			Codec:       CodecH264,
+			Timescale:   90000,
+			Width:       1280,
+			Height:      720,
+			CodecConfig: sampleAVCC(4),
+		},
+		{
+			TrackID:     2,
+			Codec:       CodecAAC,
+			Timescale:   48000,
+			SampleRate:  48000,
+			Channels:    2,
+			CodecConfig: sampleAACASC(2, 3, 2),
+		},
+	}
+	initBytes, err := BuildInitSegment(tracks)
+	if err != nil {
+		t.Fatalf("BuildInitSegment: %v", err)
+	}
+
+	build500msChunk := func(rawSeq uint32, chunkIdx int, keyframe bool) []byte {
+		// 15 frames @ 30fps (3000 ticks @ 90kHz) = 45,000 ticks = 500ms.
+		vSamples := make([]Sample, 15)
+		for i := range vSamples {
+			vSamples[i] = Sample{
+				Data:     []byte{0x00, 0x00, 0x00, 0x02, 0x65, byte(chunkIdx)},
+				Duration: 3000,
+				IsSync:   i == 0 && keyframe,
+			}
+		}
+		aSamples := make([]Sample, 24)
+		for i := range aSamples {
+			aSamples[i] = Sample{
+				Data:     []byte{0xaa, 0xbb, 0xcc, 0xdd},
+				Duration: 1000,
+				IsSync:   true,
+			}
+		}
+		segBytes, err := BuildMediaSegment(rawSeq, []SegmentTrack{
+			{TrackID: 1, Codec: CodecH264, BaseMediaDecodeTime: uint64(chunkIdx) * 45000, Samples: vSamples},
+			{TrackID: 2, Codec: CodecAAC, BaseMediaDecodeTime: uint64(chunkIdx) * 24000, Samples: aSamples},
+		})
+		if err != nil {
+			t.Fatalf("BuildMediaSegment(%d): %v", rawSeq, err)
+		}
+		return segBytes
+	}
+
+	t.Run("groups_8x500ms_chunks_into_4s_segments_with_monotonic_seq_and_tfdt", func(t *testing.T) {
+		var rawStream bytes.Buffer
+		rawStream.Write(initBytes)
+		// 2 x 4.0s segments = 16 x 500ms chunks. Keyframes at chunk 0 and chunk 8.
+		for i := 0; i < 16; i++ {
+			rawStream.Write(build500msChunk(uint32(i+1), i, i%8 == 0))
+		}
+
+		const (
+			startSeg      = 10
+			anchorStartMS = int64(40_000)
+			startSeq      = uint32(11)
+		)
+		splitter := NewStreamSplitter(&rawStream, StreamSplitOptions{
+			AnchorStartMS: anchorStartMS,
+			StartSequence: startSeq,
+		})
+		gotInit, err := splitter.ReadInit()
+		if err != nil || !bytes.Equal(gotInit, initBytes) {
+			t.Fatalf("ReadInit mismatch: err=%v len=%d", err, len(gotInit))
+		}
+
+		chunker := NewSegmentChunker(splitter, startSeg, 4000, true)
+		segChunks := make(map[int][][]byte)
+		segFinalized := make(map[int]bool)
+
+		for {
+			ch, err := chunker.NextChunk()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("NextChunk: %v", err)
+			}
+			if segFinalized[ch.Index] {
+				t.Fatalf("received chunk for already-finalized segment %d", ch.Index)
+			}
+			if len(ch.Data) > 0 {
+				segChunks[ch.Index] = append(segChunks[ch.Index], ch.Data)
+			}
+			if ch.IsFinal {
+				segFinalized[ch.Index] = true
+			}
+		}
+
+		if len(segChunks) != 2 || !segFinalized[10] || !segFinalized[11] {
+			t.Fatalf("expected finalized segments 10 and 11, got chunks=%d finalized=%v", len(segChunks), segFinalized)
+		}
+
+		expectedSeq := startSeq
+		expectedVideoDTS := uint64(anchorStartMS) * 90
+		for _, segIdx := range []int{10, 11} {
+			if len(segChunks[segIdx]) != 8 {
+				t.Fatalf("seg %d chunk count = %d, want 8", segIdx, len(segChunks[segIdx]))
+			}
+			// Concatenate all 8 chunks into one complete 4.0s .m4s segment and verify
+			// ISO BMFF structure, strictly increasing mfhd.sequence_number, and monotonic tfdt.
+			var combined bytes.Buffer
+			combined.Write(initBytes)
+			for _, c := range segChunks[segIdx] {
+				combined.Write(c)
+			}
+			verifySplitter := NewStreamSplitter(&combined)
+			if _, err := verifySplitter.ReadInit(); err != nil {
+				t.Fatalf("verify ReadInit seg %d: %v", segIdx, err)
+			}
+			for ci := 0; ci < 8; ci++ {
+				frag, err := verifySplitter.NextFragment()
+				if err != nil {
+					t.Fatalf("verify seg %d frag %d: %v", segIdx, ci, err)
+				}
+				if frag.Sequence != expectedSeq {
+					t.Fatalf("seg %d frag %d sequence = %d, want %d", segIdx, ci, frag.Sequence, expectedSeq)
+				}
+				if frag.BaseDecodeTime != expectedVideoDTS {
+					t.Fatalf("seg %d frag %d tfdt = %d, want %d", segIdx, ci, frag.BaseDecodeTime, expectedVideoDTS)
+				}
+				wantKF := ci == 0
+				if frag.Keyframe != wantKF {
+					t.Fatalf("seg %d frag %d keyframe = %v, want %v", segIdx, ci, frag.Keyframe, wantKF)
+				}
+				expectedSeq++
+				expectedVideoDTS += 45000
+			}
+			if _, err := verifySplitter.NextFragment(); !errors.Is(err, io.EOF) {
+				t.Fatalf("seg %d expected EOF after 8 fragments, got %v", segIdx, err)
+			}
+		}
+	})
+
+	t.Run("non_chunked_mode_emits_each_fragment_as_final_segment", func(t *testing.T) {
+		var rawStream bytes.Buffer
+		rawStream.Write(initBytes)
+		rawStream.Write(build500msChunk(1, 0, true))
+		rawStream.Write(build500msChunk(2, 1, true))
+
+		splitter := NewStreamSplitter(&rawStream)
+		if _, err := splitter.ReadInit(); err != nil {
+			t.Fatalf("ReadInit: %v", err)
+		}
+		chunker := NewSegmentChunker(splitter, 3, 4000, false)
+		for wantIdx := 3; wantIdx <= 4; wantIdx++ {
+			ch, err := chunker.NextChunk()
+			if err != nil {
+				t.Fatalf("NextChunk(%d): %v", wantIdx, err)
+			}
+			if ch.Index != wantIdx || !ch.IsFinal || len(ch.Data) == 0 {
+				t.Fatalf("got {idx=%d final=%v len=%d}, want idx=%d final=true non-empty",
+					ch.Index, ch.IsFinal, len(ch.Data), wantIdx)
+			}
+		}
+		if _, err := chunker.NextChunk(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF, got %v", err)
+		}
+	})
+
+	t.Run("full_grid_single_fragment_emits_directly_without_empty_finalizer", func(t *testing.T) {
+		var rawStream bytes.Buffer
+		rawStream.Write(initBytes)
+		for seg := 0; seg < 2; seg++ {
+			vSamples := make([]Sample, 120) // 4.0s @ 30fps
+			for i := range vSamples {
+				vSamples[i] = Sample{Data: []byte{0x00, 0x00, 0x00, 0x02, 0x65, byte(seg)}, Duration: 3000, IsSync: i == 0}
+			}
+			segBytes, err := BuildMediaSegment(uint32(seg+1), []SegmentTrack{
+				{TrackID: 1, Codec: CodecH264, BaseMediaDecodeTime: uint64(seg) * 360000, Samples: vSamples},
+			})
+			if err != nil {
+				t.Fatalf("BuildMediaSegment: %v", err)
+			}
+			rawStream.Write(segBytes)
+		}
+		splitter := NewStreamSplitter(&rawStream)
+		if _, err := splitter.ReadInit(); err != nil {
+			t.Fatalf("ReadInit: %v", err)
+		}
+		chunker := NewSegmentChunker(splitter, 0, 4000, true)
+		for wantIdx := 0; wantIdx < 2; wantIdx++ {
+			ch, err := chunker.NextChunk()
+			if err != nil {
+				t.Fatalf("NextChunk(%d): %v", wantIdx, err)
+			}
+			if ch.Index != wantIdx || !ch.IsFinal || len(ch.Data) == 0 {
+				t.Fatalf("full-grid chunk %d: got {idx=%d final=%v len=%d}", wantIdx, ch.Index, ch.IsFinal, len(ch.Data))
+			}
+		}
+		if _, err := chunker.NextChunk(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF, got %v", err)
+		}
+	})
+}

@@ -7,7 +7,7 @@ import (
 )
 
 // DefaultGridDurationMS is the default deterministic transcode segment grid duration.
-const DefaultGridDurationMS int64 = 2000
+const DefaultGridDurationMS int64 = 4000
 
 // DeliveryTier classifies playback execution into the four RFC v1.2 tiers.
 type DeliveryTier string

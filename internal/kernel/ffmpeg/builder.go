@@ -8,8 +8,31 @@ import (
 
 const (
 	cmafMovFlags        = "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont"
+	cmafChunkedMovFlags = "empty_moov+delay_moov+default_base_moof+frag_discont"
 	progressiveMovFlags = "frag_keyframe+empty_moov+delay_moov+default_base_moof"
 )
+
+// EffectiveChunkDurationMS resolves the active progressive CMAF fragment
+// duration in milliseconds for a given deterministic GOP grid duration.
+// Returns 0 when progressive sub-segment chunking is disabled.
+func EffectiveChunkDurationMS(gridMS, chunkMS int64) int64 {
+	if gridMS <= 0 {
+		gridMS = defaultGridDurationMS
+	}
+	if chunkMS < 0 {
+		return 0
+	}
+	if chunkMS == 0 {
+		if gridMS >= 2000 {
+			return defaultChunkDurationMS
+		}
+		return 0
+	}
+	if chunkMS >= gridMS {
+		return 0
+	}
+	return chunkMS
+}
 
 // BuildAudioCMAFArgs builds FFmpeg argv for Tier 2 Demuxed Hybrid Audio-Only
 // CMAF transcoding, writing fragmented MP4 audio to pipe:1.
@@ -212,11 +235,22 @@ func BuildWindowCMAFArgs(spec WindowTranscodeSpec) ([]string, error) {
 	if spec.StartMS > 0 {
 		args = append(args, "-output_ts_offset", formatMS(spec.StartMS))
 	}
-	args = append(args,
-		"-movflags", cmafMovFlags,
-		"-f", "mp4",
-		"pipe:1",
-	)
+	chunkMS := EffectiveChunkDurationMS(gridMS, spec.ChunkDurationMS)
+	if chunkMS > 0 && chunkMS < gridMS {
+		args = append(args,
+			"-movflags", cmafChunkedMovFlags,
+			"-frag_duration", strconv.FormatInt(chunkMS*1000, 10),
+			"-flush_packets", "1",
+			"-f", "mp4",
+			"pipe:1",
+		)
+	} else {
+		args = append(args,
+			"-movflags", cmafMovFlags,
+			"-f", "mp4",
+			"pipe:1",
+		)
+	}
 	return args, nil
 }
 

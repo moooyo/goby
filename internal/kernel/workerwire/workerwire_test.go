@@ -207,3 +207,30 @@ func TestMaxFrameSize64MiB(t *testing.T) {
 		t.Fatalf("ReadSegmentFrame(64MiB+1) = %v, want ErrFrameTooLarge", err)
 	}
 }
+
+func TestPartialChunkFrameRoundTrip(t *testing.T) {
+	var buf bytes.Buffer
+	framesIn := []SegmentFrame{
+		{Index: -1, Data: []byte("init")},
+		{Index: 3, Flags: FlagPartialChunk, Data: []byte("chunk0")},
+		{Index: 3, Flags: FlagPartialChunk, Data: []byte("chunk1")},
+		{Index: 3, Flags: 0, Data: nil},
+	}
+	for _, f := range framesIn {
+		if err := WriteSegmentFrame(&buf, f); err != nil {
+			t.Fatalf("WriteSegmentFrame(%+v): %v", f, err)
+		}
+	}
+	for i, want := range framesIn {
+		got, err := ReadSegmentFrame(&buf)
+		if err != nil {
+			t.Fatalf("ReadSegmentFrame[%d]: %v", i, err)
+		}
+		if got.Index != want.Index || got.Flags != want.Flags || got.IsFinal() != want.IsFinal() || string(got.Data) != string(want.Data) {
+			t.Fatalf("frame[%d] = %+v, want %+v", i, got, want)
+		}
+	}
+	if _, err := ReadSegmentFrame(&buf); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF, got %v", err)
+	}
+}

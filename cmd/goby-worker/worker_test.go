@@ -1420,3 +1420,209 @@ func TestFFmpegStreamExecutorAudioScheduleAlignment(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tracks := []cmaf.TrackConfig{
+		{
+			TrackID:     1,
+			Codec:       cmaf.CodecH264,
+			Timescale:   90000,
+			Width:       1280,
+			Height:      720,
+			CodecConfig: []byte{0x01, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x1f, 0x01, 0x00, 0x02, 0x68, 0xee},
+		},
+		{
+			TrackID:     2,
+			Codec:       cmaf.CodecAAC,
+			Timescale:   48000,
+			SampleRate:  48000,
+			Channels:    2,
+			CodecConfig: []byte{0x11, 0x90},
+		},
+	}
+	initBytes, err := cmaf.BuildInitSegment(tracks)
+	if err != nil {
+		t.Fatalf("BuildInitSegment: %v", err)
+	}
+
+	buildChunk := func(chunkIdx int, keyframe bool) []byte {
+		vSamples := make([]cmaf.Sample, 15) // 500ms @ 30fps (3000 ticks @ 90kHz)
+		for i := range vSamples {
+			vSamples[i] = cmaf.Sample{
+				Data:     []byte{0x00, 0x00, 0x00, 0x02, 0x65, byte(chunkIdx)},
+				Duration: 3000,
+				IsSync:   i == 0 && keyframe,
+			}
+		}
+		aSamples := make([]cmaf.Sample, 24)
+		for i := range aSamples {
+			aSamples[i] = cmaf.Sample{
+				Data:     []byte{0xde, 0xad, 0xbe, 0xef},
+				Duration: 1000,
+				IsSync:   true,
+			}
+		}
+		frag, err := cmaf.BuildMediaSegment(uint32(chunkIdx+1), []cmaf.SegmentTrack{
+			{TrackID: 1, Codec: cmaf.CodecH264, BaseMediaDecodeTime: uint64(chunkIdx) * 45000, Samples: vSamples},
+			{TrackID: 2, Codec: cmaf.CodecAAC, BaseMediaDecodeTime: uint64(chunkIdx) * 24000, Samples: aSamples},
+		})
+		if err != nil {
+			t.Fatalf("BuildMediaSegment(%d): %v", chunkIdx, err)
+		}
+		return frag
+	}
+
+	releaseRest := make(chan struct{})
+	exec := &mockStreamExecutor{
+		fn: func(_ context.Context, job workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+			pr, pw := io.Pipe()
+			go func() {
+				defer func() { _ = pw.Close() }()
+				_, _ = pw.Write(initBytes)
+				// Write Chunk 0 (500ms IDR) immediately, then block before Chunks 1..7.
+				_, _ = pw.Write(buildChunk(0, true))
+				<-releaseRest
+				for ci := 1; ci < 8; ci++ {
+					_, _ = pw.Write(buildChunk(ci, false))
+				}
+			}()
+			_, cerr := runCMAFPipeline(pr, job, emit)
+			_ = pr.Close()
+			return cerr
+		},
+	}
+
+	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	srv := NewWorkerServer(Config{
+		WorkerID:    "worker-chunked",
+		EncodeSlots: 2,
+	}, auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, exec, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	job := workerwire.WindowJobHeader{
+		JobID:          "job-chunked-http",
+		Mode:           modeWindowCMAF,
+		InputMode:      inputModeRangeURL,
+		SourceRangeURL: "http://edge/media/v1/assets/1/direct",
+		StartSegment:   2,
+		WindowSegments: 1,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoStreamIndex: 0,
+			AudioStreamIndex: 1,
+			VideoCodec:       "h264",
+			AudioCodec:       "aac",
+			GridDurationMS:   4000,
+			ChunkDurationMS:  500,
+		},
+	}
+	specRaw, err := json.Marshal(job)
+	if err != nil {
+		t.Fatalf("marshal job: %v", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/worker/v1/transcode/window", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	httpReq.Header.Set(HeaderJobSpec, string(specRaw))
+	if err := auth.SignRequest(httpReq, "edge-1", JobSpecHash(string(specRaw)), time.Now().UTC()); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+
+	resp, err := ts.Client().Do(httpReq)
+	if err != nil {
+		t.Fatalf("POST /worker/v1/transcode/window: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// Read init (-1) and Chunk 0 (partial) BEFORE releasing Chunks 1..7!
+	fInit, err := workerwire.ReadSegmentFrame(resp.Body)
+	if err != nil || fInit.Index != -1 || !fInit.IsFinal() || !bytes.Equal(fInit.Data, initBytes) {
+		t.Fatalf("init frame = {idx:%d final:%v len:%d err:%v}", fInit.Index, fInit.IsFinal(), len(fInit.Data), err)
+	}
+
+	chunk0Ch := make(chan struct {
+		frame workerwire.SegmentFrame
+		err   error
+	}, 1)
+	go func() {
+		f, rerr := workerwire.ReadSegmentFrame(resp.Body)
+		chunk0Ch <- struct {
+			frame workerwire.SegmentFrame
+			err   error
+		}{frame: f, err: rerr}
+	}()
+
+	var chunk0 workerwire.SegmentFrame
+	select {
+	case res := <-chunk0Ch:
+		if res.err != nil {
+			t.Fatalf("read chunk0 frame: %v", res.err)
+		}
+		chunk0 = res.frame
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for immediate partial Chunk 0 frame over HTTP before Chunks 1..7 were produced")
+	}
+
+	if chunk0.Index != 2 || chunk0.IsFinal() || chunk0.Flags != workerwire.FlagPartialChunk || len(chunk0.Data) == 0 {
+		t.Fatalf("chunk0 frame = {idx:%d flags:0x%x final:%v len:%d}, want idx=2 partial non-empty",
+			chunk0.Index, chunk0.Flags, chunk0.IsFinal(), len(chunk0.Data))
+	}
+
+	// Unblock Chunks 1..7 and read remaining partial frames + finalization frame.
+	close(releaseRest)
+	var combined bytes.Buffer
+	combined.Write(fInit.Data)
+	combined.Write(chunk0.Data)
+	chunkCount := 1
+	sawFinal := false
+	for {
+		f, rerr := workerwire.ReadSegmentFrame(resp.Body)
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			t.Fatalf("ReadSegmentFrame: %v", rerr)
+		}
+		if f.Index != 2 {
+			t.Fatalf("unexpected frame index %d, want 2", f.Index)
+		}
+		if len(f.Data) > 0 {
+			combined.Write(f.Data)
+			chunkCount++
+		}
+		if f.IsFinal() {
+			sawFinal = true
+		}
+	}
+	if chunkCount != 8 || !sawFinal {
+		t.Fatalf("got chunkCount=%d sawFinal=%v, want 8 and true", chunkCount, sawFinal)
+	}
+
+	// Verify the reassembled 4.0s segment has 8 valid fragments with monotonic seq & tfdt.
+	verifySplitter := cmaf.NewStreamSplitter(&combined)
+	if _, err := verifySplitter.ReadInit(); err != nil {
+		t.Fatalf("verify ReadInit: %v", err)
+	}
+	for ci := 0; ci < 8; ci++ {
+		frag, ferr := verifySplitter.NextFragment()
+		if ferr != nil {
+			t.Fatalf("verify frag[%d]: %v", ci, ferr)
+		}
+		wantSeq := uint32(3 + ci)
+		wantDTS := uint64(8000*90) + uint64(ci)*45000 // StartSegment=2 * 4000ms = 8000ms
+		if frag.Sequence != wantSeq || frag.BaseDecodeTime != wantDTS {
+			t.Fatalf("frag[%d] = {seq:%d dts:%d}, want {seq:%d dts:%d}",
+				ci, frag.Sequence, frag.BaseDecodeTime, wantSeq, wantDTS)
+		}
+	}
+}

@@ -699,3 +699,324 @@ func TestComputeRouterSemanticErrorsDoNotTripBreakerOrFailover(t *testing.T) {
 		t.Fatalf("expected 1 local failover stream serving seg/0..2, got %d", localRunner.starts.Load())
 	}
 }
+
+type gatedOwnerProgressiveRunner struct {
+	chunk0      []byte
+	chunk1      []byte
+	releaseGate chan struct{}
+	abortAfter0 bool
+	starts      atomic.Int64
+}
+
+func (r *gatedOwnerProgressiveRunner) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	return r.RunStreamProgressive(ctx, req, func(segIndex int, chunk []byte, isFinal bool) error {
+		if isFinal {
+			return emit(segIndex, chunk)
+		}
+		return nil
+	})
+}
+
+func (r *gatedOwnerProgressiveRunner) RunStreamProgressive(ctx context.Context, req compute.SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+	r.starts.Add(1)
+	if err := emitChunk(-1, []byte("init-owner-progressive"), true); err != nil {
+		return err
+	}
+	if err := emitChunk(req.SegmentIndex, r.chunk0, false); err != nil {
+		return err
+	}
+	select {
+	case <-r.releaseGate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if r.abortAfter0 {
+		return errors.New("simulated owner encode failure mid-segment")
+	}
+	return emitChunk(req.SegmentIndex, r.chunk1, true)
+}
+
+func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	mediaRoot := t.TempDir()
+	relPath := "Movies/Progressive/movie.mp4"
+	absPath := filepath.Join(mediaRoot, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(absPath, buildSyntheticAVMP4(), 0o640); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	posixBackend, err := storage.NewPOSIXBackend(mediaRoot)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixBackend.Close() }()
+
+	const (
+		assetID     int64 = 888
+		mediaRev    int32 = 1
+		profileHash       = "1080p-h264"
+		track             = "muxed"
+		gridMS      int64 = 4000
+	)
+	resolver := &staticAssetResolver{
+		backend: posixBackend,
+		assets: map[int64]mediaplane.AssetMeta{
+			assetID: {
+				AssetID:       assetID,
+				ItemID:        100,
+				LibraryID:     1,
+				RelPath:       relPath,
+				FileSize:      4096,
+				Container:     "mp4",
+				DurationMS:    16_000,
+				MediaRevision: mediaRev,
+				Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
+				AudioTracks:   []mediaplane.TrackMeta{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+			},
+		},
+	}
+
+	auth, err := workerwire.NewAuthenticator([]byte(testClusterWorkerSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte(testClusterWorkerSecret)},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+
+	// Build Compute Owner node with a gated progressive runner.
+	ownerRunner := &gatedOwnerProgressiveRunner{
+		chunk0:      []byte("OWNER-CHUNK-0-500MS-IDR|"),
+		chunk1:      []byte("OWNER-CHUNK-1-REMAINDER-3500MS"),
+		releaseGate: make(chan struct{}),
+	}
+	ownerCache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("owner NewRingStore: %v", err)
+	}
+	ownerSched, err := compute.NewScheduler(ownerRunner, ownerCache, compute.SchedulerConfig{
+		MaxPoolSlots: 4,
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("owner NewScheduler: %v", err)
+	}
+	defer func() { _ = ownerSched.Close() }()
+
+	ownerAdapter := &schedulerTranscodeAdapter{scheduler: ownerSched, now: time.Now}
+	ownerMP, err := mediaplane.NewService(mediaplane.Config{
+		Signer:         signer,
+		Assets:         resolver,
+		Segments:       ownerCache,
+		Transcoder:     ownerAdapter,
+		GridDurationMS: gridMS,
+		Now:            time.Now,
+	})
+	if err != nil {
+		t.Fatalf("owner mediaplane.NewService: %v", err)
+	}
+	ownerRouter := &computeRouter{
+		auth:       auth,
+		nodeID:     "owner-node",
+		segments:   ownerCache,
+		mediaPlane: ownerMP,
+		adapter:    ownerAdapter,
+		now:        time.Now,
+	}
+	ownerMux := http.NewServeMux()
+	ownerMux.HandleFunc(internalComputeSegmentPath, ownerRouter.ServeInternalComputeSegment)
+	ownerSrv := httptest.NewServer(ownerMux)
+	defer ownerSrv.Close()
+
+	// Build Peer node whose consistent-hash ring maps this stream to ownerSrv.
+	peerCache, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("peer NewRingStore: %v", err)
+	}
+	peerRunner := &instrumentedStreamRunner{nodeID: "peer-local", maxSegIndex: 10}
+	peerSched, err := compute.NewScheduler(peerRunner, peerCache, compute.SchedulerConfig{
+		MaxPoolSlots: 4,
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("peer NewScheduler: %v", err)
+	}
+	defer func() { _ = peerSched.Close() }()
+
+	peerAdapter := &schedulerTranscodeAdapter{scheduler: peerSched, now: time.Now}
+	peerMP, err := mediaplane.NewService(mediaplane.Config{
+		Signer:         signer,
+		Assets:         resolver,
+		Segments:       peerCache,
+		Transcoder:     peerAdapter,
+		GridDurationMS: gridMS,
+		Now:            time.Now,
+	})
+	if err != nil {
+		t.Fatalf("peer mediaplane.NewService: %v", err)
+	}
+
+	// Pick a selfURL that hashes away from ownerKey so ownerSrv is primary owner.
+	ownerKey := computeOwnerKey(assetID, mediaRev, profileHash, track)
+	selfURL := "http://peer-self.invalid:8096"
+	var ring *cluster.Ring
+	for attempt := 0; attempt < 64; attempt++ {
+		candSelf := fmt.Sprintf("http://peer-self-%d.invalid:8096", attempt)
+		candRing := cluster.NewRing(cluster.RingConfig{
+			SelfURL:  candSelf,
+			PeerURLs: []string{ownerSrv.URL},
+		})
+		owners := candRing.OwnersForKey(ownerKey, 2)
+		if len(owners) > 0 && owners[0] == ownerSrv.URL {
+			selfURL = candSelf
+			ring = candRing
+			break
+		}
+	}
+	if ring == nil {
+		t.Fatalf("could not construct ring with %s as primary owner for %s", ownerSrv.URL, ownerKey)
+	}
+	_ = selfURL
+
+	peerRouter := &computeRouter{
+		ring:           ring,
+		auth:           auth,
+		nodeID:         "peer-node",
+		httpClient:     ownerSrv.Client(),
+		forwardTimeout: 5 * time.Second,
+		segments:       peerCache,
+		mediaPlane:     peerMP,
+		adapter:        peerAdapter,
+		now:            time.Now,
+	}
+	peerAdapter.computeRouter = peerRouter
+
+	peerSrv := httptest.NewServer(peerMP.Handler())
+	defer peerSrv.Close()
+
+	tok, _, err := signer.Sign(ticket.Claims{
+		UserID:        1,
+		SessionID:     42,
+		AssetID:       assetID,
+		MediaRevision: mediaRev,
+		AllowedPrefix: fmt.Sprintf("/media/v1/assets/%d/", assetID),
+	}, time.Now().UTC(), time.Minute)
+	if err != nil {
+		t.Fatalf("signer.Sign: %v", err)
+	}
+
+	segURL := fmt.Sprintf("%s/media/v1/assets/%d/transcode/%s/seg/0.m4s?%s=%s",
+		peerSrv.URL, assetID, profileHash, ticket.QueryParam, tok)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, segURL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := peerSrv.Client().Do(httpReq)
+	if err != nil {
+		t.Fatalf("GET seg/0.m4s: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET seg/0.m4s status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "video/iso.segment" {
+		t.Fatalf("Content-Type = %q, want video/iso.segment", ct)
+	}
+
+	// Read exact len(chunk0) bytes BEFORE releasing chunk1 gate on the Compute Owner!
+	firstBuf := make([]byte, len(ownerRunner.chunk0))
+	readDone := make(chan error, 1)
+	go func() {
+		_, rerr := io.ReadFull(resp.Body, firstBuf)
+		readDone <- rerr
+	}()
+	select {
+	case rerr := <-readDone:
+		if rerr != nil {
+			t.Fatalf("read chunk0 progressively: %v", rerr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for progressive chunk0 through Peer -> Compute Owner before chunk1 gate opened")
+	}
+	if !bytes.Equal(firstBuf, ownerRunner.chunk0) {
+		t.Fatalf("first chunk = %q, want %q", firstBuf, ownerRunner.chunk0)
+	}
+
+	// Peer local cache MUST NOT be backfilled while segment is still incomplete.
+	segKey := segcache.SegmentKey{
+		AssetID:       assetID,
+		MediaRevision: mediaRev,
+		ProfileHash:   profileHash,
+		Track:         track,
+		Index:         0,
+	}
+	if _, cerr := peerCache.Get(ctx, segKey); cerr == nil {
+		t.Fatal("peer local segcache was prematurely populated before segment EOF")
+	}
+
+	// Release Chunk 1 gate on Compute Owner and read remainder to EOF.
+	close(ownerRunner.releaseGate)
+	rest, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read remainder: %v", err)
+	}
+	if !bytes.Equal(rest, ownerRunner.chunk1) {
+		t.Fatalf("second chunk = %q, want %q", rest, ownerRunner.chunk1)
+	}
+
+	wantFull := append(append([]byte(nil), ownerRunner.chunk0...), ownerRunner.chunk1...)
+	// Wait briefly for peer handler to finish post-EOF cache backfill.
+	var cachedPeer []byte
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if d, cerr := peerCache.Get(ctx, segKey); cerr == nil {
+			cachedPeer = d
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !bytes.Equal(cachedPeer, wantFull) {
+		t.Fatalf("peer local cache backfill = %q, want %q", cachedPeer, wantFull)
+	}
+	if ownerRunner.starts.Load() != 1 || peerRunner.starts.Load() != 0 {
+		t.Fatalf("expected ownerStarts=1 peerStarts=0, got owner=%d peer=%d",
+			ownerRunner.starts.Load(), peerRunner.starts.Load())
+	}
+
+	// Verify mid-segment abort on Compute Owner does NOT backfill peer local cache.
+	ownerRunner.abortAfter0 = true
+	ownerRunner.releaseGate = make(chan struct{})
+	close(ownerRunner.releaseGate)
+	seg1Key := segKey
+	seg1Key.Index = 1
+	_, abortErr := peerAdapter.StreamSegment(ctx, mediaplane.TranscodeRequest{
+		Mode:          mediaplane.TranscodeModeWindowCMAF,
+		Asset:         resolver.assets[assetID],
+		Backend:       posixBackend,
+		Claims:        ticket.Claims{UserID: 1, SessionID: 43, AssetID: assetID, MediaRevision: mediaRev},
+		ProfileHash:   profileHash,
+		Track:         track,
+		AudioTrackIdx: 1,
+		SegmentIndex:  1,
+		GridMS:        gridMS,
+		StartMS:       4000,
+		DurationMS:    4000,
+	}, func([]byte) error { return nil })
+	if abortErr == nil {
+		t.Fatal("expected error from mid-segment aborted Compute Owner stream, got nil")
+	}
+	if _, cerr := peerCache.Get(ctx, seg1Key); cerr == nil {
+		t.Fatal("aborted mid-segment response polluted peer local cache!")
+	}
+}

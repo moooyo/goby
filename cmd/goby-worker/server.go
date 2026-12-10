@@ -477,14 +477,15 @@ func (e *FFmpegStreamExecutor) ExecuteWindow(
 
 // runCMAFPipeline parses an fMP4 byte stream from r using either
 // cmaf.AudioScheduleAligner (audio_cmaf with an explicit SegmentSchedule) or
-// cmaf.StreamSplitter, emitting init and media SegmentFrames via emit up to
-// job.WindowSegments.
+// cmaf.StreamSplitter + cmaf.SegmentChunker, emitting init and progressive
+// media SegmentFrames via emit up to job.WindowSegments completed segments.
 func runCMAFPipeline(r io.Reader, job workerwire.WindowJobHeader, emit FrameEmitter) (windowReached bool, streamErr error) {
 	splitOpts := jobStreamSplitOptions(job)
-	var (
-		readInit func() ([]byte, error)
-		nextFrag func() (cmaf.StreamFragment, error)
-	)
+	startSeg := job.StartSegment
+	if startSeg < 0 {
+		startSeg = 0
+	}
+
 	if job.Mode == modeAudioCMAF && len(job.SegmentSchedule) > 0 {
 		schedule := make([]cmaf.SegmentSpec, len(job.SegmentSchedule))
 		for i, sw := range job.SegmentSchedule {
@@ -493,20 +494,50 @@ func runCMAFPipeline(r io.Reader, job workerwire.WindowJobHeader, emit FrameEmit
 				EndMS:   sw.EndMS,
 			}
 		}
-		startSeg := job.StartSegment
-		if startSeg < 0 {
-			startSeg = 0
-		}
 		aligner := cmaf.NewAudioScheduleAligner(r, schedule, uint32(startSeg+1), splitOpts)
-		readInit = aligner.ReadInit
-		nextFrag = aligner.NextAlignedFragment
-	} else {
-		splitter := cmaf.NewStreamSplitter(r, splitOpts)
-		readInit = splitter.ReadInit
-		nextFrag = splitter.NextFragment
+		initSeg, err := aligner.ReadInit()
+		if err != nil {
+			return false, fmt.Errorf("read cmaf init: %w", err)
+		}
+		if err := emit(workerwire.SegmentFrame{Index: -1, Data: initSeg}); err != nil {
+			return false, err
+		}
+		emitted := 0
+		for {
+			if job.WindowSegments > 0 && emitted >= job.WindowSegments {
+				return true, nil
+			}
+			frag, err := aligner.NextAlignedFragment()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return false, nil
+				}
+				return false, fmt.Errorf("read cmaf fragment: %w", err)
+			}
+			idx := int32(startSeg + emitted)
+			if err := emit(workerwire.SegmentFrame{Index: idx, Data: frag.Bytes}); err != nil {
+				return false, err
+			}
+			emitted++
+		}
 	}
 
-	initSeg, err := readInit()
+	var (
+		gridMS  int64
+		chunked bool
+	)
+	if job.Mode == modeWindowCMAF && job.WindowSpec != nil {
+		gridMS = job.WindowSpec.GridDurationMS
+		if gridMS <= 0 {
+			gridMS = defaultGridDurationMS
+		}
+		if chunkMS := ffmpeg.EffectiveChunkDurationMS(gridMS, job.WindowSpec.ChunkDurationMS); chunkMS > 0 && chunkMS < gridMS {
+			chunked = true
+		}
+	}
+
+	splitter := cmaf.NewStreamSplitter(r, splitOpts)
+	initSeg, err := splitter.ReadInit()
 	if err != nil {
 		return false, fmt.Errorf("read cmaf init: %w", err)
 	}
@@ -514,23 +545,29 @@ func runCMAFPipeline(r io.Reader, job workerwire.WindowJobHeader, emit FrameEmit
 		return false, err
 	}
 
-	emitted := 0
+	chunker := cmaf.NewSegmentChunker(splitter, startSeg, gridMS, chunked)
+	completed := 0
 	for {
-		if job.WindowSegments > 0 && emitted >= job.WindowSegments {
+		if job.WindowSegments > 0 && completed >= job.WindowSegments {
 			return true, nil
 		}
-		frag, err := nextFrag()
+		ch, err := chunker.NextChunk()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return false, nil
 			}
 			return false, fmt.Errorf("read cmaf fragment: %w", err)
 		}
-		idx := int32(job.StartSegment + emitted)
-		if err := emit(workerwire.SegmentFrame{Index: idx, Data: frag.Bytes}); err != nil {
+		var flags uint8
+		if !ch.IsFinal {
+			flags = workerwire.FlagPartialChunk
+		}
+		if err := emit(workerwire.SegmentFrame{Index: int32(ch.Index), Flags: flags, Data: ch.Data}); err != nil {
 			return false, err
 		}
-		emitted++
+		if ch.IsFinal {
+			completed++
+		}
 	}
 }
 

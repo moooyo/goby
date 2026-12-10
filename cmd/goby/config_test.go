@@ -19,13 +19,13 @@ import (
 )
 
 func TestLoadConfigTranscodeGridMS(t *testing.T) {
-	t.Run("default_2000ms", func(t *testing.T) {
+	t.Run("default_4000ms", func(t *testing.T) {
 		cfg, err := LoadConfig(func(string) string { return "" })
 		if err != nil {
 			t.Fatalf("LoadConfig default: %v", err)
 		}
-		if cfg.TranscodeGridMS != 2000 {
-			t.Fatalf("expected default TranscodeGridMS=2000, got %d", cfg.TranscodeGridMS)
+		if cfg.TranscodeGridMS != 4000 {
+			t.Fatalf("expected default TranscodeGridMS=4000, got %d", cfg.TranscodeGridMS)
 		}
 	})
 
@@ -111,18 +111,18 @@ func TestNewNodeWiresTranscodeGridDurationMS(t *testing.T) {
 		wantSegCount  int
 	}{
 		{
-			name:          "default_2s_grid",
-			gridMS:        0, // defaults to 2000ms
-			wantTargetDur: "#EXT-X-TARGETDURATION:2",
-			wantExtInf:    "#EXTINF:2.000,",
-			wantSegCount:  5, // 10,000ms / 2,000ms = 5 segments
-		},
-		{
-			name:          "override_4s_grid",
-			gridMS:        4000,
+			name:          "default_4s_grid",
+			gridMS:        0, // defaults to 4000ms
 			wantTargetDur: "#EXT-X-TARGETDURATION:4",
 			wantExtInf:    "#EXTINF:4.000,",
 			wantSegCount:  3, // 4s + 4s + 2s = 3 segments
+		},
+		{
+			name:          "override_2s_grid",
+			gridMS:        2000,
+			wantTargetDur: "#EXT-X-TARGETDURATION:2",
+			wantExtInf:    "#EXTINF:2.000,",
+			wantSegCount:  5, // 10,000ms / 2,000ms = 5 segments
 		},
 	}
 

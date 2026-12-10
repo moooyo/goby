@@ -30,9 +30,17 @@ const (
 	WorkerReasonDraining  = "draining"
 	WorkerReasonSlotsBusy = "slots_busy"
 
-	MaxClockSkew = 30 * time.Second
-	maxFrameSize = 64 << 20 // 64 MiB per CMAF segment frame
-	minSecretLen = 32
+	MaxClockSkew      = 30 * time.Second
+	maxFrameSize      = 64 << 20 // 64 MiB per CMAF segment frame
+	frameLengthMask   = uint32(0x0FFF_FFFF)
+	frameFlagsShift   = 28
+	maxFrameFlags     = uint8(0x0F)
+	minSecretLen      = 32
+
+	// FlagPartialChunk marks a SegmentFrame as a non-final progressive moof+mdat
+	// chunk belonging to SegmentFrame.Index. Frames without FlagPartialChunk set
+	// mark the completion of SegmentFrame.Index (with optional trailing payload).
+	FlagPartialChunk uint8 = 1 << 0
 )
 
 var (
@@ -322,22 +330,37 @@ func computeSignature(secret []byte, method, path, workerID, ts, nonce, bodyHash
 }
 
 // SegmentFrame is one length-prefixed CMAF init (-1) or media (>=0) segment
-// streamed back from a remote worker.
+// (or progressive sub-segment chunk when FlagPartialChunk is set) streamed back
+// from a remote worker.
 type SegmentFrame struct {
 	Index int32
+	Flags uint8
 	Data  []byte
 }
 
-// WriteSegmentFrame writes [4-byte signed index][4-byte uint32 length][payload].
+// IsFinal reports whether this frame completes Index (either a single-frame
+// complete segment or the final chunk/marker of a progressively streamed segment).
+func (f SegmentFrame) IsFinal() bool {
+	return f.Flags&FlagPartialChunk == 0
+}
+
+// WriteSegmentFrame writes [4-byte signed index][4-byte flags|length][payload].
 func WriteSegmentFrame(w io.Writer, frame SegmentFrame) error {
 	if len(frame.Data) > maxFrameSize {
 		return ErrFrameTooLarge
 	}
+	if frame.Flags > maxFrameFlags {
+		return fmt.Errorf("workerwire: invalid frame flags 0x%x", frame.Flags)
+	}
 	var hdr [8]byte
 	binary.BigEndian.PutUint32(hdr[0:4], uint32(frame.Index))
-	binary.BigEndian.PutUint32(hdr[4:8], uint32(len(frame.Data)))
+	word := (uint32(frame.Flags) << frameFlagsShift) | (uint32(len(frame.Data)) & frameLengthMask)
+	binary.BigEndian.PutUint32(hdr[4:8], word)
 	if _, err := w.Write(hdr[:]); err != nil {
 		return err
+	}
+	if len(frame.Data) == 0 {
+		return nil
 	}
 	_, err := w.Write(frame.Data)
 	return err
@@ -350,13 +373,18 @@ func ReadSegmentFrame(r io.Reader) (SegmentFrame, error) {
 		return SegmentFrame{}, err
 	}
 	idx := int32(binary.BigEndian.Uint32(hdr[0:4]))
-	length := binary.BigEndian.Uint32(hdr[4:8])
+	word := binary.BigEndian.Uint32(hdr[4:8])
+	flags := uint8(word >> frameFlagsShift)
+	length := word & frameLengthMask
 	if length > maxFrameSize {
 		return SegmentFrame{}, fmt.Errorf("%w: %d", ErrFrameTooLarge, length)
 	}
-	buf := make([]byte, length)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return SegmentFrame{}, err
+	var buf []byte
+	if length > 0 {
+		buf = make([]byte, length)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return SegmentFrame{}, err
+		}
 	}
-	return SegmentFrame{Index: idx, Data: buf}, nil
+	return SegmentFrame{Index: idx, Flags: flags, Data: buf}, nil
 }

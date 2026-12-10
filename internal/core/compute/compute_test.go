@@ -2429,3 +2429,296 @@ func TestSchedulerAcquireDirectSlotGovernance(t *testing.T) {
 		t.Fatalf("expected UsedSlots=0 after releasing all slots, got %+v", st)
 	}
 }
+
+type gatedProgressiveRunner struct {
+	starts      atomic.Int64
+	chunk0      []byte
+	chunk1      []byte
+	chunk0Sent  chan struct{}
+	releaseGate chan struct{}
+	seekChunk   []byte
+	onRun       func(ctx context.Context, req SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error
+}
+
+func (r *gatedProgressiveRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	return r.RunStreamProgressive(ctx, req, assembleChunkEmitter(emit))
+}
+
+func (r *gatedProgressiveRunner) RunStreamProgressive(ctx context.Context, req SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+	r.starts.Add(1)
+	if r.onRun != nil {
+		return r.onRun(ctx, req, emitChunk)
+	}
+	if err := emitChunk(-1, []byte("init-mp4"), true); err != nil {
+		return err
+	}
+	if req.SegmentIndex == 0 {
+		if err := emitChunk(0, r.chunk0, false); err != nil {
+			return err
+		}
+		select {
+		case r.chunk0Sent <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.releaseGate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err := emitChunk(0, r.chunk1, true); err != nil {
+			return err
+		}
+		return nil
+	}
+	return emitChunk(req.SegmentIndex, r.seekChunk, true)
+}
+
+func TestSchedulerProgressiveFirstChunkLatencyAndCoalescing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := &gatedProgressiveRunner{
+		chunk0:      []byte("moof0+mdat0-500ms-idr|"),
+		chunk1:      []byte("moof1+mdat1-tail-3500ms"),
+		chunk0Sent:  make(chan struct{}, 1),
+		releaseGate: make(chan struct{}),
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots: 2,
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	req1 := SegmentRequest{
+		SessionID:      101,
+		AssetID:        500,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "muxed",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+
+	sub1Chunk0 := make(chan []byte, 1)
+	sub1Done := make(chan struct {
+		fromCache bool
+		total     int
+		data      []byte
+		err       error
+	}, 1)
+
+	go func() {
+		var buf bytes.Buffer
+		first := true
+		fromCache, total, serr := sched.StreamSegment(ctx, req1, func(chunk []byte) error {
+			cp := append([]byte(nil), chunk...)
+			_, _ = buf.Write(cp)
+			if first {
+				first = false
+				sub1Chunk0 <- cp
+			}
+			return nil
+		})
+		sub1Done <- struct {
+			fromCache bool
+			total     int
+			data      []byte
+			err       error
+		}{fromCache: fromCache, total: total, data: buf.Bytes(), err: serr}
+	}()
+
+	// Subscriber 1 MUST receive Chunk 0 immediately BEFORE Chunk 1 gate is opened!
+	select {
+	case got0 := <-sub1Chunk0:
+		if !bytes.Equal(got0, runner.chunk0) {
+			t.Fatalf("sub1 chunk0 = %q, want %q", got0, runner.chunk0)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for progressive chunk 0 before chunk 1 gate opened")
+	}
+
+	// segcache must NOT hold a partial truncated segment while in-flight.
+	if _, cerr := cache.Get(ctx, req1.CacheKey(0)); cerr == nil {
+		t.Fatal("segcache unexpectedly contained partial in-flight segment before isFinal")
+	}
+
+	// Second concurrent subscriber (different session) joining mid-segment MUST
+	// coalesce onto the active stream (zero duplicate transcode), receive Chunk 0
+	// immediately, and then receive Chunk 1 once the gate opens.
+	req2 := req1
+	req2.SessionID = 202
+	sub2Chunk0 := make(chan []byte, 1)
+	sub2Done := make(chan struct {
+		fromCache bool
+		total     int
+		data      []byte
+		err       error
+	}, 1)
+
+	go func() {
+		var buf bytes.Buffer
+		first := true
+		fromCache, total, serr := sched.StreamSegment(ctx, req2, func(chunk []byte) error {
+			cp := append([]byte(nil), chunk...)
+			_, _ = buf.Write(cp)
+			if first {
+				first = false
+				sub2Chunk0 <- cp
+			}
+			return nil
+		})
+		sub2Done <- struct {
+			fromCache bool
+			total     int
+			data      []byte
+			err       error
+		}{fromCache: fromCache, total: total, data: buf.Bytes(), err: serr}
+	}()
+
+	select {
+	case got0 := <-sub2Chunk0:
+		if !bytes.Equal(got0, runner.chunk0) {
+			t.Fatalf("sub2 chunk0 = %q, want %q", got0, runner.chunk0)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for coalesced subscriber to receive chunk 0 mid-segment")
+	}
+
+	if starts := runner.starts.Load(); starts != 1 {
+		t.Fatalf("expected 1 runner start (zero duplicate transcode), got %d", starts)
+	}
+
+	// Release Chunk 1 gate to complete the 4.0s segment.
+	close(runner.releaseGate)
+
+	wantFull := append(append([]byte(nil), runner.chunk0...), runner.chunk1...)
+	res1 := <-sub1Done
+	if res1.err != nil || res1.fromCache || !bytes.Equal(res1.data, wantFull) || res1.total != len(wantFull) {
+		t.Fatalf("sub1 result = {fromCache:%v total:%d data:%q err:%v}, want full %q",
+			res1.fromCache, res1.total, res1.data, res1.err, wantFull)
+	}
+	res2 := <-sub2Done
+	if res2.err != nil || res2.fromCache || !bytes.Equal(res2.data, wantFull) || res2.total != len(wantFull) {
+		t.Fatalf("sub2 result = {fromCache:%v total:%d data:%q err:%v}, want full %q",
+			res2.fromCache, res2.total, res2.data, res2.err, wantFull)
+	}
+	if starts := runner.starts.Load(); starts != 1 {
+		t.Fatalf("expected 1 total runner start after coalesced completion, got %d", starts)
+	}
+
+	// Complete 4.0s segment MUST now be committed once in segcache.
+	cached, err := cache.Get(ctx, req1.CacheKey(0))
+	if err != nil {
+		t.Fatalf("segcache.Get(0) after completion: %v", err)
+	}
+	if !bytes.Equal(cached, wantFull) {
+		t.Fatalf("segcache payload = %q, want %q", cached, wantFull)
+	}
+
+	// Subsequent StreamSegment hits warm cache in a single write with fromCache=true.
+	var warmChunks int
+	var warmBuf bytes.Buffer
+	fromCache, total, err := sched.StreamSegment(ctx, req1, func(chunk []byte) error {
+		warmChunks++
+		_, _ = warmBuf.Write(chunk)
+		return nil
+	})
+	if err != nil || !fromCache || warmChunks != 1 || total != len(wantFull) || !bytes.Equal(warmBuf.Bytes(), wantFull) {
+		t.Fatalf("warm hit = {fromCache:%v chunks:%d total:%d data:%q err:%v}",
+			fromCache, warmChunks, total, warmBuf.Bytes(), err)
+	}
+}
+
+func TestSchedulerMidSegmentSeekPreemptionDoesNotPolluteCache(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := &gatedProgressiveRunner{
+		chunk0:      []byte("partial-seg0-chunk0"),
+		chunk1:      []byte("never-reached-chunk1"),
+		seekChunk:   []byte("complete-seg10-payload"),
+		chunk0Sent:  make(chan struct{}, 1),
+		releaseGate: make(chan struct{}),
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots: 1, // single slot proves zero-429 same-session slot reuse
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	baseReq := SegmentRequest{
+		SessionID:      777,
+		AssetID:        501,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "muxed",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+
+	gotChunk0 := make(chan struct{}, 1)
+	seg0ErrCh := make(chan error, 1)
+	go func() {
+		_, _, serr := sched.StreamSegment(ctx, baseReq, func(chunk []byte) error {
+			select {
+			case gotChunk0 <- struct{}{}:
+			default:
+			}
+			return nil
+		})
+		seg0ErrCh <- serr
+	}()
+
+	select {
+	case <-gotChunk0:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for seg0 chunk0 before seek")
+	}
+
+	// Same session seeks to seg 10 mid-segment while seg 0 is blocked on Chunk 1.
+	seekReq := baseReq
+	seekReq.SegmentIndex = 10
+	got10, err := sched.FetchSegment(ctx, seekReq)
+	if err != nil {
+		t.Fatalf("seek FetchSegment(10) failed (should reuse slot cleanly): %v", err)
+	}
+	if !bytes.Equal(got10, runner.seekChunk) {
+		t.Fatalf("seg10 payload = %q, want %q", got10, runner.seekChunk)
+	}
+
+	select {
+	case seg0Err := <-seg0ErrCh:
+		if !errors.Is(seg0Err, ErrPreempted) {
+			t.Fatalf("preempted seg0 error = %v, want ErrPreempted", seg0Err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for preempted seg0 StreamSegment to exit")
+	}
+
+	// Truncated seg 0 MUST NOT exist in segcache!
+	if _, cerr := cache.Get(ctx, baseReq.CacheKey(0)); cerr == nil {
+		t.Fatal("truncated preempted seg0 polluted segcache!")
+	}
+	// Completed seg 10 MUST exist in segcache.
+	if gotCached, cerr := cache.Get(ctx, baseReq.CacheKey(10)); cerr != nil || !bytes.Equal(gotCached, runner.seekChunk) {
+		t.Fatalf("seg10 cache = %q err=%v, want %q", gotCached, cerr, runner.seekChunk)
+	}
+}

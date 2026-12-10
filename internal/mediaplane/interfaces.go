@@ -181,6 +181,13 @@ type TranscodeProvider interface {
 	ServeProgressive(ctx context.Context, w http.ResponseWriter, r *http.Request, req ProgressiveRequest) error
 }
 
+// ProgressiveTranscodeProvider is optionally implemented by TranscodeProvider
+// adapters capable of streaming sub-segment CMAF moof+mdat chunks progressively
+// on cold transcode misses before the full deterministic segment completes.
+type ProgressiveTranscodeProvider interface {
+	StreamSegment(ctx context.Context, req TranscodeRequest, writeChunk func([]byte) error) (fromCache bool, err error)
+}
+
 // segmentCachingTranscoder is optionally implemented by TranscodeProvider
 // adapters (such as compute.Scheduler) that populate the shared segcache.Store
 // and coalesce concurrent in-flight requests internally. When CachesSegments
