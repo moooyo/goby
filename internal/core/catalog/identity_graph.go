@@ -2,8 +2,10 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"time"
@@ -31,11 +33,12 @@ type MergeResult struct {
 
 // SplitResult summarizes a transactional lossless version split into a new catalog item.
 type SplitResult struct {
-	SourceItemID     int64 `json:"source_item_id"`
-	NewItemID        int64 `json:"new_item_id"`
-	MovedVersionID   int64 `json:"moved_version_id"`
-	CopiedPlaystates int   `json:"copied_playstates"`
-	LibraryID        int64 `json:"library_id"`
+	SourceItemID     int64   `json:"source_item_id"`
+	NewItemID        int64   `json:"new_item_id"`
+	MovedVersionID   int64   `json:"moved_version_id"`
+	CopiedPlaystates int     `json:"copied_playstates"`
+	LibraryID        int64   `json:"library_id"`
+	AffectedUserIDs  []int64 `json:"affected_user_ids,omitempty"`
 }
 
 // IdentityGraphRepository persists transactional item merges, version splits,
@@ -208,14 +211,6 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 	}
 
 	// 3. Losslessly merge user_item_state across target + sources per user_id.
-	type rawUserState struct {
-		userID       int64
-		watched      bool
-		positionMS   int64
-		playCount    int32
-		favorite     bool
-		lastPlayedAt *time.Time
-	}
 	uRows, err := tx.Query(ctx, `
 		SELECT user_id, watched, position_ms, play_count, favorite, last_played_at
 		FROM user_item_state
@@ -245,25 +240,7 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 
 	sort.Slice(affectedUserIDs, func(i, j int) bool { return affectedUserIDs[i] < affectedUserIDs[j] })
 	for _, uid := range affectedUserIDs {
-		states := byUser[uid]
-		var watched, favorite bool
-		var playCount int32
-		latest := states[0]
-		for i, st := range states {
-			watched = watched || st.watched
-			favorite = favorite || st.favorite
-			playCount += st.playCount
-			if i == 0 {
-				continue
-			}
-			if isNewerPlaystate(st.lastPlayedAt, st.positionMS, latest.lastPlayedAt, latest.positionMS) {
-				latest = st
-			}
-		}
-		posMS := latest.positionMS
-		if latest.watched {
-			posMS = 0
-		}
+		merged := mergeUserPlaystates(byUser[uid])
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO user_item_state (user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, now())
@@ -274,13 +251,49 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 				favorite       = EXCLUDED.favorite,
 				last_played_at = EXCLUDED.last_played_at,
 				updated_at     = now()`,
-			uid, targetItemID, watched, posMS, playCount, favorite, latest.lastPlayedAt,
+			uid, targetItemID, merged.watched, merged.positionMS, merged.playCount, merged.favorite, merged.lastPlayedAt,
 		); err != nil {
 			return MergeResult{}, nil, fmt.Errorf("catalog: merge user_item_state user %d: %w", uid, err)
 		}
 	}
 
-	// 4. Re-point collection_entries from sources to target without duplicating target in a collection.
+	// 4. Re-parent catalog_orderings before deleting sources so merging Series/Seasons
+	// never orphans child Seasons/Episodes via ON DELETE SET NULL.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
+		SELECT DISTINCT ON (scheme) $1, scheme, parent_id, series_id, group_num, item_num
+		FROM catalog_orderings
+		WHERE item_id = ANY($2::bigint[])
+		  AND (parent_id IS NULL OR (parent_id <> $1 AND NOT (parent_id = ANY($2::bigint[]))))
+		  AND (series_id IS NULL OR (series_id <> $1 AND NOT (series_id = ANY($2::bigint[]))))
+		ORDER BY scheme ASC, item_id ASC
+		ON CONFLICT (item_id, scheme) DO NOTHING`,
+		targetItemID, dedupSources,
+	); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: copy target orderings: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE catalog_orderings
+		SET parent_id = $1
+		WHERE parent_id = ANY($2::bigint[])
+		  AND item_id <> $1
+		  AND NOT (item_id = ANY($2::bigint[]))`,
+		targetItemID, dedupSources,
+	); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: reparent orderings parent_id: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE catalog_orderings
+		SET series_id = $1
+		WHERE series_id = ANY($2::bigint[])
+		  AND item_id <> $1
+		  AND NOT (item_id = ANY($2::bigint[]))`,
+		targetItemID, dedupSources,
+	); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: reparent orderings series_id: %w", err)
+	}
+
+	// 5. Re-point collection_entries from sources to target without duplicating target in a collection.
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO collection_entries (collection_id, item_id, position, added_at)
 		SELECT DISTINCT ON (ce.collection_id) ce.collection_id, $1, ce.position, ce.added_at
@@ -298,7 +311,7 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 		return MergeResult{}, nil, fmt.Errorf("catalog: repoint collection_entries: %w", err)
 	}
 
-	// 5. Union normalized external IDs onto target.
+	// 6. Union normalized external IDs onto target.
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)
 		SELECT DISTINCT ON (provider) $1, provider, ext_id
@@ -311,7 +324,33 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 		return MergeResult{}, nil, fmt.Errorf("catalog: union external_ids: %w", err)
 	}
 
-	// 6. Delete merged source catalog_items (cascades obsolete metadata, orderings, and old playstates).
+	// 7. Merge catalog_metadata from sources into target (preserving target's non-empty
+	// fields & locked_fields, unioning genres/tags/studios, and syncing external_ids JSONB).
+	if err := mergeCatalogMetadataTx(ctx, tx, targetItemID, allIDs); err != nil {
+		return MergeResult{}, nil, err
+	}
+
+	// 8. Merge item_entities from sources onto target before deleting sources.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO item_entities (item_id, entity_id, role, character_name, sort_order)
+		SELECT DISTINCT ON (ie.entity_id, ie.role)
+			$1, ie.entity_id, ie.role, ie.character_name, ie.sort_order
+		FROM item_entities ie
+		WHERE ie.item_id = ANY($2::bigint[])
+		  AND NOT EXISTS (
+			  SELECT 1 FROM item_entities ex
+			  WHERE ex.item_id = $1
+			    AND ex.entity_id = ie.entity_id
+			    AND ex.role = ie.role
+		  )
+		ORDER BY ie.entity_id ASC, ie.role ASC, ie.sort_order ASC, ie.item_id ASC
+		ON CONFLICT (item_id, entity_id, role, sort_order) DO NOTHING`,
+		targetItemID, dedupSources,
+	); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: merge item_entities: %w", err)
+	}
+
+	// 9. Delete merged source catalog_items (cascades obsolete metadata, orderings, and old playstates).
 	if _, err := tx.Exec(ctx, `DELETE FROM catalog_items WHERE id = ANY($1::bigint[])`, dedupSources); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: delete merged source items: %w", err)
 	}
@@ -439,6 +478,43 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 		return SplitResult{}, fmt.Errorf("catalog: copy split orderings: %w", err)
 	}
 
+	// Copy catalog_metadata, item_entities, and catalog_item_external_ids so split items are never blank.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO catalog_metadata (
+			item_id, format_version, overview, tagline, studio_names, genres, tags,
+			external_ids, ratings, artwork, extra, locked_fields, updated_at
+		)
+		SELECT
+			$1, format_version, overview, tagline, studio_names, genres, tags,
+			external_ids, ratings, artwork, extra, locked_fields, now()
+		FROM catalog_metadata
+		WHERE item_id = $2
+		ON CONFLICT (item_id) DO NOTHING`,
+		newItemID, sourceItemID,
+	); err != nil {
+		return SplitResult{}, fmt.Errorf("catalog: copy split metadata: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO item_entities (item_id, entity_id, role, character_name, sort_order)
+		SELECT $1, entity_id, role, character_name, sort_order
+		FROM item_entities
+		WHERE item_id = $2
+		ON CONFLICT (item_id, entity_id, role, sort_order) DO NOTHING`,
+		newItemID, sourceItemID,
+	); err != nil {
+		return SplitResult{}, fmt.Errorf("catalog: copy split entities: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)
+		SELECT $1, provider, ext_id
+		FROM catalog_item_external_ids
+		WHERE item_id = $2
+		ON CONFLICT (item_id, provider) DO NOTHING`,
+		newItemID, sourceItemID,
+	); err != nil {
+		return SplitResult{}, fmt.Errorf("catalog: copy split external_ids: %w", err)
+	}
+
 	// Move versionID onto newItemID as its default version.
 	if _, err := tx.Exec(ctx, `
 		UPDATE media_versions
@@ -469,20 +545,35 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 		}
 	}
 
-	// Losslessly copy user_item_state onto the new item.
-	tag, err := tx.Exec(ctx, `
+	// Losslessly copy user_item_state onto the new item and collect exact affected user IDs.
+	uRows, err := tx.Query(ctx, `
 		INSERT INTO user_item_state (
 			user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, updated_at
 		)
 		SELECT user_id, $1, watched, position_ms, play_count, favorite, last_played_at, now()
 		FROM user_item_state
 		WHERE item_id = $2
-		ON CONFLICT (user_id, item_id) DO NOTHING`,
+		ON CONFLICT (user_id, item_id) DO NOTHING
+		RETURNING user_id`,
 		newItemID, sourceItemID,
 	)
 	if err != nil {
 		return SplitResult{}, fmt.Errorf("catalog: copy split playstates: %w", err)
 	}
+	var affectedUserIDs []int64
+	for uRows.Next() {
+		var uid int64
+		if err := uRows.Scan(&uid); err != nil {
+			uRows.Close()
+			return SplitResult{}, fmt.Errorf("catalog: scan split affected user: %w", err)
+		}
+		affectedUserIDs = append(affectedUserIDs, uid)
+	}
+	uRows.Close()
+	if err := uRows.Err(); err != nil {
+		return SplitResult{}, fmt.Errorf("catalog: iterate split affected users: %w", err)
+	}
+	sort.Slice(affectedUserIDs, func(i, j int) bool { return affectedUserIDs[i] < affectedUserIDs[j] })
 
 	if err := tx.Commit(ctx); err != nil {
 		return SplitResult{}, fmt.Errorf("catalog: commit split tx: %w", err)
@@ -492,8 +583,9 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 		SourceItemID:     sourceItemID,
 		NewItemID:        newItemID,
 		MovedVersionID:   versionID,
-		CopiedPlaystates: int(tag.RowsAffected()),
+		CopiedPlaystates: len(affectedUserIDs),
 		LibraryID:        libraryID,
+		AffectedUserIDs:  affectedUserIDs,
 	}, nil
 }
 
@@ -595,17 +687,19 @@ func (s *Service) SplitVersion(ctx context.Context, sourceItemID int64, versionI
 
 	s.InvalidateDetail(res.SourceItemID)
 	s.InvalidateDetail(res.NewItemID)
-	if res.CopiedPlaystates > 0 {
-		s.index.InvalidateAllUsers()
+	for _, uid := range res.AffectedUserIDs {
+		if uid > 0 {
+			s.index.InvalidateUser(uid)
+		}
 	}
 	if res.LibraryID > 0 {
 		_ = s.RefreshLibrary(ctx, res.LibraryID)
 	}
 	if s.eventBus != nil {
 		_ = s.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-			"library_id":       res.LibraryID,
-			"item_ids":         []int64{res.SourceItemID, res.NewItemID},
-			"invalidate_users": res.CopiedPlaystates > 0,
+			"library_id":        res.LibraryID,
+			"item_ids":          []int64{res.SourceItemID, res.NewItemID},
+			"affected_user_ids": res.AffectedUserIDs,
 		})
 	}
 	return res, nil
@@ -618,6 +712,341 @@ func (s *Service) FindItemsByExternalID(ctx context.Context, libraryID int64, pr
 		return nil, ErrUnsupportedIdentityGraph
 	}
 	return igRepo.FindItemsByExternalID(ctx, libraryID, provider, extID)
+}
+
+type rawUserState struct {
+	userID       int64
+	watched      bool
+	positionMS   int64
+	playCount    int32
+	favorite     bool
+	lastPlayedAt *time.Time
+}
+
+func mergeUserPlaystates(states []rawUserState) rawUserState {
+	if len(states) == 0 {
+		return rawUserState{}
+	}
+	var watched, favorite bool
+	var playCount int32
+	latest := states[0]
+	for i, st := range states {
+		watched = watched || st.watched
+		favorite = favorite || st.favorite
+		playCount += st.playCount
+		if i > 0 && isNewerPlaystate(st.lastPlayedAt, st.positionMS, latest.lastPlayedAt, latest.positionMS) {
+			latest = st
+		}
+	}
+	posMS := latest.positionMS
+	if watched {
+		posMS = 0
+	}
+	return rawUserState{
+		userID:       states[0].userID,
+		watched:      watched,
+		positionMS:   posMS,
+		playCount:    playCount,
+		favorite:     favorite,
+		lastPlayedAt: latest.lastPlayedAt,
+	}
+}
+
+type rawCatalogMetadata struct {
+	itemID        int64
+	formatVersion int
+	overview      string
+	tagline       string
+	studioNames   []string
+	genres        []string
+	tags          []string
+	externalIDs   map[string]string
+	ratings       map[string]any
+	artwork       map[string]any
+	extra         map[string]any
+	lockedFields  []string
+}
+
+func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, allIDs []int64) error {
+	rows, err := tx.Query(ctx, `
+		SELECT
+			item_id, format_version, overview, tagline, studio_names, genres, tags,
+			external_ids, ratings, artwork, extra, locked_fields
+		FROM catalog_metadata
+		WHERE item_id = ANY($1::bigint[])
+		ORDER BY item_id ASC
+		FOR UPDATE`, allIDs)
+	if err != nil {
+		return fmt.Errorf("catalog: load merge metadata: %w", err)
+	}
+	var targetMeta *rawCatalogMetadata
+	var sourceMetas []rawCatalogMetadata
+	for rows.Next() {
+		var (
+			m                                       rawCatalogMetadata
+			extRaw, ratingsRaw, artworkRaw, extJSON []byte
+		)
+		if err := rows.Scan(
+			&m.itemID, &m.formatVersion, &m.overview, &m.tagline, &m.studioNames, &m.genres, &m.tags,
+			&extRaw, &ratingsRaw, &artworkRaw, &extJSON, &m.lockedFields,
+		); err != nil {
+			rows.Close()
+			return fmt.Errorf("catalog: scan merge metadata: %w", err)
+		}
+		if len(extRaw) > 0 {
+			_ = json.Unmarshal(extRaw, &m.externalIDs)
+		}
+		if len(ratingsRaw) > 0 {
+			_ = json.Unmarshal(ratingsRaw, &m.ratings)
+		}
+		if len(artworkRaw) > 0 {
+			_ = json.Unmarshal(artworkRaw, &m.artwork)
+		}
+		if len(extJSON) > 0 {
+			_ = json.Unmarshal(extJSON, &m.extra)
+		}
+		if m.itemID == targetItemID {
+			cp := m
+			targetMeta = &cp
+		} else {
+			sourceMetas = append(sourceMetas, m)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("catalog: iterate merge metadata: %w", err)
+	}
+
+	extRows, err := tx.Query(ctx, `
+		SELECT provider, ext_id
+		FROM catalog_item_external_ids
+		WHERE item_id = $1
+		ORDER BY provider ASC`, targetItemID)
+	if err != nil {
+		return fmt.Errorf("catalog: load unioned external_ids: %w", err)
+	}
+	unionedExt := make(map[string]string)
+	for extRows.Next() {
+		var p, v string
+		if err := extRows.Scan(&p, &v); err != nil {
+			extRows.Close()
+			return err
+		}
+		if p != "" && v != "" {
+			unionedExt[p] = v
+		}
+	}
+	extRows.Close()
+	if err := extRows.Err(); err != nil {
+		return err
+	}
+
+	if targetMeta == nil && len(sourceMetas) == 0 && len(unionedExt) == 0 {
+		return nil
+	}
+
+	merged := mergeCatalogMetadata(targetMeta, sourceMetas, unionedExt)
+
+	// Backfill any JSONB external IDs from merged sources into catalog_item_external_ids.
+	for provider, extID := range merged.externalIDs {
+		p := strings.ToLower(strings.TrimSpace(provider))
+		v := strings.TrimSpace(extID)
+		if p == "" || v == "" {
+			continue
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (item_id, provider) DO NOTHING`,
+			targetItemID, p, v,
+		); err != nil {
+			return fmt.Errorf("catalog: backfill external_id %s: %w", p, err)
+		}
+	}
+
+	extBytes := marshalJSONObject(merged.externalIDs)
+	ratingsBytes := marshalJSONObject(merged.ratings)
+	artworkBytes := marshalJSONObject(merged.artwork)
+	extraBytes := marshalJSONObject(merged.extra)
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO catalog_metadata (
+			item_id, format_version, overview, tagline, studio_names, genres, tags,
+			external_ids, ratings, artwork, extra, locked_fields, updated_at
+		) VALUES (
+			$1, $2, $3, $4, $5, $6, $7,
+			$8::jsonb, $9::jsonb, $10::jsonb, $11::jsonb, $12, now()
+		)
+		ON CONFLICT (item_id) DO UPDATE SET
+			format_version = EXCLUDED.format_version,
+			overview       = EXCLUDED.overview,
+			tagline        = EXCLUDED.tagline,
+			studio_names   = EXCLUDED.studio_names,
+			genres         = EXCLUDED.genres,
+			tags           = EXCLUDED.tags,
+			external_ids   = EXCLUDED.external_ids,
+			ratings        = EXCLUDED.ratings,
+			artwork        = EXCLUDED.artwork,
+			extra          = EXCLUDED.extra,
+			locked_fields  = EXCLUDED.locked_fields,
+			updated_at     = now()`,
+		targetItemID, merged.formatVersion, merged.overview, merged.tagline,
+		nonNilStrings(merged.studioNames), nonNilStrings(merged.genres), nonNilStrings(merged.tags),
+		string(extBytes), string(ratingsBytes), string(artworkBytes), string(extraBytes),
+		nonNilStrings(merged.lockedFields),
+	); err != nil {
+		return fmt.Errorf("catalog: upsert merged metadata: %w", err)
+	}
+	return nil
+}
+
+func mergeCatalogMetadata(target *rawCatalogMetadata, sources []rawCatalogMetadata, unionedExt map[string]string) rawCatalogMetadata {
+	out := rawCatalogMetadata{
+		formatVersion: 1,
+		externalIDs:   make(map[string]string),
+		ratings:       make(map[string]any),
+		artwork:       make(map[string]any),
+		extra:         make(map[string]any),
+	}
+	locked := make(map[string]struct{})
+	if target != nil {
+		if target.formatVersion > 0 {
+			out.formatVersion = target.formatVersion
+		}
+		out.overview = target.overview
+		out.tagline = target.tagline
+		out.studioNames = append([]string(nil), target.studioNames...)
+		out.genres = append([]string(nil), target.genres...)
+		out.tags = normalizeBlockedTagsLower(target.tags)
+		out.lockedFields = append([]string(nil), target.lockedFields...)
+		for _, f := range target.lockedFields {
+			locked[strings.ToLower(strings.TrimSpace(f))] = struct{}{}
+		}
+		maps.Copy(out.externalIDs, target.externalIDs)
+		maps.Copy(out.ratings, target.ratings)
+		maps.Copy(out.artwork, target.artwork)
+		maps.Copy(out.extra, target.extra)
+	}
+	isLocked := func(names ...string) bool {
+		if _, all := locked["all"]; all {
+			return true
+		}
+		if _, star := locked["*"]; star {
+			return true
+		}
+		for _, n := range names {
+			if _, ok := locked[n]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, src := range sources {
+		if target == nil && src.formatVersion > out.formatVersion {
+			out.formatVersion = src.formatVersion
+		}
+		if out.overview == "" && src.overview != "" && !isLocked("overview") {
+			out.overview = src.overview
+		}
+		if out.tagline == "" && src.tagline != "" && !isLocked("tagline") {
+			out.tagline = src.tagline
+		}
+		if !isLocked("genres") {
+			out.genres = unionStringsCI(out.genres, src.genres, false)
+		}
+		if !isLocked("tags") {
+			out.tags = unionStringsCI(out.tags, src.tags, true)
+		}
+		if !isLocked("studios", "studio_names") {
+			out.studioNames = unionStringsCI(out.studioNames, src.studioNames, false)
+		}
+		if !isLocked("artwork") {
+			for k, v := range src.artwork {
+				if existing, ok := out.artwork[k]; !ok || existing == nil || existing == "" {
+					if v != nil && v != "" {
+						out.artwork[k] = v
+					}
+				}
+			}
+		}
+		if !isLocked("ratings") {
+			for k, v := range src.ratings {
+				if _, ok := out.ratings[k]; !ok {
+					out.ratings[k] = v
+				}
+			}
+		}
+		if !isLocked("extra") {
+			for k, v := range src.extra {
+				if _, ok := out.extra[k]; !ok {
+					out.extra[k] = v
+				}
+			}
+		}
+		if !isLocked("external_ids") {
+			for k, v := range src.externalIDs {
+				if v == "" {
+					continue
+				}
+				if existing := strings.TrimSpace(out.externalIDs[k]); existing == "" {
+					out.externalIDs[k] = v
+				}
+			}
+		}
+	}
+
+	// Ensure all unioned rows from catalog_item_external_ids are visible in external_ids JSONB.
+	for k, v := range unionedExt {
+		if k == "" || v == "" {
+			continue
+		}
+		if existing := strings.TrimSpace(out.externalIDs[k]); existing == "" {
+			out.externalIDs[k] = v
+		}
+	}
+	return out
+}
+
+func unionStringsCI(base, add []string, forceLower bool) []string {
+	seen := make(map[string]struct{}, len(base)+len(add))
+	out := make([]string, 0, len(base)+len(add))
+	appendList := func(list []string) {
+		for _, raw := range list {
+			s := strings.TrimSpace(raw)
+			if s == "" {
+				continue
+			}
+			key := strings.ToLower(s)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			if forceLower {
+				out = append(out, key)
+			} else {
+				out = append(out, s)
+			}
+		}
+	}
+	appendList(base)
+	appendList(add)
+	return out
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func marshalJSONObject(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil || len(b) == 0 || string(b) == "null" {
+		return []byte("{}")
+	}
+	return b
 }
 
 func isNewerPlaystate(candTime *time.Time, candPos int64, bestTime *time.Time, bestPos int64) bool {

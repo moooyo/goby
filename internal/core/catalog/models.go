@@ -280,8 +280,13 @@ func (a UserAccess) AllowsItem(item *ItemSummary) bool {
 	}
 	if len(a.BlockedTags) > 0 && len(item.Tags) > 0 {
 		for _, tag := range item.Tags {
+			t := strings.TrimSpace(tag)
+			if t == "" {
+				continue
+			}
 			for _, blocked := range a.BlockedTags {
-				if strings.EqualFold(tag, blocked) {
+				b := strings.TrimSpace(blocked)
+				if b != "" && strings.EqualFold(t, b) {
 					return false
 				}
 			}
@@ -296,8 +301,13 @@ func (a UserAccess) AllowsTags(tags []string) bool {
 		return true
 	}
 	for _, tag := range tags {
+		t := strings.TrimSpace(tag)
+		if t == "" {
+			continue
+		}
 		for _, blocked := range a.BlockedTags {
-			if strings.EqualFold(tag, blocked) {
+			b := strings.TrimSpace(blocked)
+			if b != "" && strings.EqualFold(t, b) {
 				return false
 			}
 		}
@@ -317,20 +327,22 @@ type HomeResult struct {
 
 // LongTailFilter specifies arbitrary multi-facet filters routed to PostgreSQL 17.
 type LongTailFilter struct {
-	LibraryIDs []int64
-	Kinds      []ItemKind
-	Genres     []string
-	Tags       []string
-	EntityID   int64
-	YearMin    *int16
-	YearMax    *int16
-	Codec      string
-	MinHeight  int32
-	MaxHeight  int32
-	Watched    *bool
-	Favorite   *bool
-	SortBy     SortField
-	Desc       bool
-	Offset     int
-	Limit      int
+	LibraryIDs     []int64
+	Kinds          []ItemKind
+	Genres         []string
+	Tags           []string
+	EntityID       int64
+	YearMin        *int16
+	YearMax        *int16
+	Years          []int16
+	NameStartsWith string
+	Codec          string
+	MinHeight      int32
+	MaxHeight      int32
+	Watched        *bool
+	Favorite       *bool
+	SortBy         SortField
+	Desc           bool
+	Offset         int
+	Limit          int
 }

@@ -2354,6 +2354,291 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 	}
 }
 
+type batchLongTailCatalogRepo struct {
+	*testCatalogRepo
+	supportsLongTail bool
+	batchCalls       atomic.Int64
+	longTailCalls    atomic.Int64
+	muState          sync.Mutex
+	lastBatchLen     int
+	lastFilter       catalog.LongTailFilter
+}
+
+func (r *batchLongTailCatalogRepo) SupportsLongTail() bool {
+	return r.supportsLongTail
+}
+
+func (r *batchLongTailCatalogRepo) GetItemDetails(_ context.Context, itemIDs []int64) (map[int64]catalog.ItemDetail, error) {
+	r.batchCalls.Add(1)
+	r.muState.Lock()
+	r.lastBatchLen = len(itemIDs)
+	r.muState.Unlock()
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[int64]catalog.ItemDetail, len(itemIDs))
+	for _, id := range itemIDs {
+		if d, ok := r.details[id]; ok {
+			out[id] = *d
+		}
+	}
+	return out, nil
+}
+
+func (r *batchLongTailCatalogRepo) QueryLongTail(_ context.Context, access catalog.UserAccess, filter catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
+	r.longTailCalls.Add(1)
+	r.muState.Lock()
+	r.lastFilter = filter
+	r.muState.Unlock()
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var matched []catalog.ItemSummary
+	for libID, sh := range r.shards {
+		if !access.AllowsLibrary(libID) {
+			continue
+		}
+		if len(filter.LibraryIDs) > 0 {
+			allowed := false
+			for _, id := range filter.LibraryIDs {
+				if id == libID {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				continue
+			}
+		}
+		for _, it := range sh.Items {
+			if !access.AllowsItem(&it) {
+				continue
+			}
+			if len(filter.Years) > 0 {
+				yrOK := false
+				for _, yr := range filter.Years {
+					if it.ReleaseYear == yr {
+						yrOK = true
+						break
+					}
+				}
+				if !yrOK {
+					continue
+				}
+			}
+			if len(filter.Genres) > 0 {
+				det := r.details[it.ID]
+				if det == nil {
+					continue
+				}
+				gOK := false
+				for _, g := range det.Genres {
+					for _, want := range filter.Genres {
+						if strings.EqualFold(g, want) {
+							gOK = true
+							break
+						}
+					}
+					if gOK {
+						break
+					}
+				}
+				if !gOK {
+					continue
+				}
+			}
+			matched = append(matched, it)
+		}
+	}
+	total := len(matched)
+	if filter.Offset >= total || filter.Limit == 0 {
+		return nil, total, nil
+	}
+	end := min(filter.Offset+filter.Limit, total)
+	return matched[filter.Offset:end], total, nil
+}
+
+func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	eventBus := bus.NewMemoryBus("node-emby-batch")
+	defer func() { _ = eventBus.Close() }()
+
+	idRepo := identity.NewMemoryRepository()
+	idSvc := identity.NewService(idRepo, eventBus, identity.WithBcryptCost(4), identity.WithClock(func() time.Time { return now }))
+	defer func() { _ = idSvc.Close() }()
+
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	token, _, err := idSvc.Authenticate(ctx, "viewer", "secret123", "EmbyWeb", "dev1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	// Build 10,250 items (> old 10,000 cap); items 10,201..10,250 have year=2025 and genre="Action".
+	const totalItems = 10250
+	items := make([]catalog.ItemSummary, totalItems)
+	details := make(map[int64]*catalog.ItemDetail, totalItems)
+	for i := 0; i < totalItems; i++ {
+		id := int64(i + 1)
+		yr := int16(2020)
+		genres := []string{"Drama"}
+		if i >= 10200 {
+			yr = 2025
+			genres = []string{"Action", "Sci-Fi"}
+		}
+		sum := catalog.ItemSummary{
+			ID:          id,
+			LibraryID:   1,
+			Kind:        catalog.KindMovie,
+			Title:       fmt.Sprintf("Movie %05d", id),
+			SortTitle:   fmt.Sprintf("movie %05d", id),
+			ReleaseYear: yr,
+			AddedAtUnix: 1700000000000 + id,
+			DurationMS:  5400000,
+		}
+		items[i] = sum
+		details[id] = &catalog.ItemDetail{
+			ItemSummary: sum,
+			Overview:    fmt.Sprintf("Overview %05d", id),
+			Genres:      genres,
+			Entities: []catalog.EntityCredit{
+				{EntityID: 500 + id%10, Kind: "person", Name: "Actor One", Role: "Actor"},
+			},
+			Versions: []catalog.MediaVersion{{
+				ID: 90000 + id, ItemID: id, Label: "1080p", IsDefault: true,
+				Assets: []catalog.MediaAsset{{
+					ID: 190000 + id, VersionID: 90000 + id, LibraryID: 1, Container: "mkv", DurationMS: 5400000,
+					Streams: []catalog.MediaStream{
+						{AssetID: 190000 + id, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080},
+					},
+				}},
+			}},
+		}
+	}
+
+	baseRepo := &testCatalogRepo{
+		shards: map[int64]catalog.LibraryShardData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: totalItems},
+				Items:   items,
+			},
+		},
+		details: details,
+	}
+
+	userHex := idcodec.EncodeHex32(user.ID)
+	lib1Hex := idcodec.EncodeHex32(1)
+
+	// 1. LongTail-capable repo (production PostgreSQL path):
+	//    - projectItems with Fields=Overview,Genres,People,MediaSources issues 1 batch GetDetails call (0 serial GetItemDetail calls!)
+	//    - Genres=Action&Years=2025 routes through QueryLongTail with 0 N+1 and finds all 50 items beyond index 10,000!
+	ltRepo := &batchLongTailCatalogRepo{testCatalogRepo: baseRepo, supportsLongTail: true}
+	ltCatSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), ltRepo)
+	if err := ltCatSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("lt RefreshAll: %v", err)
+	}
+	ltHandler := NewAdapter(Config{
+		Identity: idSvc,
+		Catalog:  ltCatSvc,
+		Now:      func() time.Time { return now },
+	}).Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "/emby/Users/"+userHex+"/Items?ParentId="+lib1Hex+"&Limit=50&Fields=Overview,Genres,People,MediaSources", nil)
+	req.Header.Set("X-Emby-Token", token)
+	rec := httptest.NewRecorder()
+	ltHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("Items batch fields status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var pageRes itemsResultDto
+	if err := json.Unmarshal(rec.Body.Bytes(), &pageRes); err != nil {
+		t.Fatalf("unmarshal pageRes: %v", err)
+	}
+	if len(pageRes.Items) != 50 || pageRes.TotalRecordCount != totalItems {
+		t.Fatalf("expected 50 items / %d total, got %d / %d", totalItems, len(pageRes.Items), pageRes.TotalRecordCount)
+	}
+	if pageRes.Items[0].Overview == "" || len(pageRes.Items[0].Genres) == 0 || len(pageRes.Items[0].People) == 0 || len(pageRes.Items[0].MediaSources) == 0 {
+		t.Fatalf("expected hydrated Overview/Genres/People/MediaSources on item[0], got %+v", pageRes.Items[0])
+	}
+	if ltRepo.detailCalls.Load() != 0 {
+		t.Fatalf("expected 0 serial GetItemDetail calls for 50-item page, got %d", ltRepo.detailCalls.Load())
+	}
+	if ltRepo.batchCalls.Load() != 1 {
+		t.Fatalf("expected 1 batch GetItemDetails call for 50-item page, got %d", ltRepo.batchCalls.Load())
+	}
+
+	// Now query Genres=Action&Years=2025 -> routed to QueryLongTail with 1 batch GetDetails for page fields.
+	ltRepo.batchCalls.Store(0)
+	req2 := httptest.NewRequest(http.MethodGet, "/emby/Users/"+userHex+"/Items?ParentId="+lib1Hex+"&Genres=Action&Years=2025&Limit=20&Fields=Overview,Genres", nil)
+	req2.Header.Set("X-Emby-Token", token)
+	rec2 := httptest.NewRecorder()
+	ltHandler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("LongTail Genres+Years status = %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var ltRes itemsResultDto
+	if err := json.Unmarshal(rec2.Body.Bytes(), &ltRes); err != nil {
+		t.Fatalf("unmarshal ltRes: %v", err)
+	}
+	if ltRes.TotalRecordCount != 50 || len(ltRes.Items) != 20 {
+		t.Fatalf("LongTail Genres=Action&Years=2025 got total=%d len=%d, want 50 / 20", ltRes.TotalRecordCount, len(ltRes.Items))
+	}
+	if ltRepo.longTailCalls.Load() != 1 {
+		t.Fatalf("expected 1 QueryLongTail call, got %d", ltRepo.longTailCalls.Load())
+	}
+	if ltRepo.detailCalls.Load() != 0 || ltRepo.batchCalls.Load() != 1 {
+		t.Fatalf("expected 0 serial GetItemDetail and 1 batch GetItemDetails call, got single=%d batch=%d",
+			ltRepo.detailCalls.Load(), ltRepo.batchCalls.Load())
+	}
+	if ltRes.Items[0].Name != "Movie 10201" {
+		t.Fatalf("expected first matching item beyond 10k cap to be Movie 10201, got %q", ltRes.Items[0].Name)
+	}
+
+	// 2. Non-LongTail repo fallback: MUST still find all 50 items beyond 10,000 cap (no 10k truncation)
+	//    and MUST batch GetDetails for Genres= (0 serial GetItemDetail calls!).
+	fbRepo := &batchLongTailCatalogRepo{testCatalogRepo: baseRepo, supportsLongTail: false}
+	fbCatSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), fbRepo)
+	if err := fbCatSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("fb RefreshAll: %v", err)
+	}
+	fbHandler := NewAdapter(Config{
+		Identity: idSvc,
+		Catalog:  fbCatSvc,
+		Now:      func() time.Time { return now },
+	}).Handler()
+
+	fbRepo.detailCalls.Store(0)
+	req3 := httptest.NewRequest(http.MethodGet, "/emby/Users/"+userHex+"/Items?ParentId="+lib1Hex+"&Years=2025&Genres=Action&Limit=50", nil)
+	req3.Header.Set("X-Emby-Token", token)
+	rec3 := httptest.NewRecorder()
+	fbHandler.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("Fallback paginated Genres+Years status = %d: %s", rec3.Code, rec3.Body.String())
+	}
+	var fbRes itemsResultDto
+	if err := json.Unmarshal(rec3.Body.Bytes(), &fbRes); err != nil {
+		t.Fatalf("unmarshal fbRes: %v", err)
+	}
+	if fbRes.TotalRecordCount != 50 || len(fbRes.Items) != 50 {
+		t.Fatalf("fallback Genres=Action&Years=2025 got total=%d len=%d, want 50/50 (no 10k truncation)", fbRes.TotalRecordCount, len(fbRes.Items))
+	}
+	if fbRepo.detailCalls.Load() != 0 {
+		t.Fatalf("fallback Genres filter made %d serial GetItemDetail calls, want 0 (must batch GetDetails)", fbRepo.detailCalls.Load())
+	}
+	if fbRepo.batchCalls.Load() != 1 {
+		t.Fatalf("fallback Genres filter made %d batch GetItemDetails calls for 50 candidates, want 1", fbRepo.batchCalls.Load())
+	}
+}
+
 func decodeJSON(t *testing.T, resp *http.Response, dst any) {
 	t.Helper()
 	defer func() { _ = resp.Body.Close() }()

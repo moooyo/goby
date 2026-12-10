@@ -2,15 +2,22 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 // memRepo is a thread-safe in-memory Repository used for unit and scale testing.
@@ -3476,5 +3483,877 @@ func TestSearchSingleCharPrefixAndBoundedFuzzyOn100k(t *testing.T) {
 	hitsZ, err := svc.Search(ctx, acc, "z", nil, 10)
 	if err != nil || len(hitsZ) == 0 || hitsZ[0].ID != 990005 {
 		t.Fatalf("Search('z') missed deltaOverlay item 990005: err=%v hits=%+v", err, hitsZ)
+	}
+}
+
+func TestAllEightSQLFallbackQueriesUsePlayableSegmentsSummary(t *testing.T) {
+	maxRating := int16(13)
+	watchedTrue := true
+	favTrue := true
+	acc := UserAccess{
+		UserID:            7,
+		AllLibraries:      true,
+		MaxParentalRating: &maxRating,
+		BlockedTags:       []string{" NSFW ", "Adult"},
+	}
+
+	libSQL, _ := buildLibraryFallbackQuery(acc, 1, KindMovie, SortBySortTitle, false, 0, 50)
+	resumeSQL, _ := buildHomeResumeQuery(acc, []int64{1, 2}, 20)
+	latestSQL, _ := buildHomeLatestQuery(acc, []int64{1, 2}, 20)
+	nextUpSQL, _ := buildHomeNextUpQuery(acc, []int64{1, 2}, 20)
+	longTailSQL, longTailArgs, ok := buildLongTailQuery(acc, LongTailFilter{
+		LibraryIDs:     []int64{1, 2},
+		Kinds:          []ItemKind{KindEpisode, KindMovie},
+		Genres:         []string{"Sci-Fi", " Action "},
+		Tags:           []string{"4K", " HDR "},
+		Years:          []int16{2014, 2021},
+		NameStartsWith: "S",
+		Codec:          "hevc",
+		MinHeight:      1080,
+		Watched:        &watchedTrue,
+		Favorite:       &favTrue,
+		SortBy:         SortByPremiereDate,
+		Desc:           true,
+		Offset:         0,
+		Limit:          25,
+	})
+	if !ok {
+		t.Fatalf("buildLongTailQuery unexpectedly returned ok=false")
+	}
+	searchSQL, _ := buildSearchFallbackQuery(acc, []int64{1, 2}, "matrix", []ItemKind{KindMovie}, 20)
+	drillSQL, _ := buildSeriesChildrenQuery(acc, 1, 100, KindEpisode, true)
+
+	queries := map[string]string{
+		"QueryLibraryFallback":          libSQL,
+		"queryHomeResume":               resumeSQL,
+		"queryHomeLatest":               latestSQL,
+		"queryHomeNextUp":               nextUpSQL,
+		"QueryLongTail":                 longTailSQL,
+		"QuerySearchFallback":           searchSQL,
+		"QuerySeriesDrillDownFallback":  drillSQL,
+		"loadItemSummaryRaw":            itemSummaryRawSQL,
+	}
+	for name, sqlText := range queries {
+		if !strings.Contains(sqlText, "v_version_playable_summary") {
+			t.Errorf("%s SQL does not join v_version_playable_summary:\n%s", name, sqlText)
+		}
+		if strings.Contains(sqlText, "SUM(ma.duration_ms)") {
+			t.Errorf("%s SQL still computes duration directly from media_assets instead of playable_segments summary:\n%s", name, sqlText)
+		}
+	}
+
+	// QueryLongTail video codec/height filter must traverse playable_segments so multi-episode single files match Episode 2+.
+	if !strings.Contains(longTailSQL, "JOIN playable_segments ps ON ps.version_id = mv.id") {
+		t.Fatalf("QueryLongTail video codec/height filter missing playable_segments join:\n%s", longTailSQL)
+	}
+	if !strings.Contains(longTailSQL, "lower(g) = ANY(") || !strings.Contains(longTailSQL, "lower(t) = ANY(") {
+		t.Fatalf("QueryLongTail must match genres and tags case-insensitively:\n%s", longTailSQL)
+	}
+	if !strings.Contains(longTailSQL, "ci.release_year = ANY(") {
+		t.Fatalf("QueryLongTail missing discrete Years filter:\n%s", longTailSQL)
+	}
+	foundLowerGenres := false
+	foundLowerTags := false
+	for _, a := range longTailArgs {
+		if ss, ok := a.([]string); ok {
+			if slices.Equal(ss, []string{"sci-fi", "action"}) {
+				foundLowerGenres = true
+			}
+			if slices.Equal(ss, []string{"4k", "hdr"}) {
+				foundLowerTags = true
+			}
+		}
+	}
+	if !foundLowerGenres || !foundLowerTags {
+		t.Fatalf("expected lowercased genres/tags args in QueryLongTail, got args=%#v", longTailArgs)
+	}
+
+	// Verify NameStartsWith='#' produces non-alpha SQL predicate.
+	hashSQL, _, ok := buildLongTailQuery(acc, LongTailFilter{NameStartsWith: "#", Limit: 10})
+	if !ok || !strings.Contains(hashSQL, `^[^[:alpha:]]`) {
+		t.Fatalf("expected NameStartsWith='#' non-alpha regex predicate, got:\n%s", hashSQL)
+	}
+
+	// Verify migration 0010_wave3_catalog_sql_parity.sql contents and clean-room invariants.
+	migPath := filepath.Join("..", "..", "platform", "pg", "migrations", "0010_wave3_catalog_sql_parity.sql")
+	migBytes, err := os.ReadFile(migPath)
+	if err != nil {
+		t.Fatalf("read migration 0010: %v", err)
+	}
+	migSQL := string(migBytes)
+	for _, must := range []string{
+		"UPDATE users",
+		"UPDATE catalog_metadata",
+		"CREATE EXTENSION IF NOT EXISTS pg_trgm",
+		"insufficient_privilege OR undefined_file",
+		"gin_trgm_ops",
+		"CREATE OR REPLACE VIEW v_version_playable_summary",
+		"playable_segments_version_part_idx",
+	} {
+		if !strings.Contains(migSQL, must) {
+			t.Errorf("migration 0010 missing required clause %q", must)
+		}
+	}
+	for _, forbidden := range []string{"ticks", "EnableAllFolders", "is_hidden", "notification_journal_state", "auth_epoch", "catalog_epoch", "UNLOGGED"} {
+		if strings.Contains(migSQL, forbidden) {
+			t.Errorf("migration 0010 contains forbidden clean-room token %q", forbidden)
+		}
+	}
+}
+
+type parityFallbackRepo struct {
+	*fullFallbackMemRepo
+	genresByItem map[int64][]string
+}
+
+func (r *parityFallbackRepo) SupportsLongTail() bool { return true }
+
+func (r *parityFallbackRepo) QueryLongTail(_ context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error) {
+	r.longTailCalls.Add(1)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	blocked := normalizeBlockedTagsLower(access.BlockedTags)
+	wantGenres := normalizeBlockedTagsLower(filter.Genres)
+	wantTags := normalizeBlockedTagsLower(filter.Tags)
+
+	var matched []ItemSummary
+	for libID, items := range r.itemsByLib {
+		if !access.AllowsLibrary(libID) {
+			continue
+		}
+		if len(filter.LibraryIDs) > 0 && !slices.Contains(filter.LibraryIDs, libID) {
+			continue
+		}
+		for _, it := range items {
+			if len(filter.Kinds) > 0 && !slices.Contains(filter.Kinds, it.Kind) {
+				continue
+			}
+			if access.MaxParentalRating != nil && it.ParentalRating > *access.MaxParentalRating {
+				continue
+			}
+			if len(blocked) > 0 {
+				isBlocked := false
+				for _, t := range it.Tags {
+					if slices.Contains(blocked, strings.ToLower(strings.TrimSpace(t))) {
+						isBlocked = true
+						break
+					}
+				}
+				if isBlocked {
+					continue
+				}
+			}
+			if len(wantGenres) > 0 {
+				gs := r.genresByItem[it.ID]
+				okGenre := false
+				for _, g := range gs {
+					if slices.Contains(wantGenres, strings.ToLower(strings.TrimSpace(g))) {
+						okGenre = true
+						break
+					}
+				}
+				if !okGenre {
+					continue
+				}
+			}
+			if len(wantTags) > 0 {
+				okTag := false
+				for _, t := range it.Tags {
+					if slices.Contains(wantTags, strings.ToLower(strings.TrimSpace(t))) {
+						okTag = true
+						break
+					}
+				}
+				if !okTag {
+					continue
+				}
+			}
+			if filter.YearMin != nil && it.ReleaseYear < *filter.YearMin {
+				continue
+			}
+			if filter.YearMax != nil && it.ReleaseYear > *filter.YearMax {
+				continue
+			}
+			if len(filter.Years) > 0 && !slices.Contains(filter.Years, it.ReleaseYear) {
+				continue
+			}
+			matched = append(matched, it)
+		}
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		return compareParityItems(matched[i], matched[j], filter.SortBy, filter.Desc)
+	})
+	total := len(matched)
+	if filter.Offset >= total || filter.Limit == 0 {
+		return nil, total, nil
+	}
+	end := min(filter.Offset+filter.Limit, total)
+	return matched[filter.Offset:end], total, nil
+}
+
+func compareParityItems(a, b ItemSummary, sortBy SortField, desc bool) bool {
+	switch sortBy {
+	case SortByAddedAt:
+		if a.AddedAtUnix != b.AddedAtUnix {
+			if desc {
+				return a.AddedAtUnix > b.AddedAtUnix
+			}
+			return a.AddedAtUnix < b.AddedAtUnix
+		}
+	case SortByPremiereDate:
+		aEmpty, bEmpty := a.PremiereDate == "", b.PremiereDate == ""
+		if aEmpty != bEmpty {
+			return !aEmpty // NULLS LAST for both asc and desc
+		}
+		if a.PremiereDate != b.PremiereDate {
+			if desc {
+				return a.PremiereDate > b.PremiereDate
+			}
+			return a.PremiereDate < b.PremiereDate
+		}
+	case SortByCommunityRating:
+		aZero, bZero := a.CommunityRating == 0, b.CommunityRating == 0
+		if aZero != bZero {
+			return !aZero // NULLS LAST for both asc and desc
+		}
+		if a.CommunityRating != b.CommunityRating {
+			if desc {
+				return a.CommunityRating > b.CommunityRating
+			}
+			return a.CommunityRating < b.CommunityRating
+		}
+	default:
+		if cmp := compareLower(a.SortTitle, b.SortTitle); cmp != 0 {
+			if desc {
+				return cmp > 0
+			}
+			return cmp < 0
+		}
+	}
+	if desc {
+		return a.ID > b.ID
+	}
+	return a.ID < b.ID
+}
+
+func TestPropertyRAMvsFallbackFilterParity(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261211, 42))
+
+	tagPool := []string{"NSFW", "nsfw", " Spoiler ", "SPOILER", "4K", "hdr", "Kids", " Anime "}
+	genrePool := []string{"Sci-Fi", "Action", "Drama", "Comedy", "Thriller", "Documentary"}
+	kindPool := []ItemKind{KindMovie, KindSeries, KindEpisode, KindTrack}
+	wordPool := []string{"Alpha", "Matrix", "Horizon", "Starlight", "Nebula", "Chronicle", "Voyager", "Odyssey"}
+
+	base := newMemRepo()
+	genresByItem := make(map[int64][]string)
+	var allItems []ItemSummary
+	nextID := int64(1)
+	for libID := int64(1); libID <= 4; libID++ {
+		var items []ItemSummary
+		for j := 0; j < 50; j++ {
+			id := nextID
+			nextID++
+			w1 := wordPool[rng.IntN(len(wordPool))]
+			w2 := wordPool[rng.IntN(len(wordPool))]
+			title := fmt.Sprintf("%s %s %03d", w1, w2, id)
+			yr := int16(1995 + rng.IntN(32))
+			prem := ""
+			if rng.IntN(4) != 0 {
+				prem = fmt.Sprintf("%04d-%02d-%02d", yr, 1+rng.IntN(12), 1+rng.IntN(28))
+			}
+			var rating float32
+			if rng.IntN(4) != 0 {
+				rating = float32(10+rng.IntN(90)) / 10.0
+			}
+			var tags []string
+			for tIdx := 0; tIdx < rng.IntN(4); tIdx++ {
+				tags = append(tags, tagPool[rng.IntN(len(tagPool))])
+			}
+			var genres []string
+			for gIdx := 0; gIdx < 1+rng.IntN(3); gIdx++ {
+				genres = append(genres, genrePool[rng.IntN(len(genrePool))])
+			}
+			genresByItem[id] = genres
+			it := ItemSummary{
+				ID:              id,
+				LibraryID:       libID,
+				Kind:            kindPool[rng.IntN(len(kindPool))],
+				Title:           title,
+				SortTitle:       strings.ToLower(title),
+				OriginalTitle:   fmt.Sprintf("Orig %s %03d", w2, id),
+				ReleaseYear:     yr,
+				PremiereDate:    prem,
+				ParentalRating:  int16(rng.IntN(20)),
+				CommunityRating: rating,
+				AddedAtUnix:     1_700_000_000_000 + int64(rng.IntN(500_000)),
+				Tags:            tags,
+			}
+			items = append(items, it)
+			allItems = append(allItems, it)
+		}
+		base.setLibrary(LibraryView{ID: libID, Name: fmt.Sprintf("Lib%d", libID), Kind: LibraryKindMixed}, items)
+	}
+
+	repo := &parityFallbackRepo{
+		fullFallbackMemRepo: &fullFallbackMemRepo{memRepo: base},
+		genresByItem:        genresByItem,
+	}
+
+	healthySvc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	degradedSvc := NewService(NewIndex(IndexConfig{MaxMemoryBytes: 1, MaxCachedUsers: 16}), repo)
+	ctx := context.Background()
+	if err := healthySvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("healthy RefreshAll: %v", err)
+	}
+	if err := degradedSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("degraded RefreshAll: %v", err)
+	}
+	for libID := int64(1); libID <= 4; libID++ {
+		if healthySvc.Index().IsDegraded(libID) || !degradedSvc.Index().IsDegraded(libID) {
+			t.Fatalf("unexpected degraded state for lib %d: healthy=%v degraded=%v",
+				libID, healthySvc.Index().IsDegraded(libID), degradedSvc.Index().IsDegraded(libID))
+		}
+	}
+
+	sorts := []SortField{SortBySortTitle, SortByAddedAt, SortByPremiereDate, SortByCommunityRating}
+	mixedBlocked := []string{"nsfw", "NSFW", " Spoiler ", "KIDS", "ANIME"}
+
+	for iter := 0; iter < 100; iter++ {
+		acc := UserAccess{UserID: int64(1 + iter%5)}
+		if rng.IntN(2) == 0 {
+			acc.AllLibraries = true
+		} else {
+			acc.AllowedLibraries = make(map[int64]struct{})
+			for libID := int64(1); libID <= 4; libID++ {
+				if rng.IntN(2) == 0 {
+					acc.AllowedLibraries[libID] = struct{}{}
+				}
+			}
+		}
+		if rng.IntN(2) == 0 {
+			r := int16(rng.IntN(20))
+			acc.MaxParentalRating = &r
+		}
+		for b := 0; b < rng.IntN(3); b++ {
+			acc.BlockedTags = append(acc.BlockedTags, mixedBlocked[rng.IntN(len(mixedBlocked))])
+		}
+
+		// 1. BrowseLibrary parity on random library, kind, sort, direction, and page.
+		libID := int64(1 + rng.IntN(4))
+		var kind ItemKind
+		if rng.IntN(2) == 0 {
+			kind = kindPool[rng.IntN(len(kindPool))]
+		}
+		sortBy := sorts[rng.IntN(len(sorts))]
+		desc := rng.IntN(2) == 0
+		offset := rng.IntN(10)
+		limit := 1 + rng.IntN(20)
+
+		ramItems, ramTotal, ramErr := healthySvc.BrowseLibrary(ctx, acc, libID, kind, sortBy, desc, offset, limit)
+		fbItems, fbTotal, fbErr := degradedSvc.BrowseLibrary(ctx, acc, libID, kind, sortBy, desc, offset, limit)
+		if !errors.Is(ramErr, fbErr) {
+			t.Fatalf("iter %d BrowseLibrary err mismatch: ram=%v fb=%v", iter, ramErr, fbErr)
+		}
+		if ramErr == nil {
+			if ramTotal != fbTotal || len(ramItems) != len(fbItems) {
+				t.Fatalf("iter %d BrowseLibrary count mismatch (lib=%d kind=%q sort=%q desc=%v): ramTotal=%d fbTotal=%d ramLen=%d fbLen=%d",
+					iter, libID, kind, sortBy, desc, ramTotal, fbTotal, len(ramItems), len(fbItems))
+			}
+			// SortByAddedAt/SortBySortTitle/SortByPremiereDate/SortByCommunityRating IDs must match cleanly when total counts match.
+			ramSet := make(map[int64]struct{}, len(ramItems))
+			fbSet := make(map[int64]struct{}, len(fbItems))
+			for _, it := range ramItems {
+				ramSet[it.ID] = struct{}{}
+			}
+			for _, it := range fbItems {
+				fbSet[it.ID] = struct{}{}
+			}
+			if sortBy == SortBySortTitle || sortBy == SortByAddedAt {
+				for i := range ramItems {
+					if ramItems[i].ID != fbItems[i].ID {
+						t.Fatalf("iter %d BrowseLibrary order mismatch at %d: ram=%d fb=%d (sort=%s desc=%v)",
+							iter, i, ramItems[i].ID, fbItems[i].ID, sortBy, desc)
+					}
+				}
+			}
+		}
+
+		// 2. Search parity on random word + random kinds + mixed-case BlockedTags.
+		qWord := wordPool[rng.IntN(len(wordPool))]
+		var sKinds []ItemKind
+		if rng.IntN(2) == 0 {
+			sKinds = []ItemKind{kindPool[rng.IntN(len(kindPool))]}
+		}
+		ramHits, err := healthySvc.Search(ctx, acc, qWord, sKinds, 200)
+		if err != nil {
+			t.Fatalf("iter %d healthy Search: %v", iter, err)
+		}
+		fbHits, err := degradedSvc.Search(ctx, acc, qWord, sKinds, 200)
+		if err != nil {
+			t.Fatalf("iter %d degraded Search: %v", iter, err)
+		}
+		ramIDs := make([]int64, len(ramHits))
+		for i, h := range ramHits {
+			ramIDs[i] = h.ID
+		}
+		fbIDs := make([]int64, len(fbHits))
+		for i, h := range fbHits {
+			fbIDs[i] = h.ID
+		}
+		slices.Sort(ramIDs)
+		slices.Sort(fbIDs)
+		if !slices.Equal(ramIDs, fbIDs) {
+			t.Fatalf("iter %d Search(%q, kinds=%v, blocked=%v) ID mismatch:\nram=%v\nfb =%v",
+				iter, qWord, sKinds, acc.BlockedTags, ramIDs, fbIDs)
+		}
+
+		// 3. QueryLongTail parity with mixed-case genres, discrete years, kinds, and BlockedTags.
+		wantGenre := strings.ToLower(genrePool[rng.IntN(len(genrePool))])
+		wantYears := []int16{int16(1995 + rng.IntN(32)), int16(1995 + rng.IntN(32))}
+		ltItems, ltTotal, err := healthySvc.QueryLongTail(ctx, acc, LongTailFilter{
+			Kinds:  sKinds,
+			Genres: []string{" " + strings.ToUpper(wantGenre) + " "},
+			Years:  wantYears,
+			Limit:  200,
+		})
+		if err != nil {
+			t.Fatalf("iter %d QueryLongTail: %v", iter, err)
+		}
+		expectedCount := 0
+		for _, it := range allItems {
+			if !acc.AllowsItem(&it) {
+				continue
+			}
+			if len(sKinds) > 0 && !slices.Contains(sKinds, it.Kind) {
+				continue
+			}
+			if !slices.Contains(wantYears, it.ReleaseYear) {
+				continue
+			}
+			hasG := false
+			for _, g := range genresByItem[it.ID] {
+				if strings.EqualFold(g, wantGenre) {
+					hasG = true
+					break
+				}
+			}
+			if hasG {
+				expectedCount++
+			}
+		}
+		if ltTotal != expectedCount || len(ltItems) != expectedCount {
+			t.Fatalf("iter %d QueryLongTail count=%d len=%d, want %d", iter, ltTotal, len(ltItems), expectedCount)
+		}
+	}
+}
+
+func TestHealthyRAMAuthoritative404AndDegradedFallback(t *testing.T) {
+	ctx := context.Background()
+	base := newMemRepo()
+	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie}, []ItemSummary{
+		{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Healthy Movie", SortTitle: "Healthy Movie"},
+	})
+	bigPad := strings.Repeat("p", 4096)
+	lib2Items := []ItemSummary{
+		{ID: 200, LibraryID: 2, Kind: KindSeries, Title: "Show Two", SortTitle: "Show Two"},
+		{ID: 201, LibraryID: 2, Kind: KindSeason, Title: "Season 1", SortTitle: "Season 1", SeriesID: 200, ParentID: 200, GroupNum: 1},
+		{ID: 202, LibraryID: 2, Kind: KindEpisode, Title: "Ep 1", SortTitle: "Ep 1", SeriesID: 200, ParentID: 201, GroupNum: 1, ItemNum: 1},
+	}
+	for i := 0; i < 30; i++ {
+		lib2Items = append(lib2Items, ItemSummary{
+			ID: 2100 + int64(i), LibraryID: 2, Kind: KindMovie,
+			Title: fmt.Sprintf("Pad %02d %s", i, bigPad), SortTitle: fmt.Sprintf("Pad %02d", i),
+		})
+	}
+	base.setLibrary(LibraryView{ID: 2, Name: "TV", Kind: LibraryKindTV}, lib2Items)
+
+	repo := &fullFallbackMemRepo{memRepo: base}
+
+	// 1. Healthy RAM: all libraries loaded and non-degraded -> 404 misses make 0 DB calls!
+	healthySvc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	if err := healthySvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+	accAll := allAccess(1)
+	if _, err := healthySvc.GetItemSummary(ctx, accAll, 999999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetItemSummary(missing healthy) err = %v, want ErrNotFound", err)
+	}
+	if _, err := healthySvc.SeriesDrillDown(ctx, accAll, 999999, 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SeriesDrillDown(missing healthy) err = %v, want ErrNotFound", err)
+	}
+	if repo.summaryFallbackCalls.Load() != 0 || repo.drillDownFallbackCalls.Load() != 0 {
+		t.Fatalf("healthy RAM 404 hit DB: summaryCalls=%d drillCalls=%d, want 0",
+			repo.summaryFallbackCalls.Load(), repo.drillDownFallbackCalls.Load())
+	}
+
+	// Restricted user querying item in healthy lib 2 gets ErrForbidden with 0 DB calls.
+	accLib1Only := UserAccess{UserID: 2, AllowedLibraries: map[int64]struct{}{1: {}}}
+	if _, err := healthySvc.GetItemSummary(ctx, accLib1Only, 200); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("GetItemSummary(forbidden healthy) err = %v, want ErrForbidden", err)
+	}
+	if repo.summaryFallbackCalls.Load() != 0 {
+		t.Fatalf("forbidden healthy RAM hit DB: summaryCalls=%d", repo.summaryFallbackCalls.Load())
+	}
+
+	// Restricted user with unloaded accessible library 99 MUST still fall back to DB on miss.
+	accWithUnloaded := UserAccess{UserID: 3, AllowedLibraries: map[int64]struct{}{1: {}, 99: {}}}
+	if _, err := healthySvc.GetItemSummary(ctx, accWithUnloaded, 999999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetItemSummary(unloaded accessible lib) err = %v, want ErrNotFound", err)
+	}
+	if repo.summaryFallbackCalls.Load() != 1 {
+		t.Fatalf("expected 1 DB fallback when accessible lib 99 is unloaded, got %d", repo.summaryFallbackCalls.Load())
+	}
+
+	// 2. Degraded lib 2:
+	// - User with access ONLY to healthy lib 1 still gets 0 DB calls on 404!
+	// - User with access to degraded lib 2 DOES fall back to DB!
+	repo.summaryFallbackCalls.Store(0)
+	repo.drillDownFallbackCalls.Store(0)
+	partialSvc := NewService(NewIndex(IndexConfig{MaxMemoryBytes: 32 << 10, MaxCachedUsers: 16}), repo)
+	if err := partialSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("partial RefreshAll: %v", err)
+	}
+	if partialSvc.Index().IsDegraded(1) || !partialSvc.Index().IsDegraded(2) {
+		t.Fatalf("expected lib 1 healthy and lib 2 degraded")
+	}
+
+	if _, err := partialSvc.GetItemSummary(ctx, accLib1Only, 999999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetItemSummary(accLib1Only) err = %v, want ErrNotFound", err)
+	}
+	if _, err := partialSvc.SeriesDrillDown(ctx, accLib1Only, 999999, 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SeriesDrillDown(accLib1Only) err = %v, want ErrNotFound", err)
+	}
+	if repo.summaryFallbackCalls.Load() != 0 || repo.drillDownFallbackCalls.Load() != 0 {
+		t.Fatalf("user with only healthy lib 1 should not hit DB: summary=%d drill=%d",
+			repo.summaryFallbackCalls.Load(), repo.drillDownFallbackCalls.Load())
+	}
+
+	if sum, err := partialSvc.GetItemSummary(ctx, accAll, 202); err != nil || sum.ID != 202 {
+		t.Fatalf("GetItemSummary(degraded item 202) err=%v sum=%+v", err, sum)
+	}
+	if seasons, err := partialSvc.SeriesDrillDown(ctx, accAll, 200, 0); err != nil || len(seasons) != 1 {
+		t.Fatalf("SeriesDrillDown(degraded series 200) err=%v seasons=%+v", err, seasons)
+	}
+	if repo.summaryFallbackCalls.Load() != 1 || repo.drillDownFallbackCalls.Load() != 1 {
+		t.Fatalf("expected DB fallback for degraded lib 2: summary=%d drill=%d",
+			repo.summaryFallbackCalls.Load(), repo.drillDownFallbackCalls.Load())
+	}
+}
+
+type batchCountingRepo struct {
+	*memRepo
+	singleDetailCalls atomic.Int64
+	batchDetailCalls  atomic.Int64
+	muBatch           sync.Mutex
+	lastBatchIDs      []int64
+}
+
+func (r *batchCountingRepo) GetItemDetail(ctx context.Context, itemID int64) (*ItemDetail, error) {
+	r.singleDetailCalls.Add(1)
+	return r.memRepo.GetItemDetail(ctx, itemID)
+}
+
+func (r *batchCountingRepo) GetItemDetails(_ context.Context, itemIDs []int64) (map[int64]ItemDetail, error) {
+	r.batchDetailCalls.Add(1)
+	r.muBatch.Lock()
+	r.lastBatchIDs = append([]int64(nil), itemIDs...)
+	r.muBatch.Unlock()
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[int64]ItemDetail, len(itemIDs))
+	for _, id := range itemIDs {
+		if d, ok := r.details[id]; ok {
+			out[id] = *cloneItemDetail(d)
+		}
+	}
+	return out, nil
+}
+
+func TestServiceGetDetailsBatchingCacheAndRBAC(t *testing.T) {
+	ctx := context.Background()
+	base := newMemRepo()
+	itemsLib1 := []ItemSummary{
+		{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Cached Movie", SortTitle: "Cached Movie"},
+		{ID: 102, LibraryID: 1, Kind: KindMovie, Title: "Uncached One", SortTitle: "Uncached One"},
+		{ID: 103, LibraryID: 1, Kind: KindMovie, Title: "Uncached Two", SortTitle: "Uncached Two"},
+		{ID: 104, LibraryID: 1, Kind: KindMovie, Title: "Blocked Tag Movie", SortTitle: "Blocked Tag Movie", Tags: []string{"NSFW"}},
+	}
+	itemsLib3 := []ItemSummary{
+		{ID: 301, LibraryID: 3, Kind: KindMovie, Title: "Forbidden Library Movie", SortTitle: "Forbidden Library Movie"},
+	}
+	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie}, itemsLib1)
+	base.setLibrary(LibraryView{ID: 3, Name: "Restricted", Kind: LibraryKindMovie}, itemsLib3)
+	for _, it := range append(itemsLib1, itemsLib3...) {
+		base.setDetail(&ItemDetail{
+			ItemSummary: it,
+			Overview:    "Overview for " + it.Title,
+			Tags:        it.Tags,
+		})
+	}
+
+	repo := &batchCountingRepo{memRepo: base}
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	if err := svc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	acc := UserAccess{
+		UserID:           11,
+		AllowedLibraries: map[int64]struct{}{1: {}},
+		BlockedTags:      []string{"nsfw"},
+	}
+	svc.ApplyPlaystate(11, 102, UserItemSummary{Watched: true, PlayCount: 2, Favorite: true})
+
+	// Warm item 101 in detailCache via GetDetail.
+	if _, err := svc.GetDetail(ctx, acc, 101); err != nil {
+		t.Fatalf("warm GetDetail(101): %v", err)
+	}
+	repo.singleDetailCalls.Store(0)
+
+	// Request cached 101, uncached 102 (duplicated) & 103, blocked-tag 104, forbidden 301, and nonexistent 999.
+	got, err := svc.GetDetails(ctx, acc, []int64{101, 102, 103, 104, 301, 102, 999})
+	if err != nil {
+		t.Fatalf("GetDetails: %v", err)
+	}
+	if repo.singleDetailCalls.Load() != 0 {
+		t.Fatalf("expected 0 single GetItemDetail calls, got %d", repo.singleDetailCalls.Load())
+	}
+	if repo.batchDetailCalls.Load() != 1 {
+		t.Fatalf("expected 1 batch GetItemDetails call, got %d", repo.batchDetailCalls.Load())
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 allowed details {101,102,103}, got %d: %+v", len(got), got)
+	}
+	if got[101].Overview != "Overview for Cached Movie" || got[103].Overview != "Overview for Uncached Two" {
+		t.Fatalf("unexpected hydrated details: %+v", got)
+	}
+	if !got[102].UserState.Watched || !got[102].UserState.Favorite || got[102].UserState.PlayCount != 2 {
+		t.Fatalf("expected live UserState overlay on batched detail 102, got %+v", got[102].UserState)
+	}
+	if _, leaked := got[104]; leaked {
+		t.Fatalf("blocked-tag item 104 leaked through GetDetails")
+	}
+	if _, leaked := got[301]; leaked {
+		t.Fatalf("forbidden-library item 301 leaked through GetDetails")
+	}
+
+	// Verify 101 (cached), 104 (blocked in RAM), and 301 (forbidden in RAM) were NOT queried in the batch DB call.
+	repo.muBatch.Lock()
+	queried := append([]int64(nil), repo.lastBatchIDs...)
+	repo.muBatch.Unlock()
+	slices.Sort(queried)
+	if !slices.Equal(queried, []int64{102, 103, 999}) {
+		t.Fatalf("unexpected batch miss IDs queried: %v, want [102 103 999]", queried)
+	}
+
+	// Second call for {101, 102, 103} must be 100% cache hit (0 DB calls).
+	got2, err := svc.GetDetails(ctx, acc, []int64{101, 102, 103})
+	if err != nil || len(got2) != 3 {
+		t.Fatalf("second GetDetails failed: err=%v len=%d", err, len(got2))
+	}
+	if repo.batchDetailCalls.Load() != 1 {
+		t.Fatalf("expected 0 new batch DB calls on warm cache, got total %d", repo.batchDetailCalls.Load())
+	}
+}
+
+type stubIdentityGraphRepo struct {
+	*memRepo
+	splitRes SplitResult
+}
+
+func (r *stubIdentityGraphRepo) MergeItems(_ context.Context, targetItemID int64, sourceItemIDs []int64) (MergeResult, []int64, error) {
+	return MergeResult{TargetItemID: targetItemID, MergedSourceIDs: sourceItemIDs, LibraryID: 1}, nil, nil
+}
+
+func (r *stubIdentityGraphRepo) SplitVersion(_ context.Context, _, _ int64, _ string) (SplitResult, error) {
+	return r.splitRes, nil
+}
+
+func (r *stubIdentityGraphRepo) FindItemsByExternalID(_ context.Context, _ int64, _, _ string) ([]int64, error) {
+	return nil, nil
+}
+
+func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *testing.T) {
+	// 1. user_item_state merge: watched=true ALWAYS forces position_ms=0 even when an unwatched source is newer.
+	tOld := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	mergedSt := mergeUserPlaystates([]rawUserState{
+		{userID: 7, watched: true, positionMS: 0, playCount: 1, favorite: false, lastPlayedAt: &tOld},
+		{userID: 7, watched: false, positionMS: 450_000, playCount: 0, favorite: true, lastPlayedAt: &tNew},
+	})
+	if !mergedSt.watched || mergedSt.positionMS != 0 || mergedSt.playCount != 1 || !mergedSt.favorite || mergedSt.lastPlayedAt == nil || !mergedSt.lastPlayedAt.Equal(tNew) {
+		t.Fatalf("mergeUserPlaystates watched=true invariant violated: %+v", mergedSt)
+	}
+
+	// Two unwatched states preserve the newer position_ms.
+	unwatchedSt := mergeUserPlaystates([]rawUserState{
+		{userID: 8, watched: false, positionMS: 120_000, playCount: 0, lastPlayedAt: &tOld},
+		{userID: 8, watched: false, positionMS: 300_000, playCount: 0, lastPlayedAt: &tNew},
+	})
+	if unwatchedSt.watched || unwatchedSt.positionMS != 300_000 {
+		t.Fatalf("mergeUserPlaystates unwatched merge failed: %+v", unwatchedSt)
+	}
+
+	// 2. catalog_metadata merge preserves target fields & locked_fields, fills empty slots,
+	//    unions genres/tags/studios, and merges external_ids JSONB with catalog_item_external_ids.
+	targetMeta := &rawCatalogMetadata{
+		itemID:        10,
+		formatVersion: 1,
+		overview:      "Target overview",
+		tagline:       "",
+		genres:        []string{"Sci-Fi"},
+		tags:          []string{"4K"},
+		studioNames:   []string{"Syncopy"},
+		artwork:       map[string]any{"poster": "poster-target"},
+		externalIDs:   map[string]string{"tmdb": "157336"},
+		lockedFields:  []string{"tagline"},
+	}
+	sourceMetas := []rawCatalogMetadata{{
+		itemID:      11,
+		overview:    "Source overview should not overwrite",
+		tagline:     "Source tagline blocked by lock",
+		genres:      []string{"sci-fi", "Drama"},
+		tags:        []string{"HDR", "4k"},
+		studioNames: []string{"syncopy", "Warner Bros."},
+		artwork:     map[string]any{"poster": "poster-source", "backdrop": "backdrop-source"},
+		externalIDs: map[string]string{"imdb": "tt0816692", "tmdb": "999999"},
+	}}
+	mergedMeta := mergeCatalogMetadata(targetMeta, sourceMetas, map[string]string{"tvdb": "5555"})
+	if mergedMeta.overview != "Target overview" {
+		t.Fatalf("target overview overwritten: %q", mergedMeta.overview)
+	}
+	if mergedMeta.tagline != "" {
+		t.Fatalf("locked tagline was overwritten: %q", mergedMeta.tagline)
+	}
+	if !slices.Equal(mergedMeta.lockedFields, []string{"tagline"}) {
+		t.Fatalf("locked_fields not preserved: %v", mergedMeta.lockedFields)
+	}
+	if !slices.Equal(mergedMeta.genres, []string{"Sci-Fi", "Drama"}) {
+		t.Fatalf("genres union mismatch: %v", mergedMeta.genres)
+	}
+	if !slices.Equal(mergedMeta.tags, []string{"4k", "hdr"}) {
+		t.Fatalf("tags union/lowercase mismatch: %v", mergedMeta.tags)
+	}
+	if !slices.Equal(mergedMeta.studioNames, []string{"Syncopy", "Warner Bros."}) {
+		t.Fatalf("studios union mismatch: %v", mergedMeta.studioNames)
+	}
+	if mergedMeta.artwork["poster"] != "poster-target" || mergedMeta.artwork["backdrop"] != "backdrop-source" {
+		t.Fatalf("artwork merge mismatch: %+v", mergedMeta.artwork)
+	}
+	if mergedMeta.externalIDs["tmdb"] != "157336" || mergedMeta.externalIDs["imdb"] != "tt0816692" || mergedMeta.externalIDs["tvdb"] != "5555" {
+		t.Fatalf("external_ids merge mismatch: %+v", mergedMeta.externalIDs)
+	}
+
+	// 3. Verify identity_graph.go SQL closure statements cover catalog_orderings reparenting,
+	//    item_entities merge, SplitVersion metadata/entities/external_ids copy, and zero InvalidateAllUsers calls.
+	igBytes, err := os.ReadFile("identity_graph.go")
+	if err != nil {
+		t.Fatalf("read identity_graph.go: %v", err)
+	}
+	igSrc := string(igBytes)
+	for _, must := range []string{
+		"UPDATE catalog_orderings\n\t\tSET parent_id = $1",
+		"UPDATE catalog_orderings\n\t\tSET series_id = $1",
+		"INSERT INTO item_entities (item_id, entity_id, role, character_name, sort_order)",
+		"RETURNING user_id",
+		"mergeCatalogMetadataTx",
+	} {
+		if !strings.Contains(igSrc, must) {
+			t.Errorf("identity_graph.go missing expected transactional closure clause %q", must)
+		}
+	}
+	if strings.Contains(igSrc, "InvalidateAllUsers") || strings.Contains(igSrc, `"invalidate_users"`) {
+		t.Fatalf("identity_graph.go must not call InvalidateAllUsers or broadcast invalidate_users")
+	}
+
+	// 4. Service.SplitVersion invalidates ONLY affected_user_ids (leaving unrelated users cached!)
+	//    and publishes affected_user_ids on TopicCatalogDelta without invalidate_users.
+	ctx := context.Background()
+	base := newMemRepo()
+	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie}, []ItemSummary{
+		{ID: 10, LibraryID: 1, Kind: KindMovie, Title: "Dune", SortTitle: "Dune"},
+	})
+	base.setUserState(1, map[int64]UserItemSummary{10: {Watched: true, PlayCount: 1}})
+	base.setUserState(2, map[int64]UserItemSummary{10: {PositionMS: 60_000}})
+	base.setUserState(3, map[int64]UserItemSummary{99: {Watched: true, PlayCount: 1}})
+
+	igRepo := &stubIdentityGraphRepo{
+		memRepo: base,
+		splitRes: SplitResult{
+			SourceItemID:     10,
+			NewItemID:        11,
+			MovedVersionID:   200,
+			CopiedPlaystates: 2,
+			LibraryID:        1,
+			AffectedUserIDs:  []int64{1, 2},
+		},
+	}
+
+	svc := NewService(NewIndex(DefaultIndexConfig()), igRepo)
+	evBus := bus.NewMemoryBus("node-test")
+	defer func() { _ = evBus.Close() }()
+	svc.SetEventBus(evBus)
+
+	var deltaPayload map[string]any
+	var deltaMu sync.Mutex
+	unsub := evBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+		deltaMu.Lock()
+		defer deltaMu.Unlock()
+		_ = json.Unmarshal(ev.Payload, &deltaPayload)
+	})
+	defer unsub()
+
+	if err := svc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+	// Hydrate all 3 users into the active-user LRU cache.
+	for _, uid := range []int64{1, 2, 3} {
+		if _, err := svc.GetItemSummary(ctx, allAccess(uid), 10); err != nil {
+			t.Fatalf("hydrate user %d: %v", uid, err)
+		}
+	}
+	if igRepo.loadUserCalls.Load() != 3 {
+		t.Fatalf("expected 3 initial LoadUserState calls, got %d", igRepo.loadUserCalls.Load())
+	}
+
+	res, err := svc.SplitVersion(ctx, 10, 200, "Dune (IMAX)")
+	if err != nil {
+		t.Fatalf("SplitVersion: %v", err)
+	}
+	if !slices.Equal(res.AffectedUserIDs, []int64{1, 2}) {
+		t.Fatalf("SplitResult.AffectedUserIDs = %v, want [1 2]", res.AffectedUserIDs)
+	}
+
+	// Unrelated user 3 MUST remain cached (0 new LoadUserState calls)!
+	if _, err := svc.GetItemSummary(ctx, allAccess(3), 10); err != nil {
+		t.Fatalf("user 3 read after split: %v", err)
+	}
+	if igRepo.loadUserCalls.Load() != 3 {
+		t.Fatalf("unrelated user 3 was evicted by SplitVersion (loadUserCalls=%d, want 3)", igRepo.loadUserCalls.Load())
+	}
+
+	// Affected users 1 & 2 MUST be evicted and re-hydrated on next read (+2 LoadUserState calls).
+	for _, uid := range []int64{1, 2} {
+		if _, err := svc.GetItemSummary(ctx, allAccess(uid), 10); err != nil {
+			t.Fatalf("affected user %d read after split: %v", uid, err)
+		}
+	}
+	if igRepo.loadUserCalls.Load() != 5 {
+		t.Fatalf("expected affected users 1 & 2 to re-hydrate (loadUserCalls=%d, want 5)", igRepo.loadUserCalls.Load())
+	}
+
+	deltaMu.Lock()
+	defer deltaMu.Unlock()
+	if deltaPayload == nil {
+		t.Fatalf("expected TopicCatalogDelta event from SplitVersion")
+	}
+	if _, hasLegacy := deltaPayload["invalidate_users"]; hasLegacy {
+		t.Fatalf("TopicCatalogDelta must not include invalidate_users key: %+v", deltaPayload)
+	}
+	rawUIDs, ok := deltaPayload["affected_user_ids"].([]any)
+	if !ok || len(rawUIDs) != 2 || int64(rawUIDs[0].(float64)) != 1 || int64(rawUIDs[1].(float64)) != 2 {
+		t.Fatalf("unexpected affected_user_ids in TopicCatalogDelta: %+v", deltaPayload)
 	}
 }

@@ -588,9 +588,13 @@ func allowsCompactItem(access UserAccess, sh *libraryShard, pos int32) bool {
 	if len(access.BlockedTags) > 0 && it.tagLen > 0 {
 		base := int(it.tagOff)
 		for i := 0; i < int(it.tagLen); i++ {
-			tag := sh.base.arena.Get(sh.base.tagSpans[base+i])
+			tag := strings.TrimSpace(sh.base.arena.Get(sh.base.tagSpans[base+i]))
+			if tag == "" {
+				continue
+			}
 			for _, blocked := range access.BlockedTags {
-				if strings.EqualFold(tag, blocked) {
+				b := strings.TrimSpace(blocked)
+				if b != "" && strings.EqualFold(tag, b) {
 					return false
 				}
 			}
@@ -2177,6 +2181,31 @@ func (idx *Index) findItem(itemID int64) (*libraryShard, itemRef, bool) {
 		}
 	}
 	return nil, itemRef{basePos: -1}, false
+}
+
+// allAccessibleShardsHealthy reports whether every library accessible to access
+// is currently loaded in RAM and non-degraded. When true, an item miss in RAM
+// is an authoritative ErrNotFound without hitting PostgreSQL.
+func (idx *Index) allAccessibleShardsHealthy(access UserAccess) bool {
+	shards := idx.snapshotShards()
+	if len(shards) == 0 {
+		return false
+	}
+	if access.AllLibraries || len(access.AllowedLibraries) == 0 {
+		for _, sh := range shards {
+			if sh.degraded {
+				return false
+			}
+		}
+		return true
+	}
+	for libID := range access.AllowedLibraries {
+		sh := idx.getShard(libID)
+		if sh == nil || sh.degraded {
+			return false
+		}
+	}
+	return true
 }
 
 func (idx *Index) getOrLoadUser(ctx context.Context, userID int64, loader func(context.Context, int64) (map[int64]UserItemSummary, error)) (*userEntry, error) {

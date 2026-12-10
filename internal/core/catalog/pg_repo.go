@@ -13,10 +13,93 @@ import (
 )
 
 var (
-	_ Repository             = (*PGRepository)(nil)
-	_ HomeFallbackRepository = (*PGRepository)(nil)
-	_ ItemSummaryLoader      = (*PGRepository)(nil)
+	_ Repository                = (*PGRepository)(nil)
+	_ HomeFallbackRepository    = (*PGRepository)(nil)
+	_ ItemSummaryLoader         = (*PGRepository)(nil)
+	_ BatchDetailRepository     = (*PGRepository)(nil)
+	_ LongTailCapableRepository = (*PGRepository)(nil)
 )
+
+const pageDurationsCTE = `page_durations AS (
+				SELECT DISTINCT ON (vps.item_id)
+					vps.item_id,
+					vps.duration_ms
+				FROM page p
+				JOIN v_version_playable_summary vps ON vps.item_id = p.id
+				ORDER BY vps.item_id, vps.is_default DESC, vps.version_id ASC
+			)`
+
+const itemSummarySelectCols = `ci.id,
+			ci.library_id,
+			ci.kind,
+			ci.title,
+			ci.sort_title,
+			ci.original_title,
+			ci.release_year,
+			ci.premiere_date,
+			ci.parental_rating,
+			ci.community_rating,
+			ci.added_at,
+			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
+			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+			COALESCE(dur.duration_ms, 0) AS duration_ms,
+			co.series_id,
+			co.parent_id,
+			co.group_num,
+			co.item_num,
+			COALESCE(cm.tags, '{}'::text[]) AS tags`
+
+const pageItemWithUserTailFmt = `SELECT
+			` + itemSummarySelectCols + `,
+			COALESCE(uis.watched, FALSE),
+			COALESCE(uis.position_ms, 0),
+			COALESCE(uis.play_count, 0),
+			COALESCE(uis.favorite, FALSE),
+			uis.last_played_at
+		FROM page p
+		JOIN catalog_items ci ON ci.id = p.id
+		JOIN libraries l ON l.id = ci.library_id
+		LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
+		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s
+		LEFT JOIN page_durations dur ON dur.item_id = ci.id
+		ORDER BY p.rn ASC`
+
+const countedPageWithUserTailFmt = `SELECT
+			c.total_count,
+			ci.id,
+			COALESCE(ci.library_id, 0),
+			COALESCE(ci.kind, ''),
+			COALESCE(ci.title, ''),
+			COALESCE(ci.sort_title, ''),
+			COALESCE(ci.original_title, ''),
+			ci.release_year,
+			ci.premiere_date,
+			ci.parental_rating,
+			ci.community_rating,
+			ci.added_at,
+			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
+			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+			COALESCE(dur.duration_ms, 0) AS duration_ms,
+			co.series_id,
+			co.parent_id,
+			co.group_num,
+			co.item_num,
+			COALESCE(cm.tags, '{}'::text[]) AS tags,
+			COALESCE(uis.watched, FALSE),
+			COALESCE(uis.position_ms, 0),
+			COALESCE(uis.play_count, 0),
+			COALESCE(uis.favorite, FALSE),
+			uis.last_played_at
+		FROM counted c
+		LEFT JOIN page p ON TRUE
+		LEFT JOIN catalog_items ci ON ci.id = p.id
+		LEFT JOIN libraries l ON l.id = ci.library_id
+		LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
+		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s
+		LEFT JOIN page_durations dur ON dur.item_id = ci.id
+		ORDER BY p.rn ASC NULLS LAST`
 
 // PGRepository implements Repository against Goby's RFC v1.2 normalized PostgreSQL 17 schema.
 type PGRepository struct {
@@ -26,6 +109,11 @@ type PGRepository struct {
 // NewPGRepository constructs a PostgreSQL 17 catalog repository using pool.
 func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
+}
+
+// SupportsLongTail reports that PGRepository executes full multi-facet SQL queries.
+func (r *PGRepository) SupportsLongTail() bool {
+	return r != nil && r.pool != nil
 }
 
 func (r *PGRepository) ensurePool() error {
@@ -325,6 +413,41 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 	if err := r.ensurePool(); err != nil {
 		return nil, err
 	}
+	if itemID <= 0 {
+		return nil, ErrNotFound
+	}
+	details, err := r.GetItemDetails(ctx, []int64{itemID})
+	if err != nil {
+		return nil, err
+	}
+	d, ok := details[itemID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return &d, nil
+}
+
+// GetItemDetails hydrates full rich metadata, media versions/assets/streams/attachments,
+// timed markers, and entity credits for multiple itemIDs in a single pipelined pgx.Batch RTT.
+func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map[int64]ItemDetail, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	uniqueIDs := make([]int64, 0, len(itemIDs))
+	seen := make(map[int64]struct{}, len(itemIDs))
+	for _, id := range itemIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return map[int64]ItemDetail{}, nil
+	}
 
 	const baseQ = `
 		SELECT
@@ -358,21 +481,21 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
 		LEFT JOIN catalog_metadata cm
 			ON cm.item_id = ci.id
-		WHERE ci.id = $1
+		WHERE ci.id = ANY($1::bigint[])
 	`
 
 	const versionsQ = `
 		SELECT id, item_id, label, is_default
 		FROM media_versions
-		WHERE item_id = $1
-		ORDER BY is_default DESC, id ASC
+		WHERE item_id = ANY($1::bigint[])
+		ORDER BY item_id ASC, is_default DESC, id ASC
 	`
 
 	const segmentsQ = `
 		SELECT ps.version_id, ps.part_index, ps.asset_id, ps.start_ms, ps.end_ms, ps.playlist_ref
 		FROM playable_segments ps
 		JOIN media_versions mv ON mv.id = ps.version_id
-		WHERE mv.item_id = $1
+		WHERE mv.item_id = ANY($1::bigint[])
 		ORDER BY ps.version_id ASC, ps.part_index ASC
 	`
 
@@ -384,12 +507,12 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 				SELECT ps.version_id AS target_version_id, ps.part_index AS seg_part_index, ps.asset_id, 0 AS src_ord
 				FROM playable_segments ps
 				JOIN media_versions mv ON mv.id = ps.version_id
-				WHERE mv.item_id = $1
+				WHERE mv.item_id = ANY($1::bigint[])
 				UNION ALL
 				SELECT ma.version_id AS target_version_id, ma.part_index AS seg_part_index, ma.id AS asset_id, 1 AS src_ord
 				FROM media_assets ma
 				JOIN media_versions mv ON mv.id = ma.version_id
-				WHERE mv.item_id = $1
+				WHERE mv.item_id = ANY($1::bigint[])
 			) combined
 			ORDER BY target_version_id, asset_id, src_ord ASC, seg_part_index ASC
 		)
@@ -409,9 +532,9 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 			ms.is_default, ms.is_forced, ms.is_external, ms.blob_key
 		FROM media_streams ms
 		WHERE ms.asset_id IN (
-			SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = $1
+			SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = ANY($1::bigint[])
 			UNION
-			SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = $1
+			SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = ANY($1::bigint[])
 		)
 		ORDER BY ms.asset_id ASC, ms.stream_index ASC
 	`
@@ -420,9 +543,9 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 		SELECT att.asset_id, att.filename, att.mime_type, att.blob_key
 		FROM media_attachments att
 		WHERE att.asset_id IN (
-			SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = $1
+			SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = ANY($1::bigint[])
 			UNION
-			SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = $1
+			SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = ANY($1::bigint[])
 		)
 		ORDER BY att.asset_id ASC, att.filename ASC
 	`
@@ -431,118 +554,135 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 		SELECT mm.asset_id, mm.kind, mm.start_ms, mm.end_ms, mm.title, mm.source
 		FROM media_markers mm
 		WHERE mm.asset_id IN (
-			SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = $1
+			SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = ANY($1::bigint[])
 			UNION
-			SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = $1
+			SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = ANY($1::bigint[])
 		)
 		ORDER BY mm.start_ms ASC, mm.kind ASC
 	`
 
 	const entitiesQ = `
 		SELECT
-			e.id, e.kind, e.name, ie.role, ie.character_name, ie.sort_order, e.image_blob_key
+			ie.item_id, e.id, e.kind, e.name, ie.role, ie.character_name, ie.sort_order, e.image_blob_key
 		FROM item_entities ie
 		JOIN entities e ON e.id = ie.entity_id
-		WHERE ie.item_id = $1
-		ORDER BY ie.sort_order ASC, e.id ASC
+		WHERE ie.item_id = ANY($1::bigint[])
+		ORDER BY ie.item_id ASC, ie.sort_order ASC, e.id ASC
 	`
 
 	batch := &pgx.Batch{}
-	batch.Queue(baseQ, itemID)
-	batch.Queue(versionsQ, itemID)
-	batch.Queue(segmentsQ, itemID)
-	batch.Queue(assetsQ, itemID)
-	batch.Queue(streamsQ, itemID)
-	batch.Queue(attachmentsQ, itemID)
-	batch.Queue(markersQ, itemID)
-	batch.Queue(entitiesQ, itemID)
+	batch.Queue(baseQ, uniqueIDs)
+	batch.Queue(versionsQ, uniqueIDs)
+	batch.Queue(segmentsQ, uniqueIDs)
+	batch.Queue(assetsQ, uniqueIDs)
+	batch.Queue(streamsQ, uniqueIDs)
+	batch.Queue(attachmentsQ, uniqueIDs)
+	batch.Queue(markersQ, uniqueIDs)
+	batch.Queue(entitiesQ, uniqueIDs)
 
 	br := r.pool.SendBatch(ctx, batch)
 	defer func() { _ = br.Close() }()
 
-	// 1. Base item + metadata + ordering.
-	var (
-		detail          ItemDetail
-		kind            string
-		releaseYear     *int16
-		premiereDate    *time.Time
-		parentalRating  *int16
-		communityRating *float32
-		addedAt         time.Time
-		seriesID        *int64
-		parentID        *int64
-		groupNum        *int32
-		itemNum         *int32
-		extRaw          []byte
-		ratingsRaw      []byte
-	)
-	err := br.QueryRow().Scan(
-		&detail.ID,
-		&detail.LibraryID,
-		&kind,
-		&detail.Title,
-		&detail.SortTitle,
-		&detail.OriginalTitle,
-		&releaseYear,
-		&premiereDate,
-		&parentalRating,
-		&communityRating,
-		&addedAt,
-		&detail.PosterBlobKey,
-		&detail.BackdropBlobKey,
-		&seriesID,
-		&parentID,
-		&groupNum,
-		&itemNum,
-		&detail.Overview,
-		&detail.Tagline,
-		&detail.Genres,
-		&detail.Tags,
-		&detail.Studios,
-		&extRaw,
-		&ratingsRaw,
-	)
+	// 1. Base items + metadata + ordering.
+	details := make(map[int64]*ItemDetail, len(uniqueIDs))
+	baseRows, err := br.Query()
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return nil, fmt.Errorf("catalog: get item detail %d: %w", itemID, err)
+		return nil, fmt.Errorf("catalog: get item details batch: %w", err)
 	}
-
-	applyScannedItemFields(
-		&detail.ItemSummary,
-		kind,
-		releaseYear,
-		premiereDate,
-		parentalRating,
-		communityRating,
-		addedAt,
-		seriesID,
-		parentID,
-		groupNum,
-		itemNum,
-	)
-	if len(detail.Tags) > 0 {
-		detail.ItemSummary.Tags = append([]string(nil), detail.Tags...)
-	}
-	if len(extRaw) > 0 {
-		var m map[string]string
-		if err := json.Unmarshal(extRaw, &m); err == nil && len(m) > 0 {
-			detail.ExternalIDs = m
+	for baseRows.Next() {
+		var (
+			detail          ItemDetail
+			kind            string
+			releaseYear     *int16
+			premiereDate    *time.Time
+			parentalRating  *int16
+			communityRating *float32
+			addedAt         time.Time
+			seriesID        *int64
+			parentID        *int64
+			groupNum        *int32
+			itemNum         *int32
+			extRaw          []byte
+			ratingsRaw      []byte
+		)
+		if err := baseRows.Scan(
+			&detail.ID,
+			&detail.LibraryID,
+			&kind,
+			&detail.Title,
+			&detail.SortTitle,
+			&detail.OriginalTitle,
+			&releaseYear,
+			&premiereDate,
+			&parentalRating,
+			&communityRating,
+			&addedAt,
+			&detail.PosterBlobKey,
+			&detail.BackdropBlobKey,
+			&seriesID,
+			&parentID,
+			&groupNum,
+			&itemNum,
+			&detail.Overview,
+			&detail.Tagline,
+			&detail.Genres,
+			&detail.Tags,
+			&detail.Studios,
+			&extRaw,
+			&ratingsRaw,
+		); err != nil {
+			baseRows.Close()
+			return nil, fmt.Errorf("catalog: scan item detail: %w", err)
 		}
-	}
-	if len(ratingsRaw) > 0 {
-		var m map[string]float32
-		if err := json.Unmarshal(ratingsRaw, &m); err == nil && len(m) > 0 {
-			detail.Ratings = m
+		applyScannedItemFields(
+			&detail.ItemSummary,
+			kind,
+			releaseYear,
+			premiereDate,
+			parentalRating,
+			communityRating,
+			addedAt,
+			seriesID,
+			parentID,
+			groupNum,
+			itemNum,
+		)
+		if len(detail.Tags) > 0 {
+			detail.ItemSummary.Tags = append([]string(nil), detail.Tags...)
 		}
+		if len(extRaw) > 0 {
+			var m map[string]string
+			if err := json.Unmarshal(extRaw, &m); err == nil && len(m) > 0 {
+				detail.ExternalIDs = m
+			}
+		}
+		if len(ratingsRaw) > 0 {
+			var m map[string]float32
+			if err := json.Unmarshal(ratingsRaw, &m); err == nil && len(m) > 0 {
+				detail.Ratings = m
+			}
+		}
+		dCopy := detail
+		details[detail.ID] = &dCopy
+	}
+	baseRows.Close()
+	if err := baseRows.Err(); err != nil {
+		return nil, fmt.Errorf("catalog: iterate item details: %w", err)
+	}
+	if len(details) == 0 {
+		_ = br.Close()
+		return map[int64]ItemDetail{}, nil
 	}
 
 	// 2. media_versions.
-	versionIdx := make(map[int64]int)
+	type verLoc struct {
+		itemID int64
+		vIdx   int
+	}
+	versionLocs := make(map[int64]verLoc)
 	vRows, err := br.Query()
 	if err != nil {
-		return nil, fmt.Errorf("catalog: load media_versions for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: load media_versions batch: %w", err)
 	}
 	for vRows.Next() {
 		var mv MediaVersion
@@ -550,18 +690,22 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 			vRows.Close()
 			return nil, fmt.Errorf("catalog: scan media_version: %w", err)
 		}
-		versionIdx[mv.ID] = len(detail.Versions)
-		detail.Versions = append(detail.Versions, mv)
+		det := details[mv.ItemID]
+		if det == nil {
+			continue
+		}
+		versionLocs[mv.ID] = verLoc{itemID: mv.ItemID, vIdx: len(det.Versions)}
+		det.Versions = append(det.Versions, mv)
 	}
 	vRows.Close()
 	if err := vRows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate media_versions for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: iterate media_versions batch: %w", err)
 	}
 
 	// 2.5. playable_segments.
 	segRows, err := br.Query()
 	if err != nil {
-		return nil, fmt.Errorf("catalog: load playable_segments for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: load playable_segments batch: %w", err)
 	}
 	for segRows.Next() {
 		var seg PlayableSegment
@@ -569,24 +713,32 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 			segRows.Close()
 			return nil, fmt.Errorf("catalog: scan playable_segment: %w", err)
 		}
-		if vIdx, ok := versionIdx[seg.VersionID]; ok {
-			detail.Versions[vIdx].Segments = append(detail.Versions[vIdx].Segments, seg)
+		if loc, ok := versionLocs[seg.VersionID]; ok {
+			det := details[loc.itemID]
+			det.Versions[loc.vIdx].Segments = append(det.Versions[loc.vIdx].Segments, seg)
 		}
 	}
 	segRows.Close()
 	if err := segRows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate playable_segments for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: iterate playable_segments batch: %w", err)
 	}
 
 	// 3. media_assets (including shared assets referenced via playable_segments).
 	type assetLoc struct {
-		vIdx int
-		aIdx int
+		itemID int64
+		vIdx   int
+		aIdx   int
+	}
+	type assetItemKey struct {
+		assetID int64
+		itemID  int64
 	}
 	assetLocs := make(map[int64][]assetLoc)
+	assetItems := make(map[int64][]int64)
+	seenAssetItem := make(map[assetItemKey]struct{})
 	aRows, err := br.Query()
 	if err != nil {
-		return nil, fmt.Errorf("catalog: load media_assets for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: load media_assets batch: %w", err)
 	}
 	for aRows.Next() {
 		var ma MediaAsset
@@ -598,59 +750,67 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 			aRows.Close()
 			return nil, fmt.Errorf("catalog: scan media_asset: %w", err)
 		}
-		vIdx, ok := versionIdx[ma.VersionID]
+		loc, ok := versionLocs[ma.VersionID]
 		if !ok {
 			continue
 		}
-		aIdx := len(detail.Versions[vIdx].Assets)
-		detail.Versions[vIdx].Assets = append(detail.Versions[vIdx].Assets, ma)
-		assetLocs[ma.ID] = append(assetLocs[ma.ID], assetLoc{vIdx: vIdx, aIdx: aIdx})
+		det := details[loc.itemID]
+		aIdx := len(det.Versions[loc.vIdx].Assets)
+		det.Versions[loc.vIdx].Assets = append(det.Versions[loc.vIdx].Assets, ma)
+		assetLocs[ma.ID] = append(assetLocs[ma.ID], assetLoc{itemID: loc.itemID, vIdx: loc.vIdx, aIdx: aIdx})
+		key := assetItemKey{assetID: ma.ID, itemID: loc.itemID}
+		if _, dup := seenAssetItem[key]; !dup {
+			seenAssetItem[key] = struct{}{}
+			assetItems[ma.ID] = append(assetItems[ma.ID], loc.itemID)
+		}
 	}
 	aRows.Close()
 	if err := aRows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate media_assets for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: iterate media_assets batch: %w", err)
 	}
 
 	// Derive primary duration from the first version (is_default DESC, id ASC) with active assets.
-	for i := range detail.Versions {
-		v := &detail.Versions[i]
-		activeByAsset := make(map[int64]int64, len(v.Assets))
-		for j := range v.Assets {
-			if v.Assets[j].Status == "active" {
-				activeByAsset[v.Assets[j].ID] = v.Assets[j].DurationMS
-			}
-		}
-		if len(activeByAsset) == 0 {
-			continue
-		}
-		var dur int64
-		if len(v.Segments) > 0 {
-			for _, seg := range v.Segments {
-				assetDur, active := activeByAsset[seg.AssetID]
-				if !active {
-					continue
-				}
-				if seg.EndMS > seg.StartMS {
-					dur += seg.EndMS - seg.StartMS
-				} else {
-					dur += assetDur
-				}
-			}
-		} else {
+	for _, det := range details {
+		for i := range det.Versions {
+			v := &det.Versions[i]
+			activeByAsset := make(map[int64]int64, len(v.Assets))
 			for j := range v.Assets {
 				if v.Assets[j].Status == "active" {
-					dur += v.Assets[j].DurationMS
+					activeByAsset[v.Assets[j].ID] = v.Assets[j].DurationMS
 				}
 			}
+			if len(activeByAsset) == 0 {
+				continue
+			}
+			var dur int64
+			if len(v.Segments) > 0 {
+				for _, seg := range v.Segments {
+					assetDur, active := activeByAsset[seg.AssetID]
+					if !active {
+						continue
+					}
+					if seg.EndMS > seg.StartMS {
+						dur += seg.EndMS - seg.StartMS
+					} else {
+						dur += assetDur
+					}
+				}
+			} else {
+				for j := range v.Assets {
+					if v.Assets[j].Status == "active" {
+						dur += v.Assets[j].DurationMS
+					}
+				}
+			}
+			det.DurationMS = dur
+			break
 		}
-		detail.DurationMS = dur
-		break
 	}
 
 	// 4. media_streams.
 	sRows, err := br.Query()
 	if err != nil {
-		return nil, fmt.Errorf("catalog: load media_streams for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: load media_streams batch: %w", err)
 	}
 	for sRows.Next() {
 		var ms MediaStream
@@ -665,20 +825,21 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 			return nil, fmt.Errorf("catalog: scan media_stream: %w", err)
 		}
 		for _, loc := range assetLocs[ms.AssetID] {
-			detail.Versions[loc.vIdx].Assets[loc.aIdx].Streams = append(
-				detail.Versions[loc.vIdx].Assets[loc.aIdx].Streams, ms,
+			det := details[loc.itemID]
+			det.Versions[loc.vIdx].Assets[loc.aIdx].Streams = append(
+				det.Versions[loc.vIdx].Assets[loc.aIdx].Streams, ms,
 			)
 		}
 	}
 	sRows.Close()
 	if err := sRows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate media_streams for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: iterate media_streams batch: %w", err)
 	}
 
 	// 5. media_attachments.
 	attRows, err := br.Query()
 	if err != nil {
-		return nil, fmt.Errorf("catalog: load media_attachments for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: load media_attachments batch: %w", err)
 	}
 	for attRows.Next() {
 		var att MediaAttachment
@@ -687,20 +848,21 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 			return nil, fmt.Errorf("catalog: scan media_attachment: %w", err)
 		}
 		for _, loc := range assetLocs[att.AssetID] {
-			detail.Versions[loc.vIdx].Assets[loc.aIdx].Attachments = append(
-				detail.Versions[loc.vIdx].Assets[loc.aIdx].Attachments, att,
+			det := details[loc.itemID]
+			det.Versions[loc.vIdx].Assets[loc.aIdx].Attachments = append(
+				det.Versions[loc.vIdx].Assets[loc.aIdx].Attachments, att,
 			)
 		}
 	}
 	attRows.Close()
 	if err := attRows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate media_attachments for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: iterate media_attachments batch: %w", err)
 	}
 
 	// 6. media_markers.
 	mRows, err := br.Query()
 	if err != nil {
-		return nil, fmt.Errorf("catalog: load media_markers for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: load media_markers batch: %w", err)
 	}
 	for mRows.Next() {
 		var mm MediaMarker
@@ -708,37 +870,49 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 			mRows.Close()
 			return nil, fmt.Errorf("catalog: scan media_marker: %w", err)
 		}
-		detail.Markers = append(detail.Markers, mm)
+		for _, itemID := range assetItems[mm.AssetID] {
+			if det := details[itemID]; det != nil {
+				det.Markers = append(det.Markers, mm)
+			}
+		}
 	}
 	mRows.Close()
 	if err := mRows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate media_markers for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: iterate media_markers batch: %w", err)
 	}
 
 	// 7. item_entities.
 	eRows, err := br.Query()
 	if err != nil {
-		return nil, fmt.Errorf("catalog: load item_entities for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: load item_entities batch: %w", err)
 	}
 	for eRows.Next() {
+		var itemID int64
 		var ec EntityCredit
 		if err := eRows.Scan(
-			&ec.EntityID, &ec.Kind, &ec.Name, &ec.Role, &ec.CharacterName, &ec.SortOrder, &ec.ImageBlobKey,
+			&itemID, &ec.EntityID, &ec.Kind, &ec.Name, &ec.Role, &ec.CharacterName, &ec.SortOrder, &ec.ImageBlobKey,
 		); err != nil {
 			eRows.Close()
 			return nil, fmt.Errorf("catalog: scan item_entity: %w", err)
 		}
-		detail.Entities = append(detail.Entities, ec)
+		if det := details[itemID]; det != nil {
+			det.Entities = append(det.Entities, ec)
+		}
 	}
 	eRows.Close()
 	if err := eRows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate item_entities for item %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: iterate item_entities batch: %w", err)
 	}
 
 	if err := br.Close(); err != nil {
-		return nil, fmt.Errorf("catalog: close item detail batch %d: %w", detail.ID, err)
+		return nil, fmt.Errorf("catalog: close item details batch: %w", err)
 	}
-	return &detail, nil
+
+	out := make(map[int64]ItemDetail, len(details))
+	for id, det := range details {
+		out[id] = *det
+	}
+	return out, nil
 }
 
 // QueryLibraryFallback serves single-library browse queries directly from normalized
@@ -766,6 +940,42 @@ func (r *PGRepository) QueryLibraryFallback(
 		limit = 0
 	}
 
+	selectSQL, args := buildLibraryFallbackQuery(access, libraryID, kind, sortBy, desc, offset, limit)
+
+	rows, err := r.pool.Query(ctx, selectSQL, args...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("catalog: fallback query library %d: %w", libraryID, err)
+	}
+	defer rows.Close()
+
+	var (
+		items []ItemSummary
+		total int
+	)
+	for rows.Next() {
+		it, rowTotal, hasItem, err := scanPagedItemSummaryWithUserRow(rows)
+		if err != nil {
+			return nil, 0, fmt.Errorf("catalog: scan fallback item: %w", err)
+		}
+		total = rowTotal
+		if hasItem {
+			items = append(items, it)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
+}
+
+func buildLibraryFallbackQuery(
+	access UserAccess,
+	libraryID int64,
+	kind ItemKind,
+	sortBy SortField,
+	desc bool,
+	offset, limit int,
+) (string, []any) {
 	var conds []string
 	var args []any
 	addArg := func(v any) string {
@@ -796,103 +1006,22 @@ func (r *PGRepository) QueryLibraryFallback(
 
 	selectSQL := fmt.Sprintf(`
 		WITH matched AS (
-			SELECT
-				ci.id,
-				ci.sort_title,
-				ci.added_at,
-				ci.premiere_date,
-				ci.release_year,
-				ci.community_rating
+			SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
 			FROM catalog_items ci
 			%s
 			WHERE %s
 		),
-		counted AS (
-			SELECT COUNT(*)::int AS total_count FROM matched
-		),
+		counted AS (SELECT COUNT(*)::int AS total_count FROM matched),
 		page AS (
-			SELECT
-				ci.id,
-				ROW_NUMBER() OVER (ORDER BY %s) AS rn
+			SELECT ci.id, ROW_NUMBER() OVER (ORDER BY %s) AS rn
 			FROM matched ci
 			ORDER BY %s
 			LIMIT %s OFFSET %s
 		),
-		page_durations AS (
-			SELECT DISTINCT ON (mv.item_id)
-				mv.item_id,
-				SUM(ma.duration_ms)::bigint AS duration_ms
-			FROM page p
-			JOIN media_versions mv ON mv.item_id = p.id
-			JOIN media_assets ma ON ma.version_id = mv.id AND ma.status = 'active'
-			GROUP BY mv.item_id, mv.id, mv.is_default
-			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
-		)
-		SELECT
-			c.total_count,
-			ci.id,
-			COALESCE(ci.library_id, 0),
-			COALESCE(ci.kind, ''),
-			COALESCE(ci.title, ''),
-			COALESCE(ci.sort_title, ''),
-			COALESCE(ci.original_title, ''),
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
-			COALESCE(dur.duration_ms, 0) AS duration_ms,
-			co.series_id,
-			co.parent_id,
-			co.group_num,
-			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags,
-			COALESCE(uis.watched, FALSE),
-			COALESCE(uis.position_ms, 0),
-			COALESCE(uis.play_count, 0),
-			COALESCE(uis.favorite, FALSE),
-			uis.last_played_at
-		FROM counted c
-		LEFT JOIN page p ON TRUE
-		LEFT JOIN catalog_items ci ON ci.id = p.id
-		LEFT JOIN libraries l ON l.id = ci.library_id
-		LEFT JOIN catalog_orderings co
-			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-		LEFT JOIN catalog_metadata cm
-			ON cm.item_id = ci.id
-		LEFT JOIN user_item_state uis
-			ON uis.item_id = ci.id AND uis.user_id = %s
-		LEFT JOIN page_durations dur
-			ON dur.item_id = ci.id
-		ORDER BY p.rn ASC NULLS LAST
-	`, matchedMetaJoin, whereSQL, orderSQL, orderSQL, limitArg, offsetArg, userArg)
-
-	rows, err := r.pool.Query(ctx, selectSQL, args...)
-	if err != nil {
-		return nil, 0, fmt.Errorf("catalog: fallback query library %d: %w", libraryID, err)
-	}
-	defer rows.Close()
-
-	var (
-		items []ItemSummary
-		total int
-	)
-	for rows.Next() {
-		it, rowTotal, hasItem, err := scanPagedItemSummaryWithUserRow(rows)
-		if err != nil {
-			return nil, 0, fmt.Errorf("catalog: scan fallback item: %w", err)
-		}
-		total = rowTotal
-		if hasItem {
-			items = append(items, it)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-	return items, total, nil
+		%s
+		`+countedPageWithUserTailFmt,
+		matchedMetaJoin, whereSQL, orderSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE, userArg)
+	return selectSQL, args
 }
 
 // QueryHomeFallback serves Home Resume, NextUp, and Latest sections directly from
@@ -938,6 +1067,28 @@ func (r *PGRepository) QueryHomeFallback(
 }
 
 func (r *PGRepository) queryHomeResume(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+	selectSQL, args := buildHomeResumeQuery(access, libraryIDs, limit)
+	rows, err := r.pool.Query(ctx, selectSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: home fallback resume: %w", err)
+	}
+	defer rows.Close()
+
+	var items []ItemSummary
+	for rows.Next() {
+		it, err := scanItemSummaryWithUserRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: scan home fallback resume: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (string, []any) {
 	var args []any
 	addArg := func(v any) string {
 		args = append(args, v)
@@ -967,12 +1118,7 @@ func (r *PGRepository) queryHomeResume(ctx context.Context, access UserAccess, l
 	selectSQL := fmt.Sprintf(`
 		WITH page AS (
 			SELECT
-				ci.id,
-				uis.watched,
-				uis.position_ms,
-				uis.play_count,
-				uis.favorite,
-				uis.last_played_at,
+				ci.id, uis.watched, uis.position_ms, uis.play_count, uis.favorite, uis.last_played_at,
 				ROW_NUMBER() OVER (ORDER BY uis.last_played_at DESC NULLS LAST, ci.id DESC) AS rn
 			FROM user_item_state uis
 			JOIN catalog_items ci ON ci.id = uis.item_id
@@ -981,56 +1127,24 @@ func (r *PGRepository) queryHomeResume(ctx context.Context, access UserAccess, l
 			ORDER BY uis.last_played_at DESC NULLS LAST, ci.id DESC
 			LIMIT %s
 		),
-		page_durations AS (
-			SELECT DISTINCT ON (mv.item_id)
-				mv.item_id,
-				SUM(ma.duration_ms)::bigint AS duration_ms
-			FROM page p
-			JOIN media_versions mv ON mv.item_id = p.id
-			JOIN media_assets ma ON ma.version_id = mv.id AND ma.status = 'active'
-			GROUP BY mv.item_id, mv.id, mv.is_default
-			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
-		)
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			ci.title,
-			ci.sort_title,
-			ci.original_title,
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
-			COALESCE(dur.duration_ms, 0) AS duration_ms,
-			co.series_id,
-			co.parent_id,
-			co.group_num,
-			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags,
-			p.watched,
-			p.position_ms,
-			p.play_count,
-			p.favorite,
-			p.last_played_at
+		%s
+		SELECT `+itemSummarySelectCols+`, p.watched, p.position_ms, p.play_count, p.favorite, p.last_played_at
 		FROM page p
 		JOIN catalog_items ci ON ci.id = p.id
 		JOIN libraries l ON l.id = ci.library_id
-		LEFT JOIN catalog_orderings co
-			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-		LEFT JOIN catalog_metadata cm
-			ON cm.item_id = ci.id
-		LEFT JOIN page_durations dur
-			ON dur.item_id = ci.id
+		LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
+		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC
-	`, strings.Join(conds, " AND "), limitArg)
+	`, strings.Join(conds, " AND "), limitArg, pageDurationsCTE)
+	return selectSQL, args
+}
 
+func (r *PGRepository) queryHomeLatest(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+	selectSQL, args := buildHomeLatestQuery(access, libraryIDs, limit)
 	rows, err := r.pool.Query(ctx, selectSQL, args...)
 	if err != nil {
-		return nil, fmt.Errorf("catalog: home fallback resume: %w", err)
+		return nil, fmt.Errorf("catalog: home fallback latest: %w", err)
 	}
 	defer rows.Close()
 
@@ -1038,7 +1152,7 @@ func (r *PGRepository) queryHomeResume(ctx context.Context, access UserAccess, l
 	for rows.Next() {
 		it, err := scanItemSummaryWithUserRow(rows)
 		if err != nil {
-			return nil, fmt.Errorf("catalog: scan home fallback resume: %w", err)
+			return nil, fmt.Errorf("catalog: scan home fallback latest: %w", err)
 		}
 		items = append(items, it)
 	}
@@ -1048,7 +1162,7 @@ func (r *PGRepository) queryHomeResume(ctx context.Context, access UserAccess, l
 	return items, nil
 }
 
-func (r *PGRepository) queryHomeLatest(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+func buildHomeLatestQuery(access UserAccess, libraryIDs []int64, limit int) (string, []any) {
 	var args []any
 	addArg := func(v any) string {
 		args = append(args, v)
@@ -1076,67 +1190,24 @@ func (r *PGRepository) queryHomeLatest(ctx context.Context, access UserAccess, l
 
 	selectSQL := fmt.Sprintf(`
 		WITH page AS (
-			SELECT
-				ci.id,
-				ROW_NUMBER() OVER (ORDER BY ci.added_at DESC, ci.id DESC) AS rn
+			SELECT ci.id, ROW_NUMBER() OVER (ORDER BY ci.added_at DESC, ci.id DESC) AS rn
 			FROM catalog_items ci
 			%s
 			WHERE %s
 			ORDER BY ci.added_at DESC, ci.id DESC
 			LIMIT %s
 		),
-		page_durations AS (
-			SELECT DISTINCT ON (mv.item_id)
-				mv.item_id,
-				SUM(ma.duration_ms)::bigint AS duration_ms
-			FROM page p
-			JOIN media_versions mv ON mv.item_id = p.id
-			JOIN media_assets ma ON ma.version_id = mv.id AND ma.status = 'active'
-			GROUP BY mv.item_id, mv.id, mv.is_default
-			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
-		)
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			ci.title,
-			ci.sort_title,
-			ci.original_title,
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
-			COALESCE(dur.duration_ms, 0) AS duration_ms,
-			co.series_id,
-			co.parent_id,
-			co.group_num,
-			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags,
-			COALESCE(uis.watched, FALSE),
-			COALESCE(uis.position_ms, 0),
-			COALESCE(uis.play_count, 0),
-			COALESCE(uis.favorite, FALSE),
-			uis.last_played_at
-		FROM page p
-		JOIN catalog_items ci ON ci.id = p.id
-		JOIN libraries l ON l.id = ci.library_id
-		LEFT JOIN catalog_orderings co
-			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-		LEFT JOIN catalog_metadata cm
-			ON cm.item_id = ci.id
-		LEFT JOIN user_item_state uis
-			ON uis.item_id = ci.id AND uis.user_id = %s
-		LEFT JOIN page_durations dur
-			ON dur.item_id = ci.id
-		ORDER BY p.rn ASC
-	`, pageMetaJoin, strings.Join(conds, " AND "), limitArg, userArg)
+		%s
+		`+pageItemWithUserTailFmt,
+		pageMetaJoin, strings.Join(conds, " AND "), limitArg, pageDurationsCTE, userArg)
+	return selectSQL, args
+}
 
+func (r *PGRepository) queryHomeNextUp(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+	selectSQL, args := buildHomeNextUpQuery(access, libraryIDs, limit)
 	rows, err := r.pool.Query(ctx, selectSQL, args...)
 	if err != nil {
-		return nil, fmt.Errorf("catalog: home fallback latest: %w", err)
+		return nil, fmt.Errorf("catalog: home fallback next up: %w", err)
 	}
 	defer rows.Close()
 
@@ -1144,7 +1215,7 @@ func (r *PGRepository) queryHomeLatest(ctx context.Context, access UserAccess, l
 	for rows.Next() {
 		it, err := scanItemSummaryWithUserRow(rows)
 		if err != nil {
-			return nil, fmt.Errorf("catalog: scan home fallback latest: %w", err)
+			return nil, fmt.Errorf("catalog: scan home fallback next up: %w", err)
 		}
 		items = append(items, it)
 	}
@@ -1154,7 +1225,7 @@ func (r *PGRepository) queryHomeLatest(ctx context.Context, access UserAccess, l
 	return items, nil
 }
 
-func (r *PGRepository) queryHomeNextUp(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (string, []any) {
 	var args []any
 	addArg := func(v any) string {
 		args = append(args, v)
@@ -1240,36 +1311,8 @@ func (r *PGRepository) queryHomeNextUp(ctx context.Context, access UserAccess, l
 			ORDER BY nc.series_last_played_at DESC NULLS LAST, nc.series_id ASC, nc.id ASC
 			LIMIT %s
 		),
-		page_durations AS (
-			SELECT DISTINCT ON (mv.item_id)
-				mv.item_id,
-				SUM(ma.duration_ms)::bigint AS duration_ms
-			FROM page p
-			JOIN media_versions mv ON mv.item_id = p.id
-			JOIN media_assets ma ON ma.version_id = mv.id AND ma.status = 'active'
-			GROUP BY mv.item_id, mv.id, mv.is_default
-			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
-		)
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			ci.title,
-			ci.sort_title,
-			ci.original_title,
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
-			COALESCE(dur.duration_ms, 0) AS duration_ms,
-			co.series_id,
-			co.parent_id,
-			co.group_num,
-			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags,
+		%s
+		SELECT `+itemSummarySelectCols+`,
 			FALSE AS watched,
 			0::bigint AS position_ms,
 			COALESCE(uis.play_count, 0) AS play_count,
@@ -1278,34 +1321,13 @@ func (r *PGRepository) queryHomeNextUp(ctx context.Context, access UserAccess, l
 		FROM page p
 		JOIN catalog_items ci ON ci.id = p.id
 		JOIN libraries l ON l.id = ci.library_id
-		LEFT JOIN catalog_orderings co
-			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+		LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
 		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
-		LEFT JOIN user_item_state uis
-			ON uis.item_id = ci.id AND uis.user_id = %s
-		LEFT JOIN page_durations dur
-			ON dur.item_id = ci.id
+		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s
+		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC
-	`, userArg, libsArg, epFilterSQL, seriesFilterSQL, userArg, libsArg, epFilterSQL, limitArg, userArg)
-
-	rows, err := r.pool.Query(ctx, selectSQL, args...)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: home fallback next up: %w", err)
-	}
-	defer rows.Close()
-
-	var items []ItemSummary
-	for rows.Next() {
-		it, err := scanItemSummaryWithUserRow(rows)
-		if err != nil {
-			return nil, fmt.Errorf("catalog: scan home fallback next up: %w", err)
-		}
-		items = append(items, it)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	`, userArg, libsArg, epFilterSQL, seriesFilterSQL, userArg, libsArg, epFilterSQL, limitArg, pageDurationsCTE, userArg)
+	return selectSQL, args
 }
 
 // QueryLongTail executes arbitrary multi-facet queries (genre, tags, person/entity,
@@ -1315,6 +1337,38 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 	if err := r.ensurePool(); err != nil {
 		return nil, 0, err
 	}
+	selectSQL, args, ok := buildLongTailQuery(access, filter)
+	if !ok {
+		return nil, 0, nil
+	}
+
+	rows, err := r.pool.Query(ctx, selectSQL, args...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("catalog: long-tail query: %w", err)
+	}
+	defer rows.Close()
+
+	var (
+		items []ItemSummary
+		total int
+	)
+	for rows.Next() {
+		it, rowTotal, hasItem, err := scanPagedItemSummaryWithUserRow(rows)
+		if err != nil {
+			return nil, 0, fmt.Errorf("catalog: scan long-tail item: %w", err)
+		}
+		total = rowTotal
+		if hasItem {
+			items = append(items, it)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
+}
+
+func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any, bool) {
 	if filter.Offset < 0 {
 		filter.Offset = 0
 	}
@@ -1331,14 +1385,14 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 			}
 		}
 		if len(allowedLibs) == 0 {
-			return nil, 0, nil
+			return "", nil, false
 		}
 	} else if !access.AllLibraries {
 		for id := range access.AllowedLibraries {
 			allowedLibs = append(allowedLibs, id)
 		}
 		if len(allowedLibs) == 0 {
-			return nil, 0, nil
+			return "", nil, false
 		}
 	}
 
@@ -1373,15 +1427,17 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 		p := addArg(blockedTags)
 		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
-	if len(filter.Genres) > 0 {
+	if genres := normalizeBlockedTagsLower(filter.Genres); len(genres) > 0 {
 		needMetaJoin = true
 		requireMetaRow = true
-		conds = append(conds, fmt.Sprintf("cm.genres && %s::text[]", addArg(filter.Genres)))
+		p := addArg(genres)
+		conds = append(conds, fmt.Sprintf("EXISTS (SELECT 1 FROM unnest(cm.genres) AS g WHERE lower(g) = ANY(%s::text[]))", p))
 	}
-	if len(filter.Tags) > 0 {
+	if tags := normalizeBlockedTagsLower(filter.Tags); len(tags) > 0 {
 		needMetaJoin = true
 		requireMetaRow = true
-		conds = append(conds, fmt.Sprintf("cm.tags && %s::text[]", addArg(filter.Tags)))
+		p := addArg(tags)
+		conds = append(conds, fmt.Sprintf("EXISTS (SELECT 1 FROM unnest(cm.tags) AS t WHERE lower(t) = ANY(%s::text[]))", p))
 	}
 	if filter.EntityID != 0 {
 		conds = append(conds, fmt.Sprintf(
@@ -1394,6 +1450,17 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 	}
 	if filter.YearMax != nil {
 		conds = append(conds, fmt.Sprintf("ci.release_year <= %s", addArg(*filter.YearMax)))
+	}
+	if len(filter.Years) > 0 {
+		conds = append(conds, fmt.Sprintf("ci.release_year = ANY(%s::smallint[])", addArg(filter.Years)))
+	}
+	if prefix := strings.TrimSpace(filter.NameStartsWith); prefix != "" {
+		if prefix == "#" {
+			conds = append(conds, `COALESCE(NULLIF(btrim(ci.sort_title), ''), btrim(ci.title)) ~ '^[^[:alpha:]]'`)
+		} else {
+			p := addArg(escapeILIKE(prefix) + "%")
+			conds = append(conds, fmt.Sprintf(`(ci.title ILIKE %s ESCAPE '\' OR ci.sort_title ILIKE %s ESCAPE '\')`, p, p))
+		}
 	}
 	if filter.Codec != "" || filter.MinHeight > 0 || filter.MaxHeight > 0 {
 		var streamConds []string
@@ -1409,10 +1476,20 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 		}
 		conds = append(conds, fmt.Sprintf(`EXISTS (
 			SELECT 1
-			FROM media_versions mv
-			JOIN media_assets ma ON ma.version_id = mv.id AND ma.status = 'active'
+			FROM (
+				SELECT ps.asset_id
+				FROM media_versions mv
+				JOIN playable_segments ps ON ps.version_id = mv.id
+				WHERE mv.item_id = ci.id
+				UNION ALL
+				SELECT ma.id AS asset_id
+				FROM media_versions mv
+				JOIN media_assets ma ON ma.version_id = mv.id
+				WHERE mv.item_id = ci.id
+			) va
+			JOIN media_assets ma ON ma.id = va.asset_id AND ma.status = 'active'
 			JOIN media_streams ms ON ms.asset_id = ma.id
-			WHERE mv.item_id = ci.id AND %s
+			WHERE %s
 		)`, strings.Join(streamConds, " AND ")))
 	}
 
@@ -1457,103 +1534,22 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 
 	selectSQL := fmt.Sprintf(`
 		WITH matched AS (
-			SELECT
-				ci.id,
-				ci.sort_title,
-				ci.added_at,
-				ci.premiere_date,
-				ci.release_year,
-				ci.community_rating
+			SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
 			FROM catalog_items ci
 			%s
 			WHERE %s
 		),
-		counted AS (
-			SELECT COUNT(*)::int AS total_count FROM matched
-		),
+		counted AS (SELECT COUNT(*)::int AS total_count FROM matched),
 		page AS (
-			SELECT
-				ci.id,
-				ROW_NUMBER() OVER (ORDER BY %s) AS rn
+			SELECT ci.id, ROW_NUMBER() OVER (ORDER BY %s) AS rn
 			FROM matched ci
 			ORDER BY %s
 			LIMIT %s OFFSET %s
 		),
-		page_durations AS (
-			SELECT DISTINCT ON (mv.item_id)
-				mv.item_id,
-				SUM(ma.duration_ms)::bigint AS duration_ms
-			FROM page p
-			JOIN media_versions mv ON mv.item_id = p.id
-			JOIN media_assets ma ON ma.version_id = mv.id AND ma.status = 'active'
-			GROUP BY mv.item_id, mv.id, mv.is_default
-			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
-		)
-		SELECT
-			c.total_count,
-			ci.id,
-			COALESCE(ci.library_id, 0),
-			COALESCE(ci.kind, ''),
-			COALESCE(ci.title, ''),
-			COALESCE(ci.sort_title, ''),
-			COALESCE(ci.original_title, ''),
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
-			COALESCE(dur.duration_ms, 0) AS duration_ms,
-			co.series_id,
-			co.parent_id,
-			co.group_num,
-			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags,
-			COALESCE(uis.watched, FALSE),
-			COALESCE(uis.position_ms, 0),
-			COALESCE(uis.play_count, 0),
-			COALESCE(uis.favorite, FALSE),
-			uis.last_played_at
-		FROM counted c
-		LEFT JOIN page p ON TRUE
-		LEFT JOIN catalog_items ci ON ci.id = p.id
-		LEFT JOIN libraries l ON l.id = ci.library_id
-		LEFT JOIN catalog_orderings co
-			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-		LEFT JOIN catalog_metadata cm
-			ON cm.item_id = ci.id
-		LEFT JOIN user_item_state uis
-			ON uis.item_id = ci.id AND uis.user_id = %s
-		LEFT JOIN page_durations dur
-			ON dur.item_id = ci.id
-		ORDER BY p.rn ASC NULLS LAST
-	`, strings.Join(matchedJoins, "\n\t\t\t"), whereSQL, orderSQL, orderSQL, limitArg, offsetArg, userArg)
-
-	rows, err := r.pool.Query(ctx, selectSQL, args...)
-	if err != nil {
-		return nil, 0, fmt.Errorf("catalog: long-tail query: %w", err)
-	}
-	defer rows.Close()
-
-	var (
-		items []ItemSummary
-		total int
-	)
-	for rows.Next() {
-		it, rowTotal, hasItem, err := scanPagedItemSummaryWithUserRow(rows)
-		if err != nil {
-			return nil, 0, fmt.Errorf("catalog: scan long-tail item: %w", err)
-		}
-		total = rowTotal
-		if hasItem {
-			items = append(items, it)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-	return items, total, nil
+		%s
+		`+countedPageWithUserTailFmt,
+		strings.Join(matchedJoins, "\n\t\t\t"), whereSQL, orderSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE, userArg)
+	return selectSQL, args, true
 }
 
 // QuerySearchFallback performs case-insensitive ILIKE search on title and original_title
@@ -1674,58 +1670,12 @@ func buildSearchFallbackQuery(
 				ci.id ASC
 			LIMIT %s
 		),
-		page_durations AS (
-			SELECT DISTINCT ON (mv.item_id)
-				mv.item_id,
-				SUM(ma.duration_ms)::bigint AS duration_ms
-			FROM page p
-			JOIN media_versions mv ON mv.item_id = p.id
-			JOIN media_assets ma ON ma.version_id = mv.id AND ma.status = 'active'
-			GROUP BY mv.item_id, mv.id, mv.is_default
-			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
-		)
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			ci.title,
-			ci.sort_title,
-			ci.original_title,
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
-			COALESCE(dur.duration_ms, 0) AS duration_ms,
-			co.series_id,
-			co.parent_id,
-			co.group_num,
-			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags,
-			COALESCE(uis.watched, FALSE),
-			COALESCE(uis.position_ms, 0),
-			COALESCE(uis.play_count, 0),
-			COALESCE(uis.favorite, FALSE),
-			uis.last_played_at
-		FROM page p
-		JOIN catalog_items ci ON ci.id = p.id
-		JOIN libraries l ON l.id = ci.library_id
-		LEFT JOIN catalog_orderings co
-			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-		LEFT JOIN catalog_metadata cm
-			ON cm.item_id = ci.id
-		LEFT JOIN user_item_state uis
-			ON uis.item_id = ci.id AND uis.user_id = %s
-		LEFT JOIN page_durations dur
-			ON dur.item_id = ci.id
-		ORDER BY p.rn ASC
-	`,
+		%s
+		`+pageItemWithUserTailFmt,
 		exactArg, exactArg, prefixArg, prefixArg,
 		pageMetaJoin, strings.Join(conds, " AND "),
 		exactArg, exactArg, prefixArg, prefixArg,
-		limitArg, userArg,
+		limitArg, pageDurationsCTE, userArg,
 	)
 	return selectSQL, args
 }
@@ -1814,6 +1764,34 @@ func (r *PGRepository) querySeriesChildren(
 	childKind ItemKind,
 	byParentOnly bool,
 ) ([]ItemSummary, error) {
+	selectSQL, args := buildSeriesChildrenQuery(access, libraryID, parentOrSeriesID, childKind, byParentOnly)
+	rows, err := r.pool.Query(ctx, selectSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: series drilldown fallback: %w", err)
+	}
+	defer rows.Close()
+
+	var items []ItemSummary
+	for rows.Next() {
+		it, err := scanItemSummaryWithUserRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: scan series drilldown fallback item: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func buildSeriesChildrenQuery(
+	access UserAccess,
+	libraryID int64,
+	parentOrSeriesID int64,
+	childKind ItemKind,
+	byParentOnly bool,
+) (string, []any) {
 	var args []any
 	addArg := func(v any) string {
 		args = append(args, v)
@@ -1847,83 +1825,17 @@ func (r *PGRepository) querySeriesChildren(
 
 	selectSQL := fmt.Sprintf(`
 		WITH page AS (
-			SELECT
-				ci.id,
-				ROW_NUMBER() OVER (ORDER BY co.group_num ASC, co.item_num ASC, ci.id ASC) AS rn
+			SELECT ci.id, ROW_NUMBER() OVER (ORDER BY co.group_num ASC, co.item_num ASC, ci.id ASC) AS rn
 			FROM catalog_items ci
 			JOIN libraries l ON l.id = ci.library_id
-			JOIN catalog_orderings co
-				ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+			JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
 			%s
 			WHERE %s
 		),
-		page_durations AS (
-			SELECT DISTINCT ON (mv.item_id)
-				mv.item_id,
-				SUM(ma.duration_ms)::bigint AS duration_ms
-			FROM page p
-			JOIN media_versions mv ON mv.item_id = p.id
-			JOIN media_assets ma ON ma.version_id = mv.id AND ma.status = 'active'
-			GROUP BY mv.item_id, mv.id, mv.is_default
-			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
-		)
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			ci.title,
-			ci.sort_title,
-			ci.original_title,
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
-			COALESCE(dur.duration_ms, 0) AS duration_ms,
-			co.series_id,
-			co.parent_id,
-			co.group_num,
-			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags,
-			COALESCE(uis.watched, FALSE),
-			COALESCE(uis.position_ms, 0),
-			COALESCE(uis.play_count, 0),
-			COALESCE(uis.favorite, FALSE),
-			uis.last_played_at
-		FROM page p
-		JOIN catalog_items ci ON ci.id = p.id
-		JOIN libraries l ON l.id = ci.library_id
-		LEFT JOIN catalog_orderings co
-			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-		LEFT JOIN catalog_metadata cm
-			ON cm.item_id = ci.id
-		LEFT JOIN user_item_state uis
-			ON uis.item_id = ci.id AND uis.user_id = %s
-		LEFT JOIN page_durations dur
-			ON dur.item_id = ci.id
-		ORDER BY p.rn ASC
-	`, pageMetaJoin, strings.Join(conds, " AND "), userArg)
-
-	rows, err := r.pool.Query(ctx, selectSQL, args...)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: series drilldown fallback: %w", err)
-	}
-	defer rows.Close()
-
-	var items []ItemSummary
-	for rows.Next() {
-		it, err := scanItemSummaryWithUserRow(rows)
-		if err != nil {
-			return nil, fmt.Errorf("catalog: scan series drilldown fallback item: %w", err)
-		}
-		items = append(items, it)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+		%s
+		`+pageItemWithUserTailFmt,
+		pageMetaJoin, strings.Join(conds, " AND "), pageDurationsCTE, userArg)
+	return selectSQL, args
 }
 
 // QueryItemSummaryFallback loads a single compact ItemSummary directly from PostgreSQL 17
@@ -1949,57 +1861,32 @@ func (r *PGRepository) QueryItemSummaryFallback(
 	return it, nil
 }
 
+const itemSummaryRawSQL = `
+	WITH item_durations AS (
+		SELECT DISTINCT ON (vps.item_id)
+			vps.item_id,
+			vps.duration_ms
+		FROM v_version_playable_summary vps
+		WHERE vps.item_id = $1
+		ORDER BY vps.item_id, vps.is_default DESC, vps.version_id ASC
+	)
+	SELECT ` + itemSummarySelectCols + `,
+		COALESCE(uis.watched, FALSE),
+		COALESCE(uis.position_ms, 0),
+		COALESCE(uis.play_count, 0),
+		COALESCE(uis.favorite, FALSE),
+		uis.last_played_at
+	FROM catalog_items ci
+	JOIN libraries l ON l.id = ci.library_id
+	LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+	LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
+	LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = $2
+	LEFT JOIN item_durations dur ON dur.item_id = ci.id
+	WHERE ci.id = $1
+`
+
 func (r *PGRepository) loadItemSummaryRaw(ctx context.Context, userID, itemID int64) (ItemSummary, error) {
-	const q = `
-		WITH item_durations AS (
-			SELECT DISTINCT ON (mv.item_id)
-				mv.item_id,
-				SUM(ma.duration_ms)::bigint AS duration_ms
-			FROM media_versions mv
-			JOIN media_assets ma
-				ON ma.version_id = mv.id AND ma.status = 'active'
-			WHERE mv.item_id = $1
-			GROUP BY mv.item_id, mv.id, mv.is_default
-			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
-		)
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			ci.title,
-			ci.sort_title,
-			ci.original_title,
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
-			COALESCE(dur.duration_ms, 0) AS duration_ms,
-			co.series_id,
-			co.parent_id,
-			co.group_num,
-			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags,
-			COALESCE(uis.watched, FALSE),
-			COALESCE(uis.position_ms, 0),
-			COALESCE(uis.play_count, 0),
-			COALESCE(uis.favorite, FALSE),
-			uis.last_played_at
-		FROM catalog_items ci
-		JOIN libraries l ON l.id = ci.library_id
-		LEFT JOIN catalog_orderings co
-			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-		LEFT JOIN catalog_metadata cm
-			ON cm.item_id = ci.id
-		LEFT JOIN user_item_state uis
-			ON uis.item_id = ci.id AND uis.user_id = $2
-		LEFT JOIN item_durations dur
-			ON dur.item_id = ci.id
-		WHERE ci.id = $1
-	`
-	row := r.pool.QueryRow(ctx, q, itemID, userID)
+	row := r.pool.QueryRow(ctx, itemSummaryRawSQL, itemID, userID)
 	it, err := scanItemSummaryWithUserRow(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

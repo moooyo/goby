@@ -175,13 +175,23 @@ func (a *Adapter) projectItems(
 	fields requestedFields,
 ) []baseItemDto {
 	out := make([]baseItemDto, 0, len(items))
-	hydrate := fields.needsDetailHydration() && a.catalog != nil
+	if len(items) == 0 {
+		return out
+	}
+	var details map[int64]catalog.ItemDetail
+	if fields.needsDetailHydration() && a.catalog != nil {
+		ids := make([]int64, len(items))
+		for i := range items {
+			ids[i] = items[i].ID
+		}
+		if batch, err := a.catalog.GetDetails(ctx, access, ids); err == nil {
+			details = batch
+		}
+	}
 	for i := range items {
-		if hydrate {
-			if detail, err := a.catalog.GetDetail(ctx, access, items[i].ID); err == nil && detail != nil {
-				out = append(out, a.toBaseItemDtoFromDetail(ctx, detail, fields))
-				continue
-			}
+		if detail, ok := details[items[i].ID]; ok {
+			out = append(out, a.toBaseItemDtoFromDetail(ctx, &detail, fields))
+			continue
 		}
 		out = append(out, a.toBaseItemDtoFromSummary(&items[i], fields))
 	}
@@ -679,6 +689,8 @@ func parseItemListFilter(r *http.Request) (itemListFilter, error) {
 	return f, nil
 }
 
+const embyBrowseChunkSize = 256
+
 func (a *Adapter) applyItemListFilter(
 	ctx context.Context,
 	access catalog.UserAccess,
@@ -689,7 +701,7 @@ func (a *Adapter) applyItemListFilter(
 		return items
 	}
 	prefixLower := strings.ToLower(f.nameStartsWith)
-	out := make([]catalog.ItemSummary, 0, len(items))
+	candidates := make([]catalog.ItemSummary, 0, len(items))
 	for _, it := range items {
 		if f.wantPlayed != nil && it.UserState.Watched != *f.wantPlayed {
 			continue
@@ -705,10 +717,43 @@ func (a *Adapter) applyItemListFilter(
 		if prefixLower != "" && !matchesNameStartsWith(it, prefixLower) {
 			continue
 		}
-		if len(f.genres) > 0 && !a.matchesItemGenres(ctx, access, it.ID, f.genres) {
+		candidates = append(candidates, it)
+	}
+	if len(f.genres) == 0 || len(candidates) == 0 {
+		return candidates
+	}
+	return a.filterByGenresBatch(ctx, access, candidates, f.genres)
+}
+
+func (a *Adapter) filterByGenresBatch(
+	ctx context.Context,
+	access catalog.UserAccess,
+	candidates []catalog.ItemSummary,
+	wantGenres []string,
+) []catalog.ItemSummary {
+	if len(wantGenres) == 0 || len(candidates) == 0 {
+		return candidates
+	}
+	if a.catalog == nil {
+		return nil
+	}
+	out := make([]catalog.ItemSummary, 0, len(candidates))
+	for start := 0; start < len(candidates); start += embyBrowseChunkSize {
+		end := min(start+embyBrowseChunkSize, len(candidates))
+		chunk := candidates[start:end]
+		ids := make([]int64, len(chunk))
+		for i := range chunk {
+			ids[i] = chunk[i].ID
+		}
+		details, err := a.catalog.GetDetails(ctx, access, ids)
+		if err != nil {
 			continue
 		}
-		out = append(out, it)
+		for i := range chunk {
+			if det, ok := details[chunk[i].ID]; ok && detailMatchesGenres(&det, wantGenres) {
+				out = append(out, chunk[i])
+			}
+		}
 	}
 	return out
 }
@@ -734,12 +779,8 @@ func matchesNameStartsWith(it catalog.ItemSummary, prefixLower string) bool {
 	return false
 }
 
-func (a *Adapter) matchesItemGenres(ctx context.Context, access catalog.UserAccess, itemID int64, wantGenres []string) bool {
-	if a.catalog == nil {
-		return false
-	}
-	detail, err := a.catalog.GetDetail(ctx, access, itemID)
-	if err != nil || detail == nil {
+func detailMatchesGenres(detail *catalog.ItemDetail, wantGenres []string) bool {
+	if detail == nil {
 		return false
 	}
 	for _, g := range detail.Genres {
@@ -753,6 +794,113 @@ func (a *Adapter) matchesItemGenres(ctx context.Context, access catalog.UserAcce
 		}
 	}
 	return false
+}
+
+func buildLongTailFilter(
+	parentID int64,
+	kinds []catalog.ItemKind,
+	f itemListFilter,
+	sortBy catalog.SortField,
+	desc bool,
+	offset, limit int,
+) catalog.LongTailFilter {
+	lt := catalog.LongTailFilter{
+		Kinds:          kinds,
+		Genres:         f.genres,
+		NameStartsWith: f.nameStartsWith,
+		Watched:        f.wantPlayed,
+		SortBy:         sortBy,
+		Desc:           desc,
+		Offset:         offset,
+		Limit:          limit,
+	}
+	if parentID > 0 {
+		lt.LibraryIDs = []int64{parentID}
+	}
+	if f.wantFavorite {
+		v := true
+		lt.Favorite = &v
+	}
+	if len(f.years) > 0 {
+		yrs := make([]int16, 0, len(f.years))
+		for yr := range f.years {
+			yrs = append(yrs, int16(yr))
+		}
+		slices.Sort(yrs)
+		lt.Years = yrs
+	}
+	return lt
+}
+
+func (a *Adapter) browseLibraryFiltered(
+	ctx context.Context,
+	access catalog.UserAccess,
+	libraryID int64,
+	kinds []catalog.ItemKind,
+	f itemListFilter,
+	sortBy catalog.SortField,
+	desc bool,
+	startIndex, limit int,
+) ([]catalog.ItemSummary, int, error) {
+	var singleKind catalog.ItemKind
+	if len(kinds) == 1 {
+		singleKind = kinds[0]
+	}
+	var (
+		paged   []catalog.ItemSummary
+		total   int
+		pending []catalog.ItemSummary
+	)
+	if limit > 0 {
+		paged = make([]catalog.ItemSummary, 0, min(limit, embyBrowseChunkSize))
+	}
+	summaryFilter := f
+	summaryFilter.genres = nil
+	flushPending := func() {
+		if len(pending) == 0 {
+			return
+		}
+		matched := a.filterByGenresBatch(ctx, access, pending, f.genres)
+		for _, it := range matched {
+			if total >= startIndex && len(paged) < limit {
+				paged = append(paged, it)
+			}
+			total++
+		}
+		pending = pending[:0]
+	}
+	for offset := 0; ; offset += embyBrowseChunkSize {
+		chunk, libTotal, err := a.catalog.BrowseLibrary(ctx, access, libraryID, singleKind, sortBy, desc, offset, embyBrowseChunkSize)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(chunk) == 0 {
+			break
+		}
+		filtered := chunk
+		if len(kinds) > 1 {
+			filtered = filterSummaries(filtered, 0, kinds)
+		}
+		filtered = a.applyItemListFilter(ctx, access, filtered, summaryFilter)
+		if len(f.genres) > 0 {
+			pending = append(pending, filtered...)
+			if len(pending) >= embyBrowseChunkSize {
+				flushPending()
+			}
+		} else {
+			for _, it := range filtered {
+				if total >= startIndex && len(paged) < limit {
+					paged = append(paged, it)
+				}
+				total++
+			}
+		}
+		if offset+len(chunk) >= libTotal {
+			break
+		}
+	}
+	flushPending()
+	return paged, total, nil
 }
 
 // GET /emby/Users/{userId}/Items (and GET /emby/Items)
@@ -911,22 +1059,29 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Filtered single-library browse (multiple IncludeItemTypes or post-filters active).
-		var singleKind catalog.ItemKind
-		if len(kinds) == 1 {
-			singleKind = kinds[0]
+		if !access.AllowsLibrary(parentID) {
+			writeCatalogError(w, catalog.ErrForbidden)
+			return
 		}
-		allItems, _, err := a.catalog.BrowseLibrary(r.Context(), access, parentID, singleKind, sortBy, desc, 0, 10000)
+		if a.catalog.SupportsLongTail() {
+			ltFilter := buildLongTailFilter(parentID, kinds, listFilter, sortBy, desc, startIndex, limit)
+			items, total, err := a.catalog.QueryLongTail(r.Context(), access, ltFilter)
+			if err != nil {
+				writeCatalogError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, itemsResultDto{
+				Items:            a.projectItems(r.Context(), access, items, fields),
+				TotalRecordCount: total,
+				StartIndex:       startIndex,
+			})
+			return
+		}
+		paged, total, err := a.browseLibraryFiltered(r.Context(), access, parentID, kinds, listFilter, sortBy, desc, startIndex, limit)
 		if err != nil {
 			writeCatalogError(w, err)
 			return
 		}
-		filtered := allItems
-		if len(kinds) > 1 {
-			filtered = filterSummaries(filtered, 0, kinds)
-		}
-		filtered = a.applyItemListFilter(r.Context(), access, filtered, listFilter)
-		total := len(filtered)
-		paged := slicePage(filtered, startIndex, limit)
 		writeJSON(w, http.StatusOK, itemsResultDto{
 			Items:            a.projectItems(r.Context(), access, paged, fields),
 			TotalRecordCount: total,
@@ -936,6 +1091,20 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Cross-library browse across all authorized libraries.
+	if a.catalog.SupportsLongTail() {
+		ltFilter := buildLongTailFilter(0, kinds, listFilter, sortBy, desc, startIndex, limit)
+		items, total, err := a.catalog.QueryLongTail(r.Context(), access, ltFilter)
+		if err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, itemsResultDto{
+			Items:            a.projectItems(r.Context(), access, items, fields),
+			TotalRecordCount: total,
+			StartIndex:       startIndex,
+		})
+		return
+	}
 	home, err := a.catalog.Home(r.Context(), access, 1)
 	if err != nil {
 		writeCatalogError(w, err)
@@ -943,20 +1112,25 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	}
 	var merged []catalog.ItemSummary
 	for _, view := range home.Views {
-		var kind catalog.ItemKind
+		var singleKind catalog.ItemKind
 		if len(kinds) == 1 {
-			kind = kinds[0]
+			singleKind = kinds[0]
 		}
-		libItems, _, err := a.catalog.BrowseLibrary(r.Context(), access, view.ID, kind, sortBy, desc, 0, 10000)
-		if err != nil {
-			continue
+		for offset := 0; ; offset += embyBrowseChunkSize {
+			chunk, libTotal, err := a.catalog.BrowseLibrary(r.Context(), access, view.ID, singleKind, sortBy, desc, offset, embyBrowseChunkSize)
+			if err != nil || len(chunk) == 0 {
+				break
+			}
+			if len(kinds) > 1 {
+				chunk = filterSummaries(chunk, 0, kinds)
+			}
+			chunk = a.applyItemListFilter(r.Context(), access, chunk, listFilter)
+			merged = append(merged, chunk...)
+			if offset+len(chunk) >= libTotal {
+				break
+			}
 		}
-		if len(kinds) > 1 {
-			libItems = filterSummaries(libItems, 0, kinds)
-		}
-		merged = append(merged, libItems...)
 	}
-	merged = a.applyItemListFilter(r.Context(), access, merged, listFilter)
 	sortItemSummaries(merged, sortBy, desc)
 	total := len(merged)
 	paged := slicePage(merged, startIndex, limit)

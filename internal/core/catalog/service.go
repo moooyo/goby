@@ -49,6 +49,18 @@ type ItemSummaryLoader interface {
 	LoadItemSummaries(ctx context.Context, libraryID int64, itemIDs []int64) ([]ItemSummary, error)
 }
 
+// BatchDetailRepository is an optional extension of Repository that hydrates
+// multiple ItemDetail records in a single pipelined database round-trip.
+type BatchDetailRepository interface {
+	GetItemDetails(ctx context.Context, itemIDs []int64) (map[int64]ItemDetail, error)
+}
+
+// LongTailCapableRepository is an optional extension of Repository indicating
+// that QueryLongTail executes full multi-facet filtering against persistence.
+type LongTailCapableRepository interface {
+	SupportsLongTail() bool
+}
+
 type detailLoadCall struct {
 	done   chan struct{}
 	detail *ItemDetail // immutable canonical detail (UserState cleared)
@@ -876,8 +888,14 @@ func (s *Service) BrowseLibrary(
 // UnplayedCount / PlayedPercent. Falls back to DrillDownFallbackRepository when the
 // series lives in a degraded or unloaded shard.
 func (s *Service) SeriesDrillDown(ctx context.Context, access UserAccess, seriesID, seasonID int64) ([]ItemSummary, error) {
+	if seriesID <= 0 {
+		return nil, ErrNotFound
+	}
 	sh, ref, ok := s.index.findItem(seriesID)
 	if !ok {
+		if s.index.allAccessibleShardsHealthy(access) {
+			return nil, ErrNotFound
+		}
 		if s.repo != nil {
 			if fbRepo, ok := s.repo.(DrillDownFallbackRepository); ok {
 				items, err := fbRepo.QuerySeriesDrillDownFallback(ctx, access, seriesID, seasonID)
@@ -961,8 +979,14 @@ func (s *Service) SeriesDrillDown(ctx context.Context, access UserAccess, series
 // (including Euler-Tour UnplayedCount and PlayedPercent for containers). Falls back
 // to DrillDownFallbackRepository when the item lives in a degraded or unloaded shard.
 func (s *Service) GetItemSummary(ctx context.Context, access UserAccess, itemID int64) (ItemSummary, error) {
+	if itemID <= 0 {
+		return ItemSummary{}, ErrNotFound
+	}
 	sh, ref, ok := s.index.findItem(itemID)
 	if !ok {
+		if s.index.allAccessibleShardsHealthy(access) {
+			return ItemSummary{}, ErrNotFound
+		}
 		if s.repo != nil {
 			if fbRepo, ok := s.repo.(DrillDownFallbackRepository); ok {
 				it, err := fbRepo.QueryItemSummaryFallback(ctx, access, itemID)
@@ -1310,6 +1334,126 @@ func (s *Service) loadDetailSingleflight(ctx context.Context, itemID int64) (*It
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// GetDetails hydrates multiple ItemDetail records, serving hits from detailCache,
+// fetching all uncached misses in a single bulk repository round-trip when supported,
+// enforcing UserAccess RBAC, and overlaying live UserState.
+func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []int64) (map[int64]ItemDetail, error) {
+	out := make(map[int64]ItemDetail)
+	if s == nil || s.repo == nil || len(itemIDs) == 0 {
+		return out, nil
+	}
+
+	seen := make(map[int64]struct{}, len(itemIDs))
+	uniqueIDs := make([]int64, 0, len(itemIDs))
+	for _, id := range itemIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return out, nil
+	}
+
+	raw := make(map[int64]*ItemDetail, len(uniqueIDs))
+	var misses []int64
+	var missEpochs map[int64]uint64
+	for _, id := range uniqueIDs {
+		if sh, ref, found := s.index.findItem(id); found && !sh.allowsRef(access, ref) {
+			continue
+		}
+		if s.detailCache != nil {
+			if cached, ok := s.detailCache.Get(id); ok {
+				raw[id] = cached
+				continue
+			}
+			if missEpochs == nil {
+				missEpochs = make(map[int64]uint64, len(uniqueIDs))
+			}
+			missEpochs[id] = s.detailCache.ShardEpoch(id)
+		}
+		misses = append(misses, id)
+	}
+
+	if len(misses) > 0 {
+		if batchRepo, ok := s.repo.(BatchDetailRepository); ok {
+			fetched, err := batchRepo.GetItemDetails(ctx, misses)
+			if err != nil {
+				return nil, err
+			}
+			for id, det := range fetched {
+				if len(det.Tags) == 0 && len(det.ItemSummary.Tags) > 0 {
+					det.Tags = det.ItemSummary.Tags
+				} else if len(det.ItemSummary.Tags) == 0 && len(det.Tags) > 0 {
+					det.ItemSummary.Tags = det.Tags
+				}
+				canonical := cloneItemDetail(&det)
+				canonical.UserState = UserItemSummary{}
+				if s.detailCache != nil {
+					s.detailCache.SetImmutableIfEpoch(canonical, missEpochs[id])
+				}
+				raw[id] = cloneItemDetail(canonical)
+			}
+			if s.detailCache != nil && len(fetched) > 0 {
+				s.index.enforceBudgetAfterDetailWrite()
+			}
+		} else {
+			for _, id := range misses {
+				loaded, err := s.loadDetailSingleflight(ctx, id)
+				if err != nil {
+					if err == ErrNotFound {
+						continue
+					}
+					return nil, err
+				}
+				raw[id] = loaded
+			}
+		}
+	}
+
+	var u *userEntry
+	if access.UserID != 0 && len(raw) > 0 {
+		var err error
+		u, err = s.hydrateUser(ctx, access.UserID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for id, det := range raw {
+		if det == nil || !access.AllowsItem(&det.ItemSummary) || !access.AllowsTags(det.Tags) {
+			continue
+		}
+		if sh, ref, found := s.index.findItem(id); found && sh != nil {
+			det.UserState = hydrateItemUserState(sh, ref, &det.ItemSummary, u, access)
+		} else if u != nil {
+			if st, ok := u.getState(id); ok {
+				det.UserState = st
+			}
+		}
+		out[id] = *det
+	}
+	if u != nil && len(out) > 0 {
+		s.index.enforceBudgetAfterUserWrite(access.UserID)
+	}
+	return out, nil
+}
+
+// SupportsLongTail reports whether the backing Repository implements full
+// multi-facet QueryLongTail filtering against persistence.
+func (s *Service) SupportsLongTail() bool {
+	if s == nil || s.repo == nil {
+		return false
+	}
+	if capRepo, ok := s.repo.(LongTailCapableRepository); ok {
+		return capRepo.SupportsLongTail()
+	}
+	return false
 }
 
 // QueryLongTail routes multi-facet queries directly to Repository and overlays live UserState.
