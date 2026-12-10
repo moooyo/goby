@@ -25,6 +25,7 @@ import (
 const (
 	defaultIndexCacheMaxItems = 256
 	defaultIndexCacheMaxBytes = 128 << 20 // 128 MiB
+	defaultIndexLoadTimeout   = 60 * time.Second
 	defaultRetryAfterSeconds  = 2
 
 	contentTypeHLS        = "application/vnd.apple.mpegurl"
@@ -34,6 +35,7 @@ const (
 
 	cacheControlImmutable = "public, max-age=31536000, immutable"
 	cacheControlPlaylist  = "private, max-age=60"
+	cacheControlSubtitle  = "public, max-age=86400"
 	cacheControlNoStore   = "no-store"
 )
 
@@ -88,7 +90,7 @@ func (s *Service) authorizeTranscodeProfile(claims ticket.Claims, profile string
 	return nil
 }
 
-// IndexStats captures precomputed goby.idx.v1 L2 index cache telemetry.
+// IndexStats captures precomputed goby.idx.v2 L2 index cache telemetry.
 type IndexStats struct {
 	BlobHits    uint64
 	BlobMisses  uint64
@@ -97,33 +99,35 @@ type IndexStats struct {
 
 // Config configures a protocol-neutral mediaplane Service.
 type Config struct {
-	Signer             *ticket.Signer
-	Revocations        RevocationChecker
-	Assets             AssetResolver
-	Segments           segcache.Store
-	Blobs              blob.Store
-	Transcoder         TranscodeProvider
-	IndexCacheMaxItems int
-	IndexCacheMaxBytes int64
-	GridDurationMS     int64
-	OnIndexMiss        func(ctx context.Context, asset AssetMeta)
-	Now                func() time.Time
+	Signer                  *ticket.Signer
+	Revocations             RevocationChecker
+	Assets                  AssetResolver
+	Segments                segcache.Store
+	Blobs                   blob.Store
+	Transcoder              TranscodeProvider
+	IndexCacheMaxItems      int
+	IndexCacheMaxBytes      int64
+	MKVClusterCacheMaxBytes int64
+	GridDurationMS          int64
+	OnIndexMiss             func(ctx context.Context, asset AssetMeta)
+	Now                     func() time.Time
 }
 
 // Service implements Goby's unified 4-tier CMAF media delivery plane. It can be
 // invoked directly in-process by protocol adapters (compat/emby, compat/plex)
 // with zero HTTP 302 redirects, or mounted at /media/v1/ via Handler().
 type Service struct {
-	signer      *ticket.Signer
-	revocations RevocationChecker
-	assets      AssetResolver
-	segments    segcache.Store
-	blobs       blob.Store
-	transcoder  TranscodeProvider
-	gridMS      int64
-	now         func() time.Time
-	indexCache *mediaIndexCache
-	imaging    *imageService
+	signer       *ticket.Signer
+	revocations  RevocationChecker
+	assets       AssetResolver
+	segments     segcache.Store
+	blobs        blob.Store
+	transcoder   TranscodeProvider
+	gridMS       int64
+	now          func() time.Time
+	indexCache   *mediaIndexCache
+	clusterCache *mkvClusterCache
+	imaging      *imageService
 
 	onIndexMiss      func(ctx context.Context, asset AssetMeta)
 	onIndexMissSem   chan struct{}
@@ -163,6 +167,7 @@ func NewService(cfg Config) (*Service, error) {
 		gridMS:         gridMS,
 		now:            nowFn,
 		indexCache:     newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
+		clusterCache:   newMKVClusterCache(cfg.MKVClusterCacheMaxBytes),
 		imaging:        newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
 		onIndexMiss:    cfg.OnIndexMiss,
 		onIndexMissSem: make(chan struct{}, 16),
@@ -409,11 +414,17 @@ func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r
 	audioMetaByIdx := indexAudioMeta(asset.AudioTracks)
 	audioRenditions := make([]cmaf.AudioRendition, 0, len(cached.index.AudioTracks))
 	for i, tr := range cached.index.AudioTracks {
+		if !tr.CMAFMuxable {
+			continue
+		}
 		meta, hasMeta := audioMetaByIdx[tr.ContainerTrackIndex]
-		name := fmt.Sprintf("Audio %d", i+1)
+		name := tr.Title
+		if name == "" {
+			name = fmt.Sprintf("Audio %d", len(audioRenditions)+1)
+		}
 		lang := tr.Config.Language
 		channels := int(tr.Config.Channels)
-		isDef := i == 0
+		isDef := len(audioRenditions) == 0
 		if hasMeta {
 			if meta.Title != "" {
 				name = meta.Title
@@ -594,12 +605,19 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 		Index:         segIndex,
 	}
 	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
+		seq := uint32(segIndex + 1)
+		if cached.index.Container == "mkv" && s.clusterCache != nil {
+			ra := s.clusterCache.newReaderAt(computeCtx, backend, asset)
+			if isVideo {
+				return cached.index.BuildVideoMediaSegment(ra, seq, segSpec)
+			}
+			return cached.index.BuildAudioMediaSegment(ra, audioPos, seq, segSpec)
+		}
 		ra, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
 		if openErr != nil {
 			return nil, mapStorageError(openErr)
 		}
 		defer func() { _ = ra.Close() }()
-		seq := uint32(segIndex + 1)
 		if isVideo {
 			return cached.index.BuildVideoMediaSegment(ra, seq, segSpec)
 		}
@@ -848,12 +866,7 @@ func (s *Service) ServeHybridAudioSegment(
 			SegmentSchedule: schedule,
 		}
 		if cached != nil && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
-			if audioPos := findAudioTrackPos(cached.index, audioIdx); audioPos >= 0 {
-				req.DemuxInputFormat = "mp4"
-				req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, int64, error) {
-					return s.streamDemuxWindow(readCtx, asset, backend, cached, false, audioPos, winStartMS, winMS)
-				}
-			}
+			s.attachDemuxWindowReader(&req, cached, asset, backend, false, audioIdx, false)
 		}
 		return s.transcoder.EnsureSegment(computeCtx, req)
 	})
@@ -1349,24 +1362,9 @@ func (s *Service) ServeTranscodeSegment(
 			Spec:          specPtr,
 		}
 		needsEmbeddedSub := specPtr != nil && specPtr.BurnSubtitleIdx >= 0 && !isExternalSubtitleIndex(asset, specPtr.BurnSubtitleIdx)
-		if !needsEmbeddedSub && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+		if isCMAFIndexableContainer(asset.Container, asset.RelPath) && (!needsEmbeddedSub || isMKVContainer(asset.Container, asset.RelPath)) {
 			if cached, idxErr := s.getOrLoadIndex(computeCtx, asset, backend); idxErr == nil && cached.index.VideoTrack != nil && len(cached.segments) > 0 {
-				audioPos := -1
-				canDemux := true
-				if audioIdx >= 0 {
-					audioPos = findAudioTrackPos(cached.index, audioIdx)
-					if audioPos < 0 {
-						canDemux = false
-					}
-				} else if len(asset.AudioTracks) > 0 {
-					canDemux = false
-				}
-				if canDemux {
-					req.DemuxInputFormat = "mp4"
-					req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, int64, error) {
-						return s.streamDemuxWindow(readCtx, asset, backend, cached, true, audioPos, winStartMS, winMS)
-					}
-				}
+				s.attachDemuxWindowReader(&req, cached, asset, backend, true, audioIdx, needsEmbeddedSub)
 			}
 		}
 		return req
@@ -1537,12 +1535,7 @@ func (s *Service) BuildTranscodeRequest(ctx context.Context, p InternalTranscode
 			SegmentSchedule: schedule,
 		}
 		if cached != nil && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
-			if audioPos := findAudioTrackPos(cached.index, audioIdx); audioPos >= 0 {
-				req.DemuxInputFormat = "mp4"
-				req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, int64, error) {
-					return s.streamDemuxWindow(readCtx, asset, backend, cached, false, audioPos, winStartMS, winMS)
-				}
-			}
+			s.attachDemuxWindowReader(&req, cached, asset, backend, false, audioIdx, false)
 		}
 		return req, nil
 
@@ -1577,24 +1570,9 @@ func (s *Service) BuildTranscodeRequest(ctx context.Context, p InternalTranscode
 			Spec:          specPtr,
 		}
 		needsEmbeddedSub := specPtr != nil && specPtr.BurnSubtitleIdx >= 0 && !isExternalSubtitleIndex(asset, specPtr.BurnSubtitleIdx)
-		if !needsEmbeddedSub && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+		if isCMAFIndexableContainer(asset.Container, asset.RelPath) && (!needsEmbeddedSub || isMKVContainer(asset.Container, asset.RelPath)) {
 			if cached, idxErr := s.getOrLoadIndex(ctx, asset, backend); idxErr == nil && cached.index.VideoTrack != nil && len(cached.segments) > 0 {
-				audioPos := -1
-				canDemux := true
-				if audioIdx >= 0 {
-					audioPos = findAudioTrackPos(cached.index, audioIdx)
-					if audioPos < 0 {
-						canDemux = false
-					}
-				} else if len(asset.AudioTracks) > 0 {
-					canDemux = false
-				}
-				if canDemux {
-					req.DemuxInputFormat = "mp4"
-					req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, int64, error) {
-						return s.streamDemuxWindow(readCtx, asset, backend, cached, true, audioPos, winStartMS, winMS)
-					}
-				}
+				s.attachDemuxWindowReader(&req, cached, asset, backend, true, audioIdx, needsEmbeddedSub)
 			}
 		}
 		return req, nil
@@ -1696,6 +1674,155 @@ func (s *Service) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.
 	return nil
 }
 
+// ExtractEmbeddedSubtitle extracts an embedded text subtitle track directly from
+// an MKV asset's clusters in pure Go (backed by the MKV cluster LRU cache and
+// segcache.Store) without spawning FFmpeg. Returns ErrTrackNotFound when the
+// asset is not MKV or the requested stream is not an extractable text subtitle.
+func (s *Service) ExtractEmbeddedSubtitle(
+	ctx context.Context,
+	assetID int64,
+	streamIndex int,
+	format string,
+) (data []byte, canonicalFormat string, err error) {
+	if streamIndex < 0 {
+		return nil, "", ErrInvalidRequest
+	}
+	asset, backend, err := s.resolveAsset(ctx, assetID)
+	if err != nil {
+		return nil, "", err
+	}
+	if !isMKVContainer(asset.Container, asset.RelPath) {
+		return nil, "", ErrTrackNotFound
+	}
+	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	if err != nil {
+		if errors.Is(err, cmaf.ErrUnsupported) {
+			return nil, "", ErrTrackNotFound
+		}
+		return nil, "", err
+	}
+
+	var (
+		subTrack cmaf.SubtitleTrack
+		found    bool
+	)
+	for _, st := range cached.index.SubtitleTracks {
+		if st.ContainerTrackIndex == streamIndex {
+			subTrack = st
+			found = true
+			break
+		}
+	}
+	if !found || !subTrack.IsText() {
+		return nil, "", ErrTrackNotFound
+	}
+
+	outFmt := canonicalSubtitleOutputFormat(format)
+	if outFmt == "" {
+		outFmt = canonicalSubtitleOutputFormat(subTrack.NormalizedCodec())
+	}
+	switch outFmt {
+	case "vtt", "srt", "ass", "ssa":
+	default:
+		return nil, "", fmt.Errorf("%w: unsupported subtitle format %q", ErrInvalidRequest, format)
+	}
+
+	compute := func(computeCtx context.Context) ([]byte, error) {
+		var ra io.ReaderAt
+		if s.clusterCache != nil {
+			ra = s.clusterCache.newReaderAt(computeCtx, backend, asset)
+		} else {
+			rac, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
+			if openErr != nil {
+				return nil, mapStorageError(openErr)
+			}
+			defer func() { _ = rac.Close() }()
+			ra = rac
+		}
+		cues, extractErr := cmaf.ExtractMKVTextSubtitles(ra, cached.index, subTrack.TrackNumber, 0, 0)
+		if extractErr != nil {
+			if errors.Is(extractErr, cmaf.ErrUnsupported) {
+				return nil, ErrTrackNotFound
+			}
+			return nil, extractErr
+		}
+		switch outFmt {
+		case "vtt":
+			return cmaf.RenderWebVTT(cues, subTrack.CodecID), nil
+		case "ass", "ssa":
+			return cmaf.RenderASS(cues, subTrack.CodecPrivate, subTrack.CodecID), nil
+		case "srt":
+			return cmaf.RenderSRT(cues, subTrack.CodecID), nil
+		default:
+			return nil, fmt.Errorf("%w: unsupported subtitle format %q", ErrInvalidRequest, format)
+		}
+	}
+
+	if s.segments != nil {
+		key := segcache.SegmentKey{
+			AssetID:       asset.AssetID,
+			MediaRevision: asset.MediaRevision,
+			ProfileHash:   "mkv-sub-extract",
+			Track:         fmt.Sprintf("sub-%d-%s", streamIndex, outFmt),
+			Index:         0,
+		}
+		data, err = s.segments.GetOrCompute(ctx, key, compute)
+	} else {
+		data, err = compute(ctx)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return data, outFmt, nil
+}
+
+// ServeEmbeddedSubtitle serves an embedded MKV text subtitle track extracted on
+// the fly in pure Go whenever background subtitle extraction has not yet
+// populated a BlobStore blob key.
+func (s *Service) ServeEmbeddedSubtitle(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	assetID int64,
+	streamIndex int,
+	format string,
+) error {
+	data, outFmt, err := s.ExtractEmbeddedSubtitle(ctx, assetID, streamIndex, format)
+	if err != nil {
+		return err
+	}
+	writeBytesResponse(w, r, subtitleFormatContentType(outFmt), cacheControlSubtitle, data)
+	return nil
+}
+
+func canonicalSubtitleOutputFormat(format string) string {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(format), ".")) {
+	case "vtt", "webvtt":
+		return "vtt"
+	case "srt", "subrip":
+		return "srt"
+	case "ass":
+		return "ass"
+	case "ssa":
+		return "ssa"
+	default:
+		return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(format), "."))
+	}
+}
+
+func subtitleFormatContentType(format string) string {
+	switch format {
+	case "vtt":
+		return "text/vtt; charset=utf-8"
+	case "ass", "ssa":
+		return "text/x-ssa; charset=utf-8"
+	case "srt":
+		return "application/x-subrip; charset=utf-8"
+	default:
+		return "text/plain; charset=utf-8"
+	}
+}
+
 // --- Internal helpers ---
 
 func (s *Service) resolveAsset(ctx context.Context, assetID int64) (AssetMeta, storage.Backend, error) {
@@ -1740,10 +1867,9 @@ func (s *Service) gridSlotBounds(durationMS int64, segIndex int) (startMS, durMS
 func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta, backend storage.Backend) (*cachedMediaIndex, error) {
 	key := indexCacheKey{assetID: asset.AssetID, mediaRev: asset.MediaRevision}
 	return s.indexCache.getOrLoad(ctx, key, func(loadCtx context.Context) (*cachedMediaIndex, error) {
-		videoIdx := resolveVideoTrackIndex(asset)
-		audioIdxs := selectCMAFAudioTrackIndices(asset)
+		videoIdx, audioIdxs := ResolveIndexTrackSelection(asset)
 
-		// L2: load precomputed goby.idx.v1 from BlobStore without opening source media.
+		// L2: load precomputed goby.idx.v2 from BlobStore without opening source media.
 		if s.blobs != nil && asset.IndexBlobKey != "" {
 			if idx, prebuilt, ok := s.loadPrecomputedIndexBlob(loadCtx, asset, videoIdx, audioIdxs); ok {
 				s.indexBlobHits.Add(1)
@@ -1762,8 +1888,9 @@ func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta, backend s
 
 		idx, err := cmaf.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
 		if err != nil && len(audioIdxs) > 0 {
-			// Fall back to video-only indexing so Tier 2 Demuxed Hybrid can still
-			// serve pure-Go CMAF video even when audio tracks are non-CMAF codecs.
+			// Fall back to video-only (or MKV auto-discovered) indexing so Tier 2
+			// Demuxed Hybrid can still serve pure-Go CMAF video even when audio
+			// track metadata is out of sync or non-CMAF.
 			idx, err = cmaf.IndexMultiAudio(ra, size, videoIdx, nil)
 		}
 		if err != nil {
@@ -1822,8 +1949,8 @@ func indexMatchesSelectedTracks(idx *cmaf.MultiAudioIndex, expectedVideoIdx int,
 	if expectedVideoIdx >= 0 && idx.VideoTrack == nil {
 		return false
 	}
-	if len(idx.AudioTracks) == 0 {
-		// Video-only fallback index is valid when audio tracks are non-CMAF or omitted.
+	if len(idx.AudioTracks) == 0 || len(expectedAudioIdxs) == 0 {
+		// Video-only fallback index or auto-discovered MKV track index.
 		return true
 	}
 	if len(idx.AudioTracks) != len(expectedAudioIdxs) {
@@ -1846,6 +1973,9 @@ func (s *Service) buildCachedMediaIndex(idx *cmaf.MultiAudioIndex, prebuilt *cma
 	}
 	audioCodecs := make([]string, len(idx.AudioTracks))
 	for i, tr := range idx.AudioTracks {
+		if !tr.CMAFMuxable {
+			continue
+		}
 		if cs, csErr := cmaf.CodecString(tr.Config); csErr == nil {
 			audioCodecs[i] = cs
 		}
@@ -1870,9 +2000,14 @@ func (s *Service) buildCachedMediaIndex(idx *cmaf.MultiAudioIndex, prebuilt *cma
 	}
 }
 
-// ResolveIndexTrackSelection computes the deterministic 0-based video and CMAF-compatible
-// audio container track indices selected when indexing asset.
+// ResolveIndexTrackSelection computes the deterministic 0-based video and audio
+// container track indices selected when indexing asset. For Matroska/WebM assets,
+// all audio tracks (including non-CMAF Blu-ray/legacy codecs such as TrueHD, DTS,
+// PCM, Vorbis, and MP3) are included so goby.idx.v2 captures the full track table.
 func ResolveIndexTrackSelection(asset AssetMeta) (videoIdx int, audioIdxs []int) {
+	if isMKVContainer(asset.Container, asset.RelPath) {
+		return resolveVideoTrackIndex(asset), selectAllAudioTrackIndices(asset)
+	}
 	return resolveVideoTrackIndex(asset), selectCMAFAudioTrackIndices(asset)
 }
 
@@ -1903,6 +2038,22 @@ func resolveVideoTrackIndex(asset AssetMeta) int {
 		}
 	}
 	return 0
+}
+
+func selectAllAudioTrackIndices(asset AssetMeta) []int {
+	if len(asset.AudioTracks) == 0 {
+		return nil
+	}
+	seen := make(map[int]bool, len(asset.AudioTracks))
+	out := make([]int, 0, len(asset.AudioTracks))
+	for _, tr := range asset.AudioTracks {
+		if tr.Index < 0 || seen[tr.Index] {
+			continue
+		}
+		seen[tr.Index] = true
+		out = append(out, tr.Index)
+	}
+	return out
 }
 
 func selectCMAFAudioTrackIndices(asset AssetMeta) []int {
@@ -1947,10 +2098,13 @@ func resolveRemuxTrack(idx *cmaf.MultiAudioIndex, track string) (isVideo bool, a
 		}
 		for pos, tr := range idx.AudioTracks {
 			if tr.ContainerTrackIndex == n {
+				if !tr.CMAFMuxable {
+					return false, -1, "", ErrTrackNotFound
+				}
 				return false, pos, fmt.Sprintf("audio-%d", tr.ContainerTrackIndex), nil
 			}
 		}
-		if n < len(idx.AudioTracks) {
+		if n < len(idx.AudioTracks) && idx.AudioTracks[n].CMAFMuxable {
 			return false, n, fmt.Sprintf("audio-%d", idx.AudioTracks[n].ContainerTrackIndex), nil
 		}
 	}
@@ -2275,33 +2429,50 @@ func (c *mediaIndexCache) getOrLoad(
 		c.flightMu.Unlock()
 		return val, nil
 	}
-	if f, ok := c.flights[key]; ok {
-		c.flightMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-f.done:
-			return f.value, f.err
+	f, joined := c.flights[key]
+	if !joined {
+		f = &indexFlight{done: make(chan struct{})}
+		c.flights[key] = f
+	}
+	c.flightMu.Unlock()
+
+	if !joined {
+		// Detach singleflight load from the first caller's cancellation so caller A
+		// canceling does not poison coalesced waiters with context.Canceled.
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
 		}
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), defaultIndexLoadTimeout)
+		go func() {
+			defer cancel()
+			val, err := load(loadCtx)
+			if err == nil && val != nil {
+				c.put(key, val)
+				f.value = val
+			} else {
+				f.err = err
+			}
+			close(f.done)
+
+			c.flightMu.Lock()
+			if c.flights[key] == f {
+				delete(c.flights, key)
+			}
+			c.flightMu.Unlock()
+		}()
 	}
-	f := &indexFlight{done: make(chan struct{})}
-	c.flights[key] = f
-	c.flightMu.Unlock()
 
-	val, err := load(ctx)
-	if err == nil && val != nil {
-		c.put(key, val)
-		f.value = val
-	} else {
-		f.err = err
+	if ctx == nil {
+		<-f.done
+		return f.value, f.err
 	}
-	close(f.done)
-
-	c.flightMu.Lock()
-	delete(c.flights, key)
-	c.flightMu.Unlock()
-
-	return val, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-f.done:
+		return f.value, f.err
+	}
 }
 
 // --- Hybrid relative URI resolution & Demux-at-Edge GOP window streaming ---
@@ -2412,6 +2583,19 @@ func sanitizeForwardedPrefix(raw string) string {
 	return cleaned
 }
 
+func isMKVContainer(container, relPath string) bool {
+	key := strings.ToLower(strings.TrimSpace(container))
+	if key == "" {
+		key = strings.TrimPrefix(strings.ToLower(path.Ext(relPath)), ".")
+	}
+	switch key {
+	case "mkv", "matroska", "webm":
+		return true
+	default:
+		return false
+	}
+}
+
 func isCMAFIndexableContainer(container, relPath string) bool {
 	key := strings.ToLower(strings.TrimSpace(container))
 	if key == "" {
@@ -2430,11 +2614,63 @@ func findAudioTrackPos(idx *cmaf.MultiAudioIndex, containerTrackIdx int) int {
 		return -1
 	}
 	for pos, tr := range idx.AudioTracks {
-		if tr.ContainerTrackIndex == containerTrackIdx {
+		if tr.ContainerTrackIndex == containerTrackIdx && tr.CMAFMuxable {
 			return pos
 		}
 	}
 	return -1
+}
+
+// attachDemuxWindowReader attaches a Demux-at-Edge bounded GOP window reader to
+// req. For Matroska/WebM assets with a pre-assembled raw header in goby.idx.v2,
+// it attaches a raw Matroska window stream ("matroska") supporting ALL audio
+// codecs (including TrueHD, DTS-HD, PCM, Vorbis, MP3) and embedded subtitles
+// (PGS, VobSub, ASS, SRT) with zero re-muxing. For MP4 assets, it attaches a
+// remuxed fMP4 window stream ("mp4") when the selected audio track is CMAF-muxable.
+func (s *Service) attachDemuxWindowReader(
+	req *TranscodeRequest,
+	cached *cachedMediaIndex,
+	asset AssetMeta,
+	backend storage.Backend,
+	includeVideo bool,
+	audioIdx int,
+	needsEmbeddedSub bool,
+) {
+	if req == nil || cached == nil || cached.index == nil || len(cached.segments) == 0 {
+		return
+	}
+	if cached.index.Container == "mkv" && cached.index.HasMKVRawHeader() {
+		req.DemuxInputFormat = "matroska"
+		req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, int64, error) {
+			return s.streamMKVRawWindow(readCtx, asset, backend, cached, winStartMS, winMS)
+		}
+		return
+	}
+	if !includeVideo {
+		if audioPos := findAudioTrackPos(cached.index, audioIdx); audioPos >= 0 {
+			req.DemuxInputFormat = "mp4"
+			req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, int64, error) {
+				return s.streamDemuxWindow(readCtx, asset, backend, cached, false, audioPos, winStartMS, winMS)
+			}
+		}
+		return
+	}
+	if needsEmbeddedSub || cached.index.VideoTrack == nil {
+		return
+	}
+	audioPos := -1
+	if audioIdx >= 0 {
+		audioPos = findAudioTrackPos(cached.index, audioIdx)
+		if audioPos < 0 {
+			return
+		}
+	} else if len(asset.AudioTracks) > 0 {
+		return
+	}
+	req.DemuxInputFormat = "mp4"
+	req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, int64, error) {
+		return s.streamDemuxWindow(readCtx, asset, backend, cached, true, audioPos, winStartMS, winMS)
+	}
 }
 
 func hasAudioTrackIndex(asset AssetMeta, idx int) bool {
@@ -2489,10 +2725,12 @@ func selectWindowSegments(segments []cmaf.SegmentSpec, startMS, windowMS int64) 
 	return out
 }
 
-// openDemuxWindowStream opens a bounded fMP4 GOP window stream covering
+// openDemuxWindowStream opens a bounded GOP window stream covering
 // [startMS, startMS + windowMS) (or [startMS, EOF) when windowMS <= 0) for an
 // indexable MP4/MKV asset so FFmpeg only reads the requested GOP window,
 // returning the stream reader and exact keyframe preRollMS before startMS.
+// For MKV assets, it streams a raw Matroska window preserving all audio and
+// subtitle codecs verbatim; for MP4 assets, it streams a remuxed fMP4 window.
 func (s *Service) openDemuxWindowStream(
 	ctx context.Context,
 	asset AssetMeta,
@@ -2507,6 +2745,9 @@ func (s *Service) openDemuxWindowStream(
 	if err != nil {
 		return nil, 0, err
 	}
+	if cached.index.Container == "mkv" && cached.index.HasMKVRawHeader() {
+		return s.streamMKVRawWindow(ctx, asset, backend, cached, startMS, windowMS)
+	}
 	if cached.index.VideoTrack == nil || len(cached.segments) == 0 {
 		return nil, 0, ErrTrackNotFound
 	}
@@ -2520,6 +2761,65 @@ func (s *Service) openDemuxWindowStream(
 		return nil, 0, cmaf.ErrUnsupported
 	}
 	return s.streamDemuxWindow(ctx, asset, backend, cached, true, audioPos, startMS, windowMS)
+}
+
+func (s *Service) streamMKVRawWindow(
+	ctx context.Context,
+	asset AssetMeta,
+	backend storage.Backend,
+	cached *cachedMediaIndex,
+	startMS, windowMS int64,
+) (io.ReadCloser, int64, error) {
+	if cached == nil || cached.index == nil || !cached.index.HasMKVRawHeader() {
+		return nil, 0, ErrInvalidSegment
+	}
+	var endMS int64
+	if windowMS > 0 {
+		endMS = startMS + windowMS
+	}
+	span, err := cmaf.ResolveMKVWindowSpan(cached.index, startMS, endMS)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	var (
+		ra      io.ReaderAt
+		closeRA func()
+	)
+	if s.clusterCache != nil {
+		ra = s.clusterCache.newReaderAt(ctx, backend, asset)
+		closeRA = func() {}
+	} else {
+		rac, _, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
+		if openErr != nil {
+			return nil, 0, mapStorageError(openErr)
+		}
+		ra = rac
+		closeRA = func() { _ = rac.Close() }
+	}
+
+	pr, pw := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = pw.CloseWithError(ctx.Err())
+		case <-done:
+		}
+	}()
+
+	go func() {
+		defer close(done)
+		defer closeRA()
+
+		if wErr := cmaf.WriteMKVRawWindow(ctx, ra, cached.index, startMS, endMS, pw); wErr != nil {
+			_ = pw.CloseWithError(wErr)
+			return
+		}
+		_ = pw.Close()
+	}()
+
+	return pr, span.PreRollMS, nil
 }
 
 func (s *Service) streamDemuxWindow(
@@ -2611,7 +2911,16 @@ func (s *Service) streamDemuxWindow(
 				vTr.TrackID = 1
 				tracks := make([]cmaf.SegmentTrack, 0, 2)
 				tracks = append(tracks, vTr)
-				if aTr, aErr := cached.index.ReadAudioSegment(ra, audioPos, seg); aErr == nil && len(aTr.Samples) > 0 {
+				aTr, aErr := cached.index.ReadAudioSegment(ra, audioPos, seg)
+				if aErr != nil {
+					// Tail segments whose video extends slightly past audio may return
+					// segment_empty; propagate all real storage/read/malformed errors
+					// instead of silently dropping audio.
+					if !errors.Is(aErr, cmaf.ErrFallback{Reason: "segment_empty"}) {
+						_ = pw.CloseWithError(aErr)
+						return
+					}
+				} else if len(aTr.Samples) > 0 {
 					aTr.TrackID = 2
 					tracks = append(tracks, aTr)
 				}

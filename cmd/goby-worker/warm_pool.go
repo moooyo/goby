@@ -1221,6 +1221,9 @@ func buildHelperJobStartPayload(job workerwire.WindowJobHeader, hw ffmpeg.Hardwa
 		}
 
 		payload.InputFormat = s.InputFormat
+		if payload.InputFormat == "" && job.InputMode == inputModeDemuxStream && job.DemuxInputFormat != "" {
+			payload.InputFormat = job.DemuxInputFormat
+		}
 		payload.StartMS = s.StartMS
 		payload.PreRollMS = s.PreRollMS
 		payload.DurationMS = s.DurationMS
@@ -1262,6 +1265,9 @@ func buildHelperJobStartPayload(job workerwire.WindowJobHeader, hw ffmpeg.Hardwa
 			gridMS = defaultGridDurationMS
 		}
 		payload.InputFormat = s.InputFormat
+		if payload.InputFormat == "" && job.InputMode == inputModeDemuxStream && job.DemuxInputFormat != "" {
+			payload.InputFormat = job.DemuxInputFormat
+		}
 		payload.StartMS = startMS
 		payload.PreRollMS = s.PreRollMS
 		payload.DurationMS = s.DurationMS

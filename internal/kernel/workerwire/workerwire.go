@@ -82,15 +82,16 @@ type SegmentWindow struct {
 // WindowJobHeader is JSON-encoded into the X-Goby-Job-Spec header when
 // streaming a Demux-at-Edge chunk (or fallback Range URL) to a remote worker.
 type WindowJobHeader struct {
-	JobID           string                      `json:"job_id"`
-	Mode            string                      `json:"mode"`       // "window_cmaf" | "audio_cmaf"
-	InputMode       string                      `json:"input_mode"` // "demux_stream" | "range_url"
-	SourceRangeURL  string                      `json:"source_range_url,omitempty"`
-	StartSegment    int                         `json:"start_segment"`
-	WindowSegments  int                         `json:"window_segments"`
-	WindowSpec      *ffmpeg.WindowTranscodeSpec `json:"window_spec,omitempty"`
-	AudioSpec       *ffmpeg.AudioTranscodeSpec  `json:"audio_spec,omitempty"`
-	SegmentSchedule []SegmentWindow             `json:"segment_schedule,omitempty"`
+	JobID            string                      `json:"job_id"`
+	Mode             string                      `json:"mode"`       // "window_cmaf" | "audio_cmaf"
+	InputMode        string                      `json:"input_mode"` // "demux_stream" | "range_url"
+	DemuxInputFormat string                      `json:"demux_input_format,omitempty"`
+	SourceRangeURL   string                      `json:"source_range_url,omitempty"`
+	StartSegment     int                         `json:"start_segment"`
+	WindowSegments   int                         `json:"window_segments"`
+	WindowSpec       *ffmpeg.WindowTranscodeSpec `json:"window_spec,omitempty"`
+	AudioSpec        *ffmpeg.AudioTranscodeSpec  `json:"audio_spec,omitempty"`
+	SegmentSchedule  []SegmentWindow             `json:"segment_schedule,omitempty"`
 }
 
 // KeyRing holds one active HMAC signing secret and optional previous verification

@@ -533,6 +533,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 		body = rc
 		demuxPreRollMS = max(int64(0), preRollMS)
 		jobHdr.InputMode = InputModeDemuxStream
+		jobHdr.DemuxInputFormat = req.DemuxInputFormat
 		contentType = "application/octet-stream"
 	} else {
 		jobHdr.InputMode = InputModeRangeURL

@@ -393,6 +393,9 @@ func validateWindowJob(job workerwire.WindowJobHeader) error {
 		}
 		spec := *job.WindowSpec
 		spec.Input = effectiveInput
+		if job.InputMode == inputModeDemuxStream && spec.InputFormat == "" && job.DemuxInputFormat != "" {
+			spec.InputFormat = job.DemuxInputFormat
+		}
 		spec.Hardware = ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
 		if err := spec.Validate(); err != nil {
 			return err
@@ -403,6 +406,9 @@ func validateWindowJob(job workerwire.WindowJobHeader) error {
 		}
 		spec := *job.AudioSpec
 		spec.Input = effectiveInput
+		if job.InputMode == inputModeDemuxStream && spec.InputFormat == "" && job.DemuxInputFormat != "" {
+			spec.InputFormat = job.DemuxInputFormat
+		}
 		if err := spec.Validate(); err != nil {
 			return err
 		}
@@ -646,11 +652,17 @@ func buildJobFFmpegArgs(job workerwire.WindowJobHeader, workerHW ffmpeg.Hardware
 	case modeWindowCMAF:
 		spec := *job.WindowSpec
 		spec.Input = effectiveInput
+		if job.InputMode == inputModeDemuxStream && spec.InputFormat == "" && job.DemuxInputFormat != "" {
+			spec.InputFormat = job.DemuxInputFormat
+		}
 		spec.Hardware = workerHW
 		args, err = ffmpeg.BuildWindowCMAFArgs(spec)
 	case modeAudioCMAF:
 		spec := *job.AudioSpec
 		spec.Input = effectiveInput
+		if job.InputMode == inputModeDemuxStream && spec.InputFormat == "" && job.DemuxInputFormat != "" {
+			spec.InputFormat = job.DemuxInputFormat
+		}
 		if spec.StartMS == 0 && len(job.SegmentSchedule) > 0 && job.SegmentSchedule[0].StartMS > 0 {
 			spec.StartMS = job.SegmentSchedule[0].StartMS
 		}

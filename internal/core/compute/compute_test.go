@@ -912,10 +912,11 @@ func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
 		mu             sync.Mutex
 		seenModes      []string
 		seenRangeURLs  []string
-		seenBodyChunks []string
-		seenCallerIDs  []string
-		seenPreRolls   []int64
-		forceBusy      atomic.Bool
+		seenBodyChunks   []string
+		seenCallerIDs    []string
+		seenPreRolls     []int64
+		seenDemuxFormats []string
+		forceBusy        atomic.Bool
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -956,6 +957,7 @@ func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
 			preRoll = hdr.WindowSpec.PreRollMS
 		}
 		seenPreRolls = append(seenPreRolls, preRoll)
+		seenDemuxFormats = append(seenDemuxFormats, hdr.DemuxInputFormat)
 		mu.Unlock()
 
 		w.WriteHeader(http.StatusOK)
@@ -1033,6 +1035,7 @@ func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
 			SourceChroma:     ffmpeg.Chroma420,
 			AudioCodec:       "aac",
 		},
+		DemuxInputFormat: "matroska",
 		DemuxWindowReader: func(_ context.Context, startMS, windowMS int64) (io.ReadCloser, int64, error) {
 			chunk := fmt.Sprintf("demux-chunk@%dms+%dms", startMS, windowMS)
 			return io.NopCloser(strings.NewReader(chunk)), 1250, nil
@@ -1109,6 +1112,9 @@ func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
 	}
 	if seenPreRolls[0] != 1250 || seenPreRolls[1] != 0 {
 		t.Fatalf("unexpected observed WindowSpec.PreRollMS: %v, want [1250 0]", seenPreRolls)
+	}
+	if seenDemuxFormats[0] != "matroska" || seenDemuxFormats[1] != "" {
+		t.Fatalf("unexpected observed DemuxInputFormat: %v, want [matroska \"\"]", seenDemuxFormats)
 	}
 	if seenBodyChunks[1] != "" || seenRangeURLs[1] != "http://goby-edge/media/v1/range/ticket-xyz" {
 		t.Fatalf("unexpected range_url request: body=%q url=%q", seenBodyChunks[1], seenRangeURLs[1])

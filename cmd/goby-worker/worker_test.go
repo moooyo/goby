@@ -1640,6 +1640,77 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 	}
 }
 
+func TestWorkerDemuxInputFormatMatroskaPropagation(t *testing.T) {
+	swHW := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+
+	// 1. Window mode with DemuxInputFormat="matroska" (even when WindowSpec.InputFormat is omitted)
+	winJob := workerwire.WindowJobHeader{
+		JobID:            "job-mkv-win",
+		Mode:             modeWindowCMAF,
+		InputMode:        inputModeDemuxStream,
+		DemuxInputFormat: "matroska",
+		StartSegment:     1,
+		WindowSegments:   4,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoStreamIndex: 0,
+			AudioStreamIndex: 2, // preserves original non-remapped MKV TrueHD index!
+			StartMS:          4000,
+			PreRollMS:        1000,
+			GridDurationMS:   4000,
+			VideoCodec:       "h264",
+			AudioCodec:       "aac",
+		},
+	}
+	if err := validateWindowJob(winJob); err != nil {
+		t.Fatalf("validateWindowJob(matroska window): %v", err)
+	}
+	args, err := buildJobFFmpegArgs(winJob, swHW)
+	if err != nil {
+		t.Fatalf("buildJobFFmpegArgs(matroska window): %v", err)
+	}
+	if gotFmt := extractArgValue(args, "-f"); gotFmt != "matroska" {
+		t.Fatalf("expected input -f matroska in FFmpeg args, got %q (args=%v)", gotFmt, args)
+	}
+	helperPay, err := buildHelperJobStartPayload(winJob, swHW)
+	if err != nil {
+		t.Fatalf("buildHelperJobStartPayload(matroska window): %v", err)
+	}
+	if helperPay.InputFormat != "matroska" || helperPay.AudioStreamIndex != 2 {
+		t.Fatalf("expected helper InputFormat=matroska audio=2, got %+v", helperPay)
+	}
+
+	// 2. Audio-only Tier 2 mode with DemuxInputFormat="matroska"
+	audJob := workerwire.WindowJobHeader{
+		JobID:            "job-mkv-aud",
+		Mode:             modeAudioCMAF,
+		InputMode:        inputModeDemuxStream,
+		DemuxInputFormat: "matroska",
+		StartSegment:     0,
+		WindowSegments:   4,
+		AudioSpec: &ffmpeg.AudioTranscodeSpec{
+			AudioStreamIndex: 2,
+			AudioCodec:       "aac",
+		},
+	}
+	if err := validateWindowJob(audJob); err != nil {
+		t.Fatalf("validateWindowJob(matroska audio): %v", err)
+	}
+	aArgs, err := buildJobFFmpegArgs(audJob, swHW)
+	if err != nil {
+		t.Fatalf("buildJobFFmpegArgs(matroska audio): %v", err)
+	}
+	if gotFmt := extractArgValue(aArgs, "-f"); gotFmt != "matroska" {
+		t.Fatalf("expected input -f matroska in audio FFmpeg args, got %q", gotFmt)
+	}
+	aHelperPay, err := buildHelperJobStartPayload(audJob, swHW)
+	if err != nil {
+		t.Fatalf("buildHelperJobStartPayload(matroska audio): %v", err)
+	}
+	if aHelperPay.InputFormat != "matroska" {
+		t.Fatalf("expected helper audio InputFormat=matroska, got %q", aHelperPay.InputFormat)
+	}
+}
+
 func TestWorkerEmitsFlagStreamErrorAfterHeadersWritten(t *testing.T) {
 	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
 	if err != nil {

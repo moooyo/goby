@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -151,11 +152,17 @@ func (s *Service) ServeRemuxTSSegment(ctx context.Context, w http.ResponseWriter
 		Index:         segIdx,
 	}
 	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
-		ra, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
-		if openErr != nil {
-			return nil, mapStorageError(openErr)
+		var ra io.ReaderAt
+		if cached.index.Container == "mkv" && s.clusterCache != nil {
+			ra = s.clusterCache.newReaderAt(computeCtx, backend, asset)
+		} else {
+			rac, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
+			if openErr != nil {
+				return nil, mapStorageError(openErr)
+			}
+			defer func() { _ = rac.Close() }()
+			ra = rac
 		}
-		defer func() { _ = ra.Close() }()
 
 		vTrack, vErr := cached.index.ReadVideoSegment(ra, segSpec)
 		if vErr != nil {
@@ -209,7 +216,7 @@ func resolveRemuxTSAudioTrack(idx *cmaf.MultiAudioIndex, track string) (audioPos
 	}
 	for pos, tr := range idx.AudioTracks {
 		if tr.ContainerTrackIndex == n {
-			if !mpegts.SupportsAudioCodec(tr.Config.Codec) {
+			if !tr.CMAFMuxable || !mpegts.SupportsAudioCodec(tr.Config.Codec) {
 				return -1, "", fmt.Errorf("%w: mpegts audio codec %q", cmaf.ErrUnsupported, tr.Config.Codec)
 			}
 			return pos, fmt.Sprintf("audio-%d", tr.ContainerTrackIndex), nil
@@ -217,7 +224,7 @@ func resolveRemuxTSAudioTrack(idx *cmaf.MultiAudioIndex, track string) (audioPos
 	}
 	if n < len(idx.AudioTracks) {
 		tr := idx.AudioTracks[n]
-		if !mpegts.SupportsAudioCodec(tr.Config.Codec) {
+		if !tr.CMAFMuxable || !mpegts.SupportsAudioCodec(tr.Config.Codec) {
 			return -1, "", fmt.Errorf("%w: mpegts audio codec %q", cmaf.ErrUnsupported, tr.Config.Codec)
 		}
 		return n, fmt.Sprintf("audio-%d", tr.ContainerTrackIndex), nil
@@ -248,7 +255,7 @@ func selectDefaultRemuxTSAudioTrack(asset AssetMeta, cached *cachedMediaIndex, r
 	audioMetaByIdx := indexAudioMeta(asset.AudioTracks)
 	firstSupportedPos := -1
 	for pos, tr := range cached.index.AudioTracks {
-		if !mpegts.SupportsAudioCodec(tr.Config.Codec) {
+		if !tr.CMAFMuxable || !mpegts.SupportsAudioCodec(tr.Config.Codec) {
 			continue
 		}
 		if firstSupportedPos < 0 {

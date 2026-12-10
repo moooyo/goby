@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"math/bits"
+	"strings"
 )
 
 const (
@@ -17,12 +18,19 @@ const (
 	DefaultSegmentDurationMS int64 = 4_000
 
 	// Bounded resource caps so large or malformed files fall back cleanly.
-	MaxMP4MoovBytes          int64 = 32 << 20 // 32 MiB
-	MaxIndexMemoryBytes      int64 = 24 << 20 // 24 MiB
-	MaxMKVCuesBytes          int64 = 8 << 20  // 8 MiB
-	MaxMKVHeaderElementBytes int64 = 8 << 20  // 8 MiB
-	MKVTrailingCuesScanBytes int64 = 64 << 10 // 64 KiB
+	MaxMP4MoovBytes          int64 = 32 << 20  // 32 MiB
+	MaxIndexMemoryBytes      int64 = 24 << 20  // 24 MiB
+	MaxMKVCuesBytes          int64 = 8 << 20   // 8 MiB
+	MaxMKVHeaderElementBytes int64 = 8 << 20   // 8 MiB
+	MaxMKVClusterBytes       int64 = 256 << 20 // 256 MiB (high-bitrate 4K REMUX clusters)
+	MaxMKVBlockBytes         int64 = 32 << 20  // 32 MiB single Matroska block cap
+	MKVTrailingCuesScanBytes int64 = 64 << 10  // 64 KiB
 	MaxMKVReorderDepth       int   = 16
+
+	// mkvClusterSingleReadCap is the upper byte span for reading a cue's cluster
+	// range in one ReaderAt call (maximizing MKV cluster LRU cache hit rate).
+	// Spans larger than this are streamed element-by-element without full buffering.
+	mkvClusterSingleReadCap int64 = 8 << 20 // 8 MiB
 
 	// Coalesced ReaderAt read batching thresholds.
 	CoalesceMaxGapBytes   int64 = 64 << 10  // 64 KiB
@@ -63,7 +71,9 @@ func (e ErrFallback) Is(target error) bool {
 	return false
 }
 
-// Codec identifies a supported CMAF/fMP4 media codec.
+// Codec identifies a media codec. Video and CMAF-muxable audio codecs satisfy
+// Valid(); transcode-only audio codecs (TrueHD, DTS, PCM, Vorbis, MP3, MP2, Other)
+// are indexed in goby.idx.v2 for Demux-at-Edge awareness while excluded from Tier 1 Remux.
 type Codec string
 
 const (
@@ -75,21 +85,97 @@ const (
 	CodecAC3  Codec = "ac3"
 	CodecEAC3 Codec = "eac3"
 	CodecFLAC Codec = "flac"
+
+	// Non-CMAF (transcode-only) audio codecs captured in full-track MKV indices.
+	CodecTrueHD Codec = "truehd"
+	CodecDTS    Codec = "dts"
+	CodecPCM    Codec = "pcm"
+	CodecVorbis Codec = "vorbis"
+	CodecMP3    Codec = "mp3"
+	CodecMP2    Codec = "mp2"
+	CodecOther  Codec = "other"
 )
 
-// IsVideo reports whether c is a supported video codec.
+// IsVideo reports whether c is a supported CMAF video codec.
 func (c Codec) IsVideo() bool {
 	return c == CodecH264 || c == CodecHEVC || c == CodecAV1
 }
 
-// IsAudio reports whether c is a supported audio codec.
+// IsAudio reports whether c is a supported CMAF-muxable audio codec.
 func (c Codec) IsAudio() bool {
 	return c == CodecAAC || c == CodecOpus || c == CodecAC3 || c == CodecEAC3 || c == CodecFLAC
 }
 
-// Valid reports whether c is one of the supported video or audio codecs.
+// IsAnyAudio reports whether c is either a CMAF-muxable audio codec or a known
+// non-CMAF transcode-only audio codec.
+func (c Codec) IsAnyAudio() bool {
+	if c.IsAudio() {
+		return true
+	}
+	switch c {
+	case CodecTrueHD, CodecDTS, CodecPCM, CodecVorbis, CodecMP3, CodecMP2, CodecOther:
+		return true
+	default:
+		return false
+	}
+}
+
+// Valid reports whether c is one of the supported CMAF-muxable video or audio codecs.
 func (c Codec) Valid() bool {
 	return c.IsVideo() || c.IsAudio()
+}
+
+// SubtitleTrack describes one embedded subtitle track indexed from a Matroska container.
+type SubtitleTrack struct {
+	ContainerTrackIndex int    // 0-based container track entry index
+	TrackNumber         uint64 // Matroska TrackNumber (0xD7)
+	CodecID             string // raw Matroska CodecID (e.g. "S_TEXT/UTF8", "S_TEXT/ASS", "S_HDMV/PGS")
+	Language            string // normalized ISO-639 language code (e.g. "eng", "zho", "und")
+	Title               string // optional Matroska track Name (0x536E)
+	CodecPrivate        []byte // optional raw CodecPrivate bytes (e.g. ASS/SSA script header)
+	DefaultDurationNs   uint64 // optional Matroska DefaultDuration in nanoseconds
+	IsDefault           bool   // Matroska FlagDefault (0x88)
+	IsForced            bool   // Matroska FlagForced (0x55AA)
+}
+
+// IsText reports whether the subtitle track uses a UTF-8 text codec extractable
+// on the fly in pure Go without FFmpeg.
+func (s SubtitleTrack) IsText() bool {
+	switch strings.ToUpper(strings.TrimSpace(s.CodecID)) {
+	case "S_TEXT/UTF8", "S_TEXT/ASCII", "S_TEXT/WEBVTT", "S_TEXT/ASS", "S_TEXT/SSA", "S_ASS", "S_SSA":
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizedCodec returns a short canonical subtitle format identifier
+// ("srt", "vtt", "ass", "ssa", "pgs", "vobsub", or lowercase CodecID).
+func (s SubtitleTrack) NormalizedCodec() string {
+	switch strings.ToUpper(strings.TrimSpace(s.CodecID)) {
+	case "S_TEXT/UTF8", "S_TEXT/ASCII":
+		return "srt"
+	case "S_TEXT/WEBVTT":
+		return "vtt"
+	case "S_TEXT/ASS", "S_ASS":
+		return "ass"
+	case "S_TEXT/SSA", "S_SSA":
+		return "ssa"
+	case "S_HDMV/PGS":
+		return "pgs"
+	case "S_VOBSUB":
+		return "vobsub"
+	default:
+		return strings.ToLower(strings.TrimSpace(s.CodecID))
+	}
+}
+
+// SubtitleCue represents one decoded text subtitle cue extracted directly from
+// Matroska cluster blocks.
+type SubtitleCue struct {
+	StartMS int64
+	EndMS   int64
+	Text    string
 }
 
 // ColorInfo holds ISO/IEC 23091-4 / CICP color parameters for an nclx colr box.
@@ -237,55 +323,47 @@ func (idx *Index) Segments(targetDurationMS int64) []SegmentSpec {
 	if idx == nil {
 		return nil
 	}
-	if targetDurationMS <= 0 {
-		targetDurationMS = DefaultSegmentDurationMS
-	}
-	if len(idx.Keyframes) == 0 {
-		if idx.DurationMS <= 0 {
-			return nil
-		}
-		var segs []SegmentSpec
-		for t := int64(0); t < idx.DurationMS; t += targetDurationMS {
-			end := t + targetDurationMS
-			if end > idx.DurationMS {
-				end = idx.DurationMS
-			}
-			segs = append(segs, SegmentSpec{
-				StartMS: t,
-				EndMS:   end,
-			})
-		}
-		return segs
-	}
-
 	totalVideoSamples := 0
 	if idx.mp4 != nil && idx.mp4.video != nil {
 		totalVideoSamples = int(idx.mp4.video.sampleCount)
 	}
+	return partitionSegments(idx.Keyframes, 0, idx.DurationMS, totalVideoSamples, targetDurationMS)
+}
+
+func partitionSegments(keyframes []Keyframe, originMS, durationMS int64, totalVideoSamples int, targetDurationMS int64) []SegmentSpec {
+	if targetDurationMS <= 0 {
+		targetDurationMS = DefaultSegmentDurationMS
+	}
+	if len(keyframes) == 0 {
+		if durationMS <= 0 {
+			return nil
+		}
+		var segs []SegmentSpec
+		for t := originMS; t < durationMS; t += targetDurationMS {
+			segs = append(segs, SegmentSpec{StartMS: t, EndMS: min(t+targetDurationMS, durationMS)})
+		}
+		return segs
+	}
 
 	var segs []SegmentSpec
-	i := 0
-	for i < len(idx.Keyframes) {
+	for i := 0; i < len(keyframes); {
 		j := i + 1
-		for j < len(idx.Keyframes) && idx.Keyframes[j].TimeMS-idx.Keyframes[i].TimeMS < targetDurationMS {
+		for j < len(keyframes) && keyframes[j].TimeMS-keyframes[i].TimeMS < targetDurationMS {
 			j++
 		}
 		spec := SegmentSpec{
-			StartVideoSample: idx.Keyframes[i].SampleIndex,
-			StartMS:          idx.Keyframes[i].TimeMS,
+			StartVideoSample: keyframes[i].SampleIndex,
+			StartMS:          keyframes[i].TimeMS,
 			StartCueIndex:    i,
 		}
-		if j < len(idx.Keyframes) {
-			spec.EndVideoSample = idx.Keyframes[j].SampleIndex
-			spec.EndMS = idx.Keyframes[j].TimeMS
+		if j < len(keyframes) {
+			spec.EndVideoSample = keyframes[j].SampleIndex
+			spec.EndMS = keyframes[j].TimeMS
 			spec.EndCueIndex = j
 		} else {
 			spec.EndVideoSample = totalVideoSamples
-			spec.EndMS = idx.DurationMS
-			if spec.EndMS < spec.StartMS {
-				spec.EndMS = spec.StartMS
-			}
-			spec.EndCueIndex = len(idx.Keyframes)
+			spec.EndMS = max(durationMS, spec.StartMS)
+			spec.EndCueIndex = len(keyframes)
 		}
 		segs = append(segs, spec)
 		i = j

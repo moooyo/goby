@@ -1,0 +1,620 @@
+package mediaplane
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/core/playback"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+type countingOpenRangeBackend struct {
+	storage.Backend
+	openRangeCalls atomic.Int64
+	openRangeHook  func(ctx context.Context, offset, length int64) error
+}
+
+func (c *countingOpenRangeBackend) OpenRange(ctx context.Context, relPath string, offset, length int64) (io.ReadCloser, error) {
+	c.openRangeCalls.Add(1)
+	if c.openRangeHook != nil {
+		if err := c.openRangeHook(ctx, offset, length); err != nil {
+			return nil, err
+		}
+	}
+	return c.Backend.OpenRange(ctx, relPath, offset, length)
+}
+
+func testEBMLID(id uint32) []byte {
+	switch {
+	case id <= 0xFF:
+		return []byte{byte(id)}
+	case id <= 0xFFFF:
+		return []byte{byte(id >> 8), byte(id)}
+	case id <= 0xFFFFFF:
+		return []byte{byte(id >> 16), byte(id >> 8), byte(id)}
+	default:
+		return []byte{byte(id >> 24), byte(id >> 16), byte(id >> 8), byte(id)}
+	}
+}
+
+func testEBMLSize(sz uint64) []byte {
+	for n := uint(1); n <= 8; n++ {
+		if sz <= (uint64(1)<<(7*n))-2 {
+			var tmp [8]byte
+			v := sz
+			for i := int(n) - 1; i >= 0; i-- {
+				tmp[i] = byte(v & 0xFF)
+				v >>= 8
+			}
+			tmp[0] |= byte(0x80) >> (n - 1)
+			return append([]byte(nil), tmp[:n]...)
+		}
+	}
+	return []byte{0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+}
+
+func testEBMLElem(id uint32, payload []byte) []byte {
+	out := testEBMLID(id)
+	out = append(out, testEBMLSize(uint64(len(payload)))...)
+	return append(out, payload...)
+}
+
+func testEBMLUint(id uint32, v uint64) []byte {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], v)
+	i := 0
+	for i < 7 && buf[i] == 0 {
+		i++
+	}
+	return testEBMLElem(id, buf[i:])
+}
+
+func testEBMLFloat64(id uint32, v float64) []byte {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64FromFloat64(v))
+	return testEBMLElem(id, buf[:])
+}
+
+func uint64FromFloat64(v float64) uint64 {
+	// Minimal IEEE 754 float64 helper avoiding extra math import.
+	var b bytes.Buffer
+	_ = binary.Write(&b, binary.BigEndian, v)
+	return binary.BigEndian.Uint64(b.Bytes())
+}
+
+func testMKVBlock(trackNum uint64, relTS int16, keyframe bool, payload []byte) []byte {
+	out := testEBMLSize(trackNum)
+	out = binary.BigEndian.AppendUint16(out, uint16(relTS))
+	var flags byte
+	if keyframe {
+		flags = 0x80
+	}
+	out = append(out, flags)
+	return append(out, payload...)
+}
+
+func buildTestMultiTrackMKV(t *testing.T, numClusters int) []byte {
+	t.Helper()
+	// Minimal valid H.264 avcC (4-byte NAL length prefix).
+	avcc := []byte{
+		0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1, 0x00, 0x04,
+		0x67, 0x64, 0x00, 0x28, 0x01, 0x00, 0x04, 0x68, 0xEE, 0x3C, 0x80,
+	}
+	// AAC-LC 48kHz stereo AudioSpecificConfig.
+	aacASC := []byte{0x11, 0x90}
+	assHdr := []byte("[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+
+	makeIDR := func(tag byte) []byte {
+		nal := []byte{0x65, tag, 0xAA, 0xBB, 0xCC}
+		return append(binary.BigEndian.AppendUint32(nil, uint32(len(nal))), nal...)
+	}
+	makeNonIDR := func(tag byte) []byte {
+		nal := []byte{0x41, tag, 0x11, 0x22}
+		return append(binary.BigEndian.AppendUint32(nil, uint32(len(nal))), nal...)
+	}
+
+	info := testEBMLElem(0x1549A966, append(
+		testEBMLUint(0x2AD7B1, 1_000_000),
+		testEBMLFloat64(0x4489, float64(numClusters*4000))...,
+	))
+
+	// Track 0: H.264 video (TrackNumber=1)
+	vTr := testEBMLElem(0xAE, bytes.Join([][]byte{
+		testEBMLUint(0xD7, 1),
+		testEBMLUint(0x83, 1),
+		testEBMLUint(0x23E383, 1_000_000_000),
+		testEBMLElem(0x86, []byte("V_MPEG4/ISO/AVC")),
+		testEBMLElem(0x63A2, avcc),
+		testEBMLElem(0xE0, append(testEBMLUint(0xB0, 1920), testEBMLUint(0xBA, 1080)...)),
+	}, nil))
+	// Track 1: AAC audio (TrackNumber=2, CMAF-muxable)
+	aTr := testEBMLElem(0xAE, bytes.Join([][]byte{
+		testEBMLUint(0xD7, 2),
+		testEBMLUint(0x83, 2),
+		testEBMLElem(0x536E, []byte("English AAC")),
+		testEBMLElem(0x22B59C, []byte("eng")),
+		testEBMLElem(0x86, []byte("A_AAC")),
+		testEBMLElem(0x63A2, aacASC),
+		testEBMLElem(0xE1, append(testEBMLFloat64(0xB5, 48000), testEBMLUint(0x9F, 2)...)),
+	}, nil))
+	// Track 2: TrueHD audio (TrackNumber=3, transcode-only)
+	thdTr := testEBMLElem(0xAE, bytes.Join([][]byte{
+		testEBMLUint(0xD7, 3),
+		testEBMLUint(0x83, 2),
+		testEBMLElem(0x536E, []byte("English TrueHD")),
+		testEBMLElem(0x22B59C, []byte("eng")),
+		testEBMLElem(0x86, []byte("A_TRUEHD")),
+		testEBMLElem(0xE1, append(testEBMLFloat64(0xB5, 48000), testEBMLUint(0x9F, 8)...)),
+	}, nil))
+	// Track 3: UTF-8 SRT subtitle (TrackNumber=4)
+	srtTr := testEBMLElem(0xAE, bytes.Join([][]byte{
+		testEBMLUint(0xD7, 4),
+		testEBMLUint(0x83, 17),
+		testEBMLElem(0x22B59C, []byte("eng")),
+		testEBMLElem(0x86, []byte("S_TEXT/UTF8")),
+	}, nil))
+	// Track 4: ASS subtitle (TrackNumber=5)
+	assTr := testEBMLElem(0xAE, bytes.Join([][]byte{
+		testEBMLUint(0xD7, 5),
+		testEBMLUint(0x83, 17),
+		testEBMLElem(0x22B59C, []byte("zho")),
+		testEBMLElem(0x86, []byte("S_TEXT/ASS")),
+		testEBMLElem(0x63A2, assHdr),
+	}, nil))
+	// Track 5: PGS bitmap subtitle (TrackNumber=6)
+	pgsTr := testEBMLElem(0xAE, bytes.Join([][]byte{
+		testEBMLUint(0xD7, 6),
+		testEBMLUint(0x83, 17),
+		testEBMLElem(0x22B59C, []byte("eng")),
+		testEBMLElem(0x86, []byte("S_HDMV/PGS")),
+	}, nil))
+
+	tracks := testEBMLElem(0x1654AE6B, bytes.Join([][]byte{vTr, aTr, thdTr, srtTr, assTr, pgsTr}, nil))
+
+	var (
+		clusters [][]byte
+		cuePts   [][]byte
+	)
+	curPos := uint64(len(info) + len(tracks))
+	for c := 0; c < numClusters; c++ {
+		ts := uint64(c * 4000)
+		var body []byte
+		body = append(body, testEBMLUint(0xE7, ts)...)
+		for f := 0; f < 4; f++ {
+			rel := int16(f * 1000)
+			var vf []byte
+			if f == 0 {
+				vf = makeIDR(byte(c*10 + f))
+			} else {
+				vf = makeNonIDR(byte(c*10 + f))
+			}
+			body = append(body, testEBMLElem(0xA3, testMKVBlock(1, rel, f == 0, vf))...)
+			body = append(body, testEBMLElem(0xA3, testMKVBlock(2, rel, true, []byte{0x21, byte(c), byte(f)}))...)
+			body = append(body, testEBMLElem(0xA3, testMKVBlock(3, rel, true, []byte{0xF8, 0x72, 0x6F, 0xBA, byte(c), byte(f)}))...)
+		}
+		srtBG := testEBMLElem(0xA0, append(
+			testEBMLElem(0xA1, testMKVBlock(4, 500, false, []byte("MKV cue line"))),
+			testEBMLUint(0x9B, 2000)...,
+		))
+		assBG := testEBMLElem(0xA0, append(
+			testEBMLElem(0xA1, testMKVBlock(5, 600, false, []byte(`0,0,Default,,0,0,0,,{\i1}Hello{\i0} ASS`))),
+			testEBMLUint(0x9B, 1800)...,
+		))
+		body = append(body, srtBG...)
+		body = append(body, assBG...)
+
+		cl := testEBMLElem(0x1F43B675, body)
+		clusters = append(clusters, cl)
+		tp := testEBMLElem(0xB7, append(testEBMLUint(0xF7, 1), testEBMLUint(0xF1, curPos)...))
+		cuePts = append(cuePts, testEBMLElem(0xBB, append(testEBMLUint(0xB3, ts), tp...)))
+		curPos += uint64(len(cl))
+	}
+
+	cues := testEBMLElem(0x1C53BB6B, bytes.Join(cuePts, nil))
+	ebmlHdr := testEBMLElem(0x1A45DFA3, testEBMLElem(0x4282, []byte("matroska")))
+	segBody := bytes.Join(append(append([][]byte{info, tracks}, clusters...), cues), nil)
+	return append(ebmlHdr, testEBMLElem(0x18538067, segBody)...)
+}
+
+func TestMKVClusterLRUCacheDeduplicatesVideoAudioAndSubtitleReads(t *testing.T) {
+	// Single-cluster MKV with video (H.264), AAC, TrueHD, and SRT/ASS subtitles.
+	mkvBytes := buildTestMultiTrackMKV(t, 1)
+
+	origIdx, err := cmaf.IndexMultiAudio(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, []int{1, 2})
+	if err != nil {
+		t.Fatalf("IndexMultiAudio: %v", err)
+	}
+	idxBlobBytes, err := cmaf.MarshalMultiAudioIndex(origIdx, 1000, cmaf.IndexEncodeOptions{IncludePrebuiltInits: true})
+	if err != nil {
+		t.Fatalf("MarshalMultiAudioIndex: %v", err)
+	}
+
+	memBlobs := blob.NewMemoryStore()
+	idxBlobKey, _, err := memBlobs.Put(context.Background(), bytes.NewReader(idxBlobBytes))
+	if err != nil {
+		t.Fatalf("blobs.Put: %v", err)
+	}
+
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/single.mkv": mkvBytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+	counting := &countingOpenRangeBackend{Backend: memStore}
+
+	svc, err := NewService(Config{
+		Signer:                  newTestSigner(t),
+		Blobs:                   memBlobs,
+		MKVClusterCacheMaxBytes: 8 << 20,
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				701: {
+					AssetID:       701,
+					LibraryID:     1,
+					RelPath:       "movies/single.mkv",
+					FileSize:      int64(len(mkvBytes)),
+					Container:     "mkv",
+					DurationMS:    4000,
+					MediaRevision: 1,
+					IndexBlobKey:  idxBlobKey,
+					IndexVersion:  int16(cmaf.IndexFormatVersion),
+					Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
+					AudioTracks: []TrackMeta{
+						{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true},
+						{Index: 2, Codec: "truehd", Language: "eng", Channels: 8},
+					},
+					Subtitles: []SubtitleMeta{
+						{Index: 3, Codec: "srt", Language: "eng"},
+						{Index: 4, Codec: "ass", Language: "zho"},
+					},
+				},
+			},
+			backend: counting,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// 1. Tier 1 Remux master playlist exposes ONLY CMAF-muxable AAC (audio-1), NOT TrueHD (audio-2).
+	rec := httptest.NewRecorder()
+	if err := svc.ServeRemuxMaster(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), 701, ""); err != nil {
+		t.Fatalf("ServeRemuxMaster: %v", err)
+	}
+	masterBody := rec.Body.String()
+	if !strings.Contains(masterBody, "audio-1/main.m3u8") || strings.Contains(masterBody, "audio-2/main.m3u8") {
+		t.Fatalf("Tier 1 Remux master must expose only CMAF-muxable tracks, got:\n%s", masterBody)
+	}
+
+	// 2. Serve Tier 1 video seg 0 -> reads cluster via OpenRange ONCE.
+	rec = httptest.NewRecorder()
+	if err := svc.ServeRemuxSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), 701, "video", 0); err != nil {
+		t.Fatalf("ServeRemuxSegment(video, 0): %v", err)
+	}
+	if calls := counting.openRangeCalls.Load(); calls != 1 {
+		t.Fatalf("expected 1 OpenRange call after video seg 0, got %d", calls)
+	}
+
+	// 3. Serve Tier 1 audio seg 0 from the SAME cluster -> 0 additional OpenRange calls!
+	rec = httptest.NewRecorder()
+	if err := svc.ServeRemuxSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), 701, "audio-1", 0); err != nil {
+		t.Fatalf("ServeRemuxSegment(audio-1, 0): %v", err)
+	}
+	if calls := counting.openRangeCalls.Load(); calls != 1 {
+		t.Fatalf("expected OpenRange call count to remain 1 after audio seg 0 (LRU cache hit), got %d", calls)
+	}
+
+	// 4. On-the-fly MKV text subtitle extraction from the SAME cluster -> still 1 total OpenRange call!
+	rec = httptest.NewRecorder()
+	if err := svc.ServeEmbeddedSubtitle(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), 701, 3, "vtt"); err != nil {
+		t.Fatalf("ServeEmbeddedSubtitle(vtt): %v", err)
+	}
+	if !strings.Contains(rec.Body.String(), "WEBVTT") || !strings.Contains(rec.Body.String(), "MKV cue line") {
+		t.Fatalf("unexpected WebVTT subtitle body:\n%s", rec.Body.String())
+	}
+	if calls := counting.openRangeCalls.Load(); calls != 1 {
+		t.Fatalf("expected OpenRange call count to remain 1 after subtitle extraction, got %d", calls)
+	}
+
+	// 5. ASS subtitle extraction preserves [Script Info] and Dialogue line.
+	rec = httptest.NewRecorder()
+	if err := svc.ServeEmbeddedSubtitle(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), 701, 4, "ass"); err != nil {
+		t.Fatalf("ServeEmbeddedSubtitle(ass): %v", err)
+	}
+	if !strings.Contains(rec.Body.String(), "[Script Info]") || !strings.Contains(rec.Body.String(), `Dialogue: 0,0:00:00.60,0:00:02.40,Default,,0,0,0,,{\i1}Hello{\i0} ASS`) {
+		t.Fatalf("unexpected ASS subtitle body:\n%s", rec.Body.String())
+	}
+}
+
+func TestMKVClusterCacheLRUEvictionAndSingleflightSurvivesCancel(t *testing.T) {
+	// 1. LRU eviction bound.
+	cache := newMKVClusterCache(100)
+	cache.put(mkvClusterCacheKey{assetID: 1, mediaRev: 1, offset: 0, length: 40}, make([]byte, 40))
+	cache.put(mkvClusterCacheKey{assetID: 1, mediaRev: 1, offset: 40, length: 40}, make([]byte, 40))
+	cache.put(mkvClusterCacheKey{assetID: 1, mediaRev: 1, offset: 80, length: 40}, make([]byte, 40))
+	if _, ok := cache.get(mkvClusterCacheKey{assetID: 1, mediaRev: 1, offset: 0, length: 40}); ok {
+		t.Fatal("expected oldest entry (offset=0) to be evicted beyond 100-byte LRU cap")
+	}
+	if _, ok := cache.get(mkvClusterCacheKey{assetID: 1, mediaRev: 1, offset: 80, length: 40}); !ok {
+		t.Fatal("expected newest entry (offset=80) to remain cached")
+	}
+
+	// 2. Singleflight survives Caller A cancellation (context.WithoutCancel).
+	sfCache := newMKVClusterCache(1 << 20)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var loads atomic.Int64
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	key := mkvClusterCacheKey{assetID: 9, mediaRev: 1, offset: 0, length: 16}
+
+	errACh := make(chan error, 1)
+	go func() {
+		_, err := sfCache.getOrLoad(ctxA, key, func(loadCtx context.Context) ([]byte, error) {
+			loads.Add(1)
+			close(started)
+			<-release
+			if loadCtx.Err() != nil {
+				return nil, loadCtx.Err()
+			}
+			return []byte("0123456789abcdef"), nil
+		})
+		errACh <- err
+	}()
+
+	<-started
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var dataB []byte
+	var errB error
+	go func() {
+		defer wg.Done()
+		dataB, errB = sfCache.getOrLoad(context.Background(), key, func(context.Context) ([]byte, error) {
+			t.Error("coalesced waiter must not invoke load twice")
+			return nil, errors.New("unexpected duplicate load")
+		})
+	}()
+
+	// Let waiter B join the flight, then cancel leader A!
+	time.Sleep(15 * time.Millisecond)
+	cancelA()
+	if errA := <-errACh; !errors.Is(errA, context.Canceled) {
+		t.Fatalf("expected leader A to get context.Canceled, got %v", errA)
+	}
+	close(release)
+	wg.Wait()
+
+	if errB != nil || string(dataB) != "0123456789abcdef" {
+		t.Fatalf("expected waiter B to succeed despite leader A cancel, got data=%q err=%v", string(dataB), errB)
+	}
+	if loads.Load() != 1 {
+		t.Fatalf("expected singleflight load count=1, got %d", loads.Load())
+	}
+}
+
+func TestMediaIndexCacheSingleflightSurvivesFirstCallerCancel(t *testing.T) {
+	ic := newMediaIndexCache(16, 1<<20)
+	key := indexCacheKey{assetID: 42, mediaRev: 1}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var loads atomic.Int64
+	want := &cachedMediaIndex{sizeBytes: 2048, videoCodec: "avc1.640028"}
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	errACh := make(chan error, 1)
+	go func() {
+		_, err := ic.getOrLoad(ctxA, key, func(loadCtx context.Context) (*cachedMediaIndex, error) {
+			loads.Add(1)
+			close(started)
+			<-release
+			if loadCtx.Err() != nil {
+				return nil, loadCtx.Err()
+			}
+			return want, nil
+		})
+		errACh <- err
+	}()
+
+	<-started
+	var (
+		gotB *cachedMediaIndex
+		errB error
+		wg   sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		gotB, errB = ic.getOrLoad(context.Background(), key, func(context.Context) (*cachedMediaIndex, error) {
+			t.Error("waiter B should coalesce on existing flight")
+			return nil, errors.New("duplicate load")
+		})
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	cancelA()
+	if errA := <-errACh; !errors.Is(errA, context.Canceled) {
+		t.Fatalf("expected caller A to observe context.Canceled, got %v", errA)
+	}
+	close(release)
+	wg.Wait()
+
+	if errB != nil || gotB != want {
+		t.Fatalf("expected waiter B to receive cached index after caller A cancel, got (%v, %v)", gotB, errB)
+	}
+	if loads.Load() != 1 {
+		t.Fatalf("expected 1 singleflight load, got %d", loads.Load())
+	}
+}
+
+func TestRawMKVDemuxAtEdgeSupportsTrueHDAndSubtitlesInTier2AndTier3(t *testing.T) {
+	mkvBytes := buildTestMultiTrackMKV(t, 3)
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/remux.mkv": mkvBytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	mockTC := &mockTranscodeProvider{nodeTag: "mkv-demux"}
+	svc, err := NewService(Config{
+		Signer:     newTestSigner(t),
+		Transcoder: mockTC,
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				702: {
+					AssetID:       702,
+					LibraryID:     1,
+					RelPath:       "movies/remux.mkv",
+					FileSize:      int64(len(mkvBytes)),
+					Container:     "mkv",
+					DurationMS:    12_000,
+					MediaRevision: 1,
+					Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
+					AudioTracks: []TrackMeta{
+						{Index: 1, Codec: "aac", Language: "eng", Channels: 2},
+						{Index: 2, Codec: "truehd", Language: "eng", Channels: 8, IsDefault: true},
+					},
+					Subtitles: []SubtitleMeta{
+						{Index: 5, Codec: "pgs", Language: "eng", IsExternal: false},
+					},
+				},
+			},
+			backend: memStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 702, MediaRevision: 1, AllowTranscode: true}
+
+	// 1. Tier 2 Audio-Only Hybrid on TrueHD track (audio-2) MUST attach raw Matroska DemuxWindowReader!
+	rec := httptest.NewRecorder()
+	if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 702, "hybrid-h264-aac-111111", "audio-2", 1); err != nil {
+		t.Fatalf("ServeHybridAudioSegment(truehd): %v", err)
+	}
+	calls := mockTC.snapshotCalls()
+	tier2Req := calls[len(calls)-1]
+	if tier2Req.DemuxWindowReader == nil || tier2Req.DemuxInputFormat != "matroska" {
+		t.Fatalf("Tier 2 MKV TrueHD expected DemuxInputFormat=matroska + reader, got fmt=%q reader=%v",
+			tier2Req.DemuxInputFormat, tier2Req.DemuxWindowReader != nil)
+	}
+	rc, preRoll, err := tier2Req.DemuxWindowReader(context.Background(), 5000, 3000)
+	if err != nil {
+		t.Fatalf("Tier 2 MKV DemuxWindowReader: %v", err)
+	}
+	rawWin, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll MKV window: %v", err)
+	}
+	if preRoll != 1000 {
+		t.Fatalf("expected preRoll=1000ms for startMS=5000ms on 4000ms cue, got %d", preRoll)
+	}
+	if !bytes.HasPrefix(rawWin, []byte{0x1A, 0x45, 0xDF, 0xA3}) || !bytes.Contains(rawWin, []byte("A_TRUEHD")) {
+		t.Fatalf("expected valid Matroska stream containing A_TRUEHD, got %d bytes", len(rawWin))
+	}
+
+	// 2. Tier 3 Window Transcode with TrueHD + embedded PGS burn-in MUST ALSO attach raw Matroska DemuxWindowReader!
+	burnProfile := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label:            "1080p-8m",
+		VideoCodec:       "h264",
+		AudioCodec:       "aac",
+		TargetWidth:      1920,
+		TargetHeight:     1080,
+		VideoBitrateBPS:  8_000_000,
+		AudioChannels:    6,
+		TargetBitDepth:   8,
+		SelectedAudioIdx: 2,
+		BurnSubtitleIdx:  5,
+	})
+	rec = httptest.NewRecorder()
+	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 702, burnProfile, 1); err != nil {
+		t.Fatalf("ServeTranscodeSegment(mkv truehd+pgs): %v", err)
+	}
+	calls = mockTC.snapshotCalls()
+	tier3Req := calls[len(calls)-1]
+	if tier3Req.DemuxWindowReader == nil || tier3Req.DemuxInputFormat != "matroska" {
+		t.Fatalf("Tier 3 MKV TrueHD+PGS expected DemuxInputFormat=matroska + reader, got fmt=%q reader=%v",
+			tier3Req.DemuxInputFormat, tier3Req.DemuxWindowReader != nil)
+	}
+}
+
+type failOnSecondReadAt struct {
+	r     storage.ReaderAtCloser
+	calls atomic.Int64
+	err   error
+}
+
+func (f *failOnSecondReadAt) ReadAt(p []byte, off int64) (int, error) {
+	if f.calls.Add(1) >= 2 {
+		return 0, f.err
+	}
+	return f.r.ReadAt(p, off)
+}
+
+func (f *failOnSecondReadAt) Close() error { return f.r.Close() }
+
+type failAudioBackend struct {
+	storage.Backend
+	failErr error
+}
+
+func (b *failAudioBackend) OpenReaderAt(ctx context.Context, relPath string) (storage.ReaderAtCloser, int64, error) {
+	ra, sz, err := b.Backend.OpenReaderAt(ctx, relPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	return &failOnSecondReadAt{r: ra, err: b.failErr}, sz, nil
+}
+
+func TestStreamDemuxWindowPropagatesAudioReadErrors(t *testing.T) {
+	mp4Bytes := buildMultiGOPSyntheticAVMP4(2, 4, 2048, 256)
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/fail.mp4": mp4Bytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	idx, err := cmaf.IndexMultiAudio(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
+	if err != nil {
+		t.Fatalf("IndexMultiAudio: %v", err)
+	}
+	svc, err := NewService(Config{Signer: newTestSigner(t)})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	cached := svc.buildCachedMediaIndex(idx, nil)
+
+	sentinel := errors.New("simulated storage read failure on audio")
+	failingBackend := &failAudioBackend{Backend: memStore, failErr: sentinel}
+	rc, _, err := svc.streamDemuxWindow(
+		context.Background(),
+		AssetMeta{AssetID: 703, RelPath: "movies/fail.mp4", Container: "mp4", FileSize: int64(len(mp4Bytes))},
+		failingBackend,
+		cached,
+		true,
+		0,
+		0,
+		4000,
+	)
+	if err != nil {
+		t.Fatalf("streamDemuxWindow setup: %v", err)
+	}
+	_, readErr := io.ReadAll(rc)
+	_ = rc.Close()
+	if !errors.Is(readErr, sentinel) {
+		t.Fatalf("expected streamDemuxWindow to propagate audio read error %v, got %v", sentinel, readErr)
+	}
+}

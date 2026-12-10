@@ -80,74 +80,45 @@ func IndexMP4(r io.ReaderAt, size int64, videoTrackIdx, audioTrackIdx int) (*Ind
 	if videoTrackIdx < 0 && audioTrackIdx < 0 {
 		return nil, ErrFallback{Reason: "no_tracks_selected"}
 	}
-
-	var (
-		moovOffset int64
-		moovSize   int64
-		foundMoov  bool
-		offset     int64
-		hdr        [16]byte
-	)
-
-	for offset+8 <= size {
-		n, err := r.ReadAt(hdr[:8], offset)
-		if err != nil && n < 8 {
-			return nil, ErrFallback{Reason: "mp4_read_header_failed"}
-		}
-		boxSize := int64(binary.BigEndian.Uint32(hdr[0:4]))
-		boxType := string(hdr[4:8])
-		hdrLen := int64(8)
-		if boxSize == 1 {
-			if offset+16 > size {
-				return nil, ErrFallback{Reason: "mp4_truncated_box"}
-			}
-			if n2, err := r.ReadAt(hdr[8:16], offset+8); err != nil && n2 < 8 {
-				return nil, ErrFallback{Reason: "mp4_read_header_failed"}
-			}
-			u := binary.BigEndian.Uint64(hdr[8:16])
-			if u < 16 || u > uint64(size-offset) {
-				return nil, ErrFallback{Reason: "mp4_invalid_box_size"}
-			}
-			boxSize = int64(u)
-			hdrLen = 16
-		} else if boxSize == 0 {
-			boxSize = size - offset
-		}
-		if boxSize < hdrLen || offset+boxSize > size {
-			return nil, ErrFallback{Reason: "mp4_invalid_box_size"}
-		}
-
-		switch boxType {
-		case "moof", "mfra":
-			return nil, ErrFallback{Reason: "mp4_fragmented"}
-		case "moov":
-			if foundMoov {
-				return nil, ErrFallback{Reason: "mp4_multiple_moov"}
-			}
-			payloadSize := boxSize - hdrLen
-			if payloadSize <= 0 {
-				return nil, ErrFallback{Reason: "mp4_empty_moov"}
-			}
-			if payloadSize > MaxMP4MoovBytes {
-				return nil, ErrFallback{Reason: "mp4_moov_too_large"}
-			}
-			moovOffset = offset + hdrLen
-			moovSize = payloadSize
-			foundMoov = true
-		}
-		offset += boxSize
+	var audioIdxs []int
+	if audioTrackIdx >= 0 {
+		audioIdxs = []int{audioTrackIdx}
 	}
-
-	if !foundMoov {
-		return nil, ErrFallback{Reason: "mp4_no_moov"}
+	multi, err := indexMultiAudioMP4(r, size, videoTrackIdx, audioIdxs)
+	if err != nil {
+		return nil, err
 	}
-
-	moov := make([]byte, moovSize)
-	if _, err := readFullAt(r, moov, moovOffset); err != nil {
-		return nil, ErrFallback{Reason: "mp4_read_moov_failed"}
+	var audioTable *mp4TrackTable
+	if len(multi.mp4.audios) > 0 && multi.mp4.audios[0] != nil {
+		audioTable = multi.mp4.audios[0]
+		if multi.mp4.video != nil {
+			audioTable.cfg.TrackID = 2
+		} else {
+			audioTable.cfg.TrackID = 1
+		}
 	}
-
-	return parseMP4MoovIndex(moov, size, videoTrackIdx, audioTrackIdx)
+	idx := &Index{
+		Container:   "mp4",
+		DurationMS:  multi.DurationMS,
+		Keyframes:   multi.Keyframes,
+		memoryBytes: multi.memoryBytes,
+		mp4: &mp4Index{
+			fileSize:       multi.mp4.fileSize,
+			movieTimescale: multi.mp4.movieTimescale,
+			movieDuration:  multi.mp4.movieDuration,
+			video:          multi.mp4.video,
+			audio:          audioTable,
+		},
+	}
+	if multi.mp4.video != nil {
+		cfg := multi.mp4.video.cfg
+		idx.VideoTrack = &cfg
+	}
+	if audioTable != nil {
+		cfg := audioTable.cfg
+		idx.AudioTrack = &cfg
+	}
+	return idx, nil
 }
 
 func readFullAt(r io.ReaderAt, buf []byte, off int64) (int, error) {
@@ -156,176 +127,6 @@ func readFullAt(r io.ReaderAt, buf []byte, off int64) (int, error) {
 		return n, nil
 	}
 	return n, err
-}
-
-func parseMP4MoovIndex(moov []byte, fileSize int64, videoTrackIdx, audioTrackIdx int) (*Index, error) {
-	var (
-		movieTimescale uint32
-		movieDuration  uint64
-		hasMVHD        bool
-		trakIdx        int
-		videoTable     *mp4TrackTable
-		audioTable     *mp4TrackTable
-		memUsed        int64
-	)
-
-	err := walkMP4Boxes(moov, func(box mp4Box) error {
-		switch box.typ {
-		case "mvex":
-			return ErrFallback{Reason: "mp4_fragmented"}
-		case "mvhd":
-			ts, dur, ok := parseMVHDBox(box.payload)
-			if !ok {
-				return ErrFallback{Reason: "mp4_invalid_mvhd"}
-			}
-			movieTimescale, movieDuration, hasMVHD = ts, dur, true
-		case "trak":
-			curIdx := trakIdx
-			trakIdx++
-			wantVideo := curIdx == videoTrackIdx
-			wantAudio := curIdx == audioTrackIdx
-			if !wantVideo && !wantAudio {
-				return nil
-			}
-			expectedHandler := "vide"
-			if wantAudio {
-				expectedHandler = "soun"
-			}
-			tbl, tblMem, err := parseMP4TrakTable(box.payload, expectedHandler, memUsed)
-			if err != nil {
-				return err
-			}
-			memUsed += tblMem
-			if memUsed > MaxIndexMemoryBytes {
-				return ErrFallback{Reason: "mp4_index_too_large"}
-			}
-			if wantVideo {
-				tbl.cfg.TrackID = 1
-				videoTable = tbl
-			} else {
-				tbl.cfg.TrackID = 2
-				audioTable = tbl
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if !hasMVHD || movieTimescale == 0 {
-		return nil, ErrFallback{Reason: "mp4_missing_mvhd"}
-	}
-	if videoTrackIdx >= 0 && videoTable == nil {
-		return nil, ErrFallback{Reason: "video_track_not_found"}
-	}
-	if audioTrackIdx >= 0 && audioTable == nil {
-		return nil, ErrFallback{Reason: "audio_track_not_found"}
-	}
-	if videoTable == nil && audioTable != nil {
-		audioTable.cfg.TrackID = 1
-	}
-
-	if videoTable != nil {
-		if err := videoTable.resolveELST(movieTimescale); err != nil {
-			return nil, err
-		}
-	}
-	if audioTable != nil {
-		if err := audioTable.resolveELST(movieTimescale); err != nil {
-			return nil, err
-		}
-	}
-
-	var durationMS int64
-	if movieDuration > 0 {
-		durationMS = rescaleInt64(int64(movieDuration), MillisecondsPerSecond, int64(movieTimescale))
-	}
-	if videoTable != nil && videoTable.totalDuration > 0 {
-		vt := rescaleInt64(videoTable.totalDuration+videoTable.editShift, MillisecondsPerSecond, int64(videoTable.cfg.Timescale))
-		if vt > durationMS {
-			durationMS = vt
-		}
-	}
-	if durationMS <= 0 && audioTable != nil && audioTable.totalDuration > 0 {
-		durationMS = rescaleInt64(audioTable.totalDuration+audioTable.editShift, MillisecondsPerSecond, int64(audioTable.cfg.Timescale))
-	}
-
-	var keyframes []Keyframe
-	if videoTable != nil && videoTable.sampleCount > 0 {
-		kfCount := int(videoTable.sampleCount)
-		if videoTable.hasSTSS {
-			kfCount = len(videoTable.stss)
-		}
-		kfMem := int64(kfCount) * 40
-		if memUsed+kfMem > MaxIndexMemoryBytes {
-			return nil, ErrFallback{Reason: "mp4_index_too_large"}
-		}
-		memUsed += kfMem
-		keyframes = make([]Keyframe, 0, kfCount)
-
-		if videoTable.hasSTSS {
-			for _, syncOneBased := range videoTable.stss {
-				if syncOneBased == 0 || syncOneBased > videoTable.sampleCount {
-					continue
-				}
-				idx := int(syncOneBased - 1)
-				dts := videoTable.dtsAt(idx)
-				cts := int64(videoTable.ctsAt(idx))
-				pts := dts + cts + videoTable.editShift
-				off, _, err := videoTable.sampleOffsetAndSize(idx)
-				if err != nil {
-					return nil, err
-				}
-				keyframes = append(keyframes, Keyframe{
-					SampleIndex: idx,
-					PTS:         pts,
-					DTS:         dts + videoTable.dtsShift,
-					TimeMS:      rescaleInt64(pts, MillisecondsPerSecond, int64(videoTable.cfg.Timescale)),
-					Offset:      off,
-				})
-			}
-		} else {
-			for idx := 0; idx < int(videoTable.sampleCount); idx++ {
-				dts := videoTable.dtsAt(idx)
-				cts := int64(videoTable.ctsAt(idx))
-				pts := dts + cts + videoTable.editShift
-				off, _, err := videoTable.sampleOffsetAndSize(idx)
-				if err != nil {
-					return nil, err
-				}
-				keyframes = append(keyframes, Keyframe{
-					SampleIndex: idx,
-					PTS:         pts,
-					DTS:         dts + videoTable.dtsShift,
-					TimeMS:      rescaleInt64(pts, MillisecondsPerSecond, int64(videoTable.cfg.Timescale)),
-					Offset:      off,
-				})
-			}
-		}
-	}
-
-	idx := &Index{
-		Container:   "mp4",
-		DurationMS:  durationMS,
-		Keyframes:   keyframes,
-		memoryBytes: memUsed,
-		mp4: &mp4Index{
-			fileSize:       fileSize,
-			movieTimescale: movieTimescale,
-			movieDuration:  movieDuration,
-			video:          videoTable,
-			audio:          audioTable,
-		},
-	}
-	if videoTable != nil {
-		cfg := videoTable.cfg
-		idx.VideoTrack = &cfg
-	}
-	if audioTable != nil {
-		cfg := audioTable.cfg
-		idx.AudioTrack = &cfg
-	}
-	return idx, nil
 }
 
 func parseMVHDBox(b []byte) (timescale uint32, duration uint64, ok bool) {
@@ -1543,54 +1344,64 @@ func assignSampleBuf(req sampleReadReq, data []byte, videoBufs, audioBufs [][]by
 	}
 }
 
+func resolveMP4SegmentWindow(video *mp4TrackTable, seg SegmentSpec, durationMS int64) (vStart, vEnd int, winStartMS, winEndMS int64, isLastSeg bool) {
+	winStartMS, winEndMS = seg.StartMS, seg.EndMS
+	if video != nil && video.sampleCount > 0 {
+		vStart, vEnd = selectMP4VideoRange(video, seg)
+		if vEnd == int(video.sampleCount) {
+			isLastSeg = true
+		}
+		if vEnd > vStart && winEndMS <= winStartMS {
+			startPTS := video.dtsAt(vStart) + int64(video.ctsAt(vStart)) + video.editShift
+			winStartMS = rescaleInt64(startPTS, MillisecondsPerSecond, int64(video.cfg.Timescale))
+			if vEnd < int(video.sampleCount) {
+				endPTS := video.dtsAt(vEnd) + int64(video.ctsAt(vEnd)) + video.editShift
+				winEndMS = rescaleInt64(endPTS, MillisecondsPerSecond, int64(video.cfg.Timescale))
+			} else {
+				winEndMS = durationMS
+			}
+		}
+	} else if seg.EndMS >= durationMS {
+		isLastSeg = true
+	}
+	return vStart, vEnd, winStartMS, winEndMS, isLastSeg
+}
+
+func buildMP4SegmentTrack(tbl *mp4TrackTable, trackID uint32, start int, bufs [][]byte, isAudio bool) (SegmentTrack, error) {
+	samples := make([]Sample, len(bufs))
+	baseDTS := max(int64(0), tbl.dtsAt(start)+tbl.dtsShift)
+	for i, raw := range bufs {
+		sIdx := start + i
+		norm, err := NormalizeSample(tbl.cfg, raw)
+		if err != nil {
+			return SegmentTrack{}, err
+		}
+		isSync := true
+		if !isAudio {
+			isSync = tbl.isSyncSample(sIdx)
+		}
+		samples[i] = Sample{
+			Data:      norm,
+			Duration:  tbl.durationAt(sIdx),
+			CTSOffset: tbl.ctsAt(sIdx) + tbl.ctsShift,
+			IsSync:    isSync,
+		}
+	}
+	return SegmentTrack{
+		TrackID:             trackID,
+		Codec:               tbl.cfg.Codec,
+		BaseMediaDecodeTime: uint64(baseDTS),
+		Samples:             samples,
+	}, nil
+}
+
 func (idx *Index) readMP4Segment(r io.ReaderAt, seg SegmentSpec) ([]SegmentTrack, error) {
 	m := idx.mp4
 	if m == nil {
 		return nil, ErrFallback{Reason: "mp4_not_indexed"}
 	}
 
-	var vStart, vEnd int
-	winStartMS := seg.StartMS
-	winEndMS := seg.EndMS
-	isLastSeg := false
-
-	if m.video != nil && m.video.sampleCount > 0 {
-		if seg.EndVideoSample > seg.StartVideoSample {
-			vStart = seg.StartVideoSample
-			vEnd = seg.EndVideoSample
-		} else {
-			targetStartDTS := rescaleInt64(seg.StartMS, int64(m.video.cfg.Timescale), MillisecondsPerSecond) - m.video.editShift
-			vStart = m.video.sampleAtDTS(targetStartDTS)
-			if seg.EndMS > seg.StartMS {
-				targetEndDTS := rescaleInt64(seg.EndMS, int64(m.video.cfg.Timescale), MillisecondsPerSecond) - m.video.editShift
-				vEnd = m.video.sampleAtDTS(targetEndDTS)
-			} else {
-				vEnd = int(m.video.sampleCount)
-			}
-		}
-		if vStart < 0 {
-			vStart = 0
-		}
-		if vEnd > int(m.video.sampleCount) {
-			vEnd = int(m.video.sampleCount)
-		}
-		if vEnd == int(m.video.sampleCount) {
-			isLastSeg = true
-		}
-		if vEnd > vStart && winEndMS <= winStartMS {
-			startPTS := m.video.dtsAt(vStart) + int64(m.video.ctsAt(vStart)) + m.video.editShift
-			winStartMS = rescaleInt64(startPTS, MillisecondsPerSecond, int64(m.video.cfg.Timescale))
-			if vEnd < int(m.video.sampleCount) {
-				endPTS := m.video.dtsAt(vEnd) + int64(m.video.ctsAt(vEnd)) + m.video.editShift
-				winEndMS = rescaleInt64(endPTS, MillisecondsPerSecond, int64(m.video.cfg.Timescale))
-			} else {
-				winEndMS = idx.DurationMS
-			}
-		}
-	} else if seg.EndMS >= idx.DurationMS {
-		isLastSeg = true
-	}
-
+	vStart, vEnd, winStartMS, winEndMS, isLastSeg := resolveMP4SegmentWindow(m.video, seg, idx.DurationMS)
 	var aStart, aEnd int
 	if m.audio != nil && m.audio.sampleCount > 0 {
 		aStart, aEnd = selectMP4AudioRange(m.audio, winStartMS, winEndMS, isLastSeg)
@@ -1605,14 +1416,12 @@ func (idx *Index) readMP4Segment(r io.ReaderAt, seg SegmentSpec) ([]SegmentTrack
 	reqs := make([]sampleReadReq, 0, vCount+aCount)
 	var err error
 	if vCount > 0 {
-		reqs, err = m.video.appendReadReqs(reqs, 0, vStart, vEnd, m.fileSize)
-		if err != nil {
+		if reqs, err = m.video.appendReadReqs(reqs, 0, vStart, vEnd, m.fileSize); err != nil {
 			return nil, err
 		}
 	}
 	if aCount > 0 {
-		reqs, err = m.audio.appendReadReqs(reqs, 1, aStart, aEnd, m.fileSize)
-		if err != nil {
+		if reqs, err = m.audio.appendReadReqs(reqs, 1, aStart, aEnd, m.fileSize); err != nil {
 			return nil, err
 		}
 	}
@@ -1624,61 +1433,20 @@ func (idx *Index) readMP4Segment(r io.ReaderAt, seg SegmentSpec) ([]SegmentTrack
 	}
 
 	tracks := make([]SegmentTrack, 0, 2)
-
 	if vCount > 0 {
-		samples := make([]Sample, vCount)
-		baseDTS := m.video.dtsAt(vStart) + m.video.dtsShift
-		if baseDTS < 0 {
-			baseDTS = 0
+		tr, err := buildMP4SegmentTrack(m.video, m.video.cfg.TrackID, vStart, videoBufs, false)
+		if err != nil {
+			return nil, err
 		}
-		for i := 0; i < vCount; i++ {
-			sIdx := vStart + i
-			norm, err := NormalizeSample(m.video.cfg, videoBufs[i])
-			if err != nil {
-				return nil, err
-			}
-			samples[i] = Sample{
-				Data:      norm,
-				Duration:  m.video.durationAt(sIdx),
-				CTSOffset: m.video.ctsAt(sIdx) + m.video.ctsShift,
-				IsSync:    m.video.isSyncSample(sIdx),
-			}
-		}
-		tracks = append(tracks, SegmentTrack{
-			TrackID:             m.video.cfg.TrackID,
-			Codec:               m.video.cfg.Codec,
-			BaseMediaDecodeTime: uint64(baseDTS),
-			Samples:             samples,
-		})
+		tracks = append(tracks, tr)
 	}
-
 	if aCount > 0 {
-		samples := make([]Sample, aCount)
-		baseDTS := m.audio.dtsAt(aStart) + m.audio.dtsShift
-		if baseDTS < 0 {
-			baseDTS = 0
+		tr, err := buildMP4SegmentTrack(m.audio, m.audio.cfg.TrackID, aStart, audioBufs, true)
+		if err != nil {
+			return nil, err
 		}
-		for i := 0; i < aCount; i++ {
-			sIdx := aStart + i
-			norm, err := NormalizeSample(m.audio.cfg, audioBufs[i])
-			if err != nil {
-				return nil, err
-			}
-			samples[i] = Sample{
-				Data:      norm,
-				Duration:  m.audio.durationAt(sIdx),
-				CTSOffset: m.audio.ctsAt(sIdx) + m.audio.ctsShift,
-				IsSync:    true,
-			}
-		}
-		tracks = append(tracks, SegmentTrack{
-			TrackID:             m.audio.cfg.TrackID,
-			Codec:               m.audio.cfg.Codec,
-			BaseMediaDecodeTime: uint64(baseDTS),
-			Samples:             samples,
-		})
+		tracks = append(tracks, tr)
 	}
-
 	return tracks, nil
 }
 

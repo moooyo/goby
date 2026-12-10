@@ -211,7 +211,9 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 	if req.DemuxWindowReader != nil {
 		segReq.DemuxWindowReader = req.DemuxWindowReader
 		segReq.DemuxInputFormat = req.DemuxInputFormat
-		segReq.DemuxRemapped = true
+		// Raw Matroska windows preserve original container Tracks and stream indices
+		// verbatim; remuxed fMP4 windows remap selected video/audio to stream 0/1.
+		segReq.DemuxRemapped = req.DemuxInputFormat != "matroska"
 		if inputPath == "" {
 			if segReq.SourceRangeURL != "" {
 				inputPath = segReq.SourceRangeURL
@@ -289,10 +291,14 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 				if sub, ok := findSubtitleMeta(req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); ok && isBitmapSubtitleCodec(sub.Codec) {
 					burnSubStreamIdx = sub.Index
 					burnSubCodec = canonicalBitmapSubtitleCodec(sub.Codec)
-					// Bitmap subtitle burn-in reads the embedded subtitle track directly from the source container.
-					segReq.DemuxWindowReader = nil
-					segReq.DemuxInputFormat = ""
-					segReq.DemuxRemapped = false
+					// Bitmap subtitle burn-in reads the embedded subtitle track directly from the container.
+					// Raw Matroska windows preserve all original tracks (including PGS/VobSub) verbatim;
+					// remuxed fMP4 windows strip subtitles and must fall back to the original container.
+					if segReq.DemuxInputFormat != "matroska" {
+						segReq.DemuxWindowReader = nil
+						segReq.DemuxInputFormat = ""
+						segReq.DemuxRemapped = false
+					}
 				} else if p, bErr := a.materializeBurnSubtitle(ctx, req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); bErr == nil && p != "" {
 					burnSubPath = p
 					// Subtitle burn-in references a local materialized file on this node.

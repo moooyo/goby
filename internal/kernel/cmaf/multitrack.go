@@ -8,9 +8,16 @@ import (
 
 // MultiAudioTrack describes one indexed audio track within a MultiAudioIndex.
 // Config.TrackID is always 1 so each demuxed audio rendition produces an
-// independent single-track CMAF stream.
+// independent single-track CMAF stream when CMAFMuxable is true. Non-CMAF
+// audio tracks (e.g. TrueHD, DTS/DTS-HD, PCM, Vorbis, MP3) are captured with
+// CMAFMuxable = false so Tier 1 Remux excludes them while Demux-at-Edge knows
+// about every track in the container.
 type MultiAudioTrack struct {
 	ContainerTrackIndex int
+	TrackNumber         uint64 // Matroska TrackNumber (0 for MP4)
+	CodecID             string // raw container codec ID (e.g. "A_TRUEHD", "A_DTS", "A_AAC")
+	Title               string // optional container track title (MKV Name 0x536E)
+	CMAFMuxable         bool
 	Config              TrackConfig
 }
 
@@ -23,31 +30,54 @@ type mp4MultiAudioIndex struct {
 }
 
 type mkvMultiAudioIndex struct {
-	fileSize       int64
-	segDataOffset  int64
-	segEndOffset   int64
-	timestampScale uint64
-	video          *mkvTrackInfo
-	audios         []*mkvTrackInfo
-	cues           []mkvCueEntry
+	fileSize              int64
+	segDataOffset         int64
+	segEndOffset          int64
+	timestampScale        uint64
+	video                 *mkvTrackInfo
+	audios                []*mkvTrackInfo
+	subtitles             []SubtitleTrack
+	rawHeader             []byte // EBML Header + unknown-size Segment + Info + Tracks
+	cues                  []mkvCueEntry
+	globalMaxReorderDepth int
+	videoReorderShift     int64
 }
 
 // MultiAudioIndex holds bounded container metadata and sample/cue tables for
-// one optional video track plus N audio tracks from a single MP4 or MKV file.
-// Every track produces independent single-track (track_ID = 1) CMAF init and
-// media segments aligned on the same deterministic timeline origin OriginMS.
+// one optional video track plus N audio tracks (and embedded MKV subtitle tracks)
+// from a single MP4 or MKV file.
+// Every CMAF-muxable track produces independent single-track (track_ID = 1) CMAF
+// init and media segments aligned on the same deterministic timeline origin OriginMS.
 type MultiAudioIndex struct {
-	Container     string // "mp4" or "mkv"
-	DurationMS    int64
-	OriginMS      int64 // shared deterministic timeline origin t0 in milliseconds
-	VideoTrack    *TrackConfig
-	VideoTrackIdx int // 0-based container track index, or -1 if omitted
-	AudioTracks   []MultiAudioTrack
-	Keyframes     []Keyframe
+	Container             string // "mp4" or "mkv"
+	DurationMS            int64
+	OriginMS              int64 // shared deterministic timeline origin t0 in milliseconds
+	VideoTrack            *TrackConfig
+	VideoTrackIdx         int // 0-based container track index, or -1 if omitted
+	AudioTracks           []MultiAudioTrack
+	SubtitleTracks        []SubtitleTrack
+	Keyframes             []Keyframe
+	GlobalMaxReorderDepth int   // full-file maximum B-frame reorder depth (MKV video)
+	VideoReorderShift     int64 // global DTS shift in video timescale units (MKV video)
 
 	memoryBytes int64
 	mp4         *mp4MultiAudioIndex
 	mkv         *mkvMultiAudioIndex
+}
+
+// HasMKVRawHeader reports whether idx holds pre-assembled Matroska header bytes
+// (EBML Header + unknown-size Segment + Info + Tracks) for O(1) raw MKV windowing.
+func (idx *MultiAudioIndex) HasMKVRawHeader() bool {
+	return idx != nil && idx.Container == "mkv" && idx.mkv != nil && len(idx.mkv.rawHeader) > 0 && len(idx.mkv.cues) > 0
+}
+
+// MKVRawHeader returns the pre-assembled Matroska header prefix bytes, or nil
+// for non-MKV indices. Callers must treat the returned slice as read-only.
+func (idx *MultiAudioIndex) MKVRawHeader() []byte {
+	if idx == nil || idx.mkv == nil {
+		return nil
+	}
+	return idx.mkv.rawHeader
 }
 
 // IndexMultiAudio parses an MP4/MOV or MKV/WebM container via bounded
@@ -128,60 +158,11 @@ func (idx *MultiAudioIndex) Segments(targetDurationMS int64) []SegmentSpec {
 	if idx == nil {
 		return nil
 	}
-	if targetDurationMS <= 0 {
-		targetDurationMS = DefaultSegmentDurationMS
-	}
-	if len(idx.Keyframes) == 0 {
-		if idx.DurationMS <= 0 {
-			return nil
-		}
-		var segs []SegmentSpec
-		for t := idx.OriginMS; t < idx.DurationMS; t += targetDurationMS {
-			end := t + targetDurationMS
-			if end > idx.DurationMS {
-				end = idx.DurationMS
-			}
-			segs = append(segs, SegmentSpec{
-				StartMS: t,
-				EndMS:   end,
-			})
-		}
-		return segs
-	}
-
 	totalVideoSamples := 0
 	if idx.mp4 != nil && idx.mp4.video != nil {
 		totalVideoSamples = int(idx.mp4.video.sampleCount)
 	}
-
-	var segs []SegmentSpec
-	i := 0
-	for i < len(idx.Keyframes) {
-		j := i + 1
-		for j < len(idx.Keyframes) && idx.Keyframes[j].TimeMS-idx.Keyframes[i].TimeMS < targetDurationMS {
-			j++
-		}
-		spec := SegmentSpec{
-			StartVideoSample: idx.Keyframes[i].SampleIndex,
-			StartMS:          idx.Keyframes[i].TimeMS,
-			StartCueIndex:    i,
-		}
-		if j < len(idx.Keyframes) {
-			spec.EndVideoSample = idx.Keyframes[j].SampleIndex
-			spec.EndMS = idx.Keyframes[j].TimeMS
-			spec.EndCueIndex = j
-		} else {
-			spec.EndVideoSample = totalVideoSamples
-			spec.EndMS = idx.DurationMS
-			if spec.EndMS < spec.StartMS {
-				spec.EndMS = spec.StartMS
-			}
-			spec.EndCueIndex = len(idx.Keyframes)
-		}
-		segs = append(segs, spec)
-		i = j
-	}
-	return segs
+	return partitionSegments(idx.Keyframes, idx.OriginMS, idx.DurationMS, totalVideoSamples, targetDurationMS)
 }
 
 // BuildVideoInitSegment builds the video-only init.mp4 (track_ID = 1).
@@ -197,6 +178,9 @@ func (idx *MultiAudioIndex) BuildVideoInitSegment() ([]byte, error) {
 func (idx *MultiAudioIndex) BuildAudioInitSegment(audioPos int) ([]byte, error) {
 	if idx == nil || audioPos < 0 || audioPos >= len(idx.AudioTracks) {
 		return nil, ErrFallback{Reason: "audio_track_not_found"}
+	}
+	if !idx.AudioTracks[audioPos].CMAFMuxable {
+		return nil, ErrFallback{Reason: "audio_track_not_cmaf_muxable"}
 	}
 	return BuildAudioOnlyInitSegment(idx.AudioTracks[audioPos].Config)
 }
@@ -227,6 +211,9 @@ func (idx *MultiAudioIndex) ReadAudioSegment(r io.ReaderAt, audioPos int, seg Se
 	}
 	if audioPos < 0 || audioPos >= len(idx.AudioTracks) {
 		return SegmentTrack{}, ErrFallback{Reason: "audio_track_not_found"}
+	}
+	if !idx.AudioTracks[audioPos].CMAFMuxable {
+		return SegmentTrack{}, ErrFallback{Reason: "audio_track_not_cmaf_muxable"}
 	}
 	switch idx.Container {
 	case "mp4":
@@ -509,6 +496,7 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 	for i, tbl := range audioTables {
 		audioOut[i] = MultiAudioTrack{
 			ContainerTrackIndex: audioTrackIdxs[i],
+			CMAFMuxable:         true,
 			Config:              tbl.cfg,
 		}
 	}
@@ -546,7 +534,6 @@ func (idx *MultiAudioIndex) readMP4VideoSegment(r io.ReaderAt, seg SegmentSpec) 
 	if vCount <= 0 {
 		return SegmentTrack{}, ErrFallback{Reason: "segment_empty"}
 	}
-
 	reqs, err := m.video.appendReadReqs(make([]sampleReadReq, 0, vCount), 0, vStart, vEnd, m.fileSize)
 	if err != nil {
 		return SegmentTrack{}, err
@@ -555,31 +542,7 @@ func (idx *MultiAudioIndex) readMP4VideoSegment(r io.ReaderAt, seg SegmentSpec) 
 	if err := executeCoalescedReads(r, reqs, videoBufs, nil); err != nil {
 		return SegmentTrack{}, err
 	}
-
-	samples := make([]Sample, vCount)
-	baseDTS := m.video.dtsAt(vStart) + m.video.dtsShift
-	if baseDTS < 0 {
-		baseDTS = 0
-	}
-	for i := 0; i < vCount; i++ {
-		sIdx := vStart + i
-		norm, err := NormalizeSample(m.video.cfg, videoBufs[i])
-		if err != nil {
-			return SegmentTrack{}, err
-		}
-		samples[i] = Sample{
-			Data:      norm,
-			Duration:  m.video.durationAt(sIdx),
-			CTSOffset: m.video.ctsAt(sIdx) + m.video.ctsShift,
-			IsSync:    m.video.isSyncSample(sIdx),
-		}
-	}
-	return SegmentTrack{
-		TrackID:             1,
-		Codec:               m.video.cfg.Codec,
-		BaseMediaDecodeTime: uint64(baseDTS),
-		Samples:             samples,
-	}, nil
+	return buildMP4SegmentTrack(m.video, 1, vStart, videoBufs, false)
 }
 
 func (idx *MultiAudioIndex) readMP4AudioSegment(r io.ReaderAt, audioPos int, seg SegmentSpec) (SegmentTrack, error) {
@@ -588,36 +551,12 @@ func (idx *MultiAudioIndex) readMP4AudioSegment(r io.ReaderAt, audioPos int, seg
 		return SegmentTrack{}, ErrFallback{Reason: "mp4_not_indexed"}
 	}
 	audio := m.audios[audioPos]
-
-	winStartMS := seg.StartMS
-	winEndMS := seg.EndMS
-	isLastSeg := false
-
-	if m.video != nil && m.video.sampleCount > 0 {
-		vStart, vEnd := selectMP4VideoRange(m.video, seg)
-		if vEnd == int(m.video.sampleCount) {
-			isLastSeg = true
-		}
-		if vEnd > vStart && winEndMS <= winStartMS {
-			startPTS := m.video.dtsAt(vStart) + int64(m.video.ctsAt(vStart)) + m.video.editShift
-			winStartMS = rescaleInt64(startPTS, MillisecondsPerSecond, int64(m.video.cfg.Timescale))
-			if vEnd < int(m.video.sampleCount) {
-				endPTS := m.video.dtsAt(vEnd) + int64(m.video.ctsAt(vEnd)) + m.video.editShift
-				winEndMS = rescaleInt64(endPTS, MillisecondsPerSecond, int64(m.video.cfg.Timescale))
-			} else {
-				winEndMS = idx.DurationMS
-			}
-		}
-	} else if seg.EndMS >= idx.DurationMS {
-		isLastSeg = true
-	}
-
+	_, _, winStartMS, winEndMS, isLastSeg := resolveMP4SegmentWindow(m.video, seg, idx.DurationMS)
 	aStart, aEnd := selectMP4AudioRange(audio, winStartMS, winEndMS, isLastSeg)
 	aCount := aEnd - aStart
 	if aCount <= 0 {
 		return SegmentTrack{}, ErrFallback{Reason: "segment_empty"}
 	}
-
 	reqs, err := audio.appendReadReqs(make([]sampleReadReq, 0, aCount), 1, aStart, aEnd, m.fileSize)
 	if err != nil {
 		return SegmentTrack{}, err
@@ -626,31 +565,7 @@ func (idx *MultiAudioIndex) readMP4AudioSegment(r io.ReaderAt, audioPos int, seg
 	if err := executeCoalescedReads(r, reqs, nil, audioBufs); err != nil {
 		return SegmentTrack{}, err
 	}
-
-	samples := make([]Sample, aCount)
-	baseDTS := audio.dtsAt(aStart) + audio.dtsShift
-	if baseDTS < 0 {
-		baseDTS = 0
-	}
-	for i := 0; i < aCount; i++ {
-		sIdx := aStart + i
-		norm, err := NormalizeSample(audio.cfg, audioBufs[i])
-		if err != nil {
-			return SegmentTrack{}, err
-		}
-		samples[i] = Sample{
-			Data:      norm,
-			Duration:  audio.durationAt(sIdx),
-			CTSOffset: audio.ctsAt(sIdx) + audio.ctsShift,
-			IsSync:    true,
-		}
-	}
-	return SegmentTrack{
-		TrackID:             1,
-		Codec:               audio.cfg.Codec,
-		BaseMediaDecodeTime: uint64(baseDTS),
-		Samples:             samples,
-	}, nil
+	return buildMP4SegmentTrack(audio, 1, aStart, audioBufs, true)
 }
 
 func selectMP4VideoRange(video *mp4TrackTable, seg SegmentSpec) (int, int) {
@@ -686,148 +601,16 @@ func selectMP4VideoRange(video *mp4TrackTable, seg SegmentSpec) (int, int) {
 // --- MKV multi-audio indexing & single-track reading ---
 
 func indexMultiAudioMKV(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackIdxs []int) (*MultiAudioIndex, error) {
-	const initialWindow int64 = 64 << 10
-	readLen := min(size, initialWindow)
-	win := make([]byte, readLen)
-	if _, err := readFullAt(r, win, 0); err != nil {
-		return nil, ErrFallback{Reason: "mkv_read_header_failed"}
-	}
+	return indexMultiAudioMKVCore(r, size, videoTrackIdx, audioTrackIdxs, true)
+}
 
-	pos := 0
-	id, elSize, hdrLen, unknown, ok := readEBMLHeader(win, pos)
-	if !ok || id != mkvIDHeader || unknown || elSize < 0 || int64(pos+hdrLen)+elSize > int64(len(win)) {
-		return nil, ErrFallback{Reason: "mkv_invalid_ebml_header"}
-	}
-	if !validateMKVDocType(win[pos+hdrLen : pos+hdrLen+int(elSize)]) {
-		return nil, ErrFallback{Reason: "mkv_unsupported_doctype"}
-	}
-	pos += hdrLen + int(elSize)
-
-	segID, segSize, segHdrLen, segUnknown, ok := readEBMLHeader(win, pos)
-	if !ok || segID != mkvIDSegment {
-		return nil, ErrFallback{Reason: "mkv_missing_segment"}
-	}
-	segDataOffset := int64(pos + segHdrLen)
-	segEndOffset := size
-	if !segUnknown && segSize >= 0 && segDataOffset+segSize < size {
-		segEndOffset = segDataOffset + segSize
-	}
-
-	var (
-		infoPayload        []byte
-		tracksPayload      []byte
-		cuesPayload        []byte
-		seekInfoPos        int64 = -1
-		seekTracksPos      int64 = -1
-		seekCuesPos        int64 = -1
-		secondarySeekHeads []int64
-		firstClusterOffset int64 = -1
-	)
-
-	curOffset := segDataOffset
-	for curOffset < segEndOffset {
-		elID, elSz, elHL, elUnk, ok := readEBMLHeaderAt(r, segEndOffset, win, curOffset)
-		if !ok {
-			break
-		}
-		if elID == mkvIDCluster {
-			firstClusterOffset = curOffset
-			break
-		}
-		if elUnk || elSz < 0 || curOffset+int64(elHL)+elSz > segEndOffset {
-			return nil, ErrFallback{Reason: "mkv_malformed_top_element"}
-		}
-		payloadOffset := curOffset + int64(elHL)
-		switch elID {
-		case mkvIDSeekHead:
-			if elSz <= MaxMKVHeaderElementBytes {
-				if sh, ok := readWindowOrReader(r, win, payloadOffset, elSz, MaxMKVHeaderElementBytes); ok {
-					parseMKVSeekHead(sh, &seekInfoPos, &seekTracksPos, &seekCuesPos, &secondarySeekHeads)
-				}
-			}
-		case mkvIDInfo:
-			if elSz > MaxMKVHeaderElementBytes {
-				return nil, ErrFallback{Reason: "mkv_info_too_large"}
-			}
-			p, ok := readWindowOrReader(r, win, payloadOffset, elSz, MaxMKVHeaderElementBytes)
-			if !ok {
-				return nil, ErrFallback{Reason: "mkv_read_info_failed"}
-			}
-			infoPayload = p
-		case mkvIDTracks:
-			if elSz > MaxMKVHeaderElementBytes {
-				return nil, ErrFallback{Reason: "mkv_tracks_too_large"}
-			}
-			p, ok := readWindowOrReader(r, win, payloadOffset, elSz, MaxMKVHeaderElementBytes)
-			if !ok {
-				return nil, ErrFallback{Reason: "mkv_read_tracks_failed"}
-			}
-			tracksPayload = p
-		case mkvIDCues:
-			if elSz > MaxMKVCuesBytes {
-				return nil, ErrFallback{Reason: "mkv_cues_too_large"}
-			}
-			p, ok := readWindowOrReader(r, win, payloadOffset, elSz, MaxMKVCuesBytes)
-			if !ok {
-				return nil, ErrFallback{Reason: "mkv_read_cues_failed"}
-			}
-			cuesPayload = p
-		}
-		curOffset = payloadOffset + elSz
-	}
-
-	for i := 0; i < len(secondarySeekHeads) && i < 2 && (infoPayload == nil || tracksPayload == nil || cuesPayload == nil); i++ {
-		shOff := segDataOffset + secondarySeekHeads[i]
-		if sh, err := readEBMLElementPayloadAt(r, segEndOffset, shOff, mkvIDSeekHead, MaxMKVHeaderElementBytes); err == nil {
-			parseMKVSeekHead(sh, &seekInfoPos, &seekTracksPos, &seekCuesPos, nil)
-		}
-	}
-
-	if infoPayload == nil && seekInfoPos >= 0 {
-		p, err := readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+seekInfoPos, mkvIDInfo, MaxMKVHeaderElementBytes)
-		if err != nil {
-			return nil, err
-		}
-		infoPayload = p
-	}
-	if tracksPayload == nil && seekTracksPos >= 0 {
-		p, err := readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+seekTracksPos, mkvIDTracks, MaxMKVHeaderElementBytes)
-		if err != nil {
-			return nil, err
-		}
-		tracksPayload = p
-	}
-	if cuesPayload == nil && seekCuesPos >= 0 {
-		p, err := readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+seekCuesPos, mkvIDCues, MaxMKVCuesBytes)
-		if err != nil {
-			return nil, err
-		}
-		cuesPayload = p
-	}
-	if cuesPayload == nil {
-		p, err := discoverTrailingMKVCues(r, segDataOffset, segEndOffset)
-		if err != nil {
-			return nil, err
-		}
-		cuesPayload = p
-	}
-
-	if infoPayload == nil {
-		return nil, ErrFallback{Reason: "mkv_missing_info"}
-	}
-	if tracksPayload == nil {
-		return nil, ErrFallback{Reason: "mkv_missing_tracks"}
-	}
-	if cuesPayload == nil {
-		return nil, ErrFallback{Reason: "mkv_no_cues"}
-	}
-
-	timestampScale, durationMS, err := parseMKVInfoBox(infoPayload)
+func indexMultiAudioMKVCore(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackIdxs []int, allowNonCMAFAudio bool) (*MultiAudioIndex, error) {
+	meta, err := readMKVContainerMeta(r, size)
 	if err != nil {
 		return nil, err
 	}
 
-	videoTrack, audioTracks, err := parseMKVTracksBoxMulti(tracksPayload, timestampScale, videoTrackIdx, audioTrackIdxs)
+	videoTrack, audioTracks, resolvedAudioIdxs, subtitleTracks, err := parseMKVTracksBoxMulti(meta.tracksPayload, meta.timestampScale, videoTrackIdx, audioTrackIdxs, allowNonCMAFAudio)
 	if err != nil {
 		return nil, err
 	}
@@ -838,7 +621,7 @@ func indexMultiAudioMKV(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 	} else if len(audioTracks) > 0 {
 		cueTrackNum = audioTracks[0].trackNumber
 	}
-	cues, err := parseMKVCuesBox(cuesPayload, segDataOffset, segEndOffset, timestampScale, cueTrackNum)
+	cues, err := parseMKVCuesBox(meta.cuesPayload, meta.segDataOffset, meta.segEndOffset, meta.timestampScale, cueTrackNum)
 	if err != nil {
 		return nil, err
 	}
@@ -846,35 +629,42 @@ func indexMultiAudioMKV(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 		return nil, ErrFallback{Reason: "mkv_no_cues"}
 	}
 
-	memUsed := int64(len(cues))*24 + int64(len(cues))*40 + 512
+	rawHeader := buildMKVRawHeader(meta.ebmlHeaderRaw, meta.infoPayload, meta.tracksPayload)
+
+	memUsed := int64(len(cues))*24 + int64(len(cues))*40 + int64(len(rawHeader)) + 512
 	if videoTrack != nil {
 		memUsed += int64(len(videoTrack.cfg.CodecConfig))
 	}
 	for _, a := range audioTracks {
 		memUsed += int64(len(a.cfg.CodecConfig)) + 128
 	}
+	for _, st := range subtitleTracks {
+		memUsed += int64(len(st.CodecPrivate)) + 128
+	}
 	if memUsed > MaxIndexMemoryBytes {
 		return nil, ErrFallback{Reason: "mkv_index_too_large"}
 	}
 
-	clusterOff := firstClusterOffset
+	clusterOff := meta.firstClusterOffset
 	if clusterOff < 0 {
 		clusterOff = cues[0].clusterOffset
 	}
 	for _, a := range audioTracks {
-		if a.needFrameConfig {
-			if err := populateMKVAudioConfigFromCluster(r, segEndOffset, clusterOff, a); err != nil {
+		if a.cmafMuxable && a.needFrameConfig {
+			if err := populateMKVAudioConfigFromCluster(r, meta.segEndOffset, clusterOff, a); err != nil {
 				return nil, err
 			}
 		}
 	}
+
+	globalMaxReorderDepth, videoReorderShift := computeMKVGlobalVideoReorder(r, meta.segEndOffset, meta.timestampScale, videoTrack, cues)
 
 	var keyframes []Keyframe
 	if videoTrack != nil {
 		keyframes = make([]Keyframe, len(cues))
 		vTS := int64(videoTrack.cfg.Timescale)
 		for i, c := range cues {
-			pts := mkvTimeToTimescale(c.cueTime, timestampScale, vTS)
+			pts := mkvTimeToTimescale(c.cueTime, meta.timestampScale, vTS)
 			keyframes[i] = Keyframe{
 				SampleIndex: i,
 				PTS:         pts,
@@ -885,6 +675,7 @@ func indexMultiAudioMKV(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 		}
 	}
 
+	durationMS := meta.durationMS
 	if durationMS <= 0 && len(cues) > 0 {
 		durationMS = cues[len(cues)-1].timeMS
 	}
@@ -899,27 +690,38 @@ func indexMultiAudioMKV(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 	audioOut := make([]MultiAudioTrack, len(audioTracks))
 	for i, a := range audioTracks {
 		audioOut[i] = MultiAudioTrack{
-			ContainerTrackIndex: audioTrackIdxs[i],
+			ContainerTrackIndex: resolvedAudioIdxs[i],
+			TrackNumber:         a.trackNumber,
+			CodecID:             a.codecID,
+			Title:               a.title,
+			CMAFMuxable:         a.cmafMuxable,
 			Config:              a.cfg,
 		}
 	}
 
 	idx := &MultiAudioIndex{
-		Container:     "mkv",
-		DurationMS:    durationMS,
-		OriginMS:      originMS,
-		VideoTrackIdx: videoTrackIdx,
-		AudioTracks:   audioOut,
-		Keyframes:     keyframes,
-		memoryBytes:   memUsed,
+		Container:             "mkv",
+		DurationMS:            durationMS,
+		OriginMS:              originMS,
+		VideoTrackIdx:         videoTrackIdx,
+		AudioTracks:           audioOut,
+		SubtitleTracks:        subtitleTracks,
+		Keyframes:             keyframes,
+		GlobalMaxReorderDepth: globalMaxReorderDepth,
+		VideoReorderShift:     videoReorderShift,
+		memoryBytes:           memUsed,
 		mkv: &mkvMultiAudioIndex{
-			fileSize:       size,
-			segDataOffset:  segDataOffset,
-			segEndOffset:   segEndOffset,
-			timestampScale: timestampScale,
-			video:          videoTrack,
-			audios:         audioTracks,
-			cues:           cues,
+			fileSize:              size,
+			segDataOffset:         meta.segDataOffset,
+			segEndOffset:          meta.segEndOffset,
+			timestampScale:        meta.timestampScale,
+			video:                 videoTrack,
+			audios:                audioTracks,
+			subtitles:             subtitleTracks,
+			rawHeader:             rawHeader,
+			cues:                  cues,
+			globalMaxReorderDepth: globalMaxReorderDepth,
+			videoReorderShift:     videoReorderShift,
 		},
 	}
 	if videoTrack != nil {
@@ -929,18 +731,31 @@ func indexMultiAudioMKV(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 	return idx, nil
 }
 
-func parseMKVTracksBoxMulti(data []byte, timestampScale uint64, videoTrackIdx int, audioTrackIdxs []int) (*mkvTrackInfo, []*mkvTrackInfo, error) {
+func parseMKVTracksBoxMulti(
+	data []byte,
+	timestampScale uint64,
+	videoTrackIdx int,
+	audioTrackIdxs []int,
+	allowNonCMAFAudio bool,
+) (*mkvTrackInfo, []*mkvTrackInfo, []int, []SubtitleTrack, error) {
+	explicitAudio := len(audioTrackIdxs) > 0 || !allowNonCMAFAudio
 	audioSlotByIdx := make(map[int]int, len(audioTrackIdxs))
 	for slot, idx := range audioTrackIdxs {
 		audioSlotByIdx[idx] = slot
 	}
 
 	var (
-		entryIdx    int
-		videoTrack  *mkvTrackInfo
-		audioTracks = make([]*mkvTrackInfo, len(audioTrackIdxs))
-		parseErr    error
+		entryIdx       int
+		videoTrack     *mkvTrackInfo
+		audioTracks    []*mkvTrackInfo
+		resolvedIdxs   []int
+		subtitleTracks []SubtitleTrack
+		parseErr       error
 	)
+	if len(audioTrackIdxs) > 0 {
+		audioTracks = make([]*mkvTrackInfo, len(audioTrackIdxs))
+		resolvedIdxs = append([]int(nil), audioTrackIdxs...)
+	}
 
 	ok := walkEBML(data, func(id uint32, payload []byte) bool {
 		if id != mkvIDTrackEntry {
@@ -948,40 +763,73 @@ func parseMKVTracksBoxMulti(data []byte, timestampScale uint64, videoTrackIdx in
 		}
 		curIdx := entryIdx
 		entryIdx++
-		wantVideo := curIdx == videoTrackIdx
-		audioSlot, wantAudio := audioSlotByIdx[curIdx]
-		if !wantVideo && !wantAudio {
+
+		if sub, isSub := parseMKVSubtitleTrackEntry(payload, curIdx); isSub {
+			subtitleTracks = append(subtitleTracks, sub)
+			if curIdx == videoTrackIdx {
+				parseErr = ErrFallback{Reason: "video_track_not_found"}
+				return false
+			}
+			if _, wantAudio := audioSlotByIdx[curIdx]; wantAudio {
+				parseErr = ErrFallback{Reason: "audio_track_not_found"}
+				return false
+			}
 			return true
 		}
-		tr, err := parseMKVTrackEntryBox(payload, timestampScale, wantVideo)
-		if err != nil {
-			parseErr = err
-			return false
-		}
-		tr.cfg.TrackID = 1
+
+		wantVideo := curIdx == videoTrackIdx
+		audioSlot, wantAudio := audioSlotByIdx[curIdx]
+
 		if wantVideo {
+			tr, err := parseMKVTrackEntryBoxEx(payload, timestampScale, true, false)
+			if err != nil {
+				parseErr = err
+				return false
+			}
+			tr.cfg.TrackID = 1
 			videoTrack = tr
-		} else {
-			tr.cfg.Language = normalizeISO639Lang(tr.cfg.Language)
+			return true
+		}
+
+		if wantAudio {
+			tr, err := parseMKVTrackEntryBoxEx(payload, timestampScale, false, allowNonCMAFAudio)
+			if err != nil {
+				parseErr = err
+				return false
+			}
+			tr.cfg.TrackID = 1
+			if allowNonCMAFAudio {
+				tr.cfg.Language = normalizeISO639Lang(tr.cfg.Language)
+			}
 			audioTracks[audioSlot] = tr
+			return true
+		}
+
+		if !explicitAudio {
+			if tr, err := parseMKVTrackEntryBoxEx(payload, timestampScale, false, true); err == nil {
+				tr.cfg.TrackID = 1
+				tr.cfg.Language = normalizeISO639Lang(tr.cfg.Language)
+				audioTracks = append(audioTracks, tr)
+				resolvedIdxs = append(resolvedIdxs, curIdx)
+			}
 		}
 		return true
 	})
 	if parseErr != nil {
-		return nil, nil, parseErr
+		return nil, nil, nil, nil, parseErr
 	}
 	if !ok {
-		return nil, nil, ErrFallback{Reason: "mkv_invalid_tracks"}
+		return nil, nil, nil, nil, ErrFallback{Reason: "mkv_invalid_tracks"}
 	}
 	if videoTrackIdx >= 0 && videoTrack == nil {
-		return nil, nil, ErrFallback{Reason: "video_track_not_found"}
+		return nil, nil, nil, nil, ErrFallback{Reason: "video_track_not_found"}
 	}
 	for _, a := range audioTracks {
 		if a == nil {
-			return nil, nil, ErrFallback{Reason: "audio_track_not_found"}
+			return nil, nil, nil, nil, ErrFallback{Reason: "audio_track_not_found"}
 		}
 	}
-	return videoTrack, audioTracks, nil
+	return videoTrack, audioTracks, resolvedIdxs, subtitleTracks, nil
 }
 
 func (idx *MultiAudioIndex) readMKVVideoSegment(r io.ReaderAt, seg SegmentSpec) (SegmentTrack, error) {
@@ -989,29 +837,7 @@ func (idx *MultiAudioIndex) readMKVVideoSegment(r io.ReaderAt, seg SegmentSpec) 
 	if m == nil || m.video == nil || len(m.cues) == 0 {
 		return SegmentTrack{}, ErrFallback{Reason: "mkv_not_indexed"}
 	}
-	view := &Index{
-		Container:  "mkv",
-		DurationMS: idx.DurationMS,
-		mkv: &mkvIndex{
-			fileSize:       m.fileSize,
-			segDataOffset:  m.segDataOffset,
-			segEndOffset:   m.segEndOffset,
-			timestampScale: m.timestampScale,
-			video:          m.video,
-			audio:          nil,
-			cues:           m.cues,
-		},
-	}
-	tracks, err := view.readMKVSegment(r, seg)
-	if err != nil {
-		return SegmentTrack{}, err
-	}
-	if len(tracks) == 0 {
-		return SegmentTrack{}, ErrFallback{Reason: "segment_empty"}
-	}
-	tr := tracks[0]
-	tr.TrackID = 1
-	return tr, nil
+	return idx.readMKVSingleTrack(r, seg, m.video, nil)
 }
 
 func (idx *MultiAudioIndex) readMKVAudioSegment(r io.ReaderAt, audioPos int, seg SegmentSpec) (SegmentTrack, error) {
@@ -1019,17 +845,24 @@ func (idx *MultiAudioIndex) readMKVAudioSegment(r io.ReaderAt, audioPos int, seg
 	if m == nil || audioPos < 0 || audioPos >= len(m.audios) || m.audios[audioPos] == nil || len(m.cues) == 0 {
 		return SegmentTrack{}, ErrFallback{Reason: "mkv_not_indexed"}
 	}
+	return idx.readMKVSingleTrack(r, seg, nil, m.audios[audioPos])
+}
+
+func (idx *MultiAudioIndex) readMKVSingleTrack(r io.ReaderAt, seg SegmentSpec, video, audio *mkvTrackInfo) (SegmentTrack, error) {
+	m := idx.mkv
 	view := &Index{
 		Container:  "mkv",
 		DurationMS: idx.DurationMS,
 		mkv: &mkvIndex{
-			fileSize:       m.fileSize,
-			segDataOffset:  m.segDataOffset,
-			segEndOffset:   m.segEndOffset,
-			timestampScale: m.timestampScale,
-			video:          nil,
-			audio:          m.audios[audioPos],
-			cues:           m.cues,
+			fileSize:              m.fileSize,
+			segDataOffset:         m.segDataOffset,
+			segEndOffset:          m.segEndOffset,
+			timestampScale:        m.timestampScale,
+			video:                 video,
+			audio:                 audio,
+			cues:                  m.cues,
+			globalMaxReorderDepth: m.globalMaxReorderDepth,
+			videoReorderShift:     m.videoReorderShift,
 		},
 	}
 	tracks, err := view.readMKVSegment(r, seg)

@@ -86,7 +86,11 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 		}
 		var found bool
 		subStream, found = findSubtitleStream(detail.Versions, mediaSourceID, streamIndex)
-		if !found || subStream.BlobKey == "" {
+		if !found {
+			writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
+			return
+		}
+		if subStream.BlobKey == "" && (a.mediaPlane == nil || subStream.IsExternal || !isTextSubtitleCodec(subStream.Codec)) {
 			writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
 			return
 		}
@@ -146,21 +150,40 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := a.readBlobBytes(r.Context(), subStream.BlobKey)
-	if err != nil {
-		writeMediaPlaneError(w, err)
+	reqFmt := normalizeSubtitleCodec(format)
+	switch reqFmt {
+	case "vtt", "srt", "ass", "ssa":
+	default:
+		writeEmbyError(w, http.StatusUnsupportedMediaType, "unsupported subtitle format")
 		return
 	}
 
-	reqFmt := normalizeSubtitleCodec(format)
-	srcCodec := normalizeSubtitleCodec(subStream.Codec)
-	if srcCodec == "" {
-		srcCodec = reqFmt
-	}
-
 	var out []byte
-	switch reqFmt {
-	case "vtt", "srt", "ass", "ssa":
+	if subStream.BlobKey == "" {
+		// On-the-fly pure-Go MKV text subtitle extraction fallback while background
+		// extraction has not yet persisted a BlobStore key.
+		extracted, _, extractErr := a.mediaPlane.ExtractEmbeddedSubtitle(r.Context(), mediaSourceID, streamIndex, reqFmt)
+		if extractErr != nil {
+			if errors.Is(extractErr, mediaplane.ErrTrackNotFound) {
+				writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
+				return
+			}
+			writeMediaPlaneError(w, extractErr)
+			return
+		}
+		out = extracted
+	} else {
+		raw, err := a.readBlobBytes(r.Context(), subStream.BlobKey)
+		if err != nil {
+			writeMediaPlaneError(w, err)
+			return
+		}
+
+		srcCodec := normalizeSubtitleCodec(subStream.Codec)
+		if srcCodec == "" {
+			srcCodec = reqFmt
+		}
+
 		if reqFmt == srcCodec && reqFmt != "vtt" {
 			out = raw
 		} else {
@@ -171,9 +194,6 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 			}
 			out = converted
 		}
-	default:
-		writeEmbyError(w, http.StatusUnsupportedMediaType, "unsupported subtitle format")
-		return
 	}
 
 	if offsetMS := ticksToMS(startPosTicks); offsetMS > 0 {

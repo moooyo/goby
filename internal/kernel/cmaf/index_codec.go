@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	// IndexFormatVersion is the current binary format version for goby.idx.v1 blobs.
-	IndexFormatVersion uint16 = 1
+	// IndexFormatVersion is the current binary format version for goby.idx.v2 blobs.
+	IndexFormatVersion uint16 = 2
 
 	// IndexFlagPrebuiltInits indicates Section 1 (SUMMARY) includes prebuilt
 	// video and per-audio CMAF init.mp4 segments for zero-compute serving.
@@ -26,19 +26,21 @@ const (
 )
 
 const (
-	indexHeaderSize      = 64
-	indexTOCEntrySize    = 16
-	indexKnownFlagsMask  = IndexFlagPrebuiltInits | IndexFlagScannedMKVCues
-	indexMaxSections     = 16
-	indexMaxAudioTracks  = 64
-	indexMaxKeyframes    = 500_000
-	indexMaxMKVCues      = 500_000
-	indexMaxInitBytes    = 2 << 20 // 2 MiB per prebuilt init segment
-	indexMaxCodecConfig  = 1 << 20 // 1 MiB per track codec config
-	indexMaxDVConfig     = 64 << 10
-	indexMaxShortBytes   = 256
-	indexMaxShortString  = 64
-	indexDeflateMinBytes = 4 << 10 // compress Section 2 with raw deflate when > 4 KiB
+	indexHeaderSize        = 64
+	indexTOCEntrySize      = 16
+	indexKnownFlagsMask    = IndexFlagPrebuiltInits | IndexFlagScannedMKVCues
+	indexMaxSections       = 16
+	indexMaxAudioTracks    = 64
+	indexMaxSubtitleTracks = 128
+	indexMaxKeyframes      = 500_000
+	indexMaxMKVCues        = 500_000
+	indexMaxInitBytes      = 2 << 20 // 2 MiB per prebuilt init segment
+	indexMaxCodecConfig    = 1 << 20 // 1 MiB per track codec config
+	indexMaxDVConfig       = 64 << 10
+	indexMaxShortBytes     = 256
+	indexMaxShortString    = 64
+	indexMaxTitleString    = 512
+	indexDeflateMinBytes   = 4 << 10 // compress Section 2 with raw deflate when > 4 KiB
 
 	indexContainerMP4 uint8 = 1
 	indexContainerMKV uint8 = 2
@@ -54,7 +56,7 @@ var (
 	indexMagicBytes = [4]byte{'G', 'B', 'I', 'X'}
 	castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 
-	// ErrInvalidIndexBlob is returned when a precomputed goby.idx.v1 blob fails
+	// ErrInvalidIndexBlob is returned when a precomputed goby.idx.v2 blob fails
 	// structural, checksum, bounds, or source-file-size verification.
 	ErrInvalidIndexBlob = errors.New("cmaf: invalid precomputed index blob")
 )
@@ -66,7 +68,7 @@ type IndexEncodeOptions struct {
 }
 
 // PrebuiltInits holds pre-muxed single-track CMAF init.mp4 byte slices decoded
-// from Section 1 of a goby.idx.v1 index blob.
+// from Section 1 of a goby.idx.v2 index blob.
 type PrebuiltInits struct {
 	Video  []byte
 	Audios [][]byte
@@ -75,16 +77,19 @@ type PrebuiltInits struct {
 // IndexSummary holds Section 1 metadata decoded without decompressing Section 2
 // container sample/cue tables.
 type IndexSummary struct {
-	Container      string
-	DurationMS     int64
-	OriginMS       int64
-	VideoTrack     *TrackConfig
-	VideoTrackIdx  int
-	AudioTracks    []MultiAudioTrack
-	Keyframes      []Keyframe
-	SourceFileSize int64
-	SourceMtimeNS  int64
-	Flags          uint16
+	Container             string
+	DurationMS            int64
+	OriginMS              int64
+	VideoTrack            *TrackConfig
+	VideoTrackIdx         int
+	AudioTracks           []MultiAudioTrack
+	SubtitleTracks        []SubtitleTrack
+	Keyframes             []Keyframe
+	GlobalMaxReorderDepth int
+	VideoReorderShift     int64
+	SourceFileSize        int64
+	SourceMtimeNS         int64
+	Flags                 uint16
 }
 
 type indexHeader struct {
@@ -111,7 +116,7 @@ type indexTOCEntry struct {
 	decodedLen  uint32
 }
 
-// MarshalMultiAudioIndex serializes idx into the binary goby.idx.v1 format.
+// MarshalMultiAudioIndex serializes idx into the binary goby.idx.v2 format.
 func MarshalMultiAudioIndex(idx *MultiAudioIndex, sourceMtimeNS int64, opts IndexEncodeOptions) ([]byte, error) {
 	if idx == nil {
 		return nil, fmt.Errorf("%w: nil index", ErrInvalidIndexBlob)
@@ -121,6 +126,9 @@ func MarshalMultiAudioIndex(idx *MultiAudioIndex, sourceMtimeNS int64, opts Inde
 	}
 	if len(idx.AudioTracks) > indexMaxAudioTracks {
 		return nil, fmt.Errorf("%w: too many audio tracks", ErrInvalidIndexBlob)
+	}
+	if len(idx.SubtitleTracks) > indexMaxSubtitleTracks {
+		return nil, fmt.Errorf("%w: too many subtitle tracks", ErrInvalidIndexBlob)
 	}
 	if len(idx.Keyframes) > indexMaxKeyframes {
 		return nil, fmt.Errorf("%w: too many keyframes", ErrInvalidIndexBlob)
@@ -174,7 +182,10 @@ func MarshalMultiAudioIndex(idx *MultiAudioIndex, sourceMtimeNS int64, opts Inde
 		}
 		if len(idx.AudioTracks) > 0 {
 			p.Audios = make([][]byte, len(idx.AudioTracks))
-			for i := range idx.AudioTracks {
+			for i, tr := range idx.AudioTracks {
+				if !tr.CMAFMuxable {
+					continue
+				}
 				aInit, err := idx.BuildAudioInitSegment(i)
 				if err != nil {
 					return nil, fmt.Errorf("cmaf: build prebuilt audio init %d: %w", i, err)
@@ -282,7 +293,7 @@ func MarshalMultiAudioIndex(idx *MultiAudioIndex, sourceMtimeNS int64, opts Inde
 }
 
 // UnmarshalMultiAudioSummary validates the header, TOC, and payload checksum of
-// a goby.idx.v1 blob and decodes only Section 1 (SUMMARY) without decompressing
+// a goby.idx.v2 blob and decodes only Section 1 (SUMMARY) without decompressing
 // or parsing Section 2 container tables.
 func UnmarshalMultiAudioSummary(data []byte, expectedFileSize int64) (*IndexSummary, *PrebuiltInits, error) {
 	hdr, toc, err := parseAndValidateIndexEnvelope(data, expectedFileSize)
@@ -304,7 +315,7 @@ func UnmarshalMultiAudioSummary(data []byte, expectedFileSize int64) (*IndexSumm
 	return summary, prebuilt, nil
 }
 
-// UnmarshalMultiAudioIndex validates and decodes a complete goby.idx.v1 blob
+// UnmarshalMultiAudioIndex validates and decodes a complete goby.idx.v2 blob
 // into a ready-to-use MultiAudioIndex (reconstructing MP4 checkpoint tables and
 // STSC cumulative sample indices deterministically) plus optional PrebuiltInits.
 func UnmarshalMultiAudioIndex(data []byte, expectedFileSize int64) (*MultiAudioIndex, *PrebuiltInits, error) {
@@ -336,13 +347,16 @@ func UnmarshalMultiAudioIndex(data []byte, expectedFileSize int64) (*MultiAudioI
 	}
 
 	idx := &MultiAudioIndex{
-		Container:     summary.Container,
-		DurationMS:    summary.DurationMS,
-		OriginMS:      summary.OriginMS,
-		VideoTrack:    summary.VideoTrack,
-		VideoTrackIdx: summary.VideoTrackIdx,
-		AudioTracks:   summary.AudioTracks,
-		Keyframes:     summary.Keyframes,
+		Container:             summary.Container,
+		DurationMS:            summary.DurationMS,
+		OriginMS:              summary.OriginMS,
+		VideoTrack:            summary.VideoTrack,
+		VideoTrackIdx:         summary.VideoTrackIdx,
+		AudioTracks:           summary.AudioTracks,
+		SubtitleTracks:        summary.SubtitleTracks,
+		Keyframes:             summary.Keyframes,
+		GlobalMaxReorderDepth: summary.GlobalMaxReorderDepth,
+		VideoReorderShift:     summary.VideoReorderShift,
 	}
 
 	switch hdr.containerKind {
@@ -561,7 +575,7 @@ func deflateRawIfSmaller(raw []byte) ([]byte, bool) {
 func encodeSummarySection(idx *MultiAudioIndex, prebuilt *PrebuiltInits) ([]byte, error) {
 	var w binWriter
 	if idx.VideoTrack != nil {
-		if err := encodeTrackConfig(&w, *idx.VideoTrack); err != nil {
+		if err := encodeTrackConfig(&w, *idx.VideoTrack, true); err != nil {
 			return nil, err
 		}
 	}
@@ -570,10 +584,51 @@ func encodeSummarySection(idx *MultiAudioIndex, prebuilt *PrebuiltInits) ([]byte
 			return nil, fmt.Errorf("%w: negative audio container track index", ErrInvalidIndexBlob)
 		}
 		w.putUvarint(uint64(tr.ContainerTrackIndex))
-		if err := encodeTrackConfig(&w, tr.Config); err != nil {
+		w.putUvarint(tr.TrackNumber)
+		if tr.CMAFMuxable {
+			w.putByte(1)
+		} else {
+			w.putByte(0)
+		}
+		w.putString(tr.CodecID)
+		w.putString(tr.Title)
+		if err := encodeTrackConfig(&w, tr.Config, tr.CMAFMuxable); err != nil {
 			return nil, err
 		}
 	}
+
+	// Subtitle tracks.
+	w.putUvarint(uint64(len(idx.SubtitleTracks)))
+	for _, st := range idx.SubtitleTracks {
+		if st.ContainerTrackIndex < 0 {
+			return nil, fmt.Errorf("%w: negative subtitle container track index", ErrInvalidIndexBlob)
+		}
+		if len(st.CodecPrivate) > indexMaxCodecConfig {
+			return nil, fmt.Errorf("%w: subtitle codec private too large", ErrInvalidIndexBlob)
+		}
+		w.putUvarint(uint64(st.ContainerTrackIndex))
+		w.putUvarint(st.TrackNumber)
+		w.putString(st.CodecID)
+		w.putString(st.Language)
+		w.putString(st.Title)
+		var stFlags byte
+		if st.IsDefault {
+			stFlags |= 1 << 0
+		}
+		if st.IsForced {
+			stFlags |= 1 << 1
+		}
+		w.putByte(stFlags)
+		w.putUvarint(st.DefaultDurationNs)
+		w.putBytes(st.CodecPrivate)
+	}
+
+	// Global video B-frame reorder depth and DTS shift.
+	if idx.GlobalMaxReorderDepth < 0 {
+		return nil, fmt.Errorf("%w: negative global reorder depth", ErrInvalidIndexBlob)
+	}
+	w.putUvarint(uint64(idx.GlobalMaxReorderDepth))
+	w.putSvarint(idx.VideoReorderShift)
 
 	// Columnar delta-coded Keyframes.
 	w.putUvarint(uint64(len(idx.Keyframes)))
@@ -641,7 +696,7 @@ func decodeSummarySection(data []byte, hdr indexHeader) (*IndexSummary, *Prebuil
 
 	var videoCfg *TrackConfig
 	if hdr.videoTrackIdx >= 0 {
-		cfg, cfgMem, err := decodeTrackConfig(&r, memUsed)
+		cfg, cfgMem, err := decodeTrackConfig(&r, memUsed, true)
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -663,39 +718,90 @@ func decodeSummarySection(data []byte, hdr indexHeader) (*IndexSummary, *Prebuil
 			seenIdx[int(hdr.videoTrackIdx)] = true
 		}
 		for i := uint32(0); i < hdr.audioTrackCount; i++ {
-			cIdxU, err := r.getUvarint()
-			if err != nil || cIdxU > math.MaxInt32 {
-				return nil, nil, 0, fmt.Errorf("%w: invalid audio container track index", ErrInvalidIndexBlob)
+			cIdxU := r.readUvar()
+			tNum := r.readUvar()
+			muxByte := r.readByte()
+			codecID := r.readStr(indexMaxShortString)
+			title := r.readStr(indexMaxTitleString)
+			if r.err != nil || cIdxU > math.MaxInt32 || muxByte > 1 {
+				return nil, nil, 0, fmt.Errorf("%w: invalid audio track metadata", ErrInvalidIndexBlob)
 			}
 			cIdx := int(cIdxU)
 			if seenIdx[cIdx] {
 				return nil, nil, 0, fmt.Errorf("%w: duplicate track index %d", ErrInvalidIndexBlob, cIdx)
 			}
 			seenIdx[cIdx] = true
+			cmafMuxable := muxByte == 1
 
-			cfg, cfgMem, err := decodeTrackConfig(&r, memUsed)
+			cfg, cfgMem, err := decodeTrackConfig(&r, memUsed, cmafMuxable)
 			if err != nil {
 				return nil, nil, 0, err
 			}
-			if !cfg.Codec.IsAudio() {
+			if (cmafMuxable && !cfg.Codec.IsAudio()) || (!cmafMuxable && !cfg.Codec.IsAnyAudio()) {
 				return nil, nil, 0, fmt.Errorf("%w: invalid audio codec %q", ErrInvalidIndexBlob, cfg.Codec)
 			}
-			memUsed += cfgMem
+			memUsed += cfgMem + int64(len(codecID)+len(title))
+			if memUsed > MaxIndexMemoryBytes {
+				return nil, nil, 0, fmt.Errorf("%w: audio tracks exceed memory budget", ErrInvalidIndexBlob)
+			}
 			audioTracks[i] = MultiAudioTrack{
 				ContainerTrackIndex: cIdx,
+				TrackNumber:         tNum,
+				CodecID:             codecID,
+				Title:               title,
+				CMAFMuxable:         cmafMuxable,
 				Config:              cfg,
 			}
 		}
 	}
 
-	kfCountU, err := r.getUvarint()
-	if err != nil || kfCountU > indexMaxKeyframes {
-		return nil, nil, 0, fmt.Errorf("%w: invalid keyframe count", ErrInvalidIndexBlob)
+	subCountU := r.readUvar()
+	if r.err != nil || subCountU > indexMaxSubtitleTracks {
+		return nil, nil, 0, fmt.Errorf("%w: invalid subtitle track count", ErrInvalidIndexBlob)
+	}
+	var subtitleTracks []SubtitleTrack
+	if subCountU > 0 {
+		subtitleTracks = make([]SubtitleTrack, subCountU)
+		for i := uint64(0); i < subCountU; i++ {
+			cIdxU := r.readUvar()
+			tNum := r.readUvar()
+			codecID := r.readStr(indexMaxShortString)
+			lang := r.readStr(indexMaxShortString)
+			title := r.readStr(indexMaxTitleString)
+			stFlags := r.readByte()
+			defDurNs := r.readUvar()
+			cp := r.readBytes(indexMaxCodecConfig)
+			if r.err != nil || cIdxU > math.MaxInt32 || tNum == 0 || stFlags&^0x03 != 0 {
+				return nil, nil, 0, fmt.Errorf("%w: invalid subtitle track entry", ErrInvalidIndexBlob)
+			}
+			subMem := int64(128 + len(codecID) + len(lang) + len(title) + len(cp))
+			if memUsed+subMem > MaxIndexMemoryBytes {
+				return nil, nil, 0, fmt.Errorf("%w: subtitle tracks exceed memory budget", ErrInvalidIndexBlob)
+			}
+			memUsed += subMem
+			subtitleTracks[i] = SubtitleTrack{
+				ContainerTrackIndex: int(cIdxU),
+				TrackNumber:         tNum,
+				CodecID:             codecID,
+				Language:            lang,
+				Title:               title,
+				CodecPrivate:        cp,
+				DefaultDurationNs:   defDurNs,
+				IsDefault:           stFlags&(1<<0) != 0,
+				IsForced:            stFlags&(1<<1) != 0,
+			}
+		}
+	}
+
+	globalReorderDepthU := r.readUvar()
+	videoReorderShift := r.readSvar()
+	kfCountU := r.readUvar()
+	if r.err != nil || globalReorderDepthU > uint64(MaxMKVReorderDepth*4) || videoReorderShift < 0 || kfCountU > indexMaxKeyframes {
+		return nil, nil, 0, fmt.Errorf("%w: invalid reorder or keyframe header", ErrInvalidIndexBlob)
 	}
 	kfCount := int(kfCountU)
 	var keyframes []Keyframe
 	if kfCount > 0 {
-		// 5 columnar entries per keyframe, at least 1 byte each.
 		if uint64(kfCount)*5 > uint64(r.remaining()) {
 			return nil, nil, 0, fmt.Errorf("%w: truncated keyframes", ErrInvalidIndexBlob)
 		}
@@ -708,8 +814,8 @@ func decodeSummarySection(data []byte, hdr indexHeader) (*IndexSummary, *Prebuil
 
 		var curSample uint64
 		for i := 0; i < kfCount; i++ {
-			d, err := r.getUvarint()
-			if err != nil || d > math.MaxInt32 || curSample+d > math.MaxInt32 {
+			d := r.readUvar()
+			if r.err != nil || d > math.MaxInt32 || curSample+d > math.MaxInt32 {
 				return nil, nil, 0, fmt.Errorf("%w: invalid keyframe sample delta", ErrInvalidIndexBlob)
 			}
 			curSample += d
@@ -717,37 +823,28 @@ func decodeSummarySection(data []byte, hdr indexHeader) (*IndexSummary, *Prebuil
 		}
 		var curPTS int64
 		for i := 0; i < kfCount; i++ {
-			d, err := r.getSvarint()
-			if err != nil {
-				return nil, nil, 0, fmt.Errorf("%w: invalid keyframe pts delta", ErrInvalidIndexBlob)
-			}
-			curPTS += d
+			curPTS += r.readSvar()
 			keyframes[i].PTS = curPTS
 		}
 		for i := 0; i < kfCount; i++ {
-			diff, err := r.getSvarint()
-			if err != nil {
-				return nil, nil, 0, fmt.Errorf("%w: invalid keyframe dts diff", ErrInvalidIndexBlob)
-			}
-			keyframes[i].DTS = keyframes[i].PTS + diff
+			keyframes[i].DTS = keyframes[i].PTS + r.readSvar()
 		}
 		var curTimeMS int64
 		for i := 0; i < kfCount; i++ {
-			d, err := r.getSvarint()
-			if err != nil {
-				return nil, nil, 0, fmt.Errorf("%w: invalid keyframe time delta", ErrInvalidIndexBlob)
-			}
-			curTimeMS += d
+			curTimeMS += r.readSvar()
 			keyframes[i].TimeMS = curTimeMS
 		}
 		var curOffset uint64
 		for i := 0; i < kfCount; i++ {
-			d, err := r.getUvarint()
-			if err != nil || d > uint64(hdr.sourceFileSize) || curOffset+d > uint64(hdr.sourceFileSize) {
+			d := r.readUvar()
+			if r.err != nil || d > uint64(hdr.sourceFileSize) || curOffset+d > uint64(hdr.sourceFileSize) {
 				return nil, nil, 0, fmt.Errorf("%w: invalid keyframe offset delta", ErrInvalidIndexBlob)
 			}
 			curOffset += d
 			keyframes[i].Offset = int64(curOffset)
+		}
+		if r.err != nil {
+			return nil, nil, 0, r.err
 		}
 	}
 
@@ -779,21 +876,28 @@ func decodeSummarySection(data []byte, hdr indexHeader) (*IndexSummary, *Prebuil
 	}
 
 	return &IndexSummary{
-		Container:      containerName,
-		DurationMS:     hdr.durationMS,
-		OriginMS:       hdr.originMS,
-		VideoTrack:     videoCfg,
-		VideoTrackIdx:  int(hdr.videoTrackIdx),
-		AudioTracks:    audioTracks,
-		Keyframes:      keyframes,
-		SourceFileSize: hdr.sourceFileSize,
-		SourceMtimeNS:  hdr.sourceMtimeNS,
-		Flags:          hdr.flags,
+		Container:             containerName,
+		DurationMS:            hdr.durationMS,
+		OriginMS:              hdr.originMS,
+		VideoTrack:            videoCfg,
+		VideoTrackIdx:         int(hdr.videoTrackIdx),
+		AudioTracks:           audioTracks,
+		SubtitleTracks:        subtitleTracks,
+		Keyframes:             keyframes,
+		GlobalMaxReorderDepth: int(globalReorderDepthU),
+		VideoReorderShift:     videoReorderShift,
+		SourceFileSize:        hdr.sourceFileSize,
+		SourceMtimeNS:         hdr.sourceMtimeNS,
+		Flags:                 hdr.flags,
 	}, prebuilt, memUsed, nil
 }
 
-func encodeTrackConfig(w *binWriter, cfg TrackConfig) error {
-	if !cfg.Codec.Valid() {
+func encodeTrackConfig(w *binWriter, cfg TrackConfig, requireCMAFCodec bool) error {
+	if requireCMAFCodec {
+		if !cfg.Codec.Valid() {
+			return fmt.Errorf("%w: invalid track codec %q", ErrInvalidIndexBlob, cfg.Codec)
+		}
+	} else if !cfg.Codec.IsAnyAudio() && !cfg.Codec.Valid() {
 		return fmt.Errorf("%w: invalid track codec %q", ErrInvalidIndexBlob, cfg.Codec)
 	}
 	w.putUvarint(uint64(cfg.TrackID))
@@ -839,84 +943,36 @@ func encodeTrackConfig(w *binWriter, cfg TrackConfig) error {
 	return nil
 }
 
-func decodeTrackConfig(r *binReader, memSoFar int64) (TrackConfig, int64, error) {
+func decodeTrackConfig(r *binReader, memSoFar int64, requireCMAFCodec bool) (TrackConfig, int64, error) {
 	var cfg TrackConfig
-
-	trackID, err := r.getUint32()
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.TrackID = trackID
-
-	codecStr, err := r.getString(indexMaxShortString)
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
+	cfg.TrackID = r.readU32()
+	codecStr := r.readStr(indexMaxShortString)
 	cfg.Codec = Codec(codecStr)
-	if !cfg.Codec.Valid() {
+	cfg.Timescale = r.readU32()
+	cfg.Duration = r.readUvar()
+	cfg.Language = r.readStr(indexMaxShortString)
+	cfg.Width = r.readU16()
+	cfg.Height = r.readU16()
+	cfg.PixelAspect = [2]uint32{r.readU32(), r.readU32()}
+
+	hasColor := r.readByte()
+	if r.err != nil {
+		return TrackConfig{}, 0, r.err
+	}
+	if requireCMAFCodec {
+		if !cfg.Codec.Valid() {
+			return TrackConfig{}, 0, fmt.Errorf("%w: unsupported codec %q", ErrInvalidIndexBlob, codecStr)
+		}
+	} else if !cfg.Codec.IsAnyAudio() && !cfg.Codec.Valid() {
 		return TrackConfig{}, 0, fmt.Errorf("%w: unsupported codec %q", ErrInvalidIndexBlob, codecStr)
 	}
-
-	ts, err := r.getUint32()
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.Timescale = ts
-
-	dur, err := r.getUvarint()
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.Duration = dur
-
-	lang, err := r.getString(indexMaxShortString)
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.Language = lang
-
-	width, err := r.getUint16()
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.Width = width
-
-	height, err := r.getUint16()
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.Height = height
-
-	pa0, err := r.getUint32()
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	pa1, err := r.getUint32()
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.PixelAspect = [2]uint32{pa0, pa1}
-
-	hasColor, err := r.getByte()
-	if err != nil || hasColor > 1 {
+	if hasColor > 1 {
 		return TrackConfig{}, 0, fmt.Errorf("%w: invalid color info flag", ErrInvalidIndexBlob)
 	}
 	if hasColor == 1 {
-		prim, err := r.getUint16()
-		if err != nil {
-			return TrackConfig{}, 0, err
-		}
-		trc, err := r.getUint16()
-		if err != nil {
-			return TrackConfig{}, 0, err
-		}
-		mat, err := r.getUint16()
-		if err != nil {
-			return TrackConfig{}, 0, err
-		}
-		fr, err := r.getByte()
-		if err != nil || fr > 1 {
-			return TrackConfig{}, 0, fmt.Errorf("%w: invalid full range flag", ErrInvalidIndexBlob)
+		prim, trc, mat, fr := r.readU16(), r.readU16(), r.readU16(), r.readByte()
+		if r.err != nil || fr > 1 {
+			return TrackConfig{}, 0, fmt.Errorf("%w: invalid color info", ErrInvalidIndexBlob)
 		}
 		cfg.ColorInfo = &ColorInfo{
 			ColourPrimaries:         prim,
@@ -926,74 +982,22 @@ func decodeTrackConfig(r *binReader, memSoFar int64) (TrackConfig, int64, error)
 		}
 	}
 
-	sampleEntryType, err := r.getString(indexMaxShortString)
-	if err != nil {
-		return TrackConfig{}, 0, err
+	cfg.SampleEntryType = r.readStr(indexMaxShortString)
+	cfg.MasteringDisplay = r.readBytes(indexMaxShortBytes)
+	cfg.ContentLightLevel = r.readBytes(indexMaxShortBytes)
+	cfg.DVConfigBoxType = r.readStr(indexMaxShortString)
+	cfg.DVConfig = r.readBytes(indexMaxDVConfig)
+	cfg.SampleRate = r.readU32()
+	cfg.Channels = r.readU16()
+	cfg.SampleSize = r.readU16()
+	cfg.CodecConfig = r.readBytes(indexMaxCodecConfig)
+	cfg.DefaultSampleDuration = r.readU32()
+	cfg.DefaultSampleSize = r.readU32()
+	nalLen := r.readUvar()
+	if r.err != nil {
+		return TrackConfig{}, 0, r.err
 	}
-	cfg.SampleEntryType = sampleEntryType
-
-	mdcv, err := r.getBytes(indexMaxShortBytes)
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.MasteringDisplay = mdcv
-
-	clli, err := r.getBytes(indexMaxShortBytes)
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.ContentLightLevel = clli
-
-	dvBoxType, err := r.getString(indexMaxShortString)
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.DVConfigBoxType = dvBoxType
-
-	dvCfg, err := r.getBytes(indexMaxDVConfig)
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.DVConfig = dvCfg
-
-	sr, err := r.getUint32()
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.SampleRate = sr
-
-	ch, err := r.getUint16()
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.Channels = ch
-
-	ss, err := r.getUint16()
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.SampleSize = ss
-
-	codecCfg, err := r.getBytes(indexMaxCodecConfig)
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.CodecConfig = codecCfg
-
-	defDur, err := r.getUint32()
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.DefaultSampleDuration = defDur
-
-	defSize, err := r.getUint32()
-	if err != nil {
-		return TrackConfig{}, 0, err
-	}
-	cfg.DefaultSampleSize = defSize
-
-	nalLen, err := r.getUvarint()
-	if err != nil || nalLen > 4 {
+	if nalLen > 4 {
 		return TrackConfig{}, 0, fmt.Errorf("%w: invalid NAL length size", ErrInvalidIndexBlob)
 	}
 	cfg.NALLengthSize = int(nalLen)
@@ -1091,12 +1095,7 @@ func encodeMP4TrackTable(w *binWriter, tbl *mp4TrackTable) error {
 	if tbl.hasSTSS {
 		w.putByte(1)
 		w.putUvarint(uint64(len(tbl.stss)))
-		var prevSync int64
-		for _, s := range tbl.stss {
-			cur := int64(s)
-			w.putSvarint(cur - prevSync)
-			prevSync = cur
-		}
+		w.putDeltaU32(tbl.stss)
 	} else {
 		w.putByte(0)
 	}
@@ -1113,12 +1112,7 @@ func encodeMP4TrackTable(w *binWriter, tbl *mp4TrackTable) error {
 	} else {
 		w.putByte(0)
 		w.putUvarint(uint64(len(tbl.stco32)))
-		var prev int64
-		for _, off := range tbl.stco32 {
-			cur := int64(off)
-			w.putSvarint(cur - prev)
-			prev = cur
-		}
+		w.putDeltaU32(tbl.stco32)
 	}
 
 	// sampleSizes (only when constSize == 0)
@@ -1126,12 +1120,7 @@ func encodeMP4TrackTable(w *binWriter, tbl *mp4TrackTable) error {
 		if uint32(len(tbl.sampleSizes)) != tbl.sampleCount {
 			return fmt.Errorf("%w: sampleSizes length mismatch", ErrInvalidIndexBlob)
 		}
-		var prev int64
-		for _, sz := range tbl.sampleSizes {
-			cur := int64(sz)
-			w.putSvarint(cur - prev)
-			prev = cur
-		}
+		w.putDeltaU32(tbl.sampleSizes)
 	}
 	return nil
 }
@@ -1195,30 +1184,42 @@ func decodeMP4TablesSection(data []byte, hdr indexHeader, summary *IndexSummary,
 	}, tablesMem, nil
 }
 
+func decodeDeltaU32(r *binReader, count uint64, memSoFar int64, name string) ([]uint32, int64, error) {
+	if count > uint64(r.remaining()) {
+		return nil, 0, fmt.Errorf("%w: invalid %s count", ErrInvalidIndexBlob, name)
+	}
+	mem := int64(count) * 4
+	if memSoFar+mem > MaxIndexMemoryBytes {
+		return nil, 0, fmt.Errorf("%w: %s exceeds memory budget", ErrInvalidIndexBlob, name)
+	}
+	if count == 0 {
+		return nil, 0, nil
+	}
+	out := make([]uint32, count)
+	var cur int64
+	for i := uint64(0); i < count; i++ {
+		d, err := r.getSvarint()
+		if err != nil {
+			return nil, 0, err
+		}
+		cur += d
+		if cur < 0 || cur > math.MaxUint32 {
+			return nil, 0, fmt.Errorf("%w: invalid %s value", ErrInvalidIndexBlob, name)
+		}
+		out[i] = uint32(cur)
+	}
+	return out, mem, nil
+}
+
 func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4TrackTable, int64, error) {
-	sampleCount, err := r.getUint32()
-	if err != nil {
-		return nil, 0, err
-	}
-	constSize, err := r.getUint32()
-	if err != nil {
-		return nil, 0, err
-	}
-	totalDuration, err := r.getSvarint()
-	if err != nil {
-		return nil, 0, err
-	}
-	editShift, err := r.getSvarint()
-	if err != nil {
-		return nil, 0, err
-	}
-	dtsShift, err := r.getSvarint()
-	if err != nil {
-		return nil, 0, err
-	}
-	ctsShift64, err := r.getSvarint()
-	if err != nil || ctsShift64 < math.MinInt32 || ctsShift64 > math.MaxInt32 {
-		return nil, 0, fmt.Errorf("%w: invalid ctsShift", ErrInvalidIndexBlob)
+	sampleCount := r.readU32()
+	constSize := r.readU32()
+	totalDuration := r.readSvar()
+	editShift := r.readSvar()
+	dtsShift := r.readSvar()
+	ctsShift64 := r.readSvar()
+	if r.err != nil || ctsShift64 < math.MinInt32 || ctsShift64 > math.MaxInt32 {
+		return nil, 0, fmt.Errorf("%w: invalid mp4 track table header", ErrInvalidIndexBlob)
 	}
 
 	var mem int64
@@ -1228,22 +1229,17 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 	if err != nil || sttsCountU > uint64(r.remaining()/2) {
 		return nil, 0, fmt.Errorf("%w: invalid stts count", ErrInvalidIndexBlob)
 	}
-	sttsMem := int64(sttsCountU) * 8
-	if memSoFar+mem+sttsMem > MaxIndexMemoryBytes {
+	if memSoFar+mem+int64(sttsCountU)*8 > MaxIndexMemoryBytes {
 		return nil, 0, fmt.Errorf("%w: stts exceeds memory budget", ErrInvalidIndexBlob)
 	}
-	mem += sttsMem
+	mem += int64(sttsCountU) * 8
 	var stts []mp4STTSEntry
 	if sttsCountU > 0 {
 		stts = make([]mp4STTSEntry, sttsCountU)
 		for i := uint64(0); i < sttsCountU; i++ {
-			cnt, err := r.getUint32()
-			if err != nil || cnt == 0 {
-				return nil, 0, fmt.Errorf("%w: invalid stts entry count", ErrInvalidIndexBlob)
-			}
-			delta, err := r.getUint32()
-			if err != nil {
-				return nil, 0, err
+			cnt, delta := r.readU32(), r.readU32()
+			if r.err != nil || cnt == 0 {
+				return nil, 0, fmt.Errorf("%w: invalid stts entry", ErrInvalidIndexBlob)
 			}
 			stts[i] = mp4STTSEntry{count: cnt, delta: delta}
 		}
@@ -1262,23 +1258,18 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 	if err != nil || cttsCountU > uint64(r.remaining()/2) {
 		return nil, 0, fmt.Errorf("%w: invalid ctts count", ErrInvalidIndexBlob)
 	}
-	cttsMem := int64(cttsCountU) * 8
-	if memSoFar+mem+cttsMem > MaxIndexMemoryBytes {
+	if memSoFar+mem+int64(cttsCountU)*8 > MaxIndexMemoryBytes {
 		return nil, 0, fmt.Errorf("%w: ctts exceeds memory budget", ErrInvalidIndexBlob)
 	}
-	mem += cttsMem
+	mem += int64(cttsCountU) * 8
 	var ctts []mp4CTTSEntry
 	var cttsCheckpts []mp4CTSCheckpoint
 	if cttsCountU > 0 {
 		ctts = make([]mp4CTTSEntry, cttsCountU)
 		for i := uint64(0); i < cttsCountU; i++ {
-			cnt, err := r.getUint32()
-			if err != nil || cnt == 0 {
-				return nil, 0, fmt.Errorf("%w: invalid ctts entry count", ErrInvalidIndexBlob)
-			}
-			off64, err := r.getSvarint()
-			if err != nil || off64 < math.MinInt32 || off64 > math.MaxInt32 {
-				return nil, 0, fmt.Errorf("%w: invalid ctts offset", ErrInvalidIndexBlob)
+			cnt, off64 := r.readU32(), r.readSvar()
+			if r.err != nil || cnt == 0 || off64 < math.MinInt32 || off64 > math.MaxInt32 {
+				return nil, 0, fmt.Errorf("%w: invalid ctts entry", ErrInvalidIndexBlob)
 			}
 			ctts[i] = mp4CTTSEntry{count: cnt, offset: int32(off64)}
 		}
@@ -1295,27 +1286,19 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 	if err != nil || stscCountU == 0 || stscCountU > uint64(r.remaining()/2) {
 		return nil, 0, fmt.Errorf("%w: invalid stsc count", ErrInvalidIndexBlob)
 	}
-	stscMem := int64(stscCountU) * 12
-	if memSoFar+mem+stscMem > MaxIndexMemoryBytes {
+	if memSoFar+mem+int64(stscCountU)*12 > MaxIndexMemoryBytes {
 		return nil, 0, fmt.Errorf("%w: stsc exceeds memory budget", ErrInvalidIndexBlob)
 	}
-	mem += stscMem
+	mem += int64(stscCountU) * 12
 	stsc := make([]mp4STSCEntry, stscCountU)
 	var prevChunk uint64
 	for i := uint64(0); i < stscCountU; i++ {
-		deltaChunk, err := r.getUvarint()
-		if err != nil || deltaChunk == 0 || prevChunk+deltaChunk > math.MaxUint32 {
-			return nil, 0, fmt.Errorf("%w: invalid stsc firstChunk delta", ErrInvalidIndexBlob)
+		deltaChunk, spc := r.readUvar(), r.readU32()
+		if r.err != nil || deltaChunk == 0 || prevChunk+deltaChunk > math.MaxUint32 || spc == 0 {
+			return nil, 0, fmt.Errorf("%w: invalid stsc entry", ErrInvalidIndexBlob)
 		}
 		prevChunk += deltaChunk
-		spc, err := r.getUint32()
-		if err != nil || spc == 0 {
-			return nil, 0, fmt.Errorf("%w: invalid stsc samplesPerChunk", ErrInvalidIndexBlob)
-		}
-		stsc[i] = mp4STSCEntry{
-			firstChunk:      uint32(prevChunk),
-			samplesPerChunk: spc,
-		}
+		stsc[i] = mp4STSCEntry{firstChunk: uint32(prevChunk), samplesPerChunk: spc}
 	}
 	if err := populateSTSCFirstSamples(stsc); err != nil {
 		return nil, 0, fmt.Errorf("%w: rebuild stsc firstSample: %v", ErrInvalidIndexBlob, err)
@@ -1330,29 +1313,15 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 	var stss []uint32
 	if hasSTSS {
 		stssCountU, err := r.getUvarint()
-		if err != nil || stssCountU > uint64(r.remaining()) {
+		if err != nil {
 			return nil, 0, fmt.Errorf("%w: invalid stss count", ErrInvalidIndexBlob)
 		}
-		stssMem := int64(stssCountU) * 4
-		if memSoFar+mem+stssMem > MaxIndexMemoryBytes {
-			return nil, 0, fmt.Errorf("%w: stss exceeds memory budget", ErrInvalidIndexBlob)
+		var stssMem int64
+		stss, stssMem, err = decodeDeltaU32(r, stssCountU, memSoFar+mem, "stss")
+		if err != nil {
+			return nil, 0, err
 		}
 		mem += stssMem
-		if stssCountU > 0 {
-			stss = make([]uint32, stssCountU)
-			var cur int64
-			for i := uint64(0); i < stssCountU; i++ {
-				d, err := r.getSvarint()
-				if err != nil {
-					return nil, 0, err
-				}
-				cur += d
-				if cur < 0 || cur > math.MaxUint32 {
-					return nil, 0, fmt.Errorf("%w: invalid stss value", ErrInvalidIndexBlob)
-				}
-				stss[i] = uint32(cur)
-			}
-		}
 	}
 
 	// stco32 / co64
@@ -1378,64 +1347,34 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 			co64 = make([]uint64, chunkCountU)
 			var cur uint64
 			for i := uint64(0); i < chunkCountU; i++ {
-				d, err := r.getSvarint()
-				if err != nil {
-					return nil, 0, err
-				}
-				cur += uint64(d)
+				cur += uint64(r.readSvar())
 				co64[i] = cur
+			}
+			if r.err != nil {
+				return nil, 0, r.err
 			}
 		}
 	} else {
-		stcoMem := int64(chunkCountU) * 4
-		if memSoFar+mem+stcoMem > MaxIndexMemoryBytes {
-			return nil, 0, fmt.Errorf("%w: stco32 exceeds memory budget", ErrInvalidIndexBlob)
+		var stcoMem int64
+		stco32, stcoMem, err = decodeDeltaU32(r, chunkCountU, memSoFar+mem, "stco32")
+		if err != nil {
+			return nil, 0, err
 		}
 		mem += stcoMem
-		if chunkCountU > 0 {
-			stco32 = make([]uint32, chunkCountU)
-			var cur int64
-			for i := uint64(0); i < chunkCountU; i++ {
-				d, err := r.getSvarint()
-				if err != nil {
-					return nil, 0, err
-				}
-				cur += d
-				if cur < 0 || cur > math.MaxUint32 {
-					return nil, 0, fmt.Errorf("%w: invalid stco32 value", ErrInvalidIndexBlob)
-				}
-				stco32[i] = uint32(cur)
-			}
-		}
 	}
 
 	// sampleSizes (when constSize == 0)
 	var sampleSizes []uint32
 	if constSize == 0 && sampleCount > 0 {
-		if uint64(sampleCount) > uint64(r.remaining()) {
-			return nil, 0, fmt.Errorf("%w: truncated sample sizes", ErrInvalidIndexBlob)
-		}
-		stszMem := int64(sampleCount) * 4
-		if memSoFar+mem+stszMem > MaxIndexMemoryBytes {
-			return nil, 0, fmt.Errorf("%w: sampleSizes exceed memory budget", ErrInvalidIndexBlob)
+		var stszMem int64
+		sampleSizes, stszMem, err = decodeDeltaU32(r, uint64(sampleCount), memSoFar+mem, "sampleSizes")
+		if err != nil {
+			return nil, 0, err
 		}
 		mem += stszMem
-		sampleSizes = make([]uint32, sampleCount)
-		var cur int64
-		for i := uint32(0); i < sampleCount; i++ {
-			d, err := r.getSvarint()
-			if err != nil {
-				return nil, 0, err
-			}
-			cur += d
-			if cur < 0 || cur > math.MaxUint32 {
-				return nil, 0, fmt.Errorf("%w: invalid sample size value", ErrInvalidIndexBlob)
-			}
-			sampleSizes[i] = uint32(cur)
-		}
 	}
 
-	tbl := &mp4TrackTable{
+	return &mp4TrackTable{
 		cfg:           cfg,
 		sampleCount:   sampleCount,
 		constSize:     constSize,
@@ -1453,8 +1392,7 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 		editShift:     editShift,
 		dtsShift:      dtsShift,
 		ctsShift:      int32(ctsShift64),
-	}
-	return tbl, mem, nil
+	}, mem, nil
 }
 
 func encodeMKVTablesSection(idx *MultiAudioIndex) ([]byte, error) {
@@ -1474,6 +1412,9 @@ func encodeMKVTablesSection(idx *MultiAudioIndex) ([]byte, error) {
 	if len(m.cues) > indexMaxMKVCues {
 		return nil, fmt.Errorf("%w: too many mkv cues", ErrInvalidIndexBlob)
 	}
+	if int64(len(m.rawHeader)) > MaxMKVHeaderElementBytes {
+		return nil, fmt.Errorf("%w: mkv raw header too large", ErrInvalidIndexBlob)
+	}
 
 	var w binWriter
 	w.putUvarint(uint64(m.segDataOffset))
@@ -1491,6 +1432,9 @@ func encodeMKVTablesSection(idx *MultiAudioIndex) ([]byte, error) {
 		w.putUvarint(a.trackNumber)
 		w.putUvarint(a.defaultDurNs)
 	}
+
+	// Raw Matroska stream header prefix (EBML + unknown-size Segment + Info + Tracks).
+	w.putBytes(m.rawHeader)
 
 	// Columnar delta-coded cues.
 	w.putUvarint(uint64(len(m.cues)))
@@ -1517,113 +1461,85 @@ func encodeMKVTablesSection(idx *MultiAudioIndex) ([]byte, error) {
 func decodeMKVTablesSection(data []byte, hdr indexHeader, summary *IndexSummary, memSoFar int64) (*mkvMultiAudioIndex, int64, error) {
 	r := binReader{buf: data}
 
-	segDataOffU, err := r.getUvarint()
-	if err != nil || segDataOffU > uint64(hdr.sourceFileSize) {
-		return nil, 0, fmt.Errorf("%w: invalid mkv segDataOffset", ErrInvalidIndexBlob)
-	}
-	segEndOffU, err := r.getUvarint()
-	if err != nil || segEndOffU < segDataOffU || segEndOffU > uint64(hdr.sourceFileSize) {
-		return nil, 0, fmt.Errorf("%w: invalid mkv segEndOffset", ErrInvalidIndexBlob)
-	}
-	tsScale, err := r.getUvarint()
-	if err != nil || tsScale == 0 {
-		return nil, 0, fmt.Errorf("%w: invalid mkv timestampScale", ErrInvalidIndexBlob)
+	segDataOffU := r.readUvar()
+	segEndOffU := r.readUvar()
+	tsScale := r.readUvar()
+	if r.err != nil || segDataOffU > uint64(hdr.sourceFileSize) || segEndOffU < segDataOffU || segEndOffU > uint64(hdr.sourceFileSize) || tsScale == 0 {
+		return nil, 0, fmt.Errorf("%w: invalid mkv segment header", ErrInvalidIndexBlob)
 	}
 
 	var videoInfo *mkvTrackInfo
 	if hdr.videoTrackIdx >= 0 {
-		tn, err := r.getUvarint()
-		if err != nil || tn == 0 {
-			return nil, 0, fmt.Errorf("%w: invalid mkv video trackNumber", ErrInvalidIndexBlob)
+		tn, defDur := r.readUvar(), r.readUvar()
+		if r.err != nil || tn == 0 {
+			return nil, 0, fmt.Errorf("%w: invalid mkv video info", ErrInvalidIndexBlob)
 		}
-		defDur, err := r.getUvarint()
-		if err != nil {
-			return nil, 0, err
-		}
-		videoInfo = &mkvTrackInfo{
-			cfg:          *summary.VideoTrack,
-			trackNumber:  tn,
-			defaultDurNs: defDur,
-		}
+		videoInfo = &mkvTrackInfo{cfg: *summary.VideoTrack, trackNumber: tn, defaultDurNs: defDur, cmafMuxable: true}
 	}
 
 	var audioInfos []*mkvTrackInfo
 	if len(summary.AudioTracks) > 0 {
 		audioInfos = make([]*mkvTrackInfo, len(summary.AudioTracks))
 		for i, tr := range summary.AudioTracks {
-			tn, err := r.getUvarint()
-			if err != nil || tn == 0 {
-				return nil, 0, fmt.Errorf("%w: invalid mkv audio trackNumber", ErrInvalidIndexBlob)
-			}
-			defDur, err := r.getUvarint()
-			if err != nil {
-				return nil, 0, err
+			tn, defDur := r.readUvar(), r.readUvar()
+			if r.err != nil || tn == 0 {
+				return nil, 0, fmt.Errorf("%w: invalid mkv audio info", ErrInvalidIndexBlob)
 			}
 			audioInfos[i] = &mkvTrackInfo{
 				cfg:          tr.Config,
 				trackNumber:  tn,
 				defaultDurNs: defDur,
+				codecID:      tr.CodecID,
+				title:        tr.Title,
+				cmafMuxable:  tr.CMAFMuxable,
 			}
 		}
 	}
 
-	cueCountU, err := r.getUvarint()
-	if err != nil || cueCountU == 0 || cueCountU > indexMaxMKVCues {
-		return nil, 0, fmt.Errorf("%w: invalid mkv cue count", ErrInvalidIndexBlob)
+	rawHeader := r.readBytes(int(MaxMKVHeaderElementBytes))
+	cueCountU := r.readUvar()
+	if r.err != nil || cueCountU == 0 || cueCountU > indexMaxMKVCues || cueCountU*3 > uint64(r.remaining()) {
+		return nil, 0, fmt.Errorf("%w: invalid mkv header or cue count", ErrInvalidIndexBlob)
 	}
-	if cueCountU*3 > uint64(r.remaining()) {
-		return nil, 0, fmt.Errorf("%w: truncated mkv cues", ErrInvalidIndexBlob)
-	}
-	cueMem := int64(cueCountU)*24 + 512
-	if memSoFar+cueMem > MaxIndexMemoryBytes {
-		return nil, 0, fmt.Errorf("%w: mkv cues exceed memory budget", ErrInvalidIndexBlob)
+	tablesMem := int64(len(rawHeader)) + int64(cueCountU)*24 + 512
+	if memSoFar+tablesMem > MaxIndexMemoryBytes {
+		return nil, 0, fmt.Errorf("%w: mkv tables exceed memory budget", ErrInvalidIndexBlob)
 	}
 
 	cues := make([]mkvCueEntry, cueCountU)
-	var curCueTime int64
+	var curCueTime, curTimeMS, curOff int64
 	for i := uint64(0); i < cueCountU; i++ {
-		d, err := r.getSvarint()
-		if err != nil {
-			return nil, 0, err
-		}
-		curCueTime += d
+		curCueTime += r.readSvar()
 		cues[i].cueTime = curCueTime
 	}
-	var curTimeMS int64
 	for i := uint64(0); i < cueCountU; i++ {
-		d, err := r.getSvarint()
-		if err != nil {
-			return nil, 0, err
-		}
-		curTimeMS += d
+		curTimeMS += r.readSvar()
 		cues[i].timeMS = curTimeMS
 	}
-	var curOff int64
 	for i := uint64(0); i < cueCountU; i++ {
-		d, err := r.getSvarint()
-		if err != nil {
-			return nil, 0, err
-		}
-		curOff += d
-		if curOff < int64(segDataOffU) || curOff > int64(segEndOffU) {
+		curOff += r.readSvar()
+		if r.err != nil || curOff < int64(segDataOffU) || curOff > int64(segEndOffU) {
 			return nil, 0, fmt.Errorf("%w: mkv cue clusterOffset out of bounds", ErrInvalidIndexBlob)
 		}
 		cues[i].clusterOffset = curOff
 	}
-
-	if r.remaining() != 0 {
-		return nil, 0, fmt.Errorf("%w: trailing bytes in mkv container tables", ErrInvalidIndexBlob)
+	if r.err != nil || r.remaining() != 0 {
+		return nil, 0, fmt.Errorf("%w: malformed or trailing bytes in mkv container tables", ErrInvalidIndexBlob)
 	}
 
 	return &mkvMultiAudioIndex{
-		fileSize:       hdr.sourceFileSize,
-		segDataOffset:  int64(segDataOffU),
-		segEndOffset:   int64(segEndOffU),
-		timestampScale: tsScale,
-		video:          videoInfo,
-		audios:         audioInfos,
-		cues:           cues,
-	}, cueMem, nil
+		fileSize:              hdr.sourceFileSize,
+		segDataOffset:         int64(segDataOffU),
+		segEndOffset:          int64(segEndOffU),
+		timestampScale:        tsScale,
+		video:                 videoInfo,
+		audios:                audioInfos,
+		subtitles:             summary.SubtitleTracks,
+		rawHeader:             rawHeader,
+		cues:                  cues,
+		globalMaxReorderDepth: summary.GlobalMaxReorderDepth,
+		videoReorderShift:     summary.VideoReorderShift,
+	}, tablesMem, nil
 }
 
 // --- Compact binary writer / reader helpers ---
@@ -1654,9 +1570,82 @@ func (w *binWriter) putString(s string) {
 	w.buf = append(w.buf, s...)
 }
 
+func (w *binWriter) putDeltaU32(vals []uint32) {
+	var prev int64
+	for _, v := range vals {
+		cur := int64(v)
+		w.putSvarint(cur - prev)
+		prev = cur
+	}
+}
+
 type binReader struct {
 	buf []byte
 	pos int
+	err error
+}
+
+func (r *binReader) readByte() byte {
+	if r.err != nil {
+		return 0
+	}
+	v, err := r.getByte()
+	r.err = err
+	return v
+}
+
+func (r *binReader) readUvar() uint64 {
+	if r.err != nil {
+		return 0
+	}
+	v, err := r.getUvarint()
+	r.err = err
+	return v
+}
+
+func (r *binReader) readSvar() int64 {
+	if r.err != nil {
+		return 0
+	}
+	v, err := r.getSvarint()
+	r.err = err
+	return v
+}
+
+func (r *binReader) readU16() uint16 {
+	if r.err != nil {
+		return 0
+	}
+	v, err := r.getUint16()
+	r.err = err
+	return v
+}
+
+func (r *binReader) readU32() uint32 {
+	if r.err != nil {
+		return 0
+	}
+	v, err := r.getUint32()
+	r.err = err
+	return v
+}
+
+func (r *binReader) readStr(maxLen int) string {
+	if r.err != nil {
+		return ""
+	}
+	v, err := r.getString(maxLen)
+	r.err = err
+	return v
+}
+
+func (r *binReader) readBytes(maxLen int) []byte {
+	if r.err != nil {
+		return nil
+	}
+	v, err := r.getBytes(maxLen)
+	r.err = err
+	return v
 }
 
 func (r *binReader) remaining() int {

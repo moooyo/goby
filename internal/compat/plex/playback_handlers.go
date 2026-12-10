@@ -428,8 +428,26 @@ func (a *Adapter) handleLibraryStream(w http.ResponseWriter, r *http.Request, pr
 			break
 		}
 	}
-	if !found || subStream.BlobKey == "" {
+	if !found {
 		http.Error(w, "subtitle stream not found", http.StatusNotFound)
+		return
+	}
+	if subStream.BlobKey == "" {
+		if subStream.IsExternal {
+			http.Error(w, "subtitle stream not found", http.StatusNotFound)
+			return
+		}
+		reqFmt := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+		if reqFmt == "" {
+			reqFmt = strings.ToLower(strings.TrimSpace(subStream.Codec))
+		}
+		if err := a.cfg.MediaPlane.ServeEmbeddedSubtitle(r.Context(), w, r, assetID, streamIndex, reqFmt); err != nil {
+			if errors.Is(err, mediaplane.ErrTrackNotFound) {
+				http.Error(w, "subtitle stream not found", http.StatusNotFound)
+				return
+			}
+			writeMediaPlaneError(w, err)
+		}
 		return
 	}
 

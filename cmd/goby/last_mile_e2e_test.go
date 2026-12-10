@@ -670,6 +670,42 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	if !strings.HasPrefix(got3.SourceRangeURL, "http://127.0.0.1:8096/media/v1/assets/803/direct?") || got3.WindowSpec.Input != got3.SourceRangeURL {
 		t.Fatalf("expected SourceRangeURL fallback, got url=%q input=%q", got3.SourceRangeURL, got3.WindowSpec.Input)
 	}
+
+	// 4. Raw Matroska DemuxWindowReader preserves DemuxInputFormat="matroska", DemuxRemapped=false
+	//    (original container stream indices), and stays enabled even for bitmap PGS burn-in.
+	_, err = adapterWithRange.EnsureSegment(ctx, mediaplane.TranscodeRequest{
+		Mode:    mediaplane.TranscodeModeWindowCMAF,
+		Backend: memBackend,
+		Asset: mediaplane.AssetMeta{
+			AssetID:       804,
+			RelPath:       "movies/hdr-pgs.mkv",
+			Container:     "mkv",
+			MediaRevision: 1,
+			DurationMS:    120_000,
+			Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "hevc", BitDepth: 10},
+			Subtitles:     []mediaplane.SubtitleMeta{{Index: 5, Codec: "hdmv_pgs_subtitle"}},
+		},
+		Claims:        ticket.Claims{UserID: 1, SessionID: 14, AssetID: 804},
+		ProfileHash:   hdrPgsProfile,
+		Track:         "muxed",
+		AudioTrackIdx: 2,
+		SegmentIndex:  0,
+		GridMS:        4000,
+		DemuxWindowReader: func(context.Context, int64, int64) (io.ReadCloser, int64, error) {
+			return io.NopCloser(strings.NewReader("mkv-window")), 0, nil
+		},
+		DemuxInputFormat: "matroska",
+	})
+	if err != nil {
+		t.Fatalf("EnsureSegment raw mkv+pgs: %v", err)
+	}
+	runner.mu.Lock()
+	got4 := runner.lastReq
+	runner.mu.Unlock()
+	if got4.DemuxWindowReader == nil || got4.DemuxInputFormat != "matroska" || got4.DemuxRemapped {
+		t.Fatalf("expected raw matroska DemuxWindowReader with DemuxRemapped=false, got reader=%v fmt=%q remapped=%v",
+			got4.DemuxWindowReader != nil, got4.DemuxInputFormat, got4.DemuxRemapped)
+	}
 }
 
 func TestFFprobeFallbackFieldOrderInterlaced(t *testing.T) {

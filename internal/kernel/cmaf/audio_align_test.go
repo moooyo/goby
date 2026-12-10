@@ -403,3 +403,103 @@ func TestAudioScheduleAlignerEmptySchedulePassthroughAndEarlyEOF(t *testing.T) {
 		}
 	})
 }
+
+func TestAudioScheduleAlignerResyncsRealGapsAndAbsorbsSmallJitter(t *testing.T) {
+	initSeg, err := BuildInitSegment([]TrackConfig{{
+		TrackID:     1,
+		Codec:       CodecAAC,
+		Timescale:   48000,
+		SampleRate:  48000,
+		Channels:    2,
+		CodecConfig: sampleAACASC(2, 3, 2),
+	}})
+	if err != nil {
+		t.Fatalf("BuildInitSegment: %v", err)
+	}
+
+	makeFrag := func(seq uint32, baseDTS uint64, frames int) []byte {
+		samples := make([]Sample, frames)
+		for i := 0; i < frames; i++ {
+			samples[i] = Sample{Data: []byte{0x21, byte(seq), byte(i)}, Duration: 1024, IsSync: true}
+		}
+		seg, err := BuildMediaSegment(seq, []SegmentTrack{{
+			TrackID:             1,
+			Codec:               CodecAAC,
+			BaseMediaDecodeTime: baseDTS,
+			Samples:             samples,
+		}})
+		if err != nil {
+			t.Fatalf("BuildMediaSegment(%d): %v", seq, err)
+		}
+		return seg
+	}
+
+	// 1. Real source audio gap (>20ms): chunk 0 covers [0, 3989.33ms) (187*1024 = 191488 ticks),
+	//    then a 500ms gap jumps chunk 1 to 4500ms (216000 ticks), and chunk 2 continues from 8020ms.
+	t.Run("resync_on_real_gap_over_20ms", func(t *testing.T) {
+		var stream bytes.Buffer
+		stream.Write(initSeg)
+		stream.Write(makeFrag(1, 0, 187))      // ends at 191488 (3989.33ms)
+		stream.Write(makeFrag(2, 216000, 165)) // 4500ms -> ends at 384960 (8020ms)
+		stream.Write(makeFrag(3, 384960, 188)) // 8020ms -> ends at 577472 (12030ms)
+
+		schedule := []SegmentSpec{
+			{StartMS: 0, EndMS: 4000},
+			{StartMS: 4000, EndMS: 8000},
+			{StartMS: 8000, EndMS: 12000},
+		}
+		aligner := NewAudioScheduleAligner(bytes.NewReader(stream.Bytes()), schedule, 1)
+
+		f0, err := aligner.NextAlignedFragment()
+		if err != nil {
+			t.Fatalf("frag 0: %v", err)
+		}
+		f1, err := aligner.NextAlignedFragment()
+		if err != nil {
+			t.Fatalf("frag 1: %v", err)
+		}
+		f2, err := aligner.NextAlignedFragment()
+		if err != nil {
+			t.Fatalf("frag 2: %v", err)
+		}
+
+		if f0.BaseDecodeTime != 0 {
+			t.Fatalf("f0 BaseDecodeTime = %d, want 0", f0.BaseDecodeTime)
+		}
+		// f1 MUST resync to 216000 (4500ms) instead of drifting permanently at 191488 (3989ms).
+		if f1.BaseDecodeTime != 216000 {
+			t.Fatalf("f1 BaseDecodeTime = %d (%.2fms), want 216000 (4500ms) after 500ms source gap",
+				f1.BaseDecodeTime, float64(f1.BaseDecodeTime)*1000/48000)
+		}
+		if f2.BaseDecodeTime != 384960 {
+			t.Fatalf("f2 BaseDecodeTime = %d, want 384960", f2.BaseDecodeTime)
+		}
+	})
+
+	// 2. Small rounding jitter (<=20ms, e.g. +10ms = +480 ticks) is absorbed smoothly without jumping tfdt.
+	t.Run("absorb_jitter_under_20ms", func(t *testing.T) {
+		var stream bytes.Buffer
+		stream.Write(initSeg)
+		stream.Write(makeFrag(1, 0, 188))          // ends at 192512 (4010.67ms)
+		stream.Write(makeFrag(2, 192512+480, 188)) // +10ms jitter (<20ms deadband)
+
+		schedule := []SegmentSpec{
+			{StartMS: 0, EndMS: 4000},
+			{StartMS: 4000, EndMS: 8000},
+		}
+		aligner := NewAudioScheduleAligner(bytes.NewReader(stream.Bytes()), schedule, 1)
+
+		f0, err := aligner.NextAlignedFragment()
+		if err != nil {
+			t.Fatalf("frag 0: %v", err)
+		}
+		f1, err := aligner.NextAlignedFragment()
+		if err != nil {
+			t.Fatalf("frag 1: %v", err)
+		}
+		if f1.BaseDecodeTime != f0.BaseDecodeTime+f0.DurationUnits {
+			t.Fatalf("expected smooth jitter absorption: f1.BaseDecodeTime=%d != f0 end %d",
+				f1.BaseDecodeTime, f0.BaseDecodeTime+f0.DurationUnits)
+		}
+	})
+}

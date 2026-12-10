@@ -186,6 +186,12 @@ func (a *AudioScheduleAligner) NextAlignedFragment() (StreamFragment, error) {
 			}
 			return StreamFragment{}, err
 		}
+		// If a source audio gap pushed the next sample past the current slot's
+		// boundary, close this slot before popping it so the next slot starts
+		// cleanly at the post-gap tfdt.
+		if len(batch) > 0 && !isFinalSlot && a.peekPending().dts >= endUnits {
+			break
+		}
 		samp := a.popPending()
 		batch = append(batch, samp)
 		batchBytes += int64(len(samp.data))
@@ -277,6 +283,10 @@ func (a *AudioScheduleAligner) ensurePending() error {
 		}
 	}
 	return nil
+}
+
+func (a *AudioScheduleAligner) peekPending() alignedAudioSample {
+	return a.pending[a.pendingHead]
 }
 
 func (a *AudioScheduleAligner) popPending() alignedAudioSample {
@@ -400,6 +410,7 @@ func (a *AudioScheduleAligner) ingestAudioTraf(
 ) error {
 	var (
 		hasTFHD    bool
+		hasTFDT    bool
 		tfhd       parsedAudioTFHD
 		rawBaseDTS uint64
 		truns      [][]byte
@@ -426,6 +437,7 @@ func (a *AudioScheduleAligner) ingestAudioTraf(
 				return err
 			}
 			rawBaseDTS = bdt
+			hasTFDT = true
 		case "trun":
 			truns = append(truns, childPayload)
 		}
@@ -462,6 +474,20 @@ func (a *AudioScheduleAligner) ingestAudioTraf(
 			}
 		}
 		a.streamDTS = applyDeltaU64(rawBaseDTS, a.anchorDeltaUnits)
+	} else if hasTFDT && a.timescale > 0 {
+		// Resync on real source audio gaps/discontinuities (>20ms) while absorbing
+		// smaller encoder/container rounding jitter smoothly.
+		expectedDTS := applyDeltaU64(rawBaseDTS, a.anchorDeltaUnits)
+		var diffUnits uint64
+		if expectedDTS >= a.streamDTS {
+			diffUnits = expectedDTS - a.streamDTS
+		} else {
+			diffUnits = a.streamDTS - expectedDTS
+		}
+		thresholdUnits := uint64(rescaleInt64(timestampRebaseDeadbandMS, int64(a.timescale), MillisecondsPerSecond))
+		if diffUnits > thresholdUnits {
+			a.streamDTS = expectedDTS
+		}
 	}
 
 	dataPos := mdatPayloadStart
