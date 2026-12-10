@@ -1147,6 +1147,12 @@ func applyDeltaU64(oldBase uint64, deltaUnits int64) uint64 {
 	return oldBase - uAbs
 }
 
+// ChunkedSequenceStride is the canonical mfhd.sequence_number stride reserved
+// per deterministic segment in progressive multi-chunk CMAF mode so chunk
+// sequence numbers are strictly monotonic across segments and identical whether
+// a segment was produced via sequential lookahead or random seek.
+const ChunkedSequenceStride uint32 = 64
+
 // SegmentChunk holds one progressive CMAF chunk (moof+mdat) or finalization
 // signal belonging to deterministic segment Index.
 type SegmentChunk struct {
@@ -1163,6 +1169,7 @@ type SegmentChunker struct {
 	gridMS      int64
 	chunked     bool
 	currentSeg  int
+	chunkInSeg  uint32
 	active      bool
 	segDurMS    int64
 	pendingFrag *StreamFragment
@@ -1216,6 +1223,7 @@ func (c *SegmentChunker) NextChunk() (SegmentChunk, error) {
 				segIdx := c.currentSeg
 				c.active = false
 				c.currentSeg++
+				c.chunkInSeg = 0
 				c.segDurMS = 0
 				return SegmentChunk{Index: segIdx, IsFinal: true}, nil
 			}
@@ -1229,6 +1237,7 @@ func (c *SegmentChunker) NextChunk() (SegmentChunk, error) {
 	if c.shouldRollover(frag) {
 		prevSeg := c.currentSeg
 		c.currentSeg++
+		c.chunkInSeg = 0
 		c.active = false
 		c.segDurMS = 0
 		fcopy := frag
@@ -1236,18 +1245,62 @@ func (c *SegmentChunker) NextChunk() (SegmentChunk, error) {
 		return SegmentChunk{Index: prevSeg, IsFinal: true}, nil
 	}
 	c.segDurMS += frag.DurationMS
+	c.stampChunkSequence(&frag, c.currentSeg, c.chunkInSeg)
+	c.chunkInSeg++
 	return SegmentChunk{Index: c.currentSeg, Data: frag.Bytes, IsFinal: false, Fragment: frag}, nil
 }
 
 func (c *SegmentChunker) emitFresh(frag StreamFragment) SegmentChunk {
 	segIdx := c.currentSeg
+	c.stampChunkSequence(&frag, segIdx, 0)
 	if c.gridMS > 0 && frag.DurationMS >= c.gridMS-250 {
 		c.currentSeg++
+		c.chunkInSeg = 0
 		return SegmentChunk{Index: segIdx, Data: frag.Bytes, IsFinal: true, Fragment: frag}
 	}
 	c.active = true
+	c.chunkInSeg = 1
 	c.segDurMS = frag.DurationMS
 	return SegmentChunk{Index: segIdx, Data: frag.Bytes, IsFinal: false, Fragment: frag}
+}
+
+func (c *SegmentChunker) stampChunkSequence(frag *StreamFragment, segIdx int, chunkInSeg uint32) {
+	if frag == nil || len(frag.Bytes) == 0 {
+		return
+	}
+	seq := uint32(segIdx)*ChunkedSequenceStride + chunkInSeg + 1
+	if patchFragmentSequenceNumber(frag.Bytes, seq) {
+		frag.Sequence = seq
+	}
+}
+
+func patchFragmentSequenceNumber(raw []byte, seq uint32) bool {
+	pos := 0
+	for pos < len(raw) {
+		typ, boxRaw, hdrLen, nextPos, err := nextRawBox(raw, pos)
+		if err != nil {
+			return false
+		}
+		if typ == "moof" {
+			childPos := pos + hdrLen
+			moofEnd := nextPos
+			for childPos < moofEnd {
+				ctyp, _, chdrLen, cnext, cerr := nextRawBox(raw, childPos)
+				if cerr != nil {
+					return false
+				}
+				if ctyp == "mfhd" && childPos+chdrLen+8 <= cnext {
+					binary.BigEndian.PutUint32(raw[childPos+chdrLen+4:childPos+chdrLen+8], seq)
+					return true
+				}
+				childPos = cnext
+			}
+			_ = boxRaw
+			return false
+		}
+		pos = nextPos
+	}
+	return false
 }
 
 func (c *SegmentChunker) shouldRollover(frag StreamFragment) bool {

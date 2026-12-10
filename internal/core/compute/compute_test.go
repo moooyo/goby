@@ -1309,7 +1309,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 				t.Fatalf("order[%d] = %d, want %d", offset+1, order[offset+1], segIdx)
 			}
 			frag := parseEmittedFragment(t, initSeg, emitted[segIdx])
-			wantSeq := uint32(startSeg + 1 + offset)
+			wantSeq := uint32(segIdx)*cmaf.ChunkedSequenceStride + 1
 			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
 				t.Errorf("seg %d: mfhd.sequence_number = %d, want %d", segIdx, frag.Sequence, wantSeq)
@@ -1364,7 +1364,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 		for offset := 0; offset < fragCount; offset++ {
 			segIdx := startSeg + offset
 			frag := parseEmittedFragment(t, initSeg, emitted[segIdx])
-			wantSeq := uint32(startSeg + 1 + offset)
+			wantSeq := uint32(segIdx)*cmaf.ChunkedSequenceStride + 1
 			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
 				t.Errorf("seg %d: mfhd.sequence_number = %d, want %d", segIdx, frag.Sequence, wantSeq)

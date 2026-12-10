@@ -733,7 +733,10 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
     const seekFirstBuf = await seekFirstRes.body();
     const seekMoof = parseSegmentMoof(new Uint8Array(seekFirstBuf));
     const seekTiming = primaryTrackTfdtMs(seekMoof, trackTimescales);
-    expect(seekMoof.sequenceNumber).toBe(seekIdx + 1);
+    // Chunked 4s CMAF uses canonical ChunkedSequenceStride=64 per segment (segIdx*64+1);
+    // single-fragment mode uses segIdx+1. Either way, sequence is strictly canonical.
+    const validFirstSeq = (idx: number): number[] => [idx + 1, idx * 64 + 1];
+    expect(validFirstSeq(seekIdx)).toContain(seekMoof.sequenceNumber);
     expect(
       Math.abs(seekTiming.tfdtMs - expectedSeekStartMs),
       `Random-seek seg/${seekIdx}.m4s must carry canonical ~${expectedSeekStartMs}ms tfdt (got ${seekTiming.tfdtMs}ms)`,
@@ -751,7 +754,9 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
     expect(seg1Res.status()).toBe(200);
     const seg1Moof = parseSegmentMoof(new Uint8Array(await seg1Res.body()));
     const seg1Timing = primaryTrackTfdtMs(seg1Moof, trackTimescales);
-    expect(seg1Moof.sequenceNumber).toBe(2);
+    expect(validFirstSeq(1)).toContain(seg1Moof.sequenceNumber);
+    expect(seg1Moof.sequenceNumber).toBeGreaterThan(seg0Moof.sequenceNumber);
+    expect(seekMoof.sequenceNumber).toBeGreaterThan(seg1Moof.sequenceNumber);
     expect(
       Math.abs(seg1Timing.tfdtMs - expectedSeg1StartMs),
       `seg/1.m4s must carry canonical ~${expectedSeg1StartMs}ms tfdt (got ${seg1Timing.tfdtMs}ms)`,

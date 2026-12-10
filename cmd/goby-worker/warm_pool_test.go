@@ -579,8 +579,9 @@ func TestWarmPoolReusesResidentHelperPIDAcrossJobs(t *testing.T) {
 				t.Fatalf("job %d frame[%d].Index = %d, want %d", i, seg+1, frames[seg+1].Index, wantIdx)
 			}
 			frag := parseWorkerEmittedFragment(t, frames[0].Data, frames[seg+1].Data)
-			if frag.Sequence != uint32(i*3+seg+1) {
-				t.Fatalf("job %d seg %d sequence = %d, want %d", i, seg, frag.Sequence, i*3+seg+1)
+			wantSeq := uint32(i*3+seg)*cmaf.ChunkedSequenceStride + 1
+			if frag.Sequence != wantSeq {
+				t.Fatalf("job %d seg %d sequence = %d, want %d", i, seg, frag.Sequence, wantSeq)
 			}
 		}
 		pids = append(pids, pool.LastHelperPID())

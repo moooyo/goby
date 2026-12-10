@@ -1010,7 +1010,6 @@ func TestSegmentChunkerMultiFragment4sGrid(t *testing.T) {
 			t.Fatalf("expected finalized segments 10 and 11, got chunks=%d finalized=%v", len(segChunks), segFinalized)
 		}
 
-		expectedSeq := startSeq
 		expectedVideoDTS := uint64(anchorStartMS) * 90
 		for _, segIdx := range []int{10, 11} {
 			if len(segChunks[segIdx]) != 8 {
@@ -1032,8 +1031,9 @@ func TestSegmentChunkerMultiFragment4sGrid(t *testing.T) {
 				if err != nil {
 					t.Fatalf("verify seg %d frag %d: %v", segIdx, ci, err)
 				}
-				if frag.Sequence != expectedSeq {
-					t.Fatalf("seg %d frag %d sequence = %d, want %d", segIdx, ci, frag.Sequence, expectedSeq)
+				wantSeq := uint32(segIdx)*ChunkedSequenceStride + uint32(ci) + 1
+				if frag.Sequence != wantSeq {
+					t.Fatalf("seg %d frag %d sequence = %d, want %d", segIdx, ci, frag.Sequence, wantSeq)
 				}
 				if frag.BaseDecodeTime != expectedVideoDTS {
 					t.Fatalf("seg %d frag %d tfdt = %d, want %d", segIdx, ci, frag.BaseDecodeTime, expectedVideoDTS)
@@ -1042,7 +1042,6 @@ func TestSegmentChunkerMultiFragment4sGrid(t *testing.T) {
 				if frag.Keyframe != wantKF {
 					t.Fatalf("seg %d frag %d keyframe = %v, want %v", segIdx, ci, frag.Keyframe, wantKF)
 				}
-				expectedSeq++
 				expectedVideoDTS += 45000
 			}
 			if _, err := verifySplitter.NextFragment(); !errors.Is(err, io.EOF) {

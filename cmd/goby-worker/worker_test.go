@@ -1062,7 +1062,7 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 				t.Fatalf("frame[%d].Index = %d, want %d", offset+1, f.Index, wantIdx)
 			}
 			frag := parseWorkerEmittedFragment(t, initSeg, f.Data)
-			wantSeq := uint32(startSeg + 1 + offset)
+			wantSeq := uint32(startSeg+offset)*cmaf.ChunkedSequenceStride + 1
 			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
 				t.Errorf("seg %d: mfhd.sequence_number = %d, want %d", wantIdx, frag.Sequence, wantSeq)
@@ -1112,7 +1112,7 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 		initSeg := frames[0].Data
 		for offset := 0; offset < fragCount; offset++ {
 			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Data)
-			wantSeq := uint32(startSeg + 1 + offset)
+			wantSeq := uint32(startSeg+offset)*cmaf.ChunkedSequenceStride + 1
 			wantDTS := uint64(explicitStartMS+int64(offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
 				t.Errorf("offset %d: mfhd.sequence_number = %d, want %d", offset, frag.Sequence, wantSeq)
@@ -1206,7 +1206,7 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 		initSeg := frames[0].Data
 		for offset := 0; offset < fragCount; offset++ {
 			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Data)
-			wantSeq := uint32(startSeg + 1 + offset)
+			wantSeq := uint32(startSeg+offset)*cmaf.ChunkedSequenceStride + 1
 			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
 				t.Errorf("offset %d: mfhd.sequence_number = %d, want %d", offset, frag.Sequence, wantSeq)
@@ -1618,7 +1618,7 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 		if ferr != nil {
 			t.Fatalf("verify frag[%d]: %v", ci, ferr)
 		}
-		wantSeq := uint32(3 + ci)
+		wantSeq := uint32(2)*cmaf.ChunkedSequenceStride + uint32(ci) + 1
 		wantDTS := uint64(8000*90) + uint64(ci)*45000 // StartSegment=2 * 4000ms = 8000ms
 		if frag.Sequence != wantSeq || frag.BaseDecodeTime != wantDTS {
 			t.Fatalf("frag[%d] = {seq:%d dts:%d}, want {seq:%d dts:%d}",
