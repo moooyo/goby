@@ -485,6 +485,9 @@ func TestTranscodeWindowDemuxStreamRangeURLAndSlotSaturation(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("demux status = %d, want 200", resp.StatusCode)
 	}
+	if gotFree := resp.Header.Get(workerwire.HeaderWorkerFreeSlots); gotFree != "0" {
+		t.Fatalf("200 OK %s = %q, want \"0\" (1-slot worker occupied during execution)", workerwire.HeaderWorkerFreeSlots, gotFree)
+	}
 	mu.Lock()
 	if !bytes.Equal(gotInputBytes, demuxPayload) {
 		t.Fatalf("executor input = %q, want %q", gotInputBytes, demuxPayload)
@@ -593,6 +596,12 @@ func TestTranscodeWindowDemuxStreamRangeURLAndSlotSaturation(t *testing.T) {
 	if res2.Header.Get("Retry-After") == "" {
 		t.Fatal("expected Retry-After header on 503 saturation response")
 	}
+	if gotReason := res2.Header.Get(workerwire.HeaderWorkerReason); gotReason != workerwire.WorkerReasonSlotsBusy {
+		t.Fatalf("saturated %s = %q, want %q", workerwire.HeaderWorkerReason, gotReason, workerwire.WorkerReasonSlotsBusy)
+	}
+	if gotFree := res2.Header.Get(workerwire.HeaderWorkerFreeSlots); gotFree != "0" {
+		t.Fatalf("saturated %s = %q, want \"0\"", workerwire.HeaderWorkerFreeSlots, gotFree)
+	}
 
 	// Release first job and confirm completion + slot recovery.
 	close(blockFirst)
@@ -603,7 +612,7 @@ func TestTranscodeWindowDemuxStreamRangeURLAndSlotSaturation(t *testing.T) {
 		t.Fatalf("free_slots after release = %d, want 1", srv.FreeSlots())
 	}
 
-	// 4. Draining rejects new transcode requests with 503 + Retry-After.
+	// 4. Draining rejects new transcode requests with 503 + Retry-After + draining reason.
 	srv.BeginDrain()
 	r3 := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", demuxJob, demuxPayload, now)
 	res3, err := http.DefaultClient.Do(r3)
@@ -613,6 +622,12 @@ func TestTranscodeWindowDemuxStreamRangeURLAndSlotSaturation(t *testing.T) {
 	res3.Body.Close()
 	if res3.StatusCode != http.StatusServiceUnavailable || res3.Header.Get("Retry-After") == "" {
 		t.Fatalf("draining status=%d retry-after=%q, want 503 + Retry-After", res3.StatusCode, res3.Header.Get("Retry-After"))
+	}
+	if gotReason := res3.Header.Get(workerwire.HeaderWorkerReason); gotReason != workerwire.WorkerReasonDraining {
+		t.Fatalf("draining %s = %q, want %q", workerwire.HeaderWorkerReason, gotReason, workerwire.WorkerReasonDraining)
+	}
+	if gotFree := res3.Header.Get(workerwire.HeaderWorkerFreeSlots); gotFree != "0" {
+		t.Fatalf("draining %s = %q, want \"0\"", workerwire.HeaderWorkerFreeSlots, gotFree)
 	}
 }
 

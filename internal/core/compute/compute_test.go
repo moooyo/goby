@@ -1730,12 +1730,28 @@ func TestRemoteWorkerRunnerSlicesBoundedAudioSegmentSchedule(t *testing.T) {
 
 type countingWorkerRepo struct {
 	WorkerRepository
-	listCalls atomic.Int64
+	listCalls  atomic.Int64
+	writeCalls atomic.Int64
 }
 
 func (c *countingWorkerRepo) ListActive(ctx context.Context, staleCutoff time.Time) ([]WorkerRecord, error) {
 	c.listCalls.Add(1)
 	return c.WorkerRepository.ListActive(ctx, staleCutoff)
+}
+
+func (c *countingWorkerRepo) UpsertHeartbeat(ctx context.Context, rec WorkerRecord) error {
+	c.writeCalls.Add(1)
+	return c.WorkerRepository.UpsertHeartbeat(ctx, rec)
+}
+
+func (c *countingWorkerRepo) MarkDraining(ctx context.Context, workerID string, draining bool) error {
+	c.writeCalls.Add(1)
+	return c.WorkerRepository.MarkDraining(ctx, workerID, draining)
+}
+
+func (c *countingWorkerRepo) Delete(ctx context.Context, workerID string) error {
+	c.writeCalls.Add(1)
+	return c.WorkerRepository.Delete(ctx, workerID)
 }
 
 func TestWorkerRegistryEventDrivenCacheAtomicSlotsAndClusterCodecs(t *testing.T) {
@@ -1831,52 +1847,37 @@ func TestWorkerRegistryEventDrivenCacheAtomicSlotsAndClusterCodecs(t *testing.T)
 		t.Fatalf("expected regB to stay on cached snapshot after event patch, got %d repo calls", got)
 	}
 
-	// Concurrent atomic ReserveSlot race: 20 goroutines compete for 3 slots on gpu-1.
-	var (
-		wg       sync.WaitGroup
-		reserved atomic.Int32
-	)
-	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			r := regA
-			if idx%2 == 1 {
-				r = regB
-			}
-			ok, err := r.ReserveSlot(ctx, "gpu-1")
-			if err != nil {
-				t.Errorf("ReserveSlot: %v", err)
-				return
-			}
-			if ok {
-				reserved.Add(1)
-			}
-		}(i)
-	}
-	wg.Wait()
-	if got := reserved.Load(); got != 3 {
-		t.Fatalf("expected exactly 3 atomic slot reservations for 3-slot worker, got %d", got)
-	}
-
-	// Release all 3 slots plus an extra release (must clamp at EncodeSlots=3).
-	for i := 0; i < 4; i++ {
-		if err := regA.ReleaseSlot(ctx, "gpu-1"); err != nil {
-			t.Fatalf("ReleaseSlot: %v", err)
-		}
-	}
-	active, err := regB.ListActive(ctx)
+	// Local live telemetry and dual-track cooldowns must perform zero DB writes.
+	writesBefore := repoA.writeCalls.Load()
+	regA.ObserveWorkerFreeSlots("gpu-1", 1)
+	candsObserved, err := regA.SelectCandidates(ctx, CapabilityRequirement{})
 	if err != nil {
-		t.Fatalf("regB.ListActive after release: %v", err)
+		t.Fatalf("SelectCandidates after ObserveWorkerFreeSlots: %v", err)
 	}
-	var gotFree int
-	for _, w := range active {
-		if w.WorkerID == "gpu-1" {
-			gotFree = w.FreeSlots
-		}
+	if len(candsObserved) != 2 || candsObserved[0].WorkerID != "gpu-2" || candsObserved[1].FreeSlots != 1 {
+		t.Fatalf("expected gpu-2 ranked first after observing gpu-1 free_slots=1, got %+v", candsObserved)
 	}
-	if gotFree != 3 {
-		t.Fatalf("expected gpu-1 free_slots=3 clamped at encode_slots, got %d", gotFree)
+	regA.ObserveWorkerFreeSlots("gpu-1", 3)
+
+	// MarkWorkerBusy excludes gpu-1 for 500ms only (not 15s unhealthy backoff).
+	regA.MarkWorkerBusy("gpu-1", 500*time.Millisecond)
+	candsBusy, err := regA.SelectCandidates(ctx, CapabilityRequirement{})
+	if err != nil {
+		t.Fatalf("SelectCandidates during busy cooldown: %v", err)
+	}
+	if len(candsBusy) != 1 || candsBusy[0].WorkerID != "gpu-2" {
+		t.Fatalf("expected only gpu-2 while gpu-1 is busy-cooled, got %+v", candsBusy)
+	}
+	advance(600 * time.Millisecond)
+	candsRecovered, err := regA.SelectCandidates(ctx, CapabilityRequirement{})
+	if err != nil {
+		t.Fatalf("SelectCandidates after busy cooldown: %v", err)
+	}
+	if len(candsRecovered) != 2 || candsRecovered[0].WorkerID != "gpu-1" {
+		t.Fatalf("expected gpu-1 recovered after 500ms busy cooldown, got %+v", candsRecovered)
+	}
+	if repoA.writeCalls.Load() != writesBefore {
+		t.Fatalf("local telemetry and busy cooldown wrote to DB: delta=%d", repoA.writeCalls.Load()-writesBefore)
 	}
 
 	// MarkWorkerUnhealthy excludes gpu-1 immediately until backoff expires.
@@ -1912,13 +1913,26 @@ func TestWorkerRegistryEventDrivenCacheAtomicSlotsAndClusterCodecs(t *testing.T)
 	}
 }
 
-func TestRemoteWorkerRunnerRankedFailoverAndSlotRelease(t *testing.T) {
+func TestRemoteWorkerRunnerRankedFailoverAndWorkerOwnedSlotAdmission(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	auth, err := workerwire.NewAuthenticator(bytes.Repeat([]byte("f"), 32))
 	if err != nil {
 		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
 	}
 
 	var (
@@ -1930,13 +1944,23 @@ func TestRemoteWorkerRunnerRankedFailoverAndSlotRelease(t *testing.T) {
 		w3BodyLog sync.Mutex
 		w3Bodies  []string
 	)
-	w1Status.Store(http.StatusServiceUnavailable) // 503 busy
+	w1Status.Store(http.StatusServiceUnavailable) // 503 slots_busy
 	w2Status.Store(http.StatusBadGateway)         // 502 bad gateway
 
 	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w1Hits.Add(1)
 		_, _ = io.Copy(io.Discard, r.Body)
-		http.Error(w, "busy", int(w1Status.Load()))
+		if w1Status.Load() == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set(workerwire.HeaderWorkerReason, workerwire.WorkerReasonSlotsBusy)
+			w.Header().Set(workerwire.HeaderWorkerFreeSlots, "0")
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set(workerwire.HeaderWorkerFreeSlots, "3")
+		w.WriteHeader(http.StatusOK)
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("w1-init")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("w1-seg-0")})
 	}))
 	defer srv1.Close()
 
@@ -1953,6 +1977,7 @@ func TestRemoteWorkerRunnerRankedFailoverAndSlotRelease(t *testing.T) {
 		w3BodyLog.Lock()
 		w3Bodies = append(w3Bodies, string(body))
 		w3BodyLog.Unlock()
+		w.Header().Set(workerwire.HeaderWorkerFreeSlots, "1")
 		w.WriteHeader(http.StatusOK)
 		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("w3-init")})
 		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("w3-seg-0")})
@@ -1961,8 +1986,10 @@ func TestRemoteWorkerRunnerRankedFailoverAndSlotRelease(t *testing.T) {
 
 	eventBus := bus.NewMemoryBus("failover-test")
 	defer eventBus.Close()
-	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), eventBus, time.Minute)
+	repo := &countingWorkerRepo{WorkerRepository: NewMemoryWorkerRepo()}
+	reg := NewWorkerRegistry(repo, eventBus, time.Minute)
 	defer reg.Close()
+	reg.SetClock(nowFn)
 
 	hw := ffmpeg.HardwareMatrix{
 		Backend: ffmpeg.BackendVAAPI,
@@ -1978,13 +2005,16 @@ func TestRemoteWorkerRunnerRankedFailoverAndSlotRelease(t *testing.T) {
 			t.Fatalf("Heartbeat %s: %v", rec.WorkerID, err)
 		}
 	}
+	writesAfterSetup := repo.writeCalls.Load()
 
 	runner := &RemoteWorkerRunner{
 		Registry:         reg,
 		Auth:             auth,
 		CallerID:         "edge-1",
 		Client:           srv1.Client(),
-		UnhealthyBackoff: 30 * time.Second,
+		UnhealthyBackoff: 15 * time.Second,
+		BusyBackoff:      500 * time.Millisecond,
+		Now:              nowFn,
 	}
 
 	var demuxOpens atomic.Int32
@@ -2017,39 +2047,153 @@ func TestRemoteWorkerRunnerRankedFailoverAndSlotRelease(t *testing.T) {
 	if w1Hits.Load() != 1 || w2Hits.Load() != 1 || w3Hits.Load() != 1 {
 		t.Fatalf("unexpected hit counts w1=%d w2=%d w3=%d, want 1,1,1", w1Hits.Load(), w2Hits.Load(), w3Hits.Load())
 	}
+	if repo.writeCalls.Load() != writesAfterSetup {
+		t.Fatalf("expected ZERO DB writes during failover/transcode, got +%d", repo.writeCalls.Load()-writesAfterSetup)
+	}
 	w3BodyLog.Lock()
 	if len(w3Bodies) != 1 || w3Bodies[0] != "fresh-demux-3" {
 		t.Fatalf("expected fresh DemuxWindowReader payload on failover attempt 3, got %v", w3Bodies)
 	}
 	w3BodyLog.Unlock()
 
-	// All reserved slots must have been cleanly released after failover + stream completion.
-	active, err := reg.ListActive(ctx)
-	if err != nil {
-		t.Fatalf("ListActive: %v", err)
-	}
-	for _, w := range active {
-		if w.FreeSlots != w.EncodeSlots {
-			t.Fatalf("worker %s leaked slot: free=%d encode=%d", w.WorkerID, w.FreeSlots, w.EncodeSlots)
-		}
-	}
-
-	// Second request: w2-dead must be skipped immediately due to MarkWorkerUnhealthy,
-	// while w1-busy (only returned 503) is still eligible and tried before w3.
+	// Immediately (within 500ms): w1-busy is in 500ms busy cooldown AND w2-dead is in 15s unhealthy backoff,
+	// so the next request routes directly to w3-good without wasting RTTs on w1 or w2.
 	if err := runner.RunStream(ctx, req, func(int, []byte) error { return nil }); err != nil {
 		t.Fatalf("second RunStream: %v", err)
 	}
-	if w1Hits.Load() != 2 || w2Hits.Load() != 1 || w3Hits.Load() != 2 {
-		t.Fatalf("expected w2 skipped due to backoff (hits w1=%d w2=%d w3=%d, want 2,1,2)",
+	if w1Hits.Load() != 1 || w2Hits.Load() != 1 || w3Hits.Load() != 2 {
+		t.Fatalf("expected w1 busy-cooled and w2 unhealthy-backed-off (hits w1=%d w2=%d w3=%d, want 1,1,2)",
 			w1Hits.Load(), w2Hits.Load(), w3Hits.Load())
 	}
 
-	// If all eligible workers return 503, RunStream returns ErrPoolBusy.
+	// Advance 600ms (> 500ms busy cooldown, < 15s unhealthy backoff): w1-busy recovers while w2-dead stays excluded!
+	advance(600 * time.Millisecond)
+	w1Status.Store(http.StatusOK)
 	if err := reg.Delete(ctx, "w3-good"); err != nil {
 		t.Fatalf("Delete w3: %v", err)
 	}
+	emittedW1 := make(map[int]string)
+	if err := runner.RunStream(ctx, req, func(idx int, data []byte) error {
+		emittedW1[idx] = string(data)
+		return nil
+	}); err != nil {
+		t.Fatalf("expected w1-busy to recover after 500ms cooldown, got %v", err)
+	}
+	if emittedW1[0] != "w1-seg-0" || w1Hits.Load() != 2 || w2Hits.Load() != 1 {
+		t.Fatalf("expected w1 recovered while w2 stayed unhealthy: emitted=%v hits=(%d,%d)",
+			emittedW1, w1Hits.Load(), w2Hits.Load())
+	}
+
+	// If all eligible workers return 503 slots_busy, RunStream returns ErrPoolBusy.
+	w1Status.Store(http.StatusServiceUnavailable)
 	if err := runner.RunStream(ctx, req, func(int, []byte) error { return nil }); !errors.Is(err, ErrPoolBusy) {
 		t.Fatalf("expected ErrPoolBusy when all eligible workers return 503, got %v", err)
+	}
+}
+
+func TestRemoteWorkerDrainingLocalExclusionAndTieBreakSpread(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	auth, err := workerwire.NewAuthenticator(bytes.Repeat([]byte("d"), 32))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	var drainHits, healthyHits atomic.Int32
+	srvDrain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		drainHits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Retry-After", "1")
+		w.Header().Set(workerwire.HeaderWorkerReason, workerwire.WorkerReasonDraining)
+		w.Header().Set(workerwire.HeaderWorkerFreeSlots, "0")
+		http.Error(w, "worker is draining", http.StatusServiceUnavailable)
+	}))
+	defer srvDrain.Close()
+
+	srvHealthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		healthyHits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(workerwire.HeaderWorkerFreeSlots, "3")
+		w.WriteHeader(http.StatusOK)
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("ok-init")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("ok-seg-0")})
+	}))
+	defer srvHealthy.Close()
+
+	repo := &countingWorkerRepo{WorkerRepository: NewMemoryWorkerRepo()}
+	reg := NewWorkerRegistry(repo, nil, time.Minute)
+	defer reg.Close()
+
+	hw := ffmpeg.HardwareMatrix{
+		Backend: ffmpeg.BackendVAAPI,
+		Vendor:  ffmpeg.VendorAMD,
+		Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+	}
+	if err := reg.Heartbeat(ctx, WorkerRecord{
+		WorkerID: "w-draining", AdvertiseURL: srvDrain.URL, Capabilities: hw, EncodeSlots: 4, FreeSlots: 4, EWMALoad: 0.1,
+	}); err != nil {
+		t.Fatalf("Heartbeat w-draining: %v", err)
+	}
+	if err := reg.Heartbeat(ctx, WorkerRecord{
+		WorkerID: "w-healthy", AdvertiseURL: srvHealthy.URL, Capabilities: hw, EncodeSlots: 4, FreeSlots: 2, EWMALoad: 0.2,
+	}); err != nil {
+		t.Fatalf("Heartbeat w-healthy: %v", err)
+	}
+	writesAfterSetup := repo.writeCalls.Load()
+
+	runner := &RemoteWorkerRunner{
+		Registry: reg,
+		Auth:     auth,
+		CallerID: "edge-1",
+		Client:   srvDrain.Client(),
+	}
+	req := SegmentRequest{
+		SessionID: 1, AssetID: 2, MediaRevision: 1, ProfileHash: "1080p", Track: "muxed",
+		SegmentIndex: 0, GridDurationMS: 4000, Mode: ModeWindowCMAF,
+		SourceRangeURL: "http://edge/media/v1/assets/2/direct",
+		WindowSpec:     &ffmpeg.WindowTranscodeSpec{VideoCodec: "h264", AudioCodec: "aac"},
+	}
+
+	// First request hits w-draining (503 draining), flips it draining locally with 0 DB writes, and fails over to w-healthy.
+	if err := runner.RunStream(ctx, req, func(int, []byte) error { return nil }); err != nil {
+		t.Fatalf("first RunStream: %v", err)
+	}
+	// Second request must skip w-draining completely.
+	if err := runner.RunStream(ctx, req, func(int, []byte) error { return nil }); err != nil {
+		t.Fatalf("second RunStream: %v", err)
+	}
+	if drainHits.Load() != 1 || healthyHits.Load() != 2 {
+		t.Fatalf("expected w-draining hit once and skipped thereafter: drainHits=%d healthyHits=%d",
+			drainHits.Load(), healthyHits.Load())
+	}
+	if repo.writeCalls.Load() != writesAfterSetup {
+		t.Fatalf("expected zero DB writes on local draining flip, got +%d", repo.writeCalls.Load()-writesAfterSetup)
+	}
+
+	// Tie-breaking spread across equal-tier workers distributes selections evenly.
+	spreadReg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, time.Minute)
+	defer spreadReg.Close()
+	for _, id := range []string{"worker-a", "worker-b", "worker-c"} {
+		if err := spreadReg.Heartbeat(ctx, WorkerRecord{
+			WorkerID: id, AdvertiseURL: "http://" + id + ":8098", Capabilities: hw,
+			EncodeSlots: 4, FreeSlots: 4, EWMALoad: 0.1,
+		}); err != nil {
+			t.Fatalf("Heartbeat %s: %v", id, err)
+		}
+	}
+	picks := make(map[string]int, 3)
+	for i := 0; i < 30; i++ {
+		w, err := spreadReg.SelectWorker(ctx, CapabilityRequirement{TargetCodec: "h264"})
+		if err != nil {
+			t.Fatalf("SelectWorker %d: %v", i, err)
+		}
+		picks[w.WorkerID]++
+	}
+	for _, id := range []string{"worker-a", "worker-b", "worker-c"} {
+		if picks[id] != 10 {
+			t.Fatalf("expected even tie-break spread (10 each), got %v", picks)
+		}
 	}
 }
 
@@ -2086,6 +2230,7 @@ func TestHybridRunnerResilientFallback(t *testing.T) {
 			CallerID:         "edge",
 			Client:           srv.Client(),
 			UnhealthyBackoff: 1 * time.Millisecond,
+			BusyBackoff:      1 * time.Millisecond,
 		},
 		Local: &LocalFFmpegRunner{
 			FFmpegBin: "/nonexistent-local-ffmpeg-sentinel",
@@ -2109,6 +2254,7 @@ func TestHybridRunnerResilientFallback(t *testing.T) {
 	}
 
 	// 2. Remote 502 (unreachable) falls back to LocalFFmpegRunner when local POSIX input is available.
+	time.Sleep(5 * time.Millisecond) // allow 1ms busy cooldown to expire
 	statusCode.Store(http.StatusBadGateway)
 	err = hybrid.RunStream(ctx, posixReq, func(int, []byte) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "nonexistent-local-ffmpeg-sentinel") {
@@ -2117,7 +2263,7 @@ func TestHybridRunnerResilientFallback(t *testing.T) {
 
 	// 3. Remote 503 with ONLY SourceRangeURL (no local POSIX path and no DemuxWindowReader)
 	// must NOT attempt local execution and must return ErrPoolBusy directly.
-	time.Sleep(5 * time.Millisecond) // allow 1ms backoff to expire
+	time.Sleep(5 * time.Millisecond) // allow 1ms unhealthy backoff to expire
 	statusCode.Store(http.StatusServiceUnavailable)
 	remoteOnlyReq := posixReq
 	remoteOnlyReq.WindowSpec = &ffmpeg.WindowTranscodeSpec{
@@ -2129,6 +2275,7 @@ func TestHybridRunnerResilientFallback(t *testing.T) {
 	}
 
 	// 4. Remote 401 (ErrUnauthorized) must NOT fall back to local.
+	time.Sleep(5 * time.Millisecond) // allow 1ms busy cooldown to expire
 	statusCode.Store(http.StatusUnauthorized)
 	err = hybrid.RunStream(ctx, posixReq, func(int, []byte) error { return nil })
 	if !errors.Is(err, workerwire.ErrUnauthorized) {

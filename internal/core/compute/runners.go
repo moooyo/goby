@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,7 +37,6 @@ const (
 	maxStderrCaptureBytes            = 64 << 10
 	defaultRemoteCallerID            = "goby-node"
 	defaultMaxRemoteFailoverAttempts = 3
-	defaultSlotReleaseTimeout        = 3 * time.Second
 )
 
 type remoteUnreachableError struct {
@@ -271,7 +271,7 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 
 // RemoteWorkerRunner dispatches windowed CMAF transcode streams to healthy
 // stateless goby-worker nodes selected from WorkerRegistry over mutual HMAC-SHA256
-// authenticated HTTP streaming with atomic slot reservation and ranked failover.
+// authenticated HTTP streaming with worker-owned slot admission and ranked failover.
 type RemoteWorkerRunner struct {
 	Registry         *WorkerRegistry
 	Auth             *workerwire.Authenticator
@@ -280,7 +280,8 @@ type RemoteWorkerRunner struct {
 	WindowSegments   int           // hint placed in WindowJobHeader; defaults to 8
 	RequireHardware  bool
 	MaxAttempts      int           // max candidate HTTP dispatch attempts; defaults to 3
-	UnhealthyBackoff time.Duration // local backoff duration on transport/502 error; defaults to 15s
+	UnhealthyBackoff time.Duration // local backoff duration on transport/5xx error; defaults to 15s
+	BusyBackoff      time.Duration // short local cooldown on 503 slots_busy; defaults to 500ms
 	Now              func() time.Time
 
 	jobSeq atomic.Uint64
@@ -293,6 +294,13 @@ func (r *RemoteWorkerRunner) unhealthyBackoff() time.Duration {
 	return defaultWorkerUnhealthyTTL
 }
 
+func (r *RemoteWorkerRunner) busyBackoff() time.Duration {
+	if r.BusyBackoff > 0 {
+		return r.BusyBackoff
+	}
+	return defaultWorkerBusyTTL
+}
+
 // JobSpecDigestHex computes the SHA-256 hex digest of the raw X-Goby-Job-Spec
 // JSON payload used as bodyHashHex in mutual HMAC-SHA256 workerwire signatures.
 func JobSpecDigestHex(specJSON []byte) string {
@@ -300,11 +308,12 @@ func JobSpecDigestHex(specJSON []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// RunStream selects ranked matching remote workers, atomically reserves a slot
-// on each candidate, streams either a Demux-at-Edge chunk (demux_stream) or a
-// scoped fallback Range URL (range_url) to POST <advertise_url>/worker/v1/transcode/window,
-// and seamlessly fails over across candidates on HTTP 503/502 or transport errors
-// before any segment frame has been emitted.
+// RunStream selects ranked matching remote workers, streams either a
+// Demux-at-Edge chunk (demux_stream) or a scoped fallback Range URL (range_url)
+// to POST <advertise_url>/worker/v1/transcode/window where the worker itself
+// enforces encode-slot admission with zero database writes, and seamlessly fails
+// over across candidates on HTTP 503/5xx or transport errors before any segment
+// frame has been emitted.
 func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentRequest, emit func(segIndex int, data []byte) error) error {
 	if r.Registry == nil {
 		return errors.New("compute: worker registry is required")
@@ -387,21 +396,8 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 			return ctx.Err()
 		}
 
-		reserved, rErr := r.Registry.ReserveSlot(ctx, worker.WorkerID)
-		if rErr != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			lastErr = rErr
-			continue
-		}
-		if !reserved {
-			sawBusy = true
-			continue
-		}
-
 		attempts++
-		emittedAny, retryable, markUnhealthy, attemptErr := r.runCandidateStream(
+		emittedAny, retryable, attemptErr := r.runCandidateStream(
 			ctx, req, worker, startSeg, startMS, useAudioSchedule, windowSegs, windowMS, emit,
 		)
 		if attemptErr == nil {
@@ -413,15 +409,12 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if markUnhealthy {
-			r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
-		}
 		if !retryable {
 			return attemptErr
 		}
 		if errors.Is(attemptErr, ErrPoolBusy) {
 			sawBusy = true
-		} else {
+		} else if !errors.Is(attemptErr, ErrNoMatchingWorker) {
 			lastErr = attemptErr
 		}
 	}
@@ -445,13 +438,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	windowSegs int,
 	windowMS int64,
 	emit func(segIndex int, data []byte) error,
-) (emittedAny bool, retryable bool, markUnhealthy bool, err error) {
-	defer func() {
-		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultSlotReleaseTimeout)
-		_ = r.Registry.ReleaseSlot(relCtx, worker.WorkerID)
-		cancel()
-	}()
-
+) (emittedAny bool, retryable bool, err error) {
 	jobHdr := workerwire.WindowJobHeader{
 		JobID:          fmt.Sprintf("s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
 		Mode:           req.Mode,
@@ -479,7 +466,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	if req.DemuxWindowReader != nil {
 		rc, preRollMS, derr := req.DemuxWindowReader(ctx, startMS, windowMS)
 		if derr != nil {
-			return false, false, false, fmt.Errorf("compute: open demux window stream: %w", derr)
+			return false, false, fmt.Errorf("compute: open demux window stream: %w", derr)
 		}
 		defer rc.Close()
 		body = rc
@@ -543,7 +530,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 
 	specJSON, mErr := json.Marshal(jobHdr)
 	if mErr != nil {
-		return false, false, false, fmt.Errorf("compute: marshal remote job header: %w", mErr)
+		return false, false, fmt.Errorf("compute: marshal remote job header: %w", mErr)
 	}
 
 	endpoint := strings.TrimRight(worker.AdvertiseURL, "/") + RemoteWorkerWindowPath
@@ -553,7 +540,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	}
 	httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, reqBody)
 	if reqErr != nil {
-		return false, false, false, fmt.Errorf("compute: build remote worker request: %w", reqErr)
+		return false, false, fmt.Errorf("compute: build remote worker request: %w", reqErr)
 	}
 	httpReq.Header.Set("Content-Type", contentType)
 	httpReq.Header.Set(HeaderJobSpec, string(specJSON))
@@ -567,7 +554,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 		now = r.Now()
 	}
 	if signErr := r.Auth.SignRequest(httpReq, callerID, JobSpecDigestHex(specJSON), now); signErr != nil {
-		return false, false, false, fmt.Errorf("compute: sign remote worker request: %w", signErr)
+		return false, false, fmt.Errorf("compute: sign remote worker request: %w", signErr)
 	}
 
 	client := r.Client
@@ -577,59 +564,76 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	resp, doErr := client.Do(httpReq)
 	if doErr != nil {
 		if ctx.Err() != nil {
-			return false, false, false, ctx.Err()
+			return false, false, ctx.Err()
 		}
-		return false, true, true, remoteUnreachableError{
+		r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
+		return false, true, remoteUnreachableError{
 			err: fmt.Errorf("compute: remote worker %q request failed: %w", worker.WorkerID, doErr),
 		}
 	}
 	defer resp.Body.Close()
 
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusServiceUnavailable, http.StatusTooManyRequests:
-		return false, true, false, ErrPoolBusy
-	case http.StatusBadGateway, http.StatusGatewayTimeout:
+	if rawFree := strings.TrimSpace(resp.Header.Get(workerwire.HeaderWorkerFreeSlots)); rawFree != "" {
+		if freeSlots, parseErr := strconv.Atoi(rawFree); parseErr == nil && freeSlots >= 0 {
+			r.Registry.ObserveWorkerFreeSlots(worker.WorkerID, freeSlots)
+		}
+	}
+
+	switch {
+	case resp.StatusCode == http.StatusOK:
+	case resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		reason := strings.ToLower(strings.TrimSpace(resp.Header.Get(workerwire.HeaderWorkerReason)))
+		if reason == workerwire.WorkerReasonDraining {
+			r.Registry.MarkWorkerDrainingLocal(worker.WorkerID)
+			return false, true, ErrNoMatchingWorker
+		}
+		r.Registry.MarkWorkerBusy(worker.WorkerID, r.busyBackoff())
+		return false, true, ErrPoolBusy
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return false, false, workerwire.ErrUnauthorized
+	case resp.StatusCode >= http.StatusInternalServerError:
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
 		msg := strings.TrimSpace(string(snippet))
 		if msg != "" {
-			return false, true, true, remoteUnreachableError{
+			return false, true, remoteUnreachableError{
 				err: fmt.Errorf("compute: remote worker %q returned HTTP %d: %s", worker.WorkerID, resp.StatusCode, msg),
 			}
 		}
-		return false, true, true, remoteUnreachableError{
+		return false, true, remoteUnreachableError{
 			err: fmt.Errorf("compute: remote worker %q returned HTTP %d", worker.WorkerID, resp.StatusCode),
 		}
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return false, false, false, workerwire.ErrUnauthorized
 	default:
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		msg := strings.TrimSpace(string(snippet))
 		if msg != "" {
-			return false, false, false, fmt.Errorf("compute: remote worker %q returned HTTP %d: %s", worker.WorkerID, resp.StatusCode, msg)
+			return false, false, fmt.Errorf("compute: remote worker %q returned HTTP %d: %s", worker.WorkerID, resp.StatusCode, msg)
 		}
-		return false, false, false, fmt.Errorf("compute: remote worker %q returned HTTP %d", worker.WorkerID, resp.StatusCode)
+		return false, false, fmt.Errorf("compute: remote worker %q returned HTTP %d", worker.WorkerID, resp.StatusCode)
 	}
 
 	for {
 		frame, ferr := workerwire.ReadSegmentFrame(resp.Body)
 		if errors.Is(ferr, io.EOF) {
-			return emittedAny, false, false, nil
+			return emittedAny, false, nil
 		}
 		if ferr != nil {
 			if ctx.Err() != nil {
-				return emittedAny, false, false, ctx.Err()
+				return emittedAny, false, ctx.Err()
 			}
 			if !emittedAny {
-				return false, true, true, remoteUnreachableError{
+				r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
+				return false, true, remoteUnreachableError{
 					err: fmt.Errorf("compute: read remote segment frame: %w", ferr),
 				}
 			}
-			return true, false, false, fmt.Errorf("compute: read remote segment frame: %w", ferr)
+			return true, false, fmt.Errorf("compute: read remote segment frame: %w", ferr)
 		}
 		emittedAny = true
 		if emitErr := emit(int(frame.Index), frame.Data); emitErr != nil {
-			return true, false, false, emitErr
+			return true, false, emitErr
 		}
 	}
 }

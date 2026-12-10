@@ -456,3 +456,19 @@ func (a indexBlobStatsAdapter) IndexBlobStats() adminapi.IndexBlobStatsSnapshot 
 		Corrupt: st.BlobCorrupt,
 	}
 }
+
+type computeRouterStatsAdapter struct {
+	router *computeRouter
+}
+
+func (a computeRouterStatsAdapter) ComputeRouterStats() adminapi.ComputeRouterStatsSnapshot {
+	if a.router == nil {
+		return adminapi.ComputeRouterStatsSnapshot{}
+	}
+	st := a.router.Stats()
+	return adminapi.ComputeRouterStatsSnapshot{
+		Forwarded: st.Forwarded,
+		Failovers: st.Failovers,
+		Local:     st.Local,
+	}
+}

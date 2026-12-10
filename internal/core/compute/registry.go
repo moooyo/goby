@@ -23,6 +23,7 @@ const (
 	defaultWorkerStaleTTL     = 45 * time.Second
 	defaultWorkerCacheTTL     = 15 * time.Second
 	defaultWorkerUnhealthyTTL = 15 * time.Second
+	defaultWorkerBusyTTL      = 500 * time.Millisecond
 	maxWorkerCacheEntries     = 1024
 )
 
@@ -55,9 +56,9 @@ type WorkerRecord struct {
 }
 
 // WorkerStateEvent is published onto bus.TopicWorkerState on registration,
-// heartbeat, drain state transitions, slot lease changes, and worker deletion.
+// heartbeat, drain state transitions, and worker deletion.
 type WorkerStateEvent struct {
-	Action        string                 `json:"action"` // "heartbeat" | "draining" | "deleted" | "slot_reserved" | "slot_released"
+	Action        string                 `json:"action"` // "heartbeat" | "draining" | "deleted"
 	Origin        string                 `json:"origin,omitempty"`
 	WorkerID      string                 `json:"worker_id"`
 	AdvertiseURL  string                 `json:"advertise_url,omitempty"`
@@ -113,15 +114,13 @@ func CapabilityRequirementFromPlan(asset playback.AssetDescriptor, plan playback
 	return req
 }
 
-// WorkerRepository persists and queries stateless compute worker heartbeats
-// and atomic distributed encode slot leases.
+// WorkerRepository persists and queries stateless compute worker heartbeats.
+// Each goby-worker owns admission for its own encode slots directly.
 type WorkerRepository interface {
 	UpsertHeartbeat(ctx context.Context, rec WorkerRecord) error
 	MarkDraining(ctx context.Context, workerID string, draining bool) error
 	Delete(ctx context.Context, workerID string) error
 	ListActive(ctx context.Context, staleCutoff time.Time) ([]WorkerRecord, error)
-	ReserveWorkerSlot(ctx context.Context, workerID string) (bool, error)
-	ReleaseWorkerSlot(ctx context.Context, workerID string) error
 }
 
 // MemoryWorkerRepo is a thread-safe in-memory WorkerRepository for unit tests
@@ -195,37 +194,6 @@ func (r *MemoryWorkerRepo) ListActive(_ context.Context, staleCutoff time.Time) 
 		return out[i].WorkerID < out[j].WorkerID
 	})
 	return out, nil
-}
-
-// ReserveWorkerSlot atomically decrements free_slots by 1 if the worker is active
-// and has available capacity.
-func (r *MemoryWorkerRepo) ReserveWorkerSlot(_ context.Context, workerID string) (bool, error) {
-	workerID = strings.TrimSpace(workerID)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	rec, ok := r.workers[workerID]
-	if !ok || rec.Draining || rec.FreeSlots <= 0 {
-		return false, nil
-	}
-	rec.FreeSlots--
-	r.workers[workerID] = rec
-	return true, nil
-}
-
-// ReleaseWorkerSlot atomically increments free_slots up to encode_slots.
-func (r *MemoryWorkerRepo) ReleaseWorkerSlot(_ context.Context, workerID string) error {
-	workerID = strings.TrimSpace(workerID)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	rec, ok := r.workers[workerID]
-	if !ok {
-		return nil
-	}
-	if rec.FreeSlots < rec.EncodeSlots {
-		rec.FreeSlots++
-		r.workers[workerID] = rec
-	}
-	return nil
 }
 
 // PGWorkerRepo implements WorkerRepository over the RFC v1.2 PostgreSQL 17
@@ -346,40 +314,10 @@ func (r *PGWorkerRepo) ListActive(ctx context.Context, staleCutoff time.Time) ([
 	return out, nil
 }
 
-// ReserveWorkerSlot atomically decrements free_slots by 1 in compute_workers if
-// the worker is not draining and has available capacity.
-func (r *PGWorkerRepo) ReserveWorkerSlot(ctx context.Context, workerID string) (bool, error) {
-	workerID = strings.TrimSpace(workerID)
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE compute_workers
-		SET free_slots = free_slots - 1
-		WHERE worker_id = $1
-		  AND NOT draining
-		  AND free_slots > 0`,
-		workerID,
-	)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() == 1, nil
-}
-
-// ReleaseWorkerSlot atomically increments free_slots up to encode_slots in compute_workers.
-func (r *PGWorkerRepo) ReleaseWorkerSlot(ctx context.Context, workerID string) error {
-	workerID = strings.TrimSpace(workerID)
-	_, err := r.pool.Exec(ctx, `
-		UPDATE compute_workers
-		SET free_slots = LEAST(encode_slots, free_slots + 1)
-		WHERE worker_id = $1`,
-		workerID,
-	)
-	return err
-}
-
 // WorkerRegistry manages remote worker heartbeats, maintains an event-driven
 // bounded in-memory worker snapshot cache synced over bus.TopicWorkerState,
-// coordinates atomic distributed slot leases, and selects ranked healthy workers
-// for transcode capability requirements.
+// tracks dual-track local unhealthy/busy backoff and live slot telemetry, and
+// selects ranked healthy workers for transcode capability requirements.
 type WorkerRegistry struct {
 	repo     WorkerRepository
 	eventBus bus.Bus
@@ -395,6 +333,8 @@ type WorkerRegistry struct {
 	cacheLoadedAt time.Time
 	cacheEpoch    uint64
 	backoffUntil  map[string]time.Time
+	busyUntil     map[string]time.Time
+	rrSeq         atomic.Uint64
 }
 
 // NewWorkerRegistry constructs a WorkerRegistry. If repo is nil, an in-memory
@@ -415,6 +355,7 @@ func NewWorkerRegistry(repo WorkerRepository, eventBus bus.Bus, staleTTL time.Du
 		now:          func() time.Time { return time.Now().UTC() },
 		workersCache: make(map[string]WorkerRecord),
 		backoffUntil: make(map[string]time.Time),
+		busyUntil:    make(map[string]time.Time),
 	}
 	if eventBus != nil {
 		reg.unsub = eventBus.Subscribe(bus.TopicWorkerState, reg.handleWorkerStateEvent)
@@ -470,6 +411,9 @@ func (r *WorkerRegistry) Heartbeat(ctx context.Context, rec WorkerRecord) error 
 	r.cacheEpoch++
 	if r.cacheValid {
 		r.upsertCacheEntryLocked(normalized, now)
+	}
+	if !normalized.Draining && normalized.FreeSlots > 0 {
+		delete(r.busyUntil, normalized.WorkerID)
 	}
 	r.mu.Unlock()
 
@@ -540,6 +484,7 @@ func (r *WorkerRegistry) Delete(ctx context.Context, workerID string) error {
 	r.cacheEpoch++
 	delete(r.workersCache, workerID)
 	delete(r.backoffUntil, workerID)
+	delete(r.busyUntil, workerID)
 	r.mu.Unlock()
 
 	r.publish(ctx, WorkerStateEvent{
@@ -550,81 +495,63 @@ func (r *WorkerRegistry) Delete(ctx context.Context, workerID string) error {
 	return nil
 }
 
-// ReserveSlot atomically claims one encode slot on workerID in the repository,
-// updates the local snapshot cache, and broadcasts a slot_reserved delta.
-func (r *WorkerRegistry) ReserveSlot(ctx context.Context, workerID string) (bool, error) {
+// MarkWorkerBusy places workerID in a short local cooldown (default 500ms) after
+// a transient HTTP 503 slots_busy rejection without marking the worker unhealthy
+// for 15s or touching PostgreSQL.
+func (r *WorkerRegistry) MarkWorkerBusy(workerID string, cooldown time.Duration) {
 	workerID = strings.TrimSpace(workerID)
 	if workerID == "" {
-		return false, nil
+		return
 	}
-	ok, err := r.repo.ReserveWorkerSlot(ctx, workerID)
-	if err != nil {
-		return false, err
+	if cooldown <= 0 {
+		cooldown = defaultWorkerBusyTTL
 	}
-	if !ok {
-		// Sync local cache so an exhausted worker is not repeatedly selected before
-		// the next heartbeat or cache TTL expiry.
-		r.mu.Lock()
-		r.cacheEpoch++
-		if rec, exists := r.workersCache[workerID]; exists && rec.FreeSlots > 0 {
-			rec.FreeSlots = 0
-			r.workersCache[workerID] = rec
-		}
-		r.mu.Unlock()
-		return false, nil
-	}
-
-	var freeSlots int
+	until := r.nowTime().Add(cooldown)
 	r.mu.Lock()
-	r.cacheEpoch++
-	if rec, exists := r.workersCache[workerID]; exists {
-		if rec.FreeSlots > 0 {
-			rec.FreeSlots--
-		}
-		freeSlots = rec.FreeSlots
-		r.workersCache[workerID] = rec
-	}
+	r.busyUntil[workerID] = until
 	r.mu.Unlock()
-
-	r.publish(ctx, WorkerStateEvent{
-		Action:    "slot_reserved",
-		Origin:    r.originID,
-		WorkerID:  workerID,
-		FreeSlots: freeSlots,
-	})
-	return true, nil
 }
 
-// ReleaseSlot atomically releases one encode slot on workerID in the repository,
-// updates the local snapshot cache, and broadcasts a slot_released delta.
-func (r *WorkerRegistry) ReleaseSlot(ctx context.Context, workerID string) error {
+// MarkWorkerDrainingLocal immediately flips the locally cached draining flag
+// for workerID upon observing X-Goby-Worker-Reason: draining without waiting
+// for the next periodic heartbeat or writing to PostgreSQL.
+func (r *WorkerRegistry) MarkWorkerDrainingLocal(workerID string) {
 	workerID = strings.TrimSpace(workerID)
 	if workerID == "" {
-		return nil
+		return
 	}
-	if err := r.repo.ReleaseWorkerSlot(ctx, workerID); err != nil {
-		return err
-	}
-
-	var freeSlots int
 	r.mu.Lock()
-	r.cacheEpoch++
-	if rec, exists := r.workersCache[workerID]; exists {
-		if rec.FreeSlots < rec.EncodeSlots {
-			rec.FreeSlots++
-		}
-		freeSlots = rec.FreeSlots
+	if rec, ok := r.workersCache[workerID]; ok {
+		rec.Draining = true
+		rec.FreeSlots = 0
 		r.workersCache[workerID] = rec
 	}
+	delete(r.busyUntil, workerID)
 	r.mu.Unlock()
+}
 
-	r.publish(ctx, WorkerStateEvent{
-		Action:    "slot_released",
-		Origin:    r.originID,
-		WorkerID:  workerID,
-		FreeSlots: freeSlots,
-	})
-	return nil
+// ObserveWorkerFreeSlots updates the locally cached FreeSlots hint for workerID
+// from a worker's live X-Goby-Worker-Free-Slots response header with zero DB writes.
+func (r *WorkerRegistry) ObserveWorkerFreeSlots(workerID string, freeSlots int) {
+	workerID = strings.TrimSpace(workerID)
+	if workerID == "" {
+		return
+	}
+	if freeSlots < 0 {
+		freeSlots = 0
+	}
+	r.mu.Lock()
+	if rec, ok := r.workersCache[workerID]; ok {
+		if rec.EncodeSlots > 0 && freeSlots > rec.EncodeSlots {
+			freeSlots = rec.EncodeSlots
+		}
+		rec.FreeSlots = freeSlots
+		r.workersCache[workerID] = rec
+	}
+	if freeSlots > 0 {
+		delete(r.busyUntil, workerID)
+	}
+	r.mu.Unlock()
 }
 
 // MarkWorkerUnhealthy places workerID in a temporary per-node failure backoff
@@ -684,9 +611,10 @@ func (r *WorkerRegistry) ListActive(ctx context.Context) ([]WorkerRecord, error)
 	return out, nil
 }
 
-// SelectCandidates returns all eligible healthy, non-draining, non-backed-off
-// remote workers matching req with available encode slots, ranked by capability
-// match score, highest free-slot headroom, and lowest EWMA load.
+// SelectCandidates returns all eligible healthy, non-draining, non-backed-off,
+// non-busy-cooled remote workers matching req, ranked by capability match score,
+// highest free-slot headroom, and lowest EWMA load, with round-robin tie-breaking
+// spread across equal-tier workers with available slots.
 func (r *WorkerRegistry) SelectCandidates(ctx context.Context, req CapabilityRequirement) ([]WorkerRecord, error) {
 	workers, err := r.ListActive(ctx)
 	if err != nil {
@@ -700,10 +628,10 @@ func (r *WorkerRegistry) SelectCandidates(ctx context.Context, req CapabilityReq
 	}
 	candidates := make([]scored, 0, len(workers))
 	for _, w := range workers {
-		if w.Draining || w.FreeSlots <= 0 {
+		if w.Draining || (w.EncodeSlots <= 0 && w.FreeSlots <= 0) {
 			continue
 		}
-		if r.isBackedOff(w.WorkerID, now) {
+		if r.isBackedOff(w.WorkerID, now) || r.isBusy(w.WorkerID, now) {
 			continue
 		}
 		ok, score := evaluateWorkerMatch(w.Capabilities, req)
@@ -728,6 +656,30 @@ func (r *WorkerRegistry) SelectCandidates(ctx context.Context, req CapabilityReq
 		}
 		return candidates[i].rec.WorkerID < candidates[j].rec.WorkerID
 	})
+
+	// Apply light atomic round-robin tie-breaking rotation across contiguous
+	// equal-tier groups with FreeSlots > 0 so concurrent requests across multiple
+	// goby nodes do not herd onto the lexicographically-first worker ID between heartbeats.
+	for start := 0; start < len(candidates); {
+		end := start + 1
+		for end < len(candidates) &&
+			candidates[end].score == candidates[start].score &&
+			candidates[end].rec.FreeSlots == candidates[start].rec.FreeSlots &&
+			candidates[end].rec.EWMALoad == candidates[start].rec.EWMALoad {
+			end++
+		}
+		groupLen := end - start
+		if groupLen > 1 && candidates[start].rec.FreeSlots > 0 {
+			offset := int((r.rrSeq.Add(1) - 1) % uint64(groupLen))
+			if offset > 0 {
+				rotated := make([]scored, groupLen)
+				copy(rotated, candidates[start+offset:end])
+				copy(rotated[groupLen-offset:], candidates[start:start+offset])
+				copy(candidates[start:end], rotated)
+			}
+		}
+		start = end
+	}
 
 	out := make([]WorkerRecord, len(candidates))
 	for i := range candidates {
@@ -844,6 +796,9 @@ func (r *WorkerRegistry) handleWorkerStateEvent(_ context.Context, ev bus.Event)
 		} else {
 			r.cacheValid = false
 		}
+		if !we.Draining && we.FreeSlots > 0 {
+			delete(r.busyUntil, workerID)
+		}
 	case "draining":
 		if rec, ok := r.workersCache[workerID]; ok {
 			rec.Draining = we.Draining
@@ -851,23 +806,13 @@ func (r *WorkerRegistry) handleWorkerStateEvent(_ context.Context, ev bus.Event)
 		} else if !we.Draining {
 			r.cacheValid = false
 		}
+		if we.Draining {
+			delete(r.busyUntil, workerID)
+		}
 	case "deleted":
 		delete(r.workersCache, workerID)
 		delete(r.backoffUntil, workerID)
-	case "slot_reserved":
-		if rec, ok := r.workersCache[workerID]; ok {
-			if rec.FreeSlots > 0 {
-				rec.FreeSlots--
-				r.workersCache[workerID] = rec
-			}
-		}
-	case "slot_released":
-		if rec, ok := r.workersCache[workerID]; ok {
-			if rec.FreeSlots < rec.EncodeSlots {
-				rec.FreeSlots++
-				r.workersCache[workerID] = rec
-			}
-		}
+		delete(r.busyUntil, workerID)
 	default:
 		r.cacheValid = false
 	}
@@ -886,6 +831,24 @@ func (r *WorkerRegistry) isBackedOff(workerID string, now time.Time) bool {
 	r.mu.Lock()
 	if cur, exists := r.backoffUntil[workerID]; exists && !now.Before(cur) {
 		delete(r.backoffUntil, workerID)
+	}
+	r.mu.Unlock()
+	return false
+}
+
+func (r *WorkerRegistry) isBusy(workerID string, now time.Time) bool {
+	r.mu.RLock()
+	until, ok := r.busyUntil[workerID]
+	r.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	if now.Before(until) {
+		return true
+	}
+	r.mu.Lock()
+	if cur, exists := r.busyUntil[workerID]; exists && !now.Before(cur) {
+		delete(r.busyUntil, workerID)
 	}
 	r.mu.Unlock()
 	return false

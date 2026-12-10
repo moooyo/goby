@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -267,9 +268,12 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 	release, acquired := s.tryAcquireSlot()
 	if !acquired {
 		w.Header().Set("Retry-After", retryAfterSeconds)
+		w.Header().Set(workerwire.HeaderWorkerFreeSlots, "0")
 		if s.IsDraining() {
+			w.Header().Set(workerwire.HeaderWorkerReason, workerwire.WorkerReasonDraining)
 			writeJSONError(w, http.StatusServiceUnavailable, "worker is draining")
 		} else {
+			w.Header().Set(workerwire.HeaderWorkerReason, workerwire.WorkerReasonSlotsBusy)
 			writeJSONError(w, http.StatusServiceUnavailable, "all encode slots are busy")
 		}
 		return
@@ -290,6 +294,7 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set(workerwire.HeaderWorkerFreeSlots, strconv.Itoa(s.FreeSlots()))
 		w.WriteHeader(http.StatusOK)
 		headersWritten = true
 	}

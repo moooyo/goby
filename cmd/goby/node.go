@@ -34,6 +34,7 @@ import (
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/s3client"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -80,8 +81,10 @@ type Dependencies struct {
 	Bus          bus.Bus
 	Blobs        blob.Store
 	Segments     segcache.Store
-	TicketSigner *ticket.Signer
-	WorkerAuth   *workerwire.Authenticator
+	TicketSigner      *ticket.Signer
+	WorkerAuth        *workerwire.Authenticator
+	ComputeRing       *cluster.Ring
+	ComputeHTTPClient *http.Client
 
 	IdentityRepo   identity.Repository
 	IdentityOpts   []identity.Option
@@ -127,9 +130,11 @@ type Node struct {
 
 	blobs        blob.Store
 	segments     segcache.Store
-	ticketSigner *ticket.Signer
-	workerAuth   *workerwire.Authenticator
-	localHW      ffmpeg.HardwareMatrix
+	ticketSigner  *ticket.Signer
+	workerAuth    *workerwire.Authenticator
+	computeRing   *cluster.Ring
+	computeRouter *computeRouter
+	localHW       ffmpeg.HardwareMatrix
 	identity     *identity.Service
 	catalog    *catalog.Service
 	playstate  *playstate.Service
@@ -390,13 +395,25 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 	}
 
+	computeRing := deps.ComputeRing
+	if computeRing == nil && len(cfg.PeerURLs) > 0 && workerAuth != nil && cfg.InternalURL != "" {
+		computeRing = cluster.NewRing(cluster.RingConfig{
+			SelfURL:  cfg.InternalURL,
+			PeerURLs: cfg.PeerURLs,
+			Now:      nowFn,
+		})
+	}
+
 	var peerSegHandler http.Handler
 	if len(cfg.PeerURLs) > 0 && workerAuth != nil && cfg.InternalURL != "" {
 		peerStore, err := segcache.NewPeerStore(segments, segcache.PeerConfig{
-			SelfURL:  cfg.InternalURL,
-			PeerURLs: cfg.PeerURLs,
-			Auth:     workerAuth,
-			NodeID:   cfg.NodeID,
+			Ring:       computeRing,
+			SelfURL:    cfg.InternalURL,
+			PeerURLs:   cfg.PeerURLs,
+			Auth:       workerAuth,
+			NodeID:     cfg.NodeID,
+			HTTPClient: deps.ComputeHTTPClient,
+			Now:        nowFn,
 		})
 		if err != nil {
 			if ownsBus {
@@ -550,6 +567,29 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	transcodeAdapter.SetLocalHardware(localHW)
 
+	var (
+		cRouter            *computeRouter
+		peerComputeHandler http.Handler
+	)
+	if workerAuth != nil {
+		computeHC := deps.ComputeHTTPClient
+		if computeHC == nil {
+			computeHC = newDefaultComputeHTTPClient()
+		}
+		cRouter = &computeRouter{
+			ring:           computeRing,
+			auth:           workerAuth,
+			nodeID:         cfg.NodeID,
+			httpClient:     computeHC,
+			forwardTimeout: defaultComputeForwardTimeout,
+			segments:       segments,
+			adapter:        transcodeAdapter,
+			now:            nowFn,
+		}
+		transcodeAdapter.computeRouter = cRouter
+		peerComputeHandler = http.HandlerFunc(cRouter.ServeInternalComputeSegment)
+	}
+
 	jobQueue := deps.JobQueue
 	if jobQueue == nil {
 		jobQueue = jobs.NewMemoryQueue()
@@ -607,6 +647,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: init mediaplane: %w", err)
 	}
 
+	if cRouter != nil {
+		cRouter.mediaPlane = mediaPlaneSvc
+	}
+
 	diagnostics := playback.NewDecisionLog(256)
 	serverVideoCodecs := mergeHardwareEncodeCodecs(probeServerVideoCodecs(context.Background(), cfg.FFmpegBin, workers), localHW)
 
@@ -653,11 +697,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		SegmentStats:   segments,
 		SchedulerStats: scheduler,
 		CatalogStats:   catalogMetricsAdapter{svc: catalogSvc},
-		HTTPMetrics:    httpStats,
-		PGPoolStats:    pgPoolStats,
-		IndexBlobStats: indexBlobStatsAdapter{svc: mediaPlaneSvc},
-		Diagnostics:    diagnostics,
-		Now:            nowFn,
+		HTTPMetrics:        httpStats,
+		PGPoolStats:        pgPoolStats,
+		IndexBlobStats:     indexBlobStatsAdapter{svc: mediaPlaneSvc},
+		ComputeRouterStats: computeRouterStatsAdapter{router: cRouter},
+		Diagnostics:        diagnostics,
+		Now:                nowFn,
 	})
 
 	var embyAdapter *emby.Adapter
@@ -733,6 +778,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			apiV1Handler.Routes(),
 			mediaPlaneSvc.Handler(),
 			peerSegHandler,
+			peerComputeHandler,
 			embyHandler,
 		),
 		logger,
@@ -754,6 +800,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		segments:       segments,
 		ticketSigner:   signer,
 		workerAuth:     workerAuth,
+		computeRing:    computeRing,
+		computeRouter:  cRouter,
 		localHW:        localHW,
 		identity:       identitySvc,
 		catalog:        catalogSvc,
@@ -902,6 +950,9 @@ func (n *Node) MediaPlane() *mediaplane.Service { return n.mediaPlane }
 
 // Scheduler returns the node's compute scheduler.
 func (n *Node) Scheduler() *compute.Scheduler { return n.scheduler }
+
+// ComputeRing returns the node's consistent-hash cluster ring when configured, or nil.
+func (n *Node) ComputeRing() *cluster.Ring { return n.computeRing }
 
 // LocalHardware returns the probed local GPU hardware matrix for single-node
 // hardware transcoding (or a software matrix when GPU acceleration is disabled).
@@ -1121,9 +1172,9 @@ func (n *Node) Close(ctx context.Context) error {
 }
 
 // buildPrimaryHandler mounts native /healthz, /admin/v1/*, /api/v1/*, /media/v1/*,
-// and internal peer-segment routes with strict prefix isolation so an enabled Emby
-// adapter can never shadow core routes.
-func buildPrimaryHandler(adminH, apiV1H, mediaH, peerSegH, embyH http.Handler) http.Handler {
+// and internal peer-segment / compute-owner routes with strict prefix isolation so
+// an enabled Emby adapter can never shadow core routes.
+func buildPrimaryHandler(adminH, apiV1H, mediaH, peerSegH, peerComputeH, embyH http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		switch {
@@ -1136,6 +1187,12 @@ func buildPrimaryHandler(adminH, apiV1H, mediaH, peerSegH, embyH http.Handler) h
 		case strings.HasPrefix(p, "/internal/v1/segments/"):
 			if peerSegH != nil {
 				peerSegH.ServeHTTP(w, r)
+				return
+			}
+			http.NotFound(w, r)
+		case p == internalComputeSegmentPath:
+			if peerComputeH != nil {
+				peerComputeH.ServeHTTP(w, r)
 				return
 			}
 			http.NotFound(w, r)

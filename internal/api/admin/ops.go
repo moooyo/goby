@@ -615,6 +615,21 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 		fmt.Fprintf(&sb, "goby_index_blob_corrupt_total %d\n", idxStats.Corrupt)
 	}
 
+	if h.computeRouterStats != nil {
+		crStats := h.computeRouterStats.ComputeRouterStats()
+		sb.WriteString("# HELP goby_compute_owner_forwarded_total Total segment compute requests forwarded to a remote consistent-hash owner.\n")
+		sb.WriteString("# TYPE goby_compute_owner_forwarded_total counter\n")
+		fmt.Fprintf(&sb, "goby_compute_owner_forwarded_total %d\n", crStats.Forwarded)
+
+		sb.WriteString("# HELP goby_compute_owner_failovers_total Total segment compute requests failed over after primary owner error or open circuit.\n")
+		sb.WriteString("# TYPE goby_compute_owner_failovers_total counter\n")
+		fmt.Fprintf(&sb, "goby_compute_owner_failovers_total %d\n", crStats.Failovers)
+
+		sb.WriteString("# HELP goby_compute_owner_local_total Total segment compute requests executed locally on this node.\n")
+		sb.WriteString("# TYPE goby_compute_owner_local_total counter\n")
+		fmt.Fprintf(&sb, "goby_compute_owner_local_total %d\n", crStats.Local)
+	}
+
 	var memStats runtime.MemStats
 	runtime.ReadMemStats(&memStats)
 	sb.WriteString("# HELP goby_go_goroutines Current number of active Go goroutines.\n")

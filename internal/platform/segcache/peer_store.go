@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +17,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/workerwire"
+	"github.com/moooyo/goby/internal/platform/cluster"
 )
 
 const (
@@ -26,11 +25,8 @@ const (
 	// peer-to-peer segment fetches and write-through replication across cluster nodes.
 	InternalSegmentPathPrefix = "/internal/v1/segments/"
 
-	defaultPeerFetchTimeout        = 1500 * time.Millisecond
-	defaultPeerReplicateWorkers    = 8
-	defaultPeerBreakerThreshold    = 2
-	defaultPeerBreakerCooldown     = 15 * time.Second
-	peerVirtualNodes               = 64
+	defaultPeerFetchTimeout     = 1500 * time.Millisecond
+	defaultPeerReplicateWorkers = 8
 )
 
 var _ Store = (*PeerStore)(nil)
@@ -38,6 +34,7 @@ var _ Store = (*PeerStore)(nil)
 // PeerConfig configures consistent-hashed peer-to-peer LAN segment fetching,
 // write-through owner replication, and per-peer health circuit breaking.
 type PeerConfig struct {
+	Ring                 *cluster.Ring
 	SelfURL              string
 	PeerURLs             []string
 	Auth                 *workerwire.Authenticator
@@ -52,25 +49,6 @@ type PeerConfig struct {
 	Now                  func() time.Time
 }
 
-type ringPoint struct {
-	hash uint64
-	url  string
-}
-
-type peerCircuitState uint8
-
-const (
-	circuitClosed peerCircuitState = iota
-	circuitOpen
-	circuitHalfOpen
-)
-
-type peerHealth struct {
-	state               peerCircuitState
-	consecutiveFailures int
-	openUntil           time.Time
-}
-
 // PeerStore wraps a local segcache.Store (e.g. RingStore or TieredStore) with
 // deterministic consistent-hashed peer-to-peer segment fetching, write-through
 // replication to asset owners, and per-peer health circuit breaking over
@@ -78,22 +56,17 @@ type peerHealth struct {
 type PeerStore struct {
 	local            Store
 	selfURL          string
-	ring             []ringPoint
+	ring             *cluster.Ring
 	auth             *workerwire.Authenticator
 	nodeID           string
 	httpClient       *http.Client
 	fetchTimeout     time.Duration
 	replicateTimeout time.Duration
 	syncReplicate    bool
-	breakerThreshold int
-	breakerCooldown  time.Duration
 	now              func() time.Time
 
 	repSem chan struct{}
 	repWG  sync.WaitGroup
-
-	healthMu sync.Mutex
-	health   map[string]*peerHealth
 
 	flights  *flightGroup
 	peerHits atomic.Int64
@@ -111,38 +84,25 @@ func NewPeerStore(local Store, cfg PeerConfig) (*PeerStore, error) {
 		}
 	}
 
-	selfURL := normalizePeerURL(cfg.SelfURL)
-	seen := make(map[string]struct{}, len(cfg.PeerURLs)+1)
-	if selfURL != "" {
-		seen[selfURL] = struct{}{}
-	}
-	for _, raw := range cfg.PeerURLs {
-		if u := normalizePeerURL(raw); u != "" {
-			seen[u] = struct{}{}
-		}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 
-	nodes := make([]string, 0, len(seen))
-	for u := range seen {
-		nodes = append(nodes, u)
+	ring := cfg.Ring
+	if ring == nil {
+		ring = cluster.NewRing(cluster.RingConfig{
+			SelfURL:          cfg.SelfURL,
+			PeerURLs:         cfg.PeerURLs,
+			BreakerThreshold: cfg.BreakerThreshold,
+			BreakerCooldown:  cfg.BreakerCooldown,
+			Now:              nowFn,
+		})
 	}
-	sort.Strings(nodes)
-
-	ring := make([]ringPoint, 0, len(nodes)*peerVirtualNodes)
-	for _, nodeURL := range nodes {
-		for v := 0; v < peerVirtualNodes; v++ {
-			ring = append(ring, ringPoint{
-				hash: fnv64a(fmt.Sprintf("%s#%d", nodeURL, v)),
-				url:  nodeURL,
-			})
-		}
+	selfURL := ring.SelfURL()
+	if selfURL == "" {
+		selfURL = cluster.NormalizePeerURL(cfg.SelfURL)
 	}
-	sort.Slice(ring, func(i, j int) bool {
-		if ring[i].hash != ring[j].hash {
-			return ring[i].hash < ring[j].hash
-		}
-		return ring[i].url < ring[j].url
-	})
 
 	nodeID := strings.TrimSpace(cfg.NodeID)
 	if nodeID == "" {
@@ -167,21 +127,6 @@ func NewPeerStore(local Store, cfg PeerConfig) (*PeerStore, error) {
 		repConcurrency = defaultPeerReplicateWorkers
 	}
 
-	breakerThreshold := cfg.BreakerThreshold
-	if breakerThreshold <= 0 {
-		breakerThreshold = defaultPeerBreakerThreshold
-	}
-
-	breakerCooldown := cfg.BreakerCooldown
-	if breakerCooldown <= 0 {
-		breakerCooldown = defaultPeerBreakerCooldown
-	}
-
-	nowFn := cfg.Now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = &http.Client{}
@@ -197,28 +142,24 @@ func NewPeerStore(local Store, cfg PeerConfig) (*PeerStore, error) {
 		fetchTimeout:     timeout,
 		replicateTimeout: repTimeout,
 		syncReplicate:    cfg.SyncReplicate,
-		breakerThreshold: breakerThreshold,
-		breakerCooldown:  breakerCooldown,
 		now:              nowFn,
 		repSem:           make(chan struct{}, repConcurrency),
-		health:           make(map[string]*peerHealth),
 		flights:          newFlightGroup(),
 	}, nil
 }
 
 // OwnerURL returns the deterministic consistent-hash owner URL for assetID.
 func (s *PeerStore) OwnerURL(assetID int64) string {
-	if len(s.ring) == 0 {
+	if s.ring == nil {
 		return ""
 	}
-	target := fnv64a(fmt.Sprintf("asset:%d", assetID))
-	idx := sort.Search(len(s.ring), func(i int) bool {
-		return s.ring[i].hash >= target
-	})
-	if idx == len(s.ring) {
-		idx = 0
-	}
-	return s.ring[idx].url
+	return s.ring.OwnerForKey(fmt.Sprintf("asset:%d", assetID))
+}
+
+// PutLocal writes strictly to the underlying local store without triggering
+// peer owner replication.
+func (s *PeerStore) PutLocal(ctx context.Context, key SegmentKey, data []byte) error {
+	return s.local.Put(ctx, key, data)
 }
 
 // Get checks local first. On miss, if OwnerURL(key.AssetID) is a remote peer,
@@ -547,73 +488,28 @@ func (s *PeerStore) fetchFromPeer(ctx context.Context, key SegmentKey) ([]byte, 
 }
 
 func (s *PeerStore) allowPeer(peer string) (allowed bool, isProbe bool) {
-	s.healthMu.Lock()
-	defer s.healthMu.Unlock()
-
-	h, ok := s.health[peer]
-	if !ok {
-		return true, false
-	}
-	switch h.state {
-	case circuitClosed:
-		return true, false
-	case circuitOpen:
-		if s.now().Before(h.openUntil) {
-			return false, false
-		}
-		h.state = circuitHalfOpen
-		return true, true
-	case circuitHalfOpen:
+	if s.ring == nil {
 		return false, false
-	default:
-		return true, false
 	}
+	return s.ring.Allow(peer)
 }
 
 func (s *PeerStore) recordPeerSuccess(peer string) {
-	s.healthMu.Lock()
-	defer s.healthMu.Unlock()
-
-	h, ok := s.health[peer]
-	if !ok {
-		return
+	if s.ring != nil {
+		s.ring.RecordSuccess(peer)
 	}
-	h.state = circuitClosed
-	h.consecutiveFailures = 0
-	h.openUntil = time.Time{}
 }
 
 func (s *PeerStore) recordPeerFailure(peer string) {
-	s.healthMu.Lock()
-	defer s.healthMu.Unlock()
-
-	h, ok := s.health[peer]
-	if !ok {
-		h = &peerHealth{}
-		s.health[peer] = h
-	}
-	if h.state == circuitHalfOpen {
-		h.state = circuitOpen
-		h.openUntil = s.now().Add(s.breakerCooldown)
-		return
-	}
-	h.consecutiveFailures++
-	if h.consecutiveFailures >= s.breakerThreshold {
-		h.state = circuitOpen
-		h.openUntil = s.now().Add(s.breakerCooldown)
+	if s.ring != nil {
+		s.ring.RecordFailure(peer)
 	}
 }
 
 func (s *PeerStore) releaseHalfOpenProbe(peer string) {
-	s.healthMu.Lock()
-	defer s.healthMu.Unlock()
-
-	h, ok := s.health[peer]
-	if !ok || h.state != circuitHalfOpen {
-		return
+	if s.ring != nil {
+		s.ring.ReleaseProbe(peer)
 	}
-	h.state = circuitOpen
-	h.openUntil = time.Time{}
 }
 
 func sha256Hex(data []byte) string {
@@ -671,13 +567,4 @@ func parseInternalSegmentPath(r *http.Request) (SegmentKey, error) {
 		Track:         track,
 		Index:         index,
 	}, nil
-}
-
-func normalizePeerURL(raw string) string {
-	return strings.TrimRight(strings.TrimSpace(raw), "/")
-}
-
-func fnv64a(s string) uint64 {
-	sum := sha256.Sum256([]byte(s))
-	return binary.BigEndian.Uint64(sum[:8])
 }

@@ -19,11 +19,16 @@ import (
 )
 
 const (
-	HeaderWorkerID  = "X-Goby-Worker-Id"
-	HeaderTimestamp = "X-Goby-Timestamp"
-	HeaderNonce     = "X-Goby-Nonce"
-	HeaderSignature = "X-Goby-Signature"
-	HeaderKeyEpoch  = "X-Goby-Key-Epoch"
+	HeaderWorkerID        = "X-Goby-Worker-Id"
+	HeaderTimestamp       = "X-Goby-Timestamp"
+	HeaderNonce           = "X-Goby-Nonce"
+	HeaderSignature       = "X-Goby-Signature"
+	HeaderKeyEpoch        = "X-Goby-Key-Epoch"
+	HeaderWorkerReason    = "X-Goby-Worker-Reason"
+	HeaderWorkerFreeSlots = "X-Goby-Worker-Free-Slots"
+
+	WorkerReasonDraining  = "draining"
+	WorkerReasonSlotsBusy = "slots_busy"
 
 	MaxClockSkew = 30 * time.Second
 	maxFrameSize = 64 << 20 // 64 MiB per CMAF segment frame

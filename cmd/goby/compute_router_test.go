@@ -1,0 +1,701 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
+	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/cluster"
+	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/platform/storage"
+	"golang.org/x/crypto/bcrypt"
+)
+
+const testClusterWorkerSecret = "goby-p1-1-cluster-worker-hmac-secret-32b!"
+
+type staticAssetResolver struct {
+	assets  map[int64]mediaplane.AssetMeta
+	backend storage.Backend
+}
+
+func (r *staticAssetResolver) ResolveAsset(_ context.Context, assetID int64) (mediaplane.AssetMeta, storage.Backend, error) {
+	meta, ok := r.assets[assetID]
+	if !ok {
+		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
+	}
+	return meta, r.backend, nil
+}
+
+type instrumentedStreamRunner struct {
+	nodeID      string
+	maxSegIndex int
+	starts      atomic.Int64
+	totalStarts *atomic.Int64
+}
+
+func (r *instrumentedStreamRunner) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	r.starts.Add(1)
+	if r.totalStarts != nil {
+		r.totalStarts.Add(1)
+	}
+	if err := emit(-1, []byte(fmt.Sprintf("init-asset-%d-by-%s", req.AssetID, r.nodeID))); err != nil {
+		return err
+	}
+	start := req.SegmentIndex
+	if start < 0 {
+		start = 0
+	}
+	for idx := start; idx <= r.maxSegIndex; idx++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		payload := []byte(fmt.Sprintf("seg-%02d-asset-%d-by-%s", idx, req.AssetID, r.nodeID))
+		if err := emit(idx, payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestComputeOwnerRouting3NodeNonStickyChaos(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Create local read-only media fixture strictly under t.TempDir() (zero NAS).
+	mediaRoot := t.TempDir()
+	relPath := "Movies/ChaosTest/movie.mp4"
+	absPath := filepath.Join(mediaRoot, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o750); err != nil {
+		t.Fatalf("mkdir fixture dir: %v", err)
+	}
+	if err := os.WriteFile(absPath, buildSyntheticAVMP4(), 0o640); err != nil {
+		t.Fatalf("write synthetic mp4: %v", err)
+	}
+	posixBackend, err := storage.NewPOSIXBackend(mediaRoot)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixBackend.Close() }()
+
+	const (
+		assetID     int64 = 777
+		mediaRev    int32 = 1
+		profileHash       = "1080p-h264"
+		track             = "muxed"
+		gridMS      int64 = 2000
+	)
+	resolver := &staticAssetResolver{
+		backend: posixBackend,
+		assets: map[int64]mediaplane.AssetMeta{
+			assetID: {
+				AssetID:       assetID,
+				ItemID:        100,
+				LibraryID:     1,
+				RelPath:       relPath,
+				FileSize:      4096,
+				Container:     "mp4",
+				DurationMS:    40_000, // 20 x 2s segments
+				MediaRevision: mediaRev,
+				Video: &mediaplane.VideoTrackMeta{
+					Index:  0,
+					Codec:  "h264",
+					Width:  1920,
+					Height: 1080,
+				},
+			},
+		},
+	}
+
+	// Pre-bind 3 httptest servers so every node knows all 3 real peer URLs at construction time.
+	srvs := make([]*httptest.Server, 3)
+	peerURLs := make([]string, 3)
+	for i := 0; i < 3; i++ {
+		srvs[i] = httptest.NewUnstartedServer(nil)
+		peerURLs[i] = "http://" + srvs[i].Listener.Addr().String()
+	}
+
+	sharedBus := bus.NewMemoryBus("chaos-cluster")
+	defer func() { _ = sharedBus.Close() }()
+	idRepo := identity.NewMemoryRepository()
+
+	var totalStarts atomic.Int64
+	nodes := make([]*Node, 3)
+	runners := make([]*instrumentedStreamRunner, 3)
+
+	for i := 0; i < 3; i++ {
+		nodeID := fmt.Sprintf("goby-chaos-%d", i)
+		runners[i] = &instrumentedStreamRunner{
+			nodeID:      nodeID,
+			maxSegIndex: 19,
+			totalStarts: &totalStarts,
+		}
+		localSegs, err := segcache.NewRingStore(16<<20, "")
+		if err != nil {
+			t.Fatalf("NewRingStore %d: %v", i, err)
+		}
+		node, err := NewNode(Config{
+			NodeID:             nodeID,
+			ListenAddr:         "",
+			EnableEmby:         false,
+			EnablePlex:         false,
+			TicketSecret:       testTicketSecret,
+			WorkerSharedSecret: testClusterWorkerSecret,
+			InternalURL:        peerURLs[i],
+			PeerURLs:           peerURLs,
+			TranscodeGridMS:    gridMS,
+			SegCacheMaxMB:      16,
+			CQRSMaxMB:          16,
+		}, Dependencies{
+			Bus:             sharedBus,
+			Segments:        localSegs,
+			IdentityRepo:    idRepo,
+			IdentityOpts:    []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},
+			AssetResolver:   resolver,
+			TranscodeRunner: runners[i],
+			SchedulerConfig: compute.SchedulerConfig{
+				MaxPoolSlots:      4,
+				SeekDebounce:      -1,
+				LookaheadSegments: 3,
+				IdleTimeout:       15 * time.Second,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewNode %d: %v", i, err)
+		}
+		if err := node.Start(ctx); err != nil {
+			t.Fatalf("node[%d].Start: %v", i, err)
+		}
+		nodes[i] = node
+		srvs[i].Config.Handler = node.Handler()
+		srvs[i].Start()
+	}
+	defer func() {
+		for i := 0; i < 3; i++ {
+			srvs[i].Close()
+			_ = nodes[i].Close(context.Background())
+		}
+	}()
+
+	// Identify the deterministic primary and backup owners for this stream.
+	ownerKey := computeOwnerKey(assetID, mediaRev, profileHash, track)
+	owners := nodes[0].ComputeRing().OwnersForKey(ownerKey, 3)
+	if len(owners) != 3 {
+		t.Fatalf("expected 3 owners on ring, got %v", owners)
+	}
+	urlToIdx := make(map[string]int, 3)
+	for i, u := range peerURLs {
+		urlToIdx[u] = i
+	}
+	primaryIdx := urlToIdx[owners[0]]
+	backupIdx := urlToIdx[owners[1]]
+	thirdIdx := urlToIdx[owners[2]]
+
+	// Mint a single playback ticket valid across all 3 homogeneous nodes.
+	tok, _, err := nodes[0].MediaPlane().MintAssetTicket(ticket.Claims{
+		SessionID:     42,
+		UserID:        7,
+		AssetID:       assetID,
+		MediaRevision: mediaRev,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	fetchSeg := func(nodeIdx int, segPath string) (int, string) {
+		t.Helper()
+		reqURL := fmt.Sprintf("%s/media/v1/assets/%d/transcode/%s/%s?%s=%s",
+			peerURLs[nodeIdx], assetID, profileHash, segPath, ticket.QueryParam, tok)
+		resp, err := client.Get(reqURL)
+		if err != nil {
+			t.Fatalf("GET %s via node %d: %v", segPath, nodeIdx, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("read body %s: %v", segPath, readErr)
+		}
+		return resp.StatusCode, string(body)
+	}
+
+	// Phase 1: Non-sticky round-robin requests for init.mp4 + seg/0..5 starting from non-owners.
+	phase1Nodes := []int{backupIdx, thirdIdx, primaryIdx, thirdIdx, backupIdx, primaryIdx, thirdIdx}
+	phase1Paths := []string{"init.mp4", "seg/0.m4s", "seg/1.m4s", "seg/2.m4s", "seg/3.m4s", "seg/4.m4s", "seg/5.m4s"}
+	for i, segPath := range phase1Paths {
+		targetIdx := phase1Nodes[i]
+		status, body := fetchSeg(targetIdx, segPath)
+		if status != http.StatusOK {
+			t.Fatalf("phase1 %s via node %d: status=%d body=%q", segPath, targetIdx, status, body)
+		}
+		if !strings.Contains(body, fmt.Sprintf("by-goby-chaos-%d", primaryIdx)) {
+			t.Fatalf("phase1 %s via node %d: expected payload produced by primary owner %d, got %q",
+				segPath, targetIdx, primaryIdx, body)
+		}
+	}
+
+	if got := totalStarts.Load(); got != 1 {
+		t.Fatalf("phase1 total transcode streams started across 3-node cluster = %d, want 1 (per-node: %d,%d,%d)",
+			got, runners[0].starts.Load(), runners[1].starts.Load(), runners[2].starts.Load())
+	}
+	if runners[primaryIdx].starts.Load() != 1 || runners[backupIdx].starts.Load() != 0 || runners[thirdIdx].starts.Load() != 0 {
+		t.Fatalf("unexpected per-node starts: primary=%d backup=%d third=%d",
+			runners[primaryIdx].starts.Load(), runners[backupIdx].starts.Load(), runners[thirdIdx].starts.Load())
+	}
+	if forwarded := nodes[backupIdx].computeRouter.Stats().Forwarded + nodes[thirdIdx].computeRouter.Stats().Forwarded; forwarded == 0 {
+		t.Fatal("expected non-owner nodes to record forwarded compute requests")
+	}
+
+	// Phase 2: Mid-playback crash of the primary Compute Owner node!
+	srvs[primaryIdx].Close()
+	if err := nodes[primaryIdx].Close(context.Background()); err != nil {
+		t.Fatalf("close primary node: %v", err)
+	}
+
+	// Continue requesting seg/6..11 alternating across the two surviving nodes.
+	survivingOrder := []int{thirdIdx, backupIdx, thirdIdx, backupIdx, thirdIdx, backupIdx}
+	for offset, segIdx := range []int{6, 7, 8, 9, 10, 11} {
+		targetIdx := survivingOrder[offset]
+		segPath := fmt.Sprintf("seg/%d.m4s", segIdx)
+		status, body := fetchSeg(targetIdx, segPath)
+		if status != http.StatusOK {
+			t.Fatalf("phase2 failover %s via surviving node %d: status=%d body=%q (must be 200, 0 5xx)",
+				segPath, targetIdx, status, body)
+		}
+		wantPrefix := fmt.Sprintf("seg-%02d-asset-%d-", segIdx, assetID)
+		if !strings.HasPrefix(body, wantPrefix) {
+			t.Fatalf("phase2 %s unexpected payload %q, want prefix %q", segPath, body, wantPrefix)
+		}
+	}
+
+	// Both surviving nodes must have failed over cleanly to the single backup Compute Owner.
+	if got := runners[backupIdx].starts.Load(); got != 1 {
+		t.Fatalf("expected backup owner (%d) to launch exactly 1 failover stream, got %d (third=%d)",
+			backupIdx, got, runners[thirdIdx].starts.Load())
+	}
+	if got := runners[thirdIdx].starts.Load(); got != 0 {
+		t.Fatalf("expected third node (%d) to forward to backup owner with 0 local starts, got %d", thirdIdx, got)
+	}
+	if got := totalStarts.Load(); got != 2 {
+		t.Fatalf("expected total cluster starts across playback + primary crash = 2, got %d", got)
+	}
+	if failovers := nodes[backupIdx].computeRouter.Stats().Failovers + nodes[thirdIdx].computeRouter.Stats().Failovers; failovers == 0 {
+		t.Fatal("expected surviving nodes to record compute owner failover counter > 0")
+	}
+
+	// Verify OpenMetrics exposes all three compute owner routing counters on /admin/v1/metrics.
+	if _, err := nodes[backupIdx].Identity().CreateUser(ctx, identity.CreateUserInput{
+		Username: "admin-chaos",
+		Password: "admin-password",
+		Role:     identity.RoleAdmin,
+	}); err != nil {
+		t.Fatalf("CreateUser admin: %v", err)
+	}
+	var loginResp struct {
+		AccessToken string `json:"access_token"`
+	}
+	doJSON(t, client, http.MethodPost, peerURLs[backupIdx]+"/api/v1/auth/login", "", map[string]any{
+		"username":    "admin-chaos",
+		"password":    "admin-password",
+		"client_name": "MetricsCheck",
+		"device_id":   "metrics-1",
+	}, http.StatusOK, &loginResp)
+	metricsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, peerURLs[backupIdx]+"/admin/v1/metrics", nil)
+	metricsReq.Header.Set("Authorization", "Bearer "+loginResp.AccessToken)
+	metricsResp, err := client.Do(metricsReq)
+	if err != nil {
+		t.Fatalf("GET /admin/v1/metrics: %v", err)
+	}
+	metricsBody, _ := io.ReadAll(metricsResp.Body)
+	_ = metricsResp.Body.Close()
+	if metricsResp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics status = %d", metricsResp.StatusCode)
+	}
+	metricsText := string(metricsBody)
+	for _, metricName := range []string{
+		"goby_compute_owner_forwarded_total",
+		"goby_compute_owner_failovers_total",
+		"goby_compute_owner_local_total",
+	} {
+		if !strings.Contains(metricsText, metricName) {
+			t.Fatalf("metrics output missing %q", metricName)
+		}
+	}
+}
+
+func TestComputeRouterLoopPreventionAndAuth(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	mediaRoot := t.TempDir()
+	relPath := "Movies/Loop/movie.mp4"
+	absPath := filepath.Join(mediaRoot, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(absPath, buildSyntheticAVMP4(), 0o640); err != nil {
+		t.Fatalf("write synthetic mp4: %v", err)
+	}
+	posixBackend, err := storage.NewPOSIXBackend(mediaRoot)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixBackend.Close() }()
+
+	auth, err := workerwire.NewAuthenticator([]byte(testClusterWorkerSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	srvA := httptest.NewUnstartedServer(nil)
+	srvB := httptest.NewUnstartedServer(nil)
+	urlA := "http://" + srvA.Listener.Addr().String()
+	urlB := "http://" + srvB.Listener.Addr().String()
+	peers := []string{urlA, urlB}
+
+	// Find an assetID deterministically owned by nodeA.
+	probeRing := cluster.NewRing(cluster.RingConfig{SelfURL: urlA, PeerURLs: peers})
+	var assetOwnedByA int64 = -1
+	for id := int64(1); id <= 1000; id++ {
+		if probeRing.OwnerForKey(computeOwnerKey(id, 1, "1080p-h264", "muxed")) == urlA {
+			assetOwnedByA = id
+			break
+		}
+	}
+	if assetOwnedByA < 0 {
+		t.Fatal("could not find asset owned by nodeA")
+	}
+
+	resolver := &staticAssetResolver{
+		backend: posixBackend,
+		assets: map[int64]mediaplane.AssetMeta{
+			assetOwnedByA: {
+				AssetID:       assetOwnedByA,
+				ItemID:        1,
+				LibraryID:     1,
+				RelPath:       relPath,
+				FileSize:      4096,
+				Container:     "mp4",
+				DurationMS:    16_000,
+				MediaRevision: 1,
+				Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
+			},
+		},
+	}
+
+	runnerA := &instrumentedStreamRunner{nodeID: "node-a", maxSegIndex: 5}
+	runnerB := &instrumentedStreamRunner{nodeID: "node-b", maxSegIndex: 5}
+
+	makeNode := func(id, selfURL string, r compute.BackendRunner) *Node {
+		t.Helper()
+		n, err := NewNode(Config{
+			NodeID:             id,
+			TicketSecret:       testTicketSecret,
+			WorkerSharedSecret: testClusterWorkerSecret,
+			InternalURL:        selfURL,
+			PeerURLs:           peers,
+			TranscodeGridMS:    2000,
+		}, Dependencies{
+			WorkerAuth:      auth,
+			AssetResolver:   resolver,
+			TranscodeRunner: r,
+			SchedulerConfig: compute.SchedulerConfig{
+				MaxPoolSlots:      2,
+				SeekDebounce:      -1,
+				LookaheadSegments: 2,
+				IdleTimeout:       10 * time.Second,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewNode %s: %v", id, err)
+		}
+		if err := n.Start(ctx); err != nil {
+			t.Fatalf("Start %s: %v", id, err)
+		}
+		return n
+	}
+
+	nodeA := makeNode("node-a", urlA, runnerA)
+	defer func() { _ = nodeA.Close(context.Background()) }()
+	nodeB := makeNode("node-b", urlB, runnerB)
+	defer func() { _ = nodeB.Close(context.Background()) }()
+
+	srvA.Config.Handler = nodeA.Handler()
+	srvB.Config.Handler = nodeB.Handler()
+	srvA.Start()
+	defer srvA.Close()
+	srvB.Start()
+	defer srvB.Close()
+
+	payload := internalComputeSegmentRequest{
+		SessionID:     55,
+		UserID:        1,
+		AssetID:       assetOwnedByA,
+		MediaRevision: 1,
+		ProfileHash:   "1080p-h264",
+		Track:         "muxed",
+		AudioTrackIdx: -1,
+		SegmentIndex:  0,
+		GridMS:        2000,
+		StartMS:       0,
+		DurationMS:    2000,
+		Mode:          mediaplane.TranscodeModeWindowCMAF,
+	}
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	// 1. Unauthenticated request -> 401.
+	unauthReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, urlB+internalComputeSegmentPath, bytes.NewReader(rawBody))
+	unauthResp, err := http.DefaultClient.Do(unauthReq)
+	if err != nil {
+		t.Fatalf("unauth POST: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// 2. Tampered body digest -> 401.
+	tamperReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, urlB+internalComputeSegmentPath, bytes.NewReader(rawBody))
+	if err := auth.SignRequest(tamperReq, "node-a", sha256HexBytes([]byte("different-body")), time.Now().UTC()); err != nil {
+		t.Fatalf("SignRequest tamper: %v", err)
+	}
+	tamperResp, err := http.DefaultClient.Do(tamperReq)
+	if err != nil {
+		t.Fatalf("tamper POST: %v", err)
+	}
+	_ = tamperResp.Body.Close()
+	if tamperResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("tamper status = %d, want 401", tamperResp.StatusCode)
+	}
+
+	// 3. Valid signed request with X-Goby-Compute-Hop: 1 sent to NON-OWNER nodeB must execute
+	//    locally on nodeB and NEVER forward to owner nodeA (zero loop).
+	hopReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, urlB+internalComputeSegmentPath, bytes.NewReader(rawBody))
+	hopReq.Header.Set("Content-Type", "application/json")
+	hopReq.Header.Set(headerComputeHop, "1")
+	if err := auth.SignRequest(hopReq, "node-a", sha256HexBytes(rawBody), time.Now().UTC()); err != nil {
+		t.Fatalf("SignRequest hop: %v", err)
+	}
+	hopResp, err := http.DefaultClient.Do(hopReq)
+	if err != nil {
+		t.Fatalf("hop POST: %v", err)
+	}
+	hopBody, _ := io.ReadAll(hopResp.Body)
+	_ = hopResp.Body.Close()
+	if hopResp.StatusCode != http.StatusOK {
+		t.Fatalf("hop POST status = %d body=%q, want 200", hopResp.StatusCode, string(hopBody))
+	}
+	if !strings.Contains(string(hopBody), "by-node-b") {
+		t.Fatalf("expected non-owner nodeB to execute locally on hop=1, got %q", string(hopBody))
+	}
+	if runnerB.starts.Load() != 1 || runnerA.starts.Load() != 0 {
+		t.Fatalf("loop prevention violated: runnerB=%d runnerA=%d, want 1, 0",
+			runnerB.starts.Load(), runnerA.starts.Load())
+	}
+	if st := nodeB.computeRouter.Stats(); st.Forwarded != 0 || st.Local != 1 {
+		t.Fatalf("unexpected nodeB router stats: %+v", st)
+	}
+}
+
+func TestComputeRouterSemanticErrorsDoNotTripBreakerOrFailover(t *testing.T) {
+	ctx := context.Background()
+	auth, err := workerwire.NewAuthenticator([]byte(testClusterWorkerSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	var (
+		primaryHits atomic.Int32
+		nextStatus  atomic.Int32
+		nextErrCode atomic.Value
+		nextRetry   atomic.Value
+	)
+	nextErrCode.Store("")
+	nextRetry.Store("")
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		if code, _ := nextErrCode.Load().(string); code != "" {
+			w.Header().Set(headerComputeError, code)
+		}
+		if retry, _ := nextRetry.Load().(string); retry != "" {
+			w.Header().Set("Retry-After", retry)
+		}
+		http.Error(w, "simulated", int(nextStatus.Load()))
+	}))
+	defer primarySrv.Close()
+
+	selfURL := "http://self-node.local:8096"
+	ring := cluster.NewRing(cluster.RingConfig{
+		SelfURL:          selfURL,
+		PeerURLs:         []string{primarySrv.URL},
+		BreakerThreshold: 2,
+		BreakerCooldown:  30 * time.Second,
+	})
+
+	// Find an assetID whose primary owner is primarySrv.URL.
+	var assetID int64 = -1
+	for id := int64(1); id <= 1000; id++ {
+		if ring.OwnerForKey(computeOwnerKey(id, 1, "1080p-h264", "muxed")) == primarySrv.URL {
+			assetID = id
+			break
+		}
+	}
+	if assetID < 0 {
+		t.Fatal("failed to locate asset owned by primarySrv")
+	}
+
+	localRunner := &instrumentedStreamRunner{nodeID: "self-local", maxSegIndex: 4}
+	localCache, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	sched, err := compute.NewScheduler(localRunner, localCache, compute.SchedulerConfig{
+		MaxPoolSlots:      2,
+		SeekDebounce:      -1,
+		LookaheadSegments: 2,
+		IdleTimeout:       10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	adapter := &schedulerTranscodeAdapter{
+		scheduler: sched,
+		now:       time.Now,
+	}
+	router := &computeRouter{
+		ring:           ring,
+		auth:           auth,
+		nodeID:         "self-node",
+		httpClient:     primarySrv.Client(),
+		forwardTimeout: 2 * time.Second,
+		segments:       localCache,
+		adapter:        adapter,
+		now:            time.Now,
+	}
+	adapter.computeRouter = router
+
+	req := mediaplane.TranscodeRequest{
+		Mode: mediaplane.TranscodeModeWindowCMAF,
+		Asset: mediaplane.AssetMeta{
+			AssetID:       assetID,
+			MediaRevision: 1,
+			DurationMS:    10_000,
+		},
+		Claims:       ticket.Claims{SessionID: 9, UserID: 1, AssetID: assetID, MediaRevision: 1},
+		ProfileHash:  "1080p-h264",
+		Track:        "muxed",
+		SegmentIndex: 0,
+		GridMS:       2000,
+		DurationMS:   2000,
+	}
+
+	cases := []struct {
+		name      string
+		status    int
+		errHeader string
+		retryHdr  string
+		checkErr  func(error) bool
+	}{
+		{
+			name:      "503 pool_busy",
+			status:    http.StatusServiceUnavailable,
+			errHeader: computeErrorPoolBusy,
+			retryHdr:  "3",
+			checkErr: func(err error) bool {
+				var pe interface {
+					PoolExhausted() bool
+					RetryAfterSeconds() int
+				}
+				return errors.As(err, &pe) && pe.PoolExhausted() && pe.RetryAfterSeconds() == 3
+			},
+		},
+		{
+			name:      "503 no_matching_worker",
+			status:    http.StatusServiceUnavailable,
+			errHeader: computeErrorNoMatchingWorker,
+			checkErr:  func(err error) bool { return errors.Is(err, mediaplane.ErrWorkerUnavailable) },
+		},
+		{
+			name:      "409 preempted",
+			status:    http.StatusConflict,
+			errHeader: computeErrorPreempted,
+			checkErr:  func(err error) bool { return errors.Is(err, mediaplane.ErrRequestPreempted) },
+		},
+		{
+			name:      "504 stream_idle",
+			status:    http.StatusGatewayTimeout,
+			errHeader: computeErrorStreamIdle,
+			checkErr:  func(err error) bool { return errors.Is(err, mediaplane.ErrStreamIdle) },
+		},
+		{
+			name:     "404 not_found",
+			status:   http.StatusNotFound,
+			checkErr: func(err error) bool { return errors.Is(err, mediaplane.ErrAssetNotFound) },
+		},
+	}
+
+	for i, tc := range cases {
+		nextStatus.Store(int32(tc.status))
+		nextErrCode.Store(tc.errHeader)
+		nextRetry.Store(tc.retryHdr)
+
+		_, err := adapter.EnsureSegment(ctx, req)
+		if !tc.checkErr(err) {
+			t.Fatalf("%s: unexpected error %v", tc.name, err)
+		}
+		if got := primaryHits.Load(); got != int32(i+1) {
+			t.Fatalf("%s: expected primaryHits=%d (breaker must stay closed), got %d", tc.name, i+1, got)
+		}
+		if localRunner.starts.Load() != 0 {
+			t.Fatalf("%s: semantic error triggered pointless local failover", tc.name)
+		}
+	}
+
+	// Now simulate real 500 internal server errors: 2 failures fail over locally AND trip circuit breaker open.
+	nextStatus.Store(http.StatusInternalServerError)
+	nextErrCode.Store("")
+	nextRetry.Store("")
+	hitsBefore500 := primaryHits.Load()
+
+	for segIdx := 0; segIdx < 3; segIdx++ {
+		r := req
+		r.SegmentIndex = segIdx
+		data, err := adapter.EnsureSegment(ctx, r)
+		if err != nil {
+			t.Fatalf("failover seg %d: %v", segIdx, err)
+		}
+		if !strings.Contains(string(data), "by-self-local") {
+			t.Fatalf("failover seg %d payload = %q, want local execution", segIdx, string(data))
+		}
+	}
+	// Only 2 requests should have hit the failing primary before the circuit opened; the 3rd skipped it.
+	if delta := primaryHits.Load() - hitsBefore500; delta != 2 {
+		t.Fatalf("expected exactly 2 primary hits before circuit opened, got %d", delta)
+	}
+	if localRunner.starts.Load() != 1 {
+		t.Fatalf("expected 1 local failover stream serving seg/0..2, got %d", localRunner.starts.Load())
+	}
+}

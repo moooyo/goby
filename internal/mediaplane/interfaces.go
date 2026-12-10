@@ -124,6 +124,25 @@ type TranscodeSpec struct {
 	BurnSubtitleIdx  int // -1 if no burn-in
 }
 
+// InternalTranscodeParams carries compact, zero-media-byte parameters forwarded
+// between homogeneous goby nodes to execute a segment transcode locally on the
+// stream's consistent-hash Compute Owner.
+type InternalTranscodeParams struct {
+	SessionID     int64
+	UserID        int64
+	AssetID       int64
+	MediaRevision int32
+	ProfileHash   string
+	Track         string
+	AudioTrackIdx int
+	SegmentIndex  int
+	GridMS        int64
+	StartMS       int64
+	DurationMS    int64
+	Mode          string
+	Spec          *TranscodeSpec
+}
+
 // TranscodeRequest describes one on-demand Tier 2 (audio_cmaf) or Tier 3
 // (window_cmaf) CMAF init or media segment generation request.
 type TranscodeRequest struct {

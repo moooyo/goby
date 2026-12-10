@@ -41,12 +41,13 @@ func (e poolBusyError) PoolExhausted() bool    { return true }
 func (e poolBusyError) RetryAfterSeconds() int { return e.retryAfterSec }
 
 type schedulerTranscodeAdapter struct {
-	scheduler   *compute.Scheduler
-	blobs       blob.Store
-	ffmpegBin   string
-	internalURL string
-	signer      *ticket.Signer
-	now         func() time.Time
+	scheduler     *compute.Scheduler
+	blobs         blob.Store
+	ffmpegBin     string
+	internalURL   string
+	signer        *ticket.Signer
+	now           func() time.Time
+	computeRouter *computeRouter
 
 	hwMu    sync.RWMutex
 	localHW ffmpeg.HardwareMatrix
@@ -78,6 +79,16 @@ func (a *schedulerTranscodeAdapter) getLocalHardware() ffmpeg.HardwareMatrix {
 }
 
 func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
+	if a.scheduler == nil {
+		return nil, mediaplane.ErrNoTranscoder
+	}
+	if a.computeRouter != nil {
+		return a.computeRouter.RouteOrLocal(ctx, req)
+	}
+	return a.ensureSegmentLocal(ctx, req)
+}
+
+func (a *schedulerTranscodeAdapter) ensureSegmentLocal(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
 	if a.scheduler == nil {
 		return nil, mediaplane.ErrNoTranscoder
 	}
