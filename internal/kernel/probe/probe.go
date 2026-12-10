@@ -22,6 +22,8 @@ const (
 
 	// Bounded resource caps so corrupted or massive headers fall back cleanly.
 	maxMoovBytes          = 16 << 20 // 16 MiB
+	maxMoofScanBytes      = 16 << 20 // 16 MiB cumulative moof scan cap for fragmented MP4
+	maxMoofScanBoxes      = 8192
 	maxEBMLBlockBytes     = 4 << 20  // 4 MiB
 	maxAudioHeaderBytes   = 64 << 10 // 64 KiB
 	maxVorbisCommentBytes = 1 << 20  // 1 MiB
@@ -74,12 +76,13 @@ type ChapterFacts struct {
 }
 
 // Probe inspects container headers from r (of total byte length size) and
-// extracts AssetFacts for self-contained MP4/MOV, Matroska/WebM, FLAC, and Ogg
-// (Opus/Vorbis) streams.
+// extracts AssetFacts for MP4/MOV (including fragmented MP4, HDR10/HLG/BT.2020,
+// Dolby Vision, 10-bit/4:2:2/4:4:4 HEVC/AV1/VP9, and embedded cover-art),
+// Matroska/WebM, FLAC, and Ogg (Opus/Vorbis) streams.
 //
-// Any unsupported container, encrypted stream, HDR/Dolby Vision stream,
-// fragmented MP4, attached cover picture, or ambiguous codec configuration
-// returns (AssetFacts{}, false) so callers can fall back to ffprobe.
+// Any unsupported container (AVI, WMV, MPEG-TS), encrypted stream, or corrupt /
+// ambiguous codec configuration returns (AssetFacts{}, false) so callers can
+// fall back cleanly to ffprobe.
 func Probe(r io.ReaderAt, size int64) (AssetFacts, bool) {
 	if r == nil || size < 16 {
 		return AssetFacts{}, false
@@ -273,11 +276,6 @@ func chromaName(chromaFormat uint32) string {
 	}
 }
 
-func isHDRTransfer(code uint32) bool {
-	// 16 = SMPTE ST 2084 (PQ / HDR10), 17 = SMPTE ST 428, 18 = ARIB STD-B67 (HLG).
-	return code == 16 || code == 17 || code == 18
-}
-
 func isoColorPrimaries(code uint32) string {
 	switch code {
 	case 1:
@@ -323,6 +321,12 @@ func isoColorTransfer(code uint32) string {
 		return "bt2020-10"
 	case 15:
 		return "bt2020-12"
+	case 16:
+		return "smpte2084"
+	case 17:
+		return "smpte428"
+	case 18:
+		return "arib-std-b67"
 	default:
 		return ""
 	}
@@ -349,12 +353,6 @@ func isoColorSpace(code uint32) string {
 	default:
 		return ""
 	}
-}
-
-func isBT2020OrHDRColor(primaries, transfer, space string) bool {
-	return primaries == "bt2020" ||
-		space == "bt2020nc" || space == "bt2020c" ||
-		transfer == "bt2020-10" || transfer == "bt2020-12"
 }
 
 func defaultChannelLayout(channels int) string {

@@ -194,6 +194,7 @@ type Config struct {
 	IndexCacheMaxBytes      int64
 	MKVClusterCacheMaxBytes int64
 	GridDurationMS          int64
+	LLHLSBlockTimeout       time.Duration
 	OnIndexMiss             func(ctx context.Context, asset AssetMeta)
 	Now                     func() time.Time
 }
@@ -202,18 +203,20 @@ type Config struct {
 // invoked directly in-process by protocol adapters (compat/emby, compat/plex)
 // with zero HTTP 302 redirects, or mounted at /media/v1/ via Handler().
 type Service struct {
-	signer       *ticket.Signer
-	revocations  RevocationChecker
-	assets       AssetResolver
-	segments     segcache.Store
-	imageL2      segcache.Store
-	blobs        blob.Store
-	transcoder   TranscodeProvider
-	gridMS       int64
-	now          func() time.Time
-	indexCache   *mediaIndexCache
-	clusterCache *mkvClusterCache
-	imaging      *imageService
+	signer            *ticket.Signer
+	revocations       RevocationChecker
+	assets            AssetResolver
+	segments          segcache.Store
+	imageL2           segcache.Store
+	blobs             blob.Store
+	transcoder        TranscodeProvider
+	gridMS            int64
+	llhlsBlockTimeout time.Duration
+	now               func() time.Time
+	indexCache        *mediaIndexCache
+	clusterCache      *mkvClusterCache
+	imaging           *imageService
+	llhls             *llhlsTracker
 
 	onIndexMiss      func(ctx context.Context, asset AssetMeta)
 	onIndexMissSem   chan struct{}
@@ -252,25 +255,31 @@ func NewService(cfg Config) (*Service, error) {
 	if gridMS <= 0 {
 		gridMS = cmaf.DefaultGridDurationMS
 	}
+	llhlsBlockTimeout := cfg.LLHLSBlockTimeout
+	if llhlsBlockTimeout <= 0 {
+		llhlsBlockTimeout = defaultLLHLSBlockTimeout
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &Service{
-		signer:         cfg.Signer,
-		revocations:    cfg.Revocations,
-		assets:         cfg.Assets,
-		segments:       segStore,
-		imageL2:        imageL2,
-		blobs:          cfg.Blobs,
-		transcoder:     cfg.Transcoder,
-		gridMS:         gridMS,
-		now:            nowFn,
-		indexCache:     newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
-		clusterCache:   newMKVClusterCache(cfg.MKVClusterCacheMaxBytes),
-		imaging:        newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
-		onIndexMiss:    cfg.OnIndexMiss,
-		onIndexMissSem: make(chan struct{}, 16),
+		signer:            cfg.Signer,
+		revocations:       cfg.Revocations,
+		assets:            cfg.Assets,
+		segments:          segStore,
+		imageL2:           imageL2,
+		blobs:             cfg.Blobs,
+		transcoder:        cfg.Transcoder,
+		gridMS:            gridMS,
+		llhlsBlockTimeout: llhlsBlockTimeout,
+		now:               nowFn,
+		indexCache:        newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
+		clusterCache:      newMKVClusterCache(cfg.MKVClusterCacheMaxBytes),
+		imaging:           newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
+		llhls:             newLLHLSTracker(defaultLLHLSMaxStreams),
+		onIndexMiss:       cfg.OnIndexMiss,
+		onIndexMissSem:    make(chan struct{}, 16),
 	}, nil
 }
 
@@ -459,18 +468,39 @@ func (s *Service) ResolveAssetMeta(ctx context.Context, assetID int64) (AssetMet
 
 // ServeDirect implements Tier 0 Direct Play, streaming the original asset from
 // storage.Backend with HTTP Range (206 Partial Content) support via http.ServeContent.
-// When the underlying handle implements io.ReadSeeker (e.g. *os.File from POSIXBackend),
-// it is passed directly so net/http preserves zero-copy sendfile(2).
+// When the backend implements storage.SeekableOpener (such as POSIXBackend returning
+// a confined *os.File), http.ServeContent receives *os.File directly so net/http
+// preserves kernel sendfile(2) zero-copy for both full and bounded HTTP 206 ranges.
 func (s *Service) ServeDirect(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64) error {
 	asset, backend, err := s.resolveAsset(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	ra, size, err := backend.OpenReaderAt(ctx, asset.RelPath)
-	if err != nil {
-		return mapStorageError(err)
+
+	var (
+		rs     io.ReadSeeker
+		closer io.Closer
+		size   int64
+	)
+	if so, ok := backend.(storage.SeekableOpener); ok {
+		rsc, sz, openErr := so.OpenSeekable(ctx, asset.RelPath)
+		if openErr != nil {
+			return mapStorageError(openErr)
+		}
+		rs, closer, size = rsc, rsc, sz
+	} else {
+		ra, sz, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
+		if openErr != nil {
+			return mapStorageError(openErr)
+		}
+		closer, size = ra, sz
+		if seekable, ok := ra.(io.ReadSeeker); ok {
+			rs = seekable
+		} else {
+			rs = io.NewSectionReader(ra, 0, size)
+		}
 	}
-	defer func() { _ = ra.Close() }()
+	defer func() { _ = closer.Close() }()
 
 	if ct := resolveAssetContentType(asset); ct != "" {
 		w.Header().Set("Content-Type", ct)
@@ -483,11 +513,7 @@ func (s *Service) ServeDirect(ctx context.Context, w http.ResponseWriter, r *htt
 		modTime = time.Unix(0, asset.MtimeNS).UTC()
 	}
 	name := path.Base(asset.RelPath)
-	if rs, ok := ra.(io.ReadSeeker); ok {
-		http.ServeContent(w, r, name, modTime, rs)
-		return nil
-	}
-	http.ServeContent(w, r, name, modTime, io.NewSectionReader(ra, 0, size))
+	http.ServeContent(w, r, name, modTime, rs)
 	return nil
 }
 
@@ -1060,6 +1086,13 @@ func (s *Service) serveTranscodeMaster(ctx context.Context, w http.ResponseWrite
 			query = "start_ms=" + rawStart
 		}
 	}
+	if llVal := strings.TrimSpace(ticket.ExtractQueryParam(rawQuery, "ll")); llVal == "1" || strings.EqualFold(llVal, "true") {
+		if query != "" {
+			query += "&ll=1"
+		} else {
+			query = "ll=1"
+		}
+	}
 
 	variants := make([]cmaf.VideoRendition, 0, len(playback.StandardLadder)+1)
 	variants = append(variants, cmaf.VideoRendition{
@@ -1515,12 +1548,14 @@ func buildTranscodeRFC6381Codecs(vcodec, acodec string, width, height, bitDepth 
 
 // ServeTranscodePlaylist implements Tier 3 Windowed Deterministic Transcode
 // 0ms fixed-grid video media playlist generation purely from the active window
-// duration (or AssetMeta.DurationMS when unwindowed).
+// duration (or AssetMeta.DurationMS when unwindowed). When LL-HLS parameters
+// (ll=1 or _HLS_msn/_HLS_part) are present, it serves a spec-compliant LL-HLS
+// playlist with #EXT-X-PART, #EXT-X-PRELOAD-HINT, and optional blocking reload.
 func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, profile, rawQuery string) error {
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
 	}
-	asset, _, err := s.resolveAsset(ctx, assetID)
+	asset, backend, err := s.resolveAsset(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -1531,6 +1566,13 @@ func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWri
 	startMS, err := parseStartMSQuery(rawQuery)
 	if err != nil {
 		return err
+	}
+	llParams, err := parseLLHLSPlaylistParams(rawQuery)
+	if err != nil {
+		return err
+	}
+	if llParams.enabled {
+		return s.serveTranscodeLLHLSPlaylist(ctx, w, r, asset, backend, profile, rawQuery, win, startMS, llParams)
 	}
 	tq := ticketQueryOnly(rawQuery)
 	body, err := cmaf.BuildFixedGridPlaylist(cmaf.FixedGridPlaylistSpec{
@@ -1602,35 +1644,7 @@ func (s *Service) ServeTranscodeSegment(
 	}
 
 	buildReq := func(computeCtx context.Context) TranscodeRequest {
-		var specPtr *TranscodeSpec
-		if spec, ok := s.LookupTranscodeSpec(profile); ok {
-			specCopy := spec
-			specCopy.AudioCodec = ""
-			specCopy.AudioChannels = 0
-			specCopy.SelectedAudioIdx = -1
-			specPtr = &specCopy
-		}
-		req := TranscodeRequest{
-			Mode:          TranscodeModeWindowCMAF,
-			Asset:         asset,
-			Backend:       backend,
-			Claims:        claims,
-			ProfileHash:   profile,
-			Track:         trackKey,
-			AudioTrackIdx: -1,
-			SegmentIndex:  segIndex,
-			GridMS:        s.gridMS,
-			StartMS:       startMS,
-			DurationMS:    durMS,
-			Spec:          specPtr,
-		}
-		needsEmbeddedSub := specPtr != nil && specPtr.BurnSubtitleIdx >= 0 && !isExternalSubtitleIndex(asset, specPtr.BurnSubtitleIdx)
-		if isCMAFIndexableContainer(asset.Container, asset.RelPath) && (!needsEmbeddedSub || isMKVContainer(asset.Container, asset.RelPath)) {
-			if cached, idxErr := s.getOrLoadIndex(computeCtx, asset, backend); idxErr == nil && cached.index.VideoTrack != nil && len(cached.segments) > 0 {
-				s.attachDemuxWindowReader(&req, cached, asset, backend, true, -1, needsEmbeddedSub)
-			}
-		}
-		return req
+		return s.buildTranscodeVideoRequest(computeCtx, asset, backend, claims, profile, trackKey, segIndex, startMS, durMS)
 	}
 
 	// Warm segcache fast path: serve with exact Content-Length and zero chunked overhead.
@@ -1650,10 +1664,26 @@ func (s *Service) ServeTranscodeSegment(
 		shouldPutCache := s.segments != nil && (!hasCacher || !cacher.CachesSegments())
 		var cacheBuf []byte
 
+		sKey := llhlsStreamKey{
+			assetID:       asset.AssetID,
+			mediaRevision: asset.MediaRevision,
+			profileHash:   profile,
+			track:         trackKey,
+		}
+		llStream := s.llhls.getOrCreate(sKey, s.now())
+		llStarted, _ := llStream.beginSegment(segIndex, true)
+		partIdx := 0
+		partPutCtx := context.WithoutCancel(ctx)
+
 		_, streamErr := prog.StreamSegment(ctx, req, func(chunk []byte) error {
 			if len(chunk) == 0 {
 				return nil
 			}
+			// Publish completed 500ms chunk as an atomic LL-HLS part in segcache
+			// and wake any blocking-reload / part-fetch waiters.
+			s.publishLLHLSChunk(partPutCtx, llStream, asset, profile, trackKey, segIndex, partIdx, durMS, chunk)
+			partIdx++
+
 			if !headersWritten {
 				w.Header().Set("Content-Type", ct)
 				w.Header().Set("Cache-Control", cacheControlNoStore)
@@ -1672,6 +1702,9 @@ func (s *Service) ServeTranscodeSegment(
 			return nil
 		})
 		if streamErr != nil {
+			if llStarted {
+				llStream.completeSegment(segIndex, streamErr)
+			}
 			if !headersWritten {
 				return streamErr
 			}
@@ -1680,7 +1713,10 @@ func (s *Service) ServeTranscodeSegment(
 			panic(http.ErrAbortHandler)
 		}
 		if shouldPutCache && len(cacheBuf) > 0 {
-			_ = s.segments.Put(context.WithoutCancel(ctx), key, cacheBuf)
+			_ = s.segments.Put(partPutCtx, key, cacheBuf)
+		}
+		if llStarted || partIdx > 0 {
+			llStream.completeSegment(segIndex, nil)
 		}
 		if !headersWritten {
 			w.Header().Set("Content-Type", ct)

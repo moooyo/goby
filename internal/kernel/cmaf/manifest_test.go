@@ -272,3 +272,107 @@ func TestBuildMasterPlaylistNonZeroDefaultAudioAndSubtitles(t *testing.T) {
 		t.Fatalf("missing SUBTITLES=\"subs\" on EXT-X-STREAM-INF:\n%s", got)
 	}
 }
+
+func TestBuildLLHLSPlaylist(t *testing.T) {
+	raw, err := BuildLLHLSPlaylist(LLHLSPlaylistSpec{
+		InitURI:           "init.mp4?ticket=tok",
+		TargetDurationSec: 4,
+		PartTargetMS:      500,
+		MediaSequence:     0,
+		Segments: []LLHLSSegmentSpec{
+			{
+				DurationMS: 4_000,
+				URI:        "seg/0.m4s?ticket=tok",
+				Complete:   true,
+				Parts: []LLHLSPartSpec{
+					{DurationMS: 500, URI: "seg/0.0.m4s?ticket=tok", Independent: true},
+					{DurationMS: 500, URI: "seg/0.1.m4s?ticket=tok", Independent: false},
+				},
+			},
+			{
+				Complete: false,
+				Parts: []LLHLSPartSpec{
+					{DurationMS: 500, URI: "seg/1.0.m4s?ticket=tok", Independent: true},
+				},
+			},
+		},
+		PreloadHintURI: "seg/1.1.m4s?ticket=tok",
+		EndList:        false,
+	})
+	if err != nil {
+		t.Fatalf("BuildLLHLSPlaylist: %v", err)
+	}
+	got := string(raw)
+
+	want := strings.Join([]string{
+		"#EXTM3U",
+		"#EXT-X-VERSION:7",
+		"#EXT-X-TARGETDURATION:4",
+		"#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=1.500",
+		"#EXT-X-PART-INF:PART-TARGET=0.500",
+		"#EXT-X-MEDIA-SEQUENCE:0",
+		"#EXT-X-INDEPENDENT-SEGMENTS",
+		`#EXT-X-MAP:URI="init.mp4?ticket=tok"`,
+		`#EXT-X-PART:DURATION=0.500,URI="seg/0.0.m4s?ticket=tok",INDEPENDENT=YES`,
+		`#EXT-X-PART:DURATION=0.500,URI="seg/0.1.m4s?ticket=tok"`,
+		"#EXTINF:4.000,",
+		"seg/0.m4s?ticket=tok",
+		`#EXT-X-PART:DURATION=0.500,URI="seg/1.0.m4s?ticket=tok",INDEPENDENT=YES`,
+		`#EXT-X-PRELOAD-HINT:TYPE=PART,URI="seg/1.1.m4s?ticket=tok"`,
+		"",
+	}, "\n")
+	if got != want {
+		t.Fatalf("LL-HLS playlist mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+
+	// Finalized EndList playlist omits PRELOAD-HINT and appends EXT-X-ENDLIST.
+	finalRaw, err := BuildLLHLSPlaylist(LLHLSPlaylistSpec{
+		InitURI: "init.mp4",
+		Segments: []LLHLSSegmentSpec{
+			{
+				DurationMS: 4_000,
+				URI:        "seg/0.m4s",
+				Complete:   true,
+				Parts: []LLHLSPartSpec{
+					{DurationMS: 500, URI: "seg/0.0.m4s", Independent: true},
+				},
+			},
+		},
+		PreloadHintURI: "seg/1.0.m4s",
+		EndList:        true,
+	})
+	if err != nil {
+		t.Fatalf("BuildLLHLSPlaylist(EndList): %v", err)
+	}
+	finalStr := string(finalRaw)
+	if strings.Contains(finalStr, "#EXT-X-PRELOAD-HINT") {
+		t.Fatalf("finalized LL-HLS playlist must not contain PRELOAD-HINT:\n%s", finalStr)
+	}
+	if !strings.HasSuffix(finalStr, "#EXT-X-ENDLIST\n") {
+		t.Fatalf("finalized LL-HLS playlist missing EXT-X-ENDLIST:\n%s", finalStr)
+	}
+
+	// Validation checks.
+	if _, err := BuildLLHLSPlaylist(LLHLSPlaylistSpec{
+		InitURI:        "../escape.mp4",
+		PreloadHintURI: "seg/0.0.m4s",
+	}); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("expected ErrInvalidManifest for invalid InitURI, got %v", err)
+	}
+	if _, err := BuildLLHLSPlaylist(LLHLSPlaylistSpec{
+		InitURI:        "init.mp4",
+		PartTargetMS:   500,
+		PartHoldBackMS: 500, // < 2 * PartTargetMS
+		PreloadHintURI: "seg/0.0.m4s",
+	}); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("expected ErrInvalidManifest for PART-HOLD-BACK < 2*PART-TARGET, got %v", err)
+	}
+	if _, err := BuildLLHLSPlaylist(LLHLSPlaylistSpec{
+		InitURI: "init.mp4",
+		Segments: []LLHLSSegmentSpec{
+			{Complete: true, DurationMS: 4000, URI: ""},
+		},
+	}); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("expected ErrInvalidManifest for complete segment without URI, got %v", err)
+	}
+}

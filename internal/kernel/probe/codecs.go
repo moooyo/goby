@@ -14,11 +14,24 @@ type parsedVideoConfig struct {
 	colorPrimaries string
 	colorTransfer  string
 	colorSpace     string
-	isHDR          bool
+	interlaced     bool
+}
+
+// parseDolbyVisionConfig extracts dv_profile from an ISO BMFF / Matroska
+// DOVIDecoderConfigurationRecord (dvcC / dvvC / dvwC) payload.
+func parseDolbyVisionConfig(data []byte) (int, bool) {
+	if len(data) < 4 {
+		return 0, false
+	}
+	profile := int((data[2] >> 1) & 0x7f)
+	if profile <= 0 {
+		return 0, false
+	}
+	return profile, true
 }
 
 // parseAVCC parses an ISO/IEC 14496-15 AVCDecoderConfigurationRecord (avcC) and
-// its first SPS NAL unit. Interlaced or HDR streams return ok=false for ffprobe fallback.
+// its first SPS NAL unit.
 func parseAVCC(data []byte) (parsedVideoConfig, bool) {
 	if len(data) < 7 || data[0] != 1 {
 		return parsedVideoConfig{}, false
@@ -276,10 +289,6 @@ func parseH264SPS(raw []byte) (parsedVideoConfig, bool) {
 				if !ok1 || !ok2 || !ok3 {
 					return parsedVideoConfig{}, false
 				}
-				if isHDRTransfer(transfer) {
-					cfg.isHDR = true
-					return cfg, false
-				}
 				cfg.colorPrimaries = isoColorPrimaries(primaries)
 				cfg.colorTransfer = isoColorTransfer(transfer)
 				cfg.colorSpace = isoColorSpace(matrix)
@@ -325,9 +334,9 @@ func h264ProfileName(profileIDC, constraints uint32) string {
 	}
 }
 
-// parseHVCC parses an ISO/IEC 14496-15 HEVCDecoderConfigurationRecord (hvcC).
-// 8-bit SDR and explicitly confirmed 10-bit SDR Main 10 4:2:0 streams are
-// accepted; HDR/Dolby Vision/BT.2020/12-bit streams return ok=false.
+// parseHVCC parses an ISO/IEC 14496-15 HEVCDecoderConfigurationRecord (hvcC),
+// supporting 8/10/12-bit, 4:2:0/4:2:2/4:4:4/4:0:0, SDR, HDR10 (PQ), HLG, BT.2020,
+// and Dolby Vision streams natively without ffprobe fallback.
 func parseHVCC(data []byte) (parsedVideoConfig, bool) {
 	if len(data) < 23 || data[0] != 1 {
 		return parsedVideoConfig{}, false
@@ -354,11 +363,7 @@ func parseHVCC(data []byte) (parsedVideoConfig, bool) {
 		return parsedVideoConfig{}, false
 	}
 	switch bitDepthLuma {
-	case 8:
-	case 10:
-		if profileIDC != 2 || chromaFormat != 1 {
-			return parsedVideoConfig{}, false
-		}
+	case 8, 10, 12:
 	default:
 		return parsedVideoConfig{}, false
 	}
@@ -374,7 +379,6 @@ func parseHVCC(data []byte) (parsedVideoConfig, bool) {
 
 	numArrays := int(data[22])
 	pos := 23
-	sawConfirmedSDRSPS := false
 	for a := 0; a < numArrays; a++ {
 		if pos+3 > len(data) {
 			return parsedVideoConfig{}, false
@@ -393,104 +397,65 @@ func parseHVCC(data []byte) (parsedVideoConfig, bool) {
 			}
 			nal := data[pos : pos+nalLen]
 			pos += nalLen
-			switch nalType {
-			case 62, 63:
-				return parsedVideoConfig{}, false
-			case 39, 40:
-				if len(nal) <= 2 || hevcSEIHasHDRPayload(nal[2:]) {
-					return parsedVideoConfig{}, false
-				}
-			case 33:
-				if len(nal) <= 2 {
-					return parsedVideoConfig{}, false
-				}
-				v, ok := parseHEVCSPSColor(nal[2:])
-				if !ok || v.isHDR || isBT2020OrHDRColor(v.colorPrimaries, v.colorTransfer, v.colorSpace) {
-					return parsedVideoConfig{}, false
-				}
-				if v.bitDepth != 0 && v.bitDepth != bitDepthLuma {
-					return parsedVideoConfig{}, false
-				}
-				if bitDepthLuma == 10 {
-					if !isConfirmedHEVC10BitSDR(v) {
+			if nalType == 33 && len(nal) > 2 {
+				if v, ok := parseHEVCSPSColor(nal[2:]); ok {
+					if v.bitDepth != 0 && v.bitDepth != bitDepthLuma {
 						return parsedVideoConfig{}, false
 					}
-					sawConfirmedSDRSPS = true
-				}
-				if v.colorPrimaries != "" {
-					cfg.colorPrimaries = v.colorPrimaries
-				}
-				if v.colorTransfer != "" {
-					cfg.colorTransfer = v.colorTransfer
-				}
-				if v.colorSpace != "" {
-					cfg.colorSpace = v.colorSpace
+					if v.width > 0 && v.height > 0 {
+						cfg.width = v.width
+						cfg.height = v.height
+					}
+					if v.interlaced {
+						cfg.interlaced = true
+					}
+					if v.colorPrimaries != "" {
+						cfg.colorPrimaries = v.colorPrimaries
+					}
+					if v.colorTransfer != "" {
+						cfg.colorTransfer = v.colorTransfer
+					}
+					if v.colorSpace != "" {
+						cfg.colorSpace = v.colorSpace
+					}
 				}
 			}
 		}
 	}
-	if bitDepthLuma == 10 && !sawConfirmedSDRSPS {
-		return parsedVideoConfig{}, false
-	}
 	return cfg, true
 }
 
-func isConfirmedHEVC10BitSDR(v parsedVideoConfig) bool {
-	if v.isHDR {
-		return false
-	}
-	switch v.colorPrimaries {
-	case "bt709", "bt470bg", "smpte170m":
-	default:
-		return false
-	}
-	switch v.colorTransfer {
-	case "bt709", "smpte170m", "bt470m", "bt470bg":
-	default:
-		return false
-	}
-	if v.colorSpace == "" || v.colorSpace == "bt2020nc" || v.colorSpace == "bt2020c" {
-		return false
+func skipHEVCScalingListData(br *bitReader) bool {
+	for sizeID := 0; sizeID < 4; sizeID++ {
+		step := 1
+		if sizeID == 3 {
+			step = 3
+		}
+		for matrixID := 0; matrixID < 6; matrixID += step {
+			predModeFlag, ok := br.readFlag()
+			if !ok {
+				return false
+			}
+			if !predModeFlag {
+				if _, ok := br.readUE(); !ok {
+					return false
+				}
+			} else {
+				coefNum := min(64, 1<<(4+(sizeID<<1)))
+				if sizeID > 1 {
+					if _, ok := br.readSE(); !ok {
+						return false
+					}
+				}
+				for i := 0; i < coefNum; i++ {
+					if _, ok := br.readSE(); !ok {
+						return false
+					}
+				}
+			}
+		}
 	}
 	return true
-}
-
-func hevcSEIHasHDRPayload(raw []byte) bool {
-	rbsp := removeEmulationPrevention(raw)
-	pos := 0
-	for pos < len(rbsp) {
-		if rbsp[pos] == 0x80 && pos == len(rbsp)-1 {
-			break
-		}
-		payloadType := 0
-		for pos < len(rbsp) && rbsp[pos] == 0xff {
-			payloadType += 255
-			pos++
-		}
-		if pos >= len(rbsp) {
-			return true
-		}
-		payloadType += int(rbsp[pos])
-		pos++
-		payloadSize := 0
-		for pos < len(rbsp) && rbsp[pos] == 0xff {
-			payloadSize += 255
-			pos++
-		}
-		if pos >= len(rbsp) {
-			return true
-		}
-		payloadSize += int(rbsp[pos])
-		pos++
-		if payloadType == 4 || payloadType == 137 || payloadType == 144 || payloadType == 147 {
-			return true
-		}
-		if payloadSize < 0 || pos+payloadSize > len(rbsp) {
-			return true
-		}
-		pos += payloadSize
-	}
-	return false
 }
 
 func parseHEVCSPSColor(raw []byte) (parsedVideoConfig, bool) {
@@ -514,9 +479,10 @@ func parseHEVCSPSColor(raw []byte) (parsedVideoConfig, bool) {
 		return parsedVideoConfig{}, false
 	}
 	interlacedSource, ok := br.readFlag()
-	if !ok || (interlacedSource && !progressiveSource) {
+	if !ok {
 		return parsedVideoConfig{}, false
 	}
+	interlaced := interlacedSource && !progressiveSource
 	if !br.skipBits(46 + 8) {
 		return parsedVideoConfig{}, false
 	}
@@ -553,26 +519,51 @@ func parseHEVCSPSColor(raw []byte) (parsedVideoConfig, bool) {
 	if !ok {
 		return parsedVideoConfig{}, false
 	}
-	if chromaFormat == 3 && !br.skipBits(1) {
+	separateColourPlane := false
+	if chromaFormat == 3 {
+		separateColourPlane, ok = br.readFlag()
+		if !ok {
+			return parsedVideoConfig{}, false
+		}
+	}
+	picW, ok := br.readUE()
+	if !ok {
 		return parsedVideoConfig{}, false
 	}
-	if _, ok := br.readUE(); !ok {
+	picH, ok := br.readUE()
+	if !ok {
 		return parsedVideoConfig{}, false
 	}
-	if _, ok := br.readUE(); !ok {
-		return parsedVideoConfig{}, false
-	}
+	var cropL, cropR, cropT, cropB uint32
 	conformanceWindow, ok := br.readFlag()
 	if !ok {
 		return parsedVideoConfig{}, false
 	}
 	if conformanceWindow {
-		for i := 0; i < 4; i++ {
-			if _, ok := br.readUE(); !ok {
-				return parsedVideoConfig{}, false
-			}
+		var ok1, ok2, ok3, ok4 bool
+		cropL, ok1 = br.readUE()
+		cropR, ok2 = br.readUE()
+		cropT, ok3 = br.readUE()
+		cropB, ok4 = br.readUE()
+		if !ok1 || !ok2 || !ok3 || !ok4 {
+			return parsedVideoConfig{}, false
 		}
 	}
+	subW, subH := uint32(1), uint32(1)
+	if !separateColourPlane {
+		switch chromaFormat {
+		case 1:
+			subW, subH = 2, 2
+		case 2:
+			subW, subH = 2, 1
+		}
+	}
+	width := int(picW - (cropL+cropR)*subW)
+	height := int(picH - (cropT+cropB)*subH)
+	if width < 0 || height < 0 {
+		width, height = 0, 0
+	}
+
 	bitDepthLumaMinus8, ok := br.readUE()
 	if !ok || bitDepthLumaMinus8 > 6 {
 		return parsedVideoConfig{}, false
@@ -611,7 +602,10 @@ func parseHEVCSPSColor(raw []byte) (parsedVideoConfig, bool) {
 	}
 	if scalingListEnabled {
 		scalingListDataPresent, ok := br.readFlag()
-		if !ok || scalingListDataPresent {
+		if !ok {
+			return parsedVideoConfig{}, false
+		}
+		if scalingListDataPresent && !skipHEVCScalingListData(&br) {
 			return parsedVideoConfig{}, false
 		}
 	}
@@ -718,7 +712,10 @@ func parseHEVCSPSColor(raw []byte) (parsedVideoConfig, bool) {
 		return parsedVideoConfig{}, false
 	}
 	out := parsedVideoConfig{
-		bitDepth: int(bitDepthLumaMinus8) + 8,
+		bitDepth:   int(bitDepthLumaMinus8) + 8,
+		width:      width,
+		height:     height,
+		interlaced: interlaced,
 	}
 	if !vuiPresent {
 		return out, true
@@ -762,10 +759,6 @@ func parseHEVCSPSColor(raw []byte) (parsedVideoConfig, bool) {
 			if !ok1 || !ok2 || !ok3 {
 				return parsedVideoConfig{}, false
 			}
-			if isHDRTransfer(transfer) {
-				out.isHDR = true
-				return out, true
-			}
 			out.colorPrimaries = isoColorPrimaries(primaries)
 			out.colorTransfer = isoColorTransfer(transfer)
 			out.colorSpace = isoColorSpace(matrix)
@@ -780,13 +773,10 @@ func parseAV1C(data []byte) (parsedVideoConfig, bool) {
 	}
 	seqProfile := (data[1] >> 5) & 0x07
 	highBitdepth := (data[2] & 0x40) != 0
+	twelveBit := (data[2] & 0x20) != 0
 	monochrome := (data[2] & 0x10) != 0
 	subX := (data[2] >> 3) & 0x01
 	subY := (data[2] >> 2) & 0x01
-
-	if highBitdepth {
-		return parsedVideoConfig{}, false
-	}
 
 	var profile string
 	switch seqProfile {
@@ -798,6 +788,15 @@ func parseAV1C(data []byte) (parsedVideoConfig, bool) {
 		profile = "Professional"
 	default:
 		return parsedVideoConfig{}, false
+	}
+
+	bitDepth := 8
+	if highBitdepth {
+		if seqProfile == 2 && twelveBit {
+			bitDepth = 12
+		} else {
+			bitDepth = 10
+		}
 	}
 
 	var chromaFormat uint32
@@ -816,15 +815,12 @@ func parseAV1C(data []byte) (parsedVideoConfig, bool) {
 
 	cfg := parsedVideoConfig{
 		profile:  profile,
-		bitDepth: 8,
+		bitDepth: bitDepth,
 		chroma:   chromaName(chromaFormat),
 	}
 
 	if len(data) > 4 {
 		if seqColor, ok := parseAV1ConfigOBUsColor(data[4:]); ok {
-			if seqColor.isHDR || isBT2020OrHDRColor(seqColor.colorPrimaries, seqColor.colorTransfer, seqColor.colorSpace) {
-				return parsedVideoConfig{}, false
-			}
 			if seqColor.colorPrimaries != "" {
 				cfg.colorPrimaries = seqColor.colorPrimaries
 			}
@@ -1028,11 +1024,22 @@ func parseAV1SequenceHeaderColor(data []byte) (parsedVideoConfig, bool) {
 	if !ok {
 		return parsedVideoConfig{}, false
 	}
-	if highBitdepth {
-		return parsedVideoConfig{isHDR: true}, true
+	bitDepth := 8
+	if seqProfile == 2 && highBitdepth {
+		twelveBit, ok := br.readFlag()
+		if !ok {
+			return parsedVideoConfig{}, false
+		}
+		if twelveBit {
+			bitDepth = 12
+		} else {
+			bitDepth = 10
+		}
+	} else if highBitdepth {
+		bitDepth = 10
 	}
 	if seqProfile != 1 {
-		if _, ok := br.readFlag(); !ok {
+		if _, ok := br.readFlag(); !ok { // mono_chrome
 			return parsedVideoConfig{}, false
 		}
 	}
@@ -1050,15 +1057,12 @@ func parseAV1SequenceHeaderColor(data []byte) (parsedVideoConfig, bool) {
 			return parsedVideoConfig{}, false
 		}
 	}
-	var out parsedVideoConfig
-	if isHDRTransfer(trc) {
-		out.isHDR = true
-		return out, true
-	}
-	out.colorPrimaries = isoColorPrimaries(prim)
-	out.colorTransfer = isoColorTransfer(trc)
-	out.colorSpace = isoColorSpace(mat)
-	return out, true
+	return parsedVideoConfig{
+		bitDepth:       bitDepth,
+		colorPrimaries: isoColorPrimaries(prim),
+		colorTransfer:  isoColorTransfer(trc),
+		colorSpace:     isoColorSpace(mat),
+	}, true
 }
 
 func skipAV1UVLC(br *bitReader) bool {
@@ -1090,13 +1094,9 @@ func parseVPCC(payload []byte) (parsedVideoConfig, bool) {
 	trc := uint32(payload[8])
 	mat := uint32(payload[9])
 
-	if bitDepth != 8 || isHDRTransfer(trc) {
-		return parsedVideoConfig{}, false
-	}
-	primName := isoColorPrimaries(prim)
-	spaceName := isoColorSpace(mat)
-	trcName := isoColorTransfer(trc)
-	if isBT2020OrHDRColor(primName, trcName, spaceName) {
+	switch bitDepth {
+	case 8, 10, 12:
+	default:
 		return parsedVideoConfig{}, false
 	}
 	var profile string
@@ -1105,6 +1105,10 @@ func parseVPCC(payload []byte) (parsedVideoConfig, bool) {
 		profile = "Profile 0"
 	case 1:
 		profile = "Profile 1"
+	case 2:
+		profile = "Profile 2"
+	case 3:
+		profile = "Profile 3"
 	default:
 		return parsedVideoConfig{}, false
 	}
@@ -1121,11 +1125,104 @@ func parseVPCC(payload []byte) (parsedVideoConfig, bool) {
 	}
 	return parsedVideoConfig{
 		profile:        profile,
-		bitDepth:       8,
+		bitDepth:       bitDepth,
 		chroma:         chroma,
-		colorPrimaries: primName,
-		colorTransfer:  trcName,
-		colorSpace:     spaceName,
+		colorPrimaries: isoColorPrimaries(prim),
+		colorTransfer:  isoColorTransfer(trc),
+		colorSpace:     isoColorSpace(mat),
+	}, true
+}
+
+// parseMKVVP9CodecPrivate parses Matroska/WebM VP9 CodecPrivate feature TLVs
+// (ID 1=Profile, 2=Level, 3=BitDepth, 4=ChromaSubsampling) with container
+// Colour.BitsPerChannel fallback when CodecPrivate is omitted.
+func parseMKVVP9CodecPrivate(data []byte, fallbackBitDepth int) (parsedVideoConfig, bool) {
+	profileIdx := -1
+	bitDepth := fallbackBitDepth
+	chroma := "4:2:0"
+
+	pos := 0
+	for pos < len(data) {
+		if pos+2 > len(data) {
+			return parsedVideoConfig{}, false
+		}
+		featID := data[pos]
+		featLen := int(data[pos+1])
+		pos += 2
+		if pos+featLen > len(data) {
+			return parsedVideoConfig{}, false
+		}
+		if featLen == 1 {
+			v := data[pos]
+			switch featID {
+			case 1: // Profile
+				if v > 3 {
+					return parsedVideoConfig{}, false
+				}
+				profileIdx = int(v)
+			case 3: // BitDepth
+				switch v {
+				case 8, 10, 12:
+					bitDepth = int(v)
+				default:
+					return parsedVideoConfig{}, false
+				}
+			case 4: // ChromaSubsampling
+				switch v {
+				case 0, 1:
+					chroma = "4:2:0"
+				case 2:
+					chroma = "4:2:2"
+				case 3:
+					chroma = "4:4:4"
+				default:
+					return parsedVideoConfig{}, false
+				}
+			}
+		}
+		pos += featLen
+	}
+
+	if bitDepth == 0 {
+		switch profileIdx {
+		case 2, 3:
+			bitDepth = 10
+		default:
+			bitDepth = 8
+		}
+	}
+	if profileIdx < 0 {
+		if bitDepth >= 10 {
+			if chroma == "4:2:0" {
+				profileIdx = 2
+			} else {
+				profileIdx = 3
+			}
+		} else {
+			if chroma == "4:2:0" {
+				profileIdx = 0
+			} else {
+				profileIdx = 1
+			}
+		}
+	}
+	var profile string
+	switch profileIdx {
+	case 0:
+		profile = "Profile 0"
+	case 1:
+		profile = "Profile 1"
+	case 2:
+		profile = "Profile 2"
+	case 3:
+		profile = "Profile 3"
+	default:
+		return parsedVideoConfig{}, false
+	}
+	return parsedVideoConfig{
+		profile:  profile,
+		bitDepth: bitDepth,
+		chroma:   chroma,
 	}, true
 }
 

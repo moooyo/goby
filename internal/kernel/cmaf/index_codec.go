@@ -852,20 +852,18 @@ func decodeSummarySection(data []byte, hdr indexHeader) (*IndexSummary, *Prebuil
 	if hdr.flags&IndexFlagPrebuiltInits != 0 {
 		p := &PrebuiltInits{}
 		if hdr.videoTrackIdx >= 0 {
-			vInit, err := r.getBytes(indexMaxInitBytes)
-			if err != nil {
+			p.Video = r.readBytes(indexMaxInitBytes)
+			if r.err != nil {
 				return nil, nil, 0, fmt.Errorf("%w: invalid prebuilt video init", ErrInvalidIndexBlob)
 			}
-			p.Video = vInit
 		}
 		if hdr.audioTrackCount > 0 {
 			p.Audios = make([][]byte, hdr.audioTrackCount)
 			for i := uint32(0); i < hdr.audioTrackCount; i++ {
-				aInit, err := r.getBytes(indexMaxInitBytes)
-				if err != nil {
+				p.Audios[i] = r.readBytes(indexMaxInitBytes)
+				if r.err != nil {
 					return nil, nil, 0, fmt.Errorf("%w: invalid prebuilt audio init", ErrInvalidIndexBlob)
 				}
-				p.Audios[i] = aInit
 			}
 		}
 		prebuilt = p
@@ -1127,17 +1125,11 @@ func encodeMP4TrackTable(w *binWriter, tbl *mp4TrackTable) error {
 
 func decodeMP4TablesSection(data []byte, hdr indexHeader, summary *IndexSummary, memSoFar int64) (*mp4MultiAudioIndex, int64, error) {
 	r := binReader{buf: data}
-	movieTS, err := r.getUint32()
-	if err != nil || movieTS == 0 {
-		return nil, 0, fmt.Errorf("%w: invalid mp4 movie timescale", ErrInvalidIndexBlob)
-	}
-	movieDur, err := r.getUvarint()
-	if err != nil {
-		return nil, 0, fmt.Errorf("%w: invalid mp4 movie duration", ErrInvalidIndexBlob)
-	}
-	tableCountU, err := r.getUvarint()
-	if err != nil {
-		return nil, 0, fmt.Errorf("%w: invalid mp4 table count", ErrInvalidIndexBlob)
+	movieTS := r.readU32()
+	movieDur := r.readUvar()
+	tableCountU := r.readUvar()
+	if r.err != nil || movieTS == 0 {
+		return nil, 0, fmt.Errorf("%w: invalid mp4 tables header", ErrInvalidIndexBlob)
 	}
 	expectedTables := uint64(hdr.audioTrackCount)
 	if hdr.videoTrackIdx >= 0 {
@@ -1198,11 +1190,10 @@ func decodeDeltaU32(r *binReader, count uint64, memSoFar int64, name string) ([]
 	out := make([]uint32, count)
 	var cur int64
 	for i := uint64(0); i < count; i++ {
-		d, err := r.getSvarint()
-		if err != nil {
-			return nil, 0, err
+		cur += r.readSvar()
+		if r.err != nil {
+			return nil, 0, r.err
 		}
-		cur += d
 		if cur < 0 || cur > math.MaxUint32 {
 			return nil, 0, fmt.Errorf("%w: invalid %s value", ErrInvalidIndexBlob, name)
 		}
@@ -1225,8 +1216,8 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 	var mem int64
 
 	// stts
-	sttsCountU, err := r.getUvarint()
-	if err != nil || sttsCountU > uint64(r.remaining()/2) {
+	sttsCountU := r.readUvar()
+	if r.err != nil || sttsCountU > uint64(r.remaining()/2) {
 		return nil, 0, fmt.Errorf("%w: invalid stts count", ErrInvalidIndexBlob)
 	}
 	if memSoFar+mem+int64(sttsCountU)*8 > MaxIndexMemoryBytes {
@@ -1254,8 +1245,8 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 	}
 
 	// ctts
-	cttsCountU, err := r.getUvarint()
-	if err != nil || cttsCountU > uint64(r.remaining()/2) {
+	cttsCountU := r.readUvar()
+	if r.err != nil || cttsCountU > uint64(r.remaining()/2) {
 		return nil, 0, fmt.Errorf("%w: invalid ctts count", ErrInvalidIndexBlob)
 	}
 	if memSoFar+mem+int64(cttsCountU)*8 > MaxIndexMemoryBytes {
@@ -1282,8 +1273,8 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 	}
 
 	// stsc
-	stscCountU, err := r.getUvarint()
-	if err != nil || stscCountU == 0 || stscCountU > uint64(r.remaining()/2) {
+	stscCountU := r.readUvar()
+	if r.err != nil || stscCountU == 0 || stscCountU > uint64(r.remaining()/2) {
 		return nil, 0, fmt.Errorf("%w: invalid stsc count", ErrInvalidIndexBlob)
 	}
 	if memSoFar+mem+int64(stscCountU)*12 > MaxIndexMemoryBytes {
@@ -1305,15 +1296,15 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 	}
 
 	// stss
-	hasSTSSByte, err := r.getByte()
-	if err != nil || hasSTSSByte > 1 {
+	hasSTSSByte := r.readByte()
+	if r.err != nil || hasSTSSByte > 1 {
 		return nil, 0, fmt.Errorf("%w: invalid hasSTSS flag", ErrInvalidIndexBlob)
 	}
 	hasSTSS := hasSTSSByte == 1
 	var stss []uint32
 	if hasSTSS {
-		stssCountU, err := r.getUvarint()
-		if err != nil {
+		stssCountU := r.readUvar()
+		if r.err != nil {
 			return nil, 0, fmt.Errorf("%w: invalid stss count", ErrInvalidIndexBlob)
 		}
 		var stssMem int64
@@ -1325,12 +1316,12 @@ func decodeMP4TrackTable(r *binReader, cfg TrackConfig, memSoFar int64) (*mp4Tra
 	}
 
 	// stco32 / co64
-	is64BitByte, err := r.getByte()
-	if err != nil || is64BitByte > 1 {
+	is64BitByte := r.readByte()
+	if r.err != nil || is64BitByte > 1 {
 		return nil, 0, fmt.Errorf("%w: invalid is64Bit flag", ErrInvalidIndexBlob)
 	}
-	chunkCountU, err := r.getUvarint()
-	if err != nil || chunkCountU > uint64(r.remaining()) {
+	chunkCountU := r.readUvar()
+	if r.err != nil || chunkCountU > uint64(r.remaining()) {
 		return nil, 0, fmt.Errorf("%w: invalid chunk offset count", ErrInvalidIndexBlob)
 	}
 	var (
@@ -1544,31 +1535,13 @@ func decodeMKVTablesSection(data []byte, hdr indexHeader, summary *IndexSummary,
 
 // --- Compact binary writer / reader helpers ---
 
-type binWriter struct {
-	buf []byte
-}
+type binWriter struct{ buf []byte }
 
-func (w *binWriter) putByte(b byte) {
-	w.buf = append(w.buf, b)
-}
-
-func (w *binWriter) putUvarint(v uint64) {
-	w.buf = binary.AppendUvarint(w.buf, v)
-}
-
-func (w *binWriter) putSvarint(v int64) {
-	w.buf = binary.AppendVarint(w.buf, v)
-}
-
-func (w *binWriter) putBytes(b []byte) {
-	w.putUvarint(uint64(len(b)))
-	w.buf = append(w.buf, b...)
-}
-
-func (w *binWriter) putString(s string) {
-	w.putUvarint(uint64(len(s)))
-	w.buf = append(w.buf, s...)
-}
+func (w *binWriter) putByte(b byte)      { w.buf = append(w.buf, b) }
+func (w *binWriter) putUvarint(v uint64) { w.buf = binary.AppendUvarint(w.buf, v) }
+func (w *binWriter) putSvarint(v int64)  { w.buf = binary.AppendVarint(w.buf, v) }
+func (w *binWriter) putBytes(b []byte)   { w.putUvarint(uint64(len(b))); w.buf = append(w.buf, b...) }
+func (w *binWriter) putString(s string)  { w.putUvarint(uint64(len(s))); w.buf = append(w.buf, s...) }
 
 func (w *binWriter) putDeltaU32(vals []uint32) {
 	var prev int64
@@ -1585,21 +1558,31 @@ type binReader struct {
 	err error
 }
 
+func (r *binReader) remaining() int { return len(r.buf) - r.pos }
+
 func (r *binReader) readByte() byte {
 	if r.err != nil {
 		return 0
 	}
-	v, err := r.getByte()
-	r.err = err
-	return v
+	if r.pos >= len(r.buf) {
+		r.err = fmt.Errorf("%w: unexpected eof", ErrInvalidIndexBlob)
+		return 0
+	}
+	b := r.buf[r.pos]
+	r.pos++
+	return b
 }
 
 func (r *binReader) readUvar() uint64 {
 	if r.err != nil {
 		return 0
 	}
-	v, err := r.getUvarint()
-	r.err = err
+	v, n := binary.Uvarint(r.buf[r.pos:])
+	if n <= 0 {
+		r.err = fmt.Errorf("%w: invalid uvarint", ErrInvalidIndexBlob)
+		return 0
+	}
+	r.pos += n
 	return v
 }
 
@@ -1607,117 +1590,58 @@ func (r *binReader) readSvar() int64 {
 	if r.err != nil {
 		return 0
 	}
-	v, err := r.getSvarint()
-	r.err = err
+	v, n := binary.Varint(r.buf[r.pos:])
+	if n <= 0 {
+		r.err = fmt.Errorf("%w: invalid svarint", ErrInvalidIndexBlob)
+		return 0
+	}
+	r.pos += n
 	return v
 }
 
 func (r *binReader) readU16() uint16 {
-	if r.err != nil {
+	v := r.readUvar()
+	if r.err != nil || v > math.MaxUint16 {
+		if r.err == nil {
+			r.err = fmt.Errorf("%w: uint16 out of range", ErrInvalidIndexBlob)
+		}
 		return 0
 	}
-	v, err := r.getUint16()
-	r.err = err
-	return v
+	return uint16(v)
 }
 
 func (r *binReader) readU32() uint32 {
-	if r.err != nil {
+	v := r.readUvar()
+	if r.err != nil || v > math.MaxUint32 {
+		if r.err == nil {
+			r.err = fmt.Errorf("%w: uint32 out of range", ErrInvalidIndexBlob)
+		}
 		return 0
 	}
-	v, err := r.getUint32()
-	r.err = err
-	return v
-}
-
-func (r *binReader) readStr(maxLen int) string {
-	if r.err != nil {
-		return ""
-	}
-	v, err := r.getString(maxLen)
-	r.err = err
-	return v
+	return uint32(v)
 }
 
 func (r *binReader) readBytes(maxLen int) []byte {
-	if r.err != nil {
+	nU := r.readUvar()
+	if r.err != nil || nU > uint64(maxLen) || nU > uint64(r.remaining()) {
+		if r.err == nil {
+			r.err = fmt.Errorf("%w: byte slice length out of bounds", ErrInvalidIndexBlob)
+		}
 		return nil
 	}
-	v, err := r.getBytes(maxLen)
-	r.err = err
-	return v
-}
-
-func (r *binReader) remaining() int {
-	return len(r.buf) - r.pos
-}
-
-func (r *binReader) getByte() (byte, error) {
-	if r.pos >= len(r.buf) {
-		return 0, fmt.Errorf("%w: unexpected eof", ErrInvalidIndexBlob)
-	}
-	b := r.buf[r.pos]
-	r.pos++
-	return b, nil
-}
-
-func (r *binReader) getUvarint() (uint64, error) {
-	v, n := binary.Uvarint(r.buf[r.pos:])
-	if n <= 0 {
-		return 0, fmt.Errorf("%w: invalid uvarint", ErrInvalidIndexBlob)
-	}
-	r.pos += n
-	return v, nil
-}
-
-func (r *binReader) getSvarint() (int64, error) {
-	v, n := binary.Varint(r.buf[r.pos:])
-	if n <= 0 {
-		return 0, fmt.Errorf("%w: invalid svarint", ErrInvalidIndexBlob)
-	}
-	r.pos += n
-	return v, nil
-}
-
-func (r *binReader) getUint16() (uint16, error) {
-	v, err := r.getUvarint()
-	if err != nil || v > math.MaxUint16 {
-		return 0, fmt.Errorf("%w: uint16 out of range", ErrInvalidIndexBlob)
-	}
-	return uint16(v), nil
-}
-
-func (r *binReader) getUint32() (uint32, error) {
-	v, err := r.getUvarint()
-	if err != nil || v > math.MaxUint32 {
-		return 0, fmt.Errorf("%w: uint32 out of range", ErrInvalidIndexBlob)
-	}
-	return uint32(v), nil
-}
-
-func (r *binReader) getBytes(maxLen int) ([]byte, error) {
-	nU, err := r.getUvarint()
-	if err != nil || nU > uint64(maxLen) || nU > uint64(r.remaining()) {
-		return nil, fmt.Errorf("%w: byte slice length out of bounds", ErrInvalidIndexBlob)
-	}
 	if nU == 0 {
-		return nil, nil
+		return nil
 	}
 	out := make([]byte, nU)
 	copy(out, r.buf[r.pos:r.pos+int(nU)])
 	r.pos += int(nU)
-	return out, nil
+	return out
 }
 
-func (r *binReader) getString(maxLen int) (string, error) {
-	nU, err := r.getUvarint()
-	if err != nil || nU > uint64(maxLen) || nU > uint64(r.remaining()) {
-		return "", fmt.Errorf("%w: string length out of bounds", ErrInvalidIndexBlob)
+func (r *binReader) readStr(maxLen int) string {
+	b := r.readBytes(maxLen)
+	if len(b) == 0 {
+		return ""
 	}
-	if nU == 0 {
-		return "", nil
-	}
-	s := string(r.buf[r.pos : r.pos+int(nU)])
-	r.pos += int(nU)
-	return s, nil
+	return string(b)
 }

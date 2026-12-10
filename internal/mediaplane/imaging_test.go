@@ -325,9 +325,9 @@ func TestServeImageRejectsPNGPixelBomb(t *testing.T) {
 		'I', 'H', 'D', 'R',
 		0x00, 0x00, 0x27, 0x10, // width = 10000
 		0x00, 0x00, 0x27, 0x10, // height = 10000
-		0x08,                   // bit depth = 8
-		0x02,                   // color type = RGB
-		0x00, 0x00, 0x00,       // compression, filter, interlace
+		0x08,             // bit depth = 8
+		0x02,             // color type = RGB
+		0x00, 0x00, 0x00, // compression, filter, interlace
 		0x00, 0x00, 0x00, 0x00, // CRC32 filled below
 	}
 	binary.BigEndian.PutUint32(ihdr[len(ihdr)-4:], crc32.ChecksumIEEE(ihdr[12:len(ihdr)-4]))
@@ -506,4 +506,3 @@ func TestDownscaleAreaRowMajorFloat32Accuracy(t *testing.T) {
 		prevG = c.G
 	}
 }
-

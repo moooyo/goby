@@ -15,8 +15,9 @@ import (
 )
 
 var (
-	_ Backend      = (*POSIXBackend)(nil)
-	_ StreamWalker = (*POSIXBackend)(nil)
+	_ Backend        = (*POSIXBackend)(nil)
+	_ StreamWalker   = (*POSIXBackend)(nil)
+	_ SeekableOpener = (*POSIXBackend)(nil)
 )
 
 const (
@@ -172,13 +173,12 @@ func (b *POSIXBackend) OpenRange(ctx context.Context, relPath string, offset, le
 		return f, nil
 	}
 	return &limitedReadCloser{
-		r: io.LimitReader(f, length),
+		r: &io.LimitedReader{R: f, N: length},
 		c: f,
 	}, nil
 }
 
-// OpenReaderAt opens relPath for zero-copy random access via pread(2).
-func (b *POSIXBackend) OpenReaderAt(ctx context.Context, relPath string) (ReaderAtCloser, int64, error) {
+func (b *POSIXBackend) openConfinedFile(ctx context.Context, relPath string) (*os.File, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -201,6 +201,18 @@ func (b *POSIXBackend) OpenReaderAt(ctx context.Context, relPath string) (Reader
 		return nil, 0, fmt.Errorf("%w: %q is a directory", ErrInvalidPath, clean)
 	}
 	return f, info.Size(), nil
+}
+
+// OpenReaderAt opens relPath for zero-copy random access via pread(2).
+func (b *POSIXBackend) OpenReaderAt(ctx context.Context, relPath string) (ReaderAtCloser, int64, error) {
+	return b.openConfinedFile(ctx, relPath)
+}
+
+// OpenSeekable opens a read-only *os.File confined by os.Root and returns its
+// size in bytes. Passing the returned *os.File to http.ServeContent preserves
+// kernel sendfile(2) zero-copy for both full and bounded HTTP 206 byte ranges.
+func (b *POSIXBackend) OpenSeekable(ctx context.Context, relPath string) (ReadSeekCloser, int64, error) {
+	return b.openConfinedFile(ctx, relPath)
 }
 
 // Walk enumerates regular files beneath prefix in deterministic UTF-8 lexical
@@ -749,12 +761,19 @@ func isSkippableWalkError(err error) bool {
 }
 
 type limitedReadCloser struct {
-	r io.Reader
+	r *io.LimitedReader
 	c io.Closer
 }
 
 func (l *limitedReadCloser) Read(p []byte) (int, error) {
 	return l.r.Read(p)
+}
+
+// WriteTo delegates directly to io.Copy(w, l.r) where l.r is *io.LimitedReader
+// over *os.File so net.TCPConn.ReadFrom unwraps *io.LimitedReader and issues
+// kernel sendfile(2) zero-copy without copying through userspace buffers.
+func (l *limitedReadCloser) WriteTo(w io.Writer) (int64, error) {
+	return io.Copy(w, l.r)
 }
 
 func (l *limitedReadCloser) Close() error {

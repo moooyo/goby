@@ -7,41 +7,48 @@ import (
 )
 
 const (
-	ebmlIDHeader             = 0x1A45DFA3
-	ebmlIDDocType            = 0x4282
-	ebmlIDSegment            = 0x18538067
-	ebmlIDSeekHead           = 0x114D9B74
-	ebmlIDSeek               = 0x4DBB
-	ebmlIDSeekID             = 0x53AB
-	ebmlIDSeekPosition       = 0x53AC
-	ebmlIDInfo               = 0x1549A966
-	ebmlIDTimestampScale     = 0x2AD7B1
-	ebmlIDDuration           = 0x4489
-	ebmlIDTracks             = 0x1654AE6B
-	ebmlIDTrackEntry         = 0xAE
-	ebmlIDTrackNumber        = 0xD7
-	ebmlIDTrackType          = 0x83
-	ebmlIDFlagDefault        = 0x88
-	ebmlIDFlagForced         = 0x55AA
-	ebmlIDName               = 0x536E
-	ebmlIDLanguage           = 0x22B59C
-	ebmlIDLanguageBCP47      = 0x22B59D
-	ebmlIDCodecID            = 0x86
-	ebmlIDCodecPrivate       = 0x63A2
-	ebmlIDBlockAddMapping    = 0x41E4
-	ebmlIDContentEncodings   = 0x6D80
-	ebmlIDVideo              = 0xE0
-	ebmlIDFlagInterlaced     = 0x9A
-	ebmlIDPixelWidth         = 0xB0
-	ebmlIDPixelHeight        = 0xBA
-	ebmlIDStereoMode         = 0x53B8
-	ebmlIDColour             = 0x55B0
-	ebmlIDMatrixCoeffs       = 0x55B1
-	ebmlIDTransferChars      = 0x55BA
-	ebmlIDPrimaries          = 0x55BB
-	ebmlIDMaxCLL             = 0x55BC
-	ebmlIDMaxFALL            = 0x55BD
-	ebmlIDMasteringMetadata  = 0x55D0
+	ebmlIDHeader              = 0x1A45DFA3
+	ebmlIDDocType             = 0x4282
+	ebmlIDSegment             = 0x18538067
+	ebmlIDSeekHead            = 0x114D9B74
+	ebmlIDSeek                = 0x4DBB
+	ebmlIDSeekID              = 0x53AB
+	ebmlIDSeekPosition        = 0x53AC
+	ebmlIDInfo                = 0x1549A966
+	ebmlIDTimestampScale      = 0x2AD7B1
+	ebmlIDDuration            = 0x4489
+	ebmlIDTracks              = 0x1654AE6B
+	ebmlIDTrackEntry          = 0xAE
+	ebmlIDTrackNumber         = 0xD7
+	ebmlIDTrackType           = 0x83
+	ebmlIDFlagDefault         = 0x88
+	ebmlIDFlagForced          = 0x55AA
+	ebmlIDName                = 0x536E
+	ebmlIDLanguage            = 0x22B59C
+	ebmlIDLanguageBCP47       = 0x22B59D
+	ebmlIDCodecID             = 0x86
+	ebmlIDCodecPrivate        = 0x63A2
+	ebmlIDBlockAddMapping     = 0x41E4
+	ebmlIDBlockAddIDType      = 0x41E7
+	ebmlIDBlockAddIDExtraData = 0x41ED
+	ebmlIDContentEncodings    = 0x6D80
+	ebmlIDVideo               = 0xE0
+	ebmlIDFlagInterlaced      = 0x9A
+	ebmlIDPixelWidth          = 0xB0
+	ebmlIDPixelHeight         = 0xBA
+	ebmlIDStereoMode          = 0x53B8
+	ebmlIDColour              = 0x55B0
+	ebmlIDMatrixCoeffs        = 0x55B1
+	ebmlIDBitsPerChannel      = 0x55B2
+	ebmlIDTransferChars       = 0x55BA
+	ebmlIDPrimaries           = 0x55BB
+	ebmlIDMaxCLL              = 0x55BC
+	ebmlIDMaxFALL             = 0x55BD
+	ebmlIDMasteringMetadata   = 0x55D0
+
+	mkvBlockAddTypeDVCC      = 0x64766343 // "dvcC"
+	mkvBlockAddTypeDVVC      = 0x64767643 // "dvvC"
+	mkvBlockAddTypeDVWC      = 0x64767743 // "dvwC"
 	ebmlIDAudio              = 0xE1
 	ebmlIDSamplingFreq       = 0xB5
 	ebmlIDOutputSamplingFreq = 0x78B5
@@ -84,7 +91,6 @@ func probeMKV(r io.ReaderAt, fileSize int64) (AssetFacts, bool) {
 		infoPayload        []byte
 		tracksPayload      []byte
 		hasChapters        bool
-		hasAttach          bool
 		seekInfoPos        int64 = -1
 		seekTracksPos      int64 = -1
 		firstClusterOffset int64 = -1
@@ -114,16 +120,16 @@ func probeMKV(r io.ReaderAt, fileSize int64) (AssetFacts, bool) {
 		case ebmlIDChapters:
 			return AssetFacts{}, false
 		case ebmlIDAttachments:
-			return AssetFacts{}, false
+			// Ignore embedded cover-art / font attachments cleanly.
 		case ebmlIDSeekHead:
 			if elSize > maxEBMLBlockBytes {
 				return AssetFacts{}, false
 			}
 			sh, ok := readWindowOrReader(r, buf, payloadOffset, elSize)
-			if !ok || !parseMKVSeekHead(sh, &seekInfoPos, &seekTracksPos, &hasChapters, &hasAttach) {
+			if !ok || !parseMKVSeekHead(sh, &seekInfoPos, &seekTracksPos, &hasChapters) {
 				return AssetFacts{}, false
 			}
-			if hasChapters || hasAttach {
+			if hasChapters {
 				return AssetFacts{}, false
 			}
 		case ebmlIDInfo:
@@ -252,7 +258,7 @@ func parseMKVDocType(data []byte) (string, bool) {
 	}
 }
 
-func parseMKVSeekHead(data []byte, infoPos, tracksPos *int64, hasChapters, hasAttach *bool) bool {
+func parseMKVSeekHead(data []byte, infoPos, tracksPos *int64, hasChapters *bool) bool {
 	return walkEBML(data, func(id uint32, payload []byte) bool {
 		if id != ebmlIDSeek {
 			return true
@@ -290,8 +296,6 @@ func parseMKVSeekHead(data []byte, infoPos, tracksPos *int64, hasChapters, hasAt
 			}
 		case ebmlIDChapters:
 			*hasChapters = true
-		case ebmlIDAttachments:
-			*hasAttach = true
 		}
 		return true
 	})
@@ -337,9 +341,12 @@ func parseMKVTracks(data []byte) ([]StreamFacts, map[uint64]int, bool) {
 		if id != ebmlIDTrackEntry {
 			return true
 		}
-		st, trackNum, needFrame, ok := parseMKVTrackEntry(payload, len(streams))
+		st, trackNum, needFrame, skipped, ok := parseMKVTrackEntry(payload, len(streams))
 		if !ok {
 			return false
+		}
+		if skipped {
+			return true
 		}
 		if needFrame {
 			if trackNum == 0 {
@@ -359,9 +366,40 @@ func parseMKVTracks(data []byte) ([]StreamFacts, map[uint64]int, bool) {
 	return streams, frameTracks, true
 }
 
-func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool) {
+func parseMKVBlockAddMapping(data []byte) (dvProfile int, ok bool) {
 	var (
-		trackNumber   uint64
+		blockAddType uint64
+		extraData    []byte
+	)
+	walkOK := walkEBML(data, func(id uint32, payload []byte) bool {
+		switch id {
+		case ebmlIDBlockAddIDType:
+			v, vok := ebmlUint(payload)
+			if !vok {
+				return false
+			}
+			blockAddType = v
+		case ebmlIDBlockAddIDExtraData:
+			extraData = payload
+		}
+		return true
+	})
+	if !walkOK {
+		return 0, false
+	}
+	switch blockAddType {
+	case mkvBlockAddTypeDVCC, mkvBlockAddTypeDVVC, mkvBlockAddTypeDVWC:
+		prof, dvOK := parseDolbyVisionConfig(extraData)
+		if !dvOK {
+			return 0, false
+		}
+		return prof, true
+	}
+	return 0, true
+}
+
+func parseMKVTrackEntry(data []byte, index int) (stream StreamFacts, trackNumber uint64, needFrame bool, skipped bool, ok bool) {
+	var (
 		trackType     uint64
 		flagDefault   = true
 		flagForced    bool
@@ -372,33 +410,42 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 		codecPrivate  []byte
 		videoPayload  []byte
 		audioPayload  []byte
+		dvProfile     int
 	)
 
-	ok := walkEBML(data, func(id uint32, payload []byte) bool {
+	walkOK := walkEBML(data, func(id uint32, payload []byte) bool {
 		switch id {
-		case ebmlIDBlockAddMapping, ebmlIDContentEncodings:
+		case ebmlIDContentEncodings:
 			return false
+		case ebmlIDBlockAddMapping:
+			prof, mok := parseMKVBlockAddMapping(payload)
+			if !mok {
+				return false
+			}
+			if prof > 0 {
+				dvProfile = prof
+			}
 		case ebmlIDTrackNumber:
-			v, ok := ebmlUint(payload)
-			if !ok {
+			v, vok := ebmlUint(payload)
+			if !vok {
 				return false
 			}
 			trackNumber = v
 		case ebmlIDTrackType:
-			v, ok := ebmlUint(payload)
-			if !ok {
+			v, vok := ebmlUint(payload)
+			if !vok {
 				return false
 			}
 			trackType = v
 		case ebmlIDFlagDefault:
-			v, ok := ebmlUint(payload)
-			if !ok {
+			v, vok := ebmlUint(payload)
+			if !vok {
 				return false
 			}
 			flagDefault = v != 0
 		case ebmlIDFlagForced:
-			v, ok := ebmlUint(payload)
-			if !ok {
+			v, vok := ebmlUint(payload)
+			if !vok {
 				return false
 			}
 			flagForced = v != 0
@@ -419,8 +466,8 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 		}
 		return true
 	})
-	if !ok || codecID == "" {
-		return StreamFacts{}, 0, false, false
+	if !walkOK || codecID == "" {
+		return StreamFacts{}, 0, false, false, false
 	}
 
 	lang := normalizeLanguageTag(language)
@@ -428,7 +475,7 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 		lang = normalizeLanguageTag(languageBCP47)
 	}
 
-	stream := StreamFacts{
+	stream = StreamFacts{
 		Index:     index,
 		Language:  lang,
 		Title:     name,
@@ -438,14 +485,19 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 
 	switch trackType {
 	case 1:
+		// Embedded still-image cover-art video tracks (MJPEG / PNG).
+		if codecID == "V_MJPEG" || codecID == "V_PNG" {
+			return StreamFacts{}, trackNumber, false, true, true
+		}
 		stream.Kind = KindVideo
 		var pixelW, pixelH int
 		var mkvTransfer, mkvSpace string
+		var mkvBitDepth int
 		if len(videoPayload) > 0 {
 			vok := walkEBML(videoPayload, func(vid uint32, vp []byte) bool {
 				switch vid {
 				case ebmlIDFlagInterlaced:
-					if v, ok := ebmlUint(vp); ok {
+					if v, vok := ebmlUint(vp); vok {
 						switch v {
 						case 1:
 							stream.Interlaced = true
@@ -454,44 +506,37 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 						}
 					}
 				case ebmlIDStereoMode:
-					if v, ok := ebmlUint(vp); ok && v > 0 {
+					if v, vok := ebmlUint(vp); vok && v > 0 {
 						return false
 					}
 				case ebmlIDPixelWidth:
-					if v, ok := ebmlUint(vp); ok {
+					if v, vok := ebmlUint(vp); vok {
 						pixelW = int(v)
 					}
 				case ebmlIDPixelHeight:
-					if v, ok := ebmlUint(vp); ok {
+					if v, vok := ebmlUint(vp); vok {
 						pixelH = int(v)
 					}
 				case ebmlIDColour:
 					return walkEBML(vp, func(cid uint32, cp []byte) bool {
 						switch cid {
 						case ebmlIDMaxCLL, ebmlIDMaxFALL, ebmlIDMasteringMetadata:
-							return false
+							// Static HDR10 metadata elements; ignore cleanly.
+							return true
+						case ebmlIDBitsPerChannel:
+							if v, vok := ebmlUint(cp); vok && v > 0 && v <= 16 {
+								mkvBitDepth = int(v)
+							}
 						case ebmlIDTransferChars:
-							if v, ok := ebmlUint(cp); ok {
-								if isHDRTransfer(uint32(v)) {
-									return false
-								}
+							if v, vok := ebmlUint(cp); vok {
 								mkvTransfer = isoColorTransfer(uint32(v))
-								if mkvTransfer == "bt2020-10" || mkvTransfer == "bt2020-12" {
-									return false
-								}
 							}
 						case ebmlIDPrimaries:
-							if v, ok := ebmlUint(cp); ok {
-								if isoColorPrimaries(uint32(v)) == "bt2020" {
-									return false
-								}
-							}
+							// Parsed without bailing on BT.2020.
+							return true
 						case ebmlIDMatrixCoeffs:
-							if v, ok := ebmlUint(cp); ok {
+							if v, vok := ebmlUint(cp); vok {
 								mkvSpace = isoColorSpace(uint32(v))
-								if mkvSpace == "bt2020nc" || mkvSpace == "bt2020c" {
-									return false
-								}
 							}
 						}
 						return true
@@ -500,7 +545,7 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 				return true
 			})
 			if !vok {
-				return StreamFacts{}, 0, false, false
+				return StreamFacts{}, 0, false, false, false
 			}
 		}
 
@@ -516,11 +561,14 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 		case "V_AV1":
 			stream.Codec = "av1"
 			cfg, cfgOK = parseAV1C(codecPrivate)
+		case "V_VP9":
+			stream.Codec = "vp9"
+			cfg, cfgOK = parseMKVVP9CodecPrivate(codecPrivate, mkvBitDepth)
 		default:
-			return StreamFacts{}, 0, false, false
+			return StreamFacts{}, 0, false, false, false
 		}
 		if !cfgOK {
-			return StreamFacts{}, 0, false, false
+			return StreamFacts{}, 0, false, false, false
 		}
 		if pixelW > 0 {
 			stream.Width = pixelW
@@ -533,11 +581,19 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 			stream.Height = cfg.height
 		}
 		if stream.Width <= 0 || stream.Height <= 0 {
-			return StreamFacts{}, 0, false, false
+			return StreamFacts{}, 0, false, false, false
 		}
 		stream.Profile = cfg.profile
-		stream.BitDepth = cfg.bitDepth
+		if cfg.bitDepth > 0 {
+			stream.BitDepth = cfg.bitDepth
+		} else {
+			stream.BitDepth = mkvBitDepth
+		}
 		stream.Chroma = cfg.chroma
+		stream.DVProfile = dvProfile
+		if cfg.interlaced {
+			stream.Interlaced = true
+		}
 		if cfg.colorTransfer != "" {
 			stream.ColorTransfer = cfg.colorTransfer
 		} else {
@@ -548,7 +604,7 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 		} else {
 			stream.ColorSpace = mkvSpace
 		}
-		return stream, trackNumber, false, true
+		return stream, trackNumber, false, false, true
 
 	case 2:
 		stream.Kind = KindAudio
@@ -558,22 +614,22 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 			aok := walkEBML(audioPayload, func(aid uint32, ap []byte) bool {
 				switch aid {
 				case ebmlIDSamplingFreq:
-					if v, ok := ebmlFloat(ap); ok {
+					if v, vok := ebmlFloat(ap); vok {
 						sampleRate = v
 					}
 				case ebmlIDOutputSamplingFreq:
-					if v, ok := ebmlFloat(ap); ok {
+					if v, vok := ebmlFloat(ap); vok {
 						outSampleRate = v
 					}
 				case ebmlIDChannels:
-					if v, ok := ebmlUint(ap); ok && v > 0 {
+					if v, vok := ebmlUint(ap); vok && v > 0 {
 						channels = int(v)
 					}
 				}
 				return true
 			})
 			if !aok {
-				return StreamFacts{}, 0, false, false
+				return StreamFacts{}, 0, false, false, false
 			}
 		}
 		if outSampleRate > 0 {
@@ -584,11 +640,11 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 		case "A_AAC":
 			stream.Codec = "aac"
 			if len(codecPrivate) < 2 {
-				return StreamFacts{}, 0, false, false
+				return StreamFacts{}, 0, false, false, false
 			}
-			prof, sr, ch, ok := parseAACAudioSpecificConfig(codecPrivate)
-			if !ok {
-				return StreamFacts{}, 0, false, false
+			prof, sr, ch, aok := parseAACAudioSpecificConfig(codecPrivate)
+			if !aok {
+				return StreamFacts{}, 0, false, false, false
 			}
 			stream.Profile = prof
 			if sr > 0 {
@@ -610,9 +666,9 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 			stream.Codec = "opus"
 			sampleRate = 48000
 			if len(codecPrivate) > 0 {
-				ch, _, lay, ok := parseOpusHeadHeader(codecPrivate)
-				if !ok {
-					return StreamFacts{}, 0, false, false
+				ch, _, lay, ook := parseOpusHeadHeader(codecPrivate)
+				if !ook {
+					return StreamFacts{}, 0, false, false, false
 				}
 				channels = ch
 				layout = lay
@@ -620,18 +676,18 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 				layout = oggVorbisChannelLayout(channels)
 			}
 		case "A_VORBIS":
-			sr, ch, lay, ok := parseMKVVorbisCodecPrivate(codecPrivate)
-			if !ok {
-				return StreamFacts{}, 0, false, false
+			sr, ch, lay, vok := parseMKVVorbisCodecPrivate(codecPrivate)
+			if !vok {
+				return StreamFacts{}, 0, false, false, false
 			}
 			stream.Codec = "vorbis"
 			sampleRate = float64(sr)
 			channels = ch
 			layout = lay
 		case "A_ALAC":
-			sr, ch, bd, lay, ok := parseALACConfig(codecPrivate, false)
-			if !ok {
-				return StreamFacts{}, 0, false, false
+			sr, ch, bd, lay, aok := parseALACConfig(codecPrivate, false)
+			if !aok {
+				return StreamFacts{}, 0, false, false, false
 			}
 			stream.Codec = "alac"
 			stream.BitDepth = bd
@@ -639,9 +695,9 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 			channels = ch
 			layout = lay
 		case "A_FLAC":
-			sr, ch, bd, lay, ok := parseFLACStreamInfo(codecPrivate, false)
-			if !ok {
-				return StreamFacts{}, 0, false, false
+			sr, ch, bd, lay, fok := parseFLACStreamInfo(codecPrivate, false)
+			if !fok {
+				return StreamFacts{}, 0, false, false, false
 			}
 			stream.Codec = "flac"
 			stream.BitDepth = bd
@@ -650,21 +706,21 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 			layout = lay
 		case "A_AC3":
 			stream.Codec = "ac3"
-			return stream, trackNumber, true, true
+			return stream, trackNumber, true, false, true
 		case "A_EAC3":
 			stream.Codec = "eac3"
-			return stream, trackNumber, true, true
+			return stream, trackNumber, true, false, true
 		case "A_DTS":
 			stream.Codec = "dts"
-			return stream, trackNumber, true, true
+			return stream, trackNumber, true, false, true
 		case "A_MPEG/L3":
 			stream.Codec = "mp3"
-			return stream, trackNumber, true, true
+			return stream, trackNumber, true, false, true
 		default:
-			return StreamFacts{}, 0, false, false
+			return StreamFacts{}, 0, false, false, false
 		}
 		if sampleRate <= 0 || channels <= 0 {
-			return StreamFacts{}, 0, false, false
+			return StreamFacts{}, 0, false, false, false
 		}
 		stream.SampleRate = int(math.Round(sampleRate))
 		stream.Channels = channels
@@ -672,7 +728,7 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 			layout = defaultChannelLayout(channels)
 		}
 		stream.ChannelLayout = layout
-		return stream, trackNumber, false, stream.ChannelLayout != ""
+		return stream, trackNumber, false, false, stream.ChannelLayout != ""
 
 	case 0x11:
 		stream.Kind = KindSubtitle
@@ -688,12 +744,12 @@ func parseMKVTrackEntry(data []byte, index int) (StreamFacts, uint64, bool, bool
 		case "S_VOBSUB":
 			stream.Codec = "dvd_subtitle"
 		default:
-			return StreamFacts{}, 0, false, false
+			return StreamFacts{}, 0, false, false, false
 		}
-		return stream, trackNumber, false, true
+		return stream, trackNumber, false, false, true
 
 	default:
-		return StreamFacts{}, 0, false, false
+		return StreamFacts{}, 0, false, false, false
 	}
 }
 

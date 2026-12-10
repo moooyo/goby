@@ -6,6 +6,11 @@ import (
 	"math"
 )
 
+type mp4Span struct {
+	offset int64
+	size   int64
+}
+
 func probeMP4(r io.ReaderAt, fileSize int64) (AssetFacts, bool) {
 	var (
 		moovOffset int64
@@ -15,6 +20,7 @@ func probeMP4(r io.ReaderAt, fileSize int64) (AssetFacts, bool) {
 		container  = "mp4"
 		offset     int64
 		hdr        [16]byte
+		moofSpans  []mp4Span
 	)
 
 	for offset+8 <= fileSize {
@@ -49,8 +55,14 @@ func probeMP4(r io.ReaderAt, fileSize int64) (AssetFacts, bool) {
 					container = "mov"
 				}
 			}
-		case "moof", "mfra":
-			return AssetFacts{}, false
+		case "moof":
+			payloadSize := boxSize - headerLen
+			if payloadSize > 0 && len(moofSpans) < maxMoofScanBoxes {
+				moofSpans = append(moofSpans, mp4Span{
+					offset: offset + headerLen,
+					size:   payloadSize,
+				})
+			}
 		case "moov":
 			if foundMoov {
 				return AssetFacts{}, false
@@ -73,7 +85,7 @@ func probeMP4(r io.ReaderAt, fileSize int64) (AssetFacts, bool) {
 	if !readFullAt(r, moov, moovOffset) {
 		return AssetFacts{}, false
 	}
-	return parseMP4Moov(moov, fileSize, container)
+	return parseMP4Moov(moov, r, moofSpans, fileSize, container)
 }
 
 type mp4Box struct {
@@ -111,20 +123,32 @@ func walkMP4Boxes(data []byte, fn func(box mp4Box) bool) bool {
 	return true
 }
 
-func parseMP4Moov(moov []byte, fileSize int64, container string) (AssetFacts, bool) {
+func parseMP4Moov(moov []byte, r io.ReaderAt, moofSpans []mp4Span, fileSize int64, container string) (AssetFacts, bool) {
 	var (
 		movieTimescale uint32
 		movieDuration  uint64
+		mehdDuration   uint64
 		hasMVHD        bool
 		streams        []StreamFacts
 		hasChapters    bool
 	)
 	altGroupCounts := make(map[uint16]int)
+	trackTimescales := make(map[uint32]uint32)
+	trexDefaultDur := make(map[uint32]uint32)
 
 	ok := walkMP4Boxes(moov, func(box mp4Box) bool {
 		switch box.typ {
 		case "mvex":
-			return false
+			dur, defaults, ok := parseMP4MVEX(box.payload)
+			if !ok {
+				return false
+			}
+			if dur > 0 {
+				mehdDuration = dur
+			}
+			for tid, defDur := range defaults {
+				trexDefaultDur[tid] = defDur
+			}
 		case "mvhd":
 			ts, dur, ok := parseMP4MVHD(box.payload)
 			if !ok {
@@ -132,9 +156,12 @@ func parseMP4Moov(moov []byte, fileSize int64, container string) (AssetFacts, bo
 			}
 			movieTimescale, movieDuration, hasMVHD = ts, dur, true
 		case "trak":
-			st, ag, ok := parseMP4Trak(box.payload, len(streams))
+			st, trackID, mdhdTS, ag, skipped, ok := parseMP4Trak(box.payload, len(streams))
 			if !ok {
 				return false
+			}
+			if skipped {
+				return true
 			}
 			if ag != 0 {
 				altGroupCounts[ag]++
@@ -142,26 +169,38 @@ func parseMP4Moov(moov []byte, fileSize int64, container string) (AssetFacts, bo
 					return false
 				}
 			}
+			if trackID > 0 && mdhdTS > 0 {
+				trackTimescales[trackID] = mdhdTS
+			}
 			streams = append(streams, st)
 		case "udta":
-			if mp4ContainsBoxRecursive(box.payload, "chpl") || mp4ContainsBoxRecursive(box.payload, "covr") {
+			if mp4ContainsBoxRecursive(box.payload, "chpl") {
 				hasChapters = true
 				return false
 			}
 		case "meta":
-			inner, ok := mp4MetaInner(box.payload)
-			if !ok || mp4ContainsBoxRecursive(inner, "chpl") || mp4ContainsBoxRecursive(inner, "covr") {
+			if inner, ok := mp4MetaInner(box.payload); ok && mp4ContainsBoxRecursive(inner, "chpl") {
 				hasChapters = true
 				return false
 			}
 		}
 		return true
 	})
-	if !ok || !hasMVHD || hasChapters || len(streams) == 0 || movieTimescale == 0 || movieDuration == 0 {
+	if !ok || !hasMVHD || hasChapters || len(streams) == 0 || movieTimescale == 0 {
 		return AssetFacts{}, false
 	}
 
-	durationMS, ok := msFromRatio(int64(movieDuration), int64(movieTimescale))
+	var durationMS int64
+	switch {
+	case movieDuration > 0:
+		durationMS, ok = msFromRatio(int64(movieDuration), int64(movieTimescale))
+	case mehdDuration > 0:
+		durationMS, ok = msFromRatio(int64(mehdDuration), int64(movieTimescale))
+	case len(moofSpans) > 0:
+		durationMS, ok = scanMP4MoofDurationMS(r, moofSpans, trackTimescales, trexDefaultDur)
+	default:
+		ok = false
+	}
 	if !ok || durationMS <= 0 {
 		return AssetFacts{}, false
 	}
@@ -174,6 +213,161 @@ func parseMP4Moov(moov []byte, fileSize int64, container string) (AssetFacts, bo
 		Streams:     streams,
 		Chapters:    []ChapterFacts{},
 	}, true
+}
+
+func parseMP4MVEX(mvex []byte) (mehdDuration uint64, trexDefaults map[uint32]uint32, ok bool) {
+	trexDefaults = make(map[uint32]uint32)
+	ok = walkMP4Boxes(mvex, func(box mp4Box) bool {
+		switch box.typ {
+		case "mehd":
+			if len(box.payload) < 8 {
+				return false
+			}
+			switch box.payload[0] {
+			case 0:
+				mehdDuration = uint64(binary.BigEndian.Uint32(box.payload[4:8]))
+			case 1:
+				if len(box.payload) < 12 {
+					return false
+				}
+				mehdDuration = binary.BigEndian.Uint64(box.payload[4:12])
+			default:
+				return false
+			}
+		case "trex":
+			if len(box.payload) < 24 {
+				return false
+			}
+			trackID := binary.BigEndian.Uint32(box.payload[4:8])
+			defaultDur := binary.BigEndian.Uint32(box.payload[12:16])
+			if trackID > 0 {
+				trexDefaults[trackID] = defaultDur
+			}
+		}
+		return true
+	})
+	return mehdDuration, trexDefaults, ok
+}
+
+func scanMP4MoofDurationMS(
+	r io.ReaderAt,
+	spans []mp4Span,
+	trackTimescales map[uint32]uint32,
+	trexDefaultDur map[uint32]uint32,
+) (int64, bool) {
+	var totalRead int64
+	trackTicks := make(map[uint32]uint64, len(trackTimescales))
+
+	for _, sp := range spans {
+		if sp.size <= 0 || sp.size > maxMoovBytes || totalRead+sp.size > maxMoofScanBytes {
+			return 0, false
+		}
+		buf := make([]byte, sp.size)
+		if !readFullAt(r, buf, sp.offset) {
+			return 0, false
+		}
+		totalRead += sp.size
+
+		ok := walkMP4Boxes(buf, func(box mp4Box) bool {
+			if box.typ != "traf" {
+				return true
+			}
+			var (
+				trackID    uint32
+				hasTFHD    bool
+				defaultDur uint32
+				hasDefDur  bool
+				trafTicks  uint64
+			)
+			tOK := walkMP4Boxes(box.payload, func(tb mp4Box) bool {
+				switch tb.typ {
+				case "tfhd":
+					if len(tb.payload) < 8 {
+						return false
+					}
+					flags := uint32(tb.payload[1])<<16 | uint32(tb.payload[2])<<8 | uint32(tb.payload[3])
+					trackID = binary.BigEndian.Uint32(tb.payload[4:8])
+					hasTFHD = true
+					pos := 8
+					if (flags & 0x000001) != 0 {
+						pos += 8 // base_data_offset
+					}
+					if (flags & 0x000002) != 0 {
+						pos += 4 // sample_description_index
+					}
+					if (flags & 0x000008) != 0 {
+						if pos+4 > len(tb.payload) {
+							return false
+						}
+						defaultDur = binary.BigEndian.Uint32(tb.payload[pos : pos+4])
+						hasDefDur = true
+					}
+				case "trun":
+					if len(tb.payload) < 8 {
+						return false
+					}
+					flags := uint32(tb.payload[1])<<16 | uint32(tb.payload[2])<<8 | uint32(tb.payload[3])
+					sampleCount := binary.BigEndian.Uint32(tb.payload[4:8])
+					pos := 8
+					if (flags & 0x000001) != 0 {
+						pos += 4 // data_offset
+					}
+					if (flags & 0x000004) != 0 {
+						pos += 4 // first_sample_flags
+					}
+					hasSampleDur := (flags & 0x000100) != 0
+					if hasSampleDur {
+						stride := 4
+						if (flags & 0x000200) != 0 {
+							stride += 4
+						}
+						if (flags & 0x000400) != 0 {
+							stride += 4
+						}
+						if (flags & 0x000800) != 0 {
+							stride += 4
+						}
+						if uint64(pos)+uint64(sampleCount)*uint64(stride) > uint64(len(tb.payload)) {
+							return false
+						}
+						for i := uint32(0); i < sampleCount; i++ {
+							trafTicks += uint64(binary.BigEndian.Uint32(tb.payload[pos : pos+4]))
+							pos += stride
+						}
+					} else {
+						effDur := defaultDur
+						if !hasDefDur {
+							effDur = trexDefaultDur[trackID]
+						}
+						trafTicks += uint64(sampleCount) * uint64(effDur)
+					}
+				}
+				return true
+			})
+			if !tOK {
+				return false
+			}
+			if hasTFHD && trafTicks > 0 {
+				trackTicks[trackID] += trafTicks
+			}
+			return true
+		})
+		if !ok {
+			return 0, false
+		}
+	}
+
+	var maxMS int64
+	for tid, ticks := range trackTicks {
+		ts := trackTimescales[tid]
+		if ts == 0 || ticks == 0 || ticks > math.MaxInt64 {
+			continue
+		}
+		if ms, ok := msFromRatio(int64(ticks), int64(ts)); ok && ms > maxMS {
+			maxMS = ms
+		}
+	}
+	return maxMS, maxMS > 0
 }
 
 func mp4MetaInner(payload []byte) ([]byte, bool) {
@@ -231,28 +425,26 @@ func parseMP4MVHD(b []byte) (timescale uint32, duration uint64, ok bool) {
 	}
 }
 
-func parseMP4Trak(trak []byte, index int) (StreamFacts, uint16, bool) {
+func parseMP4Trak(trak []byte, index int) (stream StreamFacts, trackID uint32, mdhdTimescale uint32, altGroup uint16, skipped bool, ok bool) {
 	var (
-		hasTKHD       bool
-		trackEnabled  bool
-		altGroup      uint16
-		tkhdWidth     int
-		tkhdHeight    int
-		hasMDIA       bool
-		mdhdTimescale uint32
-		language      string
-		handlerType   string
-		stblPayload   []byte
+		hasTKHD      bool
+		trackEnabled bool
+		tkhdWidth    int
+		tkhdHeight   int
+		hasMDIA      bool
+		language     string
+		handlerType  string
+		stblPayload  []byte
 	)
 
-	ok := walkMP4Boxes(trak, func(box mp4Box) bool {
+	walkOK := walkMP4Boxes(trak, func(box mp4Box) bool {
 		switch box.typ {
 		case "tkhd":
-			enabled, ag, w, h, rotated, ok := parseMP4TKHD(box.payload)
-			if !ok || rotated {
+			tid, enabled, ag, w, h, rotated, tok := parseMP4TKHD(box.payload)
+			if !tok || rotated {
 				return false
 			}
-			hasTKHD, trackEnabled, altGroup, tkhdWidth, tkhdHeight = true, enabled, ag, w, h
+			hasTKHD, trackID, trackEnabled, altGroup, tkhdWidth, tkhdHeight = true, tid, enabled, ag, w, h
 		case "edts":
 			if !validateMP4Edts(box.payload) {
 				return false
@@ -264,8 +456,8 @@ func parseMP4Trak(trak []byte, index int) (StreamFacts, uint16, bool) {
 			return walkMP4Boxes(box.payload, func(mb mp4Box) bool {
 				switch mb.typ {
 				case "mdhd":
-					ts, lang, ok := parseMP4MDHD(mb.payload)
-					if !ok {
+					ts, lang, mok := parseMP4MDHD(mb.payload)
+					if !mok {
 						return false
 					}
 					mdhdTimescale, language = ts, lang
@@ -287,8 +479,8 @@ func parseMP4Trak(trak []byte, index int) (StreamFacts, uint16, bool) {
 		}
 		return true
 	})
-	if !ok || !hasTKHD || !hasMDIA || len(stblPayload) == 0 || mdhdTimescale == 0 {
-		return StreamFacts{}, 0, false
+	if !walkOK || !hasTKHD || !hasMDIA || len(stblPayload) == 0 || mdhdTimescale == 0 {
+		return StreamFacts{}, 0, 0, 0, false, false
 	}
 
 	var kind string
@@ -300,12 +492,12 @@ func parseMP4Trak(trak []byte, index int) (StreamFacts, uint16, bool) {
 	case "sbtl", "text":
 		kind = KindSubtitle
 	default:
-		return StreamFacts{}, 0, false
+		return StreamFacts{}, 0, 0, 0, false, false
 	}
 
 	var stsdPayload []byte
 	var hasSTZ2 bool
-	ok = walkMP4Boxes(stblPayload, func(box mp4Box) bool {
+	walkOK = walkMP4Boxes(stblPayload, func(box mp4Box) bool {
 		switch box.typ {
 		case "stsd":
 			stsdPayload = box.payload
@@ -315,19 +507,23 @@ func parseMP4Trak(trak []byte, index int) (StreamFacts, uint16, bool) {
 		}
 		return true
 	})
-	if !ok || hasSTZ2 || len(stsdPayload) < 16 {
-		return StreamFacts{}, 0, false
+	if !walkOK || hasSTZ2 || len(stsdPayload) < 16 {
+		return StreamFacts{}, 0, 0, 0, false, false
 	}
 
-	stream := StreamFacts{
+	stream = StreamFacts{
 		Index:     index,
 		Kind:      kind,
 		Language:  normalizeLanguageTag(language),
 		IsDefault: trackEnabled,
 	}
 
-	if !parseMP4STSD(stsdPayload, kind, &stream) {
-		return StreamFacts{}, 0, false
+	stsdSkipped, stsdOK := parseMP4STSD(stsdPayload, kind, &stream)
+	if !stsdOK {
+		return StreamFacts{}, 0, 0, 0, false, false
+	}
+	if stsdSkipped {
+		return StreamFacts{}, trackID, mdhdTimescale, altGroup, true, true
 	}
 
 	if kind == KindVideo {
@@ -338,30 +534,32 @@ func parseMP4Trak(trak []byte, index int) (StreamFacts, uint16, bool) {
 			stream.Height = tkhdHeight
 		}
 		if stream.Width <= 0 || stream.Height <= 0 {
-			return StreamFacts{}, 0, false
+			return StreamFacts{}, 0, 0, 0, false, false
 		}
 	}
 
-	return stream, altGroup, true
+	return stream, trackID, mdhdTimescale, altGroup, false, true
 }
 
-func parseMP4TKHD(b []byte) (enabled bool, altGroup uint16, width, height int, rotated bool, ok bool) {
+func parseMP4TKHD(b []byte) (trackID uint32, enabled bool, altGroup uint16, width, height int, rotated bool, ok bool) {
 	if len(b) < 84 {
-		return false, 0, 0, 0, false, false
+		return 0, false, 0, 0, 0, false, false
 	}
 	flags := uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
 	enabled = (flags & 0x01) != 0
 	var base int
 	switch b[0] {
 	case 0:
+		trackID = binary.BigEndian.Uint32(b[12:16])
 		base = 32
 	case 1:
 		if len(b) < 96 {
-			return false, 0, 0, 0, false, false
+			return 0, false, 0, 0, 0, false, false
 		}
+		trackID = binary.BigEndian.Uint32(b[20:24])
 		base = 44
 	default:
-		return false, 0, 0, 0, false, false
+		return 0, false, 0, 0, 0, false, false
 	}
 	altGroup = binary.BigEndian.Uint16(b[base+2 : base+4])
 	mOff := base + 8
@@ -374,7 +572,7 @@ func parseMP4TKHD(b []byte) (enabled bool, altGroup uint16, width, height int, r
 	}
 	width = int(binary.BigEndian.Uint32(b[mOff+36:mOff+40]) >> 16)
 	height = int(binary.BigEndian.Uint32(b[mOff+40:mOff+44]) >> 16)
-	return enabled, altGroup, width, height, rotated, true
+	return trackID, enabled, altGroup, width, height, rotated, true
 }
 
 func validateMP4Edts(edts []byte) bool {
@@ -456,40 +654,124 @@ func parseMP4MDHD(b []byte) (timescale uint32, lang string, ok bool) {
 	return timescale, lang, true
 }
 
-func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
-	if len(b) < 16 {
+func isMP4CoverArtESDS(payload []byte) bool {
+	if len(payload) < 8 {
 		return false
+	}
+	b := payload[4:]
+	pos := 0
+	readLen := func() (int, bool) {
+		val := 0
+		for i := 0; i < 4; i++ {
+			if pos >= len(b) {
+				return 0, false
+			}
+			cur := b[pos]
+			pos++
+			val = (val << 7) | int(cur&0x7f)
+			if (cur & 0x80) == 0 {
+				return val, true
+			}
+		}
+		return val, true
+	}
+	if pos >= len(b) || b[pos] != 0x03 {
+		return false
+	}
+	pos++
+	if _, ok := readLen(); !ok || pos+3 > len(b) {
+		return false
+	}
+	flags := b[pos+2]
+	pos += 3
+	if (flags & 0x80) != 0 {
+		pos += 2
+	}
+	if (flags & 0x40) != 0 {
+		if pos >= len(b) {
+			return false
+		}
+		pos += 1 + int(b[pos])
+	}
+	if (flags & 0x20) != 0 {
+		pos += 2
+	}
+	if pos >= len(b) || b[pos] != 0x04 {
+		return false
+	}
+	pos++
+	if _, ok := readLen(); !ok || pos+1 > len(b) {
+		return false
+	}
+	// 0x6C = JPEG / MJPEG, 0x6D = PNG
+	return b[pos] == 0x6C || b[pos] == 0x6D
+}
+
+func parseMP4STSD(b []byte, kind string, stream *StreamFacts) (skipped bool, ok bool) {
+	if len(b) < 16 {
+		return false, false
 	}
 	entryCount := binary.BigEndian.Uint32(b[4:8])
 	if entryCount != 1 {
-		return false
+		return false, false
 	}
 	entrySize := int(binary.BigEndian.Uint32(b[8:12]))
 	fourCC := string(b[12:16])
 	if entrySize < 8 || 8+entrySize > len(b) {
-		return false
+		return false, false
 	}
 	entry := b[16 : 8+entrySize]
 
 	switch kind {
 	case KindVideo:
+		if fourCC == "encv" {
+			return false, false
+		}
+		// Embedded still-image cover-art tracks (MJPEG / PNG / GIF / TIFF).
 		switch fourCC {
-		case "dvh1", "dvhe", "dva1", "dvav", "dav1", "encv":
-			return false
+		case "jpeg", "mjpa", "mjpb", "png ", "gif ", "tiff":
+			return true, true
 		}
 		if len(entry) < 78 {
-			return false
+			return false, false
 		}
 		stream.Width = int(binary.BigEndian.Uint16(entry[24:26]))
 		stream.Height = int(binary.BigEndian.Uint16(entry[26:28]))
 		children := entry[78:]
+		if fourCC == "mp4v" {
+			isCover := false
+			walkMP4Boxes(children, func(child mp4Box) bool {
+				if child.typ == "esds" && isMP4CoverArtESDS(child.payload) {
+					isCover = true
+					return false
+				}
+				return true
+			})
+			if isCover {
+				return true, true
+			}
+			return false, false
+		}
 		var cfg parsedVideoConfig
 		var hasCfg bool
 		var colrTransfer, colrSpace string
-		ok := walkMP4Boxes(children, func(child mp4Box) bool {
+		var dvProfile int
+		isDVFourCC := fourCC == "dvh1" || fourCC == "dvhe" || fourCC == "dvHE" ||
+			fourCC == "dva1" || fourCC == "dvav" || fourCC == "dav1"
+
+		walkOK := walkMP4Boxes(children, func(child mp4Box) bool {
 			switch child.typ {
-			case "dvcC", "dvvC", "dvwC", "mdcv", "clli", "sinf":
+			case "sinf":
 				return false
+			case "mdcv", "clli":
+				// HDR10 static mastering display / content light level metadata.
+				return true
+			case "dvcC", "dvvC", "dvwC":
+				prof, dvOK := parseDolbyVisionConfig(child.payload)
+				if !dvOK {
+					return false
+				}
+				dvProfile = prof
 			case "fiel":
 				if len(child.payload) < 1 {
 					return false
@@ -504,45 +786,37 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 				}
 			case "colr":
 				if len(child.payload) >= 10 && string(child.payload[0:4]) == "nclx" {
-					prim := uint32(binary.BigEndian.Uint16(child.payload[4:6]))
 					trc := uint32(binary.BigEndian.Uint16(child.payload[6:8]))
 					mat := uint32(binary.BigEndian.Uint16(child.payload[8:10]))
-					if isHDRTransfer(trc) {
-						return false
-					}
-					pName := isoColorPrimaries(prim)
 					colrTransfer = isoColorTransfer(trc)
 					colrSpace = isoColorSpace(mat)
-					if isBT2020OrHDRColor(pName, colrTransfer, colrSpace) {
-						return false
-					}
 				}
 			case "avcC":
-				if fourCC != "avc1" && fourCC != "avc3" {
+				if fourCC != "avc1" && fourCC != "avc3" && fourCC != "dva1" && fourCC != "dvav" {
 					return false
 				}
-				c, ok := parseAVCC(child.payload)
-				if !ok {
+				c, cok := parseAVCC(child.payload)
+				if !cok {
 					return false
 				}
 				cfg, hasCfg = c, true
 				stream.Codec = "h264"
 			case "hvcC":
-				if fourCC != "hvc1" && fourCC != "hev1" {
+				if fourCC != "hvc1" && fourCC != "hev1" && fourCC != "dvh1" && fourCC != "dvhe" && fourCC != "dvHE" {
 					return false
 				}
-				c, ok := parseHVCC(child.payload)
-				if !ok {
+				c, cok := parseHVCC(child.payload)
+				if !cok {
 					return false
 				}
 				cfg, hasCfg = c, true
 				stream.Codec = "hevc"
 			case "av1C":
-				if fourCC != "av01" {
+				if fourCC != "av01" && fourCC != "dav1" {
 					return false
 				}
-				c, ok := parseAV1C(child.payload)
-				if !ok {
+				c, cok := parseAV1C(child.payload)
+				if !cok {
 					return false
 				}
 				cfg, hasCfg = c, true
@@ -551,8 +825,8 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 				if fourCC != "vp09" {
 					return false
 				}
-				c, ok := parseVPCC(child.payload)
-				if !ok {
+				c, cok := parseVPCC(child.payload)
+				if !cok {
 					return false
 				}
 				cfg, hasCfg = c, true
@@ -560,12 +834,19 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 			}
 			return true
 		})
-		if !ok || !hasCfg {
-			return false
+		if !walkOK || !hasCfg {
+			return false, false
+		}
+		if isDVFourCC && dvProfile == 0 {
+			return false, false
 		}
 		stream.Profile = cfg.profile
 		stream.BitDepth = cfg.bitDepth
 		stream.Chroma = cfg.chroma
+		stream.DVProfile = dvProfile
+		if cfg.interlaced {
+			stream.Interlaced = true
+		}
 		if cfg.colorTransfer != "" {
 			stream.ColorTransfer = cfg.colorTransfer
 		} else {
@@ -576,14 +857,14 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 		} else {
 			stream.ColorSpace = colrSpace
 		}
-		return true
+		return false, true
 
 	case KindAudio:
 		if fourCC == "enca" {
-			return false
+			return false, false
 		}
 		if len(entry) < 28 {
-			return false
+			return false, false
 		}
 		soundVersion := binary.BigEndian.Uint16(entry[8:10])
 		channels := int(binary.BigEndian.Uint16(entry[16:18]))
@@ -595,7 +876,7 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 			childOff = 44
 		case 2:
 			if len(entry) < 64 {
-				return false
+				return false, false
 			}
 			if srBits := binary.BigEndian.Uint64(entry[28:36]); srBits != 0 {
 				if sr := math.Float64frombits(srBits); sr > 0 && !math.IsNaN(sr) && !math.IsInf(sr, 0) {
@@ -607,23 +888,23 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 			}
 			childOff = 64
 		default:
-			return false
+			return false, false
 		}
 		if childOff > len(entry) {
-			return false
+			return false, false
 		}
 		children := entry[childOff:]
 		var layout string
 		switch fourCC {
 		case "mp4a":
 			var parsed bool
-			ok := walkMP4Boxes(children, func(child mp4Box) bool {
+			walkOK := walkMP4Boxes(children, func(child mp4Box) bool {
 				if child.typ == "sinf" {
 					return false
 				}
 				if child.typ == "esds" {
-					codec, prof, sr, ch, ok := parseMP4ESDS(child.payload)
-					if !ok {
+					codec, prof, sr, ch, eok := parseMP4ESDS(child.payload)
+					if !eok {
 						return false
 					}
 					stream.Codec = codec
@@ -638,18 +919,18 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 				}
 				return true
 			})
-			if !ok || !parsed {
-				return false
+			if !walkOK || !parsed {
+				return false, false
 			}
 		case "ac-3":
 			var parsed bool
-			ok := walkMP4Boxes(children, func(child mp4Box) bool {
+			walkOK := walkMP4Boxes(children, func(child mp4Box) bool {
 				if child.typ == "sinf" {
 					return false
 				}
 				if child.typ == "dac3" {
-					sr, ch, lay, ok := parseAC3DAC3(child.payload)
-					if !ok {
+					sr, ch, lay, aok := parseAC3DAC3(child.payload)
+					if !aok {
 						return false
 					}
 					stream.Codec = "ac3"
@@ -658,18 +939,18 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 				}
 				return true
 			})
-			if !ok || !parsed {
-				return false
+			if !walkOK || !parsed {
+				return false, false
 			}
 		case "ec-3":
 			var parsed bool
-			ok := walkMP4Boxes(children, func(child mp4Box) bool {
+			walkOK := walkMP4Boxes(children, func(child mp4Box) bool {
 				if child.typ == "sinf" {
 					return false
 				}
 				if child.typ == "dec3" {
-					sr, ch, lay, ok := parseEAC3DEC3(child.payload)
-					if !ok {
+					sr, ch, lay, eok := parseEAC3DEC3(child.payload)
+					if !eok {
 						return false
 					}
 					stream.Codec = "eac3"
@@ -678,18 +959,18 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 				}
 				return true
 			})
-			if !ok || !parsed {
-				return false
+			if !walkOK || !parsed {
+				return false, false
 			}
 		case "fLaC":
 			var parsed bool
-			ok := walkMP4Boxes(children, func(child mp4Box) bool {
+			walkOK := walkMP4Boxes(children, func(child mp4Box) bool {
 				if child.typ == "sinf" {
 					return false
 				}
 				if child.typ == "dfLa" {
-					sr, ch, bd, lay, ok := parseFLACStreamInfo(child.payload, true)
-					if !ok {
+					sr, ch, bd, lay, fok := parseFLACStreamInfo(child.payload, true)
+					if !fok {
 						return false
 					}
 					stream.Codec = "flac"
@@ -699,18 +980,18 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 				}
 				return true
 			})
-			if !ok || !parsed {
-				return false
+			if !walkOK || !parsed {
+				return false, false
 			}
 		case "alac":
 			var parsed bool
-			ok := walkMP4Boxes(children, func(child mp4Box) bool {
+			walkOK := walkMP4Boxes(children, func(child mp4Box) bool {
 				if child.typ == "sinf" {
 					return false
 				}
 				if child.typ == "alac" {
-					sr, ch, bd, lay, ok := parseALACConfig(child.payload, true)
-					if !ok {
+					sr, ch, bd, lay, aok := parseALACConfig(child.payload, true)
+					if !aok {
 						return false
 					}
 					stream.Codec = "alac"
@@ -720,13 +1001,13 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 				}
 				return true
 			})
-			if !ok || !parsed {
-				return false
+			if !walkOK || !parsed {
+				return false, false
 			}
 		case "Opus":
 			stream.Codec = "opus"
 			sampleRate = 48000
-			ok := walkMP4Boxes(children, func(child mp4Box) bool {
+			walkOK := walkMP4Boxes(children, func(child mp4Box) bool {
 				if child.typ == "sinf" {
 					return false
 				}
@@ -738,15 +1019,15 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 				}
 				return true
 			})
-			if !ok {
-				return false
+			if !walkOK {
+				return false, false
 			}
 			layout = oggVorbisChannelLayout(channels)
 		default:
-			return false
+			return false, false
 		}
 		if sampleRate <= 0 || channels <= 0 {
-			return false
+			return false, false
 		}
 		stream.SampleRate = sampleRate
 		stream.Channels = channels
@@ -754,16 +1035,16 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) bool {
 			layout = defaultChannelLayout(channels)
 		}
 		stream.ChannelLayout = layout
-		return stream.ChannelLayout != ""
+		return false, stream.ChannelLayout != ""
 
 	case KindSubtitle:
 		if fourCC == "tx3g" {
 			stream.Codec = "mov_text"
-			return true
+			return false, true
 		}
-		return false
+		return false, false
 	}
-	return false
+	return false, false
 }
 
 func parseMP4ESDS(payload []byte) (codec, profile string, sampleRate, channels int, ok bool) {

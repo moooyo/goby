@@ -10,44 +10,19 @@ type boxWriter struct {
 	buf []byte
 }
 
-func newBoxWriter(capHint int) *boxWriter {
-	return &boxWriter{buf: make([]byte, 0, capHint)}
-}
-
-func (w *boxWriter) bytes() []byte {
-	return w.buf
-}
-
-func (w *boxWriter) len() int {
-	return len(w.buf)
-}
-
-func (w *boxWriter) u8(v uint8) {
-	w.buf = append(w.buf, v)
-}
-
-func (w *boxWriter) u16(v uint16) {
-	w.buf = binary.BigEndian.AppendUint16(w.buf, v)
-}
-
-func (w *boxWriter) i16(v int16) {
-	w.buf = binary.BigEndian.AppendUint16(w.buf, uint16(v))
-}
-
-func (w *boxWriter) u24(v uint32) {
-	w.buf = append(w.buf, byte(v>>16), byte(v>>8), byte(v))
-}
-
-func (w *boxWriter) u32(v uint32) {
-	w.buf = binary.BigEndian.AppendUint32(w.buf, v)
-}
-
-func (w *boxWriter) i32(v int32) {
-	w.buf = binary.BigEndian.AppendUint32(w.buf, uint32(v))
-}
-
-func (w *boxWriter) u64(v uint64) {
-	w.buf = binary.BigEndian.AppendUint64(w.buf, v)
+func newBoxWriter(capHint int) *boxWriter { return &boxWriter{buf: make([]byte, 0, capHint)} }
+func (w *boxWriter) bytes() []byte        { return w.buf }
+func (w *boxWriter) len() int             { return len(w.buf) }
+func (w *boxWriter) u8(v uint8)           { w.buf = append(w.buf, v) }
+func (w *boxWriter) u16(v uint16)         { w.buf = binary.BigEndian.AppendUint16(w.buf, v) }
+func (w *boxWriter) i16(v int16)          { w.buf = binary.BigEndian.AppendUint16(w.buf, uint16(v)) }
+func (w *boxWriter) u24(v uint32)         { w.buf = append(w.buf, byte(v>>16), byte(v>>8), byte(v)) }
+func (w *boxWriter) u32(v uint32)         { w.buf = binary.BigEndian.AppendUint32(w.buf, v) }
+func (w *boxWriter) i32(v int32)          { w.buf = binary.BigEndian.AppendUint32(w.buf, uint32(v)) }
+func (w *boxWriter) u64(v uint64)         { w.buf = binary.BigEndian.AppendUint64(w.buf, v) }
+func (w *boxWriter) raw(b []byte)         { w.buf = append(w.buf, b...) }
+func (w *boxWriter) patchI32(off int, v int32) {
+	binary.BigEndian.PutUint32(w.buf[off:off+4], uint32(v))
 }
 
 func (w *boxWriter) zeros(n int) {
@@ -61,10 +36,6 @@ func (w *boxWriter) zeros(n int) {
 		return
 	}
 	w.buf = append(w.buf, make([]byte, n)...)
-}
-
-func (w *boxWriter) raw(b []byte) {
-	w.buf = append(w.buf, b...)
 }
 
 func (w *boxWriter) fourCC(s string) {
@@ -92,12 +63,7 @@ func (w *boxWriter) beginFullBox(typ string, version uint8, flags uint32) int {
 }
 
 func (w *boxWriter) endBox(start int) {
-	size := len(w.buf) - start
-	binary.BigEndian.PutUint32(w.buf[start:start+4], uint32(size))
-}
-
-func (w *boxWriter) patchI32(offset int, v int32) {
-	binary.BigEndian.PutUint32(w.buf[offset:offset+4], uint32(v))
+	binary.BigEndian.PutUint32(w.buf[start:start+4], uint32(len(w.buf)-start))
 }
 
 // identityMatrix is the standard ISO BMFF 3x3 unity transformation matrix.

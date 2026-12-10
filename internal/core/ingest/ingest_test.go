@@ -2449,3 +2449,117 @@ func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
 		t.Fatalf("scan 6 re-enqueued duplicate jobs: %+v", s6)
 	}
 }
+
+func TestScannerPureGo4KHDRDolbyVisionZeroFallback(t *testing.T) {
+	ctx := context.Background()
+	backend := storage.NewMemoryBackend()
+	repo := newMemoryRepo()
+	fallback := &spyFallbackProber{
+		facts: probe.AssetFacts{Container: "mp4", DurationMS: 1000, ProbeSource: "ffprobe"},
+	}
+
+	makeHVCC10 := func() []byte {
+		b := make([]byte, 23)
+		b[0] = 1
+		b[1] = 2     // Main 10
+		b[12] = 153  // L5.1
+		b[16] = 0xFD // 4:2:0
+		b[17] = 0xFA // 10-bit
+		b[18] = 0xFA // 10-bit
+		b[21] = 0xFF
+		return b
+	}
+	makeColr := func(prim, trc, mat uint16) []byte {
+		p := make([]byte, 11)
+		copy(p[0:4], "nclx")
+		binary.BigEndian.PutUint16(p[4:6], prim)
+		binary.BigEndian.PutUint16(p[6:8], trc)
+		binary.BigEndian.PutUint16(p[8:10], mat)
+		return mp4Box("colr", p)
+	}
+	makeDVCC := func(profile int) []byte {
+		b := make([]byte, 24)
+		b[0] = 1
+		b[2] = byte((profile & 0x7f) << 1)
+		return mp4Box("dvcC", b)
+	}
+	make4KMP4 := func(fourCC string, movieDur uint32, vChildren []byte, extraMoov []byte) []byte {
+		ftyp := mp4Box("ftyp", []byte("isom\x00\x00\x00\x00isom"))
+		mvhdBody := make([]byte, 96)
+		binary.BigEndian.PutUint32(mvhdBody[8:12], 1000)
+		binary.BigEndian.PutUint32(mvhdBody[12:16], movieDur)
+		mvhd := mp4FullBox("mvhd", 0, 0, mvhdBody)
+
+		tkhdBody := make([]byte, 80)
+		binary.BigEndian.PutUint32(tkhdBody[8:12], 1)
+		binary.BigEndian.PutUint32(tkhdBody[36:40], 0x00010000)
+		binary.BigEndian.PutUint32(tkhdBody[52:56], 0x00010000)
+		binary.BigEndian.PutUint32(tkhdBody[68:72], 0x40000000)
+		binary.BigEndian.PutUint32(tkhdBody[72:76], 3840<<16)
+		binary.BigEndian.PutUint32(tkhdBody[76:80], 2160<<16)
+		tkhd := mp4FullBox("tkhd", 0, 3, tkhdBody)
+
+		mdhdBody := make([]byte, 20)
+		binary.BigEndian.PutUint32(mdhdBody[8:12], 90000)
+		mdhd := mp4FullBox("mdhd", 0, 0, mdhdBody)
+		hdlrBody := make([]byte, 21)
+		copy(hdlrBody[4:8], "vide")
+		hdlr := mp4FullBox("hdlr", 0, 0, hdlrBody)
+
+		vEntry := make([]byte, 78)
+		binary.BigEndian.PutUint16(vEntry[24:26], 3840)
+		binary.BigEndian.PutUint16(vEntry[26:28], 2160)
+		vEntry = append(vEntry, vChildren...)
+		stsd := mp4FullBox("stsd", 0, 0, append([]byte{0, 0, 0, 1}, mp4Box(fourCC, vEntry)...))
+		trak := mp4Box("trak", bytes.Join([][]byte{
+			tkhd,
+			mp4Box("mdia", bytes.Join([][]byte{mdhd, hdlr, mp4Box("minf", mp4Box("stbl", stsd))}, nil)),
+		}, nil))
+		moov := mp4Box("moov", bytes.Join([][]byte{mvhd, trak, extraMoov}, nil))
+		return bytes.Join([][]byte{ftyp, moov, mp4Box("mdat", make([]byte, 128))}, nil)
+	}
+
+	t0 := time.Now().UnixNano()
+	// 1. 4K HDR10 PQ + Dolby Vision Profile 8 MP4
+	dv8Children := bytes.Join([][]byte{
+		mp4Box("hvcC", makeHVCC10()),
+		makeColr(9, 16, 9),
+		makeDVCC(8),
+	}, nil)
+	if err := backend.Put("Dune HDR DV (2024).mp4", make4KMP4("dvh1", 90_000, dv8Children, nil), t0, ""); err != nil {
+		t.Fatalf("Put dv8: %v", err)
+	}
+
+	// 2. Fragmented 4K HLG MP4 with mvex/mehd and mvhd duration=0
+	hlgChildren := bytes.Join([][]byte{
+		mp4Box("hvcC", makeHVCC10()),
+		makeColr(9, 18, 9),
+	}, nil)
+	mehdBody := make([]byte, 4)
+	binary.BigEndian.PutUint32(mehdBody, 60_000)
+	mvex := mp4Box("mvex", mp4FullBox("mehd", 0, 0, mehdBody))
+	if err := backend.Put("Planet Earth HLG (2024).mp4", make4KMP4("hvc1", 0, hlgChildren, mvex), t0, ""); err != nil {
+		t.Fatalf("Put hlg: %v", err)
+	}
+
+	scanner := NewScanner(repo, nil, nil, fallback, ScannerConfig{Workers: 2, BatchSize: 8})
+	stats, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 42,
+		Kind:      LibraryKindMovie,
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("ScanLibrary: %v", err)
+	}
+	if stats.ProbedNative != 2 || stats.ProbedFallback != 0 || fallback.calls.Load() != 0 {
+		t.Fatalf("expected ProbedNative=2 ProbedFallback=0 fallbackCalls=0, got stats=%+v calls=%d", stats, fallback.calls.Load())
+	}
+	dvAsset := repo.assetsByLibPath["42:Dune HDR DV (2024).mp4"]
+	if dvAsset == nil || len(dvAsset.Streams) != 1 || dvAsset.Streams[0].DVProfile != 8 || dvAsset.Streams[0].ColorTransfer != "smpte2084" || dvAsset.Streams[0].BitDepth != 10 {
+		t.Fatalf("unexpected DV8 asset facts: %+v", dvAsset)
+	}
+	hlgAsset := repo.assetsByLibPath["42:Planet Earth HLG (2024).mp4"]
+	if hlgAsset == nil || hlgAsset.DurationMS != 60_000 || len(hlgAsset.Streams) != 1 || hlgAsset.Streams[0].ColorTransfer != "arib-std-b67" {
+		t.Fatalf("unexpected HLG fragmented asset facts: %+v", hlgAsset)
+	}
+}

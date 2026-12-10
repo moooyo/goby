@@ -266,23 +266,30 @@ func TestProbeMP4AndMOV(t *testing.T) {
 		t.Fatalf("Probe(MOV) failed: ok=%v facts=%+v", ok, movFacts)
 	}
 
-	// Reject HDR PQ transfer (16) -> clean fallback.
+	// HDR PQ transfer (16) probes natively as smpte2084.
 	hdrAVCC := buildTestH264AVCC(1920, 1080, 16)
 	hdrMP4 := buildSyntheticMP4("isom", 1000, 5_000, hdrAVCC, nil, nil)
-	if _, ok := Probe(bytes.NewReader(hdrMP4), int64(len(hdrMP4))); ok {
-		t.Fatal("expected HDR MP4 to return ok=false for ffprobe fallback")
+	hdrFacts, ok := Probe(bytes.NewReader(hdrMP4), int64(len(hdrMP4)))
+	if !ok || len(hdrFacts.Streams) == 0 || hdrFacts.Streams[0].ColorTransfer != "smpte2084" {
+		t.Fatalf("expected HDR MP4 to probe natively as smpte2084, got ok=%v facts=%+v", ok, hdrFacts)
 	}
 
-	// Reject Dolby Vision dvcC box -> clean fallback.
-	dvMP4 := buildSyntheticMP4("isom", 1000, 5_000, avcc, mp4BoxBytes("dvcC", make([]byte, 24)), nil)
-	if _, ok := Probe(bytes.NewReader(dvMP4), int64(len(dvMP4))); ok {
-		t.Fatal("expected Dolby Vision MP4 to return ok=false")
+	// Dolby Vision dvcC box (profile 8) probes natively with DVProfile=8.
+	dvcC := make([]byte, 24)
+	dvcC[0] = 1
+	dvcC[1] = 0
+	dvcC[2] = 8 << 1 // dv_profile = 8
+	dvMP4 := buildSyntheticMP4("isom", 1000, 5_000, avcc, mp4BoxBytes("dvcC", dvcC), nil)
+	dvFacts, ok := Probe(bytes.NewReader(dvMP4), int64(len(dvMP4)))
+	if !ok || len(dvFacts.Streams) == 0 || dvFacts.Streams[0].DVProfile != 8 {
+		t.Fatalf("expected Dolby Vision MP4 to probe natively with DVProfile=8, got ok=%v facts=%+v", ok, dvFacts)
 	}
 
-	// Reject fragmented MP4 (moof) -> clean fallback.
+	// Fragmented MP4 with moof probes natively.
 	fragMP4 := buildSyntheticMP4("isom", 1000, 5_000, avcc, nil, mp4BoxBytes("moof", make([]byte, 16)))
-	if _, ok := Probe(bytes.NewReader(fragMP4), int64(len(fragMP4))); ok {
-		t.Fatal("expected fragmented MP4 to return ok=false")
+	fragFacts, ok := Probe(bytes.NewReader(fragMP4), int64(len(fragMP4)))
+	if !ok || fragFacts.DurationMS != 5_000 {
+		t.Fatalf("expected fragmented MP4 to probe natively, got ok=%v facts=%+v", ok, fragFacts)
 	}
 }
 
@@ -751,6 +758,464 @@ func TestProbeInterlacedMP4AndMKV(t *testing.T) {
 		}
 		if len(facts.Streams) != 1 || facts.Streams[0].Interlaced {
 			t.Fatalf("expected MKV video Interlaced=false, got %+v", facts.Streams)
+		}
+	})
+}
+
+func buildTestHVCC(profileIDC byte, chromaFormat byte, bitDepth int) []byte {
+	b := make([]byte, 23)
+	b[0] = 1
+	b[1] = profileIDC & 0x1f
+	b[12] = 153 // level 5.1
+	b[16] = 0xFC | (chromaFormat & 0x03)
+	b[17] = 0xF8 | byte((bitDepth-8)&0x07)
+	b[18] = 0xF8 | byte((bitDepth-8)&0x07)
+	b[21] = 0xFF
+	b[22] = 0
+	return b
+}
+
+func buildTestDVConfig(profile int) []byte {
+	b := make([]byte, 24)
+	b[0] = 1 // dv_version_major
+	b[1] = 0 // dv_version_minor
+	b[2] = byte((profile & 0x7f) << 1)
+	b[3] = 0x05 // rpu_present + bl_present
+	return b
+}
+
+func buildTestColrNCLX(primaries, transfer, matrix uint16) []byte {
+	p := make([]byte, 11)
+	copy(p[0:4], "nclx")
+	binary.BigEndian.PutUint16(p[4:6], primaries)
+	binary.BigEndian.PutUint16(p[6:8], transfer)
+	binary.BigEndian.PutUint16(p[8:10], matrix)
+	p[10] = 0 // limited range
+	return mp4BoxBytes("colr", p)
+}
+
+func buildTestAV1C10BitHDR(seqProfile byte, subX, subY byte, prim, trc, mat uint32) []byte {
+	// Build Sequence Header OBU (type 1, has_size=1) with reduced_still_picture_header=1.
+	var bw testBitWriter
+	bw.writeBits(uint32(seqProfile), 3) // seq_profile
+	bw.writeBits(1, 1)                  // still_picture
+	bw.writeBits(1, 1)                  // reduced_still_picture_header
+	bw.writeBits(12, 5)                 // seq_level_idx[0]
+	bw.writeBits(11, 4)                 // frame_width_bits_minus_1 (12 bits)
+	bw.writeBits(11, 4)                 // frame_height_bits_minus_1 (12 bits)
+	bw.writeBits(3839, 12)              // max_frame_width_minus_1 = 3839
+	bw.writeBits(2159, 12)              // max_frame_height_minus_1 = 2159
+	bw.writeBits(0, 3)                  // use_128x128_superblock + filter_intra + intra_edge_filter
+	bw.writeBits(0, 3)                  // enable_cdef + enable_restoration + film_grain_params_present (wait: 3 skipped bits)
+	bw.writeBits(1, 1)                  // high_bitdepth = 1 (10-bit)
+	if seqProfile == 2 {
+		bw.writeBits(0, 1) // twelve_bit = 0 -> 10-bit
+	}
+	if seqProfile != 1 {
+		bw.writeBits(0, 1) // mono_chrome = 0
+	}
+	bw.writeBits(1, 1) // color_description_present_flag
+	bw.writeBits(prim, 8)
+	bw.writeBits(trc, 8)
+	bw.writeBits(mat, 8)
+	bw.writeBits(0, 1) // color_range
+
+	obuPayload := bw.buf
+	obu := []byte{
+		(1 << 3) | 0x02, // obu_type=1 (Sequence Header), has_size=1
+		byte(len(obuPayload)),
+	}
+	obu = append(obu, obuPayload...)
+
+	flags := byte(0x40) | ((subX & 1) << 3) | ((subY & 1) << 2) // high_bitdepth=1
+	av1c := []byte{0x81, (seqProfile << 5) | 12, flags, 0x00}
+	return append(av1c, obu...)
+}
+
+func buildTestVPCC(profile byte, bitDepth byte, chromaSub byte, prim, trc, mat byte) []byte {
+	p := make([]byte, 12)
+	p[0] = 1 // version 1
+	p[4] = profile
+	p[5] = 51 // level 5.1
+	p[6] = (bitDepth << 4) | ((chromaSub & 0x07) << 1)
+	p[7] = prim
+	p[8] = trc
+	p[9] = mat
+	return p
+}
+
+func buildCustomVideoMP4(fourCC string, width, height uint16, movieTS, movieDur uint32, videoChildren []byte, extraMoovBoxes [][]byte, extraTopBoxes [][]byte) []byte {
+	ftyp := mp4BoxBytes("ftyp", []byte("isom\x00\x00\x00\x00isommp41"))
+
+	mvhdBody := make([]byte, 96)
+	binary.BigEndian.PutUint32(mvhdBody[8:12], movieTS)
+	binary.BigEndian.PutUint32(mvhdBody[12:16], movieDur)
+	mvhd := mp4FullBoxBytes("mvhd", 0, 0, mvhdBody)
+
+	tkhdBody := make([]byte, 80)
+	binary.BigEndian.PutUint32(tkhdBody[8:12], 1) // track_ID = 1
+	binary.BigEndian.PutUint32(tkhdBody[16:20], movieDur)
+	binary.BigEndian.PutUint32(tkhdBody[36:40], 0x00010000)
+	binary.BigEndian.PutUint32(tkhdBody[52:56], 0x00010000)
+	binary.BigEndian.PutUint32(tkhdBody[68:72], 0x40000000)
+	binary.BigEndian.PutUint32(tkhdBody[72:76], uint32(width)<<16)
+	binary.BigEndian.PutUint32(tkhdBody[76:80], uint32(height)<<16)
+	tkhd := mp4FullBoxBytes("tkhd", 0, 3, tkhdBody)
+
+	mdhdBody := make([]byte, 20)
+	binary.BigEndian.PutUint32(mdhdBody[8:12], 90000)
+	binary.BigEndian.PutUint32(mdhdBody[12:16], movieDur*90)
+	binary.BigEndian.PutUint16(mdhdBody[16:18], encodeLang16("eng"))
+	mdhd := mp4FullBoxBytes("mdhd", 0, 0, mdhdBody)
+
+	hdlrBody := make([]byte, 21)
+	copy(hdlrBody[4:8], "vide")
+	hdlr := mp4FullBoxBytes("hdlr", 0, 0, hdlrBody)
+
+	vEntryBody := make([]byte, 78)
+	binary.BigEndian.PutUint16(vEntryBody[24:26], width)
+	binary.BigEndian.PutUint16(vEntryBody[26:28], height)
+	vEntryBody = append(vEntryBody, videoChildren...)
+	stsd := mp4FullBoxBytes("stsd", 0, 0, append([]byte{0, 0, 0, 1}, mp4BoxBytes(fourCC, vEntryBody)...))
+	trak := mp4BoxBytes("trak", bytes.Join([][]byte{
+		tkhd,
+		mp4BoxBytes("mdia", bytes.Join([][]byte{mdhd, hdlr, mp4BoxBytes("minf", mp4BoxBytes("stbl", stsd))}, nil)),
+	}, nil))
+
+	moovParts := [][]byte{mvhd, trak}
+	moovParts = append(moovParts, extraMoovBoxes...)
+	moov := mp4BoxBytes("moov", bytes.Join(moovParts, nil))
+
+	topParts := [][]byte{ftyp, moov, mp4BoxBytes("mdat", make([]byte, 256))}
+	topParts = append(topParts, extraTopBoxes...)
+	return bytes.Join(topParts, nil)
+}
+
+func TestProbe4KHDR10HLGDolbyVision10BitMP4(t *testing.T) {
+	t.Run("4K HDR10 PQ 10-bit HEVC with mdcv+clli+colr", func(t *testing.T) {
+		children := bytes.Join([][]byte{
+			mp4BoxBytes("hvcC", buildTestHVCC(2, 1, 10)),
+			buildTestColrNCLX(9, 16, 9), // BT.2020, smpte2084 (PQ), bt2020nc
+			mp4BoxBytes("mdcv", make([]byte, 24)),
+			mp4BoxBytes("clli", make([]byte, 4)),
+		}, nil)
+		raw := buildCustomVideoMP4("hvc1", 3840, 2160, 1000, 120_000, children, nil, nil)
+		facts, ok := Probe(bytes.NewReader(raw), int64(len(raw)))
+		if !ok {
+			t.Fatal("Probe(4K HDR10 MP4) returned ok=false")
+		}
+		v := facts.Streams[0]
+		if v.Codec != "hevc" || v.Profile != "Main 10" || v.BitDepth != 10 || v.Chroma != "4:2:0" ||
+			v.Width != 3840 || v.Height != 2160 || v.ColorTransfer != "smpte2084" || v.ColorSpace != "bt2020nc" || v.DVProfile != 0 {
+			t.Fatalf("unexpected 4K HDR10 facts: %+v", v)
+		}
+	})
+
+	t.Run("4K HLG 10-bit HEVC 4:2:2 Rext", func(t *testing.T) {
+		children := bytes.Join([][]byte{
+			mp4BoxBytes("hvcC", buildTestHVCC(4, 2, 10)), // Rext, 4:2:2, 10-bit
+			buildTestColrNCLX(9, 18, 9),                  // BT.2020, arib-std-b67 (HLG), bt2020nc
+		}, nil)
+		raw := buildCustomVideoMP4("hev1", 3840, 2160, 1000, 60_000, children, nil, nil)
+		facts, ok := Probe(bytes.NewReader(raw), int64(len(raw)))
+		if !ok {
+			t.Fatal("Probe(4K HLG 4:2:2 MP4) returned ok=false")
+		}
+		v := facts.Streams[0]
+		if v.Codec != "hevc" || v.Profile != "Rext" || v.BitDepth != 10 || v.Chroma != "4:2:2" ||
+			v.ColorTransfer != "arib-std-b67" || v.ColorSpace != "bt2020nc" {
+			t.Fatalf("unexpected 4K HLG 4:2:2 facts: %+v", v)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		fourCC    string
+		dvBoxType string
+		profile   int
+	}{
+		{"DV Profile 5 dvh1+dvcC", "dvh1", "dvcC", 5},
+		{"DV Profile 7 dvhe+dvcC", "dvhe", "dvcC", 7},
+		{"DV Profile 8 dvHE+dvvC", "dvHE", "dvvC", 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			children := bytes.Join([][]byte{
+				mp4BoxBytes("hvcC", buildTestHVCC(2, 1, 10)),
+				mp4BoxBytes(tc.dvBoxType, buildTestDVConfig(tc.profile)),
+				buildTestColrNCLX(9, 16, 9),
+			}, nil)
+			raw := buildCustomVideoMP4(tc.fourCC, 3840, 2160, 1000, 90_000, children, nil, nil)
+			facts, ok := Probe(bytes.NewReader(raw), int64(len(raw)))
+			if !ok {
+				t.Fatalf("Probe(%s) returned ok=false", tc.name)
+			}
+			v := facts.Streams[0]
+			if v.Codec != "hevc" || v.BitDepth != 10 || v.DVProfile != tc.profile || v.ColorTransfer != "smpte2084" {
+				t.Fatalf("unexpected %s facts: %+v", tc.name, v)
+			}
+		})
+	}
+
+	t.Run("4K 10-bit AV1 HDR10 4:2:2", func(t *testing.T) {
+		children := mp4BoxBytes("av1C", buildTestAV1C10BitHDR(2, 1, 0, 9, 16, 9)) // Profile 2 (Professional), 4:2:2, 10-bit, PQ
+		raw := buildCustomVideoMP4("av01", 3840, 2160, 1000, 30_000, children, nil, nil)
+		facts, ok := Probe(bytes.NewReader(raw), int64(len(raw)))
+		if !ok {
+			t.Fatal("Probe(10-bit AV1 MP4) returned ok=false")
+		}
+		v := facts.Streams[0]
+		if v.Codec != "av1" || v.Profile != "Professional" || v.BitDepth != 10 || v.Chroma != "4:2:2" ||
+			v.ColorTransfer != "smpte2084" || v.ColorSpace != "bt2020nc" {
+			t.Fatalf("unexpected 10-bit AV1 facts: %+v", v)
+		}
+	})
+
+	t.Run("4K 10-bit VP9 HDR10 4:2:0 and 4:2:2", func(t *testing.T) {
+		children := mp4BoxBytes("vpcC", buildTestVPCC(2, 10, 0, 9, 16, 9)) // Profile 2, 10-bit, 4:2:0, PQ
+		raw := buildCustomVideoMP4("vp09", 3840, 2160, 1000, 45_000, children, nil, nil)
+		facts, ok := Probe(bytes.NewReader(raw), int64(len(raw)))
+		if !ok {
+			t.Fatal("Probe(10-bit VP9 MP4) returned ok=false")
+		}
+		v := facts.Streams[0]
+		if v.Codec != "vp9" || v.Profile != "Profile 2" || v.BitDepth != 10 || v.Chroma != "4:2:0" ||
+			v.ColorTransfer != "smpte2084" || v.ColorSpace != "bt2020nc" {
+			t.Fatalf("unexpected 10-bit VP9 4:2:0 facts: %+v", v)
+		}
+
+		children422 := mp4BoxBytes("vpcC", buildTestVPCC(3, 10, 2, 9, 18, 9)) // Profile 3, 10-bit, 4:2:2, HLG
+		raw422 := buildCustomVideoMP4("vp09", 3840, 2160, 1000, 45_000, children422, nil, nil)
+		facts422, ok := Probe(bytes.NewReader(raw422), int64(len(raw422)))
+		if !ok {
+			t.Fatal("Probe(10-bit VP9 4:2:2 MP4) returned ok=false")
+		}
+		v422 := facts422.Streams[0]
+		if v422.Codec != "vp9" || v422.Profile != "Profile 3" || v422.BitDepth != 10 || v422.Chroma != "4:2:2" ||
+			v422.ColorTransfer != "arib-std-b67" || v422.ColorSpace != "bt2020nc" {
+			t.Fatalf("unexpected 10-bit VP9 4:2:2 facts: %+v", v422)
+		}
+	})
+
+	t.Run("Fragmented MP4 with mvex/mehd and mvhd duration=0", func(t *testing.T) {
+		mehdBody := make([]byte, 4)
+		binary.BigEndian.PutUint32(mehdBody, 75_500)
+		mvex := mp4BoxBytes("mvex", mp4FullBoxBytes("mehd", 0, 0, mehdBody))
+		children := mp4BoxBytes("hvcC", buildTestHVCC(2, 1, 10))
+		raw := buildCustomVideoMP4("hvc1", 3840, 2160, 1000, 0, children, [][]byte{mvex}, nil)
+		facts, ok := Probe(bytes.NewReader(raw), int64(len(raw)))
+		if !ok {
+			t.Fatal("Probe(fragmented MP4 mehd) returned ok=false")
+		}
+		if facts.DurationMS != 75_500 {
+			t.Fatalf("DurationMS = %d, want 75500", facts.DurationMS)
+		}
+	})
+
+	t.Run("Fragmented MP4 with mvhd=0 and moof/trun duration scan", func(t *testing.T) {
+		// trex: track_ID=1, default_sample_duration=3000 (at 90kHz -> 1/30s per frame)
+		trexBody := make([]byte, 20)
+		binary.BigEndian.PutUint32(trexBody[0:4], 1)
+		binary.BigEndian.PutUint32(trexBody[8:12], 3000)
+		mvex := mp4BoxBytes("mvex", mp4FullBoxBytes("trex", 0, 0, trexBody))
+
+		// moof 1: 60 samples using trex default_sample_duration (60 * 3000 = 180000 ticks = 2000ms)
+		tfhd1 := mp4FullBoxBytes("tfhd", 0, 0, binary.BigEndian.AppendUint32(nil, 1))
+		trun1 := mp4FullBoxBytes("trun", 0, 0, binary.BigEndian.AppendUint32(nil, 60))
+		moof1 := mp4BoxBytes("moof", mp4BoxBytes("traf", append(tfhd1, trun1...)))
+
+		// moof 2: 3 explicit sample durations of 30000 ticks each (90000 ticks = 1000ms)
+		tfhd2 := mp4FullBoxBytes("tfhd", 0, 0, binary.BigEndian.AppendUint32(nil, 1))
+		var trun2Body []byte
+		trun2Body = binary.BigEndian.AppendUint32(trun2Body, 3) // sample_count
+		trun2Body = binary.BigEndian.AppendUint32(trun2Body, 30000)
+		trun2Body = binary.BigEndian.AppendUint32(trun2Body, 30000)
+		trun2Body = binary.BigEndian.AppendUint32(trun2Body, 30000)
+		trun2 := mp4FullBoxBytes("trun", 0, 0x000100, trun2Body)
+		moof2 := mp4BoxBytes("moof", mp4BoxBytes("traf", append(tfhd2, trun2...)))
+
+		children := mp4BoxBytes("hvcC", buildTestHVCC(2, 1, 10))
+		raw := buildCustomVideoMP4("hvc1", 3840, 2160, 1000, 0, children, [][]byte{mvex}, [][]byte{moof1, moof2})
+		facts, ok := Probe(bytes.NewReader(raw), int64(len(raw)))
+		if !ok {
+			t.Fatal("Probe(fragmented MP4 moof scan) returned ok=false")
+		}
+		if facts.DurationMS != 3_000 {
+			t.Fatalf("DurationMS = %d, want 3000", facts.DurationMS)
+		}
+	})
+
+	t.Run("MP4 ignores covr atom and embedded jpeg/png cover-art tracks", func(t *testing.T) {
+		udtaWithCovr := mp4BoxBytes("udta", mp4FullBoxBytes("meta", 0, 0, mp4BoxBytes("ilst", mp4BoxBytes("covr", []byte("fakejpeg")))))
+
+		// Build a second trak with fourCC="jpeg" (cover-art attachment track)
+		tkhdBody := make([]byte, 80)
+		binary.BigEndian.PutUint32(tkhdBody[8:12], 2)
+		binary.BigEndian.PutUint32(tkhdBody[36:40], 0x00010000)
+		binary.BigEndian.PutUint32(tkhdBody[52:56], 0x00010000)
+		binary.BigEndian.PutUint32(tkhdBody[68:72], 0x40000000)
+		binary.BigEndian.PutUint32(tkhdBody[72:76], 600<<16)
+		binary.BigEndian.PutUint32(tkhdBody[76:80], 900<<16)
+		tkhd := mp4FullBoxBytes("tkhd", 0, 0, tkhdBody)
+		mdhdBody := make([]byte, 20)
+		binary.BigEndian.PutUint32(mdhdBody[8:12], 90000)
+		mdhd := mp4FullBoxBytes("mdhd", 0, 0, mdhdBody)
+		hdlrBody := make([]byte, 21)
+		copy(hdlrBody[4:8], "vide")
+		hdlr := mp4FullBoxBytes("hdlr", 0, 0, hdlrBody)
+		jpegSTSD := mp4FullBoxBytes("stsd", 0, 0, append([]byte{0, 0, 0, 1}, mp4BoxBytes("jpeg", make([]byte, 78))...))
+		coverTrak := mp4BoxBytes("trak", bytes.Join([][]byte{
+			tkhd,
+			mp4BoxBytes("mdia", bytes.Join([][]byte{mdhd, hdlr, mp4BoxBytes("minf", mp4BoxBytes("stbl", jpegSTSD))}, nil)),
+		}, nil))
+
+		children := mp4BoxBytes("hvcC", buildTestHVCC(2, 1, 10))
+		raw := buildCustomVideoMP4("hvc1", 3840, 2160, 1000, 10_000, children, [][]byte{coverTrak, udtaWithCovr}, nil)
+		facts, ok := Probe(bytes.NewReader(raw), int64(len(raw)))
+		if !ok {
+			t.Fatal("Probe(MP4 with cover-art) returned ok=false")
+		}
+		if len(facts.Streams) != 1 || facts.Streams[0].Codec != "hevc" {
+			t.Fatalf("expected cover-art track skipped leaving 1 video stream, got %+v", facts.Streams)
+		}
+	})
+
+	t.Run("Encrypted MP4 still falls back", func(t *testing.T) {
+		children := bytes.Join([][]byte{
+			mp4BoxBytes("hvcC", buildTestHVCC(2, 1, 10)),
+			mp4BoxBytes("sinf", []byte("drm")),
+		}, nil)
+		raw := buildCustomVideoMP4("hvc1", 3840, 2160, 1000, 10_000, children, nil, nil)
+		if _, ok := Probe(bytes.NewReader(raw), int64(len(raw))); ok {
+			t.Fatal("expected encrypted MP4 (sinf) to return ok=false")
+		}
+	})
+}
+
+func TestProbe4KHDR10HLGDolbyVision10BitMKV(t *testing.T) {
+	infoEl := testEBMLElem(ebmlIDInfo, append(
+		testEBMLUint(ebmlIDTimestampScale, 1_000_000),
+		testEBMLFloat64(ebmlIDDuration, 120_000.0)...,
+	))
+
+	buildMKV := func(docType string, trackEntries [][]byte, extraSegElems [][]byte) []byte {
+		segElems := [][]byte{infoEl, testEBMLElem(ebmlIDTracks, bytes.Join(trackEntries, nil))}
+		segElems = append(segElems, extraSegElems...)
+		return append(
+			testEBMLElem(ebmlIDHeader, testEBMLElem(ebmlIDDocType, []byte(docType))),
+			testEBMLElem(ebmlIDSegment, bytes.Join(segElems, nil))...,
+		)
+	}
+
+	t.Run("MKV 4K HDR10 PQ + Dolby Vision Profile 7 + Attachments + MJPEG cover track", func(t *testing.T) {
+		blockAddDV := testEBMLElem(ebmlIDBlockAddMapping, bytes.Join([][]byte{
+			testEBMLUint(ebmlIDBlockAddIDType, mkvBlockAddTypeDVCC),
+			testEBMLElem(ebmlIDBlockAddIDExtraData, buildTestDVConfig(7)),
+		}, nil))
+
+		videoTrack := testEBMLElem(ebmlIDTrackEntry, bytes.Join([][]byte{
+			testEBMLUint(ebmlIDTrackNumber, 1),
+			testEBMLUint(ebmlIDTrackType, 1),
+			testEBMLElem(ebmlIDCodecID, []byte("V_MPEGH/ISO/HEVC")),
+			testEBMLElem(ebmlIDCodecPrivate, buildTestHVCC(2, 1, 10)),
+			blockAddDV,
+			testEBMLElem(ebmlIDVideo, bytes.Join([][]byte{
+				testEBMLUint(ebmlIDPixelWidth, 3840),
+				testEBMLUint(ebmlIDPixelHeight, 2160),
+				testEBMLElem(ebmlIDColour, bytes.Join([][]byte{
+					testEBMLUint(ebmlIDMatrixCoeffs, 9),    // bt2020nc
+					testEBMLUint(ebmlIDBitsPerChannel, 10), // 10-bit
+					testEBMLUint(ebmlIDTransferChars, 16),  // smpte2084
+					testEBMLUint(ebmlIDPrimaries, 9),       // bt2020
+					testEBMLUint(ebmlIDMaxCLL, 1000),
+					testEBMLUint(ebmlIDMaxFALL, 400),
+					testEBMLElem(ebmlIDMasteringMetadata, []byte{0}),
+				}, nil)),
+			}, nil)),
+		}, nil))
+
+		coverTrack := testEBMLElem(ebmlIDTrackEntry, bytes.Join([][]byte{
+			testEBMLUint(ebmlIDTrackNumber, 2),
+			testEBMLUint(ebmlIDTrackType, 1),
+			testEBMLElem(ebmlIDCodecID, []byte("V_MJPEG")),
+			testEBMLElem(ebmlIDVideo, append(testEBMLUint(ebmlIDPixelWidth, 600), testEBMLUint(ebmlIDPixelHeight, 900)...)),
+		}, nil))
+
+		attachmentsEl := testEBMLElem(ebmlIDAttachments, []byte("cover-jpg-attachment"))
+		raw := buildMKV("matroska", [][]byte{videoTrack, coverTrack}, [][]byte{attachmentsEl})
+
+		facts, ok := Probe(bytes.NewReader(raw), int64(len(raw)))
+		if !ok {
+			t.Fatal("Probe(MKV 4K HDR10 DV7 + attachments) returned ok=false")
+		}
+		if len(facts.Streams) != 1 {
+			t.Fatalf("expected 1 stream (cover track ignored), got %d: %+v", len(facts.Streams), facts.Streams)
+		}
+		v := facts.Streams[0]
+		if v.Codec != "hevc" || v.BitDepth != 10 || v.Chroma != "4:2:0" || v.Width != 3840 || v.Height != 2160 ||
+			v.ColorTransfer != "smpte2084" || v.ColorSpace != "bt2020nc" || v.DVProfile != 7 {
+			t.Fatalf("unexpected MKV HDR10 DV7 facts: %+v", v)
+		}
+	})
+
+	t.Run("MKV 4K HLG Dolby Vision Profile 8 (dvvC) + 10-bit VP9 4:2:2", func(t *testing.T) {
+		blockAddDV8 := testEBMLElem(ebmlIDBlockAddMapping, bytes.Join([][]byte{
+			testEBMLUint(ebmlIDBlockAddIDType, mkvBlockAddTypeDVVC),
+			testEBMLElem(ebmlIDBlockAddIDExtraData, buildTestDVConfig(8)),
+		}, nil))
+
+		// Matroska VP9 CodecPrivate: Profile=3 (10-bit 4:2:2), BitDepth=10, Chroma=2 (4:2:2)
+		vp9Private := []byte{
+			1, 1, 3, // Profile 3
+			3, 1, 10, // BitDepth 10
+			4, 1, 2, // ChromaSubsampling 4:2:2
+		}
+		videoTrack := testEBMLElem(ebmlIDTrackEntry, bytes.Join([][]byte{
+			testEBMLUint(ebmlIDTrackNumber, 1),
+			testEBMLUint(ebmlIDTrackType, 1),
+			testEBMLElem(ebmlIDCodecID, []byte("V_VP9")),
+			testEBMLElem(ebmlIDCodecPrivate, vp9Private),
+			blockAddDV8,
+			testEBMLElem(ebmlIDVideo, bytes.Join([][]byte{
+				testEBMLUint(ebmlIDPixelWidth, 3840),
+				testEBMLUint(ebmlIDPixelHeight, 2160),
+				testEBMLElem(ebmlIDColour, bytes.Join([][]byte{
+					testEBMLUint(ebmlIDMatrixCoeffs, 9),
+					testEBMLUint(ebmlIDBitsPerChannel, 10),
+					testEBMLUint(ebmlIDTransferChars, 18), // arib-std-b67 (HLG)
+					testEBMLUint(ebmlIDPrimaries, 9),
+				}, nil)),
+			}, nil)),
+		}, nil))
+
+		raw := buildMKV("webm", [][]byte{videoTrack}, nil)
+		facts, ok := Probe(bytes.NewReader(raw), int64(len(raw)))
+		if !ok {
+			t.Fatal("Probe(WebM 10-bit VP9 HLG DV8) returned ok=false")
+		}
+		v := facts.Streams[0]
+		if v.Codec != "vp9" || v.Profile != "Profile 3" || v.BitDepth != 10 || v.Chroma != "4:2:2" ||
+			v.ColorTransfer != "arib-std-b67" || v.ColorSpace != "bt2020nc" || v.DVProfile != 8 {
+			t.Fatalf("unexpected WebM VP9 HLG DV8 facts: %+v", v)
+		}
+	})
+
+	t.Run("MKV 4K 10-bit AV1 HDR10", func(t *testing.T) {
+		videoTrack := testEBMLElem(ebmlIDTrackEntry, bytes.Join([][]byte{
+			testEBMLUint(ebmlIDTrackNumber, 1),
+			testEBMLUint(ebmlIDTrackType, 1),
+			testEBMLElem(ebmlIDCodecID, []byte("V_AV1")),
+			testEBMLElem(ebmlIDCodecPrivate, buildTestAV1C10BitHDR(0, 1, 1, 9, 16, 9)),
+			testEBMLElem(ebmlIDVideo, append(testEBMLUint(ebmlIDPixelWidth, 3840), testEBMLUint(ebmlIDPixelHeight, 2160)...)),
+		}, nil))
+		raw := buildMKV("matroska", [][]byte{videoTrack}, nil)
+		facts, ok := Probe(bytes.NewReader(raw), int64(len(raw)))
+		if !ok {
+			t.Fatal("Probe(MKV 10-bit AV1 HDR10) returned ok=false")
+		}
+		v := facts.Streams[0]
+		if v.Codec != "av1" || v.Profile != "Main" || v.BitDepth != 10 || v.Chroma != "4:2:0" ||
+			v.ColorTransfer != "smpte2084" || v.ColorSpace != "bt2020nc" {
+			t.Fatalf("unexpected MKV 10-bit AV1 HDR10 facts: %+v", v)
 		}
 	})
 }

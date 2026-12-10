@@ -1,0 +1,396 @@
+package mediaplane
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+func buildSyntheticMOOFMDAT(seq uint32, payload []byte) []byte {
+	// mfhd(16) inside moof + mdat
+	mfhd := make([]byte, 16)
+	binary.BigEndian.PutUint32(mfhd[0:4], 16)
+	copy(mfhd[4:8], "mfhd")
+	binary.BigEndian.PutUint32(mfhd[12:16], seq)
+
+	moof := make([]byte, 8+len(mfhd))
+	binary.BigEndian.PutUint32(moof[0:4], uint32(len(moof)))
+	copy(moof[4:8], "moof")
+	copy(moof[8:], mfhd)
+
+	mdat := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint32(mdat[0:4], uint32(len(mdat)))
+	copy(mdat[4:8], "mdat")
+	copy(mdat[8:], payload)
+
+	return append(moof, mdat...)
+}
+
+func TestLLHLSPartDeliveryBlockingReloadAndLegacyFallback(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "movie.mkv"), []byte("dummy"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixStore, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixStore.Close() }()
+
+	segStore, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+
+	part0Bytes := buildSyntheticMOOFMDAT(1, []byte("part-0-idr-500ms-payload"))
+	part1Bytes := buildSyntheticMOOFMDAT(2, []byte("part-1-500ms-payload"))
+	releasePart1 := make(chan struct{})
+	releaseFinish := make(chan struct{})
+	part0Emitted := make(chan struct{})
+	var streamCalls atomic.Int32
+
+	tc := &stubProgressiveTranscoder{
+		streamFn: func(_ context.Context, req TranscodeRequest, writeChunk func([]byte) error) (bool, error) {
+			streamCalls.Add(1)
+			if req.SegmentIndex != 0 {
+				return false, writeChunk(buildSyntheticMOOFMDAT(uint32(req.SegmentIndex*64+1), []byte("later-seg")))
+			}
+			if err := writeChunk(part0Bytes); err != nil {
+				return false, err
+			}
+			close(part0Emitted)
+			<-releasePart1
+			if err := writeChunk(part1Bytes); err != nil {
+				return false, err
+			}
+			<-releaseFinish
+			return false, nil
+		},
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				950: {AssetID: 950, RelPath: "movie.mkv", Container: "mkv", DurationMS: 8_000, MediaRevision: 1},
+			},
+			backend: posixStore,
+		},
+		Segments:          segStore,
+		Transcoder:        tc,
+		GridDurationMS:    4_000,
+		LLHLSBlockTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID:         1,
+		SessionID:      1,
+		AssetID:        950,
+		MediaRevision:  1,
+		AllowTranscode: true,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	srv := httptest.NewServer(svc.Handler())
+	defer srv.Close()
+
+	// 1. Legacy non-LL-HLS client still receives standard VOD fixed-grid playlist.
+	legacyResp, err := srv.Client().Get(fmt.Sprintf("%s/media/v1/assets/950/transcode/1080p-h264/video/main.m3u8?ticket=%s", srv.URL, tok))
+	if err != nil {
+		t.Fatalf("GET legacy playlist: %v", err)
+	}
+	legacyBody, _ := io.ReadAll(legacyResp.Body)
+	_ = legacyResp.Body.Close()
+	if legacyResp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy playlist status = %d, want 200", legacyResp.StatusCode)
+	}
+	if !strings.Contains(string(legacyBody), "#EXT-X-PLAYLIST-TYPE:VOD") ||
+		!strings.Contains(string(legacyBody), "#EXT-X-ENDLIST") ||
+		strings.Contains(string(legacyBody), "#EXT-X-PART") {
+		t.Fatalf("unexpected legacy playlist:\n%s", string(legacyBody))
+	}
+
+	// 2. Cold LL-HLS playlist (?ll=1) emits SERVER-CONTROL, PART-INF, and PRELOAD-HINT for seg/0.0.m4s.
+	coldLLResp, err := srv.Client().Get(fmt.Sprintf("%s/media/v1/assets/950/transcode/1080p-h264/video/main.m3u8?ll=1&ticket=%s", srv.URL, tok))
+	if err != nil {
+		t.Fatalf("GET cold LL-HLS playlist: %v", err)
+	}
+	coldLLBody, _ := io.ReadAll(coldLLResp.Body)
+	_ = coldLLResp.Body.Close()
+	if coldLLResp.StatusCode != http.StatusOK {
+		t.Fatalf("cold LL-HLS status = %d, want 200", coldLLResp.StatusCode)
+	}
+	coldStr := string(coldLLBody)
+	for _, want := range []string{
+		"#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=1.500",
+		"#EXT-X-PART-INF:PART-TARGET=0.500",
+		fmt.Sprintf(`#EXT-X-PRELOAD-HINT:TYPE=PART,URI="seg/0.0.m4s?ticket=%s"`, tok),
+	} {
+		if !strings.Contains(coldStr, want) {
+			t.Fatalf("cold LL-HLS playlist missing %q:\n%s", want, coldStr)
+		}
+	}
+
+	// 3. Request seg/0.0.m4s -> triggers progressive producer and returns part 0 atomically
+	// with exact Content-Length and Cache-Control: public, max-age=31536000, immutable.
+	p0Resp, err := srv.Client().Get(fmt.Sprintf("%s/media/v1/assets/950/transcode/1080p-h264/seg/0.0.m4s?ticket=%s", srv.URL, tok))
+	if err != nil {
+		t.Fatalf("GET seg/0.0.m4s: %v", err)
+	}
+	p0Body, _ := io.ReadAll(p0Resp.Body)
+	_ = p0Resp.Body.Close()
+	if p0Resp.StatusCode != http.StatusOK {
+		t.Fatalf("seg/0.0.m4s status = %d, want 200", p0Resp.StatusCode)
+	}
+	if !bytes.Equal(p0Body, part0Bytes) {
+		t.Fatalf("seg/0.0.m4s body mismatch: got %d bytes, want %d bytes", len(p0Body), len(part0Bytes))
+	}
+	if cc := p0Resp.Header.Get("Cache-Control"); cc != cacheControlImmutable {
+		t.Fatalf("seg/0.0.m4s Cache-Control = %q, want %q", cc, cacheControlImmutable)
+	}
+	if cl := p0Resp.Header.Get("Content-Length"); cl != fmt.Sprintf("%d", len(part0Bytes)) {
+		t.Fatalf("seg/0.0.m4s Content-Length = %q, want %d", cl, len(part0Bytes))
+	}
+	// Verify atomic segcache entry exists under part:0:0.
+	if cachedP0, cerr := segStore.Get(context.Background(), segcache.SegmentKey{
+		AssetID:       950,
+		MediaRevision: 1,
+		ProfileHash:   "1080p-h264",
+		Track:         "part:0:0",
+		Index:         0,
+	}); cerr != nil || !bytes.Equal(cachedP0, part0Bytes) {
+		t.Fatalf("expected atomic segcache entry part:0:0, got err=%v len=%d", cerr, len(cachedP0))
+	}
+
+	<-part0Emitted
+
+	// 4. Blocking reload for _HLS_msn=0&_HLS_part=1 waits until part 1 lands, then wakes immediately!
+	reloadDone := make(chan struct {
+		status int
+		body   string
+		err    error
+	}, 1)
+	go func() {
+		resp, gerr := srv.Client().Get(fmt.Sprintf("%s/media/v1/assets/950/transcode/1080p-h264/video/main.m3u8?_HLS_msn=0&_HLS_part=1&ticket=%s", srv.URL, tok))
+		if gerr != nil {
+			reloadDone <- struct {
+				status int
+				body   string
+				err    error
+			}{err: gerr}
+			return
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		reloadDone <- struct {
+			status int
+			body   string
+			err    error
+		}{status: resp.StatusCode, body: string(b)}
+	}()
+
+	// Verify blocking reload does not return before part 1 is released.
+	select {
+	case res := <-reloadDone:
+		t.Fatalf("blocking reload returned prematurely before part 1 landed: status=%d body=\n%s", res.status, res.body)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Release part 1 -> blocking reload must wake promptly!
+	close(releasePart1)
+	var reloadRes struct {
+		status int
+		body   string
+		err    error
+	}
+	select {
+	case reloadRes = <-reloadDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("blocking reload did not wake after part 1 landed")
+	}
+	if reloadRes.err != nil || reloadRes.status != http.StatusOK {
+		t.Fatalf("blocking reload failed: status=%d err=%v", reloadRes.status, reloadRes.err)
+	}
+	for _, want := range []string{
+		fmt.Sprintf(`#EXT-X-PART:DURATION=0.500,URI="seg/0.0.m4s?ticket=%s",INDEPENDENT=YES`, tok),
+		fmt.Sprintf(`#EXT-X-PART:DURATION=0.500,URI="seg/0.1.m4s?ticket=%s"`, tok),
+		fmt.Sprintf(`#EXT-X-PRELOAD-HINT:TYPE=PART,URI="seg/0.2.m4s?ticket=%s"`, tok),
+	} {
+		if !strings.Contains(reloadRes.body, want) {
+			t.Fatalf("blocking reload playlist missing %q:\n%s", want, reloadRes.body)
+		}
+	}
+
+	// Fetch part 1 over /video/seg/0.1.m4s and verify exact Content-Length + immutable.
+	p1Resp, err := srv.Client().Get(fmt.Sprintf("%s/media/v1/assets/950/transcode/1080p-h264/video/seg/0.1.m4s?ticket=%s", srv.URL, tok))
+	if err != nil {
+		t.Fatalf("GET video/seg/0.1.m4s: %v", err)
+	}
+	p1Body, _ := io.ReadAll(p1Resp.Body)
+	_ = p1Resp.Body.Close()
+	if p1Resp.StatusCode != http.StatusOK || !bytes.Equal(p1Body, part1Bytes) {
+		t.Fatalf("video/seg/0.1.m4s = (%d, %d bytes), want (200, %d bytes)", p1Resp.StatusCode, len(p1Body), len(part1Bytes))
+	}
+	if cc := p1Resp.Header.Get("Cache-Control"); cc != cacheControlImmutable {
+		t.Fatalf("video/seg/0.1.m4s Cache-Control = %q, want %q", cc, cacheControlImmutable)
+	}
+	if cl := p1Resp.Header.Get("Content-Length"); cl != fmt.Sprintf("%d", len(part1Bytes)) {
+		t.Fatalf("video/seg/0.1.m4s Content-Length = %q, want %d", cl, len(part1Bytes))
+	}
+
+	// 5. Complete parent seg 0 -> blocking reload for _HLS_msn=0 (parent completion) wakes
+	// and emits parent #EXTINF + seg/0.m4s plus PRELOAD-HINT for seg/1.0.m4s.
+	close(releaseFinish)
+	parentResp, err := srv.Client().Get(fmt.Sprintf("%s/media/v1/assets/950/transcode/1080p-h264/main.m3u8?_HLS_msn=0&ticket=%s", srv.URL, tok))
+	if err != nil {
+		t.Fatalf("GET completed seg 0 playlist: %v", err)
+	}
+	parentBody, _ := io.ReadAll(parentResp.Body)
+	_ = parentResp.Body.Close()
+	if parentResp.StatusCode != http.StatusOK {
+		t.Fatalf("completed seg 0 playlist status = %d, want 200", parentResp.StatusCode)
+	}
+	parentStr := string(parentBody)
+	for _, want := range []string{
+		"#EXTINF:4.000,\nseg/0.m4s?ticket=" + tok,
+		fmt.Sprintf(`#EXT-X-PRELOAD-HINT:TYPE=PART,URI="seg/1.0.m4s?ticket=%s"`, tok),
+	} {
+		if !strings.Contains(parentStr, want) {
+			t.Fatalf("completed seg 0 playlist missing %q:\n%s", want, parentStr)
+		}
+	}
+
+	// Singleflight check: StreamSegment was called only ONCE for seg 0 across part fetches & reloads.
+	if calls := streamCalls.Load(); calls != 1 {
+		t.Fatalf("StreamSegment calls = %d, want 1 (singleflight)", calls)
+	}
+
+	// Invalid _HLS_part without _HLS_msn returns 400 Bad Request.
+	badResp, err := srv.Client().Get(fmt.Sprintf("%s/media/v1/assets/950/transcode/1080p-h264/main.m3u8?_HLS_part=1&ticket=%s", srv.URL, tok))
+	if err != nil {
+		t.Fatalf("GET invalid _HLS_part: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("_HLS_part without _HLS_msn status = %d, want 400", badResp.StatusCode)
+	}
+
+	// Out-of-range part index on completed seg 0 returns 404 Not Found.
+	oobResp, err := srv.Client().Get(fmt.Sprintf("%s/media/v1/assets/950/transcode/1080p-h264/seg/0.9.m4s?ticket=%s", srv.URL, tok))
+	if err != nil {
+		t.Fatalf("GET out-of-range part: %v", err)
+	}
+	_ = oobResp.Body.Close()
+	if oobResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("out-of-range part status = %d, want 404", oobResp.StatusCode)
+	}
+}
+
+func TestLLHLSPartFromWarmCachedParentSegment(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "movie.mkv"), []byte("dummy"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixStore, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixStore.Close() }()
+
+	segStore, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+
+	p0 := buildSyntheticMOOFMDAT(1, []byte("warm-part-0"))
+	p1 := buildSyntheticMOOFMDAT(2, []byte("warm-part-1"))
+	fullSeg := append(append([]byte(nil), p0...), p1...)
+	if err := segStore.Put(context.Background(), segcache.SegmentKey{
+		AssetID:       951,
+		MediaRevision: 1,
+		ProfileHash:   "1080p-h264",
+		Track:         "video",
+		Index:         0,
+	}, fullSeg); err != nil {
+		t.Fatalf("segStore.Put: %v", err)
+	}
+
+	var transcoderCalls atomic.Int32
+	tc := &stubProgressiveTranscoder{
+		streamFn: func(_ context.Context, _ TranscodeRequest, _ func([]byte) error) (bool, error) {
+			transcoderCalls.Add(1)
+			return false, nil
+		},
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				951: {AssetID: 951, RelPath: "movie.mkv", Container: "mkv", DurationMS: 4_000, MediaRevision: 1},
+			},
+			backend: posixStore,
+		},
+		Segments:       segStore,
+		Transcoder:     tc,
+		GridDurationMS: 4_000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID:         1,
+		SessionID:      1,
+		AssetID:        951,
+		MediaRevision:  1,
+		AllowTranscode: true,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	srv := httptest.NewServer(svc.Handler())
+	defer srv.Close()
+
+	for idx, want := range [][]byte{p0, p1} {
+		resp, err := srv.Client().Get(fmt.Sprintf("%s/media/v1/assets/951/transcode/1080p-h264/seg/0.%d.m4s?ticket=%s", srv.URL, idx, tok))
+		if err != nil {
+			t.Fatalf("GET warm part %d: %v", idx, err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(got, want) {
+			t.Fatalf("warm part %d = (%d, %d bytes), want (200, %d bytes)", idx, resp.StatusCode, len(got), len(want))
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != cacheControlImmutable {
+			t.Fatalf("warm part %d Cache-Control = %q, want %q", idx, cc, cacheControlImmutable)
+		}
+		if cl := resp.Header.Get("Content-Length"); cl != fmt.Sprintf("%d", len(want)) {
+			t.Fatalf("warm part %d Content-Length = %q, want %d", idx, cl, len(want))
+		}
+	}
+
+	if transcoderCalls.Load() != 0 {
+		t.Fatalf("expected 0 transcoder calls on warm cached parent segment, got %d", transcoderCalls.Load())
+	}
+}

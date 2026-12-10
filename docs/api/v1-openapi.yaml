@@ -642,7 +642,7 @@ paths:
   /media/v1/assets/{assetId}/transcode/{profile}/main.m3u8:
     get:
       operationId: serveTranscodePlaylist
-      summary: Tier 3 deterministic fixed-grid CMAF media playlist generated in 0ms
+      summary: Tier 3 deterministic fixed-grid or LL-HLS (#EXT-X-PART) CMAF media playlist
       security:
         - MediaTicketQuery: []
       parameters:
@@ -657,9 +657,30 @@ paths:
           required: true
           schema:
             type: string
+        - name: ll
+          in: query
+          required: false
+          description: Set to 1 to return an RFC 8216bis Low-Latency HLS playlist with #EXT-X-PART and #EXT-X-PRELOAD-HINT
+          schema:
+            type: string
+            enum: ["1"]
+        - name: _HLS_msn
+          in: query
+          required: false
+          description: LL-HLS blocking playlist reload media sequence number
+          schema:
+            type: integer
+            minimum: 0
+        - name: _HLS_part
+          in: query
+          required: false
+          description: LL-HLS blocking playlist reload partial segment index (requires _HLS_msn)
+          schema:
+            type: integer
+            minimum: 0
       responses:
         '200':
-          description: HLS v7 media playlist
+          description: HLS v7 or LL-HLS media playlist
   /media/v1/assets/{assetId}/transcode/{profile}/init.mp4:
     get:
       operationId: serveTranscodeInit
@@ -684,7 +705,7 @@ paths:
   /media/v1/assets/{assetId}/transcode/{profile}/seg/{segment}:
     get:
       operationId: serveTranscodeSegment
-      summary: Tier 3 windowed deterministic transcode fMP4 media segment (.m4s)
+      summary: Tier 3 windowed deterministic transcode fMP4 media segment ({segIdx}.m4s) or atomic LL-HLS 500ms partial segment ({segIdx}.{partIdx}.m4s)
       security:
         - MediaTicketQuery: []
       parameters:
@@ -702,16 +723,17 @@ paths:
         - name: segment
           in: path
           required: true
+          description: Full segment filename ({segIdx}.m4s) or LL-HLS partial segment filename ({segIdx}.{partIdx}.m4s)
           schema:
             type: string
-            example: 0.m4s
+            example: 0.0.m4s
       responses:
         '200':
-          description: CMAF media segment
+          description: CMAF media segment or atomic LL-HLS partial segment
   /media/v1/assets/{assetId}/transcode/{profile}/video/main.m3u8:
     get:
       operationId: serveTranscodeVideoPlaylist
-      summary: Tier 3 decoupled video-only deterministic fixed-grid CMAF media playlist
+      summary: Tier 3 decoupled video-only deterministic fixed-grid or LL-HLS (#EXT-X-PART) CMAF media playlist
       security:
         - MediaTicketQuery: []
       parameters:
@@ -726,9 +748,30 @@ paths:
           required: true
           schema:
             type: string
+        - name: ll
+          in: query
+          required: false
+          description: Set to 1 to return an RFC 8216bis Low-Latency HLS playlist with #EXT-X-PART and #EXT-X-PRELOAD-HINT
+          schema:
+            type: string
+            enum: ["1"]
+        - name: _HLS_msn
+          in: query
+          required: false
+          description: LL-HLS blocking playlist reload media sequence number
+          schema:
+            type: integer
+            minimum: 0
+        - name: _HLS_part
+          in: query
+          required: false
+          description: LL-HLS blocking playlist reload partial segment index (requires _HLS_msn)
+          schema:
+            type: integer
+            minimum: 0
       responses:
         '200':
-          description: HLS v7 video media playlist
+          description: HLS v7 or LL-HLS video media playlist
   /media/v1/assets/{assetId}/transcode/{profile}/video/init.mp4:
     get:
       operationId: serveTranscodeVideoInit
@@ -753,7 +796,7 @@ paths:
   /media/v1/assets/{assetId}/transcode/{profile}/video/seg/{segment}:
     get:
       operationId: serveTranscodeVideoSegment
-      summary: Tier 3 decoupled video-only fMP4 media segment (.m4s)
+      summary: Tier 3 decoupled video-only fMP4 media segment ({segIdx}.m4s) or atomic LL-HLS 500ms partial segment ({segIdx}.{partIdx}.m4s)
       security:
         - MediaTicketQuery: []
       parameters:
@@ -771,12 +814,13 @@ paths:
         - name: segment
           in: path
           required: true
+          description: Full segment filename ({segIdx}.m4s) or LL-HLS partial segment filename ({segIdx}.{partIdx}.m4s)
           schema:
             type: string
-            example: 0.m4s
+            example: 0.0.m4s
       responses:
         '200':
-          description: CMAF video media segment
+          description: CMAF video media segment or atomic LL-HLS partial segment
   /media/v1/assets/{assetId}/transcode-ts/{profile}/master.m3u8:
     get:
       operationId: serveTranscodeTSMaster

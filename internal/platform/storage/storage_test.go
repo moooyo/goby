@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -854,5 +856,127 @@ func TestPOSIXBackendConcurrentWalkNestedTreeAndNoGoroutineLeaks(t *testing.T) {
 	}
 	if after := runtime.NumGoroutine(); after > baseGoroutines+2 {
 		t.Fatalf("goroutine leak detected: before=%d after=%d", baseGoroutines, after)
+	}
+}
+
+type sendfileSpyWriter struct {
+	buf           bytes.Buffer
+	readFromCalls int
+	sawLimited    bool
+	sawOSFile     bool
+	limitedN      int64
+}
+
+func (w *sendfileSpyWriter) Write(p []byte) (int, error) {
+	return w.buf.Write(p)
+}
+
+func (w *sendfileSpyWriter) ReadFrom(r io.Reader) (int64, error) {
+	w.readFromCalls++
+	if lr, ok := r.(*io.LimitedReader); ok {
+		w.sawLimited = true
+		w.limitedN = lr.N
+		if _, ok := lr.R.(*os.File); ok {
+			w.sawOSFile = true
+		}
+	} else if _, ok := r.(*os.File); ok {
+		w.sawOSFile = true
+	}
+	return w.buf.ReadFrom(r)
+}
+
+func TestPOSIXSendfileZeroCopyAndOpenSeekable(t *testing.T) {
+	rootDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	payload := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+	if err := os.WriteFile(filepath.Join(rootDir, "clip.mp4"), payload, 0o644); err != nil {
+		t.Fatalf("WriteFile clip.mp4: %v", err)
+	}
+	secretFile := filepath.Join(outsideDir, "secret.mp4")
+	if err := os.WriteFile(secretFile, []byte("outside-secret"), 0o644); err != nil {
+		t.Fatalf("WriteFile secret.mp4: %v", err)
+	}
+	if err := os.Symlink(secretFile, filepath.Join(rootDir, "escape.mp4")); err != nil {
+		t.Fatalf("Symlink escape.mp4: %v", err)
+	}
+
+	b, err := NewPOSIXBackend(rootDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	ctx := context.Background()
+
+	// 1. OpenRange(..., length > 0) returns limitedReadCloser implementing io.WriterTo
+	// that delegates directly to *io.LimitedReader{R: *os.File, N: length} so
+	// net.TCPConn.ReadFrom issues kernel sendfile(2).
+	rc, err := b.OpenRange(ctx, "clip.mp4", 10, 16)
+	if err != nil {
+		t.Fatalf("OpenRange: %v", err)
+	}
+	if _, ok := rc.(io.WriterTo); !ok {
+		_ = rc.Close()
+		t.Fatalf("OpenRange(length>0) returned %T which does not implement io.WriterTo", rc)
+	}
+	spy := &sendfileSpyWriter{}
+	n, err := io.Copy(spy, rc)
+	closeErr := rc.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("io.Copy/Close failed: copy=%v close=%v", err, closeErr)
+	}
+	if n != 16 || spy.buf.String() != "ABCDEFGHIJKLMNOP" {
+		t.Fatalf("copied (%d, %q), want (16, %q)", n, spy.buf.String(), "ABCDEFGHIJKLMNOP")
+	}
+	if spy.readFromCalls != 1 || !spy.sawLimited || !spy.sawOSFile || spy.limitedN != 16 {
+		t.Fatalf("expected ReadFrom(*io.LimitedReader{R:*os.File, N:16}), got calls=%d limited=%v osFile=%v N=%d",
+			spy.readFromCalls, spy.sawLimited, spy.sawOSFile, spy.limitedN)
+	}
+
+	// 2. OpenRange(..., length == 0) returns *os.File directly for unbounded sendfile(2).
+	rcFull, err := b.OpenRange(ctx, "clip.mp4", 0, 0)
+	if err != nil {
+		t.Fatalf("OpenRange full: %v", err)
+	}
+	if _, ok := rcFull.(*os.File); !ok {
+		_ = rcFull.Close()
+		t.Fatalf("OpenRange(length==0) returned %T, want *os.File", rcFull)
+	}
+	_ = rcFull.Close()
+
+	// 3. OpenSeekable returns a confined *os.File preserving os.Root confinement
+	// and serving exact HTTP 206 byte ranges through http.ServeContent.
+	if _, _, err := b.OpenSeekable(ctx, "escape.mp4"); !errors.Is(err, ErrOutsideRoot) {
+		t.Fatalf("OpenSeekable(escape.mp4) err = %v, want ErrOutsideRoot", err)
+	}
+	if _, _, err := b.OpenSeekable(ctx, "../escape.mp4"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("OpenSeekable(../escape.mp4) err = %v, want ErrInvalidPath", err)
+	}
+
+	rsc, size, err := b.OpenSeekable(ctx, "clip.mp4")
+	if err != nil {
+		t.Fatalf("OpenSeekable: %v", err)
+	}
+	defer func() { _ = rsc.Close() }()
+	if size != int64(len(payload)) {
+		t.Fatalf("OpenSeekable size = %d, want %d", size, len(payload))
+	}
+	if _, ok := rsc.(*os.File); !ok {
+		t.Fatalf("OpenSeekable returned %T, want *os.File", rsc)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/clip.mp4", nil)
+	req.Header.Set("Range", "bytes=10-25")
+	rec := httptest.NewRecorder()
+	http.ServeContent(rec, req, "clip.mp4", time.Unix(1700000000, 0).UTC(), rsc)
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("http.ServeContent status = %d, want 206", rec.Code)
+	}
+	if rec.Body.String() != "ABCDEFGHIJKLMNOP" {
+		t.Fatalf("http.ServeContent body = %q, want %q", rec.Body.String(), "ABCDEFGHIJKLMNOP")
+	}
+	if got := rec.Header().Get("Content-Range"); got != fmt.Sprintf("bytes 10-25/%d", len(payload)) {
+		t.Fatalf("Content-Range = %q, want bytes 10-25/%d", got, len(payload))
 	}
 }

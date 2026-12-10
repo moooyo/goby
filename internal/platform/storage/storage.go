@@ -46,6 +46,21 @@ type ReaderAtCloser interface {
 	io.Closer
 }
 
+// ReadSeekCloser combines io.ReadSeeker and io.Closer for zero-copy HTTP
+// delivery via http.ServeContent (e.g. *os.File on POSIXBackend).
+type ReadSeekCloser interface {
+	io.ReadSeeker
+	io.Closer
+}
+
+// SeekableOpener is an optional fast-path interface implemented by backends
+// that can return a seekable handle (such as *os.File confined by os.Root)
+// directly so http.ServeContent preserves kernel sendfile(2) zero-copy for both
+// full responses and bounded HTTP 206 byte ranges.
+type SeekableOpener interface {
+	OpenSeekable(ctx context.Context, relPath string) (ReadSeekCloser, int64, error)
+}
+
 // Backend defines the read-only media storage primitives shared across POSIX,
 // in-memory, and future remote object/network backends (S3, WebDAV).
 type Backend interface {

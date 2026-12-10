@@ -13,6 +13,10 @@ const (
 	// length in milliseconds for Tier 3 windowed transcodes (4.0s).
 	DefaultGridDurationMS int64 = 4_000
 
+	// DefaultLLHLSPartTargetMS is the default Low-Latency HLS partial segment
+	// target duration in milliseconds (0.500s).
+	DefaultLLHLSPartTargetMS int64 = 500
+
 	// DefaultAudioGroupID is the HLS EXT-X-MEDIA GROUP-ID for demuxed audio renditions.
 	DefaultAudioGroupID = "audio"
 
@@ -81,19 +85,12 @@ type SubtitleRendition struct {
 
 // MasterPlaylistSpec defines the inputs for BuildMasterPlaylist.
 type MasterPlaylistSpec struct {
-	// Video specifies the primary video rendition when Variants is empty.
-	Video VideoRendition
-	// Variants optionally specifies multiple video renditions (adaptive ladder).
-	// When non-empty, Variants takes precedence over Video.
-	Variants []VideoRendition
-	// Audio specifies zero or more demuxed audio renditions.
-	Audio []AudioRendition
-	// Subtitles specifies zero or more external subtitle renditions.
+	Video     VideoRendition
+	Variants  []VideoRendition
+	Audio     []AudioRendition
 	Subtitles []SubtitleRendition
-	// BasePath is optionally prepended to relative rendition URIs.
-	BasePath string
-	// Query is optionally appended to all rendition URIs (with or without leading '?').
-	Query string
+	BasePath  string
+	Query     string
 }
 
 // BuildMasterPlaylist generates an RFC 8216 HLS v7 CMAF master playlist supporting
@@ -286,15 +283,10 @@ func BuildMasterPlaylist(spec MasterPlaylistSpec) ([]byte, error) {
 // NaturalGOPPlaylistSpec configures BuildNaturalGOPPlaylist for Tier 1 Pure-Go
 // CMAF Remux and Tier 2 Demuxed Hybrid tracks.
 type NaturalGOPPlaylistSpec struct {
-	// InitURI is the EXT-X-MAP initialization segment URI (e.g. "init.mp4").
-	InitURI string
-	// StartMS optionally emits an EXT-X-START TIME-OFFSET tag when > 0.
-	StartMS int64
-	// Segments holds the natural-GOP SegmentSpecs (from Index.Segments or MultiAudioIndex.Segments).
-	Segments []SegmentSpec
-	// SegmentURI builds the URI for segment index (0-based) and its SegmentSpec.
-	SegmentURI func(index int, seg SegmentSpec) string
-	// TargetDurationSec optionally overrides the computed EXT-X-TARGETDURATION when > 0.
+	InitURI           string
+	StartMS           int64
+	Segments          []SegmentSpec
+	SegmentURI        func(index int, seg SegmentSpec) string
 	TargetDurationSec int
 }
 
@@ -358,24 +350,16 @@ func BuildNaturalGOPPlaylist(spec NaturalGOPPlaylistSpec) ([]byte, error) {
 // FixedGridPlaylistSpec configures BuildFixedGridPlaylist for Tier 3 Windowed
 // Deterministic Transcode manifests generated in 0ms purely from DurationMS.
 type FixedGridPlaylistSpec struct {
-	// DurationMS is the total media duration in milliseconds (must be > 0).
-	DurationMS int64
-	// GridMS is the deterministic segment grid size in milliseconds.
-	// Defaults to DefaultGridDurationMS (4,000 ms) when <= 0.
-	GridMS int64
-	// StartMS optionally emits an EXT-X-START TIME-OFFSET tag when > 0.
-	StartMS int64
-	// InitURI is the shared EXT-X-MAP URI when PerSegmentInitURI is nil.
-	InitURI string
-	// PerSegmentInitURI optionally supplies a per-segment EXT-X-MAP URI.
+	DurationMS        int64
+	GridMS            int64
+	StartMS           int64
+	InitURI           string
 	PerSegmentInitURI func(index int) string
-	// SegmentURI builds the URI for deterministic slot index, startMS, and durMS.
-	SegmentURI func(index int, startMS, durMS int64) string
-	// Discontinuity emits #EXT-X-DISCONTINUITY before each segment after segment 0.
-	Discontinuity bool
+	SegmentURI        func(index int, startMS, durMS int64) string
+	Discontinuity     bool
 }
 
-// FixedGridSegments computes the deterministic fixed-grid SegmentSpecs covering
+// FixedGridSegments computes deterministic fixed-grid SegmentSpecs covering
 // [0, durationMS) with grid size gridMS (defaulting to DefaultGridDurationMS).
 func FixedGridSegments(durationMS, gridMS int64) ([]SegmentSpec, error) {
 	if durationMS <= 0 {
@@ -391,14 +375,7 @@ func FixedGridSegments(durationMS, gridMS int64) ([]SegmentSpec, error) {
 	segs := make([]SegmentSpec, count)
 	for i := int64(0); i < count; i++ {
 		start := i * gridMS
-		end := start + gridMS
-		if end > durationMS {
-			end = durationMS
-		}
-		segs[i] = SegmentSpec{
-			StartMS: start,
-			EndMS:   end,
-		}
+		segs[i] = SegmentSpec{StartMS: start, EndMS: min(start+gridMS, durationMS)}
 	}
 	return segs, nil
 }
@@ -461,6 +438,129 @@ func BuildFixedGridPlaylist(spec FixedGridPlaylistSpec) ([]byte, error) {
 		b.WriteString(entry.String())
 	}
 	b.WriteString(endList)
+	return []byte(b.String()), nil
+}
+
+// LLHLSPartSpec describes one completed partial CMAF media segment (#EXT-X-PART).
+type LLHLSPartSpec struct {
+	DurationMS  int64
+	URI         string
+	Independent bool
+}
+
+// LLHLSSegmentSpec describes one parent segment slot in an LL-HLS playlist.
+type LLHLSSegmentSpec struct {
+	DurationMS int64
+	URI        string
+	Complete   bool
+	Parts      []LLHLSPartSpec
+}
+
+// LLHLSPlaylistSpec configures BuildLLHLSPlaylist for RFC 8216bis / HLS v7+.
+type LLHLSPlaylistSpec struct {
+	InitURI           string
+	TargetDurationSec int
+	PartTargetMS      int64
+	PartHoldBackMS    int64
+	MediaSequence     int
+	StartMS           int64
+	Segments          []LLHLSSegmentSpec
+	PreloadHintURI    string
+	EndList           bool
+}
+
+// BuildLLHLSPlaylist generates a spec-compliant Low-Latency HLS (HLS v7+)
+// media playlist emitting #EXT-X-SERVER-CONTROL, #EXT-X-PART-INF, #EXT-X-PART,
+// finalized parent #EXTINF entries, and #EXT-X-PRELOAD-HINT.
+func BuildLLHLSPlaylist(spec LLHLSPlaylistSpec) ([]byte, error) {
+	if !ValidManifestURI(spec.InitURI) || spec.MediaSequence < 0 || spec.StartMS < 0 ||
+		(len(spec.Segments) == 0 && spec.PreloadHintURI == "") ||
+		(!spec.EndList && spec.PreloadHintURI != "" && !ValidManifestURI(spec.PreloadHintURI)) {
+		return nil, ErrInvalidManifest
+	}
+	if len(spec.Segments) > MaxManifestSegments {
+		return nil, ErrManifestLimit
+	}
+
+	partTargetMS := spec.PartTargetMS
+	if partTargetMS <= 0 {
+		partTargetMS = DefaultLLHLSPartTargetMS
+	}
+	var maxSegDurMS, maxPartDurMS int64
+	for _, seg := range spec.Segments {
+		var partSumMS int64
+		for _, p := range seg.Parts {
+			if p.DurationMS <= 0 || !ValidManifestURI(p.URI) {
+				return nil, ErrInvalidManifest
+			}
+			partSumMS += p.DurationMS
+			maxPartDurMS = max(maxPartDurMS, p.DurationMS)
+		}
+		if seg.Complete {
+			if seg.DurationMS <= 0 || !ValidManifestURI(seg.URI) {
+				return nil, ErrInvalidManifest
+			}
+			maxSegDurMS = max(maxSegDurMS, seg.DurationMS)
+		} else {
+			maxSegDurMS = max(maxSegDurMS, max(seg.DurationMS, partSumMS))
+		}
+	}
+	partTargetMS = max(partTargetMS, maxPartDurMS)
+
+	partHoldBackMS := spec.PartHoldBackMS
+	if partHoldBackMS <= 0 {
+		partHoldBackMS = partTargetMS * 3
+	} else if partHoldBackMS < partTargetMS*2 {
+		return nil, ErrInvalidManifest
+	}
+
+	computedTarget := max(1, int(roundedSecondsMS(maxSegDurMS)))
+	targetSec := spec.TargetDurationSec
+	if targetSec <= 0 {
+		targetSec = computedTarget
+	} else if targetSec < computedTarget {
+		return nil, ErrInvalidManifest
+	}
+
+	var b strings.Builder
+	b.Grow(384 + len(spec.Segments)*192)
+	fmt.Fprintf(&b, "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%d\n#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=%s\n#EXT-X-PART-INF:PART-TARGET=%s\n#EXT-X-MEDIA-SEQUENCE:%d\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=%q\n",
+		targetSec, FormatDurationMS(partHoldBackMS), FormatDurationMS(partTargetMS), spec.MediaSequence, spec.InitURI)
+	if spec.StartMS > 0 {
+		fmt.Fprintf(&b, "#EXT-X-START:TIME-OFFSET=%s,PRECISE=YES\n", FormatDurationMS(spec.StartMS))
+	}
+
+	const endList = "#EXT-X-ENDLIST\n"
+	tail := ""
+	if spec.EndList {
+		tail = endList
+	} else if spec.PreloadHintURI != "" {
+		tail = fmt.Sprintf("#EXT-X-PRELOAD-HINT:TYPE=PART,URI=%q\n", spec.PreloadHintURI)
+	}
+	if b.Len()+len(tail) > MaxManifestBytes {
+		return nil, ErrManifestLimit
+	}
+	for _, seg := range spec.Segments {
+		for _, p := range seg.Parts {
+			indep := ""
+			if p.Independent {
+				indep = ",INDEPENDENT=YES"
+			}
+			line := fmt.Sprintf("#EXT-X-PART:DURATION=%s,URI=%q%s\n", FormatDurationMS(p.DurationMS), p.URI, indep)
+			if len(line)+len(tail) > MaxManifestBytes-b.Len() {
+				return nil, ErrManifestLimit
+			}
+			b.WriteString(line)
+		}
+		if seg.Complete {
+			entry := fmt.Sprintf("#EXTINF:%s,\n%s\n", FormatDurationMS(seg.DurationMS), seg.URI)
+			if len(entry)+len(tail) > MaxManifestBytes-b.Len() {
+				return nil, ErrManifestLimit
+			}
+			b.WriteString(entry)
+		}
+	}
+	b.WriteString(tail)
 	return []byte(b.String()), nil
 }
 
