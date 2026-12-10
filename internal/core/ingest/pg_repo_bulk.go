@@ -558,9 +558,12 @@ func (r *PGRepository) bulkPersistMediaForItems(
 		return nil, err
 	}
 
-	var insItemIDs []int64
-	var insLabels []string
-	var insDefaults []bool
+	type pendingVersion struct {
+		itemID    int64
+		label     string
+		isDefault bool
+	}
+	var insVersions []pendingVersion
 	queuedVer := make(map[versionCacheKey]struct{}, n)
 	for i := 0; i < n; i++ {
 		key := versionCacheKey{itemID: itemIDs[i], label: labels[i]}
@@ -574,15 +577,32 @@ func (r *PGRepository) bulkPersistMediaForItems(
 		queuedVer[key] = struct{}{}
 		isDef := !itemsWithAnyVer[itemIDs[i]]
 		itemsWithAnyVer[itemIDs[i]] = true
-		insItemIDs = append(insItemIDs, itemIDs[i])
-		insLabels = append(insLabels, labels[i])
-		insDefaults = append(insDefaults, isDef)
+		insVersions = append(insVersions, pendingVersion{
+			itemID:    itemIDs[i],
+			label:     labels[i],
+			isDefault: isDef,
+		})
 	}
-	if len(insItemIDs) > 0 {
+	if len(insVersions) > 0 {
+		sort.Slice(insVersions, func(i, j int) bool {
+			if insVersions[i].itemID != insVersions[j].itemID {
+				return insVersions[i].itemID < insVersions[j].itemID
+			}
+			return insVersions[i].label < insVersions[j].label
+		})
+		insItemIDs := make([]int64, len(insVersions))
+		insLabels := make([]string, len(insVersions))
+		insDefaults := make([]bool, len(insVersions))
+		for i, pv := range insVersions {
+			insItemIDs[i] = pv.itemID
+			insLabels[i] = pv.label
+			insDefaults[i] = pv.isDefault
+		}
 		ivRows, err := tx.Query(ctx, `
 			INSERT INTO media_versions (item_id, label, is_default)
 			SELECT iid, lbl, is_def
 			FROM unnest($1::bigint[], $2::text[], $3::boolean[]) AS u(iid, lbl, is_def)
+			ON CONFLICT (item_id, label) DO UPDATE SET label = EXCLUDED.label
 			RETURNING item_id, label, id`,
 			insItemIDs, insLabels, insDefaults,
 		)
@@ -629,6 +649,7 @@ func (r *PGRepository) bulkPersistMediaForItems(
 	bitrates := make([]int64, n)
 	revs := make([]int32, n)
 	probeSrcs := make([]string, n)
+	sidecarDigests := make([]string, n)
 	for outIdx, srcIdx := range assetOrder {
 		a := assets[srcIdx]
 		orderedVerIDs[outIdx] = versionIDs[srcIdx]
@@ -650,6 +671,7 @@ func (r *PGRepository) bulkPersistMediaForItems(
 		}
 		revs[outIdx] = rev
 		probeSrcs[outIdx] = normalizeProbeSource(a.Facts.ProbeSource)
+		sidecarDigests[outIdx] = a.SidecarDigest
 	}
 
 	assetIDByPath := make(map[string]int64, n)
@@ -657,13 +679,13 @@ func (r *PGRepository) bulkPersistMediaForItems(
 	aRows, err := tx.Query(ctx, `
 		INSERT INTO media_assets (
 			version_id, part_index, library_id, rel_path, file_size, mtime_ns,
-			fingerprint, container, duration_ms, bitrate_bps, media_revision, status, probe_source, updated_at
+			fingerprint, container, duration_ms, bitrate_bps, media_revision, status, probe_source, sidecar_digest, updated_at
 		)
-		SELECT vid, pi, $1, rp, fs, mt, fp, c, dur, br, rev, 'active', ps, now()
+		SELECT vid, pi, $1, rp, fs, mt, fp, c, dur, br, rev, 'active', ps, sd, now()
 		FROM unnest(
 			$2::bigint[], $3::integer[], $4::text[], $5::bigint[], $6::bigint[],
-			$7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::integer[], $12::text[]
-		) AS u(vid, pi, rp, fs, mt, fp, c, dur, br, rev, ps)
+			$7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::integer[], $12::text[], $13::text[]
+		) AS u(vid, pi, rp, fs, mt, fp, c, dur, br, rev, ps, sd)
 		ON CONFLICT (library_id, rel_path) DO UPDATE SET
 			version_id     = EXCLUDED.version_id,
 			part_index     = EXCLUDED.part_index,
@@ -678,10 +700,11 @@ func (r *PGRepository) bulkPersistMediaForItems(
 			index_version  = 0,
 			status         = 'active',
 			probe_source   = EXCLUDED.probe_source,
+			sidecar_digest = EXCLUDED.sidecar_digest,
 			updated_at     = now()
 		RETURNING rel_path, id, media_revision`,
 		libraryID, orderedVerIDs, partIdx, relPaths, fileSizes, mtimes,
-		fps, containers, durations, bitrates, revs, probeSrcs,
+		fps, containers, durations, bitrates, revs, probeSrcs, sidecarDigests,
 	)
 	if err != nil {
 		return nil, err

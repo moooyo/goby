@@ -782,10 +782,10 @@ func (r *PGRepository) QueryLibraryFallback(
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 	}
 	matchedMetaJoin := ""
-	if len(access.BlockedTags) > 0 {
+	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
 		matchedMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
-		p := addArg(access.BlockedTags)
-		conds = append(conds, fmt.Sprintf("(cm.tags IS NULL OR NOT (cm.tags && %s::text[]))", p))
+		p := addArg(blockedTags)
+		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
 
 	whereSQL := strings.Join(conds, " AND ")
@@ -958,9 +958,9 @@ func (r *PGRepository) queryHomeResume(ctx context.Context, access UserAccess, l
 		p := addArg(*access.MaxParentalRating)
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 	}
-	if len(access.BlockedTags) > 0 {
-		p := addArg(access.BlockedTags)
-		conds = append(conds, fmt.Sprintf("(cm.tags IS NULL OR NOT (cm.tags && %s::text[]))", p))
+	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
+		p := addArg(blockedTags)
+		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
 	limitArg := addArg(limit)
 
@@ -1067,10 +1067,10 @@ func (r *PGRepository) queryHomeLatest(ctx context.Context, access UserAccess, l
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 	}
 	pageMetaJoin := ""
-	if len(access.BlockedTags) > 0 {
+	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
 		pageMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
-		p := addArg(access.BlockedTags)
-		conds = append(conds, fmt.Sprintf("(cm.tags IS NULL OR NOT (cm.tags && %s::text[]))", p))
+		p := addArg(blockedTags)
+		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
 	limitArg := addArg(limit)
 
@@ -1171,10 +1171,10 @@ func (r *PGRepository) queryHomeNextUp(ctx context.Context, access UserAccess, l
 		epAccessConds = append(epAccessConds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 		seriesAccessConds = append(seriesAccessConds, fmt.Sprintf("(s.parental_rating IS NULL OR s.parental_rating <= %s)", p))
 	}
-	if len(access.BlockedTags) > 0 {
-		p := addArg(access.BlockedTags)
-		epAccessConds = append(epAccessConds, fmt.Sprintf("(cm.tags IS NULL OR NOT (cm.tags && %s::text[]))", p))
-		seriesAccessConds = append(seriesAccessConds, fmt.Sprintf("(sm.tags IS NULL OR NOT (sm.tags && %s::text[]))", p))
+	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
+		p := addArg(blockedTags)
+		epAccessConds = append(epAccessConds, blockedTagsNotMatchSQL("cm.tags", p))
+		seriesAccessConds = append(seriesAccessConds, blockedTagsNotMatchSQL("sm.tags", p))
 	}
 	limitArg := addArg(limit)
 
@@ -1368,10 +1368,10 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 
 	needMetaJoin := false
 	requireMetaRow := false
-	if len(access.BlockedTags) > 0 {
+	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
 		needMetaJoin = true
-		p := addArg(access.BlockedTags)
-		conds = append(conds, fmt.Sprintf("(cm.tags IS NULL OR NOT (cm.tags && %s::text[]))", p))
+		p := addArg(blockedTags)
+		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
 	if len(filter.Genres) > 0 {
 		needMetaJoin = true
@@ -1558,12 +1558,13 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 
 // QuerySearchFallback performs case-insensitive ILIKE search on title and original_title
 // across authorized libraryIDs directly against PostgreSQL 17 when CQRS shards are degraded
-// or unloaded, enforcing MaxParentalRating, BlockedTags, and user playstate hydration.
+// or unloaded, enforcing kinds, MaxParentalRating, BlockedTags, and user playstate hydration.
 func (r *PGRepository) QuerySearchFallback(
 	ctx context.Context,
 	access UserAccess,
 	libraryIDs []int64,
 	query string,
+	kinds []ItemKind,
 	limit int,
 ) ([]ItemSummary, error) {
 	if err := r.ensurePool(); err != nil {
@@ -1584,16 +1585,45 @@ func (r *PGRepository) QuerySearchFallback(
 		return nil, nil
 	}
 
+	selectSQL, args := buildSearchFallbackQuery(access, allowedLibs, q, kinds, limit)
+
+	rows, err := r.pool.Query(ctx, selectSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: search fallback: %w", err)
+	}
+	defer rows.Close()
+
+	var items []ItemSummary
+	for rows.Next() {
+		it, err := scanItemSummaryWithUserRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: scan search fallback item: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func buildSearchFallbackQuery(
+	access UserAccess,
+	allowedLibs []int64,
+	query string,
+	kinds []ItemKind,
+	limit int,
+) (string, []any) {
 	var args []any
 	addArg := func(v any) string {
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
 	}
 
-	escaped := escapeILIKE(q)
+	escaped := escapeILIKE(query)
 	userArg := addArg(access.UserID)
 	libsArg := addArg(allowedLibs)
-	exactArg := addArg(q)
+	exactArg := addArg(query)
 	prefixArg := addArg(escaped + "%")
 	containsArg := addArg("%" + escaped + "%")
 
@@ -1601,15 +1631,19 @@ func (r *PGRepository) QuerySearchFallback(
 		fmt.Sprintf("ci.library_id = ANY(%s)", libsArg),
 		fmt.Sprintf(`(ci.title ILIKE %s ESCAPE '\' OR ci.original_title ILIKE %s ESCAPE '\')`, containsArg, containsArg),
 	}
+	if kindStrs := normalizeItemKindStrings(kinds); len(kindStrs) > 0 {
+		p := addArg(kindStrs)
+		conds = append(conds, fmt.Sprintf("ci.kind = ANY(%s::text[])", p))
+	}
 	if access.MaxParentalRating != nil {
 		p := addArg(*access.MaxParentalRating)
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 	}
 	pageMetaJoin := ""
-	if len(access.BlockedTags) > 0 {
+	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
 		pageMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
-		p := addArg(access.BlockedTags)
-		conds = append(conds, fmt.Sprintf("(cm.tags IS NULL OR NOT (cm.tags && %s::text[]))", p))
+		p := addArg(blockedTags)
+		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
 	limitArg := addArg(limit)
 
@@ -1693,25 +1727,7 @@ func (r *PGRepository) QuerySearchFallback(
 		exactArg, exactArg, prefixArg, prefixArg,
 		limitArg, userArg,
 	)
-
-	rows, err := r.pool.Query(ctx, selectSQL, args...)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: search fallback: %w", err)
-	}
-	defer rows.Close()
-
-	var items []ItemSummary
-	for rows.Next() {
-		it, err := scanItemSummaryWithUserRow(rows)
-		if err != nil {
-			return nil, fmt.Errorf("catalog: scan search fallback item: %w", err)
-		}
-		items = append(items, it)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return selectSQL, args
 }
 
 // QuerySeriesDrillDownFallback queries seasons of seriesID (when seasonID == 0) or
@@ -1823,10 +1839,10 @@ func (r *PGRepository) querySeriesChildren(
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 	}
 	pageMetaJoin := ""
-	if len(access.BlockedTags) > 0 {
+	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
 		pageMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
-		p := addArg(access.BlockedTags)
-		conds = append(conds, fmt.Sprintf("(cm.tags IS NULL OR NOT (cm.tags && %s::text[]))", p))
+		p := addArg(blockedTags)
+		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
 
 	selectSQL := fmt.Sprintf(`
@@ -1997,6 +2013,57 @@ func (r *PGRepository) loadItemSummaryRaw(ctx context.Context, userID, itemID in
 func escapeILIKE(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return r.Replace(s)
+}
+
+// normalizeBlockedTagsLower trims, lowercases, and deduplicates blocked tags so
+// SQL fallback filters match in-RAM allowsCompactItem (strings.EqualFold).
+func normalizeBlockedTagsLower(tags []string) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(tags))
+	out := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		t := strings.ToLower(strings.TrimSpace(raw))
+		if t == "" {
+			continue
+		}
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
+// blockedTagsNotMatchSQL builds a case-insensitive SQL predicate matching
+// allowsCompactItem's strings.EqualFold semantics against lowercased blocked tags.
+func blockedTagsNotMatchSQL(tagsExpr, paramPlaceholder string) string {
+	return fmt.Sprintf(
+		"(%s IS NULL OR NOT EXISTS (SELECT 1 FROM unnest(%s) AS t WHERE lower(t) = ANY(%s::text[])))",
+		tagsExpr, tagsExpr, paramPlaceholder,
+	)
+}
+
+func normalizeItemKindStrings(kinds []ItemKind) []string {
+	if len(kinds) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(kinds))
+	out := make([]string, 0, len(kinds))
+	for _, k := range kinds {
+		s := strings.TrimSpace(string(k))
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
 
 func buildOrderByClause(sortBy SortField, desc bool) string {

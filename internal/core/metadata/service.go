@@ -211,13 +211,10 @@ func (s *Service) ImportReader(
 		return StoredMetadata{}, err
 	}
 
-	existing, err := s.loadOrEmpty(ctx, itemID)
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-
-	merged := metacodec.ApplyWithLocks(existing.Canonical, incoming, existing.LockedFields)
-	stored, err := s.repo.Save(ctx, itemID, merged, existing.LockedFields)
+	stored, err := s.repo.Update(ctx, itemID, func(existing StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+		merged := metacodec.ApplyWithLocks(existing.Canonical, incoming, existing.LockedFields)
+		return merged, existing.LockedFields, nil
+	})
 	if err != nil {
 		return StoredMetadata{}, err
 	}
@@ -468,8 +465,8 @@ func (s *Service) ImportSidecarWithHints(
 		return StoredMetadata{}, fmt.Errorf("%w: no sidecars adjacent to %q", ErrNotFound, cleanPath)
 	}
 
-	// Write-before-commit: store validated artwork into blob.Store before saving
-	// the blob keys into the repository.
+	// Write-before-commit: store validated artwork into blob.Store before entering
+	// the transactional metadata update so disk/network I/O never holds DB locks.
 	if len(rawArtwork) > 0 && !isFieldLocked(existing.LockedFields, "artwork") {
 		if s.blobs == nil {
 			return StoredMetadata{}, errors.New("metadata: nil blob store")
@@ -486,8 +483,10 @@ func (s *Service) ImportSidecarWithHints(
 		}
 	}
 
-	merged := metacodec.ApplyWithLocks(existing.Canonical, incoming, existing.LockedFields)
-	stored, err := s.repo.Save(ctx, itemID, merged, existing.LockedFields)
+	stored, err := s.repo.Update(ctx, itemID, func(latest StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+		merged := metacodec.ApplyWithLocks(latest.Canonical, incoming, latest.LockedFields)
+		return merged, latest.LockedFields, nil
+	})
 	if err != nil {
 		return StoredMetadata{}, err
 	}
@@ -517,23 +516,20 @@ func (s *Service) UpdateManual(
 		return StoredMetadata{}, err
 	}
 
-	existing, err := s.loadOrEmpty(ctx, itemID)
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-
-	// Admin edits intentionally override existing locks.
-	merged := metacodec.ApplyWithLocks(existing.Canonical, patch, nil)
-
 	toLock := lockFields
 	if len(toLock) == 0 {
 		toLock = editedFieldsFromPatch(patch)
 	}
-	combinedLocks := make([]string, 0, len(existing.LockedFields)+len(toLock))
-	combinedLocks = append(combinedLocks, existing.LockedFields...)
-	combinedLocks = append(combinedLocks, toLock...)
 
-	stored, err := s.repo.Save(ctx, itemID, merged, combinedLocks)
+	stored, err := s.repo.Update(ctx, itemID, func(existing StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+		// Admin edits intentionally override existing locks.
+		merged := metacodec.ApplyWithLocks(existing.Canonical, patch, nil)
+
+		combinedLocks := make([]string, 0, len(existing.LockedFields)+len(toLock))
+		combinedLocks = append(combinedLocks, existing.LockedFields...)
+		combinedLocks = append(combinedLocks, toLock...)
+		return merged, combinedLocks, nil
+	})
 	if err != nil {
 		return StoredMetadata{}, err
 	}
@@ -555,11 +551,6 @@ func (s *Service) UnlockFields(ctx context.Context, itemID int64, fields []strin
 		return StoredMetadata{}, err
 	}
 
-	existing, err := s.repo.Get(ctx, itemID)
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-
 	remove := make(map[string]struct{}, len(fields))
 	for _, f := range fields {
 		if norm := normalizeFieldName(f); norm != "" {
@@ -567,14 +558,18 @@ func (s *Service) UnlockFields(ctx context.Context, itemID int64, fields []strin
 		}
 	}
 
-	remaining := make([]string, 0, len(existing.LockedFields))
-	for _, f := range existing.LockedFields {
-		if _, drop := remove[normalizeFieldName(f)]; !drop {
-			remaining = append(remaining, f)
+	stored, err := s.repo.Update(ctx, itemID, func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
+		if !exists {
+			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}
-	}
-
-	stored, err := s.repo.Save(ctx, itemID, existing.Canonical, remaining)
+		remaining := make([]string, 0, len(existing.LockedFields))
+		for _, f := range existing.LockedFields {
+			if _, drop := remove[normalizeFieldName(f)]; !drop {
+				remaining = append(remaining, f)
+			}
+		}
+		return existing.Canonical, remaining, nil
+	})
 	if err != nil {
 		return StoredMetadata{}, err
 	}
@@ -829,8 +824,10 @@ func (s *Service) RunScraper(
 		return StoredMetadata{}, err
 	}
 
-	merged := metacodec.ApplyWithLocks(existing.Canonical, prepared, existing.LockedFields)
-	stored, err := s.repo.Save(ctx, itemID, merged, existing.LockedFields)
+	stored, err := s.repo.Update(ctx, itemID, func(latest StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+		merged := metacodec.ApplyWithLocks(latest.Canonical, prepared, latest.LockedFields)
+		return merged, latest.LockedFields, nil
+	})
 	if err != nil {
 		return StoredMetadata{}, err
 	}

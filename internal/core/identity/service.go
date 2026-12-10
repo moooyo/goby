@@ -64,6 +64,7 @@ type Repository interface {
 	RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) error
 
 	RecordRevocation(ctx context.Context, entry RevocationEntry) error
+	DeleteUserRevocations(ctx context.Context, userID int64) error
 	ListActiveRevocations(ctx context.Context, now time.Time) ([]RevocationEntry, error)
 	PruneRevocations(ctx context.Context, now time.Time) (int64, error)
 }
@@ -388,8 +389,10 @@ func (s *Service) DisableUser(ctx context.Context, userID int64) error {
 	return s.recordAndBroadcastRevocation(ctx, entry)
 }
 
-// EnableUser re-enables a previously disabled user account and clears any local
-// user-scoped revocation block so fresh authentication and tickets succeed.
+// EnableUser re-enables a previously disabled user account, deletes persisted
+// user-scoped revocation rows so restarts do not reload a stale ban, clears the
+// local revocation cache, and broadcasts a clear event over bus.TopicRevocation
+// so HA peer nodes immediately unblock the user.
 func (s *Service) EnableUser(ctx context.Context, userID int64) error {
 	if userID <= 0 {
 		return ErrNotFound
@@ -398,7 +401,20 @@ func (s *Service) EnableUser(ctx context.Context, userID int64) error {
 	if err := s.repo.SetUserDisabled(ctx, userID, false, now); err != nil {
 		return err
 	}
+	if err := s.repo.DeleteUserRevocations(ctx, userID); err != nil {
+		return err
+	}
 	s.revocations.ClearUser(userID)
+	if s.bus != nil {
+		clearEvent := RevocationEntry{
+			Scope:    RevocationUser,
+			TargetID: userID,
+			Clear:    true,
+		}
+		if err := s.bus.Publish(ctx, bus.TopicRevocation, clearEvent); err != nil {
+			return fmt.Errorf("identity: broadcast revocation clear: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -458,6 +474,10 @@ func (s *Service) Authenticate(
 	user, err := s.repo.GetUserByUsername(ctx, username)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
+			// Run a dummy bcrypt verification at the service's configured cost so
+			// missing-user logins match real-user password verification latency and
+			// do not expose a username enumeration timing oracle.
+			_ = bcrypt.CompareHashAndPassword(dummyBcryptHashForCost(s.bcryptCost), []byte(password))
 			return "", Principal{}, ErrUnauthorized
 		}
 		return "", Principal{}, err
@@ -634,6 +654,38 @@ func (s *Service) recordAndBroadcastRevocation(ctx context.Context, entry Revoca
 		}
 	}
 	return nil
+}
+
+var (
+	dummyBcryptMu     sync.RWMutex
+	dummyBcryptHashes = make(map[int][]byte)
+)
+
+func dummyBcryptHashForCost(cost int) []byte {
+	if cost < bcrypt.MinCost || cost > bcrypt.MaxCost {
+		cost = bcrypt.DefaultCost
+	}
+	dummyBcryptMu.RLock()
+	h, ok := dummyBcryptHashes[cost]
+	dummyBcryptMu.RUnlock()
+	if ok {
+		return h
+	}
+
+	generated, err := bcrypt.GenerateFromPassword([]byte("goby-dummy-timing-equalizer-password"), cost)
+	if err != nil {
+		// Fall back to a valid cost-10 bcrypt hash if generation ever fails.
+		generated = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
+	}
+
+	dummyBcryptMu.Lock()
+	if existing, exists := dummyBcryptHashes[cost]; exists {
+		dummyBcryptMu.Unlock()
+		return existing
+	}
+	dummyBcryptHashes[cost] = generated
+	dummyBcryptMu.Unlock()
+	return generated
 }
 
 func generateSessionToken() (rawToken string, tokenHash []byte, err error) {

@@ -67,6 +67,7 @@ type memAsset struct {
 	DurationMS       int64
 	Streams          []probe.StreamFacts
 	SidecarSubtitles []string
+	SidecarDigest    string
 }
 
 type memoryRepo struct {
@@ -117,6 +118,7 @@ func (r *memoryRepo) LoadExistingAssets(_ context.Context, libraryID int64) (map
 				MediaRevision: a.MediaRevision,
 				Fingerprint:   a.Fingerprint,
 				Status:        a.Status,
+				SidecarDigest: a.SidecarDigest,
 			}
 		}
 	}
@@ -230,6 +232,7 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 			DurationMS:       asset.Facts.DurationMS,
 			Streams:          append([]probe.StreamFacts(nil), asset.Facts.Streams...),
 			SidecarSubtitles: append([]string(nil), asset.SidecarSubtitles...),
+			SidecarDigest:    asset.SidecarDigest,
 		}
 
 		records = append(records, UpsertedRecord{
@@ -257,6 +260,24 @@ func (r *memoryRepo) MarkMissing(_ context.Context, libraryID int64, relPaths []
 		}
 	}
 	return marked, nil
+}
+
+func (r *memoryRepo) UpdateSidecarDigests(_ context.Context, libraryID int64, updates []SidecarDigestUpdate) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	byID := make(map[int64]string, len(updates))
+	for _, u := range updates {
+		byID[u.AssetID] = u.SidecarDigest
+	}
+	for _, a := range r.assetsByLibPath {
+		if a.LibraryID != libraryID {
+			continue
+		}
+		if d, ok := byID[a.ID]; ok {
+			a.SidecarDigest = d
+		}
+	}
+	return nil
 }
 
 func (r *memoryRepo) RelocateAssets(_ context.Context, libraryID int64, moves []RelocateRequest) ([]UpsertedRecord, error) {
@@ -2327,5 +2348,104 @@ func TestMultiEpisodeSpanSliceComputationAndExpansion(t *testing.T) {
 	}
 	if ep1.EndEpisodeNumber != 0 || ep2.EndEpisodeNumber != 0 || ep1.Title != "Episode 01" || ep2.Title != "Episode 02" {
 		t.Fatalf("unexpected expanded episodes: ep1=%+v ep2=%+v", ep1, ep2)
+	}
+}
+
+func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	repo := newMemoryRepo()
+	queue := jobs.NewMemoryQueue()
+
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixNano()
+	t1 := t0 + int64(5*time.Minute)
+	t2 := t1 + int64(5*time.Minute)
+
+	movieBytes := buildSyntheticMKV(90_000, 1920, 1080, false)
+	_ = mem.Put("Dune (2024)/Dune (2024).mkv", movieBytes, t0, "")
+	// Both NFO and SRT are strictly newer than the media file (t1 > t0).
+	_ = mem.Put("Dune (2024)/Dune (2024).nfo", []byte("<movie><title>Dune</title></movie>"), t1, "")
+	_ = mem.Put("Dune (2024)/Dune (2024).en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n"), t1, "")
+
+	scanner := NewScanner(repo, queue, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	target := LibraryTarget{LibraryID: 11, Kind: LibraryKindMovie, Backend: mem}
+
+	drainAll := func() (metaCnt, subCnt int) {
+		for {
+			j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindMetadataImport, jobs.KindSubtitleExtract, jobs.KindBuildMediaIndex}, time.Minute)
+			if err != nil || j == nil {
+				break
+			}
+			switch j.Kind {
+			case jobs.KindMetadataImport:
+				metaCnt++
+			case jobs.KindSubtitleExtract:
+				subCnt++
+			}
+			_ = queue.Complete(ctx, j.ID, "w1")
+		}
+		return metaCnt, subCnt
+	}
+
+	// Scan 1: cold ingest enqueues metadata_import + subtitle_extract + build_media_index once.
+	s1, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("scan 1: %v", err)
+	}
+	meta1, sub1 := drainAll()
+	if s1.Upserted != 1 || meta1 != 1 || sub1 != 1 {
+		t.Fatalf("scan 1 unexpected: stats=%+v meta=%d sub=%d", s1, meta1, sub1)
+	}
+
+	// Scan 2: unchanged media and unchanged sidecars (even though sidecars have mtime t1 > media t0)
+	// MUST enqueue ZERO duplicate jobs!
+	s2, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("scan 2: %v", err)
+	}
+	meta2, sub2 := drainAll()
+	if s2.UnchangedSkipped != 1 || s2.JobsEnqueued != 0 || meta2 != 0 || sub2 != 0 {
+		t.Fatalf("scan 2 triggered rescan storm: stats=%+v meta=%d sub=%d", s2, meta2, sub2)
+	}
+
+	// Scan 3: edit ONLY the NFO (changed size, even at the same mtime t1) -> enqueues ONLY 1 metadata_import.
+	_ = mem.Put("Dune (2024)/Dune (2024).nfo", []byte("<movie><title>Dune: Part Two</title></movie>"), t1, "")
+	s3, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("scan 3: %v", err)
+	}
+	meta3, sub3 := drainAll()
+	if s3.UnchangedSkipped != 1 || s3.JobsEnqueued != 1 || meta3 != 1 || sub3 != 0 {
+		t.Fatalf("scan 3 expected 1 metadata_import and 0 subtitle_extract: stats=%+v meta=%d sub=%d", s3, meta3, sub3)
+	}
+
+	// Scan 4: immediate rescan after NFO edit -> 0 jobs.
+	s4, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("scan 4: %v", err)
+	}
+	meta4, sub4 := drainAll()
+	if s4.JobsEnqueued != 0 || meta4 != 0 || sub4 != 0 {
+		t.Fatalf("scan 4 re-enqueued duplicate jobs: stats=%+v meta=%d sub=%d", s4, meta4, sub4)
+	}
+
+	// Scan 5: edit ONLY the subtitle -> enqueues ONLY 1 subtitle_extract (0 metadata_import).
+	_ = mem.Put("Dune (2024)/Dune (2024).en.srt", []byte("1\n00:00:01,000 --> 00:00:03,000\nUpdated\n"), t2, "")
+	s5, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("scan 5: %v", err)
+	}
+	meta5, sub5 := drainAll()
+	if s5.JobsEnqueued != 1 || meta5 != 0 || sub5 != 1 {
+		t.Fatalf("scan 5 expected 0 metadata_import and 1 subtitle_extract: stats=%+v meta=%d sub=%d", s5, meta5, sub5)
+	}
+
+	// Scan 6: immediate rescan after subtitle edit -> 0 jobs.
+	s6, err := scanner.ScanLibrary(ctx, target)
+	if err != nil {
+		t.Fatalf("scan 6: %v", err)
+	}
+	if s6.JobsEnqueued != 0 {
+		t.Fatalf("scan 6 re-enqueued duplicate jobs: %+v", s6)
 	}
 }

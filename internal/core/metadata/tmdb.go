@@ -623,7 +623,7 @@ func (s *TMDBScraper) resolveSeasonTarget(
 	lang string,
 ) (seriesID string, seasonNum int, err error) {
 	seasonNum = req.SeasonNumber
-	if id := lookupExternalID(req.ExternalIDs, "tmdb_series", "tmdb"); id != "" {
+	if id := lookupExternalID(req.ExternalIDs, "tmdb_series"); id != "" {
 		return id, seasonNum, nil
 	}
 
@@ -661,7 +661,7 @@ func (s *TMDBScraper) resolveEpisodeTarget(
 ) (seriesID string, seasonNum int, episodeNum int, err error) {
 	seasonNum = req.SeasonNumber
 	episodeNum = req.EpisodeNumber
-	if id := lookupExternalID(req.ExternalIDs, "tmdb_series", "tmdb"); id != "" {
+	if id := lookupExternalID(req.ExternalIDs, "tmdb_series"); id != "" {
 		return id, seasonNum, episodeNum, nil
 	}
 
@@ -1091,6 +1091,9 @@ func pickBestTMDBSearchResult(results []tmdbSearchResult, wantTitle string, want
 			bestScore = score
 			bestIdx = i
 		}
+	}
+	if bestScore <= 0 {
+		return tmdbSearchResult{}, false
 	}
 	return results[bestIdx], true
 }

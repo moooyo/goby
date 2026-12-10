@@ -51,6 +51,12 @@ func (c *RevocationCache) Subscribe(eventBus bus.Bus) func() {
 		if err := json.Unmarshal(ev.Payload, &entry); err != nil {
 			return
 		}
+		if entry.Clear {
+			if entry.Scope == RevocationUser {
+				c.ClearUser(entry.TargetID)
+			}
+			return
+		}
 		c.Record(entry)
 	})
 }

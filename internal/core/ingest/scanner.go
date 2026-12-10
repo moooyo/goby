@@ -2,6 +2,9 @@ package ingest
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path"
@@ -41,6 +44,7 @@ type ExistingAsset struct {
 	MediaRevision int32
 	Fingerprint   string
 	Status        string
+	SidecarDigest string
 }
 
 // ScannedAsset holds a newly discovered or modified media file along with its
@@ -56,6 +60,7 @@ type ScannedAsset struct {
 	SidecarMetadata  []string
 	SidecarPosters   []string
 	SidecarBackdrops []string
+	SidecarDigest    string
 	MediaRevision    int32
 }
 
@@ -99,6 +104,20 @@ type RelocateRequest struct {
 // segment cache entries) when files are moved or renamed.
 type RelocationRepository interface {
 	RelocateAssets(ctx context.Context, libraryID int64, moves []RelocateRequest) ([]UpsertedRecord, error)
+}
+
+// SidecarDigestUpdate carries the new deterministic sidecar digest for an
+// unchanged media asset whose sidecars were newly discovered or modified.
+type SidecarDigestUpdate struct {
+	AssetID       int64
+	SidecarDigest string
+}
+
+// SidecarDigestRepository is an optional Repository extension that persists
+// updated sidecar digests on media_assets so subsequent rescans with unchanged
+// sidecars enqueue zero duplicate jobs.
+type SidecarDigestRepository interface {
+	UpdateSidecarDigests(ctx context.Context, libraryID int64, updates []SidecarDigestUpdate) error
 }
 
 // FallbackProber is invoked only when the pure-Go kernel/probe returns ok=false
@@ -256,6 +275,7 @@ type probeTask struct {
 	sidecarMetadata  []string
 	sidecarPosters   []string
 	sidecarBackdrops []string
+	sidecarDigest    string
 }
 
 type probeResult struct {
@@ -272,6 +292,7 @@ type fpSizeKey struct {
 
 type sidecarFile struct {
 	relPath string
+	size    int64
 	mtimeNS int64
 }
 
@@ -294,26 +315,29 @@ func newSidecarIndex() *sidecarIndex {
 	}
 }
 
-func (idx *sidecarIndex) matchSubtitles(mediaRelPath string) (paths []string, maxMtime int64) {
+func (idx *sidecarIndex) matchSubtitles(mediaRelPath string) (paths []string, maxMtime int64, digest string) {
 	dir := path.Dir(mediaRelPath)
 	subs := idx.dirSubtitles[dir]
 	if len(subs) == 0 {
-		return nil, 0
+		return nil, 0, ""
 	}
+	var matched []sidecarFile
 	for _, sub := range subs {
 		if _, ok := ParseSubtitleSidecar(mediaRelPath, sub.relPath); ok {
 			paths = append(paths, sub.relPath)
+			matched = append(matched, sub)
 			if sub.mtimeNS > maxMtime {
 				maxMtime = sub.mtimeNS
 			}
 		}
 	}
-	return paths, maxMtime
+	return paths, maxMtime, hashSidecarFiles(matched)
 }
 
 type rankedSidecar struct {
 	relPath string
 	rank    int
+	size    int64
 	mtimeNS int64
 }
 
@@ -433,13 +457,13 @@ func sortRankedPaths(items []rankedSidecar) ([]string, int64) {
 	return out, maxMtime
 }
 
-func (idx *sidecarIndex) matchMediaSidecars(mediaRelPath string) (meta, posters, backdrops []string, maxMtime int64) {
+func (idx *sidecarIndex) matchMediaSidecars(mediaRelPath string) (meta, posters, backdrops []string, maxMtime int64, digest string) {
 	dir := path.Dir(mediaRelPath)
 
 	var rankedMeta []rankedSidecar
 	for _, m := range idx.dirMetadata[dir] {
 		if rank, ok := metadataSidecarRank(mediaRelPath, m.relPath); ok {
-			rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.relPath, rank: rank, mtimeNS: m.mtimeNS})
+			rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.relPath, rank: rank, size: m.size, mtimeNS: m.mtimeNS})
 		}
 	}
 	// Check immediate parent directory for tvshow.nfo / series.goby.json.
@@ -447,7 +471,7 @@ func (idx *sidecarIndex) matchMediaSidecars(mediaRelPath string) (meta, posters,
 		parentDir := path.Dir(dir)
 		for _, m := range idx.dirMetadata[parentDir] {
 			if rank, ok := metadataSidecarRank(mediaRelPath, m.relPath); ok {
-				rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.relPath, rank: rank, mtimeNS: m.mtimeNS})
+				rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.relPath, rank: rank, size: m.size, mtimeNS: m.mtimeNS})
 			}
 		}
 	}
@@ -459,9 +483,9 @@ func (idx *sidecarIndex) matchMediaSidecars(mediaRelPath string) (meta, posters,
 			continue
 		}
 		if slot == "poster" {
-			rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.relPath, rank: rank, mtimeNS: a.mtimeNS})
+			rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.relPath, rank: rank, size: a.size, mtimeNS: a.mtimeNS})
 		} else if slot == "backdrop" {
-			rankedBackdrops = append(rankedBackdrops, rankedSidecar{relPath: a.relPath, rank: rank, mtimeNS: a.mtimeNS})
+			rankedBackdrops = append(rankedBackdrops, rankedSidecar{relPath: a.relPath, rank: rank, size: a.size, mtimeNS: a.mtimeNS})
 		}
 	}
 
@@ -470,7 +494,69 @@ func (idx *sidecarIndex) matchMediaSidecars(mediaRelPath string) (meta, posters,
 	posters, pMtime = sortRankedPaths(rankedPosters)
 	backdrops, bMtime = sortRankedPaths(rankedBackdrops)
 	maxMtime = max(mMtime, max(pMtime, bMtime))
-	return meta, posters, backdrops, maxMtime
+
+	all := make([]sidecarFile, 0, len(rankedMeta)+len(rankedPosters)+len(rankedBackdrops))
+	for _, r := range rankedMeta {
+		all = append(all, sidecarFile{relPath: r.relPath, size: r.size, mtimeNS: r.mtimeNS})
+	}
+	for _, r := range rankedPosters {
+		all = append(all, sidecarFile{relPath: r.relPath, size: r.size, mtimeNS: r.mtimeNS})
+	}
+	for _, r := range rankedBackdrops {
+		all = append(all, sidecarFile{relPath: r.relPath, size: r.size, mtimeNS: r.mtimeNS})
+	}
+	return meta, posters, backdrops, maxMtime, hashSidecarFiles(all)
+}
+
+func hashSidecarFiles(files []sidecarFile) string {
+	if len(files) == 0 {
+		return ""
+	}
+	sorted := make([]sidecarFile, len(files))
+	copy(sorted, files)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].relPath != sorted[j].relPath {
+			return sorted[i].relPath < sorted[j].relPath
+		}
+		if sorted[i].size != sorted[j].size {
+			return sorted[i].size < sorted[j].size
+		}
+		return sorted[i].mtimeNS < sorted[j].mtimeNS
+	})
+	h := sha256.New()
+	var numBuf [16]byte
+	for _, f := range sorted {
+		_, _ = h.Write([]byte(f.relPath))
+		_, _ = h.Write([]byte{0})
+		binary.BigEndian.PutUint64(numBuf[0:8], uint64(f.size))
+		binary.BigEndian.PutUint64(numBuf[8:16], uint64(f.mtimeNS))
+		_, _ = h.Write(numBuf[:])
+		_, _ = h.Write([]byte{0})
+	}
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:16])
+}
+
+func formatCombinedSidecarDigest(metaDigest, subDigest string) string {
+	if metaDigest == "" && subDigest == "" {
+		return ""
+	}
+	return "m:" + metaDigest + "|s:" + subDigest
+}
+
+func parseCombinedSidecarDigest(combined string) (metaDigest, subDigest string, hasDigest bool) {
+	if combined == "" {
+		return "", "", false
+	}
+	if !strings.HasPrefix(combined, "m:") {
+		return combined, combined, true
+	}
+	rest := strings.TrimPrefix(combined, "m:")
+	mPart, sPart, ok := strings.Cut(rest, "|s:")
+	if !ok {
+		return combined, combined, true
+	}
+	return mPart, sPart, true
 }
 
 func episodeParentDirs(episodeRelPath string) (seriesDir string, seasonDir string, hasSeasonDir bool) {
@@ -645,15 +731,15 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 
 		case IsSubtitleSidecar(rel):
 			dir := path.Dir(rel)
-			sidecars.dirSubtitles[dir] = append(sidecars.dirSubtitles[dir], sidecarFile{relPath: rel, mtimeNS: entry.MtimeNS})
+			sidecars.dirSubtitles[dir] = append(sidecars.dirSubtitles[dir], sidecarFile{relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS})
 
 		case IsMetadataSidecar(rel):
 			dir := path.Dir(rel)
-			sidecars.dirMetadata[dir] = append(sidecars.dirMetadata[dir], sidecarFile{relPath: rel, mtimeNS: entry.MtimeNS})
+			sidecars.dirMetadata[dir] = append(sidecars.dirMetadata[dir], sidecarFile{relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS})
 
 		case IsArtworkSidecar(rel):
 			dir := path.Dir(rel)
-			sidecars.dirArtwork[dir] = append(sidecars.dirArtwork[dir], sidecarFile{relPath: rel, mtimeNS: entry.MtimeNS})
+			sidecars.dirArtwork[dir] = append(sidecars.dirArtwork[dir], sidecarFile{relPath: rel, size: entry.Size, mtimeNS: entry.MtimeNS})
 		}
 		return nil
 	}
@@ -834,10 +920,13 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 		}
 	}
 
-	// Attach matching local sidecar subtitles, metadata, and artwork hints to each changed media file.
+	// Attach matching local sidecar subtitles, metadata, artwork hints, and
+	// deterministic sidecar digest to each changed media file.
 	for i := range changedTasks {
-		changedTasks[i].sidecarSubtitles, _ = sidecars.matchSubtitles(changedTasks[i].relPath)
-		changedTasks[i].sidecarMetadata, changedTasks[i].sidecarPosters, changedTasks[i].sidecarBackdrops, _ = sidecars.matchMediaSidecars(changedTasks[i].relPath)
+		var subDigest, metaDigest string
+		changedTasks[i].sidecarSubtitles, _, subDigest = sidecars.matchSubtitles(changedTasks[i].relPath)
+		changedTasks[i].sidecarMetadata, changedTasks[i].sidecarPosters, changedTasks[i].sidecarBackdrops, _, metaDigest = sidecars.matchMediaSidecars(changedTasks[i].relPath)
+		changedTasks[i].sidecarDigest = formatCombinedSidecarDigest(metaDigest, subDigest)
 	}
 
 	// Phase 2: Bounded worker pool probing (pure-Go probe first, optional fallback)
@@ -850,19 +939,29 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 	}
 
 	// Phase 2.5: Sidecar change detection for unchanged media files.
-	// If a local sidecar (.goby.json, .nfo, tvshow.nfo, poster/backdrop, or subtitle)
-	// was added or modified after the media file's persisted MtimeNS, enqueue
-	// MetadataImport / SubtitleExtract with pre-discovered sidecar hints.
+	// Compare the deterministic digest over discovered sidecar (rel_path, size, mtime_ns)
+	// tuples against the persisted media_assets.sidecar_digest so modified/added sidecars
+	// enqueue MetadataImport / SubtitleExtract once and subsequent scans with unchanged
+	// sidecars enqueue zero duplicate jobs.
 	if s.queue != nil && len(unchangedMedia) > 0 {
 		var sidecarJobs []jobs.EnqueueRequest
+		var digestUpdates []SidecarDigestUpdate
 		for _, u := range unchangedMedia {
 			if u.existing.ItemID <= 0 {
 				continue
 			}
-			metaPaths, posterPaths, backdropPaths, maxMetaMtime := sidecars.matchMediaSidecars(u.relPath)
-			if maxMetaMtime > u.existing.MtimeNS && (len(metaPaths) > 0 || len(posterPaths) > 0 || len(backdropPaths) > 0) {
+			metaPaths, posterPaths, backdropPaths, maxMetaMtime, metaDigest := sidecars.matchMediaSidecars(u.relPath)
+			subPaths, maxSubMtime, subDigest := sidecars.matchSubtitles(u.relPath)
+			currentDigest := formatCombinedSidecarDigest(metaDigest, subDigest)
+			if currentDigest == u.existing.SidecarDigest {
+				continue
+			}
+
+			prevMetaDigest, prevSubDigest, hasPrevDigest := parseCombinedSidecarDigest(u.existing.SidecarDigest)
+			metaChanged := (hasPrevDigest && metaDigest != prevMetaDigest) || (!hasPrevDigest && maxMetaMtime > u.existing.MtimeNS)
+			if metaChanged && (len(metaPaths) > 0 || len(posterPaths) > 0 || len(backdropPaths) > 0) {
 				parsed := ParsePath(target.Kind, u.relPath)
-				metaKey := fmt.Sprintf("lib:%d:work:%s:sidecar:%d", target.LibraryID, parsed.CanonicalKey, maxMetaMtime)
+				metaKey := fmt.Sprintf("lib:%d:work:%s:sidecar:%s", target.LibraryID, parsed.CanonicalKey, metaDigest)
 				sidecarJobs = append(sidecarJobs, jobs.EnqueueRequest{
 					Kind:        jobs.KindMetadataImport,
 					ResourceKey: metaKey,
@@ -886,13 +985,13 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 				})
 			}
 
-			subPaths, maxSubMtime := sidecars.matchSubtitles(u.relPath)
-			if maxSubMtime > u.existing.MtimeNS && len(subPaths) > 0 {
+			subChanged := (hasPrevDigest && subDigest != prevSubDigest) || (!hasPrevDigest && maxSubMtime > u.existing.MtimeNS)
+			if subChanged && len(subPaths) > 0 {
 				rev := u.existing.MediaRevision
 				if rev < 1 {
 					rev = 1
 				}
-				subKey := fmt.Sprintf("lib:%d:asset:%s:sub:%d", target.LibraryID, u.relPath, maxSubMtime)
+				subKey := fmt.Sprintf("lib:%d:asset:%s:sub:%s", target.LibraryID, u.relPath, subDigest)
 				sidecarJobs = append(sidecarJobs, jobs.EnqueueRequest{
 					Kind:        jobs.KindSubtitleExtract,
 					ResourceKey: subKey,
@@ -907,10 +1006,24 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 					},
 				})
 			}
+
+			if u.existing.AssetID > 0 {
+				digestUpdates = append(digestUpdates, SidecarDigestUpdate{
+					AssetID:       u.existing.AssetID,
+					SidecarDigest: currentDigest,
+				})
+			}
 		}
 		if len(sidecarJobs) > 0 {
 			if err := s.enqueueJobs(ctx, target.LibraryID, sidecarJobs, &stats); err != nil {
 				return stats, err
+			}
+		}
+		if len(digestUpdates) > 0 {
+			if digestRepo, ok := s.repo.(SidecarDigestRepository); ok {
+				if err := digestRepo.UpdateSidecarDigests(ctx, target.LibraryID, digestUpdates); err != nil {
+					return stats, fmt.Errorf("ingest: update sidecar digests for library %d: %w", target.LibraryID, err)
+				}
 			}
 		}
 	}
@@ -1131,6 +1244,7 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 			SidecarMetadata:  task.sidecarMetadata,
 			SidecarPosters:   task.sidecarPosters,
 			SidecarBackdrops: task.sidecarBackdrops,
+			SidecarDigest:    task.sidecarDigest,
 			MediaRevision:    task.nextRevision,
 		},
 		probedNative: probedNative,

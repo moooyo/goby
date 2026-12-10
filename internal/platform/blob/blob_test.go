@@ -500,3 +500,190 @@ func TestMarkAndSweepLocalCAS(t *testing.T) {
 		t.Errorf("expired blob was not deleted: %v", err)
 	}
 }
+
+type walkHookStore struct {
+	blob.Store
+	cond   blob.ConditionalDeleter
+	onWalk func(info blob.BlobInfo)
+}
+
+func (w *walkHookStore) Walk(ctx context.Context, fn func(blob.BlobInfo) error) error {
+	return w.Store.Walk(ctx, func(info blob.BlobInfo) error {
+		if w.onWalk != nil {
+			w.onWalk(info)
+		}
+		return fn(info)
+	})
+}
+
+func (w *walkHookStore) DeleteIfOlderThan(ctx context.Context, key string, cutoff time.Time) (bool, error) {
+	return w.cond.DeleteIfOlderThan(ctx, key, cutoff)
+}
+
+func TestMarkAndSweepTOCTOUConcurrentPutRetainsRefreshedBlob(t *testing.T) {
+	ctx := context.Background()
+	payload := []byte("re-uploaded-between-walk-and-delete-payload")
+
+	t.Run("memory_store", func(t *testing.T) {
+		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		now := base
+		store := blob.NewMemoryStore(blob.WithClock(func() time.Time { return now }))
+
+		key, _, err := store.Put(ctx, bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("Put initial: %v", err)
+		}
+
+		gcNow := base.Add(10 * 24 * time.Hour)
+		now = gcNow
+
+		refreshed := false
+		hooked := &walkHookStore{
+			Store: store,
+			cond:  store,
+			onWalk: func(info blob.BlobInfo) {
+				if info.Key == key && !refreshed {
+					refreshed = true
+					// Simulate concurrent Put arriving after Walk observed the stale ModTime
+					// and before MarkAndSweep attempts DeleteIfOlderThan.
+					if _, _, putErr := store.Put(ctx, bytes.NewReader(payload)); putErr != nil {
+						t.Errorf("concurrent Put during Walk: %v", putErr)
+					}
+				}
+			},
+		}
+
+		res, err := blob.MarkAndSweep(ctx, hooked, map[string]struct{}{}, gcNow, blob.DefaultGCGracePeriod)
+		if err != nil {
+			t.Fatalf("MarkAndSweep: %v", err)
+		}
+		if res.Deleted != 0 || res.GraceRetained != 1 {
+			t.Fatalf("expected refreshed blob to be retained (Deleted=0, GraceRetained=1), got %+v", res)
+		}
+		if _, err := store.Stat(ctx, key); err != nil {
+			t.Fatalf("refreshed blob was lost: %v", err)
+		}
+	})
+
+	t.Run("local_cas_deterministic_and_race", func(t *testing.T) {
+		root := t.TempDir()
+		gcNow := time.Now().UTC()
+		cas, err := blob.NewLocalCAS(root, blob.WithClock(func() time.Time { return gcNow }))
+		if err != nil {
+			t.Fatalf("NewLocalCAS: %v", err)
+		}
+
+		key, _, err := cas.Put(ctx, bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("Put initial: %v", err)
+		}
+		oldTime := gcNow.Add(-blob.DefaultGCGracePeriod - 2*time.Hour)
+		p := filepath.Join(root, key[0:2], key[2:4], key)
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatalf("Chtimes: %v", err)
+		}
+
+		refreshed := false
+		hooked := &walkHookStore{
+			Store: cas,
+			cond:  cas,
+			onWalk: func(info blob.BlobInfo) {
+				if info.Key == key && !refreshed {
+					refreshed = true
+					if _, _, putErr := cas.Put(ctx, bytes.NewReader(payload)); putErr != nil {
+						t.Errorf("concurrent LocalCAS Put during Walk: %v", putErr)
+					}
+				}
+			},
+		}
+
+		res, err := blob.MarkAndSweep(ctx, hooked, map[string]struct{}{}, gcNow, blob.DefaultGCGracePeriod)
+		if err != nil {
+			t.Fatalf("MarkAndSweep: %v", err)
+		}
+		if res.Deleted != 0 || res.GraceRetained != 1 {
+			t.Fatalf("expected LocalCAS refreshed blob retained (Deleted=0, GraceRetained=1), got %+v", res)
+		}
+		rc, _, err := cas.Get(ctx, key)
+		if err != nil {
+			t.Fatalf("Get after GC: %v", err)
+		}
+		got, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("blob content corrupted after GC race: got %q", got)
+		}
+
+		// Concurrent stress under -race: repeated Put refreshes racing with MarkAndSweep.
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _, _ = cas.Put(ctx, bytes.NewReader(payload))
+				}
+			}
+		}()
+		for i := 0; i < 8; i++ {
+			if _, err := blob.MarkAndSweep(ctx, cas, map[string]struct{}{}, gcNow, blob.DefaultGCGracePeriod); err != nil {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("stress MarkAndSweep iter %d: %v", i, err)
+			}
+		}
+		close(stop)
+		wg.Wait()
+		if _, err := cas.Stat(ctx, key); err != nil {
+			t.Fatalf("live refreshed blob missing after concurrent stress: %v", err)
+		}
+	})
+}
+
+func TestLocalCASStartupSweepsStaleTmpPutFiles(t *testing.T) {
+	root := t.TempDir()
+	tmpDir := filepath.Join(root, ".tmp")
+	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	stalePut := filepath.Join(tmpDir, "put-stale-crash")
+	freshPut := filepath.Join(tmpDir, "put-fresh-inflight")
+	otherOld := filepath.Join(tmpDir, "keep-other-file")
+
+	for _, f := range []string{stalePut, freshPut, otherOld} {
+		if err := os.WriteFile(f, []byte("tmp"), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", f, err)
+		}
+	}
+	staleTime := now.Add(-2 * time.Hour)
+	freshTime := now.Add(-5 * time.Minute)
+	if err := os.Chtimes(stalePut, staleTime, staleTime); err != nil {
+		t.Fatalf("Chtimes stalePut: %v", err)
+	}
+	if err := os.Chtimes(otherOld, staleTime, staleTime); err != nil {
+		t.Fatalf("Chtimes otherOld: %v", err)
+	}
+	if err := os.Chtimes(freshPut, freshTime, freshTime); err != nil {
+		t.Fatalf("Chtimes freshPut: %v", err)
+	}
+
+	if _, err := blob.NewLocalCAS(root, blob.WithClock(func() time.Time { return now })); err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+
+	if _, err := os.Stat(stalePut); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale put-* file to be swept on startup, Stat err = %v", err)
+	}
+	if _, err := os.Stat(freshPut); err != nil {
+		t.Fatalf("expected fresh put-* file to be retained, Stat err = %v", err)
+	}
+	if _, err := os.Stat(otherOld); err != nil {
+		t.Fatalf("expected non-put-* file to be untouched, Stat err = %v", err)
+	}
+}

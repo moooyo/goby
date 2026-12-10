@@ -261,6 +261,21 @@ func (r *MemoryRepository) RecordRevocation(_ context.Context, entry RevocationE
 	return nil
 }
 
+func (r *MemoryRepository) DeleteUserRevocations(_ context.Context, userID int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	kept := r.revocations[:0]
+	for _, e := range r.revocations {
+		if e.Scope == RevocationUser && e.TargetID == userID {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	r.revocations = kept
+	return nil
+}
+
 func (r *MemoryRepository) ListActiveRevocations(_ context.Context, now time.Time) ([]RevocationEntry, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

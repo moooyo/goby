@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -739,5 +740,100 @@ func TestImportSidecarWithHintsZeroStatCalls(t *testing.T) {
 	}
 	if counting.statCalls != 0 {
 		t.Fatalf("expected 0 backend.Stat calls for known-empty hints, got %d", counting.statCalls)
+	}
+}
+
+func TestConcurrentUpdateManualAndImportReaderPreservesLockedFields(t *testing.T) {
+	ctx := context.Background()
+	repo := NewMemoryRepository()
+	repo.SetItemLibrary(777, 1)
+	svc := NewService(repo, blob.NewMemoryStore(), nil)
+
+	// Seed initial metadata.
+	if _, err := svc.ImportReader(ctx, 777, "emby_nfo", strings.NewReader(`<movie><title>Original</title><plot>Initial plot</plot><year>2020</year></movie>`)); err != nil {
+		t.Fatalf("seed ImportReader: %v", err)
+	}
+
+	// Hammer the same item concurrently with UpdateManual (locking title) and
+	// ImportReader (trying to overwrite title & updating overview/tagline).
+	// Transactional Repository.Update ensures neither operation can clobber
+	// locked_fields or overwrite the locked manual title.
+	const iterations = 40
+	var wg sync.WaitGroup
+	errCh := make(chan error, iterations*2)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			if _, err := svc.UpdateManual(ctx, 777, metacodec.CanonicalMetadata{
+				Title: "Admin Locked Title",
+			}, []string{"title"}); err != nil {
+				errCh <- fmt.Errorf("UpdateManual iter %d: %w", i, err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			nfo := fmt.Sprintf(`<movie><title>Scraper Title %d</title><plot>Plot %d</plot><tagline>Tag %d</tagline></movie>`, i, i, i)
+			if _, err := svc.ImportReader(ctx, 777, "emby_nfo", strings.NewReader(nfo)); err != nil {
+				errCh <- fmt.Errorf("ImportReader iter %d: %w", i, err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// After both loops settle, run one final ImportReader and confirm locked title survived.
+	finalDoc, err := svc.ImportReader(ctx, 777, "emby_nfo", strings.NewReader(`<movie><title>Post Race Overwrite</title><plot>Final plot</plot></movie>`))
+	if err != nil {
+		t.Fatalf("final ImportReader: %v", err)
+	}
+	if !slices.Contains(finalDoc.LockedFields, "title") {
+		t.Fatalf("expected 'title' to remain in LockedFields, got %v", finalDoc.LockedFields)
+	}
+	if finalDoc.Canonical.Title != "Admin Locked Title" {
+		t.Fatalf("locked manual title was clobbered: got %q, want %q", finalDoc.Canonical.Title, "Admin Locked Title")
+	}
+	if finalDoc.Canonical.Overview != "Final plot" {
+		t.Fatalf("unlocked overview was not updated: got %q", finalDoc.Canonical.Overview)
+	}
+}
+
+func TestPrepareEntitiesForSyncDeterministicOrder(t *testing.T) {
+	inputA := []metacodec.EntityRef{
+		{Kind: metacodec.EntityPerson, Name: "Zendaya", Role: "actor", SortOrder: 2},
+		{Kind: metacodec.EntityStudio, Name: "A24", Role: "studio", SortOrder: 0},
+		{Kind: metacodec.EntityPerson, Name: "Denis Villeneuve", Role: "director", SortOrder: 0},
+		{Kind: metacodec.EntityPerson, Name: "Timothee Chalamet", Role: "actor", SortOrder: 1},
+		{Kind: metacodec.EntityPerson, Name: "zendaya", Role: "actor", SortOrder: 2}, // duplicate by norm_name
+	}
+	inputB := []metacodec.EntityRef{
+		{Kind: metacodec.EntityPerson, Name: "Timothee Chalamet", Role: "actor", SortOrder: 1},
+		{Kind: metacodec.EntityPerson, Name: "Zendaya", Role: "actor", SortOrder: 2},
+		{Kind: metacodec.EntityPerson, Name: "Denis Villeneuve", Role: "director", SortOrder: 0},
+		{Kind: metacodec.EntityStudio, Name: "A24", Role: "studio", SortOrder: 0},
+	}
+
+	gotA := prepareEntitiesForSync(inputA)
+	gotB := prepareEntitiesForSync(inputB)
+	if len(gotA) != 4 || len(gotB) != 4 {
+		t.Fatalf("unexpected dedup lengths: len(A)=%d len(B)=%d", len(gotA), len(gotB))
+	}
+	for i := range gotA {
+		if gotA[i] != gotB[i] {
+			t.Fatalf("entity order diverged at %d: A=%+v B=%+v", i, gotA[i], gotB[i])
+		}
+		if i > 0 {
+			if gotA[i].kind < gotA[i-1].kind || (gotA[i].kind == gotA[i-1].kind && gotA[i].normName < gotA[i-1].normName) {
+				t.Fatalf("entities not sorted by (kind, norm_name): %+v", gotA)
+			}
+		}
 	}
 }

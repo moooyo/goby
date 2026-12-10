@@ -442,7 +442,7 @@ func TestTMDBScraperSeriesSeasonEpisodeAndStillArtwork(t *testing.T) {
 	// 3. Episode fetch by series TMDB ID + still artwork.
 	epDoc, epArt, err := scraper.Fetch(ctx, ScrapeRequest{
 		Kind:          metacodec.KindEpisode,
-		ExternalIDs:   map[string]string{"tmdb": "1396"},
+		ExternalIDs:   map[string]string{"tmdb_series": "1396"},
 		SeasonNumber:  1,
 		EpisodeNumber: 1,
 	})
@@ -941,5 +941,109 @@ func TestTMDBScraper429RetryContentRatingsAndParentSeriesIDReuse(t *testing.T) {
 	defer cancel()
 	if err := slowBucket.wait(cancelCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("rate limiter cancel err = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestTMDBZeroScoreSearchReturnsNotFoundAndSeasonEpisodeIgnoreOwnTMDBID(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. pickBestTMDBSearchResult must return (_, false) when neither title nor year matches.
+	unrelated := []tmdbSearchResult{
+		{ID: 101, Title: "Completely Different Movie", ReleaseDate: "1995-05-01"},
+		{ID: 102, Title: "Another Unrelated Film", ReleaseDate: "2001-03-15"},
+	}
+	if got, ok := pickBestTMDBSearchResult(unrelated, "Unknown Home Video", 2024); ok {
+		t.Fatalf("pickBestTMDBSearchResult returned match (%+v) for zero-score results, want (_, false)", got)
+	}
+
+	var wrongSeriesPathHit int32
+	var tvSearchHit int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/3/search/movie":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"id": 999, "title": "Totally Unrelated Popular Movie", "release_date": "1999-01-01"},
+				},
+			})
+		case "/3/tv/62085/season/1", "/3/tv/62085/season/1/episode/1", "/3/tv/3572/season/1":
+			atomic.AddInt32(&wrongSeriesPathHit, 1)
+			http.Error(w, "episode/season tmdb id was misused as series id", http.StatusBadRequest)
+		case "/3/search/tv":
+			atomic.AddInt32(&tvSearchHit, 1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"id": 1396, "name": "Breaking Bad", "first_air_date": "2008-01-20"},
+				},
+			})
+		case "/3/tv/1396/season/1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":            3572,
+				"name":          "Season 1",
+				"season_number": 1,
+			})
+		case "/3/tv/1396/season/1/episode/1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             62085,
+				"name":           "Pilot",
+				"season_number":  1,
+				"episode_number": 1,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	scraper, err := NewTMDBScraper(TMDBConfig{
+		APIKey:         "test-key",
+		BaseURL:        srv.URL + "/3",
+		DisableArtwork: true,
+	})
+	if err != nil {
+		t.Fatalf("NewTMDBScraper: %v", err)
+	}
+
+	// 2. Unmatched movie search must return ErrNotFound rather than stamping results[0].
+	if _, _, err := scraper.Fetch(ctx, ScrapeRequest{
+		Kind:        metacodec.KindMovie,
+		Title:       "Nonexistent Indie Short",
+		ReleaseYear: 2025,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unmatched movie Fetch err = %v, want ErrNotFound", err)
+	}
+
+	// 3. Episode with only its own "tmdb" ID (no "tmdb_series") must NOT call /tv/62085/...
+	// Instead it falls through to /search/tv using Title and resolves series 1396.
+	epDoc, _, err := scraper.Fetch(ctx, ScrapeRequest{
+		Kind:          metacodec.KindEpisode,
+		Title:         "Breaking Bad",
+		ExternalIDs:   map[string]string{"tmdb": "62085"},
+		SeasonNumber:  1,
+		EpisodeNumber: 1,
+	})
+	if err != nil {
+		t.Fatalf("episode Fetch with own tmdb id: %v", err)
+	}
+	if epDoc.ExternalIDs["tmdb_series"] != "1396" || epDoc.Title != "Pilot" {
+		t.Fatalf("unexpected episode doc: %+v", epDoc)
+	}
+
+	// 4. Season with only its own "tmdb" ID and no Title/IMDb must return ErrNotFound,
+	// never calling /tv/3572/season/1.
+	if _, _, err := scraper.Fetch(ctx, ScrapeRequest{
+		Kind:         metacodec.KindSeason,
+		ExternalIDs:  map[string]string{"tmdb": "3572"},
+		SeasonNumber: 1,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("season Fetch with only own tmdb id err = %v, want ErrNotFound", err)
+	}
+
+	if got := atomic.LoadInt32(&wrongSeriesPathHit); got != 0 {
+		t.Fatalf("season/episode own tmdb ID was erroneously used as series ID %d times", got)
+	}
+	if got := atomic.LoadInt32(&tvSearchHit); got != 1 {
+		t.Fatalf("expected 1 /search/tv fallback call, got %d", got)
 	}
 }

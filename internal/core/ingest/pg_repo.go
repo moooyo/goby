@@ -134,7 +134,7 @@ func (r *PGRepository) LoadExistingAssets(ctx context.Context, libraryID int64) 
 	}
 
 	rows, err := r.pool.Query(ctx, `
-		SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.media_revision, a.fingerprint, a.status
+		SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.media_revision, a.fingerprint, a.status, a.sidecar_digest
 		FROM media_assets a
 		LEFT JOIN media_versions v ON v.id = a.version_id
 		WHERE a.library_id = $1
@@ -151,7 +151,7 @@ func (r *PGRepository) LoadExistingAssets(ctx context.Context, libraryID int64) 
 		var a ExistingAsset
 		if err := rows.Scan(
 			&a.AssetID, &a.ItemID, &a.RelPath, &a.FileSize, &a.MtimeNS,
-			&a.MediaRevision, &a.Fingerprint, &a.Status,
+			&a.MediaRevision, &a.Fingerprint, &a.Status, &a.SidecarDigest,
 		); err != nil {
 			return nil, err
 		}
@@ -665,6 +665,7 @@ func (r *PGRepository) ensureMediaVersion(
 	err = tx.QueryRow(ctx, `
 		INSERT INTO media_versions (item_id, label, is_default)
 		VALUES ($1, $2, $3)
+		ON CONFLICT (item_id, label) DO UPDATE SET label = EXCLUDED.label
 		RETURNING id`,
 		itemID, label, !hasExisting,
 	).Scan(&newID)
@@ -674,6 +675,40 @@ func (r *PGRepository) ensureMediaVersion(
 	cache[key] = newID
 	return newID, nil
 }
+
+// UpdateSidecarDigests persists deterministic sidecar digests for unchanged media
+// assets in a single bulk UNNEST statement so subsequent rescans skip duplicate
+// metadata_import / subtitle_extract jobs.
+func (r *PGRepository) UpdateSidecarDigests(ctx context.Context, libraryID int64, updates []SidecarDigestUpdate) error {
+	if r == nil || r.pool == nil {
+		return errors.New("ingest: nil pg pool")
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	sorted := make([]SidecarDigestUpdate, len(updates))
+	copy(sorted, updates)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].AssetID < sorted[j].AssetID
+	})
+	assetIDs := make([]int64, len(sorted))
+	digests := make([]string, len(sorted))
+	for i, u := range sorted {
+		assetIDs[i] = u.AssetID
+		digests[i] = u.SidecarDigest
+	}
+	_, err := r.pool.Exec(ctx, `
+		UPDATE media_assets AS a
+		SET sidecar_digest = u.digest,
+		    updated_at = now()
+		FROM unnest($2::bigint[], $3::text[]) AS u(asset_id, digest)
+		WHERE a.id = u.asset_id AND a.library_id = $1`,
+		libraryID, assetIDs, digests,
+	)
+	return err
+}
+
+var _ SidecarDigestRepository = (*PGRepository)(nil)
 
 func (r *PGRepository) upsertMediaAsset(
 	ctx context.Context,
@@ -701,11 +736,11 @@ func (r *PGRepository) upsertMediaAsset(
 		INSERT INTO media_assets (
 			version_id, part_index, library_id, rel_path,
 			file_size, mtime_ns, fingerprint, container,
-			duration_ms, bitrate_bps, media_revision, status, probe_source, updated_at
+			duration_ms, bitrate_bps, media_revision, status, probe_source, sidecar_digest, updated_at
 		) VALUES (
 			$1, $2, $3, $4,
 			$5, $6, $7, $8,
-			$9, $10, $11, 'active', $12, now()
+			$9, $10, $11, 'active', $12, $13, now()
 		)
 		ON CONFLICT (library_id, rel_path) DO UPDATE SET
 			version_id     = EXCLUDED.version_id,
@@ -721,11 +756,12 @@ func (r *PGRepository) upsertMediaAsset(
 			index_version  = 0,
 			status         = 'active',
 			probe_source   = EXCLUDED.probe_source,
+			sidecar_digest = EXCLUDED.sidecar_digest,
 			updated_at     = now()
 		RETURNING id, media_revision`,
 		versionID, asset.Parsed.PartIndex, libraryID, asset.RelPath,
 		fileSize, asset.MtimeNS, asset.Fingerprint, container,
-		durationMS, bitrateBPS, mediaRev, probeSource,
+		durationMS, bitrateBPS, mediaRev, probeSource, asset.SidecarDigest,
 	).Scan(&assetID, &persistedRev)
 	if err != nil {
 		return 0, 0, err

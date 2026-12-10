@@ -11,8 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
+
+const defaultLocalCASTmpSweepAge = 1 * time.Hour
 
 // LocalCAS is a filesystem-backed content-addressed Store using a 2-level
 // sharded directory layout: <root>/<key[0:2]>/<key[2:4]>/<key>.
@@ -21,12 +24,17 @@ type LocalCAS struct {
 	tmpDir       string
 	maxBlobBytes int64
 	now          func() time.Time
+	shardMu      [256]sync.Mutex
 }
 
-var _ Store = (*LocalCAS)(nil)
+var (
+	_ Store              = (*LocalCAS)(nil)
+	_ ConditionalDeleter = (*LocalCAS)(nil)
+)
 
 // NewLocalCAS initializes a LocalCAS rooted at root, creating the root and
-// staging (.tmp) directories if they do not yet exist.
+// staging (.tmp) directories if they do not yet exist and sweeping stale
+// .tmp/put-* files left behind by prior interrupted writes.
 func NewLocalCAS(root string, opts ...Option) (*LocalCAS, error) {
 	if strings.TrimSpace(root) == "" {
 		return nil, errors.New("blob: empty root directory")
@@ -37,12 +45,59 @@ func NewLocalCAS(root string, opts ...Option) (*LocalCAS, error) {
 	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
 		return nil, fmt.Errorf("blob: create staging dir: %w", err)
 	}
+	sweepStaleTempFiles(tmpDir, cfg.Now().UTC().Add(-defaultLocalCASTmpSweepAge))
 	return &LocalCAS{
 		root:         cleanRoot,
 		tmpDir:       tmpDir,
 		maxBlobBytes: cfg.MaxBlobBytes,
 		now:          cfg.Now,
 	}, nil
+}
+
+func sweepStaleTempFiles(tmpDir string, cutoff time.Time) {
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "put-") {
+			continue
+		}
+		fi, err := entry.Info()
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		if fi.ModTime().UTC().Before(cutoff) {
+			_ = os.Remove(filepath.Join(tmpDir, entry.Name()))
+		}
+	}
+}
+
+func shardIndex(key string) uint8 {
+	return (hexNibble(key[0]) << 4) | hexNibble(key[1])
+}
+
+func hexNibble(c byte) uint8 {
+	if c >= '0' && c <= '9' {
+		return c - '0'
+	}
+	if c >= 'a' && c <= 'f' {
+		return c - 'a' + 10
+	}
+	return 0
+}
+
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // Root returns the cleaned root directory path of the LocalCAS store.
@@ -105,6 +160,14 @@ func (c *LocalCAS) Put(ctx context.Context, r io.Reader) (string, int64, error) 
 
 	key := hex.EncodeToString(hasher.Sum(nil))
 	dst := c.blobPath(key)
+	shardDir := filepath.Dir(dst)
+
+	// Serialize dedup mtime refresh and atomic commit against concurrent
+	// DeleteIfOlderThan on the same shard so GC can never unlink a freshly
+	// refreshed or committed blob.
+	mu := &c.shardMu[shardIndex(key)]
+	mu.Lock()
+	defer mu.Unlock()
 
 	// Deduplicate if an identical blob already exists, refreshing its mtime so
 	// concurrent Mark-and-Sweep GC treats this re-referenced blob as in-flight.
@@ -113,16 +176,19 @@ func (c *LocalCAS) Put(ctx context.Context, r io.Reader) (string, int64, error) 
 		if err := os.Chtimes(dst, ts, ts); err == nil {
 			return key, written, nil
 		}
-		// If the blob vanished concurrently (e.g., deleted by GC), fall through and commit.
+		// If the blob vanished concurrently (e.g., deleted externally), fall through and commit.
 	}
 
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+	if err := os.MkdirAll(shardDir, 0o750); err != nil {
 		return "", 0, fmt.Errorf("blob: create shard dir: %w", err)
 	}
 	if err := os.Rename(tmpPath, dst); err != nil {
 		return "", 0, fmt.Errorf("blob: commit rename: %w", err)
 	}
 	committed = true
+	if err := syncDir(shardDir); err != nil {
+		return "", 0, fmt.Errorf("blob: sync shard dir: %w", err)
+	}
 	return key, written, nil
 }
 
@@ -188,6 +254,11 @@ func (c *LocalCAS) Delete(ctx context.Context, key string) error {
 	if !IsValidKey(key) {
 		return ErrInvalidKey
 	}
+
+	mu := &c.shardMu[shardIndex(key)]
+	mu.Lock()
+	defer mu.Unlock()
+
 	if err := os.Remove(c.blobPath(key)); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ErrNotFound
@@ -195,6 +266,43 @@ func (c *LocalCAS) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	return nil
+}
+
+// DeleteIfOlderThan re-stats key under the per-shard lock shared with Put and
+// unlinks it only if its current ModTime is strictly before cutoff.
+func (c *LocalCAS) DeleteIfOlderThan(ctx context.Context, key string, cutoff time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !IsValidKey(key) {
+		return false, ErrInvalidKey
+	}
+
+	mu := &c.shardMu[shardIndex(key)]
+	mu.Lock()
+	defer mu.Unlock()
+
+	dst := c.blobPath(key)
+	fi, err := os.Stat(dst)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return false, ErrNotFound
+	}
+	if !fi.ModTime().UTC().Before(cutoff) {
+		return false, nil
+	}
+	if err := os.Remove(dst); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // Walk traverses all committed blobs in the sharded directory tree, skipping the

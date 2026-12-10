@@ -132,12 +132,14 @@ func (s RevocationScope) Valid() bool {
 }
 
 // RevocationEntry is a compact revocation event stored in the revocations table
-// and broadcast over bus.TopicRevocation.
+// and broadcast over bus.TopicRevocation. When Clear is true, peer nodes remove
+// any active in-memory revocation for (Scope, TargetID) instead of recording one.
 type RevocationEntry struct {
 	Scope     RevocationScope `json:"scope"`
 	TargetID  int64           `json:"target_id"`
 	MinEpoch  int32           `json:"min_epoch,omitempty"`
-	ExpiresAt time.Time       `json:"expires_at"`
+	ExpiresAt time.Time       `json:"expires_at,omitempty"`
+	Clear     bool            `json:"clear,omitempty"`
 }
 
 // CreateUserInput defines parameters for creating a new user.

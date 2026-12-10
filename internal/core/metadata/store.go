@@ -56,11 +56,20 @@ func (m StoredMetadata) Clone() StoredMetadata {
 	}
 }
 
+// UpdateFunc atomically transforms the currently locked StoredMetadata into the
+// canonical document and locked_fields to persist. When no metadata record
+// exists yet (exists == false), existing contains only ItemID and LibraryID.
+type UpdateFunc func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error)
+
 // Repository persists canonical metadata documents, locked_fields, normalized
 // core columns on catalog_items, and related entity associations.
 type Repository interface {
 	Get(ctx context.Context, itemID int64) (StoredMetadata, error)
 	Save(ctx context.Context, itemID int64, doc metacodec.CanonicalMetadata, lockedFields []string) (StoredMetadata, error)
+	// Update atomically reads, transforms via fn, and persists metadata for itemID
+	// under an exclusive per-item lock (or PostgreSQL FOR UPDATE row lock) so
+	// concurrent manual edits and background imports/scrapes cannot clobber each other.
+	Update(ctx context.Context, itemID int64, fn UpdateFunc) (StoredMetadata, error)
 	ListByLibrary(ctx context.Context, libraryID int64) ([]StoredMetadata, error)
 }
 
@@ -212,6 +221,60 @@ func (r *MemoryRepository) Save(
 	return rec.Clone(), nil
 }
 
+// Update atomically reads, transforms via fn, and stores metadata for itemID
+// under the repository's write lock so concurrent updates never race.
+func (r *MemoryRepository) Update(ctx context.Context, itemID int64, fn UpdateFunc) (StoredMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return StoredMetadata{}, err
+	}
+	if itemID <= 0 {
+		return StoredMetadata{}, ErrInvalidItemID
+	}
+	if fn == nil {
+		return StoredMetadata{}, errors.New("metadata: nil update function")
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	rec, exists := r.items[itemID]
+	var existing StoredMetadata
+	if exists {
+		existing = rec.Clone()
+	} else {
+		existing = StoredMetadata{
+			ItemID:    itemID,
+			LibraryID: r.itemLibrary[itemID],
+		}
+	}
+
+	doc, lockedFields, err := fn(existing, exists)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	prepared, err := prepareCanonicalDoc(doc)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+	locks := normalizeLockedFields(lockedFields)
+
+	ts := r.now().UTC()
+	libID := r.itemLibrary[itemID]
+	if libID == 0 {
+		libID = existing.LibraryID
+	}
+	updated := StoredMetadata{
+		ItemID:       itemID,
+		LibraryID:    libID,
+		Canonical:    prepared,
+		LockedFields: locks,
+		UpdatedAt:    ts,
+	}
+	r.items[itemID] = updated
+	return updated.Clone(), nil
+}
+
 // ListByLibrary returns all stored metadata records belonging to libraryID in
 // deterministic ascending ItemID order.
 func (r *MemoryRepository) ListByLibrary(ctx context.Context, libraryID int64) ([]StoredMetadata, error) {
@@ -360,17 +423,132 @@ func (r *PGRepository) Save(
 		return StoredMetadata{}, err
 	}
 
-	prepared, err := prepareCanonicalDoc(doc)
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-	locks := normalizeLockedFields(lockedFields)
-
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return StoredMetadata{}, fmt.Errorf("metadata: begin tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return StoredMetadata{}, fmt.Errorf("metadata: commit tx: %w", err)
+	}
+	return stored, nil
+}
+
+// Update locks the catalog_items row FOR UPDATE, hydrates the latest canonical
+// metadata and locked_fields inside the same transaction, executes fn, and
+// commits the updated state atomically.
+func (r *PGRepository) Update(
+	ctx context.Context,
+	itemID int64,
+	fn UpdateFunc,
+) (StoredMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return StoredMetadata{}, err
+	}
+	if itemID <= 0 {
+		return StoredMetadata{}, ErrInvalidItemID
+	}
+	if fn == nil {
+		return StoredMetadata{}, errors.New("metadata: nil update function")
+	}
+	if err := r.ensurePool(); err != nil {
+		return StoredMetadata{}, err
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return StoredMetadata{}, fmt.Errorf("metadata: begin update tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	const lockQ = `
+		SELECT
+			ci.id,
+			ci.library_id,
+			ci.kind,
+			COALESCE(ci.canonical_key, ''),
+			ci.title,
+			ci.sort_title,
+			ci.original_title,
+			ci.release_year,
+			ci.premiere_date,
+			ci.parental_rating,
+			ci.community_rating,
+			ci.updated_at,
+			COALESCE(cm.format_version, 1),
+			COALESCE(cm.overview, ''),
+			COALESCE(cm.tagline, ''),
+			COALESCE(cm.studio_names, '{}'),
+			COALESCE(cm.genres, '{}'),
+			COALESCE(cm.tags, '{}'),
+			COALESCE(cm.external_ids, '{}'::jsonb),
+			COALESCE(cm.ratings, '{}'::jsonb),
+			COALESCE(cm.artwork, '{}'::jsonb),
+			COALESCE(cm.extra, '{}'::jsonb),
+			COALESCE(cm.locked_fields, '{}'),
+			cm.updated_at
+		FROM catalog_items ci
+		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
+		WHERE ci.id = $1
+		FOR UPDATE OF ci
+	`
+
+	existing, err := scanStoredMetadataRow(tx.QueryRow(ctx, lockQ, itemID))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return StoredMetadata{}, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
+		}
+		return StoredMetadata{}, fmt.Errorf("metadata: lock item %d: %w", itemID, err)
+	}
+
+	entities, err := loadEntitiesFrom(ctx, tx, []int64{itemID})
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+	if list := entities[itemID]; len(list) > 0 {
+		existing.Canonical.Entities = list
+	}
+
+	orderings, err := loadOrderingsFrom(ctx, tx, []int64{itemID})
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+	if list := orderings[itemID]; len(list) > 0 {
+		existing.Canonical.Orderings = list
+	}
+
+	doc, lockedFields, err := fn(existing, true)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return StoredMetadata{}, fmt.Errorf("metadata: commit update tx: %w", err)
+	}
+	return stored, nil
+}
+
+func saveTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	itemID int64,
+	doc metacodec.CanonicalMetadata,
+	lockedFields []string,
+) (StoredMetadata, error) {
+	prepared, err := prepareCanonicalDoc(doc)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+	locks := normalizeLockedFields(lockedFields)
 
 	var releaseYear *int16
 	if prepared.ReleaseYear > 0 && prepared.ReleaseYear <= 32767 {
@@ -536,10 +714,6 @@ func (r *PGRepository) Save(
 				return StoredMetadata{}, fmt.Errorf("metadata: upsert catalog_orderings %d (%s): %w", itemID, o.Scheme, err)
 			}
 		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return StoredMetadata{}, fmt.Errorf("metadata: commit tx: %w", err)
 	}
 
 	updatedAt := metaUpdatedAt
@@ -722,8 +896,16 @@ func syncItemExternalIDsTx(ctx context.Context, tx pgx.Tx, itemID int64, externa
 	return nil
 }
 
+type pgQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
 func (r *PGRepository) loadEntities(ctx context.Context, itemIDs []int64) (map[int64][]metacodec.EntityRef, error) {
-	rows, err := r.pool.Query(ctx, `
+	return loadEntitiesFrom(ctx, r.pool, itemIDs)
+}
+
+func loadEntitiesFrom(ctx context.Context, q pgQuerier, itemIDs []int64) (map[int64][]metacodec.EntityRef, error) {
+	rows, err := q.Query(ctx, `
 		SELECT
 			ie.item_id,
 			e.kind,
@@ -759,7 +941,11 @@ func (r *PGRepository) loadEntities(ctx context.Context, itemIDs []int64) (map[i
 }
 
 func (r *PGRepository) loadOrderings(ctx context.Context, itemIDs []int64) (map[int64][]metacodec.Ordering, error) {
-	rows, err := r.pool.Query(ctx, `
+	return loadOrderingsFrom(ctx, r.pool, itemIDs)
+}
+
+func loadOrderingsFrom(ctx context.Context, q pgQuerier, itemIDs []int64) (map[int64][]metacodec.Ordering, error) {
+	rows, err := q.Query(ctx, `
 		SELECT item_id, scheme, group_num, item_num
 		FROM catalog_orderings
 		WHERE item_id = ANY($1)
@@ -787,14 +973,28 @@ func (r *PGRepository) loadOrderings(ctx context.Context, itemIDs []int64) (map[
 	return res, nil
 }
 
-func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities []metacodec.EntityRef) error {
-	if _, err := tx.Exec(ctx, `DELETE FROM item_entities WHERE item_id = $1`, itemID); err != nil {
-		return fmt.Errorf("metadata: clear item_entities %d: %w", itemID, err)
-	}
+type preparedEntity struct {
+	kind      string
+	name      string
+	normName  string
+	role      string
+	character string
+	sortOrder int
+}
+
+type entityLookupKey struct {
+	kind     string
+	normName string
+}
+
+// prepareEntitiesForSync normalizes, deduplicates, and deterministically sorts
+// entities by (kind, norm_name, role, sort_order) so concurrent metadata_import
+// transactions always acquire row locks on the shared entities table in identical
+// global order, eliminating PostgreSQL deadlocks.
+func prepareEntitiesForSync(entities []metacodec.EntityRef) []preparedEntity {
 	if len(entities) == 0 {
 		return nil
 	}
-
 	type dedupKey struct {
 		kind      string
 		normName  string
@@ -802,7 +1002,7 @@ func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities [
 		sortOrder int
 	}
 	seen := make(map[dedupKey]struct{}, len(entities))
-
+	out := make([]preparedEntity, 0, len(entities))
 	for _, e := range entities {
 		name := strings.TrimSpace(e.Name)
 		if name == "" || !metacodec.ValidEntityKind(e.Kind) {
@@ -821,15 +1021,60 @@ func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities [
 			continue
 		}
 		seen[dk] = struct{}{}
+		out = append(out, preparedEntity{
+			kind:      e.Kind,
+			name:      name,
+			normName:  normName,
+			role:      role,
+			character: character,
+			sortOrder: e.SortOrder,
+		})
+	}
+	slices.SortFunc(out, func(a, b preparedEntity) int {
+		if a.kind != b.kind {
+			return strings.Compare(a.kind, b.kind)
+		}
+		if a.normName != b.normName {
+			return strings.Compare(a.normName, b.normName)
+		}
+		if a.role != b.role {
+			return strings.Compare(a.role, b.role)
+		}
+		switch {
+		case a.sortOrder < b.sortOrder:
+			return -1
+		case a.sortOrder > b.sortOrder:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return out
+}
 
-		var entityID int64
-		if err := tx.QueryRow(ctx, `
-			INSERT INTO entities (kind, name, norm_name)
-			VALUES ($1, $2, $3)
-			ON CONFLICT (kind, norm_name) DO UPDATE SET name = EXCLUDED.name
-			RETURNING id
-		`, e.Kind, name, normName).Scan(&entityID); err != nil {
-			return fmt.Errorf("metadata: upsert entity (%s, %q): %w", e.Kind, name, err)
+func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities []metacodec.EntityRef) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM item_entities WHERE item_id = $1`, itemID); err != nil {
+		return fmt.Errorf("metadata: clear item_entities %d: %w", itemID, err)
+	}
+	sorted := prepareEntitiesForSync(entities)
+	if len(sorted) == 0 {
+		return nil
+	}
+
+	entityIDs := make(map[entityLookupKey]int64, len(sorted))
+	for _, e := range sorted {
+		lk := entityLookupKey{kind: e.kind, normName: e.normName}
+		entityID, exists := entityIDs[lk]
+		if !exists {
+			if err := tx.QueryRow(ctx, `
+				INSERT INTO entities (kind, name, norm_name)
+				VALUES ($1, $2, $3)
+				ON CONFLICT (kind, norm_name) DO UPDATE SET name = EXCLUDED.name
+				RETURNING id
+			`, e.kind, e.name, e.normName).Scan(&entityID); err != nil {
+				return fmt.Errorf("metadata: upsert entity (%s, %q): %w", e.kind, e.name, err)
+			}
+			entityIDs[lk] = entityID
 		}
 
 		if _, err := tx.Exec(ctx, `
@@ -837,7 +1082,7 @@ func syncItemEntitiesTx(ctx context.Context, tx pgx.Tx, itemID int64, entities [
 			VALUES ($1, $2, $3, $4, $5)
 			ON CONFLICT (item_id, entity_id, role, sort_order) DO UPDATE
 			SET character_name = EXCLUDED.character_name
-		`, itemID, entityID, role, character, e.SortOrder); err != nil {
+		`, itemID, entityID, e.role, e.character, e.sortOrder); err != nil {
 			return fmt.Errorf("metadata: insert item_entity %d->%d: %w", itemID, entityID, err)
 		}
 	}

@@ -2030,6 +2030,7 @@ func (r *fullFallbackMemRepo) QuerySearchFallback(
 	access UserAccess,
 	libraryIDs []int64,
 	query string,
+	kinds []ItemKind,
 	limit int,
 ) ([]ItemSummary, error) {
 	r.searchFallbackCalls.Add(1)
@@ -2039,12 +2040,26 @@ func (r *fullFallbackMemRepo) QuerySearchFallback(
 			allowed[id] = struct{}{}
 		}
 	}
+	var kindSet map[ItemKind]struct{}
+	if len(kinds) > 0 {
+		kindSet = make(map[ItemKind]struct{}, len(kinds))
+		for _, k := range kinds {
+			if k != "" {
+				kindSet[k] = struct{}{}
+			}
+		}
+	}
 	qNorm := normalizeSearchText(query)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var out []ItemSummary
 	for libID := range allowed {
 		for _, it := range r.itemsByLib[libID] {
+			if len(kindSet) > 0 {
+				if _, ok := kindSet[it.Kind]; !ok {
+					continue
+				}
+			}
 			if !access.AllowsItem(&it) {
 				continue
 			}
@@ -2823,6 +2838,99 @@ func TestConcurrentShardedUserStateRace(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+func TestSQLFallbackBlockedTagsCaseInsensitiveAndSearchKindsBeforeLimit(t *testing.T) {
+	// 1. Verify case-insensitive BlockedTags normalization and SQL predicate generation.
+	norm := normalizeBlockedTagsLower([]string{"NSFW", " Spoiler ", "nsfw", ""})
+	if len(norm) != 2 || norm[0] != "nsfw" || norm[1] != "spoiler" {
+		t.Fatalf("normalizeBlockedTagsLower = %v, want [nsfw spoiler]", norm)
+	}
+
+	access := UserAccess{
+		UserID:       42,
+		AllLibraries: true,
+		BlockedTags:  []string{"NSFW", "Adult"},
+	}
+	sqlText, args := buildSearchFallbackQuery(access, []int64{1}, "Shared", []ItemKind{KindMovie}, 2)
+
+	if strings.Contains(sqlText, "cm.tags &&") {
+		t.Fatalf("search fallback SQL must not use case-sensitive array overlap 'cm.tags &&':\n%s", sqlText)
+	}
+	if !strings.Contains(sqlText, "NOT EXISTS (SELECT 1 FROM unnest(cm.tags) AS t WHERE lower(t) = ANY(") {
+		t.Fatalf("search fallback SQL missing case-insensitive BlockedTags predicate:\n%s", sqlText)
+	}
+
+	kindPos := strings.Index(sqlText, "ci.kind = ANY(")
+	limitPos := strings.Index(sqlText, "LIMIT $")
+	if kindPos < 0 || limitPos < 0 || kindPos >= limitPos {
+		t.Fatalf("expected ci.kind = ANY(...) before LIMIT in SQL (kindPos=%d limitPos=%d):\n%s", kindPos, limitPos, sqlText)
+	}
+
+	foundLowerBlockedArg := false
+	foundKindsArg := false
+	for _, a := range args {
+		if ss, ok := a.([]string); ok {
+			if len(ss) == 2 && ss[0] == "nsfw" && ss[1] == "adult" {
+				foundLowerBlockedArg = true
+			}
+			if len(ss) == 1 && ss[0] == string(KindMovie) {
+				foundKindsArg = true
+			}
+		}
+	}
+	if !foundLowerBlockedArg {
+		t.Fatalf("expected lowercased blocked tags arg [nsfw adult], got args=%#v", args)
+	}
+	if !foundKindsArg {
+		t.Fatalf("expected kinds arg [movie], got args=%#v", args)
+	}
+
+	// 2. End-to-end degraded Service.Search: 10 matching episodes precede 2 matching movies.
+	// Passing kinds=[KindMovie] with limit=2 must filter kinds BEFORE LIMIT and return both movies.
+	base := newMemRepo()
+	var items []ItemSummary
+	for i := 1; i <= 10; i++ {
+		items = append(items, ItemSummary{
+			ID:          int64(i),
+			LibraryID:   1,
+			Kind:        KindEpisode,
+			Title:       fmt.Sprintf("Shared Episode %02d", i),
+			SortTitle:   fmt.Sprintf("shared episode %02d", i),
+			AddedAtUnix: int64(100 + i),
+		})
+	}
+	items = append(items,
+		ItemSummary{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Shared Movie One", SortTitle: "shared movie one", AddedAtUnix: 201},
+		ItemSummary{ID: 102, LibraryID: 1, Kind: KindMovie, Title: "Shared Movie Two", SortTitle: "shared movie two", AddedAtUnix: 202},
+		ItemSummary{ID: 103, LibraryID: 1, Kind: KindMovie, Title: "Shared Blocked Movie", SortTitle: "shared blocked", Tags: []string{"nsfw"}, AddedAtUnix: 203},
+	)
+	base.setLibrary(LibraryView{ID: 1, Name: "Mixed", Kind: LibraryKindMixed}, items)
+	repo := &fullFallbackMemRepo{memRepo: base}
+
+	// Force library 1 into degraded mode (tiny memory budget).
+	idx := NewIndex(IndexConfig{MaxMemoryBytes: 1, MaxCachedUsers: 16})
+	svc := NewService(idx, repo)
+	ctx := context.Background()
+	if err := svc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+	if !idx.IsDegraded(1) {
+		t.Fatalf("expected library 1 to be degraded")
+	}
+
+	hits, err := svc.Search(ctx, access, "Shared", []ItemKind{KindMovie}, 2)
+	if err != nil {
+		t.Fatalf("Search degraded with kinds=[movie]: %v", err)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("expected 2 movie hits from degraded search (kinds applied before LIMIT), got %d: %+v", len(hits), hits)
+	}
+	for _, h := range hits {
+		if h.Kind != KindMovie || h.ID == 103 {
+			t.Fatalf("unexpected hit in degraded movie search: %+v", h)
+		}
 	}
 }
 

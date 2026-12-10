@@ -871,3 +871,79 @@ func TestS3StorePutRefreshesAgedObjectForConcurrentGC(t *testing.T) {
 		t.Fatalf("expected zero LastModified dedup to re-PUT: puts %d -> %d", putsBefore, putsAfter)
 	}
 }
+
+type s3WalkHookStore struct {
+	*S3Store
+	onWalk func(info BlobInfo)
+}
+
+func (w *s3WalkHookStore) Walk(ctx context.Context, fn func(BlobInfo) error) error {
+	return w.S3Store.Walk(ctx, func(info BlobInfo) error {
+		if w.onWalk != nil {
+			w.onWalk(info)
+		}
+		return fn(info)
+	})
+}
+
+func TestS3StoreConditionalDeleteTOCTOUAndGracePeriodClamp(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	now := base
+
+	fake, srv := newFakeBlobS3Server(10)
+	defer srv.Close()
+	fake.now = func() time.Time { return now }
+
+	store, err := NewS3Store(fake.newClient(t, srv.URL), "goby-toctou", WithClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatalf("NewS3Store: %v", err)
+	}
+
+	// 1. Walk-to-Delete TOCTOU: blob is aged during Walk, re-uploaded by a peer before
+	// DeleteIfOlderThan runs -> DeleteIfOlderThan re-HEADs LastModified and retains it.
+	payload := []byte("s3-toctou-refreshed-blob")
+	key, _, err := store.Put(ctx, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	gcNow := base.Add(10 * 24 * time.Hour)
+	now = gcNow
+
+	refreshed := false
+	hooked := &s3WalkHookStore{
+		S3Store: store,
+		onWalk: func(info BlobInfo) {
+			if info.Key == key && !refreshed {
+				refreshed = true
+				fake.setModTime(store.objectKey(key), gcNow)
+			}
+		},
+	}
+
+	res, err := MarkAndSweep(ctx, hooked, map[string]struct{}{}, gcNow, DefaultGCGracePeriod)
+	if err != nil {
+		t.Fatalf("MarkAndSweep TOCTOU: %v", err)
+	}
+	if res.Deleted != 0 || res.GraceRetained != 1 {
+		t.Fatalf("expected refreshed S3 blob retained (Deleted=0, GraceRetained=1), got %+v", res)
+	}
+	if _, err := store.Stat(ctx, key); err != nil {
+		t.Fatalf("refreshed S3 blob was deleted: %v", err)
+	}
+
+	// 2. Grace period clamp: a 10h-old blob skipped by 24h Put dedup refresh MUST NOT be
+	// deleted even if a caller passes a shorter gracePeriod (e.g., 2h) to MarkAndSweep.
+	tenHoursLater := gcNow.Add(10 * time.Hour)
+	now = tenHoursLater
+	res2, err := MarkAndSweep(ctx, store, map[string]struct{}{}, tenHoursLater, 2*time.Hour)
+	if err != nil {
+		t.Fatalf("MarkAndSweep short grace: %v", err)
+	}
+	if res2.Deleted != 0 || res2.GraceRetained != 1 {
+		t.Fatalf("expected S3 grace period to clamp to refreshAge (24h), got %+v", res2)
+	}
+	if _, err := store.Stat(ctx, key); err != nil {
+		t.Fatalf("dedup-protected S3 blob was deleted under short gracePeriod: %v", err)
+	}
+}

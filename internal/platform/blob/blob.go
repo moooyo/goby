@@ -41,6 +41,17 @@ type Store interface {
 	Walk(ctx context.Context, fn func(BlobInfo) error) error
 }
 
+// ConditionalDeleter is an optional extension of Store that deletes a blob only if
+// its current modification time is strictly before cutoff.
+//
+// Return semantics:
+//   - (true, nil): blob existed with ModTime < cutoff and was deleted.
+//   - (false, nil): blob exists with ModTime >= cutoff (retained due to concurrent refresh).
+//   - (false, ErrNotFound): blob no longer exists.
+type ConditionalDeleter interface {
+	DeleteIfOlderThan(ctx context.Context, key string, cutoff time.Time) (deleted bool, err error)
+}
+
 // Config holds optional settings for Store implementations.
 type Config struct {
 	// MaxBlobBytes bounds the maximum size accepted by Put.
@@ -48,6 +59,10 @@ type Config struct {
 	MaxBlobBytes int64
 	// Now returns the current wall clock time. Defaults to time.Now when nil.
 	Now func() time.Time
+	// S3RefreshAge overrides the age threshold after which S3Store.Put re-uploads
+	// deduplicated blobs to refresh LastModified for concurrent GC safety.
+	// Defaults to defaultS3RefreshAge (24h) when <= 0.
+	S3RefreshAge time.Duration
 }
 
 // Option customizes a Store implementation.
@@ -64,6 +79,13 @@ func WithMaxBlobBytes(maxBytes int64) Option {
 func WithClock(now func() time.Time) Option {
 	return func(cfg *Config) {
 		cfg.Now = now
+	}
+}
+
+// WithS3RefreshAge sets the deduplication refresh window for S3Store.
+func WithS3RefreshAge(d time.Duration) Option {
+	return func(cfg *Config) {
+		cfg.S3RefreshAge = d
 	}
 }
 

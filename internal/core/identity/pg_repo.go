@@ -512,6 +512,19 @@ func (r *PGRepository) RecordRevocation(ctx context.Context, entry RevocationEnt
 	return mapPGError(err)
 }
 
+func (r *PGRepository) DeleteUserRevocations(ctx context.Context, userID int64) error {
+	if r == nil || r.pool == nil {
+		return errors.New("identity: nil pg pool")
+	}
+	_, err := r.pool.Exec(ctx, `
+		DELETE FROM revocations
+		WHERE scope = $1 AND target_id = $2`,
+		string(RevocationUser),
+		userID,
+	)
+	return mapPGError(err)
+}
+
 func (r *PGRepository) ListActiveRevocations(ctx context.Context, now time.Time) ([]RevocationEntry, error) {
 	if r == nil || r.pool == nil {
 		return nil, errors.New("identity: nil pg pool")

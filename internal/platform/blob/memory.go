@@ -26,7 +26,10 @@ type MemoryStore struct {
 	now          func() time.Time
 }
 
-var _ Store = (*MemoryStore)(nil)
+var (
+	_ Store              = (*MemoryStore)(nil)
+	_ ConditionalDeleter = (*MemoryStore)(nil)
+)
 
 // NewMemoryStore creates a new thread-safe in-memory blob store.
 func NewMemoryStore(opts ...Option) *MemoryStore {
@@ -150,6 +153,30 @@ func (s *MemoryStore) Delete(ctx context.Context, key string) error {
 	}
 	delete(s.blobs, key)
 	return nil
+}
+
+// DeleteIfOlderThan atomically removes key only if its current ModTime is strictly
+// before cutoff. If the blob was concurrently refreshed by Put, it is retained and
+// (false, nil) is returned.
+func (s *MemoryStore) DeleteIfOlderThan(ctx context.Context, key string, cutoff time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !IsValidKey(key) {
+		return false, ErrInvalidKey
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.blobs[key]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if !entry.modTime.Before(cutoff) {
+		return false, nil
+	}
+	delete(s.blobs, key)
+	return true, nil
 }
 
 // Walk snapshots all current blobs and invokes fn in lexicographical key order

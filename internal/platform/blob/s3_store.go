@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/platform/s3client"
@@ -30,9 +31,15 @@ type S3Store struct {
 	cfg            Config
 	tempDir        string
 	spillThreshold int64
+	refreshAge     time.Duration
+	shardMu        [256]sync.Mutex
 }
 
-var _ Store = (*S3Store)(nil)
+var (
+	_ Store                  = (*S3Store)(nil)
+	_ ConditionalDeleter     = (*S3Store)(nil)
+	_ minGracePeriodProvider = (*S3Store)(nil)
+)
 
 // NewS3Store constructs an S3Store backed by client under the normalized key prefix.
 func NewS3Store(client *s3client.Client, prefix string, opts ...Option) (*S3Store, error) {
@@ -41,12 +48,24 @@ func NewS3Store(client *s3client.Client, prefix string, opts ...Option) (*S3Stor
 	}
 	cfg := resolveConfig(opts)
 	cleanPrefix := normalizeS3Prefix(prefix)
+	refreshAge := cfg.S3RefreshAge
+	if refreshAge <= 0 {
+		refreshAge = defaultS3RefreshAge
+	}
 	return &S3Store{
 		client:         client,
 		prefix:         cleanPrefix,
 		cfg:            cfg,
 		spillThreshold: defaultS3SpillThreshold,
+		refreshAge:     refreshAge,
 	}, nil
+}
+
+func (s *S3Store) minGCGracePeriod() time.Duration {
+	if s.refreshAge > 0 {
+		return s.refreshAge
+	}
+	return defaultS3RefreshAge
 }
 
 func normalizeS3Prefix(prefix string) string {
@@ -112,15 +131,20 @@ func (s *S3Store) Put(ctx context.Context, r io.Reader) (string, int64, error) {
 	key := hex.EncodeToString(hasher.Sum(nil))
 	objKey := s.objectKey(key)
 
+	mu := &s.shardMu[shardIndex(key)]
+	mu.Lock()
+	defer mu.Unlock()
+
 	// Deduplicate cleanly: skip uploading only if an identical blob already exists
 	// AND its LastModified is recent enough to remain safely inside the GC grace
-	// window. For aged (>= 24h) or unknown-age objects, fall through and re-PUT
-	// from the spill buffer so LastModified is refreshed before the caller commits
-	// its DB reference, preventing concurrent MarkAndSweep from deleting it.
+	// window. For aged (>= refreshAge) or unknown-age objects, fall through and
+	// re-PUT from the spill buffer so LastModified is refreshed before the caller
+	// commits its DB reference, preventing concurrent MarkAndSweep from deleting it.
+	refreshAge := s.minGCGracePeriod()
 	info, err := s.client.HeadObject(ctx, objKey)
 	if err == nil && info.Size == written {
 		now := s.cfg.Now().UTC()
-		if !info.LastModified.IsZero() && now.Sub(info.LastModified) < defaultS3RefreshAge {
+		if !info.LastModified.IsZero() && now.Sub(info.LastModified) < refreshAge {
 			return key, written, nil
 		}
 	} else if err != nil && !errors.Is(err, s3client.ErrNotFound) {
@@ -187,7 +211,42 @@ func (s *S3Store) Delete(ctx context.Context, key string) error {
 	if !IsValidKey(key) {
 		return ErrInvalidKey
 	}
+	mu := &s.shardMu[shardIndex(key)]
+	mu.Lock()
+	defer mu.Unlock()
 	return s.client.DeleteObject(ctx, s.objectKey(key))
+}
+
+// DeleteIfOlderThan re-HEADs key in S3 and deletes it only when its current
+// LastModified timestamp is strictly before cutoff, closing the Walk-to-Delete
+// TOCTOU window if another writer refreshed the object concurrently.
+func (s *S3Store) DeleteIfOlderThan(ctx context.Context, key string, cutoff time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !IsValidKey(key) {
+		return false, ErrInvalidKey
+	}
+
+	mu := &s.shardMu[shardIndex(key)]
+	mu.Lock()
+	defer mu.Unlock()
+
+	objKey := s.objectKey(key)
+	info, err := s.client.HeadObject(ctx, objKey)
+	if err != nil {
+		if errors.Is(err, s3client.ErrNotFound) {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	if info.LastModified.IsZero() || !info.LastModified.Before(cutoff) {
+		return false, nil
+	}
+	if err := s.client.DeleteObject(ctx, objKey); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Walk lists all valid content-addressed blobs under the store's blobs prefix

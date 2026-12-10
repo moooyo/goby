@@ -950,3 +950,128 @@ func TestResetPasswordAndListUserSessions(t *testing.T) {
 		t.Fatal("expected error for empty password in ResetPassword")
 	}
 }
+
+func TestEnableUserClearsPersistedRevocationAndBroadcastsToPeer(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	repo := NewMemoryRepository()
+	evBus := bus.NewMemoryBus("node-a")
+	defer evBus.Close()
+
+	nodeA := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeA.Close()
+	nodeB := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeB.Close()
+
+	user, err := nodeA.CreateUser(ctx, CreateUserInput{
+		Username: "judy",
+		Password: "secret",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	// Bump policy once so a policy-scoped revocation row also exists in repo.
+	allowDL := true
+	user, err = nodeA.UpdateUserPolicy(ctx, user.ID, PolicyUpdate{AllowDownload: &allowDL})
+	if err != nil {
+		t.Fatalf("UpdateUserPolicy: %v", err)
+	}
+
+	claims := ticket.Claims{UserID: user.ID, SessionID: 1, PolicyVersion: user.PolicyVersion}
+
+	// DisableUser on nodeA -> both nodeA and peer nodeB revoke the user.
+	if err := nodeA.DisableUser(ctx, user.ID); err != nil {
+		t.Fatalf("DisableUser: %v", err)
+	}
+	if !nodeA.RevocationCache().IsTicketRevoked(claims, now) {
+		t.Fatal("expected nodeA to revoke user after DisableUser")
+	}
+	if !nodeB.RevocationCache().IsTicketRevoked(claims, now) {
+		t.Fatal("expected peer nodeB to revoke user after DisableUser")
+	}
+
+	// EnableUser on nodeA -> deletes persisted scope='user' revocation row, clears local
+	// cache, and broadcasts clear event so peer nodeB unblocks immediately.
+	if err := nodeA.EnableUser(ctx, user.ID); err != nil {
+		t.Fatalf("EnableUser: %v", err)
+	}
+	if nodeA.RevocationCache().IsTicketRevoked(claims, now) {
+		t.Fatal("expected nodeA to unblock user after EnableUser")
+	}
+	if nodeB.RevocationCache().IsTicketRevoked(claims, now) {
+		t.Fatal("expected peer nodeB to immediately unblock user after EnableUser broadcast")
+	}
+
+	// Verify persisted revocations retain policy revocations but removed scope='user'.
+	active, err := repo.ListActiveRevocations(ctx, now)
+	if err != nil {
+		t.Fatalf("ListActiveRevocations: %v", err)
+	}
+	sawPolicy := false
+	for _, e := range active {
+		if e.Scope == RevocationUser && e.TargetID == user.ID {
+			t.Fatalf("stale user revocation remained persisted after EnableUser: %+v", e)
+		}
+		if e.Scope == RevocationPolicy && e.TargetID == user.ID {
+			sawPolicy = true
+		}
+	}
+	if !sawPolicy {
+		t.Fatalf("EnableUser unexpectedly deleted policy-scoped revocation; remaining=%+v", active)
+	}
+
+	// Simulate node restart: a brand-new nodeC warming from repo must NOT reload the stale ban.
+	nodeC := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeC.Close()
+	if err := nodeC.WarmRevocations(ctx); err != nil {
+		t.Fatalf("nodeC WarmRevocations: %v", err)
+	}
+	if nodeC.RevocationCache().IsTicketRevoked(claims, now) {
+		t.Fatal("restarted nodeC reloaded stale user ban after EnableUser")
+	}
+}
+
+func TestAuthenticateMissingUserRunsDummyBcrypt(t *testing.T) {
+	ctx := context.Background()
+	repo := NewMemoryRepository()
+	// Use cost 10 so real bcrypt verification takes tens of milliseconds, making
+	// a missing dummy bcrypt call immediately detectable.
+	const testCost = 10
+	svc := NewService(repo, nil, WithBcryptCost(testCost))
+	defer svc.Close()
+
+	// Warm the cached dummy hash so we measure CompareHashAndPassword itself.
+	_ = dummyBcryptHashForCost(testCost)
+
+	if _, err := svc.CreateUser(ctx, CreateUserInput{
+		Username: "karl",
+		Password: "correct-password",
+		Role:     RoleUser,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	t0 := time.Now()
+	_, _, err := svc.Authenticate(ctx, "nonexistent-user", "wrong-password", "Web", "dev-1", "native", time.Hour)
+	missingDur := time.Since(t0)
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("Authenticate(missing) err = %v, want ErrUnauthorized", err)
+	}
+
+	t1 := time.Now()
+	_, _, err = svc.Authenticate(ctx, "karl", "wrong-password", "Web", "dev-1", "native", time.Hour)
+	existingDur := time.Since(t1)
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("Authenticate(wrong pw) err = %v, want ErrUnauthorized", err)
+	}
+
+	// Without dummy bcrypt, missingDur would be < 0.05ms while existingDur is > 30ms.
+	// Require missingDur to be at least 25% of existingDur (real bcrypt execution).
+	if missingDur < existingDur/4 {
+		t.Fatalf("missing-user auth (%v) was far faster than wrong-password auth (%v); dummy bcrypt not executed", missingDur, existingDur)
+	}
+}

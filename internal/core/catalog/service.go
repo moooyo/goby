@@ -32,7 +32,7 @@ type HomeFallbackRepository interface {
 // SearchFallbackRepository is an optional extension of Repository that executes
 // full-text / trigram search directly against persistence for degraded or unloaded shards.
 type SearchFallbackRepository interface {
-	QuerySearchFallback(ctx context.Context, access UserAccess, libraryIDs []int64, query string, limit int) ([]ItemSummary, error)
+	QuerySearchFallback(ctx context.Context, access UserAccess, libraryIDs []int64, query string, kinds []ItemKind, limit int) ([]ItemSummary, error)
 }
 
 // DrillDownFallbackRepository is an optional extension of Repository that serves
@@ -965,7 +965,7 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 
 	// Degraded or Core-Only shard search fallback: query Repository and merge/rank with RAM hits.
 	if fbRepo, ok := s.repo.(SearchFallbackRepository); ok {
-		fbItems, err := fbRepo.QuerySearchFallback(ctx, access, degradedLibIDs, query, limit)
+		fbItems, err := fbRepo.QuerySearchFallback(ctx, access, degradedLibIDs, query, kinds, limit)
 		if err != nil {
 			return nil, err
 		}

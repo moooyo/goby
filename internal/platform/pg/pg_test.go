@@ -14,31 +14,42 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 5 {
-		t.Fatalf("expected 5 migrations (v1..v5), got %d", len(migrations))
+	if len(migrations) != 6 {
+		t.Fatalf("expected 6 migrations (v1..v6), got %d", len(migrations))
 	}
-	if migrations[0].Version != 1 || migrations[1].Version != 2 || migrations[2].Version != 3 || migrations[3].Version != 4 || migrations[4].Version != 5 {
-		t.Fatalf("expected consecutive versions [1, 2, 3, 4, 5], got [%d, %d, %d, %d, %d]", migrations[0].Version, migrations[1].Version, migrations[2].Version, migrations[3].Version, migrations[4].Version)
+	byVersion := make(map[int]Migration, len(migrations))
+	var allSQLBuilder strings.Builder
+	for i, m := range migrations {
+		if m.Version != i+1 {
+			t.Fatalf("expected consecutive version %d at index %d, got %d", i+1, i, m.Version)
+		}
+		byVersion[m.Version] = m
+		allSQLBuilder.WriteString(m.SQL)
+		allSQLBuilder.WriteByte('\n')
 	}
-	if migrations[1].Name != "0002_p3_indexes_and_constraints.sql" {
-		t.Fatalf("unexpected v2 migration name %q", migrations[1].Name)
+	if byVersion[2].Name != "0002_p3_indexes_and_constraints.sql" {
+		t.Fatalf("unexpected v2 migration name %q", byVersion[2].Name)
 	}
-	if migrations[2].Name != "0003_p0_precomputed_index.sql" {
-		t.Fatalf("unexpected v3 migration name %q", migrations[2].Name)
+	if byVersion[3].Name != "0003_p0_precomputed_index.sql" {
+		t.Fatalf("unexpected v3 migration name %q", byVersion[3].Name)
 	}
-	if migrations[3].Name != "0004_p3_playable_segments_and_identity.sql" {
-		t.Fatalf("unexpected v4 migration name %q", migrations[3].Name)
+	if byVersion[4].Name != "0004_p3_playable_segments_and_identity.sql" {
+		t.Fatalf("unexpected v4 migration name %q", byVersion[4].Name)
 	}
-	if migrations[4].Name != "0005_wave0_playstate_and_jobs.sql" {
-		t.Fatalf("unexpected v5 migration name %q", migrations[4].Name)
+	if byVersion[5].Name != "0005_wave0_playstate_and_jobs.sql" {
+		t.Fatalf("unexpected v5 migration name %q", byVersion[5].Name)
+	}
+	if byVersion[6].Name != "0006_wave0_sidecar_digest.sql" {
+		t.Fatalf("unexpected v6 migration name %q", byVersion[6].Name)
 	}
 
-	sqlV1 := migrations[0].SQL
-	sqlV2 := migrations[1].SQL
-	sqlV3 := migrations[2].SQL
-	sqlV4 := migrations[3].SQL
-	sqlV5 := migrations[4].SQL
-	allSQL := sqlV1 + "\n" + sqlV2 + "\n" + sqlV3 + "\n" + sqlV4 + "\n" + sqlV5
+	sqlV1 := byVersion[1].SQL
+	sqlV2 := byVersion[2].SQL
+	sqlV3 := byVersion[3].SQL
+	sqlV4 := byVersion[4].SQL
+	sqlV5 := byVersion[5].SQL
+	sqlV6 := byVersion[6].SQL
+	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
 	for _, forbidden := range []string{"ticks", "EnableAllFolders", "is_hidden", "notification_journal_state", "auth_epoch", "catalog_epoch", "UNLOGGED"} {
@@ -150,6 +161,11 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	}
 	if nonIdempotentIdx.MatchString(sqlV5) {
 		t.Errorf("migration v5 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+
+	// Verify Wave 0 PR-0C sidecar_digest column in v6.
+	if !strings.Contains(sqlV6, "ADD COLUMN IF NOT EXISTS sidecar_digest TEXT NOT NULL DEFAULT ''") {
+		t.Errorf("migration v6 missing required sidecar_digest column clause")
 	}
 }
 
