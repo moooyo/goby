@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"maps"
 	"slices"
 	"strings"
 	"unsafe"
@@ -362,7 +361,7 @@ func (c *csrInt32Index) MemoryBytes() int64 {
 }
 
 // -----------------------------------------------------------------------------
-// stringArena: contiguous immutable string slab (O(1) GC root pointers)
+// stringArena: contiguous immutable string slab (O(1) GC root pointer)
 // -----------------------------------------------------------------------------
 
 // arenaSpan identifies an immutable substring [off, off+len) inside a stringArena.
@@ -371,35 +370,28 @@ type arenaSpan struct {
 	len uint32
 }
 
-// stringArena packs all item text fields of a library shard into one immutable
-// base backing string (plus a tiny delta backing string for incremental CoW
-// patches), eliminating millions of individual string pointers from GC scanning.
+// stringArena packs all item text fields of an immutable baseShard into one
+// contiguous backing string, eliminating millions of individual string pointers
+// from GC scanning. Incremental writes go to shardDeltaOverlay instead of
+// appending unbounded dead bytes to the base arena.
 type stringArena struct {
-	data  string
-	delta string
+	data string
 }
 
 func (a *stringArena) Get(sp arenaSpan) string {
 	if sp.len == 0 {
 		return ""
 	}
-	baseLen := uint32(len(a.data))
-	if sp.off < baseLen {
-		return a.data[sp.off : sp.off+sp.len]
-	}
-	off := sp.off - baseLen
-	return a.delta[off : off+sp.len]
+	return a.data[sp.off : sp.off+sp.len]
 }
 
 func (a *stringArena) MemoryBytes() int64 {
-	return int64(len(a.data) + len(a.delta))
+	return int64(len(a.data))
 }
 
 type stringArenaBuilder struct {
-	base    string
-	baseOff uint32
-	buf     strings.Builder
-	dedup   map[string]arenaSpan
+	buf   strings.Builder
+	dedup map[string]arenaSpan
 }
 
 func newStringArenaBuilder(capHint int, enableDedup bool) *stringArenaBuilder {
@@ -413,18 +405,6 @@ func newStringArenaBuilder(capHint int, enableDedup bool) *stringArenaBuilder {
 	return b
 }
 
-// newStringArenaAppender shares existing.data without copying and appends only
-// new/modified strings to the delta slab.
-func newStringArenaAppender(existing stringArena, capHint int) *stringArenaBuilder {
-	b := &stringArenaBuilder{
-		base:    existing.data,
-		baseOff: uint32(len(existing.data)),
-	}
-	b.buf.Grow(len(existing.delta) + capHint)
-	b.buf.WriteString(existing.delta)
-	return b
-}
-
 func (b *stringArenaBuilder) Add(s string) arenaSpan {
 	if len(s) == 0 {
 		return arenaSpan{}
@@ -434,7 +414,7 @@ func (b *stringArenaBuilder) Add(s string) arenaSpan {
 			return sp
 		}
 	}
-	off := b.baseOff + uint32(b.buf.Len())
+	off := uint32(b.buf.Len())
 	b.buf.WriteString(s)
 	sp := arenaSpan{off: off, len: uint32(len(s))}
 	if b.dedup != nil && len(s) <= arenaMaxDedupLen {
@@ -444,13 +424,7 @@ func (b *stringArenaBuilder) Add(s string) arenaSpan {
 }
 
 func (b *stringArenaBuilder) Build() stringArena {
-	if b.baseOff == 0 {
-		return stringArena{data: b.buf.String()}
-	}
-	return stringArena{
-		data:  b.base,
-		delta: b.buf.String(),
-	}
+	return stringArena{data: b.buf.String()}
 }
 
 // -----------------------------------------------------------------------------
@@ -540,6 +514,50 @@ func (c *ngramCSR) Lookup(gram string) []int32 {
 	return nil
 }
 
+// ForEachPrefixPosting binary-searches sorted N-gram keys starting with prefix
+// and invokes fn for up to maxPostings posting entries (stopping early when fn
+// returns false). Runs in O(log(bucket) + K) with zero heap allocations.
+func (c *ngramCSR) ForEachPrefixPosting(prefix string, maxPostings int, fn func(pos int32) bool) {
+	if c == nil || len(prefix) == 0 || len(c.keyOff) <= 1 || maxPostings <= 0 {
+		return
+	}
+	fb := prefix[0]
+	lo := int(c.firstByte[fb])
+	hi := int(c.firstByte[int(fb)+1])
+	if lo >= hi {
+		return
+	}
+
+	// Lower bound: first key >= prefix within the first-byte bucket.
+	l, r := lo, hi
+	for l < r {
+		mid := int(uint(l+r) >> 1)
+		kStart, kEnd := c.keyOff[mid], c.keyOff[mid+1]
+		ks := unsafe.String(&c.keyData[kStart], kEnd-kStart)
+		if ks < prefix {
+			l = mid + 1
+		} else {
+			r = mid
+		}
+	}
+
+	visited := 0
+	for idx := l; idx < hi && visited < maxPostings; idx++ {
+		kStart, kEnd := c.keyOff[idx], c.keyOff[idx+1]
+		ks := unsafe.String(&c.keyData[kStart], kEnd-kStart)
+		if !strings.HasPrefix(ks, prefix) {
+			break
+		}
+		pStart, pEnd := c.postOff[idx], c.postOff[idx+1]
+		for p := pStart; p < pEnd && visited < maxPostings; p++ {
+			visited++
+			if !fn(c.postings[p]) {
+				return
+			}
+		}
+	}
+}
+
 func (c *ngramCSR) MemoryBytes() int64 {
 	if c == nil {
 		return 0
@@ -549,167 +567,4 @@ func (c *ngramCSR) MemoryBytes() int64 {
 		int64(len(c.keyOff))*4 +
 		int64(len(c.postOff))*4 +
 		int64(len(c.postings))*4
-}
-
-// -----------------------------------------------------------------------------
-// searchDeltaOverlay: small immutable CoW overlay on top of ngramCSR
-// -----------------------------------------------------------------------------
-
-// searchDeltaOverlay records incremental N-gram additions and removals for small
-// ApplyDelta batches (<= maxPatchItems) without rebuilding the base ngramCSR.
-// Invariant for every gram g:
-//   - added[g] contains sorted positions NOT in base.Lookup(g) that are present.
-//   - removed[g] contains sorted positions IN base.Lookup(g) that are suppressed.
-type searchDeltaOverlay struct {
-	added    map[string][]int32
-	removed  map[string][]int32
-	opsCount int
-}
-
-func (o *searchDeltaOverlay) OpsCount() int {
-	if o == nil {
-		return 0
-	}
-	return o.opsCount
-}
-
-func (o *searchDeltaOverlay) LookupMerged(base *ngramCSR, gram string) []int32 {
-	baseList := base.Lookup(gram)
-	if o == nil {
-		return baseList
-	}
-	add := o.added[gram]
-	rem := o.removed[gram]
-	if len(add) == 0 && len(rem) == 0 {
-		return baseList
-	}
-	return patchSortedInt32(baseList, rem, add)
-}
-
-func (o *searchDeltaOverlay) MemoryBytes() int64 {
-	if o == nil {
-		return 0
-	}
-	total := int64(unsafe.Sizeof(*o))
-	for g, list := range o.added {
-		total += 48 + int64(len(g)) + int64(len(list))*4
-	}
-	for g, list := range o.removed {
-		total += 48 + int64(len(g)) + int64(len(list))*4
-	}
-	return total
-}
-
-func containsSortedInt32(sorted []int32, target int32) bool {
-	_, ok := slices.BinarySearch(sorted, target)
-	return ok
-}
-
-// Apply returns a new immutable searchDeltaOverlay with removals and additions
-// folded in against base. The receiver o is never mutated.
-func (o *searchDeltaOverlay) Apply(base *ngramCSR, removals, additions map[string][]int32, deltaOps int) *searchDeltaOverlay {
-	if len(removals) == 0 && len(additions) == 0 {
-		if o == nil {
-			return nil
-		}
-		cp := &searchDeltaOverlay{
-			added:    o.added,
-			removed:  o.removed,
-			opsCount: o.opsCount + deltaOps,
-		}
-		return cp
-	}
-
-	var nextAdded map[string][]int32
-	var nextRemoved map[string][]int32
-	var ops int
-	if o != nil {
-		if len(o.added) > 0 {
-			nextAdded = make(map[string][]int32, len(o.added)+len(additions))
-			maps.Copy(nextAdded, o.added)
-		}
-		if len(o.removed) > 0 {
-			nextRemoved = make(map[string][]int32, len(o.removed)+len(removals))
-			maps.Copy(nextRemoved, o.removed)
-		}
-		ops = o.opsCount
-	}
-	if nextAdded == nil {
-		nextAdded = make(map[string][]int32, len(additions))
-	}
-	if nextRemoved == nil {
-		nextRemoved = make(map[string][]int32, len(removals))
-	}
-
-	affected := make(map[string]struct{}, len(removals)+len(additions))
-	for g := range removals {
-		affected[g] = struct{}{}
-	}
-	for g := range additions {
-		affected[g] = struct{}{}
-	}
-
-	for g := range affected {
-		baseList := base.Lookup(g)
-		curAdd := nextAdded[g]
-		curRem := nextRemoved[g]
-
-		remInput := removals[g]
-		addInput := additions[g]
-
-		var addRem, addAdd []int32
-		var remRem, remAdd []int32
-
-		// Step 1: apply removals.
-		for _, p := range remInput {
-			if containsSortedInt32(curAdd, p) {
-				addRem = append(addRem, p)
-			} else if containsSortedInt32(baseList, p) {
-				remAdd = append(remAdd, p)
-			}
-		}
-		if len(addRem) > 0 {
-			curAdd = patchSortedInt32(curAdd, addRem, nil)
-		}
-		if len(remAdd) > 0 {
-			curRem = patchSortedInt32(curRem, nil, remAdd)
-		}
-
-		// Step 2: apply additions.
-		addAdd = addAdd[:0]
-		remRem = remRem[:0]
-		for _, p := range addInput {
-			if containsSortedInt32(curRem, p) {
-				remRem = append(remRem, p)
-			} else if !containsSortedInt32(baseList, p) {
-				addAdd = append(addAdd, p)
-			}
-		}
-		if len(remRem) > 0 {
-			curRem = patchSortedInt32(curRem, remRem, nil)
-		}
-		if len(addAdd) > 0 {
-			curAdd = patchSortedInt32(curAdd, nil, addAdd)
-		}
-
-		if len(curAdd) == 0 {
-			delete(nextAdded, g)
-		} else {
-			nextAdded[g] = curAdd
-		}
-		if len(curRem) == 0 {
-			delete(nextRemoved, g)
-		} else {
-			nextRemoved[g] = curRem
-		}
-	}
-
-	if len(nextAdded) == 0 && len(nextRemoved) == 0 {
-		return nil
-	}
-	return &searchDeltaOverlay{
-		added:    nextAdded,
-		removed:  nextRemoved,
-		opsCount: ops + deltaOps,
-	}
 }

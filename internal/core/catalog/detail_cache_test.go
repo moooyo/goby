@@ -386,3 +386,121 @@ func TestDetailCacheDeepCopiesPlayableSegmentsAndUserInvalidation(t *testing.T) 
 		t.Fatalf("expected CachedUserCount=0 after InvalidateUser, got %d", idx.CachedUserCount())
 	}
 }
+
+type blockingDetailRepo struct {
+	countingDetailRepo
+	inLoad      chan struct{}
+	releaseLoad chan struct{}
+	inLoadOnce  sync.Once
+}
+
+func (r *blockingDetailRepo) GetItemDetail(ctx context.Context, itemID int64) (*ItemDetail, error) {
+	r.calls.Add(1)
+	r.inLoadOnce.Do(func() { close(r.inLoad) })
+	select {
+	case <-r.releaseLoad:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return &ItemDetail{
+		ItemSummary: ItemSummary{
+			ID:        itemID,
+			LibraryID: 1,
+			Kind:      KindMovie,
+			Title:     "Detached Flight Movie",
+		},
+		Overview: "Survives first caller cancel",
+	}, nil
+}
+
+func TestLoadDetailSingleflightFirstCallerCancelDoesNotFailWaiters(t *testing.T) {
+	repo := &blockingDetailRepo{
+		inLoad:      make(chan struct{}),
+		releaseLoad: make(chan struct{}),
+	}
+	repo.title.Store("Detached Flight Movie")
+
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	if err := svc.RefreshAll(context.Background()); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := svc.GetDetail(ctx1, UserAccess{UserID: 1, AllLibraries: true}, 42)
+		err1Ch <- err
+	}()
+
+	<-repo.inLoad
+
+	det2Ch := make(chan *ItemDetail, 1)
+	err2Ch := make(chan error, 1)
+	go func() {
+		d, err := svc.GetDetail(context.Background(), UserAccess{UserID: 2, AllLibraries: true}, 42)
+		if err != nil {
+			err2Ch <- err
+			return
+		}
+		det2Ch <- d
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	cancel1()
+
+	if err1 := <-err1Ch; !errors.Is(err1, context.Canceled) {
+		t.Fatalf("expected Caller 1 to receive context.Canceled, got %v", err1)
+	}
+
+	close(repo.releaseLoad)
+
+	select {
+	case err2 := <-err2Ch:
+		t.Fatalf("coalesced Caller 2 failed after Caller 1 canceled: %v", err2)
+	case d2 := <-det2Ch:
+		if d2 == nil || d2.Title != "Detached Flight Movie" {
+			t.Fatalf("unexpected Caller 2 detail: %+v", d2)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for coalesced Caller 2")
+	}
+
+	if got := repo.calls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 singleflight repo call, got %d", got)
+	}
+}
+
+func TestDetailCacheEvictToBytesGlobalLRU(t *testing.T) {
+	var tick atomic.Int64
+	tick.Store(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC).UnixNano())
+	clock := func() time.Time { return time.Unix(0, tick.Add(int64(time.Millisecond))) }
+
+	cache := newDetailCacheWithOptions(128, 10*time.Minute, clock)
+	for id := int64(1); id <= 64; id++ {
+		cache.Set(&ItemDetail{
+			ItemSummary: ItemSummary{ID: id, LibraryID: 1, Title: "Detail Item"},
+			Overview:    "Rich metadata payload for LRU eviction test",
+			ArtworkURLs: map[string]string{"poster": "/img/poster.jpg"},
+		})
+	}
+
+	// Promote item 1 to MRU.
+	if _, ok := cache.Get(1); !ok {
+		t.Fatalf("expected hit for item 1")
+	}
+
+	fullBytes := cache.EstimatedBytes()
+	target := fullBytes / 2
+	freed := cache.EvictToBytes(target)
+	if freed <= 0 || cache.EstimatedBytes() > target {
+		t.Fatalf("EvictToBytes(%d) failed: freed=%d remaining=%d full=%d", target, freed, cache.EstimatedBytes(), fullBytes)
+	}
+	if _, ok := cache.Get(1); !ok {
+		t.Fatalf("expected promoted MRU item 1 to remain cached after EvictToBytes")
+	}
+
+	cache.EvictToBytes(0)
+	if cache.Len() != 0 || cache.EstimatedBytes() != 0 {
+		t.Fatalf("expected empty detailCache after EvictToBytes(0), got len=%d bytes=%d", cache.Len(), cache.EstimatedBytes())
+	}
+}

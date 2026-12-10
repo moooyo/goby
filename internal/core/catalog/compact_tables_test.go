@@ -136,7 +136,7 @@ func TestCSRInt32Index(t *testing.T) {
 	}
 }
 
-func TestStringArenaAndAppender(t *testing.T) {
+func TestStringArena(t *testing.T) {
 	ab := newStringArenaBuilder(64, true)
 	spEmpty := ab.Add("")
 	spDate1 := ab.Add("2024-05-01")
@@ -158,21 +158,12 @@ func TestStringArenaAndAppender(t *testing.T) {
 	if arena.Get(spEmpty) != "" || arena.Get(spDate1) != "2024-05-01" || arena.Get(spLong1) != "this-is-a-unique-64-byte-poster-blob-key-exceeding-dedup-threshold" {
 		t.Fatalf("arena Get mismatch")
 	}
-	baseBytes := arena.MemoryBytes()
-
-	// CoW appender shares base and appends only delta.
-	app := newStringArenaAppender(arena, 32)
-	spNew := app.Add("星际穿越")
-	arena2 := app.Build()
-	if arena2.Get(spDate1) != "2024-05-01" || arena2.Get(spNew) != "星际穿越" {
-		t.Fatalf("appended arena Get mismatch")
-	}
-	if arena2.MemoryBytes() != baseBytes+int64(len("星际穿越")) {
-		t.Fatalf("appended MemoryBytes mismatch: got %d want %d", arena2.MemoryBytes(), baseBytes+int64(len("星际穿越")))
+	if arena.MemoryBytes() <= 0 {
+		t.Fatalf("expected positive arena MemoryBytes")
 	}
 }
 
-func TestNgramCSRAndSearchDeltaOverlay(t *testing.T) {
+func TestNgramCSRAndPrefixLookup(t *testing.T) {
 	gramMap := map[string][]int32{
 		"in":  {0, 2, 5},
 		"inc": {0, 5},
@@ -208,50 +199,25 @@ func TestNgramCSRAndSearchDeltaOverlay(t *testing.T) {
 		t.Fatalf("expected 0 allocs for ngramCSR.Lookup, got %.1f", allocs)
 	}
 
-	// Apply delta 1: remove pos 0 from "inc", add pos 6 to "inc" and new gram "neo".
-	ov1 := (*searchDeltaOverlay)(nil).Apply(
-		csr,
-		map[string][]int32{"inc": {0}},
-		map[string][]int32{"inc": {6}, "neo": {6}},
-		1,
-	)
-	if !slices.Equal(ov1.LookupMerged(csr, "inc"), []int32{5, 6}) {
-		t.Fatalf("ov1 inc mismatch: %v", ov1.LookupMerged(csr, "inc"))
-	}
-	if !slices.Equal(ov1.LookupMerged(csr, "neo"), []int32{6}) {
-		t.Fatalf("ov1 neo mismatch: %v", ov1.LookupMerged(csr, "neo"))
-	}
-	// Untouched gram fast path must still be zero-allocation.
-	if allocs := testing.AllocsPerRun(100, func() {
-		_ = ov1.LookupMerged(csr, "千寻")
-	}); allocs != 0 {
-		t.Fatalf("expected 0 allocs on untouched gram via LookupMerged, got %.1f", allocs)
+	// Verify ForEachPrefixPosting for both ASCII and CJK 1-char prefixes.
+	var cjkHits []int32
+	csr.ForEachPrefixPosting("千", 10, func(pos int32) bool {
+		cjkHits = append(cjkHits, pos)
+		return true
+	})
+	slices.Sort(cjkHits)
+	if !slices.Equal(cjkHits, []int32{1, 1, 3}) {
+		t.Fatalf("ForEachPrefixPosting(千) mismatch: got %v", cjkHits)
 	}
 
-	// Apply delta 2: swap-with-last simulation where pos 0 is simultaneously removed and re-added
-	// (e.g., removed item had "in", relocated tail item moved into pos 0 also has "in"),
-	// plus removing previously-added pos 6 from "neo" and re-adding pos 0 to "inc".
-	ov2 := ov1.Apply(
-		csr,
-		map[string][]int32{"in": {0}, "neo": {6}},
-		map[string][]int32{"in": {0}, "inc": {0}},
-		2,
-	)
-	if !slices.Equal(ov2.LookupMerged(csr, "in"), []int32{0, 2, 5}) {
-		t.Fatalf("ov2 in mismatch: %v", ov2.LookupMerged(csr, "in"))
-	}
-	if !slices.Equal(ov2.LookupMerged(csr, "inc"), []int32{0, 5, 6}) {
-		t.Fatalf("ov2 inc mismatch: %v", ov2.LookupMerged(csr, "inc"))
-	}
-	if got := ov2.LookupMerged(csr, "neo"); len(got) != 0 {
-		t.Fatalf("ov2 neo should be empty, got %v", got)
-	}
-	// Original ov1 must remain untouched (CoW immutability).
-	if !slices.Equal(ov1.LookupMerged(csr, "neo"), []int32{6}) {
-		t.Fatalf("ov1 was mutated by ov2.Apply!")
-	}
-	if ov2.OpsCount() != 3 {
-		t.Fatalf("expected OpsCount=3, got %d", ov2.OpsCount())
+	// Verify maxPostings cap is strictly respected.
+	var capped int
+	csr.ForEachPrefixPosting("i", 2, func(int32) bool {
+		capped++
+		return true
+	})
+	if capped != 2 {
+		t.Fatalf("expected ForEachPrefixPosting cap=2, got %d", capped)
 	}
 
 	// Stress first-byte buckets across many keys.

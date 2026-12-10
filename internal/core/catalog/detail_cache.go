@@ -3,6 +3,7 @@ package catalog
 import (
 	"container/list"
 	"maps"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,12 +17,13 @@ const (
 )
 
 type detailCacheEntry struct {
-	itemID    int64
-	libraryID int64
-	detail    *ItemDetail // immutable once stored
-	storedAt  time.Time
-	estBytes  int64
-	elem      *list.Element
+	itemID         int64
+	libraryID      int64
+	detail         *ItemDetail // immutable once stored
+	storedAt       time.Time
+	lastAccessNano int64
+	estBytes       int64
+	elem           *list.Element
 }
 
 type detailCacheShard struct {
@@ -33,9 +35,8 @@ type detailCacheShard struct {
 }
 
 // detailCache is a 16-shard bounded LRU cache for ItemDetail records with a
-// safety TTL and deep-copy isolation. Entries are invalidated on library/item
-// catalog deltas and expire automatically after ttl so dropped events cannot
-// serve stale metadata indefinitely.
+// safety TTL, deep-copy isolation, exact byte accounting, and global LRU
+// byte-target eviction wired into the unified CQRS memory budget.
 type detailCache struct {
 	shards   [detailCacheShards]detailCacheShard
 	ttl      time.Duration
@@ -94,6 +95,20 @@ func (c *detailCache) EstimatedBytes() int64 {
 	return v
 }
 
+func (c *detailCache) Len() int {
+	if c == nil {
+		return 0
+	}
+	total := 0
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		total += len(sh.items)
+		sh.mu.Unlock()
+	}
+	return total
+}
+
 func (c *detailCache) ShardEpoch(itemID int64) uint64 {
 	if c == nil || itemID <= 0 {
 		return 0
@@ -124,6 +139,7 @@ func (c *detailCache) Get(itemID int64) (*ItemDetail, bool) {
 		sh.mu.Unlock()
 		return nil, false
 	}
+	ent.lastAccessNano = now.UnixNano()
 	sh.lru.MoveToFront(ent.elem)
 	immutable := ent.detail
 	sh.mu.Unlock()
@@ -131,21 +147,33 @@ func (c *detailCache) Get(itemID int64) (*ItemDetail, bool) {
 }
 
 func (c *detailCache) Set(detail *ItemDetail) {
-	c.setInternal(detail, 0, false)
+	c.setInternal(detail, 0, false, false)
 }
 
 func (c *detailCache) SetIfEpoch(detail *ItemDetail, expectedEpoch uint64) {
-	c.setInternal(detail, expectedEpoch, true)
+	c.setInternal(detail, expectedEpoch, true, false)
 }
 
-func (c *detailCache) setInternal(detail *ItemDetail, expectedEpoch uint64, checkEpoch bool) {
+// SetImmutableIfEpoch stores an already-cloned, immutable ItemDetail snapshot
+// (with cleared UserState) without paying a second deep-clone.
+func (c *detailCache) SetImmutableIfEpoch(detail *ItemDetail, expectedEpoch uint64) {
+	c.setInternal(detail, expectedEpoch, true, true)
+}
+
+func (c *detailCache) setInternal(detail *ItemDetail, expectedEpoch uint64, checkEpoch bool, alreadyImmutable bool) {
 	if c == nil || detail == nil || detail.ID <= 0 {
 		return
 	}
-	stored := cloneItemDetail(detail)
-	stored.UserState = UserItemSummary{} // UserState is always overlaid per-user on read.
+	var stored *ItemDetail
+	if alreadyImmutable {
+		stored = detail
+	} else {
+		stored = cloneItemDetail(detail)
+		stored.UserState = UserItemSummary{} // UserState is always overlaid per-user on read.
+	}
 	est := estimateItemDetailBytes(stored)
 	now := c.now()
+	nowNano := now.UnixNano()
 
 	sh := c.shard(stored.ID)
 	sh.mu.Lock()
@@ -160,6 +188,7 @@ func (c *detailCache) setInternal(detail *ItemDetail, expectedEpoch uint64, chec
 		ent.libraryID = stored.LibraryID
 		ent.detail = stored
 		ent.storedAt = now
+		ent.lastAccessNano = nowNano
 		ent.estBytes = est
 		sh.lru.MoveToFront(ent.elem)
 		c.estBytes.Add(delta)
@@ -176,15 +205,101 @@ func (c *detailCache) setInternal(detail *ItemDetail, expectedEpoch uint64, chec
 		c.estBytes.Add(-old.estBytes)
 	}
 	ent := &detailCacheEntry{
-		itemID:    stored.ID,
-		libraryID: stored.LibraryID,
-		detail:    stored,
-		storedAt:  now,
-		estBytes:  est,
+		itemID:         stored.ID,
+		libraryID:      stored.LibraryID,
+		detail:         stored,
+		storedAt:       now,
+		lastAccessNano: nowNano,
+		estBytes:       est,
 	}
 	ent.elem = sh.lru.PushFront(ent)
 	sh.items[stored.ID] = ent
 	c.estBytes.Add(est)
+}
+
+// EvictToBytes evicts the globally coldest (least-recently-used) cached
+// ItemDetail entries across all shards until EstimatedBytes() <= targetBytes
+// or the cache is empty. Returns total bytes reclaimed.
+func (c *detailCache) EvictToBytes(targetBytes int64) int64 {
+	if c == nil {
+		return 0
+	}
+	if targetBytes < 0 {
+		targetBytes = 0
+	}
+	if c.EstimatedBytes() <= targetBytes {
+		return 0
+	}
+
+	var totalFreed int64
+	if targetBytes == 0 {
+		for i := range c.shards {
+			sh := &c.shards[i]
+			sh.mu.Lock()
+			var freed int64
+			for _, ent := range sh.items {
+				freed += ent.estBytes
+			}
+			clear(sh.items)
+			sh.lru.Init()
+			if freed > 0 {
+				c.estBytes.Add(-freed)
+				totalFreed += freed
+			}
+			sh.mu.Unlock()
+		}
+		return totalFreed
+	}
+
+	for c.EstimatedBytes() > targetBytes {
+		coldIdx := -1
+		var minAccess int64 = math.MaxInt64
+		var secondMin int64 = math.MaxInt64
+
+		for i := range c.shards {
+			sh := &c.shards[i]
+			sh.mu.Lock()
+			back := sh.lru.Back()
+			if back != nil {
+				ts := back.Value.(*detailCacheEntry).lastAccessNano
+				if ts < minAccess {
+					secondMin = minAccess
+					minAccess = ts
+					coldIdx = i
+				} else if ts < secondMin {
+					secondMin = ts
+				}
+			}
+			sh.mu.Unlock()
+		}
+		if coldIdx < 0 {
+			break
+		}
+
+		sh := &c.shards[coldIdx]
+		sh.mu.Lock()
+		evictedAny := false
+		for c.EstimatedBytes() > targetBytes {
+			back := sh.lru.Back()
+			if back == nil {
+				break
+			}
+			ent := back.Value.(*detailCacheEntry)
+			if evictedAny && ent.lastAccessNano > secondMin {
+				break
+			}
+			delete(sh.items, ent.itemID)
+			sh.lru.Remove(back)
+			c.estBytes.Add(-ent.estBytes)
+			totalFreed += ent.estBytes
+			evictedAny = true
+		}
+		sh.mu.Unlock()
+		if !evictedAny {
+			break
+		}
+	}
+	return totalFreed
 }
 
 func (c *detailCache) InvalidateItem(itemID int64) {
@@ -248,23 +363,61 @@ func (c *detailCache) InvalidateAll() {
 
 // cloneItemDetail returns a full deep copy of src so caller mutations to slices
 // or maps can never corrupt cached entries or race with concurrent readers.
+// It batches all []string slices and nested MediaVersion sub-slices into
+// contiguous slab allocations with 3-index cap isolation to minimize heap churn.
 func cloneItemDetail(src *ItemDetail) *ItemDetail {
 	if src == nil {
 		return nil
 	}
 	cp := *src
-	if src.ItemSummary.Tags != nil {
-		cp.ItemSummary.Tags = append([]string(nil), src.ItemSummary.Tags...)
+
+	// Batch ItemSummary.Tags, Genres, Tags, and Studios into one backing []string slab.
+	totalStrs := len(src.ItemSummary.Tags) + len(src.Genres) + len(src.Tags) + len(src.Studios)
+	if totalStrs > 0 {
+		buf := make([]string, totalStrs)
+		off := 0
+		if n := len(src.ItemSummary.Tags); n > 0 {
+			copy(buf[off:off+n], src.ItemSummary.Tags)
+			cp.ItemSummary.Tags = buf[off : off+n : off+n]
+			off += n
+		} else if src.ItemSummary.Tags != nil {
+			cp.ItemSummary.Tags = []string{}
+		}
+		if n := len(src.Genres); n > 0 {
+			copy(buf[off:off+n], src.Genres)
+			cp.Genres = buf[off : off+n : off+n]
+			off += n
+		} else if src.Genres != nil {
+			cp.Genres = []string{}
+		}
+		if n := len(src.Tags); n > 0 {
+			copy(buf[off:off+n], src.Tags)
+			cp.Tags = buf[off : off+n : off+n]
+			off += n
+		} else if src.Tags != nil {
+			cp.Tags = []string{}
+		}
+		if n := len(src.Studios); n > 0 {
+			copy(buf[off:off+n], src.Studios)
+			cp.Studios = buf[off : off+n : off+n]
+		} else if src.Studios != nil {
+			cp.Studios = []string{}
+		}
+	} else {
+		if src.ItemSummary.Tags != nil {
+			cp.ItemSummary.Tags = []string{}
+		}
+		if src.Genres != nil {
+			cp.Genres = []string{}
+		}
+		if src.Tags != nil {
+			cp.Tags = []string{}
+		}
+		if src.Studios != nil {
+			cp.Studios = []string{}
+		}
 	}
-	if src.Genres != nil {
-		cp.Genres = append([]string(nil), src.Genres...)
-	}
-	if src.Tags != nil {
-		cp.Tags = append([]string(nil), src.Tags...)
-	}
-	if src.Studios != nil {
-		cp.Studios = append([]string(nil), src.Studios...)
-	}
+
 	if src.ExternalIDs != nil {
 		cp.ExternalIDs = maps.Clone(src.ExternalIDs)
 	}
@@ -274,34 +427,91 @@ func cloneItemDetail(src *ItemDetail) *ItemDetail {
 	if src.Ratings != nil {
 		cp.Ratings = maps.Clone(src.Ratings)
 	}
-	if src.Versions != nil {
-		cp.Versions = make([]MediaVersion, len(src.Versions))
-		for i, v := range src.Versions {
-			vCopy := v
-			if v.Assets != nil {
-				vCopy.Assets = make([]MediaAsset, len(v.Assets))
-				for j, a := range v.Assets {
-					aCopy := a
-					if a.Streams != nil {
-						aCopy.Streams = append([]MediaStream(nil), a.Streams...)
-					}
-					if a.Attachments != nil {
-						aCopy.Attachments = append([]MediaAttachment(nil), a.Attachments...)
-					}
-					vCopy.Assets[j] = aCopy
-				}
+
+	if len(src.Versions) > 0 {
+		var totalAssets, totalStreams, totalAttach, totalSegs int
+		for i := range src.Versions {
+			v := &src.Versions[i]
+			totalAssets += len(v.Assets)
+			totalSegs += len(v.Segments)
+			for j := range v.Assets {
+				totalStreams += len(v.Assets[j].Streams)
+				totalAttach += len(v.Assets[j].Attachments)
 			}
-			if v.Segments != nil {
-				vCopy.Segments = append([]PlayableSegment(nil), v.Segments...)
+		}
+
+		cp.Versions = make([]MediaVersion, len(src.Versions))
+		var assetBuf []MediaAsset
+		if totalAssets > 0 {
+			assetBuf = make([]MediaAsset, totalAssets)
+		}
+		var streamBuf []MediaStream
+		if totalStreams > 0 {
+			streamBuf = make([]MediaStream, totalStreams)
+		}
+		var attachBuf []MediaAttachment
+		if totalAttach > 0 {
+			attachBuf = make([]MediaAttachment, totalAttach)
+		}
+		var segBuf []PlayableSegment
+		if totalSegs > 0 {
+			segBuf = make([]PlayableSegment, totalSegs)
+		}
+
+		aOff, stOff, attOff, segOff := 0, 0, 0, 0
+		for i := range src.Versions {
+			v := &src.Versions[i]
+			vCopy := *v
+			if n := len(v.Assets); n > 0 {
+				dstAssets := assetBuf[aOff : aOff+n : aOff+n]
+				aOff += n
+				for j := range v.Assets {
+					a := &v.Assets[j]
+					aCopy := *a
+					if sn := len(a.Streams); sn > 0 {
+						copy(streamBuf[stOff:stOff+sn], a.Streams)
+						aCopy.Streams = streamBuf[stOff : stOff+sn : stOff+sn]
+						stOff += sn
+					} else if a.Streams != nil {
+						aCopy.Streams = []MediaStream{}
+					}
+					if an := len(a.Attachments); an > 0 {
+						copy(attachBuf[attOff:attOff+an], a.Attachments)
+						aCopy.Attachments = attachBuf[attOff : attOff+an : attOff+an]
+						attOff += an
+					} else if a.Attachments != nil {
+						aCopy.Attachments = []MediaAttachment{}
+					}
+					dstAssets[j] = aCopy
+				}
+				vCopy.Assets = dstAssets
+			} else if v.Assets != nil {
+				vCopy.Assets = []MediaAsset{}
+			}
+			if gn := len(v.Segments); gn > 0 {
+				copy(segBuf[segOff:segOff+gn], v.Segments)
+				vCopy.Segments = segBuf[segOff : segOff+gn : segOff+gn]
+				segOff += gn
+			} else if v.Segments != nil {
+				vCopy.Segments = []PlayableSegment{}
 			}
 			cp.Versions[i] = vCopy
 		}
+	} else if src.Versions != nil {
+		cp.Versions = []MediaVersion{}
 	}
-	if src.Entities != nil {
-		cp.Entities = append([]EntityCredit(nil), src.Entities...)
+
+	if len(src.Entities) > 0 {
+		cp.Entities = make([]EntityCredit, len(src.Entities))
+		copy(cp.Entities, src.Entities)
+	} else if src.Entities != nil {
+		cp.Entities = []EntityCredit{}
 	}
-	if src.Markers != nil {
-		cp.Markers = append([]MediaMarker(nil), src.Markers...)
+	if len(src.Markers) > 0 {
+		cp.Markers = make([]MediaMarker, len(src.Markers))
+		copy(cp.Markers, src.Markers)
+	} else if src.Markers != nil {
+		cp.Markers = []MediaMarker{}
 	}
 	return &cp
 }
@@ -313,6 +523,7 @@ func estimateItemDetailBytes(d *ItemDetail) int64 {
 	total := int64(unsafe.Sizeof(detailCacheEntry{})) + int64(unsafe.Sizeof(ItemDetail{})) + 64
 	total += int64(len(d.Title) + len(d.SortTitle) + len(d.OriginalTitle) +
 		len(d.PremiereDate) + len(d.PosterBlobKey) + len(d.BackdropBlobKey) +
+		len(d.PosterURL) + len(d.BackdropURL) +
 		len(d.Overview) + len(d.Tagline))
 	for _, s := range d.ItemSummary.Tags {
 		total += 16 + int64(len(s))
@@ -327,6 +538,9 @@ func estimateItemDetailBytes(d *ItemDetail) int64 {
 		total += 16 + int64(len(s))
 	}
 	for k, v := range d.ExternalIDs {
+		total += 48 + int64(len(k)) + int64(len(v))
+	}
+	for k, v := range d.ArtworkURLs {
 		total += 48 + int64(len(k)) + int64(len(v))
 	}
 	for k := range d.Ratings {
@@ -354,7 +568,7 @@ func estimateItemDetailBytes(d *ItemDetail) int64 {
 	}
 	for _, e := range d.Entities {
 		total += int64(unsafe.Sizeof(EntityCredit{})) +
-			int64(len(e.Kind)+len(e.Name)+len(e.Role)+len(e.CharacterName)+len(e.ImageBlobKey))
+			int64(len(e.Kind)+len(e.Name)+len(e.Role)+len(e.CharacterName)+len(e.ImageBlobKey)+len(e.ImageURL))
 	}
 	for _, m := range d.Markers {
 		total += int64(unsafe.Sizeof(MediaMarker{})) +

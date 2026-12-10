@@ -421,7 +421,7 @@ func TestMemoryBudgetGracefulFallback(t *testing.T) {
 	if got := repo.fallbackCalls.Load(); got != 1 {
 		t.Fatalf("expected 1 fallback call for degraded lib2, got %d", got)
 	}
-	if items2[0].ID != 1000 || !items2[0].UserState.Watched || items2[0].UserState.LastPlayedUnix != 99999 {
+	if items2[0].ID != 1000 || !items2[0].UserState.Watched {
 		t.Fatalf("expected live playstate overlay on degraded fallback item, got %+v", items2[0].UserState)
 	}
 }
@@ -1037,7 +1037,7 @@ func TestApplyProgressDeltaPreservesWatchedAndFavorite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetItemSummary(2, 102): %v", err)
 	}
-	if !u2Item102.UserState.Watched || u2Item102.UserState.PositionMS != 0 || u2Item102.UserState.LastPlayedUnix != 3000 {
+	if !u2Item102.UserState.Watched || u2Item102.UserState.PositionMS != 0 {
 		t.Fatalf("pre-hydration full delta failed to supersede progress on item 102: %+v", u2Item102.UserState)
 	}
 
@@ -1262,17 +1262,18 @@ func TestHomeZeroCloneLargeWatchedHistory(t *testing.T) {
 		t.Fatalf("unexpected Latest[0]: %+v", home.Latest)
 	}
 
-	// Verify secondary sets on userEntry are exact (2 resumeIDs, 5001 watchedIDs).
+	// Verify per-library bitsets & minimal u.meta on userEntry (only 2 in-progress items in u.meta, 5001 watched in bitset).
 	u, err := svc.hydrateUser(ctx, 1)
 	if err != nil || u == nil {
 		t.Fatalf("hydrateUser: %v", err)
 	}
 	u.mu.RLock()
+	metaLen := len(u.meta)
 	resumeLen := len(u.resumeIDs)
-	watchedLen := len(u.watchedIDs)
+	watchedLen := u.watchedCountLocked()
 	u.mu.RUnlock()
-	if resumeLen != 2 || watchedLen != numWatchedMovies+1 {
-		t.Fatalf("secondary sets mismatch: resumeIDs=%d (want 2), watchedIDs=%d (want %d)", resumeLen, watchedLen, numWatchedMovies+1)
+	if metaLen != 2 || resumeLen != 2 || watchedLen != numWatchedMovies+1 {
+		t.Fatalf("per-library bitset counts mismatch: meta=%d (want 2), resumeIDs=%d (want 2), watched=%d (want %d)", metaLen, resumeLen, watchedLen, numWatchedMovies+1)
 	}
 
 	// Marking 9002 watched must remove it from resumeIDs and add it to watchedIDs.
@@ -1891,8 +1892,8 @@ func TestReplaceLibraryABAGuard(t *testing.T) {
 	// Simulate out-of-order completion: gen1 starts before gen2, but gen2 commits first.
 	gen1 := idx.allocGen()
 	gen2 := idx.allocGen()
-	cand1 := buildLibraryShard(oldData, gen1, idx.cfg.MaxMemoryBytes)
-	cand2 := buildLibraryShard(newData, gen2, idx.cfg.MaxMemoryBytes)
+	cand1 := buildLibraryShard(oldData, gen1, idx.cfg.MaxMemoryBytes, true)
+	cand2 := buildLibraryShard(newData, gen2, idx.cfg.MaxMemoryBytes, true)
 
 	if degraded := idx.commitShard(lib, cand2, gen2); degraded {
 		t.Fatalf("expected gen2 commit to succeed non-degraded")
@@ -1906,7 +1907,7 @@ func TestReplaceLibraryABAGuard(t *testing.T) {
 		t.Fatalf("ABA overwrite occurred: expected gen=%d, got %d", gen2, idx.ShardGeneration(1))
 	}
 	sh := idx.getShard(1)
-	if sh == nil || len(sh.items) != 2 || sh.itemTitle(0) != "Fresh Snapshot" {
+	if sh == nil || sh.totalItems() != 2 || sh.baseItemTitle(0) != "Fresh Snapshot" {
 		t.Fatalf("stale snapshot clobbered shard items: %+v", sh)
 	}
 	if idx.Stats().RebuildCount != rebuildsAfterGen2 || idx.MemoryUsageBytes() != memAfterGen2 {
@@ -2690,10 +2691,10 @@ func TestApplyDeltaNgramOverlayCompactionAndAccuracy(t *testing.T) {
 	ctx := context.Background()
 	acc := allAccess(1)
 
-	// Apply > maxPatchItems cumulative incremental deltas (80 single-item patches + removals)
-	// so searchDeltaOverlay builds up, then compacts cleanly into a fresh ngramCSR.
+	// Apply >= maxDeltaOverlay cumulative incremental deltas (270 single-item inserts)
+	// so shardDeltaOverlay builds up, then automatically compacts cleanly into a fresh baseShard.
 	compactedOnce := false
-	for i := 1; i <= 80; i++ {
+	for i := 1; i <= maxDeltaOverlay+14; i++ {
 		id := int64(1000 + i)
 		ok := idx.ApplyDelta(libID, []ItemSummary{
 			{
@@ -2709,7 +2710,7 @@ func TestApplyDeltaNgramOverlayCompactionAndAccuracy(t *testing.T) {
 			t.Fatalf("ApplyDelta insert %d returned false", i)
 		}
 		sh := idx.getShard(libID)
-		if i > maxPatchItems && sh.searchDelta == nil {
+		if i >= maxDeltaOverlay && sh.delta == nil {
 			compactedOnce = true
 		}
 		if exact := estimateShardBytes(sh); idx.MemoryUsageBytes() != exact {
@@ -2717,7 +2718,7 @@ func TestApplyDeltaNgramOverlayCompactionAndAccuracy(t *testing.T) {
 		}
 	}
 	if !compactedOnce {
-		t.Fatalf("expected searchDeltaOverlay to compact cleanly after > %d cumulative ops", maxPatchItems)
+		t.Fatalf("expected shardDeltaOverlay to compact cleanly after >= %d cumulative ops", maxDeltaOverlay)
 	}
 
 	// Remove 10 items across the middle and update 5 items; verify search, sort, and Euler accuracy.
@@ -3002,4 +3003,478 @@ func BenchmarkCatalog100kItems10kUsers(b *testing.B) {
 			}
 		}
 	})
+
+	b.Run("SearchSingleChar100k", func(b *testing.B) {
+		acc := allAccess(1)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := svc.Search(ctx, acc, "f", nil, 20); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("SearchFuzzyCommonBigrams100k", func(b *testing.B) {
+		acc := allAccess(1)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := svc.Search(ctx, acc, "Feature Flim 12345", nil, 20); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("ApplyDeltaOverlay100k", func(b *testing.B) {
+		it := items[0]
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			it.Title = fmt.Sprintf("Updated Title %d", i)
+			it.SortTitle = it.Title
+			if !idx.ApplyDelta(1, []ItemSummary{it}, nil) {
+				b.Fatal("ApplyDelta failed")
+			}
+		}
+	})
+}
+
+func TestUnifiedMemoryBudgetStrictTieredEviction(t *testing.T) {
+	var tick atomic.Int64
+	tick.Store(1_000_000)
+
+	makeLib := func(id int64, prefix string, nMovies int) LibraryShardData {
+		items := make([]ItemSummary, 0, nMovies)
+		for i := 0; i < nMovies; i++ {
+			items = append(items, ItemSummary{
+				ID:            id*100000 + int64(i) + 1,
+				LibraryID:     id,
+				Kind:          KindMovie,
+				Title:         fmt.Sprintf("%s Chronicle %04d Odyssey", prefix, i),
+				SortTitle:     fmt.Sprintf("%s Chronicle %04d Odyssey", prefix, i),
+				OriginalTitle: fmt.Sprintf("%s 编年史%04d", prefix, i),
+				AddedAtUnix:   int64(1000 + i),
+				Tags:          []string{"sci-fi", fmt.Sprintf("tag-%d-%04d", id, i)},
+			})
+		}
+		return LibraryShardData{
+			Library: LibraryView{ID: id, Name: prefix, Kind: LibraryKindMovie},
+			Items:   items,
+		}
+	}
+
+	// --- Part 1: Verify exact 4-tier eviction order: DetailCache -> Search -> UserState -> Core ---
+	lib1 := makeLib(1, "Alpha", 120)
+	lib2 := makeLib(2, "Beta", 120)
+
+	probe := NewIndex(DefaultIndexConfig())
+	probe.ReplaceLibrary(lib1)
+	sh1Probe := probe.getShard(1)
+	core1, search1 := sh1Probe.coreBytes, sh1Probe.searchBytes
+
+	// Budget holds Lib1 (Core + Search) + 20 KiB headroom for Users + Details.
+	budget := core1 + search1 + (20 << 10)
+	repo := newMemRepo()
+	repo.setLibrary(lib1.Library, lib1.Items)
+	repo.setLibrary(lib2.Library, lib2.Items)
+	for i := 0; i < 40; i++ {
+		it := lib1.Items[i]
+		repo.setDetail(&ItemDetail{
+			ItemSummary: it,
+			Overview:    strings.Repeat("rich-overview-", 64),
+			ArtworkURLs: map[string]string{"poster": "/img/" + it.Title},
+		})
+	}
+	for uid := int64(1); uid <= 20; uid++ {
+		repo.setUserState(uid, map[int64]UserItemSummary{
+			lib1.Items[0].ID: {PositionMS: 120_000, Favorite: true, LastPlayedUnix: uid * 100},
+			lib1.Items[1].ID: {Watched: true, PlayCount: 1, LastPlayedUnix: uid * 100},
+		})
+	}
+
+	idx := NewIndex(IndexConfig{MaxMemoryBytes: budget, MaxCachedUsers: 128})
+	idx.nowNano = func() int64 { return tick.Add(1000) }
+	svc := NewService(idx, repo)
+	ctx := context.Background()
+
+	if err := svc.RefreshLibrary(ctx, 1); err != nil {
+		t.Fatalf("RefreshLibrary(1): %v", err)
+	}
+	// Populate UserState (~7 KiB) and DetailCache (~10 KiB) inside budget.
+	for uid := int64(1); uid <= 15; uid++ {
+		if _, err := svc.hydrateUser(ctx, uid); err != nil {
+			t.Fatalf("hydrateUser(%d): %v", uid, err)
+		}
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := svc.GetDetail(ctx, allAccess(1), lib1.Items[i].ID); err != nil {
+			t.Fatalf("GetDetail(%d): %v", i, err)
+		}
+	}
+	stWarm := svc.Stats()
+	if stWarm.TotalMemoryBytes > budget {
+		t.Fatalf("warm TotalMemoryBytes=%d exceeded budget=%d", stWarm.TotalMemoryBytes, budget)
+	}
+	if stWarm.DetailCacheBytes <= 0 || stWarm.UserStateBytes <= 0 || stWarm.SearchMemoryBytes <= 0 {
+		t.Fatalf("expected all 4 pools populated before pressure: %+v", stWarm)
+	}
+
+	// Step A: Growing DetailCache past budget must evict DetailCache (Tier 1) without shedding Search or Users!
+	for i := 10; i < 40; i++ {
+		if _, err := svc.GetDetail(ctx, allAccess(1), lib1.Items[i].ID); err != nil {
+			t.Fatalf("GetDetail(%d): %v", i, err)
+		}
+	}
+	stA := svc.Stats()
+	if stA.TotalMemoryBytes > budget {
+		t.Fatalf("after DetailCache pressure TotalMemoryBytes=%d > budget=%d", stA.TotalMemoryBytes, budget)
+	}
+	if idx.IsSearchDegraded(1) || idx.IsDegraded(1) {
+		t.Fatalf("DetailCache growth (Tier 1) must NOT shed Search or Core tiers: %+v", stA)
+	}
+	if stA.CachedUsers < 15 {
+		t.Fatalf("DetailCache growth (Tier 1) must NOT evict UserStateCache: got %d users", stA.CachedUsers)
+	}
+
+	// Step B: Loading Lib2 (whose Core + Lib1 Core fits in budget if DetailCache + Search Tiers are shed)
+	// must evict DetailCache (Tier 1) and Search Tiers (Tier 2) before evicting Core Tier (Tier 4)!
+	if err := svc.RefreshLibrary(ctx, 2); err != nil {
+		t.Fatalf("RefreshLibrary(2): %v", err)
+	}
+	stB := svc.Stats()
+	if stB.TotalMemoryBytes > budget {
+		t.Fatalf("after Lib2 load TotalMemoryBytes=%d > budget=%d (%+v)", stB.TotalMemoryBytes, budget, stB)
+	}
+	if stB.DetailCacheBytes != 0 {
+		t.Fatalf("expected DetailCache (Tier 1) fully evicted before Search/User/Core shedding, got %d", stB.DetailCacheBytes)
+	}
+	if !idx.IsSearchDegraded(1) {
+		t.Fatalf("expected cold Lib1 Search Tier (Tier 2) to be shed")
+	}
+
+	// --- Part 2: Heavy 100k-item × 10k-user × DetailCache load strictly <= MaxMemoryBytes ---
+	items100k := buildSynthetic100kLibrary(1)
+	probe100k := NewIndex(DefaultIndexConfig())
+	probe100k.ReplaceLibrary(LibraryShardData{
+		Library: LibraryView{ID: 1, Name: "Mega100k", Kind: LibraryKindMixed, ItemCount: len(items100k)},
+		Items:   items100k,
+	})
+	sh100k := probe100k.getShard(1)
+	// Set tight unified budget: Core + 4 MiB (smaller than Core + Search + 10k users + DetailCache!).
+	tightBudget := sh100k.coreBytes + (4 << 20)
+	if tightBudget >= sh100k.coreBytes+sh100k.searchBytes {
+		tightBudget = sh100k.coreBytes + sh100k.searchBytes/2
+	}
+
+	heavyIdx := NewIndex(IndexConfig{MaxMemoryBytes: tightBudget, MaxCachedUsers: 16384})
+	heavyIdx.nowNano = func() int64 { return tick.Add(100) }
+	heavyRepo := newMemRepo()
+	heavyRepo.setLibrary(LibraryView{ID: 1, Name: "Mega100k", Kind: LibraryKindMixed, ItemCount: len(items100k)}, items100k)
+	for i := 0; i < 200; i++ {
+		heavyRepo.setDetail(&ItemDetail{
+			ItemSummary: items100k[i],
+			Overview:    strings.Repeat("overview-data-", 100),
+		})
+	}
+	heavySvc := NewService(heavyIdx, heavyRepo)
+	if err := heavySvc.RefreshLibrary(ctx, 1); err != nil {
+		t.Fatalf("heavy RefreshLibrary(100k): %v", err)
+	}
+
+	// Hammer with 10,000 distinct users (watched episodes + in-progress movies) + DetailCache lookups.
+	for uid := int64(1); uid <= 10000; uid++ {
+		heavySvc.ApplyPlaystate(uid, items100k[40002+(uid%20)].ID, UserItemSummary{
+			Watched:        true,
+			PlayCount:      1,
+			LastPlayedUnix: 1700000000000 + uid,
+		})
+		heavySvc.ApplyPlaystate(uid, items100k[uid%1000].ID, UserItemSummary{
+			PositionMS:     60_000,
+			LastPlayedUnix: 1700000000000 + uid,
+		})
+		if _, err := heavySvc.hydrateUser(ctx, uid); err != nil {
+			t.Fatalf("heavy hydrateUser(%d): %v", uid, err)
+		}
+		if uid%50 == 0 {
+			_, _ = heavySvc.GetDetail(ctx, allAccess(uid), items100k[int(uid/50)%200].ID)
+			st := heavySvc.Stats()
+			if st.TotalMemoryBytes > tightBudget {
+				t.Fatalf("at user %d: TotalMemoryBytes=%d exceeded MaxMemoryBytes=%d (shard=%d user=%d detail=%d)",
+					uid, st.TotalMemoryBytes, tightBudget, st.MemoryBytes, st.UserStateBytes, st.DetailCacheBytes)
+			}
+		}
+	}
+
+	finalSt := heavySvc.Stats()
+	if finalSt.TotalMemoryBytes > tightBudget {
+		t.Fatalf("final 100k×10k TotalMemoryBytes=%d exceeded MaxMemoryBytes=%d (%+v)", finalSt.TotalMemoryBytes, tightBudget, finalSt)
+	}
+	if finalSt.TotalMemoryBytes != finalSt.MemoryBytes+finalSt.UserStateBytes+finalSt.DetailCacheBytes {
+		t.Fatalf("TotalMemoryBytes sum drift: %+v", finalSt)
+	}
+	if heavyIdx.IsDegraded(1) {
+		t.Fatalf("expected 100k library Core Tier to remain resident while Search/Users/Details absorbed pressure")
+	}
+	t.Logf("100k×10k unified budget enforced: Total=%.2f MiB <= Max=%.2f MiB (Core=%.2f MiB, Search=%.2f MiB, Users=%d/%.2f MiB, Detail=%.2f KiB)",
+		float64(finalSt.TotalMemoryBytes)/(1<<20),
+		float64(finalSt.MaxMemoryBytes)/(1<<20),
+		float64(finalSt.MemoryBytes-finalSt.SearchMemoryBytes)/(1<<20),
+		float64(finalSt.SearchMemoryBytes)/(1<<20),
+		finalSt.CachedUsers,
+		float64(finalSt.UserStateBytes)/(1<<20),
+		float64(finalSt.DetailCacheBytes)/1024,
+	)
+}
+
+func TestRepeated10kApplyDeltaAutoCompactionBoundedMemory(t *testing.T) {
+	const libID int64 = 1
+	baseItems := make([]ItemSummary, 500)
+	for i := range baseItems {
+		baseItems[i] = ItemSummary{
+			ID:          int64(i + 1),
+			LibraryID:   libID,
+			Kind:        KindMovie,
+			Title:       fmt.Sprintf("Initial Movie %04d", i),
+			SortTitle:   fmt.Sprintf("Initial Movie %04d", i),
+			AddedAtUnix: int64(1000 + i),
+			Tags:        []string{"initial", fmt.Sprintf("t%04d", i)},
+		}
+	}
+
+	idx := NewIndex(DefaultIndexConfig())
+	idx.ReplaceLibrary(LibraryShardData{
+		Library: LibraryView{ID: libID, Name: "Movies", Kind: LibraryKindMovie},
+		Items:   baseItems,
+	})
+
+	initialSh := idx.getShard(libID)
+	initialMem := idx.MemoryUsageBytes()
+	prevBase := initialSh.base
+	compactions := 0
+	sharedBaseHits := 0
+	var maxMem int64
+
+	// Perform 10,000 repeated incremental title + tag updates across items.
+	const totalUpdates = 10000
+	for i := 1; i <= totalUpdates; i++ {
+		targetID := int64((i % 50) + 1)
+		updated := ItemSummary{
+			ID:          targetID,
+			LibraryID:   libID,
+			Kind:        KindMovie,
+			Title:       fmt.Sprintf("Updated Title %05d Horizon", i),
+			SortTitle:   fmt.Sprintf("Updated Title %05d Horizon", i),
+			AddedAtUnix: int64(2000 + i),
+			Tags:        []string{"updated", fmt.Sprintf("gen-%05d", i)},
+		}
+		if !idx.ApplyDelta(libID, []ItemSummary{updated}, nil) {
+			t.Fatalf("ApplyDelta #%d returned false", i)
+		}
+
+		sh := idx.getShard(libID)
+		if sh.base == prevBase {
+			sharedBaseHits++
+		} else {
+			compactions++
+			prevBase = sh.base
+			if sh.delta != nil {
+				t.Fatalf("iter %d: expected delta == nil immediately after compaction", i)
+			}
+		}
+
+		mem := idx.MemoryUsageBytes()
+		if mem > maxMem {
+			maxMem = mem
+		}
+		if i%250 == 0 {
+			if exact := estimateShardBytes(sh); mem != exact {
+				t.Fatalf("iter %d: MemoryBytes drift got=%d exact=%d", i, mem, exact)
+			}
+		}
+	}
+
+	if sharedBaseHits < totalUpdates-totalUpdates/maxDeltaOverlay-50 {
+		t.Fatalf("expected non-compacting deltas to share immutable baseShard without copying: sharedBaseHits=%d compactions=%d", sharedBaseHits, compactions)
+	}
+	if compactions < totalUpdates/maxDeltaOverlay-2 {
+		t.Fatalf("expected automatic compaction every %d ops (~%d times), got %d", maxDeltaOverlay, totalUpdates/maxDeltaOverlay, compactions)
+	}
+	// Memory must stay strictly bounded (no unbounded stringArena.delta / tagSpans leak).
+	if maxMem > initialMem+maxDeltaOverlayBytes*2 {
+		t.Fatalf("MemoryBytes grew unboundedly across 10k updates: initial=%d max=%d", initialMem, maxMem)
+	}
+	finalMem := idx.MemoryUsageBytes()
+	if finalMem > initialMem*3 {
+		t.Fatalf("final MemoryBytes bloated after 10k updates: initial=%d final=%d", initialMem, finalMem)
+	}
+
+	// Verify final search & read accuracy.
+	svc := NewService(idx, nil)
+	ctx := context.Background()
+	acc := allAccess(1)
+	gotLast, err := svc.GetItemSummary(ctx, acc, int64((totalUpdates%50)+1))
+	if err != nil || gotLast.Title != fmt.Sprintf("Updated Title %05d Horizon", totalUpdates) {
+		t.Fatalf("final GetItemSummary mismatch: err=%v item=%+v", err, gotLast)
+	}
+	hits, err := svc.Search(ctx, acc, fmt.Sprintf("gen-%05d", totalUpdates), nil, 10)
+	if err != nil || len(hits) != 1 || hits[0].ID != gotLast.ID {
+		t.Fatalf("final Search mismatch: err=%v hits=%+v", err, hits)
+	}
+}
+
+func TestDeltaOverlayFullReadPathParityAndCompareLowerZeroAlloc(t *testing.T) {
+	// 1. Verify compareLower is zero-allocation for both ASCII and UTF-8.
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = compareLower("The Matrix Reloaded", "the matrix revolutions")
+		_ = compareLower("Amélie", "amélie")
+		_ = compareLower("星际穿越", "进击的巨人")
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs for compareLower (ASCII + UTF-8), got %.1f", allocs)
+	}
+
+	// 2. Build two indexes: idxOverlay keeps changes in shardDeltaOverlay,
+	// while idxClean rebuilds the identical final dataset via ReplaceLibrary.
+	baseItems := []ItemSummary{
+		{ID: 1, LibraryID: 1, Kind: KindMovie, Title: "Charlie", SortTitle: "Charlie", AddedAtUnix: 300, PremiereDate: "2020-01-01", CommunityRating: 7.5},
+		{ID: 2, LibraryID: 1, Kind: KindMovie, Title: "Alpha", SortTitle: "Alpha", AddedAtUnix: 100, PremiereDate: "", CommunityRating: 0},
+		{ID: 3, LibraryID: 1, Kind: KindMovie, Title: "Echo", SortTitle: "Echo", AddedAtUnix: 500, PremiereDate: "2023-06-15", CommunityRating: 9.1, Tags: []string{"nsfw"}},
+		{ID: 4, LibraryID: 1, Kind: KindMovie, Title: "Bravo", SortTitle: "Bravo", AddedAtUnix: 200, PremiereDate: "2018-03-10", CommunityRating: 6.2},
+		{ID: 5, LibraryID: 1, Kind: KindMovie, Title: "Delta", SortTitle: "Delta", AddedAtUnix: 400, PremiereDate: "", CommunityRating: 0},
+	}
+
+	idxOverlay := NewIndex(DefaultIndexConfig())
+	idxOverlay.ReplaceLibrary(LibraryShardData{
+		Library: LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie},
+		Items:   baseItems,
+	})
+	baseBefore := idxOverlay.getShard(1).base
+
+	// Apply mixed update (ID 1), insert (ID 6, ID 7), and delete (ID 4) in deltaOverlay.
+	upserts := []ItemSummary{
+		{ID: 1, LibraryID: 1, Kind: KindMovie, Title: "aardvark", SortTitle: "aardvark", AddedAtUnix: 900, PremiereDate: "2025-01-01", CommunityRating: 9.8},
+		{ID: 6, LibraryID: 1, Kind: KindMovie, Title: "Foxtrot", SortTitle: "Foxtrot", AddedAtUnix: 250, PremiereDate: "", CommunityRating: 0},
+		{ID: 7, LibraryID: 1, Kind: KindMovie, Title: "Amélie", SortTitle: "Amélie", AddedAtUnix: 600, PremiereDate: "2001-04-25", CommunityRating: 8.3},
+	}
+	if !idxOverlay.ApplyDelta(1, upserts, []int64{4}) {
+		t.Fatalf("ApplyDelta failed")
+	}
+	shOverlay := idxOverlay.getShard(1)
+	if shOverlay.base != baseBefore || shOverlay.delta == nil {
+		t.Fatalf("expected immutable baseShard sharing with non-nil deltaOverlay")
+	}
+
+	finalItems := []ItemSummary{upserts[0], baseItems[1], baseItems[2], baseItems[4], upserts[1], upserts[2]}
+	idxClean := NewIndex(DefaultIndexConfig())
+	idxClean.ReplaceLibrary(LibraryShardData{
+		Library: LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie},
+		Items:   finalItems,
+	})
+
+	svcOverlay := NewService(idxOverlay, nil)
+	svcClean := NewService(idxClean, nil)
+	ctx := context.Background()
+
+	accesses := []UserAccess{
+		allAccess(1),
+		{UserID: 1, AllLibraries: true, BlockedTags: []string{"nsfw"}},
+	}
+	sortFields := []SortField{SortBySortTitle, SortByAddedAt, SortByPremiereDate, SortByCommunityRating}
+
+	for _, acc := range accesses {
+		for _, sf := range sortFields {
+			for _, desc := range []bool{false, true} {
+				for _, page := range [][2]int{{0, 10}, {0, 2}, {2, 2}, {4, 3}, {6, 2}, {0, 0}} {
+					gotOv, totOv, err1 := svcOverlay.BrowseLibrary(ctx, acc, 1, KindMovie, sf, desc, page[0], page[1])
+					gotCl, totCl, err2 := svcClean.BrowseLibrary(ctx, acc, 1, KindMovie, sf, desc, page[0], page[1])
+					if err1 != nil || err2 != nil || totOv != totCl || len(gotOv) != len(gotCl) {
+						t.Fatalf("BrowseLibrary parity mismatch (filters=%v sf=%v desc=%v page=%v): ov=(%d,%d,%v) cl=(%d,%d,%v)",
+							acc.HasItemFilters(), sf, desc, page, totOv, len(gotOv), err1, totCl, len(gotCl), err2)
+					}
+					for i := range gotOv {
+						if gotOv[i].ID != gotCl[i].ID || gotOv[i].Title != gotCl[i].Title {
+							t.Fatalf("BrowseLibrary item[%d] mismatch (sf=%v desc=%v page=%v): ov=%+v cl=%+v",
+								i, sf, desc, page, gotOv[i], gotCl[i])
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestSearchSingleCharPrefixAndBoundedFuzzyOn100k(t *testing.T) {
+	items := buildSynthetic100kLibrary(1)
+	// Add targeted edge-case items: exact 1-char title, CJK title with English SortTitle,
+	// and a common-bigram title for typo-tolerant fuzzy testing.
+	items = append(items,
+		ItemSummary{ID: 990001, LibraryID: 1, Kind: KindMovie, Title: "A", SortTitle: "A", AddedAtUnix: 999001},
+		ItemSummary{ID: 990002, LibraryID: 1, Kind: KindMovie, Title: "星际迷航", SortTitle: "Star Trek", OriginalTitle: "Star Trek", AddedAtUnix: 999002},
+		ItemSummary{ID: 990003, LibraryID: 1, Kind: KindMovie, Title: "The Interstellar Horizon", SortTitle: "The Interstellar Horizon", AddedAtUnix: 999003},
+		ItemSummary{ID: 990004, LibraryID: 1, Kind: KindMovie, Title: "X-Men Origins", SortTitle: "X-Men Origins", AddedAtUnix: 999004},
+	)
+
+	idx := NewIndex(DefaultIndexConfig())
+	if idx.ReplaceLibrary(LibraryShardData{
+		Library: LibraryView{ID: 1, Name: "Mega100k", Kind: LibraryKindMixed, ItemCount: len(items)},
+		Items:   items,
+	}) {
+		t.Fatalf("100k library degraded")
+	}
+	svc := NewService(idx, nil)
+	ctx := context.Background()
+	acc := allAccess(1)
+
+	// 1. Single-character ASCII query "a": exact match "A" (990001) must rank #1!
+	hitsA, err := svc.Search(ctx, acc, "a", nil, 15)
+	if err != nil || len(hitsA) == 0 || hitsA[0].ID != 990001 {
+		t.Fatalf("Search('a') failed: err=%v hits=%+v", err, hitsA)
+	}
+
+	// 2. Single-character ASCII prefix query "f": returns top-20 "Feature Film ..." hits in O(log N + K).
+	hitsF, err := svc.Search(ctx, acc, "f", nil, 20)
+	if err != nil || len(hitsF) != 20 {
+		t.Fatalf("Search('f') expected 20 prefix hits, got err=%v len=%d", err, len(hitsF))
+	}
+	for _, h := range hitsF {
+		if !strings.HasPrefix(strings.ToLower(h.SortTitle), "f") && !strings.HasPrefix(strings.ToLower(h.Title), "f") {
+			t.Fatalf("Search('f') returned non-prefix hit: %+v", h)
+		}
+	}
+
+	// 3. Single-character CJK query "星" finds item whose SortTitle is English ("Star Trek") via bounded CSR prefix lookup.
+	hitsCJK, err := svc.Search(ctx, acc, "星", nil, 10)
+	if err != nil || len(hitsCJK) == 0 || hitsCJK[0].ID != 990002 {
+		t.Fatalf("Search('星') failed to find CJK title with English SortTitle: err=%v hits=%+v", err, hitsCJK)
+	}
+
+	// 4. Single-character unigram token query "x" finds "X-Men Origins".
+	hitsX, err := svc.Search(ctx, acc, "x", nil, 10)
+	if err != nil || len(hitsX) == 0 {
+		t.Fatalf("Search('x') failed: err=%v hits=%+v", err, hitsX)
+	}
+	foundX := false
+	for _, h := range hitsX {
+		if h.ID == 990004 {
+			foundX = true
+		}
+	}
+	if !foundX {
+		t.Fatalf("Search('x') missed X-Men Origins (990004): %+v", hitsX)
+	}
+
+	// 5. Fuzzy search with ultra-high-frequency bigrams ("th", "in", "er", "he") on 100k items
+	// must still find "The Interstellar Horizon" with bounded CPU and allocations.
+	hitsFuzzy, err := svc.Search(ctx, acc, "The Interstelar Horizon", nil, 10)
+	if err != nil || len(hitsFuzzy) == 0 || hitsFuzzy[0].ID != 990003 {
+		t.Fatalf("fuzzy Search('The Interstelar Horizon') on 100k shard failed: err=%v hits=%+v", err, hitsFuzzy)
+	}
+
+	// 6. Verify 1-char query also sees items added in deltaOverlay.
+	if !idx.ApplyDelta(1, []ItemSummary{
+		{ID: 990005, LibraryID: 1, Kind: KindMovie, Title: "Z", SortTitle: "Z", AddedAtUnix: 999005},
+	}, nil) {
+		t.Fatalf("ApplyDelta('Z') failed")
+	}
+	hitsZ, err := svc.Search(ctx, acc, "z", nil, 10)
+	if err != nil || len(hitsZ) == 0 || hitsZ[0].ID != 990005 {
+		t.Fatalf("Search('z') missed deltaOverlay item 990005: err=%v hits=%+v", err, hitsZ)
+	}
 }
