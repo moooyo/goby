@@ -750,6 +750,7 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 	make1080Job := func(prefix string, idx, startSeg int) workerwire.WindowJobHeader {
 		return workerwire.WindowJobHeader{
 			JobID:          fmt.Sprintf("%s-1080p-%d-s%d", prefix, idx, startSeg),
+			StreamKey:      "bench:1080p:720p:video",
 			Mode:           modeWindowCMAF,
 			InputMode:      inputModeRangeURL,
 			SourceRangeURL: fileSrv.URL + "/1080p.mp4",
@@ -803,6 +804,7 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 		make4kJob := func(prefix string, idx, startSeg int) workerwire.WindowJobHeader {
 			return workerwire.WindowJobHeader{
 				JobID:          fmt.Sprintf("%s-4k-%d-s%d", prefix, idx, startSeg),
+				StreamKey:      "bench:4k_sdr:1080p:video",
 				Mode:           modeWindowCMAF,
 				InputMode:      inputModeRangeURL,
 				SourceRangeURL: fileSrv.URL + "/4k.mp4",
@@ -873,6 +875,7 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 		makeHDRJob := func(id string, startSeg int) workerwire.WindowJobHeader {
 			return workerwire.WindowJobHeader{
 				JobID:          id,
+				StreamKey:      "bench:4k_hdr10:1080p_4s:video",
 				Mode:           modeWindowCMAF,
 				InputMode:      inputModeRangeURL,
 				SourceRangeURL: fileSrv.URL + "/4k_hdr10.mp4",
@@ -1005,6 +1008,7 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 		makeHDR2sJob := func(id string, startSeg int) workerwire.WindowJobHeader {
 			return workerwire.WindowJobHeader{
 				JobID:          id,
+				StreamKey:      "bench:4k_hdr10:1080p_2s:video",
 				Mode:           modeWindowCMAF,
 				InputMode:      inputModeRangeURL,
 				SourceRangeURL: fileSrv.URL + "/4k_hdr10.mp4",
