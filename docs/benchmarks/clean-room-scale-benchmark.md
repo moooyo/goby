@@ -158,9 +158,32 @@ Measured on `test-env` (`12` x86_64 cores, Linux `6.12`, real `postgres:17-bookw
 
 Executed via `./scripts/run-browser-playback-e2e.sh` on `test-env` (ephemeral PG17 + `goby` + built `web/player` + Playwright Chromium `1243`, **zero NAS access**):
 
-| E2E Suite (`3/3 PASS` in `11.9 s`) | Verified Invariants |
+| E2E Suite (`4/4 PASS` in `18.8 s`) | Verified Invariants |
 | --- | --- |
-| **`e2e/playback-timeline.spec.ts` (Test 1 — `5.6 s`)** | Real Chromium `<video>` playback advance, forward seek (`8.5s`) & backward seek (`2.0s`) timeline continuity, `>= 5h` ticket TTL, Read-Your-Writes `resume.position_ms`, zero `/emby/` or `/admin/v1/` calls |
-| **`e2e/playback-timeline.spec.ts` (Test 2 — `4.9 s`)** | Forced Tier 3 `window_transcode` (`av1/opus`) on `2.0s` short grid, multi-rung ABR `master.m3u8` RFC 6381 `CODECS`, random-seek middle segment canonical `seq` + `tfdt` (zero `tfdt=0` cache pollution), `delay_moov` complete `av1C`, real Chromium `hls.js` MSE playback + `8.5s` seek |
-| **`e2e/player-native.spec.ts` (`577 ms`)** | Clean-room standalone native SPA auth, library browse, detail view, `/media/v1/` CMAF delivery, zero `/emby/` or `/admin/v1/` leakage |
+| **`e2e/playback-timeline.spec.ts` (Test 1 — `6.0 s`)** | Real Chromium `<video>` playback advance, forward seek (`8.5s`) & backward seek (`2.0s`) timeline continuity, `>= 5h` ticket TTL, Read-Your-Writes `resume.position_ms`, zero `/emby/` or `/admin/v1/` calls |
+| **`e2e/playback-timeline.spec.ts` (Test 2 — `5.5 s`)** | Forced Tier 3 `window_transcode` (`av1/opus`) on `2.0s` short grid, self-describing multi-rung ABR `master.m3u8` RFC 6381 `CODECS`, random-seek middle segment canonical `seq` + `tfdt` (zero `tfdt=0` cache pollution), `delay_moov` complete `av1C`, real Chromium `hls.js` MSE playback + `8.5s` seek |
+| **`e2e/playback-timeline.spec.ts` (Test 3 — `5.9 s`)** | Live video quality switching (`Auto <-> 480p` Tier 3) and live sidecar subtitle switching (`EN SRT -> ZH VTT -> Off`) in real Chromium |
+| **`e2e/player-native.spec.ts` (`536 ms`)** | Clean-room standalone native SPA auth with scoped `blob_ticket` artwork delivery (zero `401`/`403`), library browse, detail view, `/media/v1/` CMAF delivery, zero `/emby/` or `/admin/v1/` leakage |
+
+---
+
+## 7. Post-P0–P4 Real AMD Radeon GPU Regression (`homelab-pve`)
+
+Re-verified after completing the full P0–P4 architectural refactoring on `homelab-pve` (`docker-gpu`, Linux `7.0.2-6-pve`, AMD Radeon `radeonsi` `/dev/dri/renderD128`, render GID `993`, **zero NAS access**) inside the latest hardened multi-stage worker OCI image (`deploy/oci/Dockerfile.worker`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`, hardened `deploy/oci/seccomp.amd.json` with `ptrace`/`process_vm_readv`/`process_vm_writev` removed, `--user 10001:10001`, `--group-add 993`):
+
+- **Hardened `seccomp.amd.json` + C11 Helper Verification**: Removing `ptrace`, `process_vm_readv`, and `process_vm_writev` introduced zero regressions across VA-API decode/encode, Vulkan `libplacebo` HDR tone-mapping, and the non-blocking C11 `goby-gpu-helper` warm pool (`3/3` E2E suites PASS, `20/20` consecutive warm-pool seeks served by a single resident helper PID `3573` with `0` fallbacks and `0` respawns).
+- **Independent Decode + Encode Hardware Micro-Probing (`ProbeHardware`)**: Verified `encode=[h264(8-bit), hevc(10-bit), av1(10-bit)]` and `decode=[h264(8-bit), hevc(10-bit), av1(10-bit)]` independently in **`2.035 s`**, preserving `scale_vaapi=true`, `vk_placebo=true`, and `deint_vaapi=false` (gfx1150 safety).
+- **Unified `XDG_CACHE_HOME` Shader Cache & `hvc1` CMAF Tag**: Aligning `WarmupGPUCaches` and `goby-gpu-helper` onto `<cacheDir>/xdg_cache` improved resident warm-pool median TTFS across 4K SDR (`-26 ms`), 4K HDR10 4s grid (`-13 ms`), and 4K HDR10 2s short grid (`-14 ms`), while VA-API HEVC 10-bit CMAF segments (`hvc1` tag) verified cleanly across both SDR and 4K HDR10 tone-mapping.
+
+| AMD Radeon Real Hardware Workload (`homelab-pve`, Hardened Rootless + `seccomp.amd.json`) | Prior Baseline (Section 4) | Post-P0–P4 Verified Result | Delta / Notes |
+| --- | ---: | ---: | --- |
+| **Startup Real Decode+Encode Probe (`ProbeHardware`)** | `1.176 s` *(encode-only)* | **`2.035 s`** *(encode + decode)* | Real independent decode & encode capability matrix |
+| **1080p H.264 → 720p VA-API** *(Warm Pool, `5` seeks, `4s` grid)* | med `246 ms` (`min 240 ms`) | med **`244 ms`** (`min 242 ms`, `avg 245 ms`) | **`1.35×` vs CLI `331 ms`** (`-2 ms` vs prior) |
+| **4K HEVC 10-bit SDR → 1080p VA-API** *(Warm Pool, `5` seeks, `4s` grid)* | med `627 ms` (`min 617 ms`) | med **`601 ms`** (`min 590 ms`, `avg 601 ms`) | **`1.16×` vs CLI `697 ms`** (**`-26 ms`** vs prior) |
+| **4K HDR10 (PQ) Vulkan `libplacebo` → 1080p SDR** *(Warm Pool, `4s` grid)* | med `756 ms` (`min 586 ms`) | med **`743 ms`** (`min 585 ms`, `avg 714 ms`) | **`1.46×` vs cold CLI `1.084 s`** (**`-13 ms`** vs prior); `YAVG=154.204` |
+| **4K HDR10 (PQ) Vulkan `libplacebo` → 1080p SDR** *(Warm Pool, **`2.0s` short grid**)* | med `406 ms` (`min 218 ms`) | med **`392 ms`** (**`min 216 ms`**, `avg 324 ms`) | **`2.76×` vs 4s cold** / **`1.89×` vs 4s resident** (**`-14 ms`** vs prior); `YAVG=154.079` |
+| **4K HEVC 10-bit → 1080p HEVC 10-bit (`hvc1` VA-API)** | TTFS `637 ms` / wall `816 ms` | TTFS **`648 ms`** / wall **`826 ms`** | Verified `hvc1` tag, `init=1,438 B`, `2` segments |
+| **4K HDR10 (PQ) → 1080p HEVC 10-bit SDR (`hvc1` VA-API)** | TTFS `1,010 ms` / wall `1,328 ms` | TTFS **`910 ms`** / wall **`1,207 ms`** | **`-100 ms` TTFS**, `yuv420p10le`, `bt709` |
+| **4-Concurrency Remote `goby-worker` + `segcache` Reuse** | wall `461 ms` (`0` err) | wall **`614 ms`** (`0` err, `8` hits / `3` entries) | Zero leaked FFmpeg processes, zero `429` |
+
 
