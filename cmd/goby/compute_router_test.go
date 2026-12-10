@@ -871,7 +871,7 @@ func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
 	ownerKey := computeOwnerKey(assetID, mediaRev, profileHash, track)
 	selfURL := "http://peer-self.invalid:8096"
 	var ring *cluster.Ring
-	for attempt := 0; attempt < 64; attempt++ {
+	for attempt := 0; attempt < 4096; attempt++ {
 		candSelf := fmt.Sprintf("http://peer-self-%d.invalid:8096", attempt)
 		candRing := cluster.NewRing(cluster.RingConfig{
 			SelfURL:  candSelf,
