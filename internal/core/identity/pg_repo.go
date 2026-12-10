@@ -731,15 +731,15 @@ func loadUserLibraryGrants(ctx context.Context, tx pgx.Tx, userID int64) ([]int6
 	return libs, nil
 }
 
-func marshalUIPrefs(prefs map[string]any) ([]byte, error) {
+func marshalUIPrefs(prefs map[string]any) (string, error) {
 	if len(prefs) == 0 {
-		return []byte("{}"), nil
+		return "{}", nil
 	}
 	raw, err := json.Marshal(prefs)
 	if err != nil {
-		return nil, fmt.Errorf("identity: marshal ui_prefs: %w", err)
+		return "", fmt.Errorf("identity: marshal ui_prefs: %w", err)
 	}
-	return raw, nil
+	return string(raw), nil
 }
 
 func unmarshalUIPrefs(raw []byte) (map[string]any, error) {
