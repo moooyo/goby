@@ -962,6 +962,23 @@ func TestChaosDST_MultiWorkerBusyDrainingAndMidStreamDeath(t *testing.T) {
 		t.Fatalf("unexpected WorkerRepository.Delete DB mutations during streaming: %d (want 0)", got)
 	}
 
+	// Wait briefly for in-flight HTTP server handler defers to release worker slots
+	// after mid-stream client cancels or hijacked disconnects.
+	slotDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(slotDeadline) {
+		allClear := true
+		for _, w := range []*chaosWorkerNode{worker1, worker2, worker3} {
+			if w.inUse.Load() != 0 {
+				allClear = false
+				break
+			}
+		}
+		if allClear {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	// Invariant: Zero leaked encode slots on any worker at completion.
 	for _, w := range []*chaosWorkerNode{worker1, worker2, worker3} {
 		if leaked := w.inUse.Load(); leaked != 0 {
