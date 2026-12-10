@@ -136,7 +136,7 @@ func redactQuery(raw string) string {
 			key = keyRaw
 		}
 		switch strings.ToLower(strings.TrimSpace(key)) {
-		case "ticket", "api_key", "x-plex-token", "token", "access_token", "password":
+		case "ticket", "api_key", "apikey", "x-plex-token", "token", "access_token", "password":
 			parts[i] = keyRaw + "=[REDACTED]"
 			changed = true
 		}

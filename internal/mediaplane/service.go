@@ -34,7 +34,59 @@ const (
 
 	cacheControlImmutable = "public, max-age=31536000, immutable"
 	cacheControlPlaylist  = "private, max-age=60"
+	cacheControlNoStore   = "no-store"
 )
+
+type requestClaimsContextKey struct{}
+
+func withRequestClaims(ctx context.Context, claims ticket.Claims) context.Context {
+	return context.WithValue(ctx, requestClaimsContextKey{}, claims)
+}
+
+func requestClaimsFromContext(ctx context.Context) (ticket.Claims, bool) {
+	if ctx == nil {
+		return ticket.Claims{}, false
+	}
+	c, ok := ctx.Value(requestClaimsContextKey{}).(ticket.Claims)
+	return c, ok
+}
+
+func validateTicketAssetRevision(claims ticket.Claims, asset AssetMeta) error {
+	if claims.MediaRevision > 0 && asset.MediaRevision > 0 && claims.MediaRevision != asset.MediaRevision {
+		return ErrForbidden
+	}
+	return nil
+}
+
+func (s *Service) authorizeTranscodeProfile(claims ticket.Claims, profile string) error {
+	if !isValidProfileHash(profile) {
+		return ErrInvalidRequest
+	}
+	if !claims.AllowTranscode {
+		return ErrForbidden
+	}
+	if claims.AllowedProfile != "" && claims.AllowedProfile != profile {
+		return ErrForbidden
+	}
+	spec, decoded := playback.DecodeProfileToken(strings.TrimSpace(profile))
+	if !decoded {
+		if strings.Count(profile, "-") == 9 ||
+			claims.MaxVideoWidth > 0 || claims.MaxVideoHeight > 0 || claims.MaxBitrateBPS > 0 {
+			return ErrForbidden
+		}
+		return nil
+	}
+	if claims.MaxVideoWidth > 0 && spec.TargetWidth > claims.MaxVideoWidth {
+		return ErrForbidden
+	}
+	if claims.MaxVideoHeight > 0 && spec.TargetHeight > claims.MaxVideoHeight {
+		return ErrForbidden
+	}
+	if claims.MaxBitrateBPS > 0 && spec.VideoBitrateBPS > claims.MaxBitrateBPS {
+		return ErrForbidden
+	}
+	return nil
+}
 
 // IndexStats captures precomputed goby.idx.v1 L2 index cache telemetry.
 type IndexStats struct {
@@ -289,30 +341,6 @@ func (s *Service) AuthorizeBlobRequest(r *http.Request, blobKey string) (ticket.
 	return claims, nil
 }
 
-// PeekBlobTicketClaims validates the structure, known key epoch, expiry, and
-// revocation state of a b1 blob ticket BEFORE the caller resolves the target
-// blobKey from an adapter item/stream ID. Callers MUST still invoke
-// AuthorizeBlobRequest(r, resolvedBlobKey) to verify the object-bound MAC
-// before serving any bytes.
-func (s *Service) PeekBlobTicketClaims(r *http.Request) (ticket.BlobClaims, error) {
-	if r == nil || r.URL == nil {
-		return ticket.BlobClaims{}, ErrUnauthorized
-	}
-	tok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam)
-	if tok == "" {
-		return ticket.BlobClaims{}, ErrUnauthorized
-	}
-	now := s.now()
-	claims, err := s.signer.ParseBlobTokenUnverified(tok, now)
-	if err != nil {
-		return ticket.BlobClaims{}, fmt.Errorf("%w: %v", ErrUnauthorized, err)
-	}
-	if s.revocations != nil && s.revocations.IsTicketRevoked(claims.ToRevocationClaims(), now) {
-		return ticket.BlobClaims{}, ErrTicketRevoked
-	}
-	return claims, nil
-}
-
 // ResolveAssetMeta resolves immutable metadata (including owning ItemID and
 // LibraryID) for assetID so protocol adapters can enforce item-level RBAC before
 // delegating to ServeDirect.
@@ -367,7 +395,10 @@ func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r
 	cached, err := s.getOrLoadIndex(ctx, asset, backend)
 	if err != nil {
 		if errors.Is(err, cmaf.ErrUnsupported) && s.transcoder != nil && asset.DurationMS > 0 {
-			return s.serveFallbackTranscodeMaster(w, r, asset, "", rawQuery)
+			if rc, ok := requestClaimsFromContext(ctx); ok && !rc.AllowTranscode {
+				return ErrForbidden
+			}
+			return s.serveFallbackTranscodeMaster(ctx, w, r, asset, "", rawQuery)
 		}
 		return err
 	}
@@ -444,7 +475,10 @@ func (s *Service) ServeRemuxPlaylist(ctx context.Context, w http.ResponseWriter,
 	cached, err := s.getOrLoadIndex(ctx, asset, backend)
 	if err != nil {
 		if errors.Is(err, cmaf.ErrUnsupported) && s.transcoder != nil && asset.DurationMS > 0 {
-			return s.serveFallbackTranscodePlaylist(w, r, asset, track, rawQuery)
+			if rc, ok := requestClaimsFromContext(ctx); ok && !rc.AllowTranscode {
+				return ErrForbidden
+			}
+			return s.serveFallbackTranscodePlaylist(ctx, w, r, asset, track, rawQuery)
 		}
 		return err
 	}
@@ -597,7 +631,10 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 	cached, err := s.getOrLoadIndex(ctx, asset, backend)
 	if err != nil {
 		if errors.Is(err, cmaf.ErrUnsupported) && s.transcoder != nil && asset.DurationMS > 0 {
-			return s.serveFallbackTranscodeMaster(w, r, asset, profile, rawQuery)
+			if rc, ok := requestClaimsFromContext(ctx); ok && !rc.AllowTranscode {
+				return ErrForbidden
+			}
+			return s.serveFallbackTranscodeMaster(ctx, w, r, asset, profile, rawQuery)
 		}
 		return err
 	}
@@ -738,8 +775,8 @@ func (s *Service) ServeHybridAudioSegment(
 	profile, track string,
 	segIndex int,
 ) error {
-	if !isValidProfileHash(profile) {
-		return ErrInvalidRequest
+	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
+		return err
 	}
 	if segIndex < -1 {
 		return ErrInvalidSegment
@@ -750,6 +787,9 @@ func (s *Service) ServeHybridAudioSegment(
 	}
 	asset, backend, err := s.resolveAsset(ctx, assetID)
 	if err != nil {
+		return err
+	}
+	if err := validateTicketAssetRevision(claims, asset); err != nil {
 		return err
 	}
 
@@ -944,8 +984,8 @@ func (s *Service) serveTranscodeMaster(w http.ResponseWriter, r *http.Request, a
 // master when pure-Go CMAF indexing returns cmaf.ErrUnsupported. All emitted
 // URIs stay under /media/v1/assets/{assetID}/ so the existing ticket authorizes
 // cleanly with zero 403.
-func (s *Service) serveFallbackTranscodeMaster(w http.ResponseWriter, r *http.Request, asset AssetMeta, sourceProfile, rawQuery string) error {
-	fallbackProfile := s.buildFallbackTranscodeProfile(asset, sourceProfile, "")
+func (s *Service) serveFallbackTranscodeMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, asset AssetMeta, sourceProfile, rawQuery string) error {
+	fallbackProfile := s.buildFallbackTranscodeProfile(ctx, asset, sourceProfile, "")
 	primaryURI := resolveTranscodeAssetURI(r, asset.AssetID, fallbackProfile, "main.m3u8")
 	w.Header().Set("X-Goby-Fallback-Tier", string(playback.TierWindowTranscode))
 	return s.serveTranscodeMaster(w, r, asset, fallbackProfile, rawQuery, primaryURI)
@@ -954,12 +994,12 @@ func (s *Service) serveFallbackTranscodeMaster(w http.ResponseWriter, r *http.Re
 // serveFallbackTranscodePlaylist seamlessly transitions a Tier 1 remux media
 // playlist request to a Tier 3 deterministic-grid media playlist when pure-Go
 // CMAF indexing returns cmaf.ErrUnsupported.
-func (s *Service) serveFallbackTranscodePlaylist(w http.ResponseWriter, r *http.Request, asset AssetMeta, track, rawQuery string) error {
+func (s *Service) serveFallbackTranscodePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, asset AssetMeta, track, rawQuery string) error {
 	startMS, err := parseStartMSQuery(rawQuery)
 	if err != nil {
 		return err
 	}
-	fallbackProfile := s.buildFallbackTranscodeProfile(asset, "", track)
+	fallbackProfile := s.buildFallbackTranscodeProfile(ctx, asset, "", track)
 	tq := ticketQueryOnly(rawQuery)
 	body, err := cmaf.BuildFixedGridPlaylist(cmaf.FixedGridPlaylistSpec{
 		DurationMS: asset.DurationMS,
@@ -978,12 +1018,19 @@ func (s *Service) serveFallbackTranscodePlaylist(w http.ResponseWriter, r *http.
 	return nil
 }
 
-func (s *Service) buildFallbackTranscodeProfile(asset AssetMeta, sourceProfile, track string) string {
+func (s *Service) buildFallbackTranscodeProfile(ctx context.Context, asset AssetMeta, sourceProfile, track string) string {
 	srcW, srcH := 1920, 1080
 	if asset.Video != nil && asset.Video.Width > 0 && asset.Video.Height > 0 {
 		srcW, srcH = asset.Video.Width, asset.Video.Height
 	}
-	rung := playback.SnapToLadder(srcW, srcH, 0, 0, 0)
+	var maxW, maxH int
+	var maxBPS int64
+	if rc, ok := requestClaimsFromContext(ctx); ok {
+		maxW = rc.MaxVideoWidth
+		maxH = rc.MaxVideoHeight
+		maxBPS = rc.MaxBitrateBPS
+	}
+	rung := playback.SnapToLadder(srcW, srcH, maxW, maxH, maxBPS)
 	targetW, targetH := playback.FitDimensions(srcW, srcH, rung.Width, rung.Height)
 
 	acodec := "aac"
@@ -1247,14 +1294,17 @@ func (s *Service) ServeTranscodeSegment(
 	profile string,
 	segIndex int,
 ) error {
-	if !isValidProfileHash(profile) {
-		return ErrInvalidRequest
+	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
+		return err
 	}
 	if segIndex < -1 {
 		return ErrInvalidSegment
 	}
 	asset, backend, err := s.resolveAsset(ctx, assetID)
 	if err != nil {
+		return err
+	}
+	if err := validateTicketAssetRevision(claims, asset); err != nil {
 		return err
 	}
 	startMS, durMS, err := s.gridSlotBounds(asset.DurationMS, segIndex)
@@ -1345,7 +1395,7 @@ func (s *Service) ServeTranscodeSegment(
 			}
 			if !headersWritten {
 				w.Header().Set("Content-Type", ct)
-				w.Header().Set("Cache-Control", cacheControlImmutable)
+				w.Header().Set("Cache-Control", cacheControlNoStore)
 				w.WriteHeader(http.StatusOK)
 				headersWritten = true
 			}
@@ -1364,14 +1414,16 @@ func (s *Service) ServeTranscodeSegment(
 			if !headersWritten {
 				return streamErr
 			}
-			return nil
+			// Abort the HTTP response so proxies and players never observe a clean
+			// chunked EOF over a truncated segment.
+			panic(http.ErrAbortHandler)
 		}
 		if shouldPutCache && len(cacheBuf) > 0 {
 			_ = s.segments.Put(context.WithoutCancel(ctx), key, cacheBuf)
 		}
 		if !headersWritten {
 			w.Header().Set("Content-Type", ct)
-			w.Header().Set("Cache-Control", cacheControlImmutable)
+			w.Header().Set("Cache-Control", cacheControlNoStore)
 			w.WriteHeader(http.StatusOK)
 		}
 		return nil

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -215,18 +217,50 @@ func TestPeerStoreWriteThroughReplicationToOwner(t *testing.T) {
 		t.Fatalf("expected direct PUT stored in localB, got len=%d err=%v", len(gotLocalB), err)
 	}
 
-	// 3d) Oversized PUT (> maxSegmentBytes) -> 413 Request Entity Too Large.
+	// 3d) Authenticated oversized PUT (> maxSegmentBytes) -> 413 Request Entity Too Large.
 	bigReq := httptest.NewRequest(http.MethodPut, internalSegmentPath(noFanoutKey), bytes.NewReader([]byte("x")))
 	bigReq.ContentLength = maxSegmentBytes + 1
-	bigReq.Header.Set(workerwire.HeaderWorkerID, "node-c")
-	bigReq.Header.Set(workerwire.HeaderTimestamp, "1")
-	bigReq.Header.Set(workerwire.HeaderNonce, "n")
-	bigReq.Header.Set(workerwire.HeaderSignature, "s")
+	if err := auth.SignRequest(bigReq, "node-c", sha256Hex([]byte("x")), time.Now().UTC()); err != nil {
+		t.Fatalf("SignRequest oversized PUT: %v", err)
+	}
 	rec := httptest.NewRecorder()
 	peerA.ServeInternalSegment(rec, bigReq)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized PUT status = %d, want 413", rec.Code)
 	}
+
+	// 3e) Unauthenticated 64 MiB PUT with forged headers must be rejected with 401
+	// BEFORE reading a single byte of r.Body (prevents pre-auth 64 MiB OOM).
+	var bodyReads atomic.Int64
+	boomReader := &countingReader{
+		onRead: func() { bodyReads.Add(1) },
+	}
+	forgedPut := httptest.NewRequest(http.MethodPut, internalSegmentPath(noFanoutKey), boomReader)
+	forgedPut.ContentLength = 64 << 20
+	forgedPut.Header.Set(workerwire.HeaderWorkerID, "attacker")
+	forgedPut.Header.Set(workerwire.HeaderTimestamp, strconv.FormatInt(time.Now().UTC().Unix(), 10))
+	forgedPut.Header.Set(workerwire.HeaderNonce, "forged-nonce-1")
+	forgedPut.Header.Set(workerwire.HeaderContentSHA256, sha256Hex([]byte("fake")))
+	forgedPut.Header.Set(workerwire.HeaderSignature, "deadbeef")
+	forgedRec := httptest.NewRecorder()
+	peerA.ServeInternalSegment(forgedRec, forgedPut)
+	if forgedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("forged 64 MiB PUT status = %d, want 401", forgedRec.Code)
+	}
+	if bodyReads.Load() != 0 {
+		t.Fatalf("expected 0 body Read() calls on unauthenticated PUT, got %d", bodyReads.Load())
+	}
+}
+
+type countingReader struct {
+	onRead func()
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	if c.onRead != nil {
+		c.onRead()
+	}
+	return 0, io.EOF
 }
 
 func TestPeerStoreCircuitBreakerTripsFastFailsAndRecovers(t *testing.T) {

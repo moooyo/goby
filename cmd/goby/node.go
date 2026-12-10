@@ -151,23 +151,26 @@ type Node struct {
 	embyAdapter *emby.Adapter
 	plexAdapter *plex.Adapter
 
-	primaryHandler http.Handler
-	plexHandler    http.Handler
+	primaryHandler  http.Handler
+	plexHandler     http.Handler
+	internalHandler http.Handler
 
 	unsubCatalog   func()
 	liveBlobLister LiveBlobKeyLister
 	blobGCInterval time.Duration
 
-	mu         sync.Mutex
-	started    bool
-	closed     bool
-	bgCancel   context.CancelFunc
-	bgWG       sync.WaitGroup
-	primaryLn  net.Listener
-	plexLn     net.Listener
-	primarySrv *http.Server
-	plexSrv    *http.Server
-	srvWG      sync.WaitGroup
+	mu          sync.Mutex
+	started     bool
+	closed      bool
+	bgCancel    context.CancelFunc
+	bgWG        sync.WaitGroup
+	primaryLn   net.Listener
+	plexLn      net.Listener
+	internalLn  net.Listener
+	primarySrv  *http.Server
+	plexSrv     *http.Server
+	internalSrv *http.Server
+	srvWG       sync.WaitGroup
 }
 
 // NewPGNode opens isolated PostgreSQL 17 foreground/background pools, executes
@@ -793,13 +796,32 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if cfg.EnableEmby {
 		defaultPrimaryGroup = "/emby"
 	}
+
+	var (
+		primaryPeerSegH     = peerSegHandler
+		primaryPeerComputeH = peerComputeHandler
+		internalHandler     http.Handler
+	)
+	if strings.TrimSpace(cfg.InternalListenAddr) != "" {
+		// Isolate peer-to-peer internal routes exclusively onto the dedicated
+		// internal listener, removing them from the public primary handler.
+		primaryPeerSegH = nil
+		primaryPeerComputeH = nil
+		internalHandler = wrapObservability(
+			buildInternalHandler(peerSegHandler, peerComputeHandler),
+			logger,
+			httpStats,
+			"/internal",
+		)
+	}
+
 	primaryHandler := wrapObservability(
 		buildPrimaryHandler(
 			adminAPIHandler.Routes(),
 			apiV1Handler.Routes(),
 			mediaPlaneSvc.Handler(),
-			peerSegHandler,
-			peerComputeHandler,
+			primaryPeerSegH,
+			primaryPeerComputeH,
 			embyHandler,
 		),
 		logger,
@@ -838,9 +860,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		adminAPI:       adminAPIHandler,
 		embyAdapter:    embyAdapter,
 		plexAdapter:    plexAdapter,
-		primaryHandler: primaryHandler,
-		plexHandler:    plexHandler,
-		liveBlobLister: deps.LiveBlobKeyLister,
+		primaryHandler:  primaryHandler,
+		plexHandler:     plexHandler,
+		internalHandler: internalHandler,
+		liveBlobLister:  deps.LiveBlobKeyLister,
 		blobGCInterval: deps.BlobGCInterval,
 	}
 
@@ -940,6 +963,13 @@ func (n *Node) PlexHandler() http.Handler {
 	return n.plexHandler
 }
 
+// InternalHandler returns the dedicated internal peer-to-peer HTTP handler
+// mounting /internal/v1/segments/* and /internal/v1/compute/segment when
+// InternalListenAddr is configured, or nil in single-listener setups.
+func (n *Node) InternalHandler() http.Handler {
+	return n.internalHandler
+}
+
 // PrimaryAddr returns the bound TCP address of the primary HTTP listener after Start,
 // or empty string if no HTTP listener is running.
 func (n *Node) PrimaryAddr() string {
@@ -960,6 +990,17 @@ func (n *Node) PlexAddr() string {
 		return ""
 	}
 	return n.plexLn.Addr().String()
+}
+
+// InternalAddr returns the bound TCP address of the dedicated internal HTTP
+// listener after Start, or empty string if no internal listener is running.
+func (n *Node) InternalAddr() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.internalLn == nil {
+		return ""
+	}
+	return n.internalLn.Addr().String()
 }
 
 // Identity returns the node's protocol-neutral identity service.
@@ -1120,6 +1161,35 @@ func (n *Node) Start(ctx context.Context) error {
 		}()
 	}
 
+	if n.internalHandler != nil && strings.TrimSpace(n.cfg.InternalListenAddr) != "" {
+		ln, err := net.Listen("tcp", n.cfg.InternalListenAddr)
+		if err != nil {
+			_ = n.Close(context.Background())
+			return fmt.Errorf("goby-next: listen internal %s: %w", n.cfg.InternalListenAddr, err)
+		}
+		srv := &http.Server{
+			Handler:           n.internalHandler,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		n.mu.Lock()
+		n.internalLn = ln
+		n.internalSrv = srv
+		n.mu.Unlock()
+
+		n.srvWG.Add(1)
+		go func() {
+			defer n.srvWG.Done()
+			n.logger.Info("goby-next internal listener started",
+				"node_id", n.cfg.NodeID,
+				"addr", ln.Addr().String(),
+			)
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				n.logger.Error("internal HTTP server exited with error", "node_id", n.cfg.NodeID, "err", err)
+			}
+		}()
+	}
+
 	return nil
 }
 
@@ -1138,6 +1208,7 @@ func (n *Node) Close(ctx context.Context) error {
 	n.closed = true
 	primarySrv := n.primarySrv
 	plexSrv := n.plexSrv
+	internalSrv := n.internalSrv
 	started := n.started
 	n.mu.Unlock()
 
@@ -1151,6 +1222,12 @@ func (n *Node) Close(ctx context.Context) error {
 	if plexSrv != nil {
 		if err := plexSrv.Shutdown(ctx); err != nil {
 			_ = plexSrv.Close()
+			errs = append(errs, err)
+		}
+	}
+	if internalSrv != nil {
+		if err := internalSrv.Shutdown(ctx); err != nil {
+			_ = internalSrv.Close()
 			errs = append(errs, err)
 		}
 	}
@@ -1201,6 +1278,31 @@ func (n *Node) Close(ctx context.Context) error {
 		n.pools.Close()
 	}
 	return errors.Join(errs...)
+}
+
+// buildInternalHandler mounts strictly the mutual-HMAC authenticated peer-to-peer
+// internal routes (/internal/v1/segments/* and /internal/v1/compute/segment) for
+// dedicated private-interface isolation when GOBY_INTERNAL_LISTEN_ADDR is set.
+func buildInternalHandler(peerSegH, peerComputeH http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case strings.HasPrefix(p, "/internal/v1/segments/"):
+			if peerSegH != nil {
+				peerSegH.ServeHTTP(w, r)
+				return
+			}
+			http.NotFound(w, r)
+		case p == internalComputeSegmentPath:
+			if peerComputeH != nil {
+				peerComputeH.ServeHTTP(w, r)
+				return
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
 }
 
 // buildPrimaryHandler mounts native /healthz, /admin/v1/*, /api/v1/*, /media/v1/*,

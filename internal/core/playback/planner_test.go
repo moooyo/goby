@@ -764,3 +764,128 @@ func TestPlanGridDurationMSPropagation(t *testing.T) {
 	}
 }
 
+func TestPlanner422And444ChromaProfileTriggersTranscode(t *testing.T) {
+	client := ClientCapability{
+		Containers:    []string{"mp4", "mkv"},
+		VideoCodecs:   []string{"h264", "hevc"},
+		AudioCodecs:   []string{"aac"},
+		Supports10Bit: true,
+		MaxWidth:      3840,
+		MaxHeight:     2160,
+		MaxBitrateBPS: 40_000_000,
+	}
+
+	for _, tc := range []struct {
+		name    string
+		video   VideoStream
+		wantDir bool
+	}{
+		{
+			name:    "420_high_direct_plays",
+			video:   VideoStream{Index: 0, Codec: "h264", Profile: "High", BitDepth: 8, Chroma: "4:2:0", Width: 1920, Height: 1080},
+			wantDir: true,
+		},
+		{
+			name:    "chroma_422_triggers_transcode",
+			video:   VideoStream{Index: 0, Codec: "h264", Profile: "High", BitDepth: 8, Chroma: "4:2:2", Width: 1920, Height: 1080},
+			wantDir: false,
+		},
+		{
+			name:    "chroma_444_triggers_transcode",
+			video:   VideoStream{Index: 0, Codec: "hevc", Profile: "Main", BitDepth: 10, Chroma: "444", Width: 1920, Height: 1080},
+			wantDir: false,
+		},
+		{
+			name:    "profile_Hi422P_triggers_transcode",
+			video:   VideoStream{Index: 0, Codec: "h264", Profile: "Hi422P", BitDepth: 8, Width: 1920, Height: 1080},
+			wantDir: false,
+		},
+		{
+			name:    "profile_Hi444PP_triggers_transcode",
+			video:   VideoStream{Index: 0, Codec: "h264", Profile: "Hi444PP", BitDepth: 8, Width: 1920, Height: 1080},
+			wantDir: false,
+		},
+		{
+			name:    "profile_High_422_triggers_transcode",
+			video:   VideoStream{Index: 0, Codec: "h264", Profile: "High 4:2:2", BitDepth: 8, Width: 1920, Height: 1080},
+			wantDir: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := tc.video
+			plan, err := Plan(PlanRequest{
+				Asset: AssetDescriptor{
+					AssetID:      1,
+					Container:    "mp4",
+					DurationMS:   60_000,
+					BitrateBPS:   6_000_000,
+					Video:        &v,
+					AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+				},
+				Client:         client,
+				AllowTranscode: true,
+			})
+			if err != nil {
+				t.Fatalf("Plan: %v", err)
+			}
+			if tc.wantDir && plan.Tier != TierDirectPlay {
+				t.Fatalf("got tier=%s, want %s", plan.Tier, TierDirectPlay)
+			}
+			if !tc.wantDir && plan.Tier != TierWindowTranscode {
+				t.Fatalf("got tier=%s, want %s for 4:2:2/4:4:4 stream", plan.Tier, TierWindowTranscode)
+			}
+		})
+	}
+}
+
+func TestSnapToLadderRespectsLowBitrateCapAndTightProfileBounds(t *testing.T) {
+	r800 := SnapToLadder(1920, 1080, 0, 0, 800_000)
+	if r800.BitrateBPS != 800_000 {
+		t.Fatalf("SnapToLadder(800k) BitrateBPS = %d, want 800000", r800.BitrateBPS)
+	}
+	r500 := SnapToLadder(1920, 1080, 640, 360, 500_000)
+	if r500.BitrateBPS != 500_000 || r500.Width != 640 || r500.Height != 360 {
+		t.Fatalf("SnapToLadder(500k, 640x360) = %+v, want 640x360 @ 500000", r500)
+	}
+	rTiny := SnapToLadder(1920, 1080, 0, 0, 10_000)
+	if rTiny.BitrateBPS != 64_000 {
+		t.Fatalf("SnapToLadder(10k) BitrateBPS = %d, want floor 64000", rTiny.BitrateBPS)
+	}
+
+	plan, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      10,
+			Container:    "mkv",
+			DurationMS:   60_000,
+			BitrateBPS:   8_000_000,
+			Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+		},
+		Client:            ClientCapability{Containers: []string{"mp4"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
+		UserMaxBitrateBPS: 700_000,
+		AllowTranscode:    true,
+	})
+	if err != nil {
+		t.Fatalf("Plan(700k): %v", err)
+	}
+	if plan.Tier != TierWindowTranscode || plan.TargetBitrateBPS != 700_000 {
+		t.Fatalf("Plan(700k) = (%s, %d), want (window_transcode, 700000)", plan.Tier, plan.TargetBitrateBPS)
+	}
+
+	// Tightened DecodeProfileToken bounds must reject forged oversized/invalid tokens.
+	for _, bad := range []string{
+		"8k-h264-aac-16384x16384-b8000-c2-d8-tm0-a1-sn",
+		"1080p-h264-aac-1921x1080-b8000-c2-d8-tm0-a1-sn",
+		"1080p-h264-aac-1920x1080-b500000-c2-d8-tm0-a1-sn",
+		"1080p-h264-aac-1920x1080-b8000-c32-d8-tm0-a1-sn",
+		"1080p-hevc-aac-1920x1080-b8000-c2-d12-tm0-a1-sn",
+		"1080p-h264-aac-1920x1080-b8000-c2-d10-tm0-a1-sn",
+		"1080p-evilcodec-aac-1920x1080-b8000-c2-d8-tm0-a1-sn",
+		"1080p-h264-evilacodec-1920x1080-b8000-c2-d8-tm0-a1-sn",
+	} {
+		if _, ok := DecodeProfileToken(bad); ok {
+			t.Fatalf("expected tightened DecodeProfileToken(%q) to fail", bad)
+		}
+	}
+}
+

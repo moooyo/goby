@@ -678,19 +678,42 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	for {
 		frame, ferr := workerwire.ReadSegmentFrame(resp.Body)
 		if errors.Is(ferr, io.EOF) {
-			return emittedAny, false, nil
+			if ctx.Err() != nil {
+				return emittedAny, false, ctx.Err()
+			}
+			r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
+			truncErr := fmt.Errorf("compute: remote worker %q stream truncated before end marker: %w", worker.WorkerID, io.ErrUnexpectedEOF)
+			if !emittedAny {
+				return false, true, remoteUnreachableError{err: truncErr}
+			}
+			return true, false, truncErr
 		}
 		if ferr != nil {
 			if ctx.Err() != nil {
 				return emittedAny, false, ctx.Err()
 			}
+			r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
 			if !emittedAny {
-				r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
 				return false, true, remoteUnreachableError{
 					err: fmt.Errorf("compute: read remote segment frame: %w", ferr),
 				}
 			}
 			return true, false, fmt.Errorf("compute: read remote segment frame: %w", ferr)
+		}
+		if frame.IsStreamEndOK() {
+			return emittedAny, false, nil
+		}
+		if frame.IsStreamError() {
+			msg := strings.TrimSpace(string(frame.Data))
+			if msg == "" {
+				msg = "remote worker stream error"
+			}
+			r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
+			streamErr := fmt.Errorf("compute: remote worker %q stream error: %s", worker.WorkerID, msg)
+			if !emittedAny {
+				return false, true, remoteUnreachableError{err: streamErr}
+			}
+			return true, false, streamErr
 		}
 		emittedAny = true
 		if emitErr := emitChunk(int(frame.Index), frame.Data, frame.IsFinal()); emitErr != nil {

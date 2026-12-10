@@ -167,27 +167,6 @@ func (s *Signer) VerifyBlob(token string, expectedBlobKey string, now time.Time)
 	return parsed, nil
 }
 
-// ParseBlobTokenUnverified validates the structure, known key epoch, and expiry
-// of a b1 blob ticket without verifying the object-bound MAC. Callers that must
-// resolve a target blobKey from an item ID first MUST still call VerifyBlob
-// against the resolved blobKey before authorizing delivery.
-func (s *Signer) ParseBlobTokenUnverified(token string, now time.Time) (BlobClaims, error) {
-	parsed, _, _, err := parseBlobTokenParts(token)
-	if err != nil {
-		return BlobClaims{}, err
-	}
-	s.mu.RLock()
-	_, ok := s.keys[parsed.KeyEpoch]
-	s.mu.RUnlock()
-	if !ok {
-		return BlobClaims{}, ErrUnknownEpoch
-	}
-	if now.UTC().Unix() >= parsed.ExpiresUnix {
-		return BlobClaims{}, ErrExpiredTicket
-	}
-	return parsed, nil
-}
-
 func parseBlobTokenParts(token string) (claims BlobClaims, blobPrefix string, sig [blobMACLen]byte, err error) {
 	rest, ok := strings.CutPrefix(token, blobTokenVersion+".")
 	if !ok {

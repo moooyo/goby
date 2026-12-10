@@ -282,14 +282,34 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			if plan.Tier == playback.TierCMAFRemux && plan.DeliveryContainer == playback.ContainerMPEGTS {
 				allowedPrefix = fmt.Sprintf("/emby/videos/%s/remux-ts/", strings.ToLower(idcodec.EncodeHex32(detail.ID)))
 			}
-			assetTok, _, err := a.mediaPlane.MintAssetTicket(ticket.Claims{
-				UserID:        principal.User.ID,
-				SessionID:     principal.SessionID,
-				AssetID:       asset.ID,
-				MediaRevision: asset.MediaRevision,
-				PolicyVersion: principal.User.PolicyVersion,
-				AllowedPrefix: allowedPrefix,
-			}, a.ticketTTL)
+			claims := ticket.Claims{
+				UserID:         principal.User.ID,
+				SessionID:      principal.SessionID,
+				AssetID:        asset.ID,
+				MediaRevision:  asset.MediaRevision,
+				PolicyVersion:  principal.User.PolicyVersion,
+				AllowedPrefix:  allowedPrefix,
+				AllowDirect:    plan.Tier == playback.TierDirectPlay || principal.User.AllowDownload,
+				AllowTranscode: allowTranscode && plan.Tier != playback.TierDirectPlay,
+				AllowDownload:  principal.User.AllowDownload,
+			}
+			switch plan.Tier {
+			case playback.TierWindowTranscode:
+				claims.MaxVideoWidth = plan.TargetWidth
+				claims.MaxVideoHeight = plan.TargetHeight
+				claims.MaxBitrateBPS = plan.TargetBitrateBPS
+				if principal.User.MaxBitrateBPS > 0 && (claims.MaxBitrateBPS == 0 || principal.User.MaxBitrateBPS < claims.MaxBitrateBPS) {
+					claims.MaxBitrateBPS = principal.User.MaxBitrateBPS
+				}
+				if plan.SubtitleDelivery == playback.SubtitleBurnIn {
+					claims.AllowedProfile = plan.ProfileHash
+				}
+			case playback.TierDemuxedHybrid, playback.TierCMAFRemux:
+				claims.MaxVideoWidth = plan.TargetWidth
+				claims.MaxVideoHeight = plan.TargetHeight
+				claims.MaxBitrateBPS = principal.User.MaxBitrateBPS
+			}
+			assetTok, _, err := a.mediaPlane.MintAssetTicket(claims, a.ticketTTL)
 			if err != nil {
 				writeEmbyError(w, http.StatusInternalServerError, "failed to sign media ticket")
 				return
@@ -927,62 +947,107 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	access, usedTicket, ticketUser, status, msg := a.authenticateImageRequest(r)
-	if status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-
 	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
 	if err != nil {
 		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
 		return
 	}
 
-	summary, err := a.catalog.GetItemSummary(r.Context(), access, itemID)
-	if err != nil {
-		if errors.Is(err, catalog.ErrForbidden) {
+	imageType := strings.ToLower(strings.TrimSpace(r.PathValue("imageType")))
+	extractBlobKey := func(sum catalog.ItemSummary) (string, bool) {
+		switch imageType {
+		case "primary", "thumb", "logo", "banner", "box", "disc":
+			return sum.PosterBlobKey, true
+		case "backdrop", "art":
+			return sum.BackdropBlobKey, true
+		default:
+			return "", false
+		}
+	}
+
+	if tok := extractEmbyToken(r); tok != "" {
+		if a.identity == nil {
+			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
+			return
+		}
+		p, err := a.identity.ResolveToken(r.Context(), tok)
+		if err != nil {
+			if errors.Is(err, identity.ErrDisabled) {
+				writeEmbyError(w, http.StatusForbidden, "user account disabled")
+				return
+			}
+			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired token")
+			return
+		}
+		access := userAccessFromUser(p.User)
+		summary, err := a.resolveItemSummary(r.Context(), access, itemID)
+		if err != nil {
 			writeCatalogError(w, err)
 			return
 		}
-		detail, detErr := a.catalog.GetDetail(r.Context(), access, itemID)
-		if detErr != nil {
-			writeCatalogError(w, detErr)
+		blobKey, supported := extractBlobKey(summary)
+		if !supported {
+			writeEmbyError(w, http.StatusNotFound, "unsupported image type")
 			return
 		}
-		summary = detail.ItemSummary
-	}
-
-	imageType := strings.ToLower(strings.TrimSpace(r.PathValue("imageType")))
-	var blobKey string
-	switch imageType {
-	case "primary", "thumb", "logo", "banner", "box", "disc":
-		blobKey = summary.PosterBlobKey
-	case "backdrop", "art":
-		blobKey = summary.BackdropBlobKey
-	default:
-		writeEmbyError(w, http.StatusNotFound, "unsupported image type")
-		return
-	}
-	if blobKey == "" {
-		writeEmbyError(w, http.StatusNotFound, "image not found")
+		if blobKey == "" {
+			writeEmbyError(w, http.StatusNotFound, "image not found")
+			return
+		}
+		if err := a.mediaPlane.ServeImage(r.Context(), w, r, parseImageRequest(r, blobKey)); err != nil {
+			writeMediaPlaneError(w, err)
+		}
 		return
 	}
 
-	if usedTicket {
-		claims, err := a.mediaPlane.AuthorizeBlobRequest(r, blobKey)
-		if err != nil {
-			if errors.Is(err, mediaplane.ErrForbidden) {
-				writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
-				return
-			}
-			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+	if ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam) == "" {
+		writeEmbyError(w, http.StatusUnauthorized, "missing authentication token")
+		return
+	}
+	if a.identity == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
+		return
+	}
+
+	// Resolve target blobKey from catalog index (UserID=0 avoids user hydration)
+	// and verify the object-bound HMAC FIRST before any identity DB lookup.
+	summary, err := a.resolveItemSummary(r.Context(), catalog.UserAccess{AllLibraries: true}, itemID)
+	if err != nil {
+		writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+		return
+	}
+	blobKey, supported := extractBlobKey(summary)
+	if !supported || blobKey == "" {
+		writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+		return
+	}
+
+	claims, err := a.mediaPlane.AuthorizeBlobRequest(r, blobKey)
+	if err != nil {
+		if errors.Is(err, mediaplane.ErrForbidden) {
+			writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
 			return
 		}
-		if ticketUser != nil && claims.PolicyVersion < ticketUser.PolicyVersion {
-			writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
-			return
-		}
+		writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+		return
+	}
+
+	u, err := a.identity.GetUser(r.Context(), claims.UserID)
+	if err != nil {
+		writeEmbyError(w, http.StatusUnauthorized, "invalid ticket user")
+		return
+	}
+	if u.Disabled {
+		writeEmbyError(w, http.StatusForbidden, "user account disabled")
+		return
+	}
+	if claims.PolicyVersion < u.PolicyVersion {
+		writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
+		return
+	}
+	if !userAccessFromUser(u).AllowsItem(&summary) {
+		writeEmbyError(w, http.StatusForbidden, "forbidden")
+		return
 	}
 
 	// Direct in-process image/blob delivery via unified mediaplane imaging (NO HTTP 302 redirect).
@@ -991,49 +1056,19 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *Adapter) authenticateImageRequest(r *http.Request) (catalog.UserAccess, bool, *identity.User, int, string) {
-	if tok := extractEmbyToken(r); tok != "" {
-		if a.identity == nil {
-			return catalog.UserAccess{}, false, nil, http.StatusServiceUnavailable, "identity service unavailable"
-		}
-		p, err := a.identity.ResolveToken(r.Context(), tok)
-		if err != nil {
-			if errors.Is(err, identity.ErrDisabled) {
-				return catalog.UserAccess{}, false, nil, http.StatusForbidden, "user account disabled"
-			}
-			return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "invalid or expired token"
-		}
-		return userAccessFromUser(p.User), false, nil, 0, ""
+func (a *Adapter) resolveItemSummary(ctx context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
+	summary, err := a.catalog.GetItemSummary(ctx, access, itemID)
+	if err == nil {
+		return summary, nil
 	}
-
-	if ticketTok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam); ticketTok != "" {
-		if a.mediaPlane == nil {
-			return catalog.UserAccess{}, false, nil, http.StatusServiceUnavailable, "media service unavailable"
-		}
-		if a.identity == nil {
-			return catalog.UserAccess{}, false, nil, http.StatusServiceUnavailable, "identity service unavailable"
-		}
-		claims, err := a.mediaPlane.PeekBlobTicketClaims(r)
-		if err != nil {
-			if errors.Is(err, mediaplane.ErrForbidden) {
-				return catalog.UserAccess{}, false, nil, http.StatusForbidden, "ticket scope mismatch"
-			}
-			return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "invalid or expired ticket"
-		}
-		u, err := a.identity.GetUser(r.Context(), claims.UserID)
-		if err != nil {
-			return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "invalid ticket user"
-		}
-		if u.Disabled {
-			return catalog.UserAccess{}, false, nil, http.StatusForbidden, "user account disabled"
-		}
-		if claims.PolicyVersion < u.PolicyVersion {
-			return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "stale ticket policy"
-		}
-		return userAccessFromUser(u), true, &u, 0, ""
+	if errors.Is(err, catalog.ErrForbidden) {
+		return catalog.ItemSummary{}, err
 	}
-
-	return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "missing authentication token"
+	detail, detErr := a.catalog.GetDetail(ctx, access, itemID)
+	if detErr != nil {
+		return catalog.ItemSummary{}, detErr
+	}
+	return detail.ItemSummary, nil
 }
 
 func selectAssetID(versions []catalog.MediaVersion, rawMediaSourceID string) int64 {

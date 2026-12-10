@@ -2194,6 +2194,163 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 	_ = bob
 }
 
+type countingIdentityRepo struct {
+	identity.Repository
+	getUserCalls atomic.Int64
+}
+
+func (c *countingIdentityRepo) GetUser(ctx context.Context, userID int64) (identity.User, error) {
+	c.getUserCalls.Add(1)
+	return c.Repository.GetUser(ctx, userID)
+}
+
+func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_730_000_000, 0).UTC()
+
+	baseRepo := identity.NewMemoryRepository()
+	countRepo := &countingIdentityRepo{Repository: baseRepo}
+	idSvc := identity.NewService(countRepo, nil, identity.WithClock(func() time.Time { return now }))
+
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "viewer-pass",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	blobStore := blob.NewMemoryStore()
+	posterKey, _, err := blobStore.Put(ctx, bytes.NewReader([]byte("\xff\xd8\xff\xe0poster")))
+	if err != nil {
+		t.Fatalf("put poster: %v", err)
+	}
+	subKey, _, err := blobStore.Put(ctx, bytes.NewReader([]byte("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello\n")))
+	if err != nil {
+		t.Fatalf("put sub: %v", err)
+	}
+
+	const (
+		itemID  int64 = 101
+		assetID int64 = 201
+	)
+	catRepo := &testCatalogRepo{
+		shards: map[int64]catalog.LibraryShardData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movie"},
+				Items: []catalog.ItemSummary{{
+					ID:            itemID,
+					LibraryID:     1,
+					Kind:          catalog.KindMovie,
+					Title:         "Safe Movie",
+					PosterBlobKey: posterKey,
+				}},
+			},
+		},
+		details: map[int64]*catalog.ItemDetail{
+			itemID: {
+				ItemSummary: catalog.ItemSummary{
+					ID:            itemID,
+					LibraryID:     1,
+					Kind:          catalog.KindMovie,
+					Title:         "Safe Movie",
+					PosterBlobKey: posterKey,
+				},
+				Versions: []catalog.MediaVersion{{
+					ID: 1,
+					Assets: []catalog.MediaAsset{{
+						ID: assetID,
+						Streams: []catalog.MediaStream{{
+							Kind:        "subtitle",
+							StreamIndex: 2,
+							Codec:       "vtt",
+							BlobKey:     subKey,
+						}},
+					}},
+				}},
+			},
+		},
+	}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	ring, err := ticket.ParseKeyRing("", strings.Repeat("e", 32))
+	if err != nil {
+		t.Fatalf("ParseKeyRing: %v", err)
+	}
+	signer, err := ticket.NewSigner(ring)
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer: signer,
+		Blobs:  blobStore,
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+
+	adapter := NewAdapter(Config{
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		MediaPlane: mpSvc,
+		Blobs:      blobStore,
+		Now:        func() time.Time { return now },
+	})
+	h := adapter.Handler()
+
+	itemHex := idcodec.EncodeHex32(itemID)
+	assetHex := idcodec.EncodeHex32(assetID)
+
+	// Forged blob tickets carrying matching 8-char prefixes and fake 22-char MACs
+	// MUST be rejected by HMAC verification with ZERO identity.GetUserByID calls!
+	forgedPosterTok := fmt.Sprintf("b1.1.%d.0.0.%d.%s.AAAAAAAAAAAAAAAAAAAAAA", user.ID, now.Add(time.Hour).Unix(), posterKey[:8])
+	forgedSubTok := fmt.Sprintf("b1.1.%d.0.0.%d.%s.AAAAAAAAAAAAAAAAAAAAAA", user.ID, now.Add(time.Hour).Unix(), subKey[:8])
+
+	countBefore := countRepo.getUserCalls.Load()
+	imgRec := httptest.NewRecorder()
+	h.ServeHTTP(imgRec, httptest.NewRequest(http.MethodGet, "/emby/Items/"+itemHex+"/Images/Primary?ticket="+forgedPosterTok, nil))
+	if imgRec.Code != http.StatusUnauthorized {
+		t.Fatalf("forged poster ticket status = %d, want 401", imgRec.Code)
+	}
+	subRec := httptest.NewRecorder()
+	h.ServeHTTP(subRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=%s", itemHex, assetHex, forgedSubTok), nil))
+	if subRec.Code != http.StatusUnauthorized {
+		t.Fatalf("forged subtitle ticket status = %d, want 401", subRec.Code)
+	}
+	if delta := countRepo.getUserCalls.Load() - countBefore; delta != 0 {
+		t.Fatalf("forged blob tickets triggered %d identity GetUserByID calls before HMAC verification, want 0", delta)
+	}
+
+	// Nil identity service MUST fail closed (503) on subtitle ticket requests (never AllLibraries: true).
+	validSubTok, _, err := mpSvc.MintScopedBlobTicket(ticket.BlobClaims{
+		UserID:        user.ID,
+		SessionID:     1,
+		PolicyVersion: user.PolicyVersion,
+		BlobKey:       subKey,
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintScopedBlobTicket: %v", err)
+	}
+	noIDAdapter := NewAdapter(Config{
+		Identity:   nil,
+		Catalog:    catSvc,
+		MediaPlane: mpSvc,
+		Blobs:      blobStore,
+		Now:        func() time.Time { return now },
+	})
+	nilRec := httptest.NewRecorder()
+	noIDAdapter.Handler().ServeHTTP(nilRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=%s", itemHex, assetHex, validSubTok), nil))
+	if nilRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("subtitle request with nil identity status = %d, want 503 (fail-closed)", nilRec.Code)
+	}
+}
+
 func decodeJSON(t *testing.T, resp *http.Response, dst any) {
 	t.Helper()
 	defer func() { _ = resp.Body.Close() }()

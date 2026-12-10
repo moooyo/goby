@@ -3,6 +3,9 @@ package mediaplane
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -306,5 +309,56 @@ func TestImagePassthroughAndPNGFormat(t *testing.T) {
 	}
 	if img.Bounds().Dx() != 240 || img.Bounds().Dy() != 180 {
 		t.Fatalf("png bounds = %dx%d, want 240x180", img.Bounds().Dx(), img.Bounds().Dy())
+	}
+}
+
+func TestServeImageRejectsPNGPixelBomb(t *testing.T) {
+	blobs := blob.NewMemoryStore()
+	// Minimal valid PNG signature + IHDR chunk claiming 10000x10000 (100 MP > 64 MP cap).
+	// image.DecodeConfig reads IHDR only without allocating the 400 MB RGBA buffer.
+	ihdr := []byte{
+		0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
+		0x00, 0x00, 0x00, 0x0d, // IHDR length = 13
+		'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x27, 0x10, // width = 10000
+		0x00, 0x00, 0x27, 0x10, // height = 10000
+		0x08,                   // bit depth = 8
+		0x02,                   // color type = RGB
+		0x00, 0x00, 0x00,       // compression, filter, interlace
+		0x00, 0x00, 0x00, 0x00, // CRC32 filled below
+	}
+	binary.BigEndian.PutUint32(ihdr[len(ihdr)-4:], crc32.ChecksumIEEE(ihdr[12:len(ihdr)-4]))
+	bombKey, _, err := blobs.Put(context.Background(), bytes.NewReader(ihdr))
+	if err != nil {
+		t.Fatalf("blobs.Put: %v", err)
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Blobs:  blobs,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/images/"+bombKey+"?w=480", nil)
+	err = svc.ServeImage(context.Background(), rec, req, ImageRequest{BlobKey: bombKey, MaxWidth: 480})
+	if !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("ServeImage(PNG pixel bomb) = %v, want ErrInvalidRequest", err)
+	}
+	if got := svc.imaging.decodeCount.Load(); got != 0 {
+		t.Fatalf("expected 0 image.Decode calls for PNG pixel bomb, got %d", got)
+	}
+
+	// Via HTTP handler, must return 400 Bad Request.
+	signedURL, err := svc.SignedImageURL(bombKey, 480, 0, 85, ticket.BlobClaims{UserID: 1, SessionID: 1}, time.Hour)
+	if err != nil {
+		t.Fatalf("SignedImageURL: %v", err)
+	}
+	httpRec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(httpRec, httptest.NewRequest(http.MethodGet, signedURL, nil))
+	if httpRec.Code != http.StatusBadRequest {
+		t.Fatalf("HTTP GET PNG pixel bomb status = %d, want 400", httpRec.Code)
 	}
 }

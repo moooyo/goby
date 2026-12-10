@@ -86,13 +86,21 @@ func signedTranscodeRequest(
 func readAllFrames(t *testing.T, r io.Reader) []workerwire.SegmentFrame {
 	t.Helper()
 	var frames []workerwire.SegmentFrame
+	sawEndOK := false
 	for {
 		f, err := workerwire.ReadSegmentFrame(r)
 		if errors.Is(err, io.EOF) {
+			if !sawEndOK {
+				t.Fatalf("stream ended without FlagStreamEndOK terminal frame")
+			}
 			return frames
 		}
 		if err != nil {
 			t.Fatalf("ReadSegmentFrame: %v", err)
+		}
+		if f.IsStreamEndOK() {
+			sawEndOK = true
+			continue
 		}
 		frames = append(frames, f)
 	}
@@ -1585,6 +1593,7 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 	combined.Write(chunk0.Data)
 	chunkCount := 1
 	sawFinal := false
+	sawEndOK := false
 	for {
 		f, rerr := workerwire.ReadSegmentFrame(resp.Body)
 		if errors.Is(rerr, io.EOF) {
@@ -1592,6 +1601,10 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 		}
 		if rerr != nil {
 			t.Fatalf("ReadSegmentFrame: %v", rerr)
+		}
+		if f.IsStreamEndOK() {
+			sawEndOK = true
+			continue
 		}
 		if f.Index != 2 {
 			t.Fatalf("unexpected frame index %d, want 2", f.Index)
@@ -1604,8 +1617,8 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 			sawFinal = true
 		}
 	}
-	if chunkCount != 8 || !sawFinal {
-		t.Fatalf("got chunkCount=%d sawFinal=%v, want 8 and true", chunkCount, sawFinal)
+	if chunkCount != 8 || !sawFinal || !sawEndOK {
+		t.Fatalf("got chunkCount=%d sawFinal=%v sawEndOK=%v, want 8, true, true", chunkCount, sawFinal, sawEndOK)
 	}
 
 	// Verify the reassembled 4.0s segment has 8 valid fragments with monotonic seq & tfdt.
@@ -1624,5 +1637,58 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 			t.Fatalf("frag[%d] = {seq:%d dts:%d}, want {seq:%d dts:%d}",
 				ci, frag.Sequence, frag.BaseDecodeTime, wantSeq, wantDTS)
 		}
+	}
+}
+
+func TestWorkerEmitsFlagStreamErrorAfterHeadersWritten(t *testing.T) {
+	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	now := time.Unix(1_730_000_500, 0).UTC()
+	cfg := testConfig(2)
+
+	exec := &mockStreamExecutor{
+		fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+			if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init")}); err != nil {
+				return err
+			}
+			return errors.New("ffmpeg crashed mid-window")
+		},
+	}
+	srv := NewWorkerServer(cfg, auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, exec, nil)
+	srv.nowFunc = func() time.Time { return now }
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	job := workerwire.WindowJobHeader{
+		JobID:          "job-mid-err",
+		Mode:           modeWindowCMAF,
+		InputMode:      inputModeDemuxStream,
+		StartSegment:   0,
+		WindowSegments: 2,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+		},
+	}
+	req := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "node-1", job, []byte("chunk"), now)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (headers already sent)", resp.StatusCode)
+	}
+
+	f1, err := workerwire.ReadSegmentFrame(resp.Body)
+	if err != nil || f1.Index != -1 || string(f1.Data) != "init" {
+		t.Fatalf("first frame = %+v err=%v", f1, err)
+	}
+	f2, err := workerwire.ReadSegmentFrame(resp.Body)
+	if err != nil || !f2.IsStreamError() || !strings.Contains(string(f2.Data), "ffmpeg crashed mid-window") {
+		t.Fatalf("second frame = %+v err=%v, want FlagStreamError carrying error message", f2, err)
 	}
 }

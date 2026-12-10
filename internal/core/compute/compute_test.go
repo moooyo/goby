@@ -970,6 +970,7 @@ func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
 				Data:  []byte(fmt.Sprintf("remote-%s-seg-%d", hdr.InputMode, idx)),
 			})
 		}
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
 	}))
 	defer srv.Close()
 
@@ -1647,6 +1648,7 @@ func TestRemoteWorkerRunnerSlicesBoundedAudioSegmentSchedule(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
 		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: int32(gotJob.StartSegment), Data: []byte("seg")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
 	}))
 	defer srv.Close()
 
@@ -1961,6 +1963,7 @@ func TestRemoteWorkerRunnerRankedFailoverAndWorkerOwnedSlotAdmission(t *testing.
 		w.WriteHeader(http.StatusOK)
 		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("w1-init")})
 		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("w1-seg-0")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
 	}))
 	defer srv1.Close()
 
@@ -1981,6 +1984,7 @@ func TestRemoteWorkerRunnerRankedFailoverAndWorkerOwnedSlotAdmission(t *testing.
 		w.WriteHeader(http.StatusOK)
 		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("w3-init")})
 		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("w3-seg-0")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
 	}))
 	defer srv3.Close()
 
@@ -2118,6 +2122,7 @@ func TestRemoteWorkerDrainingLocalExclusionAndTieBreakSpread(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("ok-init")})
 		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("ok-seg-0")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
 	}))
 	defer srvHealthy.Close()
 
@@ -3077,4 +3082,110 @@ func TestSchedulerSlotHolderCoalescesOntoPeerInFlightStream(t *testing.T) {
 	if coalesced := sched.Stats().CoalescedWaits; coalesced < 1 {
 		t.Fatalf("expected CoalescedWaits >= 1, got %d", coalesced)
 	}
+}
+
+func TestRemoteWorkerRunnerRejectsTruncatedEOFAndStreamError(t *testing.T) {
+	ctx := context.Background()
+	auth, err := workerwire.NewAuthenticator(bytes.Repeat([]byte("z"), 32))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	t.Run("truncated_EOF_without_FlagStreamEndOK", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
+			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("partial-seg0")})
+			// Deliberately close without FlagStreamEndOK.
+		}))
+		defer srv.Close()
+
+		reg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, time.Minute)
+		defer reg.Close()
+		if err := reg.Heartbeat(ctx, WorkerRecord{
+			WorkerID:     "w-trunc",
+			AdvertiseURL: srv.URL,
+			Capabilities: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			EncodeSlots:  2,
+			FreeSlots:    2,
+		}); err != nil {
+			t.Fatalf("Heartbeat: %v", err)
+		}
+
+		runner := &RemoteWorkerRunner{
+			Registry:         reg,
+			Auth:             auth,
+			Client:           srv.Client(),
+			UnhealthyBackoff: time.Minute,
+		}
+		err := runner.RunStream(ctx, SegmentRequest{
+			Mode:           ModeWindowCMAF,
+			AssetID:        1,
+			MediaRevision:  1,
+			ProfileHash:    "1080p-h264",
+			Track:          "muxed",
+			SegmentIndex:   0,
+			GridDurationMS: 4000,
+			SourceRangeURL: "http://edge/media/v1/assets/1/direct?ticket=t",
+			WindowSpec:     &ffmpeg.WindowTranscodeSpec{VideoStreamIndex: 0, AudioStreamIndex: -1, VideoCodec: "h264"},
+		}, func(int, []byte) error { return nil })
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("truncated stream err = %v, want io.ErrUnexpectedEOF", err)
+		}
+		// Worker must be marked unhealthy so immediate re-selection skips it.
+		if _, selErr := reg.SelectWorker(ctx, CapabilityRequirement{TargetCodec: "h264"}); !errors.Is(selErr, ErrNoMatchingWorker) {
+			t.Fatalf("expected truncated worker to be marked unhealthy, SelectWorker err = %v", selErr)
+		}
+	})
+
+	t.Run("explicit_FlagStreamError_frame", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
+			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
+				Index: -1,
+				Flags: workerwire.FlagStreamError,
+				Data:  []byte("gpu device lost"),
+			})
+		}))
+		defer srv.Close()
+
+		reg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, time.Minute)
+		defer reg.Close()
+		if err := reg.Heartbeat(ctx, WorkerRecord{
+			WorkerID:     "w-err",
+			AdvertiseURL: srv.URL,
+			Capabilities: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			EncodeSlots:  2,
+			FreeSlots:    2,
+		}); err != nil {
+			t.Fatalf("Heartbeat: %v", err)
+		}
+
+		runner := &RemoteWorkerRunner{
+			Registry:         reg,
+			Auth:             auth,
+			Client:           srv.Client(),
+			UnhealthyBackoff: time.Minute,
+		}
+		err := runner.RunStream(ctx, SegmentRequest{
+			Mode:           ModeWindowCMAF,
+			AssetID:        1,
+			MediaRevision:  1,
+			ProfileHash:    "1080p-h264",
+			Track:          "muxed",
+			SegmentIndex:   0,
+			GridDurationMS: 4000,
+			SourceRangeURL: "http://edge/media/v1/assets/1/direct?ticket=t",
+			WindowSpec:     &ffmpeg.WindowTranscodeSpec{VideoStreamIndex: 0, AudioStreamIndex: -1, VideoCodec: "h264"},
+		}, func(int, []byte) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "gpu device lost") {
+			t.Fatalf("FlagStreamError err = %v, want error containing 'gpu device lost'", err)
+		}
+		if _, selErr := reg.SelectWorker(ctx, CapabilityRequirement{TargetCodec: "h264"}); !errors.Is(selErr, ErrNoMatchingWorker) {
+			t.Fatalf("expected errored worker to be marked unhealthy, SelectWorker err = %v", selErr)
+		}
+	})
 }

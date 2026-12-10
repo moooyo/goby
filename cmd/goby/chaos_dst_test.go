@@ -310,10 +310,11 @@ func TestChaosDST_MultiNodeComputeOwnerCrashAndNonStickyLB(t *testing.T) {
 	tokens := make([]string, numClients)
 	for c := 0; c < numClients; c++ {
 		tok, _, err := nodes[0].MediaPlane().MintAssetTicket(ticket.Claims{
-			SessionID:     int64(1000 + c),
-			UserID:        int64(100 + c),
-			AssetID:       assetID,
-			MediaRevision: mediaRev,
+			SessionID:      int64(1000 + c),
+			UserID:         int64(100 + c),
+			AssetID:        assetID,
+			MediaRevision:  mediaRev,
+			AllowTranscode: true,
 		}, 5*time.Minute)
 		if err != nil {
 			t.Fatalf("MintAssetTicket[%d]: %v", c, err)
@@ -705,6 +706,7 @@ func (w *chaosWorkerNode) handle(rw http.ResponseWriter, r *http.Request) {
 	_ = emit(workerwire.SegmentFrame{Index: segIdx, Flags: workerwire.FlagPartialChunk, Data: []byte("chunk0:")})
 	_ = emit(workerwire.SegmentFrame{Index: segIdx, Flags: workerwire.FlagPartialChunk, Data: []byte("chunk1:")})
 	_ = emit(workerwire.SegmentFrame{Index: segIdx, Data: []byte(fmt.Sprintf("seg-%d-final", segIdx))})
+	_ = emit(workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
 	w.successes.Add(1)
 }
 

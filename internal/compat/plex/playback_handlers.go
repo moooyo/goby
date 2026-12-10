@@ -134,13 +134,33 @@ func (a *Adapter) handleUniversalTranscodeStart(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	tok, _, err := a.cfg.MediaPlane.MintAssetTicket(ticket.Claims{
-		UserID:        principal.User.ID,
-		SessionID:     principal.SessionID,
-		AssetID:       asset.ID,
-		MediaRevision: asset.MediaRevision,
-		PolicyVersion: principal.User.PolicyVersion,
-	}, a.cfg.TicketTTL)
+	claims := ticket.Claims{
+		UserID:         principal.User.ID,
+		SessionID:      principal.SessionID,
+		AssetID:        asset.ID,
+		MediaRevision:  asset.MediaRevision,
+		PolicyVersion:  principal.User.PolicyVersion,
+		AllowDirect:    plan.Tier == playback.TierDirectPlay || principal.User.AllowDownload,
+		AllowTranscode: principal.User.AllowTranscode,
+		AllowDownload:  principal.User.AllowDownload,
+	}
+	switch plan.Tier {
+	case playback.TierWindowTranscode:
+		claims.MaxVideoWidth = plan.TargetWidth
+		claims.MaxVideoHeight = plan.TargetHeight
+		claims.MaxBitrateBPS = plan.TargetBitrateBPS
+		if principal.User.MaxBitrateBPS > 0 && (claims.MaxBitrateBPS == 0 || principal.User.MaxBitrateBPS < claims.MaxBitrateBPS) {
+			claims.MaxBitrateBPS = principal.User.MaxBitrateBPS
+		}
+		if plan.SubtitleDelivery == playback.SubtitleBurnIn {
+			claims.AllowedProfile = plan.ProfileHash
+		}
+	case playback.TierDemuxedHybrid, playback.TierCMAFRemux, playback.TierDirectPlay:
+		claims.MaxVideoWidth = plan.TargetWidth
+		claims.MaxVideoHeight = plan.TargetHeight
+		claims.MaxBitrateBPS = principal.User.MaxBitrateBPS
+	}
+	tok, _, err := a.cfg.MediaPlane.MintAssetTicket(claims, a.cfg.TicketTTL)
 	if err != nil {
 		http.Error(w, "failed to mint media ticket", http.StatusInternalServerError)
 		return

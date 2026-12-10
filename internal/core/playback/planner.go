@@ -191,7 +191,18 @@ func SnapToLadder(srcWidth, srcHeight, maxWidth, maxHeight int, maxBitrateBPS in
 		}
 		return rung
 	}
-	return StandardLadder[len(StandardLadder)-1]
+	lowest := StandardLadder[len(StandardLadder)-1]
+	if maxBitrateBPS > 0 && maxBitrateBPS < lowest.BitrateBPS {
+		const minCapBPS int64 = 64_000
+		lowest.BitrateBPS = max(maxBitrateBPS, minCapBPS)
+	}
+	if maxWidth > 0 && lowest.Width > maxWidth {
+		lowest.Width = roundEvenDown(maxWidth)
+	}
+	if maxHeight > 0 && lowest.Height > maxHeight {
+		lowest.Height = roundEvenDown(maxHeight)
+	}
+	return lowest
 }
 
 // FitDimensions computes aspect-ratio-preserving, even-aligned target dimensions
@@ -660,6 +671,9 @@ func isVideoCompatible(v *VideoStream, c ClientCapability, maxBitrate, totalBitr
 	if v.Interlaced {
 		return false
 	}
+	if hasUnsupportedChromaOrProfile(v) {
+		return false
+	}
 
 	if vc, ok := lookupConstraint(c.VideoConstraints, v.Codec); ok {
 		if vc.MaxBitDepth > 0 {
@@ -715,6 +729,31 @@ func isVideoCompatible(v *VideoStream, c ClientCapability, maxBitrate, totalBitr
 		return false
 	}
 	return true
+}
+
+func hasUnsupportedChromaOrProfile(v *VideoStream) bool {
+	if v == nil {
+		return false
+	}
+	if ch := strings.ToLower(strings.TrimSpace(v.Chroma)); ch != "" {
+		switch ch {
+		case "420", "4:2:0", "yuv420p", "yuv420p10le", "yuv420p10be", "yuvj420p", "nv12", "p010", "p010le":
+		default:
+			if strings.Contains(ch, "422") || strings.Contains(ch, "4:2:2") ||
+				strings.Contains(ch, "444") || strings.Contains(ch, "4:4:4") ||
+				strings.Contains(ch, "rgb") || strings.Contains(ch, "gbr") {
+				return true
+			}
+		}
+	}
+	if prof := strings.ToLower(strings.TrimSpace(v.Profile)); prof != "" {
+		if strings.Contains(prof, "422") || strings.Contains(prof, "4:2:2") ||
+			strings.Contains(prof, "444") || strings.Contains(prof, "4:4:4") ||
+			strings.Contains(prof, "hi422") || strings.Contains(prof, "hi444") {
+			return true
+		}
+	}
+	return false
 }
 
 func isAudioCompatible(a *AudioStream, c ClientCapability) bool {

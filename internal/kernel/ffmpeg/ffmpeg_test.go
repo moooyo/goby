@@ -1387,3 +1387,43 @@ func TestValidationRejectsInvalidSpecs(t *testing.T) {
 		}
 	})
 }
+
+func TestCMAFChunkedMovFlagsIncludesFragKeyframeAndDoViRejectsSoftwareZscale(t *testing.T) {
+	if !strings.Contains(cmafChunkedMovFlags, "frag_keyframe") {
+		t.Fatalf("cmafChunkedMovFlags = %q, must include frag_keyframe", cmafChunkedMovFlags)
+	}
+
+	hwNoVulkan := amdVAAPIMatrix()
+	hwNoVulkan.Filters.VulkanLibplacebo = false
+
+	// Window CMAF DoVi without Vulkan libplacebo must fail explicitly instead of corrupting IPTPQc2 via zscale.
+	if _, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+		Input:            "/media/dovi_p5.mkv",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+		VideoCodec:       "h264",
+		SourceCodec:      "hevc",
+		SourceBitDepth:   10,
+		SourceChroma:     Chroma420,
+		SourceHDR:        HDRDolbyVision,
+		Hardware:         hwNoVulkan,
+	}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("BuildWindowCMAFArgs(DoVi without Vulkan libplacebo) = %v, want ErrInvalidSpec", err)
+	}
+
+	// Software-only backend must also reject DoVi tone-mapping explicitly.
+	if _, err := BuildProgressiveArgs(ProgressiveSpec{
+		Input:            "/media/dovi_p5.mkv",
+		Container:        "mp4",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+		VideoCodec:       "h264",
+		SourceCodec:      "hevc",
+		SourceBitDepth:   10,
+		SourceChroma:     Chroma420,
+		SourceHDR:        HDRDolbyVision,
+		Hardware:         HardwareMatrix{Backend: BackendSoftware},
+	}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("BuildProgressiveArgs(DoVi software) = %v, want ErrInvalidSpec", err)
+	}
+}

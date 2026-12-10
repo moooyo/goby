@@ -42,16 +42,23 @@ var (
 )
 
 // Claims defines the stateless, protocol-neutral capability payload signed into
-// a media plane URL ticket.
+// a media plane URL ticket, binding both asset identity and authorization grants.
 type Claims struct {
-	UserID        int64  `json:"u"`
-	SessionID     int64  `json:"s"`
-	AssetID       int64  `json:"a"`
-	MediaRevision int32  `json:"r"`
-	PolicyVersion int32  `json:"p"`
-	AllowedPrefix string `json:"x"`
-	KeyEpoch      uint32 `json:"k"`
-	ExpiresUnix   int64  `json:"e"`
+	UserID         int64  `json:"u"`
+	SessionID      int64  `json:"s"`
+	AssetID        int64  `json:"a"`
+	MediaRevision  int32  `json:"r"`
+	PolicyVersion  int32  `json:"p"`
+	AllowedPrefix  string `json:"x"`
+	KeyEpoch       uint32 `json:"k"`
+	ExpiresUnix    int64  `json:"e"`
+	AllowDirect    bool   `json:"ad,omitempty"`
+	AllowTranscode bool   `json:"at,omitempty"`
+	AllowDownload  bool   `json:"dl,omitempty"`
+	MaxVideoWidth  int    `json:"mw,omitempty"`
+	MaxVideoHeight int    `json:"mh,omitempty"`
+	MaxBitrateBPS  int64  `json:"mb,omitempty"`
+	AllowedProfile string `json:"ap,omitempty"`
 }
 
 // KeyRing holds one active signing key and optional previous verification keys
@@ -172,6 +179,9 @@ func (s *Signer) Sign(claims Claims, now time.Time, ttl time.Duration) (string, 
 	if claims.UserID <= 0 || claims.AssetID <= 0 {
 		return "", Claims{}, ErrInvalidTicket
 	}
+	if !isValidGrantClaims(claims) {
+		return "", Claims{}, ErrInvalidTicket
+	}
 	if !IsValidPrefix(claims.AllowedPrefix) {
 		return "", Claims{}, ErrScopeMismatch
 	}
@@ -241,7 +251,7 @@ func (s *Signer) VerifyPath(token, requestPath string, now time.Time) (Claims, e
 	if err := json.Unmarshal(payloadJSON, &claims); err != nil {
 		return Claims{}, ErrInvalidTicket
 	}
-	if claims.UserID <= 0 || claims.AssetID <= 0 || !IsValidPrefix(claims.AllowedPrefix) {
+	if claims.UserID <= 0 || claims.AssetID <= 0 || !IsValidPrefix(claims.AllowedPrefix) || !isValidGrantClaims(claims) {
 		return Claims{}, ErrInvalidTicket
 	}
 
@@ -302,6 +312,16 @@ func IsValidPrefix(prefix string) bool {
 		return false
 	}
 	return isCleanRequestPath(prefix)
+}
+
+func isValidGrantClaims(c Claims) bool {
+	if c.MaxVideoWidth < 0 || c.MaxVideoHeight < 0 || c.MaxBitrateBPS < 0 {
+		return false
+	}
+	if len(c.AllowedProfile) > 128 || strings.ContainsAny(c.AllowedProfile, "\x00\r\n/?#\\") {
+		return false
+	}
+	return true
 }
 
 func isCleanRequestPath(p string) bool {

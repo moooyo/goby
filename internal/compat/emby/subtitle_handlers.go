@@ -48,12 +48,6 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 		startPosTicks = v
 	}
 
-	access, usedTicket, ticketUser, status, msg := a.authenticateSubtitleRequest(r)
-	if status != 0 {
-		writeEmbyError(w, status, msg)
-		return
-	}
-
 	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
 	if err != nil {
 		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
@@ -70,19 +64,56 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
-	if err != nil {
-		writeCatalogError(w, err)
-		return
-	}
+	var subStream catalog.MediaStream
+	if tok := extractEmbyToken(r); tok != "" {
+		if a.identity == nil {
+			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
+			return
+		}
+		p, err := a.identity.ResolveToken(r.Context(), tok)
+		if err != nil {
+			if errors.Is(err, identity.ErrDisabled) {
+				writeEmbyError(w, http.StatusForbidden, "user account disabled")
+				return
+			}
+			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired token")
+			return
+		}
+		detail, err := a.catalog.GetDetail(r.Context(), userAccessFromUser(p.User), itemID)
+		if err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+		var found bool
+		subStream, found = findSubtitleStream(detail.Versions, mediaSourceID, streamIndex)
+		if !found || subStream.BlobKey == "" {
+			writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
+			return
+		}
+	} else if ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam) != "" {
+		if a.mediaPlane == nil {
+			writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
+			return
+		}
+		if a.identity == nil {
+			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
+			return
+		}
 
-	subStream, found := findSubtitleStream(detail.Versions, mediaSourceID, streamIndex)
-	if !found || subStream.BlobKey == "" {
-		writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
-		return
-	}
+		// Resolve subtitle blobKey first and verify the object-bound HMAC BEFORE
+		// touching identity.GetUser to prevent pre-auth DB lookup amplification.
+		detail, err := a.catalog.GetDetail(r.Context(), catalog.UserAccess{AllLibraries: true}, itemID)
+		if err != nil {
+			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+			return
+		}
+		var found bool
+		subStream, found = findSubtitleStream(detail.Versions, mediaSourceID, streamIndex)
+		if !found || subStream.BlobKey == "" {
+			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+			return
+		}
 
-	if usedTicket {
 		claims, err := a.mediaPlane.AuthorizeBlobRequest(r, subStream.BlobKey)
 		if err != nil {
 			if errors.Is(err, mediaplane.ErrForbidden) {
@@ -92,10 +123,27 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
 			return
 		}
-		if ticketUser != nil && claims.PolicyVersion < ticketUser.PolicyVersion {
+
+		u, err := a.identity.GetUser(r.Context(), claims.UserID)
+		if err != nil {
+			writeEmbyError(w, http.StatusUnauthorized, "invalid ticket user")
+			return
+		}
+		if u.Disabled {
+			writeEmbyError(w, http.StatusForbidden, "user account disabled")
+			return
+		}
+		if claims.PolicyVersion < u.PolicyVersion {
 			writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
 			return
 		}
+		if !userAccessFromUser(u).AllowsItem(&detail.ItemSummary) {
+			writeEmbyError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+	} else {
+		writeEmbyError(w, http.StatusUnauthorized, "missing authentication token")
+		return
 	}
 
 	raw, err := a.readBlobBytes(r.Context(), subStream.BlobKey)
@@ -142,51 +190,6 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out)
-}
-
-func (a *Adapter) authenticateSubtitleRequest(r *http.Request) (catalog.UserAccess, bool, *identity.User, int, string) {
-	if tok := extractEmbyToken(r); tok != "" {
-		if a.identity == nil {
-			return catalog.UserAccess{}, false, nil, http.StatusServiceUnavailable, "identity service unavailable"
-		}
-		p, err := a.identity.ResolveToken(r.Context(), tok)
-		if err != nil {
-			if errors.Is(err, identity.ErrDisabled) {
-				return catalog.UserAccess{}, false, nil, http.StatusForbidden, "user account disabled"
-			}
-			return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "invalid or expired token"
-		}
-		return userAccessFromUser(p.User), false, nil, 0, ""
-	}
-
-	if ticketTok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam); ticketTok != "" {
-		if a.mediaPlane == nil {
-			return catalog.UserAccess{}, false, nil, http.StatusServiceUnavailable, "media service unavailable"
-		}
-		claims, err := a.mediaPlane.PeekBlobTicketClaims(r)
-		if err != nil {
-			if errors.Is(err, mediaplane.ErrForbidden) {
-				return catalog.UserAccess{}, false, nil, http.StatusForbidden, "ticket scope mismatch"
-			}
-			return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "invalid or expired ticket"
-		}
-		if a.identity != nil {
-			u, err := a.identity.GetUser(r.Context(), claims.UserID)
-			if err != nil {
-				return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "invalid ticket user"
-			}
-			if u.Disabled {
-				return catalog.UserAccess{}, false, nil, http.StatusForbidden, "user account disabled"
-			}
-			if claims.PolicyVersion < u.PolicyVersion {
-				return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "stale ticket policy"
-			}
-			return userAccessFromUser(u), true, &u, 0, ""
-		}
-		return catalog.UserAccess{UserID: claims.UserID, AllLibraries: true}, true, nil, 0, ""
-	}
-
-	return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "missing authentication token"
 }
 
 func (a *Adapter) mintSubtitleBlobTicket(principal identity.Principal, blobKey string) string {

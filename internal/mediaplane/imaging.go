@@ -27,7 +27,8 @@ import (
 
 const (
 	defaultImageQuality      = 85
-	maxImageSourceBytes      = 32 << 20 // 32 MiB cap when decoding source artwork
+	maxImageSourceBytes      = 32 << 20   // 32 MiB cap when decoding source artwork
+	maxImagePixels           = 64_000_000 // 64 MP cap to prevent PNG/JPEG decompression OOM bombs
 	imageCacheShards         = 16
 	defaultImageCacheEntries = 512
 	defaultImageCacheBytes   = 64 << 20 // 64 MiB L1 in-memory LRU budget
@@ -367,6 +368,17 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 	}
 	if len(raw) == 0 || len(raw) > maxImageSourceBytes {
 		return nil, errImagePassthrough
+	}
+
+	cfg, cfgFmt, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || (cfgFmt != "jpeg" && cfgFmt != "png") {
+		return nil, errImagePassthrough
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, errImagePassthrough
+	}
+	if int64(cfg.Width) > maxImagePixels/int64(cfg.Height) {
+		return nil, fmt.Errorf("%w: image pixel count %dx%d exceeds limit", ErrInvalidRequest, cfg.Width, cfg.Height)
 	}
 
 	if s.imaging != nil {

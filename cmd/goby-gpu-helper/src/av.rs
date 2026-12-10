@@ -608,7 +608,11 @@ impl AvFormatInput {
                     ));
                 }
             };
-            unsafe { ffi::avformat_open_input(&mut fmt, url.as_ptr(), ifmt, ptr::null_mut()) }
+            let mut opts = AvDict::new();
+            opts.set("protocol_whitelist", "http,https,tcp,tls");
+            unsafe {
+                ffi::avformat_open_input(&mut fmt, url.as_ptr(), ifmt, opts.as_mut_ptr_ptr())
+            }
         } else {
             unsafe { ffi::avformat_free_context(fmt) };
             return Err(JobResult::error(

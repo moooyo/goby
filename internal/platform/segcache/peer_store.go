@@ -3,6 +3,7 @@ package segcache
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -289,12 +290,15 @@ func (s *PeerStore) ServeInternalSegment(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)
 
+	// ServeInternalSegment handles HMAC-authenticated peer requests at
+	// /internal/v1/segments/{assetID}/{mediaRev}/{profileHash}/{track}/{index}.
+	// GET reads strictly from the local store; PUT verifies the mutual HMAC over
+	// headers (including declared X-Goby-Content-SHA256) BEFORE reading any bytes
+	// from r.Body (preventing unauthenticated 64 MiB OOM), then verifies the
+	// actual streamed body SHA-256 against the signed digest before storing locally.
 	case http.MethodPut:
-		// Fast-reject unauthenticated callers before reading the request body.
-		if r.Header.Get(workerwire.HeaderWorkerID) == "" ||
-			r.Header.Get(workerwire.HeaderTimestamp) == "" ||
-			r.Header.Get(workerwire.HeaderNonce) == "" ||
-			r.Header.Get(workerwire.HeaderSignature) == "" {
+		_, declaredHash, authErr := s.auth.VerifyRequestHeaders(r, s.now().UTC())
+		if authErr != nil || declaredHash == "" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -307,7 +311,8 @@ func (s *PeerStore) ServeInternalSegment(w http.ResponseWriter, r *http.Request)
 			http.Error(w, "segment too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		data, err := io.ReadAll(io.LimitReader(r.Body, maxSegmentBytes+1))
+		hasher := sha256.New()
+		data, err := io.ReadAll(io.TeeReader(io.LimitReader(r.Body, maxSegmentBytes+1), hasher))
 		if err != nil {
 			http.Error(w, "read body failed", http.StatusBadRequest)
 			return
@@ -320,7 +325,8 @@ func (s *PeerStore) ServeInternalSegment(w http.ResponseWriter, r *http.Request)
 			http.Error(w, "empty segment", http.StatusBadRequest)
 			return
 		}
-		if _, err := s.auth.VerifyRequest(r, sha256Hex(data), s.now().UTC()); err != nil {
+		actualHash := hex.EncodeToString(hasher.Sum(nil))
+		if !hmac.Equal([]byte(actualHash), []byte(declaredHash)) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}

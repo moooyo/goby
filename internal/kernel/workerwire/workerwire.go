@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"strconv"
@@ -24,6 +25,7 @@ const (
 	HeaderNonce           = "X-Goby-Nonce"
 	HeaderSignature       = "X-Goby-Signature"
 	HeaderKeyEpoch        = "X-Goby-Key-Epoch"
+	HeaderContentSHA256   = "X-Goby-Content-SHA256"
 	HeaderWorkerReason    = "X-Goby-Worker-Reason"
 	HeaderWorkerFreeSlots = "X-Goby-Worker-Free-Slots"
 
@@ -36,11 +38,19 @@ const (
 	frameFlagsShift   = 28
 	maxFrameFlags     = uint8(0x0F)
 	minSecretLen      = 32
+	nonceShards       = 32
+	nonceShardCap     = 2048
 
 	// FlagPartialChunk marks a SegmentFrame as a non-final progressive moof+mdat
 	// chunk belonging to SegmentFrame.Index. Frames without FlagPartialChunk set
 	// mark the completion of SegmentFrame.Index (with optional trailing payload).
 	FlagPartialChunk uint8 = 1 << 0
+	// FlagStreamEndOK marks an explicit clean end-of-stream terminal control frame.
+	// Receivers treat io.EOF without FlagStreamEndOK as a truncated stream error.
+	FlagStreamEndOK uint8 = 1 << 1
+	// FlagStreamError marks an explicit mid-stream failure terminal control frame
+	// carrying an error description in SegmentFrame.Data.
+	FlagStreamError uint8 = 1 << 2
 )
 
 var (
@@ -144,15 +154,26 @@ func ParseKeyRing(rawKeys string, fallbackSecret string) (KeyRing, error) {
 	}, nil
 }
 
+type nonceEntry struct {
+	nonce string
+	exp   time.Time
+}
+
+type nonceShard struct {
+	mu      sync.Mutex
+	entries map[string]time.Time
+	ring    []nonceEntry
+	head    int
+}
+
 // Authenticator enforces mutual HMAC-SHA256 signing with +-30s clock skew,
-// multi-epoch key rotation, and single-use nonce replay protection.
+// multi-epoch key rotation, and O(1) bounded sharded nonce replay protection.
 type Authenticator struct {
 	keyMu       sync.RWMutex
 	activeEpoch uint32
 	keys        map[uint32][]byte
 
-	mu     sync.Mutex
-	nonces map[string]time.Time
+	shards [nonceShards]nonceShard
 }
 
 // NewAuthenticator creates a mutual HMAC authenticator requiring a >=32-byte secret
@@ -169,8 +190,10 @@ func NewAuthenticator(secret []byte) (*Authenticator, error) {
 // NewAuthenticatorWithKeyRing creates a mutual HMAC authenticator initialized
 // with a multi-epoch key ring.
 func NewAuthenticatorWithKeyRing(ring KeyRing) (*Authenticator, error) {
-	a := &Authenticator{
-		nonces: make(map[string]time.Time),
+	a := &Authenticator{}
+	for i := range a.shards {
+		a.shards[i].entries = make(map[string]time.Time, 64)
+		a.shards[i].ring = make([]nonceEntry, nonceShardCap)
 	}
 	if err := a.Rotate(ring); err != nil {
 		return nil, err
@@ -231,7 +254,25 @@ func (a *Authenticator) SignRequest(req *http.Request, workerID string, bodyHash
 	req.Header.Set(HeaderNonce, nonce)
 	req.Header.Set(HeaderSignature, sig)
 	req.Header.Set(HeaderKeyEpoch, strconv.FormatUint(uint64(epoch), 10))
+	if bodyHashHex != "" {
+		req.Header.Set(HeaderContentSHA256, bodyHashHex)
+	} else {
+		req.Header.Del(HeaderContentSHA256)
+	}
 	return nil
+}
+
+// VerifyRequestHeaders validates the mutual HMAC-SHA256 signature, clock skew,
+// and nonce uniqueness against the caller-declared X-Goby-Content-SHA256 header
+// BEFORE reading any request body bytes. Callers reading a request body MUST
+// verify that the actual body SHA-256 hex digest matches declaredHash.
+func (a *Authenticator) VerifyRequestHeaders(req *http.Request, now time.Time) (workerID string, declaredHash string, err error) {
+	declaredHash = strings.TrimSpace(req.Header.Get(HeaderContentSHA256))
+	workerID, err = a.VerifyRequest(req, declaredHash, now)
+	if err != nil {
+		return "", "", err
+	}
+	return workerID, declaredHash, nil
 }
 
 // VerifyRequest validates HMAC signature (honoring X-Goby-Key-Epoch when present
@@ -296,20 +337,39 @@ func (a *Authenticator) VerifyRequest(req *http.Request, bodyHashHex string, now
 		return "", ErrUnauthorized
 	}
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if exp, seen := a.nonces[nonce]; seen && exp.After(now) {
-		return "", ErrReplayDetected
+	if err := a.recordNonce(nonce, now); err != nil {
+		return "", err
 	}
-	if len(a.nonces) > 4096 {
-		for k, exp := range a.nonces {
-			if !exp.After(now) {
-				delete(a.nonces, k)
-			}
+	return workerID, nil
+}
+
+func (a *Authenticator) recordNonce(nonce string, now time.Time) error {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(nonce))
+	sh := &a.shards[h.Sum32()&(nonceShards-1)]
+
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if sh.entries == nil {
+		sh.entries = make(map[string]time.Time, 64)
+		sh.ring = make([]nonceEntry, nonceShardCap)
+	}
+	if exp, seen := sh.entries[nonce]; seen && exp.After(now) {
+		return ErrReplayDetected
+	}
+	if old := sh.ring[sh.head]; old.nonce != "" {
+		if curExp, ok := sh.entries[old.nonce]; ok && curExp.Equal(old.exp) {
+			delete(sh.entries, old.nonce)
 		}
 	}
-	a.nonces[nonce] = now.Add(MaxClockSkew * 2)
-	return workerID, nil
+	exp := now.Add(MaxClockSkew * 2)
+	sh.ring[sh.head] = nonceEntry{nonce: nonce, exp: exp}
+	sh.head++
+	if sh.head >= len(sh.ring) {
+		sh.head = 0
+	}
+	sh.entries[nonce] = exp
+	return nil
 }
 
 func computeSignature(secret []byte, method, path, workerID, ts, nonce, bodyHashHex string) string {
@@ -342,6 +402,16 @@ type SegmentFrame struct {
 // complete segment or the final chunk/marker of a progressively streamed segment).
 func (f SegmentFrame) IsFinal() bool {
 	return f.Flags&FlagPartialChunk == 0
+}
+
+// IsStreamEndOK reports whether this frame is an explicit clean end-of-stream marker.
+func (f SegmentFrame) IsStreamEndOK() bool {
+	return f.Flags&FlagStreamEndOK != 0
+}
+
+// IsStreamError reports whether this frame is an explicit mid-stream error marker.
+func (f SegmentFrame) IsStreamError() bool {
+	return f.Flags&FlagStreamError != 0
 }
 
 // WriteSegmentFrame writes [4-byte signed index][4-byte flags|length][payload].

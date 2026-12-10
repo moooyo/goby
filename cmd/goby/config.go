@@ -34,6 +34,7 @@ type Config struct {
 	NodeID                 string
 	ListenAddr             string
 	PlexListenAddr         string
+	InternalListenAddr     string
 	LogLevel               string
 	MetricsToken           string
 	WebhookToken           string
@@ -213,6 +214,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		NodeID:                 nodeID,
 		ListenAddr:             listenAddr,
 		PlexListenAddr:         plexListenAddr,
+		InternalListenAddr:     strings.TrimSpace(getenv("GOBY_INTERNAL_LISTEN_ADDR")),
 		LogLevel:               logLevel,
 		MetricsToken:           strings.TrimSpace(getenv("GOBY_METRICS_TOKEN")),
 		WebhookToken:           strings.TrimSpace(getenv("GOBY_WEBHOOK_TOKEN")),
@@ -316,6 +318,9 @@ func (c Config) Validate() error {
 	case "", "debug", "info", "warn", "error":
 	default:
 		return fmt.Errorf("config: unsupported GOBY_LOG_LEVEL %q (must be debug|info|warn|error)", c.LogLevel)
+	}
+	if strings.ContainsAny(c.InternalListenAddr, "\x00\r\n") {
+		return errors.New("config: GOBY_INTERNAL_LISTEN_ADDR contains control characters")
 	}
 	if strings.ContainsAny(c.MetricsToken, "\x00\r\n") {
 		return errors.New("config: GOBY_METRICS_TOKEN contains control characters")

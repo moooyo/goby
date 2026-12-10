@@ -2,7 +2,6 @@ package apiv1
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -369,14 +368,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 	}
 	h.diagnostics.Record(playback.TraceFromPlan("native", principal.User.ID, principal.SessionID, detail.ID, desc, plan, planDur, now))
 
-	claims := ticket.Claims{
-		UserID:        principal.User.ID,
-		SessionID:     principal.SessionID,
-		AssetID:       asset.ID,
-		MediaRevision: asset.MediaRevision,
-		PolicyVersion: principal.User.PolicyVersion,
-		AllowedPrefix: fmt.Sprintf("/media/v1/assets/%d/", asset.ID),
-	}
+	claims := buildPlaybackTicketClaims(principal, asset.ID, asset.MediaRevision, plan)
 	tok, _, err := h.mediaPlane.MintAssetTicket(claims, h.ticketTTL)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "ticket_sign_failed", "failed to sign media ticket")
@@ -507,7 +499,7 @@ func (h *Handler) handlePlaybackProgress(w http.ResponseWriter, r *http.Request,
 	}
 	if h.catalog != nil {
 		access := userAccessFromPrincipal(principal)
-		if _, err := h.catalog.GetItemSummary(r.Context(), access, req.ItemID); errors.Is(err, catalog.ErrForbidden) {
+		if _, err := h.catalog.GetItemSummary(r.Context(), access, req.ItemID); err != nil {
 			writeCatalogError(w, err)
 			return
 		}
@@ -541,11 +533,11 @@ func (h *Handler) handlePlaybackStop(w http.ResponseWriter, r *http.Request, pri
 	if h.catalog != nil {
 		access := userAccessFromPrincipal(principal)
 		sum, err := h.catalog.GetItemSummary(r.Context(), access, req.ItemID)
-		if errors.Is(err, catalog.ErrForbidden) {
+		if err != nil {
 			writeCatalogError(w, err)
 			return
 		}
-		if err == nil && durationMS <= 0 {
+		if durationMS <= 0 {
 			durationMS = sum.DurationMS
 		}
 	}
@@ -785,6 +777,37 @@ func isFontAttachment(filename, mimeType string) bool {
 	default:
 		return false
 	}
+}
+
+func buildPlaybackTicketClaims(principal identity.Principal, assetID int64, mediaRev int32, plan playback.MediaPlan) ticket.Claims {
+	claims := ticket.Claims{
+		UserID:         principal.User.ID,
+		SessionID:      principal.SessionID,
+		AssetID:        assetID,
+		MediaRevision:  mediaRev,
+		PolicyVersion:  principal.User.PolicyVersion,
+		AllowedPrefix:  fmt.Sprintf("/media/v1/assets/%d/", assetID),
+		AllowDirect:    plan.Tier == playback.TierDirectPlay || principal.User.AllowDownload,
+		AllowTranscode: principal.User.AllowTranscode && plan.Tier != playback.TierDirectPlay,
+		AllowDownload:  principal.User.AllowDownload,
+	}
+	switch plan.Tier {
+	case playback.TierWindowTranscode:
+		claims.MaxVideoWidth = plan.TargetWidth
+		claims.MaxVideoHeight = plan.TargetHeight
+		claims.MaxBitrateBPS = plan.TargetBitrateBPS
+		if principal.User.MaxBitrateBPS > 0 && (claims.MaxBitrateBPS == 0 || principal.User.MaxBitrateBPS < claims.MaxBitrateBPS) {
+			claims.MaxBitrateBPS = principal.User.MaxBitrateBPS
+		}
+		if plan.SubtitleDelivery == playback.SubtitleBurnIn {
+			claims.AllowedProfile = plan.ProfileHash
+		}
+	case playback.TierDemuxedHybrid, playback.TierCMAFRemux:
+		claims.MaxVideoWidth = plan.TargetWidth
+		claims.MaxVideoHeight = plan.TargetHeight
+		claims.MaxBitrateBPS = principal.User.MaxBitrateBPS
+	}
+	return claims
 }
 
 func buildStreamURL(assetID int64, plan playback.MediaPlan, signedTicket string) string {

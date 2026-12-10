@@ -209,10 +209,11 @@ func TestComputeOwnerRouting3NodeNonStickyChaos(t *testing.T) {
 
 	// Mint a single playback ticket valid across all 3 homogeneous nodes.
 	tok, _, err := nodes[0].MediaPlane().MintAssetTicket(ticket.Claims{
-		SessionID:     42,
-		UserID:        7,
-		AssetID:       assetID,
-		MediaRevision: mediaRev,
+		SessionID:      42,
+		UserID:         7,
+		AssetID:        assetID,
+		MediaRevision:  mediaRev,
+		AllowTranscode: true,
 	}, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("MintAssetTicket: %v", err)
@@ -905,11 +906,12 @@ func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
 	defer peerSrv.Close()
 
 	tok, _, err := signer.Sign(ticket.Claims{
-		UserID:        1,
-		SessionID:     42,
-		AssetID:       assetID,
-		MediaRevision: mediaRev,
-		AllowedPrefix: fmt.Sprintf("/media/v1/assets/%d/", assetID),
+		UserID:         1,
+		SessionID:      42,
+		AssetID:        assetID,
+		MediaRevision:  mediaRev,
+		AllowedPrefix:  fmt.Sprintf("/media/v1/assets/%d/", assetID),
+		AllowTranscode: true,
 	}, time.Now().UTC(), time.Minute)
 	if err != nil {
 		t.Fatalf("signer.Sign: %v", err)
@@ -1018,5 +1020,22 @@ func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
 	}
 	if _, cerr := peerCache.Get(ctx, seg1Key); cerr == nil {
 		t.Fatal("aborted mid-segment response polluted peer local cache!")
+	}
+
+	// End-to-end HTTP check: when Compute Owner sends X-Goby-Compute-Error trailer
+	// mid-stream, the edge mediaplane handler MUST abort the client HTTP response
+	// (no clean chunked EOF) and send Cache-Control: no-store.
+	abortResp, err := peerSrv.Client().Get(fmt.Sprintf("%s/media/v1/assets/%d/transcode/%s/seg/1.m4s?%s=%s",
+		peerSrv.URL, assetID, profileHash, ticket.QueryParam, tok))
+	if err != nil {
+		t.Fatalf("HTTP GET aborted seg1: %v", err)
+	}
+	if cc := abortResp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("edge cold stream Cache-Control = %q, want no-store", cc)
+	}
+	_, httpReadErr := io.ReadAll(abortResp.Body)
+	_ = abortResp.Body.Close()
+	if httpReadErr == nil {
+		t.Fatal("expected edge HTTP client read error when Compute Owner aborted mid-stream, got clean EOF")
 	}
 }

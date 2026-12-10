@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -201,6 +205,89 @@ func TestSeccompAMDProfileHardened(t *testing.T) {
 			if forbidden[name] {
 				t.Errorf("deploy/oci/seccomp.amd.json must not allow dangerous syscall %q", name)
 			}
+		}
+	}
+}
+
+func TestMaterializeBurnSubtitleBoundedLRUEviction(t *testing.T) {
+	ctx := context.Background()
+	blobs := blob.NewMemoryStore()
+	cacheDir := t.TempDir()
+
+	curTime := time.Unix(1_730_000_000, 0).UTC()
+	adapter := &schedulerTranscodeAdapter{
+		blobs:           blobs,
+		burnSubDir:      cacheDir,
+		burnSubMaxBytes: 500,
+		burnSubMaxFiles: 3,
+		now:             func() time.Time { return curTime },
+	}
+
+	putSub := func(idx int, size int) mediaplane.SubtitleMeta {
+		payload := bytes.Repeat([]byte{byte('a' + idx)}, size)
+		k, _, err := blobs.Put(ctx, bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("blobs.Put[%d]: %v", idx, err)
+		}
+		return mediaplane.SubtitleMeta{Index: idx, Codec: "srt", BlobKey: k}
+	}
+
+	// Materialize 4 subtitles of 150 bytes each (total 600 > 500 byte cap, 4 > 3 file cap).
+	subs := make([]mediaplane.SubtitleMeta, 4)
+	paths := make([]string, 4)
+	for i := 0; i < 4; i++ {
+		subs[i] = putSub(i, 150)
+		curTime = curTime.Add(time.Minute)
+		p, err := adapter.materializeBurnSubtitle(ctx, subs, i)
+		if err != nil {
+			t.Fatalf("materialize[%d]: %v", i, err)
+		}
+		paths[i] = p
+		// Touch sub[0] right after sub[1] so sub[1] becomes the LRU victim instead of sub[0].
+		if i == 1 {
+			curTime = curTime.Add(time.Minute)
+			if _, err := adapter.materializeBurnSubtitle(ctx, subs, 0); err != nil {
+				t.Fatalf("touch sub[0]: %v", err)
+			}
+		}
+	}
+
+	// Verify directory strictly obeys both maxFiles (<=3) and maxBytes (<=500).
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	var totalBytes int64
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			t.Fatalf("Info: %v", err)
+		}
+		totalBytes += info.Size()
+	}
+	if len(entries) > 3 {
+		t.Fatalf("burn-sub cache file count = %d, want <= 3", len(entries))
+	}
+	if totalBytes > 500 {
+		t.Fatalf("burn-sub cache total bytes = %d, want <= 500", totalBytes)
+	}
+	// sub[1] was the oldest untouched file and must have been evicted; sub[3] must remain.
+	if _, err := os.Stat(paths[1]); !os.IsNotExist(err) {
+		t.Fatalf("expected LRU victim sub[1] (%s) to be evicted", paths[1])
+	}
+	if _, err := os.Stat(paths[3]); err != nil {
+		t.Fatalf("expected newest sub[3] (%s) to remain: %v", paths[3], err)
+	}
+
+	// Oversized single subtitle (> maxBytes) must be rejected without leaving tmp files.
+	oversized := putSub(9, 600)
+	if _, err := adapter.materializeBurnSubtitle(ctx, []mediaplane.SubtitleMeta{oversized}, 9); err == nil {
+		t.Fatal("expected error for subtitle exceeding burnSubMaxBytes")
+	}
+	entriesAfter, _ := os.ReadDir(cacheDir)
+	for _, e := range entriesAfter {
+		if filepath.Ext(e.Name()) == ".tmp" {
+			t.Fatalf("leaked temp file after oversized subtitle rejection: %s", e.Name())
 		}
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -336,7 +337,11 @@ func (r *computeRouter) forwardToOwnerStream(
 		}
 
 		if trailerErr := strings.TrimSpace(resp.Trailer.Get(headerComputeError)); trailerErr != "" {
-			r.ring.RecordSuccess(ownerURL)
+			if trailerErr == computeErrorAborted {
+				r.ring.RecordFailure(ownerURL)
+			} else {
+				r.ring.RecordSuccess(ownerURL)
+			}
 			settled = true
 			return wroteAny, mapComputeTrailerError(trailerErr), nil
 		}
@@ -443,11 +448,10 @@ func (r *computeRouter) ServeInternalComputeSegment(w http.ResponseWriter, req *
 		return
 	}
 
-	// Fast-reject unauthenticated callers before reading the request body.
-	if req.Header.Get(workerwire.HeaderWorkerID) == "" ||
-		req.Header.Get(workerwire.HeaderTimestamp) == "" ||
-		req.Header.Get(workerwire.HeaderNonce) == "" ||
-		req.Header.Get(workerwire.HeaderSignature) == "" {
+	// Verify mutual HMAC over headers (including declared X-Goby-Content-SHA256)
+	// BEFORE reading any request body bytes to prevent unauthenticated memory DoS.
+	_, declaredHash, err := r.auth.VerifyRequestHeaders(req, r.nowTime())
+	if err != nil || declaredHash == "" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -465,7 +469,7 @@ func (r *computeRouter) ServeInternalComputeSegment(w http.ResponseWriter, req *
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	if _, err := r.auth.VerifyRequest(req, sha256HexBytes(rawBody), r.nowTime()); err != nil {
+	if !hmac.Equal([]byte(sha256HexBytes(rawBody)), []byte(declaredHash)) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -508,6 +512,7 @@ func (r *computeRouter) ServeInternalComputeSegment(w http.ResponseWriter, req *
 		}
 		if !headersWritten {
 			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Trailer", headerComputeError)
 			w.WriteHeader(http.StatusOK)
 			headersWritten = true

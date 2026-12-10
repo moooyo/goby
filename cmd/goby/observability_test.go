@@ -89,8 +89,8 @@ func TestObservabilityStructuredAccessLogRedactionAndHealthzSuppression(t *testi
 	}
 	logBuf.Reset()
 
-	// 3. Sensitive query params (ticket, api_key, X-Plex-Token, token) are redacted to [REDACTED].
-	req := httptest.NewRequest(http.MethodGet, "/media/v1/blobs/abc?ticket=secret1&api_key=secret2&X-Plex-Token=secret3&token=secret4&limit=25", nil)
+	// 3. Sensitive query params (ticket, api_key, ApiKey, X-Plex-Token, token) are redacted to [REDACTED].
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/blobs/abc?ticket=secret1&api_key=secret2&ApiKey=secret5&X-Plex-Token=secret3&token=secret4&limit=25", nil)
 	req.RemoteAddr = "10.0.0.5:54321"
 	req.Header.Set("X-Request-Id", "req-redact-1")
 	rec := httptest.NewRecorder()
@@ -107,12 +107,12 @@ func TestObservabilityStructuredAccessLogRedactionAndHealthzSuppression(t *testi
 		t.Fatalf("unexpected access log metrics/metadata: %+v", entry)
 	}
 	q, _ := entry["query"].(string)
-	for _, secret := range []string{"secret1", "secret2", "secret3", "secret4"} {
+	for _, secret := range []string{"secret1", "secret2", "secret3", "secret4", "secret5"} {
 		if strings.Contains(q, secret) {
 			t.Fatalf("access log leaked secret %q in query %q", secret, q)
 		}
 	}
-	wantQuery := "ticket=[REDACTED]&api_key=[REDACTED]&X-Plex-Token=[REDACTED]&token=[REDACTED]&limit=25"
+	wantQuery := "ticket=[REDACTED]&api_key=[REDACTED]&ApiKey=[REDACTED]&X-Plex-Token=[REDACTED]&token=[REDACTED]&limit=25"
 	if q != wantQuery {
 		t.Fatalf("redacted query = %q, want %q", q, wantQuery)
 	}

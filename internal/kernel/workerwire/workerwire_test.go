@@ -234,3 +234,94 @@ func TestPartialChunkFrameRoundTrip(t *testing.T) {
 		t.Fatalf("expected EOF, got %v", err)
 	}
 }
+
+func TestTerminalControlFramesRoundTrip(t *testing.T) {
+	var buf bytes.Buffer
+	framesIn := []SegmentFrame{
+		{Index: -1, Data: []byte("init")},
+		{Index: 0, Flags: 0, Data: []byte("seg0")},
+		{Index: -1, Flags: FlagStreamEndOK},
+		{Index: -1, Flags: FlagStreamError, Data: []byte("ffmpeg exited with code 1")},
+	}
+	for _, f := range framesIn {
+		if err := WriteSegmentFrame(&buf, f); err != nil {
+			t.Fatalf("WriteSegmentFrame(%+v): %v", f, err)
+		}
+	}
+
+	for i, want := range framesIn {
+		got, err := ReadSegmentFrame(&buf)
+		if err != nil {
+			t.Fatalf("ReadSegmentFrame[%d]: %v", i, err)
+		}
+		if got.Index != want.Index || got.Flags != want.Flags || string(got.Data) != string(want.Data) {
+			t.Fatalf("frame[%d] = %+v, want %+v", i, got, want)
+		}
+		if got.IsStreamEndOK() != (want.Flags&FlagStreamEndOK != 0) {
+			t.Fatalf("frame[%d].IsStreamEndOK() = %v", i, got.IsStreamEndOK())
+		}
+		if got.IsStreamError() != (want.Flags&FlagStreamError != 0) {
+			t.Fatalf("frame[%d].IsStreamError() = %v", i, got.IsStreamError())
+		}
+	}
+	if _, err := ReadSegmentFrame(&buf); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF, got %v", err)
+	}
+}
+
+func TestVerifyRequestHeadersAndBoundedNonceEviction(t *testing.T) {
+	auth, err := NewAuthenticator(bytes.Repeat([]byte("k"), 32))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	// SignRequest attaches X-Goby-Content-SHA256 and VerifyRequestHeaders validates it pre-body.
+	req, _ := http.NewRequest(http.MethodPut, "http://peer:8096/internal/v1/segments/1/1/p/v/0", nil)
+	const digest = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	if err := auth.SignRequest(req, "node-a", digest, now); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+	if got := req.Header.Get(HeaderContentSHA256); got != digest {
+		t.Fatalf("HeaderContentSHA256 = %q, want %q", got, digest)
+	}
+
+	// Tampering with declared digest before verification must fail HMAC check.
+	tampered := req.Clone(req.Context())
+	tampered.Header.Set(HeaderContentSHA256, strings.Repeat("0", 64))
+	if _, _, err := auth.VerifyRequestHeaders(tampered, now); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("VerifyRequestHeaders(tampered) = %v, want ErrUnauthorized", err)
+	}
+
+	wid, gotDigest, err := auth.VerifyRequestHeaders(req, now)
+	if err != nil || wid != "node-a" || gotDigest != digest {
+		t.Fatalf("VerifyRequestHeaders = (%q, %q, %v)", wid, gotDigest, err)
+	}
+	if _, _, err := auth.VerifyRequestHeaders(req, now); !errors.Is(err, ErrReplayDetected) {
+		t.Fatalf("replay VerifyRequestHeaders = %v, want ErrReplayDetected", err)
+	}
+
+	// Insert > 8,192 unique nonces within the skew window and verify each shard stays bounded <= nonceShardCap.
+	for i := 0; i < 8500; i++ {
+		r, _ := http.NewRequest(http.MethodGet, "http://peer:8096/internal/v1/segments/1/1/p/v/0", nil)
+		if err := auth.SignRequest(r, "node-a", "", now); err != nil {
+			t.Fatalf("SignRequest[%d]: %v", i, err)
+		}
+		if _, err := auth.VerifyRequest(r, "", now); err != nil {
+			t.Fatalf("VerifyRequest[%d]: %v", i, err)
+		}
+	}
+	total := 0
+	for i := range auth.shards {
+		auth.shards[i].mu.Lock()
+		n := len(auth.shards[i].entries)
+		auth.shards[i].mu.Unlock()
+		if n > nonceShardCap {
+			t.Fatalf("shard[%d] len=%d exceeds nonceShardCap=%d", i, n, nonceShardCap)
+		}
+		total += n
+	}
+	if total == 0 || total > nonceShards*nonceShardCap {
+		t.Fatalf("unexpected total cached nonces=%d", total)
+	}
+}

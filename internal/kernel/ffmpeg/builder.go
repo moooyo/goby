@@ -8,7 +8,7 @@ import (
 
 const (
 	cmafMovFlags        = "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont"
-	cmafChunkedMovFlags = "empty_moov+delay_moov+default_base_moof+frag_discont"
+	cmafChunkedMovFlags = "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont"
 	progressiveMovFlags = "frag_keyframe+empty_moov+delay_moov+default_base_moof"
 )
 
@@ -133,6 +133,9 @@ func BuildWindowCMAFArgs(spec WindowTranscodeSpec) ([]string, error) {
 		TargetBitDepth:   dstDepth,
 		BurnSubtitle:     burnAny,
 	})
+	if hdr == HDRDolbyVision && !preserveHDR && sel.Filter != BackendVulkan {
+		return nil, invalidSpec("dolby vision tone-mapping requires vulkan libplacebo filter (software zscale corrupts IPTPQc2 DoVi)")
+	}
 
 	args := []string{
 		"-hide_banner",
@@ -289,6 +292,9 @@ func BuildProgressiveArgs(spec ProgressiveSpec) ([]string, error) {
 			TargetBitDepth:   dstDepth,
 			BurnSubtitle:     spec.BurnSubtitlePath != "",
 		})
+		if hdr == HDRDolbyVision && sel.Filter != BackendVulkan {
+			return nil, invalidSpec("dolby vision tone-mapping requires vulkan libplacebo filter (software zscale corrupts IPTPQc2 DoVi)")
+		}
 	}
 
 	args := []string{
@@ -678,7 +684,7 @@ func buildVideoFilterParts(sel BackendSelection, p videoFilterParams) (pre []str
 		if p.SourceInterlaced {
 			pre = append(pre, "bwdif=mode=send_frame:parity=auto:deint=all")
 		}
-		if toneMapHDR {
+		if toneMapHDR && p.SourceHDR != HDRDolbyVision {
 			transferIn := "smpte2084"
 			if p.SourceHDR == HDRHLG {
 				transferIn = "arib-std-b67"

@@ -61,13 +61,24 @@ func (s *Service) authorizeAssetRequest(r *http.Request) (ticket.Claims, int64, 
 	if claims.AssetID != assetID {
 		return ticket.Claims{}, 0, ErrForbidden
 	}
+	if claims.MediaRevision > 0 && s.assets != nil {
+		if meta, _, rErr := s.resolveAsset(r.Context(), assetID); rErr == nil {
+			if revErr := validateTicketAssetRevision(claims, meta); revErr != nil {
+				return ticket.Claims{}, 0, revErr
+			}
+		}
+	}
 	return claims, assetID, nil
 }
 
 func (s *Service) handleDirect(w http.ResponseWriter, r *http.Request) {
-	_, assetID, err := s.authorizeAssetRequest(r)
+	claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
+		return
+	}
+	if !claims.AllowDirect {
+		writeError(w, ErrForbidden)
 		return
 	}
 	if err := s.ServeDirect(r.Context(), w, r, assetID); err != nil {
@@ -76,24 +87,24 @@ func (s *Service) handleDirect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleRemuxMaster(w http.ResponseWriter, r *http.Request) {
-	_, assetID, err := s.authorizeAssetRequest(r)
+	claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	if err := s.ServeRemuxMaster(r.Context(), w, r, assetID, r.URL.RawQuery); err != nil {
+	if err := s.ServeRemuxMaster(withRequestClaims(r.Context(), claims), w, r, assetID, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleRemuxPlaylist(w http.ResponseWriter, r *http.Request) {
-	_, assetID, err := s.authorizeAssetRequest(r)
+	claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	track := r.PathValue("track")
-	if err := s.ServeRemuxPlaylist(r.Context(), w, r, assetID, track, r.URL.RawQuery); err != nil {
+	if err := s.ServeRemuxPlaylist(withRequestClaims(r.Context(), claims), w, r, assetID, track, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}
 }
@@ -168,24 +179,32 @@ func (s *Service) handleRemuxTSSegment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleHybridMaster(w http.ResponseWriter, r *http.Request) {
-	_, assetID, err := s.authorizeAssetRequest(r)
+	claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	profile := r.PathValue("profile")
-	if err := s.ServeHybridMaster(r.Context(), w, r, assetID, profile, r.URL.RawQuery); err != nil {
+	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.ServeHybridMaster(withRequestClaims(r.Context(), claims), w, r, assetID, profile, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleHybridAudioPlaylist(w http.ResponseWriter, r *http.Request) {
-	_, assetID, err := s.authorizeAssetRequest(r)
+	claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	profile := r.PathValue("profile")
+	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
+		writeError(w, err)
+		return
+	}
 	track := r.PathValue("track")
 	if err := s.ServeHybridAudioPlaylist(r.Context(), w, r, assetID, profile, track, r.URL.RawQuery); err != nil {
 		writeError(w, err)
@@ -224,24 +243,32 @@ func (s *Service) handleHybridAudioSegment(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Service) handleTranscodeMaster(w http.ResponseWriter, r *http.Request) {
-	_, assetID, err := s.authorizeAssetRequest(r)
+	claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	profile := r.PathValue("profile")
+	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
+		writeError(w, err)
+		return
+	}
 	if err := s.ServeTranscodeMaster(r.Context(), w, r, assetID, profile, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}
 }
 
 func (s *Service) handleTranscodePlaylist(w http.ResponseWriter, r *http.Request) {
-	_, assetID, err := s.authorizeAssetRequest(r)
+	claims, assetID, err := s.authorizeAssetRequest(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	profile := r.PathValue("profile")
+	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
+		writeError(w, err)
+		return
+	}
 	if err := s.ServeTranscodePlaylist(r.Context(), w, r, assetID, profile, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}

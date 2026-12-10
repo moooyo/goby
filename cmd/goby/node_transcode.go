@@ -40,6 +40,14 @@ func (e poolBusyError) Unwrap() error          { return e.err }
 func (e poolBusyError) PoolExhausted() bool    { return true }
 func (e poolBusyError) RetryAfterSeconds() int { return e.retryAfterSec }
 
+const (
+	defaultBurnSubMaxBytes int64 = 16 << 20 // 16 MiB cap so 64 MiB OCI tmpfs cannot be exhausted
+	defaultBurnSubMaxFiles       = 64
+	staleBurnSubTmpAge           = 5 * time.Minute
+)
+
+var globalBurnSubMu sync.Mutex
+
 type schedulerTranscodeAdapter struct {
 	scheduler     *compute.Scheduler
 	blobs         blob.Store
@@ -48,6 +56,10 @@ type schedulerTranscodeAdapter struct {
 	signer        *ticket.Signer
 	now           func() time.Time
 	computeRouter *computeRouter
+
+	burnSubDir      string
+	burnSubMaxBytes int64
+	burnSubMaxFiles int
 
 	hwMu    sync.RWMutex
 	localHW ffmpeg.HardwareMatrix
@@ -184,6 +196,8 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 		claims.AssetID = req.Asset.AssetID
 		claims.MediaRevision = req.Asset.MediaRevision
 		claims.AllowedPrefix = fmt.Sprintf("/media/v1/assets/%d/", req.Asset.AssetID)
+		claims.AllowDirect = true
+		claims.AllowTranscode = false
 		if tok, _, err := a.signer.Sign(claims, now, ticket.InternalTTL); err == nil {
 			segReq.SourceRangeURL = fmt.Sprintf("%s/media/v1/assets/%d/direct?%s=%s",
 				a.internalURL, req.Asset.AssetID, ticket.QueryParam, url.QueryEscape(tok))
@@ -362,14 +376,35 @@ func (a *schedulerTranscodeAdapter) materializeBurnSubtitle(ctx context.Context,
 		return "", nil
 	}
 
-	dir := filepath.Join(os.TempDir(), "goby-burn-subs")
+	dir := a.burnSubDir
+	if dir == "" {
+		dir = filepath.Join(os.TempDir(), "goby-burn-subs")
+	}
+	maxBytes := a.burnSubMaxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultBurnSubMaxBytes
+	}
+	maxFiles := a.burnSubMaxFiles
+	if maxFiles <= 0 {
+		maxFiles = defaultBurnSubMaxFiles
+	}
+
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	dst := filepath.Join(dir, target.BlobKey+ext)
+
+	globalBurnSubMu.Lock()
 	if _, err := os.Stat(dst); err == nil {
+		touchNow := time.Now()
+		if a.now != nil {
+			touchNow = a.now()
+		}
+		_ = os.Chtimes(dst, touchNow, touchNow)
+		globalBurnSubMu.Unlock()
 		return dst, nil
 	}
+	globalBurnSubMu.Unlock()
 
 	rc, _, err := a.blobs.Get(ctx, target.BlobKey)
 	if err != nil {
@@ -382,15 +417,25 @@ func (a *schedulerTranscodeAdapter) materializeBurnSubtitle(ctx context.Context,
 		return "", err
 	}
 	tmpName := tmp.Name()
-	if _, err := io.Copy(tmp, rc); err != nil {
+	written, copyErr := io.Copy(tmp, io.LimitReader(rc, maxBytes+1))
+	if copyErr != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return "", err
+		return "", copyErr
+	}
+	if written > maxBytes {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return "", fmt.Errorf("subtitle blob %s exceeds burn-in cache cap (%d > %d bytes)", target.BlobKey, written, maxBytes)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
 		return "", err
 	}
+
+	globalBurnSubMu.Lock()
+	defer globalBurnSubMu.Unlock()
+
 	if err := os.Rename(tmpName, dst); err != nil {
 		_ = os.Remove(tmpName)
 		if _, statErr := os.Stat(dst); statErr == nil {
@@ -398,7 +443,76 @@ func (a *schedulerTranscodeAdapter) materializeBurnSubtitle(ctx context.Context,
 		}
 		return "", err
 	}
+	touchNow := time.Now()
+	if a.now != nil {
+		touchNow = a.now()
+	}
+	_ = os.Chtimes(dst, touchNow, touchNow)
+	evictBurnSubCacheLocked(dir, dst, maxBytes, maxFiles, touchNow)
 	return dst, nil
+}
+
+type burnSubCacheFile struct {
+	path    string
+	size    int64
+	modTime time.Time
+}
+
+func evictBurnSubCacheLocked(dir, keepPath string, maxBytes int64, maxFiles int, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	files := make([]burnSubCacheFile, 0, len(entries))
+	var totalBytes int64
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		fullPath := filepath.Join(dir, entry.Name())
+		info, statErr := entry.Info()
+		if statErr != nil {
+			continue
+		}
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			if now.Sub(info.ModTime()) > staleBurnSubTmpAge {
+				_ = os.Remove(fullPath)
+			}
+			continue
+		}
+		sz := info.Size()
+		if sz < 0 {
+			sz = 0
+		}
+		totalBytes += sz
+		files = append(files, burnSubCacheFile{
+			path:    fullPath,
+			size:    sz,
+			modTime: info.ModTime(),
+		})
+	}
+	if totalBytes <= maxBytes && len(files) <= maxFiles {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if !files[i].modTime.Equal(files[j].modTime) {
+			return files[i].modTime.Before(files[j].modTime)
+		}
+		return files[i].path < files[j].path
+	})
+	remaining := len(files)
+	for _, f := range files {
+		if totalBytes <= maxBytes && remaining <= maxFiles {
+			break
+		}
+		if f.path == keepPath {
+			continue
+		}
+		if err := os.Remove(f.path); err == nil || os.IsNotExist(err) {
+			totalBytes -= f.size
+			remaining--
+		}
+	}
 }
 
 func (a *schedulerTranscodeAdapter) ServeProgressive(

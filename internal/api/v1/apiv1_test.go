@@ -1198,3 +1198,80 @@ func TestPlaybackSessionGridInterlacedAndFontURLs(t *testing.T) {
 		}
 	}
 }
+
+func TestPlaybackSessionTicketGrantsAndProgressNotFound(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	// Create a capped user: AllowTranscode=true, AllowDownload=false, MaxBitrateBPS=4_000_000.
+	allowTC := true
+	if _, err := env.idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "capped",
+		Password:         "capped-password",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowDownload:    false,
+		MaxBitrateBPS:    4_000_000,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser(capped): %v", err)
+	}
+	cappedTok, _, err := env.idSvc.Authenticate(ctx, "capped", "capped-password", "Web", "dev-cap", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate(capped): %v", err)
+	}
+
+	// Bootstrap Tier 3 session (asset 501 is 8 Mbps, user cap is 4 Mbps).
+	sessRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/playback/sessions", cappedTok, map[string]any{
+		"item_id":  101,
+		"asset_id": 501,
+		"client": map[string]any{
+			"containers":   []string{"mp4"},
+			"video_codecs": []string{"h264"},
+			"audio_codecs": []string{"aac"},
+		},
+	})
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("bootstrap capped session status=%d body=%s", sessRec.Code, sessRec.Body.String())
+	}
+	var sess apiv1.PlaybackSessionResponse
+	if err := json.Unmarshal(sessRec.Body.Bytes(), &sess); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+	if sess.Tier != playback.TierWindowTranscode {
+		t.Fatalf("expected TierWindowTranscode, got %s", sess.Tier)
+	}
+
+	// Ticket MUST block /direct bypass (AllowDirect=false) and forged higher-bitrate rung (20 Mbps).
+	directRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(directRec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/501/direct?ticket="+sess.Ticket, nil))
+	if directRec.Code != http.StatusForbidden {
+		t.Fatalf("capped transcode ticket /direct status=%d, want 403", directRec.Code)
+	}
+	forged20M := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label: "2160p-20m", VideoCodec: "hevc", AudioCodec: "aac",
+		TargetWidth: 3840, TargetHeight: 2160, VideoBitrateBPS: 20_000_000,
+		AudioChannels: 2, TargetBitDepth: 10, SelectedAudioIdx: 1, BurnSubtitleIdx: -1,
+	})
+	forgedRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(forgedRec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/501/transcode/"+forged20M+"/main.m3u8?ticket="+sess.Ticket, nil))
+	if forgedRec.Code != http.StatusForbidden {
+		t.Fatalf("forged 20M profile status=%d, want 403", forgedRec.Code)
+	}
+
+	// Valid planned StreamURL returns 200 OK.
+	okRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(okRec, httptest.NewRequest(http.MethodGet, sess.StreamURL, nil))
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("planned StreamURL %s status=%d, want 200 (body=%s)", sess.StreamURL, okRec.Code, okRec.Body.String())
+	}
+
+	// POST /api/v1/playback/progress for a non-existent item MUST return 404 Not Found.
+	notFoundRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/playback/progress", cappedTok, map[string]any{
+		"item_id":     999999,
+		"position_ms": 10_000,
+	})
+	if notFoundRec.Code != http.StatusNotFound {
+		t.Fatalf("progress for missing item status=%d, want 404 (body=%s)", notFoundRec.Code, notFoundRec.Body.String())
+	}
+}

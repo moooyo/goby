@@ -269,3 +269,59 @@ func TestVerifyPathEvictsExpiredCacheEntry(t *testing.T) {
 		t.Fatalf("expired entry remained in cache: entries=%d order=%d", afterEntries, afterOrder)
 	}
 }
+
+func TestTicketClaimsGrantFieldsRoundTripAndValidation(t *testing.T) {
+	signer, err := NewSigner(KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte(strings.Repeat("g", 32))},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	now := time.Unix(1_730_000_000, 0).UTC()
+
+	want := Claims{
+		UserID:         7,
+		SessionID:      88,
+		AssetID:        101,
+		MediaRevision:  3,
+		PolicyVersion:  2,
+		AllowedPrefix:  "/media/v1/assets/101/",
+		AllowDirect:    false,
+		AllowTranscode: true,
+		AllowDownload:  false,
+		MaxVideoWidth:  1920,
+		MaxVideoHeight: 1080,
+		MaxBitrateBPS:  4_000_000,
+		AllowedProfile: "1080p-h264-aac-1920x1080-b4000-c2-d8-tm0-a1-sn",
+	}
+	tok, _, err := signer.Sign(want, now, time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	got, err := signer.VerifyPath(tok, "/media/v1/assets/101/transcode/"+want.AllowedProfile+"/seg/0.m4s", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("VerifyPath: %v", err)
+	}
+	if got.AllowDirect != want.AllowDirect ||
+		got.AllowTranscode != want.AllowTranscode ||
+		got.AllowDownload != want.AllowDownload ||
+		got.MaxVideoWidth != want.MaxVideoWidth ||
+		got.MaxVideoHeight != want.MaxVideoHeight ||
+		got.MaxBitrateBPS != want.MaxBitrateBPS ||
+		got.AllowedProfile != want.AllowedProfile {
+		t.Fatalf("round-trip grant mismatch: got=%+v want=%+v", got, want)
+	}
+
+	// Reject negative grant bounds and unsafe AllowedProfile characters.
+	for _, bad := range []Claims{
+		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", MaxVideoWidth: -1},
+		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", MaxVideoHeight: -1},
+		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", MaxBitrateBPS: -100},
+		{UserID: 1, AssetID: 1, AllowedPrefix: "/media/v1/assets/1/", AllowedProfile: "../evil"},
+	} {
+		if _, _, err := signer.Sign(bad, now, time.Minute); !errors.Is(err, ErrInvalidTicket) {
+			t.Fatalf("Sign(%+v) = %v, want ErrInvalidTicket", bad, err)
+		}
+	}
+}

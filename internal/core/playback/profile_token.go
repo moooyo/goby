@@ -122,19 +122,21 @@ func DecodeProfileToken(token string) (ProfileSpec, bool) {
 	}
 
 	vcodec := parts[1]
-	if !isAlphaNumLower(vcodec) {
-		return ProfileSpec{}, false
-	}
-	if vcodec == "none" {
+	switch vcodec {
+	case "none":
 		vcodec = ""
+	case "h264", "hevc", "av1", "vp9":
+	default:
+		return ProfileSpec{}, false
 	}
 
 	acodec := parts[2]
-	if !isAlphaNumLower(acodec) {
-		return ProfileSpec{}, false
-	}
-	if acodec == "none" {
+	switch acodec {
+	case "none":
 		acodec = ""
+	case "aac", "opus", "copy":
+	default:
+		return ProfileSpec{}, false
 	}
 
 	wStr, hStr, ok := strings.Cut(parts[3], "x")
@@ -142,11 +144,14 @@ func DecodeProfileToken(token string) (ProfileSpec, bool) {
 		return ProfileSpec{}, false
 	}
 	w, err := strconv.Atoi(wStr)
-	if err != nil || w < 0 || w > 16384 {
+	if err != nil || w < 0 || w > 8192 || w%2 != 0 {
 		return ProfileSpec{}, false
 	}
 	h, err := strconv.Atoi(hStr)
-	if err != nil || h < 0 || h > 16384 {
+	if err != nil || h < 0 || h > 8192 || h%2 != 0 {
+		return ProfileSpec{}, false
+	}
+	if (w == 0) != (h == 0) {
 		return ProfileSpec{}, false
 	}
 
@@ -155,7 +160,7 @@ func DecodeProfileToken(token string) (ProfileSpec, bool) {
 		return ProfileSpec{}, false
 	}
 	kbps, err := strconv.ParseInt(bRaw, 10, 64)
-	if err != nil || kbps < 0 || kbps > 500_000 {
+	if err != nil || kbps < 0 || kbps > 200_000 || (kbps > 0 && kbps < 64) {
 		return ProfileSpec{}, false
 	}
 
@@ -164,7 +169,7 @@ func DecodeProfileToken(token string) (ProfileSpec, bool) {
 		return ProfileSpec{}, false
 	}
 	ch, err := strconv.Atoi(cRaw)
-	if err != nil || ch < 0 || ch > 32 {
+	if err != nil || ch < 0 || ch > 8 {
 		return ProfileSpec{}, false
 	}
 
@@ -173,7 +178,10 @@ func DecodeProfileToken(token string) (ProfileSpec, bool) {
 		return ProfileSpec{}, false
 	}
 	bd, err := strconv.Atoi(dRaw)
-	if err != nil || (bd != 8 && bd != 10 && bd != 12) {
+	if err != nil || (bd != 8 && bd != 10) {
+		return ProfileSpec{}, false
+	}
+	if vcodec == "h264" && bd != 8 {
 		return ProfileSpec{}, false
 	}
 

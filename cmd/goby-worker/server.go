@@ -320,10 +320,29 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 			"mode", job.Mode,
 			"err", err,
 		)
+		errMsg := err.Error()
+		if len(errMsg) > 4096 {
+			errMsg = errMsg[:4096]
+		}
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
+			Index: -1,
+			Flags: workerwire.FlagStreamError,
+			Data:  []byte(errMsg),
+		})
+		if flusher != nil {
+			flusher.Flush()
+		}
 		return
 	}
 
 	writeStreamHeaders()
+	_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
+		Index: -1,
+		Flags: workerwire.FlagStreamEndOK,
+	})
+	if flusher != nil {
+		flusher.Flush()
+	}
 }
 
 // JobSpecHash computes the hex-encoded SHA-256 digest of the raw X-Goby-Job-Spec

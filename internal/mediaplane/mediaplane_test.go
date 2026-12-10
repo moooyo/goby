@@ -144,6 +144,7 @@ func TestStatelessTicketVerificationAndRevocation(t *testing.T) {
 		AssetID:       42,
 		MediaRevision: 1,
 		PolicyVersion: 2,
+		AllowDirect:   true,
 	}, 10*time.Minute)
 	if err != nil {
 		t.Fatalf("MintAssetTicket: %v", err)
@@ -193,6 +194,7 @@ func TestStatelessTicketVerificationAndRevocation(t *testing.T) {
 		AssetID:       42,
 		MediaRevision: 1,
 		PolicyVersion: 2,
+		AllowDirect:   true,
 	}, 10*time.Minute)
 	if err != nil {
 		t.Fatalf("MintAssetTicket #2: %v", err)
@@ -251,9 +253,10 @@ func TestTier0DirectPlayRange206(t *testing.T) {
 	}
 
 	tok, _, err := svc.MintAssetTicket(ticket.Claims{
-		UserID:    1,
-		SessionID: 2,
-		AssetID:   7,
+		UserID:      1,
+		SessionID:   2,
+		AssetID:     7,
+		AllowDirect: true,
 	}, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("MintAssetTicket: %v", err)
@@ -470,10 +473,11 @@ func TestTier2DemuxedHybridPureGoVideoAndTranscodedAudioOnly(t *testing.T) {
 	handler := svc.Handler()
 
 	tok, _, err := svc.MintAssetTicket(ticket.Claims{
-		UserID:        9,
-		SessionID:     99,
-		AssetID:       202,
-		MediaRevision: 2,
+		UserID:         9,
+		SessionID:      99,
+		AssetID:        202,
+		MediaRevision:  2,
+		AllowTranscode: true,
 	}, 10*time.Minute)
 	if err != nil {
 		t.Fatalf("MintAssetTicket: %v", err)
@@ -617,10 +621,11 @@ func TestTier3MultiReplicaNonStickySharedSegCacheAndPool503(t *testing.T) {
 
 	// Mint ticket on Node A; use it seamlessly across Node A and Node B (non-sticky L7 LB).
 	tok, _, err := nodeA.MintAssetTicket(ticket.Claims{
-		UserID:        77,
-		SessionID:     888,
-		AssetID:       303,
-		MediaRevision: 5,
+		UserID:         77,
+		SessionID:      888,
+		AssetID:        303,
+		MediaRevision:  5,
+		AllowTranscode: true,
 	}, 10*time.Minute)
 	if err != nil {
 		t.Fatalf("MintAssetTicket: %v", err)
@@ -1440,7 +1445,7 @@ func TestTranscodeSpecStatelessDecodeAndPropagation(t *testing.T) {
 	}
 	wg.Wait()
 
-	claims := ticket.Claims{UserID: 1, SessionID: 10, AssetID: 404, MediaRevision: 1}
+	claims := ticket.Claims{UserID: 1, SessionID: 10, AssetID: 404, MediaRevision: 1, AllowTranscode: true}
 
 	rec := httptest.NewRecorder()
 	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 404, tier3Profile, 0); err != nil {
@@ -1526,7 +1531,7 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 
-	claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 501, MediaRevision: 1}
+	claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 501, MediaRevision: 1, AllowTranscode: true}
 
 	// 1. Tier 3 indexable MP4 -> DemuxWindowReader attached, streams bounded muxed fMP4 for [8000, 12000).
 	rec := httptest.NewRecorder()
@@ -1613,7 +1618,7 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	}
 
 	// 3. Non-CMAF audio (TrueHD) -> DemuxWindowReader must be nil (clean fallback).
-	claims502 := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 502, MediaRevision: 1}
+	claims502 := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 502, MediaRevision: 1, AllowTranscode: true}
 	rec = httptest.NewRecorder()
 	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims502, 502, "1080p-8m-h264-aac-333333", 0); err != nil {
 		t.Fatalf("ServeTranscodeSegment (truehd): %v", err)
@@ -1644,7 +1649,7 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	}
 
 	// 5. Exotic container (.avi) -> DemuxWindowReader must be nil.
-	claims503 := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 503, MediaRevision: 1}
+	claims503 := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 503, MediaRevision: 1, AllowTranscode: true}
 	rec = httptest.NewRecorder()
 	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims503, 503, "1080p-8m-h264-aac-444444", 0); err != nil {
 		t.Fatalf("ServeTranscodeSegment (avi): %v", err)
@@ -2252,7 +2257,7 @@ func TestTier2HybridAudioNaturalGOPPlaylistAndScheduleAlignment(t *testing.T) {
 	}
 
 	// 2. ServeHybridAudioSegment attaches exact natural-GOP SegmentSchedule + StartMS/DurationMS.
-	claims := ticket.Claims{UserID: 7, SessionID: 77, AssetID: 601, MediaRevision: 1}
+	claims := ticket.Claims{UserID: 7, SessionID: 77, AssetID: 601, MediaRevision: 1, AllowTranscode: true}
 	rec := httptest.NewRecorder()
 	if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 601, profile, "audio-1", 1); err != nil {
 		t.Fatalf("ServeHybridAudioSegment(seg=1): %v", err)
@@ -2354,10 +2359,11 @@ func TestServeTranscodeMasterMultiRungABRLadder(t *testing.T) {
 	}
 
 	tok, _, err := svc.MintAssetTicket(ticket.Claims{
-		UserID:        11,
-		SessionID:     22,
-		AssetID:       701,
-		MediaRevision: 1,
+		UserID:         11,
+		SessionID:      22,
+		AssetID:        701,
+		MediaRevision:  1,
+		AllowTranscode: true,
 	}, 10*time.Minute)
 	if err != nil {
 		t.Fatalf("MintAssetTicket: %v", err)
@@ -2860,7 +2866,7 @@ func TestTier1AndTier2RuntimeFallbackOnErrUnsupported(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService(noTC): %v", err)
 	}
-	tokNoTC, _, err := svcNoTC.MintAssetTicket(ticket.Claims{UserID: 1, SessionID: 1, AssetID: 720, MediaRevision: 1}, 5*time.Minute)
+	tokNoTC, _, err := svcNoTC.MintAssetTicket(ticket.Claims{UserID: 1, SessionID: 1, AssetID: 720, MediaRevision: 1, AllowTranscode: true}, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("MintAssetTicket(noTC): %v", err)
 	}
@@ -2893,7 +2899,7 @@ func TestTier1AndTier2RuntimeFallbackOnErrUnsupported(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService(withTC): %v", err)
 	}
-	tok, _, err := svcTC.MintAssetTicket(ticket.Claims{UserID: 1, SessionID: 2, AssetID: 720, MediaRevision: 1}, 5*time.Minute)
+	tok, _, err := svcTC.MintAssetTicket(ticket.Claims{UserID: 1, SessionID: 2, AssetID: 720, MediaRevision: 1, AllowTranscode: true}, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("MintAssetTicket: %v", err)
 	}
@@ -3080,10 +3086,11 @@ func TestSelfCachingTranscoderSinglePutZeroDoubleUpload(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 	tok, _, err := svc.MintAssetTicket(ticket.Claims{
-		UserID:        1,
-		SessionID:     77,
-		AssetID:       88,
-		MediaRevision: 1,
+		UserID:         1,
+		SessionID:      77,
+		AssetID:        88,
+		MediaRevision:  1,
+		AllowTranscode: true,
 	}, time.Hour)
 	if err != nil {
 		t.Fatalf("MintAssetTicket: %v", err)
@@ -3142,6 +3149,290 @@ func TestSelfCachingTranscoderSinglePutZeroDoubleUpload(t *testing.T) {
 	} {
 		if got := segStore.countFor(k); got != 1 {
 			t.Fatalf("expected Put count == 1 for %+v (no double-Put), got %d", k, got)
+		}
+	}
+}
+
+type stubProgressiveTranscoder struct {
+	streamFn func(ctx context.Context, req TranscodeRequest, writeChunk func([]byte) error) (bool, error)
+}
+
+func (s *stubProgressiveTranscoder) EnsureSegment(_ context.Context, _ TranscodeRequest) ([]byte, error) {
+	return []byte("fallback-full"), nil
+}
+
+func (s *stubProgressiveTranscoder) ServeProgressive(_ context.Context, _ http.ResponseWriter, _ *http.Request, _ ProgressiveRequest) error {
+	return nil
+}
+
+func (s *stubProgressiveTranscoder) StreamSegment(ctx context.Context, req TranscodeRequest, writeChunk func([]byte) error) (bool, error) {
+	return s.streamFn(ctx, req, writeChunk)
+}
+
+func TestColdProgressiveStreamNoStoreAndAbortOnTruncation(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "movie.mkv"), []byte("dummy"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	memStore, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+	segStore, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+
+	var failMidStream atomic.Bool
+	tc := &stubProgressiveTranscoder{
+		streamFn: func(_ context.Context, _ TranscodeRequest, writeChunk func([]byte) error) (bool, error) {
+			if err := writeChunk([]byte("chunk-0-")); err != nil {
+				return false, err
+			}
+			if failMidStream.Load() {
+				return false, io.ErrUnexpectedEOF
+			}
+			if err := writeChunk([]byte("chunk-1")); err != nil {
+				return false, err
+			}
+			return false, nil
+		},
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				901: {AssetID: 901, RelPath: "movie.mkv", Container: "mkv", DurationMS: 12_000, MediaRevision: 1},
+			},
+			backend: memStore,
+		},
+		Segments:       segStore,
+		Transcoder:     tc,
+		GridDurationMS: 4000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID:         1,
+		SessionID:      1,
+		AssetID:        901,
+		MediaRevision:  1,
+		AllowTranscode: true,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	srv := httptest.NewServer(svc.Handler())
+	defer srv.Close()
+
+	// 1. Mid-stream truncation after headers written MUST abort the HTTP connection
+	// (no clean chunked 0\r\n\r\n EOF), send Cache-Control: no-store, and NOT poison segcache.
+	failMidStream.Store(true)
+	resp, err := srv.Client().Get(fmt.Sprintf("%s/media/v1/assets/901/transcode/1080p-h264/seg/0.m4s?ticket=%s", srv.URL, tok))
+	if err != nil {
+		t.Fatalf("GET truncated seg0: %v", err)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" || strings.Contains(cc, "immutable") {
+		t.Fatalf("cold streaming Cache-Control = %q, want no-store (never immutable)", cc)
+	}
+	_, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr == nil {
+		t.Fatal("expected HTTP read error on aborted truncated stream, got clean EOF")
+	}
+	key0 := segcache.SegmentKey{AssetID: 901, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "muxed", Index: 0}
+	if _, cacheErr := segStore.Get(context.Background(), key0); !errors.Is(cacheErr, segcache.ErrNotFound) {
+		t.Fatalf("truncated segment poisoned segcache: err=%v", cacheErr)
+	}
+
+	// 2. Clean cold progressive stream sends Cache-Control: no-store and populates segcache.
+	failMidStream.Store(false)
+	resp2, err := srv.Client().Get(fmt.Sprintf("%s/media/v1/assets/901/transcode/1080p-h264/seg/0.m4s?ticket=%s", srv.URL, tok))
+	if err != nil {
+		t.Fatalf("GET clean cold seg0: %v", err)
+	}
+	body2, readErr2 := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if readErr2 != nil || resp2.StatusCode != http.StatusOK || string(body2) != "chunk-0-chunk-1" {
+		t.Fatalf("cold seg0 = (%d, %q, %v)", resp2.StatusCode, string(body2), readErr2)
+	}
+	if cc := resp2.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("cold progressive Cache-Control = %q, want no-store", cc)
+	}
+
+	// 3. Subsequent warm segcache hit serves exact Content-Length + Cache-Control: immutable.
+	resp3, err := srv.Client().Get(fmt.Sprintf("%s/media/v1/assets/901/transcode/1080p-h264/seg/0.m4s?ticket=%s", srv.URL, tok))
+	if err != nil {
+		t.Fatalf("GET warm seg0: %v", err)
+	}
+	body3, readErr3 := io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+	if readErr3 != nil || resp3.StatusCode != http.StatusOK || string(body3) != "chunk-0-chunk-1" {
+		t.Fatalf("warm seg0 = (%d, %q, %v)", resp3.StatusCode, string(body3), readErr3)
+	}
+	if cc := resp3.Header.Get("Cache-Control"); cc != cacheControlImmutable {
+		t.Fatalf("warm hit Cache-Control = %q, want %q", cc, cacheControlImmutable)
+	}
+	if cl := resp3.Header.Get("Content-Length"); cl != fmt.Sprintf("%d", len("chunk-0-chunk-1")) {
+		t.Fatalf("warm hit Content-Length = %q, want %d", cl, len("chunk-0-chunk-1"))
+	}
+}
+
+func TestAssetTicketGrantEnforcementAndStaleRevisionRejection(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "movie.mkv"), []byte("direct-movie-payload"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	memStore, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+	resolver := &mapAssetResolver{
+		assets: map[int64]AssetMeta{
+			950: {
+				AssetID:       950,
+				RelPath:       "movie.mkv",
+				Container:     "mkv",
+				DurationMS:    16_000,
+				MediaRevision: 2,
+			},
+		},
+		backend: memStore,
+	}
+	svc, err := NewService(Config{
+		Signer:         newTestSigner(t),
+		Assets:         resolver,
+		Transcoder:     &mockTranscodeProvider{nodeTag: "grant-test"},
+		GridDurationMS: 4000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	h := svc.Handler()
+
+	profile4M := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label: "1080p-4m", VideoCodec: "h264", AudioCodec: "aac",
+		TargetWidth: 1920, TargetHeight: 1080, VideoBitrateBPS: 4_000_000,
+		AudioChannels: 2, TargetBitDepth: 8, SelectedAudioIdx: 1, BurnSubtitleIdx: -1,
+	})
+	profile720 := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label: "720p-3m", VideoCodec: "h264", AudioCodec: "aac",
+		TargetWidth: 1280, TargetHeight: 720, VideoBitrateBPS: 3_000_000,
+		AudioChannels: 2, TargetBitDepth: 8, SelectedAudioIdx: 1, BurnSubtitleIdx: -1,
+	})
+	profile20M := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label: "2160p-20m", VideoCodec: "hevc", AudioCodec: "aac",
+		TargetWidth: 3840, TargetHeight: 2160, VideoBitrateBPS: 20_000_000,
+		AudioChannels: 2, TargetBitDepth: 10, SelectedAudioIdx: 1, BurnSubtitleIdx: -1,
+	})
+	profile8M := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label: "1080p-8m", VideoCodec: "h264", AudioCodec: "aac",
+		TargetWidth: 1920, TargetHeight: 1080, VideoBitrateBPS: 8_000_000,
+		AudioChannels: 2, TargetBitDepth: 8, SelectedAudioIdx: 1, BurnSubtitleIdx: -1,
+	})
+
+	// 1. Direct-only ticket cannot invoke /transcode or /hybrid.
+	directTok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID: 1, SessionID: 1, AssetID: 950, MediaRevision: 2,
+		AllowDirect: true, AllowTranscode: false,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket(direct): %v", err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/950/direct?ticket="+directTok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("direct ticket /direct status=%d, want 200", rec.Code)
+	}
+	for _, p := range []string{
+		"/media/v1/assets/950/transcode/" + profile4M + "/seg/0.m4s?ticket=" + directTok,
+		"/media/v1/assets/950/hybrid/" + profile4M + "/master.m3u8?ticket=" + directTok,
+	} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("direct-only ticket %s status=%d, want 403", p, rec.Code)
+		}
+	}
+
+	// 2. Ladder-bounded transcode ticket (1080p, 4Mbps, AllowDirect=false):
+	//    - /direct -> 403
+	//    - 1080p-4m and 720p-3m -> 200
+	//    - 1080p-8m (bitrate bypass), 2160p-20m (width+bitrate bypass), non-canonical, and out-of-bounds token -> 403
+	tcTok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID: 1, SessionID: 2, AssetID: 950, MediaRevision: 2,
+		AllowDirect: false, AllowTranscode: true,
+		MaxVideoWidth: 1920, MaxVideoHeight: 1080, MaxBitrateBPS: 4_000_000,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket(tc): %v", err)
+	}
+	for _, okPath := range []string{
+		"/media/v1/assets/950/transcode/" + profile4M + "/seg/0.m4s?ticket=" + tcTok,
+		"/media/v1/assets/950/transcode/" + profile720 + "/seg/0.m4s?ticket=" + tcTok,
+	} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, okPath, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("in-grant %s status=%d, want 200 (body=%s)", okPath, rec.Code, rec.Body.String())
+		}
+	}
+	for _, badPath := range []string{
+		"/media/v1/assets/950/direct?ticket=" + tcTok,
+		"/media/v1/assets/950/transcode/" + profile8M + "/seg/0.m4s?ticket=" + tcTok,
+		"/media/v1/assets/950/transcode/" + profile20M + "/seg/0.m4s?ticket=" + tcTok,
+		"/media/v1/assets/950/transcode/custom-forged-profile/seg/0.m4s?ticket=" + tcTok,
+		"/media/v1/assets/950/transcode/8k-h264-aac-16384x16384-b500000-c32-d12-tm0-a1-sn/seg/0.m4s?ticket=" + tcTok,
+	} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, badPath, nil))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("out-of-grant %s status=%d, want 403", badPath, rec.Code)
+		}
+	}
+
+	// 3. Exact AllowedProfile lock rejects even lower rungs.
+	lockedTok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID: 1, SessionID: 3, AssetID: 950, MediaRevision: 2,
+		AllowTranscode: true, AllowedProfile: profile4M,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket(locked): %v", err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/950/transcode/"+profile4M+"/seg/0.m4s?ticket="+lockedTok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("AllowedProfile exact match status=%d, want 200", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/950/transcode/"+profile720+"/seg/0.m4s?ticket="+lockedTok, nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("AllowedProfile mismatch status=%d, want 403", rec.Code)
+	}
+
+	// 4. Stale MediaRevision (ticket=1 vs asset=2) -> 403 Forbidden across all routes.
+	staleTok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID: 1, SessionID: 4, AssetID: 950, MediaRevision: 1,
+		AllowDirect: true, AllowTranscode: true,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket(stale): %v", err)
+	}
+	for _, p := range []string{
+		"/media/v1/assets/950/direct?ticket=" + staleTok,
+		"/media/v1/assets/950/transcode/" + profile4M + "/seg/0.m4s?ticket=" + staleTok,
+		"/media/v1/assets/950/hybrid/" + profile4M + "/master.m3u8?ticket=" + staleTok,
+	} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("stale MediaRevision %s status=%d, want 403", p, rec.Code)
 		}
 	}
 }

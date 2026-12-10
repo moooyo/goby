@@ -159,6 +159,7 @@ func TestHybridRunnerRemoteDispatchAndHDRPropagation(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("fake-init-mp4")})
 		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: int32(hdr.StartSegment), Data: []byte("remote-hdr-tonemapped-seg0")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
 	}))
 	defer fakeWorker.Close()
 
@@ -240,11 +241,12 @@ func TestHybridRunnerRemoteDispatchAndHDRPropagation(t *testing.T) {
 	}
 
 	tok, _, err := node.MediaPlane().MintAssetTicket(ticket.Claims{
-		UserID:        1,
-		SessionID:     42,
-		AssetID:       501,
-		MediaRevision: 1,
-		PolicyVersion: 1,
+		UserID:         1,
+		SessionID:      42,
+		AssetID:        501,
+		MediaRevision:  1,
+		PolicyVersion:  1,
+		AllowTranscode: true,
 	}, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("MintAssetTicket: %v", err)
@@ -1148,10 +1150,11 @@ func TestSchedulerTranscodeAdapterZeroDoublePutEndToEnd(t *testing.T) {
 		t.Fatalf("mediaplane.NewService: %v", err)
 	}
 	tok, _, err := mpSvc.MintAssetTicket(ticket.Claims{
-		UserID:        1,
-		SessionID:     303,
-		AssetID:       777,
-		MediaRevision: 1,
+		UserID:         1,
+		SessionID:      303,
+		AssetID:        777,
+		MediaRevision:  1,
+		AllowTranscode: true,
 	}, time.Hour)
 	if err != nil {
 		t.Fatalf("MintAssetTicket: %v", err)
