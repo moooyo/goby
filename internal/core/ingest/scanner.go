@@ -75,6 +75,8 @@ type UpsertedRecord struct {
 	AssetID       int64
 	RelPath       string
 	MediaRevision int32
+	CanonicalKey  string
+	EpisodeNumber int
 }
 
 // Repository defines the persistence boundary for fast read-only media ingest.
@@ -1174,23 +1176,27 @@ func (s *Scanner) flushBatch(
 		return nil
 	}
 
-	recByPath := make(map[string]UpsertedRecord, len(records))
+	recsByPath := make(map[string][]UpsertedRecord, len(records))
 	for _, rec := range records {
-		recByPath[rec.RelPath] = rec
+		recsByPath[rec.RelPath] = append(recsByPath[rec.RelPath], rec)
 	}
 
 	var pendingJobs []jobs.EnqueueRequest
 	for _, asset := range batchCopy {
-		rec := recByPath[asset.RelPath]
+		recs := recsByPath[asset.RelPath]
+		if len(recs) == 0 {
+			recs = []UpsertedRecord{{}}
+		}
+		primaryRec := recs[0]
 		rev := asset.MediaRevision
-		if rec.MediaRevision > 0 {
-			rev = rec.MediaRevision
+		if primaryRec.MediaRevision > 0 {
+			rev = primaryRec.MediaRevision
 		}
 
 		// Enqueue parent series and season MetadataImport jobs (deduplicated) with
 		// higher priority than episodes so series-level TMDB IDs populate first.
 		if asset.Parsed.Kind == ItemKindEpisode {
-			if rec.SeriesID > 0 && asset.Parsed.SeriesCanonicalKey != "" {
+			if primaryRec.SeriesID > 0 && asset.Parsed.SeriesCanonicalKey != "" {
 				seriesKey := fmt.Sprintf("lib:%d:work:%s", libraryID, asset.Parsed.SeriesCanonicalKey)
 				if _, seen := enqueuedParents[seriesKey]; !seen {
 					enqueuedParents[seriesKey] = struct{}{}
@@ -1201,7 +1207,7 @@ func (s *Scanner) flushBatch(
 						Priority:    prioritySeriesMetadataImport,
 						Payload: MetadataImportPayload{
 							LibraryID:         libraryID,
-							ItemID:            rec.SeriesID,
+							ItemID:            primaryRec.SeriesID,
 							CanonicalKey:      asset.Parsed.SeriesCanonicalKey,
 							Kind:              ItemKindSeries,
 							RelPath:           asset.RelPath,
@@ -1217,7 +1223,7 @@ func (s *Scanner) flushBatch(
 				}
 			}
 
-			if rec.SeasonID > 0 && asset.Parsed.SeasonCanonicalKey != "" {
+			if primaryRec.SeasonID > 0 && asset.Parsed.SeasonCanonicalKey != "" {
 				seasonKey := fmt.Sprintf("lib:%d:work:%s", libraryID, asset.Parsed.SeasonCanonicalKey)
 				if _, seen := enqueuedParents[seasonKey]; !seen {
 					enqueuedParents[seasonKey] = struct{}{}
@@ -1228,7 +1234,7 @@ func (s *Scanner) flushBatch(
 						Priority:    prioritySeasonMetadataImport,
 						Payload: MetadataImportPayload{
 							LibraryID:         libraryID,
-							ItemID:            rec.SeasonID,
+							ItemID:            primaryRec.SeasonID,
 							CanonicalKey:      asset.Parsed.SeasonCanonicalKey,
 							Kind:              ItemKindSeason,
 							RelPath:           asset.RelPath,
@@ -1246,31 +1252,42 @@ func (s *Scanner) flushBatch(
 			}
 		}
 
-		// Enqueue asynchronous metadata import (deduplicated per canonical work).
-		metaKey := fmt.Sprintf("lib:%d:work:%s", libraryID, asset.Parsed.CanonicalKey)
-		pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
-			Kind:        jobs.KindMetadataImport,
-			ResourceKey: metaKey,
-			Priority:    priorityMetadataImport,
-			Payload: MetadataImportPayload{
-				LibraryID:         libraryID,
-				ItemID:            rec.ItemID,
-				CanonicalKey:      asset.Parsed.CanonicalKey,
-				Kind:              asset.Parsed.Kind,
-				RelPath:           asset.RelPath,
-				SidecarMetadata:   asset.SidecarMetadata,
-				SidecarPosters:    asset.SidecarPosters,
-				SidecarBackdrops:  asset.SidecarBackdrops,
-				SidecarHintsKnown: true,
-				ExternalIDs:       asset.Parsed.ExternalIDs,
-				SeriesTitle:       asset.Parsed.SeriesTitle,
-				ReleaseYear:       int(asset.Parsed.ReleaseYear),
-				SeasonNumber:      asset.Parsed.SeasonNumber,
-				EpisodeNumber:     asset.Parsed.EpisodeNumber,
-			},
-		})
+		// Enqueue asynchronous metadata import (deduplicated per canonical work,
+		// emitting one job per covered episode for multi-episode files).
+		for _, rec := range recs {
+			canonicalKey := rec.CanonicalKey
+			if canonicalKey == "" {
+				canonicalKey = asset.Parsed.CanonicalKey
+			}
+			epNum := rec.EpisodeNumber
+			if epNum <= 0 {
+				epNum = asset.Parsed.EpisodeNumber
+			}
+			metaKey := fmt.Sprintf("lib:%d:work:%s", libraryID, canonicalKey)
+			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
+				Kind:        jobs.KindMetadataImport,
+				ResourceKey: metaKey,
+				Priority:    priorityMetadataImport,
+				Payload: MetadataImportPayload{
+					LibraryID:         libraryID,
+					ItemID:            rec.ItemID,
+					CanonicalKey:      canonicalKey,
+					Kind:              asset.Parsed.Kind,
+					RelPath:           asset.RelPath,
+					SidecarMetadata:   asset.SidecarMetadata,
+					SidecarPosters:    asset.SidecarPosters,
+					SidecarBackdrops:  asset.SidecarBackdrops,
+					SidecarHintsKnown: true,
+					ExternalIDs:       asset.Parsed.ExternalIDs,
+					SeriesTitle:       asset.Parsed.SeriesTitle,
+					ReleaseYear:       int(asset.Parsed.ReleaseYear),
+					SeasonNumber:      asset.Parsed.SeasonNumber,
+					EpisodeNumber:     epNum,
+				},
+			})
+		}
 
-		// Enqueue low-priority subtitle extraction when embedded or sidecar subtitles exist.
+		// Enqueue low-priority subtitle extraction once per physical asset when embedded or sidecar subtitles exist.
 		var embeddedSubIndices []int
 		for _, st := range asset.Facts.Streams {
 			if st.Kind == probe.KindSubtitle {
@@ -1285,8 +1302,8 @@ func (s *Scanner) flushBatch(
 				Priority:    prioritySubtitleExtract,
 				Payload: SubtitleExtractPayload{
 					LibraryID:             libraryID,
-					ItemID:                rec.ItemID,
-					AssetID:               rec.AssetID,
+					ItemID:                primaryRec.ItemID,
+					AssetID:               primaryRec.AssetID,
 					RelPath:               asset.RelPath,
 					MediaRevision:         rev,
 					EmbeddedStreamIndices: embeddedSubIndices,
@@ -1295,11 +1312,11 @@ func (s *Scanner) flushBatch(
 			})
 		}
 
-		// Enqueue precomputed CMAF container index build for indexable containers.
+		// Enqueue precomputed CMAF container index build once per physical asset for indexable containers.
 		if isCMAFIndexableContainer(asset.Facts.Container, asset.RelPath) {
 			idxKey := fmt.Sprintf("lib:%d:asset:%s:rev:%d", libraryID, asset.RelPath, rev)
-			if rec.AssetID > 0 {
-				idxKey = "asset:" + strconv.FormatInt(rec.AssetID, 10)
+			if primaryRec.AssetID > 0 {
+				idxKey = "asset:" + strconv.FormatInt(primaryRec.AssetID, 10)
 			}
 			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
 				Kind:        jobs.KindBuildMediaIndex,
@@ -1307,7 +1324,7 @@ func (s *Scanner) flushBatch(
 				Priority:    priorityBuildMediaIndex,
 				Payload: BuildMediaIndexPayload{
 					LibraryID:     libraryID,
-					AssetID:       rec.AssetID,
+					AssetID:       primaryRec.AssetID,
 					RelPath:       asset.RelPath,
 					MediaRevision: rev,
 				},

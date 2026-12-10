@@ -1683,6 +1683,23 @@ func (idx *Index) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix 
 	idx.users.ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix)
 }
 
+// InvalidateUser evicts a user's cached playstate bitsets so their next read
+// re-hydrates from persistence (used after transactional identity merges).
+func (idx *Index) InvalidateUser(userID int64) {
+	if idx == nil || idx.users == nil || userID == 0 {
+		return
+	}
+	idx.users.Invalidate(userID)
+}
+
+// InvalidateAllUsers evicts all cached user playstate bitsets.
+func (idx *Index) InvalidateAllUsers() {
+	if idx == nil || idx.users == nil {
+		return
+	}
+	idx.users.InvalidateAll()
+}
+
 func (idx *Index) getShard(libraryID int64) *libraryShard {
 	idx.shardsMu.RLock()
 	ptr := idx.shards[libraryID]

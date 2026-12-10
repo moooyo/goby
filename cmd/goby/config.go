@@ -36,6 +36,7 @@ type Config struct {
 	PlexListenAddr         string
 	LogLevel               string
 	MetricsToken           string
+	WebhookToken           string
 	EnableEmby             bool
 	EnablePlex             bool
 	DatabaseURL            string
@@ -214,6 +215,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		PlexListenAddr:         plexListenAddr,
 		LogLevel:               logLevel,
 		MetricsToken:           strings.TrimSpace(getenv("GOBY_METRICS_TOKEN")),
+		WebhookToken:           strings.TrimSpace(getenv("GOBY_WEBHOOK_TOKEN")),
 		EnableEmby:             enableEmby,
 		EnablePlex:             enablePlex,
 		DatabaseURL:            strings.TrimSpace(getenv("GOBY_DATABASE_URL")),
@@ -317,6 +319,9 @@ func (c Config) Validate() error {
 	}
 	if strings.ContainsAny(c.MetricsToken, "\x00\r\n") {
 		return errors.New("config: GOBY_METRICS_TOKEN contains control characters")
+	}
+	if strings.ContainsAny(c.WebhookToken, "\x00\r\n") {
+		return errors.New("config: GOBY_WEBHOOK_TOKEN contains control characters")
 	}
 	return nil
 }

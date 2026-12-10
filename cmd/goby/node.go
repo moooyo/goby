@@ -438,6 +438,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		MaxCachedUsers: catalog.DefaultMaxCachedUsers,
 	})
 	catalogSvc := catalog.NewService(catalogIdx, deps.CatalogRepo)
+	catalogSvc.SetEventBus(eventBus)
 
 	psStore := deps.PlaystateStore
 	if psStore == nil {
@@ -675,16 +676,18 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	adminAPIHandler := adminapi.NewHandler(adminapi.Config{
-		NodeID:       cfg.NodeID,
-		Logger:       logger,
-		MetricsToken: cfg.MetricsToken,
-		Identity:     identitySvc,
-		Playstate:    playstateSvc,
-		Workers:      workers,
-		Jobs:         jobsRunner,
-		JobsQueue:    jobQueue,
-		Metadata:     &metadataAdminAdapter{svc: metadataSvc},
-		Libraries:    deps.LibraryAdmin,
+		NodeID:        cfg.NodeID,
+		Logger:        logger,
+		MetricsToken:  cfg.MetricsToken,
+		WebhookToken:  cfg.WebhookToken,
+		Identity:      identitySvc,
+		Playstate:     playstateSvc,
+		Workers:       workers,
+		Jobs:          jobsRunner,
+		JobsQueue:     jobQueue,
+		Metadata:      &metadataAdminAdapter{svc: metadataSvc},
+		IdentityGraph: &identityGraphAdminAdapter{svc: catalogSvc},
+		Libraries:     deps.LibraryAdmin,
 		OnLibraryDeleted: func(libraryID int64) {
 			catalogSvc.RemoveLibrary(libraryID)
 		},
@@ -833,14 +836,25 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	assetInv, _ := deps.AssetResolver.(assetCacheInvalidator)
 	n.unsubCatalog = eventBus.Subscribe(bus.TopicCatalogDelta, func(evCtx context.Context, ev bus.Event) {
 		var payload struct {
-			LibraryID int64   `json:"library_id"`
-			Deleted   bool    `json:"deleted"`
-			ItemID    int64   `json:"item_id"`
-			ItemIDs   []int64 `json:"item_ids"`
-			AssetID   int64   `json:"asset_id"`
+			LibraryID       int64   `json:"library_id"`
+			Deleted         bool    `json:"deleted"`
+			ItemID          int64   `json:"item_id"`
+			ItemIDs         []int64 `json:"item_ids"`
+			AssetID         int64   `json:"asset_id"`
+			AffectedUserIDs []int64 `json:"affected_user_ids"`
+			InvalidateUsers bool    `json:"invalidate_users"`
 		}
 		if len(ev.Payload) > 0 {
 			_ = json.Unmarshal(ev.Payload, &payload)
+		}
+		if payload.InvalidateUsers {
+			catalogSvc.Index().InvalidateAllUsers()
+		} else {
+			for _, uid := range payload.AffectedUserIDs {
+				if uid > 0 {
+					catalogSvc.Index().InvalidateUser(uid)
+				}
+			}
 		}
 		if payload.Deleted && payload.LibraryID > 0 {
 			if assetInv != nil {

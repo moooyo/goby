@@ -344,3 +344,45 @@ func TestGetDetailSingleflightCoalescing(t *testing.T) {
 		t.Fatalf("expected singleflight to coalesce %d concurrent misses into 1 repo call, got %d", concurrency, got)
 	}
 }
+
+func TestDetailCacheDeepCopiesPlayableSegmentsAndUserInvalidation(t *testing.T) {
+	c := newDetailCache(32)
+	c.Set(&ItemDetail{
+		ItemSummary: ItemSummary{ID: 77, LibraryID: 1, Kind: KindEpisode, Title: "Episode 02"},
+		Versions: []MediaVersion{{
+			ID:        10,
+			ItemID:    77,
+			Label:     "default",
+			IsDefault: true,
+			Segments: []PlayableSegment{
+				{VersionID: 10, PartIndex: 0, AssetID: 900, StartMS: 1200000, EndMS: 2400000},
+			},
+		}},
+	})
+
+	got, ok := c.Get(77)
+	if !ok || len(got.Versions) != 1 || len(got.Versions[0].Segments) != 1 {
+		t.Fatalf("expected cached playable segment, got ok=%v detail=%+v", ok, got)
+	}
+	got.Versions[0].Segments[0].StartMS = 999999
+
+	again, ok := c.Get(77)
+	if !ok || again.Versions[0].Segments[0].StartMS != 1200000 {
+		t.Fatalf("cached PlayableSegment mutated via caller slice: %+v", again)
+	}
+
+	idx := NewIndex(DefaultIndexConfig())
+	idx.ApplyUserStateDelta(11, 77, UserItemSummary{Watched: true, PlayCount: 2})
+	if _, err := idx.getOrLoadUser(context.Background(), 11, func(context.Context, int64) (map[int64]UserItemSummary, error) {
+		return map[int64]UserItemSummary{77: {Watched: true, PlayCount: 2}}, nil
+	}); err != nil {
+		t.Fatalf("getOrLoadUser: %v", err)
+	}
+	if idx.CachedUserCount() != 1 {
+		t.Fatalf("CachedUserCount = %d, want 1", idx.CachedUserCount())
+	}
+	idx.InvalidateUser(11)
+	if idx.CachedUserCount() != 0 {
+		t.Fatalf("expected CachedUserCount=0 after InvalidateUser, got %d", idx.CachedUserCount())
+	}
+}

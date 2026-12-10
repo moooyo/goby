@@ -502,6 +502,10 @@ func (r *PGRepository) Save(
 		return StoredMetadata{}, fmt.Errorf("metadata: upsert catalog_metadata %d: %w", itemID, err)
 	}
 
+	if err := syncItemExternalIDsTx(ctx, tx, itemID, prepared.ExternalIDs); err != nil {
+		return StoredMetadata{}, err
+	}
+
 	if err := syncItemEntitiesTx(ctx, tx, itemID, prepared.Entities); err != nil {
 		return StoredMetadata{}, err
 	}
@@ -676,6 +680,46 @@ func (r *PGRepository) GetParentSeriesExternalIDs(ctx context.Context, itemID in
 		return nil, fmt.Errorf("metadata: unmarshal parent series external_ids: %w", err)
 	}
 	return out, nil
+}
+
+func syncItemExternalIDsTx(ctx context.Context, tx pgx.Tx, itemID int64, externalIDs map[string]string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM catalog_item_external_ids WHERE item_id = $1`, itemID); err != nil {
+		return fmt.Errorf("metadata: clear catalog_item_external_ids %d: %w", itemID, err)
+	}
+	if len(externalIDs) == 0 {
+		return nil
+	}
+	norm := make(map[string]string, len(externalIDs))
+	for k, v := range externalIDs {
+		provider := strings.ToLower(strings.TrimSpace(k))
+		extID := strings.TrimSpace(v)
+		if provider == "" || extID == "" {
+			continue
+		}
+		norm[provider] = extID
+	}
+	if len(norm) == 0 {
+		return nil
+	}
+	providers := make([]string, 0, len(norm))
+	for p := range norm {
+		providers = append(providers, p)
+	}
+	slices.Sort(providers)
+	extIDs := make([]string, len(providers))
+	for i, p := range providers {
+		extIDs[i] = norm[p]
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)
+		SELECT $1, p, e
+		FROM unnest($2::text[], $3::text[]) AS u(p, e)
+		ON CONFLICT (item_id, provider) DO UPDATE SET
+			ext_id = EXCLUDED.ext_id
+	`, itemID, providers, extIDs); err != nil {
+		return fmt.Errorf("metadata: sync catalog_item_external_ids %d: %w", itemID, err)
+	}
+	return nil
 }
 
 func (r *PGRepository) loadEntities(ctx context.Context, itemIDs []int64) (map[int64][]metacodec.EntityRef, error) {

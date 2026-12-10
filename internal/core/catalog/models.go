@@ -168,13 +168,25 @@ type MediaAsset struct {
 	Attachments   []MediaAttachment `json:"attachments,omitempty"`
 }
 
+// PlayableSegment maps a MediaVersion part to a physical MediaAsset and optional
+// sub-range [StartMS, EndMS) in milliseconds (for multi-episode and multi-part files).
+type PlayableSegment struct {
+	VersionID   int64  `json:"version_id"`
+	PartIndex   int32  `json:"part_index"`
+	AssetID     int64  `json:"asset_id"`
+	StartMS     int64  `json:"start_ms"`
+	EndMS       int64  `json:"end_ms"`
+	PlaylistRef string `json:"playlist_ref,omitempty"`
+}
+
 // MediaVersion represents one playable edition/quality variant of a catalog item.
 type MediaVersion struct {
-	ID        int64        `json:"id"`
-	ItemID    int64        `json:"item_id"`
-	Label     string       `json:"label"`
-	IsDefault bool         `json:"is_default"`
-	Assets    []MediaAsset `json:"assets,omitempty"`
+	ID        int64             `json:"id"`
+	ItemID    int64             `json:"item_id"`
+	Label     string            `json:"label"`
+	IsDefault bool              `json:"is_default"`
+	Assets    []MediaAsset      `json:"assets,omitempty"`
+	Segments  []PlayableSegment `json:"segments,omitempty"`
 }
 
 // EntityCredit links a person, studio, network, genre, or tag entity to a catalog item.

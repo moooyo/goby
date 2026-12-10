@@ -106,15 +106,31 @@ func (r *PGRepository) LoadLibraryShard(ctx context.Context, libraryID int64) (L
 	lib.DefaultOrdering = OrderingScheme(scheme)
 
 	const q = `
-		WITH item_durations AS (
-			SELECT DISTINCT ON (mv.item_id)
-				mv.item_id,
+		WITH seg_durations AS (
+			SELECT
+				ps.version_id,
+				SUM(CASE WHEN ps.end_ms > ps.start_ms THEN ps.end_ms - ps.start_ms ELSE ma.duration_ms END)::bigint AS duration_ms
+			FROM playable_segments ps
+			JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
+			WHERE ma.library_id = $1
+			GROUP BY ps.version_id
+		),
+		asset_durations AS (
+			SELECT
+				ma.version_id,
 				SUM(ma.duration_ms)::bigint AS duration_ms
 			FROM media_assets ma
-			JOIN media_versions mv
-				ON mv.id = ma.version_id
 			WHERE ma.library_id = $1 AND ma.status = 'active'
-			GROUP BY mv.item_id, mv.id, mv.is_default
+			GROUP BY ma.version_id
+		),
+		item_durations AS (
+			SELECT DISTINCT ON (mv.item_id)
+				mv.item_id,
+				COALESCE(sd.duration_ms, ad.duration_ms, 0) AS duration_ms
+			FROM media_versions mv
+			LEFT JOIN seg_durations sd ON sd.version_id = mv.id
+			LEFT JOIN asset_durations ad ON ad.version_id = mv.id
+			WHERE sd.version_id IS NOT NULL OR ad.version_id IS NOT NULL
 			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
 		)
 		SELECT
@@ -179,15 +195,34 @@ func (r *PGRepository) LoadItemSummaries(ctx context.Context, libraryID int64, i
 	}
 
 	const q = `
-		WITH item_durations AS (
-			SELECT DISTINCT ON (mv.item_id)
-				mv.item_id,
+		WITH seg_durations AS (
+			SELECT
+				ps.version_id,
+				SUM(CASE WHEN ps.end_ms > ps.start_ms THEN ps.end_ms - ps.start_ms ELSE ma.duration_ms END)::bigint AS duration_ms
+			FROM media_versions mv
+			JOIN playable_segments ps ON ps.version_id = mv.id
+			JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
+			WHERE mv.item_id = ANY($2::bigint[])
+			GROUP BY ps.version_id
+		),
+		asset_durations AS (
+			SELECT
+				ma.version_id,
 				SUM(ma.duration_ms)::bigint AS duration_ms
 			FROM media_versions mv
-			JOIN media_assets ma
-				ON ma.version_id = mv.id AND ma.status = 'active'
+			JOIN media_assets ma ON ma.version_id = mv.id AND ma.status = 'active'
 			WHERE mv.item_id = ANY($2::bigint[])
-			GROUP BY mv.item_id, mv.id, mv.is_default
+			GROUP BY ma.version_id
+		),
+		item_durations AS (
+			SELECT DISTINCT ON (mv.item_id)
+				mv.item_id,
+				COALESCE(sd.duration_ms, ad.duration_ms, 0) AS duration_ms
+			FROM media_versions mv
+			LEFT JOIN seg_durations sd ON sd.version_id = mv.id
+			LEFT JOIN asset_durations ad ON ad.version_id = mv.id
+			WHERE mv.item_id = ANY($2::bigint[])
+			  AND (sd.version_id IS NOT NULL OR ad.version_id IS NOT NULL)
 			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
 		)
 		SELECT
@@ -333,14 +368,37 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 		ORDER BY is_default DESC, id ASC
 	`
 
-	const assetsQ = `
-		SELECT
-			ma.id, ma.version_id, ma.part_index, ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
-			ma.fingerprint, ma.container, ma.duration_ms, ma.bitrate_bps, ma.media_revision, ma.status, ma.probe_source
-		FROM media_assets ma
-		JOIN media_versions mv ON mv.id = ma.version_id
+	const segmentsQ = `
+		SELECT ps.version_id, ps.part_index, ps.asset_id, ps.start_ms, ps.end_ms, ps.playlist_ref
+		FROM playable_segments ps
+		JOIN media_versions mv ON mv.id = ps.version_id
 		WHERE mv.item_id = $1
-		ORDER BY ma.version_id ASC, ma.part_index ASC, ma.id ASC
+		ORDER BY ps.version_id ASC, ps.part_index ASC
+	`
+
+	const assetsQ = `
+		WITH item_assets AS (
+			SELECT DISTINCT ON (target_version_id, asset_id)
+				target_version_id, seg_part_index, asset_id
+			FROM (
+				SELECT ps.version_id AS target_version_id, ps.part_index AS seg_part_index, ps.asset_id, 0 AS src_ord
+				FROM playable_segments ps
+				JOIN media_versions mv ON mv.id = ps.version_id
+				WHERE mv.item_id = $1
+				UNION ALL
+				SELECT ma.version_id AS target_version_id, ma.part_index AS seg_part_index, ma.id AS asset_id, 1 AS src_ord
+				FROM media_assets ma
+				JOIN media_versions mv ON mv.id = ma.version_id
+				WHERE mv.item_id = $1
+			) combined
+			ORDER BY target_version_id, asset_id, src_ord ASC, seg_part_index ASC
+		)
+		SELECT
+			ma.id, ia.target_version_id, ia.seg_part_index, ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
+			ma.fingerprint, ma.container, ma.duration_ms, ma.bitrate_bps, ma.media_revision, ma.status, ma.probe_source
+		FROM item_assets ia
+		JOIN media_assets ma ON ma.id = ia.asset_id
+		ORDER BY ia.target_version_id ASC, ia.seg_part_index ASC, ma.id ASC
 	`
 
 	const streamsQ = `
@@ -350,27 +408,33 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 			ms.channels, ms.channel_layout, ms.sample_rate, ms.language, ms.title,
 			ms.is_default, ms.is_forced, ms.is_external, ms.blob_key
 		FROM media_streams ms
-		JOIN media_assets ma ON ma.id = ms.asset_id
-		JOIN media_versions mv ON mv.id = ma.version_id
-		WHERE mv.item_id = $1
+		WHERE ms.asset_id IN (
+			SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = $1
+			UNION
+			SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = $1
+		)
 		ORDER BY ms.asset_id ASC, ms.stream_index ASC
 	`
 
 	const attachmentsQ = `
 		SELECT att.asset_id, att.filename, att.mime_type, att.blob_key
 		FROM media_attachments att
-		JOIN media_assets ma ON ma.id = att.asset_id
-		JOIN media_versions mv ON mv.id = ma.version_id
-		WHERE mv.item_id = $1
+		WHERE att.asset_id IN (
+			SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = $1
+			UNION
+			SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = $1
+		)
 		ORDER BY att.asset_id ASC, att.filename ASC
 	`
 
 	const markersQ = `
 		SELECT mm.asset_id, mm.kind, mm.start_ms, mm.end_ms, mm.title, mm.source
 		FROM media_markers mm
-		JOIN media_assets ma ON ma.id = mm.asset_id
-		JOIN media_versions mv ON mv.id = ma.version_id
-		WHERE mv.item_id = $1
+		WHERE mm.asset_id IN (
+			SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = $1
+			UNION
+			SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = $1
+		)
 		ORDER BY mm.start_ms ASC, mm.kind ASC
 	`
 
@@ -386,6 +450,7 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 	batch := &pgx.Batch{}
 	batch.Queue(baseQ, itemID)
 	batch.Queue(versionsQ, itemID)
+	batch.Queue(segmentsQ, itemID)
 	batch.Queue(assetsQ, itemID)
 	batch.Queue(streamsQ, itemID)
 	batch.Queue(attachmentsQ, itemID)
@@ -493,12 +558,32 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 		return nil, fmt.Errorf("catalog: iterate media_versions for item %d: %w", detail.ID, err)
 	}
 
-	// 3. media_assets.
+	// 2.5. playable_segments.
+	segRows, err := br.Query()
+	if err != nil {
+		return nil, fmt.Errorf("catalog: load playable_segments for item %d: %w", detail.ID, err)
+	}
+	for segRows.Next() {
+		var seg PlayableSegment
+		if err := segRows.Scan(&seg.VersionID, &seg.PartIndex, &seg.AssetID, &seg.StartMS, &seg.EndMS, &seg.PlaylistRef); err != nil {
+			segRows.Close()
+			return nil, fmt.Errorf("catalog: scan playable_segment: %w", err)
+		}
+		if vIdx, ok := versionIdx[seg.VersionID]; ok {
+			detail.Versions[vIdx].Segments = append(detail.Versions[vIdx].Segments, seg)
+		}
+	}
+	segRows.Close()
+	if err := segRows.Err(); err != nil {
+		return nil, fmt.Errorf("catalog: iterate playable_segments for item %d: %w", detail.ID, err)
+	}
+
+	// 3. media_assets (including shared assets referenced via playable_segments).
 	type assetLoc struct {
 		vIdx int
 		aIdx int
 	}
-	assetLocs := make(map[int64]assetLoc)
+	assetLocs := make(map[int64][]assetLoc)
 	aRows, err := br.Query()
 	if err != nil {
 		return nil, fmt.Errorf("catalog: load media_assets for item %d: %w", detail.ID, err)
@@ -519,7 +604,7 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 		}
 		aIdx := len(detail.Versions[vIdx].Assets)
 		detail.Versions[vIdx].Assets = append(detail.Versions[vIdx].Assets, ma)
-		assetLocs[ma.ID] = assetLoc{vIdx: vIdx, aIdx: aIdx}
+		assetLocs[ma.ID] = append(assetLocs[ma.ID], assetLoc{vIdx: vIdx, aIdx: aIdx})
 	}
 	aRows.Close()
 	if err := aRows.Err(); err != nil {
@@ -528,18 +613,38 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 
 	// Derive primary duration from the first version (is_default DESC, id ASC) with active assets.
 	for i := range detail.Versions {
-		var dur int64
-		var hasActive bool
-		for j := range detail.Versions[i].Assets {
-			if detail.Versions[i].Assets[j].Status == "active" {
-				hasActive = true
-				dur += detail.Versions[i].Assets[j].DurationMS
+		v := &detail.Versions[i]
+		activeByAsset := make(map[int64]int64, len(v.Assets))
+		for j := range v.Assets {
+			if v.Assets[j].Status == "active" {
+				activeByAsset[v.Assets[j].ID] = v.Assets[j].DurationMS
 			}
 		}
-		if hasActive {
-			detail.DurationMS = dur
-			break
+		if len(activeByAsset) == 0 {
+			continue
 		}
+		var dur int64
+		if len(v.Segments) > 0 {
+			for _, seg := range v.Segments {
+				assetDur, active := activeByAsset[seg.AssetID]
+				if !active {
+					continue
+				}
+				if seg.EndMS > seg.StartMS {
+					dur += seg.EndMS - seg.StartMS
+				} else {
+					dur += assetDur
+				}
+			}
+		} else {
+			for j := range v.Assets {
+				if v.Assets[j].Status == "active" {
+					dur += v.Assets[j].DurationMS
+				}
+			}
+		}
+		detail.DurationMS = dur
+		break
 	}
 
 	// 4. media_streams.
@@ -559,7 +664,7 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 			sRows.Close()
 			return nil, fmt.Errorf("catalog: scan media_stream: %w", err)
 		}
-		if loc, ok := assetLocs[ms.AssetID]; ok {
+		for _, loc := range assetLocs[ms.AssetID] {
 			detail.Versions[loc.vIdx].Assets[loc.aIdx].Streams = append(
 				detail.Versions[loc.vIdx].Assets[loc.aIdx].Streams, ms,
 			)
@@ -581,7 +686,7 @@ func (r *PGRepository) GetItemDetail(ctx context.Context, itemID int64) (*ItemDe
 			attRows.Close()
 			return nil, fmt.Errorf("catalog: scan media_attachment: %w", err)
 		}
-		if loc, ok := assetLocs[att.AssetID]; ok {
+		for _, loc := range assetLocs[att.AssetID] {
 			detail.Versions[loc.vIdx].Assets[loc.aIdx].Attachments = append(
 				detail.Versions[loc.vIdx].Assets[loc.aIdx].Attachments, att,
 			)

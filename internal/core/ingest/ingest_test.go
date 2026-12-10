@@ -2248,3 +2248,84 @@ func TestScannerParallelRelocationAndSidecarChangeDetection(t *testing.T) {
 		t.Fatalf("unexpected parallel relocation stats: %+v", relocStats)
 	}
 }
+
+func TestMultiEpisodeSpanSliceComputationAndExpansion(t *testing.T) {
+	// 1. ParsePath extracts S01E01-E02 multi-episode span and bulk TV upsert excludes it.
+	parsed := ParsePath(LibraryKindTV, "My Show/Season 01/My.Show.S01E01-E02.mkv")
+	if parsed.Kind != ItemKindEpisode || parsed.SeasonNumber != 1 || parsed.EpisodeNumber != 1 || parsed.EndEpisodeNumber != 2 {
+		t.Fatalf("unexpected parsed multi-episode: %+v", parsed)
+	}
+	if span := MultiEpisodeSpan(parsed); span != 2 {
+		t.Fatalf("MultiEpisodeSpan = %d, want 2", span)
+	}
+
+	single := ParsePath(LibraryKindTV, "My Show/Season 01/My.Show.S01E03.mkv")
+	if canUseTVEpisodeBulkUpsert([]ScannedAsset{
+		{RelPath: parsed.RelPath, Parsed: parsed},
+		{RelPath: single.RelPath, Parsed: single},
+	}) {
+		t.Fatal("canUseTVEpisodeBulkUpsert must exclude multi-episode assets")
+	}
+
+	// 2. Span capping: <= maxMultiEpisodeSpan allowed, > maxMultiEpisodeSpan clamped to 1.
+	parsedCap := ParsePath(LibraryKindTV, "My Show/Season 01/My.Show.S01E01-E08.mkv")
+	if span := MultiEpisodeSpan(parsedCap); span != 8 {
+		t.Fatalf("MultiEpisodeSpan(E01-E08) = %d, want 8", span)
+	}
+	parsedOver := ParsePath(LibraryKindTV, "My Show/Season 01/My.Show.S01E01-E12.mkv")
+	if span := MultiEpisodeSpan(parsedOver); span != 1 {
+		t.Fatalf("MultiEpisodeSpan(E01-E12) = %d, want 1 (clamped)", span)
+	}
+
+	// 3. Proportional slice computation (even, odd, zero, tiny).
+	even := ComputeMultiEpisodeSlices(5400000, nil, 2)
+	if len(even) != 2 || even[0] != (EpisodeSegmentSlice{StartMS: 0, EndMS: 2700000}) || even[1] != (EpisodeSegmentSlice{StartMS: 2700000, EndMS: 5400000}) {
+		t.Fatalf("unexpected even slices: %+v", even)
+	}
+	odd := ComputeMultiEpisodeSlices(1001, nil, 3)
+	if len(odd) != 3 || odd[0].StartMS != 0 || odd[0].EndMS != odd[1].StartMS || odd[1].EndMS != odd[2].StartMS || odd[2].EndMS != 1001 {
+		t.Fatalf("unexpected odd slices: %+v", odd)
+	}
+	zero := ComputeMultiEpisodeSlices(0, nil, 2)
+	if len(zero) != 2 || zero[0] != (EpisodeSegmentSlice{}) || zero[1] != (EpisodeSegmentSlice{}) {
+		t.Fatalf("unexpected zero slices: %+v", zero)
+	}
+	tiny := ComputeMultiEpisodeSlices(1, nil, 2)
+	if len(tiny) != 2 || tiny[0] != (EpisodeSegmentSlice{}) || tiny[1] != (EpisodeSegmentSlice{}) {
+		t.Fatalf("unexpected tiny slices: %+v", tiny)
+	}
+
+	// 4. Chapter-aligned slice computation when chapters cleanly partition into span.
+	chapters := []probe.ChapterFacts{
+		{StartMS: 0, EndMS: 2520000, Title: "Episode 1"},
+		{StartMS: 2520000, EndMS: 5400000, Title: "Episode 2"},
+	}
+	chSlices := ComputeMultiEpisodeSlices(5400000, chapters, 2)
+	if len(chSlices) != 2 || chSlices[0] != (EpisodeSegmentSlice{StartMS: 0, EndMS: 2520000}) || chSlices[1] != (EpisodeSegmentSlice{StartMS: 2520000, EndMS: 5400000}) {
+		t.Fatalf("expected chapter-aligned slices, got %+v", chSlices)
+	}
+	// Overlapping chapters fall back to proportional split.
+	badChapters := []probe.ChapterFacts{
+		{StartMS: 0, EndMS: 3000000},
+		{StartMS: 2000000, EndMS: 5400000},
+	}
+	fbSlices := ComputeMultiEpisodeSlices(5400000, badChapters, 2)
+	if len(fbSlices) != 2 || fbSlices[0].EndMS != 2700000 || fbSlices[1].StartMS != 2700000 {
+		t.Fatalf("expected proportional fallback for overlapping chapters, got %+v", fbSlices)
+	}
+
+	// 5. Per-episode canonical key and title expansion matches single-episode key format.
+	ep1 := ExpandMultiEpisodeParsed(parsed, 1)
+	ep2 := ExpandMultiEpisodeParsed(parsed, 2)
+	singleEp1 := ParsePath(LibraryKindTV, "My Show/Season 01/My.Show.S01E01.mkv")
+	singleEp2 := ParsePath(LibraryKindTV, "My Show/Season 01/My.Show.S01E02.mkv")
+	if ep1.CanonicalKey != singleEp1.CanonicalKey {
+		t.Fatalf("ep1 CanonicalKey = %q, want %q", ep1.CanonicalKey, singleEp1.CanonicalKey)
+	}
+	if ep2.CanonicalKey != singleEp2.CanonicalKey {
+		t.Fatalf("ep2 CanonicalKey = %q, want %q", ep2.CanonicalKey, singleEp2.CanonicalKey)
+	}
+	if ep1.EndEpisodeNumber != 0 || ep2.EndEpisodeNumber != 0 || ep1.Title != "Episode 01" || ep2.Title != "Episode 02" {
+		t.Fatalf("unexpected expanded episodes: ep1=%+v ep2=%+v", ep1, ep2)
+	}
+}

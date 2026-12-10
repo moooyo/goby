@@ -146,12 +146,14 @@ type Config struct {
 	NodeID              string
 	Logger              *slog.Logger
 	MetricsToken        string
+	WebhookToken        string
 	Identity            *identity.Service
 	Playstate           *playstate.Service
 	Workers             *compute.WorkerRegistry
 	Jobs                *jobs.Runner
 	JobsQueue           jobs.Queue
 	Metadata            MetadataAdmin
+	IdentityGraph       IdentityGraphAdmin
 	Libraries           LibraryAdmin
 	OnLibraryDeleted    func(libraryID int64)
 	StopPlaybackSession func(ctx context.Context, sessionID int64) error
@@ -173,12 +175,14 @@ type Handler struct {
 	nodeID              string
 	logger              *slog.Logger
 	metricsToken        string
+	webhookToken        string
 	identity            *identity.Service
 	playstate           *playstate.Service
 	workers             *compute.WorkerRegistry
 	jobs                *jobs.Runner
 	jobsQueue           jobs.Queue
 	metadata            MetadataAdmin
+	identityGraph       IdentityGraphAdmin
 	libraries           LibraryAdmin
 	onLibraryDeleted    func(libraryID int64)
 	stopPlaybackSession func(ctx context.Context, sessionID int64) error
@@ -212,12 +216,14 @@ func NewHandler(cfg Config) *Handler {
 		nodeID:              nodeID,
 		logger:              logger,
 		metricsToken:        strings.TrimSpace(cfg.MetricsToken),
+		webhookToken:        strings.TrimSpace(cfg.WebhookToken),
 		identity:            cfg.Identity,
 		playstate:           cfg.Playstate,
 		workers:             cfg.Workers,
 		jobs:                cfg.Jobs,
 		jobsQueue:           cfg.JobsQueue,
 		metadata:            cfg.Metadata,
+		identityGraph:       cfg.IdentityGraph,
 		libraries:           cfg.Libraries,
 		onLibraryDeleted:    cfg.OnLibraryDeleted,
 		stopPlaybackSession: cfg.StopPlaybackSession,
@@ -261,7 +267,12 @@ func (h *Handler) Routes() http.Handler {
 
 	// Library operations & background jobs
 	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/scan", h.requireAdmin(h.handleEnqueueLibraryScan))
+	mux.HandleFunc("POST /admin/v1/webhooks/ingest", h.requireAdminOrWebhookToken(h.handleWebhookIngest))
 	mux.HandleFunc("GET /admin/v1/jobs", h.requireAdmin(h.handleListJobs))
+
+	// Transactional identity graph merge & split
+	mux.HandleFunc("POST /admin/v1/items/merge", h.requireAdmin(h.handleMergeItems))
+	mux.HandleFunc("POST /admin/v1/items/{itemId}/split", h.requireAdmin(h.handleSplitVersion))
 
 	// Playback observation & remote compute fleet
 	mux.HandleFunc("GET /admin/v1/playback/active", h.requireAdmin(h.handleActivePlayback))

@@ -1217,3 +1217,270 @@ func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
 		}
 	}
 }
+
+type stubIdentityGraphAdmin struct {
+	mergeFn func(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (adminapi.MergeItemsResult, error)
+	splitFn func(ctx context.Context, sourceItemID int64, versionID int64, title string) (adminapi.SplitVersionResult, error)
+}
+
+func (s *stubIdentityGraphAdmin) MergeItems(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (adminapi.MergeItemsResult, error) {
+	return s.mergeFn(ctx, targetItemID, sourceItemIDs)
+}
+
+func (s *stubIdentityGraphAdmin) SplitVersion(ctx context.Context, sourceItemID int64, versionID int64, title string) (adminapi.SplitVersionResult, error) {
+	return s.splitFn(ctx, sourceItemID, versionID, title)
+}
+
+type stubWebhookLibAdmin struct {
+	libs []adminapi.LibrarySummary
+}
+
+func (s *stubWebhookLibAdmin) ListLibraries(_ context.Context) ([]adminapi.LibrarySummary, error) {
+	return append([]adminapi.LibrarySummary(nil), s.libs...), nil
+}
+
+func (s *stubWebhookLibAdmin) CreateLibrary(_ context.Context, _ adminapi.CreateLibraryInput) (adminapi.LibrarySummary, error) {
+	return adminapi.LibrarySummary{}, errors.New("not implemented")
+}
+
+func (s *stubWebhookLibAdmin) UpdateLibrary(_ context.Context, _ int64, _ adminapi.UpdateLibraryInput) (adminapi.LibrarySummary, error) {
+	return adminapi.LibrarySummary{}, errors.New("not implemented")
+}
+
+func (s *stubWebhookLibAdmin) DeleteLibrary(_ context.Context, _ int64) error {
+	return errors.New("not implemented")
+}
+
+func TestIdentityMergeSplitAndWebhookIngestEndpoints(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 3, 28, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	evBus := bus.NewMemoryBus("node-webhook")
+	defer func() { _ = evBus.Close() }()
+	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+		identity.WithBcryptCost(bcrypt.MinCost),
+		identity.WithClock(nowFn),
+	)
+	defer func() { _ = idSvc.Close() }()
+
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "admin",
+		Password: "admin-password",
+		Role:     identity.RoleAdmin,
+	}); err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "viewer",
+		Password: "viewer-password",
+		Role:     identity.RoleUser,
+	}); err != nil {
+		t.Fatalf("create viewer: %v", err)
+	}
+
+	adminToken, _, err := idSvc.Authenticate(ctx, "admin", "admin-password", "test", "dev-a", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("admin login: %v", err)
+	}
+	viewerToken, _, err := idSvc.Authenticate(ctx, "viewer", "viewer-password", "test", "dev-u", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("viewer login: %v", err)
+	}
+
+	jobQueue := jobs.NewMemoryQueue()
+	jobRunner := jobs.NewRunner(jobQueue, evBus, jobs.RunnerConfig{NodeID: "node-webhook"})
+
+	libAdmin := &stubWebhookLibAdmin{
+		libs: []adminapi.LibrarySummary{
+			{ID: 1, Name: "Movies", Kind: "movie", StorageURI: "/media/movies"},
+			{ID: 2, Name: "TV", Kind: "tv", StorageURI: "file:///media/tv"},
+			{ID: 3, Name: "Music", Kind: "music", StorageURI: "/media/music"},
+		},
+	}
+
+	igAdmin := &stubIdentityGraphAdmin{
+		mergeFn: func(_ context.Context, targetItemID int64, sourceItemIDs []int64) (adminapi.MergeItemsResult, error) {
+			if targetItemID == 404 {
+				return adminapi.MergeItemsResult{}, adminapi.ErrIdentityItemNotFound
+			}
+			if targetItemID == 400 {
+				return adminapi.MergeItemsResult{}, adminapi.ErrInvalidMergeRequest
+			}
+			return adminapi.MergeItemsResult{
+				TargetItemID:     targetItemID,
+				MergedSourceIDs:  sourceItemIDs,
+				MovedVersions:    len(sourceItemIDs),
+				MergedPlaystates: 2,
+				LibraryID:        1,
+			}, nil
+		},
+		splitFn: func(_ context.Context, sourceItemID int64, versionID int64, _ string) (adminapi.SplitVersionResult, error) {
+			if sourceItemID == 404 {
+				return adminapi.SplitVersionResult{}, adminapi.ErrIdentityItemNotFound
+			}
+			if sourceItemID == 409 {
+				return adminapi.SplitVersionResult{}, adminapi.ErrCannotSplitVersion
+			}
+			return adminapi.SplitVersionResult{
+				SourceItemID:     sourceItemID,
+				NewItemID:        9001,
+				MovedVersionID:   versionID,
+				CopiedPlaystates: 2,
+				LibraryID:        1,
+			}, nil
+		},
+	}
+
+	var auditBuf bytes.Buffer
+	handler := adminapi.NewHandler(adminapi.Config{
+		NodeID:        "node-webhook",
+		Logger:        slog.New(slog.NewJSONHandler(&auditBuf, nil)),
+		WebhookToken:  "hook-secret-xyz",
+		Identity:      idSvc,
+		Jobs:          jobRunner,
+		JobsQueue:     jobQueue,
+		Libraries:     libAdmin,
+		IdentityGraph: igAdmin,
+		Now:           func() time.Time { return now },
+	}).Routes()
+
+	doReq := func(method, target, token string, body string, extraHdr map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		for k, v := range extraHdr {
+			req.Header.Set(k, v)
+		}
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 1. Merge auth & error mapping.
+	if rr := doReq(http.MethodPost, "/admin/v1/items/merge", viewerToken, `{"target_item_id":10,"source_item_ids":[11]}`, nil); rr.Code != http.StatusForbidden {
+		t.Fatalf("non-admin merge status = %d, want 403", rr.Code)
+	}
+	if rr := doReq(http.MethodPost, "/admin/v1/items/merge", adminToken, `{"target_item_id":404,"source_item_ids":[11]}`, nil); rr.Code != http.StatusNotFound {
+		t.Fatalf("missing item merge status = %d, want 404", rr.Code)
+	}
+	if rr := doReq(http.MethodPost, "/admin/v1/items/merge", adminToken, `{"target_item_id":400,"source_item_ids":[11]}`, nil); rr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid merge status = %d, want 400", rr.Code)
+	}
+	rrMerge := doReq(http.MethodPost, "/admin/v1/items/merge", adminToken, `{"target_item_id":10,"source_item_ids":[11,12]}`, nil)
+	if rrMerge.Code != http.StatusOK {
+		t.Fatalf("merge status = %d, want 200: %s", rrMerge.Code, rrMerge.Body.String())
+	}
+	var mergeRes adminapi.MergeItemsResult
+	if err := json.Unmarshal(rrMerge.Body.Bytes(), &mergeRes); err != nil {
+		t.Fatalf("decode merge result: %v", err)
+	}
+	if mergeRes.TargetItemID != 10 || mergeRes.MovedVersions != 2 || mergeRes.MergedPlaystates != 2 {
+		t.Fatalf("unexpected merge result: %+v", mergeRes)
+	}
+
+	// 2. Split auth & error mapping.
+	if rr := doReq(http.MethodPost, "/admin/v1/items/409/split", adminToken, `{"version_id":5}`, nil); rr.Code != http.StatusConflict {
+		t.Fatalf("single-version split status = %d, want 409", rr.Code)
+	}
+	if rr := doReq(http.MethodPost, "/admin/v1/items/404/split", adminToken, `{"version_id":5}`, nil); rr.Code != http.StatusNotFound {
+		t.Fatalf("missing item split status = %d, want 404", rr.Code)
+	}
+	rrSplit := doReq(http.MethodPost, "/admin/v1/items/10/split", adminToken, `{"version_id":55,"title":"Director Cut"}`, nil)
+	if rrSplit.Code != http.StatusCreated {
+		t.Fatalf("split status = %d, want 201: %s", rrSplit.Code, rrSplit.Body.String())
+	}
+	var splitRes adminapi.SplitVersionResult
+	if err := json.Unmarshal(rrSplit.Body.Bytes(), &splitRes); err != nil {
+		t.Fatalf("decode split result: %v", err)
+	}
+	if splitRes.NewItemID != 9001 || splitRes.MovedVersionID != 55 || splitRes.CopiedPlaystates != 2 {
+		t.Fatalf("unexpected split result: %+v", splitRes)
+	}
+
+	// 3. Webhook ingest: native payload with deduplication across files in the same folder.
+	rrNative := doReq(http.MethodPost, "/admin/v1/webhooks/ingest", adminToken,
+		`{"library_id":1,"paths":["Movies/Inception (2010)/Inception.mkv","Movies/Inception (2010)/Inception.en.srt"]}`, nil)
+	if rrNative.Code != http.StatusAccepted {
+		t.Fatalf("native webhook status = %d, want 202: %s", rrNative.Code, rrNative.Body.String())
+	}
+	var nativeRes adminapi.WebhookIngestResponse
+	if err := json.Unmarshal(rrNative.Body.Bytes(), &nativeRes); err != nil {
+		t.Fatalf("decode native webhook response: %v", err)
+	}
+	if nativeRes.LibraryID != 1 || nativeRes.JobsEnqueued != 1 || len(nativeRes.Prefixes) != 1 || nativeRes.Prefixes[0] != "Movies/Inception (2010)" {
+		t.Fatalf("unexpected native webhook response: %+v", nativeRes)
+	}
+
+	// 4. Webhook ingest: Radarr payload using dedicated webhook token via X-Webhook-Token.
+	rrRadarr := doReq(http.MethodPost, "/admin/v1/webhooks/ingest", "",
+		`{"eventType":"Download","movie":{"folderPath":"/media/movies/Dune (2021)"},"movieFile":{"relativePath":"Dune (2021) - 4K.mkv"}}`,
+		map[string]string{"X-Webhook-Token": "hook-secret-xyz"})
+	if rrRadarr.Code != http.StatusAccepted {
+		t.Fatalf("radarr webhook status = %d, want 202: %s", rrRadarr.Code, rrRadarr.Body.String())
+	}
+	var radarrRes adminapi.WebhookIngestResponse
+	if err := json.Unmarshal(rrRadarr.Body.Bytes(), &radarrRes); err != nil {
+		t.Fatalf("decode radarr response: %v", err)
+	}
+	if radarrRes.LibraryID != 1 || radarrRes.JobsEnqueued != 1 || len(radarrRes.Prefixes) != 1 || radarrRes.Prefixes[0] != "Dune (2021)" {
+		t.Fatalf("unexpected radarr response: %+v", radarrRes)
+	}
+
+	// 5. Webhook ingest: Sonarr multi-episode download payload deduplicates to 1 season prefix.
+	rrSonarr := doReq(http.MethodPost, "/admin/v1/webhooks/ingest", "hook-secret-xyz",
+		`{"eventType":"Download","series":{"path":"/media/tv/Andor (2022)"},"episodeFiles":[{"relativePath":"Season 01/Andor - S01E01.mkv"},{"relativePath":"Season 01/Andor - S01E02.mkv"}]}`, nil)
+	if rrSonarr.Code != http.StatusAccepted {
+		t.Fatalf("sonarr webhook status = %d, want 202: %s", rrSonarr.Code, rrSonarr.Body.String())
+	}
+	var sonarrRes adminapi.WebhookIngestResponse
+	if err := json.Unmarshal(rrSonarr.Body.Bytes(), &sonarrRes); err != nil {
+		t.Fatalf("decode sonarr response: %v", err)
+	}
+	if sonarrRes.LibraryID != 2 || sonarrRes.JobsEnqueued != 1 || len(sonarrRes.Prefixes) != 1 || sonarrRes.Prefixes[0] != "Andor (2022)/Season 01" {
+		t.Fatalf("unexpected sonarr response: %+v", sonarrRes)
+	}
+
+	// 6. Webhook ingest: Test event returns 202 with 0 jobs enqueued.
+	rrTest := doReq(http.MethodPost, "/admin/v1/webhooks/ingest", "hook-secret-xyz", `{"eventType":"Test"}`, nil)
+	if rrTest.Code != http.StatusAccepted {
+		t.Fatalf("webhook test event status = %d, want 202: %s", rrTest.Code, rrTest.Body.String())
+	}
+
+	// 7. Webhook ingest: path traversal & bad auth rejected cleanly.
+	for _, badBody := range []string{
+		`{"library_id":1,"paths":["../etc/passwd"]}`,
+		`{"library_id":1,"paths":["Movies/../../etc/passwd"]}`,
+		`{"library_id":1,"paths":["Movies\\Inception.mkv"]}`,
+		`{"eventType":"Download","movie":{"folderPath":"/media/movies/../../etc"},"movieFile":{"relativePath":"passwd"}}`,
+	} {
+		if rr := doReq(http.MethodPost, "/admin/v1/webhooks/ingest", "hook-secret-xyz", badBody, nil); rr.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for bad webhook payload %s, got %d (%s)", badBody, rr.Code, rr.Body.String())
+		}
+	}
+	if rr := doReq(http.MethodPost, "/admin/v1/webhooks/ingest", "wrong-token", `{"library_id":1,"paths":["Movies/A.mkv"]}`, nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong webhook token, got %d", rr.Code)
+	}
+
+	// 8. Verify exact KindLibraryScan jobs queued with clean prefixes (zero full-library scans).
+	queued, err := jobQueue.ListRecent(ctx, 20, jobs.StateQueued, jobs.KindLibraryScan)
+	if err != nil {
+		t.Fatalf("ListRecent: %v", err)
+	}
+	if len(queued) != 3 {
+		t.Fatalf("expected 3 deduplicated library_scan jobs, got %d: %+v", len(queued), queued)
+	}
+	for _, j := range queued {
+		var p struct {
+			LibraryID int64  `json:"library_id"`
+			Prefix    string `json:"prefix"`
+		}
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			t.Fatalf("unmarshal job payload: %v", err)
+		}
+		if p.Prefix == "" {
+			t.Fatalf("webhook job %d has empty prefix (must never trigger full-library walk)", j.ID)
+		}
+	}
+}

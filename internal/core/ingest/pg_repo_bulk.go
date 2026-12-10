@@ -74,6 +74,9 @@ func canUseTVEpisodeBulkUpsert(assets []ScannedAsset) bool {
 		if a.Parsed.Kind != ItemKindEpisode || a.Parsed.CanonicalKey == "" || a.Parsed.SeriesCanonicalKey == "" {
 			return false
 		}
+		if a.Parsed.EndEpisodeNumber > a.Parsed.EpisodeNumber {
+			return false
+		}
 		if len(a.Facts.Chapters) > 0 || len(a.SidecarSubtitles) > 0 {
 			return false
 		}
@@ -697,6 +700,64 @@ func (r *PGRepository) bulkPersistMediaForItems(
 	aRows.Close()
 	if err := aRows.Err(); err != nil {
 		return nil, err
+	}
+
+	// 2.5. Bulk UNNEST upsert canonical playable_segments in deterministic (version_id, part_index) order.
+	type bulkSegRow struct {
+		versionID int64
+		partIndex int
+		assetID   int64
+		endMS     int64
+	}
+	segRows := make([]bulkSegRow, 0, n)
+	type segKey struct {
+		versionID int64
+		partIndex int
+	}
+	seenSeg := make(map[segKey]struct{}, n)
+	for i := 0; i < n; i++ {
+		pi := max(partIdx[i], 0)
+		k := segKey{versionID: orderedVerIDs[i], partIndex: pi}
+		if _, dup := seenSeg[k]; dup {
+			continue
+		}
+		seenSeg[k] = struct{}{}
+		segRows = append(segRows, bulkSegRow{
+			versionID: orderedVerIDs[i],
+			partIndex: pi,
+			assetID:   assetIDByPath[relPaths[i]],
+			endMS:     max(durations[i], int64(0)),
+		})
+	}
+	sort.Slice(segRows, func(i, j int) bool {
+		if segRows[i].versionID != segRows[j].versionID {
+			return segRows[i].versionID < segRows[j].versionID
+		}
+		return segRows[i].partIndex < segRows[j].partIndex
+	})
+	if len(segRows) > 0 {
+		segVerIDs := make([]int64, len(segRows))
+		segParts := make([]int, len(segRows))
+		segAssetIDs := make([]int64, len(segRows))
+		segEnds := make([]int64, len(segRows))
+		for i, sr := range segRows {
+			segVerIDs[i] = sr.versionID
+			segParts[i] = sr.partIndex
+			segAssetIDs[i] = sr.assetID
+			segEnds[i] = sr.endMS
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
+			SELECT vid, pi, aid, 0, ems
+			FROM unnest($1::bigint[], $2::integer[], $3::bigint[], $4::bigint[]) AS u(vid, pi, aid, ems)
+			ON CONFLICT (version_id, part_index) DO UPDATE SET
+				asset_id = EXCLUDED.asset_id,
+				start_ms = EXCLUDED.start_ms,
+				end_ms   = EXCLUDED.end_ms`,
+			segVerIDs, segParts, segAssetIDs, segEnds,
+		); err != nil {
+			return nil, err
+		}
 	}
 
 	// 3. Bulk replace media_streams (DELETE + UNNEST INSERT).

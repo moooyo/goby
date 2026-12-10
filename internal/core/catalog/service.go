@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 // Repository defines the persistence and fallback boundary for core/catalog.
@@ -59,9 +61,18 @@ type Service struct {
 	index       *Index
 	repo        Repository
 	detailCache *detailCache
+	eventBus    bus.Bus
 
 	detailFlightMu sync.Mutex
 	detailInflight map[int64]*detailLoadCall
+}
+
+// SetEventBus attaches a cluster event bus so transactional mutations (such as
+// identity merge/split) publish compact TopicCatalogDelta notifications.
+func (s *Service) SetEventBus(b bus.Bus) {
+	if s != nil {
+		s.eventBus = b
+	}
 }
 
 // NewService creates a catalog Service backed by idx and repo.

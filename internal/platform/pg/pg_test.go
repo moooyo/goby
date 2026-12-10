@@ -14,11 +14,11 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 3 {
-		t.Fatalf("expected 3 migrations (v1..v3), got %d", len(migrations))
+	if len(migrations) != 4 {
+		t.Fatalf("expected 4 migrations (v1..v4), got %d", len(migrations))
 	}
-	if migrations[0].Version != 1 || migrations[1].Version != 2 || migrations[2].Version != 3 {
-		t.Fatalf("expected consecutive versions [1, 2, 3], got [%d, %d, %d]", migrations[0].Version, migrations[1].Version, migrations[2].Version)
+	if migrations[0].Version != 1 || migrations[1].Version != 2 || migrations[2].Version != 3 || migrations[3].Version != 4 {
+		t.Fatalf("expected consecutive versions [1, 2, 3, 4], got [%d, %d, %d, %d]", migrations[0].Version, migrations[1].Version, migrations[2].Version, migrations[3].Version)
 	}
 	if migrations[1].Name != "0002_p3_indexes_and_constraints.sql" {
 		t.Fatalf("unexpected v2 migration name %q", migrations[1].Name)
@@ -26,11 +26,15 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if migrations[2].Name != "0003_p0_precomputed_index.sql" {
 		t.Fatalf("unexpected v3 migration name %q", migrations[2].Name)
 	}
+	if migrations[3].Name != "0004_p3_playable_segments_and_identity.sql" {
+		t.Fatalf("unexpected v4 migration name %q", migrations[3].Name)
+	}
 
 	sqlV1 := migrations[0].SQL
 	sqlV2 := migrations[1].SQL
 	sqlV3 := migrations[2].SQL
-	allSQL := sqlV1 + "\n" + sqlV2 + "\n" + sqlV3
+	sqlV4 := migrations[3].SQL
+	allSQL := sqlV1 + "\n" + sqlV2 + "\n" + sqlV3 + "\n" + sqlV4
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
 	for _, forbidden := range []string{"ticks", "EnableAllFolders", "is_hidden", "notification_journal_state", "auth_epoch", "catalog_epoch", "UNLOGGED"} {
@@ -108,6 +112,23 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		if !strings.Contains(sqlV3, mustContain) {
 			t.Errorf("migration v3 missing required clause %q", mustContain)
 		}
+	}
+
+	// Verify P3-2 playable_segments and catalog_item_external_ids schema in v4.
+	for _, mustContain := range []string{
+		"CREATE TABLE IF NOT EXISTS playable_segments",
+		"CREATE INDEX IF NOT EXISTS playable_segments_asset_idx",
+		"INSERT INTO playable_segments",
+		"ON CONFLICT (version_id, part_index) DO NOTHING",
+		"CREATE TABLE IF NOT EXISTS catalog_item_external_ids",
+		"CREATE INDEX IF NOT EXISTS catalog_item_external_ids_lookup_idx",
+	} {
+		if !strings.Contains(sqlV4, mustContain) {
+			t.Errorf("migration v4 missing required clause %q", mustContain)
+		}
+	}
+	if nonIdempotentIdx.MatchString(sqlV4) {
+		t.Errorf("migration v4 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 

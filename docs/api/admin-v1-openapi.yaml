@@ -502,6 +502,109 @@ paths:
       responses:
         '200':
           description: Encoded metadata document
+  /admin/v1/webhooks/ingest:
+    post:
+      operationId: webhookIngest
+      summary: Trigger event-driven targeted prefix scan jobs from native or Sonarr/Radarr/Lidarr webhooks
+      security:
+        - BearerAuth: []
+        - WebhookTokenAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookIngestRequest'
+      responses:
+        '202':
+          description: Targeted prefix library scan job(s) queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookIngestResponse'
+        '400':
+          description: Invalid webhook payload or forbidden path traversal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Target library not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/items/merge:
+    post:
+      operationId: mergeCatalogItems
+      summary: Transactionally merge duplicate catalog items into one target item while preserving versions, playstates, collections, and external IDs
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MergeItemsRequest'
+      responses:
+        '200':
+          description: Items merged losslessly
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MergeItemsResult'
+        '400':
+          description: Invalid merge request (duplicate/self target, mismatched library or kind)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Target or source catalog item not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/items/{itemId}/split:
+    post:
+      operationId: splitCatalogItemVersion
+      summary: Transactionally split a media version into a new catalog item while preserving orderings and copying user playstates losslessly
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SplitVersionRequest'
+      responses:
+        '201':
+          description: Version split into a new catalog item
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SplitVersionResult'
+        '400':
+          description: Invalid itemId or split request payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Catalog item or version not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Item has fewer than two versions and cannot be split
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /admin/v1/metrics:
     get:
       operationId: getAdminMetrics
@@ -525,6 +628,10 @@ components:
       type: http
       scheme: bearer
       description: Optional static scrape token configured via GOBY_METRICS_TOKEN for Prometheus scrapers.
+    WebhookTokenAuth:
+      type: http
+      scheme: bearer
+      description: Optional static webhook token configured via GOBY_WEBHOOK_TOKEN (accepted via Bearer, X-Webhook-Token, or X-Api-Key).
   schemas:
     ErrorEnvelope:
       type: object
@@ -932,3 +1039,105 @@ components:
           type: array
           items:
             type: string
+    MergeItemsRequest:
+      type: object
+      required: [target_item_id, source_item_ids]
+      properties:
+        target_item_id:
+          type: integer
+          format: int64
+        source_item_ids:
+          type: array
+          items:
+            type: integer
+            format: int64
+    MergeItemsResult:
+      type: object
+      required: [target_item_id, merged_source_ids, moved_versions, merged_playstates, library_id]
+      properties:
+        target_item_id:
+          type: integer
+          format: int64
+        merged_source_ids:
+          type: array
+          items:
+            type: integer
+            format: int64
+        moved_versions:
+          type: integer
+        merged_playstates:
+          type: integer
+        library_id:
+          type: integer
+          format: int64
+    SplitVersionRequest:
+      type: object
+      required: [version_id]
+      properties:
+        version_id:
+          type: integer
+          format: int64
+        title:
+          type: string
+    SplitVersionResult:
+      type: object
+      required: [source_item_id, new_item_id, moved_version_id, copied_playstates, library_id]
+      properties:
+        source_item_id:
+          type: integer
+          format: int64
+        new_item_id:
+          type: integer
+          format: int64
+        moved_version_id:
+          type: integer
+          format: int64
+        copied_playstates:
+          type: integer
+        library_id:
+          type: integer
+          format: int64
+    WebhookIngestRequest:
+      type: object
+      description: Native {library_id, paths} payload or Sonarr/Radarr/Lidarr webhook event payload.
+      properties:
+        library_id:
+          type: integer
+          format: int64
+        paths:
+          type: array
+          items:
+            type: string
+        eventType:
+          type: string
+        movie:
+          type: object
+        movieFile:
+          type: object
+        series:
+          type: object
+        episodeFile:
+          type: object
+        episodeFiles:
+          type: array
+          items:
+            type: object
+        artist:
+          type: object
+        trackFiles:
+          type: array
+          items:
+            type: object
+    WebhookIngestResponse:
+      type: object
+      required: [jobs_enqueued, prefixes, library_id]
+      properties:
+        jobs_enqueued:
+          type: integer
+        prefixes:
+          type: array
+          items:
+            type: string
+        library_id:
+          type: integer
+          format: int64

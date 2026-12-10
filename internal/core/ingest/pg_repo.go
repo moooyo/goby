@@ -5,10 +5,109 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/moooyo/goby/internal/kernel/probe"
 )
+
+const maxMultiEpisodeSpan = 8
+
+// EpisodeSegmentSlice describes a single episode's [StartMS, EndMS) window
+// inside a shared multi-episode physical media asset.
+type EpisodeSegmentSlice struct {
+	StartMS int64
+	EndMS   int64
+}
+
+// MultiEpisodeSpan returns the number of episodes covered by parsed.
+// Ranges wider than maxMultiEpisodeSpan are clamped back to 1 (single episode)
+// to guard against malformed filenames.
+func MultiEpisodeSpan(parsed ParsedMedia) int {
+	if parsed.Kind != ItemKindEpisode || parsed.EpisodeNumber <= 0 || parsed.EndEpisodeNumber <= parsed.EpisodeNumber {
+		return 1
+	}
+	span := parsed.EndEpisodeNumber - parsed.EpisodeNumber + 1
+	if span > maxMultiEpisodeSpan {
+		return 1
+	}
+	return span
+}
+
+// ComputeMultiEpisodeSlices partitions durationMS across span episodes.
+// When chapters cleanly partition into span valid non-overlapping intervals,
+// chapter boundaries are used; otherwise proportional slices are returned
+// (or zero ranges when durationMS == 0 or durationMS < span).
+func ComputeMultiEpisodeSlices(durationMS int64, chapters []probe.ChapterFacts, span int) []EpisodeSegmentSlice {
+	if span <= 1 {
+		dur := max(durationMS, int64(0))
+		return []EpisodeSegmentSlice{{StartMS: 0, EndMS: dur}}
+	}
+
+	if len(chapters) == span {
+		valid := true
+		for i, ch := range chapters {
+			if ch.StartMS < 0 || ch.EndMS <= ch.StartMS {
+				valid = false
+				break
+			}
+			if i > 0 && ch.StartMS < chapters[i-1].EndMS {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			out := make([]EpisodeSegmentSlice, span)
+			for i, ch := range chapters {
+				out[i] = EpisodeSegmentSlice{StartMS: ch.StartMS, EndMS: ch.EndMS}
+			}
+			return out
+		}
+	}
+
+	out := make([]EpisodeSegmentSlice, span)
+	if durationMS < int64(span) {
+		return out
+	}
+	for i := 0; i < span; i++ {
+		out[i] = EpisodeSegmentSlice{
+			StartMS: (durationMS * int64(i)) / int64(span),
+			EndMS:   (durationMS * int64(i+1)) / int64(span),
+		}
+	}
+	return out
+}
+
+// ExpandMultiEpisodeParsed derives a clean per-episode ParsedMedia for ep from
+// a multi-episode file's parsed attributes.
+func ExpandMultiEpisodeParsed(parsed ParsedMedia, ep int) ParsedMedia {
+	cp := parsed
+	cp.EpisodeNumber = ep
+	cp.EndEpisodeNumber = 0
+
+	if parsed.SeriesCanonicalKey != "" {
+		seriesIdentity := strings.TrimPrefix(parsed.SeriesCanonicalKey, "series:")
+		cp.CanonicalKey = fmt.Sprintf("episode:%s:s%02de%02d", seriesIdentity, parsed.SeasonNumber, ep)
+	} else {
+		cp.CanonicalKey = fmt.Sprintf("%s:e%02d", parsed.CanonicalKey, ep)
+	}
+
+	genericFirst := parsed.Title == "" ||
+		parsed.Title == fmt.Sprintf("Episode %d", parsed.EpisodeNumber) ||
+		parsed.Title == fmt.Sprintf("Episode %02d", parsed.EpisodeNumber)
+	switch {
+	case genericFirst:
+		cp.Title = fmt.Sprintf("Episode %02d", ep)
+	case ep == parsed.EpisodeNumber:
+		cp.Title = parsed.Title
+	default:
+		cp.Title = fmt.Sprintf("%s (Episode %02d)", parsed.Title, ep)
+	}
+	cp.SortTitle = makeSortTitle(cp.Title)
+	return cp
+}
 
 var (
 	_ Repository           = (*PGRepository)(nil)
@@ -126,15 +225,64 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 	records := make([]UpsertedRecord, 0, len(sortedAssets))
 
 	for _, asset := range sortedAssets {
+		label := asset.Parsed.VersionLabel
+		if label == "" {
+			label = DefaultVersionLabel
+		}
+
+		if span := MultiEpisodeSpan(asset.Parsed); span > 1 {
+			slices := ComputeMultiEpisodeSlices(asset.Facts.DurationMS, asset.Facts.Chapters, span)
+			var sharedAssetID int64
+			var mediaRev int32
+
+			for i := 0; i < span; i++ {
+				ep := asset.Parsed.EpisodeNumber + i
+				epParsed := ExpandMultiEpisodeParsed(asset.Parsed, ep)
+
+				itemID, seriesID, seasonID, err := r.upsertHierarchy(ctx, tx, libraryID, epParsed, itemCache)
+				if err != nil {
+					return nil, err
+				}
+				versionID, err := r.ensureMediaVersion(ctx, tx, itemID, label, versionCache)
+				if err != nil {
+					return nil, err
+				}
+				if i == 0 {
+					sharedAssetID, mediaRev, err = r.upsertMediaAsset(ctx, tx, libraryID, versionID, asset)
+					if err != nil {
+						return nil, err
+					}
+					if err := r.replaceMediaStreams(ctx, tx, sharedAssetID, asset); err != nil {
+						return nil, err
+					}
+					if err := r.replaceContainerMarkers(ctx, tx, sharedAssetID, asset); err != nil {
+						return nil, err
+					}
+				}
+				if err := r.upsertPlayableSegment(ctx, tx, versionID, 0, sharedAssetID, slices[i].StartMS, slices[i].EndMS); err != nil {
+					return nil, err
+				}
+
+				records = append(records, UpsertedRecord{
+					ItemID:        itemID,
+					SeriesID:      seriesID,
+					SeasonID:      seasonID,
+					VersionID:     versionID,
+					AssetID:       sharedAssetID,
+					RelPath:       asset.RelPath,
+					MediaRevision: mediaRev,
+					CanonicalKey:  epParsed.CanonicalKey,
+					EpisodeNumber: ep,
+				})
+			}
+			continue
+		}
+
 		itemID, seriesID, seasonID, err := r.upsertHierarchy(ctx, tx, libraryID, asset.Parsed, itemCache)
 		if err != nil {
 			return nil, err
 		}
 
-		label := asset.Parsed.VersionLabel
-		if label == "" {
-			label = DefaultVersionLabel
-		}
 		versionID, err := r.ensureMediaVersion(ctx, tx, itemID, label, versionCache)
 		if err != nil {
 			return nil, err
@@ -142,6 +290,12 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 
 		assetID, mediaRev, err := r.upsertMediaAsset(ctx, tx, libraryID, versionID, asset)
 		if err != nil {
+			return nil, err
+		}
+
+		partIdx := max(asset.Parsed.PartIndex, 0)
+		durMS := max(asset.Facts.DurationMS, int64(0))
+		if err := r.upsertPlayableSegment(ctx, tx, versionID, partIdx, assetID, 0, durMS); err != nil {
 			return nil, err
 		}
 
@@ -161,6 +315,8 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 			AssetID:       assetID,
 			RelPath:       asset.RelPath,
 			MediaRevision: mediaRev,
+			CanonicalKey:  asset.Parsed.CanonicalKey,
+			EpisodeNumber: asset.Parsed.EpisodeNumber,
 		})
 	}
 
@@ -575,6 +731,32 @@ func (r *PGRepository) upsertMediaAsset(
 		return 0, 0, err
 	}
 	return assetID, persistedRev, nil
+}
+
+func (r *PGRepository) upsertPlayableSegment(
+	ctx context.Context,
+	tx pgx.Tx,
+	versionID int64,
+	partIndex int,
+	assetID int64,
+	startMS int64,
+	endMS int64,
+) error {
+	partIndex = max(partIndex, 0)
+	startMS = max(startMS, int64(0))
+	if endMS < 0 || (endMS > 0 && endMS <= startMS) {
+		endMS = 0
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (version_id, part_index) DO UPDATE SET
+			asset_id = EXCLUDED.asset_id,
+			start_ms = EXCLUDED.start_ms,
+			end_ms   = EXCLUDED.end_ms`,
+		versionID, partIndex, assetID, startMS, endMS,
+	)
+	return err
 }
 
 func (r *PGRepository) replaceMediaStreams(ctx context.Context, tx pgx.Tx, assetID int64, asset ScannedAsset) error {

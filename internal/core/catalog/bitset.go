@@ -797,3 +797,29 @@ func (c *userStateCache) ApplyProgressDelta(userID, itemID, positionMS, lastPlay
 func (c *userStateCache) GetOrLoad(ctx context.Context, userID int64, loader func(context.Context, int64) (map[int64]UserItemSummary, error)) (*userEntry, error) {
 	return c.shardFor(userID).getOrLoad(ctx, userID, loader)
 }
+
+func (c *userStateCache) Invalidate(userID int64) {
+	if userID == 0 {
+		return
+	}
+	sh := c.shardFor(userID)
+	sh.mu.Lock()
+	if elem, ok := sh.entries[userID]; ok {
+		sh.ll.Remove(elem)
+		delete(sh.entries, userID)
+	}
+	delete(sh.pending, userID)
+	sh.mu.Unlock()
+}
+
+func (c *userStateCache) InvalidateAll() {
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		sh.ll.Init()
+		clear(sh.entries)
+		clear(sh.pending)
+		sh.pendingOrder = sh.pendingOrder[:0]
+		sh.mu.Unlock()
+	}
+}

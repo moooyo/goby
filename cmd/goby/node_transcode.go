@@ -754,6 +754,66 @@ func mapMetadataAdminError(err error) error {
 	return err
 }
 
+// --- Adapter: catalog.Service -> adminapi.IdentityGraphAdmin ---
+
+type identityGraphAdminAdapter struct {
+	svc *catalog.Service
+}
+
+var _ adminapi.IdentityGraphAdmin = (*identityGraphAdminAdapter)(nil)
+
+func (a *identityGraphAdminAdapter) MergeItems(
+	ctx context.Context,
+	targetItemID int64,
+	sourceItemIDs []int64,
+) (adminapi.MergeItemsResult, error) {
+	res, err := a.svc.MergeItems(ctx, targetItemID, sourceItemIDs)
+	if err != nil {
+		return adminapi.MergeItemsResult{}, mapIdentityGraphAdminError(err)
+	}
+	return adminapi.MergeItemsResult{
+		TargetItemID:     res.TargetItemID,
+		MergedSourceIDs:  res.MergedSourceIDs,
+		MovedVersions:    res.MovedVersions,
+		MergedPlaystates: res.MergedPlaystates,
+		LibraryID:        res.LibraryID,
+	}, nil
+}
+
+func (a *identityGraphAdminAdapter) SplitVersion(
+	ctx context.Context,
+	sourceItemID int64,
+	versionID int64,
+	title string,
+) (adminapi.SplitVersionResult, error) {
+	res, err := a.svc.SplitVersion(ctx, sourceItemID, versionID, title)
+	if err != nil {
+		return adminapi.SplitVersionResult{}, mapIdentityGraphAdminError(err)
+	}
+	return adminapi.SplitVersionResult{
+		SourceItemID:     res.SourceItemID,
+		NewItemID:        res.NewItemID,
+		MovedVersionID:   res.MovedVersionID,
+		CopiedPlaystates: res.CopiedPlaystates,
+		LibraryID:        res.LibraryID,
+	}, nil
+}
+
+func mapIdentityGraphAdminError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, catalog.ErrNotFound):
+		return fmt.Errorf("%w: %v", adminapi.ErrIdentityItemNotFound, err)
+	case errors.Is(err, catalog.ErrInvalidMerge):
+		return fmt.Errorf("%w: %v", adminapi.ErrInvalidMergeRequest, err)
+	case errors.Is(err, catalog.ErrCannotSplitSingleVersion):
+		return fmt.Errorf("%w: %v", adminapi.ErrCannotSplitVersion, err)
+	default:
+		return err
+	}
+}
+
 // probeServerVideoCodecs returns the canonical union of locally compiled FFmpeg
 // video encoders and active remote compute workers' verified hardware encoders.
 // Returns nil when neither local nor cluster encoders are discovered so callers

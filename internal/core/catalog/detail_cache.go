@@ -291,6 +291,9 @@ func cloneItemDetail(src *ItemDetail) *ItemDetail {
 					vCopy.Assets[j] = aCopy
 				}
 			}
+			if v.Segments != nil {
+				vCopy.Segments = append([]PlayableSegment(nil), v.Segments...)
+			}
 			cp.Versions[i] = vCopy
 		}
 	}
@@ -344,6 +347,9 @@ func estimateItemDetailBytes(d *ItemDetail) int64 {
 				total += int64(unsafe.Sizeof(MediaAttachment{})) +
 					int64(len(att.Filename)+len(att.MimeType)+len(att.BlobKey))
 			}
+		}
+		for _, seg := range v.Segments {
+			total += int64(unsafe.Sizeof(PlayableSegment{})) + int64(len(seg.PlaylistRef))
 		}
 	}
 	for _, e := range d.Entities {
