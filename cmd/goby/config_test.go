@@ -629,3 +629,158 @@ func TestNodeTopicEpochResetRefreshesCatalogAndRevocations(t *testing.T) {
 		t.Fatal("expected disabled user revoked after TopicEpochReset identity WarmRevocations")
 	}
 }
+
+func TestLoadConfigBusBackends(t *testing.T) {
+	t.Run("defaults_to_pg_outbox", func(t *testing.T) {
+		cfg, err := LoadConfig(func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("LoadConfig default: %v", err)
+		}
+		if cfg.BusBackend != string(bus.BackendPGOutbox) {
+			t.Fatalf("BusBackend = %q, want %q", cfg.BusBackend, bus.BackendPGOutbox)
+		}
+		if cfg.WALPublication != bus.DefaultWALPublication {
+			t.Fatalf("WALPublication = %q, want %q", cfg.WALPublication, bus.DefaultWALPublication)
+		}
+		if cfg.WALSlotPrefix != bus.DefaultWALSlotPrefix {
+			t.Fatalf("WALSlotPrefix = %q, want %q", cfg.WALSlotPrefix, bus.DefaultWALSlotPrefix)
+		}
+		if cfg.NATSStream != bus.DefaultNATSStream {
+			t.Fatalf("NATSStream = %q, want %q", cfg.NATSStream, bus.DefaultNATSStream)
+		}
+	})
+
+	t.Run("pg_wal_overrides", func(t *testing.T) {
+		env := map[string]string{
+			"GOBY_BUS_BACKEND":     "PG_WAL",
+			"GOBY_WAL_PUBLICATION": "custom_pub",
+			"GOBY_WAL_SLOT_PREFIX": "custom_slot",
+		}
+		cfg, err := LoadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("LoadConfig pg_wal: %v", err)
+		}
+		if cfg.BusBackend != string(bus.BackendPGWAL) ||
+			cfg.WALPublication != "custom_pub" ||
+			cfg.WALSlotPrefix != "custom_slot" {
+			t.Fatalf("unexpected pg_wal config: %+v", cfg)
+		}
+	})
+
+	t.Run("nats_overrides", func(t *testing.T) {
+		env := map[string]string{
+			"GOBY_BUS_BACKEND": "nats",
+			"GOBY_NATS_URL":    "nats://127.0.0.1:4222",
+			"GOBY_NATS_TOKEN":  "nats-tok-xyz",
+			"GOBY_NATS_STREAM": "GOBY_PROD_STATE",
+		}
+		cfg, err := LoadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("LoadConfig nats: %v", err)
+		}
+		if cfg.BusBackend != string(bus.BackendNATS) ||
+			cfg.NATSURL != "nats://127.0.0.1:4222" ||
+			cfg.NATSToken != "nats-tok-xyz" ||
+			cfg.NATSStream != "GOBY_PROD_STATE" {
+			t.Fatalf("unexpected nats config: %+v", cfg)
+		}
+	})
+
+	t.Run("invalid_backend_rejected", func(t *testing.T) {
+		if _, err := LoadConfig(func(k string) string {
+			if k == "GOBY_BUS_BACKEND" {
+				return "kafka"
+			}
+			return ""
+		}); err == nil {
+			t.Fatal("expected error for unsupported GOBY_BUS_BACKEND=kafka")
+		}
+	})
+
+	t.Run("nats_without_url_rejected", func(t *testing.T) {
+		if _, err := LoadConfig(func(k string) string {
+			if k == "GOBY_BUS_BACKEND" {
+				return "nats"
+			}
+			return ""
+		}); err == nil {
+			t.Fatal("expected error when GOBY_BUS_BACKEND=nats without GOBY_NATS_URL")
+		}
+	})
+
+	t.Run("control_chars_rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			key string
+			val string
+		}{
+			{"GOBY_WAL_PUBLICATION", "pub\nname"},
+			{"GOBY_WAL_SLOT_PREFIX", "slot\rname"},
+			{"GOBY_NATS_URL", "nats://127.0.0.1:4222\n"},
+			{"GOBY_NATS_TOKEN", "tok\x00en"},
+			{"GOBY_NATS_STREAM", "STREAM\nBAD"},
+		} {
+			cfg := (Config{NodeID: "n1"}).withDefaults()
+			switch tc.key {
+			case "GOBY_WAL_PUBLICATION":
+				cfg.WALPublication = tc.val
+			case "GOBY_WAL_SLOT_PREFIX":
+				cfg.WALSlotPrefix = tc.val
+			case "GOBY_NATS_URL":
+				cfg.NATSURL = tc.val
+			case "GOBY_NATS_TOKEN":
+				cfg.NATSToken = tc.val
+			case "GOBY_NATS_STREAM":
+				cfg.NATSStream = tc.val
+			}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected control-char error for %s", tc.key)
+			}
+		}
+	})
+}
+
+type spyStateStream struct {
+	*bus.MemoryBus
+	watermark    int64
+	startedFrom  int64
+	startCalls   int
+	watermarkHit bool
+}
+
+func (s *spyStateStream) CurrentWatermark(_ context.Context) (int64, error) {
+	s.watermarkHit = true
+	return s.watermark, nil
+}
+
+func (s *spyStateStream) StartFrom(_ context.Context, watermark int64) error {
+	s.startCalls++
+	s.startedFrom = watermark
+	return nil
+}
+
+func TestNodeStartStagesGenericStateStreamWatermark(t *testing.T) {
+	spy := &spyStateStream{
+		MemoryBus: bus.NewMemoryBus("spy-node"),
+		watermark: 4242,
+	}
+	defer func() { _ = spy.Close() }()
+
+	node, err := NewNode(Config{
+		NodeID:       "spy-node",
+		TicketSecret: strings.Repeat("s", 32),
+	}, Dependencies{
+		Bus: spy,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	if err := node.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = node.Close(context.Background()) }()
+
+	if !spy.watermarkHit || spy.startCalls != 1 || spy.startedFrom != 4242 {
+		t.Fatalf("StateStream staging mismatch: watermarkHit=%v startCalls=%d startedFrom=%d, want (true, 1, 4242)",
+			spy.watermarkHit, spy.startCalls, spy.startedFrom)
+	}
+}

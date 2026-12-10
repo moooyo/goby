@@ -716,3 +716,333 @@ func TestPGBusStartFromWatermarkReplaysStrictlyAfterW0(t *testing.T) {
 		t.Fatalf("duplicate seq 51 was delivered twice: %v", got)
 	}
 }
+
+func TestParseBackendKindAndBusConfigValidation(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want BackendKind
+	}{
+		{"", BackendPGOutbox},
+		{"pg_outbox", BackendPGOutbox},
+		{"PG_OUTBOX", BackendPGOutbox},
+		{"pg_wal", BackendPGWAL},
+		{"  Pg_Wal  ", BackendPGWAL},
+		{"nats", BackendNATS},
+		{"NATS", BackendNATS},
+	}
+	for _, tc := range cases {
+		got, err := ParseBackendKind(tc.raw)
+		if err != nil {
+			t.Fatalf("ParseBackendKind(%q): %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParseBackendKind(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	if _, err := ParseBackendKind("redis"); err == nil {
+		t.Fatal("expected error for unsupported backend redis")
+	}
+
+	// Backend-specific BusConfig validation checks.
+	if err := (BusConfig{Backend: BackendPGOutbox, NodeID: "n1"}).Validate(); err == nil {
+		t.Fatal("expected pg_outbox without PGPool to fail validation")
+	}
+	if err := (BusConfig{Backend: BackendPGWAL, NodeID: "n1"}).Validate(); err == nil {
+		t.Fatal("expected pg_wal without DirectDatabaseURL to fail validation")
+	}
+	if err := (BusConfig{
+		Backend:           BackendPGWAL,
+		NodeID:            "n1",
+		DirectDatabaseURL: "postgres://goby:pass@127.0.0.1:5432/goby",
+		WALPublication:    "bad;drop table",
+	}).Validate(); err == nil {
+		t.Fatal("expected pg_wal with unsafe publication name to fail validation")
+	}
+	if err := (BusConfig{
+		Backend:           BackendPGWAL,
+		NodeID:            "n1",
+		DirectDatabaseURL: "postgres://goby:pass@127.0.0.1:5432/goby",
+	}).Validate(); err != nil {
+		t.Fatalf("valid pg_wal BusConfig failed validation: %v", err)
+	}
+	if err := (BusConfig{Backend: BackendNATS, NodeID: "n1"}).Validate(); err == nil {
+		t.Fatal("expected nats without NATSURL to fail validation")
+	}
+	if err := (BusConfig{Backend: BackendNATS, NodeID: "n1", NATSURL: "nats://127.0.0.1:4222"}).Validate(); err != nil {
+		t.Fatalf("valid nats BusConfig failed validation: %v", err)
+	}
+}
+
+// busParityHarness adapts each Bus implementation (MemoryBus, PGBus outbox v2,
+// WALBus pgoutput+pg_notify, NATSBus JetStream+Core) to one shared contract suite.
+type busParityHarness struct {
+	name             string
+	bus              Bus
+	emitDurable      func(ctx context.Context, topic Topic, payload any) error
+	triggerReset     func(ctx context.Context)
+	durableWriteCnt  func() int
+	supportsCloseErr bool
+}
+
+func runBusContractSuite(t *testing.T, h busParityHarness) {
+	t.Helper()
+	ctx := context.Background()
+
+	// 1. Durable state topics deliver faithfully.
+	durableTopics := []Topic{TopicRevocation, TopicCatalogDelta, TopicPlaystate}
+	durableCh := make(chan Event, len(durableTopics)*2)
+	var unsubs []func()
+	for _, topic := range durableTopics {
+		unsubs = append(unsubs, h.bus.Subscribe(topic, func(_ context.Context, ev Event) {
+			durableCh <- ev
+		}))
+	}
+
+	if err := h.emitDurable(ctx, TopicRevocation, map[string]any{"scope": "session", "target_id": 77}); err != nil {
+		t.Fatalf("[%s] emitDurable(TopicRevocation): %v", h.name, err)
+	}
+	if err := h.emitDurable(ctx, TopicCatalogDelta, map[string]any{"library_id": 3, "item_id": 101}); err != nil {
+		t.Fatalf("[%s] emitDurable(TopicCatalogDelta): %v", h.name, err)
+	}
+	if err := h.emitDurable(ctx, TopicPlaystate, map[string]any{"UserID": 5, "ItemID": 101, "Watched": true}); err != nil {
+		t.Fatalf("[%s] emitDurable(TopicPlaystate): %v", h.name, err)
+	}
+
+	gotDurable := make(map[Topic]Event)
+	for len(gotDurable) < len(durableTopics) {
+		select {
+		case ev := <-durableCh:
+			gotDurable[ev.Topic] = ev
+		case <-time.After(3 * time.Second):
+			t.Fatalf("[%s] timed out waiting for durable topics; got %v", h.name, gotDurable)
+		}
+	}
+	durableWritesBeforeEphemeral := 0
+	if h.durableWriteCnt != nil {
+		durableWritesBeforeEphemeral = h.durableWriteCnt()
+	}
+
+	// 2. Ephemeral signaling topics deliver with Seq==0 and zero durable persistence writes.
+	ephemeralTopics := []Topic{TopicJobsWakeup, TopicLiveSession, TopicWorkerState, TopicSeekPreempt}
+	ephCh := make(chan Event, len(ephemeralTopics)*2)
+	for _, topic := range ephemeralTopics {
+		unsubs = append(unsubs, h.bus.Subscribe(topic, func(_ context.Context, ev Event) {
+			ephCh <- ev
+		}))
+	}
+	for _, topic := range ephemeralTopics {
+		if err := h.bus.Publish(ctx, topic, map[string]string{"signal": string(topic)}); err != nil {
+			t.Fatalf("[%s] Publish(ephemeral %s): %v", h.name, topic, err)
+		}
+	}
+
+	gotEph := make(map[Topic]Event)
+	for len(gotEph) < len(ephemeralTopics) {
+		select {
+		case ev := <-ephCh:
+			if ev.Seq != 0 {
+				t.Fatalf("[%s] ephemeral topic %s had non-zero Seq %d", h.name, ev.Topic, ev.Seq)
+			}
+			gotEph[ev.Topic] = ev
+		case <-time.After(3 * time.Second):
+			t.Fatalf("[%s] timed out waiting for ephemeral topics; got %v", h.name, gotEph)
+		}
+	}
+	if h.durableWriteCnt != nil && h.durableWriteCnt() != durableWritesBeforeEphemeral {
+		t.Fatalf("[%s] ephemeral signaling topics wrote to durable store: before=%d after=%d",
+			h.name, durableWritesBeforeEphemeral, h.durableWriteCnt())
+	}
+
+	// 3. Unsubscribe stops further delivery and is idempotent.
+	for _, u := range unsubs {
+		u()
+		u()
+	}
+	if err := h.bus.Publish(ctx, TopicJobsWakeup, map[string]string{"after": "unsub"}); err != nil {
+		t.Fatalf("[%s] Publish after unsubscribe: %v", h.name, err)
+	}
+	select {
+	case ev := <-ephCh:
+		t.Fatalf("[%s] received event after unsubscribe: %+v", h.name, ev)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 4. TopicEpochReset delivery on unrecoverable lag/gap/invalidation.
+	resetCh := make(chan EpochResetPayload, 2)
+	h.bus.Subscribe(TopicEpochReset, func(_ context.Context, ev Event) {
+		var p EpochResetPayload
+		if err := json.Unmarshal(ev.Payload, &p); err == nil {
+			resetCh <- p
+		}
+	})
+	h.triggerReset(ctx)
+	select {
+	case rst := <-resetCh:
+		if rst.Reason == "" {
+			t.Fatalf("[%s] TopicEpochReset missing Reason", h.name)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("[%s] timed out waiting for TopicEpochReset", h.name)
+	}
+
+	// 5. Graceful Close() cleanly shuts down the bus.
+	if err := h.bus.Close(); err != nil {
+		t.Fatalf("[%s] Close: %v", h.name, err)
+	}
+	if h.supportsCloseErr {
+		if err := h.bus.Publish(ctx, TopicJobsWakeup, nil); !errors.Is(err, ErrClosed) {
+			t.Fatalf("[%s] Publish after Close = %v, want ErrClosed", h.name, err)
+		}
+	}
+}
+
+func TestBusBackendContractParity(t *testing.T) {
+	t.Run("MemoryBus", func(t *testing.T) {
+		mb := NewMemoryBus("parity-mem")
+		runBusContractSuite(t, busParityHarness{
+			name: "MemoryBus",
+			bus:  mb,
+			emitDurable: func(ctx context.Context, topic Topic, payload any) error {
+				return mb.Publish(ctx, topic, payload)
+			},
+			triggerReset: func(ctx context.Context) {
+				_ = mb.Publish(ctx, TopicEpochReset, EpochResetPayload{Reason: "mem_reset", FromSeq: 1, ToSeq: 10})
+			},
+			supportsCloseErr: true,
+		})
+	})
+
+	t.Run("PGBus_OutboxV2", func(t *testing.T) {
+		var (
+			mu         sync.Mutex
+			outbox     = make(map[int64]Event)
+			nextSeq    int64
+			outboxCnt  atomic.Int32
+			pgBus      *PGBus
+		)
+		pgBus = &PGBus{
+			nodeID: "parity-pg",
+			local:  NewMemoryBus("parity-pg"),
+			insertOutboxFn: func(_ context.Context, topic Topic, nodeID, payloadJSON string) (int64, time.Time, error) {
+				mu.Lock()
+				nextSeq++
+				seq := nextSeq
+				now := time.Now().UTC()
+				outbox[seq] = Event{Seq: seq, Topic: topic, NodeID: nodeID, Timestamp: now, Payload: json.RawMessage(payloadJSON)}
+				mu.Unlock()
+				outboxCnt.Add(1)
+				return seq, now, nil
+			},
+			execNotifyFn: func(ctx context.Context, _ string, payload string) error {
+				return pgBus.handleNotificationPayload(ctx, payload)
+			},
+			fetchBySeqFn: func(_ context.Context, seq int64) (Event, bool, error) {
+				mu.Lock()
+				ev, ok := outbox[seq]
+				mu.Unlock()
+				return ev, ok, nil
+			},
+		}
+		runBusContractSuite(t, busParityHarness{
+			name: "PGBus",
+			bus:  pgBus,
+			emitDurable: func(ctx context.Context, topic Topic, payload any) error {
+				return pgBus.Publish(ctx, topic, payload)
+			},
+			triggerReset: func(ctx context.Context) {
+				pgBus.emitEpochReset(ctx, "outbox_purged", 1, 100)
+			},
+			durableWriteCnt: func() int { return int(outboxCnt.Load()) },
+		})
+	})
+
+	t.Run("WALBus_PGOutput", func(t *testing.T) {
+		wb, err := NewWALBusDeferred(WALConfig{NodeID: "parity-wal"})
+		if err != nil {
+			t.Fatalf("NewWALBusDeferred: %v", err)
+		}
+		var outboxWrites atomic.Int32
+		wb.execNotifyFn = func(ctx context.Context, _ string, payload string) error {
+			wb.handleSignalPayload(ctx, payload)
+			return nil
+		}
+
+		// Register relation metadata for durable table WAL translation.
+		ts := time.Now().UTC()
+		_ = wb.ProcessXLogData(context.Background(), XLogData{
+			WALStart: 0x10, ServerWALEnd: 0x20, ServerTime: ts,
+			WALData: encodeRelation(1, "public", "revocations", 'f', []RelationColumn{
+				{Flags: 1, Name: "id"}, {Name: "scope"}, {Name: "target_id"}, {Name: "min_epoch"}, {Name: "expires_at"},
+			}),
+		})
+		_ = wb.ProcessXLogData(context.Background(), XLogData{
+			WALStart: 0x20, ServerWALEnd: 0x30, ServerTime: ts,
+			WALData: encodeRelation(2, "public", "catalog_items", 'd', []RelationColumn{
+				{Flags: 1, Name: "id"}, {Name: "library_id"},
+			}),
+		})
+		_ = wb.ProcessXLogData(context.Background(), XLogData{
+			WALStart: 0x30, ServerWALEnd: 0x40, ServerTime: ts,
+			WALData: encodeRelation(3, "public", "user_item_state", 'd', []RelationColumn{
+				{Flags: 1, Name: "user_id"}, {Flags: 1, Name: "item_id"}, {Name: "watched"},
+				{Name: "position_ms"}, {Name: "play_count"}, {Name: "favorite"}, {Name: "last_played_at"},
+			}),
+		})
+
+		var nextLSN LSN = 0x100
+		runBusContractSuite(t, busParityHarness{
+			name: "WALBus",
+			bus:  wb,
+			emitDurable: func(ctx context.Context, topic Topic, _ any) error {
+				nextLSN += 0x100
+				var walData []byte
+				switch topic {
+				case TopicRevocation:
+					walData = encodeInsert(1, []TupleColumn{textCol("1"), textCol("session"), textCol("77"), textCol("0"), textCol("2026-12-12 00:00:00+00")})
+				case TopicCatalogDelta:
+					walData = encodeInsert(2, []TupleColumn{textCol("101"), textCol("3")})
+				case TopicPlaystate:
+					walData = encodeInsert(3, []TupleColumn{textCol("5"), textCol("101"), textCol("t"), textCol("0"), textCol("1"), textCol("f"), textCol("2026-12-11 19:00:00+00")})
+				}
+				if err := wb.ProcessXLogData(ctx, XLogData{WALStart: nextLSN, ServerWALEnd: nextLSN + 0x10, ServerTime: ts, WALData: encodeBegin(nextLSN+0x20, ts, 1)}); err != nil {
+					return err
+				}
+				if err := wb.ProcessXLogData(ctx, XLogData{WALStart: nextLSN + 0x10, ServerWALEnd: nextLSN + 0x20, ServerTime: ts, WALData: walData}); err != nil {
+					return err
+				}
+				return wb.ProcessXLogData(ctx, XLogData{WALStart: nextLSN + 0x20, ServerWALEnd: nextLSN + 0x30, ServerTime: ts, WALData: encodeCommit(0, nextLSN+0x20, nextLSN+0x30, ts)})
+			},
+			triggerReset: func(ctx context.Context) {
+				wb.HandleReplicationError(ctx, &pgconn.PgError{Code: pgCodeObjectNotInState, Message: "replication slot invalidated"})
+			},
+			durableWriteCnt:  func() int { return int(outboxWrites.Load()) },
+			supportsCloseErr: true,
+		})
+	})
+
+	t.Run("NATSBus_JetStreamAndCore", func(t *testing.T) {
+		srv := startMockNATSServer(t, "", nil)
+		nb, err := NewNATSBus(context.Background(), NATSConfig{
+			NodeID:        "parity-nats",
+			URL:           srv.URL(),
+			ReconnectWait: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewNATSBus: %v", err)
+		}
+		runBusContractSuite(t, busParityHarness{
+			name: "NATSBus",
+			bus:  nb,
+			emitDurable: func(ctx context.Context, topic Topic, payload any) error {
+				return nb.Publish(ctx, topic, payload)
+			},
+			triggerReset: func(_ context.Context) {
+				srv.PurgeBefore(DefaultNATSStream, 999)
+				srv.DropAllClients()
+			},
+			durableWriteCnt:  srv.JSStoredCount,
+			supportsCloseErr: true,
+		})
+	})
+}

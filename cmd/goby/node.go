@@ -203,10 +203,25 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
 	}
 
-	pgBus, err := bus.NewPGBusDeferred(directPool, cfg.NodeID)
+	backendKind, err := bus.ParseBackendKind(cfg.BusBackend)
 	if err != nil {
 		pools.Close()
-		return nil, fmt.Errorf("goby-next: start postgres event bus: %w", err)
+		return nil, fmt.Errorf("goby-next: parse event bus backend: %w", err)
+	}
+	eventBus, err := bus.NewDeferred(ctx, bus.BusConfig{
+		Backend:           backendKind,
+		NodeID:            cfg.NodeID,
+		PGPool:            directPool,
+		DirectDatabaseURL: cfg.pgConfig().EffectiveDirectURL(),
+		WALPublication:    cfg.WALPublication,
+		WALSlotPrefix:     cfg.WALSlotPrefix,
+		NATSURL:           cfg.NATSURL,
+		NATSToken:         cfg.NATSToken,
+		NATSStream:        cfg.NATSStream,
+	})
+	if err != nil {
+		pools.Close()
+		return nil, fmt.Errorf("goby-next: start event bus (%s): %w", backendKind, err)
 	}
 
 	ringStore, err := segcache.NewRingStoreWithConfig(segcache.Config{
@@ -215,7 +230,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		NodeID:   cfg.NodeID,
 	})
 	if err != nil {
-		_ = pgBus.Close()
+		_ = eventBus.Close()
 		pools.Close()
 		return nil, fmt.Errorf("goby-next: init segcache: %w", err)
 	}
@@ -237,21 +252,21 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		})
 		if s3Err != nil {
 			_ = ringStore.Close()
-			_ = pgBus.Close()
+			_ = eventBus.Close()
 			pools.Close()
 			return nil, fmt.Errorf("goby-next: init S3 client: %w", s3Err)
 		}
 		blobStore, err = blob.NewS3Store(s3c, cfg.S3Prefix)
 		if err != nil {
 			_ = ringStore.Close()
-			_ = pgBus.Close()
+			_ = eventBus.Close()
 			pools.Close()
 			return nil, fmt.Errorf("goby-next: init S3 blob store: %w", err)
 		}
 		tieredStore, err = segcache.NewTieredStore(ringStore, s3c, cfg.S3Prefix)
 		if err != nil {
 			_ = ringStore.Close()
-			_ = pgBus.Close()
+			_ = eventBus.Close()
 			pools.Close()
 			return nil, fmt.Errorf("goby-next: init S3 tiered segcache: %w", err)
 		}
@@ -264,7 +279,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		blobStore, err = blob.NewLocalCAS(blobDir)
 		if err != nil {
 			_ = ringStore.Close()
-			_ = pgBus.Close()
+			_ = eventBus.Close()
 			pools.Close()
 			return nil, fmt.Errorf("goby-next: init local blob CAS: %w", err)
 		}
@@ -272,7 +287,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 
 	storageCache := newPGStorageCache(cfg.MediaRoot)
 	assetResolver := newPGAssetResolver(pools.Foreground, storageCache)
-	libAdmin := &pgLibraryAdmin{pool: pools.Foreground, eventBus: pgBus, mediaRoot: cfg.MediaRoot}
+	libAdmin := &pgLibraryAdmin{pool: pools.Foreground, eventBus: eventBus, mediaRoot: cfg.MediaRoot}
 	setupLock := newPGSetupLock(pools)
 
 	var localHW *ffmpeg.HardwareMatrix
@@ -300,7 +315,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	deps := Dependencies{
 		Logger:            logger,
 		Pools:             pools,
-		Bus:               pgBus,
+		Bus:               eventBus,
 		Blobs:             blobStore,
 		Segments:          segStore,
 		ClusterLeaseStore: leaseStore,
@@ -337,7 +352,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		}
 		_ = ringStore.Close()
 		storageCache.Close()
-		_ = pgBus.Close()
+		_ = eventBus.Close()
 		pools.Close()
 		return nil, err
 	}
@@ -1194,13 +1209,13 @@ func (n *Node) Start(ctx context.Context) error {
 	n.mu.Unlock()
 
 	var (
-		pgBus     *bus.PGBus
-		watermark int64
+		stateStream bus.StateStream
+		watermark   int64
 	)
-	if pb, ok := n.eventBus.(*bus.PGBus); ok {
-		pgBus = pb
+	if ss, ok := n.eventBus.(bus.StateStream); ok {
+		stateStream = ss
 		var err error
-		watermark, err = pgBus.CurrentWatermark(ctx)
+		watermark, err = stateStream.CurrentWatermark(ctx)
 		if err != nil {
 			return fmt.Errorf("goby-next: capture event bus watermark: %w", err)
 		}
@@ -1214,8 +1229,8 @@ func (n *Node) Start(ctx context.Context) error {
 		return fmt.Errorf("goby-next: initial catalog refresh: %w", err)
 	}
 
-	if pgBus != nil {
-		if err := pgBus.StartFrom(ctx, watermark); err != nil {
+	if stateStream != nil {
+		if err := stateStream.StartFrom(ctx, watermark); err != nil {
 			return fmt.Errorf("goby-next: start event bus from watermark: %w", err)
 		}
 	}

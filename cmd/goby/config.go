@@ -11,6 +11,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
+	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
@@ -45,6 +46,12 @@ type Config struct {
 	PGForegroundConns      int32
 	PGBackgroundConns      int32
 	PGSimpleProtocol       bool
+	BusBackend             string
+	WALPublication         string
+	WALSlotPrefix          string
+	NATSURL                string
+	NATSToken              string
+	NATSStream             string
 	TicketSecret           string
 	TicketKeys             string
 	WorkerSharedSecret     string
@@ -250,6 +257,23 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		directDatabaseURL = databaseURL
 	}
 
+	busBackend := strings.ToLower(strings.TrimSpace(getenv("GOBY_BUS_BACKEND")))
+	if busBackend == "" {
+		busBackend = string(bus.BackendPGOutbox)
+	}
+	walPublication := strings.TrimSpace(getenv("GOBY_WAL_PUBLICATION"))
+	if walPublication == "" {
+		walPublication = bus.DefaultWALPublication
+	}
+	walSlotPrefix := strings.TrimSpace(getenv("GOBY_WAL_SLOT_PREFIX"))
+	if walSlotPrefix == "" {
+		walSlotPrefix = bus.DefaultWALSlotPrefix
+	}
+	natsStream := strings.TrimSpace(getenv("GOBY_NATS_STREAM"))
+	if natsStream == "" {
+		natsStream = bus.DefaultNATSStream
+	}
+
 	cfg := Config{
 		NodeID:                 nodeID,
 		ListenAddr:             listenAddr,
@@ -265,6 +289,12 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		PGForegroundConns:      pgFGConns,
 		PGBackgroundConns:      pgBGConns,
 		PGSimpleProtocol:       pgSimpleProtocol,
+		BusBackend:             busBackend,
+		WALPublication:         walPublication,
+		WALSlotPrefix:          walSlotPrefix,
+		NATSURL:                strings.TrimSpace(getenv("GOBY_NATS_URL")),
+		NATSToken:              strings.TrimSpace(getenv("GOBY_NATS_TOKEN")),
+		NATSStream:             natsStream,
 		TicketSecret:           getenv("GOBY_TICKET_SECRET"),
 		TicketKeys:             getenv("GOBY_TICKET_KEYS"),
 		WorkerSharedSecret:     getenv("GOBY_WORKER_SHARED_SECRET"),
@@ -386,6 +416,28 @@ func (c Config) Validate() error {
 	if strings.ContainsAny(c.WebhookToken, "\x00\r\n") {
 		return errors.New("config: GOBY_WEBHOOK_TOKEN contains control characters")
 	}
+	busKind, err := bus.ParseBackendKind(c.BusBackend)
+	if err != nil {
+		return fmt.Errorf("config: invalid GOBY_BUS_BACKEND: %w", err)
+	}
+	if strings.ContainsAny(c.WALPublication, "\x00\r\n") {
+		return errors.New("config: GOBY_WAL_PUBLICATION contains control characters")
+	}
+	if strings.ContainsAny(c.WALSlotPrefix, "\x00\r\n") {
+		return errors.New("config: GOBY_WAL_SLOT_PREFIX contains control characters")
+	}
+	if strings.ContainsAny(c.NATSURL, "\x00\r\n") {
+		return errors.New("config: GOBY_NATS_URL contains control characters")
+	}
+	if strings.ContainsAny(c.NATSToken, "\x00\r\n") {
+		return errors.New("config: GOBY_NATS_TOKEN contains control characters")
+	}
+	if strings.ContainsAny(c.NATSStream, "\x00\r\n") {
+		return errors.New("config: GOBY_NATS_STREAM contains control characters")
+	}
+	if busKind == bus.BackendNATS && strings.TrimSpace(c.NATSURL) == "" {
+		return errors.New("config: GOBY_NATS_URL is required when GOBY_BUS_BACKEND=nats")
+	}
 	return nil
 }
 
@@ -430,6 +482,18 @@ func (c Config) withDefaults() Config {
 	}
 	if strings.TrimSpace(c.LogLevel) == "" {
 		c.LogLevel = defaultLogLevel
+	}
+	if strings.TrimSpace(c.BusBackend) == "" {
+		c.BusBackend = string(bus.BackendPGOutbox)
+	}
+	if strings.TrimSpace(c.WALPublication) == "" {
+		c.WALPublication = bus.DefaultWALPublication
+	}
+	if strings.TrimSpace(c.WALSlotPrefix) == "" {
+		c.WALSlotPrefix = bus.DefaultWALSlotPrefix
+	}
+	if strings.TrimSpace(c.NATSStream) == "" {
+		c.NATSStream = bus.DefaultNATSStream
 	}
 	return c
 }
