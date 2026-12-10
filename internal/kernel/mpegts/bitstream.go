@@ -472,9 +472,13 @@ func hasADTSHeader(b []byte) bool {
 }
 
 func extractVideoNALs(sample []byte, preferredLengthSize int) ([][]byte, error) {
-	if hasAnnexBStartCode(sample) {
-		nals := splitAnnexBNALs(sample)
-		if len(nals) > 0 {
+	// A 4-byte Annex-B start code (00 00 00 01) cannot be a valid 4-byte AVCC/HVCC
+	// length prefix for real video frames (a 1-byte NAL would be invalid/empty),
+	// whereas a 3-byte prefix (00 00 01 XX) IS a valid 4-byte AVCC length for any
+	// NAL between 256 and 511 bytes. Therefore only short-circuit to Annex-B on a
+	// 4-byte start code; otherwise try strict length-prefixed parsing first.
+	if len(sample) >= 4 && sample[0] == 0 && sample[1] == 0 && sample[2] == 0 && sample[3] == 1 {
+		if nals := splitAnnexBNALs(sample); len(nals) > 0 {
 			return nals, nil
 		}
 	}
@@ -486,6 +490,11 @@ func extractVideoNALs(sample []byte, preferredLengthSize int) ([][]byte, error) 
 	}
 	if preferredLengthSize != 4 {
 		if nals, ok := splitLengthPrefixedNALs(sample, 4); ok {
+			return nals, nil
+		}
+	}
+	if hasAnnexBStartCode(sample) {
+		if nals := splitAnnexBNALs(sample); len(nals) > 0 {
 			return nals, nil
 		}
 	}

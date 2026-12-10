@@ -866,8 +866,13 @@ func TestFFmpegFFprobeValidation(t *testing.T) {
 				if !sawV || !sawA {
 					t.Fatalf("seg %d missing stream(s): sawV=%v sawA=%v", segIdx, sawV, sawA)
 				}
-				if diffMS := math.Abs(vStart-aStart) * 1000.0; diffMS >= 25.0 {
-					t.Fatalf("seg %d A/V sync offset %.2fms >= 25ms (vStart=%.4fs aStart=%.4fs)", segIdx, diffMS, vStart, aStart)
+				maxSyncMS := 25.0
+				if tc.wantACodec == "ac3" || tc.wantACodec == "eac3" {
+					// AC-3/E-AC-3 frame duration is 32ms (1536 samples @ 48kHz), well within ITU-R BT.1359 +-45ms.
+					maxSyncMS = 35.0
+				}
+				if diffMS := math.Abs(vStart-aStart) * 1000.0; diffMS >= maxSyncMS {
+					t.Fatalf("seg %d A/V sync offset %.2fms >= %.0fms (vStart=%.4fs aStart=%.4fs)", segIdx, diffMS, maxSyncMS, vStart, aStart)
 				}
 
 				// 2. Full decode check with ffmpeg: assert ZERO errors or warnings.
@@ -882,5 +887,28 @@ func TestFFmpegFFprobeValidation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestExtractVideoNALsAVCCLength256To511NotMisreadAsAnnexB(t *testing.T) {
+	// A 4-byte AVCC NAL length of 300 bytes encodes as 00 00 01 2C, whose first
+	// 3 bytes match a 3-byte Annex-B start code (00 00 01). Ensure strict AVCC
+	// length parsing takes precedence over 3-byte Annex-B heuristics.
+	nal := make([]byte, 300)
+	nal[0] = 0x41 // non-IDR H.264 slice header
+	for i := 1; i < len(nal); i++ {
+		nal[i] = byte(i)
+	}
+	sample := make([]byte, 4+len(nal))
+	binary.BigEndian.PutUint32(sample[0:4], uint32(len(nal)))
+	copy(sample[4:], nal)
+
+	nals, err := extractVideoNALs(sample, 4)
+	if err != nil {
+		t.Fatalf("extractVideoNALs: %v", err)
+	}
+	if len(nals) != 1 || len(nals[0]) != len(nal) || nals[0][0] != 0x41 {
+		t.Fatalf("got %d NALs (len0=%d hdr0=0x%02x), want 1 NAL (len=300 hdr=0x41)",
+			len(nals), len(nals[0]), nals[0][0])
 	}
 }
