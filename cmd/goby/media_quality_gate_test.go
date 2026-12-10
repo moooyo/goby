@@ -1,0 +1,1146 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/mpegts"
+	"github.com/moooyo/goby/internal/platform/segcache"
+)
+
+type mqEnv struct {
+	ffmpegBin  string
+	ffprobeBin string
+	encoders   map[string]bool
+}
+
+var mqEncoderLineRe = regexp.MustCompile(`^\s*[VAS\.][F\.][S\.][X\.][B\.][D\.]\s+(\S+)`)
+var mqSSIMAllRe = regexp.MustCompile(`All:([0-9]+(?:\.[0-9]+)?)`)
+var mqPSNRAvgRe = regexp.MustCompile(`average:([0-9]+(?:\.[0-9]+)?|inf)`)
+
+func probeMQEnv(t *testing.T) mqEnv {
+	t.Helper()
+
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skipf("ffmpeg not found in PATH; skipping real-FFmpeg Media Quality Regression Gate: %v", err)
+	}
+	ffprobeBin, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skipf("ffprobe not found in PATH; skipping real-FFmpeg Media Quality Regression Gate: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, ffmpegBin, "-hide_banner", "-encoders")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("ffmpeg -encoders failed: %v\n%s", err, string(out))
+	}
+
+	encoders := make(map[string]bool)
+	for _, line := range strings.Split(string(out), "\n") {
+		if m := mqEncoderLineRe.FindStringSubmatch(line); len(m) == 2 {
+			encoders[m[1]] = true
+		}
+	}
+
+	return mqEnv{
+		ffmpegBin:  ffmpegBin,
+		ffprobeBin: ffprobeBin,
+		encoders:   encoders,
+	}
+}
+
+func (e mqEnv) selectSDRFixtureVideoEncoder() (ffEnc string, codec string, ok bool) {
+	switch {
+	case e.encoders["libx264"]:
+		return "libx264", "h264", true
+	case e.encoders["libsvtav1"]:
+		return "libsvtav1", "av1", true
+	case e.encoders["libaom-av1"]:
+		return "libaom-av1", "av1", true
+	default:
+		return "", "", false
+	}
+}
+
+// selectRunnerVideoCodec returns the software video codec supported by
+// compute.LocalFFmpegRunner (which maps h264->libx264, av1->libaom-av1, hevc->libx265).
+func (e mqEnv) selectRunnerVideoCodec() (string, bool) {
+	switch {
+	case e.encoders["libx264"]:
+		return "h264", true
+	case e.encoders["libaom-av1"]:
+		return "av1", true
+	case e.encoders["libx265"]:
+		return "hevc", true
+	default:
+		return "", false
+	}
+}
+
+func (e mqEnv) selectAudioEncoder() (ffEnc string, codec string, ok bool) {
+	switch {
+	case e.encoders["aac"]:
+		return "aac", "aac", true
+	case e.encoders["libopus"]:
+		return "libopus", "opus", true
+	default:
+		return "", "", false
+	}
+}
+
+func (e mqEnv) selectHDR10Encoder() (string, bool) {
+	switch {
+	case e.encoders["libx265"]:
+		return "libx265", true
+	case e.encoders["libsvtav1"]:
+		return "libsvtav1", true
+	case e.encoders["libaom-av1"]:
+		return "libaom-av1", true
+	default:
+		return "", false
+	}
+}
+
+func (e mqEnv) synthesizeSDRFixtureMP4(t *testing.T, ctx context.Context, outPath string, durationSec int) (videoCodec, audioCodec string) {
+	t.Helper()
+
+	vEnc, vCodec, ok := e.selectSDRFixtureVideoEncoder()
+	if !ok {
+		t.Skip("no supported video encoder (libx264/libsvtav1/libaom-av1) available in ffmpeg")
+	}
+	aEnc, aCodec, ok := e.selectAudioEncoder()
+	if !ok {
+		t.Skip("no supported audio encoder (aac/libopus) available in ffmpeg")
+	}
+
+	args := []string{
+		"-hide_banner", "-nostdin", "-y", "-v", "error",
+		"-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=640x360:rate=24:duration=%d", durationSec),
+		"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=440:sample_rate=48000:duration=%d", durationSec),
+		"-map", "0:v:0", "-map", "1:a:0",
+	}
+
+	switch vEnc {
+	case "libx264":
+		args = append(args,
+			"-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+			"-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+			"-pix_fmt", "yuv420p",
+		)
+	case "libsvtav1":
+		args = append(args,
+			"-c:v", "libsvtav1", "-preset", "10", "-crf", "24",
+			"-g", "48", "-pix_fmt", "yuv420p",
+		)
+	case "libaom-av1":
+		args = append(args,
+			"-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8",
+			"-row-mt", "1", "-g", "48", "-b:v", "2000000", "-pix_fmt", "yuv420p",
+		)
+	}
+
+	switch aEnc {
+	case "aac":
+		args = append(args, "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000")
+	case "libopus":
+		args = append(args, "-c:a", "libopus", "-b:a", "128k", "-ac", "2", "-ar", "48000", "-strict", "-2")
+	}
+
+	args = append(args, "-movflags", "+faststart", "-shortest", outPath)
+
+	cmd := exec.CommandContext(ctx, e.ffmpegBin, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("synthesize SDR MP4 (%s/%s) failed: %v\n%s", vEnc, aEnc, err, string(out))
+	}
+	return vCodec, aCodec
+}
+
+func (e mqEnv) synthesizeHDR10FixtureMP4(t *testing.T, ctx context.Context, outPath string) string {
+	t.Helper()
+
+	enc, ok := e.selectHDR10Encoder()
+	if !ok {
+		t.Skip("no supported 10-bit HDR10 encoder (libx265/libsvtav1/libaom-av1) available in ffmpeg")
+	}
+
+	args := []string{
+		"-hide_banner", "-nostdin", "-y", "-v", "error",
+		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=4",
+		"-pix_fmt", "yuv420p10le",
+		"-color_primaries", "bt2020",
+		"-color_trc", "smpte2084",
+		"-colorspace", "bt2020nc",
+		"-color_range", "tv",
+	}
+
+	switch enc {
+	case "libx265":
+		args = append(args,
+			"-c:v", "libx265", "-preset", "ultrafast", "-crf", "24",
+			"-g", "48", "-tag:v", "hvc1",
+			"-x265-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+		)
+	case "libsvtav1":
+		args = append(args,
+			"-c:v", "libsvtav1", "-preset", "10", "-crf", "28", "-g", "48",
+			"-svtav1-params", "color-primaries=9:transfer-characteristics=16:matrix-coefficients=9",
+			"-bsf:v", "av1_metadata=color_primaries=9:transfer_characteristics=16:matrix_coefficients=9",
+		)
+	case "libaom-av1":
+		args = append(args,
+			"-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8",
+			"-row-mt", "1", "-g", "48", "-b:v", "1000000",
+		)
+	}
+
+	args = append(args, "-movflags", "+faststart+write_colr", outPath)
+
+	cmd := exec.CommandContext(ctx, e.ffmpegBin, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("synthesize HDR10 MP4 (%s) failed: %v\n%s", enc, err, string(out))
+	}
+	return enc
+}
+
+func (e mqEnv) assertFFmpegCleanDecode(t *testing.T, ctx context.Context, inputFormat, path string) {
+	t.Helper()
+
+	args := []string{"-hide_banner", "-nostdin", "-v", "error"}
+	if inputFormat != "" {
+		args = append(args, "-f", inputFormat)
+	}
+	args = append(args, "-i", path, "-f", "null", "-")
+
+	cmd := exec.CommandContext(ctx, e.ffmpegBin, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("ffmpeg decode of %s failed: %v\nstderr: %s", path, err, strings.TrimSpace(stderr.String()))
+	}
+	if msg := strings.TrimSpace(stderr.String()); msg != "" {
+		t.Fatalf("ffmpeg decode of %s emitted errors/warnings:\n%s", path, msg)
+	}
+}
+
+type mqProbeOutput struct {
+	Format struct {
+		Duration  string `json:"duration"`
+		StartTime string `json:"start_time"`
+	} `json:"format"`
+	Streams []mqProbeStream `json:"streams"`
+	Packets []mqProbePacket `json:"packets"`
+}
+
+type mqProbeStream struct {
+	Index          int    `json:"index"`
+	CodecType      string `json:"codec_type"`
+	CodecName      string `json:"codec_name"`
+	StartTime      string `json:"start_time"`
+	Duration       string `json:"duration"`
+	ColorPrimaries string `json:"color_primaries"`
+	ColorTransfer  string `json:"color_transfer"`
+	ColorSpace     string `json:"color_space"`
+	PixFmt         string `json:"pix_fmt"`
+}
+
+type mqProbePacket struct {
+	CodecType string `json:"codec_type"`
+	StreamIdx int    `json:"stream_index"`
+	PTS       *int64 `json:"pts"`
+	PTSTime   string `json:"pts_time"`
+	DTS       *int64 `json:"dts"`
+	DTSTime   string `json:"dts_time"`
+}
+
+func (e mqEnv) ffprobeJSON(t *testing.T, ctx context.Context, inputFormat, path string, showFlags ...string) mqProbeOutput {
+	t.Helper()
+
+	args := []string{"-hide_banner", "-v", "error", "-print_format", "json"}
+	if inputFormat != "" {
+		args = append(args, "-f", inputFormat)
+	}
+	args = append(args, showFlags...)
+	args = append(args, path)
+
+	cmd := exec.CommandContext(ctx, e.ffprobeBin, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("ffprobe %s failed: %v\nstderr: %s", path, err, strings.TrimSpace(stderr.String()))
+	}
+
+	var parsed mqProbeOutput
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal ffprobe JSON for %s: %v\nraw: %s", path, err, stdout.String())
+	}
+	return parsed
+}
+
+func parsePacketTimestamp(timeStr string, rawTicks *int64) (float64, bool) {
+	s := strings.TrimSpace(timeStr)
+	if s != "" && s != "N/A" {
+		if v, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			return v, true
+		}
+	}
+	if rawTicks != nil {
+		return float64(*rawTicks), true
+	}
+	return 0, false
+}
+
+func assertMonotonicDTS(t *testing.T, label string, packets []mqProbePacket, codecType string) (minPTS float64, count int) {
+	t.Helper()
+
+	haveDTS := false
+	var prevDTS float64
+	havePTS := false
+	minPTS = math.Inf(1)
+
+	for i, pkt := range packets {
+		if pkt.CodecType != codecType {
+			continue
+		}
+		count++
+		if dts, ok := parsePacketTimestamp(pkt.DTSTime, pkt.DTS); ok {
+			if haveDTS && dts <= prevDTS {
+				t.Fatalf("%s (%s) packet %d non-monotonic DTS: prev=%.6f curr=%.6f", label, codecType, i, prevDTS, dts)
+			}
+			prevDTS = dts
+			haveDTS = true
+		}
+		if pts, ok := parsePacketTimestamp(pkt.PTSTime, pkt.PTS); ok {
+			if !havePTS || pts < minPTS {
+				minPTS = pts
+				havePTS = true
+			}
+		}
+	}
+	if count == 0 {
+		t.Fatalf("%s (%s): expected >0 packets, got 0", label, codecType)
+	}
+	if !havePTS {
+		t.Fatalf("%s (%s): no packet carried a valid PTS", label, codecType)
+	}
+	return minPTS, count
+}
+
+// mqExtractMFHDSequences walks top-level ISO BMFF boxes in data and returns every
+// moof -> mfhd.sequence_number found in byte order.
+func mqExtractMFHDSequences(data []byte) ([]uint32, error) {
+	var seqs []uint32
+	pos := 0
+	for pos < len(data) {
+		if pos+8 > len(data) {
+			return nil, fmt.Errorf("truncated top-level box header at %d", pos)
+		}
+		size := int64(binary.BigEndian.Uint32(data[pos : pos+4]))
+		typ := string(data[pos+4 : pos+8])
+		hdrLen := int64(8)
+		if size == 1 {
+			if pos+16 > len(data) {
+				return nil, fmt.Errorf("truncated extended box header at %d", pos)
+			}
+			size = int64(binary.BigEndian.Uint64(data[pos+8 : pos+16]))
+			hdrLen = 16
+		} else if size == 0 {
+			size = int64(len(data) - pos)
+		}
+		if size < hdrLen || int64(pos)+size > int64(len(data)) {
+			return nil, fmt.Errorf("invalid box %q size=%d at %d (len=%d)", typ, size, pos, len(data))
+		}
+		if typ == "moof" {
+			cpos := pos + int(hdrLen)
+			end := pos + int(size)
+			for cpos+8 <= end {
+				csize := int(binary.BigEndian.Uint32(data[cpos : cpos+4]))
+				ctyp := string(data[cpos+4 : cpos+8])
+				if csize < 8 || cpos+csize > end {
+					return nil, fmt.Errorf("invalid moof child box %q size=%d", ctyp, csize)
+				}
+				if ctyp == "mfhd" {
+					if csize < 16 {
+						return nil, fmt.Errorf("truncated mfhd size=%d", csize)
+					}
+					seqs = append(seqs, binary.BigEndian.Uint32(data[cpos+12:cpos+16]))
+				}
+				cpos += csize
+			}
+		}
+		pos += int(size)
+	}
+	return seqs, nil
+}
+
+// mqGatedLocalRunner wraps a real LocalFFmpegRunner so ContinuousSeek can
+// deterministically observe chunk 1 of segment 0 mid-flight and wait for the
+// seek preemption before forwarding chunk 2, eliminating CPU-speed timing flakes.
+type mqGatedLocalRunner struct {
+	inner         *compute.LocalFFmpegRunner
+	gateSegIndex  int
+	firstChunkCh  chan struct{}
+	firstChunkOne sync.Once
+	allowRestCh   <-chan struct{}
+}
+
+func (g *mqGatedLocalRunner) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	return g.inner.RunStream(ctx, req, emit)
+}
+
+func (g *mqGatedLocalRunner) RunStreamProgressive(ctx context.Context, req compute.SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+	seenInGateSeg := 0
+	return g.inner.RunStreamProgressive(ctx, req, func(segIndex int, chunk []byte, isFinal bool) error {
+		if segIndex == g.gateSegIndex && len(chunk) > 0 && !isFinal {
+			seenInGateSeg++
+			if seenInGateSeg == 1 {
+				if err := emitChunk(segIndex, chunk, isFinal); err != nil {
+					return err
+				}
+				g.firstChunkOne.Do(func() { close(g.firstChunkCh) })
+				// Hold after chunk 1 until either the stream is preempted (ctx.Done)
+				// or explicitly released.
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-g.allowRestCh:
+					return nil
+				}
+			}
+		}
+		return emitChunk(segIndex, chunk, isFinal)
+	})
+}
+
+func TestMediaQualityRegressionGate(t *testing.T) {
+	env := probeMQEnv(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	// Share a single synthesized 8s 640x360 24fps SDR fixture across subtests 1, 2, and 4
+	// strictly inside t.TempDir().
+	fixtureDir := t.TempDir()
+	sdrFixturePath := filepath.Join(fixtureDir, "sdr_8s_640x360_24fps.mp4")
+	fixtureVideoCodec, fixtureAudioCodec := env.synthesizeSDRFixtureMP4(t, ctx, sdrFixturePath, 8)
+
+	t.Run("PerceptualSSIMAndPSNR_Chunked4sCMAF", func(t *testing.T) {
+		runnerVCodec, ok := env.selectRunnerVideoCodec()
+		if !ok {
+			t.Skip("no software video encoder supported by LocalFFmpegRunner (libx264/libaom-av1/libx265)")
+		}
+		_, runnerACodec, ok := env.selectAudioEncoder()
+		if !ok {
+			t.Skip("no supported audio encoder (aac/libopus)")
+		}
+
+		runner := &compute.LocalFFmpegRunner{FFmpegBin: env.ffmpegBin}
+		var (
+			initSeg     []byte
+			segBytes    = make(map[int][]byte)
+			chunkCounts = make(map[int]int)
+			chunkSeqs   = make(map[int][]uint32)
+			finalized   = make(map[int]bool)
+		)
+
+		err := runner.RunStreamProgressive(ctx, compute.SegmentRequest{
+			SessionID:      1001,
+			AssetID:        9001,
+			MediaRevision:  1,
+			ProfileHash:    "mq-ssim-psnr-4s",
+			Track:          "muxed",
+			SegmentIndex:   0,
+			GridDurationMS: 4000,
+			Mode:           compute.ModeWindowCMAF,
+			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				Input:            sdrFixturePath,
+				VideoStreamIndex: 0,
+				AudioStreamIndex: 1,
+				GridDurationMS:   4000,
+				ChunkDurationMS:  500,
+				VideoCodec:       runnerVCodec,
+				VideoBitrateBPS:  2_000_000,
+				AudioCodec:       runnerACodec,
+				AudioBitrateBPS:  128_000,
+				Threads:          2,
+			},
+		}, func(segIndex int, chunk []byte, isFinal bool) error {
+			if segIndex == -1 {
+				initSeg = append(initSeg[:0], chunk...)
+				return nil
+			}
+			if len(chunk) > 0 {
+				chunkCounts[segIndex]++
+				segBytes[segIndex] = append(segBytes[segIndex], chunk...)
+				seqs, serr := mqExtractMFHDSequences(chunk)
+				if serr != nil {
+					return fmt.Errorf("seg %d chunk %d invalid moof/mfhd: %w", segIndex, chunkCounts[segIndex], serr)
+				}
+				chunkSeqs[segIndex] = append(chunkSeqs[segIndex], seqs...)
+			}
+			if isFinal {
+				finalized[segIndex] = true
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("LocalFFmpegRunner.RunStreamProgressive failed: %v", err)
+		}
+
+		if len(initSeg) == 0 {
+			t.Fatal("expected non-empty init.mp4")
+		}
+		for _, segIdx := range []int{0, 1} {
+			if !finalized[segIdx] || len(segBytes[segIdx]) == 0 {
+				t.Fatalf("segment %d missing or not finalized (bytes=%d finalized=%v)", segIdx, len(segBytes[segIdx]), finalized[segIdx])
+			}
+			if chunkCounts[segIdx] < 2 {
+				t.Fatalf("segment %d expected multiple 500ms progressive chunks, got %d", segIdx, chunkCounts[segIdx])
+			}
+			seqs := chunkSeqs[segIdx]
+			if len(seqs) < 2 {
+				t.Fatalf("segment %d expected >=2 mfhd sequence numbers, got %v", segIdx, seqs)
+			}
+			wantBase := uint32(segIdx)*cmaf.ChunkedSequenceStride + 1
+			for i, gotSeq := range seqs {
+				wantSeq := wantBase + uint32(i)
+				if gotSeq != wantSeq {
+					t.Fatalf("segment %d chunk %d mfhd.sequence_number = %d, want %d (stride=%d, all=%v)",
+						segIdx, i, gotSeq, wantSeq, cmaf.ChunkedSequenceStride, seqs)
+				}
+			}
+		}
+
+		workDir := t.TempDir()
+		reassembledPath := filepath.Join(workDir, "reassembled_chunked_4s.mp4")
+		var combined bytes.Buffer
+		combined.Write(initSeg)
+		combined.Write(segBytes[0])
+		combined.Write(segBytes[1])
+		if err := os.WriteFile(reassembledPath, combined.Bytes(), 0o600); err != nil {
+			t.Fatalf("write reassembled fMP4: %v", err)
+		}
+
+		env.assertFFmpegCleanDecode(t, ctx, "", reassembledPath)
+
+		cmd := exec.CommandContext(ctx, env.ffmpegBin,
+			"-hide_banner", "-nostdin",
+			"-i", reassembledPath,
+			"-i", sdrFixturePath,
+			"-lavfi", "[0:v][1:v]ssim;[0:v][1:v]psnr",
+			"-f", "null", "-",
+		)
+		outBytes, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("ffmpeg ssim/psnr evaluation failed: %v\n%s", err, string(outBytes))
+		}
+		stderrStr := string(outBytes)
+
+		ssimMatch := mqSSIMAllRe.FindStringSubmatch(stderrStr)
+		if len(ssimMatch) != 2 {
+			t.Fatalf("could not parse SSIM All: from ffmpeg output:\n%s", stderrStr)
+		}
+		ssimVal, err := strconv.ParseFloat(ssimMatch[1], 64)
+		if err != nil {
+			t.Fatalf("parse SSIM %q: %v", ssimMatch[1], err)
+		}
+
+		psnrMatch := mqPSNRAvgRe.FindStringSubmatch(stderrStr)
+		if len(psnrMatch) != 2 {
+			t.Fatalf("could not parse PSNR average: from ffmpeg output:\n%s", stderrStr)
+		}
+		var psnrVal float64
+		if strings.EqualFold(psnrMatch[1], "inf") {
+			psnrVal = 100.0
+		} else {
+			psnrVal, err = strconv.ParseFloat(psnrMatch[1], 64)
+			if err != nil {
+				t.Fatalf("parse PSNR %q: %v", psnrMatch[1], err)
+			}
+		}
+
+		t.Logf("Perceptual quality (src=%s, transcode=%s, seg0_chunks=%d, seg1_chunks=%d): SSIM=%.4f PSNR=%.2f dB",
+			fixtureVideoCodec, runnerVCodec, chunkCounts[0], chunkCounts[1], ssimVal, psnrVal)
+
+		if ssimVal < 0.88 {
+			t.Fatalf("SSIM regression: got %.4f, want >= 0.88", ssimVal)
+		}
+		if psnrVal < 28.0 {
+			t.Fatalf("PSNR regression: got %.2f dB, want >= 28.0 dB", psnrVal)
+		}
+	})
+
+	t.Run("AVSyncAndPTSMonotonicity_AcrossTiersAndRandomSeek", func(t *testing.T) {
+		workDir := t.TempDir()
+
+		// --- Tier 1: Pure-Go CMAF Remux + goby.idx.v1 round-trip ---
+		f, err := os.Open(sdrFixturePath)
+		if err != nil {
+			t.Fatalf("open SDR fixture: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+		fi, err := f.Stat()
+		if err != nil {
+			t.Fatalf("stat SDR fixture: %v", err)
+		}
+
+		origIdx, err := cmaf.IndexMultiAudio(f, fi.Size(), 0, []int{1})
+		if err != nil {
+			t.Fatalf("cmaf.IndexMultiAudio: %v", err)
+		}
+		idxBlob, err := cmaf.MarshalMultiAudioIndex(origIdx, fi.ModTime().UnixNano(), cmaf.IndexEncodeOptions{
+			IncludePrebuiltInits: true,
+		})
+		if err != nil {
+			t.Fatalf("cmaf.MarshalMultiAudioIndex: %v", err)
+		}
+		rtIdx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(idxBlob, fi.Size())
+		if err != nil {
+			t.Fatalf("cmaf.UnmarshalMultiAudioIndex: %v", err)
+		}
+		if prebuilt == nil || len(prebuilt.Video) == 0 || len(prebuilt.Audios) != 1 || len(prebuilt.Audios[0]) == 0 {
+			t.Fatalf("expected prebuilt video+audio init segments after goby.idx.v1 round-trip, got %+v", prebuilt)
+		}
+
+		segs := rtIdx.Segments(4000)
+		if len(segs) < 2 {
+			t.Fatalf("expected >=2 Tier 1 segments for 8s fixture, got %d", len(segs))
+		}
+
+		var tier1Vid, tier1Aud bytes.Buffer
+		tier1Vid.Write(prebuilt.Video)
+		tier1Aud.Write(prebuilt.Audios[0])
+		for i, seg := range segs {
+			vSeg, verr := rtIdx.BuildVideoMediaSegment(f, uint32(i+1), seg)
+			if verr != nil {
+				t.Fatalf("BuildVideoMediaSegment(%d): %v", i, verr)
+			}
+			aSeg, aerr := rtIdx.BuildAudioMediaSegment(f, 0, uint32(i+1), seg)
+			if aerr != nil {
+				t.Fatalf("BuildAudioMediaSegment(%d): %v", i, aerr)
+			}
+			tier1Vid.Write(vSeg)
+			tier1Aud.Write(aSeg)
+		}
+
+		t1VidPath := filepath.Join(workDir, "tier1_video.mp4")
+		t1AudPath := filepath.Join(workDir, "tier1_audio.mp4")
+		if err := os.WriteFile(t1VidPath, tier1Vid.Bytes(), 0o600); err != nil {
+			t.Fatalf("write tier1_video.mp4: %v", err)
+		}
+		if err := os.WriteFile(t1AudPath, tier1Aud.Bytes(), 0o600); err != nil {
+			t.Fatalf("write tier1_audio.mp4: %v", err)
+		}
+
+		env.assertFFmpegCleanDecode(t, ctx, "", t1VidPath)
+		env.assertFFmpegCleanDecode(t, ctx, "", t1AudPath)
+
+		t1VidProbe := env.ffprobeJSON(t, ctx, "", t1VidPath, "-show_packets")
+		t1AudProbe := env.ffprobeJSON(t, ctx, "", t1AudPath, "-show_packets")
+		t1VidStart, t1VidCount := assertMonotonicDTS(t, "Tier1-CMAF-Video", t1VidProbe.Packets, "video")
+		t1AudStart, t1AudCount := assertMonotonicDTS(t, "Tier1-CMAF-Audio", t1AudProbe.Packets, "audio")
+		t1DriftMS := math.Abs(t1VidStart-t1AudStart) * 1000.0
+		t.Logf("Tier 1 Pure-Go CMAF: video_pkts=%d audio_pkts=%d av_drift=%.2fms", t1VidCount, t1AudCount, t1DriftMS)
+		if t1DriftMS >= 45.0 {
+			t.Fatalf("Tier 1 A/V start drift %.2fms exceeds ITU-R BT.1359 45ms bound (video=%.4fs audio=%.4fs)",
+				t1DriftMS, t1VidStart, t1AudStart)
+		}
+
+		// --- Tier 2: Hybrid Audio-Only CMAF ---
+		tier2AudioCodec := "aac"
+		if env.encoders["libopus"] {
+			tier2AudioCodec = "opus"
+		} else if !env.encoders["aac"] {
+			t.Skip("neither libopus nor aac encoder available for Tier 2 audio test")
+		}
+
+		runner := &compute.LocalFFmpegRunner{FFmpegBin: env.ffmpegBin}
+		var t2Init []byte
+		var t2Body bytes.Buffer
+		t2SegCount := 0
+		err = runner.RunStreamProgressive(ctx, compute.SegmentRequest{
+			SessionID:      2001,
+			AssetID:        9002,
+			MediaRevision:  1,
+			ProfileHash:    "mq-tier2-audio",
+			Track:          "audio-1",
+			SegmentIndex:   0,
+			GridDurationMS: 4000,
+			Mode:           compute.ModeAudioCMAF,
+			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+				Input:             sdrFixturePath,
+				AudioStreamIndex:  1,
+				AudioCodec:        tier2AudioCodec,
+				Channels:          2,
+				SampleRate:        48000,
+				SegmentDurationMS: 4000,
+				Threads:           2,
+			},
+		}, func(segIndex int, chunk []byte, isFinal bool) error {
+			if segIndex == -1 {
+				t2Init = append(t2Init[:0], chunk...)
+				return nil
+			}
+			if len(chunk) > 0 {
+				t2Body.Write(chunk)
+			}
+			if isFinal {
+				t2SegCount++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Tier 2 ModeAudioCMAF failed: %v", err)
+		}
+		if len(t2Init) == 0 || t2Body.Len() == 0 || t2SegCount == 0 {
+			t.Fatalf("Tier 2 audio output empty: init=%d body=%d segs=%d", len(t2Init), t2Body.Len(), t2SegCount)
+		}
+
+		t2AudPath := filepath.Join(workDir, "tier2_audio.mp4")
+		var t2Full bytes.Buffer
+		t2Full.Write(t2Init)
+		t2Full.Write(t2Body.Bytes())
+		if err := os.WriteFile(t2AudPath, t2Full.Bytes(), 0o600); err != nil {
+			t.Fatalf("write tier2_audio.mp4: %v", err)
+		}
+		env.assertFFmpegCleanDecode(t, ctx, "", t2AudPath)
+		t2Probe := env.ffprobeJSON(t, ctx, "", t2AudPath, "-show_format", "-show_streams")
+		t2Dur, err := strconv.ParseFloat(strings.TrimSpace(t2Probe.Format.Duration), 64)
+		if err != nil || t2Dur < 6.5 || t2Dur > 9.5 {
+			t.Fatalf("Tier 2 audio CMAF unexpected duration=%q (parsed=%.3f, err=%v)", t2Probe.Format.Duration, t2Dur, err)
+		}
+		t.Logf("Tier 2 Hybrid Audio CMAF (codec=%s): segs=%d duration=%.3fs", tier2AudioCodec, t2SegCount, t2Dur)
+
+		// --- Tier 3: Random-Seek Chunked CMAF (fetch seg/1 FIRST, then seg/0) ---
+		runnerVCodec, ok := env.selectRunnerVideoCodec()
+		if !ok {
+			t.Skip("no software video encoder supported by LocalFFmpegRunner for Tier 3")
+		}
+		_, runnerACodec, ok := env.selectAudioEncoder()
+		if !ok {
+			t.Skip("no supported audio encoder for Tier 3")
+		}
+
+		fetchSingleTier3Seg := func(targetSeg int) (initBytes, segBytes []byte) {
+			t.Helper()
+			runCtx, runCancel := context.WithCancel(ctx)
+			defer runCancel()
+
+			errStop := errors.New("mq-target-segment-complete")
+			rerr := runner.RunStreamProgressive(runCtx, compute.SegmentRequest{
+				SessionID:      2002 + int64(targetSeg),
+				AssetID:        9003,
+				MediaRevision:  1,
+				ProfileHash:    "mq-tier3-random-seek",
+				Track:          "muxed",
+				SegmentIndex:   targetSeg,
+				GridDurationMS: 4000,
+				Mode:           compute.ModeWindowCMAF,
+				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+					Input:            sdrFixturePath,
+					VideoStreamIndex: 0,
+					AudioStreamIndex: 1,
+					StartMS:          int64(targetSeg) * 4000,
+					DurationMS:       4000,
+					GridDurationMS:   4000,
+					ChunkDurationMS:  500,
+					VideoCodec:       runnerVCodec,
+					VideoBitrateBPS:  2_000_000,
+					AudioCodec:       runnerACodec,
+					AudioBitrateBPS:  128_000,
+					Threads:          2,
+				},
+			}, func(segIndex int, chunk []byte, isFinal bool) error {
+				if segIndex == -1 {
+					initBytes = append(initBytes[:0], chunk...)
+					return nil
+				}
+				if segIndex == targetSeg {
+					if len(chunk) > 0 {
+						segBytes = append(segBytes, chunk...)
+					}
+					if isFinal {
+						return errStop
+					}
+				} else if segIndex > targetSeg {
+					return errStop
+				}
+				return nil
+			})
+			if rerr != nil && !errors.Is(rerr, errStop) {
+				t.Fatalf("Tier 3 random seek seg/%d failed: %v", targetSeg, rerr)
+			}
+			if len(initBytes) == 0 || len(segBytes) == 0 {
+				t.Fatalf("Tier 3 seg/%d produced empty bytes: init=%d seg=%d", targetSeg, len(initBytes), len(segBytes))
+			}
+			return initBytes, segBytes
+		}
+
+		// Fetch seg/1 (t=4000ms) FIRST, then seg/0 (t=0ms).
+		t3Init1, t3Seg1 := fetchSingleTier3Seg(1)
+		t3Init0, t3Seg0 := fetchSingleTier3Seg(0)
+
+		t3Seg1Path := filepath.Join(workDir, "tier3_seg1_only.mp4")
+		if err := os.WriteFile(t3Seg1Path, append(append([]byte(nil), t3Init1...), t3Seg1...), 0o600); err != nil {
+			t.Fatalf("write tier3_seg1_only.mp4: %v", err)
+		}
+		t3Seg0Path := filepath.Join(workDir, "tier3_seg0_only.mp4")
+		if err := os.WriteFile(t3Seg0Path, append(append([]byte(nil), t3Init0...), t3Seg0...), 0o600); err != nil {
+			t.Fatalf("write tier3_seg0_only.mp4: %v", err)
+		}
+
+		seg1Probe := env.ffprobeJSON(t, ctx, "", t3Seg1Path, "-show_packets")
+		seg1Start, _ := assertMonotonicDTS(t, "Tier3-RandomSeek-Seg1-Video", seg1Probe.Packets, "video")
+		seg1AudStart, _ := assertMonotonicDTS(t, "Tier3-RandomSeek-Seg1-Audio", seg1Probe.Packets, "audio")
+		if seg1Start < 3.70 || seg1Start > 4.30 {
+			t.Fatalf("Tier 3 seg/1 canonical start time = %.4fs, want ~4.0s (not 0.0s)", seg1Start)
+		}
+		if seg1DriftMS := math.Abs(seg1Start-seg1AudStart) * 1000.0; seg1DriftMS >= 45.0 {
+			t.Fatalf("Tier 3 seg/1 A/V sync offset %.2fms exceeds 45ms bound (video=%.4fs audio=%.4fs)",
+				seg1DriftMS, seg1Start, seg1AudStart)
+		}
+
+		seg0Probe := env.ffprobeJSON(t, ctx, "", t3Seg0Path, "-show_packets")
+		seg0Start, _ := assertMonotonicDTS(t, "Tier3-RandomSeek-Seg0-Video", seg0Probe.Packets, "video")
+		seg0AudStart, _ := assertMonotonicDTS(t, "Tier3-RandomSeek-Seg0-Audio", seg0Probe.Packets, "audio")
+		if seg0Start < -0.10 || seg0Start > 0.30 {
+			t.Fatalf("Tier 3 seg/0 canonical start time = %.4fs, want ~0.0s", seg0Start)
+		}
+		if seg0DriftMS := math.Abs(seg0Start-seg0AudStart) * 1000.0; seg0DriftMS >= 45.0 {
+			t.Fatalf("Tier 3 seg/0 A/V sync offset %.2fms exceeds 45ms bound (video=%.4fs audio=%.4fs)",
+				seg0DriftMS, seg0Start, seg0AudStart)
+		}
+
+		t3ReassembledPath := filepath.Join(workDir, "tier3_random_seek_reassembled.mp4")
+		var t3Combined bytes.Buffer
+		t3Combined.Write(t3Init0)
+		t3Combined.Write(t3Seg0)
+		t3Combined.Write(t3Seg1)
+		if err := os.WriteFile(t3ReassembledPath, t3Combined.Bytes(), 0o600); err != nil {
+			t.Fatalf("write tier3_random_seek_reassembled.mp4: %v", err)
+		}
+
+		env.assertFFmpegCleanDecode(t, ctx, "", t3ReassembledPath)
+		t3CombinedProbe := env.ffprobeJSON(t, ctx, "", t3ReassembledPath, "-show_packets")
+		t3VidStart, t3VidCount := assertMonotonicDTS(t, "Tier3-Reassembled-Video", t3CombinedProbe.Packets, "video")
+		t3DriftMS := math.Abs(t3VidStart-seg0AudStart) * 1000.0
+		t.Logf("Tier 3 Random-Seek CMAF: seg1_start=%.3fs seg0_start=%.3fs combined_video_pkts=%d av_drift=%.2fms",
+			seg1Start, seg0Start, t3VidCount, t3DriftMS)
+		if t3DriftMS >= 45.0 {
+			t.Fatalf("Tier 3 reassembled A/V sync offset %.2fms exceeds 45ms bound (video=%.4fs audio=%.4fs)",
+				t3DriftMS, t3VidStart, seg0AudStart)
+		}
+
+		// --- Pure-Go MPEG-TS (when H.264 + AAC fixture is available) ---
+		if fixtureVideoCodec == "h264" && fixtureAudioCodec == "aac" {
+			var combinedTS bytes.Buffer
+			for segIdx := 0; segIdx < 2; segIdx++ {
+				vTrack, verr := rtIdx.ReadVideoSegment(f, segs[segIdx])
+				if verr != nil {
+					t.Fatalf("ReadVideoSegment(%d) for MPEG-TS: %v", segIdx, verr)
+				}
+				aTrack, aerr := rtIdx.ReadAudioSegment(f, 0, segs[segIdx])
+				if aerr != nil {
+					t.Fatalf("ReadAudioSegment(%d) for MPEG-TS: %v", segIdx, aerr)
+				}
+				tsBytes, merr := mpegts.BuildSegment(rtIdx.VideoTrack, &vTrack, &rtIdx.AudioTracks[0].Config, &aTrack)
+				if merr != nil {
+					t.Fatalf("mpegts.BuildSegment(%d): %v", segIdx, merr)
+				}
+				segTSPath := filepath.Join(workDir, fmt.Sprintf("tier1_seg%d.ts", segIdx))
+				if err := os.WriteFile(segTSPath, tsBytes, 0o600); err != nil {
+					t.Fatalf("write %s: %v", segTSPath, err)
+				}
+				env.assertFFmpegCleanDecode(t, ctx, "mpegts", segTSPath)
+
+				tsProbe := env.ffprobeJSON(t, ctx, "mpegts", segTSPath, "-show_packets")
+				tsVStart, _ := assertMonotonicDTS(t, fmt.Sprintf("MPEG-TS-Seg%d-Video", segIdx), tsProbe.Packets, "video")
+				tsAStart, _ := assertMonotonicDTS(t, fmt.Sprintf("MPEG-TS-Seg%d-Audio", segIdx), tsProbe.Packets, "audio")
+				tsDriftMS := math.Abs(tsVStart-tsAStart) * 1000.0
+				t.Logf("Pure-Go MPEG-TS seg/%d: av_drift=%.2fms", segIdx, tsDriftMS)
+				if tsDriftMS >= 45.0 {
+					t.Fatalf("MPEG-TS seg/%d A/V drift %.2fms exceeds 45ms bound (video=%.4fs audio=%.4fs)",
+						segIdx, tsDriftMS, tsVStart, tsAStart)
+				}
+				combinedTS.Write(tsBytes)
+			}
+			combinedTSPath := filepath.Join(workDir, "tier1_combined.ts")
+			if err := os.WriteFile(combinedTSPath, combinedTS.Bytes(), 0o600); err != nil {
+				t.Fatalf("write combined.ts: %v", err)
+			}
+			env.assertFFmpegCleanDecode(t, ctx, "mpegts", combinedTSPath)
+		} else {
+			t.Logf("Skipping Pure-Go MPEG-TS sub-check because SDR fixture used %s/%s instead of h264/aac",
+				fixtureVideoCodec, fixtureAudioCodec)
+		}
+	})
+
+	t.Run("HDR10MetadataPreservation_PureGoCMAFAndIndexBlob", func(t *testing.T) {
+		workDir := t.TempDir()
+		hdrSrcPath := filepath.Join(workDir, "hdr10_4s_10bit.mp4")
+		hdrEnc := env.synthesizeHDR10FixtureMP4(t, ctx, hdrSrcPath)
+
+		srcProbe := env.ffprobeJSON(t, ctx, "", hdrSrcPath, "-show_streams")
+		if len(srcProbe.Streams) == 0 {
+			t.Fatal("HDR10 source probe returned 0 streams")
+		}
+		srcV := srcProbe.Streams[0]
+		if srcV.ColorPrimaries != "bt2020" || srcV.ColorTransfer != "smpte2084" || srcV.ColorSpace != "bt2020nc" {
+			t.Fatalf("synthesized HDR10 fixture (%s) did not carry BT.2020 PQ metadata: primaries=%q transfer=%q space=%q",
+				hdrEnc, srcV.ColorPrimaries, srcV.ColorTransfer, srcV.ColorSpace)
+		}
+
+		f, err := os.Open(hdrSrcPath)
+		if err != nil {
+			t.Fatalf("open HDR10 fixture: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+		fi, err := f.Stat()
+		if err != nil {
+			t.Fatalf("stat HDR10 fixture: %v", err)
+		}
+
+		idx, err := cmaf.IndexMultiAudio(f, fi.Size(), 0, nil)
+		if err != nil {
+			t.Fatalf("cmaf.IndexMultiAudio(HDR10): %v", err)
+		}
+		if idx.VideoTrack == nil || idx.VideoTrack.ColorInfo == nil {
+			t.Fatalf("expected non-nil VideoTrack.ColorInfo after indexing HDR10 MP4")
+		}
+
+		blobBytes, err := cmaf.MarshalMultiAudioIndex(idx, fi.ModTime().UnixNano(), cmaf.IndexEncodeOptions{
+			IncludePrebuiltInits: true,
+		})
+		if err != nil {
+			t.Fatalf("MarshalMultiAudioIndex(HDR10): %v", err)
+		}
+		rtIdx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(blobBytes, fi.Size())
+		if err != nil {
+			t.Fatalf("UnmarshalMultiAudioIndex(HDR10): %v", err)
+		}
+		if prebuilt == nil || len(prebuilt.Video) == 0 {
+			t.Fatal("expected prebuilt HDR10 video init.mp4 from goby.idx.v1")
+		}
+
+		segs := rtIdx.Segments(4000)
+		if len(segs) == 0 {
+			t.Fatal("expected at least 1 segment from HDR10 index")
+		}
+		seg0, err := rtIdx.BuildVideoMediaSegment(f, 1, segs[0])
+		if err != nil {
+			t.Fatalf("BuildVideoMediaSegment(HDR10, 0): %v", err)
+		}
+
+		hdrRemuxPath := filepath.Join(workDir, "hdr10_remux.mp4")
+		var remuxBuf bytes.Buffer
+		remuxBuf.Write(prebuilt.Video)
+		remuxBuf.Write(seg0)
+		if err := os.WriteFile(hdrRemuxPath, remuxBuf.Bytes(), 0o600); err != nil {
+			t.Fatalf("write hdr10_remux.mp4: %v", err)
+		}
+
+		env.assertFFmpegCleanDecode(t, ctx, "", hdrRemuxPath)
+		remuxProbe := env.ffprobeJSON(t, ctx, "", hdrRemuxPath, "-show_streams")
+		if len(remuxProbe.Streams) == 0 {
+			t.Fatal("HDR10 remux probe returned 0 streams")
+		}
+		outV := remuxProbe.Streams[0]
+		t.Logf("HDR10 Pure-Go CMAF + goby.idx.v1 (encoder=%s): codec=%s pix_fmt=%s primaries=%s transfer=%s space=%s",
+			hdrEnc, outV.CodecName, outV.PixFmt, outV.ColorPrimaries, outV.ColorTransfer, outV.ColorSpace)
+
+		if outV.ColorPrimaries != "bt2020" {
+			t.Fatalf("HDR10 color_primaries lost: got %q, want %q", outV.ColorPrimaries, "bt2020")
+		}
+		if outV.ColorTransfer != "smpte2084" {
+			t.Fatalf("HDR10 color_transfer lost: got %q, want %q", outV.ColorTransfer, "smpte2084")
+		}
+		if outV.ColorSpace != "bt2020nc" {
+			t.Fatalf("HDR10 color_space lost: got %q, want %q", outV.ColorSpace, "bt2020nc")
+		}
+	})
+
+	t.Run("ContinuousSeekChunkedBoundaries_NoTruncatedCache", func(t *testing.T) {
+		runnerVCodec, ok := env.selectRunnerVideoCodec()
+		if !ok {
+			t.Skip("no software video encoder supported by LocalFFmpegRunner")
+		}
+		_, runnerACodec, ok := env.selectAudioEncoder()
+		if !ok {
+			t.Skip("no supported audio encoder")
+		}
+
+		segStore, err := segcache.NewRingStore(32<<20, "")
+		if err != nil {
+			t.Fatalf("NewRingStore: %v", err)
+		}
+
+		allowRestCh := make(chan struct{})
+		gatedRunner := &mqGatedLocalRunner{
+			inner:        &compute.LocalFFmpegRunner{FFmpegBin: env.ffmpegBin},
+			gateSegIndex: 1,
+			firstChunkCh: make(chan struct{}),
+			allowRestCh:  allowRestCh,
+		}
+		defer close(allowRestCh)
+
+		sched, err := compute.NewScheduler(gatedRunner, segStore, compute.SchedulerConfig{
+			MaxPoolSlots:      2,
+			QueueTimeout:      5 * time.Second,
+			SeekDebounce:      -1,
+			LookaheadSegments: 2,
+			IdleTimeout:       15 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewScheduler: %v", err)
+		}
+		defer func() { _ = sched.Close() }()
+
+		const (
+			sessID  int64 = 4040
+			assetID int64 = 9004
+			prof          = "mq-seek-chunked"
+		)
+
+		makeReq := func(segIdx int) compute.SegmentRequest {
+			startMS := int64(0)
+			if segIdx > 0 {
+				startMS = int64(segIdx) * 4000
+			}
+			return compute.SegmentRequest{
+				SessionID:      sessID,
+				AssetID:        assetID,
+				MediaRevision:  1,
+				ProfileHash:    prof,
+				Track:          "muxed",
+				SegmentIndex:   segIdx,
+				GridDurationMS: 4000,
+				Mode:           compute.ModeWindowCMAF,
+				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+					Input:            sdrFixturePath,
+					VideoStreamIndex: 0,
+					AudioStreamIndex: 1,
+					StartMS:          startMS,
+					GridDurationMS:   4000,
+					ChunkDurationMS:  500,
+					VideoCodec:       runnerVCodec,
+					VideoBitrateBPS:  2_000_000,
+					AudioCodec:       runnerACodec,
+					AudioBitrateBPS:  128_000,
+					Threads:          2,
+				},
+			}
+		}
+
+		// Start seg/1 first and gate it mid-segment after chunk 1, then seek backward to seg/0
+		// so Scheduler MUST preempt the forward seg/1 stream (which can never cover seg/0).
+		req1 := makeReq(1)
+		seg1Ctx, seg1Cancel := context.WithCancel(ctx)
+		defer seg1Cancel()
+
+		var seg1PartialBytes int
+		seg1Done := make(chan error, 1)
+		go func() {
+			_, _, serr := sched.StreamSegment(seg1Ctx, req1, func(chunk []byte) error {
+				seg1PartialBytes += len(chunk)
+				return nil
+			})
+			seg1Done <- serr
+		}()
+
+		// Wait until segment 1 is genuinely mid-flight after emitting chunk 1.
+		select {
+		case <-gatedRunner.firstChunkCh:
+		case serr := <-seg1Done:
+			t.Fatalf("seg/1 exited before emitting mid-segment chunk 1: %v", serr)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for seg/1 mid-segment chunk 1: %v", ctx.Err())
+		}
+
+		// Cancel in-flight seg/1 client and immediately land a backward seek on seg/0 for the same session.
+		seg1Cancel()
+		req0 := makeReq(0)
+		var seg0Streamed bytes.Buffer
+		_, _, err = sched.StreamSegment(ctx, req0, func(chunk []byte) error {
+			_, _ = seg0Streamed.Write(chunk)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("landed seek StreamSegment(seg/0) failed: %v", err)
+		}
+
+		select {
+		case seg1Err := <-seg1Done:
+			if seg1Err == nil {
+				t.Fatal("expected mid-segment cancelled/preempted seg/1 to return non-nil error")
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for cancelled seg/1 goroutine: %v", ctx.Err())
+		}
+
+		// Invariant 1: Cancelled/preempted partial seg/1 MUST NOT be committed to segcache.
+		if truncated, getErr := segStore.Get(ctx, req1.CacheKey(1)); getErr == nil {
+			t.Fatalf("truncated mid-seek seg/1 was illegally committed to segcache (%d bytes)", len(truncated))
+		}
+
+		// Invariant 2: Final landed seek seg/0 MUST be committed in full to segcache and decode cleanly.
+		cachedSeg0, err := segStore.Get(ctx, req0.CacheKey(0))
+		if err != nil {
+			t.Fatalf("landed seg/0 missing from segcache: %v", err)
+		}
+		if !bytes.Equal(cachedSeg0, seg0Streamed.Bytes()) {
+			t.Fatalf("cached seg/0 (%d bytes) differs from streamed bytes (%d bytes)", len(cachedSeg0), seg0Streamed.Len())
+		}
+		cachedInit, err := segStore.Get(ctx, req0.CacheKey(-1))
+		if err != nil {
+			t.Fatalf("init.mp4 missing from segcache: %v", err)
+		}
+
+		workDir := t.TempDir()
+		landedPath := filepath.Join(workDir, "landed_seek_seg0.mp4")
+		var landedBuf bytes.Buffer
+		landedBuf.Write(cachedInit)
+		landedBuf.Write(cachedSeg0)
+		if err := os.WriteFile(landedPath, landedBuf.Bytes(), 0o600); err != nil {
+			t.Fatalf("write landed_seek_seg0.mp4: %v", err)
+		}
+
+		env.assertFFmpegCleanDecode(t, ctx, "", landedPath)
+		landedProbe := env.ffprobeJSON(t, ctx, "", landedPath, "-show_format", "-show_packets")
+		landedStart, landedPkts := assertMonotonicDTS(t, "LandedSeek-Seg0", landedProbe.Packets, "video")
+		if landedStart < -0.10 || landedStart > 0.30 {
+			t.Fatalf("landed seg/0 start time = %.4fs, want ~0.0s", landedStart)
+		}
+		if landedPkts < 72 {
+			t.Fatalf("landed seg/0 appears truncated: got only %d video packets for 4.0s @ 24fps (want >= 72)", landedPkts)
+		}
+		t.Logf("Continuous seek verified: aborted seg/1 (partial=%dB) NOT cached; landed seg/0 (%dB, pkts=%d, start=%.3fs) clean decode",
+			seg1PartialBytes, len(cachedSeg0), landedPkts, landedStart)
+
+		sched.ReleaseSession(sessID)
+		waitUntil(t, 5*time.Second, func() bool {
+			st := sched.Stats()
+			return st.UsedSlots == 0 && st.ActiveStreams == 0
+		})
+	})
+}
