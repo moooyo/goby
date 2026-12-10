@@ -1275,3 +1275,108 @@ func TestPlaybackSessionTicketGrantsAndProgressNotFound(t *testing.T) {
 		t.Fatalf("progress for missing item status=%d, want 404 (body=%s)", notFoundRec.Code, notFoundRec.Body.String())
 	}
 }
+
+func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	evBus := bus.NewMemoryBus("window-test-bus")
+	defer func() { _ = evBus.Close() }()
+	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus, identity.WithBcryptCost(bcrypt.MinCost), identity.WithClock(nowFn))
+	defer func() { _ = idSvc.Close() }()
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	userTok, _, err := idSvc.Authenticate(ctx, "viewer", "secret123", "Web", "dev1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	// Seed a multi-episode physical file where Episode 2 maps to [30000ms, 60000ms)
+	// of a 60s physical MP4 asset.
+	const ep2ItemID int64 = 8202
+	const sharedAssetID int64 = 9202
+	catRepo := newStubCatalogRepo()
+	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Shows", Kind: catalog.LibraryKindTV}
+	catRepo.shards[1] = []catalog.ItemSummary{{
+		ID: ep2ItemID, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Episode 2", SortTitle: "episode 2", DurationMS: 30_000,
+	}}
+	catRepo.details[ep2ItemID] = &catalog.ItemDetail{
+		ItemSummary: catalog.ItemSummary{
+			ID: ep2ItemID, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Episode 2", DurationMS: 30_000,
+		},
+		Versions: []catalog.MediaVersion{{
+			ID: 82020, ItemID: ep2ItemID, Label: "1080p", IsDefault: true,
+			Assets: []catalog.MediaAsset{{
+				ID: sharedAssetID, VersionID: 82020, LibraryID: 1, RelPath: "shows/S01E01-E02.mp4",
+				Container: "mp4", DurationMS: 60_000, BitrateBPS: 4_000_000, MediaRevision: 1, Status: "active",
+				Streams: []catalog.MediaStream{
+					{AssetID: sharedAssetID, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+					{AssetID: sharedAssetID, StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true},
+				},
+			}},
+			Segments: []catalog.PlayableSegment{{
+				VersionID: 82020, PartIndex: 0, AssetID: sharedAssetID, StartMS: 30_000, EndMS: 60_000,
+			}},
+		}},
+	}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20}), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: bytes.Repeat([]byte("w"), 32)}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{Signer: signer, Now: nowFn})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	handler := apiv1.NewHandler(apiv1.Config{
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		MediaPlane: mpSvc,
+		Now:        nowFn,
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/api/v1/", handler.Routes())
+
+	rec := doJSON(t, mux, http.MethodPost, "/api/v1/playback/sessions", userTok, map[string]any{
+		"item_id": ep2ItemID,
+		"client": map[string]any{
+			"containers":   []string{"mp4"},
+			"video_codecs": []string{"h264"},
+			"audio_codecs": []string{"aac"},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/playback/sessions status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var sess apiv1.PlaybackSessionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &sess); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+	if sess.Tier == playback.TierDirectPlay {
+		t.Fatalf("sub-window PlayableSegment must bypass TierDirectPlay so [start_ms, end_ms) is enforced, got %s", sess.Tier)
+	}
+	if sess.DurationMS != 30_000 {
+		t.Fatalf("expected windowed DurationMS=30000, got %d", sess.DurationMS)
+	}
+	claims, err := signer.VerifyPath(sess.Ticket, "/media/v1/assets/9202/remux/master.m3u8", now)
+	if err != nil {
+		t.Fatalf("VerifyPath ticket: %v", err)
+	}
+	if claims.SegmentStartMS != 30_000 || claims.SegmentEndMS != 60_000 {
+		t.Fatalf("expected ticket window [30000, 60000), got [%d, %d)", claims.SegmentStartMS, claims.SegmentEndMS)
+	}
+}

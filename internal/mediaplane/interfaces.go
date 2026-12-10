@@ -95,6 +95,8 @@ type SubtitleMeta struct {
 	Codec      string
 	Language   string
 	Title      string
+	IsDefault  bool
+	IsForced   bool
 	IsExternal bool
 	BlobKey    string
 	RelPath    string
@@ -151,8 +153,8 @@ type TranscodeRequest struct {
 	Backend           storage.Backend
 	Claims            ticket.Claims
 	ProfileHash       string
-	Track             string // e.g. "audio-1" or "muxed"
-	AudioTrackIdx     int    // 0-based container audio track index (-1 if none)
+	Track             string // e.g. "video" or "audio-1"
+	AudioTrackIdx     int    // 0-based container audio track index (-1 if video-only / none)
 	SegmentIndex      int    // -1 for init.mp4, >=0 for segN.m4s
 	GridMS            int64  // deterministic segment grid size in milliseconds (default 2000)
 	StartMS           int64  // segment start timestamp in milliseconds (0 for init)

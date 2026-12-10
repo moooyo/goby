@@ -10,6 +10,10 @@ import (
 var ErrInvalidSpec = errors.New("ffmpeg: invalid spec")
 
 const (
+	// MaxInlineBurnSubtitleBytes caps inlined text subtitle payloads sent inside
+	// WindowTranscodeSpec for remote-safe burn-in (4 MiB).
+	MaxInlineBurnSubtitleBytes = 4 << 20
+
 	defaultGridDurationMS    int64 = 4000
 	defaultChunkDurationMS   int64 = 500
 	defaultSegmentDurationMS int64 = 4000
@@ -150,6 +154,8 @@ type WindowTranscodeSpec struct {
 	AudioSampleRate int
 
 	BurnSubtitlePath        string
+	BurnSubtitleData        []byte // optional inlined text subtitle bytes (<= MaxInlineBurnSubtitleBytes) for remote-safe burn-in
+	BurnSubtitleExt         string // optional text subtitle extension (".srt", ".vtt", ".ass", ".ssa") for BurnSubtitleData
 	BurnSubtitleStreamIndex int    // input stream index for bitmap subtitle burn-in when BurnSubtitleCodec is set
 	BurnSubtitleCodec       string // e.g. "pgs", "dvdsub" for bitmap overlay burn-in
 	Hardware                HardwareMatrix
@@ -281,10 +287,8 @@ func (s WindowTranscodeSpec) Validate() error {
 	}
 
 	acodec := strings.ToLower(strings.TrimSpace(s.AudioCodec))
-	if acodec != "" {
-		if s.AudioStreamIndex < 0 {
-			return invalidSpec("audio codec requires non-negative audio stream index")
-		}
+	hasAudio := s.AudioStreamIndex >= 0 && acodec != ""
+	if hasAudio {
 		if s.AudioStreamIndex == s.VideoStreamIndex {
 			return invalidSpec("video and audio stream indexes must differ")
 		}
@@ -301,13 +305,21 @@ func (s WindowTranscodeSpec) Validate() error {
 	if err := validateOptionalPath(s.BurnSubtitlePath, "burn subtitle path"); err != nil {
 		return err
 	}
+	if len(s.BurnSubtitleData) > MaxInlineBurnSubtitleBytes {
+		return invalidSpec("burn subtitle data exceeds %d byte cap", MaxInlineBurnSubtitleBytes)
+	}
+	if s.BurnSubtitleExt != "" {
+		if _, ok := normalizeInlineBurnSubtitleExt(s.BurnSubtitleExt); !ok {
+			return invalidSpec("unsupported inline burn subtitle extension %q", s.BurnSubtitleExt)
+		}
+	}
 	if s.BurnSubtitleStreamIndex < -1 || s.BurnSubtitleStreamIndex > maxStreamIndex {
 		return invalidSpec("burn subtitle stream index")
 	}
 	burnCodec := strings.ToLower(strings.TrimSpace(s.BurnSubtitleCodec))
 	if burnCodec != "" {
-		if s.BurnSubtitlePath != "" {
-			return invalidSpec("burn subtitle path and bitmap subtitle codec are mutually exclusive")
+		if s.BurnSubtitlePath != "" || len(s.BurnSubtitleData) > 0 {
+			return invalidSpec("burn subtitle path/data and bitmap subtitle codec are mutually exclusive")
 		}
 		if _, ok := allowedBitmapSubtitleCodecs[burnCodec]; !ok {
 			return invalidSpec("unsupported bitmap burn subtitle codec %q", s.BurnSubtitleCodec)
@@ -318,7 +330,7 @@ func (s WindowTranscodeSpec) Validate() error {
 		if s.BurnSubtitleStreamIndex == s.VideoStreamIndex {
 			return invalidSpec("video and burn subtitle stream indexes must differ")
 		}
-		if acodec != "" && s.BurnSubtitleStreamIndex == s.AudioStreamIndex {
+		if hasAudio && s.BurnSubtitleStreamIndex == s.AudioStreamIndex {
 			return invalidSpec("audio and burn subtitle stream indexes must differ")
 		}
 	}
@@ -500,6 +512,21 @@ func validateRequiredOutputPath(path, label string) error {
 		return invalidSpec("%s contains control characters", label)
 	}
 	return nil
+}
+
+func normalizeInlineBurnSubtitleExt(ext string) (string, bool) {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), ".")) {
+	case "srt", "subrip":
+		return ".srt", true
+	case "vtt", "webvtt":
+		return ".vtt", true
+	case "ass":
+		return ".ass", true
+	case "ssa":
+		return ".ssa", true
+	default:
+		return "", false
+	}
 }
 
 func validateOptionalPath(path, label string) error {

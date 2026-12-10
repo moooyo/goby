@@ -235,3 +235,40 @@ func TestBuildFixedGridPlaylist(t *testing.T) {
 		t.Fatalf("expected ErrManifestLimit for oversized grid, got %v", err)
 	}
 }
+
+func TestBuildMasterPlaylistNonZeroDefaultAudioAndSubtitles(t *testing.T) {
+	raw, err := BuildMasterPlaylist(MasterPlaylistSpec{
+		Video: VideoRendition{
+			BandwidthBPS: 8_000_000,
+			Width:        1920,
+			Height:       1080,
+			Codec:        "avc1.640028",
+			URI:          "video/main.m3u8",
+		},
+		Audio: []AudioRendition{
+			{Name: "English", Language: "eng", Channels: 2, Codec: "mp4a.40.2", Default: false, AutoSelect: true, URI: "audio-1/main.m3u8"},
+			{Name: "Japanese", Language: "jpn", Channels: 6, Codec: "mp4a.40.2", Default: true, AutoSelect: true, URI: "audio-2/main.m3u8"},
+		},
+		Subtitles: []SubtitleRendition{
+			{Name: "English", Language: "en", Default: true, AutoSelect: true, URI: "sub/3/main.m3u8"},
+			{Name: "Chinese", Language: "zh", Default: false, AutoSelect: false, Forced: false, URI: "sub/4/main.m3u8"},
+		},
+		Query: "ticket=t1",
+	})
+	if err != nil {
+		t.Fatalf("BuildMasterPlaylist: %v", err)
+	}
+	got := string(raw)
+	if !strings.Contains(got, `NAME="English",LANGUAGE="eng",DEFAULT=NO,AUTOSELECT=YES`) {
+		t.Fatalf("expected non-default track 0 to emit DEFAULT=NO:\n%s", got)
+	}
+	if !strings.Contains(got, `NAME="Japanese",LANGUAGE="jpn",DEFAULT=YES,AUTOSELECT=YES`) {
+		t.Fatalf("expected default track 1 to emit DEFAULT=YES:\n%s", got)
+	}
+	if !strings.Contains(got, `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,URI="sub/3/main.m3u8?ticket=t1"`) {
+		t.Fatalf("missing English SUBTITLES rendition:\n%s", got)
+	}
+	if !strings.Contains(got, `SUBTITLES="subs"`) {
+		t.Fatalf("missing SUBTITLES=\"subs\" on EXT-X-STREAM-INF:\n%s", got)
+	}
+}

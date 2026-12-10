@@ -445,9 +445,17 @@ func (n *Node) resolveAssetItemID(ctx context.Context, assetID int64, subStore E
 	}
 	var itemID int64
 	if err := n.pools.Background.QueryRow(ctx, `
-		SELECT mv.item_id
+		SELECT COALESCE(mv.item_id, ps_mv.item_id, 0)
 		FROM media_assets ma
-		JOIN media_versions mv ON mv.id = ma.version_id
+		LEFT JOIN media_versions mv ON mv.id = ma.version_id
+		LEFT JOIN LATERAL (
+			SELECT mv2.item_id
+			FROM playable_segments ps
+			JOIN media_versions mv2 ON mv2.id = ps.version_id
+			WHERE ps.asset_id = ma.id
+			ORDER BY ps.version_id ASC, ps.part_index ASC
+			LIMIT 1
+		) ps_mv ON mv.item_id IS NULL
 		WHERE ma.id = $1
 	`, assetID).Scan(&itemID); err != nil {
 		return 0

@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 7 {
-		t.Fatalf("expected 7 migrations (v1..v7), got %d", len(migrations))
+	if len(migrations) != 8 {
+		t.Fatalf("expected 8 migrations (v1..v8), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -45,6 +45,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[7].Name != "0007_wave1_auth_gen.sql" {
 		t.Fatalf("unexpected v7 migration name %q", byVersion[7].Name)
 	}
+	if byVersion[8].Name != "0008_wave2_decouple_media_assets.sql" {
+		t.Fatalf("unexpected v8 migration name %q", byVersion[8].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -53,6 +56,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV5 := byVersion[5].SQL
 	sqlV6 := byVersion[6].SQL
 	sqlV7 := byVersion[7].SQL
+	sqlV8 := byVersion[8].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -175,6 +179,17 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	// Verify Wave 1 PR-C1 monotonic users.auth_gen column in v7.
 	if !strings.Contains(sqlV7, "ADD COLUMN IF NOT EXISTS auth_gen BIGINT NOT NULL DEFAULT 1") {
 		t.Errorf("migration v7 missing required auth_gen column clause")
+	}
+
+	// Verify Wave 2 PR-M2 physical media_assets decoupling in v8.
+	for _, mustContain := range []string{
+		"ALTER COLUMN version_id DROP NOT NULL",
+		"DROP CONSTRAINT IF EXISTS media_assets_version_id_fkey",
+		"FOREIGN KEY (version_id) REFERENCES media_versions(id) ON DELETE SET NULL",
+	} {
+		if !strings.Contains(sqlV8, mustContain) {
+			t.Errorf("migration v8 missing required clause %q", mustContain)
+		}
 	}
 }
 

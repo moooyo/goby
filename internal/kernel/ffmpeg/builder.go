@@ -120,7 +120,7 @@ func BuildWindowCMAFArgs(spec WindowTranscodeSpec) ([]string, error) {
 		dstDepth = 10
 	}
 	burnBitmap := strings.TrimSpace(spec.BurnSubtitleCodec) != "" && spec.BurnSubtitleStreamIndex >= 0
-	burnAny := spec.BurnSubtitlePath != "" || burnBitmap
+	burnAny := spec.BurnSubtitlePath != "" || len(spec.BurnSubtitleData) > 0 || burnBitmap
 
 	sel := spec.Hardware.SelectBackend(BackendRequest{
 		SourceCodec:      spec.SourceCodec,
@@ -167,15 +167,16 @@ func BuildWindowCMAFArgs(spec WindowTranscodeSpec) ([]string, error) {
 	}
 
 	filterParams := videoFilterParams{
-		SourceBitDepth:   srcDepth,
-		TargetBitDepth:   dstDepth,
-		TargetWidth:      spec.TargetWidth,
-		TargetHeight:     spec.TargetHeight,
-		SourceHDR:        hdr,
-		SourceInterlaced: spec.SourceInterlaced,
-		PreserveHDR:      preserveHDR,
-		BurnSubtitlePath: spec.BurnSubtitlePath,
-		BurnBitmap:       burnBitmap,
+		SourceBitDepth:      srcDepth,
+		TargetBitDepth:      dstDepth,
+		TargetWidth:         spec.TargetWidth,
+		TargetHeight:        spec.TargetHeight,
+		SourceHDR:           hdr,
+		SourceInterlaced:    spec.SourceInterlaced,
+		PreserveHDR:         preserveHDR,
+		BurnSubtitlePath:    spec.BurnSubtitlePath,
+		SubtitlePTSOffsetMS: spec.StartMS,
+		BurnBitmap:          burnBitmap,
 	}
 
 	var vf string
@@ -347,13 +348,14 @@ func BuildProgressiveArgs(spec ProgressiveSpec) ([]string, error) {
 			args = append(args, "-c:v", "copy")
 		} else {
 			vf := buildVideoFilter(sel, videoFilterParams{
-				SourceBitDepth:   srcDepth,
-				TargetBitDepth:   dstDepth,
-				TargetWidth:      spec.TargetWidth,
-				TargetHeight:     spec.TargetHeight,
-				SourceHDR:        hdr,
-				SourceInterlaced: spec.SourceInterlaced,
-				BurnSubtitlePath: spec.BurnSubtitlePath,
+				SourceBitDepth:      srcDepth,
+				TargetBitDepth:      dstDepth,
+				TargetWidth:         spec.TargetWidth,
+				TargetHeight:        spec.TargetHeight,
+				SourceHDR:           hdr,
+				SourceInterlaced:    spec.SourceInterlaced,
+				BurnSubtitlePath:    spec.BurnSubtitlePath,
+				SubtitlePTSOffsetMS: spec.StartMS,
 			})
 			args = appendVideoEncoderArgs(args, videoEncodeParams{
 				Codec:            vcodec,
@@ -449,15 +451,16 @@ func BuildSubtitleExtractArgs(spec SubtitleExtractSpec) ([]string, error) {
 }
 
 type videoFilterParams struct {
-	SourceBitDepth   int
-	TargetBitDepth   int
-	TargetWidth      int
-	TargetHeight     int
-	SourceHDR        string
-	SourceInterlaced bool
-	PreserveHDR      bool
-	BurnSubtitlePath string
-	BurnBitmap       bool
+	SourceBitDepth      int
+	TargetBitDepth      int
+	TargetWidth         int
+	TargetHeight        int
+	SourceHDR           string
+	SourceInterlaced    bool
+	PreserveHDR         bool
+	BurnSubtitlePath    string
+	SubtitlePTSOffsetMS int64
+	BurnBitmap          bool
 }
 
 type videoEncodeParams struct {
@@ -590,11 +593,11 @@ func buildBitmapOverlayFilterComplex(sel BackendSelection, p videoFilterParams, 
 
 	sIn := fmt.Sprintf("[0:%d]", subStreamIdx)
 	if p.TargetWidth > 0 && p.TargetHeight > 0 {
-		stages = append(stages, fmt.Sprintf("%sscale=w=%d:h=%d[sub]", sIn, p.TargetWidth, p.TargetHeight))
+		stages = append(stages, fmt.Sprintf("%sscale=w=%d:h=%d:force_original_aspect_ratio=decrease[sub]", sIn, p.TargetWidth, p.TargetHeight))
 		sIn = "[sub]"
 	}
 
-	overlay := "overlay=shortest=1:eof_action=pass"
+	overlay := "overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass"
 	if p.TargetBitDepth == 10 {
 		overlay += ":format=yuv420p10"
 	}
@@ -704,7 +707,16 @@ func buildVideoFilterParts(sel BackendSelection, p videoFilterParams) (pre []str
 	}
 
 	if p.BurnSubtitlePath != "" {
-		pre = append(pre, "subtitles=filename="+escapeFilterValue(p.BurnSubtitlePath))
+		if p.SubtitlePTSOffsetMS > 0 {
+			offsetSec := formatMS(p.SubtitlePTSOffsetMS)
+			pre = append(pre,
+				"setpts=PTS+"+offsetSec+"/TB",
+				"subtitles=filename="+escapeFilterValue(p.BurnSubtitlePath),
+				"setpts=PTS-"+offsetSec+"/TB",
+			)
+		} else {
+			pre = append(pre, "subtitles=filename="+escapeFilterValue(p.BurnSubtitlePath))
+		}
 		currentFmt = ""
 	}
 	if !scaledInFilter && p.TargetWidth > 0 && p.TargetHeight > 0 {

@@ -171,6 +171,12 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 	if err != nil {
 		return compute.SegmentRequest{}, err
 	}
+	totalDurMS := req.Asset.DurationMS
+	if req.Claims.SegmentEndMS > req.Claims.SegmentStartMS {
+		totalDurMS = req.Claims.SegmentEndMS - req.Claims.SegmentStartMS
+	} else if req.Claims.SegmentStartMS > 0 && req.Asset.DurationMS > req.Claims.SegmentStartMS {
+		totalDurMS = req.Asset.DurationMS - req.Claims.SegmentStartMS
+	}
 	segReq := compute.SegmentRequest{
 		SessionID:       req.Claims.SessionID,
 		AssetID:         req.Asset.AssetID,
@@ -179,7 +185,7 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 		Track:           req.Track,
 		SegmentIndex:    req.SegmentIndex,
 		GridDurationMS:  req.GridMS,
-		TotalDurationMS: req.Asset.DurationMS,
+		TotalDurationMS: totalDurMS,
 		Mode:            req.Mode,
 		SegmentSchedule: req.SegmentSchedule,
 	}
@@ -245,12 +251,17 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 		if audioIdx < 0 {
 			audioIdx = 0
 		}
+		var audioDurCapMS int64
+		if len(req.SegmentSchedule) == 0 && req.Claims.SegmentEndMS > 0 && req.Claims.SegmentEndMS > req.StartMS {
+			audioDurCapMS = req.Claims.SegmentEndMS - req.StartMS
+		}
 		segReq.AudioSpec = &ffmpeg.AudioTranscodeSpec{
 			Input:             inputPath,
 			AudioStreamIndex:  audioIdx,
 			AudioCodec:        audioCodec,
 			Channels:          channels,
 			StartMS:           req.StartMS,
+			DurationMS:        audioDurCapMS,
 			SegmentDurationMS: req.GridMS,
 		}
 	case mediaplane.TranscodeModeWindowCMAF:
@@ -259,8 +270,12 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 		audioChannels := 2
 		audioIdx := req.AudioTrackIdx
 		burnSubPath := ""
+		var burnSubData []byte
+		burnSubExt := ""
 		burnSubStreamIdx := 0
 		burnSubCodec := ""
+
+		isVideoOnly := req.Track == "video" || strings.HasPrefix(req.Track, "video@") || req.AudioTrackIdx < 0
 
 		if resolvedSpec != nil {
 			if resolvedSpec.VideoCodec != "" {
@@ -268,6 +283,8 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 			}
 			if resolvedSpec.AudioCodec != "" {
 				acodec = resolvedSpec.AudioCodec
+			} else if resolvedSpec.SelectedAudioIdx < 0 {
+				isVideoOnly = true
 			}
 			if resolvedSpec.TargetWidth > 0 {
 				w = resolvedSpec.TargetWidth
@@ -284,7 +301,7 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 			if resolvedSpec.TargetBitDepth > 0 {
 				targetBitDepth = resolvedSpec.TargetBitDepth
 			}
-			if resolvedSpec.SelectedAudioIdx >= 0 {
+			if !isVideoOnly && resolvedSpec.SelectedAudioIdx >= 0 {
 				audioIdx = resolvedSpec.SelectedAudioIdx
 			}
 			if resolvedSpec.BurnSubtitleIdx >= 0 {
@@ -301,15 +318,31 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 					}
 				} else if p, bErr := a.materializeBurnSubtitle(ctx, req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); bErr == nil && p != "" {
 					burnSubPath = p
-					// Subtitle burn-in references a local materialized file on this node.
-					segReq.DemuxWindowReader = nil
-					segReq.DemuxInputFormat = ""
-					segReq.DemuxRemapped = false
-					segReq.SourceRangeURL = ""
+					if inlineBytes, ext, ok := readInlineBurnSubtitleFile(p); ok {
+						burnSubData = inlineBytes
+						burnSubExt = ext
+					} else {
+						// Subtitle exceeds the 4 MiB inline cap and must run locally.
+						segReq.DemuxWindowReader = nil
+						segReq.DemuxInputFormat = ""
+						segReq.DemuxRemapped = false
+						segReq.SourceRangeURL = ""
+					}
 				}
 			}
 		} else if strings.Contains(strings.ToLower(req.ProfileHash), "10bit") && (vcodec == "hevc" || vcodec == "av1") {
 			targetBitDepth = 10
+		}
+
+		if isVideoOnly {
+			acodec = ""
+			audioIdx = -1
+			audioChannels = 0
+		}
+
+		var windowDurCapMS int64
+		if req.Claims.SegmentEndMS > 0 && req.Claims.SegmentEndMS > req.StartMS {
+			windowDurCapMS = req.Claims.SegmentEndMS - req.StartMS
 		}
 
 		wSpec := &ffmpeg.WindowTranscodeSpec{
@@ -317,6 +350,7 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 			VideoStreamIndex:        0,
 			AudioStreamIndex:        audioIdx,
 			StartMS:                 req.StartMS,
+			DurationMS:              windowDurCapMS,
 			GridDurationMS:          req.GridMS,
 			VideoCodec:              vcodec,
 			TargetWidth:             w,
@@ -326,6 +360,8 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 			AudioCodec:              acodec,
 			AudioChannels:           audioChannels,
 			BurnSubtitlePath:        burnSubPath,
+			BurnSubtitleData:        burnSubData,
+			BurnSubtitleExt:         burnSubExt,
 			BurnSubtitleStreamIndex: burnSubStreamIdx,
 			BurnSubtitleCodec:       burnSubCodec,
 		}
@@ -348,6 +384,25 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 	}
 
 	return segReq, nil
+}
+
+// readInlineBurnSubtitleFile reads a materialized text subtitle file into memory
+// when its size fits within ffmpeg.MaxInlineBurnSubtitleBytes (4 MiB) so remote
+// stateless workers can burn in text subtitles without local tmpfs dependencies.
+func readInlineBurnSubtitleFile(path string) ([]byte, string, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > ffmpeg.MaxInlineBurnSubtitleBytes {
+		return nil, "", false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 || len(raw) > ffmpeg.MaxInlineBurnSubtitleBytes {
+		return nil, "", false
+	}
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == "" {
+		ext = ".srt"
+	}
+	return raw, ext, true
 }
 
 // materializeBurnSubtitle writes a content-addressed subtitle blob into a

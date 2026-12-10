@@ -98,7 +98,7 @@ func TestComputeOwnerRouting3NodeNonStickyChaos(t *testing.T) {
 		assetID     int64 = 777
 		mediaRev    int32 = 1
 		profileHash       = "1080p-h264"
-		track             = "muxed"
+		track             = "video"
 		gridMS      int64 = 2000
 	)
 	resolver := &staticAssetResolver{
@@ -760,7 +760,7 @@ func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
 		assetID     int64 = 888
 		mediaRev    int32 = 1
 		profileHash       = "1080p-h264"
-		track             = "muxed"
+		track             = "video"
 		gridMS      int64 = 4000
 	)
 	resolver := &staticAssetResolver{

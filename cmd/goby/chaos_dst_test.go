@@ -194,7 +194,7 @@ func TestChaosDST_MultiNodeComputeOwnerCrashAndNonStickyLB(t *testing.T) {
 		assetID     int64 = 7701
 		mediaRev    int32 = 1
 		profileHash       = "1080p-h264"
-		track             = "muxed"
+		track             = "video"
 		gridMS      int64 = 4000
 		numClients        = 12
 		numSegs           = 8

@@ -34,6 +34,7 @@ type ClientCapability struct {
 	ClientPGS        bool     `json:"client_pgs,omitempty"`
 	ClientVTT        bool     `json:"client_vtt,omitempty"`
 	PreferCMAFHLS    bool     `json:"prefer_cmaf_hls,omitempty"`
+	PreferMPEGTS     bool     `json:"prefer_mpegts,omitempty"`
 }
 
 // FromCoreClientCapability converts playback.ClientCapability into its native API JSON DTO.
@@ -53,6 +54,7 @@ func FromCoreClientCapability(c playback.ClientCapability) ClientCapability {
 		ClientPGS:        c.ClientPGS,
 		ClientVTT:        c.ClientVTT,
 		PreferCMAFHLS:    c.PreferCMAFHLS,
+		PreferMPEGTS:     c.PreferMPEGTS,
 	}
 }
 
@@ -73,6 +75,7 @@ func (c ClientCapability) ToCore() playback.ClientCapability {
 		ClientPGS:        c.ClientPGS,
 		ClientVTT:        c.ClientVTT,
 		PreferCMAFHLS:    c.PreferCMAFHLS,
+		PreferMPEGTS:     c.PreferMPEGTS,
 	}
 }
 
@@ -117,6 +120,7 @@ func (c *ClientCapability) UnmarshalJSON(data []byte) error {
 	merged.ClientPGS = merged.ClientPGS || core.ClientPGS
 	merged.ClientVTT = merged.ClientVTT || core.ClientVTT
 	merged.PreferCMAFHLS = merged.PreferCMAFHLS || core.PreferCMAFHLS
+	merged.PreferMPEGTS = merged.PreferMPEGTS || core.PreferMPEGTS
 	*c = merged
 	return nil
 }
@@ -339,17 +343,24 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	asset, ok := selectPlayableAsset(detail, req.VersionID, req.AssetID)
+	asset, segStartMS, segEndMS, hasSubWindow, ok := selectPlayableAssetWithWindow(detail, req.VersionID, req.AssetID)
 	if !ok {
 		writeError(w, http.StatusNotFound, "asset_not_found", "no playable media asset found for item")
 		return
 	}
 
 	desc := buildAssetDescriptor(asset)
+	clientCap := req.Client.ToCore()
+	if hasSubWindow {
+		clientCap.PreferCMAFHLS = true
+		if segEndMS > segStartMS {
+			desc.DurationMS = segEndMS - segStartMS
+		}
+	}
 	planStart := time.Now()
 	plan, err := playback.Plan(playback.PlanRequest{
 		Asset:             desc,
-		Client:            req.Client.ToCore(),
+		Client:            clientCap,
 		PreferredAudioIdx: req.PreferredAudioIdx,
 		PreferredSubIdx:   req.PreferredSubIdx,
 		UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
@@ -369,6 +380,10 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 	h.diagnostics.Record(playback.TraceFromPlan("native", principal.User.ID, principal.SessionID, detail.ID, desc, plan, planDur, now))
 
 	claims := buildPlaybackTicketClaims(principal, asset.ID, asset.MediaRevision, plan)
+	if hasSubWindow {
+		claims.SegmentStartMS = segStartMS
+		claims.SegmentEndMS = segEndMS
+	}
 	tok, _, err := h.mediaPlane.MintAssetTicket(claims, h.ticketTTL)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "ticket_sign_failed", "failed to sign media ticket")
@@ -459,6 +474,9 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 	}
 
 	durationMS := asset.DurationMS
+	if hasSubWindow && segEndMS > segStartMS {
+		durationMS = segEndMS - segStartMS
+	}
 	if durationMS <= 0 {
 		durationMS = detail.DurationMS
 	}
@@ -639,44 +657,69 @@ func playstateResponseFromCore(st playstate.ItemState) PlaystateResponse {
 	}
 }
 
-func selectPlayableAsset(detail *catalog.ItemDetail, versionID, assetID int64) (catalog.MediaAsset, bool) {
+func selectPlayableAssetWithWindow(detail *catalog.ItemDetail, versionID, assetID int64) (asset catalog.MediaAsset, segStartMS, segEndMS int64, hasSubWindow bool, ok bool) {
 	if detail == nil || len(detail.Versions) == 0 {
-		return catalog.MediaAsset{}, false
+		return catalog.MediaAsset{}, 0, 0, false, false
+	}
+	extractWin := func(v catalog.MediaVersion, a catalog.MediaAsset) (int64, int64, bool) {
+		for _, seg := range v.Segments {
+			if seg.AssetID != a.ID {
+				continue
+			}
+			end := seg.EndMS
+			if end <= 0 && a.DurationMS > seg.StartMS {
+				end = a.DurationMS
+			}
+			if seg.StartMS > 0 || (end > 0 && a.DurationMS > 0 && end < a.DurationMS) {
+				return seg.StartMS, end, true
+			}
+			return 0, 0, false
+		}
+		return 0, 0, false
 	}
 	if assetID > 0 {
 		for _, v := range detail.Versions {
 			for _, a := range v.Assets {
 				if a.ID == assetID && isAssetPlayable(a) {
-					return a, true
+					s, e, sub := extractWin(v, a)
+					return a, s, e, sub, true
 				}
 			}
 		}
-		return catalog.MediaAsset{}, false
+		return catalog.MediaAsset{}, 0, 0, false, false
 	}
 	if versionID > 0 {
 		for _, v := range detail.Versions {
 			if v.ID == versionID {
-				if a, ok := firstPlayableAsset(v.Assets); ok {
-					return a, true
+				if a, found := firstPlayableAsset(v.Assets); found {
+					s, e, sub := extractWin(v, a)
+					return a, s, e, sub, true
 				}
-				return catalog.MediaAsset{}, false
+				return catalog.MediaAsset{}, 0, 0, false, false
 			}
 		}
-		return catalog.MediaAsset{}, false
+		return catalog.MediaAsset{}, 0, 0, false, false
 	}
 	for _, v := range detail.Versions {
 		if v.IsDefault {
-			if a, ok := firstPlayableAsset(v.Assets); ok {
-				return a, true
+			if a, found := firstPlayableAsset(v.Assets); found {
+				s, e, sub := extractWin(v, a)
+				return a, s, e, sub, true
 			}
 		}
 	}
 	for _, v := range detail.Versions {
-		if a, ok := firstPlayableAsset(v.Assets); ok {
-			return a, true
+		if a, found := firstPlayableAsset(v.Assets); found {
+			s, e, sub := extractWin(v, a)
+			return a, s, e, sub, true
 		}
 	}
-	return catalog.MediaAsset{}, false
+	return catalog.MediaAsset{}, 0, 0, false, false
+}
+
+func selectPlayableAsset(detail *catalog.ItemDetail, versionID, assetID int64) (catalog.MediaAsset, bool) {
+	a, _, _, _, ok := selectPlayableAssetWithWindow(detail, versionID, assetID)
+	return a, ok
 }
 
 func firstPlayableAsset(assets []catalog.MediaAsset) (catalog.MediaAsset, bool) {
@@ -817,10 +860,23 @@ func buildStreamURL(assetID int64, plan playback.MediaPlan, signedTicket string)
 	case playback.TierDirectPlay:
 		return fmt.Sprintf("/media/v1/assets/%d/direct?%s", assetID, q)
 	case playback.TierCMAFRemux:
+		if plan.DeliveryContainer == playback.ContainerMPEGTS {
+			return fmt.Sprintf("/media/v1/assets/%d/remux-ts/master.m3u8?%s", assetID, q)
+		}
 		return fmt.Sprintf("/media/v1/assets/%d/remux/master.m3u8?%s", assetID, q)
 	case playback.TierDemuxedHybrid:
+		if plan.DeliveryContainer == playback.ContainerMPEGTS {
+			return fmt.Sprintf("/media/v1/assets/%d/hybrid-ts/%s/master.m3u8?%s", assetID, url.PathEscape(plan.ProfileHash), q)
+		}
 		return fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/master.m3u8?%s", assetID, url.PathEscape(plan.ProfileHash), q)
 	default:
-		return fmt.Sprintf("/media/v1/assets/%d/transcode/%s/master.m3u8?%s", assetID, url.PathEscape(plan.ProfileHash), q)
+		extra := ""
+		if plan.AudioProfileHash != "" {
+			extra = "&audio_profile=" + url.QueryEscape(plan.AudioProfileHash)
+		}
+		if plan.DeliveryContainer == playback.ContainerMPEGTS {
+			return fmt.Sprintf("/media/v1/assets/%d/transcode-ts/%s/master.m3u8?%s%s", assetID, url.PathEscape(plan.ProfileHash), q, extra)
+		}
+		return fmt.Sprintf("/media/v1/assets/%d/transcode/%s/master.m3u8?%s%s", assetID, url.PathEscape(plan.ProfileHash), q, extra)
 	}
 }

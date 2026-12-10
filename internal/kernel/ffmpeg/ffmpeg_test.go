@@ -1018,10 +1018,13 @@ func TestBitmapSubtitleBurnInFilterComplex(t *testing.T) {
 			t.Fatalf("bitmap burn-in must use -filter_complex, not -vf: %v", args)
 		}
 		fc := flagValue(t, args, "-filter_complex")
+		if strings.Contains(fc, "shortest=1") {
+			t.Fatalf("bitmap burn-in must not use shortest=1 (would truncate video after last dialogue cue): %q", fc)
+		}
 		if !strings.Contains(fc, "[0:0]") ||
 			!strings.Contains(fc, "libplacebo=w=1920:h=1080:format=yuv420p:") ||
-			!strings.Contains(fc, "[0:3]scale=w=1920:h=1080[sub]") ||
-			!strings.Contains(fc, "[vbase][sub]overlay=shortest=1:eof_action=pass,format=nv12,hwupload=derive_device=vaapi:extra_hw_frames=64[vout]") {
+			!strings.Contains(fc, "[0:3]scale=w=1920:h=1080:force_original_aspect_ratio=decrease[sub]") ||
+			!strings.Contains(fc, "[vbase][sub]overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass,format=nv12,hwupload=derive_device=vaapi:extra_hw_frames=64[vout]") {
 			t.Fatalf("unexpected -filter_complex for PGS burn-in: %q", fc)
 		}
 		maps := allFlagValues(args, "-map")
@@ -1050,7 +1053,7 @@ func TestBitmapSubtitleBurnInFilterComplex(t *testing.T) {
 		if strings.Contains(fc, "scale_vaapi") {
 			t.Fatalf("bitmap burn-in must disable zero-copy scale_vaapi: %q", fc)
 		}
-		if !strings.Contains(fc, "[0:0]hwdownload,format=nv12[vbase];[vbase][0:2]overlay=shortest=1:eof_action=pass,format=nv12,hwupload=extra_hw_frames=64[vout]") {
+		if !strings.Contains(fc, "[0:0]hwdownload,format=nv12[vbase];[vbase][0:2]overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass,format=nv12,hwupload=extra_hw_frames=64[vout]") {
 			t.Fatalf("unexpected unscaled dvdsub -filter_complex: %q", fc)
 		}
 	})
@@ -1425,5 +1428,89 @@ func TestCMAFChunkedMovFlagsIncludesFragKeyframeAndDoViRejectsSoftwareZscale(t *
 		Hardware:         HardwareMatrix{Backend: BackendSoftware},
 	}); !errors.Is(err, ErrInvalidSpec) {
 		t.Fatalf("BuildProgressiveArgs(DoVi software) = %v, want ErrInvalidSpec", err)
+	}
+}
+
+func TestWave2SubtitleBurnInSeekPTSBitmapAspectAndVideoOnly(t *testing.T) {
+	// 1. Seek to 10:00 (StartMS = 600_000) with text subtitle burn-in MUST shift PTS
+	// forward before subtitles= and back afterward, AND emit -an with zero audio args
+	// when AudioStreamIndex < 0 (decoupled Tier 3 video-only).
+	args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+		Input:            "/media/movie.mkv",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+		AudioCodec:       "aac", // ignored when AudioStreamIndex < 0
+		StartMS:          600_000,
+		DurationMS:       4_000,
+		VideoCodec:       "h264",
+		TargetWidth:      1920,
+		TargetHeight:     800,
+		BurnSubtitlePath: "/tmp/sub.ass",
+		Hardware:         HardwareMatrix{Backend: BackendSoftware},
+	})
+	if err != nil {
+		t.Fatalf("BuildWindowCMAFArgs(seek + text burn-in + video-only): %v", err)
+	}
+	vf := flagValue(t, args, "-vf")
+	wantSubChain := "setpts=PTS+600.000/TB,subtitles=filename=/tmp/sub.ass,setpts=PTS-600.000/TB"
+	if !strings.Contains(vf, wantSubChain) {
+		t.Fatalf("expected PTS-shifted subtitle filter %q in -vf, got %q", wantSubChain, vf)
+	}
+	if !slices.Contains(args, "-an") {
+		t.Fatalf("expected video-only Tier 3 to emit -an: %v", args)
+	}
+	for _, forbidden := range []string{"-c:a", "-b:a", "-ac", "-ar"} {
+		if slices.Contains(args, forbidden) {
+			t.Fatalf("video-only Tier 3 must not emit %s: %v", forbidden, args)
+		}
+	}
+
+	// 2. Bitmap burn-in omits shortest=1 and preserves aspect ratio with centered overlay.
+	bmArgs, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+		Input:                   "/media/bluray.mkv",
+		VideoStreamIndex:        0,
+		AudioStreamIndex:        -1,
+		VideoCodec:              "h264",
+		TargetWidth:             1920,
+		TargetHeight:            800,
+		BurnSubtitleStreamIndex: 3,
+		BurnSubtitleCodec:       "pgs",
+		Hardware:                HardwareMatrix{Backend: BackendSoftware},
+	})
+	if err != nil {
+		t.Fatalf("BuildWindowCMAFArgs(bitmap burn-in): %v", err)
+	}
+	fc := flagValue(t, bmArgs, "-filter_complex")
+	if strings.Contains(fc, "shortest=1") {
+		t.Fatalf("bitmap burn-in must omit shortest=1: %q", fc)
+	}
+	if !strings.Contains(fc, "scale=w=1920:h=800:force_original_aspect_ratio=decrease[sub]") {
+		t.Fatalf("bitmap burn-in must preserve aspect ratio: %q", fc)
+	}
+	if !strings.Contains(fc, "overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass") {
+		t.Fatalf("bitmap burn-in must center overlay with eof_action=pass: %q", fc)
+	}
+
+	// 3. Inline BurnSubtitleData validates <= 4 MiB and rejects oversized/invalid payloads.
+	validInline := WindowTranscodeSpec{
+		Input:            "/media/movie.mkv",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+		VideoCodec:       "h264",
+		BurnSubtitleData: []byte("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello\n"),
+		BurnSubtitleExt:  ".vtt",
+	}
+	if err := validInline.Validate(); err != nil {
+		t.Fatalf("valid inline BurnSubtitleData failed Validate: %v", err)
+	}
+	oversized := validInline
+	oversized.BurnSubtitleData = make([]byte, MaxInlineBurnSubtitleBytes+1)
+	if err := oversized.Validate(); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("oversized BurnSubtitleData = %v, want ErrInvalidSpec", err)
+	}
+	badExt := validInline
+	badExt.BurnSubtitleExt = ".exe"
+	if err := badExt.Validate(); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("invalid BurnSubtitleExt = %v, want ErrInvalidSpec", err)
 	}
 }

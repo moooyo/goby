@@ -281,19 +281,20 @@ type MediaPlan struct {
 	Tier              DeliveryTier
 	DeliveryContainer string
 	ProfileHash       string
-	GridDurationMS   int64
-	SelectedAudioIdx int
-	SelectedSubIdx   int
-	SubtitleDelivery SubtitleDelivery
-	TargetVideoCodec string
-	TargetAudioCodec string
-	TargetWidth      int
-	TargetHeight     int
-	TargetBitrateBPS int64
-	TargetChannels   int
-	TargetBitDepth   int
-	ToneMapSDR       bool
-	TranscodeReason  string
+	AudioProfileHash  string
+	GridDurationMS    int64
+	SelectedAudioIdx  int
+	SelectedSubIdx    int
+	SubtitleDelivery  SubtitleDelivery
+	TargetVideoCodec  string
+	TargetAudioCodec  string
+	TargetWidth       int
+	TargetHeight      int
+	TargetBitrateBPS  int64
+	TargetChannels    int
+	TargetBitDepth    int
+	ToneMapSDR        bool
+	TranscodeReason   string
 }
 
 // Plan evaluates a protocol-neutral playback request across Tier 0 -> Tier 1 ->
@@ -400,7 +401,11 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 			targetCh = maxCh
 		}
 		plan.Tier = TierDemuxedHybrid
-		plan.DeliveryContainer = ContainerCMAF
+		if client.PreferMPEGTS && isMPEGTSVideoCodec(video) && mpegts.SupportsAudioCodec(cmaf.Codec(targetAudio)) {
+			plan.DeliveryContainer = ContainerMPEGTS
+		} else {
+			plan.DeliveryContainer = ContainerCMAF
+		}
 		if video != nil {
 			plan.TargetVideoCodec = normalize(video.Codec)
 			plan.TargetWidth = video.Width
@@ -410,6 +415,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 		plan.TargetAudioCodec = targetAudio
 		plan.TargetChannels = targetCh
 		plan.TranscodeReason = "audio_codec_incompatible"
+		plan.AudioProfileHash = EncodeAudioProfileToken(targetAudio, targetCh, plan.SelectedAudioIdx)
 		plan.ProfileHash = EncodeProfileToken(ProfileSpec{
 			Label:            "hybrid",
 			VideoCodec:       plan.TargetVideoCodec,
@@ -427,6 +433,8 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	}
 
 	// Tier 3: Windowed Deterministic-Grid CMAF Transcode with canonical ladder snapping.
+	// Video and audio tracks are fully decoupled so users selecting different audio
+	// languages share the exact same video ProfileHash and segcache entries.
 	srcW, srcH := 1920, 1080
 	if video != nil && video.Width > 0 && video.Height > 0 {
 		srcW, srcH = video.Width, video.Height
@@ -458,7 +466,11 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	}
 
 	plan.Tier = TierWindowTranscode
-	plan.DeliveryContainer = ContainerCMAF
+	if client.PreferMPEGTS && mpegts.SupportsVideoCodec(cmaf.Codec(targetVideo)) && (audio == nil || mpegts.SupportsAudioCodec(cmaf.Codec(targetAudio))) {
+		plan.DeliveryContainer = ContainerMPEGTS
+	} else {
+		plan.DeliveryContainer = ContainerCMAF
+	}
 	plan.TargetVideoCodec = targetVideo
 	plan.TargetAudioCodec = targetAudio
 	plan.TargetWidth = targetW
@@ -478,19 +490,19 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	if needBurnSub {
 		burnSubIdx = plan.SelectedSubIdx
 	}
-	plan.ProfileHash = EncodeProfileToken(ProfileSpec{
-		Label:            rung.Name,
-		VideoCodec:       targetVideo,
-		AudioCodec:       targetAudio,
-		TargetWidth:      targetW,
-		TargetHeight:     targetH,
-		VideoBitrateBPS:  rung.BitrateBPS,
-		AudioChannels:    targetCh,
-		TargetBitDepth:   targetBitDepth,
-		ToneMapSDR:       toneMapSDR,
-		SelectedAudioIdx: plan.SelectedAudioIdx,
-		BurnSubtitleIdx:  burnSubIdx,
+	plan.ProfileHash = EncodeVideoProfileToken(ProfileSpec{
+		Label:           rung.Name,
+		VideoCodec:      targetVideo,
+		TargetWidth:     targetW,
+		TargetHeight:    targetH,
+		VideoBitrateBPS: rung.BitrateBPS,
+		TargetBitDepth:  targetBitDepth,
+		ToneMapSDR:      toneMapSDR,
+		BurnSubtitleIdx: burnSubIdx,
 	})
+	if audio != nil {
+		plan.AudioProfileHash = EncodeAudioProfileToken(targetAudio, targetCh, plan.SelectedAudioIdx)
+	}
 	return plan, nil
 }
 
@@ -818,20 +830,30 @@ func isMPEGTSAudioCodec(a *AudioStream) bool {
 }
 
 func pickTargetVideoCodec(c ClientCapability, serverCodecs []string) string {
-	for _, want := range []string{"hevc", "h264", "av1"} {
+	candidates := []string{"hevc", "h264", "av1"}
+	if c.PreferMPEGTS {
+		candidates = []string{"hevc", "h264"}
+	}
+	for _, want := range candidates {
 		if clientSupportsVideoCodec(c, want) && (len(serverCodecs) == 0 || hasCodec(serverCodecs, want)) {
 			return want
 		}
 	}
-	for _, want := range []string{"hevc", "h264", "av1"} {
+	for _, want := range candidates {
 		if clientSupportsVideoCodec(c, want) {
 			return want
 		}
+	}
+	if c.PreferMPEGTS {
+		return "h264"
 	}
 	return "h264"
 }
 
 func pickTargetAudioCodec(c ClientCapability) string {
+	if c.PreferMPEGTS {
+		return "aac"
+	}
 	for _, want := range []string{"aac", "opus"} {
 		if clientSupportsAudioCodec(c, want) {
 			return want

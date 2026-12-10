@@ -1850,11 +1850,14 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 	if spec.TargetWidth != 1920 || spec.TargetHeight != 800 {
 		t.Fatalf("expected aspect-ratio dimensions 1920x800, got %dx%d", spec.TargetWidth, spec.TargetHeight)
 	}
-	if spec.VideoCodec != "h264" || spec.AudioCodec != "aac" || spec.TargetBitDepth != 8 || !spec.ToneMapSDR {
-		t.Fatalf("unexpected codec/HDR fields in TranscodeSpec: %+v", spec)
+	if spec.VideoCodec != "h264" || spec.AudioCodec != "" || spec.TargetBitDepth != 8 || !spec.ToneMapSDR {
+		t.Fatalf("unexpected codec/HDR fields in decoupled video TranscodeSpec: %+v", spec)
 	}
-	if spec.SelectedAudioIdx != 2 || spec.BurnSubtitleIdx != 3 {
-		t.Fatalf("expected SelectedAudioIdx=2, BurnSubtitleIdx=3, got %+v", spec)
+	if spec.SelectedAudioIdx != -1 || spec.BurnSubtitleIdx != 3 {
+		t.Fatalf("expected decoupled video SelectedAudioIdx=-1, BurnSubtitleIdx=3, got %+v", spec)
+	}
+	if !strings.Contains(pb.MediaSources[0].TranscodingURL, "audio_profile=audio-aac-c2-a2") {
+		t.Fatalf("expected decoupled audio_profile=audio-aac-c2-a2 in TranscodingURL, got %q", pb.MediaSources[0].TranscodingURL)
 	}
 }
 
@@ -1946,7 +1949,7 @@ func TestEmbyPlaybackInfoServerVideoCodecsAndInterlaced(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &pb); err != nil {
 		t.Fatalf("decode PlaybackInfo: %v", err)
 	}
-	if len(pb.MediaSources) != 1 || pb.MediaSources[0].SupportsDirectPlay || !strings.Contains(pb.MediaSources[0].TranscodingURL, "-av1-aac-") {
+	if len(pb.MediaSources) != 1 || pb.MediaSources[0].SupportsDirectPlay || !strings.Contains(pb.MediaSources[0].TranscodingURL, "-av1-none-") {
 		t.Fatalf("expected interlaced asset + ServerVideoCodecs=[av1] to transcode to AV1, got %+v", pb.MediaSources)
 	}
 }

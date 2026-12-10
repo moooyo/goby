@@ -98,8 +98,11 @@ func TestPlanAllFourTiersAndLadderSnapping(t *testing.T) {
 	if err != nil || p3B.ProfileHash != p3A.ProfileHash {
 		t.Fatalf("expected identical snapped ProfileHash, A=%q B=%q err=%v", p3A.ProfileHash, p3B.ProfileHash, err)
 	}
-	if p3A.ProfileHash != "1080p-hevc-aac-1920x1080-b8000-c2-d10-tm1-a1-sn" {
+	if p3A.ProfileHash != "1080p-hevc-none-1920x1080-b8000-c0-d10-tm1-an-sn" {
 		t.Fatalf("unexpected Tier 3 ProfileHash: %q", p3A.ProfileHash)
+	}
+	if p3A.AudioProfileHash != "audio-aac-c2-a1" {
+		t.Fatalf("unexpected Tier 3 AudioProfileHash: %q", p3A.AudioProfileHash)
 	}
 	if !p3A.ToneMapSDR || p3A.TargetBitDepth != 10 {
 		t.Fatalf("expected ToneMapSDR=true TargetBitDepth=10, got ToneMapSDR=%v TargetBitDepth=%d", p3A.ToneMapSDR, p3A.TargetBitDepth)
@@ -348,7 +351,7 @@ func TestWidescreenSnapToLadderAndFitDimensions(t *testing.T) {
 		if p.Tier != TierWindowTranscode || p.TargetWidth != 1920 || p.TargetHeight != 800 || p.TargetBitrateBPS != 8_000_000 {
 			t.Fatalf("unexpected plan for 3840x1600->1080p: %+v", p)
 		}
-		if p.ProfileHash != "1080p-h264-aac-1920x800-b8000-c2-d8-tm1-a1-sn" {
+		if p.ProfileHash != "1080p-h264-none-1920x800-b8000-c0-d8-tm1-an-sn" {
 			t.Fatalf("unexpected ProfileHash: %q", p.ProfileHash)
 		}
 		if p.TargetBitDepth != 8 || !p.ToneMapSDR {
@@ -424,8 +427,13 @@ func TestProfileHashCollisionFreeAcrossAudioSubsBitDepthAndToneMap(t *testing.T)
 	if err != nil {
 		t.Fatalf("pAudio2: %v", err)
 	}
-	if pAudio2.ProfileHash == pNoSub.ProfileHash {
-		t.Fatalf("different Tier 3 audio tracks collided: a1=%q a2=%q", pNoSub.ProfileHash, pAudio2.ProfileHash)
+	// 2. Different audio tracks on Tier 3 MUST share the EXACT SAME video ProfileHash
+	// (full-tier video/audio decoupling) while producing distinct AudioProfileHash tokens.
+	if pAudio2.ProfileHash != pNoSub.ProfileHash {
+		t.Fatalf("Tier 3 video ProfileHash must be decoupled from audio selection: a1=%q a2=%q", pNoSub.ProfileHash, pAudio2.ProfileHash)
+	}
+	if pAudio2.AudioProfileHash == pNoSub.AudioProfileHash {
+		t.Fatalf("Tier 3 AudioProfileHash must distinguish audio tracks: a1=%q a2=%q", pNoSub.AudioProfileHash, pAudio2.AudioProfileHash)
 	}
 
 	hybridClient := baseClient
@@ -527,7 +535,7 @@ func TestPlanLegacyTVPreferMPEGTS(t *testing.T) {
 		t.Fatalf("MKV HEVC+AC3 TS remux: got (%+v, %v), want TierCMAFRemux/mpegts", pHEVCAC3, err)
 	}
 
-	// 3. MKV AV1 + AAC -> AV1 unsupported in zero-transcode MPEG-TS, falls back cleanly to Tier 3 transcode.
+	// 3. MKV AV1 + AAC -> AV1 unsupported in zero-transcode MPEG-TS, transcodes to TS-compatible HEVC/H.264 with DeliveryContainer == mpegts.
 	pAV1, err := Plan(PlanRequest{
 		Asset: AssetDescriptor{
 			AssetID:      12,
@@ -539,11 +547,11 @@ func TestPlanLegacyTVPreferMPEGTS(t *testing.T) {
 		Client:         tsTV,
 		AllowTranscode: true,
 	})
-	if err != nil || pAV1.Tier != TierWindowTranscode || pAV1.DeliveryContainer != ContainerCMAF {
-		t.Fatalf("MKV AV1+AAC fallback: got (%+v, %v), want TierWindowTranscode/cmaf", pAV1, err)
+	if err != nil || pAV1.Tier != TierWindowTranscode || pAV1.DeliveryContainer != ContainerMPEGTS || pAV1.TargetVideoCodec == "av1" {
+		t.Fatalf("MKV AV1+AAC TS transcode: got (%+v, %v), want TierWindowTranscode/mpegts with non-AV1 codec", pAV1, err)
 	}
 
-	// 4. MKV H.264 + TrueHD -> TrueHD unsupported, falls back cleanly to Tier 2 Demuxed Hybrid.
+	// 4. MKV H.264 + TrueHD -> TrueHD unsupported, falls back cleanly to Tier 2 Demuxed Hybrid with DeliveryContainer == mpegts.
 	pTrueHD, err := Plan(PlanRequest{
 		Asset: AssetDescriptor{
 			AssetID:      13,
@@ -555,8 +563,8 @@ func TestPlanLegacyTVPreferMPEGTS(t *testing.T) {
 		Client:         tsTV,
 		AllowTranscode: true,
 	})
-	if err != nil || pTrueHD.Tier != TierDemuxedHybrid || pTrueHD.DeliveryContainer != ContainerCMAF {
-		t.Fatalf("MKV H.264+TrueHD fallback: got (%+v, %v), want TierDemuxedHybrid/cmaf", pTrueHD, err)
+	if err != nil || pTrueHD.Tier != TierDemuxedHybrid || pTrueHD.DeliveryContainer != ContainerMPEGTS {
+		t.Fatalf("MKV H.264+TrueHD TS hybrid: got (%+v, %v), want TierDemuxedHybrid/mpegts", pTrueHD, err)
 	}
 
 	// 5. MP4 H.264 + AAC -> still chooses Tier 0 Direct Play when container is DirectPlay-compatible.
@@ -886,6 +894,75 @@ func TestSnapToLadderRespectsLowBitrateCapAndTightProfileBounds(t *testing.T) {
 		if _, ok := DecodeProfileToken(bad); ok {
 			t.Fatalf("expected tightened DecodeProfileToken(%q) to fail", bad)
 		}
+	}
+}
+
+func TestWave2DecoupledProfileTokensAndAudioShareVideoProfile(t *testing.T) {
+	// Round-trip compact 4-part audio tokens and 10-part video-only tokens.
+	aTok := EncodeAudioProfileToken("opus", 6, 2)
+	if aTok != "audio-opus-c6-a2" {
+		t.Fatalf("EncodeAudioProfileToken = %q, want audio-opus-c6-a2", aTok)
+	}
+	aDec, ok := DecodeProfileToken(aTok)
+	if !ok || !aDec.IsAudioOnly() || aDec.AudioCodec != "opus" || aDec.AudioChannels != 6 || aDec.SelectedAudioIdx != 2 {
+		t.Fatalf("DecodeProfileToken(%q) = (%+v, %v)", aTok, aDec, ok)
+	}
+	vTok := EncodeVideoProfileToken(ProfileSpec{
+		Label:            "1080p-8m",
+		VideoCodec:       "h264",
+		AudioCodec:       "aac",
+		TargetWidth:      1920,
+		TargetHeight:     1080,
+		VideoBitrateBPS:  8_000_000,
+		AudioChannels:    6,
+		TargetBitDepth:   8,
+		SelectedAudioIdx: 2,
+		BurnSubtitleIdx:  -1,
+	})
+	if vTok != "1080p-h264-none-1920x1080-b8000-c0-d8-tm0-an-sn" {
+		t.Fatalf("EncodeVideoProfileToken = %q", vTok)
+	}
+	vDec, ok := DecodeProfileToken(vTok)
+	if !ok || !vDec.IsVideoOnly() || vDec.AudioCodec != "" || vDec.SelectedAudioIdx != -1 {
+		t.Fatalf("DecodeProfileToken(%q) = (%+v, %v)", vTok, vDec, ok)
+	}
+
+	// Two users watching the same 1080p-8M movie with English (a1) vs Japanese (a2)
+	// MUST receive the EXACT SAME video ProfileHash and distinct AudioProfileHash.
+	asset := AssetDescriptor{
+		AssetID:    501,
+		Container:  "mkv",
+		DurationMS: 600_000,
+		BitrateBPS: 30_000_000,
+		Video:      &VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10},
+		AudioStreams: []AudioStream{
+			{Index: 1, Codec: "truehd", Channels: 8, Language: "eng", IsDefault: true},
+			{Index: 2, Codec: "dts", Channels: 6, Language: "jpn"},
+		},
+	}
+	client := ClientCapability{
+		Containers:       []string{"mp4"},
+		VideoCodecs:      []string{"h264"},
+		AudioCodecs:      []string{"aac"},
+		MaxWidth:         1920,
+		MaxHeight:        1080,
+		MaxBitrateBPS:    8_000_000,
+		MaxAudioChannels: 2,
+	}
+	engIdx, jpnIdx := 1, 2
+	pEng, err := Plan(PlanRequest{Asset: asset, Client: client, PreferredAudioIdx: &engIdx, AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("Plan(eng): %v", err)
+	}
+	pJpn, err := Plan(PlanRequest{Asset: asset, Client: client, PreferredAudioIdx: &jpnIdx, AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("Plan(jpn): %v", err)
+	}
+	if pEng.ProfileHash != pJpn.ProfileHash {
+		t.Fatalf("English and Japanese sessions must share exact same video ProfileHash: eng=%q jpn=%q", pEng.ProfileHash, pJpn.ProfileHash)
+	}
+	if pEng.AudioProfileHash != "audio-aac-c2-a1" || pJpn.AudioProfileHash != "audio-aac-c2-a2" {
+		t.Fatalf("unexpected AudioProfileHash: eng=%q jpn=%q", pEng.AudioProfileHash, pJpn.AudioProfileHash)
 	}
 }
 

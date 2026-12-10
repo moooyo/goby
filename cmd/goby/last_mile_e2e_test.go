@@ -585,8 +585,11 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	if err != nil || !strings.Contains(string(rawSub), "BurnTest") {
 		t.Fatalf("expected materialized subtitle file content, err=%v raw=%q", err, string(rawSub))
 	}
-	if got2.DemuxWindowReader != nil || got2.DemuxRemapped || got2.SourceRangeURL != "" {
-		t.Fatalf("expected local burn-in to clear demux/remote bypass, got remapped=%v url=%q", got2.DemuxRemapped, got2.SourceRangeURL)
+	if len(got2.WindowSpec.BurnSubtitleData) == 0 || got2.WindowSpec.BurnSubtitleExt != ".ass" || !strings.Contains(string(got2.WindowSpec.BurnSubtitleData), "BurnTest") {
+		t.Fatalf("expected inline BurnSubtitleData (.ass) for remote-safe burn-in, got ext=%q len=%d", got2.WindowSpec.BurnSubtitleExt, len(got2.WindowSpec.BurnSubtitleData))
+	}
+	if got2.DemuxWindowReader == nil || !got2.DemuxRemapped {
+		t.Fatalf("expected remote-safe inline burn-in (<=4 MiB) to preserve DemuxWindowReader, got reader=%v remapped=%v", got2.DemuxWindowReader != nil, got2.DemuxRemapped)
 	}
 
 	// 3. Interlaced + PreserveHDR (10-bit HDR10 with ToneMapSDR=false) + Bitmap PGS burn-in + non-POSIX SourceRangeURL fallback.
@@ -1223,8 +1226,8 @@ func TestSchedulerTranscodeAdapterZeroDoublePutEndToEnd(t *testing.T) {
 		t.Fatalf("expected 0 GetOrCompute calls for schedulerTranscodeAdapter, got %d", goc)
 	}
 	for _, key := range []segcache.SegmentKey{
-		{AssetID: 777, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "muxed", Index: -1},
-		{AssetID: 777, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "muxed", Index: 0},
+		{AssetID: 777, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: -1},
+		{AssetID: 777, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: 0},
 		{AssetID: 777, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: -1},
 		{AssetID: 777, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: 0},
 	} {

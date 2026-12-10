@@ -128,7 +128,7 @@ func (a *Adapter) handleUniversalTranscodeStart(w http.ResponseWriter, r *http.R
 	}
 
 	access := userAccessFromPrincipal(principal)
-	_, asset, plan, err := a.planUniversalTranscode(r.Context(), r, principal, access, true)
+	_, asset, segStartMS, segEndMS, hasSubWindow, plan, err := a.planUniversalTranscode(r.Context(), r, principal, access, true)
 	if err != nil {
 		writePlaybackPlanError(w, err)
 		return
@@ -144,6 +144,10 @@ func (a *Adapter) handleUniversalTranscodeStart(w http.ResponseWriter, r *http.R
 		AllowDirect:    plan.Tier == playback.TierDirectPlay || principal.User.AllowDownload,
 		AllowTranscode: principal.User.AllowTranscode,
 		AllowDownload:  principal.User.AllowDownload,
+	}
+	if hasSubWindow {
+		claims.SegmentStartMS = segStartMS
+		claims.SegmentEndMS = segEndMS
 	}
 	switch plan.Tier {
 	case playback.TierWindowTranscode:
@@ -171,22 +175,26 @@ func (a *Adapter) handleUniversalTranscodeStart(w http.ResponseWriter, r *http.R
 	if offsetSec, parseErr := parseOptionalFloat64(r.URL.Query().Get("offset")); parseErr == nil && offsetSec > 0 {
 		rawQuery += "&start_ms=" + strconv.FormatInt(int64(offsetSec*1000), 10)
 	}
+	if plan.AudioProfileHash != "" {
+		rawQuery += "&audio_profile=" + url.QueryEscape(plan.AudioProfileHash)
+	}
 
 	// Delegate in-process to mediaplane.Service (zero HTTP 302 redirects).
 	buf := newBufferedResponseWriter()
 	var basePath string
 	var serveErr error
+	serveCtx := mediaplane.WithTicketClaims(r.Context(), claims)
 
 	switch plan.Tier {
 	case playback.TierDirectPlay, playback.TierCMAFRemux:
 		basePath = fmt.Sprintf("/media/v1/assets/%d/remux/", asset.ID)
-		serveErr = a.cfg.MediaPlane.ServeRemuxMaster(r.Context(), buf, r, asset.ID, rawQuery)
+		serveErr = a.cfg.MediaPlane.ServeRemuxMaster(serveCtx, buf, r, asset.ID, rawQuery)
 	case playback.TierDemuxedHybrid:
 		basePath = fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/", asset.ID, plan.ProfileHash)
-		serveErr = a.cfg.MediaPlane.ServeHybridMaster(r.Context(), buf, r, asset.ID, plan.ProfileHash, rawQuery)
+		serveErr = a.cfg.MediaPlane.ServeHybridMaster(serveCtx, buf, r, asset.ID, plan.ProfileHash, rawQuery)
 	default:
 		basePath = fmt.Sprintf("/media/v1/assets/%d/transcode/%s/", asset.ID, plan.ProfileHash)
-		serveErr = a.cfg.MediaPlane.ServeTranscodePlaylist(r.Context(), buf, r, asset.ID, plan.ProfileHash, rawQuery)
+		serveErr = a.cfg.MediaPlane.ServeTranscodeMaster(serveCtx, buf, r, asset.ID, plan.ProfileHash, rawQuery)
 	}
 	if serveErr != nil {
 		writeMediaPlaneError(w, serveErr)
@@ -220,7 +228,7 @@ func (a *Adapter) handleUniversalTranscodeDecision(w http.ResponseWriter, r *htt
 		return
 	}
 	access := userAccessFromPrincipal(principal)
-	detail, selectedAsset, plan, err := a.planUniversalTranscode(r.Context(), r, principal, access, false)
+	detail, selectedAsset, _, _, _, plan, err := a.planUniversalTranscode(r.Context(), r, principal, access, false)
 	if err != nil {
 		writePlaybackPlanError(w, err)
 		return
@@ -573,7 +581,7 @@ func (a *Adapter) planUniversalTranscode(
 	principal identity.Principal,
 	access catalog.UserAccess,
 	preferCMAFHLS bool,
-) (*catalog.ItemDetail, catalog.MediaAsset, playback.MediaPlan, error) {
+) (*catalog.ItemDetail, catalog.MediaAsset, int64, int64, bool, playback.MediaPlan, error) {
 	q := r.URL.Query()
 	rawTarget := strings.TrimSpace(q.Get("path"))
 	if rawTarget == "" {
@@ -581,23 +589,26 @@ func (a *Adapter) planUniversalTranscode(
 	}
 	itemID, err := parseRatingKey(rawTarget)
 	if err != nil {
-		return nil, catalog.MediaAsset{}, playback.MediaPlan{}, errInvalidTranscodeTarget
+		return nil, catalog.MediaAsset{}, 0, 0, false, playback.MediaPlan{}, errInvalidTranscodeTarget
 	}
 
 	detail, err := a.cfg.Catalog.GetDetail(ctx, access, itemID)
 	if err != nil {
-		return nil, catalog.MediaAsset{}, playback.MediaPlan{}, err
+		return nil, catalog.MediaAsset{}, 0, 0, false, playback.MediaPlan{}, err
 	}
 
 	mediaIndex := parseIntParam(r, "", "mediaIndex", 0)
 	partIndex := parseIntParam(r, "", "partIndex", 0)
-	asset, ok := selectAsset(detail, mediaIndex, partIndex)
+	asset, segStartMS, segEndMS, hasSubWindow, ok := selectAssetWithWindow(detail, mediaIndex, partIndex)
 	if !ok {
-		return nil, catalog.MediaAsset{}, playback.MediaPlan{}, catalog.ErrNotFound
+		return nil, catalog.MediaAsset{}, 0, 0, false, playback.MediaPlan{}, catalog.ErrNotFound
 	}
 
-	cap := buildClientCapability(r, preferCMAFHLS)
+	cap := buildClientCapability(r, preferCMAFHLS || hasSubWindow)
 	desc := assetToDescriptor(asset)
+	if hasSubWindow && segEndMS > segStartMS {
+		desc.DurationMS = segEndMS - segStartMS
+	}
 
 	var prefAudio *int
 	if raw := strings.TrimSpace(q.Get("audioStreamIndex")); raw != "" {
@@ -624,7 +635,7 @@ func (a *Adapter) planUniversalTranscode(
 		GridDurationMS:    a.cfg.GridDurationMS,
 	})
 	if err != nil {
-		return nil, catalog.MediaAsset{}, playback.MediaPlan{}, fmt.Errorf("%w: %v", errTranscodeDisallowed, err)
+		return nil, catalog.MediaAsset{}, 0, 0, false, playback.MediaPlan{}, fmt.Errorf("%w: %v", errTranscodeDisallowed, err)
 	}
 	a.cfg.Diagnostics.Record(playback.TraceFromPlan(
 		"plex",
@@ -636,12 +647,12 @@ func (a *Adapter) planUniversalTranscode(
 		time.Since(planStart),
 		a.now(),
 	))
-	return detail, asset, plan, nil
+	return detail, asset, segStartMS, segEndMS, hasSubWindow, plan, nil
 }
 
-func selectAsset(detail *catalog.ItemDetail, mediaIndex, partIndex int) (catalog.MediaAsset, bool) {
+func selectAssetWithWindow(detail *catalog.ItemDetail, mediaIndex, partIndex int) (catalog.MediaAsset, int64, int64, bool, bool) {
 	if detail == nil || len(detail.Versions) == 0 {
-		return catalog.MediaAsset{}, false
+		return catalog.MediaAsset{}, 0, 0, false, false
 	}
 	verIdx := mediaIndex
 	if verIdx < 0 || verIdx >= len(detail.Versions) {
@@ -655,12 +666,26 @@ func selectAsset(detail *catalog.ItemDetail, mediaIndex, partIndex int) (catalog
 	}
 	ver := detail.Versions[verIdx]
 	if len(ver.Assets) == 0 {
-		return catalog.MediaAsset{}, false
+		return catalog.MediaAsset{}, 0, 0, false, false
 	}
 	if partIndex < 0 || partIndex >= len(ver.Assets) {
 		partIndex = 0
 	}
-	return ver.Assets[partIndex], true
+	asset := ver.Assets[partIndex]
+	for _, seg := range ver.Segments {
+		if seg.AssetID != asset.ID {
+			continue
+		}
+		end := seg.EndMS
+		if end <= 0 && asset.DurationMS > seg.StartMS {
+			end = asset.DurationMS
+		}
+		if seg.StartMS > 0 || (end > 0 && asset.DurationMS > 0 && end < asset.DurationMS) {
+			return asset, seg.StartMS, end, true, true
+		}
+		break
+	}
+	return asset, 0, 0, false, true
 }
 
 func assetToDescriptor(asset catalog.MediaAsset) playback.AssetDescriptor {

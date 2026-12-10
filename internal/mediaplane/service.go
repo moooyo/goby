@@ -41,6 +41,14 @@ const (
 
 type requestClaimsContextKey struct{}
 
+// WithTicketClaims attaches verified capability ticket claims to ctx so
+// in-process callers (such as compat/emby and compat/plex) propagate
+// authorization grants and playable_segments [SegmentStartMS, SegmentEndMS)
+// windows into mediaplane handlers.
+func WithTicketClaims(ctx context.Context, claims ticket.Claims) context.Context {
+	return withRequestClaims(ctx, claims)
+}
+
 func withRequestClaims(ctx context.Context, claims ticket.Claims) context.Context {
 	return context.WithValue(ctx, requestClaimsContextKey{}, claims)
 }
@@ -51,6 +59,72 @@ func requestClaimsFromContext(ctx context.Context) (ticket.Claims, bool) {
 	}
 	c, ok := ctx.Value(requestClaimsContextKey{}).(ticket.Claims)
 	return c, ok
+}
+
+type mediaWindow struct {
+	startMS    int64
+	endMS      int64
+	durationMS int64
+	active     bool
+}
+
+func resolveMediaWindow(ctx context.Context, claims *ticket.Claims, assetDurationMS int64) mediaWindow {
+	var c ticket.Claims
+	if claims != nil {
+		c = *claims
+	} else if rc, ok := requestClaimsFromContext(ctx); ok {
+		c = rc
+	}
+	startMS := max(int64(0), c.SegmentStartMS)
+	endMS := c.SegmentEndMS
+	if endMS <= 0 || (assetDurationMS > 0 && endMS > assetDurationMS) {
+		endMS = assetDurationMS
+	}
+	if assetDurationMS > 0 && startMS >= endMS {
+		return mediaWindow{startMS: 0, endMS: assetDurationMS, durationMS: assetDurationMS, active: false}
+	}
+	durMS := endMS - startMS
+	if durMS < 0 {
+		durMS = 0
+	}
+	active := startMS > 0 || (assetDurationMS > 0 && endMS > 0 && endMS < assetDurationMS)
+	return mediaWindow{
+		startMS:    startMS,
+		endMS:      endMS,
+		durationMS: durMS,
+		active:     active,
+	}
+}
+
+func sliceWindowSegments(segments []cmaf.SegmentSpec, win mediaWindow) (sliced []cmaf.SegmentSpec, firstIdx int) {
+	if !win.active || len(segments) == 0 {
+		return segments, 0
+	}
+	startIdx := -1
+	endIdx := -1
+	for i, seg := range segments {
+		if seg.EndMS <= win.startMS {
+			continue
+		}
+		if win.endMS > 0 && seg.StartMS >= win.endMS {
+			break
+		}
+		if startIdx < 0 {
+			startIdx = i
+		}
+		endIdx = i + 1
+	}
+	if startIdx < 0 || endIdx <= startIdx {
+		return nil, 0
+	}
+	return segments[startIdx:endIdx], startIdx
+}
+
+func windowScopedTrack(baseTrack string, win mediaWindow) string {
+	if !win.active {
+		return baseTrack
+	}
+	return fmt.Sprintf("%s@%d-%d", baseTrack, win.startMS, win.endMS)
 }
 
 func validateTicketAssetRevision(claims ticket.Claims, asset AssetMeta) error {
@@ -67,12 +141,21 @@ func (s *Service) authorizeTranscodeProfile(claims ticket.Claims, profile string
 	if !claims.AllowTranscode {
 		return ErrForbidden
 	}
-	if claims.AllowedProfile != "" && claims.AllowedProfile != profile {
-		return ErrForbidden
-	}
 	spec, decoded := playback.DecodeProfileToken(strings.TrimSpace(profile))
+	if claims.AllowedProfile != "" && claims.AllowedProfile != profile {
+		allowCompanionAudio := decoded && spec.IsAudioOnly()
+		if allowCompanionAudio {
+			if allowedSpec, ok := playback.DecodeProfileToken(strings.TrimSpace(claims.AllowedProfile)); ok && allowedSpec.IsAudioOnly() {
+				allowCompanionAudio = false
+			}
+		}
+		if !allowCompanionAudio {
+			return ErrForbidden
+		}
+	}
 	if !decoded {
 		if strings.Count(profile, "-") == 9 ||
+			(strings.HasPrefix(profile, "audio-") && strings.Count(profile, "-") == 3) ||
 			claims.MaxVideoWidth > 0 || claims.MaxVideoHeight > 0 || claims.MaxBitrateBPS > 0 {
 			return ErrForbidden
 		}
@@ -466,8 +549,9 @@ func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r
 			Codec:        cached.videoCodec,
 			URI:          "video/main.m3u8",
 		},
-		Audio: audioRenditions,
-		Query: ticketQueryOnly(rawQuery),
+		Audio:     audioRenditions,
+		Subtitles: buildMasterSubtitleRenditions(r, asset, -1),
+		Query:     ticketQueryOnly(rawQuery),
 	}
 	body, err := cmaf.BuildMasterPlaylist(spec)
 	if err != nil {
@@ -496,7 +580,9 @@ func (s *Service) ServeRemuxPlaylist(ctx context.Context, w http.ResponseWriter,
 	if _, _, _, err := resolveRemuxTrack(cached.index, track); err != nil {
 		return err
 	}
-	if len(cached.segments) == 0 {
+	win := resolveMediaWindow(ctx, nil, max(cached.index.DurationMS, asset.DurationMS))
+	segments, _ := sliceWindowSegments(cached.segments, win)
+	if len(segments) == 0 {
 		return ErrInvalidSegment
 	}
 
@@ -508,7 +594,7 @@ func (s *Service) ServeRemuxPlaylist(ctx context.Context, w http.ResponseWriter,
 	body, err := cmaf.BuildNaturalGOPPlaylist(cmaf.NaturalGOPPlaylistSpec{
 		InitURI:  appendQuery("init.mp4", tq),
 		StartMS:  startMS,
-		Segments: cached.segments,
+		Segments: segments,
 		SegmentURI: func(index int, _ cmaf.SegmentSpec) string {
 			return appendQuery(fmt.Sprintf("seg/%d.m4s", index), tq)
 		},
@@ -592,20 +678,23 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 	if err != nil {
 		return err
 	}
-	if segIndex >= len(cached.segments) {
+	win := resolveMediaWindow(ctx, nil, max(cached.index.DurationMS, asset.DurationMS))
+	segments, firstIdx := sliceWindowSegments(cached.segments, win)
+	if segIndex >= len(segments) {
 		return ErrInvalidSegment
 	}
-	segSpec := cached.segments[segIndex]
+	physicalIdx := firstIdx + segIndex
+	segSpec := cached.segments[physicalIdx]
 
 	key := segcache.SegmentKey{
 		AssetID:       asset.AssetID,
 		MediaRevision: asset.MediaRevision,
 		ProfileHash:   "cmaf-remux",
 		Track:         canonicalTrack,
-		Index:         segIndex,
+		Index:         physicalIdx,
 	}
 	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
-		seq := uint32(segIndex + 1)
+		seq := uint32(physicalIdx + 1)
 		if cached.index.Container == "mkv" && s.clusterCache != nil {
 			ra := s.clusterCache.newReaderAt(computeCtx, backend, asset)
 			if isVideo {
@@ -684,7 +773,7 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 				Language:   lang,
 				Channels:   ch,
 				Codec:      targetAudioCodec,
-				Default:    tr.IsDefault || i == 0,
+				Default:    tr.IsDefault,
 				AutoSelect: true,
 				URI:        fmt.Sprintf("audio/audio-%d/main.m3u8", tr.Index),
 			})
@@ -709,8 +798,9 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 			Codec:        cached.videoCodec,
 			URI:          resolveHybridVideoURI(r, assetID, profile),
 		},
-		Audio: audioRenditions,
-		Query: ticketQueryOnly(rawQuery),
+		Audio:     audioRenditions,
+		Subtitles: buildMasterSubtitleRenditions(r, asset, -1),
+		Query:     ticketQueryOnly(rawQuery),
 	}
 	body, err := cmaf.BuildMasterPlaylist(spec)
 	if err != nil {
@@ -743,10 +833,15 @@ func (s *Service) ServeHybridAudioPlaylist(ctx context.Context, w http.ResponseW
 
 	cached, idxErr := s.getOrLoadIndex(ctx, asset, backend)
 	if idxErr == nil && len(cached.segments) > 0 {
+		win := resolveMediaWindow(ctx, nil, max(cached.index.DurationMS, asset.DurationMS))
+		segments, _ := sliceWindowSegments(cached.segments, win)
+		if len(segments) == 0 {
+			return ErrInvalidSegment
+		}
 		body, err := cmaf.BuildNaturalGOPPlaylist(cmaf.NaturalGOPPlaylistSpec{
 			InitURI:  appendQuery("init.mp4", tq),
 			StartMS:  startMS,
-			Segments: cached.segments,
+			Segments: segments,
 			SegmentURI: func(index int, _ cmaf.SegmentSpec) string {
 				return appendQuery(fmt.Sprintf("seg/%d.m4s", index), tq)
 			},
@@ -761,7 +856,8 @@ func (s *Service) ServeHybridAudioPlaylist(ctx context.Context, w http.ResponseW
 		return idxErr
 	}
 
-	durMS := asset.DurationMS
+	win := resolveMediaWindow(ctx, nil, asset.DurationMS)
+	durMS := win.durationMS
 	if durMS <= 0 {
 		return ErrInvalidRequest
 	}
@@ -812,34 +908,51 @@ func (s *Service) ServeHybridAudioSegment(
 	}
 
 	var (
-		cached   *cachedMediaIndex
-		schedule []cmaf.SegmentSpec
-		startMS  int64
-		durMS    int64
+		cached      *cachedMediaIndex
+		schedule    []cmaf.SegmentSpec
+		startMS     int64
+		durMS       int64
+		cacheIdx    = segIndex
+		trackKey    = canonicalTrack
+		reqSegIndex = segIndex
 	)
 	if idxCached, idxErr := s.getOrLoadIndex(ctx, asset, backend); idxErr == nil && len(idxCached.segments) > 0 {
 		cached = idxCached
 		schedule = idxCached.segments
+		win := resolveMediaWindow(ctx, &claims, max(idxCached.index.DurationMS, asset.DurationMS))
+		sliced, firstIdx := sliceWindowSegments(schedule, win)
 		if segIndex >= 0 {
-			if segIndex >= len(schedule) {
+			if segIndex >= len(sliced) {
 				return ErrInvalidSegment
 			}
-			startMS = schedule[segIndex].StartMS
-			durMS = schedule[segIndex].DurationMS()
+			physicalIdx := firstIdx + segIndex
+			cacheIdx = physicalIdx
+			reqSegIndex = physicalIdx
+			startMS = schedule[physicalIdx].StartMS
+			durMS = schedule[physicalIdx].DurationMS()
+		} else if win.active && firstIdx > 0 && firstIdx < len(schedule) {
+			startMS = schedule[firstIdx].StartMS
 		}
 	} else {
-		startMS, durMS, err = s.gridSlotBounds(asset.DurationMS, segIndex)
+		win := resolveMediaWindow(ctx, &claims, asset.DurationMS)
+		var relStartMS int64
+		relStartMS, durMS, err = s.gridSlotBounds(win.durationMS, segIndex)
 		if err != nil {
 			return err
 		}
+		startMS = win.startMS + relStartMS
+		if segIndex == -1 {
+			startMS = win.startMS
+		}
+		trackKey = windowScopedTrack(canonicalTrack, win)
 	}
 
 	key := segcache.SegmentKey{
 		AssetID:       asset.AssetID,
 		MediaRevision: asset.MediaRevision,
 		ProfileHash:   profile,
-		Track:         canonicalTrack,
-		Index:         segIndex,
+		Track:         trackKey,
+		Index:         cacheIdx,
 	}
 	data, err := s.getOrEnsureTranscodedSegment(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		if s.transcoder == nil {
@@ -856,9 +969,9 @@ func (s *Service) ServeHybridAudioSegment(
 			Backend:         backend,
 			Claims:          claims,
 			ProfileHash:     profile,
-			Track:           canonicalTrack,
+			Track:           trackKey,
 			AudioTrackIdx:   audioIdx,
-			SegmentIndex:    segIndex,
+			SegmentIndex:    reqSegIndex,
 			GridMS:          s.gridMS,
 			StartMS:         startMS,
 			DurationMS:      durMS,
@@ -891,31 +1004,36 @@ type transcodeMasterMeta struct {
 }
 
 // ServeTranscodeMaster implements Tier 3 Windowed Deterministic Transcode
-// HLS v7 master.m3u8 generation with per-rung RFC 6381 CODECS and multi-rung
-// ABR ladder variants sharing canonical self-describing ProfileHash tokens
-// identical to playback.Plan so clients stepping down reuse segcache entries.
+// HLS v7 master.m3u8 generation with fully decoupled video rungs, per-track
+// audio renditions (reusing Tier 1 Pure-Go audio when compatible or Tier 2
+// audio-only CMAF transcode otherwise), WebVTT subtitle renditions, and
+// multi-rung ABR ladder variants sharing canonical video-only ProfileHash
+// tokens identical to playback.Plan.
 func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, profile, rawQuery string) error {
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
 	}
-	asset, _, err := s.resolveAsset(ctx, assetID)
+	asset, backend, err := s.resolveAsset(ctx, assetID)
 	if err != nil {
 		return err
 	}
-	if asset.DurationMS <= 0 {
+	win := resolveMediaWindow(ctx, nil, asset.DurationMS)
+	if win.durationMS <= 0 {
 		return ErrInvalidRequest
 	}
-	return s.serveTranscodeMaster(w, r, asset, profile, rawQuery, "main.m3u8")
+	return s.serveTranscodeMaster(ctx, w, r, asset, backend, profile, rawQuery, "video/main.m3u8")
 }
 
-func (s *Service) serveTranscodeMaster(w http.ResponseWriter, r *http.Request, asset AssetMeta, profile, rawQuery, primaryURI string) error {
+func (s *Service) serveTranscodeMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, asset AssetMeta, backend storage.Backend, profile, rawQuery, primaryURI string) error {
 	if _, err := parseStartMSQuery(rawQuery); err != nil {
 		return err
 	}
 
 	meta := resolveTranscodeMasterMeta(s, profile, asset)
-	hasAudio := len(asset.AudioTracks) > 0
-	primaryCodecs := buildTranscodeRFC6381Codecs(meta.vcodec, meta.acodec, meta.width, meta.height, meta.bitDepth, hasAudio)
+	audioRenditions := s.buildTranscodeAudioRenditions(ctx, r, asset, backend, meta, rawQuery)
+	subRenditions := buildMasterSubtitleRenditions(r, asset, meta.burnSubtitleIdx)
+
+	primaryVideoCodec := buildTranscodeRFC6381Codecs(meta.vcodec, "", meta.width, meta.height, meta.bitDepth, false)
 
 	query := ticketQueryOnly(rawQuery)
 	if rawStart := ticket.ExtractQueryParam(rawQuery, "start_ms"); rawStart != "" {
@@ -931,7 +1049,7 @@ func (s *Service) serveTranscodeMaster(w http.ResponseWriter, r *http.Request, a
 		BandwidthBPS: meta.bps,
 		Width:        meta.width,
 		Height:       meta.height,
-		Codec:        primaryCodecs,
+		Codec:        primaryVideoCodec,
 		URI:          primaryURI,
 	})
 
@@ -954,23 +1072,20 @@ func (s *Service) serveTranscodeMaster(w http.ResponseWriter, r *http.Request, a
 			if (meta.width > 0 && rungW > meta.width) || (meta.height > 0 && rungH > meta.height) {
 				continue
 			}
-			rungProfile := playback.EncodeProfileToken(playback.ProfileSpec{
-				Label:            rung.Name,
-				VideoCodec:       meta.vcodec,
-				AudioCodec:       meta.acodec,
-				TargetWidth:      rungW,
-				TargetHeight:     rungH,
-				VideoBitrateBPS:  rung.BitrateBPS,
-				AudioChannels:    meta.audioChannels,
-				TargetBitDepth:   meta.bitDepth,
-				ToneMapSDR:       meta.toneMapSDR,
-				SelectedAudioIdx: meta.selectedAudioIdx,
-				BurnSubtitleIdx:  -1,
+			rungProfile := playback.EncodeVideoProfileToken(playback.ProfileSpec{
+				Label:           rung.Name,
+				VideoCodec:      meta.vcodec,
+				TargetWidth:     rungW,
+				TargetHeight:    rungH,
+				VideoBitrateBPS: rung.BitrateBPS,
+				TargetBitDepth:  meta.bitDepth,
+				ToneMapSDR:      meta.toneMapSDR,
+				BurnSubtitleIdx: -1,
 			})
 			if !isValidProfileHash(rungProfile) || rungProfile == profile {
 				continue
 			}
-			rungCodecs := buildTranscodeRFC6381Codecs(meta.vcodec, meta.acodec, rungW, rungH, meta.bitDepth, hasAudio)
+			rungCodecs := buildTranscodeRFC6381Codecs(meta.vcodec, "", rungW, rungH, meta.bitDepth, false)
 			variants = append(variants, cmaf.VideoRendition{
 				BandwidthBPS: rung.BitrateBPS,
 				Width:        rungW,
@@ -982,14 +1097,137 @@ func (s *Service) serveTranscodeMaster(w http.ResponseWriter, r *http.Request, a
 	}
 
 	body, err := cmaf.BuildMasterPlaylist(cmaf.MasterPlaylistSpec{
-		Variants: variants,
-		Query:    query,
+		Variants:  variants,
+		Audio:     audioRenditions,
+		Subtitles: subRenditions,
+		Query:     query,
 	})
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, body)
 	return nil
+}
+
+func (s *Service) buildTranscodeAudioRenditions(
+	ctx context.Context,
+	r *http.Request,
+	asset AssetMeta,
+	backend storage.Backend,
+	meta transcodeMasterMeta,
+	rawQuery string,
+) []cmaf.AudioRendition {
+	if len(asset.AudioTracks) == 0 {
+		return nil
+	}
+
+	targetAudioCodec := meta.acodec
+	targetChannels := meta.audioChannels
+	selectedAudioIdx := meta.selectedAudioIdx
+	if rawAudioProf := strings.TrimSpace(ticket.ExtractQueryParam(rawQuery, "audio_profile")); rawAudioProf != "" {
+		if apSpec, ok := playback.DecodeProfileToken(rawAudioProf); ok {
+			if apSpec.AudioCodec != "" {
+				targetAudioCodec = apSpec.AudioCodec
+			}
+			if apSpec.AudioChannels > 0 {
+				targetChannels = apSpec.AudioChannels
+			}
+			if apSpec.SelectedAudioIdx >= 0 {
+				selectedAudioIdx = apSpec.SelectedAudioIdx
+			}
+		}
+	}
+	if targetAudioCodec == "" {
+		targetAudioCodec = "aac"
+	}
+
+	// Best-effort check for CMAF-indexable assets so compatible audio tracks reuse
+	// Tier 1 Pure-Go audio remux (zero FFmpeg) while incompatible tracks route to
+	// Tier 2 Audio-Only CMAF transcode.
+	var cached *cachedMediaIndex
+	if backend != nil && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+		if c, idxErr := s.getOrLoadIndex(ctx, asset, backend); idxErr == nil && c != nil && c.index != nil {
+			cached = c
+		}
+	}
+
+	renditions := make([]cmaf.AudioRendition, 0, len(asset.AudioTracks))
+	for i, tr := range asset.AudioTracks {
+		name := tr.Title
+		if name == "" {
+			name = fmt.Sprintf("Audio %d", i+1)
+		}
+		lang := tr.Language
+		if lang == "" {
+			lang = "und"
+		}
+		srcCh := tr.Channels
+		if srcCh <= 0 {
+			srcCh = 2
+		}
+
+		isDef := tr.IsDefault
+		if selectedAudioIdx >= 0 {
+			isDef = tr.Index == selectedAudioIdx
+		}
+
+		if cached != nil {
+			if pos := findAudioTrackPos(cached.index, tr.Index); pos >= 0 &&
+				normalizeAudioCodecName(tr.Codec) == targetAudioCodec &&
+				(targetChannels <= 0 || srcCh <= targetChannels) {
+				codecStr := ""
+				if pos < len(cached.audioCodecs) {
+					codecStr = cached.audioCodecs[pos]
+				}
+				if codecStr == "" {
+					codecStr = inferHybridAudioCodecString(targetAudioCodec)
+				}
+				renditions = append(renditions, cmaf.AudioRendition{
+					Name:       name,
+					Language:   lang,
+					Channels:   srcCh,
+					Codec:      codecStr,
+					Default:    isDef,
+					AutoSelect: true,
+					URI:        resolveAssetSubpathURI(r, asset.AssetID, fmt.Sprintf("remux/audio-%d/main.m3u8", tr.Index)),
+				})
+				continue
+			}
+		}
+
+		outCh := srcCh
+		if targetChannels > 0 && outCh > targetChannels {
+			outCh = targetChannels
+		}
+		audioProfile := playback.EncodeAudioProfileToken(targetAudioCodec, outCh, -1)
+		renditions = append(renditions, cmaf.AudioRendition{
+			Name:       name,
+			Language:   lang,
+			Channels:   outCh,
+			Codec:      inferHybridAudioCodecString(targetAudioCodec),
+			Default:    isDef,
+			AutoSelect: true,
+			URI:        resolveAssetSubpathURI(r, asset.AssetID, fmt.Sprintf("hybrid/%s/audio/audio-%d/main.m3u8", audioProfile, tr.Index)),
+		})
+	}
+	return renditions
+}
+
+func normalizeAudioCodecName(codec string) string {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "aac", "mp4a":
+		return "aac"
+	case "opus":
+		return "opus"
+	case "ac3", "ac-3":
+		return "ac3"
+	case "eac3", "ec-3":
+		return "eac3"
+	case "flac":
+		return "flac"
+	default:
+		return strings.ToLower(strings.TrimSpace(codec))
+	}
 }
 
 // serveFallbackTranscodeMaster seamlessly transitions a Tier 1 (remux) or Tier 2
@@ -999,9 +1237,32 @@ func (s *Service) serveTranscodeMaster(w http.ResponseWriter, r *http.Request, a
 // cleanly with zero 403.
 func (s *Service) serveFallbackTranscodeMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, asset AssetMeta, sourceProfile, rawQuery string) error {
 	fallbackProfile := s.buildFallbackTranscodeProfile(ctx, asset, sourceProfile, "")
-	primaryURI := resolveTranscodeAssetURI(r, asset.AssetID, fallbackProfile, "main.m3u8")
+	primaryURI := resolveTranscodeAssetURI(r, asset.AssetID, fallbackProfile, "video/main.m3u8")
+	effQuery := rawQuery
+	if sourceProfile != "" && ticket.ExtractQueryParam(rawQuery, "audio_profile") == "" {
+		acodec := ""
+		ch := 2
+		selIdx := -1
+		if spec, ok := s.LookupTranscodeSpec(sourceProfile); ok {
+			acodec = spec.AudioCodec
+			if spec.AudioChannels > 0 {
+				ch = spec.AudioChannels
+			}
+			selIdx = spec.SelectedAudioIdx
+		} else if strings.Contains(strings.ToLower(sourceProfile), "opus") {
+			acodec = "opus"
+		}
+		if acodec != "" {
+			ap := playback.EncodeAudioProfileToken(acodec, ch, selIdx)
+			if effQuery != "" {
+				effQuery += "&audio_profile=" + ap
+			} else {
+				effQuery = "audio_profile=" + ap
+			}
+		}
+	}
 	w.Header().Set("X-Goby-Fallback-Tier", string(playback.TierWindowTranscode))
-	return s.serveTranscodeMaster(w, r, asset, fallbackProfile, rawQuery, primaryURI)
+	return s.serveTranscodeMaster(ctx, w, r, asset, nil, fallbackProfile, effQuery, primaryURI)
 }
 
 // serveFallbackTranscodePlaylist seamlessly transitions a Tier 1 remux media
@@ -1012,15 +1273,19 @@ func (s *Service) serveFallbackTranscodePlaylist(ctx context.Context, w http.Res
 	if err != nil {
 		return err
 	}
+	win := resolveMediaWindow(ctx, nil, asset.DurationMS)
+	if win.durationMS <= 0 {
+		return ErrInvalidRequest
+	}
 	fallbackProfile := s.buildFallbackTranscodeProfile(ctx, asset, "", track)
 	tq := ticketQueryOnly(rawQuery)
 	body, err := cmaf.BuildFixedGridPlaylist(cmaf.FixedGridPlaylistSpec{
-		DurationMS: asset.DurationMS,
+		DurationMS: win.durationMS,
 		GridMS:     s.gridMS,
 		StartMS:    startMS,
-		InitURI:    appendQuery(resolveTranscodeAssetURI(r, asset.AssetID, fallbackProfile, "init.mp4"), tq),
+		InitURI:    appendQuery(resolveTranscodeAssetURI(r, asset.AssetID, fallbackProfile, "video/init.mp4"), tq),
 		SegmentURI: func(index int, _, _ int64) string {
-			return appendQuery(resolveTranscodeAssetURI(r, asset.AssetID, fallbackProfile, fmt.Sprintf("seg/%d.m4s", index)), tq)
+			return appendQuery(resolveTranscodeAssetURI(r, asset.AssetID, fallbackProfile, fmt.Sprintf("video/seg/%d.m4s", index)), tq)
 		},
 	})
 	if err != nil {
@@ -1046,50 +1311,20 @@ func (s *Service) buildFallbackTranscodeProfile(ctx context.Context, asset Asset
 	rung := playback.SnapToLadder(srcW, srcH, maxW, maxH, maxBPS)
 	targetW, targetH := playback.FitDimensions(srcW, srcH, rung.Width, rung.Height)
 
-	acodec := "aac"
-	audioChannels := 2
-	audioIdx := defaultAudioTrackIndex(asset)
-	if len(asset.AudioTracks) == 0 {
-		audioChannels = 0
-	}
-	if sourceProfile != "" {
-		if spec, ok := s.LookupTranscodeSpec(sourceProfile); ok {
-			if spec.AudioCodec != "" {
-				acodec = spec.AudioCodec
-			}
-			if spec.AudioChannels > 0 {
-				audioChannels = spec.AudioChannels
-			}
-			if spec.SelectedAudioIdx >= 0 {
-				audioIdx = spec.SelectedAudioIdx
-			}
-		} else if strings.Contains(strings.ToLower(sourceProfile), "opus") {
-			acodec = "opus"
-		}
-	}
-	if strings.HasPrefix(track, "audio-") {
-		if idx, _, err := parseHybridAudioTrack(track); err == nil {
-			audioIdx = idx
-		}
-	}
-
 	toneMapSDR := false
 	if asset.Video != nil && (asset.Video.DVProfile > 0 || isHDRColorTransfer(asset.Video.ColorTransfer)) {
 		toneMapSDR = true
 	}
 
-	return playback.EncodeProfileToken(playback.ProfileSpec{
-		Label:            rung.Name,
-		VideoCodec:       "h264",
-		AudioCodec:       acodec,
-		TargetWidth:      targetW,
-		TargetHeight:     targetH,
-		VideoBitrateBPS:  rung.BitrateBPS,
-		AudioChannels:    audioChannels,
-		TargetBitDepth:   8,
-		ToneMapSDR:       toneMapSDR,
-		SelectedAudioIdx: audioIdx,
-		BurnSubtitleIdx:  -1,
+	return playback.EncodeVideoProfileToken(playback.ProfileSpec{
+		Label:           rung.Name,
+		VideoCodec:      "h264",
+		TargetWidth:     targetW,
+		TargetHeight:    targetH,
+		VideoBitrateBPS: rung.BitrateBPS,
+		TargetBitDepth:  8,
+		ToneMapSDR:      toneMapSDR,
+		BurnSubtitleIdx: -1,
 	})
 }
 
@@ -1262,7 +1497,8 @@ func buildTranscodeRFC6381Codecs(vcodec, acodec string, width, height, bitDepth 
 }
 
 // ServeTranscodePlaylist implements Tier 3 Windowed Deterministic Transcode
-// 0ms fixed-grid main.m3u8 generation purely from AssetMeta.DurationMS.
+// 0ms fixed-grid video media playlist generation purely from the active window
+// duration (or AssetMeta.DurationMS when unwindowed).
 func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, profile, rawQuery string) error {
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
@@ -1271,7 +1507,8 @@ func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWri
 	if err != nil {
 		return err
 	}
-	if asset.DurationMS <= 0 {
+	win := resolveMediaWindow(ctx, nil, asset.DurationMS)
+	if win.durationMS <= 0 {
 		return ErrInvalidRequest
 	}
 	startMS, err := parseStartMSQuery(rawQuery)
@@ -1280,7 +1517,7 @@ func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWri
 	}
 	tq := ticketQueryOnly(rawQuery)
 	body, err := cmaf.BuildFixedGridPlaylist(cmaf.FixedGridPlaylistSpec{
-		DurationMS: asset.DurationMS,
+		DurationMS: win.durationMS,
 		GridMS:     s.gridMS,
 		StartMS:    startMS,
 		InitURI:    appendQuery("init.mp4", tq),
@@ -1296,8 +1533,9 @@ func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWri
 }
 
 // ServeTranscodeSegment implements Tier 3 Windowed Deterministic Transcode
-// init.mp4 (segIndex == -1) and segN.m4s (segIndex >= 0) delivery through
-// segcache.Store and TranscodeProvider (mode = "window_cmaf").
+// video-only init.mp4 (segIndex == -1) and segN.m4s (segIndex >= 0) delivery
+// through segcache.Store and TranscodeProvider (mode = "window_cmaf",
+// Track = "video", AudioTrackIdx = -1).
 func (s *Service) ServeTranscodeSegment(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -1310,6 +1548,9 @@ func (s *Service) ServeTranscodeSegment(
 	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
 		return err
 	}
+	if decoded, ok := playback.DecodeProfileToken(strings.TrimSpace(profile)); ok && decoded.IsAudioOnly() {
+		return ErrInvalidRequest
+	}
 	if segIndex < -1 {
 		return ErrInvalidSegment
 	}
@@ -1320,16 +1561,22 @@ func (s *Service) ServeTranscodeSegment(
 	if err := validateTicketAssetRevision(claims, asset); err != nil {
 		return err
 	}
-	startMS, durMS, err := s.gridSlotBounds(asset.DurationMS, segIndex)
+	win := resolveMediaWindow(ctx, &claims, asset.DurationMS)
+	relStartMS, durMS, err := s.gridSlotBounds(win.durationMS, segIndex)
 	if err != nil {
 		return err
 	}
+	startMS := win.startMS + relStartMS
+	if segIndex == -1 {
+		startMS = win.startMS
+	}
+	trackKey := windowScopedTrack("video", win)
 
 	key := segcache.SegmentKey{
 		AssetID:       asset.AssetID,
 		MediaRevision: asset.MediaRevision,
 		ProfileHash:   profile,
-		Track:         "muxed",
+		Track:         trackKey,
 		Index:         segIndex,
 	}
 	ct := contentTypeISOSegment
@@ -1341,11 +1588,10 @@ func (s *Service) ServeTranscodeSegment(
 		var specPtr *TranscodeSpec
 		if spec, ok := s.LookupTranscodeSpec(profile); ok {
 			specCopy := spec
+			specCopy.AudioCodec = ""
+			specCopy.AudioChannels = 0
+			specCopy.SelectedAudioIdx = -1
 			specPtr = &specCopy
-		}
-		audioIdx := defaultAudioTrackIndex(asset)
-		if specPtr != nil && specPtr.SelectedAudioIdx >= 0 && hasAudioTrackIndex(asset, specPtr.SelectedAudioIdx) {
-			audioIdx = specPtr.SelectedAudioIdx
 		}
 		req := TranscodeRequest{
 			Mode:          TranscodeModeWindowCMAF,
@@ -1353,8 +1599,8 @@ func (s *Service) ServeTranscodeSegment(
 			Backend:       backend,
 			Claims:        claims,
 			ProfileHash:   profile,
-			Track:         "muxed",
-			AudioTrackIdx: audioIdx,
+			Track:         trackKey,
+			AudioTrackIdx: -1,
 			SegmentIndex:  segIndex,
 			GridMS:        s.gridMS,
 			StartMS:       startMS,
@@ -1364,7 +1610,7 @@ func (s *Service) ServeTranscodeSegment(
 		needsEmbeddedSub := specPtr != nil && specPtr.BurnSubtitleIdx >= 0 && !isExternalSubtitleIndex(asset, specPtr.BurnSubtitleIdx)
 		if isCMAFIndexableContainer(asset.Container, asset.RelPath) && (!needsEmbeddedSub || isMKVContainer(asset.Container, asset.RelPath)) {
 			if cached, idxErr := s.getOrLoadIndex(computeCtx, asset, backend); idxErr == nil && cached.index.VideoTrack != nil && len(cached.segments) > 0 {
-				s.attachDemuxWindowReader(&req, cached, asset, backend, true, audioIdx, needsEmbeddedSub)
+				s.attachDemuxWindowReader(&req, cached, asset, backend, true, -1, needsEmbeddedSub)
 			}
 		}
 		return req
@@ -1548,8 +1794,19 @@ func (s *Service) BuildTranscodeRequest(ctx context.Context, p InternalTranscode
 				return TranscodeRequest{}, err
 			}
 		}
+		trackName := strings.TrimSpace(p.Track)
+		isVideoOnlyTrack := trackName == "video" || strings.HasPrefix(trackName, "video@")
 		audioIdx := p.AudioTrackIdx
-		if audioIdx < 0 && len(asset.AudioTracks) > 0 {
+		if isVideoOnlyTrack {
+			audioIdx = -1
+			if specPtr != nil {
+				specCopy := *specPtr
+				specCopy.AudioCodec = ""
+				specCopy.AudioChannels = 0
+				specCopy.SelectedAudioIdx = -1
+				specPtr = &specCopy
+			}
+		} else if audioIdx < 0 && len(asset.AudioTracks) > 0 {
 			audioIdx = defaultAudioTrackIndex(asset)
 			if specPtr != nil && specPtr.SelectedAudioIdx >= 0 && hasAudioTrackIndex(asset, specPtr.SelectedAudioIdx) {
 				audioIdx = specPtr.SelectedAudioIdx
@@ -1561,7 +1818,7 @@ func (s *Service) BuildTranscodeRequest(ctx context.Context, p InternalTranscode
 			Backend:       backend,
 			Claims:        claims,
 			ProfileHash:   p.ProfileHash,
-			Track:         strings.TrimSpace(p.Track),
+			Track:         trackName,
 			AudioTrackIdx: audioIdx,
 			SegmentIndex:  p.SegmentIndex,
 			GridMS:        gridMS,
@@ -2158,7 +2415,7 @@ func estimateBandwidthBPS(asset AssetMeta, durationMS int64) int64 {
 
 func inferHybridAudioCodecString(profile string) string {
 	if strings.Contains(strings.ToLower(profile), "opus") {
-		return "Opus"
+		return "opus"
 	}
 	return "mp4a.40.2"
 }
@@ -2524,13 +2781,13 @@ func resolveTranscodeSiblingURI(r *http.Request, assetID int64, profile, rungPro
 				base != fwd && !strings.HasPrefix(base, fwd+"/") {
 				base = fwd + base
 			}
-			candidate := path.Clean(base + "/" + rungProfile + "/main.m3u8")
+			candidate := path.Clean(base + "/" + rungProfile + "/video/main.m3u8")
 			if cmaf.ValidManifestURI(candidate) {
 				return candidate
 			}
 		}
 	}
-	return resolveTranscodeAssetURI(r, assetID, rungProfile, "main.m3u8")
+	return resolveTranscodeAssetURI(r, assetID, rungProfile, "video/main.m3u8")
 }
 
 // resolveTranscodeAssetURI constructs an absolute URI under
@@ -2664,8 +2921,6 @@ func (s *Service) attachDemuxWindowReader(
 		if audioPos < 0 {
 			return
 		}
-	} else if len(asset.AudioTracks) > 0 {
-		return
 	}
 	req.DemuxInputFormat = "mp4"
 	req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, int64, error) {
@@ -2757,8 +3012,6 @@ func (s *Service) openDemuxWindowStream(
 		if audioPos < 0 {
 			return nil, 0, cmaf.ErrUnsupported
 		}
-	} else if len(asset.AudioTracks) > 0 {
-		return nil, 0, cmaf.ErrUnsupported
 	}
 	return s.streamDemuxWindow(ctx, asset, backend, cached, true, audioPos, startMS, windowMS)
 }

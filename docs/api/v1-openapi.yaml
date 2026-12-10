@@ -539,6 +539,85 @@ paths:
       responses:
         '200':
           description: CMAF audio media segment
+  /media/v1/assets/{assetId}/hybrid-ts/{profile}/master.m3u8:
+    get:
+      operationId: serveHybridTSMaster
+      summary: Tier 2 demuxed hybrid HLS v3 MPEG-TS master playlist for legacy TS-only TVs
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: HLS v3 MPEG-TS master playlist
+  /media/v1/assets/{assetId}/hybrid-ts/{profile}/{track}/main.m3u8:
+    get:
+      operationId: serveHybridTSPlaylist
+      summary: Tier 2 demuxed hybrid HLS v3 MPEG-TS media playlist
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: HLS v3 MPEG-TS media playlist
+  /media/v1/assets/{assetId}/hybrid-ts/{profile}/{track}/seg/{segment}:
+    get:
+      operationId: serveHybridTSSegment
+      summary: Tier 2 demuxed hybrid MPEG-TS segment muxed in pure Go from shared CMAF segcache
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: segment
+          in: path
+          required: true
+          schema:
+            type: string
+            example: 0.ts
+      responses:
+        '200':
+          description: MPEG-TS media segment
   /media/v1/assets/{assetId}/transcode/{profile}/master.m3u8:
     get:
       operationId: serveTranscodeMaster
@@ -629,6 +708,196 @@ paths:
       responses:
         '200':
           description: CMAF media segment
+  /media/v1/assets/{assetId}/transcode/{profile}/video/main.m3u8:
+    get:
+      operationId: serveTranscodeVideoPlaylist
+      summary: Tier 3 decoupled video-only deterministic fixed-grid CMAF media playlist
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: HLS v7 video media playlist
+  /media/v1/assets/{assetId}/transcode/{profile}/video/init.mp4:
+    get:
+      operationId: serveTranscodeVideoInit
+      summary: Tier 3 decoupled video-only fMP4 initialization segment
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: CMAF video initialization segment
+  /media/v1/assets/{assetId}/transcode/{profile}/video/seg/{segment}:
+    get:
+      operationId: serveTranscodeVideoSegment
+      summary: Tier 3 decoupled video-only fMP4 media segment (.m4s)
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: segment
+          in: path
+          required: true
+          schema:
+            type: string
+            example: 0.m4s
+      responses:
+        '200':
+          description: CMAF video media segment
+  /media/v1/assets/{assetId}/transcode-ts/{profile}/master.m3u8:
+    get:
+      operationId: serveTranscodeTSMaster
+      summary: Tier 3 windowed transcode HLS v3 MPEG-TS master playlist for legacy TS-only TVs
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: HLS v3 MPEG-TS master playlist
+  /media/v1/assets/{assetId}/transcode-ts/{profile}/{track}/main.m3u8:
+    get:
+      operationId: serveTranscodeTSPlaylist
+      summary: Tier 3 windowed transcode HLS v3 MPEG-TS media playlist
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: HLS v3 MPEG-TS media playlist
+  /media/v1/assets/{assetId}/transcode-ts/{profile}/{track}/seg/{segment}:
+    get:
+      operationId: serveTranscodeTSSegment
+      summary: Tier 3 windowed transcode MPEG-TS segment muxed in pure Go from shared CMAF segcache
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: segment
+          in: path
+          required: true
+          schema:
+            type: string
+            example: 0.ts
+      responses:
+        '200':
+          description: MPEG-TS media segment
+  /media/v1/assets/{assetId}/sub/{track}/main.m3u8:
+    get:
+      operationId: serveSubtitlePlaylist
+      summary: HLS v7 WebVTT subtitle media playlist shared across Tier 1, Tier 2, and Tier 3
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: HLS v7 WebVTT media playlist
+  /media/v1/assets/{assetId}/sub/{track}/sub.vtt:
+    get:
+      operationId: serveSubtitleVTT
+      summary: UTF-8 WebVTT subtitle track served from BlobStore or live pure-Go MKV extraction
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: UTF-8 WebVTT subtitle file
   /media/v1/blobs/{blobKey}:
     get:
       operationId: serveBlob

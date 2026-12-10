@@ -259,11 +259,19 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 	)
 	err := r.pool.QueryRow(ctx, `
 		SELECT
-			ma.id, mv.item_id, ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
+			ma.id, COALESCE(mv.item_id, ps_mv.item_id, 0), ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
 			ma.container, ma.duration_ms, ma.media_revision,
 			ma.index_blob_key, ma.index_version, l.storage_uri
 		FROM media_assets ma
-		JOIN media_versions mv ON mv.id = ma.version_id
+		LEFT JOIN media_versions mv ON mv.id = ma.version_id
+		LEFT JOIN LATERAL (
+			SELECT mv2.item_id
+			FROM playable_segments ps
+			JOIN media_versions mv2 ON mv2.id = ps.version_id
+			WHERE ps.asset_id = ma.id
+			ORDER BY ps.version_id ASC, ps.part_index ASC
+			LIMIT 1
+		) ps_mv ON mv.item_id IS NULL
 		JOIN libraries l ON l.id = ma.library_id
 		WHERE ma.id = $1 AND ma.status = 'active'
 	`, assetID).Scan(
@@ -291,7 +299,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 		SELECT
 			stream_index, kind, codec, profile, bit_depth, chroma, width, height,
 			color_space, color_transfer, dv_profile, is_interlaced,
-			language, title, channels, is_default, is_external, blob_key
+			language, title, channels, is_default, is_forced, is_external, blob_key
 		FROM media_streams
 		WHERE asset_id = $1
 		ORDER BY stream_index ASC
@@ -319,13 +327,14 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 			title         string
 			channels      int16
 			isDefault     bool
+			isForced      bool
 			isExternal    bool
 			blobKey       string
 		)
 		if err := rows.Scan(
 			&idx, &kind, &codec, &profile, &bitDepth, &chroma, &width, &height,
 			&colorSpace, &colorTransfer, &dvProfile, &isInterlaced,
-			&language, &title, &channels, &isDefault, &isExternal, &blobKey,
+			&language, &title, &channels, &isDefault, &isForced, &isExternal, &blobKey,
 		); err != nil {
 			return mediaplane.AssetMeta{}, nil, err
 		}
@@ -361,6 +370,8 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 				Codec:      codec,
 				Language:   language,
 				Title:      title,
+				IsDefault:  isDefault,
+				IsForced:   isForced,
 				IsExternal: isExternal,
 				BlobKey:    blobKey,
 			})
@@ -450,9 +461,17 @@ func (r *pgAssetResolver) ResolveAssetItemID(ctx context.Context, assetID int64)
 
 	var itemID int64
 	if err := r.pool.QueryRow(ctx, `
-		SELECT mv.item_id
+		SELECT COALESCE(mv.item_id, ps_mv.item_id, 0)
 		FROM media_assets ma
-		JOIN media_versions mv ON mv.id = ma.version_id
+		LEFT JOIN media_versions mv ON mv.id = ma.version_id
+		LEFT JOIN LATERAL (
+			SELECT mv2.item_id
+			FROM playable_segments ps
+			JOIN media_versions mv2 ON mv2.id = ps.version_id
+			WHERE ps.asset_id = ma.id
+			ORDER BY ps.version_id ASC, ps.part_index ASC
+			LIMIT 1
+		) ps_mv ON mv.item_id IS NULL
 		WHERE ma.id = $1
 	`, assetID).Scan(&itemID); err != nil {
 		return 0, false

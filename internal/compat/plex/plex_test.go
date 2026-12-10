@@ -961,9 +961,10 @@ func TestInProcessMediaPlaneDelegationZeroRedirects(t *testing.T) {
 	}
 	t3Body := t3Rec.Body.String()
 	if !strings.HasPrefix(t3Body, "#EXTM3U") ||
+		!strings.Contains(t3Body, "#EXT-X-MEDIA:TYPE=AUDIO") ||
 		!strings.Contains(t3Body, "/media/v1/assets/9003/transcode/") ||
-		!strings.Contains(t3Body, "#EXTINF:4.000,") {
-		t.Fatalf("unexpected Tier 3 transcode playlist:\n%s", t3Body)
+		!strings.Contains(t3Body, "/video/main.m3u8") {
+		t.Fatalf("unexpected Tier 3 decoupled transcode master playlist:\n%s", t3Body)
 	}
 }
 
@@ -1262,8 +1263,8 @@ func TestPlexUniversalTranscodeServerVideoCodecsGridAndInterlaced(t *testing.T) 
 		t.Fatalf("expected TierWindowTranscode for interlaced asset, got %q", rec.Header().Get("X-Goby-Playback-Tier"))
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "-av1-aac-") || !strings.Contains(body, "#EXT-X-TARGETDURATION:2") {
-		t.Fatalf("expected AV1 canonical token and 2s grid in Plex start.m3u8:\n%s", body)
+	if !strings.Contains(body, "-av1-none-") || !strings.Contains(body, "/video/main.m3u8") {
+		t.Fatalf("expected decoupled AV1 canonical token in Plex start.m3u8:\n%s", body)
 	}
 }
 

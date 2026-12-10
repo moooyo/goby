@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -116,11 +117,17 @@ func (r *LocalFFmpegRunner) RunStreamProgressive(ctx context.Context, rawReq Seg
 	}
 
 	var (
-		args    []string
-		demuxRC io.ReadCloser
-		gridMS  = req.GridDurationMS
-		chunked bool
+		args            []string
+		demuxRC         io.ReadCloser
+		ephemeralSubTmp string
+		gridMS          = req.GridDurationMS
+		chunked         bool
 	)
+	defer func() {
+		if ephemeralSubTmp != "" {
+			_ = os.Remove(ephemeralSubTmp)
+		}
+	}()
 
 	switch req.Mode {
 	case ModeWindowCMAF:
@@ -128,6 +135,14 @@ func (r *LocalFFmpegRunner) RunStreamProgressive(ctx context.Context, rawReq Seg
 			return fmt.Errorf("%w: window_spec is required for %s", ErrUnsupportedInput, ModeWindowCMAF)
 		}
 		spec := *req.WindowSpec
+		if spec.BurnSubtitlePath == "" && len(spec.BurnSubtitleData) > 0 {
+			tmpPath, mErr := writeEphemeralBurnSubtitle(spec.BurnSubtitleData, spec.BurnSubtitleExt)
+			if mErr != nil {
+				return fmt.Errorf("compute: materialize inline burn subtitle: %w", mErr)
+			}
+			ephemeralSubTmp = tmpPath
+			spec.BurnSubtitlePath = tmpPath
+		}
 		if spec.GridDurationMS <= 0 {
 			spec.GridDurationMS = req.GridDurationMS
 		}
@@ -408,6 +423,12 @@ func (r *RemoteWorkerRunner) RunStreamProgressive(ctx context.Context, rawReq Se
 		if req.WindowSpec == nil {
 			return fmt.Errorf("%w: window_spec is required for %s", ErrUnsupportedInput, ModeWindowCMAF)
 		}
+		if req.WindowSpec.StartMS > 0 {
+			startMS = req.WindowSpec.StartMS
+		}
+		if req.WindowSpec.BurnSubtitlePath != "" && len(req.WindowSpec.BurnSubtitleData) == 0 {
+			return fmt.Errorf("%w: local-only burn subtitle path cannot be dispatched to remote worker", ErrUnsupportedInput)
+		}
 		capReq.SourceCodec = req.WindowSpec.SourceCodec
 		capReq.SourceBitDepth = req.WindowSpec.SourceBitDepth
 		capReq.SourceChroma = req.WindowSpec.SourceChroma
@@ -416,9 +437,11 @@ func (r *RemoteWorkerRunner) RunStreamProgressive(ctx context.Context, rawReq Se
 		capReq.PreserveHDR = req.WindowSpec.PreserveHDR
 		capReq.TargetCodec = req.WindowSpec.VideoCodec
 		capReq.TargetBitDepth = req.WindowSpec.TargetBitDepth
-		capReq.BurnSubtitle = req.WindowSpec.BurnSubtitlePath != "" || req.WindowSpec.BurnSubtitleCodec != ""
+		capReq.BurnSubtitle = req.WindowSpec.BurnSubtitlePath != "" || len(req.WindowSpec.BurnSubtitleData) > 0 || req.WindowSpec.BurnSubtitleCodec != ""
 	} else if req.AudioSpec == nil {
 		return fmt.Errorf("%w: audio_spec is required for %s", ErrUnsupportedInput, ModeAudioCMAF)
+	} else if !useAudioSchedule && req.AudioSpec.StartMS > 0 {
+		startMS = req.AudioSpec.StartMS
 	}
 
 	candidates, err := r.Registry.SelectCandidates(ctx, capReq)
@@ -543,6 +566,11 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 
 	if req.Mode == ModeWindowCMAF {
 		spec := *req.WindowSpec
+		if len(spec.BurnSubtitleData) > 0 {
+			// Never leak node-local temp paths to stateless remote workers when
+			// subtitle bytes are inlined directly in the job spec.
+			spec.BurnSubtitlePath = ""
+		}
 		if spec.GridDurationMS <= 0 {
 			spec.GridDurationMS = req.GridDurationMS
 		}
@@ -743,7 +771,9 @@ func (h *HybridRunner) RunStream(ctx context.Context, req SegmentRequest, emit f
 // falls back to Local on ErrNoMatchingWorker, ErrPoolBusy, or unreachable/502
 // worker errors before any chunk has been emitted.
 func (h *HybridRunner) RunStreamProgressive(ctx context.Context, req SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
-	if h.Remote != nil && h.Remote.Registry != nil && h.Remote.Auth != nil &&
+	localOnlySub := req.Mode == ModeWindowCMAF && req.WindowSpec != nil &&
+		req.WindowSpec.BurnSubtitlePath != "" && len(req.WindowSpec.BurnSubtitleData) == 0
+	if !localOnlySub && h.Remote != nil && h.Remote.Registry != nil && h.Remote.Auth != nil &&
 		(strings.TrimSpace(req.SourceRangeURL) != "" || req.DemuxWindowReader != nil) {
 		emitted := false
 		err := h.Remote.RunStreamProgressive(ctx, req, func(segIndex int, chunk []byte, isFinal bool) error {
@@ -794,6 +824,43 @@ func localInputAvailable(req SegmentRequest) bool {
 		return false
 	}
 	return !strings.HasPrefix(in, "http://") && !strings.HasPrefix(in, "https://")
+}
+
+func writeEphemeralBurnSubtitle(data []byte, ext string) (string, error) {
+	if len(data) == 0 {
+		return "", nil
+	}
+	if len(data) > ffmpeg.MaxInlineBurnSubtitleBytes {
+		return "", fmt.Errorf("subtitle data exceeds %d byte cap", ffmpeg.MaxInlineBurnSubtitleBytes)
+	}
+	cleanExt := ".srt"
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), ".")) {
+	case "ass":
+		cleanExt = ".ass"
+	case "ssa":
+		cleanExt = ".ssa"
+	case "vtt", "webvtt":
+		cleanExt = ".vtt"
+	case "srt", "subrip", "":
+		cleanExt = ".srt"
+	default:
+		return "", fmt.Errorf("unsupported inline burn subtitle extension %q", ext)
+	}
+	f, err := os.CreateTemp("", "goby-burn-sub-*"+cleanExt)
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
 
 type boundedBuffer struct {

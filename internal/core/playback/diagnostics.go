@@ -20,6 +20,7 @@ type DecisionTrace struct {
 	AssetID          int64            `json:"asset_id"`
 	Tier             DeliveryTier     `json:"tier"`
 	ProfileHash      string           `json:"profile_hash"`
+	AudioProfileHash string           `json:"audio_profile_hash,omitempty"`
 	TranscodeReason  string           `json:"transcode_reason,omitempty"`
 	SubtitleDelivery SubtitleDelivery `json:"subtitle_delivery"`
 	SourceVideoCodec string           `json:"source_video_codec,omitempty"`
@@ -188,6 +189,7 @@ func TraceFromPlan(
 		AssetID:          desc.AssetID,
 		Tier:             plan.Tier,
 		ProfileHash:      plan.ProfileHash,
+		AudioProfileHash: plan.AudioProfileHash,
 		TranscodeReason:  plan.TranscodeReason,
 		SubtitleDelivery: plan.SubtitleDelivery,
 		TargetVideoCodec: plan.TargetVideoCodec,

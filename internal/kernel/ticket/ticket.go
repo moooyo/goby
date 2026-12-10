@@ -60,6 +60,8 @@ type Claims struct {
 	MaxVideoHeight int    `json:"mh,omitempty"`
 	MaxBitrateBPS  int64  `json:"mb,omitempty"`
 	AllowedProfile string `json:"ap,omitempty"`
+	SegmentStartMS int64  `json:"ss,omitempty"`
+	SegmentEndMS   int64  `json:"se,omitempty"`
 }
 
 // KeyRing holds one active signing key and optional previous verification keys
@@ -317,6 +319,12 @@ func IsValidPrefix(prefix string) bool {
 
 func isValidGrantClaims(c Claims) bool {
 	if c.AuthGen < 0 || c.MaxVideoWidth < 0 || c.MaxVideoHeight < 0 || c.MaxBitrateBPS < 0 {
+		return false
+	}
+	if c.SegmentStartMS < 0 || c.SegmentEndMS < 0 {
+		return false
+	}
+	if c.SegmentEndMS > 0 && c.SegmentEndMS <= c.SegmentStartMS {
 		return false
 	}
 	if len(c.AllowedProfile) > 128 || strings.ContainsAny(c.AllowedProfile, "\x00\r\n/?#\\") {

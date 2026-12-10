@@ -50,6 +50,49 @@ func RungLabel(name string, height int) string {
 	return "custom"
 }
 
+// IsVideoOnly reports whether spec describes a video-only rung with no embedded
+// audio track parameters.
+func (s ProfileSpec) IsVideoOnly() bool {
+	return s.VideoCodec != "" && s.AudioCodec == "" && s.SelectedAudioIdx < 0
+}
+
+// IsAudioOnly reports whether spec describes an audio-only transcode profile
+// with no video encoding parameters.
+func (s ProfileSpec) IsAudioOnly() bool {
+	return s.VideoCodec == "" && s.AudioCodec != "" &&
+		s.TargetWidth == 0 && s.TargetHeight == 0 && s.VideoBitrateBPS == 0
+}
+
+// EncodeVideoProfileToken deterministically encodes the video-only parameters
+// of spec into a canonical ProfileHash token with AudioCodec="none",
+// AudioChannels=0, and SelectedAudioIdx=-1 so sessions choosing different audio
+// tracks share the exact same video ProfileHash and segcache keys.
+func EncodeVideoProfileToken(spec ProfileSpec) string {
+	spec.AudioCodec = ""
+	spec.AudioChannels = 0
+	spec.SelectedAudioIdx = -1
+	return EncodeProfileToken(spec)
+}
+
+// EncodeAudioProfileToken deterministically encodes an audio-only transcode
+// profile token:
+//
+//	audio-<acodec>-c<ch>-a<idx|n>
+//
+// Example: "audio-aac-c2-a1", "audio-opus-c6-an".
+func EncodeAudioProfileToken(audioCodec string, channels int, audioIdx int) string {
+	acodec := sanitizeTokenCodec(normalize(audioCodec))
+	if acodec == "" {
+		acodec = "aac"
+	}
+	ch := max(0, channels)
+	aPart := "an"
+	if audioIdx >= 0 {
+		aPart = "a" + strconv.Itoa(audioIdx)
+	}
+	return fmt.Sprintf("audio-%s-c%d-%s", acodec, ch, aPart)
+}
+
 // EncodeProfileToken deterministically encodes spec into a compact, URL-safe
 // ([a-z0-9-]) self-describing ProfileHash token:
 //
@@ -105,13 +148,17 @@ func EncodeProfileToken(spec ProfileSpec) string {
 }
 
 // DecodeProfileToken parses a canonical self-describing ProfileHash token
-// produced by EncodeProfileToken. Returns (ProfileSpec{}, false) if token is
-// not a valid canonical profile token.
+// produced by EncodeProfileToken, EncodeVideoProfileToken, or
+// EncodeAudioProfileToken. Returns (ProfileSpec{}, false) if token is not a
+// valid canonical profile token.
 func DecodeProfileToken(token string) (ProfileSpec, bool) {
 	if len(token) == 0 || len(token) > 128 {
 		return ProfileSpec{}, false
 	}
 	parts := strings.Split(token, "-")
+	if len(parts) == 4 && parts[0] == "audio" {
+		return decodeCompactAudioProfileToken(parts)
+	}
 	if len(parts) != 10 {
 		return ProfileSpec{}, false
 	}
@@ -233,6 +280,48 @@ func DecodeProfileToken(token string) (ProfileSpec, bool) {
 		ToneMapSDR:       toneMap,
 		SelectedAudioIdx: audioIdx,
 		BurnSubtitleIdx:  subIdx,
+	}, true
+}
+
+func decodeCompactAudioProfileToken(parts []string) (ProfileSpec, bool) {
+	acodec := parts[1]
+	switch acodec {
+	case "aac", "opus", "copy":
+	default:
+		return ProfileSpec{}, false
+	}
+	cRaw, ok := strings.CutPrefix(parts[2], "c")
+	if !ok || cRaw == "" {
+		return ProfileSpec{}, false
+	}
+	ch, err := strconv.Atoi(cRaw)
+	if err != nil || ch < 0 || ch > 8 {
+		return ProfileSpec{}, false
+	}
+	audioIdx := -1
+	if parts[3] != "an" {
+		aRaw, ok := strings.CutPrefix(parts[3], "a")
+		if !ok || aRaw == "" {
+			return ProfileSpec{}, false
+		}
+		v, err := strconv.Atoi(aRaw)
+		if err != nil || v < 0 || v > 4095 {
+			return ProfileSpec{}, false
+		}
+		audioIdx = v
+	}
+	return ProfileSpec{
+		Label:            "audio",
+		VideoCodec:       "",
+		AudioCodec:       acodec,
+		TargetWidth:      0,
+		TargetHeight:     0,
+		VideoBitrateBPS:  0,
+		AudioChannels:    ch,
+		TargetBitDepth:   8,
+		ToneMapSDR:       false,
+		SelectedAudioIdx: audioIdx,
+		BurnSubtitleIdx:  -1,
 	}, true
 }
 
