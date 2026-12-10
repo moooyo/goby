@@ -149,8 +149,6 @@ export function App() {
                 ...prev,
                 sessionId: me.session_id,
                 user: me.user,
-                blobTicket: me.blob_ticket || prev.blobTicket,
-                blobTicketExpiresAtMs: me.blob_ticket_expires_at_unix_ms ?? prev.blobTicketExpiresAtMs,
               }
             : prev,
         );
@@ -160,22 +158,6 @@ export function App() {
       });
     return () => controller.abort();
   }, [session?.token]);
-
-  // Proactively refresh the scoped /media/v1/blobs/ capability ticket before expiry.
-  useEffect(() => {
-    if (!session) return;
-    const expiresAt = session.blobTicketExpiresAtMs;
-    if (!expiresAt) return;
-    const delayMs = Math.max(0, expiresAt - Date.now() - 5 * 60 * 1000);
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      void api.refreshBlobTicket(controller.signal).catch(() => {});
-    }, delayMs);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [session?.token, session?.blobTicketExpiresAtMs]);
 
   // Auto-dismiss toast notifications.
   useEffect(() => {

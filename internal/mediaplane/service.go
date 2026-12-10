@@ -70,7 +70,8 @@ type Service struct {
 	transcoder  TranscodeProvider
 	gridMS      int64
 	now         func() time.Time
-	indexCache  *mediaIndexCache
+	indexCache *mediaIndexCache
+	imaging    *imageService
 
 	onIndexMiss      func(ctx context.Context, asset AssetMeta)
 	onIndexMissSem   chan struct{}
@@ -110,6 +111,7 @@ func NewService(cfg Config) (*Service, error) {
 		gridMS:         gridMS,
 		now:            nowFn,
 		indexCache:     newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
+		imaging:        newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
 		onIndexMiss:    cfg.OnIndexMiss,
 		onIndexMissSem: make(chan struct{}, 16),
 	}, nil
@@ -188,19 +190,127 @@ func (s *Service) MintAssetTicket(claims ticket.Claims, ttl time.Duration) (toke
 	return tok, signed.AllowedPrefix, nil
 }
 
-// MintBlobTicket signs a short-TTL capability ticket scoped to "/media/v1/blobs/".
-func (s *Service) MintBlobTicket(claims ticket.Claims, ttl time.Duration) (token string, signedPrefix string, err error) {
-	if claims.AllowedPrefix == "" {
-		claims.AllowedPrefix = "/media/v1/blobs/"
+// MintScopedBlobTicket signs a compact per-object b1 capability ticket bound
+// strictly to claims.BlobKey. When ttl >= 1 hour, expiry is aligned upward to
+// a 1-hour bucket so repeated responses within the same bucket emit identical
+// signed URLs for maximum browser immutable cache hit rate.
+func (s *Service) MintScopedBlobTicket(claims ticket.BlobClaims, ttl time.Duration) (token string, expiresUnix int64, err error) {
+	now := s.now().UTC()
+	if ttl <= 0 {
+		ttl = ticket.DefaultBlobTTL
 	}
-	if claims.AssetID <= 0 {
-		claims.AssetID = 1
+	if ttl > ticket.MaxTTL {
+		ttl = ticket.MaxTTL
 	}
-	tok, signed, err := s.signer.Sign(claims, s.now(), ttl)
+	effTTL := ttl
+	if ttl >= ticket.DefaultBlobBucket {
+		exp := ticket.BucketedExpiry(now, ttl, ticket.DefaultBlobBucket)
+		if exp.Sub(now) > ticket.MaxTTL {
+			exp = exp.Add(-ticket.DefaultBlobBucket)
+		}
+		if d := exp.Sub(now); d > 0 {
+			effTTL = d
+		}
+	}
+	return s.signer.SignBlob(claims, now, effTTL)
+}
+
+// SignedBlobURL mints a per-object scoped b1 ticket for blobKey and returns
+// "/media/v1/blobs/{blobKey}?ticket={tok}".
+func (s *Service) SignedBlobURL(blobKey string, claims ticket.BlobClaims, ttl time.Duration) (string, error) {
+	claims.BlobKey = blobKey
+	tok, _, err := s.MintScopedBlobTicket(claims, ttl)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	return tok, signed.AllowedPrefix, nil
+	return "/media/v1/blobs/" + blobKey + "?" + ticket.QueryParam + "=" + tok, nil
+}
+
+// SignedImageURL mints a per-object scoped b1 ticket for blobKey and returns a
+// quantized "/media/v1/images/{blobKey}?w=...&q=...&ticket={tok}" URL.
+func (s *Service) SignedImageURL(blobKey string, maxW, maxH, quality int, claims ticket.BlobClaims, ttl time.Duration) (string, error) {
+	claims.BlobKey = blobKey
+	tok, _, err := s.MintScopedBlobTicket(claims, ttl)
+	if err != nil {
+		return "", err
+	}
+	qW := QuantizeImageDimension(maxW)
+	qH := QuantizeImageDimension(maxH)
+	qQ := QuantizeImageQuality(quality)
+
+	var sb strings.Builder
+	sb.Grow(len(blobKey) + len(tok) + 48)
+	sb.WriteString("/media/v1/images/")
+	sb.WriteString(blobKey)
+	sb.WriteByte('?')
+	if qW > 0 {
+		sb.WriteString("w=")
+		sb.WriteString(strconv.Itoa(qW))
+		sb.WriteByte('&')
+	}
+	if qH > 0 {
+		sb.WriteString("h=")
+		sb.WriteString(strconv.Itoa(qH))
+		sb.WriteByte('&')
+	}
+	if qW > 0 || qH > 0 {
+		sb.WriteString("q=")
+		sb.WriteString(strconv.Itoa(qQ))
+		sb.WriteByte('&')
+	}
+	sb.WriteString(ticket.QueryParam)
+	sb.WriteByte('=')
+	sb.WriteString(tok)
+	return sb.String(), nil
+}
+
+// AuthorizeBlobRequest verifies a per-object scoped b1 blob ticket in r's query
+// string against the exact blobKey and checks the in-memory revocation cache
+// with zero database round trips.
+func (s *Service) AuthorizeBlobRequest(r *http.Request, blobKey string) (ticket.BlobClaims, error) {
+	if r == nil || r.URL == nil {
+		return ticket.BlobClaims{}, ErrUnauthorized
+	}
+	tok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam)
+	if tok == "" {
+		return ticket.BlobClaims{}, ErrUnauthorized
+	}
+	now := s.now()
+	claims, err := s.signer.VerifyBlob(tok, blobKey, now)
+	if err != nil {
+		if errors.Is(err, ticket.ErrScopeMismatch) {
+			return ticket.BlobClaims{}, fmt.Errorf("%w: %v", ErrForbidden, err)
+		}
+		return ticket.BlobClaims{}, fmt.Errorf("%w: %v", ErrUnauthorized, err)
+	}
+	if s.revocations != nil && s.revocations.IsTicketRevoked(claims.ToRevocationClaims(), now) {
+		return ticket.BlobClaims{}, ErrTicketRevoked
+	}
+	return claims, nil
+}
+
+// PeekBlobTicketClaims validates the structure, known key epoch, expiry, and
+// revocation state of a b1 blob ticket BEFORE the caller resolves the target
+// blobKey from an adapter item/stream ID. Callers MUST still invoke
+// AuthorizeBlobRequest(r, resolvedBlobKey) to verify the object-bound MAC
+// before serving any bytes.
+func (s *Service) PeekBlobTicketClaims(r *http.Request) (ticket.BlobClaims, error) {
+	if r == nil || r.URL == nil {
+		return ticket.BlobClaims{}, ErrUnauthorized
+	}
+	tok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam)
+	if tok == "" {
+		return ticket.BlobClaims{}, ErrUnauthorized
+	}
+	now := s.now()
+	claims, err := s.signer.ParseBlobTokenUnverified(tok, now)
+	if err != nil {
+		return ticket.BlobClaims{}, fmt.Errorf("%w: %v", ErrUnauthorized, err)
+	}
+	if s.revocations != nil && s.revocations.IsTicketRevoked(claims.ToRevocationClaims(), now) {
+		return ticket.BlobClaims{}, ErrTicketRevoked
+	}
+	return claims, nil
 }
 
 // ResolveAssetMeta resolves immutable metadata (including owning ItemID and

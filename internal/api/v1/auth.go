@@ -5,7 +5,6 @@ import (
 	"net/http"
 
 	"github.com/moooyo/goby/internal/core/identity"
-	"github.com/moooyo/goby/internal/kernel/ticket"
 )
 
 // LoginRequest is the native credential payload for POST /api/v1/auth/login.
@@ -18,49 +17,19 @@ type LoginRequest struct {
 
 // LoginResponse returns an opaque bearer access token and authenticated user profile.
 type LoginResponse struct {
-	AccessToken               string        `json:"access_token"`
-	TokenType                 string        `json:"token_type"`
-	SessionID                 int64         `json:"session_id"`
-	User                      identity.User `json:"user"`
-	BlobTicket                string        `json:"blob_ticket,omitempty"`
-	BlobTicketExpiresAtUnixMS int64         `json:"blob_ticket_expires_at_unix_ms,omitempty"`
+	AccessToken string        `json:"access_token"`
+	TokenType   string        `json:"token_type"`
+	SessionID   int64         `json:"session_id"`
+	User        identity.User `json:"user"`
 }
 
 // MeResponse describes the currently authenticated session and user.
 type MeResponse struct {
-	SessionID                 int64         `json:"session_id"`
-	Protocol                  string        `json:"protocol"`
-	ClientName                string        `json:"client_name,omitempty"`
-	DeviceID                  string        `json:"device_id,omitempty"`
-	User                      identity.User `json:"user"`
-	BlobTicket                string        `json:"blob_ticket,omitempty"`
-	BlobTicketExpiresAtUnixMS int64         `json:"blob_ticket_expires_at_unix_ms,omitempty"`
-}
-
-// BlobTicketResponse returns a scoped read-only capability ticket authorizing
-// GET /media/v1/blobs/{blobKey} requests (posters, backdrops, artwork) without
-// exposing bearer credentials in URLs.
-type BlobTicketResponse struct {
-	Ticket          string `json:"ticket"`
-	AllowedPrefix   string `json:"allowed_prefix"`
-	ExpiresAtUnixMS int64  `json:"expires_at_unix_ms"`
-}
-
-func (h *Handler) mintSessionBlobTicket(principal identity.Principal) (tok string, prefix string, expiresAtUnixMS int64, err error) {
-	if h.mediaPlane == nil {
-		return "", "", 0, nil
-	}
-	claims := ticket.Claims{
-		UserID:        principal.User.ID,
-		SessionID:     principal.SessionID,
-		PolicyVersion: principal.User.PolicyVersion,
-		AllowedPrefix: "/media/v1/blobs/",
-	}
-	signedTok, signedPrefix, err := h.mediaPlane.MintBlobTicket(claims, h.ticketTTL)
-	if err != nil {
-		return "", "", 0, err
-	}
-	return signedTok, signedPrefix, h.now().UTC().Add(h.ticketTTL).UnixMilli(), nil
+	SessionID  int64         `json:"session_id"`
+	Protocol   string        `json:"protocol"`
+	ClientName string        `json:"client_name,omitempty"`
+	DeviceID   string        `json:"device_id,omitempty"`
+	User       identity.User `json:"user"`
 }
 
 func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -96,14 +65,11 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	blobTok, _, blobExpMS, _ := h.mintSessionBlobTicket(principal)
 	writeJSON(w, http.StatusOK, LoginResponse{
-		AccessToken:               rawToken,
-		TokenType:                 "Bearer",
-		SessionID:                 principal.SessionID,
-		User:                      principal.User,
-		BlobTicket:                blobTok,
-		BlobTicketExpiresAtUnixMS: blobExpMS,
+		AccessToken: rawToken,
+		TokenType:   "Bearer",
+		SessionID:   principal.SessionID,
+		User:        principal.User,
 	})
 }
 
@@ -120,31 +86,11 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request, principal
 }
 
 func (h *Handler) handleMe(w http.ResponseWriter, _ *http.Request, principal identity.Principal) {
-	blobTok, _, blobExpMS, _ := h.mintSessionBlobTicket(principal)
 	writeJSON(w, http.StatusOK, MeResponse{
-		SessionID:                 principal.SessionID,
-		Protocol:                  principal.Protocol,
-		ClientName:                principal.ClientName,
-		DeviceID:                  principal.DeviceID,
-		User:                      principal.User,
-		BlobTicket:                blobTok,
-		BlobTicketExpiresAtUnixMS: blobExpMS,
-	})
-}
-
-func (h *Handler) handleBlobTicket(w http.ResponseWriter, _ *http.Request, principal identity.Principal) {
-	if h.mediaPlane == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "media plane unavailable")
-		return
-	}
-	tok, prefix, expMS, err := h.mintSessionBlobTicket(principal)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to mint blob ticket")
-		return
-	}
-	writeJSON(w, http.StatusOK, BlobTicketResponse{
-		Ticket:          tok,
-		AllowedPrefix:   prefix,
-		ExpiresAtUnixMS: expMS,
+		SessionID:  principal.SessionID,
+		Protocol:   principal.Protocol,
+		ClientName: principal.ClientName,
+		DeviceID:   principal.DeviceID,
+		User:       principal.User,
 	})
 }

@@ -103,6 +103,8 @@ type ItemSummary struct {
 	AddedAtUnix     int64           `json:"added_at_unix"` // Unix timestamp in milliseconds
 	PosterBlobKey   string          `json:"poster_blob_key,omitempty"`
 	BackdropBlobKey string          `json:"backdrop_blob_key,omitempty"`
+	PosterURL       string          `json:"poster_url,omitempty"`
+	BackdropURL     string          `json:"backdrop_url,omitempty"`
 	DurationMS      int64           `json:"duration_ms,omitempty"`
 	SeriesID        int64           `json:"series_id,omitempty"`
 	ParentID        int64           `json:"parent_id,omitempty"`
@@ -184,6 +186,7 @@ type EntityCredit struct {
 	CharacterName string `json:"character_name,omitempty"`
 	SortOrder     int32  `json:"sort_order"`
 	ImageBlobKey  string `json:"image_blob_key,omitempty"`
+	ImageURL      string `json:"image_url,omitempty"`
 }
 
 // MediaMarker marks a timed segment (intro, credits, chapter, recap) in milliseconds.
@@ -207,6 +210,7 @@ type ItemDetail struct {
 	Studios     []string           `json:"studios,omitempty"`
 	ExternalIDs map[string]string  `json:"external_ids,omitempty"`
 	Ratings     map[string]float32 `json:"ratings,omitempty"`
+	ArtworkURLs map[string]string  `json:"artwork_urls,omitempty"`
 	Versions    []MediaVersion     `json:"versions,omitempty"`
 	Entities    []EntityCredit     `json:"entities,omitempty"`
 	Markers     []MediaMarker      `json:"markers,omitempty"`

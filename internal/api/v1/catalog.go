@@ -4,9 +4,18 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+)
+
+const (
+	defaultPosterSignWidth   = 480
+	defaultBackdropSignWidth = 1920
+	defaultPortraitSignWidth = 240
+	defaultArtworkQuality    = 85
 )
 
 // ItemPageResponse wraps a paginated slice of protocol-neutral ItemSummary records.
@@ -21,6 +30,77 @@ type ItemPageResponse struct {
 type ItemListResponse struct {
 	Items []catalog.ItemSummary `json:"items"`
 	Total int                   `json:"total"`
+}
+
+func (h *Handler) blobTicketTTL() time.Duration {
+	if h.ticketTTL > 0 && h.ticketTTL < ticket.DefaultBlobTTL {
+		return h.ticketTTL
+	}
+	return ticket.DefaultBlobTTL
+}
+
+func blobClaimsForPrincipal(principal identity.Principal) ticket.BlobClaims {
+	return ticket.BlobClaims{
+		UserID:        principal.User.ID,
+		SessionID:     principal.SessionID,
+		PolicyVersion: principal.User.PolicyVersion,
+	}
+}
+
+func (h *Handler) signItemSummary(principal identity.Principal, item *catalog.ItemSummary) {
+	if h.mediaPlane == nil || item == nil {
+		return
+	}
+	claims := blobClaimsForPrincipal(principal)
+	ttl := h.blobTicketTTL()
+	if item.PosterBlobKey != "" {
+		if u, err := h.mediaPlane.SignedImageURL(item.PosterBlobKey, defaultPosterSignWidth, 0, defaultArtworkQuality, claims, ttl); err == nil {
+			item.PosterURL = u
+		}
+	}
+	if item.BackdropBlobKey != "" {
+		if u, err := h.mediaPlane.SignedImageURL(item.BackdropBlobKey, defaultBackdropSignWidth, 0, defaultArtworkQuality, claims, ttl); err == nil {
+			item.BackdropURL = u
+		}
+	}
+}
+
+func (h *Handler) signItemSummaries(principal identity.Principal, items []catalog.ItemSummary) {
+	if h.mediaPlane == nil || len(items) == 0 {
+		return
+	}
+	for i := range items {
+		h.signItemSummary(principal, &items[i])
+	}
+}
+
+func (h *Handler) signItemDetail(principal identity.Principal, detail *catalog.ItemDetail) {
+	if h.mediaPlane == nil || detail == nil {
+		return
+	}
+	h.signItemSummary(principal, &detail.ItemSummary)
+
+	claims := blobClaimsForPrincipal(principal)
+	ttl := h.blobTicketTTL()
+
+	artworkURLs := make(map[string]string, 2)
+	if detail.PosterURL != "" {
+		artworkURLs["poster"] = detail.PosterURL
+	}
+	if detail.BackdropURL != "" {
+		artworkURLs["backdrop"] = detail.BackdropURL
+	}
+	if len(artworkURLs) > 0 {
+		detail.ArtworkURLs = artworkURLs
+	}
+
+	for i := range detail.Entities {
+		if detail.Entities[i].ImageBlobKey != "" {
+			if u, err := h.mediaPlane.SignedImageURL(detail.Entities[i].ImageBlobKey, defaultPortraitSignWidth, 0, defaultArtworkQuality, claims, ttl); err == nil {
+				detail.Entities[i].ImageURL = u
+			}
+		}
+	}
 }
 
 func (h *Handler) handleHome(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
@@ -51,6 +131,9 @@ func (h *Handler) handleHome(w http.ResponseWriter, r *http.Request, principal i
 	if res.Latest == nil {
 		res.Latest = []catalog.ItemSummary{}
 	}
+	h.signItemSummaries(principal, res.Resume)
+	h.signItemSummaries(principal, res.NextUp)
+	h.signItemSummaries(principal, res.Latest)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -92,6 +175,7 @@ func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, pri
 	if items == nil {
 		items = []catalog.ItemSummary{}
 	}
+	h.signItemSummaries(principal, items)
 	writeJSON(w, http.StatusOK, ItemPageResponse{
 		Items:  items,
 		Total:  total,
@@ -119,6 +203,7 @@ func (h *Handler) handleSeriesSeasons(w http.ResponseWriter, r *http.Request, pr
 	if items == nil {
 		items = []catalog.ItemSummary{}
 	}
+	h.signItemSummaries(principal, items)
 	writeJSON(w, http.StatusOK, ItemListResponse{
 		Items: items,
 		Total: len(items),
@@ -152,6 +237,7 @@ func (h *Handler) handleSeriesEpisodes(w http.ResponseWriter, r *http.Request, p
 		if items == nil {
 			items = []catalog.ItemSummary{}
 		}
+		h.signItemSummaries(principal, items)
 		writeJSON(w, http.StatusOK, ItemListResponse{
 			Items: items,
 			Total: len(items),
@@ -183,6 +269,7 @@ func (h *Handler) handleSeriesEpisodes(w http.ResponseWriter, r *http.Request, p
 			episodes = append(episodes, seasonEps...)
 		}
 	}
+	h.signItemSummaries(principal, episodes)
 	writeJSON(w, http.StatusOK, ItemListResponse{
 		Items: episodes,
 		Total: len(episodes),
@@ -205,7 +292,9 @@ func (h *Handler) handleGetItem(w http.ResponseWriter, r *http.Request, principa
 		if errors.Is(err, catalog.ErrNotFound) {
 			sum, sumErr := h.catalog.GetItemSummary(r.Context(), access, itemID)
 			if sumErr == nil {
-				writeJSON(w, http.StatusOK, &catalog.ItemDetail{ItemSummary: sum})
+				det := &catalog.ItemDetail{ItemSummary: sum}
+				h.signItemDetail(principal, det)
+				writeJSON(w, http.StatusOK, det)
 				return
 			}
 			writeCatalogError(w, sumErr)
@@ -214,6 +303,7 @@ func (h *Handler) handleGetItem(w http.ResponseWriter, r *http.Request, principa
 		writeCatalogError(w, err)
 		return
 	}
+	h.signItemDetail(principal, detail)
 	writeJSON(w, http.StatusOK, detail)
 }
 
@@ -246,6 +336,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, principal
 	if items == nil {
 		items = []catalog.ItemSummary{}
 	}
+	h.signItemSummaries(principal, items)
 	writeJSON(w, http.StatusOK, ItemListResponse{
 		Items: items,
 		Total: len(items),

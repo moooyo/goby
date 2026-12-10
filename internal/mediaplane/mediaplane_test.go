@@ -732,15 +732,16 @@ func TestBlobServingImmutableAnd304NotModified(t *testing.T) {
 	}
 	handler := svc.Handler()
 
-	tok, prefix, err := svc.MintBlobTicket(ticket.Claims{
+	tok, _, err := svc.MintScopedBlobTicket(ticket.BlobClaims{
 		UserID:    5,
 		SessionID: 55,
+		BlobKey:   blobKey,
 	}, 10*time.Minute)
 	if err != nil {
-		t.Fatalf("MintBlobTicket: %v", err)
+		t.Fatalf("MintScopedBlobTicket: %v", err)
 	}
-	if prefix != "/media/v1/blobs/" {
-		t.Fatalf("unexpected blob prefix %q", prefix)
+	if !strings.HasPrefix(tok, "b1.") {
+		t.Fatalf("unexpected scoped blob token %q", tok)
 	}
 
 	// 1. First GET returns 200 OK with immutable Cache-Control, ETag, and WebVTT Content-Type.
@@ -779,16 +780,39 @@ func TestBlobServingImmutableAnd304NotModified(t *testing.T) {
 		t.Fatalf("expected immutable Cache-Control on 304, got %q", got)
 	}
 
-	// 3. Missing valid SHA-256 key -> 404; malformed key -> 400.
+	// 3. Replaying blobKey's ticket against another key -> 403 Forbidden.
 	missingKey := strings.Repeat("0", 64)
+	recCross := httptest.NewRecorder()
+	handler.ServeHTTP(recCross, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/"+missingKey+"?ticket="+tok, nil))
+	if recCross.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-blob ticket replay, got %d", recCross.Code)
+	}
+
+	// 4. Scoped ticket for missing valid SHA-256 key -> 404; scoped ticket for malformed key -> 400.
+	missingTok, _, err := svc.MintScopedBlobTicket(ticket.BlobClaims{
+		UserID:    5,
+		SessionID: 55,
+		BlobKey:   missingKey,
+	}, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("MintScopedBlobTicket(missing): %v", err)
+	}
 	rec404 := httptest.NewRecorder()
-	handler.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/"+missingKey+"?ticket="+tok, nil))
+	handler.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/"+missingKey+"?ticket="+missingTok, nil))
 	if rec404.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing blob, got %d", rec404.Code)
 	}
 
+	badKeyTok, _, err := svc.MintScopedBlobTicket(ticket.BlobClaims{
+		UserID:    5,
+		SessionID: 55,
+		BlobKey:   "not-a-sha256",
+	}, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("MintScopedBlobTicket(badKey): %v", err)
+	}
 	rec400 := httptest.NewRecorder()
-	handler.ServeHTTP(rec400, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/not-a-sha256?ticket="+tok, nil))
+	handler.ServeHTTP(rec400, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/not-a-sha256?ticket="+badKeyTok, nil))
 	if rec400.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid blob key, got %d", rec400.Code)
 	}

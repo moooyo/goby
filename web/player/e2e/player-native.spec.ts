@@ -24,7 +24,10 @@ test.describe('Goby Player clean-room native SPA', () => {
     page.on('response', (res) => {
       try {
         const url = new URL(res.url());
-        if (url.pathname.startsWith('/media/v1/blobs/') && (res.status() === 401 || res.status() === 403)) {
+        if (
+          (url.pathname.startsWith('/media/v1/blobs/') || url.pathname.startsWith('/media/v1/images/')) &&
+          (res.status() === 401 || res.status() === 403)
+        ) {
           blobAuthFailures.push({ url: `${url.pathname}${url.search}`, status: res.status() });
         }
         if (url.pathname.startsWith('/media/v1/') && res.status() === 200) {
@@ -48,8 +51,9 @@ test.describe('Goby Player clean-room native SPA', () => {
     await page.getByRole('button', { name: /Sign In/i }).click();
     const loginResponse = await loginResponsePromise;
     expect(loginResponse.status()).toBe(200);
-    const loginBody = (await loginResponse.json()) as { blob_ticket?: string };
-    expect(loginBody.blob_ticket).toBeTruthy();
+    const loginBody = (await loginResponse.json()) as { access_token?: string; blob_ticket?: string };
+    expect(loginBody.access_token).toBeTruthy();
+    expect(loginBody.blob_ticket).toBeUndefined();
 
     await expect(page.locator('.user-pill')).toHaveText(USERNAME);
 

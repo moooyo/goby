@@ -4,7 +4,6 @@
 import { GobyNativeClient, NativeApiError } from '../../../shared/nativeSdk.ts';
 import type {
   AudioTrackDTO,
-  BlobTicketResponse,
   BrowseLibraryOptions,
   CapabilitiesResponse,
   ClientCapability,
@@ -42,7 +41,6 @@ import type {
 export { GobyNativeClient, NativeApiError };
 export type {
   AudioTrackDTO,
-  BlobTicketResponse,
   BrowseLibraryOptions,
   CapabilitiesResponse,
   ClientCapability,
@@ -80,14 +78,11 @@ export type {
 const SESSION_STORAGE_KEY = 'goby.player.native.session.v1';
 const DEVICE_STORAGE_KEY = 'goby.player.device.v1';
 const CLIENT_NAME = 'goby-web-player';
-const BLOB_TICKET_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
 export interface PlayerAuthSession {
   token: string;
   sessionId: number;
   user: NativeUser;
-  blobTicket?: string;
-  blobTicketExpiresAtMs?: number;
 }
 
 interface StorageLike {
@@ -145,11 +140,6 @@ function loadStoredSession(storage: StorageLike | null): PlayerAuthSession | nul
         token: parsed.token,
         sessionId: parsed.sessionId,
         user: parsed.user,
-        blobTicket: typeof parsed.blobTicket === 'string' && parsed.blobTicket.length > 0 ? parsed.blobTicket : undefined,
-        blobTicketExpiresAtMs:
-          typeof parsed.blobTicketExpiresAtMs === 'number' && Number.isFinite(parsed.blobTicketExpiresAtMs)
-            ? parsed.blobTicketExpiresAtMs
-            : undefined,
       };
     }
   } catch {
@@ -163,7 +153,6 @@ export class PlayerApiClient {
   private readonly sdk: GobyNativeClient;
   private readonly storage: StorageLike | null;
   private session: PlayerAuthSession | null;
-  private blobTicketRefresh: Promise<string | null> | null = null;
 
   constructor(baseUrl = '', storage: StorageLike | null = getLocalStorage()) {
     this.storage = storage;
@@ -182,7 +171,6 @@ export class PlayerApiClient {
 
   setSession(next: PlayerAuthSession | null): void {
     this.session = next;
-    this.blobTicketRefresh = null;
     this.sdk.setToken(next?.token ?? null);
     if (next) {
       this.storage?.setItem(SESSION_STORAGE_KEY, JSON.stringify(next));
@@ -199,66 +187,6 @@ export class PlayerApiClient {
     this.setSession(null);
   }
 
-  needsBlobTicketRefresh(nowMs = Date.now()): boolean {
-    if (!this.session) return false;
-    if (!this.session.blobTicket) return true;
-    if (!this.session.blobTicketExpiresAtMs) return false;
-    return this.session.blobTicketExpiresAtMs - nowMs <= BLOB_TICKET_REFRESH_MARGIN_MS;
-  }
-
-  async refreshBlobTicket(signal?: AbortSignal): Promise<string | null> {
-    if (!this.session) return null;
-    if (this.blobTicketRefresh) {
-      return this.blobTicketRefresh;
-    }
-    const tokenAtStart = this.session.token;
-    const req = this.sdk
-      .getBlobTicket(signal)
-      .then((res) => {
-        if (!this.session || this.session.token !== tokenAtStart) {
-          return null;
-        }
-        const updated: PlayerAuthSession = {
-          ...this.session,
-          blobTicket: res.ticket,
-          blobTicketExpiresAtMs: res.expires_at_unix_ms,
-        };
-        this.session = updated;
-        this.storage?.setItem(SESSION_STORAGE_KEY, JSON.stringify(updated));
-        emitSessionChanged();
-        return res.ticket;
-      })
-      .finally(() => {
-        if (this.blobTicketRefresh === req) {
-          this.blobTicketRefresh = null;
-        }
-      });
-    this.blobTicketRefresh = req;
-    return req;
-  }
-
-  blobUrl(blobKey: string | undefined, ticket?: string): string {
-    if (!blobKey) return '';
-    if (ticket) {
-      return this.sdk.blobUrl(blobKey, ticket);
-    }
-    if (this.session) {
-      const now = Date.now();
-      const activeTicket =
-        this.session.blobTicket &&
-        (!this.session.blobTicketExpiresAtMs || this.session.blobTicketExpiresAtMs > now)
-          ? this.session.blobTicket
-          : undefined;
-      if (this.needsBlobTicketRefresh(now)) {
-        void this.refreshBlobTicket().catch(() => {
-          // 401 is handled by the SDK unauthorized handler; transient errors retry on next render/timer.
-        });
-      }
-      return this.sdk.blobUrl(blobKey, activeTicket);
-    }
-    return this.sdk.blobUrl(blobKey);
-  }
-
   resolveMediaUrl(rawUrl: string): string {
     return this.sdk.resolveMediaUrl(rawUrl);
   }
@@ -270,8 +198,6 @@ export class PlayerApiClient {
       token: res.access_token,
       sessionId: res.session_id,
       user: res.user,
-      blobTicket: res.blob_ticket,
-      blobTicketExpiresAtMs: res.blob_ticket_expires_at_unix_ms,
     };
     this.setSession(next);
     return next;
@@ -288,21 +214,13 @@ export class PlayerApiClient {
   async getMe(signal?: AbortSignal): Promise<MeResponse> {
     const me = await this.sdk.getMe(signal);
     if (this.session) {
-      const nextBlobTicket = me.blob_ticket || this.session.blobTicket;
-      const nextBlobExp = me.blob_ticket_expires_at_unix_ms ?? this.session.blobTicketExpiresAtMs;
-      const ticketChanged = nextBlobTicket !== this.session.blobTicket;
       const updated: PlayerAuthSession = {
         ...this.session,
         sessionId: me.session_id,
         user: me.user,
-        blobTicket: nextBlobTicket,
-        blobTicketExpiresAtMs: nextBlobExp,
       };
       this.session = updated;
       this.storage?.setItem(SESSION_STORAGE_KEY, JSON.stringify(updated));
-      if (ticketChanged) {
-        emitSessionChanged();
-      }
     }
     return me;
   }

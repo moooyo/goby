@@ -825,7 +825,7 @@ func TestEmbyImageResizeAndLRU(t *testing.T) {
 	env := newP4EmbyEnv(t)
 	itemHex := idcodec.EncodeHex32(101)
 
-	// 1. Downscale 800x600 PNG to maxWidth=200 -> 200x150 JPEG.
+	// 1. Downscale 800x600 PNG with maxWidth=200 (quantized upward to canonical bucket 240 -> 240x180 JPEG).
 	req := httptest.NewRequest(http.MethodGet, "/emby/Items/"+itemHex+"/Images/Primary?maxWidth=200&quality=75", nil)
 	req.Header.Set("X-Emby-Token", env.aliceToken)
 	rec := httptest.NewRecorder()
@@ -840,8 +840,8 @@ func TestEmbyImageResizeAndLRU(t *testing.T) {
 	if err != nil {
 		t.Fatalf("jpeg.Decode resized: %v", err)
 	}
-	if decoded.Bounds().Dx() != 200 || decoded.Bounds().Dy() != 150 {
-		t.Fatalf("expected 200x150, got %dx%d", decoded.Bounds().Dx(), decoded.Bounds().Dy())
+	if decoded.Bounds().Dx() != 240 || decoded.Bounds().Dy() != 180 {
+		t.Fatalf("expected 240x180 (quantized bucket), got %dx%d", decoded.Bounds().Dx(), decoded.Bounds().Dy())
 	}
 
 	// 2. Concurrent cached hits under -race.

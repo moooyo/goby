@@ -65,10 +65,9 @@ type Config struct {
 // (XML + JSON dual serialization, MediaContainer, Hubs, direct int64 ratingKey,
 // millisecond /:/timeline, and in-process mediaplane delegation with zero 302 redirects).
 type Adapter struct {
-	cfg        Config
-	mux        *http.ServeMux
-	handler    http.Handler
-	photoCache *photoResizeCache
+	cfg     Config
+	mux     *http.ServeMux
+	handler http.Handler
 
 	mu      sync.Mutex
 	started bool
@@ -100,9 +99,8 @@ func NewAdapter(cfg Config) *Adapter {
 	}
 
 	a := &Adapter{
-		cfg:        cfg,
-		mux:        http.NewServeMux(),
-		photoCache: newPhotoResizeCache(photoCacheMaxEntries, photoCacheMaxBytes),
+		cfg: cfg,
+		mux: http.NewServeMux(),
 	}
 	a.registerRoutes()
 	a.handler = a.withPlexHeaders(a.mux)

@@ -37,8 +37,9 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/init.mp4", s.handleTranscodeInit)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/seg/{segment}", s.handleTranscodeSegment)
 
-	// Content-addressed immutable Blobs (artwork, extracted subtitles, ASS fonts)
+	// Content-addressed immutable Blobs & quantized resized Images (per-object scoped b1 tickets)
 	mux.HandleFunc("GET /media/v1/blobs/{blobKey}", s.handleBlob)
+	mux.HandleFunc("GET /media/v1/images/{blobKey}", s.handleImage)
 
 	return mux
 }
@@ -231,12 +232,24 @@ func (s *Service) handleTranscodeSegment(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Service) handleBlob(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.AuthorizeRequest(r); err != nil {
+	blobKey := r.PathValue("blobKey")
+	if _, err := s.AuthorizeBlobRequest(r, blobKey); err != nil {
 		writeError(w, err)
 		return
 	}
-	blobKey := r.PathValue("blobKey")
 	if err := s.ServeBlob(r.Context(), w, r, blobKey); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleImage(w http.ResponseWriter, r *http.Request) {
+	blobKey := r.PathValue("blobKey")
+	if _, err := s.AuthorizeBlobRequest(r, blobKey); err != nil {
+		writeError(w, err)
+		return
+	}
+	req := parseImageQueryRequest(r, blobKey)
+	if err := s.ServeImage(r.Context(), w, r, req); err != nil {
 		writeError(w, err)
 	}
 }

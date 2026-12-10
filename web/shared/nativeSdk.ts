@@ -26,8 +26,6 @@ export interface LoginResponse {
   token_type: string;
   session_id: number;
   user: NativeUser;
-  blob_ticket?: string;
-  blob_ticket_expires_at_unix_ms?: number;
 }
 
 export interface MeResponse {
@@ -36,14 +34,6 @@ export interface MeResponse {
   client_name?: string;
   device_id?: string;
   user: NativeUser;
-  blob_ticket?: string;
-  blob_ticket_expires_at_unix_ms?: number;
-}
-
-export interface BlobTicketResponse {
-  ticket: string;
-  allowed_prefix: string;
-  expires_at_unix_ms: number;
 }
 
 export type ItemKind =
@@ -89,6 +79,8 @@ export interface ItemSummary {
   added_at_unix?: number;
   poster_blob_key?: string;
   backdrop_blob_key?: string;
+  poster_url?: string;
+  backdrop_url?: string;
   duration_ms?: number;
   series_id?: number;
   parent_id?: number;
@@ -156,6 +148,7 @@ export interface EntityCredit {
   character_name?: string;
   sort_order: number;
   image_blob_key?: string;
+  image_url?: string;
 }
 
 export interface MediaMarker {
@@ -174,6 +167,7 @@ export interface ItemDetail extends ItemSummary {
   studios?: string[];
   external_ids?: Record<string, string>;
   ratings?: Record<string, number>;
+  artwork_urls?: Record<string, string>;
   versions?: MediaVersion[];
   entities?: EntityCredit[];
   markers?: MediaMarker[];
@@ -397,13 +391,6 @@ export class GobyNativeClient {
     this.onUnauthorized = handler;
   }
 
-  blobUrl(blobKey: string, ticket?: string): string {
-    const cleanKey = blobKey.trim();
-    if (!cleanKey) return '';
-    const base = `${this.baseUrl}/media/v1/blobs/${encodeURIComponent(cleanKey)}`;
-    return ticket ? `${base}?ticket=${encodeURIComponent(ticket)}` : base;
-  }
-
   resolveMediaUrl(rawUrl: string): string {
     const trimmed = rawUrl.trim();
     if (!trimmed) return '';
@@ -455,10 +442,6 @@ export class GobyNativeClient {
 
   async getMe(signal?: AbortSignal): Promise<MeResponse> {
     return this.request<MeResponse>('GET', '/api/v1/auth/me', undefined, { signal });
-  }
-
-  async getBlobTicket(signal?: AbortSignal): Promise<BlobTicketResponse> {
-    return this.request<BlobTicketResponse>('GET', '/api/v1/media/blob-ticket', undefined, { signal });
   }
 
   async getHome(limit = 20, signal?: AbortSignal): Promise<HomeResponse> {

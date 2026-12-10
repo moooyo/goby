@@ -268,6 +268,9 @@ func cloneItemDetail(src *ItemDetail) *ItemDetail {
 	if src.ExternalIDs != nil {
 		cp.ExternalIDs = maps.Clone(src.ExternalIDs)
 	}
+	if src.ArtworkURLs != nil {
+		cp.ArtworkURLs = maps.Clone(src.ArtworkURLs)
+	}
 	if src.Ratings != nil {
 		cp.Ratings = maps.Clone(src.Ratings)
 	}

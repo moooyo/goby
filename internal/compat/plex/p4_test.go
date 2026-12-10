@@ -427,7 +427,7 @@ func TestPlexUniversalTranscodePingStopAndPhotoTranscode(t *testing.T) {
 		t.Fatalf("expected ReleaseSession(%d), got %v", env.aliceSessionID, gotReleased)
 	}
 
-	// 3. /photo/:/transcode downscales 800x600 poster to 200x150 JPEG.
+	// 3. /photo/:/transcode downscales 800x600 poster with width=200&height=200 (quantized to canonical 240 bucket -> 240x180 JPEG).
 	photoURL := "/photo/:/transcode?width=200&height=200&url=" + url.QueryEscape("/library/metadata/101/thumb/1700000")
 	req = httptest.NewRequest(http.MethodGet, photoURL, nil)
 	req.Header.Set("X-Plex-Token", env.aliceToken)
@@ -443,8 +443,8 @@ func TestPlexUniversalTranscodePingStopAndPhotoTranscode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("jpeg.Decode: %v", err)
 	}
-	if img.Bounds().Dx() != 200 || img.Bounds().Dy() != 150 {
-		t.Fatalf("expected 200x150, got %dx%d", img.Bounds().Dx(), img.Bounds().Dy())
+	if img.Bounds().Dx() != 240 || img.Bounds().Dy() != 180 {
+		t.Fatalf("expected 240x180 (quantized bucket), got %dx%d", img.Bounds().Dx(), img.Bounds().Dy())
 	}
 
 	// 4. /photo/:/transcode rejects SSRF / non-metadata URLs with 400.

@@ -6,6 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -124,10 +128,28 @@ type testEnv struct {
 	workers     *compute.WorkerRegistry
 	workerAuth  *workerwire.Authenticator
 	diagnostics *playback.DecisionLog
-	mux         *http.ServeMux
-	subBlobKey  string
-	movieBytes  []byte
-	subBytes    []byte
+	mux              *http.ServeMux
+	subBlobKey       string
+	posterBlobKey    string
+	backdropBlobKey  string
+	secretPosterKey  string
+	movieBytes       []byte
+	subBytes         []byte
+}
+
+func makeSyntheticPNG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
 }
 
 func setupTestEnv(t *testing.T) *testEnv {
@@ -182,6 +204,18 @@ func setupTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("put subtitle blob: %v", err)
 	}
+	posterBlobKey, _, err := blobStore.Put(context.Background(), bytes.NewReader(makeSyntheticPNG(t, 800, 1200, color.RGBA{R: 30, G: 90, B: 180, A: 255})))
+	if err != nil {
+		t.Fatalf("put poster blob: %v", err)
+	}
+	backdropBlobKey, _, err := blobStore.Put(context.Background(), bytes.NewReader(makeSyntheticPNG(t, 1920, 1080, color.RGBA{R: 20, G: 30, B: 60, A: 255})))
+	if err != nil {
+		t.Fatalf("put backdrop blob: %v", err)
+	}
+	secretPosterKey, _, err := blobStore.Put(context.Background(), bytes.NewReader(makeSyntheticPNG(t, 800, 1200, color.RGBA{R: 200, G: 20, B: 40, A: 255})))
+	if err != nil {
+		t.Fatalf("put secret poster blob: %v", err)
+	}
 
 	catRepo := newStubCatalogRepo()
 	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1}
@@ -189,14 +223,16 @@ func setupTestEnv(t *testing.T) *testEnv {
 	catRepo.libs[3] = catalog.LibraryView{ID: 3, Name: "Restricted", Kind: catalog.LibraryKindMovie, ItemCount: 1}
 
 	movieSummary := catalog.ItemSummary{
-		ID:          101,
-		LibraryID:   1,
-		Kind:        catalog.KindMovie,
-		Title:       "Arrival",
-		SortTitle:   "Arrival",
-		ReleaseYear: 2016,
-		AddedAtUnix: now.Add(-time.Hour).UnixMilli(),
-		DurationMS:  7_000_000,
+		ID:              101,
+		LibraryID:       1,
+		Kind:            catalog.KindMovie,
+		Title:           "Arrival",
+		SortTitle:       "Arrival",
+		ReleaseYear:     2016,
+		AddedAtUnix:     now.Add(-time.Hour).UnixMilli(),
+		PosterBlobKey:   posterBlobKey,
+		BackdropBlobKey: backdropBlobKey,
+		DurationMS:      7_000_000,
 	}
 	catRepo.shards[1] = []catalog.ItemSummary{movieSummary}
 	catRepo.details[101] = &catalog.ItemDetail{
@@ -265,7 +301,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 	ep2 := catalog.ItemSummary{ID: 203, LibraryID: 2, Kind: catalog.KindEpisode, Title: "Episode 2", SortTitle: "Episode 02", SeriesID: 200, ParentID: 201, GroupNum: 1, ItemNum: 2, DurationMS: 2_700_000, AddedAtUnix: now.Add(-80 * time.Minute).UnixMilli()}
 	catRepo.shards[2] = []catalog.ItemSummary{seriesSummary, seasonSummary, ep1, ep2}
 	catRepo.shards[3] = []catalog.ItemSummary{
-		{ID: 301, LibraryID: 3, Kind: catalog.KindMovie, Title: "Secret Vault", SortTitle: "Secret Vault", AddedAtUnix: now.UnixMilli()},
+		{ID: 301, LibraryID: 3, Kind: catalog.KindMovie, Title: "Secret Vault", SortTitle: "Secret Vault", PosterBlobKey: secretPosterKey, AddedAtUnix: now.UnixMilli()},
 	}
 
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
@@ -357,10 +393,13 @@ func setupTestEnv(t *testing.T) *testEnv {
 		workers:     workers,
 		workerAuth:  workerAuth,
 		diagnostics: diagnostics,
-		mux:         rootMux,
-		subBlobKey:  subBlobKey,
-		movieBytes:  movieBytes,
-		subBytes:    subBytes,
+		mux:             rootMux,
+		subBlobKey:      subBlobKey,
+		posterBlobKey:   posterBlobKey,
+		backdropBlobKey: backdropBlobKey,
+		secretPosterKey: secretPosterKey,
+		movieBytes:      movieBytes,
+		subBytes:        subBytes,
 	}
 }
 
@@ -836,10 +875,10 @@ func TestWorkerControlPlaneMutualHMAC(t *testing.T) {
 	}
 }
 
-func TestBlobTicketAuthorizesBlobsRejectsAssetsAndRevokes(t *testing.T) {
+func TestScopedBlobTicketsEnforceObjectScopeAndRevocation(t *testing.T) {
 	env := setupTestEnv(t)
 
-	// 1. Login returns a scoped read-only blob_ticket immediately (0 extra RTT).
+	// 1. Login & /auth/me do NOT emit wildcard global blob_ticket, and /api/v1/media/blob-ticket is gone.
 	loginRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
 		"username":    "alice",
 		"password":    "secret123",
@@ -849,77 +888,134 @@ func TestBlobTicketAuthorizesBlobsRejectsAssetsAndRevokes(t *testing.T) {
 	if loginRec.Code != http.StatusOK {
 		t.Fatalf("login status=%d body=%s", loginRec.Code, loginRec.Body.String())
 	}
+	if strings.Contains(loginRec.Body.String(), "blob_ticket") {
+		t.Fatalf("login response must not contain global blob_ticket: %s", loginRec.Body.String())
+	}
 	var loginResp apiv1.LoginResponse
 	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil {
 		t.Fatalf("decode login: %v", err)
 	}
-	if loginResp.BlobTicket == "" || loginResp.BlobTicketExpiresAtUnixMS <= env.now.UnixMilli() {
-		t.Fatalf("expected valid blob_ticket in login response, got %+v", loginResp)
-	}
 
-	// 2. GET /api/v1/auth/me also includes blob_ticket for page reload refresh.
 	meRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/auth/me", loginResp.AccessToken, nil)
 	if meRec.Code != http.StatusOK {
 		t.Fatalf("me status=%d body=%s", meRec.Code, meRec.Body.String())
 	}
-	var meResp apiv1.MeResponse
-	if err := json.Unmarshal(meRec.Body.Bytes(), &meResp); err != nil {
-		t.Fatalf("decode me: %v", err)
-	}
-	if meResp.BlobTicket == "" || meResp.BlobTicketExpiresAtUnixMS <= env.now.UnixMilli() {
-		t.Fatalf("expected valid blob_ticket in /auth/me response, got %+v", meResp)
+	if strings.Contains(meRec.Body.String(), "blob_ticket") {
+		t.Fatalf("/auth/me response must not contain global blob_ticket: %s", meRec.Body.String())
 	}
 
-	// 3. Dedicated GET /api/v1/media/blob-ticket endpoint mints a fresh /media/v1/blobs/ ticket.
-	btRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/media/blob-ticket", loginResp.AccessToken, nil)
-	if btRec.Code != http.StatusOK {
-		t.Fatalf("blob-ticket status=%d body=%s", btRec.Code, btRec.Body.String())
-	}
-	var btResp apiv1.BlobTicketResponse
-	if err := json.Unmarshal(btRec.Body.Bytes(), &btResp); err != nil {
-		t.Fatalf("decode blob-ticket: %v", err)
-	}
-	if btResp.Ticket == "" || btResp.AllowedPrefix != "/media/v1/blobs/" || btResp.ExpiresAtUnixMS <= env.now.UnixMilli() {
-		t.Fatalf("unexpected blob-ticket response: %+v", btResp)
+	removedRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/media/blob-ticket", loginResp.AccessToken, nil)
+	if removedRec.Code != http.StatusNotFound {
+		t.Fatalf("removed /api/v1/media/blob-ticket status = %d, want 404", removedRec.Code)
 	}
 
-	// 4. Unsigned /media/v1/blobs/{key} returns 401 Unauthorized.
-	unsignedBlob := httptest.NewRecorder()
-	env.mux.ServeHTTP(unsignedBlob, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/"+env.subBlobKey, nil))
-	if unsignedBlob.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for unsigned blob request, got %d", unsignedBlob.Code)
+	// 2. Catalog endpoints return pre-signed object-scoped poster_url / backdrop_url / artwork_urls.
+	homeRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/home", loginResp.AccessToken, nil)
+	if homeRec.Code != http.StatusOK {
+		t.Fatalf("home status=%d body=%s", homeRec.Code, homeRec.Body.String())
 	}
-
-	// 5. Signed /media/v1/blobs/{key}?ticket=<blob_ticket> returns 200 with exact blob bytes.
-	for _, tok := range []string{loginResp.BlobTicket, meResp.BlobTicket, btResp.Ticket} {
-		rec := httptest.NewRecorder()
-		env.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/"+env.subBlobKey+"?ticket="+tok, nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 for signed blob request, got %d body=%q", rec.Code, rec.Body.String())
-		}
-		if !bytes.Equal(rec.Body.Bytes(), env.subBytes) {
-			t.Fatalf("blob body mismatch: got %q want %q", rec.Body.String(), string(env.subBytes))
+	var homeResp catalog.HomeResult
+	if err := json.Unmarshal(homeRec.Body.Bytes(), &homeResp); err != nil {
+		t.Fatalf("decode home: %v", err)
+	}
+	var arrivalSummary *catalog.ItemSummary
+	for i := range homeResp.Latest {
+		if homeResp.Latest[i].ID == 101 {
+			arrivalSummary = &homeResp.Latest[i]
+			break
 		}
 	}
+	if arrivalSummary == nil {
+		t.Fatalf("expected Arrival (101) in home.latest")
+	}
+	if !strings.HasPrefix(arrivalSummary.PosterURL, "/media/v1/images/"+env.posterBlobKey+"?w=480&q=85&ticket=b1.") {
+		t.Fatalf("unexpected home poster_url: %q", arrivalSummary.PosterURL)
+	}
+	if !strings.HasPrefix(arrivalSummary.BackdropURL, "/media/v1/images/"+env.backdropBlobKey+"?w=1920&q=85&ticket=b1.") {
+		t.Fatalf("unexpected home backdrop_url: %q", arrivalSummary.BackdropURL)
+	}
 
-	// 6. Blob ticket MUST be rejected with 403 Forbidden on non-blob paths (including asset ID 1 and 1001).
-	for _, assetPath := range []string{"/media/v1/assets/1/direct", "/media/v1/assets/1001/direct"} {
+	detailRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/items/101", loginResp.AccessToken, nil)
+	if detailRec.Code != http.StatusOK {
+		t.Fatalf("item detail status=%d body=%s", detailRec.Code, detailRec.Body.String())
+	}
+	var detail catalog.ItemDetail
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	if detail.ArtworkURLs["poster"] != arrivalSummary.PosterURL || detail.ArtworkURLs["backdrop"] != arrivalSummary.BackdropURL {
+		t.Fatalf("detail artwork_urls mismatch: got %+v", detail.ArtworkURLs)
+	}
+
+	// 3. Unsigned /media/v1/blobs/{key} and /media/v1/images/{key} return 401 Unauthorized.
+	for _, path := range []string{"/media/v1/blobs/" + env.posterBlobKey, "/media/v1/images/" + env.posterBlobKey + "?w=480"} {
 		rec := httptest.NewRecorder()
-		env.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, assetPath+"?ticket="+btResp.Ticket, nil))
+		env.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for unsigned %s, got %d", path, rec.Code)
+		}
+	}
+
+	// 4. Fetching Arrival's signed PosterURL returns 200 OK with resized 480x720 JPEG.
+	posterRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(posterRec, httptest.NewRequest(http.MethodGet, arrivalSummary.PosterURL, nil))
+	if posterRec.Code != http.StatusOK {
+		t.Fatalf("GET signed poster_url status=%d body=%q", posterRec.Code, posterRec.Body.String())
+	}
+	if ct := posterRec.Header().Get("Content-Type"); ct != "image/jpeg" {
+		t.Fatalf("expected image/jpeg, got %q", ct)
+	}
+	decoded, err := jpeg.Decode(bytes.NewReader(posterRec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("jpeg.Decode poster: %v", err)
+	}
+	if decoded.Bounds().Dx() != 480 || decoded.Bounds().Dy() != 720 {
+		t.Fatalf("poster bounds = %dx%d, want 480x720", decoded.Bounds().Dx(), decoded.Bounds().Dy())
+	}
+
+	// 5. Cross-library / cross-object attack: swapping posterBlobKey -> secretPosterKey (Library 3)
+	// while keeping Arrival's ?ticket= MUST return 403 Forbidden on BOTH /blobs/ and /images/!
+	_, rawQuery, _ := strings.Cut(arrivalSummary.PosterURL, "?")
+	posterTok := ticket.ExtractQueryParam(rawQuery, ticket.QueryParam)
+	if posterTok == "" {
+		t.Fatalf("missing ticket param in %q", arrivalSummary.PosterURL)
+	}
+	for _, attackURL := range []string{
+		"/media/v1/blobs/" + env.secretPosterKey + "?ticket=" + posterTok,
+		"/media/v1/images/" + env.secretPosterKey + "?w=480&q=85&ticket=" + posterTok,
+		"/media/v1/blobs/" + env.backdropBlobKey + "?ticket=" + posterTok,
+		"/media/v1/images/" + env.backdropBlobKey + "?w=480&q=85&ticket=" + posterTok,
+	} {
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, attackURL, nil))
 		if rec.Code != http.StatusForbidden {
-			t.Fatalf("expected 403 when using blob ticket on %s, got %d", assetPath, rec.Code)
+			t.Fatalf("cross-object replay %s status=%d, want 403", attackURL, rec.Code)
 		}
 	}
 
-	// 7. Revoking the session via logout immediately invalidates the blob ticket (401).
+	// 6. Scoped b1 blob ticket MUST be rejected on non-blob asset routes.
+	for _, assetPath := range []string{"/media/v1/assets/1/direct", "/media/v1/assets/501/direct"} {
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, assetPath+"?ticket="+posterTok, nil))
+		if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 401/403 when using b1 blob ticket on %s, got %d", assetPath, rec.Code)
+		}
+	}
+
+	// 7. Revoking Alice's session via logout immediately invalidates the scoped b1 ticket (401).
 	logoutRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/auth/logout", loginResp.AccessToken, nil)
 	if logoutRec.Code != http.StatusNoContent {
 		t.Fatalf("logout status=%d", logoutRec.Code)
 	}
-	revokedBlob := httptest.NewRecorder()
-	env.mux.ServeHTTP(revokedBlob, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/"+env.subBlobKey+"?ticket="+btResp.Ticket, nil))
-	if revokedBlob.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for blob ticket after session revocation, got %d", revokedBlob.Code)
+	for _, revokedURL := range []string{
+		arrivalSummary.PosterURL,
+		"/media/v1/blobs/" + env.posterBlobKey + "?ticket=" + posterTok,
+	} {
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, revokedURL, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 after session revocation for %s, got %d", revokedURL, rec.Code)
+		}
 	}
 }
 

@@ -642,15 +642,15 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 		t.Fatalf("subtitle bytes mismatch: got %q, want %q", gotSub, subVTT)
 	}
 
-	// Verify direct /media/v1/blobs/{key}?ticket=... keeps working too.
-	blobTok, _, err := mpSvc.MintBlobTicket(ticket.Claims{
+	// Verify direct /media/v1/blobs/{key}?ticket=... keeps working with scoped b1 tickets.
+	blobTok, _, err := mpSvc.MintScopedBlobTicket(ticket.BlobClaims{
 		UserID:        user.ID,
 		SessionID:     1,
-		AssetID:       1,
 		PolicyVersion: user.PolicyVersion,
+		BlobKey:       subKey,
 	}, time.Minute)
 	if err != nil {
-		t.Fatalf("MintBlobTicket: %v", err)
+		t.Fatalf("MintScopedBlobTicket: %v", err)
 	}
 	resp = doReq(http.MethodGet, "/media/v1/blobs/"+subKey+"?ticket="+blobTok, nil, nil)
 	if resp.StatusCode != http.StatusOK {
@@ -2168,14 +2168,15 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 		t.Fatalf("Alice fetching allowed image via api_key = (%d, %q), want (200, pubPoster)", rec.Code, rec.Body.String())
 	}
 
-	// Valid signed blob ticket authenticates the user and STILL enforces library RBAC!
-	aliceTicket, _, err := mpSvc.MintBlobTicket(ticket.Claims{
+	// Valid object-scoped blob ticket authenticates the user and STILL enforces library RBAC + object scope!
+	aliceTicket, _, err := mpSvc.MintScopedBlobTicket(ticket.BlobClaims{
 		UserID:        alice.ID,
 		SessionID:     aliceP1.SessionID,
 		PolicyVersion: alice.PolicyVersion,
+		BlobKey:       pubPosterKey,
 	}, 5*time.Minute)
 	if err != nil {
-		t.Fatalf("MintBlobTicket(alice): %v", err)
+		t.Fatalf("MintScopedBlobTicket(alice): %v", err)
 	}
 	rec = doReq(http.MethodGet, "/emby/Items/"+pubHex+"/Images/Primary?ticket="+aliceTicket, "")
 	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), pubPoster) {

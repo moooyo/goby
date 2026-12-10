@@ -82,8 +82,7 @@ type Adapter struct {
 	releaseSession func(sessionID int64)
 	now            func() time.Time
 
-	handler  http.Handler
-	imgCache *imageResizeCache
+	handler http.Handler
 
 	// Emby-local remote-control capability and command tracking (never enters Core).
 	remoteMu   sync.RWMutex
@@ -165,7 +164,6 @@ func NewAdapter(cfg Config) *Adapter {
 		diagnostics:       cfg.Diagnostics,
 		releaseSession:    cfg.ReleaseSession,
 		now:               nowFn,
-		imgCache:          newImageResizeCache(imageCacheMaxEntries, imageCacheMaxBytes),
 		remoteCaps:        make(map[int64]sessionCapabilities),
 		wsConns:           make(map[int64]map[*wsConn]struct{}),
 	}

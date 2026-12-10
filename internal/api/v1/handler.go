@@ -106,7 +106,6 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/login", h.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", h.withAuth(h.handleLogout))
 	mux.HandleFunc("GET /api/v1/auth/me", h.withAuth(h.handleMe))
-	mux.HandleFunc("GET /api/v1/media/blob-ticket", h.withAuth(h.handleBlobTicket))
 
 	// Catalog & Search (all timestamps/durations in ms, IDs as int64)
 	mux.HandleFunc("GET /api/v1/home", h.withAuth(h.handleHome))

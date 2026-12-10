@@ -387,7 +387,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 
 	audioTracks := make([]AudioTrackDTO, 0)
 	subTracks := make([]SubtitleTrackDTO, 0)
-	needsBlobTicket := false
+	blobClaims := blobClaimsForPrincipal(principal)
 	for _, st := range asset.Streams {
 		switch strings.ToLower(strings.TrimSpace(st.Kind)) {
 		case "audio":
@@ -402,10 +402,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 				IsDefault:     st.IsDefault,
 			})
 		case "subtitle":
-			if st.BlobKey != "" {
-				needsBlobTicket = true
-			}
-			subTracks = append(subTracks, SubtitleTrackDTO{
+			subDTO := SubtitleTrackDTO{
 				Index:      int(st.StreamIndex),
 				Codec:      st.Codec,
 				Language:   st.Language,
@@ -414,11 +411,17 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 				IsForced:   st.IsForced,
 				IsExternal: st.IsExternal,
 				BlobKey:    st.BlobKey,
-			})
+			}
+			if st.BlobKey != "" {
+				if signedURL, bErr := h.mediaPlane.SignedBlobURL(st.BlobKey, blobClaims, h.ticketTTL); bErr == nil {
+					subDTO.URL = signedURL
+				}
+			}
+			subTracks = append(subTracks, subDTO)
 		}
 	}
 
-	fontBlobKeys := make([]string, 0, len(asset.Attachments))
+	var fontURLs []string
 	seenFontBlobs := make(map[string]struct{}, len(asset.Attachments))
 	for _, att := range asset.Attachments {
 		if att.BlobKey == "" || !isFontAttachment(att.Filename, att.MimeType) {
@@ -428,40 +431,8 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 			continue
 		}
 		seenFontBlobs[att.BlobKey] = struct{}{}
-		fontBlobKeys = append(fontBlobKeys, att.BlobKey)
-		needsBlobTicket = true
-	}
-
-	var fontURLs []string
-	if needsBlobTicket {
-		blobClaims := ticket.Claims{
-			UserID:        principal.User.ID,
-			SessionID:     principal.SessionID,
-			AssetID:       asset.ID,
-			MediaRevision: asset.MediaRevision,
-			PolicyVersion: principal.User.PolicyVersion,
-			AllowedPrefix: "/media/v1/blobs/",
-		}
-		if blobTok, _, bErr := h.mediaPlane.MintBlobTicket(blobClaims, h.ticketTTL); bErr == nil {
-			for i := range subTracks {
-				if subTracks[i].BlobKey != "" {
-					subTracks[i].URL = fmt.Sprintf("/media/v1/blobs/%s?%s=%s",
-						url.PathEscape(subTracks[i].BlobKey),
-						ticket.QueryParam,
-						url.QueryEscape(blobTok),
-					)
-				}
-			}
-			if len(fontBlobKeys) > 0 {
-				fontURLs = make([]string, 0, len(fontBlobKeys))
-				for _, key := range fontBlobKeys {
-					fontURLs = append(fontURLs, fmt.Sprintf("/media/v1/blobs/%s?%s=%s",
-						url.PathEscape(key),
-						ticket.QueryParam,
-						url.QueryEscape(blobTok),
-					))
-				}
-			}
+		if signedURL, bErr := h.mediaPlane.SignedBlobURL(att.BlobKey, blobClaims, h.ticketTTL); bErr == nil {
+			fontURLs = append(fontURLs, signedURL)
 		}
 	}
 

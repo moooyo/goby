@@ -201,9 +201,11 @@ export function DetailPage({
     detail.kind === 'series'
       ? episodes.find((ep) => !ep.user_state?.watched) ?? episodes[0]
       : undefined;
-  const rawPosterSrc = detail.poster_blob_key ? api.blobUrl(detail.poster_blob_key) : '';
+  const rawPosterUrl = detail.artwork_urls?.poster || detail.poster_url || '';
+  const rawPosterSrc = rawPosterUrl ? api.resolveMediaUrl(rawPosterUrl) : '';
   const posterSrc = rawPosterSrc && failedPosterSrc !== rawPosterSrc ? rawPosterSrc : '';
-  const backdropSrc = detail.backdrop_blob_key ? api.blobUrl(detail.backdrop_blob_key) : '';
+  const rawBackdropUrl = detail.artwork_urls?.backdrop || detail.backdrop_url || '';
+  const backdropSrc = rawBackdropUrl ? api.resolveMediaUrl(rawBackdropUrl) : '';
   const versions = detail.versions ?? [];
   const selectedVersion =
     versions.find((v) => v.id === selectedVersionId) ?? defaultVersion(detail);

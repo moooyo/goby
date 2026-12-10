@@ -95,8 +95,6 @@ test('PlayerApiClient exercises all native /api/v1 endpoints with Bearer auth an
           token_type: 'Bearer',
           session_id: 99,
           user: SAMPLE_USER,
-          blob_ticket: 'blob-login-tok',
-          blob_ticket_expires_at_unix_ms: Date.now() + 6 * 60 * 60 * 1000,
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
@@ -108,8 +106,6 @@ test('PlayerApiClient exercises all native /api/v1 endpoints with Bearer auth an
           protocol: 'native',
           client_name: 'goby-web-player',
           user: SAMPLE_USER,
-          blob_ticket: 'blob-me-tok',
-          blob_ticket_expires_at_unix_ms: Date.now() + 6 * 60 * 60 * 1000,
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
@@ -151,6 +147,12 @@ test('PlayerApiClient exercises all native /api/v1 endpoints with Bearer auth an
         kind: 'movie',
         title: 'Arrival',
         sort_title: 'arrival',
+        poster_url: '/media/v1/images/poster-sha256?w=480&q=85&ticket=b1.poster-tok',
+        backdrop_url: '/media/v1/images/backdrop-sha256?w=1920&q=85&ticket=b1.backdrop-tok',
+        artwork_urls: {
+          poster: '/media/v1/images/poster-sha256?w=480&q=85&ticket=b1.poster-tok',
+          backdrop: '/media/v1/images/backdrop-sha256?w=1920&q=85&ticket=b1.backdrop-tok',
+        },
         duration_ms: 6_960_000,
         user_state: {
           watched: false,
@@ -263,19 +265,10 @@ test('PlayerApiClient exercises all native /api/v1 endpoints with Bearer auth an
     const session = await client.login('alice', 'secret');
     assert.equal(session.token, 'tok-native-123');
     assert.equal(session.sessionId, 99);
-    assert.equal(session.blobTicket, 'blob-login-tok');
     assert.equal(client.getSession()?.user.username, 'alice');
-    assert.equal(
-      client.blobUrl('poster-sha256'),
-      'https://goby.example/media/v1/blobs/poster-sha256?ticket=blob-login-tok',
-    );
 
     const me = await client.getMe();
     assert.equal(me.user.id, 7);
-    assert.equal(
-      client.blobUrl('poster-sha256'),
-      'https://goby.example/media/v1/blobs/poster-sha256?ticket=blob-me-tok',
-    );
 
     const home = await client.getHome(16);
     assert.equal(home.views.length, 1);
@@ -285,6 +278,14 @@ test('PlayerApiClient exercises all native /api/v1 endpoints with Bearer auth an
     await client.getSeriesEpisodes(50, 501);
     const detail = await client.getItem(42);
     assert.equal(detail.duration_ms, 6_960_000);
+    assert.equal(
+      client.resolveMediaUrl(detail.poster_url!),
+      'https://goby.example/media/v1/images/poster-sha256?w=480&q=85&ticket=b1.poster-tok',
+    );
+    assert.equal(
+      client.resolveMediaUrl(detail.artwork_urls!.backdrop),
+      'https://goby.example/media/v1/images/backdrop-sha256?w=1920&q=85&ticket=b1.backdrop-tok',
+    );
 
     await client.search('arrival', { kinds: ['movie'], limit: 12 });
     const caps = await client.getPlaybackCapabilities();
@@ -336,12 +337,15 @@ test('media URL helpers enforce /media/v1/ origin boundaries and clear session o
   const storage = new MemoryStorage();
   const client = new PlayerApiClient('https://goby.example', storage);
 
-  assert.equal(client.blobUrl('sha256-abc'), 'https://goby.example/media/v1/blobs/sha256-abc');
   assert.equal(
-    client.blobUrl('sha256-abc', 't1'),
-    'https://goby.example/media/v1/blobs/sha256-abc?ticket=t1',
+    client.resolveMediaUrl('/media/v1/images/sha256-abc?w=480&q=85&ticket=b1.t1'),
+    'https://goby.example/media/v1/images/sha256-abc?w=480&q=85&ticket=b1.t1',
   );
-  assert.equal(client.blobUrl(undefined), '');
+  assert.equal(
+    client.resolveMediaUrl('/media/v1/blobs/sha256-abc?ticket=b1.t1'),
+    'https://goby.example/media/v1/blobs/sha256-abc?ticket=b1.t1',
+  );
+  assert.equal(client.resolveMediaUrl(''), '');
 
   assert.throws(
     () => client.resolveMediaUrl('https://evil.example/media/v1/assets/1/direct?ticket=x'),
@@ -365,60 +369,6 @@ test('media URL helpers enforce /media/v1/ origin boundaries and clear session o
       (err: unknown) => err instanceof NativeApiError && err.status === 401 && err.code === 'unauthorized',
     );
     assert.equal(client.getSession(), null);
-  });
-});
-
-test('PlayerApiClient coalesces near-expiry blob ticket refreshes and preserves explicit ticket overrides', async () => {
-  let refreshCalls = 0;
-  const mockFetch = (async (input: RequestInfo | URL) => {
-    const urlStr = input instanceof URL ? input.href : typeof input === 'string' ? input : input.url;
-    const parsed = new URL(urlStr);
-    if (parsed.pathname === '/api/v1/media/blob-ticket') {
-      refreshCalls++;
-      return new Response(
-        JSON.stringify({
-          ticket: 'blob-refreshed-tok',
-          allowed_prefix: '/media/v1/blobs/',
-          expires_at_unix_ms: Date.now() + 6 * 60 * 60 * 1000,
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      );
-    }
-    return new Response('Not Found', { status: 404 });
-  }) as typeof fetch;
-
-  await withMockFetch(mockFetch, async () => {
-    const storage = new MemoryStorage();
-    const client = new PlayerApiClient('https://goby.example', storage);
-    client.setSession({
-      token: 'tok-1',
-      sessionId: 11,
-      user: SAMPLE_USER,
-      blobTicket: 'blob-expiring-soon',
-      blobTicketExpiresAtMs: Date.now() + 60_000, // within 5-minute refresh margin
-    });
-
-    // Multiple rapid poster renders must trigger only a single coalesced refresh.
-    assert.equal(
-      client.blobUrl('poster-1'),
-      'https://goby.example/media/v1/blobs/poster-1?ticket=blob-expiring-soon',
-    );
-    assert.equal(
-      client.blobUrl('poster-2'),
-      'https://goby.example/media/v1/blobs/poster-2?ticket=blob-expiring-soon',
-    );
-    assert.equal(
-      client.blobUrl('poster-3', 'explicit-tok'),
-      'https://goby.example/media/v1/blobs/poster-3?ticket=explicit-tok',
-    );
-
-    const refreshed = await client.refreshBlobTicket();
-    assert.equal(refreshed, 'blob-refreshed-tok');
-    assert.equal(refreshCalls, 1);
-    assert.equal(
-      client.blobUrl('poster-1'),
-      'https://goby.example/media/v1/blobs/poster-1?ticket=blob-refreshed-tok',
-    );
   });
 });
 

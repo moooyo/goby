@@ -49,7 +49,7 @@ paths:
   /api/v1/auth/me:
     get:
       operationId: getCurrentUser
-      summary: Return authenticated principal, normalized RBAC policy, and refreshed blob ticket
+      summary: Return authenticated principal and normalized RBAC policy
       responses:
         '200':
           description: Current user
@@ -57,17 +57,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MeResponse'
-  /api/v1/media/blob-ticket:
-    get:
-      operationId: mintBlobTicket
-      summary: Mint a scoped read-only capability ticket authorizing GET /media/v1/blobs/{blobKey}
-      responses:
-        '200':
-          description: Scoped blob capability ticket
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/BlobTicketResponse'
   /api/v1/home:
     get:
       operationId: getHome
@@ -577,7 +566,7 @@ paths:
   /media/v1/blobs/{blobKey}:
     get:
       operationId: serveBlob
-      summary: Immutable SHA-256 content-addressed artwork, subtitle, or deduplicated ASS font delivery
+      summary: Immutable SHA-256 content-addressed artwork, subtitle, or deduplicated ASS font delivery authorized by an object-scoped b1 blob ticket
       security:
         - MediaTicketQuery: []
       parameters:
@@ -591,6 +580,56 @@ paths:
           description: Immutable blob payload
         '304':
           description: Not modified
+        '401':
+          description: Missing, invalid, expired, or revoked blob ticket
+        '403':
+          description: Blob ticket scope mismatch for target blobKey
+  /media/v1/images/{blobKey}:
+    get:
+      operationId: serveImage
+      summary: Quantized on-demand artwork resize and immutable delivery authorized by an object-scoped b1 blob ticket
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: blobKey
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: w
+          in: query
+          required: false
+          description: Target maximum width (snapped upward to canonical ladder [240, 360, 480, 720, 1080, 1920])
+          schema:
+            type: integer
+        - name: h
+          in: query
+          required: false
+          description: Target maximum height (snapped upward to canonical ladder [240, 360, 480, 720, 1080, 1920])
+          schema:
+            type: integer
+        - name: q
+          in: query
+          required: false
+          description: JPEG quality (snapped to [75, 85, 90], default 85)
+          schema:
+            type: integer
+        - name: fmt
+          in: query
+          required: false
+          description: Output image format (jpeg or png)
+          schema:
+            type: string
+            enum: [jpeg, png]
+      responses:
+        '200':
+          description: Quantized resized or passthrough immutable image payload
+        '304':
+          description: Not modified
+        '401':
+          description: Missing, invalid, expired, or revoked blob ticket
+        '403':
+          description: Blob ticket scope mismatch for target blobKey
 components:
   securitySchemes:
     BearerAuth:
@@ -686,11 +725,6 @@ components:
           format: int64
         user:
           $ref: '#/components/schemas/User'
-        blob_ticket:
-          type: string
-        blob_ticket_expires_at_unix_ms:
-          type: integer
-          format: int64
     MeResponse:
       type: object
       required: [session_id, protocol, user]
@@ -706,23 +740,6 @@ components:
           type: string
         user:
           $ref: '#/components/schemas/User'
-        blob_ticket:
-          type: string
-        blob_ticket_expires_at_unix_ms:
-          type: integer
-          format: int64
-    BlobTicketResponse:
-      type: object
-      required: [ticket, allowed_prefix, expires_at_unix_ms]
-      properties:
-        ticket:
-          type: string
-        allowed_prefix:
-          type: string
-          example: /media/v1/blobs/
-        expires_at_unix_ms:
-          type: integer
-          format: int64
     ItemSummary:
       type: object
       properties:
@@ -741,6 +758,12 @@ components:
         release_year:
           type: integer
           nullable: true
+        poster_url:
+          type: string
+          description: Pre-signed object-scoped /media/v1/images/{blobKey} poster URL
+        backdrop_url:
+          type: string
+          description: Pre-signed object-scoped /media/v1/images/{blobKey} backdrop URL
     ItemDetail:
       type: object
       properties:
@@ -756,6 +779,15 @@ components:
           type: string
         overview:
           type: string
+        poster_url:
+          type: string
+        backdrop_url:
+          type: string
+        artwork_urls:
+          type: object
+          additionalProperties:
+            type: string
+          description: Pre-signed object-scoped artwork URLs keyed by slot (poster, backdrop)
     PlaybackSessionRequest:
       type: object
       required: [item_id]

@@ -359,19 +359,12 @@ func buildPeopleDtos(entities []catalog.EntityCredit) []personDto {
 }
 
 func (a *Adapter) buildSummaryMediaSources(itemID int64, versions []catalog.MediaVersion, principal identity.Principal) []mediaSourceDto {
-	var (
-		out      []mediaSourceDto
-		subToken string
-	)
+	var out []mediaSourceDto
+	signBlob := func(blobKey string) string {
+		return a.mintSubtitleBlobTicket(principal, blobKey)
+	}
 	for _, v := range versions {
 		for _, asset := range v.Assets {
-			var tok string
-			if hasBlobSubtitle(asset.Streams) {
-				if subToken == "" {
-					subToken = a.mintSubtitleTicket(principal, itemID, asset)
-				}
-				tok = subToken
-			}
 			ms := mediaSourceDto{
 				Protocol:             "File",
 				ID:                   idcodec.EncodeHex32(asset.ID),
@@ -385,7 +378,7 @@ func (a *Adapter) buildSummaryMediaSources(itemID int64, versions []catalog.Medi
 				SupportsDirectPlay:   true,
 				SupportsDirectStream: true,
 				SupportsTranscoding:  principal.User.AllowTranscode,
-				MediaStreams:         buildEmbyMediaStreams(itemID, asset.ID, asset.Container, asset.Streams, nil, nil, tok),
+				MediaStreams:         buildEmbyMediaStreams(itemID, asset.ID, asset.Container, asset.Streams, nil, nil, signBlob),
 			}
 			out = append(out, ms)
 		}

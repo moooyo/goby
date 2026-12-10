@@ -249,7 +249,9 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mediaSources := make([]mediaSourceDto, 0)
-	var subToken string
+	signBlob := func(blobKey string) string {
+		return a.mintSubtitleBlobTicket(principal, blobKey)
+	}
 
 	for _, version := range detail.Versions {
 		for _, asset := range version.Assets {
@@ -288,15 +290,7 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			var subTok string
-			if hasBlobSubtitle(asset.Streams) {
-				if subToken == "" {
-					subToken = a.mintSubtitleTicket(principal, detail.ID, asset)
-				}
-				subTok = subToken
-			}
-
-			ms := buildPlannedMediaSource(detail.ID, version.Label, asset, plan, subProfiles, assetTok, subTok, startMS)
+			ms := buildPlannedMediaSource(detail.ID, version.Label, asset, plan, subProfiles, assetTok, signBlob, startMS)
 			mediaSources = append(mediaSources, ms)
 		}
 	}
@@ -526,7 +520,7 @@ func buildPlannedMediaSource(
 	plan playback.MediaPlan,
 	subProfiles []embySubtitleProfile,
 	assetToken string,
-	subToken string,
+	signBlob func(blobKey string) string,
 	startMS int64,
 ) mediaSourceDto {
 	escapedTok := url.QueryEscape(assetToken)
@@ -540,7 +534,7 @@ func buildPlannedMediaSource(
 		Name:         label,
 		RunTimeTicks: msToTicks(asset.DurationMS),
 		Bitrate:      asset.BitrateBPS,
-		MediaStreams: buildEmbyMediaStreams(itemID, asset.ID, asset.Container, asset.Streams, &plan, subProfiles, subToken),
+		MediaStreams: buildEmbyMediaStreams(itemID, asset.ID, asset.Container, asset.Streams, &plan, subProfiles, signBlob),
 	}
 	if plan.SelectedAudioIdx >= 0 {
 		idx := plan.SelectedAudioIdx
@@ -604,12 +598,11 @@ func buildEmbyMediaStreams(
 	streams []catalog.MediaStream,
 	plan *playback.MediaPlan,
 	subProfiles []embySubtitleProfile,
-	subToken string,
+	signBlob func(blobKey string) string,
 ) []mediaStreamDto {
 	out := make([]mediaStreamDto, 0, len(streams))
 	itemHex := idcodec.EncodeHex32(itemID)
 	assetHex := idcodec.EncodeHex32(assetID)
-	escapedSubTok := url.QueryEscape(subToken)
 	for _, st := range streams {
 		dto := mediaStreamDto{
 			Codec:         st.Codec,
@@ -641,8 +634,10 @@ func buildEmbyMediaStreams(
 				dto.DeliveryMethod = "External"
 				fmtExt := chooseExternalSubtitleFormat(st.Codec, st.Language, container, subProfiles)
 				deliveryURL := fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/%d/Stream.%s", itemHex, assetHex, st.StreamIndex, fmtExt)
-				if escapedSubTok != "" {
-					deliveryURL += "?" + ticket.QueryParam + "=" + escapedSubTok
+				if signBlob != nil {
+					if tok := signBlob(st.BlobKey); tok != "" {
+						deliveryURL += "?" + ticket.QueryParam + "=" + url.QueryEscape(tok)
+					}
 				}
 				dto.DeliveryURL = deliveryURL
 				dto.IsExternalURL = false
@@ -762,7 +757,7 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	access, status, msg := a.authenticateImageRequest(r)
+	access, usedTicket, ticketUser, status, msg := a.authenticateImageRequest(r)
 	if status != 0 {
 		writeEmbyError(w, status, msg)
 		return
@@ -804,70 +799,71 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	maxW, maxH, quality := parseImageResizeParams(r)
-	if maxW > 0 || maxH > 0 {
-		a.serveResizedImage(w, r, blobKey, maxW, maxH, quality)
-		return
+	if usedTicket {
+		claims, err := a.mediaPlane.AuthorizeBlobRequest(r, blobKey)
+		if err != nil {
+			if errors.Is(err, mediaplane.ErrForbidden) {
+				writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
+				return
+			}
+			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+			return
+		}
+		if ticketUser != nil && claims.PolicyVersion < ticketUser.PolicyVersion {
+			writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
+			return
+		}
 	}
 
-	// Direct in-process blob delivery (NO HTTP 302 redirect).
-	if err := a.mediaPlane.ServeBlob(r.Context(), w, r, blobKey); err != nil {
+	// Direct in-process image/blob delivery via unified mediaplane imaging (NO HTTP 302 redirect).
+	if err := a.mediaPlane.ServeImage(r.Context(), w, r, parseImageRequest(r, blobKey)); err != nil {
 		writeMediaPlaneError(w, err)
 	}
 }
 
-func (a *Adapter) authenticateImageRequest(r *http.Request) (catalog.UserAccess, int, string) {
+func (a *Adapter) authenticateImageRequest(r *http.Request) (catalog.UserAccess, bool, *identity.User, int, string) {
 	if tok := extractEmbyToken(r); tok != "" {
 		if a.identity == nil {
-			return catalog.UserAccess{}, http.StatusServiceUnavailable, "identity service unavailable"
+			return catalog.UserAccess{}, false, nil, http.StatusServiceUnavailable, "identity service unavailable"
 		}
 		p, err := a.identity.ResolveToken(r.Context(), tok)
 		if err != nil {
 			if errors.Is(err, identity.ErrDisabled) {
-				return catalog.UserAccess{}, http.StatusForbidden, "user account disabled"
+				return catalog.UserAccess{}, false, nil, http.StatusForbidden, "user account disabled"
 			}
-			return catalog.UserAccess{}, http.StatusUnauthorized, "invalid or expired token"
+			return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "invalid or expired token"
 		}
-		return userAccessFromUser(p.User), 0, ""
+		return userAccessFromUser(p.User), false, nil, 0, ""
 	}
 
 	if ticketTok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam); ticketTok != "" {
 		if a.mediaPlane == nil {
-			return catalog.UserAccess{}, http.StatusServiceUnavailable, "media service unavailable"
+			return catalog.UserAccess{}, false, nil, http.StatusServiceUnavailable, "media service unavailable"
 		}
 		if a.identity == nil {
-			return catalog.UserAccess{}, http.StatusServiceUnavailable, "identity service unavailable"
+			return catalog.UserAccess{}, false, nil, http.StatusServiceUnavailable, "identity service unavailable"
 		}
-		claims, err := a.mediaPlane.AuthorizeRequest(r)
-		if errors.Is(err, mediaplane.ErrForbidden) {
-			// Also accept generic /media/v1/blobs/ tickets minted by MintBlobTicket.
-			rBlob := r.Clone(r.Context())
-			u := *r.URL
-			u.Path = "/media/v1/blobs/img"
-			u.RawPath = ""
-			rBlob.URL = &u
-			claims, err = a.mediaPlane.AuthorizeRequest(rBlob)
-		}
+		claims, err := a.mediaPlane.PeekBlobTicketClaims(r)
 		if err != nil {
 			if errors.Is(err, mediaplane.ErrForbidden) {
-				return catalog.UserAccess{}, http.StatusForbidden, "ticket scope mismatch"
+				return catalog.UserAccess{}, false, nil, http.StatusForbidden, "ticket scope mismatch"
 			}
-			return catalog.UserAccess{}, http.StatusUnauthorized, "invalid or expired ticket"
+			return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "invalid or expired ticket"
 		}
 		u, err := a.identity.GetUser(r.Context(), claims.UserID)
 		if err != nil {
-			return catalog.UserAccess{}, http.StatusUnauthorized, "invalid ticket user"
+			return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "invalid ticket user"
 		}
 		if u.Disabled {
-			return catalog.UserAccess{}, http.StatusForbidden, "user account disabled"
+			return catalog.UserAccess{}, false, nil, http.StatusForbidden, "user account disabled"
 		}
 		if claims.PolicyVersion < u.PolicyVersion {
-			return catalog.UserAccess{}, http.StatusUnauthorized, "stale ticket policy"
+			return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "stale ticket policy"
 		}
-		return userAccessFromUser(u), 0, ""
+		return userAccessFromUser(u), true, &u, 0, ""
 	}
 
-	return catalog.UserAccess{}, http.StatusUnauthorized, "missing authentication token"
+	return catalog.UserAccess{}, false, nil, http.StatusUnauthorized, "missing authentication token"
 }
 
 func selectAssetID(versions []catalog.MediaVersion, rawMediaSourceID string) int64 {

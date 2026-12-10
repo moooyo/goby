@@ -25,11 +25,11 @@ export function MediaCard({
   onQuickPlay,
 }: MediaCardProps) {
   const [failedSrc, setFailedSrc] = useState('');
-  const blobKey =
+  const signedUrl =
     variant === 'landscape'
-      ? item.backdrop_blob_key || item.poster_blob_key
-      : item.poster_blob_key || item.backdrop_blob_key;
-  const rawImageSrc = blobKey ? api.blobUrl(blobKey) : '';
+      ? item.backdrop_url || item.poster_url
+      : item.poster_url || item.backdrop_url;
+  const rawImageSrc = signedUrl ? api.resolveMediaUrl(signedUrl) : '';
   const imageSrc = rawImageSrc && failedSrc !== rawImageSrc ? rawImageSrc : '';
   const pct = progressPercent(item);
   const episodeCode = item.kind === 'episode' ? formatEpisodeCode(item.group_num, item.item_num) : '';
