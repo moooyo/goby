@@ -25,6 +25,11 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/{track}/init.mp4", s.handleRemuxInit)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/{track}/seg/{segment}", s.handleRemuxSegment)
 
+	// Tier 1: Pure-Go Zero-Transcode MPEG-TS Remux (legacy TV HLS v3)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux-ts/master.m3u8", s.handleRemuxTSMaster)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux-ts/{track}/main.m3u8", s.handleRemuxTSPlaylist)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux-ts/{track}/seg/{segment}", s.handleRemuxTSSegment)
+
 	// Tier 2: Demuxed Hybrid (Pure-Go video + Audio-only transcode)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/master.m3u8", s.handleHybridMaster)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/main.m3u8", s.handleHybridAudioPlaylist)
@@ -118,6 +123,46 @@ func (s *Service) handleRemuxSegment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.ServeRemuxSegment(r.Context(), w, r, assetID, track, segIdx); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleRemuxTSMaster(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.ServeRemuxTSMaster(r.Context(), w, r, assetID, r.URL.RawQuery); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleRemuxTSPlaylist(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	track := r.PathValue("track")
+	if err := s.ServeRemuxTSPlaylist(r.Context(), w, r, assetID, track, r.URL.RawQuery); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleRemuxTSSegment(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	track := r.PathValue("track")
+	segIdx, err := ParseTSSegmentIndex(r.PathValue("segment"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.ServeRemuxTSSegment(r.Context(), w, r, assetID, track, segIdx); err != nil {
 		writeError(w, err)
 	}
 }

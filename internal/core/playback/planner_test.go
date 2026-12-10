@@ -478,6 +478,122 @@ func TestProfileHashCollisionFreeAcrossAudioSubsBitDepthAndToneMap(t *testing.T)
 	}
 }
 
+func TestPlanLegacyTVPreferMPEGTS(t *testing.T) {
+	tsTV := ClientCapability{
+		Containers:       []string{"mp4"},
+		VideoCodecs:      []string{"h264", "hevc", "av1"},
+		AudioCodecs:      []string{"aac", "ac3", "eac3"},
+		MaxWidth:         3840,
+		MaxHeight:        2160,
+		MaxBitrateBPS:    40_000_000,
+		MaxAudioChannels: 6,
+		Supports10Bit:    true,
+		SupportsHDR:      true,
+		PreferMPEGTS:     true,
+		DirectPlayProfiles: []ContainerProfile{
+			{Containers: []string{"mp4"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac", "ac3", "eac3"}},
+		},
+	}
+
+	// 1. MKV H.264 + AAC -> Tier 1 Pure-Go Zero-Transcode MPEG-TS Remux (zero FFmpeg).
+	pH264AAC, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      10,
+			Container:    "mkv",
+			DurationMS:   600_000,
+			Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+		},
+		Client:         tsTV,
+		AllowTranscode: false, // zero-transcode must succeed even when transcoding is disabled
+	})
+	if err != nil || pH264AAC.Tier != TierCMAFRemux || pH264AAC.DeliveryContainer != ContainerMPEGTS {
+		t.Fatalf("MKV H.264+AAC TS remux: got (%+v, %v), want TierCMAFRemux/mpegts", pH264AAC, err)
+	}
+
+	// 2. MKV HEVC + AC-3 -> Tier 1 Pure-Go Zero-Transcode MPEG-TS Remux.
+	pHEVCAC3, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      11,
+			Container:    "mkv",
+			DurationMS:   600_000,
+			Video:        &VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, HDR: true},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "ac3", Channels: 6, IsDefault: true}},
+		},
+		Client:         tsTV,
+		AllowTranscode: false,
+	})
+	if err != nil || pHEVCAC3.Tier != TierCMAFRemux || pHEVCAC3.DeliveryContainer != ContainerMPEGTS {
+		t.Fatalf("MKV HEVC+AC3 TS remux: got (%+v, %v), want TierCMAFRemux/mpegts", pHEVCAC3, err)
+	}
+
+	// 3. MKV AV1 + AAC -> AV1 unsupported in zero-transcode MPEG-TS, falls back cleanly to Tier 3 transcode.
+	pAV1, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      12,
+			Container:    "mkv",
+			DurationMS:   600_000,
+			Video:        &VideoStream{Index: 0, Codec: "av1", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+		},
+		Client:         tsTV,
+		AllowTranscode: true,
+	})
+	if err != nil || pAV1.Tier != TierWindowTranscode || pAV1.DeliveryContainer != ContainerCMAF {
+		t.Fatalf("MKV AV1+AAC fallback: got (%+v, %v), want TierWindowTranscode/cmaf", pAV1, err)
+	}
+
+	// 4. MKV H.264 + TrueHD -> TrueHD unsupported, falls back cleanly to Tier 2 Demuxed Hybrid.
+	pTrueHD, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      13,
+			Container:    "mkv",
+			DurationMS:   600_000,
+			Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "truehd", Channels: 8, IsDefault: true}},
+		},
+		Client:         tsTV,
+		AllowTranscode: true,
+	})
+	if err != nil || pTrueHD.Tier != TierDemuxedHybrid || pTrueHD.DeliveryContainer != ContainerCMAF {
+		t.Fatalf("MKV H.264+TrueHD fallback: got (%+v, %v), want TierDemuxedHybrid/cmaf", pTrueHD, err)
+	}
+
+	// 5. MP4 H.264 + AAC -> still chooses Tier 0 Direct Play when container is DirectPlay-compatible.
+	pDirect, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      14,
+			Container:    "mp4",
+			DurationMS:   600_000,
+			Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+		},
+		Client:         tsTV,
+		AllowTranscode: false,
+	})
+	if err != nil || pDirect.Tier != TierDirectPlay {
+		t.Fatalf("MP4 Direct Play: got (%+v, %v), want TierDirectPlay", pDirect, err)
+	}
+
+	// 6. Standard CMAF client still gets DeliveryContainer == "cmaf" for Tier 1 Remux.
+	cmafClient := tsTV
+	cmafClient.PreferMPEGTS = false
+	pCMAF, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      15,
+			Container:    "mkv",
+			DurationMS:   600_000,
+			Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+		},
+		Client:         cmafClient,
+		AllowTranscode: false,
+	})
+	if err != nil || pCMAF.Tier != TierCMAFRemux || pCMAF.DeliveryContainer != ContainerCMAF {
+		t.Fatalf("standard CMAF remux: got (%+v, %v), want TierCMAFRemux/cmaf", pCMAF, err)
+	}
+}
+
 func TestServerVideoCodecsIntersection(t *testing.T) {
 	asset := AssetDescriptor{
 		AssetID:      42,

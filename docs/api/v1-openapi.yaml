@@ -368,6 +368,72 @@ paths:
       responses:
         '200':
           description: CMAF media segment
+  /media/v1/assets/{assetId}/remux-ts/master.m3u8:
+    get:
+      operationId: serveRemuxTSMaster
+      summary: Tier 1 Pure-Go MPEG-TS Remux HLS v3 master playlist (zero FFmpeg)
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: HLS v3 master playlist
+  /media/v1/assets/{assetId}/remux-ts/{track}/main.m3u8:
+    get:
+      operationId: serveRemuxTSPlaylist
+      summary: Tier 1 Pure-Go MPEG-TS Remux HLS v3 VOD media playlist
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+            example: audio-1
+      responses:
+        '200':
+          description: HLS v3 VOD media playlist
+  /media/v1/assets/{assetId}/remux-ts/{track}/seg/{segment}:
+    get:
+      operationId: serveRemuxTSSegment
+      summary: Tier 1 Pure-Go MPEG-TS Remux media segment (.ts)
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+            example: audio-1
+        - name: segment
+          in: path
+          required: true
+          schema:
+            type: string
+            example: 0.ts
+      responses:
+        '200':
+          description: MPEG-TS media segment (video/mp2t)
   /media/v1/assets/{assetId}/hybrid/{profile}/master.m3u8:
     get:
       operationId: serveHybridMaster

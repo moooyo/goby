@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
+	"github.com/moooyo/goby/internal/kernel/mpegts"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -875,6 +877,267 @@ func TestEmbyImageResizeAndLRU(t *testing.T) {
 	}
 	if _, fmtName, err := image.Decode(bytes.NewReader(rec.Body.Bytes())); err != nil || fmtName != "png" {
 		t.Fatalf("expected original PNG passthrough without upscaling, got fmt=%q err=%v", fmtName, err)
+	}
+}
+
+func TestEmbyLegacyTVZeroTranscodeTSHLS(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	evBus := bus.NewMemoryBus("node-ts")
+	t.Cleanup(func() { _ = evBus.Close() })
+
+	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus, identity.WithBcryptCost(4), identity.WithClock(clock))
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	allowTC := false // Prove zero-transcode works even when transcoding is disallowed!
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "tizen",
+		Password:         "pass123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	userTok, _, err := idSvc.Authenticate(ctx, "tizen", "pass123", "Emby for Samsung", "tv-tizen-1", "emby", 0)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	mp4Bytes := buildSyntheticTestMP4()
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/interstellar.mkv": mp4Bytes,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	t.Cleanup(func() { _ = memBackend.Close() })
+
+	movie1 := catalog.ItemSummary{
+		ID: 101, LibraryID: 1, Kind: catalog.KindMovie,
+		Title: "Interstellar", SortTitle: "Interstellar", ReleaseYear: 2014,
+		AddedAtUnix: 1700000100000, DurationMS: 8000,
+	}
+	restricted := catalog.ItemSummary{
+		ID: 301, LibraryID: 3, Kind: catalog.KindMovie,
+		Title: "Restricted", SortTitle: "Restricted", ReleaseYear: 2021,
+		AddedAtUnix: 1700000200000, DurationMS: 8000,
+	}
+	catRepo := &testCatalogRepo{
+		shards: map[int64]catalog.LibraryShardData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
+				Items:   []catalog.ItemSummary{movie1},
+			},
+			3: {
+				Library: catalog.LibraryView{ID: 3, Name: "Secret", Kind: catalog.LibraryKindMovie, ItemCount: 1},
+				Items:   []catalog.ItemSummary{restricted},
+			},
+		},
+		details: map[int64]*catalog.ItemDetail{
+			101: {
+				ItemSummary: movie1,
+				Versions: []catalog.MediaVersion{{
+					ID: 1001, ItemID: 101, Label: "720p MKV", IsDefault: true,
+					Assets: []catalog.MediaAsset{{
+						ID: 5001, VersionID: 1001, LibraryID: 1, RelPath: "movies/interstellar.mkv",
+						Container: "mkv", DurationMS: 8000, FileSize: int64(len(mp4Bytes)), MediaRevision: 1,
+						Streams: []catalog.MediaStream{
+							{AssetID: 5001, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1280, Height: 720, BitDepth: 8},
+							{AssetID: 5001, StreamIndex: 1, Kind: "audio", Codec: "aac", Language: "eng", Channels: 2, IsDefault: true},
+						},
+					}},
+				}},
+			},
+			301: {ItemSummary: restricted},
+		},
+	}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte("0123456789abcdef0123456789abcdef")},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+
+	// MediaPlane has NO Transcoder (proves zero FFmpeg execution).
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer: signer,
+		Assets: &testAssetResolver{
+			backend: memBackend,
+			assets: map[int64]mediaplane.AssetMeta{
+				5001: {
+					AssetID:       5001,
+					ItemID:        101,
+					LibraryID:     1,
+					RelPath:       "movies/interstellar.mkv",
+					FileSize:      int64(len(mp4Bytes)),
+					Container:     "mkv",
+					DurationMS:    8000,
+					MediaRevision: 1,
+					Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720},
+					AudioTracks:   []mediaplane.TrackMeta{{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true}},
+				},
+			},
+		},
+		Now: clock,
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+
+	adapter := NewAdapter(Config{
+		ServerID:   idcodec.EncodeHex32(42),
+		ServerName: "Goby-TS-Test",
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		MediaPlane: mpSvc,
+		Now:        clock,
+	})
+	handler := adapter.Handler()
+	itemHex := idcodec.EncodeHex32(101)
+
+	// 1. Simulate Samsung Tizen legacy TV PlaybackInfo for an MKV (cannot Direct Play MP4-only profile).
+	tizenBody := `{
+		"DeviceProfile": {
+			"Name": "Samsung Smart TV (Tizen)",
+			"MaxStreamingBitrate": 40000000,
+			"DirectPlayProfiles": [
+				{"Type": "Video", "Container": "mp4", "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3"}
+			],
+			"TranscodingProfiles": [
+				{"Type": "Video", "Protocol": "hls", "Container": "ts", "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3"}
+			]
+		}
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/emby/Items/"+itemHex+"/PlaybackInfo", strings.NewReader(tizenBody))
+	req.Header.Set("X-Emby-Token", userTok)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PlaybackInfo status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var pi playbackInfoResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &pi); err != nil {
+		t.Fatalf("unmarshal PlaybackInfo: %v", err)
+	}
+	if len(pi.MediaSources) != 1 {
+		t.Fatalf("expected 1 MediaSource, got %d", len(pi.MediaSources))
+	}
+	ms := pi.MediaSources[0]
+	if ms.SupportsDirectPlay || !ms.SupportsDirectStream || ms.TranscodingContainer != "ts" || ms.TranscodingSubProtocol != "hls" {
+		t.Fatalf("expected Tier 1 TS HLS remux MediaSource, got %+v", ms)
+	}
+	if !strings.HasPrefix(ms.TranscodingURL, "/emby/Videos/"+itemHex+"/remux-ts/master.m3u8?") {
+		t.Fatalf("unexpected TranscodingUrl: %q", ms.TranscodingURL)
+	}
+
+	// 2. Fetch Emby master.m3u8 using ONLY the signed URL (no X-Emby-Token, zero 302 redirects).
+	masterRec := httptest.NewRecorder()
+	handler.ServeHTTP(masterRec, httptest.NewRequest(http.MethodGet, ms.TranscodingURL, nil))
+	if masterRec.Code != http.StatusOK {
+		t.Fatalf("master.m3u8 status=%d body=%q", masterRec.Code, masterRec.Body.String())
+	}
+	masterStr := masterRec.Body.String()
+	if !strings.Contains(masterStr, "#EXT-X-VERSION:3\n") {
+		t.Fatalf("master.m3u8 missing HLS v3 header:\n%s", masterStr)
+	}
+	var variantRel string
+	for _, line := range strings.Split(masterStr, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			variantRel = line
+			break
+		}
+	}
+	if variantRel == "" || !strings.Contains(variantRel, "audio-1/main.m3u8") {
+		t.Fatalf("unexpected variant URI in master.m3u8: %q\n%s", variantRel, masterStr)
+	}
+
+	// 3. Resolve relative variant URI -> fetch Emby main.m3u8 (HTTP 200, zero 302).
+	masterURL, err := url.Parse(ms.TranscodingURL)
+	if err != nil {
+		t.Fatalf("parse master URL: %v", err)
+	}
+	playlistURL, err := masterURL.Parse(variantRel)
+	if err != nil {
+		t.Fatalf("resolve playlist URL: %v", err)
+	}
+	plRec := httptest.NewRecorder()
+	handler.ServeHTTP(plRec, httptest.NewRequest(http.MethodGet, playlistURL.String(), nil))
+	if plRec.Code != http.StatusOK {
+		t.Fatalf("main.m3u8 status=%d body=%q", plRec.Code, plRec.Body.String())
+	}
+	plStr := plRec.Body.String()
+	if !strings.Contains(plStr, "#EXT-X-VERSION:3\n") || strings.Contains(plStr, "#EXT-X-MAP") {
+		t.Fatalf("unexpected TS main.m3u8:\n%s", plStr)
+	}
+	var seg0Rel string
+	for _, line := range strings.Split(plStr, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			seg0Rel = line
+			break
+		}
+	}
+	if seg0Rel == "" || !strings.Contains(seg0Rel, "seg/0.ts") {
+		t.Fatalf("unexpected seg/0.ts URI in main.m3u8: %q\n%s", seg0Rel, plStr)
+	}
+
+	// 4. Resolve relative seg/0.ts URI -> fetch valid video/mp2t MPEG-TS bytes (HTTP 200, zero 302).
+	seg0URL, err := playlistURL.Parse(seg0Rel)
+	if err != nil {
+		t.Fatalf("resolve seg/0.ts URL: %v", err)
+	}
+	segRec := httptest.NewRecorder()
+	handler.ServeHTTP(segRec, httptest.NewRequest(http.MethodGet, seg0URL.String(), nil))
+	if segRec.Code != http.StatusOK {
+		t.Fatalf("seg/0.ts status=%d body=%q", segRec.Code, segRec.Body.String())
+	}
+	if ct := segRec.Header().Get("Content-Type"); ct != "video/mp2t" {
+		t.Fatalf("seg/0.ts Content-Type = %q, want video/mp2t", ct)
+	}
+	tsData := segRec.Body.Bytes()
+	if len(tsData) == 0 || len(tsData)%mpegts.PacketSize != 0 {
+		t.Fatalf("invalid TS segment length: %d", len(tsData))
+	}
+	var sawVideo, sawAudio bool
+	for off := 0; off < len(tsData); off += mpegts.PacketSize {
+		if tsData[off] != mpegts.SyncByte {
+			t.Fatalf("packet %d missing 0x47 sync byte", off/mpegts.PacketSize)
+		}
+		pid := uint16(tsData[off+1]&0x1F)<<8 | uint16(tsData[off+2])
+		if pid == mpegts.PIDVideo {
+			sawVideo = true
+		}
+		if pid == mpegts.PIDAudio {
+			sawAudio = true
+		}
+	}
+	if !sawVideo || !sawAudio {
+		t.Fatalf("expected video and audio PIDs in Emby TS segment: sawVideo=%v sawAudio=%v", sawVideo, sawAudio)
+	}
+
+	// 5. Security/RBAC checks: missing credentials -> 401; replaying item 101's ticket on item 301 -> 403.
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/emby/Videos/"+itemHex+"/remux-ts/master.m3u8", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated TS master status=%d, want 401", unauthRec.Code)
+	}
+	otherItemHex := idcodec.EncodeHex32(301)
+	replayURL := strings.Replace(ms.TranscodingURL, itemHex, otherItemHex, 1)
+	replayRec := httptest.NewRecorder()
+	handler.ServeHTTP(replayRec, httptest.NewRequest(http.MethodGet, replayURL, nil))
+	if replayRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-item ticket replay status=%d, want 403", replayRec.Code)
 	}
 }
 
