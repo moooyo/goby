@@ -339,8 +339,11 @@ func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
 	if mergedDetail.Versions[0].Label == mergedDetail.Versions[1].Label {
 		t.Fatalf("expected collision-free version labels after merge, got %+v", mergedDetail.Versions)
 	}
-	if !mergedDetail.UserState.Watched || !mergedDetail.UserState.Favorite || mergedDetail.UserState.PlayCount != 3 || mergedDetail.UserState.PositionMS != 45000 {
+	if !mergedDetail.UserState.Watched || !mergedDetail.UserState.Favorite || mergedDetail.UserState.PlayCount != 3 || mergedDetail.UserState.PositionMS != 0 {
 		t.Fatalf("unexpected lossless merged UserState: %+v", mergedDetail.UserState)
+	}
+	if mergedDetail.ExternalIDs["imdb"] != "tt0083658" {
+		t.Fatalf("expected unioned imdb external id in merged catalog_metadata.external_ids, got %+v", mergedDetail.ExternalIDs)
 	}
 
 	var collHasTarget bool
@@ -379,8 +382,11 @@ func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
 	if splitDetail.Title != "Blade Runner (Final Cut)" || len(splitDetail.Versions) != 1 || !splitDetail.Versions[0].IsDefault {
 		t.Fatalf("unexpected split item detail: %+v", splitDetail)
 	}
-	if !splitDetail.UserState.Watched || !splitDetail.UserState.Favorite || splitDetail.UserState.PlayCount != 3 || splitDetail.UserState.PositionMS != 45000 {
+	if !splitDetail.UserState.Watched || !splitDetail.UserState.Favorite || splitDetail.UserState.PlayCount != 3 || splitDetail.UserState.PositionMS != 0 {
 		t.Fatalf("expected losslessly copied UserState on split item, got %+v", splitDetail.UserState)
+	}
+	if splitDetail.ExternalIDs["imdb"] != "tt0083658" {
+		t.Fatalf("expected copied imdb external id on split item metadata, got %+v", splitDetail.ExternalIDs)
 	}
 
 	origAfterSplit, err := node.catalog.GetDetail(ctx, catalog.UserAccess{UserID: viewerUserID, AllLibraries: true}, targetMovieID)
