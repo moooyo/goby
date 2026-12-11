@@ -30,6 +30,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -144,6 +145,7 @@ type Node struct {
 	codecProvider    *serverVideoCodecProvider
 	localHW          ffmpeg.HardwareMatrix
 	warmPool      *gpupool.Pool
+	bgPool        *gpupool.Pool
 	identity    *identity.Service
 	catalog     *catalog.Service
 	collections *collections.Service
@@ -624,6 +626,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	var warmPool *gpupool.Pool
+	var bgPool *gpupool.Pool
 	tcRunner := deps.TranscodeRunner
 	if tcRunner == nil {
 		localFFmpeg := &compute.LocalFFmpegRunner{
@@ -647,10 +650,21 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			warmPool = gpupool.New(gpupool.Config{
 				HelperBin:        helperBin,
 				HelperArgs:       cfg.HelperArgs,
+				Lane:             helperwire.LaneInteractive,
 				PoolSize:         cfg.WarmPoolSize,
 				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
 				CacheDir:         resolvedCacheDir,
 				Hardware:         localHW,
+				Logger:           logger,
+			})
+			bgPool = gpupool.New(gpupool.Config{
+				HelperBin:        helperBin,
+				HelperArgs:       cfg.HelperArgs,
+				Lane:             helperwire.LaneBackground,
+				PoolSize:         1,
+				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+				CacheDir:         resolvedCacheDir,
+				Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
 				Logger:           logger,
 			})
 			localExec = newLocalWarmPoolRunner(warmPool, localFFmpeg, localHW)
@@ -723,7 +737,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if jobQueue == nil {
 		jobQueue = jobs.NewMemoryQueue()
 	}
-	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, eventBus, deps.FallbackProber, ingest.ScannerConfig{})
+	fallbackProber := deps.FallbackProber
+	if bgPool != nil {
+		fallbackProber = newRustMediaProber(bgPool, fallbackProber)
+	}
+	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, eventBus, fallbackProber, ingest.ScannerConfig{})
 
 	jobsCfg := deps.JobsConfig
 	if jobsCfg.NodeID == "" {
@@ -932,6 +950,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		codecProvider:   codecProvider,
 		localHW:         localHW,
 		warmPool:        warmPool,
+		bgPool:          bgPool,
 		identity:        identitySvc,
 		catalog:         catalogSvc,
 		collections:     collectionsSvc,
@@ -1376,6 +1395,17 @@ func (n *Node) Start(ctx context.Context) error {
 		startCancel()
 	}
 
+	if n.bgPool != nil {
+		bgStartCtx, bgStartCancel := context.WithTimeout(ctx, 15*time.Second)
+		if startErr := n.bgPool.Start(bgStartCtx); startErr != nil {
+			n.logger.Warn("background media engine pool startup had errors; CLI fallback remains active",
+				"node_id", n.cfg.NodeID,
+				"err", startErr,
+			)
+		}
+		bgStartCancel()
+	}
+
 	n.playstate.Start(ctx)
 	n.jobsRunner.Start(ctx)
 	n.startPeriodicJobs(ctx)
@@ -1509,6 +1539,11 @@ func (n *Node) Close(ctx context.Context) error {
 	}
 	if n.ownedRingStore != nil {
 		if err := n.ownedRingStore.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.bgPool != nil {
+		if err := n.bgPool.Close(ctx); err != nil {
 			errs = append(errs, err)
 		}
 	}

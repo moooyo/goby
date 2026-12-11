@@ -718,6 +718,67 @@ func (n *Node) extractEmbeddedSubtitles(
 	}
 	codecs, _ := embStore.GetEmbeddedSubtitleCodecs(ctx, payload.AssetID)
 
+	if n.bgPool != nil && n.bgPool.Enabled() {
+		rustSubs, rustFonts, rustErr := runRustSubtitleExtract(ctx, n.bgPool, backend, payload.RelPath, payload.EmbeddedStreamIndices, true)
+		if rustErr == nil {
+			updated := false
+			codecUpdater, hasCodecUpdater := subStore.(EmbeddedSubtitleCodecUpdater)
+			for _, sub := range rustSubs {
+				if len(sub.Data) == 0 {
+					continue
+				}
+				key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(sub.Data))
+				if putErr != nil {
+					return false, fmt.Errorf("jobs: store rust-extracted subtitle %s#%d: %w", payload.RelPath, sub.StreamIndex, putErr)
+				}
+				if hasCodecUpdater {
+					if err := codecUpdater.SetEmbeddedSubtitleBlobAndCodec(ctx, payload.AssetID, sub.StreamIndex, key, sub.Codec); err != nil {
+						return false, err
+					}
+				} else if err := embStore.SetEmbeddedSubtitleBlob(ctx, payload.AssetID, sub.StreamIndex, key); err != nil {
+					return false, err
+				}
+				updated = true
+			}
+			if len(rustFonts) > 0 {
+				atts := make([]catalog.MediaAttachment, 0, len(rustFonts))
+				for _, f := range rustFonts {
+					if len(f.Data) == 0 || strings.TrimSpace(f.Filename) == "" {
+						continue
+					}
+					key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(f.Data))
+					if putErr != nil {
+						return false, fmt.Errorf("jobs: store rust-extracted font %s: %w", f.Filename, putErr)
+					}
+					mimeType := strings.TrimSpace(f.MimeType)
+					if mimeType == "" {
+						mimeType = "application/octet-stream"
+					}
+					atts = append(atts, catalog.MediaAttachment{
+						AssetID:  payload.AssetID,
+						Filename: f.Filename,
+						MimeType: mimeType,
+						BlobKey:  key,
+					})
+				}
+				if len(atts) > 0 {
+					if err := n.upsertMediaAttachments(ctx, payload.AssetID, atts, subStore); err != nil {
+						return false, err
+					}
+					updated = true
+				}
+			}
+			return updated, nil
+		}
+		if n.logger != nil {
+			n.logger.Warn("rust subtitle extraction fell back to CLI ffmpeg",
+				"asset_id", payload.AssetID,
+				"rel_path", payload.RelPath,
+				"err", rustErr,
+			)
+		}
+	}
+
 	tmpRoot, err := os.MkdirTemp("", "goby-subextract-*")
 	if err != nil {
 		return false, fmt.Errorf("jobs: create subtitle extract temp dir: %w", err)
@@ -1067,18 +1128,36 @@ func (n *Node) runMediaAnalysis(
 	}
 
 	intervalMS := normalizeTrickplayIntervalMS(payload.IntervalMS)
-	frames, err := extractTrickplayFrames(ctx, n.cfg.FFmpegBin, backend, relPath, intervalMS)
-	if err != nil {
-		return fmt.Errorf("jobs: extract trickplay frames for asset %d: %w", payload.AssetID, err)
+	var bifBytes []byte
+	if n.bgPool != nil && n.bgPool.Enabled() {
+		rawBIF, rustErr := runRustBuildBIF(ctx, n.bgPool, backend, relPath, int64(intervalMS), defaultRustBIFWidth)
+		if rustErr == nil && len(rawBIF) > 0 {
+			bifBytes = rawBIF
+		} else if rustErr != nil && n.logger != nil {
+			n.logger.Warn("rust trickplay BIF build fell back to CLI ffmpeg",
+				"asset_id", payload.AssetID,
+				"rel_path", relPath,
+				"err", rustErr,
+			)
+		}
+	}
+	if len(bifBytes) == 0 {
+		frames, err := extractTrickplayFrames(ctx, n.cfg.FFmpegBin, backend, relPath, intervalMS)
+		if err != nil {
+			return fmt.Errorf("jobs: extract trickplay frames for asset %d: %w", payload.AssetID, err)
+		}
+		if len(frames) > 0 {
+			var bifBuf bytes.Buffer
+			if err := bif.Encode(&bifBuf, intervalMS, frames); err != nil {
+				return fmt.Errorf("jobs: encode trickplay BIF for asset %d: %w", payload.AssetID, err)
+			}
+			bifBytes = bifBuf.Bytes()
+		}
 	}
 
 	updated := false
-	if len(frames) > 0 {
-		var bifBuf bytes.Buffer
-		if err := bif.Encode(&bifBuf, intervalMS, frames); err != nil {
-			return fmt.Errorf("jobs: encode trickplay BIF for asset %d: %w", payload.AssetID, err)
-		}
-		blobKey, _, err := n.blobs.Put(ctx, bytes.NewReader(bifBuf.Bytes()))
+	if len(bifBytes) > 0 {
+		blobKey, _, err := n.blobs.Put(ctx, bytes.NewReader(bifBytes))
 		if err != nil {
 			return fmt.Errorf("jobs: store trickplay BIF blob for asset %d: %w", payload.AssetID, err)
 		}
@@ -1094,8 +1173,15 @@ func (n *Node) runMediaAnalysis(
 		updated = true
 	}
 
-	ffprobeBin := resolveFFprobeBin(n.cfg.FFprobeBin, n.cfg.FFmpegBin)
-	chapters, chErr := extractAssetChapters(ctx, ffprobeBin, backend, relPath)
+	var chapters []probe.ChapterFacts
+	var chErr error
+	if n.bgPool != nil && n.bgPool.Enabled() {
+		chapters, chErr = newRustMediaProber(n.bgPool, nil).ProbeChapters(ctx, backend, relPath)
+	}
+	if len(chapters) == 0 && (n.bgPool == nil || !n.bgPool.Enabled() || chErr != nil) {
+		ffprobeBin := resolveFFprobeBin(n.cfg.FFprobeBin, n.cfg.FFmpegBin)
+		chapters, chErr = extractAssetChapters(ctx, ffprobeBin, backend, relPath)
+	}
 	if chErr != nil {
 		if n.logger != nil {
 			n.logger.Warn("container chapter extraction skipped",

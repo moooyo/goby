@@ -48,7 +48,7 @@ test('parseBif decodes valid BIF v0 archive and findBifFrameAtMs selects nearest
   const jpeg2 = new Uint8Array([0xff, 0xd8, 0x05, 0xff, 0xd9]);
   const raw = buildSyntheticBif(10_000, [jpeg0, jpeg1, jpeg2]);
 
-  const archive = parseBif(raw.buffer);
+  const archive = parseBif(raw);
   assert.equal(archive.version, 0);
   assert.equal(archive.intervalMs, 10_000);
   assert.equal(archive.frames.length, 3);

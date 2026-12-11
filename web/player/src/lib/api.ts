@@ -345,6 +345,10 @@ export class PlayerApiClient {
     return this.sdk.setFavorite(itemId, favorite, signal);
   }
 
+  getTrickplayBifUrl(assetId: number, ticket: string): string {
+    return this.sdk.getTrickplayBifUrl(assetId, ticket);
+  }
+
   private async requestNativeJson<T>(
     method: string,
     path: string,

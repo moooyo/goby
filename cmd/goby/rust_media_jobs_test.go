@@ -1,0 +1,430 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/kernel/bif"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+const envWantRustMediaJobsMock = "GO_WANT_RUST_MEDIA_JOBS_MOCK"
+
+func TestRustMediaJobsMockHelper(t *testing.T) {
+	if os.Getenv(envWantRustMediaJobsMock) != "1" {
+		return
+	}
+	os.Exit(runRustMediaJobsMockHelper())
+}
+
+func writeMockSubRecord(w io.Writer, streamIdx int, codec string, data []byte) error {
+	var hdr [1 + 4 + 2]byte
+	hdr[0] = rustSubRecordKindSubtitle
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(int32(streamIdx)))
+	binary.BigEndian.PutUint16(hdr[5:7], uint16(len(codec)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, codec); err != nil {
+		return err
+	}
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(data)))
+	if _, err := w.Write(lenBuf[:]); err != nil {
+		return err
+	}
+	_, err := w.Write(data)
+	return err
+}
+
+func writeMockFontRecord(w io.Writer, streamIdx int, filename, mime string, data []byte) error {
+	var hdr [1 + 4 + 2]byte
+	hdr[0] = rustSubRecordKindAttachment
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(int32(streamIdx)))
+	binary.BigEndian.PutUint16(hdr[5:7], uint16(len(filename)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, filename); err != nil {
+		return err
+	}
+	var mimeLen [2]byte
+	binary.BigEndian.PutUint16(mimeLen[:], uint16(len(mime)))
+	if _, err := w.Write(mimeLen[:]); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, mime); err != nil {
+		return err
+	}
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(data)))
+	if _, err := w.Write(lenBuf[:]); err != nil {
+		return err
+	}
+	_, err := w.Write(data)
+	return err
+}
+
+func runRustMediaJobsMockHelper() int {
+	conn, err := helperwire.OpenInheritedConn()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open inherited conn: %v\n", err)
+		return 2
+	}
+	defer conn.Close()
+
+	hello, fds, err := conn.RecvMessage()
+	for _, f := range fds {
+		_ = f.Close()
+	}
+	if err != nil || hello.Op != helperwire.OpHello {
+		return 5
+	}
+
+	if err := conn.Send(helperwire.Message{
+		Op:            helperwire.OpReady,
+		PID:           os.Getpid(),
+		HWBackend:     "software",
+		HWContextWarm: true,
+		LibavVersion:  "rust-media-jobs-mock/1.0",
+		SupportedJobs: []string{helperwire.JobKindExtractSubs, helperwire.JobKindBuildBIF},
+	}); err != nil {
+		return 7
+	}
+
+	for {
+		msg, rxFDs, rerr := conn.RecvMessage()
+		if rerr != nil {
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
+			return 0
+		}
+
+		switch msg.Op {
+		case helperwire.OpShutdown:
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
+			return 0
+		case helperwire.OpPing:
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
+			_ = conn.Send(helperwire.Message{Op: helperwire.OpPong})
+		case helperwire.OpRun:
+			var inFD, outFD *os.File
+			for i, role := range msg.FDs {
+				if i >= len(rxFDs) {
+					break
+				}
+				switch role {
+				case helperwire.FDRoleIn:
+					inFD = rxFDs[i]
+				case helperwire.FDRoleOut:
+					outFD = rxFDs[i]
+				default:
+					_ = rxFDs[i].Close()
+				}
+			}
+
+			closeAll := func() {
+				if inFD != nil {
+					_ = inFD.Close()
+					inFD = nil
+				}
+				if outFD != nil {
+					_ = outFD.Close()
+					outFD = nil
+				}
+			}
+
+			if inFD == nil || outFD == nil {
+				closeAll()
+				_ = conn.Send(helperwire.Message{
+					Op:      helperwire.OpErr,
+					ID:      msg.ID,
+					Code:    "missing_fd",
+					Message: "both in and out fds are required",
+				})
+				continue
+			}
+
+			// Verify input fd is readable via SCM_RIGHTS.
+			inPayload, readErr := io.ReadAll(inFD)
+			if readErr != nil || len(inPayload) == 0 {
+				closeAll()
+				_ = conn.Send(helperwire.Message{
+					Op:      helperwire.OpErr,
+					ID:      msg.ID,
+					Code:    "input_read_failed",
+					Message: fmt.Sprintf("failed reading input fd: %v", readErr),
+				})
+				continue
+			}
+
+			switch msg.Kind {
+			case helperwire.JobKindExtractSubs:
+				var spec rustExtractSubsSpec
+				if err := json.Unmarshal(msg.Spec, &spec); err != nil {
+					closeAll()
+					_ = conn.Send(helperwire.Message{
+						Op:      helperwire.OpErr,
+						ID:      msg.ID,
+						Code:    "invalid_request",
+						Message: err.Error(),
+					})
+					continue
+				}
+
+				var count int64
+				if spec.ExtractAttachments {
+					if err := writeMockFontRecord(outFD, 9, "SampleFont.ttf", "font/ttf", []byte("OTTO-FAKE-FONT")); err != nil {
+						closeAll()
+						return 11
+					}
+					count++
+				}
+				for _, idx := range spec.StreamIndices {
+					codec := "ass"
+					payload := []byte(fmt.Sprintf("[Script Info]\n; src=%s\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Track %d\n", string(inPayload), idx))
+					if idx%2 == 1 {
+						codec = "subrip"
+						payload = []byte(fmt.Sprintf("1\n00:00:01,000 --> 00:00:03,000\nTrack %d (%s)\n\n", idx, string(inPayload)))
+					}
+					if err := writeMockSubRecord(outFD, idx, codec, payload); err != nil {
+						closeAll()
+						return 12
+					}
+					count++
+				}
+				closeAll()
+				_ = conn.Send(helperwire.Message{
+					Op:     helperwire.OpDone,
+					ID:     msg.ID,
+					JobID:  spec.JobID,
+					Frames: count,
+				})
+
+			case helperwire.JobKindBuildBIF:
+				var spec rustBuildBIFSpec
+				if err := json.Unmarshal(msg.Spec, &spec); err != nil {
+					closeAll()
+					_ = conn.Send(helperwire.Message{
+						Op:      helperwire.OpErr,
+						ID:      msg.ID,
+						Code:    "invalid_request",
+						Message: err.Error(),
+					})
+					continue
+				}
+				fakeFrames := [][]byte{
+					{0xFF, 0xD8, 0xFF, 0xE0, byte(spec.Width & 0xFF), 0xFF, 0xD9},
+					{0xFF, 0xD8, 0xFF, 0xE0, byte(len(inPayload) & 0xFF), 0xFF, 0xD9},
+					{0xFF, 0xD8, 0xFF, 0xE0, 0x42, 0xFF, 0xD9},
+				}
+				if err := bif.Encode(outFD, uint32(spec.IntervalMS), fakeFrames); err != nil {
+					closeAll()
+					_ = conn.Send(helperwire.Message{
+						Op:      helperwire.OpErr,
+						ID:      msg.ID,
+						Code:    "encode_failed",
+						Message: err.Error(),
+					})
+					continue
+				}
+				closeAll()
+				_ = conn.Send(helperwire.Message{
+					Op:     helperwire.OpDone,
+					ID:     msg.ID,
+					JobID:  spec.JobID,
+					Frames: int64(len(fakeFrames)),
+				})
+
+			default:
+				closeAll()
+				_ = conn.Send(helperwire.Message{
+					Op:         helperwire.OpErr,
+					ID:         msg.ID,
+					Code:       "unsupported",
+					Message:    "unknown job kind",
+					FallbackOK: true,
+				})
+			}
+		}
+	}
+}
+
+func startMockRustMediaPool(t *testing.T) *gpupool.Pool {
+	t.Helper()
+	t.Setenv(envWantRustMediaJobsMock, "1")
+	pool := gpupool.New(gpupool.Config{
+		HelperBin:      os.Args[0],
+		HelperArgs:     []string{"-test.run=^TestRustMediaJobsMockHelper$"},
+		Lane:           helperwire.LaneBackground,
+		PoolSize:       1,
+		StartupTimeout: 5 * time.Second,
+		CancelTimeout:  2 * time.Second,
+		CacheDir:       t.TempDir(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("start mock background pool: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer closeCancel()
+		_ = pool.Close(closeCtx)
+	})
+	return pool
+}
+
+func TestRustSubtitleExtract_BinaryParser(t *testing.T) {
+	var buf bytes.Buffer
+	if err := writeMockFontRecord(&buf, 7, "NotoSans.otf", "font/otf", []byte{1, 2, 3, 4}); err != nil {
+		t.Fatalf("write font record: %v", err)
+	}
+	if err := writeMockSubRecord(&buf, 2, "ass", []byte("[Script Info]\n")); err != nil {
+		t.Fatalf("write sub record: %v", err)
+	}
+	if err := writeMockSubRecord(&buf, 3, "webvtt", []byte("WEBVTT\n\n")); err != nil {
+		t.Fatalf("write vtt record: %v", err)
+	}
+
+	subs, fonts, err := parseRustExtractedSubStream(&buf)
+	if err != nil {
+		t.Fatalf("parseRustExtractedSubStream: %v", err)
+	}
+	if len(fonts) != 1 {
+		t.Fatalf("got %d fonts, want 1", len(fonts))
+	}
+	if fonts[0].StreamIndex != 7 || fonts[0].Filename != "NotoSans.otf" || fonts[0].MimeType != "font/otf" || !bytes.Equal(fonts[0].Data, []byte{1, 2, 3, 4}) {
+		t.Fatalf("unexpected font: %+v", fonts[0])
+	}
+	if len(subs) != 2 {
+		t.Fatalf("got %d subs, want 2", len(subs))
+	}
+	if subs[0].StreamIndex != 2 || subs[0].Codec != "ass" || string(subs[0].Data) != "[Script Info]\n" {
+		t.Fatalf("unexpected sub[0]: %+v", subs[0])
+	}
+	if subs[1].StreamIndex != 3 || subs[1].Codec != "webvtt" || string(subs[1].Data) != "WEBVTT\n\n" {
+		t.Fatalf("unexpected sub[1]: %+v", subs[1])
+	}
+
+	// Reject unknown record kind.
+	if _, _, err := parseRustExtractedSubStream(bytes.NewReader([]byte{99, 0, 0, 0, 1})); err == nil {
+		t.Fatal("expected error for unknown record kind")
+	}
+	// Reject truncated record.
+	if _, _, err := parseRustExtractedSubStream(bytes.NewReader([]byte{rustSubRecordKindSubtitle, 0, 0})); err == nil {
+		t.Fatal("expected error for truncated record")
+	}
+}
+
+func TestRustSubtitleExtract_EndToEnd(t *testing.T) {
+	pool := startMockRustMediaPool(t)
+
+	rootDir := t.TempDir()
+	fixturePath := filepath.Join(rootDir, "episode01.mkv")
+	if err := os.WriteFile(fixturePath, []byte("MKV-FIXTURE-BYTES"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	backend, err := storage.NewPOSIXBackend(rootDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer backend.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	subs, fonts, err := runRustSubtitleExtract(ctx, pool, backend, "episode01.mkv", []int{2, 3}, true)
+	if err != nil {
+		t.Fatalf("runRustSubtitleExtract: %v", err)
+	}
+	if len(fonts) != 1 {
+		t.Fatalf("got %d fonts, want 1", len(fonts))
+	}
+	if fonts[0].Filename != "SampleFont.ttf" || fonts[0].MimeType != "font/ttf" || string(fonts[0].Data) != "OTTO-FAKE-FONT" {
+		t.Fatalf("unexpected font: %+v", fonts[0])
+	}
+	if len(subs) != 2 {
+		t.Fatalf("got %d subs, want 2", len(subs))
+	}
+	if subs[0].StreamIndex != 2 || subs[0].Codec != "ass" || !bytes.Contains(subs[0].Data, []byte("MKV-FIXTURE-BYTES")) {
+		t.Fatalf("unexpected sub[0]: %+v", subs[0])
+	}
+	if subs[1].StreamIndex != 3 || subs[1].Codec != "subrip" || !bytes.Contains(subs[1].Data, []byte("Track 3")) {
+		t.Fatalf("unexpected sub[1]: %+v", subs[1])
+	}
+}
+
+func TestRustBuildBIF_EndToEnd(t *testing.T) {
+	pool := startMockRustMediaPool(t)
+
+	rootDir := t.TempDir()
+	fixturePath := filepath.Join(rootDir, "movie.mp4")
+	if err := os.WriteFile(fixturePath, []byte("MP4-FIXTURE-DATA-12345"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	posixBackend, err := storage.NewPOSIXBackend(rootDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer posixBackend.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Zero-copy POSIX file fd path.
+	raw, err := runRustBuildBIF(ctx, pool, posixBackend, "movie.mp4", 5_000, 320)
+	if err != nil {
+		t.Fatalf("runRustBuildBIF (POSIX): %v", err)
+	}
+	arch, err := bif.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("bif.Decode (POSIX): %v", err)
+	}
+	if arch.IntervalMS != 5_000 || len(arch.Frames) != 3 {
+		t.Fatalf("unexpected BIF archive: interval=%d frames=%d", arch.IntervalMS, len(arch.Frames))
+	}
+	if arch.Frames[1].Data[4] != byte(len("MP4-FIXTURE-DATA-12345")) {
+		t.Fatalf("expected input length marker in frame[1], got 0x%02X", arch.Frames[1].Data[4])
+	}
+
+	// 2. Streaming pipe fallback path (in-memory backend).
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"stream.mkv": []byte("MEM-STREAM-BYTES"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	rawMem, err := runRustBuildBIF(ctx, pool, memBackend, "stream.mkv", 10_000, 320)
+	if err != nil {
+		t.Fatalf("runRustBuildBIF (MemoryBackend): %v", err)
+	}
+	archMem, err := bif.Decode(bytes.NewReader(rawMem))
+	if err != nil {
+		t.Fatalf("bif.Decode (MemoryBackend): %v", err)
+	}
+	if archMem.IntervalMS != 10_000 || len(archMem.Frames) != 3 {
+		t.Fatalf("unexpected MemoryBackend BIF archive: interval=%d frames=%d", archMem.IntervalMS, len(archMem.Frames))
+	}
+
+	// 3. Disabled pool returns ErrFallbackRequired.
+	if _, err := runRustBuildBIF(ctx, nil, posixBackend, "movie.mp4", 10_000, 320); !errors.Is(err, gpupool.ErrFallbackRequired) {
+		t.Fatalf("expected ErrFallbackRequired for nil pool, got %v", err)
+	}
+}

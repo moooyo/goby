@@ -1,6 +1,9 @@
 mod audio;
 mod av;
+mod bif;
+mod extract_subs;
 mod hw;
+mod probe;
 mod video;
 mod wire;
 
@@ -72,7 +75,12 @@ fn emit_ready(
         hw_device: hw.hw_device.clone(),
         hw_context_warm: hw.hw_context_warm,
         libav_version: libav_version_string(),
-        supported_jobs: vec!["transcode".to_string()],
+        supported_jobs: vec![
+            "transcode".to_string(),
+            "probe".to_string(),
+            "extract_subs".to_string(),
+            "build_bif".to_string(),
+        ],
     };
     ctrl_writer.write_message(&ready)
 }
@@ -201,57 +209,13 @@ fn execute_job(
         }
     }
 
-    if pending.kind != "transcode" {
-        drop(in_file);
-        drop(out_file);
-        emit_job_error(
-            ctrl_writer,
-            req_id,
-            "",
-            "unsupported",
-            &format!("unsupported job kind '{}'", pending.kind),
-            true,
-        );
-        return;
-    }
-
-    let job = match parse_transcode_spec(pending.spec) {
-        Ok(j) => j,
-        Err(e) => {
-            drop(in_file);
-            drop(out_file);
-            emit_job_error(
-                ctrl_writer,
-                req_id,
-                "",
-                "invalid_request",
-                &format!("malformed transcode spec JSON: {}", e),
-                false,
-            );
-            return;
-        }
-    };
-
-    let Some(out_file) = out_file else {
-        drop(in_file);
-        emit_job_error(
-            ctrl_writer,
-            req_id,
-            &job.job_id,
-            "invalid_request",
-            "transcode job requires an attached 'out' fd",
-            false,
-        );
-        return;
-    };
-
     if cancel.is_canceled_or_shutdown() {
         drop(in_file);
         drop(out_file);
         emit_job_done(
             ctrl_writer,
             req_id,
-            &job.job_id,
+            "",
             true,
             t0.elapsed().as_millis() as i64,
             0,
@@ -260,25 +224,157 @@ fn execute_job(
         return;
     }
 
-    // `in_file` and `out_file` are moved into the transcode runner and dropped
-    // before `run_*` returns, closing the output pipe write-end (clean EOF)
-    // BEFORE sending `Done` or `Err` on the control socket.
-    let res = match job.mode.as_str() {
-        "audio_cmaf" => audio::run_audio_cmaf(&job, in_file, out_file, cancel),
-        "window_cmaf" => video::run_window_cmaf(&job, hw, in_file, out_file, cancel),
-        other => {
-            drop(in_file);
-            drop(out_file);
-            JobResult::error("unsupported", true, format!("unsupported mode '{}'", other))
-        }
-    };
+    let (job_id, res, result_json): (String, JobResult, Option<serde_json::Value>) =
+        match pending.kind.as_str() {
+            "transcode" => {
+                let job = match parse_transcode_spec(pending.spec) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        drop(in_file);
+                        drop(out_file);
+                        emit_job_error(
+                            ctrl_writer,
+                            req_id,
+                            "",
+                            "invalid_request",
+                            &format!("malformed transcode spec JSON: {}", e),
+                            false,
+                        );
+                        return;
+                    }
+                };
+                let Some(out_file) = out_file else {
+                    drop(in_file);
+                    emit_job_error(
+                        ctrl_writer,
+                        req_id,
+                        &job.job_id,
+                        "invalid_request",
+                        "transcode job requires an attached 'out' fd",
+                        false,
+                    );
+                    return;
+                };
+                let jid = job.job_id.clone();
+                let r = match job.mode.as_str() {
+                    "audio_cmaf" => audio::run_audio_cmaf(&job, in_file, out_file, cancel),
+                    "window_cmaf" => video::run_window_cmaf(&job, hw, in_file, out_file, cancel),
+                    other => {
+                        drop(in_file);
+                        drop(out_file);
+                        JobResult::error("unsupported", true, format!("unsupported mode '{}'", other))
+                    }
+                };
+                (jid, r, None)
+            }
+            "probe" => {
+                drop(out_file);
+                let spec: probe::ProbeSpec = match serde_json::from_value(pending.spec) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        drop(in_file);
+                        emit_job_error(
+                            ctrl_writer,
+                            req_id,
+                            "",
+                            "invalid_request",
+                            &format!("malformed probe spec JSON: {}", e),
+                            false,
+                        );
+                        return;
+                    }
+                };
+                let jid = spec.job_id.clone();
+                let (r, val) = probe::run_probe(&spec, in_file, cancel);
+                (jid, r, val)
+            }
+            "extract_subs" => {
+                let spec = match extract_subs::parse_extract_subs_spec(pending.spec) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        drop(in_file);
+                        drop(out_file);
+                        emit_job_error(
+                            ctrl_writer,
+                            req_id,
+                            "",
+                            "invalid_request",
+                            &format!("malformed extract_subs spec JSON: {}", e),
+                            false,
+                        );
+                        return;
+                    }
+                };
+                let Some(out_file) = out_file else {
+                    drop(in_file);
+                    emit_job_error(
+                        ctrl_writer,
+                        req_id,
+                        &spec.job_id,
+                        "invalid_request",
+                        "extract_subs job requires an attached 'out' fd",
+                        false,
+                    );
+                    return;
+                };
+                let jid = spec.job_id.clone();
+                let r = extract_subs::run_extract_subs(&spec, in_file, out_file, cancel);
+                (jid, r, None)
+            }
+            "build_bif" => {
+                let spec = match bif::parse_build_bif_spec(pending.spec) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        drop(in_file);
+                        drop(out_file);
+                        emit_job_error(
+                            ctrl_writer,
+                            req_id,
+                            "",
+                            "invalid_request",
+                            &format!("malformed build_bif spec JSON: {}", e),
+                            false,
+                        );
+                        return;
+                    }
+                };
+                let Some(out_file) = out_file else {
+                    drop(in_file);
+                    emit_job_error(
+                        ctrl_writer,
+                        req_id,
+                        &spec.job_id,
+                        "invalid_request",
+                        "build_bif job requires an attached 'out' fd",
+                        false,
+                    );
+                    return;
+                };
+                let jid = spec.job_id.clone();
+                let r = bif::run_build_bif(&spec, in_file, out_file, cancel);
+                (jid, r, None)
+            }
+            other => {
+                drop(in_file);
+                drop(out_file);
+                emit_job_error(
+                    ctrl_writer,
+                    req_id,
+                    "",
+                    "unsupported",
+                    &format!("unsupported job kind '{}'", other),
+                    true,
+                );
+                return;
+            }
+        };
 
     let elapsed_ms = t0.elapsed().as_millis() as i64;
     if res.canceled || cancel.is_canceled() {
         emit_job_done(
             ctrl_writer,
             req_id,
-            &job.job_id,
+            &job_id,
             true,
             elapsed_ms,
             res.frames,
@@ -288,15 +384,15 @@ fn execute_job(
         emit_job_done(
             ctrl_writer,
             req_id,
-            &job.job_id,
+            &job_id,
             false,
             elapsed_ms,
             res.frames,
-            None,
+            result_json,
         );
     } else {
         let code = if res.code.is_empty() {
-            "transcode_failed"
+            "job_failed"
         } else {
             res.code.as_str()
         };
@@ -308,7 +404,7 @@ fn execute_job(
         emit_job_error(
             ctrl_writer,
             req_id,
-            &job.job_id,
+            &job_id,
             code,
             msg,
             res.fallback_ok,
