@@ -12,6 +12,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/mpegts"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -65,8 +66,8 @@ func (s *Service) ServeRemuxTSMaster(ctx context.Context, w http.ResponseWriter,
 		}
 	}
 
-	body, err := mpegts.BuildTSMasterPlaylist(cmaf.MasterPlaylistSpec{
-		Video: cmaf.VideoRendition{
+	body, err := mpegts.BuildTSMasterPlaylist(hls.MasterPlaylistSpec{
+		Video: hls.VideoRendition{
 			BandwidthBPS: estimateBandwidthBPS(asset, cached.index.DurationMS),
 			Width:        int(cached.index.VideoTrack.Width),
 			Height:       int(cached.index.VideoTrack.Height),
@@ -337,8 +338,8 @@ func (s *Service) ServeHybridTSMaster(ctx context.Context, w http.ResponseWriter
 		}
 	}
 
-	body, err := mpegts.BuildTSMasterPlaylist(cmaf.MasterPlaylistSpec{
-		Video: cmaf.VideoRendition{
+	body, err := mpegts.BuildTSMasterPlaylist(hls.MasterPlaylistSpec{
+		Video: hls.VideoRendition{
 			BandwidthBPS: estimateBandwidthBPS(asset, cached.index.DurationMS),
 			Width:        int(cached.index.VideoTrack.Width),
 			Height:       int(cached.index.VideoTrack.Height),
@@ -525,8 +526,8 @@ func (s *Service) ServeTranscodeTSMaster(ctx context.Context, w http.ResponseWri
 	audioTrack := selectHybridTSAudioTrack(asset, profile, rawQuery)
 	codecs := buildTranscodeRFC6381Codecs(meta.vcodec, "aac", meta.width, meta.height, meta.bitDepth, audioTrack != remuxTSAudioNoneKey)
 
-	body, err := mpegts.BuildTSMasterPlaylist(cmaf.MasterPlaylistSpec{
-		Video: cmaf.VideoRendition{
+	body, err := mpegts.BuildTSMasterPlaylist(hls.MasterPlaylistSpec{
+		Video: hls.VideoRendition{
 			BandwidthBPS: meta.bps,
 			Width:        meta.width,
 			Height:       meta.height,
@@ -561,7 +562,7 @@ func (s *Service) ServeTranscodeTSPlaylist(ctx context.Context, w http.ResponseW
 	if win.durationMS <= 0 {
 		return ErrInvalidRequest
 	}
-	segments, err := cmaf.FixedGridSegments(win.durationMS, s.gridMS)
+	segments, err := hls.FixedGridSegments(win.durationMS, s.gridMS)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}

@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/moooyo/goby/internal/core/compute"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
@@ -128,7 +128,7 @@ func (r *localWarmPoolRunner) RunStreamProgressive(
 		}
 	}
 
-	splitOpts := cmaf.StreamSplitOptions{
+	splitOpts := stream.StreamSplitOptions{
 		AnchorStartMS: payload.StartMS,
 		StartSequence: uint32(startSeg + 1),
 	}
@@ -138,7 +138,7 @@ func (r *localWarmPoolRunner) RunStreamProgressive(
 
 	err := r.pool.RunJob(ctx, payload, demuxRC, func(outR io.Reader) (bool, error) {
 		if useAudioSchedule {
-			aligner := cmaf.NewAudioScheduleAligner(outR, rawReq.SegmentSchedule[startSeg:], uint32(startSeg+1), splitOpts)
+			aligner := stream.NewAudioScheduleAligner(outR, rawReq.SegmentSchedule[startSeg:], uint32(startSeg+1), splitOpts)
 			initSeg, ierr := aligner.ReadInit()
 			if ierr != nil {
 				if errors.Is(ierr, io.EOF) {
@@ -165,7 +165,7 @@ func (r *localWarmPoolRunner) RunStreamProgressive(
 			}
 		}
 
-		splitter := cmaf.NewStreamSplitter(outR, splitOpts)
+		splitter := stream.NewStreamSplitter(outR, splitOpts)
 		initSeg, ierr := splitter.ReadInit()
 		if ierr != nil {
 			if errors.Is(ierr, io.EOF) {
@@ -176,7 +176,7 @@ func (r *localWarmPoolRunner) RunStreamProgressive(
 		if err := emitChunk(-1, initSeg, true); err != nil {
 			return false, err
 		}
-		chunker := cmaf.NewSegmentChunker(splitter, startSeg, payload.GridDurationMS, chunked)
+		chunker := stream.NewSegmentChunker(splitter, startSeg, payload.GridDurationMS, chunked)
 		for {
 			ch, ferr := chunker.NextChunk()
 			if errors.Is(ferr, io.EOF) {

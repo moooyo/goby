@@ -31,6 +31,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/platform/bus"
@@ -651,7 +652,7 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 		if len(initSeg) == 0 || len(seg1) == 0 {
 			t.Fatalf("expected init + seg1 bytes, got init=%d seg1=%d", len(initSeg), len(seg1))
 		}
-		sp := cmaf.NewStreamSplitter(bytes.NewReader(append(initSeg, seg1...)))
+		sp := stream.NewStreamSplitter(bytes.NewReader(append(initSeg, seg1...)))
 		if _, err := sp.ReadInit(); err != nil {
 			t.Fatalf("parse emitted init: %v", err)
 		}

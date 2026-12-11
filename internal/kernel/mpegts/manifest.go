@@ -5,14 +5,15 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 )
 
 // BuildTSMasterPlaylist generates an RFC 8216 HLS v3 master playlist for muxed
 // MPEG-TS delivery (no EXT-X-MAP or HLS v7 fMP4 extensions).
-func BuildTSMasterPlaylist(spec cmaf.MasterPlaylistSpec) ([]byte, error) {
+func BuildTSMasterPlaylist(spec hls.MasterPlaylistSpec) ([]byte, error) {
 	variants := spec.Variants
 	if len(variants) == 0 {
-		variants = []cmaf.VideoRendition{spec.Video}
+		variants = []hls.VideoRendition{spec.Video}
 	}
 	cleanQuery := strings.TrimPrefix(strings.TrimSpace(spec.Query), "?")
 
@@ -37,11 +38,11 @@ func BuildTSMasterPlaylist(spec cmaf.MasterPlaylistSpec) ([]byte, error) {
 
 	for i, v := range variants {
 		if v.Width < 0 || v.Height < 0 || (v.Width == 0) != (v.Height == 0) {
-			return nil, cmaf.ErrInvalidManifest
+			return nil, hls.ErrInvalidManifest
 		}
 		bw := v.BandwidthBPS
 		if bw <= 0 {
-			bw = cmaf.DefaultBandwidthBPS
+			bw = hls.DefaultBandwidthBPS
 		}
 
 		var attrs []string
@@ -66,13 +67,13 @@ func BuildTSMasterPlaylist(spec cmaf.MasterPlaylistSpec) ([]byte, error) {
 			}
 		}
 		resolvedURI := resolveTSURI(rawURI, spec.BasePath, cleanQuery)
-		if !cmaf.ValidManifestURI(resolvedURI) {
-			return nil, cmaf.ErrInvalidManifest
+		if !hls.ValidManifestURI(resolvedURI) {
+			return nil, hls.ErrInvalidManifest
 		}
 
 		fmt.Fprintf(&b, "#EXT-X-STREAM-INF:%s\n%s\n", strings.Join(attrs, ","), resolvedURI)
-		if b.Len() > cmaf.MaxManifestBytes {
-			return nil, cmaf.ErrManifestLimit
+		if b.Len() > hls.MaxManifestBytes {
+			return nil, hls.ErrManifestLimit
 		}
 	}
 
@@ -83,18 +84,18 @@ func BuildTSMasterPlaylist(spec cmaf.MasterPlaylistSpec) ([]byte, error) {
 // self-contained MPEG-TS segments (no EXT-X-MAP).
 func BuildTSMediaPlaylist(segments []cmaf.SegmentSpec, segURI func(index int) string) ([]byte, error) {
 	if len(segments) == 0 || segURI == nil {
-		return nil, cmaf.ErrInvalidManifest
+		return nil, hls.ErrInvalidManifest
 	}
-	if len(segments) > cmaf.MaxManifestSegments {
-		return nil, cmaf.ErrManifestLimit
+	if len(segments) > hls.MaxManifestSegments {
+		return nil, hls.ErrManifestLimit
 	}
 	for _, seg := range segments {
 		if seg.DurationMS() <= 0 {
-			return nil, cmaf.ErrInvalidManifest
+			return nil, hls.ErrInvalidManifest
 		}
 	}
 
-	targetSec := cmaf.TargetDurationSeconds(segments)
+	targetSec := hls.TargetDurationSeconds(segments)
 	if targetSec < 1 {
 		targetSec = 1
 	}
@@ -106,12 +107,12 @@ func BuildTSMediaPlaylist(segments []cmaf.SegmentSpec, segURI func(index int) st
 	const endList = "#EXT-X-ENDLIST\n"
 	for i, seg := range segments {
 		uri := segURI(i)
-		if !cmaf.ValidManifestURI(uri) {
-			return nil, cmaf.ErrInvalidManifest
+		if !hls.ValidManifestURI(uri) {
+			return nil, hls.ErrInvalidManifest
 		}
-		extinf := fmt.Sprintf("#EXTINF:%s,\n", cmaf.FormatDurationMS(seg.DurationMS()))
-		if len(extinf)+len(uri)+1+len(endList) > cmaf.MaxManifestBytes-b.Len() {
-			return nil, cmaf.ErrManifestLimit
+		extinf := fmt.Sprintf("#EXTINF:%s,\n", hls.FormatDurationMS(seg.DurationMS()))
+		if len(extinf)+len(uri)+1+len(endList) > hls.MaxManifestBytes-b.Len() {
+			return nil, hls.ErrManifestLimit
 		}
 		b.WriteString(extinf)
 		b.WriteString(uri)

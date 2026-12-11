@@ -1,6 +1,7 @@
 // Package cmaf provides a pure Go standard-library CMAF/fMP4 demuxer (MP4/MOV
-// and Matroska/WebM), muxer, multi-track demuxer, live stream fragment splitter,
-// and HLS v7 CMAF manifest generator.
+// and Matroska/WebM), muxer, index codec, and multi-track demuxer.
+// Live fMP4 stream splitting/alignment lives in internal/kernel/cmaf/stream and
+// HLS v7 CMAF manifest generation lives in internal/kernel/cmaf/hls.
 package cmaf
 
 import (
@@ -387,9 +388,9 @@ func (idx *Index) ReadSegment(r io.ReaderAt, seg SegmentSpec) ([]SegmentTrack, e
 	}
 }
 
-// rescaleInt64 computes round-to-nearest (val * num) / den using 128-bit
+// RescaleInt64 computes round-to-nearest (val * num) / den using 128-bit
 // intermediate arithmetic to avoid int64 overflow.
-func rescaleInt64(val, num, den int64) int64 {
+func RescaleInt64(val, num, den int64) int64 {
 	if val == 0 || num == 0 || den <= 0 {
 		return 0
 	}

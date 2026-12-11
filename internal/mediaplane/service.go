@@ -16,6 +16,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -258,7 +259,7 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	gridMS := cfg.GridDurationMS
 	if gridMS <= 0 {
-		gridMS = cmaf.DefaultGridDurationMS
+		gridMS = hls.DefaultGridDurationMS
 	}
 	llhlsBlockTimeout := cfg.LLHLSBlockTimeout
 	if llhlsBlockTimeout <= 0 {
@@ -543,7 +544,7 @@ func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r
 	}
 
 	audioMetaByIdx := indexAudioMeta(asset.AudioTracks)
-	audioRenditions := make([]cmaf.AudioRendition, 0, len(cached.index.AudioTracks))
+	audioRenditions := make([]hls.AudioRendition, 0, len(cached.index.AudioTracks))
 	for i, tr := range cached.index.AudioTracks {
 		if !tr.CMAFMuxable {
 			continue
@@ -578,7 +579,7 @@ func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r
 		if i < len(cached.audioCodecs) {
 			codecStr = cached.audioCodecs[i]
 		}
-		audioRenditions = append(audioRenditions, cmaf.AudioRendition{
+		audioRenditions = append(audioRenditions, hls.AudioRendition{
 			Name:       name,
 			Language:   lang,
 			Channels:   channels,
@@ -589,8 +590,8 @@ func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r
 		})
 	}
 
-	spec := cmaf.MasterPlaylistSpec{
-		Video: cmaf.VideoRendition{
+	spec := hls.MasterPlaylistSpec{
+		Video: hls.VideoRendition{
 			BandwidthBPS: estimateBandwidthBPS(asset, cached.index.DurationMS),
 			Width:        int(cached.index.VideoTrack.Width),
 			Height:       int(cached.index.VideoTrack.Height),
@@ -601,7 +602,7 @@ func (s *Service) ServeRemuxMaster(ctx context.Context, w http.ResponseWriter, r
 		Subtitles: buildMasterSubtitleRenditions(r, asset, -1),
 		Query:     ticketQueryOnly(rawQuery),
 	}
-	body, err := cmaf.BuildMasterPlaylist(spec)
+	body, err := hls.BuildMasterPlaylist(spec)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
@@ -639,7 +640,7 @@ func (s *Service) ServeRemuxPlaylist(ctx context.Context, w http.ResponseWriter,
 		return err
 	}
 	tq := ticketQueryOnly(rawQuery)
-	body, err := cmaf.BuildNaturalGOPPlaylist(cmaf.NaturalGOPPlaylistSpec{
+	body, err := hls.BuildNaturalGOPPlaylist(hls.NaturalGOPPlaylistSpec{
 		InitURI:  appendQuery("init.mp4", tq),
 		StartMS:  startMS,
 		Segments: segments,
@@ -801,7 +802,7 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 	if spec, ok := s.LookupTranscodeSpec(profile); ok && spec.AudioCodec != "" {
 		targetAudioCodec = inferHybridAudioCodecString(spec.AudioCodec)
 	}
-	audioRenditions := make([]cmaf.AudioRendition, 0, max(1, len(asset.AudioTracks)))
+	audioRenditions := make([]hls.AudioRendition, 0, max(1, len(asset.AudioTracks)))
 	if len(asset.AudioTracks) > 0 {
 		for i, tr := range asset.AudioTracks {
 			name := tr.Title
@@ -816,7 +817,7 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 			if ch <= 0 {
 				ch = 2
 			}
-			audioRenditions = append(audioRenditions, cmaf.AudioRendition{
+			audioRenditions = append(audioRenditions, hls.AudioRendition{
 				Name:       name,
 				Language:   lang,
 				Channels:   ch,
@@ -827,7 +828,7 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 			})
 		}
 	} else {
-		audioRenditions = append(audioRenditions, cmaf.AudioRendition{
+		audioRenditions = append(audioRenditions, hls.AudioRendition{
 			Name:       "Audio 1",
 			Language:   "und",
 			Channels:   2,
@@ -838,8 +839,8 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 		})
 	}
 
-	spec := cmaf.MasterPlaylistSpec{
-		Video: cmaf.VideoRendition{
+	spec := hls.MasterPlaylistSpec{
+		Video: hls.VideoRendition{
 			BandwidthBPS: estimateBandwidthBPS(asset, cached.index.DurationMS),
 			Width:        int(cached.index.VideoTrack.Width),
 			Height:       int(cached.index.VideoTrack.Height),
@@ -850,7 +851,7 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 		Subtitles: buildMasterSubtitleRenditions(r, asset, -1),
 		Query:     ticketQueryOnly(rawQuery),
 	}
-	body, err := cmaf.BuildMasterPlaylist(spec)
+	body, err := hls.BuildMasterPlaylist(spec)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
@@ -886,7 +887,7 @@ func (s *Service) ServeHybridAudioPlaylist(ctx context.Context, w http.ResponseW
 		if len(segments) == 0 {
 			return ErrInvalidSegment
 		}
-		body, err := cmaf.BuildNaturalGOPPlaylist(cmaf.NaturalGOPPlaylistSpec{
+		body, err := hls.BuildNaturalGOPPlaylist(hls.NaturalGOPPlaylistSpec{
 			InitURI:  appendQuery("init.mp4", tq),
 			StartMS:  startMS,
 			Segments: segments,
@@ -909,7 +910,7 @@ func (s *Service) ServeHybridAudioPlaylist(ctx context.Context, w http.ResponseW
 	if durMS <= 0 {
 		return ErrInvalidRequest
 	}
-	body, err := cmaf.BuildFixedGridPlaylist(cmaf.FixedGridPlaylistSpec{
+	body, err := hls.BuildFixedGridPlaylist(hls.FixedGridPlaylistSpec{
 		DurationMS: durMS,
 		GridMS:     s.gridMS,
 		StartMS:    startMS,
@@ -1099,8 +1100,8 @@ func (s *Service) serveTranscodeMaster(ctx context.Context, w http.ResponseWrite
 		}
 	}
 
-	variants := make([]cmaf.VideoRendition, 0, len(playback.StandardLadder)+1)
-	variants = append(variants, cmaf.VideoRendition{
+	variants := make([]hls.VideoRendition, 0, len(playback.StandardLadder)+1)
+	variants = append(variants, hls.VideoRendition{
 		BandwidthBPS: meta.bps,
 		Width:        meta.width,
 		Height:       meta.height,
@@ -1141,7 +1142,7 @@ func (s *Service) serveTranscodeMaster(ctx context.Context, w http.ResponseWrite
 				continue
 			}
 			rungCodecs := buildTranscodeRFC6381Codecs(meta.vcodec, "", rungW, rungH, meta.bitDepth, false)
-			variants = append(variants, cmaf.VideoRendition{
+			variants = append(variants, hls.VideoRendition{
 				BandwidthBPS: rung.BitrateBPS,
 				Width:        rungW,
 				Height:       rungH,
@@ -1151,7 +1152,7 @@ func (s *Service) serveTranscodeMaster(ctx context.Context, w http.ResponseWrite
 		}
 	}
 
-	body, err := cmaf.BuildMasterPlaylist(cmaf.MasterPlaylistSpec{
+	body, err := hls.BuildMasterPlaylist(hls.MasterPlaylistSpec{
 		Variants:  variants,
 		Audio:     audioRenditions,
 		Subtitles: subRenditions,
@@ -1171,7 +1172,7 @@ func (s *Service) buildTranscodeAudioRenditions(
 	backend storage.Backend,
 	meta transcodeMasterMeta,
 	rawQuery string,
-) []cmaf.AudioRendition {
+) []hls.AudioRendition {
 	if len(asset.AudioTracks) == 0 {
 		return nil
 	}
@@ -1206,7 +1207,7 @@ func (s *Service) buildTranscodeAudioRenditions(
 		}
 	}
 
-	renditions := make([]cmaf.AudioRendition, 0, len(asset.AudioTracks))
+	renditions := make([]hls.AudioRendition, 0, len(asset.AudioTracks))
 	for i, tr := range asset.AudioTracks {
 		name := tr.Title
 		if name == "" {
@@ -1237,7 +1238,7 @@ func (s *Service) buildTranscodeAudioRenditions(
 				if codecStr == "" {
 					codecStr = inferHybridAudioCodecString(targetAudioCodec)
 				}
-				renditions = append(renditions, cmaf.AudioRendition{
+				renditions = append(renditions, hls.AudioRendition{
 					Name:       name,
 					Language:   lang,
 					Channels:   srcCh,
@@ -1255,7 +1256,7 @@ func (s *Service) buildTranscodeAudioRenditions(
 			outCh = targetChannels
 		}
 		audioProfile := playback.EncodeAudioProfileToken(targetAudioCodec, outCh, -1)
-		renditions = append(renditions, cmaf.AudioRendition{
+		renditions = append(renditions, hls.AudioRendition{
 			Name:       name,
 			Language:   lang,
 			Channels:   outCh,
@@ -1334,7 +1335,7 @@ func (s *Service) serveFallbackTranscodePlaylist(ctx context.Context, w http.Res
 	}
 	fallbackProfile := s.buildFallbackTranscodeProfile(ctx, asset, "", track)
 	tq := ticketQueryOnly(rawQuery)
-	body, err := cmaf.BuildFixedGridPlaylist(cmaf.FixedGridPlaylistSpec{
+	body, err := hls.BuildFixedGridPlaylist(hls.FixedGridPlaylistSpec{
 		DurationMS: win.durationMS,
 		GridMS:     s.gridMS,
 		StartMS:    startMS,
@@ -1580,7 +1581,7 @@ func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWri
 		return s.serveTranscodeLLHLSPlaylist(ctx, w, r, asset, backend, profile, rawQuery, win, startMS, llParams)
 	}
 	tq := ticketQueryOnly(rawQuery)
-	body, err := cmaf.BuildFixedGridPlaylist(cmaf.FixedGridPlaylistSpec{
+	body, err := hls.BuildFixedGridPlaylist(hls.FixedGridPlaylistSpec{
 		DurationMS: win.durationMS,
 		GridMS:     s.gridMS,
 		StartMS:    startMS,
@@ -2523,7 +2524,7 @@ func estimateBandwidthBPS(asset AssetMeta, durationMS int64) int64 {
 			return bps
 		}
 	}
-	return cmaf.DefaultBandwidthBPS
+	return hls.DefaultBandwidthBPS
 }
 
 func inferHybridAudioCodecString(profile string) string {
@@ -2870,7 +2871,7 @@ func resolveHybridVideoURI(r *http.Request, assetID int64, profile string) strin
 				base = fwd + base
 			}
 			candidate := path.Clean(base + "/remux/video/main.m3u8")
-			if cmaf.ValidManifestURI(candidate) {
+			if hls.ValidManifestURI(candidate) {
 				return candidate
 			}
 		}
@@ -2898,7 +2899,7 @@ func resolveTranscodeSiblingURI(r *http.Request, assetID int64, profile, rungPro
 				base = fwd + base
 			}
 			candidate := path.Clean(base + "/" + rungProfile + "/video/main.m3u8")
-			if cmaf.ValidManifestURI(candidate) {
+			if hls.ValidManifestURI(candidate) {
 				return candidate
 			}
 		}
@@ -2921,7 +2922,7 @@ func resolveTranscodeAssetURI(r *http.Request, assetID int64, profile, suffix st
 				base = fwd + base
 			}
 			candidate := path.Clean(base + "/" + suffix)
-			if cmaf.ValidManifestURI(candidate) {
+			if hls.ValidManifestURI(candidate) {
 				return candidate
 			}
 		}
@@ -2930,7 +2931,7 @@ func resolveTranscodeAssetURI(r *http.Request, assetID int64, profile, suffix st
 	if r != nil {
 		if fwd := sanitizeForwardedPrefix(r.Header.Get("X-Forwarded-Prefix")); fwd != "" {
 			candidate := path.Clean(fwd + fallback)
-			if cmaf.ValidManifestURI(candidate) {
+			if hls.ValidManifestURI(candidate) {
 				return candidate
 			}
 		}

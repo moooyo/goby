@@ -414,10 +414,10 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 
 	var durationMS int64
 	if movieDuration > 0 {
-		durationMS = rescaleInt64(int64(movieDuration), MillisecondsPerSecond, int64(movieTimescale))
+		durationMS = RescaleInt64(int64(movieDuration), MillisecondsPerSecond, int64(movieTimescale))
 	}
 	if videoTable != nil && videoTable.totalDuration > 0 {
-		vt := rescaleInt64(videoTable.totalDuration+videoTable.editShift, MillisecondsPerSecond, int64(videoTable.cfg.Timescale))
+		vt := RescaleInt64(videoTable.totalDuration+videoTable.editShift, MillisecondsPerSecond, int64(videoTable.cfg.Timescale))
 		if vt > durationMS {
 			durationMS = vt
 		}
@@ -425,7 +425,7 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 	if durationMS <= 0 {
 		for _, tbl := range audioTables {
 			if tbl.totalDuration > 0 {
-				at := rescaleInt64(tbl.totalDuration+tbl.editShift, MillisecondsPerSecond, int64(tbl.cfg.Timescale))
+				at := RescaleInt64(tbl.totalDuration+tbl.editShift, MillisecondsPerSecond, int64(tbl.cfg.Timescale))
 				if at > durationMS {
 					durationMS = at
 				}
@@ -458,7 +458,7 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 				SampleIndex: sampleIdx,
 				PTS:         pts,
 				DTS:         dts + videoTable.dtsShift,
-				TimeMS:      rescaleInt64(pts, MillisecondsPerSecond, int64(videoTable.cfg.Timescale)),
+				TimeMS:      RescaleInt64(pts, MillisecondsPerSecond, int64(videoTable.cfg.Timescale)),
 				Offset:      off,
 			})
 			return nil
@@ -488,7 +488,7 @@ func indexMultiAudioMP4(r io.ReaderAt, size int64, videoTrackIdx int, audioTrack
 	} else if len(keyframes) == 0 && len(audioTables) > 0 && audioTables[0].sampleCount > 0 {
 		firstPTS := audioTables[0].dtsAt(0) + int64(audioTables[0].ctsAt(0)) + audioTables[0].editShift
 		if firstPTS > 0 {
-			originMS = rescaleInt64(firstPTS, MillisecondsPerSecond, int64(audioTables[0].cfg.Timescale))
+			originMS = RescaleInt64(firstPTS, MillisecondsPerSecond, int64(audioTables[0].cfg.Timescale))
 		}
 	}
 
@@ -577,10 +577,10 @@ func selectMP4VideoRange(video *mp4TrackTable, seg SegmentSpec) (int, int) {
 		vStart = seg.StartVideoSample
 		vEnd = seg.EndVideoSample
 	} else {
-		targetStartDTS := rescaleInt64(seg.StartMS, int64(video.cfg.Timescale), MillisecondsPerSecond) - video.editShift
+		targetStartDTS := RescaleInt64(seg.StartMS, int64(video.cfg.Timescale), MillisecondsPerSecond) - video.editShift
 		vStart = video.sampleAtDTS(targetStartDTS)
 		if seg.EndMS > seg.StartMS {
-			targetEndDTS := rescaleInt64(seg.EndMS, int64(video.cfg.Timescale), MillisecondsPerSecond) - video.editShift
+			targetEndDTS := RescaleInt64(seg.EndMS, int64(video.cfg.Timescale), MillisecondsPerSecond) - video.editShift
 			vEnd = video.sampleAtDTS(targetEndDTS)
 		} else {
 			vEnd = int(video.sampleCount)

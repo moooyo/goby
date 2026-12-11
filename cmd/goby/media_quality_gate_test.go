@@ -20,6 +20,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/mpegts"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -522,12 +523,12 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 			if len(seqs) < 2 {
 				t.Fatalf("segment %d expected >=2 mfhd sequence numbers, got %v", segIdx, seqs)
 			}
-			wantBase := uint32(segIdx)*cmaf.ChunkedSequenceStride + 1
+			wantBase := uint32(segIdx)*stream.ChunkedSequenceStride + 1
 			for i, gotSeq := range seqs {
 				wantSeq := wantBase + uint32(i)
 				if gotSeq != wantSeq {
 					t.Fatalf("segment %d chunk %d mfhd.sequence_number = %d, want %d (stride=%d, all=%v)",
-						segIdx, i, gotSeq, wantSeq, cmaf.ChunkedSequenceStride, seqs)
+						segIdx, i, gotSeq, wantSeq, stream.ChunkedSequenceStride, seqs)
 				}
 			}
 		}

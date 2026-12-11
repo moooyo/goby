@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/platform/blob"
 )
@@ -47,11 +47,11 @@ func canServeHLSTextSubtitle(asset AssetMeta, sub SubtitleMeta) bool {
 	return !sub.IsExternal && isMKVContainer(asset.Container, asset.RelPath)
 }
 
-func buildMasterSubtitleRenditions(r *http.Request, asset AssetMeta, burnSubtitleIdx int) []cmaf.SubtitleRendition {
+func buildMasterSubtitleRenditions(r *http.Request, asset AssetMeta, burnSubtitleIdx int) []hls.SubtitleRendition {
 	if burnSubtitleIdx >= 0 || len(asset.Subtitles) == 0 {
 		return nil
 	}
-	out := make([]cmaf.SubtitleRendition, 0, len(asset.Subtitles))
+	out := make([]hls.SubtitleRendition, 0, len(asset.Subtitles))
 	for _, sub := range asset.Subtitles {
 		if !canServeHLSTextSubtitle(asset, sub) {
 			continue
@@ -69,7 +69,7 @@ func buildMasterSubtitleRenditions(r *http.Request, asset AssetMeta, burnSubtitl
 		if lang == "" {
 			lang = "und"
 		}
-		out = append(out, cmaf.SubtitleRendition{
+		out = append(out, hls.SubtitleRendition{
 			Name:       name,
 			Language:   lang,
 			Default:    sub.IsDefault,
@@ -97,7 +97,7 @@ func resolveAssetSubpathURI(r *http.Request, assetID int64, subpath string) stri
 				base = fwd + base
 			}
 			candidate := path.Clean(base + subpath)
-			if cmaf.ValidManifestURI(candidate) {
+			if hls.ValidManifestURI(candidate) {
 				return candidate
 			}
 		}
@@ -106,7 +106,7 @@ func resolveAssetSubpathURI(r *http.Request, assetID int64, subpath string) stri
 	if r != nil {
 		if fwd := sanitizeForwardedPrefix(r.Header.Get("X-Forwarded-Prefix")); fwd != "" {
 			candidate := path.Clean(fwd + fallback)
-			if cmaf.ValidManifestURI(candidate) {
+			if hls.ValidManifestURI(candidate) {
 				return candidate
 			}
 		}
@@ -151,13 +151,13 @@ func (s *Service) ServeSubtitlePlaylist(
 	}
 	targetSec := max(1, int((durMS+999)/1000))
 	vttURI := appendQuery("sub.vtt", ticketQueryOnly(rawQuery))
-	if !cmaf.ValidManifestURI(vttURI) {
+	if !hls.ValidManifestURI(vttURI) {
 		return ErrInvalidRequest
 	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:%s,\n%s\n#EXT-X-ENDLIST\n",
-		targetSec, cmaf.FormatDurationMS(durMS), vttURI)
+		targetSec, hls.FormatDurationMS(durMS), vttURI)
 	writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, []byte(b.String()))
 	return nil
 }

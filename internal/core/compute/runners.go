@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/reqid"
@@ -62,11 +62,11 @@ func isRemoteUnreachableError(err error) bool {
 
 // LocalFFmpegRunner executes FFmpeg directly via exec.CommandContext (zero shell
 // wrappers) using kernel/ffmpeg argv builders and splits stdout fragmented MP4
-// into immutable CMAF init and media segments via kernel/cmaf.StreamSplitter.
+// into immutable CMAF init and media segments via kernel/cmaf/stream.StreamSplitter.
 type LocalFFmpegRunner struct {
 	FFmpegBin    string
 	Hardware     ffmpeg.HardwareMatrix
-	SplitterOpts cmaf.StreamSplitOptions
+	SplitterOpts stream.StreamSplitOptions
 	ExtraEnv     []string
 }
 
@@ -276,7 +276,7 @@ func (r *LocalFFmpegRunner) RunStreamProgressive(ctx context.Context, rawReq Seg
 
 	var streamErr error
 	if useAudioSchedule {
-		aligner := cmaf.NewAudioScheduleAligner(stdout, req.SegmentSchedule[startSeg:], uint32(startSeg+1), splitOpts)
+		aligner := stream.NewAudioScheduleAligner(stdout, req.SegmentSchedule[startSeg:], uint32(startSeg+1), splitOpts)
 		initSeg, ierr := aligner.ReadInit()
 		if ierr != nil {
 			if !errors.Is(ierr, io.EOF) {
@@ -303,7 +303,7 @@ func (r *LocalFFmpegRunner) RunStreamProgressive(ctx context.Context, rawReq Seg
 			}
 		}
 	} else {
-		splitter := cmaf.NewStreamSplitter(stdout, splitOpts)
+		splitter := stream.NewStreamSplitter(stdout, splitOpts)
 		initSeg, ierr := splitter.ReadInit()
 		if ierr != nil {
 			if !errors.Is(ierr, io.EOF) {
@@ -312,7 +312,7 @@ func (r *LocalFFmpegRunner) RunStreamProgressive(ctx context.Context, rawReq Seg
 		} else if err := emitChunk(-1, initSeg, true); err != nil {
 			streamErr = err
 		} else {
-			chunker := cmaf.NewSegmentChunker(splitter, startSeg, gridMS, chunked)
+			chunker := stream.NewSegmentChunker(splitter, startSeg, gridMS, chunked)
 			for {
 				ch, ferr := chunker.NextChunk()
 				if errors.Is(ferr, io.EOF) {

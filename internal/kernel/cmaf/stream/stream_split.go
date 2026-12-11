@@ -1,4 +1,6 @@
-package cmaf
+// Package stream incrementally splits, rebases, chunks, and schedule-aligns
+// live fragmented MP4 / CMAF streams.
+package stream
 
 import (
 	"bufio"
@@ -8,6 +10,8 @@ import (
 	"io"
 	"math"
 	"time"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 )
 
 const (
@@ -26,12 +30,6 @@ const (
 	// BT.1359 lip-sync bounds of +45ms/-125ms) to absorb sub-frame rounding
 	// jitter while correcting any audible/visible A/V anchor drift.
 	timestampRebaseDeadbandMS int64 = 20
-
-	// Additional tfhd flags (ISO/IEC 14496-12 Section 8.8.7).
-	tfhdFlagBaseDataOffsetPresent         uint32 = 0x000001
-	tfhdFlagSampleDescriptionIndexPresent uint32 = 0x000002
-	tfhdFlagDefaultSampleDurationPresent  uint32 = 0x000008
-	tfhdFlagDefaultSampleSizePresent      uint32 = 0x000010
 )
 
 var (
@@ -247,7 +245,7 @@ func (s *StreamSplitter) NextFragment() (StreamFragment, error) {
 			if !s.rebaseDecided {
 				s.rebaseDecided = true
 				if s.anchorStartMS > 0 && moofRes.timescale > 0 {
-					actualStartMS := rescaleInt64(int64(moofRes.baseDecodeTime), MillisecondsPerSecond, int64(moofRes.timescale))
+					actualStartMS := cmaf.RescaleInt64(int64(moofRes.baseDecodeTime), cmaf.MillisecondsPerSecond, int64(moofRes.timescale))
 					diff := s.anchorStartMS - actualStartMS
 					if diff > timestampRebaseDeadbandMS || diff < -timestampRebaseDeadbandMS {
 						s.rebaseDeltaMS = diff
@@ -278,7 +276,7 @@ func (s *StreamSplitter) NextFragment() (StreamFragment, error) {
 				}
 				fragBuf = rebased
 				if s.rebaseDeltaMS != 0 && moofRes.hasTFDT && moofRes.timescale > 0 {
-					deltaUnits := rescaleInt64(s.rebaseDeltaMS, int64(moofRes.timescale), MillisecondsPerSecond)
+					deltaUnits := cmaf.RescaleInt64(s.rebaseDeltaMS, int64(moofRes.timescale), cmaf.MillisecondsPerSecond)
 					baseDecodeTime = applyDeltaU64(baseDecodeTime, deltaUnits)
 				}
 			}
@@ -286,8 +284,8 @@ func (s *StreamSplitter) NextFragment() (StreamFragment, error) {
 			var durMS int64
 			var dur time.Duration
 			if moofRes.timescale > 0 {
-				durMS = rescaleInt64(int64(moofRes.durationUnits), MillisecondsPerSecond, int64(moofRes.timescale))
-				dur = time.Duration(rescaleInt64(int64(moofRes.durationUnits), int64(time.Second), int64(moofRes.timescale)))
+				durMS = cmaf.RescaleInt64(int64(moofRes.durationUnits), cmaf.MillisecondsPerSecond, int64(moofRes.timescale))
+				dur = time.Duration(cmaf.RescaleInt64(int64(moofRes.durationUnits), int64(time.Second), int64(moofRes.timescale)))
 			}
 			return StreamFragment{
 				Sequence:       seq,
@@ -1019,7 +1017,7 @@ func rebaseTraf(rawTraf []byte, hdrLen int, trackTimescales map[uint32]uint32, d
 	}
 	var deltaUnits int64
 	if deltaMS != 0 && timescale > 0 {
-		deltaUnits = rescaleInt64(deltaMS, int64(timescale), MillisecondsPerSecond)
+		deltaUnits = cmaf.RescaleInt64(deltaMS, int64(timescale), cmaf.MillisecondsPerSecond)
 	}
 
 	out := make([]byte, 0, len(rawTraf)+4)

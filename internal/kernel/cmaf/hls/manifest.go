@@ -1,4 +1,6 @@
-package cmaf
+// Package hls generates RFC 8216 / HLS v7 CMAF master, VOD natural-GOP,
+// fixed-grid, and Low-Latency HLS playlists.
+package hls
 
 import (
 	"errors"
@@ -6,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 )
 
 const (
@@ -285,8 +289,8 @@ func BuildMasterPlaylist(spec MasterPlaylistSpec) ([]byte, error) {
 type NaturalGOPPlaylistSpec struct {
 	InitURI           string
 	StartMS           int64
-	Segments          []SegmentSpec
-	SegmentURI        func(index int, seg SegmentSpec) string
+	Segments          []cmaf.SegmentSpec
+	SegmentURI        func(index int, seg cmaf.SegmentSpec) string
 	TargetDurationSec int
 }
 
@@ -300,7 +304,7 @@ func BuildNaturalGOPPlaylist(spec NaturalGOPPlaylistSpec) ([]byte, error) {
 		return nil, ErrManifestLimit
 	}
 
-	segments := append([]SegmentSpec(nil), spec.Segments...)
+	segments := append([]cmaf.SegmentSpec(nil), spec.Segments...)
 	var totalMS int64
 	for _, seg := range segments {
 		durMS := seg.DurationMS()
@@ -359,9 +363,9 @@ type FixedGridPlaylistSpec struct {
 	Discontinuity     bool
 }
 
-// FixedGridSegments computes deterministic fixed-grid SegmentSpecs covering
+// FixedGridSegments computes deterministic fixed-grid cmaf.SegmentSpec entries covering
 // [0, durationMS) with grid size gridMS (defaulting to DefaultGridDurationMS).
-func FixedGridSegments(durationMS, gridMS int64) ([]SegmentSpec, error) {
+func FixedGridSegments(durationMS, gridMS int64) ([]cmaf.SegmentSpec, error) {
 	if durationMS <= 0 {
 		return nil, ErrInvalidManifest
 	}
@@ -372,10 +376,10 @@ func FixedGridSegments(durationMS, gridMS int64) ([]SegmentSpec, error) {
 	if count <= 0 || count > MaxManifestSegments {
 		return nil, ErrManifestLimit
 	}
-	segs := make([]SegmentSpec, count)
+	segs := make([]cmaf.SegmentSpec, count)
 	for i := int64(0); i < count; i++ {
 		start := i * gridMS
-		segs[i] = SegmentSpec{StartMS: start, EndMS: min(start+gridMS, durationMS)}
+		segs[i] = cmaf.SegmentSpec{StartMS: start, EndMS: min(start+gridMS, durationMS)}
 	}
 	return segs, nil
 }
@@ -566,7 +570,7 @@ func BuildLLHLSPlaylist(spec LLHLSPlaylistSpec) ([]byte, error) {
 
 // TargetDurationSeconds computes the minimum valid RFC 8216 EXT-X-TARGETDURATION
 // in whole seconds across segments (at least 1 when any positive segment exists).
-func TargetDurationSeconds(segments []SegmentSpec) int {
+func TargetDurationSeconds(segments []cmaf.SegmentSpec) int {
 	var maxSec int64
 	for _, seg := range segments {
 		durMS := seg.DurationMS()
@@ -588,8 +592,8 @@ func roundedSecondsMS(ms int64) int64 {
 	if ms <= 0 {
 		return 0
 	}
-	sec := ms / MillisecondsPerSecond
-	if ms%MillisecondsPerSecond >= MillisecondsPerSecond/2 {
+	sec := ms / cmaf.MillisecondsPerSecond
+	if ms%cmaf.MillisecondsPerSecond >= cmaf.MillisecondsPerSecond/2 {
 		sec++
 	}
 	return sec
@@ -601,7 +605,7 @@ func FormatDurationMS(ms int64) string {
 	if ms < 0 {
 		ms = 0
 	}
-	return fmt.Sprintf("%d.%03d", ms/MillisecondsPerSecond, ms%MillisecondsPerSecond)
+	return fmt.Sprintf("%d.%03d", ms/cmaf.MillisecondsPerSecond, ms%cmaf.MillisecondsPerSecond)
 }
 
 // ValidManifestURI validates a path-relative or single-slash root-relative ASCII

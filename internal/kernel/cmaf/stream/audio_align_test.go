@@ -1,4 +1,4 @@
-package cmaf
+package stream
 
 import (
 	"bytes"
@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"testing"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 )
 
 func buildSyntheticAACAudioStream(
@@ -18,10 +20,10 @@ func buildSyntheticAACAudioStream(
 ) (initSeg []byte, streamBytes []byte, allPayloads []byte) {
 	t.Helper()
 
-	initSeg, err := BuildInitSegment([]TrackConfig{
+	initSeg, err := cmaf.BuildInitSegment([]cmaf.TrackConfig{
 		{
 			TrackID:     1,
-			Codec:       CodecAAC,
+			Codec:       cmaf.CodecAAC,
 			Timescale:   48000,
 			SampleRate:  48000,
 			Channels:    2,
@@ -38,7 +40,7 @@ func buildSyntheticAACAudioStream(
 	curDTS := baseStartUnits
 	frameIndex := 0
 	for c := 0; c < chunks; c++ {
-		samples := make([]Sample, framesPerChunk)
+		samples := make([]cmaf.Sample, framesPerChunk)
 		for i := 0; i < framesPerChunk; i++ {
 			// Variable frame sizes (12..19 bytes) with unique deterministic pattern
 			// per frame so any dropped, reordered, or duplicated sample is caught.
@@ -48,7 +50,7 @@ func buildSyntheticAACAudioStream(
 			for j := 4; j < sz; j++ {
 				payload[j] = byte((frameIndex*31 + j*17) & 0xFF)
 			}
-			samples[i] = Sample{
+			samples[i] = cmaf.Sample{
 				Data:     payload,
 				Duration: frameDuration,
 				IsSync:   true,
@@ -97,16 +99,16 @@ func buildSyntheticAACAudioStream(
 			w.endBox(mdat)
 			seg = w.bytes()
 		} else {
-			seg, err = BuildMediaSegment(uint32(c+1), []SegmentTrack{
+			seg, err = cmaf.BuildMediaSegment(uint32(c+1), []cmaf.SegmentTrack{
 				{
 					TrackID:             1,
-					Codec:               CodecAAC,
+					Codec:               cmaf.CodecAAC,
 					BaseMediaDecodeTime: curDTS,
 					Samples:             samples,
 				},
 			})
 			if err != nil {
-				t.Fatalf("BuildMediaSegment(%d): %v", c+1, err)
+				t.Fatalf("cmaf.BuildMediaSegment(%d): %v", c+1, err)
 			}
 		}
 
@@ -122,7 +124,7 @@ func TestAudioScheduleAlignerNaturalGOPConservationAndContinuity(t *testing.T) {
 	// 3 chunks = 564 frames = 12032ms total.
 	initSeg, streamBytes, origPayloads := buildSyntheticAACAudioStream(t, 0, 3, 188, 1024, false)
 
-	schedule := []SegmentSpec{
+	schedule := []cmaf.SegmentSpec{
 		{StartMS: 0, EndMS: 3840},
 		{StartMS: 3840, EndMS: 8120},
 		{StartMS: 8120, EndMS: 11960},
@@ -243,7 +245,7 @@ func TestAudioScheduleAlignerNaturalGOPConservationAndContinuity(t *testing.T) {
 
 func TestAudioScheduleAlignerSeekedStartAndIdempotentAnchor(t *testing.T) {
 	// Seeked schedule starting at segment index 2 (startMS = 8120ms, startSequence = 3).
-	schedule := []SegmentSpec{
+	schedule := []cmaf.SegmentSpec{
 		{StartMS: 8120, EndMS: 11960},
 		{StartMS: 11960, EndMS: 16200},
 	}
@@ -269,7 +271,7 @@ func TestAudioScheduleAlignerSeekedStartAndIdempotentAnchor(t *testing.T) {
 			t.Fatalf("expected EOF after 2 seeked fragments, got %v", err)
 		}
 
-		wantStartUnits := uint64(rescaleInt64(8120, 48000, 1000)) // 389760
+		wantStartUnits := uint64(cmaf.RescaleInt64(8120, 48000, 1000)) // 389760
 		if f1.Sequence != 3 || f1.BaseDecodeTime != wantStartUnits {
 			t.Fatalf("frag[0] got seq=%d bdt=%d, want seq=3 bdt=%d", f1.Sequence, f1.BaseDecodeTime, wantStartUnits)
 		}
@@ -312,15 +314,15 @@ func TestAudioScheduleAlignerSeekedStartAndIdempotentAnchor(t *testing.T) {
 	})
 
 	t.Run("rebases_60ms_drift_to_schedule_anchor", func(t *testing.T) {
-		wantStartUnits := uint64(rescaleInt64(8120, 48000, 1000)) // 389760
+		wantStartUnits := uint64(cmaf.RescaleInt64(8120, 48000, 1000)) // 389760
 		for _, tc := range []struct {
 			name       string
 			startUnits uint64
 		}{
 			// +60ms drift (8180ms = 392640 ticks)
-			{"positive_60ms_drift", uint64(rescaleInt64(8180, 48000, 1000))},
+			{"positive_60ms_drift", uint64(cmaf.RescaleInt64(8180, 48000, 1000))},
 			// -60ms drift (8060ms = 386880 ticks)
-			{"negative_60ms_drift", uint64(rescaleInt64(8060, 48000, 1000))},
+			{"negative_60ms_drift", uint64(cmaf.RescaleInt64(8060, 48000, 1000))},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				_, streamBytes, origPayloads := buildSyntheticAACAudioStream(t, tc.startUnits, 2, 188, 1024, true)
@@ -375,7 +377,7 @@ func TestAudioScheduleAlignerEmptySchedulePassthroughAndEarlyEOF(t *testing.T) {
 	t.Run("early_eof_never_emits_empty_fragment", func(t *testing.T) {
 		// Only 1 chunk (~4010ms) for a 3-slot schedule ending at 12000ms.
 		_, streamBytes, origPayloads := buildSyntheticAACAudioStream(t, 0, 1, 188, 1024, false)
-		schedule := []SegmentSpec{
+		schedule := []cmaf.SegmentSpec{
 			{StartMS: 0, EndMS: 3840},
 			{StartMS: 3840, EndMS: 8120},
 			{StartMS: 8120, EndMS: 12000},
@@ -405,9 +407,9 @@ func TestAudioScheduleAlignerEmptySchedulePassthroughAndEarlyEOF(t *testing.T) {
 }
 
 func TestAudioScheduleAlignerResyncsRealGapsAndAbsorbsSmallJitter(t *testing.T) {
-	initSeg, err := BuildInitSegment([]TrackConfig{{
+	initSeg, err := cmaf.BuildInitSegment([]cmaf.TrackConfig{{
 		TrackID:     1,
-		Codec:       CodecAAC,
+		Codec:       cmaf.CodecAAC,
 		Timescale:   48000,
 		SampleRate:  48000,
 		Channels:    2,
@@ -418,18 +420,18 @@ func TestAudioScheduleAlignerResyncsRealGapsAndAbsorbsSmallJitter(t *testing.T) 
 	}
 
 	makeFrag := func(seq uint32, baseDTS uint64, frames int) []byte {
-		samples := make([]Sample, frames)
+		samples := make([]cmaf.Sample, frames)
 		for i := 0; i < frames; i++ {
-			samples[i] = Sample{Data: []byte{0x21, byte(seq), byte(i)}, Duration: 1024, IsSync: true}
+			samples[i] = cmaf.Sample{Data: []byte{0x21, byte(seq), byte(i)}, Duration: 1024, IsSync: true}
 		}
-		seg, err := BuildMediaSegment(seq, []SegmentTrack{{
+		seg, err := cmaf.BuildMediaSegment(seq, []cmaf.SegmentTrack{{
 			TrackID:             1,
-			Codec:               CodecAAC,
+			Codec:               cmaf.CodecAAC,
 			BaseMediaDecodeTime: baseDTS,
 			Samples:             samples,
 		}})
 		if err != nil {
-			t.Fatalf("BuildMediaSegment(%d): %v", seq, err)
+			t.Fatalf("cmaf.BuildMediaSegment(%d): %v", seq, err)
 		}
 		return seg
 	}
@@ -443,7 +445,7 @@ func TestAudioScheduleAlignerResyncsRealGapsAndAbsorbsSmallJitter(t *testing.T) 
 		stream.Write(makeFrag(2, 216000, 165)) // 4500ms -> ends at 384960 (8020ms)
 		stream.Write(makeFrag(3, 384960, 188)) // 8020ms -> ends at 577472 (12030ms)
 
-		schedule := []SegmentSpec{
+		schedule := []cmaf.SegmentSpec{
 			{StartMS: 0, EndMS: 4000},
 			{StartMS: 4000, EndMS: 8000},
 			{StartMS: 8000, EndMS: 12000},
@@ -483,7 +485,7 @@ func TestAudioScheduleAlignerResyncsRealGapsAndAbsorbsSmallJitter(t *testing.T) 
 		stream.Write(makeFrag(1, 0, 188))          // ends at 192512 (4010.67ms)
 		stream.Write(makeFrag(2, 192512+480, 188)) // +10ms jitter (<20ms deadband)
 
-		schedule := []SegmentSpec{
+		schedule := []cmaf.SegmentSpec{
 			{StartMS: 0, EndMS: 4000},
 			{StartMS: 4000, EndMS: 8000},
 		}

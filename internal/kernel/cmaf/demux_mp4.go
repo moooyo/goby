@@ -489,7 +489,7 @@ func (t *mp4TrackTable) resolveELST(movieTimescale uint32) error {
 		if e1.mediaTime < 0 || e1.mediaRateInt != 1 || e1.mediaRateFrac != 0 {
 			return ErrFallback{Reason: "mp4_complex_elst"}
 		}
-		emptyDelayMedia = rescaleInt64(int64(e0.segDur), int64(t.cfg.Timescale), int64(movieTimescale))
+		emptyDelayMedia = RescaleInt64(int64(e0.segDur), int64(t.cfg.Timescale), int64(movieTimescale))
 		mediaStart = e1.mediaTime
 	}
 
@@ -1353,10 +1353,10 @@ func resolveMP4SegmentWindow(video *mp4TrackTable, seg SegmentSpec, durationMS i
 		}
 		if vEnd > vStart && winEndMS <= winStartMS {
 			startPTS := video.dtsAt(vStart) + int64(video.ctsAt(vStart)) + video.editShift
-			winStartMS = rescaleInt64(startPTS, MillisecondsPerSecond, int64(video.cfg.Timescale))
+			winStartMS = RescaleInt64(startPTS, MillisecondsPerSecond, int64(video.cfg.Timescale))
 			if vEnd < int(video.sampleCount) {
 				endPTS := video.dtsAt(vEnd) + int64(video.ctsAt(vEnd)) + video.editShift
-				winEndMS = rescaleInt64(endPTS, MillisecondsPerSecond, int64(video.cfg.Timescale))
+				winEndMS = RescaleInt64(endPTS, MillisecondsPerSecond, int64(video.cfg.Timescale))
 			} else {
 				winEndMS = durationMS
 			}
@@ -1457,14 +1457,14 @@ func selectMP4AudioRange(audio *mp4TrackTable, winStartMS, winEndMS int64, isLas
 		return 0, 0
 	}
 	ts := int64(audio.cfg.Timescale)
-	approxStartDTS := rescaleInt64(winStartMS, ts, MillisecondsPerSecond) - audio.editShift
+	approxStartDTS := RescaleInt64(winStartMS, ts, MillisecondsPerSecond) - audio.editShift
 	start := audio.sampleAtDTS(approxStartDTS)
 	for start > 0 {
 		prevPTS := audio.dtsAt(start-1) + int64(audio.ctsAt(start-1)) + audio.editShift
 		if prevPTS < 0 {
 			break
 		}
-		if rescaleInt64(prevPTS, MillisecondsPerSecond, ts) >= winStartMS {
+		if RescaleInt64(prevPTS, MillisecondsPerSecond, ts) >= winStartMS {
 			start--
 		} else {
 			break
@@ -1472,7 +1472,7 @@ func selectMP4AudioRange(audio *mp4TrackTable, winStartMS, winEndMS int64, isLas
 	}
 	for start < int(audio.sampleCount) {
 		pts := audio.dtsAt(start) + int64(audio.ctsAt(start)) + audio.editShift
-		if pts >= 0 && rescaleInt64(pts, MillisecondsPerSecond, ts) >= winStartMS {
+		if pts >= 0 && RescaleInt64(pts, MillisecondsPerSecond, ts) >= winStartMS {
 			break
 		}
 		start++
@@ -1481,14 +1481,14 @@ func selectMP4AudioRange(audio *mp4TrackTable, winStartMS, winEndMS int64, isLas
 		return start, int(audio.sampleCount)
 	}
 
-	approxEndDTS := rescaleInt64(winEndMS, ts, MillisecondsPerSecond) - audio.editShift
+	approxEndDTS := RescaleInt64(winEndMS, ts, MillisecondsPerSecond) - audio.editShift
 	end := audio.sampleAtDTS(approxEndDTS)
 	if end < start {
 		end = start
 	}
 	for end > start {
 		prevPTS := audio.dtsAt(end-1) + int64(audio.ctsAt(end-1)) + audio.editShift
-		if rescaleInt64(prevPTS, MillisecondsPerSecond, ts) >= winEndMS {
+		if RescaleInt64(prevPTS, MillisecondsPerSecond, ts) >= winEndMS {
 			end--
 		} else {
 			break
@@ -1496,7 +1496,7 @@ func selectMP4AudioRange(audio *mp4TrackTable, winStartMS, winEndMS int64, isLas
 	}
 	for end < int(audio.sampleCount) {
 		pts := audio.dtsAt(end) + int64(audio.ctsAt(end)) + audio.editShift
-		if rescaleInt64(pts, MillisecondsPerSecond, ts) >= winEndMS {
+		if RescaleInt64(pts, MillisecondsPerSecond, ts) >= winEndMS {
 			break
 		}
 		end++

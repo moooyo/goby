@@ -473,9 +473,9 @@ func TestMultiAudioMP4DemuxAndTFDTAlignment(t *testing.T) {
 			t.Fatalf("seg %d sample counts = %d/%d/%d, want 4/4/4", i, vCnt, a0Cnt, a1Cnt)
 		}
 
-		vMS := rescaleInt64(int64(vTFDT), MillisecondsPerSecond, int64(vTS))
-		a0MS := rescaleInt64(int64(a0TFDT), MillisecondsPerSecond, int64(a0TS))
-		a1MS := rescaleInt64(int64(a1TFDT), MillisecondsPerSecond, int64(a1TS))
+		vMS := RescaleInt64(int64(vTFDT), MillisecondsPerSecond, int64(vTS))
+		a0MS := RescaleInt64(int64(a0TFDT), MillisecondsPerSecond, int64(a0TS))
+		a1MS := RescaleInt64(int64(a1TFDT), MillisecondsPerSecond, int64(a1TS))
 
 		if vMS != expectedOriginMS[i] || a0MS != vMS || a1MS != vMS {
 			t.Fatalf("seg %d tfdt timeline drift: video=%dms, audio0=%dms, audio1=%dms, want %dms",
@@ -657,9 +657,9 @@ func TestMultiAudioMKVDemuxAndTFDTAlignment(t *testing.T) {
 			t.Fatalf("seg %d counts = %d/%d/%d, want 2/2/2", i, vCnt, a0Cnt, a1Cnt)
 		}
 
-		vMS := rescaleInt64(int64(vTFDT), MillisecondsPerSecond, int64(vTS))
-		a0MS := rescaleInt64(int64(a0TFDT), MillisecondsPerSecond, int64(a0TS))
-		a1MS := rescaleInt64(int64(a1TFDT), MillisecondsPerSecond, int64(a1TS))
+		vMS := RescaleInt64(int64(vTFDT), MillisecondsPerSecond, int64(vTS))
+		a0MS := RescaleInt64(int64(a0TFDT), MillisecondsPerSecond, int64(a0TS))
+		a1MS := RescaleInt64(int64(a1TFDT), MillisecondsPerSecond, int64(a1TS))
 
 		if vMS != wantMS[i] || a0MS != vMS || a1MS != vMS {
 			t.Fatalf("seg %d MKV tfdt drift: v=%d a0=%d a1=%d want=%d", i, vMS, a0MS, a1MS, wantMS[i])

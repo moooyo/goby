@@ -1895,7 +1895,7 @@ func (m *mkvIndex) collectBlockFrames(
 			ptsMS := nsToMS(ptsNs)
 			*videoOut = append(*videoOut, mkvRawVideoFrame{
 				ptsMS: ptsMS,
-				ptsTS: rescaleInt64(ptsNs, vTS, 1_000_000_000),
+				ptsTS: RescaleInt64(ptsNs, vTS, 1_000_000_000),
 				isKey: isKey,
 				data:  frame,
 			})
@@ -1941,15 +1941,15 @@ func inferMKVAudioFrameDurationNs(audio *mkvTrackInfo, blockDur, timestampScale 
 	}
 	switch audio.cfg.Codec {
 	case CodecAAC:
-		return rescaleInt64(1024, 1_000_000_000, sr)
+		return RescaleInt64(1024, 1_000_000_000, sr)
 	case CodecOpus:
 		return 20_000_000
 	case CodecAC3, CodecEAC3:
-		return rescaleInt64(1536, 1_000_000_000, sr)
+		return RescaleInt64(1536, 1_000_000_000, sr)
 	case CodecFLAC:
-		return rescaleInt64(4096, 1_000_000_000, sr)
+		return RescaleInt64(4096, 1_000_000_000, sr)
 	default:
-		return rescaleInt64(1024, 1_000_000_000, sr)
+		return RescaleInt64(1024, 1_000_000_000, sr)
 	}
 }
 
@@ -2062,7 +2062,7 @@ func buildMKVVideoSegmentTrack(video *mkvTrackInfo, frames []mkvRawVideoFrame, s
 	vTS := int64(video.cfg.Timescale)
 	defaultDurTS := uint32(0)
 	if video.defaultDurNs > 0 {
-		defaultDurTS = uint32(rescaleInt64(int64(video.defaultDurNs), vTS, 1_000_000_000))
+		defaultDurTS = uint32(RescaleInt64(int64(video.defaultDurNs), vTS, 1_000_000_000))
 	}
 
 	type gopRange struct{ start, end int }
@@ -2124,7 +2124,7 @@ func buildMKVVideoSegmentTrack(video *mkvTrackInfo, frames []mkvRawVideoFrame, s
 	}
 
 	dur := make([]uint32, n)
-	segEndTS := rescaleInt64(seg.EndMS, vTS, MillisecondsPerSecond)
+	segEndTS := RescaleInt64(seg.EndMS, vTS, MillisecondsPerSecond)
 	for i := 0; i < n; i++ {
 		if i+1 < n && dts[i+1] > dts[i] {
 			dur[i] = uint32(dts[i+1] - dts[i])
@@ -2193,7 +2193,7 @@ func buildMKVAudioSegmentTrack(audio *mkvTrackInfo, frames []mkvRawAudioFrame) (
 
 	timestamps := make([]int64, n)
 	for i, f := range frames {
-		timestamps[i] = rescaleInt64(f.ptsNs, aTS, 1_000_000_000)
+		timestamps[i] = RescaleInt64(f.ptsNs, aTS, 1_000_000_000)
 		if timestamps[i] < 0 {
 			timestamps[i] = 0
 		}
@@ -2209,7 +2209,7 @@ func buildMKVAudioSegmentTrack(audio *mkvTrackInfo, frames []mkvRawAudioFrame) (
 		if i+1 < n && timestamps[i+1] > timestamps[i] {
 			dur = uint32(timestamps[i+1] - timestamps[i])
 		} else if f.durNs > 0 {
-			dur = uint32(rescaleInt64(f.durNs, aTS, 1_000_000_000))
+			dur = uint32(RescaleInt64(f.durNs, aTS, 1_000_000_000))
 		}
 		if dur == 0 {
 			if i > 0 && samples[i-1].Duration > 0 {
@@ -2234,11 +2234,11 @@ func buildMKVAudioSegmentTrack(audio *mkvTrackInfo, frames []mkvRawAudioFrame) (
 }
 
 func mkvTimeToMS(mkvTime int64, timestampScale uint64) int64 {
-	return rescaleInt64(mkvTime, int64(timestampScale), 1_000_000)
+	return RescaleInt64(mkvTime, int64(timestampScale), 1_000_000)
 }
 
 func mkvTimeToTimescale(mkvTime int64, timestampScale uint64, timescale int64) int64 {
-	return rescaleInt64(mkvTime*int64(timestampScale), timescale, 1_000_000_000)
+	return RescaleInt64(mkvTime*int64(timestampScale), timescale, 1_000_000_000)
 }
 
 func readEBMLHeader(data []byte, pos int) (id uint32, size int64, hdrLen int, unknown bool, ok bool) {
@@ -2624,7 +2624,7 @@ func computeMKVGlobalVideoReorder(
 				if len(points) >= maxFramesPerSampleCue {
 					return true
 				}
-				ptsTS := max(int64(0), rescaleInt64(baseNs+int64(i)*frameDurNs, vTS, 1_000_000_000))
+				ptsTS := max(int64(0), RescaleInt64(baseNs+int64(i)*frameDurNs, vTS, 1_000_000_000))
 				points = append(points, videoPTSPoint{ptsTS: ptsTS, isKey: blk.Keyframe && i == 0})
 			}
 			return len(points) >= maxFramesPerSampleCue

@@ -21,6 +21,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
@@ -1241,12 +1242,12 @@ func writeFakeFFmpegBinary(t *testing.T, streamBytes []byte) string {
 	return scriptPath
 }
 
-func parseEmittedFragment(t *testing.T, initSeg, fragBytes []byte) cmaf.StreamFragment {
+func parseEmittedFragment(t *testing.T, initSeg, fragBytes []byte) stream.StreamFragment {
 	t.Helper()
 	var buf bytes.Buffer
 	buf.Write(initSeg)
 	buf.Write(fragBytes)
-	splitter := cmaf.NewStreamSplitter(&buf)
+	splitter := stream.NewStreamSplitter(&buf)
 	if _, err := splitter.ReadInit(); err != nil {
 		t.Fatalf("parseEmittedFragment ReadInit: %v", err)
 	}
@@ -1317,7 +1318,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 				t.Fatalf("order[%d] = %d, want %d", offset+1, order[offset+1], segIdx)
 			}
 			frag := parseEmittedFragment(t, initSeg, emitted[segIdx])
-			wantSeq := uint32(segIdx)*cmaf.ChunkedSequenceStride + 1
+			wantSeq := uint32(segIdx)*stream.ChunkedSequenceStride + 1
 			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
 				t.Errorf("seg %d: mfhd.sequence_number = %d, want %d", segIdx, frag.Sequence, wantSeq)
@@ -1372,7 +1373,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 		for offset := 0; offset < fragCount; offset++ {
 			segIdx := startSeg + offset
 			frag := parseEmittedFragment(t, initSeg, emitted[segIdx])
-			wantSeq := uint32(segIdx)*cmaf.ChunkedSequenceStride + 1
+			wantSeq := uint32(segIdx)*stream.ChunkedSequenceStride + 1
 			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
 				t.Errorf("seg %d: mfhd.sequence_number = %d, want %d", segIdx, frag.Sequence, wantSeq)

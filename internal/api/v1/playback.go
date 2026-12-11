@@ -13,7 +13,7 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 )
 
@@ -264,7 +264,7 @@ func (h *Handler) effectiveGridDurationMS() int64 {
 	if h.gridDurationMS > 0 {
 		return h.gridDurationMS
 	}
-	return cmaf.DefaultGridDurationMS
+	return hls.DefaultGridDurationMS
 }
 
 func (h *Handler) handlePlaybackCapabilities(w http.ResponseWriter, _ *http.Request, _ identity.Principal) {

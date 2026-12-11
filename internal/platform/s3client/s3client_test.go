@@ -21,6 +21,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 )
 
 type fakeS3Server struct {
@@ -399,7 +402,7 @@ func TestRetryOnTransient429And503Recovery(t *testing.T) {
 		t.Fatalf("PutObject retry: attempts=%d got=%q", attempts.Load(), lastPutBody.Load())
 	}
 
-	// 5) Non-seekable PutObject also recovers seamlessly via manager.Uploader part buffering.
+	// 5) Non-seekable PutObject also recovers seamlessly via transfermanager.Client part buffering.
 	attempts.Store(0)
 	nonSeekable := io.NopCloser(bytes.NewReader(payload))
 	if err := c.PutObject(ctx, "seg/2.m4s", nonSeekable, int64(len(payload)), "application/octet-stream", hex.EncodeToString(sum[:])); err != nil {
@@ -709,5 +712,96 @@ func TestAddressingStyleAndConfigValidation(t *testing.T) {
 		VirtualHostStyle: true,
 	}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig when both addressing styles set, got %v", err)
+	}
+}
+
+func TestPutObjectMultipartUploadAndHeaders(t *testing.T) {
+	var mu sync.Mutex
+	var createdContentType string
+	var gotChecksumHeader string
+	parts := make(map[int][]byte)
+	var completed bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodPost && q.Has("uploads"):
+			mu.Lock()
+			createdContentType = r.Header.Get("Content-Type")
+			gotChecksumHeader = r.Header.Get("x-amz-sdk-checksum-algorithm")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<InitiateMultipartUploadResult><Bucket>mpu-bucket</Bucket><Key>big/video.m4s</Key><UploadId>upload-123</UploadId></InitiateMultipartUploadResult>`))
+		case r.Method == http.MethodPut && q.Get("uploadId") == "upload-123":
+			partNum, err := strconv.Atoi(q.Get("partNumber"))
+			if err != nil {
+				http.Error(w, "bad partNumber", http.StatusBadRequest)
+				return
+			}
+			raw, _ := io.ReadAll(r.Body)
+			sum := sha256.Sum256(raw)
+			etag := hex.EncodeToString(sum[:16])
+			mu.Lock()
+			parts[partNum] = raw
+			mu.Unlock()
+			w.Header().Set("ETag", `"`+etag+`"`)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && q.Get("uploadId") == "upload-123":
+			_, _ = io.ReadAll(r.Body)
+			mu.Lock()
+			completed = true
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<CompleteMultipartUploadResult><Location>http://example/mpu-bucket/big/video.m4s</Location><Bucket>mpu-bucket</Bucket><Key>big/video.m4s</Key><ETag>"final-etag"</ETag></CompleteMultipartUploadResult>`))
+		default:
+			http.Error(w, "unexpected request: "+r.Method+" "+r.URL.String(), http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(Config{
+		Endpoint:        srv.URL,
+		Bucket:          "mpu-bucket",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	c.transfer = transfermanager.New(c.s3Client, func(o *transfermanager.Options) {
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		o.MultipartUploadThreshold = 64
+		o.PartSizeBytes = 32
+	})
+
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 7) // 112 bytes -> 4 parts (32, 32, 32, 16)
+	nonSeekable := io.NopCloser(bytes.NewReader(payload))
+	if err := c.PutObject(context.Background(), "big/video.m4s", nonSeekable, int64(len(payload)), "video/mp4", ""); err != nil {
+		t.Fatalf("PutObject multipart: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !completed {
+		t.Fatalf("expected CompleteMultipartUpload to be called")
+	}
+	if createdContentType != "video/mp4" {
+		t.Fatalf("Content-Type = %q, want video/mp4", createdContentType)
+	}
+	if gotChecksumHeader != "" {
+		t.Fatalf("expected empty x-amz-sdk-checksum-algorithm with WhenRequired, got %q", gotChecksumHeader)
+	}
+	if len(parts) != 4 {
+		t.Fatalf("uploaded %d parts, want 4", len(parts))
+	}
+	var assembled []byte
+	for i := 1; i <= len(parts); i++ {
+		assembled = append(assembled, parts[i]...)
+	}
+	if !bytes.Equal(assembled, payload) {
+		t.Fatalf("reassembled multipart body mismatch: got %d bytes, want %d", len(assembled), len(payload))
 	}
 }

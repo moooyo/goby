@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 )
 
 func makeTestAVCC(nalLenSize int) []byte {
@@ -540,8 +541,8 @@ func TestBuildSegmentVideoOnlyAndAudioOnly(t *testing.T) {
 }
 
 func TestHLSv3ManifestGeneration(t *testing.T) {
-	master, err := BuildTSMasterPlaylist(cmaf.MasterPlaylistSpec{
-		Video: cmaf.VideoRendition{
+	master, err := BuildTSMasterPlaylist(hls.MasterPlaylistSpec{
+		Video: hls.VideoRendition{
 			BandwidthBPS: 4_500_000,
 			Width:        1920,
 			Height:       1080,

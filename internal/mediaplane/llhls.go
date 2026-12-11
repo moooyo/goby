@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/playback"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -21,7 +21,7 @@ const (
 	defaultLLHLSBlockTimeout    = 3 * time.Second
 	defaultLLHLSProducerTimeout = 2 * time.Minute
 	defaultLLHLSMaxStreams      = 512
-	defaultLLHLSPartTargetMS    = cmaf.DefaultLLHLSPartTargetMS
+	defaultLLHLSPartTargetMS    = hls.DefaultLLHLSPartTargetMS
 )
 
 type llhlsStreamKey struct {
@@ -513,7 +513,7 @@ func (s *Service) serveTranscodeLLHLSPlaylist(
 	startMS int64,
 	params llhlsPlaylistParams,
 ) error {
-	gridSegments, err := cmaf.FixedGridSegments(win.durationMS, s.gridMS)
+	gridSegments, err := hls.FixedGridSegments(win.durationMS, s.gridMS)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
@@ -563,7 +563,7 @@ func (s *Service) serveTranscodeLLHLSPlaylist(
 	snap := stream.snapshot()
 	tq := ticketQueryOnly(rawQuery)
 
-	llSegments := make([]cmaf.LLHLSSegmentSpec, 0, len(gridSegments))
+	llSegments := make([]hls.LLHLSSegmentSpec, 0, len(gridSegments))
 	preloadHintURI := ""
 	allComplete := true
 
@@ -585,9 +585,9 @@ func (s *Service) serveTranscodeLLHLSPlaylist(
 			}
 		}
 
-		parts := make([]cmaf.LLHLSPartSpec, 0, len(st.parts))
+		parts := make([]hls.LLHLSPartSpec, 0, len(st.parts))
 		for pIdx, pm := range st.parts {
-			parts = append(parts, cmaf.LLHLSPartSpec{
+			parts = append(parts, hls.LLHLSPartSpec{
 				DurationMS:  pm.durationMS,
 				URI:         appendQuery(fmt.Sprintf("seg/%d.%d.m4s", i, pIdx), tq),
 				Independent: pm.independent,
@@ -595,7 +595,7 @@ func (s *Service) serveTranscodeLLHLSPlaylist(
 		}
 
 		if isComplete {
-			llSegments = append(llSegments, cmaf.LLHLSSegmentSpec{
+			llSegments = append(llSegments, hls.LLHLSSegmentSpec{
 				DurationMS: gSeg.DurationMS(),
 				URI:        appendQuery(fmt.Sprintf("seg/%d.m4s", i), tq),
 				Complete:   true,
@@ -606,7 +606,7 @@ func (s *Service) serveTranscodeLLHLSPlaylist(
 
 		allComplete = false
 		if len(parts) > 0 {
-			llSegments = append(llSegments, cmaf.LLHLSSegmentSpec{
+			llSegments = append(llSegments, hls.LLHLSSegmentSpec{
 				DurationMS: gSeg.DurationMS(),
 				Complete:   false,
 				Parts:      parts,
@@ -624,8 +624,8 @@ func (s *Service) serveTranscodeLLHLSPlaylist(
 		break
 	}
 
-	targetSec := cmaf.TargetDurationSeconds(gridSegments)
-	body, err := cmaf.BuildLLHLSPlaylist(cmaf.LLHLSPlaylistSpec{
+	targetSec := hls.TargetDurationSeconds(gridSegments)
+	body, err := hls.BuildLLHLSPlaylist(hls.LLHLSPlaylistSpec{
 		InitURI:           appendQuery("init.mp4", tq),
 		TargetDurationSec: targetSec,
 		PartTargetMS:      defaultLLHLSPartTargetMS,

@@ -1,4 +1,4 @@
-package cmaf
+package stream
 
 import (
 	"bytes"
@@ -7,7 +7,33 @@ import (
 	"io"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 )
+
+func sampleAVCC(nalLenSize int) []byte {
+	sps := []byte{0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40}
+	pps := []byte{0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0}
+	b := []byte{
+		1,
+		0x64, 0x00, 0x28,
+		0xFC | byte(nalLenSize-1),
+		0xE1,
+	}
+	b = binary.BigEndian.AppendUint16(b, uint16(len(sps)))
+	b = append(b, sps...)
+	b = append(b, 1)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(pps)))
+	b = append(b, pps...)
+	return b
+}
+
+func sampleAACASC(aot, srIdx, ch int) []byte {
+	return []byte{
+		byte(aot<<3) | byte((srIdx>>1)&0x07),
+		byte((srIdx&1)<<7) | byte((ch&0x0F)<<3),
+	}
+}
 
 func buildExtendedBox(typ string, payload []byte) []byte {
 	total := uint64(16 + len(payload))
@@ -28,10 +54,10 @@ func buildSimpleBox(typ string, payload []byte) []byte {
 }
 
 func TestStreamSplitterMuxedMultiFragment(t *testing.T) {
-	tracks := []TrackConfig{
+	tracks := []cmaf.TrackConfig{
 		{
 			TrackID:     1,
-			Codec:       CodecH264,
+			Codec:       cmaf.CodecH264,
 			Timescale:   90000,
 			Width:       1280,
 			Height:      720,
@@ -39,7 +65,7 @@ func TestStreamSplitterMuxedMultiFragment(t *testing.T) {
 		},
 		{
 			TrackID:     2,
-			Codec:       CodecAAC,
+			Codec:       cmaf.CodecAAC,
 			Timescale:   48000,
 			SampleRate:  48000,
 			Channels:    2,
@@ -47,7 +73,7 @@ func TestStreamSplitterMuxedMultiFragment(t *testing.T) {
 		},
 	}
 
-	initBytes, err := BuildInitSegment(tracks)
+	initBytes, err := cmaf.BuildInitSegment(tracks)
 	if err != nil {
 		t.Fatalf("BuildInitSegment: %v", err)
 	}
@@ -71,30 +97,30 @@ func TestStreamSplitterMuxedMultiFragment(t *testing.T) {
 
 	for idx, exp := range expects {
 		videoFrames := int(exp.durUnits / 3000)
-		vSamples := make([]Sample, videoFrames)
+		vSamples := make([]cmaf.Sample, videoFrames)
 		for i := range vSamples {
-			vSamples[i] = Sample{
+			vSamples[i] = cmaf.Sample{
 				Data:     []byte{0x00, 0x00, 0x00, 0x02, 0x65, byte(i)},
 				Duration: 3000,
 				IsSync:   i == 0 && exp.keyframe,
 			}
 		}
-		aSamples := []Sample{
+		aSamples := []cmaf.Sample{
 			{Data: []byte{0xde, 0xad, 0xbe, 0xef}, Duration: 1024, IsSync: true},
 			{Data: []byte{0xca, 0xfe, 0xba, 0xbe}, Duration: 1024, IsSync: true},
 		}
 
-		segTracks := []SegmentTrack{
-			{TrackID: 1, Codec: CodecH264, BaseMediaDecodeTime: exp.baseDTS, Samples: vSamples},
-			{TrackID: 2, Codec: CodecAAC, BaseMediaDecodeTime: uint64(idx) * 2048, Samples: aSamples},
+		segTracks := []cmaf.SegmentTrack{
+			{TrackID: 1, Codec: cmaf.CodecH264, BaseMediaDecodeTime: exp.baseDTS, Samples: vSamples},
+			{TrackID: 2, Codec: cmaf.CodecAAC, BaseMediaDecodeTime: uint64(idx) * 2048, Samples: aSamples},
 		}
 		if idx == 1 {
 			segTracks[0], segTracks[1] = segTracks[1], segTracks[0]
 		}
 
-		segBytes, err := BuildMediaSegment(exp.seq, segTracks)
+		segBytes, err := cmaf.BuildMediaSegment(exp.seq, segTracks)
 		if err != nil {
-			t.Fatalf("BuildMediaSegment(%d): %v", exp.seq, err)
+			t.Fatalf("cmaf.BuildMediaSegment(%d): %v", exp.seq, err)
 		}
 		expectedSegs = append(expectedSegs, segBytes)
 		stream.Write(segBytes)
@@ -155,10 +181,10 @@ func TestStreamSplitterMuxedMultiFragment(t *testing.T) {
 }
 
 func TestStreamSplitterDefaultSampleDurationFromTrexAndTFHD(t *testing.T) {
-	tracks := []TrackConfig{
+	tracks := []cmaf.TrackConfig{
 		{
 			TrackID:               1,
-			Codec:                 CodecH264,
+			Codec:                 cmaf.CodecH264,
 			Timescale:             24000,
 			Width:                 640,
 			Height:                360,
@@ -166,7 +192,7 @@ func TestStreamSplitterDefaultSampleDurationFromTrexAndTFHD(t *testing.T) {
 			DefaultSampleDuration: 1001,
 		},
 	}
-	initBytes, err := BuildInitSegment(tracks)
+	initBytes, err := cmaf.BuildInitSegment(tracks)
 	if err != nil {
 		t.Fatalf("BuildInitSegment: %v", err)
 	}
@@ -254,17 +280,17 @@ func TestStreamSplitterDefaultSampleDurationFromTrexAndTFHD(t *testing.T) {
 }
 
 func TestStreamSplitterExtended64BitBoxesAndStypSidx(t *testing.T) {
-	tracks := []TrackConfig{
+	tracks := []cmaf.TrackConfig{
 		{
 			TrackID:     1,
-			Codec:       CodecAAC,
+			Codec:       cmaf.CodecAAC,
 			Timescale:   48000,
 			SampleRate:  48000,
 			Channels:    2,
 			CodecConfig: sampleAACASC(2, 3, 2),
 		},
 	}
-	initBytes, err := BuildInitSegment(tracks)
+	initBytes, err := cmaf.BuildInitSegment(tracks)
 	if err != nil {
 		t.Fatalf("BuildInitSegment: %v", err)
 	}
@@ -276,12 +302,12 @@ func TestStreamSplitterExtended64BitBoxesAndStypSidx(t *testing.T) {
 		t.Fatalf("walk init: %v", err)
 	}
 
-	segBytes, err := BuildMediaSegment(5, []SegmentTrack{
+	segBytes, err := cmaf.BuildMediaSegment(5, []cmaf.SegmentTrack{
 		{
 			TrackID:             1,
-			Codec:               CodecAAC,
+			Codec:               cmaf.CodecAAC,
 			BaseMediaDecodeTime: 96000,
-			Samples: []Sample{
+			Samples: []cmaf.Sample{
 				{Data: []byte{1, 2, 3, 4}, Duration: 1024, IsSync: true},
 				{Data: []byte{5, 6, 7, 8}, Duration: 1024, IsSync: true},
 			},
@@ -329,10 +355,10 @@ func TestStreamSplitterExtended64BitBoxesAndStypSidx(t *testing.T) {
 }
 
 func TestStreamSplitterErrorsAndSizeCaps(t *testing.T) {
-	validInit, err := BuildInitSegment([]TrackConfig{
+	validInit, err := cmaf.BuildInitSegment([]cmaf.TrackConfig{
 		{
 			TrackID:     1,
-			Codec:       CodecH264,
+			Codec:       cmaf.CodecH264,
 			Timescale:   90000,
 			Width:       320,
 			Height:      180,
@@ -342,11 +368,11 @@ func TestStreamSplitterErrorsAndSizeCaps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildInitSegment: %v", err)
 	}
-	validSeg, err := BuildMediaSegment(1, []SegmentTrack{
+	validSeg, err := cmaf.BuildMediaSegment(1, []cmaf.SegmentTrack{
 		{
 			TrackID: 1,
-			Codec:   CodecH264,
-			Samples: []Sample{{Data: []byte{1, 2, 3, 4}, Duration: 3000, IsSync: true}},
+			Codec:   cmaf.CodecH264,
+			Samples: []cmaf.Sample{{Data: []byte{1, 2, 3, 4}, Duration: 3000, IsSync: true}},
 		},
 	})
 	if err != nil {
@@ -702,20 +728,20 @@ func TestRebaseFragmentTimingV0PromotionAndMultiTrack(t *testing.T) {
 }
 
 func TestRebaseFragmentTimingV1InPlaceAndSequenceRewrite(t *testing.T) {
-	seg, err := BuildMediaSegment(1, []SegmentTrack{
+	seg, err := cmaf.BuildMediaSegment(1, []cmaf.SegmentTrack{
 		{
 			TrackID:             1,
-			Codec:               CodecH264,
+			Codec:               cmaf.CodecH264,
 			BaseMediaDecodeTime: 90_000,
-			Samples: []Sample{
+			Samples: []cmaf.Sample{
 				{Data: []byte{0x00, 0x00, 0x00, 0x02, 0x65, 0x88}, Duration: 3000, IsSync: true},
 			},
 		},
 		{
 			TrackID:             2,
-			Codec:               CodecAAC,
+			Codec:               cmaf.CodecAAC,
 			BaseMediaDecodeTime: 48_000,
-			Samples: []Sample{
+			Samples: []cmaf.Sample{
 				{Data: []byte{0xde, 0xad, 0xbe, 0xef}, Duration: 1024, IsSync: true},
 			},
 		},
@@ -753,10 +779,10 @@ func TestRebaseFragmentTimingV1InPlaceAndSequenceRewrite(t *testing.T) {
 }
 
 func TestStreamSplitterIdempotentAnchorRebasingAndStartSequence(t *testing.T) {
-	initBytes, err := BuildInitSegment([]TrackConfig{
+	initBytes, err := cmaf.BuildInitSegment([]cmaf.TrackConfig{
 		{
 			TrackID:     1,
-			Codec:       CodecH264,
+			Codec:       cmaf.CodecH264,
 			Timescale:   90000,
 			Width:       1280,
 			Height:      720,
@@ -764,7 +790,7 @@ func TestStreamSplitterIdempotentAnchorRebasingAndStartSequence(t *testing.T) {
 		},
 		{
 			TrackID:     2,
-			Codec:       CodecAAC,
+			Codec:       cmaf.CodecAAC,
 			Timescale:   48000,
 			SampleRate:  48000,
 			Channels:    2,
@@ -910,10 +936,10 @@ func TestStreamSplitterIdempotentAnchorRebasingAndStartSequence(t *testing.T) {
 }
 
 func TestSegmentChunkerMultiFragment4sGrid(t *testing.T) {
-	tracks := []TrackConfig{
+	tracks := []cmaf.TrackConfig{
 		{
 			TrackID:     1,
-			Codec:       CodecH264,
+			Codec:       cmaf.CodecH264,
 			Timescale:   90000,
 			Width:       1280,
 			Height:      720,
@@ -921,42 +947,42 @@ func TestSegmentChunkerMultiFragment4sGrid(t *testing.T) {
 		},
 		{
 			TrackID:     2,
-			Codec:       CodecAAC,
+			Codec:       cmaf.CodecAAC,
 			Timescale:   48000,
 			SampleRate:  48000,
 			Channels:    2,
 			CodecConfig: sampleAACASC(2, 3, 2),
 		},
 	}
-	initBytes, err := BuildInitSegment(tracks)
+	initBytes, err := cmaf.BuildInitSegment(tracks)
 	if err != nil {
 		t.Fatalf("BuildInitSegment: %v", err)
 	}
 
 	build500msChunk := func(rawSeq uint32, chunkIdx int, keyframe bool) []byte {
 		// 15 frames @ 30fps (3000 ticks @ 90kHz) = 45,000 ticks = 500ms.
-		vSamples := make([]Sample, 15)
+		vSamples := make([]cmaf.Sample, 15)
 		for i := range vSamples {
-			vSamples[i] = Sample{
+			vSamples[i] = cmaf.Sample{
 				Data:     []byte{0x00, 0x00, 0x00, 0x02, 0x65, byte(chunkIdx)},
 				Duration: 3000,
 				IsSync:   i == 0 && keyframe,
 			}
 		}
-		aSamples := make([]Sample, 24)
+		aSamples := make([]cmaf.Sample, 24)
 		for i := range aSamples {
-			aSamples[i] = Sample{
+			aSamples[i] = cmaf.Sample{
 				Data:     []byte{0xaa, 0xbb, 0xcc, 0xdd},
 				Duration: 1000,
 				IsSync:   true,
 			}
 		}
-		segBytes, err := BuildMediaSegment(rawSeq, []SegmentTrack{
-			{TrackID: 1, Codec: CodecH264, BaseMediaDecodeTime: uint64(chunkIdx) * 45000, Samples: vSamples},
-			{TrackID: 2, Codec: CodecAAC, BaseMediaDecodeTime: uint64(chunkIdx) * 24000, Samples: aSamples},
+		segBytes, err := cmaf.BuildMediaSegment(rawSeq, []cmaf.SegmentTrack{
+			{TrackID: 1, Codec: cmaf.CodecH264, BaseMediaDecodeTime: uint64(chunkIdx) * 45000, Samples: vSamples},
+			{TrackID: 2, Codec: cmaf.CodecAAC, BaseMediaDecodeTime: uint64(chunkIdx) * 24000, Samples: aSamples},
 		})
 		if err != nil {
-			t.Fatalf("BuildMediaSegment(%d): %v", rawSeq, err)
+			t.Fatalf("cmaf.BuildMediaSegment(%d): %v", rawSeq, err)
 		}
 		return segBytes
 	}
@@ -1080,12 +1106,12 @@ func TestSegmentChunkerMultiFragment4sGrid(t *testing.T) {
 		var rawStream bytes.Buffer
 		rawStream.Write(initBytes)
 		for seg := 0; seg < 2; seg++ {
-			vSamples := make([]Sample, 120) // 4.0s @ 30fps
+			vSamples := make([]cmaf.Sample, 120) // 4.0s @ 30fps
 			for i := range vSamples {
-				vSamples[i] = Sample{Data: []byte{0x00, 0x00, 0x00, 0x02, 0x65, byte(seg)}, Duration: 3000, IsSync: i == 0}
+				vSamples[i] = cmaf.Sample{Data: []byte{0x00, 0x00, 0x00, 0x02, 0x65, byte(seg)}, Duration: 3000, IsSync: i == 0}
 			}
-			segBytes, err := BuildMediaSegment(uint32(seg+1), []SegmentTrack{
-				{TrackID: 1, Codec: CodecH264, BaseMediaDecodeTime: uint64(seg) * 360000, Samples: vSamples},
+			segBytes, err := cmaf.BuildMediaSegment(uint32(seg+1), []cmaf.SegmentTrack{
+				{TrackID: 1, Codec: cmaf.CodecH264, BaseMediaDecodeTime: uint64(seg) * 360000, Samples: vSamples},
 			})
 			if err != nil {
 				t.Fatalf("BuildMediaSegment: %v", err)

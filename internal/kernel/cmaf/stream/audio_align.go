@@ -1,4 +1,4 @@
-package cmaf
+package stream
 
 import (
 	"encoding/binary"
@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 )
 
 type alignedAudioSample struct {
@@ -16,7 +18,7 @@ type alignedAudioSample struct {
 
 // AudioScheduleAligner re-frames a continuous single-track fragmented MP4 audio
 // stream (for example FFmpeg stdout in Tier 2 Demuxed Hybrid mode) onto exact
-// Tier 1 natural-GOP SegmentSpec boundaries in pure Go without spawning
+// Tier 1 natural-GOP cmaf.SegmentSpec boundaries in pure Go without spawning
 // per-segment FFmpeg processes or introducing encoder-priming boundary clicks.
 //
 // The initialization segment (ftyp+moov) emitted by FFmpeg is preserved
@@ -25,7 +27,7 @@ type alignedAudioSample struct {
 // passes through StreamSplitter fragments unmodified.
 type AudioScheduleAligner struct {
 	splitter         *StreamSplitter
-	schedule         []SegmentSpec
+	schedule         []cmaf.SegmentSpec
 	startSequence    uint32
 	maxFragmentBytes int64
 
@@ -55,7 +57,7 @@ type AudioScheduleAligner struct {
 // are passed through from StreamSplitter unchanged.
 func NewAudioScheduleAligner(
 	r io.Reader,
-	schedule []SegmentSpec,
+	schedule []cmaf.SegmentSpec,
 	startSequence uint32,
 	opts ...StreamSplitOptions,
 ) *AudioScheduleAligner {
@@ -68,9 +70,9 @@ func NewAudioScheduleAligner(
 		maxFragBytes = DefaultMaxFragmentBytes
 	}
 
-	var schedCopy []SegmentSpec
+	var schedCopy []cmaf.SegmentSpec
 	if len(schedule) > 0 {
-		schedCopy = append([]SegmentSpec(nil), schedule...)
+		schedCopy = append([]cmaf.SegmentSpec(nil), schedule...)
 	}
 
 	var innerOpts StreamSplitOptions
@@ -146,7 +148,7 @@ func (a *AudioScheduleAligner) ReadInit() ([]byte, error) {
 }
 
 // NextAlignedFragment emits the next standalone CMAF audio fragment aligned to
-// the next SegmentSpec in schedule, preserving leftover samples across calls
+// the next cmaf.SegmentSpec in schedule, preserving leftover samples across calls
 // with zero dropped or duplicated samples. Returns io.EOF at stream/schedule end.
 func (a *AudioScheduleAligner) NextAlignedFragment() (StreamFragment, error) {
 	if a == nil || a.splitter == nil {
@@ -172,7 +174,7 @@ func (a *AudioScheduleAligner) NextAlignedFragment() (StreamFragment, error) {
 
 	var endUnits uint64
 	if a.timescale > 0 && targetSpec.EndMS > 0 {
-		endUnits = uint64(rescaleInt64(targetSpec.EndMS, int64(a.timescale), MillisecondsPerSecond))
+		endUnits = uint64(cmaf.RescaleInt64(targetSpec.EndMS, int64(a.timescale), cmaf.MillisecondsPerSecond))
 	}
 
 	var (
@@ -219,8 +221,8 @@ func (a *AudioScheduleAligner) NextAlignedFragment() (StreamFragment, error) {
 		dur   time.Duration
 	)
 	if a.timescale > 0 {
-		durMS = rescaleInt64(int64(durUnits), MillisecondsPerSecond, int64(a.timescale))
-		dur = time.Duration(rescaleInt64(int64(durUnits), int64(time.Second), int64(a.timescale)))
+		durMS = cmaf.RescaleInt64(int64(durUnits), cmaf.MillisecondsPerSecond, int64(a.timescale))
+		dur = time.Duration(cmaf.RescaleInt64(int64(durUnits), int64(time.Second), int64(a.timescale)))
 	}
 
 	return StreamFragment{
@@ -466,10 +468,10 @@ func (a *AudioScheduleAligner) ingestAudioTraf(
 		a.anchorDecided = true
 		anchorStartMS := a.schedule[0].StartMS
 		if a.timescale > 0 && anchorStartMS > 0 {
-			actualStartMS := rescaleInt64(int64(rawBaseDTS), MillisecondsPerSecond, int64(a.timescale))
+			actualStartMS := cmaf.RescaleInt64(int64(rawBaseDTS), cmaf.MillisecondsPerSecond, int64(a.timescale))
 			diffMS := anchorStartMS - actualStartMS
 			if diffMS > timestampRebaseDeadbandMS || diffMS < -timestampRebaseDeadbandMS {
-				targetUnits := uint64(rescaleInt64(anchorStartMS, int64(a.timescale), MillisecondsPerSecond))
+				targetUnits := uint64(cmaf.RescaleInt64(anchorStartMS, int64(a.timescale), cmaf.MillisecondsPerSecond))
 				a.anchorDeltaUnits = int64(targetUnits) - int64(rawBaseDTS)
 			}
 		}
@@ -484,7 +486,7 @@ func (a *AudioScheduleAligner) ingestAudioTraf(
 		} else {
 			diffUnits = a.streamDTS - expectedDTS
 		}
-		thresholdUnits := uint64(rescaleInt64(timestampRebaseDeadbandMS, int64(a.timescale), MillisecondsPerSecond))
+		thresholdUnits := uint64(cmaf.RescaleInt64(timestampRebaseDeadbandMS, int64(a.timescale), cmaf.MillisecondsPerSecond))
 		if diffUnits > thresholdUnits {
 			a.streamDTS = expectedDTS
 		}

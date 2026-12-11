@@ -19,7 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -72,14 +72,14 @@ type ObjectInfo struct {
 	ETag         string
 }
 
-// Client wraps the official AWS SDK v2 S3 client and multipart upload manager
+// Client wraps the official AWS SDK v2 S3 client and transfer manager
 // for S3, MinIO, Garage, R2, and Ceph RGW.
 type Client struct {
 	bucket       string
 	usePathStyle bool
 	httpClient   *http.Client
 	s3Client     *s3.Client
-	uploader     *manager.Uploader
+	transfer     *transfermanager.Client
 }
 
 // New validates cfg and constructs a ready-to-use Client backed by aws-sdk-go-v2.
@@ -199,8 +199,8 @@ func New(cfg Config) (*Client, error) {
 		s3Client = s3.NewFromConfig(awsCfg, applyOpts)
 	}
 
-	uploader := manager.NewUploader(s3Client, func(u *manager.Uploader) {
-		u.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+	transfer := transfermanager.New(s3Client, func(o *transfermanager.Options) {
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 	})
 
 	return &Client{
@@ -208,11 +208,11 @@ func New(cfg Config) (*Client, error) {
 		usePathStyle: usePathStyle,
 		httpClient:   hc,
 		s3Client:     s3Client,
-		uploader:     uploader,
+		transfer:     transfer,
 	}, nil
 }
 
-// PutObject uploads body to key using the AWS SDK v2 transfer uploader,
+// PutObject uploads body to key using the AWS SDK v2 transfer manager,
 // supporting both single-part uploads and automatic >5 GiB multipart uploads
 // for seekable and non-seekable readers alike.
 func (c *Client) PutObject(
@@ -234,13 +234,16 @@ func (c *Client) PutObject(
 		body = bytes.NewReader(nil)
 	}
 
-	input := &s3.PutObjectInput{
+	input := &transfermanager.UploadObjectInput{
 		Bucket:      aws.String(c.bucket),
 		Key:         aws.String(key),
 		Body:        body,
 		ContentType: aws.String(contentType),
 	}
-	if _, err := c.uploader.Upload(ctx, input); err != nil {
+	if contentLength > 0 {
+		input.ContentLength = aws.Int64(contentLength)
+	}
+	if _, err := c.transfer.UploadObject(ctx, input); err != nil {
 		return mapS3Error("PutObject", key, err)
 	}
 	return nil

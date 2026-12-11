@@ -1,10 +1,12 @@
-package cmaf
+package hls
 
 import (
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 )
 
 func TestBuildMasterPlaylistDemuxedMultiAudioAndSubtitles(t *testing.T) {
@@ -111,7 +113,7 @@ func TestBuildMasterPlaylistValidation(t *testing.T) {
 }
 
 func TestBuildNaturalGOPPlaylist(t *testing.T) {
-	segs := []SegmentSpec{
+	segs := []cmaf.SegmentSpec{
 		{StartMS: 0, EndMS: 4004},
 		{StartMS: 4004, EndMS: 8510}, // 4.506s -> rounds to 5s per RFC 8216
 		{StartMS: 8510, EndMS: 10260},
@@ -121,7 +123,7 @@ func TestBuildNaturalGOPPlaylist(t *testing.T) {
 		InitURI:  "init.mp4?ticket=tok",
 		StartMS:  2500,
 		Segments: segs,
-		SegmentURI: func(index int, _ SegmentSpec) string {
+		SegmentURI: func(index int, _ cmaf.SegmentSpec) string {
 			return fmt.Sprintf("seg-%05d.m4s?ticket=tok", index)
 		},
 	})
@@ -155,8 +157,8 @@ func TestBuildNaturalGOPPlaylist(t *testing.T) {
 	// Reject zero-duration segment.
 	_, err = BuildNaturalGOPPlaylist(NaturalGOPPlaylistSpec{
 		InitURI:  "init.mp4",
-		Segments: []SegmentSpec{{StartMS: 1000, EndMS: 1000}},
-		SegmentURI: func(index int, _ SegmentSpec) string {
+		Segments: []cmaf.SegmentSpec{{StartMS: 1000, EndMS: 1000}},
+		SegmentURI: func(index int, _ cmaf.SegmentSpec) string {
 			return fmt.Sprintf("seg-%d.m4s", index)
 		},
 	})

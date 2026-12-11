@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
@@ -694,7 +695,7 @@ func TestWarmPoolReusesResidentHelperPIDAcrossJobs(t *testing.T) {
 				t.Fatalf("job %d frame[%d].Index = %d, want %d", i, seg+1, frames[seg+1].Index, wantIdx)
 			}
 			frag := parseWorkerEmittedFragment(t, frames[0].Data, frames[seg+1].Data)
-			wantSeq := uint32(i*3+seg)*cmaf.ChunkedSequenceStride + 1
+			wantSeq := uint32(i*3+seg)*stream.ChunkedSequenceStride + 1
 			if frag.Sequence != wantSeq {
 				t.Fatalf("job %d seg %d sequence = %d, want %d", i, seg, frag.Sequence, wantSeq)
 			}
