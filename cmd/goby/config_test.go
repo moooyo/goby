@@ -77,6 +77,31 @@ func TestLoadConfigTranscodeGridMS(t *testing.T) {
 	}
 }
 
+func TestLoadConfigMaxPoolSlots(t *testing.T) {
+	cfg, err := LoadConfig(func(k string) string {
+		if k == "GOBY_MAX_POOL_SLOTS" {
+			return "24"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("LoadConfig(GOBY_MAX_POOL_SLOTS=24): %v", err)
+	}
+	if cfg.MaxPoolSlots != 24 {
+		t.Fatalf("MaxPoolSlots = %d, want 24", cfg.MaxPoolSlots)
+	}
+	for _, raw := range []string{"0", "-4", "4097", "abc"} {
+		if _, err := LoadConfig(func(k string) string {
+			if k == "GOBY_MAX_POOL_SLOTS" {
+				return raw
+			}
+			return ""
+		}); err == nil {
+			t.Fatalf("expected error for GOBY_MAX_POOL_SLOTS=%q, got nil", raw)
+		}
+	}
+}
+
 func TestConfigWithDefaultsAndValidateTranscodeGridMS(t *testing.T) {
 	cfg := (Config{NodeID: "n1"}).withDefaults()
 	if cfg.TranscodeGridMS != defaultTranscodeGridMS {

@@ -70,6 +70,7 @@ type Config struct {
 	HelperArgs             []string
 	WarmPoolDisabled       bool
 	WarmPoolSize           int
+	MaxPoolSlots           int
 	MaxJobsPerHelper       int
 	GPUCacheDir            string
 	TranscodeGridMS        int64
@@ -216,6 +217,15 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		warmPoolSize = v
 	}
 
+	maxPoolSlots := 0
+	if raw := strings.TrimSpace(getenv("GOBY_MAX_POOL_SLOTS")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 || v > 4096 {
+			return Config{}, fmt.Errorf("config: invalid GOBY_MAX_POOL_SLOTS %q: must be integer in [1, 4096]", raw)
+		}
+		maxPoolSlots = v
+	}
+
 	maxJobsPerHelper := 0
 	if raw := strings.TrimSpace(getenv("GOBY_MAX_JOBS_PER_HELPER")); raw != "" {
 		v, err := strconv.Atoi(raw)
@@ -319,6 +329,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		HelperBin:              strings.TrimSpace(getenv("GOBY_HELPER_BIN")),
 		WarmPoolDisabled:       warmPoolDisabled,
 		WarmPoolSize:           warmPoolSize,
+		MaxPoolSlots:           maxPoolSlots,
 		MaxJobsPerHelper:       maxJobsPerHelper,
 		GPUCacheDir:            strings.TrimSpace(getenv("GOBY_GPU_CACHE_DIR")),
 		TranscodeGridMS:        transcodeGridMS,
@@ -414,6 +425,9 @@ func (c Config) Validate() error {
 	}
 	if c.WarmPoolSize < 0 {
 		return errors.New("config: GOBY_WARM_POOL_SIZE must be >= 0")
+	}
+	if c.MaxPoolSlots < 0 || c.MaxPoolSlots > 4096 {
+		return errors.New("config: GOBY_MAX_POOL_SLOTS must be in [0, 4096]")
 	}
 	if c.MaxJobsPerHelper < 0 {
 		return errors.New("config: GOBY_MAX_JOBS_PER_HELPER must be >= 0")

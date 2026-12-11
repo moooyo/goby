@@ -717,6 +717,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 	}
 	schedCfg := deps.SchedulerConfig
+	if schedCfg.MaxPoolSlots <= 0 && cfg.MaxPoolSlots > 0 {
+		schedCfg.MaxPoolSlots = cfg.MaxPoolSlots
+	}
 	if schedCfg.EventBus == nil {
 		schedCfg.EventBus = eventBus
 	}
