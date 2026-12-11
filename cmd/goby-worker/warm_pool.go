@@ -52,6 +52,10 @@ func NewWarmPoolExecutor(cfg WarmPoolConfig) *WarmPoolExecutor {
 	if maxJobs <= 0 {
 		maxJobs = defaultMaxJobsPerHelper
 	}
+	acquireWait := 3 * time.Second
+	if cfg.Fallback != nil {
+		acquireWait = 0 // use gpupool default 250ms when fallback executor is configured
+	}
 	pool := gpupool.New(gpupool.Config{
 		HelperBin:          cfg.HelperBin,
 		HelperArgs:         cfg.HelperArgs,
@@ -59,6 +63,7 @@ func NewWarmPoolExecutor(cfg WarmPoolConfig) *WarmPoolExecutor {
 		MaxJobsPerHelper:   maxJobs,
 		StartupTimeout:     cfg.StartupTimeout,
 		CancelTimeout:      cfg.CancelTimeout,
+		AcquireWait:        acquireWait,
 		RespawnBaseBackoff: cfg.RespawnBaseBackoff,
 		RespawnMaxBackoff:  cfg.RespawnMaxBackoff,
 		CacheDir:           cfg.CacheDir,

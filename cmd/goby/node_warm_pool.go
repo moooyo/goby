@@ -189,6 +189,9 @@ func (r *localWarmPoolRunner) RunStreamProgressive(
 		}
 	})
 	if errors.Is(err, gpupool.ErrFallbackRequired) {
+		if r.fallback == nil && strings.Contains(err.Error(), "no idle warm helper") {
+			return fmt.Errorf("%w: %v", compute.ErrPoolBusy, err)
+		}
 		return r.runFallback(ctx, rawReq, emitChunk)
 	}
 	return err
