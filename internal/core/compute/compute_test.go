@@ -4193,6 +4193,107 @@ func TestWorkerRegistryAdminDrainSurvivesPeriodicHeartbeat(t *testing.T) {
 	}
 }
 
+type funcStreamRunner func(ctx context.Context, req SegmentRequest, emit func(int, []byte) error) error
+
+func (f funcStreamRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(int, []byte) error) error {
+	return f(ctx, req, emit)
+}
+
+func TestSchedulerShortForwardSeekPreemptsInsteadOfLinearWait(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var (
+		mu           sync.Mutex
+		startedAtSeg []int
+		seg7Blocked  = make(chan struct{})
+		releaseSeg7  = make(chan struct{})
+	)
+	runner := funcStreamRunner(func(runCtx context.Context, req SegmentRequest, emit func(int, []byte) error) error {
+		mu.Lock()
+		startedAtSeg = append(startedAtSeg, req.SegmentIndex)
+		mu.Unlock()
+		if err := emit(-1, []byte("init")); err != nil {
+			return err
+		}
+		for seg := req.SegmentIndex; seg < req.SegmentIndex+6; seg++ {
+			if req.SegmentIndex == 6 && seg == 7 {
+				select {
+				case <-seg7Blocked:
+				default:
+					close(seg7Blocked)
+				}
+				select {
+				case <-runCtx.Done():
+					return runCtx.Err()
+				case <-releaseSeg7:
+				}
+			}
+			if err := emit(seg, []byte(fmt.Sprintf("seg-%d", seg))); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+
+	cache, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:      4,
+		LookaheadSegments: 6, // 24s backpressure watermark
+		SeekDebounce:      -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() {
+		close(releaseSeg7)
+		_ = sched.Close()
+	}()
+
+	req := SegmentRequest{
+		SessionID:      77,
+		AssetID:        77,
+		MediaRevision:  1,
+		ProfileHash:    "720p-h264",
+		Track:          "video",
+		SegmentIndex:   6,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+	data6, err := sched.FetchSegment(ctx, req)
+	if err != nil || string(data6) != "seg-6" {
+		t.Fatalf("FetchSegment(6): data=%q err=%v", string(data6), err)
+	}
+	// Wait until the stream is actively blocked encoding seg/7.
+	<-seg7Blocked
+
+	// Jumping forward to seg/9 skips 2 un-encoded segments (seg/7 + seg/8) inside the
+	// 24s lookahead watermark. Scheduler must preempt seg/6 immediately and start at seg/9
+	// instead of blocking on seg/7 + seg/8.
+	req.SegmentIndex = 9
+	t0 := time.Now()
+	data9, err := sched.FetchSegment(ctx, req)
+	elapsed := time.Since(t0)
+	if err != nil || string(data9) != "seg-9" {
+		t.Fatalf("FetchSegment(9): data=%q err=%v", string(data9), err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("short forward seek seg 6->9 took %v, expected immediate preemption", elapsed)
+	}
+	mu.Lock()
+	gotStarts := append([]int(nil), startedAtSeg...)
+	mu.Unlock()
+	if len(gotStarts) != 2 || gotStarts[0] != 6 || gotStarts[1] != 9 {
+		t.Fatalf("expected stream starts [6, 9], got %v", gotStarts)
+	}
+	if st := sched.Stats(); st.Preemptions < 1 {
+		t.Fatalf("expected >=1 preemption on short forward seek 6->9, got %+v", st)
+	}
+}
+
 
 
 

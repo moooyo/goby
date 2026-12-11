@@ -32,6 +32,7 @@ const (
 	defaultSeekDebounce            = 30 * time.Millisecond
 	defaultSeekBurstWindow         = 300 * time.Millisecond
 	defaultLookaheadSegments       = 6 // 24s lookahead on a 4s deterministic grid
+	defaultMaxForwardSkipSegments  = 1 // preempt forward jumps skipping >=2 un-encoded segments (>=8s) instead of waiting linearly
 	defaultIdleTimeout             = 30 * time.Second
 	maxSessionBatchTrackers        = 4096
 )
@@ -189,8 +190,9 @@ type SchedulerConfig struct {
 	QueueTimeout      time.Duration // defaults to 2s
 	SeekDebounce      time.Duration // burst-seek debounce (defaults to 30ms; negative disables debounce)
 	SeekBurstWindow   time.Duration // adaptive window for rapid back-to-back seeks (defaults to 300ms; negative forces unconditional debounce)
-	LookaheadSegments int           // defaults to 6 (24s on 4s grid)
-	BatchSegments     int           // optional short-batch length override (inferred from BatchRunner when 0)
+	LookaheadSegments      int           // defaults to 6 (24s on 4s grid)
+	MaxForwardSkipSegments int           // max un-encoded segments to wait through ahead of encode frontier before preempting (defaults to 1)
+	BatchSegments          int           // optional short-batch length override (inferred from BatchRunner when 0)
 	IdleTimeout       time.Duration // defaults to 30s; negative disables idle expiry
 	EventBus          bus.Bus       // optional cross-node event bus for bus.TopicSeekPreempt
 	NodeID            string        // local node identifier to ignore self-originated seek.preempt events
@@ -251,6 +253,7 @@ type activeStream struct {
 	cursor     int
 	maxEmitted int
 	hasMedia   bool
+	batchSize  atomic.Int32
 	emitted    map[int]struct{}
 	inFlight   map[int]*inFlightSegment
 	preempted  bool
@@ -369,7 +372,7 @@ func (st *activeStream) hasEmitted(segIdx int) bool {
 	return ok
 }
 
-func (st *activeStream) covers(segIdx int, lookahead int) bool {
+func (st *activeStream) covers(segIdx int, maxForwardSkip int) bool {
 	select {
 	case <-st.done:
 		return false
@@ -388,19 +391,26 @@ func (st *activeStream) covers(segIdx int, lookahead int) bool {
 	if segIdx < st.startSeg {
 		return false
 	}
+	if b := int(st.batchSize.Load()); b > 0 && segIdx >= st.startSeg+b {
+		return false
+	}
 	// If the stream already passed segIdx and it was evicted from segcache,
 	// a forward stream cannot re-emit it.
 	if st.hasMedia && segIdx <= st.maxEmitted {
 		return false
 	}
-	high := st.cursor
-	if st.hasMedia && st.maxEmitted > high {
-		high = st.maxEmitted
+	// Measure forward distance from the active encode frontier (the segment being
+	// encoded right now) rather than the 24s lookahead watermark, so short forward
+	// seeks skipping 2+ un-encoded segments preempt immediately instead of waiting
+	// linearly for unwanted intermediate segments to finish encoding.
+	frontier := st.startSeg
+	if st.hasMedia {
+		frontier = st.maxEmitted + 1
 	}
-	return segIdx <= high+lookahead
+	return segIdx <= frontier+maxForwardSkip
 }
 
-func pendingStartCovers(pendingKey streamIdentity, pendingStartSeg int, reqKey streamIdentity, reqSegIdx int, lookahead int) bool {
+func pendingStartCovers(pendingKey streamIdentity, pendingStartSeg int, reqKey streamIdentity, reqSegIdx int, maxForwardSkip int) bool {
 	if pendingKey != reqKey {
 		return false
 	}
@@ -408,7 +418,7 @@ func pendingStartCovers(pendingKey streamIdentity, pendingStartSeg int, reqKey s
 		// Every newly launched stream emits init.mp4 (-1) first regardless of startSeg.
 		return true
 	}
-	return reqSegIdx >= pendingStartSeg && reqSegIdx <= pendingStartSeg+lookahead
+	return reqSegIdx >= pendingStartSeg && reqSegIdx <= pendingStartSeg+maxForwardSkip
 }
 
 type sessionLaneKey struct {
@@ -527,6 +537,11 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 	}
 	if cfg.LookaheadSegments <= 0 {
 		cfg.LookaheadSegments = defaultLookaheadSegments
+	}
+	if cfg.MaxForwardSkipSegments <= 0 {
+		cfg.MaxForwardSkipSegments = min(defaultMaxForwardSkipSegments, cfg.LookaheadSegments)
+	} else if cfg.MaxForwardSkipSegments > cfg.LookaheadSegments {
+		cfg.MaxForwardSkipSegments = cfg.LookaheadSegments
 	}
 	if cfg.IdleTimeout == 0 {
 		cfg.IdleTimeout = defaultIdleTimeout
@@ -661,7 +676,7 @@ func (s *Scheduler) StreamSegment(
 		// 1. In-window sequential playback on the session's existing active stream.
 		if sess != nil && sess.stream != nil && sess.stream.streamKey == sKey {
 			st := sess.stream
-			if st.covers(req.SegmentIndex, s.cfg.LookaheadSegments) {
+			if st.covers(req.SegmentIndex, s.cfg.MaxForwardSkipSegments) {
 				s.mu.Unlock()
 				st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
 				s.maybePrefetchNextBatch(req, sKey)
@@ -700,7 +715,7 @@ func (s *Scheduler) StreamSegment(
 		// already has a stream start in flight for the same streamKey whose output
 		// window covers req.SegmentIndex (e.g., concurrent init.mp4 + seg/0.m4s),
 		// wait for that start to launch instead of preempting it.
-		if sess != nil && sess.pendingStartCh != nil && pendingStartCovers(sess.pendingStreamKey, sess.pendingStartSeg, sKey, req.SegmentIndex, s.cfg.LookaheadSegments) {
+		if sess != nil && sess.pendingStartCh != nil && pendingStartCovers(sess.pendingStreamKey, sess.pendingStartSeg, sKey, req.SegmentIndex, s.cfg.MaxForwardSkipSegments) {
 			waitCh := sess.pendingStartCh
 			s.mu.Unlock()
 			s.coalescedWaits.Add(1)
@@ -977,6 +992,9 @@ func (s *Scheduler) StreamSegment(
 		}
 		streamParent := reqid.WithContext(s.baseCtx, reqid.FromContext(ctx))
 		st := newActiveStream(streamParent, sess.id, sKey, startReq.SegmentIndex)
+		if b := s.defaultBatchSize(); b > 0 {
+			st.batchSize.Store(int32(b))
+		}
 		sess.stream = st
 		sess.pendingCount--
 		if sess.pendingStartCh == myPendingStartCh {
@@ -1209,14 +1227,14 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 	preemptStream := false
 	if sess.stream != nil {
 		if sess.stream.streamKey.String() != pe.StreamKey ||
-			!sess.stream.covers(pe.TargetSegment, s.cfg.LookaheadSegments) {
+			!sess.stream.covers(pe.TargetSegment, s.cfg.MaxForwardSkipSegments) {
 			preemptStream = true
 		}
 	}
 	preemptPending := false
 	if sess.pendingStartCh != nil {
 		if sess.pendingStreamKey.String() != pe.StreamKey ||
-			(pe.TargetSegment >= 0 && (pe.TargetSegment < sess.pendingStartSeg || pe.TargetSegment > sess.pendingStartSeg+s.cfg.LookaheadSegments)) {
+			(pe.TargetSegment >= 0 && (pe.TargetSegment < sess.pendingStartSeg || pe.TargetSegment > sess.pendingStartSeg+s.cfg.MaxForwardSkipSegments)) {
 			preemptPending = true
 		}
 	}
@@ -1314,11 +1332,10 @@ func (s *Scheduler) runActiveStream(sess *sessionState, st *activeStream, req Se
 }
 
 func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
-	var batchMode atomic.Int32
 	if b := s.defaultBatchSize(); b > 0 {
-		batchMode.Store(int32(b))
+		st.batchSize.Store(int32(b))
 	}
-	runCtx := withBatchModeRecorder(st.ctx, &batchMode)
+	runCtx := withBatchModeRecorder(st.ctx, &st.batchSize)
 
 	recordedBatch := false
 	emitChunk := func(segIdx int, chunk []byte, isFinal bool) error {
@@ -1329,7 +1346,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			return ErrPreempted
 		}
 
-		curBatch := int(batchMode.Load())
+		curBatch := int(st.batchSize.Load())
 		if curBatch > 0 && segIdx >= st.startSeg+curBatch {
 			return errBatchComplete
 		}
@@ -1405,7 +1422,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			return nil
 		}
 
-		curBatch = int(batchMode.Load())
+		curBatch = int(st.batchSize.Load())
 		if curBatch > 0 {
 			if !recordedBatch && req.SessionID > 0 {
 				recordedBatch = true
@@ -1747,6 +1764,9 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 			return
 		}
 		st := newActiveStream(pfCtx, req.SessionID, sKey, nextStart)
+	if b := s.defaultBatchSize(); b > 0 {
+		st.batchSize.Store(int32(b))
+	}
 		if s.byStream[sKey] == nil {
 			s.byStream[sKey] = make(map[*activeStream]struct{})
 		}
@@ -1963,7 +1983,7 @@ func (s *Scheduler) findCoveringPeerLocked(sKey streamIdentity, segIdx int, excl
 		if st == exclude {
 			continue
 		}
-		if st.covers(segIdx, s.cfg.LookaheadSegments) {
+		if st.covers(segIdx, s.cfg.MaxForwardSkipSegments) {
 			return st
 		}
 	}
