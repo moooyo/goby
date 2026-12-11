@@ -141,13 +141,18 @@ func NewMemoryWorkerRepo() *MemoryWorkerRepo {
 	}
 }
 
-// UpsertHeartbeat inserts or updates a worker heartbeat record.
+// UpsertHeartbeat inserts or updates a worker heartbeat record while preserving
+// any admin-initiated draining state until the worker is explicitly undrained or
+// deregistered and re-registered.
 func (r *MemoryWorkerRepo) UpsertHeartbeat(_ context.Context, rec WorkerRecord) error {
 	rec, err := normalizeWorkerRecord(rec)
 	if err != nil {
 		return err
 	}
 	r.mu.Lock()
+	if existing, ok := r.workers[rec.WorkerID]; ok && existing.Draining {
+		rec.Draining = true
+	}
 	r.workers[rec.WorkerID] = cloneWorkerRecord(rec)
 	r.mu.Unlock()
 	return nil
@@ -232,7 +237,7 @@ func (r *PGWorkerRepo) UpsertHeartbeat(ctx context.Context, rec WorkerRecord) er
 			encode_slots      = EXCLUDED.encode_slots,
 			free_slots        = EXCLUDED.free_slots,
 			ewma_load         = EXCLUDED.ewma_load,
-			draining          = EXCLUDED.draining,
+			draining          = compute_workers.draining OR EXCLUDED.draining,
 			last_heartbeat_at = EXCLUDED.last_heartbeat_at`,
 		rec.WorkerID,
 		rec.AdvertiseURL,
@@ -413,6 +418,9 @@ func (r *WorkerRegistry) Heartbeat(ctx context.Context, rec WorkerRecord) error 
 	now := r.nowTime()
 	r.mu.Lock()
 	r.cacheEpoch++
+	if existing, ok := r.workersCache[normalized.WorkerID]; ok && existing.Draining {
+		normalized.Draining = true
+	}
 	if r.cacheValid {
 		r.upsertCacheEntryLocked(normalized, now)
 	}
@@ -832,9 +840,12 @@ func (r *WorkerRegistry) handleWorkerStateEvent(_ context.Context, ev bus.Event)
 			rec.EncodeSlots = max(0, we.EncodeSlots)
 			rec.FreeSlots = max(0, we.FreeSlots)
 			rec.EWMALoad = max(float32(0), we.EWMALoad)
-			rec.Draining = we.Draining
+			rec.Draining = rec.Draining || we.Draining
 			rec.LastHeartbeat = hbTime.UTC()
 			r.workersCache[workerID] = rec
+			if !rec.Draining && rec.FreeSlots > 0 {
+				delete(r.busyUntil, workerID)
+			}
 		} else if we.Capabilities != nil && strings.TrimSpace(we.AdvertiseURL) != "" {
 			rec := WorkerRecord{
 				WorkerID:      workerID,
@@ -847,11 +858,11 @@ func (r *WorkerRegistry) handleWorkerStateEvent(_ context.Context, ev bus.Event)
 				LastHeartbeat: hbTime.UTC(),
 			}
 			r.upsertCacheEntryLocked(rec, now)
+			if !rec.Draining && rec.FreeSlots > 0 {
+				delete(r.busyUntil, workerID)
+			}
 		} else {
 			r.cacheValid = false
-		}
-		if !we.Draining && we.FreeSlots > 0 {
-			delete(r.busyUntil, workerID)
 		}
 	case "draining":
 		if rec, ok := r.workersCache[workerID]; ok {

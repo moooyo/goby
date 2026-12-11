@@ -4133,6 +4133,66 @@ func TestSchedulerDemuxedVideoAndAudioLanesNeverPreemptEachOther(t *testing.T) {
 	}
 }
 
+func TestWorkerRegistryAdminDrainSurvivesPeriodicHeartbeat(t *testing.T) {
+	ctx := context.Background()
+	eb := bus.NewMemoryBus("test-node")
+	repo := NewMemoryWorkerRepo()
+	regA := NewWorkerRegistry(repo, eb, 45*time.Second)
+	regB := NewWorkerRegistry(repo, eb, 45*time.Second)
+	defer func() {
+		_ = regA.Close()
+		_ = regB.Close()
+	}()
+
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	regA.SetClock(func() time.Time { return now })
+	regB.SetClock(func() time.Time { return now })
+
+	base := WorkerRecord{
+		WorkerID:      "worker-w1",
+		AdvertiseURL:  "http://worker-w1:8098",
+		Capabilities:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		EncodeSlots:   4,
+		FreeSlots:     4,
+		Draining:      false,
+		LastHeartbeat: now,
+	}
+	if err := regA.Heartbeat(ctx, base); err != nil {
+		t.Fatalf("initial Heartbeat: %v", err)
+	}
+	if active, err := regB.ListActive(ctx); err != nil || len(active) != 1 {
+		t.Fatalf("expected 1 active worker on regB before drain, got len=%d err=%v", len(active), err)
+	}
+
+	// Admin drains worker-w1 while the worker process is still alive and sending heartbeats.
+	if err := regA.MarkDraining(ctx, "worker-w1", true); err != nil {
+		t.Fatalf("MarkDraining(true): %v", err)
+	}
+
+	// Periodic heartbeat from worker-w1 with Draining=false must NOT clear admin drain.
+	hb := base
+	hb.FreeSlots = 3
+	hb.LastHeartbeat = now.Add(2 * time.Second)
+	if err := regA.Heartbeat(ctx, hb); err != nil {
+		t.Fatalf("post-drain Heartbeat: %v", err)
+	}
+
+	if active, err := regA.ListActive(ctx); err != nil || len(active) != 0 {
+		t.Fatalf("regA: expected drained worker excluded after periodic heartbeat, got %+v err=%v", active, err)
+	}
+	if active, err := regB.ListActive(ctx); err != nil || len(active) != 0 {
+		t.Fatalf("regB: expected drained worker excluded after peer heartbeat event, got %+v err=%v", active, err)
+	}
+
+	// Explicit undrain restores worker to active pool.
+	if err := regA.MarkDraining(ctx, "worker-w1", false); err != nil {
+		t.Fatalf("MarkDraining(false): %v", err)
+	}
+	if active, err := regA.ListActive(ctx); err != nil || len(active) != 1 || active[0].FreeSlots != 3 {
+		t.Fatalf("regA: expected undrained worker active with FreeSlots=3, got %+v err=%v", active, err)
+	}
+}
+
 
 
 
