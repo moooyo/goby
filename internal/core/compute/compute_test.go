@@ -4294,6 +4294,369 @@ func TestSchedulerShortForwardSeekPreemptsInsteadOfLinearWait(t *testing.T) {
 	}
 }
 
+type fnRunner struct {
+	fn func(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error
+}
+
+func (f *fnRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
+	return f.fn(ctx, req, emit)
+}
+
+type batchCountingRunner struct {
+	batchSize int
+	mu        sync.Mutex
+	emits     map[int]int
+	maxBatches []int
+}
+
+func (r *batchCountingRunner) BatchSize() int { return r.batchSize }
+
+func (r *batchCountingRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
+	start := req.SegmentIndex
+	if start < 0 {
+		start = 0
+	}
+	limit := r.batchSize
+	if req.MaxBatchSegments > 0 && (limit == 0 || req.MaxBatchSegments < limit) {
+		limit = req.MaxBatchSegments
+	}
+	r.mu.Lock()
+	r.maxBatches = append(r.maxBatches, limit)
+	r.mu.Unlock()
+
+	if err := emit(-1, []byte("init")); err != nil {
+		return err
+	}
+	for i := 0; i < limit; i++ {
+		seg := start + i
+		if err := emit(seg, []byte(fmt.Sprintf("seg-%d", seg))); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		r.emits[seg]++
+		r.mu.Unlock()
+	}
+	return nil
+}
+
+func TestSchedulerShortBatchClampsAtCachedBoundaryForStaggeredSessions(t *testing.T) {
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := &batchCountingRunner{batchSize: 4, emits: make(map[int]int)}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots: 4,
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	ctx := context.Background()
+	baseReq := SegmentRequest{
+		AssetID:        501,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "video",
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+
+	// User A starts at seg 2 -> encodes full 4-segment batch [2, 3, 4, 5].
+	reqA := baseReq
+	reqA.SessionID = 1001
+	reqA.SegmentIndex = 2
+	if _, err := sched.FetchSegment(ctx, reqA); err != nil {
+		t.Fatalf("User A seg 2: %v", err)
+	}
+	// Wait until batch [2..5] is fully warm in cache.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, cerr := cache.Get(ctx, reqA.CacheKey(5)); cerr == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// User B starts at seg 0 (2 segments behind User A). Scheduler must clamp
+	// User B's batch to MaxBatchSegments=2 ([0, 1] only) and never re-encode 2 or 3.
+	reqB := baseReq
+	reqB.SessionID = 1002
+	for seg := 0; seg <= 5; seg++ {
+		reqB.SegmentIndex = seg
+		got, err := sched.FetchSegment(ctx, reqB)
+		if err != nil || string(got) != fmt.Sprintf("seg-%d", seg) {
+			t.Fatalf("User B seg %d: got=%q err=%v", seg, string(got), err)
+		}
+	}
+
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	for seg := 2; seg <= 5; seg++ {
+		if runner.emits[seg] != 1 {
+			t.Fatalf("expected seg %d encoded exactly once across staggered sessions, got %d", seg, runner.emits[seg])
+		}
+	}
+	if len(runner.maxBatches) < 2 || runner.maxBatches[1] != 2 {
+		t.Fatalf("expected User B batch clamped to 2 segments, got maxBatches=%v", runner.maxBatches)
+	}
+	if st := sched.Stats(); st.OverlapSaves < 2 {
+		t.Fatalf("expected OverlapSaves >= 2, got %+v", st)
+	}
+}
+
+func TestSchedulerContinuousModeStopsAtCachedBoundaryForStaggeredSessions(t *testing.T) {
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	var (
+		mu    sync.Mutex
+		emits = make(map[int]int)
+	)
+	runner := &fnRunner{fn: func(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
+		start := max(req.SegmentIndex, 0)
+		if err := emit(-1, []byte("init")); err != nil {
+			return err
+		}
+		for seg := start; seg < start+10; seg++ {
+			mu.Lock()
+			emits[seg]++
+			mu.Unlock()
+			if err := emit(seg, []byte(fmt.Sprintf("seg-%d", seg))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:      4,
+		SeekDebounce:      -1,
+		IdleTimeout:       -1,
+		LookaheadSegments: 6,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	ctx := context.Background()
+	baseReq := SegmentRequest{
+		AssetID:        502,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "video",
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+
+	// Pre-warm seg 3..5 as if User A already transcoded ahead.
+	for seg := 3; seg <= 5; seg++ {
+		if err := cache.Put(ctx, baseReq.CacheKey(seg), []byte(fmt.Sprintf("seg-%d", seg))); err != nil {
+			t.Fatalf("Put seg %d: %v", seg, err)
+		}
+	}
+
+	// User B starts continuous playback at seg 0 -> encodes 0, 1, 2 and stops
+	// cleanly before re-encoding already-cached seg 3.
+	reqB := baseReq
+	reqB.SessionID = 2001
+	for seg := 0; seg <= 5; seg++ {
+		reqB.SegmentIndex = seg
+		got, err := sched.FetchSegment(ctx, reqB)
+		if err != nil || string(got) != fmt.Sprintf("seg-%d", seg) {
+			t.Fatalf("User B seg %d: got=%q err=%v", seg, string(got), err)
+		}
+	}
+
+	// Wait briefly for User B's runner to exit after stopping at seg 2.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && sched.Stats().ActiveStreams > 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if emits[0] != 1 || emits[1] != 1 || emits[2] != 1 {
+		t.Fatalf("expected seg 0..2 encoded once, got %v", emits)
+	}
+	if emits[3] != 0 || emits[4] != 0 || emits[5] != 0 {
+		t.Fatalf("continuous mode must not re-encode already cached seg 3..5, got %v", emits)
+	}
+	if st := sched.Stats(); st.OverlapSaves < 1 {
+		t.Fatalf("expected OverlapSaves >= 1 in continuous mode, got %+v", st)
+	}
+}
+
+func TestSchedulerCrossSessionPendingStartCoalescesInitAndSeg0(t *testing.T) {
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	var starts atomic.Int32
+	runner := &fnRunner{fn: func(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
+		starts.Add(1)
+		time.Sleep(25 * time.Millisecond)
+		if err := emit(-1, []byte("init")); err != nil {
+			return err
+		}
+		return emit(0, []byte("seg-0"))
+	}}
+	// Use 1 slot held briefly by an unrelated session so Session A is in the
+	// pendingStart state while Session B arrives for seg 0.
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots: 1,
+		QueueTimeout: 2 * time.Second,
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	ctx := context.Background()
+	releaseBlocker, err := sched.AcquireDirectSlot(ctx)
+	if err != nil {
+		t.Fatalf("AcquireDirectSlot: %v", err)
+	}
+
+	baseReq := SegmentRequest{
+		AssetID:        503,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "video",
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	// Session A requests init.mp4 (-1) and blocks waiting for the single pool slot.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r := baseReq
+		r.SessionID = 3001
+		r.SegmentIndex = -1
+		got, err := sched.FetchSegment(ctx, r)
+		if err != nil || string(got) != "init" {
+			errCh <- fmt.Errorf("sess A init: got=%q err=%v", string(got), err)
+		}
+	}()
+
+	// Wait until Session A registers its pendingStartCh.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		sched.mu.Lock()
+		hasPending := sched.findCoveringPendingStartLocked(streamIdentity{
+			assetID: 503, mediaRevision: 1, profileHash: "1080p-h264", track: "video", mode: ModeWindowCMAF,
+		}, 0, nil) != nil
+		sched.mu.Unlock()
+		if hasPending {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Session B concurrently requests seg 0 -> must coalesce onto Session A's pending start.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r := baseReq
+		r.SessionID = 3002
+		r.SegmentIndex = 0
+		got, err := sched.FetchSegment(ctx, r)
+		if err != nil || string(got) != "seg-0" {
+			errCh <- fmt.Errorf("sess B seg 0: got=%q err=%v", string(got), err)
+		}
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	releaseBlocker()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if got := starts.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 runner start across concurrent init + seg 0 sessions, got %d", got)
+	}
+	if st := sched.Stats(); st.CoalescedWaits < 1 {
+		t.Fatalf("expected CoalescedWaits >= 1, got %+v", st)
+	}
+}
+
+func TestSchedulerPrefetchSkipsCachedPrefixAndClampsAtNextCachedIsland(t *testing.T) {
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := &batchCountingRunner{batchSize: 4, emits: make(map[int]int)}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots: 4,
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	ctx := context.Background()
+	req := SegmentRequest{
+		SessionID:       4001,
+		AssetID:         504,
+		MediaRevision:   1,
+		ProfileHash:     "1080p-h264",
+		Track:           "video",
+		GridDurationMS:  4000,
+		TotalDurationMS: 40_000,
+		Mode:            ModeWindowCMAF,
+	}
+
+	// Pre-populate seg 4 (prefix of next window 4..7) and seg 6, 7 (tail of next window),
+	// leaving ONLY seg 5 as an uncached gap inside [4..7].
+	for _, seg := range []int{4, 6, 7} {
+		if err := cache.Put(ctx, req.CacheKey(seg), []byte(fmt.Sprintf("cached-%d", seg))); err != nil {
+			t.Fatalf("Put seg %d: %v", seg, err)
+		}
+	}
+
+	// Play seg 0..2 -> watermark at seg 2 triggers gap-seeking prefetch for seg 5 ONLY.
+	for seg := 0; seg <= 2; seg++ {
+		req.SegmentIndex = seg
+		if _, err := sched.FetchSegment(ctx, req); err != nil {
+			t.Fatalf("FetchSegment(%d): %v", seg, err)
+		}
+	}
+
+	// Wait until background prefetch populates seg 5 into segcache.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, cerr := cache.Get(ctx, req.CacheKey(5)); cerr == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if data, cerr := cache.Get(ctx, req.CacheKey(5)); cerr != nil || string(data) != "seg-5" {
+		t.Fatalf("expected gap-seeking prefetch to populate seg 5, got data=%q err=%v", string(data), cerr)
+	}
+
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	if runner.emits[5] != 1 {
+		t.Fatalf("expected seg 5 encoded once by prefetch, got %d", runner.emits[5])
+	}
+	if runner.emits[4] != 0 || runner.emits[6] != 0 || runner.emits[7] != 0 {
+		t.Fatalf("prefetch must not re-encode already-cached seg 4, 6, or 7: emits=%v", runner.emits)
+	}
+}
+
 
 
 

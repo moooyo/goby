@@ -617,6 +617,9 @@ func (r *RemoteWorkerRunner) RunStreamProgressive(ctx context.Context, rawReq Se
 	}
 
 	windowSegs := r.BatchSize()
+	if req.MaxBatchSegments > 0 && req.MaxBatchSegments < windowSegs {
+		windowSegs = req.MaxBatchSegments
+	}
 	setActiveBatchSize(ctx, windowSegs)
 	windowMS := int64(windowSegs) * req.GridDurationMS
 	if useAudioSchedule {

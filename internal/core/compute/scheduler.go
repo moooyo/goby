@@ -116,6 +116,12 @@ type SegmentRequest struct {
 	// anchor to SegmentSchedule[startSeg].StartMS and align audio fragments to
 	// exact Tier 1 video segment boundaries.
 	SegmentSchedule []cmaf.SegmentSpec
+
+	// MaxBatchSegments optionally clamps how many consecutive media segments a
+	// dispatched batch/stream should emit starting at SegmentIndex (used by
+	// Scheduler to stop right before segments already warm in segcache or
+	// in-flight on a peer session). Zero uses the runner's default window.
+	MaxBatchSegments int
 }
 
 // CacheKey builds the canonical shared segcache.SegmentKey for segIndex.
@@ -217,6 +223,7 @@ type SchedulerStats struct {
 	CoalescedWaits  int64
 	Preemptions     int64
 	PoolBusyRejects int64
+	OverlapSaves    int64
 }
 
 type streamIdentity struct {
@@ -505,6 +512,7 @@ type Scheduler struct {
 	coalescedWaits  atomic.Int64
 	preemptions     atomic.Int64
 	poolBusyRejects atomic.Int64
+	overlapSaves    atomic.Int64
 }
 
 // NewScheduler creates a compute Scheduler backed by runner and cache.
@@ -763,6 +771,23 @@ func (s *Scheduler) StreamSegment(
 			_ = waitErr
 			continue
 		}
+		if peerPendingCh := s.findCoveringPendingStartLocked(sKey, req.SegmentIndex, sess); peerPendingCh != nil {
+			var preemptEv *seekPreemptEvent
+			if sess != nil {
+				preemptEv = s.retireObsoleteSessionLocked(sess, sKey, req.SegmentIndex)
+			}
+			s.mu.Unlock()
+			if preemptEv != nil {
+				s.publishSeekPreempt(*preemptEv)
+			}
+			s.coalescedWaits.Add(1)
+			select {
+			case <-peerPendingCh:
+				continue
+			case <-ctx.Done():
+				return false, 0, ctx.Err()
+			}
+		}
 		if startCh, ok := s.starting[key]; ok {
 			var preemptEv *seekPreemptEvent
 			if sess != nil {
@@ -990,9 +1015,31 @@ func (s *Scheduler) StreamSegment(
 		if startReq.SegmentIndex < 0 {
 			startReq.SegmentIndex = 0
 		}
+		// Snapshot cache hits outside s.mu in a single pass right before launch,
+		// then refine against in-flight peers under s.mu without doing I/O under lock.
+		var cacheLimit int
+		if b := s.defaultBatchSize(); b > 1 {
+			s.mu.Unlock()
+			cacheLimit = s.probeCacheBoundary(ctx, startReq, startReq.SegmentIndex, b)
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				abortPending()
+				return false, 0, ErrSchedulerClosed
+			}
+			if sess.gen != myGen {
+				s.mu.Unlock()
+				abortPending()
+				return false, 0, ErrPreempted
+			}
+			if clamped := s.clampBatchAgainstPeersLocked(sKey, startReq.SegmentIndex, cacheLimit); clamped > 0 && clamped < b {
+				startReq.MaxBatchSegments = clamped
+				s.overlapSaves.Add(int64(b - clamped))
+			}
+		}
 		streamParent := reqid.WithContext(s.baseCtx, reqid.FromContext(ctx))
 		st := newActiveStream(streamParent, sess.id, sKey, startReq.SegmentIndex)
-		if b := s.defaultBatchSize(); b > 0 {
+		if b := s.effectiveBatchSize(startReq); b > 0 {
 			st.batchSize.Store(int32(b))
 		}
 		sess.stream = st
@@ -1283,6 +1330,7 @@ func (s *Scheduler) Stats() SchedulerStats {
 		CoalescedWaits:  s.coalescedWaits.Load(),
 		Preemptions:     s.preemptions.Load(),
 		PoolBusyRejects: s.poolBusyRejects.Load(),
+		OverlapSaves:    s.overlapSaves.Load(),
 	}
 }
 
@@ -1324,6 +1372,14 @@ func (s *Scheduler) defaultBatchSize() int {
 	return 0
 }
 
+func (s *Scheduler) effectiveBatchSize(req SegmentRequest) int {
+	b := s.defaultBatchSize()
+	if req.MaxBatchSegments > 0 && (b == 0 || req.MaxBatchSegments < b) {
+		return req.MaxBatchSegments
+	}
+	return b
+}
+
 func (s *Scheduler) runActiveStream(sess *sessionState, st *activeStream, req SegmentRequest) {
 	defer s.wg.Done()
 
@@ -1332,7 +1388,7 @@ func (s *Scheduler) runActiveStream(sess *sessionState, st *activeStream, req Se
 }
 
 func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
-	if b := s.defaultBatchSize(); b > 0 {
+	if b := s.effectiveBatchSize(req); b > 0 {
 		st.batchSize.Store(int32(b))
 	}
 	runCtx := withBatchModeRecorder(st.ctx, &st.batchSize)
@@ -1430,9 +1486,28 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 				s.recordBatchWindowLocked(req.SessionID, st.streamKey, st.startSeg, curBatch)
 				s.mu.Unlock()
 			}
-			// Short-batch mode: never stall on lookahead backpressure so the worker
-			// completes the batch at full speed and releases its GPU slot immediately.
+			// Short-batch mode: stop early if the very next segment in the batch
+			// became warm in segcache (e.g. finished by an overlapping peer session)
+			// before we reach the batch ceiling.
+			if segIdx+1 < st.startSeg+curBatch {
+				if _, cerr := s.cache.Get(context.WithoutCancel(st.ctx), req.CacheKey(segIdx+1)); cerr == nil {
+					s.overlapSaves.Add(int64((st.startSeg + curBatch) - (segIdx + 1)))
+					return errBatchComplete
+				}
+			}
+			// Never stall on lookahead backpressure so the worker completes the
+			// batch at full speed and releases its GPU slot immediately.
 			return nil
+		}
+
+		// Continuous mode: if segIdx+1 is already warm in shared segcache (encoded
+		// by an earlier/staggered session), stop cleanly instead of re-encoding
+		// already-cached segments.
+		if segIdx >= st.startSeg {
+			if _, cerr := s.cache.Get(context.WithoutCancel(st.ctx), req.CacheKey(segIdx+1)); cerr == nil {
+				s.overlapSaves.Add(1)
+				return errBatchComplete
+			}
 		}
 
 		// Continuous mode: apply backpressure once lookahead watermark (cursor + LookaheadSegments) is reached.
@@ -1666,23 +1741,48 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 	}
 
 	nextStart := bt.batchStart + batchLen
-	if req.Mode == ModeAudioCMAF && len(req.SegmentSchedule) > 0 && nextStart >= len(req.SegmentSchedule) {
-		s.mu.Unlock()
-		return
+	windowEnd := nextStart + batchLen
+	if req.Mode == ModeAudioCMAF && len(req.SegmentSchedule) > 0 && windowEnd > len(req.SegmentSchedule) {
+		windowEnd = len(req.SegmentSchedule)
 	}
 	if req.TotalDurationMS > 0 && req.GridDurationMS > 0 {
 		totalSegs := int((req.TotalDurationMS + req.GridDurationMS - 1) / req.GridDurationMS)
-		if nextStart >= totalSegs {
-			s.mu.Unlock()
-			return
+		if windowEnd > totalSegs {
+			windowEnd = totalSegs
 		}
 	}
-	if bt.prefetchedStart == nextStart {
+	if nextStart >= windowEnd {
+		s.mu.Unlock()
+		return
+	}
+
+	// Advance nextStart past any prefix of the next batch window that is already
+	// warm in shared segcache so staggered sessions prefetch only the uncached gap
+	// instead of abandoning prefetch or re-encoding warm segments.
+	s.mu.Unlock()
+	for nextStart < windowEnd {
+		if _, cerr := s.cache.Get(s.baseCtx, req.CacheKey(nextStart)); cerr != nil {
+			break
+		}
+		nextStart++
+	}
+	if nextStart >= windowEnd {
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	bt = s.sessionBatches[k]
+	if bt == nil || bt.prefetchedStart == nextStart {
 		s.mu.Unlock()
 		return
 	}
 	nextKey := req.CacheKey(nextStart)
-	if s.findCoveringPeerLocked(sKey, nextStart, nil) != nil {
+	if s.findCoveringPeerLocked(sKey, nextStart, nil) != nil ||
+		s.findCoveringPendingStartLocked(sKey, nextStart, nil) != nil {
 		bt.prefetchedStart = nextStart
 		s.mu.Unlock()
 		return
@@ -1712,7 +1812,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		s.mu.Unlock()
 	}
 
-	// Skip prefetch if nextStart is already warm in segcache.
+	// Re-check cache right before taking a prefetch permit.
 	if _, err := s.cache.Get(pfCtx, nextKey); err == nil {
 		cleanupPrefetch(false)
 		return
@@ -1757,16 +1857,26 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		if _, cerr := s.cache.Get(pfCtx, nextKey); cerr == nil {
 			return
 		}
+		pfCacheLimit := s.defaultBatchSize()
+		if pfCacheLimit > 1 {
+			pfCacheLimit = s.probeCacheBoundary(pfCtx, prefetchReq, nextStart, pfCacheLimit)
+		}
 
 		s.mu.Lock()
 		if s.closed || pfCtx.Err() != nil || s.findCoveringPeerLocked(sKey, nextStart, nil) != nil {
 			s.mu.Unlock()
 			return
 		}
+		if b := s.defaultBatchSize(); b > 1 {
+			if clamped := s.clampBatchAgainstPeersLocked(sKey, nextStart, pfCacheLimit); clamped > 0 && clamped < b {
+				prefetchReq.MaxBatchSegments = clamped
+				s.overlapSaves.Add(int64(b - clamped))
+			}
+		}
 		st := newActiveStream(pfCtx, req.SessionID, sKey, nextStart)
-	if b := s.defaultBatchSize(); b > 0 {
-		st.batchSize.Store(int32(b))
-	}
+		if b := s.effectiveBatchSize(prefetchReq); b > 0 {
+			st.batchSize.Store(int32(b))
+		}
 		if s.byStream[sKey] == nil {
 			s.byStream[sKey] = make(map[*activeStream]struct{})
 		}
@@ -1782,6 +1892,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 
 func cloneRequestForSegment(req SegmentRequest, targetSeg int) SegmentRequest {
 	cp := req
+	cp.MaxBatchSegments = 0
 	origSeg := req.SegmentIndex
 	if origSeg < 0 {
 		origSeg = 0
@@ -1988,6 +2099,49 @@ func (s *Scheduler) findCoveringPeerLocked(sKey streamIdentity, segIdx int, excl
 		}
 	}
 	return nil
+}
+
+func (s *Scheduler) findCoveringPendingStartLocked(sKey streamIdentity, segIdx int, exclude *sessionState) chan struct{} {
+	for _, peerSess := range s.sessions {
+		if peerSess == exclude || peerSess.pendingStartCh == nil {
+			continue
+		}
+		if pendingStartCovers(peerSess.pendingStreamKey, peerSess.pendingStartSeg, sKey, segIdx, s.cfg.MaxForwardSkipSegments) {
+			return peerSess.pendingStartCh
+		}
+	}
+	return nil
+}
+
+// probeCacheBoundary scans [startSeg+1 .. startSeg+defaultBatch-1] in segcache
+// without holding s.mu and returns the offset of the first already-warm segment
+// (or defaultBatch if none are cached).
+func (s *Scheduler) probeCacheBoundary(
+	ctx context.Context,
+	req SegmentRequest,
+	startSeg int,
+	defaultBatch int,
+) int {
+	for k := 1; k < defaultBatch; k++ {
+		if _, err := s.cache.Get(ctx, req.CacheKey(startSeg+k)); err == nil {
+			return k
+		}
+	}
+	return defaultBatch
+}
+
+// clampBatchAgainstPeersLocked further clamps limit at the first segment already
+// covered by an in-flight peer stream on sKey. Caller holds s.mu.
+func (s *Scheduler) clampBatchAgainstPeersLocked(sKey streamIdentity, startSeg int, limit int) int {
+	for k := 1; k < limit; k++ {
+		target := startSeg + k
+		for st := range s.byStream[sKey] {
+			if st.covers(target, s.cfg.MaxForwardSkipSegments) {
+				return k
+			}
+		}
+	}
+	return limit
 }
 
 // maybeReleaseSlotLocked returns the session's compute slot to poolSem only when
