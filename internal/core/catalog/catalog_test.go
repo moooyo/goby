@@ -3749,3 +3749,50 @@ func TestBuildLongTailQueryUnfilteredUsesO1CountsAndDirectIndexScan(t *testing.T
 	}
 }
 
+func TestBuildSearchFallbackSQLNonCJKUsesPrefixShortCircuit(t *testing.T) {
+	maxRating := int16(13)
+	acc := UserAccess{
+		UserID:            7,
+		AllowedLibraries:  map[int64]struct{}{1: {}},
+		MaxParentalRating: &maxRating,
+		BlockedTags:       []string{"NSFW"},
+	}
+	sqlText, args := buildSearchFallbackSQL(false, acc, []int64{1}, "Cosmos", []ItemKind{KindMovie}, 30)
+	for _, must := range []string{
+		"WITH title_prefix_raw AS MATERIALIZED",
+		"orig_prefix_raw AS MATERIALIZED",
+		"exact_prefix AS MATERIALIZED",
+		`lower(ci.title) COLLATE "C" >= (`,
+		`WHERE (SELECT COUNT(*) FROM exact_prefix) < `,
+		"ci.search_text LIKE ",
+	} {
+		if !strings.Contains(sqlText, must) {
+			t.Fatalf("expected %q in non-CJK prefix short-circuit SQL:\n%s", must, sqlText)
+		}
+	}
+	firstLimit := strings.Index(sqlText, "LIMIT ")
+	if firstLimit < 0 {
+		t.Fatalf("expected LIMIT in SQL:\n%s", sqlText)
+	}
+	for _, rbacPred := range []string{"ci.kind = ANY(", "ci.parental_rating <=", "catalog_metadata cm"} {
+		pos := strings.Index(sqlText, rbacPred)
+		if pos < 0 || pos > firstLimit {
+			t.Fatalf("expected RBAC predicate %q before first LIMIT (pos=%d, limit=%d):\n%s", rbacPred, pos, firstLimit, sqlText)
+		}
+	}
+	foundLower := false
+	foundUpper := false
+	for _, a := range args {
+		if s, ok := a.(string); ok {
+			if s == "cosmos" {
+				foundLower = true
+			}
+			if s == "cosmot" {
+				foundUpper = true
+			}
+		}
+	}
+	if !foundLower || !foundUpper {
+		t.Fatalf("expected [cosmos, cosmot) prefix bounds in args, got %#v", args)
+	}
+}

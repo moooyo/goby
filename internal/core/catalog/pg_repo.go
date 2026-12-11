@@ -2099,21 +2099,84 @@ func buildSearchFallbackSQL(
 		tokenConds = append(tokenConds, fmt.Sprintf(`ci.search_text LIKE %s ESCAPE '\'`, tokArg))
 	}
 
-	lowerQueryArg := addArg(strings.ToLower(query))
+	lowerTrimmed := strings.ToLower(strings.TrimSpace(query))
+	lowerQueryArg := addArg(lowerTrimmed)
 	limitArg := addArg(limit)
 
+	// Build shared prefix-probe CTEs (title_prefix_raw, orig_prefix_raw, exact_prefix)
+	// using per-library active COLLATE "C" B-Tree prefix indexes with explicit
+	// [lower, upper) range bounds so PG17 generic prepared plans always use an Index
+	// Scan, project (id, rank, sort_k) directly without redundant PK re-lookups, and
+	// enforce all item/RBAC filters (kind, parental_rating, blocked_tags) before LIMIT.
+	buildPrefixCTEs := func(upperPrefixArg string) string {
+		prefixExtraConds := ""
+		if len(conds) > 2 {
+			prefixExtraConds = "\n\t\t\t\t\t  AND " + strings.Join(conds[2:], "\n\t\t\t\t\t  AND ")
+		}
+		return fmt.Sprintf(`WITH title_prefix_raw AS MATERIALIZED (
+				SELECT hit.id, hit.rank, hit.sort_k
+				FROM unnest(%s::bigint[]) AS lib(id)
+				CROSS JOIN LATERAL (
+					SELECT
+						ci.id,
+						CASE WHEN lower(ci.title) = %s THEN 0 ELSE 1 END AS rank,
+						lower(ci.sort_title) COLLATE "C" AS sort_k
+					FROM catalog_items ci
+					%s
+					WHERE ci.library_id = lib.id
+					  AND ci.deleted_at IS NULL%s
+					  AND lower(ci.title) COLLATE "C" >= (%s COLLATE "C")
+					  AND lower(ci.title) COLLATE "C" < (%s COLLATE "C")
+					ORDER BY lower(ci.title) COLLATE "C" ASC, ci.id ASC
+					LIMIT %s
+				) hit
+			),
+			orig_prefix_raw AS MATERIALIZED (
+				SELECT hit.id, hit.rank, hit.sort_k
+				FROM unnest(%s::bigint[]) AS lib(id)
+				CROSS JOIN LATERAL (
+					SELECT
+						ci.id,
+						CASE WHEN lower(ci.original_title) = %s THEN 0 ELSE 1 END AS rank,
+						lower(ci.sort_title) COLLATE "C" AS sort_k
+					FROM catalog_items ci
+					%s
+					WHERE ci.library_id = lib.id
+					  AND ci.deleted_at IS NULL%s
+					  AND ci.original_title <> ''
+					  AND lower(ci.original_title) COLLATE "C" >= (%s COLLATE "C")
+					  AND lower(ci.original_title) COLLATE "C" < (%s COLLATE "C")
+					ORDER BY lower(ci.original_title) COLLATE "C" ASC, ci.id ASC
+					LIMIT %s
+				) hit
+			),
+			exact_prefix AS MATERIALIZED (
+				SELECT
+					id,
+					MIN(rank) AS rank,
+					MIN(sort_k) AS sort_k
+				FROM (
+					SELECT id, rank, sort_k FROM title_prefix_raw
+					UNION ALL
+					SELECT id, rank, sort_k FROM orig_prefix_raw
+				) raw_hits
+				GROUP BY id
+				ORDER BY MIN(rank) ASC, MIN(sort_k) ASC, id ASC
+				LIMIT %s
+			)`,
+			libsArg, lowerQueryArg, pageMetaJoin, prefixExtraConds, lowerQueryArg, upperPrefixArg, limitArg,
+			libsArg, lowerQueryArg, pageMetaJoin, prefixExtraConds, lowerQueryArg, upperPrefixArg, limitArg,
+			limitArg,
+		)
+	}
+
 	// O(K) fast path for single 2-rune CJK bigram queries (e.g. "星际"):
-	// 1. Exact/prefix matches (rank 0/1) probe per-library active COLLATE "C"
-	//    B-Tree prefix indexes using explicit [lower, upper) range bounds so
-	//    PostgreSQL 17 generic prepared plans ALWAYS use an Index Scan (whereas
-	//    parameterized `LIKE $n` falls back to scanning the whole library after
-	//    the 5th prepared execution).
-	// 2. Substring matches (rank 2) run an Index-Only Scan per accessible library
-	//    on catalog_item_cjk_bigrams_pkey (bigram, library_id, sort_title_lower,
-	//    item_id) INCLUDE (kind) in exact pre-sorted order and stop immediately
-	//    after O(limit) rows without touching catalog_items unless parental/tag
-	//    filters are active.
-	if upperPrefix, ok := nextUTF8PrefixBound(strings.ToLower(query)); ok && len(tokens) == 1 && len(allCJK) == 1 && len(tokenConds) == 0 {
+	// 1. Exact/prefix matches (rank 0/1) resolve in O(LIMIT) via exact_prefix.
+	// 2. Substring matches (rank 2) are InitPlan-gated behind
+	//    `(SELECT COUNT(*) FROM exact_prefix) < $limit`; when needed, they run an
+	//    Index-Only Scan per accessible library on catalog_item_cjk_bigrams_pkey
+	//    in pre-sorted order and stop after O(limit) rows.
+	if upperPrefix, ok := nextUTF8PrefixBound(lowerTrimmed); ok && len(tokens) == 1 && len(allCJK) == 1 && len(tokenConds) == 0 {
 		bgArg := addArg(allCJK[0])
 		upperPrefixArg := addArg(upperPrefix)
 		subLimitArg := addArg(limit * 2)
@@ -2136,60 +2199,8 @@ func buildSearchFallbackSQL(
 		}
 
 		selectSQL := fmt.Sprintf(`
-			WITH title_prefix_raw AS MATERIALIZED (
-				SELECT hit.id
-				FROM unnest(%s::bigint[]) AS lib(id)
-				CROSS JOIN LATERAL (
-					SELECT ci.id
-					FROM catalog_items ci
-					WHERE ci.library_id = lib.id
-					  AND ci.deleted_at IS NULL
-					  AND lower(ci.title) COLLATE "C" >= (%s COLLATE "C")
-					  AND lower(ci.title) COLLATE "C" < (%s COLLATE "C")
-					ORDER BY lower(ci.title) COLLATE "C" ASC, ci.id ASC
-					LIMIT %s
-				) hit
-			),
-			orig_prefix_raw AS MATERIALIZED (
-				SELECT hit.id
-				FROM unnest(%s::bigint[]) AS lib(id)
-				CROSS JOIN LATERAL (
-					SELECT ci.id
-					FROM catalog_items ci
-					WHERE ci.library_id = lib.id
-					  AND ci.deleted_at IS NULL
-					  AND ci.original_title <> ''
-					  AND lower(ci.original_title) COLLATE "C" >= (%s COLLATE "C")
-					  AND lower(ci.original_title) COLLATE "C" < (%s COLLATE "C")
-					ORDER BY lower(ci.original_title) COLLATE "C" ASC, ci.id ASC
-					LIMIT %s
-				) hit
-			),
-			exact_prefix AS MATERIALIZED (
-				SELECT
-					ci.id,
-					CASE
-						WHEN lower(ci.title) = %s OR (ci.original_title <> '' AND lower(ci.original_title) = %s) THEN 0
-						ELSE 1
-					END AS rank,
-					lower(ci.sort_title) COLLATE "C" AS sort_k
-				FROM (
-					SELECT id FROM title_prefix_raw
-					UNION
-					SELECT id FROM orig_prefix_raw
-				) raw_ids
-				CROSS JOIN LATERAL (
-					SELECT ci.id, ci.title, ci.original_title, ci.sort_title
-					FROM catalog_items ci
-					%s
-					WHERE ci.id = raw_ids.id
-					  AND %s
-					LIMIT 1
-				) ci
-				ORDER BY rank ASC, sort_k ASC, ci.id ASC
-				LIMIT %s
-			),
-			sub_hits AS MATERIALIZED (
+			%s,
+			sub_hits AS (
 				SELECT
 					hit.id,
 					2 AS rank,
@@ -2205,33 +2216,77 @@ func buildSearchFallbackSQL(
 					ORDER BY b.sort_title_lower COLLATE "C" ASC, b.item_id ASC
 					LIMIT %s
 				) hit
-			),
-			merged AS (
-				SELECT id, MIN(rank) AS rank, MIN(sort_k) AS sort_k
-				FROM (
-					SELECT id, rank, sort_k FROM exact_prefix
-					UNION ALL
-					SELECT id, rank, sort_k FROM sub_hits
-				) u
-				GROUP BY id
+				WHERE (SELECT COUNT(*) FROM exact_prefix) < %s
+				  AND NOT EXISTS (SELECT 1 FROM exact_prefix ep WHERE ep.id = hit.id)
 			),
 			page AS (
 				SELECT top.id, ROW_NUMBER() OVER () AS rn
 				FROM (
-					SELECT id
-					FROM merged
+					SELECT id, rank, sort_k FROM exact_prefix
+					UNION ALL
+					SELECT id, rank, sort_k FROM sub_hits
 					ORDER BY rank ASC, sort_k ASC, id ASC
 					LIMIT %s
 				) top
 			),
 			%s
 			%s`,
-			libsArg, lowerQueryArg, upperPrefixArg, subLimitArg,
-			libsArg, lowerQueryArg, upperPrefixArg, subLimitArg,
-			lowerQueryArg, lowerQueryArg,
-			pageMetaJoin, strings.Join(conds, " AND "),
+			buildPrefixCTEs(upperPrefixArg),
+			libsArg, subFilterJoin, bgArg, subKindCond, subLimitArg, limitArg,
 			limitArg,
-			libsArg, subFilterJoin, bgArg, subKindCond, subLimitArg,
+			pageDurationsCTE, tailSQL,
+		)
+		return selectSQL, args
+	}
+
+	// Prefix-first O(K) short-circuit for non-CJK queries (e.g. English/ASCII
+	// prefix searches such as "Cosmos" matching thousands of titles):
+	// Gate the fallback trigram/ILIKE substring scan behind an InitPlan check
+	// `(SELECT COUNT(*) FROM exact_prefix) < $limit`: when prefix hits already
+	// saturate LIMIT, PG17 skips the trigram scan entirely (One-Time Filter: false);
+	// otherwise it seamlessly backfills remaining substring matches in exact rank order.
+	if upperPrefix, ok := nextUTF8PrefixBound(lowerTrimmed); ok && len(allCJK) == 0 && len(tokenConds) > 0 {
+		upperPrefixArg := addArg(upperPrefix)
+		subConds := append(append([]string(nil), conds...), tokenConds...)
+		subRankExpr := fmt.Sprintf(`CASE
+						WHEN starts_with(lt.t, %s) THEN CASE WHEN lt.t = %s THEN 0 ELSE 1 END
+						WHEN ci.original_title <> '' AND starts_with(lower(ci.original_title), %s) THEN CASE WHEN lower(ci.original_title) = %s THEN 0 ELSE 1 END
+						ELSE 2
+					END`, lowerQueryArg, lowerQueryArg, lowerQueryArg, lowerQueryArg)
+
+		selectSQL := fmt.Sprintf(`
+			%s,
+			sub_hits AS (
+				SELECT
+					ci.id,
+					%s AS rank,
+					lower(ci.sort_title) COLLATE "C" AS sort_k
+				FROM catalog_items ci
+				%s
+				CROSS JOIN LATERAL (SELECT lower(ci.title) AS t) lt
+				WHERE (SELECT COUNT(*) FROM exact_prefix) < %s
+				  AND %s
+				  AND NOT EXISTS (SELECT 1 FROM exact_prefix ep WHERE ep.id = ci.id)
+				ORDER BY
+					%s ASC,
+					lower(ci.sort_title) COLLATE "C" ASC,
+					ci.id ASC
+				LIMIT %s
+			),
+			page AS (
+				SELECT top.id, ROW_NUMBER() OVER () AS rn
+				FROM (
+					SELECT id, rank, sort_k FROM exact_prefix
+					UNION ALL
+					SELECT id, rank, sort_k FROM sub_hits
+					ORDER BY rank ASC, sort_k ASC, id ASC
+					LIMIT %s
+				) top
+			),
+			%s
+			%s`,
+			buildPrefixCTEs(upperPrefixArg),
+			subRankExpr, pageMetaJoin, limitArg, strings.Join(subConds, " AND "), subRankExpr, limitArg,
 			limitArg,
 			pageDurationsCTE, tailSQL,
 		)

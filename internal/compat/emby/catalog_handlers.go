@@ -988,7 +988,10 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 
 	// Search path when SearchTerm is provided.
 	if searchTerm != "" {
-		fetchLimit := max(startIndex+limit, 100)
+		fetchLimit := startIndex + limit + 1
+		if parentID > 0 {
+			fetchLimit = max(fetchLimit, 100)
+		}
 		if listFilter.hasPostFilters() {
 			fetchLimit = max(fetchLimit, 500)
 		}
