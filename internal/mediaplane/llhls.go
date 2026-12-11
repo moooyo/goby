@@ -22,6 +22,7 @@ const (
 	defaultLLHLSProducerTimeout = 2 * time.Minute
 	defaultLLHLSMaxStreams      = 512
 	defaultLLHLSPartTargetMS    = hls.DefaultLLHLSPartTargetMS
+	defaultVideoTimescale       = uint32(90_000)
 )
 
 type llhlsStreamKey struct {
@@ -815,7 +816,10 @@ func (s *Service) publishLLHLSChunk(
 		partKey := llhlsPartCacheKey(asset.AssetID, asset.MediaRevision, profile, trackKey, segIndex, partIndex)
 		_ = s.segments.Put(ctx, partKey, chunk)
 	}
-	partDurMS := defaultLLHLSPartTargetMS
+	partDurMS := parseMOOFDurationMS(chunk, defaultVideoTimescale)
+	if partDurMS <= 0 {
+		partDurMS = defaultLLHLSPartTargetMS
+	}
 	if segDurMS > 0 && segDurMS < partDurMS {
 		partDurMS = segDurMS
 	}
@@ -836,18 +840,25 @@ func (s *Service) populateLLHLSPartsFromParent(
 ) [][]byte {
 	parts := splitMOOFMDATParts(parentData)
 	metas := make([]llhlsPartMeta, 0, len(parts))
-	partDurMS := defaultLLHLSPartTargetMS
+	fallbackDurMS := defaultLLHLSPartTargetMS
 	if segDurMS > 0 && len(parts) > 0 {
 		if avg := segDurMS / int64(len(parts)); avg > 0 && avg <= defaultLLHLSPartTargetMS {
-			partDurMS = avg
-		} else if segDurMS < partDurMS {
-			partDurMS = segDurMS
+			fallbackDurMS = avg
+		} else if segDurMS < fallbackDurMS {
+			fallbackDurMS = segDurMS
 		}
 	}
 	for i, partBytes := range parts {
 		if s.segments != nil && len(partBytes) > 0 {
 			partKey := llhlsPartCacheKey(asset.AssetID, asset.MediaRevision, profile, trackKey, segIndex, i)
 			_ = s.segments.Put(ctx, partKey, partBytes)
+		}
+		partDurMS := parseMOOFDurationMS(partBytes, defaultVideoTimescale)
+		if partDurMS <= 0 {
+			partDurMS = fallbackDurMS
+		}
+		if segDurMS > 0 && segDurMS < partDurMS {
+			partDurMS = segDurMS
 		}
 		metas = append(metas, llhlsPartMeta{
 			durationMS:  partDurMS,
@@ -1021,4 +1032,117 @@ func inspectTRAFIndependent(trafPayload []byte) bool {
 	//   sample_is_non_sync_sample = bit 16 (0x00010000) == 0
 	//   sample_depends_on         = bits 24..25 ((sf >> 24) & 0x03) == 2 (I-frame)
 	return (sf&0x00010000) == 0 && ((sf>>24)&0x03) == 2
+}
+
+// parseMOOFDurationMS extracts the summed sample duration of the first moof box
+// in chunk using timescale (90,000 Hz for Goby video CMAF). Returns 0 when the
+// chunk carries no traf/trun sample duration metadata (e.g. minimal fixtures).
+func parseMOOFDurationMS(chunk []byte, timescale uint32) int64 {
+	if timescale == 0 || len(chunk) < 16 {
+		return 0
+	}
+	pos := 0
+	for pos+8 <= len(chunk) {
+		sz := int(binary.BigEndian.Uint32(chunk[pos : pos+4]))
+		typ := string(chunk[pos+4 : pos+8])
+		if sz < 8 || pos+sz > len(chunk) {
+			return 0
+		}
+		if typ == "moof" {
+			return parseMOOFPayloadDurationMS(chunk[pos+8:pos+sz], timescale)
+		}
+		pos += sz
+	}
+	return 0
+}
+
+func parseMOOFPayloadDurationMS(moofPayload []byte, timescale uint32) int64 {
+	pos := 0
+	for pos+8 <= len(moofPayload) {
+		sz := int(binary.BigEndian.Uint32(moofPayload[pos : pos+4]))
+		typ := string(moofPayload[pos+4 : pos+8])
+		if sz < 8 || pos+sz > len(moofPayload) {
+			return 0
+		}
+		if typ == "traf" {
+			return parseTRAFDurationMS(moofPayload[pos+8:pos+sz], timescale)
+		}
+		pos += sz
+	}
+	return 0
+}
+
+func parseTRAFDurationMS(trafPayload []byte, timescale uint32) int64 {
+	var (
+		defDur     uint32
+		totalUnits uint64
+	)
+	pos := 0
+	for pos+8 <= len(trafPayload) {
+		sz := int(binary.BigEndian.Uint32(trafPayload[pos : pos+4]))
+		typ := string(trafPayload[pos+4 : pos+8])
+		if sz < 8 || pos+sz > len(trafPayload) {
+			return 0
+		}
+		body := trafPayload[pos+8 : pos+sz]
+		switch typ {
+		case "tfhd":
+			if len(body) >= 8 {
+				flags := uint32(body[1])<<16 | uint32(body[2])<<8 | uint32(body[3])
+				off := 8
+				if (flags & 0x000001) != 0 {
+					off += 8
+				}
+				if (flags & 0x000002) != 0 {
+					off += 4
+				}
+				if (flags&0x000008) != 0 && off+4 <= len(body) {
+					defDur = binary.BigEndian.Uint32(body[off : off+4])
+				}
+			}
+		case "trun":
+			if len(body) >= 8 {
+				flags := uint32(body[1])<<16 | uint32(body[2])<<8 | uint32(body[3])
+				sampleCount := binary.BigEndian.Uint32(body[4:8])
+				off := 8
+				if (flags & 0x000001) != 0 {
+					off += 4
+				}
+				if (flags & 0x000004) != 0 {
+					off += 4
+				}
+				hasDur := (flags & 0x000100) != 0
+				hasSize := (flags & 0x000200) != 0
+				hasFlags := (flags & 0x000400) != 0
+				hasCTO := (flags & 0x000800) != 0
+				entryStride := 0
+				if hasDur {
+					entryStride += 4
+				}
+				if hasSize {
+					entryStride += 4
+				}
+				if hasFlags {
+					entryStride += 4
+				}
+				if hasCTO {
+					entryStride += 4
+				}
+				if !hasDur {
+					totalUnits += uint64(sampleCount) * uint64(defDur)
+				} else {
+					for i := uint32(0); i < sampleCount && off+entryStride <= len(body); i++ {
+						totalUnits += uint64(binary.BigEndian.Uint32(body[off : off+4]))
+						off += entryStride
+					}
+				}
+			}
+		}
+		pos += sz
+	}
+	if totalUnits == 0 {
+		return 0
+	}
+	// Round to nearest millisecond to avoid 249ms jitter on 24fps 3750-tick frames.
+	return int64((totalUnits*1000 + uint64(timescale)/2) / uint64(timescale))
 }

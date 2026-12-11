@@ -366,7 +366,7 @@ export function PlayerPage({
     };
 
     if (useHls && Hls.isSupported()) {
-      hls = new Hls(buildLowLatencyHlsConfig(startSec));
+      hls = new Hls(buildLowLatencyHlsConfig(startSec, Hls.DefaultConfig.streamController));
       hlsRef.current = hls;
       // hls.js v1.7 parses av1C into bare 4CC "av01" on muxed fMP4 tracks, which
       // Chromium MSE rejects unless qualified with the manifest's RFC 6381 codec.

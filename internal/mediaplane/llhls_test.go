@@ -497,3 +497,75 @@ func TestLLHLSSeekWindowAndPartOwnerAffinity(t *testing.T) {
 		t.Fatalf("seek playlist must not regress to uncached seg/0.0.m4s:\n%s", body)
 	}
 }
+
+func buildTimedMOOFMDAT(seq uint32, sampleCount uint32, sampleDurTicks uint32, isKey bool) []byte {
+	// mfhd (16)
+	mfhd := make([]byte, 16)
+	binary.BigEndian.PutUint32(mfhd[0:4], 16)
+	copy(mfhd[4:8], "mfhd")
+	binary.BigEndian.PutUint32(mfhd[12:16], seq)
+
+	// tfhd with default_sample_duration (0x08) and default_sample_flags (0x20)
+	tfhd := make([]byte, 24)
+	binary.BigEndian.PutUint32(tfhd[0:4], 24)
+	copy(tfhd[4:8], "tfhd")
+	tfhd[11] = 0x28 // flags = 0x000008 | 0x000020
+	binary.BigEndian.PutUint32(tfhd[12:16], 1)
+	binary.BigEndian.PutUint32(tfhd[16:20], sampleDurTicks)
+	if isKey {
+		binary.BigEndian.PutUint32(tfhd[20:24], 0x02000000) // I-frame sync sample
+	} else {
+		binary.BigEndian.PutUint32(tfhd[20:24], 0x01010000) // non-sync P-frame
+	}
+
+	// trun with sample_count only (uses tfhd default_sample_duration)
+	trun := make([]byte, 16)
+	binary.BigEndian.PutUint32(trun[0:4], 16)
+	copy(trun[4:8], "trun")
+	binary.BigEndian.PutUint32(trun[12:16], sampleCount)
+
+	traf := make([]byte, 8+len(tfhd)+len(trun))
+	binary.BigEndian.PutUint32(traf[0:4], uint32(len(traf)))
+	copy(traf[4:8], "traf")
+	copy(traf[8:], tfhd)
+	copy(traf[8+len(tfhd):], trun)
+
+	moof := make([]byte, 8+len(mfhd)+len(traf))
+	binary.BigEndian.PutUint32(moof[0:4], uint32(len(moof)))
+	copy(moof[4:8], "moof")
+	copy(moof[8:], mfhd)
+	copy(moof[8+len(mfhd):], traf)
+
+	mdat := make([]byte, 12)
+	binary.BigEndian.PutUint32(mdat[0:4], 12)
+	copy(mdat[4:8], "mdat")
+	return append(moof, mdat...)
+}
+
+func TestLLHLSPartDurationParses250msFirstChunk(t *testing.T) {
+	// 24fps at 90kHz -> 3750 ticks/frame: 6 frames = 250ms, 12 frames = 500ms.
+	firstChunk := buildTimedMOOFMDAT(1, 6, 3750, true)
+	secondChunk := buildTimedMOOFMDAT(2, 12, 3750, false)
+	if got := parseMOOFDurationMS(firstChunk, defaultVideoTimescale); got != 250 {
+		t.Fatalf("firstChunk duration = %dms, want 250", got)
+	}
+	if got := parseMOOFDurationMS(secondChunk, defaultVideoTimescale); got != 500 {
+		t.Fatalf("secondChunk duration = %dms, want 500", got)
+	}
+
+	st := newLLHLSStream(time.Now())
+	svc := &Service{}
+	asset := AssetMeta{AssetID: 1, MediaRevision: 1}
+	svc.publishLLHLSChunk(context.Background(), st, asset, "1080p", "video", 0, 0, 4000, firstChunk)
+	svc.publishLLHLSChunk(context.Background(), st, asset, "1080p", "video", 0, 1, 4000, secondChunk)
+	snap, ok := st.segmentState(0)
+	if !ok || len(snap.parts) != 2 {
+		t.Fatalf("expected 2 published parts, got ok=%v len=%d", ok, len(snap.parts))
+	}
+	if snap.parts[0].durationMS != 250 || !snap.parts[0].independent {
+		t.Fatalf("unexpected part 0 meta: %+v", snap.parts[0])
+	}
+	if snap.parts[1].durationMS != 500 || snap.parts[1].independent {
+		t.Fatalf("unexpected part 1 meta: %+v", snap.parts[1])
+	}
+}
