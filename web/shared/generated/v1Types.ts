@@ -117,6 +117,70 @@ export interface WorkerHeartbeatRequest {
   draining?: boolean;
 }
 
+export interface Collection {
+  id?: number;
+  kind?: 'boxset' | 'playlist';
+  owner_user_id?: number;
+  visibility?: 'private' | 'shared' | 'public';
+  title?: string;
+  sort_title?: string;
+  overview?: string;
+  poster_blob_key?: string;
+  poster_url?: string;
+  item_count?: number;
+  can_edit?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CollectionEntry {
+  item_id?: number;
+  position?: number;
+  added_at?: string;
+  item?: ItemSummary;
+}
+
+export interface CollectionShare {
+  collection_id?: number;
+  user_id?: number;
+  can_edit?: boolean;
+}
+
+export type CollectionDetail = unknown;
+
+export interface CollectionListResponse {
+  collections?: Collection[];
+  total?: number;
+  offset?: number;
+  limit?: number;
+}
+
+export interface CollectionCreateRequest {
+  kind: 'boxset' | 'playlist';
+  visibility?: 'private' | 'shared' | 'public';
+  title: string;
+  sort_title?: string;
+  overview?: string;
+  poster_blob_key?: string;
+  item_ids?: number[];
+}
+
+export interface CollectionUpdateRequest {
+  title?: string;
+  sort_title?: string;
+  overview?: string;
+  visibility?: 'private' | 'shared' | 'public';
+  poster_blob_key?: string;
+}
+
+export interface CollectionItemsRequest {
+  item_ids: number[];
+}
+
+export interface CollectionShareRequest {
+  can_edit?: boolean;
+}
+
 export interface V1Operations {
   /** Authenticate user and issue a protocol-neutral Bearer token */
   loginNative: {
@@ -206,6 +270,123 @@ export interface V1Operations {
     };
     responses: {
       200: unknown;
+    };
+  };
+  /** List collections and playlists accessible to the authenticated user */
+  listCollections: {
+    method: 'GET';
+    path: '/api/v1/collections';
+    queryParams: {
+      kind?: 'boxset' | 'playlist';
+      offset?: number;
+      limit?: number;
+    };
+    responses: {
+      200: CollectionListResponse;
+    };
+  };
+  /** Create a new boxset or ordered playlist owned by the authenticated user */
+  createCollection: {
+    method: 'POST';
+    path: '/api/v1/collections';
+    requestBody: CollectionCreateRequest;
+    responses: {
+      201: CollectionDetail;
+    };
+  };
+  /** Fetch a collection or playlist with RBAC-hydrated ordered items and shares */
+  getCollection: {
+    method: 'GET';
+    path: '/api/v1/collections/{collectionId}';
+    pathParams: {
+      collectionId: number;
+    };
+    responses: {
+      200: CollectionDetail;
+    };
+  };
+  /** Update collection metadata (visibility change restricted to owner or admin) */
+  updateCollection: {
+    method: 'PATCH';
+    path: '/api/v1/collections/{collectionId}';
+    pathParams: {
+      collectionId: number;
+    };
+    requestBody: CollectionUpdateRequest;
+    responses: {
+      200: Collection;
+    };
+  };
+  /** Delete a collection or playlist (owner or admin only) */
+  deleteCollection: {
+    method: 'DELETE';
+    path: '/api/v1/collections/{collectionId}';
+    pathParams: {
+      collectionId: number;
+    };
+    responses: {
+      204: void;
+    };
+  };
+  /** Deduplicate and append items to a collection or playlist */
+  addCollectionItems: {
+    method: 'POST';
+    path: '/api/v1/collections/{collectionId}/items';
+    pathParams: {
+      collectionId: number;
+    };
+    requestBody: CollectionItemsRequest;
+    responses: {
+      200: CollectionDetail;
+    };
+  };
+  /** Remove an item from a collection or playlist and compact entry positions */
+  removeCollectionItem: {
+    method: 'DELETE';
+    path: '/api/v1/collections/{collectionId}/items/{itemId}';
+    pathParams: {
+      collectionId: number;
+      itemId: number;
+    };
+    responses: {
+      200: CollectionDetail;
+    };
+  };
+  /** Reorder entries in a collection or playlist atomically */
+  reorderCollectionItems: {
+    method: 'PUT';
+    path: '/api/v1/collections/{collectionId}/items/order';
+    pathParams: {
+      collectionId: number;
+    };
+    requestBody: CollectionItemsRequest;
+    responses: {
+      200: CollectionDetail;
+    };
+  };
+  /** Grant or update a user share on a collection or playlist (owner or admin only) */
+  setCollectionShare: {
+    method: 'PUT';
+    path: '/api/v1/collections/{collectionId}/shares/{userId}';
+    pathParams: {
+      collectionId: number;
+      userId: number;
+    };
+    requestBody?: CollectionShareRequest;
+    responses: {
+      200: CollectionShare;
+    };
+  };
+  /** Revoke a user share on a collection or playlist (owner or admin only) */
+  removeCollectionShare: {
+    method: 'DELETE';
+    path: '/api/v1/collections/{collectionId}/shares/{userId}';
+    pathParams: {
+      collectionId: number;
+      userId: number;
+    };
+    responses: {
+      204: void;
     };
   };
   /** Advertise server four-tier CMAF media capabilities */
@@ -686,6 +867,16 @@ export interface V1Routes {
   'GET /api/v1/series/{seriesId}/episodes': V1Operations['listSeriesEpisodes'];
   'GET /api/v1/items/{itemId}': V1Operations['getItemDetail'];
   'GET /api/v1/search': V1Operations['searchCatalog'];
+  'GET /api/v1/collections': V1Operations['listCollections'];
+  'POST /api/v1/collections': V1Operations['createCollection'];
+  'GET /api/v1/collections/{collectionId}': V1Operations['getCollection'];
+  'PATCH /api/v1/collections/{collectionId}': V1Operations['updateCollection'];
+  'DELETE /api/v1/collections/{collectionId}': V1Operations['deleteCollection'];
+  'POST /api/v1/collections/{collectionId}/items': V1Operations['addCollectionItems'];
+  'DELETE /api/v1/collections/{collectionId}/items/{itemId}': V1Operations['removeCollectionItem'];
+  'PUT /api/v1/collections/{collectionId}/items/order': V1Operations['reorderCollectionItems'];
+  'PUT /api/v1/collections/{collectionId}/shares/{userId}': V1Operations['setCollectionShare'];
+  'DELETE /api/v1/collections/{collectionId}/shares/{userId}': V1Operations['removeCollectionShare'];
   'GET /api/v1/playback/capabilities': V1Operations['getPlaybackCapabilities'];
   'POST /api/v1/playback/sessions': V1Operations['createPlaybackSession'];
   'POST /api/v1/playback/progress': V1Operations['reportPlaybackProgress'];
