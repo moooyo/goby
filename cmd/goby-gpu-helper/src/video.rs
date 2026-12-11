@@ -217,6 +217,18 @@ pub fn resolve_chunk_duration_ms(grid_ms: i64, chunk_ms: i64) -> i64 {
     }
 }
 
+/// Returns the shorter initial moof+mdat fragment duration (250ms for standard
+/// 500ms chunking) so the first decodable video frame reaches the player in
+/// half the time on both cold VOD start and seek, while subsequent chunks keep
+/// the steady-state `chunk_ms` cadence on the deterministic grid.
+pub fn resolve_first_chunk_duration_ms(chunk_ms: i64) -> i64 {
+    if chunk_ms >= 400 {
+        (chunk_ms / 2).clamp(200, 250)
+    } else {
+        chunk_ms
+    }
+}
+
 fn write_output_header(
     ofmt: *mut ffi::AVFormatContext,
     container: &str,
@@ -228,9 +240,8 @@ fn write_output_header(
         if chunk_ms > 0 {
             mux_opts.set(
                 "movflags",
-                "empty_moov+delay_moov+default_base_moof+frag_discont",
+                "frag_custom+empty_moov+default_base_moof+frag_discont",
             );
-            mux_opts.set("frag_duration", &(chunk_ms * 1000).to_string());
             unsafe {
                 (*ofmt).flush_packets = 1;
             }
@@ -274,6 +285,8 @@ struct VideoEncPipe<'a> {
     encoded_frames: i64,
     grid_ms: i64,
     chunk_ms: i64,
+    first_chunk_ms: i64,
+    first_chunk_flushed: bool,
     next_chunk_flush_us: i64,
     has_unflushed_video: bool,
 }
@@ -306,6 +319,8 @@ impl<'a> VideoEncPipe<'a> {
             encoded_frames: 0,
             grid_ms: 4000,
             chunk_ms: 0,
+            first_chunk_ms: 0,
+            first_chunk_flushed: false,
             next_chunk_flush_us: av_nopts(),
             has_unflushed_video: false,
         }
@@ -344,6 +359,8 @@ impl<'a> VideoEncPipe<'a> {
             4000
         };
         self.chunk_ms = resolve_chunk_duration_ms(self.grid_ms, job.chunk_duration_ms);
+        self.first_chunk_ms = resolve_first_chunk_duration_ms(self.chunk_ms);
+        self.first_chunk_flushed = false;
         self.src_ctx = vgraph.src_ctx;
         self.sink_ctx = vgraph.sink_ctx;
         self.checked_out_graph = Some(vgraph);
@@ -439,6 +456,8 @@ impl<'a> VideoEncPipe<'a> {
             4000
         };
         self.chunk_ms = resolve_chunk_duration_ms(self.grid_ms, job.chunk_duration_ms);
+        self.first_chunk_ms = resolve_first_chunk_duration_ms(self.chunk_ms);
+        self.first_chunk_flushed = false;
         self.next_kf_rel_us = 0;
         self.next_chunk_flush_us = nopts;
         self.has_unflushed_video = false;
@@ -1163,10 +1182,17 @@ impl<'a> VideoEncPipe<'a> {
                     && self.next_chunk_flush_us != nopts
                     && pkt_us >= self.next_chunk_flush_us;
                 if is_kf || hit_chunk {
-                    let ferr = unsafe { ffi::av_write_frame(ofmt, ptr::null_mut()) };
+                    // 1. Drain av_interleaved_write_frame's interleaver queue into movenc.
+                    let ferr = unsafe { ffi::av_interleaved_write_frame(ofmt, ptr::null_mut()) };
                     if ferr < 0 {
                         unsafe { ffi::av_packet_unref(enc_pkt) };
                         return ferr;
+                    }
+                    // 2. Trigger movenc's frag_custom moof+mdat fragment flush immediately.
+                    let ferr2 = unsafe { ffi::av_write_frame(ofmt, ptr::null_mut()) };
+                    if ferr2 < 0 {
+                        unsafe { ffi::av_packet_unref(enc_pkt) };
+                        return ferr2;
                     }
                     unsafe {
                         if !(*ofmt).pb.is_null() {
@@ -1174,6 +1200,7 @@ impl<'a> VideoEncPipe<'a> {
                         }
                     }
                     self.has_unflushed_video = false;
+                    self.first_chunk_flushed = true;
                     self.next_chunk_flush_us = nopts;
                 }
             }
@@ -1190,7 +1217,12 @@ impl<'a> VideoEncPipe<'a> {
             if self.chunk_ms > 0 {
                 self.has_unflushed_video = true;
                 if self.next_chunk_flush_us == nopts && pkt_us != nopts {
-                    self.next_chunk_flush_us = pkt_us + self.chunk_ms * 1000;
+                    let step_ms = if !self.first_chunk_flushed && self.first_chunk_ms > 0 {
+                        self.first_chunk_ms
+                    } else {
+                        self.chunk_ms
+                    };
+                    self.next_chunk_flush_us = pkt_us + step_ms * 1000;
                 }
             }
         }
@@ -2566,6 +2598,15 @@ mod tests {
         assert_eq!(resolve_chunk_duration_ms(4000, 500), 500);
         assert_eq!(resolve_chunk_duration_ms(4000, 4000), 0);
         assert_eq!(resolve_chunk_duration_ms(0, 0), 500);
+    }
+
+    #[test]
+    fn first_chunk_duration_resolution_halves_initial_chunk() {
+        assert_eq!(resolve_first_chunk_duration_ms(500), 250);
+        assert_eq!(resolve_first_chunk_duration_ms(400), 200);
+        assert_eq!(resolve_first_chunk_duration_ms(1000), 250);
+        assert_eq!(resolve_first_chunk_duration_ms(250), 250);
+        assert_eq!(resolve_first_chunk_duration_ms(0), 0);
     }
 
     #[test]

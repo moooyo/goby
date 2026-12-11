@@ -29,7 +29,8 @@ const (
 	defaultGridDurationMS    int64 = 4000
 	defaultMaxPoolSlots            = 8
 	defaultQueueTimeout            = 2 * time.Second
-	defaultSeekDebounce            = 100 * time.Millisecond
+	defaultSeekDebounce            = 30 * time.Millisecond
+	defaultSeekBurstWindow         = 300 * time.Millisecond
 	defaultLookaheadSegments       = 6 // 24s lookahead on a 4s deterministic grid
 	defaultIdleTimeout             = 30 * time.Second
 	maxSessionBatchTrackers        = 4096
@@ -186,7 +187,8 @@ type BatchRunner interface {
 type SchedulerConfig struct {
 	MaxPoolSlots      int           // defaults to 8
 	QueueTimeout      time.Duration // defaults to 2s
-	SeekDebounce      time.Duration // defaults to 100ms; negative disables debounce
+	SeekDebounce      time.Duration // burst-seek debounce (defaults to 30ms; negative disables debounce)
+	SeekBurstWindow   time.Duration // adaptive window for rapid back-to-back seeks (defaults to 300ms; negative forces unconditional debounce)
 	LookaheadSegments int           // defaults to 6 (24s on 4s grid)
 	BatchSegments     int           // optional short-batch length override (inferred from BatchRunner when 0)
 	IdleTimeout       time.Duration // defaults to 30s; negative disables idle expiry
@@ -416,6 +418,7 @@ type sessionState struct {
 	genCh        chan struct{}
 	pendingCount int
 	stream       *activeStream
+	lastSeekAt   time.Time
 
 	// In-flight start tracking so concurrent cold-start requests for the same
 	// session and stream (e.g., init.mp4 + seg/0.m4s) coalesce instead of
@@ -496,6 +499,11 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 		cfg.SeekDebounce = defaultSeekDebounce
 	} else if cfg.SeekDebounce < 0 {
 		cfg.SeekDebounce = 0
+	}
+	if cfg.SeekBurstWindow == 0 {
+		cfg.SeekBurstWindow = defaultSeekBurstWindow
+	} else if cfg.SeekBurstWindow < 0 {
+		cfg.SeekBurstWindow = 0
 	}
 	if cfg.LookaheadSegments <= 0 {
 		cfg.LookaheadSegments = defaultLookaheadSegments
@@ -753,6 +761,18 @@ func (s *Scheduler) StreamSegment(
 			s.sessions[sessID] = sess
 		}
 		isSeek := sess.stream != nil || sess.pendingCount > 0 || sess.holdsSlot
+		applyDebounce := false
+		if isSeek && s.cfg.SeekDebounce > 0 {
+			now := time.Now()
+			if s.cfg.SeekBurstWindow == 0 {
+				// Explicit unconditional debounce mode (SeekBurstWindow < 0 configured).
+				applyDebounce = true
+			} else if !sess.lastSeekAt.IsZero() && now.Sub(sess.lastSeekAt) <= s.cfg.SeekBurstWindow {
+				// Rapid back-to-back scrub burst: coalesce via SeekDebounce.
+				applyDebounce = true
+			}
+			sess.lastSeekAt = now
+		}
 		sess.gen++
 		myGen := sess.gen
 		close(sess.genCh)
@@ -830,8 +850,9 @@ func (s *Scheduler) StreamSegment(
 			s.mu.Unlock()
 		}
 
-		// Coalesce rapid scrub ticks during the SeekDebounce window.
-		if isSeek && s.cfg.SeekDebounce > 0 {
+		// Coalesce rapid back-to-back scrub ticks during the adaptive SeekDebounce window.
+		// Isolated first seeks start immediately (0ms debounce).
+		if applyDebounce {
 			timer := time.NewTimer(s.cfg.SeekDebounce)
 			select {
 			case <-timer.C:

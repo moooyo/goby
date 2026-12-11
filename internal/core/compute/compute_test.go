@@ -3814,3 +3814,98 @@ func TestRemoteWorkerRunnerStreamsLargeBurnSubtitleInBodyPreamble(t *testing.T) 
 	}
 }
 
+func TestSchedulerAdaptiveSeekDebounce(t *testing.T) {
+	ctx := context.Background()
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := newSyntheticStreamRunner(400, 1*time.Millisecond)
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:      2,
+		QueueTimeout:      2 * time.Second,
+		SeekDebounce:      80 * time.Millisecond,
+		SeekBurstWindow:   120 * time.Millisecond,
+		LookaheadSegments: 4,
+		IdleTimeout:       5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	reqAt := func(seg int) SegmentRequest {
+		return SegmentRequest{
+			SessionID:      901,
+			AssetID:        901,
+			MediaRevision:  1,
+			ProfileHash:    "720p-h264",
+			Track:          "muxed",
+			SegmentIndex:   seg,
+			GridDurationMS: 4000,
+			Mode:           ModeWindowCMAF,
+		}
+	}
+
+	// Prime playback at seg 0.
+	if _, err := sched.FetchSegment(ctx, reqAt(0)); err != nil {
+		t.Fatalf("prime seg0: %v", err)
+	}
+
+	// 1. Isolated first seek MUST start immediately (0ms debounce, well under 80ms).
+	tFirst := time.Now()
+	if _, err := sched.FetchSegment(ctx, reqAt(50)); err != nil {
+		t.Fatalf("isolated seek seg50: %v", err)
+	}
+	firstDur := time.Since(tFirst)
+	if firstDur >= 60*time.Millisecond {
+		t.Fatalf("isolated first seek waited %v (expected immediate 0ms debounce < 60ms)", firstDur)
+	}
+
+	// 2. Rapid back-to-back scrub burst within SeekBurstWindow MUST coalesce via SeekDebounce
+	//    so intermediate ticks return ErrPreempted without launching wasted runners.
+	startsBeforeBurst := runner.starts.Load()
+	var wg sync.WaitGroup
+	var preempted atomic.Int64
+	for _, seg := range []int{100, 150, 200, 250} {
+		wg.Add(1)
+		go func(target int) {
+			defer wg.Done()
+			_, err := sched.FetchSegment(ctx, reqAt(target))
+			if errors.Is(err, ErrPreempted) {
+				preempted.Add(1)
+			} else if err != nil {
+				t.Errorf("burst seek seg=%d unexpected err: %v", target, err)
+			}
+		}(seg)
+		time.Sleep(8 * time.Millisecond)
+	}
+	tFinal := time.Now()
+	if _, err := sched.FetchSegment(ctx, reqAt(300)); err != nil {
+		t.Fatalf("final burst seek seg300: %v", err)
+	}
+	finalDur := time.Since(tFinal)
+	wg.Wait()
+
+	if preempted.Load() < 3 {
+		t.Fatalf("expected >=3 coalesced ErrPreempted ticks during rapid scrub burst, got %d", preempted.Load())
+	}
+	if delta := runner.starts.Load() - startsBeforeBurst; delta > 2 {
+		t.Fatalf("expected rapid scrub burst to coalesce to <=2 runner starts, got %d", delta)
+	}
+	if finalDur < 70*time.Millisecond {
+		t.Fatalf("rapid burst final seek completed in %v, expected ~80ms SeekDebounce coalescing", finalDur)
+	}
+
+	// 3. After waiting past SeekBurstWindow, the next isolated seek is immediate again.
+	time.Sleep(140 * time.Millisecond)
+	tAfterCool := time.Now()
+	if _, err := sched.FetchSegment(ctx, reqAt(350)); err != nil {
+		t.Fatalf("post-cooldown isolated seek seg350: %v", err)
+	}
+	if coolDur := time.Since(tAfterCool); coolDur >= 60*time.Millisecond {
+		t.Fatalf("post-cooldown isolated seek waited %v (expected immediate 0ms debounce)", coolDur)
+	}
+}
+
+
