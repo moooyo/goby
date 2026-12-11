@@ -196,36 +196,32 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Fast bulk UNNEST paths for homogeneous flat movie or TV episode batches
-	// (eliminates hundreds of single-row SQL round-trips per 64-item batch).
-	if len(batch.MissingPaths) == 0 {
-		switch {
-		case canUseFlatMovieBulkUpsert(sortedAssets):
-			records, err := r.upsertFlatMovieBatchBulk(ctx, tx, libraryID, sortedAssets)
-			if err != nil {
-				return nil, err
-			}
-			if err := tx.Commit(ctx); err != nil {
-				return nil, err
-			}
-			return records, nil
-		case canUseTVEpisodeBulkUpsert(sortedAssets):
-			records, err := r.upsertTVEpisodeBatchBulk(ctx, tx, libraryID, sortedAssets)
-			if err != nil {
-				return nil, err
-			}
-			if err := tx.Commit(ctx); err != nil {
-				return nil, err
-			}
-			return records, nil
-		}
-	}
-
-	itemCache := make(map[string]int64, len(sortedAssets))
-	versionCache := make(map[versionCacheKey]int64, len(sortedAssets))
+	// Partition into disjoint homogeneous bulk slices (flat movies, single-episode
+	// TV assets) and remainder so even mixed libraries and batches containing
+	// missing paths or multi-version duplicates execute bulk UNNEST paths.
+	flatMovies, tvEpisodes, remainder := partitionBulkAssets(sortedAssets)
 	records := make([]UpsertedRecord, 0, len(sortedAssets))
 
-	for _, asset := range sortedAssets {
+	if len(flatMovies) > 0 {
+		recs, err := r.upsertFlatMovieBatchBulk(ctx, tx, libraryID, flatMovies)
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, recs...)
+	}
+	if len(tvEpisodes) > 0 {
+		recs, err := r.upsertTVEpisodeBatchBulk(ctx, tx, libraryID, tvEpisodes)
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, recs...)
+	}
+
+	itemCache := make(map[string]int64, len(remainder))
+	versionCache := make(map[versionCacheKey]int64, len(remainder))
+	var remainderTouchedContainers []int64
+
+	for _, asset := range remainder {
 		label := asset.Parsed.VersionLabel
 		if label == "" {
 			label = DefaultVersionLabel
@@ -334,18 +330,19 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 		}
 	}
 
-	var touchedContainers []int64
-	for _, rec := range records {
-		if rec.SeriesID > 0 {
-			touchedContainers = append(touchedContainers, rec.SeriesID)
+	if len(remainder) > 0 {
+		for _, rec := range records[len(flatMovies)+len(tvEpisodes):] {
+			if rec.SeriesID > 0 {
+				remainderTouchedContainers = append(remainderTouchedContainers, rec.SeriesID)
+			}
+			if rec.SeasonID > 0 {
+				remainderTouchedContainers = append(remainderTouchedContainers, rec.SeasonID)
+			}
 		}
-		if rec.SeasonID > 0 {
-			touchedContainers = append(touchedContainers, rec.SeasonID)
-		}
-	}
-	if len(touchedContainers) > 0 {
-		if err := r.refreshContainerItemCountsTx(ctx, tx, touchedContainers); err != nil {
-			return nil, err
+		if len(remainderTouchedContainers) > 0 {
+			if err := r.refreshContainerItemCountsTx(ctx, tx, remainderTouchedContainers); err != nil {
+				return nil, err
+			}
 		}
 	}
 

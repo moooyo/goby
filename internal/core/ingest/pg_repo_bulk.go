@@ -91,6 +91,52 @@ func canUseTVEpisodeBulkUpsert(assets []ScannedAsset) bool {
 	return true
 }
 
+// partitionBulkAssets splits a sorted batch into disjoint homogeneous bulk
+// slices (flat movies and single-episode TV assets with unique canonical keys
+// and paths) plus any remainder (multi-version duplicates, multi-episode files,
+// music tracks, or singletons) so mixed libraries still execute bulk UNNEST.
+func partitionBulkAssets(assets []ScannedAsset) (flatMovies, tvEpisodes, remainder []ScannedAsset) {
+	if len(assets) < 2 {
+		return nil, nil, assets
+	}
+	keyCounts := make(map[string]int, len(assets))
+	pathCounts := make(map[string]int, len(assets))
+	for _, a := range assets {
+		if a.Parsed.CanonicalKey != "" {
+			keyCounts[a.Parsed.CanonicalKey]++
+		}
+		if a.RelPath != "" {
+			pathCounts[a.RelPath]++
+		}
+	}
+	for _, a := range assets {
+		uniqueKey := a.Parsed.CanonicalKey != "" && keyCounts[a.Parsed.CanonicalKey] == 1
+		uniquePath := a.RelPath == "" || pathCounts[a.RelPath] == 1
+		if uniqueKey && uniquePath {
+			switch a.Parsed.Kind {
+			case ItemKindMovie:
+				flatMovies = append(flatMovies, a)
+				continue
+			case ItemKindEpisode:
+				if a.Parsed.SeriesCanonicalKey != "" && a.Parsed.EndEpisodeNumber <= a.Parsed.EpisodeNumber {
+					tvEpisodes = append(tvEpisodes, a)
+					continue
+				}
+			}
+		}
+		remainder = append(remainder, a)
+	}
+	if len(flatMovies) == 1 {
+		remainder = append(remainder, flatMovies[0])
+		flatMovies = nil
+	}
+	if len(tvEpisodes) == 1 {
+		remainder = append(remainder, tvEpisodes[0])
+		tvEpisodes = nil
+	}
+	return flatMovies, tvEpisodes, remainder
+}
+
 // hasEpisodeSeason matches upsertHierarchy's exact condition for creating a
 // season catalog_item and parenting the episode under it.
 func hasEpisodeSeason(p ParsedMedia) bool {
@@ -330,7 +376,7 @@ func (r *PGRepository) upsertFlatMovieBatchBulk(
 	})
 
 	// 1. Bulk UNNEST upsert movie catalog_items.
-	itemIDsByKey, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindMovie, movieItems)
+	itemIDsByKey, allNewItems, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindMovie, movieItems)
 	if err != nil {
 		return nil, err
 	}
@@ -350,7 +396,7 @@ func (r *PGRepository) upsertFlatMovieBatchBulk(
 	}
 
 	// 2. Shared bulk media_versions, media_assets, and media_streams persistence.
-	return r.bulkPersistMediaForItems(ctx, tx, libraryID, assets, itemIDs)
+	return r.bulkPersistMediaForItems(ctx, tx, libraryID, assets, itemIDs, allNewItems)
 }
 
 func (r *PGRepository) upsertTVEpisodeBatchBulk(
@@ -362,7 +408,7 @@ func (r *PGRepository) upsertTVEpisodeBatchBulk(
 	seriesItems, seasonItems, epItems := buildTVBulkHierarchyItems(assets)
 
 	// 1. Bulk UNNEST upsert unique Series catalog_items.
-	seriesIDs, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindSeries, seriesItems)
+	seriesIDs, _, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindSeries, seriesItems)
 	if err != nil {
 		return nil, err
 	}
@@ -383,7 +429,7 @@ func (r *PGRepository) upsertTVEpisodeBatchBulk(
 	}
 
 	// 2. Bulk UNNEST upsert unique Season catalog_items (when present).
-	seasonIDs, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindSeason, seasonItems)
+	seasonIDs, _, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindSeason, seasonItems)
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +441,7 @@ func (r *PGRepository) upsertTVEpisodeBatchBulk(
 	}
 
 	// 4. Bulk UNNEST upsert Episode catalog_items.
-	epIDsByKey, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindEpisode, epItems)
+	epIDsByKey, allNewEpisodes, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindEpisode, epItems)
 	if err != nil {
 		return nil, err
 	}
@@ -428,7 +474,7 @@ func (r *PGRepository) upsertTVEpisodeBatchBulk(
 	for i, a := range assets {
 		itemIDs[i] = epIDsByKey[a.Parsed.CanonicalKey]
 	}
-	records, err := r.bulkPersistMediaForItems(ctx, tx, libraryID, assets, itemIDs)
+	records, err := r.bulkPersistMediaForItems(ctx, tx, libraryID, assets, itemIDs, allNewEpisodes)
 	if err != nil {
 		return nil, err
 	}
@@ -447,10 +493,10 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 	libraryID int64,
 	kind string,
 	items []bulkCatalogItem,
-) (map[string]int64, error) {
+) (map[string]int64, bool, error) {
 	idByKey := make(map[string]int64, len(items))
 	if len(items) == 0 {
-		return idByKey, nil
+		return idByKey, true, nil
 	}
 
 	n := len(items)
@@ -488,26 +534,31 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 			release_year = COALESCE(catalog_items.release_year, EXCLUDED.release_year),
 			search_text  = CASE WHEN catalog_items.search_text = '' THEN EXCLUDED.search_text ELSE catalog_items.search_text END,
 			updated_at   = now()
-		RETURNING canonical_key, id`,
+		RETURNING canonical_key, id, (xmax = 0)`,
 		libraryID, kind, canonicalKeys, titles, sortTitles, years, searchTexts,
 	)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	allNew := true
 	for rows.Next() {
 		var ck string
 		var id int64
-		if err := rows.Scan(&ck, &id); err != nil {
+		var inserted bool
+		if err := rows.Scan(&ck, &id, &inserted); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, false, err
 		}
 		idByKey[ck] = id
+		if !inserted {
+			allNew = false
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return idByKey, nil
+	return idByKey, allNew, nil
 }
 
 func mergeExternalIDsByItem(dst map[int64]map[string]string, itemID int64, raw map[string]string) map[int64]map[string]string {
@@ -650,14 +701,19 @@ func (r *PGRepository) bulkUpsertCatalogOrderings(
 	return err
 }
 
-// bulkPersistMediaForItems persists media_versions, media_assets, and
-// media_streams in bulk UNNEST statements for both flat movies and TV episodes.
+// bulkPersistMediaForItems persists media_versions, media_assets,
+// playable_segments, media_streams, and media_markers in bulk UNNEST statements
+// for both flat movies and TV episodes. When allNewItems is true (cold scans),
+// it skips the pre-existing media_versions lookup; when all upserted media_assets
+// are newly inserted (xmax = 0), it skips redundant DELETE scans on media_streams
+// and media_markers; and it pipelines trailing writes in a single tx.SendBatch.
 func (r *PGRepository) bulkPersistMediaForItems(
 	ctx context.Context,
 	tx pgx.Tx,
 	libraryID int64,
 	assets []ScannedAsset,
 	itemIDs []int64,
+	allNewItems bool,
 ) ([]UpsertedRecord, error) {
 	n := len(assets)
 	labels := make([]string, n)
@@ -669,33 +725,36 @@ func (r *PGRepository) bulkPersistMediaForItems(
 		labels[i] = lbl
 	}
 
-	// 1. Bulk lookup existing media_versions, then bulk insert only missing ones.
+	// 1. Bulk lookup existing media_versions (skipped when all catalog_items were
+	//    freshly inserted in this transaction), then bulk insert missing ones.
 	versionIDs := make([]int64, n)
 	existingVer := make(map[versionCacheKey]int64, n)
 	itemsWithAnyVer := make(map[int64]bool, n)
-	vRows, err := tx.Query(ctx, `
-		SELECT item_id, label, min(id)
-		FROM media_versions
-		WHERE item_id = ANY($1::bigint[])
-		GROUP BY item_id, label`,
-		itemIDs,
-	)
-	if err != nil {
-		return nil, err
-	}
-	for vRows.Next() {
-		var iid, vid int64
-		var lbl string
-		if err := vRows.Scan(&iid, &lbl, &vid); err != nil {
-			vRows.Close()
+	if !allNewItems {
+		vRows, err := tx.Query(ctx, `
+			SELECT item_id, label, min(id)
+			FROM media_versions
+			WHERE item_id = ANY($1::bigint[])
+			GROUP BY item_id, label`,
+			itemIDs,
+		)
+		if err != nil {
 			return nil, err
 		}
-		existingVer[versionCacheKey{itemID: iid, label: lbl}] = vid
-		itemsWithAnyVer[iid] = true
-	}
-	vRows.Close()
-	if err := vRows.Err(); err != nil {
-		return nil, err
+		for vRows.Next() {
+			var iid, vid int64
+			var lbl string
+			if err := vRows.Scan(&iid, &lbl, &vid); err != nil {
+				vRows.Close()
+				return nil, err
+			}
+			existingVer[versionCacheKey{itemID: iid, label: lbl}] = vid
+			itemsWithAnyVer[iid] = true
+		}
+		vRows.Close()
+		if err := vRows.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	type pendingVersion struct {
@@ -816,6 +875,7 @@ func (r *PGRepository) bulkPersistMediaForItems(
 
 	assetIDByPath := make(map[string]int64, n)
 	revByPath := make(map[string]int32, n)
+	anyExistingAsset := false
 	aRows, err := tx.Query(ctx, `
 		INSERT INTO media_assets (
 			version_id, part_index, library_id, rel_path, file_size, mtime_ns,
@@ -842,7 +902,7 @@ func (r *PGRepository) bulkPersistMediaForItems(
 			probe_source   = EXCLUDED.probe_source,
 			sidecar_digest = EXCLUDED.sidecar_digest,
 			updated_at     = now()
-		RETURNING rel_path, id, media_revision`,
+		RETURNING rel_path, id, media_revision, (xmax = 0)`,
 		libraryID, orderedVerIDs, partIdx, relPaths, fileSizes, mtimes,
 		fps, containers, durations, bitrates, revs, probeSrcs, sidecarDigests,
 	)
@@ -853,19 +913,27 @@ func (r *PGRepository) bulkPersistMediaForItems(
 		var rp string
 		var aid int64
 		var rev int32
-		if err := aRows.Scan(&rp, &aid, &rev); err != nil {
+		var inserted bool
+		if err := aRows.Scan(&rp, &aid, &rev, &inserted); err != nil {
 			aRows.Close()
 			return nil, err
 		}
 		assetIDByPath[rp] = aid
 		revByPath[rp] = rev
+		if !inserted {
+			anyExistingAsset = true
+		}
 	}
 	aRows.Close()
 	if err := aRows.Err(); err != nil {
 		return nil, err
 	}
 
-	// 2.5. Bulk UNNEST upsert canonical playable_segments in deterministic (version_id, part_index) order.
+	// 2.5 - 4. Pipeline playable_segments, media_streams, and media_markers writes
+	// in a single tx.SendBatch (1 RTT instead of 3-5 sequential round-trips), and
+	// skip redundant DELETE scans when all assets were freshly inserted (xmax = 0).
+	pgBatch := &pgx.Batch{}
+
 	type bulkSegRow struct {
 		versionID int64
 		partIndex int
@@ -909,7 +977,7 @@ func (r *PGRepository) bulkPersistMediaForItems(
 			segAssetIDs[i] = sr.assetID
 			segEnds[i] = sr.endMS
 		}
-		if _, err := tx.Exec(ctx, `
+		pgBatch.Queue(`
 			INSERT INTO playable_segments (version_id, part_index, asset_id, start_ms, end_ms)
 			SELECT vid, pi, aid, 0, ems
 			FROM unnest($1::bigint[], $2::integer[], $3::bigint[], $4::bigint[]) AS u(vid, pi, aid, ems)
@@ -918,21 +986,17 @@ func (r *PGRepository) bulkPersistMediaForItems(
 				start_ms = EXCLUDED.start_ms,
 				end_ms   = EXCLUDED.end_ms`,
 			segVerIDs, segParts, segAssetIDs, segEnds,
-		); err != nil {
-			return nil, err
-		}
+		)
 	}
 
-	// 3. Bulk replace media_streams (embedded + external sidecar subtitles).
 	cols, allAssetIDs, anyUpdated := buildBulkMediaStreamColumns(assets, assetIDByPath, revByPath)
 	sort.Slice(allAssetIDs, func(i, j int) bool { return allAssetIDs[i] < allAssetIDs[j] })
-	if len(cols.assetIDs) > 0 || anyUpdated {
-		if _, err := tx.Exec(ctx, `DELETE FROM media_streams WHERE asset_id = ANY($1::bigint[])`, allAssetIDs); err != nil {
-			return nil, err
-		}
+	needDeleteExisting := anyExistingAsset || anyUpdated
+	if needDeleteExisting {
+		pgBatch.Queue(`DELETE FROM media_streams WHERE asset_id = ANY($1::bigint[])`, allAssetIDs)
 	}
 	if len(cols.assetIDs) > 0 {
-		if _, err := tx.Exec(ctx, `
+		pgBatch.Queue(`
 			INSERT INTO media_streams (
 				asset_id, stream_index, kind, codec, profile, bit_depth, chroma,
 				width, height, is_interlaced, color_space, color_transfer, dv_profile, channels,
@@ -949,24 +1013,19 @@ func (r *PGRepository) bulkPersistMediaForItems(
 			cols.widths, cols.heights, cols.interlaced, cols.colorSpaces, cols.colorTransfers, cols.dvProfiles,
 			cols.channels, cols.channelLayouts, cols.sampleRates, cols.languages, cols.titles,
 			cols.isDefaults, cols.isForced, cols.isExternal,
-		); err != nil {
-			return nil, err
-		}
+		)
 	}
 
-	// 4. Bulk replace container chapter markers (media_markers).
 	chapCols := buildBulkChapterColumns(assets, assetIDByPath)
-	if len(chapCols.assetIDs) > 0 || anyUpdated {
-		if _, err := tx.Exec(ctx, `
+	if needDeleteExisting {
+		pgBatch.Queue(`
 			DELETE FROM media_markers
 			WHERE asset_id = ANY($1::bigint[]) AND kind = 'chapter' AND source = 'container'`,
 			allAssetIDs,
-		); err != nil {
-			return nil, err
-		}
+		)
 	}
 	if len(chapCols.assetIDs) > 0 {
-		if _, err := tx.Exec(ctx, `
+		pgBatch.Queue(`
 			INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
 			SELECT aid, 'chapter', sms, ems, ttl, 'container'
 			FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::text[]) AS u(aid, sms, ems, ttl)
@@ -975,7 +1034,18 @@ func (r *PGRepository) bulkPersistMediaForItems(
 				title  = EXCLUDED.title,
 				source = EXCLUDED.source`,
 			chapCols.assetIDs, chapCols.startMS, chapCols.endMS, chapCols.titles,
-		); err != nil {
+		)
+	}
+
+	if pgBatch.Len() > 0 {
+		br := tx.SendBatch(ctx, pgBatch)
+		for i := 0; i < pgBatch.Len(); i++ {
+			if _, err := br.Exec(); err != nil {
+				_ = br.Close()
+				return nil, err
+			}
+		}
+		if err := br.Close(); err != nil {
 			return nil, err
 		}
 	}

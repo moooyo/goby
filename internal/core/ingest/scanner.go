@@ -21,8 +21,8 @@ import (
 )
 
 const (
-	defaultScanWorkers   = 4
-	defaultScanBatchSize = 64
+	defaultScanWorkers   = 8
+	defaultScanBatchSize = 512
 
 	maxTargetedDeltaItemIDs = 32
 
@@ -216,7 +216,7 @@ type Scanner struct {
 	cfg      ScannerConfig
 }
 
-// NewScanner constructs a Scanner with normalized defaults (Workers=4, BatchSize=64).
+// NewScanner constructs a Scanner with normalized defaults (Workers=8, BatchSize=512).
 func NewScanner(
 	repo Repository,
 	queue jobs.Queue,
@@ -1105,7 +1105,12 @@ func (s *Scanner) probeAndUpsert(
 	defer cancelWorkers()
 
 	taskCh := make(chan probeTask, workerCount*2)
-	resCh := make(chan probeResult, workerCount*2)
+	resCh := make(chan probeResult, max(workerCount*4, 32))
+	flushCh := make(chan []ScannedAsset, 4)
+	var jobCh chan []jobs.EnqueueRequest
+	if s.queue != nil {
+		jobCh = make(chan []jobs.EnqueueRequest, 4)
+	}
 
 	var wg sync.WaitGroup
 	for i := 0; i < workerCount; i++ {
@@ -1126,6 +1131,59 @@ func (s *Scanner) probeAndUpsert(
 		}()
 	}
 
+	// Stage 3: Dedicated async job-enqueuer goroutine overlaps jobs.EnqueueBatch
+	// (no FK/lock overlap with catalog_items/media_assets) with Stage 2 DB upserts.
+	// Only the job-enqueuer mutates stats.JobsEnqueued.
+	var (
+		jobErr error
+		jobWG  sync.WaitGroup
+	)
+	if jobCh != nil {
+		jobWG.Add(1)
+		go func() {
+			defer jobWG.Done()
+			for pending := range jobCh {
+				if jobErr != nil {
+					continue
+				}
+				if err := s.enqueueJobs(ctx, target.LibraryID, pending, stats); err != nil {
+					jobErr = err
+					cancelWorkers()
+				}
+			}
+		}()
+	}
+
+	// Stage 2: Dedicated async DB flusher goroutine overlaps PostgreSQL MVCC
+	// UpsertBatch commits with Stage 1 disk/container probing and Stage 3 job
+	// enqueueing. Only the flusher mutates stats.Upserted, enqueuedParents, and
+	// touchedItemIDs, so there is zero shared mutable state across stages.
+	var (
+		flushErr error
+		flushWG  sync.WaitGroup
+	)
+	flushWG.Add(1)
+	go func() {
+		defer flushWG.Done()
+		for batch := range flushCh {
+			if flushErr != nil || workerCtx.Err() != nil {
+				continue
+			}
+			pendingJobs, err := s.upsertBatchAndBuildJobs(ctx, target.LibraryID, batch, sidecars, enqueuedParents, stats, touchedItemIDs)
+			if err != nil {
+				flushErr = err
+				cancelWorkers()
+				continue
+			}
+			if jobCh != nil && len(pendingJobs) > 0 {
+				select {
+				case jobCh <- pendingJobs:
+				case <-workerCtx.Done():
+				}
+			}
+		}
+	}()
+
 	// Feeder goroutine pushes tasks and closes taskCh; waiter closes resCh once workers exit.
 	go func() {
 		defer close(taskCh)
@@ -1143,8 +1201,16 @@ func (s *Scanner) probeAndUpsert(
 		close(resCh)
 	}()
 
-	batch := make([]ScannedAsset, 0, min(s.cfg.BatchSize, len(tasks)))
+	batchCap := min(s.cfg.BatchSize, len(tasks))
+	batch := make([]ScannedAsset, 0, batchCap)
 	var firstErr error
+
+	sendBatch := func(b []ScannedAsset) {
+		select {
+		case flushCh <- b:
+		case <-workerCtx.Done():
+		}
+	}
 
 	for res := range resCh {
 		if res.err != nil {
@@ -1169,25 +1235,28 @@ func (s *Scanner) probeAndUpsert(
 		batch = append(batch, res.asset)
 
 		if len(batch) >= s.cfg.BatchSize {
-			if err := s.flushBatch(ctx, target.LibraryID, batch, sidecars, enqueuedParents, stats, touchedItemIDs); err != nil {
-				if firstErr == nil {
-					firstErr = err
-					cancelWorkers()
-				}
-			}
-			batch = batch[:0]
+			sendBatch(batch)
+			batch = make([]ScannedAsset, 0, batchCap)
 		}
+	}
+
+	if firstErr == nil && len(batch) > 0 {
+		sendBatch(batch)
+	}
+	close(flushCh)
+	flushWG.Wait()
+	if jobCh != nil {
+		close(jobCh)
+		jobWG.Wait()
 	}
 
 	if firstErr != nil {
 		return firstErr
 	}
-	if len(batch) > 0 {
-		if err := s.flushBatch(ctx, target.LibraryID, batch, sidecars, enqueuedParents, stats, touchedItemIDs); err != nil {
-			return err
-		}
+	if flushErr != nil {
+		return flushErr
 	}
-	return nil
+	return jobErr
 }
 
 func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probeTask) probeResult {
@@ -1252,7 +1321,7 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 	}
 }
 
-func (s *Scanner) flushBatch(
+func (s *Scanner) upsertBatchAndBuildJobs(
 	ctx context.Context,
 	libraryID int64,
 	assets []ScannedAsset,
@@ -1260,19 +1329,16 @@ func (s *Scanner) flushBatch(
 	enqueuedParents map[string]struct{},
 	stats *ScanStats,
 	touchedItemIDs map[int64]struct{},
-) error {
+) ([]jobs.EnqueueRequest, error) {
 	if len(assets) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	batchCopy := make([]ScannedAsset, len(assets))
-	copy(batchCopy, assets)
-
-	records, err := s.repo.UpsertBatch(ctx, libraryID, IngestBatch{Assets: batchCopy})
+	records, err := s.repo.UpsertBatch(ctx, libraryID, IngestBatch{Assets: assets})
 	if err != nil {
-		return fmt.Errorf("ingest: upsert batch for library %d: %w", libraryID, err)
+		return nil, fmt.Errorf("ingest: upsert batch for library %d: %w", libraryID, err)
 	}
-	stats.Upserted += len(batchCopy)
+	stats.Upserted += len(assets)
 
 	for _, rec := range records {
 		if rec.ItemID > 0 {
@@ -1287,7 +1353,7 @@ func (s *Scanner) flushBatch(
 	}
 
 	if s.queue == nil {
-		return nil
+		return nil, nil
 	}
 
 	recsByPath := make(map[string][]UpsertedRecord, len(records))
@@ -1295,8 +1361,8 @@ func (s *Scanner) flushBatch(
 		recsByPath[rec.RelPath] = append(recsByPath[rec.RelPath], rec)
 	}
 
-	var pendingJobs []jobs.EnqueueRequest
-	for _, asset := range batchCopy {
+	pendingJobs := make([]jobs.EnqueueRequest, 0, len(assets)*2)
+	for _, asset := range assets {
 		recs := recsByPath[asset.RelPath]
 		if len(recs) == 0 {
 			recs = []UpsertedRecord{{}}
@@ -1446,7 +1512,7 @@ func (s *Scanner) flushBatch(
 		}
 	}
 
-	return s.enqueueJobs(ctx, libraryID, pendingJobs, stats)
+	return pendingJobs, nil
 }
 
 func isCMAFIndexableContainer(container, relPath string) bool {

@@ -2688,3 +2688,24 @@ func TestExternalIDCanonicalMatchingAndPersistence(t *testing.T) {
 		t.Fatalf("persisted ExternalIDs = %v, want tmdb=129 and imdb=tt0245429", item.ExternalIDs)
 	}
 }
+
+func TestPartitionBulkAssetsMixedAndMultiVersion(t *testing.T) {
+	m1 := ScannedAsset{RelPath: "m1.mkv", Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:m1"}}
+	m2 := ScannedAsset{RelPath: "m2.mkv", Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:m2"}}
+	mv1 := ScannedAsset{RelPath: "mv-1080p.mkv", Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:dup"}}
+	mv2 := ScannedAsset{RelPath: "mv-4k.mkv", Parsed: ParsedMedia{Kind: ItemKindMovie, CanonicalKey: "movie:dup"}}
+	ep1 := ScannedAsset{RelPath: "s1e1.mkv", Parsed: ParsedMedia{Kind: ItemKindEpisode, CanonicalKey: "ep:s:1:1", SeriesCanonicalKey: "series:s", SeasonNumber: 1, EpisodeNumber: 1}}
+	ep2 := ScannedAsset{RelPath: "s1e2.mkv", Parsed: ParsedMedia{Kind: ItemKindEpisode, CanonicalKey: "ep:s:1:2", SeriesCanonicalKey: "series:s", SeasonNumber: 1, EpisodeNumber: 2}}
+	epMulti := ScannedAsset{RelPath: "s1e3e4.mkv", Parsed: ParsedMedia{Kind: ItemKindEpisode, CanonicalKey: "ep:s:1:3", SeriesCanonicalKey: "series:s", SeasonNumber: 1, EpisodeNumber: 3, EndEpisodeNumber: 4}}
+
+	movies, eps, rem := partitionBulkAssets([]ScannedAsset{m1, m2, mv1, mv2, ep1, ep2, epMulti})
+	if len(movies) != 2 || len(eps) != 2 || len(rem) != 3 {
+		t.Fatalf("partitionBulkAssets counts = (%d movies, %d eps, %d rem), want (2, 2, 3)", len(movies), len(eps), len(rem))
+	}
+
+	// Single unique movie alongside 2 episodes folds the singleton movie into remainder.
+	movies2, eps2, rem2 := partitionBulkAssets([]ScannedAsset{m1, ep1, ep2})
+	if len(movies2) != 0 || len(eps2) != 2 || len(rem2) != 1 {
+		t.Fatalf("singleton partition counts = (%d, %d, %d), want (0, 2, 1)", len(movies2), len(eps2), len(rem2))
+	}
+}
