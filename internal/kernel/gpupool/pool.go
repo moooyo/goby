@@ -25,12 +25,13 @@ const (
 	DefaultMaxJobsPerHelper   = 256
 	defaultStartupTimeout     = 10 * time.Second
 	defaultCancelTimeout      = 1 * time.Second
-	defaultAcquireWait        = 50 * time.Millisecond
+	defaultAcquireWait        = 250 * time.Millisecond
 	defaultRespawnBaseBackoff = 25 * time.Millisecond
 	defaultRespawnMaxBackoff  = 30 * time.Second
 	inputChunkBytes           = 64 << 10
 	ctrlMsgBufferSize         = 32
 	maxStderrCaptureBytes     = 16 << 10
+	backendVideoToolbox       = "videotoolbox"
 )
 
 // ErrFallbackRequired indicates that a job could not be executed by the warm
@@ -64,6 +65,7 @@ type Config struct {
 	MaxJobsPerHelper   int
 	StartupTimeout     time.Duration
 	CancelTimeout      time.Duration
+	AcquireWait        time.Duration
 	RespawnBaseBackoff time.Duration
 	RespawnMaxBackoff  time.Duration
 	CacheDir           string
@@ -199,6 +201,9 @@ func New(cfg Config) *Pool {
 	}
 	if cfg.CancelTimeout <= 0 {
 		cfg.CancelTimeout = defaultCancelTimeout
+	}
+	if cfg.AcquireWait <= 0 {
+		cfg.AcquireWait = defaultAcquireWait
 	}
 	if cfg.RespawnBaseBackoff <= 0 {
 		cfg.RespawnBaseBackoff = defaultRespawnBaseBackoff
@@ -1110,7 +1115,11 @@ func (p *Pool) acquireHelper(ctx context.Context) (*warmHelper, bool) {
 	default:
 	}
 
-	timer := time.NewTimer(defaultAcquireWait)
+	wait := p.cfg.AcquireWait
+	if wait <= 0 {
+		wait = defaultAcquireWait
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case h := <-p.idle:
@@ -1442,9 +1451,6 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 		return ac == "aac" || ac == "opus" || ac == "libopus"
 
 	case "window_cmaf":
-		if payload.SourceInterlaced {
-			return false
-		}
 		fg := payload.FilterGraph
 		if strings.Contains(fg, "subtitles=") ||
 			strings.Contains(fg, "overlay=") ||
@@ -1490,12 +1496,15 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 		preserveHDR := payload.PreserveHDR && isHDR && !isDV && vcodec != "h264" && vcodec != "avc"
 
 		if isHDR && !preserveHDR {
+			if payload.SourceInterlaced {
+				return false
+			}
 			if sel.Filter != ffmpeg.BackendVulkan || !hw.Filters.VulkanLibplacebo {
 				return false
 			}
 			if ready != nil {
-				rb := normalizeHWBackend(ready.HWBackend)
-				if !ready.HWContextWarm || (rb != ffmpeg.BackendVAAPI && rb != ffmpeg.BackendVulkan) {
+				rb := normalizePoolHWBackend(ready.HWBackend)
+				if !ready.HWContextWarm || (rb != ffmpeg.BackendVAAPI && rb != ffmpeg.BackendVulkan && rb != ffmpeg.BackendCUDA && rb != ffmpeg.BackendQSV) {
 					return false
 				}
 			}
@@ -1508,12 +1517,12 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 		}
 		if ready != nil {
 			if sel.Encode != "" && sel.Encode != ffmpeg.BackendSoftware {
-				if !ready.HWContextWarm || normalizeHWBackend(ready.HWBackend) != normalizeHWBackend(sel.Encode) {
+				if !ready.HWContextWarm || normalizePoolHWBackend(ready.HWBackend) != normalizePoolHWBackend(sel.Encode) {
 					return false
 				}
 			}
 			if sel.Decode != "" && sel.Decode != ffmpeg.BackendSoftware {
-				if !ready.HWContextWarm || normalizeHWBackend(ready.HWBackend) != normalizeHWBackend(sel.Decode) {
+				if !ready.HWContextWarm || normalizePoolHWBackend(ready.HWBackend) != normalizePoolHWBackend(sel.Decode) {
 					return false
 				}
 			}
@@ -1525,11 +1534,27 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 	}
 }
 
+func normalizePoolHWBackend(backend string) string {
+	if strings.EqualFold(strings.TrimSpace(backend), backendVideoToolbox) {
+		return backendVideoToolbox
+	}
+	return normalizeHWBackend(backend)
+}
+
 func helperSupportsVideoCodec(codec, encodeBackend string) bool {
 	c := strings.ToLower(strings.TrimSpace(codec))
-	if encodeBackend == "" || encodeBackend == ffmpeg.BackendSoftware {
+	eb := normalizePoolHWBackend(encodeBackend)
+	if eb == "" || eb == ffmpeg.BackendSoftware {
 		switch c {
 		case "h264", "avc", "hevc", "h265", "av1", "vp9", "mpeg4":
+			return true
+		default:
+			return false
+		}
+	}
+	if eb == backendVideoToolbox {
+		switch c {
+		case "h264", "avc", "hevc", "h265":
 			return true
 		default:
 			return false

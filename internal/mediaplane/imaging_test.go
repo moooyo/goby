@@ -506,3 +506,146 @@ func TestDownscaleAreaRowMajorFloat32Accuracy(t *testing.T) {
 		prevG = c.G
 	}
 }
+
+func TestExternalImageResizerCacheMissWebPAndL1L2Hits(t *testing.T) {
+	blobStore := blob.NewMemoryStore()
+	posterBytes := makeTestPNG(t, 1200, 900, color.RGBA{R: 30, G: 140, B: 210, A: 255})
+	posterKey, _, err := blobStore.Put(context.Background(), bytes.NewReader(posterBytes))
+	if err != nil {
+		t.Fatalf("blobStore.Put: %v", err)
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Blobs:  blobStore,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	fakeWebP := []byte("RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00testwebp")
+	var extCalls atomic.Int32
+	var gotW, gotH, gotQ int
+	var gotFmt string
+	resizer := func(_ context.Context, src []byte, width, height, quality int, format string) ([]byte, string, error) {
+		extCalls.Add(1)
+		if !bytes.Equal(src, posterBytes) {
+			return nil, "", errors.New("unexpected src bytes")
+		}
+		gotW, gotH, gotQ, gotFmt = width, height, quality, format
+		return fakeWebP, "image/webp", nil
+	}
+	svc.SetExternalResizer(resizer)
+
+	handler := svc.Handler()
+	tok, _, err := svc.MintScopedBlobTicket(ticket.BlobClaims{
+		UserID:    1,
+		SessionID: 1,
+		BlobKey:   posterKey,
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintScopedBlobTicket: %v", err)
+	}
+
+	urlPath := "/media/v1/images/" + posterKey + "?w=480&q=85&fmt=webp&ticket=" + tok
+
+	// 1. Cold cache miss invokes ExternalImageResizer once with format="webp".
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, urlPath, nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200", rec1.Code)
+	}
+	if ct := rec1.Header().Get("Content-Type"); ct != "image/webp" {
+		t.Fatalf("first request Content-Type = %q, want image/webp", ct)
+	}
+	if !bytes.Equal(rec1.Body.Bytes(), fakeWebP) {
+		t.Fatalf("first request body mismatch")
+	}
+	if got := extCalls.Load(); got != 1 {
+		t.Fatalf("extCalls = %d, want 1", got)
+	}
+	if gotW != 480 || gotH != 360 || gotQ != 85 || gotFmt != "webp" {
+		t.Fatalf("extResizer args = (%d,%d,%d,%q), want (480,360,85,\"webp\")", gotW, gotH, gotQ, gotFmt)
+	}
+	if got := svc.imaging.decodeCount.Load(); got != 0 {
+		t.Fatalf("expected 0 pure-Go decodes when ExternalImageResizer succeeds, got %d", got)
+	}
+
+	// 2. Subsequent identical request hits L1 cache with 0 ExternalImageResizer calls.
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, urlPath, nil))
+	if rec2.Code != http.StatusOK || rec2.Header().Get("Content-Type") != "image/webp" || !bytes.Equal(rec2.Body.Bytes(), fakeWebP) {
+		t.Fatalf("L1 hit mismatch: status=%d ct=%q", rec2.Code, rec2.Header().Get("Content-Type"))
+	}
+	if got := extCalls.Load(); got != 1 {
+		t.Fatalf("expected 0 external calls on L1 hit, total extCalls = %d", got)
+	}
+
+	// 3. Clearing L1 proves L2 cache hit also serves with 0 ExternalImageResizer calls.
+	svc.imaging = newImageService(defaultImageCacheEntries, defaultImageCacheBytes)
+	svc.SetExternalResizer(resizer)
+	rec3 := httptest.NewRecorder()
+	handler.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, urlPath, nil))
+	if rec3.Code != http.StatusOK || rec3.Header().Get("Content-Type") != "image/webp" || !bytes.Equal(rec3.Body.Bytes(), fakeWebP) {
+		t.Fatalf("L2 hit mismatch: status=%d ct=%q", rec3.Code, rec3.Header().Get("Content-Type"))
+	}
+	if got := extCalls.Load(); got != 1 {
+		t.Fatalf("expected 0 external calls on L2 hit, total extCalls = %d", got)
+	}
+}
+
+func TestExternalImageResizerErrorFallsBackToPureGo(t *testing.T) {
+	blobStore := blob.NewMemoryStore()
+	posterBytes := makeTestPNG(t, 1200, 900, color.RGBA{R: 200, G: 80, B: 40, A: 255})
+	posterKey, _, err := blobStore.Put(context.Background(), bytes.NewReader(posterBytes))
+	if err != nil {
+		t.Fatalf("blobStore.Put: %v", err)
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Blobs:  blobStore,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	var extCalls atomic.Int32
+	svc.SetExternalResizer(func(_ context.Context, _ []byte, _, _, _ int, _ string) ([]byte, string, error) {
+		extCalls.Add(1)
+		return nil, "", errors.New("webp_unavailable")
+	})
+
+	handler := svc.Handler()
+	tok, _, err := svc.MintScopedBlobTicket(ticket.BlobClaims{
+		UserID:    2,
+		SessionID: 2,
+		BlobKey:   posterKey,
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintScopedBlobTicket: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/images/"+posterKey+"?w=480&fmt=webp&ticket="+tok, nil)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fallback status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "image/jpeg" {
+		t.Fatalf("fallback Content-Type = %q, want image/jpeg", ct)
+	}
+	if got := extCalls.Load(); got != 1 {
+		t.Fatalf("extCalls = %d, want 1", got)
+	}
+	if got := svc.imaging.decodeCount.Load(); got != 1 {
+		t.Fatalf("pure-Go decodeCount = %d, want 1", got)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("fallback jpeg.Decode: %v", err)
+	}
+	if img.Bounds().Dx() != 480 || img.Bounds().Dy() != 360 {
+		t.Fatalf("fallback bounds = %dx%d, want 480x360", img.Bounds().Dx(), img.Bounds().Dy())
+	}
+}

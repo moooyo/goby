@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -796,6 +797,35 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	if cRouter != nil {
 		cRouter.mediaPlane = mediaPlaneSvc
+	}
+	if bgPool != nil {
+		mediaPlaneSvc.SetExternalResizer(func(rctx context.Context, src []byte, width, height, quality int, format string) ([]byte, string, error) {
+			if !bgPool.Enabled() {
+				return nil, "", gpupool.ErrFallbackRequired
+			}
+			var out bytes.Buffer
+			_, rerr := bgPool.RunJobWithFDs(rctx, helperwire.JobKindResizeImage, map[string]any{
+				"job_id":        "img-resize",
+				"target_width":  width,
+				"target_height": height,
+				"quality":       quality,
+				"output_format": format,
+			}, nil, bytes.NewReader(src), true, func(r io.Reader) (bool, error) {
+				n, cerr := io.Copy(&out, r)
+				return n > 0, cerr
+			})
+			if rerr != nil {
+				return nil, "", rerr
+			}
+			ct := "image/jpeg"
+			switch strings.ToLower(strings.TrimSpace(format)) {
+			case "webp":
+				ct = "image/webp"
+			case "png":
+				ct = "image/png"
+			}
+			return out.Bytes(), ct, nil
+		})
 	}
 
 	diagnostics := playback.NewDecisionLog(256)

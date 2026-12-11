@@ -37,6 +37,7 @@ pub struct CachedVideoGraph {
     pub use_vulkan_hdr: bool,
     pub preserve_hdr: bool,
     pub vaapi_vulkan_reverse_hwmap: bool,
+    pub source_interlaced: bool,
     pub threads: i32,
     pub last_pushed_pts: i64,
 }
@@ -63,6 +64,7 @@ pub struct VideoGraphKey {
     pub use_vulkan_hdr: bool,
     pub preserve_hdr: bool,
     pub vaapi_vulkan_reverse_hwmap: bool,
+    pub source_interlaced: bool,
     pub threads: i32,
 }
 
@@ -92,6 +94,7 @@ impl CachedVideoGraph {
             && self.use_vulkan_hdr == key.use_vulkan_hdr
             && self.preserve_hdr == key.preserve_hdr
             && self.vaapi_vulkan_reverse_hwmap == key.vaapi_vulkan_reverse_hwmap
+            && self.source_interlaced == key.source_interlaced
             && self.threads == key.threads
             && self.filter_descr == key.filter_descr
     }
@@ -249,9 +252,12 @@ impl PersistentHwState {
         self.hw_device_type = req_type;
         self.hw_context_warm = self.hw_device_ctx.is_some();
 
-        if req_type == ffi::AV_HWDEVICE_TYPE_VAAPI {
+        if req_type == ffi::AV_HWDEVICE_TYPE_VAAPI
+            || req_type == ffi::AV_HWDEVICE_TYPE_CUDA
+            || req_type == ffi::AV_HWDEVICE_TYPE_QSV
+        {
             if let Some(ref dev_ctx) = self.hw_device_ctx {
-                // Best-effort pre-derive Vulkan context so RADV/libplacebo stays warm in RAM.
+                // Best-effort pre-derive Vulkan context so RADV/CUDA/QSV libplacebo stays warm in RAM.
                 let mut vk_raw: *mut ffi::AVBufferRef = ptr::null_mut();
                 let vk_err = unsafe {
                     ffi::av_hwdevice_ctx_create_derived(
@@ -263,7 +269,8 @@ impl PersistentHwState {
                 };
                 if vk_err < 0 {
                     eprintln!(
-                        "goby-gpu-helper: optional Vulkan derive skipped: {}",
+                        "goby-gpu-helper: optional Vulkan derive skipped for {}: {}",
+                        self.hw_backend,
                         av_err_string(vk_err)
                     );
                     self.vulkan_ctx = None;
@@ -273,6 +280,24 @@ impl PersistentHwState {
             }
         } else if req_type == ffi::AV_HWDEVICE_TYPE_VULKAN {
             self.vulkan_ctx = self.hw_device_ctx.as_ref().and_then(|c| c.try_clone());
+        }
+    }
+
+    /// Returns a borrowed reference to the warm hardware device context when
+    /// `backend` matches the initialized device type (`vaapi`, `cuda`/`nvenc`,
+    /// `qsv`, `videotoolbox`, or `vulkan`).
+    pub fn decoder_hw_device_ref(&self, backend: &str) -> Option<&AvBufferRef> {
+        let req_type = parse_hw_backend_type(backend);
+        if req_type == ffi::AV_HWDEVICE_TYPE_NONE {
+            return None;
+        }
+        if req_type == ffi::AV_HWDEVICE_TYPE_VULKAN {
+            return self.vulkan_ctx.as_ref();
+        }
+        if self.hw_device_type == req_type {
+            self.hw_device_ctx.as_ref()
+        } else {
+            None
         }
     }
 
@@ -408,6 +433,7 @@ impl PersistentHwState {
             use_vulkan_hdr: key.use_vulkan_hdr,
             preserve_hdr: key.preserve_hdr,
             vaapi_vulkan_reverse_hwmap: key.vaapi_vulkan_reverse_hwmap,
+            source_interlaced: key.source_interlaced,
             threads: key.threads,
             last_pushed_pts: av_nopts(),
         });
@@ -430,6 +456,8 @@ pub fn parse_hw_backend_type(name: &str) -> ffi::AVHWDeviceType {
         ffi::AV_HWDEVICE_TYPE_CUDA
     } else if name.eq_ignore_ascii_case("qsv") {
         ffi::AV_HWDEVICE_TYPE_QSV
+    } else if name.eq_ignore_ascii_case("videotoolbox") {
+        ffi::AV_HWDEVICE_TYPE_VIDEOTOOLBOX
     } else if name.eq_ignore_ascii_case("vulkan") {
         ffi::AV_HWDEVICE_TYPE_VULKAN
     } else {

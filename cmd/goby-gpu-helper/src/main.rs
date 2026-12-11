@@ -3,6 +3,7 @@ mod av;
 mod bif;
 mod extract_subs;
 mod hw;
+mod imaging;
 mod probe;
 mod video;
 mod wire;
@@ -80,6 +81,7 @@ fn emit_ready(
             "probe".to_string(),
             "extract_subs".to_string(),
             "build_bif".to_string(),
+            "resize_image".to_string(),
         ],
     };
     ctrl_writer.write_message(&ready)
@@ -352,6 +354,39 @@ fn execute_job(
                 };
                 let jid = spec.job_id.clone();
                 let r = bif::run_build_bif(&spec, in_file, out_file, cancel);
+                (jid, r, None)
+            }
+            "resize_image" => {
+                let spec = match imaging::parse_resize_image_spec(pending.spec) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        drop(in_file);
+                        drop(out_file);
+                        emit_job_error(
+                            ctrl_writer,
+                            req_id,
+                            "",
+                            "invalid_request",
+                            &format!("malformed resize_image spec JSON: {}", e),
+                            false,
+                        );
+                        return;
+                    }
+                };
+                let Some(out_file) = out_file else {
+                    drop(in_file);
+                    emit_job_error(
+                        ctrl_writer,
+                        req_id,
+                        &spec.job_id,
+                        "invalid_request",
+                        "resize_image job requires an attached 'out' fd",
+                        false,
+                    );
+                    return;
+                };
+                let jid = spec.job_id.clone();
+                let r = imaging::run_resize_image(&spec, in_file, out_file, cancel);
                 (jid, r, None)
             }
             other => {

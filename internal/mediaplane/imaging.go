@@ -42,6 +42,12 @@ var (
 	errImagePassthrough = errors.New("mediaplane: serve original image blob")
 )
 
+// ExternalImageResizer optionally offloads cold-path image decode, downscale,
+// and encode (including WebP) to an external SIMD/libav worker on L1+L2 cache
+// misses. Returning an error causes Service.ServeImage to transparently fall
+// back to the built-in pure-Go resizer.
+type ExternalImageResizer func(ctx context.Context, src []byte, width, height, quality int, format string) (resized []byte, contentType string, err error)
+
 // ImageRequest describes an artwork delivery or on-demand resize request.
 // Dimensions and quality are quantized to canonical buckets before caching and
 // rendering to eliminate cache-busting cardinality explosions.
@@ -50,7 +56,7 @@ type ImageRequest struct {
 	MaxWidth  int
 	MaxHeight int
 	Quality   int
-	Format    string // "", "jpeg", "jpg", "png"
+	Format    string // "", "jpeg", "jpg", "png", "webp"
 }
 
 // QuantizeImageDimension snaps a positive pixel bound upward to the nearest
@@ -83,13 +89,15 @@ func QuantizeImageQuality(q int) int {
 }
 
 // NormalizeImageFormat normalizes requested output format strings to "",
-// "jpeg", or "png". Unrecognized values normalize to "".
+// "jpeg", "png", or "webp". Unrecognized values normalize to "".
 func NormalizeImageFormat(format string) string {
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "jpg", "jpeg":
 		return "jpeg"
 	case "png":
 		return "png"
+	case "webp":
+		return "webp"
 	default:
 		return ""
 	}
@@ -139,10 +147,41 @@ type imgFlight struct {
 }
 
 type imageService struct {
-	shards      [imageCacheShards]imgCacheShard
-	flightMu    sync.Mutex
-	flights     map[string]*imgFlight
-	decodeCount atomic.Int64
+	shards          [imageCacheShards]imgCacheShard
+	flightMu        sync.Mutex
+	flights         map[string]*imgFlight
+	extMu           sync.RWMutex
+	externalResizer ExternalImageResizer
+	decodeCount     atomic.Int64
+}
+
+func (im *imageService) setExternalResizer(fn ExternalImageResizer) {
+	if im == nil {
+		return
+	}
+	im.extMu.Lock()
+	im.externalResizer = fn
+	im.extMu.Unlock()
+}
+
+func (im *imageService) getExternalResizer() ExternalImageResizer {
+	if im == nil {
+		return nil
+	}
+	im.extMu.RLock()
+	fn := im.externalResizer
+	im.extMu.RUnlock()
+	return fn
+}
+
+// SetExternalResizer configures an optional external cold-path image resizer
+// invoked only on L1+L2 cache misses after the O(1) pixel-bomb header check.
+// L1 and L2 cache hits remain 100% zero-IPC in-process Go memory reads.
+func (s *Service) SetExternalResizer(fn ExternalImageResizer) {
+	if s == nil || s.imaging == nil {
+		return
+	}
+	s.imaging.setExternalResizer(fn)
 }
 
 func newImageService(maxEntries int, maxBytes int64) *imageService {
@@ -289,10 +328,6 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 	if outFmt == "" {
 		outFmt = "jpeg"
 	}
-	contentType := "image/jpeg"
-	if outFmt == "png" {
-		contentType = "image/png"
-	}
 
 	cacheKey := imgCacheKey{
 		blobKey:        qReq.BlobKey,
@@ -344,6 +379,7 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 		return err
 	}
 
+	contentType := detectRenderedImageContentType(rendered, outFmt)
 	s.imaging.putL1(imgCacheEntry{
 		key:         cacheKey,
 		data:        rendered,
@@ -351,6 +387,30 @@ func (s *Service) ServeImage(ctx context.Context, w http.ResponseWriter, r *http
 		passthrough: false,
 	})
 	return writeRenderedImage(w, r, rendered, contentType, etag)
+}
+
+func contentTypeForImageFormat(outFmt string) string {
+	switch outFmt {
+	case "png":
+		return "image/png"
+	case "webp":
+		return "image/webp"
+	default:
+		return "image/jpeg"
+	}
+}
+
+func detectRenderedImageContentType(data []byte, outFmt string) string {
+	switch {
+	case len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP":
+		return "image/webp"
+	case len(data) >= 8 && string(data[0:8]) == "\x89PNG\r\n\x1a\n":
+		return "image/png"
+	case len(data) >= 2 && data[0] == 0xFF && data[1] == 0xD8:
+		return "image/jpeg"
+	default:
+		return contentTypeForImageFormat(outFmt)
+	}
 }
 
 func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFmt string) ([]byte, error) {
@@ -371,6 +431,7 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 		return nil, errImagePassthrough
 	}
 
+	// O(1) header-only pixel-bomb check before any IPC or full image decode.
 	cfg, cfgFmt, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || (cfgFmt != "jpeg" && cfgFmt != "png") {
 		return nil, errImagePassthrough
@@ -380,6 +441,19 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 	}
 	if int64(cfg.Width) > maxImagePixels/int64(cfg.Height) {
 		return nil, fmt.Errorf("%w: image pixel count %dx%d exceeds limit", ErrInvalidRequest, cfg.Width, cfg.Height)
+	}
+
+	dstW, dstH, downscale := computeImageDownscaleDims(cfg.Width, cfg.Height, qReq.MaxWidth, qReq.MaxHeight)
+	if !downscale && (qReq.Format == "" || qReq.Format == cfgFmt) {
+		return nil, errImagePassthrough
+	}
+
+	if extResizer := s.imaging.getExternalResizer(); extResizer != nil {
+		resized, _, extErr := extResizer(ctx, raw, dstW, dstH, qReq.Quality, outFmt)
+		if extErr == nil && len(resized) > 0 {
+			return resized, nil
+		}
+		// Transparently fall back to the built-in pure-Go resizer on error.
 	}
 
 	if s.imaging != nil {
@@ -397,7 +471,7 @@ func (s *Service) renderImageBytes(ctx context.Context, qReq ImageRequest, outFm
 		return nil, errImagePassthrough
 	}
 
-	dstW, dstH, downscale := computeImageDownscaleDims(srcW, srcH, qReq.MaxWidth, qReq.MaxHeight)
+	dstW, dstH, downscale = computeImageDownscaleDims(srcW, srcH, qReq.MaxWidth, qReq.MaxHeight)
 	if !downscale && (qReq.Format == "" || qReq.Format == srcFmt) {
 		return nil, errImagePassthrough
 	}

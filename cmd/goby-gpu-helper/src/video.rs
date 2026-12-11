@@ -80,6 +80,23 @@ pub fn has_unsupported_filter_graph(fg: &str, allow_vulkan_hdr: bool) -> bool {
     false
 }
 
+pub fn deinterlace_filter_for_backend(filter_backend: &str, decode_backend: &str) -> &'static str {
+    let fb = if !filter_backend.is_empty() && !filter_backend.eq_ignore_ascii_case("software") {
+        filter_backend
+    } else {
+        decode_backend
+    };
+    if fb.eq_ignore_ascii_case("cuda") || fb.eq_ignore_ascii_case("nvenc") {
+        "yadif_cuda=mode=0:parity=-1:deint=1"
+    } else if fb.eq_ignore_ascii_case("qsv") {
+        "vpp_qsv=deinterlace=2"
+    } else {
+        // Safe CPU bwdif for software, videotoolbox, and vaapi (avoids known-unsafe
+        // deinterlace_vaapi on AMD gfx1150).
+        "bwdif=mode=0:parity=-1:deint=1"
+    }
+}
+
 pub fn resolve_video_encoder_name(codec: &str, encode_backend: &str) -> Option<&'static str> {
     let is_sw = encode_backend.is_empty() || encode_backend.eq_ignore_ascii_case("software");
     if is_sw {
@@ -133,6 +150,15 @@ pub fn resolve_video_encoder_name(codec: &str, encode_backend: &str) -> Option<&
         }
         if codec.eq_ignore_ascii_case("av1") {
             return Some("av1_qsv");
+        }
+        return None;
+    }
+    if encode_backend.eq_ignore_ascii_case("videotoolbox") {
+        if codec.eq_ignore_ascii_case("h264") || codec.eq_ignore_ascii_case("avc") {
+            return Some("h264_videotoolbox");
+        }
+        if codec.eq_ignore_ascii_case("hevc") || codec.eq_ignore_ascii_case("h265") {
+            return Some("hevc_videotoolbox");
         }
         return None;
     }
@@ -385,6 +411,7 @@ impl<'a> VideoEncPipe<'a> {
             use_vulkan_hdr,
             preserve_hdr,
             vaapi_vulkan_reverse_hwmap: use_reverse_hwmap,
+            source_interlaced: job.source_interlaced,
             threads: graph_threads,
         };
 
@@ -763,6 +790,17 @@ impl<'a> VideoEncPipe<'a> {
         } else if job.encode_backend.eq_ignore_ascii_case("qsv") {
             vopts.set("idr_interval", "0");
             vopts.set("forced_idr", "1");
+        } else if job.encode_backend.eq_ignore_ascii_case("videotoolbox") {
+            vopts.set("realtime", "1");
+            if job.video_codec.eq_ignore_ascii_case("h264")
+                || job.video_codec.eq_ignore_ascii_case("avc")
+            {
+                vopts.set("profile", "high");
+            } else if job.video_codec.eq_ignore_ascii_case("hevc")
+                || job.video_codec.eq_ignore_ascii_case("h265")
+            {
+                vopts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
+            }
         }
 
         let open_err =
@@ -1206,30 +1244,53 @@ fn build_filter_descr(
         && use_hw_encode
         && job.encode_backend.eq_ignore_ascii_case("vaapi")
     {
-        // 100% zero-copy GPU VA-API decode -> scale_vaapi -> VA-API encode.
-        let want_sw = if dst_depth == 10 {
-            ffi::AV_PIX_FMT_P010LE
+        if job.source_interlaced {
+            // AMD gfx1150 VA-API VPP deinterlace is known-unsafe; download to CPU bwdif
+            // and re-upload to VA-API for hardware scaling and encoding.
+            let dl_fmt = pix_fmt_name(src_sw_fmt).unwrap_or_else(|| "nv12".to_string());
+            let deint = deinterlace_filter_for_backend("vaapi", "vaapi");
+            if need_scale {
+                format!(
+                    "hwdownload,format={},{},format={},hwupload=extra_hw_frames=64,scale_vaapi=w={}:h={}:format={}",
+                    dl_fmt, deint, dst_hw_fmt, target_w, target_h, dst_hw_fmt
+                )
+            } else {
+                format!(
+                    "hwdownload,format={},{},format={},hwupload=extra_hw_frames=64",
+                    dl_fmt, deint, dst_hw_fmt
+                )
+            }
         } else {
-            ffi::AV_PIX_FMT_NV12
+            // 100% zero-copy GPU VA-API decode -> scale_vaapi -> VA-API encode.
+            let want_sw = if dst_depth == 10 {
+                ffi::AV_PIX_FMT_P010LE
+            } else {
+                ffi::AV_PIX_FMT_NV12
+            };
+            if need_scale {
+                format!(
+                    "scale_vaapi=w={}:h={}:format={}",
+                    target_w, target_h, dst_hw_fmt
+                )
+            } else if src_sw_fmt != want_sw {
+                format!("scale_vaapi=format={}", dst_hw_fmt)
+            } else {
+                "null".to_string()
+            }
+        }
+    } else if !decoded_hw && use_hw_encode && job.encode_backend.eq_ignore_ascii_case("vaapi") {
+        let deint_prefix = if job.source_interlaced {
+            format!("{},", deinterlace_filter_for_backend("software", "software"))
+        } else {
+            String::new()
         };
         if need_scale {
             format!(
-                "scale_vaapi=w={}:h={}:format={}",
-                target_w, target_h, dst_hw_fmt
-            )
-        } else if src_sw_fmt != want_sw {
-            format!("scale_vaapi=format={}", dst_hw_fmt)
-        } else {
-            "null".to_string()
-        }
-    } else if !decoded_hw && use_hw_encode && job.encode_backend.eq_ignore_ascii_case("vaapi") {
-        if need_scale {
-            format!(
-                "format={},hwupload=extra_hw_frames=64,scale_vaapi=w={}:h={}:format={}",
-                dst_hw_fmt, target_w, target_h, dst_hw_fmt
+                "{}format={},hwupload=extra_hw_frames=64,scale_vaapi=w={}:h={}:format={}",
+                deint_prefix, dst_hw_fmt, target_w, target_h, dst_hw_fmt
             )
         } else {
-            format!("format={},hwupload=extra_hw_frames=64", dst_hw_fmt)
+            format!("{}format={},hwupload=extra_hw_frames=64", deint_prefix, dst_hw_fmt)
         }
     } else if decoded_hw
         && frame_fmt == ffi::AV_PIX_FMT_CUDA
@@ -1237,7 +1298,17 @@ fn build_filter_descr(
         && (job.encode_backend.eq_ignore_ascii_case("nvenc")
             || job.encode_backend.eq_ignore_ascii_case("cuda"))
     {
-        if need_scale {
+        if job.source_interlaced {
+            let deint = deinterlace_filter_for_backend(&job.filter_backend, "cuda");
+            if need_scale {
+                format!(
+                    "{},scale_cuda=w={}:h={}:format={}",
+                    deint, target_w, target_h, dst_hw_fmt
+                )
+            } else {
+                deint.to_string()
+            }
+        } else if need_scale {
             format!(
                 "scale_cuda=w={}:h={}:format={}",
                 target_w, target_h, dst_hw_fmt
@@ -1250,17 +1321,35 @@ fn build_filter_descr(
         && (job.encode_backend.eq_ignore_ascii_case("nvenc")
             || job.encode_backend.eq_ignore_ascii_case("cuda"))
     {
-        if need_scale {
-            format!("scale=w={}:h={},format={}", target_w, target_h, dst_hw_fmt)
+        let deint_prefix = if job.source_interlaced {
+            format!("{},", deinterlace_filter_for_backend("software", "software"))
         } else {
-            format!("format={}", dst_hw_fmt)
+            String::new()
+        };
+        if need_scale {
+            format!(
+                "{}scale=w={}:h={},format={}",
+                deint_prefix, target_w, target_h, dst_hw_fmt
+            )
+        } else {
+            format!("{}format={}", deint_prefix, dst_hw_fmt)
         }
     } else if decoded_hw
         && frame_fmt == ffi::AV_PIX_FMT_QSV
         && use_hw_encode
         && job.encode_backend.eq_ignore_ascii_case("qsv")
     {
-        if need_scale {
+        if job.source_interlaced {
+            let deint = deinterlace_filter_for_backend(&job.filter_backend, "qsv");
+            if need_scale {
+                format!(
+                    "{},scale_qsv=w={}:h={}:format={}",
+                    deint, target_w, target_h, dst_hw_fmt
+                )
+            } else {
+                deint.to_string()
+            }
+        } else if need_scale {
             format!(
                 "scale_qsv=w={}:h={}:format={}",
                 target_w, target_h, dst_hw_fmt
@@ -1269,32 +1358,104 @@ fn build_filter_descr(
             "null".to_string()
         }
     } else if !decoded_hw && use_hw_encode && job.encode_backend.eq_ignore_ascii_case("qsv") {
+        let deint_prefix = if job.source_interlaced {
+            format!("{},", deinterlace_filter_for_backend("software", "software"))
+        } else {
+            String::new()
+        };
         if need_scale {
             format!(
-                "scale=w={}:h={},format={},hwupload=extra_hw_frames=64",
-                target_w, target_h, dst_hw_fmt
+                "{}scale=w={}:h={},format={},hwupload=extra_hw_frames=64",
+                deint_prefix, target_w, target_h, dst_hw_fmt
             )
         } else {
-            format!("format={},hwupload=extra_hw_frames=64", dst_hw_fmt)
+            format!(
+                "{}format={},hwupload=extra_hw_frames=64",
+                deint_prefix, dst_hw_fmt
+            )
+        }
+    } else if decoded_hw
+        && frame_fmt == ffi::AV_PIX_FMT_VIDEOTOOLBOX
+        && use_hw_encode
+        && job.encode_backend.eq_ignore_ascii_case("videotoolbox")
+    {
+        if !job.source_interlaced && !need_scale {
+            "null".to_string()
+        } else {
+            let dl_fmt = pix_fmt_name(src_sw_fmt).unwrap_or_else(|| "nv12".to_string());
+            let deint_part = if job.source_interlaced {
+                format!(
+                    ",{}",
+                    deinterlace_filter_for_backend("videotoolbox", "videotoolbox")
+                )
+            } else {
+                String::new()
+            };
+            if need_scale {
+                format!(
+                    "hwdownload,format={}{},scale=w={}:h={},format={}",
+                    dl_fmt, deint_part, target_w, target_h, dst_hw_fmt
+                )
+            } else {
+                format!("hwdownload,format={}{},format={}", dl_fmt, deint_part, dst_hw_fmt)
+            }
+        }
+    } else if !decoded_hw
+        && use_hw_encode
+        && job.encode_backend.eq_ignore_ascii_case("videotoolbox")
+    {
+        let deint_prefix = if job.source_interlaced {
+            format!(
+                "{},",
+                deinterlace_filter_for_backend("videotoolbox", "videotoolbox")
+            )
+        } else {
+            String::new()
+        };
+        if need_scale {
+            format!(
+                "{}scale=w={}:h={},format={}",
+                deint_prefix, target_w, target_h, dst_hw_fmt
+            )
+        } else {
+            format!("{}format={}", deint_prefix, dst_hw_fmt)
         }
     } else if decoded_hw && !use_hw_encode {
         let dl_fmt = pix_fmt_name(src_sw_fmt).unwrap_or_else(|| "nv12".to_string());
+        let deint_part = if job.source_interlaced {
+            format!(",{}", deinterlace_filter_for_backend("software", "software"))
+        } else {
+            String::new()
+        };
         if need_scale {
             format!(
-                "hwdownload,format={},scale=w={}:h={},format={}",
-                dl_fmt, target_w, target_h, dst_sw_fmt
+                "hwdownload,format={}{},scale=w={}:h={},format={}",
+                dl_fmt, deint_part, target_w, target_h, dst_sw_fmt
             )
         } else {
-            format!("hwdownload,format={},format={}", dl_fmt, dst_sw_fmt)
+            format!(
+                "hwdownload,format={}{},format={}",
+                dl_fmt, deint_part, dst_sw_fmt
+            )
         }
-    } else if need_scale {
-        format!("scale=w={}:h={},format={}", target_w, target_h, dst_sw_fmt)
     } else {
-        format!("format={}", dst_sw_fmt)
+        let deint_prefix = if job.source_interlaced {
+            format!("{},", deinterlace_filter_for_backend("software", "software"))
+        } else {
+            String::new()
+        };
+        if need_scale {
+            format!(
+                "{}scale=w={}:h={},format={}",
+                deint_prefix, target_w, target_h, dst_sw_fmt
+            )
+        } else {
+            format!("{}format={}", deint_prefix, dst_sw_fmt)
+        }
     }
 }
 
-/// Tier 3: `window_cmaf` execution (SW & zero-copy GPU VA-API / NVENC / QSV + Vulkan HDR).
+/// Tier 3: `window_cmaf` execution (SW & zero-copy GPU VA-API / NVENC / QSV / VideoToolbox + Vulkan HDR).
 pub fn run_window_cmaf(
     job: &JobStartPayload,
     hw: &PersistentHwState,
@@ -1313,13 +1474,6 @@ pub fn run_window_cmaf(
                 "HDR source '{}' requires Vulkan libplacebo or CLI tone-mapping fallback",
                 job.source_hdr
             ),
-        );
-    }
-    if job.source_interlaced {
-        return JobResult::error(
-            "unsupported",
-            true,
-            "interlaced source requires deinterlace pipeline; fallback to CLI",
         );
     }
     if (job.filter_backend.eq_ignore_ascii_case("vulkan") && !allow_vk_hdr)
@@ -1461,7 +1615,7 @@ pub fn run_window_cmaf(
     }
 
     if want_hw_decode {
-        if let Some(ref hw_dev) = hw.hw_device_ctx {
+        if let Some(hw_dev) = hw.decoder_hw_device_ref(&job.decode_backend) {
             unsafe {
                 let mut i = 0;
                 loop {
@@ -2005,7 +2159,177 @@ mod tests {
             Some("hevc_nvenc")
         );
         assert_eq!(resolve_video_encoder_name("av1", "qsv"), Some("av1_qsv"));
+        assert_eq!(
+            resolve_video_encoder_name("h264", "videotoolbox"),
+            Some("h264_videotoolbox")
+        );
+        assert_eq!(
+            resolve_video_encoder_name("hevc", "videotoolbox"),
+            Some("hevc_videotoolbox")
+        );
+        assert_eq!(resolve_video_encoder_name("av1", "videotoolbox"), None);
         assert_eq!(resolve_video_encoder_name("vp9", "vaapi"), None);
+    }
+
+    #[test]
+    fn deinterlace_filter_for_backend_covers_all_vendors() {
+        assert_eq!(
+            deinterlace_filter_for_backend("cuda", "cuda"),
+            "yadif_cuda=mode=0:parity=-1:deint=1"
+        );
+        assert_eq!(
+            deinterlace_filter_for_backend("software", "cuda"),
+            "yadif_cuda=mode=0:parity=-1:deint=1"
+        );
+        assert_eq!(
+            deinterlace_filter_for_backend("qsv", "qsv"),
+            "vpp_qsv=deinterlace=2"
+        );
+        assert_eq!(
+            deinterlace_filter_for_backend("", "qsv"),
+            "vpp_qsv=deinterlace=2"
+        );
+        assert_eq!(
+            deinterlace_filter_for_backend("vaapi", "vaapi"),
+            "bwdif=mode=0:parity=-1:deint=1"
+        );
+        assert_eq!(
+            deinterlace_filter_for_backend("videotoolbox", "videotoolbox"),
+            "bwdif=mode=0:parity=-1:deint=1"
+        );
+        assert_eq!(
+            deinterlace_filter_for_backend("software", "software"),
+            "bwdif=mode=0:parity=-1:deint=1"
+        );
+    }
+
+    #[test]
+    fn interlaced_and_videotoolbox_filter_descr_match_pixel_formats() {
+        let cuda_job = JobStartPayload {
+            source_interlaced: true,
+            decode_backend: "cuda".to_string(),
+            filter_backend: "cuda".to_string(),
+            encode_backend: "nvenc".to_string(),
+            ..Default::default()
+        };
+        let cuda_fg = build_filter_descr(
+            &cuda_job,
+            true,
+            ffi::AV_PIX_FMT_CUDA,
+            ffi::AV_PIX_FMT_NV12,
+            true,
+            false,
+            false,
+            true,
+            1280,
+            720,
+            8,
+            "nv12",
+            "yuv420p",
+        );
+        assert_eq!(
+            cuda_fg,
+            "yadif_cuda=mode=0:parity=-1:deint=1,scale_cuda=w=1280:h=720:format=nv12"
+        );
+
+        let qsv_job = JobStartPayload {
+            source_interlaced: true,
+            decode_backend: "qsv".to_string(),
+            filter_backend: "qsv".to_string(),
+            encode_backend: "qsv".to_string(),
+            ..Default::default()
+        };
+        let qsv_fg = build_filter_descr(
+            &qsv_job,
+            true,
+            ffi::AV_PIX_FMT_QSV,
+            ffi::AV_PIX_FMT_NV12,
+            true,
+            false,
+            false,
+            false,
+            0,
+            0,
+            8,
+            "nv12",
+            "yuv420p",
+        );
+        assert_eq!(qsv_fg, "vpp_qsv=deinterlace=2");
+
+        let vaapi_job = JobStartPayload {
+            source_interlaced: true,
+            decode_backend: "vaapi".to_string(),
+            filter_backend: "vaapi".to_string(),
+            encode_backend: "vaapi".to_string(),
+            ..Default::default()
+        };
+        let vaapi_fg = build_filter_descr(
+            &vaapi_job,
+            true,
+            ffi::AV_PIX_FMT_VAAPI,
+            ffi::AV_PIX_FMT_NV12,
+            true,
+            false,
+            false,
+            true,
+            1280,
+            720,
+            8,
+            "nv12",
+            "yuv420p",
+        );
+        assert!(vaapi_fg.starts_with("hwdownload,format=nv12,bwdif=mode=0:parity=-1:deint=1,"));
+        assert!(vaapi_fg.contains("hwupload=extra_hw_frames=64,scale_vaapi=w=1280:h=720:format=nv12"));
+        assert!(!vaapi_fg.contains("deinterlace_vaapi"));
+
+        let vt_job = JobStartPayload {
+            source_interlaced: false,
+            decode_backend: "videotoolbox".to_string(),
+            encode_backend: "videotoolbox".to_string(),
+            ..Default::default()
+        };
+        let vt_passthru = build_filter_descr(
+            &vt_job,
+            true,
+            ffi::AV_PIX_FMT_VIDEOTOOLBOX,
+            ffi::AV_PIX_FMT_NV12,
+            true,
+            false,
+            false,
+            false,
+            0,
+            0,
+            8,
+            "nv12",
+            "yuv420p",
+        );
+        assert_eq!(vt_passthru, "null");
+
+        let vt_interlaced = JobStartPayload {
+            source_interlaced: true,
+            decode_backend: "videotoolbox".to_string(),
+            encode_backend: "videotoolbox".to_string(),
+            ..Default::default()
+        };
+        let vt_fg = build_filter_descr(
+            &vt_interlaced,
+            true,
+            ffi::AV_PIX_FMT_VIDEOTOOLBOX,
+            ffi::AV_PIX_FMT_NV12,
+            true,
+            false,
+            false,
+            true,
+            1280,
+            720,
+            8,
+            "nv12",
+            "yuv420p",
+        );
+        assert_eq!(
+            vt_fg,
+            "hwdownload,format=nv12,bwdif=mode=0:parity=-1:deint=1,scale=w=1280:h=720,format=nv12"
+        );
     }
 
     #[test]
@@ -2101,6 +2425,7 @@ mod tests {
             use_vulkan_hdr: false,
             preserve_hdr: false,
             vaapi_vulkan_reverse_hwmap: false,
+            source_interlaced: false,
             threads: 2,
         };
         let cached = CachedVideoGraph {
@@ -2127,6 +2452,7 @@ mod tests {
             use_vulkan_hdr: base_key.use_vulkan_hdr,
             preserve_hdr: base_key.preserve_hdr,
             vaapi_vulkan_reverse_hwmap: base_key.vaapi_vulkan_reverse_hwmap,
+            source_interlaced: base_key.source_interlaced,
             threads: base_key.threads,
             last_pushed_pts: av_nopts(),
         };
@@ -2140,5 +2466,9 @@ mod tests {
         let mut empty_key = base_key.clone();
         empty_key.stream_key = String::new();
         assert!(!cached.matches(&empty_key));
+
+        let mut interlaced_key = base_key.clone();
+        interlaced_key.source_interlaced = true;
+        assert!(!cached.matches(&interlaced_key));
     }
 }

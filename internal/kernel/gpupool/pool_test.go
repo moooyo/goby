@@ -274,6 +274,22 @@ func runGPUPoolMockHelper() int {
 					Frames:   1,
 				})
 
+			case strings.HasPrefix(job.JobID, "slow-80ms-"):
+				if inFD != nil {
+					_, _ = io.Copy(io.Discard, inFD)
+				}
+				time.Sleep(80 * time.Millisecond)
+				if outFD != nil {
+					_, _ = outFD.Write([]byte("OUT:" + job.JobID + ":" + job.StreamKey))
+				}
+				closeJobFDs()
+				_ = conn.Send(helperwire.Message{
+					Op:     helperwire.OpDone,
+					ID:     item.msg.ID,
+					JobID:  job.JobID,
+					Frames: 1,
+				})
+
 			default:
 				if inFD != nil {
 					_, _ = io.Copy(io.Discard, inFD)
@@ -728,5 +744,282 @@ func TestDualLaneEngineIsolation(t *testing.T) {
 	finalStats := engine.Stats()
 	if finalStats.Interactive.JobsServed != 1 || finalStats.Background.FastCancels != 1 || finalStats.Background.WarmReady != 1 {
 		t.Fatalf("unexpected final dual-lane stats: %+v", finalStats)
+	}
+}
+
+func TestPoolConfigurableAcquireWaitQueuesBurst(t *testing.T) {
+	newSingleSlotPool := func(t *testing.T, acquireWait time.Duration) *Pool {
+		t.Helper()
+		tmpDir := t.TempDir()
+		t.Setenv(envWantGPUPoolMock, "1")
+		t.Setenv(envGPUPoolMockLog, filepath.Join(tmpDir, "mock.log"))
+		pool := New(Config{
+			HelperBin:        os.Args[0],
+			HelperArgs:       []string{"-test.run=^TestGPUPoolMockHelper$"},
+			PoolSize:         1,
+			MaxJobsPerHelper: 256,
+			StartupTimeout:   5 * time.Second,
+			CancelTimeout:    time.Second,
+			AcquireWait:      acquireWait,
+			CacheDir:         filepath.Join(tmpDir, "cache"),
+			Hardware:         testVAAPIMatrix(false),
+			Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		startCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := pool.Start(startCtx); err != nil {
+			t.Fatalf("pool.Start: %v", err)
+		}
+		t.Cleanup(func() {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer closeCancel()
+			_ = pool.Close(closeCtx)
+		})
+		return pool
+	}
+
+	t.Run("default 250ms AcquireWait queues concurrent burst on warm helper", func(t *testing.T) {
+		pool := newSingleSlotPool(t, 0) // defaults to 250ms
+
+		firstDone := make(chan error, 1)
+		go func() {
+			firstDone <- pool.RunJob(context.Background(), helperwire.JobStartPayload{
+				JobID:            "slow-80ms-1",
+				StreamKey:        "burst:1",
+				Mode:             "window_cmaf",
+				InputMode:        "demux_stream",
+				VideoStreamIndex: 0,
+				AudioStreamIndex: -1,
+				VideoCodec:       "h264",
+				SourceCodec:      "h264",
+			}, bytes.NewReader([]byte("in-1")), func(r io.Reader) (bool, error) {
+				_, rerr := io.ReadAll(r)
+				return false, rerr
+			})
+		}()
+
+		// Wait until the single warm helper is busy.
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if pool.Stats().Busy == 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if pool.Stats().Busy != 1 {
+			t.Fatalf("expected helper to be busy before second caller arrives, stats=%+v", pool.Stats())
+		}
+
+		var secondOut []byte
+		err2 := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+			JobID:            "fast-2",
+			StreamKey:        "burst:2",
+			Mode:             "window_cmaf",
+			InputMode:        "demux_stream",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			SourceCodec:      "h264",
+		}, bytes.NewReader([]byte("in-2")), func(r io.Reader) (bool, error) {
+			b, rerr := io.ReadAll(r)
+			secondOut = b
+			return false, rerr
+		})
+		if err2 != nil {
+			t.Fatalf("second concurrent RunJob should wait and succeed on warm pool, got: %v", err2)
+		}
+		if string(secondOut) != "OUT:fast-2:burst:2" {
+			t.Fatalf("secondOut = %q, want %q", string(secondOut), "OUT:fast-2:burst:2")
+		}
+		if err1 := <-firstDone; err1 != nil {
+			t.Fatalf("first RunJob failed: %v", err1)
+		}
+
+		st := pool.Stats()
+		if st.JobsServed != 2 || st.FallbackJobs != 0 {
+			t.Fatalf("expected 2 warm jobs and 0 fallbacks, got %+v", st)
+		}
+	})
+
+	t.Run("short AcquireWait falls back when single helper stays busy", func(t *testing.T) {
+		pool := newSingleSlotPool(t, 20*time.Millisecond)
+
+		firstDone := make(chan error, 1)
+		go func() {
+			firstDone <- pool.RunJob(context.Background(), helperwire.JobStartPayload{
+				JobID:            "slow-80ms-2",
+				StreamKey:        "burst:3",
+				Mode:             "window_cmaf",
+				InputMode:        "demux_stream",
+				VideoStreamIndex: 0,
+				AudioStreamIndex: -1,
+				VideoCodec:       "h264",
+				SourceCodec:      "h264",
+			}, bytes.NewReader([]byte("in-3")), func(r io.Reader) (bool, error) {
+				_, rerr := io.ReadAll(r)
+				return false, rerr
+			})
+		}()
+
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if pool.Stats().Busy == 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		err2 := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+			JobID:            "fast-timeout",
+			StreamKey:        "burst:4",
+			Mode:             "window_cmaf",
+			InputMode:        "demux_stream",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			SourceCodec:      "h264",
+		}, bytes.NewReader([]byte("in-4")), func(r io.Reader) (bool, error) {
+			_, rerr := io.ReadAll(r)
+			return false, rerr
+		})
+		if !errors.Is(err2, ErrFallbackRequired) {
+			t.Fatalf("expected ErrFallbackRequired with 20ms AcquireWait, got: %v", err2)
+		}
+		if err1 := <-firstDone; err1 != nil {
+			t.Fatalf("first RunJob failed: %v", err1)
+		}
+		if st := pool.Stats(); st.FallbackJobs != 1 || st.JobsServed != 1 {
+			t.Fatalf("expected 1 served and 1 fallback, got %+v", st)
+		}
+	})
+}
+
+func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
+	baseInterlaced := helperwire.JobStartPayload{
+		Mode:             "window_cmaf",
+		VideoCodec:       "h264",
+		SourceCodec:      "h264",
+		SourceBitDepth:   8,
+		TargetBitDepth:   8,
+		SourceInterlaced: true,
+		AudioStreamIndex: -1,
+	}
+
+	cases := []struct {
+		name    string
+		payload helperwire.JobStartPayload
+		hw      ffmpeg.HardwareMatrix
+		ready   *helperwire.ReadyPayload
+		want    bool
+	}{
+		{
+			name:    "interlaced software",
+			payload: baseInterlaced,
+			hw:      ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			want:    true,
+		},
+		{
+			name:    "interlaced vaapi without external filter graph",
+			payload: baseInterlaced,
+			hw:      testVAAPIMatrix(false),
+			ready:   &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVAAPI, HWContextWarm: true},
+			want:    true,
+		},
+		{
+			name: "interlaced vaapi rejected when external filter graph has yadif",
+			payload: func() helperwire.JobStartPayload {
+				p := baseInterlaced
+				p.FilterGraph = "yadif=0:-1:1"
+				return p
+			}(),
+			hw:   testVAAPIMatrix(false),
+			want: false,
+		},
+		{
+			name: "interlaced cuda",
+			payload: func() helperwire.JobStartPayload {
+				p := baseInterlaced
+				p.DecodeBackend = ffmpeg.BackendCUDA
+				p.FilterBackend = ffmpeg.BackendCUDA
+				p.EncodeBackend = ffmpeg.BackendNVENC
+				return p
+			}(),
+			hw:    ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendCUDA},
+			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendCUDA, HWContextWarm: true},
+			want:  true,
+		},
+		{
+			name: "interlaced qsv",
+			payload: func() helperwire.JobStartPayload {
+				p := baseInterlaced
+				p.DecodeBackend = ffmpeg.BackendQSV
+				p.FilterBackend = ffmpeg.BackendQSV
+				p.EncodeBackend = ffmpeg.BackendQSV
+				return p
+			}(),
+			hw:    ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendQSV},
+			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendQSV, HWContextWarm: true},
+			want:  true,
+		},
+		{
+			name: "interlaced videotoolbox h264",
+			payload: func() helperwire.JobStartPayload {
+				p := baseInterlaced
+				p.DecodeBackend = "videotoolbox"
+				p.EncodeBackend = "videotoolbox"
+				return p
+			}(),
+			hw:    ffmpeg.HardwareMatrix{Backend: "videotoolbox"},
+			ready: &helperwire.ReadyPayload{HWBackend: "videotoolbox", HWContextWarm: true},
+			want:  true,
+		},
+		{
+			name: "progressive videotoolbox hevc",
+			payload: helperwire.JobStartPayload{
+				Mode:             "window_cmaf",
+				VideoCodec:       "hevc",
+				SourceCodec:      "hevc",
+				DecodeBackend:    "videotoolbox",
+				EncodeBackend:    "videotoolbox",
+				AudioStreamIndex: -1,
+			},
+			hw:    ffmpeg.HardwareMatrix{Backend: "videotoolbox"},
+			ready: &helperwire.ReadyPayload{HWBackend: "videotoolbox", HWContextWarm: true},
+			want:  true,
+		},
+		{
+			name: "videotoolbox av1 unsupported",
+			payload: helperwire.JobStartPayload{
+				Mode:             "window_cmaf",
+				VideoCodec:       "av1",
+				SourceCodec:      "h264",
+				EncodeBackend:    "videotoolbox",
+				AudioStreamIndex: -1,
+			},
+			hw:   ffmpeg.HardwareMatrix{Backend: "videotoolbox"},
+			want: false,
+		},
+		{
+			name: "videotoolbox backend mismatch with vaapi helper",
+			payload: helperwire.JobStartPayload{
+				Mode:             "window_cmaf",
+				VideoCodec:       "h264",
+				SourceCodec:      "h264",
+				EncodeBackend:    "videotoolbox",
+				AudioStreamIndex: -1,
+			},
+			hw:    ffmpeg.HardwareMatrix{Backend: "videotoolbox"},
+			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVAAPI, HWContextWarm: true},
+			want:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := HelperSupportsJob(tc.payload, tc.hw, tc.ready)
+			if got != tc.want {
+				t.Fatalf("HelperSupportsJob = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
