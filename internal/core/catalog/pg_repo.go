@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -151,7 +153,19 @@ const (
 	gridCheckpointMinOffset = 256
 	gridCheckpointStride    = 256
 	gridCheckpointMaxKeys   = 64
+
+	homeLatestCacheMaxKeys = 64
+	homeLatestCacheTTL     = 30 * time.Second
 )
+
+type homeLatestCacheEntry struct {
+	version       int64
+	items         []ItemSummary
+	itemIDs       []int64
+	hasContainers bool
+	hasSeries     bool
+	cachedAt      time.Time
+}
 
 type gridCheckpointKey struct {
 	libraryID int64
@@ -190,6 +204,9 @@ type PGRepository struct {
 	gridCheckpoints  map[gridCheckpointKey]*gridCheckpointSet
 	gridFlightMu     sync.Mutex
 	gridFlights      map[gridCheckpointKey]*gridCheckpointFlight
+
+	homeLatestMu    sync.RWMutex
+	homeLatestCache map[string]*homeLatestCacheEntry
 }
 
 // NewPGRepository constructs a PostgreSQL 17 catalog repository using pool.
@@ -1507,6 +1524,65 @@ func buildLibraryFallbackQuery(
 	return selectSQL, args
 }
 
+func homeLatestCacheKey(sortedLibs []int64, limit int) string {
+	var b strings.Builder
+	for i, id := range sortedLibs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(id, 10))
+	}
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(limit))
+	return b.String()
+}
+
+func (r *PGRepository) getHomeLatestCache(key string) *homeLatestCacheEntry {
+	r.homeLatestMu.RLock()
+	defer r.homeLatestMu.RUnlock()
+	if r.homeLatestCache == nil {
+		return nil
+	}
+	entry := r.homeLatestCache[key]
+	if entry == nil || time.Since(entry.cachedAt) >= homeLatestCacheTTL {
+		return nil
+	}
+	return entry
+}
+
+func (r *PGRepository) storeHomeLatestCache(key string, version int64, items []ItemSummary, hasSeries bool) {
+	staticItems := make([]ItemSummary, len(items))
+	ids := make([]int64, len(items))
+	hasContainers := false
+	for i, it := range items {
+		it.UserState = UserItemSummary{}
+		staticItems[i] = it
+		ids[i] = it.ID
+		if it.Kind.IsContainer() {
+			hasContainers = true
+		}
+	}
+	entry := &homeLatestCacheEntry{
+		version:       version,
+		items:         staticItems,
+		itemIDs:       ids,
+		hasContainers: hasContainers,
+		hasSeries:     hasSeries,
+		cachedAt:      time.Now(),
+	}
+	r.homeLatestMu.Lock()
+	defer r.homeLatestMu.Unlock()
+	if r.homeLatestCache == nil {
+		r.homeLatestCache = make(map[string]*homeLatestCacheEntry)
+	}
+	if len(r.homeLatestCache) >= homeLatestCacheMaxKeys {
+		if _, exists := r.homeLatestCache[key]; !exists {
+			clear(r.homeLatestCache)
+		}
+	}
+	r.homeLatestCache[key] = entry
+}
+
 // QueryHomeFallback serves Home Resume, NextUp, and Latest sections directly from
 // PostgreSQL 17 for degraded or unloaded libraries while enforcing UserAccess RBAC.
 func (r *PGRepository) QueryHomeFallback(
@@ -1531,18 +1607,66 @@ func (r *PGRepository) QueryHomeFallback(
 	if len(allowedLibs) == 0 {
 		return nil, nil, nil, nil
 	}
+	slices.Sort(allowedLibs)
 
-	// Pipeline Resume, NextUp, and Latest in a single pgx.Batch (1 RTT instead of 3).
+	canCacheLatest := !access.HasItemFilters()
+	var (
+		cacheKey     string
+		cachedLatest *homeLatestCacheEntry
+	)
+	if canCacheLatest {
+		cacheKey = homeLatestCacheKey(allowedLibs, limit)
+		if entry := r.getHomeLatestCache(cacheKey); entry != nil && !entry.hasContainers {
+			cachedLatest = entry
+		}
+	}
+
+	// Pipeline Resume, NextUp (skipped when MVCC-verified library_item_counts
+	// proves zero series exist in allowedLibs), and Latest (or MVCC-verified
+	// Latest user-state hydration) in a single pgx.Batch (1 RTT).
 	batch := &pgx.Batch{}
 	hasUser := access.UserID != 0
+	useLatestFastPath := cachedLatest != nil
+	runNextUpInBatch := hasUser && (!useLatestFastPath || cachedLatest.hasSeries)
+
 	if hasUser {
 		resumeSQL, resumeArgs := buildHomeResumeQuery(access, allowedLibs, limit)
 		batch.Queue(resumeSQL, resumeArgs...)
-		nextSQL, nextArgs := buildHomeNextUpQuery(access, allowedLibs, limit)
-		batch.Queue(nextSQL, nextArgs...)
+		if runNextUpInBatch {
+			nextSQL, nextArgs := buildHomeNextUpQuery(access, allowedLibs, limit)
+			batch.Queue(nextSQL, nextArgs...)
+		}
 	}
-	latestSQL, latestArgs := buildHomeLatestQuery(access, allowedLibs, limit)
-	batch.Queue(latestSQL, latestArgs...)
+
+	const latestVersionHydrateSQL = `
+		SELECT
+			(SELECT COALESCE(SUM(grid_version), 0)::bigint FROM library_grid_versions WHERE library_id = ANY($1::bigint[])) AS cur_ver,
+			uis.item_id,
+			uis.watched,
+			uis.position_ms,
+			uis.play_count,
+			uis.favorite,
+			uis.last_played_at
+		FROM (SELECT 1) _anchor
+		LEFT JOIN user_item_state uis ON uis.user_id = $2 AND uis.item_id = ANY($3::bigint[])`
+	const latestVersionAndSeriesSQL = `
+		SELECT
+			COALESCE((SELECT SUM(grid_version) FROM library_grid_versions WHERE library_id = ANY($1::bigint[])), 0)::bigint,
+			COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = ANY($1::bigint[]) AND kind = 'series'), 0)::int`
+
+	if useLatestFastPath {
+		if hasUser && len(cachedLatest.itemIDs) > 0 {
+			batch.Queue(latestVersionHydrateSQL, allowedLibs, access.UserID, cachedLatest.itemIDs)
+		} else {
+			batch.Queue(latestVersionAndSeriesSQL, allowedLibs)
+		}
+	} else {
+		latestSQL, latestArgs := buildHomeLatestQuery(access, allowedLibs, limit)
+		batch.Queue(latestSQL, latestArgs...)
+		if canCacheLatest {
+			batch.Queue(latestVersionAndSeriesSQL, allowedLibs)
+		}
+	}
 
 	br := r.pool.SendBatch(ctx, batch)
 	defer func() { _ = br.Close() }()
@@ -1572,18 +1696,134 @@ func (r *PGRepository) QueryHomeFallback(
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		nextUp, err = scanRows("next up")
+		if runNextUpInBatch {
+			nextUp, err = scanRows("next up")
+			if err != nil {
+				return nil, nil, nil, err
+			}
+		}
+	}
+
+	needLatestRefetch := false
+	if useLatestFastPath {
+		if hasUser && len(cachedLatest.itemIDs) > 0 {
+			rows, err := br.Query()
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("catalog: home fallback latest hydrate: %w", err)
+			}
+			var (
+				curVer int64
+				states map[int64]UserItemSummary
+			)
+			for rows.Next() {
+				var (
+					ver        int64
+					itemID     *int64
+					watched    *bool
+					posMS      *int64
+					playCount  *int32
+					favorite   *bool
+					lastPlayed *time.Time
+				)
+				if err := rows.Scan(&ver, &itemID, &watched, &posMS, &playCount, &favorite, &lastPlayed); err != nil {
+					rows.Close()
+					return nil, nil, nil, fmt.Errorf("catalog: scan home fallback latest hydrate: %w", err)
+				}
+				curVer = ver
+				if itemID != nil {
+					if states == nil {
+						states = make(map[int64]UserItemSummary, len(cachedLatest.itemIDs))
+					}
+					var st UserItemSummary
+					if watched != nil {
+						st.Watched = *watched
+					}
+					if posMS != nil {
+						st.PositionMS = *posMS
+					}
+					if playCount != nil {
+						st.PlayCount = *playCount
+					}
+					if favorite != nil {
+						st.Favorite = *favorite
+					}
+					if lastPlayed != nil {
+						st.LastPlayedUnix = lastPlayed.UTC().UnixMilli()
+					}
+					states[*itemID] = st
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, nil, nil, err
+			}
+			rows.Close()
+			if curVer == cachedLatest.version {
+				latest = make([]ItemSummary, len(cachedLatest.items))
+				copy(latest, cachedLatest.items)
+				for i := range latest {
+					if st, ok := states[latest[i].ID]; ok {
+						latest[i].UserState = st
+					}
+				}
+			} else {
+				needLatestRefetch = true
+			}
+		} else {
+			var (
+				curVer      int64
+				seriesCount int
+			)
+			if err := br.QueryRow().Scan(&curVer, &seriesCount); err != nil {
+				return nil, nil, nil, fmt.Errorf("catalog: home fallback latest version: %w", err)
+			}
+			if curVer == cachedLatest.version {
+				latest = make([]ItemSummary, len(cachedLatest.items))
+				copy(latest, cachedLatest.items)
+			} else {
+				needLatestRefetch = true
+			}
+		}
+	} else {
+		latest, err = scanRows("latest")
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		if canCacheLatest {
+			var (
+				curVer      int64
+				seriesCount int
+			)
+			if err := br.QueryRow().Scan(&curVer, &seriesCount); err == nil {
+				r.storeHomeLatestCache(cacheKey, curVer, latest, seriesCount > 0)
+			}
+		}
 	}
-	latest, err = scanRows("latest")
-	if err != nil {
-		return nil, nil, nil, err
-	}
+
 	if err := br.Close(); err != nil {
 		return nil, nil, nil, fmt.Errorf("catalog: home fallback batch close: %w", err)
 	}
+
+	if needLatestRefetch {
+		latest, err = r.queryHomeLatest(ctx, access, allowedLibs, limit)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		var (
+			freshVer    int64
+			seriesCount int
+		)
+		if verErr := r.pool.QueryRow(ctx, latestVersionAndSeriesSQL, allowedLibs).Scan(&freshVer, &seriesCount); verErr == nil {
+			r.storeHomeLatestCache(cacheKey, freshVer, latest, seriesCount > 0)
+			if hasUser && !runNextUpInBatch && seriesCount > 0 {
+				nextUp, err = r.queryHomeNextUp(ctx, access, allowedLibs, limit)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+			}
+		}
+	}
+
 	return resume, nextUp, latest, nil
 }
 
@@ -1689,13 +1929,17 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		p := addArg(blockedTags)
 		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
-	prefilterLimit := max(limit*4, 64)
-	if prefilterLimit > 256 {
-		prefilterLimit = 256
+	prefilterLimit := max(limit*2, 32)
+	if prefilterLimit > 128 {
+		prefilterLimit = 128
 	}
 	prefilterArg := addArg(prefilterLimit)
 	limitArg := addArg(limit)
 
+	// Materialize a small ordered prefix from user_item_state_resume_ordered_idx
+	// (zero sort, immune to PG17 generic-plan join reordering against catalog_items),
+	// then probe catalog_items_pkey via LATERAL and project ci columns directly so
+	// PG17 stops at LIMIT matching items with zero duplicate PK re-lookups.
 	selectSQL := fmt.Sprintf(`
 		WITH user_resume AS MATERIALIZED (
 			SELECT item_id, watched, position_ms, play_count, favorite, last_played_at
@@ -1706,30 +1950,82 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 			ORDER BY last_played_at DESC NULLS LAST, item_id DESC
 			LIMIT %s
 		),
-		page AS (
+		page_raw AS (
 			SELECT
-				ci.id, uis.watched, uis.position_ms, uis.play_count, uis.favorite, uis.last_played_at,
-				ROW_NUMBER() OVER (ORDER BY uis.last_played_at DESC NULLS LAST, ci.id DESC) AS rn
+				ci.id,
+				ci.library_id,
+				ci.kind,
+				ci.title,
+				ci.sort_title,
+				ci.original_title,
+				ci.release_year,
+				ci.premiere_date,
+				ci.parental_rating,
+				ci.community_rating,
+				ci.added_at,
+				uis.watched,
+				uis.position_ms,
+				uis.play_count,
+				uis.favorite,
+				uis.last_played_at
 			FROM user_resume uis
 			CROSS JOIN LATERAL (
-				SELECT ci.id
+				SELECT
+					ci.id,
+					ci.library_id,
+					ci.kind,
+					ci.title,
+					ci.sort_title,
+					ci.original_title,
+					ci.release_year,
+					ci.premiere_date,
+					ci.parental_rating,
+					ci.community_rating,
+					ci.added_at
 				FROM catalog_items ci
 				%s
 				WHERE ci.id = uis.item_id
 				  AND %s
 				LIMIT 1
 			) ci
-			ORDER BY uis.last_played_at DESC NULLS LAST, ci.id DESC
 			LIMIT %s
 		),
+		page AS (
+			SELECT *, ROW_NUMBER() OVER () AS rn
+			FROM page_raw
+		),
 		%s
-		SELECT `+itemSummarySelectCols+`, p.watched, p.position_ms, p.play_count, p.favorite, p.last_played_at, `+noRollupSelectColsSQL+`
+		SELECT
+			p.id,
+			p.library_id,
+			p.kind,
+			p.title,
+			p.sort_title,
+			p.original_title,
+			p.release_year,
+			p.premiere_date,
+			p.parental_rating,
+			p.community_rating,
+			p.added_at,
+			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
+			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+			COALESCE(dur.duration_ms, 0) AS duration_ms,
+			co.series_id,
+			co.parent_id,
+			co.group_num,
+			co.item_num,
+			COALESCE(cm.tags, '{}'::text[]) AS tags,
+			p.watched,
+			p.position_ms,
+			p.play_count,
+			p.favorite,
+			p.last_played_at,
+			`+noRollupSelectColsSQL+`
 		FROM page p
-		JOIN catalog_items ci ON ci.id = p.id
-		JOIN libraries l ON l.id = ci.library_id
-		LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
-		LEFT JOIN page_durations dur ON dur.item_id = ci.id
+		JOIN libraries l ON l.id = p.library_id
+		LEFT JOIN catalog_orderings co ON co.item_id = p.id AND co.scheme = l.default_ordering_scheme
+		LEFT JOIN catalog_metadata cm ON cm.item_id = p.id
+		LEFT JOIN page_durations dur ON dur.item_id = p.id
 		ORDER BY p.rn ASC
 	`, userArg, prefilterArg, pageMetaJoin, strings.Join(conds, " AND "), limitArg, pageDurationsCTE)
 	return selectSQL, args

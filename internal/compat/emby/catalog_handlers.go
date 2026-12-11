@@ -529,7 +529,11 @@ func (a *Adapter) handleUserItemsResume(w http.ResponseWriter, r *http.Request) 
 	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
-	resumeItems, err := a.catalog.HomeResume(r.Context(), access, max(startIndex+limit, 100))
+	fetchLimit := startIndex + limit + 1
+	if parentID > 0 || len(kinds) > 0 {
+		fetchLimit = max(fetchLimit, 100)
+	}
+	resumeItems, err := a.catalog.HomeResume(r.Context(), access, fetchLimit)
 	if err != nil {
 		writeCatalogError(w, err)
 		return

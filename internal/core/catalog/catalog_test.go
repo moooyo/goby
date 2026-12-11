@@ -3836,3 +3836,27 @@ func TestBuildLibraryFallbackAnchoredQueryAndOuterRowNumber(t *testing.T) {
 		t.Fatalf("expected DESC AddedAt keyset comparison '<' in anchored SQL:\n%s", descSQL)
 	}
 }
+
+func TestBuildHomeResumeQueryStreamsOrderedPrefixWithoutDuplicatePKLookup(t *testing.T) {
+	acc := UserAccess{UserID: 7, AllowedLibraries: map[int64]struct{}{1: {}}}
+	sqlText, args := buildHomeResumeQuery(acc, []int64{1}, 20)
+	for _, must := range []string{
+		"WITH user_resume AS MATERIALIZED (",
+		"ORDER BY last_played_at DESC NULLS LAST, item_id DESC",
+		"CROSS JOIN LATERAL (",
+		"ROW_NUMBER() OVER () AS rn",
+	} {
+		if !strings.Contains(sqlText, must) {
+			t.Fatalf("expected %q in ordered home resume SQL:\n%s", must, sqlText)
+		}
+	}
+	if strings.Contains(sqlText, "JOIN catalog_items ci ON ci.id = p.id") {
+		t.Fatalf("home resume query should not perform a duplicate catalog_items PK re-lookup:\n%s", sqlText)
+	}
+	if len(args) != 4 {
+		t.Fatalf("expected 4 args (user, libs, prefilter, limit), got %d (%#v)", len(args), args)
+	}
+	if got := homeLatestCacheKey([]int64{1, 3}, 20); got != "1,3|20" {
+		t.Fatalf("unexpected homeLatestCacheKey: %q", got)
+	}
+}

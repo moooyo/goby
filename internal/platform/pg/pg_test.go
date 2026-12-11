@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 16 {
-		t.Fatalf("expected 16 migrations (v1..v16), got %d", len(migrations))
+	if len(migrations) != 17 {
+		t.Fatalf("expected 17 migrations (v1..v17), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -72,6 +72,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[16].Name != "0016_step3c_grid_versions.sql" {
 		t.Fatalf("unexpected v16 migration name %q", byVersion[16].Name)
 	}
+	if byVersion[17].Name != "0017_step3d_home_resume_ordered_index.sql" {
+		t.Fatalf("unexpected v17 migration name %q", byVersion[17].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -89,6 +92,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV14 := byVersion[14].SQL
 	sqlV15 := byVersion[15].SQL
 	sqlV16 := byVersion[16].SQL
+	sqlV17 := byVersion[17].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -378,6 +382,18 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	} {
 		if !strings.Contains(sqlV16, mustContain) {
 			t.Errorf("migration v16 missing required clause %q", mustContain)
+		}
+	}
+
+	// Verify Step 3d ordered Home Resume partial index in v17.
+	for _, mustContain := range []string{
+		"CREATE INDEX IF NOT EXISTS user_item_state_resume_ordered_idx",
+		"ON user_item_state (user_id, last_played_at DESC NULLS LAST, item_id DESC)",
+		"WHERE position_ms > 0 AND NOT watched",
+		"DROP INDEX IF EXISTS user_item_state_resume_idx",
+	} {
+		if !strings.Contains(sqlV17, mustContain) {
+			t.Errorf("migration v17 missing required clause %q", mustContain)
 		}
 	}
 	if nonIdempotentIdx.MatchString(sqlV15) {
