@@ -4,7 +4,7 @@ Goby is a high-performance, protocol-neutral Linux media server written in Go (w
 
 ## Architecture
 
-- [Clean-Room Architecture Specification (RFC v1.3)](docs/architecture/clean-room-architecture-rfc.md)
+- [Clean-Room Architecture Specification (RFC v1.4)](docs/architecture/clean-room-architecture-rfc.md)
 - [Clean-Room PostgreSQL 17 & FFmpeg Scale Benchmarks](docs/benchmarks/clean-room-scale-benchmark.md)
 - [Native API v1 & MediaPlane v1 OpenAPI](docs/api/v1-openapi.yaml)
 - [Admin API v1 OpenAPI](docs/api/admin-v1-openapi.yaml)

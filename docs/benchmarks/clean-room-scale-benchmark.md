@@ -242,6 +242,54 @@ Verified on `homelab-pve` (`/dev/dri/renderD128`, render GID `993`, Debian Trixi
 | **4K HDR10 (PQ) Vulkan `libplacebo` → 1080p SDR** (`5` seeks) | med `743 ms` | med `392 ms` | med **`148 ms`** (**`min 43 ms`**, `avg 134 ms`) | **`5.02×` vs 4s C11** / **`2.65×` vs 2s C11** |
 | **4-Concurrency Remote `goby-worker` + In-Flight Coalescing** | wall `614 ms` | — | wall **`567 ms`** (`0` err, `sched_coalesced=6`, `3` entries) | Zero leaked processes, zero `429` |
 
+---
+
+## 10. Post-Wave 0–4 Scale Benchmarks, Head-to-Head Official Emby `4.10.3.0` Comparison & Dual-Socket Rust GPU Verification
+
+Measured on `test-env` (`12` x86_64 CPU cores, Linux `6.12`, Go `1.27.4`, real `postgres:17-bookworm`, real `ffmpeg 7.1.5`, local `ext4` synthetic fixtures only, **zero NAS access**, **zero GPU load on `homelab-pve`**) after landing all 5 refactoring waves (Wave 0–4, migrations `0001`–`0010`, `main` `da295c50`).
+
+### 10A. Four Core Scale Benchmarks (`TestPG17ScaleBenchmarks`, Real 8s AV1+AAC MP4s)
+
+| Workload (`test-env`, real PG17, `0` errors, per-request JSON access logs enabled) | Post-P0 & P1 Baseline (Section 8A) | **Post-Wave 0–4 Measured** | Delta / Notes |
+| --- | ---: | ---: | --- |
+| **1A. 10,000-Item Mixed Cold Scan** (`2.5k` Movies + `7.5k` TV Episodes, real 8s MP4 + `pf1:` + `sidecar_digest`) | `2.131 s` (`4,692.6 files/s`) | **`2.409 s`** (**`4,151.2 files/s`**, `native=10,000`, `fallback=0`) | 100% pure-Go probing with `sidecar_digest` + `0001`–`0010` schema |
+| **1B. 10,000-Item Warm No-Change Rescan** (`0` changes, `0` probes) | `0.091 s` (`109,348 files/s`) | **`0.071 s`** (**`139,985 files/s`**, `0` probes) | **`+28.0%` faster** warm scan |
+| **2A. 50k-Item × 5,000-User Emby Home + Grid Mix** (`100` workers) | `49,457.4 rps` (`p50 1.39 ms`, `p99 8.65 ms`) | **`47,615.2 rps`** (`p50 1.34 ms`, `p99 8.85 ms`) | Unified 4-tier memory budget + per-library bitsets + `deltaOverlay` |
+| **2B. 50k-Item × 5,000-User Native `/api/v1/home` + CJK Search** (`100` workers) | `23,097.3 rps` (`p50 3.28 ms`, `p99 18.01 ms`) | **`24,851.8 rps`** (`p50 3.14 ms`, **`p99 15.11 ms`**) | **`+7.6%` RPS**, **`-16.1%` p99** |
+| **3. 100-Concurrency Pure-Go CMAF Remux Delivery** (`?ticket=` + `PlaybackGrant` + `auth_gen`) | `49,272.7 rps` (`p50 1.08 ms`, `p99 7.77 ms`) | **`70,187.1 rps`** (**`p50 0.92 ms`**, **`p99 5.75 ms`**) | **`+42.4%` RPS**, **`-26.0%` p99** (64-shard zero-copy `RingStore`) |
+| **4. 100-Concurrency Continuous Seek + Go Heap** (`Progress` + CMAF jump) | `72,900.3 rps` (`p50 0.89 ms`), `54.7 MiB` heap | **`89,286.0 rps`** (**`p50 0.77 ms`**, **`p99 5.48 ms`**, `0` err), **`46.5 MiB` heap** | **`+22.5%` RPS**, **`-15.0%` `HeapAlloc`** across 50k items + 5k users |
+
+### 10B. 100,000-Item CQRS Microbenchmarks & Real Browser E2E (`test-env`)
+
+- **100k Single-Library Footprint (`TestCatalog100kMemoryFootprint`)**: **`37.63 MiB`** (`Core = 23.77 MiB`, `Search = 13.86 MiB`, `Loaded=1, CoreOnly=0, Degraded=0`).
+- **Microbenchmarks (`BenchmarkCatalog100kItems10kUsers`)**: `EulerSeriesSummary` **`260.8 ns/op`** (`80 B/op`), `HomeWarmSeriesCache` **`4.14 µs/op`**, `BrowseLibrary` **`5.39 µs/op`**, `SearchSingleChar100k` **`6.91 µs/op`** (O(log N + K) prefix lookup replacing 100k linear scan), `SearchEN` **`61.46 µs/op`**, `SearchFuzzyCommonBigrams100k` **`514.4 µs/op`** (bounded high-frequency bigrams).
+- **Real Headless Chromium + `hls.js` Playback E2E (`./scripts/run-browser-playback-e2e.sh`)**: **4/4 PASS** in **`18.6 s`** (verifying track-decoupled Tier 3 HLS random-seek continuity, live quality switching `Auto <-> 480p`, live sidecar subtitle switching `EN SRT -> ZH VTT -> Off`, and standalone native SPA with zero `/emby/` or `/admin/v1/` calls).
+
+### 10C. Head-to-Head Benchmark: Goby (Post-Wave 0–4) vs. Official Emby Server `4.10.3.0` (`test-env`, CPU/ext4 Only)
+
+Measured sequentially on the identical idle `test-env` host (`12` cores, Linux `6.12`, local `ext4`, **zero NAS access**, **zero GPU transcode**), over **2,000 distinct real 1080p 24fps AV1+AAC MP4 movies** (`~3.01 MB` each, `~6 GB` total), using the exact same 100-concurrency Go Emby HTTP/1.1 load generator (`5 s` per workload after `500 ms` warmup, `0` errors), direct loopback (`127.0.0.1:8096`, Emby `--network host`), and internet metadata fetchers disabled on both servers:
+
+| Workload (`test-env`, 2,000 real 1080p MP4 movies, 100 workers, `0` errors) | Official Emby `4.10.3.0` | **Goby (Post-Wave 0–4) + PG17** | Goby vs. Official Emby |
+| --- | ---: | ---: | ---: |
+| **Cold Scan (`2,000` real 1080p MP4 files)** | `19.328 s` (`103.5 files/s`) | **`0.875 s`** (**`2,284.8 files/s`**, `2,000/2,000` native) | **`22.1×` faster** |
+| **Warm No-Change Rescan (`2,000` files)** | `461.8 ms` | **`88.1 ms`** | **`5.2×` faster** |
+| **Home + Paginated Grid Browse** (`Views` + `Latest` + `Resume` + `Items`) | `1,456.0 rps` (`p50 64.22 ms`, `p99 125.61 ms`) | **`34,527.0 rps`** (**`p50 1.06 ms`**, **`p99 17.43 ms`**) | **`23.7×` RPS** (`60.6×` lower p50) |
+| **`PlaybackInfo` Negotiation** (`POST /emby/Items/{id}/PlaybackInfo`) | `5,959.1 rps` (`p50 15.86 ms`, `p99 29.73 ms`) | **`72,788.0 rps`** (**`p50 0.67 ms`**, **`p99 7.61 ms`**) | **`12.2×` RPS** (`23.7×` lower p50) |
+| **Direct Stream 64 KiB Range 206** (`sendfile(2)` zero-copy) | `6,167.2 rps` (`p50 15.70 ms`, `p99 30.75 ms`) | **`74,028.8 rps`** (**`p50 0.75 ms`**, **`p99 7.34 ms`**) | **`12.0×` RPS** (`20.9×` lower p50) |
+| **Continuous Seek** (`50% Progress` + `50% Range 206`) | `3,833.3 rps` (`p50 25.24 ms`, `p99 46.99 ms`) | **`73,461.2 rps`** (**`p50 0.80 ms`**, **`p99 6.47 ms`**) | **`19.2×` RPS** (`31.6×` lower p50) |
+| **Peak CPU Utilization** | `615.5%` (single process) | **`303.0%`** (`goby`) + `37.0%` (`pg17`) = **`340.0%`** | **`-44.8%` total CPU** at `12×–23.7×` RPS |
+| **Post-Load Memory Footprint (RSS)** | `244.1 MiB` (Emby + SQLite) | **`44.0 MiB`** (`goby`) + `87.5 MiB` (`pg17`) = **`131.5 MiB`** | **`-46.1%` total RSS** (`goby` is `1/5.5` of Emby) |
+
+### 10D. Targeted Single-Run Dual-Socket Rust GPU Helper Verification (`homelab-pve`)
+
+Verified on `homelab-pve` (`/dev/dri/renderD128`, render GID `993`, hardened `--read-only` + `seccomp.amd.json` + non-root `10001:10001`, **zero NAS access**) for the Wave 2 dual Unix Domain Socket (`--ctrl-sock` / `--data-sock`) Rust `goby-gpu-helper` with `stream_key`-scoped `AVFilterGraph` reuse and static IDR decode probes (now detecting `vp9` 10-bit hardware decode alongside H.264/HEVC/AV1):
+
+- **All 3 Suites PASS (`3/3`)**: single resident Rust helper PID (`918`) served all 20 consecutive seeks across 4 distinct `StreamKey`s with **`0` fallbacks** and **`0` respawns** (`YAVG=154.204`, zero leaked HDR metadata).
+- **1080p H.264 → 720p VA-API**: med **`48 ms`** (`3.01×` vs CLI `145 ms`).
+- **4K HEVC 10-bit SDR → 1080p VA-API**: med **`95 ms`** (`2.50×` vs CLI `238 ms`).
+- **4K HDR10 (PQ) Vulkan `libplacebo` → 1080p SDR (`4s` grid, same-stream `StreamKey`)**: med **`150 ms`** (**`min 42 ms`**, `avg 131 ms`, **`3.07×` vs cold CLI `461 ms`** / **`2.69×` vs warm CLI `404 ms`**).
+- **4K HDR10 (PQ) (`2s` short grid, same-stream `StreamKey`)**: med **`149 ms`** (**`min 42 ms`**, **`3.10×` vs cold CLI**).
+
 
 
 
