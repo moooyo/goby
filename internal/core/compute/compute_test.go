@@ -4657,6 +4657,210 @@ func TestSchedulerPrefetchSkipsCachedPrefixAndClampsAtNextCachedIsland(t *testin
 	}
 }
 
+func TestSchedulerCrossSessionFullBatchCoalescing(t *testing.T) {
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	seg0Started := make(chan struct{}, 1)
+	releaseBatch := make(chan struct{})
+	var starts atomic.Int32
+
+	br := &gatedBatchCountingRunner{
+		batchSize: 4,
+		onRun: func(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
+			starts.Add(1)
+			start := max(req.SegmentIndex, 0)
+			if err := emit(-1, []byte("init")); err != nil {
+				return err
+			}
+			if start == 0 {
+				select {
+				case seg0Started <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseBatch:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			for i := 0; i < 4; i++ {
+				seg := start + i
+				if err := emit(seg, []byte(fmt.Sprintf("seg-%d", seg))); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+
+	sched, err := NewScheduler(br, cache, SchedulerConfig{
+		MaxPoolSlots:           4,
+		MaxForwardSkipSegments: 1,
+		SeekDebounce:           -1,
+		IdleTimeout:            -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	ctx := context.Background()
+	baseReq := SegmentRequest{
+		AssetID:        505,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "video",
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 3)
+
+	// Session A starts a 4-segment batch [0, 1, 2, 3].
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r := baseReq
+		r.SessionID = 5001
+		r.SegmentIndex = 0
+		got, err := sched.FetchSegment(ctx, r)
+		if err != nil || string(got) != "seg-0" {
+			errCh <- fmt.Errorf("sess A seg 0: got=%q err=%v", string(got), err)
+		}
+	}()
+	<-seg0Started
+
+	// Staggered Session B (seg 2) and Session C (seg 3) arrive while batch [0..3]
+	// is in flight. Both MUST coalesce onto Session A's single batch instead of
+	// launching duplicate workers, even though same-session MaxForwardSkipSegments=1.
+	for _, tc := range []struct {
+		sid int64
+		seg int
+	}{{5002, 2}, {5003, 3}} {
+		wg.Add(1)
+		go func(sid int64, seg int) {
+			defer wg.Done()
+			r := baseReq
+			r.SessionID = sid
+			r.SegmentIndex = seg
+			got, err := sched.FetchSegment(ctx, r)
+			if err != nil || string(got) != fmt.Sprintf("seg-%d", seg) {
+				errCh <- fmt.Errorf("sess %d seg %d: got=%q err=%v", sid, seg, string(got), err)
+			}
+		}(tc.sid, tc.seg)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && sched.Stats().CoalescedWaits < 2 {
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(releaseBatch)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if got := starts.Load(); got != 1 {
+		t.Fatalf("expected 1 batch transcode shared across seg 0/2/3 staggered sessions, got %d starts", got)
+	}
+	if st := sched.Stats(); st.CoalescedWaits < 2 {
+		t.Fatalf("expected CoalescedWaits >= 2, got %+v", st)
+	}
+}
+
+type gatedBatchCountingRunner struct {
+	batchSize int
+	onRun     func(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error
+}
+
+func (r *gatedBatchCountingRunner) BatchSize() int { return r.batchSize }
+
+func (r *gatedBatchCountingRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
+	return r.onRun(ctx, req, emit)
+}
+
+func TestSchedulerAcquireSlotWakesImmediatelyOnCacheFill(t *testing.T) {
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	var starts atomic.Int32
+	runner := &fnRunner{fn: func(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
+		starts.Add(1)
+		return emit(req.SegmentIndex, []byte("from-runner"))
+	}}
+
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots: 1,
+		QueueTimeout: 5 * time.Second,
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	ctx := context.Background()
+	// Hold the only pool slot for the entire test so queued waiters can NEVER win a slot.
+	releaseBlocker, err := sched.AcquireDirectSlot(ctx)
+	if err != nil {
+		t.Fatalf("AcquireDirectSlot: %v", err)
+	}
+	defer releaseBlocker()
+
+	req := SegmentRequest{
+		SessionID:      6001,
+		AssetID:        506,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "video",
+		SegmentIndex:   4,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+
+	doneCh := make(chan struct {
+		data []byte
+		err  error
+		dur  time.Duration
+	}, 1)
+	go func() {
+		t0 := time.Now()
+		data, err := sched.FetchSegment(ctx, req)
+		doneCh <- struct {
+			data []byte
+			err  error
+			dur  time.Duration
+		}{data: data, err: err, dur: time.Since(t0)}
+	}()
+
+	// Give the goroutine a moment to enter acquireSlotForSegment and wait on poolSem/cacheNotify.
+	time.Sleep(25 * time.Millisecond)
+
+	// Simulate another stream filling seg 4 into segcache and broadcasting cacheNotify.
+	if err := cache.Put(ctx, req.CacheKey(4), []byte("peer-filled-seg-4")); err != nil {
+		t.Fatalf("cache.Put: %v", err)
+	}
+	sched.mu.Lock()
+	sched.notifyCacheUpdateLocked()
+	sched.mu.Unlock()
+
+	res := <-doneCh
+	if res.err != nil || string(res.data) != "peer-filled-seg-4" {
+		t.Fatalf("queued FetchSegment = (%q, %v), want peer-filled-seg-4", string(res.data), res.err)
+	}
+	if res.dur >= time.Second {
+		t.Fatalf("expected queued waiter to wake immediately on cache fill, took %v", res.dur)
+	}
+	if starts.Load() != 0 {
+		t.Fatalf("expected 0 runner starts when woken by cache fill, got %d", starts.Load())
+	}
+}
+
 
 
 

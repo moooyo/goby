@@ -28,7 +28,7 @@ const (
 
 	defaultGridDurationMS    int64 = 4000
 	defaultMaxPoolSlots            = 8
-	defaultQueueTimeout            = 2 * time.Second
+	defaultQueueTimeout            = 8 * time.Second
 	defaultSeekDebounce            = 30 * time.Millisecond
 	defaultSeekBurstWindow         = 300 * time.Millisecond
 	defaultLookaheadSegments       = 6 // 24s lookahead on a 4s deterministic grid
@@ -499,6 +499,7 @@ type Scheduler struct {
 	mu             sync.Mutex
 	closed         bool
 	unsubPreempt   func()
+	cacheNotify    chan struct{}
 	sessions       map[sessionLaneKey]*sessionState
 	byStream       map[streamIdentity]map[*activeStream]struct{}
 	starting       map[segcache.SegmentKey]chan struct{}
@@ -572,6 +573,7 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 		baseCancel:     baseCancel,
 		poolSem:        make(chan struct{}, cfg.MaxPoolSlots),
 		prefetchSem:    make(chan struct{}, prefetchCap),
+		cacheNotify:    make(chan struct{}),
 		sessions:       make(map[sessionLaneKey]*sessionState),
 		byStream:       make(map[streamIdentity]map[*activeStream]struct{}),
 		starting:       make(map[segcache.SegmentKey]chan struct{}),
@@ -971,10 +973,38 @@ func (s *Scheduler) StreamSegment(
 		s.mu.Unlock()
 
 		if needSlot {
-			acquired, acqErr := s.acquireSlot(ctx, myGenCh)
+			cachedData, peerReady, acquired, acqErr := s.acquireSlotForSegment(ctx, myGenCh, sKey, key)
+			if cachedData != nil {
+				s.cacheHits.Add(1)
+				abortPending()
+				s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
+				s.maybePrefetchNextBatch(req, sKey)
+				if werr := writeChunk(cachedData); werr != nil {
+					return true, 0, werr
+				}
+				return true, len(cachedData), nil
+			}
+			if peerReady {
+				abortPending()
+				continue
+			}
 			if !acquired {
 				abortPending()
 				return false, 0, acqErr
+			}
+
+			// Re-check segcache immediately after winning a pool slot in case a
+			// peer filled the segment while we were queued.
+			if data, cerr := s.cache.Get(ctx, key); cerr == nil {
+				<-s.poolSem
+				s.cacheHits.Add(1)
+				abortPending()
+				s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
+				s.maybePrefetchNextBatch(req, sKey)
+				if werr := writeChunk(data); werr != nil {
+					return true, 0, werr
+				}
+				return true, len(data), nil
 			}
 
 			s.mu.Lock()
@@ -989,6 +1019,14 @@ func (s *Scheduler) StreamSegment(
 				s.mu.Unlock()
 				abortPending()
 				return false, 0, ErrPreempted
+			}
+			// Re-check covering peers after winning a pool slot so we coalesce
+			// instead of starting a duplicate encode.
+			if s.findCoveringPeerLocked(sKey, req.SegmentIndex, nil) != nil {
+				<-s.poolSem
+				s.mu.Unlock()
+				abortPending()
+				continue
 			}
 			if sess.holdsSlot {
 				<-s.poolSem
@@ -1052,6 +1090,7 @@ func (s *Scheduler) StreamSegment(
 			s.byStream[sKey] = make(map[*activeStream]struct{})
 		}
 		s.byStream[sKey][st] = struct{}{}
+		s.notifyCacheUpdateLocked()
 		if myStartCh != nil && s.starting[key] == myStartCh {
 			delete(s.starting, key)
 			close(myStartCh)
@@ -1463,6 +1502,9 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			if err := s.cache.Put(context.WithoutCancel(st.ctx), key, completeBytes); err != nil {
 				return err
 			}
+			s.mu.Lock()
+			s.notifyCacheUpdateLocked()
+			s.mu.Unlock()
 		}
 
 		seg.mu.Lock()
@@ -1881,6 +1923,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 			s.byStream[sKey] = make(map[*activeStream]struct{})
 		}
 		s.byStream[sKey][st] = struct{}{}
+		s.notifyCacheUpdateLocked()
 		s.mu.Unlock()
 
 		runErr := s.runStreamCore(st, prefetchReq)
@@ -2088,13 +2131,86 @@ func (s *Scheduler) retireObsoleteSessionLocked(sess *sessionState, targetKey st
 	}
 }
 
+func (s *Scheduler) notifyCacheUpdateLocked() {
+	if s.cacheNotify != nil {
+		close(s.cacheNotify)
+		s.cacheNotify = make(chan struct{})
+	}
+}
+
+func (s *Scheduler) cacheNotifyCh() <-chan struct{} {
+	s.mu.Lock()
+	ch := s.cacheNotify
+	s.mu.Unlock()
+	return ch
+}
+
+// acquireSlotForSegment acquires a pool slot while waking immediately if any
+// peer fills key into segcache or starts a covering stream on sKey, avoiding
+// unnecessary slot contention and 503 rejections during high-fanout bursts.
+func (s *Scheduler) acquireSlotForSegment(
+	ctx context.Context,
+	preemptCh <-chan struct{},
+	sKey streamIdentity,
+	key segcache.SegmentKey,
+) (cachedData []byte, peerReady bool, acquired bool, err error) {
+	select {
+	case s.poolSem <- struct{}{}:
+		return nil, false, true, nil
+	default:
+	}
+
+	timer := time.NewTimer(s.cfg.QueueTimeout)
+	defer timer.Stop()
+
+	for {
+		notifyCh := s.cacheNotifyCh()
+		if data, cerr := s.cache.Get(ctx, key); cerr == nil {
+			return data, false, false, nil
+		}
+		s.mu.Lock()
+		hasPeer := !s.closed && s.findCoveringPeerLocked(sKey, key.Index, nil) != nil
+		s.mu.Unlock()
+		if hasPeer {
+			return nil, true, false, nil
+		}
+
+		select {
+		case s.poolSem <- struct{}{}:
+			return nil, false, true, nil
+		case <-notifyCh:
+			continue
+		case <-preemptCh:
+			return nil, false, false, ErrPreempted
+		case <-ctx.Done():
+			return nil, false, false, ctx.Err()
+		case <-s.baseCtx.Done():
+			return nil, false, false, ErrSchedulerClosed
+		case <-timer.C:
+			if data, cerr := s.cache.Get(ctx, key); cerr == nil {
+				return data, false, false, nil
+			}
+			s.poolBusyRejects.Add(1)
+			return nil, false, false, ErrPoolBusy
+		}
+	}
+}
+
+func (s *Scheduler) crossSessionForwardSkip() int {
+	if b := s.defaultBatchSize(); b > 1 {
+		return max(s.cfg.MaxForwardSkipSegments, b-1)
+	}
+	return max(s.cfg.MaxForwardSkipSegments, min(s.cfg.LookaheadSegments, 3))
+}
+
 func (s *Scheduler) findCoveringPeerLocked(sKey streamIdentity, segIdx int, exclude *activeStream) *activeStream {
+	maxSkip := s.crossSessionForwardSkip()
 	streams := s.byStream[sKey]
 	for st := range streams {
 		if st == exclude {
 			continue
 		}
-		if st.covers(segIdx, s.cfg.MaxForwardSkipSegments) {
+		if st.covers(segIdx, maxSkip) {
 			return st
 		}
 	}
@@ -2102,11 +2218,12 @@ func (s *Scheduler) findCoveringPeerLocked(sKey streamIdentity, segIdx int, excl
 }
 
 func (s *Scheduler) findCoveringPendingStartLocked(sKey streamIdentity, segIdx int, exclude *sessionState) chan struct{} {
+	maxSkip := s.crossSessionForwardSkip()
 	for _, peerSess := range s.sessions {
 		if peerSess == exclude || peerSess.pendingStartCh == nil {
 			continue
 		}
-		if pendingStartCovers(peerSess.pendingStreamKey, peerSess.pendingStartSeg, sKey, segIdx, s.cfg.MaxForwardSkipSegments) {
+		if pendingStartCovers(peerSess.pendingStreamKey, peerSess.pendingStartSeg, sKey, segIdx, maxSkip) {
 			return peerSess.pendingStartCh
 		}
 	}

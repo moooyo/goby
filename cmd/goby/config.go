@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/metadata"
@@ -71,6 +72,7 @@ type Config struct {
 	WarmPoolDisabled       bool
 	WarmPoolSize           int
 	MaxPoolSlots           int
+	QueueTimeout           time.Duration
 	MaxJobsPerHelper       int
 	GPUCacheDir            string
 	TranscodeGridMS        int64
@@ -226,6 +228,15 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		maxPoolSlots = v
 	}
 
+	var queueTimeout time.Duration
+	if raw := strings.TrimSpace(getenv("GOBY_QUEUE_TIMEOUT")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 || d > 60*time.Second {
+			return Config{}, fmt.Errorf("config: invalid GOBY_QUEUE_TIMEOUT %q: must be duration in (0s, 60s]", raw)
+		}
+		queueTimeout = d
+	}
+
 	maxJobsPerHelper := 0
 	if raw := strings.TrimSpace(getenv("GOBY_MAX_JOBS_PER_HELPER")); raw != "" {
 		v, err := strconv.Atoi(raw)
@@ -330,6 +341,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		WarmPoolDisabled:       warmPoolDisabled,
 		WarmPoolSize:           warmPoolSize,
 		MaxPoolSlots:           maxPoolSlots,
+		QueueTimeout:           queueTimeout,
 		MaxJobsPerHelper:       maxJobsPerHelper,
 		GPUCacheDir:            strings.TrimSpace(getenv("GOBY_GPU_CACHE_DIR")),
 		TranscodeGridMS:        transcodeGridMS,
@@ -428,6 +440,9 @@ func (c Config) Validate() error {
 	}
 	if c.MaxPoolSlots < 0 || c.MaxPoolSlots > 4096 {
 		return errors.New("config: GOBY_MAX_POOL_SLOTS must be in [0, 4096]")
+	}
+	if c.QueueTimeout < 0 || c.QueueTimeout > 60*time.Second {
+		return errors.New("config: GOBY_QUEUE_TIMEOUT must be in [0s, 60s]")
 	}
 	if c.MaxJobsPerHelper < 0 {
 		return errors.New("config: GOBY_MAX_JOBS_PER_HELPER must be >= 0")

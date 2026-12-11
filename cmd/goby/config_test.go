@@ -102,6 +102,31 @@ func TestLoadConfigMaxPoolSlots(t *testing.T) {
 	}
 }
 
+func TestLoadConfigQueueTimeout(t *testing.T) {
+	cfg, err := LoadConfig(func(k string) string {
+		if k == "GOBY_QUEUE_TIMEOUT" {
+			return "12s"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("LoadConfig(GOBY_QUEUE_TIMEOUT=12s): %v", err)
+	}
+	if cfg.QueueTimeout != 12*time.Second {
+		t.Fatalf("QueueTimeout = %v, want 12s", cfg.QueueTimeout)
+	}
+	for _, raw := range []string{"0s", "-2s", "61s", "not-a-duration"} {
+		if _, err := LoadConfig(func(k string) string {
+			if k == "GOBY_QUEUE_TIMEOUT" {
+				return raw
+			}
+			return ""
+		}); err == nil {
+			t.Fatalf("expected error for GOBY_QUEUE_TIMEOUT=%q, got nil", raw)
+		}
+	}
+}
+
 func TestConfigWithDefaultsAndValidateTranscodeGridMS(t *testing.T) {
 	cfg := (Config{NodeID: "n1"}).withDefaults()
 	if cfg.TranscodeGridMS != defaultTranscodeGridMS {
