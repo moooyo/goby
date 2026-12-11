@@ -1510,6 +1510,11 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 	if seriesCap > 60 {
 		seriesCap = 60
 	}
+	prefilterSeriesCap := max(seriesCap*4, 128)
+	if prefilterSeriesCap > 256 {
+		prefilterSeriesCap = 256
+	}
+	prefilterSeriesCapArg := addArg(prefilterSeriesCap)
 	seriesCapArg := addArg(seriesCap)
 	limitArg := addArg(limit)
 
@@ -1522,68 +1527,52 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		seriesFilterSQL = " AND " + strings.Join(seriesAccessConds, " AND ")
 	}
 
-	// Force join order to drive strictly from the user's watched items via
-	// MATERIALIZED CTE (preventing catastrophic catalog_items x catalog_orderings
-	// nested loops even before autovacuum ANALYZE runs), then probe only the
-	// single next unwatched episode per series via LATERAL on catalog_orderings_series_idx.
+	// Drive directly from an Index-Only Scan on user_container_state_nextup_idx
+	// (reading at most prefilterSeriesCap series instead of scanning every watched
+	// item in user_item_state), validate series RBAC & default ordering scheme via
+	// LATERAL PK lookups (preventing catalog_items hash joins even before ANALYZE),
+	// then probe only the single next unwatched episode per series via LATERAL on
+	// catalog_orderings_series_idx.
 	selectSQL := fmt.Sprintf(`
-		WITH watched_items AS MATERIALIZED (
-			SELECT item_id, last_played_at
-			FROM user_item_state
-			WHERE user_id = %s
-			  AND watched = TRUE
-		),
-		watched_episodes AS MATERIALIZED (
+		WITH raw_last_watched AS MATERIALIZED (
 			SELECT
-				we.series_id,
-				we.scheme,
-				we.group_num,
-				we.item_num,
-				we.ep_id,
-				wi.last_played_at
-			FROM watched_items wi
-			CROSS JOIN LATERAL (
-				SELECT
-					co.series_id,
-					co.scheme,
-					co.group_num,
-					co.item_num,
-					ci.id AS ep_id
-				FROM catalog_items ci
-				JOIN libraries l ON l.id = ci.library_id
-				JOIN catalog_orderings co
-					ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-				%s
-				WHERE ci.id = wi.item_id
-				  AND ci.deleted_at IS NULL
-				  AND ci.kind = 'episode'
-				  AND ci.library_id = ANY(%s)
-				  AND co.series_id IS NOT NULL%s
-				LIMIT 1
-			) we
+				ucs.container_id AS series_id,
+				ucs.scheme,
+				ucs.last_watched_at AS series_last_played_at,
+				ucs.last_watched_group_num AS last_group_num,
+				ucs.last_watched_item_num AS last_item_num,
+				ucs.last_watched_item_id AS last_ep_id
+			FROM user_container_state ucs
+			WHERE ucs.user_id = %s
+			  AND ucs.container_kind = 'series'
+			  AND ucs.watched_count > 0
+			  AND ucs.last_watched_item_id IS NOT NULL
+			ORDER BY ucs.last_watched_at DESC NULLS LAST, ucs.container_id ASC
+			LIMIT %s
 		),
-		last_watched AS (
-			SELECT per_series.*
-			FROM (
-				SELECT DISTINCT ON (we.series_id)
-					we.series_id,
-					we.scheme,
-					we.last_played_at AS series_last_played_at,
-					we.group_num AS last_group_num,
-					we.item_num  AS last_item_num,
-					we.ep_id     AS last_ep_id
-				FROM watched_episodes we
-				ORDER BY we.series_id, we.last_played_at DESC NULLS LAST, we.group_num DESC, we.item_num DESC, we.ep_id DESC
-			) per_series
+		last_watched AS MATERIALIZED (
+			SELECT
+				lw.series_id,
+				lw.scheme,
+				lw.series_last_played_at,
+				lw.last_group_num,
+				lw.last_item_num,
+				lw.last_ep_id
+			FROM raw_last_watched lw
 			CROSS JOIN LATERAL (
 				SELECT 1
 				FROM catalog_items s
+				JOIN libraries l
+					ON l.id = s.library_id
+				   AND l.default_ordering_scheme = lw.scheme
 				%s
-				WHERE s.id = per_series.series_id
-				  AND s.deleted_at IS NULL%s
+				WHERE s.id = lw.series_id
+				  AND s.deleted_at IS NULL
+				  AND s.kind = 'series'
+				  AND s.library_id = ANY(%s)%s
 				LIMIT 1
 			) s
-			ORDER BY per_series.series_last_played_at DESC NULLS LAST, per_series.series_id ASC
+			ORDER BY lw.series_last_played_at DESC NULLS LAST, lw.series_id ASC
 			LIMIT %s
 		),
 		next_candidate AS (
@@ -1638,7 +1627,7 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC
-	`, userArg, epMetaJoin, libsArg, epFilterSQL, seriesMetaJoin, seriesFilterSQL, seriesCapArg,
+	`, userArg, prefilterSeriesCapArg, seriesMetaJoin, libsArg, seriesFilterSQL, seriesCapArg,
 		epMetaJoin, userArg, epFilterSQL, limitArg, pageDurationsCTE, userArg)
 	return selectSQL, args
 }

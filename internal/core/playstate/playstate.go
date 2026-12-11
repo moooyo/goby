@@ -978,52 +978,12 @@ const (
 			updated_at = now()
 		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
 
-	pgApplySparseContainerDeltaSQL = `
-		WITH ancestors AS (
-			SELECT DISTINCT container_id, scheme
-			FROM (
-				SELECT co.parent_id AS container_id, co.scheme
-				FROM catalog_orderings co
-				WHERE co.item_id = $2::bigint
-				  AND co.parent_id IS NOT NULL
-				UNION
-				SELECT co.series_id AS container_id, co.scheme
-				FROM catalog_orderings co
-				WHERE co.item_id = $2::bigint
-				  AND co.series_id IS NOT NULL
-			) a
-			JOIN catalog_items item_ci
-			  ON item_ci.id = $2::bigint
-			 AND item_ci.deleted_at IS NULL
-			 AND item_ci.kind IN ('movie', 'episode', 'track', 'other')
-			JOIN catalog_items ci
-			  ON ci.id = a.container_id
-			 AND ci.deleted_at IS NULL
-			ORDER BY container_id ASC, scheme ASC
-		)
-		INSERT INTO user_container_state (
-			user_id, container_id, scheme, watched_count, last_played_at, updated_at
-		)
-		SELECT
-			$1::bigint,
-			a.container_id,
-			a.scheme,
-			GREATEST(0, $3::integer),
-			$4::timestamptz,
-			now()
-		FROM ancestors a
-		WHERE $3::integer <> 0 OR $4::timestamptz IS NOT NULL
-		ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET
-			watched_count  = GREATEST(0, user_container_state.watched_count + $3::integer),
-			last_played_at = GREATEST(
-				COALESCE(user_container_state.last_played_at, '-infinity'::timestamptz),
-				COALESCE(EXCLUDED.last_played_at, '-infinity'::timestamptz)
-			),
-			updated_at     = now()`
-
 	pgRefreshContainerRollupsSQL = `
 		WITH affected_containers AS (
-			SELECT DISTINCT ancestors.container_id, ancestors.scheme
+			SELECT DISTINCT
+				ancestors.container_id,
+				ci.kind AS container_kind,
+				ancestors.scheme
 			FROM (
 				SELECT co.parent_id AS container_id, co.scheme
 				FROM catalog_orderings co
@@ -1040,46 +1000,105 @@ const (
 			 AND ci.deleted_at IS NULL
 		),
 		container_children AS (
-			SELECT DISTINCT
+			SELECT
 				ac.container_id,
 				ac.scheme,
-				child_co.item_id
+				child_co.item_id,
+				child_co.group_num,
+				child_co.item_num,
+				COALESCE(uis.watched, FALSE) AS watched,
+				uis.last_played_at
 			FROM affected_containers ac
-			JOIN catalog_orderings child_co
-			  ON child_co.scheme = ac.scheme
-			 AND (child_co.parent_id = ac.container_id OR child_co.series_id = ac.container_id)
+			CROSS JOIN LATERAL (
+				SELECT child_co.item_id, child_co.group_num, child_co.item_num
+				FROM catalog_orderings child_co
+				WHERE child_co.scheme = ac.scheme
+				  AND child_co.parent_id = ac.container_id
+				UNION ALL
+				SELECT child_co.item_id, child_co.group_num, child_co.item_num
+				FROM catalog_orderings child_co
+				WHERE child_co.scheme = ac.scheme
+				  AND child_co.series_id = ac.container_id
+				  AND (child_co.parent_id IS NULL OR child_co.parent_id <> ac.container_id)
+			) child_co
 			JOIN catalog_items child_ci
 			  ON child_ci.id = child_co.item_id
 			 AND child_ci.deleted_at IS NULL
 			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+			JOIN user_item_state uis
+			  ON uis.user_id = $1::bigint
+			 AND uis.item_id = child_co.item_id
+			WHERE uis.watched OR uis.last_played_at IS NOT NULL
+		),
+		agg AS (
+			SELECT
+				cc.container_id,
+				cc.scheme,
+				COUNT(*) FILTER (WHERE cc.watched)::integer AS watched_count,
+				MAX(cc.last_played_at) AS last_played_at
+			FROM container_children cc
+			GROUP BY cc.container_id, cc.scheme
+		),
+		top_watched AS (
+			SELECT DISTINCT ON (cc.container_id, cc.scheme)
+				cc.container_id,
+				cc.scheme,
+				cc.item_id AS last_watched_item_id,
+				cc.group_num AS last_watched_group_num,
+				cc.item_num AS last_watched_item_num,
+				cc.last_played_at AS last_watched_at
+			FROM container_children cc
+			WHERE cc.watched
+			ORDER BY
+				cc.container_id ASC,
+				cc.scheme ASC,
+				cc.last_played_at DESC NULLS LAST,
+				cc.group_num DESC,
+				cc.item_num DESC,
+				cc.item_id DESC
 		),
 		rollup AS (
 			SELECT
 				$1::bigint AS user_id,
 				ac.container_id,
 				ac.scheme,
-				COUNT(cc.item_id) FILTER (WHERE COALESCE(uis.watched, FALSE))::integer AS watched_count,
-				MAX(uis.last_played_at) AS last_played_at
+				ac.container_kind,
+				COALESCE(a.watched_count, 0)::integer AS watched_count,
+				a.last_played_at,
+				tw.last_watched_item_id,
+				tw.last_watched_group_num,
+				tw.last_watched_item_num,
+				tw.last_watched_at
 			FROM affected_containers ac
-			LEFT JOIN container_children cc
-			  ON cc.container_id = ac.container_id
-			 AND cc.scheme = ac.scheme
-			LEFT JOIN user_item_state uis
-			  ON uis.user_id = $1::bigint
-			 AND uis.item_id = cc.item_id
-			GROUP BY ac.container_id, ac.scheme
-			ORDER BY ac.container_id ASC, ac.scheme ASC
+			LEFT JOIN agg a
+			  ON a.container_id = ac.container_id
+			 AND a.scheme = ac.scheme
+			LEFT JOIN top_watched tw
+			  ON tw.container_id = ac.container_id
+			 AND tw.scheme = ac.scheme
 		)
 		INSERT INTO user_container_state (
-			user_id, container_id, scheme, watched_count, last_played_at, updated_at
+			user_id, container_id, scheme, container_kind,
+			watched_count, last_played_at,
+			last_watched_item_id, last_watched_group_num, last_watched_item_num, last_watched_at,
+			updated_at
 		)
 		SELECT
-			user_id, container_id, scheme, watched_count, last_played_at, now()
+			user_id, container_id, scheme, container_kind,
+			watched_count, last_played_at,
+			last_watched_item_id, last_watched_group_num, last_watched_item_num, last_watched_at,
+			now()
 		FROM rollup
+		ORDER BY user_id ASC, container_id ASC, scheme ASC
 		ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET
-			watched_count  = EXCLUDED.watched_count,
-			last_played_at = EXCLUDED.last_played_at,
-			updated_at     = now()`
+			container_kind         = EXCLUDED.container_kind,
+			watched_count          = EXCLUDED.watched_count,
+			last_played_at         = EXCLUDED.last_played_at,
+			last_watched_item_id   = EXCLUDED.last_watched_item_id,
+			last_watched_group_num = EXCLUDED.last_watched_group_num,
+			last_watched_item_num  = EXCLUDED.last_watched_item_num,
+			last_watched_at        = EXCLUDED.last_watched_at,
+			updated_at             = now()`
 
 	pgInsertPlaybackEventSQL = `
 		INSERT INTO playback_events (
@@ -1243,74 +1262,20 @@ func (p *PGStore) RecordPlaybackEvent(ctx context.Context, ev PlaybackEvent) err
 	return err
 }
 
-func readOldWatchedForUpdate(ctx context.Context, tx pgx.Tx, userID, itemID int64) (bool, error) {
-	var oldWatched bool
-	err := tx.QueryRow(ctx, `SELECT watched FROM user_item_state WHERE user_id = $1 AND item_id = $2 FOR UPDATE`, userID, itemID).Scan(&oldWatched)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, nil
-		}
-		return false, err
-	}
-	return oldWatched, nil
-}
-
-func applySparseContainerDeltaExec(ctx context.Context, exec pgExecer, userID, itemID int64, delta int, lastPlayed *time.Time) error {
-	if userID <= 0 || itemID <= 0 || (delta == 0 && lastPlayed == nil) {
-		return nil
-	}
-	_, err := exec.Exec(ctx, pgApplySparseContainerDeltaSQL, userID, itemID, delta, lastPlayed)
-	return err
-}
-
-func lastPlayedTimePtr(unixMS int64) *time.Time {
-	if unixMS <= 0 {
-		return nil
-	}
-	ts := time.UnixMilli(unixMS).UTC()
-	return &ts
-}
-
-func watchedDelta(oldWatched, newWatched bool) int {
-	switch {
-	case !oldWatched && newWatched:
-		return 1
-	case oldWatched && !newWatched:
-		return -1
-	default:
-		return 0
-	}
-}
-
 func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error) {
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
 	}
-	tx, err := p.pool.Begin(ctx)
-	if err != nil {
-		return ItemState{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	oldWatched, err := readOldWatchedForUpdate(ctx, tx, userID, itemID)
-	if err != nil {
-		return ItemState{}, err
-	}
-
 	sqlStmt := pgSetWatchedFalseSQL
 	eventKind := "unwatched"
 	if watched {
 		sqlStmt = pgSetWatchedTrueSQL
 		eventKind = "watched"
 	}
-	st, err := scanItemState(tx.QueryRow(ctx, sqlStmt, userID, itemID, updatedAt.UTC()))
+	// Statement-level transition-table triggers on user_item_state atomically
+	// maintain user_container_state (watched_count, last_played_at, last_watched_*).
+	st, err := scanItemState(p.pool.QueryRow(ctx, sqlStmt, userID, itemID, updatedAt.UTC()))
 	if err != nil {
-		return ItemState{}, err
-	}
-	if err := applySparseContainerDeltaExec(ctx, tx, userID, itemID, watchedDelta(oldWatched, st.Watched), lastPlayedTimePtr(st.LastPlayedUnix)); err != nil {
-		return ItemState{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return ItemState{}, err
 	}
 
@@ -1331,36 +1296,19 @@ func (p *PGStore) RecordStoppedState(ctx context.Context, userID, itemID, positi
 	pos := max(positionMS, 0)
 	completed := durationMS > 0 && pos*100 >= durationMS*90
 
+	// Statement-level transition-table triggers on user_item_state atomically
+	// maintain user_container_state without extra round-trips or double-counting.
 	var (
 		st  ItemState
 		err error
 	)
 	if completed {
-		tx, txErr := p.pool.Begin(ctx)
-		if txErr != nil {
-			return ItemState{}, txErr
-		}
-		defer func() { _ = tx.Rollback(ctx) }()
-
-		oldWatched, oErr := readOldWatchedForUpdate(ctx, tx, userID, itemID)
-		if oErr != nil {
-			return ItemState{}, oErr
-		}
-		st, err = scanItemState(tx.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, updatedAt.UTC()))
-		if err != nil {
-			return ItemState{}, err
-		}
-		if err := applySparseContainerDeltaExec(ctx, tx, userID, itemID, watchedDelta(oldWatched, st.Watched), lastPlayedTimePtr(st.LastPlayedUnix)); err != nil {
-			return ItemState{}, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return ItemState{}, err
-		}
+		st, err = scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, updatedAt.UTC()))
 	} else {
 		st, err = scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedProgressSQL, userID, itemID, pos, updatedAt.UTC()))
-		if err != nil {
-			return ItemState{}, err
-		}
+	}
+	if err != nil {
+		return ItemState{}, err
 	}
 
 	// Best-effort append-only event telemetry; never fail the committed stop transition.

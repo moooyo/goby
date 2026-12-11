@@ -2543,6 +2543,24 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 	if !strings.Contains(nextUpSQL, "(sm.tags IS NULL OR NOT (sm.tags && ") {
 		t.Errorf("queryHomeNextUp SQL missing native GIN series blocked-tags predicate:\n%s", nextUpSQL)
 	}
+	for _, must := range []string{
+		"WITH raw_last_watched AS MATERIALIZED",
+		"FROM user_container_state ucs",
+		"AND ucs.container_kind = 'series'",
+		"AND ucs.watched_count > 0",
+		"AND ucs.last_watched_item_id IS NOT NULL",
+		"ORDER BY ucs.last_watched_at DESC NULLS LAST, ucs.container_id ASC",
+		"AND l.default_ordering_scheme = lw.scheme",
+		"AND s.kind = 'series'",
+		"AND (co.group_num, co.item_num, co.item_id) > (lw.last_group_num, lw.last_item_num, lw.last_ep_id)",
+	} {
+		if !strings.Contains(nextUpSQL, must) {
+			t.Errorf("queryHomeNextUp SQL missing sparse rollup clause %q:\n%s", must, nextUpSQL)
+		}
+	}
+	if strings.Contains(nextUpSQL, "watched_items AS MATERIALIZED") {
+		t.Errorf("queryHomeNextUp SQL must drive from user_container_state, not full user_item_state watched scan:\n%s", nextUpSQL)
+	}
 	if !strings.Contains(longTailSQL, "cm.tags && ") || strings.Contains(longTailSQL, "COALESCE(cm.tags, ARRAY[]::text[]) &&") {
 		t.Errorf("QueryLongTail SQL must use direct GIN cm.tags && without COALESCE:\n%s", longTailSQL)
 	}

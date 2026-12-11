@@ -876,33 +876,26 @@ func TestLastCriticalPrunesOldestWithoutRegressionWindow(t *testing.T) {
 }
 
 func TestRefreshContainerRollupsAndPlaybackEventSQL(t *testing.T) {
-	// Verify O(1) sparse delta SQL updates user_container_state in canonical
-	// (container_id ASC, scheme ASC) lock order to prevent 40P01 deadlocks.
-	for _, must := range []string{
-		"WITH ancestors AS",
-		"co.parent_id AS container_id",
-		"co.series_id AS container_id",
-		"ORDER BY container_id ASC, scheme ASC",
-		"INSERT INTO user_container_state",
-		"ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET",
-		"user_container_state.watched_count + $3::integer",
-	} {
-		if !strings.Contains(pgApplySparseContainerDeltaSQL, must) {
-			t.Errorf("pgApplySparseContainerDeltaSQL missing %q:\n%s", must, pgApplySparseContainerDeltaSQL)
-		}
-	}
-
 	// Verify RefreshContainerRollups reconciliation SQL targets user_container_state
-	// in canonical lock order.
+	// with container_kind and NextUp last_watched_* columns in canonical lock order.
 	for _, must := range []string{
 		"WITH affected_containers AS",
 		"co.parent_id AS container_id",
 		"co.series_id AS container_id",
+		"ci.kind AS container_kind",
 		"ci.deleted_at IS NULL",
 		"child_ci.deleted_at IS NULL",
 		"AS watched_count",
-		"MAX(uis.last_played_at) AS last_played_at",
-		"ORDER BY ac.container_id ASC, ac.scheme ASC",
+		"MAX(cc.last_played_at) AS last_played_at",
+		"last_watched_item_id",
+		"last_watched_group_num",
+		"last_watched_item_num",
+		"last_watched_at",
+		"cc.last_played_at DESC NULLS LAST",
+		"cc.group_num DESC",
+		"cc.item_num DESC",
+		"cc.item_id DESC",
+		"ORDER BY user_id ASC, container_id ASC, scheme ASC",
 		"INSERT INTO user_container_state",
 		"ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET",
 	} {

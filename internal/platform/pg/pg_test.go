@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 13 {
-		t.Fatalf("expected 13 migrations (v1..v13), got %d", len(migrations))
+	if len(migrations) != 14 {
+		t.Fatalf("expected 14 migrations (v1..v14), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -63,6 +63,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[13].Name != "0013_step2b_search_grid_indexes.sql" {
 		t.Fatalf("unexpected v13 migration name %q", byVersion[13].Name)
 	}
+	if byVersion[14].Name != "0014_step2c_nextup_sparse_rollup.sql" {
+		t.Fatalf("unexpected v14 migration name %q", byVersion[14].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -77,6 +80,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV11 := byVersion[11].SQL
 	sqlV12 := byVersion[12].SQL
 	sqlV13 := byVersion[13].SQL
+	sqlV14 := byVersion[14].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -310,6 +314,34 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	}
 	if nonIdempotentIdx.MatchString(sqlV13) {
 		t.Errorf("migration v13 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+
+	// Verify Step 2c NextUp sparse container rollup columns, covering index, and triggers in v14.
+	for _, mustContain := range []string{
+		"ADD COLUMN IF NOT EXISTS container_kind",
+		"ADD COLUMN IF NOT EXISTS last_watched_item_id",
+		"ADD COLUMN IF NOT EXISTS last_watched_group_num",
+		"ADD COLUMN IF NOT EXISTS last_watched_item_num",
+		"ADD COLUMN IF NOT EXISTS last_watched_at",
+		"CREATE INDEX IF NOT EXISTS user_container_state_nextup_idx",
+		"ON user_container_state (user_id, last_watched_at DESC NULLS LAST, container_id ASC)",
+		"INCLUDE (scheme, last_watched_group_num, last_watched_item_num, last_watched_item_id)",
+		"WHERE container_kind = 'series' AND watched_count > 0 AND last_watched_item_id IS NOT NULL",
+		"CREATE OR REPLACE FUNCTION goby_user_container_state_ins()",
+		"CREATE OR REPLACE FUNCTION goby_user_container_state_del()",
+		"CREATE OR REPLACE FUNCTION goby_user_container_state_upd()",
+		"CREATE TRIGGER user_item_state_container_ins_trg",
+		"CREATE TRIGGER user_item_state_container_del_trg",
+		"CREATE TRIGGER user_item_state_container_upd_trg",
+		"ORDER BY a.user_id ASC, a.container_id ASC, a.scheme ASC",
+		"ORDER BY ucs.user_id ASC, ucs.container_id ASC, ucs.scheme ASC",
+	} {
+		if !strings.Contains(sqlV14, mustContain) {
+			t.Errorf("migration v14 missing required clause %q", mustContain)
+		}
+	}
+	if nonIdempotentIdx.MatchString(sqlV14) {
+		t.Errorf("migration v14 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 
