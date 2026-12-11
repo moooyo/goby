@@ -839,6 +839,20 @@ impl AvFormatInput {
     pub fn is_seekable(&self) -> bool {
         self.seekable
     }
+
+    /// Clears transient EOF/cancel error flags on custom AVIO and flushes
+    /// buffered demuxer packets prior to an in-place `av_seek_frame`.
+    pub fn reset_for_seek(&mut self) {
+        unsafe {
+            if !self.fmt.is_null() {
+                if !(*self.fmt).pb.is_null() {
+                    (*(*self.fmt).pb).eof_reached = 0;
+                    (*(*self.fmt).pb).error = 0;
+                }
+                ffi::avformat_flush(self.fmt);
+            }
+        }
+    }
 }
 
 impl Drop for AvFormatInput {

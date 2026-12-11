@@ -34,6 +34,11 @@ pub struct AudioPipe {
     pub reached_end: bool,
     pub encoded_frames: i64,
     pending_pkts: Vec<AvPacket>,
+    enc_epoch_base: i64,
+    enc_out_origin: i64,
+    enc_origin_set: bool,
+    enc_last_internal_pts: i64,
+    enc_drained: bool,
 }
 
 impl AudioPipe {
@@ -60,7 +65,128 @@ impl AudioPipe {
             reached_end: false,
             encoded_frames: 0,
             pending_pkts: Vec::new(),
+            enc_epoch_base: 0,
+            enc_out_origin: 0,
+            enc_origin_set: false,
+            enc_last_internal_pts: 0,
+            enc_drained: false,
         }
+    }
+
+    /// Returns true if this `AudioPipe` can be reused across an in-place seek
+    /// without calling `avcodec_open2` again.
+    pub fn can_reuse_for_session(&self) -> bool {
+        if !self.enabled || self.copy_mode {
+            return true;
+        }
+        !self.enc_drained
+            && self.dec_ctx.is_some()
+            && self.enc_ctx.is_some()
+            && self.fifo.is_some()
+            && self.dec_frame.is_some()
+            && self.enc_frame.is_some()
+            && self.enc_pkt.is_some()
+    }
+
+    /// Resets decoder/resampler/FIFO buffers, advances the monotonic encoder PTS
+    /// epoch, and attaches a new output stream on `ofmt` for an in-place seek.
+    pub fn prepare_for_seek(
+        &mut self,
+        job: &JobStartPayload,
+        ofmt: *mut ffi::AVFormatContext,
+    ) -> Result<(), JobResult> {
+        self.pending_pkts.clear();
+        self.start_ms = job.start_ms;
+        self.pts_anchored = false;
+        self.total_samples = 0;
+        self.max_samples = 0;
+        self.reached_end = false;
+        self.encoded_frames = 0;
+
+        if !self.enabled {
+            self.out_stream = ptr::null_mut();
+            return Ok(());
+        }
+
+        let out_stream = unsafe { ffi::avformat_new_stream(ofmt, ptr::null()) };
+        if out_stream.is_null() {
+            return Err(JobResult::error(
+                "oom",
+                false,
+                "failed to allocate output audio stream on seek",
+            ));
+        }
+
+        if self.copy_mode {
+            let err = unsafe {
+                ffi::avcodec_parameters_copy((*out_stream).codecpar, (*self.in_stream).codecpar)
+            };
+            if err < 0 {
+                return Err(JobResult::error(
+                    "audio_init_failed",
+                    true,
+                    "failed to copy audio codecpar on seek",
+                ));
+            }
+            unsafe {
+                (*(*out_stream).codecpar).codec_tag = 0;
+                (*out_stream).time_base = (*self.in_stream).time_base;
+            }
+            self.out_stream = out_stream;
+            return Ok(());
+        }
+
+        let enc_ptr = self.enc_ctx.as_mut().unwrap().as_mut_ptr();
+        let dec_ptr = self.dec_ctx.as_mut().unwrap().as_mut_ptr();
+        let pkt_ptr = self.enc_pkt.as_mut().unwrap().as_mut_ptr();
+
+        let err = unsafe { ffi::avcodec_parameters_from_context((*out_stream).codecpar, enc_ptr) };
+        if err < 0 {
+            return Err(JobResult::error(
+                "audio_init_failed",
+                true,
+                "audio parameters_from_context failed on seek",
+            ));
+        }
+
+        let enc_tb = unsafe {
+            (*(*out_stream).codecpar).codec_tag = 0;
+            (*out_stream).time_base = (*enc_ptr).time_base;
+            ffi::avcodec_flush_buffers(dec_ptr);
+            // Non-blocking drain of any ready packets from the prior seek.
+            loop {
+                let rc = ffi::avcodec_receive_packet(enc_ptr, pkt_ptr);
+                ffi::av_packet_unref(pkt_ptr);
+                if rc < 0 {
+                    break;
+                }
+            }
+            (*enc_ptr).time_base
+        };
+
+        self.swr_ctx = None;
+        if let Some(ref mut fifo) = self.fifo {
+            unsafe {
+                ffi::av_audio_fifo_reset(fifo.as_mut_ptr());
+            }
+        }
+        self.out_stream = out_stream;
+        self.enc_epoch_base = self
+            .enc_last_internal_pts
+            .saturating_add((self.frame_size.max(1024) as i64) * 4);
+        if self.enc_epoch_base <= 0 {
+            self.enc_epoch_base = (self.frame_size.max(1024) as i64) * 4;
+        }
+        self.enc_out_origin = 0;
+        self.enc_origin_set = false;
+        self.next_pts = unsafe {
+            ffi::av_rescale_q(job.start_ms * 1000, rational(1, 1_000_000), enc_tb)
+        };
+        if job.duration_ms > 0 {
+            self.max_samples =
+                unsafe { ffi::av_rescale_q(job.duration_ms, rational(1, 1000), enc_tb) };
+        }
+        Ok(())
     }
 
     pub fn init(
@@ -470,6 +596,7 @@ impl AudioPipe {
     ) -> c_int {
         let eagain = av_err_eagain();
         let eof = av_err_eof();
+        let nopts = av_nopts();
         loop {
             if cancel.is_canceled_or_shutdown() {
                 return av_err_exit();
@@ -482,6 +609,29 @@ impl AudioPipe {
             }
             if err < 0 {
                 return err;
+            }
+            if self.enc_epoch_base > 0 {
+                let pkt_ts = unsafe {
+                    if (*pkt_ptr).pts != nopts {
+                        (*pkt_ptr).pts
+                    } else {
+                        (*pkt_ptr).dts
+                    }
+                };
+                // Drop stale pre-seek packets still in the encoder pipeline.
+                if pkt_ts != nopts && pkt_ts < self.enc_epoch_base {
+                    unsafe { ffi::av_packet_unref(pkt_ptr) };
+                    continue;
+                }
+                let delta = self.enc_out_origin - self.enc_epoch_base;
+                unsafe {
+                    if (*pkt_ptr).pts != nopts {
+                        (*pkt_ptr).pts += delta;
+                    }
+                    if (*pkt_ptr).dts != nopts {
+                        (*pkt_ptr).dts += delta;
+                    }
+                }
             }
             let werr = self.queue_or_write_pkt(ofmt, header_written, pkt_ptr);
             if werr < 0 {
@@ -544,7 +694,20 @@ impl AudioPipe {
                 {
                     return av_err_unknown();
                 }
-                (*frame_ptr).pts = self.next_pts;
+                if self.enc_epoch_base > 0 {
+                    if !self.enc_origin_set {
+                        self.enc_out_origin = self.next_pts;
+                        self.enc_origin_set = true;
+                    }
+                    let internal_pts = self.enc_epoch_base + (self.next_pts - self.enc_out_origin);
+                    (*frame_ptr).pts = internal_pts;
+                    self.enc_last_internal_pts = internal_pts + nb as i64;
+                } else {
+                    (*frame_ptr).pts = self.next_pts;
+                    if self.next_pts + (nb as i64) > self.enc_last_internal_pts {
+                        self.enc_last_internal_pts = self.next_pts + nb as i64;
+                    }
+                }
             }
 
             self.next_pts += nb as i64;
@@ -908,6 +1071,7 @@ impl AudioPipe {
 
         // Flush audio encoder.
         let enc_ptr = self.enc_ctx.as_mut().unwrap().as_mut_ptr();
+        self.enc_drained = true;
         let err = unsafe { ffi::avcodec_send_frame(enc_ptr, ptr::null()) };
         if err < 0 && err != eof {
             return err;

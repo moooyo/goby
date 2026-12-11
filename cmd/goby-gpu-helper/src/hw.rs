@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::ptr;
 
 use crate::av::{av_err_string, av_nopts, ffi, to_cstring, AvBufferRef, AvFilterGraph};
+use crate::session::{CachedStreamSession, StreamSessionKey};
 use crate::wire::HelloPayload;
 
 pub struct CachedDecHwFrames {
@@ -107,7 +108,14 @@ impl CachedVideoGraph {
 ///
 /// Accessed exclusively from the single job-execution thread; `RefCell` permits
 /// safe synchronous borrowing inside libavcodec's `hw_get_format` callback.
+///
+/// Drop order matters: `cached_stream`, `cached_vgraph`, and `cached_dec_hw_frames`
+/// hold libav references into `hw_device_ctx` / `vulkan_ctx` and therefore MUST be
+/// declared before the device contexts.
 pub struct PersistentHwState {
+    pub cached_stream: RefCell<Option<CachedStreamSession>>,
+    pub cached_vgraph: RefCell<Option<CachedVideoGraph>>,
+    pub cached_dec_hw_frames: RefCell<Option<CachedDecHwFrames>>,
     pub hw_device_ctx: Option<AvBufferRef>,
     pub vulkan_ctx: Option<AvBufferRef>,
     pub hw_device_type: ffi::AVHWDeviceType,
@@ -115,14 +123,15 @@ pub struct PersistentHwState {
     pub hw_backend: String,
     pub hw_device: String,
     pub vaapi_vulkan_reverse_hwmap: bool,
-    pub cached_dec_hw_frames: RefCell<Option<CachedDecHwFrames>>,
-    pub cached_vgraph: RefCell<Option<CachedVideoGraph>>,
     pub dec_frames_epoch: Cell<u64>,
 }
 
 impl PersistentHwState {
     pub fn new() -> Self {
         Self {
+            cached_stream: RefCell::new(None),
+            cached_vgraph: RefCell::new(None),
+            cached_dec_hw_frames: RefCell::new(None),
             hw_device_ctx: None,
             vulkan_ctx: None,
             hw_device_type: ffi::AV_HWDEVICE_TYPE_NONE,
@@ -130,8 +139,6 @@ impl PersistentHwState {
             hw_backend: "software".to_string(),
             hw_device: String::new(),
             vaapi_vulkan_reverse_hwmap: false,
-            cached_dec_hw_frames: RefCell::new(None),
-            cached_vgraph: RefCell::new(None),
             dec_frames_epoch: Cell::new(0),
         }
     }
@@ -140,15 +147,39 @@ impl PersistentHwState {
         Self::new()
     }
 
+    pub fn invalidate_stream_session(&self) {
+        self.cached_stream.borrow_mut().take();
+    }
+
+    pub fn take_cached_stream(&self, key: &StreamSessionKey) -> Option<CachedStreamSession> {
+        let mut slot = self.cached_stream.borrow_mut();
+        let current_epoch = self.dec_frames_epoch.get();
+        if let Some(sess) = slot.as_ref() {
+            if sess.matches(key, current_epoch) {
+                return slot.take();
+            }
+        }
+        // Drop any mismatched stream immediately so its open file descriptor and
+        // codec buffers are reclaimed before opening a different stream.
+        slot.take();
+        None
+    }
+
+    pub fn return_cached_stream(&self, sess: CachedStreamSession) {
+        *self.cached_stream.borrow_mut() = Some(sess);
+    }
+
     pub fn invalidate_vgraph(&self) {
         self.cached_vgraph.borrow_mut().take();
     }
 
     pub fn invalidate_dec_hw_frames(&self) {
+        self.invalidate_stream_session();
         self.cached_dec_hw_frames.borrow_mut().take();
     }
 
     pub fn release_persistent_caches(&self) {
+        self.invalidate_stream_session();
         self.invalidate_vgraph();
         self.invalidate_dec_hw_frames();
     }

@@ -1033,3 +1033,82 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 		})
 	}
 }
+
+func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
+	ctx := context.Background()
+	p := New(Config{
+		HelperBin:   "/bin/true",
+		PoolSize:    3,
+		AcquireWait: 100 * time.Millisecond,
+	})
+	defer func() {
+		p.poolCancel()
+	}()
+
+	h1 := &warmHelper{pid: 101}
+	h2 := &warmHelper{pid: 102}
+	h3 := &warmHelper{pid: 103}
+	if !p.addIdleHelper(h1) || !p.addIdleHelper(h2) || !p.addIdleHelper(h3) {
+		t.Fatalf("failed to seed idle helpers")
+	}
+
+	// 1. Cold acquisitions bind distinct streams to cold helpers without eviction.
+	a, ok := p.acquireHelperForStream(ctx, "stream-A")
+	if !ok || a.pid != 101 {
+		t.Fatalf("stream-A cold acquire got pid=%v ok=%v, want 101", a, ok)
+	}
+	p.releaseHelper(a, false)
+
+	b, ok := p.acquireHelperForStream(ctx, "stream-B")
+	if !ok || b.pid != 102 {
+		t.Fatalf("stream-B cold acquire got pid=%v ok=%v, want 102", b, ok)
+	}
+	p.releaseHelper(b, false)
+
+	c, ok := p.acquireHelperForStream(ctx, "stream-C")
+	if !ok || c.pid != 103 {
+		t.Fatalf("stream-C cold acquire got pid=%v ok=%v, want 103", c, ok)
+	}
+	p.releaseHelper(c, false)
+
+	// 2. Re-acquiring stream-A must hit h1 (exact affinity), moving h1 to MRU tail.
+	a2, ok := p.acquireHelperForStream(ctx, "stream-A")
+	if !ok || a2.pid != 101 {
+		t.Fatalf("stream-A affinity hit got pid=%d ok=%v, want 101", a2.pid, ok)
+	}
+	p.releaseHelper(a2, false)
+
+	// Idle LRU order is now: [h2 (stream-B, oldest), h3 (stream-C), h1 (stream-A, MRU)].
+	// 3. A new stream-D must evict LRU h2 (stream-B), preserving h3 and h1.
+	d, ok := p.acquireHelperForStream(ctx, "stream-D")
+	if !ok || d.pid != 102 {
+		t.Fatalf("stream-D LRU eviction got pid=%d ok=%v, want 102 (oldest)", d.pid, ok)
+	}
+	p.releaseHelper(d, false)
+
+	// 4. Affinity grace wait: while stream-A is busy on h1 (simulating OpCancel in
+	// flight), a concurrent seek for stream-A waits briefly for h1 instead of
+	// stealing h3 or h2.
+	aBusy, ok := p.acquireHelperForStream(ctx, "stream-A")
+	if !ok || aBusy.pid != 101 {
+		t.Fatalf("stream-A busy acquire got pid=%d, want 101", aBusy.pid)
+	}
+	go func() {
+		time.Sleep(3 * time.Millisecond)
+		p.releaseHelper(aBusy, false)
+	}()
+	aNext, ok := p.acquireHelperForStream(ctx, "stream-A")
+	if !ok || aNext.pid != 101 {
+		t.Fatalf("stream-A grace-wait acquire got pid=%d ok=%v, want 101", aNext.pid, ok)
+	}
+	p.releaseHelper(aNext, false)
+
+	st := p.Stats()
+	if st.SessionHits != 3 {
+		t.Fatalf("SessionHits=%d want 3", st.SessionHits)
+	}
+	if st.SessionMisses != 4 {
+		t.Fatalf("SessionMisses=%d want 4", st.SessionMisses)
+	}
+}
+

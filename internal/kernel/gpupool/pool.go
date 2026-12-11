@@ -26,6 +26,7 @@ const (
 	defaultStartupTimeout     = 10 * time.Second
 	defaultCancelTimeout      = 1 * time.Second
 	defaultAcquireWait        = 250 * time.Millisecond
+	defaultAffinityGraceWait  = 15 * time.Millisecond
 	defaultRespawnBaseBackoff = 25 * time.Millisecond
 	defaultRespawnMaxBackoff  = 30 * time.Second
 	inputChunkBytes           = 64 << 10
@@ -84,19 +85,25 @@ type Stats struct {
 	FallbackJobs  int64  `json:"fallback_jobs"`
 	FastCancels   int64  `json:"fast_cancels"`
 	Respawns      int64  `json:"respawns"`
+	SessionHits   int64  `json:"session_hits"`
+	SessionMisses int64  `json:"session_misses"`
 	ShadersWarmed int    `json:"shaders_warmed"`
 	CacheDir      string `json:"cache_dir,omitempty"`
 }
 
 // Pool manages resident goby-gpu-helper subprocesses that keep GPU device
-// contexts, Vulkan derivations, shader caches, decoder surface pools, and
-// stream-scoped AVFilterGraphs warm across jobs and seeks.
+// contexts, Vulkan derivations, shader caches, decoder surface pools,
+// stream-scoped AVFilterGraphs, and stateful StreamSessions warm across jobs
+// and seeks, with session-pinned LRU helper acquisition.
 type Pool struct {
 	cfg      Config
 	cacheDir string
 	cacheEnv []string
 
-	idle chan *warmHelper
+	idleMu       sync.Mutex
+	idleList     []*warmHelper // LRU ordered: index 0 = oldest, len-1 = most recently used
+	busyByStream map[string]*warmHelper
+	idleWake     chan struct{} // closed and replaced under idleMu whenever idleList changes
 
 	mu         sync.Mutex
 	started    bool
@@ -113,6 +120,8 @@ type Pool struct {
 	fallbackJobs  atomic.Int64
 	fastCancels   atomic.Int64
 	respawns      atomic.Int64
+	sessionHits   atomic.Int64
+	sessionMisses atomic.Int64
 	shadersWarmed atomic.Int32
 	lastHelperPID atomic.Int64
 }
@@ -135,9 +144,11 @@ type warmHelper struct {
 	waitDone chan struct{}
 	waitErr  error
 
-	pid        int
-	ready      helperwire.ReadyPayload
-	jobsServed int
+	pid             int
+	ready           helperwire.ReadyPayload
+	jobsServed      int
+	lastStreamKey   string // protected by Pool.idleMu
+	activeStreamKey string // protected by Pool.idleMu
 
 	stopOnce  sync.Once
 	killOnce  sync.Once
@@ -231,13 +242,15 @@ func New(cfg Config) *Pool {
 
 	poolCtx, poolCancel := context.WithCancel(context.Background())
 	return &Pool{
-		cfg:        cfg,
-		cacheDir:   resolvedDir,
-		cacheEnv:   cacheEnv,
-		idle:       make(chan *warmHelper, cfg.PoolSize),
-		allHelpers: make(map[*warmHelper]struct{}, cfg.PoolSize),
-		poolCtx:    poolCtx,
-		poolCancel: poolCancel,
+		cfg:          cfg,
+		cacheDir:     resolvedDir,
+		cacheEnv:     cacheEnv,
+		idleList:     make([]*warmHelper, 0, cfg.PoolSize),
+		busyByStream: make(map[string]*warmHelper, cfg.PoolSize),
+		idleWake:     make(chan struct{}),
+		allHelpers:   make(map[*warmHelper]struct{}, cfg.PoolSize),
+		poolCtx:      poolCtx,
+		poolCancel:   poolCancel,
 	}
 }
 
@@ -289,16 +302,21 @@ func (p *Pool) Stats() Stats {
 	p.mu.Lock()
 	cacheDir := p.cacheDir
 	p.mu.Unlock()
+	p.idleMu.Lock()
+	warmReady := len(p.idleList)
+	p.idleMu.Unlock()
 	return Stats{
 		Enabled:       p.cfg.HelperBin != "",
 		Lane:          p.cfg.Lane,
 		PoolSize:      p.cfg.PoolSize,
-		WarmReady:     len(p.idle),
+		WarmReady:     warmReady,
 		Busy:          int(p.busy.Load()),
 		JobsServed:    p.jobsServed.Load(),
 		FallbackJobs:  p.fallbackJobs.Load(),
 		FastCancels:   p.fastCancels.Load(),
 		Respawns:      p.respawns.Load(),
+		SessionHits:   p.sessionHits.Load(),
+		SessionMisses: p.sessionMisses.Load(),
 		ShadersWarmed: int(p.shadersWarmed.Load()),
 		CacheDir:      cacheDir,
 	}
@@ -418,24 +436,24 @@ func (p *Pool) Close(ctx context.Context) error {
 	p.poolCancel()
 
 	var shutdownWG sync.WaitGroup
-	for {
-		select {
-		case h := <-p.idle:
-			if h == nil {
-				continue
-			}
-			p.unregisterHelper(h)
-			shutdownWG.Add(1)
-			go func(helper *warmHelper) {
-				defer shutdownWG.Done()
-				helper.shutdown(p.shutdownTimeoutFor(ctx))
-			}(h)
-		default:
-			goto drainedIdle
+	p.idleMu.Lock()
+	drained := append([]*warmHelper(nil), p.idleList...)
+	p.idleList = p.idleList[:0]
+	p.notifyIdleLocked()
+	p.idleMu.Unlock()
+
+	for _, h := range drained {
+		if h == nil {
+			continue
 		}
+		p.unregisterHelper(h)
+		shutdownWG.Add(1)
+		go func(helper *warmHelper) {
+			defer shutdownWG.Done()
+			helper.shutdown(p.shutdownTimeoutFor(ctx))
+		}(h)
 	}
 
-drainedIdle:
 	bgDone := make(chan struct{})
 	go func() {
 		shutdownWG.Wait()
@@ -586,7 +604,8 @@ func (p *Pool) runJobWithFDs(
 		}
 	}
 
-	h, ok := p.acquireHelper(ctx)
+	streamKey := extractStreamKeyFromSpec(spec)
+	h, ok := p.acquireHelperForStream(ctx, streamKey)
 	if !ok {
 		p.fallbackJobs.Add(1)
 		return nil, FallbackError{Reason: "no idle warm helper available"}
@@ -1101,42 +1120,185 @@ func drainCtrlDoneNonBlocking(msgs <-chan helperReadResult, seq uint64, doneMsg 
 	}
 }
 
-func (p *Pool) acquireHelper(ctx context.Context) (*warmHelper, bool) {
-	if p.cfg.HelperBin == "" || p.isClosed() {
+func extractStreamKeyFromSpec(spec any) string {
+	switch v := spec.(type) {
+	case helperwire.JobStartPayload:
+		return strings.TrimSpace(v.StreamKey)
+	case *helperwire.JobStartPayload:
+		if v != nil {
+			return strings.TrimSpace(v.StreamKey)
+		}
+	}
+	return ""
+}
+
+func (p *Pool) notifyIdleLocked() {
+	close(p.idleWake)
+	p.idleWake = make(chan struct{})
+}
+
+// popIdleLocked selects an idle helper under p.idleMu:
+//  1. Exact streamKey affinity match (highest priority — hits warm StreamSession).
+//  2. If requireExact is false: prefers a cold helper (lastStreamKey == "") first,
+//     then falls back to the least-recently-used (index 0) idle helper so active
+//     users' warm sessions stay pinned.
+func (p *Pool) popIdleLocked(streamKey string, requireExact bool) (*warmHelper, bool) {
+	if len(p.idleList) == 0 {
 		return nil, false
 	}
-
-	select {
-	case h := <-p.idle:
-		if h != nil {
-			p.busy.Add(1)
-			return h, true
+	pickIdx := -1
+	exactHit := false
+	if streamKey != "" {
+		for i := len(p.idleList) - 1; i >= 0; i-- {
+			if p.idleList[i].lastStreamKey == streamKey {
+				pickIdx = i
+				exactHit = true
+				break
+			}
 		}
-	default:
+	}
+	if pickIdx < 0 {
+		if requireExact {
+			return nil, false
+		}
+		for i, h := range p.idleList {
+			if h.lastStreamKey == "" {
+				pickIdx = i
+				break
+			}
+		}
+		if pickIdx < 0 {
+			pickIdx = 0 // LRU eviction
+		}
+	}
+
+	h := p.idleList[pickIdx]
+	copy(p.idleList[pickIdx:], p.idleList[pickIdx+1:])
+	p.idleList[len(p.idleList)-1] = nil
+	p.idleList = p.idleList[:len(p.idleList)-1]
+
+	if streamKey != "" {
+		if exactHit {
+			p.sessionHits.Add(1)
+		} else {
+			p.sessionMisses.Add(1)
+		}
+		h.activeStreamKey = streamKey
+		p.busyByStream[streamKey] = h
+	} else {
+		h.activeStreamKey = ""
+	}
+	return h, true
+}
+
+func (p *Pool) acquireHelper(ctx context.Context) (*warmHelper, bool) {
+	return p.acquireHelperForStream(ctx, "")
+}
+
+func (p *Pool) acquireHelperForStream(ctx context.Context, streamKey string) (*warmHelper, bool) {
+	if p.cfg.HelperBin == "" || p.isClosed() {
+		return nil, false
 	}
 
 	wait := p.cfg.AcquireWait
 	if wait <= 0 {
 		wait = defaultAcquireWait
 	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case h := <-p.idle:
-		if h != nil {
-			p.busy.Add(1)
-			return h, true
+	deadline := time.Now().Add(wait)
+	var affinityDeadline time.Time
+	affinityChecked := false
+
+	for {
+		p.idleMu.Lock()
+		// Fast path: exact stream affinity hit in idleList.
+		if streamKey != "" {
+			if h, ok := p.popIdleLocked(streamKey, true); ok {
+				p.idleMu.Unlock()
+				p.busy.Add(1)
+				return h, true
+			}
 		}
-	case <-timer.C:
-	case <-ctx.Done():
-	case <-p.poolCtx.Done():
+
+		// If the exact stream is currently busy on a helper (e.g. a concurrent seek
+		// just sent OpCancel and is ~0.5ms away from releasing that helper), wait
+		// briefly for that exact helper rather than evicting another user's warm helper.
+		waitForExact := false
+		if streamKey != "" && p.busyByStream[streamKey] != nil {
+			now := time.Now()
+			if !affinityChecked {
+				affinityChecked = true
+				grace := defaultAffinityGraceWait
+				if rem := time.Until(deadline); rem < grace {
+					grace = rem
+				}
+				if grace > 0 {
+					affinityDeadline = now.Add(grace)
+				}
+			}
+			if !affinityDeadline.IsZero() && now.Before(affinityDeadline) {
+				waitForExact = true
+			}
+		}
+
+		if !waitForExact {
+			if h, ok := p.popIdleLocked(streamKey, false); ok {
+				p.idleMu.Unlock()
+				p.busy.Add(1)
+				return h, true
+			}
+		}
+
+		wake := p.idleWake
+		p.idleMu.Unlock()
+
+		waitUntil := deadline
+		if waitForExact && affinityDeadline.Before(waitUntil) {
+			waitUntil = affinityDeadline
+		}
+		rem := time.Until(waitUntil)
+		if rem <= 0 {
+			if waitForExact {
+				// Grace window expired; re-loop once to take any idle LRU helper.
+				continue
+			}
+			return nil, false
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-wake:
+			timer.Stop()
+		case <-timer.C:
+			if !waitForExact {
+				return nil, false
+			}
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, false
+		case <-p.poolCtx.Done():
+			timer.Stop()
+			return nil, false
+		}
 	}
-	return nil, false
+}
+
+func (p *Pool) clearBusyStream(h *warmHelper, preserveAffinity bool) {
+	p.idleMu.Lock()
+	if h.activeStreamKey != "" {
+		if p.busyByStream[h.activeStreamKey] == h {
+			delete(p.busyByStream, h.activeStreamKey)
+		}
+		if preserveAffinity {
+			h.lastStreamKey = h.activeStreamKey
+		}
+		h.activeStreamKey = ""
+	}
+	p.idleMu.Unlock()
 }
 
 func (p *Pool) releaseHelper(h *warmHelper, forceRecycle bool) {
 	p.busy.Add(-1)
 	if p.isClosed() {
+		p.clearBusyStream(h, false)
 		p.unregisterHelper(h)
 		p.bgWG.Add(1)
 		go func() {
@@ -1147,6 +1309,7 @@ func (p *Pool) releaseHelper(h *warmHelper, forceRecycle bool) {
 	}
 
 	if forceRecycle || h.jobsServed >= p.cfg.MaxJobsPerHelper {
+		p.clearBusyStream(h, false)
 		p.unregisterHelper(h)
 		p.respawns.Add(1)
 		p.bgWG.Add(1)
@@ -1158,9 +1321,23 @@ func (p *Pool) releaseHelper(h *warmHelper, forceRecycle bool) {
 		return
 	}
 
-	select {
-	case p.idle <- h:
-	default:
+	p.idleMu.Lock()
+	if h.activeStreamKey != "" {
+		if p.busyByStream[h.activeStreamKey] == h {
+			delete(p.busyByStream, h.activeStreamKey)
+		}
+		h.lastStreamKey = h.activeStreamKey
+		h.activeStreamKey = ""
+	}
+	pushed := false
+	if len(p.idleList) < p.cfg.PoolSize {
+		p.idleList = append(p.idleList, h)
+		p.notifyIdleLocked()
+		pushed = true
+	}
+	p.idleMu.Unlock()
+
+	if !pushed {
 		p.unregisterHelper(h)
 		p.bgWG.Add(1)
 		go func() {
@@ -1172,6 +1349,7 @@ func (p *Pool) releaseHelper(h *warmHelper, forceRecycle bool) {
 
 func (p *Pool) retireAndRespawn(h *warmHelper, countRespawn bool) {
 	p.busy.Add(-1)
+	p.clearBusyStream(h, false)
 	p.unregisterHelper(h)
 	if countRespawn {
 		p.respawns.Add(1)
@@ -1239,13 +1417,20 @@ func (p *Pool) addIdleHelper(h *warmHelper) bool {
 	p.allHelpers[h] = struct{}{}
 	p.mu.Unlock()
 
-	select {
-	case p.idle <- h:
-		return true
-	default:
+	p.idleMu.Lock()
+	pushed := false
+	if len(p.idleList) < p.cfg.PoolSize {
+		p.idleList = append(p.idleList, h)
+		p.notifyIdleLocked()
+		pushed = true
+	}
+	p.idleMu.Unlock()
+
+	if !pushed {
 		p.unregisterHelper(h)
 		return false
 	}
+	return true
 }
 
 func (p *Pool) unregisterHelper(h *warmHelper) {

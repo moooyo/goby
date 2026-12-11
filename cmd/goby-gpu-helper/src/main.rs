@@ -5,6 +5,7 @@ mod extract_subs;
 mod hw;
 mod imaging;
 mod probe;
+mod session;
 mod video;
 mod wire;
 

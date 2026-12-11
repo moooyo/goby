@@ -13,6 +13,7 @@ use crate::hw::{
     hw_get_format, is_hw_backend_name, parse_hw_backend_type, CachedVideoGraph, HwDecodeOpaque,
     PersistentHwState, VideoGraphKey,
 };
+use crate::session::{CachedStreamSession, StreamSessionKey};
 use crate::wire::{JobResult, JobStartPayload};
 
 pub fn is_hdr_source(hdr: &str) -> bool {
@@ -259,6 +260,13 @@ struct VideoEncPipe<'a> {
     pts_offset: i64,
     pts_offset_set: bool,
     enc_ctx: Option<AvCodecCtx>,
+    enc_name: &'static str,
+    enc_use_hw: bool,
+    enc_epoch_base: i64,
+    enc_out_origin: i64,
+    enc_origin_set: bool,
+    enc_last_internal_pts: i64,
+    enc_drained: bool,
     out_stream: *mut ffi::AVStream,
     initialized: bool,
     next_kf_rel_us: i64,
@@ -284,6 +292,13 @@ impl<'a> VideoEncPipe<'a> {
             pts_offset: 0,
             pts_offset_set: false,
             enc_ctx: None,
+            enc_name: "",
+            enc_use_hw: false,
+            enc_epoch_base: 0,
+            enc_out_origin: 0,
+            enc_origin_set: false,
+            enc_last_internal_pts: 0,
+            enc_drained: false,
             out_stream: ptr::null_mut(),
             initialized: false,
             next_kf_rel_us: 0,
@@ -294,6 +309,112 @@ impl<'a> VideoEncPipe<'a> {
             next_chunk_flush_us: av_nopts(),
             has_unflushed_video: false,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_cached_session(
+        &mut self,
+        job: &JobStartPayload,
+        in_vstream: *mut ffi::AVStream,
+        out_stream: *mut ffi::AVStream,
+        vgraph: CachedVideoGraph,
+        mut enc_ctx: AvCodecCtx,
+        dec_frames_epoch: u64,
+        venc_last_internal_pts: i64,
+        venc_name: &'static str,
+        venc_use_hw: bool,
+    ) {
+        let nopts = av_nopts();
+        // Non-blocking drain of any leftover ready packets from the prior seek.
+        if let Some(mut tmp_pkt) = AvPacket::alloc() {
+            unsafe {
+                let ep = enc_ctx.as_mut_ptr();
+                loop {
+                    let rc = ffi::avcodec_receive_packet(ep, tmp_pkt.as_mut_ptr());
+                    tmp_pkt.unref();
+                    if rc < 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        self.grid_ms = if job.grid_duration_ms > 0 {
+            job.grid_duration_ms
+        } else {
+            4000
+        };
+        self.chunk_ms = resolve_chunk_duration_ms(self.grid_ms, job.chunk_duration_ms);
+        self.src_ctx = vgraph.src_ctx;
+        self.sink_ctx = vgraph.sink_ctx;
+        self.checked_out_graph = Some(vgraph);
+        self.owned_graph = None;
+        self.init_dec_frames_epoch = dec_frames_epoch;
+        self.filter_failed = false;
+        self.src_tb = unsafe { (*in_vstream).time_base };
+        self.pts_offset = 0;
+        self.pts_offset_set = false;
+        self.enc_ctx = Some(enc_ctx);
+        self.enc_name = venc_name;
+        self.enc_use_hw = venc_use_hw;
+        self.enc_epoch_base = venc_last_internal_pts.saturating_add(90_000).max(90_000);
+        self.enc_out_origin = 0;
+        self.enc_origin_set = false;
+        self.enc_last_internal_pts = self.enc_epoch_base;
+        self.enc_drained = false;
+        self.out_stream = out_stream;
+        self.initialized = true;
+        self.next_kf_rel_us = 0;
+        self.last_enc_pts = nopts;
+        self.encoded_frames = 0;
+        self.next_chunk_flush_us = nopts;
+        self.has_unflushed_video = false;
+    }
+
+    fn take_for_session(
+        &mut self,
+    ) -> Option<(CachedVideoGraph, AvCodecCtx, u64, i64, &'static str, bool)> {
+        if !self.initialized
+            || self.filter_failed
+            || self.enc_drained
+            || self.hw.dec_frames_epoch() != self.init_dec_frames_epoch
+        {
+            return None;
+        }
+        let g = self.checked_out_graph.as_ref()?;
+        if g.sink_ctx.is_null() {
+            return None;
+        }
+        let mut drained = false;
+        if let Some(mut tmp) = AvFrame::alloc() {
+            let eagain = av_err_eagain();
+            for _ in 0..32 {
+                let rc = unsafe { ffi::av_buffersink_get_frame(g.sink_ctx, tmp.as_mut_ptr()) };
+                tmp.unref();
+                if rc == eagain {
+                    drained = true;
+                    break;
+                }
+                if rc < 0 {
+                    break;
+                }
+            }
+        }
+        if !drained {
+            return None;
+        }
+        let graph = self.checked_out_graph.take()?;
+        let enc_ctx = self.enc_ctx.take()?;
+        self.src_ctx = ptr::null_mut();
+        self.sink_ctx = ptr::null_mut();
+        self.initialized = false;
+        Some((
+            graph,
+            enc_ctx,
+            self.init_dec_frames_epoch,
+            self.enc_last_internal_pts,
+            self.enc_name,
+            self.enc_use_hw,
+        ))
     }
 
     fn owns_graph(&self) -> bool {
@@ -791,6 +912,9 @@ impl<'a> VideoEncPipe<'a> {
                     vopts.set("preset", "veryfast");
                     vopts.set("crf", "21");
                     vopts.set("sc_threshold", "0");
+                    vopts.set("rc-lookahead", "0");
+                    vopts.set("sync-lookahead", "0");
+                    vopts.set("bf", "0");
                     if dst_depth == 8 {
                         vopts.set("profile", "high");
                     }
@@ -799,7 +923,10 @@ impl<'a> VideoEncPipe<'a> {
                     vopts.set("preset", "veryfast");
                     vopts.set("crf", "21");
                     vopts.set("forced-idr", "1");
-                    vopts.set("x265-params", "open-gop=0:scenecut=0:repeat-headers=1");
+                    vopts.set(
+                        "x265-params",
+                        "open-gop=0:scenecut=0:repeat-headers=1:rc-lookahead=0:bframes=0",
+                    );
                     vopts.set("profile", if dst_depth == 10 { "main10" } else { "main" });
                 }
                 "libsvtav1" => {
@@ -900,6 +1027,13 @@ impl<'a> VideoEncPipe<'a> {
         }
 
         self.enc_ctx = Some(enc_ctx);
+        self.enc_name = enc_name;
+        self.enc_use_hw = use_hw_encode;
+        self.enc_epoch_base = 0;
+        self.enc_out_origin = 0;
+        self.enc_origin_set = false;
+        self.enc_last_internal_pts = 0;
+        self.enc_drained = false;
 
         if graph_cacheable {
             if let Some(graph) = self.owned_graph.take() {
@@ -980,6 +1114,30 @@ impl<'a> VideoEncPipe<'a> {
             }
             if err < 0 {
                 return err;
+            }
+
+            if self.enc_epoch_base > 0 {
+                let raw_ts = unsafe {
+                    if (*enc_pkt).pts != nopts {
+                        (*enc_pkt).pts
+                    } else {
+                        (*enc_pkt).dts
+                    }
+                };
+                // Drop stale pre-seek packets still draining from the warm encoder pipeline.
+                if raw_ts != nopts && raw_ts < self.enc_epoch_base {
+                    unsafe { ffi::av_packet_unref(enc_pkt) };
+                    continue;
+                }
+                let delta = self.enc_out_origin - self.enc_epoch_base;
+                unsafe {
+                    if (*enc_pkt).pts != nopts {
+                        (*enc_pkt).pts += delta;
+                    }
+                    if (*enc_pkt).dts != nopts {
+                        (*enc_pkt).dts += delta;
+                    }
+                }
             }
 
             let pkt_us = unsafe {
@@ -1139,8 +1297,22 @@ impl<'a> VideoEncPipe<'a> {
                 out_pts = self.last_enc_pts + 1;
             }
             self.last_enc_pts = out_pts;
+            let feed_pts = if self.enc_epoch_base > 0 {
+                if !self.enc_origin_set {
+                    self.enc_out_origin = out_pts;
+                    self.enc_origin_set = true;
+                }
+                let internal_pts = self.enc_epoch_base + (out_pts - self.enc_out_origin);
+                self.enc_last_internal_pts = internal_pts;
+                internal_pts
+            } else {
+                if out_pts > self.enc_last_internal_pts {
+                    self.enc_last_internal_pts = out_pts;
+                }
+                out_pts
+            };
             unsafe {
-                (*filt_frame).pts = out_pts;
+                (*filt_frame).pts = feed_pts;
             }
 
             let serr = unsafe {
@@ -1629,145 +1801,281 @@ pub fn run_window_cmaf(
         );
     }
 
-    // Declaration order guarantees exact LIFO teardown:
-    // frames/pkts -> vp -> ap -> vdec_ctx -> hw_dec_op -> ofmt -> ifmt.
-    let mut ifmt = match AvFormatInput::open(job, in_file, cancel) {
-        Ok(i) => i,
-        Err(res) => return res,
-    };
     let output_fmt = match job.output_container.trim().to_ascii_lowercase().as_str() {
         "mkv" | "matroska" => "matroska",
         "webm" => "webm",
         _ => "mp4",
     };
+    let session_key = StreamSessionKey::from_job(job, in_file.as_ref(), output_fmt);
+
     let mut ofmt = match AvFormatOutput::open_container(output_fmt, out_file, cancel) {
         Ok(o) => o,
         Err(res) => return res,
     };
 
-    let vidx = job.video_stream_index.unwrap_or_else(|| unsafe {
-        ffi::av_find_best_stream(
-            ifmt.as_mut_ptr(),
-            ffi::AVMEDIA_TYPE_VIDEO,
-            -1,
-            -1,
-            ptr::null_mut(),
-            0,
-        )
-    });
-    let nb_streams = unsafe { (*ifmt.as_mut_ptr()).nb_streams };
-    if vidx < 0 || (vidx as u32) >= nb_streams {
-        return JobResult::error(
-            "invalid_stream",
-            true,
-            format!("video_stream_index {} is not a valid video stream", vidx),
-        );
-    }
-    let in_vstream = unsafe { *(*ifmt.as_mut_ptr()).streams.add(vidx as usize) };
-    if unsafe { (*(*in_vstream).codecpar).codec_type } != ffi::AVMEDIA_TYPE_VIDEO {
-        return JobResult::error(
-            "invalid_stream",
-            true,
-            format!("video_stream_index {} is not a valid video stream", vidx),
-        );
-    }
+    // Fast path: check out a matching warm CachedStreamSession to skip
+    // avformat_open_input, avformat_find_stream_info, and all avcodec_open2 calls.
+    let mut reused_session = false;
+    let mut header_written = false;
+    let mut vp = VideoEncPipe::new(hw);
 
-    let vdec_id = unsafe { (*(*in_vstream).codecpar).codec_id };
-    let vdec = unsafe { ffi::avcodec_find_decoder(vdec_id) };
-    if vdec.is_null() {
-        return JobResult::error(
-            "unsupported",
-            true,
-            format!("video decoder not found for codec_id {}", vdec_id as i32),
-        );
-    }
-
-    let mut hw_dec_op = Box::new(HwDecodeOpaque {
-        hw_pix_fmt: ffi::AV_PIX_FMT_NONE,
-        hw: hw as *const PersistentHwState,
-    });
-    let mut vdec_ctx = match AvCodecCtx::alloc(vdec) {
-        Some(c) => c,
-        None => return JobResult::error("oom", false, "failed to alloc video decoder context"),
-    };
-    let err = unsafe {
-        ffi::avcodec_parameters_to_context(vdec_ctx.as_mut_ptr(), (*in_vstream).codecpar)
-    };
-    if err < 0 {
-        return JobResult::error(
-            "video_dec_init_failed",
-            true,
-            "video parameters_to_context failed",
-        );
-    }
-    unsafe {
-        (*vdec_ctx.as_mut_ptr()).thread_count = if job.threads > 0 { job.threads } else { 2 };
-    }
-
-    if want_hw_decode {
-        if let Some(hw_dev) = hw.decoder_hw_device_ref(&job.decode_backend) {
-            unsafe {
-                let mut i = 0;
-                loop {
-                    let cfg = ffi::avcodec_get_hw_config(vdec, i);
-                    if cfg.is_null() {
-                        break;
-                    }
-                    if ((*cfg).methods
-                        & (ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as c_int))
-                        != 0
-                        && (*cfg).device_type == dec_hw_type
+    let (mut ifmt, vidx, in_vstream, mut vdec_ctx, hw_dec_op, mut ap) =
+        if let Some(mut sess) = session_key.as_ref().and_then(|k| hw.take_cached_stream(k)) {
+            let mut attached = false;
+            if let Some(v_out) =
+                sess.attach_video_out_stream(ofmt.as_mut_ptr(), vcodec, mktag_hvc1())
+            {
+                if sess.audio.prepare_for_seek(job, ofmt.as_mut_ptr()).is_ok() {
+                    if let (Some(vgraph), Some(venc_ctx)) =
+                        (sess.vgraph.take(), sess.venc_ctx.take())
                     {
-                        hw_dec_op.hw_pix_fmt = (*cfg).pix_fmt;
-                        break;
+                        vp.attach_cached_session(
+                            job,
+                            sess.in_vstream,
+                            v_out,
+                            vgraph,
+                            venc_ctx,
+                            sess.dec_frames_epoch,
+                            sess.venc_last_internal_pts,
+                            sess.venc_name,
+                            sess.venc_use_hw,
+                        );
+                        sess.ifmt.reset_for_seek();
+                        unsafe {
+                            ffi::avcodec_flush_buffers(sess.vdec_ctx.as_mut_ptr());
+                        }
+                        let herr =
+                            write_output_header(ofmt.as_mut_ptr(), output_fmt, vp.chunk_ms);
+                        if herr >= 0 {
+                            ofmt.flush_pb();
+                            header_written = true;
+                            reused_session = true;
+                            attached = true;
+                        }
                     }
-                    i += 1;
                 }
-                if hw_dec_op.hw_pix_fmt != ffi::AV_PIX_FMT_NONE {
-                    let ctx = vdec_ctx.as_mut_ptr();
-                    (*ctx).hw_device_ctx = ffi::av_buffer_ref(hw_dev.as_ptr());
-                    (*ctx).opaque = (&*hw_dec_op as *const HwDecodeOpaque) as *mut c_void;
-                    (*ctx).get_format = Some(hw_get_format);
-                    (*ctx).extra_hw_frames = 16;
+            }
+            if attached {
+                drop(in_file);
+                (
+                    sess.ifmt,
+                    sess.vidx,
+                    sess.in_vstream,
+                    sess.vdec_ctx,
+                    sess._vdec_opaque,
+                    sess.audio,
+                )
+            } else {
+                // Header/attach failed on reused output; bail cleanly without reusing.
+                return if cancel.is_canceled_or_shutdown() {
+                    JobResult::canceled(0)
+                } else {
+                    JobResult::error(
+                        "mux_header_failed",
+                        true,
+                        "reused stream session failed writing output header",
+                    )
+                };
+            }
+        } else {
+            let mut ifmt = match AvFormatInput::open(job, in_file, cancel) {
+                Ok(i) => i,
+                Err(res) => return res,
+            };
+
+            let vidx = job.video_stream_index.unwrap_or_else(|| unsafe {
+                ffi::av_find_best_stream(
+                    ifmt.as_mut_ptr(),
+                    ffi::AVMEDIA_TYPE_VIDEO,
+                    -1,
+                    -1,
+                    ptr::null_mut(),
+                    0,
+                )
+            });
+            let nb_streams = unsafe { (*ifmt.as_mut_ptr()).nb_streams };
+            if vidx < 0 || (vidx as u32) >= nb_streams {
+                return JobResult::error(
+                    "invalid_stream",
+                    true,
+                    format!("video_stream_index {} is not a valid video stream", vidx),
+                );
+            }
+            let in_vstream = unsafe { *(*ifmt.as_mut_ptr()).streams.add(vidx as usize) };
+            if unsafe { (*(*in_vstream).codecpar).codec_type } != ffi::AVMEDIA_TYPE_VIDEO {
+                return JobResult::error(
+                    "invalid_stream",
+                    true,
+                    format!("video_stream_index {} is not a valid video stream", vidx),
+                );
+            }
+
+            let vdec_id = unsafe { (*(*in_vstream).codecpar).codec_id };
+            let vdec = unsafe { ffi::avcodec_find_decoder(vdec_id) };
+            if vdec.is_null() {
+                return JobResult::error(
+                    "unsupported",
+                    true,
+                    format!("video decoder not found for codec_id {}", vdec_id as i32),
+                );
+            }
+
+            let mut hw_dec_op = Box::new(HwDecodeOpaque {
+                hw_pix_fmt: ffi::AV_PIX_FMT_NONE,
+                hw: hw as *const PersistentHwState,
+            });
+            let mut vdec_ctx = match AvCodecCtx::alloc(vdec) {
+                Some(c) => c,
+                None => {
+                    return JobResult::error("oom", false, "failed to alloc video decoder context")
+                }
+            };
+            let err = unsafe {
+                ffi::avcodec_parameters_to_context(vdec_ctx.as_mut_ptr(), (*in_vstream).codecpar)
+            };
+            if err < 0 {
+                return JobResult::error(
+                    "video_dec_init_failed",
+                    true,
+                    "video parameters_to_context failed",
+                );
+            }
+            unsafe {
+                (*vdec_ctx.as_mut_ptr()).thread_count = if job.threads > 0 { job.threads } else { 2 };
+            }
+
+            if want_hw_decode {
+                if let Some(hw_dev) = hw.decoder_hw_device_ref(&job.decode_backend) {
+                    unsafe {
+                        let mut i = 0;
+                        loop {
+                            let cfg = ffi::avcodec_get_hw_config(vdec, i);
+                            if cfg.is_null() {
+                                break;
+                            }
+                            if ((*cfg).methods
+                                & (ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as c_int))
+                                != 0
+                                && (*cfg).device_type == dec_hw_type
+                            {
+                                hw_dec_op.hw_pix_fmt = (*cfg).pix_fmt;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if hw_dec_op.hw_pix_fmt != ffi::AV_PIX_FMT_NONE {
+                            let ctx = vdec_ctx.as_mut_ptr();
+                            (*ctx).hw_device_ctx = ffi::av_buffer_ref(hw_dev.as_ptr());
+                            (*ctx).opaque = (&*hw_dec_op as *const HwDecodeOpaque) as *mut c_void;
+                            (*ctx).get_format = Some(hw_get_format);
+                            (*ctx).extra_hw_frames = 16;
+                        }
+                    }
+                }
+            }
+
+            let open_err =
+                unsafe { ffi::avcodec_open2(vdec_ctx.as_mut_ptr(), vdec, ptr::null_mut()) };
+            if open_err < 0 {
+                return JobResult::error(
+                    "video_dec_open_failed",
+                    true,
+                    format!("open video decoder failed: {}", av_err_string(open_err)),
+                );
+            }
+
+            // Reserve stream 0 for video before adding optional audio track (stream 1).
+            vp.out_stream = unsafe { ffi::avformat_new_stream(ofmt.as_mut_ptr(), ptr::null()) };
+            if vp.out_stream.is_null() {
+                return JobResult::error("oom", false, "failed to allocate output video stream");
+            }
+
+            // Optional audio track in window_cmaf (enabled only if audio_codec && audio_stream_index >= 0).
+            let audio_idx = job.audio_stream_index.unwrap_or(-1);
+            let ap = if !job.audio_codec.is_empty() && audio_idx >= 0 {
+                match AudioPipe::init(
+                    job,
+                    audio_idx,
+                    &job.audio_codec,
+                    ifmt.as_mut_ptr(),
+                    ofmt.as_mut_ptr(),
+                    false,
+                ) {
+                    Ok(pipe) => pipe,
+                    Err(res) => return res,
+                }
+            } else {
+                AudioPipe::disabled()
+            };
+
+            (ifmt, vidx, in_vstream, vdec_ctx, hw_dec_op, ap)
+        };
+
+    let res = run_window_cmaf_body(
+        job,
+        output_fmt,
+        enc_name,
+        use_hw_encode,
+        reused_session,
+        header_written,
+        &mut ifmt,
+        &mut ofmt,
+        vidx,
+        in_vstream,
+        &mut vdec_ctx,
+        &mut vp,
+        &mut ap,
+        cancel,
+    );
+
+    // Return the warm stateful session back to PersistentHwState on clean cancel
+    // or non-drained completion so consecutive seeks skip demuxer & codec reopen.
+    if (res.ok || res.canceled) && !cancel.is_shutdown() {
+        if let Some(key) = session_key {
+            if ifmt.is_seekable() && ap.can_reuse_for_session() {
+                if let Some((vgraph, venc_ctx, dec_epoch, last_pts, vname, vhw)) =
+                    vp.take_for_session()
+                {
+                    hw.return_cached_stream(CachedStreamSession {
+                        key,
+                        venc_ctx: Some(venc_ctx),
+                        venc_last_internal_pts: last_pts,
+                        venc_name: vname,
+                        venc_use_hw: vhw,
+                        vgraph: Some(vgraph),
+                        dec_frames_epoch: dec_epoch,
+                        audio: ap,
+                        vdec_ctx,
+                        vidx,
+                        in_vstream,
+                        ifmt,
+                        _vdec_opaque: hw_dec_op,
+                    });
                 }
             }
         }
     }
 
-    let open_err = unsafe { ffi::avcodec_open2(vdec_ctx.as_mut_ptr(), vdec, ptr::null_mut()) };
-    if open_err < 0 {
-        return JobResult::error(
-            "video_dec_open_failed",
-            true,
-            format!("open video decoder failed: {}", av_err_string(open_err)),
-        );
-    }
+    res
+}
 
-    // Reserve stream 0 for video before adding optional audio track (stream 1).
-    let mut vp = VideoEncPipe::new(hw);
-    vp.out_stream = unsafe { ffi::avformat_new_stream(ofmt.as_mut_ptr(), ptr::null()) };
-    if vp.out_stream.is_null() {
-        return JobResult::error("oom", false, "failed to allocate output video stream");
-    }
-
-    // Optional audio track in window_cmaf (enabled only if audio_codec && audio_stream_index >= 0).
-    let audio_idx = job.audio_stream_index.unwrap_or(-1);
-    let mut ap = if !job.audio_codec.is_empty() && audio_idx >= 0 {
-        match AudioPipe::init(
-            job,
-            audio_idx,
-            &job.audio_codec,
-            ifmt.as_mut_ptr(),
-            ofmt.as_mut_ptr(),
-            false,
-        ) {
-            Ok(pipe) => pipe,
-            Err(res) => return res,
-        }
-    } else {
-        AudioPipe::disabled()
-    };
-
+#[allow(clippy::too_many_arguments)]
+fn run_window_cmaf_body(
+    job: &JobStartPayload,
+    output_fmt: &str,
+    enc_name: &'static str,
+    use_hw_encode: bool,
+    reused_session: bool,
+    mut header_written: bool,
+    ifmt: &mut AvFormatInput,
+    ofmt: &mut AvFormatOutput,
+    vidx: i32,
+    in_vstream: *mut ffi::AVStream,
+    vdec_ctx: &mut AvCodecCtx,
+    vp: &mut VideoEncPipe<'_>,
+    ap: &mut AudioPipe,
+    cancel: &Arc<CancelState>,
+) -> JobResult {
     let nopts = av_nopts();
     let is_seekable = ifmt.is_seekable();
     let start_time = unsafe { (*ifmt.as_mut_ptr()).start_time };
@@ -1775,27 +2083,34 @@ pub fn run_window_cmaf(
     let mut trim_enabled = false;
     let mut target_start_us = base_us;
 
-    if is_seekable && job.start_ms > 0 {
-        let mut seek_ms = job.start_ms;
+    if is_seekable && (job.start_ms > 0 || reused_session) {
+        let mut seek_ms = job.start_ms.max(0);
         if job.pre_roll_ms > 0 {
-            seek_ms = if job.pre_roll_ms < job.start_ms {
-                job.start_ms - job.pre_roll_ms
+            seek_ms = if job.pre_roll_ms < seek_ms {
+                seek_ms - job.pre_roll_ms
             } else {
                 0
             };
         }
-        if seek_ms > 0 {
-            unsafe {
-                let _ = ffi::av_seek_frame(
+        if seek_ms > 0 || reused_session {
+            let serr = unsafe {
+                ffi::av_seek_frame(
                     ifmt.as_mut_ptr(),
                     -1,
                     base_us + seek_ms * 1000,
                     ffi::AVSEEK_FLAG_BACKWARD as c_int,
+                )
+            };
+            if serr < 0 && reused_session {
+                return JobResult::error(
+                    "seek_failed",
+                    true,
+                    format!("in-place av_seek_frame failed: {}", av_err_string(serr)),
                 );
             }
         }
-        trim_enabled = true;
-        target_start_us = base_us + job.start_ms * 1000;
+        trim_enabled = job.start_ms > 0;
+        target_start_us = base_us + job.start_ms.max(0) * 1000;
     } else if !is_seekable && job.pre_roll_ms > 0 {
         trim_enabled = true;
         target_start_us = base_us + job.pre_roll_ms * 1000;
@@ -1816,7 +2131,6 @@ pub fn run_window_cmaf(
 
     let eagain = av_err_eagain();
     let eof = av_err_eof();
-    let mut header_written = false;
     let mut first_ts_seen = start_time != nopts;
     let mut rel_origin_set = trim_enabled;
     let mut rel_origin_us = target_start_us;
@@ -1955,6 +2269,7 @@ pub fn run_window_cmaf(
                                 format!("avformat_write_header failed: {}", av_err_string(herr)),
                             );
                         }
+                        ofmt.flush_pb();
                         header_written = true;
                         if ap.enabled {
                             let aerr = ap.flush_pending(ofmt.as_mut_ptr());
@@ -2179,6 +2494,7 @@ pub fn run_window_cmaf(
                 vp.filter_failed = true;
             }
         }
+        vp.enc_drained = true;
         unsafe {
             let _ = ffi::avcodec_send_frame(vp.enc_ctx.as_mut().unwrap().as_mut_ptr(), ptr::null());
         }
