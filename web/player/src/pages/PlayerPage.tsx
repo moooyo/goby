@@ -17,6 +17,10 @@ import {
   parseBif,
 } from '../lib/bif.ts';
 import {
+  buildLowLatencyHlsConfig,
+  ScrubCommitTracker,
+} from '../lib/playbackTuning.ts';
+import {
   formatEpisodeCode,
   formatSubtitleLabel,
   formatTierLabel,
@@ -111,12 +115,15 @@ export function PlayerPage({
     thumbUrl: string | null;
     chapterTitle?: string;
   } | null>(null);
+  const [scrubbingMs, setScrubbingMs] = useState<number | null>(null);
   const [bifReadyNonce, setBifReadyNonce] = useState(0);
 
   const hlsRef = useRef<Hls | null>(null);
+  const scrubTrackerRef = useRef<ScrubCommitTracker>(new ScrubCommitTracker());
   const bifCacheRef = useRef<BifThumbnailCache | null>(null);
   const bifFetchKeyRef = useRef<string>('');
   const bifAbortRef = useRef<AbortController | null>(null);
+  const bifPrefetchTimerRef = useRef<number | null>(null);
   const qualityCapRef = useRef<QualityCap | null>(null);
   const playbackRateRef = useRef<number>(1);
   const subPreferenceTouchedRef = useRef(false);
@@ -257,9 +264,14 @@ export function PlayerPage({
   useEffect(() => {
     return () => {
       sendStopOnce();
+      if (bifPrefetchTimerRef.current !== null) {
+        window.clearTimeout(bifPrefetchTimerRef.current);
+        bifPrefetchTimerRef.current = null;
+      }
       bifAbortRef.current?.abort();
       bifCacheRef.current?.dispose();
       bifCacheRef.current = null;
+      scrubTrackerRef.current.reset();
     };
   }, [sendStopOnce]);
 
@@ -267,11 +279,17 @@ export function PlayerPage({
   useEffect(() => {
     const key = session ? `${session.asset_id}:${session.media_revision}` : '';
     if (bifFetchKeyRef.current !== key) {
+      if (bifPrefetchTimerRef.current !== null) {
+        window.clearTimeout(bifPrefetchTimerRef.current);
+        bifPrefetchTimerRef.current = null;
+      }
       bifAbortRef.current?.abort();
       bifAbortRef.current = null;
       bifCacheRef.current?.dispose();
       bifCacheRef.current = null;
       bifFetchKeyRef.current = '';
+      scrubTrackerRef.current.reset();
+      setScrubbingMs(null);
       setScrubPreview(null);
     }
   }, [session?.asset_id, session?.media_revision]);
@@ -348,11 +366,7 @@ export function PlayerPage({
     };
 
     if (useHls && Hls.isSupported()) {
-      hls = new Hls({
-        autoStartLoad: true,
-        backBufferLength: 45,
-        startPosition: startSec > 0 ? startSec : -1,
-      });
+      hls = new Hls(buildLowLatencyHlsConfig(startSec));
       hlsRef.current = hls;
       // hls.js v1.7 parses av1C into bare 4CC "av01" on muxed fMP4 tracks, which
       // Chromium MSE rejects unless qualified with the manifest's RFC 6381 codec.
@@ -966,6 +980,26 @@ export function PlayerPage({
     [ensureBifLoaded, effectiveDurationMs, chapters],
   );
 
+  const scheduleBifPrefetch = useCallback(() => {
+    if (!session || bifFetchKeyRef.current !== '') return;
+    if (bifPrefetchTimerRef.current !== null) return;
+    // Defer slightly past initial frame decode so BIF never competes with init.mp4 + first chunk.
+    bifPrefetchTimerRef.current = window.setTimeout(() => {
+      bifPrefetchTimerRef.current = null;
+      ensureBifLoaded();
+    }, 250);
+  }, [session, ensureBifLoaded]);
+
+  const commitActiveScrub = useCallback(() => {
+    const targetMs = scrubTrackerRef.current.commitPointerDrag();
+    setScrubbingMs(null);
+    if (targetMs !== null) {
+      seekToMs(targetMs);
+    }
+  }, [seekToMs]);
+
+  const displayedPositionMs = scrubbingMs ?? positionMs;
+
   return (
     <div className="player-shell" ref={stageRef}>
       <header className="player-topbar">
@@ -1041,10 +1075,15 @@ export function PlayerPage({
                 .catch(() => undefined);
             }
           }}
+          onLoadedData={() => {
+            scheduleBifPrefetch();
+          }}
           onTimeUpdate={(e) => {
             const ms = secondsToMs(e.currentTarget.currentTime);
-            latestPosMsRef.current = ms;
-            setPositionMs(ms);
+            if (!scrubTrackerRef.current.isDragging()) {
+              latestPosMsRef.current = ms;
+              setPositionMs(ms);
+            }
           }}
           onDurationChange={(e) => {
             if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
@@ -1183,13 +1222,17 @@ export function PlayerPage({
 
       <footer className="player-controls">
         <div className="player-scrubber">
-          <span className="player-time">{formatTimestampMs(positionMs)}</span>
+          <span className="player-time">{formatTimestampMs(displayedPositionMs)}</span>
           <div
             className="player-scrubber__track"
             ref={scrubberTrackRef}
             onPointerEnter={(e) => updateScrubPreviewFromClientX(e.clientX)}
             onPointerMove={(e) => updateScrubPreviewFromClientX(e.clientX)}
-            onPointerLeave={() => setScrubPreview(null)}
+            onPointerLeave={() => {
+              if (!scrubTrackerRef.current.isDragging()) {
+                setScrubPreview(null);
+              }
+            }}
           >
             {scrubPreview && (
               <div
@@ -1240,14 +1283,35 @@ export function PlayerPage({
               min={0}
               max={effectiveDurationMs}
               step={1000}
-              value={Math.min(positionMs, effectiveDurationMs)}
+              value={Math.min(displayedPositionMs, effectiveDurationMs)}
               aria-label="Seek position"
+              onPointerDown={() => {
+                ensureBifLoaded();
+                scrubTrackerRef.current.beginPointerDrag(displayedPositionMs);
+                setScrubbingMs(displayedPositionMs);
+              }}
+              onPointerUp={() => {
+                commitActiveScrub();
+                setScrubPreview(null);
+              }}
+              onPointerCancel={() => {
+                commitActiveScrub();
+                setScrubPreview(null);
+              }}
+              onBlur={() => {
+                commitActiveScrub();
+              }}
               onChange={(e) => {
                 const nextMs = Number(e.target.value);
-                seekToMs(nextMs);
-                if (scrubPreview) {
-                  const thumbUrl = bifCacheRef.current?.getUrlAtMs(nextMs) ?? null;
-                  const ch = findActiveChapter(chapters, nextMs);
+                const immediateTarget = scrubTrackerRef.current.handleChange(nextMs);
+                if (immediateTarget !== null) {
+                  seekToMs(immediateTarget);
+                } else {
+                  setScrubbingMs(nextMs);
+                }
+                const thumbUrl = bifCacheRef.current?.getUrlAtMs(nextMs) ?? null;
+                const ch = findActiveChapter(chapters, nextMs);
+                if (scrubPreview || scrubTrackerRef.current.isDragging()) {
                   setScrubPreview({
                     ms: nextMs,
                     ratio: Math.max(0, Math.min(1, nextMs / effectiveDurationMs)),
