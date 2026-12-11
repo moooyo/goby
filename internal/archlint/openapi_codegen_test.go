@@ -34,24 +34,18 @@ paths:
           in: query
           schema:
             type: boolean
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/SessionCookie'
       responses:
         '204':
           description: Enabled
         '404':
-          description: Missing
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrBody'
+          $ref: '#/components/responses/NotFoundError'
   /sample/items:
     post:
       operationId: createSampleItem
       requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SampleItem'
+        $ref: '#/components/requestBodies/CreateSampleItemBody'
       responses:
         '201':
           description: Created
@@ -60,6 +54,32 @@ paths:
               schema:
                 $ref: '#/components/schemas/SampleItem'
 components:
+  parameters:
+    RequestIdHeader:
+      name: X-Request-Id
+      in: header
+      required: true
+      schema:
+        type: string
+    SessionCookie:
+      name: goby_sid
+      in: cookie
+      schema:
+        type: string
+  requestBodies:
+    CreateSampleItemBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/SampleItem'
+  responses:
+    NotFoundError:
+      description: Missing
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrBody'
   schemas:
     ErrBody:
       type: object
@@ -94,8 +114,31 @@ components:
           type: object
           additionalProperties:
             type: string
+        strictEmpty:
+          type: object
+          additionalProperties: false
         extra:
           type: object
+        multiScalar:
+          type: [string, integer]
+        nullableMultiScalar:
+          type: [string, integer, "null"]
+    ExtendedItem:
+      allOf:
+        - $ref: '#/components/schemas/SampleItem'
+        - type: object
+          required: [extended]
+          properties:
+            extended:
+              type: boolean
+    ChoicePayload:
+      oneOf:
+        - $ref: '#/components/schemas/SampleItem'
+        - $ref: '#/components/schemas/ErrBody'
+    FlexiblePayload:
+      anyOf:
+        - type: string
+        - type: integer
 `)
 
 	first, err := archlint.GenerateTypeScriptFromOpenAPI("sample.yaml", sample, "Sample")
@@ -121,15 +164,24 @@ components:
 		"rating?: number | null;",
 		"tags?: string[];",
 		"labels?: Record<string, string>;",
+		"strictEmpty?: Record<string, never>;",
 		"extra?: Record<string, unknown>;",
+		"multiScalar?: string | number;",
+		"nullableMultiScalar?: string | number | null;",
+		"export type ExtendedItem = SampleItem & {\n  extended: boolean;\n};",
+		"export type ChoicePayload = SampleItem | ErrBody;",
+		"export type FlexiblePayload = string | number;",
 		"export interface SampleOperations {",
 		"enableSampleUser: {",
 		"method: 'POST';",
 		"path: '/sample/users/{userId}/enable';",
 		"userId: number;",
 		"dry_run?: boolean;",
+		"headerParams: {\n      'X-Request-Id': string;\n    };",
+		"cookieParams: {\n      goby_sid?: string;\n    };",
 		"204: void;",
 		"404: ErrBody;",
+		"requestBody: SampleItem;",
 		"export interface SampleRoutes {",
 		"'POST /sample/users/{userId}/enable': SampleOperations['enableSampleUser'];",
 		"'POST /sample/items': SampleOperations['createSampleItem'];",
@@ -138,6 +190,9 @@ components:
 		if !strings.Contains(got, needle) {
 			t.Errorf("generated output missing expected snippet %q\n--- output ---\n%s", needle, got)
 		}
+	}
+	if strings.Contains(got, "strictEmpty?: Record<string, unknown>;") {
+		t.Errorf("additionalProperties: false must not emit Record<string, unknown>\n--- output ---\n%s", got)
 	}
 }
 
@@ -174,5 +229,20 @@ func TestOpenAPIGeneratedAdminContractsCoverCriticalOps(t *testing.T) {
 	enableBlock := text[enableIdx : enableIdx+260]
 	if !strings.Contains(enableBlock, "204: void;") {
 		t.Errorf("enableUser operation must type 204 as void; got:\n%s", enableBlock)
+	}
+}
+
+func TestOpenAPIGeneratedV1ContractsResolveAllOf(t *testing.T) {
+	root := repoRoot(t)
+	v1TS, err := os.ReadFile(filepath.Join(root, "web", "shared", "generated", "v1Types.ts"))
+	if err != nil {
+		t.Fatalf("read v1Types.ts: %v", err)
+	}
+	text := string(v1TS)
+	if strings.Contains(text, "export type CollectionDetail = unknown;") {
+		t.Fatal("v1Types.ts degraded CollectionDetail allOf schema to unknown")
+	}
+	if !strings.Contains(text, "export type CollectionDetail = Collection & {") {
+		t.Fatal("v1Types.ts missing intersection type for CollectionDetail")
 	}
 }

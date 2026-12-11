@@ -1,14 +1,9 @@
 import type { ReactNode } from 'react';
 import gobyIcon from '../assets/goby.svg';
 import type { AdminUser, HealthResponse } from '../api/adminClient';
+import type { AdminSection } from '../router';
 
-export type AdminSection =
-  | 'overview'
-  | 'users'
-  | 'libraries'
-  | 'metadata'
-  | 'playback'
-  | 'workers';
+export type { AdminSection };
 
 export interface LayoutProps {
   section: AdminSection;

@@ -278,7 +278,6 @@ func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
 	node, err := NewPGNode(ctx, Config{
 		NodeID:             "pg-p3-node",
 		ListenAddr:         "127.0.0.1:0",
-		PlexListenAddr:     "127.0.0.1:0",
 		DatabaseURL:        dbURL,
 		TicketSecret:       strings.Repeat("t", 32),
 		WorkerSharedSecret: strings.Repeat("w", 32),

@@ -48,9 +48,7 @@ func main() {
 	logger.Info("goby node running",
 		"node_id", cfg.NodeID,
 		"primary_addr", node.PrimaryAddr(),
-		"plex_addr", node.PlexAddr(),
 		"enable_emby", cfg.EnableEmby,
-		"enable_plex", cfg.EnablePlex,
 	)
 
 	sighupCh := make(chan os.Signal, 1)

@@ -146,7 +146,11 @@ export interface CollectionShare {
   can_edit?: boolean;
 }
 
-export type CollectionDetail = unknown;
+export type CollectionDetail = Collection & {
+  entries?: CollectionEntry[];
+  items?: ItemSummary[];
+  shares?: CollectionShare[];
+};
 
 export interface CollectionListResponse {
   collections?: Collection[];

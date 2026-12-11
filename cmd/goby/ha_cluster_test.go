@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -93,7 +92,6 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		NodeID:        "node-native",
 		ListenAddr:    "", // served via httptest.NewServer
 		EnableEmby:    false,
-		EnablePlex:    false,
 		TicketSecret:  testTicketSecret,
 		SegCacheMaxMB: 32,
 		CQRSMaxMB:     32,
@@ -138,11 +136,6 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		t.Fatalf("node.Start: %v", err)
 	}
 	defer func() { _ = node.Close(context.Background()) }()
-
-	// Verify zero-compat isolation: Plex disabled, Emby returns 404.
-	if node.PlexHandler() != nil {
-		t.Fatal("expected nil PlexHandler when EnablePlex=false")
-	}
 
 	srv := httptest.NewServer(node.Handler())
 	defer srv.Close()
@@ -496,7 +489,6 @@ func TestTwoNodeHomogeneousHAAndInstantRevocation(t *testing.T) {
 			NodeID:        nodeID,
 			ListenAddr:    "",
 			EnableEmby:    false,
-			EnablePlex:    false,
 			TicketSecret:  testTicketSecret,
 			SegCacheMaxMB: 32,
 			CQRSMaxMB:     32,
@@ -746,7 +738,7 @@ func TestEmbyFirstClassAndPlexCoexistence(t *testing.T) {
 		DefaultOrdering: catalog.OrderingAired,
 	}, memMedia)
 
-	movieID, movieAssetID := catStore.SeedMovie(1, "Blade Runner", 1982, "Movies/Blade Runner (1982)/Blade Runner (1982).mp4", mp4Bytes)
+	movieID, _ := catStore.SeedMovie(1, "Blade Runner", 1982, "Movies/Blade Runner (1982)/Blade Runner (1982).mp4", mp4Bytes)
 	_, _, ep1ID, ep1AssetID, ep2ID, _ := catStore.SeedSeriesTwoEpisodes(
 		1,
 		"Andor",
@@ -760,7 +752,6 @@ func TestEmbyFirstClassAndPlexCoexistence(t *testing.T) {
 		NodeID:        "node-coexist",
 		ListenAddr:    "",
 		EnableEmby:    true,
-		EnablePlex:    true,
 		TicketSecret:  testTicketSecret,
 		SegCacheMaxMB: 32,
 		CQRSMaxMB:     32,
@@ -779,9 +770,6 @@ func TestEmbyFirstClassAndPlexCoexistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
 	}
-	if node.PlexHandler() == nil {
-		t.Fatal("expected non-nil PlexHandler when EnablePlex=true")
-	}
 
 	if _, err := node.Identity().CreateUser(ctx, identity.CreateUserInput{
 		Username:         "carol",
@@ -799,8 +787,6 @@ func TestEmbyFirstClassAndPlexCoexistence(t *testing.T) {
 
 	embySrv := httptest.NewServer(node.Handler())
 	defer embySrv.Close()
-	plexSrv := httptest.NewServer(node.PlexHandler())
-	defer plexSrv.Close()
 
 	// Strict client that FAILS on any HTTP 3xx redirect (proving zero-302 in-process delivery).
 	client := newNoRedirectClient()
@@ -902,74 +888,6 @@ func TestEmbyFirstClassAndPlexCoexistence(t *testing.T) {
 	if len(embyNextUp.Items) != 1 || embyNextUp.Items[0].ID != ep2Hex {
 		t.Fatalf("expected Emby NextUp=[Andor S01E02 (%s)], got %+v", ep2Hex, embyNextUp.Items)
 	}
-
-	// 7. Plex /hubs/continueWatching immediately reflects the exact merged ordering:
-	//    [Andor S01E02 (t0+10s), Blade Runner (t0)].
-	fetchPlexCW := func() []string {
-		req, _ := http.NewRequest(http.MethodGet, plexSrv.URL+"/hubs/continueWatching", nil)
-		req.Header.Set("X-Plex-Token", embyAuth.AccessToken)
-		req.Header.Set("Accept", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("plex continueWatching: %v", err)
-		}
-		defer resp.Body.Close()
-		assertStatus(t, resp, http.StatusOK)
-		var env struct {
-			MediaContainer struct {
-				Hub []struct {
-					HubIdentifier string `json:"hubIdentifier"`
-					Metadata      []struct {
-						RatingKey string `json:"ratingKey"`
-						Title     string `json:"title"`
-					} `json:"Metadata"`
-				} `json:"Hub"`
-			} `json:"MediaContainer"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
-			t.Fatalf("decode plex continueWatching: %v", err)
-		}
-		if len(env.MediaContainer.Hub) != 1 {
-			t.Fatalf("expected 1 continueWatching hub, got %d", len(env.MediaContainer.Hub))
-		}
-		keys := make([]string, 0, len(env.MediaContainer.Hub[0].Metadata))
-		for _, m := range env.MediaContainer.Hub[0].Metadata {
-			keys = append(keys, m.RatingKey)
-		}
-		return keys
-	}
-
-	wantOrder1 := []string{strconv.FormatInt(ep2ID, 10), strconv.FormatInt(movieID, 10)}
-	gotOrder1 := fetchPlexCW()
-	if strings.Join(gotOrder1, ",") != strings.Join(wantOrder1, ",") {
-		t.Fatalf("Plex continueWatching order mismatch: got %v want %v", gotOrder1, wantOrder1)
-	}
-
-	// Advance clock +10s and send Emby Progress on Blade Runner -> Plex order flips immediately!
-	advanceClock(10 * time.Second)
-	embyPost(t, client, embySrv.URL+"/emby/Sessions/Playing/Progress", embyAuth.AccessToken, map[string]any{
-		"ItemId":        movieHex,
-		"PositionTicks": int64(5000) * 10_000,
-		"PlayMethod":    "DirectPlay",
-	}, http.StatusNoContent)
-
-	wantOrder2 := []string{strconv.FormatInt(movieID, 10), strconv.FormatInt(ep2ID, 10)}
-	gotOrder2 := fetchPlexCW()
-	if strings.Join(gotOrder2, ",") != strings.Join(wantOrder2, ",") {
-		t.Fatalf("Plex continueWatching updated order mismatch: got %v want %v", gotOrder2, wantOrder2)
-	}
-
-	// 8. Plex streams the exact same Blade Runner asset via /library/parts/{assetId}/file with ZERO 302 redirect!
-	plexPartURL := fmt.Sprintf("%s/library/parts/%d/file?X-Plex-Token=%s", plexSrv.URL, movieAssetID, embyAuth.AccessToken)
-	plexPartResp, err := client.Do(mustNewReq(http.MethodGet, plexPartURL))
-	if err != nil {
-		t.Fatalf("plex part file stream (possible 302 redirect?): %v", err)
-	}
-	plexPartBytes, _ := io.ReadAll(plexPartResp.Body)
-	plexPartResp.Body.Close()
-	if plexPartResp.StatusCode != http.StatusOK || !bytes.Equal(plexPartBytes, mp4Bytes) {
-		t.Fatalf("expected 200 and exact MP4 bytes from Plex in-process stream, got status=%d len=%d", plexPartResp.StatusCode, len(plexPartBytes))
-	}
 }
 
 // =============================================================================
@@ -1013,7 +931,6 @@ func TestHomogeneousDistributedJobClaiming(t *testing.T) {
 			NodeID:        nodeID,
 			ListenAddr:    "",
 			EnableEmby:    false,
-			EnablePlex:    false,
 			TicketSecret:  testTicketSecret,
 			SegCacheMaxMB: 16,
 			CQRSMaxMB:     16,

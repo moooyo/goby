@@ -17,39 +17,24 @@ const (
 	// pointer envelopes for durable topics and pure pg_notify for ephemeral signals.
 	BackendPGOutbox BackendKind = "pg_outbox"
 
-	// BackendPGWAL streams PostgreSQL 17 logical replication (pgoutput v1)
-	// directly from core state tables and uses zero-table pg_notify for ephemeral signals.
-	// Frozen by default due to known data-correctness issues; requires explicit
-	// AllowExperimentalWAL opt-in on BusConfig.
-	BackendPGWAL BackendKind = "pg_wal"
-
 	// BackendNATS uses NATS 2.x JetStream for durable state topics and NATS Core
 	// for zero-persistence ephemeral signaling topics.
 	BackendNATS BackendKind = "nats"
 )
 
 const (
-	DefaultWALPublication = "goby_state_pub"
-	DefaultWALSlotPrefix  = "goby_wal"
-	DefaultNATSStream     = "GOBY_STATE"
+	DefaultNATSStream = "GOBY_STATE"
 )
-
-// ErrWALBackendFrozen is returned when BackendPGWAL is requested without
-// explicit experimental opt-in. WALBus is frozen due to known logical
-// replication correctness bugs (endLSN calculation from decoded pgoutput payload
-// length, pre-commit LSN ACK, and missing REPLICA IDENTITY FULL).
-var ErrWALBackendFrozen = errors.New("bus: pg_wal backend is frozen and disabled by default due to known data-correctness issues; use pg_outbox or nats (or set AllowExperimentalWAL for testing)")
 
 var (
 	_ StateStream = (*PGBus)(nil)
-	_ StateStream = (*WALBus)(nil)
 	_ StateStream = (*NATSBus)(nil)
 )
 
 // Valid reports whether k is a supported Bus backend kind.
 func (k BackendKind) Valid() bool {
 	switch k {
-	case BackendPGOutbox, BackendPGWAL, BackendNATS:
+	case BackendPGOutbox, BackendNATS:
 		return true
 	default:
 		return false
@@ -64,7 +49,7 @@ func ParseBackendKind(raw string) (BackendKind, error) {
 	}
 	kind := BackendKind(norm)
 	if !kind.Valid() {
-		return "", fmt.Errorf("bus: unsupported backend %q (must be pg_outbox|pg_wal|nats)", raw)
+		return "", fmt.Errorf("bus: unsupported backend %q (must be pg_outbox|nats)", raw)
 	}
 	return kind, nil
 }
@@ -74,19 +59,9 @@ type BusConfig struct {
 	Backend BackendKind
 	NodeID  string
 
-	// PostgreSQL direct session-mode pool and DSN (used by pg_outbox and pg_wal).
+	// PostgreSQL direct session-mode pool (used by pg_outbox).
 	PGPool            *pgxpool.Pool
 	DirectDatabaseURL string
-
-	// PostgreSQL 17 logical replication settings (used by pg_wal).
-	WALPublication string
-	WALSlotPrefix  string
-	WALSlotName    string
-	WALTemporary   *bool
-
-	// AllowExperimentalWAL explicitly opts into the frozen pg_wal backend.
-	// Production deployments must use pg_outbox or nats.
-	AllowExperimentalWAL bool
 
 	// NATS 2.x Core + JetStream settings (used by nats).
 	NATSURL    string
@@ -101,7 +76,7 @@ func (c BusConfig) Validate() error {
 		kind = BackendPGOutbox
 	}
 	if !kind.Valid() {
-		return fmt.Errorf("bus: unsupported backend %q (must be pg_outbox|pg_wal|nats)", c.Backend)
+		return fmt.Errorf("bus: unsupported backend %q (must be pg_outbox|nats)", c.Backend)
 	}
 	if strings.TrimSpace(c.NodeID) == "" {
 		return errors.New("bus: empty node ID")
@@ -110,27 +85,6 @@ func (c BusConfig) Validate() error {
 	case BackendPGOutbox:
 		if c.PGPool == nil {
 			return errors.New("bus: pg_outbox requires non-nil PGPool")
-		}
-	case BackendPGWAL:
-		if !c.AllowExperimentalWAL {
-			return ErrWALBackendFrozen
-		}
-		if strings.TrimSpace(c.DirectDatabaseURL) == "" {
-			return errors.New("bus: pg_wal requires DirectDatabaseURL")
-		}
-		pub := strings.TrimSpace(c.WALPublication)
-		if pub == "" {
-			pub = DefaultWALPublication
-		}
-		if !isSafePGIdent(pub) {
-			return fmt.Errorf("bus: invalid WAL publication identifier %q", pub)
-		}
-		prefix := strings.TrimSpace(c.WALSlotPrefix)
-		if prefix == "" {
-			prefix = DefaultWALSlotPrefix
-		}
-		if !isSafePGIdent(prefix) {
-			return fmt.Errorf("bus: invalid WAL slot prefix %q", prefix)
 		}
 	case BackendNATS:
 		if strings.TrimSpace(c.NATSURL) == "" {
@@ -154,16 +108,6 @@ func NewDeferred(ctx context.Context, cfg BusConfig) (StateStream, error) {
 	switch cfg.Backend {
 	case BackendPGOutbox:
 		return NewPGBusDeferred(cfg.PGPool, cfg.NodeID)
-	case BackendPGWAL:
-		return NewWALBusDeferred(WALConfig{
-			NodeID:            cfg.NodeID,
-			DirectDatabaseURL: cfg.DirectDatabaseURL,
-			Pool:              cfg.PGPool,
-			Publication:       cfg.WALPublication,
-			SlotPrefix:        cfg.WALSlotPrefix,
-			SlotName:          cfg.WALSlotName,
-			TemporarySlot:     cfg.WALTemporary,
-		})
 	case BackendNATS:
 		return NewNATSBusDeferred(ctx, NATSConfig{
 			NodeID: cfg.NodeID,

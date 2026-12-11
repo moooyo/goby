@@ -11,6 +11,12 @@ import {
 } from '../lib/api.ts';
 import { buildClientCapability } from '../lib/capabilities.ts';
 import {
+  BifThumbnailCache,
+  extractChapterMarkers,
+  findActiveChapter,
+  parseBif,
+} from '../lib/bif.ts';
+import {
   formatEpisodeCode,
   formatSubtitleLabel,
   formatTierLabel,
@@ -69,6 +75,7 @@ export function PlayerPage({
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const assCanvasRef = useRef<HTMLCanvasElement>(null);
+  const scrubberTrackRef = useRef<HTMLDivElement>(null);
 
   const [item, setItem] = useState<ItemDetail | null>(null);
   const [session, setSession] = useState<PlaybackSessionResponse | null>(null);
@@ -98,8 +105,18 @@ export function PlayerPage({
   const [hlsLevels, setHlsLevels] = useState<HlsLevelSummary[]>([]);
   const [activeHlsLevelIdx, setActiveHlsLevelIdx] = useState<number>(-1);
   const [videoHeightPx, setVideoHeightPx] = useState<number>(0);
+  const [scrubPreview, setScrubPreview] = useState<{
+    ms: number;
+    ratio: number;
+    thumbUrl: string | null;
+    chapterTitle?: string;
+  } | null>(null);
+  const [bifReadyNonce, setBifReadyNonce] = useState(0);
 
   const hlsRef = useRef<Hls | null>(null);
+  const bifCacheRef = useRef<BifThumbnailCache | null>(null);
+  const bifFetchKeyRef = useRef<string>('');
+  const bifAbortRef = useRef<AbortController | null>(null);
   const qualityCapRef = useRef<QualityCap | null>(null);
   const playbackRateRef = useRef<number>(1);
   const subPreferenceTouchedRef = useRef(false);
@@ -236,12 +253,61 @@ export function PlayerPage({
       .catch(() => undefined);
   }, [onStateChanged]);
 
-  // Ensure stop is reported if the player unmounts.
+  // Ensure stop is reported and BIF blob URLs are revoked if the player unmounts.
   useEffect(() => {
     return () => {
       sendStopOnce();
+      bifAbortRef.current?.abort();
+      bifCacheRef.current?.dispose();
+      bifCacheRef.current = null;
     };
   }, [sendStopOnce]);
+
+  // Dispose cached BIF thumbnails whenever the active asset changes.
+  useEffect(() => {
+    const key = session ? `${session.asset_id}:${session.media_revision}` : '';
+    if (bifFetchKeyRef.current !== key) {
+      bifAbortRef.current?.abort();
+      bifAbortRef.current = null;
+      bifCacheRef.current?.dispose();
+      bifCacheRef.current = null;
+      bifFetchKeyRef.current = '';
+      setScrubPreview(null);
+    }
+  }, [session?.asset_id, session?.media_revision]);
+
+  const ensureBifLoaded = useCallback(() => {
+    if (!session || !session.asset_id || !session.ticket) return;
+    const key = `${session.asset_id}:${session.media_revision}`;
+    if (bifFetchKeyRef.current === key) return;
+    bifFetchKeyRef.current = key;
+
+    let bifUrl: string;
+    try {
+      bifUrl = api.getTrickplayBifUrl(session.asset_id, session.ticket);
+    } catch {
+      return;
+    }
+
+    const controller = new AbortController();
+    bifAbortRef.current = controller;
+
+    void (async () => {
+      try {
+        const resp = await fetch(bifUrl, { signal: controller.signal, credentials: 'omit' });
+        if (!resp.ok) return; // 404 when trickplay.bif is not yet generated is expected.
+        const buf = await resp.arrayBuffer();
+        if (controller.signal.aborted) return;
+        const archive = parseBif(buf);
+        if (archive.frames.length === 0) return;
+        bifCacheRef.current?.dispose();
+        bifCacheRef.current = new BifThumbnailCache(archive);
+        setBifReadyNonce((n) => n + 1);
+      } catch {
+        // Ignore network/abort/parse errors; scrubbing still works without thumbnails.
+      }
+    })();
+  }, [session]);
 
   // Attach Direct Play or hls.js CMAF media stream to <video>.
   useEffect(() => {
@@ -857,7 +923,48 @@ export function PlayerPage({
       positionMs < m.end_ms - 1000,
   );
 
+  const chapters = useMemo(
+    () => extractChapterMarkers(session?.markers),
+    [session?.markers],
+  );
+
+  const activeChapter = useMemo(
+    () => findActiveChapter(chapters, positionMs),
+    [chapters, positionMs],
+  );
+
   const effectiveDurationMs = Math.max(durationMs, session?.duration_ms ?? 0, 1);
+
+  // Refresh active hover thumbnail once a lazy BIF fetch finishes.
+  useEffect(() => {
+    if (bifReadyNonce === 0) return;
+    setScrubPreview((prev) => {
+      if (!prev) return prev;
+      const thumbUrl = bifCacheRef.current?.getUrlAtMs(prev.ms) ?? null;
+      return thumbUrl === prev.thumbUrl ? prev : { ...prev, thumbUrl };
+    });
+  }, [bifReadyNonce]);
+
+  const updateScrubPreviewFromClientX = useCallback(
+    (clientX: number) => {
+      const track = scrubberTrackRef.current;
+      if (!track) return;
+      const rect = track.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      ensureBifLoaded();
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const hoverMs = Math.round(ratio * effectiveDurationMs);
+      const thumbUrl = bifCacheRef.current?.getUrlAtMs(hoverMs) ?? null;
+      const hoverChapter = findActiveChapter(chapters, hoverMs);
+      setScrubPreview({
+        ms: hoverMs,
+        ratio,
+        thumbUrl,
+        chapterTitle: hoverChapter?.title,
+      });
+    },
+    [ensureBifLoaded, effectiveDurationMs, chapters],
+  );
 
   return (
     <div className="player-shell" ref={stageRef}>
@@ -1077,15 +1184,80 @@ export function PlayerPage({
       <footer className="player-controls">
         <div className="player-scrubber">
           <span className="player-time">{formatTimestampMs(positionMs)}</span>
-          <input
-            type="range"
-            min={0}
-            max={effectiveDurationMs}
-            step={1000}
-            value={Math.min(positionMs, effectiveDurationMs)}
-            aria-label="Seek position"
-            onChange={(e) => seekToMs(Number(e.target.value))}
-          />
+          <div
+            className="player-scrubber__track"
+            ref={scrubberTrackRef}
+            onPointerEnter={(e) => updateScrubPreviewFromClientX(e.clientX)}
+            onPointerMove={(e) => updateScrubPreviewFromClientX(e.clientX)}
+            onPointerLeave={() => setScrubPreview(null)}
+          >
+            {scrubPreview && (
+              <div
+                className="scrub-preview"
+                data-testid="scrub-preview"
+                style={{ left: `${Math.max(8, Math.min(92, scrubPreview.ratio * 100))}%` }}
+              >
+                {scrubPreview.thumbUrl && (
+                  <img
+                    src={scrubPreview.thumbUrl}
+                    alt=""
+                    className="scrub-preview__img"
+                    draggable={false}
+                  />
+                )}
+                <div className="scrub-preview__meta">
+                  <span className="scrub-preview__time">
+                    {formatTimestampMs(scrubPreview.ms)}
+                  </span>
+                  {scrubPreview.chapterTitle && (
+                    <span className="scrub-preview__chapter">
+                      {scrubPreview.chapterTitle}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {chapters.length > 0 && (
+              <div className="player-scrubber__ticks" aria-hidden="true">
+                {chapters.map((ch, idx) => {
+                  if (ch.start_ms <= 0 || ch.start_ms >= effectiveDurationMs) return null;
+                  const pct = (ch.start_ms / effectiveDurationMs) * 100;
+                  return (
+                    <span
+                      key={`${ch.start_ms}-${idx}`}
+                      className="player-scrubber__tick"
+                      style={{ left: `${pct}%` }}
+                      title={ch.title || `Chapter ${idx + 1}`}
+                    />
+                  );
+                })}
+              </div>
+            )}
+
+            <input
+              type="range"
+              min={0}
+              max={effectiveDurationMs}
+              step={1000}
+              value={Math.min(positionMs, effectiveDurationMs)}
+              aria-label="Seek position"
+              onChange={(e) => {
+                const nextMs = Number(e.target.value);
+                seekToMs(nextMs);
+                if (scrubPreview) {
+                  const thumbUrl = bifCacheRef.current?.getUrlAtMs(nextMs) ?? null;
+                  const ch = findActiveChapter(chapters, nextMs);
+                  setScrubPreview({
+                    ms: nextMs,
+                    ratio: Math.max(0, Math.min(1, nextMs / effectiveDurationMs)),
+                    thumbUrl,
+                    chapterTitle: ch?.title,
+                  });
+                }
+              }}
+            />
+          </div>
           <span className="player-time">{formatTimestampMs(durationMs || session?.duration_ms)}</span>
         </div>
 
@@ -1149,6 +1321,23 @@ export function PlayerPage({
           </div>
 
           <div className="player-bar__group">
+            {chapters.length > 0 && (
+              <label className="track-picker" data-testid="chapter-picker">
+                <Icon name="collections" size={16} />
+                <select
+                  aria-label="Chapters"
+                  value={activeChapter ? activeChapter.start_ms : chapters[0]!.start_ms}
+                  onChange={(e) => seekToMs(Number(e.target.value))}
+                >
+                  {chapters.map((ch, idx) => (
+                    <option key={`${ch.start_ms}-${idx}`} value={ch.start_ms}>
+                      {`${formatTimestampMs(ch.start_ms)} · ${ch.title || `Chapter ${idx + 1}`}`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
             {session && qualityOptions.length > 1 && (
               <label className="track-picker">
                 <Icon name="quality" size={16} />

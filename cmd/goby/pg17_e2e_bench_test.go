@@ -140,9 +140,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 	cfgA := Config{
 		NodeID:             "pg-node-a",
 		ListenAddr:         "127.0.0.1:0",
-		PlexListenAddr:     "127.0.0.1:0",
 		EnableEmby:         true,
-		EnablePlex:         true,
 		DatabaseURL:        dbURL,
 		TicketSecret:       ticketSecret,
 		WorkerSharedSecret: workerSecret,
@@ -239,8 +237,6 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 	defer srvA.Close()
 	srvB := httptest.NewServer(nodeB.Handler())
 	defer srvB.Close()
-	plexA := httptest.NewServer(nodeA.PlexHandler())
-	defer plexA.Close()
 
 	// 1. Native login on Node A -> 1-RTT playback session -> serve /media/v1 on Node B (non-sticky HA!).
 	loginToken, sessID := pgTestNativeLogin(t, srvA.URL, "alice", "alice-pass-123")
@@ -280,7 +276,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 		t.Fatalf("Node B remux master failed: status=%d body=%s", respB.StatusCode, string(bodyB))
 	}
 
-	// 2. Real Emby PlaybackInfo + in-process stream (zero 302) + Progress -> Plex Continue Watching!
+	// 2. Real Emby PlaybackInfo + in-process stream (zero 302) + Progress -> Continue Watching!
 	embyToken := pgTestEmbyLogin(t, srvA.URL, "alice", "alice-pass-123")
 	embyHexID := idcodec.EncodeHex32(itemID)
 	reqStream, _ := http.NewRequest(http.MethodGet, srvA.URL+"/emby/Videos/"+embyHexID+"/stream", nil)
@@ -308,20 +304,6 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 		"PositionTicks": int64(20_000_000),
 		"PlaySessionId": "emby-pg-test",
 	})
-
-	// Plex /hubs/continueWatching on Node A sees the exact item immediately!
-	plexReq, _ := http.NewRequest(http.MethodGet, plexA.URL+"/hubs/continueWatching", nil)
-	plexReq.Header.Set("X-Plex-Token", loginToken)
-	plexReq.Header.Set("Accept", "application/json")
-	plexResp, err := http.DefaultClient.Do(plexReq)
-	if err != nil {
-		t.Fatalf("Plex continueWatching: %v", err)
-	}
-	plexBody, _ := io.ReadAll(plexResp.Body)
-	plexResp.Body.Close()
-	if plexResp.StatusCode != http.StatusOK || !strings.Contains(string(plexBody), fmt.Sprintf(`"ratingKey":"%d"`, itemID)) {
-		t.Fatalf("Plex continueWatching missing item %d: status=%d body=%s", itemID, plexResp.StatusCode, string(plexBody))
-	}
 
 	// 3. Cross-node revocation over REAL PostgreSQL LISTEN/NOTIFY (Node A revokes -> Node B rejects ticket!).
 	if err := nodeA.identity.RevokeSession(ctx, sessID); err != nil {
@@ -799,7 +781,6 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		NodeID:             "bench-node",
 		ListenAddr:         "127.0.0.1:0",
 		EnableEmby:         true,
-		EnablePlex:         true,
 		DatabaseURL:        dbURL,
 		TicketSecret:       strings.Repeat("b", 32),
 		WorkerSharedSecret: strings.Repeat("w", 32),

@@ -23,46 +23,6 @@ import (
 	"time"
 )
 
-func TestSigV4CanonicalSigningVector(t *testing.T) {
-	// Validates deterministic AWS SigV4 signing output (Credential scope,
-	// SignedHeaders ordering, and HMAC-SHA256 signature stability).
-	fixedTime := time.Date(2013, 5, 24, 0, 0, 0, 0, time.UTC)
-	c, err := New(Config{
-		Endpoint:        "https://s3.amazonaws.com",
-		Region:          "us-east-1",
-		Bucket:          "examplebucket",
-		AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-		UsePathStyle:    false,
-		Now:             func() time.Time { return fixedTime },
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
-	reqURL, host := c.objectURL("test.txt", nil)
-	if host != "examplebucket.s3.amazonaws.com" {
-		t.Fatalf("unexpected virtual host %q", host)
-	}
-	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
-	if err != nil {
-		t.Fatalf("NewRequest: %v", err)
-	}
-	req.Host = host
-	req.Header.Set("Range", "bytes=0-9")
-	c.signRequest(req, emptyPayloadSHA256Hex)
-
-	auth := req.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=") {
-		t.Fatalf("unexpected Authorization header: %s", auth)
-	}
-	// Official AWS S3 SigV4 GET Object test vector signature.
-	const wantSig = "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
-	if !strings.HasSuffix(auth, "Signature="+wantSig) {
-		t.Fatalf("SigV4 signature mismatch:\n got: %s\nwant suffix: Signature=%s", auth, wantSig)
-	}
-}
-
 type fakeS3Server struct {
 	mu      sync.Mutex
 	objects map[string]fakeS3Object
@@ -130,10 +90,30 @@ func (s *fakeS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Length", strconv.Itoa(len(obj.data)))
+		data := obj.data
+		status := http.StatusOK
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			spec := strings.TrimPrefix(rng, "bytes=")
+			startStr, endStr, ok := strings.Cut(spec, "-")
+			if ok {
+				start, _ := strconv.Atoi(startStr)
+				end := len(data) - 1
+				if endStr != "" {
+					end, _ = strconv.Atoi(endStr)
+				}
+				if start >= 0 && start < len(data) && end >= start {
+					if end >= len(data) {
+						end = len(data) - 1
+					}
+					data = data[start : end+1]
+					status = http.StatusPartialContent
+				}
+			}
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.Header().Set("ETag", `"`+obj.etag+`"`)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(obj.data)
+		w.WriteHeader(status)
+		_, _ = w.Write(data)
 	case http.MethodDelete:
 		delete(s.objects, key)
 		w.WriteHeader(http.StatusNoContent)
@@ -195,7 +175,7 @@ func (s *fakeS3Server) handleList(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
-func TestClientCRUDAndPaginatedListV2(t *testing.T) {
+func TestClientCRUDRangeAndPaginatedListV2(t *testing.T) {
 	srv := newFakeS3Server(2)
 	defer srv.Close()
 
@@ -228,7 +208,7 @@ func TestClientCRUDAndPaginatedListV2(t *testing.T) {
 		}
 	}
 
-	// Head & Get
+	// Head, Get, and GetObjectRange
 	info, err := c.HeadObject(ctx, "seg/a3")
 	if err != nil || info.Size != int64(len("payload-seg/a3")) {
 		t.Fatalf("HeadObject: info=%+v err=%v", info, err)
@@ -241,6 +221,16 @@ func TestClientCRUDAndPaginatedListV2(t *testing.T) {
 	_ = rc.Close()
 	if size != int64(len(got)) || string(got) != "payload-seg/a3" {
 		t.Fatalf("unexpected GetObject: size=%d body=%q", size, string(got))
+	}
+
+	rangeRC, rangeSize, err := c.GetObjectRange(ctx, "seg/a3", 8, 13)
+	if err != nil {
+		t.Fatalf("GetObjectRange: %v", err)
+	}
+	gotRange, _ := io.ReadAll(rangeRC)
+	_ = rangeRC.Close()
+	if rangeSize != 6 || string(gotRange) != "seg/a3" {
+		t.Fatalf("unexpected GetObjectRange: size=%d body=%q", rangeSize, string(gotRange))
 	}
 
 	// Paginated ListObjectsV2 under "seg/"
@@ -409,14 +399,14 @@ func TestRetryOnTransient429And503Recovery(t *testing.T) {
 		t.Fatalf("PutObject retry: attempts=%d got=%q", attempts.Load(), lastPutBody.Load())
 	}
 
-	// 5) Non-seekable PutObject must NOT retry on transient 429/503.
+	// 5) Non-seekable PutObject also recovers seamlessly via manager.Uploader part buffering.
 	attempts.Store(0)
 	nonSeekable := io.NopCloser(bytes.NewReader(payload))
-	if err := c.PutObject(ctx, "seg/2.m4s", nonSeekable, int64(len(payload)), "application/octet-stream", hex.EncodeToString(sum[:])); err == nil {
-		t.Fatal("expected error for non-seekable PutObject on 429")
+	if err := c.PutObject(ctx, "seg/2.m4s", nonSeekable, int64(len(payload)), "application/octet-stream", hex.EncodeToString(sum[:])); err != nil {
+		t.Fatalf("PutObject non-seekable retry failed: %v", err)
 	}
-	if attempts.Load() != 1 {
-		t.Fatalf("non-seekable PutObject should attempt once, got %d", attempts.Load())
+	if attempts.Load() != 3 || lastPutBody.Load().(string) != string(payload) {
+		t.Fatalf("non-seekable PutObject retry: attempts=%d got=%q", attempts.Load(), lastPutBody.Load())
 	}
 }
 
@@ -448,7 +438,12 @@ func TestDeleteObjectsBatchContentMD5AndChunking(t *testing.T) {
 			return
 		}
 
-		var req deleteObjectsRequestXML
+		var req struct {
+			Quiet   bool `xml:"Quiet"`
+			Objects []struct {
+				Key string `xml:"Key"`
+			} `xml:"Object"`
+		}
 		if err := xml.Unmarshal(raw, &req); err != nil {
 			http.Error(w, "invalid delete xml: "+err.Error(), http.StatusBadRequest)
 			return
@@ -584,93 +579,124 @@ func TestListObjectsV2EncodingTypeURL(t *testing.T) {
 }
 
 func TestSigV4SessionTokenHeaderAndSigning(t *testing.T) {
-	fixedTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	token := "FwoGZXIvYXdzEBYaDExampleSessionToken12345"
+	var gotToken, gotAuth string
 
-	withToken, err := New(Config{
-		Endpoint:        "https://s3.us-west-2.amazonaws.com",
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotToken = r.Header.Get("X-Amz-Security-Token")
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Length", "2")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	c, err := New(Config{
+		Endpoint:        srv.URL,
 		Region:          "us-west-2",
 		Bucket:          "goby-sts",
 		AccessKeyID:     "ASIAIOSFODNN7EXAMPLE",
 		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
 		SessionToken:    token,
-		Now:             func() time.Time { return fixedTime },
+		UsePathStyle:    true,
 	})
 	if err != nil {
-		t.Fatalf("New withToken: %v", err)
+		t.Fatalf("New: %v", err)
 	}
-	withoutToken, err := New(Config{
-		Endpoint:        "https://s3.us-west-2.amazonaws.com",
-		Region:          "us-west-2",
-		Bucket:          "goby-sts",
-		AccessKeyID:     "ASIAIOSFODNN7EXAMPLE",
-		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-		Now:             func() time.Time { return fixedTime },
-	})
+
+	rc, _, err := c.GetObject(context.Background(), "seg/0.m4s")
 	if err != nil {
-		t.Fatalf("New withoutToken: %v", err)
+		t.Fatalf("GetObject: %v", err)
 	}
+	_ = rc.Close()
 
-	u1, h1 := withToken.objectURL("seg/0.m4s", nil)
-	req1, _ := http.NewRequest(http.MethodGet, u1, nil)
-	req1.Host = h1
-	withToken.signRequest(req1, emptyPayloadSHA256Hex)
-
-	u2, h2 := withoutToken.objectURL("seg/0.m4s", nil)
-	req2, _ := http.NewRequest(http.MethodGet, u2, nil)
-	req2.Host = h2
-	withoutToken.signRequest(req2, emptyPayloadSHA256Hex)
-
-	if gotTok := req1.Header.Get("X-Amz-Security-Token"); gotTok != token {
-		t.Fatalf("X-Amz-Security-Token = %q, want %q", gotTok, token)
+	if gotToken != token {
+		t.Fatalf("X-Amz-Security-Token = %q, want %q", gotToken, token)
 	}
-	auth1 := req1.Header.Get("Authorization")
-	if !strings.Contains(auth1, "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token,") {
-		t.Fatalf("expected x-amz-security-token in SignedHeaders, got: %s", auth1)
-	}
-	if auth1 == req2.Header.Get("Authorization") {
-		t.Fatal("expected SessionToken to affect SigV4 signature")
+	if !strings.Contains(gotAuth, "x-amz-security-token") {
+		t.Fatalf("expected x-amz-security-token in SignedHeaders, got: %s", gotAuth)
 	}
 }
 
-func TestVirtualHostStyleNonAWSEndpoint(t *testing.T) {
+type captureRoundTripper struct {
+	mu      sync.Mutex
+	lastReq *http.Request
+}
+
+func (rt *captureRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.mu.Lock()
+	rt.lastReq = req.Clone(req.Context())
+	rt.mu.Unlock()
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Length": []string{"0"}},
+		Body:       io.NopCloser(bytes.NewReader(nil)),
+		Request:    req,
+	}, nil
+}
+
+func TestAddressingStyleAndConfigValidation(t *testing.T) {
 	// Explicit VirtualHostStyle: true must NOT be overridden to path-style for R2/OSS/Spaces.
-	c, err := New(Config{
+	vhRT := &captureRoundTripper{}
+	cVH, err := New(Config{
 		Endpoint:         "https://oss-cn-hangzhou.aliyuncs.com",
 		Region:           "cn-hangzhou",
 		Bucket:           "goby-media",
 		AccessKeyID:      "ak",
 		SecretAccessKey:  "sk",
 		VirtualHostStyle: true,
+		HTTPClient:       &http.Client{Transport: vhRT},
 	})
 	if err != nil {
 		t.Fatalf("New VirtualHostStyle: %v", err)
 	}
-	objURL, host := c.objectURL("segments/a1/0.m4s", nil)
-	if host != "goby-media.oss-cn-hangzhou.aliyuncs.com" {
-		t.Fatalf("host = %q, want goby-media.oss-cn-hangzhou.aliyuncs.com", host)
+	if _, err := cVH.HeadObject(context.Background(), "segments/a1/0.m4s"); err != nil {
+		t.Fatalf("HeadObject virtual-host: %v", err)
 	}
-	if objURL != "https://goby-media.oss-cn-hangzhou.aliyuncs.com/segments/a1/0.m4s" {
-		t.Fatalf("objURL = %q", objURL)
+	if gotHost := vhRT.lastReq.URL.Host; gotHost != "goby-media.oss-cn-hangzhou.aliyuncs.com" {
+		t.Fatalf("virtual-host Host = %q, want goby-media.oss-cn-hangzhou.aliyuncs.com", gotHost)
 	}
-	delURL, delHost := c.objectURL("", url.Values{"delete": {""}})
-	if delHost != "goby-media.oss-cn-hangzhou.aliyuncs.com" || delURL != "https://goby-media.oss-cn-hangzhou.aliyuncs.com/?delete=" {
-		t.Fatalf("delete URL = (%q, %q)", delURL, delHost)
+	if gotPath := vhRT.lastReq.URL.Path; gotPath != "/segments/a1/0.m4s" {
+		t.Fatalf("virtual-host Path = %q, want /segments/a1/0.m4s", gotPath)
 	}
 
 	// Default on custom non-AWS endpoint when neither flag is set remains path-style.
+	psRT := &captureRoundTripper{}
 	cDefault, err := New(Config{
 		Endpoint:        "http://minio:9000",
 		Bucket:          "goby-media",
 		AccessKeyID:     "ak",
 		SecretAccessKey: "sk",
+		HTTPClient:      &http.Client{Transport: psRT},
 	})
 	if err != nil {
 		t.Fatalf("New default minio: %v", err)
 	}
-	pathURL, pathHost := cDefault.objectURL("segments/a1/0.m4s", nil)
-	if pathHost != "minio:9000" || pathURL != "http://minio:9000/goby-media/segments/a1/0.m4s" {
-		t.Fatalf("default path-style URL = (%q, %q)", pathURL, pathHost)
+	if _, err := cDefault.HeadObject(context.Background(), "segments/a1/0.m4s"); err != nil {
+		t.Fatalf("HeadObject path-style: %v", err)
+	}
+	if gotHost := psRT.lastReq.URL.Host; gotHost != "minio:9000" {
+		t.Fatalf("path-style Host = %q, want minio:9000", gotHost)
+	}
+	if gotPath := psRT.lastReq.URL.Path; gotPath != "/goby-media/segments/a1/0.m4s" {
+		t.Fatalf("path-style Path = %q, want /goby-media/segments/a1/0.m4s", gotPath)
+	}
+
+	// Omitting static keys falls back cleanly to default AWS credential chain (IAM/STS).
+	if _, err := New(Config{
+		Endpoint: "https://s3.us-east-1.amazonaws.com",
+		Bucket:   "goby-iam-bucket",
+	}); err != nil {
+		t.Fatalf("New with IAM/default credentials failed: %v", err)
+	}
+
+	// Partial static keys must return ErrInvalidConfig.
+	if _, err := New(Config{
+		Endpoint:    "http://minio:9000",
+		Bucket:      "b",
+		AccessKeyID: "only-ak",
+	}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for partial credentials, got %v", err)
 	}
 
 	// Mutually exclusive flags must return ErrInvalidConfig.

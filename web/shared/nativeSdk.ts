@@ -2,6 +2,15 @@
 // Zero Emby coupling: all timestamps/durations are in milliseconds and IDs are int64 numbers.
 
 import type {
+  Collection,
+  CollectionCreateRequest,
+  CollectionDetail as GeneratedCollectionDetail,
+  CollectionEntry as GeneratedCollectionEntry,
+  CollectionItemsRequest,
+  CollectionListResponse as GeneratedCollectionListResponse,
+  CollectionShare as GeneratedCollectionShare,
+  CollectionShareRequest,
+  CollectionUpdateRequest,
   ErrorEnvelope,
   LoginRequest,
   LoginResponse,
@@ -19,7 +28,16 @@ import type {
 } from './generated/v1Types.ts';
 
 export type {
+  Collection,
+  CollectionCreateRequest,
+  CollectionItemsRequest,
+  CollectionShareRequest,
+  CollectionUpdateRequest,
   ErrorEnvelope,
+  GeneratedCollectionDetail,
+  GeneratedCollectionEntry,
+  GeneratedCollectionListResponse,
+  GeneratedCollectionShare,
   LoginRequest,
   LoginResponse,
   MeResponse,
@@ -32,6 +50,9 @@ export type {
   WorkerHeartbeatRequest,
   WorkerRegisterRequest,
 };
+
+export type CollectionKind = NonNullable<Collection['kind']>;
+export type CollectionVisibility = NonNullable<Collection['visibility']>;
 
 export type NativeUser = GeneratedUser;
 export type UserRole = NativeUser['role'];
@@ -388,6 +409,12 @@ export class GobyNativeClient {
       return parsed.href;
     }
     throw new NativeApiError(0, 'untrusted_media_url', 'Media URL must be an origin-relative /media/v1/ path.');
+  }
+
+  getTrickplayBifUrl(assetId: number, ticket: string): string {
+    const safeAssetId = encodeURIComponent(String(assetId));
+    const safeTicket = encodeURIComponent(ticket);
+    return this.resolveMediaUrl(`/media/v1/assets/${safeAssetId}/trickplay.bif?ticket=${safeTicket}`);
   }
 
   async login(

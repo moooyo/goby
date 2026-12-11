@@ -59,8 +59,8 @@ type Event struct {
 type Handler func(ctx context.Context, ev Event)
 
 // Bus abstracts cross-node pub/sub so homogeneous goby nodes can run over
-// PostgreSQL LISTEN/NOTIFY outbox by default, PostgreSQL 17 logical replication
-// (pgoutput), or NATS Core + JetStream on very large clusters.
+// PostgreSQL LISTEN/NOTIFY outbox by default or NATS Core + JetStream on
+// very large clusters.
 type Bus interface {
 	Publish(ctx context.Context, topic Topic, payload any) error
 	Subscribe(topic Topic, handler Handler) (unsubscribe func())
@@ -68,8 +68,8 @@ type Bus interface {
 }
 
 // StateStream is an optional extension of Bus implemented by durable streaming
-// backends (PGBus, WALBus, NATSBus) that support capturing a startup watermark
-// W0 before loading initial state snapshots and then starting ordered delivery
+// backends (PGBus, NATSBus) that support capturing a startup watermark W0
+// before loading initial state snapshots and then starting ordered delivery
 // strictly after W0 with zero missed events.
 type StateStream interface {
 	Bus

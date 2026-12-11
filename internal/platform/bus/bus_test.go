@@ -740,8 +740,6 @@ func TestParseBackendKindAndBusConfigValidation(t *testing.T) {
 		{"", BackendPGOutbox},
 		{"pg_outbox", BackendPGOutbox},
 		{"PG_OUTBOX", BackendPGOutbox},
-		{"pg_wal", BackendPGWAL},
-		{"  Pg_Wal  ", BackendPGWAL},
 		{"nats", BackendNATS},
 		{"NATS", BackendNATS},
 	}
@@ -758,49 +756,14 @@ func TestParseBackendKindAndBusConfigValidation(t *testing.T) {
 	if _, err := ParseBackendKind("redis"); err == nil {
 		t.Fatal("expected error for unsupported backend redis")
 	}
+	if _, err := ParseBackendKind("pg_wal"); err == nil {
+		t.Fatal("expected error for removed backend pg_wal")
+	}
 
 	// Backend-specific BusConfig validation checks.
 	if err := (BusConfig{Backend: BackendPGOutbox, NodeID: "n1"}).Validate(); err == nil {
 		t.Fatal("expected pg_outbox without PGPool to fail validation")
 	}
-	// pg_wal is frozen by default and must be rejected unless AllowExperimentalWAL is set.
-	frozenCfg := BusConfig{
-		Backend:           BackendPGWAL,
-		NodeID:            "n1",
-		DirectDatabaseURL: "postgres://goby:pass@127.0.0.1:5432/goby",
-	}
-	if err := frozenCfg.Validate(); !errors.Is(err, ErrWALBackendFrozen) {
-		t.Fatalf("expected ErrWALBackendFrozen without AllowExperimentalWAL, got %v", err)
-	}
-	if _, err := NewDeferred(context.Background(), frozenCfg); !errors.Is(err, ErrWALBackendFrozen) {
-		t.Fatalf("expected NewDeferred to reject frozen pg_wal with ErrWALBackendFrozen, got %v", err)
-	}
-	if err := (BusConfig{Backend: BackendPGWAL, NodeID: "n1", AllowExperimentalWAL: true}).Validate(); err == nil {
-		t.Fatal("expected pg_wal without DirectDatabaseURL to fail validation")
-	}
-	if err := (BusConfig{
-		Backend:              BackendPGWAL,
-		NodeID:               "n1",
-		DirectDatabaseURL:    "postgres://goby:pass@127.0.0.1:5432/goby",
-		WALPublication:       "bad;drop table",
-		AllowExperimentalWAL: true,
-	}).Validate(); err == nil {
-		t.Fatal("expected pg_wal with unsafe publication name to fail validation")
-	}
-	allowedWALCfg := BusConfig{
-		Backend:              BackendPGWAL,
-		NodeID:               "n1",
-		DirectDatabaseURL:    "postgres://goby:pass@127.0.0.1:5432/goby",
-		AllowExperimentalWAL: true,
-	}
-	if err := allowedWALCfg.Validate(); err != nil {
-		t.Fatalf("valid opted-in pg_wal BusConfig failed validation: %v", err)
-	}
-	walStream, err := NewDeferred(context.Background(), allowedWALCfg)
-	if err != nil {
-		t.Fatalf("NewDeferred with AllowExperimentalWAL failed: %v", err)
-	}
-	_ = walStream.Close()
 	if err := (BusConfig{Backend: BackendNATS, NodeID: "n1"}).Validate(); err == nil {
 		t.Fatal("expected nats without NATSURL to fail validation")
 	}
@@ -810,7 +773,7 @@ func TestParseBackendKindAndBusConfigValidation(t *testing.T) {
 }
 
 // busParityHarness adapts each Bus implementation (MemoryBus, PGBus outbox v2,
-// WALBus pgoutput+pg_notify, NATSBus JetStream+Core) to one shared contract suite.
+// NATSBus JetStream+Core) to one shared contract suite.
 type busParityHarness struct {
 	name             string
 	bus              Bus
@@ -1006,79 +969,29 @@ func TestBusBackendContractParity(t *testing.T) {
 		})
 	})
 
-	t.Run("WALBus_PGOutput", func(t *testing.T) {
-		wb, err := NewWALBusDeferred(WALConfig{NodeID: "parity-wal"})
-		if err != nil {
-			t.Fatalf("NewWALBusDeferred: %v", err)
-		}
-		var outboxWrites atomic.Int32
-		wb.execNotifyFn = func(ctx context.Context, _ string, payload string) error {
-			wb.handleSignalPayload(ctx, payload)
-			return nil
-		}
-
-		// Register relation metadata for durable table WAL translation.
-		ts := time.Now().UTC()
-		_ = wb.ProcessXLogData(context.Background(), XLogData{
-			WALStart: 0x10, ServerWALEnd: 0x20, ServerTime: ts,
-			WALData: encodeRelation(1, "public", "revocations", 'f', []RelationColumn{
-				{Flags: 1, Name: "id"}, {Name: "scope"}, {Name: "target_id"}, {Name: "min_epoch"}, {Name: "expires_at"},
-			}),
-		})
-		_ = wb.ProcessXLogData(context.Background(), XLogData{
-			WALStart: 0x20, ServerWALEnd: 0x30, ServerTime: ts,
-			WALData: encodeRelation(2, "public", "catalog_items", 'd', []RelationColumn{
-				{Flags: 1, Name: "id"}, {Name: "library_id"},
-			}),
-		})
-		_ = wb.ProcessXLogData(context.Background(), XLogData{
-			WALStart: 0x30, ServerWALEnd: 0x40, ServerTime: ts,
-			WALData: encodeRelation(3, "public", "user_item_state", 'd', []RelationColumn{
-				{Flags: 1, Name: "user_id"}, {Flags: 1, Name: "item_id"}, {Name: "watched"},
-				{Name: "position_ms"}, {Name: "play_count"}, {Name: "favorite"}, {Name: "last_played_at"},
-			}),
-		})
-
-		var nextLSN LSN = 0x100
-		runBusContractSuite(t, busParityHarness{
-			name: "WALBus",
-			bus:  wb,
-			emitDurable: func(ctx context.Context, topic Topic, _ any) error {
-				nextLSN += 0x100
-				var walData []byte
-				switch topic {
-				case TopicRevocation:
-					walData = encodeInsert(1, []TupleColumn{textCol("1"), textCol("session"), textCol("77"), textCol("0"), textCol("2026-12-12 00:00:00+00")})
-				case TopicCatalogDelta:
-					walData = encodeInsert(2, []TupleColumn{textCol("101"), textCol("3")})
-				case TopicPlaystate:
-					walData = encodeInsert(3, []TupleColumn{textCol("5"), textCol("101"), textCol("t"), textCol("0"), textCol("1"), textCol("f"), textCol("2026-12-11 19:00:00+00")})
-				}
-				if err := wb.ProcessXLogData(ctx, XLogData{WALStart: nextLSN, ServerWALEnd: nextLSN + 0x10, ServerTime: ts, WALData: encodeBegin(nextLSN+0x20, ts, 1)}); err != nil {
-					return err
-				}
-				if err := wb.ProcessXLogData(ctx, XLogData{WALStart: nextLSN + 0x10, ServerWALEnd: nextLSN + 0x20, ServerTime: ts, WALData: walData}); err != nil {
-					return err
-				}
-				return wb.ProcessXLogData(ctx, XLogData{WALStart: nextLSN + 0x20, ServerWALEnd: nextLSN + 0x30, ServerTime: ts, WALData: encodeCommit(0, nextLSN+0x20, nextLSN+0x30, ts)})
-			},
-			triggerReset: func(ctx context.Context) {
-				wb.HandleReplicationError(ctx, &pgconn.PgError{Code: pgCodeObjectNotInState, Message: "replication slot invalidated"})
-			},
-			durableWriteCnt:  func() int { return int(outboxWrites.Load()) },
-			supportsCloseErr: true,
-		})
-	})
-
 	t.Run("NATSBus_JetStreamAndCore", func(t *testing.T) {
-		srv := startMockNATSServer(t, "", nil)
-		nb, err := NewNATSBus(context.Background(), NATSConfig{
-			NodeID:        "parity-nats",
-			URL:           srv.URL(),
-			ReconnectWait: 20 * time.Millisecond,
-		})
-		if err != nil {
-			t.Fatalf("NewNATSBus: %v", err)
+		var (
+			jsMu    sync.Mutex
+			jsSeq   uint64
+			jsCount atomic.Int32
+			nb      *NATSBus
+		)
+		nb = &NATSBus{
+			cfg:   NATSConfig{NodeID: "parity-nats", Stream: DefaultNATSStream},
+			local: NewMemoryBus("parity-nats"),
+			publishDurableFn: func(_ context.Context, subject string, payload []byte) (uint64, error) {
+				jsMu.Lock()
+				jsSeq++
+				seq := jsSeq
+				jsMu.Unlock()
+				jsCount.Add(1)
+				nb.deliverDurablePayload(subject, payload, seq)
+				return seq, nil
+			},
+			publishCoreFn: func(subject string, payload []byte) error {
+				nb.deliverCorePayload(subject, payload)
+				return nil
+			},
 		}
 		runBusContractSuite(t, busParityHarness{
 			name: "NATSBus",
@@ -1087,10 +1000,9 @@ func TestBusBackendContractParity(t *testing.T) {
 				return nb.Publish(ctx, topic, payload)
 			},
 			triggerReset: func(_ context.Context) {
-				srv.PurgeBefore(DefaultNATSStream, 999)
-				srv.DropAllClients()
+				nb.enqueueEpochReset("jetstream_purged", 3, 999)
 			},
-			durableWriteCnt:  srv.JSStoredCount,
+			durableWriteCnt:  func() int { return int(jsCount.Load()) },
 			supportsCloseErr: true,
 		})
 	})

@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -1341,27 +1343,196 @@ func (a *Adapter) resolveItemSummary(ctx context.Context, access catalog.UserAcc
 	return detail.ItemSummary, nil
 }
 
-func selectAssetID(versions []catalog.MediaVersion, rawMediaSourceID string) int64 {
+// GET/HEAD /emby/Items/{itemId}/Download and /emby/Items/{itemId}/File
+func (a *Adapter) handleItemDownload(w http.ResponseWriter, r *http.Request) {
+	if a.catalog == nil || a.mediaPlane == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
+		return
+	}
+
+	principal, _ := principalFromContext(r.Context())
+	if !principal.User.AllowDownload {
+		writeEmbyError(w, http.StatusForbidden, "content downloading is disabled for this user")
+		return
+	}
+
+	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
+	if err != nil {
+		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+		return
+	}
+
+	detail, err := a.catalog.GetDetail(r.Context(), userAccessFromUser(principal.User), itemID)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
+	asset, ok := selectAsset(detail.Versions, queryParam(r.URL.Query(), "MediaSourceId"))
+	if !ok || asset.ID <= 0 {
+		writeEmbyError(w, http.StatusNotFound, "no downloadable asset found")
+		return
+	}
+
+	filename := strings.TrimSpace(path.Base(strings.ReplaceAll(asset.RelPath, "\\", "/")))
+	if filename == "" || filename == "." || filename == "/" {
+		ext := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(asset.Container)), ".")
+		if ext == "" {
+			ext = "bin"
+		}
+		filename = fmt.Sprintf("item-%d.%s", itemID, ext)
+	}
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+
+	if err := a.mediaPlane.ServeDirect(r.Context(), w, r, asset.ID); err != nil {
+		w.Header().Del("Content-Disposition")
+		writeMediaPlaneError(w, err)
+	}
+}
+
+// GET/HEAD /emby/Videos/{itemId}/Trickplay/{width}/{index}.bif
+// GET/HEAD /emby/Videos/{itemId}/Trickplay.bif
+// GET/HEAD /emby/Videos/{itemId}/index.bif
+// GET/HEAD /emby/Items/{itemId}/Trickplay.bif
+func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
+	if a.catalog == nil || a.mediaPlane == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
+		return
+	}
+
+	if rawWidth := strings.TrimSpace(r.PathValue("width")); rawWidth != "" {
+		wVal, err := strconv.Atoi(rawWidth)
+		if err != nil || wVal <= 0 {
+			writeEmbyError(w, http.StatusBadRequest, "invalid trickplay width")
+			return
+		}
+	}
+	if bifFile := strings.ToLower(strings.TrimSpace(r.PathValue("bifFile"))); bifFile != "" {
+		if !strings.HasSuffix(bifFile, ".bif") {
+			writeEmbyError(w, http.StatusNotFound, "not found")
+			return
+		}
+	}
+
+	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
+	if err != nil {
+		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+		return
+	}
+
+	var assetID int64
+	if tok := extractEmbyToken(r); tok != "" {
+		if a.identity == nil {
+			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
+			return
+		}
+		p, err := a.identity.ResolveToken(r.Context(), tok)
+		if err != nil {
+			if errors.Is(err, identity.ErrDisabled) {
+				writeEmbyError(w, http.StatusForbidden, "user account disabled")
+				return
+			}
+			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired token")
+			return
+		}
+		detail, err := a.catalog.GetDetail(r.Context(), userAccessFromUser(p.User), itemID)
+		if err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+		assetID = selectAssetID(detail.Versions, queryParam(r.URL.Query(), "MediaSourceId"))
+	} else if ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam) != "" {
+		claims, err := a.mediaPlane.AuthorizeRequest(r)
+		if err != nil {
+			if errors.Is(err, mediaplane.ErrForbidden) {
+				writeEmbyError(w, http.StatusForbidden, "ticket scope mismatch")
+				return
+			}
+			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+			return
+		}
+		access := catalog.UserAccess{AllLibraries: true}
+		if a.identity != nil && claims.UserID > 0 {
+			u, err := a.identity.GetUser(r.Context(), claims.UserID)
+			if err != nil {
+				writeEmbyError(w, http.StatusUnauthorized, "invalid ticket user")
+				return
+			}
+			if u.Disabled {
+				writeEmbyError(w, http.StatusForbidden, "user account disabled")
+				return
+			}
+			access = userAccessFromUser(u)
+		}
+		detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
+		if err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+		if claims.AssetID > 0 {
+			if !assetBelongsToVersions(detail.Versions, claims.AssetID) {
+				writeEmbyError(w, http.StatusForbidden, "ticket asset does not belong to item")
+				return
+			}
+			assetID = claims.AssetID
+		} else {
+			assetID = selectAssetID(detail.Versions, queryParam(r.URL.Query(), "MediaSourceId"))
+		}
+	} else {
+		writeEmbyError(w, http.StatusUnauthorized, "missing authentication token")
+		return
+	}
+
+	if assetID <= 0 {
+		writeEmbyError(w, http.StatusNotFound, "no playable asset found")
+		return
+	}
+
+	if err := a.mediaPlane.ServeTrickplayBIF(r.Context(), w, r, assetID); err != nil {
+		writeMediaPlaneError(w, err)
+	}
+}
+
+func assetBelongsToVersions(versions []catalog.MediaVersion, assetID int64) bool {
+	for _, v := range versions {
+		for _, asset := range v.Assets {
+			if asset.ID == assetID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func selectAsset(versions []catalog.MediaVersion, rawMediaSourceID string) (catalog.MediaAsset, bool) {
 	var wantID int64
 	if strings.TrimSpace(rawMediaSourceID) != "" {
 		if id, err := idcodec.ParseFlexibleID(rawMediaSourceID); err == nil {
 			wantID = id
 		}
 	}
-	var fallback int64
+	var fallback catalog.MediaAsset
+	var hasFallback bool
 	for _, v := range versions {
 		for _, asset := range v.Assets {
 			if wantID > 0 && asset.ID == wantID {
-				return asset.ID
+				return asset, true
 			}
-			if fallback == 0 || (v.IsDefault && fallback > 0) {
-				if fallback == 0 || v.IsDefault {
-					fallback = asset.ID
-				}
+			if !hasFallback || v.IsDefault {
+				fallback = asset
+				hasFallback = true
 			}
 		}
 	}
-	return fallback
+	return fallback, hasFallback
+}
+
+func selectAssetID(versions []catalog.MediaVersion, rawMediaSourceID string) int64 {
+	asset, ok := selectAsset(versions, rawMediaSourceID)
+	if !ok {
+		return 0
+	}
+	return asset.ID
 }
 
 func writeMediaPlaneError(w http.ResponseWriter, err error) {

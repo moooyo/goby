@@ -8,7 +8,8 @@ import type {
 } from './api/adminClient';
 import gobyIcon from './assets/goby.svg';
 import { Layout } from './components/Layout';
-import type { AdminSection } from './components/Layout';
+import type { AdminSection } from './router';
+import { formatAdminHash, parseAdminHash } from './router';
 import { LibrariesPage } from './pages/LibrariesPage';
 import { LoginPage } from './pages/LoginPage';
 import { MetadataPage } from './pages/MetadataPage';
@@ -23,7 +24,9 @@ type SetupState = 'checking' | 'setup' | 'ready';
 export function App() {
   const client = useMemo(() => new AdminClient(''), []);
   const [user, setUser] = useState<AdminUser | null>(null);
-  const [section, setSection] = useState<AdminSection>('overview');
+  const [section, setSection] = useState<AdminSection>(() =>
+    typeof window !== 'undefined' ? parseAdminHash(window.location.hash) : 'overview',
+  );
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [authNotice, setAuthNotice] = useState<string | null>(null);
@@ -34,6 +37,24 @@ export function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
+
+  useEffect(() => {
+    const syncFromHash = () => {
+      setSection(parseAdminHash(window.location.hash));
+    };
+    window.addEventListener('hashchange', syncFromHash);
+    return () => {
+      window.removeEventListener('hashchange', syncFromHash);
+    };
+  }, []);
+
+  const handleSelectSection = useCallback((next: AdminSection) => {
+    setSection(next);
+    const targetHash = formatAdminHash(next);
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -81,7 +102,12 @@ export function App() {
     setSetupState('ready');
     setUser(session.user);
     setAuthNotice(null);
-    setSection('overview');
+    const target = parseAdminHash(window.location.hash);
+    setSection(target);
+    const canonicalHash = formatAdminHash(target);
+    if (window.location.hash !== canonicalHash) {
+      window.history.replaceState(null, '', canonicalHash);
+    }
   }, []);
 
   const handleAlreadyInitialized = useCallback(() => {
@@ -185,7 +211,7 @@ export function App() {
   return (
     <Layout
       section={section}
-      onSelectSection={setSection}
+      onSelectSection={handleSelectSection}
       user={user}
       health={health}
       theme={theme}

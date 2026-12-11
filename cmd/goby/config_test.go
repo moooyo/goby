@@ -517,7 +517,6 @@ func TestInternalListenAddrIsolatesPeerRoutesFromPublicHandler(t *testing.T) {
 		TicketSecret:       strings.Repeat("t", 32),
 		WorkerSharedSecret: strings.Repeat("w", 32),
 		EnableEmby:         false,
-		EnablePlex:         false,
 	}
 	node, err := NewNode(cfg, Dependencies{})
 	if err != nil {
@@ -643,31 +642,8 @@ func TestLoadConfigBusBackends(t *testing.T) {
 		if cfg.BusBackend != string(bus.BackendPGOutbox) {
 			t.Fatalf("BusBackend = %q, want %q", cfg.BusBackend, bus.BackendPGOutbox)
 		}
-		if cfg.WALPublication != bus.DefaultWALPublication {
-			t.Fatalf("WALPublication = %q, want %q", cfg.WALPublication, bus.DefaultWALPublication)
-		}
-		if cfg.WALSlotPrefix != bus.DefaultWALSlotPrefix {
-			t.Fatalf("WALSlotPrefix = %q, want %q", cfg.WALSlotPrefix, bus.DefaultWALSlotPrefix)
-		}
 		if cfg.NATSStream != bus.DefaultNATSStream {
 			t.Fatalf("NATSStream = %q, want %q", cfg.NATSStream, bus.DefaultNATSStream)
-		}
-	})
-
-	t.Run("pg_wal_overrides", func(t *testing.T) {
-		env := map[string]string{
-			"GOBY_BUS_BACKEND":     "PG_WAL",
-			"GOBY_WAL_PUBLICATION": "custom_pub",
-			"GOBY_WAL_SLOT_PREFIX": "custom_slot",
-		}
-		cfg, err := LoadConfig(func(k string) string { return env[k] })
-		if err != nil {
-			t.Fatalf("LoadConfig pg_wal: %v", err)
-		}
-		if cfg.BusBackend != string(bus.BackendPGWAL) ||
-			cfg.WALPublication != "custom_pub" ||
-			cfg.WALSlotPrefix != "custom_slot" {
-			t.Fatalf("unexpected pg_wal config: %+v", cfg)
 		}
 	})
 
@@ -717,18 +693,12 @@ func TestLoadConfigBusBackends(t *testing.T) {
 			key string
 			val string
 		}{
-			{"GOBY_WAL_PUBLICATION", "pub\nname"},
-			{"GOBY_WAL_SLOT_PREFIX", "slot\rname"},
 			{"GOBY_NATS_URL", "nats://127.0.0.1:4222\n"},
 			{"GOBY_NATS_TOKEN", "tok\x00en"},
 			{"GOBY_NATS_STREAM", "STREAM\nBAD"},
 		} {
 			cfg := (Config{NodeID: "n1"}).withDefaults()
 			switch tc.key {
-			case "GOBY_WAL_PUBLICATION":
-				cfg.WALPublication = tc.val
-			case "GOBY_WAL_SLOT_PREFIX":
-				cfg.WALSlotPrefix = tc.val
 			case "GOBY_NATS_URL":
 				cfg.NATSURL = tc.val
 			case "GOBY_NATS_TOKEN":

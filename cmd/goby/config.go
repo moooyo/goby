@@ -18,7 +18,6 @@ import (
 
 const (
 	defaultListenAddr            = ":8096"
-	defaultPlexListenAddr        = ":32400"
 	defaultLogLevel              = "info"
 	defaultSegCacheMaxMB         = 256
 	defaultCQRSMaxMB             = 256
@@ -36,21 +35,17 @@ const (
 type Config struct {
 	NodeID                 string
 	ListenAddr             string
-	PlexListenAddr         string
 	InternalListenAddr     string
 	LogLevel               string
 	MetricsToken           string
 	WebhookToken           string
 	EnableEmby             bool
-	EnablePlex             bool
 	DatabaseURL            string
 	DirectDatabaseURL      string
 	PGForegroundConns      int32
 	PGBackgroundConns      int32
 	PGSimpleProtocol       bool
 	BusBackend             string
-	WALPublication         string
-	WALSlotPrefix          string
 	NATSURL                string
 	NATSToken              string
 	NATSStream             string
@@ -122,11 +117,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		listenAddr = defaultListenAddr
 	}
 
-	plexListenAddr := strings.TrimSpace(getenv("GOBY_PLEX_LISTEN"))
-	if plexListenAddr == "" {
-		plexListenAddr = defaultPlexListenAddr
-	}
-
 	enableEmby := true
 	if raw := strings.TrimSpace(getenv("GOBY_ENABLE_EMBY")); raw != "" {
 		b, err := strconv.ParseBool(raw)
@@ -134,15 +124,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("config: invalid GOBY_ENABLE_EMBY %q: %w", raw, err)
 		}
 		enableEmby = b
-	}
-
-	enablePlex := false
-	if raw := strings.TrimSpace(getenv("GOBY_ENABLE_PLEX")); raw != "" {
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("config: invalid GOBY_ENABLE_PLEX %q: %w", raw, err)
-		}
-		enablePlex = b
 	}
 
 	segCacheMaxMB := defaultSegCacheMaxMB
@@ -265,14 +246,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if busBackend == "" {
 		busBackend = string(bus.BackendPGOutbox)
 	}
-	walPublication := strings.TrimSpace(getenv("GOBY_WAL_PUBLICATION"))
-	if walPublication == "" {
-		walPublication = bus.DefaultWALPublication
-	}
-	walSlotPrefix := strings.TrimSpace(getenv("GOBY_WAL_SLOT_PREFIX"))
-	if walSlotPrefix == "" {
-		walSlotPrefix = bus.DefaultWALSlotPrefix
-	}
 	natsStream := strings.TrimSpace(getenv("GOBY_NATS_STREAM"))
 	if natsStream == "" {
 		natsStream = bus.DefaultNATSStream
@@ -301,21 +274,17 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		NodeID:                 nodeID,
 		ListenAddr:             listenAddr,
-		PlexListenAddr:         plexListenAddr,
 		InternalListenAddr:     strings.TrimSpace(getenv("GOBY_INTERNAL_LISTEN_ADDR")),
 		LogLevel:               logLevel,
 		MetricsToken:           strings.TrimSpace(getenv("GOBY_METRICS_TOKEN")),
 		WebhookToken:           strings.TrimSpace(getenv("GOBY_WEBHOOK_TOKEN")),
 		EnableEmby:             enableEmby,
-		EnablePlex:             enablePlex,
 		DatabaseURL:            databaseURL,
 		DirectDatabaseURL:      directDatabaseURL,
 		PGForegroundConns:      pgFGConns,
 		PGBackgroundConns:      pgBGConns,
 		PGSimpleProtocol:       pgSimpleProtocol,
 		BusBackend:             busBackend,
-		WALPublication:         walPublication,
-		WALSlotPrefix:          walSlotPrefix,
 		NATSURL:                strings.TrimSpace(getenv("GOBY_NATS_URL")),
 		NATSToken:              strings.TrimSpace(getenv("GOBY_NATS_TOKEN")),
 		NATSStream:             natsStream,
@@ -452,12 +421,6 @@ func (c Config) Validate() error {
 	if err != nil {
 		return fmt.Errorf("config: invalid GOBY_BUS_BACKEND: %w", err)
 	}
-	if strings.ContainsAny(c.WALPublication, "\x00\r\n") {
-		return errors.New("config: GOBY_WAL_PUBLICATION contains control characters")
-	}
-	if strings.ContainsAny(c.WALSlotPrefix, "\x00\r\n") {
-		return errors.New("config: GOBY_WAL_SLOT_PREFIX contains control characters")
-	}
 	if strings.ContainsAny(c.NATSURL, "\x00\r\n") {
 		return errors.New("config: GOBY_NATS_URL contains control characters")
 	}
@@ -551,12 +514,6 @@ func (c Config) withDefaults() Config {
 	}
 	if strings.TrimSpace(c.BusBackend) == "" {
 		c.BusBackend = string(bus.BackendPGOutbox)
-	}
-	if strings.TrimSpace(c.WALPublication) == "" {
-		c.WALPublication = bus.DefaultWALPublication
-	}
-	if strings.TrimSpace(c.WALSlotPrefix) == "" {
-		c.WALSlotPrefix = bus.DefaultWALSlotPrefix
 	}
 	if strings.TrimSpace(c.NATSStream) == "" {
 		c.NATSStream = bus.DefaultNATSStream

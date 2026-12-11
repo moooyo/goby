@@ -74,9 +74,7 @@ services:
         condition: service_healthy
     environment:
       GOBY_LISTEN: ":8096"
-      GOBY_PLEX_LISTEN: "${GOBY_PLEX_LISTEN:-:32400}"
       GOBY_ENABLE_EMBY: "${GOBY_ENABLE_EMBY:-true}"
-      GOBY_ENABLE_PLEX: "${GOBY_ENABLE_PLEX:-false}"
       GOBY_LOG_LEVEL: ${GOBY_LOG_LEVEL:-info}
       GOBY_METRICS_TOKEN: ${GOBY_METRICS_TOKEN:-}
       GOBY_WEBHOOK_TOKEN: ${GOBY_WEBHOOK_TOKEN:-}
@@ -86,8 +84,6 @@ services:
       GOBY_PG_BG_CONNS: ${GOBY_PG_BG_CONNS:-12}
       GOBY_PG_SIMPLE_PROTOCOL: ${GOBY_PG_SIMPLE_PROTOCOL:-false}
       GOBY_BUS_BACKEND: ${GOBY_BUS_BACKEND:-pg_outbox}
-      GOBY_WAL_PUBLICATION: ${GOBY_WAL_PUBLICATION:-goby_state_pub}
-      GOBY_WAL_SLOT_PREFIX: ${GOBY_WAL_SLOT_PREFIX:-goby_wal}
       GOBY_NATS_URL: ${GOBY_NATS_URL:-}
       GOBY_NATS_TOKEN: ${GOBY_NATS_TOKEN:-}
       GOBY_NATS_STREAM: ${GOBY_NATS_STREAM:-GOBY_STATE}
@@ -129,7 +125,6 @@ services:
       GOBY_BOOTSTRAP_LIBRARY_PATH: ${GOBY_BOOTSTRAP_LIBRARY_PATH:-}
     expose:
       - "8096"
-      - "32400"
     networks:
       - goby-edge
       - goby-internal

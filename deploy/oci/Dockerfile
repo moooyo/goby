@@ -56,5 +56,5 @@ COPY --from=builder /out/goby /usr/local/bin/goby
 COPY --from=helper-builder /out/goby-gpu-helper /usr/local/bin/goby-gpu-helper
 ENV XDG_CACHE_HOME=/tmp
 USER 10001:10001
-EXPOSE 8096 32400
+EXPOSE 8096
 ENTRYPOINT ["/usr/local/bin/goby"]

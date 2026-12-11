@@ -77,7 +77,6 @@ func TestDynamicServerVideoCodecsReflectsLateWorkerRegistration(t *testing.T) {
 		WorkerSharedSecret: "0123456789abcdef0123456789abcdef-worker",
 		ListenAddr:         "",
 		EnableEmby:         false,
-		EnablePlex:         false,
 	}
 
 	node, err := NewNode(cfg, Dependencies{
@@ -267,7 +266,6 @@ func TestBuildMediaIndexBroadcastsCatalogDeltaToPeerAssetCache(t *testing.T) {
 		TicketSecret: "0123456789abcdef0123456789abcdef-idx-broadcast",
 		ListenAddr:   "",
 		EnableEmby:   false,
-		EnablePlex:   false,
 	}
 
 	cfgA := baseCfg
@@ -349,7 +347,6 @@ func TestNodeDynamicClusterLeaseDiscoveryWithoutStaticPeerURLs(t *testing.T) {
 		WorkerSharedSecret: "0123456789abcdef0123456789abcdef-lease-worker",
 		ListenAddr:         "",
 		EnableEmby:         false,
-		EnablePlex:         false,
 		PeerURLs:           nil, // intentionally empty: pure dynamic discovery!
 	}
 

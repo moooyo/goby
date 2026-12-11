@@ -155,7 +155,6 @@ func TestComputeOwnerRouting3NodeNonStickyChaos(t *testing.T) {
 			NodeID:             nodeID,
 			ListenAddr:         "",
 			EnableEmby:         false,
-			EnablePlex:         false,
 			TicketSecret:       testTicketSecret,
 			WorkerSharedSecret: testClusterWorkerSecret,
 			InternalURL:        peerURLs[i],

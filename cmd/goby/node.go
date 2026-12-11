@@ -19,7 +19,6 @@ import (
 	adminapi "github.com/moooyo/goby/internal/api/admin"
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/compat/emby"
-	"github.com/moooyo/goby/internal/compat/plex"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/compute"
@@ -160,10 +159,8 @@ type Node struct {
 	apiV1       *apiv1.Handler
 	adminAPI    *adminapi.Handler
 	embyAdapter *emby.Adapter
-	plexAdapter *plex.Adapter
 
 	primaryHandler  http.Handler
-	plexHandler     http.Handler
 	internalHandler http.Handler
 
 	unsubCatalog   func()
@@ -176,10 +173,8 @@ type Node struct {
 	bgCancel    context.CancelFunc
 	bgWG        sync.WaitGroup
 	primaryLn   net.Listener
-	plexLn      net.Listener
 	internalLn  net.Listener
 	primarySrv  *http.Server
-	plexSrv     *http.Server
 	internalSrv *http.Server
 	srvWG       sync.WaitGroup
 }
@@ -216,8 +211,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		NodeID:            cfg.NodeID,
 		PGPool:            directPool,
 		DirectDatabaseURL: cfg.pgConfig().EffectiveDirectURL(),
-		WALPublication:    cfg.WALPublication,
-		WALSlotPrefix:     cfg.WALSlotPrefix,
 		NATSURL:           cfg.NATSURL,
 		NATSToken:         cfg.NATSToken,
 		NATSStream:        cfg.NATSStream,
@@ -883,49 +876,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		embyHandler = embyAdapter.Handler()
 	}
 
-	var plexAdapter *plex.Adapter
-	var plexHandler http.Handler
-	if cfg.EnablePlex {
-		assetLibFn := deps.AssetLibraryResolver
-		if assetLibFn == nil && deps.AssetResolver != nil {
-			resolver := deps.AssetResolver
-			assetLibFn = func(resolveCtx context.Context, assetID int64) (int64, bool) {
-				meta, _, err := resolver.ResolveAsset(resolveCtx, assetID)
-				if err != nil || meta.LibraryID <= 0 {
-					return 0, false
-				}
-				return meta.LibraryID, true
-			}
-		}
-		assetItemFn := deps.AssetItemResolver
-		if assetItemFn == nil && deps.AssetResolver != nil {
-			resolver := deps.AssetResolver
-			assetItemFn = func(resolveCtx context.Context, assetID int64) (int64, bool) {
-				meta, _, err := resolver.ResolveAsset(resolveCtx, assetID)
-				if err != nil || meta.ItemID <= 0 {
-					return 0, false
-				}
-				return meta.ItemID, true
-			}
-		}
-		plexAdapter = plex.NewAdapter(plex.Config{
-			FriendlyName:              "Goby",
-			ServerVideoCodecsProvider: codecProvider.Codecs,
-			GridDurationMS:            cfg.TranscodeGridMS,
-			Identity:                  identitySvc,
-			Catalog:                   catalogSvc,
-			Collections:               collectionsSvc,
-			Playstate:                 playstateSvc,
-			MediaPlane:                mediaPlaneSvc,
-			Diagnostics:               diagnostics,
-			ReleaseSession:            scheduler.ReleaseSession,
-			AssetLibraryID:            assetLibFn,
-			AssetItemID:               assetItemFn,
-			Now:                       nowFn,
-		})
-		plexHandler = plexAdapter.Handler()
-	}
-
 	defaultPrimaryGroup := "/other"
 	if cfg.EnableEmby {
 		defaultPrimaryGroup = "/emby"
@@ -962,9 +912,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		httpStats,
 		defaultPrimaryGroup,
 	)
-	if plexHandler != nil {
-		plexHandler = wrapObservability(plexHandler, logger, httpStats, "/plex")
-	}
 
 	n := &Node{
 		cfg:             cfg,
@@ -984,27 +931,25 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		computeRouter:   cRouter,
 		codecProvider:   codecProvider,
 		localHW:         localHW,
-		warmPool:       warmPool,
-		identity:       identitySvc,
-		catalog:        catalogSvc,
-		collections:    collectionsSvc,
-		playstate:      playstateSvc,
-		metadata:       metadataSvc,
-		scanner:        scanner,
-		jobsRunner:     jobsRunner,
-		workers:        workers,
-		scheduler:      scheduler,
-		assetResolver:  deps.AssetResolver,
-		mediaPlane:     mediaPlaneSvc,
-		apiV1:          apiV1Handler,
-		adminAPI:       adminAPIHandler,
-		embyAdapter:    embyAdapter,
-		plexAdapter:    plexAdapter,
+		warmPool:        warmPool,
+		identity:        identitySvc,
+		catalog:         catalogSvc,
+		collections:     collectionsSvc,
+		playstate:       playstateSvc,
+		metadata:        metadataSvc,
+		scanner:         scanner,
+		jobsRunner:      jobsRunner,
+		workers:         workers,
+		scheduler:       scheduler,
+		assetResolver:   deps.AssetResolver,
+		mediaPlane:      mediaPlaneSvc,
+		apiV1:           apiV1Handler,
+		adminAPI:        adminAPIHandler,
+		embyAdapter:     embyAdapter,
 		primaryHandler:  primaryHandler,
-		plexHandler:     plexHandler,
 		internalHandler: internalHandler,
 		liveBlobLister:  deps.LiveBlobKeyLister,
-		blobGCInterval: deps.BlobGCInterval,
+		blobGCInterval:  deps.BlobGCInterval,
 	}
 
 	// Subscribe bus.TopicCatalogDelta -> incremental catalog.Service.RefreshItems (or RefreshLibrary fallback)
@@ -1120,11 +1065,6 @@ func (n *Node) Handler() http.Handler {
 	return n.primaryHandler
 }
 
-// PlexHandler returns the Plex adapter HTTP handler when EnablePlex is true, or nil.
-func (n *Node) PlexHandler() http.Handler {
-	return n.plexHandler
-}
-
 // InternalHandler returns the dedicated internal peer-to-peer HTTP handler
 // mounting /internal/v1/segments/* and /internal/v1/compute/segment when
 // InternalListenAddr is configured, or nil in single-listener setups.
@@ -1141,17 +1081,6 @@ func (n *Node) PrimaryAddr() string {
 		return ""
 	}
 	return n.primaryLn.Addr().String()
-}
-
-// PlexAddr returns the bound TCP address of the Plex HTTP listener after Start,
-// or empty string if no Plex HTTP listener is running.
-func (n *Node) PlexAddr() string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.plexLn == nil {
-		return ""
-	}
-	return n.plexLn.Addr().String()
 }
 
 // InternalAddr returns the bound TCP address of the dedicated internal HTTP
@@ -1374,7 +1303,7 @@ func mergeHardwareEncodeCodecs(swCodecs []string, hw ffmpeg.HardwareMatrix) []st
 }
 
 // Start warms caches, launches background loops (playstate flush, job runner,
-// protocol adapters), and binds HTTP servers when ListenAddr / PlexListenAddr are set.
+// protocol adapters), and binds HTTP servers when ListenAddr is set.
 func (n *Node) Start(ctx context.Context) error {
 	n.mu.Lock()
 	if n.closed {
@@ -1418,11 +1347,6 @@ func (n *Node) Start(ctx context.Context) error {
 	if n.embyAdapter != nil {
 		if err := n.embyAdapter.Start(ctx); err != nil {
 			return fmt.Errorf("goby-next: start emby adapter: %w", err)
-		}
-	}
-	if n.plexAdapter != nil {
-		if err := n.plexAdapter.Start(ctx); err != nil {
-			return fmt.Errorf("goby-next: start plex adapter: %w", err)
 		}
 	}
 
@@ -1479,39 +1403,9 @@ func (n *Node) Start(ctx context.Context) error {
 				"node_id", n.cfg.NodeID,
 				"addr", ln.Addr().String(),
 				"enable_emby", n.cfg.EnableEmby,
-				"enable_plex", n.cfg.EnablePlex,
 			)
 			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				n.logger.Error("primary HTTP server exited with error", "node_id", n.cfg.NodeID, "err", err)
-			}
-		}()
-	}
-
-	if n.cfg.EnablePlex && n.plexHandler != nil && strings.TrimSpace(n.cfg.PlexListenAddr) != "" {
-		ln, err := net.Listen("tcp", n.cfg.PlexListenAddr)
-		if err != nil {
-			_ = n.Close(context.Background())
-			return fmt.Errorf("goby-next: listen plex %s: %w", n.cfg.PlexListenAddr, err)
-		}
-		srv := &http.Server{
-			Handler:           n.plexHandler,
-			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       60 * time.Second,
-		}
-		n.mu.Lock()
-		n.plexLn = ln
-		n.plexSrv = srv
-		n.mu.Unlock()
-
-		n.srvWG.Add(1)
-		go func() {
-			defer n.srvWG.Done()
-			n.logger.Info("goby-next plex listener started",
-				"node_id", n.cfg.NodeID,
-				"addr", ln.Addr().String(),
-			)
-			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				n.logger.Error("plex HTTP server exited with error", "node_id", n.cfg.NodeID, "err", err)
 			}
 		}()
 	}
@@ -1569,7 +1463,6 @@ func (n *Node) Close(ctx context.Context) error {
 	}
 	n.closed = true
 	primarySrv := n.primarySrv
-	plexSrv := n.plexSrv
 	internalSrv := n.internalSrv
 	started := n.started
 	n.mu.Unlock()
@@ -1583,12 +1476,6 @@ func (n *Node) Close(ctx context.Context) error {
 	if primarySrv != nil {
 		if err := primarySrv.Shutdown(ctx); err != nil {
 			_ = primarySrv.Close()
-			errs = append(errs, err)
-		}
-	}
-	if plexSrv != nil {
-		if err := plexSrv.Shutdown(ctx); err != nil {
-			_ = plexSrv.Close()
 			errs = append(errs, err)
 		}
 	}
@@ -1640,11 +1527,6 @@ func (n *Node) Close(ctx context.Context) error {
 	}
 	if n.embyAdapter != nil {
 		if err := n.embyAdapter.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if n.plexAdapter != nil {
-		if err := n.plexAdapter.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}

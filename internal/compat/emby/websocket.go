@@ -1,13 +1,8 @@
 package emby
 
 import (
-	"bufio"
-	"crypto/sha1"
-	"encoding/base64"
-	"encoding/binary"
+	"context"
 	"encoding/json"
-	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,79 +10,58 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 )
 
 const (
-	wsGUID                = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	wsMaxFrameSize        = 64 << 10 // 64 KiB max incoming WebSocket message/frame size
+	wsMaxFrameSize        = 64 << 10 // 64 KiB max incoming WebSocket message size
 	wsWriteTimeout        = 5 * time.Second
 	defaultWSPingInterval = 30 * time.Second
 	defaultWSReadTimeout  = 75 * time.Second
-	wsOpContinuation      = 0x0
-	wsOpText              = 0x1
-	wsOpBinary            = 0x2
-	wsOpClose             = 0x8
-	wsOpPing              = 0x9
-	wsOpPong              = 0xA
-)
-
-var (
-	errWSFrameTooLarge = errors.New("emby ws: frame exceeds max size")
-	errWSProtocol      = errors.New("emby ws: protocol violation")
 )
 
 type wsConn struct {
-	conn      net.Conn
-	br        *bufio.Reader
-	bw        *bufio.Writer
+	conn      *websocket.Conn
+	cancel    context.CancelFunc
 	sessionID int64
 	userID    int64
+	access    catalog.UserAccess
 
 	writeMu   sync.Mutex
 	closeOnce sync.Once
 }
 
-func (c *wsConn) close() {
+func (c *wsConn) canAccessLibrary(libraryID int64) bool {
+	if libraryID <= 0 {
+		return true
+	}
+	return c.access.AllowsLibrary(libraryID)
+}
+
+func (c *wsConn) close(code websocket.StatusCode, reason string) {
 	c.closeOnce.Do(func() {
-		_ = c.conn.Close()
+		if c.conn != nil {
+			_ = c.conn.Close(code, reason)
+		}
+		if c.cancel != nil {
+			c.cancel()
+		}
 	})
 }
 
-func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-
-	_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
-
-	var hdr [10]byte
-	hdr[0] = 0x80 | (opcode & 0x0F)
-	n := len(payload)
-	var hdrLen int
-	switch {
-	case n <= 125:
-		hdr[1] = byte(n)
-		hdrLen = 2
-	case n <= 65535:
-		hdr[1] = 126
-		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
-		hdrLen = 4
-	default:
-		hdr[1] = 127
-		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
-		hdrLen = 10
-	}
-
-	if _, err := c.bw.Write(hdr[:hdrLen]); err != nil {
-		return err
-	}
-	if n > 0 {
-		if _, err := c.bw.Write(payload); err != nil {
-			return err
+func (c *wsConn) closeNow() {
+	c.closeOnce.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
 		}
-	}
-	return c.bw.Flush()
+		if c.conn != nil {
+			_ = c.conn.CloseNow()
+		}
+	})
 }
 
 func (c *wsConn) writeJSON(v any) error {
@@ -95,68 +69,12 @@ func (c *wsConn) writeJSON(v any) error {
 	if err != nil {
 		return err
 	}
-	return c.writeFrame(wsOpText, raw)
-}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 
-func (c *wsConn) writeClose(code uint16) {
-	var payload [2]byte
-	binary.BigEndian.PutUint16(payload[:], code)
-	_ = c.writeFrame(wsOpClose, payload[:])
-}
-
-func (c *wsConn) readFrame() (fin bool, opcode byte, payload []byte, err error) {
-	var hdr [2]byte
-	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
-		return false, 0, nil, err
-	}
-	fin = (hdr[0] & 0x80) != 0
-	opcode = hdr[0] & 0x0F
-	masked := (hdr[1] & 0x80) != 0
-	length := uint64(hdr[1] & 0x7F)
-
-	// RFC 6455 section 5.1: client-to-server frames MUST be masked.
-	if !masked {
-		return false, 0, nil, errWSProtocol
-	}
-
-	switch length {
-	case 126:
-		var ext [2]byte
-		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
-			return false, 0, nil, err
-		}
-		length = uint64(binary.BigEndian.Uint16(ext[:]))
-	case 127:
-		var ext [8]byte
-		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
-			return false, 0, nil, err
-		}
-		length = binary.BigEndian.Uint64(ext[:])
-	}
-
-	// Control frames MUST NOT be fragmented and MUST have payload <= 125 bytes.
-	if opcode >= 0x8 && (!fin || length > 125) {
-		return false, 0, nil, errWSProtocol
-	}
-	if length > wsMaxFrameSize {
-		return false, 0, nil, errWSFrameTooLarge
-	}
-
-	var maskKey [4]byte
-	if _, err := io.ReadFull(c.br, maskKey[:]); err != nil {
-		return false, 0, nil, err
-	}
-
-	payload = make([]byte, int(length))
-	if length > 0 {
-		if _, err := io.ReadFull(c.br, payload); err != nil {
-			return false, 0, nil, err
-		}
-		for i := range payload {
-			payload[i] ^= maskKey[i&3]
-		}
-	}
-	return fin, opcode, payload, nil
+	ctx, cancel := context.WithTimeout(context.Background(), wsWriteTimeout)
+	defer cancel()
+	return c.conn.Write(ctx, websocket.MessageText, raw)
 }
 
 type embyWSInbound struct {
@@ -177,7 +95,33 @@ type embyPlaystateCommandData struct {
 	ControllingUserID string `json:"ControllingUserId,omitempty"`
 }
 
-// GET /embywebsocket & GET /socket (RFC 6455 stdlib WebSocket endpoint)
+type embyUserDataChangeItem struct {
+	ItemID string `json:"ItemId"`
+	userItemDataDto
+}
+
+type embyUserDataChangedData struct {
+	UserID       string                   `json:"UserId"`
+	UserDataList []embyUserDataChangeItem `json:"UserDataList"`
+}
+
+type embyLibraryChangedData struct {
+	FoldersAddedTo     []string `json:"FoldersAddedTo"`
+	FoldersRemovedFrom []string `json:"FoldersRemovedFrom"`
+	ItemsAdded         []string `json:"ItemsAdded"`
+	ItemsRemoved       []string `json:"ItemsRemoved"`
+	ItemsUpdated       []string `json:"ItemsUpdated"`
+	CollectionFolders  []string `json:"CollectionFolders"`
+}
+
+type catalogDeltaBusMsg struct {
+	LibraryID int64   `json:"library_id"`
+	ItemID    int64   `json:"item_id"`
+	ItemIDs   []int64 `json:"item_ids"`
+	Upserted  int     `json:"upserted"`
+}
+
+// GET /embywebsocket & GET /socket (RFC 6455 WebSocket endpoint via coder/websocket)
 func (a *Adapter) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	principal, ok := principalFromContext(r.Context())
 	if !ok || principal.SessionID <= 0 {
@@ -195,66 +139,37 @@ func (a *Adapter) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusBadRequest, "websocket upgrade required")
 		return
 	}
-	wsKey := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
-	if wsKey == "" {
-		writeEmbyError(w, http.StatusBadRequest, "missing Sec-WebSocket-Key")
-		return
-	}
-	if ver := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Version")); ver != "" && ver != "13" {
-		w.Header().Set("Sec-WebSocket-Version", "13")
-		writeEmbyError(w, http.StatusUpgradeRequired, "unsupported Sec-WebSocket-Version")
-		return
-	}
 
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		writeEmbyError(w, http.StatusInternalServerError, "websocket hijacking unsupported")
-		return
-	}
-
-	rawConn, rw, err := hijacker.Hijack()
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true, // Origin already validated by validateWebSocketOrigin.
+	})
 	if err != nil {
 		return
 	}
+	conn.SetReadLimit(wsMaxFrameSize)
 
-	sum := sha1.Sum([]byte(wsKey + wsGUID))
-	accept := base64.StdEncoding.EncodeToString(sum[:])
-
-	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
-		"Upgrade: websocket\r\n" +
-		"Connection: Upgrade\r\n" +
-		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
-	if _, err := rw.WriteString(resp); err != nil {
-		_ = rawConn.Close()
-		return
-	}
-	if err := rw.Flush(); err != nil {
-		_ = rawConn.Close()
-		return
-	}
-
+	connCtx, cancel := context.WithCancel(r.Context())
 	wc := &wsConn{
-		conn:      rawConn,
-		br:        rw.Reader,
-		bw:        rw.Writer,
+		conn:      conn,
+		cancel:    cancel,
 		sessionID: principal.SessionID,
 		userID:    principal.User.ID,
+		access:    userAccessFromUser(principal.User),
 	}
 
 	if !a.registerWS(wc) {
-		wc.writeClose(1001)
-		wc.close()
+		wc.close(websocket.StatusGoingAway, "server shutting down")
 		return
 	}
 	defer func() {
 		a.unregisterWS(wc)
-		wc.close()
+		wc.close(websocket.StatusNormalClosure, "")
 	}()
 
-	a.serveWSLoop(r, principal, wc)
+	a.serveWSLoop(connCtx, r, principal, wc)
 }
 
-func (a *Adapter) serveWSLoop(r *http.Request, principal identity.Principal, wc *wsConn) {
+func (a *Adapter) serveWSLoop(connCtx context.Context, r *http.Request, principal identity.Principal, wc *wsConn) {
 	readTimeout := a.wsReadTimeout
 	if readTimeout <= 0 {
 		readTimeout = defaultWSReadTimeout
@@ -264,8 +179,8 @@ func (a *Adapter) serveWSLoop(r *http.Request, principal identity.Principal, wc 
 		pingInterval = defaultWSPingInterval
 	}
 
-	// Send periodic WebSocket Ping frames and rely on the read deadline so dead
-	// or idle hijacked connections always terminate and reclaim their goroutines.
+	// Send periodic WebSocket Ping frames and bound Pong wait with readTimeout so
+	// dead or idle connections always terminate and reclaim their goroutines.
 	stopPing := make(chan struct{})
 	pingDone := make(chan struct{})
 	go func() {
@@ -276,9 +191,14 @@ func (a *Adapter) serveWSLoop(r *http.Request, principal identity.Principal, wc 
 			select {
 			case <-stopPing:
 				return
+			case <-connCtx.Done():
+				return
 			case <-ticker.C:
-				if err := wc.writeFrame(wsOpPing, nil); err != nil {
-					wc.close()
+				pingCtx, pingCancel := context.WithTimeout(connCtx, readTimeout)
+				err := wc.conn.Ping(pingCtx)
+				pingCancel()
+				if err != nil {
+					wc.closeNow()
 					return
 				}
 			}
@@ -286,76 +206,19 @@ func (a *Adapter) serveWSLoop(r *http.Request, principal identity.Principal, wc 
 	}()
 	defer func() {
 		close(stopPing)
-		wc.close()
+		wc.close(websocket.StatusNormalClosure, "")
 		<-pingDone
 	}()
 
-	var fragBuf []byte
-	var fragOpcode byte
-
 	for {
-		_ = wc.conn.SetReadDeadline(time.Now().Add(readTimeout))
-		fin, op, payload, err := wc.readFrame()
+		msgType, payload, err := wc.conn.Read(connCtx)
 		if err != nil {
-			switch {
-			case errors.Is(err, errWSFrameTooLarge):
-				wc.writeClose(1009)
-			case errors.Is(err, errWSProtocol):
-				wc.writeClose(1002)
-			}
 			return
 		}
-
-		switch op {
-		case wsOpPing:
-			if err := wc.writeFrame(wsOpPong, payload); err != nil {
+		if msgType == websocket.MessageText {
+			if err := a.handleWSTextMessage(r, principal, wc, payload); err != nil {
 				return
 			}
-			continue
-		case wsOpPong:
-			continue
-		case wsOpClose:
-			wc.writeClose(1000)
-			return
-		case wsOpText, wsOpBinary:
-			if fragOpcode != 0 {
-				wc.writeClose(1002)
-				return
-			}
-			if !fin {
-				fragOpcode = op
-				fragBuf = append(fragBuf[:0], payload...)
-				continue
-			}
-			if op == wsOpText {
-				if err := a.handleWSTextMessage(r, principal, wc, payload); err != nil {
-					return
-				}
-			}
-		case wsOpContinuation:
-			if fragOpcode == 0 {
-				wc.writeClose(1002)
-				return
-			}
-			if len(fragBuf)+len(payload) > wsMaxFrameSize {
-				wc.writeClose(1009)
-				return
-			}
-			fragBuf = append(fragBuf, payload...)
-			if fin {
-				full := append([]byte(nil), fragBuf...)
-				fullOp := fragOpcode
-				fragBuf = fragBuf[:0]
-				fragOpcode = 0
-				if fullOp == wsOpText {
-					if err := a.handleWSTextMessage(r, principal, wc, full); err != nil {
-						return
-					}
-				}
-			}
-		default:
-			wc.writeClose(1002)
-			return
 		}
 	}
 }
@@ -421,8 +284,7 @@ func (a *Adapter) closeSessionWS(sessionID int64) {
 	a.wsMu.Unlock()
 
 	for wc := range set {
-		wc.writeClose(1000)
-		wc.close()
+		wc.close(websocket.StatusNormalClosure, "session closed")
 	}
 }
 
@@ -446,8 +308,7 @@ func (a *Adapter) closeUserWS(userID int64) {
 	a.wsMu.Unlock()
 
 	for _, wc := range targets {
-		wc.writeClose(1000)
-		wc.close()
+		wc.close(websocket.StatusNormalClosure, "user session revoked")
 	}
 }
 
@@ -464,8 +325,7 @@ func (a *Adapter) closeAllWS() {
 	a.wsMu.Unlock()
 
 	for _, wc := range conns {
-		wc.writeClose(1001)
-		wc.close()
+		wc.close(websocket.StatusGoingAway, "server shutting down")
 	}
 }
 
@@ -499,7 +359,108 @@ func (a *Adapter) pushPlaystateCommand(sessionID int64, command string, seekPosi
 	}
 	for _, wc := range targets {
 		if err := wc.writeJSON(out); err != nil {
-			wc.close()
+			wc.closeNow()
+		}
+	}
+}
+
+func (a *Adapter) pushUserDataChanged(st playstate.ItemState) {
+	if st.UserID <= 0 || st.ItemID <= 0 {
+		return
+	}
+	a.wsMu.RLock()
+	var targets []*wsConn
+	for _, set := range a.wsConns {
+		for wc := range set {
+			if wc.userID == st.UserID {
+				targets = append(targets, wc)
+			}
+		}
+	}
+	a.wsMu.RUnlock()
+
+	if len(targets) == 0 {
+		return
+	}
+
+	out := embyWSOutbound{
+		MessageType: "UserDataChanged",
+		Data: embyUserDataChangedData{
+			UserID: idcodec.EncodeHex32(st.UserID),
+			UserDataList: []embyUserDataChangeItem{
+				{
+					ItemID:          idcodec.EncodeHex32(st.ItemID),
+					userItemDataDto: playstateToUserItemDataDto(st),
+				},
+			},
+		},
+	}
+	for _, wc := range targets {
+		if err := wc.writeJSON(out); err != nil {
+			wc.closeNow()
+		}
+	}
+}
+
+func (a *Adapter) pushLibraryChanged(delta catalogDeltaBusMsg) {
+	seen := make(map[int64]struct{})
+	itemHexIDs := make([]string, 0, len(delta.ItemIDs)+1)
+	addItem := func(id int64) {
+		if id <= 0 {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		itemHexIDs = append(itemHexIDs, idcodec.EncodeHex32(id))
+	}
+	addItem(delta.ItemID)
+	for _, id := range delta.ItemIDs {
+		addItem(id)
+	}
+
+	collectionFolders := make([]string, 0, 1)
+	if delta.LibraryID > 0 {
+		collectionFolders = append(collectionFolders, idcodec.EncodeHex32(delta.LibraryID))
+	}
+	if len(itemHexIDs) == 0 && len(collectionFolders) == 0 {
+		return
+	}
+
+	a.wsMu.RLock()
+	var targets []*wsConn
+	for _, set := range a.wsConns {
+		for wc := range set {
+			if delta.LibraryID <= 0 || wc.canAccessLibrary(delta.LibraryID) {
+				targets = append(targets, wc)
+			}
+		}
+	}
+	a.wsMu.RUnlock()
+
+	if len(targets) == 0 {
+		return
+	}
+
+	itemsAdded := []string{}
+	if delta.Upserted > 0 {
+		itemsAdded = itemHexIDs
+	}
+	out := embyWSOutbound{
+		MessageType: "LibraryChanged",
+		Data: embyLibraryChangedData{
+			FoldersAddedTo:     []string{},
+			FoldersRemovedFrom: []string{},
+			ItemsAdded:         itemsAdded,
+			ItemsRemoved:       []string{},
+			ItemsUpdated:       itemHexIDs,
+			CollectionFolders:  collectionFolders,
+		},
+	}
+	for _, wc := range targets {
+		if err := wc.writeJSON(out); err != nil {
+			wc.closeNow()
 		}
 	}
 }

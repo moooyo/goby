@@ -7,6 +7,10 @@ import type {
   BrowseLibraryOptions,
   CapabilitiesResponse,
   ClientCapability,
+  CollectionCreateRequest,
+  CollectionKind,
+  CollectionUpdateRequest,
+  CollectionVisibility,
   DeliveryTier,
   EntityCredit,
   HomeResponse,
@@ -44,6 +48,10 @@ export type {
   BrowseLibraryOptions,
   CapabilitiesResponse,
   ClientCapability,
+  CollectionCreateRequest,
+  CollectionKind,
+  CollectionUpdateRequest,
+  CollectionVisibility,
   DeliveryTier,
   EntityCredit,
   HomeResponse,
@@ -84,9 +92,6 @@ export interface PlayerAuthSession {
   sessionId: number;
   user: NativeUser;
 }
-
-export type CollectionKind = 'boxset' | 'playlist';
-export type CollectionVisibility = 'private' | 'shared' | 'public';
 
 export interface CollectionSummary {
   id: number;
@@ -136,23 +141,8 @@ export interface ListCollectionsOptions {
   limit?: number;
 }
 
-export interface CreateCollectionInput {
-  kind: CollectionKind;
-  title: string;
-  sort_title?: string;
-  overview?: string;
-  visibility?: CollectionVisibility;
-  poster_blob_key?: string;
-  item_ids?: number[];
-}
-
-export interface UpdateCollectionInput {
-  title?: string;
-  sort_title?: string;
-  overview?: string;
-  visibility?: CollectionVisibility;
-  poster_blob_key?: string;
-}
+export type CreateCollectionInput = CollectionCreateRequest;
+export type UpdateCollectionInput = CollectionUpdateRequest;
 
 interface StorageLike {
   getItem(key: string): string | null;

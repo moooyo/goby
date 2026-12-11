@@ -112,31 +112,13 @@ func GenerateTypeScriptFromOpenAPI(specRelPath string, rawYAML []byte, prefix st
 		fmt.Fprintf(&buf, "    method: %s;\n", tsStringLiteral(op.method))
 		fmt.Fprintf(&buf, "    path: %s;\n", tsStringLiteral(op.path))
 
-		pathParams, queryParams := collectOperationParams(op.pathLevel, op.opNode)
-		if len(pathParams) > 0 {
-			buf.WriteString("    pathParams: {\n")
-			for _, p := range pathParams {
-				opt := ""
-				if !p.required {
-					opt = "?"
-				}
-				fmt.Fprintf(&buf, "      %s%s: %s;\n", formatTSPropKey(p.name), opt, p.tsType)
-			}
-			buf.WriteString("    };\n")
-		}
-		if len(queryParams) > 0 {
-			buf.WriteString("    queryParams: {\n")
-			for _, p := range queryParams {
-				opt := ""
-				if !p.required {
-					opt = "?"
-				}
-				fmt.Fprintf(&buf, "      %s%s: %s;\n", formatTSPropKey(p.name), opt, p.tsType)
-			}
-			buf.WriteString("    };\n")
-		}
+		params := collectOperationParams(doc, op.pathLevel, op.opNode)
+		emitParamBlock(&buf, "pathParams", params.path)
+		emitParamBlock(&buf, "queryParams", params.query)
+		emitParamBlock(&buf, "headerParams", params.header)
+		emitParamBlock(&buf, "cookieParams", params.cookie)
 
-		if reqBody := op.opNode.get("requestBody"); reqBody != nil && reqBody.kind == yamlMap {
+		if reqBody := resolveDocRef(doc, op.opNode.get("requestBody")); reqBody != nil && reqBody.kind == yamlMap {
 			bodyType := extractContentTypeScript(reqBody, 4)
 			if bodyType != "" {
 				opt := "?"
@@ -150,7 +132,7 @@ func GenerateTypeScriptFromOpenAPI(specRelPath string, rawYAML []byte, prefix st
 		buf.WriteString("    responses: {\n")
 		if responses := op.opNode.get("responses"); responses != nil && responses.kind == yamlMap {
 			for _, respEntry := range responses.entries {
-				respType := resolveResponseType(respEntry.key, respEntry.val, 6)
+				respType := resolveResponseType(doc, respEntry.key, respEntry.val, 6)
 				fmt.Fprintf(&buf, "      %s: %s;\n", formatTSStatusKey(respEntry.key), respType)
 			}
 		}
@@ -177,7 +159,66 @@ type paramSpec struct {
 	tsType   string
 }
 
-func collectOperationParams(pathLevel, opNode *yamlNode) (pathParams []paramSpec, queryParams []paramSpec) {
+type operationParams struct {
+	path   []paramSpec
+	query  []paramSpec
+	header []paramSpec
+	cookie []paramSpec
+}
+
+func emitParamBlock(buf *bytes.Buffer, fieldName string, params []paramSpec) {
+	if len(params) == 0 {
+		return
+	}
+	fmt.Fprintf(buf, "    %s: {\n", fieldName)
+	for _, p := range params {
+		opt := ""
+		if !p.required {
+			opt = "?"
+		}
+		fmt.Fprintf(buf, "      %s%s: %s;\n", formatTSPropKey(p.name), opt, p.tsType)
+	}
+	buf.WriteString("    };\n")
+}
+
+func resolveDocRef(doc, node *yamlNode) *yamlNode {
+	cur := node
+	for depth := 0; depth < 8; depth++ {
+		if cur == nil || cur.kind != yamlMap {
+			return cur
+		}
+		ref := cur.getString("$ref")
+		if !strings.HasPrefix(ref, "#/") {
+			return cur
+		}
+		rawParts := strings.Split(strings.TrimPrefix(ref, "#/"), "/")
+		parts := make([]string, len(rawParts))
+		for i, p := range rawParts {
+			p = strings.ReplaceAll(p, "~1", "/")
+			p = strings.ReplaceAll(p, "~0", "~")
+			parts[i] = p
+		}
+		target := doc.getPath(parts...)
+		if target == nil {
+			return cur
+		}
+		cur = target
+	}
+	return cur
+}
+
+func upsertParam(dst *[]paramSpec, spec paramSpec) {
+	for i := range *dst {
+		if (*dst)[i].name == spec.name {
+			(*dst)[i] = spec
+			return
+		}
+	}
+	*dst = append(*dst, spec)
+}
+
+func collectOperationParams(doc, pathLevel, opNode *yamlNode) operationParams {
+	var out operationParams
 	addFrom := func(parent *yamlNode) {
 		if parent == nil {
 			return
@@ -186,7 +227,8 @@ func collectOperationParams(pathLevel, opNode *yamlNode) (pathParams []paramSpec
 		if params == nil || params.kind != yamlSeq {
 			return
 		}
-		for _, item := range params.items {
+		for _, rawItem := range params.items {
+			item := resolveDocRef(doc, rawItem)
 			if item == nil || item.kind != yamlMap {
 				continue
 			}
@@ -200,17 +242,21 @@ func collectOperationParams(pathLevel, opNode *yamlNode) (pathParams []paramSpec
 				tsType = schemaToTS(sch, 6)
 			}
 			req := item.getBool("required")
-			if in == "path" {
-				req = true
-				pathParams = append(pathParams, paramSpec{name: name, required: req, tsType: tsType})
-			} else if in == "query" {
-				queryParams = append(queryParams, paramSpec{name: name, required: req, tsType: tsType})
+			switch in {
+			case "path":
+				upsertParam(&out.path, paramSpec{name: name, required: true, tsType: tsType})
+			case "query":
+				upsertParam(&out.query, paramSpec{name: name, required: req, tsType: tsType})
+			case "header":
+				upsertParam(&out.header, paramSpec{name: name, required: req, tsType: tsType})
+			case "cookie":
+				upsertParam(&out.cookie, paramSpec{name: name, required: req, tsType: tsType})
 			}
 		}
 	}
 	addFrom(pathLevel)
 	addFrom(opNode)
-	return pathParams, queryParams
+	return out
 }
 
 func extractContentTypeScript(node *yamlNode, indent int) string {
@@ -234,9 +280,10 @@ func extractContentTypeScript(node *yamlNode, indent int) string {
 	return ""
 }
 
-func resolveResponseType(status string, respNode *yamlNode, indent int) string {
-	if respNode != nil && respNode.kind == yamlMap {
-		if contentTS := extractContentTypeScript(respNode, indent); contentTS != "" {
+func resolveResponseType(doc *yamlNode, status string, respNode *yamlNode, indent int) string {
+	resolved := resolveDocRef(doc, respNode)
+	if resolved != nil && resolved.kind == yamlMap {
+		if contentTS := extractContentTypeScript(resolved, indent); contentTS != "" {
 			return contentTS
 		}
 	}
@@ -254,8 +301,9 @@ func emitTopLevelSchema(buf *bytes.Buffer, name string, schema *yamlNode) error 
 	if desc := strings.TrimSpace(schema.getString("description")); desc != "" {
 		fmt.Fprintf(buf, "/** %s */\n", sanitizeJSDoc(desc))
 	}
+	hasCombinator := schema.get("allOf") != nil || schema.get("oneOf") != nil || schema.get("anyOf") != nil
 	props := schema.get("properties")
-	if props != nil && props.kind == yamlMap {
+	if !hasCombinator && props != nil && props.kind == yamlMap {
 		reqSet := requiredSet(schema.get("required"))
 		fmt.Fprintf(buf, "export interface %s {\n", name)
 		for _, prop := range props.entries {
@@ -291,87 +339,211 @@ func schemaToTS(schema *yamlNode, indent int) string {
 	}
 
 	nullable := schema.getBool("nullable")
-	typ := ""
+	explicitNull := false
+	var types []string
 	if typNode := schema.get("type"); typNode != nil {
 		switch typNode.kind {
 		case yamlScalar:
-			typ = typNode.scalar
+			if typNode.scalar == "null" {
+				nullable = true
+				explicitNull = true
+			} else if typNode.scalar != "" {
+				types = append(types, typNode.scalar)
+			}
 		case yamlSeq:
 			for _, item := range typNode.items {
+				if item == nil || item.kind != yamlScalar || item.scalar == "" {
+					continue
+				}
 				if item.scalar == "null" {
 					nullable = true
-				} else if typ == "" {
-					typ = item.scalar
+					explicitNull = true
+				} else {
+					types = append(types, item.scalar)
 				}
 			}
+		}
+	}
+
+	// OpenAPI 3.1 schema combinators: allOf (intersection), oneOf/anyOf (union).
+	if allOf := schema.get("allOf"); allOf != nil && allOf.kind == yamlSeq && len(allOf.items) > 0 {
+		parts := make([]string, 0, len(allOf.items)+1)
+		for _, sub := range allOf.items {
+			subTS := schemaToTS(sub, indent)
+			if strings.Contains(subTS, " | ") && !strings.HasPrefix(subTS, "{") {
+				subTS = "(" + subTS + ")"
+			}
+			parts = append(parts, subTS)
+		}
+		if props := schema.get("properties"); props != nil && props.kind == yamlMap && len(props.entries) > 0 {
+			parts = append(parts, inlineObjectToTS(schema, props, indent))
+		}
+		base := strings.Join(parts, " & ")
+		if nullable {
+			if len(parts) > 1 {
+				return "(" + base + ") | null"
+			}
+			return base + " | null"
+		}
+		return base
+	}
+
+	for _, unionKey := range []string{"oneOf", "anyOf"} {
+		if unionNode := schema.get(unionKey); unionNode != nil && unionNode.kind == yamlSeq && len(unionNode.items) > 0 {
+			parts := make([]string, 0, len(unionNode.items)+1)
+			seen := make(map[string]bool, len(unionNode.items)+1)
+			for _, sub := range unionNode.items {
+				subTS := schemaToTS(sub, indent)
+				if strings.Contains(subTS, " & ") && !strings.HasPrefix(subTS, "{") {
+					subTS = "(" + subTS + ")"
+				}
+				if !seen[subTS] {
+					seen[subTS] = true
+					parts = append(parts, subTS)
+				}
+			}
+			if nullable && !seen["null"] {
+				parts = append(parts, "null")
+			}
+			return strings.Join(parts, " | ")
 		}
 	}
 
 	var base string
 	if enumNode := schema.get("enum"); enumNode != nil && enumNode.kind == yamlSeq && len(enumNode.items) > 0 {
 		parts := make([]string, 0, len(enumNode.items))
+		seen := make(map[string]bool, len(enumNode.items))
+		hasNum := hasSchemaType(types, "integer") || hasSchemaType(types, "number")
+		hasBool := hasSchemaType(types, "boolean")
 		for _, item := range enumNode.items {
-			if typ == "integer" || typ == "number" {
-				parts = append(parts, item.scalar)
-			} else if typ == "boolean" {
-				parts = append(parts, item.scalar)
+			if item == nil {
+				continue
+			}
+			var lit string
+			if item.scalar == "null" && nullable {
+				lit = "null"
+			} else if hasNum && isNumericScalar(item.scalar) {
+				lit = item.scalar
+			} else if hasBool && (item.scalar == "true" || item.scalar == "false") {
+				lit = item.scalar
 			} else {
-				parts = append(parts, tsStringLiteral(item.scalar))
+				lit = tsStringLiteral(item.scalar)
+			}
+			if !seen[lit] {
+				seen[lit] = true
+				parts = append(parts, lit)
 			}
 		}
-		base = strings.Join(parts, " | ")
-	} else {
-		switch typ {
-		case "string":
-			base = "string"
-		case "integer", "number":
-			base = "number"
-		case "boolean":
-			base = "boolean"
-		case "array":
-			itemTS := schemaToTS(schema.get("items"), indent)
-			if strings.Contains(itemTS, " | ") && !strings.HasPrefix(itemTS, "{") {
-				base = "(" + itemTS + ")[]"
-			} else {
-				base = itemTS + "[]"
-			}
-		case "object", "":
-			props := schema.get("properties")
-			if props != nil && props.kind == yamlMap && len(props.entries) > 0 {
-				reqSet := requiredSet(schema.get("required"))
-				pad := strings.Repeat(" ", indent)
-				innerPad := strings.Repeat(" ", indent+2)
-				var sb strings.Builder
-				sb.WriteString("{\n")
-				for _, prop := range props.entries {
-					opt := "?"
-					if reqSet[prop.key] {
-						opt = ""
-					}
-					fmt.Fprintf(&sb, "%s%s%s: %s;\n", innerPad, formatTSPropKey(prop.key), opt, schemaToTS(prop.val, indent+2))
-				}
-				fmt.Fprintf(&sb, "%s}", pad)
-				base = sb.String()
-			} else if addProps := schema.get("additionalProperties"); addProps != nil {
-				if addProps.kind == yamlMap {
-					base = fmt.Sprintf("Record<string, %s>", schemaToTS(addProps, indent))
-				} else {
-					base = "Record<string, unknown>"
-				}
-			} else if typ == "object" {
-				base = "Record<string, unknown>"
-			} else {
-				base = "unknown"
-			}
-		default:
-			base = "unknown"
+		if nullable && !seen["null"] {
+			parts = append(parts, "null")
 		}
+		return strings.Join(parts, " | ")
 	}
 
-	if nullable {
+	switch len(types) {
+	case 0:
+		if explicitNull {
+			return "null"
+		}
+		base = singleTypeToTS(schema, "", indent)
+	case 1:
+		base = singleTypeToTS(schema, types[0], indent)
+	default:
+		parts := make([]string, 0, len(types)+1)
+		seen := make(map[string]bool, len(types)+1)
+		for _, t := range types {
+			ts := singleTypeToTS(schema, t, indent)
+			if strings.Contains(ts, " & ") && !strings.HasPrefix(ts, "{") {
+				ts = "(" + ts + ")"
+			}
+			if !seen[ts] {
+				seen[ts] = true
+				parts = append(parts, ts)
+			}
+		}
+		if nullable && !seen["null"] {
+			parts = append(parts, "null")
+		}
+		return strings.Join(parts, " | ")
+	}
+
+	if nullable && base != "null" && !strings.HasSuffix(base, " | null") {
 		return base + " | null"
 	}
 	return base
+}
+
+func inlineObjectToTS(schema, props *yamlNode, indent int) string {
+	reqSet := requiredSet(schema.get("required"))
+	pad := strings.Repeat(" ", indent)
+	innerPad := strings.Repeat(" ", indent+2)
+	var sb strings.Builder
+	sb.WriteString("{\n")
+	for _, prop := range props.entries {
+		opt := "?"
+		if reqSet[prop.key] {
+			opt = ""
+		}
+		fmt.Fprintf(&sb, "%s%s%s: %s;\n", innerPad, formatTSPropKey(prop.key), opt, schemaToTS(prop.val, indent+2))
+	}
+	fmt.Fprintf(&sb, "%s}", pad)
+	return sb.String()
+}
+
+func singleTypeToTS(schema *yamlNode, typ string, indent int) string {
+	switch typ {
+	case "string":
+		return "string"
+	case "integer", "number":
+		return "number"
+	case "boolean":
+		return "boolean"
+	case "null":
+		return "null"
+	case "array":
+		itemTS := schemaToTS(schema.get("items"), indent)
+		if (strings.Contains(itemTS, " | ") || strings.Contains(itemTS, " & ")) && !strings.HasPrefix(itemTS, "{") {
+			return "(" + itemTS + ")[]"
+		}
+		return itemTS + "[]"
+	case "object", "":
+		props := schema.get("properties")
+		if props != nil && props.kind == yamlMap && len(props.entries) > 0 {
+			return inlineObjectToTS(schema, props, indent)
+		}
+		if addProps := schema.get("additionalProperties"); addProps != nil {
+			if addProps.kind == yamlMap {
+				return fmt.Sprintf("Record<string, %s>", schemaToTS(addProps, indent))
+			}
+			if addProps.kind == yamlScalar && strings.EqualFold(addProps.scalar, "false") {
+				return "Record<string, never>"
+			}
+			return "Record<string, unknown>"
+		}
+		if typ == "object" {
+			return "Record<string, unknown>"
+		}
+		return "unknown"
+	default:
+		return "unknown"
+	}
+}
+
+func hasSchemaType(types []string, target string) bool {
+	for _, t := range types {
+		if t == target {
+			return true
+		}
+	}
+	return false
+}
+
+func isNumericScalar(s string) bool {
+	if s == "" {
+		return false
+	}
+	_, err := strconv.ParseFloat(s, 64)
+	return err == nil
 }
 
 func resolveRefName(ref string) string {

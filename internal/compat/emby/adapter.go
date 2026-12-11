@@ -115,6 +115,8 @@ type Adapter struct {
 	busMu           sync.Mutex
 	unsubRC         func()
 	unsubRevocation func()
+	unsubPlaystate  func()
+	unsubCatalog    func()
 }
 
 var _ compat.Adapter = (*Adapter)(nil)
@@ -259,6 +261,26 @@ func (a *Adapter) Start(_ context.Context) error {
 			a.cleanupUserSessions(entry.TargetID)
 		}
 	})
+	a.unsubPlaystate = a.eventBus.Subscribe(bus.TopicPlaystate, func(_ context.Context, ev bus.Event) {
+		if len(ev.Payload) == 0 {
+			return
+		}
+		var st playstate.ItemState
+		if err := json.Unmarshal(ev.Payload, &st); err != nil {
+			return
+		}
+		a.pushUserDataChanged(st)
+	})
+	a.unsubCatalog = a.eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+		if len(ev.Payload) == 0 {
+			return
+		}
+		var delta catalogDeltaBusMsg
+		if err := json.Unmarshal(ev.Payload, &delta); err != nil {
+			return
+		}
+		a.pushLibraryChanged(delta)
+	})
 	return nil
 }
 
@@ -267,14 +289,24 @@ func (a *Adapter) Close() error {
 	a.busMu.Lock()
 	unsubRC := a.unsubRC
 	unsubRev := a.unsubRevocation
+	unsubPS := a.unsubPlaystate
+	unsubCat := a.unsubCatalog
 	a.unsubRC = nil
 	a.unsubRevocation = nil
+	a.unsubPlaystate = nil
+	a.unsubCatalog = nil
 	a.busMu.Unlock()
 	if unsubRC != nil {
 		unsubRC()
 	}
 	if unsubRev != nil {
 		unsubRev()
+	}
+	if unsubPS != nil {
+		unsubPS()
+	}
+	if unsubCat != nil {
+		unsubCat()
 	}
 	a.closeAllWS()
 	return nil
@@ -452,8 +484,13 @@ func (a *Adapter) buildHandler() http.Handler {
 	// Playback negotiation, subtitle delivery & in-process zero-copy mediaplane delegation.
 	mux.Handle("POST /emby/items/{itemId}/playbackinfo", a.requireAuth(a.handlePlaybackInfo))
 	mux.Handle("GET /emby/items/{itemId}/playbackinfo", a.requireAuth(a.handlePlaybackInfo))
+	mux.Handle("GET /emby/items/{itemId}/download", a.requireAuth(a.handleItemDownload))
+	mux.Handle("GET /emby/items/{itemId}/file", a.requireAuth(a.handleItemDownload))
+	mux.HandleFunc("GET /emby/items/{itemId}/trickplay.bif", a.handleTrickplayBIF)
+	mux.HandleFunc("GET /emby/videos/{itemId}/trickplay.bif", a.handleTrickplayBIF)
+	mux.HandleFunc("GET /emby/videos/{itemId}/index.bif", a.handleTrickplayBIF)
+	mux.HandleFunc("GET /emby/videos/{itemId}/trickplay/{width}/{bifFile}", a.handleTrickplayBIF)
 	mux.Handle("GET /emby/videos/{itemId}/{streamFile}", a.requireAuth(a.handleVideoStream))
-	mux.Handle("HEAD /emby/videos/{itemId}/{streamFile}", a.requireAuth(a.handleVideoStream))
 	mux.Handle("GET /emby/audio/{itemId}/{streamFile}", a.requireAuth(a.handleAudioStream))
 	mux.Handle("HEAD /emby/audio/{itemId}/{streamFile}", a.requireAuth(a.handleAudioStream))
 	mux.Handle("DELETE /emby/videos/activeencodings", a.requireAuth(a.handleDeleteActiveEncodings))
