@@ -22,6 +22,7 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
 
@@ -217,7 +218,10 @@ func (s *WorkerServer) tryAcquireSlot() (release func(), ok bool) {
 	}
 }
 
-func (s *WorkerServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+func (s *WorkerServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if reqID := reqid.Sanitize(r.Header.Get(reqid.Header)); reqID != "" {
+		w.Header().Set(reqid.Header, reqID)
+	}
 	draining := s.IsDraining()
 	status := http.StatusOK
 	resp := HealthResponse{
@@ -240,6 +244,11 @@ func (s *WorkerServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Request) {
+	reqID := reqid.Sanitize(r.Header.Get(reqid.Header))
+	if reqID != "" {
+		w.Header().Set(reqid.Header, reqID)
+	}
+
 	rawSpec := r.Header.Get(HeaderJobSpec)
 	if len(rawSpec) > maxJobSpecHeaderBytes {
 		writeJSONError(w, http.StatusBadRequest, "job spec header too large")
@@ -310,14 +319,27 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 		return nil
 	}
 
-	if err := s.executor.ExecuteWindow(r.Context(), job, input, emit); err != nil {
+	jobStart := time.Now()
+	execCtx := reqid.WithContext(r.Context(), reqID)
+	if err := s.executor.ExecuteWindow(execCtx, job, input, emit); err != nil {
 		if !headersWritten {
+			s.logger.Warn("transcode window job failed",
+				"request_id", reqID,
+				"job_id", job.JobID,
+				"mode", job.Mode,
+				"start_segment", job.StartSegment,
+				"duration_ms", time.Since(jobStart).Milliseconds(),
+				"err", err,
+			)
 			writeJSONError(w, http.StatusBadGateway, err.Error())
 			return
 		}
 		s.logger.Warn("transcode window stream interrupted after headers sent",
+			"request_id", reqID,
 			"job_id", job.JobID,
 			"mode", job.Mode,
+			"start_segment", job.StartSegment,
+			"duration_ms", time.Since(jobStart).Milliseconds(),
 			"err", err,
 		)
 		errMsg := err.Error()
@@ -343,6 +365,13 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 	if flusher != nil {
 		flusher.Flush()
 	}
+	s.logger.Info("transcode window job completed",
+		"request_id", reqID,
+		"job_id", job.JobID,
+		"mode", job.Mode,
+		"start_segment", job.StartSegment,
+		"duration_ms", time.Since(jobStart).Milliseconds(),
+	)
 }
 
 // JobSpecHash computes the hex-encoded SHA-256 digest of the raw X-Goby-Job-Spec

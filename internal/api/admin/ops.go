@@ -17,6 +17,8 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -75,6 +77,22 @@ type JobSummary struct {
 type JobsResponse struct {
 	Jobs  []JobSummary `json:"jobs"`
 	Total int          `json:"total"`
+}
+
+// RotateKeysRequest carries one or both multi-epoch key ring specifications
+// for POST /admin/v1/security/rotate-keys.
+type RotateKeysRequest struct {
+	TicketKeys string `json:"ticket_keys,omitempty"`
+	WorkerKeys string `json:"worker_keys,omitempty"`
+}
+
+// RotateKeysResponse reports active epoch metadata after live key rotation.
+// Secret key material is never echoed.
+type RotateKeysResponse struct {
+	TicketActiveEpoch uint32 `json:"ticket_active_epoch"`
+	TicketKeyCount    int    `json:"ticket_key_count"`
+	WorkerActiveEpoch uint32 `json:"worker_active_epoch"`
+	WorkerKeyCount    int    `json:"worker_key_count"`
 }
 
 func (h *Handler) handleEnqueueLibraryScan(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
@@ -334,6 +352,93 @@ func (h *Handler) handleDeleteWorker(w http.ResponseWriter, r *http.Request, pri
 	}
 	w.WriteHeader(http.StatusNoContent)
 	h.audit(w, r, principal, "worker.evict", target, http.StatusNoContent)
+}
+
+func (h *Handler) handleRotateKeys(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	var req RotateKeysRequest
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid key rotation payload")
+		h.audit(w, r, principal, "security.rotate_keys", "", http.StatusBadRequest)
+		return
+	}
+
+	rawTicket := strings.TrimSpace(req.TicketKeys)
+	rawWorker := strings.TrimSpace(req.WorkerKeys)
+	if rawTicket == "" && rawWorker == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "at least one of ticket_keys or worker_keys must be provided")
+		h.audit(w, r, principal, "security.rotate_keys", "", http.StatusBadRequest)
+		return
+	}
+
+	var (
+		ticketRing ticket.KeyRing
+		workerRing workerwire.KeyRing
+		targets    []string
+	)
+	if rawTicket != "" {
+		parsed, err := ticket.ParseKeyRing(rawTicket, "")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid ticket_keys ring (expected <epoch>:<secret> with >=32-byte secrets)")
+			h.audit(w, r, principal, "security.rotate_keys", "ticket", http.StatusBadRequest)
+			return
+		}
+		ticketRing = parsed
+		targets = append(targets, "ticket")
+	}
+	if rawWorker != "" {
+		parsed, err := workerwire.ParseKeyRing(rawWorker, "")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid worker_keys ring (expected <epoch>:<secret> with >=32-byte secrets)")
+			h.audit(w, r, principal, "security.rotate_keys", "worker", http.StatusBadRequest)
+			return
+		}
+		workerRing = parsed
+		targets = append(targets, "worker")
+	}
+
+	target := strings.Join(targets, ",")
+	if h.keyRotator == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "key rotation unavailable")
+		h.audit(w, r, principal, "security.rotate_keys", target, http.StatusServiceUnavailable)
+		return
+	}
+
+	// Rotate worker keys first when both rings are requested: worker auth may be
+	// unconfigured on standalone nodes, so checking it first avoids partial rotation.
+	if rawWorker != "" {
+		if err := h.keyRotator.RotateWorkerKeys(workerRing); err != nil {
+			if errors.Is(err, ErrKeyRingNotConfigured) {
+				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "worker key ring is not configured on this node")
+				h.audit(w, r, principal, "security.rotate_keys", target, http.StatusServiceUnavailable)
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to rotate worker key ring")
+			h.audit(w, r, principal, "security.rotate_keys", target, http.StatusInternalServerError)
+			return
+		}
+	}
+	if rawTicket != "" {
+		if err := h.keyRotator.RotateTicketKeys(ticketRing); err != nil {
+			if errors.Is(err, ErrKeyRingNotConfigured) {
+				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "ticket key ring is not configured on this node")
+				h.audit(w, r, principal, "security.rotate_keys", target, http.StatusServiceUnavailable)
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to rotate ticket key ring")
+			h.audit(w, r, principal, "security.rotate_keys", target, http.StatusInternalServerError)
+			return
+		}
+	}
+
+	st := h.keyRotator.KeyRingStatus()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, RotateKeysResponse{
+		TicketActiveEpoch: st.TicketActiveEpoch,
+		TicketKeyCount:    st.TicketKeyCount,
+		WorkerActiveEpoch: st.WorkerActiveEpoch,
+		WorkerKeyCount:    st.WorkerKeyCount,
+	})
+	h.audit(w, r, principal, "security.rotate_keys", target, http.StatusOK)
 }
 
 func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identity.Principal) {

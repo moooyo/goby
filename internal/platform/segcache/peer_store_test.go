@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
 
@@ -556,6 +557,92 @@ func TestPeerStoreUnifiedStreamKeyAndBackupOwnerFailover(t *testing.T) {
 	got2, err := peerB.Get(ctx, targetKey2)
 	if err != nil || !bytes.Equal(got2, wantPayload2) {
 		t.Fatalf("peerB.Get failover on open circuit = (%q, %v), want %q", string(got2), err, string(wantPayload2))
+	}
+}
+
+func TestPeerStorePropagatesRequestIDOnFetchAndReplicate(t *testing.T) {
+	auth := newTestAuthenticator(t, "0123456789abcdef0123456789abcdef-reqid-propagation")
+
+	localOwner, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore owner: %v", err)
+	}
+	localEdge, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore edge: %v", err)
+	}
+
+	var (
+		mu         sync.Mutex
+		putReqIDs  []string
+		getReqIDs  []string
+		ownerStore *PeerStore
+	)
+	ownerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		switch r.Method {
+		case http.MethodPut:
+			putReqIDs = append(putReqIDs, r.Header.Get(reqid.Header))
+		case http.MethodGet:
+			getReqIDs = append(getReqIDs, r.Header.Get(reqid.Header))
+		}
+		mu.Unlock()
+		ownerStore.ServeInternalSegment(w, r)
+	}))
+	defer ownerSrv.Close()
+
+	// Find a selfURL where ownerSrv is the primary owner for key.
+	key := SegmentKey{AssetID: 505, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	var edgeStore *PeerStore
+	for attempt := 0; attempt < 4096; attempt++ {
+		selfURL := "http://edge-reqid-" + strconv.Itoa(attempt) + ".invalid:8096"
+		peers := []string{selfURL, ownerSrv.URL}
+		candOwner, err := NewPeerStore(localOwner, PeerConfig{SelfURL: ownerSrv.URL, PeerURLs: peers, Auth: auth, NodeID: "owner"})
+		if err != nil {
+			t.Fatalf("NewPeerStore owner: %v", err)
+		}
+		candEdge, err := NewPeerStore(localEdge, PeerConfig{SelfURL: selfURL, PeerURLs: peers, Auth: auth, NodeID: "edge", HTTPClient: ownerSrv.Client()})
+		if err != nil {
+			t.Fatalf("NewPeerStore edge: %v", err)
+		}
+		if candEdge.OwnerURL(key) == ownerSrv.URL {
+			ownerStore = candOwner
+			edgeStore = candEdge
+			break
+		}
+	}
+	if edgeStore == nil {
+		t.Fatal("failed to construct ring mapping key to ownerSrv")
+	}
+
+	// 1. Async Put replication carries X-Request-Id from caller ctx.
+	putCtx := reqid.WithContext(context.Background(), "trace-seg-put-11")
+	if err := edgeStore.Put(putCtx, key, []byte("replicated-segment")); err != nil {
+		t.Fatalf("edgeStore.Put: %v", err)
+	}
+	if err := edgeStore.WaitReplications(context.Background()); err != nil {
+		t.Fatalf("WaitReplications: %v", err)
+	}
+
+	// 2. Peer Get fetch carries X-Request-Id from caller ctx.
+	keyFetch := key
+	keyFetch.Index = 1
+	if err := localOwner.Put(context.Background(), keyFetch, []byte("owner-hosted-segment")); err != nil {
+		t.Fatalf("localOwner.Put: %v", err)
+	}
+	getCtx := reqid.WithContext(context.Background(), "trace-seg-get-22")
+	got, err := edgeStore.Get(getCtx, keyFetch)
+	if err != nil || string(got) != "owner-hosted-segment" {
+		t.Fatalf("edgeStore.Get = (%q, %v), want owner-hosted-segment", string(got), err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(putReqIDs) != 1 || putReqIDs[0] != "trace-seg-put-11" {
+		t.Fatalf("peer PUT X-Request-Id = %v, want [trace-seg-put-11]", putReqIDs)
+	}
+	if len(getReqIDs) != 1 || getReqIDs[0] != "trace-seg-get-22" {
+		t.Fatalf("peer GET X-Request-Id = %v, want [trace-seg-get-22]", getReqIDs)
 	}
 }
 

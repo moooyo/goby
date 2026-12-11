@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/cluster"
@@ -282,6 +283,7 @@ func (r *computeRouter) forwardToOwnerStream(
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set(headerComputeHop, "1")
+	reqid.InjectHTTP(ctx, httpReq.Header)
 	httpReq.ContentLength = int64(len(rawBody))
 
 	nodeID := strings.TrimSpace(r.nodeID)

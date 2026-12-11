@@ -25,6 +25,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -1565,5 +1566,190 @@ func TestLibraryMetadataExportEnqueueAndDownload(t *testing.T) {
 	missingKey := strings.Repeat("0", 64)
 	if rec := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/metadata/exports/"+missingKey, env.adminToken, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("missing valid blobKey status = %d, want 404", rec.Code)
+	}
+}
+
+type testKeyRotator struct {
+	signer *ticket.Signer
+	auth   *workerwire.Authenticator
+}
+
+func (r *testKeyRotator) RotateTicketKeys(ring ticket.KeyRing) error {
+	if r.signer == nil {
+		return adminapi.ErrKeyRingNotConfigured
+	}
+	return r.signer.Rotate(ring)
+}
+
+func (r *testKeyRotator) RotateWorkerKeys(ring workerwire.KeyRing) error {
+	if r.auth == nil {
+		return adminapi.ErrKeyRingNotConfigured
+	}
+	return r.auth.Rotate(ring)
+}
+
+func (r *testKeyRotator) KeyRingStatus() adminapi.KeyRingStatus {
+	var st adminapi.KeyRingStatus
+	if r.signer != nil {
+		st.TicketActiveEpoch, st.TicketKeyCount = r.signer.KeyRingStats()
+	}
+	if r.auth != nil {
+		st.WorkerActiveEpoch, st.WorkerKeyCount = r.auth.KeyRingStats()
+	}
+	return st
+}
+
+func TestAdminSecurityRotateKeysZeroDowntimeAndNoSecretLeak(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	tSec1 := "ticket-secret-epoch-1-aaaaaaaaaaaaaaaa"
+	tSec2 := "ticket-secret-epoch-2-bbbbbbbbbbbbbbbb"
+	wSec1 := "worker-secret-epoch-1-cccccccccccccccc"
+	wSec2 := "worker-secret-epoch-2-dddddddddddddddd"
+
+	tRing1, err := ticket.ParseKeyRing("1:"+tSec1, "")
+	if err != nil {
+		t.Fatalf("ParseKeyRing ticket1: %v", err)
+	}
+	signer, err := ticket.NewSigner(tRing1)
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	wRing1, err := workerwire.ParseKeyRing("1:"+wSec1, "")
+	if err != nil {
+		t.Fatalf("ParseKeyRing worker1: %v", err)
+	}
+	wAuth, err := workerwire.NewAuthenticatorWithKeyRing(wRing1)
+	if err != nil {
+		t.Fatalf("NewAuthenticatorWithKeyRing: %v", err)
+	}
+
+	// Mint epoch-1 ticket and epoch-1 worker request BEFORE rotation.
+	claims := ticket.Claims{
+		UserID:        10,
+		SessionID:     20,
+		AssetID:       30,
+		MediaRevision: 1,
+		AllowedPrefix: "/media/v1/assets/30/",
+		AllowDirect:   true,
+	}
+	oldTicket, _, err := signer.Sign(claims, now, time.Hour)
+	if err != nil {
+		t.Fatalf("Sign epoch-1: %v", err)
+	}
+
+	var auditBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	idSvc := identity.NewService(identity.NewMemoryRepository(), nil,
+		identity.WithBcryptCost(bcrypt.MinCost),
+		identity.WithClock(nowFn),
+	)
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{Username: "admin", Password: "admin-password", Role: identity.RoleAdmin}); err != nil {
+		t.Fatalf("CreateUser admin: %v", err)
+	}
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{Username: "viewer", Password: "viewer-password", Role: identity.RoleUser}); err != nil {
+		t.Fatalf("CreateUser viewer: %v", err)
+	}
+	adminTok, _, err := idSvc.Authenticate(ctx, "admin", "admin-password", "AdminUI", "adm-1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate admin: %v", err)
+	}
+	userTok, _, err := idSvc.Authenticate(ctx, "viewer", "viewer-password", "Web", "usr-1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate viewer: %v", err)
+	}
+
+	rotator := &testKeyRotator{signer: signer, auth: wAuth}
+	h := adminapi.NewHandler(adminapi.Config{
+		NodeID:     "node-rot-1",
+		Logger:     logger,
+		Identity:   idSvc,
+		KeyRotator: rotator,
+		Now:        nowFn,
+	}).Routes()
+
+	doRotate := func(token, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/admin/v1/security/rotate-keys", strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Auth enforcement: unauthenticated -> 401, non-admin -> 403.
+	if rec := doRotate("", `{"ticket_keys":"2:`+tSec2+`"}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated rotate status=%d, want 401", rec.Code)
+	}
+	if rec := doRotate(userTok, `{"ticket_keys":"2:`+tSec2+`"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin rotate status=%d, want 403", rec.Code)
+	}
+
+	// 2. Empty rings -> 400.
+	if rec := doRotate(adminTok, `{}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty rotate status=%d, want 400", rec.Code)
+	}
+
+	// 3. Atomic validation: valid ticket_keys + invalid worker_keys -> 400 and ticket key MUST NOT rotate!
+	badWorkerBody := `{"ticket_keys":"2:` + tSec2 + `,1:` + tSec1 + `","worker_keys":"2:too-short"}`
+	badRec := doRotate(adminTok, badWorkerBody)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid worker_keys status=%d, want 400", badRec.Code)
+	}
+	if ep, cnt := signer.KeyRingStats(); ep != 1 || cnt != 1 {
+		t.Fatalf("ticket signer mutated despite invalid worker_keys: ep=%d cnt=%d", ep, cnt)
+	}
+	for _, secret := range []string{tSec1, tSec2, "too-short"} {
+		if strings.Contains(badRec.Body.String(), secret) {
+			t.Fatalf("error response leaked secret %q: %s", secret, badRec.Body.String())
+		}
+	}
+
+	// 4. Valid dual rotation (epoch 2 active, epoch 1 kept for verification).
+	okBody := `{"ticket_keys":"2:` + tSec2 + `,1:` + tSec1 + `","worker_keys":"2:` + wSec2 + `,1:` + wSec1 + `"}`
+	okRec := doRotate(adminTok, okBody)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid rotate status=%d body=%s", okRec.Code, okRec.Body.String())
+	}
+	var resp adminapi.RotateKeysResponse
+	if err := json.Unmarshal(okRec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal RotateKeysResponse: %v", err)
+	}
+	if resp.TicketActiveEpoch != 2 || resp.TicketKeyCount != 2 || resp.WorkerActiveEpoch != 2 || resp.WorkerKeyCount != 2 {
+		t.Fatalf("unexpected RotateKeysResponse: %+v", resp)
+	}
+
+	// Verify ZERO secrets echoed in HTTP response or audit logs!
+	for _, secret := range []string{tSec1, tSec2, wSec1, wSec2} {
+		if strings.Contains(okRec.Body.String(), secret) {
+			t.Fatalf("response echoed secret %q: %s", secret, okRec.Body.String())
+		}
+		if strings.Contains(auditBuf.String(), secret) {
+			t.Fatalf("audit log leaked secret %q: %s", secret, auditBuf.String())
+		}
+	}
+	if !strings.Contains(auditBuf.String(), `"action":"security.rotate_keys"`) {
+		t.Fatalf("expected security.rotate_keys audit entry, got: %s", auditBuf.String())
+	}
+
+	// 5. Old epoch-1 ticket still validates, while newly minted ticket signs with epoch 2!
+	if _, err := signer.VerifyPath(oldTicket, "/media/v1/assets/30/direct", now); err != nil {
+		t.Fatalf("epoch-1 ticket should remain valid after rotation: %v", err)
+	}
+	newTicket, newClaims, err := signer.Sign(claims, now, time.Hour)
+	if err != nil {
+		t.Fatalf("Sign epoch-2: %v", err)
+	}
+	if newClaims.KeyEpoch != 2 {
+		t.Fatalf("new ticket KeyEpoch = %d, want 2", newClaims.KeyEpoch)
+	}
+	if _, err := signer.VerifyPath(newTicket, "/media/v1/assets/30/direct", now); err != nil {
+		t.Fatalf("VerifyPath epoch-2 ticket: %v", err)
 	}
 }

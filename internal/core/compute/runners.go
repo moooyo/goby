@@ -21,6 +21,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
 
@@ -660,6 +661,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	}
 	httpReq.Header.Set("Content-Type", contentType)
 	httpReq.Header.Set(HeaderJobSpec, string(specJSON))
+	reqid.InjectHTTP(ctx, httpReq.Header)
 
 	callerID := strings.TrimSpace(r.CallerID)
 	if callerID == "" {

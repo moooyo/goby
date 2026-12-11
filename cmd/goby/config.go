@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"strconv"
@@ -26,6 +27,7 @@ const (
 	minTranscodeGridMS     int64 = 1000
 	maxTranscodeGridMS     int64 = 10000
 	minSecretBytes               = 32
+	maxKeyRingFileBytes          = 64 << 10
 )
 
 // Config holds runtime settings for a homogeneous stateless goby-next node.
@@ -54,8 +56,10 @@ type Config struct {
 	NATSStream             string
 	TicketSecret           string
 	TicketKeys             string
+	TicketKeysFile         string
 	WorkerSharedSecret     string
 	WorkerSharedKeys       string
+	WorkerKeysFile         string
 	MediaRoot              string
 	BlobDir                string
 	SegCacheMaxMB          int
@@ -274,6 +278,26 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		natsStream = bus.DefaultNATSStream
 	}
 
+	ticketKeys := getenv("GOBY_TICKET_KEYS")
+	ticketKeysFile := strings.TrimSpace(getenv("GOBY_TICKET_KEYS_FILE"))
+	if strings.TrimSpace(ticketKeys) == "" && ticketKeysFile != "" {
+		raw, err := readKeyRingFile(ticketKeysFile)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: read GOBY_TICKET_KEYS_FILE %q: %w", ticketKeysFile, err)
+		}
+		ticketKeys = raw
+	}
+
+	workerSharedKeys := getenv("GOBY_WORKER_SHARED_KEYS")
+	workerKeysFile := strings.TrimSpace(getenv("GOBY_WORKER_KEYS_FILE"))
+	if strings.TrimSpace(workerSharedKeys) == "" && workerKeysFile != "" {
+		raw, err := readKeyRingFile(workerKeysFile)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: read GOBY_WORKER_KEYS_FILE %q: %w", workerKeysFile, err)
+		}
+		workerSharedKeys = raw
+	}
+
 	cfg := Config{
 		NodeID:                 nodeID,
 		ListenAddr:             listenAddr,
@@ -296,9 +320,11 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		NATSToken:              strings.TrimSpace(getenv("GOBY_NATS_TOKEN")),
 		NATSStream:             natsStream,
 		TicketSecret:           getenv("GOBY_TICKET_SECRET"),
-		TicketKeys:             getenv("GOBY_TICKET_KEYS"),
+		TicketKeys:             ticketKeys,
+		TicketKeysFile:         ticketKeysFile,
 		WorkerSharedSecret:     getenv("GOBY_WORKER_SHARED_SECRET"),
-		WorkerSharedKeys:       getenv("GOBY_WORKER_SHARED_KEYS"),
+		WorkerSharedKeys:       workerSharedKeys,
+		WorkerKeysFile:         workerKeysFile,
 		MediaRoot:              strings.TrimSpace(getenv("GOBY_MEDIA_ROOT")),
 		BlobDir:                strings.TrimSpace(getenv("GOBY_BLOB_DIR")),
 		SegCacheMaxMB:          segCacheMaxMB,
@@ -374,6 +400,9 @@ func (c Config) Validate() error {
 			return fmt.Errorf("config: invalid GOBY_TICKET_KEYS: %w", err)
 		}
 	}
+	if strings.ContainsAny(c.TicketKeysFile, "\x00\r\n") {
+		return errors.New("config: GOBY_TICKET_KEYS_FILE contains control characters")
+	}
 	if c.WorkerSharedSecret != "" && len(c.WorkerSharedSecret) < minSecretBytes {
 		return fmt.Errorf("config: GOBY_WORKER_SHARED_SECRET must be at least %d bytes", minSecretBytes)
 	}
@@ -381,6 +410,9 @@ func (c Config) Validate() error {
 		if _, err := workerwire.ParseKeyRing(c.WorkerSharedKeys, ""); err != nil {
 			return fmt.Errorf("config: invalid GOBY_WORKER_SHARED_KEYS: %w", err)
 		}
+	}
+	if strings.ContainsAny(c.WorkerKeysFile, "\x00\r\n") {
+		return errors.New("config: GOBY_WORKER_KEYS_FILE contains control characters")
 	}
 	switch strings.ToLower(strings.TrimSpace(c.HWBackend)) {
 	case "", ffmpeg.BackendSoftware, ffmpeg.BackendVAAPI, ffmpeg.BackendNVENC, ffmpeg.BackendCUDA, ffmpeg.BackendQSV, ffmpeg.BackendVulkan:
@@ -449,10 +481,44 @@ func (c Config) ValidateForPG() error {
 	if strings.TrimSpace(c.DatabaseURL) == "" {
 		return errors.New("config: GOBY_DATABASE_URL is required")
 	}
-	if _, err := ticket.ParseKeyRing(c.TicketKeys, c.TicketSecret); err != nil {
-		return fmt.Errorf("config: GOBY_TICKET_KEYS or GOBY_TICKET_SECRET (>=%d bytes) is required: %w", minSecretBytes, err)
+	ticketKeys, err := c.resolveTicketKeys()
+	if err != nil {
+		return fmt.Errorf("config: read GOBY_TICKET_KEYS_FILE: %w", err)
+	}
+	if _, err := ticket.ParseKeyRing(ticketKeys, c.TicketSecret); err != nil {
+		return fmt.Errorf("config: GOBY_TICKET_KEYS, GOBY_TICKET_KEYS_FILE, or GOBY_TICKET_SECRET (>=%d bytes) is required: %w", minSecretBytes, err)
 	}
 	return nil
+}
+
+func (c Config) resolveTicketKeys() (string, error) {
+	if strings.TrimSpace(c.TicketKeys) != "" || strings.TrimSpace(c.TicketKeysFile) == "" {
+		return c.TicketKeys, nil
+	}
+	return readKeyRingFile(strings.TrimSpace(c.TicketKeysFile))
+}
+
+func (c Config) resolveWorkerKeys() (string, error) {
+	if strings.TrimSpace(c.WorkerSharedKeys) != "" || strings.TrimSpace(c.WorkerKeysFile) == "" {
+		return c.WorkerSharedKeys, nil
+	}
+	return readKeyRingFile(strings.TrimSpace(c.WorkerKeysFile))
+}
+
+func readKeyRingFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, maxKeyRingFileBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > maxKeyRingFileBytes {
+		return "", fmt.Errorf("key ring file exceeds %d bytes", maxKeyRingFileBytes)
+	}
+	return strings.TrimSpace(string(raw)), nil
 }
 
 func (c Config) withDefaults() Config {

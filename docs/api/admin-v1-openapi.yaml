@@ -665,6 +665,35 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/security/rotate-keys:
+    post:
+      operationId: rotateSecurityKeys
+      summary: Atomically rotate media capability ticket and/or mutual-HMAC worker/peer key rings without downtime
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RotateKeysRequest'
+      responses:
+        '200':
+          description: Key ring rotation applied; returns active epoch metadata with zero secret material
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RotateKeysResponse'
+        '400':
+          description: Missing or invalid key ring specification
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Key rotation target not configured on this node
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /admin/v1/metrics:
     get:
       operationId: getAdminMetrics
@@ -1495,3 +1524,26 @@ components:
         library_id:
           type: integer
           format: int64
+    RotateKeysRequest:
+      type: object
+      properties:
+        ticket_keys:
+          type: string
+          format: password
+        worker_keys:
+          type: string
+          format: password
+    RotateKeysResponse:
+      type: object
+      required: [ticket_active_epoch, ticket_key_count, worker_active_epoch, worker_key_count]
+      properties:
+        ticket_active_epoch:
+          type: integer
+          format: uint32
+        ticket_key_count:
+          type: integer
+        worker_active_epoch:
+          type: integer
+          format: uint32
+        worker_key_count:
+          type: integer

@@ -22,6 +22,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -3479,6 +3480,98 @@ func TestCrossNodeReleaseSessionCancelsPeerComputeOwnerStream(t *testing.T) {
 	}
 	if runnerA.active.Load() != 1 {
 		t.Fatalf("expected 1 active runner (session 88) remaining on node-owner, got %d", runnerA.active.Load())
+	}
+}
+
+func TestRemoteWorkerRunnerPropagatesRequestID(t *testing.T) {
+	ctx := reqid.WithContext(context.Background(), "trace-worker-dispatch-88")
+	auth, err := workerwire.NewAuthenticator(bytes.Repeat([]byte("r"), 32))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	var (
+		mu           sync.Mutex
+		seenReqIDs   []string
+	)
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenReqIDs = append(seenReqIDs, r.Header.Get(reqid.Header))
+		mu.Unlock()
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init-bytes")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("seg0-bytes")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+	}))
+	defer workerSrv.Close()
+
+	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, time.Minute)
+	defer reg.Close()
+	if err := reg.Heartbeat(context.Background(), WorkerRecord{
+		WorkerID:     "worker-trace-1",
+		AdvertiseURL: workerSrv.URL,
+		Capabilities: ffmpeg.HardwareMatrix{
+			Backend: ffmpeg.BackendSoftware,
+			Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+		},
+		EncodeSlots: 2,
+		FreeSlots:   2,
+	}); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+
+	runner := &RemoteWorkerRunner{
+		Registry: reg,
+		Auth:     auth,
+		CallerID: "node-edge-1",
+		Client:   workerSrv.Client(),
+	}
+	req := SegmentRequest{
+		SessionID:      501,
+		AssetID:        601,
+		MediaRevision:  1,
+		ProfileHash:    "1080p",
+		Track:          "muxed",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+		SourceRangeURL: "http://edge.local/media/v1/assets/601/direct",
+		WindowSpec:     &ffmpeg.WindowTranscodeSpec{VideoCodec: "h264", AudioCodec: "aac"},
+	}
+
+	// 1. Direct RemoteWorkerRunner.RunStream carries X-Request-Id from ctx.
+	if err := runner.RunStream(ctx, req, func(int, []byte) error { return nil }); err != nil {
+		t.Fatalf("RunStream: %v", err)
+	}
+
+	// 2. End-to-end through compute.Scheduler also preserves caller X-Request-Id on launched stream!
+	cache, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots: 2,
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	schedCtx := reqid.WithContext(context.Background(), "trace-sched-dispatch-99")
+	req.SessionID = 502
+	req.AssetID = 602
+	seg, err := sched.FetchSegment(schedCtx, req)
+	if err != nil || string(seg) != "seg0-bytes" {
+		t.Fatalf("FetchSegment = (%q, %v), want seg0-bytes", string(seg), err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenReqIDs) != 2 || seenReqIDs[0] != "trace-worker-dispatch-88" || seenReqIDs[1] != "trace-sched-dispatch-99" {
+		t.Fatalf("worker received X-Request-Id headers = %v, want [trace-worker-dispatch-88 trace-sched-dispatch-99]", seenReqIDs)
 	}
 }
 

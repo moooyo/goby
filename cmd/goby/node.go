@@ -420,7 +420,14 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	signer := deps.TicketSigner
 	if signer == nil {
-		ring, err := ticket.ParseKeyRing(cfg.TicketKeys, cfg.TicketSecret)
+		rawTicketKeys, err := cfg.resolveTicketKeys()
+		if err != nil {
+			if ownsBus {
+				_ = eventBus.Close()
+			}
+			return nil, fmt.Errorf("goby-next: read ticket keys file: %w", err)
+		}
+		ring, err := ticket.ParseKeyRing(rawTicketKeys, cfg.TicketSecret)
 		if err != nil {
 			if ownsBus {
 				_ = eventBus.Close()
@@ -437,20 +444,29 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	workerAuth := deps.WorkerAuth
-	if workerAuth == nil && (strings.TrimSpace(cfg.WorkerSharedKeys) != "" || cfg.WorkerSharedSecret != "") {
-		ring, err := workerwire.ParseKeyRing(cfg.WorkerSharedKeys, cfg.WorkerSharedSecret)
+	if workerAuth == nil {
+		rawWorkerKeys, err := cfg.resolveWorkerKeys()
 		if err != nil {
 			if ownsBus {
 				_ = eventBus.Close()
 			}
-			return nil, fmt.Errorf("goby-next: init worker key ring: %w", err)
+			return nil, fmt.Errorf("goby-next: read worker keys file: %w", err)
 		}
-		workerAuth, err = workerwire.NewAuthenticatorWithKeyRing(ring)
-		if err != nil {
-			if ownsBus {
-				_ = eventBus.Close()
+		if strings.TrimSpace(rawWorkerKeys) != "" || cfg.WorkerSharedSecret != "" {
+			ring, err := workerwire.ParseKeyRing(rawWorkerKeys, cfg.WorkerSharedSecret)
+			if err != nil {
+				if ownsBus {
+					_ = eventBus.Close()
+				}
+				return nil, fmt.Errorf("goby-next: init worker key ring: %w", err)
 			}
-			return nil, fmt.Errorf("goby-next: init worker authenticator: %w", err)
+			workerAuth, err = workerwire.NewAuthenticatorWithKeyRing(ring)
+			if err != nil {
+				if ownsBus {
+					_ = eventBus.Close()
+				}
+				return nil, fmt.Errorf("goby-next: init worker authenticator: %w", err)
+			}
 		}
 	}
 
@@ -838,6 +854,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		PGPoolStats:        pgPoolStats,
 		IndexBlobStats:     indexBlobStatsAdapter{svc: mediaPlaneSvc},
 		ComputeRouterStats: computeRouterStatsAdapter{router: cRouter},
+		KeyRotator:         keyRotatorAdapter{signer: signer, workerAuth: workerAuth},
 		Diagnostics:        diagnostics,
 		HealthChecker:      healthChecker,
 		Now:                nowFn,
@@ -1202,6 +1219,144 @@ func (n *Node) RotateWorkerKeys(ring workerwire.KeyRing) error {
 		return errors.New("goby-next: worker authenticator is not configured")
 	}
 	return n.workerAuth.Rotate(ring)
+}
+
+// ReloadKeysFromFiles re-reads configured GOBY_TICKET_KEYS_FILE and/or
+// GOBY_WORKER_KEYS_FILE and atomically rotates the live key rings with
+// structured audit logging (never logging secret material).
+func (n *Node) ReloadKeysFromFiles() error {
+	var errs []error
+	ticketFile := strings.TrimSpace(n.cfg.TicketKeysFile)
+	workerFile := strings.TrimSpace(n.cfg.WorkerKeysFile)
+	if ticketFile == "" && workerFile == "" {
+		n.logger.Info("key_rotation_audit",
+			slog.String("event", "key_rotation_audit"),
+			slog.String("trigger", "sighup"),
+			slog.String("node_id", n.cfg.NodeID),
+			slog.String("status", "skipped_no_files"),
+		)
+		return nil
+	}
+
+	if ticketFile != "" {
+		raw, err := readKeyRingFile(ticketFile)
+		if err != nil {
+			n.logger.Error("key_rotation_audit",
+				slog.String("event", "key_rotation_audit"),
+				slog.String("trigger", "sighup"),
+				slog.String("kind", "ticket"),
+				slog.String("node_id", n.cfg.NodeID),
+				slog.String("status", "read_error"),
+				slog.Any("err", err),
+			)
+			errs = append(errs, fmt.Errorf("ticket keys file read: %w", err))
+		} else if ring, parseErr := ticket.ParseKeyRing(raw, ""); parseErr != nil {
+			n.logger.Error("key_rotation_audit",
+				slog.String("event", "key_rotation_audit"),
+				slog.String("trigger", "sighup"),
+				slog.String("kind", "ticket"),
+				slog.String("node_id", n.cfg.NodeID),
+				slog.String("status", "parse_error"),
+			)
+			errs = append(errs, errors.New("ticket keys file invalid key ring"))
+		} else if rotErr := n.RotateTicketKeys(ring); rotErr != nil {
+			n.logger.Error("key_rotation_audit",
+				slog.String("event", "key_rotation_audit"),
+				slog.String("trigger", "sighup"),
+				slog.String("kind", "ticket"),
+				slog.String("node_id", n.cfg.NodeID),
+				slog.String("status", "rotate_error"),
+				slog.Any("err", rotErr),
+			)
+			errs = append(errs, rotErr)
+		} else {
+			n.logger.Info("key_rotation_audit",
+				slog.String("event", "key_rotation_audit"),
+				slog.String("trigger", "sighup"),
+				slog.String("kind", "ticket"),
+				slog.String("node_id", n.cfg.NodeID),
+				slog.String("status", "ok"),
+				slog.Uint64("active_epoch", uint64(ring.ActiveEpoch)),
+				slog.Int("key_count", len(ring.Keys)),
+			)
+		}
+	}
+
+	if workerFile != "" {
+		raw, err := readKeyRingFile(workerFile)
+		if err != nil {
+			n.logger.Error("key_rotation_audit",
+				slog.String("event", "key_rotation_audit"),
+				slog.String("trigger", "sighup"),
+				slog.String("kind", "worker"),
+				slog.String("node_id", n.cfg.NodeID),
+				slog.String("status", "read_error"),
+				slog.Any("err", err),
+			)
+			errs = append(errs, fmt.Errorf("worker keys file read: %w", err))
+		} else if ring, parseErr := workerwire.ParseKeyRing(raw, ""); parseErr != nil {
+			n.logger.Error("key_rotation_audit",
+				slog.String("event", "key_rotation_audit"),
+				slog.String("trigger", "sighup"),
+				slog.String("kind", "worker"),
+				slog.String("node_id", n.cfg.NodeID),
+				slog.String("status", "parse_error"),
+			)
+			errs = append(errs, errors.New("worker keys file invalid key ring"))
+		} else if rotErr := n.RotateWorkerKeys(ring); rotErr != nil {
+			n.logger.Error("key_rotation_audit",
+				slog.String("event", "key_rotation_audit"),
+				slog.String("trigger", "sighup"),
+				slog.String("kind", "worker"),
+				slog.String("node_id", n.cfg.NodeID),
+				slog.String("status", "rotate_error"),
+				slog.Any("err", rotErr),
+			)
+			errs = append(errs, rotErr)
+		} else {
+			n.logger.Info("key_rotation_audit",
+				slog.String("event", "key_rotation_audit"),
+				slog.String("trigger", "sighup"),
+				slog.String("kind", "worker"),
+				slog.String("node_id", n.cfg.NodeID),
+				slog.String("status", "ok"),
+				slog.Uint64("active_epoch", uint64(ring.ActiveEpoch)),
+				slog.Int("key_count", len(ring.Keys)),
+			)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+type keyRotatorAdapter struct {
+	signer     *ticket.Signer
+	workerAuth *workerwire.Authenticator
+}
+
+func (a keyRotatorAdapter) RotateTicketKeys(ring ticket.KeyRing) error {
+	if a.signer == nil {
+		return adminapi.ErrKeyRingNotConfigured
+	}
+	return a.signer.Rotate(ring)
+}
+
+func (a keyRotatorAdapter) RotateWorkerKeys(ring workerwire.KeyRing) error {
+	if a.workerAuth == nil {
+		return adminapi.ErrKeyRingNotConfigured
+	}
+	return a.workerAuth.Rotate(ring)
+}
+
+func (a keyRotatorAdapter) KeyRingStatus() adminapi.KeyRingStatus {
+	var st adminapi.KeyRingStatus
+	if a.signer != nil {
+		st.TicketActiveEpoch, st.TicketKeyCount = a.signer.KeyRingStats()
+	}
+	if a.workerAuth != nil {
+		st.WorkerActiveEpoch, st.WorkerKeyCount = a.workerAuth.KeyRingStats()
+	}
+	return st
 }
 
 func mergeHardwareEncodeCodecs(swCodecs []string, hw ffmpeg.HardwareMatrix) []string {

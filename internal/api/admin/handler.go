@@ -18,6 +18,9 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/kernel/reqid"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -27,8 +30,28 @@ const (
 	maxImportBodyBytes = (4 << 20) + 16 // slightly above metacodec 4 MiB cap so codec reports ErrPayloadTooLarge
 )
 
-// ErrMetadataNotFound indicates the target item does not exist in the metadata store.
-var ErrMetadataNotFound = errors.New("adminapi: metadata not found")
+var (
+	// ErrMetadataNotFound indicates the target item does not exist in the metadata store.
+	ErrMetadataNotFound = errors.New("adminapi: metadata not found")
+	// ErrKeyRingNotConfigured indicates the requested signing or auth key ring is not active on this node.
+	ErrKeyRingNotConfigured = errors.New("adminapi: key ring not configured")
+)
+
+// KeyRingStatus reports non-secret active epoch metadata for ticket and worker key rings.
+type KeyRingStatus struct {
+	TicketActiveEpoch uint32 `json:"ticket_active_epoch"`
+	TicketKeyCount    int    `json:"ticket_key_count"`
+	WorkerActiveEpoch uint32 `json:"worker_active_epoch"`
+	WorkerKeyCount    int    `json:"worker_key_count"`
+}
+
+// KeyRotator atomically rotates media capability ticket and/or mutual-HMAC
+// worker/peer key rings without interrupting in-flight traffic.
+type KeyRotator interface {
+	RotateTicketKeys(ring ticket.KeyRing) error
+	RotateWorkerKeys(ring workerwire.KeyRing) error
+	KeyRingStatus() KeyRingStatus
+}
 
 // MetadataDocument pairs canonical goby.meta.v1 metadata with its locked field list.
 type MetadataDocument struct {
@@ -168,6 +191,7 @@ type Config struct {
 	PGPoolStats         PGPoolStatsProvider
 	IndexBlobStats      IndexBlobStatsProvider
 	ComputeRouterStats  ComputeRouterStatsProvider
+	KeyRotator          KeyRotator
 	HealthChecker       func(ctx context.Context) error
 	Now                 func() time.Time
 }
@@ -199,6 +223,7 @@ type Handler struct {
 	pgPoolStats         PGPoolStatsProvider
 	indexBlobStats      IndexBlobStatsProvider
 	computeRouterStats  ComputeRouterStatsProvider
+	keyRotator          KeyRotator
 	healthChecker       func(ctx context.Context) error
 	now                 func() time.Time
 }
@@ -242,6 +267,7 @@ func NewHandler(cfg Config) *Handler {
 		pgPoolStats:         cfg.PGPoolStats,
 		indexBlobStats:      cfg.IndexBlobStats,
 		computeRouterStats:  cfg.ComputeRouterStats,
+		keyRotator:          cfg.KeyRotator,
 		healthChecker:       cfg.HealthChecker,
 		now:                 nowFn,
 	}
@@ -295,6 +321,9 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /admin/v1/items/{itemId}/metadata/export", h.requireAdmin(h.handleExportMetadata))
 	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/metadata/export", h.requireAdmin(h.handleEnqueueLibraryMetadataExport))
 	mux.HandleFunc("GET /admin/v1/metadata/exports/{blobKey}", h.requireAdmin(h.handleDownloadMetadataExport))
+
+	// Zero-downtime live key rotation
+	mux.HandleFunc("POST /admin/v1/security/rotate-keys", h.requireAdmin(h.handleRotateKeys))
 
 	// Compact OpenMetrics runtime telemetry (admin session OR static metrics scrape token)
 	mux.HandleFunc("GET /admin/v1/metrics", h.requireAdminOrMetricsToken(h.handleMetrics))
@@ -390,22 +419,22 @@ func (h *Handler) audit(w http.ResponseWriter, r *http.Request, principal identi
 }
 
 func requestIDFromHTTP(w http.ResponseWriter, r *http.Request) string {
+	if r != nil {
+		if id := reqid.FromContext(r.Context()); id != "" {
+			return id
+		}
+	}
 	candidates := []string{}
 	if w != nil {
-		candidates = append(candidates, w.Header().Get("X-Request-Id"))
+		candidates = append(candidates, w.Header().Get(reqid.Header))
 	}
 	if r != nil {
-		candidates = append(candidates, r.Header.Get("X-Request-Id"), r.Header.Get("traceparent"))
+		candidates = append(candidates, r.Header.Get(reqid.Header), r.Header.Get("traceparent"))
 	}
 	for _, raw := range candidates {
-		id := strings.TrimSpace(raw)
-		if id == "" || len(id) > 128 {
-			continue
+		if id := reqid.Sanitize(raw); id != "" {
+			return id
 		}
-		if strings.ContainsAny(id, "\x00\r\n\t ") {
-			continue
-		}
-		return id
 	}
 	return ""
 }

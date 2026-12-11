@@ -379,6 +379,18 @@ export interface WebhookIngestResponse {
   library_id: number;
 }
 
+export interface RotateKeysRequest {
+  ticket_keys?: string;
+  worker_keys?: string;
+}
+
+export interface RotateKeysResponse {
+  ticket_active_epoch: number;
+  ticket_key_count: number;
+  worker_active_epoch: number;
+  worker_key_count: number;
+}
+
 export interface AdminV1Operations {
   /** Liveness and readiness check */
   getHealthz: {
@@ -728,6 +740,17 @@ export interface AdminV1Operations {
       409: ErrorEnvelope;
     };
   };
+  /** Atomically rotate media capability ticket and/or mutual-HMAC worker/peer key rings without downtime */
+  rotateSecurityKeys: {
+    method: 'POST';
+    path: '/admin/v1/security/rotate-keys';
+    requestBody: RotateKeysRequest;
+    responses: {
+      200: RotateKeysResponse;
+      400: ErrorEnvelope;
+      503: ErrorEnvelope;
+    };
+  };
   /** OpenMetrics 1.0.0 runtime telemetry (HTTP, PG pools, CQRS, segcache, scheduler, playback, Go runtime) */
   getAdminMetrics: {
     method: 'GET';
@@ -770,6 +793,7 @@ export interface AdminV1Routes {
   'POST /admin/v1/webhooks/ingest': AdminV1Operations['webhookIngest'];
   'POST /admin/v1/items/merge': AdminV1Operations['mergeCatalogItems'];
   'POST /admin/v1/items/{itemId}/split': AdminV1Operations['splitCatalogItemVersion'];
+  'POST /admin/v1/security/rotate-keys': AdminV1Operations['rotateSecurityKeys'];
   'GET /admin/v1/metrics': AdminV1Operations['getAdminMetrics'];
 }
 

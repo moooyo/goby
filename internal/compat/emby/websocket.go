@@ -426,6 +426,31 @@ func (a *Adapter) closeSessionWS(sessionID int64) {
 	}
 }
 
+func (a *Adapter) closeUserWS(userID int64) {
+	if userID <= 0 {
+		return
+	}
+	a.wsMu.Lock()
+	var targets []*wsConn
+	for sid, set := range a.wsConns {
+		for wc := range set {
+			if wc.userID == userID {
+				targets = append(targets, wc)
+				delete(set, wc)
+			}
+		}
+		if len(set) == 0 {
+			delete(a.wsConns, sid)
+		}
+	}
+	a.wsMu.Unlock()
+
+	for _, wc := range targets {
+		wc.writeClose(1000)
+		wc.close()
+	}
+}
+
 func (a *Adapter) closeAllWS() {
 	a.wsMu.Lock()
 	a.wsClosed = true

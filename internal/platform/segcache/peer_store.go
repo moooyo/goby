@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/cluster"
 )
@@ -383,6 +384,7 @@ func (s *PeerStore) replicateToOwner(ctx context.Context, key SegmentKey, data [
 	case s.repSem <- struct{}{}:
 		cp := make([]byte, len(data))
 		copy(cp, data)
+		asyncCtx := reqid.WithContext(context.Background(), reqid.FromContext(ctx))
 		s.repMu.Lock()
 		if s.repPending == 0 {
 			s.repIdleCh = make(chan struct{})
@@ -399,7 +401,7 @@ func (s *PeerStore) replicateToOwner(ctx context.Context, key SegmentKey, data [
 				}
 				s.repMu.Unlock()
 			}()
-			s.pushToPeer(context.Background(), owner, key, cp)
+			s.pushToPeer(asyncCtx, owner, key, cp)
 		}()
 	default:
 		// Bounded worker pool saturated; skip async replication to keep hot path non-blocking.
@@ -427,6 +429,7 @@ func (s *PeerStore) pushToPeer(ctx context.Context, owner string, key SegmentKey
 		return false
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
+	reqid.InjectHTTP(ctx, req.Header)
 	req.ContentLength = int64(len(data))
 	if err := s.auth.SignRequest(req, s.nodeID, sha256Hex(data), s.now().UTC()); err != nil {
 		return false
@@ -503,6 +506,7 @@ func (s *PeerStore) fetchFromSinglePeer(ctx context.Context, owner string, key S
 	if err != nil {
 		return nil, true
 	}
+	reqid.InjectHTTP(ctx, req.Header)
 	if err := s.auth.SignRequest(req, s.nodeID, "", s.now().UTC()); err != nil {
 		return nil, false
 	}

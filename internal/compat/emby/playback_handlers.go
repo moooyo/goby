@@ -1138,10 +1138,14 @@ func (a *Adapter) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Req
 			targetSessionID = parsedID
 		}
 	} else if rawDeviceID := strings.TrimSpace(queryParam(q, "DeviceId")); rawDeviceID != "" && !strings.EqualFold(rawDeviceID, principal.DeviceID) {
+		now := a.now().UTC()
 		var matchedOwn int64
 		var matchedOther int64
 		a.remoteMu.RLock()
 		for sid, rc := range a.remoteCaps {
+			if a.isRemoteCapExpired(rc, now) {
+				continue
+			}
 			if !strings.EqualFold(rc.DeviceID, rawDeviceID) {
 				continue
 			}
@@ -1661,6 +1665,9 @@ func (a *Adapter) collectAuthorizedSessions(ctx context.Context, principal ident
 	// Include Emby sessions registered with remote-control capabilities even when idle.
 	a.remoteMu.RLock()
 	for sid, rc := range a.remoteCaps {
+		if a.isRemoteCapExpired(rc, now) {
+			continue
+		}
 		if _, already := seen[sid]; already {
 			continue
 		}
@@ -1686,10 +1693,11 @@ func (a *Adapter) collectAuthorizedSessions(ctx context.Context, principal ident
 }
 
 func (a *Adapter) applyRemoteCaps(dto *sessionInfoDto, sessionID int64) {
+	now := a.now().UTC()
 	a.remoteMu.RLock()
 	rc, ok := a.remoteCaps[sessionID]
 	a.remoteMu.RUnlock()
-	if !ok {
+	if !ok || a.isRemoteCapExpired(rc, now) {
 		return
 	}
 	dto.SupportsRemoteControl = rc.SupportsMediaControl
@@ -1718,6 +1726,7 @@ func (a *Adapter) handlePostCapabilities(w http.ResponseWriter, r *http.Request)
 		_ = json.NewDecoder(r.Body).Decode(&req)
 	}
 	hdr := extractClientHeader(r)
+	now := a.now().UTC()
 	caps := sessionCapabilities{
 		SessionID:            principal.SessionID,
 		UserID:               principal.User.ID,
@@ -1727,12 +1736,11 @@ func (a *Adapter) handlePostCapabilities(w http.ResponseWriter, r *http.Request)
 		SupportsMediaControl: req.SupportsMediaControl,
 		PlayableMediaTypes:   req.PlayableMediaTypes,
 		SupportedCommands:    req.SupportedCommands,
-		UpdatedAtUnix:        a.now().UTC().Unix(),
+		UpdatedAtUnix:        now.Unix(),
+		updatedAt:            now,
 	}
 
-	a.remoteMu.Lock()
-	a.remoteCaps[principal.SessionID] = caps
-	a.remoteMu.Unlock()
+	a.putRemoteCaps(caps)
 
 	if a.eventBus != nil {
 		_ = a.eventBus.Publish(r.Context(), topicEmbyRemoteControl, remoteControlBusMsg{
@@ -1804,10 +1812,11 @@ func (a *Adapter) canControlSession(principal identity.Principal, sessionID int6
 	if sessionID == principal.SessionID {
 		return true
 	}
+	now := a.now().UTC()
 	a.remoteMu.RLock()
 	rc, ok := a.remoteCaps[sessionID]
 	a.remoteMu.RUnlock()
-	if ok && rc.UserID == principal.User.ID {
+	if ok && !a.isRemoteCapExpired(rc, now) && rc.UserID == principal.User.ID {
 		return true
 	}
 	if a.playstate != nil {

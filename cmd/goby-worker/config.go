@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strconv"
@@ -22,6 +23,7 @@ const (
 	defaultWarmPool          = true
 	defaultMaxJobsPerHelper  = 256
 	minSharedSecretBytes     = 32
+	maxKeyRingFileBytes      = 64 << 10
 )
 
 // Config holds all runtime settings for the stateless goby-worker-next process.
@@ -33,6 +35,7 @@ type Config struct {
 	AdvertiseURL      string
 	SharedSecret      string
 	WorkerSharedKeys  string
+	WorkerKeysFile    string
 	FFmpegBin         string
 	EncodeSlots       int
 	HeartbeatInterval time.Duration
@@ -139,13 +142,24 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		maxJobsPerHelper = v
 	}
 
+	workerSharedKeys := getenv("GOBY_WORKER_SHARED_KEYS")
+	workerKeysFile := strings.TrimSpace(getenv("GOBY_WORKER_KEYS_FILE"))
+	if strings.TrimSpace(workerSharedKeys) == "" && workerKeysFile != "" {
+		raw, err := readKeyRingFile(workerKeysFile)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: read GOBY_WORKER_KEYS_FILE %q: %w", workerKeysFile, err)
+		}
+		workerSharedKeys = raw
+	}
+
 	cfg := Config{
 		WorkerID:          workerID,
 		ControlURL:        controlURL,
 		ListenAddr:        listenAddr,
 		AdvertiseURL:      advertiseURL,
 		SharedSecret:      getenv("GOBY_WORKER_SHARED_SECRET"),
-		WorkerSharedKeys:  getenv("GOBY_WORKER_SHARED_KEYS"),
+		WorkerSharedKeys:  workerSharedKeys,
+		WorkerKeysFile:    workerKeysFile,
 		FFmpegBin:         ffmpegBin,
 		EncodeSlots:       encodeSlots,
 		HeartbeatInterval: heartbeatInterval,
@@ -177,8 +191,15 @@ func (c Config) Validate() error {
 	if c.SharedSecret != "" && len(c.SharedSecret) < minSharedSecretBytes {
 		return fmt.Errorf("config: GOBY_WORKER_SHARED_SECRET must be at least %d bytes", minSharedSecretBytes)
 	}
-	if _, err := workerwire.ParseKeyRing(c.WorkerSharedKeys, c.SharedSecret); err != nil {
-		return fmt.Errorf("config: GOBY_WORKER_SHARED_KEYS or GOBY_WORKER_SHARED_SECRET (>=%d bytes) is required: %w", minSharedSecretBytes, err)
+	if strings.ContainsAny(c.WorkerKeysFile, "\x00\r\n") {
+		return errors.New("config: GOBY_WORKER_KEYS_FILE contains control characters")
+	}
+	effectiveKeys, err := c.resolveWorkerKeys()
+	if err != nil {
+		return fmt.Errorf("config: read GOBY_WORKER_KEYS_FILE: %w", err)
+	}
+	if _, err := workerwire.ParseKeyRing(effectiveKeys, c.SharedSecret); err != nil {
+		return fmt.Errorf("config: GOBY_WORKER_SHARED_KEYS, GOBY_WORKER_KEYS_FILE, or GOBY_WORKER_SHARED_SECRET (>=%d bytes) is required: %w", minSharedSecretBytes, err)
 	}
 	if strings.TrimSpace(c.FFmpegBin) == "" {
 		return errors.New("config: GOBY_WORKER_FFMPEG must not be empty")
@@ -218,6 +239,29 @@ func (c Config) Validate() error {
 		return errors.New("config: GOBY_WORKER_MAX_JOBS_PER_HELPER must be >= 0")
 	}
 	return nil
+}
+
+func (c Config) resolveWorkerKeys() (string, error) {
+	if strings.TrimSpace(c.WorkerSharedKeys) != "" || strings.TrimSpace(c.WorkerKeysFile) == "" {
+		return c.WorkerSharedKeys, nil
+	}
+	return readKeyRingFile(strings.TrimSpace(c.WorkerKeysFile))
+}
+
+func readKeyRingFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, maxKeyRingFileBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > maxKeyRingFileBytes {
+		return "", fmt.Errorf("key ring file exceeds %d bytes", maxKeyRingFileBytes)
+	}
+	return strings.TrimSpace(string(raw)), nil
 }
 
 func validateHTTPURL(raw string) error {

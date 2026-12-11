@@ -1414,3 +1414,208 @@ func TestEmbyWebSocketOriginValidationAndIdleDeadline(t *testing.T) {
 		break
 	}
 }
+
+func TestEmbyRemoteCapsTTLExpiryAndCapEviction(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	a := NewAdapter(Config{Now: nowFn})
+	if a.effectiveRemoteCapsMax() != 16384 {
+		t.Fatalf("default remoteCaps max = %d, want 16384", a.effectiveRemoteCapsMax())
+	}
+	if a.effectiveRemoteCapsTTL() != 24*time.Hour {
+		t.Fatalf("default remoteCaps TTL = %v, want 24h", a.effectiveRemoteCapsTTL())
+	}
+
+	// 1. Cap eviction: bound to 4 entries, insert 6 entries with increasing timestamps -> oldest 2 evicted!
+	a.remoteCapsMax = 4
+	for sid := int64(1); sid <= 6; sid++ {
+		advance(time.Second)
+		a.putRemoteCaps(sessionCapabilities{
+			SessionID:            sid,
+			UserID:               100,
+			Client:               "EmbyWeb",
+			SupportsMediaControl: true,
+		})
+	}
+	a.remoteMu.RLock()
+	if len(a.remoteCaps) != 4 {
+		a.remoteMu.RUnlock()
+		t.Fatalf("len(remoteCaps) = %d, want 4", len(a.remoteCaps))
+	}
+	for _, evicted := range []int64{1, 2} {
+		if _, exists := a.remoteCaps[evicted]; exists {
+			a.remoteMu.RUnlock()
+			t.Fatalf("expected oldest session %d to be evicted", evicted)
+		}
+	}
+	for _, kept := range []int64{3, 4, 5, 6} {
+		if rc, exists := a.remoteCaps[kept]; !exists || rc.updatedAt.IsZero() {
+			a.remoteMu.RUnlock()
+			t.Fatalf("expected session %d kept with non-zero updatedAt, got exists=%v rc=%+v", kept, exists, rc)
+		}
+	}
+	a.remoteMu.RUnlock()
+
+	// 2. 24h TTL expiry: advance 25h -> collectAuthorizedSessions ignores expired entries,
+	//    and inserting a fresh entry prunes all expired entries from remoteCaps!
+	advance(25 * time.Hour)
+	alice := identity.Principal{User: identity.User{ID: 100, Role: identity.RoleUser}, SessionID: 99}
+	if sessions := a.collectAuthorizedSessions(context.Background(), alice); len(sessions) != 0 {
+		t.Fatalf("expected 0 sessions after 24h TTL expiry, got %+v", sessions)
+	}
+	a.putRemoteCaps(sessionCapabilities{
+		SessionID:            7,
+		UserID:               100,
+		Client:               "FreshClient",
+		SupportsMediaControl: true,
+	})
+	a.remoteMu.RLock()
+	if len(a.remoteCaps) != 1 {
+		a.remoteMu.RUnlock()
+		t.Fatalf("expected expired entries pruned on insert (len=1), got len=%d", len(a.remoteCaps))
+	}
+	if _, ok := a.remoteCaps[7]; !ok {
+		a.remoteMu.RUnlock()
+		t.Fatal("expected fresh session 7 to remain after TTL prune")
+	}
+	a.remoteMu.RUnlock()
+}
+
+func TestEmbyCrossNodeLogoutCleansRemoteCapsAndClosesPeerWebSocket(t *testing.T) {
+	ctx := context.Background()
+	sharedBus := bus.NewMemoryBus("cluster-emby-logout")
+	defer func() { _ = sharedBus.Close() }()
+
+	idRepo := identity.NewMemoryRepository()
+	idSvcA := identity.NewService(idRepo, sharedBus)
+	idSvcB := identity.NewService(idRepo, sharedBus)
+	defer func() { _ = idSvcA.Close(); _ = idSvcB.Close() }()
+
+	if _, err := idSvcA.CreateUser(ctx, identity.CreateUserInput{
+		Username: "alice",
+		Password: "alice-password",
+		Role:     identity.RoleUser,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, principal, err := idSvcA.Authenticate(ctx, "alice", "alice-password", "EmbyTV", "tv-1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	adapterA := NewAdapter(Config{ServerName: "NodeA", Identity: idSvcA, Bus: sharedBus})
+	adapterB := NewAdapter(Config{ServerName: "NodeB", Identity: idSvcB, Bus: sharedBus})
+	if err := adapterA.Start(ctx); err != nil {
+		t.Fatalf("adapterA.Start: %v", err)
+	}
+	if err := adapterB.Start(ctx); err != nil {
+		t.Fatalf("adapterB.Start: %v", err)
+	}
+	defer func() { _ = adapterA.Close(); _ = adapterB.Close() }()
+
+	srvB := httptest.NewServer(adapterB.Handler())
+	defer srvB.Close()
+	addrB := strings.TrimPrefix(srvB.URL, "http://")
+
+	// 1. Client posts capabilities and opens WebSocket on Node B.
+	capReq, _ := http.NewRequest(http.MethodPost, srvB.URL+"/emby/Sessions/Capabilities/Full",
+		strings.NewReader(`{"SupportsMediaControl":true,"PlayableMediaTypes":["Video"],"SupportedCommands":["Pause"]}`))
+	capReq.Header.Set("X-Emby-Token", tok)
+	capReq.Header.Set("Content-Type", "application/json")
+	capResp, err := srvB.Client().Do(capReq)
+	if err != nil || capResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("POST capabilities on Node B: resp=%v err=%v", capResp, err)
+	}
+	_ = capResp.Body.Close()
+
+	wsConnB, wsBRB := dialTestWS(t, addrB, "/embywebsocket", map[string]string{"X-Emby-Token": tok})
+	defer func() { _ = wsConnB.Close() }()
+
+	// Confirm remoteCaps and active WS exist on Node B (and remoteCaps replicated to Node A).
+	adapterB.remoteMu.RLock()
+	_, hasCapB := adapterB.remoteCaps[principal.SessionID]
+	adapterB.remoteMu.RUnlock()
+	if !hasCapB {
+		t.Fatal("expected remoteCaps populated on Node B before logout")
+	}
+
+	// 2. Client logs out on Node A!
+	logoutReq := httptest.NewRequest(http.MethodPost, "/emby/Sessions/Logout", nil)
+	logoutReq.Header.Set("X-Emby-Token", tok)
+	logoutRec := httptest.NewRecorder()
+	adapterA.Handler().ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusNoContent {
+		t.Fatalf("POST /emby/Sessions/Logout on Node A status=%d, want 204", logoutRec.Code)
+	}
+
+	// 3. Node B MUST have removed remoteCaps[SessionID] AND closed the local WebSocket!
+	adapterB.remoteMu.RLock()
+	_, stillHasCapB := adapterB.remoteCaps[principal.SessionID]
+	adapterB.remoteMu.RUnlock()
+	if stillHasCapB {
+		t.Fatal("Node B retained remoteCaps after cross-node logout on Node A")
+	}
+
+	// Read from WS on Node B: must receive Close frame (0x8) or EOF quickly.
+	_ = wsConnB.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var hdr [2]byte
+	if _, err := io.ReadFull(wsBRB, hdr[:]); err == nil {
+		if op := hdr[0] & 0x0F; op != wsOpClose {
+			t.Fatalf("expected WebSocket Close frame (0x8) on Node B after logout on Node A, got op=0x%x", op)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		adapterB.wsMu.RLock()
+		active := len(adapterB.wsConns[principal.SessionID])
+		adapterB.wsMu.RUnlock()
+		if active == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	adapterB.wsMu.RLock()
+	activeAfter := len(adapterB.wsConns[principal.SessionID])
+	adapterB.wsMu.RUnlock()
+	if activeAfter != 0 {
+		t.Fatalf("Node B still tracks %d WebSocket(s) for logged-out session", activeAfter)
+	}
+
+	// 4. Also verify admin/native session revocation (only bus.TopicRevocation, no Emby logout call)
+	//    cleans up remoteCaps and closes WebSocket on Node B!
+	tok2, principal2, err := idSvcA.Authenticate(ctx, "alice", "alice-password", "EmbyPhone", "phone-1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate 2: %v", err)
+	}
+	adapterB.putRemoteCaps(sessionCapabilities{SessionID: principal2.SessionID, UserID: principal2.User.ID, SupportsMediaControl: true})
+	wsConnB2, wsBRB2 := dialTestWS(t, addrB, "/socket", map[string]string{"X-Emby-Token": tok2})
+	defer func() { _ = wsConnB2.Close() }()
+
+	if err := idSvcA.RevokeSession(ctx, principal2.SessionID); err != nil {
+		t.Fatalf("idSvcA.RevokeSession: %v", err)
+	}
+	adapterB.remoteMu.RLock()
+	_, stillHasCap2 := adapterB.remoteCaps[principal2.SessionID]
+	adapterB.remoteMu.RUnlock()
+	if stillHasCap2 {
+		t.Fatal("Node B retained remoteCaps after cross-node RevokeSession on bus.TopicRevocation")
+	}
+	_ = wsConnB2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(wsBRB2, hdr[:]); err == nil {
+		if op := hdr[0] & 0x0F; op != wsOpClose {
+			t.Fatalf("expected WS Close frame after TopicRevocation, got op=0x%x", op)
+		}
+	}
+}

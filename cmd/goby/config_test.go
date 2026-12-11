@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -782,5 +786,140 @@ func TestNodeStartStagesGenericStateStreamWatermark(t *testing.T) {
 	if !spy.watermarkHit || spy.startCalls != 1 || spy.startedFrom != 4242 {
 		t.Fatalf("StateStream staging mismatch: watermarkHit=%v startCalls=%d startedFrom=%d, want (true, 1, 4242)",
 			spy.watermarkHit, spy.startCalls, spy.startedFrom)
+	}
+}
+
+func TestConfigKeyFilesLoadAndSIGHUPReloadAndAdminRotate(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	tSec1 := "node-ticket-file-secret-epoch-1-aaaaaaa"
+	tSec2 := "node-ticket-file-secret-epoch-2-bbbbbbb"
+	tSec3 := "node-ticket-file-secret-epoch-3-ccccccc"
+	wSec1 := "node-worker-file-secret-epoch-1-ddddddd"
+	wSec2 := "node-worker-file-secret-epoch-2-eeeeeee"
+
+	ticketFile := filepath.Join(dir, "ticket.keys")
+	workerFile := filepath.Join(dir, "worker.keys")
+	if err := os.WriteFile(ticketFile, []byte("1:"+tSec1+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile ticketFile: %v", err)
+	}
+	if err := os.WriteFile(workerFile, []byte("1:"+wSec1+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile workerFile: %v", err)
+	}
+
+	env := map[string]string{
+		"GOBY_NODE_ID":           "node-keyfile-1",
+		"GOBY_TICKET_KEYS_FILE":  ticketFile,
+		"GOBY_WORKER_KEYS_FILE":  workerFile,
+		"GOBY_DATABASE_URL":      "postgres://user:pass@localhost:5432/goby",
+	}
+	cfg, err := LoadConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("LoadConfig with key files: %v", err)
+	}
+	if cfg.TicketKeysFile != ticketFile || cfg.WorkerKeysFile != workerFile {
+		t.Fatalf("key file paths mismatch: %+v", cfg)
+	}
+	if err := cfg.ValidateForPG(); err != nil {
+		t.Fatalf("ValidateForPG with key files: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	node, err := NewNode(cfg, Dependencies{Logger: logger})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer func() { _ = node.Close(ctx) }()
+
+	now := time.Now().UTC()
+	claims := ticket.Claims{
+		UserID:        1,
+		SessionID:     2,
+		AssetID:       3,
+		MediaRevision: 1,
+		AllowedPrefix: "/media/v1/assets/3/",
+		AllowDirect:   true,
+	}
+	tok1, c1, err := node.ticketSigner.Sign(claims, now, time.Hour)
+	if err != nil || c1.KeyEpoch != 1 {
+		t.Fatalf("Sign epoch 1: epoch=%d err=%v", c1.KeyEpoch, err)
+	}
+
+	// Update both key files on disk to epoch 2 (retaining epoch 1) and invoke ReloadKeysFromFiles (SIGHUP handler).
+	if err := os.WriteFile(ticketFile, []byte("2:"+tSec2+",1:"+tSec1+"\n"), 0o600); err != nil {
+		t.Fatalf("update ticketFile: %v", err)
+	}
+	if err := os.WriteFile(workerFile, []byte("2:"+wSec2+",1:"+wSec1+"\n"), 0o600); err != nil {
+		t.Fatalf("update workerFile: %v", err)
+	}
+	if err := node.ReloadKeysFromFiles(); err != nil {
+		t.Fatalf("ReloadKeysFromFiles: %v", err)
+	}
+
+	// Epoch-1 ticket still validates; new tickets sign with epoch 2.
+	if _, err := node.ticketSigner.VerifyPath(tok1, "/media/v1/assets/3/direct", now); err != nil {
+		t.Fatalf("epoch-1 ticket failed after SIGHUP reload: %v", err)
+	}
+	_, c2, err := node.ticketSigner.Sign(claims, now, time.Hour)
+	if err != nil || c2.KeyEpoch != 2 {
+		t.Fatalf("Sign after reload: epoch=%d err=%v", c2.KeyEpoch, err)
+	}
+	if ep, cnt := node.workerAuth.KeyRingStats(); ep != 2 || cnt != 2 {
+		t.Fatalf("workerAuth stats after reload = (%d, %d), want (2, 2)", ep, cnt)
+	}
+
+	// Audit logs must record key_rotation_audit and NEVER leak secrets.
+	logs := logBuf.String()
+	if !strings.Contains(logs, `"event":"key_rotation_audit"`) {
+		t.Fatalf("expected key_rotation_audit in logs: %s", logs)
+	}
+	for _, secret := range []string{tSec1, tSec2, wSec1, wSec2} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("key reload logs leaked secret %q: %s", secret, logs)
+		}
+	}
+
+	// Corrupt file on disk must fail reload cleanly without clobbering live epoch-2 keys.
+	if err := os.WriteFile(ticketFile, []byte("bad-entry-without-colon"), 0o600); err != nil {
+		t.Fatalf("write corrupt ticketFile: %v", err)
+	}
+	if err := node.ReloadKeysFromFiles(); err == nil {
+		t.Fatal("expected error when reloading corrupt ticket key file")
+	}
+	if ep, cnt := node.ticketSigner.KeyRingStats(); ep != 2 || cnt != 2 {
+		t.Fatalf("corrupt reload mutated live ticket ring: (%d, %d)", ep, cnt)
+	}
+
+	// End-to-end POST /admin/v1/security/rotate-keys on Node rotates to epoch 3!
+	if _, err := node.Identity().CreateUser(ctx, identity.CreateUserInput{
+		Username: "admin", Password: "admin-password", Role: identity.RoleAdmin,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	adminTok, _, err := node.Identity().Authenticate(ctx, "admin", "admin-password", "CLI", "cli-1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/v1/security/rotate-keys",
+		strings.NewReader(`{"ticket_keys":"3:`+tSec3+`,2:`+tSec2+`"}`))
+	req.Header.Set("Authorization", "Bearer "+adminTok)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	node.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /admin/v1/security/rotate-keys status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var rotResp map[string]int
+	if err := json.Unmarshal(rec.Body.Bytes(), &rotResp); err != nil {
+		t.Fatalf("unmarshal rotate response: %v", err)
+	}
+	if rotResp["ticket_active_epoch"] != 3 || rotResp["ticket_key_count"] != 2 ||
+		rotResp["worker_active_epoch"] != 2 || rotResp["worker_key_count"] != 2 {
+		t.Fatalf("unexpected rotate response: %+v", rotResp)
+	}
+	if strings.Contains(rec.Body.String(), tSec3) || strings.Contains(rec.Body.String(), tSec2) {
+		t.Fatalf("rotate response leaked secret: %s", rec.Body.String())
 	}
 }

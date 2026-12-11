@@ -22,6 +22,7 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
 
@@ -1762,4 +1763,196 @@ func TestWorkerEmitsFlagStreamErrorAfterHeadersWritten(t *testing.T) {
 	if err != nil || !f2.IsStreamError() || !strings.Contains(string(f2.Data), "ffmpeg crashed mid-window") {
 		t.Fatalf("second frame = %+v err=%v, want FlagStreamError carrying error message", f2, err)
 	}
+}
+
+func TestWorkerKeyFileReloadAndRequestIDLoggingAndEcho(t *testing.T) {
+	dir := t.TempDir()
+	sec1 := "worker-reload-secret-epoch-1-aaaaaaaaaaa"
+	sec2 := "worker-reload-secret-epoch-2-bbbbbbbbbbb"
+	keyFile := filepath.Join(dir, "worker.keys")
+	if err := os.WriteFile(keyFile, []byte("1:"+sec1+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile keyFile: %v", err)
+	}
+
+	env := map[string]string{
+		"GOBY_WORKER_ID":        "worker-rot-1",
+		"GOBY_WORKER_KEYS_FILE": keyFile,
+	}
+	cfg, err := LoadConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("LoadConfig with GOBY_WORKER_KEYS_FILE: %v", err)
+	}
+	if cfg.WorkerKeysFile != keyFile {
+		t.Fatalf("WorkerKeysFile = %q, want %q", cfg.WorkerKeysFile, keyFile)
+	}
+
+	ring1, err := workerwire.ParseKeyRing(cfg.WorkerSharedKeys, cfg.SharedSecret)
+	if err != nil {
+		t.Fatalf("ParseKeyRing: %v", err)
+	}
+	auth, err := workerwire.NewAuthenticatorWithKeyRing(ring1)
+	if err != nil {
+		t.Fatalf("NewAuthenticatorWithKeyRing: %v", err)
+	}
+
+	var (
+		logMu   sync.Mutex
+		logBuf  bytes.Buffer
+		seenMu  sync.Mutex
+		seenExecReqID string
+	)
+	syncWriter := &lockedBuffer{mu: &logMu, buf: &logBuf}
+	logger := slog.New(slog.NewJSONHandler(syncWriter, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	inFlightStarted := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	exec := &mockStreamExecutor{
+		fn: func(ctx context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+			seenMu.Lock()
+			seenExecReqID = reqid.FromContext(ctx)
+			seenMu.Unlock()
+			select {
+			case <-inFlightStarted:
+			default:
+				close(inFlightStarted)
+			}
+			<-releaseInFlight
+			if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init")}); err != nil {
+				return err
+			}
+			return emit(workerwire.SegmentFrame{Index: 0, Data: []byte("seg0")})
+		},
+	}
+
+	srv := NewWorkerServer(cfg, auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, exec, logger)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	now := time.Now().UTC()
+	job := workerwire.WindowJobHeader{
+		JobID:          "job-reqid-rot-1",
+		Mode:           modeWindowCMAF,
+		InputMode:      inputModeRangeURL,
+		SourceRangeURL: "http://edge/media/v1/assets/1/direct",
+		StartSegment:   0,
+		WindowSegments: 1,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoStreamIndex: 0,
+			AudioStreamIndex: 1,
+			GridDurationMS:   4000,
+			VideoCodec:       "h264",
+			AudioCodec:       "aac",
+		},
+	}
+
+	// Start an in-flight transcode signed with epoch 1 carrying X-Request-Id.
+	req1 := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", job, nil, now)
+	req1.Header.Set(reqid.Header, "trace-worker-job-77")
+	respCh := make(chan *http.Response, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := ts.Client().Do(req1)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		respCh <- resp
+	}()
+
+	select {
+	case <-inFlightStarted:
+	case err := <-errCh:
+		t.Fatalf("req1 failed before starting executor: %v", err)
+	case resp := <-respCh:
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		t.Fatalf("req1 exited before starting executor: status=%d body=%s", resp.StatusCode, string(body))
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for in-flight job to start")
+	}
+
+	// While job 1 is in-flight, update key file to epoch 2 (keeping epoch 1) and reload (SIGHUP).
+	if err := os.WriteFile(keyFile, []byte("2:"+sec2+",1:"+sec1+"\n"), 0o600); err != nil {
+		t.Fatalf("update keyFile: %v", err)
+	}
+	if err := reloadWorkerKeysFromFile(keyFile, auth, cfg.WorkerID, logger); err != nil {
+		t.Fatalf("reloadWorkerKeysFromFile: %v", err)
+	}
+	if ep, cnt := auth.KeyRingStats(); ep != 2 || cnt != 2 {
+		t.Fatalf("worker auth stats after reload = (%d, %d), want (2, 2)", ep, cnt)
+	}
+
+	// Release in-flight job 1 and verify it completes cleanly with X-Request-Id echoed.
+	close(releaseInFlight)
+	select {
+	case err := <-errCh:
+		t.Fatalf("in-flight job failed across key rotation: %v", err)
+	case resp := <-respCh:
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("in-flight job status = %d, want 200", resp.StatusCode)
+		}
+		if got := resp.Header.Get(reqid.Header); got != "trace-worker-job-77" {
+			t.Fatalf("worker echoed X-Request-Id = %q, want trace-worker-job-77", got)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+	}
+	seenMu.Lock()
+	gotExecReqID := seenExecReqID
+	seenMu.Unlock()
+	if gotExecReqID != "trace-worker-job-77" {
+		t.Fatalf("executor context request_id = %q, want trace-worker-job-77", gotExecReqID)
+	}
+
+	// Verify structured job logs include request_id and NEVER leak secret material.
+	deadline := time.Now().Add(2 * time.Second)
+	var logs string
+	for time.Now().Before(deadline) {
+		logMu.Lock()
+		logs = logBuf.String()
+		logMu.Unlock()
+		if strings.Contains(logs, `"request_id":"trace-worker-job-77"`) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(logs, `"request_id":"trace-worker-job-77"`) {
+		t.Fatalf("expected request_id in worker job logs, got: %s", logs)
+	}
+	for _, secret := range []string{sec1, sec2} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("worker logs leaked secret %q: %s", secret, logs)
+		}
+	}
+
+	// Verify a new request signed exclusively with epoch-2 secret is accepted after rotation.
+	ring2Only, err := workerwire.ParseKeyRing("2:"+sec2, "")
+	if err != nil {
+		t.Fatalf("ParseKeyRing epoch 2: %v", err)
+	}
+	clientAuth2, err := workerwire.NewAuthenticatorWithKeyRing(ring2Only)
+	if err != nil {
+		t.Fatalf("NewAuthenticatorWithKeyRing epoch 2: %v", err)
+	}
+	req2 := signedTranscodeRequest(t, clientAuth2, ts.URL+"/worker/v1/transcode/window", "edge-1", job, nil, now)
+	req2.Header.Set(reqid.Header, "trace-worker-epoch2-88")
+	resp2, err := ts.Client().Do(req2)
+	if err != nil {
+		t.Fatalf("epoch-2 request failed: %v", err)
+	}
+	defer func() { _ = resp2.Body.Close() }()
+	if resp2.StatusCode != http.StatusOK || resp2.Header.Get(reqid.Header) != "trace-worker-epoch2-88" {
+		t.Fatalf("epoch-2 response status=%d reqid=%q", resp2.StatusCode, resp2.Header.Get(reqid.Header))
+	}
+}
+
+type lockedBuffer struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
 }

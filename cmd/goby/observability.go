@@ -17,40 +17,32 @@ import (
 	"time"
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
+	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
-type reqIDContextKey struct{}
-
 // withRequestID stores a correlation request ID in ctx.
 func withRequestID(ctx context.Context, id string) context.Context {
-	if id == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, reqIDContextKey{}, id)
+	return reqid.WithContext(ctx, id)
 }
 
 // requestIDFromContext retrieves the correlation request ID stored by the
 // observability middleware, or empty string if none is present.
 func requestIDFromContext(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	v, _ := ctx.Value(reqIDContextKey{}).(string)
-	return v
+	return reqid.FromContext(ctx)
 }
 
 func extractOrGenerateRequestID(r *http.Request) string {
 	if r != nil {
-		if id := sanitizeRequestID(r.Header.Get("X-Request-Id")); id != "" {
+		if id := reqid.Sanitize(r.Header.Get(reqid.Header)); id != "" {
 			return id
 		}
 		if tp := strings.TrimSpace(r.Header.Get("traceparent")); tp != "" {
 			if traceID := parseTraceparentID(tp); traceID != "" {
 				return traceID
 			}
-			if id := sanitizeRequestID(tp); id != "" {
+			if id := reqid.Sanitize(tp); id != "" {
 				return id
 			}
 		}
@@ -60,20 +52,6 @@ func extractOrGenerateRequestID(r *http.Request) string {
 		return hex.EncodeToString(buf[:])
 	}
 	return strconv.FormatInt(time.Now().UTC().UnixNano(), 16)
-}
-
-func sanitizeRequestID(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" || len(s) > 128 {
-		return ""
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c <= 0x20 || c >= 0x7f {
-			return ""
-		}
-	}
-	return s
 }
 
 // parseTraceparentID extracts the 32-hex trace-id from a valid W3C traceparent
@@ -174,7 +152,7 @@ func newHTTPMetrics() *httpMetrics {
 	return &httpMetrics{}
 }
 
-func (m *httpMetrics) observe(group, method string, status int, dur time.Duration) {
+func (m *httpMetrics) observe(group, method string, status int, dur time.Duration, recordHistogram bool) {
 	if m == nil {
 		return
 	}
@@ -188,6 +166,10 @@ func (m *httpMetrics) observe(group, method string, status int, dur time.Duratio
 	} else {
 		actual, _ := m.requests.LoadOrStore(key, &atomic.Uint64{})
 		actual.(*atomic.Uint64).Add(1)
+	}
+
+	if !recordHistogram {
+		return
 	}
 
 	var hist *groupHistogram
@@ -295,6 +277,55 @@ func normalizeMetricStatus(status int) string {
 	return strconv.Itoa(status)
 }
 
+// isStreamingOrWebSocketPath reports whether path belongs to a long-lived
+// Direct Play media download or WebSocket upgrade that should be excluded from
+// the API latency histogram (goby_http_request_duration_seconds).
+func isStreamingOrWebSocketPath(path string) bool {
+	lower := strings.ToLower(strings.TrimRight(path, "/"))
+	if lower == "" {
+		return false
+	}
+	switch lower {
+	case "/embywebsocket", "/emby/embywebsocket", "/socket", "/emby/socket":
+		return true
+	}
+	// /media/v1/assets/{assetId}/direct
+	if rest, ok := strings.CutPrefix(lower, "/media/v1/assets/"); ok {
+		if _, after, found := strings.Cut(rest, "/"); found {
+			if after == "direct" || strings.HasPrefix(after, "direct/") {
+				return true
+			}
+		}
+	}
+	// /emby/videos/{id}/stream*, /videos/{id}/stream*, /emby/audio/{id}/stream*, /audio/{id}/stream*
+	embyPath := lower
+	if trimmed, ok := strings.CutPrefix(embyPath, "/emby"); ok {
+		embyPath = trimmed
+	}
+	for _, prefix := range []string{"/videos/", "/audio/"} {
+		if rest, ok := strings.CutPrefix(embyPath, prefix); ok {
+			if _, after, found := strings.Cut(rest, "/"); found {
+				if strings.HasPrefix(after, "stream") {
+					return true
+				}
+			}
+		}
+	}
+	// /library/parts/{assetId}/file* or /library/parts/{assetId}/{partId}/file* (with optional /plex prefix)
+	plexPath := lower
+	if trimmed, ok := strings.CutPrefix(plexPath, "/plex"); ok {
+		plexPath = trimmed
+	}
+	if rest, ok := strings.CutPrefix(plexPath, "/library/parts/"); ok {
+		if idx := strings.LastIndexByte(rest, '/'); idx >= 0 {
+			if strings.HasPrefix(rest[idx+1:], "file") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type writerOnly struct {
 	io.Writer
 }
@@ -304,6 +335,7 @@ type statusResponseWriter struct {
 	status      int
 	bytes       int64
 	wroteHeader bool
+	hijacked    bool
 }
 
 func (rw *statusResponseWriter) Header() http.Header {
@@ -348,7 +380,15 @@ func (rw *statusResponseWriter) Flush() {
 
 func (rw *statusResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if h, ok := rw.w.(http.Hijacker); ok {
-		return h.Hijack()
+		conn, brw, err := h.Hijack()
+		if err == nil {
+			rw.hijacked = true
+			if !rw.wroteHeader {
+				rw.status = http.StatusSwitchingProtocols
+				rw.wroteHeader = true
+			}
+		}
+		return conn, brw, err
 	}
 	return nil, nil, http.ErrNotSupported
 }
@@ -366,15 +406,16 @@ func wrapObservability(next http.Handler, logger *slog.Logger, metrics *httpMetr
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		reqID := extractOrGenerateRequestID(r)
-		w.Header().Set("X-Request-Id", reqID)
+		w.Header().Set(reqid.Header, reqID)
 
 		rw := &statusResponseWriter{w: w, status: http.StatusOK}
-		reqWithID := r.WithContext(withRequestID(r.Context(), reqID))
+		reqWithID := r.WithContext(reqid.WithContext(r.Context(), reqID))
 		next.ServeHTTP(rw, reqWithID)
 
 		dur := time.Since(start)
 		group := classifyRouteGroup(r.URL.Path, defaultGroup)
-		metrics.observe(group, r.Method, rw.status, dur)
+		recordHistogram := !rw.hijacked && !isStreamingOrWebSocketPath(r.URL.Path)
+		metrics.observe(group, r.Method, rw.status, dur, recordHistogram)
 
 		if logger == nil {
 			return

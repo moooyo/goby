@@ -18,6 +18,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -1037,5 +1038,71 @@ func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
 	_ = abortResp.Body.Close()
 	if httpReadErr == nil {
 		t.Fatal("expected edge HTTP client read error when Compute Owner aborted mid-stream, got clean EOF")
+	}
+}
+
+func TestComputeRouterPropagatesRequestIDHeader(t *testing.T) {
+	ctx := reqid.WithContext(context.Background(), "trace-compute-hop-55")
+	auth, err := workerwire.NewAuthenticator([]byte(strings.Repeat("x", 32)))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	var receivedReqID atomic.Value
+	ownerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedReqID.Store(r.Header.Get(reqid.Header))
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("forwarded-segment-bytes"))
+	}))
+	defer ownerSrv.Close()
+
+	assetID := int64(777)
+	ownerKey := computeOwnerKey(assetID, 1, "1080p", "muxed")
+	var ring *cluster.Ring
+	for attempt := 0; attempt < 4096; attempt++ {
+		candSelf := fmt.Sprintf("http://reqid-self-%d.invalid:8096", attempt)
+		candRing := cluster.NewRing(cluster.RingConfig{
+			SelfURL:  candSelf,
+			PeerURLs: []string{ownerSrv.URL},
+		})
+		if owners := candRing.OwnersForKey(ownerKey, 1); len(owners) > 0 && owners[0] == ownerSrv.URL {
+			ring = candRing
+			break
+		}
+	}
+	if ring == nil {
+		t.Fatalf("could not construct ring mapping %s to %s", ownerKey, ownerSrv.URL)
+	}
+
+	router := &computeRouter{
+		ring:           ring,
+		auth:           auth,
+		nodeID:         "edge-a",
+		httpClient:     ownerSrv.Client(),
+		forwardTimeout: 5 * time.Second,
+		now:            time.Now,
+	}
+
+	got, err := router.RouteOrLocal(ctx, mediaplane.TranscodeRequest{
+		Mode: mediaplane.TranscodeModeWindowCMAF,
+		Asset: mediaplane.AssetMeta{
+			AssetID:       assetID,
+			MediaRevision: 1,
+		},
+		Claims:       ticket.Claims{UserID: 1, SessionID: 10, AssetID: assetID, MediaRevision: 1},
+		ProfileHash:  "1080p",
+		Track:        "muxed",
+		SegmentIndex: 0,
+		GridMS:       4000,
+	})
+	if err != nil {
+		t.Fatalf("RouteOrLocal: %v", err)
+	}
+	if string(got) != "forwarded-segment-bytes" {
+		t.Fatalf("segment = %q, want forwarded-segment-bytes", string(got))
+	}
+	if gotID, _ := receivedReqID.Load().(string); gotID != "trace-compute-hop-55" {
+		t.Fatalf("Compute Owner received X-Request-Id = %q, want trace-compute-hop-55", gotID)
 	}
 }

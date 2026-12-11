@@ -228,6 +228,25 @@ func (a *Authenticator) Rotate(ring KeyRing) error {
 	return nil
 }
 
+// SetKeyRing atomically replaces the active signing key and accepted
+// verification keys without interrupting in-flight requests.
+func (a *Authenticator) SetKeyRing(ring KeyRing) error {
+	return a.Rotate(ring)
+}
+
+// KeyRingStats returns the currently active signing epoch and total number of
+// accepted verification keys without exposing any secret material.
+func (a *Authenticator) KeyRingStats() (activeEpoch uint32, keyCount int) {
+	if a == nil {
+		return 0, 0
+	}
+	a.keyMu.RLock()
+	activeEpoch = a.activeEpoch
+	keyCount = len(a.keys)
+	a.keyMu.RUnlock()
+	return activeEpoch, keyCount
+}
+
 // SignRequest attaches mutual HMAC-SHA256 authentication headers to req using
 // the currently active key epoch.
 func (a *Authenticator) SignRequest(req *http.Request, workerID string, bodyHashHex string, now time.Time) error {

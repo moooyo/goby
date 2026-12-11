@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +20,7 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/reqid"
 )
 
 func TestObservabilityRequestIDAndTraceparent(t *testing.T) {
@@ -326,5 +330,178 @@ func TestNodeMetricsScrapeTokenStopPlaybackAndDeleteLibrary(t *testing.T) {
 	_ = respDel.Body.Close()
 	if node.Catalog().Stats().LoadedShards != 0 {
 		t.Fatalf("expected 0 loaded shards after library delete, got %d", node.Catalog().Stats().LoadedShards)
+	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func TestObservabilityExcludesStreamingAndHijackedWSFromHistogram(t *testing.T) {
+	var logBuf syncLogBuffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	metrics := newHTTPMetrics()
+
+	var (
+		seenMu    sync.Mutex
+		seenReqID string
+	)
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenMu.Lock()
+		seenReqID = reqid.FromContext(r.Context())
+		seenMu.Unlock()
+		if r.URL.Path == "/embywebsocket" || r.URL.Path == "/custom-hijack" {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, brw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+			_ = brw.Flush()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("payload"))
+	})
+
+	h := wrapObservability(inner, logger, metrics, "/emby")
+
+	// 1. Direct Play / streaming paths must increment request counters but NOT populate duration histograms.
+	streamingPaths := []string{
+		"/media/v1/assets/42/direct",
+		"/emby/videos/123/stream.mkv",
+		"/emby/Videos/123/stream",
+		"/emby/audio/456/stream.flac",
+		"/library/parts/9500/file.mkv",
+		"/library/parts/9500/1/file.mp4",
+		"/socket",
+	}
+	for _, p := range streamingPaths {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Header.Set(reqid.Header, "trace-stream-1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		seenMu.Lock()
+		gotID := seenReqID
+		seenMu.Unlock()
+		if gotID != "trace-stream-1" {
+			t.Fatalf("path %s: reqid.FromContext = %q, want trace-stream-1", p, gotID)
+		}
+	}
+
+	snap := metrics.HTTPMetrics()
+	if len(snap.Histograms) != 0 {
+		t.Fatalf("expected 0 API duration histograms for streaming routes, got %+v", snap.Histograms)
+	}
+	var totalStreamReqs uint64
+	for _, c := range snap.Requests {
+		totalStreamReqs += c.Count
+	}
+	if totalStreamReqs != uint64(len(streamingPaths)) {
+		t.Fatalf("streaming request counter = %d, want %d", totalStreamReqs, len(streamingPaths))
+	}
+
+	// 2. Real hijacked WebSocket connection over TCP must log status 101 (not 200) and skip duration histogram.
+	logBuf.Reset()
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+
+	for _, wsPath := range []string{"/embywebsocket", "/custom-hijack"} {
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", addr, err)
+		}
+		key := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+		reqStr := "GET " + wsPath + " HTTP/1.1\r\n" +
+			"Host: " + addr + "\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Key: " + key + "\r\n" +
+			"Sec-WebSocket-Version: 13\r\n" +
+			"X-Request-Id: ws-trace-99\r\n\r\n"
+		if _, err := conn.Write([]byte(reqStr)); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write upgrade %s: %v", wsPath, err)
+		}
+		br := bufio.NewReader(conn)
+		statusLine, err := br.ReadString('\n')
+		_ = conn.Close()
+		if err != nil || !strings.Contains(statusLine, "101") {
+			t.Fatalf("wsPath=%s statusLine=%q err=%v", wsPath, statusLine, err)
+		}
+	}
+
+	// Wait briefly for server handler goroutines to flush access logs.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		lines := strings.Split(strings.TrimSpace(logBuf.String()), "\n")
+		if len(lines) >= 2 && lines[0] != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	lines := strings.Split(strings.TrimSpace(logBuf.String()), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected 2 hijacked access logs, got %d: %s", len(lines), logBuf.String())
+	}
+	for _, line := range lines {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		if entry["status"] != float64(http.StatusSwitchingProtocols) {
+			t.Fatalf("hijacked WS logged status=%v, want 101 (line=%s)", entry["status"], line)
+		}
+		if entry["request_id"] != "ws-trace-99" {
+			t.Fatalf("hijacked WS logged request_id=%v, want ws-trace-99", entry["request_id"])
+		}
+	}
+
+	snapAfterWS := metrics.HTTPMetrics()
+	if len(snapAfterWS.Histograms) != 0 {
+		t.Fatalf("hijacked WebSocket polluted API duration histograms: %+v", snapAfterWS.Histograms)
+	}
+	found101 := false
+	for _, c := range snapAfterWS.Requests {
+		if c.Status == "101" && c.Count == 2 {
+			found101 = true
+		}
+	}
+	if !found101 {
+		t.Fatalf("expected status=101 count=2 in HTTP request counters, got %+v", snapAfterWS.Requests)
+	}
+
+	// 3. Regular API calls still record into API duration histograms.
+	apiRec := httptest.NewRecorder()
+	h.ServeHTTP(apiRec, httptest.NewRequest(http.MethodGet, "/api/v1/items/1", nil))
+	snapAPI := metrics.HTTPMetrics()
+	if len(snapAPI.Histograms) != 1 || snapAPI.Histograms[0].Group != "/api/v1" || snapAPI.Histograms[0].Count != 1 {
+		t.Fatalf("expected /api/v1 histogram count=1, got %+v", snapAPI.Histograms)
 	}
 }

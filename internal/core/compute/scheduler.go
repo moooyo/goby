@@ -13,6 +13,7 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -930,7 +931,8 @@ func (s *Scheduler) StreamSegment(
 		if startReq.SegmentIndex < 0 {
 			startReq.SegmentIndex = 0
 		}
-		st := newActiveStream(s.baseCtx, sess.id, sKey, startReq.SegmentIndex)
+		streamParent := reqid.WithContext(s.baseCtx, reqid.FromContext(ctx))
+		st := newActiveStream(streamParent, sess.id, sKey, startReq.SegmentIndex)
 		sess.stream = st
 		sess.pendingCount--
 		if sess.pendingStartCh == myPendingStartCh {

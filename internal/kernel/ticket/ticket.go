@@ -177,6 +177,19 @@ func (s *Signer) Rotate(ring KeyRing) error {
 	return nil
 }
 
+// KeyRingStats returns the currently active signing epoch and total number of
+// accepted verification keys without exposing any secret material.
+func (s *Signer) KeyRingStats() (activeEpoch uint32, keyCount int) {
+	if s == nil {
+		return 0, 0
+	}
+	s.mu.RLock()
+	activeEpoch = s.activeEpoch
+	keyCount = len(s.keys)
+	s.mu.RUnlock()
+	return activeEpoch, keyCount
+}
+
 // Sign mints a compact "<payload_b64url>.<sig_b64url>" ticket string.
 func (s *Signer) Sign(claims Claims, now time.Time, ttl time.Duration) (string, Claims, error) {
 	if claims.UserID <= 0 || claims.AssetID <= 0 {

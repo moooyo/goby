@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -134,6 +136,22 @@ func main() {
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	sighupCh := make(chan os.Signal, 1)
+	signal.Notify(sighupCh, syscall.SIGHUP)
+	defer signal.Stop(sighupCh)
+	go func() {
+		for {
+			select {
+			case <-sigCtx.Done():
+				return
+			case <-sighupCh:
+				if err := reloadWorkerKeysFromFile(cfg.WorkerKeysFile, auth, cfg.WorkerID, logger); err != nil {
+					logger.Error("worker key reload on SIGHUP failed", "worker_id", cfg.WorkerID, "err", err)
+				}
+			}
+		}
+	}()
+
 	regLoop := NewRegistrationLoop(cfg, workerSrv, auth, nil, logger)
 	regDone := make(chan error, 1)
 	go func() {
@@ -177,4 +195,70 @@ func main() {
 		closeWarmPool()
 		logger.Info("goby-worker-next stopped", "worker_id", cfg.WorkerID)
 	}
+}
+
+// reloadWorkerKeysFromFile re-reads path and atomically swaps auth's key ring
+// via auth.SetKeyRing without dropping in-flight transcodes or logging secrets.
+func reloadWorkerKeysFromFile(path string, auth *workerwire.Authenticator, workerID string, logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	cleanPath := strings.TrimSpace(path)
+	if cleanPath == "" {
+		logger.Info("key_rotation_audit",
+			slog.String("event", "key_rotation_audit"),
+			slog.String("trigger", "sighup"),
+			slog.String("kind", "worker"),
+			slog.String("worker_id", workerID),
+			slog.String("status", "skipped_no_file"),
+		)
+		return nil
+	}
+	if auth == nil {
+		return errors.New("worker authenticator is nil")
+	}
+	raw, err := readKeyRingFile(cleanPath)
+	if err != nil {
+		logger.Error("key_rotation_audit",
+			slog.String("event", "key_rotation_audit"),
+			slog.String("trigger", "sighup"),
+			slog.String("kind", "worker"),
+			slog.String("worker_id", workerID),
+			slog.String("status", "read_error"),
+			slog.Any("err", err),
+		)
+		return fmt.Errorf("read worker keys file: %w", err)
+	}
+	ring, err := workerwire.ParseKeyRing(raw, "")
+	if err != nil {
+		logger.Error("key_rotation_audit",
+			slog.String("event", "key_rotation_audit"),
+			slog.String("trigger", "sighup"),
+			slog.String("kind", "worker"),
+			slog.String("worker_id", workerID),
+			slog.String("status", "parse_error"),
+		)
+		return errors.New("invalid worker keys file ring")
+	}
+	if err := auth.SetKeyRing(ring); err != nil {
+		logger.Error("key_rotation_audit",
+			slog.String("event", "key_rotation_audit"),
+			slog.String("trigger", "sighup"),
+			slog.String("kind", "worker"),
+			slog.String("worker_id", workerID),
+			slog.String("status", "rotate_error"),
+			slog.Any("err", err),
+		)
+		return err
+	}
+	logger.Info("key_rotation_audit",
+		slog.String("event", "key_rotation_audit"),
+		slog.String("trigger", "sighup"),
+		slog.String("kind", "worker"),
+		slog.String("worker_id", workerID),
+		slog.String("status", "ok"),
+		slog.Uint64("active_epoch", uint64(ring.ActiveEpoch)),
+		slog.Int("key_count", len(ring.Keys)),
+	)
+	return nil
 }
