@@ -322,3 +322,60 @@ func TestRingHalfOpenTimeoutRecoversStuckProbe(t *testing.T) {
 	}
 }
 
+func TestRingDefaultVirtualNodesAndUpdatePeersNoOp(t *testing.T) {
+	if DefaultVirtualNodes != 256 {
+		t.Fatalf("DefaultVirtualNodes = %d, want 256", DefaultVirtualNodes)
+	}
+
+	r := NewRing(RingConfig{
+		SelfURL: "http://node-1:8096",
+		PeerURLs: []string{
+			"http://node-2:8096",
+			"http://node-3:8096",
+		},
+	})
+
+	r.mu.RLock()
+	if len(r.points) != 3*DefaultVirtualNodes {
+		r.mu.RUnlock()
+		t.Fatalf("len(points) = %d, want %d", len(r.points), 3*DefaultVirtualNodes)
+	}
+	firstPointPtr := &r.points[0]
+	r.mu.RUnlock()
+
+	// Updating with an equivalent set (reordered, duplicated, trailing slashes, whitespace)
+	// must skip rebuilding points.
+	r.UpdatePeers([]string{
+		" http://node-3:8096/ ",
+		"http://node-1:8096///",
+		"http://node-2:8096",
+		"http://node-2:8096/",
+		"   ",
+	})
+
+	r.mu.RLock()
+	afterNoOpPtr := &r.points[0]
+	r.mu.RUnlock()
+	if afterNoOpPtr != firstPointPtr {
+		t.Fatal("UpdatePeers rebuilt vnode points when peer membership was unchanged")
+	}
+
+	// Adding a new peer must rebuild points.
+	r.UpdatePeers([]string{
+		"http://node-2:8096",
+		"http://node-3:8096",
+		"http://node-4:8096",
+	})
+	r.mu.RLock()
+	afterChangeLen := len(r.points)
+	afterChangePtr := &r.points[0]
+	r.mu.RUnlock()
+	if afterChangeLen != 4*DefaultVirtualNodes {
+		t.Fatalf("len(points) after add = %d, want %d", afterChangeLen, 4*DefaultVirtualNodes)
+	}
+	if afterChangePtr == firstPointPtr {
+		t.Fatal("UpdatePeers did not rebuild vnode points after membership changed")
+	}
+}
+
+

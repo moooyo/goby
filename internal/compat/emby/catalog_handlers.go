@@ -278,14 +278,19 @@ func (a *Adapter) toBaseItemDtoFromDetail(ctx context.Context, detail *catalog.I
 		dto.ProviderIDs = detail.ExternalIDs
 	}
 	if (fields.all || fields.chapters) && len(detail.Markers) > 0 {
-		chapters := make([]chapterDto, 0, len(detail.Markers))
+		var chapters []chapterDto
 		for _, m := range detail.Markers {
+			if !strings.EqualFold(strings.TrimSpace(m.Kind), "chapter") {
+				continue
+			}
 			chapters = append(chapters, chapterDto{
 				StartPositionTicks: msToTicks(m.StartMS),
 				Name:               m.Title,
 			})
 		}
-		dto.Chapters = chapters
+		if len(chapters) > 0 {
+			dto.Chapters = chapters
+		}
 	}
 	if (fields.all || fields.mediaSources) && len(detail.Versions) > 0 {
 		principal, _ := principalFromContext(ctx)

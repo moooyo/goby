@@ -1956,3 +1956,161 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 	defer b.mu.Unlock()
 	return b.buf.Write(p)
 }
+
+func TestWorkerBurnSubtitleBodyPreambleLargeASS(t *testing.T) {
+	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	now := time.Unix(1_730_000_900, 0).UTC()
+	cfg := testConfig(2)
+
+	// Build a >100 KiB ASS subtitle payload that would exceed the 64 KiB X-Goby-Job-Spec header cap.
+	var assBuf bytes.Buffer
+	assBuf.WriteString("[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+	for i := 0; i < 2000; i++ {
+		fmt.Fprintf(&assBuf, "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Line %04d styled subtitle text payload\n", i)
+	}
+	largeASS := assBuf.Bytes()
+	if len(largeASS) <= 100<<10 {
+		t.Fatalf("test ASS payload len=%d, want >100 KiB", len(largeASS))
+	}
+	demuxBytes := []byte("RAW-MATROSKA-CLUSTER-STREAM-AFTER-PREAMBLE")
+
+	var (
+		mu         sync.Mutex
+		gotJob     workerwire.WindowJobHeader
+		gotInput   []byte
+		gotNilBody bool
+	)
+	exec := &mockStreamExecutor{
+		fn: func(_ context.Context, job workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error {
+			mu.Lock()
+			gotJob = job
+			gotNilBody = (input == nil)
+			if input != nil {
+				data, rerr := io.ReadAll(input)
+				if rerr != nil {
+					mu.Unlock()
+					return rerr
+				}
+				gotInput = data
+			} else {
+				gotInput = nil
+			}
+			mu.Unlock()
+			if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init")}); err != nil {
+				return err
+			}
+			return emit(workerwire.SegmentFrame{Index: 0, Data: []byte("seg0")})
+		},
+	}
+
+	srv := NewWorkerServer(cfg, auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, exec, nil)
+	srv.nowFunc = func() time.Time { return now }
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	preamble, err := workerwire.EncodeBurnSubtitlePreamble(largeASS)
+	if err != nil {
+		t.Fatalf("EncodeBurnSubtitlePreamble: %v", err)
+	}
+
+	// 1. demux_stream mode: [4B len][>100 KiB ASS][demux bytes]
+	demuxJob := workerwire.WindowJobHeader{
+		JobID:              "job-burn-sub-demux",
+		Mode:               modeWindowCMAF,
+		InputMode:          inputModeDemuxStream,
+		DemuxInputFormat:   "matroska",
+		StartSegment:       0,
+		WindowSegments:     2,
+		BurnSubtitleInBody: true,
+		BurnSubtitleSHA256: sha256Hex(largeASS),
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			BurnSubtitleExt:  ".ass",
+		},
+	}
+	demuxWire := append(append([]byte(nil), preamble...), demuxBytes...)
+	req1 := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", demuxJob, demuxWire, now)
+	if hdrLen := len(req1.Header.Get(HeaderJobSpec)); hdrLen >= maxJobSpecHeaderBytes {
+		t.Fatalf("X-Goby-Job-Spec len=%d must stay below %d", hdrLen, maxJobSpecHeaderBytes)
+	}
+	resp1, err := ts.Client().Do(req1)
+	if err != nil {
+		t.Fatalf("POST demux_stream: %v", err)
+	}
+	defer resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp1.Body)
+		t.Fatalf("demux_stream status=%d body=%s", resp1.StatusCode, string(body))
+	}
+	_, _ = io.Copy(io.Discard, resp1.Body)
+
+	mu.Lock()
+	if gotNilBody || !bytes.Equal(gotInput, demuxBytes) {
+		t.Fatalf("demux_stream remaining input = (%v, %q), want (false, %q)", gotNilBody, string(gotInput), string(demuxBytes))
+	}
+	if gotJob.WindowSpec == nil || !bytes.Equal(gotJob.WindowSpec.BurnSubtitleData, largeASS) {
+		t.Fatalf("demux_stream BurnSubtitleData len=%d, want %d", len(gotJob.WindowSpec.BurnSubtitleData), len(largeASS))
+	}
+	mu.Unlock()
+
+	// 2. range_url mode: body contains ONLY the subtitle preamble, executor receives nil input.
+	rangeJob := workerwire.WindowJobHeader{
+		JobID:              "job-burn-sub-range",
+		Mode:               modeWindowCMAF,
+		InputMode:          inputModeRangeURL,
+		SourceRangeURL:     "http://edge.local/media/v1/assets/1/direct?ticket=tok",
+		StartSegment:       0,
+		WindowSegments:     2,
+		BurnSubtitleInBody: true,
+		BurnSubtitleSHA256: sha256Hex(largeASS),
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			BurnSubtitleExt:  ".ass",
+		},
+	}
+	req2 := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", rangeJob, preamble, now)
+	resp2, err := ts.Client().Do(req2)
+	if err != nil {
+		t.Fatalf("POST range_url: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp2.Body)
+		t.Fatalf("range_url status=%d body=%s", resp2.StatusCode, string(body))
+	}
+	_, _ = io.Copy(io.Discard, resp2.Body)
+
+	mu.Lock()
+	if !gotNilBody {
+		t.Fatal("range_url mode must pass nil input to executor after consuming subtitle preamble")
+	}
+	if gotJob.WindowSpec == nil || !bytes.Equal(gotJob.WindowSpec.BurnSubtitleData, largeASS) {
+		t.Fatalf("range_url BurnSubtitleData len=%d, want %d", len(gotJob.WindowSpec.BurnSubtitleData), len(largeASS))
+	}
+	mu.Unlock()
+
+	// 3. Digest mismatch rejected with HTTP 400.
+	badHashJob := rangeJob
+	badHashJob.BurnSubtitleSHA256 = sha256Hex([]byte("different-subtitle"))
+	req3 := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", badHashJob, preamble, now)
+	resp3, err := ts.Client().Do(req3)
+	if err != nil {
+		t.Fatalf("POST bad hash: %v", err)
+	}
+	defer resp3.Body.Close()
+	if resp3.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad hash status=%d, want 400", resp3.StatusCode)
+	}
+
+	// 4. WarmPool helperSupportsJob must decline inline BurnSubtitleData jobs so they fall back to CLI FFmpeg.
+	if helperSupportsJob(gotJob, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, nil) {
+		t.Fatal("helperSupportsJob returned true for inline BurnSubtitleData job, want false")
+	}
+}

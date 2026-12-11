@@ -623,3 +623,95 @@ func TestWriteMKVRawWindowAndTextSubtitleExtraction(t *testing.T) {
 		t.Fatalf("expected ErrUnsupported for PGS bitmap subtitle, got %v", err)
 	}
 }
+
+func TestResolveAndWriteMKVWindowExtraLeadingCueForBurnIn(t *testing.T) {
+	mkvData := buildFullTrackSyntheticMKV(t)
+	r := bytes.NewReader(mkvData)
+
+	idx, err := IndexMultiAudio(r, int64(len(mkvData)), 0, []int{1, 2, 3})
+	if err != nil {
+		t.Fatalf("IndexMultiAudio: %v", err)
+	}
+
+	// Synthetic MKV has 3 cues at 0ms, 4000ms, 8000ms.
+	// Standard [5000, 8000) starts at cue 1 (4000ms) with PreRollMS=1000ms.
+	baseSpan, err := ResolveMKVWindowSpan(idx, 5000, 8000)
+	if err != nil {
+		t.Fatalf("ResolveMKVWindowSpan: %v", err)
+	}
+	if baseSpan.StartCue != 1 || baseSpan.EndCue != 2 || baseSpan.StartMS != 4000 || baseSpan.PreRollMS != 1000 {
+		t.Fatalf("unexpected base span: %+v", baseSpan)
+	}
+
+	// With extraLeadingCues=1, [5000, 8000) backs up to cue 0 (0ms) with PreRollMS=5000ms,
+	// so embedded subtitle cues originating in cluster 0 and spanning past 5000ms are included.
+	burnSpan, err := ResolveMKVWindowSpanWithExtraCues(idx, 5000, 8000, 1)
+	if err != nil {
+		t.Fatalf("ResolveMKVWindowSpanWithExtraCues(5000,8000,1): %v", err)
+	}
+	if burnSpan.StartCue != 0 || burnSpan.EndCue != 2 || burnSpan.StartMS != 0 || burnSpan.PreRollMS != 5000 {
+		t.Fatalf("unexpected burn-in span: %+v", burnSpan)
+	}
+
+	// [8500, 12000) with extraLeadingCues=1 backs up from cue 2 (8000ms) to cue 1 (4000ms) with PreRollMS=4500ms.
+	lateSpan, err := ResolveMKVWindowSpanWithExtraCues(idx, 8500, 12000, 1)
+	if err != nil {
+		t.Fatalf("ResolveMKVWindowSpanWithExtraCues(8500,12000,1): %v", err)
+	}
+	if lateSpan.StartCue != 1 || lateSpan.EndCue != 3 || lateSpan.StartMS != 4000 || lateSpan.PreRollMS != 4500 {
+		t.Fatalf("unexpected late burn-in span: %+v", lateSpan)
+	}
+
+	// [1000, 4000) with extraLeadingCues=1 clamps cleanly to cue 0 (0ms) with PreRollMS=1000ms.
+	clampedSpan, err := ResolveMKVWindowSpanWithExtraCues(idx, 1000, 4000, 1)
+	if err != nil {
+		t.Fatalf("ResolveMKVWindowSpanWithExtraCues(1000,4000,1): %v", err)
+	}
+	if clampedSpan.StartCue != 0 || clampedSpan.EndCue != 1 || clampedSpan.StartMS != 0 || clampedSpan.PreRollMS != 1000 {
+		t.Fatalf("unexpected clamped span: %+v", clampedSpan)
+	}
+
+	// WriteMKVRawWindowWithExtraCues writes both cluster 0 and cluster 1 (2 clusters total) for [5000, 8000).
+	var winBuf bytes.Buffer
+	if err := WriteMKVRawWindowWithExtraCues(context.Background(), r, idx, 5000, 8000, 1, &winBuf); err != nil {
+		t.Fatalf("WriteMKVRawWindowWithExtraCues: %v", err)
+	}
+	winBytes := winBuf.Bytes()
+
+	pos := 0
+	_, ebmlSz, ebmlHL, _, ok := readEBMLHeader(winBytes, pos)
+	if !ok {
+		t.Fatal("missing EBML header")
+	}
+	pos += ebmlHL + int(ebmlSz)
+	_, _, segHL, _, ok := readEBMLHeader(winBytes, pos)
+	if !ok {
+		t.Fatal("missing Segment header")
+	}
+	pos += segHL
+
+	clusterCount := 0
+	sawCluster0Sub := false
+	sawCluster1Sub := false
+	for pos < len(winBytes) {
+		elID, elSz, elHL, elUnk, ok := readEBMLHeader(winBytes, pos)
+		if !ok || elUnk || elSz < 0 {
+			t.Fatalf("malformed element at pos=%d", pos)
+		}
+		payload := winBytes[pos+elHL : pos+elHL+int(elSz)]
+		if elID == mkvIDCluster {
+			clusterCount++
+			if bytes.Contains(payload, []byte("Hello first line")) {
+				sawCluster0Sub = true
+			}
+			if bytes.Contains(payload, []byte("Second line here")) {
+				sawCluster1Sub = true
+			}
+		}
+		pos += elHL + int(elSz)
+	}
+	if clusterCount != 2 || !sawCluster0Sub || !sawCluster1Sub {
+		t.Fatalf("expected 2 clusters containing cluster 0 and cluster 1 subtitles, got clusters=%d c0=%v c1=%v",
+			clusterCount, sawCluster0Sub, sawCluster1Sub)
+	}
+}

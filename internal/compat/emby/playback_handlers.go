@@ -1256,8 +1256,15 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Fast-reject malformed, unknown-epoch, and expired b1 tickets BEFORE any
+	// catalog or identity lookup to prevent pre-auth DB lookup amplification.
+	if !a.precheckBlobTicket(r) {
+		writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+		return
+	}
+
 	// Resolve target blobKey from catalog index (UserID=0 avoids user hydration)
-	// and verify the object-bound HMAC FIRST before any identity DB lookup.
+	// and verify the object-bound HMAC + revocation cache BEFORE any identity DB lookup.
 	var (
 		summary      catalog.ItemSummary
 		blobKey      string

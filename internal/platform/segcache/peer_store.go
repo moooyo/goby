@@ -77,7 +77,7 @@ type PeerStore struct {
 }
 
 // NewPeerStore wraps local with consistent-hashed peer fetching and write-through
-// replication across SelfURL and PeerURLs (64 virtual nodes per unique peer).
+// replication across SelfURL and PeerURLs (256 virtual nodes per unique peer).
 // When local is nil, a default 256 MiB RingStore is created.
 func NewPeerStore(local Store, cfg PeerConfig) (*PeerStore, error) {
 	if local == nil {
@@ -133,7 +133,15 @@ func NewPeerStore(local Store, cfg PeerConfig) (*PeerStore, error) {
 
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{}
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			tr = base.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		tr.MaxIdleConns = 256
+		tr.MaxIdleConnsPerHost = 64
+		hc = &http.Client{Transport: tr}
 	}
 
 	idleCh := make(chan struct{})
@@ -264,9 +272,35 @@ func (s *PeerStore) WaitReplications(ctx context.Context) error {
 	}
 }
 
-// DeletePrefix delegates directly to the underlying local store.
+// DeletePrefix deletes matching segments from the local store and best-effort
+// fans out HMAC-authenticated DELETE invalidation requests to all remote peers
+// in the cluster ring.
 func (s *PeerStore) DeletePrefix(ctx context.Context, assetID int64, mediaRevision int32) error {
-	return s.local.DeletePrefix(ctx, assetID, mediaRevision)
+	localErr := s.local.DeletePrefix(ctx, assetID, mediaRevision)
+	if s.ring == nil || s.auth == nil {
+		return localErr
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return localErr
+	}
+
+	peers := s.ring.Peers()
+	var wg sync.WaitGroup
+	for _, peer := range peers {
+		if peer == "" || peer == s.selfURL {
+			continue
+		}
+		wg.Add(1)
+		go func(peerURL string) {
+			defer wg.Done()
+			s.deletePrefixOnPeer(ctx, peerURL, assetID, mediaRevision)
+		}(peer)
+	}
+	wg.Wait()
+	return localErr
 }
 
 // Stats returns local store counters enriched with peer coalescing and hit metrics.
@@ -350,6 +384,23 @@ func (s *PeerStore) ServeInternalSegment(w http.ResponseWriter, r *http.Request)
 		}
 		if err := s.local.Put(r.Context(), key, data); err != nil {
 			http.Error(w, "store segment failed", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+
+	case http.MethodDelete:
+		if _, err := s.auth.VerifyRequest(r, "", s.now().UTC()); err != nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		assetID, mediaRev, err := parseInternalPrefixPath(r)
+		if err != nil {
+			http.Error(w, "invalid segment prefix", http.StatusBadRequest)
+			return
+		}
+		// Delete strictly from local store without recursive fan-out to peers.
+		if err := s.local.DeletePrefix(r.Context(), assetID, mediaRev); err != nil {
+			http.Error(w, "delete prefix failed", http.StatusInternalServerError)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -457,6 +508,54 @@ func (s *PeerStore) pushToPeer(ctx context.Context, owner string, key SegmentKey
 		settled = true
 		return true
 	}
+	s.recordPeerFailure(owner)
+	settled = true
+	return false
+}
+
+func (s *PeerStore) deletePrefixOnPeer(ctx context.Context, peer string, assetID int64, mediaRevision int32) bool {
+	allowed, isProbe := s.allowPeer(peer)
+	if !allowed {
+		return false
+	}
+	settled := false
+	defer func() {
+		if isProbe && !settled {
+			s.releaseHalfOpenProbe(peer)
+		}
+	}()
+
+	delCtx, cancel := context.WithTimeout(ctx, s.replicateTimeout)
+	defer cancel()
+
+	reqURL := peer + internalPrefixPath(assetID, mediaRevision)
+	req, err := http.NewRequestWithContext(delCtx, http.MethodDelete, reqURL, nil)
+	if err != nil {
+		return false
+	}
+	reqid.InjectHTTP(ctx, req.Header)
+	if err := s.auth.SignRequest(req, s.nodeID, "", s.now().UTC()); err != nil {
+		return false
+	}
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.recordPeerFailure(peer)
+			settled = true
+		}
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+
+	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK {
+		s.recordPeerSuccess(peer)
+		settled = true
+		return true
+	}
+	s.recordPeerFailure(peer)
+	settled = true
 	return false
 }
 
@@ -537,7 +636,12 @@ func (s *PeerStore) fetchFromSinglePeer(ctx context.Context, owner string, key S
 	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
-		return nil, false
+		// Unexpected non-404 status (e.g., 401/403 from clock skew or secret mismatch)
+		// must count as a failure so the breaker opens and backs off instead of
+		// hammering the peer or leaking an unsettled half-open probe.
+		s.recordPeerFailure(owner)
+		settled = true
+		return nil, true
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSegmentBytes+1))
@@ -634,4 +738,29 @@ func parseInternalSegmentPath(r *http.Request) (SegmentKey, error) {
 		Track:         track,
 		Index:         index,
 	}, nil
+}
+
+func internalPrefixPath(assetID int64, mediaRevision int32) string {
+	return fmt.Sprintf("%s%d/%d", InternalSegmentPathPrefix, assetID, mediaRevision)
+}
+
+func parseInternalPrefixPath(r *http.Request) (assetID int64, mediaRevision int32, err error) {
+	escaped := r.URL.EscapedPath()
+	if !strings.HasPrefix(escaped, InternalSegmentPathPrefix) {
+		return 0, 0, errors.New("segcache: unexpected internal segment path")
+	}
+	rest := strings.TrimSuffix(strings.TrimPrefix(escaped, InternalSegmentPathPrefix), "/")
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 {
+		return 0, 0, errors.New("segcache: malformed segment prefix path")
+	}
+	assetID, err = strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		return 0, 0, err
+	}
+	mediaRev64, err := strconv.ParseInt(parts[1], 10, 32)
+	if err != nil {
+		return 0, 0, err
+	}
+	return assetID, int32(mediaRev64), nil
 }

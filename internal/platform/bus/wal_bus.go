@@ -1267,6 +1267,10 @@ type WALConfig struct {
 //     preempt) use lightweight zero-table pg_notify on the regular direct pool.
 //   - Slot invalidation, removed WAL segments, or lost LSN continuity trigger
 //     TopicEpochReset automatically so subscribers reload authoritative snapshots.
+//
+// NOTE: WALBus is currently frozen in factory.go (ErrWALBackendFrozen) due to
+// known logical replication data-correctness bugs (endLSN derivation, pre-commit
+// LSN ACK, and missing REPLICA IDENTITY FULL) and requires AllowExperimentalWAL.
 type WALBus struct {
 	cfg                    WALConfig
 	slotName               string

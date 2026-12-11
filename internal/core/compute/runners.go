@@ -591,12 +591,22 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 		contentType = "application/json"
 	}
 
+	var burnSubPreamble []byte
 	if req.Mode == ModeWindowCMAF {
 		spec := *req.WindowSpec
 		if len(spec.BurnSubtitleData) > 0 {
-			// Never leak node-local temp paths to stateless remote workers when
-			// subtitle bytes are inlined directly in the job spec.
+			// Never leak node-local temp paths to stateless remote workers and
+			// carry inline subtitle bytes in a length-prefixed body preamble so
+			// X-Goby-Job-Spec stays well below the 64 KiB HTTP header cap.
 			spec.BurnSubtitlePath = ""
+			preamble, pErr := workerwire.EncodeBurnSubtitlePreamble(spec.BurnSubtitleData)
+			if pErr != nil {
+				return false, false, fmt.Errorf("compute: encode burn subtitle preamble: %w", pErr)
+			}
+			burnSubPreamble = preamble
+			jobHdr.BurnSubtitleInBody = true
+			jobHdr.BurnSubtitleSHA256 = JobSpecDigestHex(spec.BurnSubtitleData)
+			spec.BurnSubtitleData = nil
 		}
 		if spec.GridDurationMS <= 0 {
 			spec.GridDurationMS = req.GridDurationMS
@@ -652,7 +662,14 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 
 	endpoint := strings.TrimRight(worker.AdvertiseURL, "/") + RemoteWorkerWindowPath
 	var reqBody io.Reader
-	if body != nil {
+	switch {
+	case len(burnSubPreamble) > 0 && body != nil:
+		reqBody = io.MultiReader(bytes.NewReader(burnSubPreamble), body)
+		contentType = "application/octet-stream"
+	case len(burnSubPreamble) > 0:
+		reqBody = bytes.NewReader(burnSubPreamble)
+		contentType = "application/octet-stream"
+	case body != nil:
 		reqBody = body
 	}
 	httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, reqBody)

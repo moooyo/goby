@@ -2,7 +2,9 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -171,3 +173,134 @@ func TestLeaseManagerDynamicDiscoveryMergeAndCleanClose(t *testing.T) {
 		t.Fatalf("expected only expired node-c row left, count=%d", store.count())
 	}
 }
+
+func TestLeaseManagerSyncOnceNoOpWhenMembershipUnchanged(t *testing.T) {
+	now := time.Unix(1_730_000_000, 0).UTC()
+	nowFn := func() time.Time { return now }
+	store := newMemoryLeaseStore(nowFn)
+	ring := NewRing(RingConfig{SelfURL: "http://node-a:8096", Now: nowFn})
+
+	mgr, err := NewLeaseManager(store, ring, LeaseConfig{
+		NodeID:         "node-a",
+		InternalURL:    "http://node-a:8096",
+		StaticPeerURLs: []string{"http://node-b:8096"},
+	})
+	if err != nil {
+		t.Fatalf("NewLeaseManager: %v", err)
+	}
+
+	ctx := context.Background()
+	if err := mgr.SyncOnce(ctx); err != nil {
+		t.Fatalf("first SyncOnce: %v", err)
+	}
+	ring.mu.RLock()
+	ptrBefore := &ring.points[0]
+	ring.mu.RUnlock()
+
+	for i := 0; i < 5; i++ {
+		if err := mgr.SyncOnce(ctx); err != nil {
+			t.Fatalf("repeat SyncOnce %d: %v", i, err)
+		}
+	}
+	ring.mu.RLock()
+	ptrAfter := &ring.points[0]
+	ring.mu.RUnlock()
+
+	if ptrAfter != ptrBefore {
+		t.Fatal("SyncOnce rebuilt ring points when membership did not change")
+	}
+}
+
+func TestPGLeaseStorePeriodicExpiredPruning(t *testing.T) {
+	var clockMu sync.Mutex
+	cur := time.Unix(1_730_000_000, 0).UTC()
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		cur = cur.Add(d)
+		clockMu.Unlock()
+	}
+
+	var (
+		mu             sync.Mutex
+		upsertCalls    int
+		pruneCalls     int
+		pruneRetention []int64
+		failNextPrune  bool
+	)
+
+	store := NewPGLeaseStore(nil).
+		WithExpiredLeaseRetention(2 * time.Hour).
+		WithPruneInterval(5 * time.Minute)
+	store.now = nowFn
+	store.execFn = func(_ context.Context, sql string, args ...any) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.Contains(sql, "INSERT INTO cluster_nodes") {
+			upsertCalls++
+			return nil
+		}
+		if strings.Contains(sql, "DELETE FROM cluster_nodes") && strings.Contains(sql, "lease_until < now()") {
+			pruneCalls++
+			if len(args) == 1 {
+				if ms, ok := args[0].(int64); ok {
+					pruneRetention = append(pruneRetention, ms)
+				}
+			}
+			if failNextPrune {
+				failNextPrune = false
+				return errors.New("transient prune error")
+			}
+			return nil
+		}
+		return errors.New("unexpected sql: " + sql)
+	}
+
+	ctx := context.Background()
+
+	// 1st heartbeat triggers initial prune pass.
+	if err := store.UpsertLease(ctx, "node-a", "http://node-a:8096", 20*time.Second); err != nil {
+		t.Fatalf("UpsertLease 1: %v", err)
+	}
+	// Subsequent heartbeat within pruneInterval must not prune again.
+	advance(2 * time.Minute)
+	if err := store.UpsertLease(ctx, "node-a", "http://node-a:8096", 20*time.Second); err != nil {
+		t.Fatalf("UpsertLease 2: %v", err)
+	}
+	mu.Lock()
+	if upsertCalls != 2 || pruneCalls != 1 {
+		t.Fatalf("after 2m: upserts=%d prunes=%d, want 2, 1", upsertCalls, pruneCalls)
+	}
+	mu.Unlock()
+
+	// Advance past pruneInterval with a failing prune: UpsertLease must still succeed,
+	// and the next heartbeat must retry pruning immediately.
+	advance(4 * time.Minute)
+	mu.Lock()
+	failNextPrune = true
+	mu.Unlock()
+	if err := store.UpsertLease(ctx, "node-a", "http://node-a:8096", 20*time.Second); err != nil {
+		t.Fatalf("UpsertLease 3 (failed prune): %v", err)
+	}
+	advance(5 * time.Second)
+	if err := store.UpsertLease(ctx, "node-a", "http://node-a:8096", 20*time.Second); err != nil {
+		t.Fatalf("UpsertLease 4 (retry prune): %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if upsertCalls != 4 || pruneCalls != 3 {
+		t.Fatalf("after retry: upserts=%d prunes=%d, want 4, 3", upsertCalls, pruneCalls)
+	}
+	wantMS := (2 * time.Hour).Milliseconds()
+	for i, ms := range pruneRetention {
+		if ms != wantMS {
+			t.Fatalf("pruneRetention[%d] = %d, want %d", i, ms, wantMS)
+		}
+	}
+}
+

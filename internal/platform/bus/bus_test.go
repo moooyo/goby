@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -486,9 +487,23 @@ func TestPGBusDualChannelLargeDurableAndEphemeralPublish(t *testing.T) {
 			notifiedPayloads = append(notifiedPayloads, payload)
 			return nil
 		},
-		fetchBySeqFn: func(_ context.Context, seq int64) (Event, bool, error) {
-			ev, ok := outbox[seq]
-			return ev, ok, nil
+		fetchCatchUpFn: func(_ context.Context, afterSeq int64) ([]Event, error) {
+			var out []Event
+			for seq, ev := range outbox {
+				if seq > afterSeq {
+					out = append(out, ev)
+				}
+			}
+			slices.SortFunc(out, func(a, b Event) int {
+				if a.Seq < b.Seq {
+					return -1
+				}
+				if a.Seq > b.Seq {
+					return 1
+				}
+				return 0
+			})
+			return out, nil
 		},
 	}
 	defer b.local.Close()
@@ -748,24 +763,44 @@ func TestParseBackendKindAndBusConfigValidation(t *testing.T) {
 	if err := (BusConfig{Backend: BackendPGOutbox, NodeID: "n1"}).Validate(); err == nil {
 		t.Fatal("expected pg_outbox without PGPool to fail validation")
 	}
-	if err := (BusConfig{Backend: BackendPGWAL, NodeID: "n1"}).Validate(); err == nil {
+	// pg_wal is frozen by default and must be rejected unless AllowExperimentalWAL is set.
+	frozenCfg := BusConfig{
+		Backend:           BackendPGWAL,
+		NodeID:            "n1",
+		DirectDatabaseURL: "postgres://goby:pass@127.0.0.1:5432/goby",
+	}
+	if err := frozenCfg.Validate(); !errors.Is(err, ErrWALBackendFrozen) {
+		t.Fatalf("expected ErrWALBackendFrozen without AllowExperimentalWAL, got %v", err)
+	}
+	if _, err := NewDeferred(context.Background(), frozenCfg); !errors.Is(err, ErrWALBackendFrozen) {
+		t.Fatalf("expected NewDeferred to reject frozen pg_wal with ErrWALBackendFrozen, got %v", err)
+	}
+	if err := (BusConfig{Backend: BackendPGWAL, NodeID: "n1", AllowExperimentalWAL: true}).Validate(); err == nil {
 		t.Fatal("expected pg_wal without DirectDatabaseURL to fail validation")
 	}
 	if err := (BusConfig{
-		Backend:           BackendPGWAL,
-		NodeID:            "n1",
-		DirectDatabaseURL: "postgres://goby:pass@127.0.0.1:5432/goby",
-		WALPublication:    "bad;drop table",
+		Backend:              BackendPGWAL,
+		NodeID:               "n1",
+		DirectDatabaseURL:    "postgres://goby:pass@127.0.0.1:5432/goby",
+		WALPublication:       "bad;drop table",
+		AllowExperimentalWAL: true,
 	}).Validate(); err == nil {
 		t.Fatal("expected pg_wal with unsafe publication name to fail validation")
 	}
-	if err := (BusConfig{
-		Backend:           BackendPGWAL,
-		NodeID:            "n1",
-		DirectDatabaseURL: "postgres://goby:pass@127.0.0.1:5432/goby",
-	}).Validate(); err != nil {
-		t.Fatalf("valid pg_wal BusConfig failed validation: %v", err)
+	allowedWALCfg := BusConfig{
+		Backend:              BackendPGWAL,
+		NodeID:               "n1",
+		DirectDatabaseURL:    "postgres://goby:pass@127.0.0.1:5432/goby",
+		AllowExperimentalWAL: true,
 	}
+	if err := allowedWALCfg.Validate(); err != nil {
+		t.Fatalf("valid opted-in pg_wal BusConfig failed validation: %v", err)
+	}
+	walStream, err := NewDeferred(context.Background(), allowedWALCfg)
+	if err != nil {
+		t.Fatalf("NewDeferred with AllowExperimentalWAL failed: %v", err)
+	}
+	_ = walStream.Close()
 	if err := (BusConfig{Backend: BackendNATS, NodeID: "n1"}).Validate(); err == nil {
 		t.Fatal("expected nats without NATSURL to fail validation")
 	}
@@ -937,11 +972,25 @@ func TestBusBackendContractParity(t *testing.T) {
 			execNotifyFn: func(ctx context.Context, _ string, payload string) error {
 				return pgBus.handleNotificationPayload(ctx, payload)
 			},
-			fetchBySeqFn: func(_ context.Context, seq int64) (Event, bool, error) {
+			fetchCatchUpFn: func(_ context.Context, afterSeq int64) ([]Event, error) {
 				mu.Lock()
-				ev, ok := outbox[seq]
+				var out []Event
+				for seq, ev := range outbox {
+					if seq > afterSeq {
+						out = append(out, ev)
+					}
+				}
 				mu.Unlock()
-				return ev, ok, nil
+				slices.SortFunc(out, func(a, b Event) int {
+					if a.Seq < b.Seq {
+						return -1
+					}
+					if a.Seq > b.Seq {
+						return 1
+					}
+					return 0
+				})
+				return out, nil
 			},
 		}
 		runBusContractSuite(t, busParityHarness{
@@ -1045,4 +1094,304 @@ func TestBusBackendContractParity(t *testing.T) {
 			supportsCloseErr: true,
 		})
 	})
+}
+
+func TestPGBusCoalescedBatchedNotifyFetch(t *testing.T) {
+	now := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
+
+	var (
+		mu         sync.Mutex
+		outbox     = make(map[int64]Event)
+		fetchCalls atomic.Int32
+		gapCalls   atomic.Int32
+	)
+	// Populate 50 contiguous events (seq 1..50), leaving seq 25 uncommitted initially.
+	for seq := int64(1); seq <= 50; seq++ {
+		if seq == 25 {
+			continue
+		}
+		outbox[seq] = Event{
+			Seq:       seq,
+			Topic:     TopicCatalogDelta,
+			NodeID:    "node-writer",
+			Timestamp: now,
+			Payload:   json.RawMessage(fmt.Sprintf(`{"seq":%d}`, seq)),
+		}
+	}
+
+	b := &PGBus{
+		nodeID:         "node-reader",
+		local:          NewMemoryBus("node-reader"),
+		notifyCh:       make(chan struct{}, 1),
+		notifyDebounce: 15 * time.Millisecond,
+		gapCh:          make(chan struct{}, 1),
+		fetchCatchUpFn: func(_ context.Context, afterSeq int64) ([]Event, error) {
+			fetchCalls.Add(1)
+			mu.Lock()
+			var out []Event
+			for seq, ev := range outbox {
+				if seq > afterSeq {
+					out = append(out, ev)
+				}
+			}
+			mu.Unlock()
+			slices.SortFunc(out, func(a, b Event) int {
+				if a.Seq < b.Seq {
+					return -1
+				}
+				if a.Seq > b.Seq {
+					return 1
+				}
+				return 0
+			})
+			if len(out) > notifyBatchSize {
+				out = out[:notifyBatchSize]
+			}
+			return out, nil
+		},
+		fetchBySeqsFn: func(_ context.Context, seqs []int64) ([]Event, error) {
+			gapCalls.Add(1)
+			mu.Lock()
+			var out []Event
+			for _, seq := range seqs {
+				if ev, ok := outbox[seq]; ok {
+					out = append(out, ev)
+				}
+			}
+			mu.Unlock()
+			return out, nil
+		},
+	}
+
+	var (
+		recvMu   sync.Mutex
+		received = make(map[int64]int)
+	)
+	b.Subscribe(TopicCatalogDelta, func(_ context.Context, ev Event) {
+		recvMu.Lock()
+		received[ev.Seq]++
+		recvMu.Unlock()
+	})
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	b.cancel = cancel
+	b.notifyLoopActive.Store(true)
+	b.wg.Add(1)
+	go b.notifyFetchLoop(runCtx)
+	defer func() { _ = b.Close() }()
+
+	// Fire a burst of 49 durable ref notifications (1..50 excluding 25).
+	for seq := int64(1); seq <= 50; seq++ {
+		if seq == 25 {
+			continue
+		}
+		raw, err := json.Marshal(pgNotifyRef{
+			Seq:    seq,
+			Topic:  TopicCatalogDelta,
+			NodeID: "node-writer",
+			Ref:    true,
+		})
+		if err != nil {
+			t.Fatalf("marshal ref: %v", err)
+		}
+		if err := b.handleNotificationPayload(runCtx, string(raw)); err != nil {
+			t.Fatalf("handleNotificationPayload(%d): %v", seq, err)
+		}
+	}
+
+	// Wait until all 49 committed events are delivered.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		recvMu.Lock()
+		n := len(received)
+		recvMu.Unlock()
+		if n == 49 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	recvMu.Lock()
+	gotInitial := len(received)
+	recvMu.Unlock()
+	if gotInitial != 49 {
+		t.Fatalf("delivered %d events, want 49", gotInitial)
+	}
+	// Coalescing must collapse 49 notifications into far fewer than 49 queries (typically 1-2).
+	if calls := fetchCalls.Load(); calls > 3 {
+		t.Fatalf("expected coalesced batched fetch (<=3 queries for 49 notifications), got %d", calls)
+	}
+
+	// Now late-committing seq 25 commits and sends its pg_notify ref.
+	mu.Lock()
+	outbox[25] = Event{
+		Seq:       25,
+		Topic:     TopicCatalogDelta,
+		NodeID:    "node-writer",
+		Timestamp: now,
+		Payload:   json.RawMessage(`{"seq":25}`),
+	}
+	mu.Unlock()
+	raw25, _ := json.Marshal(pgNotifyRef{Seq: 25, Topic: TopicCatalogDelta, NodeID: "node-writer", Ref: true})
+	if err := b.handleNotificationPayload(runCtx, string(raw25)); err != nil {
+		t.Fatalf("handleNotificationPayload(25): %v", err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		recvMu.Lock()
+		n := len(received)
+		recvMu.Unlock()
+		if n == 50 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	recvMu.Lock()
+	defer recvMu.Unlock()
+	if len(received) != 50 {
+		t.Fatalf("delivered %d events after late commit, want 50", len(received))
+	}
+	for seq := int64(1); seq <= 50; seq++ {
+		if received[seq] != 1 {
+			t.Fatalf("seq %d delivered %d times, want 1", seq, received[seq])
+		}
+	}
+	if gapCalls.Load() == 0 {
+		t.Fatal("expected late-commit gap to be fetched via fetchBySeqsFn (WHERE seq = ANY($1))")
+	}
+	if contig := b.tracker.ContiguousSeq(); contig != 50 {
+		t.Fatalf("ContiguousSeq = %d, want 50", contig)
+	}
+}
+
+func TestPGBusGapFillBatchedAnySeqs(t *testing.T) {
+	now := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+
+	var queriedBatches [][]int64
+	b := &PGBus{
+		nodeID: "node-local",
+		local:  NewMemoryBus("node-local"),
+		tracker: seqTracker{
+			gapGrace: 30 * time.Second,
+			now:      func() time.Time { return now },
+		},
+		fetchBySeqsFn: func(_ context.Context, seqs []int64) ([]Event, error) {
+			cp := append([]int64(nil), seqs...)
+			queriedBatches = append(queriedBatches, cp)
+			var out []Event
+			for _, s := range seqs {
+				if s == 101 || s == 104 {
+					out = append(out, Event{
+						Seq:       s,
+						Topic:     TopicPlaystate,
+						NodeID:    "node-remote",
+						Timestamp: now,
+					})
+				}
+			}
+			return out, nil
+		},
+	}
+	defer b.local.Close()
+	b.tracker.Seed(100)
+
+	var got []int64
+	b.Subscribe(TopicPlaystate, func(_ context.Context, ev Event) {
+		got = append(got, ev.Seq)
+	})
+
+	ctx := context.Background()
+	// Deliver 102 and 105, leaving gaps at [101, 103, 104].
+	_ = b.dispatchDedup(ctx, Event{Seq: 102, Topic: TopicPlaystate, NodeID: "node-remote", Timestamp: now})
+	_ = b.dispatchDedup(ctx, Event{Seq: 105, Topic: TopicPlaystate, NodeID: "node-remote", Timestamp: now})
+
+	if err := b.fillGapsOnce(ctx); err != nil {
+		t.Fatalf("fillGapsOnce: %v", err)
+	}
+	if len(queriedBatches) != 1 {
+		t.Fatalf("queriedBatches = %v, want 1 batch", queriedBatches)
+	}
+	wantQuery := []int64{101, 103, 104}
+	if !slices.Equal(queriedBatches[0], wantQuery) {
+		t.Fatalf("queried seqs = %v, want %v (must only query missing gaps, not already-seen 102)", queriedBatches[0], wantQuery)
+	}
+	wantDelivered := []int64{102, 105, 101, 104}
+	if !slices.Equal(got, wantDelivered) {
+		t.Fatalf("delivered = %v, want %v", got, wantDelivered)
+	}
+	// Only seq 103 remains open as a gap.
+	if rem := b.tracker.GapSeqs(); !slices.Equal(rem, []int64{103}) {
+		t.Fatalf("remaining gaps = %v, want [103]", rem)
+	}
+}
+
+func TestPGBusCleanupOutboxBatchedAndDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+	wantCutoff := now.Add(-outboxRetention)
+
+	// Part A: loops bounded batches until a partial batch (< limit) terminates cleanup.
+	remaining := int64(12_345)
+	var batchCalls int
+	b := &PGBus{
+		nodeID: "node-clean",
+		local:  NewMemoryBus("node-clean"),
+		tracker: seqTracker{
+			now: func() time.Time { return now },
+		},
+		deleteOutboxBatchFn: func(_ context.Context, cutoff time.Time, limit int) (int64, error) {
+			batchCalls++
+			if !cutoff.Equal(wantCutoff) {
+				t.Errorf("cutoff = %v, want %v", cutoff, wantCutoff)
+			}
+			if limit != outboxCleanupBatchSize {
+				t.Errorf("limit = %d, want %d", limit, outboxCleanupBatchSize)
+			}
+			n := int64(limit)
+			if remaining < n {
+				n = remaining
+			}
+			remaining -= n
+			return n, nil
+		},
+	}
+	defer b.local.Close()
+
+	if err := b.cleanupOutboxOnce(context.Background()); err != nil {
+		t.Fatalf("cleanupOutboxOnce: %v", err)
+	}
+	if batchCalls != 3 || remaining != 0 {
+		t.Fatalf("batchCalls=%d remaining=%d, want 3 calls and 0 remaining", batchCalls, remaining)
+	}
+
+	// Part B: yields cleanly without error when context deadline is approaching.
+	var deadlineCalls int
+	bDeadline := &PGBus{
+		nodeID:           "node-clean-deadline",
+		local:            NewMemoryBus("node-clean-deadline"),
+		cleanupBatchSize: 100,
+		tracker: seqTracker{
+			now: func() time.Time { return now },
+		},
+		deleteOutboxBatchFn: func(_ context.Context, _ time.Time, limit int) (int64, error) {
+			deadlineCalls++
+			return int64(limit), nil
+		},
+	}
+	defer bDeadline.local.Close()
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := bDeadline.cleanupOutboxOnce(shortCtx); err != nil {
+		t.Fatalf("cleanupOutboxOnce(short deadline) returned error: %v", err)
+	}
+	if deadlineCalls != 1 {
+		t.Fatalf("expected cleanup to stop after 1 batch when approaching deadline, got %d batches", deadlineCalls)
+	}
+
+	// Part C: respects already-cancelled context.
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := bDeadline.cleanupOutboxOnce(cancelledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
 }

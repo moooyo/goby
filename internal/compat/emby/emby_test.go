@@ -2354,6 +2354,361 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 	}
 }
 
+type countingCatalogRepo struct {
+	*testCatalogRepo
+	getDetailCalls atomic.Int64
+}
+
+func (r *countingCatalogRepo) GetItemDetail(ctx context.Context, itemID int64) (*catalog.ItemDetail, error) {
+	r.getDetailCalls.Add(1)
+	return r.testCatalogRepo.GetItemDetail(ctx, itemID)
+}
+
+func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_730_000_000, 0).UTC()
+
+	baseIDRepo := identity.NewMemoryRepository()
+	countIDRepo := &countingIdentityRepo{Repository: baseIDRepo}
+	idSvc := identity.NewService(countIDRepo, nil, identity.WithClock(func() time.Time { return now }))
+
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "viewer-pass",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	blobStore := blob.NewMemoryStore()
+	posterAKey, _, err := blobStore.Put(ctx, bytes.NewReader([]byte("\xff\xd8\xff\xe0poster-a")))
+	if err != nil {
+		t.Fatalf("put poster A: %v", err)
+	}
+	posterBKey, _, err := blobStore.Put(ctx, bytes.NewReader([]byte("\xff\xd8\xff\xe0poster-b")))
+	if err != nil {
+		t.Fatalf("put poster B: %v", err)
+	}
+	subAKey, _, err := blobStore.Put(ctx, bytes.NewReader([]byte("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nSub A\n")))
+	if err != nil {
+		t.Fatalf("put sub A: %v", err)
+	}
+	subBKey, _, err := blobStore.Put(ctx, bytes.NewReader([]byte("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nSub B\n")))
+	if err != nil {
+		t.Fatalf("put sub B: %v", err)
+	}
+
+	const (
+		itemAID   int64 = 301
+		itemBID   int64 = 302
+		missingID int64 = 999999
+		assetAID  int64 = 401
+		assetBID  int64 = 402
+	)
+	baseCatRepo := &testCatalogRepo{
+		shards: map[int64]catalog.LibraryShardData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movie"},
+				Items: []catalog.ItemSummary{
+					{ID: itemAID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Movie A", PosterBlobKey: posterAKey},
+					{ID: itemBID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Movie B", PosterBlobKey: posterBKey},
+				},
+			},
+		},
+		details: map[int64]*catalog.ItemDetail{
+			itemAID: {
+				ItemSummary: catalog.ItemSummary{ID: itemAID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Movie A", PosterBlobKey: posterAKey},
+				Versions: []catalog.MediaVersion{{
+					ID: 1,
+					Assets: []catalog.MediaAsset{{
+						ID: assetAID,
+						Streams: []catalog.MediaStream{{
+							Kind: "subtitle", StreamIndex: 2, Codec: "vtt", BlobKey: subAKey,
+						}},
+					}},
+				}},
+			},
+			itemBID: {
+				ItemSummary: catalog.ItemSummary{ID: itemBID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Movie B", PosterBlobKey: posterBKey},
+				Versions: []catalog.MediaVersion{{
+					ID: 2,
+					Assets: []catalog.MediaAsset{{
+						ID: assetBID,
+						Streams: []catalog.MediaStream{{
+							Kind: "subtitle", StreamIndex: 2, Codec: "vtt", BlobKey: subBKey,
+						}},
+					}},
+				}},
+			},
+		},
+	}
+	countCatRepo := &countingCatalogRepo{testCatalogRepo: baseCatRepo}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), countCatRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	ring, err := ticket.ParseKeyRing("", strings.Repeat("k", 32))
+	if err != nil {
+		t.Fatalf("ParseKeyRing: %v", err)
+	}
+	signer, err := ticket.NewSigner(ring)
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer: signer,
+		Blobs:  blobStore,
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+
+	adapter := NewAdapter(Config{
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		MediaPlane: mpSvc,
+		Blobs:      blobStore,
+		Now:        func() time.Time { return now },
+	})
+	h := adapter.Handler()
+
+	itemAHex := idcodec.EncodeHex32(itemAID)
+	itemBHex := idcodec.EncodeHex32(itemBID)
+	missingHex := idcodec.EncodeHex32(missingID)
+	assetAHex := idcodec.EncodeHex32(assetAID)
+	assetBHex := idcodec.EncodeHex32(assetBID)
+
+	// Mint an expired b1 ticket using Signer directly with a past timestamp.
+	expiredSubTok, _, err := signer.SignBlob(ticket.BlobClaims{
+		UserID:        user.ID,
+		SessionID:     1,
+		PolicyVersion: user.PolicyVersion,
+		BlobKey:       subAKey,
+	}, now.Add(-2*time.Hour), time.Hour)
+	if err != nil {
+		t.Fatalf("SignBlob(expired): %v", err)
+	}
+
+	badTickets := []struct {
+		name string
+		tok  string
+	}{
+		{name: "garbage", tok: "not-a-valid-ticket"},
+		{name: "malformed_b1", tok: "b1.1.1.0.0.notanumber.abcd1234.AAAAAAAAAAAAAAAAAAAAAA"},
+		{name: "bad_mac_b64", tok: fmt.Sprintf("b1.1.%d.0.0.%d.%s.!!!invalid-base64!!!!", user.ID, now.Add(time.Hour).Unix(), subAKey[:8])},
+		{name: "unknown_epoch", tok: fmt.Sprintf("b1.999.%d.0.0.%d.%s.AAAAAAAAAAAAAAAAAAAAAA", user.ID, now.Add(time.Hour).Unix(), subAKey[:8])},
+		{name: "expired", tok: expiredSubTok},
+	}
+
+	detailBefore := countCatRepo.getDetailCalls.Load()
+	userBefore := countIDRepo.getUserCalls.Load()
+
+	for _, tc := range badTickets {
+		subRec := httptest.NewRecorder()
+		h.ServeHTTP(subRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=%s", itemAHex, assetAHex, tc.tok), nil))
+		if subRec.Code != http.StatusUnauthorized {
+			t.Fatalf("subtitle bad ticket %s status = %d, want 401", tc.name, subRec.Code)
+		}
+
+		// Use missingID on handleItemImage so any unguarded resolveItemSummary
+		// would miss the in-memory index and call catalog.GetDetail.
+		imgRec := httptest.NewRecorder()
+		h.ServeHTTP(imgRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Items/%s/Images/Primary?ticket=%s", missingHex, tc.tok), nil))
+		if imgRec.Code != http.StatusUnauthorized {
+			t.Fatalf("image bad ticket %s status = %d, want 401", tc.name, imgRec.Code)
+		}
+	}
+
+	if delta := countCatRepo.getDetailCalls.Load() - detailBefore; delta != 0 {
+		t.Fatalf("bad tickets triggered %d catalog.GetDetail calls before ticket verification, want 0", delta)
+	}
+	if delta := countIDRepo.getUserCalls.Load() - userBefore; delta != 0 {
+		t.Fatalf("bad tickets triggered %d identity.GetUser calls before ticket verification, want 0", delta)
+	}
+
+	// Cross-object replay: valid ticket for Item A MUST succeed on Item A (200)
+	// and MUST fail with 403 Forbidden when replayed against Item B.
+	posterATok, _, err := mpSvc.MintScopedBlobTicket(ticket.BlobClaims{
+		UserID:        user.ID,
+		SessionID:     1,
+		PolicyVersion: user.PolicyVersion,
+		BlobKey:       posterAKey,
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintScopedBlobTicket(posterA): %v", err)
+	}
+	subATok, _, err := mpSvc.MintScopedBlobTicket(ticket.BlobClaims{
+		UserID:        user.ID,
+		SessionID:     1,
+		PolicyVersion: user.PolicyVersion,
+		BlobKey:       subAKey,
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintScopedBlobTicket(subA): %v", err)
+	}
+
+	okImgRec := httptest.NewRecorder()
+	h.ServeHTTP(okImgRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Items/%s/Images/Primary?ticket=%s", itemAHex, posterATok), nil))
+	if okImgRec.Code != http.StatusOK {
+		t.Fatalf("valid posterA ticket on Item A status = %d, want 200", okImgRec.Code)
+	}
+	replayImgRec := httptest.NewRecorder()
+	h.ServeHTTP(replayImgRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Items/%s/Images/Primary?ticket=%s", itemBHex, posterATok), nil))
+	if replayImgRec.Code != http.StatusForbidden {
+		t.Fatalf("posterA ticket replayed on Item B status = %d, want 403", replayImgRec.Code)
+	}
+
+	okSubRec := httptest.NewRecorder()
+	h.ServeHTTP(okSubRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=%s", itemAHex, assetAHex, subATok), nil))
+	if okSubRec.Code != http.StatusOK {
+		t.Fatalf("valid subA ticket on Item A status = %d, want 200", okSubRec.Code)
+	}
+	replaySubRec := httptest.NewRecorder()
+	h.ServeHTTP(replaySubRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=%s", itemBHex, assetBHex, subATok), nil))
+	if replaySubRec.Code != http.StatusForbidden {
+		t.Fatalf("subA ticket replayed on Item B status = %d, want 403", replaySubRec.Code)
+	}
+}
+
+func TestEmbyBaseItemChaptersExcludeNonChapterMarkers(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_730_000_000, 0).UTC()
+
+	idSvc := identity.NewService(identity.NewMemoryRepository(), nil, identity.WithClock(func() time.Time { return now }))
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "chapterviewer",
+		Password:         "chapter-pass",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, _, err := idSvc.Authenticate(ctx, "chapterviewer", "chapter-pass", "TestClient", "dev1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	const (
+		mixedItemID    int64 = 501
+		segmentsOnlyID int64 = 502
+	)
+	catRepo := &testCatalogRepo{
+		shards: map[int64]catalog.LibraryShardData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Shows", Kind: "series"},
+				Items: []catalog.ItemSummary{
+					{ID: mixedItemID, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Episode 1"},
+					{ID: segmentsOnlyID, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Episode 2"},
+				},
+			},
+		},
+		details: map[int64]*catalog.ItemDetail{
+			mixedItemID: {
+				ItemSummary: catalog.ItemSummary{ID: mixedItemID, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Episode 1"},
+				Markers: []catalog.MediaMarker{
+					{AssetID: 601, Kind: "chapter", StartMS: 0, EndMS: 30_000, Title: "Prologue"},
+					{AssetID: 601, Kind: "recap", StartMS: 10_000, EndMS: 30_000, Title: "Previously On"},
+					{AssetID: 601, Kind: "intro", StartMS: 30_000, EndMS: 90_000, Title: "Opening"},
+					{AssetID: 601, Kind: "chapter", StartMS: 90_000, EndMS: 600_000, Title: "Act I"},
+					{AssetID: 601, Kind: "credits", StartMS: 2_400_000, EndMS: 2_500_000, Title: "End Credits"},
+				},
+			},
+			segmentsOnlyID: {
+				ItemSummary: catalog.ItemSummary{ID: segmentsOnlyID, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Episode 2"},
+				Markers: []catalog.MediaMarker{
+					{AssetID: 602, Kind: "intro", StartMS: 15_000, EndMS: 75_000, Title: "Opening"},
+					{AssetID: 602, Kind: "credits", StartMS: 2_000_000, EndMS: 2_100_000, Title: "Credits"},
+				},
+			},
+		},
+	}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	adapter := NewAdapter(Config{
+		Identity: idSvc,
+		Catalog:  catSvc,
+		Now:      func() time.Time { return now },
+	})
+	h := adapter.Handler()
+
+	userHex := idcodec.EncodeHex32(user.ID)
+	mixedHex := idcodec.EncodeHex32(mixedItemID)
+	segOnlyHex := idcodec.EncodeHex32(segmentsOnlyID)
+
+	doAuthGet := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-Emby-Token", tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Mixed item detail: Chapters MUST only include Kind == "chapter".
+	rec := doAuthGet(fmt.Sprintf("/emby/Users/%s/Items/%s?Fields=Chapters", userHex, mixedHex))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET mixed item detail status = %d, want 200", rec.Code)
+	}
+	var mixedDto baseItemDto
+	if err := json.Unmarshal(rec.Body.Bytes(), &mixedDto); err != nil {
+		t.Fatalf("unmarshal mixed item detail: %v", err)
+	}
+	if len(mixedDto.Chapters) != 2 {
+		t.Fatalf("mixed item Chapters len = %d (%+v), want 2 chapter-only entries", len(mixedDto.Chapters), mixedDto.Chapters)
+	}
+	if mixedDto.Chapters[0].Name != "Prologue" || mixedDto.Chapters[0].StartPositionTicks != 0 {
+		t.Fatalf("chapter[0] = %+v, want {Name:Prologue, StartPositionTicks:0}", mixedDto.Chapters[0])
+	}
+	if mixedDto.Chapters[1].Name != "Act I" || mixedDto.Chapters[1].StartPositionTicks != msToTicks(90_000) {
+		t.Fatalf("chapter[1] = %+v, want {Name:Act I, StartPositionTicks:%d}", mixedDto.Chapters[1], msToTicks(90_000))
+	}
+
+	// 2. Segments-only item detail: Chapters MUST be empty / omitted.
+	rec = doAuthGet(fmt.Sprintf("/emby/Users/%s/Items/%s?Fields=Chapters", userHex, segOnlyHex))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET segments-only item detail status = %d, want 200", rec.Code)
+	}
+	var segOnlyDto baseItemDto
+	if err := json.Unmarshal(rec.Body.Bytes(), &segOnlyDto); err != nil {
+		t.Fatalf("unmarshal segments-only item detail: %v", err)
+	}
+	if len(segOnlyDto.Chapters) != 0 {
+		t.Fatalf("segments-only item Chapters = %+v, want empty", segOnlyDto.Chapters)
+	}
+
+	// 3. Dedicated MediaSegments and IntroTimestamps endpoints MUST still serve intro/recap/credits.
+	segRec := doAuthGet(fmt.Sprintf("/emby/MediaSegments/%s", mixedHex))
+	if segRec.Code != http.StatusOK {
+		t.Fatalf("GET MediaSegments status = %d, want 200", segRec.Code)
+	}
+	var segRes mediaSegmentsResultDto
+	if err := json.Unmarshal(segRec.Body.Bytes(), &segRes); err != nil {
+		t.Fatalf("unmarshal MediaSegments: %v", err)
+	}
+	if segRes.TotalRecordCount != 3 {
+		t.Fatalf("MediaSegments TotalRecordCount = %d (%+v), want 3 (Recap, Intro, Outro)", segRes.TotalRecordCount, segRes.Items)
+	}
+
+	introRec := doAuthGet(fmt.Sprintf("/emby/Episode/%s/IntroTimestamps", mixedHex))
+	if introRec.Code != http.StatusOK {
+		t.Fatalf("GET IntroTimestamps status = %d, want 200", introRec.Code)
+	}
+	var introDto introTimestampsDto
+	if err := json.Unmarshal(introRec.Body.Bytes(), &introDto); err != nil {
+		t.Fatalf("unmarshal IntroTimestamps: %v", err)
+	}
+	if !introDto.Valid || introDto.IntroStart != 30 || introDto.IntroEnd != 90 || introDto.RecapStart != 10 || introDto.CreditsStart != 2400 {
+		t.Fatalf("IntroTimestamps = %+v, want valid intro(30-90), recap(10-30), credits(2400-2500)", introDto)
+	}
+}
+
 type batchLongTailCatalogRepo struct {
 	*testCatalogRepo
 	supportsLongTail bool

@@ -289,6 +289,27 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 	}
 	defer release()
 
+	if job.BurnSubtitleInBody {
+		subData, subErr := workerwire.ReadBurnSubtitlePreamble(r.Body)
+		if subErr != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid burn subtitle body preamble: %v", subErr))
+			return
+		}
+		if wantHash := strings.ToLower(strings.TrimSpace(job.BurnSubtitleSHA256)); wantHash != "" {
+			if sha256Hex(subData) != wantHash {
+				writeJSONError(w, http.StatusBadRequest, "burn subtitle body preamble sha256 mismatch")
+				return
+			}
+		}
+		specCopy := *job.WindowSpec
+		specCopy.BurnSubtitleData = subData
+		job.WindowSpec = &specCopy
+		if err := validateWindowJob(job); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	var input io.Reader
 	if job.InputMode == inputModeDemuxStream {
 		input = r.Body
@@ -402,6 +423,10 @@ func validateWindowJob(job workerwire.WindowJobHeader) error {
 		}
 	}
 
+	if job.BurnSubtitleInBody && (job.Mode != modeWindowCMAF || job.WindowSpec == nil) {
+		return errors.New("burn_subtitle_in_body requires window_cmaf mode with window_spec")
+	}
+
 	var effectiveInput string
 	switch job.InputMode {
 	case inputModeDemuxStream:
@@ -479,6 +504,24 @@ func (e *FFmpegStreamExecutor) ExecuteWindow(
 	input io.Reader,
 	emit FrameEmitter,
 ) error {
+	var ephemeralSubTmp string
+	defer func() {
+		if ephemeralSubTmp != "" {
+			_ = os.Remove(ephemeralSubTmp)
+		}
+	}()
+	if job.Mode == modeWindowCMAF && job.WindowSpec != nil &&
+		job.WindowSpec.BurnSubtitlePath == "" && len(job.WindowSpec.BurnSubtitleData) > 0 {
+		tmpPath, err := writeEphemeralBurnSubtitle(job.WindowSpec.BurnSubtitleData, job.WindowSpec.BurnSubtitleExt)
+		if err != nil {
+			return fmt.Errorf("materialize inline burn subtitle: %w", err)
+		}
+		ephemeralSubTmp = tmpPath
+		specCopy := *job.WindowSpec
+		specCopy.BurnSubtitlePath = tmpPath
+		job.WindowSpec = &specCopy
+	}
+
 	args, err := buildJobFFmpegArgs(job, e.hw)
 	if err != nil {
 		return err
@@ -932,4 +975,41 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeJSONError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
+}
+
+func writeEphemeralBurnSubtitle(data []byte, ext string) (string, error) {
+	if len(data) == 0 {
+		return "", nil
+	}
+	if len(data) > ffmpeg.MaxInlineBurnSubtitleBytes {
+		return "", fmt.Errorf("subtitle data exceeds %d byte cap", ffmpeg.MaxInlineBurnSubtitleBytes)
+	}
+	cleanExt := ".srt"
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), ".")) {
+	case "ass":
+		cleanExt = ".ass"
+	case "ssa":
+		cleanExt = ".ssa"
+	case "vtt", "webvtt":
+		cleanExt = ".vtt"
+	case "srt", "subrip", "":
+		cleanExt = ".srt"
+	default:
+		return "", fmt.Errorf("unsupported inline burn subtitle extension %q", ext)
+	}
+	f, err := os.CreateTemp("", "goby-burn-sub-*"+cleanExt)
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }

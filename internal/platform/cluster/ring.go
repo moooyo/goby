@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -12,7 +13,7 @@ import (
 
 const (
 	// DefaultVirtualNodes is the default number of consistent-hash virtual nodes per peer.
-	DefaultVirtualNodes = 64
+	DefaultVirtualNodes = 256
 	// DefaultBreakerThreshold is the consecutive transport/5xx failures required to trip a peer open.
 	DefaultBreakerThreshold = 2
 	// DefaultBreakerCooldown is the open-circuit duration before allowing one half-open probe.
@@ -136,6 +137,8 @@ func (r *Ring) Peers() []string {
 
 // UpdatePeers atomically rebuilds the consistent-hash ring with SelfURL plus
 // peerURLs while preserving existing circuit-breaker health state for unchanged peers.
+// When the normalized peer membership set is identical to the current ring, it
+// skips re-hashing and sorting virtual nodes.
 func (r *Ring) UpdatePeers(peerURLs []string) {
 	if r == nil {
 		return
@@ -156,6 +159,10 @@ func (r *Ring) UpdatePeers(peerURLs []string) {
 	}
 	sort.Strings(nodes)
 
+	if r.peersEqual(nodes) {
+		return
+	}
+
 	points := make([]ringPoint, 0, len(nodes)*r.virtualNodes)
 	for _, nodeURL := range nodes {
 		for v := 0; v < r.virtualNodes; v++ {
@@ -173,6 +180,10 @@ func (r *Ring) UpdatePeers(peerURLs []string) {
 	})
 
 	r.mu.Lock()
+	if slices.Equal(r.nodes, nodes) && (len(nodes) == 0 || len(r.points) == len(nodes)*r.virtualNodes) {
+		r.mu.Unlock()
+		return
+	}
 	r.nodes = nodes
 	r.points = points
 	for peer := range r.health {
@@ -181,6 +192,15 @@ func (r *Ring) UpdatePeers(peerURLs []string) {
 		}
 	}
 	r.mu.Unlock()
+}
+
+func (r *Ring) peersEqual(sortedNodes []string) bool {
+	if r == nil {
+		return len(sortedNodes) == 0
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Equal(r.nodes, sortedNodes) && (len(sortedNodes) == 0 || len(r.points) == len(sortedNodes)*r.virtualNodes)
 }
 
 // OwnerForKey returns the primary consistent-hash owner URL for key, or empty string if empty.

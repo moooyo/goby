@@ -646,3 +646,226 @@ func TestPeerStorePropagatesRequestIDOnFetchAndReplicate(t *testing.T) {
 	}
 }
 
+func TestPeerStoreDefaultHTTPTransportPoolSizing(t *testing.T) {
+	store, err := NewPeerStore(nil, PeerConfig{
+		SelfURL: "http://node-a:8096",
+	})
+	if err != nil {
+		t.Fatalf("NewPeerStore: %v", err)
+	}
+	tr, ok := store.httpClient.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected dedicated *http.Transport, got %T", store.httpClient.Transport)
+	}
+	if tr == http.DefaultTransport {
+		t.Fatal("default peer HTTPClient must clone http.DefaultTransport instead of mutating it in place")
+	}
+	if tr.MaxIdleConns != 256 || tr.MaxIdleConnsPerHost != 64 {
+		t.Fatalf("transport pool = (MaxIdleConns=%d, MaxIdleConnsPerHost=%d), want (256, 64)",
+			tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+	}
+}
+
+func TestPeerStoreCircuitBreakerHandles404VsUnexpected4xx(t *testing.T) {
+	auth := newTestAuthenticator(t, "0123456789abcdef0123456789abcdef-4xx-breaker-secret")
+
+	var clockMu sync.Mutex
+	cur := time.Now().UTC()
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		cur = cur.Add(d)
+		clockMu.Unlock()
+	}
+
+	var statusCode atomic.Int32
+	statusCode.Store(http.StatusNotFound)
+	var ownerHits atomic.Int64
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ownerHits.Add(1)
+		w.WriteHeader(int(statusCode.Load()))
+	}))
+	defer srvA.Close()
+
+	selfB := "http://node-b-4xx.local:8096"
+	peerB, err := NewPeerStore(nil, PeerConfig{
+		SelfURL:          selfB,
+		PeerURLs:         []string{srvA.URL},
+		Auth:             auth,
+		NodeID:           "node-b",
+		HTTPClient:       srvA.Client(),
+		FetchTimeout:     time.Second,
+		BreakerThreshold: 2,
+		BreakerCooldown:  15 * time.Second,
+		Now:              nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerStore: %v", err)
+	}
+
+	var assetOwnedByA int64 = -1
+	for id := int64(1); id <= 2000; id++ {
+		if peerB.OwnerURL(SegmentKey{AssetID: id, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}) == srvA.URL {
+			assetOwnedByA = id
+			break
+		}
+	}
+	if assetOwnedByA < 0 {
+		t.Fatal("failed to locate an asset owned by srvA")
+	}
+
+	ctx := context.Background()
+
+	// Repeated 404s are normal cache misses and must NOT trip the circuit breaker.
+	for i := 0; i < 5; i++ {
+		k := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: i}
+		if _, err := peerB.Get(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("404 Get %d err = %v, want ErrNotFound", i, err)
+		}
+	}
+	if ownerHits.Load() != 5 {
+		t.Fatalf("404s tripped breaker prematurely: ownerHits=%d, want 5", ownerHits.Load())
+	}
+
+	// Unexpected 401 (e.g., clock skew or secret mismatch) must count as failure and trip breaker at threshold=2.
+	statusCode.Store(http.StatusUnauthorized)
+	for i := 10; i < 15; i++ {
+		k := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: i}
+		if _, err := peerB.Get(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("401 Get %d err = %v, want ErrNotFound", i, err)
+		}
+	}
+	if ownerHits.Load() != 7 {
+		t.Fatalf("expected breaker to open after 2x 401 (total hits=7), got %d", ownerHits.Load())
+	}
+
+	// Advance past cooldown while peer returns 403: single half-open probe must fail and reopen
+	// the breaker instead of leaving the probe unsettled and causing a probe storm.
+	statusCode.Store(http.StatusForbidden)
+	advance(16 * time.Second)
+	for i := 20; i < 25; i++ {
+		k := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: i}
+		if _, err := peerB.Get(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("half-open 403 Get %d err = %v, want ErrNotFound", i, err)
+		}
+	}
+	if ownerHits.Load() != 8 {
+		t.Fatalf("half-open 403 caused probe storm: ownerHits=%d, want 8", ownerHits.Load())
+	}
+
+	// Advance past cooldown with 404: half-open probe settles cleanly as healthy (closes circuit).
+	statusCode.Store(http.StatusNotFound)
+	advance(16 * time.Second)
+	for i := 30; i < 33; i++ {
+		k := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: i}
+		if _, err := peerB.Get(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("recovery 404 Get %d err = %v, want ErrNotFound", i, err)
+		}
+	}
+	if ownerHits.Load() != 11 {
+		t.Fatalf("expected circuit closed after 404 recovery probe (total hits=11), got %d", ownerHits.Load())
+	}
+}
+
+func TestPeerStoreDeletePrefixInvalidatesRemotePeers(t *testing.T) {
+	auth := newTestAuthenticator(t, "0123456789abcdef0123456789abcdef-delete-prefix-secret")
+
+	localA, _ := NewRingStore(4<<20, "")
+	localB, _ := NewRingStore(4<<20, "")
+	localC, _ := NewRingStore(4<<20, "")
+
+	var peerA, peerB, peerC *PeerStore
+	var deletesA, deletesB, deletesC atomic.Int64
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deletesA.Add(1)
+		}
+		peerA.ServeInternalSegment(w, r)
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deletesB.Add(1)
+		}
+		peerB.ServeInternalSegment(w, r)
+	}))
+	defer srvB.Close()
+
+	srvC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deletesC.Add(1)
+		}
+		peerC.ServeInternalSegment(w, r)
+	}))
+	defer srvC.Close()
+
+	allPeers := []string{srvA.URL, srvB.URL, srvC.URL}
+	var err error
+	peerA, err = NewPeerStore(localA, PeerConfig{SelfURL: srvA.URL, PeerURLs: allPeers, Auth: auth, NodeID: "node-a", HTTPClient: srvA.Client()})
+	if err != nil {
+		t.Fatalf("NewPeerStore A: %v", err)
+	}
+	peerB, err = NewPeerStore(localB, PeerConfig{SelfURL: srvB.URL, PeerURLs: allPeers, Auth: auth, NodeID: "node-b", HTTPClient: srvB.Client()})
+	if err != nil {
+		t.Fatalf("NewPeerStore B: %v", err)
+	}
+	peerC, err = NewPeerStore(localC, PeerConfig{SelfURL: srvC.URL, PeerURLs: allPeers, Auth: auth, NodeID: "node-c", HTTPClient: srvC.Client()})
+	if err != nil {
+		t.Fatalf("NewPeerStore C: %v", err)
+	}
+
+	ctx := context.Background()
+	rev1Key := SegmentKey{AssetID: 88, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	rev2Key := SegmentKey{AssetID: 88, MediaRevision: 2, ProfileHash: "1080p", Track: "video", Index: 0}
+
+	for _, local := range []*RingStore{localA, localB, localC} {
+		if err := local.Put(ctx, rev1Key, []byte("rev1-data")); err != nil {
+			t.Fatalf("local.Put rev1: %v", err)
+		}
+		if err := local.Put(ctx, rev2Key, []byte("rev2-data")); err != nil {
+			t.Fatalf("local.Put rev2: %v", err)
+		}
+	}
+
+	// DeletePrefix on peerA must invalidate rev1 on localA, localB, and localC without loop fan-out.
+	if err := peerA.DeletePrefix(ctx, 88, 1); err != nil {
+		t.Fatalf("peerA.DeletePrefix: %v", err)
+	}
+	if deletesA.Load() != 0 || deletesB.Load() != 1 || deletesC.Load() != 1 {
+		t.Fatalf("DELETE fan-out counts = (A=%d, B=%d, C=%d), want (0, 1, 1)",
+			deletesA.Load(), deletesB.Load(), deletesC.Load())
+	}
+
+	for name, local := range map[string]*RingStore{"A": localA, "B": localB, "C": localC} {
+		if _, err := local.Get(ctx, rev1Key); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("local%s still had rev1 after DeletePrefix: err=%v", name, err)
+		}
+		got, err := local.Get(ctx, rev2Key)
+		if err != nil || string(got) != "rev2-data" {
+			t.Fatalf("local%s rev2 damaged: got=%q err=%v", name, string(got), err)
+		}
+	}
+
+	// Unauthenticated DELETE must be rejected with 401.
+	unauthDel, _ := http.NewRequestWithContext(ctx, http.MethodDelete, srvB.URL+internalPrefixPath(88, 2), nil)
+	unauthResp, err := srvB.Client().Do(unauthDel)
+	if err != nil {
+		t.Fatalf("unauth DELETE: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth DELETE status = %d, want 401", unauthResp.StatusCode)
+	}
+	if got, err := localB.Get(ctx, rev2Key); err != nil || string(got) != "rev2-data" {
+		t.Fatalf("unauth DELETE modified localB rev2: got=%q err=%v", string(got), err)
+	}
+}
+
+

@@ -3575,3 +3575,166 @@ func TestRemoteWorkerRunnerPropagatesRequestID(t *testing.T) {
 	}
 }
 
+func TestRemoteWorkerRunnerStreamsLargeBurnSubtitleInBodyPreamble(t *testing.T) {
+	auth, err := workerwire.NewAuthenticator(bytes.Repeat([]byte("b"), 32))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	var assBuf bytes.Buffer
+	assBuf.WriteString("[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+	for i := 0; i < 2000; i++ {
+		fmt.Fprintf(&assBuf, "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Remote worker subtitle line %04d\n", i)
+	}
+	largeASS := assBuf.Bytes()
+	if len(largeASS) <= 100<<10 {
+		t.Fatalf("expected >100 KiB ASS payload, got %d", len(largeASS))
+	}
+	demuxPayload := []byte("MKV-DEMUX-WINDOW-BYTES")
+
+	type receivedReq struct {
+		headerLen int
+		job       workerwire.WindowJobHeader
+		subBytes  []byte
+		tailBytes []byte
+	}
+	var (
+		mu       sync.Mutex
+		received []receivedReq
+	)
+
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawSpec := r.Header.Get(HeaderJobSpec)
+		var hdr workerwire.WindowJobHeader
+		if err := json.Unmarshal([]byte(rawSpec), &hdr); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if !hdr.BurnSubtitleInBody {
+			http.Error(w, "expected BurnSubtitleInBody=true", http.StatusBadRequest)
+			return
+		}
+		if hdr.WindowSpec != nil && len(hdr.WindowSpec.BurnSubtitleData) > 0 {
+			http.Error(w, "BurnSubtitleData must not be inlined in header JSON", http.StatusBadRequest)
+			return
+		}
+		subBytes, err := workerwire.ReadBurnSubtitlePreamble(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		tailBytes, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		received = append(received, receivedReq{
+			headerLen: len(rawSpec),
+			job:       hdr,
+			subBytes:  subBytes,
+			tailBytes: tailBytes,
+		})
+		mu.Unlock()
+
+		w.WriteHeader(http.StatusOK)
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("seg0")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+	}))
+	defer workerSrv.Close()
+
+	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, time.Minute)
+	defer reg.Close()
+	if err := reg.Heartbeat(context.Background(), WorkerRecord{
+		WorkerID:     "worker-sub-1",
+		AdvertiseURL: workerSrv.URL,
+		Capabilities: ffmpeg.HardwareMatrix{
+			Backend: ffmpeg.BackendSoftware,
+			Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+		},
+		EncodeSlots: 2,
+		FreeSlots:   2,
+	}); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+
+	runner := &RemoteWorkerRunner{
+		Registry: reg,
+		Auth:     auth,
+		CallerID: "node-edge-1",
+		Client:   workerSrv.Client(),
+	}
+
+	// 1. demux_stream mode with >100 KiB ASS subtitle.
+	demuxReq := SegmentRequest{
+		SessionID:        701,
+		AssetID:          801,
+		MediaRevision:    1,
+		ProfileHash:      "1080p-sub",
+		Track:            "muxed",
+		SegmentIndex:     0,
+		GridDurationMS:   4000,
+		Mode:             ModeWindowCMAF,
+		DemuxInputFormat: "matroska",
+		DemuxWindowReader: func(context.Context, int64, int64) (io.ReadCloser, int64, error) {
+			return io.NopCloser(bytes.NewReader(demuxPayload)), 500, nil
+		},
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoCodec:       "h264",
+			AudioCodec:       "aac",
+			BurnSubtitlePath: "/tmp/node-local-should-be-cleared.ass",
+			BurnSubtitleData: largeASS,
+			BurnSubtitleExt:  ".ass",
+		},
+	}
+	if err := runner.RunStream(context.Background(), demuxReq, func(int, []byte) error { return nil }); err != nil {
+		t.Fatalf("RunStream(demux_stream): %v", err)
+	}
+
+	// 2. range_url mode with >100 KiB ASS subtitle.
+	rangeReq := SegmentRequest{
+		SessionID:      702,
+		AssetID:        802,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-sub",
+		Track:          "muxed",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+		SourceRangeURL: "http://edge.local/media/v1/assets/802/direct",
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoCodec:       "h264",
+			AudioCodec:       "aac",
+			BurnSubtitleData: largeASS,
+			BurnSubtitleExt:  ".ass",
+		},
+	}
+	if err := runner.RunStream(context.Background(), rangeReq, func(int, []byte) error { return nil }); err != nil {
+		t.Fatalf("RunStream(range_url): %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 2 {
+		t.Fatalf("received %d requests, want 2", len(received))
+	}
+	for i, rec := range received {
+		if rec.headerLen >= 64<<10 {
+			t.Fatalf("req[%d] X-Goby-Job-Spec len=%d exceeds 64 KiB cap", i, rec.headerLen)
+		}
+		if rec.job.WindowSpec.BurnSubtitlePath != "" {
+			t.Fatalf("req[%d] leaked local BurnSubtitlePath=%q", i, rec.job.WindowSpec.BurnSubtitlePath)
+		}
+		if !bytes.Equal(rec.subBytes, largeASS) {
+			t.Fatalf("req[%d] subtitle preamble mismatch (got %d bytes, want %d)", i, len(rec.subBytes), len(largeASS))
+		}
+	}
+	if !bytes.Equal(received[0].tailBytes, demuxPayload) {
+		t.Fatalf("demux_stream tail = %q, want %q", string(received[0].tailBytes), string(demuxPayload))
+	}
+	if len(received[1].tailBytes) != 0 {
+		t.Fatalf("range_url tail len = %d, want 0", len(received[1].tailBytes))
+	}
+}
+

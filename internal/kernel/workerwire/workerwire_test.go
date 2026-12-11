@@ -2,6 +2,7 @@ package workerwire
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 )
 
 func TestAuthenticatorAndSegmentFraming(t *testing.T) {
@@ -323,5 +326,68 @@ func TestVerifyRequestHeadersAndBoundedNonceEviction(t *testing.T) {
 	}
 	if total == 0 || total > nonceShards*nonceShardCap {
 		t.Fatalf("unexpected total cached nonces=%d", total)
+	}
+}
+
+func TestBurnSubtitlePreambleFraming(t *testing.T) {
+	subPayload := bytes.Repeat([]byte("Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Line\n"), 2500) // >125 KiB
+	demuxTail := []byte("MATROSKA-DEMUX-STREAM-PAYLOAD")
+
+	encoded, err := EncodeBurnSubtitlePreamble(subPayload)
+	if err != nil {
+		t.Fatalf("EncodeBurnSubtitlePreamble: %v", err)
+	}
+	if len(encoded) != 4+len(subPayload) {
+		t.Fatalf("encoded len = %d, want %d", len(encoded), 4+len(subPayload))
+	}
+
+	var wire bytes.Buffer
+	if err := WriteBurnSubtitlePreamble(&wire, subPayload); err != nil {
+		t.Fatalf("WriteBurnSubtitlePreamble: %v", err)
+	}
+	if !bytes.Equal(wire.Bytes(), encoded) {
+		t.Fatal("WriteBurnSubtitlePreamble output differs from EncodeBurnSubtitlePreamble")
+	}
+	wire.Write(demuxTail)
+
+	gotSub, err := ReadBurnSubtitlePreamble(&wire)
+	if err != nil {
+		t.Fatalf("ReadBurnSubtitlePreamble: %v", err)
+	}
+	if !bytes.Equal(gotSub, subPayload) {
+		t.Fatalf("decoded subtitle len=%d mismatch (want %d)", len(gotSub), len(subPayload))
+	}
+	gotTail, err := io.ReadAll(&wire)
+	if err != nil {
+		t.Fatalf("ReadAll trailing demux bytes: %v", err)
+	}
+	if !bytes.Equal(gotTail, demuxTail) {
+		t.Fatalf("trailing demux bytes = %q, want %q", string(gotTail), string(demuxTail))
+	}
+
+	// Empty payload round-trip.
+	emptyEncoded, err := EncodeBurnSubtitlePreamble(nil)
+	if err != nil {
+		t.Fatalf("EncodeBurnSubtitlePreamble(nil): %v", err)
+	}
+	gotEmpty, err := ReadBurnSubtitlePreamble(bytes.NewReader(emptyEncoded))
+	if err != nil || len(gotEmpty) != 0 {
+		t.Fatalf("ReadBurnSubtitlePreamble(empty) = (%d, %v), want (0, nil)", len(gotEmpty), err)
+	}
+
+	// Oversized payload (> 4 MiB) rejected on both encode and read.
+	oversized := make([]byte, ffmpeg.MaxInlineBurnSubtitleBytes+1)
+	if _, err := EncodeBurnSubtitlePreamble(oversized); !errors.Is(err, ErrBurnSubtitleTooLarge) {
+		t.Fatalf("EncodeBurnSubtitlePreamble(oversized) = %v, want ErrBurnSubtitleTooLarge", err)
+	}
+	var badHdr [4]byte
+	binary.BigEndian.PutUint32(badHdr[:], uint32(ffmpeg.MaxInlineBurnSubtitleBytes+1))
+	if _, err := ReadBurnSubtitlePreamble(bytes.NewReader(badHdr[:])); !errors.Is(err, ErrBurnSubtitleTooLarge) {
+		t.Fatalf("ReadBurnSubtitlePreamble(oversized) = %v, want ErrBurnSubtitleTooLarge", err)
+	}
+
+	// Truncated body rejected cleanly.
+	if _, err := ReadBurnSubtitlePreamble(bytes.NewReader(encoded[:len(encoded)-5])); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ReadBurnSubtitlePreamble(truncated) = %v, want io.ErrUnexpectedEOF", err)
 	}
 }

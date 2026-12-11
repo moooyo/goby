@@ -104,8 +104,15 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Resolve subtitle blobKey first and verify the object-bound HMAC BEFORE
-		// touching identity.GetUser to prevent pre-auth DB lookup amplification.
+		// Fast-reject malformed, unknown-epoch, and expired b1 tickets BEFORE any
+		// catalog or identity lookup to prevent pre-auth DB lookup amplification.
+		if !a.precheckBlobTicket(r) {
+			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+			return
+		}
+
+		// Resolve subtitle blobKey and verify the object-bound HMAC + revocation
+		// cache BEFORE touching identity.GetUser.
 		detail, err := a.catalog.GetDetail(r.Context(), catalog.UserAccess{AllLibraries: true}, itemID)
 		if err != nil {
 			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
@@ -226,6 +233,54 @@ func (a *Adapter) mintSubtitleBlobTicket(principal identity.Principal, blobKey s
 		return ""
 	}
 	return tok
+}
+
+// precheckBlobTicket validates b1 blob-ticket syntax, key-epoch membership, and
+// expiry via MediaPlane strictly before any catalog or identity lookup. Because
+// b1 tickets bind their 128-bit HMAC to the full target BlobKey while carrying
+// only an 8-char prefix in the token, full MAC and revocation verification runs
+// immediately after resolving the target BlobKey.
+func (a *Adapter) precheckBlobTicket(r *http.Request) bool {
+	if a.mediaPlane == nil || r == nil || r.URL == nil {
+		return false
+	}
+	tok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam)
+	if tok == "" {
+		return false
+	}
+	blobPrefix, ok := extractBlobTicketPrefix(tok)
+	if !ok {
+		return false
+	}
+	// Pick a valid probe key whose prefix is guaranteed to differ from
+	// blobPrefix so VerifyBlob runs full syntax, strict base64, live key-epoch,
+	// and clock-expiry checks and returns ErrScopeMismatch (mediaplane.ErrForbidden)
+	// only when all pre-MAC checks succeed.
+	probeKey := "a"
+	if blobPrefix == "a" {
+		probeKey = "b"
+	}
+	_, err := a.mediaPlane.AuthorizeBlobRequest(r, probeKey)
+	return errors.Is(err, mediaplane.ErrForbidden)
+}
+
+func extractBlobTicketPrefix(tok string) (string, bool) {
+	rest, ok := strings.CutPrefix(tok, "b1.")
+	if !ok {
+		return "", false
+	}
+	// b1.<epoch>.<userID>.<sessionID>.<policyVer>.<expUnix>.<blobPrefix8>.<mac22>
+	for range 5 {
+		_, rest, ok = strings.Cut(rest, ".")
+		if !ok {
+			return "", false
+		}
+	}
+	prefix, mac, ok := strings.Cut(rest, ".")
+	if !ok || prefix == "" || len(prefix) > 8 || mac == "" || strings.IndexByte(mac, '.') >= 0 {
+		return "", false
+	}
+	return prefix, true
 }
 
 func (a *Adapter) readBlobBytes(ctx context.Context, blobKey string) ([]byte, error) {

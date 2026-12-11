@@ -25,10 +25,14 @@ type MKVWindowSpan struct {
 	EndOffset   int64
 }
 
-// ResolveMKVWindowSpan computes the keyframe-aligned cue and byte span covering
-// [startMS, endMS) on an indexed MKV MultiAudioIndex. When endMS <= 0, the span
-// extends through the end of the Segment's media clusters.
+// ResolveMKVWindowSpan computes the keyframe-aligned cue and byte span covering [startMS, endMS).
 func ResolveMKVWindowSpan(idx *MultiAudioIndex, startMS, endMS int64) (MKVWindowSpan, error) {
+	return ResolveMKVWindowSpanWithExtraCues(idx, startMS, endMS, 0)
+}
+
+// ResolveMKVWindowSpanWithExtraCues computes the cue/byte span for [startMS, endMS),
+// backing up by up to extraLeadingCues preceding CuePoints (clamped to 0) for subtitle burn-in.
+func ResolveMKVWindowSpanWithExtraCues(idx *MultiAudioIndex, startMS, endMS int64, extraLeadingCues int) (MKVWindowSpan, error) {
 	if idx == nil || idx.Container != "mkv" || idx.mkv == nil {
 		return MKVWindowSpan{}, ErrFallback{Reason: "mkv_not_indexed"}
 	}
@@ -39,59 +43,38 @@ func ResolveMKVWindowSpan(idx *MultiAudioIndex, startMS, endMS int64) (MKVWindow
 	if len(m.rawHeader) == 0 {
 		return MKVWindowSpan{}, ErrFallback{Reason: "mkv_missing_raw_header"}
 	}
-	if startMS < 0 {
-		startMS = 0
-	}
+	startMS = max(startMS, 0)
+	extraLeadingCues = max(extraLeadingCues, 0)
 
-	// Select the last cue whose timeMS <= startMS (clamped to cue 0).
-	startCue := sort.Search(len(m.cues), func(i int) bool {
-		return m.cues[i].timeMS > startMS
-	}) - 1
-	if startCue < 0 {
-		startCue = 0
-	}
+	startCue := max(sort.Search(len(m.cues), func(i int) bool { return m.cues[i].timeMS > startMS })-1-extraLeadingCues, 0)
 
 	endCue := len(m.cues)
 	if endMS > 0 {
-		cand := sort.Search(len(m.cues), func(i int) bool {
-			return m.cues[i].timeMS >= endMS
-		})
-		if cand <= startCue {
-			cand = startCue + 1
-		}
+		cand := max(sort.Search(len(m.cues), func(i int) bool { return m.cues[i].timeMS >= endMS }), startCue+1)
 		if cand < len(m.cues) {
 			endCue = cand
 		}
 	}
 
 	actualStartMS := m.cues[startCue].timeMS
-	preRollMS := startMS - actualStartMS
-	if preRollMS < 0 {
-		preRollMS = 0
-	}
-	startOff := m.cues[startCue].clusterOffset
-	endOff := m.segEndOffset
+	preRollMS := max(startMS-actualStartMS, 0)
+	startOff, endOff := m.cues[startCue].clusterOffset, m.segEndOffset
 	if endCue < len(m.cues) {
 		endOff = m.cues[endCue].clusterOffset
 	}
 	return MKVWindowSpan{
-		StartCue:    startCue,
-		EndCue:      endCue,
-		StartMS:     actualStartMS,
-		PreRollMS:   preRollMS,
-		StartOffset: startOff,
-		EndOffset:   endOff,
+		StartCue: startCue, EndCue: endCue, StartMS: actualStartMS,
+		PreRollMS: preRollMS, StartOffset: startOff, EndOffset: endOff,
 	}, nil
 }
 
-// WriteMKVRawWindow writes a valid, self-contained Matroska stream to w
-// containing the raw EBML Header + unknown-size Segment + Info + Tracks from
-// idx followed by the exact raw Cluster byte ranges covering [startMS, endMS)
-// (aligned backward to the preceding keyframe CuePoint for decode pre-roll).
-// When endMS <= 0, clusters are written through the end of the media clusters.
-// Zero re-muxing is performed so TrueHD, DTS-HD, PCM, Vorbis, MP3, PGS, VobSub,
-// and ASS tracks are preserved verbatim at their original container indices.
+// WriteMKVRawWindow writes a self-contained Matroska stream (raw header + Cluster spans) for [startMS, endMS).
 func WriteMKVRawWindow(ctx context.Context, r io.ReaderAt, idx *MultiAudioIndex, startMS, endMS int64, w io.Writer) error {
+	return WriteMKVRawWindowWithExtraCues(ctx, r, idx, startMS, endMS, 0, w)
+}
+
+// WriteMKVRawWindowWithExtraCues writes a self-contained Matroska stream backing up extraLeadingCues CuePoints.
+func WriteMKVRawWindowWithExtraCues(ctx context.Context, r io.ReaderAt, idx *MultiAudioIndex, startMS, endMS int64, extraLeadingCues int, w io.Writer) error {
 	if r == nil || w == nil {
 		return ErrFallback{Reason: "nil_index_or_reader"}
 	}
@@ -102,7 +85,7 @@ func WriteMKVRawWindow(ctx context.Context, r io.ReaderAt, idx *MultiAudioIndex,
 		return err
 	}
 
-	span, err := ResolveMKVWindowSpan(idx, startMS, endMS)
+	span, err := ResolveMKVWindowSpanWithExtraCues(idx, startMS, endMS, extraLeadingCues)
 	if err != nil {
 		return err
 	}

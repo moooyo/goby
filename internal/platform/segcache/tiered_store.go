@@ -21,13 +21,27 @@ const (
 	defaultS3UploadWorkers   = 4
 	defaultS3UploadTimeout   = 30 * time.Second
 	deletePrefixBatchSize    = 500
+	maxDeletedPrefixEntries  = 1024
+	deletedPrefixRetention   = time.Minute
 )
 
 var _ Store = (*TieredStore)(nil)
 
+type prefixKey struct {
+	assetID       int64
+	mediaRevision int32
+}
+
+type deletedPrefixRecord struct {
+	gen       uint64
+	deletedAt time.Time
+}
+
 type tieredUploadTask struct {
 	key    SegmentKey
 	keyStr string
+	prefix prefixKey
+	gen    uint64
 	data   []byte
 }
 
@@ -41,14 +55,16 @@ type TieredStore struct {
 	s3     *s3client.Client
 	prefix string
 
-	uploadCh      chan tieredUploadTask
-	pendingMu     sync.Mutex
-	pending       map[string]struct{}
-	uploadPending int64
-	uploadIdleCh  chan struct{}
-	closed        atomic.Bool
-	closeOnce     sync.Once
-	workerWG      sync.WaitGroup
+	uploadCh        chan tieredUploadTask
+	pendingMu       sync.Mutex
+	gen             uint64
+	deletedPrefixes map[prefixKey]deletedPrefixRecord
+	pending         map[string]struct{}
+	uploadPending   int64
+	uploadIdleCh    chan struct{}
+	closed          atomic.Bool
+	closeOnce       sync.Once
+	workerWG        sync.WaitGroup
 
 	l2Hits   atomic.Int64
 	l2Writes atomic.Int64
@@ -70,12 +86,13 @@ func NewTieredStore(l1 *RingStore, s3 *s3client.Client, prefix string) (*TieredS
 	idleCh := make(chan struct{})
 	close(idleCh)
 	st := &TieredStore{
-		l1:           l1,
-		s3:           s3,
-		prefix:       strings.Trim(strings.TrimSpace(prefix), "/"),
-		uploadCh:     make(chan tieredUploadTask, defaultS3UploadQueueSize),
-		pending:      make(map[string]struct{}, defaultS3UploadQueueSize),
-		uploadIdleCh: idleCh,
+		l1:              l1,
+		s3:              s3,
+		prefix:          strings.Trim(strings.TrimSpace(prefix), "/"),
+		uploadCh:        make(chan tieredUploadTask, defaultS3UploadQueueSize),
+		deletedPrefixes: make(map[prefixKey]deletedPrefixRecord),
+		pending:         make(map[string]struct{}, defaultS3UploadQueueSize),
+		uploadIdleCh:    idleCh,
 	}
 	for i := 0; i < defaultS3UploadWorkers; i++ {
 		st.workerWG.Add(1)
@@ -108,10 +125,11 @@ func (s *TieredStore) Put(ctx context.Context, key SegmentKey, data []byte) erro
 	if len(data) == 0 {
 		return errors.New("segcache: empty segment")
 	}
+	gen := s.nextGen()
 	if err := s.l1.Put(ctx, key, data); err != nil {
 		return err
 	}
-	s.enqueueL2Upload(key, data)
+	s.enqueueL2Upload(key, data, gen)
 	return nil
 }
 
@@ -127,11 +145,12 @@ func (s *TieredStore) GetOrCompute(ctx context.Context, key SegmentKey, compute 
 		if err := computeCtx.Err(); err != nil {
 			return nil, err
 		}
+		gen := s.nextGen()
 		data, err := compute(computeCtx)
 		if err != nil || len(data) == 0 {
 			return data, err
 		}
-		s.enqueueL2Upload(key, data)
+		s.enqueueL2Upload(key, data, gen)
 		return data, nil
 	})
 }
@@ -180,8 +199,12 @@ func (s *TieredStore) Close() error {
 
 // DeletePrefix deletes all segments for (assetID, mediaRevision) from both L1
 // and L2 S3 under <prefix>/segments/a<assetID>/r<mediaRev>/ in bounded batches
-// instead of buffering all keys in memory first.
+// instead of buffering all keys in memory first. It also advances the prefix
+// deletion generation so queued async uploads are skipped and any in-flight S3
+// upload that finishes after DeletePrefix is immediately removed instead of
+// resurrecting deleted objects.
 func (s *TieredStore) DeletePrefix(ctx context.Context, assetID int64, mediaRevision int32) error {
+	s.recordDeletePrefix(assetID, mediaRevision)
 	l1Err := s.l1.DeletePrefix(ctx, assetID, mediaRevision)
 
 	prefix := s.objectPrefix(assetID, mediaRevision)
@@ -220,13 +243,62 @@ func (s *TieredStore) Stats() Stats {
 	return st
 }
 
-func (s *TieredStore) enqueueL2Upload(key SegmentKey, data []byte) {
+func (s *TieredStore) nextGen() uint64 {
+	s.pendingMu.Lock()
+	s.gen++
+	g := s.gen
+	s.pendingMu.Unlock()
+	return g
+}
+
+func (s *TieredStore) isDeletedLocked(pk prefixKey, taskGen uint64) bool {
+	rec, ok := s.deletedPrefixes[pk]
+	return ok && rec.gen > taskGen
+}
+
+func (s *TieredStore) recordDeletePrefix(assetID int64, mediaRevision int32) {
+	pk := prefixKey{assetID: assetID, mediaRevision: mediaRevision}
+	now := time.Now()
+
+	s.pendingMu.Lock()
+	s.gen++
+	s.deletedPrefixes[pk] = deletedPrefixRecord{gen: s.gen, deletedAt: now}
+	s.pruneDeletedPrefixesLocked(now)
+	s.pendingMu.Unlock()
+}
+
+func (s *TieredStore) pruneDeletedPrefixesLocked(now time.Time) {
+	if s.uploadPending != 0 || len(s.deletedPrefixes) <= maxDeletedPrefixEntries {
+		return
+	}
+	for pk, rec := range s.deletedPrefixes {
+		if now.Sub(rec.deletedAt) > deletedPrefixRetention {
+			delete(s.deletedPrefixes, pk)
+		}
+	}
+}
+
+func (s *TieredStore) finishUploadLocked(keyStr string) {
+	delete(s.pending, keyStr)
+	s.uploadPending--
+	if s.uploadPending == 0 {
+		close(s.uploadIdleCh)
+		s.pruneDeletedPrefixesLocked(time.Now())
+	}
+}
+
+func (s *TieredStore) enqueueL2Upload(key SegmentKey, data []byte, gen uint64) {
 	if s.closed.Load() || len(data) == 0 {
 		return
 	}
 	k := key.String()
+	pk := prefixKey{assetID: key.AssetID, mediaRevision: key.MediaRevision}
 	s.pendingMu.Lock()
 	if s.closed.Load() {
+		s.pendingMu.Unlock()
+		return
+	}
+	if s.isDeletedLocked(pk, gen) {
 		s.pendingMu.Unlock()
 		return
 	}
@@ -236,7 +308,7 @@ func (s *TieredStore) enqueueL2Upload(key SegmentKey, data []byte) {
 	}
 	cp := make([]byte, len(data))
 	copy(cp, data)
-	task := tieredUploadTask{key: key, keyStr: k, data: cp}
+	task := tieredUploadTask{key: key, keyStr: k, prefix: pk, gen: gen, data: cp}
 	select {
 	case s.uploadCh <- task:
 		s.pending[k] = struct{}{}
@@ -253,16 +325,30 @@ func (s *TieredStore) enqueueL2Upload(key SegmentKey, data []byte) {
 func (s *TieredStore) runUploadWorker() {
 	defer s.workerWG.Done()
 	for task := range s.uploadCh {
+		s.pendingMu.Lock()
+		if s.isDeletedLocked(task.prefix, task.gen) {
+			s.finishUploadLocked(task.keyStr)
+			s.pendingMu.Unlock()
+			continue
+		}
+		s.pendingMu.Unlock()
+
 		upCtx, cancel := context.WithTimeout(context.Background(), defaultS3UploadTimeout)
 		_ = s.putToL2(upCtx, task.key, task.data)
 		cancel()
 
 		s.pendingMu.Lock()
-		delete(s.pending, task.keyStr)
-		s.uploadPending--
-		if s.uploadPending == 0 {
-			close(s.uploadIdleCh)
+		deletedDuringUpload := s.isDeletedLocked(task.prefix, task.gen)
+		s.pendingMu.Unlock()
+
+		if deletedDuringUpload {
+			delCtx, delCancel := context.WithTimeout(context.Background(), defaultS3UploadTimeout)
+			_ = s.s3.DeleteObjects(delCtx, []string{s.objectKey(task.key)})
+			delCancel()
 		}
+
+		s.pendingMu.Lock()
+		s.finishUploadLocked(task.keyStr)
 		s.pendingMu.Unlock()
 	}
 }

@@ -178,7 +178,7 @@ func buildHelperJobStartPayload(job workerwire.WindowJobHeader, hw ffmpeg.Hardwa
 			PreserveHDR:      s.PreserveHDR,
 			TargetCodec:      s.VideoCodec,
 			TargetBitDepth:   s.TargetBitDepth,
-			BurnSubtitle:     s.BurnSubtitlePath != "" || strings.TrimSpace(s.BurnSubtitleCodec) != "",
+			BurnSubtitle:     s.BurnSubtitlePath != "" || len(s.BurnSubtitleData) > 0 || strings.TrimSpace(s.BurnSubtitleCodec) != "",
 		})
 
 		gridMS := s.GridDurationMS
@@ -272,7 +272,7 @@ func extractArgValue(args []string, flag string) string {
 func helperSupportsJob(job workerwire.WindowJobHeader, hw ffmpeg.HardwareMatrix, ready *helperwire.ReadyPayload) bool {
 	if job.Mode == modeWindowCMAF && job.WindowSpec != nil {
 		s := job.WindowSpec
-		if s.BurnSubtitlePath != "" || strings.TrimSpace(s.BurnSubtitleCodec) != "" {
+		if s.BurnSubtitlePath != "" || len(s.BurnSubtitleData) > 0 || strings.TrimSpace(s.BurnSubtitleCodec) != "" {
 			return false
 		}
 	}

@@ -836,3 +836,106 @@ func TestTieredStoreAsyncWriteThroughDoesNotBlockPut(t *testing.T) {
 	}
 }
 
+func TestTieredStoreDeletePrefixPreventsAsyncUploadResurrection(t *testing.T) {
+	fakeS3, _ := newFakeS3Server(50)
+
+	// Gate S3 PUTs for asset 700 rev 1 so we can deterministically exercise:
+	// 1) An in-flight S3 PUT blocked while DeletePrefix runs (and completing after DeletePrefix returns)
+	// 2) Queued uploads waiting behind occupied workers when DeletePrefix runs
+	// 3) A fresh Put after DeletePrefix which must succeed normally
+	inFlightStarted := make(chan struct{}, defaultS3UploadWorkers)
+	releaseBlockedPut := make(chan struct{})
+	var blockPuts atomic.Bool
+	blockPuts.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && blockPuts.Load() && strings.Contains(r.URL.Path, "/a700/r1/") {
+			select {
+			case inFlightStarted <- struct{}{}:
+			default:
+			}
+			// Intentionally ignore r.Context().Done() to simulate an S3 server that
+			// finishes committing an in-flight PUT even after client cancellation.
+			<-releaseBlockedPut
+		}
+		fakeS3.serveHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	store, err := NewTieredStore(nil, newTestS3Client(t, srv.URL), "resurrect")
+	if err != nil {
+		t.Fatalf("NewTieredStore: %v", err)
+	}
+	defer func() {
+		select {
+		case <-releaseBlockedPut:
+		default:
+			close(releaseBlockedPut)
+		}
+		_ = store.Close()
+	}()
+
+	ctx := context.Background()
+
+	// Saturate all upload workers with blocked in-flight PUTs AND enqueue extra tasks behind them.
+	totalKeys := defaultS3UploadWorkers + 8
+	keys := make([]SegmentKey, 0, totalKeys)
+	for i := 0; i < totalKeys; i++ {
+		k := SegmentKey{AssetID: 700, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: i}
+		keys = append(keys, k)
+		if err := store.Put(ctx, k, []byte("stale-segment-"+strconv.Itoa(i))); err != nil {
+			t.Fatalf("Put %d: %v", i, err)
+		}
+	}
+
+	// Wait until all workers are actively blocked inside S3 PUTs.
+	for i := 0; i < defaultS3UploadWorkers; i++ {
+		select {
+		case <-inFlightStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for worker %d to enter S3 PUT", i)
+		}
+	}
+
+	// Run DeletePrefix while 4 PUTs are in flight and 8 are still queued in uploadCh.
+	if err := store.DeletePrefix(ctx, 700, 1); err != nil {
+		t.Fatalf("DeletePrefix: %v", err)
+	}
+
+	// Release the blocked in-flight PUTs and wait for all workers to drain.
+	close(releaseBlockedPut)
+	if err := store.WaitUploads(ctx); err != nil {
+		t.Fatalf("WaitUploads: %v", err)
+	}
+
+	// Zero objects for (700, 1) may remain resurrected in S3, and queued tasks must have been skipped.
+	if gotKeys := fakeS3.keys(); len(gotKeys) != 0 {
+		t.Fatalf("resurrected S3 objects found after DeletePrefix: %v", gotKeys)
+	}
+	if gotPuts := fakeS3.puts.Load(); gotPuts > int64(defaultS3UploadWorkers) {
+		t.Fatalf("expected queued uploads to be skipped after DeletePrefix, got %d S3 PUTs (workers=%d)",
+			gotPuts, defaultS3UploadWorkers)
+	}
+	for _, k := range keys {
+		if _, err := store.Get(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("store.Get(%s) after DeletePrefix = %v, want ErrNotFound", k.String(), err)
+		}
+	}
+
+	// A new Put for the same prefix AFTER DeletePrefix must upload cleanly to S3.
+	blockPuts.Store(false)
+	freshKey := SegmentKey{AssetID: 700, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 99}
+	freshData := []byte("fresh-post-delete-segment")
+	if err := store.Put(ctx, freshKey, freshData); err != nil {
+		t.Fatalf("fresh Put: %v", err)
+	}
+	if err := store.WaitUploads(ctx); err != nil {
+		t.Fatalf("WaitUploads fresh: %v", err)
+	}
+	wantObj := "resurrect/segments/a700/r1/" + freshKey.String() + ".m4s"
+	if gotKeys := fakeS3.keys(); len(gotKeys) != 1 || gotKeys[0] != wantObj {
+		t.Fatalf("fresh Put S3 keys = %v, want [%s]", gotKeys, wantObj)
+	}
+}
+
+

@@ -54,11 +54,12 @@ const (
 )
 
 var (
-	ErrUnauthorized   = errors.New("workerwire: unauthorized")
-	ErrClockSkew      = errors.New("workerwire: timestamp outside skew window")
-	ErrReplayDetected = errors.New("workerwire: nonce replay detected")
-	ErrFrameTooLarge  = errors.New("workerwire: frame exceeds max size")
-	ErrWeakSecret     = errors.New("workerwire: shared secret must be at least 32 bytes")
+	ErrUnauthorized         = errors.New("workerwire: unauthorized")
+	ErrClockSkew            = errors.New("workerwire: timestamp outside skew window")
+	ErrReplayDetected       = errors.New("workerwire: nonce replay detected")
+	ErrFrameTooLarge        = errors.New("workerwire: frame exceeds max size")
+	ErrWeakSecret           = errors.New("workerwire: shared secret must be at least 32 bytes")
+	ErrBurnSubtitleTooLarge = errors.New("workerwire: burn subtitle preamble exceeds max size")
 )
 
 // RegisterRequest advertises a stateless goby-worker node and its real probed
@@ -81,18 +82,23 @@ type SegmentWindow struct {
 
 // WindowJobHeader is JSON-encoded into the X-Goby-Job-Spec header when
 // streaming a Demux-at-Edge chunk (or fallback Range URL) to a remote worker.
+// When BurnSubtitleInBody is true, the HTTP request body begins with a
+// length-prefixed binary burn-in subtitle preamble (EncodeBurnSubtitlePreamble)
+// followed immediately by the demux stream bytes (if InputMode == "demux_stream").
 type WindowJobHeader struct {
-	JobID            string                      `json:"job_id"`
-	StreamKey        string                      `json:"stream_key,omitempty"`
-	Mode             string                      `json:"mode"`       // "window_cmaf" | "audio_cmaf"
-	InputMode        string                      `json:"input_mode"` // "demux_stream" | "range_url"
-	DemuxInputFormat string                      `json:"demux_input_format,omitempty"`
-	SourceRangeURL   string                      `json:"source_range_url,omitempty"`
-	StartSegment     int                         `json:"start_segment"`
-	WindowSegments   int                         `json:"window_segments"`
-	WindowSpec       *ffmpeg.WindowTranscodeSpec `json:"window_spec,omitempty"`
-	AudioSpec        *ffmpeg.AudioTranscodeSpec  `json:"audio_spec,omitempty"`
-	SegmentSchedule  []SegmentWindow             `json:"segment_schedule,omitempty"`
+	JobID              string                      `json:"job_id"`
+	StreamKey          string                      `json:"stream_key,omitempty"`
+	Mode               string                      `json:"mode"`       // "window_cmaf" | "audio_cmaf"
+	InputMode          string                      `json:"input_mode"` // "demux_stream" | "range_url"
+	DemuxInputFormat   string                      `json:"demux_input_format,omitempty"`
+	SourceRangeURL     string                      `json:"source_range_url,omitempty"`
+	StartSegment       int                         `json:"start_segment"`
+	WindowSegments     int                         `json:"window_segments"`
+	WindowSpec         *ffmpeg.WindowTranscodeSpec `json:"window_spec,omitempty"`
+	AudioSpec          *ffmpeg.AudioTranscodeSpec  `json:"audio_spec,omitempty"`
+	SegmentSchedule    []SegmentWindow             `json:"segment_schedule,omitempty"`
+	BurnSubtitleInBody bool                        `json:"burn_subtitle_in_body,omitempty"`
+	BurnSubtitleSHA256 string                      `json:"burn_subtitle_sha256,omitempty"`
 }
 
 // KeyRing holds one active HMAC signing secret and optional previous verification
@@ -478,4 +484,61 @@ func ReadSegmentFrame(r io.Reader) (SegmentFrame, error) {
 		}
 	}
 	return SegmentFrame{Index: idx, Flags: flags, Data: buf}, nil
+}
+
+// EncodeBurnSubtitlePreamble encodes raw inline burn-in subtitle bytes into a
+// length-prefixed binary body preamble: [4-byte big-endian uint32 length][bytes].
+// Payloads larger than ffmpeg.MaxInlineBurnSubtitleBytes (4 MiB) are rejected.
+func EncodeBurnSubtitlePreamble(data []byte) ([]byte, error) {
+	if len(data) > ffmpeg.MaxInlineBurnSubtitleBytes {
+		return nil, fmt.Errorf("%w: %d > %d", ErrBurnSubtitleTooLarge, len(data), ffmpeg.MaxInlineBurnSubtitleBytes)
+	}
+	out := make([]byte, 4+len(data))
+	binary.BigEndian.PutUint32(out[0:4], uint32(len(data)))
+	copy(out[4:], data)
+	return out, nil
+}
+
+// WriteBurnSubtitlePreamble writes a length-prefixed inline burn-in subtitle
+// preamble [4-byte big-endian uint32 length][bytes] to w.
+func WriteBurnSubtitlePreamble(w io.Writer, data []byte) error {
+	if len(data) > ffmpeg.MaxInlineBurnSubtitleBytes {
+		return fmt.Errorf("%w: %d > %d", ErrBurnSubtitleTooLarge, len(data), ffmpeg.MaxInlineBurnSubtitleBytes)
+	}
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	_, err := w.Write(data)
+	return err
+}
+
+// ReadBurnSubtitlePreamble reads a length-prefixed inline burn-in subtitle
+// preamble [4-byte big-endian uint32 length][bytes] from r, enforcing the
+// ffmpeg.MaxInlineBurnSubtitleBytes (4 MiB) cap and leaving r positioned at the
+// first byte following the subtitle payload.
+func ReadBurnSubtitlePreamble(r io.Reader) ([]byte, error) {
+	if r == nil {
+		return nil, io.ErrUnexpectedEOF
+	}
+	var hdr [4]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	length := binary.BigEndian.Uint32(hdr[:])
+	if length > ffmpeg.MaxInlineBurnSubtitleBytes {
+		return nil, fmt.Errorf("%w: %d > %d", ErrBurnSubtitleTooLarge, length, ffmpeg.MaxInlineBurnSubtitleBytes)
+	}
+	if length == 0 {
+		return nil, nil
+	}
+	buf := make([]byte, length)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
 }

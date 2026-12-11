@@ -3013,9 +3013,16 @@ func (s *Service) attachDemuxWindowReader(
 		return
 	}
 	if cached.index.Container == "mkv" && cached.index.HasMKVRawHeader() {
+		extraLeadingCues := 0
+		if needsEmbeddedSub {
+			// Back up one additional CuePoint so embedded subtitle cues that began
+			// before the immediately preceding keyframe cluster and span into the
+			// window are preserved for burn-in.
+			extraLeadingCues = 1
+		}
 		req.DemuxInputFormat = "matroska"
 		req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, int64, error) {
-			return s.streamMKVRawWindow(readCtx, asset, backend, cached, winStartMS, winMS)
+			return s.streamMKVRawWindow(readCtx, asset, backend, cached, winStartMS, winMS, extraLeadingCues)
 		}
 		return
 	}
@@ -3117,7 +3124,7 @@ func (s *Service) openDemuxWindowStream(
 		return nil, 0, err
 	}
 	if cached.index.Container == "mkv" && cached.index.HasMKVRawHeader() {
-		return s.streamMKVRawWindow(ctx, asset, backend, cached, startMS, windowMS)
+		return s.streamMKVRawWindow(ctx, asset, backend, cached, startMS, windowMS, 0)
 	}
 	if cached.index.VideoTrack == nil || len(cached.segments) == 0 {
 		return nil, 0, ErrTrackNotFound
@@ -3138,6 +3145,7 @@ func (s *Service) streamMKVRawWindow(
 	backend storage.Backend,
 	cached *cachedMediaIndex,
 	startMS, windowMS int64,
+	extraLeadingCues int,
 ) (io.ReadCloser, int64, error) {
 	if cached == nil || cached.index == nil || !cached.index.HasMKVRawHeader() {
 		return nil, 0, ErrInvalidSegment
@@ -3146,7 +3154,7 @@ func (s *Service) streamMKVRawWindow(
 	if windowMS > 0 {
 		endMS = startMS + windowMS
 	}
-	span, err := cmaf.ResolveMKVWindowSpan(cached.index, startMS, endMS)
+	span, err := cmaf.ResolveMKVWindowSpanWithExtraCues(cached.index, startMS, endMS, extraLeadingCues)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -3181,7 +3189,7 @@ func (s *Service) streamMKVRawWindow(
 		defer close(done)
 		defer closeRA()
 
-		if wErr := cmaf.WriteMKVRawWindow(ctx, ra, cached.index, startMS, endMS, pw); wErr != nil {
+		if wErr := cmaf.WriteMKVRawWindowWithExtraCues(ctx, ra, cached.index, startMS, endMS, extraLeadingCues, pw); wErr != nil {
 			_ = pw.CloseWithError(wErr)
 			return
 		}

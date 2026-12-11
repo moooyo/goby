@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,16 +17,21 @@ import (
 )
 
 const (
-	pgNotifyChannel        = "goby_bus"
-	maxPGPayload           = 7500
-	catchUpBatchSize       = 500
-	outboxCleanupInterval  = 5 * time.Minute
-	outboxCleanupLockKey   = int64(0x676f6279_6576636c) // "gobyevcl"
-	pgCodeUndefinedTable   = "42P01"
-	defaultGapGraceWindow  = 30 * time.Second
-	defaultGapRetryDelay   = 150 * time.Millisecond
-	defaultGapPollInterval = 1 * time.Second
-	defaultMaxSeenWindow   = 8192
+	pgNotifyChannel             = "goby_bus"
+	maxPGPayload                = 7500
+	notifyBatchSize             = 256
+	catchUpBatchSize            = 500
+	defaultNotifyDebounce       = 5 * time.Millisecond
+	outboxCleanupInterval       = 5 * time.Minute
+	outboxCleanupBatchSize      = 5000
+	outboxRetention             = 1 * time.Hour
+	outboxCleanupDeadlineMargin = 1 * time.Second
+	outboxCleanupLockKey        = int64(0x676f6279_6576636c) // "gobyevcl"
+	pgCodeUndefinedTable        = "42P01"
+	defaultGapGraceWindow       = 30 * time.Second
+	defaultGapRetryDelay        = 150 * time.Millisecond
+	defaultGapPollInterval      = 1 * time.Second
+	defaultMaxSeenWindow        = 8192
 )
 
 var maxTimestampForSizeCheck = time.Date(2026, 12, 31, 23, 59, 59, 999999999, time.UTC)
@@ -252,6 +258,22 @@ func (t *seqTracker) GapRange() (minGap, maxGap int64, ok bool) {
 	return minGap, maxGap, true
 }
 
+// GapSeqs returns a sorted snapshot of all currently open gap sequence numbers.
+func (t *seqTracker) GapSeqs() []int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if len(t.gaps) == 0 {
+		return nil
+	}
+	seqs := make([]int64, 0, len(t.gaps))
+	for seq := range t.gaps {
+		seqs = append(seqs, seq)
+	}
+	slices.Sort(seqs)
+	return seqs
+}
+
 func (t *seqTracker) HasGaps() bool {
 	t.mu.Lock()
 	has := len(t.gaps) > 0
@@ -296,17 +318,25 @@ type PGBus struct {
 	tracker seqTracker
 	seeded  atomic.Bool
 
-	gapCh           chan struct{}
-	gapRetryDelay   time.Duration
-	gapPollInterval time.Duration
+	notifyCh         chan struct{}
+	notifyDebounce   time.Duration
+	notifyLoopActive atomic.Bool
+	pendingNotifySeq atomic.Int64
+	pendingGapHint   atomic.Bool
+
+	gapCh            chan struct{}
+	gapRetryDelay    time.Duration
+	gapPollInterval  time.Duration
+	cleanupBatchSize int
 
 	// Test hooks for deterministic in-process verification without a live PG socket.
-	fetchRangeFn   func(ctx context.Context, afterSeq, maxSeq int64) ([]Event, error)
-	fetchBySeqFn   func(ctx context.Context, seq int64) (Event, bool, error)
-	fetchCatchUpFn func(ctx context.Context, afterSeq int64) ([]Event, error)
-	fetchMinSeqFn  func(ctx context.Context) (int64, error)
-	execNotifyFn   func(ctx context.Context, channel, payload string) error
-	insertOutboxFn func(ctx context.Context, topic Topic, nodeID, payloadJSON string) (int64, time.Time, error)
+	fetchRangeFn        func(ctx context.Context, afterSeq, maxSeq int64) ([]Event, error)
+	fetchBySeqsFn       func(ctx context.Context, seqs []int64) ([]Event, error)
+	fetchCatchUpFn      func(ctx context.Context, afterSeq int64) ([]Event, error)
+	fetchMinSeqFn       func(ctx context.Context) (int64, error)
+	execNotifyFn        func(ctx context.Context, channel, payload string) error
+	insertOutboxFn      func(ctx context.Context, topic Topic, nodeID, payloadJSON string) (int64, time.Time, error)
+	deleteOutboxBatchFn func(ctx context.Context, cutoff time.Time, limit int) (int64, error)
 
 	startMu sync.Mutex
 	started bool
@@ -328,6 +358,8 @@ func NewPGBusDeferred(pool *pgxpool.Pool, nodeID string) (*PGBus, error) {
 		pool:            pool,
 		nodeID:          nodeID,
 		local:           NewMemoryBus(nodeID),
+		notifyCh:        make(chan struct{}, 1),
+		notifyDebounce:  defaultNotifyDebounce,
 		gapCh:           make(chan struct{}, 1),
 		gapRetryDelay:   defaultGapRetryDelay,
 		gapPollInterval: defaultGapPollInterval,
@@ -416,11 +448,19 @@ func (b *PGBus) startLoops() {
 }
 
 func (b *PGBus) startLoopsLocked() {
+	if b.notifyCh == nil {
+		b.notifyCh = make(chan struct{}, 1)
+	}
+	if b.gapCh == nil {
+		b.gapCh = make(chan struct{}, 1)
+	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	b.cancel = cancel
 	b.started = true
-	b.wg.Add(3)
+	b.notifyLoopActive.Store(true)
+	b.wg.Add(4)
 	go b.listenLoop(runCtx)
+	go b.notifyFetchLoop(runCtx)
 	go b.gapFillLoop(runCtx)
 	go b.cleanupLoop(runCtx)
 }
@@ -641,6 +681,28 @@ func (b *PGBus) signalGapFill() {
 	}
 }
 
+func (b *PGBus) signalNotifyFetch() {
+	if b.notifyCh == nil {
+		return
+	}
+	select {
+	case b.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (b *PGBus) recordPendingNotifySeq(seq int64) {
+	for {
+		cur := b.pendingNotifySeq.Load()
+		if seq <= cur {
+			return
+		}
+		if b.pendingNotifySeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
+}
+
 func (b *PGBus) emitEpochReset(ctx context.Context, reason string, fromSeq, toSeq int64) {
 	raw, err := json.Marshal(EpochResetPayload{
 		Reason:  reason,
@@ -727,26 +789,15 @@ func (b *PGBus) handleNotificationPayload(ctx context.Context, rawPayload string
 		if b.tracker.IsDuplicate(env.Seq) {
 			return nil
 		}
-		ev, found, err := b.fetchBySeq(ctx, env.Seq)
-		if err != nil {
-			if isUndefinedTableErr(err) {
-				return nil
-			}
-			b.signalGapFill()
-			return err
+		b.recordPendingNotifySeq(env.Seq)
+		if env.Seq < b.tracker.HighSeq() {
+			b.pendingGapHint.Store(true)
 		}
-		if !found {
-			// pg_notify only fires after commit; a missing row means retention cleanup
-			// already purged it. Run catchUp to detect/emit TopicEpochReset cleanly.
-			prev := b.tracker.ContiguousSeq()
-			_ = b.catchUp(ctx)
-			if b.tracker.ContiguousSeq() < env.Seq {
-				b.tracker.Seed(env.Seq)
-				b.emitEpochReset(ctx, "outbox_purged", prev, env.Seq)
-			}
+		if b.notifyLoopActive.Load() {
+			b.signalNotifyFetch()
 			return nil
 		}
-		return b.dispatchDedup(ctx, ev)
+		return b.drainPendingNotifications(ctx)
 	}
 	return b.dispatchDedup(ctx, Event{
 		Seq:       env.Seq,
@@ -755,6 +806,96 @@ func (b *PGBus) handleNotificationPayload(ctx context.Context, rawPayload string
 		Timestamp: env.Timestamp,
 		Payload:   env.Payload,
 	})
+}
+
+func (b *PGBus) notifyFetchLoop(ctx context.Context) {
+	defer b.wg.Done()
+	debounce := b.notifyDebounce
+	if debounce < 0 {
+		debounce = 0
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-b.notifyCh:
+		}
+
+		if debounce > 0 {
+			timer := time.NewTimer(debounce)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+
+		// Coalesce any additional wakeups that arrived during the debounce window.
+		select {
+		case <-b.notifyCh:
+		default:
+		}
+
+		fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := b.drainPendingNotifications(fetchCtx)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			b.signalGapFill()
+		}
+	}
+}
+
+func (b *PGBus) drainPendingNotifications(ctx context.Context) error {
+	target := b.pendingNotifySeq.Load()
+	gapHint := b.pendingGapHint.Swap(false)
+
+	cursor := b.tracker.HighSeq()
+	if target == 0 || target > cursor {
+		for {
+			batch, err := b.fetchBatchAfter(ctx, cursor, notifyBatchSize)
+			if err != nil {
+				if isUndefinedTableErr(err) {
+					return nil
+				}
+				return err
+			}
+			if len(batch) == 0 {
+				break
+			}
+			for _, ev := range batch {
+				_ = b.dispatchDedup(ctx, ev)
+			}
+			lastInBatch := batch[len(batch)-1].Seq
+			if lastInBatch <= cursor || len(batch) < notifyBatchSize {
+				break
+			}
+			cursor = lastInBatch
+		}
+	}
+
+	if gapHint && b.tracker.HasGaps() {
+		if err := b.fillGapsOnce(ctx); err != nil {
+			return err
+		}
+	}
+
+	if target > 0 && b.tracker.HighSeq() < target {
+		// pg_notify only fires after commit; a missing row after draining means
+		// retention cleanup already purged it. Run catchUp to emit TopicEpochReset cleanly.
+		prev := b.tracker.ContiguousSeq()
+		_ = b.catchUp(ctx)
+		if b.tracker.HighSeq() < target {
+			b.tracker.Seed(target)
+			b.emitEpochReset(ctx, "outbox_purged", prev, target)
+		}
+	}
+
+	if b.tracker.HasGaps() {
+		b.signalGapFill()
+	}
+	return nil
 }
 
 func (b *PGBus) seedLastSeq(ctx context.Context) error {
@@ -787,7 +928,7 @@ func (b *PGBus) catchUp(ctx context.Context) error {
 	}
 
 	for {
-		batch, err := b.fetchCatchUpBatch(ctx, cursor)
+		batch, err := b.fetchBatchAfter(ctx, cursor, catchUpBatchSize)
 		if err != nil {
 			if isUndefinedTableErr(err) {
 				return nil
@@ -824,37 +965,10 @@ func (b *PGBus) fetchMinSeq(ctx context.Context) (int64, error) {
 	return minSeq, err
 }
 
-func (b *PGBus) fetchBySeq(ctx context.Context, seq int64) (Event, bool, error) {
-	if b.fetchBySeqFn != nil {
-		return b.fetchBySeqFn(ctx, seq)
+func (b *PGBus) fetchBatchAfter(ctx context.Context, afterSeq int64, limit int) ([]Event, error) {
+	if limit <= 0 {
+		limit = notifyBatchSize
 	}
-	if b.pool == nil {
-		return Event{}, false, nil
-	}
-	var (
-		ev           Event
-		topicStr     string
-		payloadBytes []byte
-		createdAt    time.Time
-	)
-	err := b.pool.QueryRow(
-		ctx,
-		"SELECT seq, topic, node_id, payload, created_at FROM cluster_events WHERE seq = $1",
-		seq,
-	).Scan(&ev.Seq, &topicStr, &ev.NodeID, &payloadBytes, &createdAt)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Event{}, false, nil
-		}
-		return Event{}, false, err
-	}
-	ev.Topic = Topic(topicStr)
-	ev.Payload = payloadBytes
-	ev.Timestamp = createdAt.UTC()
-	return ev, true, nil
-}
-
-func (b *PGBus) fetchCatchUpBatch(ctx context.Context, afterSeq int64) ([]Event, error) {
 	if b.fetchCatchUpFn != nil {
 		return b.fetchCatchUpFn(ctx, afterSeq)
 	}
@@ -863,8 +977,8 @@ func (b *PGBus) fetchCatchUpBatch(ctx context.Context, afterSeq int64) ([]Event,
 	}
 	rows, err := b.pool.Query(
 		ctx,
-		"SELECT seq, topic, node_id, payload, created_at FROM cluster_events WHERE seq > $1 ORDER BY seq ASC LIMIT 500",
-		afterSeq,
+		"SELECT seq, topic, node_id, payload, created_at FROM cluster_events WHERE seq > $1 ORDER BY seq ASC LIMIT $2",
+		afterSeq, limit,
 	)
 	if err != nil {
 		return nil, err
@@ -873,17 +987,23 @@ func (b *PGBus) fetchCatchUpBatch(ctx context.Context, afterSeq int64) ([]Event,
 	return scanEventRows(rows)
 }
 
-func (b *PGBus) fetchRange(ctx context.Context, afterSeq, maxSeq int64) ([]Event, error) {
+func (b *PGBus) fetchBySeqs(ctx context.Context, seqs []int64) ([]Event, error) {
+	if len(seqs) == 0 {
+		return nil, nil
+	}
+	if b.fetchBySeqsFn != nil {
+		return b.fetchBySeqsFn(ctx, seqs)
+	}
 	if b.fetchRangeFn != nil {
-		return b.fetchRangeFn(ctx, afterSeq, maxSeq)
+		return b.fetchRangeFn(ctx, seqs[0]-1, seqs[len(seqs)-1])
 	}
 	if b.pool == nil {
 		return nil, nil
 	}
 	rows, err := b.pool.Query(
 		ctx,
-		"SELECT seq, topic, node_id, payload, created_at FROM cluster_events WHERE seq > $1 AND seq <= $2 ORDER BY seq ASC LIMIT 500",
-		afterSeq, maxSeq,
+		"SELECT seq, topic, node_id, payload, created_at FROM cluster_events WHERE seq = ANY($1) ORDER BY seq ASC",
+		seqs,
 	)
 	if err != nil {
 		return nil, err
@@ -961,31 +1081,26 @@ func (b *PGBus) gapFillLoop(ctx context.Context) {
 }
 
 func (b *PGBus) fillGapsOnce(ctx context.Context) error {
-	minGap, maxGap, ok := b.tracker.GapRange()
-	if !ok {
+	gaps := b.tracker.GapSeqs()
+	if len(gaps) == 0 {
 		return nil
 	}
 
-	cursor := minGap - 1
-	for cursor < maxGap {
-		batch, err := b.fetchRange(ctx, cursor, maxGap)
+	for i := 0; i < len(gaps); i += notifyBatchSize {
+		end := i + notifyBatchSize
+		if end > len(gaps) {
+			end = len(gaps)
+		}
+		batch, err := b.fetchBySeqs(ctx, gaps[i:end])
 		if err != nil {
 			if isUndefinedTableErr(err) {
 				break
 			}
 			return err
 		}
-		if len(batch) == 0 {
-			break
-		}
 		for _, ev := range batch {
 			_ = b.dispatchDedup(ctx, ev)
 		}
-		lastInBatch := batch[len(batch)-1].Seq
-		if lastInBatch <= cursor || len(batch) < catchUpBatchSize {
-			break
-		}
-		cursor = lastInBatch
 	}
 
 	b.tracker.RetireGaps(b.tracker.nowTime())
@@ -1029,10 +1144,18 @@ func (b *PGBus) cleanupLoop(ctx context.Context) {
 }
 
 // cleanupOutboxOnce acquires a non-blocking PostgreSQL session advisory lock on
-// a single connection before deleting expired cluster_events rows so N homogeneous
-// replicas never execute concurrent duplicate outbox purges.
+// a single connection before deleting expired cluster_events rows in bounded
+// batches so N homogeneous replicas never execute concurrent duplicate outbox
+// purges and bulk scan bursts cannot cause unbounded DELETE timeouts.
 func (b *PGBus) cleanupOutboxOnce(ctx context.Context) error {
-	if b == nil || b.pool == nil {
+	if b == nil {
+		return nil
+	}
+	if b.deleteOutboxBatchFn != nil {
+		_, err := b.cleanupOutboxBatches(ctx, b.deleteOutboxBatchFn)
+		return err
+	}
+	if b.pool == nil {
 		return nil
 	}
 	conn, err := b.pool.Acquire(ctx)
@@ -1056,8 +1179,53 @@ func (b *PGBus) cleanupOutboxOnce(ctx context.Context) error {
 		}
 	}()
 
-	_, err = conn.Exec(ctx, "DELETE FROM cluster_events WHERE created_at < now() - interval '1 hour'")
+	_, err = b.cleanupOutboxBatches(ctx, func(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
+		tag, execErr := conn.Exec(
+			ctx,
+			"DELETE FROM cluster_events WHERE seq IN (SELECT seq FROM cluster_events WHERE created_at < $1 ORDER BY seq ASC LIMIT $2)",
+			cutoff, limit,
+		)
+		if execErr != nil {
+			return 0, execErr
+		}
+		return tag.RowsAffected(), nil
+	})
 	return err
+}
+
+func (b *PGBus) cleanupOutboxBatches(
+	ctx context.Context,
+	deleteBatch func(ctx context.Context, cutoff time.Time, limit int) (int64, error),
+) (int64, error) {
+	batchSize := b.cleanupBatchSize
+	if batchSize <= 0 {
+		batchSize = outboxCleanupBatchSize
+	}
+	cutoff := b.tracker.nowTime().Add(-outboxRetention)
+
+	var totalDeleted int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return totalDeleted, err
+		}
+		if totalDeleted > 0 {
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= outboxCleanupDeadlineMargin {
+				return totalDeleted, nil
+			}
+		}
+		deleted, err := deleteBatch(ctx, cutoff, batchSize)
+		if err != nil {
+			if isUndefinedTableErr(err) {
+				return totalDeleted, nil
+			}
+			return totalDeleted, err
+		}
+		totalDeleted += deleted
+		if deleted < int64(batchSize) {
+			break
+		}
+	}
+	return totalDeleted, nil
 }
 
 func isUndefinedTableErr(err error) bool {

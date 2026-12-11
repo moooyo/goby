@@ -19,6 +19,8 @@ const (
 
 	// BackendPGWAL streams PostgreSQL 17 logical replication (pgoutput v1)
 	// directly from core state tables and uses zero-table pg_notify for ephemeral signals.
+	// Frozen by default due to known data-correctness issues; requires explicit
+	// AllowExperimentalWAL opt-in on BusConfig.
 	BackendPGWAL BackendKind = "pg_wal"
 
 	// BackendNATS uses NATS 2.x JetStream for durable state topics and NATS Core
@@ -31,6 +33,12 @@ const (
 	DefaultWALSlotPrefix  = "goby_wal"
 	DefaultNATSStream     = "GOBY_STATE"
 )
+
+// ErrWALBackendFrozen is returned when BackendPGWAL is requested without
+// explicit experimental opt-in. WALBus is frozen due to known logical
+// replication correctness bugs (endLSN calculation from decoded pgoutput payload
+// length, pre-commit LSN ACK, and missing REPLICA IDENTITY FULL).
+var ErrWALBackendFrozen = errors.New("bus: pg_wal backend is frozen and disabled by default due to known data-correctness issues; use pg_outbox or nats (or set AllowExperimentalWAL for testing)")
 
 var (
 	_ StateStream = (*PGBus)(nil)
@@ -76,6 +84,10 @@ type BusConfig struct {
 	WALSlotName    string
 	WALTemporary   *bool
 
+	// AllowExperimentalWAL explicitly opts into the frozen pg_wal backend.
+	// Production deployments must use pg_outbox or nats.
+	AllowExperimentalWAL bool
+
 	// NATS 2.x Core + JetStream settings (used by nats).
 	NATSURL    string
 	NATSToken  string
@@ -100,6 +112,9 @@ func (c BusConfig) Validate() error {
 			return errors.New("bus: pg_outbox requires non-nil PGPool")
 		}
 	case BackendPGWAL:
+		if !c.AllowExperimentalWAL {
+			return ErrWALBackendFrozen
+		}
 		if strings.TrimSpace(c.DirectDatabaseURL) == "" {
 			return errors.New("bus: pg_wal requires DirectDatabaseURL")
 		}

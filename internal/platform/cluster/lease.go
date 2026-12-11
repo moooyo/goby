@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,12 @@ const (
 	DefaultLeaseHeartbeatInterval = 5 * time.Second
 	// DefaultLeaseTTL is the lease expiration horizon stored in cluster_nodes.
 	DefaultLeaseTTL = 20 * time.Second
+	// DefaultExpiredLeaseRetention is how long expired cluster_nodes rows are retained
+	// past lease_until before periodic pruning removes them.
+	DefaultExpiredLeaseRetention = time.Hour
+	// DefaultExpiredLeasePruneInterval is the minimum interval between periodic
+	// expired-row prune passes executed by PGLeaseStore during heartbeat/sync.
+	DefaultExpiredLeasePruneInterval = 5 * time.Minute
 
 	defaultLeaseOpTimeout = 5 * time.Second
 )
@@ -40,20 +47,71 @@ type LeaseStore interface {
 // relying strictly on PostgreSQL server now() to eliminate clock-skew drift
 // across homogeneous replicas.
 type PGLeaseStore struct {
-	pool *pgxpool.Pool
+	pool             *pgxpool.Pool
+	expiredRetention time.Duration
+	pruneInterval    time.Duration
+	now              func() time.Time
+	execFn           func(ctx context.Context, sql string, args ...any) error
+
+	pruneMu     sync.Mutex
+	lastPruneAt time.Time
 }
 
 var _ LeaseStore = (*PGLeaseStore)(nil)
 
-// NewPGLeaseStore constructs a PostgreSQL-backed LeaseStore.
+// NewPGLeaseStore constructs a PostgreSQL-backed LeaseStore with periodic
+// expired-row pruning enabled (1h retention, 5m prune interval).
 func NewPGLeaseStore(pool *pgxpool.Pool) *PGLeaseStore {
-	return &PGLeaseStore{pool: pool}
+	return &PGLeaseStore{
+		pool:             pool,
+		expiredRetention: DefaultExpiredLeaseRetention,
+		pruneInterval:    DefaultExpiredLeasePruneInterval,
+		now:              time.Now,
+	}
+}
+
+// WithExpiredLeaseRetention overrides how long expired cluster_nodes rows are
+// retained past lease_until before periodic pruning deletes them.
+func (s *PGLeaseStore) WithExpiredLeaseRetention(d time.Duration) *PGLeaseStore {
+	if s == nil || d <= 0 {
+		return s
+	}
+	s.pruneMu.Lock()
+	s.expiredRetention = d
+	s.pruneMu.Unlock()
+	return s
+}
+
+// WithPruneInterval overrides the minimum interval between periodic prune runs.
+func (s *PGLeaseStore) WithPruneInterval(d time.Duration) *PGLeaseStore {
+	if s == nil || d <= 0 {
+		return s
+	}
+	s.pruneMu.Lock()
+	s.pruneInterval = d
+	s.pruneMu.Unlock()
+	return s
+}
+
+func (s *PGLeaseStore) exec(ctx context.Context, sql string, args ...any) error {
+	if s == nil {
+		return errors.New("cluster: postgres pool is required")
+	}
+	if s.execFn != nil {
+		return s.execFn(ctx, sql, args...)
+	}
+	if s.pool == nil {
+		return errors.New("cluster: postgres pool is required")
+	}
+	_, err := s.pool.Exec(ctx, sql, args...)
+	return err
 }
 
 // UpsertLease inserts or renews the lease for (nodeID, internalURL) using
-// PostgreSQL server now() + ttl.
+// PostgreSQL server now() + ttl, and periodically prunes long-expired rows so
+// crashed ephemeral pods do not accumulate unboundedly.
 func (s *PGLeaseStore) UpsertLease(ctx context.Context, nodeID, internalURL string, ttl time.Duration) error {
-	if s == nil || s.pool == nil {
+	if s == nil || (s.pool == nil && s.execFn == nil) {
 		return errors.New("cluster: postgres pool is required")
 	}
 	nodeID = strings.TrimSpace(nodeID)
@@ -65,15 +123,68 @@ func (s *PGLeaseStore) UpsertLease(ctx context.Context, nodeID, internalURL stri
 	if ttlMS <= 0 {
 		ttlMS = DefaultLeaseTTL.Milliseconds()
 	}
-	_, err := s.pool.Exec(ctx, `
+	if err := s.exec(ctx, `
 		INSERT INTO cluster_nodes (node_id, internal_url, last_heartbeat_at, lease_until)
 		VALUES ($1, $2, now(), now() + ($3 * interval '1 millisecond'))
 		ON CONFLICT (node_id) DO UPDATE
 		SET internal_url      = EXCLUDED.internal_url,
 		    last_heartbeat_at = now(),
 		    lease_until       = now() + ($3 * interval '1 millisecond')
-	`, nodeID, internalURL, ttlMS)
-	return err
+	`, nodeID, internalURL, ttlMS); err != nil {
+		return err
+	}
+	s.maybePruneExpired(ctx)
+	return nil
+}
+
+// PruneExpiredLeases deletes cluster_nodes rows whose lease_until is older than
+// PostgreSQL now() minus the configured expired-lease retention window.
+func (s *PGLeaseStore) PruneExpiredLeases(ctx context.Context) error {
+	if s == nil || (s.pool == nil && s.execFn == nil) {
+		return errors.New("cluster: postgres pool is required")
+	}
+	s.pruneMu.Lock()
+	retention := s.expiredRetention
+	s.pruneMu.Unlock()
+	if retention <= 0 {
+		retention = DefaultExpiredLeaseRetention
+	}
+	return s.exec(ctx, `
+		DELETE FROM cluster_nodes
+		WHERE lease_until < now() - ($1 * interval '1 millisecond')
+	`, retention.Milliseconds())
+}
+
+func (s *PGLeaseStore) maybePruneExpired(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	s.pruneMu.Lock()
+	interval := s.pruneInterval
+	if interval <= 0 {
+		interval = DefaultExpiredLeasePruneInterval
+	}
+	if !s.lastPruneAt.IsZero() && now.Sub(s.lastPruneAt) < interval {
+		s.pruneMu.Unlock()
+		return
+	}
+	prev := s.lastPruneAt
+	s.lastPruneAt = now
+	s.pruneMu.Unlock()
+
+	if err := s.PruneExpiredLeases(ctx); err != nil {
+		s.pruneMu.Lock()
+		if s.lastPruneAt.Equal(now) {
+			s.lastPruneAt = prev
+		}
+		s.pruneMu.Unlock()
+	}
 }
 
 // ListActivePeers returns all cluster_nodes rows whose lease_until > now().
@@ -217,15 +328,25 @@ func (m *LeaseManager) SyncOnce(ctx context.Context) error {
 		return err
 	}
 
-	merged := make([]string, 0, len(active)+len(m.staticPeerURLs)+1)
-	merged = append(merged, m.internalURL)
-	merged = append(merged, m.staticPeerURLs...)
+	seen := make(map[string]struct{}, len(active)+len(m.staticPeerURLs)+1)
+	seen[m.internalURL] = struct{}{}
+	for _, u := range m.staticPeerURLs {
+		seen[u] = struct{}{}
+	}
 	for _, p := range active {
 		if u := NormalizePeerURL(p.InternalURL); u != "" {
-			merged = append(merged, u)
+			seen[u] = struct{}{}
 		}
 	}
-	m.ring.UpdatePeers(merged)
+	merged := make([]string, 0, len(seen))
+	for u := range seen {
+		merged = append(merged, u)
+	}
+	sort.Strings(merged)
+
+	if !m.ring.peersEqual(merged) {
+		m.ring.UpdatePeers(merged)
+	}
 	return nil
 }
 
