@@ -863,16 +863,29 @@ pub struct AvFormatOutput {
 
 impl AvFormatOutput {
     pub fn open_cmaf(out_file: File, cancel: &Arc<CancelState>) -> Result<Self, JobResult> {
+        Self::open_container("mp4", out_file, cancel)
+    }
+
+    pub fn open_container(
+        format_name: &str,
+        out_file: File,
+        cancel: &Arc<CancelState>,
+    ) -> Result<Self, JobResult> {
         let mut ofmt: *mut ffi::AVFormatContext = ptr::null_mut();
-        let mp4 = CString::new("mp4").unwrap();
+        let fmt_cstr = CString::new(format_name).unwrap_or_else(|_| CString::new("mp4").unwrap());
         let err = unsafe {
-            ffi::avformat_alloc_output_context2(&mut ofmt, ptr::null(), mp4.as_ptr(), ptr::null())
+            ffi::avformat_alloc_output_context2(
+                &mut ofmt,
+                ptr::null(),
+                fmt_cstr.as_ptr(),
+                ptr::null(),
+            )
         };
         if err < 0 || ofmt.is_null() {
             return Err(JobResult::error(
                 "mux_init_failed",
                 true,
-                format!("alloc mp4 output failed: {}", av_err_string(err)),
+                format!("alloc {} output failed: {}", format_name, av_err_string(err)),
             ));
         }
 

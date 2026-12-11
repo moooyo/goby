@@ -38,54 +38,53 @@ import (
 
 func TestFFprobeFallbackJSONParsing(t *testing.T) {
 	sample := `{
-		"format": {
-			"format_name": "matroska,webm",
-			"duration": "7200.500",
-			"bit_rate": "24500000"
-		},
+		"container": "matroska,webm",
+		"duration_ms": 7200500,
+		"bitrate_bps": 24500000,
 		"streams": [
 			{
-				"index": 0,
-				"codec_type": "video",
-				"codec_name": "hevc",
+				"stream_index": 0,
+				"kind": "video",
+				"codec": "hevc",
 				"profile": "Main 10",
-				"pix_fmt": "yuv420p10le",
+				"bit_depth": 10,
+				"chroma": "4:2:0",
 				"width": 3840,
 				"height": 2160,
 				"color_space": "bt2020nc",
 				"color_transfer": "smpte2084",
-				"side_data_list": [
-					{"side_data_type": "DOVI configuration record", "dv_profile": 8}
-				]
+				"dv_profile": 8
 			},
 			{
-				"index": 1,
-				"codec_type": "audio",
-				"codec_name": "eac3",
+				"stream_index": 1,
+				"kind": "audio",
+				"codec": "eac3",
 				"channels": 6,
 				"channel_layout": "5.1(side)",
-				"sample_rate": "48000",
-				"tags": {"language": "eng", "title": "English 5.1"},
-				"disposition": {"default": 1, "forced": 0}
+				"sample_rate": 48000,
+				"language": "eng",
+				"title": "English 5.1",
+				"is_default": true
 			},
 			{
-				"index": 2,
-				"codec_type": "subtitle",
-				"codec_name": "subrip",
-				"tags": {"language": "chi", "title": "简体中文"},
-				"disposition": {"default": 0, "forced": 1}
+				"stream_index": 2,
+				"kind": "subtitle",
+				"codec": "subrip",
+				"language": "chi",
+				"title": "简体中文",
+				"is_forced": true
 			}
 		],
 		"chapters": [
-			{"start_time": "0.000", "end_time": "120.250", "tags": {"title": "Opening"}}
+			{"start_ms": 0, "end_ms": 120250, "title": "Opening"}
 		]
 	}`
 
-	facts, err := parseFFprobeJSON([]byte(sample), "mkv")
+	facts, _, err := decodeRustProbeResult([]byte(sample), "mkv")
 	if err != nil {
-		t.Fatalf("parseFFprobeJSON failed: %v", err)
+		t.Fatalf("decodeRustProbeResult failed: %v", err)
 	}
-	if facts.Container != "mkv" || facts.DurationMS != 7200500 || facts.BitrateBPS != 24500000 || facts.ProbeSource != "ffprobe" {
+	if facts.Container != "mkv" || facts.DurationMS != 7200500 || facts.BitrateBPS != 24500000 || facts.ProbeSource != probeSourceRust {
 		t.Fatalf("unexpected container facts: %+v", facts)
 	}
 	if len(facts.Streams) != 3 {
@@ -294,7 +293,7 @@ func TestHybridRunnerFallsBackToLocalWhenNoHealthyWorker(t *testing.T) {
 	reg := compute.NewWorkerRegistry(compute.NewMemoryWorkerRepo(), nil, time.Minute)
 	hybrid := &compute.HybridRunner{
 		Remote: &compute.RemoteWorkerRunner{Registry: reg, Auth: auth, CallerID: "test"},
-		Local:  &compute.LocalFFmpegRunner{FFmpegBin: "/nonexistent-ffmpeg-for-fallback-check"},
+		Local:  &compute.HelperPoolRunner{},
 	}
 
 	err = hybrid.RunStream(ctx, compute.SegmentRequest{
@@ -305,8 +304,8 @@ func TestHybridRunnerFallsBackToLocalWhenNoHealthyWorker(t *testing.T) {
 			Input: "/tmp/local.mkv", VideoStreamIndex: 0, AudioStreamIndex: 1, VideoCodec: "h264", AudioCodec: "aac",
 		},
 	}, func(int, []byte) error { return nil })
-	if err == nil || !strings.Contains(err.Error(), "nonexistent-ffmpeg-for-fallback-check") {
-		t.Fatalf("expected fallback to LocalFFmpegRunner when no healthy remote worker exists, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "resident Rust media engine pool is not configured") {
+		t.Fatalf("expected fallback to local HelperPoolRunner when no healthy remote worker exists, got: %v", err)
 	}
 }
 
@@ -713,19 +712,21 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 
 func TestFFprobeFallbackFieldOrderInterlaced(t *testing.T) {
 	raw := []byte(`{
-		"format": {"format_name": "mpegts", "duration": "60.0", "bit_rate": "8000000"},
+		"container": "mpegts",
+		"duration_ms": 60000,
+		"bitrate_bps": 8000000,
 		"streams": [
-			{"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "pix_fmt": "yuv420p", "field_order": "tt"},
-			{"index": 1, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "pix_fmt": "yuv420p", "field_order": "progressive"},
-			{"index": 2, "codec_type": "video", "codec_name": "mpeg2video", "width": 720, "height": 480, "pix_fmt": "yuv420p", "field_order": "bb"},
-			{"index": 3, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "pix_fmt": "yuv420p", "field_order": "tb"},
-			{"index": 4, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "pix_fmt": "yuv420p", "field_order": "bt"},
-			{"index": 5, "codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": "48000"}
+			{"stream_index": 0, "kind": "video", "codec": "h264", "width": 1920, "height": 1080, "interlaced": true},
+			{"stream_index": 1, "kind": "video", "codec": "h264", "width": 1920, "height": 1080, "interlaced": false},
+			{"stream_index": 2, "kind": "video", "codec": "mpeg2video", "width": 720, "height": 480, "interlaced": true},
+			{"stream_index": 3, "kind": "video", "codec": "h264", "width": 1920, "height": 1080, "interlaced": true},
+			{"stream_index": 4, "kind": "video", "codec": "h264", "width": 1920, "height": 1080, "interlaced": true},
+			{"stream_index": 5, "kind": "audio", "codec": "aac", "channels": 2, "sample_rate": 48000}
 		]
 	}`)
-	facts, err := parseFFprobeJSON(raw, "ts")
+	facts, _, err := decodeRustProbeResult(raw, "ts")
 	if err != nil {
-		t.Fatalf("parseFFprobeJSON: %v", err)
+		t.Fatalf("decodeRustProbeResult: %v", err)
 	}
 	want := []bool{true, false, true, true, true, false}
 	if len(facts.Streams) != len(want) {
@@ -1023,7 +1024,6 @@ func TestProgressiveSlotGovernanceHardwarePropagationAndClusterCodecs(t *testing
 
 	adapter := &schedulerTranscodeAdapter{
 		scheduler: sched,
-		ffmpegBin: "/nonexistent-ffmpeg",
 	}
 
 	// 1. Saturate the single pool slot -> ServeProgressive must return poolBusyError (503).

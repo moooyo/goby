@@ -1,7 +1,9 @@
 package gpupool
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -84,12 +86,11 @@ func ApplyGPUCacheEnv(cacheDir string) (resolvedDir string, env []string, err er
 	return resolvedDir, env, nil
 }
 
-// WarmupGPUCaches prepares the persistent shader cache directory and runs
-// bounded 1-frame pre-warm compiles in parallel for the primary hardware encoder
-// and (when supported) HDR10 PQ -> BT.709 Vulkan libplacebo tone-mapping so
-// Mesa RADV and libplacebo shaders are cached on disk before the first seek.
+// WarmupGPUCaches prepares the persistent shader cache directory and invokes
+// `goby-gpu-helper --warmup` to pre-warm primary hardware encoder contexts and
+// Vulkan libplacebo shaders directly in-process via libav (zero CLI ffmpeg forks).
 // Any command failure is ignored so startup never fails due to warmup.
-func WarmupGPUCaches(ctx context.Context, ffmpegBin string, hw ffmpeg.HardwareMatrix, cacheDir string) WarmupResult {
+func WarmupGPUCaches(ctx context.Context, helperBin string, hw ffmpeg.HardwareMatrix, cacheDir string) WarmupResult {
 	start := time.Now()
 	resolvedDir, envOverlay, err := PrepareGPUCacheEnv(cacheDir)
 	if err != nil {
@@ -99,7 +100,12 @@ func WarmupGPUCaches(ctx context.Context, ffmpegBin string, hw ffmpeg.HardwareMa
 		return WarmupResult{CacheDir: resolvedDir, Duration: time.Since(start)}
 	}
 
-	bin := strings.TrimSpace(ffmpegBin)
+	bin := strings.TrimSpace(helperBin)
+	if bin == "" {
+		if found, lookErr := exec.LookPath("goby-gpu-helper"); lookErr == nil {
+			bin = found
+		}
+	}
 	if bin == "" {
 		return WarmupResult{CacheDir: resolvedDir, Duration: time.Since(start)}
 	}
@@ -107,20 +113,33 @@ func WarmupGPUCaches(ctx context.Context, ffmpegBin string, hw ffmpeg.HardwareMa
 	if err != nil {
 		return WarmupResult{CacheDir: resolvedDir, Duration: time.Since(start)}
 	}
-
-	runner := func(wctx context.Context, args []string, env []string) error {
-		runCtx, cancel := context.WithTimeout(wctx, warmupCommandTimeout)
-		defer cancel()
-		cmd := exec.CommandContext(runCtx, resolvedBin, args...)
-		cmd.Env = MergeEnv(os.Environ(), env)
-		cmd.Stdout = io.Discard
-		cmd.Stderr = io.Discard
-		return cmd.Run()
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	runCtx, cancel := context.WithTimeout(ctx, warmupCommandTimeout*2)
+	defer cancel()
 
-	res := WarmupGPUCachesWithRunner(ctx, runner, hw, resolvedDir, envOverlay)
-	res.Duration = time.Since(start)
-	return res
+	args := []string{"--warmup", "--backend", hw.Backend, "--cache-dir", resolvedDir}
+	if hw.DevicePath != "" {
+		args = append(args, "--device", hw.DevicePath)
+	}
+	cmd := exec.CommandContext(runCtx, resolvedBin, args...)
+	cmd.Env = MergeEnv(os.Environ(), envOverlay)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
+		return WarmupResult{CacheDir: resolvedDir, Duration: time.Since(start)}
+	}
+	var parsed struct {
+		ShadersWarmed int `json:"shaders_warmed"`
+	}
+	_ = json.Unmarshal(stdout.Bytes(), &parsed)
+	return WarmupResult{
+		CacheDir:      resolvedDir,
+		ShadersWarmed: parsed.ShadersWarmed,
+		Duration:      time.Since(start),
+	}
 }
 
 // WarmupGPUCachesWithRunner runs the shader warmup suite with an injected runner.

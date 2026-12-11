@@ -228,6 +228,53 @@ func TestDependencyPolicy(t *testing.T) {
 	}
 }
 
+// TestNoCLIFfmpegInProductionCode guarantees that production Go code never
+// invokes CLI ffmpeg or ffprobe binaries via os/exec; all native media probing,
+// transcoding, subtitle extraction, trickplay BIF, and imaging run through the
+// isolated resident Rust goby-gpu-helper engine (RFC v2.0 Step 3).
+func TestNoCLIFfmpegInProductionCode(t *testing.T) {
+	root := repoRoot(t)
+	allowedExecFiles := map[string]bool{
+		"internal/kernel/gpupool/pool.go":    true,
+		"internal/kernel/gpupool/hwprobe.go": true,
+		"internal/kernel/gpupool/warmup.go":  true,
+	}
+	for _, top := range []string{"cmd", "internal"} {
+		base := filepath.Join(root, top)
+		_ = filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, path)
+			rel = filepath.ToSlash(rel)
+			if allowedExecFiles[rel] {
+				return nil
+			}
+			fset := token.NewFileSet()
+			file, perr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+			if perr != nil {
+				t.Errorf("parse %s: %v", rel, perr)
+				return nil
+			}
+			for _, imp := range file.Imports {
+				if strings.Trim(imp.Path.Value, `"`) == "os/exec" {
+					// LookPath-only helper discovery is allowed in main/node_warm_pool;
+					// any exec.Command* call outside internal/kernel/gpupool is forbidden.
+					data, rerr := os.ReadFile(path)
+					if rerr != nil {
+						t.Errorf("read %s: %v", rel, rerr)
+						return nil
+					}
+					if strings.Contains(string(data), "exec.Command") {
+						t.Errorf("%s invokes exec.Command in production code; only internal/kernel/gpupool may spawn goby-gpu-helper", rel)
+					}
+				}
+			}
+			return nil
+		})
+	}
+}
+
 // TestNoNASPathsInTestsOrScripts enforces the repository-side prohibition against
 // referencing NAS mounts or CIFS/NFS/SMB paths and destructive shared-cache
 // cleanup commands in tests and verification scripts.

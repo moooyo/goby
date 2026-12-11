@@ -227,9 +227,6 @@ func (r *localWarmPoolRunner) buildPayload(
 			return helperwire.JobStartPayload{}, 0, false, false
 		}
 		s := *req.WindowSpec
-		if s.BurnSubtitlePath != "" || strings.TrimSpace(s.BurnSubtitleCodec) != "" {
-			return helperwire.JobStartPayload{}, 0, false, false
-		}
 		if s.GridDurationMS <= 0 {
 			s.GridDurationMS = gridMS
 		}
@@ -253,7 +250,7 @@ func (r *localWarmPoolRunner) buildPayload(
 			PreserveHDR:      s.PreserveHDR,
 			TargetCodec:      s.VideoCodec,
 			TargetBitDepth:   s.TargetBitDepth,
-			BurnSubtitle:     false,
+			BurnSubtitle:     s.BurnSubtitlePath != "" || strings.TrimSpace(s.BurnSubtitleCodec) != "",
 		})
 
 		inputMode, inputURL, inputOK := resolveLocalHelperInput(req, s.Input)
@@ -287,6 +284,12 @@ func (r *localWarmPoolRunner) buildPayload(
 		payload.VAAPIVulkanReverseHWMap = hw.Filters.VAAPIVulkanReverseHWMap
 		payload.DecodeBackend = sel.Decode
 		payload.FilterBackend = sel.Filter
+		payload.BurnSubtitlePath = s.BurnSubtitlePath
+		payload.BurnSubtitleCodec = s.BurnSubtitleCodec
+		if s.BurnSubtitleStreamIndex >= 0 {
+			idx := s.BurnSubtitleStreamIndex
+			payload.BurnSubtitleStreamIndex = &idx
+		}
 		payload.EncodeBackend = sel.Encode
 		payload.Threads = s.Threads
 		return payload, s.DurationMS, chunked, true

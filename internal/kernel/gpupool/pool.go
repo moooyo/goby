@@ -1450,13 +1450,9 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 		ac := strings.ToLower(strings.TrimSpace(payload.AudioCodec))
 		return ac == "aac" || ac == "opus" || ac == "libopus"
 
-	case "window_cmaf":
+	case "window_cmaf", "progressive":
 		fg := payload.FilterGraph
-		if strings.Contains(fg, "subtitles=") ||
-			strings.Contains(fg, "overlay=") ||
-			strings.Contains(fg, "zscale") ||
-			strings.Contains(fg, "bwdif") ||
-			strings.Contains(fg, "yadif") {
+		if strings.Contains(fg, "overlay=") {
 			return false
 		}
 		if payload.AudioCodec != "" && payload.AudioStreamIndex >= 0 {
@@ -1478,7 +1474,7 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 			PreserveHDR:      payload.PreserveHDR,
 			TargetCodec:      vcodec,
 			TargetBitDepth:   payload.TargetBitDepth,
-			BurnSubtitle:     false,
+			BurnSubtitle:     payload.BurnSubtitlePath != "" || strings.TrimSpace(payload.BurnSubtitleCodec) != "",
 		})
 		if payload.DecodeBackend != "" {
 			sel.Decode = payload.DecodeBackend
@@ -1496,13 +1492,10 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 		preserveHDR := payload.PreserveHDR && isHDR && !isDV && vcodec != "h264" && vcodec != "avc"
 
 		if isHDR && !preserveHDR {
-			if payload.SourceInterlaced {
+			if isDV && (sel.Filter != ffmpeg.BackendVulkan || !hw.Filters.VulkanLibplacebo) {
 				return false
 			}
-			if sel.Filter != ffmpeg.BackendVulkan || !hw.Filters.VulkanLibplacebo {
-				return false
-			}
-			if ready != nil {
+			if sel.Filter == ffmpeg.BackendVulkan && ready != nil {
 				rb := normalizePoolHWBackend(ready.HWBackend)
 				if !ready.HWContextWarm || (rb != ffmpeg.BackendVAAPI && rb != ffmpeg.BackendVulkan && rb != ffmpeg.BackendCUDA && rb != ffmpeg.BackendQSV) {
 					return false

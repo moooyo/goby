@@ -198,6 +198,14 @@ pub struct JobStartPayload {
     pub filter_graph: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub threads: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub burn_subtitle_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub burn_subtitle_codec: String,
+    #[serde(default)]
+    pub burn_subtitle_stream_index: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub output_container: String,
 }
 
 #[derive(Debug, Clone, Default)]

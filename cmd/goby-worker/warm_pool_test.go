@@ -1349,7 +1349,6 @@ func TestRealC11HelperBinaryEndToEnd(t *testing.T) {
 		MaxJobsPerHelper: 16,
 		CacheDir:         t.TempDir(),
 		Hardware:         hw,
-		Fallback:         NewFFmpegStreamExecutor(ffmpegBin, hw),
 	})
 	if err := pool.Start(ctx); err != nil {
 		t.Fatalf("WarmPoolExecutor.Start: %v", err)
@@ -1462,12 +1461,6 @@ func TestWarmPoolDemuxStreamPreCheckPreservesInputBeforeFallback(t *testing.T) {
 		mutate func(*ffmpeg.WindowTranscodeSpec)
 	}{
 		{
-			name: "interlaced source",
-			mutate: func(s *ffmpeg.WindowTranscodeSpec) {
-				s.SourceInterlaced = true
-			},
-		},
-		{
 			name: "bitmap PGS burn-in",
 			mutate: func(s *ffmpeg.WindowTranscodeSpec) {
 				s.BurnSubtitleCodec = "pgs"
@@ -1475,9 +1468,9 @@ func TestWarmPoolDemuxStreamPreCheckPreservesInputBeforeFallback(t *testing.T) {
 			},
 		},
 		{
-			name: "HDR10 tone-mapping without Vulkan",
+			name: "Dolby Vision tone-mapping without Vulkan",
 			mutate: func(s *ffmpeg.WindowTranscodeSpec) {
-				s.SourceHDR = ffmpeg.HDR10
+				s.SourceHDR = ffmpeg.HDRDolbyVision
 				s.PreserveHDR = false
 			},
 		},

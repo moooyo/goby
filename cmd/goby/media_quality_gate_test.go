@@ -22,6 +22,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/mpegts"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -399,11 +400,30 @@ func mqExtractMFHDSequences(data []byte) ([]uint32, error) {
 // deterministically observe chunk 1 of segment 0 mid-flight and wait for the
 // seek preemption before forwarding chunk 2, eliminating CPU-speed timing flakes.
 type mqGatedLocalRunner struct {
-	inner         *compute.LocalFFmpegRunner
+	inner         *compute.HelperPoolRunner
 	gateSegIndex  int
 	firstChunkCh  chan struct{}
 	firstChunkOne sync.Once
 	allowRestCh   <-chan struct{}
+}
+
+func newMQHelperRunner(t *testing.T, ctx context.Context) *compute.HelperPoolRunner {
+	t.Helper()
+	helperBin, err := exec.LookPath("goby-gpu-helper")
+	if err != nil {
+		t.Skip("goby-gpu-helper not found on PATH; skipping Rust transcode quality gate")
+	}
+	pool := gpupool.New(gpupool.Config{
+		HelperBin: helperBin,
+		PoolSize:  2,
+		CacheDir:  t.TempDir(),
+		Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+	})
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("start goby-gpu-helper pool: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close(context.Background()) })
+	return &compute.HelperPoolRunner{Pool: pool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
 }
 
 func (g *mqGatedLocalRunner) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
@@ -456,7 +476,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 			t.Skip("no supported audio encoder (aac/libopus)")
 		}
 
-		runner := &compute.LocalFFmpegRunner{FFmpegBin: env.ffmpegBin}
+		runner := newMQHelperRunner(t, ctx)
 		var (
 			initSeg     []byte
 			segBytes    = make(map[int][]byte)
@@ -676,7 +696,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 			t.Skip("neither libopus nor aac encoder available for Tier 2 audio test")
 		}
 
-		runner := &compute.LocalFFmpegRunner{FFmpegBin: env.ffmpegBin}
+		runner := newMQHelperRunner(t, ctx)
 		var t2Init []byte
 		var t2Body bytes.Buffer
 		t2SegCount := 0
@@ -998,7 +1018,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 
 		allowRestCh := make(chan struct{})
 		gatedRunner := &mqGatedLocalRunner{
-			inner:        &compute.LocalFFmpegRunner{FFmpegBin: env.ffmpegBin},
+			inner:        newMQHelperRunner(t, ctx),
 			gateSegIndex: 1,
 			firstChunkCh: make(chan struct{}),
 			allowRestCh:  allowRestCh,

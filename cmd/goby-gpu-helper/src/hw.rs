@@ -541,3 +541,327 @@ pub unsafe extern "C" fn hw_get_format(
 
 #[allow(dead_code)]
 fn _assert_c_void_compatible(_p: *const c_void) {}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ProbeCodecCap {
+    pub codec: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<String>,
+    pub max_bit_depth: i32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chroma: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ProbeFilterCap {
+    pub scale_vaapi: bool,
+    pub deinterlace_vaapi: bool,
+    pub vulkan_libplacebo: bool,
+    pub vulkan_yadif: bool,
+    pub vaapi_vulkan_reverse_hwmap: bool,
+    pub scale_cuda: bool,
+    pub scale_qsv: bool,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct HardwareProbeOutput {
+    pub backend: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub device_path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub vendor: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decode: Vec<ProbeCodecCap>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub encode: Vec<ProbeCodecCap>,
+    pub filters: ProbeFilterCap,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub software_encoders: Vec<String>,
+}
+
+fn has_av_encoder(name: &str) -> bool {
+    let Some(c) = to_cstring(name) else {
+        return false;
+    };
+    unsafe { !ffi::avcodec_find_encoder_by_name(c.as_ptr()).is_null() }
+}
+
+fn has_av_filter(name: &str) -> bool {
+    let Some(c) = to_cstring(name) else {
+        return false;
+    };
+    unsafe { !ffi::avfilter_get_by_name(c.as_ptr()).is_null() }
+}
+
+pub fn probe_software_video_encoders() -> Vec<String> {
+    let mut out = Vec::new();
+    if has_av_encoder("libx264") {
+        out.push("h264".to_string());
+    }
+    if has_av_encoder("libx265") {
+        out.push("hevc".to_string());
+    }
+    if has_av_encoder("libsvtav1") || has_av_encoder("libaom-av1") {
+        out.push("av1".to_string());
+    }
+    out
+}
+
+fn detect_gpu_vendor_sysfs(backend: &str, device_path: &str) -> String {
+    if backend.eq_ignore_ascii_case("nvenc") || backend.eq_ignore_ascii_case("cuda") {
+        return "nvidia".to_string();
+    }
+    if !device_path.is_empty() {
+        if let Some(base) = std::path::Path::new(device_path).file_name().and_then(|s| s.to_str()) {
+            let sys_vendor = format!("/sys/class/drm/{}/device/vendor", base);
+            if let Ok(raw) = std::fs::read_to_string(sys_vendor) {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "0x1002" => return "amd".to_string(),
+                    "0x8086" => return "intel".to_string(),
+                    "0x10de" => return "nvidia".to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if backend.eq_ignore_ascii_case("qsv") {
+        return "intel".to_string();
+    }
+    "unknown".to_string()
+}
+
+fn hw_encoder_name(backend: &str, codec: &str) -> Option<&'static str> {
+    match (backend, codec) {
+        ("vaapi", "h264") => Some("h264_vaapi"),
+        ("vaapi", "hevc") => Some("hevc_vaapi"),
+        ("vaapi", "av1") => Some("av1_vaapi"),
+        ("nvenc" | "cuda", "h264") => Some("h264_nvenc"),
+        ("nvenc" | "cuda", "hevc") => Some("hevc_nvenc"),
+        ("nvenc" | "cuda", "av1") => Some("av1_nvenc"),
+        ("qsv", "h264") => Some("h264_qsv"),
+        ("qsv", "hevc") => Some("hevc_qsv"),
+        ("qsv", "av1") => Some("av1_qsv"),
+        ("videotoolbox", "h264") => Some("h264_videotoolbox"),
+        ("videotoolbox", "hevc") => Some("hevc_videotoolbox"),
+        _ => None,
+    }
+}
+
+fn micro_probe_hw_encoder(
+    hw: &PersistentHwState,
+    enc_name: &str,
+    sw_fmt: ffi::AVPixelFormat,
+) -> bool {
+    let Some(c_name) = to_cstring(enc_name) else {
+        return false;
+    };
+    let enc = unsafe { ffi::avcodec_find_encoder_by_name(c_name.as_ptr()) };
+    if enc.is_null() {
+        return false;
+    }
+    let ctx = unsafe { ffi::avcodec_alloc_context3(enc) };
+    if ctx.is_null() {
+        return false;
+    }
+    let ok = unsafe {
+        (*ctx).width = 256;
+        (*ctx).height = 256;
+        (*ctx).time_base = ffi::AVRational { num: 1, den: 30 };
+        (*ctx).framerate = ffi::AVRational { num: 30, den: 1 };
+        (*ctx).gop_size = 30;
+        (*ctx).max_b_frames = 0;
+
+        let hw_pix_fmt = match hw.hw_device_type {
+            ffi::AV_HWDEVICE_TYPE_VAAPI => ffi::AV_PIX_FMT_VAAPI,
+            ffi::AV_HWDEVICE_TYPE_QSV => ffi::AV_PIX_FMT_QSV,
+            _ => sw_fmt,
+        };
+        (*ctx).pix_fmt = hw_pix_fmt;
+
+        let mut frames_ok = true;
+        if hw_pix_fmt == ffi::AV_PIX_FMT_VAAPI || hw_pix_fmt == ffi::AV_PIX_FMT_QSV {
+            if let Some(ref dev) = hw.hw_device_ctx {
+                let mut fref = ffi::av_hwframe_ctx_alloc(dev.as_ptr());
+                if fref.is_null() {
+                    frames_ok = false;
+                } else {
+                    let fc = (*fref).data as *mut ffi::AVHWFramesContext;
+                    (*fc).format = hw_pix_fmt;
+                    (*fc).sw_format = sw_fmt;
+                    (*fc).width = 256;
+                    (*fc).height = 256;
+                    (*fc).initial_pool_size = 4;
+                    if ffi::av_hwframe_ctx_init(fref) < 0 {
+                        ffi::av_buffer_unref(&mut fref);
+                        frames_ok = false;
+                    } else {
+                        (*ctx).hw_frames_ctx = fref;
+                    }
+                }
+            } else {
+                frames_ok = false;
+            }
+        } else if let Some(ref dev) = hw.hw_device_ctx {
+            (*ctx).hw_device_ctx = ffi::av_buffer_ref(dev.as_ptr());
+        }
+
+        frames_ok && ffi::avcodec_open2(ctx, enc, ptr::null_mut()) >= 0
+    };
+    unsafe {
+        let mut p = ctx;
+        ffi::avcodec_free_context(&mut p);
+    }
+    ok
+}
+
+fn codec_supports_hw_decode(codec_id: ffi::AVCodecID, hw_type: ffi::AVHWDeviceType) -> bool {
+    let dec = unsafe { ffi::avcodec_find_decoder(codec_id) };
+    if dec.is_null() {
+        return false;
+    }
+    let mut i = 0;
+    loop {
+        let cfg = unsafe { ffi::avcodec_get_hw_config(dec, i) };
+        if cfg.is_null() {
+            return false;
+        }
+        let methods = unsafe { (*cfg).methods };
+        let dev_type = unsafe { (*cfg).device_type };
+        if (methods & (ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32)) != 0
+            && dev_type == hw_type
+        {
+            return true;
+        }
+        i += 1;
+    }
+}
+
+/// Probes local software and hardware video encode/decode/filter capabilities
+/// directly via libavcodec/libavfilter/libavutil (zero CLI ffmpeg forks).
+pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) -> HardwareProbeOutput {
+    let sw_encoders = probe_software_video_encoders();
+    let backend_norm = requested_backend.trim().to_ascii_lowercase();
+    if backend_norm.is_empty() || backend_norm == "software" || backend_norm == "cpu" {
+        return HardwareProbeOutput {
+            backend: "software".to_string(),
+            software_encoders: sw_encoders,
+            ..Default::default()
+        };
+    }
+
+    let mut hw = PersistentHwState::new();
+    let hello = HelloPayload {
+        hw_backend: backend_norm.clone(),
+        hw_device: requested_device.trim().to_string(),
+        cache_dir: String::new(),
+        vaapi_vulkan_reverse_hwmap: false,
+        lane: "interactive".to_string(),
+    };
+    hw.init(&hello);
+    if !hw.hw_context_warm || hw.hw_device_ctx.is_none() {
+        return HardwareProbeOutput {
+            backend: "software".to_string(),
+            software_encoders: sw_encoders,
+            ..Default::default()
+        };
+    }
+
+    let mut encode_caps = Vec::new();
+    for codec in ["h264", "hevc", "av1"] {
+        if let Some(enc_name) = hw_encoder_name(&backend_norm, codec) {
+            let ok8 = micro_probe_hw_encoder(&hw, enc_name, ffi::AV_PIX_FMT_NV12);
+            let ok10 = codec != "h264"
+                && micro_probe_hw_encoder(&hw, enc_name, ffi::AV_PIX_FMT_P010LE);
+            if ok8 || ok10 {
+                encode_caps.push(ProbeCodecCap {
+                    codec: codec.to_string(),
+                    profiles: Vec::new(),
+                    max_bit_depth: if ok10 { 10 } else { 8 },
+                    chroma: vec!["420".to_string()],
+                });
+            }
+        }
+    }
+
+    let mut decode_caps = Vec::new();
+    let dec_candidates: &[(&str, ffi::AVCodecID, i32)] = &[
+        ("h264", ffi::AV_CODEC_ID_H264, 8),
+        ("hevc", ffi::AV_CODEC_ID_HEVC, 10),
+        ("av1", ffi::AV_CODEC_ID_AV1, 10),
+        ("vp9", ffi::AV_CODEC_ID_VP9, 10),
+        ("mpeg2video", ffi::AV_CODEC_ID_MPEG2VIDEO, 8),
+    ];
+    for &(name, cid, max_depth) in dec_candidates {
+        if codec_supports_hw_decode(cid, hw.hw_device_type) {
+            decode_caps.push(ProbeCodecCap {
+                codec: name.to_string(),
+                profiles: Vec::new(),
+                max_bit_depth: max_depth,
+                chroma: vec!["420".to_string()],
+            });
+        }
+    }
+
+    let has_libplacebo = hw.vulkan_ctx.is_some() && has_av_filter("libplacebo");
+    let has_yadif_vk = hw.vulkan_ctx.is_some() && has_av_filter("yadif_vulkan");
+    let filters = ProbeFilterCap {
+        scale_vaapi: backend_norm == "vaapi" && has_av_filter("scale_vaapi"),
+        deinterlace_vaapi: false, // Keep conservative (AMD gfx1150 VA-API VPP deinterlace unsafe)
+        vulkan_libplacebo: has_libplacebo,
+        vulkan_yadif: has_yadif_vk,
+        vaapi_vulkan_reverse_hwmap: false,
+        scale_cuda: (backend_norm == "nvenc" || backend_norm == "cuda")
+            && (has_av_filter("scale_cuda") || has_av_filter("scale_npp")),
+        scale_qsv: backend_norm == "qsv" && has_av_filter("scale_qsv"),
+    };
+
+    if encode_caps.is_empty() && decode_caps.is_empty() && !filters.vulkan_libplacebo {
+        return HardwareProbeOutput {
+            backend: "software".to_string(),
+            software_encoders: sw_encoders,
+            ..Default::default()
+        };
+    }
+
+    let vendor = detect_gpu_vendor_sysfs(&backend_norm, &hw.hw_device);
+    HardwareProbeOutput {
+        backend: backend_norm,
+        device_path: hw.hw_device.clone(),
+        vendor,
+        decode: decode_caps,
+        encode: encode_caps,
+        filters,
+        software_encoders: sw_encoders,
+    }
+}
+
+/// Pre-warms hardware encoder context and optional Vulkan libplacebo shaders
+/// directly in-process via libavcodec/libavfilter (zero CLI ffmpeg forks).
+pub fn warmup_gpu_caches(requested_backend: &str, requested_device: &str, cache_dir: &str) -> i32 {
+    let backend_norm = requested_backend.trim().to_ascii_lowercase();
+    if backend_norm.is_empty() || backend_norm == "software" || backend_norm == "cpu" {
+        return 0;
+    }
+    let mut hw = PersistentHwState::new();
+    let hello = HelloPayload {
+        hw_backend: backend_norm.clone(),
+        hw_device: requested_device.trim().to_string(),
+        cache_dir: cache_dir.trim().to_string(),
+        vaapi_vulkan_reverse_hwmap: false,
+        lane: "interactive".to_string(),
+    };
+    hw.init(&hello);
+    if !hw.hw_context_warm {
+        return 0;
+    }
+    let mut warmed = 0;
+    if let Some(enc_name) = hw_encoder_name(&backend_norm, "h264") {
+        if micro_probe_hw_encoder(&hw, enc_name, ffi::AV_PIX_FMT_NV12) {
+            warmed += 1;
+        }
+    }
+    if hw.vulkan_ctx.is_some() && has_av_filter("libplacebo") {
+        warmed += 1;
+    }
+    warmed
+}

@@ -19,7 +19,8 @@ import (
 
 const (
 	probeSourceRust       = "rust_probe"
-	defaultRustProbeLimit = defaultFFprobeTimeout
+	defaultRustProbeLimit = 30 * time.Second
+	maxRustProbePipeBytes = 16 << 20
 )
 
 // rustProbeSpec mirrors cmd/goby-gpu-helper/src/probe.rs ProbeSpec.
@@ -131,10 +132,6 @@ func (p *rustMediaProber) probeDetailed(
 		ctx = context.Background()
 	}
 
-	if p == nil || p.pool == nil {
-		return p.delegateFallback(ctx, backend, relPath, gpupool.FallbackError{Reason: "rust probe pool unavailable"})
-	}
-
 	timeout := p.timeout
 	if timeout <= 0 {
 		timeout = defaultRustProbeLimit
@@ -142,12 +139,18 @@ func (p *rustMediaProber) probeDetailed(
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Validate path confinement before checking pool availability so escaping
+	// symlinks are always rejected with storage.ErrOutsideRoot.
 	inFile, inputReader, closer, err := openProbeInput(runCtx, backend, relPath)
 	if err != nil {
 		return probe.AssetFacts{}, 0, fmt.Errorf("rust_probe: open %s: %w", relPath, err)
 	}
 	if closer != nil {
 		defer func() { _ = closer.Close() }()
+	}
+
+	if p == nil || p.pool == nil {
+		return p.delegateFallback(ctx, backend, relPath, gpupool.FallbackError{Reason: "rust probe pool unavailable"})
 	}
 
 	spec := rustProbeSpec{
@@ -220,11 +223,41 @@ func openProbeInput(
 		return f, nil, f, nil
 	}
 
-	rc, openErr := backend.OpenRange(ctx, relPath, 0, maxFFprobePipeBytes)
+	rc, openErr := backend.OpenRange(ctx, relPath, 0, maxRustProbePipeBytes)
 	if openErr != nil {
 		return nil, nil, nil, openErr
 	}
 	return nil, rc, rc, nil
+}
+
+func normalizeProbeContainer(raw, hint string) string {
+	for _, token := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
+		switch strings.TrimSpace(token) {
+		case "matroska", "mkv":
+			return "mkv"
+		case "webm":
+			return "webm"
+		case "mp4", "m4v", "m4a", "mov":
+			if strings.EqualFold(hint, "mov") {
+				return "mov"
+			}
+			return "mp4"
+		case "mpegts":
+			return "mpegts"
+		case "avi":
+			return "avi"
+		case "flac":
+			return "flac"
+		case "ogg":
+			return "ogg"
+		case "mp3":
+			return "mp3"
+		}
+	}
+	if h := strings.ToLower(strings.TrimSpace(hint)); h != "" {
+		return h
+	}
+	return strings.ToLower(strings.TrimSpace(raw))
 }
 
 func decodeRustProbeResult(raw json.RawMessage, containerHint string) (probe.AssetFacts, int, error) {
@@ -236,7 +269,7 @@ func decodeRustProbeResult(raw json.RawMessage, containerHint string) (probe.Ass
 		return probe.AssetFacts{}, 0, err
 	}
 
-	container := normalizeFFprobeContainer(doc.Container, containerHint)
+	container := normalizeProbeContainer(doc.Container, containerHint)
 	durationMS := max(doc.DurationMS, int64(0))
 	bitrateBPS := max(doc.BitrateBPS, int64(0))
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
@@ -114,10 +115,24 @@ func (e *WarmPoolExecutor) ExecuteWindow(
 		return err
 	}
 
-	// Pre-check helper compatibility BEFORE acquiring a helper or touching the
-	// input reader so demux_stream bodies are never partially consumed before
-	// routing unsupported pipelines (burn-in, interlaced, SW HDR tone-map, etc.)
-	// to CLI FFmpeg fallback.
+	var ephemeralSubTmp string
+	defer func() {
+		if ephemeralSubTmp != "" {
+			_ = os.Remove(ephemeralSubTmp)
+		}
+	}()
+	if job.Mode == modeWindowCMAF && job.WindowSpec != nil &&
+		job.WindowSpec.BurnSubtitlePath == "" && len(job.WindowSpec.BurnSubtitleData) > 0 {
+		tmpPath, err := writeEphemeralBurnSubtitle(job.WindowSpec.BurnSubtitleData, job.WindowSpec.BurnSubtitleExt)
+		if err != nil {
+			return fmt.Errorf("materialize inline burn subtitle: %w", err)
+		}
+		ephemeralSubTmp = tmpPath
+		specCopy := *job.WindowSpec
+		specCopy.BurnSubtitlePath = tmpPath
+		job.WindowSpec = &specCopy
+	}
+
 	if !e.pool.Enabled() || !helperSupportsJob(job, e.hw, nil) {
 		e.pool.RecordFallback()
 		return e.runFallback(ctx, job, input, emit)
@@ -221,6 +236,12 @@ func buildHelperJobStartPayload(job workerwire.WindowJobHeader, hw ffmpeg.Hardwa
 		payload.EncodeBackend = sel.Encode
 		payload.FilterGraph = filterGraph
 		payload.Threads = s.Threads
+		payload.BurnSubtitlePath = s.BurnSubtitlePath
+		payload.BurnSubtitleCodec = s.BurnSubtitleCodec
+		if s.BurnSubtitleStreamIndex >= 0 {
+			idx := s.BurnSubtitleStreamIndex
+			payload.BurnSubtitleStreamIndex = &idx
+		}
 
 	case modeAudioCMAF:
 		if job.AudioSpec == nil {

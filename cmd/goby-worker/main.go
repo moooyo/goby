@@ -41,12 +41,20 @@ func main() {
 		os.Exit(1)
 	}
 
+	helperBin := strings.TrimSpace(cfg.HelperBin)
+	if helperBin == "" {
+		if found, lookErr := exec.LookPath("goby-gpu-helper"); lookErr == nil {
+			helperBin = found
+		}
+	}
+
 	probeCtx, probeCancel := context.WithTimeout(context.Background(), startupProbeTimeout)
-	hw := ProbeHardware(probeCtx, cfg.FFmpegBin, cfg.HWBackend, cfg.HWDevice)
+	hw := ProbeHardware(probeCtx, helperBin, cfg.HWBackend, cfg.HWDevice)
 	probeCancel()
 
 	logger.Info("hardware probe complete",
 		"worker_id", cfg.WorkerID,
+		"helper_bin", helperBin,
 		"backend", hw.Backend,
 		"device", hw.DevicePath,
 		"vendor", hw.Vendor,
@@ -56,13 +64,13 @@ func main() {
 		"vulkan_yadif", hw.Filters.VulkanYadif,
 	)
 
-	resolvedCacheDir, cacheEnv, cacheErr := ApplyGPUCacheEnv(cfg.GPUCacheDir)
+	resolvedCacheDir, _, cacheErr := ApplyGPUCacheEnv(cfg.GPUCacheDir)
 	if cacheErr != nil {
 		logger.Warn("failed to apply GPU shader cache environment", "cache_dir", cfg.GPUCacheDir, "err", cacheErr)
 	}
 
 	warmupCtx, warmupCancel := context.WithTimeout(context.Background(), startupWarmupTimeout)
-	warmupRes := WarmupGPUCaches(warmupCtx, cfg.FFmpegBin, hw, resolvedCacheDir)
+	warmupRes := WarmupGPUCaches(warmupCtx, helperBin, hw, resolvedCacheDir)
 	warmupCancel()
 
 	logger.Info("GPU shader cache warmup complete",
@@ -72,47 +80,35 @@ func main() {
 		"duration_ms", warmupRes.Duration.Milliseconds(),
 	)
 
-	ffmpegExec := NewFFmpegStreamExecutor(cfg.FFmpegBin, hw).WithEnv(cacheEnv)
-	var (
-		executor StreamExecutor = ffmpegExec
-		warmPool *WarmPoolExecutor
-	)
-	if cfg.WarmPool {
-		helperBin := cfg.HelperBin
-		if helperBin == "" {
-			if found, lookErr := exec.LookPath("goby-gpu-helper"); lookErr == nil {
-				helperBin = found
-			}
+	warmPool := NewWarmPoolExecutor(WarmPoolConfig{
+		HelperBin:        helperBin,
+		PoolSize:         cfg.EncodeSlots,
+		MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+		CacheDir:         resolvedCacheDir,
+		Hardware:         hw,
+		Logger:           logger,
+	})
+	warmPool.SetWarmupResult(warmupRes)
+	if helperBin != "" {
+		startCtx, startCancel := context.WithTimeout(context.Background(), startupWarmupTimeout)
+		if startErr := warmPool.Start(startCtx); startErr != nil {
+			logger.Error("resident Rust media engine pool failed to start", "helper_bin", helperBin, "err", startErr)
 		}
-		warmPool = NewWarmPoolExecutor(WarmPoolConfig{
-			HelperBin:        helperBin,
-			PoolSize:         cfg.EncodeSlots,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			CacheDir:         resolvedCacheDir,
-			Hardware:         hw,
-			Fallback:         ffmpegExec,
-			Logger:           logger,
-		})
-		warmPool.SetWarmupResult(warmupRes)
-		if helperBin != "" {
-			startCtx, startCancel := context.WithTimeout(context.Background(), startupWarmupTimeout)
-			if startErr := warmPool.Start(startCtx); startErr != nil {
-				logger.Warn("warm GPU helper pool startup had errors; CLI FFmpeg fallback remains active", "helper_bin", helperBin, "err", startErr)
-			}
-			startCancel()
-		}
-		st := warmPool.Stats()
-		logger.Info("warm GPU pool initialized",
-			"worker_id", cfg.WorkerID,
-			"enabled", st.Enabled,
-			"helper_bin", helperBin,
-			"pool_size", st.PoolSize,
-			"warm_ready", st.WarmReady,
-			"shaders_warmed", st.ShadersWarmed,
-			"cache_dir", st.CacheDir,
-		)
-		executor = warmPool
+		startCancel()
+	} else {
+		logger.Error("goby-gpu-helper binary not found; transcode jobs cannot execute")
 	}
+	st := warmPool.Stats()
+	logger.Info("resident media engine pool initialized",
+		"worker_id", cfg.WorkerID,
+		"enabled", st.Enabled,
+		"helper_bin", helperBin,
+		"pool_size", st.PoolSize,
+		"warm_ready", st.WarmReady,
+		"shaders_warmed", st.ShadersWarmed,
+		"cache_dir", st.CacheDir,
+	)
+	var executor StreamExecutor = warmPool
 	closeWarmPool := func() {
 		if warmPool == nil {
 			return

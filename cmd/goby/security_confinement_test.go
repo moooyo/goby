@@ -164,8 +164,8 @@ func TestResolvePOSIXInputPathConfinement(t *testing.T) {
 		t.Fatalf("resolvePOSIXInputPath(MemoryBackend) = (%q, %v), want (\"\", nil)", got, err)
 	}
 
-	// ffprobeFallbackProber must reject escaping symlinks before invoking ffprobe.
-	prober := &ffprobeFallbackProber{FFprobeBin: "/nonexistent/ffprobe"}
+	// rustMediaProber must reject escaping symlinks before opening or sending fds to the helper.
+	prober := newRustMediaProber(nil, nil)
 	if _, err := prober.ProbeFallback(context.Background(), posix, "escape.mkv"); !errors.Is(err, storage.ErrOutsideRoot) {
 		t.Fatalf("ProbeFallback(escape.mkv) err = %v, want ErrOutsideRoot", err)
 	}

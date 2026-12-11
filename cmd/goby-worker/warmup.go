@@ -32,11 +32,11 @@ func ApplyGPUCacheEnv(cacheDir string) (resolvedDir string, env []string, err er
 	return gpupool.ApplyGPUCacheEnv(cacheDir)
 }
 
-// WarmupGPUCaches prepares the persistent shader cache directory and runs
-// bounded 1-frame pre-warm compiles in parallel for the primary hardware encoder
-// and (when supported) HDR10 PQ -> BT.709 Vulkan libplacebo tone-mapping.
-func WarmupGPUCaches(ctx context.Context, ffmpegBin string, hw ffmpeg.HardwareMatrix, cacheDir string) WarmupResult {
-	return gpupool.WarmupGPUCaches(ctx, ffmpegBin, hw, cacheDir)
+// WarmupGPUCaches prepares the persistent shader cache directory and invokes
+// `goby-gpu-helper --warmup` to pre-warm hardware encoders and Vulkan libplacebo
+// shaders in-process (zero CLI ffmpeg forks).
+func WarmupGPUCaches(ctx context.Context, helperBin string, hw ffmpeg.HardwareMatrix, cacheDir string) WarmupResult {
+	return gpupool.WarmupGPUCaches(ctx, helperBin, hw, cacheDir)
 }
 
 func warmupGPUCachesWithRunner(

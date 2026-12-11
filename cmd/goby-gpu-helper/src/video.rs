@@ -67,17 +67,53 @@ pub fn has_unsupported_filter_graph(fg: &str, allow_vulkan_hdr: bool) -> bool {
     if fg.is_empty() {
         return false;
     }
-    if fg.contains("subtitles=")
-        || fg.contains("zscale")
-        || fg.contains("bwdif")
-        || fg.contains("yadif")
-    {
-        return true;
-    }
-    if !allow_vulkan_hdr && (fg.contains("libplacebo") || fg.contains("tonemap")) {
+    if !allow_vulkan_hdr && fg.contains("libplacebo") {
         return true;
     }
     false
+}
+
+fn escape_ffmpeg_filter_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 8);
+    for ch in path.chars() {
+        match ch {
+            '\\' | ':' | '\'' | '[' | ']' | ',' | ';' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn has_av_filter_named(name: &str) -> bool {
+    let Some(c) = to_cstring(name) else {
+        return false;
+    };
+    unsafe { !ffi::avfilter_get_by_name(c.as_ptr()).is_null() }
+}
+
+fn build_sw_hdr_tonemap_chain(need_scale: bool, target_w: i32, target_h: i32, dst_sw_fmt: &str) -> String {
+    let hdr_strip = "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,\
+        sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL,\
+        sidedata=mode=delete:type=DYNAMIC_HDR_PLUS,\
+        sidedata=mode=delete:type=DOVI_RPU_BUFFER,\
+        sidedata=mode=delete:type=DOVI_METADATA";
+    let scale_prefix = if need_scale {
+        format!("scale=w={}:h={},", target_w, target_h)
+    } else {
+        String::new()
+    };
+    if has_av_filter_named("zscale") && has_av_filter_named("tonemap") {
+        format!(
+            "{}zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+            tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format={},{}",
+            scale_prefix, dst_sw_fmt, hdr_strip
+        )
+    } else {
+        format!("{}format={},{}", scale_prefix, dst_sw_fmt, hdr_strip)
+    }
 }
 
 pub fn deinterlace_filter_for_backend(filter_backend: &str, decode_backend: &str) -> &'static str {
@@ -180,22 +216,33 @@ pub fn resolve_chunk_duration_ms(grid_ms: i64, chunk_ms: i64) -> i64 {
     }
 }
 
-fn write_window_cmaf_header(ofmt: *mut ffi::AVFormatContext, chunk_ms: i64) -> c_int {
+fn write_output_header(
+    ofmt: *mut ffi::AVFormatContext,
+    container: &str,
+    chunk_ms: i64,
+) -> c_int {
     let mut mux_opts = AvDict::new();
-    if chunk_ms > 0 {
-        mux_opts.set(
-            "movflags",
-            "empty_moov+delay_moov+default_base_moof+frag_discont",
-        );
-        mux_opts.set("frag_duration", &(chunk_ms * 1000).to_string());
+    let is_mp4 = container.is_empty() || container.eq_ignore_ascii_case("mp4");
+    if is_mp4 {
+        if chunk_ms > 0 {
+            mux_opts.set(
+                "movflags",
+                "empty_moov+delay_moov+default_base_moof+frag_discont",
+            );
+            mux_opts.set("frag_duration", &(chunk_ms * 1000).to_string());
+            unsafe {
+                (*ofmt).flush_packets = 1;
+            }
+        } else {
+            mux_opts.set(
+                "movflags",
+                "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont",
+            );
+        }
+    } else {
         unsafe {
             (*ofmt).flush_packets = 1;
         }
-    } else {
-        mux_opts.set(
-            "movflags",
-            "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont",
-        );
     }
     unsafe { ffi::avformat_write_header(ofmt, mux_opts.as_mut_ptr_ptr()) }
 }
@@ -342,8 +389,10 @@ impl<'a> VideoEncPipe<'a> {
         // sharing the same non-empty stream_key on progressive sources. Never
         // cache stateful temporal deinterlace graphs (bwdif/yadif_cuda/vpp_qsv)
         // across seeks, or buffered tail frames from t1 would leak into t2.
-        let graph_cacheable =
-            hw_frames_cacheable && !job.stream_key.is_empty() && !job.source_interlaced;
+        let graph_cacheable = hw_frames_cacheable
+            && !job.stream_key.is_empty()
+            && !job.source_interlaced
+            && job.burn_subtitle_path.is_empty();
         self.init_dec_frames_epoch = self.hw.dec_frames_epoch();
 
         let (src_tb, src_sar, src_fr, color_space, color_range, color_primaries, color_trc) = unsafe {
@@ -1165,6 +1214,51 @@ fn build_filter_descr(
     dst_hw_fmt: &str,
     dst_sw_fmt: &str,
 ) -> String {
+    let need_sw_hdr = is_hdr_source(&job.source_hdr) && !should_preserve_hdr(job) && !use_vulkan_hdr;
+    let need_burn_sub = !job.burn_subtitle_path.is_empty();
+
+    if need_sw_hdr || need_burn_sub {
+        let mut chain: Vec<String> = Vec::new();
+        if decoded_hw {
+            let dl_fmt = pix_fmt_name(src_sw_fmt).unwrap_or_else(|| {
+                if need_sw_hdr {
+                    "p010le".to_string()
+                } else {
+                    "nv12".to_string()
+                }
+            });
+            chain.push(format!("hwdownload,format={}", dl_fmt));
+        }
+        if job.source_interlaced {
+            chain.push(deinterlace_filter_for_backend("software", "software").to_string());
+        }
+        if need_sw_hdr {
+            chain.push(build_sw_hdr_tonemap_chain(
+                need_scale,
+                target_w,
+                target_h,
+                if use_hw_encode { dst_hw_fmt } else { dst_sw_fmt },
+            ));
+        } else if need_scale {
+            chain.push(format!("scale=w={}:h={}", target_w, target_h));
+        }
+        if need_burn_sub {
+            let escaped = escape_ffmpeg_filter_path(&job.burn_subtitle_path);
+            chain.push(format!("subtitles=filename='{}'", escaped));
+        }
+        if use_hw_encode {
+            chain.push(format!("format={}", dst_hw_fmt));
+            if job.encode_backend.eq_ignore_ascii_case("vaapi")
+                || job.encode_backend.eq_ignore_ascii_case("qsv")
+            {
+                chain.push("hwupload=extra_hw_frames=64".to_string());
+            }
+        } else if !need_sw_hdr {
+            chain.push(format!("format={}", dst_sw_fmt));
+        }
+        return chain.join(",");
+    }
+
     if use_vulkan_hdr {
         // Persistent Vulkan libplacebo HDR->SDR BT.2390 tone-mapping + fused GPU scale.
         // Forward 'hwmap' and 'libplacebo' bind to persistent vulkan_ctx while
@@ -1458,17 +1552,13 @@ pub fn run_window_cmaf(
     out_file: File,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
-    // Graceful fallback checks for complex paths better handled by CLI FFmpeg.
     let preserve_hdr = should_preserve_hdr(job);
     let allow_vk_hdr = can_run_vulkan_hdr(job, hw);
-    if is_hdr_source(&job.source_hdr) && !preserve_hdr && !allow_vk_hdr {
+    if is_dolby_vision_source(&job.source_hdr) && !preserve_hdr && !allow_vk_hdr {
         return JobResult::error(
             "unsupported",
-            true,
-            format!(
-                "HDR source '{}' requires Vulkan libplacebo or CLI tone-mapping fallback",
-                job.source_hdr
-            ),
+            false,
+            "dolby vision tone-mapping requires vulkan libplacebo filter",
         );
     }
     if (job.filter_backend.eq_ignore_ascii_case("vulkan") && !allow_vk_hdr)
@@ -1477,7 +1567,7 @@ pub fn run_window_cmaf(
         return JobResult::error(
             "unsupported",
             true,
-            "custom/vulkan filter graph requires CLI FFmpeg fallback",
+            "vulkan libplacebo filter requested but unavailable on helper",
         );
     }
 
@@ -1545,7 +1635,12 @@ pub fn run_window_cmaf(
         Ok(i) => i,
         Err(res) => return res,
     };
-    let mut ofmt = match AvFormatOutput::open_cmaf(out_file, cancel) {
+    let output_fmt = match job.output_container.trim().to_ascii_lowercase().as_str() {
+        "mkv" | "matroska" => "matroska",
+        "webm" => "webm",
+        _ => "mp4",
+    };
+    let mut ofmt = match AvFormatOutput::open_container(output_fmt, out_file, cancel) {
         Ok(o) => o,
         Err(res) => return res,
     };
@@ -1847,7 +1942,7 @@ pub fn run_window_cmaf(
                             pkt.unref();
                             return res;
                         }
-                        let herr = write_window_cmaf_header(ofmt.as_mut_ptr(), vp.chunk_ms);
+                        let herr = write_output_header(ofmt.as_mut_ptr(), output_fmt, vp.chunk_ms);
                         if herr < 0 {
                             vdec_frame.unref();
                             pkt.unref();
@@ -2026,7 +2121,7 @@ pub fn run_window_cmaf(
                     vdec_frame.unref();
                     return res;
                 }
-                let herr = write_window_cmaf_header(ofmt.as_mut_ptr(), vp.chunk_ms);
+                let herr = write_output_header(ofmt.as_mut_ptr(), output_fmt, vp.chunk_ms);
                 if herr < 0 {
                     vdec_frame.unref();
                     return JobResult::error(

@@ -5,15 +5,16 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 )
 
 type probeRunner func(ctx context.Context, args []string) error
 
-// ProbeHardware runs real startup encode, decode (8-bit & 10-bit), and GPU
-// filter micro-probes via kernel/ffmpeg (sharing the exact same implementation
-// as compute.ProbeHardware while keeping goby-worker free of DB drivers).
-func ProbeHardware(ctx context.Context, ffmpegBin, backend, devicePath string) ffmpeg.HardwareMatrix {
-	return ffmpeg.ProbeHardware(ctx, ffmpegBin, backend, devicePath)
+// ProbeHardware runs real startup encode, decode, and GPU filter micro-probes
+// in-process via the Rust goby-gpu-helper (`--probe-hw`), zero CLI ffmpeg forks.
+func ProbeHardware(ctx context.Context, helperBin, backend, devicePath string) ffmpeg.HardwareMatrix {
+	hw, _ := gpupool.ProbeHardwareWithHelper(ctx, helperBin, backend, devicePath)
+	return hw
 }
 
 func probeHardwareWithRunner(ctx context.Context, run probeRunner, backend, devicePath string) ffmpeg.HardwareMatrix {

@@ -926,10 +926,20 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 			want:    true,
 		},
 		{
-			name: "interlaced vaapi rejected when external filter graph has yadif",
+			name: "interlaced vaapi supported when external filter graph has yadif",
 			payload: func() helperwire.JobStartPayload {
 				p := baseInterlaced
 				p.FilterGraph = "yadif=0:-1:1"
+				return p
+			}(),
+			hw:   testVAAPIMatrix(false),
+			want: true,
+		},
+		{
+			name: "bitmap overlay filter graph rejected",
+			payload: func() helperwire.JobStartPayload {
+				p := baseInterlaced
+				p.FilterGraph = "overlay=0:0"
 				return p
 			}(),
 			hw:   testVAAPIMatrix(false),

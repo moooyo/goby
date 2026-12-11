@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -100,7 +99,14 @@ func NewWorkerServer(
 		logger = slog.Default()
 	}
 	if executor == nil {
-		executor = NewFFmpegStreamExecutor(cfg.FFmpegBin, hw)
+		executor = NewWarmPoolExecutor(WarmPoolConfig{
+			HelperBin:        cfg.HelperBin,
+			PoolSize:         cfg.EncodeSlots,
+			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+			CacheDir:         cfg.GPUCacheDir,
+			Hardware:         hw,
+			Logger:           logger,
+		})
 	}
 	slotCount := cfg.EncodeSlots
 	if slotCount <= 0 {
@@ -469,106 +475,6 @@ func validateWindowJob(job workerwire.WindowJobHeader) error {
 		}
 	default:
 		return fmt.Errorf("unsupported mode %q", job.Mode)
-	}
-	return nil
-}
-
-// FFmpegStreamExecutor is the production StreamExecutor invoking FFmpeg directly
-// via exec.CommandContext (zero shell wrappers) and splitting stdout fMP4 boxes
-// via stream.StreamSplitter.
-type FFmpegStreamExecutor struct {
-	ffmpegBin string
-	hw        ffmpeg.HardwareMatrix
-	extraEnv  []string
-}
-
-// NewFFmpegStreamExecutor creates a production FFmpegStreamExecutor bound to
-// ffmpegBin and the worker's probed hardware matrix.
-func NewFFmpegStreamExecutor(ffmpegBin string, hw ffmpeg.HardwareMatrix) *FFmpegStreamExecutor {
-	return &FFmpegStreamExecutor{
-		ffmpegBin: ffmpegBin,
-		hw:        hw,
-	}
-}
-
-// WithEnv attaches an environment overlay (such as prepared GPU shader cache
-// variables) inherited by every spawned FFmpeg subprocess.
-func (e *FFmpegStreamExecutor) WithEnv(env []string) *FFmpegStreamExecutor {
-	e.extraEnv = append([]string(nil), env...)
-	return e
-}
-
-// ExecuteWindow runs FFmpeg for job and streams CMAF SegmentFrames via emit.
-func (e *FFmpegStreamExecutor) ExecuteWindow(
-	ctx context.Context,
-	job workerwire.WindowJobHeader,
-	input io.Reader,
-	emit FrameEmitter,
-) error {
-	var ephemeralSubTmp string
-	defer func() {
-		if ephemeralSubTmp != "" {
-			_ = os.Remove(ephemeralSubTmp)
-		}
-	}()
-	if job.Mode == modeWindowCMAF && job.WindowSpec != nil &&
-		job.WindowSpec.BurnSubtitlePath == "" && len(job.WindowSpec.BurnSubtitleData) > 0 {
-		tmpPath, err := writeEphemeralBurnSubtitle(job.WindowSpec.BurnSubtitleData, job.WindowSpec.BurnSubtitleExt)
-		if err != nil {
-			return fmt.Errorf("materialize inline burn subtitle: %w", err)
-		}
-		ephemeralSubTmp = tmpPath
-		specCopy := *job.WindowSpec
-		specCopy.BurnSubtitlePath = tmpPath
-		job.WindowSpec = &specCopy
-	}
-
-	args, err := buildJobFFmpegArgs(job, e.hw)
-	if err != nil {
-		return err
-	}
-
-	cmdCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	cmd := exec.CommandContext(cmdCtx, e.ffmpegBin, args...)
-	if len(e.extraEnv) > 0 {
-		cmd.Env = mergeEnv(os.Environ(), e.extraEnv)
-	}
-	if job.InputMode == inputModeDemuxStream {
-		cmd.Stdin = input
-	}
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("ffmpeg stdout pipe: %w", err)
-	}
-	stderrBuf := &limitedBuffer{limit: maxStderrCaptureBytes}
-	cmd.Stderr = stderrBuf
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start ffmpeg: %w", err)
-	}
-
-	windowReached, streamErr := runCMAFPipeline(stdout, job, emit)
-
-	if streamErr != nil || windowReached {
-		cancel()
-	}
-	_, _ = io.Copy(io.Discard, stdout)
-	waitErr := cmd.Wait()
-
-	if streamErr != nil {
-		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
-			return fmt.Errorf("%w (ffmpeg stderr: %s)", streamErr, msg)
-		}
-		return streamErr
-	}
-	if waitErr != nil && !windowReached {
-		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
-			return fmt.Errorf("ffmpeg exited with error: %w (stderr: %s)", waitErr, msg)
-		}
-		return fmt.Errorf("ffmpeg exited with error: %w", waitErr)
 	}
 	return nil
 }

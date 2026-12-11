@@ -260,7 +260,9 @@ fn execute_job(
                 let jid = job.job_id.clone();
                 let r = match job.mode.as_str() {
                     "audio_cmaf" => audio::run_audio_cmaf(&job, in_file, out_file, cancel),
-                    "window_cmaf" => video::run_window_cmaf(&job, hw, in_file, out_file, cancel),
+                    "window_cmaf" | "progressive" => {
+                        video::run_window_cmaf(&job, hw, in_file, out_file, cancel)
+                    }
                     other => {
                         drop(in_file);
                         drop(out_file);
@@ -527,10 +529,67 @@ fn ctrl_reader_main(
     }
 }
 
+fn run_cli_subcommand_if_requested() -> Option<ExitCode> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        return None;
+    }
+    let mut mode = "";
+    let mut backend = String::new();
+    let mut device = String::new();
+    let mut cache_dir = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--probe-hw" => mode = "probe-hw",
+            "--warmup" => mode = "warmup",
+            "--backend" if i + 1 < args.len() => {
+                i += 1;
+                backend = args[i].clone();
+            }
+            "--device" if i + 1 < args.len() => {
+                i += 1;
+                device = args[i].clone();
+            }
+            "--cache-dir" if i + 1 < args.len() => {
+                i += 1;
+                cache_dir = args[i].clone();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    match mode {
+        "probe-hw" => {
+            let out = hw::probe_hardware_matrix(&backend, &device);
+            match serde_json::to_string(&out) {
+                Ok(s) => {
+                    println!("{}", s);
+                    Some(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    eprintln!("goby-gpu-helper: serialize probe-hw output: {}", e);
+                    Some(ExitCode::FAILURE)
+                }
+            }
+        }
+        "warmup" => {
+            let warmed = hw::warmup_gpu_caches(&backend, &device, &cache_dir);
+            println!("{{\"shaders_warmed\":{}}}", warmed);
+            Some(ExitCode::SUCCESS)
+        }
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     ignore_sigpipe();
     unsafe {
         ffi::av_log_set_level(ffi::AV_LOG_WARNING as std::ffi::c_int);
+    }
+
+    if let Some(code) = run_cli_subcommand_if_requested() {
+        return code;
     }
 
     // Inherit anonymous AF_UNIX SOCK_STREAM control socket from Go host on fd 3.

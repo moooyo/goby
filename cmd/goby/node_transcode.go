@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -21,6 +20,8 @@ import (
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -52,7 +53,7 @@ var globalBurnSubMu sync.Mutex
 type schedulerTranscodeAdapter struct {
 	scheduler     *compute.Scheduler
 	blobs         blob.Store
-	ffmpegBin     string
+	warmPool      *gpupool.Pool
 	internalURL   string
 	signer        *ticket.Signer
 	now           func() time.Time
@@ -598,15 +599,15 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		defer release()
 	}
 
-	bin := strings.TrimSpace(a.ffmpegBin)
-	if bin == "" {
-		bin = defaultFFmpegBin
+	if a.warmPool == nil || !a.warmPool.Enabled() {
+		return errors.New("transcode: resident Rust media engine pool is not configured for progressive streaming")
 	}
 	inputPath, err := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
 	if err != nil {
 		return err
 	}
 	var stdin io.ReadCloser
+	inputMode := "local_file"
 	if inputPath == "" {
 		if req.Backend == nil {
 			return mediaplane.ErrAssetNotFound
@@ -617,7 +618,7 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		}
 		defer func() { _ = rc.Close() }()
 		stdin = rc
-		inputPath = "pipe:0"
+		inputMode = compute.InputModeDemuxStream
 	}
 
 	container := strings.ToLower(strings.TrimSpace(req.Container))
@@ -625,22 +626,6 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		container = "mp4"
 	}
 	progSpec := a.buildProgressiveSpec(inputPath, container, req)
-	args, err := ffmpeg.BuildProgressiveArgs(progSpec)
-	if err != nil {
-		return err
-	}
-
-	cmd := exec.CommandContext(ctx, bin, args...)
-	if stdin != nil {
-		cmd.Stdin = stdin
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
 
 	switch container {
 	case "mkv":
@@ -650,19 +635,69 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 	default:
 		w.Header().Set("Content-Type", "video/mp4")
 	}
-	w.WriteHeader(http.StatusOK)
 	if r != nil && r.Method == http.MethodHead {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		w.WriteHeader(http.StatusOK)
 		return nil
 	}
 
-	_, copyErr := io.Copy(w, stdout)
-	waitErr := cmd.Wait()
-	if copyErr != nil {
-		return copyErr
+	hw := a.getLocalHardware()
+	sel := hw.SelectBackend(ffmpeg.BackendRequest{
+		SourceCodec:      progSpec.SourceCodec,
+		SourceBitDepth:   progSpec.SourceBitDepth,
+		SourceHDR:        progSpec.SourceHDR,
+		SourceInterlaced: progSpec.SourceInterlaced,
+		TargetCodec:      progSpec.VideoCodec,
+		TargetBitDepth:   progSpec.TargetBitDepth,
+	})
+	payload := helperwire.JobStartPayload{
+		JobID:                   fmt.Sprintf("prog-a%d-%d", req.Asset.AssetID, time.Now().UnixNano()),
+		Mode:                    "progressive",
+		InputMode:               inputMode,
+		InputURL:                inputPath,
+		OutputContainer:         container,
+		StartMS:                 progSpec.StartMS,
+		VideoStreamIndex:        progSpec.VideoStreamIndex,
+		AudioStreamIndex:        progSpec.AudioStreamIndex,
+		VideoCodec:              progSpec.VideoCodec,
+		AudioCodec:              progSpec.AudioCodec,
+		TargetWidth:             progSpec.TargetWidth,
+		TargetHeight:            progSpec.TargetHeight,
+		VideoBitrateBPS:         progSpec.VideoBitrateBPS,
+		TargetBitDepth:          progSpec.TargetBitDepth,
+		AudioChannels:           progSpec.AudioChannels,
+		AudioBitrateBPS:         progSpec.AudioBitrateBPS,
+		SourceCodec:             progSpec.SourceCodec,
+		SourceBitDepth:          progSpec.SourceBitDepth,
+		SourceHDR:               progSpec.SourceHDR,
+		SourceInterlaced:        progSpec.SourceInterlaced,
+		VAAPIVulkanReverseHWMap: hw.Filters.VAAPIVulkanReverseHWMap,
+		DecodeBackend:           sel.Decode,
+		FilterBackend:           sel.Filter,
+		EncodeBackend:           sel.Encode,
 	}
-	return waitErr
+
+	wroteHeader := false
+	return a.warmPool.RunJob(ctx, payload, stdin, func(outR io.Reader) (bool, error) {
+		buf := make([]byte, 32<<10)
+		for {
+			n, rerr := outR.Read(buf)
+			if n > 0 {
+				if !wroteHeader {
+					w.WriteHeader(http.StatusOK)
+					wroteHeader = true
+				}
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					return true, werr
+				}
+			}
+			if errors.Is(rerr, io.EOF) {
+				return false, nil
+			}
+			if rerr != nil {
+				return false, rerr
+			}
+		}
+	})
 }
 
 func (a *schedulerTranscodeAdapter) buildProgressiveSpec(
@@ -1089,7 +1124,7 @@ type serverVideoCodecProvider struct {
 }
 
 func newServerVideoCodecProvider(
-	ffmpegBin string,
+	localSWEncoders []string,
 	localHW ffmpeg.HardwareMatrix,
 	registry *compute.WorkerRegistry,
 	eventBus bus.Bus,
@@ -1098,7 +1133,7 @@ func newServerVideoCodecProvider(
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
-	baseLocal := mergeHardwareEncodeCodecs(probeLocalVideoEncoders(ffmpegBin), localHW)
+	baseLocal := mergeHardwareEncodeCodecs(localSWEncoders, localHW)
 	p := &serverVideoCodecProvider{
 		localCodecs: baseLocal,
 		registry:    registry,
@@ -1169,12 +1204,11 @@ func (p *serverVideoCodecProvider) Codecs() []string {
 	return out
 }
 
-// probeServerVideoCodecs returns the canonical union of locally compiled FFmpeg
-// video encoders and active remote compute workers' verified hardware encoders.
-// Returns nil when neither local nor cluster encoders are discovered so callers
-// fall back to default codec preference.
-func probeServerVideoCodecs(ctx context.Context, ffmpegBin string, registry *compute.WorkerRegistry) []string {
-	localCodecs := probeLocalVideoEncoders(ffmpegBin)
+// probeServerVideoCodecs returns the canonical union of locally compiled Rust
+// media engine video encoders and active remote compute workers' verified
+// hardware encoders.
+func probeServerVideoCodecs(ctx context.Context, helperBin string, registry *compute.WorkerRegistry) []string {
+	_, localCodecs := compute.ProbeHardwareWithEncoders(ctx, helperBin, ffmpeg.BackendSoftware, "")
 	var clusterCodecs []string
 	if registry != nil {
 		clusterCodecs = registry.ClusterVideoCodecs(ctx)
@@ -1221,44 +1255,11 @@ func mergeVideoCodecs(groups ...[]string) []string {
 	return out
 }
 
-// probeLocalVideoEncoders inspects the local ffmpeg binary once at node startup to
-// discover which canonical Tier 3 software video encoders ("h264", "hevc", "av1")
-// are compiled in. Returns nil when ffmpeg is unavailable or probing fails so callers
-// fall back to default codec preference.
-func probeLocalVideoEncoders(ffmpegBin string) []string {
-	bin := strings.TrimSpace(ffmpegBin)
-	if bin == "" {
-		return nil
-	}
-	if _, err := exec.LookPath(bin); err != nil {
-		return nil
-	}
+// probeLocalVideoEncoders queries the Rust goby-gpu-helper (`--probe-hw`) for
+// compiled-in software video encoders ("h264", "hevc", "av1") without invoking CLI ffmpeg.
+func probeLocalVideoEncoders(helperBin string) []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "-hide_banner", "-encoders").Output()
-	if err != nil || len(out) == 0 {
-		return nil
-	}
-	text := string(out)
-	var codecs []string
-	if hasFFmpegEncoderToken(text, "libx264") {
-		codecs = append(codecs, "h264")
-	}
-	if hasFFmpegEncoderToken(text, "libx265") {
-		codecs = append(codecs, "hevc")
-	}
-	if hasFFmpegEncoderToken(text, "libaom-av1") {
-		codecs = append(codecs, "av1")
-	}
+	_, codecs := compute.ProbeHardwareWithEncoders(ctx, helperBin, ffmpeg.BackendSoftware, "")
 	return codecs
-}
-
-func hasFFmpegEncoderToken(output, encoderName string) bool {
-	for line := range strings.SplitSeq(output, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[1] == encoderName {
-			return true
-		}
-	}
-	return false
 }

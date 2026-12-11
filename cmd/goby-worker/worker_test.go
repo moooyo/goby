@@ -23,6 +23,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
@@ -992,19 +993,81 @@ func buildWorkerSyntheticCMAFStream(t *testing.T, audioOnly bool, startBaseMS in
 	return stream.Bytes()
 }
 
-func writeWorkerFakeFFmpeg(t *testing.T, streamBytes []byte) string {
+func TestWorkerFakeHelperProcess(t *testing.T) {
+	if os.Getenv("GOBY_WORKER_FAKE_HELPER") != "1" {
+		return
+	}
+	data, err := os.ReadFile(os.Getenv("GOBY_WORKER_FAKE_STREAM_PATH"))
+	if err != nil {
+		os.Exit(2)
+	}
+	conn, err := helperwire.OpenInheritedConn()
+	if err != nil {
+		os.Exit(3)
+	}
+	defer conn.Close()
+	for {
+		msg, fds, err := conn.RecvMessage()
+		if err != nil {
+			os.Exit(0)
+		}
+		switch msg.Op {
+		case helperwire.OpHello:
+			_ = conn.Send(helperwire.Message{
+				Op:            helperwire.OpReady,
+				PID:           os.Getpid(),
+				HWBackend:     "software",
+				SupportedJobs: []string{"transcode"},
+			})
+		case helperwire.OpRun:
+			var outF *os.File
+			for i, role := range msg.FDs {
+				if i < len(fds) {
+					if role == "out" {
+						outF = fds[i]
+					} else {
+						_ = fds[i].Close()
+					}
+				}
+			}
+			if outF != nil {
+				_, _ = outF.Write(data)
+				_ = outF.Close()
+			}
+			_ = conn.Send(helperwire.Message{
+				Op:     helperwire.OpDone,
+				ID:     msg.ID,
+				Frames: 1,
+			})
+		case helperwire.OpShutdown:
+			os.Exit(0)
+		}
+	}
+}
+
+func newFakeWorkerWarmPoolExecutor(t *testing.T, streamBytes []byte, hw ffmpeg.HardwareMatrix) *WarmPoolExecutor {
 	t.Helper()
 	dir := t.TempDir()
 	dataPath := filepath.Join(dir, "stream.fmp4")
 	if err := os.WriteFile(dataPath, streamBytes, 0o600); err != nil {
 		t.Fatalf("write synthetic fmp4: %v", err)
 	}
-	scriptPath := filepath.Join(dir, "fake-ffmpeg.sh")
-	script := fmt.Sprintf("#!/bin/sh\nexec cat %q\n", dataPath)
+	scriptPath := filepath.Join(dir, "fake-helper.sh")
+	script := fmt.Sprintf("#!/bin/sh\nGOBY_WORKER_FAKE_HELPER=1 GOBY_WORKER_FAKE_STREAM_PATH=%q exec %q -test.run=^TestWorkerFakeHelperProcess$\n", dataPath, os.Args[0])
 	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
-		t.Fatalf("write fake ffmpeg script: %v", err)
+		t.Fatalf("write fake helper script: %v", err)
 	}
-	return scriptPath
+	wp := NewWarmPoolExecutor(WarmPoolConfig{
+		HelperBin: scriptPath,
+		PoolSize:  1,
+		CacheDir:  filepath.Join(dir, "cache"),
+		Hardware:  hw,
+	})
+	if err := wp.Start(context.Background()); err != nil {
+		t.Fatalf("start fake worker warm pool: %v", err)
+	}
+	t.Cleanup(func() { _ = wp.Close(context.Background()) })
+	return wp
 }
 
 func parseWorkerEmittedFragment(t *testing.T, initSeg, fragBytes []byte) stream.StreamFragment {
@@ -1034,8 +1097,7 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 			gridMS    = int64(4000)
 			fragCount = 3
 		)
-		fakeBin := writeWorkerFakeFFmpeg(t, buildWorkerSyntheticCMAFStream(t, false, 0, fragCount, gridMS))
-		exec := NewFFmpegStreamExecutor(fakeBin, swHW)
+		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, false, 0, fragCount, gridMS), swHW)
 
 		var frames []workerwire.SegmentFrame
 		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
@@ -1090,8 +1152,7 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 			gridMS          = int64(4000)
 			fragCount       = 2
 		)
-		fakeBin := writeWorkerFakeFFmpeg(t, buildWorkerSyntheticCMAFStream(t, false, 0, fragCount, gridMS))
-		exec := NewFFmpegStreamExecutor(fakeBin, swHW)
+		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, false, 0, fragCount, gridMS), swHW)
 
 		var frames []workerwire.SegmentFrame
 		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
@@ -1139,8 +1200,7 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 			gridMS    = int64(4000)
 			fragCount = 2
 		)
-		fakeBin := writeWorkerFakeFFmpeg(t, buildWorkerSyntheticCMAFStream(t, true, 0, fragCount, gridMS))
-		exec := NewFFmpegStreamExecutor(fakeBin, swHW)
+		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, true, 0, fragCount, gridMS), swHW)
 
 		var frames []workerwire.SegmentFrame
 		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
@@ -1185,8 +1245,7 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 			gridMS    = int64(4000)
 			fragCount = 2
 		)
-		fakeBin := writeWorkerFakeFFmpeg(t, buildWorkerSyntheticCMAFStream(t, false, int64(startSeg)*gridMS, fragCount, gridMS))
-		exec := NewFFmpegStreamExecutor(fakeBin, swHW)
+		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, false, int64(startSeg)*gridMS, fragCount, gridMS), swHW)
 
 		var frames []workerwire.SegmentFrame
 		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
@@ -1311,8 +1370,7 @@ func TestFFmpegStreamExecutorAudioScheduleAlignment(t *testing.T) {
 	t.Run("synthetic_audio_schedule_aligns_and_honors_window_cap", func(t *testing.T) {
 		// 3 chunks of 188 frames (4010.67ms each = 12032ms total), starting at seg 2 (8120ms),
 		// with 4 schedule entries (windowSegs=2 + 2 lookahead padding) -> emits init + 2 aligned segments.
-		fakeBin := writeWorkerFakeFFmpeg(t, buildWorkerMultiFrameAACStream(t, 0, 3, 188))
-		exec := NewFFmpegStreamExecutor(fakeBin, swHW)
+		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerMultiFrameAACStream(t, 0, 3, 188), swHW)
 
 		var frames []workerwire.SegmentFrame
 		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
@@ -1365,9 +1423,13 @@ func TestFFmpegStreamExecutorAudioScheduleAlignment(t *testing.T) {
 	})
 
 	t.Run("real_ffmpeg_audio_schedule_alignment", func(t *testing.T) {
+		helperBin, err := exec.LookPath("goby-gpu-helper")
+		if err != nil {
+			t.Skip("goby-gpu-helper not found on PATH")
+		}
 		ffmpegBin, err := exec.LookPath("ffmpeg")
 		if err != nil {
-			t.Skip("ffmpeg not found on PATH")
+			t.Skip("ffmpeg fixture synthesizer not found on PATH")
 		}
 		dir := t.TempDir()
 		wavPath := filepath.Join(dir, "tone.wav")
@@ -1384,7 +1446,16 @@ func TestFFmpegStreamExecutorAudioScheduleAlignment(t *testing.T) {
 			t.Fatalf("read wav: %v", err)
 		}
 
-		executor := NewFFmpegStreamExecutor(ffmpegBin, swHW)
+		executor := NewWarmPoolExecutor(WarmPoolConfig{
+			HelperBin: helperBin,
+			PoolSize:  1,
+			CacheDir:  filepath.Join(dir, "cache"),
+			Hardware:  swHW,
+		})
+		if err := executor.Start(ctx); err != nil {
+			t.Fatalf("WarmPoolExecutor.Start: %v", err)
+		}
+		defer func() { _ = executor.Close(context.Background()) }()
 		var frames []workerwire.SegmentFrame
 		err = executor.ExecuteWindow(ctx, workerwire.WindowJobHeader{
 			JobID:          "job-real-ffmpeg-audio-align",

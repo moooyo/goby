@@ -1,71 +1,15 @@
 package ffmpeg
 
 import (
-	"bytes"
 	"context"
-	"errors"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
-const perProbeTimeout = 5 * time.Second
-
-// ProbeRunner executes one FFmpeg probe argv with optional stdin bytes and
+// ProbeRunner executes one probe argv with optional stdin bytes and
 // returns captured stdout bytes (when writing to pipe:1) or an error.
 type ProbeRunner func(ctx context.Context, args []string, stdin []byte) ([]byte, error)
-
-// ProbeHardware runs real minimal startup micro-probes for hardware encode,
-// hardware decode (8-bit and 10-bit independently), and GPU filters to build an
-// accurate HardwareMatrix. If ffmpegBin is absent or the configured GPU backend
-// fails probing, ProbeHardware safely falls back to a software matrix.
-func ProbeHardware(ctx context.Context, ffmpegBin, backend, devicePath string) HardwareMatrix {
-	normBackend := normalizeProbeBackend(backend)
-	if normBackend == BackendSoftware {
-		return HardwareMatrix{Backend: BackendSoftware}
-	}
-
-	bin := strings.TrimSpace(ffmpegBin)
-	if bin == "" {
-		return HardwareMatrix{Backend: BackendSoftware}
-	}
-	resolvedBin, err := exec.LookPath(bin)
-	if err != nil {
-		return HardwareMatrix{Backend: BackendSoftware}
-	}
-
-	runner := func(pctx context.Context, args []string, stdin []byte) ([]byte, error) {
-		runCtx, cancel := context.WithTimeout(pctx, perProbeTimeout)
-		defer cancel()
-		cmd := exec.CommandContext(runCtx, resolvedBin, args...)
-		if len(stdin) > 0 {
-			cmd.Stdin = bytes.NewReader(stdin)
-		}
-		captureStdout := len(args) > 0 && args[len(args)-1] == "pipe:1"
-		var stdout bytes.Buffer
-		if captureStdout {
-			cmd.Stdout = &stdout
-		} else {
-			cmd.Stdout = io.Discard
-		}
-		cmd.Stderr = io.Discard
-		if err := cmd.Run(); err != nil {
-			return nil, err
-		}
-		if captureStdout {
-			if stdout.Len() == 0 {
-				return nil, errors.New("ffmpeg: empty synthetic probe sample")
-			}
-			return stdout.Bytes(), nil
-		}
-		return nil, nil
-	}
-
-	return ProbeHardwareWithRunner(ctx, runner, normBackend, strings.TrimSpace(devicePath))
-}
 
 // ProbeHardwareWithRunner executes the full encode, decode, and filter micro-probe
 // suite using an injected ProbeRunner (for deterministic unit testing).

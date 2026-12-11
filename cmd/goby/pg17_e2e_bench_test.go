@@ -33,6 +33,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
@@ -328,9 +329,19 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 		t.Fatalf("expected Node B to reject revoked ticket via real PG LISTEN/NOTIFY within 2s")
 	}
 
-	// 4. Real FFmpeg execution test: Tier 2 Audio-Only CMAF + Tier 3 4s Grid AV1 CMAF via LocalFFmpegRunner!
-	if hasRealFFmpeg {
-		runner := &compute.LocalFFmpegRunner{FFmpegBin: ffmpegBin}
+	// 4. Real Rust goby-gpu-helper execution test: Tier 2 Audio-Only CMAF + Tier 3 4s Grid AV1 CMAF via HelperPoolRunner!
+	if helperBin, hErr := exec.LookPath("goby-gpu-helper"); hasRealFFmpeg && hErr == nil {
+		helperPool := gpupool.New(gpupool.Config{
+			HelperBin: helperBin,
+			PoolSize:  1,
+			CacheDir:  t.TempDir(),
+			Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		})
+		if err := helperPool.Start(ctx); err != nil {
+			t.Fatalf("start goby-gpu-helper pool: %v", err)
+		}
+		defer func() { _ = helperPool.Close(context.Background()) }()
+		runner := &compute.HelperPoolRunner{Pool: helperPool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
 
 		// Tier 2: Audio-Only CMAF transcode (AAC -> Opus CMAF).
 		var audioInit []byte
@@ -603,7 +614,18 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 		if out, err := synth.CombinedOutput(); err != nil {
 			t.Fatalf("synth 10s mp4: %v\n%s", err, string(out))
 		}
-		runner := &compute.LocalFFmpegRunner{FFmpegBin: ffmpegBin}
+		if helperBin, hErr := exec.LookPath("goby-gpu-helper"); hErr == nil {
+			helperPool := gpupool.New(gpupool.Config{
+				HelperBin: helperBin,
+				PoolSize:  1,
+				CacheDir:  t.TempDir(),
+				Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			})
+			if err := helperPool.Start(ctx); err != nil {
+				t.Fatalf("start goby-gpu-helper pool: %v", err)
+			}
+			defer func() { _ = helperPool.Close(context.Background()) }()
+			runner := &compute.HelperPoolRunner{Pool: helperPool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
 		var (
 			initSeg []byte
 			seg1    []byte
@@ -668,7 +690,8 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 		if gotStartMS < 3500 || gotStartMS > 4500 {
 			t.Fatalf("expected seeked seg1 canonical tfdt ~4000ms, got %dms (base=%d timescale=%d)", gotStartMS, frag.BaseDecodeTime, frag.Timescale)
 		}
-		t.Logf("Real FFmpeg seeked Tier 3 canonical timeline verified: seq=%d tfdt=%dms (base=%d timescale=%d)", frag.Sequence, gotStartMS, frag.BaseDecodeTime, frag.Timescale)
+		t.Logf("Real Rust helper seeked Tier 3 canonical timeline verified: seq=%d tfdt=%dms (base=%d timescale=%d)", frag.Sequence, gotStartMS, frag.BaseDecodeTime, frag.Timescale)
+		}
 	}
 
 	// 7. Partial content fingerprint rename/move relocation preserves asset_id in real PG17.

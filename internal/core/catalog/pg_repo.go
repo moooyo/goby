@@ -1538,6 +1538,7 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 			SELECT
 				ucs.container_id AS series_id,
 				ucs.scheme,
+				ucs.watched_count,
 				ucs.last_watched_at AS series_last_played_at,
 				ucs.last_watched_group_num AS last_group_num,
 				ucs.last_watched_item_num AS last_item_num,
@@ -1565,6 +1566,10 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 				JOIN libraries l
 					ON l.id = s.library_id
 				   AND l.default_ordering_scheme = lw.scheme
+				JOIN container_item_counts cic
+					ON cic.container_id = s.id
+				   AND cic.scheme = lw.scheme
+				   AND cic.total_count > lw.watched_count
 				%s
 				WHERE s.id = lw.series_id
 				  AND s.deleted_at IS NULL
@@ -1587,16 +1592,21 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 					ci.id,
 					COALESCE(uis.position_ms, 0) AS position_ms
 				FROM catalog_orderings co
-				JOIN catalog_items ci ON ci.id = co.item_id
-				%s
+				CROSS JOIN LATERAL (
+					SELECT ci.id
+					FROM catalog_items ci
+					%s
+					WHERE ci.id = co.item_id
+					  AND ci.deleted_at IS NULL
+					  AND ci.kind = 'episode'%s
+					LIMIT 1
+				) ci
 				LEFT JOIN user_item_state uis
 					ON uis.user_id = %s AND uis.item_id = ci.id
 				WHERE co.scheme = lw.scheme
 				  AND co.series_id = lw.series_id
-				  AND ci.deleted_at IS NULL
-				  AND ci.kind = 'episode'
 				  AND (co.group_num, co.item_num, co.item_id) > (lw.last_group_num, lw.last_item_num, lw.last_ep_id)
-				  AND NOT COALESCE(uis.watched, FALSE)%s
+				  AND NOT COALESCE(uis.watched, FALSE)
 				ORDER BY co.group_num ASC, co.item_num ASC, co.item_id ASC
 				LIMIT 1
 			) nc
@@ -1628,7 +1638,7 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC
 	`, userArg, prefilterSeriesCapArg, seriesMetaJoin, libsArg, seriesFilterSQL, seriesCapArg,
-		epMetaJoin, userArg, epFilterSQL, limitArg, pageDurationsCTE, userArg)
+		epMetaJoin, epFilterSQL, userArg, limitArg, pageDurationsCTE, userArg)
 	return selectSQL, args
 }
 

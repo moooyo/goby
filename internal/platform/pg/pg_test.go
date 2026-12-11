@@ -325,7 +325,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"ADD COLUMN IF NOT EXISTS last_watched_at",
 		"CREATE INDEX IF NOT EXISTS user_container_state_nextup_idx",
 		"ON user_container_state (user_id, last_watched_at DESC NULLS LAST, container_id ASC)",
-		"INCLUDE (scheme, last_watched_group_num, last_watched_item_num, last_watched_item_id)",
+		"INCLUDE (scheme, watched_count, last_watched_group_num, last_watched_item_num, last_watched_item_id)",
 		"WHERE container_kind = 'series' AND watched_count > 0 AND last_watched_item_id IS NOT NULL",
 		"CREATE OR REPLACE FUNCTION goby_user_container_state_ins()",
 		"CREATE OR REPLACE FUNCTION goby_user_container_state_del()",

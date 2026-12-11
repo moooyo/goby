@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,9 @@ import (
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -136,6 +140,125 @@ func TestPlanEmbeddedSubtitleExtraction(t *testing.T) {
 	}
 }
 
+// TestNodeJobsFakeBGHelperProcess implements the resident helper IPC protocol
+// for extract_subs, build_bif, and probe jobs in unit tests (zero CLI ffmpeg).
+func TestNodeJobsFakeBGHelperProcess(t *testing.T) {
+	if os.Getenv("GOBY_NODE_JOBS_FAKE_BG") != "1" {
+		return
+	}
+	conn, err := helperwire.OpenInheritedConn()
+	if err != nil {
+		os.Exit(2)
+	}
+	defer conn.Close()
+	logPath := os.Getenv("GOBY_NODE_JOBS_FAKE_LOG")
+	for {
+		msg, fds, err := conn.RecvMessage()
+		if err != nil {
+			os.Exit(0)
+		}
+		switch msg.Op {
+		case helperwire.OpHello:
+			for _, f := range fds {
+				_ = f.Close()
+			}
+			_ = conn.Send(helperwire.Message{
+				Op:            helperwire.OpReady,
+				PID:           os.Getpid(),
+				HWBackend:     "software",
+				SupportedJobs: []string{"extract_subs", "build_bif", "probe"},
+			})
+		case helperwire.OpRun:
+			var outF *os.File
+			for i, role := range msg.FDs {
+				if i < len(fds) {
+					if role == "out" {
+						outF = fds[i]
+					} else {
+						_ = fds[i].Close()
+					}
+				}
+			}
+			if logPath != "" {
+				if lf, lerr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); lerr == nil {
+					_, _ = fmt.Fprintf(lf, "%s\n", msg.Kind)
+					_ = lf.Close()
+				}
+			}
+			var resultJSON json.RawMessage
+			switch msg.Kind {
+			case helperwire.JobKindExtractSubs:
+				var buf bytes.Buffer
+				writeSub := func(idx int, codec, body string) {
+					buf.WriteByte(rustSubRecordKindSubtitle)
+					_ = binary.Write(&buf, binary.BigEndian, uint32(idx))
+					_ = binary.Write(&buf, binary.BigEndian, uint16(len(codec)))
+					buf.WriteString(codec)
+					_ = binary.Write(&buf, binary.BigEndian, uint32(len(body)))
+					buf.WriteString(body)
+				}
+				writeAtt := func(idx int, name, mime, body string) {
+					buf.WriteByte(rustSubRecordKindAttachment)
+					_ = binary.Write(&buf, binary.BigEndian, uint32(idx))
+					_ = binary.Write(&buf, binary.BigEndian, uint16(len(name)))
+					buf.WriteString(name)
+					_ = binary.Write(&buf, binary.BigEndian, uint16(len(mime)))
+					buf.WriteString(mime)
+					_ = binary.Write(&buf, binary.BigEndian, uint32(len(body)))
+					buf.WriteString(body)
+				}
+				writeSub(2, "ass", "[Script Info]\nScriptType: v4.00+\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}Styled ASS!\n")
+				writeSub(3, "webvtt", "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nConverted SRT\n")
+				writeAtt(5, "NotoSans-Regular.ttf", "font/ttf", "TTF-FONT-DATA")
+				writeAtt(6, "TitleFont.otf", "font/otf", "OTF-FONT-DATA")
+				writeAtt(7, "Caption.woff2", "font/woff2", "WOFF2-FONT-DATA")
+				if outF != nil {
+					_, _ = outF.Write(buf.Bytes())
+					_ = outF.Close()
+				}
+			case helperwire.JobKindBuildBIF:
+				var bifBuf bytes.Buffer
+				_ = bif.Encode(&bifBuf, defaultTrickplayIntervalMS, [][]byte{
+					[]byte("\xff\xd8\xff\xe0FRAME1\xff\xd9"),
+					[]byte("\xff\xd8\xff\xe0FRAME2\xff\xd9"),
+					[]byte("\xff\xd8\xff\xe0FRAME3\xff\xd9"),
+				})
+				if outF != nil {
+					_, _ = outF.Write(bifBuf.Bytes())
+					_ = outF.Close()
+				}
+			case helperwire.JobKindProbe:
+				if outF != nil {
+					_ = outF.Close()
+				}
+				resultJSON = json.RawMessage(`{"container":"matroska","duration_ms":120000,"streams":[],"chapters":[{"start_ms":0,"end_ms":60000,"title":"Opening"},{"start_ms":60000,"end_ms":120000,"title":"Act Two"}]}`)
+			default:
+				if outF != nil {
+					_ = outF.Close()
+				}
+			}
+			_ = conn.Send(helperwire.Message{
+				Op:     helperwire.OpDone,
+				ID:     msg.ID,
+				Frames: 1,
+				Result: resultJSON,
+			})
+		case helperwire.OpShutdown:
+			os.Exit(0)
+		}
+	}
+}
+
+func writeNodeJobsFakeBGHelperScript(t *testing.T, logPath string) string {
+	t.Helper()
+	scriptPath := filepath.Join(t.TempDir(), "fake-bg-helper.sh")
+	script := fmt.Sprintf("#!/bin/sh\nGOBY_NODE_JOBS_FAKE_BG=1 GOBY_NODE_JOBS_FAKE_LOG=%q exec %q -test.run=^TestNodeJobsFakeBGHelperProcess$\n", logPath, os.Args[0])
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake bg helper script: %v", err)
+	}
+	return scriptPath
+}
+
 func TestSinglePassEmbeddedSubtitleAndFontExtraction(t *testing.T) {
 	ctx := context.Background()
 
@@ -155,36 +278,19 @@ func TestSinglePassEmbeddedSubtitleAndFontExtraction(t *testing.T) {
 	}
 	defer func() { _ = posix.Close() }()
 
-	// Create a fake ffmpeg binary that records its invocation count and argv,
-	// writes native ASS + WebVTT subtitle outputs, and dumps font attachments
-	// into its current working directory (cmd.Dir == DumpAttachmentsDir).
-	binDir := t.TempDir()
-	callLog := filepath.Join(binDir, "calls.log")
-	fakeFFmpeg := filepath.Join(binDir, "fake-ffmpeg.sh")
-	script := `#!/bin/sh
-set -eu
-echo "$*" >> "` + callLog + `"
-# Dump font attachments + a non-font cover into CWD (DumpAttachmentsDir).
-printf 'TTF-FONT-DATA' > "NotoSans-Regular.ttf"
-printf 'OTF-FONT-DATA' > "TitleFont.otf"
-printf 'WOFF2-FONT-DATA' > "Caption.woff2"
-printf 'JPEG-IGNORED' > "cover.jpg"
-
-# Write each output path requested in argv.
-for arg in "$@"; do
-  case "$arg" in
-    *.ass)
-      printf '[Script Info]\nScriptType: v4.00+\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}Styled ASS!\n' > "$arg"
-      ;;
-    *.vtt)
-      printf 'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nConverted SRT\n' > "$arg"
-      ;;
-  esac
-done
-`
-	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake ffmpeg: %v", err)
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+	helperScript := writeNodeJobsFakeBGHelperScript(t, callLog)
+	bgPool := gpupool.New(gpupool.Config{
+		HelperBin: helperScript,
+		Lane:      helperwire.LaneBackground,
+		PoolSize:  1,
+		CacheDir:  t.TempDir(),
+		Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+	})
+	if err := bgPool.Start(ctx); err != nil {
+		t.Fatalf("start fake bgPool: %v", err)
 	}
+	defer func() { _ = bgPool.Close(context.Background()) }()
 
 	memBlobs := blob.NewMemoryStore()
 	subStore := &memEmbeddedSubtitleAndAttachmentStore{
@@ -196,7 +302,7 @@ done
 	}
 
 	node := &Node{
-		cfg:    Config{FFmpegBin: fakeFFmpeg},
+		bgPool: bgPool,
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		blobs:  memBlobs,
 	}
@@ -214,21 +320,14 @@ done
 		t.Fatalf("expected updated=true")
 	}
 
-	// Verify FFmpeg was invoked exactly ONCE (single-pass) with -dump_attachment:t before -i.
+	// Verify Rust background helper ran exactly ONCE (single-pass extract_subs).
 	rawLog, err := os.ReadFile(callLog)
 	if err != nil {
 		t.Fatalf("read call log: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
-	if len(lines) != 1 {
-		t.Fatalf("expected single-pass FFmpeg invocation (1 call), got %d:\n%s", len(lines), string(rawLog))
-	}
-	argvLine := lines[0]
-	if !strings.Contains(argvLine, "-dump_attachment:t") || !strings.Contains(argvLine, "-c:s copy") || !strings.Contains(argvLine, "-c:s webvtt") {
-		t.Fatalf("unexpected single-pass ffmpeg argv: %q", argvLine)
-	}
-	if strings.Contains(argvLine, "0:4") {
-		t.Fatalf("bitmap PGS stream 0:4 must not be mapped for text extraction: %q", argvLine)
+	if len(lines) != 1 || lines[0] != helperwire.JobKindExtractSubs {
+		t.Fatalf("expected 1 single-pass extract_subs helper call, got %v", lines)
 	}
 
 	// Verify ASS was preserved natively with codec "ass".
@@ -931,40 +1030,7 @@ func TestMediaAnalysisJobGeneratesBIFAndChapterMarkers(t *testing.T) {
 	}
 	defer func() { _ = posix.Close() }()
 
-	binDir := t.TempDir()
-	fakeFFmpeg := filepath.Join(binDir, "fake-ffmpeg.sh")
-	ffmpegScript := `#!/bin/sh
-set -eu
-out_pattern=""
-for arg in "$@"; do
-  out_pattern="$arg"
-done
-out_dir=$(dirname "$out_pattern")
-printf '\377\330\377\340FRAME1\377\331' > "$out_dir/frame_000001.jpg"
-printf '\377\330\377\340FRAME2\377\331' > "$out_dir/frame_000002.jpg"
-printf '\377\330\377\340FRAME3\377\331' > "$out_dir/frame_000003.jpg"
-`
-	if err := os.WriteFile(fakeFFmpeg, []byte(ffmpegScript), 0o755); err != nil {
-		t.Fatalf("write fake ffmpeg: %v", err)
-	}
-
-	fakeFFprobe := filepath.Join(binDir, "fake-ffprobe.sh")
-	ffprobeScript := `#!/bin/sh
-cat <<'EOF'
-{
-  "format": {"format_name": "matroska", "duration": "120.0"},
-  "streams": [],
-  "chapters": [
-    {"start_time": "0.0", "end_time": "60.0", "tags": {"title": "Opening"}},
-    {"start_time": "60.0", "end_time": "120.0", "tags": {"title": "Act Two"}}
-  ]
-}
-EOF
-`
-	if err := os.WriteFile(fakeFFprobe, []byte(ffprobeScript), 0o755); err != nil {
-		t.Fatalf("write fake ffprobe: %v", err)
-	}
-
+	helperScript := writeNodeJobsFakeBGHelperScript(t, "")
 	blobStore := blob.NewMemoryStore()
 	evBus := bus.NewMemoryBus("analysis-node")
 	defer func() { _ = evBus.Close() }()
@@ -974,8 +1040,7 @@ EOF
 	node, err := NewNode(Config{
 		NodeID:       "analysis-node",
 		TicketSecret: "test-ticket-secret-0123456789abcdef",
-		FFmpegBin:    fakeFFmpeg,
-		FFprobeBin:   fakeFFprobe,
+		HelperBin:    helperScript,
 	}, Dependencies{
 		Bus:                   evBus,
 		Blobs:                 blobStore,
@@ -997,6 +1062,10 @@ EOF
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
 	}
+	if err := node.bgPool.Start(ctx); err != nil {
+		t.Fatalf("node.bgPool.Start: %v", err)
+	}
+	defer func() { _ = node.bgPool.Close(context.Background()) }()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	node.jobsRunner.Start(runCtx)

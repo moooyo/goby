@@ -23,6 +23,8 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/bus"
@@ -1227,19 +1229,84 @@ func buildSyntheticCMAFStream(t *testing.T, audioOnly bool, startBaseMS int64, f
 	return stream.Bytes()
 }
 
-func writeFakeFFmpegBinary(t *testing.T, streamBytes []byte) string {
+// TestComputeFakeHelperProcess acts as an in-process resident Rust helper
+// protocol responder over inherited fd 3 + SCM_RIGHTS for deterministic tests.
+func TestComputeFakeHelperProcess(t *testing.T) {
+	if os.Getenv("GOBY_COMPUTE_FAKE_HELPER") != "1" {
+		return
+	}
+	payloadPath := os.Getenv("GOBY_COMPUTE_FAKE_STREAM_PATH")
+	data, err := os.ReadFile(payloadPath)
+	if err != nil {
+		os.Exit(2)
+	}
+	conn, err := helperwire.OpenInheritedConn()
+	if err != nil {
+		os.Exit(3)
+	}
+	defer conn.Close()
+	for {
+		msg, fds, err := conn.RecvMessage()
+		if err != nil {
+			os.Exit(0)
+		}
+		switch msg.Op {
+		case helperwire.OpHello:
+			_ = conn.Send(helperwire.Message{
+				Op:            helperwire.OpReady,
+				PID:           os.Getpid(),
+				HWBackend:     "software",
+				SupportedJobs: []string{"transcode"},
+			})
+		case helperwire.OpRun:
+			var outF *os.File
+			for i, role := range msg.FDs {
+				if i < len(fds) {
+					if role == "out" {
+						outF = fds[i]
+					} else {
+						_ = fds[i].Close()
+					}
+				}
+			}
+			if outF != nil {
+				_, _ = outF.Write(data)
+				_ = outF.Close()
+			}
+			_ = conn.Send(helperwire.Message{
+				Op:     helperwire.OpDone,
+				ID:     msg.ID,
+				Frames: 1,
+			})
+		case helperwire.OpShutdown:
+			os.Exit(0)
+		}
+	}
+}
+
+func newFakeHelperPoolRunner(t *testing.T, streamBytes []byte) *HelperPoolRunner {
 	t.Helper()
 	dir := t.TempDir()
 	dataPath := filepath.Join(dir, "stream.fmp4")
 	if err := os.WriteFile(dataPath, streamBytes, 0o600); err != nil {
 		t.Fatalf("write synthetic fmp4: %v", err)
 	}
-	scriptPath := filepath.Join(dir, "fake-ffmpeg.sh")
-	script := fmt.Sprintf("#!/bin/sh\nexec cat %q\n", dataPath)
+	scriptPath := filepath.Join(dir, "fake-helper.sh")
+	script := fmt.Sprintf("#!/bin/sh\nGOBY_COMPUTE_FAKE_HELPER=1 GOBY_COMPUTE_FAKE_STREAM_PATH=%q exec %q -test.run=^TestComputeFakeHelperProcess$\n", dataPath, os.Args[0])
 	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
-		t.Fatalf("write fake ffmpeg script: %v", err)
+		t.Fatalf("write fake helper script: %v", err)
 	}
-	return scriptPath
+	pool := gpupool.New(gpupool.Config{
+		HelperBin: scriptPath,
+		PoolSize:  1,
+		CacheDir:  filepath.Join(dir, "cache"),
+		Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+	})
+	if err := pool.Start(context.Background()); err != nil {
+		t.Fatalf("start fake helper pool: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close(context.Background()) })
+	return &HelperPoolRunner{Pool: pool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
 }
 
 func parseEmittedFragment(t *testing.T, initSeg, fragBytes []byte) stream.StreamFragment {
@@ -1268,8 +1335,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 			gridMS    = int64(4000)
 			fragCount = 3
 		)
-		fakeBin := writeFakeFFmpegBinary(t, buildSyntheticCMAFStream(t, false, 0, fragCount, gridMS))
-		runner := &LocalFFmpegRunner{FFmpegBin: fakeBin}
+		runner := newFakeHelperPoolRunner(t, buildSyntheticCMAFStream(t, false, 0, fragCount, gridMS))
 
 		var (
 			initSeg []byte
@@ -1335,8 +1401,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 			gridMS    = int64(4000)
 			fragCount = 2
 		)
-		fakeBin := writeFakeFFmpegBinary(t, buildSyntheticCMAFStream(t, false, int64(startSeg)*gridMS, fragCount, gridMS))
-		runner := &LocalFFmpegRunner{FFmpegBin: fakeBin}
+		runner := newFakeHelperPoolRunner(t, buildSyntheticCMAFStream(t, false, int64(startSeg)*gridMS, fragCount, gridMS))
 
 		var (
 			initSeg []byte
@@ -1391,8 +1456,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 			startMS   = int64(32000)
 			fragCount = 2
 		)
-		fakeBin := writeFakeFFmpegBinary(t, buildSyntheticCMAFStream(t, true, 0, fragCount, gridMS))
-		runner := &LocalFFmpegRunner{FFmpegBin: fakeBin}
+		runner := newFakeHelperPoolRunner(t, buildSyntheticCMAFStream(t, true, 0, fragCount, gridMS))
 
 		var (
 			initSeg []byte
@@ -1499,8 +1563,7 @@ func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
 
 	t.Run("synthetic_seeked_start_aligns_and_anchors", func(t *testing.T) {
 		// Start from seg 1 (3840ms) with FFmpeg emitting 2 fixed 4010.67ms chunks starting at 0.
-		fakeBin := writeFakeFFmpegBinary(t, buildSyntheticMultiFrameAACStream(t, 0, 2, 188))
-		runner := &LocalFFmpegRunner{FFmpegBin: fakeBin}
+		runner := newFakeHelperPoolRunner(t, buildSyntheticMultiFrameAACStream(t, 0, 2, 188))
 
 		var (
 			initSeg []byte
@@ -1555,9 +1618,13 @@ func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
 	})
 
 	t.Run("real_ffmpeg_audio_schedule_alignment", func(t *testing.T) {
+		helperBin, err := exec.LookPath("goby-gpu-helper")
+		if err != nil {
+			t.Skip("goby-gpu-helper not found on PATH")
+		}
 		ffmpegBin, err := exec.LookPath("ffmpeg")
 		if err != nil {
-			t.Skip("ffmpeg not found on PATH")
+			t.Skip("ffmpeg fixture synthesizer not found on PATH")
 		}
 		dir := t.TempDir()
 		wavPath := filepath.Join(dir, "tone.wav")
@@ -1570,7 +1637,17 @@ func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
 			t.Fatalf("generate synthetic wav: %v: %s", err, string(out))
 		}
 
-		runner := &LocalFFmpegRunner{FFmpegBin: ffmpegBin}
+		pool := gpupool.New(gpupool.Config{
+			HelperBin: helperBin,
+			PoolSize:  1,
+			CacheDir:  filepath.Join(dir, "cache"),
+			Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		})
+		if err := pool.Start(ctx); err != nil {
+			t.Fatalf("start goby-gpu-helper pool: %v", err)
+		}
+		defer func() { _ = pool.Close(context.Background()) }()
+		runner := &HelperPoolRunner{Pool: pool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
 		var (
 			initSeg []byte
 			order   []int
@@ -2245,9 +2322,7 @@ func TestHybridRunnerResilientFallback(t *testing.T) {
 			UnhealthyBackoff: 1 * time.Millisecond,
 			BusyBackoff:      1 * time.Millisecond,
 		},
-		Local: &LocalFFmpegRunner{
-			FFmpegBin: "/nonexistent-local-ffmpeg-sentinel",
-		},
+		Local: &HelperPoolRunner{},
 	}
 
 	posixReq := SegmentRequest{
@@ -2259,18 +2334,18 @@ func TestHybridRunnerResilientFallback(t *testing.T) {
 		},
 	}
 
-	// 1. Remote 503 (ErrPoolBusy) falls back to LocalFFmpegRunner when local POSIX input is available.
+	// 1. Remote 503 (ErrPoolBusy) falls back to local HelperPoolRunner when local POSIX input is available.
 	statusCode.Store(http.StatusServiceUnavailable)
 	err = hybrid.RunStream(ctx, posixReq, func(int, []byte) error { return nil })
-	if err == nil || !strings.Contains(err.Error(), "nonexistent-local-ffmpeg-sentinel") {
+	if err == nil || !strings.Contains(err.Error(), "resident Rust media engine pool is not configured") {
 		t.Fatalf("expected HybridRunner fallback to Local on 503 ErrPoolBusy, got %v", err)
 	}
 
-	// 2. Remote 502 (unreachable) falls back to LocalFFmpegRunner when local POSIX input is available.
+	// 2. Remote 502 (unreachable) falls back to local HelperPoolRunner when local POSIX input is available.
 	time.Sleep(5 * time.Millisecond) // allow 1ms busy cooldown to expire
 	statusCode.Store(http.StatusBadGateway)
 	err = hybrid.RunStream(ctx, posixReq, func(int, []byte) error { return nil })
-	if err == nil || !strings.Contains(err.Error(), "nonexistent-local-ffmpeg-sentinel") {
+	if err == nil || !strings.Contains(err.Error(), "resident Rust media engine pool is not configured") {
 		t.Fatalf("expected HybridRunner fallback to Local on 502 Bad Gateway, got %v", err)
 	}
 

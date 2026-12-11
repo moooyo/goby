@@ -38,7 +38,11 @@ RUN mkdir -p /out \
 FROM debian:trixie-slim AS runtime-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
-      ffmpeg \
+      libavformat61 \
+      libavcodec61 \
+      libavfilter10 \
+      libavutil59 \
+      libswresample5 \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/* \
     && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby \
     && install -d -o 10001 -g 10001 /var/cache/goby-gpu

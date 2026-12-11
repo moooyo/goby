@@ -169,6 +169,10 @@ type JobStartPayload struct {
 	EncodeBackend           string `json:"encode_backend,omitempty"`
 	FilterGraph             string `json:"filter_graph,omitempty"`
 	Threads                 int    `json:"threads,omitempty"`
+	BurnSubtitlePath        string `json:"burn_subtitle_path,omitempty"`
+	BurnSubtitleCodec       string `json:"burn_subtitle_codec,omitempty"`
+	BurnSubtitleStreamIndex *int   `json:"burn_subtitle_stream_index,omitempty"`
+	OutputContainer         string `json:"output_container,omitempty"`
 }
 
 // JobDonePayload is sent by the helper when a job finishes cleanly or after OpCancel.

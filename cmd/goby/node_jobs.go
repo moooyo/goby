@@ -8,10 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -19,9 +16,7 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/metadata"
-	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
@@ -716,145 +711,74 @@ func (n *Node) extractEmbeddedSubtitles(
 	if !ok {
 		return false, nil
 	}
-	codecs, _ := embStore.GetEmbeddedSubtitleCodecs(ctx, payload.AssetID)
 
-	if n.bgPool != nil && n.bgPool.Enabled() {
-		rustSubs, rustFonts, rustErr := runRustSubtitleExtract(ctx, n.bgPool, backend, payload.RelPath, payload.EmbeddedStreamIndices, true)
-		if rustErr == nil {
-			updated := false
-			codecUpdater, hasCodecUpdater := subStore.(EmbeddedSubtitleCodecUpdater)
-			for _, sub := range rustSubs {
-				if len(sub.Data) == 0 {
-					continue
-				}
-				key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(sub.Data))
-				if putErr != nil {
-					return false, fmt.Errorf("jobs: store rust-extracted subtitle %s#%d: %w", payload.RelPath, sub.StreamIndex, putErr)
-				}
-				if hasCodecUpdater {
-					if err := codecUpdater.SetEmbeddedSubtitleBlobAndCodec(ctx, payload.AssetID, sub.StreamIndex, key, sub.Codec); err != nil {
-						return false, err
-					}
-				} else if err := embStore.SetEmbeddedSubtitleBlob(ctx, payload.AssetID, sub.StreamIndex, key); err != nil {
-					return false, err
-				}
-				updated = true
-			}
-			if len(rustFonts) > 0 {
-				atts := make([]catalog.MediaAttachment, 0, len(rustFonts))
-				for _, f := range rustFonts {
-					if len(f.Data) == 0 || strings.TrimSpace(f.Filename) == "" {
-						continue
-					}
-					key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(f.Data))
-					if putErr != nil {
-						return false, fmt.Errorf("jobs: store rust-extracted font %s: %w", f.Filename, putErr)
-					}
-					mimeType := strings.TrimSpace(f.MimeType)
-					if mimeType == "" {
-						mimeType = "application/octet-stream"
-					}
-					atts = append(atts, catalog.MediaAttachment{
-						AssetID:  payload.AssetID,
-						Filename: f.Filename,
-						MimeType: mimeType,
-						BlobKey:  key,
-					})
-				}
-				if len(atts) > 0 {
-					if err := n.upsertMediaAttachments(ctx, payload.AssetID, atts, subStore); err != nil {
-						return false, err
-					}
-					updated = true
-				}
-			}
-			return updated, nil
-		}
+	if n.bgPool == nil || !n.bgPool.Enabled() {
 		if n.logger != nil {
-			n.logger.Warn("rust subtitle extraction fell back to CLI ffmpeg",
+			n.logger.Warn("embedded subtitle extraction skipped: resident Rust media engine pool is not configured",
+				"asset_id", payload.AssetID,
+				"rel_path", payload.RelPath,
+			)
+		}
+		return false, nil
+	}
+	rustSubs, rustFonts, rustErr := runRustSubtitleExtract(ctx, n.bgPool, backend, payload.RelPath, payload.EmbeddedStreamIndices, true)
+	if rustErr != nil {
+		if n.logger != nil {
+			n.logger.Warn("rust embedded subtitle extraction failed",
 				"asset_id", payload.AssetID,
 				"rel_path", payload.RelPath,
 				"err", rustErr,
 			)
 		}
-	}
-
-	tmpRoot, err := os.MkdirTemp("", "goby-subextract-*")
-	if err != nil {
-		return false, fmt.Errorf("jobs: create subtitle extract temp dir: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(tmpRoot) }()
-
-	subDir := filepath.Join(tmpRoot, "subs")
-	attDir := filepath.Join(tmpRoot, "att")
-	if err := os.MkdirAll(subDir, 0o700); err != nil {
-		return false, fmt.Errorf("jobs: create subtitle output dir: %w", err)
-	}
-	if err := os.MkdirAll(attDir, 0o700); err != nil {
-		return false, fmt.Errorf("jobs: create attachment output dir: %w", err)
-	}
-
-	planned := planEmbeddedSubtitleExtraction(payload.EmbeddedStreamIndices, codecs, subDir)
-	if len(planned) == 0 {
 		return false, nil
 	}
-
-	if err := runSinglePassSubtitleExtract(ctx, n.cfg.FFmpegBin, backend, payload.RelPath, planned, attDir); err != nil {
-		// Retry once without attachment dumping if a malformed attachment (for
-		// example missing filename metadata) caused FFmpeg to abort before writing
-		// subtitle outputs.
-		if !anyPlannedTrackExists(planned) {
-			if retryErr := runSinglePassSubtitleExtract(ctx, n.cfg.FFmpegBin, backend, payload.RelPath, planned, ""); retryErr != nil {
-				n.logger.Warn("single-pass embedded subtitle extraction failed",
-					"asset_id", payload.AssetID,
-					"rel_path", payload.RelPath,
-					"err", retryErr,
-				)
-				return false, nil
-			}
-		}
-	}
-
 	updated := false
 	codecUpdater, hasCodecUpdater := subStore.(EmbeddedSubtitleCodecUpdater)
-
-	for _, tr := range planned {
-		raw, readErr := readBoundedFile(tr.OutputPath, maxSubtitleBytes)
-		if readErr != nil || len(raw) == 0 {
+	for _, sub := range rustSubs {
+		if len(sub.Data) == 0 {
 			continue
 		}
-		key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(raw))
+		key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(sub.Data))
 		if putErr != nil {
-			return false, fmt.Errorf("jobs: store embedded subtitle %s#%d: %w", payload.RelPath, tr.StreamIndex, putErr)
+			return false, fmt.Errorf("jobs: store rust-extracted subtitle %s#%d: %w", payload.RelPath, sub.StreamIndex, putErr)
 		}
 		if hasCodecUpdater {
-			if err := codecUpdater.SetEmbeddedSubtitleBlobAndCodec(ctx, payload.AssetID, tr.StreamIndex, key, tr.StoredCodec); err != nil {
+			if err := codecUpdater.SetEmbeddedSubtitleBlobAndCodec(ctx, payload.AssetID, sub.StreamIndex, key, sub.Codec); err != nil {
 				return false, err
 			}
-		} else {
-			if err := embStore.SetEmbeddedSubtitleBlob(ctx, payload.AssetID, tr.StreamIndex, key); err != nil {
-				return false, err
-			}
-			if tr.StoredCodec != "" && !strings.EqualFold(tr.StoredCodec, tr.SourceCodec) {
-				if err := n.updateEmbeddedSubtitleCodecPG(ctx, payload.AssetID, tr.StreamIndex, tr.StoredCodec); err != nil {
-					return false, err
-				}
-			}
-		}
-		updated = true
-	}
-
-	attachments, err := n.ingestExtractedFontAttachments(ctx, payload.AssetID, attDir)
-	if err != nil {
-		return false, err
-	}
-	if len(attachments) > 0 {
-		if err := n.upsertMediaAttachments(ctx, payload.AssetID, attachments, subStore); err != nil {
+		} else if err := embStore.SetEmbeddedSubtitleBlob(ctx, payload.AssetID, sub.StreamIndex, key); err != nil {
 			return false, err
 		}
 		updated = true
 	}
-
+	if len(rustFonts) > 0 {
+		atts := make([]catalog.MediaAttachment, 0, len(rustFonts))
+		for _, f := range rustFonts {
+			if len(f.Data) == 0 || strings.TrimSpace(f.Filename) == "" {
+				continue
+			}
+			key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(f.Data))
+			if putErr != nil {
+				return false, fmt.Errorf("jobs: store rust-extracted font %s: %w", f.Filename, putErr)
+			}
+			mimeType := strings.TrimSpace(f.MimeType)
+			if mimeType == "" {
+				mimeType = "application/octet-stream"
+			}
+			atts = append(atts, catalog.MediaAttachment{
+				AssetID:  payload.AssetID,
+				Filename: f.Filename,
+				MimeType: mimeType,
+				BlobKey:  key,
+			})
+		}
+		if len(atts) > 0 {
+			if err := n.upsertMediaAttachments(ctx, payload.AssetID, atts, subStore); err != nil {
+				return false, err
+			}
+			updated = true
+		}
+	}
 	return updated, nil
 }
 
@@ -966,86 +890,6 @@ func isExtractableTextSubtitleCodec(codec string) bool {
 	}
 }
 
-func runSinglePassSubtitleExtract(
-	ctx context.Context,
-	ffmpegBin string,
-	backend storage.Backend,
-	relPath string,
-	planned []plannedEmbeddedTrack,
-	dumpAttachmentsDir string,
-) error {
-	if backend == nil || len(planned) == 0 {
-		return nil
-	}
-	runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-
-	bin := strings.TrimSpace(ffmpegBin)
-	if bin == "" {
-		bin = defaultFFmpegBin
-	}
-
-	inputPath, err := resolvePOSIXInputPath(backend, relPath)
-	if err != nil {
-		return err
-	}
-	var stdin io.ReadCloser
-	if inputPath == "" {
-		rc, err := backend.OpenRange(runCtx, relPath, 0, 0)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = rc.Close() }()
-		stdin = rc
-		inputPath = "pipe:0"
-	} else if !filepath.IsAbs(inputPath) {
-		if absPath, absErr := filepath.Abs(inputPath); absErr == nil {
-			inputPath = absPath
-		}
-	}
-
-	tracks := make([]ffmpeg.SubtitleExtractTrack, len(planned))
-	for i, tr := range planned {
-		tracks[i] = ffmpeg.SubtitleExtractTrack{
-			StreamIndex: tr.StreamIndex,
-			Codec:       tr.FFmpegCodec,
-			OutputPath:  tr.OutputPath,
-		}
-	}
-
-	args, err := ffmpeg.BuildSubtitleExtractArgs(ffmpeg.SubtitleExtractSpec{
-		Input:              inputPath,
-		Tracks:             tracks,
-		DumpAttachmentsDir: dumpAttachmentsDir,
-	})
-	if err != nil {
-		return err
-	}
-
-	cmd := exec.CommandContext(runCtx, bin, args...)
-	if dumpAttachmentsDir != "" {
-		cmd.Dir = dumpAttachmentsDir
-	}
-	if stdin != nil {
-		cmd.Stdin = stdin
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &limitedWriter{w: &stderr, max: 32 << 10}
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("ffmpeg single-pass subtitle extract failed: %w: %s", err, strings.TrimSpace(stderr.String()))
-	}
-	return nil
-}
-
-func anyPlannedTrackExists(planned []plannedEmbeddedTrack) bool {
-	for _, tr := range planned {
-		if info, err := os.Stat(tr.OutputPath); err == nil && info.Size() > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 func readBoundedFile(path string, maxBytes int) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -1131,28 +975,15 @@ func (n *Node) runMediaAnalysis(
 	var bifBytes []byte
 	if n.bgPool != nil && n.bgPool.Enabled() {
 		rawBIF, rustErr := runRustBuildBIF(ctx, n.bgPool, backend, relPath, int64(intervalMS), defaultRustBIFWidth)
-		if rustErr == nil && len(rawBIF) > 0 {
-			bifBytes = rawBIF
-		} else if rustErr != nil && n.logger != nil {
-			n.logger.Warn("rust trickplay BIF build fell back to CLI ffmpeg",
-				"asset_id", payload.AssetID,
-				"rel_path", relPath,
-				"err", rustErr,
-			)
+		if rustErr != nil {
+			return fmt.Errorf("jobs: build trickplay BIF via Rust media engine for asset %d: %w", payload.AssetID, rustErr)
 		}
-	}
-	if len(bifBytes) == 0 {
-		frames, err := extractTrickplayFrames(ctx, n.cfg.FFmpegBin, backend, relPath, intervalMS)
-		if err != nil {
-			return fmt.Errorf("jobs: extract trickplay frames for asset %d: %w", payload.AssetID, err)
-		}
-		if len(frames) > 0 {
-			var bifBuf bytes.Buffer
-			if err := bif.Encode(&bifBuf, intervalMS, frames); err != nil {
-				return fmt.Errorf("jobs: encode trickplay BIF for asset %d: %w", payload.AssetID, err)
-			}
-			bifBytes = bifBuf.Bytes()
-		}
+		bifBytes = rawBIF
+	} else if n.logger != nil {
+		n.logger.Warn("trickplay BIF generation skipped: resident Rust media engine pool is not configured",
+			"asset_id", payload.AssetID,
+			"rel_path", relPath,
+		)
 	}
 
 	updated := false
@@ -1175,12 +1006,15 @@ func (n *Node) runMediaAnalysis(
 
 	var chapters []probe.ChapterFacts
 	var chErr error
-	if n.bgPool != nil && n.bgPool.Enabled() {
-		chapters, chErr = newRustMediaProber(n.bgPool, nil).ProbeChapters(ctx, backend, relPath)
+	if ra, size, rerr := backend.OpenReaderAt(ctx, relPath); rerr == nil {
+		facts, ok := probe.Probe(ra, size)
+		_ = ra.Close()
+		if ok && len(facts.Chapters) > 0 {
+			chapters = facts.Chapters
+		}
 	}
-	if len(chapters) == 0 && (n.bgPool == nil || !n.bgPool.Enabled() || chErr != nil) {
-		ffprobeBin := resolveFFprobeBin(n.cfg.FFprobeBin, n.cfg.FFmpegBin)
-		chapters, chErr = extractAssetChapters(ctx, ffprobeBin, backend, relPath)
+	if len(chapters) == 0 && n.bgPool != nil && n.bgPool.Enabled() {
+		chapters, chErr = newRustMediaProber(n.bgPool, nil).ProbeChapters(ctx, backend, relPath)
 	}
 	if chErr != nil {
 		if n.logger != nil {
@@ -1211,143 +1045,6 @@ func (n *Node) runMediaAnalysis(
 		}
 	}
 	return nil
-}
-
-// extractTrickplayFrames invokes FFmpeg directly (no shell) to sample bounded
-// 320px-wide JPEG trickplay frames every intervalMS milliseconds.
-func extractTrickplayFrames(
-	ctx context.Context,
-	ffmpegBin string,
-	backend storage.Backend,
-	relPath string,
-	intervalMS uint32,
-) ([][]byte, error) {
-	if backend == nil || strings.TrimSpace(relPath) == "" {
-		return nil, nil
-	}
-	runCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-
-	tmpDir, err := os.MkdirTemp("", "goby-trickplay-*")
-	if err != nil {
-		return nil, fmt.Errorf("create trickplay temp dir: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	bin := strings.TrimSpace(ffmpegBin)
-	if bin == "" {
-		bin = defaultFFmpegBin
-	}
-
-	inputPath, err := resolvePOSIXInputPath(backend, relPath)
-	if err != nil {
-		return nil, err
-	}
-	var stdin io.ReadCloser
-	if inputPath == "" {
-		rc, openErr := backend.OpenRange(runCtx, relPath, 0, 0)
-		if openErr != nil {
-			return nil, openErr
-		}
-		defer func() { _ = rc.Close() }()
-		stdin = rc
-		inputPath = "pipe:0"
-	} else if !filepath.IsAbs(inputPath) {
-		if absPath, absErr := filepath.Abs(inputPath); absErr == nil {
-			inputPath = absPath
-		}
-	}
-
-	args := make([]string, 0, 20)
-	args = append(args, "-hide_banner", "-loglevel", "error")
-	if stdin == nil {
-		args = append(args, "-nostdin")
-	}
-	args = append(args,
-		"-i", inputPath,
-		"-an", "-sn", "-dn",
-		"-vf", fmt.Sprintf("fps=1000/%d,scale=320:-2:flags=fast_bilinear", intervalMS),
-		"-frames:v", strconv.Itoa(maxTrickplayFrames),
-		"-q:v", "8",
-		"-f", "image2",
-		filepath.Join(tmpDir, "frame_%06d.jpg"),
-	)
-
-	cmd := exec.CommandContext(runCtx, bin, args...)
-	if stdin != nil {
-		cmd.Stdin = stdin
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &limitedWriter{w: &stderr, max: 32 << 10}
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ffmpeg trickplay extract failed: %w: %s", err, strings.TrimSpace(stderr.String()))
-	}
-
-	return readTrickplayFramesDir(tmpDir)
-}
-
-func readTrickplayFramesDir(dir string) ([][]byte, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || !entry.Type().IsRegular() {
-			continue
-		}
-		name := entry.Name()
-		if strings.HasSuffix(strings.ToLower(name), ".jpg") {
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
-	if len(names) > maxTrickplayFrames {
-		names = names[:maxTrickplayFrames]
-	}
-
-	frames := make([][]byte, 0, len(names))
-	totalBytes := 0
-	for _, name := range names {
-		raw, err := readBoundedFile(filepath.Join(dir, name), maxTrickplayFrameBytes)
-		if err != nil || len(raw) == 0 {
-			continue
-		}
-		if totalBytes+len(raw) > maxTrickplayBIFBytes {
-			break
-		}
-		totalBytes += len(raw)
-		frames = append(frames, raw)
-	}
-	return frames, nil
-}
-
-func extractAssetChapters(
-	ctx context.Context,
-	ffprobeBin string,
-	backend storage.Backend,
-	relPath string,
-) ([]probe.ChapterFacts, error) {
-	if backend == nil || strings.TrimSpace(relPath) == "" {
-		return nil, nil
-	}
-	if ra, size, err := backend.OpenReaderAt(ctx, relPath); err == nil {
-		facts, ok := probe.Probe(ra, size)
-		_ = ra.Close()
-		if ok && len(facts.Chapters) > 0 {
-			return facts.Chapters, nil
-		}
-	}
-
-	prober := &ffprobeFallbackProber{
-		FFprobeBin: ffprobeBin,
-		Timeout:    defaultFFprobeTimeout,
-	}
-	facts, err := prober.ProbeFallback(ctx, backend, relPath)
-	if err != nil {
-		return nil, err
-	}
-	return facts.Chapters, nil
 }
 
 func (n *Node) replaceContainerChapters(

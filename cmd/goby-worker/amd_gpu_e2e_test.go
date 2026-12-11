@@ -20,6 +20,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -93,7 +94,21 @@ func TestAMDGPUHardwareTranscodeAndWorkerE2E(t *testing.T) {
 		)
 	}
 
-	runner := &compute.LocalFFmpegRunner{FFmpegBin: ffmpegBin}
+	helperBin, err := exec.LookPath("goby-gpu-helper")
+	if err != nil {
+		t.Skip("goby-gpu-helper not found on PATH")
+	}
+	pool := gpupool.New(gpupool.Config{
+		HelperBin: helperBin,
+		PoolSize:  1,
+		CacheDir:  filepath.Join(tmpDir, "gpu-cache"),
+		Hardware:  matrix,
+	})
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("start goby-gpu-helper pool: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+	runner := &compute.HelperPoolRunner{Pool: pool, Hardware: matrix}
 
 	// 3. Zero-copy VA-API 1080p H.264 -> 720p H.264 4s deterministic-grid CMAF.
 	t0 := time.Now()
@@ -235,7 +250,12 @@ func TestAMDGPUHardwareTranscodeAndWorkerE2E(t *testing.T) {
 		DrainTimeout:      10 * time.Second,
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	wSrv := NewWorkerServer(wCfg, auth, matrix, NewFFmpegStreamExecutor(ffmpegBin, matrix), logger)
+	wExec := NewWarmPoolExecutor(WarmPoolConfig{HelperBin: helperBin, PoolSize: 2, CacheDir: filepath.Join(tmpDir, "srv-cache"), Hardware: matrix})
+	if err := wExec.Start(ctx); err != nil {
+		t.Fatalf("wExec.Start: %v", err)
+	}
+	defer func() { _ = wExec.Close(context.Background()) }()
+	wSrv := NewWorkerServer(wCfg, auth, matrix, wExec, logger)
 	httpWorker := httptest.NewServer(wSrv.Handler())
 	defer httpWorker.Close()
 
@@ -391,7 +411,21 @@ func TestAMDGPU4KHDRToneMapping(t *testing.T) {
 		srcHLG,
 	)
 
-	runner := &compute.LocalFFmpegRunner{FFmpegBin: ffmpegBin}
+	helperBin, err := exec.LookPath("goby-gpu-helper")
+	if err != nil {
+		t.Skip("goby-gpu-helper not found on PATH")
+	}
+	pool := gpupool.New(gpupool.Config{
+		HelperBin: helperBin,
+		PoolSize:  1,
+		CacheDir:  filepath.Join(tmpDir, "gpu-cache"),
+		Hardware:  matrix,
+	})
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("start goby-gpu-helper pool: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+	runner := &compute.HelperPoolRunner{Pool: pool, Hardware: matrix}
 
 	cases := []struct {
 		name      string
@@ -692,15 +726,15 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 	t.Logf("AMD_WARMUP_CACHES shaders_warmed=%d wall=%s cache_dir=%s",
 		warmRes.ShadersWarmed, warmRes.Duration.Round(time.Millisecond), warmRes.CacheDir)
 
-	cliExec := NewFFmpegStreamExecutor(ffmpegBin, matrix).WithEnv(cacheEnv)
 	warmPool := NewWarmPoolExecutor(WarmPoolConfig{
 		HelperBin:        helperBin,
 		PoolSize:         1,
 		MaxJobsPerHelper: 64,
 		CacheDir:         cacheDir,
 		Hardware:         matrix,
-		Fallback:         cliExec,
 	})
+	cliExec := warmPool
+	_ = cacheEnv
 	if err := warmPool.Start(ctx); err != nil {
 		t.Fatalf("WarmPoolExecutor.Start: %v", err)
 	}
@@ -871,7 +905,18 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PrepareGPUCacheEnv cold: %v", err)
 		}
-		coldExec := NewFFmpegStreamExecutor(ffmpegBin, matrix).WithEnv(coldEnv)
+		coldExec := NewWarmPoolExecutor(WarmPoolConfig{
+			HelperBin:        helperBin,
+			PoolSize:         1,
+			MaxJobsPerHelper: 1,
+			CacheDir:         coldCacheDir,
+			Hardware:         matrix,
+		})
+		if err := coldExec.Start(ctx); err != nil {
+			t.Fatalf("coldExec.Start: %v", err)
+		}
+		defer func() { _ = coldExec.Close(context.Background()) }()
+		_ = coldEnv
 		makeHDRJob := func(id string, startSeg int) workerwire.WindowJobHeader {
 			return workerwire.WindowJobHeader{
 				JobID:          id,

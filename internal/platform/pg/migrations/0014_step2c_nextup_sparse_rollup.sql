@@ -146,7 +146,7 @@ ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET
 -- 3. Covering partial index for sub-millisecond Home NextUp Index-Only Scans.
 CREATE INDEX IF NOT EXISTS user_container_state_nextup_idx
     ON user_container_state (user_id, last_watched_at DESC NULLS LAST, container_id ASC)
-    INCLUDE (scheme, last_watched_group_num, last_watched_item_num, last_watched_item_id)
+    INCLUDE (scheme, watched_count, last_watched_group_num, last_watched_item_num, last_watched_item_id)
     WHERE container_kind = 'series' AND watched_count > 0 AND last_watched_item_id IS NOT NULL;
 
 -- 4. Statement-level transition-table triggers keeping user_container_state MVCC exact.

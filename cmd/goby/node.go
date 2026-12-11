@@ -289,14 +289,16 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	libAdmin := &pgLibraryAdmin{pool: pools.Foreground, eventBus: eventBus, mediaRoot: cfg.MediaRoot}
 	setupLock := newPGSetupLock(pools)
 
+	helperBin := resolveLocalHelperBin(cfg, ffmpeg.HardwareMatrix{})
 	var localHW *ffmpeg.HardwareMatrix
 	if backend := strings.ToLower(strings.TrimSpace(cfg.HWBackend)); backend != "" && backend != ffmpeg.BackendSoftware {
 		probeCtx, probeCancel := context.WithTimeout(ctx, 30*time.Second)
-		hw := compute.ProbeHardware(probeCtx, cfg.FFmpegBin, backend, cfg.HWDevice)
+		hw := compute.ProbeHardware(probeCtx, helperBin, backend, cfg.HWDevice)
 		probeCancel()
 		localHW = &hw
 		logger.Info("local hardware probe complete",
 			"node_id", cfg.NodeID,
+			"helper_bin", helperBin,
 			"requested_backend", backend,
 			"backend", hw.Backend,
 			"device", hw.DevicePath,
@@ -328,9 +330,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		JobQueue:       jobs.NewPGQueue(pools.Background),
 		WorkerRepo:     compute.NewPGWorkerRepo(pools.Foreground),
 		AssetResolver:  assetResolver,
-		FallbackProber: &ffprobeFallbackProber{
-			FFprobeBin: resolveFFprobeBin(cfg.FFprobeBin, cfg.FFmpegBin),
-		},
 		LibraryTargetResolver: func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
 			return resolvePGLibraryTarget(resolveCtx, pools.Background, storageCache, libraryID)
 		},
@@ -632,68 +631,77 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	workers := compute.NewWorkerRegistry(workerRepo, eventBus, 0)
 	workers.SetClock(nowFn)
 
+	helperBin := resolveLocalHelperBin(cfg, ffmpeg.HardwareMatrix{})
 	var localHW ffmpeg.HardwareMatrix
+	var localSWEncoders []string
 	if deps.LocalHardware != nil {
 		localHW = *deps.LocalHardware
-	} else if backend := strings.ToLower(strings.TrimSpace(cfg.HWBackend)); backend != "" && backend != ffmpeg.BackendSoftware {
-		probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		localHW = compute.ProbeHardware(probeCtx, cfg.FFmpegBin, backend, cfg.HWDevice)
-		probeCancel()
-		logger.Info("local hardware probe complete",
-			"node_id", cfg.NodeID,
-			"requested_backend", backend,
-			"backend", localHW.Backend,
-			"device", localHW.DevicePath,
-			"vendor", localHW.Vendor,
-			"decode_codecs", len(localHW.Decode),
-			"encode_codecs", len(localHW.Encode),
-		)
+		if helperBin != "" {
+			probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, localSWEncoders = compute.ProbeHardwareWithEncoders(probeCtx, helperBin, ffmpeg.BackendSoftware, "")
+			probeCancel()
+		}
+	} else {
+		backend := strings.ToLower(strings.TrimSpace(cfg.HWBackend))
+		if backend == "" {
+			backend = ffmpeg.BackendSoftware
+		}
+		if helperBin != "" {
+			probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			localHW, localSWEncoders = compute.ProbeHardwareWithEncoders(probeCtx, helperBin, backend, cfg.HWDevice)
+			probeCancel()
+			if backend != ffmpeg.BackendSoftware {
+				logger.Info("local hardware probe complete",
+					"node_id", cfg.NodeID,
+					"helper_bin", helperBin,
+					"requested_backend", backend,
+					"backend", localHW.Backend,
+					"device", localHW.DevicePath,
+					"vendor", localHW.Vendor,
+					"decode_codecs", len(localHW.Decode),
+					"encode_codecs", len(localHW.Encode),
+				)
+			}
+		} else {
+			localHW = ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+		}
 	}
 
 	var warmPool *gpupool.Pool
 	var bgPool *gpupool.Pool
+	if helperBin != "" {
+		resolvedCacheDir, _, cacheErr := gpupool.PrepareGPUCacheEnv(cfg.GPUCacheDir)
+		if cacheErr != nil {
+			logger.Warn("failed to prepare local GPU shader cache directory",
+				"node_id", cfg.NodeID,
+				"cache_dir", cfg.GPUCacheDir,
+				"err", cacheErr,
+			)
+		}
+		warmPool = gpupool.New(gpupool.Config{
+			HelperBin:        helperBin,
+			HelperArgs:       cfg.HelperArgs,
+			Lane:             helperwire.LaneInteractive,
+			PoolSize:         cfg.WarmPoolSize,
+			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+			CacheDir:         resolvedCacheDir,
+			Hardware:         localHW,
+			Logger:           logger,
+		})
+		bgPool = gpupool.New(gpupool.Config{
+			HelperBin:        helperBin,
+			HelperArgs:       cfg.HelperArgs,
+			Lane:             helperwire.LaneBackground,
+			PoolSize:         2,
+			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+			CacheDir:         resolvedCacheDir,
+			Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			Logger:           logger,
+		})
+	}
 	tcRunner := deps.TranscodeRunner
 	if tcRunner == nil {
-		localFFmpeg := &compute.LocalFFmpegRunner{
-			FFmpegBin: cfg.FFmpegBin,
-			Hardware:  localHW,
-		}
-		var localExec interface {
-			compute.BackendRunner
-			compute.ProgressiveBackendRunner
-		} = localFFmpeg
-		if helperBin := resolveLocalHelperBin(cfg, localHW); helperBin != "" {
-			resolvedCacheDir, cacheEnv, cacheErr := gpupool.PrepareGPUCacheEnv(cfg.GPUCacheDir)
-			if cacheErr != nil {
-				logger.Warn("failed to prepare local GPU shader cache directory",
-					"node_id", cfg.NodeID,
-					"cache_dir", cfg.GPUCacheDir,
-					"err", cacheErr,
-				)
-			}
-			localFFmpeg.ExtraEnv = cacheEnv
-			warmPool = gpupool.New(gpupool.Config{
-				HelperBin:        helperBin,
-				HelperArgs:       cfg.HelperArgs,
-				Lane:             helperwire.LaneInteractive,
-				PoolSize:         cfg.WarmPoolSize,
-				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-				CacheDir:         resolvedCacheDir,
-				Hardware:         localHW,
-				Logger:           logger,
-			})
-			bgPool = gpupool.New(gpupool.Config{
-				HelperBin:        helperBin,
-				HelperArgs:       cfg.HelperArgs,
-				Lane:             helperwire.LaneBackground,
-				PoolSize:         2,
-				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-				CacheDir:         resolvedCacheDir,
-				Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
-				Logger:           logger,
-			})
-			localExec = newLocalWarmPoolRunner(warmPool, localFFmpeg, localHW)
-		}
+		localExec := newLocalWarmPoolRunner(warmPool, nil, localHW)
 		if workerAuth != nil {
 			tcRunner = &compute.HybridRunner{
 				Remote: &compute.RemoteWorkerRunner{
@@ -728,7 +736,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	transcodeAdapter := &schedulerTranscodeAdapter{
 		scheduler:   scheduler,
 		blobs:       blobs,
-		ffmpegBin:   cfg.FFmpegBin,
+		warmPool:    warmPool,
 		internalURL: cfg.InternalURL,
 		signer:      signer,
 		now:         nowFn,
@@ -853,7 +861,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	diagnostics := playback.NewDecisionLog(256)
-	codecProvider := newServerVideoCodecProvider(cfg.FFmpegBin, localHW, workers, eventBus, nowFn)
+	codecProvider := newServerVideoCodecProvider(localSWEncoders, localHW, workers, eventBus, nowFn)
 	loginRLCfg := identity.DefaultLoginRateLimiterConfig()
 	loginRLCfg.TrustedProxies = cfg.TrustedProxies
 	loginRLCfg.Now = nowFn
@@ -1427,13 +1435,13 @@ func (n *Node) Start(ctx context.Context) error {
 	if n.warmPool != nil {
 		if n.localHW.Backend != "" && n.localHW.Backend != ffmpeg.BackendSoftware {
 			warmCtx, warmCancel := context.WithTimeout(ctx, 15*time.Second)
-			warmRes := gpupool.WarmupGPUCaches(warmCtx, n.cfg.FFmpegBin, n.localHW, n.warmPool.CacheDir())
+			warmRes := gpupool.WarmupGPUCaches(warmCtx, resolveLocalHelperBin(n.cfg, n.localHW), n.localHW, n.warmPool.CacheDir())
 			warmCancel()
 			n.warmPool.SetWarmupResult(warmRes)
 		}
 		startCtx, startCancel := context.WithTimeout(ctx, 15*time.Second)
 		if startErr := n.warmPool.Start(startCtx); startErr != nil {
-			n.logger.Warn("local warm GPU helper pool startup had errors; LocalFFmpegRunner fallback remains active",
+			n.logger.Error("resident Rust media engine interactive pool startup had errors",
 				"node_id", n.cfg.NodeID,
 				"err", startErr,
 			)
