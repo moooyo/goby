@@ -916,7 +916,7 @@ func (a *Adapter) handleAuthenticateByName(w http.ResponseWriter, r *http.Reques
 		writeEmbyError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	clientIP := identity.ClientIP(r)
+	clientIP := a.loginLimiter.ClientIP(r)
 	if a.loginLimiter != nil {
 		if ok, retryAfter := a.loginLimiter.Allow(clientIP, req.Username); !ok {
 			secs := max(int(math.Ceil(retryAfter.Seconds())), 1)

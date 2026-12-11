@@ -44,7 +44,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid login payload")
 		return
 	}
-	clientIP := identity.ClientIP(r)
+	clientIP := h.loginLimiter.ClientIP(r)
 	if h.loginLimiter != nil {
 		if ok, retryAfter := h.loginLimiter.Allow(clientIP, req.Username); !ok {
 			secs := max(int(math.Ceil(retryAfter.Seconds())), 1)

@@ -330,12 +330,22 @@ func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 	s.pruneWG.Add(1)
 	s.pruneMu.Unlock()
 
+	const (
+		// defaultRevocationReconcileInterval is the safety-net interval at which
+		// each node reconciles RevocationCache against authoritative storage in case
+		// a cluster bus event was dropped during transient backpressure or partition.
+		defaultRevocationReconcileInterval = 30 * time.Second
+		reconcileTimeout                   = 5 * time.Second
+	)
+
 	go func() {
 		defer s.pruneWG.Done()
 		pruneTicker := time.NewTicker(interval)
 		defer pruneTicker.Stop()
 		touchTicker := time.NewTicker(touchInterval)
 		defer touchTicker.Stop()
+		reconcileTicker := time.NewTicker(defaultRevocationReconcileInterval)
+		defer reconcileTicker.Stop()
 		for {
 			select {
 			case <-loopCtx.Done():
@@ -344,6 +354,10 @@ func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 				_, _, _ = s.PruneExpired(loopCtx)
 			case <-touchTicker.C:
 				_ = s.FlushPendingTouches(loopCtx)
+			case <-reconcileTicker.C:
+				rctx, rcancel := context.WithTimeout(loopCtx, reconcileTimeout)
+				_ = s.WarmRevocations(rctx)
+				rcancel()
 			}
 		}
 	}()

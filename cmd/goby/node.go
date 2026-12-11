@@ -835,8 +835,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 				"quality":       quality,
 				"output_format": format,
 			}, nil, bytes.NewReader(src), true, func(r io.Reader) (bool, error) {
-				n, cerr := io.Copy(&out, r)
-				return n > 0, cerr
+				_, cerr := io.Copy(&out, r)
+				return false, cerr
 			})
 			if rerr != nil {
 				return nil, "", rerr
@@ -855,6 +855,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	diagnostics := playback.NewDecisionLog(256)
 	codecProvider := newServerVideoCodecProvider(cfg.FFmpegBin, localHW, workers, eventBus, nowFn)
 	loginRLCfg := identity.DefaultLoginRateLimiterConfig()
+	loginRLCfg.TrustedProxies = cfg.TrustedProxies
 	loginRLCfg.Now = nowFn
 	loginLimiter := identity.NewLoginRateLimiter(loginRLCfg)
 

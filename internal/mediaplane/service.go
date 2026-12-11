@@ -39,9 +39,9 @@ const (
 	// ContentTypeBIF is the MIME type served for Roku/Emby/Jellyfin .bif trickplay archives.
 	ContentTypeBIF = "application/x-bif"
 
-	cacheControlImmutable = "public, max-age=31536000, immutable"
+	cacheControlImmutable = "private, max-age=31536000, immutable"
 	cacheControlPlaylist  = "private, max-age=60"
-	cacheControlSubtitle  = "public, max-age=86400"
+	cacheControlSubtitle  = "private, max-age=86400"
 	cacheControlNoStore   = "no-store"
 )
 
@@ -387,10 +387,11 @@ func (s *Service) MintScopedBlobTicket(claims ticket.BlobClaims, ttl time.Durati
 	return s.signer.SignBlob(claims, now, effTTL)
 }
 
-// SignedBlobURL mints a per-object scoped b1 ticket for blobKey and returns
-// "/media/v1/blobs/{blobKey}?ticket={tok}".
+// SignedBlobURL mints a per-object scoped b1 ticket for blobKey bound to raw
+// blob delivery and returns "/media/v1/blobs/{blobKey}?ticket={tok}".
 func (s *Service) SignedBlobURL(blobKey string, claims ticket.BlobClaims, ttl time.Duration) (string, error) {
 	claims.BlobKey = blobKey
+	claims.Scope = ticket.BlobScopeRaw
 	tok, _, err := s.MintScopedBlobTicket(claims, ttl)
 	if err != nil {
 		return "", err
@@ -398,17 +399,22 @@ func (s *Service) SignedBlobURL(blobKey string, claims ticket.BlobClaims, ttl ti
 	return "/media/v1/blobs/" + blobKey + "?" + ticket.QueryParam + "=" + tok, nil
 }
 
-// SignedImageURL mints a per-object scoped b1 ticket for blobKey and returns a
-// quantized "/media/v1/images/{blobKey}?w=...&q=...&ticket={tok}" URL.
+// SignedImageURL mints a per-object scoped b1 ticket for blobKey bound to the
+// exact quantized image transform parameters and returns a quantized
+// "/media/v1/images/{blobKey}?w=...&q=...&ticket={tok}" URL.
 func (s *Service) SignedImageURL(blobKey string, maxW, maxH, quality int, claims ticket.BlobClaims, ttl time.Duration) (string, error) {
+	qW := QuantizeImageDimension(maxW)
+	qH := QuantizeImageDimension(maxH)
+	qQ := 0
+	if qW > 0 || qH > 0 {
+		qQ = QuantizeImageQuality(quality)
+	}
 	claims.BlobKey = blobKey
+	claims.Scope = ticket.ImageBlobScope(qW, qH, qQ, "")
 	tok, _, err := s.MintScopedBlobTicket(claims, ttl)
 	if err != nil {
 		return "", err
 	}
-	qW := QuantizeImageDimension(maxW)
-	qH := QuantizeImageDimension(maxH)
-	qQ := QuantizeImageQuality(quality)
 
 	var sb strings.Builder
 	sb.Grow(len(blobKey) + len(tok) + 48)
@@ -437,9 +443,16 @@ func (s *Service) SignedImageURL(blobKey string, maxW, maxH, quality int, claims
 }
 
 // AuthorizeBlobRequest verifies a per-object scoped b1 blob ticket in r's query
-// string against the exact blobKey and checks the in-memory revocation cache
-// with zero database round trips.
+// string against the exact blobKey (with empty endpoint scope) and checks the
+// in-memory revocation cache with zero database round trips.
 func (s *Service) AuthorizeBlobRequest(r *http.Request, blobKey string) (ticket.BlobClaims, error) {
+	return s.AuthorizeBlobRequestScoped(r, blobKey, "")
+}
+
+// AuthorizeBlobRequestScoped verifies a per-object scoped b1 blob ticket in r's
+// query string against both blobKey and expectedScope (such as BlobScopeRaw or
+// ImageBlobScope) and checks the in-memory revocation cache with zero DB RTTs.
+func (s *Service) AuthorizeBlobRequestScoped(r *http.Request, blobKey, expectedScope string) (ticket.BlobClaims, error) {
 	if r == nil || r.URL == nil {
 		return ticket.BlobClaims{}, ErrUnauthorized
 	}
@@ -448,7 +461,7 @@ func (s *Service) AuthorizeBlobRequest(r *http.Request, blobKey string) (ticket.
 		return ticket.BlobClaims{}, ErrUnauthorized
 	}
 	now := s.now()
-	claims, err := s.signer.VerifyBlob(tok, blobKey, now)
+	claims, err := s.signer.VerifyBlobScoped(tok, blobKey, expectedScope, now)
 	if err != nil {
 		if errors.Is(err, ticket.ErrScopeMismatch) {
 			return ticket.BlobClaims{}, fmt.Errorf("%w: %v", ErrForbidden, err)
@@ -1685,10 +1698,12 @@ func (s *Service) ServeTranscodeSegment(
 			if len(chunk) == 0 {
 				return nil
 			}
-			// Publish completed 500ms chunk as an atomic LL-HLS part in segcache
-			// and wake any blocking-reload / part-fetch waiters.
-			s.publishLLHLSChunk(partPutCtx, llStream, asset, profile, trackKey, segIndex, partIdx, durMS, chunk)
-			partIdx++
+			// Publish completed 500ms chunk as an atomic LL-HLS part only when
+			// this caller owns the segment slot, preventing concurrent part overwrites.
+			if llStarted {
+				s.publishLLHLSChunk(partPutCtx, llStream, asset, profile, trackKey, segIndex, partIdx, durMS, chunk)
+				partIdx++
+			}
 
 			if !headersWritten {
 				w.Header().Set("Content-Type", ct)

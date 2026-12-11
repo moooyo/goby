@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	subtitleCacheControl = "public, max-age=86400"
+	subtitleCacheControl = "private, max-age=86400"
 	maxSubtitleBytes     = 64 << 20 // 64 MiB safety cap for in-memory subtitle conversion
 )
 
@@ -227,6 +227,7 @@ func (a *Adapter) mintSubtitleBlobTicket(principal identity.Principal, blobKey s
 		UserID:        principal.User.ID,
 		SessionID:     principal.SessionID,
 		PolicyVersion: principal.User.PolicyVersion,
+		AuthGen:       principal.User.AuthGen,
 		BlobKey:       blobKey,
 	}, a.ticketTTL)
 	if err != nil {
@@ -269,8 +270,8 @@ func extractBlobTicketPrefix(tok string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	// b1.<epoch>.<userID>.<sessionID>.<policyVer>.<expUnix>.<blobPrefix8>.<mac22>
-	for range 5 {
+	// b1.<epoch>.<userID>.<sessionID>.<policyVer>.<authGen>.<expUnix>.<blobPrefix8>.<mac22>
+	for range 6 {
 		_, rest, ok = strings.Cut(rest, ".")
 		if !ok {
 			return "", false

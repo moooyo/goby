@@ -254,6 +254,25 @@ func (st *llhlsStream) waitForPlaylistReload(ctx context.Context, msn, part int,
 	}
 }
 
+func (st *llhlsStream) segmentState(idx int) (llhlsSegSnapshot, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	seg, ok := st.segments[idx]
+	if !ok || seg == nil {
+		return llhlsSegSnapshot{}, false
+	}
+	var parts []llhlsPartMeta
+	if len(seg.parts) > 0 {
+		parts = make([]llhlsPartMeta, len(seg.parts))
+		copy(parts, seg.parts)
+	}
+	return llhlsSegSnapshot{
+		parts:    parts,
+		complete: seg.complete,
+		inFlight: seg.inFlight,
+	}, true
+}
+
 func (st *llhlsStream) snapshot() map[int]llhlsSegSnapshot {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -563,11 +582,37 @@ func (s *Service) serveTranscodeLLHLSPlaylist(
 	snap := stream.snapshot()
 	tq := ticketQueryOnly(rawQuery)
 
-	llSegments := make([]hls.LLHLSSegmentSpec, 0, len(gridSegments))
+	// When a client performs a random seek via _HLS_msn > 0 and earlier segments
+	// are uncached, anchor the playlist window to the contiguous cached run
+	// ending at params.msn so the blocking reload always includes the sought MSN
+	// instead of breaking at i=0 with zero segments (RFC 8216bis §6.2.5.2).
+	windowStart := 0
+	if params.hasMSN && params.msn > 0 {
+		allPriorComplete := true
+		for j := 0; j < params.msn; j++ {
+			if st, ok := snap[j]; !ok || !st.complete {
+				allPriorComplete = false
+				break
+			}
+		}
+		if !allPriorComplete {
+			windowStart = params.msn
+			for windowStart > 0 {
+				if st, ok := snap[windowStart-1]; ok && st.complete {
+					windowStart--
+				} else {
+					break
+				}
+			}
+		}
+	}
+
+	llSegments := make([]hls.LLHLSSegmentSpec, 0, len(gridSegments)-windowStart)
 	preloadHintURI := ""
 	allComplete := true
 
-	for i, gSeg := range gridSegments {
+	for i := windowStart; i < len(gridSegments); i++ {
+		gSeg := gridSegments[i]
 		st, hasState := snap[i]
 		isComplete := hasState && st.complete
 		if !isComplete && s.segments != nil {
@@ -580,7 +625,7 @@ func (s *Service) serveTranscodeLLHLSPlaylist(
 			}
 			if parentData, hitErr := s.segments.Get(ctx, parentKey); hitErr == nil && len(parentData) > 0 {
 				s.populateLLHLSPartsFromParent(ctx, stream, asset, profile, trackKey, i, gSeg.DurationMS(), parentData)
-				st = stream.snapshot()[i]
+				st, _ = stream.segmentState(i)
 				isComplete = st.complete
 			}
 		}
@@ -629,7 +674,7 @@ func (s *Service) serveTranscodeLLHLSPlaylist(
 		InitURI:           appendQuery("init.mp4", tq),
 		TargetDurationSec: targetSec,
 		PartTargetMS:      defaultLLHLSPartTargetMS,
-		MediaSequence:     0,
+		MediaSequence:     windowStart,
 		StartMS:           startMS,
 		Segments:          llSegments,
 		PreloadHintURI:    preloadHintURI,

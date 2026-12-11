@@ -647,7 +647,9 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 		UserID:        user.ID,
 		SessionID:     1,
 		PolicyVersion: user.PolicyVersion,
+		AuthGen:       user.AuthGen,
 		BlobKey:       subKey,
+		Scope:         ticket.BlobScopeRaw,
 	}, time.Minute)
 	if err != nil {
 		t.Fatalf("MintScopedBlobTicket: %v", err)
@@ -1335,7 +1337,7 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 	if resp.Header.Get("Content-Type") != "text/vtt; charset=utf-8" {
 		t.Fatalf("SRT->VTT Content-Type = %q", resp.Header.Get("Content-Type"))
 	}
-	if resp.Header.Get("Cache-Control") != "public, max-age=86400" {
+	if resp.Header.Get("Cache-Control") != "private, max-age=86400" {
 		t.Fatalf("SRT->VTT Cache-Control = %q", resp.Header.Get("Cache-Control"))
 	}
 	if !strings.HasPrefix(string(srtVTTBytes), "WEBVTT\n\n") || !strings.Contains(string(srtVTTBytes), "00:00:01.500 --> 00:00:03.750\n你好，世界！") {

@@ -469,7 +469,7 @@ func (s *Service) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleBlob(w http.ResponseWriter, r *http.Request) {
 	blobKey := r.PathValue("blobKey")
-	if _, err := s.AuthorizeBlobRequest(r, blobKey); err != nil {
+	if _, err := s.AuthorizeBlobRequestScoped(r, blobKey, ticket.BlobScopeRaw); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -480,11 +480,18 @@ func (s *Service) handleBlob(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleImage(w http.ResponseWriter, r *http.Request) {
 	blobKey := r.PathValue("blobKey")
-	if _, err := s.AuthorizeBlobRequest(r, blobKey); err != nil {
+	req := parseImageQueryRequest(r, blobKey)
+	qW := QuantizeImageDimension(req.MaxWidth)
+	qH := QuantizeImageDimension(req.MaxHeight)
+	qQ := 0
+	if qW > 0 || qH > 0 {
+		qQ = QuantizeImageQuality(req.Quality)
+	}
+	expectedScope := ticket.ImageBlobScope(qW, qH, qQ, req.Format)
+	if _, err := s.AuthorizeBlobRequestScoped(r, blobKey, expectedScope); err != nil {
 		writeError(w, err)
 		return
 	}
-	req := parseImageQueryRequest(r, blobKey)
 	if err := s.ServeImage(r.Context(), w, r, req); err != nil {
 		writeError(w, err)
 	}

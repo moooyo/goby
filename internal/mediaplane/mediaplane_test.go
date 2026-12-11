@@ -742,6 +742,7 @@ func TestBlobServingImmutableAnd304NotModified(t *testing.T) {
 		UserID:    5,
 		SessionID: 55,
 		BlobKey:   blobKey,
+		Scope:     ticket.BlobScopeRaw,
 	}, 10*time.Minute)
 	if err != nil {
 		t.Fatalf("MintScopedBlobTicket: %v", err)
@@ -799,6 +800,7 @@ func TestBlobServingImmutableAnd304NotModified(t *testing.T) {
 		UserID:    5,
 		SessionID: 55,
 		BlobKey:   missingKey,
+		Scope:     ticket.BlobScopeRaw,
 	}, 10*time.Minute)
 	if err != nil {
 		t.Fatalf("MintScopedBlobTicket(missing): %v", err)
@@ -813,6 +815,7 @@ func TestBlobServingImmutableAnd304NotModified(t *testing.T) {
 		UserID:    5,
 		SessionID: 55,
 		BlobKey:   "not-a-sha256",
+		Scope:     ticket.BlobScopeRaw,
 	}, 10*time.Minute)
 	if err != nil {
 		t.Fatalf("MintScopedBlobTicket(badKey): %v", err)

@@ -768,35 +768,43 @@ impl AudioPipe {
         let eagain = av_err_eagain();
         let eof = av_err_eof();
         let dec_ptr = self.dec_ctx.as_mut().unwrap().as_mut_ptr();
-        let err = unsafe { ffi::avcodec_send_packet(dec_ptr, pkt) };
-        if err < 0 && err != eagain {
-            return err;
-        }
         loop {
-            if cancel.is_canceled_or_shutdown() {
-                return av_err_exit();
-            }
-            let frame_ptr = self.dec_frame.as_mut().unwrap().as_mut_ptr();
-            let err = unsafe { ffi::avcodec_receive_frame(dec_ptr, frame_ptr) };
-            if err == eagain || err == eof {
-                return 0;
-            }
-            if err < 0 {
+            let err = unsafe { ffi::avcodec_send_packet(dec_ptr, pkt) };
+            let resend = err == eagain;
+            if err < 0 && !resend {
                 return err;
             }
-            let ferr = self.feed_frame(
-                frame_ptr,
-                ofmt,
-                header_written,
-                trim_enabled,
-                target_start_us,
-                cancel,
-            );
-            unsafe { ffi::av_frame_unref(frame_ptr) };
-            if ferr < 0 {
-                return ferr;
+            let mut got_frame = false;
+            loop {
+                if cancel.is_canceled_or_shutdown() {
+                    return av_err_exit();
+                }
+                let frame_ptr = self.dec_frame.as_mut().unwrap().as_mut_ptr();
+                let err = unsafe { ffi::avcodec_receive_frame(dec_ptr, frame_ptr) };
+                if err == eagain || err == eof {
+                    break;
+                }
+                if err < 0 {
+                    return err;
+                }
+                got_frame = true;
+                let ferr = self.feed_frame(
+                    frame_ptr,
+                    ofmt,
+                    header_written,
+                    trim_enabled,
+                    target_start_us,
+                    cancel,
+                );
+                unsafe { ffi::av_frame_unref(frame_ptr) };
+                if ferr < 0 {
+                    return ferr;
+                }
+                if self.reached_end {
+                    return 0;
+                }
             }
-            if self.reached_end {
+            if !resend || !got_frame {
                 return 0;
             }
         }

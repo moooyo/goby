@@ -190,28 +190,40 @@ fn decode_single_frame(
         if unsafe { (*pkt.as_ptr()).stream_index } != vidx {
             continue;
         }
-        let send_rc = unsafe { ffi::avcodec_send_packet(vdec_ctx, pkt.as_ptr()) };
-        pkt.unref();
-        if send_rc < 0 && send_rc != av_err_eagain() {
-            return Err(JobResult::error(
-                "decode_failed",
-                true,
-                format!("avcodec_send_packet failed: {}", av_err_string(send_rc)),
-            ));
-        }
-        sent_any = true;
+        loop {
+            let send_rc = unsafe { ffi::avcodec_send_packet(vdec_ctx, pkt.as_ptr()) };
+            let resend = send_rc == av_err_eagain();
+            if send_rc < 0 && !resend {
+                pkt.unref();
+                return Err(JobResult::error(
+                    "decode_failed",
+                    true,
+                    format!("avcodec_send_packet failed: {}", av_err_string(send_rc)),
+                ));
+            }
+            if !resend {
+                pkt.unref();
+                sent_any = true;
+            }
 
-        frame.unref();
-        let recv_rc = unsafe { ffi::avcodec_receive_frame(vdec_ctx, frame.as_mut_ptr()) };
-        if recv_rc == 0 {
-            return Ok(true);
-        }
-        if recv_rc != av_err_eagain() && recv_rc != av_err_eof() {
-            return Err(JobResult::error(
-                "decode_failed",
-                true,
-                format!("avcodec_receive_frame failed: {}", av_err_string(recv_rc)),
-            ));
+            frame.unref();
+            let recv_rc = unsafe { ffi::avcodec_receive_frame(vdec_ctx, frame.as_mut_ptr()) };
+            if recv_rc == 0 {
+                pkt.unref();
+                return Ok(true);
+            }
+            if recv_rc != av_err_eagain() && recv_rc != av_err_eof() {
+                pkt.unref();
+                return Err(JobResult::error(
+                    "decode_failed",
+                    true,
+                    format!("avcodec_receive_frame failed: {}", av_err_string(recv_rc)),
+                ));
+            }
+            if !resend || recv_rc == av_err_eagain() || recv_rc == av_err_eof() {
+                pkt.unref();
+                break;
+            }
         }
     }
 

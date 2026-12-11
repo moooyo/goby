@@ -295,3 +295,44 @@ func TestNATSBusClosedBehavior(t *testing.T) {
 		t.Fatalf("unexpected handler invocation after Close: %d", calls.Load())
 	}
 }
+
+func TestNATSBusDurableOverflowEmitsEpochReset(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	nb := &NATSBus{
+		cfg:        NATSConfig{NodeID: "overflow-node", Stream: DefaultNATSStream},
+		local:      NewMemoryBus("overflow-node"),
+		dispatchCh: make(chan Event, 1),
+	}
+	defer func() { _ = nb.local.Close() }()
+
+	resets := make(chan EpochResetPayload, 2)
+	nb.Subscribe(TopicEpochReset, func(_ context.Context, ev Event) {
+		var p EpochResetPayload
+		if json.Unmarshal(ev.Payload, &p) == nil {
+			resets <- p
+		}
+	})
+
+	// Fill the 1-slot dispatch queue, then deliver a second durable revocation event.
+	p1, _ := encodeNATSEvent("peer-1", time.Now().UTC(), TopicRevocation, map[string]int{"id": 1})
+	p2, _ := encodeNATSEvent("peer-1", time.Now().UTC(), TopicRevocation, map[string]int{"id": 2})
+	nb.deliverDurablePayload("goby.state.goby_revocation", p1, 1)
+	nb.deliverDurablePayload("goby.state.goby_revocation", p2, 2)
+
+	nb.wg.Add(1)
+	go nb.dispatchLoop(ctx)
+
+	select {
+	case got := <-resets:
+		if got.Reason != "nats_dispatch_overflow" || got.FromSeq != 2 || got.ToSeq != 2 {
+			t.Fatalf("unexpected overflow reset payload: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for nats_dispatch_overflow TopicEpochReset")
+	}
+
+	cancel()
+	nb.wg.Wait()
+}

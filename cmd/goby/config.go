@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -87,6 +88,7 @@ type Config struct {
 	TMDBBaseURL            string
 	TMDBImageBaseURL       string
 	MetadataProviders      string
+	TrustedProxies         []string
 	BootstrapAdminUser     string
 	BootstrapAdminPassword string
 	BootstrapLibraryName   string
@@ -273,6 +275,15 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		workerSharedKeys = raw
 	}
 
+	var trustedProxies []string
+	if raw := strings.TrimSpace(getenv("GOBY_TRUSTED_PROXIES")); raw != "" {
+		parsed, err := identity.ParseTrustedProxies(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: invalid GOBY_TRUSTED_PROXIES %q: %w", raw, err)
+		}
+		trustedProxies = parsed
+	}
+
 	cfg := Config{
 		NodeID:                 nodeID,
 		ListenAddr:             listenAddr,
@@ -326,6 +337,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		TMDBBaseURL:            strings.TrimSpace(getenv("GOBY_TMDB_BASE_URL")),
 		TMDBImageBaseURL:       strings.TrimSpace(getenv("GOBY_TMDB_IMAGE_BASE_URL")),
 		MetadataProviders:      strings.TrimSpace(getenv("GOBY_METADATA_PROVIDERS")),
+		TrustedProxies:         trustedProxies,
 		BootstrapAdminUser:     strings.TrimSpace(getenv("GOBY_BOOTSTRAP_ADMIN_USER")),
 		BootstrapAdminPassword: getenv("GOBY_BOOTSTRAP_ADMIN_PASSWORD"),
 		BootstrapLibraryName:   strings.TrimSpace(getenv("GOBY_BOOTSTRAP_LIBRARY_NAME")),

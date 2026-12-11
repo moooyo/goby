@@ -474,17 +474,28 @@ fn decode_next_keyframe(
             continue;
         }
 
-        let send_rc = unsafe { ffi::avcodec_send_packet(vdec_ctx, pkt.as_ptr()) };
-        pkt.unref();
-        if send_rc < 0 && send_rc != av_err_eagain() {
-            continue;
-        }
-        sent_any = true;
+        loop {
+            let send_rc = unsafe { ffi::avcodec_send_packet(vdec_ctx, pkt.as_ptr()) };
+            let resend = send_rc == av_err_eagain();
+            if send_rc < 0 && !resend {
+                pkt.unref();
+                break;
+            }
+            if !resend {
+                pkt.unref();
+                sent_any = true;
+            }
 
-        frame.unref();
-        let recv_rc = unsafe { ffi::avcodec_receive_frame(vdec_ctx, frame.as_mut_ptr()) };
-        if recv_rc == 0 {
-            return Some(true);
+            frame.unref();
+            let recv_rc = unsafe { ffi::avcodec_receive_frame(vdec_ctx, frame.as_mut_ptr()) };
+            if recv_rc == 0 {
+                pkt.unref();
+                return Some(true);
+            }
+            if !resend || recv_rc < 0 {
+                pkt.unref();
+                break;
+            }
         }
     }
 
@@ -735,45 +746,59 @@ pub fn run_build_bif(
             if unsafe { (*pkt.as_ptr()).stream_index } != vidx {
                 continue;
             }
-            let send_rc = unsafe { ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), pkt.as_ptr()) };
-            pkt.unref();
-            if send_rc < 0 && send_rc != av_err_eagain() {
-                continue;
-            }
-
             loop {
-                frame.unref();
-                let recv_rc =
-                    unsafe { ffi::avcodec_receive_frame(vdec_ctx.as_mut_ptr(), frame.as_mut_ptr()) };
-                if recv_rc == av_err_eagain() || recv_rc == av_err_eof() || recv_rc < 0 {
+                let send_rc =
+                    unsafe { ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), pkt.as_ptr()) };
+                let resend = send_rc == av_err_eagain();
+                if send_rc < 0 && !resend {
+                    pkt.unref();
                     break;
                 }
-                let raw_pts = unsafe { (*frame.as_ptr()).best_effort_timestamp };
-                let pts_ms = if raw_pts != nopts && st_tb.den > 0 {
-                    unsafe { ffi::av_rescale_q(raw_pts, st_tb, ms_tb) }.max(0)
-                } else {
-                    next_target_ms
-                };
-                if pts_ms < next_target_ms {
-                    continue;
+                if !resend {
+                    pkt.unref();
                 }
 
-                if pipeline.is_none() {
-                    match ThumbnailPipeline::init(frame.as_ptr(), in_vstream, width) {
-                        Ok(p) => pipeline = Some(p),
-                        Err(res) => return res,
+                let mut got_frame = false;
+                loop {
+                    frame.unref();
+                    let recv_rc = unsafe {
+                        ffi::avcodec_receive_frame(vdec_ctx.as_mut_ptr(), frame.as_mut_ptr())
+                    };
+                    if recv_rc == av_err_eagain() || recv_rc == av_err_eof() || recv_rc < 0 {
+                        break;
+                    }
+                    got_frame = true;
+                    let raw_pts = unsafe { (*frame.as_ptr()).best_effort_timestamp };
+                    let pts_ms = if raw_pts != nopts && st_tb.den > 0 {
+                        unsafe { ffi::av_rescale_q(raw_pts, st_tb, ms_tb) }.max(0)
+                    } else {
+                        next_target_ms
+                    };
+                    if pts_ms < next_target_ms {
+                        continue;
+                    }
+
+                    if pipeline.is_none() {
+                        match ThumbnailPipeline::init(frame.as_ptr(), in_vstream, width) {
+                            Ok(p) => pipeline = Some(p),
+                            Err(res) => return res,
+                        }
+                    }
+                    if let Some(ref mut pipe) = pipeline {
+                        if let Some(jpeg) = pipe.encode_frame(frame.as_mut_ptr()) {
+                            if total_bytes.saturating_add(jpeg.len()) > MAX_ARCHIVE_BYTES {
+                                next_target_ms = i64::MAX;
+                                break;
+                            }
+                            total_bytes += jpeg.len();
+                            frames.push(jpeg);
+                            next_target_ms = pts_ms.saturating_add(interval_ms);
+                        }
                     }
                 }
-                if let Some(ref mut pipe) = pipeline {
-                    if let Some(jpeg) = pipe.encode_frame(frame.as_mut_ptr()) {
-                        if total_bytes.saturating_add(jpeg.len()) > MAX_ARCHIVE_BYTES {
-                            next_target_ms = i64::MAX;
-                            break;
-                        }
-                        total_bytes += jpeg.len();
-                        frames.push(jpeg);
-                        next_target_ms = pts_ms.saturating_add(interval_ms);
-                    }
+                if !resend || !got_frame || next_target_ms == i64::MAX {
+                    pkt.unref();
+                    break;
                 }
             }
             if next_target_ms == i64::MAX {

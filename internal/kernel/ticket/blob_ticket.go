@@ -24,28 +24,53 @@ const (
 	blobMACLen       = 16 // 128-bit truncated HMAC-SHA256
 	blobMACB64Len    = 22 // base64.RawURLEncoding.EncodedLen(16)
 	maxBlobKeyLen    = 256
+
+	// BlobScopeRaw binds a blob ticket exclusively to raw /media/v1/blobs/{key}
+	// delivery, preventing replay of thumbnail /images/ tickets to fetch raw blobs.
+	BlobScopeRaw = "raw"
 )
+
+// ImageBlobScope builds the canonical scope string binding a blob ticket to a
+// quantized /media/v1/images/{key} transform request.
+func ImageBlobScope(qW, qH, qQ int, explicitFormat string) string {
+	var buf [64]byte
+	out := append(buf[:0], "img:"...)
+	out = strconv.AppendInt(out, int64(qW), 10)
+	out = append(out, 'x')
+	out = strconv.AppendInt(out, int64(qH), 10)
+	out = append(out, ':')
+	out = strconv.AppendInt(out, int64(qQ), 10)
+	if f := strings.ToLower(strings.TrimSpace(explicitFormat)); f != "" {
+		out = append(out, ':')
+		out = append(out, f...)
+	}
+	return string(out)
+}
 
 // BlobClaims defines the compact, per-object capability payload signed into a
 // b1 blob/image ticket. Unlike prefix-scoped playback tickets, a blob ticket is
-// cryptographically bound to a single content-addressed BlobKey.
+// cryptographically bound to a single content-addressed BlobKey, monotonic
+// AuthGen, and optional endpoint/transform Scope.
 type BlobClaims struct {
 	UserID        int64
 	SessionID     int64
 	PolicyVersion int32
+	AuthGen       int64
 	BlobKey       string
+	Scope         string
 	KeyEpoch      uint32
 	ExpiresUnix   int64
 }
 
 // ToRevocationClaims projects BlobClaims onto Claims so RevocationChecker
-// (e.g. *identity.RevocationCache) evaluates user/session/policy revocation
-// with zero database round trips.
+// (e.g. *identity.RevocationCache) evaluates user/session/policy/auth_gen
+// revocation with zero database round trips.
 func (c BlobClaims) ToRevocationClaims() Claims {
 	return Claims{
 		UserID:        c.UserID,
 		SessionID:     c.SessionID,
 		PolicyVersion: c.PolicyVersion,
+		AuthGen:       c.AuthGen,
 		KeyEpoch:      c.KeyEpoch,
 		ExpiresUnix:   c.ExpiresUnix,
 	}
@@ -76,11 +101,11 @@ func BucketedExpiry(now time.Time, ttl time.Duration, bucket time.Duration) time
 }
 
 // SignBlob mints a compact, zero-JSON, per-object capability ticket bound to
-// claims.BlobKey in the form:
+// claims.BlobKey, claims.AuthGen, and claims.Scope in the form:
 //
-//	b1.<epoch>.<userID>.<sessionID>.<policyVer>.<expUnix>.<blobPrefix8>.<mac22>
+//	b1.<epoch>.<userID>.<sessionID>.<policyVer>.<authGen>.<expUnix>.<blobPrefix8>.<mac22>
 func (s *Signer) SignBlob(claims BlobClaims, now time.Time, ttl time.Duration) (token string, expiresUnix int64, err error) {
-	if claims.UserID <= 0 || claims.SessionID < 0 || claims.PolicyVersion < 0 {
+	if claims.UserID <= 0 || claims.SessionID < 0 || claims.PolicyVersion < 0 || claims.AuthGen < 0 {
 		return "", 0, ErrInvalidTicket
 	}
 	if !isValidBlobKey(claims.BlobKey) {
@@ -102,14 +127,14 @@ func (s *Signer) SignBlob(claims BlobClaims, now time.Time, ttl time.Duration) (
 	}
 
 	expiresUnix = now.UTC().Add(ttl).Unix()
-	mac := computeBlobMAC(secret, epoch, claims.UserID, claims.SessionID, claims.PolicyVersion, claims.BlobKey, expiresUnix)
+	mac := computeBlobMAC(secret, epoch, claims.UserID, claims.SessionID, claims.PolicyVersion, claims.AuthGen, claims.BlobKey, claims.Scope, expiresUnix)
 
 	var b64MAC [blobMACB64Len]byte
 	base64.RawURLEncoding.Encode(b64MAC[:], mac[:])
 
 	prefix := blobKeyPrefix(claims.BlobKey)
 
-	var tokBuf [128]byte
+	var tokBuf [160]byte
 	out := tokBuf[:0]
 	out = append(out, blobTokenVersion...)
 	out = append(out, '.')
@@ -120,6 +145,8 @@ func (s *Signer) SignBlob(claims BlobClaims, now time.Time, ttl time.Duration) (
 	out = strconv.AppendInt(out, claims.SessionID, 10)
 	out = append(out, '.')
 	out = strconv.AppendInt(out, int64(claims.PolicyVersion), 10)
+	out = append(out, '.')
+	out = strconv.AppendInt(out, claims.AuthGen, 10)
 	out = append(out, '.')
 	out = strconv.AppendInt(out, expiresUnix, 10)
 	out = append(out, '.')
@@ -132,9 +159,15 @@ func (s *Signer) SignBlob(claims BlobClaims, now time.Time, ttl time.Duration) (
 
 // VerifyBlob validates the format, key epoch, expiry, object scope, and
 // constant-time 128-bit HMAC of a b1 per-object blob ticket against
-// expectedBlobKey. Presenting a valid ticket for blob A against blob B returns
-// ErrScopeMismatch.
+// expectedBlobKey with an empty endpoint scope.
 func (s *Signer) VerifyBlob(token string, expectedBlobKey string, now time.Time) (BlobClaims, error) {
+	return s.VerifyBlobScoped(token, expectedBlobKey, "", now)
+}
+
+// VerifyBlobScoped validates a b1 per-object blob ticket against both
+// expectedBlobKey and expectedScope (e.g. BlobScopeRaw or ImageBlobScope).
+// Presenting a valid ticket for blob A against blob B returns ErrScopeMismatch.
+func (s *Signer) VerifyBlobScoped(token string, expectedBlobKey string, expectedScope string, now time.Time) (BlobClaims, error) {
 	if !isValidBlobKey(expectedBlobKey) {
 		return BlobClaims{}, ErrInvalidTicket
 	}
@@ -158,12 +191,13 @@ func (s *Signer) VerifyBlob(token string, expectedBlobKey string, now time.Time)
 		return BlobClaims{}, ErrScopeMismatch
 	}
 
-	expectedMAC := computeBlobMAC(secret, parsed.KeyEpoch, parsed.UserID, parsed.SessionID, parsed.PolicyVersion, expectedBlobKey, parsed.ExpiresUnix)
+	expectedMAC := computeBlobMAC(secret, parsed.KeyEpoch, parsed.UserID, parsed.SessionID, parsed.PolicyVersion, parsed.AuthGen, expectedBlobKey, expectedScope, parsed.ExpiresUnix)
 	if !hmac.Equal(sigBytes[:], expectedMAC[:]) {
 		return BlobClaims{}, ErrInvalidTicket
 	}
 
 	parsed.BlobKey = expectedBlobKey
+	parsed.Scope = expectedScope
 	return parsed, nil
 }
 
@@ -186,6 +220,10 @@ func parseBlobTokenParts(token string) (claims BlobClaims, blobPrefix string, si
 		return BlobClaims{}, "", sig, ErrInvalidTicket
 	}
 	polStr, rest, ok := strings.Cut(rest, ".")
+	if !ok {
+		return BlobClaims{}, "", sig, ErrInvalidTicket
+	}
+	authGenStr, rest, ok := strings.Cut(rest, ".")
 	if !ok {
 		return BlobClaims{}, "", sig, ErrInvalidTicket
 	}
@@ -214,6 +252,10 @@ func parseBlobTokenParts(token string) (claims BlobClaims, blobPrefix string, si
 	if err != nil || policy64 < 0 {
 		return BlobClaims{}, "", sig, ErrInvalidTicket
 	}
+	authGen, err := strconv.ParseInt(authGenStr, 10, 64)
+	if err != nil || authGen < 0 {
+		return BlobClaims{}, "", sig, ErrInvalidTicket
+	}
 	expUnix, err := strconv.ParseInt(expStr, 10, 64)
 	if err != nil || expUnix <= 0 {
 		return BlobClaims{}, "", sig, ErrInvalidTicket
@@ -236,15 +278,16 @@ func parseBlobTokenParts(token string) (claims BlobClaims, blobPrefix string, si
 		UserID:        userID,
 		SessionID:     sessionID,
 		PolicyVersion: int32(policy64),
+		AuthGen:       authGen,
 		KeyEpoch:      uint32(epoch64),
 		ExpiresUnix:   expUnix,
 	}, prefixStr, sig, nil
 }
 
-func computeBlobMAC(secret []byte, epoch uint32, userID, sessionID int64, policyVer int32, blobKey string, expUnix int64) [blobMACLen]byte {
-	var msgBuf [256]byte
+func computeBlobMAC(secret []byte, epoch uint32, userID, sessionID int64, policyVer int32, authGen int64, blobKey, scope string, expUnix int64) [blobMACLen]byte {
+	var msgBuf [320]byte
 	msg := msgBuf[:0]
-	msg = append(msg, "goby-blob-v1\x00"...)
+	msg = append(msg, "goby-blob-v2\x00"...)
 	msg = strconv.AppendUint(msg, uint64(epoch), 10)
 	msg = append(msg, '|')
 	msg = strconv.AppendInt(msg, userID, 10)
@@ -252,6 +295,10 @@ func computeBlobMAC(secret []byte, epoch uint32, userID, sessionID int64, policy
 	msg = strconv.AppendInt(msg, sessionID, 10)
 	msg = append(msg, '|')
 	msg = strconv.AppendInt(msg, int64(policyVer), 10)
+	msg = append(msg, '|')
+	msg = strconv.AppendInt(msg, authGen, 10)
+	msg = append(msg, '|')
+	msg = append(msg, scope...)
 	msg = append(msg, '|')
 	msg = append(msg, blobKey...)
 	msg = append(msg, '|')

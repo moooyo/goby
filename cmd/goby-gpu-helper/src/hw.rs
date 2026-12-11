@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr;
 
@@ -75,6 +75,8 @@ impl CachedVideoGraph {
     pub fn matches(&self, key: &VideoGraphKey) -> bool {
         !self.stream_key.is_empty()
             && !key.stream_key.is_empty()
+            && !self.source_interlaced
+            && !key.source_interlaced
             && self.stream_key == key.stream_key
             && self.hw_frames_data == key.hw_frames_data
             && self.width == key.width
@@ -115,6 +117,7 @@ pub struct PersistentHwState {
     pub vaapi_vulkan_reverse_hwmap: bool,
     pub cached_dec_hw_frames: RefCell<Option<CachedDecHwFrames>>,
     pub cached_vgraph: RefCell<Option<CachedVideoGraph>>,
+    pub dec_frames_epoch: Cell<u64>,
 }
 
 impl PersistentHwState {
@@ -129,6 +132,7 @@ impl PersistentHwState {
             vaapi_vulkan_reverse_hwmap: false,
             cached_dec_hw_frames: RefCell::new(None),
             cached_vgraph: RefCell::new(None),
+            dec_frames_epoch: Cell::new(0),
         }
     }
 
@@ -381,7 +385,11 @@ impl PersistentHwState {
             return;
         };
 
-        // New decoder surface pool: invalidate cached filter graph before replacing pool.
+        // New decoder surface pool: bump epoch and drop any idle cached filter graph.
+        // Active jobs hold exclusive RAII ownership of their checked-out graph, so
+        // this can never free a graph currently in use by VideoEncPipe.
+        self.dec_frames_epoch
+            .set(self.dec_frames_epoch.get().wrapping_add(1));
         self.invalidate_vgraph();
         ffi::av_buffer_unref(&mut (*ctx).hw_frames_ctx);
         (*ctx).hw_frames_ctx = ffi::av_buffer_ref(owned_ref.as_ptr());
@@ -395,6 +403,10 @@ impl PersistentHwState {
         });
     }
 
+    pub fn dec_frames_epoch(&self) -> u64 {
+        self.dec_frames_epoch.get()
+    }
+
     pub fn cached_dec_frames_data_addr(&self) -> Option<usize> {
         self.cached_dec_hw_frames
             .borrow()
@@ -402,14 +414,35 @@ impl PersistentHwState {
             .map(|c| c.frames_ctx.data_addr())
     }
 
-    pub fn store_cached_vgraph(
-        &self,
+    /// Checks out a matching cached filter graph by moving ownership out of
+    /// `PersistentHwState`. Any non-matching idle graph is discarded.
+    pub fn checkout_matching_vgraph(&self, key: &VideoGraphKey) -> Option<CachedVideoGraph> {
+        let mut slot = self.cached_vgraph.borrow_mut();
+        let matches = slot
+            .as_ref()
+            .map(|g| g.matches(key) && !g.src_ctx.is_null() && !g.sink_ctx.is_null())
+            .unwrap_or(false);
+        if matches {
+            slot.take()
+        } else {
+            slot.take();
+            None
+        }
+    }
+
+    /// Returns a checked-out filter graph to `PersistentHwState` once the job
+    /// completes cleanly and the decoder frame pool epoch has not changed.
+    pub fn return_cached_vgraph(&self, graph: CachedVideoGraph) {
+        *self.cached_vgraph.borrow_mut() = Some(graph);
+    }
+
+    pub fn new_cached_vgraph(
         graph: AvFilterGraph,
         src_ctx: *mut ffi::AVFilterContext,
         sink_ctx: *mut ffi::AVFilterContext,
         key: VideoGraphKey,
-    ) {
-        *self.cached_vgraph.borrow_mut() = Some(CachedVideoGraph {
+    ) -> CachedVideoGraph {
+        CachedVideoGraph {
             _graph: graph,
             src_ctx,
             sink_ctx,
@@ -436,7 +469,7 @@ impl PersistentHwState {
             source_interlaced: key.source_interlaced,
             threads: key.threads,
             last_pushed_pts: av_nopts(),
-        });
+        }
     }
 }
 

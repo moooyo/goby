@@ -47,9 +47,12 @@ func (k SegmentKey) String() string {
 
 // StreamOwnerKey returns the canonical consistent-hash ownership key shared
 // between PeerStore and computeRouter so Compute Owner == Segment Owner.
+// LL-HLS partial segment track keys ("part:<seg>:<part>" or "<track>:part:<seg>:<part>")
+// normalize to their parent stream track so parts stay co-located on the Compute Owner.
 func StreamOwnerKey(key SegmentKey) string {
 	if key.AssetID > 0 {
-		return fmt.Sprintf("stream:%d:%d:%s:%s", key.AssetID, key.MediaRevision, key.ProfileHash, key.Track)
+		track := normalizeOwnerTrack(key.Track)
+		return fmt.Sprintf("stream:%d:%d:%s:%s", key.AssetID, key.MediaRevision, key.ProfileHash, track)
 	}
 	raw := key.String()
 	if idx := strings.Index(raw, "/seg/"); idx > 0 {
@@ -62,6 +65,16 @@ func StreamOwnerKey(key SegmentKey) string {
 		return raw[:idx]
 	}
 	return raw
+}
+
+func normalizeOwnerTrack(track string) string {
+	if strings.HasPrefix(track, "part:") {
+		return "video"
+	}
+	if idx := strings.Index(track, ":part:"); idx > 0 {
+		return track[:idx]
+	}
+	return track
 }
 
 // Store is the shared segment cache substrate (RAM ring + optional NVMe spill on

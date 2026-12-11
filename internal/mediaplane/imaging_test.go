@@ -90,6 +90,7 @@ func TestImageQuantizationSingleflightAndTwoTierCache(t *testing.T) {
 		UserID:    10,
 		SessionID: 20,
 		BlobKey:   posterKey,
+		Scope:     ticket.ImageBlobScope(480, 0, 85, ""),
 	}, 2*time.Hour)
 	if err != nil {
 		t.Fatalf("MintScopedBlobTicket: %v", err)
@@ -226,15 +227,32 @@ func TestScopedBlobTicketCrossObjectForbiddenAndRevocation(t *testing.T) {
 		t.Fatalf("expected identical bucketed signed URL:\n got:  %s\n want: %s", imgURL1Repeat, imgURL1)
 	}
 
-	// Allowed blob1 succeeds on both /images/ and /blobs/.
+	// Allowed blob1 succeeds on its signed /images/ URL, while replaying the
+	// thumbnail ticket on /blobs/ or with tampered dimensions MUST fail (401).
 	tok1 := ticket.ExtractQueryParam(strings.SplitN(imgURL1, "?", 2)[1], ticket.QueryParam)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, imgURL1, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET allowed image status = %d, want 200", rec.Code)
 	}
+	recReplayBlob := httptest.NewRecorder()
+	handler.ServeHTTP(recReplayBlob, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/"+key1+"?ticket="+tok1, nil))
+	if recReplayBlob.Code != http.StatusUnauthorized {
+		t.Fatalf("replaying image ticket on /media/v1/blobs/ status = %d, want 401", recReplayBlob.Code)
+	}
+	recTamperDim := httptest.NewRecorder()
+	handler.ServeHTTP(recTamperDim, httptest.NewRequest(http.MethodGet, "/media/v1/images/"+key1+"?w=1920&q=95&ticket="+tok1, nil))
+	if recTamperDim.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered image dimensions status = %d, want 401", recTamperDim.Code)
+	}
+
+	// Dedicated raw blob URL succeeds on /blobs/ and fails if replayed on /images/.
+	blobURL1, err := svc.SignedBlobURL(key1, claims, 2*time.Hour)
+	if err != nil {
+		t.Fatalf("SignedBlobURL: %v", err)
+	}
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/"+key1+"?ticket="+tok1, nil))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, blobURL1, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET allowed blob status = %d, want 200", rec.Code)
 	}
@@ -281,28 +299,42 @@ func TestImagePassthroughAndPNGFormat(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 	handler := svc.Handler()
-	tok, _, err := svc.MintScopedBlobTicket(ticket.BlobClaims{UserID: 1, SessionID: 1, BlobKey: key}, time.Hour)
+	tokPassthrough, _, err := svc.MintScopedBlobTicket(ticket.BlobClaims{
+		UserID: 1, SessionID: 1, BlobKey: key, Scope: ticket.ImageBlobScope(0, 0, 0, ""),
+	}, time.Hour)
 	if err != nil {
-		t.Fatalf("MintScopedBlobTicket: %v", err)
+		t.Fatalf("MintScopedBlobTicket(passthrough): %v", err)
+	}
+	tok1080, _, err := svc.MintScopedBlobTicket(ticket.BlobClaims{
+		UserID: 1, SessionID: 1, BlobKey: key, Scope: ticket.ImageBlobScope(1080, 0, 85, ""),
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintScopedBlobTicket(1080): %v", err)
+	}
+	tok240PNG, _, err := svc.MintScopedBlobTicket(ticket.BlobClaims{
+		UserID: 1, SessionID: 1, BlobKey: key, Scope: ticket.ImageBlobScope(240, 0, 85, "png"),
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintScopedBlobTicket(240png): %v", err)
 	}
 
 	// 1. No resize params -> original PNG bytes served via ServeBlob.
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/images/"+key+"?ticket="+tok, nil))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/images/"+key+"?ticket="+tokPassthrough, nil))
 	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), smallPNG) {
 		t.Fatalf("no-params passthrough failed: status=%d", rec.Code)
 	}
 
 	// 2. Request larger than source (w=1080 on 400x300) -> never upscales, serves original PNG.
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/images/"+key+"?w=1080&ticket="+tok, nil))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/images/"+key+"?w=1080&ticket="+tok1080, nil))
 	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), smallPNG) {
 		t.Fatalf("non-upscale passthrough failed: status=%d", rec.Code)
 	}
 
 	// 3. Downscale with fmt=png -> outputs valid 240x180 PNG.
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/images/"+key+"?w=240&fmt=png&ticket="+tok, nil))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/images/"+key+"?w=240&fmt=png&ticket="+tok240PNG, nil))
 	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/png" {
 		t.Fatalf("png resize failed: status=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
 	}
@@ -542,6 +574,7 @@ func TestExternalImageResizerCacheMissWebPAndL1L2Hits(t *testing.T) {
 		UserID:    1,
 		SessionID: 1,
 		BlobKey:   posterKey,
+		Scope:     ticket.ImageBlobScope(480, 0, 85, "webp"),
 	}, time.Hour)
 	if err != nil {
 		t.Fatalf("MintScopedBlobTicket: %v", err)
@@ -621,6 +654,7 @@ func TestExternalImageResizerErrorFallsBackToPureGo(t *testing.T) {
 		UserID:    2,
 		SessionID: 2,
 		BlobKey:   posterKey,
+		Scope:     ticket.ImageBlobScope(480, 0, 85, "webp"),
 	}, time.Hour)
 	if err != nil {
 		t.Fatalf("MintScopedBlobTicket: %v", err)

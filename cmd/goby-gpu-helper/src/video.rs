@@ -10,8 +10,8 @@ use crate::av::{
     AvFormatOutput, AvFrame, AvPacket, CancelState,
 };
 use crate::hw::{
-    hw_get_format, is_hw_backend_name, parse_hw_backend_type, HwDecodeOpaque, PersistentHwState,
-    VideoGraphKey,
+    hw_get_format, is_hw_backend_name, parse_hw_backend_type, CachedVideoGraph, HwDecodeOpaque,
+    PersistentHwState, VideoGraphKey,
 };
 use crate::wire::{JobResult, JobStartPayload};
 
@@ -203,7 +203,8 @@ fn write_window_cmaf_header(ofmt: *mut ffi::AVFormatContext, chunk_ms: i64) -> c
 struct VideoEncPipe<'a> {
     hw: &'a PersistentHwState,
     owned_graph: Option<AvFilterGraph>,
-    borrowed_graph: bool,
+    checked_out_graph: Option<CachedVideoGraph>,
+    init_dec_frames_epoch: u64,
     src_ctx: *mut ffi::AVFilterContext,
     sink_ctx: *mut ffi::AVFilterContext,
     filter_failed: bool,
@@ -227,7 +228,8 @@ impl<'a> VideoEncPipe<'a> {
         Self {
             hw,
             owned_graph: None,
-            borrowed_graph: false,
+            checked_out_graph: None,
+            init_dec_frames_epoch: 0,
             src_ctx: ptr::null_mut(),
             sink_ctx: ptr::null_mut(),
             filter_failed: false,
@@ -337,9 +339,12 @@ impl<'a> VideoEncPipe<'a> {
                 .map(|addr| addr == hw_frames_data && hw_frames_data != 0)
                 .unwrap_or(false);
         // Scope cached AVFilterGraph reuse strictly to consecutive jobs/seeks
-        // sharing the same non-empty stream_key. Persistent device contexts,
-        // shader cache, and decoder surface pool stay warm across ALL jobs.
-        let graph_cacheable = hw_frames_cacheable && !job.stream_key.is_empty();
+        // sharing the same non-empty stream_key on progressive sources. Never
+        // cache stateful temporal deinterlace graphs (bwdif/yadif_cuda/vpp_qsv)
+        // across seeks, or buffered tail frames from t1 would leak into t2.
+        let graph_cacheable =
+            hw_frames_cacheable && !job.stream_key.is_empty() && !job.source_interlaced;
+        self.init_dec_frames_epoch = self.hw.dec_frames_epoch();
 
         let (src_tb, src_sar, src_fr, color_space, color_range, color_primaries, color_trc) = unsafe {
             let f = &*first_frame;
@@ -416,23 +421,18 @@ impl<'a> VideoEncPipe<'a> {
         };
 
         let cached_hit = if graph_cacheable {
-            self.hw.cached_vgraph.borrow().as_ref().and_then(|g| {
-                if g.matches(&graph_key) && !g.src_ctx.is_null() && !g.sink_ctx.is_null() {
-                    Some((g.src_ctx, g.sink_ctx))
-                } else {
-                    None
-                }
-            })
+            self.hw.checkout_matching_vgraph(&graph_key)
         } else {
             None
         };
 
-        if let Some((src_ctx, sink_ctx)) = cached_hit {
-            // Reuse resident AVFilterGraph for same stream_key (zero parse/config/libplacebo rebuild).
+        if let Some(g) = cached_hit {
+            // Exclusively own the resident AVFilterGraph for this job (zero UAF even if
+            // hw_get_format replaces the decoder surface pool mid-stream).
+            self.src_ctx = g.src_ctx;
+            self.sink_ctx = g.sink_ctx;
             self.owned_graph = None;
-            self.borrowed_graph = true;
-            self.src_ctx = src_ctx;
-            self.sink_ctx = sink_ctx;
+            self.checked_out_graph = Some(g);
         } else {
             // Drop any previous stream's cached filter graph cleanly before rebuilding.
             self.hw.invalidate_vgraph();
@@ -640,7 +640,7 @@ impl<'a> VideoEncPipe<'a> {
             }
 
             self.owned_graph = Some(graph);
-            self.borrowed_graph = false;
+            self.checked_out_graph = None;
             self.src_ctx = src_ctx;
             self.sink_ctx = sink_ctx;
         }
@@ -854,9 +854,12 @@ impl<'a> VideoEncPipe<'a> {
 
         if graph_cacheable {
             if let Some(graph) = self.owned_graph.take() {
-                self.hw
-                    .store_cached_vgraph(graph, self.src_ctx, self.sink_ctx, graph_key);
-                self.borrowed_graph = true;
+                self.checked_out_graph = Some(PersistentHwState::new_cached_vgraph(
+                    graph,
+                    self.src_ctx,
+                    self.sink_ctx,
+                    graph_key,
+                ));
             }
         }
 
@@ -867,33 +870,27 @@ impl<'a> VideoEncPipe<'a> {
     fn push_frame_to_graph(&mut self, frame: *mut ffi::AVFrame) -> c_int {
         let nopts = av_nopts();
         let frame_pts = unsafe { (*frame).pts };
-        if !self.owns_graph() && frame_pts != nopts {
-            if !self.pts_offset_set {
-                self.pts_offset_set = true;
-                let last_pushed = self
-                    .hw
-                    .cached_vgraph
-                    .borrow()
-                    .as_ref()
-                    .map(|g| g.last_pushed_pts)
-                    .unwrap_or(nopts);
-                if last_pushed != nopts && frame_pts <= last_pushed {
-                    let mut step = 1i64;
-                    if self.src_tb.num > 0 && self.src_tb.den > 0 {
-                        step = unsafe {
-                            ffi::av_rescale_q(1, rational(1, 1), self.src_tb).max(1)
-                        };
+        if let Some(ref mut g) = self.checked_out_graph {
+            if frame_pts != nopts {
+                if !self.pts_offset_set {
+                    self.pts_offset_set = true;
+                    let last_pushed = g.last_pushed_pts;
+                    if last_pushed != nopts && frame_pts <= last_pushed {
+                        let mut step = 1i64;
+                        if self.src_tb.num > 0 && self.src_tb.den > 0 {
+                            step = unsafe {
+                                ffi::av_rescale_q(1, rational(1, 1), self.src_tb).max(1)
+                            };
+                        }
+                        self.pts_offset = (last_pushed + step) - frame_pts;
+                    } else {
+                        self.pts_offset = 0;
                     }
-                    self.pts_offset = (last_pushed + step) - frame_pts;
-                } else {
-                    self.pts_offset = 0;
                 }
-            }
-            let adjusted_pts = frame_pts + self.pts_offset;
-            unsafe {
-                (*frame).pts = adjusted_pts;
-            }
-            if let Some(ref mut g) = *self.hw.cached_vgraph.borrow_mut() {
+                let adjusted_pts = frame_pts + self.pts_offset;
+                unsafe {
+                    (*frame).pts = adjusted_pts;
+                }
                 if g.last_pushed_pts == nopts || adjusted_pts > g.last_pushed_pts {
                     g.last_pushed_pts = adjusted_pts;
                 }
@@ -1117,18 +1114,17 @@ impl<'a> VideoEncPipe<'a> {
 
 impl Drop for VideoEncPipe<'_> {
     fn drop(&mut self) {
-        if self.owned_graph.is_some() {
-            self.owned_graph = None;
-        } else if self.borrowed_graph {
-            if self.filter_failed {
-                self.hw.invalidate_vgraph();
-            } else if !self.sink_ctx.is_null() {
+        self.owned_graph = None;
+        if let Some(g) = self.checked_out_graph.take() {
+            let epoch_ok = self.hw.dec_frames_epoch() == self.init_dec_frames_epoch;
+            let mut can_return = !self.filter_failed && epoch_ok && !g.sink_ctx.is_null();
+            if can_return {
                 let mut drained = false;
                 if let Some(mut tmp) = AvFrame::alloc() {
                     let eagain = av_err_eagain();
                     for _ in 0..32 {
                         let rc = unsafe {
-                            ffi::av_buffersink_get_frame(self.sink_ctx, tmp.as_mut_ptr())
+                            ffi::av_buffersink_get_frame(g.sink_ctx, tmp.as_mut_ptr())
                         };
                         tmp.unref();
                         if rc == eagain {
@@ -1140,12 +1136,11 @@ impl Drop for VideoEncPipe<'_> {
                         }
                     }
                 }
-                if !drained {
-                    // Unexpected error, EOF, or un-drained frames: invalidate cache.
-                    self.hw.invalidate_vgraph();
-                }
+                can_return = drained;
             }
-            self.borrowed_graph = false;
+            if can_return {
+                self.hw.return_cached_vgraph(g);
+            }
         }
         self.src_ctx = ptr::null_mut();
         self.sink_ctx = ptr::null_mut();
@@ -1780,129 +1775,148 @@ pub fn run_window_cmaf(
                 }
             }
 
-            let serr = unsafe { ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), pkt.as_ptr()) };
-            pkt.unref();
-            if serr < 0 && serr != eagain {
-                return JobResult::error(
-                    "video_decode_failed",
-                    true,
-                    format!("avcodec_send_packet failed: {}", av_err_string(serr)),
-                );
-            }
-
             loop {
-                if cancel.is_canceled_or_shutdown() {
-                    return JobResult::canceled(vp.encoded_frames);
-                }
-                let rerr = unsafe {
-                    ffi::avcodec_receive_frame(vdec_ctx.as_mut_ptr(), vdec_frame.as_mut_ptr())
-                };
-                if rerr == eagain || rerr == eof {
-                    break;
-                }
-                if rerr < 0 {
+                let serr = unsafe { ffi::avcodec_send_packet(vdec_ctx.as_mut_ptr(), pkt.as_ptr()) };
+                let resend = serr == eagain;
+                if serr < 0 && !resend {
+                    pkt.unref();
                     return JobResult::error(
                         "video_decode_failed",
                         true,
-                        format!("avcodec_receive_frame failed: {}", av_err_string(rerr)),
+                        format!("avcodec_send_packet failed: {}", av_err_string(serr)),
                     );
                 }
-
-                let fts = unsafe {
-                    let fp = vdec_frame.as_mut_ptr();
-                    let t = if (*fp).best_effort_timestamp != nopts {
-                        (*fp).best_effort_timestamp
-                    } else {
-                        (*fp).pts
-                    };
-                    (*fp).pts = t;
-                    t
-                };
-
-                if trim_enabled && fts != nopts {
-                    let frame_us = unsafe {
-                        ffi::av_rescale_q(fts, (*in_vstream).time_base, rational(1, 1_000_000))
-                    };
-                    if frame_us < target_start_us {
-                        vdec_frame.unref();
-                        continue;
-                    }
+                if !resend {
+                    pkt.unref();
                 }
 
-                if !vp.initialized {
-                    if let Err(res) = vp.init(
-                        job,
-                        ifmt.as_mut_ptr(),
-                        in_vstream,
-                        ofmt.as_mut_ptr(),
-                        vdec_frame.as_ptr(),
-                        enc_name,
-                        use_hw_encode,
-                    ) {
-                        vdec_frame.unref();
-                        return res;
+                let mut got_frame = false;
+                loop {
+                    if cancel.is_canceled_or_shutdown() {
+                        pkt.unref();
+                        return JobResult::canceled(vp.encoded_frames);
                     }
-                    let herr = write_window_cmaf_header(ofmt.as_mut_ptr(), vp.chunk_ms);
-                    if herr < 0 {
-                        vdec_frame.unref();
-                        if cancel.is_canceled_or_shutdown() {
-                            return JobResult::canceled(vp.encoded_frames);
-                        }
+                    let rerr = unsafe {
+                        ffi::avcodec_receive_frame(vdec_ctx.as_mut_ptr(), vdec_frame.as_mut_ptr())
+                    };
+                    if rerr == eagain || rerr == eof {
+                        break;
+                    }
+                    if rerr < 0 {
+                        pkt.unref();
                         return JobResult::error(
-                            "mux_header_failed",
+                            "video_decode_failed",
                             true,
-                            format!("avformat_write_header failed: {}", av_err_string(herr)),
+                            format!("avcodec_receive_frame failed: {}", av_err_string(rerr)),
                         );
                     }
-                    header_written = true;
-                    if ap.enabled {
-                        let aerr = ap.flush_pending(ofmt.as_mut_ptr());
-                        if aerr < 0 {
+                    got_frame = true;
+
+                    let fts = unsafe {
+                        let fp = vdec_frame.as_mut_ptr();
+                        let t = if (*fp).best_effort_timestamp != nopts {
+                            (*fp).best_effort_timestamp
+                        } else {
+                            (*fp).pts
+                        };
+                        (*fp).pts = t;
+                        t
+                    };
+
+                    if trim_enabled && fts != nopts {
+                        let frame_us = unsafe {
+                            ffi::av_rescale_q(fts, (*in_vstream).time_base, rational(1, 1_000_000))
+                        };
+                        if frame_us < target_start_us {
                             vdec_frame.unref();
+                            continue;
+                        }
+                    }
+
+                    if !vp.initialized {
+                        if let Err(res) = vp.init(
+                            job,
+                            ifmt.as_mut_ptr(),
+                            in_vstream,
+                            ofmt.as_mut_ptr(),
+                            vdec_frame.as_ptr(),
+                            enc_name,
+                            use_hw_encode,
+                        ) {
+                            vdec_frame.unref();
+                            pkt.unref();
+                            return res;
+                        }
+                        let herr = write_window_cmaf_header(ofmt.as_mut_ptr(), vp.chunk_ms);
+                        if herr < 0 {
+                            vdec_frame.unref();
+                            pkt.unref();
                             if cancel.is_canceled_or_shutdown() {
                                 return JobResult::canceled(vp.encoded_frames);
                             }
                             return JobResult::error(
-                                "mux_write_failed",
-                                false,
-                                "failed flushing pending audio packets",
+                                "mux_header_failed",
+                                true,
+                                format!("avformat_write_header failed: {}", av_err_string(herr)),
                             );
                         }
+                        header_written = true;
+                        if ap.enabled {
+                            let aerr = ap.flush_pending(ofmt.as_mut_ptr());
+                            if aerr < 0 {
+                                vdec_frame.unref();
+                                pkt.unref();
+                                if cancel.is_canceled_or_shutdown() {
+                                    return JobResult::canceled(vp.encoded_frames);
+                                }
+                                return JobResult::error(
+                                    "mux_write_failed",
+                                    false,
+                                    "failed flushing pending audio packets",
+                                );
+                            }
+                        }
+                    }
+
+                    let perr = vp.push_frame_to_graph(vdec_frame.as_mut_ptr());
+                    vdec_frame.unref();
+                    if perr < 0 {
+                        pkt.unref();
+                        return JobResult::error(
+                            "filter_failed",
+                            true,
+                            format!("buffersrc_add_frame failed: {}", av_err_string(perr)),
+                        );
+                    }
+
+                    let eerr = vp.pull_and_encode(
+                        job,
+                        ofmt.as_mut_ptr(),
+                        vfilt_frame.as_mut_ptr(),
+                        venc_pkt.as_mut_ptr(),
+                        target_start_us,
+                        &mut rel_origin_set,
+                        &mut rel_origin_us,
+                        &mut video_reached_end,
+                        cancel,
+                    );
+                    if eerr < 0 {
+                        pkt.unref();
+                        if cancel.is_canceled_or_shutdown() {
+                            return JobResult::canceled(vp.encoded_frames);
+                        }
+                        return JobResult::error(
+                            "video_encode_failed",
+                            false,
+                            format!("video encode failed: {}", av_err_string(eerr)),
+                        );
+                    }
+                    if video_reached_end {
+                        break;
                     }
                 }
-
-                let perr = vp.push_frame_to_graph(vdec_frame.as_mut_ptr());
-                vdec_frame.unref();
-                if perr < 0 {
-                    return JobResult::error(
-                        "filter_failed",
-                        true,
-                        format!("buffersrc_add_frame failed: {}", av_err_string(perr)),
-                    );
-                }
-
-                let eerr = vp.pull_and_encode(
-                    job,
-                    ofmt.as_mut_ptr(),
-                    vfilt_frame.as_mut_ptr(),
-                    venc_pkt.as_mut_ptr(),
-                    target_start_us,
-                    &mut rel_origin_set,
-                    &mut rel_origin_us,
-                    &mut video_reached_end,
-                    cancel,
-                );
-                if eerr < 0 {
-                    if cancel.is_canceled_or_shutdown() {
-                        return JobResult::canceled(vp.encoded_frames);
-                    }
-                    return JobResult::error(
-                        "video_encode_failed",
-                        false,
-                        format!("video encode failed: {}", av_err_string(eerr)),
-                    );
-                }
-                if video_reached_end {
+                if !resend || !got_frame || video_reached_end {
+                    pkt.unref();
                     break;
                 }
             }

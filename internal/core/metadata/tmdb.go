@@ -115,7 +115,12 @@ func NewTMDBScraper(cfg TMDBConfig) (*TMDBScraper, error) {
 
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: defaultTMDBTimeout}
+		client = &http.Client{
+			Timeout: defaultTMDBTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 
 	rate := cfg.RateLimitPerSec
@@ -791,6 +796,7 @@ func (s *TMDBScraper) doJSON(ctx context.Context, endpoint string, query url.Val
 			statusErr = fmt.Errorf("tmdb %s: unexpected HTTP %d", endpoint, resp.StatusCode)
 		}
 		if statusErr != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			return statusErr
 		}

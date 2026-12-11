@@ -73,6 +73,11 @@ type NATSBus struct {
 	dispatchCh chan Event
 	nowFn      func() time.Time
 
+	overflowMu      sync.Mutex
+	overflowPending bool
+	overflowFromSeq int64
+	overflowToSeq   int64
+
 	// Optional unit-test hooks for offline routing & contract parity tests.
 	publishDurableFn func(ctx context.Context, subject string, payload []byte) (uint64, error)
 	publishCoreFn    func(subject string, payload []byte) error
@@ -485,7 +490,7 @@ func (b *NATSBus) deliverDurablePayload(subject string, data []byte, streamSeq u
 	if err != nil {
 		return
 	}
-	b.enqueueEvent(ev)
+	b.enqueueDurableEvent(ev)
 }
 
 func (b *NATSBus) triggerReconnectRecovery() {
@@ -500,39 +505,116 @@ func (b *NATSBus) triggerReconnectRecovery() {
 
 func (b *NATSBus) jsRecoverLoop(ctx context.Context) {
 	defer b.wg.Done()
+	const (
+		minBackoff = 250 * time.Millisecond
+		maxBackoff = 10 * time.Second
+	)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-b.recoverCh:
 		}
-		if b.closed.Load() {
-			return
-		}
-		if err := b.ensureStream(ctx); err != nil {
-			continue
-		}
-		b.jsMu.Lock()
-		active := b.consumingJS
-		prevSeq := b.lastStreamSeq
-		b.jsMu.Unlock()
-		if !active {
-			continue
-		}
-		reqCtx, cancel := b.withRequestTimeout(ctx)
-		info, err := b.stream.Info(reqCtx)
-		cancel()
-		if err != nil {
-			continue
-		}
-		// Only reset the ordered consumer if retention purge or stream reset
-		// created an unrecoverable gap; otherwise nats.go's OrderedConsumer
-		// resumes automatically across reconnects.
-		_, resetReason, _, _ := computeJSStartSeq(prevSeq, info.State.FirstSeq, info.State.LastSeq)
-		if resetReason != "" {
-			_ = b.setupJSConsumer(ctx)
+		backoff := minBackoff
+		for {
+			if b.closed.Load() || ctx.Err() != nil {
+				return
+			}
+			if b.tryRecoverJS(ctx) {
+				break
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
 		}
 	}
+}
+
+func (b *NATSBus) tryRecoverJS(ctx context.Context) bool {
+	if err := b.ensureStream(ctx); err != nil {
+		return false
+	}
+	b.jsMu.Lock()
+	active := b.consumingJS
+	prevSeq := b.lastStreamSeq
+	b.jsMu.Unlock()
+	if !active {
+		return true
+	}
+	reqCtx, cancel := b.withRequestTimeout(ctx)
+	info, err := b.stream.Info(reqCtx)
+	cancel()
+	if err != nil {
+		return false
+	}
+	// Only reset the ordered consumer if retention purge or stream reset
+	// created an unrecoverable gap; otherwise nats.go's OrderedConsumer
+	// resumes automatically across reconnects.
+	_, resetReason, _, _ := computeJSStartSeq(prevSeq, info.State.FirstSeq, info.State.LastSeq)
+	if resetReason != "" {
+		if err := b.setupJSConsumer(ctx); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *NATSBus) enqueueDurableEvent(ev Event) {
+	if b.closed.Load() {
+		return
+	}
+	if b.dispatchCh == nil {
+		if b.local != nil {
+			_ = b.local.Dispatch(context.Background(), ev)
+		}
+		return
+	}
+	select {
+	case b.dispatchCh <- ev:
+	default:
+		// Never silently lose durable state (e.g. TopicRevocation / TopicCatalogDelta):
+		// latch an overflow watermark so dispatchLoop emits TopicEpochReset as soon
+		// as queue headroom returns and subscribers reconcile from PostgreSQL.
+		b.recordDispatchOverflow(ev.Seq)
+	}
+}
+
+func (b *NATSBus) recordDispatchOverflow(seq int64) {
+	b.overflowMu.Lock()
+	if !b.overflowPending {
+		b.overflowPending = true
+		b.overflowFromSeq = seq
+		b.overflowToSeq = seq
+	} else {
+		if seq > 0 && (b.overflowFromSeq == 0 || seq < b.overflowFromSeq) {
+			b.overflowFromSeq = seq
+		}
+		if seq > b.overflowToSeq {
+			b.overflowToSeq = seq
+		}
+	}
+	b.overflowMu.Unlock()
+}
+
+func (b *NATSBus) takeDispatchOverflow() (fromSeq, toSeq int64, ok bool) {
+	b.overflowMu.Lock()
+	defer b.overflowMu.Unlock()
+	if !b.overflowPending {
+		return 0, 0, false
+	}
+	fromSeq, toSeq = b.overflowFromSeq, b.overflowToSeq
+	b.overflowPending = false
+	b.overflowFromSeq = 0
+	b.overflowToSeq = 0
+	return fromSeq, toSeq, true
 }
 
 func (b *NATSBus) enqueueEvent(ev Event) {
@@ -548,7 +630,7 @@ func (b *NATSBus) enqueueEvent(ev Event) {
 	select {
 	case b.dispatchCh <- ev:
 	default:
-		// Queue saturated under extreme backpressure.
+		// Ephemeral signaling topic dropped under extreme backpressure.
 	}
 }
 
@@ -561,7 +643,7 @@ func (b *NATSBus) enqueueEpochReset(reason string, fromSeq, toSeq int64) {
 	if err != nil {
 		return
 	}
-	b.enqueueEvent(Event{
+	b.enqueueDurableEvent(Event{
 		Topic:     TopicEpochReset,
 		NodeID:    b.cfg.NodeID,
 		Timestamp: b.nowTime(),
@@ -572,6 +654,20 @@ func (b *NATSBus) enqueueEpochReset(reason string, fromSeq, toSeq int64) {
 func (b *NATSBus) dispatchLoop(ctx context.Context) {
 	defer b.wg.Done()
 	for {
+		if fromSeq, toSeq, ok := b.takeDispatchOverflow(); ok {
+			if raw, err := json.Marshal(EpochResetPayload{
+				Reason:  "nats_dispatch_overflow",
+				FromSeq: fromSeq,
+				ToSeq:   toSeq,
+			}); err == nil {
+				_ = b.local.Dispatch(ctx, Event{
+					Topic:     TopicEpochReset,
+					NodeID:    b.cfg.NodeID,
+					Timestamp: b.nowTime(),
+					Payload:   raw,
+				})
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return

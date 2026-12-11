@@ -394,3 +394,106 @@ func TestLLHLSPartFromWarmCachedParentSegment(t *testing.T) {
 		t.Fatalf("expected 0 transcoder calls on warm cached parent segment, got %d", transcoderCalls.Load())
 	}
 }
+
+func TestLLHLSSeekWindowAndPartOwnerAffinity(t *testing.T) {
+	// 1. Verify LL-HLS part keys normalize to their parent stream owner track.
+	parentKey := segcache.SegmentKey{
+		AssetID:       952,
+		MediaRevision: 1,
+		ProfileHash:   "1080p-h264",
+		Track:         "video",
+		Index:         3,
+	}
+	partKey := llhlsPartCacheKey(952, 1, "1080p-h264", "video", 3, 2)
+	if got, want := segcache.StreamOwnerKey(partKey), segcache.StreamOwnerKey(parentKey); got != want {
+		t.Fatalf("part StreamOwnerKey = %q, want %q", got, want)
+	}
+	winParent := segcache.SegmentKey{
+		AssetID:       952,
+		MediaRevision: 1,
+		ProfileHash:   "1080p-h264",
+		Track:         "video:w1000-5000",
+		Index:         3,
+	}
+	winPart := llhlsPartCacheKey(952, 1, "1080p-h264", "video:w1000-5000", 3, 1)
+	if got, want := segcache.StreamOwnerKey(winPart), segcache.StreamOwnerKey(winParent); got != want {
+		t.Fatalf("windowed part StreamOwnerKey = %q, want %q", got, want)
+	}
+
+	// 2. Seeking directly to _HLS_msn=3&_HLS_part=0 when segments 0..2 are uncached
+	// must emit a playlist starting at EXT-X-MEDIA-SEQUENCE:3 containing seg/3.0.m4s
+	// instead of breaking at i=0 with zero segments.
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "seek.mp4"), []byte("dummy"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixStore, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixStore.Close() }()
+
+	segStore, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	p0 := buildSyntheticMOOFMDAT(1, []byte("seek-part-0"))
+	p1 := buildSyntheticMOOFMDAT(2, []byte("seek-part-1"))
+	if err := segStore.Put(context.Background(), segcache.SegmentKey{
+		AssetID:       952,
+		MediaRevision: 1,
+		ProfileHash:   "1080p-h264",
+		Track:         "video",
+		Index:         3,
+	}, append(append([]byte(nil), p0...), p1...)); err != nil {
+		t.Fatalf("segStore.Put: %v", err)
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				952: {
+					AssetID:       952,
+					MediaRevision: 1,
+					Container:     "mp4",
+					DurationMS:    20_000, // 5 segments on 4s grid
+					RelPath:       "seek.mp4",
+				},
+			},
+			backend: posixStore,
+		},
+		Segments:       segStore,
+		GridDurationMS: 4_000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID:         1,
+		SessionID:      1,
+		AssetID:        952,
+		MediaRevision:  1,
+		AllowTranscode: true,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/952/transcode/1080p-h264/video/main.m3u8?_HLS_msn=3&_HLS_part=0&ticket="+tok, nil)
+	svc.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("seek blocking reload status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "#EXT-X-MEDIA-SEQUENCE:3") {
+		t.Fatalf("expected #EXT-X-MEDIA-SEQUENCE:3 in seek playlist:\n%s", body)
+	}
+	if !strings.Contains(body, "seg/3.0.m4s") || !strings.Contains(body, "seg/3.m4s") {
+		t.Fatalf("expected seg/3.0.m4s and seg/3.m4s in seek playlist:\n%s", body)
+	}
+	if strings.Contains(body, "seg/0.0.m4s") {
+		t.Fatalf("seek playlist must not regress to uncached seg/0.0.m4s:\n%s", body)
+	}
+}

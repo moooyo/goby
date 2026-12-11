@@ -184,3 +184,48 @@ func TestBucketedExpiryStability(t *testing.T) {
 		t.Fatalf("expected t3 to align to %v, got %v", want3, e3)
 	}
 }
+
+func TestBlobTicketAuthGenAndScopeBinding(t *testing.T) {
+	ring, err := ticket.ParseKeyRing("", "0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatalf("ParseKeyRing: %v", err)
+	}
+	signer, err := ticket.NewSigner(ring)
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	key := testSHA256("poster-1")
+	imgScope := ticket.ImageBlobScope(480, 0, 85, "")
+
+	tok, _, err := signer.SignBlob(ticket.BlobClaims{
+		UserID:        9,
+		SessionID:     19,
+		PolicyVersion: 2,
+		AuthGen:       7,
+		BlobKey:       key,
+		Scope:         imgScope,
+	}, now, time.Hour)
+	if err != nil {
+		t.Fatalf("SignBlob: %v", err)
+	}
+
+	got, err := signer.VerifyBlobScoped(tok, key, imgScope, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("VerifyBlobScoped(match): %v", err)
+	}
+	if got.AuthGen != 7 {
+		t.Fatalf("AuthGen = %d, want 7", got.AuthGen)
+	}
+	if got.ToRevocationClaims().AuthGen != 7 {
+		t.Fatalf("ToRevocationClaims().AuthGen = %d, want 7", got.ToRevocationClaims().AuthGen)
+	}
+
+	// Replaying an image ticket against raw blob delivery or tampered dimensions MUST fail.
+	if _, err := signer.VerifyBlobScoped(tok, key, ticket.BlobScopeRaw, now.Add(time.Minute)); !errors.Is(err, ticket.ErrInvalidTicket) {
+		t.Fatalf("VerifyBlobScoped(raw) err = %v, want ErrInvalidTicket", err)
+	}
+	if _, err := signer.VerifyBlobScoped(tok, key, ticket.ImageBlobScope(1920, 0, 95, ""), now.Add(time.Minute)); !errors.Is(err, ticket.ErrInvalidTicket) {
+		t.Fatalf("VerifyBlobScoped(tampered dims) err = %v, want ErrInvalidTicket", err)
+	}
+}

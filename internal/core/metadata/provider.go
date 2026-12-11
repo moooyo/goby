@@ -142,7 +142,12 @@ func NewHTTPProvider(cfg HTTPProviderConfig) (*HTTPProvider, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 
 	return &HTTPProvider{
@@ -188,6 +193,7 @@ func (p *HTTPProvider) Search(ctx context.Context, req ProviderSearchRequest) ([
 		if strings.TrimSpace(c.Provider) == "" {
 			c.Provider = p.name
 		}
+		c.PosterURL = sanitizeExternalHTTPURL(c.PosterURL)
 		out[i] = c
 	}
 	return out, nil
@@ -229,6 +235,7 @@ func (p *HTTPProvider) SearchSubtitles(ctx context.Context, req ProviderSubtitle
 		if strings.TrimSpace(r.Provider) == "" {
 			r.Provider = p.name
 		}
+		r.DownloadURL = sanitizeExternalHTTPURL(r.DownloadURL)
 		out[i] = r
 	}
 	return out, nil
@@ -258,10 +265,13 @@ func (p *HTTPProvider) doPostJSON(ctx context.Context, endpoint string, reqBody 
 
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("%w: provider %q %s returned HTTP 404", ErrNotFound, p.name, endpoint)
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("metadata: provider %q %s unauthorized (HTTP %d)", p.name, endpoint, resp.StatusCode)
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("metadata: provider %q %s returned HTTP %d", p.name, endpoint, resp.StatusCode)
 	}
 
@@ -279,6 +289,25 @@ func (p *HTTPProvider) doPostJSON(ctx context.Context, endpoint string, reqBody 
 		return fmt.Errorf("metadata: provider %q %s: decode json: %w", p.name, endpoint, err)
 	}
 	return nil
+}
+
+func sanitizeExternalHTTPURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, "\x00\r\n") {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return ""
+	}
+	return u.String()
 }
 
 func (p *HTTPProvider) sanitizeError(endpoint string, err error) error {

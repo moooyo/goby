@@ -369,6 +369,10 @@ func (s *Service) ReidentifyItem(
 	if strings.TrimSpace(incoming.ExternalIDs[providerKey]) == "" {
 		incoming.ExternalIDs[providerKey] = extID
 	}
+	// Trust boundary: external providers must never overwrite internal catalog
+	// identity keys or inject arbitrary internal BlobStore artwork keys.
+	incoming.CanonicalKey = ""
+	incoming.Artwork = nil
 
 	prepared, err := prepareCanonicalDoc(incoming)
 	if err != nil {

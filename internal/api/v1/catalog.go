@@ -44,6 +44,7 @@ func blobClaimsForPrincipal(principal identity.Principal) ticket.BlobClaims {
 		UserID:        principal.User.ID,
 		SessionID:     principal.SessionID,
 		PolicyVersion: principal.User.PolicyVersion,
+		AuthGen:       principal.User.AuthGen,
 	}
 }
 

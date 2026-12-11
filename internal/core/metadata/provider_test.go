@@ -499,3 +499,98 @@ func TestServiceReidentifyFanOutAndUnlockAll(t *testing.T) {
 		t.Fatalf("expected unlock and reidentify catalog delta events, got %v", gotReasons)
 	}
 }
+
+func TestHTTPProviderSecurityBoundaries(t *testing.T) {
+	// 1. HTTP redirects must be blocked (no silent SSRF redirect following).
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	hpRedirect, err := NewHTTPProvider(HTTPProviderConfig{Name: "redir", BaseURL: redirectSrv.URL})
+	if err != nil {
+		t.Fatalf("NewHTTPProvider(redir): %v", err)
+	}
+	if _, err := hpRedirect.Search(context.Background(), ProviderSearchRequest{Query: "test"}); err == nil {
+		t.Fatal("expected HTTP 302 redirect from external provider to be rejected")
+	}
+
+	// 2. Dangerous URL schemes in PosterURL/DownloadURL must be stripped, and
+	// ReidentifyItem must never allow external providers to overwrite CanonicalKey
+	// or inject internal Artwork blob keys.
+	untrustedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []ProviderCandidate{
+					{ExternalID: "1", Title: "BadURL", PosterURL: "javascript:alert(1)"},
+					{ExternalID: "2", Title: "GoodURL", PosterURL: "https://img.example.test/p.jpg"},
+				},
+			})
+		case "/v1/subtitles/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []ProviderSubtitleResult{
+					{ID: "s1", DownloadURL: "file:///etc/passwd"},
+					{ID: "s2", DownloadURL: "https://sub.example.test/s2.srt"},
+				},
+			})
+		case "/v1/metadata":
+			_ = json.NewEncoder(w).Encode(metacodec.CanonicalMetadata{
+				Format:       metacodec.FormatTag,
+				Version:      metacodec.FormatVersion,
+				Kind:         metacodec.KindMovie,
+				CanonicalKey: "hijacked-key",
+				Title:        "Safe Title",
+				Artwork:      map[string]string{"poster": "injected-blob-key"},
+			})
+		}
+	}))
+	defer untrustedSrv.Close()
+
+	hp, err := NewHTTPProvider(HTTPProviderConfig{Name: "ext", BaseURL: untrustedSrv.URL})
+	if err != nil {
+		t.Fatalf("NewHTTPProvider(ext): %v", err)
+	}
+	ctx := context.Background()
+
+	cands, err := hp.Search(ctx, ProviderSearchRequest{Query: "x"})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if cands[0].PosterURL != "" || cands[1].PosterURL != "https://img.example.test/p.jpg" {
+		t.Fatalf("unexpected sanitized PosterURLs: %+v", cands)
+	}
+
+	subs, err := hp.SearchSubtitles(ctx, ProviderSubtitleSearchRequest{Title: "x"})
+	if err != nil {
+		t.Fatalf("SearchSubtitles: %v", err)
+	}
+	if subs[0].DownloadURL != "" || subs[1].DownloadURL != "https://sub.example.test/s2.srt" {
+		t.Fatalf("unexpected sanitized DownloadURLs: %+v", subs)
+	}
+
+	repo := NewMemoryRepository()
+	svc := NewService(repo, nil, nil, WithProvider(hp))
+	if _, err := repo.Save(ctx, 88, metacodec.CanonicalMetadata{
+		Format:       metacodec.FormatTag,
+		Version:      metacodec.FormatVersion,
+		Kind:         metacodec.KindMovie,
+		CanonicalKey: "original-key",
+		Title:        "Original",
+		Artwork:      map[string]string{"poster": "trusted-blob-key"},
+	}, nil); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	got, _, err := svc.ReidentifyItem(ctx, 88, "ext", "2", false)
+	if err != nil {
+		t.Fatalf("ReidentifyItem: %v", err)
+	}
+	if got.CanonicalKey != "original-key" {
+		t.Fatalf("external provider overwrote CanonicalKey: got %q, want %q", got.CanonicalKey, "original-key")
+	}
+	if got.Artwork["poster"] != "trusted-blob-key" {
+		t.Fatalf("external provider overwrote internal Artwork blob key: got %+v", got.Artwork)
+	}
+}

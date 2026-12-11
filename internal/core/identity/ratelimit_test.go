@@ -264,3 +264,47 @@ func TestLoginRateLimiterPairIPLimitsResetAndConcurrency(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginRateLimiterTrustedProxiesAndRingSlotSafety(t *testing.T) {
+	// 1. Trusted proxy CIDR honors rightmost untrusted X-Forwarded-For hop,
+	// while untrusted peers cannot spoof X-Forwarded-For.
+	proxies, err := ParseTrustedProxies("127.0.0.1/32,172.16.0.0/12")
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+	lim := NewLoginRateLimiter(LoginRateLimiterConfig{
+		MaxFailuresPerPair: 2,
+		MaxFailuresPerIP:   10,
+		MaxEntriesPerShard: 2, // tiny ring to test wrap-around safety
+		TrustedProxies:     proxies,
+	})
+
+	reqProxy := httptest.NewRequest("POST", "/api/v1/auth/login", nil)
+	reqProxy.RemoteAddr = "172.18.0.5:51234"
+	reqProxy.Header.Set("X-Forwarded-For", "198.51.100.10, 203.0.113.9, 127.0.0.1")
+	if got := lim.ClientIP(reqProxy); got != "203.0.113.9" {
+		t.Fatalf("trusted proxy ClientIP = %q, want 203.0.113.9", got)
+	}
+
+	reqSpoof := httptest.NewRequest("POST", "/api/v1/auth/login", nil)
+	reqSpoof.RemoteAddr = "198.51.100.77:51234"
+	reqSpoof.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if got := lim.ClientIP(reqSpoof); got != "198.51.100.77" {
+		t.Fatalf("untrusted peer ClientIP = %q, want 198.51.100.77", got)
+	}
+
+	// 2. Stale ring slot left by RecordSuccess must NEVER evict a re-inserted active entry.
+	lim.RecordFailure("203.0.113.1", "bob")
+	lim.RecordSuccess("203.0.113.1", "bob")
+	// Re-insert bob (new ring slot), then fill remaining slots to wrap ring back over bob's old slot.
+	lim.RecordFailure("203.0.113.1", "bob")
+	lim.RecordFailure("203.0.113.1", "bob")
+	if ok, _ := lim.Allow("203.0.113.1", "bob"); ok {
+		t.Fatalf("bob should be rate-limited after 2 failures")
+	}
+	// Trigger a single wrap on bob's shard without exceeding cap of active entries.
+	lim.RecordFailure("203.0.113.2", "other")
+	if ok, _ := lim.Allow("203.0.113.1", "bob"); ok {
+		t.Fatalf("stale ring slot prematurely evicted active rate-limit entry for bob")
+	}
+}
