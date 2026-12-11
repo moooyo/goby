@@ -1684,18 +1684,18 @@ func TestCanUseTVEpisodeBulkUpsert(t *testing.T) {
 		t.Fatal("episode with empty CanonicalKey must be rejected")
 	}
 
-	// 7. Container chapters rejected.
+	// 7. Container chapters are supported by bulk UNNEST (media_markers).
 	withChapter := epAndorS1E2
 	withChapter.Facts.Chapters = []probe.ChapterFacts{{StartMS: 0, EndMS: 60_000, Title: "Intro"}}
-	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, withChapter}) {
-		t.Fatal("episode with container chapters must be rejected")
+	if !canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, withChapter}) {
+		t.Fatal("episode with container chapters must be accepted by bulk UNNEST")
 	}
 
-	// 8. Sidecar subtitles rejected.
+	// 8. Sidecar subtitles are supported by bulk UNNEST (external media_streams).
 	withSidecar := epAndorS1E2
 	withSidecar.SidecarSubtitles = []string{"Andor (2022)/Season 1/Andor - S01E02 - That Would Be Me.en.srt"}
-	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, withSidecar}) {
-		t.Fatal("episode with sidecar subtitles must be rejected")
+	if !canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, withSidecar}) {
+		t.Fatal("episode with sidecar subtitles must be accepted by bulk UNNEST")
 	}
 
 	// 9. Mixed movie + episode batch rejected by both bulk paths.

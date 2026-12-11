@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
+	"strings"
 )
 
 type mp4Span struct {
@@ -130,11 +131,18 @@ func parseMP4Moov(moov []byte, r io.ReaderAt, moofSpans []mp4Span, fileSize int6
 		mehdDuration   uint64
 		hasMVHD        bool
 		streams        []StreamFacts
-		hasChapters    bool
+		chapters       []ChapterFacts
 	)
 	altGroupCounts := make(map[uint16]int)
 	trackTimescales := make(map[uint32]uint32)
 	trexDefaultDur := make(map[uint32]uint32)
+	chapTrackIDs := make(map[uint32]struct{})
+	type parsedTrack struct {
+		stream  StreamFacts
+		trackID uint32
+		isText  bool
+	}
+	var rawTracks []parsedTrack
 
 	ok := walkMP4Boxes(moov, func(box mp4Box) bool {
 		switch box.typ {
@@ -156,9 +164,12 @@ func parseMP4Moov(moov []byte, r io.ReaderAt, moofSpans []mp4Span, fileSize int6
 			}
 			movieTimescale, movieDuration, hasMVHD = ts, dur, true
 		case "trak":
-			st, trackID, mdhdTS, ag, skipped, ok := parseMP4Trak(box.payload, len(streams))
+			st, trackID, mdhdTS, ag, chapRefs, isText, skipped, ok := parseMP4Trak(box.payload, len(rawTracks))
 			if !ok {
 				return false
+			}
+			for _, refID := range chapRefs {
+				chapTrackIDs[refID] = struct{}{}
 			}
 			if skipped {
 				return true
@@ -172,21 +183,50 @@ func parseMP4Moov(moov []byte, r io.ReaderAt, moofSpans []mp4Span, fileSize int6
 			if trackID > 0 && mdhdTS > 0 {
 				trackTimescales[trackID] = mdhdTS
 			}
-			streams = append(streams, st)
+			rawTracks = append(rawTracks, parsedTrack{stream: st, trackID: trackID, isText: isText})
 		case "udta":
-			if mp4ContainsBoxRecursive(box.payload, "chpl") {
-				hasChapters = true
-				return false
+			if chs, found, chOK := extractMP4CHPLRecursive(box.payload); found {
+				if !chOK {
+					return false
+				}
+				chapters = chs
 			}
 		case "meta":
-			if inner, ok := mp4MetaInner(box.payload); ok && mp4ContainsBoxRecursive(inner, "chpl") {
-				hasChapters = true
-				return false
+			if inner, ok := mp4MetaInner(box.payload); ok {
+				if chs, found, chOK := extractMP4CHPLRecursive(inner); found {
+					if !chOK {
+						return false
+					}
+					chapters = chs
+				}
 			}
 		}
 		return true
 	})
-	if !ok || !hasMVHD || hasChapters || len(streams) == 0 || movieTimescale == 0 {
+	if !ok || !hasMVHD || len(rawTracks) == 0 || movieTimescale == 0 {
+		return AssetFacts{}, false
+	}
+
+	// Filter out QuickTime chapter shadow tracks referenced via tref/chap when chpl
+	// chapters were parsed (FFmpeg emits both udta/chpl and a shadow sbtl/text track).
+	for _, rt := range rawTracks {
+		if _, isChapTrack := chapTrackIDs[rt.trackID]; isChapTrack && rt.isText {
+			continue
+		}
+		if rt.stream.Kind == KindSubtitle && rt.stream.Codec == "text" {
+			// Standalone non-chapter QuickTime text track: fall back to libav/ffprobe.
+			return AssetFacts{}, false
+		}
+		st := rt.stream
+		st.Index = len(streams)
+		streams = append(streams, st)
+	}
+	if len(streams) == 0 {
+		return AssetFacts{}, false
+	}
+	// If the file uses QuickTime tref/chap tracks WITHOUT a Nero chpl atom, fall
+	// back so libav/ffprobe can extract the sample-table chapter strings.
+	if len(chapTrackIDs) > 0 && len(chapters) == 0 {
 		return AssetFacts{}, false
 	}
 
@@ -205,13 +245,27 @@ func parseMP4Moov(moov []byte, r io.ReaderAt, moofSpans []mp4Span, fileSize int6
 		return AssetFacts{}, false
 	}
 
+	if len(chapters) > 0 {
+		for i := range chapters {
+			if i+1 < len(chapters) && chapters[i+1].StartMS >= chapters[i].StartMS {
+				chapters[i].EndMS = chapters[i+1].StartMS
+			} else if durationMS > chapters[i].StartMS {
+				chapters[i].EndMS = durationMS
+			} else {
+				chapters[i].EndMS = chapters[i].StartMS
+			}
+		}
+	} else {
+		chapters = []ChapterFacts{}
+	}
+
 	return AssetFacts{
 		Container:   container,
 		DurationMS:  durationMS,
 		BitrateBPS:  formatBitrateBPS(fileSize, durationMS),
 		ProbeSource: SourceNative,
 		Streams:     streams,
-		Chapters:    []ChapterFacts{},
+		Chapters:    chapters,
 	}, true
 }
 
@@ -380,28 +434,105 @@ func mp4MetaInner(payload []byte) ([]byte, bool) {
 	return nil, false
 }
 
-func mp4ContainsBoxRecursive(data []byte, target string) bool {
-	found := false
+func extractMP4CHPLRecursive(data []byte) ([]ChapterFacts, bool, bool) {
+	var (
+		chapters []ChapterFacts
+		found    bool
+		ok       = true
+	)
 	walkMP4Boxes(data, func(box mp4Box) bool {
-		if box.typ == target {
+		if box.typ == "chpl" {
 			found = true
+			chapters, ok = parseMP4CHPL(box.payload)
 			return false
 		}
 		switch box.typ {
 		case "meta":
-			if inner, ok := mp4MetaInner(box.payload); ok && mp4ContainsBoxRecursive(inner, target) {
-				found = true
-				return false
+			if inner, iok := mp4MetaInner(box.payload); iok {
+				if chs, f, cok := extractMP4CHPLRecursive(inner); f {
+					found = true
+					chapters = chs
+					ok = cok
+					return false
+				}
 			}
 		case "ilst":
-			if mp4ContainsBoxRecursive(box.payload, target) {
+			if chs, f, cok := extractMP4CHPLRecursive(box.payload); f {
 				found = true
+				chapters = chs
+				ok = cok
 				return false
 			}
 		}
 		return true
 	})
-	return found
+	return chapters, found, ok
+}
+
+// parseMP4CHPL decodes a Nero-style MP4 chpl atom (written by FFmpeg/MP4Box):
+//   v0: [version=0 (1B)][flags (3B)][count (1B)][entries...]
+//   v1: [version=1 (1B)][flags (3B)][reserved (4B)][count (1B)][entries...]
+// Each entry: [start_100ns (8B BE)][title_len (1B)][title UTF-8 bytes].
+func parseMP4CHPL(b []byte) ([]ChapterFacts, bool) {
+	if len(b) < 5 {
+		return nil, false
+	}
+	var count int
+	var pos int
+	switch b[0] {
+	case 0:
+		count = int(b[4])
+		pos = 5
+	case 1:
+		if len(b) < 9 {
+			return nil, false
+		}
+		count = int(b[8])
+		pos = 9
+	default:
+		return nil, false
+	}
+	if count == 0 {
+		return nil, true
+	}
+	out := make([]ChapterFacts, 0, count)
+	for i := 0; i < count; i++ {
+		if pos+9 > len(b) {
+			return nil, false
+		}
+		start100ns := binary.BigEndian.Uint64(b[pos : pos+8])
+		titleLen := int(b[pos+8])
+		pos += 9
+		if pos+titleLen > len(b) {
+			return nil, false
+		}
+		title := strings.TrimSpace(string(b[pos : pos+titleLen]))
+		pos += titleLen
+		out = append(out, ChapterFacts{
+			StartMS: int64(start100ns / 10_000),
+			Title:   title,
+		})
+	}
+	return out, true
+}
+
+func parseMP4TrefChapters(b []byte) ([]uint32, bool) {
+	var refs []uint32
+	ok := walkMP4Boxes(b, func(box mp4Box) bool {
+		if box.typ != "chap" {
+			return false
+		}
+		if len(box.payload) < 4 || len(box.payload)%4 != 0 {
+			return false
+		}
+		for off := 0; off+4 <= len(box.payload); off += 4 {
+			if id := binary.BigEndian.Uint32(box.payload[off : off+4]); id > 0 {
+				refs = append(refs, id)
+			}
+		}
+		return true
+	})
+	return refs, ok && len(refs) > 0
 }
 
 func parseMP4MVHD(b []byte) (timescale uint32, duration uint64, ok bool) {
@@ -425,7 +556,7 @@ func parseMP4MVHD(b []byte) (timescale uint32, duration uint64, ok bool) {
 	}
 }
 
-func parseMP4Trak(trak []byte, index int) (stream StreamFacts, trackID uint32, mdhdTimescale uint32, altGroup uint16, skipped bool, ok bool) {
+func parseMP4Trak(trak []byte, index int) (stream StreamFacts, trackID uint32, mdhdTimescale uint32, altGroup uint16, chapRefs []uint32, isText bool, skipped bool, ok bool) {
 	var (
 		hasTKHD      bool
 		trackEnabled bool
@@ -450,7 +581,11 @@ func parseMP4Trak(trak []byte, index int) (stream StreamFacts, trackID uint32, m
 				return false
 			}
 		case "tref":
-			return false
+			refs, tok := parseMP4TrefChapters(box.payload)
+			if !tok {
+				return false
+			}
+			chapRefs = append(chapRefs, refs...)
 		case "mdia":
 			hasMDIA = true
 			return walkMP4Boxes(box.payload, func(mb mp4Box) bool {
@@ -480,7 +615,7 @@ func parseMP4Trak(trak []byte, index int) (stream StreamFacts, trackID uint32, m
 		return true
 	})
 	if !walkOK || !hasTKHD || !hasMDIA || len(stblPayload) == 0 || mdhdTimescale == 0 {
-		return StreamFacts{}, 0, 0, 0, false, false
+		return StreamFacts{}, 0, 0, 0, nil, false, false, false
 	}
 
 	var kind string
@@ -491,8 +626,9 @@ func parseMP4Trak(trak []byte, index int) (stream StreamFacts, trackID uint32, m
 		kind = KindAudio
 	case "sbtl", "text":
 		kind = KindSubtitle
+		isText = true
 	default:
-		return StreamFacts{}, 0, 0, 0, false, false
+		return StreamFacts{}, 0, 0, 0, nil, false, false, false
 	}
 
 	var stsdPayload []byte
@@ -508,7 +644,7 @@ func parseMP4Trak(trak []byte, index int) (stream StreamFacts, trackID uint32, m
 		return true
 	})
 	if !walkOK || hasSTZ2 || len(stsdPayload) < 16 {
-		return StreamFacts{}, 0, 0, 0, false, false
+		return StreamFacts{}, 0, 0, 0, nil, false, false, false
 	}
 
 	stream = StreamFacts{
@@ -520,10 +656,10 @@ func parseMP4Trak(trak []byte, index int) (stream StreamFacts, trackID uint32, m
 
 	stsdSkipped, stsdOK := parseMP4STSD(stsdPayload, kind, &stream)
 	if !stsdOK {
-		return StreamFacts{}, 0, 0, 0, false, false
+		return StreamFacts{}, 0, 0, 0, nil, false, false, false
 	}
 	if stsdSkipped {
-		return StreamFacts{}, trackID, mdhdTimescale, altGroup, true, true
+		return StreamFacts{}, trackID, mdhdTimescale, altGroup, chapRefs, isText, true, true
 	}
 
 	if kind == KindVideo {
@@ -534,11 +670,11 @@ func parseMP4Trak(trak []byte, index int) (stream StreamFacts, trackID uint32, m
 			stream.Height = tkhdHeight
 		}
 		if stream.Width <= 0 || stream.Height <= 0 {
-			return StreamFacts{}, 0, 0, 0, false, false
+			return StreamFacts{}, 0, 0, 0, nil, false, false, false
 		}
 	}
 
-	return stream, trackID, mdhdTimescale, altGroup, false, true
+	return stream, trackID, mdhdTimescale, altGroup, chapRefs, isText, false, true
 }
 
 func parseMP4TKHD(b []byte) (trackID uint32, enabled bool, altGroup uint16, width, height int, rotated bool, ok bool) {
@@ -1040,6 +1176,10 @@ func parseMP4STSD(b []byte, kind string, stream *StreamFacts) (skipped bool, ok 
 	case KindSubtitle:
 		if fourCC == "tx3g" {
 			stream.Codec = "mov_text"
+			return false, true
+		}
+		if fourCC == "text" {
+			stream.Codec = "text"
 			return false, true
 		}
 		return false, false

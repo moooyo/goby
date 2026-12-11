@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/kernel/textfold"
 )
 
 const (
@@ -615,6 +616,24 @@ func saveTx(
 		communityRating = &v
 	}
 
+	var searchParts []string
+	if s := strings.TrimSpace(prepared.Title); s != "" {
+		searchParts = append(searchParts, s)
+	}
+	if s := strings.TrimSpace(prepared.OriginalTitle); s != "" {
+		searchParts = append(searchParts, s)
+	}
+	if prepared.ReleaseYear > 0 {
+		searchParts = append(searchParts, strconv.Itoa(prepared.ReleaseYear))
+	}
+	if len(prepared.Tags) > 0 {
+		searchParts = append(searchParts, strings.Join(prepared.Tags, " "))
+	}
+	if len(prepared.Genres) > 0 {
+		searchParts = append(searchParts, strings.Join(prepared.Genres, " "))
+	}
+	searchText := textfold.NormalizeSearchText(strings.Join(searchParts, " "))
+
 	var libraryID int64
 	var itemUpdatedAt time.Time
 	err = tx.QueryRow(ctx, `
@@ -633,6 +652,7 @@ func saveTx(
 			premiere_date    = $8,
 			parental_rating  = $9,
 			community_rating = $10,
+			search_text      = CASE WHEN $11 <> '' THEN $11 ELSE search_text END,
 			updated_at       = now()
 		WHERE id = $1
 		RETURNING library_id, updated_at
@@ -647,6 +667,7 @@ func saveTx(
 		premiereDate,
 		parentalScore,
 		communityRating,
+		searchText,
 	).Scan(&libraryID, &itemUpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

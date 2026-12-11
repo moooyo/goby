@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 11 {
-		t.Fatalf("expected 11 migrations (v1..v11), got %d", len(migrations))
+	if len(migrations) != 12 {
+		t.Fatalf("expected 12 migrations (v1..v12), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -57,6 +57,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[11].Name != "0011_wave3_safety_net_rollups_search.sql" {
 		t.Fatalf("unexpected v11 migration name %q", byVersion[11].Name)
 	}
+	if byVersion[12].Name != "0012_step2_sparse_rollups_and_indexes.sql" {
+		t.Fatalf("unexpected v12 migration name %q", byVersion[12].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -69,6 +72,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV9 := byVersion[9].SQL
 	sqlV10 := byVersion[10].SQL
 	sqlV11 := byVersion[11].SQL
+	sqlV12 := byVersion[12].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -263,6 +267,28 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	}
 	if nonIdempotentIdx.MatchString(sqlV11) {
 		t.Errorf("migration v11 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+
+	// Verify Step 2 decoupled sparse container rollups and critical indexes in v12.
+	for _, mustContain := range []string{
+		"CREATE TABLE IF NOT EXISTS container_item_counts",
+		"CREATE TABLE IF NOT EXISTS user_container_state",
+		"CREATE INDEX IF NOT EXISTS user_container_state_lookup_idx",
+		"DROP TABLE IF EXISTS user_container_rollup",
+		"CREATE INDEX IF NOT EXISTS user_item_state_watched_recent_idx",
+		"CREATE INDEX IF NOT EXISTS user_item_state_item_idx",
+		"CREATE INDEX IF NOT EXISTS catalog_orderings_parent_rev_idx",
+		"CREATE INDEX IF NOT EXISTS catalog_orderings_series_rev_idx",
+		"CREATE INDEX IF NOT EXISTS collection_entries_item_idx",
+		"CREATE INDEX IF NOT EXISTS jobs_updated_idx",
+		"DROP INDEX IF EXISTS catalog_items_lib_premiere_idx",
+	} {
+		if !strings.Contains(sqlV12, mustContain) {
+			t.Errorf("migration v12 missing required clause %q", mustContain)
+		}
+	}
+	if nonIdempotentIdx.MatchString(sqlV12) {
+		t.Errorf("migration v12 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 

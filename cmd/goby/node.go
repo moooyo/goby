@@ -686,7 +686,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 				HelperBin:        helperBin,
 				HelperArgs:       cfg.HelperArgs,
 				Lane:             helperwire.LaneBackground,
-				PoolSize:         1,
+				PoolSize:         2,
 				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
 				CacheDir:         resolvedCacheDir,
 				Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},

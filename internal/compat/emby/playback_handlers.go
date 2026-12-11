@@ -1598,7 +1598,7 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 
 	if a.catalog != nil {
 		access := userAccessFromUser(principal.User)
-		if _, err := a.catalog.GetItemSummary(r.Context(), access, itemID); err != nil {
+		if _, err := a.catalog.GetItemStaticSummary(r.Context(), access, itemID); err != nil {
 			writeCatalogError(w, err)
 			return
 		}
@@ -1646,7 +1646,7 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 	var durationMS int64
 	if a.catalog != nil {
 		access := userAccessFromUser(principal.User)
-		summary, err := a.catalog.GetItemSummary(r.Context(), access, itemID)
+		summary, err := a.catalog.GetItemStaticSummary(r.Context(), access, itemID)
 		if err != nil {
 			writeCatalogError(w, err)
 			return

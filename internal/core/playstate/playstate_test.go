@@ -876,19 +876,34 @@ func TestLastCriticalPrunesOldestWithoutRegressionWindow(t *testing.T) {
 }
 
 func TestRefreshContainerRollupsAndPlaybackEventSQL(t *testing.T) {
-	// Verify RefreshContainerRollups uses a single set-based CTE finding both parent_id
-	// and series_id ancestors and upserting into user_container_rollup.
+	// Verify O(1) sparse delta SQL updates user_container_state in canonical
+	// (container_id ASC, scheme ASC) lock order to prevent 40P01 deadlocks.
+	for _, must := range []string{
+		"WITH ancestors AS",
+		"co.parent_id AS container_id",
+		"co.series_id AS container_id",
+		"ORDER BY container_id ASC, scheme ASC",
+		"INSERT INTO user_container_state",
+		"ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET",
+		"user_container_state.watched_count + $3::integer",
+	} {
+		if !strings.Contains(pgApplySparseContainerDeltaSQL, must) {
+			t.Errorf("pgApplySparseContainerDeltaSQL missing %q:\n%s", must, pgApplySparseContainerDeltaSQL)
+		}
+	}
+
+	// Verify RefreshContainerRollups reconciliation SQL targets user_container_state
+	// in canonical lock order.
 	for _, must := range []string{
 		"WITH affected_containers AS",
 		"co.parent_id AS container_id",
 		"co.series_id AS container_id",
 		"ci.deleted_at IS NULL",
 		"child_ci.deleted_at IS NULL",
-		"COUNT(cc.item_id)::integer AS total_count",
 		"AS watched_count",
-		"AS unplayed_count",
 		"MAX(uis.last_played_at) AS last_played_at",
-		"INSERT INTO user_container_rollup",
+		"ORDER BY ac.container_id ASC, ac.scheme ASC",
+		"INSERT INTO user_container_state",
 		"ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET",
 	} {
 		if !strings.Contains(pgRefreshContainerRollupsSQL, must) {

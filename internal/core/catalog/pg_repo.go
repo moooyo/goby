@@ -56,24 +56,31 @@ const itemSummarySelectCols = `ci.id,
 			COALESCE(cm.tags, '{}'::text[]) AS tags`
 
 const (
-	rollupSelectColsSQL   = `COALESCE(ucr.unplayed_count, 0), CASE WHEN COALESCE(ucr.total_count, 0) > 0 THEN (ucr.watched_count::real * 100.0 / ucr.total_count::real) ELSE 0::real END`
+	rollupWatchedExprSQL  = `CASE WHEN ci.kind IN ('series', 'season', 'album') AND COALESCE(cic.total_count, 0) > 0 THEN COALESCE(ucs.watched_count, 0) >= cic.total_count ELSE COALESCE(uis.watched, FALSE) END`
+	rollupSelectColsSQL   = `GREATEST(0, COALESCE(cic.total_count, 0) - COALESCE(ucs.watched_count, 0)), CASE WHEN COALESCE(cic.total_count, 0) > 0 THEN LEAST(100.0::real, COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.total_count::real) ELSE 0::real END`
 	noRollupSelectColsSQL = `0::integer, 0::real`
 )
 
 func buildPageItemWithUserTail(userArg string, includeRollup bool) string {
+	watchedExpr := `COALESCE(uis.watched, FALSE)`
+	lastPlayedExpr := `uis.last_played_at`
 	rollupCols := noRollupSelectColsSQL
 	rollupJoin := ""
 	if includeRollup {
+		watchedExpr = rollupWatchedExprSQL
+		lastPlayedExpr = `COALESCE(uis.last_played_at, ucs.last_played_at)`
 		rollupCols = rollupSelectColsSQL
-		rollupJoin = fmt.Sprintf("\n\t\t\tLEFT JOIN user_container_rollup ucr ON ucr.user_id = %s AND ucr.container_id = ci.id AND ucr.scheme = 'aired'", userArg)
+		rollupJoin = fmt.Sprintf(`
+			LEFT JOIN container_item_counts cic ON cic.container_id = ci.id AND cic.scheme = l.default_ordering_scheme
+			LEFT JOIN user_container_state ucs ON ucs.user_id = %s AND ucs.container_id = ci.id AND ucs.scheme = l.default_ordering_scheme`, userArg)
 	}
 	return fmt.Sprintf(`SELECT
 			`+itemSummarySelectCols+`,
-			COALESCE(uis.watched, FALSE),
+			%s,
 			COALESCE(uis.position_ms, 0),
 			COALESCE(uis.play_count, 0),
 			COALESCE(uis.favorite, FALSE),
-			uis.last_played_at,
+			%s,
 			%s
 		FROM page p
 		JOIN catalog_items ci ON ci.id = p.id
@@ -82,15 +89,21 @@ func buildPageItemWithUserTail(userArg string, includeRollup bool) string {
 		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s%s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
-		ORDER BY p.rn ASC`, rollupCols, userArg, rollupJoin)
+		ORDER BY p.rn ASC`, watchedExpr, lastPlayedExpr, rollupCols, userArg, rollupJoin)
 }
 
 func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
+	watchedExpr := `COALESCE(uis.watched, FALSE)`
+	lastPlayedExpr := `uis.last_played_at`
 	rollupCols := noRollupSelectColsSQL
 	rollupJoin := ""
 	if includeRollup {
+		watchedExpr = rollupWatchedExprSQL
+		lastPlayedExpr = `COALESCE(uis.last_played_at, ucs.last_played_at)`
 		rollupCols = rollupSelectColsSQL
-		rollupJoin = fmt.Sprintf("\n\t\t\tLEFT JOIN user_container_rollup ucr ON ucr.user_id = %s AND ucr.container_id = ci.id AND ucr.scheme = 'aired'", userArg)
+		rollupJoin = fmt.Sprintf(`
+			LEFT JOIN container_item_counts cic ON cic.container_id = ci.id AND cic.scheme = l.default_ordering_scheme
+			LEFT JOIN user_container_state ucs ON ucs.user_id = %s AND ucs.container_id = ci.id AND ucs.scheme = l.default_ordering_scheme`, userArg)
 	}
 	return fmt.Sprintf(`SELECT
 			c.total_count,
@@ -113,11 +126,11 @@ func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
 			co.group_num,
 			co.item_num,
 			COALESCE(cm.tags, '{}'::text[]) AS tags,
-			COALESCE(uis.watched, FALSE),
+			%s,
 			COALESCE(uis.position_ms, 0),
 			COALESCE(uis.play_count, 0),
 			COALESCE(uis.favorite, FALSE),
-			uis.last_played_at,
+			%s,
 			%s
 		FROM counted c
 		LEFT JOIN page p ON TRUE
@@ -127,15 +140,16 @@ func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
 		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s%s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
-		ORDER BY p.rn ASC NULLS LAST`, rollupCols, userArg, rollupJoin)
+		ORDER BY p.rn ASC NULLS LAST`, watchedExpr, lastPlayedExpr, rollupCols, userArg, rollupJoin)
 }
 
 // PGRepository implements Repository against Goby's RFC v1.2 normalized PostgreSQL 17 schema.
 type PGRepository struct {
 	pool *pgxpool.Pool
 
-	pgSearchOnce sync.Once
-	pgSearchOK   bool
+	pgSearchMu     sync.Mutex
+	pgSearchProbed bool
+	pgSearchOK     bool
 }
 
 // NewPGRepository constructs a PostgreSQL 17 catalog repository using pool.
@@ -143,19 +157,50 @@ func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
 }
 
-// hasPGSearch reports whether the ParadeDB pg_search extension is installed in
-// the connected PostgreSQL 17 database. The check is cached once per repository.
+// hasPGSearch reports whether both the ParadeDB pg_search extension and
+// catalog_items_bm25_idx exist. Transient DB errors are not latched.
 func (r *PGRepository) hasPGSearch(ctx context.Context) bool {
 	if r == nil || r.pool == nil {
 		return false
 	}
-	r.pgSearchOnce.Do(func() {
-		var exists bool
-		if err := r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search')`).Scan(&exists); err == nil {
-			r.pgSearchOK = exists
+	r.pgSearchMu.Lock()
+	if r.pgSearchProbed {
+		ok := r.pgSearchOK
+		r.pgSearchMu.Unlock()
+		return ok
+	}
+	r.pgSearchMu.Unlock()
+
+	var exists bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search')
+		   AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'catalog_items_bm25_idx')
+	`).Scan(&exists)
+	if err != nil {
+		return false
+	}
+	r.pgSearchMu.Lock()
+	r.pgSearchProbed = true
+	r.pgSearchOK = exists
+	r.pgSearchMu.Unlock()
+	return exists
+}
+
+// escapeParadeDBQuery escapes Tantivy query-parser metacharacters so arbitrary
+// user input (e.g. titles containing ":" or parentheses) cannot cause runtime
+// parse failures or field-targeted syntax injection.
+func escapeParadeDBQuery(raw string) string {
+	var sb strings.Builder
+	sb.Grow(len(raw) + 8)
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch c {
+		case '+', '-', '&', '|', '!', '(', ')', '{', '}', '[', ']', '^', '"', '~', '*', '?', ':', '\\', '/':
+			sb.WriteByte('\\')
 		}
-	})
-	return r.pgSearchOK
+		sb.WriteByte(c)
+	}
+	return sb.String()
 }
 
 // SupportsLongTail reports that PGRepository executes full multi-facet SQL queries.
@@ -1107,21 +1152,114 @@ func (r *PGRepository) QueryHomeFallback(
 		return nil, nil, nil, nil
 	}
 
-	if access.UserID != 0 {
-		resume, err = r.queryHomeResume(ctx, access, allowedLibs, limit)
+	// Pipeline Resume, NextUp, and Latest in a single pgx.Batch (1 RTT instead of 3).
+	batch := &pgx.Batch{}
+	hasUser := access.UserID != 0
+	if hasUser {
+		resumeSQL, resumeArgs := buildHomeResumeQuery(access, allowedLibs, limit)
+		batch.Queue(resumeSQL, resumeArgs...)
+		nextSQL, nextArgs := buildHomeNextUpQuery(access, allowedLibs, limit)
+		batch.Queue(nextSQL, nextArgs...)
+	}
+	latestSQL, latestArgs := buildHomeLatestQuery(access, allowedLibs, limit)
+	batch.Queue(latestSQL, latestArgs...)
+
+	br := r.pool.SendBatch(ctx, batch)
+	defer func() { _ = br.Close() }()
+
+	scanRows := func(label string) ([]ItemSummary, error) {
+		rows, err := br.Query()
+		if err != nil {
+			return nil, fmt.Errorf("catalog: home fallback %s: %w", label, err)
+		}
+		defer rows.Close()
+		var items []ItemSummary
+		for rows.Next() {
+			it, err := scanItemSummaryWithUserRow(rows)
+			if err != nil {
+				return nil, fmt.Errorf("catalog: scan home fallback %s: %w", label, err)
+			}
+			items = append(items, it)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return items, nil
+	}
+
+	if hasUser {
+		resume, err = scanRows("resume")
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		nextUp, err = r.queryHomeNextUp(ctx, access, allowedLibs, limit)
+		nextUp, err = scanRows("next up")
 		if err != nil {
 			return nil, nil, nil, err
 		}
 	}
-	latest, err = r.queryHomeLatest(ctx, access, allowedLibs, limit)
+	latest, err = scanRows("latest")
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if err := br.Close(); err != nil {
+		return nil, nil, nil, fmt.Errorf("catalog: home fallback batch close: %w", err)
+	}
 	return resume, nextUp, latest, nil
+}
+
+func filterAllowedLibraryIDs(access UserAccess, libraryIDs []int64) []int64 {
+	if len(libraryIDs) == 0 {
+		return nil
+	}
+	allowedLibs := make([]int64, 0, len(libraryIDs))
+	for _, id := range libraryIDs {
+		if access.AllowsLibrary(id) {
+			allowedLibs = append(allowedLibs, id)
+		}
+	}
+	return allowedLibs
+}
+
+func (r *PGRepository) QueryHomeResume(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	allowedLibs := filterAllowedLibraryIDs(access, libraryIDs)
+	if len(allowedLibs) == 0 || access.UserID == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	return r.queryHomeResume(ctx, access, allowedLibs, limit)
+}
+
+func (r *PGRepository) QueryHomeNextUp(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	allowedLibs := filterAllowedLibraryIDs(access, libraryIDs)
+	if len(allowedLibs) == 0 || access.UserID == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	return r.queryHomeNextUp(ctx, access, allowedLibs, limit)
+}
+
+func (r *PGRepository) QueryHomeLatest(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	allowedLibs := filterAllowedLibraryIDs(access, libraryIDs)
+	if len(allowedLibs) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	return r.queryHomeLatest(ctx, access, allowedLibs, limit)
 }
 
 func (r *PGRepository) queryHomeResume(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
@@ -1157,9 +1295,6 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 	libsArg := addArg(libraryIDs)
 	var conds []string
 	conds = append(conds,
-		fmt.Sprintf("uis.user_id = %s", userArg),
-		"uis.position_ms > 0",
-		"NOT uis.watched",
 		"ci.deleted_at IS NULL",
 		"ci.kind IN ('movie', 'episode', 'track', 'other')",
 		fmt.Sprintf("ci.library_id = ANY(%s)", libsArg),
@@ -1168,20 +1303,36 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		p := addArg(*access.MaxParentalRating)
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 	}
+	pageMetaJoin := ""
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
+		pageMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
 		p := addArg(blockedTags)
 		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
+	prefilterLimit := max(limit*4, 64)
+	if prefilterLimit > 256 {
+		prefilterLimit = 256
+	}
+	prefilterArg := addArg(prefilterLimit)
 	limitArg := addArg(limit)
 
 	selectSQL := fmt.Sprintf(`
-		WITH page AS (
+		WITH user_resume AS MATERIALIZED (
+			SELECT item_id, watched, position_ms, play_count, favorite, last_played_at
+			FROM user_item_state
+			WHERE user_id = %s
+			  AND position_ms > 0
+			  AND NOT watched
+			ORDER BY last_played_at DESC NULLS LAST, item_id DESC
+			LIMIT %s
+		),
+		page AS (
 			SELECT
 				ci.id, uis.watched, uis.position_ms, uis.play_count, uis.favorite, uis.last_played_at,
 				ROW_NUMBER() OVER (ORDER BY uis.last_played_at DESC NULLS LAST, ci.id DESC) AS rn
-			FROM user_item_state uis
+			FROM user_resume uis
 			JOIN catalog_items ci ON ci.id = uis.item_id
-			LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
+			%s
 			WHERE %s
 			ORDER BY uis.last_played_at DESC NULLS LAST, ci.id DESC
 			LIMIT %s
@@ -1195,7 +1346,7 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC
-	`, strings.Join(conds, " AND "), limitArg, pageDurationsCTE)
+	`, userArg, prefilterArg, pageMetaJoin, strings.Join(conds, " AND "), limitArg, pageDurationsCTE)
 	return selectSQL, args
 }
 
@@ -1232,7 +1383,7 @@ func buildHomeLatestQuery(access UserAccess, libraryIDs []int64, limit int) (str
 	libsArg := addArg(libraryIDs)
 	var conds []string
 	conds = append(conds,
-		fmt.Sprintf("ci.library_id = ANY(%s)", libsArg),
+		"ci.library_id = lib.id",
 		"ci.deleted_at IS NULL",
 		"ci.kind <> 'season'",
 	)
@@ -1248,18 +1399,30 @@ func buildHomeLatestQuery(access UserAccess, libraryIDs []int64, limit int) (str
 	}
 	limitArg := addArg(limit)
 
+	// Per-library LATERAL Top-N uses catalog_items_lib_added_idx(library_id, added_at DESC, id DESC)
+	// directly, reading at most O(len(libs) * limit) rows instead of full-sorting all items.
 	selectSQL := fmt.Sprintf(`
-		WITH page AS (
-			SELECT ci.id, ROW_NUMBER() OVER (ORDER BY ci.added_at DESC, ci.id DESC) AS rn
-			FROM catalog_items ci
-			%s
-			WHERE %s
-			ORDER BY ci.added_at DESC, ci.id DESC
+		WITH per_lib AS (
+			SELECT top.id, top.added_at
+			FROM unnest(%s::bigint[]) AS lib(id)
+			CROSS JOIN LATERAL (
+				SELECT ci.id, ci.added_at
+				FROM catalog_items ci
+				%s
+				WHERE %s
+				ORDER BY ci.added_at DESC, ci.id DESC
+				LIMIT %s
+			) top
+		),
+		page AS (
+			SELECT pl.id, ROW_NUMBER() OVER (ORDER BY pl.added_at DESC, pl.id DESC) AS rn
+			FROM per_lib pl
+			ORDER BY pl.added_at DESC, pl.id DESC
 			LIMIT %s
 		),
 		%s
 		%s`,
-		pageMetaJoin, strings.Join(conds, " AND "), limitArg, pageDurationsCTE,
+		libsArg, pageMetaJoin, strings.Join(conds, " AND "), limitArg, limitArg, pageDurationsCTE,
 		buildPageItemWithUserTail(userArg, access.UserID > 0))
 	return selectSQL, args
 }
@@ -1298,16 +1461,25 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 
 	var epAccessConds []string
 	var seriesAccessConds []string
+	epMetaJoin := ""
+	seriesMetaJoin := ""
 	if access.MaxParentalRating != nil {
 		p := addArg(*access.MaxParentalRating)
 		epAccessConds = append(epAccessConds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 		seriesAccessConds = append(seriesAccessConds, fmt.Sprintf("(s.parental_rating IS NULL OR s.parental_rating <= %s)", p))
 	}
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
+		epMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
+		seriesMetaJoin = "LEFT JOIN catalog_metadata sm ON sm.item_id = s.id"
 		p := addArg(blockedTags)
 		epAccessConds = append(epAccessConds, blockedTagsNotMatchSQL("cm.tags", p))
 		seriesAccessConds = append(seriesAccessConds, blockedTagsNotMatchSQL("sm.tags", p))
 	}
+	seriesCap := max(limit*3, 24)
+	if seriesCap > 60 {
+		seriesCap = 60
+	}
+	seriesCapArg := addArg(seriesCap)
 	limitArg := addArg(limit)
 
 	epFilterSQL := ""
@@ -1319,51 +1491,79 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		seriesFilterSQL = " AND " + strings.Join(seriesAccessConds, " AND ")
 	}
 
+	// Force join order to drive strictly from the user's watched items via
+	// MATERIALIZED CTE (preventing catastrophic catalog_items x catalog_orderings
+	// nested loops even before autovacuum ANALYZE runs), then probe only the
+	// single next unwatched episode per series via LATERAL on catalog_orderings_series_idx.
 	selectSQL := fmt.Sprintf(`
-		WITH last_watched AS (
-			SELECT DISTINCT ON (co.series_id)
+		WITH watched_items AS MATERIALIZED (
+			SELECT item_id, last_played_at
+			FROM user_item_state
+			WHERE user_id = %s
+			  AND watched = TRUE
+		),
+		watched_episodes AS MATERIALIZED (
+			SELECT
 				co.series_id,
 				co.scheme,
-				co.group_num AS last_group_num,
-				co.item_num  AS last_item_num,
-				ci.id        AS last_ep_id,
-				uis.last_played_at AS series_last_played_at
-			FROM user_item_state uis
-			JOIN catalog_items ci ON ci.id = uis.item_id
+				co.group_num,
+				co.item_num,
+				ci.id AS ep_id,
+				wi.last_played_at
+			FROM watched_items wi
+			JOIN catalog_items ci ON ci.id = wi.item_id
 			JOIN libraries l ON l.id = ci.library_id
 			JOIN catalog_orderings co
 				ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-			LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
+			%s
 			JOIN catalog_items s ON s.id = co.series_id
-			LEFT JOIN catalog_metadata sm ON sm.item_id = s.id
-			WHERE uis.user_id = %s
-			  AND uis.watched = TRUE
-			  AND ci.deleted_at IS NULL
+			%s
+			WHERE ci.deleted_at IS NULL
 			  AND s.deleted_at IS NULL
 			  AND ci.kind = 'episode'
 			  AND ci.library_id = ANY(%s)
 			  AND co.series_id IS NOT NULL%s%s
-			ORDER BY co.series_id, uis.last_played_at DESC NULLS LAST, co.group_num DESC, co.item_num DESC, ci.id DESC
+		),
+		last_watched AS (
+			SELECT * FROM (
+				SELECT DISTINCT ON (we.series_id)
+					we.series_id,
+					we.scheme,
+					we.last_played_at AS series_last_played_at,
+					we.group_num AS last_group_num,
+					we.item_num  AS last_item_num,
+					we.ep_id     AS last_ep_id
+				FROM watched_episodes we
+				ORDER BY we.series_id, we.last_played_at DESC NULLS LAST, we.group_num DESC, we.item_num DESC, we.ep_id DESC
+			) per_series
+			ORDER BY series_last_played_at DESC NULLS LAST, series_id ASC
+			LIMIT %s
 		),
 		next_candidate AS (
-			SELECT DISTINCT ON (lw.series_id)
-				ci.id,
+			SELECT
+				nc.id,
 				lw.series_id,
 				lw.series_last_played_at,
-				COALESCE(uis.position_ms, 0) AS position_ms
+				nc.position_ms
 			FROM last_watched lw
-			JOIN catalog_orderings co
-				ON co.series_id = lw.series_id AND co.scheme = lw.scheme
-			JOIN catalog_items ci ON ci.id = co.item_id
-			LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
-			LEFT JOIN user_item_state uis
-				ON uis.item_id = ci.id AND uis.user_id = %s
-			WHERE ci.deleted_at IS NULL
-			  AND ci.kind = 'episode'
-			  AND ci.library_id = ANY(%s)
-			  AND (co.group_num, co.item_num, ci.id) > (lw.last_group_num, lw.last_item_num, lw.last_ep_id)
-			  AND NOT COALESCE(uis.watched, FALSE)%s
-			ORDER BY lw.series_id, co.group_num ASC, co.item_num ASC, ci.id ASC
+			CROSS JOIN LATERAL (
+				SELECT
+					ci.id,
+					COALESCE(uis.position_ms, 0) AS position_ms
+				FROM catalog_orderings co
+				JOIN catalog_items ci ON ci.id = co.item_id
+				%s
+				LEFT JOIN user_item_state uis
+					ON uis.user_id = %s AND uis.item_id = ci.id
+				WHERE co.scheme = lw.scheme
+				  AND co.series_id = lw.series_id
+				  AND ci.deleted_at IS NULL
+				  AND ci.kind = 'episode'
+				  AND (co.group_num, co.item_num, co.item_id) > (lw.last_group_num, lw.last_item_num, lw.last_ep_id)
+				  AND NOT COALESCE(uis.watched, FALSE)%s
+				ORDER BY co.group_num ASC, co.item_num ASC, co.item_id ASC
+				LIMIT 1
+			) nc
 		),
 		page AS (
 			SELECT
@@ -1391,7 +1591,8 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC
-	`, userArg, libsArg, epFilterSQL, seriesFilterSQL, userArg, libsArg, epFilterSQL, limitArg, pageDurationsCTE, userArg)
+	`, userArg, epMetaJoin, seriesMetaJoin, libsArg, epFilterSQL, seriesFilterSQL, seriesCapArg,
+		epMetaJoin, userArg, epFilterSQL, limitArg, pageDurationsCTE, userArg)
 	return selectSQL, args
 }
 
@@ -1497,7 +1698,7 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		needMetaJoin = true
 		requireMetaRow = true
 		p := addArg(genres)
-		conds = append(conds, fmt.Sprintf("EXISTS (SELECT 1 FROM unnest(cm.genres) AS g WHERE lower(g) = ANY(%s::text[]))", p))
+		conds = append(conds, fmt.Sprintf("cm.genres && %s::text[]", p))
 	}
 	if tags := normalizeBlockedTagsLower(filter.Tags); len(tags) > 0 {
 		needMetaJoin = true
@@ -1719,7 +1920,7 @@ func buildSearchFallbackSQL(
 	tailSQL := buildPageItemWithUserTail(userArg, access.UserID > 0)
 
 	if usePGSearch {
-		queryArg := addArg(query)
+		queryArg := addArg(escapeParadeDBQuery(query))
 		conds = append(conds, fmt.Sprintf("ci.id @@@ paradedb.parse(%s)", queryArg))
 		limitArg := addArg(limit)
 
@@ -1754,7 +1955,7 @@ func buildSearchFallbackSQL(
 	for _, tok := range tokens {
 		tokArg := addArg("%" + escapeILIKE(tok) + "%")
 		conds = append(conds, fmt.Sprintf(
-			`(COALESCE(ci.search_text, '') ILIKE %s ESCAPE '\' OR ci.title ILIKE %s ESCAPE '\' OR ci.original_title ILIKE %s ESCAPE '\')`,
+			`(ci.search_text ILIKE %s ESCAPE '\' OR ci.title ILIKE %s ESCAPE '\' OR ci.original_title ILIKE %s ESCAPE '\')`,
 			tokArg, tokArg, tokArg,
 		))
 	}
@@ -2012,11 +2213,17 @@ func (r *PGRepository) QueryItemSummaryFallback(
 }
 
 func buildItemSummaryRawSQL(includeRollup bool) string {
+	watchedExpr := `COALESCE(uis.watched, FALSE)`
+	lastPlayedExpr := `uis.last_played_at`
 	rollupCols := noRollupSelectColsSQL
 	rollupJoin := ""
 	if includeRollup {
+		watchedExpr = rollupWatchedExprSQL
+		lastPlayedExpr = `COALESCE(uis.last_played_at, ucs.last_played_at)`
 		rollupCols = rollupSelectColsSQL
-		rollupJoin = "\n\tLEFT JOIN user_container_rollup ucr ON ucr.user_id = $2 AND ucr.container_id = ci.id AND ucr.scheme = 'aired'"
+		rollupJoin = `
+	LEFT JOIN container_item_counts cic ON cic.container_id = ci.id AND cic.scheme = l.default_ordering_scheme
+	LEFT JOIN user_container_state ucs ON ucs.user_id = $2 AND ucs.container_id = ci.id AND ucs.scheme = l.default_ordering_scheme`
 	}
 	return fmt.Sprintf(`
 	WITH item_durations AS (
@@ -2028,11 +2235,11 @@ func buildItemSummaryRawSQL(includeRollup bool) string {
 		ORDER BY vps.item_id, vps.is_default DESC, vps.version_id ASC
 	)
 	SELECT `+itemSummarySelectCols+`,
-		COALESCE(uis.watched, FALSE),
+		%s,
 		COALESCE(uis.position_ms, 0),
 		COALESCE(uis.play_count, 0),
 		COALESCE(uis.favorite, FALSE),
-		uis.last_played_at,
+		%s,
 		%s
 	FROM catalog_items ci
 	JOIN libraries l ON l.id = ci.library_id
@@ -2041,7 +2248,77 @@ func buildItemSummaryRawSQL(includeRollup bool) string {
 	LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = $2%s
 	LEFT JOIN item_durations dur ON dur.item_id = ci.id
 	WHERE ci.id = $1 AND ci.deleted_at IS NULL
-`, rollupCols, rollupJoin)
+`, watchedExpr, lastPlayedExpr, rollupCols, rollupJoin)
+}
+
+// LoadUserItemStates fetches live user playstate and sparse container rollups
+// strictly for the requested itemIDs (point/batch lookup), avoiding full-history
+// user_item_state scans on GetDetail / GetDetails.
+func (r *PGRepository) LoadUserItemStates(ctx context.Context, userID int64, itemIDs []int64) (map[int64]UserItemSummary, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	out := make(map[int64]UserItemSummary, len(itemIDs))
+	if userID <= 0 || len(itemIDs) == 0 {
+		return out, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT
+			ci.id,
+			CASE
+				WHEN ci.kind IN ('series', 'season', 'album') AND COALESCE(cic.total_count, 0) > 0
+				THEN COALESCE(ucs.watched_count, 0) >= cic.total_count
+				ELSE COALESCE(uis.watched, FALSE)
+			END AS watched,
+			COALESCE(uis.position_ms, 0) AS position_ms,
+			COALESCE(uis.play_count, 0) AS play_count,
+			COALESCE(uis.favorite, FALSE) AS favorite,
+			COALESCE(uis.last_played_at, ucs.last_played_at) AS last_played_at,
+			GREATEST(0, COALESCE(cic.total_count, 0) - COALESCE(ucs.watched_count, 0)) AS unplayed_count,
+			CASE
+				WHEN COALESCE(cic.total_count, 0) > 0
+				THEN LEAST(100.0::real, COALESCE(ucs.watched_count, 0)::real * 100.0 / cic.total_count::real)
+				ELSE 0::real
+			END AS played_percent
+		FROM catalog_items ci
+		JOIN libraries l ON l.id = ci.library_id
+		LEFT JOIN user_item_state uis
+			ON uis.user_id = $1 AND uis.item_id = ci.id
+		LEFT JOIN container_item_counts cic
+			ON cic.container_id = ci.id AND cic.scheme = l.default_ordering_scheme
+		LEFT JOIN user_container_state ucs
+			ON ucs.user_id = $1 AND ucs.container_id = ci.id AND ucs.scheme = l.default_ordering_scheme
+		WHERE ci.id = ANY($2::bigint[])
+		  AND ci.deleted_at IS NULL`,
+		userID, itemIDs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: load user item states: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			id            int64
+			st            UserItemSummary
+			lastPlayedAt  *time.Time
+			unplayedCount int32
+			playedPct     float32
+		)
+		if err := rows.Scan(&id, &st.Watched, &st.PositionMS, &st.PlayCount, &st.Favorite, &lastPlayedAt, &unplayedCount, &playedPct); err != nil {
+			return nil, fmt.Errorf("catalog: scan user item state: %w", err)
+		}
+		if lastPlayedAt != nil {
+			st.LastPlayedUnix = lastPlayedAt.UTC().UnixMilli()
+		}
+		st.UnplayedCount = unplayedCount
+		st.PlayedPercent = playedPct
+		out[id] = st
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *PGRepository) loadItemSummaryRaw(ctx context.Context, userID, itemID int64) (ItemSummary, error) {
@@ -2083,23 +2360,17 @@ func normalizeBlockedTagsLower(tags []string) []string {
 	return out
 }
 
-// tagsMatchSQL builds a GIN-indexable SQL array-overlap predicate against
-// lowercased catalog_metadata.tags (normalized by migration 0010) so PostgreSQL
+// tagsMatchSQL builds a direct GIN-indexable SQL array-overlap predicate
+// against lowercased catalog_metadata.tags (no COALESCE wrapper) so PostgreSQL
 // hits catalog_metadata_tags_gin_idx.
 func tagsMatchSQL(tagsExpr, paramPlaceholder string) string {
-	return fmt.Sprintf(
-		"COALESCE(%s, ARRAY[]::text[]) && %s::text[]",
-		tagsExpr, paramPlaceholder,
-	)
+	return fmt.Sprintf("%s && %s::text[]", tagsExpr, paramPlaceholder)
 }
 
 // blockedTagsNotMatchSQL builds a GIN-indexable SQL predicate against lowercased
-// catalog_metadata.tags (normalized by migration 0010) and lowercased blocked tags.
+// catalog_metadata.tags and lowercased blocked tags without wrapping tags in COALESCE.
 func blockedTagsNotMatchSQL(tagsExpr, paramPlaceholder string) string {
-	return fmt.Sprintf(
-		"NOT (COALESCE(%s, ARRAY[]::text[]) && %s::text[])",
-		tagsExpr, paramPlaceholder,
-	)
+	return fmt.Sprintf("(%s IS NULL OR NOT (%s && %s::text[]))", tagsExpr, tagsExpr, paramPlaceholder)
 }
 
 func normalizeItemKindStrings(kinds []ItemKind) []string {

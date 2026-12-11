@@ -416,14 +416,14 @@ func (a *Adapter) handleUserViews(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	home, err := a.catalog.Home(r.Context(), access, 1)
+	views, err := a.catalog.ListLibraries(r.Context(), access)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
 
-	items := make([]baseItemDto, 0, len(home.Views))
-	for _, v := range home.Views {
+	items := make([]baseItemDto, 0, len(views))
+	for _, v := range views {
 		items = append(items, baseItemDto{
 			Name:           v.Name,
 			ServerID:       a.serverID,
@@ -483,12 +483,12 @@ func (a *Adapter) handleUserItemsLatest(w http.ResponseWriter, r *http.Request) 
 		if len(kinds) > 0 {
 			fetchLimit = limit * 4
 		}
-		home, err := a.catalog.Home(r.Context(), access, fetchLimit)
+		latest, err := a.catalog.HomeLatest(r.Context(), access, fetchLimit)
 		if err != nil {
 			writeCatalogError(w, err)
 			return
 		}
-		rawItems = filterSummaries(home.Latest, 0, kinds)
+		rawItems = filterSummaries(latest, 0, kinds)
 	}
 	if len(rawItems) > limit {
 		rawItems = rawItems[:limit]
@@ -529,13 +529,13 @@ func (a *Adapter) handleUserItemsResume(w http.ResponseWriter, r *http.Request) 
 	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
-	home, err := a.catalog.Home(r.Context(), access, max(startIndex+limit, 100))
+	resumeItems, err := a.catalog.HomeResume(r.Context(), access, max(startIndex+limit, 100))
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
 
-	filtered := filterSummaries(home.Resume, parentID, kinds)
+	filtered := filterSummaries(resumeItems, parentID, kinds)
 	total := len(filtered)
 	paged := slicePage(filtered, startIndex, limit)
 
@@ -584,14 +584,14 @@ func (a *Adapter) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 	}
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
-	home, err := a.catalog.Home(r.Context(), access, max(startIndex+limit, 100))
+	nextUpItems, err := a.catalog.HomeNextUp(r.Context(), access, max(startIndex+limit, 100))
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
 
-	filtered := make([]catalog.ItemSummary, 0, len(home.NextUp))
-	for _, it := range home.NextUp {
+	filtered := make([]catalog.ItemSummary, 0, len(nextUpItems))
+	for _, it := range nextUpItems {
 		if parentID > 0 && it.LibraryID != parentID {
 			continue
 		}
@@ -1112,13 +1112,13 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	home, err := a.catalog.Home(r.Context(), access, 1)
+	views, err := a.catalog.ListLibraries(r.Context(), access)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
 	var merged []catalog.ItemSummary
-	for _, view := range home.Views {
+	for _, view := range views {
 		var singleKind catalog.ItemKind
 		if len(kinds) == 1 {
 			singleKind = kinds[0]
@@ -1225,14 +1225,14 @@ func (a *Adapter) handleItemCounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	home, err := a.catalog.Home(r.Context(), access, 1)
+	views, err := a.catalog.ListLibraries(r.Context(), access)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
 
 	var counts itemCountsDto
-	for _, v := range home.Views {
+	for _, v := range views {
 		if _, n, err := a.catalog.BrowseLibrary(r.Context(), access, v.ID, catalog.KindMovie, catalog.SortBySortTitle, false, 0, 0); err == nil {
 			counts.MovieCount += n
 		}
@@ -1330,8 +1330,8 @@ func (a *Adapter) handleItemAncestors(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if libraryID > 0 {
-		if home, hErr := a.catalog.Home(r.Context(), access, 1); hErr == nil {
-			for _, v := range home.Views {
+		if views, hErr := a.catalog.ListLibraries(r.Context(), access); hErr == nil {
+			for _, v := range views {
 				if v.ID == libraryID {
 					ancestors = append(ancestors, baseItemDto{
 						Name:           v.Name,
@@ -1805,12 +1805,12 @@ func (a *Adapter) handleItemsFilters(w http.ResponseWriter, r *http.Request) {
 	if parentID > 0 {
 		libIDs = []int64{parentID}
 	} else {
-		home, err := a.catalog.Home(r.Context(), access, 1)
+		views, err := a.catalog.ListLibraries(r.Context(), access)
 		if err != nil {
 			writeCatalogError(w, err)
 			return
 		}
-		for _, v := range home.Views {
+		for _, v := range views {
 			libIDs = append(libIDs, v.ID)
 		}
 	}
@@ -1978,11 +1978,11 @@ func (a *Adapter) isAccessibleLibrary(ctx context.Context, access catalog.UserAc
 			return false
 		}
 	}
-	home, err := a.catalog.Home(ctx, access, 1)
+	views, err := a.catalog.ListLibraries(ctx, access)
 	if err != nil {
 		return false
 	}
-	for _, v := range home.Views {
+	for _, v := range views {
 		if v.ID == id {
 			return true
 		}

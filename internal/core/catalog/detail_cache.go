@@ -146,6 +146,35 @@ func (c *detailCache) Get(itemID int64) (*ItemDetail, bool) {
 	return cloneItemDetail(immutable), true
 }
 
+// GetSummary returns a lightweight copy of the cached ItemSummary without
+// deep-cloning versions, assets, streams, entities, or markers. Used by hot
+// playback progress/heartbeat RBAC checks to avoid PostgreSQL round trips.
+func (c *detailCache) GetSummary(itemID int64) (ItemSummary, bool) {
+	if c == nil || itemID <= 0 {
+		return ItemSummary{}, false
+	}
+	now := c.now()
+	sh := c.shard(itemID)
+	sh.mu.Lock()
+	ent, ok := sh.items[itemID]
+	if !ok {
+		sh.mu.Unlock()
+		return ItemSummary{}, false
+	}
+	if c.ttl > 0 && now.Sub(ent.storedAt) >= c.ttl {
+		delete(sh.items, itemID)
+		sh.lru.Remove(ent.elem)
+		c.estBytes.Add(-ent.estBytes)
+		sh.mu.Unlock()
+		return ItemSummary{}, false
+	}
+	ent.lastAccessNano = now.UnixNano()
+	sh.lru.MoveToFront(ent.elem)
+	summary := ent.detail.ItemSummary
+	sh.mu.Unlock()
+	return summary, true
+}
+
 func (c *detailCache) Set(detail *ItemDetail) {
 	c.setInternal(detail, 0, false, false)
 }

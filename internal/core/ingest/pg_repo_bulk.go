@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/kernel/textfold"
 )
 
 type bulkCatalogItem struct {
@@ -44,9 +46,6 @@ func canUseFlatMovieBulkUpsert(assets []ScannedAsset) bool {
 		if a.Parsed.Kind != ItemKindMovie || a.Parsed.CanonicalKey == "" {
 			return false
 		}
-		if len(a.Facts.Chapters) > 0 || len(a.SidecarSubtitles) > 0 {
-			return false
-		}
 		if _, dup := seenKeys[a.Parsed.CanonicalKey]; dup {
 			return false
 		}
@@ -76,9 +75,6 @@ func canUseTVEpisodeBulkUpsert(assets []ScannedAsset) bool {
 			return false
 		}
 		if a.Parsed.EndEpisodeNumber > a.Parsed.EpisodeNumber {
-			return false
-		}
-		if len(a.Facts.Chapters) > 0 || len(a.SidecarSubtitles) > 0 {
 			return false
 		}
 		if _, dup := seenKeys[a.Parsed.CanonicalKey]; dup {
@@ -410,7 +406,24 @@ func (r *PGRepository) upsertTVEpisodeBatchBulk(
 		return nil, err
 	}
 
-	// 6. Shared bulk media_versions, media_assets, and media_streams persistence.
+	// 6. Refresh container_item_counts for affected seasons and series in canonical order.
+	containerIDs := make([]int64, 0, len(seriesIDs)+len(seasonIDs))
+	for _, id := range seriesIDs {
+		if id > 0 {
+			containerIDs = append(containerIDs, id)
+		}
+	}
+	for _, id := range seasonIDs {
+		if id > 0 {
+			containerIDs = append(containerIDs, id)
+		}
+	}
+	if err := r.refreshContainerItemCountsTx(ctx, tx, containerIDs); err != nil {
+		return nil, err
+	}
+
+	// 7. Shared bulk media_versions, media_assets, media_streams (incl. sidecar subs),
+	//    and media_markers (container chapters) persistence.
 	itemIDs := make([]int64, len(assets))
 	for i, a := range assets {
 		itemIDs[i] = epIDsByKey[a.Parsed.CanonicalKey]
@@ -445,6 +458,7 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 	titles := make([]string, n)
 	sortTitles := make([]string, n)
 	years := make([]*int16, n)
+	searchTexts := make([]string, n)
 	for i, it := range items {
 		title := it.Title
 		if title == "" {
@@ -461,19 +475,21 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 			y := it.ReleaseYear
 			years[i] = &y
 		}
+		searchTexts[i] = buildIngestSearchText(title, it.ReleaseYear)
 	}
 
 	rows, err := tx.Query(ctx, `
-		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
-		SELECT $1, $2, ck, t, st, ry
-		FROM unnest($3::text[], $4::text[], $5::text[], $6::smallint[]) AS u(ck, t, st, ry)
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year, search_text)
+		SELECT $1, $2, ck, t, st, ry, stxt
+		FROM unnest($3::text[], $4::text[], $5::text[], $6::smallint[], $7::text[]) AS u(ck, t, st, ry, stxt)
 		ON CONFLICT (library_id, canonical_key) DO UPDATE SET
 			title        = COALESCE(NULLIF(catalog_items.title, ''), EXCLUDED.title),
 			sort_title   = COALESCE(NULLIF(catalog_items.sort_title, ''), EXCLUDED.sort_title),
 			release_year = COALESCE(catalog_items.release_year, EXCLUDED.release_year),
+			search_text  = CASE WHEN catalog_items.search_text = '' THEN EXCLUDED.search_text ELSE catalog_items.search_text END,
 			updated_at   = now()
 		RETURNING canonical_key, id`,
-		libraryID, kind, canonicalKeys, titles, sortTitles, years,
+		libraryID, kind, canonicalKeys, titles, sortTitles, years, searchTexts,
 	)
 	if err != nil {
 		return nil, err
@@ -907,10 +923,10 @@ func (r *PGRepository) bulkPersistMediaForItems(
 		}
 	}
 
-	// 3. Bulk replace media_streams (DELETE + UNNEST INSERT).
+	// 3. Bulk replace media_streams (embedded + external sidecar subtitles).
 	cols, allAssetIDs, anyUpdated := buildBulkMediaStreamColumns(assets, assetIDByPath, revByPath)
+	sort.Slice(allAssetIDs, func(i, j int) bool { return allAssetIDs[i] < allAssetIDs[j] })
 	if len(cols.assetIDs) > 0 || anyUpdated {
-		sort.Slice(allAssetIDs, func(i, j int) bool { return allAssetIDs[i] < allAssetIDs[j] })
 		if _, err := tx.Exec(ctx, `DELETE FROM media_streams WHERE asset_id = ANY($1::bigint[])`, allAssetIDs); err != nil {
 			return nil, err
 		}
@@ -922,17 +938,43 @@ func (r *PGRepository) bulkPersistMediaForItems(
 				width, height, is_interlaced, color_space, color_transfer, dv_profile, channels,
 				channel_layout, sample_rate, language, title, is_default, is_forced, is_external, blob_key
 			)
-			SELECT aid, idx, k, c, pr, bd, chm, w, h, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, false, ''
+			SELECT aid, idx, k, c, pr, bd, chm, w, h, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, ext, ''
 			FROM unnest(
 				$1::bigint[], $2::integer[], $3::text[], $4::text[], $5::text[],
 				$6::smallint[], $7::text[], $8::integer[], $9::integer[], $10::boolean[],
 				$11::text[], $12::text[], $13::smallint[], $14::smallint[], $15::text[],
-				$16::integer[], $17::text[], $18::text[], $19::boolean[], $20::boolean[]
-			) AS u(aid, idx, k, c, pr, bd, chm, w, h, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc)`,
+				$16::integer[], $17::text[], $18::text[], $19::boolean[], $20::boolean[], $21::boolean[]
+			) AS u(aid, idx, k, c, pr, bd, chm, w, h, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, ext)`,
 			cols.assetIDs, cols.indices, cols.kinds, cols.codecs, cols.profiles, cols.bitDepths, cols.chromas,
 			cols.widths, cols.heights, cols.interlaced, cols.colorSpaces, cols.colorTransfers, cols.dvProfiles,
 			cols.channels, cols.channelLayouts, cols.sampleRates, cols.languages, cols.titles,
-			cols.isDefaults, cols.isForced,
+			cols.isDefaults, cols.isForced, cols.isExternal,
+		); err != nil {
+			return nil, err
+		}
+	}
+
+	// 4. Bulk replace container chapter markers (media_markers).
+	chapCols := buildBulkChapterColumns(assets, assetIDByPath)
+	if len(chapCols.assetIDs) > 0 || anyUpdated {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM media_markers
+			WHERE asset_id = ANY($1::bigint[]) AND kind = 'chapter' AND source = 'container'`,
+			allAssetIDs,
+		); err != nil {
+			return nil, err
+		}
+	}
+	if len(chapCols.assetIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+			SELECT aid, 'chapter', sms, ems, ttl, 'container'
+			FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::text[]) AS u(aid, sms, ems, ttl)
+			ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+				end_ms = EXCLUDED.end_ms,
+				title  = EXCLUDED.title,
+				source = EXCLUDED.source`,
+			chapCols.assetIDs, chapCols.startMS, chapCols.endMS, chapCols.titles,
 		); err != nil {
 			return nil, err
 		}
@@ -972,6 +1014,7 @@ type bulkMediaStreamColumns struct {
 	titles         []string
 	isDefaults     []bool
 	isForced       []bool
+	isExternal     []bool
 }
 
 func buildBulkMediaStreamColumns(
@@ -988,10 +1031,11 @@ func buildBulkMediaStreamColumns(
 		if revByPath[a.RelPath] > 1 {
 			anyUpdated = true
 		}
-		if len(a.Facts.Streams) == 0 {
+		if len(a.Facts.Streams) == 0 && len(a.SidecarSubtitles) == 0 {
 			continue
 		}
 		seenIdxPos := make(map[int]int, len(a.Facts.Streams))
+		maxIdx := -1
 		for si, st := range a.Facts.Streams {
 			if st.Kind != "video" && st.Kind != "audio" && st.Kind != "subtitle" {
 				continue
@@ -999,6 +1043,9 @@ func buildBulkMediaStreamColumns(
 			idx := st.Index
 			if idx < 0 {
 				idx = si
+			}
+			if idx > maxIdx {
+				maxIdx = idx
 			}
 			codec := st.Codec
 			if codec == "" {
@@ -1023,6 +1070,7 @@ func buildBulkMediaStreamColumns(
 				cols.titles[pos] = st.Title
 				cols.isDefaults[pos] = st.IsDefault
 				cols.isForced[pos] = st.IsForced
+				cols.isExternal[pos] = false
 				continue
 			}
 			seenIdxPos[idx] = len(cols.assetIDs)
@@ -1046,7 +1094,169 @@ func buildBulkMediaStreamColumns(
 			cols.titles = append(cols.titles, st.Title)
 			cols.isDefaults = append(cols.isDefaults, st.IsDefault)
 			cols.isForced = append(cols.isForced, st.IsForced)
+			cols.isExternal = append(cols.isExternal, false)
+		}
+		nextExternalIdx := maxIdx + 1
+		for _, subPath := range a.SidecarSubtitles {
+			info, ok := ParseSubtitleSidecar(a.RelPath, subPath)
+			if !ok {
+				continue
+			}
+			cols.assetIDs = append(cols.assetIDs, aid)
+			cols.indices = append(cols.indices, nextExternalIdx)
+			cols.kinds = append(cols.kinds, "subtitle")
+			cols.codecs = append(cols.codecs, info.Codec)
+			cols.profiles = append(cols.profiles, "")
+			cols.bitDepths = append(cols.bitDepths, 0)
+			cols.chromas = append(cols.chromas, "")
+			cols.widths = append(cols.widths, 0)
+			cols.heights = append(cols.heights, 0)
+			cols.interlaced = append(cols.interlaced, false)
+			cols.colorSpaces = append(cols.colorSpaces, "")
+			cols.colorTransfers = append(cols.colorTransfers, "")
+			cols.dvProfiles = append(cols.dvProfiles, 0)
+			cols.channels = append(cols.channels, 0)
+			cols.channelLayouts = append(cols.channelLayouts, "")
+			cols.sampleRates = append(cols.sampleRates, 0)
+			cols.languages = append(cols.languages, info.Language)
+			cols.titles = append(cols.titles, info.Title)
+			cols.isDefaults = append(cols.isDefaults, info.IsDefault)
+			cols.isForced = append(cols.isForced, info.IsForced)
+			cols.isExternal = append(cols.isExternal, true)
+			nextExternalIdx++
 		}
 	}
 	return cols, allAssetIDs, anyUpdated
+}
+
+type bulkChapterColumns struct {
+	assetIDs []int64
+	startMS  []int64
+	endMS    []int64
+	titles   []string
+}
+
+func buildBulkChapterColumns(assets []ScannedAsset, assetIDByPath map[string]int64) bulkChapterColumns {
+	type chapRow struct {
+		assetID int64
+		startMS int64
+		endMS   int64
+		title   string
+	}
+	type chapKey struct {
+		assetID int64
+		startMS int64
+	}
+	var rows []chapRow
+	seen := make(map[chapKey]int)
+	for _, a := range assets {
+		if len(a.Facts.Chapters) == 0 {
+			continue
+		}
+		aid := assetIDByPath[a.RelPath]
+		if aid <= 0 {
+			continue
+		}
+		for _, ch := range a.Facts.Chapters {
+			s := max(ch.StartMS, int64(0))
+			e := max(ch.EndMS, s)
+			k := chapKey{assetID: aid, startMS: s}
+			if idx, dup := seen[k]; dup {
+				rows[idx].endMS = e
+				rows[idx].title = ch.Title
+				continue
+			}
+			seen[k] = len(rows)
+			rows = append(rows, chapRow{assetID: aid, startMS: s, endMS: e, title: ch.Title})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].assetID != rows[j].assetID {
+			return rows[i].assetID < rows[j].assetID
+		}
+		return rows[i].startMS < rows[j].startMS
+	})
+	cols := bulkChapterColumns{
+		assetIDs: make([]int64, len(rows)),
+		startMS:  make([]int64, len(rows)),
+		endMS:    make([]int64, len(rows)),
+		titles:   make([]string, len(rows)),
+	}
+	for i, r := range rows {
+		cols.assetIDs[i] = r.assetID
+		cols.startMS[i] = r.startMS
+		cols.endMS[i] = r.endMS
+		cols.titles[i] = r.title
+	}
+	return cols
+}
+
+func buildIngestSearchText(title string, year int16) string {
+	if year > 0 {
+		return textfold.NormalizeSearchText(title + " " + strconv.Itoa(int(year)))
+	}
+	return textfold.NormalizeSearchText(title)
+}
+
+func (r *PGRepository) refreshContainerItemCountsTx(ctx context.Context, tx pgx.Tx, rawContainerIDs []int64) error {
+	if len(rawContainerIDs) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(rawContainerIDs))
+	ids := make([]int64, 0, len(rawContainerIDs))
+	for _, id := range rawContainerIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	_, err := tx.Exec(ctx, `
+		WITH target_ids AS (
+			SELECT DISTINCT cid FROM unnest($1::bigint[]) AS cid
+		),
+		edges AS (
+			SELECT co.parent_id AS container_id, co.scheme, co.item_id
+			FROM catalog_orderings co
+			JOIN target_ids t ON t.cid = co.parent_id
+			JOIN catalog_items ci ON ci.id = co.item_id
+			WHERE ci.deleted_at IS NULL
+			  AND ci.kind IN ('movie', 'episode', 'track', 'other')
+			UNION
+			SELECT co.series_id AS container_id, co.scheme, co.item_id
+			FROM catalog_orderings co
+			JOIN target_ids t ON t.cid = co.series_id
+			JOIN catalog_items ci ON ci.id = co.item_id
+			WHERE ci.deleted_at IS NULL
+			  AND ci.kind IN ('movie', 'episode', 'track', 'other')
+		),
+		agg AS (
+			SELECT
+				e.container_id,
+				e.scheme,
+				COUNT(e.item_id)::integer AS total_count,
+				COALESCE(MAX(COALESCE(ci.parental_rating, 0)), 0)::smallint AS max_parental_rating
+			FROM edges e
+			JOIN catalog_items ci ON ci.id = e.item_id
+			GROUP BY e.container_id, e.scheme
+			ORDER BY e.container_id ASC, e.scheme ASC
+		)
+		INSERT INTO container_item_counts (container_id, scheme, total_count, max_parental_rating, updated_at)
+		SELECT container_id, scheme, total_count, max_parental_rating, now()
+		FROM agg
+		ON CONFLICT (container_id, scheme) DO UPDATE SET
+			total_count         = EXCLUDED.total_count,
+			max_parental_rating = EXCLUDED.max_parental_rating,
+			updated_at          = now()`,
+		ids,
+	)
+	return err
 }

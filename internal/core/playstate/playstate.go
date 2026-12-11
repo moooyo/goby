@@ -978,6 +978,49 @@ const (
 			updated_at = now()
 		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
 
+	pgApplySparseContainerDeltaSQL = `
+		WITH ancestors AS (
+			SELECT DISTINCT container_id, scheme
+			FROM (
+				SELECT co.parent_id AS container_id, co.scheme
+				FROM catalog_orderings co
+				WHERE co.item_id = $2::bigint
+				  AND co.parent_id IS NOT NULL
+				UNION
+				SELECT co.series_id AS container_id, co.scheme
+				FROM catalog_orderings co
+				WHERE co.item_id = $2::bigint
+				  AND co.series_id IS NOT NULL
+			) a
+			JOIN catalog_items item_ci
+			  ON item_ci.id = $2::bigint
+			 AND item_ci.deleted_at IS NULL
+			 AND item_ci.kind IN ('movie', 'episode', 'track', 'other')
+			JOIN catalog_items ci
+			  ON ci.id = a.container_id
+			 AND ci.deleted_at IS NULL
+			ORDER BY container_id ASC, scheme ASC
+		)
+		INSERT INTO user_container_state (
+			user_id, container_id, scheme, watched_count, last_played_at, updated_at
+		)
+		SELECT
+			$1::bigint,
+			a.container_id,
+			a.scheme,
+			GREATEST(0, $3::integer),
+			$4::timestamptz,
+			now()
+		FROM ancestors a
+		WHERE $3::integer <> 0 OR $4::timestamptz IS NOT NULL
+		ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET
+			watched_count  = GREATEST(0, user_container_state.watched_count + $3::integer),
+			last_played_at = GREATEST(
+				COALESCE(user_container_state.last_played_at, '-infinity'::timestamptz),
+				COALESCE(EXCLUDED.last_played_at, '-infinity'::timestamptz)
+			),
+			updated_at     = now()`
+
 	pgRefreshContainerRollupsSQL = `
 		WITH affected_containers AS (
 			SELECT DISTINCT ancestors.container_id, ancestors.scheme
@@ -1015,9 +1058,7 @@ const (
 				$1::bigint AS user_id,
 				ac.container_id,
 				ac.scheme,
-				COUNT(cc.item_id)::integer AS total_count,
 				COUNT(cc.item_id) FILTER (WHERE COALESCE(uis.watched, FALSE))::integer AS watched_count,
-				COUNT(cc.item_id) FILTER (WHERE NOT COALESCE(uis.watched, FALSE))::integer AS unplayed_count,
 				MAX(uis.last_played_at) AS last_played_at
 			FROM affected_containers ac
 			LEFT JOIN container_children cc
@@ -1027,17 +1068,16 @@ const (
 			  ON uis.user_id = $1::bigint
 			 AND uis.item_id = cc.item_id
 			GROUP BY ac.container_id, ac.scheme
+			ORDER BY ac.container_id ASC, ac.scheme ASC
 		)
-		INSERT INTO user_container_rollup (
-			user_id, container_id, scheme, total_count, watched_count, unplayed_count, last_played_at, updated_at
+		INSERT INTO user_container_state (
+			user_id, container_id, scheme, watched_count, last_played_at, updated_at
 		)
 		SELECT
-			user_id, container_id, scheme, total_count, watched_count, unplayed_count, last_played_at, now()
+			user_id, container_id, scheme, watched_count, last_played_at, now()
 		FROM rollup
 		ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET
-			total_count    = EXCLUDED.total_count,
 			watched_count  = EXCLUDED.watched_count,
-			unplayed_count = EXCLUDED.unplayed_count,
 			last_played_at = EXCLUDED.last_played_at,
 			updated_at     = now()`
 
@@ -1102,29 +1142,55 @@ func (p *PGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
 
 // UpsertProgressBatch persists coalesced playback position heartbeats via bulk UNNEST
 // without ever modifying watched, favorite, or play_count columns. Deleted or merged
-// item_ids are silently skipped via INNER JOIN catalog_items so one stale item never
-// poisons the entire flush batch with FK violation 23503.
+// UpsertProgressBatch persists coalesced playback position deltas in canonical
+// (user_id ASC, item_id ASC) lock order across 500-row UNNEST chunks to prevent
+// PostgreSQL 40P01 deadlocks and oversized statements. Unknown item_ids are
+// silently skipped via INNER JOIN catalog_items.
 func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelta) error {
 	if len(deltas) == 0 {
 		return nil
 	}
-	userIDs := make([]int64, len(deltas))
-	itemIDs := make([]int64, len(deltas))
-	posMS := make([]int64, len(deltas))
-	lastPlayed := make([]*time.Time, len(deltas))
-	for i, d := range deltas {
-		userIDs[i] = d.UserID
-		itemIDs[i] = d.ItemID
-		posMS[i] = max(d.PositionMS, 0)
-		if d.LastPlayedUnix > 0 {
-			ts := time.UnixMilli(d.LastPlayedUnix).UTC()
-			lastPlayed[i] = &ts
+	ordered := slices.Clone(deltas)
+	slices.SortFunc(ordered, func(a, b ProgressDelta) int {
+		if a.UserID != b.UserID {
+			if a.UserID < b.UserID {
+				return -1
+			}
+			return 1
+		}
+		if a.ItemID < b.ItemID {
+			return -1
+		}
+		if a.ItemID > b.ItemID {
+			return 1
+		}
+		return 0
+	})
+
+	const chunkSize = 500
+	for start := 0; start < len(ordered); start += chunkSize {
+		end := min(start+chunkSize, len(ordered))
+		chunk := ordered[start:end]
+		userIDs := make([]int64, len(chunk))
+		itemIDs := make([]int64, len(chunk))
+		posMS := make([]int64, len(chunk))
+		lastPlayed := make([]*time.Time, len(chunk))
+		for i, d := range chunk {
+			userIDs[i] = d.UserID
+			itemIDs[i] = d.ItemID
+			posMS[i] = max(d.PositionMS, 0)
+			if d.LastPlayedUnix > 0 {
+				ts := time.UnixMilli(d.LastPlayedUnix).UTC()
+				lastPlayed[i] = &ts
+			}
+		}
+		if _, err := p.pool.Exec(ctx, pgUpsertProgressBatchSQL,
+			userIDs, itemIDs, posMS, lastPlayed,
+		); err != nil {
+			return err
 		}
 	}
-	_, err := p.pool.Exec(ctx, pgUpsertProgressBatchSQL,
-		userIDs, itemIDs, posMS, lastPlayed,
-	)
-	return err
+	return nil
 }
 
 func (p *PGStore) SetFavoriteState(ctx context.Context, userID, itemID int64, favorite bool, updatedAt time.Time) (ItemState, error) {
@@ -1177,6 +1243,45 @@ func (p *PGStore) RecordPlaybackEvent(ctx context.Context, ev PlaybackEvent) err
 	return err
 }
 
+func readOldWatchedForUpdate(ctx context.Context, tx pgx.Tx, userID, itemID int64) (bool, error) {
+	var oldWatched bool
+	err := tx.QueryRow(ctx, `SELECT watched FROM user_item_state WHERE user_id = $1 AND item_id = $2 FOR UPDATE`, userID, itemID).Scan(&oldWatched)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return oldWatched, nil
+}
+
+func applySparseContainerDeltaExec(ctx context.Context, exec pgExecer, userID, itemID int64, delta int, lastPlayed *time.Time) error {
+	if userID <= 0 || itemID <= 0 || (delta == 0 && lastPlayed == nil) {
+		return nil
+	}
+	_, err := exec.Exec(ctx, pgApplySparseContainerDeltaSQL, userID, itemID, delta, lastPlayed)
+	return err
+}
+
+func lastPlayedTimePtr(unixMS int64) *time.Time {
+	if unixMS <= 0 {
+		return nil
+	}
+	ts := time.UnixMilli(unixMS).UTC()
+	return &ts
+}
+
+func watchedDelta(oldWatched, newWatched bool) int {
+	switch {
+	case !oldWatched && newWatched:
+		return 1
+	case oldWatched && !newWatched:
+		return -1
+	default:
+		return 0
+	}
+}
+
 func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error) {
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
@@ -1186,6 +1291,11 @@ func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, wat
 		return ItemState{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	oldWatched, err := readOldWatchedForUpdate(ctx, tx, userID, itemID)
+	if err != nil {
+		return ItemState{}, err
+	}
 
 	sqlStmt := pgSetWatchedFalseSQL
 	eventKind := "unwatched"
@@ -1197,7 +1307,7 @@ func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, wat
 	if err != nil {
 		return ItemState{}, err
 	}
-	if err := refreshContainerRollupsExec(ctx, tx, userID, []int64{itemID}); err != nil {
+	if err := applySparseContainerDeltaExec(ctx, tx, userID, itemID, watchedDelta(oldWatched, st.Watched), lastPlayedTimePtr(st.LastPlayedUnix)); err != nil {
 		return ItemState{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -1232,11 +1342,15 @@ func (p *PGStore) RecordStoppedState(ctx context.Context, userID, itemID, positi
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 
+		oldWatched, oErr := readOldWatchedForUpdate(ctx, tx, userID, itemID)
+		if oErr != nil {
+			return ItemState{}, oErr
+		}
 		st, err = scanItemState(tx.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, updatedAt.UTC()))
 		if err != nil {
 			return ItemState{}, err
 		}
-		if err := refreshContainerRollupsExec(ctx, tx, userID, []int64{itemID}); err != nil {
+		if err := applySparseContainerDeltaExec(ctx, tx, userID, itemID, watchedDelta(oldWatched, st.Watched), lastPlayedTimePtr(st.LastPlayedUnix)); err != nil {
 			return ItemState{}, err
 		}
 		if err := tx.Commit(ctx); err != nil {

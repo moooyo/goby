@@ -386,6 +386,202 @@ func overlayFallbackItemState(it *ItemSummary, states map[int64]UserItemSummary)
 	it.UserState = st
 }
 
+// UserItemStatePointLoader is an optional Repository capability that loads
+// live UserItemSummary records strictly for the requested itemIDs instead of
+// scanning a user's entire watch history.
+type UserItemStatePointLoader interface {
+	LoadUserItemStates(ctx context.Context, userID int64, itemIDs []int64) (map[int64]UserItemSummary, error)
+}
+
+// ListLibraries returns the libraries visible to access from the in-memory
+// library cache (zero PostgreSQL round trips on warm reads).
+func (s *Service) ListLibraries(ctx context.Context, access UserAccess) ([]LibraryView, error) {
+	if s.pgDirect {
+		libs, err := s.getLibrariesPG(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]LibraryView, 0, len(libs))
+		for _, lib := range libs {
+			if access.AllowsLibrary(lib.ID) {
+				out = append(out, lib)
+			}
+		}
+		return out, nil
+	}
+	shards := s.index.snapshotShards()
+	if len(shards) > 0 {
+		out := make([]LibraryView, 0, len(shards))
+		for _, sh := range shards {
+			if access.AllowsLibrary(sh.library.ID) {
+				out = append(out, sh.library)
+			}
+		}
+		return out, nil
+	}
+	if s.repo == nil {
+		return nil, nil
+	}
+	libs, err := s.repo.ListLibraries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]LibraryView, 0, len(libs))
+	for _, lib := range libs {
+		if access.AllowsLibrary(lib.ID) {
+			out = append(out, lib)
+		}
+	}
+	return out, nil
+}
+
+// HomeSectionRepository is an optional Repository capability allowing Emby and
+// Native callers that need only one home shelf (Resume, NextUp, or Latest) to
+// execute a single targeted SQL query instead of all three home queries.
+type HomeSectionRepository interface {
+	QueryHomeResume(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error)
+	QueryHomeNextUp(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error)
+	QueryHomeLatest(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error)
+}
+
+// HomeResume returns only the user's in-progress Resume shelf.
+func (s *Service) HomeResume(ctx context.Context, access UserAccess, limit int) ([]ItemSummary, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if s.pgDirect {
+		if secRepo, ok := s.repo.(HomeSectionRepository); ok {
+			libs, err := s.ListLibraries(ctx, access)
+			if err != nil || len(libs) == 0 {
+				return nil, err
+			}
+			libIDs := make([]int64, len(libs))
+			for i, l := range libs {
+				libIDs[i] = l.ID
+			}
+			items, err := secRepo.QueryHomeResume(ctx, access, libIDs, limit)
+			if err != nil {
+				return nil, err
+			}
+			deltas := s.index.getWriteThroughDeltas(access.UserID)
+			if len(deltas) > 0 {
+				seen := make(map[int64]struct{}, len(items))
+				filtered := items[:0]
+				for _, it := range items {
+					if d, ok := deltas[it.ID]; ok {
+						applyWriteThroughDelta(&it, d)
+						if it.UserState.Watched || it.UserState.PositionMS == 0 {
+							continue
+						}
+					}
+					seen[it.ID] = struct{}{}
+					filtered = append(filtered, it)
+				}
+				items = filtered
+				for itemID, d := range deltas {
+					if _, already := seen[itemID]; already {
+						continue
+					}
+					if d.state.PositionMS <= 0 || (!d.progressOnly && d.state.Watched) {
+						continue
+					}
+					it, gErr := s.GetItemStaticSummary(ctx, access, itemID)
+					if gErr != nil || !it.Kind.IsPlayable() {
+						continue
+					}
+					applyWriteThroughDelta(&it, d)
+					if it.UserState.PositionMS > 0 && !it.UserState.Watched {
+						items = append(items, it)
+					}
+				}
+				sortResume(items)
+				if len(items) > limit {
+					items = items[:limit]
+				}
+			}
+			return items, nil
+		}
+	}
+	home, err := s.Home(ctx, access, limit)
+	if err != nil {
+		return nil, err
+	}
+	return home.Resume, nil
+}
+
+// HomeNextUp returns only the user's NextUp episodes shelf.
+func (s *Service) HomeNextUp(ctx context.Context, access UserAccess, limit int) ([]ItemSummary, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if s.pgDirect {
+		if secRepo, ok := s.repo.(HomeSectionRepository); ok {
+			libs, err := s.ListLibraries(ctx, access)
+			if err != nil || len(libs) == 0 {
+				return nil, err
+			}
+			libIDs := make([]int64, len(libs))
+			for i, l := range libs {
+				libIDs[i] = l.ID
+			}
+			items, err := secRepo.QueryHomeNextUp(ctx, access, libIDs, limit)
+			if err != nil {
+				return nil, err
+			}
+			deltas := s.index.getWriteThroughDeltas(access.UserID)
+			if len(deltas) > 0 && len(items) > 0 {
+				filtered := items[:0]
+				for _, it := range items {
+					if d, ok := deltas[it.ID]; ok {
+						applyWriteThroughDelta(&it, d)
+						if it.UserState.Watched || it.UserState.PositionMS > 0 {
+							continue
+						}
+					}
+					filtered = append(filtered, it)
+				}
+				items = filtered
+			}
+			return items, nil
+		}
+	}
+	home, err := s.Home(ctx, access, limit)
+	if err != nil {
+		return nil, err
+	}
+	return home.NextUp, nil
+}
+
+// HomeLatest returns only the Latest added items shelf.
+func (s *Service) HomeLatest(ctx context.Context, access UserAccess, limit int) ([]ItemSummary, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if s.pgDirect {
+		if secRepo, ok := s.repo.(HomeSectionRepository); ok {
+			libs, err := s.ListLibraries(ctx, access)
+			if err != nil || len(libs) == 0 {
+				return nil, err
+			}
+			libIDs := make([]int64, len(libs))
+			for i, l := range libs {
+				libIDs[i] = l.ID
+			}
+			items, err := secRepo.QueryHomeLatest(ctx, access, libIDs, limit)
+			if err != nil {
+				return nil, err
+			}
+			s.overlayWriteThroughList(access.UserID, items)
+			return items, nil
+		}
+	}
+	home, err := s.Home(ctx, access, limit)
+	if err != nil {
+		return nil, err
+	}
+	return home.Latest, nil
+}
+
 // Home aggregates Views, Resume, NextUp, and Latest for the authenticated user.
 func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeResult, error) {
 	if limit <= 0 {
@@ -440,23 +636,22 @@ func (s *Service) homePG(ctx context.Context, access UserAccess, limit int) (Hom
 		}
 		res.Resume = filteredResume
 
-		// Promote in-flight write-through in-progress items not yet flushed to PG.
-		if ddRepo, ok := s.repo.(DrillDownFallbackRepository); ok {
-			for itemID, d := range deltas {
-				if _, already := seenResume[itemID]; already {
-					continue
-				}
-				if d.state.PositionMS <= 0 || (!d.progressOnly && d.state.Watched) {
-					continue
-				}
-				it, err := ddRepo.QueryItemSummaryFallback(ctx, access, itemID)
-				if err != nil || !it.Kind.IsPlayable() {
-					continue
-				}
-				applyWriteThroughDelta(&it, d)
-				if it.UserState.PositionMS > 0 && !it.UserState.Watched {
-					res.Resume = append(res.Resume, it)
-				}
+		// Promote in-flight write-through in-progress items not yet flushed to PG
+		// via detailCache-backed GetItemSummary (zero DB RTTs on warm items).
+		for itemID, d := range deltas {
+			if _, already := seenResume[itemID]; already {
+				continue
+			}
+			if d.state.PositionMS <= 0 || (!d.progressOnly && d.state.Watched) {
+				continue
+			}
+			it, err := s.GetItemSummary(ctx, access, itemID)
+			if err != nil || !it.Kind.IsPlayable() {
+				continue
+			}
+			applyWriteThroughDelta(&it, d)
+			if it.UserState.PositionMS > 0 && !it.UserState.Watched {
+				res.Resume = append(res.Resume, it)
 			}
 		}
 		sortResume(res.Resume)
@@ -901,6 +1096,37 @@ func (s *Service) SeriesDrillDown(ctx context.Context, access UserAccess, series
 }
 
 // GetItemSummary returns a single item's compact summary with live UserState.
+// GetItemStaticSummary returns the static ItemSummary (for RBAC and DurationMS
+// checks on high-frequency playback heartbeats/stops) directly from detailCache
+// with zero PostgreSQL round trips on warm items, without loading UserState.
+func (s *Service) GetItemStaticSummary(ctx context.Context, access UserAccess, itemID int64) (ItemSummary, error) {
+	if itemID <= 0 {
+		return ItemSummary{}, ErrNotFound
+	}
+	if s.pgDirect {
+		if s.detailCache != nil {
+			if cached, ok := s.detailCache.GetSummary(itemID); ok {
+				if !access.AllowsItem(&cached) || !access.AllowsTags(cached.Tags) {
+					return ItemSummary{}, ErrForbidden
+				}
+				return cached, nil
+			}
+			if s.repo != nil {
+				loaded, err := s.loadDetailSingleflight(ctx, itemID)
+				if err != nil {
+					return ItemSummary{}, err
+				}
+				it := loaded.ItemSummary
+				if !access.AllowsItem(&it) || !access.AllowsTags(it.Tags) {
+					return ItemSummary{}, ErrForbidden
+				}
+				return it, nil
+			}
+		}
+	}
+	return s.GetItemSummary(ctx, access, itemID)
+}
+
 func (s *Service) GetItemSummary(ctx context.Context, access UserAccess, itemID int64) (ItemSummary, error) {
 	if itemID <= 0 {
 		return ItemSummary{}, ErrNotFound
@@ -1188,15 +1414,38 @@ func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64
 		return nil, ErrForbidden
 	}
 
+	if s.pgDirect {
+		if access.UserID != 0 {
+			if ptLoader, ok := s.repo.(UserItemStatePointLoader); ok {
+				states, err := ptLoader.LoadUserItemStates(ctx, access.UserID, []int64{itemID})
+				if err != nil {
+					return nil, err
+				}
+				if st, ok := states[itemID]; ok {
+					detail.UserState = st
+				}
+				s.overlayWriteThroughItem(access.UserID, &detail.ItemSummary)
+				return detail, nil
+			}
+			states, err := s.hydrateUser(ctx, access.UserID)
+			if err != nil {
+				return nil, err
+			}
+			if st, ok := states[itemID]; ok {
+				detail.UserState = st
+			}
+		}
+		s.overlayWriteThroughItem(access.UserID, &detail.ItemSummary)
+		return detail, nil
+	}
+
 	states, err := s.hydrateUser(ctx, access.UserID)
 	if err != nil {
 		return nil, err
 	}
-	if !s.pgDirect {
-		if sh, _, found := s.index.findItemSnapshot(itemID); found {
-			detail.UserState = hydrateMemItemState(sh, &detail.ItemSummary, states, access)
-			return detail, nil
-		}
+	if sh, _, found := s.index.findItemSnapshot(itemID); found {
+		detail.UserState = hydrateMemItemState(sh, &detail.ItemSummary, states, access)
+		return detail, nil
 	}
 	if st, ok := states[itemID]; ok {
 		detail.UserState = st
@@ -1361,7 +1610,19 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 	var states map[int64]UserItemSummary
 	if access.UserID != 0 && len(raw) > 0 {
 		var err error
-		states, err = s.hydrateUser(ctx, access.UserID)
+		if s.pgDirect {
+			if ptLoader, ok := s.repo.(UserItemStatePointLoader); ok {
+				ids := make([]int64, 0, len(raw))
+				for id := range raw {
+					ids = append(ids, id)
+				}
+				states, err = ptLoader.LoadUserItemStates(ctx, access.UserID, ids)
+			} else {
+				states, err = s.hydrateUser(ctx, access.UserID)
+			}
+		} else {
+			states, err = s.hydrateUser(ctx, access.UserID)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1379,6 +1640,9 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 		}
 		if st, ok := states[id]; ok {
 			det.UserState = st
+		}
+		if s.pgDirect {
+			s.overlayWriteThroughItem(access.UserID, &det.ItemSummary)
 		}
 		out[id] = *det
 	}

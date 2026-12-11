@@ -762,6 +762,127 @@ func TestProbeInterlacedMP4AndMKV(t *testing.T) {
 	})
 }
 
+func TestProbeMP4NeroCHPLChaptersAndTrefFilter(t *testing.T) {
+	avcc := buildTestH264AVCC(1920, 1080, 1)
+	ftypPayload := append([]byte("isom"), 0, 0, 0, 0)
+	ftypPayload = append(ftypPayload, []byte("isom")...)
+	ftyp := mp4BoxBytes("ftyp", ftypPayload)
+
+	mvhdBody := make([]byte, 96)
+	binary.BigEndian.PutUint32(mvhdBody[8:12], 1000)
+	binary.BigEndian.PutUint32(mvhdBody[12:16], 10_000)
+	mvhd := mp4FullBoxBytes("mvhd", 0, 0, mvhdBody)
+
+	makeTKHD := func(trackID uint32, w, h uint16, enabled bool) []byte {
+		body := make([]byte, 80)
+		binary.BigEndian.PutUint32(body[8:12], trackID)
+		binary.BigEndian.PutUint32(body[16:20], 10_000)
+		binary.BigEndian.PutUint32(body[36:40], 0x00010000)
+		binary.BigEndian.PutUint32(body[52:56], 0x00010000)
+		binary.BigEndian.PutUint32(body[68:72], 0x40000000)
+		binary.BigEndian.PutUint32(body[72:76], uint32(w)<<16)
+		binary.BigEndian.PutUint32(body[76:80], uint32(h)<<16)
+		var flags uint32
+		if enabled {
+			flags = 3
+		}
+		return mp4FullBoxBytes("tkhd", 0, flags, body)
+	}
+	makeMDHD := func(ts, dur uint32, lang string) []byte {
+		body := make([]byte, 20)
+		binary.BigEndian.PutUint32(body[8:12], ts)
+		binary.BigEndian.PutUint32(body[12:16], dur)
+		binary.BigEndian.PutUint16(body[16:18], encodeLang16(lang))
+		return mp4FullBoxBytes("mdhd", 0, 0, body)
+	}
+	makeHDLR := func(handler string) []byte {
+		body := make([]byte, 21)
+		copy(body[4:8], handler)
+		return mp4FullBoxBytes("hdlr", 0, 0, body)
+	}
+
+	// Video track with tref/chap pointing at shadow chapter track ID 2.
+	vEntryBody := make([]byte, 78)
+	binary.BigEndian.PutUint16(vEntryBody[24:26], 1920)
+	binary.BigEndian.PutUint16(vEntryBody[26:28], 1080)
+	vEntryBody = append(vEntryBody, mp4BoxBytes("avcC", avcc)...)
+	vSTSD := mp4FullBoxBytes("stsd", 0, 0, append([]byte{0, 0, 0, 1}, mp4BoxBytes("avc1", vEntryBody)...))
+	tref := mp4BoxBytes("tref", mp4BoxBytes("chap", binary.BigEndian.AppendUint32(nil, 2)))
+	vTrak := mp4BoxBytes("trak", bytes.Join([][]byte{
+		makeTKHD(1, 1920, 1080, true),
+		tref,
+		mp4BoxBytes("mdia", bytes.Join([][]byte{
+			makeMDHD(90000, 900000, "und"),
+			makeHDLR("vide"),
+			mp4BoxBytes("minf", mp4BoxBytes("stbl", vSTSD)),
+		}, nil)),
+	}, nil))
+
+	// QuickTime shadow chapter track (hdlr="sbtl", stsd fourCC="text", trackID=2).
+	chapSTSD := mp4FullBoxBytes("stsd", 0, 0, append([]byte{0, 0, 0, 1}, mp4BoxBytes("text", make([]byte, 16))...))
+	chapTrak := mp4BoxBytes("trak", bytes.Join([][]byte{
+		makeTKHD(2, 0, 0, false),
+		mp4BoxBytes("mdia", bytes.Join([][]byte{
+			makeMDHD(1000, 10000, "eng"),
+			makeHDLR("sbtl"),
+			mp4BoxBytes("minf", mp4BoxBytes("stbl", chapSTSD)),
+		}, nil)),
+	}, nil))
+
+	// Nero chpl v1 box inside udta: 2 chapters at 0ms ("Intro") and 5000ms ("Main").
+	var chplBody bytes.Buffer
+	chplBody.Write([]byte{0, 0, 0, 0}) // reserved (v1)
+	chplBody.WriteByte(2)              // count = 2
+	// Chapter 1: start = 0 * 100ns
+	chplBody.Write(binary.BigEndian.AppendUint64(nil, 0))
+	chplBody.WriteByte(byte(len("Intro")))
+	chplBody.WriteString("Intro")
+	// Chapter 2: start = 5000ms = 50_000_000 * 100ns
+	chplBody.Write(binary.BigEndian.AppendUint64(nil, 50_000_000))
+	chplBody.WriteByte(byte(len("Main")))
+	chplBody.WriteString("Main")
+	udta := mp4BoxBytes("udta", mp4FullBoxBytes("chpl", 1, 0, chplBody.Bytes()))
+
+	moov := mp4BoxBytes("moov", bytes.Join([][]byte{mvhd, vTrak, chapTrak, udta}, nil))
+	mdat := mp4BoxBytes("mdat", make([]byte, 512))
+	data := bytes.Join([][]byte{ftyp, moov, mdat}, nil)
+
+	facts, ok := Probe(bytes.NewReader(data), int64(len(data)))
+	if !ok {
+		t.Fatal("Probe(MP4 with Nero chpl + tref/chap) returned ok=false")
+	}
+	if len(facts.Streams) != 1 || facts.Streams[0].Kind != KindVideo {
+		t.Fatalf("expected shadow chapter text track to be filtered out, got streams=%+v", facts.Streams)
+	}
+	if len(facts.Chapters) != 2 {
+		t.Fatalf("expected 2 chapters, got %+v", facts.Chapters)
+	}
+	if facts.Chapters[0].Title != "Intro" || facts.Chapters[0].StartMS != 0 || facts.Chapters[0].EndMS != 5000 {
+		t.Fatalf("unexpected chapter[0]: %+v", facts.Chapters[0])
+	}
+	if facts.Chapters[1].Title != "Main" || facts.Chapters[1].StartMS != 5000 || facts.Chapters[1].EndMS != 10000 {
+		t.Fatalf("unexpected chapter[1]: %+v", facts.Chapters[1])
+	}
+
+	// Standalone QuickTime text track NOT referenced by tref/chap must fall back.
+	moovNoTref := mp4BoxBytes("moov", bytes.Join([][]byte{
+		mvhd,
+		mp4BoxBytes("trak", bytes.Join([][]byte{
+			makeTKHD(1, 1920, 1080, true),
+			mp4BoxBytes("mdia", bytes.Join([][]byte{
+				makeMDHD(90000, 900000, "und"),
+				makeHDLR("vide"),
+				mp4BoxBytes("minf", mp4BoxBytes("stbl", vSTSD)),
+			}, nil)),
+		}, nil)),
+		chapTrak,
+	}, nil))
+	dataNoTref := bytes.Join([][]byte{ftyp, moovNoTref, mdat}, nil)
+	if _, ok := Probe(bytes.NewReader(dataNoTref), int64(len(dataNoTref))); ok {
+		t.Fatal("expected unreferenced QuickTime text track to fall back to ffprobe")
+	}
+}
+
 func buildTestHVCC(profileIDC byte, chromaFormat byte, bitDepth int) []byte {
 	b := make([]byte, 23)
 	b[0] = 1
