@@ -1,8 +1,10 @@
 # syntax=docker/dockerfile:1.7
-# Hardened rootless OCI image for the stateless Demux-at-Edge goby-worker (RFC v1.2).
+# Hardened rootless OCI image for the stateless Demux-at-Edge goby-worker (RFC v2.0).
 # Holds zero DB drivers, zero media mounts, and zero persistent state.
-# Bundles FFmpeg 7.x + Mesa VA-API / Vulkan (libplacebo) for zero-copy SDR transcode
-# and 4K HDR10/HLG hardware tone-mapping on AMD/Intel Linux DRM render nodes.
+# Multi-target runtime:
+#   - runtime-slim: lean CPU / NVIDIA-runtime worker without Mesa/LLVM drivers (~300 MB smaller).
+#   - runtime-gpu (default `runtime`): adds Mesa VA-API / Vulkan (libplacebo) drivers
+#     (+ optional ENABLE_INTEL_QSV=1) for AMD/Intel Linux DRM render nodes.
 
 FROM golang:1.27-bookworm AS builder
 WORKDIR /src
@@ -33,11 +35,24 @@ RUN mkdir -p /out \
     && cargo build --release --locked \
     && cp target/release/goby-gpu-helper /out/goby-gpu-helper
 
-FROM debian:trixie-slim AS runtime
-ARG ENABLE_INTEL_QSV=0
+FROM debian:trixie-slim AS runtime-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       ffmpeg \
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/* \
+    && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby \
+    && install -d -o 10001 -g 10001 /var/cache/goby-gpu
+COPY --from=builder /out/goby-worker /usr/local/bin/goby-worker
+COPY --from=helper-builder /out/goby-gpu-helper /usr/local/bin/goby-gpu-helper
+ENV XDG_CACHE_HOME=/tmp
+USER 10001:10001
+EXPOSE 8098
+ENTRYPOINT ["/usr/local/bin/goby-worker"]
+
+FROM runtime-slim AS runtime-gpu
+ARG ENABLE_INTEL_QSV=0
+USER 0:0
+RUN apt-get update && apt-get install -y --no-install-recommends \
       libva2 \
       libva-drm2 \
       libvulkan1 \
@@ -49,12 +64,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
            apt-get install -y --no-install-recommends libmfx-gen1.2; \
          fi; \
        fi \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby \
-    && install -d -o 10001 -g 10001 /var/cache/goby-gpu
-COPY --from=builder /out/goby-worker /usr/local/bin/goby-worker
-COPY --from=helper-builder /out/goby-gpu-helper /usr/local/bin/goby-gpu-helper
-ENV XDG_CACHE_HOME=/tmp
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/*
 USER 10001:10001
-EXPOSE 8098
-ENTRYPOINT ["/usr/local/bin/goby-worker"]
+
+FROM runtime-gpu AS runtime

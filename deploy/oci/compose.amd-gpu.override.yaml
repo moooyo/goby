@@ -9,6 +9,10 @@
 
 services:
   goby-worker:
+    build:
+      context: ../..
+      dockerfile: deploy/oci/Dockerfile.worker
+      target: runtime-gpu
     group_add:
       - "${GOBY_RENDER_GID:-993}"
     devices:

@@ -53,6 +53,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/oci/Dockerfile
+      target: ${GOBY_OCI_TARGET:-runtime-slim}
     image: ${GOBY_OCI_IMAGE:-goby:local}
     user: "10001:10001"
     init: true
@@ -155,6 +156,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/oci/Dockerfile.worker
+      target: ${GOBY_WORKER_OCI_TARGET:-runtime-slim}
     image: ${GOBY_WORKER_IMAGE:-goby-worker:local}
     user: "10001:10001"
     init: true

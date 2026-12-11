@@ -12,6 +12,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/oci/Dockerfile.worker
+      target: runtime-gpu
       args:
         ENABLE_INTEL_QSV: "1"
     group_add:
