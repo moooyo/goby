@@ -14,6 +14,7 @@ import (
 
 	"github.com/moooyo/goby/internal/compat"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -51,6 +52,7 @@ type Config struct {
 
 	Identity       *identity.Service
 	Catalog        *catalog.Service
+	Collections    *collections.Service
 	Playstate      *playstate.Service
 	MediaPlane     *mediaplane.Service
 	Diagnostics    *playback.DecisionLog
@@ -149,6 +151,15 @@ func (a *Adapter) registerRoutes() {
 	// Library, Hubs, Metadata, and Search endpoints.
 	a.mux.HandleFunc("GET /library/sections", a.requireAuth(a.handleLibrarySections))
 	a.mux.HandleFunc("GET /library/sections/{sectionId}/all", a.requireAuth(a.handleLibrarySectionAll))
+	a.mux.HandleFunc("GET /library/sections/{sectionId}/collections", a.requireAuth(a.handlePlexSectionCollections))
+
+	// Playlists.
+	a.mux.HandleFunc("GET /playlists", a.requireAuth(a.handlePlexListPlaylists))
+	a.mux.HandleFunc("POST /playlists", a.requireAuth(a.handlePlexCreatePlaylist))
+	a.mux.HandleFunc("GET /playlists/{playlistId}/items", a.requireAuth(a.handlePlexPlaylistItems))
+	a.mux.HandleFunc("PUT /playlists/{playlistId}/items", a.requireAuth(a.handlePlexAddPlaylistItems))
+	a.mux.HandleFunc("DELETE /playlists/{playlistId}/items/{entryId}", a.requireAuth(a.handlePlexRemovePlaylistItem))
+	a.mux.HandleFunc("DELETE /playlists/{playlistId}", a.requireAuth(a.handlePlexDeletePlaylist))
 	a.mux.HandleFunc("GET /library/recentlyAdded", a.requireAuth(a.handleLibraryRecentlyAdded))
 	a.mux.HandleFunc("GET /library/onDeck", a.requireAuth(a.handleLibraryOnDeck))
 	a.mux.HandleFunc("GET /hubs", a.requireAuth(a.handleHubs))
@@ -365,6 +376,8 @@ type PlexMetadata struct {
 	ParentKey             string  `xml:"parentKey,attr,omitempty" json:"parentKey,omitempty"`
 	GrandparentKey        string  `xml:"grandparentKey,attr,omitempty" json:"grandparentKey,omitempty"`
 	Type                  string  `xml:"type,attr" json:"type"`
+	PlaylistType          string  `xml:"playlistType,attr,omitempty" json:"playlistType,omitempty"`
+	PlaylistItemID        string  `xml:"playlistItemID,attr,omitempty" json:"playlistItemID,omitempty"`
 	Title                 string  `xml:"title,attr" json:"title"`
 	TitleSort             string  `xml:"titleSort,attr,omitempty" json:"titleSort,omitempty"`
 	OriginalTitle         string  `xml:"originalTitle,attr,omitempty" json:"originalTitle,omitempty"`
@@ -402,8 +415,10 @@ type PlexMetadata struct {
 // while keeping JSON serialization under the unified "Metadata" array.
 func (m PlexMetadata) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 	switch m.Type {
-	case "show", "season", "artist", "album":
+	case "show", "season", "artist", "album", "collection":
 		start.Name = xml.Name{Local: "Directory"}
+	case "playlist":
+		start.Name = xml.Name{Local: "Playlist"}
 	case "track":
 		start.Name = xml.Name{Local: "Track"}
 	default:

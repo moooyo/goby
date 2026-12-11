@@ -85,6 +85,75 @@ export interface PlayerAuthSession {
   user: NativeUser;
 }
 
+export type CollectionKind = 'boxset' | 'playlist';
+export type CollectionVisibility = 'private' | 'shared' | 'public';
+
+export interface CollectionSummary {
+  id: number;
+  kind: CollectionKind;
+  owner_user_id: number;
+  visibility: CollectionVisibility;
+  title: string;
+  sort_title: string;
+  overview?: string;
+  poster_blob_key?: string;
+  poster_url?: string;
+  item_count: number;
+  can_edit: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CollectionEntry {
+  item_id: number;
+  position: number;
+  added_at: string;
+  item?: ItemSummary;
+}
+
+export interface CollectionShare {
+  collection_id?: number;
+  user_id: number;
+  can_edit: boolean;
+}
+
+export interface CollectionDetail extends CollectionSummary {
+  entries: CollectionEntry[];
+  items: ItemSummary[];
+  shares?: CollectionShare[];
+}
+
+export interface CollectionListResponse {
+  collections: CollectionSummary[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface ListCollectionsOptions {
+  kind?: CollectionKind;
+  offset?: number;
+  limit?: number;
+}
+
+export interface CreateCollectionInput {
+  kind: CollectionKind;
+  title: string;
+  sort_title?: string;
+  overview?: string;
+  visibility?: CollectionVisibility;
+  poster_blob_key?: string;
+  item_ids?: number[];
+}
+
+export interface UpdateCollectionInput {
+  title?: string;
+  sort_title?: string;
+  overview?: string;
+  visibility?: CollectionVisibility;
+  poster_blob_key?: string;
+}
+
 interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
@@ -150,11 +219,13 @@ function loadStoredSession(storage: StorageLike | null): PlayerAuthSession | nul
 }
 
 export class PlayerApiClient {
+  private readonly baseUrl: string;
   private readonly sdk: GobyNativeClient;
   private readonly storage: StorageLike | null;
   private session: PlayerAuthSession | null;
 
   constructor(baseUrl = '', storage: StorageLike | null = getLocalStorage()) {
+    this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.storage = storage;
     this.sdk = new GobyNativeClient(baseUrl, () => {
       this.clearSession();
@@ -282,6 +353,175 @@ export class PlayerApiClient {
 
   setFavorite(itemId: number, favorite: boolean, signal?: AbortSignal): Promise<PlaystateResponse> {
     return this.sdk.setFavorite(itemId, favorite, signal);
+  }
+
+  private async requestNativeJson<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+    };
+    if (this.session?.token) {
+      headers.Authorization = `Bearer ${this.session.token}`;
+    }
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const resp = await fetch(`${this.baseUrl}${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
+    });
+    if (resp.status === 204) {
+      return undefined as T;
+    }
+    const raw = await resp.text();
+    let parsed: unknown = null;
+    if (raw) {
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!resp.ok) {
+      const errObj =
+        parsed && typeof parsed === 'object' && 'error' in parsed
+          ? (parsed as { error?: { code?: string; message?: string } }).error
+          : undefined;
+      const code = errObj?.code ?? `http_${resp.status}`;
+      const message = errObj?.message ?? (raw || resp.statusText || 'Request failed');
+      if (resp.status === 401) {
+        this.clearSession();
+      }
+      throw new NativeApiError(resp.status, code, message);
+    }
+    return parsed as T;
+  }
+
+  listCollections(
+    opts?: ListCollectionsOptions,
+    signal?: AbortSignal,
+  ): Promise<CollectionListResponse> {
+    const params = new URLSearchParams();
+    if (opts?.kind) params.set('kind', opts.kind);
+    if (typeof opts?.offset === 'number') params.set('offset', String(opts.offset));
+    if (typeof opts?.limit === 'number') params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return this.requestNativeJson<CollectionListResponse>(
+      'GET',
+      qs ? `/api/v1/collections?${qs}` : '/api/v1/collections',
+      undefined,
+      signal,
+    );
+  }
+
+  createCollection(
+    input: CreateCollectionInput,
+    signal?: AbortSignal,
+  ): Promise<CollectionDetail> {
+    return this.requestNativeJson<CollectionDetail>('POST', '/api/v1/collections', input, signal);
+  }
+
+  getCollection(collectionId: number, signal?: AbortSignal): Promise<CollectionDetail> {
+    return this.requestNativeJson<CollectionDetail>(
+      'GET',
+      `/api/v1/collections/${collectionId}`,
+      undefined,
+      signal,
+    );
+  }
+
+  updateCollection(
+    collectionId: number,
+    input: UpdateCollectionInput,
+    signal?: AbortSignal,
+  ): Promise<CollectionSummary> {
+    return this.requestNativeJson<CollectionSummary>(
+      'PATCH',
+      `/api/v1/collections/${collectionId}`,
+      input,
+      signal,
+    );
+  }
+
+  deleteCollection(collectionId: number, signal?: AbortSignal): Promise<void> {
+    return this.requestNativeJson<void>(
+      'DELETE',
+      `/api/v1/collections/${collectionId}`,
+      undefined,
+      signal,
+    );
+  }
+
+  addCollectionItems(
+    collectionId: number,
+    itemIds: number[],
+    signal?: AbortSignal,
+  ): Promise<CollectionDetail> {
+    return this.requestNativeJson<CollectionDetail>(
+      'POST',
+      `/api/v1/collections/${collectionId}/items`,
+      { item_ids: itemIds },
+      signal,
+    );
+  }
+
+  removeCollectionItem(
+    collectionId: number,
+    itemId: number,
+    signal?: AbortSignal,
+  ): Promise<CollectionDetail> {
+    return this.requestNativeJson<CollectionDetail>(
+      'DELETE',
+      `/api/v1/collections/${collectionId}/items/${itemId}`,
+      undefined,
+      signal,
+    );
+  }
+
+  reorderCollectionItems(
+    collectionId: number,
+    itemIds: number[],
+    signal?: AbortSignal,
+  ): Promise<CollectionDetail> {
+    return this.requestNativeJson<CollectionDetail>(
+      'PUT',
+      `/api/v1/collections/${collectionId}/items/order`,
+      { item_ids: itemIds },
+      signal,
+    );
+  }
+
+  setCollectionShare(
+    collectionId: number,
+    userId: number,
+    canEdit: boolean,
+    signal?: AbortSignal,
+  ): Promise<CollectionShare> {
+    return this.requestNativeJson<CollectionShare>(
+      'PUT',
+      `/api/v1/collections/${collectionId}/shares/${userId}`,
+      { can_edit: canEdit },
+      signal,
+    );
+  }
+
+  removeCollectionShare(
+    collectionId: number,
+    userId: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return this.requestNativeJson<void>(
+      'DELETE',
+      `/api/v1/collections/${collectionId}/shares/${userId}`,
+      undefined,
+      signal,
+    );
   }
 }
 

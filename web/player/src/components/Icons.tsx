@@ -20,7 +20,12 @@ export type IconName =
   | 'quality'
   | 'logout'
   | 'chevronRight'
-  | 'skipForward';
+  | 'skipForward'
+  | 'collections'
+  | 'plus'
+  | 'trash'
+  | 'arrowUp'
+  | 'arrowDown';
 
 interface IconProps {
   name: IconName;
@@ -187,6 +192,43 @@ export function Icon({ name, size = 18 }: IconProps) {
         <svg {...common}>
           <path d="M5 4l10 8-10 8V4z" />
           <path d="M19 5v14" />
+        </svg>
+      );
+    case 'collections':
+      return (
+        <svg {...common}>
+          <path d="M4 6h16" />
+          <path d="M4 12h16" />
+          <path d="M4 18h10" />
+        </svg>
+      );
+    case 'plus':
+      return (
+        <svg {...common}>
+          <path d="M12 5v14" />
+          <path d="M5 12h14" />
+        </svg>
+      );
+    case 'trash':
+      return (
+        <svg {...common}>
+          <path d="M3 6h18" />
+          <path d="M8 6V4h8v2" />
+          <path d="M6 6l1 14h10l1-14" />
+        </svg>
+      );
+    case 'arrowUp':
+      return (
+        <svg {...common}>
+          <path d="M12 19V5" />
+          <path d="M5 12l7-7 7 7" />
+        </svg>
+      );
+    case 'arrowDown':
+      return (
+        <svg {...common}>
+          <path d="M12 5v14" />
+          <path d="M19 12l-7 7-7-7" />
         </svg>
       );
   }

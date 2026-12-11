@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   api,
+  type CollectionKind,
+  type CollectionSummary,
   type ItemDetail,
   type ItemSummary,
   type MediaAsset,
@@ -51,6 +53,11 @@ export function DetailPage({
   const [error, setError] = useState('');
   const [busyAction, setBusyAction] = useState(false);
   const [failedPosterSrc, setFailedPosterSrc] = useState('');
+  const [showListPicker, setShowListPicker] = useState(false);
+  const [editableLists, setEditableLists] = useState<CollectionSummary[]>([]);
+  const [listsLoading, setListsLoading] = useState(false);
+  const [quickListTitle, setQuickListTitle] = useState('');
+  const [quickListKind, setQuickListKind] = useState<CollectionKind>('playlist');
 
   useEffect(() => {
     const controller = new AbortController();
@@ -61,6 +68,8 @@ export function DetailPage({
     setSeasons([]);
     setEpisodes([]);
     setSelectedSeasonId(null);
+    setShowListPicker(false);
+    setQuickListTitle('');
 
     api
       .getItem(itemId, controller.signal)
@@ -169,6 +178,56 @@ export function DetailPage({
       onNotify(updated.favorite ? 'Added to favorites.' : 'Removed from favorites.');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to update favorite status.');
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function toggleListPicker() {
+    const next = !showListPicker;
+    setShowListPicker(next);
+    if (!next) return;
+    setListsLoading(true);
+    try {
+      const res = await api.listCollections({ limit: 100 });
+      setEditableLists((res.collections ?? []).filter((c) => c.can_edit));
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to load collections.');
+    } finally {
+      setListsLoading(false);
+    }
+  }
+
+  async function addToExistingList(col: CollectionSummary) {
+    if (!detail || busyAction) return;
+    setBusyAction(true);
+    try {
+      await api.addCollectionItems(col.id, [detail.id]);
+      setShowListPicker(false);
+      onNotify(`Added to "${col.title}".`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to add item to list.');
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  async function handleQuickCreateList(event: FormEvent) {
+    event.preventDefault();
+    const title = quickListTitle.trim();
+    if (!detail || !title || busyAction) return;
+    setBusyAction(true);
+    try {
+      const created = await api.createCollection({
+        kind: quickListKind,
+        title,
+        item_ids: [detail.id],
+      });
+      setQuickListTitle('');
+      setShowListPicker(false);
+      onNotify(`Added to new ${quickListKind === 'boxset' ? 'collection' : 'playlist'} "${created.title}".`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to create list.');
     } finally {
       setBusyAction(false);
     }
@@ -338,7 +397,66 @@ export function DetailPage({
               <Icon name={detail.user_state.favorite ? 'heartFilled' : 'heart'} size={16} />
               <span>{detail.user_state.favorite ? 'Favorited' : 'Favorite'}</span>
             </button>
+
+            <button
+              type="button"
+              className={`btn btn--ghost ${showListPicker ? 'is-active' : ''}`}
+              disabled={busyAction}
+              onClick={toggleListPicker}
+            >
+              <Icon name="plus" size={16} />
+              <span>Add to List</span>
+            </button>
           </div>
+
+          {showListPicker && (
+            <div className="list-picker-panel" role="region" aria-label="Add to collection or playlist">
+              <div className="list-picker-panel__title">Add to Collection or Playlist</div>
+              {listsLoading ? (
+                <p className="muted">Loading lists…</p>
+              ) : editableLists.length > 0 ? (
+                <div className="list-picker-panel__items">
+                  {editableLists.map((col) => (
+                    <button
+                      key={col.id}
+                      type="button"
+                      className="btn btn--ghost list-picker-panel__item"
+                      disabled={busyAction}
+                      onClick={() => addToExistingList(col)}
+                    >
+                      <span>{col.title}</span>
+                      <small>{col.kind === 'boxset' ? 'Collection' : 'Playlist'}</small>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="muted">No editable lists yet.</p>
+              )}
+              <form className="list-picker-panel__create" onSubmit={handleQuickCreateList}>
+                <input
+                  type="text"
+                  placeholder="New list title…"
+                  value={quickListTitle}
+                  onChange={(e) => setQuickListTitle(e.target.value)}
+                />
+                <select
+                  aria-label="New list kind"
+                  value={quickListKind}
+                  onChange={(e) => setQuickListKind(e.target.value as CollectionKind)}
+                >
+                  <option value="playlist">Playlist</option>
+                  <option value="boxset">Collection</option>
+                </select>
+                <button
+                  type="submit"
+                  className="btn btn--primary"
+                  disabled={busyAction || !quickListTitle.trim()}
+                >
+                  Create &amp; Add
+                </button>
+              </form>
+            </div>
+          )}
 
           {detail.overview && <p className="detail-overview">{detail.overview}</p>}
 

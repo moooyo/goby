@@ -21,6 +21,7 @@ import (
 	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/compat/plex"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
@@ -88,10 +89,11 @@ type Dependencies struct {
 	ClusterLeaseStore cluster.LeaseStore
 	ComputeHTTPClient *http.Client
 
-	IdentityRepo   identity.Repository
-	IdentityOpts   []identity.Option
-	CatalogRepo    catalog.Repository
-	PlaystateStore playstate.Store
+	IdentityRepo    identity.Repository
+	IdentityOpts    []identity.Option
+	CatalogRepo     catalog.Repository
+	CollectionsRepo collections.Repository
+	PlaystateStore  playstate.Store
 	MetadataRepo   metadata.Repository
 	IngestRepo     ingest.Repository
 	JobQueue       jobs.Queue
@@ -143,9 +145,10 @@ type Node struct {
 	codecProvider    *serverVideoCodecProvider
 	localHW          ffmpeg.HardwareMatrix
 	warmPool      *gpupool.Pool
-	identity      *identity.Service
-	catalog    *catalog.Service
-	playstate  *playstate.Service
+	identity    *identity.Service
+	catalog     *catalog.Service
+	collections *collections.Service
+	playstate   *playstate.Service
 	metadata   *metadata.Service
 	scanner    *ingest.Scanner
 	jobsRunner *jobs.Runner
@@ -320,9 +323,10 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		Segments:          segStore,
 		ClusterLeaseStore: leaseStore,
 		LocalHardware:     localHW,
-		IdentityRepo:   identity.NewPGRepository(pools.Foreground),
-		CatalogRepo:    catalog.NewPGRepository(pools.Foreground),
-		PlaystateStore: playstate.NewPGStore(pools.Foreground),
+		IdentityRepo:    identity.NewPGRepository(pools.Foreground),
+		CatalogRepo:     catalog.NewPGRepository(pools.Foreground),
+		CollectionsRepo: collections.NewPGRepository(pools.Foreground),
+		PlaystateStore:  playstate.NewPGStore(pools.Foreground),
 		MetadataRepo:   metadata.NewPGRepository(pools.Foreground),
 		IngestRepo:     ingest.NewPGRepository(pools.Background),
 		JobQueue:       jobs.NewPGQueue(pools.Background),
@@ -517,6 +521,17 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	})
 	catalogSvc := catalog.NewService(catalogIdx, deps.CatalogRepo)
 	catalogSvc.SetEventBus(eventBus)
+
+	collectionsRepo := deps.CollectionsRepo
+	if collectionsRepo == nil {
+		if deps.Pools != nil && deps.Pools.Foreground != nil {
+			collectionsRepo = collections.NewPGRepository(deps.Pools.Foreground)
+		} else {
+			collectionsRepo = collections.NewMemoryRepository()
+		}
+	}
+	collectionsSvc := collections.NewService(collectionsRepo)
+	collectionsSvc.SetClock(nowFn)
 
 	psStore := deps.PlaystateStore
 	if psStore == nil {
@@ -763,6 +778,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		NodeID:                    cfg.NodeID,
 		Identity:                  identitySvc,
 		Catalog:                   catalogSvc,
+		Collections:               collectionsSvc,
 		Playstate:                 playstateSvc,
 		MediaPlane:                mediaPlaneSvc,
 		Workers:                   workers,
@@ -832,6 +848,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			GridDurationMS:            cfg.TranscodeGridMS,
 			Identity:                  identitySvc,
 			Catalog:                   catalogSvc,
+			Collections:               collectionsSvc,
 			Playstate:                 playstateSvc,
 			MediaPlane:                mediaPlaneSvc,
 			Blobs:                     blobs,
@@ -874,6 +891,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			GridDurationMS:            cfg.TranscodeGridMS,
 			Identity:                  identitySvc,
 			Catalog:                   catalogSvc,
+			Collections:               collectionsSvc,
 			Playstate:                 playstateSvc,
 			MediaPlane:                mediaPlaneSvc,
 			Diagnostics:               diagnostics,
@@ -946,6 +964,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		warmPool:       warmPool,
 		identity:       identitySvc,
 		catalog:        catalogSvc,
+		collections:    collectionsSvc,
 		playstate:      playstateSvc,
 		metadata:       metadataSvc,
 		scanner:        scanner,

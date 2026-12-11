@@ -12,10 +12,12 @@ import { LibraryPage } from './pages/LibraryPage';
 import { DetailPage } from './pages/DetailPage';
 import { SearchPage } from './pages/SearchPage';
 import { PlayerPage } from './pages/PlayerPage';
+import { CollectionsPage } from './pages/CollectionsPage';
 
 type Route =
   | { page: 'home' }
   | { page: 'library'; id: number }
+  | { page: 'collections'; id?: number }
   | { page: 'item'; id: number }
   | { page: 'search' }
   | { page: 'play'; id: number; restart?: boolean; assetId?: number };
@@ -35,6 +37,10 @@ function readRoute(): Route {
   if (page === 'library') {
     const id = parsePositiveId(rawId);
     if (id) return { page: 'library', id };
+  }
+  if (page === 'collections') {
+    const id = parsePositiveId(rawId);
+    return id ? { page: 'collections', id } : { page: 'collections' };
   }
   if (page === 'item') {
     const id = parsePositiveId(rawId);
@@ -57,6 +63,8 @@ function routeToHash(route: Route): string {
       return '#/home';
     case 'library':
       return `#/library/${route.id}`;
+    case 'collections':
+      return route.id ? `#/collections/${route.id}` : '#/collections';
     case 'item':
       return `#/item/${route.id}`;
     case 'search':
@@ -305,6 +313,15 @@ export function App() {
                   <span>{view.name}</span>
                 </button>
               ))}
+
+              <button
+                type="button"
+                className={`topnav__link ${route.page === 'collections' ? 'is-active' : ''}`}
+                onClick={() => navigate({ page: 'collections' })}
+              >
+                <Icon name="collections" size={16} />
+                <span>Collections</span>
+              </button>
             </nav>
 
             <div className="topbar__tools">
@@ -354,6 +371,20 @@ export function App() {
             revision={revision}
             onOpenItem={openItem}
             onPlayItem={playSummary}
+          />
+        )}
+
+        {route.page === 'collections' && (
+          <CollectionsPage
+            collectionId={route.id}
+            currentUserId={session.user.id}
+            isAdmin={session.user.role === 'admin'}
+            revision={revision}
+            onOpenCollection={(id) => navigate({ page: 'collections', id })}
+            onBackToList={() => navigate({ page: 'collections' })}
+            onOpenItem={openItem}
+            onPlayItem={playSummary}
+            onNotify={notify}
           />
         )}
 

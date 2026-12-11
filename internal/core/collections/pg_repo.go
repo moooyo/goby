@@ -1,0 +1,715 @@
+package collections
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// PGRepository persists collections, ordered entries, and shares in the
+// normalized PostgreSQL 17 tables defined by 0001_clean_room_schema.sql.
+// All queries are strictly pgx SimpleProtocol-safe for PgBouncer transaction pooling.
+type PGRepository struct {
+	pool *pgxpool.Pool
+}
+
+// NewPGRepository constructs a PostgreSQL-backed Repository using pool.
+func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
+	return &PGRepository{pool: pool}
+}
+
+var _ Repository = (*PGRepository)(nil)
+
+func (r *PGRepository) Create(ctx context.Context, col Collection, itemIDs []int64) (Collection, error) {
+	if r == nil || r.pool == nil {
+		return Collection{}, errors.New("collections: nil pg pool")
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Collection{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var ownerID *int64
+	if col.OwnerUserID > 0 {
+		v := col.OwnerUserID
+		ownerID = &v
+	}
+
+	out := col
+	var kindRaw, visRaw string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO collections (
+			kind, owner_user_id, visibility, title, sort_title,
+			overview, poster_blob_key, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING id, kind, COALESCE(owner_user_id, 0), visibility, title, sort_title,
+			overview, poster_blob_key, created_at, updated_at`,
+		string(col.Kind),
+		ownerID,
+		string(col.Visibility),
+		col.Title,
+		col.SortTitle,
+		col.Overview,
+		col.PosterBlobKey,
+		col.CreatedAt.UTC(),
+		col.UpdatedAt.UTC(),
+	).Scan(
+		&out.ID,
+		&kindRaw,
+		&out.OwnerUserID,
+		&visRaw,
+		&out.Title,
+		&out.SortTitle,
+		&out.Overview,
+		&out.PosterBlobKey,
+		&out.CreatedAt,
+		&out.UpdatedAt,
+	)
+	if err != nil {
+		return Collection{}, mapPGError(err)
+	}
+	out.Kind = Kind(kindRaw)
+	out.Visibility = Visibility(visRaw)
+
+	for pos, itemID := range itemIDs {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO collection_entries (collection_id, item_id, position, added_at)
+			VALUES ($1, $2, $3, $4)`,
+			out.ID, itemID, pos, out.CreatedAt.UTC(),
+		); err != nil {
+			return Collection{}, mapPGError(err)
+		}
+	}
+	out.ItemCount = len(itemIDs)
+
+	if err := tx.Commit(ctx); err != nil {
+		return Collection{}, mapPGError(err)
+	}
+	return out, nil
+}
+
+func (r *PGRepository) GetDetail(ctx context.Context, collectionID int64) (CollectionDetail, error) {
+	if r == nil || r.pool == nil {
+		return CollectionDetail{}, errors.New("collections: nil pg pool")
+	}
+
+	col, err := queryCollectionRow(ctx, r.pool, collectionID, false)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+	entries, err := queryEntries(ctx, r.pool, collectionID)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+	shares, err := queryShares(ctx, r.pool, collectionID)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+	col.ItemCount = len(entries)
+	return CollectionDetail{
+		Collection: col,
+		Entries:    entries,
+		Shares:     shares,
+	}, nil
+}
+
+func (r *PGRepository) ListAccessible(ctx context.Context, actor Actor, filter ListFilter) ([]Collection, int, error) {
+	if r == nil || r.pool == nil {
+		return nil, 0, errors.New("collections: nil pg pool")
+	}
+
+	var (
+		total int
+		rows  pgx.Rows
+		err   error
+	)
+
+	switch {
+	case actor.IsAdmin && filter.Kind != "":
+		err = r.pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM collections c WHERE c.kind = $1`,
+			string(filter.Kind),
+		).Scan(&total)
+		if err != nil {
+			return nil, 0, mapPGError(err)
+		}
+		rows, err = r.pool.Query(ctx, `
+			SELECT
+				c.id, c.kind, COALESCE(c.owner_user_id, 0), c.visibility,
+				c.title, c.sort_title, c.overview, c.poster_blob_key,
+				c.created_at, c.updated_at,
+				(SELECT COUNT(*) FROM collection_entries ce WHERE ce.collection_id = c.id),
+				TRUE
+			FROM collections c
+			WHERE c.kind = $1
+			ORDER BY lower(c.sort_title) COLLATE "C" ASC, c.id ASC
+			LIMIT $2 OFFSET $3`,
+			string(filter.Kind), filter.Limit, filter.Offset,
+		)
+
+	case actor.IsAdmin:
+		err = r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM collections`).Scan(&total)
+		if err != nil {
+			return nil, 0, mapPGError(err)
+		}
+		rows, err = r.pool.Query(ctx, `
+			SELECT
+				c.id, c.kind, COALESCE(c.owner_user_id, 0), c.visibility,
+				c.title, c.sort_title, c.overview, c.poster_blob_key,
+				c.created_at, c.updated_at,
+				(SELECT COUNT(*) FROM collection_entries ce WHERE ce.collection_id = c.id),
+				TRUE
+			FROM collections c
+			ORDER BY lower(c.sort_title) COLLATE "C" ASC, c.id ASC
+			LIMIT $1 OFFSET $2`,
+			filter.Limit, filter.Offset,
+		)
+
+	case filter.Kind != "":
+		err = r.pool.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM collections c
+			WHERE c.kind = $1
+				AND (
+					c.visibility = 'public'
+					OR c.owner_user_id = $2
+					OR EXISTS (
+						SELECT 1 FROM collection_shares cs
+						WHERE cs.collection_id = c.id AND cs.user_id = $2
+					)
+				)`,
+			string(filter.Kind), actor.UserID,
+		).Scan(&total)
+		if err != nil {
+			return nil, 0, mapPGError(err)
+		}
+		rows, err = r.pool.Query(ctx, `
+			SELECT
+				c.id, c.kind, COALESCE(c.owner_user_id, 0), c.visibility,
+				c.title, c.sort_title, c.overview, c.poster_blob_key,
+				c.created_at, c.updated_at,
+				(SELECT COUNT(*) FROM collection_entries ce WHERE ce.collection_id = c.id),
+				(
+					c.owner_user_id = $2
+					OR COALESCE((
+						SELECT cs.can_edit FROM collection_shares cs
+						WHERE cs.collection_id = c.id AND cs.user_id = $2
+					), FALSE)
+				)
+			FROM collections c
+			WHERE c.kind = $1
+				AND (
+					c.visibility = 'public'
+					OR c.owner_user_id = $2
+					OR EXISTS (
+						SELECT 1 FROM collection_shares cs
+						WHERE cs.collection_id = c.id AND cs.user_id = $2
+					)
+				)
+			ORDER BY lower(c.sort_title) COLLATE "C" ASC, c.id ASC
+			LIMIT $3 OFFSET $4`,
+			string(filter.Kind), actor.UserID, filter.Limit, filter.Offset,
+		)
+
+	default:
+		err = r.pool.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM collections c
+			WHERE
+				c.visibility = 'public'
+				OR c.owner_user_id = $1
+				OR EXISTS (
+					SELECT 1 FROM collection_shares cs
+					WHERE cs.collection_id = c.id AND cs.user_id = $1
+				)`,
+			actor.UserID,
+		).Scan(&total)
+		if err != nil {
+			return nil, 0, mapPGError(err)
+		}
+		rows, err = r.pool.Query(ctx, `
+			SELECT
+				c.id, c.kind, COALESCE(c.owner_user_id, 0), c.visibility,
+				c.title, c.sort_title, c.overview, c.poster_blob_key,
+				c.created_at, c.updated_at,
+				(SELECT COUNT(*) FROM collection_entries ce WHERE ce.collection_id = c.id),
+				(
+					c.owner_user_id = $1
+					OR COALESCE((
+						SELECT cs.can_edit FROM collection_shares cs
+						WHERE cs.collection_id = c.id AND cs.user_id = $1
+					), FALSE)
+				)
+			FROM collections c
+			WHERE
+				c.visibility = 'public'
+				OR c.owner_user_id = $1
+				OR EXISTS (
+					SELECT 1 FROM collection_shares cs
+					WHERE cs.collection_id = c.id AND cs.user_id = $1
+				)
+			ORDER BY lower(c.sort_title) COLLATE "C" ASC, c.id ASC
+			LIMIT $2 OFFSET $3`,
+			actor.UserID, filter.Limit, filter.Offset,
+		)
+	}
+	if err != nil {
+		return nil, 0, mapPGError(err)
+	}
+	defer rows.Close()
+
+	out := make([]Collection, 0)
+	for rows.Next() {
+		var (
+			c             Collection
+			kindRaw       string
+			visRaw        string
+			itemCount     int64
+			canEditResult bool
+		)
+		if err := rows.Scan(
+			&c.ID, &kindRaw, &c.OwnerUserID, &visRaw,
+			&c.Title, &c.SortTitle, &c.Overview, &c.PosterBlobKey,
+			&c.CreatedAt, &c.UpdatedAt,
+			&itemCount, &canEditResult,
+		); err != nil {
+			return nil, 0, mapPGError(err)
+		}
+		c.Kind = Kind(kindRaw)
+		c.Visibility = Visibility(visRaw)
+		c.ItemCount = int(itemCount)
+		c.CanEdit = canEditResult
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, mapPGError(err)
+	}
+	return out, total, nil
+}
+
+func (r *PGRepository) Update(ctx context.Context, col Collection) (Collection, error) {
+	if r == nil || r.pool == nil {
+		return Collection{}, errors.New("collections: nil pg pool")
+	}
+
+	var (
+		out     Collection
+		kindRaw string
+		visRaw  string
+	)
+	err := r.pool.QueryRow(ctx, `
+		UPDATE collections
+		SET
+			visibility = $2,
+			title = $3,
+			sort_title = $4,
+			overview = $5,
+			poster_blob_key = $6,
+			updated_at = $7
+		WHERE id = $1
+		RETURNING id, kind, COALESCE(owner_user_id, 0), visibility, title, sort_title,
+			overview, poster_blob_key, created_at, updated_at`,
+		col.ID,
+		string(col.Visibility),
+		col.Title,
+		col.SortTitle,
+		col.Overview,
+		col.PosterBlobKey,
+		col.UpdatedAt.UTC(),
+	).Scan(
+		&out.ID,
+		&kindRaw,
+		&out.OwnerUserID,
+		&visRaw,
+		&out.Title,
+		&out.SortTitle,
+		&out.Overview,
+		&out.PosterBlobKey,
+		&out.CreatedAt,
+		&out.UpdatedAt,
+	)
+	if err != nil {
+		return Collection{}, mapPGError(err)
+	}
+	out.Kind = Kind(kindRaw)
+	out.Visibility = Visibility(visRaw)
+	return out, nil
+}
+
+func (r *PGRepository) Delete(ctx context.Context, collectionID int64) error {
+	if r == nil || r.pool == nil {
+		return errors.New("collections: nil pg pool")
+	}
+	tag, err := r.pool.Exec(ctx, `DELETE FROM collections WHERE id = $1`, collectionID)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *PGRepository) AddItems(ctx context.Context, collectionID int64, itemIDs []int64, now time.Time) (CollectionDetail, error) {
+	if r == nil || r.pool == nil {
+		return CollectionDetail{}, errors.New("collections: nil pg pool")
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	col, err := queryCollectionRow(ctx, tx, collectionID, true)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+	entries, err := queryEntries(ctx, tx, collectionID)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+
+	existing := make(map[int64]struct{}, len(entries))
+	maxPos := -1
+	for _, e := range entries {
+		existing[e.ItemID] = struct{}{}
+		if e.Position > maxPos {
+			maxPos = e.Position
+		}
+	}
+
+	nowUTC := now.UTC()
+	nextPos := maxPos + 1
+	for _, itemID := range itemIDs {
+		if _, dup := existing[itemID]; dup {
+			continue
+		}
+		existing[itemID] = struct{}{}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO collection_entries (collection_id, item_id, position, added_at)
+			VALUES ($1, $2, $3, $4)`,
+			collectionID, itemID, nextPos, nowUTC,
+		); err != nil {
+			return CollectionDetail{}, mapPGError(err)
+		}
+		entries = append(entries, Entry{
+			CollectionID: collectionID,
+			ItemID:       itemID,
+			Position:     nextPos,
+			AddedAt:      nowUTC,
+		})
+		nextPos++
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE collections SET updated_at = $2 WHERE id = $1`, collectionID, nowUTC); err != nil {
+		return CollectionDetail{}, mapPGError(err)
+	}
+	shares, err := queryShares(ctx, tx, collectionID)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CollectionDetail{}, mapPGError(err)
+	}
+
+	col.UpdatedAt = nowUTC
+	col.ItemCount = len(entries)
+	return CollectionDetail{
+		Collection: col,
+		Entries:    entries,
+		Shares:     shares,
+	}, nil
+}
+
+func (r *PGRepository) RemoveItems(ctx context.Context, collectionID int64, itemIDs []int64, now time.Time) (CollectionDetail, error) {
+	if r == nil || r.pool == nil {
+		return CollectionDetail{}, errors.New("collections: nil pg pool")
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	col, err := queryCollectionRow(ctx, tx, collectionID, true)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+	entries, err := queryEntries(ctx, tx, collectionID)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+
+	removeSet := make(map[int64]struct{}, len(itemIDs))
+	for _, id := range itemIDs {
+		removeSet[id] = struct{}{}
+	}
+	compacted := make([]Entry, 0, len(entries))
+	for _, e := range entries {
+		if _, drop := removeSet[e.ItemID]; drop {
+			continue
+		}
+		e.Position = len(compacted)
+		compacted = append(compacted, e)
+	}
+
+	if err := replaceEntriesTx(ctx, tx, collectionID, compacted); err != nil {
+		return CollectionDetail{}, err
+	}
+
+	nowUTC := now.UTC()
+	if _, err := tx.Exec(ctx, `UPDATE collections SET updated_at = $2 WHERE id = $1`, collectionID, nowUTC); err != nil {
+		return CollectionDetail{}, mapPGError(err)
+	}
+	shares, err := queryShares(ctx, tx, collectionID)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CollectionDetail{}, mapPGError(err)
+	}
+
+	col.UpdatedAt = nowUTC
+	col.ItemCount = len(compacted)
+	return CollectionDetail{
+		Collection: col,
+		Entries:    compacted,
+		Shares:     shares,
+	}, nil
+}
+
+func (r *PGRepository) ReorderItems(ctx context.Context, collectionID int64, orderedItemIDs []int64, now time.Time) (CollectionDetail, error) {
+	if r == nil || r.pool == nil {
+		return CollectionDetail{}, errors.New("collections: nil pg pool")
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	col, err := queryCollectionRow(ctx, tx, collectionID, true)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+	entries, err := queryEntries(ctx, tx, collectionID)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+
+	reordered, err := buildReorderedEntries(collectionID, entries, orderedItemIDs)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+
+	if err := replaceEntriesTx(ctx, tx, collectionID, reordered); err != nil {
+		return CollectionDetail{}, err
+	}
+
+	nowUTC := now.UTC()
+	if _, err := tx.Exec(ctx, `UPDATE collections SET updated_at = $2 WHERE id = $1`, collectionID, nowUTC); err != nil {
+		return CollectionDetail{}, mapPGError(err)
+	}
+	shares, err := queryShares(ctx, tx, collectionID)
+	if err != nil {
+		return CollectionDetail{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CollectionDetail{}, mapPGError(err)
+	}
+
+	col.UpdatedAt = nowUTC
+	col.ItemCount = len(reordered)
+	return CollectionDetail{
+		Collection: col,
+		Entries:    reordered,
+		Shares:     shares,
+	}, nil
+}
+
+func (r *PGRepository) SetShare(ctx context.Context, collectionID, targetUserID int64, allowEdit bool, now time.Time) error {
+	if r == nil || r.pool == nil {
+		return errors.New("collections: nil pg pool")
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := queryCollectionRow(ctx, tx, collectionID, true); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO collection_shares (collection_id, user_id, can_edit)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (collection_id, user_id) DO UPDATE SET can_edit = EXCLUDED.can_edit`,
+		collectionID, targetUserID, allowEdit,
+	); err != nil {
+		return mapPGError(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE collections SET updated_at = $2 WHERE id = $1`, collectionID, now.UTC()); err != nil {
+		return mapPGError(err)
+	}
+	return mapPGError(tx.Commit(ctx))
+}
+
+func (r *PGRepository) RemoveShare(ctx context.Context, collectionID, targetUserID int64, now time.Time) error {
+	if r == nil || r.pool == nil {
+		return errors.New("collections: nil pg pool")
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := queryCollectionRow(ctx, tx, collectionID, true); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM collection_shares WHERE collection_id = $1 AND user_id = $2`,
+		collectionID, targetUserID,
+	); err != nil {
+		return mapPGError(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE collections SET updated_at = $2 WHERE id = $1`, collectionID, now.UTC()); err != nil {
+		return mapPGError(err)
+	}
+	return mapPGError(tx.Commit(ctx))
+}
+
+type pgQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func queryCollectionRow(ctx context.Context, q pgQuerier, collectionID int64, forUpdate bool) (Collection, error) {
+	query := `
+		SELECT
+			id, kind, COALESCE(owner_user_id, 0), visibility,
+			title, sort_title, overview, poster_blob_key,
+			created_at, updated_at
+		FROM collections
+		WHERE id = $1`
+	if forUpdate {
+		query += ` FOR UPDATE`
+	}
+	var (
+		c       Collection
+		kindRaw string
+		visRaw  string
+	)
+	err := q.QueryRow(ctx, query, collectionID).Scan(
+		&c.ID, &kindRaw, &c.OwnerUserID, &visRaw,
+		&c.Title, &c.SortTitle, &c.Overview, &c.PosterBlobKey,
+		&c.CreatedAt, &c.UpdatedAt,
+	)
+	if err != nil {
+		return Collection{}, mapPGError(err)
+	}
+	c.Kind = Kind(kindRaw)
+	c.Visibility = Visibility(visRaw)
+	return c, nil
+}
+
+func queryEntries(ctx context.Context, q pgQuerier, collectionID int64) ([]Entry, error) {
+	rows, err := q.Query(ctx, `
+		SELECT collection_id, item_id, position, added_at
+		FROM collection_entries
+		WHERE collection_id = $1
+		ORDER BY position ASC, item_id ASC`,
+		collectionID,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
+
+	out := make([]Entry, 0)
+	for rows.Next() {
+		var e Entry
+		if err := rows.Scan(&e.CollectionID, &e.ItemID, &e.Position, &e.AddedAt); err != nil {
+			return nil, mapPGError(err)
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapPGError(err)
+	}
+	return out, nil
+}
+
+func queryShares(ctx context.Context, q pgQuerier, collectionID int64) ([]Share, error) {
+	rows, err := q.Query(ctx, `
+		SELECT collection_id, user_id, can_edit
+		FROM collection_shares
+		WHERE collection_id = $1
+		ORDER BY user_id ASC`,
+		collectionID,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
+
+	var out []Share
+	for rows.Next() {
+		var s Share
+		if err := rows.Scan(&s.CollectionID, &s.UserID, &s.CanEdit); err != nil {
+			return nil, mapPGError(err)
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapPGError(err)
+	}
+	return out, nil
+}
+
+func replaceEntriesTx(ctx context.Context, tx pgx.Tx, collectionID int64, entries []Entry) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM collection_entries WHERE collection_id = $1`, collectionID); err != nil {
+		return mapPGError(err)
+	}
+	for _, e := range entries {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO collection_entries (collection_id, item_id, position, added_at)
+			VALUES ($1, $2, $3, $4)`,
+			collectionID, e.ItemID, e.Position, e.AddedAt.UTC(),
+		); err != nil {
+			return mapPGError(err)
+		}
+	}
+	return nil
+}
+
+func mapPGError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505":
+			return fmt.Errorf("%w: %s", ErrConflict, pgErr.Message)
+		case "23503", "23514", "22P02":
+			return fmt.Errorf("%w: %s", ErrInvalidInput, pgErr.Message)
+		}
+	}
+	return err
+}

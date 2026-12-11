@@ -553,3 +553,130 @@ test('web/player/src contains zero legacy Emby paths and zero admin API referenc
     );
   }
 });
+
+test('PlayerApiClient exercises all native /api/v1/collections endpoints with Bearer auth', async () => {
+  const requests: Array<{
+    method: string;
+    url: string;
+    auth: string | null;
+    body: unknown;
+  }> = [];
+
+  const sampleDetail = {
+    id: 11,
+    kind: 'playlist',
+    owner_user_id: 7,
+    visibility: 'private',
+    title: 'Sci-Fi Queue',
+    sort_title: 'sci-fi queue',
+    item_count: 2,
+    can_edit: true,
+    created_at: '2026-12-10T12:00:00Z',
+    updated_at: '2026-12-10T12:00:00Z',
+    entries: [
+      { item_id: 42, position: 0, added_at: '2026-12-10T12:00:00Z' },
+      { item_id: 43, position: 1, added_at: '2026-12-10T12:01:00Z' },
+    ],
+    items: [],
+    shares: [],
+  };
+
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = input instanceof URL ? input.href : typeof input === 'string' ? input : input.url;
+    const parsed = new URL(urlStr);
+    const headers = new Headers(init?.headers);
+    const body = init?.body ? (JSON.parse(String(init.body)) as unknown) : undefined;
+    requests.push({
+      method: init?.method ?? 'GET',
+      url: `${parsed.pathname}${parsed.search}`,
+      auth: headers.get('Authorization'),
+      body,
+    });
+
+    if (parsed.pathname === '/api/v1/collections' && (init?.method ?? 'GET') === 'GET') {
+      return new Response(
+        JSON.stringify({ collections: [sampleDetail], total: 1, offset: 0, limit: 25 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (parsed.pathname === '/api/v1/collections' && init?.method === 'POST') {
+      return new Response(JSON.stringify(sampleDetail), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (parsed.pathname === '/api/v1/collections/11' && (init?.method ?? 'GET') === 'GET') {
+      return new Response(JSON.stringify(sampleDetail), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (parsed.pathname === '/api/v1/collections/11' && init?.method === 'PATCH') {
+      return new Response(JSON.stringify({ ...sampleDetail, title: 'Updated Queue' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (parsed.pathname === '/api/v1/collections/11' && init?.method === 'DELETE') {
+      return new Response(null, { status: 204 });
+    }
+    if (
+      parsed.pathname === '/api/v1/collections/11/items' ||
+      parsed.pathname === '/api/v1/collections/11/items/42' ||
+      parsed.pathname === '/api/v1/collections/11/items/order'
+    ) {
+      return new Response(JSON.stringify(sampleDetail), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (parsed.pathname === '/api/v1/collections/11/shares/9' && init?.method === 'PUT') {
+      return new Response(
+        JSON.stringify({ collection_id: 11, user_id: 9, can_edit: true }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (parsed.pathname === '/api/v1/collections/11/shares/9' && init?.method === 'DELETE') {
+      return new Response(null, { status: 204 });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  await withMockFetch(mockFetch, async () => {
+    const storage = new MemoryStorage();
+    const client = new PlayerApiClient('https://goby.example', storage);
+    client.setSession({ token: 'tok-col-1', sessionId: 5, user: SAMPLE_USER });
+
+    const list = await client.listCollections({ kind: 'playlist', offset: 0, limit: 25 });
+    assert.equal(list.total, 1);
+
+    const created = await client.createCollection({
+      kind: 'playlist',
+      title: 'Sci-Fi Queue',
+      item_ids: [42],
+    });
+    assert.equal(created.id, 11);
+
+    const fetched = await client.getCollection(11);
+    assert.equal(fetched.entries.length, 2);
+
+    const updated = await client.updateCollection(11, { title: 'Updated Queue' });
+    assert.equal(updated.title, 'Updated Queue');
+
+    await client.addCollectionItems(11, [43]);
+    await client.reorderCollectionItems(11, [43, 42]);
+    await client.removeCollectionItem(11, 42);
+
+    const share = await client.setCollectionShare(11, 9, true);
+    assert.equal(share.can_edit, true);
+    await client.removeCollectionShare(11, 9);
+    await client.deleteCollection(11);
+  });
+
+  assert.equal(requests.length, 10);
+  for (const req of requests) {
+    assert.ok(req.url.startsWith('/api/v1/collections'), `unexpected path: ${req.url}`);
+    assert.equal(req.auth, 'Bearer tok-col-1');
+  }
+});
+

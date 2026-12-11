@@ -13,6 +13,7 @@ import (
 
 	"github.com/moooyo/goby/internal/compat"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -52,6 +53,7 @@ type Config struct {
 
 	Identity       *identity.Service
 	Catalog        *catalog.Service
+	Collections    *collections.Service
 	Playstate      *playstate.Service
 	MediaPlane     *mediaplane.Service
 	Blobs          blob.Store
@@ -76,6 +78,7 @@ type Adapter struct {
 
 	identity       *identity.Service
 	catalog        *catalog.Service
+	collections    *collections.Service
 	playstate      *playstate.Service
 	mediaPlane     *mediaplane.Service
 	blobs          blob.Store
@@ -162,6 +165,7 @@ func NewAdapter(cfg Config) *Adapter {
 		gridDurationMS:            cfg.GridDurationMS,
 		identity:          cfg.Identity,
 		catalog:           cfg.Catalog,
+		collections:       cfg.Collections,
 		playstate:         cfg.Playstate,
 		mediaPlane:        cfg.MediaPlane,
 		blobs:             cfg.Blobs,
@@ -254,9 +258,18 @@ func (a *Adapter) buildHandler() http.Handler {
 	mux.Handle("GET /emby/users/{userId}/items/latest", a.requireAuth(a.handleUserItemsLatest))
 	mux.Handle("GET /emby/users/{userId}/items/resume", a.requireAuth(a.handleUserItemsResume))
 	mux.Handle("GET /emby/shows/nextup", a.requireAuth(a.handleShowsNextUp))
-	mux.Handle("GET /emby/items", a.requireAuth(a.handleUserItems))
-	mux.Handle("GET /emby/users/{userId}/items", a.requireAuth(a.handleUserItems))
-	mux.Handle("GET /emby/users/{userId}/items/{itemId}", a.requireAuth(a.handleUserItemDetail))
+	mux.Handle("GET /emby/items", a.requireAuth(a.handleUserItemsOrCollections))
+	mux.Handle("GET /emby/users/{userId}/items", a.requireAuth(a.handleUserItemsOrCollections))
+	mux.Handle("GET /emby/users/{userId}/items/{itemId}", a.requireAuth(a.handleUserItemDetailOrCollection))
+
+	// Collections (BoxSets) & Playlists.
+	mux.Handle("POST /emby/collections", a.requireAuth(a.handleCreateCollection))
+	mux.Handle("POST /emby/collections/{collectionId}/items", a.requireAuth(a.handleAddCollectionOrPlaylistItems))
+	mux.Handle("DELETE /emby/collections/{collectionId}/items", a.requireAuth(a.handleRemoveCollectionOrPlaylistItems))
+	mux.Handle("POST /emby/playlists", a.requireAuth(a.handleCreatePlaylist))
+	mux.Handle("GET /emby/playlists/{collectionId}/items", a.requireAuth(a.handleGetPlaylistItems))
+	mux.Handle("POST /emby/playlists/{collectionId}/items", a.requireAuth(a.handleAddCollectionOrPlaylistItems))
+	mux.Handle("DELETE /emby/playlists/{collectionId}/items", a.requireAuth(a.handleRemoveCollectionOrPlaylistItems))
 	mux.Handle("GET /emby/items/{itemId}/ancestors", a.requireAuth(a.handleItemAncestors))
 	mux.Handle("GET /emby/items/{itemId}/thememedia", a.requireAuth(a.handleItemThemeMedia))
 	mux.Handle("GET /emby/mediasegments/{itemId}", a.requireAuth(a.handleMediaSegments))

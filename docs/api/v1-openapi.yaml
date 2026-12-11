@@ -142,6 +142,224 @@ paths:
       responses:
         '200':
           description: Search results
+  /api/v1/collections:
+    get:
+      operationId: listCollections
+      summary: List collections and playlists accessible to the authenticated user
+      parameters:
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [boxset, playlist]
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: Paginated collection list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionListResponse'
+    post:
+      operationId: createCollection
+      summary: Create a new boxset or ordered playlist owned by the authenticated user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CollectionCreateRequest'
+      responses:
+        '201':
+          description: Created collection with RBAC-hydrated entries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionDetail'
+  /api/v1/collections/{collectionId}:
+    get:
+      operationId: getCollection
+      summary: Fetch a collection or playlist with RBAC-hydrated ordered items and shares
+      parameters:
+        - name: collectionId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Collection detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionDetail'
+    patch:
+      operationId: updateCollection
+      summary: Update collection metadata (visibility change restricted to owner or admin)
+      parameters:
+        - name: collectionId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CollectionUpdateRequest'
+      responses:
+        '200':
+          description: Updated collection
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Collection'
+    delete:
+      operationId: deleteCollection
+      summary: Delete a collection or playlist (owner or admin only)
+      parameters:
+        - name: collectionId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: Deleted
+  /api/v1/collections/{collectionId}/items:
+    post:
+      operationId: addCollectionItems
+      summary: Deduplicate and append items to a collection or playlist
+      parameters:
+        - name: collectionId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CollectionItemsRequest'
+      responses:
+        '200':
+          description: Updated collection detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionDetail'
+  /api/v1/collections/{collectionId}/items/{itemId}:
+    delete:
+      operationId: removeCollectionItem
+      summary: Remove an item from a collection or playlist and compact entry positions
+      parameters:
+        - name: collectionId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Updated collection detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionDetail'
+  /api/v1/collections/{collectionId}/items/order:
+    put:
+      operationId: reorderCollectionItems
+      summary: Reorder entries in a collection or playlist atomically
+      parameters:
+        - name: collectionId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CollectionItemsRequest'
+      responses:
+        '200':
+          description: Updated collection detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionDetail'
+  /api/v1/collections/{collectionId}/shares/{userId}:
+    put:
+      operationId: setCollectionShare
+      summary: Grant or update a user share on a collection or playlist (owner or admin only)
+      parameters:
+        - name: collectionId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CollectionShareRequest'
+      responses:
+        '200':
+          description: Updated share grant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CollectionShare'
+    delete:
+      operationId: removeCollectionShare
+      summary: Revoke a user share on a collection or playlist (owner or admin only)
+      parameters:
+        - name: collectionId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: Share revoked
   /api/v1/playback/capabilities:
     get:
       operationId: getPlaybackCapabilities
@@ -1258,3 +1476,144 @@ components:
           type: number
         draining:
           type: boolean
+    Collection:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        kind:
+          type: string
+          enum: [boxset, playlist]
+        owner_user_id:
+          type: integer
+          format: int64
+        visibility:
+          type: string
+          enum: [private, shared, public]
+        title:
+          type: string
+        sort_title:
+          type: string
+        overview:
+          type: string
+        poster_blob_key:
+          type: string
+        poster_url:
+          type: string
+        item_count:
+          type: integer
+        can_edit:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    CollectionEntry:
+      type: object
+      properties:
+        item_id:
+          type: integer
+          format: int64
+        position:
+          type: integer
+        added_at:
+          type: string
+          format: date-time
+        item:
+          $ref: '#/components/schemas/ItemSummary'
+    CollectionShare:
+      type: object
+      properties:
+        collection_id:
+          type: integer
+          format: int64
+        user_id:
+          type: integer
+          format: int64
+        can_edit:
+          type: boolean
+    CollectionDetail:
+      allOf:
+        - $ref: '#/components/schemas/Collection'
+        - type: object
+          properties:
+            entries:
+              type: array
+              items:
+                $ref: '#/components/schemas/CollectionEntry'
+            items:
+              type: array
+              items:
+                $ref: '#/components/schemas/ItemSummary'
+            shares:
+              type: array
+              items:
+                $ref: '#/components/schemas/CollectionShare'
+    CollectionListResponse:
+      type: object
+      properties:
+        collections:
+          type: array
+          items:
+            $ref: '#/components/schemas/Collection'
+        total:
+          type: integer
+        offset:
+          type: integer
+        limit:
+          type: integer
+    CollectionCreateRequest:
+      type: object
+      required: [kind, title]
+      properties:
+        kind:
+          type: string
+          enum: [boxset, playlist]
+        visibility:
+          type: string
+          enum: [private, shared, public]
+        title:
+          type: string
+        sort_title:
+          type: string
+        overview:
+          type: string
+        poster_blob_key:
+          type: string
+        item_ids:
+          type: array
+          items:
+            type: integer
+            format: int64
+    CollectionUpdateRequest:
+      type: object
+      properties:
+        title:
+          type: string
+        sort_title:
+          type: string
+        overview:
+          type: string
+        visibility:
+          type: string
+          enum: [private, shared, public]
+        poster_blob_key:
+          type: string
+    CollectionItemsRequest:
+      type: object
+      required: [item_ids]
+      properties:
+        item_ids:
+          type: array
+          items:
+            type: integer
+            format: int64
+    CollectionShareRequest:
+      type: object
+      properties:
+        can_edit:
+          type: boolean
+

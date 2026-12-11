@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
@@ -30,6 +31,7 @@ type Config struct {
 	NodeID            string
 	Identity          *identity.Service
 	Catalog           *catalog.Service
+	Collections       *collections.Service
 	Playstate         *playstate.Service
 	MediaPlane        *mediaplane.Service
 	Workers           *compute.WorkerRegistry
@@ -48,6 +50,7 @@ type Handler struct {
 	nodeID            string
 	identity          *identity.Service
 	catalog           *catalog.Service
+	collections       *collections.Service
 	playstate         *playstate.Service
 	mediaPlane        *mediaplane.Service
 	workers           *compute.WorkerRegistry
@@ -86,6 +89,7 @@ func NewHandler(cfg Config) *Handler {
 		nodeID:            nodeID,
 		identity:          cfg.Identity,
 		catalog:           cfg.Catalog,
+		collections:       cfg.Collections,
 		playstate:         cfg.Playstate,
 		mediaPlane:        cfg.MediaPlane,
 		workers:           cfg.Workers,
@@ -117,6 +121,18 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/series/{seriesId}/episodes", h.withAuth(h.handleSeriesEpisodes))
 	mux.HandleFunc("GET /api/v1/items/{itemId}", h.withAuth(h.handleGetItem))
 	mux.HandleFunc("GET /api/v1/search", h.withAuth(h.handleSearch))
+
+	// Collections & Playlists (boxsets + ordered playlists with per-user ACL shares)
+	mux.HandleFunc("GET /api/v1/collections", h.withAuth(h.handleListCollections))
+	mux.HandleFunc("POST /api/v1/collections", h.withAuth(h.handleCreateCollection))
+	mux.HandleFunc("GET /api/v1/collections/{collectionId}", h.withAuth(h.handleGetCollection))
+	mux.HandleFunc("PATCH /api/v1/collections/{collectionId}", h.withAuth(h.handleUpdateCollection))
+	mux.HandleFunc("DELETE /api/v1/collections/{collectionId}", h.withAuth(h.handleDeleteCollection))
+	mux.HandleFunc("POST /api/v1/collections/{collectionId}/items", h.withAuth(h.handleAddCollectionItems))
+	mux.HandleFunc("DELETE /api/v1/collections/{collectionId}/items/{itemId}", h.withAuth(h.handleRemoveCollectionItem))
+	mux.HandleFunc("PUT /api/v1/collections/{collectionId}/items/order", h.withAuth(h.handleReorderCollectionItems))
+	mux.HandleFunc("PUT /api/v1/collections/{collectionId}/shares/{userId}", h.withAuth(h.handleSetCollectionShare))
+	mux.HandleFunc("DELETE /api/v1/collections/{collectionId}/shares/{userId}", h.withAuth(h.handleRemoveCollectionShare))
 
 	// Playback (1-RTT bootstrap minting /media/v1/... signed ?ticket= URLs)
 	mux.HandleFunc("GET /api/v1/playback/capabilities", h.withAuth(h.handlePlaybackCapabilities))
