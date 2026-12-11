@@ -661,8 +661,9 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 			t.Fatalf("parse emitted seg1: %v", err)
 		}
 		gotStartMS := int64(frag.BaseDecodeTime) * 1000 / int64(frag.Timescale)
-		if frag.Sequence != 2 {
-			t.Fatalf("expected seeked seg1 mfhd.sequence_number=2, got %d", frag.Sequence)
+		wantSeq := uint32(1)*stream.ChunkedSequenceStride + 1
+		if frag.Sequence != wantSeq {
+			t.Fatalf("expected seeked seg1 mfhd.sequence_number=%d, got %d", wantSeq, frag.Sequence)
 		}
 		if gotStartMS < 3500 || gotStartMS > 4500 {
 			t.Fatalf("expected seeked seg1 canonical tfdt ~4000ms, got %dms (base=%d timescale=%d)", gotStartMS, frag.BaseDecodeTime, frag.Timescale)
