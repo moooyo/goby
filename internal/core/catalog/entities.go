@@ -93,21 +93,44 @@ func (s *Service) ListEntities(ctx context.Context, access UserAccess, kind stri
 
 // AlbumDrillDown returns ordered playable tracks belonging to albumID with RBAC and live UserState.
 func (s *Service) AlbumDrillDown(ctx context.Context, access UserAccess, albumID int64) (out []ItemSummary, err error) {
-	sh, ref, ok := s.index.findItem(albumID)
-	if !ok || sh.refKindCode(ref) != kindCodeAlbum {
+	if albumID <= 0 {
 		return nil, ErrNotFound
 	}
-	if !sh.allowsRef(access, ref) {
+	if s.pgDirect {
+		if fbRepo, ok := s.repo.(AlbumDrillDownFallbackRepository); ok {
+			items, err := fbRepo.QueryAlbumDrillDownFallback(ctx, access, albumID)
+			if err != nil {
+				return nil, err
+			}
+			s.overlayWriteThroughList(access.UserID, items)
+			return items, nil
+		}
+		return nil, ErrNotFound
+	}
+	sh, album, ok := s.index.findItemSnapshot(albumID)
+	if !ok || album.Kind != KindAlbum {
+		if !s.index.allAccessibleShardsHealthy(access) {
+			if fbRepo, ok := s.repo.(AlbumDrillDownFallbackRepository); ok {
+				items, err := fbRepo.QueryAlbumDrillDownFallback(ctx, access, albumID)
+				if err != nil {
+					return nil, err
+				}
+				s.overlayWriteThroughList(access.UserID, items)
+				return items, nil
+			}
+		}
+		return nil, ErrNotFound
+	}
+	if !access.AllowsItem(&album) {
 		return nil, ErrForbidden
 	}
-	u, err := s.hydrateUser(ctx, access.UserID)
+	states, err := s.hydrateUser(ctx, access.UserID)
 	if err != nil {
 		return nil, err
 	}
-	for _, r := range sh.tracksForAlbum(albumID) {
-		if sh.allowsRef(access, r) {
-			tr := sh.materializeRef(r)
-			tr.UserState = hydrateItemUserState(sh, r, &tr, u, access)
+	for _, tr := range sh.tracksForAlbum(albumID) {
+		if access.AllowsItem(&tr) {
+			tr.UserState = hydrateMemItemState(sh, &tr, states, access)
 			out = append(out, tr)
 		}
 	}

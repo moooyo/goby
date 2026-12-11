@@ -373,17 +373,17 @@ func TestDetailCacheDeepCopiesPlayableSegmentsAndUserInvalidation(t *testing.T) 
 
 	idx := NewIndex(DefaultIndexConfig())
 	idx.ApplyUserStateDelta(11, 77, UserItemSummary{Watched: true, PlayCount: 2})
-	if _, err := idx.getOrLoadUser(context.Background(), 11, func(context.Context, int64) (map[int64]UserItemSummary, error) {
+	if _, err := idx.getOrLoadUserStates(context.Background(), 11, func(context.Context, int64) (map[int64]UserItemSummary, error) {
 		return map[int64]UserItemSummary{77: {Watched: true, PlayCount: 2}}, nil
 	}); err != nil {
-		t.Fatalf("getOrLoadUser: %v", err)
+		t.Fatalf("getOrLoadUserStates: %v", err)
 	}
-	if idx.CachedUserCount() != 1 {
-		t.Fatalf("CachedUserCount = %d, want 1", idx.CachedUserCount())
+	if idx.Stats().CachedUsers != 1 {
+		t.Fatalf("CachedUsers = %d, want 1", idx.Stats().CachedUsers)
 	}
 	idx.InvalidateUser(11)
-	if idx.CachedUserCount() != 0 {
-		t.Fatalf("expected CachedUserCount=0 after InvalidateUser, got %d", idx.CachedUserCount())
+	if idx.Stats().CachedUsers != 0 {
+		t.Fatalf("expected CachedUsers=0 after InvalidateUser, got %d", idx.Stats().CachedUsers)
 	}
 }
 

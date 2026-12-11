@@ -545,26 +545,25 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 		t.Fatalf("expected UpsertProgressBatch to preserve Favorite=true and update PositionMS=65000, got ok=%v err=%v st=%+v", ok, err, gotPS)
 	}
 
-	// 4. Degraded CQRS shard Home() falls back to PG17 QueryHomeFallback.
+	// 4. PG17 single-source-of-truth Home() serves directly from PG17 without Go-heap shard loading.
 	catRepo := catalog.NewPGRepository(adminPool)
-	// Tiny 1-byte RAM budget forces lib1 & lib2 shards into degraded mode.
 	tinyIdx := catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 1, MaxCachedUsers: 16})
 	catSvc := catalog.NewService(tinyIdx, catRepo)
 	if err := catSvc.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
-	if !tinyIdx.IsDegraded(lib1ID) {
-		t.Fatalf("expected lib1 shard to be degraded under 1-byte budget")
+	if st := tinyIdx.Stats(); st.LoadedShards != 0 || st.TotalItems != 0 {
+		t.Fatalf("expected PG17 single-source-of-truth mode to load 0 heap shards, got %+v", st)
 	}
 	home, err := catSvc.Home(ctx, catalog.UserAccess{UserID: userID, AllowedLibraries: map[int64]struct{}{lib1ID: {}, lib2ID: {}}}, 10)
 	if err != nil {
-		t.Fatalf("degraded Home(): %v", err)
+		t.Fatalf("PG-direct Home(): %v", err)
 	}
 	if len(home.Resume) == 0 || home.Resume[0].ID != item1ID || home.Resume[0].UserState.PositionMS != 65_000 {
-		t.Fatalf("expected degraded Home() PG fallback to return Resume item %d, got %+v", item1ID, home.Resume)
+		t.Fatalf("expected PG-direct Home() to return Resume item %d, got %+v", item1ID, home.Resume)
 	}
 	if len(home.Latest) < 2 {
-		t.Fatalf("expected degraded Home() PG fallback to return >=2 Latest items, got %d", len(home.Latest))
+		t.Fatalf("expected PG-direct Home() to return >=2 Latest items, got %d", len(home.Latest))
 	}
 
 	// 5. Jobs PGQueue PruneFinished removes aged done jobs.
@@ -702,26 +701,24 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 		t.Fatalf("expected relocated asset to preserve id=%d active, got id=%d status=%q", origAssetID, movedAssetID, movedStatus)
 	}
 
-	// 8. Incremental CQRS RefreshItems patches 1 updated item without rebuilding the shard.
+	// 8. PG17 single-source-of-truth RefreshItems invalidates DetailCache and reflects updated SQL title immediately.
 	normIdx := catalog.NewIndex(catalog.DefaultIndexConfig())
 	normSvc := catalog.NewService(normIdx, catRepo)
 	if err := normSvc.RefreshLibrary(ctx, lib1ID); err != nil {
 		t.Fatalf("initial RefreshLibrary: %v", err)
 	}
-	beforeStats := normSvc.Stats()
 	if _, err := adminPool.Exec(ctx, "UPDATE catalog_items SET title = 'Dune: Part One', sort_title = 'dune: part one', community_rating = 9.1 WHERE id = $1", item1ID); err != nil {
 		t.Fatalf("update title: %v", err)
 	}
 	if err := normSvc.RefreshItems(ctx, lib1ID, []int64{item1ID}); err != nil {
 		t.Fatalf("RefreshItems: %v", err)
 	}
-	afterStats := normSvc.Stats()
-	if afterStats.PatchCount != beforeStats.PatchCount+1 || afterStats.RebuildCount != beforeStats.RebuildCount {
-		t.Fatalf("expected incremental patch (+1 patch, +0 rebuild), before=%+v after=%+v", beforeStats, afterStats)
+	if st := normSvc.Stats(); st.LoadedShards != 0 || st.TotalItems != 0 {
+		t.Fatalf("expected PG17 single-source-of-truth mode to keep 0 heap shards, got %+v", st)
 	}
 	sum, err := normSvc.GetItemSummary(ctx, catalog.UserAccess{UserID: userID, AllowedLibraries: map[int64]struct{}{lib1ID: {}}}, item1ID)
 	if err != nil || sum.Title != "Dune: Part One" {
-		t.Fatalf("expected patched title 'Dune: Part One', got %+v err=%v", sum, err)
+		t.Fatalf("expected updated title 'Dune: Part One', got %+v err=%v", sum, err)
 	}
 }
 

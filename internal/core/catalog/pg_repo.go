@@ -11,14 +11,19 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/moooyo/goby/internal/kernel/textfold"
 )
 
 var (
-	_ Repository                = (*PGRepository)(nil)
-	_ HomeFallbackRepository    = (*PGRepository)(nil)
-	_ ItemSummaryLoader         = (*PGRepository)(nil)
-	_ BatchDetailRepository     = (*PGRepository)(nil)
-	_ LongTailCapableRepository = (*PGRepository)(nil)
+	_ Repository                       = (*PGRepository)(nil)
+	_ HomeFallbackRepository           = (*PGRepository)(nil)
+	_ SearchFallbackRepository         = (*PGRepository)(nil)
+	_ DrillDownFallbackRepository      = (*PGRepository)(nil)
+	_ AlbumDrillDownFallbackRepository = (*PGRepository)(nil)
+	_ ItemSummaryLoader                = (*PGRepository)(nil)
+	_ BatchDetailRepository            = (*PGRepository)(nil)
+	_ LongTailCapableRepository        = (*PGRepository)(nil)
+	_ pgSingleSourceRepo               = (*PGRepository)(nil)
 )
 
 const pageDurationsCTE = `page_durations AS (
@@ -156,6 +161,12 @@ func (r *PGRepository) hasPGSearch(ctx context.Context) bool {
 // SupportsLongTail reports that PGRepository executes full multi-facet SQL queries.
 func (r *PGRepository) SupportsLongTail() bool {
 	return r != nil && r.pool != nil
+}
+
+// IsPGSingleSource reports that PGRepository serves catalog reads directly from
+// PostgreSQL 17 without materializing full library shards in Go heap.
+func (r *PGRepository) IsPGSingleSource() bool {
+	return true
 }
 
 func (r *PGRepository) ensurePool() error {
@@ -1733,9 +1744,9 @@ func buildSearchFallbackSQL(
 		return selectSQL, args
 	}
 
-	// Stock PG17 fallback: fold query tokens via normalizeSearchText so multi-token,
+	// Stock PG17 fallback: fold query tokens via textfold.NormalizeSearchText so multi-token,
 	// tags, release year, and folded CJK/diacritics match ci.search_text as well as titles.
-	folded := normalizeSearchText(query)
+	folded := textfold.NormalizeSearchText(query)
 	tokens := strings.Fields(folded)
 	if len(tokens) == 0 {
 		tokens = []string{strings.TrimSpace(query)}
@@ -1865,6 +1876,32 @@ func (r *PGRepository) QuerySeriesDrillDownFallback(
 	}
 
 	return r.querySeriesChildren(ctx, access, series.LibraryID, seasonID, KindEpisode, true)
+}
+
+// QueryAlbumDrillDownFallback returns ordered tracks belonging to albumID directly
+// from PostgreSQL 17 with RBAC checks and user playstate hydration.
+func (r *PGRepository) QueryAlbumDrillDownFallback(
+	ctx context.Context,
+	access UserAccess,
+	albumID int64,
+) ([]ItemSummary, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	if albumID <= 0 {
+		return nil, ErrNotFound
+	}
+	album, err := r.loadItemSummaryRaw(ctx, access.UserID, albumID)
+	if err != nil {
+		return nil, err
+	}
+	if album.Kind != KindAlbum {
+		return nil, ErrNotFound
+	}
+	if !access.AllowsItem(&album) {
+		return nil, ErrForbidden
+	}
+	return r.querySeriesChildren(ctx, access, album.LibraryID, albumID, KindTrack, true)
 }
 
 func (r *PGRepository) querySeriesChildren(
