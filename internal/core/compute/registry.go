@@ -86,6 +86,10 @@ type CapabilityRequirement struct {
 	RequireVAAPIDeinterlace bool
 	RequireVulkanTonemap    bool
 	RequireVulkanYadif      bool
+	// PreferredWorkerID optionally pins routing to a warm session-affiliated
+	// worker when it is healthy, non-draining, not busy-cooled, matches the
+	// top capability tier, and has available slot headroom.
+	PreferredWorkerID string
 }
 
 // CapabilityRequirementFromPlan derives a remote worker CapabilityRequirement
@@ -554,6 +558,28 @@ func (r *WorkerRegistry) ObserveWorkerFreeSlots(workerID string, freeSlots int) 
 	r.mu.Unlock()
 }
 
+// ReleaseWorkerSlotHint increments the locally cached FreeSlots hint for
+// workerID by 1 (clamped to EncodeSlots) when a 200 OK stream completes so
+// single-slot or busy workers do not appear stale at FreeSlots==0 between
+// periodic heartbeats.
+func (r *WorkerRegistry) ReleaseWorkerSlotHint(workerID string) {
+	workerID = strings.TrimSpace(workerID)
+	if workerID == "" {
+		return
+	}
+	r.mu.Lock()
+	if rec, ok := r.workersCache[workerID]; ok && !rec.Draining {
+		if rec.EncodeSlots <= 0 || rec.FreeSlots < rec.EncodeSlots {
+			rec.FreeSlots++
+			r.workersCache[workerID] = rec
+		}
+		if rec.FreeSlots > 0 {
+			delete(r.busyUntil, workerID)
+		}
+	}
+	r.mu.Unlock()
+}
+
 // MarkWorkerUnhealthy places workerID in a temporary per-node failure backoff
 // window so dead/unreachable workers are bypassed immediately without waiting
 // for StaleTTL expiry.
@@ -657,10 +683,38 @@ func (r *WorkerRegistry) SelectCandidates(ctx context.Context, req CapabilityReq
 		return candidates[i].rec.WorkerID < candidates[j].rec.WorkerID
 	})
 
+	// Promote PreferredWorkerID to index 0 when it is in the top capability tier.
+	// Any unhealthy, draining, or busy-cooled worker was already filtered out above,
+	// and a same-session seek on a warm worker preempts its own slot server-side.
+	preferredID := strings.TrimSpace(req.PreferredWorkerID)
+	promotedPreferred := false
+	if preferredID != "" && len(candidates) > 1 {
+		topScore := candidates[0].score
+		for i := range candidates {
+			if candidates[i].rec.WorkerID != preferredID {
+				continue
+			}
+			if candidates[i].score == topScore {
+				if i > 0 {
+					chosen := candidates[i]
+					copy(candidates[1:i+1], candidates[0:i])
+					candidates[0] = chosen
+				}
+				promotedPreferred = true
+			}
+			break
+		}
+	}
+
 	// Apply light atomic round-robin tie-breaking rotation across contiguous
 	// equal-tier groups with FreeSlots > 0 so concurrent requests across multiple
 	// goby nodes do not herd onto the lexicographically-first worker ID between heartbeats.
-	for start := 0; start < len(candidates); {
+	// Keep index 0 fixed when PreferredWorkerID was promoted for session affinity.
+	startIdx := 0
+	if promotedPreferred {
+		startIdx = 1
+	}
+	for start := startIdx; start < len(candidates); {
 		end := start + 1
 		for end < len(candidates) &&
 			candidates[end].score == candidates[start].score &&

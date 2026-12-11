@@ -3908,4 +3908,144 @@ func TestSchedulerAdaptiveSeekDebounce(t *testing.T) {
 	}
 }
 
+func TestRemoteWorkerRunnerSessionAffinityAndFailover(t *testing.T) {
+	ctx := context.Background()
+	auth, err := workerwire.NewAuthenticator([]byte(strings.Repeat("a", 32)))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	var drainingWorker atomic.Value
+	drainingWorker.Store("")
+	var mu sync.Mutex
+	var hitsByWorker = make(map[string][]int64)
+
+	makeWorkerSrv := func(workerID string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if drainingWorker.Load().(string) == workerID {
+				w.Header().Set(workerwire.HeaderWorkerReason, workerwire.WorkerReasonDraining)
+				w.Header().Set(workerwire.HeaderWorkerFreeSlots, "0")
+				http.Error(w, "draining", http.StatusServiceUnavailable)
+				return
+			}
+			var hdr workerwire.WindowJobHeader
+			if err := json.Unmarshal([]byte(r.Header.Get(HeaderJobSpec)), &hdr); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			mu.Lock()
+			hitsByWorker[workerID] = append(hitsByWorker[workerID], hdr.SessionID)
+			mu.Unlock()
+
+			w.Header().Set(workerwire.HeaderWorkerFreeSlots, "2")
+			w.WriteHeader(http.StatusOK)
+			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init-" + workerID)})
+			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: int32(hdr.StartSegment), Data: []byte("seg-" + workerID)})
+			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+		}))
+	}
+
+	srvA := makeWorkerSrv("worker-a")
+	defer srvA.Close()
+	srvB := makeWorkerSrv("worker-b")
+	defer srvB.Close()
+	srvC := makeWorkerSrv("worker-c")
+	defer srvC.Close()
+
+	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, time.Minute)
+	defer reg.Close()
+	for _, w := range []struct {
+		id  string
+		url string
+	}{
+		{"worker-a", srvA.URL},
+		{"worker-b", srvB.URL},
+		{"worker-c", srvC.URL},
+	} {
+		if err := reg.Heartbeat(ctx, WorkerRecord{
+			WorkerID:     w.id,
+			AdvertiseURL: w.url,
+			Capabilities: ffmpeg.HardwareMatrix{
+				Backend: ffmpeg.BackendSoftware,
+				Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+			},
+			EncodeSlots: 2,
+			FreeSlots:   2,
+		}); err != nil {
+			t.Fatalf("Heartbeat %s: %v", w.id, err)
+		}
+	}
+
+	runner := &RemoteWorkerRunner{
+		Registry: reg,
+		Auth:     auth,
+		CallerID: "edge-node-1",
+		Client:   srvA.Client(),
+	}
+
+	dispatch := func(sessionID int64, seg int) string {
+		t.Helper()
+		var gotWorker string
+		req := SegmentRequest{
+			SessionID:      sessionID,
+			AssetID:        500,
+			MediaRevision:  1,
+			ProfileHash:    "720p-h264",
+			Track:          "muxed",
+			SegmentIndex:   seg,
+			GridDurationMS: 4000,
+			Mode:           ModeWindowCMAF,
+			SourceRangeURL: "http://edge/media/500/direct",
+			WindowSpec:     &ffmpeg.WindowTranscodeSpec{VideoCodec: "h264", AudioCodec: "aac"},
+		}
+		err := runner.RunStream(ctx, req, func(idx int, data []byte) error {
+			if idx == -1 && strings.HasPrefix(string(data), "init-") {
+				gotWorker = strings.TrimPrefix(string(data), "init-")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("RunStream(s=%d, seg=%d): %v", sessionID, seg, err)
+		}
+		return gotWorker
+	}
+
+	// 1. Session 101 runs 5 consecutive seeks/batches and MUST stick to its first worker.
+	pinned := dispatch(101, 0)
+	for _, seg := range []int{4, 12, 2, 20} {
+		if got := dispatch(101, seg); got != pinned {
+			t.Fatalf("session 101 seg=%d routed to %q, want pinned %q", seg, got, pinned)
+		}
+	}
+	st := runner.AffinityStats()
+	if st.Hits != 4 || st.Misses != 1 || st.Failovers != 0 {
+		t.Fatalf("unexpected affinity stats after 5 pinned runs: %+v", st)
+	}
+
+	// 2. Distinct sessions 102 and 103 spread across the remaining healthy workers.
+	w102 := dispatch(102, 0)
+	w103 := dispatch(103, 0)
+	distinct := map[string]struct{}{pinned: {}, w102: {}, w103: {}}
+	if len(distinct) < 2 {
+		t.Fatalf("expected distinct sessions to spread across workers, got s101=%s s102=%s s103=%s", pinned, w102, w103)
+	}
+
+	// 3. When session 101's pinned worker enters draining, failover transparently
+	//    re-pins session 101 onto a healthy peer and sticks there on subsequent seeks.
+	drainingWorker.Store(pinned)
+	newPinned := dispatch(101, 24)
+	if newPinned == "" || newPinned == pinned {
+		t.Fatalf("expected failover away from draining %q, got %q", pinned, newPinned)
+	}
+	if got := dispatch(101, 28); got != newPinned {
+		t.Fatalf("post-failover session 101 seg=28 routed to %q, want re-pinned %q", got, newPinned)
+	}
+	st2 := runner.AffinityStats()
+	if st2.Failovers != 1 || st2.Hits != 5 {
+		t.Fatalf("unexpected affinity stats after failover: %+v", st2)
+	}
+}
+
+
 

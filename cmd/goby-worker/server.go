@@ -41,7 +41,15 @@ const (
 	retryAfterSeconds     = "1"
 	ewmaAlpha             = 0.3
 	defaultGridDurationMS = int64(4000)
+	sameSessionSlotGrace  = 50 * time.Millisecond
 )
+
+type activeWorkerJob struct {
+	id             uint64
+	startSegment   int
+	windowSegments int
+	cancel         context.CancelFunc
+}
 
 // FrameEmitter writes a single length-prefixed CMAF SegmentFrame onto the HTTP
 // response stream and flushes it immediately.
@@ -85,6 +93,10 @@ type WorkerServer struct {
 
 	ewmaMu   sync.Mutex
 	ewmaLoad float64
+
+	activeMu     sync.Mutex
+	activeSeq    uint64
+	activeBySess map[string]map[uint64]activeWorkerJob
 }
 
 // NewWorkerServer constructs a WorkerServer with a bounded encode slot semaphore.
@@ -113,13 +125,14 @@ func NewWorkerServer(
 		slotCount = defaultEncodeSlots
 	}
 	return &WorkerServer{
-		cfg:      cfg,
-		auth:     auth,
-		hw:       hw,
-		executor: executor,
-		logger:   logger,
-		nowFunc:  time.Now,
-		slots:    make(chan struct{}, slotCount),
+		cfg:          cfg,
+		auth:         auth,
+		hw:           hw,
+		executor:     executor,
+		logger:       logger,
+		nowFunc:      time.Now,
+		slots:        make(chan struct{}, slotCount),
+		activeBySess: make(map[string]map[uint64]activeWorkerJob),
 	}
 }
 
@@ -198,14 +211,127 @@ func (s *WorkerServer) recordUtilizationSample() {
 	s.ewmaMu.Unlock()
 }
 
+func workerSessionAffinityKey(job workerwire.WindowJobHeader) string {
+	sk := strings.TrimSpace(job.StreamKey)
+	if job.SessionID <= 0 || sk == "" {
+		return ""
+	}
+	return fmt.Sprintf("s%d:%s", job.SessionID, sk)
+}
+
+// preemptObsoleteSessionJobs cancels any in-flight job on this worker for the
+// same (SessionID, StreamKey) that is NOT a contiguous predecessor of job
+// (so forward sequential prefetches never cancel the finishing batch, while
+// backward or non-contiguous seeks preempt immediately to free their warm slot).
+// Returns true if this session already had at least one active job on this worker.
+func (s *WorkerServer) preemptObsoleteSessionJobs(job workerwire.WindowJobHeader) bool {
+	key := workerSessionAffinityKey(job)
+	if key == "" {
+		return false
+	}
+	var toCancel []context.CancelFunc
+	hadActive := false
+	s.activeMu.Lock()
+	if m := s.activeBySess[key]; len(m) > 0 {
+		hadActive = true
+		for _, aj := range m {
+			contiguousForward := aj.windowSegments > 0 && job.StartSegment == aj.startSegment+aj.windowSegments
+			if !contiguousForward {
+				toCancel = append(toCancel, aj.cancel)
+			}
+		}
+	}
+	s.activeMu.Unlock()
+	for _, cancelFn := range toCancel {
+		cancelFn()
+	}
+	return hadActive
+}
+
+func (s *WorkerServer) registerActiveSessionJob(job workerwire.WindowJobHeader, cancel context.CancelFunc) func() {
+	key := workerSessionAffinityKey(job)
+	if key == "" {
+		return func() {}
+	}
+	s.activeMu.Lock()
+	s.activeSeq++
+	id := s.activeSeq
+	if s.activeBySess == nil {
+		s.activeBySess = make(map[string]map[uint64]activeWorkerJob)
+	}
+	m := s.activeBySess[key]
+	if m == nil {
+		m = make(map[uint64]activeWorkerJob, 2)
+		s.activeBySess[key] = m
+	}
+	m[id] = activeWorkerJob{
+		id:             id,
+		startSegment:   job.StartSegment,
+		windowSegments: job.WindowSegments,
+		cancel:         cancel,
+	}
+	s.activeMu.Unlock()
+	return func() {
+		s.activeMu.Lock()
+		if cur := s.activeBySess[key]; cur != nil {
+			delete(cur, id)
+			if len(cur) == 0 {
+				delete(s.activeBySess, key)
+			}
+		}
+		s.activeMu.Unlock()
+	}
+}
+
 func (s *WorkerServer) tryAcquireSlot() (release func(), ok bool) {
-	s.drainMu.RLock()
-	if s.draining.Load() {
-		s.drainMu.RUnlock()
+	return s.tryAcquireSlotWithGrace(context.Background(), 0)
+}
+
+func (s *WorkerServer) tryAcquireSlotWithGrace(ctx context.Context, grace time.Duration) (release func(), ok bool) {
+	acquireOnce := func() (func(), bool) {
+		s.drainMu.RLock()
+		if s.draining.Load() {
+			s.drainMu.RUnlock()
+			return nil, false
+		}
+		select {
+		case s.slots <- struct{}{}:
+			s.wg.Add(1)
+			s.inflight.Add(1)
+			s.drainMu.RUnlock()
+			s.recordUtilizationSample()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					s.inflight.Add(-1)
+					<-s.slots
+					s.recordUtilizationSample()
+					s.wg.Done()
+				})
+			}, true
+		default:
+			s.drainMu.RUnlock()
+			return nil, false
+		}
+	}
+
+	if rel, acquired := acquireOnce(); acquired {
+		return rel, true
+	}
+	if grace <= 0 || s.IsDraining() {
 		return nil, false
 	}
+
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
 	select {
 	case s.slots <- struct{}{}:
+		s.drainMu.RLock()
+		if s.draining.Load() {
+			<-s.slots
+			s.drainMu.RUnlock()
+			return nil, false
+		}
 		s.wg.Add(1)
 		s.inflight.Add(1)
 		s.drainMu.RUnlock()
@@ -219,8 +345,9 @@ func (s *WorkerServer) tryAcquireSlot() (release func(), ok bool) {
 				s.wg.Done()
 			})
 		}, true
-	default:
-		s.drainMu.RUnlock()
+	case <-timer.C:
+		return nil, false
+	case <-ctx.Done():
 		return nil, false
 	}
 }
@@ -281,7 +408,12 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	release, acquired := s.tryAcquireSlot()
+	hadSameSession := s.preemptObsoleteSessionJobs(job)
+	slotGrace := time.Duration(0)
+	if hadSameSession {
+		slotGrace = sameSessionSlotGrace
+	}
+	release, acquired := s.tryAcquireSlotWithGrace(r.Context(), slotGrace)
 	if !acquired {
 		w.Header().Set("Retry-After", retryAfterSeconds)
 		w.Header().Set(workerwire.HeaderWorkerFreeSlots, "0")
@@ -295,6 +427,11 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	defer release()
+
+	jobCtx, cancelJob := context.WithCancel(reqid.WithContext(r.Context(), reqID))
+	defer cancelJob()
+	unregisterJob := s.registerActiveSessionJob(job, cancelJob)
+	defer unregisterJob()
 
 	if job.BurnSubtitleInBody {
 		subData, subErr := workerwire.ReadBurnSubtitlePreamble(r.Body)
@@ -348,8 +485,7 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 	}
 
 	jobStart := time.Now()
-	execCtx := reqid.WithContext(r.Context(), reqID)
-	if err := s.executor.ExecuteWindow(execCtx, job, input, emit); err != nil {
+	if err := s.executor.ExecuteWindow(jobCtx, job, input, emit); err != nil {
 		if !headersWritten {
 			s.logger.Warn("transcode window job failed",
 				"request_id", reqID,

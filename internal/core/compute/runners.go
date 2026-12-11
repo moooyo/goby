@@ -45,7 +45,22 @@ const (
 	maxStderrCaptureBytes            = 64 << 10
 	defaultRemoteCallerID            = "goby-node"
 	defaultMaxRemoteFailoverAttempts = 3
+	defaultRemoteAffinityTTL         = 5 * time.Minute
+	maxRemoteAffinityEntries         = 4096
 )
+
+// RemoteAffinityStats reports session-pinned worker routing counters for RemoteWorkerRunner.
+type RemoteAffinityStats struct {
+	Hits      int64 `json:"hits"`
+	Misses    int64 `json:"misses"`
+	Failovers int64 `json:"failovers"`
+	Pinned    int   `json:"pinned"`
+}
+
+type workerAffinityEntry struct {
+	workerID string
+	lastUsed time.Time
+}
 
 type remoteUnreachableError struct {
 	err error
@@ -371,9 +386,123 @@ type RemoteWorkerRunner struct {
 	MaxAttempts      int           // max candidate HTTP dispatch attempts; defaults to 3
 	UnhealthyBackoff time.Duration // local backoff duration on transport/5xx error; defaults to 15s
 	BusyBackoff      time.Duration // short local cooldown on 503 slots_busy; defaults to 500ms
+	AffinityTTL      time.Duration // session->worker pin TTL; defaults to 5m (negative disables pinning)
 	Now              func() time.Time
 
-	jobSeq atomic.Uint64
+	jobSeq           atomic.Uint64
+	affinityMu       sync.Mutex
+	affinity         map[string]workerAffinityEntry
+	affinityHits     atomic.Int64
+	affinityMisses   atomic.Int64
+	affinityFailover atomic.Int64
+}
+
+// AffinityStats returns point-in-time session-pinned remote worker routing metrics.
+func (r *RemoteWorkerRunner) AffinityStats() RemoteAffinityStats {
+	if r == nil {
+		return RemoteAffinityStats{}
+	}
+	r.affinityMu.Lock()
+	pinned := len(r.affinity)
+	r.affinityMu.Unlock()
+	return RemoteAffinityStats{
+		Hits:      r.affinityHits.Load(),
+		Misses:    r.affinityMisses.Load(),
+		Failovers: r.affinityFailover.Load(),
+		Pinned:    pinned,
+	}
+}
+
+func (r *RemoteWorkerRunner) affinityNow() time.Time {
+	if r != nil && r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *RemoteWorkerRunner) affinityTTL() time.Duration {
+	if r == nil || r.AffinityTTL == 0 {
+		return defaultRemoteAffinityTTL
+	}
+	if r.AffinityTTL < 0 {
+		return 0
+	}
+	return r.AffinityTTL
+}
+
+func remoteAffinityKey(req SegmentRequest) string {
+	sk := StreamKeyForRequest(req)
+	if req.SessionID > 0 {
+		return fmt.Sprintf("s%d:%s", req.SessionID, sk)
+	}
+	return sk
+}
+
+func (r *RemoteWorkerRunner) lookupPinnedWorker(key string) string {
+	ttl := r.affinityTTL()
+	if ttl <= 0 || key == "" {
+		return ""
+	}
+	now := r.affinityNow()
+	r.affinityMu.Lock()
+	defer r.affinityMu.Unlock()
+	if r.affinity == nil {
+		return ""
+	}
+	entry, ok := r.affinity[key]
+	if !ok {
+		return ""
+	}
+	if now.Sub(entry.lastUsed) > ttl {
+		delete(r.affinity, key)
+		return ""
+	}
+	return entry.workerID
+}
+
+func (r *RemoteWorkerRunner) pinWorker(key, workerID string) {
+	ttl := r.affinityTTL()
+	if ttl <= 0 || key == "" || workerID == "" {
+		return
+	}
+	now := r.affinityNow()
+	r.affinityMu.Lock()
+	defer r.affinityMu.Unlock()
+	if r.affinity == nil {
+		r.affinity = make(map[string]workerAffinityEntry, 64)
+	}
+	if len(r.affinity) >= maxRemoteAffinityEntries {
+		// Evict expired entries first, then oldest entry if still full.
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range r.affinity {
+			if now.Sub(v.lastUsed) > ttl {
+				delete(r.affinity, k)
+				continue
+			}
+			if oldestKey == "" || v.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.lastUsed
+			}
+		}
+		if len(r.affinity) >= maxRemoteAffinityEntries && oldestKey != "" {
+			delete(r.affinity, oldestKey)
+		}
+	}
+	r.affinity[key] = workerAffinityEntry{workerID: workerID, lastUsed: now}
+}
+
+func (r *RemoteWorkerRunner) unpinWorker(key, workerID string) {
+	if key == "" {
+		return
+	}
+	r.affinityMu.Lock()
+	if r.affinity != nil {
+		if cur, ok := r.affinity[key]; ok && (workerID == "" || cur.workerID == workerID) {
+			delete(r.affinity, key)
+		}
+	}
+	r.affinityMu.Unlock()
 }
 
 // BatchSize returns the short-batch segment count produced per remote worker
@@ -478,6 +607,10 @@ func (r *RemoteWorkerRunner) RunStreamProgressive(ctx context.Context, rawReq Se
 		startMS = req.AudioSpec.StartMS
 	}
 
+	affinityKey := remoteAffinityKey(req)
+	preferredWorkerID := r.lookupPinnedWorker(affinityKey)
+	capReq.PreferredWorkerID = preferredWorkerID
+
 	candidates, err := r.Registry.SelectCandidates(ctx, capReq)
 	if err != nil {
 		return err
@@ -516,11 +649,21 @@ func (r *RemoteWorkerRunner) RunStreamProgressive(ctx context.Context, rawReq Se
 		emittedAny, retryable, attemptErr := r.runCandidateStream(
 			ctx, req, worker, startSeg, startMS, useAudioSchedule, windowSegs, windowMS, emitChunk,
 		)
-		if attemptErr == nil {
-			return nil
-		}
-		if emittedAny {
+		if attemptErr == nil || emittedAny {
+			r.pinWorker(affinityKey, worker.WorkerID)
+			if preferredWorkerID != "" {
+				if worker.WorkerID == preferredWorkerID {
+					r.affinityHits.Add(1)
+				} else {
+					r.affinityFailover.Add(1)
+				}
+			} else {
+				r.affinityMisses.Add(1)
+			}
 			return attemptErr
+		}
+		if worker.WorkerID == preferredWorkerID {
+			r.unpinWorker(affinityKey, worker.WorkerID)
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -557,6 +700,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 ) (emittedAny bool, retryable bool, err error) {
 	jobHdr := workerwire.WindowJobHeader{
 		JobID:          fmt.Sprintf("s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
+		SessionID:      req.SessionID,
 		StreamKey:      StreamKeyForRequest(req),
 		Mode:           req.Mode,
 		StartSegment:   startSeg,
@@ -722,6 +866,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 
 	switch {
 	case resp.StatusCode == http.StatusOK:
+		defer r.Registry.ReleaseWorkerSlotHint(worker.WorkerID)
 	case resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		reason := strings.ToLower(strings.TrimSpace(resp.Header.Get(workerwire.HeaderWorkerReason)))

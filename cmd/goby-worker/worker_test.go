@@ -2186,3 +2186,137 @@ func TestWorkerBurnSubtitleBodyPreambleLargeASS(t *testing.T) {
 		t.Fatal("helperSupportsJob returned true for inline BurnSubtitleData job, want false")
 	}
 }
+
+func TestWorkerServerSameSessionSeekPreemptsAndReusesSlot(t *testing.T) {
+	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	now := time.Now().UTC()
+	cfg := testConfig(1) // single encode slot to prove zero-503 same-session seek reuse
+
+	startedSeg0 := make(chan struct{})
+	canceledSeg0 := make(chan struct{})
+	releaseContiguous := make(chan struct{})
+	startedContig0 := make(chan struct{})
+
+	exec := &mockStreamExecutor{
+		fn: func(ctx context.Context, job workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+			switch job.JobID {
+			case "seek-old-seg0":
+				close(startedSeg0)
+				<-ctx.Done()
+				close(canceledSeg0)
+				return ctx.Err()
+			case "contig-old-seg0":
+				close(startedContig0)
+				select {
+				case <-releaseContiguous:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return emit(workerwire.SegmentFrame{Index: 0, Data: []byte("seg0")})
+			default:
+				return emit(workerwire.SegmentFrame{Index: int32(job.StartSegment), Data: []byte("ok")})
+			}
+		},
+	}
+
+	srv := NewWorkerServer(cfg, auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, exec, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	makeJob := func(id string, sessionID int64, startSeg int) workerwire.WindowJobHeader {
+		return workerwire.WindowJobHeader{
+			JobID:          id,
+			SessionID:      sessionID,
+			StreamKey:      "a42-r1-720p-muxed",
+			Mode:           modeWindowCMAF,
+			InputMode:      inputModeRangeURL,
+			SourceRangeURL: "http://edge/media/42/direct",
+			StartSegment:   startSeg,
+			WindowSegments: 4,
+			WindowSpec:     &ffmpeg.WindowTranscodeSpec{VideoStreamIndex: 0, AudioStreamIndex: -1, VideoCodec: "h264"},
+		}
+	}
+
+	// 1. Occupy the single slot with Session 42 at seg 0.
+	oldDone := make(chan int, 1)
+	go func() {
+		req := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", makeJob("seek-old-seg0", 42, 0), nil, now)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			oldDone <- -1
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		oldDone <- resp.StatusCode
+	}()
+	<-startedSeg0
+
+	// 2. A DIFFERENT session (Session 99) must still be rejected immediately with 503 slots_busy.
+	otherReq := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", makeJob("other-s99", 99, 0), nil, now)
+	otherResp, err := ts.Client().Do(otherReq)
+	if err != nil {
+		t.Fatalf("other session POST: %v", err)
+	}
+	_ = otherResp.Body.Close()
+	if otherResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("other session status=%d, want 503", otherResp.StatusCode)
+	}
+
+	// 3. A non-contiguous seek for Session 42 (seg 20) must immediately preempt seg 0
+	//    and reuse its slot with HTTP 200 (zero 503 slots_busy).
+	seekReq := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", makeJob("seek-new-seg20", 42, 20), nil, now)
+	seekResp, err := ts.Client().Do(seekReq)
+	if err != nil {
+		t.Fatalf("same-session seek POST: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, seekResp.Body)
+	_ = seekResp.Body.Close()
+	if seekResp.StatusCode != http.StatusOK {
+		t.Fatalf("same-session seek status=%d, want 200", seekResp.StatusCode)
+	}
+	select {
+	case <-canceledSeg0:
+	case <-time.After(time.Second):
+		t.Fatal("expected obsolete seg0 job to be canceled on same-session seek")
+	}
+	<-oldDone
+
+	// 4. A contiguous forward prefetch (seg 4 while seg 0..3 is finishing) must NOT
+	//    preempt seg 0 and still succeeds via the 50ms slot grace window.
+	contigOldStatus := make(chan int, 1)
+	go func() {
+		req := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", makeJob("contig-old-seg0", 42, 0), nil, now)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			contigOldStatus <- -1
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		contigOldStatus <- resp.StatusCode
+	}()
+	<-startedContig0
+
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		close(releaseContiguous)
+	}()
+	prefetchReq := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", makeJob("contig-prefetch-seg4", 42, 4), nil, now)
+	prefetchResp, err := ts.Client().Do(prefetchReq)
+	if err != nil {
+		t.Fatalf("contiguous prefetch POST: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, prefetchResp.Body)
+	_ = prefetchResp.Body.Close()
+	if prefetchResp.StatusCode != http.StatusOK {
+		t.Fatalf("contiguous prefetch status=%d, want 200", prefetchResp.StatusCode)
+	}
+	if st := <-contigOldStatus; st != http.StatusOK {
+		t.Fatalf("finishing seg0 status=%d, want 200 (must not be canceled by forward prefetch)", st)
+	}
+}
+

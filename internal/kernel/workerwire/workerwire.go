@@ -87,6 +87,7 @@ type SegmentWindow struct {
 // followed immediately by the demux stream bytes (if InputMode == "demux_stream").
 type WindowJobHeader struct {
 	JobID              string                      `json:"job_id"`
+	SessionID          int64                       `json:"session_id,omitempty"`
 	StreamKey          string                      `json:"stream_key,omitempty"`
 	Mode               string                      `json:"mode"`       // "window_cmaf" | "audio_cmaf"
 	InputMode          string                      `json:"input_mode"` // "demux_stream" | "range_url"
