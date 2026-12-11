@@ -2240,10 +2240,14 @@ func (s *Service) gridSlotBounds(durationMS int64, segIndex int) (startMS, durMS
 	}
 	startMS = int64(segIndex) * s.gridMS
 	if durationMS > 0 {
-		if startMS >= durationMS {
+		rem := durationMS - startMS
+		if rem <= 0 || (segIndex > 0 && rem < hls.MinFixedGridTailMS) {
 			return 0, 0, ErrInvalidSegment
 		}
-		durMS = min(s.gridMS, durationMS-startMS)
+		durMS = min(s.gridMS, rem)
+		if rem > s.gridMS && rem-s.gridMS < hls.MinFixedGridTailMS {
+			durMS = rem
+		}
 	} else {
 		durMS = s.gridMS
 	}

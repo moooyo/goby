@@ -930,6 +930,7 @@ impl<'a> VideoEncPipe<'a> {
                 "libx264" => {
                     vopts.set("preset", "veryfast");
                     vopts.set("crf", "21");
+                    vopts.set("forced-idr", "1");
                     vopts.set("sc_threshold", "0");
                     vopts.set("rc-lookahead", "0");
                     vopts.set("sync-lookahead", "0");

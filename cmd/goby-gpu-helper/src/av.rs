@@ -943,6 +943,7 @@ impl AvFormatOutput {
         unsafe {
             (*ofmt).pb = pb;
             (*ofmt).flags |= ffi::AVFMT_FLAG_CUSTOM_IO as c_int;
+            (*ofmt).avoid_negative_ts = ffi::AVFMT_AVOID_NEG_TS_MAKE_NON_NEGATIVE as c_int;
         }
 
         Ok(Self {

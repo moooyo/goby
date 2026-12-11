@@ -4047,5 +4047,92 @@ func TestRemoteWorkerRunnerSessionAffinityAndFailover(t *testing.T) {
 	}
 }
 
+func TestSchedulerDemuxedVideoAndAudioLanesNeverPreemptEachOther(t *testing.T) {
+	ctx := context.Background()
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := newSyntheticStreamRunner(40, 8*time.Millisecond)
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:      4,
+		QueueTimeout:      2 * time.Second,
+		SeekDebounce:      -1,
+		LookaheadSegments: 4,
+		IdleTimeout:       5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	// Concurrent demuxed video + audio-1 requests for the SAME playback SessionID
+	// must run in isolated lanes with ZERO ErrPreempted (409 Conflict).
+	videoReq := SegmentRequest{
+		SessionID:      55,
+		AssetID:        550,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "video",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+	audioReq := SegmentRequest{
+		SessionID:      55,
+		AssetID:        550,
+		MediaRevision:  1,
+		ProfileHash:    "audio-aac-c2",
+		Track:          "audio-1",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeAudioCMAF,
+	}
+
+	var wg sync.WaitGroup
+	var vErr, aErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, vErr = sched.FetchSegment(ctx, videoReq)
+	}()
+	go func() {
+		defer wg.Done()
+		_, aErr = sched.FetchSegment(ctx, audioReq)
+	}()
+	wg.Wait()
+
+	if vErr != nil || aErr != nil {
+		t.Fatalf("concurrent demuxed tracks preempted each other: video=%v audio=%v", vErr, aErr)
+	}
+	if st := sched.Stats(); st.Preemptions != 0 || st.ActiveSessions != 1 {
+		t.Fatalf("expected 0 preemptions and 1 logical active session, got %+v", st)
+	}
+
+	// Concurrent seek on both video and audio-1 to seg 20 must also succeed cleanly.
+	videoReq.SegmentIndex = 20
+	audioReq.SegmentIndex = 20
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, vErr = sched.FetchSegment(ctx, videoReq)
+	}()
+	go func() {
+		defer wg.Done()
+		_, aErr = sched.FetchSegment(ctx, audioReq)
+	}()
+	wg.Wait()
+	if vErr != nil || aErr != nil {
+		t.Fatalf("concurrent demuxed seek failed: video=%v audio=%v", vErr, aErr)
+	}
+
+	// ReleaseSession must cleanly tear down BOTH video and audio lanes.
+	sched.ReleaseSession(55)
+	if st := sched.Stats(); st.ActiveSessions != 0 || st.UsedSlots != 0 {
+		t.Fatalf("ReleaseSession left active state: %+v", st)
+	}
+}
+
+
 
 

@@ -363,6 +363,13 @@ type FixedGridPlaylistSpec struct {
 	Discontinuity     bool
 }
 
+// MinFixedGridTailMS is the minimum standalone duration of a trailing fixed-grid
+// segment when at least one preceding segment exists. Sub-250ms container tails
+// (common when AAC priming padding extends container duration slightly past the
+// last video frame) are folded into the final segment so video-only playlists
+// never advertise an empty frameless trailing segment.
+const MinFixedGridTailMS int64 = 250
+
 // FixedGridSegments computes deterministic fixed-grid cmaf.SegmentSpec entries covering
 // [0, durationMS) with grid size gridMS (defaulting to DefaultGridDurationMS).
 func FixedGridSegments(durationMS, gridMS int64) ([]cmaf.SegmentSpec, error) {
@@ -376,10 +383,17 @@ func FixedGridSegments(durationMS, gridMS int64) ([]cmaf.SegmentSpec, error) {
 	if count <= 0 || count > MaxManifestSegments {
 		return nil, ErrManifestLimit
 	}
+	if count > 1 && durationMS-(count-1)*gridMS < MinFixedGridTailMS {
+		count--
+	}
 	segs := make([]cmaf.SegmentSpec, count)
 	for i := int64(0); i < count; i++ {
 		start := i * gridMS
-		segs[i] = cmaf.SegmentSpec{StartMS: start, EndMS: min(start+gridMS, durationMS)}
+		end := min(start+gridMS, durationMS)
+		if i == count-1 {
+			end = durationMS
+		}
+		segs[i] = cmaf.SegmentSpec{StartMS: start, EndMS: end}
 	}
 	return segs, nil
 }

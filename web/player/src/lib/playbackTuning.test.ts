@@ -3,10 +3,10 @@ import test from 'node:test';
 
 import { buildLowLatencyHlsConfig, ScrubCommitTracker } from './playbackTuning.ts';
 
-test('buildLowLatencyHlsConfig enables progressive CMAF chunking and prefetch', () => {
+test('buildLowLatencyHlsConfig tunes VOD prefetch and buffer bounds without progressive timestamp drift', () => {
   const cold = buildLowLatencyHlsConfig(0);
   assert.equal(cold.autoStartLoad, true);
-  assert.equal(cold.progressive, true);
+  assert.equal(cold.progressive, false);
   assert.equal(cold.startFragPrefetch, true);
   assert.equal(cold.maxBufferLength, 20);
   assert.equal(cold.maxMaxBufferLength, 32);
@@ -15,7 +15,7 @@ test('buildLowLatencyHlsConfig enables progressive CMAF chunking and prefetch', 
 
   const resume = buildLowLatencyHlsConfig(142.5);
   assert.equal(resume.startPosition, 142.5);
-  assert.equal(resume.progressive, true);
+  assert.equal(resume.progressive, false);
 });
 
 test('ScrubCommitTracker defers pointer drag seeks until release and commits keyboard changes immediately', () => {

@@ -39,6 +39,7 @@ pub struct AudioPipe {
     enc_origin_set: bool,
     enc_last_internal_pts: i64,
     enc_drained: bool,
+    neg_ts_shift: i64,
 }
 
 impl AudioPipe {
@@ -70,6 +71,7 @@ impl AudioPipe {
             enc_origin_set: false,
             enc_last_internal_pts: 0,
             enc_drained: false,
+            neg_ts_shift: 0,
         }
     }
 
@@ -102,6 +104,7 @@ impl AudioPipe {
         self.max_samples = 0;
         self.reached_end = false;
         self.encoded_frames = 0;
+        self.neg_ts_shift = 0;
 
         if !self.enabled {
             self.out_stream = ptr::null_mut();
@@ -487,8 +490,25 @@ impl AudioPipe {
         } else {
             unsafe { (*self.enc_ctx.as_ref().unwrap().as_ptr()).time_base }
         };
+        let nopts = av_nopts();
         unsafe {
             ffi::av_packet_rescale_ts(pkt, src_tb, (*self.out_stream).time_base);
+            let min_ts = if (*pkt).dts != nopts {
+                (*pkt).dts
+            } else {
+                (*pkt).pts
+            };
+            if min_ts != nopts && min_ts < 0 && self.neg_ts_shift == 0 {
+                self.neg_ts_shift = -min_ts;
+            }
+            if self.neg_ts_shift > 0 {
+                if (*pkt).pts != nopts {
+                    (*pkt).pts += self.neg_ts_shift;
+                }
+                if (*pkt).dts != nopts {
+                    (*pkt).dts += self.neg_ts_shift;
+                }
+            }
             (*pkt).stream_index = (*self.out_stream).index;
             let err = ffi::av_interleaved_write_frame(ofmt, pkt);
             ffi::av_packet_unref(pkt);
@@ -507,12 +527,30 @@ impl AudioPipe {
         };
         let dst_tb = unsafe { (*self.out_stream).time_base };
         let out_idx = unsafe { (*self.out_stream).index };
+        let nopts = av_nopts();
 
         for mut pkt in self.pending_pkts.drain(..) {
             let err = unsafe {
-                ffi::av_packet_rescale_ts(pkt.as_mut_ptr(), src_tb, dst_tb);
-                (*pkt.as_mut_ptr()).stream_index = out_idx;
-                ffi::av_interleaved_write_frame(ofmt, pkt.as_mut_ptr())
+                let p = pkt.as_mut_ptr();
+                ffi::av_packet_rescale_ts(p, src_tb, dst_tb);
+                let min_ts = if (*p).dts != nopts {
+                    (*p).dts
+                } else {
+                    (*p).pts
+                };
+                if min_ts != nopts && min_ts < 0 && self.neg_ts_shift == 0 {
+                    self.neg_ts_shift = -min_ts;
+                }
+                if self.neg_ts_shift > 0 {
+                    if (*p).pts != nopts {
+                        (*p).pts += self.neg_ts_shift;
+                    }
+                    if (*p).dts != nopts {
+                        (*p).dts += self.neg_ts_shift;
+                    }
+                }
+                (*p).stream_index = out_idx;
+                ffi::av_interleaved_write_frame(ofmt, p)
             };
             if err < 0 {
                 return err;

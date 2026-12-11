@@ -411,8 +411,28 @@ func pendingStartCovers(pendingKey streamIdentity, pendingStartSeg int, reqKey s
 	return reqSegIdx >= pendingStartSeg && reqSegIdx <= pendingStartSeg+lookahead
 }
 
+type sessionLaneKey struct {
+	sessionID int64
+	lane      string // "video" (video/muxed) or "audio" (demuxed audio track)
+}
+
+func sessionLaneForTrack(track string) string {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(track)), "audio") {
+		return "audio"
+	}
+	return "video"
+}
+
+func sessionLaneForStreamKey(streamKey string) string {
+	if idx := strings.LastIndex(streamKey, ":"); idx >= 0 {
+		return sessionLaneForTrack(streamKey[idx+1:])
+	}
+	return "video"
+}
+
 type sessionState struct {
 	id           int64
+	laneKey      sessionLaneKey
 	holdsSlot    bool
 	gen          uint64
 	genCh        chan struct{}
@@ -462,7 +482,7 @@ type Scheduler struct {
 	mu             sync.Mutex
 	closed         bool
 	unsubPreempt   func()
-	sessions       map[int64]*sessionState
+	sessions       map[sessionLaneKey]*sessionState
 	byStream       map[streamIdentity]map[*activeStream]struct{}
 	starting       map[segcache.SegmentKey]chan struct{}
 	sessionBatches map[sessionStreamKey]*batchTracker
@@ -529,7 +549,7 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 		baseCancel:     baseCancel,
 		poolSem:        make(chan struct{}, cfg.MaxPoolSlots),
 		prefetchSem:    make(chan struct{}, prefetchCap),
-		sessions:       make(map[int64]*sessionState),
+		sessions:       make(map[sessionLaneKey]*sessionState),
 		byStream:       make(map[streamIdentity]map[*activeStream]struct{}),
 		starting:       make(map[segcache.SegmentKey]chan struct{}),
 		sessionBatches: make(map[sessionStreamKey]*batchTracker),
@@ -632,9 +652,10 @@ func (s *Scheduler) StreamSegment(
 			return false, 0, ErrSchedulerClosed
 		}
 
+		lane := sessionLaneForTrack(req.Track)
 		var sess *sessionState
 		if req.SessionID > 0 {
-			sess = s.sessions[req.SessionID]
+			sess = s.sessions[sessionLaneKey{sessionID: req.SessionID, lane: lane}]
 		}
 
 		// 1. In-window sequential playback on the session's existing active stream.
@@ -754,11 +775,13 @@ func (s *Scheduler) StreamSegment(
 			if sessID <= 0 {
 				sessID = -int64(s.ephemeralSeq.Add(1))
 			}
+			lKey := sessionLaneKey{sessionID: sessID, lane: lane}
 			sess = &sessionState{
-				id:    sessID,
-				genCh: make(chan struct{}),
+				id:      sessID,
+				laneKey: lKey,
+				genCh:   make(chan struct{}),
 			}
-			s.sessions[sessID] = sess
+			s.sessions[lKey] = sess
 		}
 		isSeek := sess.stream != nil || sess.pendingCount > 0 || sess.holdsSlot
 		applyDebounce := false
@@ -998,9 +1021,12 @@ func (s *Scheduler) ReleaseSession(sessionID int64) {
 
 	s.mu.Lock()
 	s.cancelSessionPrefetchesLocked(sessionID)
-	sess, ok := s.sessions[sessionID]
-	var oldStream *activeStream
-	if ok {
+	var oldStreams []*activeStream
+	for _, lane := range []string{"video", "audio"} {
+		sess, ok := s.sessions[sessionLaneKey{sessionID: sessionID, lane: lane}]
+		if !ok {
+			continue
+		}
 		sess.gen++
 		close(sess.genCh)
 		sess.genCh = make(chan struct{})
@@ -1008,10 +1034,10 @@ func (s *Scheduler) ReleaseSession(sessionID int64) {
 			close(sess.pendingStartCh)
 			sess.pendingStartCh = nil
 		}
-		oldStream = sess.stream
-		if oldStream != nil {
-			oldStream.markPreempted()
-			oldStream.cancel()
+		if sess.stream != nil {
+			sess.stream.markPreempted()
+			sess.stream.cancel()
+			oldStreams = append(oldStreams, sess.stream)
 		}
 		s.maybeReleaseSlotLocked(sess)
 	}
@@ -1023,7 +1049,7 @@ func (s *Scheduler) ReleaseSession(sessionID int64) {
 		StopAll:   true,
 	})
 
-	if oldStream != nil {
+	for _, oldStream := range oldStreams {
 		<-oldStream.done
 	}
 }
@@ -1148,32 +1174,33 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 	}
 	if pe.StopAll {
 		s.cancelSessionPrefetchesLocked(pe.SessionID)
-		sess := s.sessions[pe.SessionID]
-		if sess == nil {
-			s.mu.Unlock()
-			return
-		}
-		sess.gen++
-		close(sess.genCh)
-		sess.genCh = make(chan struct{})
-		if sess.pendingStartCh != nil {
-			close(sess.pendingStartCh)
-			sess.pendingStartCh = nil
-		}
-		if sess.stream != nil {
-			if sess.stream.markPreempted() {
-				sess.stream.cancel()
-				s.preemptions.Add(1)
+		for _, lane := range []string{"video", "audio"} {
+			sess := s.sessions[sessionLaneKey{sessionID: pe.SessionID, lane: lane}]
+			if sess == nil {
+				continue
 			}
+			sess.gen++
+			close(sess.genCh)
+			sess.genCh = make(chan struct{})
+			if sess.pendingStartCh != nil {
+				close(sess.pendingStartCh)
+				sess.pendingStartCh = nil
+			}
+			if sess.stream != nil {
+				if sess.stream.markPreempted() {
+					sess.stream.cancel()
+					s.preemptions.Add(1)
+				}
+			}
+			s.maybeReleaseSlotLocked(sess)
 		}
-		s.maybeReleaseSlotLocked(sess)
 		s.mu.Unlock()
 		return
 	}
 
 	s.cancelSessionPrefetchesByKeyLocked(pe.SessionID, pe.StreamKey, pe.TargetSegment)
 
-	sess := s.sessions[pe.SessionID]
+	sess := s.sessions[sessionLaneKey{sessionID: pe.SessionID, lane: sessionLaneForStreamKey(pe.StreamKey)}]
 	if sess == nil {
 		s.mu.Unlock()
 		return
@@ -1217,7 +1244,11 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 // Stats returns a point-in-time snapshot of scheduler utilization and counters.
 func (s *Scheduler) Stats() SchedulerStats {
 	s.mu.Lock()
-	activeSessions := len(s.sessions)
+	uniqueSessions := make(map[int64]struct{}, len(s.sessions))
+	for lk := range s.sessions {
+		uniqueSessions[lk.sessionID] = struct{}{}
+	}
+	activeSessions := len(uniqueSessions)
 	activeStreams := 0
 	for _, m := range s.byStream {
 		activeStreams += len(m)
@@ -1868,7 +1899,7 @@ func (s *Scheduler) advanceSessionCursorIfMatching(sessionID int64, sKey streamI
 		return
 	}
 	s.mu.Lock()
-	sess := s.sessions[sessionID]
+	sess := s.sessions[sessionLaneKey{sessionID: sessionID, lane: sessionLaneForTrack(sKey.track)}]
 	if sess == nil || sess.stream == nil || sess.stream.streamKey != sKey {
 		s.mu.Unlock()
 		return
@@ -1948,8 +1979,8 @@ func (s *Scheduler) maybeReleaseSlotLocked(sess *sessionState) {
 			sess.holdsSlot = false
 			<-s.poolSem
 		}
-		if s.sessions[sess.id] == sess {
-			delete(s.sessions, sess.id)
+		if s.sessions[sess.laneKey] == sess {
+			delete(s.sessions, sess.laneKey)
 		}
 	}
 }

@@ -8,9 +8,12 @@ import type { HlsConfig } from 'hls.js';
 export function buildLowLatencyHlsConfig(startSec: number): Partial<HlsConfig> {
   return {
     autoStartLoad: true,
-    // Parse progressive chunked CMAF moof+mdat fragments over Fetch streaming
-    // as soon as the first 250ms chunk arrives instead of waiting for a full 4s segment.
-    progressive: true,
+    // Keep progressive fetch disabled on standard VOD #EXTINF playlists: hls.js
+    // PassThroughRemuxer recalculates SourceBuffer.timestampOffset when a single
+    // multi-moof VOD segment streams chunks whose tfdt exceeds frag.start + 1s,
+    // drifting buffered ranges backward across seeks. Progressive streaming is
+    // only safe for LL-HLS #EXT-X-PART partial segments (<1s each).
+    progressive: false,
     // Fetch the initial media segment concurrently with init.mp4.
     startFragPrefetch: true,
     // Align client forward buffer with Goby's 24s lookahead to avoid wasted transcode work.
