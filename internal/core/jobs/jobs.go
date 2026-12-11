@@ -85,6 +85,13 @@ type PrunableQueue interface {
 	PruneFinished(ctx context.Context, olderThan time.Duration) (int64, error)
 }
 
+// PayloadUpdater is an optional extension implemented by queues that support
+// persisting updated JSON payload/result metadata on a job (such as an exported
+// blob_key retrievable via GET /admin/v1/jobs).
+type PayloadUpdater interface {
+	UpdatePayload(ctx context.Context, jobID int64, payload any) error
+}
+
 const defaultFinishedRetention = 24 * time.Hour
 
 // shutdownReleaseTimeout bounds final Complete/Release calls during Runner.Stop.
@@ -166,6 +173,19 @@ func (r *Runner) ListRecent(ctx context.Context, limit int, state JobState, kind
 		return nil, errors.New("jobs: nil queue")
 	}
 	return r.queue.ListRecent(ctx, limit, state, kind)
+}
+
+// UpdatePayload persists an updated JSON payload on jobID when the underlying
+// queue implements PayloadUpdater.
+func (r *Runner) UpdatePayload(ctx context.Context, jobID int64, payload any) error {
+	if r == nil || r.queue == nil {
+		return errors.New("jobs: nil queue")
+	}
+	updater, ok := r.queue.(PayloadUpdater)
+	if !ok {
+		return nil
+	}
+	return updater.UpdatePayload(ctx, jobID, payload)
 }
 
 // Enqueue persists a job and publishes a wakeup notification so an idle node

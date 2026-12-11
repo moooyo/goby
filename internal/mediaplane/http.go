@@ -59,6 +59,9 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/main.m3u8", s.handleSubtitlePlaylist)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/sub.vtt", s.handleSubtitleVTT)
 
+	// Trickplay BIF scrub thumbnails (authenticated via asset capability ticket)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/trickplay.bif", s.handleTrickplayBIF)
+
 	// Content-addressed immutable Blobs & quantized resized Images (per-object scoped b1 tickets)
 	mux.HandleFunc("GET /media/v1/blobs/{blobKey}", s.handleBlob)
 	mux.HandleFunc("GET /media/v1/images/{blobKey}", s.handleImage)
@@ -449,6 +452,17 @@ func (s *Service) handleSubtitleVTT(w http.ResponseWriter, r *http.Request) {
 	}
 	track := r.PathValue("track")
 	if err := s.ServeSubtitleVTT(withRequestClaims(r.Context(), claims), w, r, assetID, track); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.ServeTrickplayBIF(r.Context(), w, r, assetID); err != nil {
 		writeError(w, err)
 	}
 }

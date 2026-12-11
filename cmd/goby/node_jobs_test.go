@@ -1,9 +1,13 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -20,7 +24,10 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
@@ -32,6 +39,7 @@ type memEmbeddedSubtitleAndAttachmentStore struct {
 	codecs      map[int]string
 	blobs       map[int]string
 	attachments map[string]catalog.MediaAttachment
+	chapters    map[int64][]probe.ChapterFacts
 }
 
 func (s *memEmbeddedSubtitleAndAttachmentStore) ReplaceExternalSubtitles(context.Context, int64, []ExternalSubtitleRecord) error {
@@ -83,6 +91,18 @@ func (s *memEmbeddedSubtitleAndAttachmentStore) UpsertMediaAttachments(_ context
 	for _, att := range attachments {
 		s.attachments[att.Filename] = att
 	}
+	return nil
+}
+
+func (s *memEmbeddedSubtitleAndAttachmentStore) ReplaceContainerChapters(_ context.Context, assetID int64, chapters []probe.ChapterFacts) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.chapters == nil {
+		s.chapters = make(map[int64][]probe.ChapterFacts)
+	}
+	cp := make([]probe.ChapterFacts, len(chapters))
+	copy(cp, chapters)
+	s.chapters[assetID] = cp
 	return nil
 }
 
@@ -766,5 +786,274 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 		if !strings.Contains(metricsBody, want) {
 			t.Fatalf("metrics output missing %q:\n%s", want, metricsBody)
 		}
+	}
+}
+
+func TestMetadataExportJobStreamsIntoBlobStoreAndUpdatesJobPayload(t *testing.T) {
+	ctx := context.Background()
+	metaRepo := metadata.NewMemoryRepository()
+	const libID int64 = 7
+	for i := int64(1); i <= 5; i++ {
+		metaRepo.SetItemLibrary(i*10, libID)
+		if _, err := metaRepo.Save(ctx, i*10, metacodec.CanonicalMetadata{
+			Format:      metacodec.FormatTag,
+			Version:     metacodec.FormatVersion,
+			Kind:        metacodec.KindMovie,
+			Title:       fmt.Sprintf("Exported Movie %d", i),
+			ReleaseYear: 2024,
+		}, nil); err != nil {
+			t.Fatalf("metaRepo.Save(%d): %v", i, err)
+		}
+	}
+
+	blobStore := blob.NewMemoryStore()
+	evBus := bus.NewMemoryBus("export-node")
+	defer func() { _ = evBus.Close() }()
+	jobQueue := jobs.NewMemoryQueue()
+
+	node, err := NewNode(Config{
+		NodeID:       "export-node",
+		TicketSecret: "test-ticket-secret-0123456789abcdef",
+	}, Dependencies{
+		Bus:          evBus,
+		Blobs:        blobStore,
+		MetadataRepo: metaRepo,
+		JobQueue:     jobQueue,
+		JobsConfig: jobs.RunnerConfig{
+			Concurrency:      1,
+			LeaseDuration:    5 * time.Second,
+			FallbackInterval: 10 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	node.jobsRunner.Start(runCtx)
+	defer func() {
+		cancel()
+		node.jobsRunner.Stop()
+	}()
+
+	jobID, inserted, err := node.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
+		Kind:        jobs.KindMetadataExport,
+		ResourceKey: "library:7:codec:goby",
+		Payload:     MetadataExportPayload{LibraryID: libID, Codec: "goby"},
+	})
+	if err != nil || !inserted || jobID <= 0 {
+		t.Fatalf("Enqueue metadata_export: id=%d inserted=%v err=%v", jobID, inserted, err)
+	}
+
+	var doneJob *jobs.Job
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := jobQueue.ListRecent(ctx, 10, jobs.StateDone, jobs.KindMetadataExport)
+		if err == nil && len(list) == 1 && list[0].ID == jobID {
+			j := list[0]
+			doneJob = &j
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if doneJob == nil {
+		t.Fatal("timed out waiting for metadata_export job to complete")
+	}
+
+	var resPayload MetadataExportPayload
+	if err := json.Unmarshal(doneJob.Payload, &resPayload); err != nil {
+		t.Fatalf("unmarshal completed job payload: %v", err)
+	}
+	if !blob.IsValidKey(resPayload.BlobKey) || resPayload.SizeBytes <= 0 || resPayload.Codec != "goby" {
+		t.Fatalf("unexpected completed export payload: %+v", resPayload)
+	}
+
+	// Verify the stored blob is a valid .tar.gz containing manifest.json + 5 item docs.
+	rc, size, err := blobStore.Get(ctx, resPayload.BlobKey)
+	if err != nil {
+		t.Fatalf("blobs.Get(%s): %v", resPayload.BlobKey, err)
+	}
+	defer func() { _ = rc.Close() }()
+	if size != resPayload.SizeBytes {
+		t.Fatalf("blob size = %d, payload size = %d", size, resPayload.SizeBytes)
+	}
+
+	gzr, err := gzip.NewReader(rc)
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer func() { _ = gzr.Close() }()
+
+	tr := tar.NewReader(gzr)
+	entries := make(map[string][]byte)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar.Next: %v", err)
+		}
+		data, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatalf("read tar entry %q: %v", hdr.Name, err)
+		}
+		entries[hdr.Name] = data
+	}
+	if len(entries) != 6 {
+		t.Fatalf("archive entry count = %d, want 6 (manifest + 5 items)", len(entries))
+	}
+	var manifest metadata.ArchiveManifest
+	if err := json.Unmarshal(entries["manifest.json"], &manifest); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if manifest.ItemCount != 5 || manifest.LibraryID != libID || manifest.Codec != "goby" {
+		t.Fatalf("unexpected archive manifest: %+v", manifest)
+	}
+}
+
+func TestMediaAnalysisJobGeneratesBIFAndChapterMarkers(t *testing.T) {
+	ctx := context.Background()
+
+	mediaRoot := t.TempDir()
+	relPath := "Movies/TrickplayDemo.mkv"
+	fullPath := filepath.Join(mediaRoot, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(fullPath, []byte("synthetic-video-payload"), 0o644); err != nil {
+		t.Fatalf("write video: %v", err)
+	}
+
+	posix, err := storage.NewPOSIXBackend(mediaRoot)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posix.Close() }()
+
+	binDir := t.TempDir()
+	fakeFFmpeg := filepath.Join(binDir, "fake-ffmpeg.sh")
+	ffmpegScript := `#!/bin/sh
+set -eu
+out_pattern=""
+for arg in "$@"; do
+  out_pattern="$arg"
+done
+out_dir=$(dirname "$out_pattern")
+printf '\377\330\377\340FRAME1\377\331' > "$out_dir/frame_000001.jpg"
+printf '\377\330\377\340FRAME2\377\331' > "$out_dir/frame_000002.jpg"
+printf '\377\330\377\340FRAME3\377\331' > "$out_dir/frame_000003.jpg"
+`
+	if err := os.WriteFile(fakeFFmpeg, []byte(ffmpegScript), 0o755); err != nil {
+		t.Fatalf("write fake ffmpeg: %v", err)
+	}
+
+	fakeFFprobe := filepath.Join(binDir, "fake-ffprobe.sh")
+	ffprobeScript := `#!/bin/sh
+cat <<'EOF'
+{
+  "format": {"format_name": "matroska", "duration": "120.0"},
+  "streams": [],
+  "chapters": [
+    {"start_time": "0.0", "end_time": "60.0", "tags": {"title": "Opening"}},
+    {"start_time": "60.0", "end_time": "120.0", "tags": {"title": "Act Two"}}
+  ]
+}
+EOF
+`
+	if err := os.WriteFile(fakeFFprobe, []byte(ffprobeScript), 0o755); err != nil {
+		t.Fatalf("write fake ffprobe: %v", err)
+	}
+
+	blobStore := blob.NewMemoryStore()
+	evBus := bus.NewMemoryBus("analysis-node")
+	defer func() { _ = evBus.Close() }()
+	jobQueue := jobs.NewMemoryQueue()
+	attAndMarkerStore := &memEmbeddedSubtitleAndAttachmentStore{}
+
+	node, err := NewNode(Config{
+		NodeID:       "analysis-node",
+		TicketSecret: "test-ticket-secret-0123456789abcdef",
+		FFmpegBin:    fakeFFmpeg,
+		FFprobeBin:   fakeFFprobe,
+	}, Dependencies{
+		Bus:                   evBus,
+		Blobs:                 blobStore,
+		JobQueue:              jobQueue,
+		ExternalSubtitleStore: attAndMarkerStore,
+		LibraryTargetResolver: func(_ context.Context, libraryID int64) (ingest.LibraryTarget, error) {
+			return ingest.LibraryTarget{
+				LibraryID: libraryID,
+				Kind:      ingest.LibraryKindMovie,
+				Backend:   posix,
+			}, nil
+		},
+		JobsConfig: jobs.RunnerConfig{
+			Concurrency:      1,
+			LeaseDuration:    5 * time.Second,
+			FallbackInterval: 10 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	node.jobsRunner.Start(runCtx)
+	defer func() {
+		cancel()
+		node.jobsRunner.Stop()
+	}()
+
+	jobID, inserted, err := node.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
+		Kind:        jobs.KindMediaAnalysis,
+		ResourceKey: "asset:88",
+		Payload: MediaAnalysisPayload{
+			AssetID:   88,
+			LibraryID: 1,
+			RelPath:   relPath,
+		},
+	})
+	if err != nil || !inserted || jobID <= 0 {
+		t.Fatalf("Enqueue media_analysis: id=%d inserted=%v err=%v", jobID, inserted, err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := jobQueue.ListRecent(ctx, 10, jobs.StateDone, jobs.KindMediaAnalysis)
+		if err == nil && len(list) == 1 && list[0].ID == jobID {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	attAndMarkerStore.mu.Lock()
+	att, hasBIF := attAndMarkerStore.attachments[mediaplane.TrickplayBIFFilename]
+	chapters := attAndMarkerStore.chapters[88]
+	attAndMarkerStore.mu.Unlock()
+
+	if !hasBIF || att.MimeType != mediaplane.ContentTypeBIF || !blob.IsValidKey(att.BlobKey) {
+		t.Fatalf("expected persisted trickplay.bif attachment, got has=%v att=%+v", hasBIF, att)
+	}
+
+	rc, _, err := blobStore.Get(ctx, att.BlobKey)
+	if err != nil {
+		t.Fatalf("blobs.Get(bif): %v", err)
+	}
+	arch, err := bif.Decode(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("bif.Decode: %v", err)
+	}
+	if arch.IntervalMS != defaultTrickplayIntervalMS || len(arch.Frames) != 3 {
+		t.Fatalf("unexpected decoded BIF archive: interval=%d frames=%d", arch.IntervalMS, len(arch.Frames))
+	}
+	if !strings.Contains(string(arch.Frames[0].Data), "FRAME1") || !strings.Contains(string(arch.Frames[2].Data), "FRAME3") {
+		t.Fatalf("unexpected BIF frame payloads: f0=%q f2=%q", arch.Frames[0].Data, arch.Frames[2].Data)
+	}
+
+	if len(chapters) != 2 || chapters[0].Title != "Opening" || chapters[0].StartMS != 0 || chapters[0].EndMS != 60_000 ||
+		chapters[1].Title != "Act Two" || chapters[1].StartMS != 60_000 || chapters[1].EndMS != 120_000 {
+		t.Fatalf("unexpected persisted container chapters: %+v", chapters)
 	}
 }

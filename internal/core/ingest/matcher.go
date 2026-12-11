@@ -79,7 +79,7 @@ var (
 	reLeadingBracketGroup = regexp.MustCompile(`^\s*\[([^\[\]]+)\]\s*`)
 	reAnimeAbsEpisode     = regexp.MustCompile(`(?i)\s+-\s+(\d{1,4})(?:v\d+)?(\s*[\[\(]|\s+-\s+|\s+|$)`)
 	reEndEpNum            = regexp.MustCompile(`(\d{1,4})`)
-	reProviderIDTag       = regexp.MustCompile(`(?i)[\{\[\(]\s*(tmdb|imdb|tvdb)(?:id)?\s*[-:=]\s*(tt\d+|\d+)\s*[\}\]\)]`)
+	reProviderIDTag       = regexp.MustCompile(`(?i)[\{\[\(]\s*(tmdb|imdb|tvdb|anidb)(?:id)?\s*[-:=]\s*(tt\d+|\d+)\s*[\}\]\)]`)
 	reSeasonDir           = regexp.MustCompile(`(?i)^(?:season[\s._\-]*|s)(\d{1,3})$`)
 	reParenYear           = regexp.MustCompile(`[\(\[]((?:19|20)\d{2})[\)\]]`)
 	reFourDigitYear       = regexp.MustCompile(`((?:19|20)\d{2})`)
@@ -371,8 +371,63 @@ func ParsePath(libraryKind, relPath string) ParsedMedia {
 	}
 	if len(externalIDs) > 0 {
 		parsed.ExternalIDs = externalIDs
+		applyExternalCanonicalKeys(&parsed)
 	}
 	return parsed
+}
+
+// externalIDPriority defines the canonical provider precedence order when
+// deriving deterministic Stage-1 canonical keys from filename/directory tags.
+var externalIDPriority = []string{"tmdb", "imdb", "tvdb", "anidb"}
+
+// ExternalCanonicalKey returns a deterministic canonical identity key derived
+// from the highest-priority provider ID in externalIDs (priority: tmdb, imdb,
+// tvdb, anidb), such as "movie:ext:tmdb:129" or "series:ext:tvdb:81189".
+// Returns ("", false) when kind is empty or no supported external ID is present.
+func ExternalCanonicalKey(kind string, externalIDs map[string]string) (string, bool) {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if k == "" || len(externalIDs) == 0 {
+		return "", false
+	}
+	for _, provider := range externalIDPriority {
+		id := strings.TrimSpace(externalIDs[provider])
+		if id == "" {
+			continue
+		}
+		if provider == "imdb" {
+			id = strings.ToLower(id)
+		}
+		return fmt.Sprintf("%s:ext:%s:%s", k, provider, id), true
+	}
+	return "", false
+}
+
+func applyExternalCanonicalKeys(parsed *ParsedMedia) {
+	if parsed == nil || len(parsed.ExternalIDs) == 0 {
+		return
+	}
+	switch parsed.Kind {
+	case ItemKindMovie:
+		if extKey, ok := ExternalCanonicalKey(ItemKindMovie, parsed.ExternalIDs); ok {
+			parsed.CanonicalKey = extKey
+		}
+	case ItemKindEpisode:
+		if extKey, ok := ExternalCanonicalKey(ItemKindSeries, parsed.ExternalIDs); ok {
+			seriesIdentity := strings.TrimPrefix(extKey, "series:")
+			parsed.SeriesCanonicalKey = extKey
+			if parsed.SeasonCanonicalKey != "" {
+				parsed.SeasonCanonicalKey = fmt.Sprintf("season:%s:s%02d", seriesIdentity, parsed.SeasonNumber)
+			}
+			switch {
+			case parsed.AirDate != "":
+				parsed.CanonicalKey = fmt.Sprintf("episode:%s:%s", seriesIdentity, parsed.AirDate)
+			case parsed.EpisodeNumber > 0:
+				parsed.CanonicalKey = fmt.Sprintf("episode:%s:s%02de%02d", seriesIdentity, parsed.SeasonNumber, parsed.EpisodeNumber)
+			default:
+				parsed.CanonicalKey = fmt.Sprintf("episode:%s:s%02d:%s", seriesIdentity, parsed.SeasonNumber, slugify(parsed.Title))
+			}
+		}
+	}
 }
 
 func extractAndStripProviderIDs(s string, dst map[string]string) (string, map[string]string) {

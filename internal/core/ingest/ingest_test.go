@@ -34,6 +34,7 @@ type memCatalogItem struct {
 	Title        string
 	SortTitle    string
 	ReleaseYear  int16
+	ExternalIDs  map[string]string
 }
 
 type memOrdering struct {
@@ -145,6 +146,23 @@ func (r *memoryRepo) upsertItemLocked(libraryID int64, kind, canonicalKey, title
 	return id
 }
 
+func (r *memoryRepo) mergeExternalIDsLocked(itemID int64, raw map[string]string) {
+	it := r.itemsByID[itemID]
+	if it == nil {
+		return
+	}
+	norm := normalizeExternalIDs(raw)
+	if len(norm) == 0 {
+		return
+	}
+	if it.ExternalIDs == nil {
+		it.ExternalIDs = make(map[string]string, len(norm))
+	}
+	for k, v := range norm {
+		it.ExternalIDs[k] = v
+	}
+}
+
 func (r *memoryRepo) ensureVersionLocked(itemID int64, label string) int64 {
 	if label == "" {
 		label = DefaultVersionLabel
@@ -196,8 +214,18 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 				GroupNum: asset.Parsed.SeasonNumber,
 				ItemNum:  asset.Parsed.EpisodeNumber,
 			}
+			if len(asset.Parsed.ExternalIDs) > 0 {
+				targetID := seriesID
+				if targetID <= 0 {
+					targetID = itemID
+				}
+				r.mergeExternalIDsLocked(targetID, asset.Parsed.ExternalIDs)
+			}
 		default:
 			itemID = r.upsertItemLocked(libraryID, asset.Parsed.Kind, asset.Parsed.CanonicalKey, asset.Parsed.Title, asset.Parsed.SortTitle, asset.Parsed.ReleaseYear)
+			if len(asset.Parsed.ExternalIDs) > 0 {
+				r.mergeExternalIDsLocked(itemID, asset.Parsed.ExternalIDs)
+			}
 		}
 
 		versionID := r.ensureVersionLocked(itemID, asset.Parsed.VersionLabel)
@@ -2561,5 +2589,102 @@ func TestScannerPureGo4KHDRDolbyVisionZeroFallback(t *testing.T) {
 	hlgAsset := repo.assetsByLibPath["42:Planet Earth HLG (2024).mp4"]
 	if hlgAsset == nil || hlgAsset.DurationMS != 60_000 || len(hlgAsset.Streams) != 1 || hlgAsset.Streams[0].ColorTransfer != "arib-std-b67" {
 		t.Fatalf("unexpected HLG fragmented asset facts: %+v", hlgAsset)
+	}
+}
+
+func TestExternalIDCanonicalMatchingAndPersistence(t *testing.T) {
+	// 1. Two localized movie filenames sharing [tmdbid=129] must produce the exact same CanonicalKey.
+	jp := ParsePath(LibraryKindMovie, "千と千尋の神隠し [tmdbid=129].mp4")
+	en := ParsePath(LibraryKindMovie, "Spirited Away (2001) [tmdbid=129].mp4")
+	if jp.CanonicalKey != "movie:ext:tmdb:129" {
+		t.Fatalf("jp.CanonicalKey = %q, want %q", jp.CanonicalKey, "movie:ext:tmdb:129")
+	}
+	if en.CanonicalKey != jp.CanonicalKey {
+		t.Fatalf("localized movies diverged: jp=%q en=%q", jp.CanonicalKey, en.CanonicalKey)
+	}
+	if jp.ExternalIDs["tmdb"] != "129" || en.ExternalIDs["tmdb"] != "129" {
+		t.Fatalf("expected tmdb=129 on both parsed movies, got jp=%v en=%v", jp.ExternalIDs, en.ExternalIDs)
+	}
+
+	// 2. Provider precedence order: tmdb > imdb > tvdb > anidb.
+	if got, ok := ExternalCanonicalKey(ItemKindMovie, map[string]string{"imdb": "tt0245429", "tmdb": "129"}); !ok || got != "movie:ext:tmdb:129" {
+		t.Fatalf("tmdb precedence failed: got=(%q, %v)", got, ok)
+	}
+	if got, ok := ExternalCanonicalKey(ItemKindMovie, map[string]string{"imdb": "TT0245429", "tvdb": "555"}); !ok || got != "movie:ext:imdb:tt0245429" {
+		t.Fatalf("imdb precedence failed: got=(%q, %v)", got, ok)
+	}
+	if got, ok := ExternalCanonicalKey(ItemKindSeries, map[string]string{"anidb": "112", "tvdb": "81189"}); !ok || got != "series:ext:tvdb:81189" {
+		t.Fatalf("tvdb precedence failed: got=(%q, %v)", got, ok)
+	}
+	if got, ok := ExternalCanonicalKey(ItemKindSeries, map[string]string{"anidb": "112"}); !ok || got != "series:ext:anidb:112" {
+		t.Fatalf("anidb key failed: got=(%q, %v)", got, ok)
+	}
+	if got, ok := ExternalCanonicalKey(ItemKindMovie, nil); ok || got != "" {
+		t.Fatalf("expected empty key for nil ExternalIDs, got=(%q, %v)", got, ok)
+	}
+
+	// Filename without external ID retains filename-based canonical key unchanged.
+	plain := ParsePath(LibraryKindMovie, "Spirited Away (2001).mp4")
+	if plain.CanonicalKey != "movie:spirited-away:2001" {
+		t.Fatalf("plain.CanonicalKey = %q, want %q", plain.CanonicalKey, "movie:spirited-away:2001")
+	}
+
+	// 3. Localized TV series sharing {tvdb-81189} resolve to identical series/season/episode keys.
+	tvJP := ParsePath(LibraryKindTV, "ブレイキング・バッド {tvdb-81189}/Season 1/S01E01.mkv")
+	tvEN := ParsePath(LibraryKindTV, "Breaking Bad (2008) [tvdbid=81189]/Season 1/Breaking Bad - S01E01 - Pilot.mkv")
+	if tvJP.SeriesCanonicalKey != "series:ext:tvdb:81189" || tvEN.SeriesCanonicalKey != tvJP.SeriesCanonicalKey {
+		t.Fatalf("localized TV series keys diverged: jp=%q en=%q", tvJP.SeriesCanonicalKey, tvEN.SeriesCanonicalKey)
+	}
+	if tvJP.SeasonCanonicalKey != "season:ext:tvdb:81189:s01" || tvEN.SeasonCanonicalKey != tvJP.SeasonCanonicalKey {
+		t.Fatalf("localized TV season keys diverged: jp=%q en=%q", tvJP.SeasonCanonicalKey, tvEN.SeasonCanonicalKey)
+	}
+	if tvJP.CanonicalKey != "episode:ext:tvdb:81189:s01e01" || tvEN.CanonicalKey != tvJP.CanonicalKey {
+		t.Fatalf("localized TV episode keys diverged: jp=%q en=%q", tvJP.CanonicalKey, tvEN.CanonicalKey)
+	}
+
+	// Anime [anidbid=...] tag support.
+	ani := ParsePath(LibraryKindTV, "Frieren [anidb-17617]/Season 1/Frieren - S01E01.mkv")
+	if ani.SeriesCanonicalKey != "series:ext:anidb:17617" || ani.ExternalIDs["anidb"] != "17617" {
+		t.Fatalf("unexpected anidb parse: %+v", ani)
+	}
+
+	// 4. End-to-end Stage-1 scan: two localized versions of Spirited Away with [tmdbid=129]
+	//    group under 1 catalog_item with 2 media_versions and persist tmdb=129 in ExternalIDs.
+	ctx := context.Background()
+	backend := storage.NewMemoryBackend()
+	repo := newMemoryRepo()
+	t0 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	if err := backend.Put("千と千尋の神隠し [tmdbid=129] [1080p].mp4", buildSyntheticMP4(125_000, 0, false), t0, ""); err != nil {
+		t.Fatalf("Put jp: %v", err)
+	}
+	if err := backend.Put("Spirited Away (2001) [tmdbid=129] [imdbid=tt0245429] - 4K.mp4", buildSyntheticMP4(125_000, 64, false), t0, ""); err != nil {
+		t.Fatalf("Put en: %v", err)
+	}
+
+	scanner := NewScanner(repo, nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	stats, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 55,
+		Kind:      LibraryKindMovie,
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("ScanLibrary: %v", err)
+	}
+	if stats.Upserted != 2 {
+		t.Fatalf("Upserted = %d, want 2", stats.Upserted)
+	}
+	if len(repo.itemsByID) != 1 {
+		t.Fatalf("catalog_items count = %d, want 1 (localized versions must group under one work)", len(repo.itemsByID))
+	}
+	item := repo.itemsByKey[dbScopedCanonicalKey(55, "movie:ext:tmdb:129")]
+	if item == nil {
+		t.Fatal("missing catalog_item keyed by movie:ext:tmdb:129")
+	}
+	if len(repo.versionsByItem[item.ID]) != 2 {
+		t.Fatalf("media_versions count = %d, want 2", len(repo.versionsByItem[item.ID]))
+	}
+	if item.ExternalIDs["tmdb"] != "129" || item.ExternalIDs["imdb"] != "tt0245429" {
+		t.Fatalf("persisted ExternalIDs = %v, want tmdb=129 and imdb=tt0245429", item.ExternalIDs)
 	}
 }

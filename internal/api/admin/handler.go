@@ -18,6 +18,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -153,6 +154,7 @@ type Config struct {
 	Jobs                *jobs.Runner
 	JobsQueue           jobs.Queue
 	Metadata            MetadataAdmin
+	ExportBlobs         blob.Store
 	IdentityGraph       IdentityGraphAdmin
 	Libraries           LibraryAdmin
 	OnLibraryDeleted    func(libraryID int64)
@@ -183,6 +185,7 @@ type Handler struct {
 	jobs                *jobs.Runner
 	jobsQueue           jobs.Queue
 	metadata            MetadataAdmin
+	exportBlobs         blob.Store
 	identityGraph       IdentityGraphAdmin
 	libraries           LibraryAdmin
 	onLibraryDeleted    func(libraryID int64)
@@ -225,6 +228,7 @@ func NewHandler(cfg Config) *Handler {
 		jobs:                cfg.Jobs,
 		jobsQueue:           cfg.JobsQueue,
 		metadata:            cfg.Metadata,
+		exportBlobs:         cfg.ExportBlobs,
 		identityGraph:       cfg.IdentityGraph,
 		libraries:           cfg.Libraries,
 		onLibraryDeleted:    cfg.OnLibraryDeleted,
@@ -289,6 +293,8 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("PUT /admin/v1/items/{itemId}/metadata", h.requireAdmin(h.handleUpdateMetadata))
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/import", h.requireAdmin(h.handleImportMetadata))
 	mux.HandleFunc("GET /admin/v1/items/{itemId}/metadata/export", h.requireAdmin(h.handleExportMetadata))
+	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/metadata/export", h.requireAdmin(h.handleEnqueueLibraryMetadataExport))
+	mux.HandleFunc("GET /admin/v1/metadata/exports/{blobKey}", h.requireAdmin(h.handleDownloadMetadataExport))
 
 	// Compact OpenMetrics runtime telemetry (admin session OR static metrics scrape token)
 	mux.HandleFunc("GET /admin/v1/metrics", h.requireAdminOrMetricsToken(h.handleMetrics))

@@ -25,6 +25,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -135,10 +136,11 @@ type adminTestEnv struct {
 	idSvc      *identity.Service
 	psSvc      *playstate.Service
 	workers    *compute.WorkerRegistry
-	jobQueue   *jobs.MemoryQueue
-	jobRunner  *jobs.Runner
-	metaAdmin  *memMetadataAdmin
-	segStore   *segcache.RingStore
+	jobQueue    *jobs.MemoryQueue
+	jobRunner   *jobs.Runner
+	metaAdmin   *memMetadataAdmin
+	exportBlobs *blob.MemoryStore
+	segStore    *segcache.RingStore
 	routes     http.Handler
 	adminToken string
 	userToken  string
@@ -204,6 +206,7 @@ func setupAdminEnv(t *testing.T) *adminTestEnv {
 	if err != nil {
 		t.Fatalf("NewRingStore: %v", err)
 	}
+	exportBlobs := blob.NewMemoryStore()
 
 	h := adminapi.NewHandler(adminapi.Config{
 		NodeID:       "admin-node-1",
@@ -211,20 +214,23 @@ func setupAdminEnv(t *testing.T) *adminTestEnv {
 		Playstate:    psSvc,
 		Workers:      workers,
 		Jobs:         jobRunner,
+		JobsQueue:    jobQueue,
 		Metadata:     metaAdmin,
+		ExportBlobs:  exportBlobs,
 		SegmentStats: segStore,
 		Now:          nowFn,
 	})
 
 	return &adminTestEnv{
-		now:        now,
-		idSvc:      idSvc,
-		psSvc:      psSvc,
-		workers:    workers,
-		jobQueue:   jobQueue,
-		jobRunner:  jobRunner,
-		metaAdmin:  metaAdmin,
-		segStore:   segStore,
+		now:         now,
+		idSvc:       idSvc,
+		psSvc:       psSvc,
+		workers:     workers,
+		jobQueue:    jobQueue,
+		jobRunner:   jobRunner,
+		metaAdmin:   metaAdmin,
+		exportBlobs: exportBlobs,
+		segStore:    segStore,
 		routes:     h.Routes(),
 		adminToken: adminTok,
 		userToken:  userTok,
@@ -1487,5 +1493,77 @@ func TestIdentityMergeSplitAndWebhookIngestEndpoints(t *testing.T) {
 		if p.Prefix == "" {
 			t.Fatalf("webhook job %d has empty prefix (must never trigger full-library walk)", j.ID)
 		}
+	}
+}
+
+func TestLibraryMetadataExportEnqueueAndDownload(t *testing.T) {
+	env := setupAdminEnv(t)
+	ctx := context.Background()
+
+	archiveBytes := []byte("\x1f\x8b\x08\x00synthetic-tar-gz-export-payload")
+	blobKey, _, err := env.exportBlobs.Put(ctx, bytes.NewReader(archiveBytes))
+	if err != nil {
+		t.Fatalf("exportBlobs.Put: %v", err)
+	}
+
+	// 1. Non-admin viewer is rejected with 403 Forbidden on both endpoints.
+	if rec := doAdminJSON(t, env.routes, http.MethodPost, "/admin/v1/libraries/5/metadata/export", env.userToken, map[string]any{"codec": "goby"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer enqueue export status = %d, want 403", rec.Code)
+	}
+	if rec := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/metadata/exports/"+blobKey, env.userToken, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer download export status = %d, want 403", rec.Code)
+	}
+
+	// 2. Admin enqueues library metadata export job -> 202 Accepted with job_id.
+	enqRec := doAdminJSON(t, env.routes, http.MethodPost, "/admin/v1/libraries/5/metadata/export", env.adminToken, map[string]any{"codec": "emby_nfo"})
+	if enqRec.Code != http.StatusAccepted {
+		t.Fatalf("enqueue export status = %d, want 202 (body=%s)", enqRec.Code, enqRec.Body.String())
+	}
+	var enqResp adminapi.ExportLibraryMetadataResponse
+	if err := json.Unmarshal(enqRec.Body.Bytes(), &enqResp); err != nil {
+		t.Fatalf("decode enqueue export response: %v", err)
+	}
+	if enqResp.JobID <= 0 || enqResp.Kind != jobs.KindMetadataExport || enqResp.LibraryID != 5 || enqResp.Codec != "emby_nfo" || !enqResp.Enqueued {
+		t.Fatalf("unexpected enqueue export response: %+v", enqResp)
+	}
+
+	// Verify job exists in queue with expected payload.
+	queued, err := env.jobQueue.ListRecent(ctx, 10, jobs.StateQueued, jobs.KindMetadataExport)
+	if err != nil || len(queued) != 1 || queued[0].ID != enqResp.JobID {
+		t.Fatalf("expected 1 queued metadata_export job (id=%d), got %+v err=%v", enqResp.JobID, queued, err)
+	}
+
+	// 3. Invalid codec and invalid libraryId -> 400 Bad Request.
+	if rec := doAdminJSON(t, env.routes, http.MethodPost, "/admin/v1/libraries/5/metadata/export", env.adminToken, map[string]any{"codec": "invalid_fmt"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid codec status = %d, want 400", rec.Code)
+	}
+	if rec := doAdminJSON(t, env.routes, http.MethodPost, "/admin/v1/libraries/0/metadata/export", env.adminToken, map[string]any{"codec": "goby"}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid libraryId status = %d, want 400", rec.Code)
+	}
+
+	// 4. Download valid export archive -> 200 OK with Content-Disposition: attachment.
+	dlRec := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/metadata/exports/"+blobKey, env.adminToken, nil)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("download export status = %d, want 200 (body=%s)", dlRec.Code, dlRec.Body.String())
+	}
+	if gotCT := dlRec.Header().Get("Content-Type"); gotCT != "application/gzip" {
+		t.Fatalf("Content-Type = %q, want application/gzip", gotCT)
+	}
+	if gotCD := dlRec.Header().Get("Content-Disposition"); !strings.HasPrefix(gotCD, "attachment;") || !strings.Contains(gotCD, ".tar.gz") {
+		t.Fatalf("Content-Disposition = %q, want attachment .tar.gz", gotCD)
+	}
+	if !bytes.Equal(dlRec.Body.Bytes(), archiveBytes) {
+		t.Fatalf("downloaded archive mismatch")
+	}
+
+	// 5. Invalid SHA-256 hex blob keys -> 400 Bad Request; missing valid key -> 404 Not Found.
+	for _, badKey := range []string{"not-hex", "ABC123", strings.Repeat("Z", 64), strings.Repeat("a", 63)} {
+		if rec := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/metadata/exports/"+badKey, env.adminToken, nil); rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid blobKey %q status = %d, want 400", badKey, rec.Code)
+		}
+	}
+	missingKey := strings.Repeat("0", 64)
+	if rec := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/metadata/exports/"+missingKey, env.adminToken, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing valid blobKey status = %d, want 404", rec.Code)
 	}
 }

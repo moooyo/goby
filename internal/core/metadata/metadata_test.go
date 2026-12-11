@@ -837,3 +837,137 @@ func TestPrepareEntitiesForSyncDeterministicOrder(t *testing.T) {
 		}
 	}
 }
+
+type pageSpyRepo struct {
+	*MemoryRepository
+	pageCalls     int
+	fullListCalls int
+	cursors       []int64
+}
+
+func (r *pageSpyRepo) ListByLibrary(ctx context.Context, libraryID int64) ([]StoredMetadata, error) {
+	r.fullListCalls++
+	return r.MemoryRepository.ListByLibrary(ctx, libraryID)
+}
+
+func (r *pageSpyRepo) ListByLibraryPage(ctx context.Context, libraryID, afterItemID int64, limit int) ([]StoredMetadata, error) {
+	r.pageCalls++
+	r.cursors = append(r.cursors, afterItemID)
+	return r.MemoryRepository.ListByLibraryPage(ctx, libraryID, afterItemID, limit)
+}
+
+func TestListByLibraryPageAndStreamingMultiPageExport(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryRepository()
+	spy := &pageSpyRepo{MemoryRepository: mem}
+
+	// Seed 10 items in library 7 (with non-contiguous IDs) + 2 items in library 8.
+	const libID int64 = 7
+	itemIDs := []int64{10, 20, 30, 40, 50, 60, 70, 80, 90, 100}
+	for _, id := range itemIDs {
+		mem.SetItemLibrary(id, libID)
+		if _, err := mem.Save(ctx, id, metacodec.CanonicalMetadata{
+			Format:      metacodec.FormatTag,
+			Version:     metacodec.FormatVersion,
+			Kind:        metacodec.KindMovie,
+			Title:       fmt.Sprintf("Film %03d", id),
+			ReleaseYear: 2020,
+		}, nil); err != nil {
+			t.Fatalf("Save(%d): %v", id, err)
+		}
+	}
+	mem.SetItemLibrary(55, 8)
+	_, _ = mem.Save(ctx, 55, metacodec.CanonicalMetadata{Kind: metacodec.KindMovie, Title: "Other Lib"}, nil)
+
+	// 1. Direct ListByLibraryPage cursor iteration with limit=3 -> 4 pages (3, 3, 3, 1).
+	var collected []int64
+	var after int64
+	pages := 0
+	for {
+		page, err := mem.ListByLibraryPage(ctx, libID, after, 3)
+		if err != nil {
+			t.Fatalf("ListByLibraryPage(after=%d): %v", after, err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		pages++
+		for _, rec := range page {
+			collected = append(collected, rec.ItemID)
+		}
+		after = page[len(page)-1].ItemID
+		if len(page) < 3 {
+			break
+		}
+	}
+	if pages != 4 || !slices.Equal(collected, itemIDs) {
+		t.Fatalf("cursor pagination mismatch: pages=%d collected=%v want=%v", pages, collected, itemIDs)
+	}
+
+	// 2. ExportLibraryArchive streams across multiple pages using ListByLibraryPage only (0 ListByLibrary calls).
+	svc := NewService(spy, blob.NewMemoryStore(), nil, WithExportPageSize(3))
+	var archiveBuf bytes.Buffer
+	if err := svc.ExportLibraryArchive(ctx, libID, "goby", &archiveBuf); err != nil {
+		t.Fatalf("ExportLibraryArchive: %v", err)
+	}
+	if spy.fullListCalls != 0 {
+		t.Fatalf("expected 0 ListByLibrary calls during streaming export, got %d", spy.fullListCalls)
+	}
+	if spy.pageCalls != 4 {
+		t.Fatalf("expected 4 ListByLibraryPage calls (10 items / pageSize 3), got %d (cursors=%v)", spy.pageCalls, spy.cursors)
+	}
+	wantCursors := []int64{0, 30, 60, 90}
+	if !slices.Equal(spy.cursors, wantCursors) {
+		t.Fatalf("cursors = %v, want %v", spy.cursors, wantCursors)
+	}
+
+	files := readTarGz(t, archiveBuf.Bytes())
+	var manifest ArchiveManifest
+	if err := json.Unmarshal(files["manifest.json"], &manifest); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if manifest.ItemCount != len(itemIDs) || len(manifest.Items) != len(itemIDs) {
+		t.Fatalf("manifest item count = (%d, %d), want %d", manifest.ItemCount, len(manifest.Items), len(itemIDs))
+	}
+	if len(files) != len(itemIDs)+1 {
+		t.Fatalf("archive entry count = %d, want %d", len(files), len(itemIDs)+1)
+	}
+	for i, wantID := range itemIDs {
+		gotItem := manifest.Items[i]
+		if gotItem.ItemID != wantID || gotItem.Title != fmt.Sprintf("Film %03d", wantID) {
+			t.Fatalf("manifest item[%d] = %+v, want id=%d", i, gotItem, wantID)
+		}
+		if _, ok := files[gotItem.Path]; !ok {
+			t.Fatalf("missing tar entry %q", gotItem.Path)
+		}
+	}
+
+	// 3. Default page size (250) streaming across >1 full page (300 items -> 2 pages).
+	largeMem := NewMemoryRepository()
+	largeSpy := &pageSpyRepo{MemoryRepository: largeMem}
+	for i := int64(1); i <= 300; i++ {
+		largeMem.SetItemLibrary(i, 99)
+		if _, err := largeMem.Save(ctx, i, metacodec.CanonicalMetadata{
+			Kind:  metacodec.KindMovie,
+			Title: fmt.Sprintf("Large %03d", i),
+		}, nil); err != nil {
+			t.Fatalf("Save large %d: %v", i, err)
+		}
+	}
+	largeSvc := NewService(largeSpy, blob.NewMemoryStore(), nil)
+	var largeBuf bytes.Buffer
+	if err := largeSvc.ExportLibraryArchive(ctx, 99, "goby", &largeBuf); err != nil {
+		t.Fatalf("ExportLibraryArchive(300): %v", err)
+	}
+	if largeSpy.pageCalls != 2 || largeSpy.fullListCalls != 0 {
+		t.Fatalf("expected 2 pages for 300 items (default page size 250), got pageCalls=%d fullListCalls=%d", largeSpy.pageCalls, largeSpy.fullListCalls)
+	}
+	largeFiles := readTarGz(t, largeBuf.Bytes())
+	var largeManifest ArchiveManifest
+	if err := json.Unmarshal(largeFiles["manifest.json"], &largeManifest); err != nil {
+		t.Fatalf("unmarshal large manifest: %v", err)
+	}
+	if largeManifest.ItemCount != 300 || len(largeFiles) != 301 {
+		t.Fatalf("unexpected large archive counts: manifest=%d files=%d", largeManifest.ItemCount, len(largeFiles))
+	}
+}

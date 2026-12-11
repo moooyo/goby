@@ -1160,6 +1160,30 @@ paths:
       responses:
         '200':
           description: UTF-8 WebVTT subtitle file
+  /media/v1/assets/{assetId}/trickplay.bif:
+    get:
+      operationId: serveTrickplayBIF
+      summary: Immutable Roku/Emby/Jellyfin BIF v0 trickplay scrub thumbnail archive for an asset
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Binary BIF v0 archive (application/x-bif)
+        '304':
+          description: Not modified
+        '401':
+          description: Missing, invalid, expired, or revoked asset capability ticket
+        '403':
+          description: Ticket scope or media_revision mismatch
+        '404':
+          description: Trickplay BIF archive not yet generated for this asset
   /media/v1/blobs/{blobKey}:
     get:
       operationId: serveBlob

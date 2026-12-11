@@ -33,6 +33,11 @@ const (
 	contentTypeMP4Audio   = "audio/mp4"
 	contentTypeISOSegment = "video/iso.segment"
 
+	// TrickplayBIFFilename is the canonical media_attachments.filename for BIF v0 trickplay archives.
+	TrickplayBIFFilename = "trickplay.bif"
+	// ContentTypeBIF is the MIME type served for Roku/Emby/Jellyfin .bif trickplay archives.
+	ContentTypeBIF = "application/x-bif"
+
 	cacheControlImmutable = "public, max-age=31536000, immutable"
 	cacheControlPlaylist  = "private, max-age=60"
 	cacheControlSubtitle  = "public, max-age=86400"
@@ -1984,6 +1989,61 @@ func (s *Service) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.
 	return nil
 }
 
+// ServeTrickplayBIF serves an asset's precomputed trickplay.bif attachment from
+// BlobStore with immutable caching and Content-Type: application/x-bif. Returns
+// ErrBlobNotFound (HTTP 404) when trickplay thumbnails have not yet been generated.
+func (s *Service) ServeTrickplayBIF(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64) error {
+	asset, _, err := s.resolveAsset(ctx, assetID)
+	if err != nil {
+		return err
+	}
+	var blobKey string
+	for _, att := range asset.Attachments {
+		if strings.EqualFold(strings.TrimSpace(att.Filename), TrickplayBIFFilename) && strings.TrimSpace(att.BlobKey) != "" {
+			blobKey = strings.TrimSpace(att.BlobKey)
+			break
+		}
+	}
+	if blobKey == "" || s.blobs == nil {
+		return ErrBlobNotFound
+	}
+	if !blob.IsValidKey(blobKey) {
+		return ErrBlobNotFound
+	}
+
+	info, err := s.blobs.Stat(ctx, blobKey)
+	if err != nil {
+		return mapBlobError(err)
+	}
+
+	etag := `"` + blobKey + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cacheControlImmutable)
+	if !info.ModTime.IsZero() {
+		w.Header().Set("Last-Modified", info.ModTime.UTC().Format(http.TimeFormat))
+	}
+	if r != nil && ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return nil
+	}
+
+	rc, size, err := s.blobs.Get(ctx, blobKey)
+	if err != nil {
+		return mapBlobError(err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	w.Header().Set("Content-Type", ContentTypeBIF)
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	if r != nil && r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return nil
+	}
+	w.WriteHeader(http.StatusOK)
+	_, err = io.Copy(w, rc)
+	return err
+}
+
 // ExtractEmbeddedSubtitle extracts an embedded text subtitle track directly from
 // an MKV asset's clusters in pure Go (backed by the MKV cluster LRU cache and
 // segcache.Store) without spawning FFmpeg. Returns ErrTrackNotFound when the
@@ -2562,6 +2622,9 @@ func detectBlobContentType(prefix []byte) string {
 		return "text/vtt; charset=utf-8"
 	case strings.HasPrefix(trimmed, "[Script Info]"):
 		return "text/x-ssa; charset=utf-8"
+	}
+	if len(prefix) >= 8 && string(prefix[:8]) == "\x89BIF\r\n\x1a\n" {
+		return ContentTypeBIF
 	}
 	if len(prefix) >= 4 {
 		switch {

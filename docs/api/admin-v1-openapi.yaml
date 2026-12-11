@@ -502,6 +502,66 @@ paths:
       responses:
         '200':
           description: Encoded metadata document
+  /admin/v1/libraries/{libraryId}/metadata/export:
+    post:
+      operationId: enqueueLibraryMetadataExport
+      summary: Enqueue a background O(1)-RAM streaming metadata export job producing a .tar.gz archive in BlobStore
+      parameters:
+        - name: libraryId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportLibraryMetadataRequest'
+      responses:
+        '202':
+          description: Metadata export job queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportLibraryMetadataResponse'
+        '400':
+          description: Invalid libraryId or unsupported export codec
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/metadata/exports/{blobKey}:
+    get:
+      operationId: downloadMetadataExport
+      summary: Download a completed library metadata export .tar.gz archive from BlobStore by SHA-256 blobKey
+      parameters:
+        - name: blobKey
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Portable .tar.gz metadata export archive
+          content:
+            application/gzip:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid SHA-256 hex blobKey
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Metadata export archive not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /admin/v1/webhooks/ingest:
     post:
       operationId: webhookIngest
@@ -1292,6 +1352,30 @@ components:
           type: array
           items:
             type: string
+    ExportLibraryMetadataRequest:
+      type: object
+      properties:
+        codec:
+          type: string
+          enum: [goby, emby_nfo, plex]
+          default: goby
+    ExportLibraryMetadataResponse:
+      type: object
+      required: [job_id, kind, library_id, codec, enqueued]
+      properties:
+        job_id:
+          type: integer
+          format: int64
+        kind:
+          type: string
+        library_id:
+          type: integer
+          format: int64
+        codec:
+          type: string
+          enum: [goby, emby_nfo, plex]
+        enqueued:
+          type: boolean
     MergeItemsRequest:
       type: object
       required: [target_item_id, source_item_ids]

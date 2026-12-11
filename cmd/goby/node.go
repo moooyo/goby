@@ -819,6 +819,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Jobs:          jobsRunner,
 		JobsQueue:     jobQueue,
 		Metadata:      &metadataAdminAdapter{svc: metadataSvc},
+		ExportBlobs:   blobs,
 		IdentityGraph: &identityGraphAdminAdapter{svc: catalogSvc},
 		Libraries:     deps.LibraryAdmin,
 		OnLibraryDeleted: func(libraryID int64) {

@@ -308,6 +308,18 @@ export interface UpdateMetadataRequest {
   lock_fields?: string[];
 }
 
+export interface ExportLibraryMetadataRequest {
+  codec?: 'goby' | 'emby_nfo' | 'plex';
+}
+
+export interface ExportLibraryMetadataResponse {
+  job_id: number;
+  kind: string;
+  library_id: number;
+  codec: 'goby' | 'emby_nfo' | 'plex';
+  enqueued: boolean;
+}
+
 export interface MergeItemsRequest {
   target_item_id: number;
   source_item_ids: number[];
@@ -653,6 +665,32 @@ export interface AdminV1Operations {
       200: unknown;
     };
   };
+  /** Enqueue a background O(1)-RAM streaming metadata export job producing a .tar.gz archive in BlobStore */
+  enqueueLibraryMetadataExport: {
+    method: 'POST';
+    path: '/admin/v1/libraries/{libraryId}/metadata/export';
+    pathParams: {
+      libraryId: number;
+    };
+    requestBody?: ExportLibraryMetadataRequest;
+    responses: {
+      202: ExportLibraryMetadataResponse;
+      400: ErrorEnvelope;
+    };
+  };
+  /** Download a completed library metadata export .tar.gz archive from BlobStore by SHA-256 blobKey */
+  downloadMetadataExport: {
+    method: 'GET';
+    path: '/admin/v1/metadata/exports/{blobKey}';
+    pathParams: {
+      blobKey: string;
+    };
+    responses: {
+      200: string;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
+    };
+  };
   /** Trigger event-driven targeted prefix scan jobs from native or Sonarr/Radarr/Lidarr webhooks */
   webhookIngest: {
     method: 'POST';
@@ -727,6 +765,8 @@ export interface AdminV1Routes {
   'PUT /admin/v1/items/{itemId}/metadata': AdminV1Operations['updateItemMetadata'];
   'POST /admin/v1/items/{itemId}/metadata/import': AdminV1Operations['importItemMetadata'];
   'GET /admin/v1/items/{itemId}/metadata/export': AdminV1Operations['exportItemMetadata'];
+  'POST /admin/v1/libraries/{libraryId}/metadata/export': AdminV1Operations['enqueueLibraryMetadataExport'];
+  'GET /admin/v1/metadata/exports/{blobKey}': AdminV1Operations['downloadMetadataExport'];
   'POST /admin/v1/webhooks/ingest': AdminV1Operations['webhookIngest'];
   'POST /admin/v1/items/merge': AdminV1Operations['mergeCatalogItems'];
   'POST /admin/v1/items/{itemId}/split': AdminV1Operations['splitCatalogItemVersion'];

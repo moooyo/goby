@@ -18,7 +18,13 @@ import (
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 )
 
-const extraParentalRatingLabelKey = "_parental_rating_label"
+const (
+	extraParentalRatingLabelKey = "_parental_rating_label"
+
+	// DefaultExportPageSize bounds per-page hydration during streaming cursor-paginated
+	// metadata exports so RAM stays O(1) regardless of library size.
+	DefaultExportPageSize = 250
+)
 
 var (
 	// ErrNotFound is returned when a catalog item or sidecar metadata cannot be found.
@@ -71,6 +77,10 @@ type Repository interface {
 	// concurrent manual edits and background imports/scrapes cannot clobber each other.
 	Update(ctx context.Context, itemID int64, fn UpdateFunc) (StoredMetadata, error)
 	ListByLibrary(ctx context.Context, libraryID int64) ([]StoredMetadata, error)
+	// ListByLibraryPage returns up to limit stored metadata records in libraryID
+	// with ItemID strictly greater than afterItemID, ordered by ItemID ASC,
+	// hydrating entities and orderings strictly for that single page.
+	ListByLibraryPage(ctx context.Context, libraryID, afterItemID int64, limit int) ([]StoredMetadata, error)
 }
 
 // ParentSeriesExternalIDResolver is an optional Repository extension that
@@ -307,6 +317,48 @@ func (r *MemoryRepository) ListByLibrary(ctx context.Context, libraryID int64) (
 			return 0
 		}
 	})
+	return out, nil
+}
+
+// ListByLibraryPage returns up to limit stored metadata records belonging to
+// libraryID with ItemID > afterItemID, ordered by ItemID ASC.
+func (r *MemoryRepository) ListByLibraryPage(
+	ctx context.Context,
+	libraryID, afterItemID int64,
+	limit int,
+) ([]StoredMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = DefaultExportPageSize
+	}
+
+	r.mu.RLock()
+	matchedIDs := make([]int64, 0)
+	for id, rec := range r.items {
+		if id <= afterItemID {
+			continue
+		}
+		libID := rec.LibraryID
+		if libID == 0 {
+			libID = r.itemLibrary[id]
+		}
+		if libID == libraryID {
+			matchedIDs = append(matchedIDs, id)
+		}
+	}
+	slices.Sort(matchedIDs)
+	if len(matchedIDs) > limit {
+		matchedIDs = matchedIDs[:limit]
+	}
+	out := make([]StoredMetadata, 0, len(matchedIDs))
+	for _, id := range matchedIDs {
+		cp := r.items[id].Clone()
+		cp.LibraryID = libraryID
+		out = append(out, cp)
+	}
+	r.mu.RUnlock()
 	return out, nil
 }
 
@@ -792,6 +844,102 @@ func (r *PGRepository) ListByLibrary(ctx context.Context, libraryID int64) ([]St
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("metadata: iterate library %d: %w", libraryID, err)
+	}
+	if len(out) == 0 {
+		return out, nil
+	}
+
+	entitiesByItem, err := r.loadEntities(ctx, itemIDs)
+	if err != nil {
+		return nil, err
+	}
+	orderingsByItem, err := r.loadOrderings(ctx, itemIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := range out {
+		id := out[i].ItemID
+		if list := entitiesByItem[id]; len(list) > 0 {
+			out[i].Canonical.Entities = list
+		}
+		if list := orderingsByItem[id]; len(list) > 0 {
+			out[i].Canonical.Orderings = list
+		}
+	}
+	return out, nil
+}
+
+// ListByLibraryPage returns a single cursor-paginated page (ordered by item_id ASC)
+// of canonical metadata for libraryID where item_id > afterItemID, batching
+// item_entities and catalog_orderings hydration strictly to that page.
+func (r *PGRepository) ListByLibraryPage(
+	ctx context.Context,
+	libraryID, afterItemID int64,
+	limit int,
+) ([]StoredMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = DefaultExportPageSize
+	}
+
+	const q = `
+		SELECT
+			ci.id,
+			ci.library_id,
+			ci.kind,
+			COALESCE(ci.canonical_key, ''),
+			ci.title,
+			ci.sort_title,
+			ci.original_title,
+			ci.release_year,
+			ci.premiere_date,
+			ci.parental_rating,
+			ci.community_rating,
+			ci.updated_at,
+			COALESCE(cm.format_version, 1),
+			COALESCE(cm.overview, ''),
+			COALESCE(cm.tagline, ''),
+			COALESCE(cm.studio_names, '{}'),
+			COALESCE(cm.genres, '{}'),
+			COALESCE(cm.tags, '{}'),
+			COALESCE(cm.external_ids, '{}'::jsonb),
+			COALESCE(cm.ratings, '{}'::jsonb),
+			COALESCE(cm.artwork, '{}'::jsonb),
+			COALESCE(cm.extra, '{}'::jsonb),
+			COALESCE(cm.locked_fields, '{}'),
+			cm.updated_at
+		FROM catalog_items ci
+		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
+		WHERE ci.library_id = $1
+		  AND ci.id > $2
+		ORDER BY ci.id ASC
+		LIMIT $3
+	`
+
+	rows, err := r.pool.Query(ctx, q, libraryID, afterItemID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("metadata: list library %d page after %d: %w", libraryID, afterItemID, err)
+	}
+	defer rows.Close()
+
+	out := make([]StoredMetadata, 0, min(limit, DefaultExportPageSize))
+	itemIDs := make([]int64, 0, min(limit, DefaultExportPageSize))
+	for rows.Next() {
+		rec, err := scanStoredMetadataRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("metadata: scan library %d page row: %w", libraryID, err)
+		}
+		out = append(out, rec)
+		itemIDs = append(itemIDs, rec.ItemID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("metadata: iterate library %d page: %w", libraryID, err)
 	}
 	if len(out) == 0 {
 		return out, nil

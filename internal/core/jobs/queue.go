@@ -14,12 +14,14 @@ import (
 )
 
 var (
-	_ Queue         = (*PGQueue)(nil)
-	_ BatchEnqueuer = (*PGQueue)(nil)
-	_ PrunableQueue = (*PGQueue)(nil)
-	_ Queue         = (*MemoryQueue)(nil)
-	_ BatchEnqueuer = (*MemoryQueue)(nil)
-	_ PrunableQueue = (*MemoryQueue)(nil)
+	_ Queue          = (*PGQueue)(nil)
+	_ BatchEnqueuer  = (*PGQueue)(nil)
+	_ PrunableQueue  = (*PGQueue)(nil)
+	_ PayloadUpdater = (*PGQueue)(nil)
+	_ Queue          = (*MemoryQueue)(nil)
+	_ BatchEnqueuer  = (*MemoryQueue)(nil)
+	_ PrunableQueue  = (*MemoryQueue)(nil)
+	_ PayloadUpdater = (*MemoryQueue)(nil)
 )
 
 const maintenanceBatchLimit = 500
@@ -473,6 +475,23 @@ func (q *PGQueue) ListRecent(ctx context.Context, limit int, state JobState, kin
 	return out, nil
 }
 
+// UpdatePayload updates the JSONB payload column for jobID using text-cast JSON
+// for pgx SimpleProtocol safety.
+func (q *PGQueue) UpdatePayload(ctx context.Context, jobID int64, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = q.pool.Exec(ctx, `
+		UPDATE jobs
+		SET payload    = $2::jsonb,
+		    updated_at = now()
+		WHERE id = $1`,
+		jobID, string(raw),
+	)
+	return err
+}
+
 // MemoryQueue is an in-memory Queue implementation for unit and multi-node tests.
 type MemoryQueue struct {
 	mu     sync.Mutex
@@ -758,4 +777,19 @@ func (m *MemoryQueue) ListRecent(_ context.Context, limit int, state JobState, k
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+// UpdatePayload updates the persisted JSON payload on jobID in memory.
+func (m *MemoryQueue) UpdatePayload(_ context.Context, jobID int64, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j, ok := m.jobs[jobID]; ok {
+		j.Payload = raw
+		j.UpdatedAt = time.Now().UTC()
+	}
+	return nil
 }

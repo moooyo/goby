@@ -821,6 +821,21 @@ export interface V1Operations {
       200: unknown;
     };
   };
+  /** Immutable Roku/Emby/Jellyfin BIF v0 trickplay scrub thumbnail archive for an asset */
+  serveTrickplayBIF: {
+    method: 'GET';
+    path: '/media/v1/assets/{assetId}/trickplay.bif';
+    pathParams: {
+      assetId: number;
+    };
+    responses: {
+      200: unknown;
+      304: void;
+      401: unknown;
+      403: unknown;
+      404: unknown;
+    };
+  };
   /** Immutable SHA-256 content-addressed artwork, subtitle, or deduplicated ASS font delivery authorized by an object-scoped b1 blob ticket */
   serveBlob: {
     method: 'GET';
@@ -913,6 +928,7 @@ export interface V1Routes {
   'GET /media/v1/assets/{assetId}/transcode-ts/{profile}/{track}/seg/{segment}': V1Operations['serveTranscodeTSSegment'];
   'GET /media/v1/assets/{assetId}/sub/{track}/main.m3u8': V1Operations['serveSubtitlePlaylist'];
   'GET /media/v1/assets/{assetId}/sub/{track}/sub.vtt': V1Operations['serveSubtitleVTT'];
+  'GET /media/v1/assets/{assetId}/trickplay.bif': V1Operations['serveTrickplayBIF'];
   'GET /media/v1/blobs/{blobKey}': V1Operations['serveBlob'];
   'GET /media/v1/images/{blobKey}': V1Operations['serveImage'];
 }

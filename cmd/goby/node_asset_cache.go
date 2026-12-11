@@ -570,6 +570,9 @@ func listPGLiveBlobKeys(ctx context.Context, pool *pgxpool.Pool) (map[string]str
 			SELECT image_blob_key AS key FROM entities WHERE image_blob_key <> ''
 			UNION
 			SELECT poster_blob_key AS key FROM collections WHERE poster_blob_key <> ''
+			UNION
+			SELECT payload->>'blob_key' AS key FROM jobs
+			WHERE kind = 'metadata_export' AND state = 'done' AND COALESCE(payload->>'blob_key', '') <> ''
 		) refs
 		WHERE key <> ''
 	`

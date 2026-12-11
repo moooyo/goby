@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,8 +19,11 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -30,12 +35,45 @@ const (
 	defaultBlobGCInterval = 24 * time.Hour
 	blobGCResourceKey     = "global"
 	maxAttachmentBytes    = 32 << 20 // 32 MiB per embedded font attachment
+
+	defaultTrickplayIntervalMS uint32 = 10_000
+	minTrickplayIntervalMS     uint32 = 1_000
+	maxTrickplayIntervalMS     uint32 = 600_000
+	maxTrickplayFrames                = 1440
+	maxTrickplayFrameBytes            = 512 << 10 // 512 KiB per 320px JPEG frame
+	maxTrickplayBIFBytes              = 32 << 20  // 32 MiB per BIF archive
+	maxMetadataExportBytes            = blob.DefaultMaxBlobBytes
 )
 
 // MediaAttachmentStore optionally persists extracted embedded asset attachments
-// (such as ASS font files) into media_attachments.
+// (such as ASS font files or trickplay.bif archives) into media_attachments.
 type MediaAttachmentStore interface {
 	UpsertMediaAttachments(ctx context.Context, assetID int64, attachments []catalog.MediaAttachment) error
+}
+
+// MediaMarkerStore optionally persists extracted container chapter markers into
+// media_markers.
+type MediaMarkerStore interface {
+	ReplaceContainerChapters(ctx context.Context, assetID int64, chapters []probe.ChapterFacts) error
+}
+
+// MediaAnalysisPayload is the JSON payload for jobs.KindMediaAnalysis.
+type MediaAnalysisPayload struct {
+	AssetID    int64  `json:"asset_id"`
+	LibraryID  int64  `json:"library_id,omitempty"`
+	RelPath    string `json:"rel_path,omitempty"`
+	IntervalMS uint32 `json:"interval_ms,omitempty"`
+}
+
+// MetadataExportPayload is the JSON payload for jobs.KindMetadataExport. Upon
+// completion, BlobKey, SizeBytes, and ExportedAt are written back to the job
+// payload so administrators can retrieve the export from GET /admin/v1/jobs.
+type MetadataExportPayload struct {
+	LibraryID  int64  `json:"library_id"`
+	Codec      string `json:"codec"`
+	BlobKey    string `json:"blob_key,omitempty"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
+	ExportedAt string `json:"exported_at,omitempty"`
 }
 
 // EmbeddedSubtitleCodecUpdater optionally persists both the extracted blob key
@@ -361,6 +399,80 @@ func (n *Node) registerJobHandlers(
 				"asset_only": true,
 				"reason":     "build_media_index",
 			})
+		}
+		return nil
+	})
+
+	n.jobsRunner.Register(jobs.KindMediaAnalysis, func(ctx context.Context, job jobs.Job) error {
+		var payload MediaAnalysisPayload
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode media_analysis payload: %w", err)
+			}
+		}
+		if payload.AssetID <= 0 || n.blobs == nil {
+			return nil
+		}
+		return n.runMediaAnalysis(ctx, payload, targetResolver, subStore)
+	})
+
+	n.jobsRunner.Register(jobs.KindMetadataExport, func(ctx context.Context, job jobs.Job) error {
+		var payload MetadataExportPayload
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode metadata_export payload: %w", err)
+			}
+		}
+		if payload.LibraryID <= 0 {
+			return errors.New("jobs: metadata_export requires positive library_id")
+		}
+		if n.metadata == nil || n.blobs == nil {
+			return errors.New("jobs: metadata export dependencies unavailable")
+		}
+		codec := strings.ToLower(strings.TrimSpace(payload.Codec))
+		if codec == "" {
+			codec = "goby"
+		}
+		if _, ok := n.metadata.Registry().Get(codec); !ok {
+			return fmt.Errorf("jobs: %w: %q", metacodec.ErrUnknownCodec, codec)
+		}
+
+		tmpFile, err := os.CreateTemp("", "goby-meta-export-*.tar.gz")
+		if err != nil {
+			return fmt.Errorf("jobs: create metadata export temp file: %w", err)
+		}
+		tmpPath := tmpFile.Name()
+		defer func() {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}()
+
+		bw := &boundedFileWriter{w: tmpFile, limit: maxMetadataExportBytes}
+		if err := n.metadata.ExportLibraryArchive(ctx, payload.LibraryID, codec, bw); err != nil {
+			return fmt.Errorf("jobs: export metadata archive for library %d: %w", payload.LibraryID, err)
+		}
+		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("jobs: rewind metadata export temp file: %w", err)
+		}
+
+		blobKey, sizeBytes, err := n.blobs.Put(ctx, tmpFile)
+		if err != nil {
+			return fmt.Errorf("jobs: store metadata export blob for library %d: %w", payload.LibraryID, err)
+		}
+
+		nowFn := n.now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		resultPayload := MetadataExportPayload{
+			LibraryID:  payload.LibraryID,
+			Codec:      codec,
+			BlobKey:    blobKey,
+			SizeBytes:  sizeBytes,
+			ExportedAt: nowFn().UTC().Format(time.RFC3339),
+		}
+		if err := n.jobsRunner.UpdatePayload(ctx, job.ID, resultPayload); err != nil {
+			return fmt.Errorf("jobs: persist metadata export result on job %d: %w", job.ID, err)
 		}
 		return nil
 	})
@@ -887,4 +999,312 @@ func readBoundedFile(path string, maxBytes int) ([]byte, error) {
 		return nil, nil
 	}
 	return raw, nil
+}
+
+type boundedFileWriter struct {
+	w       io.Writer
+	limit   int64
+	written int64
+}
+
+func (b *boundedFileWriter) Write(p []byte) (int, error) {
+	if b.limit > 0 && b.written+int64(len(p)) > b.limit {
+		return 0, fmt.Errorf("metadata export exceeds %d byte limit", b.limit)
+	}
+	n, err := b.w.Write(p)
+	b.written += int64(n)
+	return n, err
+}
+
+func normalizeTrickplayIntervalMS(raw uint32) uint32 {
+	if raw == 0 {
+		return defaultTrickplayIntervalMS
+	}
+	if raw < minTrickplayIntervalMS {
+		return minTrickplayIntervalMS
+	}
+	if raw > maxTrickplayIntervalMS {
+		return maxTrickplayIntervalMS
+	}
+	return raw
+}
+
+func (n *Node) runMediaAnalysis(
+	ctx context.Context,
+	payload MediaAnalysisPayload,
+	targetResolver LibraryTargetResolver,
+	subStore ExternalSubtitleStore,
+) error {
+	var (
+		backend   storage.Backend
+		relPath   = strings.TrimSpace(payload.RelPath)
+		libraryID = payload.LibraryID
+	)
+	if libraryID > 0 && relPath != "" && targetResolver != nil {
+		target, err := targetResolver(ctx, libraryID)
+		if err != nil {
+			return err
+		}
+		backend = target.Backend
+	} else if n.assetResolver != nil {
+		meta, b, err := n.assetResolver.ResolveAsset(ctx, payload.AssetID)
+		if err != nil {
+			if errors.Is(err, mediaplane.ErrAssetNotFound) {
+				return nil
+			}
+			return err
+		}
+		backend = b
+		if relPath == "" {
+			relPath = meta.RelPath
+		}
+		if libraryID <= 0 {
+			libraryID = meta.LibraryID
+		}
+	}
+	if backend == nil || relPath == "" {
+		return nil
+	}
+
+	intervalMS := normalizeTrickplayIntervalMS(payload.IntervalMS)
+	frames, err := extractTrickplayFrames(ctx, n.cfg.FFmpegBin, backend, relPath, intervalMS)
+	if err != nil {
+		return fmt.Errorf("jobs: extract trickplay frames for asset %d: %w", payload.AssetID, err)
+	}
+
+	updated := false
+	if len(frames) > 0 {
+		var bifBuf bytes.Buffer
+		if err := bif.Encode(&bifBuf, intervalMS, frames); err != nil {
+			return fmt.Errorf("jobs: encode trickplay BIF for asset %d: %w", payload.AssetID, err)
+		}
+		blobKey, _, err := n.blobs.Put(ctx, bytes.NewReader(bifBuf.Bytes()))
+		if err != nil {
+			return fmt.Errorf("jobs: store trickplay BIF blob for asset %d: %w", payload.AssetID, err)
+		}
+		att := catalog.MediaAttachment{
+			AssetID:  payload.AssetID,
+			Filename: mediaplane.TrickplayBIFFilename,
+			MimeType: mediaplane.ContentTypeBIF,
+			BlobKey:  blobKey,
+		}
+		if err := n.upsertMediaAttachments(ctx, payload.AssetID, []catalog.MediaAttachment{att}, subStore); err != nil {
+			return err
+		}
+		updated = true
+	}
+
+	ffprobeBin := resolveFFprobeBin(n.cfg.FFprobeBin, n.cfg.FFmpegBin)
+	chapters, chErr := extractAssetChapters(ctx, ffprobeBin, backend, relPath)
+	if chErr != nil {
+		if n.logger != nil {
+			n.logger.Warn("container chapter extraction skipped",
+				"asset_id", payload.AssetID,
+				"rel_path", relPath,
+				"err", chErr,
+			)
+		}
+	} else if len(chapters) > 0 {
+		if err := n.replaceContainerChapters(ctx, payload.AssetID, chapters, subStore); err != nil {
+			return err
+		}
+		updated = true
+	}
+
+	if updated {
+		if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
+			inv.InvalidateAsset(payload.AssetID)
+		}
+		if n.eventBus != nil {
+			_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+				"asset_id":   payload.AssetID,
+				"library_id": libraryID,
+				"asset_only": true,
+				"reason":     "media_analysis",
+			})
+		}
+	}
+	return nil
+}
+
+// extractTrickplayFrames invokes FFmpeg directly (no shell) to sample bounded
+// 320px-wide JPEG trickplay frames every intervalMS milliseconds.
+func extractTrickplayFrames(
+	ctx context.Context,
+	ffmpegBin string,
+	backend storage.Backend,
+	relPath string,
+	intervalMS uint32,
+) ([][]byte, error) {
+	if backend == nil || strings.TrimSpace(relPath) == "" {
+		return nil, nil
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+
+	tmpDir, err := os.MkdirTemp("", "goby-trickplay-*")
+	if err != nil {
+		return nil, fmt.Errorf("create trickplay temp dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	bin := strings.TrimSpace(ffmpegBin)
+	if bin == "" {
+		bin = defaultFFmpegBin
+	}
+
+	inputPath, err := resolvePOSIXInputPath(backend, relPath)
+	if err != nil {
+		return nil, err
+	}
+	var stdin io.ReadCloser
+	if inputPath == "" {
+		rc, openErr := backend.OpenRange(runCtx, relPath, 0, 0)
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer func() { _ = rc.Close() }()
+		stdin = rc
+		inputPath = "pipe:0"
+	} else if !filepath.IsAbs(inputPath) {
+		if absPath, absErr := filepath.Abs(inputPath); absErr == nil {
+			inputPath = absPath
+		}
+	}
+
+	args := make([]string, 0, 20)
+	args = append(args, "-hide_banner", "-loglevel", "error")
+	if stdin == nil {
+		args = append(args, "-nostdin")
+	}
+	args = append(args,
+		"-i", inputPath,
+		"-an", "-sn", "-dn",
+		"-vf", fmt.Sprintf("fps=1000/%d,scale=320:-2:flags=fast_bilinear", intervalMS),
+		"-frames:v", strconv.Itoa(maxTrickplayFrames),
+		"-q:v", "8",
+		"-f", "image2",
+		filepath.Join(tmpDir, "frame_%06d.jpg"),
+	)
+
+	cmd := exec.CommandContext(runCtx, bin, args...)
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &limitedWriter{w: &stderr, max: 32 << 10}
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("ffmpeg trickplay extract failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+
+	return readTrickplayFramesDir(tmpDir)
+}
+
+func readTrickplayFramesDir(dir string) ([][]byte, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !entry.Type().IsRegular() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasSuffix(strings.ToLower(name), ".jpg") {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	if len(names) > maxTrickplayFrames {
+		names = names[:maxTrickplayFrames]
+	}
+
+	frames := make([][]byte, 0, len(names))
+	totalBytes := 0
+	for _, name := range names {
+		raw, err := readBoundedFile(filepath.Join(dir, name), maxTrickplayFrameBytes)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		if totalBytes+len(raw) > maxTrickplayBIFBytes {
+			break
+		}
+		totalBytes += len(raw)
+		frames = append(frames, raw)
+	}
+	return frames, nil
+}
+
+func extractAssetChapters(
+	ctx context.Context,
+	ffprobeBin string,
+	backend storage.Backend,
+	relPath string,
+) ([]probe.ChapterFacts, error) {
+	if backend == nil || strings.TrimSpace(relPath) == "" {
+		return nil, nil
+	}
+	if ra, size, err := backend.OpenReaderAt(ctx, relPath); err == nil {
+		facts, ok := probe.Probe(ra, size)
+		_ = ra.Close()
+		if ok && len(facts.Chapters) > 0 {
+			return facts.Chapters, nil
+		}
+	}
+
+	prober := &ffprobeFallbackProber{
+		FFprobeBin: ffprobeBin,
+		Timeout:    defaultFFprobeTimeout,
+	}
+	facts, err := prober.ProbeFallback(ctx, backend, relPath)
+	if err != nil {
+		return nil, err
+	}
+	return facts.Chapters, nil
+}
+
+func (n *Node) replaceContainerChapters(
+	ctx context.Context,
+	assetID int64,
+	chapters []probe.ChapterFacts,
+	subStore ExternalSubtitleStore,
+) error {
+	if assetID <= 0 || len(chapters) == 0 {
+		return nil
+	}
+	if markerStore, ok := subStore.(MediaMarkerStore); ok {
+		return markerStore.ReplaceContainerChapters(ctx, assetID, chapters)
+	}
+	if n.pools == nil || n.pools.Background == nil {
+		return nil
+	}
+	tx, err := n.pools.Background.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM media_markers
+		WHERE asset_id = $1 AND kind = 'chapter' AND source = 'container'
+	`, assetID); err != nil {
+		return err
+	}
+
+	for _, ch := range chapters {
+		startMS := max(ch.StartMS, int64(0))
+		endMS := max(ch.EndMS, startMS)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+			VALUES ($1, 'chapter', $2, $3, $4, 'container')
+			ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+				end_ms = EXCLUDED.end_ms,
+				title  = EXCLUDED.title,
+				source = EXCLUDED.source
+		`, assetID, startMS, endMS, strings.TrimSpace(ch.Title)); err != nil {
+			return fmt.Errorf("jobs: upsert container chapter marker: %w", err)
+		}
+	}
+	return tx.Commit(ctx)
 }

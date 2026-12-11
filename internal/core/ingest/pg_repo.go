@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -504,6 +505,15 @@ func (r *PGRepository) upsertHierarchy(
 		if err := r.upsertCatalogOrdering(ctx, tx, epID, scheme, parentPtr, seriesPtr, parsed.SeasonNumber, parsed.EpisodeNumber); err != nil {
 			return 0, 0, 0, err
 		}
+		if len(parsed.ExternalIDs) > 0 {
+			targetID := seriesID
+			if targetID <= 0 {
+				targetID = epID
+			}
+			if err := r.upsertItemExternalIDs(ctx, tx, targetID, parsed.ExternalIDs); err != nil {
+				return 0, 0, 0, err
+			}
+		}
 		return epID, seriesID, seasonID, nil
 
 	case ItemKindTrack:
@@ -539,6 +549,11 @@ func (r *PGRepository) upsertHierarchy(
 				return 0, 0, 0, err
 			}
 		}
+		if len(parsed.ExternalIDs) > 0 {
+			if err := r.upsertItemExternalIDs(ctx, tx, trackID, parsed.ExternalIDs); err != nil {
+				return 0, 0, 0, err
+			}
+		}
 		return trackID, 0, 0, nil
 
 	default:
@@ -549,6 +564,11 @@ func (r *PGRepository) upsertHierarchy(
 		)
 		if err != nil {
 			return 0, 0, 0, err
+		}
+		if len(parsed.ExternalIDs) > 0 {
+			if err := r.upsertItemExternalIDs(ctx, tx, id, parsed.ExternalIDs); err != nil {
+				return 0, 0, 0, err
+			}
 		}
 		return id, 0, 0, nil
 	}
@@ -926,6 +946,81 @@ func (r *PGRepository) replaceContainerMarkers(ctx context.Context, tx pgx.Tx, a
 		}
 	}
 	return br.Close()
+}
+
+func normalizeExternalIDs(raw map[string]string) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	norm := make(map[string]string, len(raw))
+	for k, v := range raw {
+		provider := strings.ToLower(strings.TrimSpace(k))
+		extID := strings.TrimSpace(v)
+		if provider == "" || extID == "" {
+			continue
+		}
+		if provider == "imdb" {
+			extID = strings.ToLower(extID)
+		}
+		norm[provider] = extID
+	}
+	if len(norm) == 0 {
+		return nil
+	}
+	return norm
+}
+
+// upsertItemExternalIDs persists Stage-1 filename/directory provider IDs into
+// both catalog_item_external_ids and catalog_metadata.external_ids JSONB (using
+// text-cast JSON for pgx SimpleProtocol compatibility).
+func (r *PGRepository) upsertItemExternalIDs(
+	ctx context.Context,
+	tx pgx.Tx,
+	itemID int64,
+	externalIDs map[string]string,
+) error {
+	if itemID <= 0 {
+		return nil
+	}
+	norm := normalizeExternalIDs(externalIDs)
+	if len(norm) == 0 {
+		return nil
+	}
+
+	providers := make([]string, 0, len(norm))
+	for p := range norm {
+		providers = append(providers, p)
+	}
+	sort.Strings(providers)
+	extIDs := make([]string, len(providers))
+	for i, p := range providers {
+		extIDs[i] = norm[p]
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)
+		SELECT $1, p, e
+		FROM unnest($2::text[], $3::text[]) AS u(p, e)
+		ON CONFLICT (item_id, provider) DO UPDATE SET
+			ext_id = EXCLUDED.ext_id`,
+		itemID, providers, extIDs,
+	); err != nil {
+		return err
+	}
+
+	extJSON, err := json.Marshal(norm)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO catalog_metadata (item_id, external_ids, updated_at)
+		VALUES ($1, $2::jsonb, now())
+		ON CONFLICT (item_id) DO UPDATE SET
+			external_ids = COALESCE(catalog_metadata.external_ids, '{}'::jsonb) || EXCLUDED.external_ids,
+			updated_at   = now()`,
+		itemID, string(extJSON),
+	)
+	return err
 }
 
 func dbScopedCanonicalKey(libraryID int64, canonicalKey string) string {

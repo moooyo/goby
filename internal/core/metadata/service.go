@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path"
 	"slices"
 	"strings"
@@ -107,14 +109,25 @@ func WithScraper(sc Scraper) Option {
 	}
 }
 
+// WithExportPageSize overrides the cursor page size used by ExportLibraryArchive.
+// Defaults to DefaultExportPageSize (250) when <= 0.
+func WithExportPageSize(pageSize int) Option {
+	return func(s *Service) {
+		if pageSize > 0 {
+			s.exportPageSize = pageSize
+		}
+	}
+}
+
 // Service orchestrates canonical metadata ingestion, read-only sidecar
 // discovery, admin edits with field locks, built-in scrapers, and portable
 // metadata exports without ever mutating read-only media roots.
 type Service struct {
-	repo     Repository
-	blobs    blob.Store
-	bus      bus.Bus
-	registry *metacodec.Registry
+	repo           Repository
+	blobs          blob.Store
+	bus            bus.Bus
+	registry       *metacodec.Registry
+	exportPageSize int
 
 	mu       sync.RWMutex
 	scrapers map[string]Scraper
@@ -123,11 +136,12 @@ type Service struct {
 // NewService constructs a metadata Service wired to repo, blobs, and eventBus.
 func NewService(repo Repository, blobs blob.Store, eventBus bus.Bus, opts ...Option) *Service {
 	s := &Service{
-		repo:     repo,
-		blobs:    blobs,
-		bus:      eventBus,
-		registry: metacodec.DefaultRegistry(),
-		scrapers: make(map[string]Scraper),
+		repo:           repo,
+		blobs:          blobs,
+		bus:            eventBus,
+		registry:       metacodec.DefaultRegistry(),
+		exportPageSize: DefaultExportPageSize,
+		scrapers:       make(map[string]Scraper),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -606,9 +620,11 @@ func (s *Service) ExportItem(ctx context.Context, itemID int64, codecName string
 	return codec.Encode(w, stored.Canonical)
 }
 
-// ExportLibraryArchive writes a portable .tar.gz archive containing a
-// manifest.json and one encoded metadata document per item in libraryID.
-// Media source roots are never accessed or mutated.
+// ExportLibraryArchive writes a portable .tar.gz archive containing one encoded
+// metadata document per item in libraryID plus a manifest.json index.
+// Items are streamed page-by-page via cursor pagination (ListByLibraryPage) and
+// manifest item records are spooled to a temporary file so RAM remains O(1)
+// regardless of library size (100k+ items). Media source roots are never accessed.
 func (s *Service) ExportLibraryArchive(
 	ctx context.Context,
 	libraryID int64,
@@ -630,70 +646,160 @@ func (s *Service) ExportLibraryArchive(
 		return fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, codecName)
 	}
 
-	items, err := s.repo.ListByLibrary(ctx, libraryID)
-	if err != nil {
-		return err
+	pageSize := s.exportPageSize
+	if pageSize <= 0 {
+		pageSize = DefaultExportPageSize
 	}
+
+	manifestTmp, err := os.CreateTemp("", "goby-meta-manifest-*.json")
+	if err != nil {
+		return fmt.Errorf("metadata: create manifest spool file: %w", err)
+	}
+	manifestTmpPath := manifestTmp.Name()
+	defer func() {
+		_ = manifestTmp.Close()
+		_ = os.Remove(manifestTmpPath)
+	}()
+	manifestBuf := bufio.NewWriterSize(manifestTmp, 32<<10)
 
 	ext := archiveExtensionForCodec(codec.Name())
 	now := time.Now().UTC()
 
-	manifest := ArchiveManifest{
+	gzw := gzip.NewWriter(w)
+	tw := tar.NewWriter(gzw)
+	closeArchive := func() {
+		_ = tw.Close()
+		_ = gzw.Close()
+	}
+
+	var (
+		afterItemID int64
+		itemCount   int
+		spooledLen  int64
+		itemBuf     bytes.Buffer
+	)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			closeArchive()
+			return err
+		}
+
+		page, err := s.repo.ListByLibraryPage(ctx, libraryID, afterItemID, pageSize)
+		if err != nil {
+			closeArchive()
+			return err
+		}
+		if len(page) == 0 {
+			break
+		}
+
+		for _, item := range page {
+			if err := ctx.Err(); err != nil {
+				closeArchive()
+				return err
+			}
+			itemPath := fmt.Sprintf("items/%d%s", item.ItemID, ext)
+			itemBuf.Reset()
+			if err := codec.Encode(&itemBuf, item.Canonical); err != nil {
+				closeArchive()
+				return fmt.Errorf("metadata: encode item %d with %q: %w", item.ItemID, codec.Name(), err)
+			}
+			modTime := item.UpdatedAt
+			if modTime.IsZero() {
+				modTime = now
+			}
+			if err := writeTarEntry(tw, itemPath, modTime.UTC(), itemBuf.Bytes()); err != nil {
+				closeArchive()
+				return err
+			}
+
+			entryJSON, err := json.Marshal(ArchiveManifestItem{
+				ItemID: item.ItemID,
+				Path:   itemPath,
+				Kind:   item.Canonical.Kind,
+				Title:  item.Canonical.Title,
+			})
+			if err != nil {
+				closeArchive()
+				return fmt.Errorf("metadata: marshal manifest item %d: %w", item.ItemID, err)
+			}
+			if itemCount > 0 {
+				if err := manifestBuf.WriteByte(','); err != nil {
+					closeArchive()
+					return fmt.Errorf("metadata: spool manifest separator: %w", err)
+				}
+				spooledLen++
+			}
+			if _, err := manifestBuf.Write(entryJSON); err != nil {
+				closeArchive()
+				return fmt.Errorf("metadata: spool manifest item %d: %w", item.ItemID, err)
+			}
+			spooledLen += int64(len(entryJSON))
+			itemCount++
+			if item.ItemID > afterItemID {
+				afterItemID = item.ItemID
+			}
+		}
+
+		if len(page) < pageSize {
+			break
+		}
+	}
+
+	if err := manifestBuf.Flush(); err != nil {
+		closeArchive()
+		return fmt.Errorf("metadata: flush manifest spool: %w", err)
+	}
+	if _, err := manifestTmp.Seek(0, io.SeekStart); err != nil {
+		closeArchive()
+		return fmt.Errorf("metadata: rewind manifest spool: %w", err)
+	}
+
+	headerObj := struct {
+		Format     string    `json:"format"`
+		LibraryID  int64     `json:"library_id"`
+		Codec      string    `json:"codec"`
+		ItemCount  int       `json:"item_count"`
+		ExportedAt time.Time `json:"exported_at"`
+	}{
 		Format:     ArchiveFormatTag,
 		LibraryID:  libraryID,
 		Codec:      codec.Name(),
-		ItemCount:  len(items),
+		ItemCount:  itemCount,
 		ExportedAt: now,
-		Items:      make([]ArchiveManifestItem, 0, len(items)),
 	}
-	for _, item := range items {
-		manifest.Items = append(manifest.Items, ArchiveManifestItem{
-			ItemID: item.ItemID,
-			Path:   fmt.Sprintf("items/%d%s", item.ItemID, ext),
-			Kind:   item.Canonical.Kind,
-			Title:  item.Canonical.Title,
-		})
-	}
-
-	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
+	hdrRaw, err := json.Marshal(headerObj)
 	if err != nil {
-		return fmt.Errorf("metadata: marshal archive manifest: %w", err)
+		closeArchive()
+		return fmt.Errorf("metadata: marshal archive manifest header: %w", err)
 	}
-	manifestBytes = append(manifestBytes, '\n')
+	prefix := append(hdrRaw[:len(hdrRaw)-1], []byte(`,"items":[`)...)
+	suffix := []byte("]}\n")
+	manifestSize := int64(len(prefix)) + spooledLen + int64(len(suffix))
 
-	gzw := gzip.NewWriter(w)
-	tw := tar.NewWriter(gzw)
-
-	if err := writeTarEntry(tw, "manifest.json", now, manifestBytes); err != nil {
-		_ = tw.Close()
-		_ = gzw.Close()
-		return err
+	if err := tw.WriteHeader(&tar.Header{
+		Name:    "manifest.json",
+		Mode:    0o644,
+		Size:    manifestSize,
+		ModTime: now,
+	}); err != nil {
+		closeArchive()
+		return fmt.Errorf("metadata: write tar header %q: %w", "manifest.json", err)
 	}
-
-	// Stream each item's encoded document directly into the tar/gzip writers one
-	// item at a time, reusing a single buffer instead of buffering the whole library.
-	var itemBuf bytes.Buffer
-	for i, item := range items {
-		if err := ctx.Err(); err != nil {
-			_ = tw.Close()
-			_ = gzw.Close()
-			return err
+	if _, err := tw.Write(prefix); err != nil {
+		closeArchive()
+		return fmt.Errorf("metadata: write manifest prefix: %w", err)
+	}
+	if spooledLen > 0 {
+		if _, err := io.CopyN(tw, manifestTmp, spooledLen); err != nil {
+			closeArchive()
+			return fmt.Errorf("metadata: stream manifest items: %w", err)
 		}
-		itemBuf.Reset()
-		if err := codec.Encode(&itemBuf, item.Canonical); err != nil {
-			_ = tw.Close()
-			_ = gzw.Close()
-			return fmt.Errorf("metadata: encode item %d with %q: %w", item.ItemID, codec.Name(), err)
-		}
-		modTime := item.UpdatedAt
-		if modTime.IsZero() {
-			modTime = now
-		}
-		if err := writeTarEntry(tw, manifest.Items[i].Path, modTime.UTC(), itemBuf.Bytes()); err != nil {
-			_ = tw.Close()
-			_ = gzw.Close()
-			return err
-		}
+	}
+	if _, err := tw.Write(suffix); err != nil {
+		closeArchive()
+		return fmt.Errorf("metadata: write manifest suffix: %w", err)
 	}
 
 	if err := tw.Close(); err != nil {

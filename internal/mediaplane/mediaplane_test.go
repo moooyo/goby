@@ -19,6 +19,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
+	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -3449,5 +3450,116 @@ func TestAssetTicketGrantEnforcementAndStaleRevisionRejection(t *testing.T) {
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("stale MediaRevision %s status=%d, want 403", p, rec.Code)
 		}
+	}
+}
+
+func TestServeTrickplayBIF(t *testing.T) {
+	ctx := context.Background()
+	signer := newTestSigner(t)
+	blobs := blob.NewMemoryStore()
+	memBackend := storage.NewMemoryBackend()
+
+	var bifBuf bytes.Buffer
+	if err := bif.Encode(&bifBuf, 10_000, [][]byte{
+		{0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0xFF, 0xD9},
+		{0xFF, 0xD8, 0xFF, 0xE0, 0x02, 0xFF, 0xD9},
+	}); err != nil {
+		t.Fatalf("bif.Encode: %v", err)
+	}
+	bifKey, _, err := blobs.Put(ctx, bytes.NewReader(bifBuf.Bytes()))
+	if err != nil {
+		t.Fatalf("blobs.Put: %v", err)
+	}
+
+	resolver := &mapAssetResolver{
+		backend: memBackend,
+		assets: map[int64]AssetMeta{
+			101: {
+				AssetID:       101,
+				ItemID:        10,
+				LibraryID:     1,
+				RelPath:       "Movies/WithBIF.mkv",
+				MediaRevision: 1,
+				Attachments: []AttachmentMeta{
+					{Filename: TrickplayBIFFilename, MimeType: ContentTypeBIF, BlobKey: bifKey},
+				},
+			},
+			102: {
+				AssetID:       102,
+				ItemID:        11,
+				LibraryID:     1,
+				RelPath:       "Movies/WithoutBIF.mkv",
+				MediaRevision: 1,
+			},
+		},
+	}
+
+	svc, err := NewService(Config{
+		Signer: signer,
+		Assets: resolver,
+		Blobs:  blobs,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	h := svc.Handler()
+
+	// 1. Missing ticket -> 401 Unauthorized.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/trickplay.bif", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no-ticket status = %d, want 401", rec.Code)
+	}
+
+	// 2. Valid asset ticket serves immutable application/x-bif payload.
+	tok101, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID: 1, SessionID: 10, AssetID: 101, MediaRevision: 1,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket(101): %v", err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/trickplay.bif?ticket="+tok101, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("trickplay.bif status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if gotCT := rec.Header().Get("Content-Type"); gotCT != ContentTypeBIF {
+		t.Fatalf("Content-Type = %q, want %q", gotCT, ContentTypeBIF)
+	}
+	if gotCC := rec.Header().Get("Cache-Control"); gotCC != cacheControlImmutable {
+		t.Fatalf("Cache-Control = %q, want %q", gotCC, cacheControlImmutable)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), bifBuf.Bytes()) {
+		t.Fatalf("served BIF bytes differ from stored BIF")
+	}
+
+	// ETag conditional request -> 304 Not Modified.
+	etag := rec.Header().Get("ETag")
+	req304 := httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/trickplay.bif?ticket="+tok101, nil)
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	h.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET status = %d, want 304", rec304.Code)
+	}
+
+	// 3. Asset without trickplay.bif attachment -> 404 Not Found.
+	tok102, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID: 1, SessionID: 11, AssetID: 102, MediaRevision: 1,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket(102): %v", err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/102/trickplay.bif?ticket="+tok102, nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("absent trickplay.bif status = %d, want 404", rec.Code)
+	}
+
+	// 4. Cross-asset ticket rejected with 403 Forbidden.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/trickplay.bif?ticket="+tok102, nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-asset ticket status = %d, want 403", rec.Code)
 	}
 }

@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 
@@ -339,8 +340,17 @@ func (r *PGRepository) upsertFlatMovieBatchBulk(
 	}
 
 	itemIDs := make([]int64, len(assets))
+	var extByItem map[int64]map[string]string
 	for i, a := range assets {
 		itemIDs[i] = itemIDsByKey[a.Parsed.CanonicalKey]
+		if len(a.Parsed.ExternalIDs) > 0 && itemIDs[i] > 0 {
+			extByItem = mergeExternalIDsByItem(extByItem, itemIDs[i], a.Parsed.ExternalIDs)
+		}
+	}
+	if len(extByItem) > 0 {
+		if err := r.bulkUpsertItemExternalIDs(ctx, tx, extByItem); err != nil {
+			return nil, err
+		}
 	}
 
 	// 2. Shared bulk media_versions, media_assets, and media_streams persistence.
@@ -359,6 +369,21 @@ func (r *PGRepository) upsertTVEpisodeBatchBulk(
 	seriesIDs, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindSeries, seriesItems)
 	if err != nil {
 		return nil, err
+	}
+
+	// 1.5. Bulk UNNEST persist Stage-1 series external IDs (when present).
+	var seriesExtByItem map[int64]map[string]string
+	for _, a := range assets {
+		if len(a.Parsed.ExternalIDs) > 0 {
+			if sid := seriesIDs[a.Parsed.SeriesCanonicalKey]; sid > 0 {
+				seriesExtByItem = mergeExternalIDsByItem(seriesExtByItem, sid, a.Parsed.ExternalIDs)
+			}
+		}
+	}
+	if len(seriesExtByItem) > 0 {
+		if err := r.bulkUpsertItemExternalIDs(ctx, tx, seriesExtByItem); err != nil {
+			return nil, err
+		}
 	}
 
 	// 2. Bulk UNNEST upsert unique Season catalog_items (when present).
@@ -467,6 +492,105 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 		return nil, err
 	}
 	return idByKey, nil
+}
+
+func mergeExternalIDsByItem(dst map[int64]map[string]string, itemID int64, raw map[string]string) map[int64]map[string]string {
+	norm := normalizeExternalIDs(raw)
+	if itemID <= 0 || len(norm) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[int64]map[string]string)
+	}
+	cur := dst[itemID]
+	if cur == nil {
+		dst[itemID] = norm
+		return dst
+	}
+	for p, id := range norm {
+		cur[p] = id
+	}
+	return dst
+}
+
+// bulkUpsertItemExternalIDs persists Stage-1 provider IDs for multiple items in
+// deterministic (item_id ASC, provider ASC) lock order into both
+// catalog_item_external_ids and catalog_metadata.external_ids JSONB (using
+// text-cast JSON for pgx SimpleProtocol safety).
+func (r *PGRepository) bulkUpsertItemExternalIDs(
+	ctx context.Context,
+	tx pgx.Tx,
+	extByItem map[int64]map[string]string,
+) error {
+	if len(extByItem) == 0 {
+		return nil
+	}
+
+	itemIDs := make([]int64, 0, len(extByItem))
+	for iid, m := range extByItem {
+		if iid > 0 && len(m) > 0 {
+			itemIDs = append(itemIDs, iid)
+		}
+	}
+	if len(itemIDs) == 0 {
+		return nil
+	}
+	sort.Slice(itemIDs, func(i, j int) bool { return itemIDs[i] < itemIDs[j] })
+
+	var (
+		pairItemIDs []int64
+		providers   []string
+		extIDs      []string
+		metaItemIDs = make([]int64, 0, len(itemIDs))
+		metaJSONs   = make([]string, 0, len(itemIDs))
+	)
+	for _, iid := range itemIDs {
+		norm := normalizeExternalIDs(extByItem[iid])
+		if len(norm) == 0 {
+			continue
+		}
+		keys := make([]string, 0, len(norm))
+		for p := range norm {
+			keys = append(keys, p)
+		}
+		sort.Strings(keys)
+		for _, p := range keys {
+			pairItemIDs = append(pairItemIDs, iid)
+			providers = append(providers, p)
+			extIDs = append(extIDs, norm[p])
+		}
+		rawJSON, err := json.Marshal(norm)
+		if err != nil {
+			return err
+		}
+		metaItemIDs = append(metaItemIDs, iid)
+		metaJSONs = append(metaJSONs, string(rawJSON))
+	}
+	if len(pairItemIDs) == 0 {
+		return nil
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)
+		SELECT iid, p, e
+		FROM unnest($1::bigint[], $2::text[], $3::text[]) AS u(iid, p, e)
+		ON CONFLICT (item_id, provider) DO UPDATE SET
+			ext_id = EXCLUDED.ext_id`,
+		pairItemIDs, providers, extIDs,
+	); err != nil {
+		return err
+	}
+
+	_, err := tx.Exec(ctx, `
+		INSERT INTO catalog_metadata (item_id, external_ids, updated_at)
+		SELECT iid, ext::jsonb, now()
+		FROM unnest($1::bigint[], $2::text[]) AS u(iid, ext)
+		ON CONFLICT (item_id) DO UPDATE SET
+			external_ids = COALESCE(catalog_metadata.external_ids, '{}'::jsonb) || EXCLUDED.external_ids,
+			updated_at   = now()`,
+		metaItemIDs, metaJSONs,
+	)
+	return err
 }
 
 func (r *PGRepository) bulkUpsertCatalogOrderings(
