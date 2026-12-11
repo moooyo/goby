@@ -2667,10 +2667,21 @@ func buildSearchFallbackSQL(
 	}
 
 	userArg := addArg(access.UserID)
-	libsArg := addArg(allowedLibs)
+	var (
+		libsArg      string
+		singleLibArg string
+		libCond      string
+	)
+	if len(allowedLibs) == 1 {
+		singleLibArg = addArg(allowedLibs[0])
+		libCond = fmt.Sprintf("ci.library_id = %s", singleLibArg)
+	} else {
+		libsArg = addArg(allowedLibs)
+		libCond = fmt.Sprintf("ci.library_id = ANY(%s)", libsArg)
+	}
 
 	conds := []string{
-		fmt.Sprintf("ci.library_id = ANY(%s)", libsArg),
+		libCond,
 		"ci.deleted_at IS NULL",
 	}
 	kindStrs := normalizeItemKindStrings(kinds)
@@ -2755,21 +2766,86 @@ func buildSearchFallbackSQL(
 
 	lowerTrimmed := strings.ToLower(strings.TrimSpace(query))
 	lowerQueryArg := addArg(lowerTrimmed)
-	limitArg := addArg(limit)
 
 	// Build shared prefix-probe CTEs (title_prefix_raw, orig_prefix_raw, exact_prefix)
 	// using per-library active COLLATE "C" B-Tree prefix indexes with explicit
 	// [lower, upper) range bounds so PG17 generic prepared plans always use an Index
 	// Scan, project (id, rank, sort_k) directly without redundant PK re-lookups, and
 	// enforce all item/RBAC filters (kind, parental_rating, blocked_tags) before LIMIT.
-	buildPrefixCTEs := func(upperPrefixArg string) string {
+	// For single-library queries we emit a scalar `library_id = $n` predicate (and
+	// for 2..8 libraries an exact-cardinality VALUES clause) instead of `unnest($n)`
+	// so PG17's generic-plan cost estimate is not inflated 10x by unnest's default
+	// 10-row estimate, ensuring generic prepared plans are cached after call #5.
+	var libSourceSQL string
+	if singleLibArg == "" {
+		if len(allowedLibs) <= 8 {
+			valRows := make([]string, len(allowedLibs))
+			for i := range allowedLibs {
+				valRows[i] = fmt.Sprintf("((%s::bigint[])[%d])", libsArg, i+1)
+			}
+			libSourceSQL = fmt.Sprintf("(VALUES %s) AS lib(id)", strings.Join(valRows, ", "))
+		} else {
+			libSourceSQL = fmt.Sprintf("unnest(%s::bigint[]) AS lib(id)", libsArg)
+		}
+	}
+
+	buildPrefixCTEs := func(upperPrefixArg, limExpr string) string {
 		prefixExtraConds := ""
 		if len(conds) > 2 {
 			prefixExtraConds = "\n\t\t\t\t\t  AND " + strings.Join(conds[2:], "\n\t\t\t\t\t  AND ")
 		}
+		if singleLibArg != "" {
+			return fmt.Sprintf(`WITH title_prefix_raw AS MATERIALIZED (
+				SELECT
+					ci.id,
+					CASE WHEN lower(ci.title) = %s THEN 0 ELSE 1 END AS rank,
+					lower(ci.sort_title) COLLATE "C" AS sort_k
+				FROM catalog_items ci
+				%s
+				WHERE ci.library_id = %s
+				  AND ci.deleted_at IS NULL%s
+				  AND lower(ci.title) COLLATE "C" >= (%s COLLATE "C")
+				  AND lower(ci.title) COLLATE "C" < (%s COLLATE "C")
+				ORDER BY lower(ci.title) COLLATE "C" ASC, ci.id ASC
+				LIMIT %s
+			),
+			orig_prefix_raw AS MATERIALIZED (
+				SELECT
+					ci.id,
+					CASE WHEN lower(ci.original_title) = %s THEN 0 ELSE 1 END AS rank,
+					lower(ci.sort_title) COLLATE "C" AS sort_k
+				FROM catalog_items ci
+				%s
+				WHERE ci.library_id = %s
+				  AND ci.deleted_at IS NULL%s
+				  AND ci.original_title <> ''
+				  AND lower(ci.original_title) COLLATE "C" >= (%s COLLATE "C")
+				  AND lower(ci.original_title) COLLATE "C" < (%s COLLATE "C")
+				ORDER BY lower(ci.original_title) COLLATE "C" ASC, ci.id ASC
+				LIMIT %s
+			),
+			exact_prefix AS MATERIALIZED (
+				SELECT
+					id,
+					MIN(rank) AS rank,
+					MIN(sort_k) AS sort_k
+				FROM (
+					SELECT id, rank, sort_k FROM title_prefix_raw
+					UNION ALL
+					SELECT id, rank, sort_k FROM orig_prefix_raw
+				) raw_hits
+				GROUP BY id
+				ORDER BY MIN(rank) ASC, MIN(sort_k) ASC, id ASC
+				LIMIT %s
+			)`,
+				lowerQueryArg, pageMetaJoin, singleLibArg, prefixExtraConds, lowerQueryArg, upperPrefixArg, limExpr,
+				lowerQueryArg, pageMetaJoin, singleLibArg, prefixExtraConds, lowerQueryArg, upperPrefixArg, limExpr,
+				limExpr,
+			)
+		}
 		return fmt.Sprintf(`WITH title_prefix_raw AS MATERIALIZED (
 				SELECT hit.id, hit.rank, hit.sort_k
-				FROM unnest(%s::bigint[]) AS lib(id)
+				FROM %s
 				CROSS JOIN LATERAL (
 					SELECT
 						ci.id,
@@ -2787,7 +2863,7 @@ func buildSearchFallbackSQL(
 			),
 			orig_prefix_raw AS MATERIALIZED (
 				SELECT hit.id, hit.rank, hit.sort_k
-				FROM unnest(%s::bigint[]) AS lib(id)
+				FROM %s
 				CROSS JOIN LATERAL (
 					SELECT
 						ci.id,
@@ -2818,22 +2894,35 @@ func buildSearchFallbackSQL(
 				ORDER BY MIN(rank) ASC, MIN(sort_k) ASC, id ASC
 				LIMIT %s
 			)`,
-			libsArg, lowerQueryArg, pageMetaJoin, prefixExtraConds, lowerQueryArg, upperPrefixArg, limitArg,
-			libsArg, lowerQueryArg, pageMetaJoin, prefixExtraConds, lowerQueryArg, upperPrefixArg, limitArg,
-			limitArg,
+			libSourceSQL, lowerQueryArg, pageMetaJoin, prefixExtraConds, lowerQueryArg, upperPrefixArg, limExpr,
+			libSourceSQL, lowerQueryArg, pageMetaJoin, prefixExtraConds, lowerQueryArg, upperPrefixArg, limExpr,
+			limExpr,
 		)
 	}
 
 	// O(K) fast path for single 2-rune CJK bigram queries (e.g. "星际"):
 	// 1. Exact/prefix matches (rank 0/1) resolve in O(LIMIT) via exact_prefix.
 	// 2. Substring matches (rank 2) are InitPlan-gated behind
-	//    `(SELECT COUNT(*) FROM exact_prefix) < $limit`; when needed, they run an
+	//    `(SELECT COUNT(*) FROM exact_prefix) < limit`; when needed, they run an
 	//    Index-Only Scan per accessible library on catalog_item_cjk_bigrams_pkey
 	//    in pre-sorted order and stop after O(limit) rows.
+	// 3. Inline small bounded LIMIT values (1..100) as integer literals so PG17
+	//    knows exact CTE row counts in generic plans and caches the generic plan
+	//    after call #5 instead of re-planning on 100% of calls.
 	if upperPrefix, ok := nextUTF8PrefixBound(lowerTrimmed); ok && len(tokens) == 1 && len(allCJK) == 1 && len(tokenConds) == 0 {
 		bgArg := addArg(allCJK[0])
 		upperPrefixArg := addArg(upperPrefix)
-		subLimitArg := addArg(limit * 2)
+		var (
+			cjkLimitExpr    string
+			cjkSubLimitExpr string
+		)
+		if limit > 0 && limit <= 100 {
+			cjkLimitExpr = strconv.Itoa(limit)
+			cjkSubLimitExpr = strconv.Itoa(limit * 2)
+		} else {
+			cjkLimitExpr = addArg(limit)
+			cjkSubLimitExpr = addArg(limit * 2)
+		}
 
 		subKindCond := ""
 		if kindArg != "" {
@@ -2852,14 +2941,28 @@ func buildSearchFallbackSQL(
 					) ok`, pageMetaJoin, strings.Join(conds, " AND "))
 		}
 
-		selectSQL := fmt.Sprintf(`
-			%s,
-			sub_hits AS (
+		var subHitsSQL string
+		if singleLibArg != "" {
+			subHitsSQL = fmt.Sprintf(`sub_hits AS (
+				SELECT
+					b.item_id AS id,
+					2 AS rank,
+					b.sort_title_lower AS sort_k
+				FROM catalog_item_cjk_bigrams b%s
+				WHERE (SELECT COUNT(*) FROM exact_prefix) < %s
+				  AND b.bigram = (%s COLLATE "C")
+				  AND b.library_id = %s%s
+				  AND NOT EXISTS (SELECT 1 FROM exact_prefix ep WHERE ep.id = b.item_id)
+				ORDER BY b.sort_title_lower COLLATE "C" ASC, b.item_id ASC
+				LIMIT %s
+			)`, subFilterJoin, cjkLimitExpr, bgArg, singleLibArg, subKindCond, cjkSubLimitExpr)
+		} else {
+			subHitsSQL = fmt.Sprintf(`sub_hits AS (
 				SELECT
 					hit.id,
 					2 AS rank,
 					hit.sort_k
-				FROM unnest(%s::bigint[]) AS lib(id)
+				FROM %s
 				CROSS JOIN LATERAL (
 					SELECT
 						b.item_id AS id,
@@ -2872,7 +2975,12 @@ func buildSearchFallbackSQL(
 				) hit
 				WHERE (SELECT COUNT(*) FROM exact_prefix) < %s
 				  AND NOT EXISTS (SELECT 1 FROM exact_prefix ep WHERE ep.id = hit.id)
-			),
+			)`, libSourceSQL, subFilterJoin, bgArg, subKindCond, cjkSubLimitExpr, cjkLimitExpr)
+		}
+
+		selectSQL := fmt.Sprintf(`
+			%s,
+			%s,
 			page AS (
 				SELECT top.id, ROW_NUMBER() OVER () AS rn
 				FROM (
@@ -2885,13 +2993,15 @@ func buildSearchFallbackSQL(
 			),
 			%s
 			%s`,
-			buildPrefixCTEs(upperPrefixArg),
-			libsArg, subFilterJoin, bgArg, subKindCond, subLimitArg, limitArg,
-			limitArg,
+			buildPrefixCTEs(upperPrefixArg, cjkLimitExpr),
+			subHitsSQL,
+			cjkLimitExpr,
 			pageDurationsCTE, tailSQL,
 		)
 		return selectSQL, args
 	}
+
+	limitArg := addArg(limit)
 
 	// Prefix-first O(K) short-circuit for non-CJK queries (e.g. English/ASCII
 	// prefix searches such as "Cosmos" matching thousands of titles):
@@ -2939,7 +3049,7 @@ func buildSearchFallbackSQL(
 			),
 			%s
 			%s`,
-			buildPrefixCTEs(upperPrefixArg),
+			buildPrefixCTEs(upperPrefixArg, limitArg),
 			subRankExpr, pageMetaJoin, limitArg, strings.Join(subConds, " AND "), subRankExpr, limitArg,
 			limitArg,
 			pageDurationsCTE, tailSQL,

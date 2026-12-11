@@ -3860,3 +3860,37 @@ func TestBuildHomeResumeQueryStreamsOrderedPrefixWithoutDuplicatePKLookup(t *tes
 		t.Fatalf("unexpected homeLatestCacheKey: %q", got)
 	}
 }
+
+func TestBuildSearchFallbackSQLAvoidsUnnestForSingleAndSmallMultiLib(t *testing.T) {
+	acc := UserAccess{UserID: 7, AllowedLibraries: map[int64]struct{}{1: {}, 2: {}}}
+
+	// Single-library CJK query must emit scalar library_id equality (no unnest)
+	// with every placeholder $1..$N referenced (zero parameter gaps) so PG17
+	// caches the generic prepared plan instead of re-planning every call.
+	singleCJK, singleArgs := buildSearchFallbackSQL(false, acc, []int64{1}, "星际", []ItemKind{KindMovie}, 30)
+	if strings.Contains(singleCJK, "unnest(") {
+		t.Fatalf("single-library CJK search should avoid unnest():\n%s", singleCJK)
+	}
+	if !strings.Contains(singleCJK, "WHERE ci.library_id = $") || !strings.Contains(singleCJK, "AND b.library_id = $") {
+		t.Fatalf("single-library CJK search should use scalar library_id equality:\n%s", singleCJK)
+	}
+	for i := 1; i <= len(singleArgs); i++ {
+		ph := fmt.Sprintf("$%d", i)
+		if !strings.Contains(singleCJK, ph) {
+			t.Fatalf("single-library CJK search has unused parameter %s (total args=%d):\n%s", ph, len(singleArgs), singleCJK)
+		}
+	}
+
+	// Small multi-library CJK query (2..8 libs) should use exact-cardinality VALUES
+	// with every placeholder $1..$N referenced.
+	multiCJK, multiArgs := buildSearchFallbackSQL(false, acc, []int64{1, 2}, "星际", []ItemKind{KindMovie}, 30)
+	if strings.Contains(multiCJK, "unnest(") || !strings.Contains(multiCJK, "(VALUES ") {
+		t.Fatalf("small multi-library CJK search should use exact-cardinality VALUES:\n%s", multiCJK)
+	}
+	for i := 1; i <= len(multiArgs); i++ {
+		ph := fmt.Sprintf("$%d", i)
+		if !strings.Contains(multiCJK, ph) {
+			t.Fatalf("multi-library CJK search has unused parameter %s (total args=%d):\n%s", ph, len(multiArgs), multiCJK)
+		}
+	}
+}

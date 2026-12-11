@@ -75,8 +75,11 @@ docker run -d --name "$CID_PG" --network "$NET" \
   -c effective_cache_size=2GB \
   -c max_connections=200 >/dev/null
 
-for _ in $(seq 1 40); do
-  docker exec "$CID_PG" pg_isready -U goby -d goby >/dev/null 2>&1 && break
+for _ in $(seq 1 60); do
+  if docker exec "$CID_PG" psql -U goby -d goby -c "SELECT 1" >/dev/null 2>&1; then
+    sleep 0.5
+    docker exec "$CID_PG" psql -U goby -d goby -c "SELECT 1" >/dev/null 2>&1 && break
+  fi
   sleep 0.25
 done
 
