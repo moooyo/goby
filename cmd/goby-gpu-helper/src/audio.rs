@@ -1,14 +1,14 @@
 use std::ffi::{c_int, c_void};
+use std::fs::File;
 use std::ptr;
 use std::sync::Arc;
 
 use crate::av::{
     av_err_eagain, av_err_enomem, av_err_eof, av_err_exit, av_err_string, av_err_unknown, av_nopts,
     ffi, rational, to_cstring, AvAudioFifo, AvChannelLayout, AvCodecCtx, AvDict, AvFormatInput,
-    AvFormatOutput, AvFrame, AvPacket, AvSamplesBuf, SwrCtx,
+    AvFormatOutput, AvFrame, AvPacket, AvSamplesBuf, CancelState, SwrCtx,
 };
-use crate::queue::{CancelState, InputQueue};
-use crate::wire::{JobResult, JobStartPayload, SocketFrameWriter};
+use crate::wire::{JobResult, JobStartPayload};
 
 const MAX_PENDING_AUDIO_PKTS: usize = 4096;
 
@@ -911,16 +911,15 @@ impl AudioPipe {
 /// Tier 2: standalone `audio_cmaf` transcode execution.
 pub fn run_audio_cmaf(
     job: &JobStartPayload,
-    queue: &Arc<InputQueue>,
-    job_seq: u64,
-    writer: &Arc<SocketFrameWriter>,
+    in_file: Option<File>,
+    out_file: File,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
-    let mut ifmt = match AvFormatInput::open(job, queue, job_seq, cancel) {
+    let mut ifmt = match AvFormatInput::open(job, in_file, cancel) {
         Ok(i) => i,
         Err(res) => return res,
     };
-    let mut ofmt = match AvFormatOutput::open_cmaf(writer, cancel) {
+    let mut ofmt = match AvFormatOutput::open_cmaf(out_file, cancel) {
         Ok(o) => o,
         Err(res) => return res,
     };
@@ -954,7 +953,7 @@ pub fn run_audio_cmaf(
     };
 
     let nopts = av_nopts();
-    let is_seekable = job.input_mode == "range_url" || job.input_mode == "local_file";
+    let is_seekable = ifmt.is_seekable();
     let start_time = unsafe { (*ifmt.as_mut_ptr()).start_time };
     let mut base_us = if start_time != nopts { start_time } else { 0 };
     let mut trim_enabled = false;
@@ -1126,6 +1125,6 @@ pub fn run_audio_cmaf(
     } else if !ofmt.write_failed() {
         JobResult::success(ap.encoded_frames)
     } else {
-        JobResult::error("output_write_failed", false, "data socket write failed")
+        JobResult::error("output_write_failed", false, "output pipe write failed")
     }
 }

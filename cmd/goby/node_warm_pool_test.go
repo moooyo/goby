@@ -1,14 +1,13 @@
 package main
 
 import (
-	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
-	"net"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,51 +32,28 @@ func TestNodeWarmHelperSubprocess(t *testing.T) {
 }
 
 func runNodeWarmHelperProcess() int {
-	ctrlPath, dataPath, err := helperwire.ParseSocketFlags(os.Args[1:])
+	conn, err := helperwire.OpenInheritedConn()
 	if err != nil {
 		return 2
 	}
-	ctrlConn, err := net.Dial("unix", ctrlPath)
-	if err != nil {
-		return 3
-	}
-	defer ctrlConn.Close()
-	dataConn, err := net.Dial("unix", dataPath)
-	if err != nil {
-		return 4
-	}
-	defer dataConn.Close()
+	defer conn.Close()
 
-	ctrlR := bufio.NewReaderSize(ctrlConn, 64*1024)
-	dataR := bufio.NewReaderSize(dataConn, 64*1024)
-
-	var ctrlMu, dataMu sync.Mutex
-	writeCtrlJSON := func(mt helperwire.MsgType, v any) error {
-		ctrlMu.Lock()
-		defer ctrlMu.Unlock()
-		return helperwire.WriteJSON(ctrlConn, mt, v)
+	hello, fds, err := conn.RecvMessage()
+	for _, f := range fds {
+		_ = f.Close()
 	}
-	writeDataFrame := func(mt helperwire.MsgType, p []byte) error {
-		dataMu.Lock()
-		defer dataMu.Unlock()
-		return helperwire.WriteFrame(dataConn, mt, p)
-	}
-
-	helloFrame, err := helperwire.ReadFrame(ctrlR)
-	if err != nil || helloFrame.Type != helperwire.MsgHello {
+	if err != nil || hello.Op != helperwire.OpHello {
 		return 5
 	}
-	var hello helperwire.HelloPayload
-	if err := helperwire.DecodeJSON(helloFrame, &hello); err != nil {
-		return 6
-	}
 
-	if err := writeCtrlJSON(helperwire.MsgReady, helperwire.ReadyPayload{
+	if err := conn.Send(helperwire.Message{
+		Op:            helperwire.OpReady,
 		PID:           os.Getpid(),
 		HWBackend:     hello.HWBackend,
 		HWDevice:      hello.HWDevice,
 		HWContextWarm: true,
-		LibavVersion:  "node-mock-helper/1.0",
+		LibavVersion:  "node-mock-helper/2.0",
+		SupportedJobs: []string{helperwire.JobKindTranscode},
 	}); err != nil {
 		return 7
 	}
@@ -93,47 +69,66 @@ func runNodeWarmHelperProcess() int {
 		}
 	}
 
-	dataEOFCh := make(chan struct{}, 16)
-	go func() {
-		for {
-			f, rerr := helperwire.ReadFrame(dataR)
-			if rerr != nil {
-				return
-			}
-			if f.Type == helperwire.MsgInputEOF {
-				dataEOFCh <- struct{}{}
-			}
-		}
-	}()
-
 	for {
-		f, rerr := helperwire.ReadFrame(ctrlR)
+		msg, rxFDs, rerr := conn.RecvMessage()
 		if rerr != nil {
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
 			return 0
 		}
-		switch f.Type {
-		case helperwire.MsgShutdown:
+		switch msg.Op {
+		case helperwire.OpShutdown:
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
 			return 0
-		case helperwire.MsgPing:
-			ctrlMu.Lock()
-			_ = helperwire.WriteFrame(ctrlConn, helperwire.MsgPong, f.Payload)
-			ctrlMu.Unlock()
-		case helperwire.MsgJobStart:
+		case helperwire.OpPing:
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
+			_ = conn.Send(helperwire.Message{Op: helperwire.OpPong})
+		case helperwire.OpRun:
+			var inFD, outFD *os.File
+			for i, role := range msg.FDs {
+				if i >= len(rxFDs) {
+					break
+				}
+				switch role {
+				case helperwire.FDRoleIn:
+					inFD = rxFDs[i]
+				case helperwire.FDRoleOut:
+					outFD = rxFDs[i]
+				}
+			}
+			closeFDs := func() {
+				if inFD != nil {
+					_ = inFD.Close()
+					inFD = nil
+				}
+				if outFD != nil {
+					_ = outFD.Close()
+					outFD = nil
+				}
+			}
+
 			var job helperwire.JobStartPayload
-			if err := helperwire.DecodeJSON(f, &job); err != nil {
-				_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-				_ = writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{Code: "bad_job", Message: err.Error()})
+			if err := json.Unmarshal(msg.Spec, &job); err != nil {
+				closeFDs()
+				_ = conn.Send(helperwire.Message{Op: helperwire.OpErr, ID: msg.ID, Code: "bad_job", Message: err.Error()})
 				continue
 			}
 			appendLog(fmt.Sprintf("JOB pid=%d input_mode=%s stream_key=%s reverse_hwmap=%v",
 				os.Getpid(), job.InputMode, job.StreamKey, job.VAAPIVulkanReverseHWMap))
 
-			if job.InputMode == "demux_stream" {
-				<-dataEOFCh
+			if inFD != nil {
+				_, _ = io.Copy(io.Discard, inFD)
 			}
 			if strings.Contains(job.InputURL, "decline-fallback") {
-				_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-				_ = writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{
+				closeFDs()
+				_ = conn.Send(helperwire.Message{
+					Op:         helperwire.OpErr,
+					ID:         msg.ID,
 					JobID:      job.JobID,
 					Code:       "unsupported",
 					Message:    "fallback requested",
@@ -144,23 +139,33 @@ func runNodeWarmHelperProcess() int {
 
 			initSeg, frags, err := buildSyntheticNodeCMAF(job.StartMS, 2, 4000)
 			if err != nil {
-				_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-				_ = writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{
+				closeFDs()
+				_ = conn.Send(helperwire.Message{
+					Op:      helperwire.OpErr,
+					ID:      msg.ID,
 					JobID:   job.JobID,
 					Code:    "synth_failed",
 					Message: err.Error(),
 				})
 				continue
 			}
-			_ = writeDataFrame(helperwire.MsgOutputChunk, initSeg)
-			for _, frag := range frags {
-				_ = writeDataFrame(helperwire.MsgOutputChunk, frag)
+			if outFD != nil {
+				_, _ = outFD.Write(initSeg)
+				for _, frag := range frags {
+					_, _ = outFD.Write(frag)
+				}
 			}
-			_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-			_ = writeCtrlJSON(helperwire.MsgJobDone, helperwire.JobDonePayload{
+			closeFDs()
+			_ = conn.Send(helperwire.Message{
+				Op:     helperwire.OpDone,
+				ID:     msg.ID,
 				JobID:  job.JobID,
 				Frames: int64(len(frags)),
 			})
+		default:
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
 		}
 	}
 }

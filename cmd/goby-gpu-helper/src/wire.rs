@@ -1,33 +1,21 @@
+use std::ffi::c_int;
 use std::fmt;
+use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// Binary frame header size: [1B MsgType][4B big-endian u32 PayloadLen].
-/// Matches `internal/kernel/helperwire/helperwire.go`.
-pub const FRAME_HEADER_BYTES: usize = 5;
+use crate::av::ffi;
 
-/// Maximum payload bytes per frame (64 MiB — matches `helperwire.MaxPayloadBytes`).
-pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum JSON control frame size (1 MiB).
+pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 
-// Host -> Helper message types
-pub const MSG_HELLO: u8 = 0x01;
-pub const MSG_JOB_START: u8 = 0x02;
-pub const MSG_INPUT_CHUNK: u8 = 0x03;
-pub const MSG_INPUT_EOF: u8 = 0x04;
-pub const MSG_JOB_CANCEL: u8 = 0x05;
-pub const MSG_PING: u8 = 0x06;
-pub const MSG_SHUTDOWN: u8 = 0x07;
-
-// Helper -> Host message types
-pub const MSG_READY: u8 = 0x81;
-pub const MSG_OUTPUT_CHUNK: u8 = 0x82;
-pub const MSG_JOB_DONE: u8 = 0x83;
-pub const MSG_JOB_ERROR: u8 = 0x84;
-pub const MSG_PONG: u8 = 0x85;
+/// Maximum number of file descriptors passed via SCM_RIGHTS per control frame.
+pub const MAX_CTRL_FDS: usize = 2;
 
 #[derive(Debug)]
 pub enum WireError {
@@ -40,7 +28,11 @@ impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WireError::FrameTooLarge(n) => {
-                write!(f, "frame payload too large: {} > {}", n, MAX_PAYLOAD_BYTES)
+                write!(
+                    f,
+                    "control frame too large: {} > {}",
+                    n, MAX_CONTROL_FRAME_BYTES
+                )
             }
             WireError::Io(e) => write!(f, "wire I/O error: {}", e),
             WireError::Json(e) => write!(f, "wire JSON error: {}", e),
@@ -62,13 +54,6 @@ impl From<serde_json::Error> for WireError {
     }
 }
 
-/// One decoded length-prefixed binary IPC frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Frame {
-    pub msg_type: u8,
-    pub payload: Vec<u8>,
-}
-
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
@@ -87,15 +72,62 @@ pub struct HelloPayload {
     pub cache_dir: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub vaapi_vulkan_reverse_hwmap: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub lane: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ReadyPayload {
-    pub pid: u32,
-    pub hw_backend: String,
-    pub hw_device: String,
-    pub hw_context_warm: bool,
-    pub libav_version: String,
+/// Host -> Helper tagged JSON control envelope.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum IncomingMessage {
+    Hello(HelloPayload),
+    Run {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        id: u64,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        kind: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        fds: Vec<String>,
+        #[serde(default)]
+        spec: serde_json::Value,
+    },
+    Cancel {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        id: u64,
+    },
+    Ping,
+    Shutdown,
+}
+
+/// Helper -> Host tagged JSON control envelope.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum OutgoingMessage {
+    Ready {
+        pid: u32,
+        hw_backend: String,
+        hw_device: String,
+        hw_context_warm: bool,
+        libav_version: String,
+        supported_jobs: Vec<String>,
+    },
+    Done {
+        id: u64,
+        job_id: String,
+        canceled: bool,
+        encode_ms: i64,
+        frames: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+    },
+    Err {
+        id: u64,
+        job_id: String,
+        code: String,
+        message: String,
+        fallback_ok: bool,
+    },
+    Pong,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -168,22 +200,6 @@ pub struct JobStartPayload {
     pub threads: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct JobDonePayload {
-    pub job_id: String,
-    pub canceled: bool,
-    pub encode_ms: i64,
-    pub frames: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct JobErrorPayload {
-    pub job_id: String,
-    pub code: String,
-    pub message: String,
-    pub fallback_ok: bool,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct JobResult {
     pub ok: bool,
@@ -223,71 +239,78 @@ impl JobResult {
     }
 }
 
-pub fn parse_hello_payload(buf: &[u8]) -> Result<HelloPayload, WireError> {
-    if buf.is_empty() {
-        return Ok(HelloPayload::default());
-    }
-    Ok(serde_json::from_slice(buf)?)
-}
-
-pub fn parse_job_start_payload(buf: &[u8]) -> Result<JobStartPayload, WireError> {
-    if buf.is_empty() {
+pub fn parse_transcode_spec(spec: serde_json::Value) -> Result<JobStartPayload, WireError> {
+    if spec.is_null() {
         return Err(WireError::Io(io::Error::new(
             ErrorKind::InvalidData,
-            "empty JobStart payload",
+            "empty transcode spec",
         )));
     }
-    Ok(serde_json::from_slice(buf)?)
+    Ok(serde_json::from_value(spec)?)
 }
 
-fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
-    let mut got = 0;
-    while got < buf.len() {
-        match r.read(&mut buf[got..]) {
-            Ok(0) => {
-                if got == 0 {
-                    return Ok(false);
-                }
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "truncated frame header",
-                ));
-            }
-            Ok(n) => got += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
-}
+/// Reads one control frame (`[4B big-endian u32 json_len][json_bytes]`) and any
+/// attached `SCM_RIGHTS` file descriptors from an unbuffered `UnixStream`.
+/// Returns `Ok(None)` on clean EOF at a frame boundary.
+pub fn read_ctrl_message(
+    stream: &mut UnixStream,
+) -> Result<Option<(IncomingMessage, Vec<File>)>, WireError> {
+    let mut hdr = [0u8; 4];
+    let mut raw_fds = [-1 as c_int; MAX_CTRL_FDS];
+    let mut nfds: c_int = 0;
 
-/// Reads one binary IPC frame from `r`. Returns `Ok(None)` on clean EOF at a frame boundary.
-pub fn read_frame<R: Read>(r: &mut R) -> Result<Option<Frame>, WireError> {
-    let mut hdr = [0u8; FRAME_HEADER_BYTES];
-    if !read_exact_or_eof(r, &mut hdr)? {
+    let rc = unsafe {
+        ffi::goby_recv_ctrl_header(
+            stream.as_raw_fd(),
+            hdr.as_mut_ptr(),
+            raw_fds.as_mut_ptr(),
+            MAX_CTRL_FDS as c_int,
+            &mut nfds,
+        )
+    };
+    if rc == 0 {
         return Ok(None);
     }
-    let msg_type = hdr[0];
-    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
-    if (len as usize) > MAX_PAYLOAD_BYTES {
-        return Err(WireError::FrameTooLarge(len));
+    if rc < 0 {
+        return Err(WireError::Io(io::Error::last_os_error()));
     }
-    let mut payload = vec![0u8; len as usize];
-    if !payload.is_empty() {
-        r.read_exact(&mut payload)?;
+
+    // Wrap every received fd in File immediately so RAII closes them on any error path.
+    let mut files = Vec::with_capacity(nfds.max(0) as usize);
+    for &fd in raw_fds.iter().take(nfds.max(0) as usize) {
+        if fd >= 0 {
+            files.push(unsafe { File::from_raw_fd(fd) });
+        }
     }
-    Ok(Some(Frame { msg_type, payload }))
+
+    let json_len = u32::from_be_bytes(hdr);
+    if json_len == 0 {
+        return Err(WireError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            "zero-length control frame",
+        )));
+    }
+    if (json_len as usize) > MAX_CONTROL_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge(json_len));
+    }
+
+    let mut payload = vec![0u8; json_len as usize];
+    stream.read_exact(&mut payload)?;
+
+    let msg: IncomingMessage = serde_json::from_slice(&payload)?;
+    Ok(Some((msg, files)))
 }
 
-/// Thread-safe binary IPC frame writer serialized by an internal mutex.
-pub struct FrameWriter<W: Write = UnixStream> {
+/// Thread-safe control socket writer serialized by an internal mutex.
+/// Writes `[4B big-endian u32 json_len][json_bytes]` atomically.
+pub struct ControlWriter<W: Write = UnixStream> {
     inner: Mutex<W>,
 }
 
-/// Concrete `FrameWriter` targeting a Unix domain socket stream.
-pub type SocketFrameWriter = FrameWriter<UnixStream>;
+/// Concrete `ControlWriter` targeting a Unix domain socket stream.
+pub type SocketControlWriter = ControlWriter<UnixStream>;
 
-impl FrameWriter<UnixStream> {
+impl ControlWriter<UnixStream> {
     pub fn shutdown_both(&self) {
         if let Ok(guard) = self.inner.lock() {
             let _ = guard.shutdown(Shutdown::Both);
@@ -295,134 +318,132 @@ impl FrameWriter<UnixStream> {
     }
 }
 
-impl<W: Write> FrameWriter<W> {
+impl<W: Write> ControlWriter<W> {
     pub fn new(w: W) -> Self {
         Self {
             inner: Mutex::new(w),
         }
     }
 
-    pub fn write_frame(&self, msg_type: u8, payload: &[u8]) -> Result<(), WireError> {
-        if payload.len() > MAX_PAYLOAD_BYTES {
-            return Err(WireError::FrameTooLarge(payload.len() as u32));
+    pub fn write_message(&self, msg: &OutgoingMessage) -> Result<(), WireError> {
+        let raw = serde_json::to_vec(msg)?;
+        if raw.len() > MAX_CONTROL_FRAME_BYTES {
+            return Err(WireError::FrameTooLarge(raw.len() as u32));
         }
-        let len = payload.len() as u32;
-        let len_be = len.to_be_bytes();
-        let hdr = [msg_type, len_be[0], len_be[1], len_be[2], len_be[3]];
+        let len_be = (raw.len() as u32).to_be_bytes();
+        let mut frame = Vec::with_capacity(4 + raw.len());
+        frame.extend_from_slice(&len_be);
+        frame.extend_from_slice(&raw);
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.write_all(&hdr)?;
-        if !payload.is_empty() {
-            guard.write_all(payload)?;
-        }
+        guard.write_all(&frame)?;
         guard.flush()?;
         Ok(())
-    }
-
-    pub fn write_json<T: Serialize>(&self, msg_type: u8, val: &T) -> Result<(), WireError> {
-        let raw = serde_json::to_vec(val)?;
-        self.write_frame(msg_type, &raw)
-    }
-
-    #[cfg(test)]
-    pub fn into_inner(self) -> W {
-        self.inner.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     #[test]
-    fn round_trip_frame_and_json() {
-        let writer = FrameWriter::new(Vec::<u8>::new());
-        let ready = ReadyPayload {
+    fn serialize_outgoing_messages_matches_wire_contract() {
+        let ready = OutgoingMessage::Ready {
             pid: 4242,
             hw_backend: "vaapi".to_string(),
             hw_device: "/dev/dri/renderD128".to_string(),
             hw_context_warm: true,
             libav_version: "ffmpeg-7.1".to_string(),
+            supported_jobs: vec!["transcode".to_string()],
         };
-        writer.write_json(MSG_READY, &ready).unwrap();
-        writer.write_frame(MSG_PONG, b"ping-1").unwrap();
-        writer.write_frame(MSG_OUTPUT_CHUNK, &[1, 2, 3, 4]).unwrap();
+        let v: serde_json::Value = serde_json::to_value(&ready).unwrap();
+        assert_eq!(v["op"], "ready");
+        assert_eq!(v["pid"], 4242);
+        assert_eq!(v["supported_jobs"], serde_json::json!(["transcode"]));
 
-        let bytes = writer.into_inner();
-        let mut cur = Cursor::new(bytes);
+        let done = OutgoingMessage::Done {
+            id: 7,
+            job_id: "j7".to_string(),
+            canceled: false,
+            encode_ms: 120,
+            frames: 48,
+            result: None,
+        };
+        let dv: serde_json::Value = serde_json::to_value(&done).unwrap();
+        assert_eq!(dv["op"], "done");
+        assert_eq!(dv["id"], 7);
+        assert!(dv.get("result").is_none());
 
-        let f1 = read_frame(&mut cur).unwrap().unwrap();
-        assert_eq!(f1.msg_type, MSG_READY);
-        let decoded: ReadyPayload = serde_json::from_slice(&f1.payload).unwrap();
-        assert_eq!(decoded, ready);
+        let err = OutgoingMessage::Err {
+            id: 8,
+            job_id: "j8".to_string(),
+            code: "unsupported".to_string(),
+            message: "bad".to_string(),
+            fallback_ok: true,
+        };
+        let ev: serde_json::Value = serde_json::to_value(&err).unwrap();
+        assert_eq!(ev["op"], "err");
+        assert_eq!(ev["fallback_ok"], true);
 
-        let f2 = read_frame(&mut cur).unwrap().unwrap();
-        assert_eq!(f2.msg_type, MSG_PONG);
-        assert_eq!(f2.payload, b"ping-1");
-
-        let f3 = read_frame(&mut cur).unwrap().unwrap();
-        assert_eq!(f3.msg_type, MSG_OUTPUT_CHUNK);
-        assert_eq!(f3.payload, vec![1, 2, 3, 4]);
-
-        assert!(read_frame(&mut cur).unwrap().is_none());
+        let pong = OutgoingMessage::Pong;
+        let pv: serde_json::Value = serde_json::to_value(&pong).unwrap();
+        assert_eq!(pv["op"], "pong");
     }
 
     #[test]
-    fn rejects_oversized_frame_header() {
-        let too_big = (MAX_PAYLOAD_BYTES as u32) + 1;
-        let mut raw = Vec::new();
-        raw.push(MSG_INPUT_CHUNK);
-        raw.extend_from_slice(&too_big.to_be_bytes());
-        let mut cur = Cursor::new(raw);
-        let err = read_frame(&mut cur).unwrap_err();
-        assert!(matches!(err, WireError::FrameTooLarge(n) if n == too_big));
-    }
-
-    #[test]
-    fn parse_hello_handles_empty_and_nulls() {
-        let empty = parse_hello_payload(&[]).unwrap();
-        assert_eq!(empty, HelloPayload::default());
-
-        let with_nulls =
-            parse_hello_payload(br#"{"hw_backend":"vaapi","hw_device":null,"extra":[1,2,3]}"#)
-                .unwrap();
-        assert_eq!(with_nulls.hw_backend, "vaapi");
-        assert_eq!(with_nulls.hw_device, "");
-        assert_eq!(with_nulls.cache_dir, "");
-    }
-
-    #[test]
-    fn parse_job_start_distinguishes_missing_and_present_stream_indices() {
-        let j1 = parse_job_start_payload(
-            br#"{"job_id":"j1","stream_key":"a1:r2:h264:v","mode":"window_cmaf","video_stream_index":0,"audio_stream_index":-1,"chunk_duration_ms":500,"preserve_hdr":true,"vaapi_vulkan_reverse_hwmap":true}"#,
+    fn parse_incoming_messages_handles_nulls_and_omitted_fields() {
+        let hello: IncomingMessage = serde_json::from_slice(
+            br#"{"op":"hello","hw_backend":"vaapi","hw_device":null,"lane":"background"}"#,
         )
         .unwrap();
-        assert_eq!(j1.job_id, "j1");
-        assert_eq!(j1.stream_key, "a1:r2:h264:v");
-        assert_eq!(j1.video_stream_index, Some(0));
-        assert_eq!(j1.audio_stream_index, Some(-1));
-        assert_eq!(j1.chunk_duration_ms, 500);
-        assert!(j1.preserve_hdr);
-        assert!(j1.vaapi_vulkan_reverse_hwmap);
+        match hello {
+            IncomingMessage::Hello(h) => {
+                assert_eq!(h.hw_backend, "vaapi");
+                assert_eq!(h.hw_device, "");
+                assert_eq!(h.lane, "background");
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
 
-        let j2 = parse_job_start_payload(br#"{"job_id":"j2","mode":"audio_cmaf"}"#).unwrap();
-        assert_eq!(j2.stream_key, "");
-        assert!(!j2.vaapi_vulkan_reverse_hwmap);
-        assert_eq!(j2.video_stream_index, None);
-        assert_eq!(j2.audio_stream_index, None);
+        let run: IncomingMessage = serde_json::from_slice(
+            br#"{"op":"run","id":3,"kind":"transcode","fds":["in","out"],"spec":{"job_id":"j1","mode":"window_cmaf","video_stream_index":0,"audio_stream_index":-1}}"#,
+        )
+        .unwrap();
+        match run {
+            IncomingMessage::Run { id, kind, fds, spec } => {
+                assert_eq!(id, 3);
+                assert_eq!(kind, "transcode");
+                assert_eq!(fds, vec!["in", "out"]);
+                let job = parse_transcode_spec(spec).unwrap();
+                assert_eq!(job.job_id, "j1");
+                assert_eq!(job.video_stream_index, Some(0));
+                assert_eq!(job.audio_stream_index, Some(-1));
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+
+        let cancel: IncomingMessage = serde_json::from_slice(br#"{"op":"cancel","id":3}"#).unwrap();
+        assert!(matches!(cancel, IncomingMessage::Cancel { id: 3 }));
+
+        let ping: IncomingMessage = serde_json::from_slice(br#"{"op":"ping"}"#).unwrap();
+        assert!(matches!(ping, IncomingMessage::Ping));
+
+        let shutdown: IncomingMessage = serde_json::from_slice(br#"{"op":"shutdown"}"#).unwrap();
+        assert!(matches!(shutdown, IncomingMessage::Shutdown));
     }
 
     #[test]
-    fn unix_socket_frame_writer_round_trip() {
-        let (tx, mut rx) = UnixStream::pair().unwrap();
-        let writer = FrameWriter::new(tx);
-        writer.write_frame(MSG_PONG, b"ok").unwrap();
-        writer.shutdown_both();
+    fn unix_socket_ctrl_round_trip_with_shim() {
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        let raw = br#"{"op":"ping"}"#;
+        let len_be = (raw.len() as u32).to_be_bytes();
+        tx.write_all(&len_be).unwrap();
+        tx.write_all(raw).unwrap();
+        tx.shutdown(Shutdown::Write).unwrap();
 
-        let frame = read_frame(&mut rx).unwrap().unwrap();
-        assert_eq!(frame.msg_type, MSG_PONG);
-        assert_eq!(frame.payload, b"ok");
-        assert!(read_frame(&mut rx).unwrap().is_none());
+        let (msg, files) = read_ctrl_message(&mut rx).unwrap().unwrap();
+        assert!(matches!(msg, IncomingMessage::Ping));
+        assert!(files.is_empty());
+        assert!(read_ctrl_message(&mut rx).unwrap().is_none());
     }
 }

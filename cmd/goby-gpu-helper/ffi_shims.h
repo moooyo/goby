@@ -35,4 +35,6 @@ void goby_buffersrc_set_color(AVBufferSrcParameters *par,
 
 void goby_libav_version_string(char *buf, size_t cap);
 
+int goby_recv_ctrl_header(int sock, uint8_t hdr[4], int *out_fds, int max_fds, int *out_nfds);
+
 #endif

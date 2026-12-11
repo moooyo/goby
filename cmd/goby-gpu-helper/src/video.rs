@@ -1,4 +1,5 @@
 use std::ffi::{c_int, c_void, CStr};
+use std::fs::File;
 use std::ptr;
 use std::sync::Arc;
 
@@ -6,14 +7,13 @@ use crate::audio::AudioPipe;
 use crate::av::{
     av_err_eagain, av_err_eof, av_err_exit, av_err_string, av_inv_q, av_nopts, ffi, mktag_hvc1,
     pix_fmt_name, rational, to_cstring, AvCodecCtx, AvDict, AvFilterGraph, AvFormatInput,
-    AvFormatOutput, AvFrame, AvPacket,
+    AvFormatOutput, AvFrame, AvPacket, CancelState,
 };
 use crate::hw::{
     hw_get_format, is_hw_backend_name, parse_hw_backend_type, HwDecodeOpaque, PersistentHwState,
     VideoGraphKey,
 };
-use crate::queue::{CancelState, InputQueue};
-use crate::wire::{JobResult, JobStartPayload, SocketFrameWriter};
+use crate::wire::{JobResult, JobStartPayload};
 
 pub fn is_hdr_source(hdr: &str) -> bool {
     !hdr.is_empty() && !hdr.eq_ignore_ascii_case("none") && !hdr.eq_ignore_ascii_case("sdr")
@@ -1298,9 +1298,8 @@ fn build_filter_descr(
 pub fn run_window_cmaf(
     job: &JobStartPayload,
     hw: &PersistentHwState,
-    queue: &Arc<InputQueue>,
-    job_seq: u64,
-    writer: &Arc<SocketFrameWriter>,
+    in_file: Option<File>,
+    out_file: File,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
     // Graceful fallback checks for complex paths better handled by CLI FFmpeg.
@@ -1393,11 +1392,11 @@ pub fn run_window_cmaf(
 
     // Declaration order guarantees exact LIFO teardown:
     // frames/pkts -> vp -> ap -> vdec_ctx -> hw_dec_op -> ofmt -> ifmt.
-    let mut ifmt = match AvFormatInput::open(job, queue, job_seq, cancel) {
+    let mut ifmt = match AvFormatInput::open(job, in_file, cancel) {
         Ok(i) => i,
         Err(res) => return res,
     };
-    let mut ofmt = match AvFormatOutput::open_cmaf(writer, cancel) {
+    let mut ofmt = match AvFormatOutput::open_cmaf(out_file, cancel) {
         Ok(o) => o,
         Err(res) => return res,
     };
@@ -1526,7 +1525,7 @@ pub fn run_window_cmaf(
     };
 
     let nopts = av_nopts();
-    let is_seekable = job.input_mode == "range_url" || job.input_mode == "local_file";
+    let is_seekable = ifmt.is_seekable();
     let start_time = unsafe { (*ifmt.as_mut_ptr()).start_time };
     let mut base_us = if start_time != nopts { start_time } else { 0 };
     let mut trim_enabled = false;
@@ -1963,7 +1962,7 @@ pub fn run_window_cmaf(
     if cancel.is_canceled_or_shutdown() {
         JobResult::canceled(frames)
     } else if ofmt.write_failed() {
-        JobResult::error("output_write_failed", false, "data socket write failed")
+        JobResult::error("output_write_failed", false, "output pipe write failed")
     } else if !header_written {
         JobResult::error(
             "no_frames",

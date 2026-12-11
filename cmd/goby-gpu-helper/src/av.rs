@@ -1,10 +1,12 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::FileExt;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::queue::{CancelState, InputQueue, ReadOutcome};
-use crate::wire::{JobResult, JobStartPayload, SocketFrameWriter, MSG_OUTPUT_CHUNK};
+use crate::wire::{JobResult, JobStartPayload};
 
 #[allow(
     non_upper_case_globals,
@@ -18,6 +20,51 @@ pub mod ffi {
 }
 
 pub const AVIO_BUF_SIZE: usize = 65536;
+
+/// Shared lock-free cancellation & shutdown flags checked by AVIO callbacks
+/// and transcode loops.
+#[derive(Debug, Default)]
+pub struct CancelState {
+    canceled: AtomicBool,
+    shutdown: AtomicBool,
+    active_job_id: AtomicU64,
+}
+
+impl CancelState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_canceled(&self, v: bool) {
+        self.canceled.store(v, Ordering::SeqCst);
+    }
+
+    pub fn set_shutdown(&self, v: bool) {
+        self.shutdown.store(v, Ordering::SeqCst);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_active_job_id(&self, id: u64) {
+        self.active_job_id.store(id, Ordering::SeqCst);
+    }
+
+    #[allow(dead_code)]
+    pub fn active_job_id(&self) -> u64 {
+        self.active_job_id.load(Ordering::SeqCst)
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::SeqCst)
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    pub fn is_canceled_or_shutdown(&self) -> bool {
+        self.is_canceled() || self.is_shutdown()
+    }
+}
 
 pub fn ignore_sigpipe() {
     unsafe { ffi::goby_ignore_sigpipe() };
@@ -454,31 +501,114 @@ unsafe extern "C" fn avio_interrupt_cb(opaque: *mut c_void) -> c_int {
     }
 }
 
-struct DataAvioOpaque {
-    queue: Arc<InputQueue>,
-    job_seq: u64,
+struct PipeInputAvioOpaque {
+    file: File,
+    cancel: Arc<CancelState>,
 }
 
-unsafe extern "C" fn data_avio_read(opaque: *mut c_void, dst: *mut u8, buf_size: c_int) -> c_int {
+unsafe extern "C" fn pipe_avio_read(opaque: *mut c_void, dst: *mut u8, buf_size: c_int) -> c_int {
     if buf_size <= 0 || opaque.is_null() || dst.is_null() {
         return 0;
     }
-    let st = &*(opaque as *const DataAvioOpaque);
+    let st = &*(opaque as *const PipeInputAvioOpaque);
+    if st.cancel.is_canceled_or_shutdown() {
+        return av_err_exit();
+    }
     let slice = std::slice::from_raw_parts_mut(dst, buf_size as usize);
-    match st.queue.read_into(st.job_seq, slice) {
-        ReadOutcome::Data(n) => n as c_int,
-        ReadOutcome::Eof => av_err_eof(),
-        ReadOutcome::Canceled => av_err_exit(),
+    let mut f = &st.file;
+    loop {
+        match f.read(slice) {
+            Ok(0) => return av_err_eof(),
+            Ok(n) => return n as c_int,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if st.cancel.is_canceled_or_shutdown() {
+                    return av_err_exit();
+                }
+                continue;
+            }
+            Err(_) => return av_err_eof(),
+        }
     }
 }
 
+struct FileSeekableAvioOpaque {
+    file: File,
+    pos: AtomicU64,
+    size: u64,
+    cancel: Arc<CancelState>,
+}
+
+unsafe extern "C" fn file_seekable_avio_read(
+    opaque: *mut c_void,
+    dst: *mut u8,
+    buf_size: c_int,
+) -> c_int {
+    if buf_size <= 0 || opaque.is_null() || dst.is_null() {
+        return 0;
+    }
+    let st = &*(opaque as *const FileSeekableAvioOpaque);
+    if st.cancel.is_canceled_or_shutdown() {
+        return av_err_exit();
+    }
+    let slice = std::slice::from_raw_parts_mut(dst, buf_size as usize);
+    let pos = st.pos.load(Ordering::Relaxed);
+    loop {
+        match st.file.read_at(slice, pos) {
+            Ok(0) => return av_err_eof(),
+            Ok(n) => {
+                st.pos.store(pos + (n as u64), Ordering::Relaxed);
+                return n as c_int;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if st.cancel.is_canceled_or_shutdown() {
+                    return av_err_exit();
+                }
+                continue;
+            }
+            Err(_) => return av_err_eof(),
+        }
+    }
+}
+
+unsafe extern "C" fn file_seekable_avio_seek(
+    opaque: *mut c_void,
+    offset: i64,
+    whence: c_int,
+) -> i64 {
+    if opaque.is_null() {
+        return -1;
+    }
+    let st = &*(opaque as *const FileSeekableAvioOpaque);
+    if (whence & (ffi::AVSEEK_SIZE as c_int)) != 0 {
+        return st.size as i64;
+    }
+    let base_whence = whence & !(ffi::AVSEEK_FORCE as c_int);
+    let new_pos: i64 = match base_whence {
+        0 => offset,                                                        // SEEK_SET
+        1 => (st.pos.load(Ordering::Relaxed) as i64).saturating_add(offset), // SEEK_CUR
+        2 => (st.size as i64).saturating_add(offset),                       // SEEK_END
+        _ => return -1,
+    };
+    if new_pos < 0 {
+        return -1;
+    }
+    st.pos.store(new_pos as u64, Ordering::Relaxed);
+    new_pos
+}
+
+#[allow(dead_code)]
+enum InputAvioOpaque {
+    Pipe(Box<PipeInputAvioOpaque>),
+    SeekableFile(Box<FileSeekableAvioOpaque>),
+}
+
 pub struct OutputAvioState {
-    writer: Arc<SocketFrameWriter>,
+    file: File,
     cancel: Arc<CancelState>,
     write_failed: AtomicBool,
 }
 
-unsafe extern "C" fn data_avio_write(
+unsafe extern "C" fn file_avio_write(
     opaque: *mut c_void,
     buf: *const u8,
     buf_size: c_int,
@@ -494,7 +624,8 @@ unsafe extern "C" fn data_avio_write(
         return 0;
     }
     let slice = std::slice::from_raw_parts(buf, buf_size as usize);
-    if st.writer.write_frame(MSG_OUTPUT_CHUNK, slice).is_err() {
+    let mut f = &st.file;
+    if f.write_all(slice).is_err() {
         st.write_failed.store(true, Ordering::SeqCst);
         return av_err_epipe();
     }
@@ -506,15 +637,15 @@ unsafe extern "C" fn data_avio_write(
 pub struct AvFormatInput {
     fmt: *mut ffi::AVFormatContext,
     pb: Option<AvIoCtx>,
-    _read_opaque: Option<Box<DataAvioOpaque>>,
+    _read_opaque: Option<InputAvioOpaque>,
     _cancel: Arc<CancelState>,
+    seekable: bool,
 }
 
 impl AvFormatInput {
     pub fn open(
         job: &JobStartPayload,
-        queue: &Arc<InputQueue>,
-        job_seq: u64,
+        in_file: Option<File>,
         cancel: &Arc<CancelState>,
     ) -> Result<Self, JobResult> {
         let mut fmt = unsafe { ffi::avformat_alloc_context() };
@@ -540,9 +671,10 @@ impl AvFormatInput {
         };
 
         let mut pb_guard: Option<AvIoCtx> = None;
-        let mut read_opaque: Option<Box<DataAvioOpaque>> = None;
+        let mut read_opaque: Option<InputAvioOpaque> = None;
+        let seekable: bool;
 
-        let err = if job.input_mode == "demux_stream" {
+        let err = if let Some(file) = in_file {
             let io_buf = unsafe { ffi::av_malloc(AVIO_BUF_SIZE) as *mut u8 };
             if io_buf.is_null() {
                 unsafe { ffi::avformat_free_context(fmt) };
@@ -552,22 +684,54 @@ impl AvFormatInput {
                     "failed to allocate input AVIO buffer",
                 ));
             }
-            let opaque = Box::new(DataAvioOpaque {
-                queue: Arc::clone(queue),
-                job_seq,
-            });
-            let opaque_ptr = (&*opaque as *const DataAvioOpaque) as *mut c_void;
-            let pb = unsafe {
-                ffi::avio_alloc_context(
-                    io_buf,
-                    AVIO_BUF_SIZE as c_int,
-                    0,
-                    opaque_ptr,
-                    Some(data_avio_read),
-                    None,
-                    None,
-                )
+
+            let meta = file.metadata().ok();
+            let is_seekable = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
+            seekable = is_seekable;
+
+            let pb = if is_seekable {
+                let size = meta.map(|m| m.len()).unwrap_or(0);
+                let opaque = Box::new(FileSeekableAvioOpaque {
+                    file,
+                    pos: AtomicU64::new(0),
+                    size,
+                    cancel: Arc::clone(cancel),
+                });
+                let opaque_ptr = (&*opaque as *const FileSeekableAvioOpaque) as *mut c_void;
+                let pb = unsafe {
+                    ffi::avio_alloc_context(
+                        io_buf,
+                        AVIO_BUF_SIZE as c_int,
+                        0,
+                        opaque_ptr,
+                        Some(file_seekable_avio_read),
+                        None,
+                        Some(file_seekable_avio_seek),
+                    )
+                };
+                read_opaque = Some(InputAvioOpaque::SeekableFile(opaque));
+                pb
+            } else {
+                let opaque = Box::new(PipeInputAvioOpaque {
+                    file,
+                    cancel: Arc::clone(cancel),
+                });
+                let opaque_ptr = (&*opaque as *const PipeInputAvioOpaque) as *mut c_void;
+                let pb = unsafe {
+                    ffi::avio_alloc_context(
+                        io_buf,
+                        AVIO_BUF_SIZE as c_int,
+                        0,
+                        opaque_ptr,
+                        Some(pipe_avio_read),
+                        None,
+                        None,
+                    )
+                };
+                read_opaque = Some(InputAvioOpaque::Pipe(opaque));
+                pb
             };
+
             if pb.is_null() {
                 unsafe {
                     ffi::av_free(io_buf as *mut c_void);
@@ -584,10 +748,10 @@ impl AvFormatInput {
                 (*fmt).flags |= ffi::AVFMT_FLAG_CUSTOM_IO as c_int;
             }
             pb_guard = AvIoCtx::from_raw(pb);
-            read_opaque = Some(opaque);
 
             unsafe { ffi::avformat_open_input(&mut fmt, ptr::null(), ifmt, ptr::null_mut()) }
         } else if job.input_mode == "range_url" || job.input_mode == "local_file" {
+            seekable = true;
             if job.input_url.is_empty() {
                 unsafe { ffi::avformat_free_context(fmt) };
                 return Err(JobResult::error(
@@ -619,9 +783,12 @@ impl AvFormatInput {
         } else {
             unsafe { ffi::avformat_free_context(fmt) };
             return Err(JobResult::error(
-                "unsupported",
-                true,
-                format!("unsupported input_mode '{}'", job.input_mode),
+                "invalid_request",
+                false,
+                format!(
+                    "input_mode '{}' requires an attached 'in' fd",
+                    job.input_mode
+                ),
             ));
         };
 
@@ -644,6 +811,7 @@ impl AvFormatInput {
             pb: pb_guard,
             _read_opaque: read_opaque,
             _cancel: Arc::clone(cancel),
+            seekable,
         };
 
         let probe_err = unsafe { ffi::avformat_find_stream_info(input.fmt, ptr::null_mut()) };
@@ -667,6 +835,10 @@ impl AvFormatInput {
     pub fn as_mut_ptr(&mut self) -> *mut ffi::AVFormatContext {
         self.fmt
     }
+
+    pub fn is_seekable(&self) -> bool {
+        self.seekable
+    }
 }
 
 impl Drop for AvFormatInput {
@@ -679,8 +851,10 @@ impl Drop for AvFormatInput {
     }
 }
 
-/// RAII wrapper around an output CMAF MP4 `AVFormatContext` and custom stdout `AVIOContext`.
-/// Guarantees `avformat_free_context` runs BEFORE freeing `AVIOContext` and `OutputAvioState`.
+/// RAII wrapper around an output CMAF MP4 `AVFormatContext` and custom `AVIOContext`
+/// writing directly to an inherited/SCM_RIGHTS output pipe/file descriptor.
+/// Guarantees `avformat_free_context` runs BEFORE freeing `AVIOContext` and `OutputAvioState`
+/// (which closes the write-end fd to signal clean EOF to the host).
 pub struct AvFormatOutput {
     fmt: *mut ffi::AVFormatContext,
     pb: Option<AvIoCtx>,
@@ -688,10 +862,7 @@ pub struct AvFormatOutput {
 }
 
 impl AvFormatOutput {
-    pub fn open_cmaf(
-        writer: &Arc<SocketFrameWriter>,
-        cancel: &Arc<CancelState>,
-    ) -> Result<Self, JobResult> {
+    pub fn open_cmaf(out_file: File, cancel: &Arc<CancelState>) -> Result<Self, JobResult> {
         let mut ofmt: *mut ffi::AVFormatContext = ptr::null_mut();
         let mp4 = CString::new("mp4").unwrap();
         let err = unsafe {
@@ -716,7 +887,7 @@ impl AvFormatOutput {
         }
 
         let io_state = Box::new(OutputAvioState {
-            writer: Arc::clone(writer),
+            file: out_file,
             cancel: Arc::clone(cancel),
             write_failed: AtomicBool::new(false),
         });
@@ -727,7 +898,7 @@ impl AvFormatOutput {
                 out_buf,
                 AVIO_BUF_SIZE as c_int,
                 opaque_ptr,
-                Some(data_avio_write),
+                Some(file_avio_write),
             )
         };
         if pb.is_null() {

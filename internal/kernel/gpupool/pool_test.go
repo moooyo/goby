@@ -1,20 +1,17 @@
 package gpupool
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,53 +31,33 @@ func TestGPUPoolMockHelper(t *testing.T) {
 	os.Exit(runGPUPoolMockHelper())
 }
 
+func mapFDsByRole(roles []string, fds []*os.File) (inFD, outFD *os.File) {
+	for i, role := range roles {
+		if i >= len(fds) {
+			break
+		}
+		switch role {
+		case helperwire.FDRoleIn:
+			inFD = fds[i]
+		case helperwire.FDRoleOut:
+			outFD = fds[i]
+		}
+	}
+	return inFD, outFD
+}
+
 func runGPUPoolMockHelper() int {
-	ctrlPath, dataPath, err := helperwire.ParseSocketFlags(os.Args[1:])
+	conn, err := helperwire.OpenInheritedConn()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "parse socket flags: %v\n", err)
+		fmt.Fprintf(os.Stderr, "open inherited conn: %v\n", err)
 		return 2
 	}
-	ctrlConn, err := net.Dial("unix", ctrlPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "dial ctrl: %v\n", err)
-		return 3
-	}
-	defer ctrlConn.Close()
+	defer conn.Close()
 
-	dataConn, err := net.Dial("unix", dataPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "dial data: %v\n", err)
-		return 4
-	}
-	defer dataConn.Close()
-
-	ctrlR := bufio.NewReaderSize(ctrlConn, 64*1024)
-	dataR := bufio.NewReaderSize(dataConn, 64*1024)
-
-	var ctrlWMu, dataWMu sync.Mutex
-	writeCtrlJSON := func(mt helperwire.MsgType, v any) error {
-		ctrlWMu.Lock()
-		defer ctrlWMu.Unlock()
-		return helperwire.WriteJSON(ctrlConn, mt, v)
-	}
-	writeCtrlFrame := func(mt helperwire.MsgType, p []byte) error {
-		ctrlWMu.Lock()
-		defer ctrlWMu.Unlock()
-		return helperwire.WriteFrame(ctrlConn, mt, p)
-	}
-	writeDataFrame := func(mt helperwire.MsgType, p []byte) error {
-		dataWMu.Lock()
-		defer dataWMu.Unlock()
-		return helperwire.WriteFrame(dataConn, mt, p)
-	}
-
-	helloFrame, err := helperwire.ReadFrame(ctrlR)
-	if err != nil || helloFrame.Type != helperwire.MsgHello {
+	hello, fds, err := conn.RecvMessage()
+	closeFiles(fds)
+	if err != nil || hello.Op != helperwire.OpHello {
 		return 5
-	}
-	var hello helperwire.HelloPayload
-	if err := helperwire.DecodeJSON(helloFrame, &hello); err != nil {
-		return 6
 	}
 
 	logPath := os.Getenv(envGPUPoolMockLog)
@@ -93,27 +70,30 @@ func runGPUPoolMockHelper() int {
 			_ = f.Close()
 		}
 	}
-	appendLog(fmt.Sprintf("HELLO pid=%d reverse_hwmap=%v", os.Getpid(), hello.VAAPIVulkanReverseHWMap))
+	appendLog(fmt.Sprintf("HELLO pid=%d lane=%s reverse_hwmap=%v", os.Getpid(), hello.Lane, hello.VAAPIVulkanReverseHWMap))
 
-	if err := writeCtrlJSON(helperwire.MsgReady, helperwire.ReadyPayload{
+	if err := conn.Send(helperwire.Message{
+		Op:            helperwire.OpReady,
 		PID:           os.Getpid(),
 		HWBackend:     hello.HWBackend,
 		HWDevice:      hello.HWDevice,
 		HWContextWarm: true,
-		LibavVersion:  "gpupool-mock/1.0",
+		LibavVersion:  "gpupool-mock/2.0",
+		SupportedJobs: []string{helperwire.JobKindTranscode, helperwire.JobKindProbe},
 	}); err != nil {
 		return 7
 	}
 
-	type frameRes struct {
-		frame helperwire.Frame
-		err   error
+	type msgRes struct {
+		msg helperwire.Message
+		fds []*os.File
+		err error
 	}
-	ctrlCh := make(chan frameRes, 32)
+	ctrlCh := make(chan msgRes, 32)
 	go func() {
 		for {
-			f, rerr := helperwire.ReadFrame(ctrlR)
-			ctrlCh <- frameRes{frame: f, err: rerr}
+			m, rxFDs, rerr := conn.RecvMessage()
+			ctrlCh <- msgRes{msg: m, fds: rxFDs, err: rerr}
 			if rerr != nil {
 				close(ctrlCh)
 				return
@@ -121,56 +101,119 @@ func runGPUPoolMockHelper() int {
 		}
 	}()
 
-	// Dedicated data reader goroutine that drains MsgInputChunk / MsgInputEOF
-	// unless paused by a "wedge-" job.
-	var pauseData atomic.Bool
-	dataEOFCh := make(chan struct{}, 16)
-	go func() {
-		for {
-			for pauseData.Load() {
-				time.Sleep(10 * time.Millisecond)
-			}
-			f, rerr := helperwire.ReadFrame(dataR)
-			if rerr != nil {
-				return
-			}
-			if f.Type == helperwire.MsgInputEOF {
-				dataEOFCh <- struct{}{}
-			}
-		}
-	}()
-
-	for msg := range ctrlCh {
-		if msg.err != nil {
+	for item := range ctrlCh {
+		if item.err != nil {
+			closeFiles(item.fds)
 			return 0
 		}
-		switch msg.frame.Type {
-		case helperwire.MsgShutdown:
+		switch item.msg.Op {
+		case helperwire.OpShutdown:
+			closeFiles(item.fds)
 			return 0
-		case helperwire.MsgPing:
-			_ = writeCtrlFrame(helperwire.MsgPong, msg.frame.Payload)
-		case helperwire.MsgJobCancel:
+		case helperwire.OpPing:
+			closeFiles(item.fds)
+			_ = conn.Send(helperwire.Message{Op: helperwire.OpPong})
+		case helperwire.OpCancel:
+			closeFiles(item.fds)
 			// Ignore stale cancel between jobs.
-		case helperwire.MsgJobStart:
+		case helperwire.OpRun:
+			inFD, outFD := mapFDsByRole(item.msg.FDs, item.fds)
+			closeJobFDs := func() {
+				if inFD != nil {
+					_ = inFD.Close()
+					inFD = nil
+				}
+				if outFD != nil {
+					_ = outFD.Close()
+					outFD = nil
+				}
+			}
+
+			if item.msg.Kind == helperwire.JobKindProbe {
+				var spec struct {
+					Offset int64 `json:"offset"`
+					Length int   `json:"length"`
+					Block  bool  `json:"block"`
+				}
+				_ = json.Unmarshal(item.msg.Spec, &spec)
+				if spec.Block {
+					// Block until cancel arrives (used to test dual-lane isolation).
+					for cm := range ctrlCh {
+						closeFiles(cm.fds)
+						if cm.err != nil || cm.msg.Op == helperwire.OpShutdown {
+							closeJobFDs()
+							return 0
+						}
+						if cm.msg.Op == helperwire.OpCancel {
+							break
+						}
+					}
+					closeJobFDs()
+					_ = conn.Send(helperwire.Message{
+						Op:       helperwire.OpDone,
+						ID:       item.msg.ID,
+						Canceled: true,
+					})
+					continue
+				}
+				if inFD == nil {
+					closeJobFDs()
+					_ = conn.Send(helperwire.Message{
+						Op:      helperwire.OpErr,
+						ID:      item.msg.ID,
+						Code:    "missing_fd",
+						Message: "probe requires input fd",
+					})
+					continue
+				}
+				buf := make([]byte, spec.Length)
+				n, rerr := inFD.ReadAt(buf, spec.Offset)
+				if rerr != nil && !errors.Is(rerr, io.EOF) {
+					closeJobFDs()
+					_ = conn.Send(helperwire.Message{
+						Op:      helperwire.OpErr,
+						ID:      item.msg.ID,
+						Code:    "read_failed",
+						Message: rerr.Error(),
+					})
+					continue
+				}
+				if outFD != nil {
+					_, _ = outFD.Write(buf[:n])
+				}
+				closeJobFDs()
+				resJSON, _ := json.Marshal(map[string]any{
+					"lane": hello.Lane,
+					"text": string(buf[:n]),
+				})
+				_ = conn.Send(helperwire.Message{
+					Op:     helperwire.OpDone,
+					ID:     item.msg.ID,
+					Result: resJSON,
+				})
+				continue
+			}
+
 			var job helperwire.JobStartPayload
-			if err := helperwire.DecodeJSON(msg.frame, &job); err != nil {
-				_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-				_ = writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{
+			if err := json.Unmarshal(item.msg.Spec, &job); err != nil {
+				closeJobFDs()
+				_ = conn.Send(helperwire.Message{
+					Op:      helperwire.OpErr,
+					ID:      item.msg.ID,
 					Code:    "invalid_job",
 					Message: err.Error(),
 				})
 				continue
 			}
-			appendLog(fmt.Sprintf("JOB id=%s pid=%d stream_key=%s reverse_hwmap=%v",
-				job.JobID, os.Getpid(), job.StreamKey, job.VAAPIVulkanReverseHWMap))
+			appendLog(fmt.Sprintf("JOB id=%s pid=%d lane=%s stream_key=%s reverse_hwmap=%v has_in=%v",
+				job.JobID, os.Getpid(), hello.Lane, job.StreamKey, job.VAAPIVulkanReverseHWMap, inFD != nil))
 
 			switch {
 			case strings.HasPrefix(job.JobID, "fallback-"):
-				if job.InputMode == "demux_stream" {
-					<-dataEOFCh
-				}
-				_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-				_ = writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{
+				closeJobFDs()
+				_ = conn.Send(helperwire.Message{
+					Op:         helperwire.OpErr,
+					ID:         item.msg.ID,
 					JobID:      job.JobID,
 					Code:       "unsupported",
 					Message:    "declined by mock helper",
@@ -178,50 +221,70 @@ func runGPUPoolMockHelper() int {
 				})
 
 			case strings.HasPrefix(job.JobID, "wedge-"):
-				// Pause data reader (so data socket fills) and ignore ctrl cancels.
-				pauseData.Store(true)
-				_ = writeDataFrame(helperwire.MsgOutputChunk, []byte("CHUNK-0"))
+				// Emit one chunk and then wedge (do not drain inFD, ignore ctrl cancels).
+				if outFD != nil {
+					_, _ = outFD.Write([]byte("CHUNK-0"))
+				}
 				select {}
 
 			case strings.HasPrefix(job.JobID, "cancel-under-bulk-"):
-				// Stream output slowly while data socket receives bulk input chunks;
-				// respond immediately to MsgJobCancel on the separate control socket!
-				_ = writeDataFrame(helperwire.MsgOutputChunk, []byte("CHUNK-0"))
+				// Drain input concurrently while streaming output slowly; respond
+				// immediately to OpCancel on the control socketpair!
+				if inFD != nil {
+					inCopy := inFD
+					inFD = nil
+					go func() {
+						_, _ = io.Copy(io.Discard, inCopy)
+						_ = inCopy.Close()
+					}()
+				}
+				if outFD != nil {
+					_, _ = outFD.Write([]byte("CHUNK-0"))
+				}
 				canceled := false
 				for !canceled {
 					select {
 					case cm, ok := <-ctrlCh:
+						closeFiles(cm.fds)
 						if !ok || cm.err != nil {
+							closeJobFDs()
 							return 0
 						}
-						switch cm.frame.Type {
-						case helperwire.MsgJobCancel:
+						switch cm.msg.Op {
+						case helperwire.OpCancel:
 							canceled = true
-						case helperwire.MsgShutdown:
+						case helperwire.OpShutdown:
+							closeJobFDs()
 							return 0
 						}
 					case <-time.After(15 * time.Millisecond):
-						_ = writeDataFrame(helperwire.MsgOutputChunk, []byte("CHUNK-MORE"))
+						if outFD != nil {
+							if _, werr := outFD.Write([]byte("CHUNK-MORE")); werr != nil {
+								// EPIPE from host closing outR on cancel.
+							}
+						}
 					}
 				}
-				if job.InputMode == "demux_stream" {
-					// Drain until host finishes sending MsgInputEOF.
-					<-dataEOFCh
-				}
-				_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-				_ = writeCtrlJSON(helperwire.MsgJobDone, helperwire.JobDonePayload{
+				closeJobFDs()
+				_ = conn.Send(helperwire.Message{
+					Op:       helperwire.OpDone,
+					ID:       item.msg.ID,
 					JobID:    job.JobID,
 					Canceled: true,
 					Frames:   1,
 				})
 
 			default:
-				if job.InputMode == "demux_stream" {
-					<-dataEOFCh
+				if inFD != nil {
+					_, _ = io.Copy(io.Discard, inFD)
 				}
-				_ = writeDataFrame(helperwire.MsgOutputChunk, []byte("OUT:"+job.JobID+":"+job.StreamKey))
-				_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-				_ = writeCtrlJSON(helperwire.MsgJobDone, helperwire.JobDonePayload{
+				if outFD != nil {
+					_, _ = outFD.Write([]byte("OUT:" + job.JobID + ":" + job.StreamKey))
+				}
+				closeJobFDs()
+				_ = conn.Send(helperwire.Message{
+					Op:     helperwire.OpDone,
+					ID:     item.msg.ID,
 					JobID:  job.JobID,
 					Frames: 1,
 				})
@@ -250,20 +313,18 @@ func newMockPool(t *testing.T, poolSize, maxJobs int, reverseHWMap bool, cancelT
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "mock.log")
 	cacheDir := filepath.Join(tmpDir, "cache")
-	sockBase := filepath.Join(tmpDir, "sock")
 
 	t.Setenv(envWantGPUPoolMock, "1")
 	t.Setenv(envGPUPoolMockLog, logPath)
 
 	pool := New(Config{
 		HelperBin:        os.Args[0],
-		HelperArgs:       []string{"-test.run=^TestGPUPoolMockHelper$", "--"},
+		HelperArgs:       []string{"-test.run=^TestGPUPoolMockHelper$"},
 		PoolSize:         poolSize,
 		MaxJobsPerHelper: maxJobs,
 		StartupTimeout:   5 * time.Second,
 		CancelTimeout:    cancelTimeout,
 		CacheDir:         cacheDir,
-		SocketBaseDir:    sockBase,
 		Hardware:         testVAAPIMatrix(reverseHWMap),
 		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -329,16 +390,76 @@ func TestPoolExecutionStreamKeyAndReverseHWMapPropagation(t *testing.T) {
 		t.Fatalf("read mock log: %v", err)
 	}
 	logText := string(rawLog)
-	if !strings.Contains(logText, "HELLO pid=") || !strings.Contains(logText, "reverse_hwmap=true") {
-		t.Fatalf("expected MsgHello with reverse_hwmap=true in log:\n%s", logText)
+	if !strings.Contains(logText, "HELLO pid=") || !strings.Contains(logText, "lane=interactive") || !strings.Contains(logText, "reverse_hwmap=true") {
+		t.Fatalf("expected OpHello with lane=interactive & reverse_hwmap=true in log:\n%s", logText)
 	}
 	if !strings.Contains(logText, "stream_key=asset:10:rev:1:h264:v") || !strings.Contains(logText, "stream_key=asset:99:rev:2:h264:v") {
 		t.Fatalf("expected propagated stream_key entries in log:\n%s", logText)
 	}
 
 	st := pool.Stats()
-	if !st.Enabled || st.JobsServed != 3 || st.WarmReady != 1 || st.Busy != 0 || st.Respawns != 0 {
+	if !st.Enabled || st.Lane != helperwire.LaneInteractive || st.JobsServed != 3 || st.WarmReady != 1 || st.Busy != 0 || st.Respawns != 0 {
 		t.Fatalf("unexpected pool stats: %+v", st)
+	}
+}
+
+func TestPoolRunJobWithFDsReadOnlyFileAndPipeOutput(t *testing.T) {
+	pool, _ := newMockPool(t, 1, 256, false, time.Second)
+
+	mediaPath := filepath.Join(t.TempDir(), "sample.mkv")
+	if err := os.WriteFile(mediaPath, []byte("PREFIX-ZERO-COPY-PREAD-PAYLOAD"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	f, err := os.Open(mediaPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer f.Close()
+
+	// 1. Metadata-only probe (wantOutput=false, read-only inFile passed via SCM_RIGHTS).
+	resRaw, err := pool.RunJobWithFDs(
+		context.Background(),
+		helperwire.JobKindProbe,
+		map[string]any{"offset": 7, "length": 15},
+		f,
+		nil,
+		false,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("RunJobWithFDs probe: %v", err)
+	}
+	var parsed struct {
+		Lane string `json:"lane"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(resRaw, &parsed); err != nil {
+		t.Fatalf("unmarshal probe result %q: %v", string(resRaw), err)
+	}
+	if parsed.Lane != helperwire.LaneInteractive || parsed.Text != "ZERO-COPY-PREAD" {
+		t.Fatalf("unexpected probe result: %+v", parsed)
+	}
+
+	// 2. Both read-only inFile AND streaming output pipe.
+	var streamed []byte
+	resRaw2, err := pool.RunJobWithFDs(
+		context.Background(),
+		helperwire.JobKindProbe,
+		map[string]any{"offset": 23, "length": 7},
+		f,
+		nil,
+		true,
+		func(r io.Reader) (bool, error) {
+			b, rerr := io.ReadAll(r)
+			streamed = b
+			return false, rerr
+		},
+	)
+	if err != nil {
+		t.Fatalf("RunJobWithFDs probe+out: %v", err)
+	}
+	if string(streamed) != "PAYLOAD" || !strings.Contains(string(resRaw2), `"PAYLOAD"`) {
+		t.Fatalf("streamed=%q res=%s, want PAYLOAD", string(streamed), string(resRaw2))
 	}
 }
 
@@ -346,7 +467,7 @@ func TestPoolInstantControlCancelUnderBulkDataTraffic(t *testing.T) {
 	pool, _ := newMockPool(t, 1, 256, false, time.Second)
 	initialPID := pool.ActiveHelperPIDs()[0]
 
-	// Large synthetic input stream pumping continuously on the data socket.
+	// Large synthetic input stream pumping continuously on the per-job input pipe.
 	bulkInput := bytes.NewReader(bytes.Repeat([]byte{0x5A}, 8<<20))
 
 	jobCtx, jobCancel := context.WithCancel(context.Background())
@@ -500,30 +621,112 @@ func TestPoolFallbackWhenHelperAbsentOrDeclines(t *testing.T) {
 	})
 }
 
-func TestPoolSocketDirectoryCleanedUpOnClose(t *testing.T) {
+func TestDualLaneEngineIsolation(t *testing.T) {
 	tmpDir := t.TempDir()
-	sockBase := filepath.Join(tmpDir, "socks")
+	logPath := filepath.Join(tmpDir, "dual-lane.log")
 	t.Setenv(envWantGPUPoolMock, "1")
+	t.Setenv(envGPUPoolMockLog, logPath)
 
-	pool := New(Config{
+	baseCfg := Config{
 		HelperBin:      os.Args[0],
-		HelperArgs:     []string{"-test.run=^TestGPUPoolMockHelper$", "--"},
+		HelperArgs:     []string{"-test.run=^TestGPUPoolMockHelper$"},
 		PoolSize:       1,
 		StartupTimeout: 5 * time.Second,
 		CancelTimeout:  time.Second,
 		CacheDir:       filepath.Join(tmpDir, "cache"),
-		SocketBaseDir:  sockBase,
 		Hardware:       testVAAPIMatrix(false),
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	engine := NewDualLaneEngine(DualLaneConfig{
+		Interactive: baseCfg,
+		Background:  baseCfg,
 	})
-	if err := pool.Start(context.Background()); err != nil {
-		t.Fatalf("pool.Start: %v", err)
+	startCtx, startCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer startCancel()
+	if err := engine.Start(startCtx); err != nil {
+		t.Fatalf("engine.Start: %v", err)
 	}
-	if err := pool.Close(context.Background()); err != nil {
-		t.Fatalf("pool.Close: %v", err)
+	defer func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		_ = engine.Close(closeCtx)
+	}()
+
+	st := engine.Stats()
+	if st.Interactive.Lane != helperwire.LaneInteractive || st.Interactive.WarmReady != 1 ||
+		st.Background.Lane != helperwire.LaneBackground || st.Background.WarmReady != 1 {
+		t.Fatalf("unexpected initial dual-lane stats: %+v", st)
 	}
-	entries, err := os.ReadDir(sockBase)
-	if err == nil && len(entries) > 0 {
-		t.Fatalf("expected socket directory entries cleaned up after Close, found %d", len(entries))
+
+	// Occupy the single background helper with a blocking job.
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	bgDone := make(chan error, 1)
+	go func() {
+		_, err := engine.Background().RunJobWithFDs(
+			bgCtx,
+			helperwire.JobKindProbe,
+			map[string]any{"block": true},
+			nil,
+			nil,
+			false,
+			nil,
+		)
+		bgDone <- err
+	}()
+
+	// Wait until the background slot is busy.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if engine.Background().Stats().Busy == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if engine.Background().Stats().Busy != 1 {
+		bgCancel()
+		t.Fatalf("expected background lane to be busy, stats=%+v", engine.Background().Stats())
+	}
+
+	// Interactive lane must still execute immediately without being starved.
+	mediaPath := filepath.Join(tmpDir, "interactive.bin")
+	if err := os.WriteFile(mediaPath, []byte("FAST-SEEK"), 0o600); err != nil {
+		bgCancel()
+		t.Fatalf("WriteFile: %v", err)
+	}
+	f, err := os.Open(mediaPath)
+	if err != nil {
+		bgCancel()
+		t.Fatalf("Open: %v", err)
+	}
+	defer f.Close()
+
+	resRaw, err := engine.Interactive().RunJobWithFDs(
+		context.Background(),
+		helperwire.JobKindProbe,
+		map[string]any{"offset": 0, "length": 9},
+		f,
+		nil,
+		false,
+		nil,
+	)
+	if err != nil {
+		bgCancel()
+		t.Fatalf("interactive job while background busy failed: %v", err)
+	}
+	if !strings.Contains(string(resRaw), `"lane":"interactive"`) || !strings.Contains(string(resRaw), `"text":"FAST-SEEK"`) {
+		bgCancel()
+		t.Fatalf("unexpected interactive result: %s", string(resRaw))
+	}
+
+	// Cancel background job and verify clean fast-cancel recovery.
+	bgCancel()
+	if err := <-bgDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("background cancel err = %v, want context.Canceled", err)
+	}
+
+	finalStats := engine.Stats()
+	if finalStats.Interactive.JobsServed != 1 || finalStats.Background.FastCancels != 1 || finalStats.Background.WarmReady != 1 {
+		t.Fatalf("unexpected final dual-lane stats: %+v", finalStats)
 	}
 }

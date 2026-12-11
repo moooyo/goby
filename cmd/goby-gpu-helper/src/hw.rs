@@ -129,6 +129,10 @@ impl PersistentHwState {
         }
     }
 
+    pub fn software_only() -> Self {
+        Self::new()
+    }
+
     pub fn invalidate_vgraph(&self) {
         self.cached_vgraph.borrow_mut().take();
     }
@@ -155,6 +159,15 @@ impl PersistentHwState {
             };
             // Called synchronously on the main thread during Phase 1 before spawning reader thread.
             std::env::set_var("XDG_CACHE_HOME", xdg_path);
+        }
+
+        if hello.lane.eq_ignore_ascii_case("background") {
+            self.hw_backend = "software".to_string();
+            self.hw_device.clear();
+            self.vaapi_vulkan_reverse_hwmap = false;
+            self.hw_device_type = ffi::AV_HWDEVICE_TYPE_NONE;
+            self.hw_context_warm = false;
+            return;
         }
 
         self.hw_backend = if !hello.hw_backend.is_empty() {

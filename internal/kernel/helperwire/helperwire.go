@@ -1,8 +1,6 @@
 package helperwire
 
 import (
-	"bufio"
-	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -10,87 +8,115 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
-	"strings"
+	"runtime"
 	"sync"
+	"syscall"
 )
 
-// Binary frame wire format shared between goby / goby-worker (Go) and resident
-// goby-gpu-helper subprocesses (Rust/libav) over dual Unix Domain Sockets:
+// Control channel wire format shared between goby / goby-worker (Go) and
+// resident goby-gpu-helper subprocesses (Rust/libav) over an inherited
+// anonymous AF_UNIX SOCK_STREAM socketpair (fd 3 in child):
 //
-//	[1 byte: MsgType][4 bytes: big-endian uint32 PayloadLen][PayloadLen bytes]
+//	[4 bytes: big-endian uint32 json_len][json_len bytes: UTF-8 JSON]
 //
-// Control socket (--ctrl-sock) exclusively carries lifecycle, job control, and
-// instant cancellation frames (MsgHello, MsgReady, MsgJobStart, MsgJobCancel,
-// MsgJobDone, MsgJobError, MsgPing, MsgPong, MsgShutdown).
+// Bulk media inputs and outputs are transferred via per-job file descriptors
+// attached to the 4-byte length header using SCM_RIGHTS ancillary messages
+// (read-only file fds for zero-copy pread/mmap, or os.Pipe fds for streaming).
 //
-// Data socket (--data-sock) exclusively carries bulk media frames
-// (MsgInputChunk, MsgInputEOF host->helper; MsgOutputChunk helper->host, with a
-// zero-length MsgOutputChunk marking end-of-output for the active job).
-//
-// Zero external dependencies; strictly stdlib Unix socket framing safe under
-// rootless read-only OCI containers and seccomp.amd.json.
+// Zero external dependencies; strictly Go stdlib safe under rootless read-only
+// OCI containers and seccomp.
 const (
-	FrameHeaderBytes = 5
-	MaxPayloadBytes  = 64 << 20 // 64 MiB per frame (aligned with cmaf.DefaultMaxFragmentBytes and segcache.maxSegmentBytes)
+	// ControlFD is the inherited file descriptor number in the helper child
+	// process (first entry in exec.Cmd.ExtraFiles).
+	ControlFD = 3
 
-	// CLI flags passed to goby-gpu-helper specifying the dual Unix socket paths.
-	FlagCtrlSock = "--ctrl-sock"
-	FlagDataSock = "--data-sock"
-
-	maxUnixSockPathBytes = 100
+	FrameHeaderBytes     = 4
+	MaxControlFrameBytes = 1 << 20 // 1 MiB max JSON control message
+	MaxControlFDs        = 2       // at most "in" and "out" per job
 )
 
-// MsgType identifies one framed IPC message between worker and helper.
-type MsgType uint8
-
+// Operation discriminator constants for the JSON tagged envelope ("op").
 const (
-	// Host -> Helper messages
-	MsgHello      MsgType = 0x01
-	MsgJobStart   MsgType = 0x02
-	MsgInputChunk MsgType = 0x03
-	MsgInputEOF   MsgType = 0x04
-	MsgJobCancel  MsgType = 0x05
-	MsgPing       MsgType = 0x06
-	MsgShutdown   MsgType = 0x07
+	OpHello    = "hello"
+	OpReady    = "ready"
+	OpRun      = "run"
+	OpCancel   = "cancel"
+	OpDone     = "done"
+	OpErr      = "err"
+	OpPing     = "ping"
+	OpPong     = "pong"
+	OpShutdown = "shutdown"
+)
 
-	// Helper -> Host messages
-	MsgReady       MsgType = 0x81
-	MsgOutputChunk MsgType = 0x82
-	MsgJobDone     MsgType = 0x83
-	MsgJobError    MsgType = 0x84
-	MsgPong        MsgType = 0x85
+// Pool lane constants isolating interactive playback from background media work.
+const (
+	LaneInteractive = "interactive"
+	LaneBackground  = "background"
+)
+
+// Job kind constants dispatched via OpRun.
+const (
+	JobKindTranscode   = "transcode"
+	JobKindProbe       = "probe"
+	JobKindBuildIndex  = "build_index"
+	JobKindExtractSubs = "extract_subs"
+	JobKindBuildBIF    = "build_bif"
+	JobKindResizeImage = "resize_image"
+)
+
+// File descriptor role constants carried in Message.FDs.
+const (
+	FDRoleIn  = "in"
+	FDRoleOut = "out"
 )
 
 var (
-	// ErrFrameTooLarge is returned when a frame declares a payload exceeding MaxPayloadBytes.
-	ErrFrameTooLarge = errors.New("helperwire: frame payload exceeds limit")
+	// ErrFrameTooLarge is returned when a control frame exceeds MaxControlFrameBytes.
+	ErrFrameTooLarge = errors.New("helperwire: control frame payload exceeds limit")
 	// ErrInvalidFrame is returned when a frame header or JSON payload is malformed.
-	ErrInvalidFrame = errors.New("helperwire: invalid frame")
+	ErrInvalidFrame = errors.New("helperwire: invalid control frame")
+	// ErrTooManyFDs is returned when more than MaxControlFDs descriptors are attached.
+	ErrTooManyFDs = errors.New("helperwire: control frame exceeds max fd count")
+	// ErrControlTruncated is returned when the kernel reports MSG_CTRUNC on recvmsg.
+	ErrControlTruncated = errors.New("helperwire: control message truncated (MSG_CTRUNC)")
 )
 
-// IsControlMessage reports whether t belongs exclusively on the control socket.
-func IsControlMessage(t MsgType) bool {
-	switch t {
-	case MsgHello, MsgReady, MsgJobStart, MsgJobCancel, MsgJobDone, MsgJobError, MsgPing, MsgPong, MsgShutdown:
-		return true
-	default:
-		return false
-	}
-}
+// Message is the JSON tagged envelope exchanged on the control socketpair.
+type Message struct {
+	Op     string          `json:"op"`
+	ID     uint64          `json:"id,omitempty"`
+	Lane   string          `json:"lane,omitempty"`
+	Kind   string          `json:"kind,omitempty"`
+	FDs    []string        `json:"fds,omitempty"`
+	Spec   json.RawMessage `json:"spec,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
 
-// IsDataMessage reports whether t belongs exclusively on the bulk data socket.
-func IsDataMessage(t MsgType) bool {
-	switch t {
-	case MsgInputChunk, MsgInputEOF, MsgOutputChunk:
-		return true
-	default:
-		return false
-	}
+	// Hello / Ready shared fields
+	HWBackend               string `json:"hw_backend,omitempty"`
+	HWDevice                string `json:"hw_device,omitempty"`
+	CacheDir                string `json:"cache_dir,omitempty"`
+	VAAPIVulkanReverseHWMap bool   `json:"vaapi_vulkan_reverse_hwmap,omitempty"`
+
+	// Ready fields
+	PID           int      `json:"pid,omitempty"`
+	HWContextWarm bool     `json:"hw_context_warm,omitempty"`
+	LibavVersion  string   `json:"libav_version,omitempty"`
+	SupportedJobs []string `json:"supported_jobs,omitempty"`
+
+	// Done / Err fields
+	JobID      string `json:"job_id,omitempty"`
+	Canceled   bool   `json:"canceled,omitempty"`
+	EncodeMS   int64  `json:"encode_ms,omitempty"`
+	Frames     int64  `json:"frames,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Message    string `json:"message,omitempty"`
+	FallbackOK bool   `json:"fallback_ok,omitempty"`
 }
 
 // HelloPayload initializes a resident helper's persistent GPU device context once at startup.
 type HelloPayload struct {
+	Op                      string `json:"op,omitempty"`
+	Lane                    string `json:"lane,omitempty"`
 	HWBackend               string `json:"hw_backend"`
 	HWDevice                string `json:"hw_device,omitempty"`
 	CacheDir                string `json:"cache_dir,omitempty"`
@@ -99,11 +125,13 @@ type HelloPayload struct {
 
 // ReadyPayload is emitted by the helper once its persistent GPU/libav context is warm.
 type ReadyPayload struct {
-	PID           int    `json:"pid"`
-	HWBackend     string `json:"hw_backend"`
-	HWDevice      string `json:"hw_device,omitempty"`
-	HWContextWarm bool   `json:"hw_context_warm"`
-	LibavVersion  string `json:"libav_version,omitempty"`
+	Op            string   `json:"op,omitempty"`
+	PID           int      `json:"pid"`
+	HWBackend     string   `json:"hw_backend"`
+	HWDevice      string   `json:"hw_device,omitempty"`
+	HWContextWarm bool     `json:"hw_context_warm"`
+	LibavVersion  string   `json:"libav_version,omitempty"`
+	SupportedJobs []string `json:"supported_jobs,omitempty"`
 }
 
 // JobStartPayload describes one windowed CMAF transcode request executed on a warm helper.
@@ -143,16 +171,16 @@ type JobStartPayload struct {
 	Threads                 int    `json:"threads,omitempty"`
 }
 
-// JobDonePayload is sent by the helper when a job finishes cleanly or after MsgJobCancel.
+// JobDonePayload is sent by the helper when a job finishes cleanly or after OpCancel.
 type JobDonePayload struct {
-	JobID    string `json:"job_id"`
+	JobID    string `json:"job_id,omitempty"`
 	Canceled bool   `json:"canceled,omitempty"`
 	EncodeMS int64  `json:"encode_ms,omitempty"`
 	Frames   int64  `json:"frames,omitempty"`
 }
 
 // JobErrorPayload is sent by the helper when a job fails. When FallbackOK is true
-// (for example an unsupported filter/codec combination), the worker should fall
+// (for example an unsupported filter/codec combination), the caller should fall
 // back to CLI FFmpeg without terminating the warm helper.
 type JobErrorPayload struct {
 	JobID      string `json:"job_id,omitempty"`
@@ -161,75 +189,273 @@ type JobErrorPayload struct {
 	FallbackOK bool   `json:"fallback_ok,omitempty"`
 }
 
-// Frame is one decoded binary IPC frame.
-type Frame struct {
-	Type    MsgType
-	Payload []byte
+// ReadyPayload extracts a ReadyPayload view from a ready Message.
+func (m Message) ReadyPayload() ReadyPayload {
+	return ReadyPayload{
+		Op:            m.Op,
+		PID:           m.PID,
+		HWBackend:     m.HWBackend,
+		HWDevice:      m.HWDevice,
+		HWContextWarm: m.HWContextWarm,
+		LibavVersion:  m.LibavVersion,
+		SupportedJobs: append([]string(nil), m.SupportedJobs...),
+	}
 }
 
-// WriteFrame writes a single length-prefixed binary frame to w.
-func WriteFrame(w io.Writer, msgType MsgType, payload []byte) error {
-	if len(payload) > MaxPayloadBytes {
-		return fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, len(payload), MaxPayloadBytes)
+// DonePayload extracts a JobDonePayload view from a done Message.
+func (m Message) DonePayload() JobDonePayload {
+	return JobDonePayload{
+		JobID:    m.JobID,
+		Canceled: m.Canceled,
+		EncodeMS: m.EncodeMS,
+		Frames:   m.Frames,
 	}
-	var hdr [FrameHeaderBytes]byte
-	hdr[0] = byte(msgType)
-	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(payload)))
-	if err := writeAll(w, hdr[:]); err != nil {
-		return err
-	}
-	if len(payload) > 0 {
-		if err := writeAll(w, payload); err != nil {
-			return err
-		}
-	}
-	if flusher, ok := w.(*bufio.Writer); ok {
-		return flusher.Flush()
-	}
-	return nil
 }
 
-// WriteJSON marshals v as JSON and writes it as a single frame.
-func WriteJSON(w io.Writer, msgType MsgType, v any) error {
-	raw, err := json.Marshal(v)
+// ErrorPayload extracts a JobErrorPayload view from an err Message.
+func (m Message) ErrorPayload() JobErrorPayload {
+	return JobErrorPayload{
+		JobID:      m.JobID,
+		Code:       m.Code,
+		Message:    m.Message,
+		FallbackOK: m.FallbackOK,
+	}
+}
+
+// Conn wraps an unbuffered *net.UnixConn for length-prefixed JSON control
+// messages with SCM_RIGHTS file descriptor passing. It intentionally uses no
+// bufio.Reader so ancillary control messages stay aligned with frame headers.
+type Conn struct {
+	uc      *net.UnixConn
+	writeMu sync.Mutex
+}
+
+// NewSocketPair creates an anonymous AF_UNIX SOCK_STREAM socketpair with
+// FD_CLOEXEC set on both ends. The caller passes childFile as the sole entry in
+// exec.Cmd.ExtraFiles (inheriting it as fd 3 = ControlFD in the child) and
+// closes childFile in the parent immediately after cmd.Start().
+func NewSocketPair() (parent *Conn, childFile *os.File, err error) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
-		return fmt.Errorf("%w: marshal %v: %v", ErrInvalidFrame, msgType, err)
+		return nil, nil, fmt.Errorf("helperwire: socketpair: %w", err)
 	}
-	return WriteFrame(w, msgType, raw)
+	syscall.CloseOnExec(fds[0])
+	syscall.CloseOnExec(fds[1])
+
+	parentFile := os.NewFile(uintptr(fds[0]), "helperwire-parent")
+	fc, err := net.FileConn(parentFile)
+	_ = parentFile.Close()
+	if err != nil {
+		_ = syscall.Close(fds[1])
+		return nil, nil, fmt.Errorf("helperwire: wrap parent socketpair fd: %w", err)
+	}
+	uc, ok := fc.(*net.UnixConn)
+	if !ok {
+		_ = fc.Close()
+		_ = syscall.Close(fds[1])
+		return nil, nil, fmt.Errorf("helperwire: unexpected conn type %T", fc)
+	}
+
+	childFile = os.NewFile(uintptr(fds[1]), "helperwire-child")
+	return &Conn{uc: uc}, childFile, nil
 }
 
-// ReadFrame reads one length-prefixed binary frame from r.
-func ReadFrame(r io.Reader) (Frame, error) {
+// OpenInheritedConn wraps the inherited control socketpair on ControlFD (fd 3)
+// inside a helper child process.
+func OpenInheritedConn() (*Conn, error) {
+	return OpenFDConn(ControlFD)
+}
+
+// OpenFDConn wraps an existing Unix stream socket file descriptor as a Conn.
+func OpenFDConn(fd int) (*Conn, error) {
+	syscall.CloseOnExec(fd)
+	f := os.NewFile(uintptr(fd), "helperwire-ctrl")
+	if f == nil {
+		return nil, fmt.Errorf("helperwire: invalid fd %d", fd)
+	}
+	fc, err := net.FileConn(f)
+	_ = f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("helperwire: wrap inherited fd %d: %w", fd, err)
+	}
+	uc, ok := fc.(*net.UnixConn)
+	if !ok {
+		_ = fc.Close()
+		return nil, fmt.Errorf("helperwire: inherited fd %d is %T, want *net.UnixConn", fd, fc)
+	}
+	return &Conn{uc: uc}, nil
+}
+
+// Close closes the underlying Unix domain socket.
+func (c *Conn) Close() error {
+	if c == nil || c.uc == nil {
+		return nil
+	}
+	return c.uc.Close()
+}
+
+// Send marshals msg to JSON and writes a framed control message with optional
+// SCM_RIGHTS file descriptors attached atomically to the 4-byte length header.
+func (c *Conn) Send(msg any, fds ...*os.File) error {
+	if len(fds) > MaxControlFDs {
+		return fmt.Errorf("%w: %d > %d", ErrTooManyFDs, len(fds), MaxControlFDs)
+	}
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return fmt.Errorf("%w: marshal: %v", ErrInvalidFrame, err)
+	}
+	if len(raw) == 0 {
+		return fmt.Errorf("%w: empty JSON payload", ErrInvalidFrame)
+	}
+	if len(raw) > MaxControlFrameBytes {
+		return fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, len(raw), MaxControlFrameBytes)
+	}
+
 	var hdr [FrameHeaderBytes]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return Frame{}, err
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(raw)))
+
+	var oob []byte
+	if len(fds) > 0 {
+		rawFDs := make([]int, len(fds))
+		for i, f := range fds {
+			if f == nil {
+				return fmt.Errorf("%w: nil fd at index %d", ErrInvalidFrame, i)
+			}
+			rawFDs[i] = int(f.Fd())
+		}
+		oob = syscall.UnixRights(rawFDs...)
 	}
-	length := binary.BigEndian.Uint32(hdr[1:5])
-	if int(length) > MaxPayloadBytes {
-		return Frame{}, fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, length, MaxPayloadBytes)
-	}
-	var payload []byte
-	if length > 0 {
-		payload = make([]byte, length)
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return Frame{}, err
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if len(oob) > 0 {
+		n, oobn, werr := c.uc.WriteMsgUnix(hdr[:], oob, nil)
+		runtime.KeepAlive(fds)
+		if werr != nil {
+			return werr
+		}
+		if oobn != len(oob) {
+			return io.ErrShortWrite
+		}
+		if n < len(hdr) {
+			if werr := writeAll(c.uc, hdr[n:]); werr != nil {
+				return werr
+			}
+		}
+	} else {
+		if werr := writeAll(c.uc, hdr[:]); werr != nil {
+			return werr
 		}
 	}
-	return Frame{
-		Type:    MsgType(hdr[0]),
-		Payload: payload,
-	}, nil
+
+	return writeAll(c.uc, raw)
 }
 
-// DecodeJSON unmarshals frame.Payload into dst.
-func DecodeJSON(frame Frame, dst any) error {
-	if len(frame.Payload) == 0 {
-		return fmt.Errorf("%w: empty JSON payload for frame type 0x%02x", ErrInvalidFrame, byte(frame.Type))
+// Recv reads one framed JSON control message and any attached SCM_RIGHTS file
+// descriptors. All received fds have FD_CLOEXEC set immediately and are closed
+// automatically if any framing or truncation error occurs.
+func (c *Conn) Recv() ([]byte, []*os.File, error) {
+	var hdr [FrameHeaderBytes]byte
+	oob := make([]byte, syscall.CmsgSpace(MaxControlFDs*4))
+
+	n, oobn, flags, _, err := c.uc.ReadMsgUnix(hdr[:], oob)
+
+	var fds []*os.File
+	closeFDs := func() {
+		for _, f := range fds {
+			if f != nil {
+				_ = f.Close()
+			}
+		}
+		fds = nil
 	}
-	if err := json.Unmarshal(frame.Payload, dst); err != nil {
-		return fmt.Errorf("%w: decode JSON for frame type 0x%02x: %v", ErrInvalidFrame, byte(frame.Type), err)
+
+	if oobn > 0 {
+		cmsgs, perr := syscall.ParseSocketControlMessage(oob[:oobn])
+		if perr != nil {
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, fmt.Errorf("%w: parse cmsg: %v", ErrInvalidFrame, perr)
+		}
+		for _, cm := range cmsgs {
+			if cm.Header.Level == syscall.SOL_SOCKET && cm.Header.Type == syscall.SCM_RIGHTS {
+				parsed, uerr := syscall.ParseUnixRights(&cm)
+				if uerr != nil {
+					closeFDs()
+					if err != nil {
+						return nil, nil, err
+					}
+					return nil, nil, fmt.Errorf("%w: parse unix rights: %v", ErrInvalidFrame, uerr)
+				}
+				for _, fd := range parsed {
+					syscall.CloseOnExec(fd)
+					fds = append(fds, os.NewFile(uintptr(fd), "helperwire-rx-fd"))
+				}
+			}
+		}
 	}
-	return nil
+
+	if err != nil {
+		closeFDs()
+		return nil, nil, err
+	}
+	if n == 0 {
+		closeFDs()
+		return nil, nil, io.EOF
+	}
+	if flags&syscall.MSG_CTRUNC != 0 {
+		closeFDs()
+		return nil, nil, ErrControlTruncated
+	}
+	if len(fds) > MaxControlFDs {
+		closeFDs()
+		return nil, nil, fmt.Errorf("%w: %d > %d", ErrTooManyFDs, len(fds), MaxControlFDs)
+	}
+
+	if n < FrameHeaderBytes {
+		if _, rerr := io.ReadFull(c.uc, hdr[n:]); rerr != nil {
+			closeFDs()
+			return nil, nil, rerr
+		}
+	}
+
+	length := binary.BigEndian.Uint32(hdr[:])
+	if length == 0 {
+		closeFDs()
+		return nil, nil, fmt.Errorf("%w: zero-length control frame", ErrInvalidFrame)
+	}
+	if int(length) > MaxControlFrameBytes {
+		closeFDs()
+		return nil, nil, fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, length, MaxControlFrameBytes)
+	}
+
+	raw := make([]byte, length)
+	if _, rerr := io.ReadFull(c.uc, raw); rerr != nil {
+		closeFDs()
+		return nil, nil, rerr
+	}
+	return raw, fds, nil
+}
+
+// RecvMessage reads one framed control message and unmarshals it into a Message.
+// Any received file descriptors are closed automatically if unmarshaling fails.
+func (c *Conn) RecvMessage() (Message, []*os.File, error) {
+	raw, fds, err := c.Recv()
+	if err != nil {
+		return Message{}, nil, err
+	}
+	var msg Message
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		for _, f := range fds {
+			if f != nil {
+				_ = f.Close()
+			}
+		}
+		return Message{}, nil, fmt.Errorf("%w: decode JSON: %v", ErrInvalidFrame, err)
+	}
+	return msg, fds, nil
 }
 
 func writeAll(w io.Writer, data []byte) error {
@@ -244,230 +470,4 @@ func writeAll(w io.Writer, data []byte) error {
 		data = data[n:]
 	}
 	return nil
-}
-
-// DualSocketListeners holds the per-helper private 0700 directory and bound
-// control + data Unix domain socket listeners awaiting the helper subprocess.
-type DualSocketListeners struct {
-	Dir      string
-	CtrlPath string
-	DataPath string
-	CtrlLn   net.Listener
-	DataLn   net.Listener
-
-	closeOnce sync.Once
-}
-
-// ListenDualSockets creates a private 0700 directory (preferring baseDir, then
-// XDG_RUNTIME_DIR, then os.TempDir(), falling back to /tmp when Unix socket
-// sun_path length limits would otherwise be exceeded) and binds separate
-// control (c.sock) and data (d.sock) Unix domain stream listeners.
-func ListenDualSockets(baseDir string) (*DualSocketListeners, error) {
-	dir, err := createSocketDir(baseDir)
-	if err != nil {
-		return nil, err
-	}
-	ctrlPath := filepath.Join(dir, "c.sock")
-	dataPath := filepath.Join(dir, "d.sock")
-
-	ctrlLn, err := net.Listen("unix", ctrlPath)
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return nil, fmt.Errorf("helperwire: listen ctrl unix socket %q: %w", ctrlPath, err)
-	}
-	_ = os.Chmod(ctrlPath, 0o600)
-
-	dataLn, err := net.Listen("unix", dataPath)
-	if err != nil {
-		_ = ctrlLn.Close()
-		_ = os.RemoveAll(dir)
-		return nil, fmt.Errorf("helperwire: listen data unix socket %q: %w", dataPath, err)
-	}
-	_ = os.Chmod(dataPath, 0o600)
-
-	return &DualSocketListeners{
-		Dir:      dir,
-		CtrlPath: ctrlPath,
-		DataPath: dataPath,
-		CtrlLn:   ctrlLn,
-		DataLn:   dataLn,
-	}, nil
-}
-
-func createSocketDir(baseDir string) (string, error) {
-	candidates := make([]string, 0, 4)
-	if b := strings.TrimSpace(baseDir); b != "" {
-		candidates = append(candidates, b)
-	}
-	if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
-		candidates = append(candidates, xdg)
-	}
-	if tmp := strings.TrimSpace(os.TempDir()); tmp != "" {
-		candidates = append(candidates, tmp)
-	}
-	candidates = append(candidates, "/tmp")
-
-	var lastErr error
-	for _, base := range candidates {
-		if err := os.MkdirAll(base, 0o700); err != nil {
-			lastErr = err
-			continue
-		}
-		dir, err := os.MkdirTemp(base, "goby-gpu-*")
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if len(filepath.Join(dir, "c.sock")) >= maxUnixSockPathBytes {
-			_ = os.RemoveAll(dir)
-			lastErr = fmt.Errorf("helperwire: unix socket path under %q exceeds %d bytes", base, maxUnixSockPathBytes)
-			continue
-		}
-		if err := os.Chmod(dir, 0o700); err != nil {
-			_ = os.RemoveAll(dir)
-			lastErr = err
-			continue
-		}
-		return dir, nil
-	}
-	if lastErr == nil {
-		lastErr = errors.New("helperwire: no writable directory for unix sockets")
-	}
-	return "", lastErr
-}
-
-// Accept waits for the helper subprocess to connect to both the control and
-// data Unix sockets, respecting ctx cancellation, and closes both listeners
-// immediately once both connections are accepted (or on error/cancellation).
-func (l *DualSocketListeners) Accept(ctx context.Context) (ctrlConn, dataConn net.Conn, err error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	type acceptRes struct {
-		conn net.Conn
-		err  error
-	}
-	ctrlCh := make(chan acceptRes, 1)
-	dataCh := make(chan acceptRes, 1)
-
-	go func() {
-		c, aerr := l.CtrlLn.Accept()
-		ctrlCh <- acceptRes{conn: c, err: aerr}
-	}()
-	go func() {
-		c, aerr := l.DataLn.Accept()
-		dataCh <- acceptRes{conn: c, err: aerr}
-	}()
-
-	var (
-		gotCtrl bool
-		gotData bool
-		firstErr error
-	)
-	for !gotCtrl || !gotData {
-		var cCh <-chan acceptRes
-		var dCh <-chan acceptRes
-		if !gotCtrl {
-			cCh = ctrlCh
-		}
-		if !gotData {
-			dCh = dataCh
-		}
-		select {
-		case res := <-cCh:
-			gotCtrl = true
-			if res.err != nil {
-				if firstErr == nil {
-					firstErr = res.err
-				}
-				l.Close()
-			} else {
-				ctrlConn = res.conn
-			}
-		case res := <-dCh:
-			gotData = true
-			if res.err != nil {
-				if firstErr == nil {
-					firstErr = res.err
-				}
-				l.Close()
-			} else {
-				dataConn = res.conn
-			}
-		case <-ctx.Done():
-			if firstErr == nil {
-				firstErr = ctx.Err()
-			}
-			l.Close()
-			// Drain both accept goroutines so none leak after closing listeners.
-			if !gotCtrl {
-				if res := <-ctrlCh; res.conn != nil {
-					_ = res.conn.Close()
-				}
-				gotCtrl = true
-			}
-			if !gotData {
-				if res := <-dataCh; res.conn != nil {
-					_ = res.conn.Close()
-				}
-				gotData = true
-			}
-		}
-	}
-
-	l.Close()
-
-	if firstErr != nil {
-		if ctrlConn != nil {
-			_ = ctrlConn.Close()
-		}
-		if dataConn != nil {
-			_ = dataConn.Close()
-		}
-		return nil, nil, firstErr
-	}
-	return ctrlConn, dataConn, nil
-}
-
-// Close closes both Unix domain socket listeners without removing Dir.
-func (l *DualSocketListeners) Close() {
-	l.closeOnce.Do(func() {
-		if l.CtrlLn != nil {
-			_ = l.CtrlLn.Close()
-		}
-		if l.DataLn != nil {
-			_ = l.DataLn.Close()
-		}
-	})
-}
-
-// Cleanup closes both listeners and removes the private socket directory.
-func (l *DualSocketListeners) Cleanup() {
-	l.Close()
-	if l.Dir != "" {
-		_ = os.RemoveAll(l.Dir)
-	}
-}
-
-// ParseSocketFlags extracts --ctrl-sock and --data-sock paths from argv.
-func ParseSocketFlags(args []string) (ctrlPath, dataPath string, err error) {
-	for i := 0; i < len(args); i++ {
-		switch {
-		case args[i] == FlagCtrlSock && i+1 < len(args):
-			ctrlPath = strings.TrimSpace(args[i+1])
-			i++
-		case strings.HasPrefix(args[i], FlagCtrlSock+"="):
-			ctrlPath = strings.TrimSpace(strings.TrimPrefix(args[i], FlagCtrlSock+"="))
-		case args[i] == FlagDataSock && i+1 < len(args):
-			dataPath = strings.TrimSpace(args[i+1])
-			i++
-		case strings.HasPrefix(args[i], FlagDataSock+"="):
-			dataPath = strings.TrimSpace(strings.TrimPrefix(args[i], FlagDataSock+"="))
-		}
-	}
-	if ctrlPath == "" || dataPath == "" {
-		return "", "", fmt.Errorf("helperwire: both %s and %s are required", FlagCtrlSock, FlagDataSock)
-	}
-	return ctrlPath, dataPath, nil
 }

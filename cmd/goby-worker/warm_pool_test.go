@@ -1,14 +1,12 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -70,90 +68,45 @@ func runTestWarmHelperProcess() int {
 		}
 	}
 
-	ctrlPath, dataPath, err := helperwire.ParseSocketFlags(os.Args[1:])
+	conn, err := helperwire.OpenInheritedConn()
 	if err != nil {
 		return 1
 	}
-	ctrlConn, err := net.Dial("unix", ctrlPath)
-	if err != nil {
+	defer conn.Close()
+
+	hello, initFDs, err := conn.RecvMessage()
+	for _, f := range initFDs {
+		_ = f.Close()
+	}
+	if err != nil || hello.Op != helperwire.OpHello {
 		return 2
 	}
-	defer ctrlConn.Close()
-	dataConn, err := net.Dial("unix", dataPath)
-	if err != nil {
-		return 2
-	}
-	defer dataConn.Close()
 
-	ctrlR := bufio.NewReaderSize(ctrlConn, 64*1024)
-	dataR := bufio.NewReaderSize(dataConn, 64*1024)
-
-	var ctrlMu, dataMu sync.Mutex
-	writeCtrlJSON := func(mt helperwire.MsgType, v any) error {
-		ctrlMu.Lock()
-		defer ctrlMu.Unlock()
-		return helperwire.WriteJSON(ctrlConn, mt, v)
-	}
-	writeCtrlFrame := func(mt helperwire.MsgType, p []byte) error {
-		ctrlMu.Lock()
-		defer ctrlMu.Unlock()
-		return helperwire.WriteFrame(ctrlConn, mt, p)
-	}
-	writeDataFrame := func(mt helperwire.MsgType, p []byte) error {
-		dataMu.Lock()
-		defer dataMu.Unlock()
-		return helperwire.WriteFrame(dataConn, mt, p)
-	}
-
-	helloFrame, err := helperwire.ReadFrame(ctrlR)
-	if err != nil || helloFrame.Type != helperwire.MsgHello {
-		return 2
-	}
-	var hello helperwire.HelloPayload
-	if err := helperwire.DecodeJSON(helloFrame, &hello); err != nil {
-		return 3
-	}
-
-	ready := helperwire.ReadyPayload{
+	if err := conn.Send(helperwire.Message{
+		Op:            helperwire.OpReady,
 		PID:           os.Getpid(),
 		HWBackend:     hello.HWBackend,
 		HWDevice:      hello.HWDevice,
 		HWContextWarm: true,
-		LibavVersion:  "test-warm-helper/1.0",
-	}
-	if err := writeCtrlJSON(helperwire.MsgReady, ready); err != nil {
+		LibavVersion:  "test-warm-helper/2.0",
+		SupportedJobs: []string{helperwire.JobKindTranscode},
+	}); err != nil {
 		return 4
 	}
 
 	type inMsg struct {
-		frame helperwire.Frame
-		err   error
+		msg helperwire.Message
+		fds []*os.File
+		err error
 	}
 	ctrlCh := make(chan inMsg, 64)
 	go func() {
 		for {
-			f, rerr := helperwire.ReadFrame(ctrlR)
-			ctrlCh <- inMsg{frame: f, err: rerr}
+			m, rxFDs, rerr := conn.RecvMessage()
+			ctrlCh <- inMsg{msg: m, fds: rxFDs, err: rerr}
 			if rerr != nil {
 				close(ctrlCh)
 				return
-			}
-		}
-	}()
-
-	var pauseData atomic.Bool
-	dataEOFCh := make(chan struct{}, 64)
-	go func() {
-		for {
-			for pauseData.Load() {
-				time.Sleep(10 * time.Millisecond)
-			}
-			f, rerr := helperwire.ReadFrame(dataR)
-			if rerr != nil {
-				return
-			}
-			if f.Type == helperwire.MsgInputEOF {
-				dataEOFCh <- struct{}{}
 			}
 		}
 	}()
@@ -171,24 +124,61 @@ func runTestWarmHelperProcess() int {
 		_ = f.Close()
 	}
 
-	for msg := range ctrlCh {
-		if msg.err != nil {
+	closeAll := func(fds []*os.File) {
+		for _, f := range fds {
+			if f != nil {
+				_ = f.Close()
+			}
+		}
+	}
+
+	for item := range ctrlCh {
+		if item.err != nil {
+			closeAll(item.fds)
 			return 0
 		}
-		switch msg.frame.Type {
-		case helperwire.MsgShutdown:
+		switch item.msg.Op {
+		case helperwire.OpShutdown:
+			closeAll(item.fds)
 			return 0
-		case helperwire.MsgPing:
-			if err := writeCtrlFrame(helperwire.MsgPong, nil); err != nil {
+		case helperwire.OpPing:
+			closeAll(item.fds)
+			if err := conn.Send(helperwire.Message{Op: helperwire.OpPong}); err != nil {
 				return 5
 			}
-		case helperwire.MsgJobCancel:
+		case helperwire.OpCancel:
+			closeAll(item.fds)
 			// Safe no-op if a stale frame arrives after a job already completed.
-		case helperwire.MsgJobStart:
+		case helperwire.OpRun:
+			var inFD, outFD *os.File
+			for i, role := range item.msg.FDs {
+				if i >= len(item.fds) {
+					break
+				}
+				switch role {
+				case helperwire.FDRoleIn:
+					inFD = item.fds[i]
+				case helperwire.FDRoleOut:
+					outFD = item.fds[i]
+				}
+			}
+			closeJobFDs := func() {
+				if inFD != nil {
+					_ = inFD.Close()
+					inFD = nil
+				}
+				if outFD != nil {
+					_ = outFD.Close()
+					outFD = nil
+				}
+			}
+
 			var job helperwire.JobStartPayload
-			if err := helperwire.DecodeJSON(msg.frame, &job); err != nil {
-				_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-				_ = writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{
+			if err := json.Unmarshal(item.msg.Spec, &job); err != nil {
+				closeJobFDs()
+				_ = conn.Send(helperwire.Message{
+					Op:      helperwire.OpErr,
+					ID:      item.msg.ID,
 					Code:    "invalid_job",
 					Message: err.Error(),
 				})
@@ -198,11 +188,10 @@ func runTestWarmHelperProcess() int {
 
 			switch {
 			case strings.HasPrefix(job.JobID, "unsupported-"):
-				if job.InputMode == inputModeDemuxStream {
-					<-dataEOFCh
-				}
-				_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-				if err := writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{
+				closeJobFDs()
+				if err := conn.Send(helperwire.Message{
+					Op:         helperwire.OpErr,
+					ID:         item.msg.ID,
 					JobID:      job.JobID,
 					Code:       "unsupported",
 					Message:    "requested pipeline not supported by helper",
@@ -214,63 +203,83 @@ func runTestWarmHelperProcess() int {
 			case strings.HasPrefix(job.JobID, "crash-"):
 				// Emit an init chunk then crash abruptly mid-job.
 				initSeg, _, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 1, 4000)
-				if err == nil {
-					_ = writeDataFrame(helperwire.MsgOutputChunk, initSeg)
+				if err == nil && outFD != nil {
+					_, _ = outFD.Write(initSeg)
 				}
+				closeJobFDs()
 				return 42
 
 			case strings.HasPrefix(job.JobID, "stall-stdin-"):
-				// Emit init + frag[0] so ExecuteWindow enters streaming, then stop
-				// draining data socket (filling OS socket buffer) while flooding output
-				// and ignoring ctrl cancels to simulate a wedged helper until SIGKILL.
-				pauseData.Store(true)
+				// Emit init + frag[0] so ExecuteWindow enters streaming, then leave
+				// inFD unread (filling OS pipe buffer) while flooding output and
+				// ignoring ctrl cancels to simulate a wedged helper until SIGKILL.
 				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 2, 4000)
 				if err != nil {
+					closeJobFDs()
 					return 15
 				}
-				if err := writeDataFrame(helperwire.MsgOutputChunk, initSeg); err != nil {
-					return 16
-				}
-				if err := writeDataFrame(helperwire.MsgOutputChunk, frags[0]); err != nil {
-					return 17
+				if outFD != nil {
+					if _, err := outFD.Write(initSeg); err != nil {
+						return 16
+					}
+					if _, err := outFD.Write(frags[0]); err != nil {
+						return 17
+					}
 				}
 				flood := make([]byte, 16*1024)
 				// Valid 16 KiB MP4 'free' box so the CMAF parser stays alive while data floods.
 				flood[2] = 0x40
 				copy(flood[4:8], "free")
 				for {
-					if err := writeDataFrame(helperwire.MsgOutputChunk, flood); err != nil {
-						return 18
+					if outFD != nil {
+						_, _ = outFD.Write(flood)
 					}
 					time.Sleep(5 * time.Millisecond)
 				}
 
 			case strings.HasPrefix(job.JobID, "flood-stdout-cancel-"):
-				// Continuously flood data output while still observing ctrl cancel,
-				// verifying handleCancel drains data frames so output never stalls.
+				// Drain input concurrently and continuously flood output while still
+				// observing ctrl cancel, verifying fast cancel keeps helper warm.
+				if inFD != nil {
+					inCopy := inFD
+					inFD = nil
+					go func() {
+						_, _ = io.Copy(io.Discard, inCopy)
+						_ = inCopy.Close()
+					}()
+				}
 				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 3, 4000)
 				if err != nil {
+					closeJobFDs()
 					return 19
 				}
-				if err := writeDataFrame(helperwire.MsgOutputChunk, initSeg); err != nil {
-					return 20
-				}
-				if err := writeDataFrame(helperwire.MsgOutputChunk, frags[0]); err != nil {
-					return 21
+				if outFD != nil {
+					if _, err := outFD.Write(initSeg); err != nil {
+						closeJobFDs()
+						return 20
+					}
+					if _, err := outFD.Write(frags[0]); err != nil {
+						closeJobFDs()
+						return 21
+					}
 				}
 				canceled := false
+				pipeBroken := false
 				sent := int64(1)
 				for !canceled {
 					for !canceled {
 						select {
 						case m, ok := <-ctrlCh:
+							closeAll(m.fds)
 							if !ok || m.err != nil {
+								closeJobFDs()
 								return 0
 							}
-							switch m.frame.Type {
-							case helperwire.MsgJobCancel:
+							switch m.msg.Op {
+							case helperwire.OpCancel:
 								canceled = true
-							case helperwire.MsgShutdown:
+							case helperwire.OpShutdown:
+								closeJobFDs()
 								return 0
 							}
 						default:
@@ -281,19 +290,19 @@ func runTestWarmHelperProcess() int {
 					if canceled {
 						break
 					}
-					if err := writeDataFrame(helperwire.MsgOutputChunk, frags[1]); err != nil {
-						return 22
+					if !pipeBroken && outFD != nil {
+						if _, err := outFD.Write(frags[1]); err != nil {
+							pipeBroken = true
+						} else {
+							sent++
+						}
 					}
-					sent++
 					time.Sleep(2 * time.Millisecond)
 				}
-				if job.InputMode == inputModeDemuxStream {
-					<-dataEOFCh
-				}
-				if err := writeDataFrame(helperwire.MsgOutputChunk, nil); err != nil {
-					return 22
-				}
-				if err := writeCtrlJSON(helperwire.MsgJobDone, helperwire.JobDonePayload{
+				closeJobFDs()
+				if err := conn.Send(helperwire.Message{
+					Op:       helperwire.OpDone,
+					ID:       item.msg.ID,
 					JobID:    job.JobID,
 					Canceled: true,
 					Frames:   sent,
@@ -302,24 +311,39 @@ func runTestWarmHelperProcess() int {
 				}
 
 			case strings.HasPrefix(job.JobID, "stream-cancel-"):
+				if inFD != nil {
+					inCopy := inFD
+					inFD = nil
+					go func() {
+						_, _ = io.Copy(io.Discard, inCopy)
+						_ = inCopy.Close()
+					}()
+				}
 				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 20, 4000)
 				if err != nil {
-					_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-					_ = writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{
+					closeJobFDs()
+					_ = conn.Send(helperwire.Message{
+						Op:      helperwire.OpErr,
+						ID:      item.msg.ID,
 						JobID:   job.JobID,
 						Code:    "synth_error",
 						Message: err.Error(),
 					})
 					continue
 				}
-				if err := writeDataFrame(helperwire.MsgOutputChunk, initSeg); err != nil {
-					return 7
-				}
-				if err := writeDataFrame(helperwire.MsgOutputChunk, frags[0]); err != nil {
-					return 8
+				if outFD != nil {
+					if _, err := outFD.Write(initSeg); err != nil {
+						closeJobFDs()
+						return 7
+					}
+					if _, err := outFD.Write(frags[0]); err != nil {
+						closeJobFDs()
+						return 8
+					}
 				}
 
 				canceled := false
+				pipeBroken := false
 				sent := int64(1)
 				for i := 1; i < len(frags) && !canceled; i++ {
 					timer := time.NewTimer(25 * time.Millisecond)
@@ -327,17 +351,20 @@ func runTestWarmHelperProcess() int {
 					for {
 						select {
 						case m, ok := <-ctrlCh:
+							closeAll(m.fds)
 							if !ok || m.err != nil {
 								timer.Stop()
+								closeJobFDs()
 								return 0
 							}
-							if m.frame.Type == helperwire.MsgJobCancel {
+							if m.msg.Op == helperwire.OpCancel {
 								timer.Stop()
 								canceled = true
 								break waitTick
 							}
-							if m.frame.Type == helperwire.MsgShutdown {
+							if m.msg.Op == helperwire.OpShutdown {
 								timer.Stop()
+								closeJobFDs()
 								return 0
 							}
 						case <-timer.C:
@@ -347,19 +374,19 @@ func runTestWarmHelperProcess() int {
 					if canceled {
 						break
 					}
-					if err := writeDataFrame(helperwire.MsgOutputChunk, frags[i]); err != nil {
-						return 9
+					if !pipeBroken && outFD != nil {
+						if _, err := outFD.Write(frags[i]); err != nil {
+							pipeBroken = true
+						} else {
+							sent++
+						}
 					}
-					sent++
 				}
 
-				if job.InputMode == inputModeDemuxStream {
-					<-dataEOFCh
-				}
-				if err := writeDataFrame(helperwire.MsgOutputChunk, nil); err != nil {
-					return 9
-				}
-				if err := writeCtrlJSON(helperwire.MsgJobDone, helperwire.JobDonePayload{
+				closeJobFDs()
+				if err := conn.Send(helperwire.Message{
+					Op:       helperwire.OpDone,
+					ID:       item.msg.ID,
 					JobID:    job.JobID,
 					Canceled: canceled,
 					Frames:   sent,
@@ -368,24 +395,35 @@ func runTestWarmHelperProcess() int {
 				}
 
 			default:
-				// Consume demux_stream input until EOF (or cancel).
 				canceled := false
-				if job.InputMode == inputModeDemuxStream {
+				if inFD != nil {
+					inDone := make(chan struct{})
+					inCopy := inFD
+					inFD = nil
+					go func() {
+						_, _ = io.Copy(io.Discard, inCopy)
+						_ = inCopy.Close()
+						close(inDone)
+					}()
 					select {
-					case <-dataEOFCh:
+					case <-inDone:
 					case m, ok := <-ctrlCh:
-						if !ok || m.err != nil || m.frame.Type == helperwire.MsgShutdown {
+						closeAll(m.fds)
+						if !ok || m.err != nil || m.msg.Op == helperwire.OpShutdown {
+							closeJobFDs()
 							return 0
 						}
-						if m.frame.Type == helperwire.MsgJobCancel {
+						if m.msg.Op == helperwire.OpCancel {
 							canceled = true
-							<-dataEOFCh
+							<-inDone
 						}
 					}
 				}
 				if canceled {
-					_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-					if err := writeCtrlJSON(helperwire.MsgJobDone, helperwire.JobDonePayload{
+					closeJobFDs()
+					if err := conn.Send(helperwire.Message{
+						Op:       helperwire.OpDone,
+						ID:       item.msg.ID,
 						JobID:    job.JobID,
 						Canceled: true,
 					}); err != nil {
@@ -396,32 +434,40 @@ func runTestWarmHelperProcess() int {
 
 				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 3, 4000)
 				if err != nil {
-					_ = writeDataFrame(helperwire.MsgOutputChunk, nil)
-					_ = writeCtrlJSON(helperwire.MsgJobError, helperwire.JobErrorPayload{
+					closeJobFDs()
+					_ = conn.Send(helperwire.Message{
+						Op:      helperwire.OpErr,
+						ID:      item.msg.ID,
 						JobID:   job.JobID,
 						Code:    "synth_error",
 						Message: err.Error(),
 					})
 					continue
 				}
-				if err := writeDataFrame(helperwire.MsgOutputChunk, initSeg); err != nil {
-					return 12
-				}
-				for _, frag := range frags {
-					if err := writeDataFrame(helperwire.MsgOutputChunk, frag); err != nil {
-						return 13
+				if outFD != nil {
+					if _, err := outFD.Write(initSeg); err != nil {
+						closeJobFDs()
+						return 12
+					}
+					for _, frag := range frags {
+						if _, err := outFD.Write(frag); err != nil {
+							closeJobFDs()
+							return 13
+						}
 					}
 				}
-				if err := writeDataFrame(helperwire.MsgOutputChunk, nil); err != nil {
-					return 13
-				}
-				if err := writeCtrlJSON(helperwire.MsgJobDone, helperwire.JobDonePayload{
+				closeJobFDs()
+				if err := conn.Send(helperwire.Message{
+					Op:     helperwire.OpDone,
+					ID:     item.msg.ID,
 					JobID:  job.JobID,
 					Frames: int64(len(frags)),
 				}); err != nil {
 					return 14
 				}
 			}
+		default:
+			closeAll(item.fds)
 		}
 	}
 	return 0

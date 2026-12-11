@@ -1,266 +1,434 @@
 package helperwire
 
 import (
-	"bufio"
 	"bytes"
-	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
-	"time"
 )
 
-func TestFrameRoundTripBinaryAndJSON(t *testing.T) {
-	var buf bytes.Buffer
-	bw := bufio.NewWriter(&buf)
+const envTestHelperwireChild = "GO_WANT_HELPERWIRE_CHILD"
 
-	if err := WriteJSON(bw, MsgHello, HelloPayload{
-		HWBackend: "vaapi",
-		HWDevice:  "/dev/dri/renderD128",
-		CacheDir:  "/tmp/goby-gpu-cache",
+func TestHelperwireInheritedChildSubprocess(t *testing.T) {
+	if os.Getenv(envTestHelperwireChild) != "1" {
+		return
+	}
+	conn, err := OpenInheritedConn()
+	if err != nil {
+		os.Exit(10)
+	}
+	defer conn.Close()
+
+	msg, fds, err := conn.RecvMessage()
+	if err != nil || msg.Op != OpRun || len(fds) != 2 {
+		os.Exit(11)
+	}
+	defer fds[0].Close()
+	defer fds[1].Close()
+
+	// Verify FD_CLOEXEC is set on received descriptors.
+	for _, f := range fds {
+		flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), syscall.F_GETFD, 0)
+		if errno != 0 || flags&syscall.FD_CLOEXEC == 0 {
+			os.Exit(12)
+		}
+	}
+
+	// Read via pread (ReadAt) on fd[0] and write transformed bytes to pipe fd[1].
+	buf := make([]byte, 16)
+	n, err := fds[0].ReadAt(buf, 6)
+	if err != nil && !errors.Is(err, io.EOF) {
+		os.Exit(13)
+	}
+	if _, err := fds[1].Write(append([]byte("ECHO:"), buf[:n]...)); err != nil {
+		os.Exit(14)
+	}
+	_ = fds[1].Close()
+
+	if err := conn.Send(Message{
+		Op:     OpDone,
+		ID:     msg.ID,
+		JobID:  "child-job-1",
+		Frames: 1,
+		Result: json.RawMessage(`{"bytes":` + string(rune('0'+n)) + `}`),
 	}); err != nil {
-		t.Fatalf("WriteJSON hello: %v", err)
+		os.Exit(15)
 	}
-	if err := WriteFrame(bw, MsgInputChunk, []byte{0x00, 0x01, 0x02, 0xFF}); err != nil {
-		t.Fatalf("WriteFrame chunk: %v", err)
-	}
-	if err := WriteFrame(bw, MsgInputEOF, nil); err != nil {
-		t.Fatalf("WriteFrame eof: %v", err)
-	}
-	if err := WriteJSON(bw, MsgJobDone, JobDonePayload{JobID: "j1", EncodeMS: 145, Frames: 96}); err != nil {
-		t.Fatalf("WriteJSON done: %v", err)
-	}
-
-	r := bytes.NewReader(buf.Bytes())
-
-	f1, err := ReadFrame(r)
-	if err != nil || f1.Type != MsgHello {
-		t.Fatalf("read hello: frame=%+v err=%v", f1, err)
-	}
-	var hello HelloPayload
-	if err := DecodeJSON(f1, &hello); err != nil {
-		t.Fatalf("DecodeJSON hello: %v", err)
-	}
-	if hello.HWBackend != "vaapi" || hello.HWDevice != "/dev/dri/renderD128" {
-		t.Fatalf("unexpected hello: %+v", hello)
-	}
-
-	f2, err := ReadFrame(r)
-	if err != nil || f2.Type != MsgInputChunk || !bytes.Equal(f2.Payload, []byte{0x00, 0x01, 0x02, 0xFF}) {
-		t.Fatalf("unexpected chunk frame: %+v err=%v", f2, err)
-	}
-
-	f3, err := ReadFrame(r)
-	if err != nil || f3.Type != MsgInputEOF || len(f3.Payload) != 0 {
-		t.Fatalf("unexpected eof frame: %+v err=%v", f3, err)
-	}
-
-	f4, err := ReadFrame(r)
-	if err != nil || f4.Type != MsgJobDone {
-		t.Fatalf("read done: %+v err=%v", f4, err)
-	}
-	var done JobDonePayload
-	if err := DecodeJSON(f4, &done); err != nil || done.JobID != "j1" || done.EncodeMS != 145 || done.Frames != 96 {
-		t.Fatalf("unexpected done: %+v err=%v", done, err)
-	}
-
-	if _, err := ReadFrame(r); !errors.Is(err, io.EOF) {
-		t.Fatalf("expected io.EOF at end of stream, got %v", err)
-	}
+	os.Exit(0)
 }
 
-func TestFrameSizeLimitRejected(t *testing.T) {
-	if MaxPayloadBytes != 64<<20 {
-		t.Fatalf("MaxPayloadBytes = %d, want %d (64 MiB)", MaxPayloadBytes, 64<<20)
-	}
-
-	var buf bytes.Buffer
-	oversize := make([]byte, MaxPayloadBytes+1)
-	if err := WriteFrame(&buf, MsgOutputChunk, oversize); !errors.Is(err, ErrFrameTooLarge) {
-		t.Fatalf("expected ErrFrameTooLarge on write, got %v", err)
-	}
-
-	// Wire header advertising MaxPayloadBytes+1 must be rejected before allocating.
-	var badHdr [FrameHeaderBytes]byte
-	badHdr[0] = byte(MsgOutputChunk)
-	binary.BigEndian.PutUint32(badHdr[1:5], uint32(MaxPayloadBytes+1))
-	if _, err := ReadFrame(bytes.NewReader(badHdr[:])); !errors.Is(err, ErrFrameTooLarge) {
-		t.Fatalf("expected ErrFrameTooLarge on read, got %v", err)
-	}
-}
-
-func TestMessageChannelClassification(t *testing.T) {
-	ctrlMsgs := []MsgType{
-		MsgHello, MsgReady, MsgJobStart, MsgJobCancel,
-		MsgJobDone, MsgJobError, MsgPing, MsgPong, MsgShutdown,
-	}
-	for _, m := range ctrlMsgs {
-		if !IsControlMessage(m) || IsDataMessage(m) {
-			t.Fatalf("message 0x%02x must be control-only", byte(m))
-		}
-	}
-	dataMsgs := []MsgType{MsgInputChunk, MsgInputEOF, MsgOutputChunk}
-	for _, m := range dataMsgs {
-		if !IsDataMessage(m) || IsControlMessage(m) {
-			t.Fatalf("message 0x%02x must be data-only", byte(m))
-		}
-	}
-}
-
-func TestDualSocketRoundTripAndInstantCancelUnderBulkData(t *testing.T) {
-	listeners, err := ListenDualSockets("")
+func TestSocketPairTaggedEnvelopeRoundTrip(t *testing.T) {
+	parent, childFile, err := NewSocketPair()
 	if err != nil {
-		t.Fatalf("ListenDualSockets: %v", err)
+		t.Fatalf("NewSocketPair: %v", err)
 	}
-	defer listeners.Cleanup()
-
-	info, err := os.Stat(listeners.Dir)
+	defer parent.Close()
+	childFD, err := syscall.Dup(int(childFile.Fd()))
 	if err != nil {
-		t.Fatalf("stat socket dir: %v", err)
+		_ = childFile.Close()
+		t.Fatalf("Dup: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("socket dir perm = %04o, want 0700", perm)
-	}
-
-	parsedCtrl, parsedData, err := ParseSocketFlags([]string{
-		"--other", "x", FlagCtrlSock, listeners.CtrlPath, FlagDataSock + "=" + listeners.DataPath,
-	})
-	if err != nil || parsedCtrl != listeners.CtrlPath || parsedData != listeners.DataPath {
-		t.Fatalf("ParseSocketFlags = (%q, %q, %v), want (%q, %q, nil)",
-			parsedCtrl, parsedData, err, listeners.CtrlPath, listeners.DataPath)
-	}
-
-	type peerConns struct {
-		ctrl net.Conn
-		data net.Conn
-		err  error
-	}
-	peerCh := make(chan peerConns, 1)
-	go func() {
-		cc, derr := net.Dial("unix", listeners.CtrlPath)
-		if derr != nil {
-			peerCh <- peerConns{err: derr}
-			return
-		}
-		dc, derr := net.Dial("unix", listeners.DataPath)
-		if derr != nil {
-			_ = cc.Close()
-			peerCh <- peerConns{err: derr}
-			return
-		}
-		peerCh <- peerConns{ctrl: cc, data: dc}
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	hostCtrl, hostData, err := listeners.Accept(ctx)
+	_ = childFile.Close()
+	child, err := OpenFDConn(childFD)
 	if err != nil {
-		t.Fatalf("Accept: %v", err)
+		t.Fatalf("OpenFDConn(dup): %v", err)
 	}
-	defer hostCtrl.Close()
-	defer hostData.Close()
+	defer child.Close()
 
-	peer := <-peerCh
-	if peer.err != nil {
-		t.Fatalf("peer dial: %v", peer.err)
-	}
-	defer peer.ctrl.Close()
-	defer peer.data.Close()
-
-	// 1. Round-trip Hello + JobStart with StreamKey & VAAPIVulkanReverseHWMap on control socket.
-	wantHello := HelloPayload{
+	// 1. Hello
+	wantHello := Message{
+		Op:                      OpHello,
+		Lane:                    LaneInteractive,
 		HWBackend:               "vaapi",
 		HWDevice:                "/dev/dri/renderD128",
-		CacheDir:                "/tmp/cache",
+		CacheDir:                "/tmp/goby-gpu-cache",
 		VAAPIVulkanReverseHWMap: true,
 	}
-	if err := WriteJSON(hostCtrl, MsgHello, wantHello); err != nil {
-		t.Fatalf("write hello: %v", err)
+	if err := parent.Send(wantHello); err != nil {
+		t.Fatalf("Send hello: %v", err)
 	}
-	fHello, err := ReadFrame(peer.ctrl)
-	if err != nil || fHello.Type != MsgHello {
-		t.Fatalf("read hello: %+v err=%v", fHello, err)
+	rawHello, fds, err := child.Recv()
+	if err != nil || len(fds) != 0 {
+		t.Fatalf("Recv hello: fds=%d err=%v", len(fds), err)
 	}
-	var gotHello HelloPayload
-	if err := DecodeJSON(fHello, &gotHello); err != nil || gotHello != wantHello {
-		t.Fatalf("got hello %+v, want %+v (err=%v)", gotHello, wantHello, err)
+	if !strings.Contains(string(rawHello), `"op":"hello"`) || !strings.Contains(string(rawHello), `"lane":"interactive"`) {
+		t.Fatalf("unexpected raw hello JSON: %s", string(rawHello))
 	}
-
-	wantJob := JobStartPayload{
-		JobID:                   "job-dual-1",
-		StreamKey:               "asset:42:rev:1:prof:h264_1080p:track:video",
-		Mode:                    "window_cmaf",
-		InputMode:               "demux_stream",
-		VideoStreamIndex:        0,
-		AudioStreamIndex:        -1,
-		VAAPIVulkanReverseHWMap: true,
+	var gotHello Message
+	if err := json.Unmarshal(rawHello, &gotHello); err != nil {
+		t.Fatalf("unmarshal hello: %v", err)
 	}
-	if err := WriteJSON(hostCtrl, MsgJobStart, wantJob); err != nil {
-		t.Fatalf("write job start: %v", err)
-	}
-	fJob, err := ReadFrame(peer.ctrl)
-	if err != nil || fJob.Type != MsgJobStart {
-		t.Fatalf("read job start: %+v err=%v", fJob, err)
-	}
-	var gotJob JobStartPayload
-	if err := DecodeJSON(fJob, &gotJob); err != nil || gotJob != wantJob {
-		t.Fatalf("got job %+v, want %+v (err=%v)", gotJob, wantJob, err)
+	if gotHello.Op != OpHello || gotHello.Lane != LaneInteractive ||
+		gotHello.HWBackend != "vaapi" || gotHello.HWDevice != "/dev/dri/renderD128" ||
+		!gotHello.VAAPIVulkanReverseHWMap {
+		t.Fatalf("got hello %+v, want %+v", gotHello, wantHello)
 	}
 
-	// 2. Flood the data socket WITHOUT reading on the peer side so hostData writes
-	// hit kernel socket backpressure, and verify MsgJobCancel on hostCtrl still
-	// arrives on peer.ctrl instantaneously (< 100ms) with zero head-of-line blocking!
-	bulkChunk := bytes.Repeat([]byte{0xAB}, 64<<10)
-	stopBulk := make(chan struct{})
-	bulkDone := make(chan struct{})
+	// 2. Ready
+	wantReady := Message{
+		Op:            OpReady,
+		PID:           4242,
+		HWBackend:     "vaapi",
+		HWDevice:      "/dev/dri/renderD128",
+		HWContextWarm: true,
+		LibavVersion:  "libavcodec 61.19",
+		SupportedJobs: []string{JobKindTranscode, JobKindProbe, JobKindBuildBIF},
+	}
+	if err := child.Send(wantReady); err != nil {
+		t.Fatalf("Send ready: %v", err)
+	}
+	gotReadyMsg, fds, err := parent.RecvMessage()
+	if err != nil || len(fds) != 0 {
+		t.Fatalf("RecvMessage ready: fds=%d err=%v", len(fds), err)
+	}
+	gotReady := gotReadyMsg.ReadyPayload()
+	if gotReady.PID != 4242 || !gotReady.HWContextWarm || len(gotReady.SupportedJobs) != 3 {
+		t.Fatalf("unexpected ready payload: %+v", gotReady)
+	}
+
+	// 3. Run + Cancel + Done + Err + Ping/Pong + Shutdown
+	specJSON, err := json.Marshal(JobStartPayload{
+		JobID:            "j-1",
+		StreamKey:        "a1:r1:h264:video",
+		Mode:             "window_cmaf",
+		InputMode:        "local_file",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+	})
+	if err != nil {
+		t.Fatalf("marshal spec: %v", err)
+	}
+	if err := parent.Send(Message{
+		Op:   OpRun,
+		ID:   7,
+		Kind: JobKindTranscode,
+		FDs:  []string{FDRoleIn, FDRoleOut},
+		Spec: specJSON,
+	}); err != nil {
+		t.Fatalf("Send run: %v", err)
+	}
+	gotRun, _, err := child.RecvMessage()
+	if err != nil || gotRun.Op != OpRun || gotRun.ID != 7 || gotRun.Kind != JobKindTranscode || len(gotRun.FDs) != 2 {
+		t.Fatalf("unexpected run msg: %+v err=%v", gotRun, err)
+	}
+	var decodedSpec JobStartPayload
+	if err := json.Unmarshal(gotRun.Spec, &decodedSpec); err != nil || decodedSpec.JobID != "j-1" {
+		t.Fatalf("unexpected run spec: %+v err=%v", decodedSpec, err)
+	}
+
+	if err := parent.Send(Message{Op: OpCancel, ID: 7}); err != nil {
+		t.Fatalf("Send cancel: %v", err)
+	}
+	gotCancel, _, err := child.RecvMessage()
+	if err != nil || gotCancel.Op != OpCancel || gotCancel.ID != 7 {
+		t.Fatalf("unexpected cancel: %+v err=%v", gotCancel, err)
+	}
+
+	if err := child.Send(Message{Op: OpDone, ID: 7, JobID: "j-1", Canceled: true, EncodeMS: 12, Frames: 5, Result: json.RawMessage(`{"ok":true}`)}); err != nil {
+		t.Fatalf("Send done: %v", err)
+	}
+	gotDone, _, err := parent.RecvMessage()
+	if err != nil || gotDone.Op != OpDone || !gotDone.Canceled || gotDone.Frames != 5 || string(gotDone.Result) != `{"ok":true}` {
+		t.Fatalf("unexpected done: %+v err=%v", gotDone, err)
+	}
+
+	if err := child.Send(Message{Op: OpErr, ID: 8, JobID: "j-2", Code: "unsupported", Message: "nope", FallbackOK: true}); err != nil {
+		t.Fatalf("Send err: %v", err)
+	}
+	gotErr, _, err := parent.RecvMessage()
+	if err != nil || gotErr.Op != OpErr || !gotErr.FallbackOK || gotErr.Code != "unsupported" {
+		t.Fatalf("unexpected err msg: %+v err=%v", gotErr, err)
+	}
+
+	if err := parent.Send(Message{Op: OpPing}); err != nil {
+		t.Fatalf("Send ping: %v", err)
+	}
+	gotPing, _, err := child.RecvMessage()
+	if err != nil || gotPing.Op != OpPing {
+		t.Fatalf("unexpected ping: %+v err=%v", gotPing, err)
+	}
+	if err := child.Send(Message{Op: OpPong}); err != nil {
+		t.Fatalf("Send pong: %v", err)
+	}
+	gotPong, _, err := parent.RecvMessage()
+	if err != nil || gotPong.Op != OpPong {
+		t.Fatalf("unexpected pong: %+v err=%v", gotPong, err)
+	}
+
+	if err := parent.Send(Message{Op: OpShutdown}); err != nil {
+		t.Fatalf("Send shutdown: %v", err)
+	}
+	gotShutdown, _, err := child.RecvMessage()
+	if err != nil || gotShutdown.Op != OpShutdown {
+		t.Fatalf("unexpected shutdown: %+v err=%v", gotShutdown, err)
+	}
+}
+
+func TestSendRecvSCMRightsFileAndPipes(t *testing.T) {
+	parent, childFile, err := NewSocketPair()
+	if err != nil {
+		t.Fatalf("NewSocketPair: %v", err)
+	}
+	defer parent.Close()
+	childFD, err := syscall.Dup(int(childFile.Fd()))
+	if err != nil {
+		_ = childFile.Close()
+		t.Fatalf("Dup: %v", err)
+	}
+	_ = childFile.Close()
+	child, err := OpenFDConn(childFD)
+	if err != nil {
+		t.Fatalf("OpenFDConn: %v", err)
+	}
+	defer child.Close()
+
+	// 1 FD: read-only file passed for pread.
+	tmpFile := filepath.Join(t.TempDir(), "media.bin")
+	content := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	if err := os.WriteFile(tmpFile, content, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	roFile, err := os.Open(tmpFile)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer roFile.Close()
+
+	if err := parent.Send(Message{Op: OpRun, ID: 1, Kind: JobKindProbe, FDs: []string{FDRoleIn}}, roFile); err != nil {
+		t.Fatalf("Send 1 fd: %v", err)
+	}
+	msg1, fds1, err := child.RecvMessage()
+	if err != nil || msg1.ID != 1 || len(fds1) != 1 {
+		t.Fatalf("Recv 1 fd: msg=%+v fds=%d err=%v", msg1, len(fds1), err)
+	}
+	defer fds1[0].Close()
+
+	assertFDCloseOnExec(t, fds1[0])
+	buf := make([]byte, 10)
+	n, err := fds1[0].ReadAt(buf, 10)
+	if err != nil || n != 10 || string(buf) != "ABCDEFGHIJ" {
+		t.Fatalf("ReadAt on received fd = (%q, %v), want ABCDEFGHIJ", string(buf[:n]), err)
+	}
+
+	// 2 FDs: os.Pipe streaming in + out.
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("in Pipe: %v", err)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		t.Fatalf("out Pipe: %v", err)
+	}
+
+	if err := parent.Send(Message{Op: OpRun, ID: 2, Kind: JobKindTranscode, FDs: []string{FDRoleIn, FDRoleOut}}, inR, outW); err != nil {
+		t.Fatalf("Send 2 fds: %v", err)
+	}
+	_ = inR.Close()
+	_ = outW.Close()
+
+	msg2, fds2, err := child.RecvMessage()
+	if err != nil || msg2.ID != 2 || len(fds2) != 2 {
+		t.Fatalf("Recv 2 fds: msg=%+v fds=%d err=%v", msg2, len(fds2), err)
+	}
+	defer fds2[0].Close()
+	defer fds2[1].Close()
+
+	assertFDCloseOnExec(t, fds2[0])
+	assertFDCloseOnExec(t, fds2[1])
+
 	go func() {
-		defer close(bulkDone)
-		for i := 0; i < 256; i++ {
-			select {
-			case <-stopBulk:
-				return
-			default:
-			}
-			if err := WriteFrame(hostData, MsgInputChunk, bulkChunk); err != nil {
-				return
-			}
-		}
+		_, _ = inW.Write([]byte("stream-payload"))
+		_ = inW.Close()
 	}()
+	inData, err := io.ReadAll(fds2[0])
+	if err != nil || string(inData) != "stream-payload" {
+		t.Fatalf("child read in pipe = (%q, %v)", string(inData), err)
+	}
+	if _, err := fds2[1].Write([]byte("encoded-cmaf")); err != nil {
+		t.Fatalf("child write out pipe: %v", err)
+	}
+	_ = fds2[1].Close()
 
-	// Give the bulk writer a brief moment to fill the data socket buffer.
-	time.Sleep(25 * time.Millisecond)
+	outData, err := io.ReadAll(outR)
+	_ = outR.Close()
+	if err != nil || string(outData) != "encoded-cmaf" {
+		t.Fatalf("parent read out pipe = (%q, %v)", string(outData), err)
+	}
+}
 
-	cancelSentAt := time.Now()
-	if err := WriteFrame(hostCtrl, MsgJobCancel, nil); err != nil {
-		t.Fatalf("WriteFrame MsgJobCancel: %v", err)
+func TestOpenInheritedConnAcrossSubprocess(t *testing.T) {
+	parent, childFile, err := NewSocketPair()
+	if err != nil {
+		t.Fatalf("NewSocketPair: %v", err)
+	}
+	defer parent.Close()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperwireInheritedChildSubprocess$")
+	cmd.Env = append(os.Environ(), envTestHelperwireChild+"=1")
+	cmd.ExtraFiles = []*os.File{childFile}
+	if err := cmd.Start(); err != nil {
+		_ = childFile.Close()
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	_ = childFile.Close()
+
+	tmpFile := filepath.Join(t.TempDir(), "input.mkv")
+	if err := os.WriteFile(tmpFile, []byte("HEADERhello-fd"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	inFile, err := os.Open(tmpFile)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer inFile.Close()
+
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe: %v", err)
+	}
+	defer outR.Close()
+
+	if err := parent.Send(Message{
+		Op:   OpRun,
+		ID:   99,
+		Kind: JobKindProbe,
+		FDs:  []string{FDRoleIn, FDRoleOut},
+	}, inFile, outW); err != nil {
+		_ = outW.Close()
+		t.Fatalf("Send: %v", err)
+	}
+	_ = outW.Close()
+
+	gotOut, err := io.ReadAll(outR)
+	if err != nil {
+		t.Fatalf("read out pipe: %v", err)
+	}
+	if string(gotOut) != "ECHO:hello-fd" {
+		t.Fatalf("out pipe = %q, want ECHO:hello-fd", string(gotOut))
 	}
 
-	cancelRecvCh := make(chan Frame, 1)
-	go func() {
-		f, rerr := ReadFrame(peer.ctrl)
-		if rerr == nil {
-			cancelRecvCh <- f
-		}
-	}()
-
-	select {
-	case cf := <-cancelRecvCh:
-		if cf.Type != MsgJobCancel {
-			t.Fatalf("expected MsgJobCancel, got 0x%02x", byte(cf.Type))
-		}
-		if elapsed := time.Since(cancelSentAt); elapsed > 200*time.Millisecond {
-			t.Fatalf("control-socket cancel took %s under data-socket congestion, want <= 200ms", elapsed)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatal("timed out waiting for instant MsgJobCancel on control socket")
+	doneMsg, fds, err := parent.RecvMessage()
+	if err != nil || len(fds) != 0 {
+		t.Fatalf("RecvMessage done: fds=%d err=%v", len(fds), err)
+	}
+	if doneMsg.Op != OpDone || doneMsg.ID != 99 || doneMsg.JobID != "child-job-1" {
+		t.Fatalf("unexpected doneMsg: %+v", doneMsg)
 	}
 
-	// Unblock bulk writer by closing peer.data and stopBulk.
-	close(stopBulk)
-	_ = peer.data.Close()
-	_ = hostData.Close()
-	<-bulkDone
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("child exited with error: %v", err)
+	}
+}
+
+func TestFrameAndFDLimitsRejected(t *testing.T) {
+	if MaxControlFrameBytes != 1<<20 {
+		t.Fatalf("MaxControlFrameBytes = %d, want %d", MaxControlFrameBytes, 1<<20)
+	}
+	if MaxControlFDs != 2 {
+		t.Fatalf("MaxControlFDs = %d, want 2", MaxControlFDs)
+	}
+
+	parent, childFile, err := NewSocketPair()
+	if err != nil {
+		t.Fatalf("NewSocketPair: %v", err)
+	}
+	defer parent.Close()
+	childFD, err := syscall.Dup(int(childFile.Fd()))
+	if err != nil {
+		_ = childFile.Close()
+		t.Fatalf("Dup: %v", err)
+	}
+	_ = childFile.Close()
+	child, err := OpenFDConn(childFD)
+	if err != nil {
+		t.Fatalf("OpenFDConn: %v", err)
+	}
+	defer child.Close()
+
+	// Oversized Send must be rejected before writing.
+	oversize := Message{Op: OpRun, Message: string(bytes.Repeat([]byte("a"), MaxControlFrameBytes))}
+	if err := parent.Send(oversize); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("oversize Send err = %v, want ErrFrameTooLarge", err)
+	}
+
+	// Too many FDs on Send must be rejected.
+	r1, w1, _ := os.Pipe()
+	r2, w2, _ := os.Pipe()
+	defer r1.Close()
+	defer w1.Close()
+	defer r2.Close()
+	defer w2.Close()
+	if err := parent.Send(Message{Op: OpRun}, r1, w1, r2); !errors.Is(err, ErrTooManyFDs) {
+		t.Fatalf("3-fd Send err = %v, want ErrTooManyFDs", err)
+	}
+
+	// Oversized header on wire must be rejected on Recv before allocating.
+	var badHdr [FrameHeaderBytes]byte
+	binary.BigEndian.PutUint32(badHdr[:], uint32(MaxControlFrameBytes+1))
+	if _, err := parent.uc.Write(badHdr[:]); err != nil {
+		t.Fatalf("write bad hdr: %v", err)
+	}
+	if _, _, err := child.Recv(); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("oversize Recv err = %v, want ErrFrameTooLarge", err)
+	}
+}
+
+func assertFDCloseOnExec(t *testing.T, f *os.File) {
+	t.Helper()
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), syscall.F_GETFD, 0)
+	if errno != 0 {
+		t.Fatalf("fcntl F_GETFD: %v", errno)
+	}
+	if flags&syscall.FD_CLOEXEC == 0 {
+		t.Fatalf("expected FD_CLOEXEC set on received fd %d", f.Fd())
+	}
 }
