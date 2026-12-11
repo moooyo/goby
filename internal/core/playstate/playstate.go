@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/platform/bus"
 )
@@ -52,6 +53,21 @@ type ProgressDelta struct {
 	ItemID         int64
 	PositionMS     int64
 	LastPlayedUnix int64 // Unix timestamp in milliseconds
+}
+
+// PlaybackEvent represents an append-only playback or watch-state event
+// recorded in playback_events.
+type PlaybackEvent struct {
+	UserID       int64
+	ItemID       int64
+	AssetID      int64
+	SessionID    int64
+	EventKind    string // "start" | "stop" | "watched" | "unwatched"
+	PositionMS   int64
+	DurationMS   int64
+	ClientName   string
+	DeviceID     string
+	DeliveryTier string
 }
 
 // ActiveStream is a compact, read-only observation entry for an in-flight stream
@@ -961,6 +977,76 @@ const (
 			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
 			updated_at = now()
 		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
+
+	pgRefreshContainerRollupsSQL = `
+		WITH affected_containers AS (
+			SELECT DISTINCT ancestors.container_id, ancestors.scheme
+			FROM (
+				SELECT co.parent_id AS container_id, co.scheme
+				FROM catalog_orderings co
+				WHERE co.item_id = ANY($2::bigint[])
+				  AND co.parent_id IS NOT NULL
+				UNION
+				SELECT co.series_id AS container_id, co.scheme
+				FROM catalog_orderings co
+				WHERE co.item_id = ANY($2::bigint[])
+				  AND co.series_id IS NOT NULL
+			) ancestors
+			JOIN catalog_items ci
+			  ON ci.id = ancestors.container_id
+			 AND ci.deleted_at IS NULL
+		),
+		container_children AS (
+			SELECT DISTINCT
+				ac.container_id,
+				ac.scheme,
+				child_co.item_id
+			FROM affected_containers ac
+			JOIN catalog_orderings child_co
+			  ON child_co.scheme = ac.scheme
+			 AND (child_co.parent_id = ac.container_id OR child_co.series_id = ac.container_id)
+			JOIN catalog_items child_ci
+			  ON child_ci.id = child_co.item_id
+			 AND child_ci.deleted_at IS NULL
+			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+		),
+		rollup AS (
+			SELECT
+				$1::bigint AS user_id,
+				ac.container_id,
+				ac.scheme,
+				COUNT(cc.item_id)::integer AS total_count,
+				COUNT(cc.item_id) FILTER (WHERE COALESCE(uis.watched, FALSE))::integer AS watched_count,
+				COUNT(cc.item_id) FILTER (WHERE NOT COALESCE(uis.watched, FALSE))::integer AS unplayed_count,
+				MAX(uis.last_played_at) AS last_played_at
+			FROM affected_containers ac
+			LEFT JOIN container_children cc
+			  ON cc.container_id = ac.container_id
+			 AND cc.scheme = ac.scheme
+			LEFT JOIN user_item_state uis
+			  ON uis.user_id = $1::bigint
+			 AND uis.item_id = cc.item_id
+			GROUP BY ac.container_id, ac.scheme
+		)
+		INSERT INTO user_container_rollup (
+			user_id, container_id, scheme, total_count, watched_count, unplayed_count, last_played_at, updated_at
+		)
+		SELECT
+			user_id, container_id, scheme, total_count, watched_count, unplayed_count, last_played_at, now()
+		FROM rollup
+		ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET
+			total_count    = EXCLUDED.total_count,
+			watched_count  = EXCLUDED.watched_count,
+			unplayed_count = EXCLUDED.unplayed_count,
+			last_played_at = EXCLUDED.last_played_at,
+			updated_at     = now()`
+
+	pgInsertPlaybackEventSQL = `
+		INSERT INTO playback_events (
+			user_id, item_id, asset_id, session_id, event_kind,
+			position_ms, duration_ms, client_name, device_id, delivery_tier
+		)
+		VALUES ($1, $2, NULLIF($3::bigint, 0), NULLIF($4::bigint, 0), $5, $6, $7, $8, $9, $10)`
 )
 
 // PGStore persists playstate batches using bulk UNNEST into user_item_state.
@@ -1048,14 +1134,84 @@ func (p *PGStore) SetFavoriteState(ctx context.Context, userID, itemID int64, fa
 	return scanItemState(p.pool.QueryRow(ctx, pgSetFavoriteStateSQL, userID, itemID, favorite, updatedAt.UTC()))
 }
 
+type pgExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+func refreshContainerRollupsExec(ctx context.Context, exec pgExecer, userID int64, itemIDs []int64) error {
+	if userID <= 0 || len(itemIDs) == 0 {
+		return nil
+	}
+	_, err := exec.Exec(ctx, pgRefreshContainerRollupsSQL, userID, itemIDs)
+	return err
+}
+
+// RefreshContainerRollups recomputes and upserts all ancestor container rollups
+// (parent_id and series_id across every ordering scheme) for (userID, itemIDs)
+// in a single set-based CTE statement.
+func (p *PGStore) RefreshContainerRollups(ctx context.Context, userID int64, itemIDs []int64) error {
+	if p == nil || p.pool == nil {
+		return nil
+	}
+	return refreshContainerRollupsExec(ctx, p.pool, userID, itemIDs)
+}
+
+// RecordPlaybackEvent appends a playback lifecycle or watch-state event into
+// playback_events.
+func (p *PGStore) RecordPlaybackEvent(ctx context.Context, ev PlaybackEvent) error {
+	if p == nil || p.pool == nil || ev.UserID <= 0 || ev.ItemID <= 0 || ev.EventKind == "" {
+		return nil
+	}
+	_, err := p.pool.Exec(ctx, pgInsertPlaybackEventSQL,
+		ev.UserID,
+		ev.ItemID,
+		ev.AssetID,
+		ev.SessionID,
+		ev.EventKind,
+		max(ev.PositionMS, 0),
+		max(ev.DurationMS, 0),
+		ev.ClientName,
+		ev.DeviceID,
+		ev.DeliveryTier,
+	)
+	return err
+}
+
 func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error) {
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
 	}
-	if watched {
-		return scanItemState(p.pool.QueryRow(ctx, pgSetWatchedTrueSQL, userID, itemID, updatedAt.UTC()))
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return ItemState{}, err
 	}
-	return scanItemState(p.pool.QueryRow(ctx, pgSetWatchedFalseSQL, userID, itemID, updatedAt.UTC()))
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	sqlStmt := pgSetWatchedFalseSQL
+	eventKind := "unwatched"
+	if watched {
+		sqlStmt = pgSetWatchedTrueSQL
+		eventKind = "watched"
+	}
+	st, err := scanItemState(tx.QueryRow(ctx, sqlStmt, userID, itemID, updatedAt.UTC()))
+	if err != nil {
+		return ItemState{}, err
+	}
+	if err := refreshContainerRollupsExec(ctx, tx, userID, []int64{itemID}); err != nil {
+		return ItemState{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ItemState{}, err
+	}
+
+	// Best-effort append-only event telemetry; never fail the committed state transition.
+	_ = p.RecordPlaybackEvent(ctx, PlaybackEvent{
+		UserID:     userID,
+		ItemID:     itemID,
+		EventKind:  eventKind,
+		PositionMS: st.PositionMS,
+	})
+	return st, nil
 }
 
 func (p *PGStore) RecordStoppedState(ctx context.Context, userID, itemID, positionMS, durationMS int64, updatedAt time.Time) (ItemState, error) {
@@ -1063,10 +1219,45 @@ func (p *PGStore) RecordStoppedState(ctx context.Context, userID, itemID, positi
 		updatedAt = time.Now().UTC()
 	}
 	pos := max(positionMS, 0)
-	if durationMS > 0 && pos*100 >= durationMS*90 {
-		return scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, updatedAt.UTC()))
+	completed := durationMS > 0 && pos*100 >= durationMS*90
+
+	var (
+		st  ItemState
+		err error
+	)
+	if completed {
+		tx, txErr := p.pool.Begin(ctx)
+		if txErr != nil {
+			return ItemState{}, txErr
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+
+		st, err = scanItemState(tx.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, updatedAt.UTC()))
+		if err != nil {
+			return ItemState{}, err
+		}
+		if err := refreshContainerRollupsExec(ctx, tx, userID, []int64{itemID}); err != nil {
+			return ItemState{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return ItemState{}, err
+		}
+	} else {
+		st, err = scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedProgressSQL, userID, itemID, pos, updatedAt.UTC()))
+		if err != nil {
+			return ItemState{}, err
+		}
 	}
-	return scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedProgressSQL, userID, itemID, pos, updatedAt.UTC()))
+
+	// Best-effort append-only event telemetry; never fail the committed stop transition.
+	_ = p.RecordPlaybackEvent(ctx, PlaybackEvent{
+		UserID:     userID,
+		ItemID:     itemID,
+		EventKind:  "stop",
+		PositionMS: pos,
+		DurationMS: max(durationMS, 0),
+	})
+	return st, nil
 }
 
 func (p *PGStore) Get(ctx context.Context, userID, itemID int64) (ItemState, bool, error) {

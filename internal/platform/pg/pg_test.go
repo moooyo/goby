@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 10 {
-		t.Fatalf("expected 10 migrations (v1..v10), got %d", len(migrations))
+	if len(migrations) != 11 {
+		t.Fatalf("expected 11 migrations (v1..v11), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -54,6 +54,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[10].Name != "0010_wave3_catalog_sql_parity.sql" {
 		t.Fatalf("unexpected v10 migration name %q", byVersion[10].Name)
 	}
+	if byVersion[11].Name != "0011_wave3_safety_net_rollups_search.sql" {
+		t.Fatalf("unexpected v11 migration name %q", byVersion[11].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -65,6 +68,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV8 := byVersion[8].SQL
 	sqlV9 := byVersion[9].SQL
 	sqlV10 := byVersion[10].SQL
+	sqlV11 := byVersion[11].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -228,6 +232,37 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	}
 	if nonIdempotentIdx.MatchString(sqlV10) {
 		t.Errorf("migration v10 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+
+	// Verify Wave 3 PR-3A safety net, user_container_rollup, and conditional ParadeDB pg_search in v11.
+	for _, mustContain := range []string{
+		"ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+		"CREATE INDEX IF NOT EXISTS libraries_active_idx",
+		"CREATE INDEX IF NOT EXISTS catalog_items_library_active_idx",
+		"CREATE INDEX IF NOT EXISTS collections_active_idx",
+		"CREATE TABLE IF NOT EXISTS playback_events",
+		"CREATE INDEX IF NOT EXISTS playback_events_user_created_idx",
+		"CREATE INDEX IF NOT EXISTS playback_events_item_created_idx",
+		"CREATE TABLE IF NOT EXISTS audit_logs",
+		"CREATE INDEX IF NOT EXISTS audit_logs_created_idx",
+		"CREATE INDEX IF NOT EXISTS audit_logs_actor_created_idx",
+		"CREATE TABLE IF NOT EXISTS storage_backends",
+		"CREATE TABLE IF NOT EXISTS library_roots",
+		"CREATE INDEX IF NOT EXISTS media_assets_orphan_gc_idx",
+		"CREATE TABLE IF NOT EXISTS user_container_rollup",
+		"CREATE INDEX IF NOT EXISTS user_container_rollup_lookup_idx",
+		"ADD COLUMN IF NOT EXISTS search_text TEXT NOT NULL DEFAULT ''",
+		"CREATE INDEX IF NOT EXISTS catalog_items_search_text_trgm_idx",
+		"CREATE EXTENSION IF NOT EXISTS pg_search",
+		"CREATE INDEX IF NOT EXISTS catalog_items_bm25_idx",
+		"USING bm25",
+	} {
+		if !strings.Contains(sqlV11, mustContain) {
+			t.Errorf("migration v11 missing required clause %q", mustContain)
+		}
+	}
+	if nonIdempotentIdx.MatchString(sqlV11) {
+		t.Errorf("migration v11 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 

@@ -9,6 +9,7 @@
 
 services:
   postgres:
+    # Set GOBY_POSTGRES_IMAGE=paradedb/paradedb:latest-pg17 to enable native Tantivy BM25 search via pg_search.
     image: ${GOBY_POSTGRES_IMAGE:-postgres:17-bookworm}
     init: true
     cap_drop:

@@ -874,3 +874,62 @@ func TestLastCriticalPrunesOldestWithoutRegressionWindow(t *testing.T) {
 		t.Fatalf("delayed heartbeat for recently stopped item 8 was accepted after pruning")
 	}
 }
+
+func TestRefreshContainerRollupsAndPlaybackEventSQL(t *testing.T) {
+	// Verify RefreshContainerRollups uses a single set-based CTE finding both parent_id
+	// and series_id ancestors and upserting into user_container_rollup.
+	for _, must := range []string{
+		"WITH affected_containers AS",
+		"co.parent_id AS container_id",
+		"co.series_id AS container_id",
+		"ci.deleted_at IS NULL",
+		"child_ci.deleted_at IS NULL",
+		"COUNT(cc.item_id)::integer AS total_count",
+		"AS watched_count",
+		"AS unplayed_count",
+		"MAX(uis.last_played_at) AS last_played_at",
+		"INSERT INTO user_container_rollup",
+		"ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET",
+	} {
+		if !strings.Contains(pgRefreshContainerRollupsSQL, must) {
+			t.Errorf("pgRefreshContainerRollupsSQL missing %q:\n%s", must, pgRefreshContainerRollupsSQL)
+		}
+	}
+
+	// Verify playback_events insert SQL matches PlaybackEvent fields.
+	for _, must := range []string{
+		"INSERT INTO playback_events",
+		"user_id, item_id, asset_id, session_id, event_kind",
+		"position_ms, duration_ms, client_name, device_id, delivery_tier",
+		"NULLIF($3::bigint, 0)",
+		"NULLIF($4::bigint, 0)",
+	} {
+		if !strings.Contains(pgInsertPlaybackEventSQL, must) {
+			t.Errorf("pgInsertPlaybackEventSQL missing %q:\n%s", must, pgInsertPlaybackEventSQL)
+		}
+	}
+
+	// Verify nil-pool / empty-input guards do not panic or error.
+	ctx := context.Background()
+	store := NewPGStore(nil)
+	if err := store.RefreshContainerRollups(ctx, 7, nil); err != nil {
+		t.Fatalf("RefreshContainerRollups(nil pool, empty) = %v, want nil", err)
+	}
+	if err := store.RefreshContainerRollups(ctx, 0, []int64{1}); err != nil {
+		t.Fatalf("RefreshContainerRollups(userID=0) = %v, want nil", err)
+	}
+	if err := store.RecordPlaybackEvent(ctx, PlaybackEvent{
+		UserID:       7,
+		ItemID:       42,
+		AssetID:      99,
+		SessionID:    100,
+		EventKind:    "stop",
+		PositionMS:   12_000,
+		DurationMS:   60_000,
+		ClientName:   "goby-web",
+		DeviceID:     "dev-1",
+		DeliveryTier: "direct_play",
+	}); err != nil {
+		t.Fatalf("RecordPlaybackEvent(nil pool) = %v, want nil", err)
+	}
+}

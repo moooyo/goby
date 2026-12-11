@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -49,23 +50,44 @@ const itemSummarySelectCols = `ci.id,
 			co.item_num,
 			COALESCE(cm.tags, '{}'::text[]) AS tags`
 
-const pageItemWithUserTailFmt = `SELECT
-			` + itemSummarySelectCols + `,
+const (
+	rollupSelectColsSQL   = `COALESCE(ucr.unplayed_count, 0), CASE WHEN COALESCE(ucr.total_count, 0) > 0 THEN (ucr.watched_count::real * 100.0 / ucr.total_count::real) ELSE 0::real END`
+	noRollupSelectColsSQL = `0::integer, 0::real`
+)
+
+func buildPageItemWithUserTail(userArg string, includeRollup bool) string {
+	rollupCols := noRollupSelectColsSQL
+	rollupJoin := ""
+	if includeRollup {
+		rollupCols = rollupSelectColsSQL
+		rollupJoin = fmt.Sprintf("\n\t\t\tLEFT JOIN user_container_rollup ucr ON ucr.user_id = %s AND ucr.container_id = ci.id AND ucr.scheme = 'aired'", userArg)
+	}
+	return fmt.Sprintf(`SELECT
+			`+itemSummarySelectCols+`,
 			COALESCE(uis.watched, FALSE),
 			COALESCE(uis.position_ms, 0),
 			COALESCE(uis.play_count, 0),
 			COALESCE(uis.favorite, FALSE),
-			uis.last_played_at
+			uis.last_played_at,
+			%s
 		FROM page p
 		JOIN catalog_items ci ON ci.id = p.id
 		JOIN libraries l ON l.id = ci.library_id
 		LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
 		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
-		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s
+		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s%s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
-		ORDER BY p.rn ASC`
+		ORDER BY p.rn ASC`, rollupCols, userArg, rollupJoin)
+}
 
-const countedPageWithUserTailFmt = `SELECT
+func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
+	rollupCols := noRollupSelectColsSQL
+	rollupJoin := ""
+	if includeRollup {
+		rollupCols = rollupSelectColsSQL
+		rollupJoin = fmt.Sprintf("\n\t\t\tLEFT JOIN user_container_rollup ucr ON ucr.user_id = %s AND ucr.container_id = ci.id AND ucr.scheme = 'aired'", userArg)
+	}
+	return fmt.Sprintf(`SELECT
 			c.total_count,
 			ci.id,
 			COALESCE(ci.library_id, 0),
@@ -90,25 +112,45 @@ const countedPageWithUserTailFmt = `SELECT
 			COALESCE(uis.position_ms, 0),
 			COALESCE(uis.play_count, 0),
 			COALESCE(uis.favorite, FALSE),
-			uis.last_played_at
+			uis.last_played_at,
+			%s
 		FROM counted c
 		LEFT JOIN page p ON TRUE
 		LEFT JOIN catalog_items ci ON ci.id = p.id
 		LEFT JOIN libraries l ON l.id = ci.library_id
 		LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
 		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
-		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s
+		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s%s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
-		ORDER BY p.rn ASC NULLS LAST`
+		ORDER BY p.rn ASC NULLS LAST`, rollupCols, userArg, rollupJoin)
+}
 
 // PGRepository implements Repository against Goby's RFC v1.2 normalized PostgreSQL 17 schema.
 type PGRepository struct {
 	pool *pgxpool.Pool
+
+	pgSearchOnce sync.Once
+	pgSearchOK   bool
 }
 
 // NewPGRepository constructs a PostgreSQL 17 catalog repository using pool.
 func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
+}
+
+// hasPGSearch reports whether the ParadeDB pg_search extension is installed in
+// the connected PostgreSQL 17 database. The check is cached once per repository.
+func (r *PGRepository) hasPGSearch(ctx context.Context) bool {
+	if r == nil || r.pool == nil {
+		return false
+	}
+	r.pgSearchOnce.Do(func() {
+		var exists bool
+		if err := r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search')`).Scan(&exists); err == nil {
+			r.pgSearchOK = exists
+		}
+	})
+	return r.pgSearchOK
 }
 
 // SupportsLongTail reports that PGRepository executes full multi-facet SQL queries.
@@ -140,6 +182,7 @@ func (r *PGRepository) ListLibraries(ctx context.Context) ([]LibraryView, error)
 		LEFT JOIN (
 			SELECT library_id, COUNT(*)::int AS cnt
 			FROM catalog_items
+			WHERE deleted_at IS NULL
 			GROUP BY library_id
 		) c ON c.library_id = l.id
 		ORDER BY l.id ASC
@@ -248,7 +291,7 @@ func (r *PGRepository) LoadLibraryShard(ctx context.Context, libraryID int64) (L
 			ON cm.item_id = ci.id
 		LEFT JOIN item_durations dur
 			ON dur.item_id = ci.id
-		WHERE ci.library_id = $1
+		WHERE ci.library_id = $1 AND ci.deleted_at IS NULL
 		ORDER BY ci.id ASC
 	`
 	rows, err := r.pool.Query(ctx, q, libraryID, scheme)
@@ -341,7 +384,7 @@ func (r *PGRepository) LoadItemSummaries(ctx context.Context, libraryID int64, i
 			ON cm.item_id = ci.id
 		LEFT JOIN item_durations dur
 			ON dur.item_id = ci.id
-		WHERE ci.library_id = $1 AND ci.id = ANY($2::bigint[])
+		WHERE ci.library_id = $1 AND ci.id = ANY($2::bigint[]) AND ci.deleted_at IS NULL
 		ORDER BY ci.id ASC
 	`
 	rows, err := r.pool.Query(ctx, q, libraryID, itemIDs)
@@ -481,7 +524,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
 		LEFT JOIN catalog_metadata cm
 			ON cm.item_id = ci.id
-		WHERE ci.id = ANY($1::bigint[])
+		WHERE ci.id = ANY($1::bigint[]) AND ci.deleted_at IS NULL
 	`
 
 	const versionsQ = `
@@ -983,7 +1026,10 @@ func buildLibraryFallbackQuery(
 		return fmt.Sprintf("$%d", len(args))
 	}
 
-	conds = append(conds, "ci.library_id = "+addArg(libraryID))
+	conds = append(conds,
+		"ci.library_id = "+addArg(libraryID),
+		"ci.deleted_at IS NULL",
+	)
 	if kind != "" {
 		conds = append(conds, "ci.kind = "+addArg(string(kind)))
 	}
@@ -1019,8 +1065,9 @@ func buildLibraryFallbackQuery(
 			LIMIT %s OFFSET %s
 		),
 		%s
-		`+countedPageWithUserTailFmt,
-		matchedMetaJoin, whereSQL, orderSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE, userArg)
+		%s`,
+		matchedMetaJoin, whereSQL, orderSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
+		buildCountedPageWithUserTail(userArg, access.UserID > 0))
 	return selectSQL, args
 }
 
@@ -1102,6 +1149,7 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		fmt.Sprintf("uis.user_id = %s", userArg),
 		"uis.position_ms > 0",
 		"NOT uis.watched",
+		"ci.deleted_at IS NULL",
 		"ci.kind IN ('movie', 'episode', 'track', 'other')",
 		fmt.Sprintf("ci.library_id = ANY(%s)", libsArg),
 	)
@@ -1128,7 +1176,7 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 			LIMIT %s
 		),
 		%s
-		SELECT `+itemSummarySelectCols+`, p.watched, p.position_ms, p.play_count, p.favorite, p.last_played_at
+		SELECT `+itemSummarySelectCols+`, p.watched, p.position_ms, p.play_count, p.favorite, p.last_played_at, `+noRollupSelectColsSQL+`
 		FROM page p
 		JOIN catalog_items ci ON ci.id = p.id
 		JOIN libraries l ON l.id = ci.library_id
@@ -1174,6 +1222,7 @@ func buildHomeLatestQuery(access UserAccess, libraryIDs []int64, limit int) (str
 	var conds []string
 	conds = append(conds,
 		fmt.Sprintf("ci.library_id = ANY(%s)", libsArg),
+		"ci.deleted_at IS NULL",
 		"ci.kind <> 'season'",
 	)
 	if access.MaxParentalRating != nil {
@@ -1198,8 +1247,9 @@ func buildHomeLatestQuery(access UserAccess, libraryIDs []int64, limit int) (str
 			LIMIT %s
 		),
 		%s
-		`+pageItemWithUserTailFmt,
-		pageMetaJoin, strings.Join(conds, " AND "), limitArg, pageDurationsCTE, userArg)
+		%s`,
+		pageMetaJoin, strings.Join(conds, " AND "), limitArg, pageDurationsCTE,
+		buildPageItemWithUserTail(userArg, access.UserID > 0))
 	return selectSQL, args
 }
 
@@ -1277,6 +1327,8 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 			LEFT JOIN catalog_metadata sm ON sm.item_id = s.id
 			WHERE uis.user_id = %s
 			  AND uis.watched = TRUE
+			  AND ci.deleted_at IS NULL
+			  AND s.deleted_at IS NULL
 			  AND ci.kind = 'episode'
 			  AND ci.library_id = ANY(%s)
 			  AND co.series_id IS NOT NULL%s%s
@@ -1295,7 +1347,8 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 			LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 			LEFT JOIN user_item_state uis
 				ON uis.item_id = ci.id AND uis.user_id = %s
-			WHERE ci.kind = 'episode'
+			WHERE ci.deleted_at IS NULL
+			  AND ci.kind = 'episode'
 			  AND ci.library_id = ANY(%s)
 			  AND (co.group_num, co.item_num, ci.id) > (lw.last_group_num, lw.last_item_num, lw.last_ep_id)
 			  AND NOT COALESCE(uis.watched, FALSE)%s
@@ -1317,7 +1370,8 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 			0::bigint AS position_ms,
 			COALESCE(uis.play_count, 0) AS play_count,
 			COALESCE(uis.favorite, FALSE) AS favorite,
-			p.series_last_played_at
+			p.series_last_played_at,
+			`+noRollupSelectColsSQL+`
 		FROM page p
 		JOIN catalog_items ci ON ci.id = p.id
 		JOIN libraries l ON l.id = ci.library_id
@@ -1405,6 +1459,7 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 
 	userArg := addArg(access.UserID)
 
+	conds = append(conds, "ci.deleted_at IS NULL")
 	if len(allowedLibs) > 0 {
 		conds = append(conds, fmt.Sprintf("ci.library_id = ANY(%s)", addArg(allowedLibs)))
 	}
@@ -1437,7 +1492,7 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		needMetaJoin = true
 		requireMetaRow = true
 		p := addArg(tags)
-		conds = append(conds, fmt.Sprintf("EXISTS (SELECT 1 FROM unnest(cm.tags) AS t WHERE lower(t) = ANY(%s::text[]))", p))
+		conds = append(conds, tagsMatchSQL("cm.tags", p))
 	}
 	if filter.EntityID != 0 {
 		conds = append(conds, fmt.Sprintf(
@@ -1547,8 +1602,9 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 			LIMIT %s OFFSET %s
 		),
 		%s
-		`+countedPageWithUserTailFmt,
-		strings.Join(matchedJoins, "\n\t\t\t"), whereSQL, orderSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE, userArg)
+		%s`,
+		strings.Join(matchedJoins, "\n\t\t\t"), whereSQL, orderSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
+		buildCountedPageWithUserTail(userArg, access.UserID > 0))
 	return selectSQL, args, true
 }
 
@@ -1581,7 +1637,7 @@ func (r *PGRepository) QuerySearchFallback(
 		return nil, nil
 	}
 
-	selectSQL, args := buildSearchFallbackQuery(access, allowedLibs, q, kinds, limit)
+	selectSQL, args := buildSearchFallbackSQL(r.hasPGSearch(ctx), access, allowedLibs, q, kinds, limit)
 
 	rows, err := r.pool.Query(ctx, selectSQL, args...)
 	if err != nil {
@@ -1610,22 +1666,29 @@ func buildSearchFallbackQuery(
 	kinds []ItemKind,
 	limit int,
 ) (string, []any) {
+	return buildSearchFallbackSQL(false, access, allowedLibs, query, kinds, limit)
+}
+
+func buildSearchFallbackSQL(
+	usePGSearch bool,
+	access UserAccess,
+	allowedLibs []int64,
+	query string,
+	kinds []ItemKind,
+	limit int,
+) (string, []any) {
 	var args []any
 	addArg := func(v any) string {
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
 	}
 
-	escaped := escapeILIKE(query)
 	userArg := addArg(access.UserID)
 	libsArg := addArg(allowedLibs)
-	exactArg := addArg(query)
-	prefixArg := addArg(escaped + "%")
-	containsArg := addArg("%" + escaped + "%")
 
 	conds := []string{
 		fmt.Sprintf("ci.library_id = ANY(%s)", libsArg),
-		fmt.Sprintf(`(ci.title ILIKE %s ESCAPE '\' OR ci.original_title ILIKE %s ESCAPE '\')`, containsArg, containsArg),
+		"ci.deleted_at IS NULL",
 	}
 	if kindStrs := normalizeItemKindStrings(kinds); len(kindStrs) > 0 {
 		p := addArg(kindStrs)
@@ -1641,6 +1704,53 @@ func buildSearchFallbackQuery(
 		p := addArg(blockedTags)
 		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
+
+	tailSQL := buildPageItemWithUserTail(userArg, access.UserID > 0)
+
+	if usePGSearch {
+		queryArg := addArg(query)
+		conds = append(conds, fmt.Sprintf("ci.id @@@ paradedb.parse(%s)", queryArg))
+		limitArg := addArg(limit)
+
+		selectSQL := fmt.Sprintf(`
+		WITH page AS (
+			SELECT
+				ci.id,
+				ROW_NUMBER() OVER (
+					ORDER BY paradedb.score(ci.id) DESC, ci.id ASC
+				) AS rn
+			FROM catalog_items ci
+			%s
+			WHERE %s
+			ORDER BY paradedb.score(ci.id) DESC, ci.id ASC
+			LIMIT %s
+		),
+		%s
+		%s`,
+			pageMetaJoin, strings.Join(conds, " AND "),
+			limitArg, pageDurationsCTE, tailSQL,
+		)
+		return selectSQL, args
+	}
+
+	// Stock PG17 fallback: fold query tokens via normalizeSearchText so multi-token,
+	// tags, release year, and folded CJK/diacritics match ci.search_text as well as titles.
+	folded := normalizeSearchText(query)
+	tokens := strings.Fields(folded)
+	if len(tokens) == 0 {
+		tokens = []string{strings.TrimSpace(query)}
+	}
+	for _, tok := range tokens {
+		tokArg := addArg("%" + escapeILIKE(tok) + "%")
+		conds = append(conds, fmt.Sprintf(
+			`(COALESCE(ci.search_text, '') ILIKE %s ESCAPE '\' OR ci.title ILIKE %s ESCAPE '\' OR ci.original_title ILIKE %s ESCAPE '\')`,
+			tokArg, tokArg, tokArg,
+		))
+	}
+
+	escaped := escapeILIKE(query)
+	exactArg := addArg(query)
+	prefixArg := addArg(escaped + "%")
 	limitArg := addArg(limit)
 
 	selectSQL := fmt.Sprintf(`
@@ -1671,11 +1781,11 @@ func buildSearchFallbackQuery(
 			LIMIT %s
 		),
 		%s
-		`+pageItemWithUserTailFmt,
+		%s`,
 		exactArg, exactArg, prefixArg, prefixArg,
 		pageMetaJoin, strings.Join(conds, " AND "),
 		exactArg, exactArg, prefixArg, prefixArg,
-		limitArg, pageDurationsCTE, userArg,
+		limitArg, pageDurationsCTE, tailSQL,
 	)
 	return selectSQL, args
 }
@@ -1725,6 +1835,7 @@ func (r *PGRepository) QuerySeriesDrillDownFallback(
 					JOIN catalog_orderings co
 						ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
 					WHERE ci.library_id = $1
+					  AND ci.deleted_at IS NULL
 					  AND ci.kind = 'season'
 					  AND (co.series_id = $2 OR co.parent_id = $2)
 				)
@@ -1805,6 +1916,7 @@ func buildSeriesChildrenQuery(
 
 	conds := []string{
 		fmt.Sprintf("ci.library_id = %s", libArg),
+		"ci.deleted_at IS NULL",
 		fmt.Sprintf("ci.kind = %s", kindArg),
 	}
 	if byParentOnly {
@@ -1833,8 +1945,9 @@ func buildSeriesChildrenQuery(
 			WHERE %s
 		),
 		%s
-		`+pageItemWithUserTailFmt,
-		pageMetaJoin, strings.Join(conds, " AND "), pageDurationsCTE, userArg)
+		%s`,
+		pageMetaJoin, strings.Join(conds, " AND "), pageDurationsCTE,
+		buildPageItemWithUserTail(userArg, access.UserID > 0))
 	return selectSQL, args
 }
 
@@ -1861,7 +1974,14 @@ func (r *PGRepository) QueryItemSummaryFallback(
 	return it, nil
 }
 
-const itemSummaryRawSQL = `
+func buildItemSummaryRawSQL(includeRollup bool) string {
+	rollupCols := noRollupSelectColsSQL
+	rollupJoin := ""
+	if includeRollup {
+		rollupCols = rollupSelectColsSQL
+		rollupJoin = "\n\tLEFT JOIN user_container_rollup ucr ON ucr.user_id = $2 AND ucr.container_id = ci.id AND ucr.scheme = 'aired'"
+	}
+	return fmt.Sprintf(`
 	WITH item_durations AS (
 		SELECT DISTINCT ON (vps.item_id)
 			vps.item_id,
@@ -1870,23 +1990,25 @@ const itemSummaryRawSQL = `
 		WHERE vps.item_id = $1
 		ORDER BY vps.item_id, vps.is_default DESC, vps.version_id ASC
 	)
-	SELECT ` + itemSummarySelectCols + `,
+	SELECT `+itemSummarySelectCols+`,
 		COALESCE(uis.watched, FALSE),
 		COALESCE(uis.position_ms, 0),
 		COALESCE(uis.play_count, 0),
 		COALESCE(uis.favorite, FALSE),
-		uis.last_played_at
+		uis.last_played_at,
+		%s
 	FROM catalog_items ci
 	JOIN libraries l ON l.id = ci.library_id
 	LEFT JOIN catalog_orderings co ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
 	LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
-	LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = $2
+	LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = $2%s
 	LEFT JOIN item_durations dur ON dur.item_id = ci.id
-	WHERE ci.id = $1
-`
+	WHERE ci.id = $1 AND ci.deleted_at IS NULL
+`, rollupCols, rollupJoin)
+}
 
 func (r *PGRepository) loadItemSummaryRaw(ctx context.Context, userID, itemID int64) (ItemSummary, error) {
-	row := r.pool.QueryRow(ctx, itemSummaryRawSQL, itemID, userID)
+	row := r.pool.QueryRow(ctx, buildItemSummaryRawSQL(userID > 0), itemID, userID)
 	it, err := scanItemSummaryWithUserRow(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1924,12 +2046,22 @@ func normalizeBlockedTagsLower(tags []string) []string {
 	return out
 }
 
-// blockedTagsNotMatchSQL builds a case-insensitive SQL predicate matching
-// allowsCompactItem's strings.EqualFold semantics against lowercased blocked tags.
+// tagsMatchSQL builds a GIN-indexable SQL array-overlap predicate against
+// lowercased catalog_metadata.tags (normalized by migration 0010) so PostgreSQL
+// hits catalog_metadata_tags_gin_idx.
+func tagsMatchSQL(tagsExpr, paramPlaceholder string) string {
+	return fmt.Sprintf(
+		"COALESCE(%s, ARRAY[]::text[]) && %s::text[]",
+		tagsExpr, paramPlaceholder,
+	)
+}
+
+// blockedTagsNotMatchSQL builds a GIN-indexable SQL predicate against lowercased
+// catalog_metadata.tags (normalized by migration 0010) and lowercased blocked tags.
 func blockedTagsNotMatchSQL(tagsExpr, paramPlaceholder string) string {
 	return fmt.Sprintf(
-		"(%s IS NULL OR NOT EXISTS (SELECT 1 FROM unnest(%s) AS t WHERE lower(t) = ANY(%s::text[])))",
-		tagsExpr, tagsExpr, paramPlaceholder,
+		"NOT (COALESCE(%s, ARRAY[]::text[]) && %s::text[])",
+		tagsExpr, paramPlaceholder,
 	)
 }
 
@@ -2063,6 +2195,8 @@ func scanItemSummaryWithUserRow(rows rowScanner) (ItemSummary, error) {
 		&it.UserState.PlayCount,
 		&it.UserState.Favorite,
 		&lastPlayed,
+		&it.UserState.UnplayedCount,
+		&it.UserState.PlayedPercent,
 	); err != nil {
 		return ItemSummary{}, err
 	}
@@ -2116,6 +2250,8 @@ func scanPagedItemSummaryWithUserRow(rows rowScanner) (ItemSummary, int, bool, e
 		&it.UserState.PlayCount,
 		&it.UserState.Favorite,
 		&lastPlayed,
+		&it.UserState.UnplayedCount,
+		&it.UserState.PlayedPercent,
 	); err != nil {
 		return ItemSummary{}, 0, false, err
 	}

@@ -2863,11 +2863,11 @@ func TestSQLFallbackBlockedTagsCaseInsensitiveAndSearchKindsBeforeLimit(t *testi
 	}
 	sqlText, args := buildSearchFallbackQuery(access, []int64{1}, "Shared", []ItemKind{KindMovie}, 2)
 
-	if strings.Contains(sqlText, "cm.tags &&") {
-		t.Fatalf("search fallback SQL must not use case-sensitive array overlap 'cm.tags &&':\n%s", sqlText)
+	if strings.Contains(sqlText, "unnest(cm.tags)") {
+		t.Fatalf("search fallback SQL must use native GIN overlap instead of unnest(cm.tags):\n%s", sqlText)
 	}
-	if !strings.Contains(sqlText, "NOT EXISTS (SELECT 1 FROM unnest(cm.tags) AS t WHERE lower(t) = ANY(") {
-		t.Fatalf("search fallback SQL missing case-insensitive BlockedTags predicate:\n%s", sqlText)
+	if !strings.Contains(sqlText, "NOT (COALESCE(cm.tags, ARRAY[]::text[]) && ") {
+		t.Fatalf("search fallback SQL missing native GIN BlockedTags predicate:\n%s", sqlText)
 	}
 
 	kindPos := strings.Index(sqlText, "ci.kind = ANY(")
@@ -3531,7 +3531,7 @@ func TestAllEightSQLFallbackQueriesUsePlayableSegmentsSummary(t *testing.T) {
 		"QueryLongTail":                 longTailSQL,
 		"QuerySearchFallback":           searchSQL,
 		"QuerySeriesDrillDownFallback":  drillSQL,
-		"loadItemSummaryRaw":            itemSummaryRawSQL,
+		"loadItemSummaryRaw":            buildItemSummaryRawSQL(true),
 	}
 	for name, sqlText := range queries {
 		if !strings.Contains(sqlText, "v_version_playable_summary") {
@@ -3546,8 +3546,8 @@ func TestAllEightSQLFallbackQueriesUsePlayableSegmentsSummary(t *testing.T) {
 	if !strings.Contains(longTailSQL, "JOIN playable_segments ps ON ps.version_id = mv.id") {
 		t.Fatalf("QueryLongTail video codec/height filter missing playable_segments join:\n%s", longTailSQL)
 	}
-	if !strings.Contains(longTailSQL, "lower(g) = ANY(") || !strings.Contains(longTailSQL, "lower(t) = ANY(") {
-		t.Fatalf("QueryLongTail must match genres and tags case-insensitively:\n%s", longTailSQL)
+	if !strings.Contains(longTailSQL, "lower(g) = ANY(") || !strings.Contains(longTailSQL, "COALESCE(cm.tags, ARRAY[]::text[]) && ") {
+		t.Fatalf("QueryLongTail must match genres case-insensitively and tags via native GIN &&:\n%s", longTailSQL)
 	}
 	if !strings.Contains(longTailSQL, "ci.release_year = ANY(") {
 		t.Fatalf("QueryLongTail missing discrete Years filter:\n%s", longTailSQL)
@@ -3597,6 +3597,172 @@ func TestAllEightSQLFallbackQueriesUsePlayableSegmentsSummary(t *testing.T) {
 	for _, forbidden := range []string{"ticks", "EnableAllFolders", "is_hidden", "notification_journal_state", "auth_epoch", "catalog_epoch", "UNLOGGED"} {
 		if strings.Contains(migSQL, forbidden) {
 			t.Errorf("migration 0010 contains forbidden clean-room token %q", forbidden)
+		}
+	}
+}
+
+func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
+	maxRating := int16(13)
+	acc := UserAccess{
+		UserID:            7,
+		AllLibraries:      true,
+		MaxParentalRating: &maxRating,
+		BlockedTags:       []string{"NSFW", "Spoiler"},
+	}
+
+	libSQL, _ := buildLibraryFallbackQuery(acc, 1, KindSeries, SortBySortTitle, false, 0, 25)
+	resumeSQL, _ := buildHomeResumeQuery(acc, []int64{1}, 10)
+	latestSQL, _ := buildHomeLatestQuery(acc, []int64{1}, 10)
+	nextUpSQL, _ := buildHomeNextUpQuery(acc, []int64{1}, 10)
+	longTailSQL, longTailArgs, ok := buildLongTailQuery(acc, LongTailFilter{
+		LibraryIDs: []int64{1},
+		Tags:       []string{"4K", "HDR"},
+		Limit:      25,
+	})
+	if !ok {
+		t.Fatalf("buildLongTailQuery returned ok=false")
+	}
+	drillSQL, _ := buildSeriesChildrenQuery(acc, 1, 100, KindSeason, false)
+	itemSQL := buildItemSummaryRawSQL(true)
+	itemNoUserSQL := buildItemSummaryRawSQL(false)
+
+	allQueries := map[string]string{
+		"QueryLibraryFallback":         libSQL,
+		"queryHomeResume":              resumeSQL,
+		"queryHomeLatest":              latestSQL,
+		"queryHomeNextUp":              nextUpSQL,
+		"QueryLongTail":                longTailSQL,
+		"QuerySeriesDrillDownFallback": drillSQL,
+		"QueryItemSummaryFallback":     itemSQL,
+	}
+
+	// 1. Every catalog fallback query must filter soft-deleted items and never bypass GIN with unnest(cm.tags).
+	for name, q := range allQueries {
+		if !strings.Contains(q, "ci.deleted_at IS NULL") {
+			t.Errorf("%s SQL missing soft-delete predicate ci.deleted_at IS NULL:\n%s", name, q)
+		}
+		if strings.Contains(q, "unnest(cm.tags)") || strings.Contains(q, "unnest(sm.tags)") {
+			t.Errorf("%s SQL still uses GIN-bypassing unnest on tags:\n%s", name, q)
+		}
+	}
+
+	// 2. Native GIN && operator for both blocked tags and positive tag filter.
+	for name, q := range map[string]string{
+		"QueryLibraryFallback":         libSQL,
+		"queryHomeResume":              resumeSQL,
+		"queryHomeLatest":              latestSQL,
+		"queryHomeNextUp":              nextUpSQL,
+		"QueryLongTail":                longTailSQL,
+		"QuerySeriesDrillDownFallback": drillSQL,
+	} {
+		if !strings.Contains(q, "NOT (COALESCE(cm.tags, ARRAY[]::text[]) && ") {
+			t.Errorf("%s SQL missing native GIN blocked-tags predicate:\n%s", name, q)
+		}
+	}
+	if !strings.Contains(nextUpSQL, "NOT (COALESCE(sm.tags, ARRAY[]::text[]) && ") {
+		t.Errorf("queryHomeNextUp SQL missing native GIN series blocked-tags predicate:\n%s", nextUpSQL)
+	}
+	if !strings.Contains(longTailSQL, "COALESCE(cm.tags, ARRAY[]::text[]) && ") {
+		t.Errorf("QueryLongTail SQL missing native GIN positive tag overlap predicate:\n%s", longTailSQL)
+	}
+	foundLowerTags := false
+	for _, a := range longTailArgs {
+		if ss, ok := a.([]string); ok && slices.Equal(ss, []string{"4k", "hdr"}) {
+			foundLowerTags = true
+		}
+	}
+	if !foundLowerTags {
+		t.Errorf("QueryLongTail args missing normalized lowercase tags [4k hdr]: %#v", longTailArgs)
+	}
+
+	// 3. Container rollup hydration when UserID > 0, omitted when UserID == 0.
+	for name, q := range map[string]string{
+		"QueryLibraryFallback":         libSQL,
+		"queryHomeLatest":              latestSQL,
+		"QuerySeriesDrillDownFallback": drillSQL,
+		"QueryItemSummaryFallback":     itemSQL,
+	} {
+		if !strings.Contains(q, "LEFT JOIN user_container_rollup ucr ON ucr.user_id = ") ||
+			!strings.Contains(q, "AND ucr.container_id = ci.id AND ucr.scheme = 'aired'") {
+			t.Errorf("%s SQL missing user_container_rollup LEFT JOIN:\n%s", name, q)
+		}
+		if !strings.Contains(q, "COALESCE(ucr.unplayed_count, 0)") ||
+			!strings.Contains(q, "ucr.watched_count::real * 100.0 / ucr.total_count::real") {
+			t.Errorf("%s SQL missing UnplayedCount/PlayedPercent rollup projection:\n%s", name, q)
+		}
+	}
+
+	anonAcc := UserAccess{UserID: 0, AllLibraries: true}
+	anonLibSQL, _ := buildLibraryFallbackQuery(anonAcc, 1, KindSeries, SortBySortTitle, false, 0, 10)
+	if strings.Contains(anonLibSQL, "user_container_rollup") {
+		t.Errorf("anonymous QueryLibraryFallback should omit user_container_rollup join:\n%s", anonLibSQL)
+	}
+	if strings.Contains(itemNoUserSQL, "user_container_rollup") {
+		t.Errorf("anonymous QueryItemSummaryFallback should omit user_container_rollup join:\n%s", itemNoUserSQL)
+	}
+}
+
+func TestWave3SearchFallbackPGSearchBM25AndStockPG17(t *testing.T) {
+	maxRating := int16(16)
+	acc := UserAccess{
+		UserID:            12,
+		AllLibraries:      true,
+		MaxParentalRating: &maxRating,
+		BlockedTags:       []string{"NSFW"},
+	}
+
+	// 1. ParadeDB pg_search BM25 path.
+	bm25SQL, bm25Args := buildSearchFallbackSQL(true, acc, []int64{1, 2}, "matrix 1999", []ItemKind{KindMovie}, 20)
+	for _, must := range []string{
+		"ci.deleted_at IS NULL",
+		"ci.id @@@ paradedb.parse(",
+		"ORDER BY paradedb.score(ci.id) DESC, ci.id ASC",
+		"ci.kind = ANY(",
+		"ci.parental_rating IS NULL OR ci.parental_rating <= ",
+		"NOT (COALESCE(cm.tags, ARRAY[]::text[]) && ",
+		"LEFT JOIN user_container_rollup ucr ON ucr.user_id = ",
+	} {
+		if !strings.Contains(bm25SQL, must) {
+			t.Errorf("pg_search BM25 SQL missing %q:\n%s", must, bm25SQL)
+		}
+	}
+	limitPos := strings.Index(bm25SQL, "LIMIT $")
+	bm25Pos := strings.Index(bm25SQL, "paradedb.parse(")
+	if bm25Pos < 0 || limitPos < 0 || bm25Pos >= limitPos {
+		t.Errorf("expected paradedb.parse filter before LIMIT:\n%s", bm25SQL)
+	}
+	foundQueryArg := false
+	for _, a := range bm25Args {
+		if s, ok := a.(string); ok && s == "matrix 1999" {
+			foundQueryArg = true
+		}
+	}
+	if !foundQueryArg {
+		t.Errorf("pg_search BM25 args missing raw query 'matrix 1999': %#v", bm25Args)
+	}
+
+	// 2. Stock PG17 multi-token folded search_text path (Traditional CJK + diacritics + year).
+	stockSQL, stockArgs := buildSearchFallbackSQL(false, acc, []int64{1, 2}, "體國 Café 2024", []ItemKind{KindMovie}, 20)
+	if strings.Contains(stockSQL, "paradedb") || strings.Contains(stockSQL, "@@@") {
+		t.Errorf("stock PG17 search SQL must not reference paradedb:\n%s", stockSQL)
+	}
+	if !strings.Contains(stockSQL, "ci.deleted_at IS NULL") {
+		t.Errorf("stock PG17 search SQL missing ci.deleted_at IS NULL:\n%s", stockSQL)
+	}
+	if got := strings.Count(stockSQL, "COALESCE(ci.search_text, '') ILIKE "); got != 3 {
+		t.Errorf("expected 3 multi-token search_text predicates, got %d:\n%s", got, stockSQL)
+	}
+	wantTokens := map[string]bool{"%体国%": false, "%cafe%": false, "%2024%": false}
+	for _, a := range stockArgs {
+		if s, ok := a.(string); ok {
+			if _, tracked := wantTokens[s]; tracked {
+				wantTokens[s] = true
+			}
+		}
+	}
+	for tok, found := range wantTokens {
+		if !found {
+			t.Errorf("stock PG17 search args missing folded token %q; args=%#v", tok, stockArgs)
 		}
 	}
 }
