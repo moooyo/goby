@@ -1,6 +1,7 @@
 package archlint_test
 
 import (
+	"bytes"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -11,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/moooyo/goby/internal/archlint"
 )
 
 const (
@@ -405,4 +408,58 @@ func parseOpenAPIRoutes(t *testing.T, yamlPath string) map[string]bool {
 		}
 	}
 	return routes
+}
+
+// TestOpenAPIGeneratedSDKInSync enforces zero drift between docs/api/*.yaml and
+// the generated TypeScript SDK contracts in web/shared/generated/*.ts.
+func TestOpenAPIGeneratedSDKInSync(t *testing.T) {
+	root := repoRoot(t)
+
+	for _, target := range archlint.DefaultOpenAPITargets() {
+		t.Run(target.Prefix, func(t *testing.T) {
+			specPath := filepath.Join(root, filepath.FromSlash(target.SpecRelPath))
+			rawSpec, err := os.ReadFile(specPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", target.SpecRelPath, err)
+			}
+
+			expected, err := archlint.GenerateTypeScriptFromOpenAPI(target.SpecRelPath, rawSpec, target.Prefix)
+			if err != nil {
+				t.Fatalf("generate TypeScript from %s: %v", target.SpecRelPath, err)
+			}
+
+			outPath := filepath.Join(root, filepath.FromSlash(target.OutRelPath))
+			actual, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatalf("read generated SDK %s: %v (run: go run ./scripts/gen-openapi-ts.go)", target.OutRelPath, err)
+			}
+
+			if !bytes.Equal(actual, expected) {
+				t.Errorf("%s is out of sync with %s (%s); run: go run ./scripts/gen-openapi-ts.go",
+					target.OutRelPath, target.SpecRelPath, firstLineDiff(actual, expected))
+			}
+		})
+	}
+}
+
+func firstLineDiff(actual, expected []byte) string {
+	aLines := strings.Split(string(actual), "\n")
+	eLines := strings.Split(string(expected), "\n")
+	maxLines := len(aLines)
+	if len(eLines) > maxLines {
+		maxLines = len(eLines)
+	}
+	for i := 0; i < maxLines; i++ {
+		var a, e string
+		if i < len(aLines) {
+			a = aLines[i]
+		}
+		if i < len(eLines) {
+			e = eLines[i]
+		}
+		if a != e {
+			return "first diff at line " + strconv.Itoa(i+1) + ": got " + strconv.Quote(a) + ", want " + strconv.Quote(e)
+		}
+	}
+	return "byte length mismatch"
 }

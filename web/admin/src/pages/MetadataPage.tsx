@@ -9,8 +9,10 @@ import type {
   CanonicalKind,
   CanonicalMetadata,
   CatalogSearchItem,
+  MergeItemsResponse,
   MetadataDocument,
   MetadataFormat,
+  SplitVersionResponse,
 } from '../api/adminClient';
 
 export interface MetadataPageProps {
@@ -75,6 +77,32 @@ function parseExternalIds(raw: string): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function parsePositiveIdList(raw: string): number[] | null {
+  const parts = raw
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (parts.length === 0) {
+    return null;
+  }
+  const seen = new Set<number>();
+  const ids: number[] = [];
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) {
+      return null;
+    }
+    const id = Number.parseInt(part, 10);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      return null;
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
 export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
   const [itemIdInput, setItemIdInput] = useState('1');
   const [loadedDoc, setLoadedDoc] = useState<MetadataDocument | null>(null);
@@ -115,8 +143,24 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
   const [exportContentType, setExportContentType] = useState('');
   const [exporting, setExporting] = useState(false);
 
+  // Identity graph merge & split controls
+  const [mergeTargetId, setMergeTargetId] = useState('');
+  const [mergeSourceIdsInput, setMergeSourceIdsInput] = useState('');
+  const [pendingMerge, setPendingMerge] = useState<{ targetId: number; sourceIds: number[] } | null>(
+    null,
+  );
+  const [merging, setMerging] = useState(false);
+  const [mergeResult, setMergeResult] = useState<MergeItemsResponse | null>(null);
+
+  const [splitVersionIdInput, setSplitVersionIdInput] = useState('');
+  const [splitTitleInput, setSplitTitleInput] = useState('');
+  const [splitting, setSplitting] = useState(false);
+  const [splitResult, setSplitResult] = useState<SplitVersionResponse | null>(null);
+
   function hydrateEditor(doc: MetadataDocument) {
     setLoadedDoc(doc);
+    setMergeTargetId(String(doc.item_id));
+    setPendingMerge(null);
     const meta = doc.metadata;
     setKind((meta.kind as CanonicalKind) || 'movie');
     setTitle(meta.title ?? '');
@@ -355,6 +399,108 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
+  }
+
+  function handleRequestMerge(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(null);
+    setNotice(null);
+
+    const rawTarget =
+      mergeTargetId.trim() || (loadedDoc ? String(loadedDoc.item_id) : itemIdInput.trim());
+    const targetId = /^\d+$/.test(rawTarget) ? Number.parseInt(rawTarget, 10) : NaN;
+    if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+      setError('Enter a valid positive integer target item ID for merge.');
+      return;
+    }
+
+    const sourceIds = parsePositiveIdList(mergeSourceIdsInput);
+    if (!sourceIds || sourceIds.length === 0) {
+      setError('Enter one or more comma-separated positive integer source item IDs to merge.');
+      return;
+    }
+    if (sourceIds.includes(targetId)) {
+      setError(`Target item #${targetId} cannot also appear in source item IDs.`);
+      return;
+    }
+
+    setPendingMerge({ targetId, sourceIds });
+  }
+
+  async function handleConfirmMerge() {
+    if (!pendingMerge) {
+      return;
+    }
+    setMerging(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await client.mergeItems({
+        target_item_id: pendingMerge.targetId,
+        source_item_ids: pendingMerge.sourceIds,
+      });
+      setMergeResult(res);
+      setPendingMerge(null);
+      setMergeSourceIdsInput('');
+      setNotice(
+        `Merged ${res.merged_source_ids.length} source item(s) into #${res.target_item_id}: moved ${res.moved_versions} version(s), merged ${res.merged_playstates} playstate(s).`,
+      );
+      if (loadedDoc?.item_id === res.target_item_id) {
+        try {
+          const refreshed = await client.getItemMetadata(res.target_item_id);
+          hydrateEditor(refreshed);
+        } catch {
+          // Keep merge confirmation visible even if metadata refresh fails.
+        }
+      }
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to merge catalog items.');
+    } finally {
+      setMerging(false);
+    }
+  }
+
+  async function handleSplitVersion(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(null);
+    setNotice(null);
+
+    const sourceItemId = loadedDoc?.item_id ?? parseItemId();
+    if (sourceItemId === null) {
+      return;
+    }
+    const rawVersion = splitVersionIdInput.trim();
+    const versionId = /^\d+$/.test(rawVersion) ? Number.parseInt(rawVersion, 10) : NaN;
+    if (!Number.isSafeInteger(versionId) || versionId <= 0) {
+      setError('Enter a valid positive integer version ID to split.');
+      return;
+    }
+
+    setSplitting(true);
+    try {
+      const res = await client.splitVersion(sourceItemId, {
+        version_id: versionId,
+        title: splitTitleInput.trim() || undefined,
+      });
+      setSplitResult(res);
+      setSplitVersionIdInput('');
+      setSplitTitleInput('');
+      setNotice(
+        `Split version #${res.moved_version_id} off item #${res.source_item_id} into new item #${res.new_item_id} (${res.copied_playstates} playstate(s) copied).`,
+      );
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to split media version.');
+    } finally {
+      setSplitting(false);
+    }
   }
 
   return (
@@ -758,6 +904,185 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
             <pre className="code-viewer code-viewer-sm">
               {exportOutput || 'Select a format and click Export to preview encoded output.'}
             </pre>
+          </div>
+        </div>
+      </div>
+
+      <div className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Identity Graph — Merge &amp; Split</h2>
+            <p className="panel-subtitle">
+              Transactionally merge duplicate items via <code>POST /admin/v1/items/merge</code> or split a multi-version asset via <code>POST /admin/v1/items/&#123;itemId&#125;/split</code> without losing user playstates.
+            </p>
+          </div>
+        </div>
+
+        <div className="split-grid">
+          <div className="subpanel">
+            <div>
+              <h3 className="subpanel-title">Merge Duplicate Items</h3>
+              <p className="panel-subtitle">
+                Moves versions, playstates, collections, and external IDs from source items into one target item of the same library and kind.
+              </p>
+            </div>
+
+            <form className="form-stack" onSubmit={handleRequestMerge}>
+              <div className="field">
+                <label htmlFor="merge-target-id">Target Item ID (kept)</label>
+                <input
+                  id="merge-target-id"
+                  type="number"
+                  min={1}
+                  step={1}
+                  placeholder={loadedDoc ? String(loadedDoc.item_id) : 'e.g. 10'}
+                  value={mergeTargetId}
+                  onChange={(e) => {
+                    setMergeTargetId(e.target.value);
+                    setPendingMerge(null);
+                  }}
+                  disabled={merging}
+                  required
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="merge-source-ids">Source Item IDs to Merge (comma-separated)</label>
+                <input
+                  id="merge-source-ids"
+                  type="text"
+                  className="mono"
+                  placeholder="e.g. 11, 12"
+                  value={mergeSourceIdsInput}
+                  onChange={(e) => {
+                    setMergeSourceIdsInput(e.target.value);
+                    setPendingMerge(null);
+                  }}
+                  disabled={merging}
+                  required
+                />
+              </div>
+
+              {pendingMerge ? (
+                <div className="alert alert-warn" role="status">
+                  <div>
+                    Confirm lossless merge of source item(s){' '}
+                    <code>{pendingMerge.sourceIds.map((id) => `#${id}`).join(', ')}</code> into
+                    target item <code>#{pendingMerge.targetId}</code>? Source items will be removed
+                    after versions and playstates transfer.
+                  </div>
+                  <div className="action-row" style={{ marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      disabled={merging}
+                      onClick={() => void handleConfirmMerge()}
+                    >
+                      {merging ? 'Merging...' : 'Confirm Merge'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={merging}
+                      onClick={() => setPendingMerge(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="action-row">
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={merging || !mergeSourceIdsInput.trim()}
+                  >
+                    Review Merge
+                  </button>
+                </div>
+              )}
+            </form>
+
+            {mergeResult && (
+              <div className="alert alert-ok" role="status">
+                Merged <code>{mergeResult.merged_source_ids.map((id) => `#${id}`).join(', ')}</code>{' '}
+                into <code>#{mergeResult.target_item_id}</code> (library #{mergeResult.library_id}) ·{' '}
+                <strong>{mergeResult.moved_versions}</strong> version(s) moved ·{' '}
+                <strong>{mergeResult.merged_playstates}</strong> playstate(s) merged.
+              </div>
+            )}
+          </div>
+
+          <div className="subpanel">
+            <div>
+              <h3 className="subpanel-title">Split Version Off Selected Item</h3>
+              <p className="panel-subtitle">
+                Detaches one <code>version_id</code> from item{' '}
+                <code>#{loadedDoc?.item_id ?? (itemIdInput.trim() || '?')}</code> into a new catalog item and copies playstates.
+              </p>
+            </div>
+
+            <form className="form-stack" onSubmit={handleSplitVersion}>
+              <div className="field">
+                <label htmlFor="split-version-id">Version ID to Split</label>
+                <input
+                  id="split-version-id"
+                  type="number"
+                  min={1}
+                  step={1}
+                  placeholder="e.g. 305"
+                  value={splitVersionIdInput}
+                  onChange={(e) => setSplitVersionIdInput(e.target.value)}
+                  disabled={splitting}
+                  required
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="split-title">New Item Title (optional)</label>
+                <input
+                  id="split-title"
+                  type="text"
+                  placeholder="Leave blank to inherit source title"
+                  value={splitTitleInput}
+                  onChange={(e) => setSplitTitleInput(e.target.value)}
+                  disabled={splitting}
+                />
+              </div>
+
+              <div className="action-row">
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={splitting || !splitVersionIdInput.trim()}
+                >
+                  {splitting ? 'Splitting...' : 'Split Version'}
+                </button>
+              </div>
+            </form>
+
+            {splitResult && (
+              <div className="alert alert-ok" role="status">
+                <div>
+                  Created new item <code>#{splitResult.new_item_id}</code> from item{' '}
+                  <code>#{splitResult.source_item_id}</code> (moved version{' '}
+                  <code>#{splitResult.moved_version_id}</code> · copied{' '}
+                  <strong>{splitResult.copied_playstates}</strong> playstate(s)).
+                </div>
+                <div className="action-row" style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setItemIdInput(String(splitResult.new_item_id));
+                      void loadItemById(splitResult.new_item_id);
+                    }}
+                  >
+                    Load Item #{splitResult.new_item_id}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>

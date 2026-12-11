@@ -605,6 +605,136 @@ test('AdminClient covers P4 operational endpoints (enable/password/sessions, lib
   assert.equal(calls[9].headers.Authorization, 'Bearer adm-token');
 });
 
+test('AdminClient covers mergeItems, splitVersion, and triggerWebhookIngest (Bearer & X-Webhook-Token)', async () => {
+  const { fetchImpl, calls } = createMockFetch((call) => {
+    if (call.method === 'POST' && call.url === '/admin/v1/items/merge') {
+      return {
+        status: 200,
+        body: {
+          target_item_id: 10,
+          merged_source_ids: [11, 12],
+          moved_versions: 2,
+          merged_playstates: 3,
+          library_id: 1,
+        },
+      };
+    }
+    if (call.method === 'POST' && call.url === '/admin/v1/items/10/split') {
+      return {
+        status: 201,
+        body: {
+          source_item_id: 10,
+          new_item_id: 99,
+          moved_version_id: 305,
+          copied_playstates: 2,
+          library_id: 1,
+        },
+      };
+    }
+    if (call.method === 'POST' && call.url === '/admin/v1/webhooks/ingest') {
+      return {
+        status: 202,
+        body: {
+          jobs_enqueued: 2,
+          prefixes: ['Movies/Dune (2021)', 'Movies/Arrival (2016)'],
+          library_id: 1,
+        },
+      };
+    }
+    return { status: 404 };
+  });
+
+  const client = new AdminClient('', fetchImpl);
+  client.setSession('adm-token');
+
+  const merged = await client.mergeItems({
+    target_item_id: 10,
+    source_item_ids: [11, 12],
+  });
+  assert.equal(merged.target_item_id, 10);
+  assert.deepEqual(merged.merged_source_ids, [11, 12]);
+  assert.equal(merged.moved_versions, 2);
+  assert.equal(merged.merged_playstates, 3);
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url, '/admin/v1/items/merge');
+  assert.equal(calls[0].headers.Authorization, 'Bearer adm-token');
+  assert.deepEqual(JSON.parse(calls[0].body ?? '{}'), {
+    target_item_id: 10,
+    source_item_ids: [11, 12],
+  });
+
+  const split = await client.splitVersion(10, {
+    version_id: 305,
+    title: '  Director Cut  ',
+  });
+  assert.equal(split.new_item_id, 99);
+  assert.equal(split.moved_version_id, 305);
+  assert.equal(split.copied_playstates, 2);
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].url, '/admin/v1/items/10/split');
+  assert.equal(calls[1].headers.Authorization, 'Bearer adm-token');
+  assert.deepEqual(JSON.parse(calls[1].body ?? '{}'), {
+    version_id: 305,
+    title: 'Director Cut',
+  });
+
+  // Omit blank title cleanly.
+  await client.splitVersion(10, { version_id: 305, title: '   ' });
+  assert.deepEqual(JSON.parse(calls[2].body ?? '{}'), { version_id: 305 });
+
+  // Native webhook ingest authenticated via admin Bearer session.
+  const whBearer = await client.triggerWebhookIngest({
+    library_id: 1,
+    paths: ['Movies/Dune (2021)/Dune.mkv', 'Movies/Arrival (2016)'],
+  });
+  assert.equal(whBearer.jobs_enqueued, 2);
+  assert.equal(whBearer.library_id, 1);
+  assert.equal(calls[3].method, 'POST');
+  assert.equal(calls[3].url, '/admin/v1/webhooks/ingest');
+  assert.equal(calls[3].headers.Authorization, 'Bearer adm-token');
+  assert.equal(calls[3].headers['X-Webhook-Token'], undefined);
+  assert.deepEqual(JSON.parse(calls[3].body ?? '{}'), {
+    library_id: 1,
+    paths: ['Movies/Dune (2021)/Dune.mkv', 'Movies/Arrival (2016)'],
+  });
+
+  // Webhook ingest authenticated via static X-Webhook-Token (does not shadow with Bearer).
+  const whStatic = await client.triggerWebhookIngest(
+    {
+      eventType: 'Download',
+      movie: { folderPath: '/media/Movies/Dune (2021)' },
+      movieFile: { relativePath: 'Dune.mkv' },
+    },
+    '  hook-secret-42  ',
+  );
+  assert.equal(whStatic.jobs_enqueued, 2);
+  assert.equal(calls[4].headers['X-Webhook-Token'], 'hook-secret-42');
+  assert.equal(calls[4].headers.Authorization, undefined);
+
+  // Client-side validation rejects invalid IDs and empty source lists before hitting fetch.
+  await assert.rejects(
+    () => client.mergeItems({ target_item_id: 10, source_item_ids: [] }),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+  await assert.rejects(
+    () => client.mergeItems({ target_item_id: 0, source_item_ids: [11] }),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+  await assert.rejects(
+    () => client.mergeItems({ target_item_id: 10, source_item_ids: [11, -2] }),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+  await assert.rejects(
+    () => client.splitVersion(0, { version_id: 305 }),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+  await assert.rejects(
+    () => client.splitVersion(10, { version_id: 0 }),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+  assert.equal(calls.length, 5);
+});
+
 test('AdminClient surfaces structured API errors and validates positive IDs', async () => {
   const { fetchImpl } = createMockFetch(() => ({
     status: 403,

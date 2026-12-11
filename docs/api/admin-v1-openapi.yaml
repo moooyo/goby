@@ -698,6 +698,7 @@ components:
           format: int64
     User:
       type: object
+      required: [id, username, role, disabled, max_bitrate_bps, max_active_sessions, allow_transcode, allow_download, policy_version, created_at, updated_at]
       properties:
         id:
           type: integer
@@ -725,8 +726,13 @@ components:
           type: boolean
         allow_download:
           type: boolean
+        ui_prefs:
+          type: object
         policy_version:
           type: integer
+        auth_gen:
+          type: integer
+          format: int64
         allowed_libraries:
           type: array
           items:
@@ -764,6 +770,7 @@ components:
           type: boolean
         max_parental_rating:
           type: integer
+          nullable: true
         blocked_tags:
           type: array
           items:
@@ -777,6 +784,8 @@ components:
           type: boolean
         allow_download:
           type: boolean
+        ui_prefs:
+          type: object
         allowed_libraries:
           type: array
           items:
@@ -790,6 +799,7 @@ components:
           enum: [admin, user]
         max_parental_rating:
           type: integer
+          nullable: true
         clear_max_parental:
           type: boolean
         blocked_tags:
@@ -805,6 +815,8 @@ components:
           type: boolean
         allow_download:
           type: boolean
+        ui_prefs:
+          type: object
         allowed_libraries:
           type: array
           items:
@@ -960,6 +972,7 @@ components:
           type: integer
     ActiveStream:
       type: object
+      required: [session_id, user_id, item_id, asset_id, tier, position_ms, paused, node_id, updated_at]
       properties:
         session_id:
           type: integer
@@ -975,7 +988,7 @@ components:
           format: int64
         tier:
           type: string
-          enum: [direct_play, cmaf_remux, demuxed_hybrid, transcode]
+          enum: [direct_play, cmaf_remux, demuxed_hybrid, window_transcode, transcode]
         position_ms:
           type: integer
           format: int64
@@ -996,16 +1009,165 @@ components:
             $ref: '#/components/schemas/ActiveStream'
         total:
           type: integer
+    PlaybackDecisionSummary:
+      type: object
+      required: [total_plans, by_tier, by_reason]
+      properties:
+        total_plans:
+          type: integer
+          format: int64
+        by_tier:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+        by_reason:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+    PlaybackDecisionTrace:
+      type: object
+      required: [timestamp, protocol, user_id, session_id, item_id, asset_id, tier, profile_hash, subtitle_delivery, plan_duration_us]
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        protocol:
+          type: string
+        user_id:
+          type: integer
+          format: int64
+        session_id:
+          type: integer
+          format: int64
+        item_id:
+          type: integer
+          format: int64
+        asset_id:
+          type: integer
+          format: int64
+        tier:
+          type: string
+        profile_hash:
+          type: string
+        audio_profile_hash:
+          type: string
+        transcode_reason:
+          type: string
+        subtitle_delivery:
+          type: string
+        source_video_codec:
+          type: string
+        source_width:
+          type: integer
+        source_height:
+          type: integer
+        source_hdr:
+          type: boolean
+        target_video_codec:
+          type: string
+        target_width:
+          type: integer
+        target_height:
+          type: integer
+        target_bitrate_bps:
+          type: integer
+          format: int64
+        target_audio_codec:
+          type: string
+        target_bit_depth:
+          type: integer
+        tone_map_sdr:
+          type: boolean
+        plan_duration_us:
+          type: integer
+          format: int64
     PlaybackDiagnosticsResponse:
       type: object
       required: [summary, recent]
       properties:
         summary:
-          type: object
+          $ref: '#/components/schemas/PlaybackDecisionSummary'
         recent:
           type: array
           items:
-            type: object
+            $ref: '#/components/schemas/PlaybackDecisionTrace'
+    CodecCap:
+      type: object
+      required: [codec, max_bit_depth]
+      properties:
+        codec:
+          type: string
+        profiles:
+          type: array
+          items:
+            type: string
+        max_bit_depth:
+          type: integer
+        chroma:
+          type: array
+          items:
+            type: string
+    FilterCap:
+      type: object
+      required: [scale_vaapi, deinterlace_vaapi, vulkan_libplacebo, vulkan_yadif]
+      properties:
+        scale_vaapi:
+          type: boolean
+        deinterlace_vaapi:
+          type: boolean
+        vulkan_libplacebo:
+          type: boolean
+        vulkan_yadif:
+          type: boolean
+        vaapi_vulkan_reverse_hwmap:
+          type: boolean
+        scale_cuda:
+          type: boolean
+        scale_qsv:
+          type: boolean
+    HardwareMatrix:
+      type: object
+      required: [backend, filters]
+      properties:
+        backend:
+          type: string
+        device_path:
+          type: string
+        vendor:
+          type: string
+        decode:
+          type: array
+          items:
+            $ref: '#/components/schemas/CodecCap'
+        encode:
+          type: array
+          items:
+            $ref: '#/components/schemas/CodecCap'
+        filters:
+          $ref: '#/components/schemas/FilterCap'
+    WorkerRecord:
+      type: object
+      required: [worker_id, advertise_url, capabilities, encode_slots, free_slots, ewma_load, draining, last_heartbeat_at]
+      properties:
+        worker_id:
+          type: string
+        advertise_url:
+          type: string
+        capabilities:
+          $ref: '#/components/schemas/HardwareMatrix'
+        encode_slots:
+          type: integer
+        free_slots:
+          type: integer
+        ewma_load:
+          type: number
+        draining:
+          type: boolean
+        last_heartbeat_at:
+          type: string
+          format: date-time
     WorkersResponse:
       type: object
       required: [workers, total]
@@ -1013,9 +1175,100 @@ components:
         workers:
           type: array
           items:
-            type: object
+            $ref: '#/components/schemas/WorkerRecord'
         total:
           type: integer
+    MetadataOrdering:
+      type: object
+      required: [scheme]
+      properties:
+        scheme:
+          type: string
+          enum: [aired, dvd, absolute, custom]
+        group_num:
+          type: integer
+        item_num:
+          type: integer
+    MetadataEntityRef:
+      type: object
+      required: [kind, name]
+      properties:
+        kind:
+          type: string
+          enum: [person, genre, studio, network, tag]
+        name:
+          type: string
+        role:
+          type: string
+        character:
+          type: string
+        sort_order:
+          type: integer
+    CanonicalMetadata:
+      type: object
+      required: [format, version, kind]
+      properties:
+        format:
+          type: string
+        version:
+          type: integer
+        kind:
+          type: string
+          enum: [movie, series, season, episode, album, track, other, ""]
+        canonical_key:
+          type: string
+        title:
+          type: string
+        sort_title:
+          type: string
+        original_title:
+          type: string
+        overview:
+          type: string
+        tagline:
+          type: string
+        release_year:
+          type: integer
+        premiere_date:
+          type: string
+        parental_rating:
+          type: string
+        community_rating:
+          type: number
+        orderings:
+          type: array
+          items:
+            $ref: '#/components/schemas/MetadataOrdering'
+        genres:
+          type: array
+          items:
+            type: string
+        tags:
+          type: array
+          items:
+            type: string
+        studios:
+          type: array
+          items:
+            type: string
+        external_ids:
+          type: object
+          additionalProperties:
+            type: string
+        ratings:
+          type: object
+          additionalProperties:
+            type: number
+        entities:
+          type: array
+          items:
+            $ref: '#/components/schemas/MetadataEntityRef'
+        artwork:
+          type: object
+          additionalProperties:
+            type: string
+        extra:
+          type: object
     MetadataDocument:
       type: object
       required: [item_id, metadata, locked_fields]
@@ -1024,7 +1277,7 @@ components:
           type: integer
           format: int64
         metadata:
-          type: object
+          $ref: '#/components/schemas/CanonicalMetadata'
         locked_fields:
           type: array
           items:
@@ -1034,7 +1287,7 @@ components:
       required: [metadata]
       properties:
         metadata:
-          type: object
+          $ref: '#/components/schemas/CanonicalMetadata'
         lock_fields:
           type: array
           items:
@@ -1097,6 +1350,23 @@ components:
         library_id:
           type: integer
           format: int64
+    WebhookFolderRef:
+      type: object
+      properties:
+        folderPath:
+          type: string
+    WebhookPathRef:
+      type: object
+      properties:
+        path:
+          type: string
+    WebhookFileRef:
+      type: object
+      properties:
+        relativePath:
+          type: string
+        path:
+          type: string
     WebhookIngestRequest:
       type: object
       description: Native {library_id, paths} payload or Sonarr/Radarr/Lidarr webhook event payload.
@@ -1111,23 +1381,23 @@ components:
         eventType:
           type: string
         movie:
-          type: object
+          $ref: '#/components/schemas/WebhookFolderRef'
         movieFile:
-          type: object
+          $ref: '#/components/schemas/WebhookFileRef'
         series:
-          type: object
+          $ref: '#/components/schemas/WebhookPathRef'
         episodeFile:
-          type: object
+          $ref: '#/components/schemas/WebhookFileRef'
         episodeFiles:
           type: array
           items:
-            type: object
+            $ref: '#/components/schemas/WebhookFileRef'
         artist:
-          type: object
+          $ref: '#/components/schemas/WebhookPathRef'
         trackFiles:
           type: array
           items:
-            type: object
+            $ref: '#/components/schemas/WebhookFileRef'
     WebhookIngestResponse:
       type: object
       required: [jobs_enqueued, prefixes, library_id]

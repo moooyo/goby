@@ -28,7 +28,7 @@ paths:
               $ref: '#/components/schemas/LoginRequest'
       responses:
         '200':
-          description: Session token, user profile, and scoped blob capability ticket
+          description: Session token and authenticated user profile
           content:
             application/json:
               schema:
@@ -138,7 +138,7 @@ paths:
           in: query
           schema:
             type: integer
-            default: 24
+            default: 25
       responses:
         '200':
           description: Search results
@@ -1037,6 +1037,7 @@ components:
               type: string
     User:
       type: object
+      required: [id, username, role, disabled, max_bitrate_bps, allow_transcode, allow_download, policy_version]
       properties:
         id:
           type: integer
@@ -1064,8 +1065,13 @@ components:
           type: boolean
         allow_download:
           type: boolean
+        ui_prefs:
+          type: object
         policy_version:
           type: integer
+        auth_gen:
+          type: integer
+          format: int64
         allowed_libraries:
           type: array
           items:
@@ -1192,7 +1198,7 @@ components:
           format: int64
         tier:
           type: string
-          enum: [direct_play, cmaf_remux, demuxed_hybrid, transcode]
+          enum: [direct_play, cmaf_remux, demuxed_hybrid, window_transcode]
         stream_url:
           type: string
         expires_at_unix_ms:

@@ -159,6 +159,27 @@ export function App() {
     return () => controller.abort();
   }, [session?.token]);
 
+  // Hydrate top-nav library views when reloading directly on non-home routes.
+  useEffect(() => {
+    if (!session) {
+      setViews([]);
+      return;
+    }
+    if (views.length > 0 || route.page === 'home') return;
+    const controller = new AbortController();
+    api
+      .getHome(1, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted && res.views && res.views.length > 0) {
+          setViews(res.views);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: HomePage also hydrates views when visited.
+      });
+    return () => controller.abort();
+  }, [session?.token, views.length, route.page]);
+
   // Auto-dismiss toast notifications.
   useEffect(() => {
     if (!toast) return;

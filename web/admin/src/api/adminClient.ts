@@ -3,212 +3,128 @@
 // Bearer credentials stay in volatile process/React memory only and are never
 // written to browser storage.
 
-export type UserRole = 'admin' | 'user';
+import type {
+  ActivePlaybackResponse,
+  ActiveStream,
+  AdminV1OperationId,
+  AdminV1Operations,
+  AdminV1RouteKey,
+  AdminV1Routes,
+  CanonicalMetadata,
+  CodecCap,
+  CreateLibraryInput,
+  CreateUserRequest,
+  ErrorEnvelope,
+  FilterCap,
+  HardwareMatrix,
+  HealthResponse,
+  InitializeSetupRequest,
+  InitializeSetupResponse,
+  JobsResponse,
+  JobSummary,
+  LibrariesResponse,
+  LibrarySummary,
+  MergeItemsRequest,
+  MergeItemsResult,
+  MetadataDocument,
+  MetadataEntityRef,
+  MetadataOrdering,
+  PlaybackDecisionSummary,
+  PlaybackDecisionTrace,
+  PlaybackDiagnosticsResponse,
+  ResetPasswordRequest,
+  ScanLibraryRequest,
+  ScanLibraryResponse,
+  SetupStatusResponse,
+  SplitVersionRequest,
+  SplitVersionResult,
+  UpdateLibraryInput,
+  UpdateMetadataRequest,
+  UpdatePolicyRequest,
+  User,
+  UserSessionsResponse,
+  UserSessionSummary,
+  UsersResponse,
+  WebhookFileRef,
+  WebhookFolderRef,
+  WebhookIngestRequest,
+  WebhookIngestResponse,
+  WebhookPathRef,
+  WorkerRecord,
+  WorkersResponse,
+} from '../../../shared/generated/adminV1Types.ts';
 
-export interface AdminUser {
-  id: number;
-  username: string;
-  role: UserRole;
-  disabled: boolean;
-  max_parental_rating?: number | null;
-  blocked_tags?: string[];
-  max_bitrate_bps: number;
-  max_active_sessions: number;
-  allow_transcode: boolean;
-  allow_download: boolean;
-  ui_prefs?: Record<string, unknown>;
-  policy_version: number;
-  allowed_libraries?: number[];
-  created_at: string;
-  updated_at: string;
-}
+export type {
+  ActivePlaybackResponse,
+  ActiveStream,
+  AdminV1OperationId,
+  AdminV1Operations,
+  AdminV1RouteKey,
+  AdminV1Routes,
+  CanonicalMetadata,
+  CodecCap,
+  CreateLibraryInput,
+  CreateUserRequest,
+  ErrorEnvelope,
+  FilterCap,
+  HardwareMatrix,
+  HealthResponse,
+  InitializeSetupRequest,
+  InitializeSetupResponse,
+  JobsResponse,
+  JobSummary,
+  LibrariesResponse,
+  LibrarySummary,
+  MergeItemsRequest,
+  MergeItemsResult,
+  MetadataDocument,
+  MetadataEntityRef,
+  MetadataOrdering,
+  PlaybackDecisionSummary,
+  PlaybackDecisionTrace,
+  PlaybackDiagnosticsResponse,
+  ResetPasswordRequest,
+  ScanLibraryRequest,
+  ScanLibraryResponse,
+  SetupStatusResponse,
+  SplitVersionRequest,
+  SplitVersionResult,
+  UpdateLibraryInput,
+  UpdateMetadataRequest,
+  UpdatePolicyRequest,
+  UserSessionsResponse,
+  UserSessionSummary,
+  UsersResponse,
+  WebhookFileRef,
+  WebhookFolderRef,
+  WebhookIngestRequest,
+  WebhookIngestResponse,
+  WebhookPathRef,
+  WorkerRecord,
+  WorkersResponse,
+};
+
+export type AdminUser = User;
+export type UserRole = AdminUser['role'];
+export type UpdateUserPolicyRequest = UpdatePolicyRequest;
+export type UserSession = UserSessionSummary;
+export type LibraryKind = LibrarySummary['kind'];
+export type OrderingScheme = NonNullable<LibrarySummary['default_ordering_scheme']>;
+export type CreateLibraryRequest = CreateLibraryInput;
+export type UpdateLibraryRequest = UpdateLibraryInput;
+export type BackgroundJob = JobSummary;
+export type MergeItemsResponse = MergeItemsResult;
+export type SplitVersionResponse = SplitVersionResult;
+export type CanonicalKind = Exclude<CanonicalMetadata['kind'], ''>;
+export type MetadataFormat = NonNullable<
+  AdminV1Operations['exportItemMetadata']['queryParams']['format']
+>;
 
 export interface LoginResponse {
   access_token: string;
   token_type: string;
   session_id: number;
   user: AdminUser;
-}
-
-export interface HealthResponse {
-  status: string;
-  node_id: string;
-}
-
-export interface UsersResponse {
-  users: AdminUser[];
-  total: number;
-}
-
-export interface CreateUserRequest {
-  username: string;
-  password: string;
-  role?: UserRole;
-  disabled?: boolean;
-  max_parental_rating?: number | null;
-  blocked_tags?: string[];
-  max_bitrate_bps?: number;
-  max_active_sessions?: number;
-  allow_transcode?: boolean;
-  allow_download?: boolean;
-  ui_prefs?: Record<string, unknown>;
-  allowed_libraries?: number[];
-}
-
-export interface UpdateUserPolicyRequest {
-  role?: UserRole;
-  max_parental_rating?: number | null;
-  clear_max_parental?: boolean;
-  blocked_tags?: string[];
-  max_bitrate_bps?: number;
-  max_active_sessions?: number;
-  allow_transcode?: boolean;
-  allow_download?: boolean;
-  ui_prefs?: Record<string, unknown>;
-  allowed_libraries?: number[];
-}
-
-export interface UserSession {
-  id: number;
-  client_name?: string;
-  device_id?: string;
-  protocol: string;
-  expires_at: string;
-  last_seen_at: string;
-}
-
-export interface UserSessionsResponse {
-  sessions: UserSession[];
-}
-
-export type LibraryKind = 'movie' | 'tv' | 'music' | 'mixed';
-
-export interface LibrarySummary {
-  id: number;
-  name: string;
-  kind: LibraryKind;
-  storage_uri: string;
-  item_count: number;
-  default_ordering_scheme?: OrderingScheme;
-}
-
-export interface LibrariesResponse {
-  libraries: LibrarySummary[];
-  total: number;
-}
-
-export interface CreateLibraryRequest {
-  name: string;
-  kind: LibraryKind;
-  storage_uri: string;
-}
-
-export interface UpdateLibraryRequest {
-  name: string;
-  default_ordering_scheme?: OrderingScheme;
-}
-
-export interface SetupStatusResponse {
-  initialized: boolean;
-}
-
-export interface InitializeSetupRequest {
-  username: string;
-  password: string;
-  library_name?: string;
-  library_kind?: LibraryKind;
-  library_path?: string;
-}
-
-export interface InitializeSetupResponse {
-  access_token: string;
-  token_type: string;
-  session_id: number;
-  user: AdminUser;
-  library?: LibrarySummary;
-  scan_job_id?: number;
-}
-
-export interface ScanLibraryRequest {
-  force?: boolean;
-  prefix?: string;
-}
-
-export interface ScanLibraryResponse {
-  job_id: number;
-  kind: string;
-  library_id: number;
-  prefix?: string;
-  enqueued: boolean;
-}
-
-export interface BackgroundJob {
-  id: number;
-  kind: string;
-  resource_key: string;
-  priority: number;
-  state: string;
-  attempts: number;
-  max_attempts: number;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface JobsResponse {
-  jobs: BackgroundJob[];
-}
-
-export interface ActiveStream {
-  session_id: number;
-  user_id: number;
-  item_id: number;
-  asset_id: number;
-  tier: string;
-  position_ms: number;
-  paused: boolean;
-  node_id: string;
-  updated_at: number;
-}
-
-export interface ActivePlaybackResponse {
-  streams: ActiveStream[];
-  total: number;
-}
-
-export interface PlaybackDecisionSummary {
-  total_plans: number;
-  by_tier: Record<string, number>;
-  by_reason: Record<string, number>;
-}
-
-export interface PlaybackDecisionTrace {
-  timestamp: string;
-  protocol: string;
-  user_id: number;
-  session_id: number;
-  item_id: number;
-  asset_id: number;
-  tier: string;
-  profile_hash: string;
-  transcode_reason?: string;
-  subtitle_delivery: string;
-  source_video_codec?: string;
-  source_width?: number;
-  source_height?: number;
-  source_hdr?: boolean;
-  target_video_codec?: string;
-  target_width?: number;
-  target_height?: number;
-  target_bitrate_bps?: number;
-  target_audio_codec?: string;
-  target_bit_depth?: number;
-  tone_map_sdr?: boolean;
-  plan_duration_us: number;
-}
-
-export interface PlaybackDiagnosticsResponse {
-  summary: PlaybackDecisionSummary;
-  recent: PlaybackDecisionTrace[];
 }
 
 export interface CatalogSearchItem {
@@ -225,108 +141,6 @@ export interface CatalogSearchResponse {
   items: CatalogSearchItem[];
   total: number;
 }
-
-export interface CodecCap {
-  codec: string;
-  profiles?: string[];
-  max_bit_depth: number;
-  chroma?: string[];
-}
-
-export interface FilterCap {
-  scale_vaapi: boolean;
-  deinterlace_vaapi: boolean;
-  vulkan_libplacebo: boolean;
-  vulkan_yadif: boolean;
-}
-
-export interface HardwareMatrix {
-  backend: string;
-  device_path?: string;
-  vendor?: string;
-  decode?: CodecCap[];
-  encode?: CodecCap[];
-  filters: FilterCap;
-}
-
-export interface WorkerRecord {
-  worker_id: string;
-  advertise_url: string;
-  capabilities: HardwareMatrix;
-  encode_slots: number;
-  free_slots: number;
-  ewma_load: number;
-  draining: boolean;
-  last_heartbeat_at: string;
-}
-
-export interface WorkersResponse {
-  workers: WorkerRecord[];
-  total: number;
-}
-
-export type CanonicalKind =
-  | 'movie'
-  | 'series'
-  | 'season'
-  | 'episode'
-  | 'album'
-  | 'track'
-  | 'other';
-
-export type OrderingScheme = 'aired' | 'dvd' | 'absolute' | 'custom';
-
-export interface MetadataOrdering {
-  scheme: OrderingScheme;
-  group_num?: number;
-  item_num?: number;
-}
-
-export interface MetadataEntityRef {
-  kind: 'person' | 'genre' | 'studio' | 'network' | 'tag';
-  name: string;
-  role?: string;
-  character?: string;
-  sort_order?: number;
-}
-
-export interface CanonicalMetadata {
-  format: string;
-  version: number;
-  kind: CanonicalKind | '';
-  canonical_key?: string;
-  title?: string;
-  sort_title?: string;
-  original_title?: string;
-  overview?: string;
-  tagline?: string;
-  release_year?: number;
-  premiere_date?: string;
-  parental_rating?: string;
-  community_rating?: number;
-  orderings?: MetadataOrdering[];
-  genres?: string[];
-  tags?: string[];
-  studios?: string[];
-  external_ids?: Record<string, string>;
-  ratings?: Record<string, number>;
-  entities?: MetadataEntityRef[];
-  artwork?: Record<string, string>;
-  extra?: Record<string, unknown>;
-}
-
-export interface MetadataDocument {
-  item_id: number;
-  metadata: CanonicalMetadata;
-  locked_fields: string[];
-}
-
-export interface UpdateMetadataRequest {
-  metadata: CanonicalMetadata;
-  lock_fields?: string[];
-}
-
-export type MetadataFormat = 'goby' | 'emby_nfo' | 'plex';
 
 export const LOCKABLE_METADATA_FIELDS = [
   'title',
@@ -367,13 +181,6 @@ export class AdminApiError extends Error {
 }
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
-
-interface ErrorEnvelope {
-  error?: {
-    code?: string;
-    message?: string;
-  };
-}
 
 export class AdminClient {
   private readonly baseUrl: string;
@@ -477,7 +284,7 @@ export class AdminClient {
     await this.requestEmpty('POST', `/admin/v1/users/${encodeId(userId)}/disable`);
   }
 
-  async enableUser(userId: number): Promise<void> {
+  async enableUser(userId: number): Promise<AdminV1Operations['enableUser']['responses'][204]> {
     await this.requestEmpty('POST', `/admin/v1/users/${encodeId(userId)}/enable`);
   }
 
@@ -513,9 +320,10 @@ export class AdminClient {
   }
 
   async updateLibrary(libraryId: number, req: UpdateLibraryRequest): Promise<LibrarySummary> {
-    const payload: UpdateLibraryRequest = {
-      name: req.name.trim(),
-    };
+    const payload: UpdateLibraryRequest = {};
+    if (req.name !== undefined) {
+      payload.name = req.name.trim();
+    }
     if (req.default_ordering_scheme) {
       payload.default_ordering_scheme = req.default_ordering_scheme;
     }
@@ -660,6 +468,63 @@ export class AdminClient {
     };
   }
 
+  async mergeItems(req: MergeItemsRequest): Promise<MergeItemsResponse> {
+    encodeId(req.target_item_id);
+    if (!Array.isArray(req.source_item_ids) || req.source_item_ids.length === 0) {
+      throw new AdminApiError(
+        400,
+        'invalid_request',
+        'At least one source item ID is required to merge.',
+      );
+    }
+    for (const sourceId of req.source_item_ids) {
+      encodeId(sourceId);
+    }
+    return this.requestJson<MergeItemsResponse>('POST', '/admin/v1/items/merge', {
+      target_item_id: req.target_item_id,
+      source_item_ids: req.source_item_ids,
+    });
+  }
+
+  async splitVersion(itemId: number, req: SplitVersionRequest): Promise<SplitVersionResponse> {
+    const encodedItemId = encodeId(itemId);
+    encodeId(req.version_id);
+    const payload: SplitVersionRequest = {
+      version_id: req.version_id,
+    };
+    const trimmedTitle = req.title?.trim();
+    if (trimmedTitle) {
+      payload.title = trimmedTitle;
+    }
+    return this.requestJson<SplitVersionResponse>(
+      'POST',
+      `/admin/v1/items/${encodedItemId}/split`,
+      payload,
+    );
+  }
+
+  async triggerWebhookIngest(
+    payload: WebhookIngestRequest,
+    webhookToken?: string,
+  ): Promise<WebhookIngestResponse> {
+    const trimmedToken = webhookToken?.trim();
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+    if (trimmedToken) {
+      headers['X-Webhook-Token'] = trimmedToken;
+    }
+    const resp = await this.rawFetch(
+      'POST',
+      '/admin/v1/webhooks/ingest',
+      headers,
+      JSON.stringify(payload),
+      !trimmedToken,
+    );
+    return (await resp.json()) as WebhookIngestResponse;
+  }
+
   async getMetrics(): Promise<string> {
     const resp = await this.rawFetch(
       'GET',
@@ -750,7 +615,7 @@ async function parseApiError(resp: Response): Promise<AdminApiError> {
   const raw = await resp.text();
   if (raw) {
     try {
-      const parsed = JSON.parse(raw) as ErrorEnvelope;
+      const parsed = JSON.parse(raw) as Partial<ErrorEnvelope>;
       if (parsed.error && (parsed.error.message || parsed.error.code)) {
         return new AdminApiError(
           resp.status,

@@ -1,40 +1,40 @@
-// Protocol-neutral Native API v1, MediaPlane v1, and Admin API v1 TypeScript SDK.
+// Protocol-neutral Native API v1 and MediaPlane v1 TypeScript SDK.
 // Zero Emby coupling: all timestamps/durations are in milliseconds and IDs are int64 numbers.
 
-export type UserRole = 'admin' | 'user';
+import type {
+  ErrorEnvelope,
+  LoginRequest,
+  LoginResponse,
+  MeResponse,
+  PlaybackProgressRequest,
+  PlaybackSessionResponse as GeneratedPlaybackSessionResponse,
+  PlaybackStopRequest,
+  User as GeneratedUser,
+  V1OperationId,
+  V1Operations,
+  V1RouteKey,
+  V1Routes,
+  WorkerHeartbeatRequest,
+  WorkerRegisterRequest,
+} from './generated/v1Types.ts';
 
-export interface NativeUser {
-  id: number;
-  username: string;
-  role: UserRole;
-  disabled: boolean;
-  max_parental_rating?: number;
-  blocked_tags?: string[];
-  max_bitrate_bps: number;
-  max_active_sessions?: number;
-  allow_transcode: boolean;
-  allow_download: boolean;
-  ui_prefs?: Record<string, unknown>;
-  policy_version: number;
-  allowed_libraries?: number[];
-  created_at?: string;
-  updated_at?: string;
-}
+export type {
+  ErrorEnvelope,
+  LoginRequest,
+  LoginResponse,
+  MeResponse,
+  PlaybackProgressRequest,
+  PlaybackStopRequest,
+  V1OperationId,
+  V1Operations,
+  V1RouteKey,
+  V1Routes,
+  WorkerHeartbeatRequest,
+  WorkerRegisterRequest,
+};
 
-export interface LoginResponse {
-  access_token: string;
-  token_type: string;
-  session_id: number;
-  user: NativeUser;
-}
-
-export interface MeResponse {
-  session_id: number;
-  protocol: string;
-  client_name?: string;
-  device_id?: string;
-  user: NativeUser;
-}
+export type NativeUser = GeneratedUser;
+export type UserRole = NativeUser['role'];
 
 export type ItemKind =
   | 'movie'
@@ -200,11 +200,7 @@ export interface ItemListResponse {
   total: number;
 }
 
-export type DeliveryTier =
-  | 'direct_play'
-  | 'cmaf_remux'
-  | 'demuxed_hybrid'
-  | 'window_transcode';
+export type DeliveryTier = NonNullable<GeneratedPlaybackSessionResponse['tier']>;
 
 export type SubtitleDelivery = 'none' | 'external' | 'burn_in';
 
@@ -314,20 +310,6 @@ export interface PlaybackSessionResponse {
   subtitle_tracks: SubtitleTrackDTO[];
   font_urls?: string[];
   markers: MarkerDTO[];
-}
-
-export interface PlaybackProgressRequest {
-  item_id: number;
-  asset_id?: number;
-  tier?: string;
-  position_ms: number;
-  paused?: boolean;
-}
-
-export interface PlaybackStopRequest {
-  item_id: number;
-  position_ms: number;
-  duration_ms?: number;
 }
 
 export interface PlaystateResponse {
@@ -593,34 +575,5 @@ export class GobyNativeClient {
       return undefined as T;
     }
     return (await resp.json()) as T;
-  }
-}
-
-// Separate Admin API v1 client so consumer bundles tree-shake admin routes cleanly.
-export class GobyAdminClient extends GobyNativeClient {
-  async adminTriggerScan(libraryId: number, signal?: AbortSignal): Promise<void> {
-    await this.request<void>(
-      'POST',
-      `/admin/v1/libraries/${encodeURIComponent(String(libraryId))}/scan`,
-      undefined,
-      { signal },
-    );
-  }
-
-  async adminExportMetadata(
-    itemId: number,
-    format: 'goby' | 'emby_nfo' | 'plex' = 'goby',
-    signal?: AbortSignal,
-  ): Promise<string> {
-    const headers: Record<string, string> = {};
-    if (this.token) headers.Authorization = `Bearer ${this.token}`;
-    const resp = await fetch(
-      `${this.baseUrl}/admin/v1/items/${encodeURIComponent(String(itemId))}/metadata/export?format=${encodeURIComponent(format)}`,
-      { headers, signal, credentials: 'omit', cache: 'no-store' },
-    );
-    if (!resp.ok) {
-      throw new NativeApiError(resp.status, 'http_error', `HTTP ${resp.status}`);
-    }
-    return resp.text();
   }
 }
