@@ -3738,14 +3738,61 @@ func TestBuildLongTailQueryUnfilteredUsesO1CountsAndDirectIndexScan(t *testing.T
 		t.Fatalf("expected O(1) SUM(item_count) direct scan for AllLibraries browse:\n%s", sqlAll)
 	}
 
-	// 3. With facet filter (Genres) -> falls back to filtered matched CTE.
-	sqlFilt, _, ok := buildLongTailQuery(acc1, LongTailFilter{
+	// 3. Single-genre browse uses O(1) library_genre_counts + O(LIMIT) catalog_item_genres.
+	sqlGenre, genreArgs, ok := buildLongTailQuery(acc1, LongTailFilter{
 		Kinds:  []ItemKind{KindMovie},
 		Genres: []string{"Sci-Fi"},
 		Limit:  50,
 	})
+	if !ok || strings.Contains(sqlGenre, "WITH matched AS") || !strings.Contains(sqlGenre, "library_genre_counts") || !strings.Contains(sqlGenre, "FROM catalog_item_genres g") {
+		t.Fatalf("expected O(1)/O(LIMIT) catalog_item_genres fastpath for single-genre filter:\n%s", sqlGenre)
+	}
+	for i := 1; i <= len(genreArgs); i++ {
+		if !strings.Contains(sqlGenre, fmt.Sprintf("$%d", i)) {
+			t.Fatalf("unused arg $%d in single-genre SQL:\n%s", i, sqlGenre)
+		}
+	}
+
+	// 4. Single release-year browse uses direct release_year covering index scan without matched CTE.
+	sqlYear, yearArgs, ok := buildLongTailQuery(acc1, LongTailFilter{
+		Kinds: []ItemKind{KindMovie},
+		Years: []int16{2020},
+		Limit: 50,
+	})
+	if !ok || strings.Contains(sqlYear, "WITH matched AS") || !strings.Contains(sqlYear, "ci.release_year = $") {
+		t.Fatalf("expected direct release_year index scan without matched CTE:\n%s", sqlYear)
+	}
+	for i := 1; i <= len(yearArgs); i++ {
+		if !strings.Contains(sqlYear, fmt.Sprintf("$%d", i)) {
+			t.Fatalf("unused arg $%d in single-year SQL:\n%s", i, sqlYear)
+		}
+	}
+
+	// 5. Unwatched filter uses O(1) library_item_counts minus watched count + NOT EXISTS anti-join.
+	watchedFalse := false
+	sqlUnwatched, unwArgs, ok := buildLongTailQuery(acc1, LongTailFilter{
+		Kinds:   []ItemKind{KindMovie},
+		Watched: &watchedFalse,
+		Limit:   50,
+	})
+	if !ok || strings.Contains(sqlUnwatched, "WITH matched AS") || !strings.Contains(sqlUnwatched, "library_item_counts") || !strings.Contains(sqlUnwatched, "AND NOT EXISTS") {
+		t.Fatalf("expected O(LIMIT) unwatched anti-join fastpath:\n%s", sqlUnwatched)
+	}
+	for i := 1; i <= len(unwArgs); i++ {
+		if !strings.Contains(sqlUnwatched, fmt.Sprintf("$%d", i)) {
+			t.Fatalf("unused arg $%d in unwatched SQL:\n%s", i, sqlUnwatched)
+		}
+	}
+
+	// 6. Multi-facet filter (Genres + Tags) falls back to filtered matched CTE.
+	sqlFilt, _, ok := buildLongTailQuery(acc1, LongTailFilter{
+		Kinds:  []ItemKind{KindMovie},
+		Genres: []string{"Sci-Fi"},
+		Tags:   []string{"HDR"},
+		Limit:  50,
+	})
 	if !ok || !strings.Contains(sqlFilt, "WITH matched AS") || !strings.Contains(sqlFilt, "cm.genres && ") {
-		t.Fatalf("expected filtered matched CTE when Genres filter is active:\n%s", sqlFilt)
+		t.Fatalf("expected filtered matched CTE when multi-facet filter is active:\n%s", sqlFilt)
 	}
 }
 
@@ -3762,8 +3809,11 @@ func TestBuildSearchFallbackSQLNonCJKUsesPrefixShortCircuit(t *testing.T) {
 		"WITH title_prefix_raw AS MATERIALIZED",
 		"orig_prefix_raw AS MATERIALIZED",
 		"exact_prefix AS MATERIALIZED",
+		"token_hits AS MATERIALIZED",
+		"FROM catalog_item_search_tokens t",
 		`lower(ci.title) COLLATE "C" >= (`,
 		`WHERE (SELECT COUNT(*) FROM exact_prefix) < `,
+		`WHERE ((SELECT COUNT(*) FROM exact_prefix) + (SELECT COUNT(*) FROM token_hits)) < `,
 		"ci.search_text LIKE ",
 	} {
 		if !strings.Contains(sqlText, must) {

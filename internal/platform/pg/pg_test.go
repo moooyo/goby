@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 17 {
-		t.Fatalf("expected 17 migrations (v1..v17), got %d", len(migrations))
+	if len(migrations) != 18 {
+		t.Fatalf("expected 18 migrations (v1..v18), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -75,6 +75,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[17].Name != "0017_step3d_home_resume_ordered_index.sql" {
 		t.Fatalf("unexpected v17 migration name %q", byVersion[17].Name)
 	}
+	if byVersion[18].Name != "0018_step3e_token_postings_and_facet_indexes.sql" {
+		t.Fatalf("unexpected v18 migration name %q", byVersion[18].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -93,6 +96,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV15 := byVersion[15].SQL
 	sqlV16 := byVersion[16].SQL
 	sqlV17 := byVersion[17].SQL
+	sqlV18 := byVersion[18].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -394,6 +398,20 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	} {
 		if !strings.Contains(sqlV17, mustContain) {
 			t.Errorf("migration v17 missing required clause %q", mustContain)
+		}
+	}
+
+	// Verify Step 3e ASCII token postings, genre postings/counts, and release-year covering index in v18.
+	for _, mustContain := range []string{
+		"CREATE TABLE IF NOT EXISTS catalog_item_search_tokens",
+		"PRIMARY KEY (token, library_id, sort_title_lower, item_id) INCLUDE (kind)",
+		"CREATE TABLE IF NOT EXISTS catalog_item_genres",
+		"PRIMARY KEY (genre, library_id, sort_title_lower, item_id) INCLUDE (kind)",
+		"CREATE TABLE IF NOT EXISTS library_genre_counts",
+		"CREATE INDEX IF NOT EXISTS catalog_items_lib_year_sort_active_idx",
+	} {
+		if !strings.Contains(sqlV18, mustContain) {
+			t.Errorf("migration v18 missing required clause %q", mustContain)
 		}
 	}
 	if nonIdempotentIdx.MatchString(sqlV15) {
