@@ -1269,3 +1269,115 @@ func buildSyntheticMP4(t *testing.T) []byte {
 	}
 	return buildSyntheticAVMP4()
 }
+
+// TestPG17CJKBigramOrderedSearchAccuracy verifies Step 3b's O(K) pre-sorted
+// catalog_item_cjk_bigrams posting table and COLLATE "C" prefix B-Tree indexes
+// against a live PostgreSQL 17 instance: exact/prefix/substring rank parity,
+// multi-library ACL isolation, soft-delete and rename trigger consistency, and
+// traditional->simplified folding.
+func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
+	pgURL := requirePG17TestURL(t)
+	ctx := context.Background()
+
+	pool := resetCleanRoomDB(t, ctx, pgURL)
+	defer pool.Close()
+
+	var libAllowed, libBlocked int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('CJK Allowed', 'movie', '/tmp/cjk1') RETURNING id`).Scan(&libAllowed); err != nil {
+		t.Fatalf("insert allowed lib: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('CJK Blocked', 'movie', '/tmp/cjk2') RETURNING id`).Scan(&libBlocked); err != nil {
+		t.Fatalf("insert blocked lib: %v", err)
+	}
+
+	// Seed 60 blocked-library prefix/substring rows to ensure inaccessible rows
+	// never crowd out or leak into accessible search results.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO catalog_items (library_id, kind, title, sort_title, canonical_key)
+		SELECT $1, 'movie', format('星际遮挡 %03s', g), format('0000 星际遮挡 %03s', g), format('blocked-%s', g)
+		FROM generate_series(1, 60) AS g`, libBlocked); err != nil {
+		t.Fatalf("seed blocked lib: %v", err)
+	}
+
+	// Seed accessible items covering rank 0 (exact), rank 1 (prefix + orig_title prefix),
+	// rank 2 (substrings in mixed sort_title order), plus a soft-deleted item.
+	insertItem := func(title, origTitle, sortTitle, key string) int64 {
+		t.Helper()
+		var id int64
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO catalog_items (library_id, kind, title, original_title, sort_title, canonical_key)
+			VALUES ($1, 'movie', $2, $3, $4, $5) RETURNING id`,
+			libAllowed, title, origTitle, sortTitle, key,
+		).Scan(&id); err != nil {
+			t.Fatalf("insert %q: %v", title, err)
+		}
+		return id
+	}
+
+	idSubZ := insertItem("电影 星际穿越 Z", "", "z-sub", "sub-z")
+	idSubA := insertItem("电影 星际穿越 A", "", "a-sub", "sub-a")
+	idPrefixOrig := insertItem("Interstellar", "星际远征", "b-prefix-orig", "pref-orig")
+	idPrefix := insertItem("星际战警", "", "c-prefix", "pref-title")
+	idExact := insertItem("星际", "", "z-exact", "exact")
+	idToDelete := insertItem("电影 星际迷航", "", "0-delete-me", "del-me")
+
+	repo := catalog.NewPGRepository(pool)
+	access := catalog.UserAccess{
+		UserID:           1,
+		AllowedLibraries: map[int64]struct{}{libAllowed: {}},
+	}
+
+	got, err := repo.QuerySearchFallback(ctx, access, []int64{libAllowed, libBlocked}, "星际", nil, 10)
+	if err != nil {
+		t.Fatalf("QuerySearchFallback('星际'): %v", err)
+	}
+	wantOrder := []int64{idExact, idPrefixOrig, idPrefix, idToDelete, idSubA, idSubZ}
+	if len(got) != len(wantOrder) {
+		t.Fatalf("QuerySearchFallback('星际') len=%d want=%d (items=%+v)", len(got), len(wantOrder), got)
+	}
+	for i, wantID := range wantOrder {
+		if got[i].ID != wantID {
+			t.Fatalf("QuerySearchFallback('星际')[%d].ID = %d (%q), want %d", i, got[i].ID, got[i].Title, wantID)
+		}
+	}
+
+	// Traditional Chinese query "星際" folds to bigram "星际" and hits all 6 items.
+	gotTrad, err := repo.QuerySearchFallback(ctx, access, []int64{libAllowed, libBlocked}, "星際", nil, 10)
+	if err != nil {
+		t.Fatalf("QuerySearchFallback('星際'): %v", err)
+	}
+	if len(gotTrad) != len(wantOrder) {
+		t.Fatalf("QuerySearchFallback('星際') len=%d want=%d", len(gotTrad), len(wantOrder))
+	}
+
+	// Soft-delete idToDelete and verify trigger immediately removes its posting rows.
+	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET deleted_at = NOW() WHERE id = $1`, idToDelete); err != nil {
+		t.Fatalf("soft-delete: %v", err)
+	}
+	var delPostings int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog_item_cjk_bigrams WHERE item_id = $1`, idToDelete).Scan(&delPostings); err != nil {
+		t.Fatalf("count deleted postings: %v", err)
+	}
+	if delPostings != 0 {
+		t.Fatalf("expected 0 posting rows after soft-delete, got %d", delPostings)
+	}
+
+	// Rename idSubZ sort_title ahead of idSubA and verify posting table re-orders immediately.
+	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET sort_title = '0-renamed-first' WHERE id = $1`, idSubZ); err != nil {
+		t.Fatalf("rename sort_title: %v", err)
+	}
+	gotAfter, err := repo.QuerySearchFallback(ctx, access, []int64{libAllowed, libBlocked}, "星际", nil, 10)
+	if err != nil {
+		t.Fatalf("QuerySearchFallback after update: %v", err)
+	}
+	wantAfter := []int64{idExact, idPrefixOrig, idPrefix, idSubZ, idSubA}
+	if len(gotAfter) != len(wantAfter) {
+		t.Fatalf("QuerySearchFallback after update len=%d want=%d", len(gotAfter), len(wantAfter))
+	}
+	for i, wantID := range wantAfter {
+		if gotAfter[i].ID != wantID {
+			t.Fatalf("QuerySearchFallback after update[%d].ID = %d (%q), want %d", i, gotAfter[i].ID, gotAfter[i].Title, wantID)
+		}
+	}
+}
+

@@ -2683,6 +2683,43 @@ func TestWave3SearchFallbackPGSearchBM25AndStockPG17(t *testing.T) {
 			t.Errorf("stock PG17 search args missing folded token %q; args=%#v", tok, stockArgs)
 		}
 	}
+
+	// 3. Single 2-rune CJK bigram O(K) B-Tree posting fast path (e.g. "星际").
+	cjkSQL, cjkArgs := buildSearchFallbackSQL(false, acc, []int64{1, 2}, "星际", []ItemKind{KindMovie}, 24)
+	for _, must := range []string{
+		"FROM catalog_item_cjk_bigrams b",
+		"WHERE b.bigram = (",
+		`ORDER BY b.sort_title_lower COLLATE "C" ASC, b.item_id ASC`,
+		`lower(ci.title) COLLATE "C" >= (`,
+		`lower(ci.title) COLLATE "C" < (`,
+		`lower(ci.original_title) COLLATE "C" >= (`,
+		"ci.deleted_at IS NULL",
+	} {
+		if !strings.Contains(cjkSQL, must) {
+			t.Errorf("single-bigram CJK O(K) SQL missing %q:\n%s", must, cjkSQL)
+		}
+	}
+	if strings.Contains(cjkSQL, "ci.cjk_bigrams @>") {
+		t.Errorf("single-bigram CJK O(K) SQL should use catalog_item_cjk_bigrams B-Tree instead of GIN scan:\n%s", cjkSQL)
+	}
+	if strings.Contains(cjkSQL, " LIKE ") {
+		t.Errorf("single-bigram CJK O(K) SQL must use [lower, upper) range bounds instead of parameterized LIKE:\n%s", cjkSQL)
+	}
+	foundExactBG := false
+	foundUpper := false
+	for _, a := range cjkArgs {
+		if s, ok := a.(string); ok {
+			if s == "星际" {
+				foundExactBG = true
+			}
+			if s == "星陆" {
+				foundUpper = true
+			}
+		}
+	}
+	if !foundExactBG || !foundUpper {
+		t.Errorf("single-bigram CJK O(K) args missing bigram/upper bound: %#v", cjkArgs)
+	}
 }
 
 type parityFallbackRepo struct {

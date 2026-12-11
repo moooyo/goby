@@ -1948,9 +1948,11 @@ func buildSearchFallbackSQL(
 		fmt.Sprintf("ci.library_id = ANY(%s)", libsArg),
 		"ci.deleted_at IS NULL",
 	}
-	if kindStrs := normalizeItemKindStrings(kinds); len(kindStrs) > 0 {
-		p := addArg(kindStrs)
-		conds = append(conds, fmt.Sprintf("ci.kind = ANY(%s::text[])", p))
+	kindStrs := normalizeItemKindStrings(kinds)
+	kindArg := ""
+	if len(kindStrs) > 0 {
+		kindArg = addArg(kindStrs)
+		conds = append(conds, fmt.Sprintf("ci.kind = ANY(%s::text[])", kindArg))
 	}
 	if access.MaxParentalRating != nil {
 		p := addArg(*access.MaxParentalRating)
@@ -2029,6 +2031,142 @@ func buildSearchFallbackSQL(
 	lowerQueryArg := addArg(strings.ToLower(query))
 	limitArg := addArg(limit)
 
+	// O(K) fast path for single 2-rune CJK bigram queries (e.g. "星际"):
+	// 1. Exact/prefix matches (rank 0/1) probe per-library active COLLATE "C"
+	//    B-Tree prefix indexes using explicit [lower, upper) range bounds so
+	//    PostgreSQL 17 generic prepared plans ALWAYS use an Index Scan (whereas
+	//    parameterized `LIKE $n` falls back to scanning the whole library after
+	//    the 5th prepared execution).
+	// 2. Substring matches (rank 2) run an Index-Only Scan per accessible library
+	//    on catalog_item_cjk_bigrams_pkey (bigram, library_id, sort_title_lower,
+	//    item_id) INCLUDE (kind) in exact pre-sorted order and stop immediately
+	//    after O(limit) rows without touching catalog_items unless parental/tag
+	//    filters are active.
+	if upperPrefix, ok := nextUTF8PrefixBound(strings.ToLower(query)); ok && len(tokens) == 1 && len(allCJK) == 1 && len(tokenConds) == 0 {
+		bgArg := addArg(allCJK[0])
+		upperPrefixArg := addArg(upperPrefix)
+		subLimitArg := addArg(limit * 2)
+
+		subKindCond := ""
+		if kindArg != "" {
+			subKindCond = fmt.Sprintf("\n\t\t\t\t\t  AND b.kind = ANY(%s::text[])", kindArg)
+		}
+		subFilterJoin := ""
+		if access.HasItemFilters() {
+			subFilterJoin = fmt.Sprintf(`
+					CROSS JOIN LATERAL (
+						SELECT 1
+						FROM catalog_items ci
+						%s
+						WHERE ci.id = b.item_id
+						  AND %s
+						LIMIT 1
+					) ok`, pageMetaJoin, strings.Join(conds, " AND "))
+		}
+
+		selectSQL := fmt.Sprintf(`
+			WITH title_prefix_raw AS MATERIALIZED (
+				SELECT hit.id
+				FROM unnest(%s::bigint[]) AS lib(id)
+				CROSS JOIN LATERAL (
+					SELECT ci.id
+					FROM catalog_items ci
+					WHERE ci.library_id = lib.id
+					  AND ci.deleted_at IS NULL
+					  AND lower(ci.title) COLLATE "C" >= (%s COLLATE "C")
+					  AND lower(ci.title) COLLATE "C" < (%s COLLATE "C")
+					ORDER BY lower(ci.title) COLLATE "C" ASC, ci.id ASC
+					LIMIT %s
+				) hit
+			),
+			orig_prefix_raw AS MATERIALIZED (
+				SELECT hit.id
+				FROM unnest(%s::bigint[]) AS lib(id)
+				CROSS JOIN LATERAL (
+					SELECT ci.id
+					FROM catalog_items ci
+					WHERE ci.library_id = lib.id
+					  AND ci.deleted_at IS NULL
+					  AND ci.original_title <> ''
+					  AND lower(ci.original_title) COLLATE "C" >= (%s COLLATE "C")
+					  AND lower(ci.original_title) COLLATE "C" < (%s COLLATE "C")
+					ORDER BY lower(ci.original_title) COLLATE "C" ASC, ci.id ASC
+					LIMIT %s
+				) hit
+			),
+			exact_prefix AS MATERIALIZED (
+				SELECT
+					ci.id,
+					CASE
+						WHEN lower(ci.title) = %s OR (ci.original_title <> '' AND lower(ci.original_title) = %s) THEN 0
+						ELSE 1
+					END AS rank,
+					lower(ci.sort_title) COLLATE "C" AS sort_k
+				FROM (
+					SELECT id FROM title_prefix_raw
+					UNION
+					SELECT id FROM orig_prefix_raw
+				) raw_ids
+				CROSS JOIN LATERAL (
+					SELECT ci.id, ci.title, ci.original_title, ci.sort_title
+					FROM catalog_items ci
+					%s
+					WHERE ci.id = raw_ids.id
+					  AND %s
+					LIMIT 1
+				) ci
+				ORDER BY rank ASC, sort_k ASC, ci.id ASC
+				LIMIT %s
+			),
+			sub_hits AS MATERIALIZED (
+				SELECT
+					hit.id,
+					2 AS rank,
+					hit.sort_k
+				FROM unnest(%s::bigint[]) AS lib(id)
+				CROSS JOIN LATERAL (
+					SELECT
+						b.item_id AS id,
+						b.sort_title_lower AS sort_k
+					FROM catalog_item_cjk_bigrams b%s
+					WHERE b.bigram = (%s COLLATE "C")
+					  AND b.library_id = lib.id%s
+					ORDER BY b.sort_title_lower COLLATE "C" ASC, b.item_id ASC
+					LIMIT %s
+				) hit
+			),
+			merged AS (
+				SELECT id, MIN(rank) AS rank, MIN(sort_k) AS sort_k
+				FROM (
+					SELECT id, rank, sort_k FROM exact_prefix
+					UNION ALL
+					SELECT id, rank, sort_k FROM sub_hits
+				) u
+				GROUP BY id
+			),
+			page AS (
+				SELECT top.id, ROW_NUMBER() OVER () AS rn
+				FROM (
+					SELECT id
+					FROM merged
+					ORDER BY rank ASC, sort_k ASC, id ASC
+					LIMIT %s
+				) top
+			),
+			%s
+			%s`,
+			libsArg, lowerQueryArg, upperPrefixArg, subLimitArg,
+			libsArg, lowerQueryArg, upperPrefixArg, subLimitArg,
+			lowerQueryArg, lowerQueryArg,
+			pageMetaJoin, strings.Join(conds, " AND "),
+			limitArg,
+			libsArg, subFilterJoin, bgArg, subKindCond, subLimitArg,
+			limitArg,
+			pageDurationsCTE, tailSQL,
+		)
+		return selectSQL, args
+	}
+
 	var fromClause string
 	var pageConds []string
 	if len(allCJK) > 0 {
@@ -2090,6 +2228,28 @@ func buildSearchFallbackSQL(
 		limitArg, pageDurationsCTE, tailSQL,
 	)
 	return selectSQL, args
+}
+
+// nextUTF8PrefixBound returns the tight exclusive upper bound for all UTF-8
+// strings starting with prefix under bytewise COLLATE "C" ordering (which is
+// strictly monotonic with Unicode scalar-value order). Using explicit
+// [prefix, upper) range predicates ensures PostgreSQL generic prepared plans
+// always choose a B-Tree Index Scan instead of falling back to a full scan on
+// parameterized LIKE $n.
+func nextUTF8PrefixBound(prefix string) (string, bool) {
+	runes := []rune(prefix)
+	for i := len(runes) - 1; i >= 0; i-- {
+		r := runes[i]
+		if r < 0x10FFFF {
+			next := r + 1
+			if next >= 0xD800 && next <= 0xDFFF {
+				next = 0xE000
+			}
+			runes[i] = next
+			return string(runes[:i+1]), true
+		}
+	}
+	return "", false
 }
 
 // QuerySeriesDrillDownFallback queries seasons of seriesID (when seasonID == 0) or

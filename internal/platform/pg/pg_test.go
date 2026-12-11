@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 14 {
-		t.Fatalf("expected 14 migrations (v1..v14), got %d", len(migrations))
+	if len(migrations) != 15 {
+		t.Fatalf("expected 15 migrations (v1..v15), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -66,6 +66,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[14].Name != "0014_step2c_nextup_sparse_rollup.sql" {
 		t.Fatalf("unexpected v14 migration name %q", byVersion[14].Name)
 	}
+	if byVersion[15].Name != "0015_step3b_cjk_bigram_posting_table.sql" {
+		t.Fatalf("unexpected v15 migration name %q", byVersion[15].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -81,6 +84,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV12 := byVersion[12].SQL
 	sqlV13 := byVersion[13].SQL
 	sqlV14 := byVersion[14].SQL
+	sqlV15 := byVersion[15].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -342,6 +346,23 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	}
 	if nonIdempotentIdx.MatchString(sqlV14) {
 		t.Errorf("migration v14 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+
+	// Verify Step 3b O(K) CJK bigram posting table and COLLATE "C" prefix indexes in v15.
+	for _, mustContain := range []string{
+		"CREATE INDEX IF NOT EXISTS catalog_items_title_lower_c_idx",
+		"CREATE INDEX IF NOT EXISTS catalog_items_orig_title_lower_c_idx",
+		"CREATE TABLE IF NOT EXISTS catalog_item_cjk_bigrams",
+		"PRIMARY KEY (bigram, library_id, sort_title_lower, item_id) INCLUDE (kind)",
+		"catalog_items_cjk_bigrams_ins_trg",
+		"catalog_items_cjk_bigrams_upd_trg",
+	} {
+		if !strings.Contains(sqlV15, mustContain) {
+			t.Errorf("migration v15 missing required clause %q", mustContain)
+		}
+	}
+	if nonIdempotentIdx.MatchString(sqlV15) {
+		t.Errorf("migration v15 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 
