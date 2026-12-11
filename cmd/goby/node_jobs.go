@@ -738,12 +738,20 @@ func (n *Node) extractEmbeddedSubtitles(
 		if len(sub.Data) == 0 {
 			continue
 		}
-		key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(sub.Data))
+		storedData := sub.Data
+		storedCodec := strings.ToLower(strings.TrimSpace(sub.Codec))
+		if storedCodec != "ass" && storedCodec != "ssa" && storedCodec != "webvtt" && storedCodec != "vtt" {
+			if vtt, convErr := subtitle.ToWebVTT(storedCodec, sub.Data); convErr == nil && len(vtt) > 0 {
+				storedData = vtt
+				storedCodec = "webvtt"
+			}
+		}
+		key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(storedData))
 		if putErr != nil {
 			return false, fmt.Errorf("jobs: store rust-extracted subtitle %s#%d: %w", payload.RelPath, sub.StreamIndex, putErr)
 		}
 		if hasCodecUpdater {
-			if err := codecUpdater.SetEmbeddedSubtitleBlobAndCodec(ctx, payload.AssetID, sub.StreamIndex, key, sub.Codec); err != nil {
+			if err := codecUpdater.SetEmbeddedSubtitleBlobAndCodec(ctx, payload.AssetID, sub.StreamIndex, key, storedCodec); err != nil {
 				return false, err
 			}
 		} else if err := embStore.SetEmbeddedSubtitleBlob(ctx, payload.AssetID, sub.StreamIndex, key); err != nil {

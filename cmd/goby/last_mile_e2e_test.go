@@ -342,7 +342,16 @@ func (s *memEmbeddedSubStore) SetEmbeddedSubtitleBlob(_ context.Context, _ int64
 func TestEmbeddedSubtitleExtractionJobWithRealFFmpeg(t *testing.T) {
 	ffmpegBin, err := exec.LookPath("ffmpeg")
 	if err != nil {
-		t.Skip("ffmpeg not installed on local workstation")
+		t.Skip("ffmpeg not installed on local workstation (needed to synthesize MKV fixture)")
+	}
+	helperBin := strings.TrimSpace(os.Getenv("GOBY_GPU_HELPER_BIN"))
+	if helperBin == "" {
+		if p, lookErr := exec.LookPath("goby-gpu-helper"); lookErr == nil {
+			helperBin = p
+		}
+	}
+	if helperBin == "" {
+		t.Skip("goby-gpu-helper not installed; set GOBY_GPU_HELPER_BIN to run real embedded subtitle extraction E2E")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -385,7 +394,8 @@ func TestEmbeddedSubtitleExtractionJobWithRealFFmpeg(t *testing.T) {
 	node, err := NewNode(Config{
 		NodeID:       "node-sub",
 		TicketSecret: strings.Repeat("x", 32),
-		FFmpegBin:    ffmpegBin,
+		HelperBin:    helperBin,
+		WarmPoolSize: 1,
 	}, Dependencies{
 		Bus:                   memBus,
 		Blobs:                 memBlobs,
