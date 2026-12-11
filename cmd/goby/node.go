@@ -600,6 +600,30 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			return nil, fmt.Errorf("goby-next: register tmdb scraper: %w", err)
 		}
 	}
+	if strings.TrimSpace(cfg.MetadataProviders) != "" {
+		providerSpecs, err := metadata.ParseProviderSpecs(cfg.MetadataProviders)
+		if err != nil {
+			if ownsBus {
+				_ = eventBus.Close()
+			}
+			return nil, fmt.Errorf("goby-next: parse metadata providers: %w", err)
+		}
+		for _, spec := range providerSpecs {
+			hp, err := metadata.NewHTTPProvider(spec)
+			if err != nil {
+				if ownsBus {
+					_ = eventBus.Close()
+				}
+				return nil, fmt.Errorf("goby-next: init metadata provider %q: %w", spec.Name, err)
+			}
+			if err := metadataSvc.RegisterProvider(hp); err != nil {
+				if ownsBus {
+					_ = eventBus.Close()
+				}
+				return nil, fmt.Errorf("goby-next: register metadata provider %q: %w", spec.Name, err)
+			}
+		}
+	}
 
 	workerRepo := deps.WorkerRepo
 	if workerRepo == nil {

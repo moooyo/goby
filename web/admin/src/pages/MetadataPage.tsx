@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import {
   AdminApiError,
@@ -10,6 +10,7 @@ import type {
   CanonicalMetadata,
   CatalogSearchItem,
   MergeItemsResponse,
+  MetadataCandidate,
   MetadataDocument,
   MetadataFormat,
   SplitVersionResponse,
@@ -133,6 +134,41 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
   const [studiosCsv, setStudiosCsv] = useState('');
   const [externalIdsText, setExternalIdsText] = useState('');
   const [lockedFields, setLockedFields] = useState<string[]>([]);
+  const [unlocking, setUnlocking] = useState(false);
+
+  // Provider search & re-identification controls
+  const [providers, setProviders] = useState<string[]>([]);
+  const [reidProvider, setReidProvider] = useState('');
+  const [reidQuery, setReidQuery] = useState('');
+  const [reidYear, setReidYear] = useState('');
+  const [reidKind, setReidKind] = useState<CanonicalKind | ''>('');
+  const [reidUnlockAll, setReidUnlockAll] = useState(false);
+  const [reidCandidates, setReidCandidates] = useState<MetadataCandidate[]>([]);
+  const [reidSearching, setReidSearching] = useState(false);
+  const [reidHasSearched, setReidHasSearched] = useState(false);
+  const [reidApplyingKey, setReidApplyingKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void client
+      .listMetadataProviders()
+      .then((res) => {
+        if (active) {
+          setProviders(res.providers ?? []);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!active) {
+          return;
+        }
+        if (err instanceof AdminApiError && err.status === 401) {
+          onUnauthorized();
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [client, onUnauthorized]);
 
   // Import/export controls
   const [importFormat, setImportFormat] = useState<MetadataFormat>('goby');
@@ -181,6 +217,11 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     setStudiosCsv(listToCsv(meta.studios));
     setExternalIdsText(formatExternalIds(meta.external_ids));
     setLockedFields(doc.locked_fields ?? []);
+    if (meta.title) {
+      setReidQuery(meta.title);
+    }
+    setReidYear(meta.release_year ? String(meta.release_year) : '');
+    setReidKind((meta.kind as CanonicalKind) || '');
   }
 
   function parseItemId(): number | null {
@@ -254,6 +295,104 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     setLockedFields((prev) =>
       prev.includes(field) ? prev.filter((f) => f !== field) : [...prev, field],
     );
+  }
+
+  async function handleUnlockFields(fields: string[], unlockAll: boolean) {
+    const itemId = loadedDoc?.item_id ?? parseItemId();
+    if (itemId === null) {
+      return;
+    }
+    setUnlocking(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await client.unlockItemMetadataFields(itemId, {
+        fields: unlockAll ? undefined : fields,
+        unlock_all: unlockAll,
+      });
+      hydrateEditor(updated);
+      setNotice(
+        unlockAll
+          ? `Unlocked all metadata fields for item #${updated.item_id}.`
+          : `Unlocked ${fields.length} field(s) for item #${updated.item_id} (${updated.locked_fields.length} still locked).`,
+      );
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to unlock metadata fields.');
+    } finally {
+      setUnlocking(false);
+    }
+  }
+
+  async function handleSearchProviders(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmed = reidQuery.trim();
+    if (!trimmed) {
+      setError('Enter a title or query to search metadata providers.');
+      return;
+    }
+    let parsedYear: number | undefined;
+    if (reidYear.trim()) {
+      const y = Number.parseInt(reidYear.trim(), 10);
+      if (!Number.isFinite(y) || y <= 0) {
+        setError('Provider search year must be a positive integer.');
+        return;
+      }
+      parsedYear = y;
+    }
+    setReidSearching(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await client.searchMetadataCandidates(trimmed, {
+        kind: reidKind || undefined,
+        year: parsedYear,
+        provider: reidProvider || undefined,
+      });
+      setReidCandidates(res.candidates ?? []);
+      setReidHasSearched(true);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to search metadata providers.');
+    } finally {
+      setReidSearching(false);
+    }
+  }
+
+  async function handleApplyCandidate(cand: MetadataCandidate) {
+    const itemId = loadedDoc?.item_id ?? parseItemId();
+    if (itemId === null) {
+      return;
+    }
+    const key = `${cand.provider}:${cand.external_id}`;
+    setReidApplyingKey(key);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await client.scrapeItemMetadata(itemId, {
+        provider: cand.provider,
+        external_id: cand.external_id,
+        unlock_all: reidUnlockAll,
+      });
+      hydrateEditor(updated);
+      setNotice(
+        `Applied match "${cand.title}" (${cand.provider}:${cand.external_id}) to item #${updated.item_id} (${updated.locked_fields.length} locked fields).`,
+      );
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to apply metadata match.');
+    } finally {
+      setReidApplyingKey(null);
+    }
   }
 
   async function handleSaveMetadata(event: FormEvent<HTMLFormElement>) {
@@ -769,7 +908,36 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
           </div>
 
           <div className="field field-wide">
-            <span className="field-group-label">Locked Fields ({lockedFields.length})</span>
+            <div className="picker-header">
+              <span className="field-group-label">Locked Fields ({lockedFields.length})</span>
+              {loadedDoc && loadedDoc.locked_fields.length > 0 && (() => {
+                const deselected = loadedDoc.locked_fields.filter(
+                  (f) => !lockedFields.includes(f),
+                );
+                return (
+                  <div className="action-row">
+                    {deselected.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={unlocking}
+                        onClick={() => void handleUnlockFields(deselected, false)}
+                      >
+                        {unlocking ? 'Unlocking...' : `Unlock Selected (${deselected.length})`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={unlocking}
+                      onClick={() => void handleUnlockFields([], true)}
+                    >
+                      {unlocking ? 'Unlocking...' : 'Unlock Locked Fields'}
+                    </button>
+                  </div>
+                );
+              })()}
+            </div>
             <div className="lock-grid">
               {LOCKABLE_METADATA_FIELDS.map((fieldName) => {
                 const isLocked = lockedFields.includes(fieldName);
@@ -795,6 +963,145 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
             </button>
           </div>
         </form>
+      </div>
+
+      <div className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Search &amp; Re-Identify</h2>
+            <p className="panel-subtitle">
+              Query registered built-in or HTTP metadata providers via{' '}
+              <code>GET /admin/v1/metadata/search</code> and apply a match to item{' '}
+              <code>#{loadedDoc?.item_id ?? (itemIdInput.trim() || '?')}</code> via{' '}
+              <code>POST /admin/v1/items/&#123;itemId&#125;/metadata/scrape</code>.
+            </p>
+          </div>
+        </div>
+
+        <form className="inline-form" onSubmit={handleSearchProviders}>
+          <div className="field field-grow">
+            <label htmlFor="reid-query">Provider Search Query</label>
+            <input
+              id="reid-query"
+              type="text"
+              placeholder="Title to search across metadata providers..."
+              value={reidQuery}
+              onChange={(e) => setReidQuery(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="reid-provider">Provider</label>
+            <select
+              id="reid-provider"
+              value={reidProvider}
+              onChange={(e) => setReidProvider(e.target.value)}
+            >
+              <option value="">All providers ({providers.length})</option>
+              {providers.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field">
+            <label htmlFor="reid-kind">Kind</label>
+            <select
+              id="reid-kind"
+              value={reidKind}
+              onChange={(e) => setReidKind(e.target.value as CanonicalKind | '')}
+            >
+              <option value="">Any kind</option>
+              {ITEM_KINDS.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field">
+            <label htmlFor="reid-year">Year</label>
+            <input
+              id="reid-year"
+              type="number"
+              min={1888}
+              step={1}
+              placeholder="2024"
+              value={reidYear}
+              onChange={(e) => setReidYear(e.target.value)}
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={reidSearching || !reidQuery.trim()}
+          >
+            {reidSearching ? 'Searching...' : 'Search'}
+          </button>
+        </form>
+
+        <div className="checkbox-group" style={{ marginTop: 10 }}>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={reidUnlockAll}
+              onChange={(e) => setReidUnlockAll(e.target.checked)}
+            />
+            <span>Unlock all locked fields before applying match</span>
+          </label>
+        </div>
+
+        {reidHasSearched && (
+          reidCandidates.length === 0 ? (
+            <div className="muted-mono" style={{ marginTop: 12 }}>
+              No provider candidates matched &ldquo;{reidQuery.trim()}&rdquo;.
+            </div>
+          ) : (
+            <div className="search-results-list" role="list" style={{ marginTop: 12 }}>
+              {reidCandidates.map((cand) => {
+                const candKey = `${cand.provider}:${cand.external_id}`;
+                const applying = reidApplyingKey === candKey;
+                return (
+                  <div key={candKey} className="search-result-item" role="listitem">
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: 1 }}>
+                      <div className="search-result-title">
+                        {cand.title}
+                        {cand.original_title && cand.original_title !== cand.title ? (
+                          <span className="muted-mono"> ({cand.original_title})</span>
+                        ) : null}
+                      </div>
+                      {cand.overview && (
+                        <div className="muted-mono" style={{ whiteSpace: 'normal' }}>
+                          {cand.overview.length > 180
+                            ? `${cand.overview.slice(0, 180)}...`
+                            : cand.overview}
+                        </div>
+                      )}
+                    </div>
+                    <div className="search-result-meta">
+                      <span className="badge badge-acc">{cand.provider}</span>
+                      {cand.kind ? <span className="badge">{cand.kind}</span> : null}
+                      {cand.year ? <span className="muted-mono">{cand.year}</span> : null}
+                      <span className="muted-mono">{cand.external_id}</span>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={reidApplyingKey !== null}
+                        onClick={() => void handleApplyCandidate(cand)}
+                      >
+                        {applying ? 'Applying...' : 'Apply Match'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        )}
       </div>
 
       <div className="split-grid">

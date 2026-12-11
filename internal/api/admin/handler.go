@@ -33,6 +33,8 @@ const (
 var (
 	// ErrMetadataNotFound indicates the target item does not exist in the metadata store.
 	ErrMetadataNotFound = errors.New("adminapi: metadata not found")
+	// ErrUnknownMetadataProvider indicates the requested metadata provider is not registered.
+	ErrUnknownMetadataProvider = errors.New("adminapi: unknown metadata provider")
 	// ErrKeyRingNotConfigured indicates the requested signing or auth key ring is not active on this node.
 	ErrKeyRingNotConfigured = errors.New("adminapi: key ring not configured")
 )
@@ -60,13 +62,39 @@ type MetadataDocument struct {
 	LockedFields []string                    `json:"locked_fields"`
 }
 
-// MetadataAdmin abstracts canonical metadata management and codec import/export
-// so adminapi remains decoupled from concrete storage implementations.
+// MetadataSearchRequest carries search criteria for metadata provider lookup.
+type MetadataSearchRequest struct {
+	Query    string
+	Kind     string
+	Year     int
+	Language string
+}
+
+// MetadataCandidate describes one candidate match returned by a metadata provider search.
+type MetadataCandidate struct {
+	Provider      string  `json:"provider"`
+	ExternalID    string  `json:"external_id"`
+	Title         string  `json:"title"`
+	OriginalTitle string  `json:"original_title,omitempty"`
+	Year          int     `json:"year,omitempty"`
+	Overview      string  `json:"overview,omitempty"`
+	PosterURL     string  `json:"poster_url,omitempty"`
+	Kind          string  `json:"kind,omitempty"`
+	Confidence    float64 `json:"confidence,omitempty"`
+}
+
+// MetadataAdmin abstracts canonical metadata management, codec import/export,
+// provider search, re-identification, and field unlocking so adminapi remains
+// decoupled from concrete storage implementations.
 type MetadataAdmin interface {
 	GetMetadata(ctx context.Context, itemID int64) (MetadataDocument, error)
 	UpdateMetadata(ctx context.Context, itemID int64, doc metacodec.CanonicalMetadata, lockFields []string) (MetadataDocument, error)
 	ImportMetadata(ctx context.Context, itemID int64, format string, r io.Reader) (MetadataDocument, error)
 	ExportMetadata(ctx context.Context, itemID int64, format string, w io.Writer) (contentType string, err error)
+	ListMetadataProviders(ctx context.Context) []string
+	SearchMetadata(ctx context.Context, provider string, req MetadataSearchRequest) ([]MetadataCandidate, error)
+	ScrapeMetadata(ctx context.Context, itemID int64, provider, externalID string, unlockAll bool) (MetadataDocument, error)
+	UnlockMetadataFields(ctx context.Context, itemID int64, fields []string, unlockAll bool) (MetadataDocument, error)
 }
 
 // SegmentStatsProvider exposes segment cache counters for OpenMetrics rendering.
@@ -314,9 +342,13 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /admin/v1/workers", h.requireAdmin(h.handleListWorkers))
 	mux.HandleFunc("DELETE /admin/v1/workers/{workerId}", h.requireAdmin(h.handleDeleteWorker))
 
-	// Canonical metadata editing, locking, and codec import/export
+	// Canonical metadata editing, locking, provider search/re-identification, and codec import/export
+	mux.HandleFunc("GET /admin/v1/metadata/providers", h.requireAdmin(h.handleListMetadataProviders))
+	mux.HandleFunc("GET /admin/v1/metadata/search", h.requireAdmin(h.handleSearchMetadata))
 	mux.HandleFunc("GET /admin/v1/items/{itemId}/metadata", h.requireAdmin(h.handleGetMetadata))
 	mux.HandleFunc("PUT /admin/v1/items/{itemId}/metadata", h.requireAdmin(h.handleUpdateMetadata))
+	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/scrape", h.requireAdmin(h.handleScrapeMetadata))
+	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/unlock", h.requireAdmin(h.handleUnlockMetadataFields))
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/import", h.requireAdmin(h.handleImportMetadata))
 	mux.HandleFunc("GET /admin/v1/items/{itemId}/metadata/export", h.requireAdmin(h.handleExportMetadata))
 	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/metadata/export", h.requireAdmin(h.handleEnqueueLibraryMetadataExport))

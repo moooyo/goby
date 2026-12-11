@@ -786,6 +786,88 @@ test('AdminClient.enableUser handles 204 No Content and UsersPage updates state 
   );
 });
 
+test('AdminClient metadata provider search, scrape re-identification, and field unlock endpoints', async () => {
+  const { fetchImpl, calls } = createMockFetch((call) => {
+    if (call.method === 'GET' && call.url === 'http://node.local/admin/v1/metadata/providers') {
+      return { body: { providers: ['bangumi', 'tmdb'] } };
+    }
+    if (call.method === 'GET' && call.url.startsWith('http://node.local/admin/v1/metadata/search?')) {
+      return {
+        body: {
+          candidates: [
+            {
+              provider: 'tmdb',
+              external_id: '603',
+              title: 'The Matrix',
+              year: 1999,
+              kind: 'movie',
+              confidence: 1,
+            },
+          ],
+        },
+      };
+    }
+    if (call.method === 'POST' && call.url === 'http://node.local/admin/v1/items/42/metadata/scrape') {
+      return {
+        body: {
+          item_id: 42,
+          metadata: { format: 'goby.meta.v1', version: 1, kind: 'movie', title: 'The Matrix', release_year: 1999 },
+          locked_fields: [],
+        },
+      };
+    }
+    if (call.method === 'POST' && call.url === 'http://node.local/admin/v1/items/42/metadata/unlock') {
+      return {
+        body: {
+          item_id: 42,
+          metadata: { format: 'goby.meta.v1', version: 1, kind: 'movie', title: 'The Matrix', release_year: 1999 },
+          locked_fields: ['overview'],
+        },
+      };
+    }
+    return { status: 404 };
+  });
+
+  const client = new AdminClient('http://node.local', fetchImpl);
+  client.setSession('adm-token');
+
+  const provs = await client.listMetadataProviders();
+  assert.deepEqual(provs.providers, ['bangumi', 'tmdb']);
+
+  const search = await client.searchMetadataCandidates('The Matrix', {
+    kind: 'movie',
+    year: 1999,
+    provider: 'tmdb',
+  });
+  assert.equal(search.candidates.length, 1);
+  assert.equal(search.candidates[0].external_id, '603');
+  assert.ok(calls[1].url.includes('q=The+Matrix'));
+  assert.ok(calls[1].url.includes('kind=movie'));
+  assert.ok(calls[1].url.includes('year=1999'));
+  assert.ok(calls[1].url.includes('provider=tmdb'));
+
+  const scraped = await client.scrapeItemMetadata(42, {
+    provider: 'tmdb',
+    external_id: '603',
+    unlock_all: true,
+  });
+  assert.equal(scraped.metadata.title, 'The Matrix');
+  assert.deepEqual(JSON.parse(calls[2].body ?? '{}'), {
+    provider: 'tmdb',
+    external_id: '603',
+    unlock_all: true,
+  });
+
+  const unlocked = await client.unlockItemMetadataFields(42, { fields: ['title'] });
+  assert.deepEqual(unlocked.locked_fields, ['overview']);
+  assert.deepEqual(JSON.parse(calls[3].body ?? '{}'), { fields: ['title'] });
+
+  await assert.rejects(
+    () => client.unlockItemMetadataFields(42, { fields: [] }),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+});
+
 test('Pure formatting helpers use canonical milliseconds and standard SI/binary units', () => {
   assert.equal(formatDurationMs(0), '00:00');
   assert.equal(formatDurationMs(95_000), '01:35');

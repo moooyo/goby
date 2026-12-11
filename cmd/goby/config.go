@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
@@ -85,6 +86,7 @@ type Config struct {
 	TMDBLanguage           string
 	TMDBBaseURL            string
 	TMDBImageBaseURL       string
+	MetadataProviders      string
 	BootstrapAdminUser     string
 	BootstrapAdminPassword string
 	BootstrapLibraryName   string
@@ -323,6 +325,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		TMDBLanguage:           strings.TrimSpace(getenv("GOBY_TMDB_LANGUAGE")),
 		TMDBBaseURL:            strings.TrimSpace(getenv("GOBY_TMDB_BASE_URL")),
 		TMDBImageBaseURL:       strings.TrimSpace(getenv("GOBY_TMDB_IMAGE_BASE_URL")),
+		MetadataProviders:      strings.TrimSpace(getenv("GOBY_METADATA_PROVIDERS")),
 		BootstrapAdminUser:     strings.TrimSpace(getenv("GOBY_BOOTSTRAP_ADMIN_USER")),
 		BootstrapAdminPassword: getenv("GOBY_BOOTSTRAP_ADMIN_PASSWORD"),
 		BootstrapLibraryName:   strings.TrimSpace(getenv("GOBY_BOOTSTRAP_LIBRARY_NAME")),
@@ -432,6 +435,14 @@ func (c Config) Validate() error {
 	}
 	if busKind == bus.BackendNATS && strings.TrimSpace(c.NATSURL) == "" {
 		return errors.New("config: GOBY_NATS_URL is required when GOBY_BUS_BACKEND=nats")
+	}
+	if strings.ContainsAny(c.MetadataProviders, "\x00\r\n") {
+		return errors.New("config: GOBY_METADATA_PROVIDERS contains control characters")
+	}
+	if strings.TrimSpace(c.MetadataProviders) != "" {
+		if _, err := metadata.ParseProviderSpecs(c.MetadataProviders); err != nil {
+			return fmt.Errorf("config: invalid GOBY_METADATA_PROVIDERS: %w", err)
+		}
 	}
 	return nil
 }

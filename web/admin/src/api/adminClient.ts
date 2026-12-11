@@ -26,18 +26,23 @@ import type {
   LibrarySummary,
   MergeItemsRequest,
   MergeItemsResult,
+  MetadataCandidate,
   MetadataDocument,
   MetadataEntityRef,
   MetadataOrdering,
+  MetadataProvidersResponse,
+  MetadataSearchResponse,
   PlaybackDecisionSummary,
   PlaybackDecisionTrace,
   PlaybackDiagnosticsResponse,
   ResetPasswordRequest,
   ScanLibraryRequest,
   ScanLibraryResponse,
+  ScrapeMetadataRequest,
   SetupStatusResponse,
   SplitVersionRequest,
   SplitVersionResult,
+  UnlockMetadataFieldsRequest,
   UpdateLibraryInput,
   UpdateMetadataRequest,
   UpdatePolicyRequest,
@@ -77,18 +82,23 @@ export type {
   LibrarySummary,
   MergeItemsRequest,
   MergeItemsResult,
+  MetadataCandidate,
   MetadataDocument,
   MetadataEntityRef,
   MetadataOrdering,
+  MetadataProvidersResponse,
+  MetadataSearchResponse,
   PlaybackDecisionSummary,
   PlaybackDecisionTrace,
   PlaybackDiagnosticsResponse,
   ResetPasswordRequest,
   ScanLibraryRequest,
   ScanLibraryResponse,
+  ScrapeMetadataRequest,
   SetupStatusResponse,
   SplitVersionRequest,
   SplitVersionResult,
+  UnlockMetadataFieldsRequest,
   UpdateLibraryInput,
   UpdateMetadataRequest,
   UpdatePolicyRequest,
@@ -466,6 +476,93 @@ export class AdminClient {
       contentType: resp.headers.get('Content-Type') ?? 'text/plain; charset=utf-8',
       body: await resp.text(),
     };
+  }
+
+  async listMetadataProviders(): Promise<MetadataProvidersResponse> {
+    return this.requestJson<MetadataProvidersResponse>('GET', '/admin/v1/metadata/providers');
+  }
+
+  async searchMetadataCandidates(
+    query: string,
+    opts: {
+      kind?: CanonicalKind;
+      year?: number;
+      provider?: string;
+      language?: string;
+    } = {},
+  ): Promise<MetadataSearchResponse> {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      throw new AdminApiError(400, 'invalid_request', 'Search query is required.');
+    }
+    const params = new URLSearchParams({ q: trimmed });
+    if (opts.kind) {
+      params.set('kind', opts.kind);
+    }
+    if (opts.year !== undefined && Number.isFinite(opts.year) && opts.year > 0) {
+      params.set('year', String(Math.floor(opts.year)));
+    }
+    const trimmedProvider = opts.provider?.trim();
+    if (trimmedProvider) {
+      params.set('provider', trimmedProvider);
+    }
+    const trimmedLang = opts.language?.trim();
+    if (trimmedLang) {
+      params.set('language', trimmedLang);
+    }
+    return this.requestJson<MetadataSearchResponse>(
+      'GET',
+      `/admin/v1/metadata/search?${params.toString()}`,
+    );
+  }
+
+  async scrapeItemMetadata(
+    itemId: number,
+    req: ScrapeMetadataRequest,
+  ): Promise<MetadataDocument> {
+    const provider = req.provider.trim();
+    const externalId = req.external_id.trim();
+    if (!provider || !externalId) {
+      throw new AdminApiError(400, 'invalid_request', 'Provider and external_id are required.');
+    }
+    const payload: ScrapeMetadataRequest = {
+      provider,
+      external_id: externalId,
+    };
+    if (req.unlock_all !== undefined) {
+      payload.unlock_all = req.unlock_all;
+    }
+    return this.requestJson<MetadataDocument>(
+      'POST',
+      `/admin/v1/items/${encodeId(itemId)}/metadata/scrape`,
+      payload,
+    );
+  }
+
+  async unlockItemMetadataFields(
+    itemId: number,
+    req: UnlockMetadataFieldsRequest,
+  ): Promise<MetadataDocument> {
+    const fields = (req.fields ?? []).map((f) => f.trim()).filter((f) => f.length > 0);
+    if (!req.unlock_all && fields.length === 0) {
+      throw new AdminApiError(
+        400,
+        'invalid_request',
+        'At least one field or unlock_all=true is required.',
+      );
+    }
+    const payload: UnlockMetadataFieldsRequest = {};
+    if (fields.length > 0) {
+      payload.fields = fields;
+    }
+    if (req.unlock_all) {
+      payload.unlock_all = true;
+    }
+    return this.requestJson<MetadataDocument>(
+      'POST',
+      `/admin/v1/items/${encodeId(itemId)}/metadata/unlock`,
+      payload,
+    );
   }
 
   async mergeItems(req: MergeItemsRequest): Promise<MergeItemsResponse> {

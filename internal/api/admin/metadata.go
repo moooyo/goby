@@ -22,6 +22,29 @@ type UpdateMetadataRequest struct {
 	LockFields []string                    `json:"lock_fields,omitempty"`
 }
 
+// MetadataProvidersResponse is returned by GET /admin/v1/metadata/providers.
+type MetadataProvidersResponse struct {
+	Providers []string `json:"providers"`
+}
+
+// MetadataSearchResponse is returned by GET /admin/v1/metadata/search.
+type MetadataSearchResponse struct {
+	Candidates []MetadataCandidate `json:"candidates"`
+}
+
+// ScrapeMetadataRequest is the payload for POST /admin/v1/items/{itemId}/metadata/scrape.
+type ScrapeMetadataRequest struct {
+	Provider   string `json:"provider"`
+	ExternalID string `json:"external_id"`
+	UnlockAll  bool   `json:"unlock_all,omitempty"`
+}
+
+// UnlockMetadataFieldsRequest is the payload for POST /admin/v1/items/{itemId}/metadata/unlock.
+type UnlockMetadataFieldsRequest struct {
+	Fields    []string `json:"fields,omitempty"`
+	UnlockAll bool     `json:"unlock_all,omitempty"`
+}
+
 // ExportLibraryMetadataRequest is the optional payload for
 // POST /admin/v1/libraries/{libraryId}/metadata/export.
 type ExportLibraryMetadataRequest struct {
@@ -36,6 +59,143 @@ type ExportLibraryMetadataResponse struct {
 	LibraryID int64  `json:"library_id"`
 	Codec     string `json:"codec"`
 	Enqueued  bool   `json:"enqueued"`
+}
+
+func (h *Handler) handleListMetadataProviders(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+	if h.metadata == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
+		return
+	}
+	providers := h.metadata.ListMetadataProviders(r.Context())
+	if providers == nil {
+		providers = []string{}
+	}
+	writeJSON(w, http.StatusOK, MetadataProvidersResponse{Providers: providers})
+}
+
+func (h *Handler) handleSearchMetadata(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+	if h.metadata == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "query parameter q is required")
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
+	if kind != "" && !metacodec.ValidKind(kind) {
+		writeError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("invalid kind %q", kind))
+		return
+	}
+	var year int
+	if rawYear := strings.TrimSpace(r.URL.Query().Get("year")); rawYear != "" {
+		parsed, err := strconv.Atoi(rawYear)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid year parameter")
+			return
+		}
+		year = parsed
+	}
+	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
+	language := strings.TrimSpace(r.URL.Query().Get("language"))
+
+	candidates, err := h.metadata.SearchMetadata(r.Context(), provider, MetadataSearchRequest{
+		Query:    q,
+		Kind:     kind,
+		Year:     year,
+		Language: language,
+	})
+	if err != nil {
+		writeMetadataError(w, err)
+		return
+	}
+	if candidates == nil {
+		candidates = []MetadataCandidate{}
+	}
+	writeJSON(w, http.StatusOK, MetadataSearchResponse{Candidates: candidates})
+}
+
+func (h *Handler) handleScrapeMetadata(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	if h.metadata == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
+		h.audit(w, r, principal, "metadata.scrape", "", http.StatusServiceUnavailable)
+		return
+	}
+	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
+		h.audit(w, r, principal, "metadata.scrape", "", http.StatusBadRequest)
+		return
+	}
+	target := fmt.Sprintf("item:%d", itemID)
+	var req ScrapeMetadataRequest
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid metadata scrape payload")
+		h.audit(w, r, principal, "metadata.scrape", target, http.StatusBadRequest)
+		return
+	}
+	provider := strings.TrimSpace(req.Provider)
+	externalID := strings.TrimSpace(req.ExternalID)
+	if provider == "" || externalID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "provider and external_id are required")
+		h.audit(w, r, principal, "metadata.scrape", target, http.StatusBadRequest)
+		return
+	}
+	doc, err := h.metadata.ScrapeMetadata(r.Context(), itemID, provider, externalID, req.UnlockAll)
+	if err != nil {
+		status := writeMetadataError(w, err)
+		h.audit(w, r, principal, "metadata.scrape", target, status)
+		return
+	}
+	if doc.LockedFields == nil {
+		doc.LockedFields = []string{}
+	}
+	writeJSON(w, http.StatusOK, doc)
+	h.audit(w, r, principal, "metadata.scrape", target, http.StatusOK)
+}
+
+func (h *Handler) handleUnlockMetadataFields(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	if h.metadata == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
+		h.audit(w, r, principal, "metadata.unlock", "", http.StatusServiceUnavailable)
+		return
+	}
+	itemID, ok := parsePositiveID(r.PathValue("itemId"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
+		h.audit(w, r, principal, "metadata.unlock", "", http.StatusBadRequest)
+		return
+	}
+	target := fmt.Sprintf("item:%d", itemID)
+	var req UnlockMetadataFieldsRequest
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid metadata unlock payload")
+		h.audit(w, r, principal, "metadata.unlock", target, http.StatusBadRequest)
+		return
+	}
+	cleanFields := make([]string, 0, len(req.Fields))
+	for _, f := range req.Fields {
+		if trimmed := strings.TrimSpace(f); trimmed != "" {
+			cleanFields = append(cleanFields, trimmed)
+		}
+	}
+	if !req.UnlockAll && len(cleanFields) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "fields must be non-empty unless unlock_all is true")
+		h.audit(w, r, principal, "metadata.unlock", target, http.StatusBadRequest)
+		return
+	}
+	doc, err := h.metadata.UnlockMetadataFields(r.Context(), itemID, cleanFields, req.UnlockAll)
+	if err != nil {
+		status := writeMetadataError(w, err)
+		h.audit(w, r, principal, "metadata.unlock", target, status)
+		return
+	}
+	if doc.LockedFields == nil {
+		doc.LockedFields = []string{}
+	}
+	writeJSON(w, http.StatusOK, doc)
+	h.audit(w, r, principal, "metadata.unlock", target, http.StatusOK)
 }
 
 func (h *Handler) handleGetMetadata(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
@@ -297,6 +457,9 @@ func writeMetadataError(w http.ResponseWriter, err error) int {
 	case errors.Is(err, ErrMetadataNotFound), errors.Is(err, catalog.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "item metadata not found")
 		return http.StatusNotFound
+	case errors.Is(err, ErrUnknownMetadataProvider):
+		writeError(w, http.StatusBadRequest, "unknown_provider", err.Error())
+		return http.StatusBadRequest
 	case errors.Is(err, metacodec.ErrPayloadTooLarge):
 		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
 		return http.StatusRequestEntityTooLarge

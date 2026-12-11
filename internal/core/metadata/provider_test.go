@@ -1,0 +1,501 @@
+package metadata
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/platform/bus"
+)
+
+func TestHTTPProviderSearchFetchAndSubtitles(t *testing.T) {
+	const wantToken = "secret-provider-token-99"
+
+	var (
+		mu              sync.Mutex
+		seenAuthHeaders []string
+		seenPaths       []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenAuthHeaders = append(seenAuthHeaders, r.Header.Get("Authorization"))
+		seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+
+		if r.Header.Get("Authorization") != "Bearer "+wantToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/search":
+			var req ProviderSearchRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []ProviderCandidate{
+					{
+						ExternalID:    "ext-42",
+						Title:         "Dune: Part Two",
+						OriginalTitle: "Dune: Part Two",
+						Year:          2024,
+						Overview:      "Paul Atreides unites with the Fremen.",
+						PosterURL:     "https://img.example/dune2.jpg",
+						Kind:          metacodec.KindMovie,
+						Confidence:    0.98,
+					},
+				},
+			})
+		case "/v1/metadata":
+			var req ProviderMetadataRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			switch req.ExternalID {
+			case "ext-42":
+				_ = json.NewEncoder(w).Encode(metacodec.CanonicalMetadata{
+					Format:          metacodec.FormatTag,
+					Version:         metacodec.FormatVersion,
+					Kind:            metacodec.KindMovie,
+					Title:           "Dune: Part Two",
+					OriginalTitle:   "Dune: Part Two",
+					Overview:        "Paul Atreides unites with the Fremen.",
+					ReleaseYear:     2024,
+					PremiereDate:    "2024-03-01",
+					ParentalRating:  "PG-13",
+					CommunityRating: 8.6,
+					Genres:          []string{"Sci-Fi", "Adventure"},
+					ExternalIDs:     map[string]string{"imdb": "tt15239678"},
+				})
+			case "bad-meta":
+				_ = json.NewEncoder(w).Encode(metacodec.CanonicalMetadata{
+					Format:  "invalid.format",
+					Version: 99,
+					Kind:    metacodec.KindMovie,
+					Title:   "Broken",
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case "/v1/subtitles/search":
+			var req ProviderSubtitleSearchRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []ProviderSubtitleResult{
+					{
+						ID:              "sub-1",
+						Language:        req.Language,
+						Format:          "srt",
+						DownloadURL:     "https://subs.example/sub-1.srt",
+						Title:           "English SDH",
+						HearingImpaired: true,
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	provider, err := NewHTTPProvider(HTTPProviderConfig{
+		Name:    "Anidb-Proxy",
+		BaseURL: srv.URL + "/",
+		Token:   wantToken,
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPProvider: %v", err)
+	}
+	if provider.Name() != "anidb-proxy" {
+		t.Fatalf("Name() = %q, want %q", provider.Name(), "anidb-proxy")
+	}
+
+	ctx := context.Background()
+
+	// 1. Search
+	cands, err := provider.Search(ctx, ProviderSearchRequest{
+		Query: "Dune",
+		Kind:  metacodec.KindMovie,
+		Year:  2024,
+	})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(cands) != 1 || cands[0].ExternalID != "ext-42" || cands[0].Provider != "anidb-proxy" || cands[0].Confidence != 0.98 {
+		t.Fatalf("unexpected candidates: %+v", cands)
+	}
+
+	// 2. Fetch valid CanonicalMetadata
+	doc, err := provider.Fetch(ctx, ProviderMetadataRequest{
+		ExternalID: "ext-42",
+		Kind:       metacodec.KindMovie,
+	})
+	if err != nil {
+		t.Fatalf("Fetch valid: %v", err)
+	}
+	if doc.Title != "Dune: Part Two" || doc.ReleaseYear != 2024 || doc.ExternalIDs["imdb"] != "tt15239678" {
+		t.Fatalf("unexpected metadata: %+v", doc)
+	}
+
+	// 3. Fetch invalid CanonicalMetadata fails validation
+	if _, err := provider.Fetch(ctx, ProviderMetadataRequest{ExternalID: "bad-meta"}); err == nil {
+		t.Fatal("expected validation error for invalid canonical metadata")
+	} else if !errors.Is(err, metacodec.ErrInvalidFormat) {
+		t.Fatalf("expected ErrInvalidFormat, got %v", err)
+	}
+
+	// 4. Fetch 404 maps to ErrNotFound
+	if _, err := provider.Fetch(ctx, ProviderMetadataRequest{ExternalID: "missing"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for 404, got %v", err)
+	}
+
+	// 5. SearchSubtitles
+	subs, err := provider.SearchSubtitles(ctx, ProviderSubtitleSearchRequest{
+		Title:    "Dune: Part Two",
+		Year:     2024,
+		Kind:     metacodec.KindMovie,
+		Language: "en",
+	})
+	if err != nil {
+		t.Fatalf("SearchSubtitles: %v", err)
+	}
+	if len(subs) != 1 || subs[0].Provider != "anidb-proxy" || subs[0].ID != "sub-1" || !subs[0].HearingImpaired {
+		t.Fatalf("unexpected subtitles: %+v", subs)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, h := range seenAuthHeaders {
+		if h != "Bearer "+wantToken {
+			t.Fatalf("expected Bearer auth header on every request, got %q", h)
+		}
+	}
+	wantPaths := []string{
+		"POST /v1/search",
+		"POST /v1/metadata",
+		"POST /v1/metadata",
+		"POST /v1/metadata",
+		"POST /v1/subtitles/search",
+	}
+	if !slices.Equal(seenPaths, wantPaths) {
+		t.Fatalf("seenPaths = %v, want %v", seenPaths, wantPaths)
+	}
+}
+
+func TestHTTPProviderBodyCapAndSchemeValidation(t *testing.T) {
+	// 1. Reject invalid schemes and malformed URLs
+	badConfigs := []HTTPProviderConfig{
+		{Name: "", BaseURL: "https://example.com"},
+		{Name: "bad name", BaseURL: "https://example.com"},
+		{Name: "p1", BaseURL: "file:///etc/passwd"},
+		{Name: "p2", BaseURL: "ftp://example.com"},
+		{Name: "p3", BaseURL: "javascript:alert(1)"},
+		{Name: "p4", BaseURL: "http://"},
+		{Name: "p5", BaseURL: "https://example.com\nX-Injected: 1"},
+		{Name: "p6", BaseURL: "https://example.com", Token: "tok\r\nX-Bad: 1"},
+	}
+	for _, cfg := range badConfigs {
+		if _, err := NewHTTPProvider(cfg); err == nil {
+			t.Fatalf("expected error for invalid config %+v", cfg)
+		}
+	}
+
+	// 2. Enforce 2 MiB JSON body cap
+	oversizedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"title":"`))
+		_, _ = w.Write([]byte(strings.Repeat("a", maxHTTPProviderJSONBytes+1024)))
+		_, _ = w.Write([]byte(`"}]}`))
+	}))
+	defer oversizedSrv.Close()
+
+	hp, err := NewHTTPProvider(HTTPProviderConfig{
+		Name:    "huge",
+		BaseURL: oversizedSrv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPProvider: %v", err)
+	}
+	if _, err := hp.Search(context.Background(), ProviderSearchRequest{Query: "test"}); !errors.Is(err, metacodec.ErrPayloadTooLarge) {
+		t.Fatalf("expected ErrPayloadTooLarge for >2MiB body, got %v", err)
+	}
+}
+
+func TestParseProviderSpecs(t *testing.T) {
+	specs, err := ParseProviderSpecs("")
+	if err != nil || len(specs) != 0 {
+		t.Fatalf("empty spec: got (%v, %v)", specs, err)
+	}
+
+	specs, err = ParseProviderSpecs(" Douban = https://meta.local:8443/ , bangumi = http://127.0.0.1:9100 | tok-abc-123 ")
+	if err != nil {
+		t.Fatalf("ParseProviderSpecs valid: %v", err)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("expected 2 specs, got %d", len(specs))
+	}
+	if specs[0].Name != "douban" || specs[0].BaseURL != "https://meta.local:8443" || specs[0].Token != "" {
+		t.Fatalf("unexpected specs[0]: %+v", specs[0])
+	}
+	if specs[1].Name != "bangumi" || specs[1].BaseURL != "http://127.0.0.1:9100" || specs[1].Token != "tok-abc-123" {
+		t.Fatalf("unexpected specs[1]: %+v", specs[1])
+	}
+
+	badRaw := []string{
+		"no-equals-sign",
+		"=https://example.com",
+		"p1=file:///tmp/x",
+		"p1=https://example.com|",
+		"p1=https://a.example,p1=https://b.example",
+		"p1=https://a.example,,p2=https://b.example",
+	}
+	for _, raw := range badRaw {
+		if _, err := ParseProviderSpecs(raw); err == nil {
+			t.Fatalf("expected error for invalid provider specs %q", raw)
+		}
+	}
+}
+
+func TestTMDBProviderAdapterSearchFetchAndAutoRegister(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/3/search/movie":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"id":             603,
+						"title":          "The Matrix",
+						"original_title": "The Matrix",
+						"overview":       "A hacker discovers reality is a simulation.",
+						"poster_path":    "/matrix.jpg",
+						"release_date":   "1999-03-31",
+					},
+				},
+			})
+		case "/3/search/multi":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"id":         999,
+						"media_type": "person",
+						"name":       "Keanu Reeves",
+					},
+					{
+						"id":             1396,
+						"media_type":     "tv",
+						"name":           "Breaking Bad",
+						"original_name":  "Breaking Bad",
+						"overview":       "Chemistry teacher turns to crime.",
+						"poster_path":    "/bb.jpg",
+						"first_air_date": "2008-01-20",
+					},
+				},
+			})
+		case "/3/movie/603":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             603,
+				"title":          "The Matrix",
+				"original_title": "The Matrix",
+				"overview":       "A hacker discovers reality is a simulation.",
+				"release_date":   "1999-03-31",
+				"vote_average":   8.7,
+				"imdb_id":        "tt0133093",
+				"genres":         []map[string]any{{"id": 1, "name": "Sci-Fi"}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	tmdb, err := NewTMDBScraper(TMDBConfig{
+		APIKey:          "tmdb-test-key",
+		BaseURL:         srv.URL + "/3",
+		ImageBaseURL:    "https://image.tmdb.org/t/p/original",
+		DisableArtwork:  true,
+		RateLimitPerSec: -1,
+		MaxRetries:      -1,
+	})
+	if err != nil {
+		t.Fatalf("NewTMDBScraper: %v", err)
+	}
+
+	repo := NewMemoryRepository()
+	svc := NewService(repo, nil, nil, WithScraper(tmdb))
+
+	// Auto-registered TMDBProviderAdapter
+	if got := svc.ProviderNames(); !slices.Equal(got, []string{"tmdb"}) {
+		t.Fatalf("ProviderNames() = %v, want [tmdb]", got)
+	}
+
+	ctx := context.Background()
+	movieCands, err := svc.SearchProviders(ctx, "tmdb", ProviderSearchRequest{
+		Query: "The Matrix",
+		Kind:  metacodec.KindMovie,
+		Year:  1999,
+	})
+	if err != nil {
+		t.Fatalf("SearchProviders movie: %v", err)
+	}
+	if len(movieCands) != 1 || movieCands[0].ExternalID != "603" || movieCands[0].Confidence != 1.0 || movieCands[0].PosterURL != "https://image.tmdb.org/t/p/original/matrix.jpg" {
+		t.Fatalf("unexpected movie candidates: %+v", movieCands)
+	}
+
+	multiCands, err := svc.SearchProviders(ctx, "", ProviderSearchRequest{Query: "Breaking Bad"})
+	if err != nil {
+		t.Fatalf("SearchProviders multi: %v", err)
+	}
+	if len(multiCands) != 1 || multiCands[0].ExternalID != "1396" || multiCands[0].Kind != metacodec.KindSeries {
+		t.Fatalf("unexpected multi candidates (person should be filtered): %+v", multiCands)
+	}
+
+	if _, err := repo.Save(ctx, 10, metacodec.CanonicalMetadata{
+		Format:  metacodec.FormatTag,
+		Version: metacodec.FormatVersion,
+		Kind:    metacodec.KindMovie,
+		Title:   "Wrong Local Title",
+	}, []string{"title"}); err != nil {
+		t.Fatalf("seed repo: %v", err)
+	}
+
+	// Re-identify respecting lock on "title"
+	doc, locks, err := svc.ReidentifyItem(ctx, 10, "tmdb", "603", false)
+	if err != nil {
+		t.Fatalf("ReidentifyItem locked: %v", err)
+	}
+	if doc.Title != "Wrong Local Title" {
+		t.Fatalf("locked title was overwritten: %q", doc.Title)
+	}
+	if doc.ReleaseYear != 1999 || doc.ExternalIDs["tmdb"] != "603" || doc.ExternalIDs["imdb"] != "tt0133093" {
+		t.Fatalf("unlocked fields not merged: %+v", doc)
+	}
+	if !slices.Equal(locks, []string{"title"}) {
+		t.Fatalf("locks = %v, want [title]", locks)
+	}
+
+	// Re-identify with unlockAll=true overwrites locked fields and clears locks
+	doc2, locks2, err := svc.ReidentifyItem(ctx, 10, "tmdb", "603", true)
+	if err != nil {
+		t.Fatalf("ReidentifyItem unlockAll: %v", err)
+	}
+	if doc2.Title != "The Matrix" {
+		t.Fatalf("unlockAll did not overwrite title: %q", doc2.Title)
+	}
+	if len(locks2) != 0 {
+		t.Fatalf("expected empty locks after unlockAll, got %v", locks2)
+	}
+}
+
+func TestServiceReidentifyFanOutAndUnlockAll(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []ProviderCandidate{
+					{ExternalID: "bg-77", Title: "Spirited Away", Year: 2001, Kind: metacodec.KindMovie, Confidence: 0.92},
+				},
+			})
+		case "/v1/metadata":
+			_ = json.NewEncoder(w).Encode(metacodec.CanonicalMetadata{
+				Format:      metacodec.FormatTag,
+				Version:     metacodec.FormatVersion,
+				Kind:        metacodec.KindMovie,
+				Title:       "Spirited Away",
+				Overview:    "Chihiro enters the spirit world.",
+				ReleaseYear: 2001,
+			})
+		}
+	}))
+	defer srv.Close()
+
+	hp, err := NewHTTPProvider(HTTPProviderConfig{Name: "bangumi", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewHTTPProvider: %v", err)
+	}
+
+	evBus := bus.NewMemoryBus("test-meta")
+	defer func() { _ = evBus.Close() }()
+
+	var (
+		mu      sync.Mutex
+		reasons []string
+	)
+	unsub := evBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+		var d CatalogDeltaEvent
+		if json.Unmarshal(ev.Payload, &d) == nil {
+			mu.Lock()
+			reasons = append(reasons, d.Reason)
+			mu.Unlock()
+		}
+	})
+	defer unsub()
+
+	repo := NewMemoryRepository()
+	svc := NewService(repo, nil, evBus, WithProvider(hp))
+
+	ctx := context.Background()
+	if _, err := repo.Save(ctx, 55, metacodec.CanonicalMetadata{
+		Format:   metacodec.FormatTag,
+		Version:  metacodec.FormatVersion,
+		Kind:     metacodec.KindMovie,
+		Title:    "Manual Title",
+		Overview: "Manual Overview",
+	}, []string{"title", "overview"}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if _, err := svc.SearchProviders(ctx, "unknown-prov", ProviderSearchRequest{Query: "test"}); !errors.Is(err, ErrUnknownProvider) {
+		t.Fatalf("expected ErrUnknownProvider, got %v", err)
+	}
+	if _, _, err := svc.ReidentifyItem(ctx, 999, "bangumi", "bg-77", false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing item, got %v", err)
+	}
+
+	// UnlockAllFields clears all locks
+	unlocked, err := svc.UnlockAllFields(ctx, 55)
+	if err != nil {
+		t.Fatalf("UnlockAllFields: %v", err)
+	}
+	if len(unlocked.LockedFields) != 0 {
+		t.Fatalf("expected 0 locked fields, got %v", unlocked.LockedFields)
+	}
+
+	// Re-identify now updates previously locked fields and records provider external_id
+	doc, locks, err := svc.ReidentifyItem(ctx, 55, "bangumi", "bg-77", false)
+	if err != nil {
+		t.Fatalf("ReidentifyItem: %v", err)
+	}
+	if doc.Title != "Spirited Away" || doc.ExternalIDs["bangumi"] != "bg-77" || len(locks) != 0 {
+		t.Fatalf("unexpected reidentified doc=%+v locks=%v", doc, locks)
+	}
+
+	mu.Lock()
+	gotReasons := slices.Clone(reasons)
+	mu.Unlock()
+	if !slices.Contains(gotReasons, "unlock") || !slices.Contains(gotReasons, "reidentify") {
+		t.Fatalf("expected unlock and reidentify catalog delta events, got %v", gotReasons)
+	}
+}

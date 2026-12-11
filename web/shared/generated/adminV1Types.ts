@@ -308,6 +308,37 @@ export interface UpdateMetadataRequest {
   lock_fields?: string[];
 }
 
+export interface MetadataProvidersResponse {
+  providers: string[];
+}
+
+export interface MetadataCandidate {
+  provider: string;
+  external_id: string;
+  title: string;
+  original_title?: string;
+  year?: number;
+  overview?: string;
+  poster_url?: string;
+  kind?: string;
+  confidence?: number;
+}
+
+export interface MetadataSearchResponse {
+  candidates: MetadataCandidate[];
+}
+
+export interface ScrapeMetadataRequest {
+  provider: string;
+  external_id: string;
+  unlock_all?: boolean;
+}
+
+export interface UnlockMetadataFieldsRequest {
+  fields?: string[];
+  unlock_all?: boolean;
+}
+
 export interface ExportLibraryMetadataRequest {
   codec?: 'goby' | 'emby_nfo' | 'plex';
 }
@@ -626,6 +657,30 @@ export interface AdminV1Operations {
       204: void;
     };
   };
+  /** List registered built-in and out-of-process HTTP metadata providers */
+  listMetadataProviders: {
+    method: 'GET';
+    path: '/admin/v1/metadata/providers';
+    responses: {
+      200: MetadataProvidersResponse;
+    };
+  };
+  /** Search registered metadata providers for candidate matches */
+  searchMetadataCandidates: {
+    method: 'GET';
+    path: '/admin/v1/metadata/search';
+    queryParams: {
+      q: string;
+      kind?: 'movie' | 'series' | 'season' | 'episode' | 'album' | 'track' | 'other';
+      year?: number;
+      provider?: string;
+      language?: string;
+    };
+    responses: {
+      200: MetadataSearchResponse;
+      400: ErrorEnvelope;
+    };
+  };
   /** Read canonical goby.meta.v1 metadata and locked fields */
   getItemMetadata: {
     method: 'GET';
@@ -647,6 +702,34 @@ export interface AdminV1Operations {
     requestBody: UpdateMetadataRequest;
     responses: {
       200: MetadataDocument;
+    };
+  };
+  /** Re-identify an item by fetching canonical metadata from a named provider while respecting locked_fields (unless unlock_all is true) */
+  scrapeItemMetadata: {
+    method: 'POST';
+    path: '/admin/v1/items/{itemId}/metadata/scrape';
+    pathParams: {
+      itemId: number;
+    };
+    requestBody: ScrapeMetadataRequest;
+    responses: {
+      200: MetadataDocument;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
+    };
+  };
+  /** Unlock specific locked metadata fields (or all fields when unlock_all is true) so future scrapes and imports may update them */
+  unlockItemMetadataFields: {
+    method: 'POST';
+    path: '/admin/v1/items/{itemId}/metadata/unlock';
+    pathParams: {
+      itemId: number;
+    };
+    requestBody: UnlockMetadataFieldsRequest;
+    responses: {
+      200: MetadataDocument;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
     };
   };
   /** Import metadata using goby, emby_nfo, or plex codec respecting locked_fields */
@@ -784,8 +867,12 @@ export interface AdminV1Routes {
   'GET /admin/v1/playback/diagnostics': AdminV1Operations['getPlaybackDiagnostics'];
   'GET /admin/v1/workers': AdminV1Operations['listWorkers'];
   'DELETE /admin/v1/workers/{workerId}': AdminV1Operations['evictWorker'];
+  'GET /admin/v1/metadata/providers': AdminV1Operations['listMetadataProviders'];
+  'GET /admin/v1/metadata/search': AdminV1Operations['searchMetadataCandidates'];
   'GET /admin/v1/items/{itemId}/metadata': AdminV1Operations['getItemMetadata'];
   'PUT /admin/v1/items/{itemId}/metadata': AdminV1Operations['updateItemMetadata'];
+  'POST /admin/v1/items/{itemId}/metadata/scrape': AdminV1Operations['scrapeItemMetadata'];
+  'POST /admin/v1/items/{itemId}/metadata/unlock': AdminV1Operations['unlockItemMetadataFields'];
   'POST /admin/v1/items/{itemId}/metadata/import': AdminV1Operations['importItemMetadata'];
   'GET /admin/v1/items/{itemId}/metadata/export': AdminV1Operations['exportItemMetadata'];
   'POST /admin/v1/libraries/{libraryId}/metadata/export': AdminV1Operations['enqueueLibraryMetadataExport'];

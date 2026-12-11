@@ -893,3 +893,116 @@ func TestConfigKeyFilesLoadAndSIGHUPReloadAndAdminRotate(t *testing.T) {
 		t.Fatalf("rotate response leaked secret: %s", rec.Body.String())
 	}
 }
+
+func TestConfigAndNodeWireMetadataProvidersEndToEnd(t *testing.T) {
+	// 1. Reject invalid GOBY_METADATA_PROVIDERS in LoadConfig/Validate
+	if _, err := LoadConfig(func(k string) string {
+		if k == "GOBY_METADATA_PROVIDERS" {
+			return "bad=file:///etc/passwd"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected error for invalid GOBY_METADATA_PROVIDERS scheme")
+	}
+
+	// 2. Spin up mock out-of-process HTTP provider and wire through Node
+	const provToken = "ext-prov-secret-7"
+	provSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+provToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []metadata.ProviderCandidate{
+					{ExternalID: "db-123", Title: "Arrival", Year: 2016, Kind: "movie", Confidence: 0.95},
+				},
+			})
+		case "/v1/metadata":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"format":       "goby.meta.v1",
+				"version":      1,
+				"kind":         "movie",
+				"title":        "Arrival",
+				"overview":     "Linguist communicates with extraterrestrials.",
+				"release_year": 2016,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer provSrv.Close()
+
+	cfg, err := LoadConfig(func(k string) string {
+		switch k {
+		case "GOBY_NODE_ID":
+			return "node-meta-prov"
+		case "GOBY_TICKET_SECRET":
+			return strings.Repeat("m", 32)
+		case "GOBY_METADATA_PROVIDERS":
+			return "douban=" + provSrv.URL + "|" + provToken
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("LoadConfig valid providers: %v", err)
+	}
+
+	metaRepo := metadata.NewMemoryRepository()
+	ctx := context.Background()
+	node, err := NewNode(cfg, Dependencies{MetadataRepo: metaRepo})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer func() { _ = node.Close(ctx) }()
+
+	if _, err := node.Metadata().UpdateManual(ctx, 101, (metadata.StoredMetadata{}).Canonical, []string{"title"}); err != nil {
+		t.Fatalf("seed item 101: %v", err)
+	}
+
+	if _, err := node.Identity().CreateUser(ctx, identity.CreateUserInput{
+		Username: "admin", Password: "admin-password", Role: identity.RoleAdmin,
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	adminTok, _, err := node.Identity().Authenticate(ctx, "admin", "admin-password", "Admin", "adm-1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, r)
+		req.Header.Set("Authorization", "Bearer "+adminTok)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		node.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Providers list contains "douban"
+	rec := doReq(http.MethodGet, "/admin/v1/metadata/providers", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"douban"`) {
+		t.Fatalf("GET providers status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Search returns candidate from mock HTTP provider
+	rec = doReq(http.MethodGet, "/admin/v1/metadata/search?q=Arrival&provider=douban", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"db-123"`) {
+		t.Fatalf("GET search status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Scrape re-identifies item 101 with unlock_all=true
+	rec = doReq(http.MethodPost, "/admin/v1/items/101/metadata/scrape", `{"provider":"douban","external_id":"db-123","unlock_all":true}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"Arrival"`) {
+		t.Fatalf("POST scrape status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}

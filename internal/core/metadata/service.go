@@ -109,6 +109,15 @@ func WithScraper(sc Scraper) Option {
 	}
 }
 
+// WithProvider registers a metadata provider during Service construction.
+func WithProvider(p MetadataProvider) Option {
+	return func(s *Service) {
+		if p != nil {
+			_ = s.RegisterProvider(p)
+		}
+	}
+}
+
 // WithExportPageSize overrides the cursor page size used by ExportLibraryArchive.
 // Defaults to DefaultExportPageSize (250) when <= 0.
 func WithExportPageSize(pageSize int) Option {
@@ -129,8 +138,9 @@ type Service struct {
 	registry       *metacodec.Registry
 	exportPageSize int
 
-	mu       sync.RWMutex
-	scrapers map[string]Scraper
+	mu        sync.RWMutex
+	scrapers  map[string]Scraper
+	providers map[string]MetadataProvider
 }
 
 // NewService constructs a metadata Service wired to repo, blobs, and eventBus.
@@ -142,6 +152,7 @@ func NewService(repo Repository, blobs blob.Store, eventBus bus.Bus, opts ...Opt
 		registry:       metacodec.DefaultRegistry(),
 		exportPageSize: DefaultExportPageSize,
 		scrapers:       make(map[string]Scraper),
+		providers:      make(map[string]MetadataProvider),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -158,7 +169,8 @@ func (s *Service) Registry() *metacodec.Registry {
 }
 
 // RegisterScraper installs or replaces a built-in scraper by normalized
-// lowercase name.
+// lowercase name. When sc is a *TMDBScraper, a TMDBProviderAdapter is also
+// automatically registered in the provider registry for search and re-identification.
 func (s *Service) RegisterScraper(sc Scraper) error {
 	if sc == nil {
 		return errors.New("metadata: nil scraper")
@@ -172,6 +184,13 @@ func (s *Service) RegisterScraper(sc Scraper) error {
 		s.scrapers = make(map[string]Scraper)
 	}
 	s.scrapers[name] = sc
+	if tmdb, ok := sc.(*TMDBScraper); ok {
+		if s.providers == nil {
+			s.providers = make(map[string]MetadataProvider)
+		}
+		adapter := NewTMDBProviderAdapter(tmdb)
+		s.providers[strings.ToLower(strings.TrimSpace(adapter.Name()))] = adapter
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -186,6 +205,207 @@ func (s *Service) ScraperNames() []string {
 	s.mu.RUnlock()
 	slices.Sort(names)
 	return names
+}
+
+// RegisterProvider installs or replaces a metadata provider by normalized
+// lowercase name.
+func (s *Service) RegisterProvider(p MetadataProvider) error {
+	if p == nil {
+		return errors.New("metadata: nil provider")
+	}
+	name, err := normalizeProviderName(p.Name())
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.providers == nil {
+		s.providers = make(map[string]MetadataProvider)
+	}
+	s.providers[name] = p
+	s.mu.Unlock()
+	return nil
+}
+
+// ProviderNames returns all registered metadata provider names in sorted order.
+func (s *Service) ProviderNames() []string {
+	s.mu.RLock()
+	names := make([]string, 0, len(s.providers))
+	for k := range s.providers {
+		names = append(names, k)
+	}
+	s.mu.RUnlock()
+	slices.Sort(names)
+	return names
+}
+
+// SearchProviders queries a specific provider (when providerName is non-empty)
+// or fans out across all registered providers in sorted order.
+func (s *Service) SearchProviders(
+	ctx context.Context,
+	providerName string,
+	req ProviderSearchRequest,
+) ([]ProviderCandidate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	target := strings.ToLower(strings.TrimSpace(providerName))
+	if target != "" {
+		s.mu.RLock()
+		p, ok := s.providers[target]
+		s.mu.RUnlock()
+		if !ok {
+			return nil, fmt.Errorf("%w: %q", ErrUnknownProvider, providerName)
+		}
+		cands, err := p.Search(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		return normalizeCandidateProviders(cands, target), nil
+	}
+
+	s.mu.RLock()
+	names := make([]string, 0, len(s.providers))
+	for k := range s.providers {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	providers := make([]MetadataProvider, 0, len(names))
+	for _, n := range names {
+		providers = append(providers, s.providers[n])
+	}
+	s.mu.RUnlock()
+
+	if len(providers) == 0 {
+		return []ProviderCandidate{}, nil
+	}
+
+	var (
+		all       []ProviderCandidate
+		firstErr  error
+		succeeded int
+	)
+	for i, p := range providers {
+		cands, err := p.Search(ctx, req)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		succeeded++
+		all = append(all, normalizeCandidateProviders(cands, names[i])...)
+	}
+	if succeeded == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	if all == nil {
+		return []ProviderCandidate{}, nil
+	}
+	slices.SortStableFunc(all, func(a, b ProviderCandidate) int {
+		switch {
+		case a.Confidence > b.Confidence:
+			return -1
+		case a.Confidence < b.Confidence:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return all, nil
+}
+
+// ReidentifyItem fetches canonical metadata for externalID from providerName,
+// optionally clears all locked_fields when unlockAll is true, records the
+// provider's external ID, merges metadata respecting locked_fields, persists
+// the result, and publishes a catalog delta event.
+func (s *Service) ReidentifyItem(
+	ctx context.Context,
+	itemID int64,
+	providerName string,
+	externalID string,
+	unlockAll bool,
+) (metacodec.CanonicalMetadata, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return metacodec.CanonicalMetadata{}, nil, err
+	}
+	if itemID <= 0 {
+		return metacodec.CanonicalMetadata{}, nil, ErrInvalidItemID
+	}
+	if err := s.ensureRepo(); err != nil {
+		return metacodec.CanonicalMetadata{}, nil, err
+	}
+
+	providerKey := strings.ToLower(strings.TrimSpace(providerName))
+	s.mu.RLock()
+	provider, ok := s.providers[providerKey]
+	s.mu.RUnlock()
+	if !ok {
+		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: %q", ErrUnknownProvider, providerName)
+	}
+
+	extID := strings.TrimSpace(externalID)
+	if extID == "" {
+		return metacodec.CanonicalMetadata{}, nil, errors.New("metadata: external_id is required")
+	}
+
+	existing, err := s.repo.Get(ctx, itemID)
+	if err != nil {
+		return metacodec.CanonicalMetadata{}, nil, err
+	}
+
+	incoming, err := provider.Fetch(ctx, ProviderMetadataRequest{
+		ExternalID: extID,
+		Kind:       existing.Canonical.Kind,
+		Title:      existing.Canonical.Title,
+		Year:       existing.Canonical.ReleaseYear,
+	})
+	if err != nil {
+		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: provider %q: %w", provider.Name(), err)
+	}
+
+	if incoming.ExternalIDs == nil {
+		incoming.ExternalIDs = make(map[string]string, 1)
+	}
+	if strings.TrimSpace(incoming.ExternalIDs[providerKey]) == "" {
+		incoming.ExternalIDs[providerKey] = extID
+	}
+
+	prepared, err := prepareCanonicalDoc(incoming)
+	if err != nil {
+		return metacodec.CanonicalMetadata{}, nil, err
+	}
+
+	stored, err := s.repo.Update(ctx, itemID, func(latest StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
+		if !exists {
+			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
+		}
+		locks := latest.LockedFields
+		if unlockAll {
+			locks = nil
+		}
+		merged := metacodec.ApplyWithLocks(latest.Canonical, prepared, locks)
+		return merged, locks, nil
+	})
+	if err != nil {
+		return metacodec.CanonicalMetadata{}, nil, err
+	}
+
+	s.publishDelta(ctx, stored, "reidentify")
+	return stored.Canonical, stored.LockedFields, nil
+}
+
+func normalizeCandidateProviders(cands []ProviderCandidate, defaultProvider string) []ProviderCandidate {
+	if len(cands) == 0 {
+		return []ProviderCandidate{}
+	}
+	out := make([]ProviderCandidate, len(cands))
+	for i, c := range cands {
+		if strings.TrimSpace(c.Provider) == "" {
+			c.Provider = defaultProvider
+		}
+		out[i] = c
+	}
+	return out
 }
 
 // Get retrieves the stored canonical metadata and lock state for itemID.
@@ -583,6 +803,33 @@ func (s *Service) UnlockFields(ctx context.Context, itemID int64, fields []strin
 			}
 		}
 		return existing.Canonical, remaining, nil
+	})
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	s.publishDelta(ctx, stored, "unlock")
+	return stored, nil
+}
+
+// UnlockAllFields clears all locked_fields for itemID so future imports,
+// scrapes, and re-identifications may update every field.
+func (s *Service) UnlockAllFields(ctx context.Context, itemID int64) (StoredMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return StoredMetadata{}, err
+	}
+	if itemID <= 0 {
+		return StoredMetadata{}, ErrInvalidItemID
+	}
+	if err := s.ensureRepo(); err != nil {
+		return StoredMetadata{}, err
+	}
+
+	stored, err := s.repo.Update(ctx, itemID, func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
+		if !exists {
+			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
+		}
+		return existing.Canonical, nil, nil
 	})
 	if err != nil {
 		return StoredMetadata{}, err

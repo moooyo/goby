@@ -417,6 +417,57 @@ paths:
       responses:
         '204':
           description: Worker drained or evicted
+  /admin/v1/metadata/providers:
+    get:
+      operationId: listMetadataProviders
+      summary: List registered built-in and out-of-process HTTP metadata providers
+      responses:
+        '200':
+          description: Registered provider names
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetadataProvidersResponse'
+  /admin/v1/metadata/search:
+    get:
+      operationId: searchMetadataCandidates
+      summary: Search registered metadata providers for candidate matches
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [movie, series, season, episode, album, track, other]
+        - name: year
+          in: query
+          schema:
+            type: integer
+        - name: provider
+          in: query
+          schema:
+            type: string
+        - name: language
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Matching metadata candidates
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetadataSearchResponse'
+        '400':
+          description: Invalid search parameters or unknown provider
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /admin/v1/items/{itemId}/metadata:
     get:
       operationId: getItemMetadata
@@ -458,6 +509,78 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MetadataDocument'
+  /admin/v1/items/{itemId}/metadata/scrape:
+    post:
+      operationId: scrapeItemMetadata
+      summary: Re-identify an item by fetching canonical metadata from a named provider while respecting locked_fields (unless unlock_all is true)
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScrapeMetadataRequest'
+      responses:
+        '200':
+          description: Item metadata updated from provider
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetadataDocument'
+        '400':
+          description: Invalid scrape payload or unknown provider
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Catalog item or remote external_id not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/items/{itemId}/metadata/unlock:
+    post:
+      operationId: unlockItemMetadataFields
+      summary: Unlock specific locked metadata fields (or all fields when unlock_all is true) so future scrapes and imports may update them
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UnlockMetadataFieldsRequest'
+      responses:
+        '200':
+          description: Updated canonical metadata document with remaining locked fields
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetadataDocument'
+        '400':
+          description: Missing fields (when unlock_all is false) or invalid itemId
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Catalog item metadata not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /admin/v1/items/{itemId}/metadata/import:
     post:
       operationId: importItemMetadata
@@ -1381,6 +1504,63 @@ components:
           type: array
           items:
             type: string
+    MetadataProvidersResponse:
+      type: object
+      required: [providers]
+      properties:
+        providers:
+          type: array
+          items:
+            type: string
+    MetadataCandidate:
+      type: object
+      required: [provider, external_id, title]
+      properties:
+        provider:
+          type: string
+        external_id:
+          type: string
+        title:
+          type: string
+        original_title:
+          type: string
+        year:
+          type: integer
+        overview:
+          type: string
+        poster_url:
+          type: string
+        kind:
+          type: string
+        confidence:
+          type: number
+    MetadataSearchResponse:
+      type: object
+      required: [candidates]
+      properties:
+        candidates:
+          type: array
+          items:
+            $ref: '#/components/schemas/MetadataCandidate'
+    ScrapeMetadataRequest:
+      type: object
+      required: [provider, external_id]
+      properties:
+        provider:
+          type: string
+        external_id:
+          type: string
+        unlock_all:
+          type: boolean
+    UnlockMetadataFieldsRequest:
+      type: object
+      properties:
+        fields:
+          type: array
+          items:
+            type: string
+        unlock_all:
+          type: boolean
     ExportLibraryMetadataRequest:
       type: object
       properties:

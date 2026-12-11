@@ -908,6 +908,83 @@ func (a *metadataAdminAdapter) ExportMetadata(
 	}
 }
 
+func (a *metadataAdminAdapter) ListMetadataProviders(_ context.Context) []string {
+	return a.svc.ProviderNames()
+}
+
+func (a *metadataAdminAdapter) SearchMetadata(
+	ctx context.Context,
+	provider string,
+	req adminapi.MetadataSearchRequest,
+) ([]adminapi.MetadataCandidate, error) {
+	cands, err := a.svc.SearchProviders(ctx, provider, metadata.ProviderSearchRequest{
+		Query:    req.Query,
+		Kind:     req.Kind,
+		Year:     req.Year,
+		Language: req.Language,
+	})
+	if err != nil {
+		return nil, mapMetadataAdminError(err)
+	}
+	out := make([]adminapi.MetadataCandidate, len(cands))
+	for i, c := range cands {
+		out[i] = adminapi.MetadataCandidate{
+			Provider:      c.Provider,
+			ExternalID:    c.ExternalID,
+			Title:         c.Title,
+			OriginalTitle: c.OriginalTitle,
+			Year:          c.Year,
+			Overview:      c.Overview,
+			PosterURL:     c.PosterURL,
+			Kind:          c.Kind,
+			Confidence:    c.Confidence,
+		}
+	}
+	return out, nil
+}
+
+func (a *metadataAdminAdapter) ScrapeMetadata(
+	ctx context.Context,
+	itemID int64,
+	provider string,
+	externalID string,
+	unlockAll bool,
+) (adminapi.MetadataDocument, error) {
+	doc, locks, err := a.svc.ReidentifyItem(ctx, itemID, provider, externalID, unlockAll)
+	if err != nil {
+		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
+	}
+	if locks == nil {
+		locks = []string{}
+	}
+	return adminapi.MetadataDocument{
+		ItemID:       itemID,
+		Metadata:     doc,
+		LockedFields: locks,
+	}, nil
+}
+
+func (a *metadataAdminAdapter) UnlockMetadataFields(
+	ctx context.Context,
+	itemID int64,
+	fields []string,
+	unlockAll bool,
+) (adminapi.MetadataDocument, error) {
+	var (
+		stored metadata.StoredMetadata
+		err    error
+	)
+	if unlockAll {
+		stored, err = a.svc.UnlockAllFields(ctx, itemID)
+	} else {
+		stored, err = a.svc.UnlockFields(ctx, itemID, fields)
+	}
+	if err != nil {
+		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
+	}
+	return toAdminMetadataDocument(stored), nil
+}
+
 func toAdminMetadataDocument(stored metadata.StoredMetadata) adminapi.MetadataDocument {
 	locks := stored.LockedFields
 	if locks == nil {
@@ -926,6 +1003,9 @@ func mapMetadataAdminError(err error) error {
 	}
 	if errors.Is(err, metadata.ErrNotFound) {
 		return fmt.Errorf("%w: %v", adminapi.ErrMetadataNotFound, err)
+	}
+	if errors.Is(err, metadata.ErrUnknownProvider) {
+		return fmt.Errorf("%w: %v", adminapi.ErrUnknownMetadataProvider, err)
 	}
 	return err
 }

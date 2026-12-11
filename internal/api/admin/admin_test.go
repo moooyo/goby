@@ -32,15 +32,21 @@ import (
 )
 
 type memMetadataAdmin struct {
-	mu       sync.RWMutex
-	docs     map[int64]adminapi.MetadataDocument
-	registry *metacodec.Registry
+	mu         sync.RWMutex
+	docs       map[int64]adminapi.MetadataDocument
+	registry   *metacodec.Registry
+	providers  []string
+	candidates map[string][]adminapi.MetadataCandidate
+	remoteDocs map[string]metacodec.CanonicalMetadata
 }
 
 func newMemMetadataAdmin() *memMetadataAdmin {
 	return &memMetadataAdmin{
-		docs:     make(map[int64]adminapi.MetadataDocument),
-		registry: metacodec.DefaultRegistry(),
+		docs:       make(map[int64]adminapi.MetadataDocument),
+		registry:   metacodec.DefaultRegistry(),
+		providers:  []string{"bangumi", "tmdb"},
+		candidates: make(map[string][]adminapi.MetadataCandidate),
+		remoteDocs: make(map[string]metacodec.CanonicalMetadata),
 	}
 }
 
@@ -130,6 +136,106 @@ func (m *memMetadataAdmin) ExportMetadata(_ context.Context, itemID int64, forma
 		return "", nil
 	}
 	return "application/json; charset=utf-8", nil
+}
+
+func (m *memMetadataAdmin) ListMetadataProviders(_ context.Context) []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]string(nil), m.providers...)
+}
+
+func (m *memMetadataAdmin) SearchMetadata(_ context.Context, provider string, req adminapi.MetadataSearchRequest) ([]adminapi.MetadataCandidate, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if provider != "" {
+		found := false
+		for _, p := range m.providers {
+			if strings.EqualFold(p, provider) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, adminapi.ErrUnknownMetadataProvider
+		}
+		return append([]adminapi.MetadataCandidate(nil), m.candidates[strings.ToLower(provider)]...), nil
+	}
+	var all []adminapi.MetadataCandidate
+	for _, p := range m.providers {
+		all = append(all, m.candidates[p]...)
+	}
+	return all, nil
+}
+
+func (m *memMetadataAdmin) ScrapeMetadata(_ context.Context, itemID int64, provider, externalID string, unlockAll bool) (adminapi.MetadataDocument, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	known := false
+	for _, p := range m.providers {
+		if p == prov {
+			known = true
+			break
+		}
+	}
+	if !known {
+		return adminapi.MetadataDocument{}, adminapi.ErrUnknownMetadataProvider
+	}
+	cur, exists := m.docs[itemID]
+	if !exists {
+		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+	}
+	incoming, ok := m.remoteDocs[prov+":"+externalID]
+	if !ok {
+		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+	}
+	locks := cur.LockedFields
+	if unlockAll {
+		locks = nil
+	}
+	merged := metacodec.ApplyWithLocks(cur.Metadata, incoming, locks)
+	if merged.ExternalIDs == nil {
+		merged.ExternalIDs = map[string]string{}
+	}
+	merged.ExternalIDs[prov] = externalID
+	cur.Metadata = merged
+	cur.LockedFields = append([]string(nil), locks...)
+	m.docs[itemID] = cur
+	return adminapi.MetadataDocument{
+		ItemID:       cur.ItemID,
+		Metadata:     cur.Metadata.Clone(),
+		LockedFields: append([]string(nil), cur.LockedFields...),
+	}, nil
+}
+
+func (m *memMetadataAdmin) UnlockMetadataFields(_ context.Context, itemID int64, fields []string, unlockAll bool) (adminapi.MetadataDocument, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, exists := m.docs[itemID]
+	if !exists {
+		return adminapi.MetadataDocument{}, adminapi.ErrMetadataNotFound
+	}
+	if unlockAll {
+		cur.LockedFields = []string{}
+	} else {
+		drop := make(map[string]struct{}, len(fields))
+		for _, f := range fields {
+			drop[strings.ToLower(strings.TrimSpace(f))] = struct{}{}
+		}
+		remaining := make([]string, 0, len(cur.LockedFields))
+		for _, f := range cur.LockedFields {
+			if _, ok := drop[strings.ToLower(strings.TrimSpace(f))]; !ok {
+				remaining = append(remaining, f)
+			}
+		}
+		cur.LockedFields = remaining
+	}
+	m.docs[itemID] = cur
+	return adminapi.MetadataDocument{
+		ItemID:       cur.ItemID,
+		Metadata:     cur.Metadata.Clone(),
+		LockedFields: append([]string(nil), cur.LockedFields...),
+	}, nil
 }
 
 type adminTestEnv struct {
@@ -1751,5 +1857,183 @@ func TestAdminSecurityRotateKeysZeroDowntimeAndNoSecretLeak(t *testing.T) {
 	}
 	if _, err := signer.VerifyPath(newTicket, "/media/v1/assets/30/direct", now); err != nil {
 		t.Fatalf("VerifyPath epoch-2 ticket: %v", err)
+	}
+}
+
+func TestMetadataProviderSearchScrapeAndUnlockEndpoints(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+
+	idRepo := identity.NewMemoryRepository()
+	evBus := bus.NewMemoryBus("reid-node")
+	defer func() { _ = evBus.Close() }()
+	idSvc := identity.NewService(idRepo, evBus, identity.WithClock(func() time.Time { return now }))
+	defer func() { _ = idSvc.Close() }()
+
+	_, _ = idSvc.CreateUser(ctx, identity.CreateUserInput{Username: "admin", Password: "password123", Role: identity.RoleAdmin})
+	_, _ = idSvc.CreateUser(ctx, identity.CreateUserInput{Username: "viewer", Password: "password123", Role: identity.RoleUser})
+	adminTok, _, _ := idSvc.Authenticate(ctx, "admin", "password123", "Web", "d1", "native", time.Hour)
+	userTok, _, _ := idSvc.Authenticate(ctx, "viewer", "password123", "Web", "d2", "native", time.Hour)
+
+	metaAdmin := newMemMetadataAdmin()
+	metaAdmin.seed(42, metacodec.CanonicalMetadata{
+		Format:      metacodec.FormatTag,
+		Version:     metacodec.FormatVersion,
+		Kind:        metacodec.KindMovie,
+		Title:       "Locked Local Title",
+		Overview:    "Old Overview",
+		ReleaseYear: 2020,
+	}, []string{"title", "overview"})
+	metaAdmin.candidates["tmdb"] = []adminapi.MetadataCandidate{
+		{
+			Provider:   "tmdb",
+			ExternalID: "603",
+			Title:      "The Matrix",
+			Year:       1999,
+			Kind:       metacodec.KindMovie,
+			Confidence: 0.99,
+		},
+	}
+	metaAdmin.remoteDocs["tmdb:603"] = metacodec.CanonicalMetadata{
+		Format:      metacodec.FormatTag,
+		Version:     metacodec.FormatVersion,
+		Kind:        metacodec.KindMovie,
+		Title:       "The Matrix",
+		Overview:    "Simulation reality.",
+		ReleaseYear: 1999,
+	}
+
+	var auditBuf bytes.Buffer
+	h := adminapi.NewHandler(adminapi.Config{
+		NodeID:   "reid-node",
+		Logger:   slog.New(slog.NewJSONHandler(&auditBuf, nil)),
+		Identity: idSvc,
+		Metadata: metaAdmin,
+		Now:      func() time.Time { return now },
+	})
+	routes := h.Routes()
+
+	doReq := func(method, path, token, body string) *httptest.ResponseRecorder {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, r)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. RBAC enforcement on all 4 endpoints
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/admin/v1/metadata/providers", ""},
+		{http.MethodGet, "/admin/v1/metadata/search?q=Matrix", ""},
+		{http.MethodPost, "/admin/v1/items/42/metadata/scrape", `{"provider":"tmdb","external_id":"603"}`},
+		{http.MethodPost, "/admin/v1/items/42/metadata/unlock", `{"fields":["title"]}`},
+	} {
+		if rec := doReq(tc.method, tc.path, "", tc.body); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s unauthenticated status=%d, want 401", tc.method, tc.path, rec.Code)
+		}
+		if rec := doReq(tc.method, tc.path, userTok, tc.body); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s non-admin status=%d, want 403", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// 2. GET /admin/v1/metadata/providers
+	rec := doReq(http.MethodGet, "/admin/v1/metadata/providers", adminTok, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET providers status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var provResp adminapi.MetadataProvidersResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &provResp); err != nil {
+		t.Fatalf("unmarshal providers: %v", err)
+	}
+	if len(provResp.Providers) != 2 || provResp.Providers[0] != "bangumi" || provResp.Providers[1] != "tmdb" {
+		t.Fatalf("unexpected providers: %+v", provResp)
+	}
+
+	// 3. GET /admin/v1/metadata/search validation & success
+	if rec := doReq(http.MethodGet, "/admin/v1/metadata/search", adminTok, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing q status=%d, want 400", rec.Code)
+	}
+	if rec := doReq(http.MethodGet, "/admin/v1/metadata/search?q=Matrix&year=abc", adminTok, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad year status=%d, want 400", rec.Code)
+	}
+	if rec := doReq(http.MethodGet, "/admin/v1/metadata/search?q=Matrix&kind=invalid", adminTok, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad kind status=%d, want 400", rec.Code)
+	}
+	if rec := doReq(http.MethodGet, "/admin/v1/metadata/search?q=Matrix&provider=nope", adminTok, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown provider status=%d, want 400", rec.Code)
+	}
+	rec = doReq(http.MethodGet, "/admin/v1/metadata/search?q=Matrix&kind=movie&year=1999&provider=tmdb", adminTok, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET search status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var searchResp adminapi.MetadataSearchResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &searchResp); err != nil {
+		t.Fatalf("unmarshal search: %v", err)
+	}
+	if len(searchResp.Candidates) != 1 || searchResp.Candidates[0].ExternalID != "603" {
+		t.Fatalf("unexpected search candidates: %+v", searchResp)
+	}
+
+	// 4. POST /admin/v1/items/{itemId}/metadata/scrape respecting locks
+	if rec := doReq(http.MethodPost, "/admin/v1/items/42/metadata/scrape", adminTok, `{"provider":"tmdb"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing external_id status=%d, want 400", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "/admin/v1/items/999/metadata/scrape", adminTok, `{"provider":"tmdb","external_id":"603"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing item scrape status=%d, want 404", rec.Code)
+	}
+	rec = doReq(http.MethodPost, "/admin/v1/items/42/metadata/scrape", adminTok, `{"provider":"tmdb","external_id":"603","unlock_all":false}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("scrape locked status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var scrapedDoc adminapi.MetadataDocument
+	_ = json.Unmarshal(rec.Body.Bytes(), &scrapedDoc)
+	if scrapedDoc.Metadata.Title != "Locked Local Title" || scrapedDoc.Metadata.ReleaseYear != 1999 || scrapedDoc.Metadata.ExternalIDs["tmdb"] != "603" {
+		t.Fatalf("unexpected locked scrape doc: %+v", scrapedDoc)
+	}
+
+	// 5. POST /admin/v1/items/{itemId}/metadata/unlock (selective & unlock_all)
+	if rec := doReq(http.MethodPost, "/admin/v1/items/42/metadata/unlock", adminTok, `{"fields":[]}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty unlock fields without unlock_all status=%d, want 400", rec.Code)
+	}
+	rec = doReq(http.MethodPost, "/admin/v1/items/42/metadata/unlock", adminTok, `{"fields":["title"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("selective unlock status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var unlockedDoc adminapi.MetadataDocument
+	_ = json.Unmarshal(rec.Body.Bytes(), &unlockedDoc)
+	if len(unlockedDoc.LockedFields) != 1 || unlockedDoc.LockedFields[0] != "overview" {
+		t.Fatalf("expected only overview remaining locked, got %v", unlockedDoc.LockedFields)
+	}
+
+	// Scrape again with unlock_all=true updates both title and overview and clears locks
+	rec = doReq(http.MethodPost, "/admin/v1/items/42/metadata/scrape", adminTok, `{"provider":"tmdb","external_id":"603","unlock_all":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("scrape unlock_all status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var fullDoc adminapi.MetadataDocument
+	_ = json.Unmarshal(rec.Body.Bytes(), &fullDoc)
+	if fullDoc.Metadata.Title != "The Matrix" || fullDoc.Metadata.Overview != "Simulation reality." || len(fullDoc.LockedFields) != 0 {
+		t.Fatalf("unexpected unlock_all scrape doc: %+v", fullDoc)
+	}
+
+	// Audit log contains metadata.scrape and metadata.unlock
+	if !strings.Contains(auditBuf.String(), `"action":"metadata.scrape"`) {
+		t.Fatalf("missing metadata.scrape audit entry: %s", auditBuf.String())
+	}
+	if !strings.Contains(auditBuf.String(), `"action":"metadata.unlock"`) {
+		t.Fatalf("missing metadata.unlock audit entry: %s", auditBuf.String())
 	}
 }
