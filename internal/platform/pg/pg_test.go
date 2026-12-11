@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 15 {
-		t.Fatalf("expected 15 migrations (v1..v15), got %d", len(migrations))
+	if len(migrations) != 16 {
+		t.Fatalf("expected 16 migrations (v1..v16), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -69,6 +69,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[15].Name != "0015_step3b_cjk_bigram_posting_table.sql" {
 		t.Fatalf("unexpected v15 migration name %q", byVersion[15].Name)
 	}
+	if byVersion[16].Name != "0016_step3c_grid_versions.sql" {
+		t.Fatalf("unexpected v16 migration name %q", byVersion[16].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -85,6 +88,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV13 := byVersion[13].SQL
 	sqlV14 := byVersion[14].SQL
 	sqlV15 := byVersion[15].SQL
+	sqlV16 := byVersion[16].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -359,6 +363,21 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	} {
 		if !strings.Contains(sqlV15, mustContain) {
 			t.Errorf("migration v15 missing required clause %q", mustContain)
+		}
+	}
+
+	// Verify Step 3c per-library monotonic grid_version table and triggers in v16.
+	for _, mustContain := range []string{
+		"CREATE TABLE IF NOT EXISTS library_grid_versions",
+		"goby_library_grid_versions_ins()",
+		"goby_library_grid_versions_del()",
+		"goby_library_grid_versions_upd()",
+		"catalog_items_grid_ver_ins_trg",
+		"catalog_items_grid_ver_del_trg",
+		"catalog_items_grid_ver_upd_trg",
+	} {
+		if !strings.Contains(sqlV16, mustContain) {
+			t.Errorf("migration v16 missing required clause %q", mustContain)
 		}
 	}
 	if nonIdempotentIdx.MatchString(sqlV15) {

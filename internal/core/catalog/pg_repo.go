@@ -93,6 +93,10 @@ func buildPageItemWithUserTail(userArg string, includeRollup bool) string {
 }
 
 func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
+	return buildCountedPageWithUserTailExtra(userArg, includeRollup, "")
+}
+
+func buildCountedPageWithUserTailExtra(userArg string, includeRollup bool, extraSelect string) string {
 	watchedExpr := `COALESCE(uis.watched, FALSE)`
 	lastPlayedExpr := `uis.last_played_at`
 	rollupCols := noRollupSelectColsSQL
@@ -131,7 +135,7 @@ func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
 			COALESCE(uis.play_count, 0),
 			COALESCE(uis.favorite, FALSE),
 			%s,
-			%s
+			%s%s
 		FROM counted c
 		LEFT JOIN page p ON TRUE
 		LEFT JOIN catalog_items ci ON ci.id = p.id
@@ -140,7 +144,38 @@ func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
 		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s%s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
-		ORDER BY p.rn ASC NULLS LAST`, watchedExpr, lastPlayedExpr, rollupCols, userArg, rollupJoin)
+		ORDER BY p.rn ASC NULLS LAST`, watchedExpr, lastPlayedExpr, rollupCols, extraSelect, userArg, rollupJoin)
+}
+
+const (
+	gridCheckpointMinOffset = 256
+	gridCheckpointStride    = 256
+	gridCheckpointMaxKeys   = 64
+)
+
+type gridCheckpointKey struct {
+	libraryID int64
+	kind      ItemKind
+	sortBy    SortField
+	desc      bool
+}
+
+type gridAnchor struct {
+	sortTitle string
+	addedAt   time.Time
+	id        int64
+}
+
+type gridCheckpointSet struct {
+	version int64
+	stride  int
+	anchors []gridAnchor
+}
+
+type gridCheckpointFlight struct {
+	done chan struct{}
+	set  *gridCheckpointSet
+	err  error
 }
 
 // PGRepository implements Repository against Goby's RFC v1.2 normalized PostgreSQL 17 schema.
@@ -150,6 +185,11 @@ type PGRepository struct {
 	pgSearchMu     sync.Mutex
 	pgSearchProbed bool
 	pgSearchOK     bool
+
+	gridCheckpointMu sync.RWMutex
+	gridCheckpoints  map[gridCheckpointKey]*gridCheckpointSet
+	gridFlightMu     sync.Mutex
+	gridFlights      map[gridCheckpointKey]*gridCheckpointFlight
 }
 
 // NewPGRepository constructs a PostgreSQL 17 catalog repository using pool.
@@ -1017,6 +1057,151 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 // QueryLibraryFallback serves single-library browse queries directly from normalized
 // PostgreSQL 17 indexes when a library's CQRS shard is degraded or unloaded.
 // Uses a single MVCC-consistent CTE query for count + pagination + set-based duration join.
+func isCheckpointSortable(sortBy SortField) bool {
+	return sortBy == "" || sortBy == SortBySortTitle || sortBy == SortByAddedAt
+}
+
+func normalizeCheckpointSort(sortBy SortField) SortField {
+	if sortBy == "" {
+		return SortBySortTitle
+	}
+	return sortBy
+}
+
+func (r *PGRepository) getGridCheckpoint(key gridCheckpointKey) *gridCheckpointSet {
+	r.gridCheckpointMu.RLock()
+	defer r.gridCheckpointMu.RUnlock()
+	if r.gridCheckpoints == nil {
+		return nil
+	}
+	return r.gridCheckpoints[key]
+}
+
+func (r *PGRepository) storeGridCheckpoint(key gridCheckpointKey, set *gridCheckpointSet) {
+	r.gridCheckpointMu.Lock()
+	defer r.gridCheckpointMu.Unlock()
+	if r.gridCheckpoints == nil {
+		r.gridCheckpoints = make(map[gridCheckpointKey]*gridCheckpointSet)
+	}
+	if len(r.gridCheckpoints) >= gridCheckpointMaxKeys {
+		if _, exists := r.gridCheckpoints[key]; !exists {
+			clear(r.gridCheckpoints)
+		}
+	}
+	r.gridCheckpoints[key] = set
+}
+
+// loadGridCheckpoints snapshots library_grid_versions.grid_version and stride
+// keyset anchors in a single PostgreSQL MVCC query, deduplicated per key.
+func (r *PGRepository) loadGridCheckpoints(ctx context.Context, key gridCheckpointKey) (*gridCheckpointSet, error) {
+	r.gridFlightMu.Lock()
+	if r.gridFlights == nil {
+		r.gridFlights = make(map[gridCheckpointKey]*gridCheckpointFlight)
+	}
+	if flight, ok := r.gridFlights[key]; ok {
+		r.gridFlightMu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.set, flight.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	flight := &gridCheckpointFlight{done: make(chan struct{})}
+	r.gridFlights[key] = flight
+	r.gridFlightMu.Unlock()
+
+	defer func() {
+		r.gridFlightMu.Lock()
+		delete(r.gridFlights, key)
+		r.gridFlightMu.Unlock()
+		close(flight.done)
+	}()
+
+	orderSQL := buildOrderByClause(key.sortBy, key.desc)
+	var args []any
+	args = append(args, key.libraryID)
+	kindCond := ""
+	if key.kind != "" {
+		args = append(args, string(key.kind))
+		kindCond = fmt.Sprintf(" AND ci.kind = $%d", len(args))
+	}
+	args = append(args, gridCheckpointStride)
+	strideArg := fmt.Sprintf("$%d", len(args))
+
+	var keyCol string
+	if key.sortBy == SortByAddedAt {
+		keyCol = "ci.added_at"
+	} else {
+		keyCol = `lower(ci.sort_title) COLLATE "C"`
+	}
+
+	query := fmt.Sprintf(`
+		WITH ver AS (
+			SELECT COALESCE((SELECT grid_version FROM library_grid_versions WHERE library_id = $1), 0)::bigint AS grid_version
+		),
+		ordered AS (
+			SELECT
+				ROW_NUMBER() OVER (ORDER BY %s) AS rn,
+				%s AS anchor_key,
+				ci.id
+			FROM catalog_items ci
+			WHERE ci.library_id = $1
+			  AND ci.deleted_at IS NULL%s
+		)
+		SELECT v.grid_version, o.anchor_key, o.id
+		FROM ver v
+		LEFT JOIN ordered o ON (o.rn %% %s) = 0
+		ORDER BY o.rn ASC NULLS LAST`, orderSQL, keyCol, kindCond, strideArg)
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		flight.err = err
+		return nil, err
+	}
+	defer rows.Close()
+
+	set := &gridCheckpointSet{stride: gridCheckpointStride}
+	for rows.Next() {
+		var (
+			ver     int64
+			itemID  *int64
+			sortKey *string
+			addedAt *time.Time
+		)
+		if key.sortBy == SortByAddedAt {
+			if err := rows.Scan(&ver, &addedAt, &itemID); err != nil {
+				flight.err = err
+				return nil, err
+			}
+		} else {
+			if err := rows.Scan(&ver, &sortKey, &itemID); err != nil {
+				flight.err = err
+				return nil, err
+			}
+		}
+		set.version = ver
+		if itemID == nil {
+			continue
+		}
+		a := gridAnchor{id: *itemID}
+		if key.sortBy == SortByAddedAt && addedAt != nil {
+			a.addedAt = *addedAt
+		} else if sortKey != nil {
+			a.sortTitle = *sortKey
+		}
+		set.anchors = append(set.anchors, a)
+	}
+	if err := rows.Err(); err != nil {
+		flight.err = err
+		return nil, err
+	}
+
+	r.storeGridCheckpoint(key, set)
+	flight.set = set
+	return set, nil
+}
+
 func (r *PGRepository) QueryLibraryFallback(
 	ctx context.Context,
 	access UserAccess,
@@ -1037,6 +1222,70 @@ func (r *PGRepository) QueryLibraryFallback(
 	}
 	if limit < 0 {
 		limit = 0
+	}
+
+	// For deep unfiltered pages on keyset-sortable fields, seek directly from a
+	// cached stride checkpoint guarded inside the same PG17 MVCC snapshot by
+	// library_grid_versions.grid_version. If any concurrent write on any node
+	// changed the library, PG17 atomically executes the full OFFSET fallback
+	// branch inside the same query and we refresh the checkpoint set.
+	if offset >= gridCheckpointMinOffset && limit > 0 && !access.HasItemFilters() && isCheckpointSortable(sortBy) {
+		key := gridCheckpointKey{
+			libraryID: libraryID,
+			kind:      kind,
+			sortBy:    normalizeCheckpointSort(sortBy),
+			desc:      desc,
+		}
+		cp := r.getGridCheckpoint(key)
+		if cp == nil {
+			if loaded, err := r.loadGridCheckpoints(ctx, key); err == nil {
+				cp = loaded
+			}
+		}
+		if cp != nil && len(cp.anchors) > 0 {
+			anchorIdx := offset / cp.stride
+			if anchorIdx > len(cp.anchors) {
+				anchorIdx = len(cp.anchors)
+			}
+			anchor := cp.anchors[anchorIdx-1]
+			remOffset := offset - anchorIdx*cp.stride
+
+			selectSQL, args := buildLibraryFallbackAnchoredQuery(
+				access, libraryID, kind, key.sortBy, desc, offset, limit,
+				cp.version, anchor, remOffset,
+			)
+			rows, err := r.pool.Query(ctx, selectSQL, args...)
+			if err != nil {
+				return nil, 0, fmt.Errorf("catalog: anchored fallback query library %d: %w", libraryID, err)
+			}
+			defer rows.Close()
+
+			var (
+				items   []ItemSummary
+				total   int
+				curVer  int64
+				haveVer bool
+			)
+			for rows.Next() {
+				it, rowTotal, rowVer, hasItem, err := scanVersionedPagedItemSummaryWithUserRow(rows)
+				if err != nil {
+					return nil, 0, fmt.Errorf("catalog: scan anchored fallback item: %w", err)
+				}
+				total = rowTotal
+				curVer = rowVer
+				haveVer = true
+				if hasItem {
+					items = append(items, it)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return nil, 0, err
+			}
+			if haveVer && curVer != cp.version {
+				_, _ = r.loadGridCheckpoints(ctx, key)
+			}
+			return items, total, nil
+		}
 	}
 
 	selectSQL, args := buildLibraryFallbackQuery(access, libraryID, kind, sortBy, desc, offset, limit)
@@ -1065,6 +1314,107 @@ func (r *PGRepository) QueryLibraryFallback(
 		return nil, 0, err
 	}
 	return items, total, nil
+}
+
+func buildLibraryFallbackAnchoredQuery(
+	access UserAccess,
+	libraryID int64,
+	kind ItemKind,
+	sortBy SortField,
+	desc bool,
+	offset, limit int,
+	expectedVersion int64,
+	anchor gridAnchor,
+	remOffset int,
+) (string, []any) {
+	var conds []string
+	var args []any
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	libArg := addArg(libraryID)
+	conds = append(conds,
+		"ci.library_id = "+libArg,
+		"ci.deleted_at IS NULL",
+	)
+	var kindArg string
+	if kind != "" {
+		kindArg = addArg(string(kind))
+		conds = append(conds, "ci.kind = "+kindArg)
+	}
+	whereSQL := strings.Join(conds, " AND ")
+
+	userArg := addArg(access.UserID)
+	limitArg := addArg(limit)
+	offsetArg := addArg(offset)
+	remOffsetArg := addArg(remOffset)
+	verArg := addArg(expectedVersion)
+	orderSQL := buildOrderByClause(sortBy, desc)
+
+	cmpOp := ">"
+	if desc {
+		cmpOp = "<"
+	}
+	var keysetPred string
+	if sortBy == SortByAddedAt {
+		anchorTimeArg := addArg(anchor.addedAt)
+		anchorIDArg := addArg(anchor.id)
+		keysetPred = fmt.Sprintf("(ci.added_at, ci.id) %s (%s, %s)", cmpOp, anchorTimeArg, anchorIDArg)
+	} else {
+		anchorSortArg := addArg(anchor.sortTitle)
+		anchorIDArg := addArg(anchor.id)
+		keysetPred = fmt.Sprintf(`(lower(ci.sort_title) COLLATE "C", ci.id) %s (%s COLLATE "C", %s)`, cmpOp, anchorSortArg, anchorIDArg)
+	}
+
+	var totalExpr string
+	if kindArg != "" {
+		totalExpr = fmt.Sprintf(`COALESCE((SELECT item_count FROM library_item_counts WHERE library_id = %s AND kind = %s), 0)::int`, libArg, kindArg)
+	} else {
+		totalExpr = fmt.Sprintf(`COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = %s), 0)::int`, libArg)
+	}
+
+	selectSQL := fmt.Sprintf(`
+		WITH counted AS (
+			SELECT
+				%s AS total_count,
+				COALESCE((SELECT grid_version FROM library_grid_versions WHERE library_id = %s), 0)::bigint AS cur_ver
+		),
+		fast_ids AS (
+			SELECT ci.id
+			FROM catalog_items ci
+			WHERE (SELECT cur_ver FROM counted) = %s
+			  AND %s
+			  AND %s
+			ORDER BY %s
+			LIMIT %s OFFSET %s
+		),
+		fallback_ids AS (
+			SELECT ci.id
+			FROM catalog_items ci
+			WHERE (SELECT cur_ver FROM counted) <> %s
+			  AND %s
+			ORDER BY %s
+			LIMIT %s OFFSET %s
+		),
+		page AS (
+			SELECT id, ROW_NUMBER() OVER () AS rn
+			FROM (
+				SELECT id FROM fast_ids
+				UNION ALL
+				SELECT id FROM fallback_ids
+			) p
+		),
+		%s
+		%s`,
+		totalExpr, libArg,
+		verArg, whereSQL, keysetPred, orderSQL, limitArg, remOffsetArg,
+		verArg, whereSQL, orderSQL, limitArg, offsetArg,
+		pageDurationsCTE,
+		buildCountedPageWithUserTailExtra(userArg, access.UserID > 0, ",\n\t\t\tc.cur_ver"),
+	)
+	return selectSQL, args
 }
 
 func buildLibraryFallbackQuery(
@@ -1138,17 +1488,21 @@ func buildLibraryFallbackQuery(
 
 	selectSQL := fmt.Sprintf(`
 		WITH %s,
-		page AS (
-			SELECT ci.id, ROW_NUMBER() OVER (ORDER BY %s) AS rn
+		page_ids AS (
+			SELECT ci.id
 			FROM catalog_items ci
 			%s
 			WHERE %s
 			ORDER BY %s
 			LIMIT %s OFFSET %s
 		),
+		page AS (
+			SELECT id, ROW_NUMBER() OVER () AS rn
+			FROM page_ids
+		),
 		%s
 		%s`,
-		countedSQL, orderSQL, matchedMetaJoin, whereSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
+		countedSQL, matchedMetaJoin, whereSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
 		buildCountedPageWithUserTail(userArg, access.UserID > 0))
 	return selectSQL, args
 }
@@ -1902,16 +2256,20 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		}
 		selectSQL := fmt.Sprintf(`
 			WITH %s,
-			page AS (
-				SELECT ci.id, ROW_NUMBER() OVER (ORDER BY %s) AS rn
+			page_ids AS (
+				SELECT ci.id
 				FROM catalog_items ci
 				WHERE %s
 				ORDER BY %s
 				LIMIT %s OFFSET %s
 			),
+			page AS (
+				SELECT id, ROW_NUMBER() OVER () AS rn
+				FROM page_ids
+			),
 			%s
 			%s`,
-			countedSQL, orderSQL, whereSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
+			countedSQL, whereSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
 			buildCountedPageWithUserTail(userArg, access.UserID > 0))
 		return selectSQL, args, true
 	}
@@ -2923,8 +3281,18 @@ func scanItemSummaryWithUserRow(rows rowScanner) (ItemSummary, error) {
 }
 
 func scanPagedItemSummaryWithUserRow(rows rowScanner) (ItemSummary, int, bool, error) {
+	it, total, _, hasItem, err := scanPagedItemSummaryWithUserRowInternal(rows, false)
+	return it, total, hasItem, err
+}
+
+func scanVersionedPagedItemSummaryWithUserRow(rows rowScanner) (ItemSummary, int, int64, bool, error) {
+	return scanPagedItemSummaryWithUserRowInternal(rows, true)
+}
+
+func scanPagedItemSummaryWithUserRowInternal(rows rowScanner, withVersion bool) (ItemSummary, int, int64, bool, error) {
 	var (
 		total           int
+		curVer          int64
 		itemID          *int64
 		it              ItemSummary
 		kind            string
@@ -2939,7 +3307,7 @@ func scanPagedItemSummaryWithUserRow(rows rowScanner) (ItemSummary, int, bool, e
 		itemNum         *int32
 		lastPlayed      *time.Time
 	)
-	if err := rows.Scan(
+	dest := []any{
 		&total,
 		&itemID,
 		&it.LibraryID,
@@ -2967,11 +3335,15 @@ func scanPagedItemSummaryWithUserRow(rows rowScanner) (ItemSummary, int, bool, e
 		&lastPlayed,
 		&it.UserState.UnplayedCount,
 		&it.UserState.PlayedPercent,
-	); err != nil {
-		return ItemSummary{}, 0, false, err
+	}
+	if withVersion {
+		dest = append(dest, &curVer)
+	}
+	if err := rows.Scan(dest...); err != nil {
+		return ItemSummary{}, 0, 0, false, err
 	}
 	if itemID == nil {
-		return ItemSummary{}, total, false, nil
+		return ItemSummary{}, total, curVer, false, nil
 	}
 	it.ID = *itemID
 	var added time.Time
@@ -2982,7 +3354,7 @@ func scanPagedItemSummaryWithUserRow(rows rowScanner) (ItemSummary, int, bool, e
 	if lastPlayed != nil {
 		it.UserState.LastPlayedUnix = lastPlayed.UTC().UnixMilli()
 	}
-	return it, total, true, nil
+	return it, total, curVer, true, nil
 }
 
 func applyScannedItemFields(

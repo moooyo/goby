@@ -3796,3 +3796,43 @@ func TestBuildSearchFallbackSQLNonCJKUsesPrefixShortCircuit(t *testing.T) {
 		t.Fatalf("expected [cosmos, cosmot) prefix bounds in args, got %#v", args)
 	}
 }
+
+func TestBuildLibraryFallbackAnchoredQueryAndOuterRowNumber(t *testing.T) {
+	acc := UserAccess{UserID: 7, AllowedLibraries: map[int64]struct{}{1: {}}}
+
+	// Standard fallback query should compute ROW_NUMBER() outside LIMIT/OFFSET via page_ids.
+	stdSQL, _ := buildLibraryFallbackQuery(acc, 1, KindMovie, SortBySortTitle, false, 25000, 50)
+	if !strings.Contains(stdSQL, "page_ids AS (") || !strings.Contains(stdSQL, "ROW_NUMBER() OVER () AS rn") {
+		t.Fatalf("expected page_ids + outer ROW_NUMBER() in standard library fallback SQL:\n%s", stdSQL)
+	}
+
+	// Anchored query (ASC SortTitle) should emit MVCC version-guarded fast_ids + fallback_ids.
+	ascSQL, ascArgs := buildLibraryFallbackAnchoredQuery(
+		acc, 1, KindMovie, SortBySortTitle, false, 25000, 50,
+		42, gridAnchor{sortTitle: "solaris chronicle 24832", id: 24832}, 168,
+	)
+	for _, must := range []string{
+		"library_grid_versions",
+		"AS cur_ver",
+		"WHERE (SELECT cur_ver FROM counted) = ",
+		"WHERE (SELECT cur_ver FROM counted) <> ",
+		`(lower(ci.sort_title) COLLATE "C", ci.id) > (`,
+		"c.cur_ver",
+	} {
+		if !strings.Contains(ascSQL, must) {
+			t.Fatalf("expected %q in anchored ASC SQL:\n%s", must, ascSQL)
+		}
+	}
+	if len(ascArgs) != 9 {
+		t.Fatalf("expected 9 args for anchored kind-filtered ASC query, got %d (%#v)", len(ascArgs), ascArgs)
+	}
+
+	// Anchored query (DESC AddedAt) should flip comparison operator to '<'.
+	descSQL, _ := buildLibraryFallbackAnchoredQuery(
+		acc, 1, "", SortByAddedAt, true, 25000, 50,
+		99, gridAnchor{addedAt: time.Unix(1700000000, 0).UTC(), id: 12345}, 168,
+	)
+	if !strings.Contains(descSQL, "(ci.added_at, ci.id) < (") {
+		t.Fatalf("expected DESC AddedAt keyset comparison '<' in anchored SQL:\n%s", descSQL)
+	}
+}
