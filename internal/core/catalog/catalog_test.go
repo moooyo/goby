@@ -2624,7 +2624,7 @@ func TestWave3SearchFallbackPGSearchBM25AndStockPG17(t *testing.T) {
 		t.Errorf("pg_search BM25 args missing escaped query 'matrix\\: 1999': %#v", bm25Args)
 	}
 
-	// 2. Stock PG17 multi-token folded search_text path (direct GIN trigram, zero COALESCE).
+	// 2. Stock PG17 multi-token folded search_text + CJK bigram GIN path (zero COALESCE).
 	stockSQL, stockArgs := buildSearchFallbackSQL(false, acc, []int64{1, 2}, "體國 Café 2024", []ItemKind{KindMovie}, 20)
 	if strings.Contains(stockSQL, "paradedb") || strings.Contains(stockSQL, "@@@") {
 		t.Errorf("stock PG17 search SQL must not reference paradedb:\n%s", stockSQL)
@@ -2632,19 +2632,33 @@ func TestWave3SearchFallbackPGSearchBM25AndStockPG17(t *testing.T) {
 	if !strings.Contains(stockSQL, "ci.deleted_at IS NULL") {
 		t.Errorf("stock PG17 search SQL missing ci.deleted_at IS NULL:\n%s", stockSQL)
 	}
-	if got := strings.Count(stockSQL, "ci.search_text ILIKE "); got != 3 {
-		t.Errorf("expected 3 direct multi-token search_text predicates, got %d:\n%s", got, stockSQL)
+	if !strings.Contains(stockSQL, "ci.cjk_bigrams @> ") {
+		t.Errorf("stock PG17 search SQL missing CJK bigram GIN predicate:\n%s", stockSQL)
+	}
+	if got := strings.Count(stockSQL, "ci.search_text LIKE "); got != 2 {
+		t.Errorf("expected 2 direct multi-token search_text LIKE predicates (for cafe & 2024), got %d:\n%s", got, stockSQL)
 	}
 	if strings.Contains(stockSQL, "COALESCE(ci.search_text") {
 		t.Errorf("stock PG17 search SQL must not wrap NOT NULL search_text in COALESCE:\n%s", stockSQL)
 	}
-	wantTokens := map[string]bool{"%体国%": false, "%cafe%": false, "%2024%": false}
+	wantTokens := map[string]bool{"%cafe%": false, "%2024%": false}
+	foundCJKBigram := false
 	for _, a := range stockArgs {
-		if s, ok := a.(string); ok {
-			if _, tracked := wantTokens[s]; tracked {
-				wantTokens[s] = true
+		switch v := a.(type) {
+		case string:
+			if _, tracked := wantTokens[v]; tracked {
+				wantTokens[v] = true
+			}
+		case []string:
+			for _, bg := range v {
+				if bg == "体国" {
+					foundCJKBigram = true
+				}
 			}
 		}
+	}
+	if !foundCJKBigram {
+		t.Errorf("stock PG17 search args missing folded CJK bigram '体国'; args=%#v", stockArgs)
 	}
 	for tok, found := range wantTokens {
 		if !found {

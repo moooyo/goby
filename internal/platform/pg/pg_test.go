@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 12 {
-		t.Fatalf("expected 12 migrations (v1..v12), got %d", len(migrations))
+	if len(migrations) != 13 {
+		t.Fatalf("expected 13 migrations (v1..v13), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -60,6 +60,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[12].Name != "0012_step2_sparse_rollups_and_indexes.sql" {
 		t.Fatalf("unexpected v12 migration name %q", byVersion[12].Name)
 	}
+	if byVersion[13].Name != "0013_step2b_search_grid_indexes.sql" {
+		t.Fatalf("unexpected v13 migration name %q", byVersion[13].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -73,6 +76,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV10 := byVersion[10].SQL
 	sqlV11 := byVersion[11].SQL
 	sqlV12 := byVersion[12].SQL
+	sqlV13 := byVersion[13].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -289,6 +293,23 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	}
 	if nonIdempotentIdx.MatchString(sqlV12) {
 		t.Errorf("migration v12 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+
+	// Verify Step 2b partial sort indexes, library_item_counts, and CJK bigram GIN index in v13.
+	for _, mustContain := range []string{
+		"CREATE INDEX IF NOT EXISTS catalog_items_lib_sort_active_idx",
+		"CREATE INDEX IF NOT EXISTS catalog_items_lib_kind_sort_active_idx",
+		"CREATE INDEX IF NOT EXISTS catalog_items_lib_added_active_idx",
+		"CREATE TABLE IF NOT EXISTS library_item_counts",
+		"CREATE INDEX IF NOT EXISTS catalog_items_cjk_bigrams_gin_idx",
+		"goby_extract_cjk_bigrams",
+	} {
+		if !strings.Contains(sqlV13, mustContain) {
+			t.Errorf("migration v13 missing required clause %q", mustContain)
+		}
+	}
+	if nonIdempotentIdx.MatchString(sqlV13) {
+		t.Errorf("migration v13 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 

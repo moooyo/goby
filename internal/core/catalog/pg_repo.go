@@ -1082,19 +1082,25 @@ func buildLibraryFallbackQuery(
 		return fmt.Sprintf("$%d", len(args))
 	}
 
+	libArg := addArg(libraryID)
 	conds = append(conds,
-		"ci.library_id = "+addArg(libraryID),
+		"ci.library_id = "+libArg,
 		"ci.deleted_at IS NULL",
 	)
+	var kindArg string
 	if kind != "" {
-		conds = append(conds, "ci.kind = "+addArg(string(kind)))
+		kindArg = addArg(string(kind))
+		conds = append(conds, "ci.kind = "+kindArg)
 	}
+	hasAccessFilter := false
 	if access.MaxParentalRating != nil {
+		hasAccessFilter = true
 		p := addArg(*access.MaxParentalRating)
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 	}
 	matchedMetaJoin := ""
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
+		hasAccessFilter = true
 		matchedMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
 		p := addArg(blockedTags)
 		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
@@ -1106,23 +1112,43 @@ func buildLibraryFallbackQuery(
 	offsetArg := addArg(offset)
 	orderSQL := buildOrderByClause(sortBy, desc)
 
+	// Query catalog_items directly inside page (never through a doubly-referenced
+	// CTE) so PostgreSQL 17 uses partial sort indexes and stops after LIMIT rows.
+	// Use O(1) trigger-maintained library_item_counts when no per-user rating/tag
+	// filter restricts the count.
+	var countedSQL string
+	if !hasAccessFilter {
+		if kindArg != "" {
+			countedSQL = fmt.Sprintf(
+				`counted AS (SELECT COALESCE((SELECT item_count FROM library_item_counts WHERE library_id = %s AND kind = %s), 0)::int AS total_count)`,
+				libArg, kindArg,
+			)
+		} else {
+			countedSQL = fmt.Sprintf(
+				`counted AS (SELECT COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = %s), 0)::int AS total_count)`,
+				libArg,
+			)
+		}
+	} else {
+		countedSQL = fmt.Sprintf(
+			`counted AS (SELECT COUNT(*)::int AS total_count FROM catalog_items ci %s WHERE %s)`,
+			matchedMetaJoin, whereSQL,
+		)
+	}
+
 	selectSQL := fmt.Sprintf(`
-		WITH matched AS (
-			SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
+		WITH %s,
+		page AS (
+			SELECT ci.id, ROW_NUMBER() OVER (ORDER BY %s) AS rn
 			FROM catalog_items ci
 			%s
 			WHERE %s
-		),
-		counted AS (SELECT COUNT(*)::int AS total_count FROM matched),
-		page AS (
-			SELECT ci.id, ROW_NUMBER() OVER (ORDER BY %s) AS rn
-			FROM matched ci
 			ORDER BY %s
 			LIMIT %s OFFSET %s
 		),
 		%s
 		%s`,
-		matchedMetaJoin, whereSQL, orderSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
+		countedSQL, orderSQL, matchedMetaJoin, whereSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
 		buildCountedPageWithUserTail(userArg, access.UserID > 0))
 	return selectSQL, args
 }
@@ -1331,9 +1357,14 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 				ci.id, uis.watched, uis.position_ms, uis.play_count, uis.favorite, uis.last_played_at,
 				ROW_NUMBER() OVER (ORDER BY uis.last_played_at DESC NULLS LAST, ci.id DESC) AS rn
 			FROM user_resume uis
-			JOIN catalog_items ci ON ci.id = uis.item_id
-			%s
-			WHERE %s
+			CROSS JOIN LATERAL (
+				SELECT ci.id
+				FROM catalog_items ci
+				%s
+				WHERE ci.id = uis.item_id
+				  AND %s
+				LIMIT 1
+			) ci
 			ORDER BY uis.last_played_at DESC NULLS LAST, ci.id DESC
 			LIMIT %s
 		),
@@ -1504,28 +1535,36 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		),
 		watched_episodes AS MATERIALIZED (
 			SELECT
-				co.series_id,
-				co.scheme,
-				co.group_num,
-				co.item_num,
-				ci.id AS ep_id,
+				we.series_id,
+				we.scheme,
+				we.group_num,
+				we.item_num,
+				we.ep_id,
 				wi.last_played_at
 			FROM watched_items wi
-			JOIN catalog_items ci ON ci.id = wi.item_id
-			JOIN libraries l ON l.id = ci.library_id
-			JOIN catalog_orderings co
-				ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
-			%s
-			JOIN catalog_items s ON s.id = co.series_id
-			%s
-			WHERE ci.deleted_at IS NULL
-			  AND s.deleted_at IS NULL
-			  AND ci.kind = 'episode'
-			  AND ci.library_id = ANY(%s)
-			  AND co.series_id IS NOT NULL%s%s
+			CROSS JOIN LATERAL (
+				SELECT
+					co.series_id,
+					co.scheme,
+					co.group_num,
+					co.item_num,
+					ci.id AS ep_id
+				FROM catalog_items ci
+				JOIN libraries l ON l.id = ci.library_id
+				JOIN catalog_orderings co
+					ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+				%s
+				WHERE ci.id = wi.item_id
+				  AND ci.deleted_at IS NULL
+				  AND ci.kind = 'episode'
+				  AND ci.library_id = ANY(%s)
+				  AND co.series_id IS NOT NULL%s
+				LIMIT 1
+			) we
 		),
 		last_watched AS (
-			SELECT * FROM (
+			SELECT per_series.*
+			FROM (
 				SELECT DISTINCT ON (we.series_id)
 					we.series_id,
 					we.scheme,
@@ -1536,7 +1575,15 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 				FROM watched_episodes we
 				ORDER BY we.series_id, we.last_played_at DESC NULLS LAST, we.group_num DESC, we.item_num DESC, we.ep_id DESC
 			) per_series
-			ORDER BY series_last_played_at DESC NULLS LAST, series_id ASC
+			CROSS JOIN LATERAL (
+				SELECT 1
+				FROM catalog_items s
+				%s
+				WHERE s.id = per_series.series_id
+				  AND s.deleted_at IS NULL%s
+				LIMIT 1
+			) s
+			ORDER BY per_series.series_last_played_at DESC NULLS LAST, per_series.series_id ASC
 			LIMIT %s
 		),
 		next_candidate AS (
@@ -1591,7 +1638,7 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC
-	`, userArg, epMetaJoin, seriesMetaJoin, libsArg, epFilterSQL, seriesFilterSQL, seriesCapArg,
+	`, userArg, epMetaJoin, libsArg, epFilterSQL, seriesMetaJoin, seriesFilterSQL, seriesCapArg,
 		epMetaJoin, userArg, epFilterSQL, limitArg, pageDurationsCTE, userArg)
 	return selectSQL, args
 }
@@ -1946,57 +1993,101 @@ func buildSearchFallbackSQL(
 	}
 
 	// Stock PG17 fallback: fold query tokens via textfold.NormalizeSearchText so multi-token,
-	// tags, release year, and folded CJK/diacritics match ci.search_text as well as titles.
+	// tags, release year, and folded CJK/diacritics match ci.search_text (maintained by
+	// catalog_items_search_*_trg). Isolate GIN-indexable predicates (cjk_bigrams @> for
+	// >=2-rune non-ASCII tokens, or search_text ILIKE for >=3-rune tokens) inside a
+	// MATERIALIZED search_hits CTE without library_id so PG17 always chooses the GIN
+	// index instead of scanning catalog_items_library_active_idx when stats are stale.
 	folded := textfold.NormalizeSearchText(query)
 	tokens := strings.Fields(folded)
 	if len(tokens) == 0 {
 		tokens = []string{strings.TrimSpace(query)}
 	}
+	var allCJK []string
+	var seenCJK map[string]struct{}
+	var tokenConds []string
 	for _, tok := range tokens {
+		bigrams := extractCJKQueryBigrams(tok)
+		for _, bg := range bigrams {
+			if seenCJK == nil {
+				seenCJK = make(map[string]struct{})
+			}
+			if _, dup := seenCJK[bg]; !dup {
+				seenCJK[bg] = struct{}{}
+				allCJK = append(allCJK, bg)
+			}
+		}
+		// When a token is purely a single 2-rune non-ASCII bigram (e.g. "星际"),
+		// ci.cjk_bigrams @> ARRAY[tok] is an exact substring match and skips a
+		// redundant UTF-8 ILIKE recheck on every GIN candidate row.
+		if isExactCJKBigram(tok) {
+			continue
+		}
 		tokArg := addArg("%" + escapeILIKE(tok) + "%")
-		conds = append(conds, fmt.Sprintf(
-			`(ci.search_text ILIKE %s ESCAPE '\' OR ci.title ILIKE %s ESCAPE '\' OR ci.original_title ILIKE %s ESCAPE '\')`,
-			tokArg, tokArg, tokArg,
-		))
+		tokenConds = append(tokenConds, fmt.Sprintf(`ci.search_text LIKE %s ESCAPE '\'`, tokArg))
 	}
 
-	escaped := escapeILIKE(query)
-	exactArg := addArg(query)
-	prefixArg := addArg(escaped + "%")
+	lowerQueryArg := addArg(strings.ToLower(query))
 	limitArg := addArg(limit)
 
-	selectSQL := fmt.Sprintf(`
-		WITH page AS (
+	var fromClause string
+	var pageConds []string
+	if len(allCJK) > 0 {
+		bgArg := addArg(allCJK)
+		searchTextCol := ""
+		if len(tokenConds) > 0 {
+			searchTextCol = ", ci.search_text"
+		}
+		// Keep ONLY ci.cjk_bigrams @> inside search_hits (no deleted_at/library_id)
+		// so PG17 always chooses catalog_items_cjk_bigrams_gin_idx even before ANALYZE.
+		fromClause = fmt.Sprintf(`search_hits AS MATERIALIZED (
 			SELECT
-				ci.id,
-				ROW_NUMBER() OVER (
-					ORDER BY
-						CASE
-							WHEN lower(ci.title) = lower(%s) OR lower(ci.original_title) = lower(%s) THEN 0
-							WHEN ci.title ILIKE %s ESCAPE '\' OR ci.original_title ILIKE %s ESCAPE '\' THEN 1
-							ELSE 2
-						END ASC,
-						lower(ci.sort_title) COLLATE "C" ASC,
-						ci.id ASC
-				) AS rn
+				ci.id, ci.library_id, ci.kind, ci.parental_rating, ci.deleted_at,
+				ci.title, ci.original_title, ci.sort_title%s
 			FROM catalog_items ci
-			%s
-			WHERE %s
-			ORDER BY
-				CASE
-					WHEN lower(ci.title) = lower(%s) OR lower(ci.original_title) = lower(%s) THEN 0
-					WHEN ci.title ILIKE %s ESCAPE '\' OR ci.original_title ILIKE %s ESCAPE '\' THEN 1
-					ELSE 2
-				END ASC,
-				lower(ci.sort_title) COLLATE "C" ASC,
-				ci.id ASC
-			LIMIT %s
+			WHERE ci.cjk_bigrams @> %s::text[]
+		),
+		page AS (`, searchTextCol, bgArg)
+		pageConds = append(append([]string(nil), conds...), tokenConds...)
+	} else {
+		fromClause = `page AS (`
+		pageConds = append(append([]string(nil), conds...), tokenConds...)
+	}
+	pageSource := "catalog_items ci"
+	if len(allCJK) > 0 {
+		pageSource = "search_hits ci"
+	}
+
+	// Push ORDER BY ... LIMIT inside a subquery BEFORE ROW_NUMBER() so PG17 uses
+	// O(N log K) Top-N Heapsort (25 KB) instead of full O(N log N) quicksort, and
+	// compute lower(title) once with C-level starts_with() + empty original_title guard.
+	rankExpr := fmt.Sprintf(`CASE
+						WHEN starts_with(lt.t, %s) THEN CASE WHEN lt.t = %s THEN 0 ELSE 1 END
+						WHEN ci.original_title <> '' AND starts_with(lower(ci.original_title), %s) THEN CASE WHEN lower(ci.original_title) = %s THEN 0 ELSE 1 END
+						ELSE 2
+					END`, lowerQueryArg, lowerQueryArg, lowerQueryArg, lowerQueryArg)
+
+	selectSQL := fmt.Sprintf(`
+		WITH %s
+			SELECT top.id, ROW_NUMBER() OVER () AS rn
+			FROM (
+				SELECT ci.id
+				FROM %s
+				%s
+				CROSS JOIN LATERAL (SELECT lower(ci.title) AS t) lt
+				WHERE %s
+				ORDER BY
+					%s ASC,
+					lower(ci.sort_title) COLLATE "C" ASC,
+					ci.id ASC
+				LIMIT %s
+			) top
 		),
 		%s
 		%s`,
-		exactArg, exactArg, prefixArg, prefixArg,
-		pageMetaJoin, strings.Join(conds, " AND "),
-		exactArg, exactArg, prefixArg, prefixArg,
+		fromClause,
+		pageSource, pageMetaJoin, strings.Join(pageConds, " AND "),
+		rankExpr,
 		limitArg, pageDurationsCTE, tailSQL,
 	)
 	return selectSQL, args
@@ -2336,6 +2427,37 @@ func (r *PGRepository) loadItemSummaryRaw(ctx context.Context, userID, itemID in
 func escapeILIKE(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return r.Replace(s)
+}
+
+// extractCJKQueryBigrams returns deduplicated consecutive 2-rune non-ASCII
+// bigrams matching goby_extract_cjk_bigrams() in PostgreSQL migration 0013.
+func extractCJKQueryBigrams(tok string) []string {
+	runes := []rune(strings.ToLower(tok))
+	if len(runes) < 2 {
+		return nil
+	}
+	var seen map[string]struct{}
+	var out []string
+	for i := 0; i < len(runes)-1; i++ {
+		if runes[i] > 0x7F && runes[i+1] > 0x7F {
+			bg := string(runes[i : i+2])
+			if seen == nil {
+				seen = make(map[string]struct{}, len(runes)-1)
+			}
+			if _, dup := seen[bg]; !dup {
+				seen[bg] = struct{}{}
+				out = append(out, bg)
+			}
+		}
+	}
+	return out
+}
+
+// isExactCJKBigram reports whether tok is composed of exactly two non-ASCII runes,
+// in which case cjk_bigrams @> ARRAY[tok] is an exact substring match.
+func isExactCJKBigram(tok string) bool {
+	runes := []rune(tok)
+	return len(runes) == 2 && runes[0] > 0x7F && runes[1] > 0x7F
 }
 
 // normalizeBlockedTagsLower trims, lowercases, and deduplicates blocked tags so
