@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"net/url"
 	"strconv"
 	"strings"
@@ -30,7 +29,7 @@ const (
 
 	minSecretLen = 32
 	cacheShards  = 16
-	shardCap     = 64
+	shardCap     = 1024
 )
 
 var (
@@ -128,7 +127,8 @@ func ParseKeyRing(rawKeys string, fallbackSecret string) (KeyRing, error) {
 type cacheShard struct {
 	mu      sync.RWMutex
 	entries map[string]Claims
-	order   []string
+	ring    [shardCap]string
+	head    int
 }
 
 // Signer signs and verifies stateless HMAC-SHA256 media capability tickets.
@@ -146,7 +146,7 @@ func NewSigner(ring KeyRing) (*Signer, error) {
 		return nil, err
 	}
 	for i := range s.shards {
-		s.shards[i].entries = make(map[string]Claims, shardCap)
+		s.shards[i].entries = make(map[string]Claims)
 	}
 	return s, nil
 }
@@ -360,9 +360,12 @@ func computeMAC(secret []byte, payloadB64 string) [sha256.Size]byte {
 }
 
 func shardIndex(token string) int {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(token))
-	return int(h.Sum32() & (cacheShards - 1))
+	var h uint32 = 2166136261
+	for i := 0; i < len(token); i++ {
+		h ^= uint32(token[i])
+		h *= 16777619
+	}
+	return int(h & (cacheShards - 1))
 }
 
 func (s *Signer) lookupCache(token string) (Claims, bool) {
@@ -380,33 +383,19 @@ func (s *Signer) storeCache(token string, claims Claims) {
 	if _, exists := sh.entries[token]; exists {
 		return
 	}
-	if len(sh.order) >= shardCap {
-		evict := sh.order[0]
-		delete(sh.entries, evict)
-		copy(sh.order, sh.order[1:])
-		sh.order[len(sh.order)-1] = token
-	} else {
-		sh.order = append(sh.order, token)
+	if old := sh.ring[sh.head]; old != "" {
+		delete(sh.entries, old)
 	}
+	sh.ring[sh.head] = token
+	sh.head = (sh.head + 1) & (shardCap - 1)
 	sh.entries[token] = claims
 }
 
 func (s *Signer) evictCache(token string) {
 	sh := &s.shards[shardIndex(token)]
 	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	if _, exists := sh.entries[token]; !exists {
-		return
-	}
 	delete(sh.entries, token)
-	for i, k := range sh.order {
-		if k == token {
-			copy(sh.order[i:], sh.order[i+1:])
-			sh.order[len(sh.order)-1] = ""
-			sh.order = sh.order[:len(sh.order)-1]
-			break
-		}
-	}
+	sh.mu.Unlock()
 }
 
 func (s *Signer) clearCache() {
@@ -414,7 +403,8 @@ func (s *Signer) clearCache() {
 		sh := &s.shards[i]
 		sh.mu.Lock()
 		clear(sh.entries)
-		sh.order = sh.order[:0]
+		clear(sh.ring[:])
+		sh.head = 0
 		sh.mu.Unlock()
 	}
 }

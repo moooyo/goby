@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -51,9 +52,10 @@ type Config struct {
 	ServerVideoCodecsProvider func() []string
 	GridDurationMS            int64
 
-	Identity       *identity.Service
-	Catalog        *catalog.Service
-	Collections    *collections.Service
+	Identity         *identity.Service
+	LoginRateLimiter *identity.LoginRateLimiter
+	Catalog          *catalog.Service
+	Collections      *collections.Service
 	Playstate      *playstate.Service
 	MediaPlane     *mediaplane.Service
 	Blobs          blob.Store
@@ -77,6 +79,7 @@ type Adapter struct {
 	gridDurationMS            int64
 
 	identity       *identity.Service
+	loginLimiter   *identity.LoginRateLimiter
 	catalog        *catalog.Service
 	collections    *collections.Service
 	playstate      *playstate.Service
@@ -153,19 +156,26 @@ func NewAdapter(cfg Config) *Adapter {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	loginLimiter := cfg.LoginRateLimiter
+	if loginLimiter == nil {
+		rlCfg := identity.DefaultLoginRateLimiterConfig()
+		rlCfg.Now = nowFn
+		loginLimiter = identity.NewLoginRateLimiter(rlCfg)
+	}
 
 	a := &Adapter{
-		serverID:          serverID,
-		serverName:        serverName,
-		version:           version,
-		listenAddr:        listenAddr,
+		serverID:                  serverID,
+		serverName:                serverName,
+		version:                   version,
+		listenAddr:                listenAddr,
 		ticketTTL:                 ticketTTL,
 		serverVideoCodecs:         append([]string(nil), cfg.ServerVideoCodecs...),
 		serverVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
 		gridDurationMS:            cfg.GridDurationMS,
-		identity:          cfg.Identity,
-		catalog:           cfg.Catalog,
-		collections:       cfg.Collections,
+		identity:                  cfg.Identity,
+		loginLimiter:              loginLimiter,
+		catalog:                   cfg.Catalog,
+		collections:               cfg.Collections,
 		playstate:         cfg.Playstate,
 		mediaPlane:        cfg.MediaPlane,
 		blobs:             cfg.Blobs,
@@ -244,6 +254,7 @@ func (a *Adapter) buildHandler() http.Handler {
 	mux.HandleFunc("GET /emby/branding/configuration", a.handleBrandingConfiguration)
 	mux.Handle("GET /emby/system/info", a.requireAuth(a.handleSystemInfo))
 	mux.HandleFunc("GET /emby/users/public", a.handleUsersPublic)
+	mux.Handle("GET /emby/users/me", a.requireAuth(a.handleGetCurrentUser))
 	mux.Handle("GET /emby/users/{userId}", a.requireAuth(a.handleGetUser))
 	mux.HandleFunc("POST /emby/users/authenticatebyname", a.handleAuthenticateByName)
 
@@ -259,6 +270,10 @@ func (a *Adapter) buildHandler() http.Handler {
 	mux.Handle("GET /emby/users/{userId}/items/resume", a.requireAuth(a.handleUserItemsResume))
 	mux.Handle("GET /emby/shows/nextup", a.requireAuth(a.handleShowsNextUp))
 	mux.Handle("GET /emby/items", a.requireAuth(a.handleUserItemsOrCollections))
+	mux.Handle("GET /emby/items/filters", a.requireAuth(a.handleItemsFilters))
+	mux.Handle("GET /emby/genres", a.requireAuth(a.handleListEntities("genre", "Genre")))
+	mux.Handle("GET /emby/persons", a.requireAuth(a.handleListEntities("person", "Person")))
+	mux.Handle("GET /emby/studios", a.requireAuth(a.handleListEntities("studio", "Studio")))
 	mux.Handle("GET /emby/users/{userId}/items", a.requireAuth(a.handleUserItemsOrCollections))
 	mux.Handle("GET /emby/users/{userId}/items/{itemId}", a.requireAuth(a.handleUserItemDetailOrCollection))
 
@@ -283,6 +298,8 @@ func (a *Adapter) buildHandler() http.Handler {
 	mux.Handle("GET /emby/items/{itemId}/playbackinfo", a.requireAuth(a.handlePlaybackInfo))
 	mux.Handle("GET /emby/videos/{itemId}/{streamFile}", a.requireAuth(a.handleVideoStream))
 	mux.Handle("HEAD /emby/videos/{itemId}/{streamFile}", a.requireAuth(a.handleVideoStream))
+	mux.Handle("GET /emby/audio/{itemId}/{streamFile}", a.requireAuth(a.handleAudioStream))
+	mux.Handle("HEAD /emby/audio/{itemId}/{streamFile}", a.requireAuth(a.handleAudioStream))
 	mux.Handle("DELETE /emby/videos/activeencodings", a.requireAuth(a.handleDeleteActiveEncodings))
 	mux.HandleFunc("GET /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{streamFile}", a.handleVideoSubtitle)
 	mux.HandleFunc("HEAD /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{streamFile}", a.handleVideoSubtitle)
@@ -618,6 +635,12 @@ func (a *Adapter) handleUsersPublic(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, []embyUserDto{})
 }
 
+// GET /emby/Users/Me
+func (a *Adapter) handleGetCurrentUser(w http.ResponseWriter, r *http.Request) {
+	principal, _ := principalFromContext(r.Context())
+	writeJSON(w, http.StatusOK, a.toEmbyUserDto(principal.User))
+}
+
 func (a *Adapter) handleGetUser(w http.ResponseWriter, r *http.Request) {
 	principal, _ := principalFromContext(r.Context())
 	rawUserID := strings.TrimSpace(r.PathValue("userId"))
@@ -695,6 +718,15 @@ func (a *Adapter) handleAuthenticateByName(w http.ResponseWriter, r *http.Reques
 		writeEmbyError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	clientIP := identity.ClientIP(r)
+	if a.loginLimiter != nil {
+		if ok, retryAfter := a.loginLimiter.Allow(clientIP, req.Username); !ok {
+			secs := max(int(math.Ceil(retryAfter.Seconds())), 1)
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeEmbyError(w, http.StatusTooManyRequests, "too many failed login attempts; please try again later")
+			return
+		}
+	}
 	pw := req.Pw
 	if pw == "" {
 		pw = req.Password
@@ -723,6 +755,9 @@ func (a *Adapter) handleAuthenticateByName(w http.ResponseWriter, r *http.Reques
 		0,
 	)
 	if err != nil {
+		if a.loginLimiter != nil && (errors.Is(err, identity.ErrUnauthorized) || errors.Is(err, identity.ErrDisabled)) {
+			a.loginLimiter.RecordFailure(clientIP, req.Username)
+		}
 		switch {
 		case errors.Is(err, identity.ErrUnauthorized):
 			writeEmbyError(w, http.StatusUnauthorized, "invalid username or password")
@@ -734,6 +769,9 @@ func (a *Adapter) handleAuthenticateByName(w http.ResponseWriter, r *http.Reques
 			writeEmbyError(w, http.StatusInternalServerError, "authentication failed")
 		}
 		return
+	}
+	if a.loginLimiter != nil {
+		a.loginLimiter.RecordSuccess(clientIP, req.Username)
 	}
 
 	nowStr := a.now().UTC().Format(time.RFC3339Nano)

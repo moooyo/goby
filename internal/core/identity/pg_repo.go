@@ -523,7 +523,7 @@ func (r *PGRepository) TouchSession(ctx context.Context, sessionID int64, seenAt
 	}
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE auth_sessions
-		SET last_seen_at = $2
+		SET last_seen_at = GREATEST(last_seen_at, $2)
 		WHERE id = $1`,
 		sessionID, seenAt.UTC(),
 	)
@@ -532,6 +532,34 @@ func (r *PGRepository) TouchSession(ctx context.Context, sessionID int64, seenAt
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
+	}
+	return nil
+}
+
+// TouchSessionsBatch persists a coalesced batch of session last_seen_at updates
+// in a single PostgreSQL UNNEST UPDATE round-trip.
+func (r *PGRepository) TouchSessionsBatch(ctx context.Context, touches map[int64]time.Time) error {
+	if len(touches) == 0 {
+		return nil
+	}
+	if r == nil || r.pool == nil {
+		return errors.New("identity: nil pg pool")
+	}
+	ids := make([]int64, 0, len(touches))
+	times := make([]time.Time, 0, len(touches))
+	for sid, seenAt := range touches {
+		ids = append(ids, sid)
+		times = append(times, seenAt.UTC())
+	}
+	_, err := r.pool.Exec(ctx, `
+		UPDATE auth_sessions AS a
+		SET last_seen_at = GREATEST(a.last_seen_at, v.seen_at)
+		FROM UNNEST($1::bigint[], $2::timestamptz[]) AS v(id, seen_at)
+		WHERE a.id = v.id`,
+		ids, times,
+	)
+	if err != nil {
+		return mapPGError(err)
 	}
 	return nil
 }

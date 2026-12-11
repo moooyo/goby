@@ -2,7 +2,9 @@ package apiv1
 
 import (
 	"errors"
+	"math"
 	"net/http"
+	"strconv"
 
 	"github.com/moooyo/goby/internal/core/identity"
 )
@@ -42,6 +44,15 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid login payload")
 		return
 	}
+	clientIP := identity.ClientIP(r)
+	if h.loginLimiter != nil {
+		if ok, retryAfter := h.loginLimiter.Allow(clientIP, req.Username); !ok {
+			secs := max(int(math.Ceil(retryAfter.Seconds())), 1)
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many failed login attempts; please try again later")
+			return
+		}
+	}
 	rawToken, principal, err := h.identity.Authenticate(
 		r.Context(),
 		req.Username,
@@ -52,6 +63,9 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		h.sessionTTL,
 	)
 	if err != nil {
+		if h.loginLimiter != nil && (errors.Is(err, identity.ErrUnauthorized) || errors.Is(err, identity.ErrDisabled)) {
+			h.loginLimiter.RecordFailure(clientIP, req.Username)
+		}
 		switch {
 		case errors.Is(err, identity.ErrUnauthorized):
 			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid username or password")
@@ -63,6 +77,9 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "internal_error", "authentication failed")
 		}
 		return
+	}
+	if h.loginLimiter != nil {
+		h.loginLimiter.RecordSuccess(clientIP, req.Username)
 	}
 
 	writeJSON(w, http.StatusOK, LoginResponse{

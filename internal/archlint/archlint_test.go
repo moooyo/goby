@@ -264,7 +264,7 @@ func TestNoNASPathsInTestsOrScripts(t *testing.T) {
 		}
 	}
 
-	for _, top := range []string{"cmd", "internal", "tests", "scripts", "web/admin/e2e", "web/player/scripts", "web/player/tests"} {
+	for _, top := range []string{"cmd", "internal", "tests", "scripts", "web/admin/e2e", "web/player/e2e"} {
 		base := filepath.Join(root, filepath.FromSlash(top))
 		if _, err := os.Stat(base); err != nil {
 			continue

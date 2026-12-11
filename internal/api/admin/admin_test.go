@@ -120,8 +120,12 @@ func (m *memMetadataAdmin) ExportMetadata(_ context.Context, itemID int64, forma
 	if err := codec.Encode(w, cur.Metadata); err != nil {
 		return "", err
 	}
-	if format == "emby_nfo" || format == "plex" {
+	if format == "emby_nfo" {
 		return "application/xml; charset=utf-8", nil
+	}
+	if format == "plex" {
+		// Return empty content type so handleExportMetadata exercises defaultExportContentType("plex").
+		return "", nil
 	}
 	return "application/json; charset=utf-8", nil
 }
@@ -601,8 +605,9 @@ func TestAdminMetadataGetUpdateLockImportExport(t *testing.T) {
 	}
 
 	expPlex := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/items/42/metadata/export?format=plex", env.adminToken, nil)
-	if expPlex.Code != http.StatusOK || !strings.Contains(expPlex.Body.String(), "Curated Admin Title") {
-		t.Fatalf("export plex status=%d body=%s", expPlex.Code, expPlex.Body.String())
+	if expPlex.Code != http.StatusOK || !strings.Contains(expPlex.Header().Get("Content-Type"), "application/json") ||
+		!strings.Contains(expPlex.Body.String(), "Curated Admin Title") {
+		t.Fatalf("export plex status=%d ct=%s body=%s", expPlex.Code, expPlex.Header().Get("Content-Type"), expPlex.Body.String())
 	}
 
 	// 5. Unknown codec format -> 400; missing item -> 404.

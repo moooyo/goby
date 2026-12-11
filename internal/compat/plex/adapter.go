@@ -152,6 +152,8 @@ func (a *Adapter) registerRoutes() {
 	a.mux.HandleFunc("GET /library/sections", a.requireAuth(a.handleLibrarySections))
 	a.mux.HandleFunc("GET /library/sections/{sectionId}/all", a.requireAuth(a.handleLibrarySectionAll))
 	a.mux.HandleFunc("GET /library/sections/{sectionId}/collections", a.requireAuth(a.handlePlexSectionCollections))
+	a.mux.HandleFunc("GET /library/sections/{sectionId}/recentlyAdded", a.requireAuth(a.handleLibrarySectionRecentlyAdded))
+	a.mux.HandleFunc("GET /library/sections/{sectionId}/onDeck", a.requireAuth(a.handleLibrarySectionOnDeck))
 
 	// Playlists.
 	a.mux.HandleFunc("GET /playlists", a.requireAuth(a.handlePlexListPlaylists))
@@ -187,10 +189,10 @@ func (a *Adapter) registerRoutes() {
 	a.mux.HandleFunc("DELETE /video/:/transcode/universal/stop", a.requireAuth(a.handleUniversalTranscodeStop))
 	a.mux.HandleFunc("GET /photo/:/transcode", a.requireAuth(a.handlePhotoTranscode))
 	a.mux.HandleFunc("HEAD /photo/:/transcode", a.requireAuth(a.handlePhotoTranscode))
-	a.mux.HandleFunc("GET /library/parts/{assetId}/file", a.requireAuth(a.handlePartFile))
-	a.mux.HandleFunc("HEAD /library/parts/{assetId}/file", a.requireAuth(a.handlePartFile))
-	a.mux.HandleFunc("GET /library/parts/{assetId}/{partId}/file", a.requireAuth(a.handlePartFile))
-	a.mux.HandleFunc("HEAD /library/parts/{assetId}/{partId}/file", a.requireAuth(a.handlePartFile))
+	a.mux.HandleFunc("GET /library/parts/{assetId}/{fileName}", a.requireAuth(a.handlePartFile))
+	a.mux.HandleFunc("HEAD /library/parts/{assetId}/{fileName}", a.requireAuth(a.handlePartFile))
+	a.mux.HandleFunc("GET /library/parts/{assetId}/{partId}/{fileName}", a.requireAuth(a.handlePartFile))
+	a.mux.HandleFunc("HEAD /library/parts/{assetId}/{partId}/{fileName}", a.requireAuth(a.handlePartFile))
 	a.mux.HandleFunc("GET /library/metadata/{ratingKey}/thumb", a.requireAuth(a.handleMetadataThumb))
 	a.mux.HandleFunc("GET /library/metadata/{ratingKey}/thumb/{ts}", a.requireAuth(a.handleMetadataThumb))
 	a.mux.HandleFunc("GET /library/metadata/{ratingKey}/art", a.requireAuth(a.handleMetadataArt))

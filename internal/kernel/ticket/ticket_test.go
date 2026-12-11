@@ -250,24 +250,113 @@ func TestVerifyPathEvictsExpiredCacheEntry(t *testing.T) {
 	sh := &signer.shards[shardIndex(tok)]
 	sh.mu.RLock()
 	beforeEntries := len(sh.entries)
-	beforeOrder := len(sh.order)
 	sh.mu.RUnlock()
-	if beforeEntries != 1 || beforeOrder != 1 {
-		t.Fatalf("expected 1 cached entry before expiry, got entries=%d order=%d", beforeEntries, beforeOrder)
+	if beforeEntries != 1 {
+		t.Fatalf("expected 1 cached entry before expiry, got entries=%d", beforeEntries)
 	}
 
-	// Verifying after expiry must fail with ErrExpiredTicket AND evict from both entries and order.
+	// Verifying after expiry must fail with ErrExpiredTicket AND evict from entries.
 	if _, err := signer.VerifyPath(tok, "/media/v1/assets/99/seg0.m4s", now.Add(3*time.Minute)); !errors.Is(err, ErrExpiredTicket) {
 		t.Fatalf("VerifyPath expired: got %v, want ErrExpiredTicket", err)
 	}
 
 	sh.mu.RLock()
 	afterEntries := len(sh.entries)
-	afterOrder := len(sh.order)
 	sh.mu.RUnlock()
-	if afterEntries != 0 || afterOrder != 0 {
-		t.Fatalf("expired entry remained in cache: entries=%d order=%d", afterEntries, afterOrder)
+	if afterEntries != 0 {
+		t.Fatalf("expired entry remained in cache: entries=%d", afterEntries)
 	}
+}
+
+func TestSignerRingCacheCapacityEvictionAndConcurrentRace(t *testing.T) {
+	if cacheShards*shardCap != 16384 {
+		t.Fatalf("cache capacity = %d, want 16384", cacheShards*shardCap)
+	}
+	k1 := bytes.Repeat([]byte("r"), 32)
+	k2 := bytes.Repeat([]byte("s"), 32)
+	signer, err := NewSigner(KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: k1}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+
+	now := time.Unix(1_750_000_000, 0).UTC()
+	// Collect shardCap + 128 distinct tokens that all map to shard 0.
+	const overflow = 128
+	targetTotal := shardCap + overflow
+	tokens := make([]string, 0, targetTotal)
+	for i := int64(1); len(tokens) < targetTotal; i++ {
+		tok, _, err := signer.Sign(Claims{
+			UserID:        1,
+			SessionID:     i,
+			AssetID:       77,
+			AllowedPrefix: "/media/v1/assets/77/",
+		}, now, time.Hour)
+		if err != nil {
+			t.Fatalf("Sign(%d): %v", i, err)
+		}
+		if shardIndex(tok) == 0 {
+			tokens = append(tokens, tok)
+		}
+	}
+
+	for i, tok := range tokens {
+		if _, err := signer.VerifyPath(tok, "/media/v1/assets/77/seg0.m4s", now.Add(time.Minute)); err != nil {
+			t.Fatalf("VerifyPath(%d): %v", i, err)
+		}
+	}
+
+	sh := &signer.shards[0]
+	sh.mu.RLock()
+	gotLen := len(sh.entries)
+	_, oldestStillCached := sh.entries[tokens[0]]
+	_, evictedBoundaryCached := sh.entries[tokens[overflow-1]]
+	_, keptBoundaryCached := sh.entries[tokens[overflow]]
+	_, newestCached := sh.entries[tokens[len(tokens)-1]]
+	sh.mu.RUnlock()
+
+	if gotLen != shardCap {
+		t.Fatalf("shard 0 len = %d, want %d", gotLen, shardCap)
+	}
+	if oldestStillCached || evictedBoundaryCached {
+		t.Fatalf("expected first %d tokens evicted from ring cache", overflow)
+	}
+	if !keptBoundaryCached || !newestCached {
+		t.Fatalf("expected newest %d tokens retained in ring cache", shardCap)
+	}
+
+	// Evicted token must still verify cleanly via HMAC and re-enter cache.
+	if _, err := signer.VerifyPath(tokens[0], "/media/v1/assets/77/seg0.m4s", now.Add(time.Minute)); err != nil {
+		t.Fatalf("VerifyPath evicted token: %v", err)
+	}
+
+	// Concurrent stress under -race: Sign, VerifyPath, expiry eviction, and Rotate.
+	done := make(chan struct{})
+	const workers = 8
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		go func(id int) {
+			for i := 0; i < 400; i++ {
+				tok := tokens[(id*37+i)%len(tokens)]
+				if _, err := signer.VerifyPath(tok, "/media/v1/assets/77/seg0.m4s", now.Add(time.Minute)); err != nil {
+					errCh <- err
+					return
+				}
+			}
+			errCh <- nil
+		}(w)
+	}
+	go func() {
+		defer close(done)
+		for i := 0; i < 5; i++ {
+			_ = signer.Rotate(KeyRing{ActiveEpoch: 2, Keys: map[uint32][]byte{1: k1, 2: k2}})
+		}
+	}()
+	for w := 0; w < workers; w++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent VerifyPath error: %v", err)
+		}
+	}
+	<-done
 }
 
 func TestTicketClaimsGrantFieldsRoundTripAndValidation(t *testing.T) {

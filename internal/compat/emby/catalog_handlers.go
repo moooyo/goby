@@ -1014,7 +1014,7 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		isLib := a.isAccessibleLibrary(r.Context(), access, parentID)
 		tryContainerDrillDown := !isLib || (!recursive && requestsOnlyContainerChildren(queryParam(q, "IncludeItemTypes"), kinds))
 
-		// Check if ParentId refers to an existing container item (Series or Season).
+		// Check if ParentId refers to an existing container item (Series, Season, or MusicAlbum).
 		if tryContainerDrillDown {
 			if parentSummary, err := a.catalog.GetItemSummary(r.Context(), access, parentID); err == nil {
 				var children []catalog.ItemSummary
@@ -1023,8 +1023,10 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 					children, err = a.catalog.SeriesDrillDown(r.Context(), access, parentSummary.ID, 0)
 				case catalog.KindSeason:
 					children, err = a.catalog.SeriesDrillDown(r.Context(), access, parentSummary.SeriesID, parentSummary.ID)
+				case catalog.KindAlbum:
+					children, err = a.catalog.AlbumDrillDown(r.Context(), access, parentSummary.ID)
 				}
-				if err == nil && (parentSummary.Kind == catalog.KindSeries || parentSummary.Kind == catalog.KindSeason) {
+				if err == nil && (parentSummary.Kind == catalog.KindSeries || parentSummary.Kind == catalog.KindSeason || parentSummary.Kind == catalog.KindAlbum) {
 					filtered := filterSummaries(children, 0, kinds)
 					filtered = a.applyItemListFilter(r.Context(), access, filtered, listFilter)
 					total := len(filtered)
@@ -1676,6 +1678,243 @@ func (a *Adapter) handleSearchHints(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type queryFiltersLegacyDto struct {
+	Genres          []string `json:"Genres"`
+	Tags            []string `json:"Tags"`
+	OfficialRatings []string `json:"OfficialRatings"`
+	Years           []int    `json:"Years"`
+}
+
+// GET /emby/Genres, /emby/Persons, /emby/Studios
+func (a *Adapter) handleListEntities(kind, embyType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if a.catalog == nil {
+			writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+			return
+		}
+		principal, _ := principalFromContext(r.Context())
+		q := r.URL.Query()
+		_, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
+		if status != 0 {
+			writeEmbyError(w, status, msg)
+			return
+		}
+
+		startIndex := max(queryInt(q, "StartIndex", 0), 0)
+		limit := queryInt(q, "Limit", 100)
+		if limit <= 0 {
+			limit = 100
+		}
+		searchTerm := strings.ToLower(strings.TrimSpace(queryParam(q, "SearchTerm")))
+		nameStartsWith := strings.ToLower(strings.TrimSpace(queryParam(q, "NameStartsWith")))
+
+		fetchLimit := limit
+		fetchOffset := startIndex
+		if searchTerm != "" || nameStartsWith != "" {
+			fetchLimit = max(startIndex+limit, 1000)
+			fetchOffset = 0
+		}
+
+		entities, total, err := a.catalog.ListEntities(r.Context(), access, kind, fetchLimit, fetchOffset)
+		if err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+
+		if searchTerm != "" || nameStartsWith != "" {
+			filtered := make([]catalog.EntitySummary, 0, len(entities))
+			for _, ent := range entities {
+				lowerName := strings.ToLower(ent.Name)
+				if searchTerm != "" && !strings.Contains(lowerName, searchTerm) {
+					continue
+				}
+				if nameStartsWith != "" && !strings.HasPrefix(lowerName, nameStartsWith) {
+					continue
+				}
+				filtered = append(filtered, ent)
+			}
+			total = len(filtered)
+			if startIndex >= len(filtered) {
+				entities = nil
+			} else {
+				end := min(startIndex+limit, len(filtered))
+				entities = filtered[startIndex:end]
+			}
+		}
+
+		isFolder := embyType == "Genre" || embyType == "Studio"
+		items := make([]baseItemDto, 0, len(entities))
+		for _, ent := range entities {
+			dto := baseItemDto{
+				Name:       ent.Name,
+				ServerID:   a.serverID,
+				ID:         idcodec.EncodeHex32(ent.ID),
+				Type:       embyType,
+				IsFolder:   isFolder,
+				ChildCount: ent.ItemCount,
+			}
+			if ent.ImageBlobKey != "" {
+				dto.ImageTags = map[string]string{"Primary": shortBlobTag(ent.ImageBlobKey)}
+			}
+			items = append(items, dto)
+		}
+
+		writeJSON(w, http.StatusOK, itemsResultDto{
+			Items:            items,
+			TotalRecordCount: total,
+			StartIndex:       startIndex,
+		})
+	}
+}
+
+// GET /emby/Items/Filters
+func (a *Adapter) handleItemsFilters(w http.ResponseWriter, r *http.Request) {
+	if a.catalog == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	q := r.URL.Query()
+	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
+	if status != 0 {
+		writeEmbyError(w, status, msg)
+		return
+	}
+
+	var parentID int64
+	if rawParent := strings.TrimSpace(queryParam(q, "ParentId")); rawParent != "" {
+		id, err := idcodec.ParseFlexibleID(rawParent)
+		if err != nil {
+			writeEmbyError(w, http.StatusBadRequest, "invalid ParentId")
+			return
+		}
+		if !access.AllowsLibrary(id) {
+			writeCatalogError(w, catalog.ErrForbidden)
+			return
+		}
+		parentID = id
+	}
+	kinds := parseIncludeItemTypes(queryParam(q, "IncludeItemTypes"))
+
+	var libIDs []int64
+	if parentID > 0 {
+		libIDs = []int64{parentID}
+	} else {
+		home, err := a.catalog.Home(r.Context(), access, 1)
+		if err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+		for _, v := range home.Views {
+			libIDs = append(libIDs, v.ID)
+		}
+	}
+
+	genreSet := make(map[string]string) // lower -> canonical display name
+	tagSet := make(map[string]string)
+	yearSet := make(map[int]struct{})
+
+	// Fast path for genres when unfiltered by ParentId/IncludeItemTypes.
+	if parentID == 0 && len(kinds) == 0 {
+		if ents, _, err := a.catalog.ListEntities(r.Context(), access, "genre", 1000, 0); err == nil {
+			for _, ent := range ents {
+				if name := strings.TrimSpace(ent.Name); name != "" {
+					genreSet[strings.ToLower(name)] = name
+				}
+			}
+		}
+	}
+	needDetailGenres := len(genreSet) == 0
+
+	var singleKind catalog.ItemKind
+	if len(kinds) == 1 {
+		singleKind = kinds[0]
+	}
+
+	const maxDetailGenreHydration = 1024
+	hydratedForGenres := 0
+	for _, libID := range libIDs {
+		for off := 0; ; off += embyBrowseChunkSize {
+			chunk, libTotal, err := a.catalog.BrowseLibrary(r.Context(), access, libID, singleKind, catalog.SortBySortTitle, false, off, embyBrowseChunkSize)
+			if err != nil || len(chunk) == 0 {
+				break
+			}
+			filtered := chunk
+			if len(kinds) > 1 {
+				filtered = filterSummaries(filtered, 0, kinds)
+			}
+			for _, it := range filtered {
+				if it.ReleaseYear > 0 {
+					yearSet[int(it.ReleaseYear)] = struct{}{}
+				}
+				for _, t := range it.Tags {
+					if trimmed := strings.TrimSpace(t); trimmed != "" {
+						tagSet[strings.ToLower(trimmed)] = trimmed
+					}
+				}
+			}
+			if needDetailGenres && hydratedForGenres < maxDetailGenreHydration && len(filtered) > 0 {
+				take := min(len(filtered), maxDetailGenreHydration-hydratedForGenres)
+				ids := make([]int64, take)
+				for i := 0; i < take; i++ {
+					ids[i] = filtered[i].ID
+				}
+				hydratedForGenres += take
+				if details, dErr := a.catalog.GetDetails(r.Context(), access, ids); dErr == nil {
+					for _, det := range details {
+						for _, g := range det.Genres {
+							if trimmed := strings.TrimSpace(g); trimmed != "" {
+								genreSet[strings.ToLower(trimmed)] = trimmed
+							}
+						}
+						for _, ec := range det.Entities {
+							if strings.EqualFold(ec.Kind, "genre") {
+								if trimmed := strings.TrimSpace(ec.Name); trimmed != "" {
+									genreSet[strings.ToLower(trimmed)] = trimmed
+								}
+							}
+						}
+					}
+				}
+			}
+			if off+len(chunk) >= libTotal {
+				break
+			}
+		}
+	}
+
+	genres := make([]string, 0, len(genreSet))
+	for _, g := range genreSet {
+		genres = append(genres, g)
+	}
+	sort.Slice(genres, func(i, j int) bool {
+		return strings.ToLower(genres[i]) < strings.ToLower(genres[j])
+	})
+
+	tags := make([]string, 0, len(tagSet))
+	for _, t := range tagSet {
+		tags = append(tags, t)
+	}
+	sort.Slice(tags, func(i, j int) bool {
+		return strings.ToLower(tags[i]) < strings.ToLower(tags[j])
+	})
+
+	years := make([]int, 0, len(yearSet))
+	for y := range yearSet {
+		years = append(years, y)
+	}
+	sort.Slice(years, func(i, j int) bool {
+		return years[i] > years[j]
+	})
+
+	writeJSON(w, http.StatusOK, queryFiltersLegacyDto{
+		Genres:          genres,
+		Tags:            tags,
+		OfficialRatings: []string{},
+		Years:           years,
+	})
+}
+
 // --- Mapping & Filtering Helpers ---
 
 func mapItemKindToEmbyType(kind catalog.ItemKind) string {
@@ -1747,7 +1986,7 @@ func (a *Adapter) isAccessibleLibrary(ctx context.Context, access catalog.UserAc
 }
 
 // requestsOnlyContainerChildren reports whether IncludeItemTypes explicitly and
-// exclusively asks for hierarchical series/season child types (Season, Episode)
+// exclusively asks for hierarchical container child types (Season, Episode, Audio/Track)
 // rather than top-level library entries (Movie, Series, BoxSet, MusicAlbum, etc.).
 func requestsOnlyContainerChildren(rawIncludeTypes string, kinds []catalog.ItemKind) bool {
 	rawIncludeTypes = strings.TrimSpace(rawIncludeTypes)
@@ -1759,12 +1998,12 @@ func requestsOnlyContainerChildren(rawIncludeTypes string, kinds []catalog.ItemK
 		if p == "" {
 			continue
 		}
-		if p != "season" && p != "episode" {
+		if p != "season" && p != "episode" && p != "audio" && p != "track" {
 			return false
 		}
 	}
 	for _, k := range kinds {
-		if k != catalog.KindSeason && k != catalog.KindEpisode {
+		if k != catalog.KindSeason && k != catalog.KindEpisode && k != catalog.KindTrack {
 			return false
 		}
 	}

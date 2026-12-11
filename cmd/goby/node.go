@@ -773,10 +773,14 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	diagnostics := playback.NewDecisionLog(256)
 	codecProvider := newServerVideoCodecProvider(cfg.FFmpegBin, localHW, workers, eventBus, nowFn)
+	loginRLCfg := identity.DefaultLoginRateLimiterConfig()
+	loginRLCfg.Now = nowFn
+	loginLimiter := identity.NewLoginRateLimiter(loginRLCfg)
 
 	apiV1Handler := apiv1.NewHandler(apiv1.Config{
 		NodeID:                    cfg.NodeID,
 		Identity:                  identitySvc,
+		LoginRateLimiter:          loginLimiter,
 		Catalog:                   catalogSvc,
 		Collections:               collectionsSvc,
 		Playstate:                 playstateSvc,
@@ -847,6 +851,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			ServerVideoCodecsProvider: codecProvider.Codecs,
 			GridDurationMS:            cfg.TranscodeGridMS,
 			Identity:                  identitySvc,
+			LoginRateLimiter:          loginLimiter,
 			Catalog:                   catalogSvc,
 			Collections:               collectionsSvc,
 			Playstate:                 playstateSvc,

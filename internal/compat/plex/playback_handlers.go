@@ -121,9 +121,31 @@ func (a *Adapter) handleSetWatched(w http.ResponseWriter, r *http.Request, princ
 	writeContainer(w, r, MediaContainer{Size: 0})
 }
 
+func (a *Adapter) checkMaxActiveSessions(w http.ResponseWriter, principal identity.Principal) bool {
+	if a.cfg.Playstate == nil || principal.User.MaxActiveSessions <= 0 {
+		return true
+	}
+	now := a.now()
+	activeCount := a.cfg.Playstate.ActiveCountForUser(principal.User.ID, now)
+	if activeCount < principal.User.MaxActiveSessions {
+		return true
+	}
+	for _, st := range a.cfg.Playstate.ActiveStreams(now) {
+		if st.UserID == principal.User.ID && st.SessionID == principal.SessionID {
+			return true
+		}
+	}
+	w.Header().Set("Retry-After", "5")
+	http.Error(w, "maximum concurrent playback sessions reached", http.StatusTooManyRequests)
+	return false
+}
+
 func (a *Adapter) handleUniversalTranscodeStart(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	if a.cfg.Catalog == nil || a.cfg.MediaPlane == nil {
 		http.Error(w, "playback services unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !a.checkMaxActiveSessions(w, principal) {
 		return
 	}
 
@@ -487,12 +509,20 @@ func (a *Adapter) handleLibraryStream(w http.ResponseWriter, r *http.Request, pr
 }
 
 func (a *Adapter) handlePartFile(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	fileName := strings.TrimSpace(r.PathValue("fileName"))
+	if fileName != "" && fileName != "file" && (!strings.HasPrefix(fileName, "file.") || len(fileName) <= len("file.")) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
 	if a.cfg.MediaPlane == nil {
 		http.Error(w, "mediaplane service unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	if a.cfg.Catalog == nil {
 		http.Error(w, "catalog service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !a.checkMaxActiveSessions(w, principal) {
 		return
 	}
 	assetID, err := strconv.ParseInt(r.PathValue("assetId"), 10, 64)

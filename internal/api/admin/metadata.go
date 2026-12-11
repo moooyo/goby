@@ -154,9 +154,10 @@ func normalizeMetadataFormat(raw string) string {
 
 func defaultExportContentType(format string) string {
 	switch format {
-	case "emby_nfo", "plex":
+	case "emby_nfo":
 		return "application/xml; charset=utf-8"
 	default:
+		// Both "goby" and "plex" codecs encode JSON documents.
 		return "application/json; charset=utf-8"
 	}
 }

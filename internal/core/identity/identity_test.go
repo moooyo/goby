@@ -148,22 +148,20 @@ func TestUserCreateListAndBcryptAuthenticateResolve(t *testing.T) {
 		t.Fatalf("invalid token err = %v, want ErrUnauthorized", err)
 	}
 
-	// MaxActiveSessions=2 enforcement.
+	// MaxActiveSessions=2 governs concurrent live playback streams (enforced at
+	// playback start), NOT long-lived login tokens — logging in on a 3rd device succeeds.
 	_, principal2, err := svc.Authenticate(ctx, "alice", "s3cr3t-pass!", "Apple TV", "dev-tv-1", "emby", 2*time.Hour)
 	if err != nil {
 		t.Fatalf("Authenticate #2: %v", err)
 	}
-	if _, _, err := svc.Authenticate(ctx, "alice", "s3cr3t-pass!", "iPhone", "dev-ios-1", "emby", 2*time.Hour); !errors.Is(err, ErrForbidden) {
-		t.Fatalf("Authenticate #3 err = %v, want ErrForbidden", err)
-	}
-
-	// Revoking session 2 frees a slot.
-	if err := svc.RevokeSession(ctx, principal2.SessionID); err != nil {
-		t.Fatalf("RevokeSession #2: %v", err)
-	}
 	rawTok3, _, err := svc.Authenticate(ctx, "alice", "s3cr3t-pass!", "iPhone", "dev-ios-1", "emby", time.Hour)
 	if err != nil {
-		t.Fatalf("Authenticate after revoke: %v", err)
+		t.Fatalf("Authenticate #3 should not be blocked by MaxActiveSessions: %v", err)
+	}
+
+	// Revoking session 2 works cleanly.
+	if err := svc.RevokeSession(ctx, principal2.SessionID); err != nil {
+		t.Fatalf("RevokeSession #2: %v", err)
 	}
 
 	// Advancing past session 3 expiry causes ResolveToken to reject it while session 1 stays valid.

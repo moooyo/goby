@@ -30,6 +30,7 @@ const (
 type Config struct {
 	NodeID            string
 	Identity          *identity.Service
+	LoginRateLimiter  *identity.LoginRateLimiter
 	Catalog           *catalog.Service
 	Collections       *collections.Service
 	Playstate         *playstate.Service
@@ -49,6 +50,7 @@ type Config struct {
 type Handler struct {
 	nodeID            string
 	identity          *identity.Service
+	loginLimiter      *identity.LoginRateLimiter
 	catalog           *catalog.Service
 	collections       *collections.Service
 	playstate         *playstate.Service
@@ -85,9 +87,16 @@ func NewHandler(cfg Config) *Handler {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	loginLimiter := cfg.LoginRateLimiter
+	if loginLimiter == nil {
+		rlCfg := identity.DefaultLoginRateLimiterConfig()
+		rlCfg.Now = nowFn
+		loginLimiter = identity.NewLoginRateLimiter(rlCfg)
+	}
 	return &Handler{
 		nodeID:            nodeID,
 		identity:          cfg.Identity,
+		loginLimiter:      loginLimiter,
 		catalog:           cfg.Catalog,
 		collections:       cfg.Collections,
 		playstate:         cfg.Playstate,

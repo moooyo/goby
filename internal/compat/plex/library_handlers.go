@@ -116,6 +116,145 @@ func (a *Adapter) handleLibrarySectionAll(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (a *Adapter) handleLibrarySectionRecentlyAdded(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	if a.cfg.Catalog == nil {
+		http.Error(w, "catalog service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	sectionID, err := strconv.ParseInt(r.PathValue("sectionId"), 10, 64)
+	if err != nil || sectionID <= 0 {
+		http.Error(w, "invalid sectionId", http.StatusBadRequest)
+		return
+	}
+	access := userAccessFromPrincipal(principal)
+	if !access.AllowsLibrary(sectionID) {
+		writeCatalogError(w, catalog.ErrForbidden)
+		return
+	}
+
+	offset := max(parseIntParam(r, "X-Plex-Container-Start", "X-Plex-Container-Start", 0), 0)
+	limit := parseIntParam(r, "X-Plex-Container-Size", "X-Plex-Container-Size", defaultSectionPageSize)
+	if limit <= 0 {
+		limit = defaultSectionPageSize
+	}
+
+	var sectionTitle string
+	var defaultKind catalog.ItemKind
+	if home, homeErr := a.cfg.Catalog.Home(r.Context(), access, 1); homeErr == nil {
+		for _, v := range home.Views {
+			if v.ID == sectionID {
+				sectionTitle = v.Name
+				defaultKind = defaultKindForLibrary(v.Kind)
+				break
+			}
+		}
+	}
+
+	kind := defaultKind
+	if rawType := strings.TrimSpace(r.URL.Query().Get("type")); rawType != "" {
+		if parsed, ok := plexTypeParamToKind(rawType); ok {
+			kind = parsed
+		}
+	}
+
+	items, total, err := a.cfg.Catalog.BrowseLibrary(r.Context(), access, sectionID, kind, catalog.SortByAddedAt, true, offset, limit)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
+	meta := make([]PlexMetadata, 0, len(items))
+	for i := range items {
+		meta = append(meta, a.summaryToPlexMetadata(r.Context(), access, items[i]))
+	}
+
+	writeContainer(w, r, MediaContainer{
+		Size:                len(meta),
+		TotalSize:           total,
+		Offset:              offset,
+		Identifier:          "com.plexapp.plugins.library",
+		LibrarySectionID:    sectionID,
+		LibrarySectionTitle: sectionTitle,
+		Title1:              sectionTitle,
+		Title2:              "Recently Added",
+		ViewGroup:           itemKindToPlexType(kind),
+		Metadata:            meta,
+	})
+}
+
+func (a *Adapter) handleLibrarySectionOnDeck(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	if a.cfg.Catalog == nil {
+		http.Error(w, "catalog service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	sectionID, err := strconv.ParseInt(r.PathValue("sectionId"), 10, 64)
+	if err != nil || sectionID <= 0 {
+		http.Error(w, "invalid sectionId", http.StatusBadRequest)
+		return
+	}
+	access := userAccessFromPrincipal(principal)
+	if !access.AllowsLibrary(sectionID) {
+		writeCatalogError(w, catalog.ErrForbidden)
+		return
+	}
+
+	offset := max(parseIntParam(r, "X-Plex-Container-Start", "X-Plex-Container-Start", 0), 0)
+	limit := parseIntParam(r, "X-Plex-Container-Size", "X-Plex-Container-Size", defaultHubLimit)
+	if limit <= 0 {
+		limit = defaultHubLimit
+	}
+
+	fetchLimit := max(offset+limit, defaultHubLimit) * 4
+	home, err := a.cfg.Catalog.Home(r.Context(), access, fetchLimit)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
+	var sectionTitle string
+	for _, v := range home.Views {
+		if v.ID == sectionID {
+			sectionTitle = v.Name
+			break
+		}
+	}
+
+	merged := mergeContinueWatching(home.Resume, home.NextUp, 0)
+	filtered := make([]catalog.ItemSummary, 0, len(merged))
+	for _, it := range merged {
+		if it.LibraryID == sectionID {
+			filtered = append(filtered, it)
+		}
+	}
+
+	total := len(filtered)
+	if offset >= len(filtered) {
+		filtered = nil
+	} else {
+		filtered = filtered[offset:]
+		if len(filtered) > limit {
+			filtered = filtered[:limit]
+		}
+	}
+
+	meta := make([]PlexMetadata, 0, len(filtered))
+	for i := range filtered {
+		meta = append(meta, a.summaryToPlexMetadata(r.Context(), access, filtered[i]))
+	}
+
+	writeContainer(w, r, MediaContainer{
+		Size:                len(meta),
+		TotalSize:           total,
+		Offset:              offset,
+		Identifier:          "com.plexapp.plugins.library",
+		LibrarySectionID:    sectionID,
+		LibrarySectionTitle: sectionTitle,
+		Title1:              sectionTitle,
+		Title2:              "On Deck",
+		Metadata:            meta,
+	})
+}
+
 func (a *Adapter) handleLibraryRecentlyAdded(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	if a.cfg.Catalog == nil {
 		http.Error(w, "catalog service unavailable", http.StatusServiceUnavailable)
@@ -429,6 +568,8 @@ func (a *Adapter) handleMetadataChildren(w http.ResponseWriter, r *http.Request,
 			seriesID = parent.ParentID
 		}
 		children, err = a.cfg.Catalog.SeriesDrillDown(r.Context(), access, seriesID, parent.ID)
+	case catalog.KindAlbum:
+		children, err = a.cfg.Catalog.AlbumDrillDown(r.Context(), access, parent.ID)
 	default:
 		children = nil
 	}
@@ -459,8 +600,11 @@ func (a *Adapter) handleMetadataChildren(w http.ResponseWriter, r *http.Request,
 	}
 
 	viewGroup := "season"
-	if parent.Kind == catalog.KindSeason {
+	switch parent.Kind {
+	case catalog.KindSeason:
 		viewGroup = "episode"
+	case catalog.KindAlbum:
+		viewGroup = "track"
 	}
 	writeContainer(w, r, MediaContainer{
 		Size:             len(meta),
@@ -523,6 +667,13 @@ func (a *Adapter) handleMetadataAllLeaves(w http.ResponseWriter, r *http.Request
 			return
 		}
 		leaves = eps
+	case catalog.KindAlbum:
+		tracks, drillErr := a.cfg.Catalog.AlbumDrillDown(r.Context(), access, parent.ID)
+		if drillErr != nil {
+			writeCatalogError(w, drillErr)
+			return
+		}
+		leaves = tracks
 	}
 
 	total := len(leaves)
@@ -543,9 +694,16 @@ func (a *Adapter) handleMetadataAllLeaves(w http.ResponseWriter, r *http.Request
 		if parent.Kind == catalog.KindSeries && m.GrandparentTitle == "" {
 			m.GrandparentTitle = parent.Title
 		}
+		if parent.Kind == catalog.KindAlbum && m.ParentTitle == "" {
+			m.ParentTitle = parent.Title
+		}
 		meta = append(meta, m)
 	}
 
+	viewGroup := "episode"
+	if parent.Kind == catalog.KindAlbum {
+		viewGroup = "track"
+	}
 	writeContainer(w, r, MediaContainer{
 		Size:             len(meta),
 		TotalSize:        total,
@@ -553,7 +711,7 @@ func (a *Adapter) handleMetadataAllLeaves(w http.ResponseWriter, r *http.Request
 		Identifier:       "com.plexapp.plugins.library",
 		LibrarySectionID: parent.LibraryID,
 		Title1:           parent.Title,
-		ViewGroup:        "episode",
+		ViewGroup:        viewGroup,
 		Metadata:         meta,
 	})
 }

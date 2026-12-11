@@ -223,6 +223,25 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := a.now().UTC()
+	if a.playstate != nil && principal.User.MaxActiveSessions > 0 {
+		activeCount := a.playstate.ActiveCountForUser(principal.User.ID, now)
+		if activeCount >= principal.User.MaxActiveSessions {
+			sameSessionActive := false
+			for _, st := range a.playstate.ActiveStreams(now) {
+				if st.UserID == principal.User.ID && st.SessionID == principal.SessionID {
+					sameSessionActive = true
+					break
+				}
+			}
+			if !sameSessionActive {
+				w.Header().Set("Retry-After", "5")
+				writeEmbyError(w, http.StatusTooManyRequests, "maximum concurrent playback sessions reached")
+				return
+			}
+		}
+	}
+
 	detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
 	if err != nil {
 		writeCatalogError(w, err)
@@ -794,13 +813,144 @@ func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	q := r.URL.Query()
+	assetID := selectAssetID(detail.Versions, queryParam(q, "MediaSourceId"))
+	if assetID <= 0 {
+		writeEmbyError(w, http.StatusNotFound, "no playable asset found")
+		return
+	}
+
+	staticParam := strings.ToLower(strings.TrimSpace(queryParam(q, "Static")))
+	wantVideoCodec := strings.TrimSpace(queryParam(q, "VideoCodec"))
+	wantAudioCodec := strings.TrimSpace(queryParam(q, "AudioCodec"))
+	wantBitrate := queryInt64(q, "MaxStreamingBitrate", 0)
+	if wantBitrate <= 0 {
+		wantBitrate = queryInt64(q, "VideoBitRate", 0)
+	}
+	needsProgressive := staticParam == "false" ||
+		(staticParam != "true" && (wantVideoCodec != "" || wantAudioCodec != "" || wantBitrate > 0))
+
+	if !needsProgressive {
+		// Direct in-process zero-copy delegation (NO HTTP 302 redirect).
+		if err := a.mediaPlane.ServeDirect(r.Context(), w, r, assetID); err != nil {
+			writeMediaPlaneError(w, err)
+		}
+		return
+	}
+
+	if !principal.User.AllowTranscode {
+		writeEmbyError(w, http.StatusForbidden, "transcoding disallowed for user")
+		return
+	}
+
+	container := ""
+	if ext, ok := strings.CutPrefix(streamFile, "stream."); ok && ext != "" {
+		container = strings.ToLower(strings.TrimSpace(ext))
+	}
+	if container == "" {
+		container = strings.ToLower(strings.TrimSpace(queryParam(q, "Container")))
+	}
+	if container == "" {
+		container = "mp4"
+	}
+
+	audioIdx := -1
+	if p := queryIntPtr(q, "AudioStreamIndex"); p != nil && *p >= 0 {
+		audioIdx = *p
+	}
+
+	vcodec := normalizeEmbyCodec(wantVideoCodec)
+	if vcodec == "" {
+		vcodec = "h264"
+	}
+	acodec := normalizeEmbyCodec(wantAudioCodec)
+	if acodec == "" {
+		acodec = "aac"
+	}
+	targetW := queryInt(q, "MaxWidth", 0)
+	if targetW <= 0 {
+		targetW = queryInt(q, "Width", 0)
+	}
+	targetH := queryInt(q, "MaxHeight", 0)
+	if targetH <= 0 {
+		targetH = queryInt(q, "Height", 0)
+	}
+	targetBitrate := wantBitrate
+	if principal.User.MaxBitrateBPS > 0 && (targetBitrate <= 0 || principal.User.MaxBitrateBPS < targetBitrate) {
+		targetBitrate = principal.User.MaxBitrateBPS
+	}
+	audioCh := queryInt(q, "MaxAudioChannels", 0)
+	if audioCh <= 0 {
+		audioCh = queryInt(q, "AudioChannels", 2)
+	}
+	profileHash := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label:            "prog",
+		VideoCodec:       vcodec,
+		AudioCodec:       acodec,
+		TargetWidth:      targetW,
+		TargetHeight:     targetH,
+		VideoBitrateBPS:  targetBitrate,
+		AudioChannels:    audioCh,
+		TargetBitDepth:   8,
+		SelectedAudioIdx: audioIdx,
+		BurnSubtitleIdx:  -1,
+	})
+
+	startMS := ticksToMS(queryInt64(q, "StartTimeTicks", 0))
+	claims := ticket.Claims{
+		UserID:         principal.User.ID,
+		SessionID:      principal.SessionID,
+		AssetID:        assetID,
+		PolicyVersion:  principal.User.PolicyVersion,
+		AuthGen:        principal.User.AuthGen,
+		AllowTranscode: true,
+		MaxVideoWidth:  targetW,
+		MaxVideoHeight: targetH,
+		MaxBitrateBPS:  targetBitrate,
+	}
+	progReq := mediaplane.ProgressiveRequest{
+		ProfileHash:   profileHash,
+		AudioTrackIdx: audioIdx,
+		StartMS:       startMS,
+		Container:     container,
+	}
+	if err := a.mediaPlane.ServeProgressive(r.Context(), w, r, claims, assetID, progReq); err != nil {
+		writeMediaPlaneError(w, err)
+	}
+}
+
+// GET/HEAD /emby/Audio/{itemId}/stream, /stream.{ext}, and /universal
+func (a *Adapter) handleAudioStream(w http.ResponseWriter, r *http.Request) {
+	streamFile := r.PathValue("streamFile")
+	if streamFile != "stream" && !strings.HasPrefix(streamFile, "stream.") && streamFile != "universal" {
+		writeEmbyError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if a.catalog == nil || a.mediaPlane == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
+		return
+	}
+
+	principal, _ := principalFromContext(r.Context())
+	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
+	if err != nil {
+		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+		return
+	}
+
+	access := userAccessFromUser(principal.User)
+	detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
 	assetID := selectAssetID(detail.Versions, queryParam(r.URL.Query(), "MediaSourceId"))
 	if assetID <= 0 {
 		writeEmbyError(w, http.StatusNotFound, "no playable asset found")
 		return
 	}
 
-	// Direct in-process zero-copy delegation (NO HTTP 302 redirect).
 	if err := a.mediaPlane.ServeDirect(r.Context(), w, r, assetID); err != nil {
 		writeMediaPlaneError(w, err)
 	}
@@ -1059,6 +1209,22 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		access := userAccessFromUser(p.User)
 		summary, err := a.resolveItemSummary(r.Context(), access, itemID)
 		if err != nil {
+			if errors.Is(err, catalog.ErrNotFound) {
+				if entity, entErr := a.catalog.GetEntity(r.Context(), itemID); entErr == nil {
+					if imageType != "primary" && imageType != "thumb" {
+						writeEmbyError(w, http.StatusNotFound, "unsupported image type")
+						return
+					}
+					if entity.ImageBlobKey == "" {
+						writeEmbyError(w, http.StatusNotFound, "image not found")
+						return
+					}
+					if err := a.mediaPlane.ServeImage(r.Context(), w, r, parseImageRequest(r, entity.ImageBlobKey)); err != nil {
+						writeMediaPlaneError(w, err)
+					}
+					return
+				}
+			}
 			writeCatalogError(w, err)
 			return
 		}
@@ -1088,12 +1254,28 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 
 	// Resolve target blobKey from catalog index (UserID=0 avoids user hydration)
 	// and verify the object-bound HMAC FIRST before any identity DB lookup.
-	summary, err := a.resolveItemSummary(r.Context(), catalog.UserAccess{AllLibraries: true}, itemID)
+	var (
+		summary      catalog.ItemSummary
+		blobKey      string
+		supported    bool
+		isEntityImg  bool
+	)
+	summary, err = a.resolveItemSummary(r.Context(), catalog.UserAccess{AllLibraries: true}, itemID)
 	if err != nil {
-		writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
-		return
+		if errors.Is(err, catalog.ErrNotFound) {
+			if entity, entErr := a.catalog.GetEntity(r.Context(), itemID); entErr == nil && (imageType == "primary" || imageType == "thumb") && entity.ImageBlobKey != "" {
+				blobKey = entity.ImageBlobKey
+				supported = true
+				isEntityImg = true
+			}
+		}
+		if !isEntityImg {
+			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
+			return
+		}
+	} else {
+		blobKey, supported = extractBlobKey(summary)
 	}
-	blobKey, supported := extractBlobKey(summary)
 	if !supported || blobKey == "" {
 		writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
 		return
@@ -1122,7 +1304,7 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
 		return
 	}
-	if !userAccessFromUser(u).AllowsItem(&summary) {
+	if !isEntityImg && !userAccessFromUser(u).AllowsItem(&summary) {
 		writeEmbyError(w, http.StatusForbidden, "forbidden")
 		return
 	}
@@ -1184,6 +1366,9 @@ func writeMediaPlaneError(w http.ResponseWriter, err error) {
 		writeEmbyError(w, http.StatusNotFound, "not found")
 	case errors.Is(err, mediaplane.ErrInvalidRequest):
 		writeEmbyError(w, http.StatusBadRequest, "invalid request")
+	case errors.Is(err, mediaplane.ErrPoolExhausted), errors.Is(err, mediaplane.ErrNoTranscoder):
+		w.Header().Set("Retry-After", "2")
+		writeEmbyError(w, http.StatusServiceUnavailable, "transcode service unavailable")
 	default:
 		writeEmbyError(w, http.StatusInternalServerError, "media delivery error")
 	}

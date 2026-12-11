@@ -38,11 +38,16 @@ const (
 	// sweeps that purge expired revocation entries from memory and storage.
 	DefaultRevocationPruneInterval = 15 * time.Minute
 
+	// DefaultTouchFlushInterval is the default period between background batch
+	// flushes of coalesced session last_seen_at touches.
+	DefaultTouchFlushInterval = 15 * time.Second
+
 	// DefaultProtocol is stored on auth_sessions when no protocol is specified.
 	DefaultProtocol = "native"
 
 	sessionTokenBytes    = 32
 	touchSessionInterval = time.Minute
+	maxPendingTouches    = 65536
 )
 
 // Repository defines persistence operations for users, normalized library grants,
@@ -76,6 +81,12 @@ type Repository interface {
 // prune expired auth_sessions rows in bounded batches.
 type SessionPruner interface {
 	PruneExpiredSessions(ctx context.Context, now time.Time) (int64, error)
+}
+
+// SessionTouchBatcher is an optional extension implemented by repositories that
+// persist a coalesced batch of session last_seen_at updates in one round-trip.
+type SessionTouchBatcher interface {
+	TouchSessionsBatch(ctx context.Context, touches map[int64]time.Time) error
 }
 
 const sessionPruneBatchLimit = 1000
@@ -129,17 +140,31 @@ func WithRevocationCache(cache *RevocationCache) Option {
 	}
 }
 
+// WithTouchFlushInterval configures how frequently coalesced session touches
+// are flushed in the background loop.
+func WithTouchFlushInterval(d time.Duration) Option {
+	return func(s *Service) {
+		if d > 0 {
+			s.touchFlushInterval = d
+		}
+	}
+}
+
 // Service coordinates protocol-neutral identity management, session auth,
 // normalized RBAC policy updates, and cluster-wide revocation broadcasts.
 type Service struct {
-	repo          Repository
-	bus           bus.Bus
-	revocations   *RevocationCache
-	tokens        *tokenCache
-	bcryptCost    int
-	revocationTTL time.Duration
-	tokenCacheTTL time.Duration
-	now           func() time.Time
+	repo               Repository
+	bus                bus.Bus
+	revocations        *RevocationCache
+	tokens             *tokenCache
+	bcryptCost         int
+	revocationTTL      time.Duration
+	tokenCacheTTL      time.Duration
+	touchFlushInterval time.Duration
+	now                func() time.Time
+
+	touchMu        sync.Mutex
+	pendingTouches map[int64]time.Time
 
 	unsubOnce sync.Once
 	unsub     func()
@@ -155,14 +180,16 @@ type Service struct {
 // to bus.TopicRevocation. Call Close to detach the subscription.
 func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
 	s := &Service{
-		repo:          repo,
-		bus:           eventBus,
-		revocations:   NewRevocationCache(),
-		tokens:        newTokenCache(),
-		bcryptCost:    bcrypt.DefaultCost,
-		revocationTTL: DefaultRevocationTTL,
-		tokenCacheTTL: DefaultTokenCacheTTL,
-		now:           func() time.Time { return time.Now().UTC() },
+		repo:               repo,
+		bus:                eventBus,
+		revocations:        NewRevocationCache(),
+		tokens:             newTokenCache(),
+		bcryptCost:         bcrypt.DefaultCost,
+		revocationTTL:      DefaultRevocationTTL,
+		tokenCacheTTL:      DefaultTokenCacheTTL,
+		touchFlushInterval: DefaultTouchFlushInterval,
+		now:                func() time.Time { return time.Now().UTC() },
+		pendingTouches:     make(map[int64]time.Time),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -187,8 +214,8 @@ func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
 	return s
 }
 
-// Close detaches any event-bus subscriptions and stops background pruning loops
-// owned by the service.
+// Close detaches any event-bus subscriptions, stops background loops owned by
+// the service, and flushes any pending coalesced session touches.
 func (s *Service) Close() error {
 	s.pruneMu.Lock()
 	s.closed = true
@@ -200,12 +227,62 @@ func (s *Service) Close() error {
 	}
 	s.pruneWG.Wait()
 
+	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = s.FlushPendingTouches(flushCtx)
+	cancelFlush()
+
 	s.unsubOnce.Do(func() {
 		if s.unsub != nil {
 			s.unsub()
 		}
 	})
 	return nil
+}
+
+// recordTouch coalesces a session last_seen_at update in memory so hot-path
+// ResolveToken calls perform zero synchronous database writes.
+func (s *Service) recordTouch(sessionID int64, seenAt time.Time) {
+	if sessionID <= 0 || s.repo == nil {
+		return
+	}
+	s.touchMu.Lock()
+	if prev, ok := s.pendingTouches[sessionID]; ok {
+		if seenAt.After(prev) {
+			s.pendingTouches[sessionID] = seenAt
+		}
+	} else if len(s.pendingTouches) < maxPendingTouches {
+		s.pendingTouches[sessionID] = seenAt
+	}
+	s.touchMu.Unlock()
+}
+
+// FlushPendingTouches persists all coalesced session last_seen_at updates to
+// the repository and returns the number of sessions flushed.
+func (s *Service) FlushPendingTouches(ctx context.Context) int {
+	if s.repo == nil {
+		return 0
+	}
+	s.touchMu.Lock()
+	if len(s.pendingTouches) == 0 {
+		s.touchMu.Unlock()
+		return 0
+	}
+	batch := s.pendingTouches
+	s.pendingTouches = make(map[int64]time.Time)
+	s.touchMu.Unlock()
+
+	if batcher, ok := s.repo.(SessionTouchBatcher); ok {
+		if err := batcher.TouchSessionsBatch(ctx, batch); err == nil {
+			return len(batch)
+		}
+	}
+	flushed := 0
+	for sid, seenAt := range batch {
+		if err := s.repo.TouchSession(ctx, sid, seenAt); err == nil {
+			flushed++
+		}
+	}
+	return flushed
 }
 
 // PruneExpired purges expired revocation entries from both the in-memory
@@ -228,11 +305,16 @@ func (s *Service) PruneExpired(ctx context.Context) (memPruned int, dbPruned int
 	return memPruned, dbPruned, errors.Join(revErr, sessErr)
 }
 
-// StartPruneLoop runs periodic PruneExpired sweeps until ctx is canceled or
-// Close is called. Calling StartPruneLoop multiple times is idempotent.
+// StartPruneLoop runs periodic PruneExpired sweeps and async coalesced
+// TouchSession batch flushes until ctx is canceled or Close is called.
+// Calling StartPruneLoop multiple times is idempotent.
 func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = DefaultRevocationPruneInterval
+	}
+	touchInterval := s.touchFlushInterval
+	if touchInterval <= 0 {
+		touchInterval = DefaultTouchFlushInterval
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -250,14 +332,18 @@ func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
 
 	go func() {
 		defer s.pruneWG.Done()
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+		pruneTicker := time.NewTicker(interval)
+		defer pruneTicker.Stop()
+		touchTicker := time.NewTicker(touchInterval)
+		defer touchTicker.Stop()
 		for {
 			select {
 			case <-loopCtx.Done():
 				return
-			case <-ticker.C:
+			case <-pruneTicker.C:
 				_, _, _ = s.PruneExpired(loopCtx)
+			case <-touchTicker.C:
+				_ = s.FlushPendingTouches(loopCtx)
 			}
 		}
 	}()
@@ -512,9 +598,12 @@ func (s *Service) ListUserSessions(ctx context.Context, userID int64) ([]Session
 	return s.repo.ListUserSessions(ctx, userID, s.now().UTC())
 }
 
-// Authenticate verifies username and password via bcrypt, enforces disabled and
-// max_active_sessions policies, creates an auth_sessions row storing only the
-// SHA-256 hash of the bearer token, and returns the raw token and Principal.
+// Authenticate verifies username and password via bcrypt, enforces the disabled
+// account policy, creates an auth_sessions row storing only the SHA-256 hash of
+// the bearer token, and returns the raw token and Principal.
+// Note: MaxActiveSessions governs concurrent live playback streams and is
+// enforced at playback start across Native, Emby, and Plex rather than blocking
+// long-lived login tokens.
 func (s *Service) Authenticate(
 	ctx context.Context,
 	username, password, clientName, deviceID, protocol string,
@@ -545,15 +634,6 @@ func (s *Service) Authenticate(
 	}
 
 	now := s.now().UTC()
-	if user.MaxActiveSessions > 0 {
-		active, err := s.repo.CountActiveSessions(ctx, user.ID, now)
-		if err != nil {
-			return "", Principal{}, err
-		}
-		if active >= user.MaxActiveSessions {
-			return "", Principal{}, ErrForbidden
-		}
-	}
 
 	rawToken, tokenHash, err := generateSessionToken()
 	if err != nil {
@@ -611,7 +691,7 @@ func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal,
 			}, now)
 			if !revoked && entry.cachedUntil.After(now) && entry.expiresAt.After(now) {
 				if now.Sub(entry.lastSeenAt) >= touchSessionInterval {
-					_ = s.repo.TouchSession(ctx, p.SessionID, now)
+					s.recordTouch(p.SessionID, now)
 					entry.lastSeenAt = now
 					// Preserve entry.cachedUntil so TouchSession never extends
 					// the mandatory repository revalidation deadline.
@@ -646,7 +726,7 @@ func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal,
 	}
 
 	if now.Sub(sess.LastSeenAt) >= touchSessionInterval {
-		_ = s.repo.TouchSession(ctx, sess.ID, now)
+		s.recordTouch(sess.ID, now)
 		sess.LastSeenAt = now
 	}
 
