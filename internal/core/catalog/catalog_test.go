@@ -3703,3 +3703,49 @@ func TestServicePGDirectSingleSourceOfTruth(t *testing.T) {
 	}
 }
 
+func TestBuildLongTailQueryUnfilteredUsesO1CountsAndDirectIndexScan(t *testing.T) {
+	// 1. Single library + single kind, no facets/access filters -> O(1) library_item_counts,
+	//    scalar library_id/kind equality, and NO doubly-referenced matched CTE.
+	acc1 := UserAccess{UserID: 7, AllowedLibraries: map[int64]struct{}{1: {}}}
+	sql1, _, ok := buildLongTailQuery(acc1, LongTailFilter{
+		Kinds:  []ItemKind{KindMovie},
+		SortBy: SortBySortTitle,
+		Offset: 5000,
+		Limit:  50,
+	})
+	if !ok {
+		t.Fatal("expected buildLongTailQuery(single lib) ok=true")
+	}
+	if strings.Contains(sql1, "WITH matched AS") {
+		t.Fatalf("unfiltered QueryLongTail must not materialize doubly-referenced matched CTE:\n%s", sql1)
+	}
+	if !strings.Contains(sql1, "FROM library_item_counts") {
+		t.Fatalf("unfiltered QueryLongTail must use O(1) library_item_counts:\n%s", sql1)
+	}
+	if !strings.Contains(sql1, "ci.library_id = $2") || !strings.Contains(sql1, "ci.kind = $3") {
+		t.Fatalf("expected scalar library_id/kind equality for partial index matching:\n%s", sql1)
+	}
+
+	// 2. AllLibraries + single kind, no facets -> O(1) SUM(item_count) and direct page scan.
+	accAll := UserAccess{UserID: 7, AllLibraries: true}
+	sqlAll, _, ok := buildLongTailQuery(accAll, LongTailFilter{
+		Kinds:  []ItemKind{KindMovie},
+		SortBy: SortBySortTitle,
+		Offset: 25000,
+		Limit:  50,
+	})
+	if !ok || strings.Contains(sqlAll, "WITH matched AS") || !strings.Contains(sqlAll, "SUM(item_count) FROM library_item_counts") {
+		t.Fatalf("expected O(1) SUM(item_count) direct scan for AllLibraries browse:\n%s", sqlAll)
+	}
+
+	// 3. With facet filter (Genres) -> falls back to filtered matched CTE.
+	sqlFilt, _, ok := buildLongTailQuery(acc1, LongTailFilter{
+		Kinds:  []ItemKind{KindMovie},
+		Genres: []string{"Sci-Fi"},
+		Limit:  50,
+	})
+	if !ok || !strings.Contains(sqlFilt, "WITH matched AS") || !strings.Contains(sqlFilt, "cm.genres && ") {
+		t.Fatalf("expected filtered matched CTE when Genres filter is active:\n%s", sqlFilt)
+	}
+}
+

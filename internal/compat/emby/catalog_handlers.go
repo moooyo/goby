@@ -1098,6 +1098,29 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Cross-library browse across all authorized libraries.
+	// When the user has exactly one authorized library and no post-filters, route
+	// directly to BrowseLibrary's single-library O(1)-count indexed path.
+	if len(kinds) <= 1 && !listFilter.hasPostFilters() && !access.AllLibraries && len(access.AllowedLibraries) == 1 {
+		var onlyLibID int64
+		for id := range access.AllowedLibraries {
+			onlyLibID = id
+		}
+		var singleKind catalog.ItemKind
+		if len(kinds) == 1 {
+			singleKind = kinds[0]
+		}
+		items, total, err := a.catalog.BrowseLibrary(r.Context(), access, onlyLibID, singleKind, sortBy, desc, startIndex, limit)
+		if err != nil {
+			writeCatalogError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, itemsResultDto{
+			Items:            a.projectItems(r.Context(), access, items, fields),
+			TotalRecordCount: total,
+			StartIndex:       startIndex,
+		})
+		return
+	}
 	if a.catalog.SupportsLongTail() {
 		ltFilter := buildLongTailFilter(0, kinds, listFilter, sortBy, desc, startIndex, limit)
 		items, total, err := a.catalog.QueryLongTail(r.Context(), access, ltFilter)

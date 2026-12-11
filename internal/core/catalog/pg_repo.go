@@ -1717,18 +1717,36 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 
 	userArg := addArg(access.UserID)
 
+	var (
+		libCondForCount  string
+		kindCondForCount string
+	)
 	conds = append(conds, "ci.deleted_at IS NULL")
-	if len(allowedLibs) > 0 {
-		conds = append(conds, fmt.Sprintf("ci.library_id = ANY(%s)", addArg(allowedLibs)))
+	if len(allowedLibs) == 1 {
+		libArg := addArg(allowedLibs[0])
+		conds = append(conds, "ci.library_id = "+libArg)
+		libCondForCount = "library_id = " + libArg
+	} else if len(allowedLibs) > 1 {
+		libArg := addArg(allowedLibs)
+		conds = append(conds, fmt.Sprintf("ci.library_id = ANY(%s)", libArg))
+		libCondForCount = fmt.Sprintf("library_id = ANY(%s)", libArg)
 	}
-	if len(filter.Kinds) > 0 {
+	if len(filter.Kinds) == 1 {
+		kindArg := addArg(string(filter.Kinds[0]))
+		conds = append(conds, "ci.kind = "+kindArg)
+		kindCondForCount = "kind = " + kindArg
+	} else if len(filter.Kinds) > 1 {
 		ks := make([]string, len(filter.Kinds))
 		for i, k := range filter.Kinds {
 			ks[i] = string(k)
 		}
-		conds = append(conds, fmt.Sprintf("ci.kind = ANY(%s)", addArg(ks)))
+		kindArg := addArg(ks)
+		conds = append(conds, fmt.Sprintf("ci.kind = ANY(%s)", kindArg))
+		kindCondForCount = fmt.Sprintf("kind = ANY(%s)", kindArg)
 	}
+	hasFacetOrAccessFilter := false
 	if access.MaxParentalRating != nil {
+		hasFacetOrAccessFilter = true
 		p := addArg(*access.MaxParentalRating)
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 	}
@@ -1736,38 +1754,46 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 	needMetaJoin := false
 	requireMetaRow := false
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
+		hasFacetOrAccessFilter = true
 		needMetaJoin = true
 		p := addArg(blockedTags)
 		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
 	if genres := normalizeBlockedTagsLower(filter.Genres); len(genres) > 0 {
+		hasFacetOrAccessFilter = true
 		needMetaJoin = true
 		requireMetaRow = true
 		p := addArg(genres)
 		conds = append(conds, fmt.Sprintf("cm.genres && %s::text[]", p))
 	}
 	if tags := normalizeBlockedTagsLower(filter.Tags); len(tags) > 0 {
+		hasFacetOrAccessFilter = true
 		needMetaJoin = true
 		requireMetaRow = true
 		p := addArg(tags)
 		conds = append(conds, tagsMatchSQL("cm.tags", p))
 	}
 	if filter.EntityID != 0 {
+		hasFacetOrAccessFilter = true
 		conds = append(conds, fmt.Sprintf(
 			"EXISTS (SELECT 1 FROM item_entities ie WHERE ie.item_id = ci.id AND ie.entity_id = %s)",
 			addArg(filter.EntityID),
 		))
 	}
 	if filter.YearMin != nil {
+		hasFacetOrAccessFilter = true
 		conds = append(conds, fmt.Sprintf("ci.release_year >= %s", addArg(*filter.YearMin)))
 	}
 	if filter.YearMax != nil {
+		hasFacetOrAccessFilter = true
 		conds = append(conds, fmt.Sprintf("ci.release_year <= %s", addArg(*filter.YearMax)))
 	}
 	if len(filter.Years) > 0 {
+		hasFacetOrAccessFilter = true
 		conds = append(conds, fmt.Sprintf("ci.release_year = ANY(%s::smallint[])", addArg(filter.Years)))
 	}
 	if prefix := strings.TrimSpace(filter.NameStartsWith); prefix != "" {
+		hasFacetOrAccessFilter = true
 		if prefix == "#" {
 			conds = append(conds, `COALESCE(NULLIF(btrim(ci.sort_title), ''), btrim(ci.title)) ~ '^[^[:alpha:]]'`)
 		} else {
@@ -1776,6 +1802,7 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		}
 	}
 	if filter.Codec != "" || filter.MinHeight > 0 || filter.MaxHeight > 0 {
+		hasFacetOrAccessFilter = true
 		var streamConds []string
 		streamConds = append(streamConds, "ms.kind = 'video'")
 		if filter.Codec != "" {
@@ -1808,6 +1835,7 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 
 	needUserJoin := false
 	if filter.Watched != nil {
+		hasFacetOrAccessFilter = true
 		needUserJoin = true
 		if *filter.Watched {
 			conds = append(conds, "COALESCE(uis.watched, FALSE) = TRUE")
@@ -1816,6 +1844,7 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		}
 	}
 	if filter.Favorite != nil {
+		hasFacetOrAccessFilter = true
 		needUserJoin = true
 		if *filter.Favorite {
 			conds = append(conds, "COALESCE(uis.favorite, FALSE) = TRUE")
@@ -1844,6 +1873,48 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 	limitArg := addArg(filter.Limit)
 	offsetArg := addArg(filter.Offset)
 	orderSQL := buildOrderByClause(filter.SortBy, filter.Desc)
+
+	// Fast path when no facet or per-user access filter restricts the result set:
+	// read total_count in O(1) from trigger-maintained library_item_counts and query
+	// catalog_items directly inside page (avoiding a doubly-referenced matched CTE)
+	// so PostgreSQL 17 walks partial sort indexes and stops after LIMIT + OFFSET rows.
+	if !hasFacetOrAccessFilter {
+		var countPreds []string
+		if libCondForCount != "" {
+			countPreds = append(countPreds, libCondForCount)
+		}
+		if kindCondForCount != "" {
+			countPreds = append(countPreds, kindCondForCount)
+		}
+		var countedSQL string
+		if len(allowedLibs) == 1 && len(filter.Kinds) == 1 {
+			countedSQL = fmt.Sprintf(
+				`counted AS (SELECT COALESCE((SELECT item_count FROM library_item_counts WHERE %s), 0)::int AS total_count)`,
+				strings.Join(countPreds, " AND "),
+			)
+		} else if len(countPreds) > 0 {
+			countedSQL = fmt.Sprintf(
+				`counted AS (SELECT COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE %s), 0)::int AS total_count)`,
+				strings.Join(countPreds, " AND "),
+			)
+		} else {
+			countedSQL = `counted AS (SELECT COALESCE((SELECT SUM(item_count) FROM library_item_counts), 0)::int AS total_count)`
+		}
+		selectSQL := fmt.Sprintf(`
+			WITH %s,
+			page AS (
+				SELECT ci.id, ROW_NUMBER() OVER (ORDER BY %s) AS rn
+				FROM catalog_items ci
+				WHERE %s
+				ORDER BY %s
+				LIMIT %s OFFSET %s
+			),
+			%s
+			%s`,
+			countedSQL, orderSQL, whereSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
+			buildCountedPageWithUserTail(userArg, access.UserID > 0))
+		return selectSQL, args, true
+	}
 
 	selectSQL := fmt.Sprintf(`
 		WITH matched AS (
