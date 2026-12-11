@@ -4861,6 +4861,72 @@ func TestSchedulerAcquireSlotWakesImmediatelyOnCacheFill(t *testing.T) {
 	}
 }
 
+func TestSchedulerRetriesTransientRunnerPoolBusy(t *testing.T) {
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	var calls atomic.Int32
+	runner := &fnRunner{fn: func(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
+		if calls.Add(1) <= 2 {
+			return ErrPoolBusy
+		}
+		if err := emit(-1, []byte("init")); err != nil {
+			return err
+		}
+		return emit(req.SegmentIndex, []byte(fmt.Sprintf("seg-%d", req.SegmentIndex)))
+	}}
+
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots: 2,
+		QueueTimeout: 2 * time.Second,
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	got, err := sched.FetchSegment(context.Background(), SegmentRequest{
+		SessionID:      7001,
+		AssetID:        507,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "video",
+		SegmentIndex:   10,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	})
+	if err != nil || string(got) != "seg-10" {
+		t.Fatalf("FetchSegment after transient ErrPoolBusy = (%q, %v), want seg-10", string(got), err)
+	}
+	if c := calls.Load(); c != 3 {
+		t.Fatalf("expected 3 runner attempts (2 transient busy + 1 success), got %d", c)
+	}
+}
+
+func TestWorkerRegistrySelectCandidatesReturnsErrPoolBusyWhenAllBusyCooled(t *testing.T) {
+	ctx := context.Background()
+	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, time.Minute)
+	defer reg.Close()
+
+	if err := reg.Heartbeat(ctx, WorkerRecord{
+		WorkerID:     "w-busy-1",
+		AdvertiseURL: "http://127.0.0.1:8098",
+		Capabilities: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		EncodeSlots:  4,
+		FreeSlots:    4,
+	}); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+
+	reg.MarkWorkerBusy("w-busy-1", time.Second)
+	if _, err := reg.SelectCandidates(ctx, CapabilityRequirement{}); !errors.Is(err, ErrPoolBusy) {
+		t.Fatalf("SelectCandidates when all matching workers busy-cooled = %v, want ErrPoolBusy", err)
+	}
+}
+
 
 
 

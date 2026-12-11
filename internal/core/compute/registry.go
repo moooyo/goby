@@ -23,7 +23,7 @@ const (
 	defaultWorkerStaleTTL     = 45 * time.Second
 	defaultWorkerCacheTTL     = 15 * time.Second
 	defaultWorkerUnhealthyTTL = 15 * time.Second
-	defaultWorkerBusyTTL      = 500 * time.Millisecond
+	defaultWorkerBusyTTL      = 150 * time.Millisecond
 	maxWorkerCacheEntries     = 1024
 )
 
@@ -661,20 +661,28 @@ func (r *WorkerRegistry) SelectCandidates(ctx context.Context, req CapabilityReq
 		score int
 	}
 	candidates := make([]scored, 0, len(workers))
+	sawBusyMatch := false
 	for _, w := range workers {
 		if w.Draining || (w.EncodeSlots <= 0 && w.FreeSlots <= 0) {
 			continue
 		}
-		if r.isBackedOff(w.WorkerID, now) || r.isBusy(w.WorkerID, now) {
+		if r.isBackedOff(w.WorkerID, now) {
 			continue
 		}
 		ok, score := evaluateWorkerMatch(w.Capabilities, req)
 		if !ok {
 			continue
 		}
+		if r.isBusy(w.WorkerID, now) {
+			sawBusyMatch = true
+			continue
+		}
 		candidates = append(candidates, scored{rec: w, score: score})
 	}
 	if len(candidates) == 0 {
+		if sawBusyMatch {
+			return nil, ErrPoolBusy
+		}
 		return nil, ErrNoMatchingWorker
 	}
 

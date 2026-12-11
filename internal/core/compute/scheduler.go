@@ -509,6 +509,7 @@ type Scheduler struct {
 	wg sync.WaitGroup
 
 	ephemeralSeq    atomic.Uint64
+	fgWaiters       atomic.Int64
 	cacheHits       atomic.Int64
 	coalescedWaits  atomic.Int64
 	preemptions     atomic.Int64
@@ -656,7 +657,11 @@ func (s *Scheduler) StreamSegment(
 		return true, len(data), nil
 	}
 
-	var checkedEvictedStream *activeStream
+	var (
+		checkedEvictedStream *activeStream
+		busyDeadline         time.Time
+		busyBackoff          = 25 * time.Millisecond
+	)
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, 0, err
@@ -1105,6 +1110,34 @@ func (s *Scheduler) StreamSegment(
 		wrote, ok, waitErr := s.streamFromActive(ctx, st, key, writeChunk)
 		if ok {
 			return false, wrote, nil
+		}
+		if wrote == 0 && errors.Is(waitErr, ErrPoolBusy) {
+			if busyDeadline.IsZero() {
+				busyDeadline = time.Now().Add(s.cfg.QueueTimeout)
+			}
+			if remaining := time.Until(busyDeadline); remaining > 0 {
+				wait := min(busyBackoff, remaining)
+				notifyCh := s.cacheNotifyCh()
+				timer := time.NewTimer(wait)
+				select {
+				case <-notifyCh:
+					timer.Stop()
+				case <-timer.C:
+				case <-myGenCh:
+					timer.Stop()
+					return false, 0, ErrPreempted
+				case <-ctx.Done():
+					timer.Stop()
+					return false, 0, ctx.Err()
+				case <-s.baseCtx.Done():
+					timer.Stop()
+					return false, 0, ErrSchedulerClosed
+				}
+				if busyBackoff < 150*time.Millisecond {
+					busyBackoff *= 2
+				}
+				continue
+			}
 		}
 		if waitErr != nil {
 			return false, wrote, waitErr
@@ -1877,8 +1910,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 			s.wg.Done()
 		}()
 
-		acquired, err := s.acquireSlot(pfCtx, nil)
-		if !acquired || err != nil {
+		if !s.acquirePrefetchSlot() {
 			s.mu.Lock()
 			if curBT := s.sessionBatches[k]; curBT != nil && curBT.prefetchedStart == nextStart {
 				curBT.prefetchedStart = -1
@@ -2160,6 +2192,9 @@ func (s *Scheduler) acquireSlotForSegment(
 	default:
 	}
 
+	s.fgWaiters.Add(1)
+	defer s.fgWaiters.Add(-1)
+
 	timer := time.NewTimer(s.cfg.QueueTimeout)
 	defer timer.Stop()
 
@@ -2193,6 +2228,22 @@ func (s *Scheduler) acquireSlotForSegment(
 			s.poolBusyRejects.Add(1)
 			return nil, false, false, ErrPoolBusy
 		}
+	}
+}
+
+func (s *Scheduler) acquirePrefetchSlot() bool {
+	if s.fgWaiters.Load() > 0 {
+		return false
+	}
+	select {
+	case s.poolSem <- struct{}{}:
+		if s.fgWaiters.Load() > 0 {
+			<-s.poolSem
+			return false
+		}
+		return true
+	default:
+		return false
 	}
 }
 
