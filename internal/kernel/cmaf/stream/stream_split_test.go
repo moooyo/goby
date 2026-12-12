@@ -11,6 +11,47 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 )
 
+const (
+	tfhdFlagDefaultBaseIsMoof uint32 = 0x020000
+	sampleFlagSync            uint32 = 0x02000000
+	sampleFlagNonSync         uint32 = 0x01010000
+)
+
+type testBoxWriter struct {
+	buf []byte
+}
+
+func newTestBoxWriter(capHint int) *testBoxWriter { return &testBoxWriter{buf: make([]byte, 0, capHint)} }
+func (w *testBoxWriter) bytes() []byte            { return w.buf }
+func (w *testBoxWriter) u8(v uint8)               { w.buf = append(w.buf, v) }
+func (w *testBoxWriter) u24(v uint32)             { w.buf = append(w.buf, byte(v>>16), byte(v>>8), byte(v)) }
+func (w *testBoxWriter) u32(v uint32)             { w.buf = binary.BigEndian.AppendUint32(w.buf, v) }
+func (w *testBoxWriter) u64(v uint64)             { w.buf = binary.BigEndian.AppendUint64(w.buf, v) }
+
+func (w *testBoxWriter) zeros(n int) {
+	if n > 0 {
+		w.buf = append(w.buf, make([]byte, n)...)
+	}
+}
+
+func (w *testBoxWriter) beginBox(typ string) int {
+	start := len(w.buf)
+	w.u32(0)
+	w.buf = append(w.buf, typ[0], typ[1], typ[2], typ[3])
+	return start
+}
+
+func (w *testBoxWriter) beginFullBox(typ string, version uint8, flags uint32) int {
+	start := w.beginBox(typ)
+	w.u8(version)
+	w.u24(flags)
+	return start
+}
+
+func (w *testBoxWriter) endBox(start int) {
+	binary.BigEndian.PutUint32(w.buf[start:start+4], uint32(len(w.buf)-start))
+}
+
 func sampleAVCC(nalLenSize int) []byte {
 	sps := []byte{0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40}
 	pps := []byte{0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0}
@@ -198,7 +239,7 @@ func TestStreamSplitterDefaultSampleDurationFromTrexAndTFHD(t *testing.T) {
 	}
 
 	buildMoofWithoutPerSampleDur := func(seq uint32, tfdtV0 bool, baseDTS uint64, overrideTFHDDur uint32, sampleCount uint32, firstSync bool) []byte {
-		w := newBoxWriter(256)
+		w := newTestBoxWriter(256)
 		moof := w.beginBox("moof")
 		mfhd := w.beginFullBox("mfhd", 0, 0)
 		w.u32(seq)
@@ -507,434 +548,6 @@ func TestStreamSplitterErrorsAndSizeCaps(t *testing.T) {
 	})
 }
 
-type inspectedTraf struct {
-	trackID     uint32
-	tfdtVersion uint8
-	tfdtSize    int
-	baseDTS     uint64
-	dataOffsets []int32
-}
-
-type inspectedFrag struct {
-	seq       uint32
-	moofStart int
-	moofSize  int
-	mdatStart int
-	mdatData  []byte
-	trafs     []inspectedTraf
-	topTypes  []string
-}
-
-func inspectFragment(t *testing.T, raw []byte) inspectedFrag {
-	t.Helper()
-	var res inspectedFrag
-	pos := 0
-	for pos < len(raw) {
-		typ, boxRaw, hdrLen, nextPos, err := nextRawBox(raw, pos)
-		if err != nil {
-			t.Fatalf("inspectFragment top box at %d: %v", pos, err)
-		}
-		res.topTypes = append(res.topTypes, typ)
-		switch typ {
-		case "moof":
-			res.moofStart = pos
-			res.moofSize = len(boxRaw)
-			mpos := hdrLen
-			for mpos < len(boxRaw) {
-				mtyp, mraw, mhdr, mnext, err := nextRawBox(boxRaw, mpos)
-				if err != nil {
-					t.Fatalf("inspectFragment moof child at %d: %v", mpos, err)
-				}
-				mpayload := mraw[mhdr:]
-				switch mtyp {
-				case "mfhd":
-					res.seq = binary.BigEndian.Uint32(mpayload[4:8])
-				case "traf":
-					var tr inspectedTraf
-					tpos := mhdr
-					for tpos < len(mraw) {
-						ttyp, traw, thdr, tnext, err := nextRawBox(mraw, tpos)
-						if err != nil {
-							t.Fatalf("inspectFragment traf child at %d: %v", tpos, err)
-						}
-						tpayload := traw[thdr:]
-						switch ttyp {
-						case "tfhd":
-							tr.trackID = binary.BigEndian.Uint32(tpayload[4:8])
-						case "tfdt":
-							tr.tfdtVersion = tpayload[0]
-							tr.tfdtSize = len(traw)
-							bdt, err := parseTFDT(tpayload)
-							if err != nil {
-								t.Fatalf("parseTFDT: %v", err)
-							}
-							tr.baseDTS = bdt
-						case "trun":
-							flags := uint32(tpayload[1])<<16 | uint32(tpayload[2])<<8 | uint32(tpayload[3])
-							if flags&trunFlagDataOffsetPresent != 0 {
-								tr.dataOffsets = append(tr.dataOffsets, int32(binary.BigEndian.Uint32(tpayload[8:12])))
-							}
-						}
-						tpos = tnext
-					}
-					res.trafs = append(res.trafs, tr)
-				}
-				mpos = mnext
-			}
-		case "mdat":
-			res.mdatStart = pos
-			res.mdatData = append([]byte(nil), boxRaw[hdrLen:]...)
-		}
-		pos = nextPos
-	}
-	return res
-}
-
-func buildMultiTrackV0Fragment(seq uint32, videoBaseDTS, audioBaseDTS uint32, videoPayload, audioPayload []byte) []byte {
-	w := newBoxWriter(512)
-
-	// Prefix styp to verify top-level boxes before moof are preserved cleanly.
-	styp := w.beginBox("styp")
-	w.fourCC("msdh")
-	w.u32(0)
-	w.fourCC("cmfc")
-	w.endBox(styp)
-
-	moofStart := w.beginBox("moof")
-	mfhd := w.beginFullBox("mfhd", 0, 0)
-	w.u32(seq)
-	w.endBox(mfhd)
-
-	// Track 1: Video (tfdt v0, trun with data_offset)
-	traf1 := w.beginBox("traf")
-	tfhd1 := w.beginFullBox("tfhd", 0, tfhdFlagDefaultBaseIsMoof|tfhdFlagDefaultSampleFlagsPresent)
-	w.u32(1)
-	w.u32(sampleFlagSync)
-	w.endBox(tfhd1)
-	tfdt1 := w.beginFullBox("tfdt", 0, 0)
-	w.u32(videoBaseDTS)
-	w.endBox(tfdt1)
-	trun1 := w.beginFullBox("trun", 0, trunFlagDataOffsetPresent|trunFlagSampleDurationPresent|trunFlagSampleSizePresent)
-	w.u32(1)
-	vDataOffPos := w.len()
-	w.i32(0)
-	w.u32(360000) // 4s at 90kHz
-	w.u32(uint32(len(videoPayload)))
-	w.endBox(trun1)
-	w.endBox(traf1)
-
-	// Track 2: Audio (tfdt v0, trun with data_offset)
-	traf2 := w.beginBox("traf")
-	tfhd2 := w.beginFullBox("tfhd", 0, tfhdFlagDefaultBaseIsMoof|tfhdFlagDefaultSampleFlagsPresent)
-	w.u32(2)
-	w.u32(sampleFlagSync)
-	w.endBox(tfhd2)
-	tfdt2 := w.beginFullBox("tfdt", 0, 0)
-	w.u32(audioBaseDTS)
-	w.endBox(tfdt2)
-	trun2 := w.beginFullBox("trun", 0, trunFlagDataOffsetPresent|trunFlagSampleDurationPresent|trunFlagSampleSizePresent)
-	w.u32(1)
-	aDataOffPos := w.len()
-	w.i32(0)
-	w.u32(192000) // 4s at 48kHz
-	w.u32(uint32(len(audioPayload)))
-	w.endBox(trun2)
-	w.endBox(traf2)
-
-	w.endBox(moofStart)
-
-	mdat := w.beginBox("mdat")
-	vPayloadPos := w.len()
-	w.raw(videoPayload)
-	aPayloadPos := w.len()
-	w.raw(audioPayload)
-	w.endBox(mdat)
-
-	w.patchI32(vDataOffPos, int32(vPayloadPos-moofStart))
-	w.patchI32(aDataOffPos, int32(aPayloadPos-moofStart))
-	return w.bytes()
-}
-
-func TestRebaseFragmentTimingV0PromotionAndMultiTrack(t *testing.T) {
-	videoPayload := []byte{0x00, 0x00, 0x00, 0x04, 0x65, 0x11, 0x22, 0x33}
-	audioPayload := []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
-	orig := buildMultiTrackV0Fragment(1, 0, 0, videoPayload, audioPayload)
-	before := inspectFragment(t, orig)
-
-	timescales := map[uint32]uint32{1: 90000, 2: 48000}
-	// Shift by +60,000 ms (60s) and rewrite sequence to 16.
-	rebased, err := RebaseFragmentTiming(orig, 16, timescales, 60_000)
-	if err != nil {
-		t.Fatalf("RebaseFragmentTiming: %v", err)
-	}
-	after := inspectFragment(t, rebased)
-
-	if after.seq != 16 {
-		t.Fatalf("mfhd.sequence_number = %d, want 16", after.seq)
-	}
-	if len(after.topTypes) != 3 || after.topTypes[0] != "styp" || after.topTypes[1] != "moof" || after.topTypes[2] != "mdat" {
-		t.Fatalf("unexpected top-level boxes: %v", after.topTypes)
-	}
-	// Two v0 tfdt boxes promoted to v1 -> moof grows by +8 bytes total.
-	if growth := after.moofSize - before.moofSize; growth != 8 {
-		t.Fatalf("moof growth = %d, want 8", growth)
-	}
-	if !bytes.Equal(after.mdatData, before.mdatData) {
-		t.Fatalf("mdat payload was mutated")
-	}
-	if len(after.trafs) != 2 {
-		t.Fatalf("traf count = %d, want 2", len(after.trafs))
-	}
-
-	// Track 1 (video 90kHz): 60s = 5,400,000 ticks, promoted to v1 (20 bytes).
-	vTraf := after.trafs[0]
-	if vTraf.trackID != 1 || vTraf.tfdtVersion != 1 || vTraf.tfdtSize != 20 || vTraf.baseDTS != 5_400_000 {
-		t.Fatalf("unexpected rebased video traf: %+v", vTraf)
-	}
-	if vTraf.dataOffsets[0] != before.trafs[0].dataOffsets[0]+8 {
-		t.Fatalf("video trun.data_offset = %d, want %d", vTraf.dataOffsets[0], before.trafs[0].dataOffsets[0]+8)
-	}
-	gotVideoBytes := rebased[after.moofStart+int(vTraf.dataOffsets[0]) : after.moofStart+int(vTraf.dataOffsets[0])+len(videoPayload)]
-	if !bytes.Equal(gotVideoBytes, videoPayload) {
-		t.Fatalf("rebased video trun.data_offset points to %x, want %x", gotVideoBytes, videoPayload)
-	}
-
-	// Track 2 (audio 48kHz): 60s = 2,880,000 ticks, promoted to v1 (20 bytes).
-	aTraf := after.trafs[1]
-	if aTraf.trackID != 2 || aTraf.tfdtVersion != 1 || aTraf.tfdtSize != 20 || aTraf.baseDTS != 2_880_000 {
-		t.Fatalf("unexpected rebased audio traf: %+v", aTraf)
-	}
-	if aTraf.dataOffsets[0] != before.trafs[1].dataOffsets[0]+8 {
-		t.Fatalf("audio trun.data_offset = %d, want %d", aTraf.dataOffsets[0], before.trafs[1].dataOffsets[0]+8)
-	}
-	gotAudioBytes := rebased[after.moofStart+int(aTraf.dataOffsets[0]) : after.moofStart+int(aTraf.dataOffsets[0])+len(audioPayload)]
-	if !bytes.Equal(gotAudioBytes, audioPayload) {
-		t.Fatalf("rebased audio trun.data_offset points to %x, want %x", gotAudioBytes, audioPayload)
-	}
-
-	// Negative delta clamps to 0 without underflow.
-	clamped, err := RebaseFragmentTiming(rebased, 0, timescales, -90_000)
-	if err != nil {
-		t.Fatalf("RebaseFragmentTiming negative clamp: %v", err)
-	}
-	clampedInfo := inspectFragment(t, clamped)
-	if clampedInfo.seq != 16 {
-		t.Fatalf("seq=0 should preserve existing sequence 16, got %d", clampedInfo.seq)
-	}
-	if clampedInfo.trafs[0].baseDTS != 0 || clampedInfo.trafs[1].baseDTS != 0 {
-		t.Fatalf("negative delta must clamp baseDTS to 0, got video=%d audio=%d",
-			clampedInfo.trafs[0].baseDTS, clampedInfo.trafs[1].baseDTS)
-	}
-}
-
-func TestRebaseFragmentTimingV1InPlaceAndSequenceRewrite(t *testing.T) {
-	seg, err := cmaf.BuildMediaSegment(1, []cmaf.SegmentTrack{
-		{
-			TrackID:             1,
-			Codec:               cmaf.CodecH264,
-			BaseMediaDecodeTime: 90_000,
-			Samples: []cmaf.Sample{
-				{Data: []byte{0x00, 0x00, 0x00, 0x02, 0x65, 0x88}, Duration: 3000, IsSync: true},
-			},
-		},
-		{
-			TrackID:             2,
-			Codec:               cmaf.CodecAAC,
-			BaseMediaDecodeTime: 48_000,
-			Samples: []cmaf.Sample{
-				{Data: []byte{0xde, 0xad, 0xbe, 0xef}, Duration: 1024, IsSync: true},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("BuildMediaSegment: %v", err)
-	}
-	before := inspectFragment(t, seg)
-	timescales := map[uint32]uint32{1: 90000, 2: 48000}
-
-	rebased, err := RebaseFragmentTiming(seg, 42, timescales, 120_000)
-	if err != nil {
-		t.Fatalf("RebaseFragmentTiming v1: %v", err)
-	}
-	after := inspectFragment(t, rebased)
-
-	if len(rebased) != len(seg) || after.moofSize != before.moofSize {
-		t.Fatalf("v1 tfdt rebase must not change size: before=%d after=%d", len(seg), len(rebased))
-	}
-	if after.seq != 42 {
-		t.Fatalf("seq = %d, want 42", after.seq)
-	}
-	if after.trafs[0].baseDTS != 90_000+120*90_000 {
-		t.Fatalf("video baseDTS = %d, want %d", after.trafs[0].baseDTS, 90_000+120*90_000)
-	}
-	if after.trafs[1].baseDTS != 48_000+120*48_000 {
-		t.Fatalf("audio baseDTS = %d, want %d", after.trafs[1].baseDTS, 48_000+120*48_000)
-	}
-	if after.trafs[0].dataOffsets[0] != before.trafs[0].dataOffsets[0] || after.trafs[1].dataOffsets[0] != before.trafs[1].dataOffsets[0] {
-		t.Fatalf("v1 in-place rebase must keep trun.data_offset unchanged")
-	}
-	if !bytes.Equal(after.mdatData, before.mdatData) {
-		t.Fatalf("mdat payload changed")
-	}
-}
-
-func TestStreamSplitterIdempotentAnchorRebasingAndStartSequence(t *testing.T) {
-	initBytes, err := cmaf.BuildInitSegment([]cmaf.TrackConfig{
-		{
-			TrackID:     1,
-			Codec:       cmaf.CodecH264,
-			Timescale:   90000,
-			Width:       1280,
-			Height:      720,
-			CodecConfig: sampleAVCC(4),
-		},
-		{
-			TrackID:     2,
-			Codec:       cmaf.CodecAAC,
-			Timescale:   48000,
-			SampleRate:  48000,
-			Channels:    2,
-			CodecConfig: sampleAACASC(2, 3, 2),
-		},
-	})
-	if err != nil {
-		t.Fatalf("BuildInitSegment: %v", err)
-	}
-
-	videoPayload := []byte{0x00, 0x00, 0x00, 0x02, 0x65, 0x01}
-	audioPayload := []byte{0x11, 0x22, 0x33, 0x44}
-
-	t.Run("shifts_tfdt_when_stream_starts_at_zero", func(t *testing.T) {
-		var stream bytes.Buffer
-		stream.Write(initBytes)
-		// FFmpeg ignored offset and started at t=0s and t=4s with v0 tfdt.
-		stream.Write(buildMultiTrackV0Fragment(1, 0, 0, videoPayload, audioPayload))
-		stream.Write(buildMultiTrackV0Fragment(2, 360_000, 192_000, videoPayload, audioPayload))
-
-		splitter := NewStreamSplitter(&stream, StreamSplitOptions{
-			AnchorStartMS: 60_000,
-			StartSequence: 16,
-		})
-		if _, err := splitter.ReadInit(); err != nil {
-			t.Fatalf("ReadInit: %v", err)
-		}
-
-		f1, err := splitter.NextFragment()
-		if err != nil {
-			t.Fatalf("NextFragment[1]: %v", err)
-		}
-		if f1.Sequence != 16 || f1.BaseDecodeTime != 5_400_000 {
-			t.Fatalf("frag 1 got seq=%d bdt=%d, want seq=16 bdt=5400000", f1.Sequence, f1.BaseDecodeTime)
-		}
-		info1 := inspectFragment(t, f1.Bytes)
-		if info1.seq != 16 || info1.trafs[0].baseDTS != 5_400_000 || info1.trafs[1].baseDTS != 2_880_000 {
-			t.Fatalf("frag 1 bytes mismatch: %+v", info1)
-		}
-
-		f2, err := splitter.NextFragment()
-		if err != nil {
-			t.Fatalf("NextFragment[2]: %v", err)
-		}
-		if f2.Sequence != 17 || f2.BaseDecodeTime != 5_760_000 {
-			t.Fatalf("frag 2 got seq=%d bdt=%d, want seq=17 bdt=5760000", f2.Sequence, f2.BaseDecodeTime)
-		}
-		info2 := inspectFragment(t, f2.Bytes)
-		if info2.seq != 17 || info2.trafs[0].baseDTS != 5_760_000 || info2.trafs[1].baseDTS != 3_072_000 {
-			t.Fatalf("frag 2 bytes mismatch: %+v", info2)
-		}
-	})
-
-	t.Run("noop_when_stream_already_anchored_within_20ms", func(t *testing.T) {
-		var stream bytes.Buffer
-		stream.Write(initBytes)
-		// FFmpeg already honored -output_ts_offset (+10ms jitter from 60,000ms: within 20ms deadband).
-		frag1 := buildMultiTrackV0Fragment(1, 5_400_900, 2_880_480, videoPayload, audioPayload)
-		frag2 := buildMultiTrackV0Fragment(2, 5_760_900, 3_072_480, videoPayload, audioPayload)
-		stream.Write(frag1)
-		stream.Write(frag2)
-
-		splitter := NewStreamSplitter(&stream, StreamSplitOptions{
-			AnchorStartMS: 60_000,
-			StartSequence: 16,
-		})
-		if _, err := splitter.ReadInit(); err != nil {
-			t.Fatalf("ReadInit: %v", err)
-		}
-
-		f1, err := splitter.NextFragment()
-		if err != nil {
-			t.Fatalf("NextFragment[1]: %v", err)
-		}
-		if f1.Sequence != 16 || f1.BaseDecodeTime != 5_400_900 {
-			t.Fatalf("frag 1 must not double-offset: seq=%d bdt=%d", f1.Sequence, f1.BaseDecodeTime)
-		}
-		info1 := inspectFragment(t, f1.Bytes)
-		if info1.seq != 16 || info1.trafs[0].baseDTS != 5_400_900 || info1.trafs[1].baseDTS != 2_880_480 {
-			t.Fatalf("frag 1 bytes double-offset or wrong seq: %+v", info1)
-		}
-
-		f2, err := splitter.NextFragment()
-		if err != nil {
-			t.Fatalf("NextFragment[2]: %v", err)
-		}
-		if f2.Sequence != 17 || f2.BaseDecodeTime != 5_760_900 {
-			t.Fatalf("frag 2 must not double-offset: seq=%d bdt=%d", f2.Sequence, f2.BaseDecodeTime)
-		}
-		info2 := inspectFragment(t, f2.Bytes)
-		if info2.seq != 17 || info2.trafs[0].baseDTS != 5_760_900 || info2.trafs[1].baseDTS != 3_072_480 {
-			t.Fatalf("frag 2 bytes double-offset or wrong seq: %+v", info2)
-		}
-	})
-
-	t.Run("rebases_60ms_drift_to_exact_anchor", func(t *testing.T) {
-		for _, tc := range []struct {
-			name        string
-			vStartTicks uint32
-			aStartTicks uint32
-		}{
-			// +60ms drift from 60,000ms (60,060ms)
-			{"positive_60ms_drift", 5_405_400, 2_882_880},
-			// -60ms drift from 60,000ms (59,940ms)
-			{"negative_60ms_drift", 5_394_600, 2_877_120},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				var stream bytes.Buffer
-				stream.Write(initBytes)
-				stream.Write(buildMultiTrackV0Fragment(1, tc.vStartTicks, tc.aStartTicks, videoPayload, audioPayload))
-				stream.Write(buildMultiTrackV0Fragment(2, tc.vStartTicks+360_000, tc.aStartTicks+192_000, videoPayload, audioPayload))
-
-				splitter := NewStreamSplitter(&stream, StreamSplitOptions{
-					AnchorStartMS: 60_000,
-					StartSequence: 16,
-				})
-				f1, err := splitter.NextFragment()
-				if err != nil {
-					t.Fatalf("NextFragment[1]: %v", err)
-				}
-				if f1.Sequence != 16 || f1.BaseDecodeTime != 5_400_000 {
-					t.Fatalf("frag 1 got seq=%d bdt=%d, want seq=16 bdt=5400000", f1.Sequence, f1.BaseDecodeTime)
-				}
-				info1 := inspectFragment(t, f1.Bytes)
-				if info1.trafs[0].baseDTS != 5_400_000 || info1.trafs[1].baseDTS != 2_880_000 {
-					t.Fatalf("frag 1 bytes not rebased accurately: %+v", info1)
-				}
-
-				f2, err := splitter.NextFragment()
-				if err != nil {
-					t.Fatalf("NextFragment[2]: %v", err)
-				}
-				if f2.Sequence != 17 || f2.BaseDecodeTime != 5_760_000 {
-					t.Fatalf("frag 2 got seq=%d bdt=%d, want seq=17 bdt=5760000", f2.Sequence, f2.BaseDecodeTime)
-				}
-				info2 := inspectFragment(t, f2.Bytes)
-				if info2.trafs[0].baseDTS != 5_760_000 || info2.trafs[1].baseDTS != 3_072_000 {
-					t.Fatalf("frag 2 bytes not rebased accurately: %+v", info2)
-				}
-			})
-		}
-	})
-}
-
 func TestSegmentChunkerMultiFragment4sGrid(t *testing.T) {
 	tracks := []cmaf.TrackConfig{
 		{
@@ -959,7 +572,7 @@ func TestSegmentChunkerMultiFragment4sGrid(t *testing.T) {
 		t.Fatalf("BuildInitSegment: %v", err)
 	}
 
-	build500msChunk := func(rawSeq uint32, chunkIdx int, keyframe bool) []byte {
+	build500msChunk := func(rawSeq uint32, anchorStartMS int64, chunkIdx int, keyframe bool) []byte {
 		// 15 frames @ 30fps (3000 ticks @ 90kHz) = 45,000 ticks = 500ms.
 		vSamples := make([]cmaf.Sample, 15)
 		for i := range vSamples {
@@ -978,8 +591,8 @@ func TestSegmentChunkerMultiFragment4sGrid(t *testing.T) {
 			}
 		}
 		segBytes, err := cmaf.BuildMediaSegment(rawSeq, []cmaf.SegmentTrack{
-			{TrackID: 1, Codec: cmaf.CodecH264, BaseMediaDecodeTime: uint64(chunkIdx) * 45000, Samples: vSamples},
-			{TrackID: 2, Codec: cmaf.CodecAAC, BaseMediaDecodeTime: uint64(chunkIdx) * 24000, Samples: aSamples},
+			{TrackID: 1, Codec: cmaf.CodecH264, BaseMediaDecodeTime: uint64(anchorStartMS)*90 + uint64(chunkIdx)*45000, Samples: vSamples},
+			{TrackID: 2, Codec: cmaf.CodecAAC, BaseMediaDecodeTime: uint64(anchorStartMS)*48 + uint64(chunkIdx)*24000, Samples: aSamples},
 		})
 		if err != nil {
 			t.Fatalf("cmaf.BuildMediaSegment(%d): %v", rawSeq, err)
@@ -988,22 +601,18 @@ func TestSegmentChunkerMultiFragment4sGrid(t *testing.T) {
 	}
 
 	t.Run("groups_8x500ms_chunks_into_4s_segments_with_monotonic_seq_and_tfdt", func(t *testing.T) {
+		const (
+			startSeg      = 10
+			anchorStartMS = int64(40_000)
+		)
 		var rawStream bytes.Buffer
 		rawStream.Write(initBytes)
 		// 2 x 4.0s segments = 16 x 500ms chunks. Keyframes at chunk 0 and chunk 8.
 		for i := 0; i < 16; i++ {
-			rawStream.Write(build500msChunk(uint32(i+1), i, i%8 == 0))
+			rawStream.Write(build500msChunk(uint32(i+1), anchorStartMS, i, i%8 == 0))
 		}
 
-		const (
-			startSeg      = 10
-			anchorStartMS = int64(40_000)
-			startSeq      = uint32(11)
-		)
-		splitter := NewStreamSplitter(&rawStream, StreamSplitOptions{
-			AnchorStartMS: anchorStartMS,
-			StartSequence: startSeq,
-		})
+		splitter := NewStreamSplitter(&rawStream)
 		gotInit, err := splitter.ReadInit()
 		if err != nil || !bytes.Equal(gotInit, initBytes) {
 			t.Fatalf("ReadInit mismatch: err=%v len=%d", err, len(gotInit))
@@ -1079,8 +688,8 @@ func TestSegmentChunkerMultiFragment4sGrid(t *testing.T) {
 	t.Run("non_chunked_mode_emits_each_fragment_as_final_segment", func(t *testing.T) {
 		var rawStream bytes.Buffer
 		rawStream.Write(initBytes)
-		rawStream.Write(build500msChunk(1, 0, true))
-		rawStream.Write(build500msChunk(2, 1, true))
+		rawStream.Write(build500msChunk(1, 0, 0, true))
+		rawStream.Write(build500msChunk(2, 0, 1, true))
 
 		splitter := NewStreamSplitter(&rawStream)
 		if _, err := splitter.ReadInit(); err != nil {

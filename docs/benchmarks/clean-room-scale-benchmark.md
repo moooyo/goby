@@ -290,6 +290,37 @@ Verified on `homelab-pve` (`/dev/dri/renderD128`, render GID `993`, hardened `--
 - **4K HDR10 (PQ) Vulkan `libplacebo` → 1080p SDR (`4s` grid, same-stream `StreamKey`)**: med **`150 ms`** (**`min 42 ms`**, `avg 131 ms`, **`3.07×` vs cold CLI `461 ms`** / **`2.69×` vs warm CLI `404 ms`**).
 - **4K HDR10 (PQ) (`2s` short grid, same-stream `StreamKey`)**: med **`149 ms`** (**`min 42 ms`**, **`3.10×` vs cold CLI**).
 
+---
 
+## 11. Tantivy Search, PG17 Schema Diet, Go NextUp Rollups & End-to-End `mediaframe.v1` Delivery (2026-12)
 
+Measured on `test-env` (`12` x86_64 CPU cores, real `postgres:17-alpine`, local `ext4` synthetic fixtures only, **zero NAS access**) after landing Tantivy search, PG17 schema diet, Go-maintained NextUp rollups, and end-to-end `mediaframe.v1` delivery.
 
+### 11A. Tantivy 10k-Item Search vs. PG17 & Schema Diet Invariants
+
+Verified via `TestPG17Tantivy10kLatencyComparison` and `TestPG17GoMaintainedNextUpRollups` (Tantivy 10k-item cold index build: **`171 ms`**; PG17 schema invariants: `playstate_triggers=0`, `legacy_search_tables=0`, `has_search_seq=1`):
+
+| Workload (`10,000` items, real `postgres:17-alpine`) | PG17 SQL | **Tantivy + Hydrate** | Speedup |
+| --- | ---: | ---: | ---: |
+| **Multi-facet + RBAC + Unwatched + Deep Page** (`total=1,485`) | `4.85 ms` | **`1.53 ms`** | **`3.2×`** |
+| **4-Char CJK + RBAC Search** | `6.40 ms` | **`1.07 ms`** | **`6.0×`** |
+
+### 11B. Native `mediaframe.v1` Streaming, Continuous Scrub & Warm Playback (`test-env`, Software x264)
+
+Measured on `/media/v1/assets/{assetId}/stream` with 720p MKV software x264 fixtures (`GOBY_WARM_POOL_SIZE=4` for concurrent seek):
+
+| Workload (`test-env`, software x264, `0` errors) | Measured Result | Footprint / Notes |
+| --- | ---: | --- |
+| **Cold TTFS: Legacy HLS vs. Native `mediaframe.v1`** | `70.0 ms` (`4` RTTs) → **`44.3 ms`** (`1` RTT, **`-36.7%`**) | First `PART` `68,949 B` |
+| **16-User Concurrent Continuous Seek Scrubbing (4×1 single-session helpers)** (`80` seeks across `0..56s`, `GOBY_WARM_POOL_SIZE=4`) | **`80/80` OK**, wall **`1.60 s`**, all `p50=145.0 ms` / `p95=773.0 ms` / `p99=1104.8 ms` | `6` total helper OS procs (`4` interactive + `2` bg); cold (`n=70`) `p50=173.4 ms`, warm (`n=10`) `p50=7.1 ms`; post-burst RSS `goby` `306.6 MiB` / `postgres:17` `48.93 MiB`, idle CPU `0.00%` |
+| **16-User Concurrent Continuous Seek Scrubbing (Phase 4 1×4 multi-session shared helper)** (`80` seeks, `GOBY_WARM_POOL_SIZE=4`, `GOBY_HELPER_SESSIONS=4`) | **`80/80` OK**, wall **`2.26 s`**, all `p50=189.1 ms` / `p95=805.8 ms` / `p99=1026.8 ms` | **`2` total helper OS procs** (`1×4` interactive + `1×4` bg, **`-67%` procs / `-75%` GPU contexts**); warm (`n=4`) `p50=7.0 ms` / `p95=8.9 ms`; post-burst RSS **`goby` `226 MiB` (`-26.3%`)** / `postgres:17` `52.01 MiB`, idle CPU `0.00%` |
+| **Single-User `20×` Rapid Sequential Scrub (4×1 vs. Phase 4 1×4)** | `0.92 s` (`p50=4.2 ms`, `p95=351.8 ms`) → **`0.49 s`** (**`p50=3.0 ms`**, **`p95=294.2 ms`**) | **`20/20` OK**, **`-47%` wall**; zero errors under rapid seek cancel/restart |
+| **32-User Concurrent Warm Playback** (`160` full `mediaframe.v1` stream reads) | **`160/160` OK**, `p50=7.6 ms` / `p95=34.4 ms` / `p99=40.6 ms`, **`7.0 MB/s`** | Post-burst RSS `goby` `182.1 MiB` / `postgres:17` `61.24 MiB` |
+
+### 11C. `web/player` Native MSE / ManagedMediaSource Bundle Diet
+
+After removing `hls.js` in favor of native `mediaframe.v1` MSE / `ManagedMediaSource` delivery:
+
+| Asset (`web/player` production build) | Before (`hls.js`) | After (Native `mediaframe.v1`) | Delta / Notes |
+| --- | ---: | ---: | --- |
+| **Main Bundle (raw / gzip)** | `872.71 kB` / `267.50 kB` | **`295.41 kB`** / **`88.42 kB`** | **`-66%`**; `0` Vite warnings, `0` npm vulnerabilities |

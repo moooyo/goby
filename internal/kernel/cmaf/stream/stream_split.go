@@ -1,5 +1,7 @@
-// Package stream incrementally splits, rebases, chunks, and schedule-aligns
-// live fragmented MP4 / CMAF streams.
+// Package stream provides a minimal fMP4 / CMAF stream parser and deterministic
+// segment chunker. Live production timing rebasing, sequence stamping, and
+// hybrid audio schedule alignment run in Rust
+// (cmd/goby-gpu-helper/src/mediaframe.rs).
 package stream
 
 import (
@@ -8,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
@@ -20,16 +21,10 @@ const (
 	DefaultMaxInitBytes int64 = 4 << 20 // 4 MiB
 
 	// DefaultMaxFragmentBytes bounds the cumulative size of a single media
-	// fragment ([styp][sidx]moof + mdat) read from a live fMP4 stream.
+	// fragment ([styp][sidx]moof + mdat) read from an fMP4 stream.
 	DefaultMaxFragmentBytes int64 = 64 << 20 // 64 MiB
 
 	streamSplitReadBufferSize = 64 << 10 // 64 KiB
-
-	// timestampRebaseDeadbandMS is the maximum anchor discrepancy tolerated
-	// before rebasing fragment tfdt values. Kept at 20ms (well inside ITU-R
-	// BT.1359 lip-sync bounds of +45ms/-125ms) to absorb sub-frame rounding
-	// jitter while correcting any audible/visible A/V anchor drift.
-	timestampRebaseDeadbandMS int64 = 20
 )
 
 var (
@@ -41,13 +36,11 @@ var (
 	ErrStreamMalformed = cmaf.ErrStreamMalformed
 )
 
-// StreamSplitOptions configures resource caps and canonical timeline rebasing
-// for StreamSplitter. Non-positive caps fall back to package defaults.
+// StreamSplitOptions configures resource caps for StreamSplitter.
+// Non-positive caps fall back to package defaults.
 type StreamSplitOptions struct {
 	MaxInitBytes     int64
 	MaxFragmentBytes int64
-	AnchorStartMS    int64
-	StartSequence    uint32
 }
 
 // StreamFragment holds one standalone CMAF/fMP4 media fragment ([styp][sidx]moof+mdat)
@@ -69,30 +62,24 @@ type streamTrackMeta struct {
 	timescale             uint32
 	handler               string
 	defaultSampleDuration uint32
-	defaultSampleSize     uint32
 	defaultSampleFlags    uint32
 	hasTrex               bool
 }
 
-// StreamSplitter incrementally splits a live fragmented MP4 byte stream
-// (for example FFmpeg stdout with -movflags frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset)
-// into its initialization segment (ftyp+moov) followed by standalone CMAF media fragments.
+// StreamSplitter incrementally splits a fragmented MP4 byte stream into its
+// initialization segment (ftyp+moov) followed by standalone CMAF media
+// fragments without mutating fragment payloads.
 type StreamSplitter struct {
 	r                *bufio.Reader
 	maxInitBytes     int64
 	maxFragmentBytes int64
-	anchorStartMS    int64
-	startSequence    uint32
 
 	initDone bool
 	initSeg  []byte
 	tracks   map[uint32]*streamTrackMeta
 
-	haveSeq       bool
-	lastSeq       uint32
-	rebaseDecided bool
-	rebaseDeltaMS int64
-	emittedCount  uint32
+	haveSeq bool
+	lastSeq uint32
 }
 
 // NewStreamSplitter creates a StreamSplitter reading fragmented MP4 boxes from r.
@@ -119,8 +106,6 @@ func NewStreamSplitter(r io.Reader, opts ...StreamSplitOptions) *StreamSplitter 
 		r:                br,
 		maxInitBytes:     cfg.MaxInitBytes,
 		maxFragmentBytes: cfg.MaxFragmentBytes,
-		anchorStartMS:    cfg.AnchorStartMS,
-		startSequence:    cfg.StartSequence,
 		tracks:           make(map[uint32]*streamTrackMeta),
 	}
 }
@@ -242,44 +227,7 @@ func (s *StreamSplitter) NextFragment() (StreamFragment, error) {
 			}
 			fragBuf = append(fragBuf, rawBox...)
 
-			if !s.rebaseDecided {
-				s.rebaseDecided = true
-				if s.anchorStartMS > 0 && moofRes.timescale > 0 {
-					actualStartMS := cmaf.RescaleInt64(int64(moofRes.baseDecodeTime), cmaf.MillisecondsPerSecond, int64(moofRes.timescale))
-					diff := s.anchorStartMS - actualStartMS
-					if diff > timestampRebaseDeadbandMS || diff < -timestampRebaseDeadbandMS {
-						s.rebaseDeltaMS = diff
-					}
-				}
-			}
-
-			var seq uint32
-			var rewriteSeq uint32
-			if s.startSequence > 0 {
-				seq = s.startSequence + s.emittedCount
-				rewriteSeq = seq
-				s.haveSeq = true
-				s.lastSeq = seq
-			} else {
-				seq = s.nextMonotonicSequence(moofRes.hasMFHD, moofRes.sequence)
-				if moofRes.hasMFHD && seq != moofRes.sequence {
-					rewriteSeq = seq
-				}
-			}
-			s.emittedCount++
-
-			baseDecodeTime := moofRes.baseDecodeTime
-			if rewriteSeq > 0 || s.rebaseDeltaMS != 0 {
-				rebased, err := RebaseFragmentTiming(fragBuf, rewriteSeq, s.trackTimescales(), s.rebaseDeltaMS)
-				if err != nil {
-					return StreamFragment{}, err
-				}
-				fragBuf = rebased
-				if s.rebaseDeltaMS != 0 && moofRes.hasTFDT && moofRes.timescale > 0 {
-					deltaUnits := cmaf.RescaleInt64(s.rebaseDeltaMS, int64(moofRes.timescale), cmaf.MillisecondsPerSecond)
-					baseDecodeTime = applyDeltaU64(baseDecodeTime, deltaUnits)
-				}
-			}
+			seq := s.nextMonotonicSequence(moofRes.hasMFHD, moofRes.sequence)
 
 			var durMS int64
 			var dur time.Duration
@@ -291,7 +239,7 @@ func (s *StreamSplitter) NextFragment() (StreamFragment, error) {
 				Sequence:       seq,
 				TrackID:        moofRes.trackID,
 				Timescale:      moofRes.timescale,
-				BaseDecodeTime: baseDecodeTime,
+				BaseDecodeTime: moofRes.baseDecodeTime,
 				DurationUnits:  moofRes.durationUnits,
 				DurationMS:     durMS,
 				Duration:       dur,
@@ -427,16 +375,6 @@ func (s *StreamSplitter) trackMeta(trackID uint32) *streamTrackMeta {
 	return meta
 }
 
-func (s *StreamSplitter) trackTimescales() map[uint32]uint32 {
-	out := make(map[uint32]uint32, len(s.tracks))
-	for id, meta := range s.tracks {
-		if meta != nil && meta.timescale > 0 {
-			out[id] = meta.timescale
-		}
-	}
-	return out
-}
-
 func (s *StreamSplitter) parseMoov(payload []byte) error {
 	trakCount := 0
 	err := walkMP4Boxes(payload, func(box mp4Box) error {
@@ -534,7 +472,6 @@ func (s *StreamSplitter) parseMvex(payload []byte) error {
 		}
 		meta := s.trackMeta(trackID)
 		meta.defaultSampleDuration = binary.BigEndian.Uint32(box.payload[12:16])
-		meta.defaultSampleSize = binary.BigEndian.Uint32(box.payload[16:20])
 		meta.defaultSampleFlags = binary.BigEndian.Uint32(box.payload[20:24])
 		meta.hasTrex = true
 		return nil
@@ -589,7 +526,6 @@ type parsedTraf struct {
 	hasTFHDDefaultFlags    bool
 	tfhdDefaultFlags       uint32
 
-	hasTFDT        bool
 	baseDecodeTime uint64
 
 	sampleCount            uint64
@@ -609,7 +545,6 @@ type parsedMoof struct {
 	sequence       uint32
 	trackID        uint32
 	timescale      uint32
-	hasTFDT        bool
 	baseDecodeTime uint64
 	durationUnits  uint64
 	keyframe       bool
@@ -673,7 +608,6 @@ func (s *StreamSplitter) parseMoof(payload []byte) (parsedMoof, error) {
 		sequence:       seq,
 		trackID:        primary.trackID,
 		timescale:      primary.timescale,
-		hasTFDT:        primary.hasTFDT,
 		baseDecodeTime: primary.baseDecodeTime,
 		durationUnits:  primary.totalDuration,
 		keyframe:       primary.keyframe,
@@ -694,7 +628,6 @@ func (s *StreamSplitter) parseTraf(payload []byte) (parsedTraf, error) {
 			if err != nil {
 				return err
 			}
-			tr.hasTFDT = true
 			tr.baseDecodeTime = bdt
 		case "trun":
 			if err := parseTRUN(box.payload, &tr); err != nil {
@@ -894,200 +827,6 @@ func isSampleFlagsKeyframe(flags uint32) bool {
 	return dependsOn != 1
 }
 
-// RebaseFragmentTiming rewrites moof timing and sequence metadata in a single
-// CMAF/fMP4 media fragment ([styp][sidx]moof+mdat) without touching mdat bytes.
-//
-// When seq > 0, mfhd.sequence_number is overwritten with seq.
-// When deltaMS != 0, every traf whose track_id has a non-zero timescale in
-// trackTimescales has its tfdt baseMediaDecodeTime shifted by
-// round(deltaMS * timescale / 1000), clamped at 0. Version-0 tfdt boxes (16
-// bytes) are promoted to version-1 (20 bytes), updating tfdt/traf/moof box
-// sizes and incrementing every trun.data_offset inside moof by the total moof
-// byte growth across all traf boxes.
-func RebaseFragmentTiming(raw []byte, seq uint32, trackTimescales map[uint32]uint32, deltaMS int64) ([]byte, error) {
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("%w: empty fragment", ErrStreamMalformed)
-	}
-
-	out := make([]byte, 0, len(raw)+16)
-	pos := 0
-	foundMoof := false
-	for pos < len(raw) {
-		typ, boxRaw, hdrLen, nextPos, err := nextRawBox(raw, pos)
-		if err != nil {
-			return nil, err
-		}
-		if typ == "moof" {
-			foundMoof = true
-			rebasedMoof, err := rebaseMoof(boxRaw, hdrLen, seq, trackTimescales, deltaMS)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, rebasedMoof...)
-		} else {
-			out = append(out, boxRaw...)
-		}
-		pos = nextPos
-	}
-	if !foundMoof {
-		return nil, fmt.Errorf("%w: fragment missing moof", ErrStreamMalformed)
-	}
-	return out, nil
-}
-
-func rebaseMoof(rawMoof []byte, hdrLen int, seq uint32, trackTimescales map[uint32]uint32, deltaMS int64) ([]byte, error) {
-	out := make([]byte, 0, len(rawMoof)+16)
-	out = append(out, rawMoof[:hdrLen]...)
-
-	var trunDataOffsetPositions []int
-	pos := hdrLen
-	for pos < len(rawMoof) {
-		typ, childRaw, childHdrLen, nextPos, err := nextRawBox(rawMoof, pos)
-		if err != nil {
-			return nil, err
-		}
-		childPayload := childRaw[childHdrLen:]
-		switch typ {
-		case "mfhd":
-			if len(childPayload) < 8 {
-				return nil, fmt.Errorf("%w: truncated mfhd", ErrStreamMalformed)
-			}
-			start := len(out)
-			out = append(out, childRaw...)
-			if seq > 0 {
-				binary.BigEndian.PutUint32(out[start+childHdrLen+4:start+childHdrLen+8], seq)
-			}
-		case "traf":
-			rebasedTraf, localTrunOffsets, err := rebaseTraf(childRaw, childHdrLen, trackTimescales, deltaMS)
-			if err != nil {
-				return nil, err
-			}
-			trafStart := len(out)
-			out = append(out, rebasedTraf...)
-			for _, off := range localTrunOffsets {
-				trunDataOffsetPositions = append(trunDataOffsetPositions, trafStart+off)
-			}
-		default:
-			out = append(out, childRaw...)
-		}
-		pos = nextPos
-	}
-
-	patchBoxSize(out, hdrLen)
-
-	moofDelta := len(out) - len(rawMoof)
-	if moofDelta != 0 {
-		for _, off := range trunDataOffsetPositions {
-			oldOffset := int32(binary.BigEndian.Uint32(out[off : off+4]))
-			newOffset := oldOffset + int32(moofDelta)
-			binary.BigEndian.PutUint32(out[off:off+4], uint32(newOffset))
-		}
-	}
-	return out, nil
-}
-
-func rebaseTraf(rawTraf []byte, hdrLen int, trackTimescales map[uint32]uint32, deltaMS int64) ([]byte, []int, error) {
-	var (
-		trackID uint32
-		hasTFHD bool
-	)
-	pos := hdrLen
-	for pos < len(rawTraf) {
-		typ, childRaw, childHdrLen, nextPos, err := nextRawBox(rawTraf, pos)
-		if err != nil {
-			return nil, nil, err
-		}
-		if typ == "tfhd" {
-			childPayload := childRaw[childHdrLen:]
-			if len(childPayload) < 8 {
-				return nil, nil, fmt.Errorf("%w: truncated tfhd", ErrStreamMalformed)
-			}
-			trackID = binary.BigEndian.Uint32(childPayload[4:8])
-			hasTFHD = true
-		}
-		pos = nextPos
-	}
-	if !hasTFHD {
-		return nil, nil, fmt.Errorf("%w: traf missing tfhd", ErrStreamMalformed)
-	}
-
-	var timescale uint32
-	if trackTimescales != nil {
-		timescale = trackTimescales[trackID]
-	}
-	var deltaUnits int64
-	if deltaMS != 0 && timescale > 0 {
-		deltaUnits = cmaf.RescaleInt64(deltaMS, int64(timescale), cmaf.MillisecondsPerSecond)
-	}
-
-	out := make([]byte, 0, len(rawTraf)+4)
-	out = append(out, rawTraf[:hdrLen]...)
-	var trunOffsets []int
-
-	pos = hdrLen
-	for pos < len(rawTraf) {
-		typ, childRaw, childHdrLen, nextPos, err := nextRawBox(rawTraf, pos)
-		if err != nil {
-			return nil, nil, err
-		}
-		childPayload := childRaw[childHdrLen:]
-		switch typ {
-		case "tfdt":
-			if deltaUnits != 0 {
-				if len(childPayload) < 8 {
-					return nil, nil, fmt.Errorf("%w: truncated tfdt", ErrStreamMalformed)
-				}
-				switch childPayload[0] {
-				case 0:
-					oldBase := uint64(binary.BigEndian.Uint32(childPayload[4:8]))
-					newBase := applyDeltaU64(oldBase, deltaUnits)
-					var promoted [20]byte
-					binary.BigEndian.PutUint32(promoted[0:4], 20)
-					copy(promoted[4:8], "tfdt")
-					promoted[8] = 1
-					promoted[9] = childPayload[1]
-					promoted[10] = childPayload[2]
-					promoted[11] = childPayload[3]
-					binary.BigEndian.PutUint64(promoted[12:20], newBase)
-					out = append(out, promoted[:]...)
-				case 1:
-					if len(childPayload) < 12 {
-						return nil, nil, fmt.Errorf("%w: truncated tfdt v1", ErrStreamMalformed)
-					}
-					oldBase := binary.BigEndian.Uint64(childPayload[4:12])
-					newBase := applyDeltaU64(oldBase, deltaUnits)
-					start := len(out)
-					out = append(out, childRaw...)
-					binary.BigEndian.PutUint64(out[start+childHdrLen+4:start+childHdrLen+12], newBase)
-				default:
-					return nil, nil, fmt.Errorf("%w: unsupported tfdt version %d", ErrStreamMalformed, childPayload[0])
-				}
-			} else {
-				out = append(out, childRaw...)
-			}
-		case "trun":
-			if len(childPayload) < 8 {
-				return nil, nil, fmt.Errorf("%w: truncated trun", ErrStreamMalformed)
-			}
-			flags := uint32(childPayload[1])<<16 | uint32(childPayload[2])<<8 | uint32(childPayload[3])
-			start := len(out)
-			out = append(out, childRaw...)
-			if flags&trunFlagDataOffsetPresent != 0 {
-				if len(childPayload) < 12 {
-					return nil, nil, fmt.Errorf("%w: truncated trun data_offset", ErrStreamMalformed)
-				}
-				trunOffsets = append(trunOffsets, start+childHdrLen+8)
-			}
-		default:
-			out = append(out, childRaw...)
-		}
-		pos = nextPos
-	}
-
-	patchBoxSize(out, hdrLen)
-	return out, trunOffsets, nil
-}
-
 func nextRawBox(data []byte, pos int) (typ string, rawBox []byte, hdrLen int, nextPos int, err error) {
 	if pos+8 > len(data) {
 		return "", nil, 0, 0, fmt.Errorf("%w: truncated box header", ErrStreamMalformed)
@@ -1119,30 +858,6 @@ func nextRawBox(data []byte, pos int) (typ string, rawBox []byte, hdrLen int, ne
 	}
 	nextPos = pos + int(boxSize)
 	return typ, data[pos:nextPos], hdrLen, nextPos, nil
-}
-
-func patchBoxSize(box []byte, hdrLen int) {
-	if hdrLen == 16 {
-		binary.BigEndian.PutUint32(box[0:4], 1)
-		binary.BigEndian.PutUint64(box[8:16], uint64(len(box)))
-		return
-	}
-	binary.BigEndian.PutUint32(box[0:4], uint32(len(box)))
-}
-
-func applyDeltaU64(oldBase uint64, deltaUnits int64) uint64 {
-	if deltaUnits >= 0 {
-		u := uint64(deltaUnits)
-		if oldBase > math.MaxUint64-u {
-			return math.MaxUint64
-		}
-		return oldBase + u
-	}
-	uAbs := uint64(-(deltaUnits + 1)) + 1
-	if oldBase <= uAbs {
-		return 0
-	}
-	return oldBase - uAbs
 }
 
 // ChunkedSequenceStride is the canonical mfhd.sequence_number stride reserved
@@ -1275,7 +990,7 @@ func (c *SegmentChunker) stampChunkSequence(frag *StreamFragment, segIdx int, ch
 func patchFragmentSequenceNumber(raw []byte, seq uint32) bool {
 	pos := 0
 	for pos < len(raw) {
-		typ, boxRaw, hdrLen, nextPos, err := nextRawBox(raw, pos)
+		typ, _, hdrLen, nextPos, err := nextRawBox(raw, pos)
 		if err != nil {
 			return false
 		}
@@ -1293,7 +1008,6 @@ func patchFragmentSequenceNumber(raw []byte, seq uint32) bool {
 				}
 				childPos = cnext
 			}
-			_ = boxRaw
 			return false
 		}
 		pos = nextPos

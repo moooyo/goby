@@ -471,10 +471,7 @@ func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 		jobCtx, cancelJob := context.WithCancel(ctx)
 		defer cancelJob()
 		err := pool.RunJob(jobCtx, p, nil, func(r io.Reader) (bool, error) {
-			splitter := stream.NewStreamSplitter(r, stream.StreamSplitOptions{
-				AnchorStartMS: startMS,
-				StartSequence: uint32(startSeg + 1),
-			})
+			splitter := stream.NewStreamSplitter(r)
 			if _, ierr := splitter.ReadInit(); ierr != nil {
 				return false, ierr
 			}
