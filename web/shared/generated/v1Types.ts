@@ -233,6 +233,41 @@ export interface RealtimeEvent {
   reason?: string;
 }
 
+export interface ChangePasswordRequest {
+  current_password: string;
+  new_password: string;
+}
+
+export interface UpdatePreferencesRequest {
+  ui_prefs: Record<string, unknown>;
+}
+
+export interface UserSessionItem {
+  id: number;
+  protocol: string;
+  client_name?: string;
+  device_id?: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  is_current: boolean;
+}
+
+export interface UserSessionsResponse {
+  current_session_id: number;
+  sessions: UserSessionItem[];
+}
+
+export interface ItemDownloadResponse {
+  item_id: number;
+  asset_id: number;
+  filename: string;
+  file_size: number;
+  container?: string;
+  download_url: string;
+  expires_in_ms: number;
+}
+
 export interface V1Operations {
   /** Authenticate user and issue a protocol-neutral Bearer token */
   loginNative: {
@@ -258,6 +293,45 @@ export interface V1Operations {
     path: '/api/v1/auth/me';
     responses: {
       200: MeResponse;
+    };
+  };
+  /** Verify current password, rotate user password, revoke prior sessions, and issue a fresh replacement session */
+  changeOwnPassword: {
+    method: 'POST';
+    path: '/api/v1/auth/me/password';
+    requestBody: ChangePasswordRequest;
+    responses: {
+      200: LoginResponse;
+      401: ErrorEnvelope;
+    };
+  };
+  /** Merge user playback and subtitle UI preferences into users.ui_prefs */
+  updateOwnPreferences: {
+    method: 'PATCH';
+    path: '/api/v1/auth/me/preferences';
+    requestBody: UpdatePreferencesRequest;
+    responses: {
+      200: MeResponse;
+    };
+  };
+  /** List all active, unexpired login sessions belonging to the authenticated user */
+  listOwnSessions: {
+    method: 'GET';
+    path: '/api/v1/auth/me/sessions';
+    responses: {
+      200: UserSessionsResponse;
+    };
+  };
+  /** Revoke one active login session owned by the authenticated user and push session_revoked over WebSocket */
+  revokeOwnSession: {
+    method: 'DELETE';
+    path: '/api/v1/auth/me/sessions/{sessionId}';
+    pathParams: {
+      sessionId: number;
+    };
+    responses: {
+      204: void;
+      404: ErrorEnvelope;
     };
   };
   /** RFC 6455 WebSocket stream for RBAC-filtered catalog, playstate, and session revocation events */
@@ -343,6 +417,22 @@ export interface V1Operations {
     };
     responses: {
       200: ItemDetail;
+    };
+  };
+  /** Mint a short-lived signed attachment download URL for users with allow_download enabled */
+  getItemDownloadUrl: {
+    method: 'GET';
+    path: '/api/v1/items/{itemId}/download';
+    pathParams: {
+      itemId: number;
+    };
+    queryParams: {
+      asset_id?: number;
+      version_id?: number;
+    };
+    responses: {
+      200: ItemDownloadResponse;
+      403: ErrorEnvelope;
     };
   };
   /** EN + CJK N-gram catalog search across authorized library shards */
@@ -570,6 +660,19 @@ export interface V1Operations {
     responses: {
       200: unknown;
       206: unknown;
+    };
+  };
+  /** Authorized original file download with Content-Disposition attachment and HTTP Range / sendfile(2) */
+  serveAssetDownload: {
+    method: 'GET';
+    path: '/media/v1/assets/{assetId}/download';
+    pathParams: {
+      assetId: number;
+    };
+    responses: {
+      200: unknown;
+      206: unknown;
+      403: unknown;
     };
   };
   /** Native mediaframe.v1 progressive 32-byte framed CMAF stream for MSE and ManagedMediaSource */
@@ -979,12 +1082,17 @@ export interface V1Routes {
   'POST /api/v1/auth/login': V1Operations['loginNative'];
   'POST /api/v1/auth/logout': V1Operations['logoutNative'];
   'GET /api/v1/auth/me': V1Operations['getCurrentUser'];
+  'POST /api/v1/auth/me/password': V1Operations['changeOwnPassword'];
+  'PATCH /api/v1/auth/me/preferences': V1Operations['updateOwnPreferences'];
+  'GET /api/v1/auth/me/sessions': V1Operations['listOwnSessions'];
+  'DELETE /api/v1/auth/me/sessions/{sessionId}': V1Operations['revokeOwnSession'];
   'GET /api/v1/events': V1Operations['subscribeRealtimeEvents'];
   'GET /api/v1/home': V1Operations['getHome'];
   'GET /api/v1/libraries/{libraryId}/items': V1Operations['browseLibrary'];
   'GET /api/v1/series/{seriesId}/seasons': V1Operations['listSeriesSeasons'];
   'GET /api/v1/series/{seriesId}/episodes': V1Operations['listSeriesEpisodes'];
   'GET /api/v1/items/{itemId}': V1Operations['getItemDetail'];
+  'GET /api/v1/items/{itemId}/download': V1Operations['getItemDownloadUrl'];
   'GET /api/v1/search': V1Operations['searchCatalog'];
   'GET /api/v1/collections': V1Operations['listCollections'];
   'POST /api/v1/collections': V1Operations['createCollection'];
@@ -1006,6 +1114,7 @@ export interface V1Routes {
   'POST /api/v1/workers/heartbeat': V1Operations['heartbeatComputeWorker'];
   'DELETE /api/v1/workers/{workerId}': V1Operations['unregisterComputeWorker'];
   'GET /media/v1/assets/{assetId}/direct': V1Operations['serveDirectPlay'];
+  'GET /media/v1/assets/{assetId}/download': V1Operations['serveAssetDownload'];
   'GET /media/v1/assets/{assetId}/stream': V1Operations['serveNativeMediaFrameStream'];
   'GET /media/v1/assets/{assetId}/remux/master.m3u8': V1Operations['serveRemuxMaster'];
   'GET /media/v1/assets/{assetId}/remux/{track}/main.m3u8': V1Operations['serveRemuxTrackPlaylist'];

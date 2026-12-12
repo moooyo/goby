@@ -16,8 +16,9 @@ import (
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Tier 0: Direct Play
+	// Tier 0: Direct Play & Authorized Original File Download
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/direct", s.handleDirect)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/download", s.handleDownload)
 
 	// Native mediaframe.v1 progressive CMAF stream (MSE / ManagedMediaSource)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/stream", s.handleNativeStream)
@@ -105,6 +106,21 @@ func (s *Service) handleDirect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.ServeDirect(r.Context(), w, r, assetID); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleDownload(w http.ResponseWriter, r *http.Request) {
+	claims, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if !claims.AllowDownload {
+		writeError(w, ErrForbidden)
+		return
+	}
+	if err := s.ServeDownload(r.Context(), w, r, assetID); err != nil {
 		writeError(w, err)
 	}
 }

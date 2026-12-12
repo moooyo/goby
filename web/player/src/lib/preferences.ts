@@ -1,0 +1,176 @@
+// Protocol-neutral user playback & subtitle preferences backed by users.ui_prefs.
+
+export interface UserPlaybackPrefs {
+  preferred_audio_lang: string; // '' = auto, otherwise ISO 639-2 code e.g. 'eng', 'zho', 'jpn'
+  preferred_sub_lang: string;   // '' = auto, 'off' = disable, otherwise ISO 639-2 code
+  auto_play_next: boolean;
+  auto_skip_intro: boolean;
+  auto_skip_credits: boolean;
+  subtitle_font_scale: number;     // 0.75 .. 1.75
+  subtitle_bg_opacity: number;     // 0 .. 1
+  subtitle_bottom_offset: number;  // 0 .. 16 (percentage / vh lift)
+}
+
+export const DEFAULT_USER_PREFS: UserPlaybackPrefs = {
+  preferred_audio_lang: '',
+  preferred_sub_lang: '',
+  auto_play_next: true,
+  auto_skip_intro: false,
+  auto_skip_credits: false,
+  subtitle_font_scale: 1,
+  subtitle_bg_opacity: 0.72,
+  subtitle_bottom_offset: 4,
+};
+
+export interface LanguageOption {
+  readonly code: string;
+  readonly label: string;
+}
+
+export const LANGUAGE_OPTIONS: readonly LanguageOption[] = [
+  { code: 'eng', label: 'English' },
+  { code: 'zho', label: '中文 (Chinese)' },
+  { code: 'jpn', label: '日本語 (Japanese)' },
+  { code: 'kor', label: '한국어 (Korean)' },
+  { code: 'spa', label: 'Español (Spanish)' },
+  { code: 'fra', label: 'Français (French)' },
+  { code: 'deu', label: 'Deutsch (German)' },
+];
+
+const LANG_ALIASES: Record<string, readonly string[]> = {
+  eng: ['en', 'eng', 'english'],
+  zho: ['zh', 'zho', 'chi', 'cmn', 'yue', 'chs', 'cht', 'chinese', 'zh-cn', 'zh-tw', 'zh-hans', 'zh-hant'],
+  jpn: ['ja', 'jpn', 'jp', 'japanese'],
+  kor: ['ko', 'kor', 'kr', 'korean'],
+  spa: ['es', 'spa', 'spanish'],
+  fra: ['fr', 'fra', 'fre', 'french'],
+  deu: ['de', 'deu', 'ger', 'german'],
+};
+
+function clampNumber(val: unknown, fallback: number, min: number, max: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, val));
+}
+
+export function parseUserPrefs(raw: Record<string, unknown> | undefined | null): UserPlaybackPrefs {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_USER_PREFS };
+  }
+  return {
+    preferred_audio_lang:
+      typeof raw.preferred_audio_lang === 'string' ? raw.preferred_audio_lang.trim().toLowerCase() : '',
+    preferred_sub_lang:
+      typeof raw.preferred_sub_lang === 'string' ? raw.preferred_sub_lang.trim().toLowerCase() : '',
+    auto_play_next:
+      typeof raw.auto_play_next === 'boolean' ? raw.auto_play_next : DEFAULT_USER_PREFS.auto_play_next,
+    auto_skip_intro:
+      typeof raw.auto_skip_intro === 'boolean' ? raw.auto_skip_intro : DEFAULT_USER_PREFS.auto_skip_intro,
+    auto_skip_credits:
+      typeof raw.auto_skip_credits === 'boolean'
+        ? raw.auto_skip_credits
+        : DEFAULT_USER_PREFS.auto_skip_credits,
+    subtitle_font_scale: clampNumber(
+      raw.subtitle_font_scale,
+      DEFAULT_USER_PREFS.subtitle_font_scale,
+      0.75,
+      1.75,
+    ),
+    subtitle_bg_opacity: clampNumber(
+      raw.subtitle_bg_opacity,
+      DEFAULT_USER_PREFS.subtitle_bg_opacity,
+      0,
+      1,
+    ),
+    subtitle_bottom_offset: clampNumber(
+      raw.subtitle_bottom_offset,
+      DEFAULT_USER_PREFS.subtitle_bottom_offset,
+      0,
+      16,
+    ),
+  };
+}
+
+export function toUiPrefsPatch(prefs: Partial<UserPlaybackPrefs>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (prefs.preferred_audio_lang !== undefined) {
+    out.preferred_audio_lang = prefs.preferred_audio_lang.trim().toLowerCase();
+  }
+  if (prefs.preferred_sub_lang !== undefined) {
+    out.preferred_sub_lang = prefs.preferred_sub_lang.trim().toLowerCase();
+  }
+  if (typeof prefs.auto_play_next === 'boolean') {
+    out.auto_play_next = prefs.auto_play_next;
+  }
+  if (typeof prefs.auto_skip_intro === 'boolean') {
+    out.auto_skip_intro = prefs.auto_skip_intro;
+  }
+  if (typeof prefs.auto_skip_credits === 'boolean') {
+    out.auto_skip_credits = prefs.auto_skip_credits;
+  }
+  if (typeof prefs.subtitle_font_scale === 'number' && Number.isFinite(prefs.subtitle_font_scale)) {
+    out.subtitle_font_scale = Math.round(clampNumber(prefs.subtitle_font_scale, 1, 0.75, 1.75) * 100) / 100;
+  }
+  if (typeof prefs.subtitle_bg_opacity === 'number' && Number.isFinite(prefs.subtitle_bg_opacity)) {
+    out.subtitle_bg_opacity = Math.round(clampNumber(prefs.subtitle_bg_opacity, 0.72, 0, 1) * 100) / 100;
+  }
+  if (typeof prefs.subtitle_bottom_offset === 'number' && Number.isFinite(prefs.subtitle_bottom_offset)) {
+    out.subtitle_bottom_offset = Math.round(clampNumber(prefs.subtitle_bottom_offset, 4, 0, 16));
+  }
+  return out;
+}
+
+export function languageMatches(trackLang: string | undefined, preferredCode: string): boolean {
+  const pref = preferredCode.trim().toLowerCase();
+  if (!pref || !trackLang) return false;
+  const norm = trackLang.trim().toLowerCase();
+  if (norm === pref) return true;
+  const aliases = LANG_ALIASES[pref];
+  if (aliases) {
+    return aliases.includes(norm) || aliases.some((a) => norm.startsWith(`${a}-`) || norm.startsWith(`${a}_`));
+  }
+  return norm.startsWith(`${pref}-`) || norm.startsWith(`${pref}_`);
+}
+
+export interface LanguageTaggedTrack {
+  readonly index: number;
+  readonly language?: string;
+  readonly title?: string;
+  readonly is_default?: boolean;
+  readonly is_forced?: boolean;
+}
+
+/**
+ * Picks the first track matching the user's preferred language code.
+ * For subtitles, prefers non-forced full tracks over forced tracks when both match.
+ */
+export function matchPreferredTrackIndex(
+  tracks: readonly LanguageTaggedTrack[],
+  preferredCode: string,
+): number | undefined {
+  const pref = preferredCode.trim().toLowerCase();
+  if (!pref || pref === 'off' || tracks.length === 0) {
+    return undefined;
+  }
+  const fullMatch = tracks.find((t) => !t.is_forced && languageMatches(t.language, pref));
+  if (fullMatch) return fullMatch.index;
+  const anyMatch = tracks.find((t) => languageMatches(t.language, pref));
+  return anyMatch?.index;
+}
+
+export function formatSubtitleOffsetMs(offsetMs: number): string {
+  const rounded = Math.round(offsetMs);
+  if (rounded === 0) return '0ms';
+  return rounded > 0 ? `+${rounded}ms` : `${rounded}ms`;
+}
+
+export function formatFileSize(bytes: number | undefined): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val >= 100 || idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`;
+}

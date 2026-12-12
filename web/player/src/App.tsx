@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   api,
   type ItemSummary,
@@ -6,6 +6,7 @@ import {
   type PlayerAuthSession,
 } from './lib/api.ts';
 import { RealtimeEventClient } from './lib/events.ts';
+import { parseUserPrefs, toUiPrefsPatch, type UserPlaybackPrefs } from './lib/preferences.ts';
 import { Icon } from './components/Icons';
 import { LoginPage } from './pages/LoginPage';
 import { HomePage } from './pages/HomePage';
@@ -14,6 +15,7 @@ import { DetailPage } from './pages/DetailPage';
 import { SearchPage } from './pages/SearchPage';
 import { PlayerPage } from './pages/PlayerPage';
 import { CollectionsPage } from './pages/CollectionsPage';
+import { SettingsPage } from './pages/SettingsPage';
 
 type Route =
   | { page: 'home' }
@@ -21,6 +23,7 @@ type Route =
   | { page: 'collections'; id?: number }
   | { page: 'item'; id: number }
   | { page: 'search' }
+  | { page: 'settings' }
   | { page: 'play'; id: number; restart?: boolean; assetId?: number };
 
 function parsePositiveId(raw: string | undefined): number | null {
@@ -55,6 +58,9 @@ function readRoute(): Route {
   if (page === 'search') {
     return { page: 'search' };
   }
+  if (page === 'settings') {
+    return { page: 'settings' };
+  }
   return { page: 'home' };
 }
 
@@ -70,6 +76,8 @@ function routeToHash(route: Route): string {
       return `#/item/${route.id}`;
     case 'search':
       return '#/search';
+    case 'settings':
+      return '#/settings';
     case 'play': {
       const base = `#/play/${route.id}${route.restart ? '/restart' : ''}`;
       return route.assetId ? `${base}?asset=${route.assetId}` : base;
@@ -112,6 +120,13 @@ export function App() {
 
   const notify = useCallback((message: string) => setToast(message), []);
   const bumpRevision = useCallback(() => setRevision((v) => v + 1), []);
+  const userPrefs = useMemo<UserPlaybackPrefs>(
+    () => parseUserPrefs(session?.user.ui_prefs as Record<string, unknown> | undefined),
+    [session?.user.ui_prefs],
+  );
+  const updateUserPrefs = useCallback(async (patch: Partial<UserPlaybackPrefs>) => {
+    await api.updatePreferences(toUiPrefsPatch(patch));
+  }, []);
 
   const navigate = useCallback((next: Route) => {
     const hash = routeToHash(next);
@@ -403,9 +418,25 @@ export function App() {
                 <Icon name="search" size={18} />
               </button>
 
-              <span className="user-pill" title={session.user.username}>
+              <button
+                type="button"
+                className={`user-pill ${route.page === 'settings' ? 'is-active' : ''}`}
+                title={`${session.user.username} — Account & Playback Settings`}
+                aria-label="Account and playback settings"
+                onClick={() => navigate({ page: 'settings' })}
+              >
                 {session.user.username}
-              </span>
+              </button>
+
+              <button
+                type="button"
+                className={`btn btn--ghost btn--icon ${route.page === 'settings' ? 'is-active' : ''}`}
+                aria-label="Settings"
+                title="Settings"
+                onClick={() => navigate({ page: 'settings' })}
+              >
+                <Icon name="settings" size={18} />
+              </button>
 
               <button
                 type="button"
@@ -460,6 +491,7 @@ export function App() {
           <DetailPage
             itemId={route.id}
             revision={revision}
+            allowDownload={Boolean(session.user.allow_download)}
             onBack={goBack}
             onOpenItem={openItem}
             onPlayItem={playById}
@@ -472,12 +504,18 @@ export function App() {
           <SearchPage onOpenItem={openItem} onPlayItem={playSummary} />
         )}
 
+        {route.page === 'settings' && (
+          <SettingsPage session={session} onBack={goBack} onNotify={notify} />
+        )}
+
         {route.page === 'play' && (
           <PlayerPage
             key={`${route.id}-${route.assetId ?? 'default'}-${route.restart ? 'restart' : 'resume'}`}
             itemId={route.id}
             assetId={route.assetId}
             restart={route.restart}
+            prefs={userPrefs}
+            onUpdatePrefs={updateUserPrefs}
             onExit={goBack}
             onPlayItem={playById}
             onStateChanged={bumpRevision}

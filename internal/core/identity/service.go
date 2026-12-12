@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -610,6 +611,99 @@ func (s *Service) ListUserSessions(ctx context.Context, userID int64) ([]Session
 		return nil, err
 	}
 	return s.repo.ListUserSessions(ctx, userID, s.now().UTC())
+}
+
+// ChangeOwnPassword verifies currentPassword against the user's stored bcrypt
+// hash before updating to newPassword, incrementing auth_gen, and revoking all
+// prior sessions for security.
+func (s *Service) ChangeOwnPassword(ctx context.Context, userID int64, currentPassword, newPassword string) error {
+	if userID <= 0 {
+		return ErrNotFound
+	}
+	if currentPassword == "" {
+		return ErrUnauthorized
+	}
+	if len(newPassword) < 8 {
+		return fmt.Errorf("identity: new password must be at least 8 characters")
+	}
+	user, err := s.repo.GetUser(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if user.Disabled {
+		return ErrDisabled
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(currentPassword)); err != nil {
+		return ErrUnauthorized
+	}
+	return s.ResetPassword(ctx, userID, newPassword)
+}
+
+// RevokeOwnSession revokes sessionID only if it currently belongs to userID.
+func (s *Service) RevokeOwnSession(ctx context.Context, userID, sessionID int64) error {
+	if userID <= 0 || sessionID <= 0 {
+		return ErrNotFound
+	}
+	sessions, err := s.ListUserSessions(ctx, userID)
+	if err != nil {
+		return err
+	}
+	owned := false
+	for _, sess := range sessions {
+		if sess.ID == sessionID {
+			owned = true
+			break
+		}
+	}
+	if !owned {
+		return ErrNotFound
+	}
+	return s.RevokeSession(ctx, sessionID)
+}
+
+const (
+	maxUIPrefsKeys  = 64
+	maxUIPrefsBytes = 16 << 10 // 16 KiB
+)
+
+// UpdateOwnPreferences merges user-facing playback and subtitle preferences
+// into users.ui_prefs with strict size bounds and broadcasts updated auth state
+// so cached session views reflect the new preferences immediately.
+func (s *Service) UpdateOwnPreferences(ctx context.Context, userID int64, patch map[string]any) (User, error) {
+	if userID <= 0 {
+		return User{}, ErrNotFound
+	}
+	user, err := s.repo.GetUser(ctx, userID)
+	if err != nil {
+		return User{}, err
+	}
+	if user.Disabled {
+		return User{}, ErrDisabled
+	}
+
+	merged := cloneMapOrEmpty(user.UIPrefs)
+	for k, v := range patch {
+		key := strings.TrimSpace(k)
+		if key == "" || len(key) > 64 {
+			continue
+		}
+		if v == nil {
+			delete(merged, key)
+			continue
+		}
+		merged[key] = v
+	}
+	if len(merged) > maxUIPrefsKeys {
+		return User{}, fmt.Errorf("identity: ui_prefs exceeds maximum key count (%d)", maxUIPrefsKeys)
+	}
+	encoded, err := json.Marshal(merged)
+	if err != nil {
+		return User{}, fmt.Errorf("identity: marshal ui_prefs: %w", err)
+	}
+	if len(encoded) > maxUIPrefsBytes {
+		return User{}, fmt.Errorf("identity: ui_prefs exceeds maximum size (%d bytes)", maxUIPrefsBytes)
+	}
+	return s.UpdateUserPolicy(ctx, userID, PolicyUpdate{UIPrefs: merged})
 }
 
 // Authenticate verifies username and password via bcrypt, enforces the disabled

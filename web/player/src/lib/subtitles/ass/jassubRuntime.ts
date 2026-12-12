@@ -20,6 +20,7 @@ export interface JassubInstanceLike {
   readonly renderer?: JassubRendererProxy;
   readonly _worker?: Worker;
   readonly _canvas?: HTMLCanvasElement;
+  timeOffset?: number;
   resize(forceRepaint?: boolean, renderWidth?: number, renderHeight?: number): Promise<void>;
   destroy(): Promise<void>;
 }
@@ -28,6 +29,7 @@ export interface JassubConstructorOptions {
   readonly video: HTMLVideoElement;
   readonly canvas?: HTMLCanvasElement;
   readonly subContent: string;
+  readonly timeOffset?: number;
   readonly workerUrl: string;
   readonly wasmUrl: string;
   readonly modernWasmUrl: string;

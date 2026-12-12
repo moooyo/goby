@@ -2,6 +2,7 @@
 // Zero Emby coupling: all timestamps/durations are in milliseconds and IDs are int64 numbers.
 
 import type {
+  ChangePasswordRequest,
   Collection,
   CollectionCreateRequest,
   CollectionDetail as GeneratedCollectionDetail,
@@ -12,6 +13,7 @@ import type {
   CollectionShareRequest,
   CollectionUpdateRequest,
   ErrorEnvelope,
+  ItemDownloadResponse,
   LoginRequest,
   LoginResponse,
   MeResponse,
@@ -19,7 +21,10 @@ import type {
   PlaybackSessionResponse as GeneratedPlaybackSessionResponse,
   PlaybackStopRequest,
   RealtimeEvent,
+  UpdatePreferencesRequest,
   User as GeneratedUser,
+  UserSessionItem,
+  UserSessionsResponse,
   V1OperationId,
   V1Operations,
   V1RouteKey,
@@ -29,6 +34,7 @@ import type {
 } from './generated/v1Types.ts';
 
 export type {
+  ChangePasswordRequest,
   Collection,
   CollectionCreateRequest,
   CollectionItemsRequest,
@@ -39,12 +45,16 @@ export type {
   GeneratedCollectionEntry,
   GeneratedCollectionListResponse,
   GeneratedCollectionShare,
+  ItemDownloadResponse,
   LoginRequest,
   LoginResponse,
   MeResponse,
   PlaybackProgressRequest,
   PlaybackStopRequest,
   RealtimeEvent,
+  UpdatePreferencesRequest,
+  UserSessionItem,
+  UserSessionsResponse,
   V1OperationId,
   V1Operations,
   V1RouteKey,
@@ -630,6 +640,67 @@ export class GobyNativeClient {
       { favorite },
       { signal },
     );
+  }
+
+  async changeOwnPassword(
+    currentPassword: string,
+    newPassword: string,
+    signal?: AbortSignal,
+  ): Promise<LoginResponse> {
+    const res = await this.request<LoginResponse>(
+      'POST',
+      '/api/v1/auth/me/password',
+      { current_password: currentPassword, new_password: newPassword },
+      { signal },
+    );
+    this.token = res.access_token;
+    return res;
+  }
+
+  async updateOwnPreferences(
+    uiPrefs: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<MeResponse> {
+    return this.request<MeResponse>(
+      'PATCH',
+      '/api/v1/auth/me/preferences',
+      { ui_prefs: uiPrefs },
+      { signal },
+    );
+  }
+
+  async listOwnSessions(signal?: AbortSignal): Promise<UserSessionsResponse> {
+    return this.request<UserSessionsResponse>('GET', '/api/v1/auth/me/sessions', undefined, {
+      signal,
+    });
+  }
+
+  async revokeOwnSession(sessionId: number, signal?: AbortSignal): Promise<void> {
+    await this.request<void>(
+      'DELETE',
+      `/api/v1/auth/me/sessions/${encodeURIComponent(String(sessionId))}`,
+      undefined,
+      { signal },
+    );
+  }
+
+  async getItemDownloadUrl(
+    itemId: number,
+    opts?: { asset_id?: number; version_id?: number },
+    signal?: AbortSignal,
+  ): Promise<ItemDownloadResponse> {
+    const params = new URLSearchParams();
+    if (typeof opts?.asset_id === 'number' && opts.asset_id > 0) {
+      params.set('asset_id', String(opts.asset_id));
+    }
+    if (typeof opts?.version_id === 'number' && opts.version_id > 0) {
+      params.set('version_id', String(opts.version_id));
+    }
+    const qs = params.toString();
+    const path = qs
+      ? `/api/v1/items/${encodeURIComponent(String(itemId))}/download?${qs}`
+      : `/api/v1/items/${encodeURIComponent(String(itemId))}/download`;
+    return this.request<ItemDownloadResponse>('GET', path, undefined, { signal });
   }
 
   getEventsWebSocketUrl(locationOrigin?: string): string | null {

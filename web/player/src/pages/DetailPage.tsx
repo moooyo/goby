@@ -17,11 +17,13 @@ import {
   progressPercent,
 } from '../lib/format.ts';
 import { formatVersionOptionLabel } from '../lib/upNext.ts';
+import { formatFileSize } from '../lib/preferences.ts';
 import { Icon } from '../components/Icons';
 
 interface DetailPageProps {
   itemId: number;
   revision: number;
+  allowDownload?: boolean;
   onBack: () => void;
   onOpenItem: (item: ItemSummary) => void;
   onPlayItem: (itemId: number, restart?: boolean, assetId?: number) => void;
@@ -37,6 +39,7 @@ function defaultVersion(detail: ItemDetail): MediaVersion | undefined {
 export function DetailPage({
   itemId,
   revision,
+  allowDownload = false,
   onBack,
   onOpenItem,
   onPlayItem,
@@ -233,6 +236,30 @@ export function DetailPage({
     }
   }
 
+  async function handleDownloadAsset(targetAssetId?: number) {
+    if (!detail || busyAction) return;
+    setBusyAction(true);
+    try {
+      const res = await api.getItemDownloadUrl(
+        detail.id,
+        targetAssetId ? { asset_id: targetAssetId } : undefined,
+      );
+      const url = api.resolveMediaUrl(res.download_url);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = res.filename || detail.title;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      onNotify(`Downloading "${res.filename}"…`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to start download.');
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
   if (loading && !detail) {
     return (
       <section className="page-state">
@@ -407,6 +434,21 @@ export function DetailPage({
               <Icon name="plus" size={16} />
               <span>Add to List</span>
             </button>
+
+            {allowDownload && isPlayable && asset && (
+              <button
+                type="button"
+                className="btn btn--ghost"
+                disabled={busyAction}
+                onClick={() => handleDownloadAsset(asset.id)}
+              >
+                <Icon name="download" size={16} />
+                <span>
+                  Download
+                  {asset.file_size ? ` (${formatFileSize(asset.file_size)})` : ''}
+                </span>
+              </button>
+            )}
           </div>
 
           {showListPicker && (

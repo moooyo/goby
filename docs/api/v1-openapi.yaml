@@ -57,6 +57,77 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MeResponse'
+  /api/v1/auth/me/password:
+    post:
+      operationId: changeOwnPassword
+      summary: Verify current password, rotate user password, revoke prior sessions, and issue a fresh replacement session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '200':
+          description: Password updated and replacement session issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '401':
+          description: Current password mismatch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /api/v1/auth/me/preferences:
+    patch:
+      operationId: updateOwnPreferences
+      summary: Merge user playback and subtitle UI preferences into users.ui_prefs
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePreferencesRequest'
+      responses:
+        '200':
+          description: Updated user profile with merged ui_prefs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+  /api/v1/auth/me/sessions:
+    get:
+      operationId: listOwnSessions
+      summary: List all active, unexpired login sessions belonging to the authenticated user
+      responses:
+        '200':
+          description: Active user sessions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserSessionsResponse'
+  /api/v1/auth/me/sessions/{sessionId}:
+    delete:
+      operationId: revokeOwnSession
+      summary: Revoke one active login session owned by the authenticated user and push session_revoked over WebSocket
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: Session revoked
+        '404':
+          description: Session not found or not owned by the current user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /api/v1/events:
     get:
       operationId: subscribeRealtimeEvents
@@ -230,6 +301,40 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ItemDetail'
+  /api/v1/items/{itemId}/download:
+    get:
+      operationId: getItemDownloadUrl
+      summary: Mint a short-lived signed attachment download URL for users with allow_download enabled
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: asset_id
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: version_id
+          in: query
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Signed download URL metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ItemDownloadResponse'
+        '403':
+          description: Account lacks allow_download or library access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /api/v1/search:
     get:
       operationId: searchCatalog
@@ -607,6 +712,26 @@ paths:
           description: Full media stream
         '206':
           description: Partial byte range
+  /media/v1/assets/{assetId}/download:
+    get:
+      operationId: serveAssetDownload
+      summary: Authorized original file download with Content-Disposition attachment and HTTP Range / sendfile(2)
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Full original file attachment
+        '206':
+          description: Partial byte range for resumable downloads
+        '403':
+          description: Ticket lacks allow_download claim or asset access
   /media/v1/assets/{assetId}/stream:
     get:
       operationId: serveNativeMediaFrameStream
@@ -1891,4 +2016,76 @@ components:
           format: int64
         reason:
           type: string
+    ChangePasswordRequest:
+      type: object
+      required: [current_password, new_password]
+      properties:
+        current_password:
+          type: string
+        new_password:
+          type: string
+    UpdatePreferencesRequest:
+      type: object
+      required: [ui_prefs]
+      properties:
+        ui_prefs:
+          type: object
+          additionalProperties: true
+    UserSessionItem:
+      type: object
+      required: [id, protocol, created_at, last_seen_at, expires_at, is_current]
+      properties:
+        id:
+          type: integer
+          format: int64
+        protocol:
+          type: string
+        client_name:
+          type: string
+        device_id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        is_current:
+          type: boolean
+    UserSessionsResponse:
+      type: object
+      required: [current_session_id, sessions]
+      properties:
+        current_session_id:
+          type: integer
+          format: int64
+        sessions:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserSessionItem'
+    ItemDownloadResponse:
+      type: object
+      required: [item_id, asset_id, filename, file_size, download_url, expires_in_ms]
+      properties:
+        item_id:
+          type: integer
+          format: int64
+        asset_id:
+          type: integer
+          format: int64
+        filename:
+          type: string
+        file_size:
+          type: integer
+          format: int64
+        container:
+          type: string
+        download_url:
+          type: string
+        expires_in_ms:
+          type: integer
+          format: int64
 

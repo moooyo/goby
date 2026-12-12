@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -534,6 +535,66 @@ func (s *Service) ServeDirect(ctx context.Context, w http.ResponseWriter, r *htt
 	name := path.Base(asset.RelPath)
 	http.ServeContent(w, r, name, modTime, rs)
 	return nil
+}
+
+// SignedDownloadURL mints a capability ticket with AllowDownload=true bound to
+// assetID and returns a signed "/media/v1/assets/{assetId}/download?ticket=..." URL.
+func (s *Service) SignedDownloadURL(assetID int64, claims ticket.Claims, ttl time.Duration) (string, error) {
+	if assetID <= 0 {
+		return "", ErrInvalidRequest
+	}
+	claims.AssetID = assetID
+	claims.AllowDirect = true
+	claims.AllowDownload = true
+	tok, _, err := s.MintAssetTicket(claims, ttl)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("/media/v1/assets/%d/download?%s=%s", assetID, ticket.QueryParam, tok), nil
+}
+
+// ServeDownload serves the original asset bytes as an RFC 5987 attachment with
+// zero-copy HTTP Range / sendfile(2) support.
+func (s *Service) ServeDownload(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64) error {
+	asset, _, err := s.resolveAsset(ctx, assetID)
+	if err != nil {
+		return err
+	}
+	name := path.Base(asset.RelPath)
+	if name == "" || name == "." || name == "/" {
+		name = fmt.Sprintf("media-%d", assetID)
+	}
+	w.Header().Set("Content-Disposition", formatAttachmentDisposition(name))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, no-store")
+	return s.ServeDirect(ctx, w, r, assetID)
+}
+
+func formatAttachmentDisposition(filename string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
+			return '_'
+		}
+		return r
+	}, filename)
+	if cleaned == "" {
+		cleaned = "download"
+	}
+	var ascii strings.Builder
+	for _, r := range cleaned {
+		switch {
+		case r >= 0x20 && r <= 0x7e && r != '"' && r != '\\' && r != ';':
+			ascii.WriteRune(r)
+		default:
+			ascii.WriteByte('_')
+		}
+	}
+	fallback := strings.TrimSpace(ascii.String())
+	if fallback == "" {
+		fallback = "download"
+	}
+	encoded := url.PathEscape(cleaned)
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallback, encoded)
 }
 
 // ServeRemuxMaster implements Tier 1 Pure-Go CMAF Remux master.m3u8 generation.

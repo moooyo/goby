@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   api,
   type ItemDetail,
@@ -56,8 +56,15 @@ import {
   isPgsCodec,
   isVttOrSrtCodec,
   resolveAssFontUrls,
+  shiftVttTimestamps,
   srtToWebVtt,
 } from '../lib/subtitles/vtt.ts';
+import {
+  DEFAULT_USER_PREFS,
+  formatSubtitleOffsetMs,
+  matchPreferredTrackIndex,
+  type UserPlaybackPrefs,
+} from '../lib/preferences.ts';
 import { Icon } from '../components/Icons';
 
 const HEARTBEAT_INTERVAL_MS = 8_000;
@@ -66,6 +73,8 @@ interface PlayerPageProps {
   itemId: number;
   assetId?: number;
   restart?: boolean;
+  prefs?: UserPlaybackPrefs;
+  onUpdatePrefs?: (patch: Partial<UserPlaybackPrefs>) => Promise<void>;
   onExit: () => void;
   onPlayItem?: (itemId: number, restart?: boolean, assetId?: number) => void;
   onStateChanged: () => void;
@@ -80,6 +89,8 @@ export function PlayerPage({
   itemId,
   assetId,
   restart = false,
+  prefs = DEFAULT_USER_PREFS,
+  onUpdatePrefs,
   onExit,
   onPlayItem,
   onStateChanged,
@@ -112,7 +123,18 @@ export function PlayerPage({
   const [negotiatedAudioIdx, setNegotiatedAudioIdx] = useState<number | undefined>(undefined);
   const [selectedSubIdx, setSelectedSubIdx] = useState<number>(-1);
   const [vttBlobUrl, setVttBlobUrl] = useState<string>('');
+  const [subtitleOffsetMs, setSubtitleOffsetMs] = useState<number>(0);
+  const [showSubTune, setShowSubTune] = useState<boolean>(false);
   const [renegotiateNonce, setRenegotiateNonce] = useState(0);
+
+  const subtitleOffsetMsRef = useRef<number>(0);
+  subtitleOffsetMsRef.current = subtitleOffsetMs;
+  const rawVttRef = useRef<string>('');
+  const vttBlobUrlRef = useRef<string>('');
+  const jassubRef = useRef<JassubInstanceLike | null>(null);
+  const pgsRendererRef = useRef<PgsCanvasRenderer | null>(null);
+  const prefTracksAppliedRef = useRef<boolean>(false);
+  const autoSkippedMarkersRef = useRef<Set<string>>(new Set());
 
   const [renditionLadder, setRenditionLadder] = useState<readonly RenditionInfo[]>(DEFAULT_RENDITION_LADDER);
   const [qualityCap, setQualityCap] = useState<QualityCap | null>(null);
@@ -237,7 +259,32 @@ export function PlayerPage({
         if (selectedAudioIdx === undefined && resp.selected_audio_idx >= 0) {
           setSelectedAudioIdx(resp.selected_audio_idx);
         }
-        if (!subPreferenceTouchedRef.current && resp.selected_sub_idx >= 0 && selectedSubIdx < 0) {
+        if (!prefTracksAppliedRef.current) {
+          prefTracksAppliedRef.current = true;
+          const prefAudio = matchPreferredTrackIndex(resp.audio_tracks, prefs.preferred_audio_lang);
+          if (prefAudio !== undefined && prefAudio !== resp.selected_audio_idx) {
+            setSelectedAudioIdx(prefAudio);
+            resumeTargetMsRef.current = resp.position_ms;
+            setNegotiatedAudioIdx(prefAudio);
+          }
+          if (!subPreferenceTouchedRef.current) {
+            if (prefs.preferred_sub_lang === 'off') {
+              subPreferenceTouchedRef.current = true;
+              setSelectedSubIdx(-1);
+            } else {
+              const prefSub = matchPreferredTrackIndex(
+                resp.subtitle_tracks,
+                prefs.preferred_sub_lang,
+              );
+              if (prefSub !== undefined) {
+                subPreferenceTouchedRef.current = true;
+                setSelectedSubIdx(prefSub);
+              } else if (resp.selected_sub_idx >= 0 && selectedSubIdx < 0) {
+                setSelectedSubIdx(resp.selected_sub_idx);
+              }
+            }
+          }
+        } else if (!subPreferenceTouchedRef.current && resp.selected_sub_idx >= 0 && selectedSubIdx < 0) {
           setSelectedSubIdx(resp.selected_sub_idx);
         }
       })
@@ -470,6 +517,11 @@ export function PlayerPage({
         : undefined;
 
     if (!track || !track.url || session.subtitle_delivery === 'burn_in') {
+      rawVttRef.current = '';
+      if (vttBlobUrlRef.current) {
+        URL.revokeObjectURL(vttBlobUrlRef.current);
+        vttBlobUrlRef.current = '';
+      }
       setVttBlobUrl('');
       return;
     }
@@ -478,6 +530,7 @@ export function PlayerPage({
     try {
       resolvedSubUrl = api.resolveMediaUrl(track.url);
     } catch {
+      rawVttRef.current = '';
       setVttBlobUrl('');
       return;
     }
@@ -485,9 +538,9 @@ export function PlayerPage({
     const controller = new AbortController();
     let jassubInstance: JassubInstanceLike | null = null;
     let pgsRenderer: PgsCanvasRenderer | null = null;
-    let createdBlobUrl = '';
 
     if (isAssCodec(track.codec)) {
+      rawVttRef.current = '';
       setVttBlobUrl('');
       void (async () => {
         try {
@@ -507,6 +560,7 @@ export function PlayerPage({
             video,
             canvas: canvas ?? undefined,
             subContent: scriptText,
+            timeOffset: -(subtitleOffsetMsRef.current / 1000),
             workerUrl: bundle.assets.workerUrl,
             wasmUrl: bundle.assets.wasmUrl,
             modernWasmUrl: bundle.assets.modernWasmUrl,
@@ -519,6 +573,7 @@ export function PlayerPage({
             libassMemoryLimit: 64,
             libassGlyphLimit: 2048,
           });
+          jassubRef.current = jassubInstance;
           await jassubInstance.ready;
         } catch (err) {
           if (controller.signal.aborted) return;
@@ -533,14 +588,17 @@ export function PlayerPage({
         }
       })();
     } else if (isPgsCodec(track.codec)) {
+      rawVttRef.current = '';
       setVttBlobUrl('');
       if (pgsCanvas && canRenderClientPGS()) {
         const renderer = new PgsCanvasRenderer({
           video,
           canvas: pgsCanvas,
           url: resolvedSubUrl,
+          timeOffsetMs: subtitleOffsetMsRef.current,
         });
         pgsRenderer = renderer;
+        pgsRendererRef.current = renderer;
         void renderer.load().catch((err) => {
           if (controller.signal.aborted) return;
           disableClientPGS();
@@ -561,31 +619,67 @@ export function PlayerPage({
           const raw = await resp.text();
           if (controller.signal.aborted) return;
           const vtt = srtToWebVtt(raw);
-          createdBlobUrl = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
-          setVttBlobUrl(createdBlobUrl);
+          rawVttRef.current = vtt;
+          const shifted = shiftVttTimestamps(vtt, subtitleOffsetMsRef.current);
+          const nextUrl = URL.createObjectURL(new Blob([shifted], { type: 'text/vtt' }));
+          if (vttBlobUrlRef.current) {
+            URL.revokeObjectURL(vttBlobUrlRef.current);
+          }
+          vttBlobUrlRef.current = nextUrl;
+          setVttBlobUrl(nextUrl);
         } catch {
           if (!controller.signal.aborted) {
+            rawVttRef.current = '';
             setVttBlobUrl('');
           }
         }
       })();
     } else {
+      rawVttRef.current = '';
       setVttBlobUrl('');
     }
 
     return () => {
       controller.abort();
       if (jassubInstance) {
+        if (jassubRef.current === jassubInstance) {
+          jassubRef.current = null;
+        }
         void jassubInstance.destroy().catch(() => undefined);
       }
       if (pgsRenderer) {
+        if (pgsRendererRef.current === pgsRenderer) {
+          pgsRendererRef.current = null;
+        }
         pgsRenderer.dispose();
       }
-      if (createdBlobUrl) {
-        URL.revokeObjectURL(createdBlobUrl);
+      if (vttBlobUrlRef.current) {
+        URL.revokeObjectURL(vttBlobUrlRef.current);
+        vttBlobUrlRef.current = '';
       }
+      rawVttRef.current = '';
     };
   }, [session, selectedSubIdx, onNotify]);
+
+  // Apply live subtitle timing offset across VTT/SRT, ASS (jassub), and PGS without network re-fetch.
+  useEffect(() => {
+    if (jassubRef.current) {
+      jassubRef.current.timeOffset = -(subtitleOffsetMs / 1000);
+      void jassubRef.current.resize(true).catch(() => undefined);
+    }
+    if (pgsRendererRef.current) {
+      pgsRendererRef.current.setTimeOffsetMs(subtitleOffsetMs);
+    }
+    if (rawVttRef.current) {
+      const shifted = shiftVttTimestamps(rawVttRef.current, subtitleOffsetMs);
+      const nextUrl = URL.createObjectURL(new Blob([shifted], { type: 'text/vtt' }));
+      if (vttBlobUrlRef.current) {
+        URL.revokeObjectURL(vttBlobUrlRef.current);
+      }
+      vttBlobUrlRef.current = nextUrl;
+      setVttBlobUrl(nextUrl);
+    }
+  }, [subtitleOffsetMs]);
 
   // Synchronize HTMLMediaElement.textTracks mode so dynamically mounted/removed WebVTT
   // <track> elements immediately display cues or turn completely off in Chromium/WebKit.
@@ -742,7 +836,7 @@ export function PlayerPage({
 
   // Countdown timer for auto-playing the next episode once Up Next is visible.
   useEffect(() => {
-    if (!upNextVisible) {
+    if (!upNextVisible || !prefs.auto_play_next) {
       setUpNextCountdown(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
       return undefined;
     }
@@ -750,13 +844,13 @@ export function PlayerPage({
       setUpNextCountdown((prev) => (prev > 0 ? prev - 1 : 0));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [upNextVisible]);
+  }, [upNextVisible, prefs.auto_play_next]);
 
   useEffect(() => {
-    if (upNextVisible && upNextCountdown === 0) {
+    if (upNextVisible && prefs.auto_play_next && upNextCountdown === 0) {
       handlePlayNextEpisode();
     }
-  }, [upNextVisible, upNextCountdown, handlePlayNextEpisode]);
+  }, [upNextVisible, prefs.auto_play_next, upNextCountdown, handlePlayNextEpisode]);
 
   const sourceVideoMeta = useMemo(
     () => extractSourceVideoMeta(item, session?.asset_id),
@@ -897,6 +991,22 @@ export function PlayerPage({
           event.preventDefault();
           togglePlayPause();
           break;
+        case '[':
+          event.preventDefault();
+          setSubtitleOffsetMs((prev) => {
+            const next = Math.max(-30_000, prev - 100);
+            onNotify(`Subtitle timing: ${formatSubtitleOffsetMs(next)}`);
+            return next;
+          });
+          break;
+        case ']':
+          event.preventDefault();
+          setSubtitleOffsetMs((prev) => {
+            const next = Math.min(30_000, prev + 100);
+            onNotify(`Subtitle timing: ${formatSubtitleOffsetMs(next)}`);
+            return next;
+          });
+          break;
         case 'ArrowLeft':
           event.preventDefault();
           seekByMs(-10_000);
@@ -977,6 +1087,31 @@ export function PlayerPage({
       positionMs < m.end_ms - 1000,
   );
 
+  // Honor user auto-skip Intro / Credits preferences at most once per marker interval.
+  useEffect(() => {
+    if (!activeMarker || loading || error) return;
+    const shouldSkipIntro = activeMarker.kind === 'intro' && prefs.auto_skip_intro;
+    const shouldSkipCredits =
+      activeMarker.kind === 'credits' && prefs.auto_skip_credits && !upNextVisible;
+    if (!shouldSkipIntro && !shouldSkipCredits) return;
+    const key = `${activeMarker.kind}:${activeMarker.start_ms}:${activeMarker.end_ms}`;
+    if (autoSkippedMarkersRef.current.has(key)) return;
+    autoSkippedMarkersRef.current.add(key);
+    seekToMs(activeMarker.end_ms);
+    onNotify(
+      `Auto-skipped ${activeMarker.title || (activeMarker.kind === 'credits' ? 'Credits' : 'Intro')}`,
+    );
+  }, [
+    activeMarker,
+    loading,
+    error,
+    prefs.auto_skip_intro,
+    prefs.auto_skip_credits,
+    upNextVisible,
+    seekToMs,
+    onNotify,
+  ]);
+
   const chapters = useMemo(
     () => extractChapterMarkers(session?.markers),
     [session?.markers],
@@ -1040,8 +1175,14 @@ export function PlayerPage({
 
   const displayedPositionMs = scrubbingMs ?? positionMs;
 
+  const playerStageStyle = {
+    '--goby-sub-scale': String(prefs.subtitle_font_scale),
+    '--goby-sub-bg-alpha': String(prefs.subtitle_bg_opacity),
+    '--goby-sub-bottom': `${prefs.subtitle_bottom_offset}%`,
+  } as CSSProperties;
+
   return (
-    <div className="player-shell" ref={stageRef}>
+    <div className="player-shell" ref={stageRef} style={playerStageStyle}>
       <header className="player-topbar">
         <div className="player-topbar__left">
           <button type="button" className="btn btn--ghost" onClick={handleExit}>
@@ -1230,7 +1371,7 @@ export function PlayerPage({
         {upNextVisible && nextEpisode && (
           <aside className="up-next-card" aria-label="Up Next">
             <div className="up-next-card__kicker">
-              Up Next · Playing in {upNextCountdown}s
+              {prefs.auto_play_next ? `Up Next · Playing in ${upNextCountdown}s` : 'Up Next'}
             </div>
             <div className="up-next-card__title">
               {formatEpisodeCode(nextEpisode.group_num, nextEpisode.item_num) ? (
@@ -1484,21 +1625,131 @@ export function PlayerPage({
             )}
 
             {session && session.subtitle_tracks.length > 0 && (
-              <label className="track-picker">
-                <Icon name="subtitles" size={16} />
-                <select
-                  aria-label="Subtitle track"
-                  value={selectedSubIdx}
-                  onChange={(e) => handleSubtitleChange(Number(e.target.value))}
-                >
-                  <option value={-1}>Subtitles Off</option>
-                  {session.subtitle_tracks.map((track) => (
-                    <option key={track.index} value={track.index}>
-                      {formatSubtitleLabel(track)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <>
+                <label className="track-picker">
+                  <Icon name="subtitles" size={16} />
+                  <select
+                    aria-label="Subtitle track"
+                    value={selectedSubIdx}
+                    onChange={(e) => handleSubtitleChange(Number(e.target.value))}
+                  >
+                    <option value={-1}>Subtitles Off</option>
+                    {session.subtitle_tracks.map((track) => (
+                      <option key={track.index} value={track.index}>
+                        {formatSubtitleLabel(track)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {selectedSubIdx >= 0 && session.subtitle_delivery !== 'burn_in' && (
+                  <div className="subtitle-tune-anchor">
+                    <button
+                      type="button"
+                      className={`btn btn--ghost subtitle-tune-trigger ${
+                        showSubTune || subtitleOffsetMs !== 0 ? 'is-active' : ''
+                      }`}
+                      aria-label="Subtitle timing and style"
+                      aria-expanded={showSubTune}
+                      title="Subtitle timing offset ([ / ]) and style"
+                      onClick={() => setShowSubTune((v) => !v)}
+                    >
+                      <span>{subtitleOffsetMs === 0 ? 'Sync' : formatSubtitleOffsetMs(subtitleOffsetMs)}</span>
+                    </button>
+
+                    {showSubTune && (
+                      <div
+                        className="subtitle-tune-popover"
+                        role="dialog"
+                        aria-label="Subtitle timing and style controls"
+                      >
+                        <div className="subtitle-tune-popover__header">
+                          <strong>Subtitle Sync</strong>
+                          <span className="subtitle-tune-popover__value">
+                            {formatSubtitleOffsetMs(subtitleOffsetMs)}
+                          </span>
+                        </div>
+                        <div className="subtitle-tune-popover__offsets">
+                          <button
+                            type="button"
+                            className="btn btn--ghost"
+                            onClick={() => setSubtitleOffsetMs((v) => Math.max(-30_000, v - 500))}
+                          >
+                            -500ms
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--ghost"
+                            onClick={() => setSubtitleOffsetMs((v) => Math.max(-30_000, v - 100))}
+                          >
+                            -100ms
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--ghost"
+                            onClick={() => setSubtitleOffsetMs(0)}
+                          >
+                            0ms
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--ghost"
+                            onClick={() => setSubtitleOffsetMs((v) => Math.min(30_000, v + 100))}
+                          >
+                            +100ms
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--ghost"
+                            onClick={() => setSubtitleOffsetMs((v) => Math.min(30_000, v + 500))}
+                          >
+                            +500ms
+                          </button>
+                        </div>
+
+                        {onUpdatePrefs && (
+                          <div className="subtitle-tune-popover__styles">
+                            <label className="subtitle-tune-popover__slider">
+                              <span>Size ({Math.round(prefs.subtitle_font_scale * 100)}%)</span>
+                              <input
+                                type="range"
+                                aria-label="Inline subtitle font size"
+                                min={0.75}
+                                max={1.75}
+                                step={0.05}
+                                value={prefs.subtitle_font_scale}
+                                onChange={(e) => {
+                                  void onUpdatePrefs({
+                                    subtitle_font_scale: Number(e.target.value),
+                                  }).catch(() => undefined);
+                                }}
+                              />
+                            </label>
+                            <label className="subtitle-tune-popover__slider">
+                              <span>
+                                Background ({Math.round(prefs.subtitle_bg_opacity * 100)}%)
+                              </span>
+                              <input
+                                type="range"
+                                aria-label="Inline subtitle background opacity"
+                                min={0}
+                                max={1}
+                                step={0.05}
+                                value={prefs.subtitle_bg_opacity}
+                                onChange={(e) => {
+                                  void onUpdatePrefs({
+                                    subtitle_bg_opacity: Number(e.target.value),
+                                  }).catch(() => undefined);
+                                }}
+                              />
+                            </label>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
             )}
 
             <label className="track-picker">

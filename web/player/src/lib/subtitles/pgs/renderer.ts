@@ -71,6 +71,7 @@ export interface PgsCanvasRendererOptions {
   readonly video: HTMLVideoElement;
   readonly canvas: HTMLCanvasElement;
   readonly url: string;
+  readonly timeOffsetMs?: number;
 }
 
 export class PgsCanvasRenderer {
@@ -79,6 +80,7 @@ export class PgsCanvasRenderer {
   private readonly url: string;
   private readonly abortController = new AbortController();
 
+  private timeOffsetMs = 0;
   private ctx: CanvasRenderingContext2D | null = null;
   private offscreenCanvas: HTMLCanvasElement | null = null;
   private offscreenCtx: CanvasRenderingContext2D | null = null;
@@ -100,7 +102,19 @@ export class PgsCanvasRenderer {
     this.video = options.video;
     this.canvas = options.canvas;
     this.url = options.url;
+    this.timeOffsetMs = Number.isFinite(options.timeOffsetMs) ? Math.round(options.timeOffsetMs!) : 0;
     this.canvas.style.pointerEvents = 'none';
+  }
+
+  /**
+   * Adjusts subtitle timing in milliseconds. Positive values delay subtitles
+   * (appear later); negative values advance them.
+   */
+  setTimeOffsetMs(offsetMs: number): void {
+    const next = Number.isFinite(offsetMs) ? Math.round(offsetMs) : 0;
+    if (this.timeOffsetMs === next) return;
+    this.timeOffsetMs = next;
+    this.render(true);
   }
 
   /**
@@ -272,7 +286,8 @@ export class PgsCanvasRenderer {
   private render(force: boolean): void {
     if (this.disposed || !this.track || !this.ctx) return;
 
-    const cueIdx = findPgsCueIndexAtTime(this.track, this.video.currentTime);
+    const effectiveSec = Math.max(0, this.video.currentTime - this.timeOffsetMs / 1000);
+    const cueIdx = findPgsCueIndexAtTime(this.track, effectiveSec);
     const cue: PgsCue | null = cueIdx >= 0 ? this.track.cues[cueIdx]! : null;
 
     const videoRect = this.video.getBoundingClientRect();

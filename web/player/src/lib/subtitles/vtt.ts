@@ -31,6 +31,61 @@ export function srtToWebVtt(raw: string): string {
   return `WEBVTT\n\n${converted}\n`;
 }
 
+function parseVttTimestampMs(ts: string): number {
+  const parts = ts.split(':');
+  let hours = 0;
+  let mins = 0;
+  let secPart = '';
+  if (parts.length === 3) {
+    hours = Number.parseInt(parts[0]!, 10);
+    mins = Number.parseInt(parts[1]!, 10);
+    secPart = parts[2]!;
+  } else {
+    mins = Number.parseInt(parts[0]!, 10);
+    secPart = parts[1]!;
+  }
+  const [secStr, msStr] = secPart.split('.');
+  const secs = Number.parseInt(secStr ?? '0', 10);
+  const ms = Number.parseInt((msStr ?? '0').padEnd(3, '0').slice(0, 3), 10);
+  return ((hours * 60 + mins) * 60 + secs) * 1000 + ms;
+}
+
+function formatVttTimestampMs(totalMs: number): string {
+  const clamped = Math.max(0, Math.round(totalMs));
+  const hours = Math.floor(clamped / 3_600_000);
+  const remAfterHours = clamped % 3_600_000;
+  const mins = Math.floor(remAfterHours / 60_000);
+  const remAfterMins = remAfterHours % 60_000;
+  const secs = Math.floor(remAfterMins / 1000);
+  const ms = remAfterMins % 1000;
+  return (
+    `${String(hours).padStart(2, '0')}:` +
+    `${String(mins).padStart(2, '0')}:` +
+    `${String(secs).padStart(2, '0')}.` +
+    `${String(ms).padStart(3, '0')}`
+  );
+}
+
+/**
+ * Shifts all WebVTT cue start/end timestamps by offsetMs.
+ * Positive offsetMs delays subtitles (they appear later); negative advances them.
+ * Shifted timestamps are clamped at 00:00:00.000.
+ */
+export function shiftVttTimestamps(vtt: string, offsetMs: number): string {
+  if (!Number.isFinite(offsetMs) || Math.round(offsetMs) === 0) {
+    return vtt;
+  }
+  const delta = Math.round(offsetMs);
+  return vtt.replace(
+    /^((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})(\s*-->\s*)((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})(.*)$/gm,
+    (_full, startTs: string, arrow: string, endTs: string, rest: string) => {
+      const nextStart = Math.max(0, parseVttTimestampMs(startTs) + delta);
+      const nextEnd = Math.max(nextStart + 1, parseVttTimestampMs(endTs) + delta);
+      return `${formatVttTimestampMs(nextStart)}${arrow}${formatVttTimestampMs(nextEnd)}${rest}`;
+    },
+  );
+}
+
 export function resolveAssFontUrls(
   fontUrls: readonly string[] | undefined,
   resolveUrl: (rawUrl: string) => string,

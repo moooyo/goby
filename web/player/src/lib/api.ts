@@ -6,6 +6,7 @@ import type {
   AudioTrackDTO,
   BrowseLibraryOptions,
   CapabilitiesResponse,
+  ChangePasswordRequest,
   ClientCapability,
   CollectionCreateRequest,
   CollectionKind,
@@ -15,6 +16,7 @@ import type {
   EntityCredit,
   HomeResponse,
   ItemDetail,
+  ItemDownloadResponse,
   ItemKind,
   ItemListResponse,
   ItemPageResponse,
@@ -40,7 +42,10 @@ import type {
   SortField,
   SubtitleDelivery,
   SubtitleTrackDTO,
+  UpdatePreferencesRequest,
   UserItemSummary,
+  UserSessionItem,
+  UserSessionsResponse,
 } from '../../../shared/nativeSdk.ts';
 
 export { GobyNativeClient, NativeApiError };
@@ -48,6 +53,7 @@ export type {
   AudioTrackDTO,
   BrowseLibraryOptions,
   CapabilitiesResponse,
+  ChangePasswordRequest,
   ClientCapability,
   CollectionCreateRequest,
   CollectionKind,
@@ -57,6 +63,7 @@ export type {
   EntityCredit,
   HomeResponse,
   ItemDetail,
+  ItemDownloadResponse,
   ItemKind,
   ItemListResponse,
   ItemPageResponse,
@@ -82,7 +89,10 @@ export type {
   SortField,
   SubtitleDelivery,
   SubtitleTrackDTO,
+  UpdatePreferencesRequest,
   UserItemSummary,
+  UserSessionItem,
+  UserSessionsResponse,
 };
 
 const SESSION_STORAGE_KEY = 'goby.player.native.session.v1';
@@ -353,6 +363,53 @@ export class PlayerApiClient {
 
   getEventsWebSocketUrl(locationOrigin?: string): string | null {
     return this.sdk.getEventsWebSocketUrl(locationOrigin);
+  }
+
+  async changePassword(
+    currentPassword: string,
+    newPassword: string,
+    signal?: AbortSignal,
+  ): Promise<PlayerAuthSession> {
+    const res = await this.sdk.changeOwnPassword(currentPassword, newPassword, signal);
+    const next: PlayerAuthSession = {
+      token: res.access_token,
+      sessionId: res.session_id,
+      user: res.user,
+    };
+    this.setSession(next);
+    return next;
+  }
+
+  async updatePreferences(
+    uiPrefs: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<MeResponse> {
+    const res = await this.sdk.updateOwnPreferences(uiPrefs, signal);
+    if (this.session) {
+      const updated: PlayerAuthSession = {
+        ...this.session,
+        sessionId: res.session_id,
+        user: res.user,
+      };
+      this.setSession(updated);
+    }
+    return res;
+  }
+
+  listOwnSessions(signal?: AbortSignal): Promise<UserSessionsResponse> {
+    return this.sdk.listOwnSessions(signal);
+  }
+
+  revokeOwnSession(sessionId: number, signal?: AbortSignal): Promise<void> {
+    return this.sdk.revokeOwnSession(sessionId, signal);
+  }
+
+  getItemDownloadUrl(
+    itemId: number,
+    opts?: { asset_id?: number; version_id?: number },
+    signal?: AbortSignal,
+  ): Promise<ItemDownloadResponse> {
+    return this.sdk.getItemDownloadUrl(itemId, opts, signal);
   }
 
   private async requestNativeJson<T>(

@@ -157,6 +157,10 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/login", h.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", h.withAuth(h.handleLogout))
 	mux.HandleFunc("GET /api/v1/auth/me", h.withAuth(h.handleMe))
+	mux.HandleFunc("POST /api/v1/auth/me/password", h.withAuth(h.handleChangeOwnPassword))
+	mux.HandleFunc("PATCH /api/v1/auth/me/preferences", h.withAuth(h.handleUpdateOwnPreferences))
+	mux.HandleFunc("GET /api/v1/auth/me/sessions", h.withAuth(h.handleListOwnSessions))
+	mux.HandleFunc("DELETE /api/v1/auth/me/sessions/{sessionId}", h.withAuth(h.handleRevokeOwnSession))
 
 	// Realtime WebSocket state synchronization (RFC 6455)
 	mux.HandleFunc("GET /api/v1/events", h.handleEvents)
@@ -167,6 +171,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/series/{seriesId}/seasons", h.withAuth(h.handleSeriesSeasons))
 	mux.HandleFunc("GET /api/v1/series/{seriesId}/episodes", h.withAuth(h.handleSeriesEpisodes))
 	mux.HandleFunc("GET /api/v1/items/{itemId}", h.withAuth(h.handleGetItem))
+	mux.HandleFunc("GET /api/v1/items/{itemId}/download", h.withAuth(h.handleItemDownload))
 	mux.HandleFunc("GET /api/v1/search", h.withAuth(h.handleSearch))
 
 	// Collections & Playlists (boxsets + ordered playlists with per-user ACL shares)
