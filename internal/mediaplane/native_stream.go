@@ -2,6 +2,7 @@ package mediaplane
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -392,8 +393,11 @@ func (s *Service) serveNativeHybridAudioStream(
 		}
 		data, serr := fetchSeg(localIdx)
 		if serr != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			_ = fw.WriteError(opts.Epoch, mediaframe.ErrorPayload{
-				Code:      "hybrid_audio_failed",
+				Code:      nativeStreamErrorCode(serr, "hybrid_audio_failed"),
 				Message:   serr.Error(),
 				Retryable: true,
 			})
@@ -642,7 +646,7 @@ func (s *Service) serveNativeTranscodeStream(
 					return nil
 				}
 				_ = fw.WriteError(opts.Epoch, mediaframe.ErrorPayload{
-					Code:      "transcode_failed",
+					Code:      nativeStreamErrorCode(serr, "transcode_failed"),
 					Message:   serr.Error(),
 					Retryable: true,
 				})
@@ -678,7 +682,7 @@ func (s *Service) serveNativeTranscodeStream(
 				return nil
 			}
 			_ = fw.WriteError(opts.Epoch, mediaframe.ErrorPayload{
-				Code:      "transcode_failed",
+				Code:      nativeStreamErrorCode(terr, "transcode_failed"),
 				Message:   terr.Error(),
 				Retryable: true,
 			})
@@ -724,4 +728,16 @@ func (s *Service) totalGridSegments(durationMS int64) int {
 		return 0
 	}
 	return int((durationMS + s.gridMS - 1) / s.gridMS)
+}
+
+func nativeStreamErrorCode(err error, fallback string) string {
+	var preemptErr requestPreemptedError
+	if errors.Is(err, ErrRequestPreempted) || (errors.As(err, &preemptErr) && preemptErr.RequestPreempted()) {
+		return "request_preempted"
+	}
+	var peErr poolExhaustedError
+	if errors.Is(err, ErrPoolExhausted) || (errors.As(err, &peErr) && peErr.PoolExhausted()) {
+		return "pool_exhausted"
+	}
+	return fallback
 }

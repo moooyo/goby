@@ -205,6 +205,18 @@ func TestNativeStreamMidStreamErrorEmitsTypeErrorFrame(t *testing.T) {
 	}
 }
 
+func TestNativeStreamErrorCodeClassification(t *testing.T) {
+	if got := nativeStreamErrorCode(ErrRequestPreempted, "transcode_failed"); got != "request_preempted" {
+		t.Fatalf("ErrRequestPreempted code = %q, want request_preempted", got)
+	}
+	if got := nativeStreamErrorCode(ErrPoolExhausted, "transcode_failed"); got != "pool_exhausted" {
+		t.Fatalf("ErrPoolExhausted code = %q, want pool_exhausted", got)
+	}
+	if got := nativeStreamErrorCode(errors.New("boom"), "hybrid_audio_failed"); got != "hybrid_audio_failed" {
+		t.Fatalf("generic error code = %q, want hybrid_audio_failed", got)
+	}
+}
+
 type decodedMediaFrame struct {
 	hdr     mediaframe.Header
 	payload []byte
