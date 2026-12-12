@@ -35,12 +35,15 @@ docker compose --env-file deploy/oci/.env \
 
 - `deploy/oci/Caddyfile.example` routes `/api/v1`, `/media/v1`, `/emby`, `/embywebsocket`, and `/healthz` on `GOBY_PUBLIC_DOMAIN` to `goby` replicas while isolating `/admin/v1` and `goby-admin` to `GOBY_ADMIN_DOMAIN`.
 - `deploy/oci/compose.ha-proxy.override.yaml` runs `caddy:2-alpine` rootless (`10001:10001`, read-only rootfs, `cap_drop: [ALL]`) on container ports `8080`/`8443` mapped to host ports `80`/`443` (TCP + UDP/HTTP3).
-- For shared multi-replica media storage, configure `GOBY_S3_ENDPOINT` / `GOBY_S3_BUCKET` (S3/MinIO BlobStore CAS + L2 SegmentStore) and `GOBY_PEER_URLS` with unique per-replica `GOBY_INTERNAL_URL` addresses for LAN Peer-Fetch.
-- Set `GOBY_TRANSCODE_GRID_MS=4000` (default) for deterministic CMAF transcode windows (`1000`–`10000` ms supported; sub-second first chunks stream progressively over `/media/v1/assets/{assetId}/stream` `mediaframe.v1` and LL-HLS), `GOBY_SEARCH_BACKEND=tantivy` (default) for node-local embedded Rust Tantivy search (`GOBY_SEARCH_INDEX_DIR=/var/lib/goby/search-index`), `GOBY_LOG_LEVEL=info` (`debug|info|warn|error`), and optional `GOBY_TMDB_API_KEY` for built-in online metadata scraping.
+- For shared multi-replica media storage, configure `GOBY_S3_ENDPOINT` / `GOBY_S3_BUCKET` (S3/MinIO BlobStore CAS + L2 SegmentStore) and a unique addressable `GOBY_INTERNAL_URL` per replica for dynamic PostgreSQL `cluster_nodes` peer discovery (with optional static `GOBY_PEER_URLS` merged in) to enable LAN Peer-Fetch.
+- Set `GOBY_TRANSCODE_GRID_MS=4000` (default) for deterministic CMAF transcode windows (`1000`–`10000` ms supported; sub-second first chunks stream progressively over `/media/v1/assets/{assetId}/stream` `mediaframe.v1` and LL-HLS), `GOBY_SEARCH_BACKEND=tantivy` (default; `pg` fallback) for node-local embedded Rust Tantivy search (`GOBY_SEARCH_INDEX_DIR=/var/lib/goby/search-index`, mounted per-replica so each node maintains its own index and `sync.seq` cursor), `GOBY_LOG_LEVEL=info` (`debug|info|warn|error`), and optional `GOBY_TMDB_API_KEY` or `GOBY_METADATA_PROVIDERS` for online metadata scraping.
 
 ## GPU Hardware Transcode Overrides (AMD / Intel QSV / NVIDIA NVENC)
 
-All GPU overlays keep `goby-worker` rootless (`read_only: true`, `no-new-privileges:true`), run the resident Rust `goby-gpu-helper` warm pool, and persist compiled shaders in the `goby-gpu-cache` volume (`/var/cache/goby-gpu`).
+All GPU overlays keep `goby-worker` rootless (`read_only: true`, `no-new-privileges:true`), run the resident multi-session Rust `goby-gpu-helper` shared-GPU engine, and persist compiled shaders in the `goby-gpu-cache` volume (`/var/cache/goby-gpu`).
+
+- **Phase 4 Multi-Session Shared-GPU Tuning**: `GOBY_WORKER_HELPER_SESSIONS` (on `goby-worker`) and `GOBY_HELPER_SESSIONS` (on `goby`) default to `4` (valid range `1..8`), multiplexing up to 8 concurrent transcode sessions inside each resident `goby-gpu-helper` process over a shared warm `AVHWDeviceContext` + Vulkan derivation (cutting helper OS processes and GPU device contexts by 75% vs. 1 session/process).
+- **Concurrency & Queueing**: Tune `GOBY_WORKER_ENCODE_SLOTS` (per-worker advertised slots, default `4` in Compose / `2` in binary), `GOBY_MAX_POOL_SLOTS` (control-plane concurrency cap across remote workers + local pool, default `8`, range `1..4096`), and `GOBY_QUEUE_TIMEOUT` (max foreground slot wait before `503`, default `8s`, range `(0s, 60s]`).
 
 ### AMD Radeon (VA-API + RADV Vulkan `libplacebo`)
 

@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: Goby Admin API v1
   version: 1.1.0
-  summary: Sole administrative control surface for Goby's clean-room architecture (RFC v1.2).
+  summary: Sole administrative control surface for Goby's clean-room architecture (RFC v2.0).
   description: |
     All administrative operations (user RBAC, session revocation, library CRUD and scanning,
     background job inspection, canonical metadata editing/locking and import/export, live

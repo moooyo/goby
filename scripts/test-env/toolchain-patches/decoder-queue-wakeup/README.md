@@ -37,8 +37,8 @@ authorized CT. The original `native-evidence01` failure remains recorded: its
 stop-waiter assertion incorrectly required normal draining after cancellation.
 The private candidate then passed the unchanged dual-input AMD media path with
 identical saved source prefixes, original stderr, source clocks, subtitle pixels,
-and cancellation checks. These are the selected candidate results in the
-[phase 2 record](../../../../docs/development/amd-media-phase2-20260919.md#decoder-queue-wakeup-candidate-acceptance),
+and cancellation checks. These are the selected candidate results from the historical
+phase 2 record (`docs/development/amd-media-phase2-20260919.md`, archived outside this clean-room tree),
 not acceptance of an untested successor installation or of the complete phase.
 
 For a manual authorized remote invocation, provide separate source/build roots

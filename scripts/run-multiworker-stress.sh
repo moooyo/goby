@@ -88,7 +88,7 @@ docker run -d --name "$CID_NODE" --network "$NET" \
   -v "${WORK_DIR}/media:/media:ro" \
   -v "${WORK_DIR}/blobs:/blobs" \
   -e "GOBY_DATABASE_URL=postgres://goby:goby@${CID_PG}:5432/goby?sslmode=disable" \
-  -e "GOBY_LISTEN_ADDR=0.0.0.0:8096" \
+  -e "GOBY_LISTEN=0.0.0.0:8096" \
   -e "GOBY_INTERNAL_URL=http://${CID_NODE}:8096" \
   -e "GOBY_TICKET_SECRET=${TICKET_SECRET}" \
   -e "GOBY_WORKER_SHARED_SECRET=${WORKER_SECRET}" \
@@ -120,7 +120,6 @@ for ((w = 1; w <= WORKER_COUNT; w++)); do
     -e "GOBY_WORKER_ENCODE_SLOTS=${WORKER_SLOTS}" \
     -e "GOBY_WORKER_HEARTBEAT_INTERVAL=3s" \
     -e "GOBY_WORKER_HW_BACKEND=software" \
-    -e "GOBY_WORKER_WARM_POOL=true" \
     -e "GOBY_WORKER_HELPER_BIN=/usr/local/bin/goby-gpu-helper" \
     "$IMG_WORKER" >/dev/null
 done

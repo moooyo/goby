@@ -2,10 +2,10 @@ openapi: 3.1.0
 info:
   title: Goby Clean-Room Native API v1 & MediaPlane v1
   version: 1.2.0
-  summary: Protocol-neutral consumer API, stateless MediaPlane v1, and remote worker fleet contract (RFC v1.2).
+  summary: Protocol-neutral consumer API, stateless MediaPlane v1, and remote worker fleet contract (RFC v2.0).
   description: |
     Goby's clean-room `/api/v1` and `/media/v1` contract is 100% independent of
-    Emby and Plex compatibility layers. All durations and positions are expressed
+    compatibility layers (such as Emby). All durations and positions are expressed
     in milliseconds (`int64`), item identifiers are canonical `int64` primary keys,
     client authentication uses standard `Authorization: Bearer <token>`, and media
     delivery uses stateless HMAC-SHA256 `?ticket=` capability tokens with zero DB RTTs.

@@ -1,7 +1,7 @@
-# Goby Clean-Room Architecture (RFC v1.2) — Homogeneous Multi-Node & Standalone Frontend Compose
+# Goby Clean-Room Architecture (RFC v2.0) — Homogeneous Multi-Node & Standalone Frontend Compose
 #
 # Components:
-#   - postgres:    PostgreSQL 17 (21 normalized tables + SKIP LOCKED jobs + LISTEN/NOTIFY)
+#   - postgres:    PostgreSQL 17 (normalized schema + SKIP LOCKED jobs + LISTEN/NOTIFY)
 #   - goby:        Homogeneous stateless nodes (set GOBY_REPLICAS=1 for single-node, >=2 for HA)
 #   - goby-worker: Optional stateless GPU/CPU Demux-at-Edge transcode pool (zero DB, zero media mounts)
 #   - goby-player: Standalone protocol-neutral consumer player SPA (/api/v1 + /media/v1 only)
@@ -9,7 +9,7 @@
 
 services:
   postgres:
-    # Set GOBY_POSTGRES_IMAGE=paradedb/paradedb:latest-pg17 to enable native Tantivy BM25 search via pg_search.
+    # Catalog full-text search & facet filtering run in the node-local Rust goby-search (Tantivy) engine.
     image: ${GOBY_POSTGRES_IMAGE:-postgres:17-bookworm}
     init: true
     cap_drop:
@@ -102,6 +102,9 @@ services:
       GOBY_SEARCH_INDEX_DIR: ${GOBY_SEARCH_INDEX_DIR:-/var/lib/goby/search-index}
       GOBY_HW_BACKEND: ${GOBY_HW_BACKEND:-software}
       GOBY_HW_DEVICE: ${GOBY_HW_DEVICE:-}
+      GOBY_HELPER_SESSIONS: ${GOBY_HELPER_SESSIONS:-4}
+      GOBY_MAX_POOL_SLOTS: ${GOBY_MAX_POOL_SLOTS:-}
+      GOBY_QUEUE_TIMEOUT: ${GOBY_QUEUE_TIMEOUT:-}
       GOBY_TRANSCODE_GRID_MS: ${GOBY_TRANSCODE_GRID_MS:-4000}
       # Multi-replica HA with LAN Peer-Fetch and Compute Owner routing discovers peers
       # dynamically via PostgreSQL cluster_nodes leases when each replica advertises a
@@ -119,6 +122,7 @@ services:
       GOBY_S3_PATH_STYLE: ${GOBY_S3_PATH_STYLE:-false}
       GOBY_TMDB_API_KEY: ${GOBY_TMDB_API_KEY:-}
       GOBY_TMDB_LANGUAGE: ${GOBY_TMDB_LANGUAGE:-zh-CN}
+      GOBY_METADATA_PROVIDERS: ${GOBY_METADATA_PROVIDERS:-}
       XDG_CACHE_HOME: /tmp
       GOBY_BOOTSTRAP_ADMIN_USER: ${GOBY_BOOTSTRAP_ADMIN_USER:-}
       GOBY_BOOTSTRAP_ADMIN_PASSWORD: ${GOBY_BOOTSTRAP_ADMIN_PASSWORD:-}
@@ -134,6 +138,9 @@ services:
       - type: volume
         source: goby-blobs
         target: /var/lib/goby/blobs
+      # Per-replica node-local Tantivy search index & sync.seq cursor (anonymous volume; never shared across replicas).
+      - type: volume
+        target: /var/lib/goby/search-index
       # Per-replica ephemeral NVMe spillover storage (anonymous volume; never shared across replicas).
       - type: volume
         target: /var/cache/goby/segcache
@@ -188,6 +195,7 @@ services:
       GOBY_WORKER_HW_BACKEND: ${GOBY_WORKER_HW_BACKEND:-software}
       GOBY_WORKER_HW_DEVICE: ${GOBY_WORKER_HW_DEVICE:-}
       GOBY_WORKER_HELPER_BIN: ${GOBY_WORKER_HELPER_BIN:-/usr/local/bin/goby-gpu-helper}
+      GOBY_WORKER_HELPER_SESSIONS: ${GOBY_WORKER_HELPER_SESSIONS:-4}
       GOBY_WORKER_GPU_CACHE_DIR: ${GOBY_WORKER_GPU_CACHE_DIR:-/var/cache/goby-gpu}
       GOBY_WORKER_MAX_JOBS_PER_HELPER: ${GOBY_WORKER_MAX_JOBS_PER_HELPER:-256}
       XDG_CACHE_HOME: /var/cache/goby-gpu

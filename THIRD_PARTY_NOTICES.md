@@ -9,8 +9,8 @@ The original third-party legal texts are preserved under
 [third_party/licenses](third_party/licenses/). Retain those files with this
 index. Their original copyright statements and terms are authoritative; the
 short identifiers below are evidence labels, not replacements for the texts.
-The [machine-readable inventory](docs/development/third-party-notices-inventory.json)
-records exact versions, lock checksums, cache paths, legal-file hashes and sizes,
+The historical machine-readable inventory (`docs/development/third-party-notices-inventory.json`,
+archived outside this clean-room tree) records exact versions, lock checksums, cache paths, legal-file hashes and sizes,
 copyright-source references, font mappings and unresolved entries.
 
 ## Collected scope

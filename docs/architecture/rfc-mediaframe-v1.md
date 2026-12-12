@@ -9,14 +9,14 @@
 
 ## 1. Motivation & Problem Statement
 
-Today, Goby's media compute and delivery path re-parses and rewrites ISO BMFF (`fMP4`/CMAF) boxes up to four times between libav and the browser:
+Prior to `mediaframe.v1`, Goby's media compute and delivery path re-parsed and rewrote ISO BMFF (`fMP4`/CMAF) boxes up to four times between libav and the browser:
 
-1. Rust `goby-media-engine` (`video.rs` / `audio.rs`) emits an opaque raw fMP4 byte stream onto an `os.Pipe`, losing structured timing, segment/part indices, and IDR flags at the process boundary.
-2. Go `internal/kernel/cmaf/stream` (`StreamSplitter`, `SegmentChunker`, `RebaseFragmentTiming`) parses every `moof`/`mdat` box off the pipe, computes rebase deltas, promotes `tfdt` v0->v1, rewrites `mfhd.sequence_number`, and patches `trun.data_offset`.
-3. `internal/mediaplane/llhls.go` parses those same `moof`/`mdat` chunks again (with a hardcoded 90 kHz timescale) to infer `#EXT-X-PART` durations and `INDEPENDENT=YES` markers, storing per-part state inside a node-local `llhlsTracker` that breaks under non-sticky multi-node L7 load balancers.
-4. `web/player` runs `hls.js` over LL-HLS for VOD playback, requiring private-API monkey-patches (`_handleFragmentLoadProgress`, `transmuxer.push`, `BUFFER_CODECS` `av01` rewrite) to keep `SourceBuffer.timestampOffset` from drifting during progressive 250ms/500ms chunk delivery.
+1. Rust `goby-media-engine` (`video.rs` / `audio.rs`) emitted an opaque raw fMP4 byte stream onto an `os.Pipe`, losing structured timing, segment/part indices, and IDR flags at the process boundary.
+2. Go `internal/kernel/cmaf/stream` (via the now-deleted `RebaseFragmentTiming`, `AudioScheduleAligner`, and `ConsumeCMAFStream` paths) parsed every `moof`/`mdat` box off the pipe, computed rebase deltas, promoted `tfdt` v0->v1, rewrote `mfhd.sequence_number`, and patched `trun.data_offset`.
+3. `internal/mediaplane/llhls.go` parsed those same `moof`/`mdat` chunks again (with a hardcoded 90 kHz timescale) to infer `#EXT-X-PART` durations and `INDEPENDENT=YES` markers, storing per-part state inside a node-local `llhlsTracker` that broke under non-sticky multi-node L7 load balancers.
+4. `web/player` ran `hls.js` over LL-HLS for VOD playback, requiring private-API monkey-patches (`_handleFragmentLoadProgress`, `transmuxer.push`, `BUFFER_CODECS` `av01` rewrite) to keep `SourceBuffer.timestampOffset` from drifting during progressive 250ms/500ms chunk delivery.
 
-**Goal ("One Wire, Zero Reparse"):** Define a single 32-byte big-endian binary framing format (`mediaframe.v1`) emitted once by the Rust media engine with authoritative timing, forwarded untouched through Go `segcache` and native HTTP/2 streaming (`/media/v1/stream`) into `web/player`'s MSE / `ManagedMediaSource` `SourceBuffer`, while allowing HLS/LL-HLS compatibility endpoints to render playlists solely from the 32-byte metadata without ever inspecting fMP4 boxes.
+**Goal ("One Wire, Zero Reparse"):** Define a single 32-byte big-endian binary framing format (`mediaframe.v1`) emitted once by the Rust media engine (`cmd/goby-gpu-helper/src/mediaframe.rs`) with authoritative timing, forwarded untouched through Go `segcache` and native HTTP/2 streaming (`/media/v1/assets/{assetId}/stream`) into `web/player`'s native MSE / `ManagedMediaSource` `SourceBuffer` (with `hls.js` completely removed), while allowing HLS/LL-HLS compatibility endpoints to render playlists solely from the 32-byte metadata without ever inspecting fMP4 boxes.
 
 ---
 
@@ -29,7 +29,7 @@ Today, Goby's media compute and delivery path re-parses and rewrites ISO BMFF (`
    - Native `web/player` MSE / `ManagedMediaSource` (raw passthrough of `[32B header][payload]`).
    - Standard VOD HLS / Emby clients (playlist metadata derived from headers; segment HTTP body is concatenated `PART` payloads).
    - Remote `goby-worker` -> `goby` compute-owner transport (replacing `workerwire.SegmentFrame` fragmentation/rebasing).
-5. **Forward-Compatible with Multi-Session Micro-Sharded Rust Engines**: Ready to multiplex concurrent sessions over a single IPC channel via an optional session envelope or per-stream transport.
+5. **Multi-Session Micro-Sharded Rust Engines (Delivered in Phase 4)**: Multiplexes up to 8 concurrent transcode sessions per resident `goby-gpu-helper` process (`GOBY_HELPER_SESSIONS` / `GOBY_WORKER_HELPER_SESSIONS`, default `4`) over a single anonymous `socketpair` with per-job `SCM_RIGHTS` output pipe FDs and a shared warm `AVHWDeviceContext`.
 
 ---
 
@@ -113,12 +113,12 @@ flowchart LR
 
   subgraph Go["Plane 1: Go Control & Zero-Copy MediaPlane"]
     CACHE["segcache (RingStore / PeerStore / S3)\nStores immutable PART payloads + PartMeta"]
-    NATIVE["GET /media/v1/stream\nZero-reparse [32B][payload] HTTP/2 stream"]
+    NATIVE["GET /media/v1/assets/{assetId}/stream\nZero-reparse [32B][payload] HTTP/2 stream"]
     HLS["Compat HLS / Emby\nRender .m3u8 from PartMeta\nServe concatenated PART bytes"]
   end
 
   subgraph Client["Clients"]
-    MSE["web/player\nNative MSE / ManagedMediaSource\n(~600 LOC TS, zero hls.js)"]
+    MSE["web/player\nNative MSE / ManagedMediaSource\n(zero hls.js)"]
     COMPAT["iOS < 17.1 / AirPlay / Emby Clients\nStandard VOD HLS / MPEG-TS"]
   end
 
@@ -129,9 +129,9 @@ flowchart LR
 
 ### 5.1 Rust `goby-media-engine` Producer Contract
 
-- `video.rs` and `audio.rs` wrap their `AVIOContext` write callback in a tiny `FrameWriter` buffer that captures each flushed `ftyp+moov` (`INIT`) and each flushed `moof+mdat` (`PART`) between `av_interleaved_write_frame(null)` + `av_write_frame(null)` boundaries.
+- `video.rs` and `audio.rs` wrap their `AVIOContext` write callback in `MediaFrameMuxSink` (`cmd/goby-gpu-helper/src/mediaframe.rs`), capturing each flushed `ftyp+moov` (`INIT`) and each flushed `moof+mdat` (`PART`) between muxer flush boundaries and handling Hybrid audio alignment in Rust (replacing the deleted Go `AudioScheduleAligner` and `ConsumeCMAFStream` paths).
 - Because `video.rs` already computes `frame_us`, `rel_us`, forced IDR placement, and chunk duration before flushing, it emits `[32B Header][exact box bytes]` atomically to the output fd.
-- In a future multi-session micro-sharded engine (4–8 concurrent `SessionActor`s per process sharing one VA-API/CUDA/QSV/VideoToolbox device context), each session either binds its own output pipe fd via `SCM_RIGHTS` or prefixes frames with a 4-byte `session_id` on a shared UDS/HTTP/2 channel.
+- In the delivered Phase 4 multi-session shared-GPU engine (`1..8` concurrent sessions per resident `goby-gpu-helper` process, default `4`, configured via `GOBY_HELPER_SESSIONS` / `GOBY_WORKER_HELPER_SESSIONS`), worker threads share one warm `SharedHwDevice` (`AVHWDeviceContext` + Vulkan derivations) with stream-key affinity (`CachedStreamSession`) and per-job isolated `CancelState`, each binding its own `SCM_RIGHTS` output pipe fd over a single multiplexed control `socketpair`.
 
 ### 5.2 Go `mediaplane` & `segcache` Consumer Contract
 
@@ -180,9 +180,9 @@ No `.m3u8` polling occurs during native playback.
 
 ## 7. Incremental Rollout & Verification Plan
 
-| Phase | Deliverable | Deletable Legacy Code | Verification Gate |
+| Phase | Deliverable | Legacy Code Retired | Verification Gate |
 | --- | --- | --- | --- |
-| **Phase 1: Kernel & Rust Producer** | Add stdlib `internal/kernel/mediaframe` (Go) and `frame.rs` (Rust); opt-in `output_framing: "mediaframe.v1"` in `JobStartPayload`. | None yet (dual-path during verification). | Golden byte-for-byte fMP4 tests + SSIM/PSNR/A-V sync quality gate (`media_quality_gate_test.go`). |
-| **Phase 2: Go Zero-Reparse Cutover** | Switch `gpupool`, `goby-worker`, `segcache`, and `mediaplane` to consume `mediaframe.v1` directly. | Remove `StreamSplitter` / `RebaseFragmentTiming` `tfdt` patching, `workerwire.SegmentFrame` reparsing, and `llhls.go` inline 90 kHz `moof` parser. | Multi-worker stress & continuous seek benchmark (`scripts/`), `go test -race ./...`, `./scripts/verify-arch.sh`. |
-| **Phase 3: Native `/media/v1/stream` + MSE/MMS Player** | Add streaming passthrough endpoint and ~600 LOC native MSE/MMS engine in `web/player` behind feature flag, then make default. | Remove `hls.js` dependency and private-API monkey-patches in `web/player/src/lib/playbackTuning.ts` and `PlayerPage.tsx`. | Playwright E2E (Chromium, WebKit/Safari MMS), continuous scrub TTFS < 300ms, zero `429`/`409`/`500`, zero A-V drift. |
+| **Phase 1: Kernel & Rust Producer** | **Delivered (`main`)** — Added stdlib `internal/kernel/mediaframe` (Go) and `cmd/goby-gpu-helper/src/mediaframe.rs` (`MediaFrameMuxSink`, Rust) with `output_framing: "mediaframe.v1"` in `JobStartPayload`. | Dual-path verification completed prior to Phase 2 cutover. | Golden byte-for-byte fMP4 tests + SSIM/PSNR/A-V sync quality gate (`media_quality_gate_test.go`). |
+| **Phase 2: Go Zero-Reparse Cutover** | **Delivered (`main`)** — Switched `gpupool`, `goby-worker`, `segcache`, and `mediaplane` to consume `mediaframe.v1` directly with Hybrid audio alignment moved into Rust `mediaframe.rs`. | Deleted obsolete fMP4 rebasing, `AudioScheduleAligner`, `ConsumeCMAFStream`, `workerwire.SegmentFrame` reparsing, and `llhls.go` inline 90 kHz `moof` parser. | Multi-worker stress & continuous seek benchmark (`scripts/`), `go test -race ./...`, `./scripts/verify-arch.sh`. |
+| **Phase 3: Native `/media/v1/assets/{assetId}/stream` + MSE/MMS Player** | **Delivered (`main`)** — Shipped native streaming passthrough endpoint and native MSE / Safari `ManagedMediaSource` engine in `web/player/src/lib/mediaframe/` as the default playback path (with Safari native HLS fallback). | Removed `hls.js` dependency and private-API monkey-patches from `web/player`. | Playwright E2E (Chromium, WebKit/Safari MMS), continuous scrub TTFS < 300ms, zero `429`/`409`/`500`, zero A-V drift. |
 | **Phase 4: Multi-Session Micro-Sharded Rust Engine** | **Delivered (`main`)** — `goby-gpu-helper` shares warm `AVHWDeviceContext` + Vulkan derivations across up to 8 concurrent worker threads per process (`SharedHwDevice` + `JobDispatcher` stream-key affinity + per-job isolated `CancelState`); `gpupool.Pool` multiplexes sessions over a single socketpair (`ShardSlots`, `GOBY_HELPER_SESSIONS` / `GOBY_WORKER_HELPER_SESSIONS`, default 4 sessions/process). | Reduces per-slot helper OS processes & GPU device contexts by 75% (e.g. 4 slots -> 1 shared process). | Multi-session race tests (`gpupool`, Rust `cargo test`), live `test-env` 16-user concurrent Seek benchmark comparing 1×4 vs 4×1 sharding. |

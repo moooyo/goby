@@ -89,7 +89,7 @@ if [[ "$BUILD_MODE" == "oci" ]]; then
     -v "${WORK_DIR}/media:/media:ro" \
     -v "${WORK_DIR}/blobs:/blobs" \
     -e "GOBY_DATABASE_URL=postgres://goby:goby@${CID_PG}:5432/goby?sslmode=disable" \
-    -e "GOBY_LISTEN_ADDR=0.0.0.0:8096" \
+    -e "GOBY_LISTEN=0.0.0.0:8096" \
     -e "GOBY_TICKET_SECRET=${TICKET_SECRET}" \
     -e "GOBY_MEDIA_ROOT=/media" \
     -e "GOBY_BLOB_DIR=/blobs" \
@@ -106,7 +106,7 @@ else
     -v "${WORK_DIR}/media:/media:ro" \
     -v "${WORK_DIR}/blobs:/blobs" \
     -e "GOBY_DATABASE_URL=postgres://goby:goby@${CID_PG}:5432/goby?sslmode=disable" \
-    -e "GOBY_LISTEN_ADDR=0.0.0.0:8096" \
+    -e "GOBY_LISTEN=0.0.0.0:8096" \
     -e "GOBY_TICKET_SECRET=${TICKET_SECRET}" \
     -e "GOBY_MEDIA_ROOT=/media" \
     -e "GOBY_BLOB_DIR=/blobs" \
