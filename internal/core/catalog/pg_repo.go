@@ -1437,28 +1437,15 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		p := addArg(blockedTags)
 		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
-	prefilterLimit := max(limit*2, 32)
-	if prefilterLimit > 128 {
-		prefilterLimit = 128
-	}
-	prefilterArg := addArg(prefilterLimit)
 	limitArg := addArg(limit)
 
-	// Materialize a small ordered prefix from user_item_state_resume_ordered_idx
-	// (zero sort, immune to PG17 generic-plan join reordering against catalog_items),
-	// then probe catalog_items_pkey via LATERAL and project ci columns directly so
-	// PG17 stops at LIMIT matching items with zero duplicate PK re-lookups.
+	// Stream directly from user_item_state_resume_ordered_idx in exact
+	// (last_played_at DESC NULLS LAST, item_id DESC) order, probing
+	// catalog_items_pkey via CROSS JOIN LATERAL to filter library_id,
+	// deleted_at, kind, and RBAC BEFORE applying LIMIT (zero pre-filter
+	// truncation and zero duplicate PK re-lookups).
 	selectSQL := fmt.Sprintf(`
-		WITH user_resume AS MATERIALIZED (
-			SELECT item_id, watched, position_ms, play_count, favorite, last_played_at
-			FROM user_item_state
-			WHERE user_id = %s
-			  AND position_ms > 0
-			  AND NOT watched
-			ORDER BY last_played_at DESC NULLS LAST, item_id DESC
-			LIMIT %s
-		),
-		page_raw AS (
+		WITH page_raw AS (
 			SELECT
 				ci.id,
 				ci.library_id,
@@ -1476,7 +1463,7 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 				uis.play_count,
 				uis.favorite,
 				uis.last_played_at
-			FROM user_resume uis
+			FROM user_item_state uis
 			CROSS JOIN LATERAL (
 				SELECT
 					ci.id,
@@ -1496,6 +1483,10 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 				  AND %s
 				LIMIT 1
 			) ci
+			WHERE uis.user_id = %s
+			  AND uis.position_ms > 0
+			  AND NOT uis.watched
+			ORDER BY uis.last_played_at DESC NULLS LAST, uis.item_id DESC
 			LIMIT %s
 		),
 		page AS (
@@ -1535,7 +1526,7 @@ func buildHomeResumeQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		LEFT JOIN catalog_metadata cm ON cm.item_id = p.id
 		LEFT JOIN page_durations dur ON dur.item_id = p.id
 		ORDER BY p.rn ASC
-	`, userArg, prefilterArg, pageMetaJoin, strings.Join(conds, " AND "), limitArg, pageDurationsCTE)
+	`, pageMetaJoin, strings.Join(conds, " AND "), userArg, limitArg, pageDurationsCTE)
 	return selectSQL, args
 }
 
@@ -1664,16 +1655,6 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		epAccessConds = append(epAccessConds, blockedTagsNotMatchSQL("cm.tags", p))
 		seriesAccessConds = append(seriesAccessConds, blockedTagsNotMatchSQL("sm.tags", p))
 	}
-	seriesCap := max(limit*3, 24)
-	if seriesCap > 60 {
-		seriesCap = 60
-	}
-	prefilterSeriesCap := max(seriesCap*4, 128)
-	if prefilterSeriesCap > 256 {
-		prefilterSeriesCap = 256
-	}
-	prefilterSeriesCapArg := addArg(prefilterSeriesCap)
-	seriesCapArg := addArg(seriesCap)
 	limitArg := addArg(limit)
 
 	epFilterSQL := ""
@@ -1685,58 +1666,43 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		seriesFilterSQL = " AND " + strings.Join(seriesAccessConds, " AND ")
 	}
 
-	// Drive directly from an Index-Only Scan on user_container_state_nextup_idx
-	// (reading at most prefilterSeriesCap series instead of scanning every watched
-	// item in user_item_state), validate series RBAC & default ordering scheme via
-	// LATERAL PK lookups (preventing catalog_items hash joins even before ANALYZE),
-	// then probe only the single next unwatched episode per series via LATERAL on
-	// catalog_orderings_series_idx.
+	// Stream directly from user_container_state_nextup_idx in exact
+	// (last_watched_at DESC NULLS LAST, container_id ASC) order. Filter
+	// library_id, deleted_at, RBAC, and incomplete-series
+	// (cic.total_count > ucs.watched_count) via LATERAL PK lookups BEFORE
+	// probing catalog_orderings and BEFORE applying LIMIT (zero pre-filter truncation).
 	selectSQL := fmt.Sprintf(`
-		WITH raw_last_watched AS MATERIALIZED (
+		WITH last_watched AS (
 			SELECT
 				ucs.container_id AS series_id,
 				ucs.scheme,
-				ucs.watched_count,
 				ucs.last_watched_at AS series_last_played_at,
 				ucs.last_watched_group_num AS last_group_num,
 				ucs.last_watched_item_num AS last_item_num,
 				ucs.last_watched_item_id AS last_ep_id
 			FROM user_container_state ucs
-			WHERE ucs.user_id = %s
-			  AND ucs.container_kind = 'series'
-			  AND ucs.watched_count > 0
-			  AND ucs.last_watched_item_id IS NOT NULL
-			ORDER BY ucs.last_watched_at DESC NULLS LAST, ucs.container_id ASC
-			LIMIT %s
-		),
-		last_watched AS MATERIALIZED (
-			SELECT
-				lw.series_id,
-				lw.scheme,
-				lw.series_last_played_at,
-				lw.last_group_num,
-				lw.last_item_num,
-				lw.last_ep_id
-			FROM raw_last_watched lw
 			CROSS JOIN LATERAL (
 				SELECT 1
 				FROM catalog_items s
 				JOIN libraries l
 					ON l.id = s.library_id
-				   AND l.default_ordering_scheme = lw.scheme
+				   AND l.default_ordering_scheme = ucs.scheme
 				JOIN container_item_counts cic
 					ON cic.container_id = s.id
-				   AND cic.scheme = lw.scheme
-				   AND cic.total_count > lw.watched_count
+				   AND cic.scheme = ucs.scheme
+				   AND cic.total_count > ucs.watched_count
 				%s
-				WHERE s.id = lw.series_id
+				WHERE s.id = ucs.container_id
 				  AND s.deleted_at IS NULL
 				  AND s.kind = 'series'
 				  AND s.library_id = ANY(%s)%s
 				LIMIT 1
 			) s
-			ORDER BY lw.series_last_played_at DESC NULLS LAST, lw.series_id ASC
-			LIMIT %s
+			WHERE ucs.user_id = %s
+			  AND ucs.container_kind = 'series'
+			  AND ucs.watched_count > 0
+			  AND ucs.last_watched_item_id IS NOT NULL
+			ORDER BY ucs.last_watched_at DESC NULLS LAST, ucs.container_id ASC
 		),
 		next_candidate AS (
 			SELECT
@@ -1769,15 +1735,21 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 				LIMIT 1
 			) nc
 		),
-		page AS (
+		page_raw AS (
 			SELECT
 				nc.id,
-				nc.series_last_played_at,
-				ROW_NUMBER() OVER (ORDER BY nc.series_last_played_at DESC NULLS LAST, nc.series_id ASC, nc.id ASC) AS rn
+				nc.series_last_played_at
 			FROM next_candidate nc
 			WHERE nc.position_ms = 0
 			ORDER BY nc.series_last_played_at DESC NULLS LAST, nc.series_id ASC, nc.id ASC
 			LIMIT %s
+		),
+		page AS (
+			SELECT
+				pr.id,
+				pr.series_last_played_at,
+				ROW_NUMBER() OVER () AS rn
+			FROM page_raw pr
 		),
 		%s
 		SELECT `+itemSummarySelectCols+`,
@@ -1795,7 +1767,7 @@ func buildHomeNextUpQuery(access UserAccess, libraryIDs []int64, limit int) (str
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
 		ORDER BY p.rn ASC
-	`, userArg, prefilterSeriesCapArg, seriesMetaJoin, libsArg, seriesFilterSQL, seriesCapArg,
+	`, seriesMetaJoin, libsArg, seriesFilterSQL, userArg,
 		epMetaJoin, epFilterSQL, userArg, limitArg, pageDurationsCTE, userArg)
 	return selectSQL, args
 }
@@ -2106,23 +2078,32 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		)`, strings.Join(streamConds, " AND ")))
 	}
 
-	needUserJoin := false
 	if filter.Watched != nil {
 		hasFacetOrAccessFilter = true
-		needUserJoin = true
 		if *filter.Watched {
-			conds = append(conds, "COALESCE(uis.watched, FALSE) = TRUE")
+			conds = append(conds, fmt.Sprintf(
+				"EXISTS (SELECT 1 FROM user_item_state uis WHERE uis.user_id = %s AND uis.item_id = ci.id AND uis.watched)",
+				userArg,
+			))
 		} else {
-			conds = append(conds, "COALESCE(uis.watched, FALSE) = FALSE")
+			conds = append(conds, fmt.Sprintf(
+				"NOT EXISTS (SELECT 1 FROM user_item_state uis WHERE uis.user_id = %s AND uis.item_id = ci.id AND uis.watched)",
+				userArg,
+			))
 		}
 	}
 	if filter.Favorite != nil {
 		hasFacetOrAccessFilter = true
-		needUserJoin = true
 		if *filter.Favorite {
-			conds = append(conds, "COALESCE(uis.favorite, FALSE) = TRUE")
+			conds = append(conds, fmt.Sprintf(
+				"EXISTS (SELECT 1 FROM user_item_state uis WHERE uis.user_id = %s AND uis.item_id = ci.id AND uis.favorite)",
+				userArg,
+			))
 		} else {
-			conds = append(conds, "COALESCE(uis.favorite, FALSE) = FALSE")
+			conds = append(conds, fmt.Sprintf(
+				"NOT EXISTS (SELECT 1 FROM user_item_state uis WHERE uis.user_id = %s AND uis.item_id = ci.id AND uis.favorite)",
+				userArg,
+			))
 		}
 	}
 
@@ -2133,9 +2114,6 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		} else {
 			matchedJoins = append(matchedJoins, "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id")
 		}
-	}
-	if needUserJoin {
-		matchedJoins = append(matchedJoins, fmt.Sprintf("LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s", userArg))
 	}
 
 	whereSQL := "TRUE"

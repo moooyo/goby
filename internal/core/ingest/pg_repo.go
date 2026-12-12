@@ -566,7 +566,7 @@ func (r *PGRepository) upsertHierarchy(
 				return 0, 0, 0, err
 			}
 		}
-		return trackID, 0, 0, nil
+		return trackID, albumID, 0, nil
 
 	default:
 		kind := normalizeCatalogKind(parsed.Kind)

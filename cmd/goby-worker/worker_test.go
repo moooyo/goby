@@ -1262,9 +1262,17 @@ func parseWorkerFMP4Fragments(t *testing.T, data []byte) []workerParsedFragment 
 
 func parseWorkerEmittedFragment(t *testing.T, initSeg, fragBytes []byte) workerParsedFragment {
 	t.Helper()
+	payload := fragBytes
+	if len(fragBytes) >= mediaframe.HeaderSize && fragBytes[0] == mediaframe.Magic[0] && fragBytes[1] == mediaframe.Magic[1] {
+		_, decoded, err := mediaframe.DecodeFrameBytes(fragBytes)
+		if err != nil {
+			t.Fatalf("parseWorkerEmittedFragment DecodeFrameBytes: %v", err)
+		}
+		payload = decoded
+	}
 	var buf bytes.Buffer
 	buf.Write(initSeg)
-	buf.Write(fragBytes)
+	buf.Write(payload)
 	frags := parseWorkerFMP4Fragments(t, buf.Bytes())
 	if len(frags) == 0 {
 		t.Fatal("parseWorkerEmittedFragment: no fragments found")
@@ -1738,6 +1746,9 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 	}
 
 	releaseRest := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRest) }) }
+	defer release()
 	exec := &mockStreamExecutor{
 		fn: func(_ context.Context, job workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
 			pr, pw := io.Pipe()
@@ -1746,14 +1757,14 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 				fw := mediaframe.NewWriter(pw)
 				_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, initBytes)
 				// Write Chunk 0 (500ms IDR) immediately, then block before Chunks 1..7.
-				_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR, SegIndex: uint32(job.StartSegment), PartIndex: 0}, buildChunk(0, true))
+				_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR, SegIndex: uint32(job.StartSegment), PartIndex: 0, StartUS: int64(job.StartSegment) * 4_000_000, DurationUS: 500_000}, buildChunk(0, true))
 				<-releaseRest
 				for ci := 1; ci < 8; ci++ {
 					flags := mediaframe.FlagVideo
 					if ci == 7 {
 						flags |= mediaframe.FlagFinalPart
 					}
-					_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: flags, SegIndex: uint32(job.StartSegment), PartIndex: uint16(ci)}, buildChunk(ci, false))
+					_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: flags, SegIndex: uint32(job.StartSegment), PartIndex: uint16(ci), StartUS: int64(job.StartSegment)*4_000_000 + int64(ci)*500_000, DurationUS: 500_000}, buildChunk(ci, false))
 				}
 				_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagVideo | mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
 			}()
@@ -1841,16 +1852,23 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 		t.Fatal("timed out waiting for immediate partial Chunk 0 frame over HTTP before Chunks 1..7 were produced")
 	}
 
-	if chunk0.Index != 2 || chunk0.IsFinal() || chunk0.Flags != workerwire.FlagPartialChunk || len(chunk0.Data) == 0 {
-		t.Fatalf("chunk0 frame = {idx:%d flags:0x%x final:%v len:%d}, want idx=2 partial non-empty",
+	if chunk0.Index != 2 || chunk0.IsFinal() || !chunk0.IsMediaFrame() || chunk0.Flags != (workerwire.FlagPartialChunk|workerwire.FlagMediaFrame) || len(chunk0.Data) == 0 {
+		t.Fatalf("chunk0 frame = {idx:%d flags:0x%x final:%v len:%d}, want idx=2 partial+mediaframe non-empty",
 			chunk0.Index, chunk0.Flags, chunk0.IsFinal(), len(chunk0.Data))
+	}
+	hdr0, pay0, decErr := mediaframe.DecodeFrameBytes(chunk0.Data)
+	if decErr != nil {
+		t.Fatalf("DecodeFrameBytes(chunk0): %v", decErr)
+	}
+	if hdr0.Type != mediaframe.TypePart || hdr0.SegIndex != 2 || hdr0.PartIndex != 0 || !hdr0.IsIDR() || hdr0.DurationUS != 500_000 {
+		t.Fatalf("unexpected chunk0 mediaframe header: %+v", hdr0)
 	}
 
 	// Unblock Chunks 1..7 and read remaining partial frames + finalization frame.
-	close(releaseRest)
+	release()
 	var combined bytes.Buffer
 	combined.Write(fInit.Data)
-	combined.Write(chunk0.Data)
+	combined.Write(pay0)
 	chunkCount := 1
 	sawFinal := false
 	sawEndOK := false
@@ -1870,7 +1888,17 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 			t.Fatalf("unexpected frame index %d, want 2", f.Index)
 		}
 		if len(f.Data) > 0 {
-			combined.Write(f.Data)
+			if !f.IsMediaFrame() {
+				t.Fatalf("expected FlagMediaFrame on part %d, got flags=0x%x", chunkCount, f.Flags)
+			}
+			phdr, ppay, perr := mediaframe.DecodeFrameBytes(f.Data)
+			if perr != nil {
+				t.Fatalf("DecodeFrameBytes(part %d): %v", chunkCount, perr)
+			}
+			if int(phdr.PartIndex) != chunkCount {
+				t.Fatalf("part %d header PartIndex = %d", chunkCount, phdr.PartIndex)
+			}
+			combined.Write(ppay)
 			chunkCount++
 		}
 		if f.IsFinal() {

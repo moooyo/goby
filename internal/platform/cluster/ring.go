@@ -3,7 +3,9 @@ package cluster
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -107,9 +109,43 @@ func NewRing(cfg RingConfig) *Ring {
 	return r
 }
 
+// ErrInvalidInternalURL is returned when a cluster node internal_url is not a
+// clean http:// or https:// base URL with a non-empty host.
+var ErrInvalidInternalURL = errors.New("cluster: invalid internal_url")
+
 // NormalizePeerURL trims whitespace and trailing slashes from a peer base URL.
 func NormalizePeerURL(raw string) string {
 	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+// ValidatePeerURL validates that raw is an http:// or https:// URL with a
+// non-empty host and no control characters, returning its normalized form.
+func ValidatePeerURL(raw string) (string, error) {
+	if strings.ContainsAny(raw, "\x00\r\n") {
+		return "", fmt.Errorf("%w: contains control characters", ErrInvalidInternalURL)
+	}
+	trimmed := NormalizePeerURL(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: empty", ErrInvalidInternalURL)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidInternalURL, err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("%w: scheme must be http or https (got %q)", ErrInvalidInternalURL, u.Scheme)
+	}
+	if strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" {
+		return "", fmt.Errorf("%w: missing host", ErrInvalidInternalURL)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("%w: userinfo not allowed", ErrInvalidInternalURL)
+	}
+	u.Scheme = scheme
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/"), nil
 }
 
 // SelfURL returns this node's normalized base URL.

@@ -2,7 +2,6 @@ package search
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,19 +16,66 @@ import (
 )
 
 const (
-	defaultStartupTimeout = 10 * time.Second
-	defaultRequestTimeout = 15 * time.Second
-	defaultWriterHeapMB   = 32
+	defaultStartupTimeout    = 10 * time.Second
+	defaultRequestTimeout    = 15 * time.Second
+	defaultWriterHeapMB      = 32
+	defaultRestartMinBackoff = 200 * time.Millisecond
+	defaultRestartMaxBackoff = 5 * time.Second
+	defaultHealthyResetAfter = 30 * time.Second
+	maxStderrBytes           = 64 * 1024
 )
+
+// cappedBuffer is a goroutine-safe bounded tail buffer used to capture child
+// process stderr without data races or unbounded memory growth.
+type cappedBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func newCappedBuffer(maxBytes int) *cappedBuffer {
+	if maxBytes <= 0 {
+		maxBytes = maxStderrBytes
+	}
+	return &cappedBuffer{max: maxBytes}
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return len(p), nil
+	}
+	if overflow := len(b.buf) + len(p) - b.max; overflow > 0 {
+		copy(b.buf, b.buf[overflow:])
+		b.buf = b.buf[:len(b.buf)-overflow]
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
 
 // Config configures the resident Rust goby-search Tantivy subprocess.
 type Config struct {
-	BinPath        string
-	IndexDir       string
-	WriterHeapMB   int
-	ReadThreads    int
-	StartupTimeout time.Duration
-	Logger         *slog.Logger
+	BinPath           string
+	IndexDir          string
+	WriterHeapMB      int
+	ReadThreads       int
+	StartupTimeout    time.Duration
+	RestartMinBackoff time.Duration
+	RestartMaxBackoff time.Duration
+	HealthyResetAfter time.Duration
+	OnRestart         func()
+	Logger            *slog.Logger
 }
 
 type callResult struct {
@@ -38,21 +84,29 @@ type callResult struct {
 }
 
 // Client manages a resident goby-search Rust subprocess over an inherited
-// anonymous AF_UNIX socketpair (fd 3) with full concurrent request multiplexing:
-// writes serialize only the frame emission while a background readLoop demuxes
-// responses by seq across all concurrent callers.
+// anonymous AF_UNIX socketpair (fd 3) with full concurrent request multiplexing
+// and automatic crash-restart supervision.
 type Client struct {
 	cfg    Config
 	logger *slog.Logger
 
-	lifeMu   sync.Mutex
-	cmd      *exec.Cmd
-	cancel   context.CancelFunc
-	conn     *os.File
-	stderr   *bytes.Buffer
-	started  bool
-	closed   bool
-	readDone chan struct{}
+	lifeMu          sync.Mutex
+	cmd             *exec.Cmd
+	cancel          context.CancelFunc
+	conn            *os.File
+	started         bool
+	readDone        chan struct{}
+	superviseCtx    context.Context
+	superviseCancel context.CancelFunc
+	superviseWG     sync.WaitGroup
+	restartCh       chan struct{}
+	lastStartTime   time.Time
+	onRestart       func()
+
+	closed      atomic.Bool
+	supervising atomic.Bool
+	generation  atomic.Uint64
+	stderr      atomic.Pointer[cappedBuffer]
 
 	writeMu   sync.Mutex
 	pendingMu sync.Mutex
@@ -71,15 +125,37 @@ func NewClient(cfg Config) *Client {
 	if cfg.WriterHeapMB <= 0 {
 		cfg.WriterHeapMB = defaultWriterHeapMB
 	}
+	if cfg.RestartMinBackoff <= 0 {
+		cfg.RestartMinBackoff = defaultRestartMinBackoff
+	}
+	if cfg.RestartMaxBackoff <= 0 {
+		cfg.RestartMaxBackoff = defaultRestartMaxBackoff
+	}
+	if cfg.RestartMaxBackoff < cfg.RestartMinBackoff {
+		cfg.RestartMaxBackoff = cfg.RestartMinBackoff
+	}
+	if cfg.HealthyResetAfter <= 0 {
+		cfg.HealthyResetAfter = defaultHealthyResetAfter
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Client{
-		cfg:     cfg,
-		logger:  logger,
-		pending: make(map[uint64]chan callResult),
+		cfg:       cfg,
+		logger:    logger,
+		onRestart: cfg.OnRestart,
+		restartCh: make(chan struct{}, 1),
+		pending:   make(map[uint64]chan callResult),
 	}
+}
+
+// SetOnRestart registers a callback invoked after the supervisor automatically
+// respawns a crashed goby-search subprocess and completes its hello handshake.
+func (c *Client) SetOnRestart(fn func()) {
+	c.lifeMu.Lock()
+	c.onRestart = fn
+	c.lifeMu.Unlock()
 }
 
 // IndexDir returns the configured persistent index directory (empty for in-RAM mode).
@@ -87,11 +163,11 @@ func (c *Client) IndexDir() string {
 	return strings.TrimSpace(c.cfg.IndexDir)
 }
 
-// Start spawns the goby-search subprocess, starts the concurrent response demuxer,
-// and completes the hello handshake.
+// Start spawns the goby-search subprocess, starts the concurrent response demuxer
+// and crash-restart supervisor, and completes the hello handshake.
 func (c *Client) Start(ctx context.Context) error {
 	c.lifeMu.Lock()
-	if c.closed {
+	if c.closed.Load() {
 		c.lifeMu.Unlock()
 		return errors.New("search: client closed")
 	}
@@ -120,6 +196,23 @@ func (c *Client) Start(ctx context.Context) error {
 		c.lifeMu.Unlock()
 		return fmt.Errorf("search: schema version mismatch: got %d, want %d", resp.SchemaVersion, SchemaVersion)
 	}
+
+	c.lifeMu.Lock()
+	if c.closed.Load() {
+		c.killLocked()
+		c.lifeMu.Unlock()
+		return errors.New("search: client closed")
+	}
+	c.lastStartTime = time.Now()
+	if c.superviseCancel == nil {
+		supCtx, supCancel := context.WithCancel(context.Background())
+		c.superviseCtx = supCtx
+		c.superviseCancel = supCancel
+		c.supervising.Store(true)
+		c.superviseWG.Add(1)
+		go c.superviseLoop(supCtx)
+	}
+	c.lifeMu.Unlock()
 	return nil
 }
 
@@ -153,8 +246,8 @@ func (c *Client) spawnLocked() error {
 	procCtx, procCancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(procCtx, bin, args...)
 	cmd.ExtraFiles = []*os.File{childFile} // inherited as fd 3
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
+	stderrBuf := newCappedBuffer(maxStderrBytes)
+	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
 		procCancel()
@@ -164,10 +257,15 @@ func (c *Client) spawnLocked() error {
 	}
 	_ = childFile.Close()
 
+	gen := c.generation.Add(1)
 	c.cmd = cmd
 	c.cancel = procCancel
+	c.stderr.Store(stderrBuf)
+
+	c.writeMu.Lock()
 	c.conn = parentFile
-	c.stderr = &stderrBuf
+	c.writeMu.Unlock()
+
 	c.started = true
 	c.readDone = make(chan struct{})
 
@@ -176,17 +274,23 @@ func (c *Client) spawnLocked() error {
 	c.pending = make(map[uint64]chan callResult)
 	c.pendingMu.Unlock()
 
-	go c.readLoop(parentFile, c.readDone)
+	go c.readLoop(parentFile, stderrBuf, c.readDone, gen)
 	return nil
 }
 
-func (c *Client) readLoop(conn *os.File, done chan struct{}) {
+func (c *Client) readLoop(conn *os.File, stderrBuf *cappedBuffer, done chan struct{}, gen uint64) {
 	defer close(done)
 	br := bufio.NewReaderSize(conn, 64*1024)
 	for {
 		resp, err := readFrame(br)
 		if err != nil {
-			c.failAllPending(c.wrapErr(err))
+			c.failAllPending(c.wrapErrWith(err, stderrBuf))
+			if !c.closed.Load() && c.supervising.Load() && c.generation.Load() == gen {
+				select {
+				case c.restartCh <- struct{}{}:
+				default:
+				}
+			}
 			return
 		}
 		c.pendingMu.Lock()
@@ -197,6 +301,89 @@ func (c *Client) readLoop(conn *os.File, done chan struct{}) {
 		c.pendingMu.Unlock()
 		if ok {
 			ch <- callResult{resp: resp}
+		}
+	}
+}
+
+func (c *Client) superviseLoop(supCtx context.Context) {
+	defer c.superviseWG.Done()
+
+	backoff := c.cfg.RestartMinBackoff
+	for {
+		select {
+		case <-supCtx.Done():
+			return
+		case <-c.restartCh:
+		}
+
+		c.lifeMu.Lock()
+		if c.closed.Load() {
+			c.lifeMu.Unlock()
+			return
+		}
+		if !c.lastStartTime.IsZero() && time.Since(c.lastStartTime) >= c.cfg.HealthyResetAfter {
+			backoff = c.cfg.RestartMinBackoff
+		}
+		c.lifeMu.Unlock()
+
+		for {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-supCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+
+			c.lifeMu.Lock()
+			if c.closed.Load() {
+				c.lifeMu.Unlock()
+				return
+			}
+			c.killLocked()
+			spawnErr := c.spawnLocked()
+			c.lifeMu.Unlock()
+
+			if spawnErr != nil {
+				c.logger.Warn("goby-search respawn failed; backing off", "err", spawnErr, "backoff", backoff)
+				backoff = min(backoff*2, c.cfg.RestartMaxBackoff)
+				continue
+			}
+
+			helloCtx, helloCancel := context.WithTimeout(supCtx, c.cfg.StartupTimeout)
+			resp, err := c.call(helloCtx, wireRequest{Op: "hello"})
+			helloCancel()
+			if err != nil || resp.SchemaVersion != SchemaVersion {
+				if err == nil {
+					err = fmt.Errorf("search: schema version mismatch: got %d, want %d", resp.SchemaVersion, SchemaVersion)
+				}
+				c.lifeMu.Lock()
+				c.killLocked()
+				closed := c.closed.Load()
+				c.lifeMu.Unlock()
+				if closed || supCtx.Err() != nil {
+					return
+				}
+				c.logger.Warn("goby-search respawn handshake failed; backing off", "err", err, "backoff", backoff)
+				backoff = min(backoff*2, c.cfg.RestartMaxBackoff)
+				continue
+			}
+
+			c.lifeMu.Lock()
+			if c.closed.Load() {
+				c.killLocked()
+				c.lifeMu.Unlock()
+				return
+			}
+			c.lastStartTime = time.Now()
+			cb := c.onRestart
+			c.lifeMu.Unlock()
+
+			c.logger.Info("goby-search subprocess restarted cleanly")
+			if cb != nil {
+				cb()
+			}
+			break
 		}
 	}
 }
@@ -212,7 +399,7 @@ func (c *Client) failAllPending(err error) {
 	c.pendingMu.Unlock()
 }
 
-// SetReady marks whether the initial search_seq sync has caught up.
+// SetReady marks whether the initial search sync has caught up.
 func (c *Client) SetReady(ready bool) {
 	c.ready.Store(ready)
 }
@@ -316,17 +503,21 @@ func (c *Client) QueryGrid(ctx context.Context, q GridQuery) ([]Summary, int, er
 	return resp.Summaries, resp.Total, nil
 }
 
-// Close gracefully shuts down the resident goby-search subprocess.
+// Close gracefully shuts down the resident goby-search subprocess and supervisor.
 func (c *Client) Close(ctx context.Context) error {
 	c.lifeMu.Lock()
 	c.ready.Store(false)
-	if c.closed {
+	if c.closed.Swap(true) {
 		c.lifeMu.Unlock()
 		return nil
 	}
-	c.closed = true
 	started := c.started
+	supCancel := c.superviseCancel
 	c.lifeMu.Unlock()
+
+	if supCancel != nil {
+		supCancel()
+	}
 
 	if started {
 		shutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -337,17 +528,22 @@ func (c *Client) Close(ctx context.Context) error {
 	c.lifeMu.Lock()
 	c.killLocked()
 	c.lifeMu.Unlock()
+
+	c.superviseWG.Wait()
+
+	c.lifeMu.Lock()
+	c.killLocked()
+	c.lifeMu.Unlock()
 	return nil
 }
 
 func (c *Client) call(ctx context.Context, req wireRequest) (wireResponse, error) {
-	c.lifeMu.Lock()
-	closed := c.closed
-	started := c.started
-	c.lifeMu.Unlock()
-	if closed {
+	if c.closed.Load() {
 		return wireResponse{}, errors.New("search: client closed")
 	}
+	c.lifeMu.Lock()
+	started := c.started
+	c.lifeMu.Unlock()
 	if !started {
 		return wireResponse{}, errors.New("search: client not started")
 	}
@@ -382,8 +578,9 @@ func (c *Client) callRaw(ctx context.Context, req wireRequest) (wireResponse, er
 		c.pendingMu.Lock()
 		delete(c.pending, seq)
 		c.pendingMu.Unlock()
-		c.failAllPending(c.wrapErr(writeErr))
-		return wireResponse{}, c.wrapErr(writeErr)
+		wrapped := c.wrapErr(writeErr)
+		c.failAllPending(wrapped)
+		return wireResponse{}, wrapped
 	}
 
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -410,8 +607,12 @@ func (c *Client) callRaw(ctx context.Context, req wireRequest) (wireResponse, er
 }
 
 func (c *Client) wrapErr(err error) error {
-	if c.stderr != nil {
-		if msg := strings.TrimSpace(c.stderr.String()); msg != "" {
+	return c.wrapErrWith(err, c.stderr.Load())
+}
+
+func (c *Client) wrapErrWith(err error, stderrBuf *cappedBuffer) error {
+	if stderrBuf != nil {
+		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
 			return fmt.Errorf("%w (stderr: %s)", err, msg)
 		}
 	}
@@ -419,9 +620,13 @@ func (c *Client) wrapErr(err error) error {
 }
 
 func (c *Client) killLocked() {
-	if c.conn != nil {
-		_ = c.conn.Close()
-		c.conn = nil
+	c.writeMu.Lock()
+	conn := c.conn
+	c.conn = nil
+	c.writeMu.Unlock()
+
+	if conn != nil {
+		_ = conn.Close()
 	}
 	if c.readDone != nil {
 		<-c.readDone

@@ -417,3 +417,55 @@ func TestTicketClaimsGrantFieldsRoundTripAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestSignerStrictAuthGenEnforcement(t *testing.T) {
+	k1 := bytes.Repeat([]byte("s"), 32)
+	signer, err := NewSigner(KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: k1}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	zeroAG := Claims{
+		UserID:        10,
+		SessionID:     20,
+		AssetID:       30,
+		AllowedPrefix: "/media/v1/assets/30/",
+	}
+	if err := zeroAG.Validate(); err != nil {
+		t.Fatalf("Validate(zeroAG) = %v, want nil", err)
+	}
+	if err := zeroAG.ValidateStrict(); !errors.Is(err, ErrMissingAuthGen) || !errors.Is(err, ErrInvalidTicket) {
+		t.Fatalf("ValidateStrict(zeroAG) = %v, want ErrMissingAuthGen", err)
+	}
+
+	// Mint a legacy zero-AuthGen ticket before enabling strict mode.
+	legacyTok, _, err := signer.Sign(zeroAG, now, time.Hour)
+	if err != nil {
+		t.Fatalf("Sign legacy: %v", err)
+	}
+	if _, err := signer.VerifyPath(legacyTok, "/media/v1/assets/30/direct", now.Add(time.Minute)); err != nil {
+		t.Fatalf("VerifyPath legacy before strict mode: %v", err)
+	}
+
+	// Enabling strict mode rejects zero-AuthGen on BOTH Sign and VerifyPath (including cache eviction).
+	signer.SetRequireAuthGen(true)
+	if _, _, err := signer.Sign(zeroAG, now, time.Hour); !errors.Is(err, ErrMissingAuthGen) {
+		t.Fatalf("Sign(zeroAG) under strict mode = %v, want ErrMissingAuthGen", err)
+	}
+	if _, err := signer.VerifyPath(legacyTok, "/media/v1/assets/30/direct", now.Add(time.Minute)); !errors.Is(err, ErrMissingAuthGen) {
+		t.Fatalf("VerifyPath(legacyTok) under strict mode = %v, want ErrMissingAuthGen", err)
+	}
+
+	// Non-zero AuthGen passes cleanly under strict mode.
+	strictClaims := zeroAG
+	strictClaims.AuthGen = 3
+	tok, _, err := signer.Sign(strictClaims, now, time.Hour)
+	if err != nil {
+		t.Fatalf("Sign(strictClaims) = %v", err)
+	}
+	got, err := signer.VerifyPath(tok, "/media/v1/assets/30/direct", now.Add(time.Minute))
+	if err != nil || got.AuthGen != 3 {
+		t.Fatalf("VerifyPath(strictClaims) = (%+v, %v), want AuthGen=3", got, err)
+	}
+}

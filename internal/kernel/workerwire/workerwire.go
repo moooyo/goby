@@ -51,6 +51,9 @@ const (
 	// FlagStreamError marks an explicit mid-stream failure terminal control frame
 	// carrying an error description in SegmentFrame.Data.
 	FlagStreamError uint8 = 1 << 2
+	// FlagMediaFrame marks a SegmentFrame whose Data begins with a 32-byte
+	// big-endian mediaframe.v1 Header immediately followed by raw fMP4 payload bytes.
+	FlagMediaFrame uint8 = 1 << 3
 )
 
 var (
@@ -440,6 +443,12 @@ func (f SegmentFrame) IsStreamEndOK() bool {
 // IsStreamError reports whether this frame is an explicit mid-stream error marker.
 func (f SegmentFrame) IsStreamError() bool {
 	return f.Flags&FlagStreamError != 0
+}
+
+// IsMediaFrame reports whether SegmentFrame.Data carries a 32-byte mediaframe.v1
+// header prefix followed by raw payload bytes.
+func (f SegmentFrame) IsMediaFrame() bool {
+	return f.Flags&FlagMediaFrame != 0
 }
 
 // WriteSegmentFrame writes [4-byte signed index][4-byte flags|length][payload].

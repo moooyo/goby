@@ -27,6 +27,7 @@ const (
 	DefaultMaxJobsPerHelper   = 256
 	defaultStartupTimeout     = 10 * time.Second
 	defaultCancelTimeout      = 1 * time.Second
+	defaultInputPumpDrainWait = 50 * time.Millisecond
 	defaultAcquireWait        = 250 * time.Millisecond
 	defaultAffinityGraceWait  = 15 * time.Millisecond
 	defaultRespawnBaseBackoff = 25 * time.Millisecond
@@ -602,7 +603,12 @@ func (p *Pool) RunJob(
 	}
 
 	var inFile *os.File
-	if payload.InputMode == "local_file" && input == nil && payload.InputURL != "" {
+	if f, ok := input.(*os.File); ok && f != nil && (payload.InputMode == "fd" || payload.InputMode == "local_file") {
+		// Pass caller-owned confined *os.File directly via SCM_RIGHTS without
+		// spawning an input pipe or reopening by path (eliminates symlink TOCTOU).
+		inFile = f
+		input = nil
+	} else if payload.InputMode == "local_file" && input == nil && payload.InputURL != "" {
 		if f, err := os.Open(payload.InputURL); err == nil {
 			inFile = f
 			defer inFile.Close()
@@ -978,25 +984,10 @@ func (p *Pool) runJobWithFDs(
 	closeInW()
 	closeOutR()
 	if inputPumpStarted && !inputPumpFinished {
-		idleTimer := time.NewTimer(p.cfg.CancelTimeout)
-		select {
-		case <-inputPumpDone:
+		drainWait := min(defaultInputPumpDrainWait, p.cfg.CancelTimeout)
+		if drainInputPumpBounded(inputPumpDone, drainWait) {
 			inputPumpFinished = true
-		case <-idleTimer.C:
-			h.kill()
-			<-inputPumpDone
-			inputPumpFinished = true
-			idleTimer.Stop()
-			p.retireSlotAndRespawn(slot, true)
-			if helperErrPay != nil {
-				return nil, fmt.Errorf("gpu helper job error (%s): %s", helperErrPay.Code, helperErrPay.Message)
-			}
-			if consumeRes.err != nil && !consumeRes.earlyStop {
-				return helperDone.Result, consumeRes.err
-			}
-			return helperDone.Result, nil
 		}
-		idleTimer.Stop()
 	}
 
 	if helperErrPay != nil {
@@ -1050,7 +1041,7 @@ handleCancel:
 		}
 
 		cancelOK := true
-		for !cancelSendDone || !ctrlDone || (inputPumpStarted && !inputPumpFinished) {
+		for !cancelSendDone || !ctrlDone {
 			var (
 				ctrlCh <-chan helperReadResult
 				pumpCh <-chan error
@@ -1101,13 +1092,20 @@ handleCancel:
 			}
 		}
 
+		if inputPumpStarted && !inputPumpFinished {
+			drainWait := min(defaultInputPumpDrainWait, p.cfg.CancelTimeout)
+			if drainInputPumpBounded(inputPumpDone, drainWait) {
+				inputPumpFinished = true
+			}
+		}
+
 		if !cancelOK {
 			h.kill()
 			if cancelSent != nil {
 				<-cancelSent
 			}
 			if inputPumpStarted && !inputPumpFinished {
-				<-inputPumpDone
+				_ = drainInputPumpBounded(inputPumpDone, min(defaultInputPumpDrainWait, p.cfg.CancelTimeout))
 			}
 			p.retireSlotAndRespawn(slot, true)
 			return nil, cancelReturnError(consumeRes.earlyStop, consumeRes.err, ctx.Err(), errors.New("gpu helper cancel timed out"))
@@ -1139,13 +1137,38 @@ handleIPCError:
 	stderrMsg := strings.TrimSpace(h.stderr.String())
 	h.kill()
 	if inputPumpStarted && !inputPumpFinished {
-		<-inputPumpDone
+		_ = drainInputPumpBounded(inputPumpDone, min(defaultInputPumpDrainWait, p.cfg.CancelTimeout))
 	}
 	p.retireSlotAndRespawn(slot, true)
 	if stderrMsg != "" {
 		return nil, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
 	}
 	return nil, fmt.Errorf("gpu helper IPC failed: %w", ipcErr)
+}
+
+// drainInputPumpBounded waits briefly for the inputPump goroutine to exit after
+// inputStop and inW have been closed without blocking forever if input.Read is
+// stuck waiting for the caller's deferred Close().
+func drainInputPumpBounded(done <-chan error, wait time.Duration) bool {
+	if done == nil {
+		return true
+	}
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	if wait <= 0 {
+		return false
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func writeAllPipe(w io.Writer, data []byte) error {

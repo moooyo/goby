@@ -308,3 +308,120 @@ func TestLoginRateLimiterTrustedProxiesAndRingSlotSafety(t *testing.T) {
 		t.Fatalf("stale ring slot prematurely evicted active rate-limit entry for bob")
 	}
 }
+
+func TestLoginRateLimiterConcurrentBurstProtectionAndLockoutRetention(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	// 1. Concurrent bcrypt TOCTOU burst bypass protection:
+	// 50 parallel goroutines call Allow before ANY RecordFailure completes.
+	// With MaxFailuresPerPair=3, strictly 3 must be admitted and 47 denied.
+	burstLim := NewLoginRateLimiter(LoginRateLimiterConfig{
+		MaxFailuresPerPair: 3,
+		FailureWindow:      5 * time.Minute,
+		MaxFailuresPerIP:   20,
+		IPFailureWindow:    5 * time.Minute,
+		InFlightTTL:        2 * time.Second,
+		Now:                clock,
+	})
+
+	const totalParallel = 50
+	var allowed atomic.Int64
+	var denied atomic.Int64
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < totalParallel; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if ok, retry := burstLim.Allow("198.51.100.50", "victim"); ok {
+				allowed.Add(1)
+			} else if retry > 0 {
+				denied.Add(1)
+			}
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+
+	if allowed.Load() != 3 || denied.Load() != totalParallel-3 {
+		t.Fatalf("concurrent burst allowed=%d denied=%d, want 3 and %d", allowed.Load(), denied.Load(), totalParallel-3)
+	}
+
+	// Explicit BeginAttempt / EndAttempt releases in-flight slot immediately.
+	if ok, _ := burstLim.BeginAttempt("198.51.100.51", "carol"); !ok {
+		t.Fatal("expected BeginAttempt for carol allowed")
+	}
+	burstLim.EndAttempt("198.51.100.51", "carol")
+	for i := 0; i < 3; i++ {
+		if ok, _ := burstLim.BeginAttempt("198.51.100.51", "carol"); !ok {
+			t.Fatalf("expected BeginAttempt %d allowed after EndAttempt release", i+1)
+		}
+		burstLim.EndAttempt("198.51.100.51", "carol")
+	}
+
+	// Auto-expiry of unclosed in-flight probes after InFlightTTL.
+	advance(3 * time.Second)
+	if ok, _ := burstLim.Allow("198.51.100.50", "victim"); !ok {
+		t.Fatal("expected unrecorded in-flight reservations to expire after InFlightTTL")
+	}
+
+	// 2. Eviction prefers expired/non-locked-out entries over active lockouts.
+	evictLim := NewLoginRateLimiter(LoginRateLimiterConfig{
+		MaxFailuresPerPair: 2,
+		FailureWindow:      5 * time.Minute,
+		MaxFailuresPerIP:   100,
+		IPFailureWindow:    5 * time.Minute,
+		MaxEntriesPerShard: 4,
+		Now:                clock,
+	})
+
+	victimIP := "203.0.113.88"
+	victimUser := "locked-victim"
+	victimKey := "p:" + victimIP + "\x00" + victimUser
+	victimShard := rlShardIndex(victimKey)
+
+	evictLim.RecordFailure(victimIP, victimUser)
+	evictLim.RecordFailure(victimIP, victimUser)
+	if ok, _ := evictLim.Allow(victimIP, victimUser); ok {
+		t.Fatal("expected victim to be actively locked out")
+	}
+
+	// Flood 25 single-failure keys hashing to the EXACT same shard as victimKey.
+	flooded := 0
+	for n := 0; flooded < 25 && n < 5000; n++ {
+		candIP := "198.51.100.1"
+		candUser := "flood-" + string(rune('a'+(n%26))) + "-" + string(rune('a'+((n/26)%26))) + "-" + string(rune('a'+((n/676)%26)))
+		if rlShardIndex("p:"+candIP+"\x00"+candUser) != victimShard {
+			continue
+		}
+		evictLim.RecordFailure(candIP, candUser)
+		flooded++
+	}
+	if flooded < 25 {
+		t.Fatalf("failed to generate enough same-shard flood keys (%d)", flooded)
+	}
+
+	// Victim MUST remain locked out and shard size MUST stay bounded <= 4.
+	if ok, _ := evictLim.Allow(victimIP, victimUser); ok {
+		t.Fatal("single-failure flood evicted actively locked-out victim entry!")
+	}
+	sh := &evictLim.shards[victimShard]
+	sh.mu.Lock()
+	entCount := len(sh.entries)
+	sh.mu.Unlock()
+	if entCount > 4 {
+		t.Fatalf("shard entries = %d, want <= 4", entCount)
+	}
+}

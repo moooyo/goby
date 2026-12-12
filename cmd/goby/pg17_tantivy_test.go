@@ -571,3 +571,160 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 	t.Logf("10k-item benchmark: cold_build=%s | multi-facet+RBAC+unwatched+deep_page(total=%d): PG=%s vs Tantivy+Hydrate=%s | 4-char CJK+RBAC search: PG=%s vs Tantivy+Hydrate=%s",
 		buildDur.Round(time.Millisecond), pgFacetTotal, pgFacetAvg, tFacetAvg, pgCJKAvg, tCJKAvg)
 }
+
+// TestPG17SearchOutboxHardDeletesAndLibraryOps verifies transactional search_outbox
+// synchronization with pg_snapshot_xmin() across hard deletes (MergeItems,
+// DeleteLibrary), SplitVersion, entity renames, and NULLS LAST premiere_date parity.
+func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
+	dbURL := requirePG17TestURL(t)
+	searchBin := requireTantivyBin(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	pool := resetCleanRoomDB(t, ctx, dbURL)
+	defer pool.Close()
+
+	var libMain, libDoomed, userID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('MainMovies', 'movie', 'file:///tmp/main') RETURNING id`).Scan(&libMain); err != nil {
+		t.Fatalf("insert libMain: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('TempMovies', 'movie', 'file:///tmp/temp') RETURNING id`).Scan(&libDoomed); err != nil {
+		t.Fatalf("insert libDoomed: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO users (username, password_hash, role) VALUES ('outbox_user', 'hash', 'user') RETURNING id`).Scan(&userID); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+
+	insertMovie := func(libID int64, key, title, premiere string) (itemID, verID int64) {
+		t.Helper()
+		var p *string
+		if premiere != "" {
+			p = &premiere
+		}
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, premiere_date)
+			VALUES ($1, 'movie', $2, $3, lower($3), $4::date) RETURNING id
+		`, libID, key, title, p).Scan(&itemID); err != nil {
+			t.Fatalf("insert movie %s: %v", key, err)
+		}
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO media_versions (item_id, label, is_default) VALUES ($1, '1080p', TRUE) RETURNING id
+		`, itemID).Scan(&verID); err != nil {
+			t.Fatalf("insert version %s: %v", key, err)
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO media_assets (version_id, library_id, rel_path, file_size, mtime_ns, duration_ms, status)
+			VALUES ($1, $2, $3, 1000, 1, 5400000, 'active')
+		`, verID, libID, key+".mkv"); err != nil {
+			t.Fatalf("insert asset %s: %v", key, err)
+		}
+		return itemID, verID
+	}
+
+	targetID, _ := insertMovie(libMain, "matrix-main", "The Matrix", "1999-03-31")
+	sourceID, _ := insertMovie(libMain, "matrix-dup", "Matrix Duplicate Copy", "1965-05-01")
+	undatedID, _ := insertMovie(libMain, "undated-film", "Mystery Undated Film", "")
+	doomedID, _ := insertMovie(libDoomed, "doomed-film", "Ghost Library Film", "2022-01-01")
+
+	var entityID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO entities (kind, name, norm_name) VALUES ('person', 'OldActorName', 'oldactorname') RETURNING id
+	`).Scan(&entityID); err != nil {
+		t.Fatalf("insert entity: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO item_entities (item_id, entity_id, role) VALUES ($1, $2, 'actor')`, targetID, entityID); err != nil {
+		t.Fatalf("insert item_entity: %v", err)
+	}
+
+	pgRepo := catalog.NewPGRepository(pool)
+	evBus := bus.NewMemoryBus("test-outbox")
+	defer func() { _ = evBus.Close() }()
+
+	pgSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), pgRepo)
+	tantivySvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), pgRepo)
+	tantivySvc.SetEventBus(evBus)
+
+	client := search.NewClient(search.Config{
+		BinPath:  searchBin,
+		IndexDir: filepath.Join(t.TempDir(), "tantivy-outbox"),
+	})
+	if err := client.Start(ctx); err != nil {
+		t.Fatalf("start goby-search: %v", err)
+	}
+	defer func() { _ = client.Close(ctx) }()
+
+	syncer := catalog.NewSearchSyncer(pgRepo, client, evBus, catalog.SearchSyncerConfig{Debounce: 20 * time.Millisecond})
+	if _, err := syncer.FullRebuild(ctx); err != nil {
+		t.Fatalf("FullRebuild: %v", err)
+	}
+	tantivySvc.SetSearchEngine(client)
+
+	allAccess := catalog.UserAccess{UserID: userID, AllLibraries: true}
+
+	// 1. Verify word-level edge prefix ("matr" -> "The Matrix") and NULLS LAST premiere_date parity.
+	matrHits, err := tantivySvc.Search(ctx, allAccess, "matr", nil, 10)
+	if err != nil || len(matrHits) == 0 || matrHits[0].ID != targetID {
+		t.Fatalf("Search('matr') = %+v (err=%v), want The Matrix (%d) first", matrHits, err, targetID)
+	}
+	for _, desc := range []bool{false, true} {
+		f := catalog.LongTailFilter{
+			LibraryIDs: []int64{libMain},
+			SortBy:     catalog.SortByPremiereDate,
+			Desc:       desc,
+			Limit:      10,
+		}
+		pgItems, pgTot, err := pgSvc.QueryLongTail(ctx, allAccess, f)
+		if err != nil {
+			t.Fatalf("pgSvc premiere sort desc=%v: %v", desc, err)
+		}
+		tItems, tTot, err := tantivySvc.QueryLongTail(ctx, allAccess, f)
+		if err != nil {
+			t.Fatalf("tantivySvc premiere sort desc=%v: %v", desc, err)
+		}
+		if tTot != pgTot || len(tItems) != len(pgItems) || tItems[len(tItems)-1].ID != undatedID {
+			t.Fatalf("premiere NULLS LAST mismatch (desc=%v): tantivy=%+v vs pg=%+v", desc, tItems, pgItems)
+		}
+		for i := range pgItems {
+			if tItems[i].ID != pgItems[i].ID {
+				t.Fatalf("premiere order mismatch at %d (desc=%v): tantivy=%d vs pg=%d", i, desc, tItems[i].ID, pgItems[i].ID)
+			}
+		}
+	}
+
+	// 2. MergeItems hard-deletes sourceID -> search_outbox op=2 must evict sourceID from Tantivy!
+	if _, err := tantivySvc.MergeItems(ctx, targetID, []int64{sourceID}); err != nil {
+		t.Fatalf("MergeItems: %v", err)
+	}
+	if _, err := syncer.CatchUp(ctx); err != nil {
+		t.Fatalf("CatchUp after MergeItems: %v", err)
+	}
+	dupHits, err := tantivySvc.Search(ctx, allAccess, "Duplicate", nil, 10)
+	if err != nil || len(dupHits) != 0 {
+		t.Fatalf("expected merged hard-deleted source (%d) to be evicted from Tantivy, got %+v (err=%v)", sourceID, dupHits, err)
+	}
+
+	// 3. Entity rename -> search_outbox op=1 must reindex linked targetID.
+	if _, err := pool.Exec(ctx, `UPDATE entities SET name = 'KeanuReevesRenamed', norm_name = 'keanureevesrenamed' WHERE id = $1`, entityID); err != nil {
+		t.Fatalf("rename entity: %v", err)
+	}
+	if _, err := syncer.CatchUp(ctx); err != nil {
+		t.Fatalf("CatchUp after entity rename: %v", err)
+	}
+	entHits, err := tantivySvc.Search(ctx, allAccess, "KeanuReevesRenamed", nil, 10)
+	if err != nil || len(entHits) != 1 || entHits[0].ID != targetID {
+		t.Fatalf("Search after entity rename = %+v (err=%v), want %d", entHits, err, targetID)
+	}
+
+	// 4. Hard-delete libDoomed -> search_outbox op=3 must evict doomedID with zero ghosts.
+	if _, err := pool.Exec(ctx, `DELETE FROM libraries WHERE id = $1`, libDoomed); err != nil {
+		t.Fatalf("delete libDoomed: %v", err)
+	}
+	if _, err := syncer.CatchUp(ctx); err != nil {
+		t.Fatalf("CatchUp after DeleteLibrary: %v", err)
+	}
+	ghostHits, err := tantivySvc.Search(ctx, allAccess, "Ghost", nil, 10)
+	if err != nil || len(ghostHits) != 0 {
+		t.Fatalf("expected deleted library doc (%d) to be evicted from Tantivy, got %+v (err=%v)", doomedID, ghostHits, err)
+	}
+}

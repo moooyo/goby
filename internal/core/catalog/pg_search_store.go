@@ -6,39 +6,13 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/platform/search"
 )
 
 var _ SearchStore = (*PGRepository)(nil)
 
-const searchDeltaSelectSQL = `
-SELECT
-	ci.search_seq,
-	ci.id,
-	ci.library_id,
-	ci.kind,
-	ci.title,
-	ci.sort_title,
-	COALESCE(ci.original_title, ''),
-	COALESCE(ci.release_year, 0),
-	ci.premiere_date,
-	ci.added_at,
-	COALESCE(ci.community_rating, 0),
-	COALESCE(ci.parental_rating, 0),
-	(ci.deleted_at IS NOT NULL) AS is_deleted,
-	COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-	COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
-	COALESCE(dur.duration_ms, 0) AS duration_ms,
-	COALESCE(co.series_id, 0) AS series_id,
-	COALESCE(co.parent_id, 0) AS parent_id,
-	COALESCE(co.group_num, 0) AS group_num,
-	COALESCE(co.item_num, 0) AS item_num,
-	COALESCE(cm.genres, '{}'::text[]),
-	COALESCE(cm.tags, '{}'::text[]),
-	COALESCE(ent.entity_ids, '{}'::bigint[]),
-	COALESCE(ent.entity_names, '{}'::text[]),
-	COALESCE(vid.codecs, '{}'::text[]),
-	COALESCE(vid.max_height, 0)
+const searchDocFromJoinsSQL = `
 FROM catalog_items ci
 JOIN libraries l ON l.id = ci.library_id
 LEFT JOIN catalog_orderings co
@@ -69,14 +43,286 @@ LEFT JOIN LATERAL (
 	JOIN media_streams ms ON ms.asset_id = ma.id AND ms.kind = 'video'
 	WHERE mv.item_id = ci.id
 ) vid ON TRUE
+`
+
+const searchDocSelectColsSQL = `
+	ci.id,
+	ci.library_id,
+	ci.kind,
+	ci.title,
+	ci.sort_title,
+	COALESCE(ci.original_title, ''),
+	COALESCE(ci.release_year, 0),
+	ci.premiere_date,
+	ci.added_at,
+	COALESCE(ci.community_rating, 0),
+	COALESCE(ci.parental_rating, 0),
+	COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
+	COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+	COALESCE(dur.duration_ms, 0) AS duration_ms,
+	COALESCE(co.series_id, 0) AS series_id,
+	COALESCE(co.parent_id, 0) AS parent_id,
+	COALESCE(co.group_num, 0) AS group_num,
+	COALESCE(co.item_num, 0) AS item_num,
+	COALESCE(cm.genres, '{}'::text[]),
+	COALESCE(cm.tags, '{}'::text[]),
+	COALESCE(ent.entity_ids, '{}'::bigint[]),
+	COALESCE(ent.entity_names, '{}'::text[]),
+	COALESCE(vid.codecs, '{}'::text[]),
+	COALESCE(vid.max_height, 0)
+`
+
+const searchDocsByIDsSQL = `SELECT ` + searchDocSelectColsSQL + searchDocFromJoinsSQL + `
+WHERE ci.id = ANY($1::bigint[])
+  AND ci.deleted_at IS NULL
+  AND l.deleted_at IS NULL
+ORDER BY ci.id ASC
+`
+
+const searchDocsPageAllSQL = `SELECT ` + searchDocSelectColsSQL + searchDocFromJoinsSQL + `
+WHERE ci.id > $1
+  AND ci.deleted_at IS NULL
+  AND l.deleted_at IS NULL
+ORDER BY ci.id ASC
+LIMIT $2
+`
+
+const searchDocsPageByLibrarySQL = `SELECT ` + searchDocSelectColsSQL + searchDocFromJoinsSQL + `
+WHERE ci.library_id = $1
+  AND ci.id > $2
+  AND ci.deleted_at IS NULL
+  AND l.deleted_at IS NULL
+ORDER BY ci.id ASC
+LIMIT $3
+`
+
+const searchDeltaSelectSQL = `SELECT ci.search_seq, (ci.deleted_at IS NOT NULL) AS is_deleted, ` +
+	searchDocSelectColsSQL + searchDocFromJoinsSQL + `
 WHERE ci.search_seq > $1
 ORDER BY ci.search_seq ASC
 LIMIT $2
 `
 
-// FetchSearchDeltaAfterSeq returns all catalog changes with search_seq > afterSeq
-// in strict monotonic order: active items as complete Tantivy documents (including
-// static ItemSummary fields) and soft-deleted item IDs for removal.
+func floorDivInt64(a, b int64) int64 {
+	q := a / b
+	if a < 0 && a%b != 0 {
+		q--
+	}
+	return q
+}
+
+func scanSearchDocument(rows pgx.Rows) (search.Document, error) {
+	var (
+		doc      search.Document
+		premiere sql.NullTime
+		addedAt  time.Time
+		rating   float64
+	)
+	if err := rows.Scan(
+		&doc.ItemID,
+		&doc.LibraryID,
+		&doc.Kind,
+		&doc.Title,
+		&doc.SortTitle,
+		&doc.OriginalTitle,
+		&doc.ReleaseYear,
+		&premiere,
+		&addedAt,
+		&rating,
+		&doc.ParentalRating,
+		&doc.PosterBlobKey,
+		&doc.BackdropBlobKey,
+		&doc.DurationMS,
+		&doc.SeriesID,
+		&doc.ParentID,
+		&doc.GroupNum,
+		&doc.ItemNum,
+		&doc.Genres,
+		&doc.Tags,
+		&doc.EntityIDs,
+		&doc.EntityNames,
+		&doc.VideoCodecs,
+		&doc.MaxHeight,
+	); err != nil {
+		return search.Document{}, err
+	}
+	if premiere.Valid {
+		doc.PremiereDate = premiere.Time.UTC().Format("2006-01-02")
+		day := floorDivInt64(premiere.Time.UTC().Unix(), 86400)
+		doc.PremiereDay = &day
+	}
+	doc.AddedAtMS = addedAt.UTC().UnixMilli()
+	doc.CommunityRating = float32(rating)
+	return doc, nil
+}
+
+// SafeSearchOutboxWatermark returns the highest search_outbox.seq whose
+// producing transaction is strictly behind the current MVCC visibility fence
+// (txid < pg_snapshot_xmin(pg_current_snapshot())). Taking this watermark
+// before a cold scan guarantees zero MVCC commit-order gaps.
+func (r *PGRepository) SafeSearchOutboxWatermark(ctx context.Context) (int64, error) {
+	if err := r.ensurePool(); err != nil {
+		return 0, err
+	}
+	var seq int64
+	if err := r.pool.QueryRow(ctx, `
+		SELECT COALESCE(MAX(seq), 0)
+		FROM search_outbox
+		WHERE txid < pg_snapshot_xmin(pg_current_snapshot())`,
+	).Scan(&seq); err != nil {
+		return 0, fmt.Errorf("catalog: safe search outbox watermark: %w", err)
+	}
+	return seq, nil
+}
+
+// FetchSearchOutboxAfterSeq reads committed search_outbox rows strictly behind
+// the current PostgreSQL MVCC visibility fence in ascending seq order.
+func (r *PGRepository) FetchSearchOutboxAfterSeq(
+	ctx context.Context,
+	afterSeq int64,
+	limit int,
+) ([]SearchOutboxEntry, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 1000
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT seq, op, item_id, library_id
+		FROM search_outbox
+		WHERE seq > $1
+		  AND txid < pg_snapshot_xmin(pg_current_snapshot())
+		ORDER BY seq ASC
+		LIMIT $2`,
+		afterSeq, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: fetch search outbox after seq %d: %w", afterSeq, err)
+	}
+	defer rows.Close()
+
+	var out []SearchOutboxEntry
+	for rows.Next() {
+		var e SearchOutboxEntry
+		if err := rows.Scan(&e.Seq, &e.Op, &e.ItemID, &e.LibraryID); err != nil {
+			return nil, fmt.Errorf("catalog: scan search outbox: %w", err)
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("catalog: iterate search outbox: %w", err)
+	}
+	return out, nil
+}
+
+// FetchSearchDocsByItemIDs loads complete active Tantivy documents for itemIDs
+// and returns any IDs that are missing, soft-deleted, or belong to a deleted library.
+func (r *PGRepository) FetchSearchDocsByItemIDs(
+	ctx context.Context,
+	itemIDs []int64,
+) (docs []search.Document, missingIDs []int64, err error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, nil, err
+	}
+	if len(itemIDs) == 0 {
+		return nil, nil, nil
+	}
+	rows, err := r.pool.Query(ctx, searchDocsByIDsSQL, itemIDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("catalog: fetch search docs by ids: %w", err)
+	}
+	defer rows.Close()
+
+	found := make(map[int64]struct{}, len(itemIDs))
+	for rows.Next() {
+		doc, err := scanSearchDocument(rows)
+		if err != nil {
+			return nil, nil, fmt.Errorf("catalog: scan search doc by id: %w", err)
+		}
+		found[doc.ItemID] = struct{}{}
+		docs = append(docs, doc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("catalog: iterate search docs by id: %w", err)
+	}
+
+	for _, id := range itemIDs {
+		if id > 0 {
+			if _, ok := found[id]; !ok {
+				missingIDs = append(missingIDs, id)
+			}
+		}
+	}
+	return docs, missingIDs, nil
+}
+
+// FetchSearchDocsPage keyset-paginates active catalog items (id > afterItemID,
+// optionally restricted to libraryID > 0) for cold rebuilds and library reindexing.
+func (r *PGRepository) FetchSearchDocsPage(
+	ctx context.Context,
+	libraryID int64,
+	afterItemID int64,
+	limit int,
+) (docs []search.Document, maxItemID int64, err error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, afterItemID, err
+	}
+	if limit <= 0 {
+		limit = 1000
+	}
+
+	var rows pgx.Rows
+	if libraryID > 0 {
+		rows, err = r.pool.Query(ctx, searchDocsPageByLibrarySQL, libraryID, afterItemID, limit)
+	} else {
+		rows, err = r.pool.Query(ctx, searchDocsPageAllSQL, afterItemID, limit)
+	}
+	if err != nil {
+		return nil, afterItemID, fmt.Errorf("catalog: fetch search docs page (lib=%d after=%d): %w", libraryID, afterItemID, err)
+	}
+	defer rows.Close()
+
+	maxItemID = afterItemID
+	for rows.Next() {
+		doc, err := scanSearchDocument(rows)
+		if err != nil {
+			return nil, maxItemID, fmt.Errorf("catalog: scan search docs page: %w", err)
+		}
+		if doc.ItemID > maxItemID {
+			maxItemID = doc.ItemID
+		}
+		docs = append(docs, doc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, maxItemID, fmt.Errorf("catalog: iterate search docs page: %w", err)
+	}
+	return docs, maxItemID, nil
+}
+
+// ListActiveSearchLibraryIDs returns all active (non-deleted) library IDs in PostgreSQL.
+func (r *PGRepository) ListActiveSearchLibraryIDs(ctx context.Context) ([]int64, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	rows, err := r.pool.Query(ctx, `SELECT id FROM libraries WHERE deleted_at IS NULL ORDER BY id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: list active search library ids: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// FetchSearchDeltaAfterSeq returns catalog changes with search_seq > afterSeq.
 func (r *PGRepository) FetchSearchDeltaAfterSeq(
 	ctx context.Context,
 	afterSeq int64,
@@ -98,14 +344,15 @@ func (r *PGRepository) FetchSearchDeltaAfterSeq(
 	for rows.Next() {
 		var (
 			seq       int64
+			isDeleted bool
 			doc       search.Document
 			premiere  sql.NullTime
 			addedAt   time.Time
 			rating    float64
-			isDeleted bool
 		)
 		if err := rows.Scan(
 			&seq,
+			&isDeleted,
 			&doc.ItemID,
 			&doc.LibraryID,
 			&doc.Kind,
@@ -117,7 +364,6 @@ func (r *PGRepository) FetchSearchDeltaAfterSeq(
 			&addedAt,
 			&rating,
 			&doc.ParentalRating,
-			&isDeleted,
 			&doc.PosterBlobKey,
 			&doc.BackdropBlobKey,
 			&doc.DurationMS,
@@ -144,7 +390,8 @@ func (r *PGRepository) FetchSearchDeltaAfterSeq(
 		}
 		if premiere.Valid {
 			doc.PremiereDate = premiere.Time.UTC().Format("2006-01-02")
-			doc.PremiereDay = premiere.Time.UTC().Unix() / 86400
+			day := floorDivInt64(premiere.Time.UTC().Unix(), 86400)
+			doc.PremiereDay = &day
 		}
 		doc.AddedAtMS = addedAt.UTC().UnixMilli()
 		doc.CommunityRating = float32(rating)

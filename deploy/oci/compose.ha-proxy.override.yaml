@@ -5,13 +5,139 @@
 #     -f deploy/oci/compose.homogeneous-ha.yaml \
 #     -f deploy/oci/compose.ha-proxy.override.yaml up -d --build
 #
-# Caddy binds unprivileged container ports 8080/8443 as UID/GID 10001:10001 with
-# read-only rootfs and cap_drop ALL while Docker publishes host ports 80 and 443.
+# HA Addressing & Proxy Notes:
+#   - Each homogeneous Goby replica MUST advertise a distinct, peer-reachable
+#     GOBY_INTERNAL_URL (here http://goby-1:8096 and http://goby-2:8096 on
+#     goby-internal). Duplicate GOBY_INTERNAL_URL values across active nodes fail
+#     fast at startup so PeerStore and Compute Owner routing are never silently
+#     disabled.
+#   - Both replicas attach the "goby" DNS alias on goby-edge so Caddy's default
+#     `dynamic a goby 8096` upstream balances across both replicas automatically,
+#     and GOBY_UPSTREAMS is also populated for static upstream configurations.
+#   - GOBY_TRUSTED_PROXIES trusts the internal Docker/LAN reverse-proxy subnets
+#     so LoginRateLimiter extracts real client IPs from X-Forwarded-For / X-Real-IP
+#     instead of collapsing every user login onto Caddy's container IP.
+#   - Caddy binds unprivileged container ports 8080/8443 as UID/GID 10001:10001
+#     with read-only rootfs and cap_drop ALL while Docker publishes host 80/443.
 
 services:
   goby:
     deploy:
-      replicas: ${GOBY_REPLICAS:-2}
+      replicas: 1
+    environment:
+      GOBY_NODE_ID: ${GOBY_NODE_1_ID:-goby-1}
+      GOBY_INTERNAL_URL: ${GOBY_NODE_1_INTERNAL_URL:-http://goby-1:8096}
+      GOBY_TRUSTED_PROXIES: ${GOBY_TRUSTED_PROXIES:-127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+    networks:
+      goby-edge:
+        aliases:
+          - goby
+      goby-internal:
+        aliases:
+          - goby-1
+
+  goby-2:
+    build:
+      context: ../..
+      dockerfile: deploy/oci/Dockerfile
+      target: ${GOBY_OCI_TARGET:-runtime-slim}
+    image: ${GOBY_OCI_IMAGE:-goby:local}
+    user: "10001:10001"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_signal: SIGTERM
+    stop_grace_period: 2m
+    restart: unless-stopped
+    cpus: ${GOBY_CPU_LIMIT:-2.0}
+    mem_limit: ${GOBY_MEMORY_LIMIT:-2g}
+    memswap_limit: ${GOBY_MEMORY_LIMIT:-2g}
+    pids_limit: ${GOBY_PID_LIMIT:-256}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GOBY_NODE_ID: ${GOBY_NODE_2_ID:-goby-2}
+      GOBY_LISTEN: ":8096"
+      GOBY_ENABLE_EMBY: "${GOBY_ENABLE_EMBY:-true}"
+      GOBY_LOG_LEVEL: ${GOBY_LOG_LEVEL:-info}
+      GOBY_METRICS_TOKEN: ${GOBY_METRICS_TOKEN:-}
+      GOBY_WEBHOOK_TOKEN: ${GOBY_WEBHOOK_TOKEN:-}
+      GOBY_DATABASE_URL: "postgres://${GOBY_POSTGRES_USER:-goby}:${GOBY_POSTGRES_PASSWORD:?Set a private PostgreSQL password}@${GOBY_POSTGRES_HOST:-postgres}:${GOBY_POSTGRES_PORT:-5432}/${GOBY_POSTGRES_DB:-goby}?sslmode=${GOBY_POSTGRES_SSLMODE:-disable}"
+      GOBY_DATABASE_DIRECT_URL: "${GOBY_DATABASE_DIRECT_URL:-}"
+      GOBY_PG_FG_CONNS: ${GOBY_PG_FG_CONNS:-24}
+      GOBY_PG_BG_CONNS: ${GOBY_PG_BG_CONNS:-12}
+      GOBY_PG_SIMPLE_PROTOCOL: ${GOBY_PG_SIMPLE_PROTOCOL:-false}
+      GOBY_BUS_BACKEND: ${GOBY_BUS_BACKEND:-pg_outbox}
+      GOBY_NATS_URL: ${GOBY_NATS_URL:-}
+      GOBY_NATS_TOKEN: ${GOBY_NATS_TOKEN:-}
+      GOBY_NATS_STREAM: ${GOBY_NATS_STREAM:-GOBY_STATE}
+      GOBY_TICKET_SECRET: ${GOBY_TICKET_SECRET:?Set a shared 32+ byte ticket secret}
+      GOBY_TICKET_KEYS: ${GOBY_TICKET_KEYS:-}
+      GOBY_WORKER_SHARED_SECRET: ${GOBY_WORKER_SHARED_SECRET:?Set a shared 32+ byte worker HMAC secret}
+      GOBY_WORKER_SHARED_KEYS: ${GOBY_WORKER_SHARED_KEYS:-}
+      GOBY_MEDIA_ROOT: /media
+      GOBY_BLOB_DIR: /var/lib/goby/blobs
+      GOBY_SEGCACHE_MAX_MB: ${GOBY_SEGCACHE_MAX_MB:-256}
+      GOBY_SEGCACHE_SPILL_DIR: ${GOBY_SEGCACHE_SPILL_DIR:-/var/cache/goby/segcache}
+      GOBY_CQRS_MAX_MB: ${GOBY_CQRS_MAX_MB:-256}
+      GOBY_SEARCH_BACKEND: ${GOBY_SEARCH_BACKEND:-tantivy}
+      GOBY_SEARCH_INDEX_DIR: ${GOBY_SEARCH_INDEX_DIR:-/var/lib/goby/search-index}
+      GOBY_HW_BACKEND: ${GOBY_HW_BACKEND:-software}
+      GOBY_HW_DEVICE: ${GOBY_HW_DEVICE:-}
+      GOBY_HELPER_SESSIONS: ${GOBY_HELPER_SESSIONS:-1}
+      GOBY_MAX_POOL_SLOTS: ${GOBY_MAX_POOL_SLOTS:-}
+      GOBY_QUEUE_TIMEOUT: ${GOBY_QUEUE_TIMEOUT:-}
+      GOBY_TRANSCODE_GRID_MS: ${GOBY_TRANSCODE_GRID_MS:-4000}
+      GOBY_INTERNAL_URL: ${GOBY_NODE_2_INTERNAL_URL:-http://goby-2:8096}
+      GOBY_PEER_URLS: ${GOBY_PEER_URLS:-}
+      GOBY_TRUSTED_PROXIES: ${GOBY_TRUSTED_PROXIES:-127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      GOBY_S3_ENDPOINT: ${GOBY_S3_ENDPOINT:-}
+      GOBY_S3_REGION: ${GOBY_S3_REGION:-us-east-1}
+      GOBY_S3_BUCKET: ${GOBY_S3_BUCKET:-}
+      GOBY_S3_ACCESS_KEY: ${GOBY_S3_ACCESS_KEY:-}
+      GOBY_S3_SECRET_KEY: ${GOBY_S3_SECRET_KEY:-}
+      GOBY_S3_SESSION_TOKEN: ${GOBY_S3_SESSION_TOKEN:-}
+      GOBY_S3_PREFIX: ${GOBY_S3_PREFIX:-}
+      GOBY_S3_PATH_STYLE: ${GOBY_S3_PATH_STYLE:-false}
+      GOBY_TMDB_API_KEY: ${GOBY_TMDB_API_KEY:-}
+      GOBY_TMDB_LANGUAGE: ${GOBY_TMDB_LANGUAGE:-zh-CN}
+      GOBY_METADATA_PROVIDERS: ${GOBY_METADATA_PROVIDERS:-}
+      XDG_CACHE_HOME: /tmp
+    expose:
+      - "8096"
+    networks:
+      goby-edge:
+        aliases:
+          - goby
+      goby-internal:
+        aliases:
+          - goby-2
+    volumes:
+      - type: volume
+        source: goby-blobs
+        target: /var/lib/goby/blobs
+      - type: volume
+        target: /var/lib/goby/search-index
+      - type: volume
+        target: /var/cache/goby/segcache
+      - type: bind
+        source: ${GOBY_MEDIA_DIR:?Set the read-only host media directory}
+        target: /media
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=67108864,mode=0700,uid=10001,gid=10001
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8096 && printf \"GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && head -n 1 <&3 | grep -q \"200\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
 
   caddy:
     image: ${GOBY_CADDY_IMAGE:-caddy:2-alpine}
@@ -32,6 +158,8 @@ services:
     depends_on:
       goby:
         condition: service_healthy
+      goby-2:
+        condition: service_healthy
       goby-player:
         condition: service_started
       goby-admin:
@@ -40,7 +168,7 @@ services:
       GOBY_PUBLIC_DOMAIN: ${GOBY_PUBLIC_DOMAIN:-media.example.com}
       GOBY_ADMIN_DOMAIN: ${GOBY_ADMIN_DOMAIN:-admin.example.com}
       GOBY_ACME_EMAIL: ${GOBY_ACME_EMAIL:-ops@example.com}
-      GOBY_UPSTREAMS: ${GOBY_UPSTREAMS:-goby:8096}
+      GOBY_UPSTREAMS: ${GOBY_UPSTREAMS:-goby-1:8096 goby-2:8096}
       XDG_DATA_HOME: /data
       XDG_CONFIG_HOME: /config
     ports:

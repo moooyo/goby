@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -107,6 +109,11 @@ type SegmentRequest struct {
 	// in ModeAudioCMAF), so stream indices are remapped only when using pipe:0.
 	DemuxRemapped bool
 
+	// OpenLocalFile optionally opens a read-only *os.File confined inside the
+	// storage backend's os.Root so local HelperPoolRunner passes it directly via
+	// SCM_RIGHTS (InputMode: "fd") with zero symlink TOCTOU window.
+	OpenLocalFile func(ctx context.Context) (*os.File, error)
+
 	// SourceRangeURL optionally carries a scoped read-only HTTP Range fallback ticket
 	// for ~5% exotic containers dispatched to remote workers.
 	SourceRangeURL string
@@ -165,6 +172,11 @@ func (r SegmentRequest) normalized() (SegmentRequest, error) {
 // an in-flight transcode segment, or the complete cached segment on a warm hit.
 type SegmentChunkSink func(chunk []byte) error
 
+// SegmentPartSink receives progressive CMAF parts paired with verbatim
+// mediaframe.v1 Header metadata (when produced by Rust goby-gpu-helper or
+// decoded from a cached mediaframe.SegmentBundle; hdr.Type == 0 when absent).
+type SegmentPartSink func(hdr mediaframe.Header, payload []byte) error
+
 // BackendRunner executes a continuous CMAF transcode stream (either via local
 // FFmpeg or a remote goby-worker) and invokes emit for each init (-1) and media
 // (>=0) segment. Blocking inside emit applies stdout/TCP backpressure so FFmpeg
@@ -178,6 +190,13 @@ type BackendRunner interface {
 // progressively before the full deterministic segment completes.
 type ProgressiveBackendRunner interface {
 	RunStreamProgressive(ctx context.Context, req SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error
+}
+
+// MediaFrameBackendRunner is optionally implemented by BackendRunner
+// implementations capable of streaming sub-segment CMAF parts paired with
+// verbatim mediaframe.v1 Header metadata end-to-end.
+type MediaFrameBackendRunner interface {
+	RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error
 }
 
 // BatchRunner is optionally implemented by BackendRunner implementations (such
@@ -238,9 +257,15 @@ func (k streamIdentity) String() string {
 	return fmt.Sprintf("%d:%d:%s:%s:%s", k.assetID, k.mediaRevision, k.profileHash, k.track, k.mode)
 }
 
+type inFlightPart struct {
+	hdr    mediaframe.Header
+	hasHdr bool
+	data   []byte
+}
+
 type inFlightSegment struct {
 	mu        sync.Mutex
-	chunks    [][]byte
+	parts     []inFlightPart
 	totalSize int
 	complete  bool
 	err       error
@@ -622,8 +647,9 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 }
 
 // StreamSegment streams the requested CMAF init (-1) or media (>=0) segment to
-// writeChunk. Warm cache hits invoke writeChunk once with fromCache=true; cold
-// and coalesced in-flight requests invoke writeChunk progressively as each
+// writeChunk as raw fMP4 bytes (stripping any SegmentBundle header with zero
+// copy). Warm cache hits invoke writeChunk once with fromCache=true; cold and
+// coalesced in-flight requests invoke writeChunk progressively as each
 // sub-segment moof+mdat chunk arrives until the segment completes.
 func (s *Scheduler) StreamSegment(
 	ctx context.Context,
@@ -633,6 +659,67 @@ func (s *Scheduler) StreamSegment(
 	if writeChunk == nil {
 		return false, 0, fmt.Errorf("%w: writeChunk callback is required", ErrUnsupportedInput)
 	}
+	return s.streamSegment(ctx, rawReq, writeChunk, nil)
+}
+
+// StreamSegmentFrames streams the requested CMAF init (-1) or media (>=0)
+// segment to writePart while preserving verbatim mediaframe.v1 Header metadata
+// from both warm segcache SegmentBundle entries and live Rust/worker streams.
+func (s *Scheduler) StreamSegmentFrames(
+	ctx context.Context,
+	rawReq SegmentRequest,
+	writePart SegmentPartSink,
+) (fromCache bool, totalBytes int, err error) {
+	if writePart == nil {
+		return false, 0, fmt.Errorf("%w: writePart callback is required", ErrUnsupportedInput)
+	}
+	return s.streamSegment(ctx, rawReq, nil, writePart)
+}
+
+func deliverCachedSegment(segIdx int, data []byte, writeChunk SegmentChunkSink, writePart SegmentPartSink) (int, error) {
+	if writePart != nil {
+		if parts, payload, ok := mediaframe.DecodeBundle(data); ok {
+			wrote := 0
+			for _, pm := range parts {
+				slice, sok := pm.Slice(payload)
+				if !sok || len(slice) == 0 {
+					continue
+				}
+				hdr := mediaframe.Header{
+					Version:    mediaframe.Version1,
+					Type:       mediaframe.TypePart,
+					Flags:      pm.Flags | mediaframe.FlagCached,
+					SegIndex:   uint32(max(0, segIdx)),
+					PartIndex:  pm.PartIndex,
+					StartUS:    pm.StartUS,
+					DurationUS: pm.DurationUS,
+					PayloadLen: pm.Length,
+				}
+				if werr := writePart(hdr, slice); werr != nil {
+					return wrote, werr
+				}
+				wrote += len(slice)
+			}
+			return wrote, nil
+		}
+		if werr := writePart(mediaframe.Header{}, data); werr != nil {
+			return 0, werr
+		}
+		return len(data), nil
+	}
+	raw := mediaframe.RawPayload(data)
+	if werr := writeChunk(raw); werr != nil {
+		return 0, werr
+	}
+	return len(raw), nil
+}
+
+func (s *Scheduler) streamSegment(
+	ctx context.Context,
+	rawReq SegmentRequest,
+	writeChunk SegmentChunkSink,
+	writePart SegmentPartSink,
+) (fromCache bool, totalBytes int, err error) {
 	req, err := rawReq.normalized()
 	if err != nil {
 		return false, 0, err
@@ -651,10 +738,11 @@ func (s *Scheduler) StreamSegment(
 		s.cacheHits.Add(1)
 		s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
 		s.maybePrefetchNextBatch(req, sKey)
-		if werr := writeChunk(data); werr != nil {
-			return true, 0, werr
+		wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
+		if werr != nil {
+			return true, wrote, werr
 		}
-		return true, len(data), nil
+		return true, wrote, nil
 	}
 
 	var (
@@ -670,10 +758,11 @@ func (s *Scheduler) StreamSegment(
 			s.cacheHits.Add(1)
 			s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
 			s.maybePrefetchNextBatch(req, sKey)
-			if werr := writeChunk(data); werr != nil {
-				return true, 0, werr
+			wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
+			if werr != nil {
+				return true, wrote, werr
 			}
-			return true, len(data), nil
+			return true, wrote, nil
 		}
 
 		s.mu.Lock()
@@ -695,7 +784,7 @@ func (s *Scheduler) StreamSegment(
 				s.mu.Unlock()
 				st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
 				s.maybePrefetchNextBatch(req, sKey)
-				wrote, ok, waitErr := s.streamFromActive(ctx, st, key, writeChunk)
+				wrote, ok, waitErr := s.streamFromActive(ctx, st, key, writeChunk, writePart)
 				if ok {
 					return false, wrote, nil
 				}
@@ -716,10 +805,11 @@ func (s *Scheduler) StreamSegment(
 					s.cacheHits.Add(1)
 					st.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
 					s.maybePrefetchNextBatch(req, sKey)
-					if werr := writeChunk(data); werr != nil {
-						return true, 0, werr
+					wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
+					if werr != nil {
+						return true, wrote, werr
 					}
-					return true, len(data), nil
+					return true, wrote, nil
 				}
 				checkedEvictedStream = st
 				continue
@@ -761,7 +851,7 @@ func (s *Scheduler) StreamSegment(
 			}
 			s.coalescedWaits.Add(1)
 			peer.advanceCursorIfInWindow(req.SegmentIndex, s.cfg.LookaheadSegments)
-			wrote, ok, waitErr := s.streamFromActive(ctx, peer, key, writeChunk)
+			wrote, ok, waitErr := s.streamFromActive(ctx, peer, key, writeChunk, writePart)
 			if ok {
 				return false, wrote, nil
 			}
@@ -955,10 +1045,11 @@ func (s *Scheduler) StreamSegment(
 		if data, cerr := s.cache.Get(ctx, key); cerr == nil {
 			s.cacheHits.Add(1)
 			abortPending()
-			if werr := writeChunk(data); werr != nil {
-				return true, 0, werr
+			wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
+			if werr != nil {
+				return true, wrote, werr
 			}
-			return true, len(data), nil
+			return true, wrote, nil
 		}
 
 		// Determine whether this session must acquire a new global pool slot or can
@@ -984,10 +1075,11 @@ func (s *Scheduler) StreamSegment(
 				abortPending()
 				s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
 				s.maybePrefetchNextBatch(req, sKey)
-				if werr := writeChunk(cachedData); werr != nil {
-					return true, 0, werr
+				wrote, werr := deliverCachedSegment(req.SegmentIndex, cachedData, writeChunk, writePart)
+				if werr != nil {
+					return true, wrote, werr
 				}
-				return true, len(cachedData), nil
+				return true, wrote, nil
 			}
 			if peerReady {
 				abortPending()
@@ -1006,10 +1098,11 @@ func (s *Scheduler) StreamSegment(
 				abortPending()
 				s.advanceSessionCursorIfMatching(req.SessionID, sKey, req.SegmentIndex)
 				s.maybePrefetchNextBatch(req, sKey)
-				if werr := writeChunk(data); werr != nil {
-					return true, 0, werr
+				wrote, werr := deliverCachedSegment(req.SegmentIndex, data, writeChunk, writePart)
+				if werr != nil {
+					return true, wrote, werr
 				}
-				return true, len(data), nil
+				return true, wrote, nil
 			}
 
 			s.mu.Lock()
@@ -1107,7 +1200,7 @@ func (s *Scheduler) StreamSegment(
 
 		go s.runActiveStream(sess, st, startReq)
 
-		wrote, ok, waitErr := s.streamFromActive(ctx, st, key, writeChunk)
+		wrote, ok, waitErr := s.streamFromActive(ctx, st, key, writeChunk, writePart)
 		if ok {
 			return false, wrote, nil
 		}
@@ -1466,7 +1559,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 	runCtx := withBatchModeRecorder(st.ctx, &st.batchSize)
 
 	recordedBatch := false
-	emitChunk := func(segIdx int, chunk []byte, isFinal bool) error {
+	emitPart := func(segIdx int, hdr mediaframe.Header, chunk []byte, isFinal bool) error {
 		if err := st.ctx.Err(); err != nil {
 			return err
 		}
@@ -1484,6 +1577,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			return nil
 		}
 
+		hasHdr := segIdx >= 0 && hdr.Type == mediaframe.TypePart
 		var chunkCopy []byte
 		if len(chunk) > 0 {
 			chunkCopy = make([]byte, len(chunk))
@@ -1493,7 +1587,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		if !isFinal {
 			if len(chunkCopy) > 0 {
 				seg.mu.Lock()
-				seg.chunks = append(seg.chunks, chunkCopy)
+				seg.parts = append(seg.parts, inFlightPart{hdr: hdr, hasHdr: hasHdr, data: chunkCopy})
 				seg.totalSize += len(chunkCopy)
 				close(seg.notify)
 				seg.notify = make(chan struct{})
@@ -1502,23 +1596,40 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			return nil
 		}
 
-		// Final chunk/marker for segIdx: assemble the complete immutable segment,
+		// Final chunk/marker for segIdx: assemble the complete immutable segment
+		// (as a self-describing mediaframe.SegmentBundle when verbatim PartMeta
+		// headers are present, or raw bytes for init.mp4 / legacy runners),
 		// verify the stream was not canceled/preempted, commit ONCE to segcache,
 		// then mark complete and wake all progressive subscribers.
 		seg.mu.Lock()
 		if len(chunkCopy) > 0 {
-			seg.chunks = append(seg.chunks, chunkCopy)
+			seg.parts = append(seg.parts, inFlightPart{hdr: hdr, hasHdr: hasHdr, data: chunkCopy})
 			seg.totalSize += len(chunkCopy)
 		}
 		var completeBytes []byte
-		switch len(seg.chunks) {
-		case 0:
-		case 1:
-			completeBytes = seg.chunks[0]
-		default:
-			completeBytes = make([]byte, 0, seg.totalSize)
-			for _, c := range seg.chunks {
-				completeBytes = append(completeBytes, c...)
+		allHaveHdr := segIdx >= 0 && len(seg.parts) > 0
+		for _, p := range seg.parts {
+			if !p.hasHdr {
+				allHaveHdr = false
+				break
+			}
+		}
+		if allHaveHdr {
+			var bb mediaframe.BundleBuilder
+			for _, p := range seg.parts {
+				bb.AddPart(p.hdr, p.data)
+			}
+			completeBytes = bb.Build()
+		} else {
+			switch len(seg.parts) {
+			case 0:
+			case 1:
+				completeBytes = seg.parts[0].data
+			default:
+				completeBytes = make([]byte, 0, seg.totalSize)
+				for _, p := range seg.parts {
+					completeBytes = append(completeBytes, p.data...)
+				}
 			}
 		}
 		seg.mu.Unlock()
@@ -1615,11 +1726,15 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 	}
 
 	var runErr error
-	if progRunner, ok := s.runner.(ProgressiveBackendRunner); ok {
-		runErr = progRunner.RunStreamProgressive(runCtx, req, emitChunk)
+	if mfRunner, ok := s.runner.(MediaFrameBackendRunner); ok {
+		runErr = mfRunner.RunStreamFrames(runCtx, req, emitPart)
+	} else if progRunner, ok := s.runner.(ProgressiveBackendRunner); ok {
+		runErr = progRunner.RunStreamProgressive(runCtx, req, func(segIdx int, chunk []byte, isFinal bool) error {
+			return emitPart(segIdx, mediaframe.Header{}, chunk, isFinal)
+		})
 	} else {
 		runErr = s.runner.RunStream(runCtx, req, func(segIdx int, data []byte) error {
-			return emitChunk(segIdx, data, true)
+			return emitPart(segIdx, mediaframe.Header{}, data, true)
 		})
 	}
 	if errors.Is(runErr, errBatchComplete) {
@@ -1997,19 +2112,31 @@ func cloneRequestForSegment(req SegmentRequest, targetSeg int) SegmentRequest {
 	return cp
 }
 
+func deliverInFlightPart(p inFlightPart, writeChunk SegmentChunkSink, writePart SegmentPartSink) error {
+	if writePart != nil {
+		if p.hasHdr {
+			return writePart(p.hdr, p.data)
+		}
+		return writePart(mediaframe.Header{}, p.data)
+	}
+	return writeChunk(p.data)
+}
+
 func (s *Scheduler) streamFromActive(
 	ctx context.Context,
 	st *activeStream,
 	key segcache.SegmentKey,
 	writeChunk SegmentChunkSink,
+	writePart SegmentPartSink,
 ) (wroteBytes int, ok bool, err error) {
 	seg, alreadyEmitted := st.getOrCreateInFlight(key.Index)
 	if alreadyEmitted {
 		if data, cerr := s.cache.Get(ctx, key); cerr == nil {
-			if werr := writeChunk(data); werr != nil {
-				return 0, false, werr
+			wrote, werr := deliverCachedSegment(key.Index, data, writeChunk, writePart)
+			if werr != nil {
+				return wrote, false, werr
 			}
-			return len(data), true, nil
+			return wrote, true, nil
 		}
 		return 0, false, nil
 	}
@@ -2017,24 +2144,24 @@ func (s *Scheduler) streamFromActive(
 	nextIdx := 0
 	for {
 		seg.mu.Lock()
-		var pending [][]byte
-		if nextIdx < len(seg.chunks) {
-			pending = append(pending, seg.chunks[nextIdx:]...)
-			nextIdx = len(seg.chunks)
+		var pending []inFlightPart
+		if nextIdx < len(seg.parts) {
+			pending = append(pending, seg.parts[nextIdx:]...)
+			nextIdx = len(seg.parts)
 		}
 		complete := seg.complete
 		segErr := seg.err
 		notify := seg.notify
 		seg.mu.Unlock()
 
-		for _, chunk := range pending {
-			if len(chunk) == 0 {
+		for _, part := range pending {
+			if len(part.data) == 0 {
 				continue
 			}
-			if werr := writeChunk(chunk); werr != nil {
+			if werr := deliverInFlightPart(part, writeChunk, writePart); werr != nil {
 				return wroteBytes, false, werr
 			}
-			wroteBytes += len(chunk)
+			wroteBytes += len(part.data)
 		}
 
 		if complete {
@@ -2050,33 +2177,34 @@ func (s *Scheduler) streamFromActive(
 		case <-notify:
 		case <-st.done:
 			seg.mu.Lock()
-			var tail [][]byte
-			if nextIdx < len(seg.chunks) {
-				tail = append(tail, seg.chunks[nextIdx:]...)
-				nextIdx = len(seg.chunks)
+			var tail []inFlightPart
+			if nextIdx < len(seg.parts) {
+				tail = append(tail, seg.parts[nextIdx:]...)
+				nextIdx = len(seg.parts)
 			}
 			complete = seg.complete
 			segErr = seg.err
 			seg.mu.Unlock()
 
-			for _, chunk := range tail {
-				if len(chunk) == 0 {
+			for _, part := range tail {
+				if len(part.data) == 0 {
 					continue
 				}
-				if werr := writeChunk(chunk); werr != nil {
+				if werr := deliverInFlightPart(part, writeChunk, writePart); werr != nil {
 					return wroteBytes, false, werr
 				}
-				wroteBytes += len(chunk)
+				wroteBytes += len(part.data)
 			}
 			if complete {
 				return wroteBytes, true, nil
 			}
 			if wroteBytes == 0 {
 				if data, cerr := s.cache.Get(ctx, key); cerr == nil {
-					if werr := writeChunk(data); werr != nil {
-						return 0, false, werr
+					wrote, werr := deliverCachedSegment(key.Index, data, writeChunk, writePart)
+					if werr != nil {
+						return wrote, false, werr
 					}
-					return len(data), true, nil
+					return wrote, true, nil
 				}
 			}
 			if segErr != nil {

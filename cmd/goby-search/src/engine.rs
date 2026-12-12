@@ -27,6 +27,7 @@ use crate::wire::{AccessFilter, GridRequest, SearchDocument, SearchRequest, Stor
 
 const DEFAULT_WRITER_HEAP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PREFIX_QUERY_CHARS: usize = 12;
+const PREMIERE_DAY_MISSING: i64 = i64::MIN;
 
 #[derive(Clone, Copy)]
 pub struct Fields {
@@ -82,12 +83,23 @@ pub fn open_engine(
             let mmap = MmapDirectory::open(dir)?;
             match Index::open_or_create(mmap, schema.clone()) {
                 Ok(idx) => idx,
-                Err(_) => {
-                    // Clean-room schema upgrade: wipe incompatible local index directory and recreate.
-                    let _ = fs::remove_dir_all(dir);
-                    fs::create_dir_all(dir)?;
-                    let fresh = MmapDirectory::open(dir)?;
-                    Index::create_in_dir(dir, schema).or_else(|_| Index::open_or_create(fresh, build_schema().0))?
+                Err(err) => {
+                    if matches!(
+                        err,
+                        tantivy::TantivyError::SchemaError(_)
+                            | tantivy::TantivyError::DataCorruption(_)
+                            | tantivy::TantivyError::IncompatibleIndex(_)
+                    ) {
+                        // Clean-room schema upgrade or corrupted local index: wipe and recreate.
+                        let _ = fs::remove_dir_all(dir);
+                        fs::create_dir_all(dir)?;
+                        let fresh = MmapDirectory::open(dir)?;
+                        Index::create_in_dir(dir, schema)
+                            .or_else(|_| Index::open_or_create(fresh, build_schema().0))?
+                    } else {
+                        // Preserve index on transient lock contention (LockFailure) or I/O errors.
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -431,11 +443,15 @@ impl SearchReader {
         };
 
         let sort_mode = SortMode::parse(&req.sort_by);
-        let include_set: Option<HashSet<i64>> = req
+        let include_set: Option<Arc<HashSet<i64>>> = req
             .include_ids
             .as_ref()
-            .map(|ids| ids.iter().copied().collect());
-        let exclude_set: HashSet<i64> = req.exclude_ids.iter().copied().collect();
+            .map(|ids| Arc::new(ids.iter().copied().collect()));
+        let exclude_set: Option<Arc<HashSet<i64>>> = if req.exclude_ids.is_empty() {
+            None
+        } else {
+            Some(Arc::new(req.exclude_ids.iter().copied().collect()))
+        };
 
         let collector = GridCollector {
             sort_mode,
@@ -529,7 +545,10 @@ fn to_tantivy_doc(fields: Fields, d: &SearchDocument) -> TantivyDocument {
     doc.add_text(fields.name_initial, &name_initial_key(&sort_key));
 
     doc.add_i64(fields.release_year, d.release_year as i64);
-    doc.add_i64(fields.premiere_day, d.premiere_day);
+    doc.add_i64(
+        fields.premiere_day,
+        d.premiere_day.unwrap_or(PREMIERE_DAY_MISSING),
+    );
     doc.add_i64(fields.added_at_ms, d.added_at_ms);
     doc.add_f64(fields.community_rating, d.community_rating as f64);
     doc.add_i64(fields.parental_rating, d.parental_rating as i64);
@@ -749,6 +768,7 @@ impl SortMode {
 enum SortVal {
     Str(String),
     Int(i64),
+    NullableInt(Option<i64>),
     Float(f64),
 }
 
@@ -762,16 +782,33 @@ struct GridEntry {
 
 impl GridEntry {
     fn cmp_output(&self, other: &Self) -> Ordering {
-        let primary = match (&self.val, &other.val) {
-            (SortVal::Str(a), SortVal::Str(b)) => a.cmp(b),
-            (SortVal::Int(a), SortVal::Int(b)) => a.cmp(b),
-            (SortVal::Float(a), SortVal::Float(b)) => a.total_cmp(b),
-            _ => Ordering::Equal,
-        };
-        let ordered = if self.desc {
-            primary.reverse()
-        } else {
-            primary
+        let ordered = match (&self.val, &other.val) {
+            (SortVal::NullableInt(a), SortVal::NullableInt(b)) => match (a, b) {
+                (Some(av), Some(bv)) => {
+                    let c = av.cmp(bv);
+                    if self.desc {
+                        c.reverse()
+                    } else {
+                        c
+                    }
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
+            _ => {
+                let primary = match (&self.val, &other.val) {
+                    (SortVal::Str(a), SortVal::Str(b)) => a.cmp(b),
+                    (SortVal::Int(a), SortVal::Int(b)) => a.cmp(b),
+                    (SortVal::Float(a), SortVal::Float(b)) => a.total_cmp(b),
+                    _ => Ordering::Equal,
+                };
+                if self.desc {
+                    primary.reverse()
+                } else {
+                    primary
+                }
+            }
         };
         ordered.then_with(|| {
             if self.desc {
@@ -811,14 +848,15 @@ struct GridCollector {
     desc: bool,
     offset: usize,
     limit: usize,
-    include_ids: Option<HashSet<i64>>,
-    exclude_ids: HashSet<i64>,
+    include_ids: Option<Arc<HashSet<i64>>>,
+    exclude_ids: Option<Arc<HashSet<i64>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum SegSortVal {
     Ord(Option<u64>),
     Int(i64),
+    NullableInt(Option<i64>),
     Float(f64),
 }
 
@@ -833,16 +871,33 @@ struct SegGridEntry {
 impl SegGridEntry {
     #[inline]
     fn cmp_output(&self, other: &Self) -> Ordering {
-        let primary = match (self.val, other.val) {
-            (SegSortVal::Ord(a), SegSortVal::Ord(b)) => a.cmp(&b),
-            (SegSortVal::Int(a), SegSortVal::Int(b)) => a.cmp(&b),
-            (SegSortVal::Float(a), SegSortVal::Float(b)) => a.total_cmp(&b),
-            _ => Ordering::Equal,
-        };
-        let ordered = if self.desc {
-            primary.reverse()
-        } else {
-            primary
+        let ordered = match (self.val, other.val) {
+            (SegSortVal::NullableInt(a), SegSortVal::NullableInt(b)) => match (a, b) {
+                (Some(av), Some(bv)) => {
+                    let c = av.cmp(&bv);
+                    if self.desc {
+                        c.reverse()
+                    } else {
+                        c
+                    }
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
+            _ => {
+                let primary = match (self.val, other.val) {
+                    (SegSortVal::Ord(a), SegSortVal::Ord(b)) => a.cmp(&b),
+                    (SegSortVal::Int(a), SegSortVal::Int(b)) => a.cmp(&b),
+                    (SegSortVal::Float(a), SegSortVal::Float(b)) => a.total_cmp(&b),
+                    _ => Ordering::Equal,
+                };
+                if self.desc {
+                    primary.reverse()
+                } else {
+                    primary
+                }
+            }
         };
         ordered.then_with(|| {
             if self.desc {
@@ -877,8 +932,8 @@ struct GridSegmentCollector {
     sort_mode: SortMode,
     desc: bool,
     keep_k: usize,
-    include_ids: Option<HashSet<i64>>,
-    exclude_ids: HashSet<i64>,
+    include_ids: Option<Arc<HashSet<i64>>>,
+    exclude_ids: Option<Arc<HashSet<i64>>>,
     item_id_col: Option<tantivy::columnar::Column<u64>>,
     int_col: Option<tantivy::columnar::Column<i64>>,
     float_col: Option<tantivy::columnar::Column<f64>>,
@@ -986,8 +1041,10 @@ impl SegmentCollector for GridSegmentCollector {
                 return;
             }
         }
-        if !self.exclude_ids.is_empty() && self.exclude_ids.contains(&item_id) {
-            return;
+        if let Some(ref exc) = self.exclude_ids {
+            if exc.contains(&item_id) {
+                return;
+            }
         }
         self.total += 1;
         if self.keep_k == 0 {
@@ -1003,13 +1060,26 @@ impl SegmentCollector for GridSegmentCollector {
                 let ord = self.bytes_col.as_ref().and_then(|bc| bc.ords().first(doc));
                 SegSortVal::Ord(ord)
             }
-            SortMode::AddedAt | SortMode::PremiereDate => {
+            SortMode::AddedAt => {
                 let v = self
                     .int_col
                     .as_ref()
                     .and_then(|c| c.first(doc))
                     .unwrap_or(0);
                 SegSortVal::Int(v)
+            }
+            SortMode::PremiereDate => {
+                let v = self
+                    .int_col
+                    .as_ref()
+                    .and_then(|c| c.first(doc))
+                    .unwrap_or(PREMIERE_DAY_MISSING);
+                let opt = if v == PREMIERE_DAY_MISSING {
+                    None
+                } else {
+                    Some(v)
+                };
+                SegSortVal::NullableInt(opt)
             }
             SortMode::CommunityRating => {
                 let v = self
@@ -1050,6 +1120,7 @@ impl SegmentCollector for GridSegmentCollector {
                     SortVal::Str(String::from_utf8_lossy(&buf).into_owned())
                 }
                 SegSortVal::Int(v) => SortVal::Int(v),
+                SegSortVal::NullableInt(v) => SortVal::NullableInt(v),
                 SegSortVal::Float(v) => SortVal::Float(v),
             };
             out.push(GridEntry {
@@ -1084,7 +1155,7 @@ fn read_bytes_fast(seg: &SegmentReader, name: &str, doc: DocId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::{AccessFilter, GridRequest, SearchDocument};
+    use crate::wire::{AccessFilter, GridRequest, SearchDocument, SearchRequest};
 
     fn make_doc(item_id: i64, sort_title: &str) -> SearchDocument {
         SearchDocument {
@@ -1096,7 +1167,7 @@ mod tests {
             original_title: String::new(),
             release_year: 2020,
             premiere_date: String::new(),
-            premiere_day: 0,
+            premiere_day: None,
             added_at_ms: item_id * 100,
             parental_rating: 0,
             community_rating: 7.5,
@@ -1116,24 +1187,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn grid_ordinal_sort_matches_lexicographic_order_across_segments() {
-        let (reader, mut writer) = open_engine(None, 16).expect("open_engine");
-        // Commit two separate segments to verify per-segment ordinal pruning + cross-segment merge.
-        writer
-            .upsert_batch(
-                &[make_doc(1, "delta"), make_doc(2, "alpha"), make_doc(3, "charlie")],
-                true,
-            )
-            .expect("seg1");
-        writer
-            .upsert_batch(
-                &[make_doc(4, "bravo"), make_doc(5, "alpha"), make_doc(6, "echo")],
-                true,
-            )
-            .expect("seg2");
-
-        let mut req = GridRequest {
+    fn base_grid_req(sort_by: &str) -> GridRequest {
+        GridRequest {
             access: AccessFilter {
                 all_libraries: true,
                 allowed_library_ids: vec![],
@@ -1154,11 +1209,33 @@ mod tests {
             max_height: 0,
             include_ids: None,
             exclude_ids: vec![],
-            sort_by: "sort_title".to_string(),
+            sort_by: sort_by.to_string(),
             desc: false,
-            offset: 1,
-            limit: 3,
-        };
+            offset: 0,
+            limit: 20,
+        }
+    }
+
+    #[test]
+    fn grid_ordinal_sort_matches_lexicographic_order_across_segments() {
+        let (reader, mut writer) = open_engine(None, 16).expect("open_engine");
+        // Commit two separate segments to verify per-segment ordinal pruning + cross-segment merge.
+        writer
+            .upsert_batch(
+                &[make_doc(1, "delta"), make_doc(2, "alpha"), make_doc(3, "charlie")],
+                true,
+            )
+            .expect("seg1");
+        writer
+            .upsert_batch(
+                &[make_doc(4, "bravo"), make_doc(5, "alpha"), make_doc(6, "echo")],
+                true,
+            )
+            .expect("seg2");
+
+        let mut req = base_grid_req("sort_title");
+        req.offset = 1;
+        req.limit = 3;
 
         let (ids_asc, _, total_asc) = reader.query_grid(&req).expect("asc");
         assert_eq!(total_asc, 6);
@@ -1172,5 +1249,90 @@ mod tests {
         assert_eq!(total_desc, 6);
         // Sorted desc: [(echo,6), (delta,1), (charlie,3), (bravo,4), ...]
         assert_eq!(ids_desc, vec![6, 1, 3, 4]);
+    }
+
+    #[test]
+    fn search_word_level_edge_prefixes_and_accented_latin() {
+        let (reader, mut writer) = open_engine(None, 16).expect("open_engine");
+        writer
+            .upsert_batch(
+                &[
+                    make_doc(10, "The Matrix"),
+                    make_doc(11, "The Dark Knight"),
+                    make_doc(12, "Café Amélie"),
+                ],
+                true,
+            )
+            .expect("index");
+
+        let make_search = |q: &str| SearchRequest {
+            q: q.to_string(),
+            access: AccessFilter {
+                all_libraries: true,
+                allowed_library_ids: vec![],
+                max_parental_rating: None,
+                blocked_tags: vec![],
+            },
+            kinds: vec![],
+            limit: 10,
+        };
+
+        let (ids_matr, _) = reader.search(&make_search("matr")).expect("matr");
+        assert_eq!(ids_matr, vec![10]);
+
+        let (ids_knigh, _) = reader.search(&make_search("knigh")).expect("knigh");
+        assert_eq!(ids_knigh, vec![11]);
+
+        let (ids_cafe, _) = reader.search(&make_search("café")).expect("cafe");
+        assert_eq!(ids_cafe, vec![12]);
+    }
+
+    #[test]
+    fn premiere_date_nulls_last_across_pre_1970_post_1970_and_undated() {
+        let (reader, mut writer) = open_engine(None, 16).expect("open_engine");
+        let mut pre1970 = make_doc(1, "pre1970");
+        pre1970.premiere_date = "1965-05-01".to_string();
+        pre1970.premiere_day = Some(-1706);
+
+        let mut epoch = make_doc(2, "epoch1970");
+        epoch.premiere_date = "1970-01-01".to_string();
+        epoch.premiere_day = Some(0);
+
+        let mut post1970 = make_doc(3, "post1970");
+        post1970.premiere_date = "2020-07-16".to_string();
+        post1970.premiere_day = Some(18459);
+
+        let undated = make_doc(4, "undated");
+
+        writer.upsert_batch(&[pre1970, undated], true).expect("seg1");
+        writer.upsert_batch(&[epoch, post1970], true).expect("seg2");
+
+        let mut req = base_grid_req("premiere_date");
+        req.desc = false;
+        let (ids_asc, _, total_asc) = reader.query_grid(&req).expect("asc");
+        assert_eq!(total_asc, 4);
+        assert_eq!(ids_asc, vec![1, 2, 3, 4]);
+
+        req.desc = true;
+        let (ids_desc, _, total_desc) = reader.query_grid(&req).expect("desc");
+        assert_eq!(total_desc, 4);
+        assert_eq!(ids_desc, vec![3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn grid_arc_exclude_ids_filters_across_segments() {
+        let (reader, mut writer) = open_engine(None, 16).expect("open_engine");
+        writer
+            .upsert_batch(&[make_doc(1, "alpha"), make_doc(2, "bravo")], true)
+            .expect("seg1");
+        writer
+            .upsert_batch(&[make_doc(3, "charlie"), make_doc(4, "delta")], true)
+            .expect("seg2");
+
+        let mut req = base_grid_req("sort_title");
+        req.exclude_ids = vec![2, 3];
+        let (ids, _, total) = reader.query_grid(&req).expect("exclude");
+        assert_eq!(total, 2);
+        assert_eq!(ids, vec![1, 4]);
     }
 }

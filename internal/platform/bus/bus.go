@@ -19,6 +19,7 @@ const (
 	TopicLiveSession  Topic = "goby_live_session"
 	TopicWorkerState  Topic = "goby_worker_state"
 	TopicSeekPreempt  Topic = "seek.preempt"
+	TopicKeyRotation  Topic = "security.key_rotation"
 	TopicEpochReset   Topic = "goby_epoch_reset"
 )
 
@@ -28,7 +29,7 @@ const (
 // seek preemption) use pure pg_notify with zero outbox writes.
 func IsDurableTopic(t Topic) bool {
 	switch t {
-	case TopicRevocation, TopicCatalogDelta, TopicPlaystate:
+	case TopicRevocation, TopicCatalogDelta, TopicPlaystate, TopicKeyRotation:
 		return true
 	default:
 		return false

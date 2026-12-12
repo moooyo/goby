@@ -1320,3 +1320,101 @@ func TestTopicEpochResetTriggersWarmRevocations(t *testing.T) {
 		t.Fatal("nodeB unexpectedly rejected fresh u2 auth_gen=2 ticket after TopicEpochReset")
 	}
 }
+
+func TestRevocationCacheFreshnessFuseStrictAuthGenAndReconcileClear(t *testing.T) {
+	ctx := context.Background()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	repo := NewMemoryRepository()
+	svc := NewService(repo, nil,
+		WithBcryptCost(bcrypt.MinCost),
+		WithClock(clock),
+		WithRevocationMaxStaleness(2*time.Minute),
+		WithRequireAuthGen(true),
+	)
+	defer svc.Close()
+
+	u, err := svc.CreateUser(ctx, CreateUserInput{
+		Username: "fuse-user",
+		Password: "password123",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	validClaims := ticket.Claims{UserID: u.ID, SessionID: 1, AuthGen: 1, PolicyVersion: 1}
+	zeroAGClaims := ticket.Claims{UserID: u.ID, SessionID: 1, AuthGen: 0, PolicyVersion: 1}
+
+	// 1. Before initial WarmRevocations, freshness fuse fails closed even with activeCount == 0.
+	if err := svc.RevocationCache().CheckTicket(validClaims, clock()); !errors.Is(err, ErrRevocationStale) {
+		t.Fatalf("CheckTicket before warm = %v, want ErrRevocationStale", err)
+	}
+	if !svc.RevocationCache().IsTicketRevoked(validClaims, clock()) {
+		t.Fatal("expected IsTicketRevoked=true before initial WarmRevocations under freshness fuse")
+	}
+
+	// 2. WarmRevocations updates lastReconciledAt -> valid ticket accepted, zero AuthGen rejected!
+	if err := svc.WarmRevocations(ctx); err != nil {
+		t.Fatalf("WarmRevocations: %v", err)
+	}
+	if err := svc.RevocationCache().CheckTicket(validClaims, clock()); err != nil {
+		t.Fatalf("CheckTicket after warm = %v, want nil", err)
+	}
+	if err := svc.RevocationCache().CheckTicket(zeroAGClaims, clock()); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("CheckTicket(AuthGen=0) = %v, want ErrRevoked", err)
+	}
+
+	// 3. Advancing past 2m without reconciliation trips the freshness fuse (fail-closed!).
+	advance(2*time.Minute + time.Second)
+	if err := svc.RevocationCache().CheckTicket(validClaims, clock()); !errors.Is(err, ErrRevocationStale) {
+		t.Fatalf("CheckTicket after 2m1s without reconcile = %v, want ErrRevocationStale", err)
+	}
+	if !svc.RevocationCache().IsTicketRevoked(validClaims, clock()) {
+		t.Fatal("expected fail-closed IsTicketRevoked=true when stale")
+	}
+
+	// 4. Subsequent WarmRevocations restores freshness.
+	if err := svc.WarmRevocations(ctx); err != nil {
+		t.Fatalf("WarmRevocations recovery: %v", err)
+	}
+	if err := svc.RevocationCache().CheckTicket(validClaims, clock()); err != nil {
+		t.Fatalf("CheckTicket after recovery warm = %v, want nil", err)
+	}
+
+	// 5. LoadUserAuthStates clears stale explicit user revocations when !st.Disabled.
+	rc := svc.RevocationCache()
+	rc.Record(RevocationEntry{
+		Scope:     RevocationUser,
+		TargetID:  u.ID,
+		ExpiresAt: clock().Add(time.Hour),
+	})
+	if err := rc.CheckTicket(validClaims, clock()); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("expected explicit user revocation to block ticket, got %v", err)
+	}
+	rc.LoadUserAuthStates([]UserAuthState{{
+		UserID:        u.ID,
+		Disabled:      false,
+		AuthGen:       2,
+		PolicyVersion: 1,
+	}})
+	freshClaims := ticket.Claims{UserID: u.ID, SessionID: 1, AuthGen: 2, PolicyVersion: 1}
+	if err := rc.CheckTicket(freshClaims, clock()); err != nil {
+		t.Fatalf("LoadUserAuthStates(!Disabled) failed to clear stale user revocation: %v", err)
+	}
+	// Stale auth_gen=1 ticket must STILL be rejected!
+	if err := rc.CheckTicket(validClaims, clock()); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("expected stale auth_gen=1 ticket to remain rejected, got %v", err)
+	}
+}

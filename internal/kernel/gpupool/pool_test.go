@@ -295,6 +295,26 @@ func runGPUPoolMockHelper() int {
 					Frames: 1,
 				})
 
+			case strings.HasPrefix(job.JobID, "crash-now-"):
+				closeJobFDs()
+				return 42
+
+			case strings.HasPrefix(job.JobID, "echo-in-"):
+				var got []byte
+				if inFD != nil {
+					got, _ = io.ReadAll(inFD)
+				}
+				if outFD != nil {
+					_, _ = outFD.Write([]byte("ECHO:" + job.InputMode + ":" + job.InputURL + ":" + string(got)))
+				}
+				closeJobFDs()
+				_ = conn.Send(helperwire.Message{
+					Op:     helperwire.OpDone,
+					ID:     item.msg.ID,
+					JobID:  job.JobID,
+					Frames: 1,
+				})
+
 			default:
 				if inFD != nil {
 					_, _ = io.Copy(io.Discard, inFD)
@@ -1648,6 +1668,141 @@ func TestShardSlots(t *testing.T) {
 		if p != tc.wantP || s != tc.wantS {
 			t.Fatalf("ShardSlots(%d, %d) = (%d, %d), want (%d, %d)", tc.total, tc.maxPer, p, s, tc.wantP, tc.wantS)
 		}
+	}
+}
+
+type blockingUntilClosedReader struct {
+	ch        chan struct{}
+	closeOnce sync.Once
+}
+
+func newBlockingUntilClosedReader() *blockingUntilClosedReader {
+	return &blockingUntilClosedReader{ch: make(chan struct{})}
+}
+
+func (b *blockingUntilClosedReader) Read(_ []byte) (int, error) {
+	<-b.ch
+	return 0, io.EOF
+}
+
+func (b *blockingUntilClosedReader) Close() error {
+	b.closeOnce.Do(func() { close(b.ch) })
+	return nil
+}
+
+func TestRunJobCancelAndIPCErrorDoNotHangOnStuckInputReader(t *testing.T) {
+	t.Setenv(envWantGPUPoolMock, "1")
+	pool := New(Config{
+		HelperBin:      os.Args[0],
+		HelperArgs:     []string{"-test.run=^TestGPUPoolMockHelper$", "--"},
+		PoolSize:       1,
+		StartupTimeout: 5 * time.Second,
+		CancelTimeout:  500 * time.Millisecond,
+		CacheDir:       filepath.Join(t.TempDir(), "cache"),
+		Hardware:       ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer pool.Close(context.Background())
+
+	// 1. Stuck input.Read during OpCancel must return promptly AND keep helper warm.
+	stuck1 := newBlockingUntilClosedReader()
+	defer stuck1.Close()
+
+	jobCtx, jobCancel := context.WithCancel(ctx)
+	t0 := time.Now()
+	err := pool.RunJob(jobCtx, helperwire.JobStartPayload{
+		JobID:      "cancel-under-bulk-stuck",
+		Mode:       "window_cmaf",
+		InputMode:  "demux_stream",
+		VideoCodec: "h264",
+	}, stuck1, func(r io.Reader) (bool, error) {
+		buf := make([]byte, 32)
+		_, _ = r.Read(buf)
+		jobCancel()
+		return false, nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel RunJob err = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(t0); elapsed > 2*time.Second {
+		t.Fatalf("cancel RunJob blocked for %s on stuck input reader", elapsed)
+	}
+	if st := pool.Stats(); st.Respawns != 0 || st.FastCancels != 1 {
+		t.Fatalf("expected warm fast cancel without respawn, got %+v", st)
+	}
+	_ = stuck1.Close()
+
+	// 2. Stuck input.Read during helper crash (handleIPCError) must return promptly without hanging.
+	stuck2 := newBlockingUntilClosedReader()
+	defer stuck2.Close()
+
+	t1 := time.Now()
+	err = pool.RunJob(ctx, helperwire.JobStartPayload{
+		JobID:      "crash-now-stuck",
+		Mode:       "window_cmaf",
+		InputMode:  "demux_stream",
+		VideoCodec: "h264",
+	}, stuck2, func(r io.Reader) (bool, error) {
+		_, rerr := io.ReadAll(r)
+		return false, rerr
+	})
+	if err == nil || !strings.Contains(err.Error(), "gpu helper IPC failed") {
+		t.Fatalf("crash RunJob err = %v, want gpu helper IPC failed", err)
+	}
+	if elapsed := time.Since(t1); elapsed > 2*time.Second {
+		t.Fatalf("crash RunJob blocked for %s on stuck input reader", elapsed)
+	}
+	_ = stuck2.Close()
+}
+
+func TestRunJobPassesOSFileFDDirectlyForInputModeFD(t *testing.T) {
+	t.Setenv(envWantGPUPoolMock, "1")
+	pool := New(Config{
+		HelperBin:      os.Args[0],
+		HelperArgs:     []string{"-test.run=^TestGPUPoolMockHelper$", "--"},
+		PoolSize:       1,
+		StartupTimeout: 5 * time.Second,
+		CancelTimeout:  time.Second,
+		CacheDir:       filepath.Join(t.TempDir(), "cache"),
+		Hardware:       ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer pool.Close(context.Background())
+
+	mediaPath := filepath.Join(t.TempDir(), "confined.mkv")
+	if err := os.WriteFile(mediaPath, []byte("CONFINED-ROOT-BYTES"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	f, err := os.Open(mediaPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer f.Close()
+
+	var got string
+	if err := pool.RunJob(ctx, helperwire.JobStartPayload{
+		JobID:      "echo-in-fd",
+		Mode:       "window_cmaf",
+		InputMode:  "fd",
+		InputURL:   "",
+		VideoCodec: "h264",
+	}, f, func(r io.Reader) (bool, error) {
+		b, rerr := io.ReadAll(r)
+		got = string(b)
+		return false, rerr
+	}); err != nil {
+		t.Fatalf("RunJob(fd): %v", err)
+	}
+	if got != "ECHO:fd::CONFINED-ROOT-BYTES" {
+		t.Fatalf("RunJob(fd) output = %q, want %q", got, "ECHO:fd::CONFINED-ROOT-BYTES")
 	}
 }
 

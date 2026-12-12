@@ -172,6 +172,18 @@ CREATE INDEX IF NOT EXISTS catalog_items_lib_rating_active_idx
 CREATE INDEX IF NOT EXISTS catalog_items_search_seq_idx
     ON catalog_items (search_seq);
 
+CREATE TABLE IF NOT EXISTS search_outbox (
+    seq        BIGSERIAL PRIMARY KEY,
+    txid       xid8 NOT NULL DEFAULT pg_current_xact_id(),
+    op         SMALLINT NOT NULL CHECK (op IN (1, 2, 3, 4)), -- 1 = upsert item, 2 = delete item, 3 = delete library, 4 = reindex library
+    item_id    BIGINT NOT NULL DEFAULT 0,
+    library_id BIGINT NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS search_outbox_created_at_idx
+    ON search_outbox (created_at);
+
 CREATE TABLE IF NOT EXISTS catalog_orderings (
     item_id   BIGINT NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
     scheme    TEXT NOT NULL CHECK (scheme IN ('aired', 'dvd', 'absolute', 'custom')),
@@ -860,3 +872,333 @@ DROP TRIGGER IF EXISTS catalog_metadata_bump_search_seq_trg ON catalog_metadata;
 CREATE TRIGGER catalog_metadata_bump_search_seq_trg
     AFTER INSERT OR UPDATE OR DELETE ON catalog_metadata
     FOR EACH ROW EXECUTE FUNCTION goby_catalog_metadata_bump_search_seq();
+
+-- 4. Transactional search_outbox triggers across all Tantivy-projected tables.
+CREATE OR REPLACE FUNCTION goby_search_outbox_catalog_items_ins() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id, library_id)
+    SELECT CASE WHEN deleted_at IS NOT NULL THEN 2 ELSE 1 END, id, library_id
+    FROM new_rows;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_catalog_items_upd() RETURNS trigger AS $$
+BEGIN
+    IF NEW.deleted_at IS NOT NULL THEN
+        INSERT INTO search_outbox (op, item_id, library_id)
+        VALUES (2, NEW.id, NEW.library_id);
+    ELSE
+        INSERT INTO search_outbox (op, item_id, library_id)
+        VALUES (1, NEW.id, NEW.library_id);
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_catalog_items_del() RETURNS trigger AS $$
+BEGIN
+    -- Skip per-item tombstones when the parent library itself was deleted (libraries trigger emits op = 3).
+    INSERT INTO search_outbox (op, item_id, library_id)
+    SELECT 2, r.id, r.library_id
+    FROM old_rows r
+    WHERE EXISTS (SELECT 1 FROM libraries l WHERE l.id = r.library_id);
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS catalog_items_search_outbox_ins_trg ON catalog_items;
+CREATE TRIGGER catalog_items_search_outbox_ins_trg
+    AFTER INSERT ON catalog_items
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_catalog_items_ins();
+
+DROP TRIGGER IF EXISTS catalog_items_search_outbox_upd_trg ON catalog_items;
+CREATE TRIGGER catalog_items_search_outbox_upd_trg
+    AFTER UPDATE OF library_id, kind, title, sort_title, original_title,
+                    release_year, premiere_date, community_rating,
+                    parental_rating, deleted_at
+    ON catalog_items
+    FOR EACH ROW EXECUTE FUNCTION goby_search_outbox_catalog_items_upd();
+
+DROP TRIGGER IF EXISTS catalog_items_search_outbox_del_trg ON catalog_items;
+CREATE TRIGGER catalog_items_search_outbox_del_trg
+    AFTER DELETE ON catalog_items
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_catalog_items_del();
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_item_id_ins() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, item_id
+    FROM new_rows;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_item_id_upd() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, t.item_id
+    FROM (
+        SELECT item_id FROM old_rows
+        UNION
+        SELECT item_id FROM new_rows
+    ) t
+    JOIN catalog_items ci ON ci.id = t.item_id;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_item_id_del() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, r.item_id
+    FROM old_rows r
+    JOIN catalog_items ci ON ci.id = r.item_id;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS catalog_metadata_search_outbox_ins_trg ON catalog_metadata;
+CREATE TRIGGER catalog_metadata_search_outbox_ins_trg
+    AFTER INSERT ON catalog_metadata
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_item_id_ins();
+
+DROP TRIGGER IF EXISTS catalog_metadata_search_outbox_upd_trg ON catalog_metadata;
+CREATE TRIGGER catalog_metadata_search_outbox_upd_trg
+    AFTER UPDATE ON catalog_metadata
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_item_id_upd();
+
+DROP TRIGGER IF EXISTS catalog_metadata_search_outbox_del_trg ON catalog_metadata;
+CREATE TRIGGER catalog_metadata_search_outbox_del_trg
+    AFTER DELETE ON catalog_metadata
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_item_id_del();
+
+DROP TRIGGER IF EXISTS catalog_orderings_search_outbox_ins_trg ON catalog_orderings;
+CREATE TRIGGER catalog_orderings_search_outbox_ins_trg
+    AFTER INSERT ON catalog_orderings
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_item_id_ins();
+
+DROP TRIGGER IF EXISTS catalog_orderings_search_outbox_upd_trg ON catalog_orderings;
+CREATE TRIGGER catalog_orderings_search_outbox_upd_trg
+    AFTER UPDATE ON catalog_orderings
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_item_id_upd();
+
+DROP TRIGGER IF EXISTS catalog_orderings_search_outbox_del_trg ON catalog_orderings;
+CREATE TRIGGER catalog_orderings_search_outbox_del_trg
+    AFTER DELETE ON catalog_orderings
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_item_id_del();
+
+DROP TRIGGER IF EXISTS media_versions_search_outbox_ins_trg ON media_versions;
+CREATE TRIGGER media_versions_search_outbox_ins_trg
+    AFTER INSERT ON media_versions
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_item_id_ins();
+
+DROP TRIGGER IF EXISTS media_versions_search_outbox_upd_trg ON media_versions;
+CREATE TRIGGER media_versions_search_outbox_upd_trg
+    AFTER UPDATE ON media_versions
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_item_id_upd();
+
+DROP TRIGGER IF EXISTS media_versions_search_outbox_del_trg ON media_versions;
+CREATE TRIGGER media_versions_search_outbox_del_trg
+    AFTER DELETE ON media_versions
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_item_id_del();
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_media_assets_ins() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, mv.item_id
+    FROM new_rows r
+    JOIN media_versions mv ON mv.id = r.version_id
+    WHERE r.version_id IS NOT NULL;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_media_assets_upd() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, mv.item_id
+    FROM (
+        SELECT o.version_id
+        FROM old_rows o
+        JOIN new_rows n ON n.id = o.id
+        WHERE o.version_id IS DISTINCT FROM n.version_id
+           OR o.status IS DISTINCT FROM n.status
+           OR o.duration_ms IS DISTINCT FROM n.duration_ms
+        UNION
+        SELECT n.version_id
+        FROM old_rows o
+        JOIN new_rows n ON n.id = o.id
+        WHERE o.version_id IS DISTINCT FROM n.version_id
+           OR o.status IS DISTINCT FROM n.status
+           OR o.duration_ms IS DISTINCT FROM n.duration_ms
+    ) chg
+    JOIN media_versions mv ON mv.id = chg.version_id
+    JOIN catalog_items ci ON ci.id = mv.item_id
+    WHERE chg.version_id IS NOT NULL;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_media_assets_del() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, mv.item_id
+    FROM old_rows r
+    JOIN media_versions mv ON mv.id = r.version_id
+    JOIN catalog_items ci ON ci.id = mv.item_id
+    WHERE r.version_id IS NOT NULL;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS media_assets_search_outbox_ins_trg ON media_assets;
+CREATE TRIGGER media_assets_search_outbox_ins_trg
+    AFTER INSERT ON media_assets
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_media_assets_ins();
+
+DROP TRIGGER IF EXISTS media_assets_search_outbox_upd_trg ON media_assets;
+CREATE TRIGGER media_assets_search_outbox_upd_trg
+    AFTER UPDATE ON media_assets
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_media_assets_upd();
+
+DROP TRIGGER IF EXISTS media_assets_search_outbox_del_trg ON media_assets;
+CREATE TRIGGER media_assets_search_outbox_del_trg
+    AFTER DELETE ON media_assets
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_media_assets_del();
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_media_streams_ins() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, mv.item_id
+    FROM new_rows r
+    JOIN media_assets ma ON ma.id = r.asset_id
+    JOIN media_versions mv ON mv.id = ma.version_id
+    WHERE r.kind = 'video'
+      AND ma.version_id IS NOT NULL;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_media_streams_upd() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, mv.item_id
+    FROM (
+        SELECT asset_id FROM old_rows WHERE kind = 'video'
+        UNION
+        SELECT asset_id FROM new_rows WHERE kind = 'video'
+    ) r
+    JOIN media_assets ma ON ma.id = r.asset_id
+    JOIN media_versions mv ON mv.id = ma.version_id
+    JOIN catalog_items ci ON ci.id = mv.item_id
+    WHERE ma.version_id IS NOT NULL;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_media_streams_del() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, mv.item_id
+    FROM old_rows r
+    JOIN media_assets ma ON ma.id = r.asset_id
+    JOIN media_versions mv ON mv.id = ma.version_id
+    JOIN catalog_items ci ON ci.id = mv.item_id
+    WHERE r.kind = 'video'
+      AND ma.version_id IS NOT NULL;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS media_streams_search_outbox_ins_trg ON media_streams;
+CREATE TRIGGER media_streams_search_outbox_ins_trg
+    AFTER INSERT ON media_streams
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_media_streams_ins();
+
+DROP TRIGGER IF EXISTS media_streams_search_outbox_upd_trg ON media_streams;
+CREATE TRIGGER media_streams_search_outbox_upd_trg
+    AFTER UPDATE ON media_streams
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_media_streams_upd();
+
+DROP TRIGGER IF EXISTS media_streams_search_outbox_del_trg ON media_streams;
+CREATE TRIGGER media_streams_search_outbox_del_trg
+    AFTER DELETE ON media_streams
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_media_streams_del();
+
+DROP TRIGGER IF EXISTS item_entities_search_outbox_ins_trg ON item_entities;
+CREATE TRIGGER item_entities_search_outbox_ins_trg
+    AFTER INSERT ON item_entities
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_item_id_ins();
+
+DROP TRIGGER IF EXISTS item_entities_search_outbox_del_trg ON item_entities;
+CREATE TRIGGER item_entities_search_outbox_del_trg
+    AFTER DELETE ON item_entities
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_item_id_del();
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_entities_upd() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, ie.item_id
+    FROM item_entities ie
+    WHERE ie.entity_id = NEW.id;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS entities_search_outbox_upd_trg ON entities;
+CREATE TRIGGER entities_search_outbox_upd_trg
+    AFTER UPDATE OF name ON entities
+    FOR EACH ROW
+    WHEN (OLD.name IS DISTINCT FROM NEW.name)
+    EXECUTE FUNCTION goby_search_outbox_entities_upd();
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_libraries_del() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id, library_id)
+    VALUES (3, 0, OLD.id);
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_libraries_upd() RETURNS trigger AS $$
+BEGIN
+    IF NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL THEN
+        INSERT INTO search_outbox (op, item_id, library_id)
+        VALUES (3, 0, NEW.id);
+    ELSIF OLD.default_ordering_scheme IS DISTINCT FROM NEW.default_ordering_scheme THEN
+        INSERT INTO search_outbox (op, item_id, library_id)
+        VALUES (4, 0, NEW.id);
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS libraries_search_outbox_del_trg ON libraries;
+CREATE TRIGGER libraries_search_outbox_del_trg
+    AFTER DELETE ON libraries
+    FOR EACH ROW EXECUTE FUNCTION goby_search_outbox_libraries_del();
+
+DROP TRIGGER IF EXISTS libraries_search_outbox_upd_trg ON libraries;
+CREATE TRIGGER libraries_search_outbox_upd_trg
+    AFTER UPDATE OF default_ordering_scheme, deleted_at ON libraries
+    FOR EACH ROW EXECUTE FUNCTION goby_search_outbox_libraries_upd();

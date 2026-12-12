@@ -216,7 +216,8 @@ func TestPartialChunkFrameRoundTrip(t *testing.T) {
 	framesIn := []SegmentFrame{
 		{Index: -1, Data: []byte("init")},
 		{Index: 3, Flags: FlagPartialChunk, Data: []byte("chunk0")},
-		{Index: 3, Flags: FlagPartialChunk, Data: []byte("chunk1")},
+		{Index: 3, Flags: FlagPartialChunk | FlagMediaFrame, Data: []byte("hdr32+chunk1")},
+		{Index: 3, Flags: FlagMediaFrame, Data: []byte("hdr32+chunk2")},
 		{Index: 3, Flags: 0, Data: nil},
 	}
 	for _, f := range framesIn {
@@ -229,7 +230,7 @@ func TestPartialChunkFrameRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadSegmentFrame[%d]: %v", i, err)
 		}
-		if got.Index != want.Index || got.Flags != want.Flags || got.IsFinal() != want.IsFinal() || string(got.Data) != string(want.Data) {
+		if got.Index != want.Index || got.Flags != want.Flags || got.IsFinal() != want.IsFinal() || got.IsMediaFrame() != want.IsMediaFrame() || string(got.Data) != string(want.Data) {
 			t.Fatalf("frame[%d] = %+v, want %+v", i, got, want)
 		}
 	}

@@ -1218,6 +1218,23 @@ func (r *PGRepository) refreshContainerItemCountsTx(ctx context.Context, tx pgx.
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
+	// Serialize concurrent READ COMMITTED scan batches touching the same containers
+	// in strict ascending container_id lock order to prevent lost updates and deadlocks.
+	if _, err := tx.Exec(ctx, `
+		WITH ordered AS MATERIALIZED (
+			SELECT cid
+			FROM unnest($1::bigint[]) AS cid
+			ORDER BY cid ASC
+		)
+		SELECT pg_advisory_xact_lock(
+			hashtextextended('goby_container_counts:' || cid::text, 0)
+		)
+		FROM ordered`,
+		ids,
+	); err != nil {
+		return err
+	}
+
 	_, err := tx.Exec(ctx, `
 		WITH target_ids AS (
 			SELECT DISTINCT cid FROM unnest($1::bigint[]) AS cid
@@ -1247,6 +1264,16 @@ func (r *PGRepository) refreshContainerItemCountsTx(ctx context.Context, tx pgx.
 			JOIN catalog_items ci ON ci.id = e.item_id
 			GROUP BY e.container_id, e.scheme
 			ORDER BY e.container_id ASC, e.scheme ASC
+		),
+		prune_empty AS (
+			DELETE FROM container_item_counts cic
+			WHERE cic.container_id = ANY($1::bigint[])
+			  AND NOT EXISTS (
+				  SELECT 1
+				  FROM agg a
+				  WHERE a.container_id = cic.container_id
+				    AND a.scheme = cic.scheme
+			  )
 		)
 		INSERT INTO container_item_counts (container_id, scheme, total_count, max_parental_rating, updated_at)
 		SELECT container_id, scheme, total_count, max_parental_rating, now()

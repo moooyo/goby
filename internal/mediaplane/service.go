@@ -18,6 +18,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -1110,7 +1111,7 @@ func (s *Service) ServeHybridAudioSegment(
 	if err != nil {
 		return err
 	}
-	writeBytesResponse(w, r, contentTypeMP4Audio, cacheControlImmutable, data)
+	writeBytesResponse(w, r, contentTypeMP4Audio, cacheControlImmutable, mediaframe.RawPayload(data))
 	return nil
 }
 
@@ -1731,19 +1732,25 @@ func (s *Service) ServeTranscodeSegment(
 	// Warm segcache fast path: serve with exact Content-Length and zero chunked overhead.
 	if s.segments != nil {
 		if data, hitErr := s.segments.Get(ctx, key); hitErr == nil {
-			writeBytesResponse(w, r, ct, cacheControlImmutable, data)
+			writeBytesResponse(w, r, ct, cacheControlImmutable, mediaframe.RawPayload(data))
 			return nil
 		}
 	}
 
 	// Cold miss progressive streaming path for media segments when supported by transcoder.
-	if prog, ok := s.transcoder.(ProgressiveTranscodeProvider); ok && segIndex >= 0 && (r == nil || r.Method != http.MethodHead) {
+	mfProg, hasMF := s.transcoder.(MediaFrameTranscodeProvider)
+	prog, hasProg := s.transcoder.(ProgressiveTranscodeProvider)
+	if (hasMF || hasProg) && segIndex >= 0 && (r == nil || r.Method != http.MethodHead) {
 		req := buildReq(ctx)
 		flusher, _ := w.(http.Flusher)
 		headersWritten := false
 		cacher, hasCacher := s.transcoder.(segmentCachingTranscoder)
 		shouldPutCache := s.segments != nil && (!hasCacher || !cacher.CachesSegments())
-		var cacheBuf []byte
+		var (
+			cacheBuf     []byte
+			bundleBuild  mediaframe.BundleBuilder
+			allPartsMeta = true
+		)
 
 		sKey := llhlsStreamKey{
 			assetID:       asset.AssetID,
@@ -1756,14 +1763,14 @@ func (s *Service) ServeTranscodeSegment(
 		partIdx := 0
 		partPutCtx := context.WithoutCancel(ctx)
 
-		_, streamErr := prog.StreamSegment(ctx, req, func(chunk []byte) error {
+		handleChunk := func(hdr mediaframe.Header, chunk []byte) error {
 			if len(chunk) == 0 {
 				return nil
 			}
-			// Publish completed 500ms chunk as an atomic LL-HLS part only when
+			// Publish completed chunk as an atomic LL-HLS part only when
 			// this caller owns the segment slot, preventing concurrent part overwrites.
 			if llStarted {
-				s.publishLLHLSChunk(partPutCtx, llStream, asset, profile, trackKey, segIndex, partIdx, durMS, chunk)
+				s.publishLLHLSChunkWithHeader(partPutCtx, llStream, asset, profile, trackKey, segIndex, partIdx, durMS, hdr, chunk)
 				partIdx++
 			}
 
@@ -1774,6 +1781,13 @@ func (s *Service) ServeTranscodeSegment(
 				headersWritten = true
 			}
 			if shouldPutCache {
+				if hdr.Type == mediaframe.TypePart {
+					cp := make([]byte, len(chunk))
+					copy(cp, chunk)
+					bundleBuild.AddPart(hdr, cp)
+				} else {
+					allPartsMeta = false
+				}
 				cacheBuf = append(cacheBuf, chunk...)
 			}
 			if _, werr := w.Write(chunk); werr != nil {
@@ -1783,7 +1797,16 @@ func (s *Service) ServeTranscodeSegment(
 				flusher.Flush()
 			}
 			return nil
-		})
+		}
+
+		var streamErr error
+		if hasMF {
+			_, streamErr = mfProg.StreamSegmentFrames(ctx, req, handleChunk)
+		} else {
+			_, streamErr = prog.StreamSegment(ctx, req, func(chunk []byte) error {
+				return handleChunk(mediaframe.Header{}, chunk)
+			})
+		}
 		if streamErr != nil {
 			if llStarted {
 				llStream.completeSegment(segIndex, streamErr)
@@ -1796,7 +1819,11 @@ func (s *Service) ServeTranscodeSegment(
 			panic(http.ErrAbortHandler)
 		}
 		if shouldPutCache && len(cacheBuf) > 0 {
-			_ = s.segments.Put(partPutCtx, key, cacheBuf)
+			if allPartsMeta && bundleBuild.Len() > 0 {
+				_ = s.segments.Put(partPutCtx, key, bundleBuild.Build())
+			} else {
+				_ = s.segments.Put(partPutCtx, key, cacheBuf)
+			}
 		}
 		if llStarted || partIdx > 0 {
 			llStream.completeSegment(segIndex, nil)
@@ -1819,7 +1846,7 @@ func (s *Service) ServeTranscodeSegment(
 		return err
 	}
 
-	writeBytesResponse(w, r, ct, cacheControlImmutable, data)
+	writeBytesResponse(w, r, ct, cacheControlImmutable, mediaframe.RawPayload(data))
 	return nil
 }
 
@@ -1861,8 +1888,18 @@ func (s *Service) BuildTranscodeRequest(ctx context.Context, p InternalTranscode
 	claims := ticket.Claims{
 		SessionID:     p.SessionID,
 		UserID:        p.UserID,
+		PolicyVersion: p.PolicyVersion,
+		AuthGen:       p.AuthGen,
 		AssetID:       asset.AssetID,
 		MediaRevision: asset.MediaRevision,
+	}
+	if rc, ok := requestClaimsFromContext(ctx); ok {
+		if claims.PolicyVersion == 0 {
+			claims.PolicyVersion = rc.PolicyVersion
+		}
+		if claims.AuthGen == 0 {
+			claims.AuthGen = rc.AuthGen
+		}
 	}
 
 	switch p.Mode {

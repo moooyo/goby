@@ -243,6 +243,13 @@ impl PersistentHwState {
         self.invalidate_dec_hw_frames();
     }
 
+    #[allow(dead_code)]
+    pub fn has_persistent_caches(&self) -> bool {
+        self.cached_stream.borrow().is_some()
+            || self.cached_vgraph.borrow().is_some()
+            || self.cached_dec_hw_frames.borrow().is_some()
+    }
+
     pub fn init(&mut self, hello: &HelloPayload) {
         self.release_persistent_caches();
         self.vulkan_ctx = None;

@@ -1719,12 +1719,33 @@ func (s *Service) SupportsLongTail() bool {
 	return false
 }
 
-// QueryLongTail routes multi-facet queries directly to Repository and overlays live UserState.
+// isPureUserStateGridFilter reports whether filter is a pure user-state browse
+// (Watched / Favorite only, without static multi-facet predicates). Such queries
+// execute directly on PG17's indexed streaming semi/anti-joins instead of
+// fetching all user watched/favorite IDs and shipping them over IPC to Tantivy.
+func isPureUserStateGridFilter(f LongTailFilter) bool {
+	if f.Watched == nil && f.Favorite == nil {
+		return false
+	}
+	return len(f.Genres) == 0 &&
+		len(f.Tags) == 0 &&
+		f.EntityID == 0 &&
+		f.Codec == "" &&
+		f.MinHeight == 0 &&
+		f.MaxHeight == 0 &&
+		len(f.Years) == 0 &&
+		f.YearMin == nil &&
+		f.YearMax == nil &&
+		strings.TrimSpace(f.NameStartsWith) == ""
+}
+
+// QueryLongTail routes multi-facet queries directly to Repository (or Tantivy for
+// static/hybrid multi-facet grids) and overlays live UserState.
 func (s *Service) QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error) {
 	if s.repo == nil {
 		return nil, 0, ErrNotFound
 	}
-	if s.pgDirect && s.searchEngine != nil && s.searchEngine.Ready() {
+	if s.pgDirect && s.searchEngine != nil && s.searchEngine.Ready() && !isPureUserStateGridFilter(filter) {
 		if items, total, used, err := s.queryGridViaEngine(ctx, access, filter); err == nil && used {
 			return items, total, nil
 		}

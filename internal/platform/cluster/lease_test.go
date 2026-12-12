@@ -304,3 +304,83 @@ func TestPGLeaseStorePeriodicExpiredPruning(t *testing.T) {
 	}
 }
 
+func TestValidatePeerURLAndDuplicateInternalURLFailFast(t *testing.T) {
+	// 1. URL validation accepts clean http/https URLs and rejects invalid ones.
+	for _, good := range []string{"http://goby-1:8096", "https://10.0.0.2:8443/"} {
+		if _, err := ValidatePeerURL(good); err != nil {
+			t.Fatalf("ValidatePeerURL(%q) unexpected error: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"", "goby-1:8096", "ftp://goby-1:8096", "http://", "http://user:pass@goby-1:8096", "http://goby-1:8096\r\n"} {
+		if _, err := ValidatePeerURL(bad); !errors.Is(err, ErrInvalidInternalURL) {
+			t.Fatalf("ValidatePeerURL(%q) = %v, want ErrInvalidInternalURL", bad, err)
+		}
+	}
+
+	// 2. PGLeaseStore.UpsertLease fails fast with ErrDuplicateInternalURL when
+	// another active node already holds the same internal_url.
+	pgStore := NewPGLeaseStore(nil)
+	pgStore.conflictCheckFn = func(_ context.Context, nodeID, internalURL string) (string, error) {
+		if nodeID == "node-b" && internalURL == "http://goby:8096" {
+			return "node-a", nil
+		}
+		return "", nil
+	}
+	pgStore.execFn = func(_ context.Context, _ string, _ ...any) error {
+		return nil
+	}
+	if err := pgStore.UpsertLease(context.Background(), "node-b", "http://goby:8096/", DefaultLeaseTTL); !errors.Is(err, ErrDuplicateInternalURL) {
+		t.Fatalf("PGLeaseStore.UpsertLease duplicate err = %v, want ErrDuplicateInternalURL", err)
+	}
+	if err := pgStore.UpsertLease(context.Background(), "node-a", "http://goby:8096", DefaultLeaseTTL); err != nil {
+		t.Fatalf("PGLeaseStore.UpsertLease self-renewal unexpected err: %v", err)
+	}
+
+	// 3. LeaseManager.Start fails fast with ErrDuplicateInternalURL when another
+	// active node holds the same internal_url, while an expired lease does not conflict.
+	var clockMu sync.Mutex
+	cur := time.Unix(1_730_000_000, 0).UTC()
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+	store := newMemoryLeaseStore(nowFn)
+	ringA := NewRing(RingConfig{SelfURL: "http://goby-shared:8096", Now: nowFn})
+	ringB := NewRing(RingConfig{SelfURL: "http://goby-shared:8096", Now: nowFn})
+
+	mgrA, err := NewLeaseManager(store, ringA, LeaseConfig{
+		NodeID:            "node-a",
+		InternalURL:       "http://goby-shared:8096",
+		HeartbeatInterval: 50 * time.Millisecond,
+		LeaseTTL:          200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewLeaseManager A: %v", err)
+	}
+	mgrB, err := NewLeaseManager(store, ringB, LeaseConfig{
+		NodeID:            "node-b",
+		InternalURL:       "http://goby-shared:8096/",
+		HeartbeatInterval: 50 * time.Millisecond,
+		LeaseTTL:          200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewLeaseManager B: %v", err)
+	}
+
+	ctx := context.Background()
+	if err := mgrA.Start(ctx); err != nil {
+		t.Fatalf("mgrA.Start: %v", err)
+	}
+	if err := mgrB.Start(ctx); !errors.Is(err, ErrDuplicateInternalURL) {
+		t.Fatalf("mgrB.Start duplicate internal_url err = %v, want ErrDuplicateInternalURL", err)
+	}
+
+	// Once node-a's lease closes, node-b can claim the URL cleanly.
+	_ = mgrA.Close(ctx)
+	if err := mgrB.Start(ctx); err != nil {
+		t.Fatalf("mgrB.Start after node-a close: %v", err)
+	}
+	_ = mgrB.Close(ctx)
+}
+

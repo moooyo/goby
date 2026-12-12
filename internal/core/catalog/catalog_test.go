@@ -19,6 +19,7 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/textfold"
 	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/search"
 )
 
 // memRepo is a thread-safe in-memory Repository used for unit and scale testing.
@@ -2539,19 +2540,23 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 		t.Errorf("queryHomeNextUp SQL missing native GIN series blocked-tags predicate:\n%s", nextUpSQL)
 	}
 	for _, must := range []string{
-		"WITH raw_last_watched AS MATERIALIZED",
+		"WITH last_watched AS (",
 		"FROM user_container_state ucs",
 		"AND ucs.container_kind = 'series'",
 		"AND ucs.watched_count > 0",
 		"AND ucs.last_watched_item_id IS NOT NULL",
 		"ORDER BY ucs.last_watched_at DESC NULLS LAST, ucs.container_id ASC",
-		"AND l.default_ordering_scheme = lw.scheme",
+		"AND l.default_ordering_scheme = ucs.scheme",
+		"AND cic.total_count > ucs.watched_count",
 		"AND s.kind = 'series'",
 		"AND (co.group_num, co.item_num, co.item_id) > (lw.last_group_num, lw.last_item_num, lw.last_ep_id)",
 	} {
 		if !strings.Contains(nextUpSQL, must) {
 			t.Errorf("queryHomeNextUp SQL missing sparse rollup clause %q:\n%s", must, nextUpSQL)
 		}
+	}
+	if strings.Contains(nextUpSQL, "WITH raw_last_watched AS MATERIALIZED") {
+		t.Errorf("queryHomeNextUp SQL must not apply a premature prefilter LIMIT before filtering incomplete series & RBAC:\n%s", nextUpSQL)
 	}
 	if strings.Contains(nextUpSQL, "watched_items AS MATERIALIZED") {
 		t.Errorf("queryHomeNextUp SQL must drive from user_container_state, not full user_item_state watched scan:\n%s", nextUpSQL)
@@ -3733,8 +3738,9 @@ func TestBuildHomeResumeQueryStreamsOrderedPrefixWithoutDuplicatePKLookup(t *tes
 	acc := UserAccess{UserID: 7, AllowedLibraries: map[int64]struct{}{1: {}}}
 	sqlText, args := buildHomeResumeQuery(acc, []int64{1}, 20)
 	for _, must := range []string{
-		"WITH user_resume AS MATERIALIZED (",
-		"ORDER BY last_played_at DESC NULLS LAST, item_id DESC",
+		"WITH page_raw AS (",
+		"FROM user_item_state uis",
+		"ORDER BY uis.last_played_at DESC NULLS LAST, uis.item_id DESC",
 		"CROSS JOIN LATERAL (",
 		"ROW_NUMBER() OVER () AS rn",
 	} {
@@ -3742,11 +3748,14 @@ func TestBuildHomeResumeQueryStreamsOrderedPrefixWithoutDuplicatePKLookup(t *tes
 			t.Fatalf("expected %q in ordered home resume SQL:\n%s", must, sqlText)
 		}
 	}
+	if strings.Contains(sqlText, "WITH user_resume AS MATERIALIZED") {
+		t.Fatalf("home resume query must not truncate via premature prefilter LIMIT:\n%s", sqlText)
+	}
 	if strings.Contains(sqlText, "JOIN catalog_items ci ON ci.id = p.id") {
 		t.Fatalf("home resume query should not perform a duplicate catalog_items PK re-lookup:\n%s", sqlText)
 	}
-	if len(args) != 4 {
-		t.Fatalf("expected 4 args (user, libs, prefilter, limit), got %d (%#v)", len(args), args)
+	if len(args) != 3 {
+		t.Fatalf("expected 3 args (user, libs, limit), got %d (%#v)", len(args), args)
 	}
 	if got := homeLatestCacheKey([]int64{1, 3}, 20); got != "1,3|20" {
 		t.Fatalf("unexpected homeLatestCacheKey: %q", got)
@@ -3827,5 +3836,311 @@ func TestHomePGWriteThroughPromotionAvoidsNPlusOne(t *testing.T) {
 	}
 	if got := repo.summaryFallbackCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 QueryItemSummaryFallback calls on warm detailCache, got %d", got)
+	}
+}
+
+func TestUserDeltasExpireAfterTTL(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	idx := NewIndex(DefaultIndexConfig())
+	idx.deltaTTL = 15 * time.Second
+	idx.nowFn = func() time.Time { return now }
+
+	idx.ApplyUserStateDelta(7, 101, UserItemSummary{Watched: true, PlayCount: 1})
+	idx.ApplyProgressDelta(7, 102, 5000, now.UnixMilli())
+
+	if deltas := idx.getWriteThroughDeltas(7); len(deltas) != 2 {
+		t.Fatalf("expected 2 live deltas before TTL, got %d", len(deltas))
+	}
+
+	// Advance clock past TTL; reads must automatically prune expired deltas.
+	now = now.Add(16 * time.Second)
+	if deltas := idx.getWriteThroughDeltas(7); len(deltas) != 0 {
+		t.Fatalf("expected 0 deltas after TTL expiry, got %d", len(deltas))
+	}
+
+	// Subsequent write also prunes any stale entries and stores fresh TTL.
+	idx.ApplyUserStateDelta(7, 103, UserItemSummary{Favorite: true})
+	deltas := idx.getWriteThroughDeltas(7)
+	if len(deltas) != 1 || !deltas[103].state.Favorite {
+		t.Fatalf("expected only fresh item 103 delta, got %+v", deltas)
+	}
+}
+
+type stubSearchEngine struct {
+	mu           sync.Mutex
+	ready        bool
+	gridCalls    int
+	deletedLibs  []int64
+	deletedItems []int64
+	upsertedIDs  []int64
+	failCommit   bool
+	commitCalls  int
+	docCount     uint64
+}
+
+func (e *stubSearchEngine) IndexDir() string { return "" }
+func (e *stubSearchEngine) Ready() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.ready
+}
+func (e *stubSearchEngine) SetReady(ready bool) {
+	e.mu.Lock()
+	e.ready = ready
+	e.mu.Unlock()
+}
+func (e *stubSearchEngine) Stats(context.Context) (search.Stats, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return search.Stats{SchemaVersion: search.SchemaVersion, DocCount: e.docCount, SegmentCount: 1}, nil
+}
+func (e *stubSearchEngine) Reset(context.Context) error {
+	e.mu.Lock()
+	e.docCount = 0
+	e.mu.Unlock()
+	return nil
+}
+func (e *stubSearchEngine) UpsertBatch(_ context.Context, docs []search.Document, _ bool) error {
+	e.mu.Lock()
+	for _, d := range docs {
+		e.upsertedIDs = append(e.upsertedIDs, d.ItemID)
+	}
+	e.docCount += uint64(len(docs))
+	e.mu.Unlock()
+	return nil
+}
+func (e *stubSearchEngine) DeleteItems(_ context.Context, itemIDs []int64, _ bool) error {
+	e.mu.Lock()
+	e.deletedItems = append(e.deletedItems, itemIDs...)
+	e.mu.Unlock()
+	return nil
+}
+func (e *stubSearchEngine) DeleteLibrary(_ context.Context, libraryID int64, _ bool) error {
+	e.mu.Lock()
+	e.deletedLibs = append(e.deletedLibs, libraryID)
+	e.mu.Unlock()
+	return nil
+}
+func (e *stubSearchEngine) Commit(context.Context) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.commitCalls++
+	if e.failCommit {
+		return errors.New("simulated commit failure")
+	}
+	return nil
+}
+func (e *stubSearchEngine) Search(context.Context, search.SearchQuery) ([]search.Summary, error) {
+	return nil, nil
+}
+func (e *stubSearchEngine) QueryGrid(context.Context, search.GridQuery) ([]search.Summary, int, error) {
+	e.mu.Lock()
+	e.gridCalls++
+	e.mu.Unlock()
+	return nil, 0, nil
+}
+
+type stubSearchStore struct {
+	mu         sync.Mutex
+	watermark  int64
+	outbox     []SearchOutboxEntry
+	docsByID   map[int64]search.Document
+	activeLibs []int64
+}
+
+func (s *stubSearchStore) SafeSearchOutboxWatermark(context.Context) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.watermark, nil
+}
+func (s *stubSearchStore) FetchSearchOutboxAfterSeq(_ context.Context, afterSeq int64, limit int) ([]SearchOutboxEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []SearchOutboxEntry
+	for _, e := range s.outbox {
+		if e.Seq > afterSeq {
+			out = append(out, e)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+func (s *stubSearchStore) FetchSearchDocsByItemIDs(_ context.Context, itemIDs []int64) ([]search.Document, []int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var docs []search.Document
+	var missing []int64
+	for _, id := range itemIDs {
+		if d, ok := s.docsByID[id]; ok {
+			docs = append(docs, d)
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	return docs, missing, nil
+}
+func (s *stubSearchStore) FetchSearchDocsPage(_ context.Context, libraryID int64, afterItemID int64, limit int) ([]search.Document, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []int64
+	for id, d := range s.docsByID {
+		if id > afterItemID && (libraryID <= 0 || d.LibraryID == libraryID) {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if len(ids) > limit {
+		ids = ids[:limit]
+	}
+	docs := make([]search.Document, 0, len(ids))
+	maxID := afterItemID
+	for _, id := range ids {
+		docs = append(docs, s.docsByID[id])
+		maxID = id
+	}
+	return docs, maxID, nil
+}
+func (s *stubSearchStore) ListActiveSearchLibraryIDs(context.Context) ([]int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.activeLibs), nil
+}
+func (s *stubSearchStore) LoadUserStatesForSummaries(context.Context, int64, []ItemSummary) error {
+	return nil
+}
+func (s *stubSearchStore) FetchUserWatchedItemIDs(context.Context, int64, []int64) ([]int64, error) {
+	return nil, nil
+}
+func (s *stubSearchStore) FetchUserFavoriteItemIDs(context.Context, int64, []int64) ([]int64, error) {
+	return nil, nil
+}
+
+type pgDirectWithSearchStore struct {
+	*pgDirectStubRepo
+	*stubSearchStore
+}
+
+func TestQueryLongTailRoutesPureUserStateDirectlyToPG(t *testing.T) {
+	base := newMemRepo()
+	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie, ItemCount: 1}, []ItemSummary{
+		{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Dune", SortTitle: "dune"},
+	})
+	repo := &pgDirectWithSearchStore{
+		pgDirectStubRepo: &pgDirectStubRepo{
+			fullFallbackMemRepo: &fullFallbackMemRepo{memRepo: base},
+		},
+		stubSearchStore: &stubSearchStore{activeLibs: []int64{1}},
+	}
+	eng := &stubSearchEngine{ready: true}
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	svc.SetSearchEngine(eng)
+
+	ctx := context.Background()
+	acc := allAccess(7)
+	boolFalse := false
+	boolTrue := true
+
+	// Pure Watched=false grid must route directly to PG17 (0 Tantivy QueryGrid calls).
+	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
+		LibraryIDs: []int64{1},
+		Watched:    &boolFalse,
+		Limit:      20,
+	}); err != nil {
+		t.Fatalf("pure Watched=false QueryLongTail: %v", err)
+	}
+	// Pure Favorite=true grid must also route directly to PG17.
+	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
+		LibraryIDs: []int64{1},
+		Favorite:   &boolTrue,
+		Limit:      20,
+	}); err != nil {
+		t.Fatalf("pure Favorite=true QueryLongTail: %v", err)
+	}
+	if eng.gridCalls != 0 {
+		t.Fatalf("expected 0 Tantivy QueryGrid calls for pure user-state grids, got %d", eng.gridCalls)
+	}
+
+	// Multi-facet Genre + Watched=false grid must route through Tantivy.
+	if _, _, err := svc.QueryLongTail(ctx, acc, LongTailFilter{
+		LibraryIDs: []int64{1},
+		Genres:     []string{"sci-fi"},
+		Watched:    &boolFalse,
+		Limit:      20,
+	}); err != nil {
+		t.Fatalf("multi-facet QueryLongTail: %v", err)
+	}
+	if eng.gridCalls != 1 {
+		t.Fatalf("expected 1 Tantivy QueryGrid call for multi-facet grid, got %d", eng.gridCalls)
+	}
+}
+
+func TestSearchSyncerPreservesDeletedLibsUntilCommitAndHandlesEpochReset(t *testing.T) {
+	ctx := context.Background()
+	store := &stubSearchStore{
+		watermark: 10,
+		docsByID: map[int64]search.Document{
+			1: {ItemID: 1, LibraryID: 1, Kind: "movie", Title: "Alpha"},
+			2: {ItemID: 2, LibraryID: 2, Kind: "movie", Title: "Beta"},
+		},
+		activeLibs: []int64{1, 2},
+	}
+	eng := &stubSearchEngine{}
+	evBus := bus.NewMemoryBus("test-syncer")
+	defer func() { _ = evBus.Close() }()
+
+	syncer := NewSearchSyncer(store, eng, evBus, SearchSyncerConfig{Debounce: 10 * time.Millisecond})
+	if n, err := syncer.CatchUp(ctx); err != nil || n != 2 || syncer.LastSeq() != 10 {
+		t.Fatalf("initial cold CatchUp = (%d, %v, seq=%d), want (2, nil, 10)", n, err, syncer.LastSeq())
+	}
+
+	// Simulate failed Commit when deleting library 2: deletedLibs must NOT be cleared!
+	syncer.mu.Lock()
+	syncer.deletedLibs[2] = struct{}{}
+	syncer.mu.Unlock()
+	eng.failCommit = true
+	if _, err := syncer.CatchUp(ctx); err == nil {
+		t.Fatal("expected Commit error")
+	}
+	syncer.mu.Lock()
+	_, stillPending := syncer.deletedLibs[2]
+	syncer.mu.Unlock()
+	if !stillPending {
+		t.Fatal("deletedLibs[2] was cleared despite Commit failure")
+	}
+
+	// Retry once Commit succeeds: library 2 is deleted and removed from deletedLibs.
+	eng.failCommit = false
+	if _, err := syncer.CatchUp(ctx); err != nil {
+		t.Fatalf("retry CatchUp: %v", err)
+	}
+	syncer.mu.Lock()
+	_, stillPending = syncer.deletedLibs[2]
+	syncer.mu.Unlock()
+	if stillPending {
+		t.Fatal("deletedLibs[2] should be cleared after successful Commit")
+	}
+
+	// Simulate TopicEpochReset when library 1 disappears from PG without an outbox event:
+	// verifyLibs reconciliation must delete ghost library 1.
+	store.mu.Lock()
+	store.activeLibs = nil
+	store.mu.Unlock()
+	eng.mu.Lock()
+	eng.deletedLibs = nil
+	eng.mu.Unlock()
+
+	syncer.mu.Lock()
+	syncer.verifyLibs = true
+	syncer.mu.Unlock()
+	if _, err := syncer.CatchUp(ctx); err != nil {
+		t.Fatalf("epoch-reset CatchUp: %v", err)
+	}
+	eng.mu.Lock()
+	deleted := slices.Clone(eng.deletedLibs)
+	eng.mu.Unlock()
+	if !slices.Equal(deleted, []int64{1}) {
+		t.Fatalf("expected ghost library [1] to be deleted on epoch reset, got %v", deleted)
 	}
 }

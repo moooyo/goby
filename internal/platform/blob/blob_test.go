@@ -687,3 +687,56 @@ func TestLocalCASStartupSweepsStaleTmpPutFiles(t *testing.T) {
 		t.Fatalf("expected non-put-* file to be untouched, Stat err = %v", err)
 	}
 }
+
+func TestLocalCASMinGracePeriodFloorAndOverride(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	// Default LocalCAS enforces a 1-hour minimum GC grace floor so accidental
+	// tiny grace values (e.g. 1ms) cannot delete in-flight writes.
+	cas, err := blob.NewLocalCAS(root)
+	if err != nil {
+		t.Fatalf("NewLocalCAS: %v", err)
+	}
+	if got := cas.MinGracePeriod(); got != time.Hour {
+		t.Fatalf("MinGracePeriod() = %v, want 1h", got)
+	}
+
+	key, _, err := cas.Put(ctx, bytes.NewReader([]byte("recent-local-blob")))
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	now := time.Now().UTC()
+	fiveMinAgo := now.Add(-5 * time.Minute)
+	p := filepath.Join(root, key[0:2], key[2:4], key)
+	if err := os.Chtimes(p, fiveMinAgo, fiveMinAgo); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	res, err := blob.MarkAndSweep(ctx, cas, map[string]struct{}{}, now, time.Millisecond)
+	if err != nil {
+		t.Fatalf("MarkAndSweep(1ms): %v", err)
+	}
+	if res.Deleted != 0 || res.GraceRetained != 1 {
+		t.Fatalf("expected 1h floor to retain 5m-old blob, got %+v", res)
+	}
+	if _, err := cas.Stat(ctx, key); err != nil {
+		t.Fatalf("5m-old blob was deleted despite 1h floor: %v", err)
+	}
+
+	// Explicit WithMinGracePeriod(0) override enables fast unit-test GC.
+	fastCAS, err := blob.NewLocalCAS(root, blob.WithMinGracePeriod(0))
+	if err != nil {
+		t.Fatalf("NewLocalCAS(0): %v", err)
+	}
+	if got := fastCAS.MinGracePeriod(); got != 0 {
+		t.Fatalf("fastCAS.MinGracePeriod() = %v, want 0", got)
+	}
+	resFast, err := blob.MarkAndSweep(ctx, fastCAS, map[string]struct{}{}, now, time.Millisecond)
+	if err != nil {
+		t.Fatalf("MarkAndSweep(fast): %v", err)
+	}
+	if resFast.Deleted != 1 {
+		t.Fatalf("expected fastCAS override to delete 5m-old blob under 1ms grace, got %+v", resFast)
+	}
+}

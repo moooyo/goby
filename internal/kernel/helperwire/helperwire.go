@@ -15,7 +15,8 @@ import (
 
 // Control channel wire format shared between goby / goby-worker (Go) and
 // resident goby-gpu-helper subprocesses (Rust/libav) over an inherited
-// anonymous AF_UNIX SOCK_STREAM socketpair (fd 3 in child):
+// anonymous AF_UNIX socketpair (SOCK_SEQPACKET on Linux, SOCK_STREAM on other
+// platforms; fd 3 in child):
 //
 //	[4 bytes: big-endian uint32 json_len][json_len bytes: UTF-8 JSON]
 //
@@ -33,6 +34,7 @@ const (
 	FrameHeaderBytes     = 4
 	MaxControlFrameBytes = 1 << 20 // 1 MiB max JSON control message
 	MaxControlFDs        = 2       // at most "in" and "out" per job
+	seqpacketChunkBytes  = 64 << 10
 )
 
 // Operation discriminator constants for the JSON tagged envelope ("op").
@@ -151,7 +153,7 @@ type JobStartPayload struct {
 	JobID                   string `json:"job_id"`
 	StreamKey               string `json:"stream_key,omitempty"`
 	Mode                    string `json:"mode"`       // "window_cmaf" | "audio_cmaf"
-	InputMode               string `json:"input_mode"` // "demux_stream" | "range_url" | "local_file"
+	InputMode               string `json:"input_mode"` // "demux_stream" | "range_url" | "local_file" | "fd"
 	InputURL                string `json:"input_url,omitempty"`
 	InputFormat             string `json:"input_format,omitempty"`
 	StartMS                 int64  `json:"start_ms,omitempty"`
@@ -261,21 +263,24 @@ func (m Message) ErrorPayload() JobErrorPayload {
 // messages with SCM_RIGHTS file descriptor passing. It intentionally uses no
 // bufio.Reader so ancillary control messages stay aligned with frame headers.
 type Conn struct {
-	uc      *net.UnixConn
-	writeMu sync.Mutex
+	uc        *net.UnixConn
+	seqpacket bool
+	writeMu   sync.Mutex
 }
 
-// NewSocketPair creates an anonymous AF_UNIX SOCK_STREAM socketpair with
-// FD_CLOEXEC set on both ends. The caller passes childFile as the sole entry in
-// exec.Cmd.ExtraFiles (inheriting it as fd 3 = ControlFD in the child) and
-// closes childFile in the parent immediately after cmd.Start().
+// NewSocketPair creates an anonymous AF_UNIX socketpair (SOCK_SEQPACKET on Linux,
+// SOCK_STREAM on other platforms) with FD_CLOEXEC set on both ends. The caller
+// passes childFile as the sole entry in exec.Cmd.ExtraFiles (inheriting it as
+// fd 3 = ControlFD in the child) and closes childFile in the parent immediately
+// after cmd.Start().
 func NewSocketPair() (parent *Conn, childFile *os.File, err error) {
-	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, controlSocketType, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("helperwire: socketpair: %w", err)
 	}
 	syscall.CloseOnExec(fds[0])
 	syscall.CloseOnExec(fds[1])
+	seqpacket := isSeqPacketFD(fds[0])
 
 	parentFile := os.NewFile(uintptr(fds[0]), "helperwire-parent")
 	fc, err := net.FileConn(parentFile)
@@ -292,7 +297,7 @@ func NewSocketPair() (parent *Conn, childFile *os.File, err error) {
 	}
 
 	childFile = os.NewFile(uintptr(fds[1]), "helperwire-child")
-	return &Conn{uc: uc}, childFile, nil
+	return &Conn{uc: uc, seqpacket: seqpacket}, childFile, nil
 }
 
 // OpenInheritedConn wraps the inherited control socketpair on ControlFD (fd 3)
@@ -301,9 +306,10 @@ func OpenInheritedConn() (*Conn, error) {
 	return OpenFDConn(ControlFD)
 }
 
-// OpenFDConn wraps an existing Unix stream socket file descriptor as a Conn.
+// OpenFDConn wraps an existing Unix socket file descriptor as a Conn.
 func OpenFDConn(fd int) (*Conn, error) {
 	syscall.CloseOnExec(fd)
+	seqpacket := isSeqPacketFD(fd)
 	f := os.NewFile(uintptr(fd), "helperwire-ctrl")
 	if f == nil {
 		return nil, fmt.Errorf("helperwire: invalid fd %d", fd)
@@ -318,7 +324,7 @@ func OpenFDConn(fd int) (*Conn, error) {
 		_ = fc.Close()
 		return nil, fmt.Errorf("helperwire: inherited fd %d is %T, want *net.UnixConn", fd, fc)
 	}
-	return &Conn{uc: uc}, nil
+	return &Conn{uc: uc, seqpacket: seqpacket}, nil
 }
 
 // Close closes the underlying Unix domain socket.
@@ -384,6 +390,19 @@ func (c *Conn) Send(msg any, fds ...*os.File) error {
 		}
 	}
 
+	if c.seqpacket && len(raw) > seqpacketChunkBytes {
+		for off := 0; off < len(raw); off += seqpacketChunkBytes {
+			end := off + seqpacketChunkBytes
+			if end > len(raw) {
+				end = len(raw)
+			}
+			if werr := writeAll(c.uc, raw[off:end]); werr != nil {
+				return werr
+			}
+		}
+		return nil
+	}
+
 	return writeAll(c.uc, raw)
 }
 
@@ -443,6 +462,10 @@ func (c *Conn) Recv() ([]byte, []*os.File, error) {
 	if flags&syscall.MSG_CTRUNC != 0 {
 		closeFDs()
 		return nil, nil, ErrControlTruncated
+	}
+	if flags&syscall.MSG_TRUNC != 0 {
+		closeFDs()
+		return nil, nil, fmt.Errorf("%w: control header truncated (MSG_TRUNC)", ErrInvalidFrame)
 	}
 	if len(fds) > MaxControlFDs {
 		closeFDs()

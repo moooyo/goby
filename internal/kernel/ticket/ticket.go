@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,11 +34,12 @@ const (
 )
 
 var (
-	ErrInvalidTicket = errors.New("ticket: invalid ticket")
-	ErrExpiredTicket = errors.New("ticket: expired ticket")
-	ErrScopeMismatch = errors.New("ticket: path prefix mismatch")
-	ErrUnknownEpoch  = errors.New("ticket: unknown key epoch")
-	ErrWeakSecret    = errors.New("ticket: signing secret must be at least 32 bytes")
+	ErrInvalidTicket  = errors.New("ticket: invalid ticket")
+	ErrMissingAuthGen = fmt.Errorf("%w: non-zero auth_gen required", ErrInvalidTicket)
+	ErrExpiredTicket  = errors.New("ticket: expired ticket")
+	ErrScopeMismatch  = errors.New("ticket: path prefix mismatch")
+	ErrUnknownEpoch   = errors.New("ticket: unknown key epoch")
+	ErrWeakSecret     = errors.New("ticket: signing secret must be at least 32 bytes")
 )
 
 // Claims defines the stateless, protocol-neutral capability payload signed into
@@ -131,12 +133,53 @@ type cacheShard struct {
 	head    int
 }
 
+// Validate verifies structural validity of c (positive user/asset IDs, clean
+// AllowedPrefix, and valid non-negative grant bounds).
+func (c Claims) Validate() error {
+	if c.UserID <= 0 || c.AssetID <= 0 {
+		return ErrInvalidTicket
+	}
+	if !isValidGrantClaims(c) {
+		return ErrInvalidTicket
+	}
+	if !IsValidPrefix(c.AllowedPrefix) {
+		return ErrScopeMismatch
+	}
+	return nil
+}
+
+// ValidateStrict enforces Validate plus a mandatory non-zero AuthGen for
+// user-scoped capability grants so monotonic revocation cannot be bypassed by
+// zero-AuthGen tickets.
+func (c Claims) ValidateStrict() error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if c.UserID > 0 && c.AuthGen <= 0 {
+		return ErrMissingAuthGen
+	}
+	return nil
+}
+
 // Signer signs and verifies stateless HMAC-SHA256 media capability tickets.
 type Signer struct {
-	mu          sync.RWMutex
-	activeEpoch uint32
-	keys        map[uint32][]byte
-	shards      [cacheShards]cacheShard
+	mu             sync.RWMutex
+	activeEpoch    uint32
+	keys           map[uint32][]byte
+	requireAuthGen atomic.Bool
+	shards         [cacheShards]cacheShard
+}
+
+// SetRequireAuthGen toggles strict non-zero AuthGen enforcement on Sign and
+// VerifyPath for user-scoped capability tickets. Changing the policy clears
+// the verification cache so cached legacy tickets are re-evaluated.
+func (s *Signer) SetRequireAuthGen(require bool) {
+	if s == nil {
+		return
+	}
+	if s.requireAuthGen.Swap(require) != require {
+		s.clearCache()
+	}
 }
 
 // NewSigner creates a Signer initialized with the given key ring.
@@ -192,14 +235,14 @@ func (s *Signer) KeyRingStats() (activeEpoch uint32, keyCount int) {
 
 // Sign mints a compact "<payload_b64url>.<sig_b64url>" ticket string.
 func (s *Signer) Sign(claims Claims, now time.Time, ttl time.Duration) (string, Claims, error) {
-	if claims.UserID <= 0 || claims.AssetID <= 0 {
-		return "", Claims{}, ErrInvalidTicket
-	}
-	if !isValidGrantClaims(claims) {
-		return "", Claims{}, ErrInvalidTicket
-	}
-	if !IsValidPrefix(claims.AllowedPrefix) {
-		return "", Claims{}, ErrScopeMismatch
+	if s.requireAuthGen.Load() {
+		if err := claims.ValidateStrict(); err != nil {
+			return "", Claims{}, err
+		}
+	} else {
+		if err := claims.Validate(); err != nil {
+			return "", Claims{}, err
+		}
 	}
 	if ttl <= 0 {
 		ttl = DefaultTTL
@@ -267,7 +310,14 @@ func (s *Signer) VerifyPath(token, requestPath string, now time.Time) (Claims, e
 	if err := json.Unmarshal(payloadJSON, &claims); err != nil {
 		return Claims{}, ErrInvalidTicket
 	}
-	if claims.UserID <= 0 || claims.AssetID <= 0 || !IsValidPrefix(claims.AllowedPrefix) || !isValidGrantClaims(claims) {
+	if s.requireAuthGen.Load() {
+		if err := claims.ValidateStrict(); err != nil {
+			if errors.Is(err, ErrScopeMismatch) {
+				return Claims{}, ErrInvalidTicket
+			}
+			return Claims{}, err
+		}
+	} else if err := claims.Validate(); err != nil {
 		return Claims{}, ErrInvalidTicket
 	}
 

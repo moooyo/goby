@@ -97,7 +97,7 @@ pub struct SearchDocument {
     #[serde(default)]
     pub premiere_date: String,
     #[serde(default)]
-    pub premiere_day: i64,
+    pub premiere_day: Option<i64>,
     #[serde(default)]
     pub added_at_ms: i64,
     #[serde(default)]

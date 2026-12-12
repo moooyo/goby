@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -405,8 +406,20 @@ func (h *Handler) handleRotateKeys(w http.ResponseWriter, r *http.Request, princ
 
 	// Rotate worker keys first when both rings are requested: worker auth may be
 	// unconfigured on standalone nodes, so checking it first avoids partial rotation.
+	type contextKeyRotator interface {
+		RotateTicketKeysContext(ctx context.Context, ring ticket.KeyRing) error
+		RotateWorkerKeysContext(ctx context.Context, ring workerwire.KeyRing) error
+	}
+	ctxRotator, hasCtxRotator := h.keyRotator.(contextKeyRotator)
+
 	if rawWorker != "" {
-		if err := h.keyRotator.RotateWorkerKeys(workerRing); err != nil {
+		var err error
+		if hasCtxRotator {
+			err = ctxRotator.RotateWorkerKeysContext(r.Context(), workerRing)
+		} else {
+			err = h.keyRotator.RotateWorkerKeys(workerRing)
+		}
+		if err != nil {
 			if errors.Is(err, ErrKeyRingNotConfigured) {
 				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "worker key ring is not configured on this node")
 				h.audit(w, r, principal, "security.rotate_keys", target, http.StatusServiceUnavailable)
@@ -418,7 +431,13 @@ func (h *Handler) handleRotateKeys(w http.ResponseWriter, r *http.Request, princ
 		}
 	}
 	if rawTicket != "" {
-		if err := h.keyRotator.RotateTicketKeys(ticketRing); err != nil {
+		var err error
+		if hasCtxRotator {
+			err = ctxRotator.RotateTicketKeysContext(r.Context(), ticketRing)
+		} else {
+			err = h.keyRotator.RotateTicketKeys(ticketRing)
+		}
+		if err != nil {
 			if errors.Is(err, ErrKeyRingNotConfigured) {
 				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "ticket key ring is not configured on this node")
 				h.audit(w, r, principal, "security.rotate_keys", target, http.StatusServiceUnavailable)

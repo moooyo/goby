@@ -124,8 +124,8 @@ func runNodeWarmHelperProcess() int {
 				_ = conn.Send(helperwire.Message{Op: helperwire.OpErr, ID: msg.ID, Code: "bad_job", Message: err.Error()})
 				continue
 			}
-			appendLog(fmt.Sprintf("JOB pid=%d mode=%s framing=%s input_mode=%s stream_key=%s reverse_hwmap=%v",
-				os.Getpid(), job.Mode, job.OutputFraming, job.InputMode, job.StreamKey, job.VAAPIVulkanReverseHWMap))
+			appendLog(fmt.Sprintf("JOB pid=%d mode=%s framing=%s input_mode=%s input_url=%q has_in_fd=%v stream_key=%s reverse_hwmap=%v",
+				os.Getpid(), job.Mode, job.OutputFraming, job.InputMode, job.InputURL, inFD != nil, job.StreamKey, job.VAAPIVulkanReverseHWMap))
 
 			if inFD != nil {
 				_, _ = io.Copy(io.Discard, inFD)
@@ -445,6 +445,112 @@ func TestConfigWarmPoolSingleNodeEnvVars(t *testing.T) {
 		cfg.MaxJobsPerHelper != 128 ||
 		cfg.GPUCacheDir != "/var/cache/goby-gpu" {
 		t.Fatalf("unexpected warm pool config: %+v", cfg)
+	}
+}
+
+func TestNodeTranscodePureOSRootFDPassing(t *testing.T) {
+	tmpDir := t.TempDir()
+	mediaDir := filepath.Join(tmpDir, "media")
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mediaDir, "movie.mkv"), []byte("PURE-OS-ROOT-MEDIA-CONTENT"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixBackend, err := storage.NewPOSIXBackend(mediaDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixBackend.Close() }()
+
+	logPath := filepath.Join(tmpDir, "fd-pass-helper.log")
+	t.Setenv(envWantNodeWarmHelper, "1")
+	t.Setenv(envNodeWarmHelperLog, logPath)
+
+	hw := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+	node, err := NewNode(Config{
+		NodeID:       "fd-pass-node",
+		TicketSecret: "0123456789abcdef0123456789abcdef",
+		HelperBin:    os.Args[0],
+		HelperArgs:   []string{"-test.run=^TestNodeWarmHelperSubprocess$", "--"},
+		WarmPoolSize: 1,
+		GPUCacheDir:  filepath.Join(tmpDir, "cache"),
+	}, Dependencies{LocalHardware: &hw})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("node.Start: %v", err)
+	}
+	defer func() { _ = node.Close(context.Background()) }()
+
+	adapter := &schedulerTranscodeAdapter{
+		scheduler: node.Scheduler(),
+		warmPool:  node.warmPool,
+		localHW:   hw,
+	}
+
+	asset := mediaplane.AssetMeta{
+		AssetID:       501,
+		RelPath:       "movie.mkv",
+		Container:     "mkv",
+		DurationMS:    8000,
+		MediaRevision: 1,
+		Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720, BitDepth: 8},
+	}
+
+	// 1. Progressive transcode passes confined os.Root *os.File via SCM_RIGHTS (input_mode=fd, empty input_url).
+	rec := httptest.NewRecorder()
+	if err := adapter.ServeProgressive(ctx, rec, httptest.NewRequest(http.MethodGet, "/direct", nil), mediaplane.ProgressiveRequest{
+		Asset:         asset,
+		Backend:       posixBackend,
+		ProfileHash:   "720p-h264",
+		AudioTrackIdx: -1,
+		Container:     "mp4",
+	}); err != nil {
+		t.Fatalf("ServeProgressive(os.Root fd): %v", err)
+	}
+	if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+		t.Fatalf("ServeProgressive response = (%d, %d bytes)", rec.Code, rec.Body.Len())
+	}
+
+	// 2. Windowed CMAF transcode via StreamSegmentFrames also passes confined os.Root *os.File via SCM_RIGHTS!
+	var gotParts int
+	if _, err := adapter.StreamSegmentFrames(ctx, mediaplane.TranscodeRequest{
+		Mode:          mediaplane.TranscodeModeWindowCMAF,
+		Asset:         asset,
+		Backend:       posixBackend,
+		ProfileHash:   "720p-h264",
+		Track:         "video",
+		AudioTrackIdx: -1,
+		SegmentIndex:  0,
+		GridMS:        4000,
+		DurationMS:    4000,
+	}, func(hdr mediaframe.Header, payload []byte) error {
+		if hdr.Type != mediaframe.TypePart || len(payload) == 0 {
+			t.Fatalf("expected verbatim TypePart, got hdr=%+v len=%d", hdr, len(payload))
+		}
+		gotParts++
+		return nil
+	}); err != nil {
+		t.Fatalf("StreamSegmentFrames(os.Root fd): %v", err)
+	}
+	if gotParts == 0 {
+		t.Fatal("expected >=1 verbatim part from StreamSegmentFrames")
+	}
+
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read helper log: %v", err)
+	}
+	logText := string(rawLog)
+	if !strings.Contains(logText, `mode=progressive framing=raw_fmp4 input_mode=fd input_url="" has_in_fd=true`) {
+		t.Fatalf("progressive job did not use pure os.Root FD passing:\n%s", logText)
+	}
+	if !strings.Contains(logText, `mode=window_cmaf framing=mediaframe.v1 input_mode=fd input_url="" has_in_fd=true`) {
+		t.Fatalf("window_cmaf job did not use pure os.Root FD passing:\n%s", logText)
 	}
 }
 

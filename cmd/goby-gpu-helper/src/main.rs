@@ -18,7 +18,7 @@ use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::av::{ffi, ignore_sigpipe, libav_version_string, CancelState};
 use crate::hw::{PersistentHwState, SharedHwDevice};
@@ -33,6 +33,22 @@ const CONTROL_FD: RawFd = 3;
 /// Hard upper bound on concurrent shared-GPU sessions hosted inside a single
 /// resident `goby-gpu-helper` process.
 const MAX_CONCURRENT_SESSIONS: usize = 8;
+
+/// Default idle TTL (seconds) before a worker thread evicts pinned VRAM caches
+/// (`cached_stream`, `cached_vgraph`, `cached_dec_hw_frames`) while keeping the
+/// lightweight `AVHWDeviceContext` warm. Overridable via
+/// `GOBY_HELPER_IDLE_VRAM_TTL_SECS` (0 disables idle eviction).
+const DEFAULT_IDLE_VRAM_TTL_SECS: u64 = 60;
+
+fn resolve_idle_vram_ttl() -> Duration {
+    match std::env::var("GOBY_HELPER_IDLE_VRAM_TTL_SECS") {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(secs) => Duration::from_secs(secs),
+            Err(_) => Duration::from_secs(DEFAULT_IDLE_VRAM_TTL_SECS),
+        },
+        Err(_) => Duration::from_secs(DEFAULT_IDLE_VRAM_TTL_SECS),
+    }
+}
 
 fn resolve_max_sessions(requested: u32) -> usize {
     let req = requested as usize;
@@ -223,8 +239,24 @@ impl JobDispatcher {
         }
     }
 
+    #[cfg(test)]
     fn take_job(&self, slot_idx: usize) -> Option<PendingJob> {
+        self.take_job_with_idle_eviction(slot_idx, Duration::ZERO, || {})
+    }
+
+    /// Waits for the next job assigned to `slot_idx`. When `idle_ttl` is non-zero
+    /// and the slot remains idle past `idle_ttl`, drops the dispatcher lock and
+    /// invokes `on_idle` once to evict pinned GPU surfaces while keeping the
+    /// underlying `AVHWDeviceContext` warm.
+    fn take_job_with_idle_eviction<F: FnMut()>(
+        &self,
+        slot_idx: usize,
+        idle_ttl: Duration,
+        mut on_idle: F,
+    ) -> Option<PendingJob> {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let idle_since = Instant::now();
+        let mut evicted_for_current_idle = false;
         loop {
             if let Some(job) = g.slots[slot_idx].pending.take() {
                 return Some(job);
@@ -232,7 +264,36 @@ impl JobDispatcher {
             if g.shutdown {
                 return None;
             }
-            g = self.work_ready.wait(g).unwrap_or_else(|e| e.into_inner());
+            if idle_ttl.is_zero() || evicted_for_current_idle {
+                g = self.work_ready.wait(g).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let elapsed = idle_since.elapsed();
+            if elapsed >= idle_ttl {
+                drop(g);
+                on_idle();
+                evicted_for_current_idle = true;
+                g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.slots[slot_idx].busy && g.slots[slot_idx].pending.is_none() {
+                    g.slots[slot_idx].last_stream_key.clear();
+                }
+                continue;
+            }
+            let rem = idle_ttl - elapsed;
+            let (next_g, wait_res) = self
+                .work_ready
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+            if wait_res.timed_out() && g.slots[slot_idx].pending.is_none() && !g.shutdown {
+                drop(g);
+                on_idle();
+                evicted_for_current_idle = true;
+                g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.slots[slot_idx].busy && g.slots[slot_idx].pending.is_none() {
+                    g.slots[slot_idx].last_stream_key.clear();
+                }
+            }
         }
     }
 
@@ -654,7 +715,12 @@ fn worker_main(
     ctrl_writer: Arc<SocketControlWriter>,
 ) {
     let hw = shared_hw.fork_worker_state();
-    while let Some(pending) = dispatcher.take_job(slot_idx) {
+    let idle_vram_ttl = resolve_idle_vram_ttl();
+    while let Some(pending) =
+        dispatcher.take_job_with_idle_eviction(slot_idx, idle_vram_ttl, || {
+            hw.release_persistent_caches();
+        })
+    {
         let job_id = pending.id;
         let stream_key = pending.stream_key.clone();
         execute_job(pending, &hw, &ctrl_writer);
@@ -1040,5 +1106,58 @@ mod tests {
         assert!(j1.cancel.is_canceled());
         assert!(j1.cancel.is_shutdown());
         disp.finish_job(0, j1.id, &j1.stream_key);
+    }
+
+    #[test]
+    fn worker_idle_vram_ttl_evicts_caches_once_and_keeps_slot_usable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let disp = Arc::new(JobDispatcher::new(1));
+        assert_eq!(
+            disp.dispatch(
+                1,
+                "transcode".to_string(),
+                vec![],
+                serde_json::json!({"stream_key": "movie-warm"}),
+                vec![],
+            ),
+            DispatchOutcome::Dispatched
+        );
+        let j1 = disp.take_job(0).expect("slot 0 job");
+        disp.finish_job(0, j1.id, &j1.stream_key);
+
+        let evictions = Arc::new(AtomicUsize::new(0));
+        let ev_clone = Arc::clone(&evictions);
+        let disp_clone = Arc::clone(&disp);
+        let worker = thread::spawn(move || {
+            let job = disp_clone.take_job_with_idle_eviction(0, Duration::from_millis(25), || {
+                ev_clone.fetch_add(1, Ordering::SeqCst);
+            });
+            job.map(|j| j.id)
+        });
+
+        // Wait long enough for idle TTL to trigger once (must not busy-loop).
+        thread::sleep(Duration::from_millis(90));
+        assert_eq!(evictions.load(Ordering::SeqCst), 1);
+
+        // Verify slot affinity key was cleared on idle eviction.
+        {
+            let g = disp.state.lock().unwrap();
+            assert!(g.slots[0].last_stream_key.is_empty());
+        }
+
+        // Dispatch a follow-up job to confirm the slot remains healthy and responsive.
+        assert_eq!(
+            disp.dispatch(
+                2,
+                "transcode".to_string(),
+                vec![],
+                serde_json::json!({"stream_key": "movie-next"}),
+                vec![],
+            ),
+            DispatchOutcome::Dispatched
+        );
+        assert_eq!(worker.join().unwrap(), Some(2));
+        disp.finish_job(0, 2, "movie-next");
     }
 }

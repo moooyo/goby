@@ -14,6 +14,10 @@ use crate::av::ffi;
 /// Maximum JSON control frame size (1 MiB).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 
+/// Maximum per-write payload chunk size so large JSON replies (up to 1 MiB)
+/// stay well below Linux AF_UNIX SOCK_SEQPACKET SO_SNDBUF limits (~212 KiB).
+const SEQPACKET_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Maximum number of file descriptors passed via SCM_RIGHTS per control frame.
 pub const MAX_CTRL_FDS: usize = 2;
 
@@ -358,12 +362,16 @@ impl<W: Write> ControlWriter<W> {
             return Err(WireError::FrameTooLarge(raw.len() as u32));
         }
         let len_be = (raw.len() as u32).to_be_bytes();
-        let mut frame = Vec::with_capacity(4 + raw.len());
-        frame.extend_from_slice(&len_be);
-        frame.extend_from_slice(&raw);
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.write_all(&frame)?;
+        // Emit the 4-byte length header as its own atomic write followed by
+        // <=64 KiB payload chunks so both Linux AF_UNIX SOCK_SEQPACKET (atomic
+        // datagram boundaries) and SOCK_STREAM (continuous byte stream) decode
+        // identically without MSG_TRUNC or EMSGSIZE.
+        guard.write_all(&len_be)?;
+        for chunk in raw.chunks(SEQPACKET_CHUNK_BYTES) {
+            guard.write_all(chunk)?;
+        }
         guard.flush()?;
         Ok(())
     }
@@ -475,5 +483,61 @@ mod tests {
         assert!(matches!(msg, IncomingMessage::Ping));
         assert!(files.is_empty());
         assert!(read_ctrl_message(&mut rx).unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unix_seqpacket_ctrl_round_trip_with_shim_and_large_payload() {
+        extern "C" {
+            fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
+        }
+        const AF_UNIX_LINUX: c_int = 1;
+        const SOCK_SEQPACKET_LINUX: c_int = 5;
+
+        let mut sv = [-1 as c_int; 2];
+        assert_eq!(
+            unsafe { socketpair(AF_UNIX_LINUX, SOCK_SEQPACKET_LINUX, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let mut tx = unsafe { UnixStream::from_raw_fd(sv[0]) };
+        let mut rx = unsafe { UnixStream::from_raw_fd(sv[1]) };
+
+        // 1. Incoming frame: 4-byte header packet + >64 KiB chunked JSON payload.
+        let big_pad = "x".repeat(90_000);
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "op": "hello",
+            "hw_backend": "software",
+            "cache_dir": big_pad,
+        }))
+        .unwrap();
+        tx.write_all(&(raw.len() as u32).to_be_bytes()).unwrap();
+        for chunk in raw.chunks(SEQPACKET_CHUNK_BYTES) {
+            tx.write_all(chunk).unwrap();
+        }
+        let (msg, files) = read_ctrl_message(&mut rx).unwrap().unwrap();
+        assert!(files.is_empty());
+        match msg {
+            IncomingMessage::Hello(h) => assert_eq!(h.cache_dir.len(), 90_000),
+            other => panic!("unexpected msg: {:?}", other),
+        }
+
+        // 2. Outgoing frame via ControlWriter over SOCK_SEQPACKET (>64 KiB reply).
+        let writer = ControlWriter::new(rx);
+        let big_err = OutgoingMessage::Err {
+            id: 42,
+            job_id: "j42".to_string(),
+            code: "test".to_string(),
+            message: "y".repeat(80_000),
+            fallback_ok: false,
+        };
+        writer.write_message(&big_err).unwrap();
+
+        let mut hdr = [0u8; 4];
+        tx.read_exact(&mut hdr).unwrap();
+        let reply_len = u32::from_be_bytes(hdr) as usize;
+        let mut reply_buf = vec![0u8; reply_len];
+        tx.read_exact(&mut reply_buf).unwrap();
+        let decoded: OutgoingMessage = serde_json::from_slice(&reply_buf).unwrap();
+        assert_eq!(decoded, big_err);
     }
 }

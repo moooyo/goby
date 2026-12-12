@@ -15,11 +15,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
@@ -46,7 +48,82 @@ const (
 	defaultMaxRemoteFailoverAttempts = 3
 	defaultRemoteAffinityTTL         = 5 * time.Minute
 	maxRemoteAffinityEntries         = 4096
+
+	defaultPoisonAssetTTL  = 5 * time.Minute
+	poisonAssetStrikeLimit = 2
+	maxPoisonAssetEntries  = 1024
 )
+
+type poisonAssetKey struct {
+	assetID  int64
+	mediaRev int32
+}
+
+type poisonAssetEntry struct {
+	strikes   int
+	lastCrash time.Time
+}
+
+// isDeterministicInputErrorMessage reports whether an error message or Rust
+// helper error code represents a deterministic bad/corrupt/unsupported input
+// rather than a transient worker or GPU infrastructure failure.
+func isDeterministicInputErrorMessage(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	if lower == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"compute: unsupported input",
+		"invalid_stream",
+		"bad_input",
+		"invalid_request",
+		"pixel_bomb",
+		"no_video_stream",
+		"no_audio_stream",
+		"invalid data found when processing input",
+		"moov atom not found",
+		"ebml header parsing failed",
+		"corrupt input",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeterministicInputError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrUnsupportedInput) || isDeterministicInputErrorMessage(err.Error())
+}
+
+func isHelperCrashError(err error) bool {
+	if err == nil || errors.Is(err, gpupool.ErrFallbackRequired) || isDeterministicInputError(err) {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"gpu helper ipc failed",
+		"broken pipe",
+		"unexpected eof",
+		"read mediaframe: eof",
+		"helper exited",
+		"signal:",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
 
 // RemoteAffinityStats reports session-pinned worker routing counters for RemoteWorkerRunner.
 type RemoteAffinityStats struct {
@@ -75,20 +152,120 @@ func isRemoteUnreachableError(err error) bool {
 }
 
 // HelperPoolRunner executes local CMAF transcode jobs through a resident Rust
-// goby-gpu-helper Pool (gpupool.Pool) with zero CLI ffmpeg forks.
+// goby-gpu-helper Pool (gpupool.Pool) with zero CLI ffmpeg forks, single
+// transparent retry on unexpected helper death before any emission, and a
+// 2-strike poison-asset circuit breaker.
 type HelperPoolRunner struct {
-	Pool     *gpupool.Pool
-	Hardware ffmpeg.HardwareMatrix
-	Fallback ProgressiveBackendRunner // optional test-only fallback when helper declines a job
+	Pool      *gpupool.Pool
+	Hardware  ffmpeg.HardwareMatrix
+	Fallback  ProgressiveBackendRunner // optional test-only fallback when helper declines a job
+	PoisonTTL time.Duration            // defaults to 5m
+	Now       func() time.Time
+
 	jobSeq   atomic.Uint64
+	poisonMu sync.Mutex
+	poison   map[poisonAssetKey]poisonAssetEntry
 }
 
 var (
 	_ ProgressiveBackendRunner = (*HelperPoolRunner)(nil)
+	_ MediaFrameBackendRunner  = (*HelperPoolRunner)(nil)
 	_ ProgressiveBackendRunner = (*RemoteWorkerRunner)(nil)
+	_ MediaFrameBackendRunner  = (*RemoteWorkerRunner)(nil)
 	_ ProgressiveBackendRunner = (*HybridRunner)(nil)
+	_ MediaFrameBackendRunner  = (*HybridRunner)(nil)
 	_ BatchRunner              = (*RemoteWorkerRunner)(nil)
 )
+
+func (r *HelperPoolRunner) poisonNow() time.Time {
+	if r != nil && r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *HelperPoolRunner) poisonTTL() time.Duration {
+	if r != nil && r.PoisonTTL > 0 {
+		return r.PoisonTTL
+	}
+	return defaultPoisonAssetTTL
+}
+
+func (r *HelperPoolRunner) isPoisonedAsset(assetID int64, mediaRev int32) bool {
+	if r == nil || assetID <= 0 {
+		return false
+	}
+	key := poisonAssetKey{assetID: assetID, mediaRev: mediaRev}
+	now := r.poisonNow()
+	ttl := r.poisonTTL()
+	r.poisonMu.Lock()
+	defer r.poisonMu.Unlock()
+	if r.poison == nil {
+		return false
+	}
+	entry, ok := r.poison[key]
+	if !ok {
+		return false
+	}
+	if now.Sub(entry.lastCrash) > ttl {
+		delete(r.poison, key)
+		return false
+	}
+	return entry.strikes >= poisonAssetStrikeLimit
+}
+
+func (r *HelperPoolRunner) recordAssetCrash(assetID int64, mediaRev int32) int {
+	if r == nil || assetID <= 0 {
+		return 1
+	}
+	key := poisonAssetKey{assetID: assetID, mediaRev: mediaRev}
+	now := r.poisonNow()
+	ttl := r.poisonTTL()
+	r.poisonMu.Lock()
+	defer r.poisonMu.Unlock()
+	if r.poison == nil {
+		r.poison = make(map[poisonAssetKey]poisonAssetEntry, 16)
+	}
+	entry := r.poison[key]
+	if now.Sub(entry.lastCrash) > ttl {
+		entry.strikes = 0
+	}
+	entry.strikes++
+	entry.lastCrash = now
+
+	if _, exists := r.poison[key]; !exists && len(r.poison) >= maxPoisonAssetEntries {
+		var oldestKey poisonAssetKey
+		var oldestTime time.Time
+		hasOldest := false
+		for k, v := range r.poison {
+			if now.Sub(v.lastCrash) > ttl {
+				delete(r.poison, k)
+				continue
+			}
+			if !hasOldest || v.lastCrash.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.lastCrash
+				hasOldest = true
+			}
+		}
+		if len(r.poison) >= maxPoisonAssetEntries && hasOldest {
+			delete(r.poison, oldestKey)
+		}
+	}
+	r.poison[key] = entry
+	return entry.strikes
+}
+
+func (r *HelperPoolRunner) clearAssetStrikes(assetID int64, mediaRev int32) {
+	if r == nil || assetID <= 0 {
+		return
+	}
+	r.poisonMu.Lock()
+	if r.poison != nil {
+		delete(r.poison, poisonAssetKey{assetID: assetID, mediaRev: mediaRev})
+	}
+	r.poisonMu.Unlock()
+}
 
 // assembleChunkEmitter adapts a whole-segment emit callback to a progressive
 // chunk emitter by buffering partial chunks per segIndex until isFinal is true.
@@ -123,6 +300,9 @@ func resolveHelperInput(req SegmentRequest, specInput string) (mode, url string,
 	if req.DemuxWindowReader != nil {
 		return InputModeDemuxStream, "", true
 	}
+	if req.OpenLocalFile != nil {
+		return "fd", "", true
+	}
 	in := strings.TrimSpace(specInput)
 	if in == "" || in == "pipe:0" {
 		if ru := strings.TrimSpace(req.SourceRangeURL); ru != "" {
@@ -137,9 +317,14 @@ func resolveHelperInput(req SegmentRequest, specInput string) (mode, url string,
 	return "local_file", in, true
 }
 
-func (r *HelperPoolRunner) runFallback(ctx context.Context, rawReq SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+func (r *HelperPoolRunner) runFallbackFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
 	if r != nil && r.Fallback != nil {
-		return r.Fallback.RunStreamProgressive(ctx, rawReq, emitChunk)
+		if mf, ok := r.Fallback.(MediaFrameBackendRunner); ok {
+			return mf.RunStreamFrames(ctx, rawReq, emitPart)
+		}
+		return r.Fallback.RunStreamProgressive(ctx, rawReq, func(segIndex int, chunk []byte, isFinal bool) error {
+			return emitPart(segIndex, mediaframe.Header{}, chunk, isFinal)
+		})
 	}
 	return errors.New("compute: resident Rust media engine pool is not configured")
 }
@@ -148,12 +333,24 @@ func (r *HelperPoolRunner) runFallback(ctx context.Context, rawReq SegmentReques
 // emitting init.mp4 (index -1) followed by progressive moof+mdat chunks grouped
 // onto deterministic GridDurationMS segment boundaries.
 func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+	return r.RunStreamFrames(ctx, rawReq, func(segIndex int, _ mediaframe.Header, payload []byte, isFinal bool) error {
+		return emitChunk(segIndex, payload, isFinal)
+	})
+}
+
+// RunStreamFrames executes one continuous local Rust helper transcode stream,
+// preserving verbatim mediaframe.v1 Header metadata on every emitted part.
+func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
 	if r == nil || r.Pool == nil || !r.Pool.Enabled() {
-		return r.runFallback(ctx, rawReq, emitChunk)
+		return r.runFallbackFrames(ctx, rawReq, emitPart)
 	}
 	req, err := rawReq.normalized()
 	if err != nil {
 		return err
+	}
+	if r.isPoisonedAsset(req.AssetID, req.MediaRevision) {
+		return fmt.Errorf("%w: asset %d rev %d blocked by poison-asset circuit breaker after repeated helper crashes",
+			ErrUnsupportedInput, req.AssetID, req.MediaRevision)
 	}
 
 	startSeg := req.SegmentIndex
@@ -212,14 +409,14 @@ func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq Segm
 	inputMode, inputURL, inputOK := resolveHelperInput(req, specInput)
 	if !inputOK {
 		r.Pool.RecordFallback()
-		return r.runFallback(ctx, rawReq, emitChunk)
+		return r.runFallbackFrames(ctx, rawReq, emitPart)
 	}
 
 	var audioSchedule []cmaf.SegmentSpec
 	if useAudioSchedule {
 		audioSchedule = req.SegmentSchedule[startSeg:]
 	}
-	payload, durMS, chunked, err := BuildHelperPayload(HelperPayloadInput{
+	basePayload, durMS, chunked, err := BuildHelperPayload(HelperPayloadInput{
 		JobID:            fmt.Sprintf("helper-s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
 		StreamKey:        StreamKeyForRequest(req),
 		Mode:             req.Mode,
@@ -242,54 +439,96 @@ func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq Segm
 	if winSpec != nil && winSpec.Hardware.Backend != "" {
 		effectiveHW = winSpec.Hardware
 	}
-	if !gpupool.HelperSupportsJob(payload, effectiveHW, nil) {
+	if !gpupool.HelperSupportsJob(basePayload, effectiveHW, nil) {
 		r.Pool.RecordFallback()
 		if r.Fallback != nil {
-			return r.Fallback.RunStreamProgressive(ctx, rawReq, emitChunk)
+			return r.runFallbackFrames(ctx, rawReq, emitPart)
 		}
 		return fmt.Errorf("%w: goby-gpu-helper does not support requested transcode pipeline", ErrUnsupportedInput)
 	}
 
-	var demuxRC io.ReadCloser
-	if req.DemuxWindowReader != nil {
-		rc, preRollMS, derr := req.DemuxWindowReader(ctx, payload.StartMS, durMS)
-		if derr != nil {
-			return fmt.Errorf("compute: open demux window stream: %w", derr)
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		demuxRC = rc
-		defer demuxRC.Close()
-		payload.InputMode = InputModeDemuxStream
-		payload.InputURL = ""
-		payload.PreRollMS = max(int64(0), preRollMS)
-		if req.DemuxInputFormat != "" {
-			payload.InputFormat = req.DemuxInputFormat
+		payload := basePayload
+		if attempt > 0 {
+			payload.JobID = fmt.Sprintf("helper-s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1))
 		}
-		if req.DemuxRemapped {
-			if payload.Mode == ModeWindowCMAF {
-				payload.VideoStreamIndex = 0
-				if payload.AudioStreamIndex >= 0 {
-					payload.AudioStreamIndex = 1
+
+		var (
+			inputReader io.Reader
+			cleanupIn   func()
+		)
+		if req.DemuxWindowReader != nil {
+			rc, preRollMS, derr := req.DemuxWindowReader(ctx, payload.StartMS, durMS)
+			if derr != nil {
+				return fmt.Errorf("compute: open demux window stream: %w", derr)
+			}
+			inputReader = rc
+			cleanupIn = func() { _ = rc.Close() }
+			payload.InputMode = InputModeDemuxStream
+			payload.InputURL = ""
+			payload.PreRollMS = max(int64(0), preRollMS)
+			if req.DemuxInputFormat != "" {
+				payload.InputFormat = req.DemuxInputFormat
+			}
+			if req.DemuxRemapped {
+				if payload.Mode == ModeWindowCMAF {
+					payload.VideoStreamIndex = 0
+					if payload.AudioStreamIndex >= 0 {
+						payload.AudioStreamIndex = 1
+					}
+				} else if payload.Mode == ModeAudioCMAF {
+					payload.AudioStreamIndex = 0
 				}
-			} else if payload.Mode == ModeAudioCMAF {
-				payload.AudioStreamIndex = 0
+			}
+		} else if req.OpenLocalFile != nil {
+			f, ferr := req.OpenLocalFile(ctx)
+			if ferr != nil {
+				return fmt.Errorf("compute: open confined local file: %w", ferr)
+			}
+			inputReader = f
+			cleanupIn = func() { _ = f.Close() }
+			payload.InputMode = "fd"
+			payload.InputURL = ""
+		}
+
+		emittedAny := false
+		runErr := r.Pool.RunJob(ctx, payload, inputReader, func(outR io.Reader) (bool, error) {
+			return ConsumeMediaFrameStreamParts(outR, MediaFrameConsumeOptions{
+				Chunked: chunked,
+			}, func(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool) error {
+				emittedAny = true
+				return emitPart(segIndex, hdr, data, isFinal)
+			})
+		})
+		if cleanupIn != nil {
+			cleanupIn()
+		}
+
+		if runErr == nil {
+			r.clearAssetStrikes(req.AssetID, req.MediaRevision)
+			return nil
+		}
+		if errors.Is(runErr, gpupool.ErrFallbackRequired) {
+			if r.Fallback == nil && strings.Contains(runErr.Error(), "no idle warm helper") {
+				return fmt.Errorf("%w: %v", ErrPoolBusy, runErr)
+			}
+			if r.Fallback != nil && !emittedAny {
+				return r.runFallbackFrames(ctx, rawReq, emitPart)
+			}
+			return runErr
+		}
+		if ctx.Err() == nil && isHelperCrashError(runErr) {
+			strikes := r.recordAssetCrash(req.AssetID, req.MediaRevision)
+			if !emittedAny && attempt == 0 && strikes < poisonAssetStrikeLimit {
+				continue
 			}
 		}
+		return runErr
 	}
-
-	err = r.Pool.RunJob(ctx, payload, demuxRC, func(outR io.Reader) (bool, error) {
-		return ConsumeMediaFrameStream(outR, MediaFrameConsumeOptions{
-			Chunked: chunked,
-		}, emitChunk)
-	})
-	if errors.Is(err, gpupool.ErrFallbackRequired) {
-		if r.Fallback == nil && strings.Contains(err.Error(), "no idle warm helper") {
-			return fmt.Errorf("%w: %v", ErrPoolBusy, err)
-		}
-		if r.Fallback != nil {
-			return r.Fallback.RunStreamProgressive(ctx, rawReq, emitChunk)
-		}
-	}
-	return err
+	return errors.New("compute: helper retry loop exhausted")
 }
 
 // RemoteWorkerRunner dispatches short-batch CMAF transcode jobs to healthy
@@ -467,13 +706,21 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 	return r.RunStreamProgressive(ctx, rawReq, assembleChunkEmitter(emit))
 }
 
-// RunStreamProgressive selects ranked matching remote workers, streams either a
+// RunStreamProgressive selects ranked matching remote workers and streams
+// progressive raw CMAF chunks by delegating to RunStreamFrames.
+func (r *RemoteWorkerRunner) RunStreamProgressive(ctx context.Context, rawReq SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+	return r.RunStreamFrames(ctx, rawReq, func(segIndex int, _ mediaframe.Header, payload []byte, isFinal bool) error {
+		return emitChunk(segIndex, payload, isFinal)
+	})
+}
+
+// RunStreamFrames selects ranked matching remote workers, streams either a
 // Demux-at-Edge chunk (demux_stream) or a scoped fallback Range URL (range_url)
 // to POST <advertise_url>/worker/v1/transcode/window where the worker itself
 // enforces encode-slot admission with zero database writes, forwards each
-// progressive SegmentFrame chunk immediately, and seamlessly fails over across
+// verbatim mediaframe.v1 part immediately, and seamlessly fails over across
 // candidates on HTTP 503/5xx or transport errors before any frame is emitted.
-func (r *RemoteWorkerRunner) RunStreamProgressive(ctx context.Context, rawReq SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+func (r *RemoteWorkerRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
 	if r.Registry == nil {
 		return errors.New("compute: worker registry is required")
 	}
@@ -570,7 +817,7 @@ func (r *RemoteWorkerRunner) RunStreamProgressive(ctx context.Context, rawReq Se
 
 		attempts++
 		emittedAny, retryable, attemptErr := r.runCandidateStream(
-			ctx, req, worker, startSeg, startMS, useAudioSchedule, windowSegs, windowMS, emitChunk,
+			ctx, req, worker, startSeg, startMS, useAudioSchedule, windowSegs, windowMS, emitPart,
 		)
 		if attemptErr == nil || emittedAny {
 			r.pinWorker(affinityKey, worker.WorkerID)
@@ -619,7 +866,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 	useAudioSchedule bool,
 	windowSegs int,
 	windowMS int64,
-	emitChunk func(segIndex int, chunk []byte, isFinal bool) error,
+	emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error,
 ) (emittedAny bool, retryable bool, err error) {
 	jobHdr := workerwire.WindowJobHeader{
 		JobID:          fmt.Sprintf("s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
@@ -804,8 +1051,12 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 		return false, false, workerwire.ErrUnauthorized
 	case resp.StatusCode >= http.StatusInternalServerError:
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
 		msg := strings.TrimSpace(string(snippet))
+		// Never blacklist healthy GPU workers on deterministic bad/corrupt media input.
+		if isDeterministicInputErrorMessage(msg) {
+			return false, false, fmt.Errorf("%w: remote worker %q returned HTTP %d: %s", ErrUnsupportedInput, worker.WorkerID, resp.StatusCode, msg)
+		}
+		r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
 		if msg != "" {
 			return false, true, remoteUnreachableError{
 				err: fmt.Errorf("compute: remote worker %q returned HTTP %d: %s", worker.WorkerID, resp.StatusCode, msg),
@@ -856,6 +1107,11 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 			if msg == "" {
 				msg = "remote worker stream error"
 			}
+			// Distinguish deterministic bad-input failures from worker/GPU faults so a
+			// single corrupt file never blacklists healthy remote workers.
+			if isDeterministicInputErrorMessage(msg) {
+				return emittedAny, false, fmt.Errorf("%w: remote worker %q stream error: %s", ErrUnsupportedInput, worker.WorkerID, msg)
+			}
 			r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
 			streamErr := fmt.Errorf("compute: remote worker %q stream error: %s", worker.WorkerID, msg)
 			if !emittedAny {
@@ -863,8 +1119,24 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 			}
 			return true, false, streamErr
 		}
+		var (
+			mfHdr   mediaframe.Header
+			payload = frame.Data
+		)
+		if frame.IsMediaFrame() {
+			var decErr error
+			mfHdr, payload, decErr = mediaframe.DecodeFrameBytes(frame.Data)
+			if decErr != nil {
+				r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
+				corruptErr := fmt.Errorf("compute: decode remote mediaframe from %q: %w", worker.WorkerID, decErr)
+				if !emittedAny {
+					return false, true, remoteUnreachableError{err: corruptErr}
+				}
+				return true, false, corruptErr
+			}
+		}
 		emittedAny = true
-		if emitErr := emitChunk(int(frame.Index), frame.Data, frame.IsFinal()); emitErr != nil {
+		if emitErr := emitPart(int(frame.Index), mfHdr, payload, frame.IsFinal()); emitErr != nil {
 			return true, false, emitErr
 		}
 	}
@@ -901,14 +1173,22 @@ func (h *HybridRunner) RunStream(ctx context.Context, req SegmentRequest, emit f
 // falls back to Local on ErrNoMatchingWorker, ErrPoolBusy, or unreachable/502
 // worker errors before any chunk has been emitted.
 func (h *HybridRunner) RunStreamProgressive(ctx context.Context, req SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+	return h.RunStreamFrames(ctx, req, func(segIndex int, _ mediaframe.Header, payload []byte, isFinal bool) error {
+		return emitChunk(segIndex, payload, isFinal)
+	})
+}
+
+// RunStreamFrames preserves verbatim mediaframe.v1 Header metadata across both
+// remote goby-worker streaming and local HelperPoolRunner fallback.
+func (h *HybridRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
 	localOnlySub := req.Mode == ModeWindowCMAF && req.WindowSpec != nil &&
 		req.WindowSpec.BurnSubtitlePath != "" && len(req.WindowSpec.BurnSubtitleData) == 0
 	if !localOnlySub && h.Remote != nil && h.Remote.Registry != nil && h.Remote.Auth != nil &&
 		(strings.TrimSpace(req.SourceRangeURL) != "" || req.DemuxWindowReader != nil) {
 		emitted := false
-		err := h.Remote.RunStreamProgressive(ctx, req, func(segIndex int, chunk []byte, isFinal bool) error {
+		err := h.Remote.RunStreamFrames(ctx, req, func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error {
 			emitted = true
-			return emitChunk(segIndex, chunk, isFinal)
+			return emitPart(segIndex, hdr, payload, isFinal)
 		})
 		if err == nil {
 			return nil
@@ -930,7 +1210,12 @@ func (h *HybridRunner) RunStreamProgressive(ctx context.Context, req SegmentRequ
 	if localInputAvailable(localReq) {
 		localReq.DemuxWindowReader = nil
 	}
-	return h.Local.RunStreamProgressive(ctx, localReq, emitChunk)
+	if mfLocal, ok := h.Local.(MediaFrameBackendRunner); ok {
+		return mfLocal.RunStreamFrames(ctx, localReq, emitPart)
+	}
+	return h.Local.RunStreamProgressive(ctx, localReq, func(segIndex int, chunk []byte, isFinal bool) error {
+		return emitPart(segIndex, mediaframe.Header{}, chunk, isFinal)
+	})
 }
 
 func shouldFallbackToLocal(err error) bool {
@@ -944,6 +1229,9 @@ func canRunLocally(req SegmentRequest) bool {
 }
 
 func localInputAvailable(req SegmentRequest) bool {
+	if req.OpenLocalFile != nil {
+		return true
+	}
 	var in string
 	switch req.Mode {
 	case ModeWindowCMAF:

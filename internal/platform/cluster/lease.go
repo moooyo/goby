@@ -3,14 +3,26 @@ package cluster
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// ErrDuplicateInternalURL is returned when another live cluster node already
+// holds a lease for the exact same internal_url (misconfigured HA deployment).
+var ErrDuplicateInternalURL = errors.New("cluster: duplicate internal_url already claimed by another active node")
+
+// URLConflictChecker is an optional extension of LeaseStore that verifies no
+// other active node currently claims the same internal_url.
+type URLConflictChecker interface {
+	CheckURLConflict(ctx context.Context, nodeID, internalURL string) error
+}
 
 const (
 	// DefaultLeaseHeartbeatInterval is the periodic interval at which LeaseManager
@@ -52,12 +64,16 @@ type PGLeaseStore struct {
 	pruneInterval    time.Duration
 	now              func() time.Time
 	execFn           func(ctx context.Context, sql string, args ...any) error
+	conflictCheckFn  func(ctx context.Context, nodeID, internalURL string) (string, error)
 
 	pruneMu     sync.Mutex
 	lastPruneAt time.Time
 }
 
-var _ LeaseStore = (*PGLeaseStore)(nil)
+var (
+	_ LeaseStore         = (*PGLeaseStore)(nil)
+	_ URLConflictChecker = (*PGLeaseStore)(nil)
+)
 
 // NewPGLeaseStore constructs a PostgreSQL-backed LeaseStore with periodic
 // expired-row pruning enabled (1h retention, 5m prune interval).
@@ -107,17 +123,73 @@ func (s *PGLeaseStore) exec(ctx context.Context, sql string, args ...any) error 
 	return err
 }
 
+// CheckURLConflict returns ErrDuplicateInternalURL if another live cluster_nodes
+// row (node_id <> self AND lease_until > now()) already holds internalURL.
+func (s *PGLeaseStore) CheckURLConflict(ctx context.Context, nodeID, internalURL string) error {
+	if s == nil {
+		return errors.New("cluster: postgres pool is required")
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	validatedURL, err := ValidatePeerURL(internalURL)
+	if err != nil {
+		return err
+	}
+	if nodeID == "" {
+		return errors.New("cluster: node_id is required")
+	}
+
+	if s.conflictCheckFn != nil {
+		otherID, err := s.conflictCheckFn(ctx, nodeID, validatedURL)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(otherID) != "" {
+			return fmt.Errorf("%w: %q is held by active node %q", ErrDuplicateInternalURL, validatedURL, otherID)
+		}
+		return nil
+	}
+	if s.pool == nil {
+		return nil
+	}
+
+	var otherID string
+	err = s.pool.QueryRow(ctx, `
+		SELECT node_id
+		FROM cluster_nodes
+		WHERE internal_url = $1
+		  AND node_id <> $2
+		  AND lease_until > now()
+		LIMIT 1
+	`, validatedURL, nodeID).Scan(&otherID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	return fmt.Errorf("%w: %q is held by active node %q", ErrDuplicateInternalURL, validatedURL, otherID)
+}
+
 // UpsertLease inserts or renews the lease for (nodeID, internalURL) using
-// PostgreSQL server now() + ttl, and periodically prunes long-expired rows so
-// crashed ephemeral pods do not accumulate unboundedly.
+// PostgreSQL server now() + ttl, failing fast with ErrDuplicateInternalURL if
+// another active node already holds internalURL, and periodically prunes
+// long-expired rows so crashed ephemeral pods do not accumulate unboundedly.
 func (s *PGLeaseStore) UpsertLease(ctx context.Context, nodeID, internalURL string, ttl time.Duration) error {
 	if s == nil || (s.pool == nil && s.execFn == nil) {
 		return errors.New("cluster: postgres pool is required")
 	}
 	nodeID = strings.TrimSpace(nodeID)
-	internalURL = NormalizePeerURL(internalURL)
-	if nodeID == "" || internalURL == "" {
+	if nodeID == "" {
 		return errors.New("cluster: node_id and internal_url are required")
+	}
+	validatedURL, err := ValidatePeerURL(internalURL)
+	if err != nil {
+		return err
+	}
+	if s.conflictCheckFn != nil || s.pool != nil {
+		if err := s.CheckURLConflict(ctx, nodeID, validatedURL); err != nil {
+			return err
+		}
 	}
 	ttlMS := ttl.Milliseconds()
 	if ttlMS <= 0 {
@@ -130,7 +202,7 @@ func (s *PGLeaseStore) UpsertLease(ctx context.Context, nodeID, internalURL stri
 		SET internal_url      = EXCLUDED.internal_url,
 		    last_heartbeat_at = now(),
 		    lease_until       = now() + ($3 * interval '1 millisecond')
-	`, nodeID, internalURL, ttlMS); err != nil {
+	`, nodeID, validatedURL, ttlMS); err != nil {
 		return err
 	}
 	s.maybePruneExpired(ctx)
@@ -268,12 +340,12 @@ func NewLeaseManager(store LeaseStore, ring *Ring, cfg LeaseConfig) (*LeaseManag
 		return nil, errors.New("cluster: ring is required")
 	}
 	nodeID := strings.TrimSpace(cfg.NodeID)
-	internalURL := NormalizePeerURL(cfg.InternalURL)
 	if nodeID == "" {
 		return nil, errors.New("cluster: node_id is required")
 	}
-	if internalURL == "" {
-		return nil, errors.New("cluster: internal_url is required")
+	internalURL, err := ValidatePeerURL(cfg.InternalURL)
+	if err != nil {
+		return nil, err
 	}
 	interval := cfg.HeartbeatInterval
 	if interval <= 0 {
@@ -318,6 +390,18 @@ func (m *LeaseManager) SyncOnce(ctx context.Context) error {
 		var cancel context.CancelFunc
 		opCtx, cancel = context.WithTimeout(opCtx, defaultLeaseOpTimeout)
 		defer cancel()
+	}
+
+	if _, isChecker := m.store.(URLConflictChecker); !isChecker {
+		existing, listErr := m.store.ListActivePeers(opCtx)
+		if listErr != nil {
+			return listErr
+		}
+		for _, p := range existing {
+			if p.NodeID != m.nodeID && NormalizePeerURL(p.InternalURL) == m.internalURL {
+				return fmt.Errorf("%w: %q is held by active node %q", ErrDuplicateInternalURL, m.internalURL, p.NodeID)
+			}
+		}
 	}
 
 	if err := m.store.UpsertLease(opCtx, m.nodeID, m.internalURL, m.leaseTTL); err != nil {
@@ -375,6 +459,14 @@ func (m *LeaseManager) Start(ctx context.Context) error {
 	m.mu.Unlock()
 
 	if err := m.SyncOnce(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
+		if errors.Is(err, ErrDuplicateInternalURL) {
+			cancel()
+			m.mu.Lock()
+			m.started = false
+			m.cancel = nil
+			m.mu.Unlock()
+			return err
+		}
 		if m.logger != nil {
 			m.logger.Warn("cluster lease initial sync failed; periodic retry active",
 				"node_id", m.nodeID,

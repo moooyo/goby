@@ -13,6 +13,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/mpegts"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -480,7 +481,7 @@ func (s *Service) ServeHybridTSSegment(
 			if aErr != nil {
 				return nil, aErr
 			}
-			aCfg, aTrk, exErr := mpegts.ExtractFMP4Track(aInit, aSeg)
+			aCfg, aTrk, exErr := mpegts.ExtractFMP4Track(aInit, mediaframe.RawPayload(aSeg))
 			if exErr != nil {
 				return nil, exErr
 			}
@@ -641,7 +642,7 @@ func (s *Service) ServeTranscodeTSSegment(
 		if vErr != nil {
 			return nil, vErr
 		}
-		vCfg, vTrk, exErr := mpegts.ExtractFMP4Track(vInit, vSeg)
+		vCfg, vTrk, exErr := mpegts.ExtractFMP4Track(vInit, mediaframe.RawPayload(vSeg))
 		if exErr != nil {
 			return nil, exErr
 		}
@@ -655,7 +656,7 @@ func (s *Service) ServeTranscodeTSSegment(
 			if aErr != nil {
 				return nil, aErr
 			}
-			aCfg, aTrk, aExErr := mpegts.ExtractFMP4Track(aInit, aSeg)
+			aCfg, aTrk, aExErr := mpegts.ExtractFMP4Track(aInit, mediaframe.RawPayload(aSeg))
 			if aExErr != nil {
 				return nil, aExErr
 			}

@@ -22,6 +22,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/cluster"
+	"github.com/moooyo/goby/internal/platform/netguard"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -120,15 +121,21 @@ type computeRouter struct {
 
 func newDefaultComputeHTTPClient() *http.Client {
 	transport := &http.Transport{
-		DialContext: (&net.Dialer{
+		DialContext: netguard.NewSafeDialContext(&net.Dialer{
 			Timeout:   defaultComputeDialTimeout,
 			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		}, netguard.Options{
+			AllowPrivate:  true,
+			AllowLoopback: true,
+		}),
 		MaxIdleConns:        128,
 		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     60 * time.Second,
 	}
-	return &http.Client{Transport: transport}
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: netguard.DisableRedirects,
+	}
 }
 
 func (r *computeRouter) Stats() computeRouterStats {
@@ -296,7 +303,11 @@ func (r *computeRouter) forwardToOwnerStream(
 
 	client := r.httpClient
 	if client == nil {
-		client = http.DefaultClient
+		client = newDefaultComputeHTTPClient()
+	} else if client.CheckRedirect == nil {
+		cp := *client
+		cp.CheckRedirect = netguard.DisableRedirects
+		client = &cp
 	}
 	resp, doErr := client.Do(httpReq)
 	if doErr != nil {

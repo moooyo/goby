@@ -438,6 +438,24 @@ impl<'a> VideoEncPipe<'a> {
         self.owned_graph.is_some()
     }
 
+    /// Resets a drained video encoder with `avcodec_flush_buffers` when the codec
+    /// advertises `AV_CODEC_CAP_ENCODER_FLUSH`, clearing `enc_drained` so
+    /// consecutive deterministic VOD batches reuse the warm `CachedStreamSession`.
+    fn try_reset_drained_encoder(&mut self) -> bool {
+        let Some(ref mut enc) = self.enc_ctx else {
+            return false;
+        };
+        let ep = enc.as_mut_ptr();
+        if unsafe { crate::av::codec_supports_encoder_flush(ep) } {
+            unsafe {
+                ffi::avcodec_flush_buffers(ep);
+            }
+            self.enc_drained = false;
+            return true;
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn init(
         &mut self,
@@ -2580,6 +2598,9 @@ fn run_window_cmaf_body(
                 format!("video flush failed: {}", av_err_string(derr)),
             );
         }
+        if derr >= 0 && !cancel.is_canceled_or_shutdown() {
+            vp.try_reset_drained_encoder();
+        }
     }
 
     if header_written && ap.enabled && !cancel.is_canceled_or_shutdown() {
@@ -2979,5 +3000,46 @@ mod tests {
         let mut interlaced_key = base_key.clone();
         interlaced_key.source_interlaced = true;
         assert!(!cached.matches(&interlaced_key));
+    }
+
+    #[test]
+    fn video_enc_pipe_try_reset_drained_encoder_respects_encoder_flush_cap() {
+        let hw = PersistentHwState::software_only();
+        let mut vp = VideoEncPipe::new(&hw);
+        vp.enc_drained = true;
+        assert!(!vp.try_reset_drained_encoder());
+        assert!(vp.enc_drained);
+
+        // Open a lightweight software video encoder (mpeg4 / libx264) and verify
+        // try_reset_drained_encoder clears enc_drained strictly when the codec
+        // advertises AV_CODEC_CAP_ENCODER_FLUSH.
+        let codec = ["mpeg4", "libx264"]
+            .iter()
+            .find_map(|name| {
+                let c = to_cstring(name)?;
+                let p = unsafe { ffi::avcodec_find_encoder_by_name(c.as_ptr()) };
+                if p.is_null() { None } else { Some(p) }
+            });
+        let Some(enc) = codec else {
+            return;
+        };
+        let mut enc_ctx = AvCodecCtx::alloc(enc).expect("alloc video enc ctx");
+        let open_rc = unsafe {
+            let ep = enc_ctx.as_mut_ptr();
+            (*ep).width = 64;
+            (*ep).height = 64;
+            (*ep).pix_fmt = ffi::AV_PIX_FMT_YUV420P;
+            (*ep).time_base = rational(1, 25);
+            (*ep).framerate = rational(25, 1);
+            ffi::avcodec_open2(ep, enc, ptr::null_mut())
+        };
+        assert!(open_rc >= 0, "open test video encoder failed: {}", open_rc);
+
+        let supports_flush = unsafe { crate::av::codec_supports_encoder_flush(enc_ctx.as_ptr()) };
+        vp.enc_ctx = Some(enc_ctx);
+        vp.enc_drained = true;
+        let reset_ok = vp.try_reset_drained_encoder();
+        assert_eq!(reset_ok, supports_flush);
+        assert_eq!(vp.enc_drained, !supports_flush);
     }
 }

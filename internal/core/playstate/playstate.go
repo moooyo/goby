@@ -360,9 +360,7 @@ func (s *Service) ReportHeartbeat(ctx context.Context, stream ActiveStream, now 
 // updates in-memory state immediately, removes the active stream, and broadcasts
 // the delta to peer nodes.
 func (s *Service) ReportStopped(ctx context.Context, sessionID, userID, itemID, positionMS, durationMS int64, now time.Time) (ItemState, error) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
+	explicitNow := !now.IsZero()
 	s.activeMu.Lock()
 	delete(s.active, sessionID)
 	delete(s.lastBroadcast, sessionID)
@@ -379,7 +377,12 @@ func (s *Service) ReportStopped(ctx context.Context, sessionID, userID, itemID, 
 		if err != nil {
 			return ItemState{}, err
 		}
-		critTS := max(st.LastPlayedUnix, now.UnixMilli())
+		critTS := st.LastPlayedUnix
+		if explicitNow {
+			critTS = max(critTS, now.UnixMilli())
+		} else if critTS == 0 {
+			critTS = time.Now().UTC().UnixMilli()
+		}
 		key := userItemKey{userID: userID, itemID: itemID}
 		s.pendingMu.Lock()
 		s.recordCriticalLocked(key, critTS)
@@ -400,6 +403,9 @@ func (s *Service) ReportStopped(ctx context.Context, sessionID, userID, itemID, 
 		return st, nil
 	}
 
+	if !explicitNow {
+		now = time.Now().UTC()
+	}
 	st, err := s.loadCurrent(ctx, userID, itemID)
 	if err != nil {
 		return ItemState{}, err
@@ -419,9 +425,7 @@ func (s *Service) ReportStopped(ctx context.Context, sessionID, userID, itemID, 
 
 // SetWatched marks an item watched/unwatched immediately with synchronous write-through.
 func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched bool, now time.Time) (ItemState, error) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
+	explicitNow := !now.IsZero()
 	if fs, ok := s.store.(FieldUpdateStore); ok {
 		st, err := fs.SetWatchedState(ctx, userID, itemID, watched, now)
 		if err != nil {
@@ -430,7 +434,12 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 		key := userItemKey{userID: userID, itemID: itemID}
 		s.pendingMu.Lock()
 		if watched {
-			critTS := max(st.LastPlayedUnix, now.UnixMilli())
+			critTS := st.LastPlayedUnix
+			if explicitNow {
+				critTS = max(critTS, now.UnixMilli())
+			} else if critTS == 0 {
+				critTS = time.Now().UTC().UnixMilli()
+			}
 			s.recordCriticalLocked(key, critTS)
 			if cur, hasPending := s.pendingProgress[key]; hasPending {
 				if cur.LastPlayedUnix <= critTS {
@@ -453,6 +462,9 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 		return st, nil
 	}
 
+	if !explicitNow {
+		now = time.Now().UTC()
+	}
 	st, err := s.loadCurrent(ctx, userID, itemID)
 	if err != nil {
 		return ItemState{}, err
@@ -473,7 +485,7 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 // SetFavorite toggles favorite state immediately with synchronous write-through.
 func (s *Service) SetFavorite(ctx context.Context, userID, itemID int64, favorite bool) (ItemState, error) {
 	if fs, ok := s.store.(FieldUpdateStore); ok {
-		st, err := fs.SetFavoriteState(ctx, userID, itemID, favorite, time.Now().UTC())
+		st, err := fs.SetFavoriteState(ctx, userID, itemID, favorite, time.Time{})
 		if err != nil {
 			return ItemState{}, err
 		}
@@ -873,7 +885,7 @@ const (
 
 	pgSetFavoriteStateSQL = `
 		INSERT INTO user_item_state (user_id, item_id, favorite, favorite_updated_at, updated_at)
-		VALUES ($1, $2, $3, $4, now())
+		VALUES ($1, $2, $3, COALESCE($4::timestamptz, now()), now())
 		ON CONFLICT (user_id, item_id) DO UPDATE SET
 			favorite = CASE
 				WHEN user_item_state.favorite_updated_at IS NULL
@@ -890,7 +902,7 @@ const (
 			user_id, item_id, watched, position_ms, play_count,
 			last_played_at, position_updated_at, watched_updated_at, updated_at
 		)
-		VALUES ($1, $2, TRUE, 0, 1, $3, $3, $3, now())
+		VALUES ($1, $2, TRUE, 0, 1, COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), now())
 		ON CONFLICT (user_id, item_id) DO UPDATE SET
 			watched = CASE
 				WHEN user_item_state.watched_updated_at IS NULL
@@ -918,7 +930,7 @@ const (
 
 	pgSetWatchedFalseSQL = `
 		INSERT INTO user_item_state (user_id, item_id, watched, watched_updated_at, updated_at)
-		VALUES ($1, $2, FALSE, $3, now())
+		VALUES ($1, $2, FALSE, COALESCE($3::timestamptz, now()), now())
 		ON CONFLICT (user_id, item_id) DO UPDATE SET
 			watched = CASE
 				WHEN user_item_state.watched_updated_at IS NULL
@@ -935,7 +947,7 @@ const (
 			user_id, item_id, watched, position_ms, play_count,
 			last_played_at, position_updated_at, watched_updated_at, updated_at
 		)
-		VALUES ($1, $2, TRUE, 0, 1, $3, $3, $3, now())
+		VALUES ($1, $2, TRUE, 0, 1, COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now()), now())
 		ON CONFLICT (user_id, item_id) DO UPDATE SET
 			watched = CASE
 				WHEN user_item_state.watched_updated_at IS NULL
@@ -965,7 +977,7 @@ const (
 		INSERT INTO user_item_state (
 			user_id, item_id, position_ms, last_played_at, position_updated_at, updated_at
 		)
-		VALUES ($1, $2, $3, $4, $4, now())
+		VALUES ($1, $2, $3, COALESCE($4::timestamptz, now()), COALESCE($4::timestamptz, now()), now())
 		ON CONFLICT (user_id, item_id) DO UPDATE SET
 			position_ms = CASE
 				WHEN COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
@@ -977,6 +989,31 @@ const (
 			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
 			updated_at = now()
 		RETURNING user_id, item_id, watched, position_ms, play_count, favorite, last_played_at`
+
+	// pgLockContainerRollupsSQL serializes concurrent READ COMMITTED rollup
+	// transactions for the same (user_id, container_id) in strict ascending
+	// container_id order before running pgRefreshContainerRollupsSQL so each
+	// waiter acquires a fresh statement snapshot after the prior tx commits.
+	pgLockContainerRollupsSQL = `
+		WITH ordered AS MATERIALIZED (
+			SELECT DISTINCT container_id
+			FROM (
+				SELECT co.parent_id AS container_id
+				FROM catalog_orderings co
+				WHERE co.item_id = ANY($2::bigint[])
+				  AND co.parent_id IS NOT NULL
+				UNION
+				SELECT co.series_id AS container_id
+				FROM catalog_orderings co
+				WHERE co.item_id = ANY($2::bigint[])
+				  AND co.series_id IS NOT NULL
+			) raw_c
+			ORDER BY container_id ASC
+		)
+		SELECT pg_advisory_xact_lock(
+			hashtextextended('goby_ucs:' || $1::bigint::text || ':' || container_id::text, 0)
+		)
+		FROM ordered`
 
 	pgRefreshContainerRollupsSQL = `
 		WITH affected_containers AS (
@@ -1140,19 +1177,45 @@ func scanItemState(row pgx.Row) (ItemState, error) {
 	return st, nil
 }
 
+func nullableUTC(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}
+
 func (p *PGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
 	if len(states) == 0 {
 		return nil
 	}
-	userIDs := make([]int64, len(states))
-	itemIDs := make([]int64, len(states))
-	watched := make([]bool, len(states))
-	posMS := make([]int64, len(states))
-	playCounts := make([]int32, len(states))
-	favorites := make([]bool, len(states))
-	lastPlayed := make([]*time.Time, len(states))
+	// Sort deterministically by (user_id ASC, item_id ASC) to prevent 40P01 deadlocks.
+	ordered := slices.Clone(states)
+	slices.SortFunc(ordered, func(a, b ItemState) int {
+		if a.UserID != b.UserID {
+			if a.UserID < b.UserID {
+				return -1
+			}
+			return 1
+		}
+		if a.ItemID < b.ItemID {
+			return -1
+		}
+		if a.ItemID > b.ItemID {
+			return 1
+		}
+		return 0
+	})
+
+	userIDs := make([]int64, len(ordered))
+	itemIDs := make([]int64, len(ordered))
+	watched := make([]bool, len(ordered))
+	posMS := make([]int64, len(ordered))
+	playCounts := make([]int32, len(ordered))
+	favorites := make([]bool, len(ordered))
+	lastPlayed := make([]*time.Time, len(ordered))
 	itemsByUser := make(map[int64][]int64)
-	for i, st := range states {
+	for i, st := range ordered {
 		userIDs[i] = st.UserID
 		itemIDs[i] = st.ItemID
 		watched[i] = st.Watched
@@ -1248,10 +1311,7 @@ func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelt
 }
 
 func (p *PGStore) SetFavoriteState(ctx context.Context, userID, itemID int64, favorite bool, updatedAt time.Time) (ItemState, error) {
-	if updatedAt.IsZero() {
-		updatedAt = time.Now().UTC()
-	}
-	return scanItemState(p.pool.QueryRow(ctx, pgSetFavoriteStateSQL, userID, itemID, favorite, updatedAt.UTC()))
+	return scanItemState(p.pool.QueryRow(ctx, pgSetFavoriteStateSQL, userID, itemID, favorite, nullableUTC(updatedAt)))
 }
 
 type pgExecer interface {
@@ -1262,13 +1322,17 @@ func refreshContainerRollupsExec(ctx context.Context, exec pgExecer, userID int6
 	if userID <= 0 || len(itemIDs) == 0 {
 		return nil
 	}
+	if _, err := exec.Exec(ctx, pgLockContainerRollupsSQL, userID, itemIDs); err != nil {
+		return err
+	}
 	_, err := exec.Exec(ctx, pgRefreshContainerRollupsSQL, userID, itemIDs)
 	return err
 }
 
 // RefreshUserContainerStateTx recomputes and upserts all ancestor container rollups
 // (parent_id and series_id across every ordering scheme) for (userID, itemIDs)
-// inside an existing PostgreSQL transaction.
+// inside an existing PostgreSQL transaction, acquiring deterministic
+// per-(user_id, container_id) advisory transaction locks first.
 func RefreshUserContainerStateTx(ctx context.Context, tx pgx.Tx, userID int64, itemIDs []int64) error {
 	if tx == nil || userID <= 0 || len(itemIDs) == 0 {
 		return nil
@@ -1278,12 +1342,20 @@ func RefreshUserContainerStateTx(ctx context.Context, tx pgx.Tx, userID int64, i
 
 // RefreshContainerRollups recomputes and upserts all ancestor container rollups
 // (parent_id and series_id across every ordering scheme) for (userID, itemIDs)
-// in a single set-based CTE statement.
+// inside a transaction protected by deterministic advisory locks.
 func (p *PGStore) RefreshContainerRollups(ctx context.Context, userID int64, itemIDs []int64) error {
-	if p == nil || p.pool == nil {
+	if p == nil || p.pool == nil || userID <= 0 || len(itemIDs) == 0 {
 		return nil
 	}
-	return refreshContainerRollupsExec(ctx, p.pool, userID, itemIDs)
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := refreshContainerRollupsExec(ctx, tx, userID, itemIDs); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // RecordPlaybackEvent appends a playback lifecycle or watch-state event into
@@ -1308,9 +1380,6 @@ func (p *PGStore) RecordPlaybackEvent(ctx context.Context, ev PlaybackEvent) err
 }
 
 func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error) {
-	if updatedAt.IsZero() {
-		updatedAt = time.Now().UTC()
-	}
 	sqlStmt := pgSetWatchedFalseSQL
 	eventKind := "unwatched"
 	if watched {
@@ -1324,7 +1393,7 @@ func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, wat
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	st, err := scanItemState(tx.QueryRow(ctx, sqlStmt, userID, itemID, updatedAt.UTC()))
+	st, err := scanItemState(tx.QueryRow(ctx, sqlStmt, userID, itemID, nullableUTC(updatedAt)))
 	if err != nil {
 		return ItemState{}, err
 	}
@@ -1346,9 +1415,6 @@ func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, wat
 }
 
 func (p *PGStore) RecordStoppedState(ctx context.Context, userID, itemID, positionMS, durationMS int64, updatedAt time.Time) (ItemState, error) {
-	if updatedAt.IsZero() {
-		updatedAt = time.Now().UTC()
-	}
 	pos := max(positionMS, 0)
 	completed := durationMS > 0 && pos*100 >= durationMS*90
 
@@ -1358,11 +1424,12 @@ func (p *PGStore) RecordStoppedState(ctx context.Context, userID, itemID, positi
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	tsArg := nullableUTC(updatedAt)
 	var st ItemState
 	if completed {
-		st, err = scanItemState(tx.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, updatedAt.UTC()))
+		st, err = scanItemState(tx.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, tsArg))
 	} else {
-		st, err = scanItemState(tx.QueryRow(ctx, pgRecordStoppedProgressSQL, userID, itemID, pos, updatedAt.UTC()))
+		st, err = scanItemState(tx.QueryRow(ctx, pgRecordStoppedProgressSQL, userID, itemID, pos, tsArg))
 	}
 	if err != nil {
 		return ItemState{}, err

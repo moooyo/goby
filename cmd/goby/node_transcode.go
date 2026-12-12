@@ -23,6 +23,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -71,6 +72,7 @@ type schedulerTranscodeAdapter struct {
 var (
 	_ mediaplane.TranscodeProvider            = (*schedulerTranscodeAdapter)(nil)
 	_ mediaplane.ProgressiveTranscodeProvider = (*schedulerTranscodeAdapter)(nil)
+	_ mediaplane.MediaFrameTranscodeProvider  = (*schedulerTranscodeAdapter)(nil)
 )
 
 // CachesSegments reports that compute.Scheduler already writes emitted segments
@@ -120,6 +122,28 @@ func (a *schedulerTranscodeAdapter) StreamSegment(
 	return a.streamSegmentLocal(ctx, req, writeChunk)
 }
 
+func (a *schedulerTranscodeAdapter) StreamSegmentFrames(
+	ctx context.Context,
+	req mediaplane.TranscodeRequest,
+	writePart func(hdr mediaframe.Header, payload []byte) error,
+) (bool, error) {
+	if a.scheduler == nil {
+		return false, mediaplane.ErrNoTranscoder
+	}
+	if a.computeRouter != nil && a.computeRouter.ring != nil && a.computeRouter.auth != nil && !isForwardedComputeHop(ctx) {
+		ownerKey := computeOwnerKey(req.Asset.AssetID, req.Asset.MediaRevision, req.ProfileHash, req.Track)
+		owners := a.computeRouter.ring.OwnersForKey(ownerKey, 2)
+		selfURL := a.computeRouter.ring.SelfURL()
+		if len(owners) > 0 && owners[0] != "" && owners[0] != selfURL {
+			return a.computeRouter.RouteOrLocalStream(ctx, req, func(chunk []byte) error {
+				return writePart(mediaframe.Header{}, chunk)
+			})
+		}
+		a.computeRouter.localTotal.Add(1)
+	}
+	return a.streamSegmentFramesLocal(ctx, req, writePart)
+}
+
 func (a *schedulerTranscodeAdapter) ensureSegmentLocal(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
 	if a.scheduler == nil {
 		return nil, mediaplane.ErrNoTranscoder
@@ -154,6 +178,25 @@ func (a *schedulerTranscodeAdapter) streamSegmentLocal(
 	return fromCache, nil
 }
 
+func (a *schedulerTranscodeAdapter) streamSegmentFramesLocal(
+	ctx context.Context,
+	req mediaplane.TranscodeRequest,
+	writePart func(hdr mediaframe.Header, payload []byte) error,
+) (bool, error) {
+	if a.scheduler == nil {
+		return false, mediaplane.ErrNoTranscoder
+	}
+	segReq, err := a.buildSegmentRequest(ctx, req)
+	if err != nil {
+		return false, err
+	}
+	fromCache, _, err := a.scheduler.StreamSegmentFrames(ctx, segReq, writePart)
+	if err != nil {
+		return fromCache, mapComputeError(err)
+	}
+	return fromCache, nil
+}
+
 func mapComputeError(err error) error {
 	switch {
 	case errors.Is(err, compute.ErrPoolBusy):
@@ -170,9 +213,22 @@ func mapComputeError(err error) error {
 }
 
 func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req mediaplane.TranscodeRequest) (compute.SegmentRequest, error) {
-	inputPath, err := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
-	if err != nil {
-		return compute.SegmentRequest{}, err
+	var (
+		inputPath     string
+		openLocalFile func(context.Context) (*os.File, error)
+	)
+	if posix, ok := req.Backend.(*storage.POSIXBackend); ok && posix != nil {
+		// Validate path confinement via os.Root Stat and open read-only *os.File
+		// handles directly inside os.Root on dispatch (eliminating ConfinedPath
+		// symlink TOCTOU windows).
+		if _, err := posix.Stat(ctx, req.Asset.RelPath); err != nil {
+			return compute.SegmentRequest{}, err
+		}
+		relPath := req.Asset.RelPath
+		openLocalFile = func(openCtx context.Context) (*os.File, error) {
+			f, _, err := openConfinedLocalFile(openCtx, posix, relPath)
+			return f, err
+		}
 	}
 	totalDurMS := req.Asset.DurationMS
 	if req.Claims.SegmentEndMS > req.Claims.SegmentStartMS {
@@ -191,6 +247,7 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 		TotalDurationMS: totalDurMS,
 		Mode:            req.Mode,
 		SegmentSchedule: req.SegmentSchedule,
+		OpenLocalFile:   openLocalFile,
 	}
 
 	// Mint a short-lived internal read-only HTTP Range URL when InternalURL is
@@ -603,13 +660,18 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 	if a.warmPool == nil || !a.warmPool.Enabled() {
 		return errors.New("transcode: resident Rust media engine pool is not configured for progressive streaming")
 	}
-	inputPath, err := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
-	if err != nil {
+	var (
+		inputReader io.ReadCloser
+		inputMode   string
+		inputPath   string
+	)
+	if f, ok, err := openConfinedLocalFile(ctx, req.Backend, req.Asset.RelPath); err != nil {
 		return err
-	}
-	var stdin io.ReadCloser
-	inputMode := "local_file"
-	if inputPath == "" {
+	} else if ok {
+		defer func() { _ = f.Close() }()
+		inputReader = f
+		inputMode = "fd"
+	} else {
 		if req.Backend == nil {
 			return mediaplane.ErrAssetNotFound
 		}
@@ -618,7 +680,7 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 			return err
 		}
 		defer func() { _ = rc.Close() }()
-		stdin = rc
+		inputReader = rc
 		inputMode = compute.InputModeDemuxStream
 	}
 
@@ -679,7 +741,7 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 	}
 
 	wroteHeader := false
-	return a.warmPool.RunJob(ctx, payload, stdin, func(outR io.Reader) (bool, error) {
+	return a.warmPool.RunJob(ctx, payload, inputReader, func(outR io.Reader) (bool, error) {
 		buf := make([]byte, 32<<10)
 		for {
 			n, rerr := outR.Read(buf)
@@ -809,6 +871,26 @@ func canonicalBitmapSubtitleCodec(codec string) string {
 	default:
 		return ""
 	}
+}
+
+// openConfinedLocalFile opens a read-only *os.File directly inside the storage
+// backend's os.Root (when backed by POSIXBackend / storage.SeekableOpener) so
+// goby-gpu-helper receives the descriptor via SCM_RIGHTS with zero symlink TOCTOU.
+func openConfinedLocalFile(ctx context.Context, backend storage.Backend, relPath string) (*os.File, bool, error) {
+	so, ok := backend.(storage.SeekableOpener)
+	if !ok || so == nil {
+		return nil, false, nil
+	}
+	rsc, _, err := so.OpenSeekable(ctx, relPath)
+	if err != nil {
+		return nil, false, err
+	}
+	f, isFile := rsc.(*os.File)
+	if !isFile || f == nil {
+		_ = rsc.Close()
+		return nil, false, nil
+	}
+	return f, true, nil
 }
 
 func resolvePOSIXInputPath(backend storage.Backend, relPath string) (string, error) {

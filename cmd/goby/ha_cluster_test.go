@@ -32,9 +32,11 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 	"golang.org/x/crypto/bcrypt"
@@ -1027,6 +1029,289 @@ func TestHomogeneousDistributedJobClaiming(t *testing.T) {
 	}
 	if nodeAClaims.Load() == 0 || nodeBClaims.Load() == 0 {
 		t.Logf("note: claims distribution nodeA=%d nodeB=%d (both nodes active, zero duplicates)", nodeAClaims.Load(), nodeBClaims.Load())
+	}
+}
+
+type memSecurityKeyStore struct {
+	mu    sync.RWMutex
+	rings map[string]PersistedKeyRing
+}
+
+func newMemSecurityKeyStore() *memSecurityKeyStore {
+	return &memSecurityKeyStore{rings: make(map[string]PersistedKeyRing)}
+}
+
+func (s *memSecurityKeyStore) EnsureSchema(context.Context) error { return nil }
+
+func (s *memSecurityKeyStore) LoadKeyRing(_ context.Context, kind string) (PersistedKeyRing, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.rings[kind]
+	if !ok {
+		return PersistedKeyRing{}, false, nil
+	}
+	r.ActiveKey = append([]byte(nil), r.ActiveKey...)
+	r.PreviousKey = append([]byte(nil), r.PreviousKey...)
+	return r, true, nil
+}
+
+func (s *memSecurityKeyStore) SaveKeyRing(_ context.Context, ring PersistedKeyRing) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.rings[ring.Kind]; ok && ring.ActiveEpoch < cur.ActiveEpoch {
+		return nil
+	}
+	cp := ring
+	cp.ActiveKey = append([]byte(nil), ring.ActiveKey...)
+	cp.PreviousKey = append([]byte(nil), ring.PreviousKey...)
+	cp.UpdatedAt = time.Now().UTC()
+	s.rings[ring.Kind] = cp
+	return nil
+}
+
+type haTestLeaseStore struct {
+	mu     sync.Mutex
+	leases map[string]cluster.PeerLease
+}
+
+func newHATestLeaseStore() *haTestLeaseStore {
+	return &haTestLeaseStore{leases: make(map[string]cluster.PeerLease)}
+}
+
+func (s *haTestLeaseStore) UpsertLease(_ context.Context, nodeID, internalURL string, ttl time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	s.leases[nodeID] = cluster.PeerLease{
+		NodeID:          nodeID,
+		InternalURL:     cluster.NormalizePeerURL(internalURL),
+		LastHeartbeatAt: now,
+		LeaseUntil:      now.Add(ttl),
+	}
+	return nil
+}
+
+func (s *haTestLeaseStore) ListActivePeers(_ context.Context) ([]cluster.PeerLease, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	var out []cluster.PeerLease
+	for _, l := range s.leases {
+		if l.LeaseUntil.After(now) {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+func (s *haTestLeaseStore) DeleteLease(_ context.Context, nodeID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.leases, nodeID)
+	return nil
+}
+
+func TestHAClusterAtomicKeyRotationAcrossNodes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	keyStore := newMemSecurityKeyStore()
+	sharedBus := bus.NewMemoryBus("shared-bus")
+	defer func() { _ = sharedBus.Close() }()
+
+	idRepo := identity.NewMemoryRepository()
+	psStore := playstate.NewMemoryStore()
+	metaRepo := metadata.NewMemoryRepository()
+	catStore := newMemCatalogStore(psStore, metaRepo)
+
+	epoch1TicketSecret := "epoch1-ticket-secret-material-32bytes-aaa!"
+	epoch2TicketSecret := "epoch2-ticket-secret-material-32bytes-bbb!"
+	epoch1WorkerSecret := "epoch1-worker-secret-material-32bytes-ccc!"
+	epoch2WorkerSecret := "epoch2-worker-secret-material-32bytes-ddd!"
+
+	newClusterNode := func(nodeID string) *Node {
+		t.Helper()
+		n, err := NewNode(Config{
+			NodeID:             nodeID,
+			EnableEmby:         false,
+			TicketSecret:       epoch1TicketSecret,
+			WorkerSharedSecret: epoch1WorkerSecret,
+			SegCacheMaxMB:      16,
+			CQRSMaxMB:          16,
+		}, Dependencies{
+			Bus:            sharedBus,
+			KeyRingStore:   keyStore,
+			IdentityRepo:   idRepo,
+			IdentityOpts:   []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},
+			CatalogRepo:    catStore,
+			PlaystateStore: psStore,
+			MetadataRepo:   metaRepo,
+			IngestRepo:     catStore,
+			JobQueue:       jobs.NewMemoryQueue(),
+			AssetResolver:  catStore,
+		})
+		if err != nil {
+			t.Fatalf("NewNode(%s): %v", nodeID, err)
+		}
+		return n
+	}
+
+	nodeA := newClusterNode("node-a")
+	nodeB := newClusterNode("node-b")
+	if _, err := nodeA.Identity().CreateUser(ctx, identity.CreateUserInput{
+		Username: "admin",
+		Password: "admin-password",
+		Role:     identity.RoleAdmin,
+	}); err != nil {
+		t.Fatalf("CreateUser admin: %v", err)
+	}
+	if err := nodeA.Start(ctx); err != nil {
+		t.Fatalf("nodeA.Start: %v", err)
+	}
+	defer func() { _ = nodeA.Close(context.Background()) }()
+	if err := nodeB.Start(ctx); err != nil {
+		t.Fatalf("nodeB.Start: %v", err)
+	}
+	defer func() { _ = nodeB.Close(context.Background()) }()
+
+	srvA := httptest.NewServer(nodeA.Handler())
+	defer srvA.Close()
+	client := newNoRedirectClient()
+
+	var adminLogin apiv1.LoginResponse
+	doJSON(t, client, http.MethodPost, srvA.URL+"/api/v1/auth/login", "", map[string]any{
+		"username":    "admin",
+		"password":    "admin-password",
+		"client_name": "Admin",
+		"device_id":   "adm-1",
+	}, http.StatusOK, &adminLogin)
+
+	now := time.Now().UTC()
+	baseClaims := ticket.Claims{
+		UserID:        1,
+		SessionID:     1,
+		AssetID:       77,
+		AuthGen:       1,
+		PolicyVersion: 1,
+		AllowedPrefix: "/media/v1/assets/77/",
+	}
+	// Mint an epoch 1 ticket on Node A before rotation.
+	tokEp1, _, err := nodeA.ticketSigner.Sign(baseClaims, now, time.Hour)
+	if err != nil {
+		t.Fatalf("Sign epoch1: %v", err)
+	}
+
+	// Rotate both ticket & worker keys on Node A via Admin API (overlap: epoch 2 + epoch 1).
+	var rotResp adminapi.RotateKeysResponse
+	doJSON(t, client, http.MethodPost, srvA.URL+"/admin/v1/security/rotate-keys", adminLogin.AccessToken, map[string]any{
+		"ticket_keys": fmt.Sprintf("2:%s,1:%s", epoch2TicketSecret, epoch1TicketSecret),
+		"worker_keys": fmt.Sprintf("2:%s,1:%s", epoch2WorkerSecret, epoch1WorkerSecret),
+	}, http.StatusOK, &rotResp)
+	if rotResp.TicketActiveEpoch != 2 || rotResp.TicketKeyCount != 2 || rotResp.WorkerActiveEpoch != 2 || rotResp.WorkerKeyCount != 2 {
+		t.Fatalf("unexpected rotate response: %+v", rotResp)
+	}
+
+	// Node B MUST have picked up epoch 2 automatically via bus.TopicKeyRotation + KeyRingStore!
+	waitUntil(t, 2*time.Second, func() bool {
+		tEp, tCnt := nodeB.ticketSigner.KeyRingStats()
+		wEp, wCnt := nodeB.workerAuth.KeyRingStats()
+		return tEp == 2 && tCnt == 2 && wEp == 2 && wCnt == 2
+	})
+
+	// Ticket signed by Node A under epoch 2 MUST verify cleanly on Node B, and epoch 1 overlap MUST still verify.
+	tokEp2, c2, err := nodeA.ticketSigner.Sign(baseClaims, now, time.Hour)
+	if err != nil || c2.KeyEpoch != 2 {
+		t.Fatalf("Sign epoch2 on Node A: epoch=%d err=%v", c2.KeyEpoch, err)
+	}
+	if _, err := nodeB.ticketSigner.VerifyPath(tokEp2, "/media/v1/assets/77/direct", now.Add(time.Minute)); err != nil {
+		t.Fatalf("Node B failed to verify Node A epoch-2 ticket: %v", err)
+	}
+	if _, err := nodeB.ticketSigner.VerifyPath(tokEp1, "/media/v1/assets/77/direct", now.Add(time.Minute)); err != nil {
+		t.Fatalf("Node B failed to verify epoch-1 overlap ticket: %v", err)
+	}
+
+	// Dropping epoch 1 on Node A propagates to Node B (same active_epoch=2, previous dropped).
+	doJSON(t, client, http.MethodPost, srvA.URL+"/admin/v1/security/rotate-keys", adminLogin.AccessToken, map[string]any{
+		"ticket_keys": fmt.Sprintf("2:%s", epoch2TicketSecret),
+	}, http.StatusOK, &rotResp)
+	waitUntil(t, 2*time.Second, func() bool {
+		tEp, tCnt := nodeB.ticketSigner.KeyRingStats()
+		return tEp == 2 && tCnt == 1
+	})
+	if _, err := nodeB.ticketSigner.VerifyPath(tokEp1, "/media/v1/assets/77/direct", now.Add(time.Minute)); !errors.Is(err, ticket.ErrUnknownEpoch) {
+		t.Fatalf("expected Node B to reject dropped epoch-1 ticket with ErrUnknownEpoch, got %v", err)
+	}
+	if _, err := nodeB.ticketSigner.VerifyPath(tokEp2, "/media/v1/assets/77/direct", now.Add(time.Minute)); err != nil {
+		t.Fatalf("expected Node B to still accept epoch-2 ticket, got %v", err)
+	}
+
+	// Cold-started Node C bootstrapped with old env epoch 1 loads epoch 2 from KeyRingStore at Start!
+	nodeC := newClusterNode("node-c")
+	if err := nodeC.Start(ctx); err != nil {
+		t.Fatalf("nodeC.Start: %v", err)
+	}
+	defer func() { _ = nodeC.Close(context.Background()) }()
+	if ep, _ := nodeC.ticketSigner.KeyRingStats(); ep != 2 {
+		t.Fatalf("cold Node C active ticket epoch = %d, want 2", ep)
+	}
+	if _, err := nodeC.ticketSigner.VerifyPath(tokEp2, "/media/v1/assets/77/direct", now.Add(time.Minute)); err != nil {
+		t.Fatalf("cold Node C failed to verify epoch-2 ticket: %v", err)
+	}
+}
+
+func TestHAClusterDuplicateInternalURLFailFast(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	leaseStore := newHATestLeaseStore()
+	sharedBus := bus.NewMemoryBus("dup-url-bus")
+	defer func() { _ = sharedBus.Close() }()
+
+	idRepo := identity.NewMemoryRepository()
+	psStore := playstate.NewMemoryStore()
+	metaRepo := metadata.NewMemoryRepository()
+	catStore := newMemCatalogStore(psStore, metaRepo)
+
+	workerSecret := "shared-worker-secret-for-dup-url-test-32b!"
+	makeNode := func(nodeID, internalURL string) *Node {
+		t.Helper()
+		n, err := NewNode(Config{
+			NodeID:             nodeID,
+			EnableEmby:         false,
+			TicketSecret:       testTicketSecret,
+			WorkerSharedSecret: workerSecret,
+			InternalURL:        internalURL,
+			SegCacheMaxMB:      16,
+			CQRSMaxMB:          16,
+		}, Dependencies{
+			Bus:               sharedBus,
+			ClusterLeaseStore: leaseStore,
+			IdentityRepo:      idRepo,
+			CatalogRepo:       catStore,
+			PlaystateStore:    psStore,
+			MetadataRepo:      metaRepo,
+			IngestRepo:        catStore,
+			JobQueue:          jobs.NewMemoryQueue(),
+			AssetResolver:     catStore,
+		})
+		if err != nil {
+			t.Fatalf("NewNode(%s): %v", nodeID, err)
+		}
+		return n
+	}
+
+	nodeA := makeNode("goby-1", "http://goby-dup:8096")
+	if err := nodeA.Start(ctx); err != nil {
+		t.Fatalf("nodeA.Start: %v", err)
+	}
+	defer func() { _ = nodeA.Close(context.Background()) }()
+
+	// Misconfigured Node B advertising the exact same GOBY_INTERNAL_URL must fail fast!
+	nodeB := makeNode("goby-2", "http://goby-dup:8096/")
+	err := nodeB.Start(ctx)
+	if !errors.Is(err, cluster.ErrDuplicateInternalURL) {
+		_ = nodeB.Close(context.Background())
+		t.Fatalf("nodeB.Start with duplicate GOBY_INTERNAL_URL = %v, want ErrDuplicateInternalURL", err)
 	}
 }
 

@@ -351,9 +351,30 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 		return MergeResult{}, nil, fmt.Errorf("catalog: merge item_entities: %w", err)
 	}
 
+	// 8.5. Collect all parent/series containers affected by target and sources
+	// BEFORE deleting sources so container_item_counts stays exact after merge.
+	affectedContainers, err := collectAffectedContainersTx(ctx, tx, allIDs)
+	if err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: collect merge affected containers: %w", err)
+	}
+	if ItemKind(target.kind).IsContainer() {
+		affectedContainers = append(affectedContainers, targetItemID)
+	}
+
 	// 9. Delete merged source catalog_items (cascades obsolete metadata, orderings, and old playstates).
 	if _, err := tx.Exec(ctx, `DELETE FROM catalog_items WHERE id = ANY($1::bigint[])`, dedupSources); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: delete merged source items: %w", err)
+	}
+
+	// 9.5. Refresh container_item_counts for all surviving affected containers.
+	survivingContainers := make([]int64, 0, len(affectedContainers))
+	for _, cid := range affectedContainers {
+		if _, wasDeleted := seenSrc[cid]; !wasDeleted && cid > 0 {
+			survivingContainers = append(survivingContainers, cid)
+		}
+	}
+	if err := refreshContainerItemCountsTx(ctx, tx, survivingContainers); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: refresh container_item_counts on merge: %w", err)
 	}
 
 	// 10. Refresh Go-maintained sparse user_container_state rollups for affected users.
@@ -581,6 +602,14 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 	}
 	sort.Slice(affectedUserIDs, func(i, j int) bool { return affectedUserIDs[i] < affectedUserIDs[j] })
 
+	splitContainers, err := collectAffectedContainersTx(ctx, tx, []int64{sourceItemID, newItemID})
+	if err != nil {
+		return SplitResult{}, fmt.Errorf("catalog: collect split affected containers: %w", err)
+	}
+	if err := refreshContainerItemCountsTx(ctx, tx, splitContainers); err != nil {
+		return SplitResult{}, fmt.Errorf("catalog: refresh container_item_counts on split: %w", err)
+	}
+
 	if err := refreshUserContainerStateTx(ctx, tx, affectedUserIDs, []int64{sourceItemID, newItemID}); err != nil {
 		return SplitResult{}, fmt.Errorf("catalog: refresh user_container_state on split: %w", err)
 	}
@@ -597,6 +626,128 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 		LibraryID:        libraryID,
 		AffectedUserIDs:  affectedUserIDs,
 	}, nil
+}
+
+func collectAffectedContainersTx(ctx context.Context, tx pgx.Tx, itemIDs []int64) ([]int64, error) {
+	if len(itemIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT DISTINCT container_id
+		FROM (
+			SELECT parent_id AS container_id
+			FROM catalog_orderings
+			WHERE item_id = ANY($1::bigint[]) AND parent_id IS NOT NULL
+			UNION
+			SELECT series_id AS container_id
+			FROM catalog_orderings
+			WHERE item_id = ANY($1::bigint[]) AND series_id IS NOT NULL
+		) c
+		ORDER BY container_id ASC`, itemIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []int64
+	for rows.Next() {
+		var cid int64
+		if err := rows.Scan(&cid); err != nil {
+			return nil, err
+		}
+		if cid > 0 {
+			ids = append(ids, cid)
+		}
+	}
+	return ids, rows.Err()
+}
+
+func refreshContainerItemCountsTx(ctx context.Context, tx pgx.Tx, rawContainerIDs []int64) error {
+	if len(rawContainerIDs) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(rawContainerIDs))
+	ids := make([]int64, 0, len(rawContainerIDs))
+	for _, id := range rawContainerIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	if _, err := tx.Exec(ctx, `
+		WITH ordered AS MATERIALIZED (
+			SELECT cid
+			FROM unnest($1::bigint[]) AS cid
+			ORDER BY cid ASC
+		)
+		SELECT pg_advisory_xact_lock(
+			hashtextextended('goby_container_counts:' || cid::text, 0)
+		)
+		FROM ordered`,
+		ids,
+	); err != nil {
+		return err
+	}
+
+	_, err := tx.Exec(ctx, `
+		WITH target_ids AS (
+			SELECT DISTINCT cid FROM unnest($1::bigint[]) AS cid
+		),
+		edges AS (
+			SELECT co.parent_id AS container_id, co.scheme, co.item_id
+			FROM catalog_orderings co
+			JOIN target_ids t ON t.cid = co.parent_id
+			JOIN catalog_items ci ON ci.id = co.item_id
+			WHERE ci.deleted_at IS NULL
+			  AND ci.kind IN ('movie', 'episode', 'track', 'other')
+			UNION
+			SELECT co.series_id AS container_id, co.scheme, co.item_id
+			FROM catalog_orderings co
+			JOIN target_ids t ON t.cid = co.series_id
+			JOIN catalog_items ci ON ci.id = co.item_id
+			WHERE ci.deleted_at IS NULL
+			  AND ci.kind IN ('movie', 'episode', 'track', 'other')
+		),
+		agg AS (
+			SELECT
+				e.container_id,
+				e.scheme,
+				COUNT(e.item_id)::integer AS total_count,
+				COALESCE(MAX(COALESCE(ci.parental_rating, 0)), 0)::smallint AS max_parental_rating
+			FROM edges e
+			JOIN catalog_items ci ON ci.id = e.item_id
+			GROUP BY e.container_id, e.scheme
+			ORDER BY e.container_id ASC, e.scheme ASC
+		),
+		prune_empty AS (
+			DELETE FROM container_item_counts cic
+			WHERE cic.container_id = ANY($1::bigint[])
+			  AND NOT EXISTS (
+				  SELECT 1
+				  FROM agg a
+				  WHERE a.container_id = cic.container_id
+				    AND a.scheme = cic.scheme
+			  )
+		)
+		INSERT INTO container_item_counts (container_id, scheme, total_count, max_parental_rating, updated_at)
+		SELECT container_id, scheme, total_count, max_parental_rating, now()
+		FROM agg
+		ON CONFLICT (container_id, scheme) DO UPDATE SET
+			total_count         = EXCLUDED.total_count,
+			max_parental_rating = EXCLUDED.max_parental_rating,
+			updated_at          = now()`,
+		ids,
+	)
+	return err
 }
 
 func refreshUserContainerStateTx(ctx context.Context, tx pgx.Tx, userIDs, itemIDs []int64) error {

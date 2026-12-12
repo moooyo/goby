@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -132,6 +133,8 @@ type TranscodeSpec struct {
 type InternalTranscodeParams struct {
 	SessionID     int64
 	UserID        int64
+	PolicyVersion int32
+	AuthGen       int64
 	AssetID       int64
 	MediaRevision int32
 	ProfileHash   string
@@ -188,6 +191,14 @@ type TranscodeProvider interface {
 // on cold transcode misses before the full deterministic segment completes.
 type ProgressiveTranscodeProvider interface {
 	StreamSegment(ctx context.Context, req TranscodeRequest, writeChunk func([]byte) error) (fromCache bool, err error)
+}
+
+// MediaFrameTranscodeProvider is optionally implemented by TranscodeProvider
+// adapters capable of streaming sub-segment CMAF parts paired with verbatim
+// mediaframe.v1 Header metadata (from live Rust/worker streams or cached
+// mediaframe.SegmentBundle entries).
+type MediaFrameTranscodeProvider interface {
+	StreamSegmentFrames(ctx context.Context, req TranscodeRequest, writePart func(hdr mediaframe.Header, payload []byte) error) (fromCache bool, err error)
 }
 
 // segmentCachingTranscoder is optionally implemented by TranscodeProvider

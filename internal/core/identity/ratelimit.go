@@ -15,6 +15,7 @@ const (
 	defaultLoginMaxFailuresPerIP   = 30
 	defaultLoginIPFailureWindow    = 5 * time.Minute
 	defaultLoginMaxEntriesPerShard = 1024
+	defaultLoginInFlightTTL        = 2 * time.Second
 	loginRateLimitShards           = 16
 )
 
@@ -50,6 +51,12 @@ type LoginRateLimiterConfig struct {
 	// When empty, only r.RemoteAddr is used.
 	TrustedProxies []string
 
+	// InFlightTTL bounds how long an in-flight attempt reservation held between
+	// Allow/BeginAttempt and RecordFailure/RecordSuccess/EndAttempt remains active
+	// (preventing concurrent bcrypt TOCTOU burst bypasses while auto-expiring if
+	// a caller only probes Allow). Defaults to 2 seconds when <= 0.
+	InFlightTTL time.Duration
+
 	// Now overrides the clock for deterministic unit tests.
 	Now func() time.Time
 }
@@ -68,7 +75,10 @@ func DefaultLoginRateLimiterConfig() LoginRateLimiterConfig {
 }
 
 type rlEntry struct {
-	timestamps []int64 // UnixNano timestamps, monotonically non-decreasing
+	timestamps []int64 // UnixNano failure timestamps, monotonically non-decreasing
+	inFlight   []int64 // UnixNano short-TTL in-flight attempt reservation timestamps
+	limit      int
+	windowNS   int64
 	lastTouch  int64
 	ringPos    int
 }
@@ -88,6 +98,7 @@ type LoginRateLimiter struct {
 	failureWindow      time.Duration
 	maxFailuresPerIP   int
 	ipFailureWindow    time.Duration
+	inFlightTTL        time.Duration
 	maxEntriesPerShard int
 	trustedProxies     []netip.Prefix
 	now                func() time.Time
@@ -108,6 +119,9 @@ func NewLoginRateLimiter(cfg LoginRateLimiterConfig) *LoginRateLimiter {
 	if cfg.IPFailureWindow <= 0 {
 		cfg.IPFailureWindow = defaultLoginIPFailureWindow
 	}
+	if cfg.InFlightTTL <= 0 {
+		cfg.InFlightTTL = defaultLoginInFlightTTL
+	}
 	if cfg.MaxEntriesPerShard <= 0 {
 		cfg.MaxEntriesPerShard = defaultLoginMaxEntriesPerShard
 	}
@@ -121,6 +135,7 @@ func NewLoginRateLimiter(cfg LoginRateLimiterConfig) *LoginRateLimiter {
 		failureWindow:      cfg.FailureWindow,
 		maxFailuresPerIP:   cfg.MaxFailuresPerIP,
 		ipFailureWindow:    cfg.IPFailureWindow,
+		inFlightTTL:        cfg.InFlightTTL,
 		maxEntriesPerShard: cfg.MaxEntriesPerShard,
 		trustedProxies:     parseTrustedProxyPrefixes(cfg.TrustedProxies),
 		now:                nowFn,
@@ -133,31 +148,66 @@ func NewLoginRateLimiter(cfg LoginRateLimiterConfig) *LoginRateLimiter {
 }
 
 // Allow checks whether an authentication attempt from clientIP for username is
-// currently permitted. When denied, retryAfter indicates how long the caller
-// should wait before retrying.
+// currently permitted and reserves a short-TTL in-flight attempt slot to prevent
+// concurrent bcrypt TOCTOU burst bypasses. The reserved slot is consumed by
+// RecordFailure, RecordSuccess, or EndAttempt (or auto-expires after InFlightTTL).
+// When denied, retryAfter indicates how long the caller should wait before retrying.
 func (l *LoginRateLimiter) Allow(clientIP, username string) (bool, time.Duration) {
+	return l.BeginAttempt(clientIP, username)
+}
+
+// BeginAttempt atomically checks the sliding-window limits and reserves an
+// in-flight attempt slot for (clientIP, username) and clientIP so parallel
+// requests cannot bypass the limit before bcrypt verification finishes.
+func (l *LoginRateLimiter) BeginAttempt(clientIP, username string) (bool, time.Duration) {
 	if l == nil || l.disabled {
 		return true, 0
 	}
-	now := l.now().UTC()
-	nowNS := now.UnixNano()
+	nowNS := l.now().UTC().UnixNano()
 	ip := normalizeClientIP(clientIP)
 	user := strings.ToLower(strings.TrimSpace(username))
 
+	reservedIP := false
 	if ip != "" {
-		if ok, retry := l.checkKey("i:"+ip, nowNS, l.maxFailuresPerIP, l.ipFailureWindow); !ok {
+		ok, retry := l.checkAndReserveKey("i:"+ip, nowNS, l.maxFailuresPerIP, l.ipFailureWindow)
+		if !ok {
 			return false, retry
 		}
+		reservedIP = true
 	}
 	if ip != "" || user != "" {
-		if ok, retry := l.checkKey("p:"+ip+"\x00"+user, nowNS, l.maxFailuresPerPair, l.failureWindow); !ok {
+		ok, retry := l.checkAndReserveKey("p:"+ip+"\x00"+user, nowNS, l.maxFailuresPerPair, l.failureWindow)
+		if !ok {
+			if reservedIP {
+				l.releaseInFlightKey("i:"+ip, nowNS)
+			}
 			return false, retry
 		}
 	}
 	return true, 0
 }
 
-// RecordFailure records a failed authentication attempt for (clientIP, username).
+// EndAttempt releases an in-flight attempt reservation without recording a
+// failure or clearing prior failures (for example on request cancellation or
+// internal error before password verification completes).
+func (l *LoginRateLimiter) EndAttempt(clientIP, username string) {
+	if l == nil || l.disabled {
+		return
+	}
+	nowNS := l.now().UTC().UnixNano()
+	ip := normalizeClientIP(clientIP)
+	user := strings.ToLower(strings.TrimSpace(username))
+
+	if ip != "" {
+		l.releaseInFlightKey("i:"+ip, nowNS)
+	}
+	if ip != "" || user != "" {
+		l.releaseInFlightKey("p:"+ip+"\x00"+user, nowNS)
+	}
+}
+
+// RecordFailure records a failed authentication attempt for (clientIP, username)
+// and consumes one pending in-flight reservation if present.
 func (l *LoginRateLimiter) RecordFailure(clientIP, username string) {
 	if l == nil || l.disabled {
 		return
@@ -167,21 +217,25 @@ func (l *LoginRateLimiter) RecordFailure(clientIP, username string) {
 	user := strings.ToLower(strings.TrimSpace(username))
 
 	if ip != "" {
-		l.recordKey("i:"+ip, nowNS, l.ipFailureWindow)
+		l.recordKey("i:"+ip, nowNS, l.maxFailuresPerIP, l.ipFailureWindow)
 	}
 	if ip != "" || user != "" {
-		l.recordKey("p:"+ip+"\x00"+user, nowNS, l.failureWindow)
+		l.recordKey("p:"+ip+"\x00"+user, nowNS, l.maxFailuresPerPair, l.failureWindow)
 	}
 }
 
 // RecordSuccess clears the per-(clientIP, username) failure window after a
-// successful authentication.
+// successful authentication and releases one in-flight reservation on clientIP.
 func (l *LoginRateLimiter) RecordSuccess(clientIP, username string) {
 	if l == nil || l.disabled {
 		return
 	}
+	nowNS := l.now().UTC().UnixNano()
 	ip := normalizeClientIP(clientIP)
 	user := strings.ToLower(strings.TrimSpace(username))
+	if ip != "" {
+		l.releaseInFlightKey("i:"+ip, nowNS)
+	}
 	if ip == "" && user == "" {
 		return
 	}
@@ -197,7 +251,7 @@ func (l *LoginRateLimiter) RecordSuccess(clientIP, username string) {
 	sh.mu.Unlock()
 }
 
-func (l *LoginRateLimiter) checkKey(key string, nowNS int64, limit int, window time.Duration) (bool, time.Duration) {
+func (l *LoginRateLimiter) checkAndReserveKey(key string, nowNS int64, limit int, window time.Duration) (bool, time.Duration) {
 	if limit <= 0 || window <= 0 {
 		return true, 0
 	}
@@ -205,48 +259,84 @@ func (l *LoginRateLimiter) checkKey(key string, nowNS int64, limit int, window t
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 
+	cutoff := nowNS - window.Nanoseconds()
+	inFlightCutoff := nowNS - l.inFlightTTL.Nanoseconds()
+
 	ent, ok := sh.entries[key]
-	if !ok {
+	if ok {
+		ent.timestamps = pruneTimestamps(ent.timestamps, cutoff)
+		ent.inFlight = pruneTimestamps(ent.inFlight, inFlightCutoff)
+		ent.limit = limit
+		ent.windowNS = window.Nanoseconds()
+
+		if len(ent.timestamps)+len(ent.inFlight) >= limit {
+			var retryNS int64
+			if len(ent.timestamps) >= limit {
+				retryNS = (ent.timestamps[0] + window.Nanoseconds()) - nowNS
+			} else if len(ent.inFlight) > 0 {
+				retryNS = (ent.inFlight[0] + l.inFlightTTL.Nanoseconds()) - nowNS
+			}
+			if retryNS < int64(time.Second) {
+				retryNS = int64(time.Second)
+			}
+			return false, time.Duration(retryNS)
+		}
+		ent.inFlight = append(ent.inFlight, nowNS)
+		ent.lastTouch = nowNS
 		return true, 0
 	}
-	cutoff := nowNS - window.Nanoseconds()
-	ent.timestamps = pruneTimestamps(ent.timestamps, cutoff)
-	if len(ent.timestamps) == 0 {
+
+	slot := l.allocateSlotLocked(sh, nowNS)
+	sh.ring[slot] = key
+	sh.entries[key] = &rlEntry{
+		inFlight:  []int64{nowNS},
+		limit:     limit,
+		windowNS:  window.Nanoseconds(),
+		lastTouch: nowNS,
+		ringPos:   slot,
+	}
+	return true, 0
+}
+
+func (l *LoginRateLimiter) releaseInFlightKey(key string, nowNS int64) {
+	sh := &l.shards[rlShardIndex(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+
+	ent, ok := sh.entries[key]
+	if !ok {
+		return
+	}
+	ent.inFlight = pruneTimestamps(ent.inFlight, nowNS-l.inFlightTTL.Nanoseconds())
+	if len(ent.inFlight) > 0 {
+		ent.inFlight = ent.inFlight[:len(ent.inFlight)-1]
+	}
+	if ent.windowNS > 0 {
+		ent.timestamps = pruneTimestamps(ent.timestamps, nowNS-ent.windowNS)
+	}
+	if len(ent.timestamps) == 0 && len(ent.inFlight) == 0 {
 		if ent.ringPos >= 0 && ent.ringPos < len(sh.ring) && sh.ring[ent.ringPos] == key {
 			sh.ring[ent.ringPos] = ""
 		}
 		delete(sh.entries, key)
-		return true, 0
 	}
-	if len(ent.timestamps) < limit {
-		return true, 0
-	}
-	oldest := ent.timestamps[0]
-	retryNS := (oldest + window.Nanoseconds()) - nowNS
-	if retryNS < int64(time.Second) {
-		retryNS = int64(time.Second)
-	}
-	return false, time.Duration(retryNS)
 }
 
-func (l *LoginRateLimiter) recordKey(key string, nowNS int64, window time.Duration) {
+func (l *LoginRateLimiter) recordKey(key string, nowNS int64, limit int, window time.Duration) {
 	sh := &l.shards[rlShardIndex(key)]
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 
 	cutoff := nowNS - window.Nanoseconds()
+	inFlightCutoff := nowNS - l.inFlightTTL.Nanoseconds()
 	ent, ok := sh.entries[key]
 	if !ok {
-		slot := sh.head
-		if old := sh.ring[slot]; old != "" {
-			if oldEnt, exists := sh.entries[old]; exists && oldEnt.ringPos == slot {
-				delete(sh.entries, old)
-			}
-		}
+		slot := l.allocateSlotLocked(sh, nowNS)
 		sh.ring[slot] = key
-		sh.head = (slot + 1) % len(sh.ring)
 		ent = &rlEntry{
 			timestamps: []int64{nowNS},
+			limit:      limit,
+			windowNS:   window.Nanoseconds(),
 			lastTouch:  nowNS,
 			ringPos:    slot,
 		}
@@ -254,8 +344,66 @@ func (l *LoginRateLimiter) recordKey(key string, nowNS int64, window time.Durati
 		return
 	}
 	ent.timestamps = pruneTimestamps(ent.timestamps, cutoff)
+	ent.inFlight = pruneTimestamps(ent.inFlight, inFlightCutoff)
+	if len(ent.inFlight) > 0 {
+		ent.inFlight = ent.inFlight[:len(ent.inFlight)-1]
+	}
 	ent.timestamps = append(ent.timestamps, nowNS)
+	ent.limit = limit
+	ent.windowNS = window.Nanoseconds()
 	ent.lastTouch = nowNS
+}
+
+// allocateSlotLocked selects a ring slot to insert a new key, preferring:
+//  1. an empty or stale slot,
+//  2. an expired entry (zero active failures and zero active in-flight attempts),
+//  3. a non-locked-out entry (active failures < limit),
+//  4. only falling back to evicting an active lockout if every slot in the shard
+//     is actively locked out.
+func (l *LoginRateLimiter) allocateSlotLocked(sh *rlShard, nowNS int64) int {
+	n := len(sh.ring)
+	inFlightCutoff := nowNS - l.inFlightTTL.Nanoseconds()
+	firstNonLocked := -1
+
+	for offset := 0; offset < n; offset++ {
+		idx := (sh.head + offset) % n
+		oldKey := sh.ring[idx]
+		if oldKey == "" {
+			sh.head = (idx + 1) % n
+			return idx
+		}
+		oldEnt, exists := sh.entries[oldKey]
+		if !exists || oldEnt.ringPos != idx {
+			sh.ring[idx] = ""
+			sh.head = (idx + 1) % n
+			return idx
+		}
+		if oldEnt.windowNS > 0 {
+			oldEnt.timestamps = pruneTimestamps(oldEnt.timestamps, nowNS-oldEnt.windowNS)
+		}
+		oldEnt.inFlight = pruneTimestamps(oldEnt.inFlight, inFlightCutoff)
+		if len(oldEnt.timestamps) == 0 && len(oldEnt.inFlight) == 0 {
+			delete(sh.entries, oldKey)
+			sh.ring[idx] = ""
+			sh.head = (idx + 1) % n
+			return idx
+		}
+		if firstNonLocked < 0 && (oldEnt.limit <= 0 || len(oldEnt.timestamps) < oldEnt.limit) {
+			firstNonLocked = idx
+		}
+	}
+
+	chosen := sh.head
+	if firstNonLocked >= 0 {
+		chosen = firstNonLocked
+	}
+	if oldKey := sh.ring[chosen]; oldKey != "" {
+		if oldEnt, exists := sh.entries[oldKey]; exists && oldEnt.ringPos == chosen {
+			delete(sh.entries, oldKey)
+		}
+	}
+	sh.head = (chosen + 1) % n
+	return chosen
 }
 
 func pruneTimestamps(ts []int64, cutoff int64) []int64 {

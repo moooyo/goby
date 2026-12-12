@@ -868,4 +868,89 @@ func TestPeerStoreDeletePrefixInvalidatesRemotePeers(t *testing.T) {
 	}
 }
 
+func TestPeerStorePrimary404FallsBackToSecondaryOwner(t *testing.T) {
+	ctx := context.Background()
+	auth := newTestAuthenticator(t, "0123456789abcdef0123456789abcdef-secondary-404-secret")
+
+	localA, _ := NewRingStore(4<<20, "")
+	localB, _ := NewRingStore(4<<20, "")
+	localC, _ := NewRingStore(4<<20, "")
+
+	var peerA, peerB, peerC *PeerStore
+	var hitsA, hitsC atomic.Int64
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitsA.Add(1)
+		peerA.ServeInternalSegment(w, r)
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerB.ServeInternalSegment(w, r)
+	}))
+	defer srvB.Close()
+
+	srvC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitsC.Add(1)
+		peerC.ServeInternalSegment(w, r)
+	}))
+	defer srvC.Close()
+
+	peers := []string{srvA.URL, srvB.URL, srvC.URL}
+	var err error
+	peerA, err = NewPeerStore(localA, PeerConfig{SelfURL: srvA.URL, PeerURLs: peers, Auth: auth, NodeID: "node-a"})
+	if err != nil {
+		t.Fatalf("NewPeerStore A: %v", err)
+	}
+	peerB, err = NewPeerStore(localB, PeerConfig{SelfURL: srvB.URL, PeerURLs: peers, Auth: auth, NodeID: "node-b", BreakerThreshold: 2})
+	if err != nil {
+		t.Fatalf("NewPeerStore B: %v", err)
+	}
+	peerC, err = NewPeerStore(localC, PeerConfig{SelfURL: srvC.URL, PeerURLs: peers, Auth: auth, NodeID: "node-c"})
+	if err != nil {
+		t.Fatalf("NewPeerStore C: %v", err)
+	}
+
+	// Locate a stream whose clockwise owners are [primary=srvA, secondary=srvC].
+	var targetKey SegmentKey
+	found := false
+	for assetID := int64(1); assetID < 10000; assetID++ {
+		cand := SegmentKey{AssetID: assetID, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+		owners := peerB.ring.OwnersForKey(StreamOwnerKey(cand), 2)
+		if len(owners) == 2 && owners[0] == srvA.URL && owners[1] == srvC.URL {
+			targetKey = cand
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("failed to find stream with primary=srvA and secondary=srvC")
+	}
+
+	// Simulate a ring join where newly added primary A is cold (returns 404)
+	// while previous owner C (now clockwise secondary) still holds the warm segment.
+	want := []byte("warm-segment-held-by-secondary-owner")
+	if err := localC.Put(ctx, targetKey, want); err != nil {
+		t.Fatalf("localC.Put: %v", err)
+	}
+
+	got, err := peerB.Get(ctx, targetKey)
+	if err != nil {
+		t.Fatalf("peerB.Get primary-404 -> secondary-hit failed: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got payload %q, want %q", string(got), string(want))
+	}
+	if hitsA.Load() != 1 || hitsC.Load() != 1 {
+		t.Fatalf("expected 1 hit on primary A (404) and 1 hit on secondary C (200), got A=%d C=%d", hitsA.Load(), hitsC.Load())
+	}
+	if peerB.Stats().PeerHits != 1 {
+		t.Fatalf("PeerHits = %d, want 1", peerB.Stats().PeerHits)
+	}
+	// Primary A returned 404 (normal cache miss), so its circuit breaker must stay closed.
+	if allowed, isProbe := peerB.ring.Allow(srvA.URL); !allowed || isProbe {
+		t.Fatalf("primary A circuit should remain closed after 404, got allowed=%v isProbe=%v", allowed, isProbe)
+	}
+}
+
 

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,27 @@ import (
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/search"
 )
+
+const (
+	// SearchOutboxOpUpsertItem reindexes an item (or removes it if soft-deleted/missing).
+	SearchOutboxOpUpsertItem int16 = 1
+	// SearchOutboxOpDeleteItem removes an item tombstone from Tantivy.
+	SearchOutboxOpDeleteItem int16 = 2
+	// SearchOutboxOpDeleteLibrary deletes all documents for library_id from Tantivy.
+	SearchOutboxOpDeleteLibrary int16 = 3
+	// SearchOutboxOpReindexLibrary clears and re-streams all active items of library_id.
+	SearchOutboxOpReindexLibrary int16 = 4
+
+	coldRebuildCommitTimeout = 120 * time.Second
+)
+
+// SearchOutboxEntry represents one transactional mutation recorded in search_outbox.
+type SearchOutboxEntry struct {
+	Seq       int64
+	Op        int16
+	ItemID    int64
+	LibraryID int64
+}
 
 // SearchEngine is the protocol-neutral search and multi-facet grid boundary.
 // Implementations store and return static ItemSummary projections directly so
@@ -32,10 +54,19 @@ type SearchEngine interface {
 	QueryGrid(ctx context.Context, q search.GridQuery) ([]search.Summary, int, error)
 }
 
-// SearchStore extends Repository with monotonic search_seq delta export,
-// zero-catalog-JOIN user state overlay, and sparse watched/favorite ID sets.
+type restartAwareSearchEngine interface {
+	SetOnRestart(fn func())
+}
+
+// SearchStore extends Repository with MVCC-safe search_outbox delta export,
+// keyset cold-build streaming, zero-catalog-JOIN user state overlay, and sparse
+// watched/favorite ID sets.
 type SearchStore interface {
-	FetchSearchDeltaAfterSeq(ctx context.Context, afterSeq int64, limit int) (docs []search.Document, deletedIDs []int64, maxSeq int64, totalRows int, err error)
+	SafeSearchOutboxWatermark(ctx context.Context) (int64, error)
+	FetchSearchOutboxAfterSeq(ctx context.Context, afterSeq int64, limit int) ([]SearchOutboxEntry, error)
+	FetchSearchDocsByItemIDs(ctx context.Context, itemIDs []int64) (docs []search.Document, missingIDs []int64, err error)
+	FetchSearchDocsPage(ctx context.Context, libraryID int64, afterItemID int64, limit int) (docs []search.Document, maxItemID int64, err error)
+	ListActiveSearchLibraryIDs(ctx context.Context) ([]int64, error)
 	LoadUserStatesForSummaries(ctx context.Context, userID int64, items []ItemSummary) error
 	FetchUserWatchedItemIDs(ctx context.Context, userID int64, libraryIDs []int64) ([]int64, error)
 	FetchUserFavoriteItemIDs(ctx context.Context, userID int64, libraryIDs []int64) ([]int64, error)
@@ -331,9 +362,9 @@ func intersectIDs(a, b []int64) []int64 {
 }
 
 // SearchSyncer keeps a node-local Tantivy SearchEngine synchronized with
-// PostgreSQL 17 using the monotonic catalog_items.search_seq cursor persisted
-// on disk (<IndexDir>/sync.seq). Cold starts catch up from seq 0; restarts
-// resume in milliseconds; periodic full rebuilds are eliminated completely.
+// PostgreSQL 17 using the transactional search_outbox table guarded by the
+// pg_snapshot_xmin(pg_current_snapshot()) MVCC visibility fence, with the
+// committed outbox cursor persisted on disk (<IndexDir>/sync.seq).
 type SearchSyncer struct {
 	store    SearchStore
 	engine   SearchEngine
@@ -344,14 +375,22 @@ type SearchSyncer struct {
 	batchSize    int
 	pollInterval time.Duration
 
-	mu          sync.Mutex
-	lastSeq     int64
-	deletedLibs map[int64]struct{}
-	wakeCh      chan struct{}
+	syncMu sync.Mutex // serializes CatchUp / FullRebuild executions
 
-	cancel context.CancelFunc
-	unsub  func()
-	wg     sync.WaitGroup
+	mu              sync.Mutex
+	lastSeq         int64
+	initialized     bool
+	verifyLibs      bool
+	restarted       bool
+	deletedLibs     map[int64]struct{}
+	knownLibs       map[int64]struct{}
+	wakeCh          chan struct{}
+	immediateWakeCh chan struct{}
+
+	cancel     context.CancelFunc
+	unsubDelta func()
+	unsubEpoch func()
+	wg         sync.WaitGroup
 }
 
 // SearchSyncerConfig configures SearchSyncer debounce, batch size, and fallback cursor poll.
@@ -362,7 +401,7 @@ type SearchSyncerConfig struct {
 	Logger       *slog.Logger
 }
 
-// NewSearchSyncer constructs a cursor-based SearchSyncer.
+// NewSearchSyncer constructs a transactional search_outbox SearchSyncer.
 func NewSearchSyncer(store SearchStore, engine SearchEngine, eventBus bus.Bus, cfg SearchSyncerConfig) *SearchSyncer {
 	if cfg.Debounce <= 0 {
 		cfg.Debounce = 100 * time.Millisecond
@@ -378,15 +417,17 @@ func NewSearchSyncer(store SearchStore, engine SearchEngine, eventBus bus.Bus, c
 		logger = slog.Default()
 	}
 	return &SearchSyncer{
-		store:        store,
-		engine:       engine,
-		eventBus:     eventBus,
-		logger:       logger,
-		debounce:     cfg.Debounce,
-		batchSize:    cfg.BatchSize,
-		pollInterval: cfg.PollInterval,
-		deletedLibs:  make(map[int64]struct{}),
-		wakeCh:       make(chan struct{}, 1),
+		store:           store,
+		engine:          engine,
+		eventBus:        eventBus,
+		logger:          logger,
+		debounce:        cfg.Debounce,
+		batchSize:       cfg.BatchSize,
+		pollInterval:    cfg.PollInterval,
+		deletedLibs:     make(map[int64]struct{}),
+		knownLibs:       make(map[int64]struct{}),
+		wakeCh:          make(chan struct{}, 1),
+		immediateWakeCh: make(chan struct{}, 1),
 	}
 }
 
@@ -398,24 +439,24 @@ func (sy *SearchSyncer) seqFilePath() string {
 	return filepath.Join(dir, "sync.seq")
 }
 
-func (sy *SearchSyncer) loadPersistedSeq(ctx context.Context) int64 {
+func (sy *SearchSyncer) loadPersistedSeq(ctx context.Context) (int64, bool) {
 	path := sy.seqFilePath()
 	if path == "" {
-		return 0
+		return 0, false
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	v, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
 	if err != nil || v <= 0 {
-		return 0
+		return 0, false
 	}
 	// If the local index was wiped/recreated (e.g. schema upgrade), reset cursor to 0.
 	if st, err := sy.engine.Stats(ctx); err == nil && st.DocCount == 0 {
-		return 0
+		return 0, false
 	}
-	return v
+	return v, true
 }
 
 func (sy *SearchSyncer) persistSeq(seq int64) {
@@ -430,26 +471,126 @@ func (sy *SearchSyncer) persistSeq(seq int64) {
 	}
 }
 
-// LastSeq returns the highest search_seq committed into Tantivy.
+// LastSeq returns the highest search_outbox.seq committed into Tantivy.
 func (sy *SearchSyncer) LastSeq() int64 {
 	sy.mu.Lock()
 	defer sy.mu.Unlock()
 	return sy.lastSeq
 }
 
-// CatchUp incrementally applies all PostgreSQL changes with search_seq > lastSeq,
-// commits once, persists the new cursor, and marks the engine ready.
+func (sy *SearchSyncer) commitWithTimeout(ctx context.Context, timeout time.Duration) error {
+	if timeout <= 0 {
+		return sy.engine.Commit(ctx)
+	}
+	commitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return sy.engine.Commit(commitCtx)
+}
+
+func (sy *SearchSyncer) recordKnownLibs(ids ...int64) {
+	sy.mu.Lock()
+	for _, id := range ids {
+		if id > 0 {
+			sy.knownLibs[id] = struct{}{}
+		}
+	}
+	sy.mu.Unlock()
+}
+
+func (sy *SearchSyncer) removeKnownLib(id int64) {
+	sy.mu.Lock()
+	delete(sy.knownLibs, id)
+	sy.mu.Unlock()
+}
+
+// CatchUp synchronizes Tantivy with PostgreSQL. On cold start (uninitialized),
+// it snapshots the safe search_outbox watermark BEFORE streaming all active
+// catalog_items keyset-paginated so concurrent transactions are never skipped.
+// On warm incremental sync, it drains search_outbox strictly behind
+// pg_snapshot_xmin(pg_current_snapshot()).
 func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
+	sy.syncMu.Lock()
+	defer sy.syncMu.Unlock()
+
 	sy.mu.Lock()
 	delLibs := make([]int64, 0, len(sy.deletedLibs))
 	for id := range sy.deletedLibs {
 		delLibs = append(delLibs, id)
 	}
-	clear(sy.deletedLibs)
 	curSeq := sy.lastSeq
+	initialized := sy.initialized
+	verifyLibs := sy.verifyLibs
+	restarted := sy.restarted
 	sy.mu.Unlock()
 
+	// If goby-search restarted with an empty index (e.g. in-RAM mode or wiped dir),
+	// force a clean cold rebuild from watermark + keyset scan.
+	if restarted && initialized {
+		if st, stErr := sy.engine.Stats(ctx); stErr == nil && st.DocCount == 0 && curSeq > 0 {
+			initialized = false
+			curSeq = 0
+		}
+	}
+
 	dirty := false
+	needsLongCommit := false
+
+	// Cold build: snapshot the safe MVCC watermark FIRST, then stream active catalog_items.
+	if !initialized {
+		watermark, err := sy.store.SafeSearchOutboxWatermark(ctx)
+		if err != nil {
+			return applied, err
+		}
+		activeLibs, err := sy.store.ListActiveSearchLibraryIDs(ctx)
+		if err != nil {
+			return applied, err
+		}
+
+		var afterItemID int64
+		for {
+			docs, maxItemID, err := sy.store.FetchSearchDocsPage(ctx, 0, afterItemID, sy.batchSize)
+			if err != nil {
+				return applied, err
+			}
+			if len(docs) == 0 {
+				break
+			}
+			if err := sy.engine.UpsertBatch(ctx, docs, false); err != nil {
+				return applied, err
+			}
+			dirty = true
+			needsLongCommit = true
+			applied += len(docs)
+			afterItemID = maxItemID
+			if len(docs) < sy.batchSize {
+				break
+			}
+		}
+
+		if dirty {
+			if err := sy.commitWithTimeout(ctx, coldRebuildCommitTimeout); err != nil {
+				return applied, err
+			}
+			dirty = false
+			needsLongCommit = false
+		}
+
+		curSeq = watermark
+		initialized = true
+		sy.mu.Lock()
+		sy.lastSeq = curSeq
+		sy.initialized = true
+		sy.restarted = false
+		sy.knownLibs = make(map[int64]struct{}, len(activeLibs))
+		for _, id := range activeLibs {
+			sy.knownLibs[id] = struct{}{}
+		}
+		sy.mu.Unlock()
+		sy.persistSeq(curSeq)
+	}
+
+	// Delete explicitly notified libraries (do NOT clear sy.deletedLibs until Commit succeeds!).
+	sort.Slice(delLibs, func(i, j int) bool { return delLibs[i] < delLibs[j] })
 	for _, libID := range delLibs {
 		if err := sy.engine.DeleteLibrary(ctx, libID, false); err != nil {
 			return applied, err
@@ -457,67 +598,243 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 		dirty = true
 	}
 
-	for {
-		docs, deletedIDs, maxSeq, totalRows, err := sy.store.FetchSearchDeltaAfterSeq(ctx, curSeq, sy.batchSize)
+	// Verify active libraries against PG on TopicEpochReset (prevents ghost libraries).
+	var verifiedActiveLibs []int64
+	if verifyLibs {
+		activeLibs, err := sy.store.ListActiveSearchLibraryIDs(ctx)
 		if err != nil {
 			return applied, err
 		}
-		if totalRows == 0 {
+		verifiedActiveLibs = activeLibs
+		activeSet := make(map[int64]struct{}, len(activeLibs))
+		for _, id := range activeLibs {
+			activeSet[id] = struct{}{}
+		}
+		sy.mu.Lock()
+		var ghostLibs []int64
+		for id := range sy.knownLibs {
+			if _, ok := activeSet[id]; !ok {
+				ghostLibs = append(ghostLibs, id)
+			}
+		}
+		sy.mu.Unlock()
+		sort.Slice(ghostLibs, func(i, j int) bool { return ghostLibs[i] < ghostLibs[j] })
+		for _, ghostID := range ghostLibs {
+			if err := sy.engine.DeleteLibrary(ctx, ghostID, false); err != nil {
+				return applied, err
+			}
+			dirty = true
+		}
+	}
+
+	// Incremental drain of search_outbox strictly behind pg_snapshot_xmin().
+	for {
+		entries, err := sy.store.FetchSearchOutboxAfterSeq(ctx, curSeq, sy.batchSize)
+		if err != nil {
+			return applied, err
+		}
+		if len(entries) == 0 {
 			break
 		}
-		if len(deletedIDs) > 0 {
-			if err := sy.engine.DeleteItems(ctx, deletedIDs, false); err != nil {
-				return applied, err
-			}
+
+		batchDirty, batchLongCommit, err := sy.applyOutboxBatch(ctx, entries)
+		if err != nil {
+			return applied, err
+		}
+		if batchDirty {
 			dirty = true
 		}
-		if len(docs) > 0 {
-			if err := sy.engine.UpsertBatch(ctx, docs, false); err != nil {
-				return applied, err
-			}
-			dirty = true
+		if batchLongCommit {
+			needsLongCommit = true
 		}
-		applied += totalRows
-		curSeq = maxSeq
-		if totalRows < sy.batchSize {
+		applied += len(entries)
+		curSeq = entries[len(entries)-1].Seq
+		if len(entries) < sy.batchSize {
 			break
 		}
 	}
 
 	if dirty {
-		if err := sy.engine.Commit(ctx); err != nil {
-			return applied, err
+		var commitErr error
+		if needsLongCommit {
+			commitErr = sy.commitWithTimeout(ctx, coldRebuildCommitTimeout)
+		} else {
+			commitErr = sy.engine.Commit(ctx)
+		}
+		if commitErr != nil {
+			return applied, commitErr
 		}
 	}
 
 	sy.mu.Lock()
 	sy.lastSeq = curSeq
+	sy.initialized = true
+	sy.restarted = false
+	for _, libID := range delLibs {
+		delete(sy.deletedLibs, libID)
+		delete(sy.knownLibs, libID)
+	}
+	if verifyLibs {
+		sy.verifyLibs = false
+		sy.knownLibs = make(map[int64]struct{}, len(verifiedActiveLibs))
+		for _, id := range verifiedActiveLibs {
+			sy.knownLibs[id] = struct{}{}
+		}
+	}
 	sy.mu.Unlock()
+
 	sy.persistSeq(curSeq)
 	sy.engine.SetReady(true)
 	return applied, nil
 }
 
-// FullRebuild wipes Tantivy and rebuilds cleanly from search_seq = 0.
+func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, entries []SearchOutboxEntry) (dirty bool, longCommit bool, err error) {
+	pendingItems := make(map[int64]int16)
+
+	flushItems := func() error {
+		if len(pendingItems) == 0 {
+			return nil
+		}
+		var upsertIDs, deleteIDs []int64
+		for id, op := range pendingItems {
+			if id <= 0 {
+				continue
+			}
+			if op == SearchOutboxOpDeleteItem {
+				deleteIDs = append(deleteIDs, id)
+			} else {
+				upsertIDs = append(upsertIDs, id)
+			}
+		}
+		clear(pendingItems)
+
+		if len(upsertIDs) > 0 {
+			sort.Slice(upsertIDs, func(i, j int) bool { return upsertIDs[i] < upsertIDs[j] })
+			docs, missingIDs, err := sy.store.FetchSearchDocsByItemIDs(ctx, upsertIDs)
+			if err != nil {
+				return err
+			}
+			if len(missingIDs) > 0 {
+				deleteIDs = append(deleteIDs, missingIDs...)
+			}
+			if len(docs) > 0 {
+				if err := sy.engine.UpsertBatch(ctx, docs, false); err != nil {
+					return err
+				}
+				for i := range docs {
+					sy.recordKnownLibs(docs[i].LibraryID)
+				}
+				dirty = true
+			}
+		}
+		if len(deleteIDs) > 0 {
+			sort.Slice(deleteIDs, func(i, j int) bool { return deleteIDs[i] < deleteIDs[j] })
+			if err := sy.engine.DeleteItems(ctx, deleteIDs, false); err != nil {
+				return err
+			}
+			dirty = true
+		}
+		return nil
+	}
+
+	for _, e := range entries {
+		switch e.Op {
+		case SearchOutboxOpUpsertItem, SearchOutboxOpDeleteItem:
+			if e.ItemID > 0 {
+				pendingItems[e.ItemID] = e.Op
+			}
+		case SearchOutboxOpDeleteLibrary:
+			if err := flushItems(); err != nil {
+				return dirty, longCommit, err
+			}
+			if e.LibraryID > 0 {
+				if err := sy.engine.DeleteLibrary(ctx, e.LibraryID, false); err != nil {
+					return dirty, longCommit, err
+				}
+				sy.removeKnownLib(e.LibraryID)
+				dirty = true
+			}
+		case SearchOutboxOpReindexLibrary:
+			if err := flushItems(); err != nil {
+				return dirty, longCommit, err
+			}
+			if e.LibraryID > 0 {
+				if err := sy.engine.DeleteLibrary(ctx, e.LibraryID, false); err != nil {
+					return dirty, longCommit, err
+				}
+				dirty = true
+				longCommit = true
+				var afterID int64
+				for {
+					docs, maxID, err := sy.store.FetchSearchDocsPage(ctx, e.LibraryID, afterID, sy.batchSize)
+					if err != nil {
+						return dirty, longCommit, err
+					}
+					if len(docs) == 0 {
+						break
+					}
+					if err := sy.engine.UpsertBatch(ctx, docs, false); err != nil {
+						return dirty, longCommit, err
+					}
+					sy.recordKnownLibs(e.LibraryID)
+					afterID = maxID
+					if len(docs) < sy.batchSize {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	if err := flushItems(); err != nil {
+		return dirty, longCommit, err
+	}
+	return dirty, longCommit, nil
+}
+
+// FullRebuild wipes Tantivy and rebuilds cleanly from a fresh MVCC watermark.
 func (sy *SearchSyncer) FullRebuild(ctx context.Context) (int, error) {
+	sy.syncMu.Lock()
 	if err := sy.engine.Reset(ctx); err != nil {
+		sy.syncMu.Unlock()
 		return 0, err
 	}
 	sy.mu.Lock()
 	sy.lastSeq = 0
+	sy.initialized = false
 	sy.mu.Unlock()
 	sy.persistSeq(0)
+	sy.syncMu.Unlock()
+
 	return sy.CatchUp(ctx)
 }
 
-// Start resumes from the persisted search_seq cursor, subscribes to TopicCatalogDelta
-// for low-latency wakeups, and polls the lightweight O(1) cursor index as a safety net.
+func (sy *SearchSyncer) signalImmediateWake() {
+	select {
+	case sy.immediateWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// Start resumes from the persisted outbox cursor, subscribes to TopicCatalogDelta
+// and TopicEpochReset for low-latency wakeups and ghost-library reconciliation,
+// hooks subprocess restart notifications, and polls as a safety net.
 func (sy *SearchSyncer) Start(parentCtx context.Context) {
 	ctx, cancel := context.WithCancel(parentCtx)
 	sy.cancel = cancel
 
+	if ra, ok := sy.engine.(restartAwareSearchEngine); ok {
+		ra.SetOnRestart(func() {
+			sy.mu.Lock()
+			sy.restarted = true
+			sy.verifyLibs = true
+			sy.mu.Unlock()
+			sy.signalImmediateWake()
+		})
+	}
+
 	if sy.eventBus != nil {
-		sy.unsub = sy.eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+		sy.unsubDelta = sy.eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
 			var payload struct {
 				LibraryID int64 `json:"library_id"`
 				Deleted   bool  `json:"deleted"`
@@ -525,9 +842,6 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 			}
 			if len(ev.Payload) > 0 {
 				_ = json.Unmarshal(ev.Payload, &payload)
-			}
-			if payload.AssetOnly {
-				return
 			}
 			if payload.Deleted && payload.LibraryID > 0 {
 				sy.mu.Lock()
@@ -539,14 +853,24 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 			default:
 			}
 		})
+		sy.unsubEpoch = sy.eventBus.Subscribe(bus.TopicEpochReset, func(_ context.Context, _ bus.Event) {
+			sy.mu.Lock()
+			sy.verifyLibs = true
+			sy.mu.Unlock()
+			sy.signalImmediateWake()
+		})
 	}
 
 	sy.wg.Add(1)
 	go func() {
 		defer sy.wg.Done()
-		resumed := sy.loadPersistedSeq(ctx)
+		resumed, hasPersisted := sy.loadPersistedSeq(ctx)
 		sy.mu.Lock()
 		sy.lastSeq = resumed
+		sy.initialized = hasPersisted
+		if hasPersisted {
+			sy.verifyLibs = true
+		}
 		sy.mu.Unlock()
 
 		if n, err := sy.CatchUp(ctx); err != nil {
@@ -564,12 +888,18 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
+			case <-sy.immediateWakeCh:
+				if _, err := sy.CatchUp(ctx); err != nil && ctx.Err() == nil {
+					sy.logger.Warn("tantivy immediate catch-up failed", "err", err)
+				}
 			case <-sy.wakeCh:
 				timer := time.NewTimer(sy.debounce)
 				select {
 				case <-ctx.Done():
 					timer.Stop()
 					return
+				case <-sy.immediateWakeCh:
+					timer.Stop()
 				case <-timer.C:
 				}
 				if _, err := sy.CatchUp(ctx); err != nil && ctx.Err() == nil {
@@ -589,8 +919,14 @@ func (sy *SearchSyncer) Close() {
 	if sy == nil {
 		return
 	}
-	if sy.unsub != nil {
-		sy.unsub()
+	if ra, ok := sy.engine.(restartAwareSearchEngine); ok {
+		ra.SetOnRestart(nil)
+	}
+	if sy.unsubDelta != nil {
+		sy.unsubDelta()
+	}
+	if sy.unsubEpoch != nil {
+		sy.unsubEpoch()
 	}
 	if sy.cancel != nil {
 		sy.cancel()

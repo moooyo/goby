@@ -807,3 +807,78 @@ func TestReidentifyItemHTTPProviderArtworkSafetyAndPersistence(t *testing.T) {
 		t.Fatalf("persisted HTTPProvider poster bytes mismatch")
 	}
 }
+
+func TestMetadataProviderAndTMDBSSRFGuards(t *testing.T) {
+	// 1. ParseProviderSpecs and NewHTTPProvider reject cloud IMDS and private IPs.
+	for _, badURL := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"http://[::ffff:169.254.169.254]/latest/meta-data",
+		"http://10.0.0.5:8080",
+		"http://192.168.1.20:8080",
+		"http://0.0.0.0:8080",
+	} {
+		if _, err := ParseProviderSpecs("evil=" + badURL); err == nil {
+			t.Errorf("ParseProviderSpecs(%q) succeeded, want SSRF error", badURL)
+		}
+		if _, err := NewHTTPProvider(HTTPProviderConfig{Name: "evil", BaseURL: badURL}); err == nil {
+			t.Errorf("NewHTTPProvider(%q) succeeded, want SSRF error", badURL)
+		}
+	}
+
+	// 2. NewTMDBScraper rejects IMDS and private IPs for BaseURL and ImageBaseURL.
+	for _, badURL := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"http://10.1.2.3:8080",
+	} {
+		if _, err := NewTMDBScraper(TMDBConfig{APIKey: "test-key", BaseURL: badURL}); err == nil {
+			t.Errorf("NewTMDBScraper(BaseURL=%q) succeeded, want SSRF error", badURL)
+		}
+		if _, err := NewTMDBScraper(TMDBConfig{APIKey: "test-key", ImageBaseURL: badURL}); err == nil {
+			t.Errorf("NewTMDBScraper(ImageBaseURL=%q) succeeded, want SSRF error", badURL)
+		}
+	}
+
+	// 3. HTTPProvider.FetchWithArtwork refuses IMDS and private artwork URLs even
+	// when the provider BaseURL itself is a local loopback test server.
+	validPNG := append(append([]byte(nil), pngMagic...), []byte("safe-poster")...)
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/metadata":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"format":       metacodec.FormatTag,
+				"version":      metacodec.FormatVersion,
+				"kind":         metacodec.KindMovie,
+				"title":        "SSRF Guard Test",
+				"release_year": 2025,
+				"artwork_urls": map[string]string{
+					"poster":   srvURL + "/ok.png",
+					"imds":     "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+					"imds_v6":  "http://[::ffff:169.254.169.254]/latest/meta-data/",
+					"lan_priv": "http://10.0.0.1/internal.png",
+					"cgnat":    "http://100.64.0.1/internal.png",
+				},
+			})
+		case "/ok.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(validPNG)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	hp, err := NewHTTPProvider(HTTPProviderConfig{Name: "ssrf", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewHTTPProvider: %v", err)
+	}
+	_, art, err := hp.FetchWithArtwork(context.Background(), ProviderMetadataRequest{ExternalID: "1"})
+	if err != nil {
+		t.Fatalf("FetchWithArtwork: %v", err)
+	}
+	if len(art) != 1 || !bytes.Equal(art["poster"], validPNG) {
+		t.Fatalf("expected only safe poster artwork, got keys=%v", art)
+	}
+}

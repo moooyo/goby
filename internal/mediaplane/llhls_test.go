@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -567,5 +568,90 @@ func TestLLHLSPartDurationParses250msFirstChunk(t *testing.T) {
 	}
 	if snap.parts[1].durationMS != 500 || snap.parts[1].independent {
 		t.Fatalf("unexpected part 1 meta: %+v", snap.parts[1])
+	}
+}
+
+func TestLLHLSDerivesPartsDirectlyFromSegmentBundleWithoutMOOFReparsing(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "movie.mkv"), []byte("dummy"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixStore, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixStore.Close() }()
+
+	segStore, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+
+	// Intentionally use opaque non-ISO-BMFF payloads so splitMOOFMDATParts could
+	// NEVER split or parse durations — proving LL-HLS reads SegmentBundle PartMeta directly!
+	p0 := []byte("opaque-bundle-part-0")
+	p1 := []byte("opaque-bundle-part-1")
+	var bb mediaframe.BundleBuilder
+	bb.AddPart(mediaframe.Header{
+		Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR,
+		SegIndex: 0, PartIndex: 0, StartUS: 0, DurationUS: 250_000,
+	}, p0)
+	bb.AddPart(mediaframe.Header{
+		Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagFinalPart,
+		SegIndex: 0, PartIndex: 1, StartUS: 250_000, DurationUS: 500_000,
+	}, p1)
+	if err := segStore.Put(context.Background(), segcache.SegmentKey{
+		AssetID: 955, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: 0,
+	}, bb.Build()); err != nil {
+		t.Fatalf("segStore.Put(bundle): %v", err)
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets:  map[int64]AssetMeta{955: {AssetID: 955, RelPath: "movie.mkv", Container: "mkv", DurationMS: 4_000, MediaRevision: 1}},
+			backend: posixStore,
+		},
+		Segments:       segStore,
+		GridDurationMS: 4_000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID: 1, SessionID: 1, AssetID: 955, MediaRevision: 1, AllowTranscode: true,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	// 1. LL-HLS playlist derives #EXT-X-PART directly from SegmentBundle PartMeta.
+	plRec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(plRec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/955/transcode/1080p-h264/video/main.m3u8?ll=1&ticket="+tok, nil))
+	if plRec.Code != http.StatusOK {
+		t.Fatalf("playlist status = %d", plRec.Code)
+	}
+	plBody := plRec.Body.String()
+	want0 := fmt.Sprintf(`#EXT-X-PART:DURATION=0.250,URI="seg/0.0.m4s?ticket=%s",INDEPENDENT=YES`, tok)
+	want1 := fmt.Sprintf(`#EXT-X-PART:DURATION=0.500,URI="seg/0.1.m4s?ticket=%s"`, tok)
+	if !strings.Contains(plBody, want0) || !strings.Contains(plBody, want1) || strings.Contains(plBody, want1+",INDEPENDENT=YES") {
+		t.Fatalf("unexpected LL-HLS playlist from SegmentBundle:\n%s", plBody)
+	}
+
+	// 2. Part endpoints serve zero-copy slices directly from the cached SegmentBundle.
+	for idx, want := range [][]byte{p0, p1} {
+		rec := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/media/v1/assets/955/transcode/1080p-h264/seg/0.%d.m4s?ticket=%s", idx, tok), nil))
+		if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), want) {
+			t.Fatalf("part %d = (%d, %q), want (200, %q)", idx, rec.Code, rec.Body.Bytes(), want)
+		}
+	}
+
+	// 3. Full segment endpoint strips the SegmentBundle header via mediaframe.RawPayload.
+	fullRec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(fullRec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/955/transcode/1080p-h264/video/seg/0.m4s?ticket="+tok, nil))
+	wantFull := append(append([]byte(nil), p0...), p1...)
+	if fullRec.Code != http.StatusOK || !bytes.Equal(fullRec.Body.Bytes(), wantFull) {
+		t.Fatalf("full seg/0.m4s = (%d, %q), want (200, %q)", fullRec.Code, fullRec.Body.Bytes(), wantFull)
 	}
 }

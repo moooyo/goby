@@ -22,6 +22,7 @@ import (
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
@@ -618,8 +619,9 @@ func validateWindowJob(job workerwire.WindowJobHeader) error {
 }
 
 // runCMAFPipeline consumes structured 32-byte mediaframe.v1 output directly from
-// goby-gpu-helper (zero fMP4 box re-parsing), encoding each emitted chunk as a
-// workerwire.SegmentFrame up to job.WindowSegments completed segments.
+// goby-gpu-helper (zero fMP4 box re-parsing), encoding each emitted media part
+// as a workerwire.SegmentFrame carrying FlagMediaFrame + [32B Header][payload]
+// so verbatim part metadata flows end-to-end up to job.WindowSegments segments.
 func runCMAFPipeline(r io.Reader, job workerwire.WindowJobHeader, emit FrameEmitter) (windowReached bool, streamErr error) {
 	opts := compute.MediaFrameConsumeOptions{
 		MaxSegments:    job.WindowSegments,
@@ -635,15 +637,26 @@ func runCMAFPipeline(r io.Reader, job workerwire.WindowJobHeader, emit FrameEmit
 		}
 	}
 
-	return compute.ConsumeMediaFrameStream(r, opts, func(segIndex int, data []byte, isFinal bool) error {
+	return compute.ConsumeMediaFrameStreamParts(r, opts, func(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool) error {
 		var flags uint8
-		if segIndex >= 0 && !isFinal {
-			flags = workerwire.FlagPartialChunk
+		frameData := data
+		if segIndex >= 0 && hdr.Type == mediaframe.TypePart {
+			if !isFinal {
+				flags |= workerwire.FlagPartialChunk
+			}
+			encoded, err := mediaframe.EncodeFrameBytes(hdr, data)
+			if err != nil {
+				return err
+			}
+			flags |= workerwire.FlagMediaFrame
+			frameData = encoded
+		} else if segIndex >= 0 && !isFinal {
+			flags |= workerwire.FlagPartialChunk
 		}
 		return emit(workerwire.SegmentFrame{
 			Index: int32(segIndex),
 			Flags: flags,
-			Data:  data,
+			Data:  frameData,
 		})
 	})
 }

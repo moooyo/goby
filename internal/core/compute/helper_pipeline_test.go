@@ -2,13 +2,25 @@ package compute
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
+	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
 func TestBuildHelperPayloadDefaultsToMediaFrameV1(t *testing.T) {
@@ -116,5 +128,407 @@ func TestConsumeHelperOutputMediaFrameChunkedAndCoalesced(t *testing.T) {
 	_, err = ConsumeMediaFrameStream(&errBuf, MediaFrameConsumeOptions{Chunked: true}, func(int, []byte, bool) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "encode_failed") {
 		t.Fatalf("expected encode_failed error, got %v", err)
+	}
+}
+
+func TestRemoteWorkerVerbatimMediaFramePassthroughAndSegmentBundle(t *testing.T) {
+	auth, err := workerwire.NewAuthenticator([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, time.Minute)
+
+	p0 := []byte("moof0-mdat0-idr")
+	p1 := []byte("moof1-mdat1-steady")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("INIT")})
+		f0, _ := mediaframe.EncodeFrameBytes(mediaframe.Header{
+			Type:       mediaframe.TypePart,
+			Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR,
+			SegIndex:   3,
+			PartIndex:  0,
+			StartUS:    12_000_000,
+			DurationUS: 240_000,
+		}, p0)
+		f1, _ := mediaframe.EncodeFrameBytes(mediaframe.Header{
+			Type:       mediaframe.TypePart,
+			Flags:      mediaframe.FlagVideo | mediaframe.FlagFinalPart,
+			SegIndex:   3,
+			PartIndex:  1,
+			StartUS:    12_240_000,
+			DurationUS: 510_000,
+		}, p1)
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 3, Flags: workerwire.FlagPartialChunk | workerwire.FlagMediaFrame, Data: f0})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 3, Flags: workerwire.FlagMediaFrame, Data: f1})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	if err := reg.Heartbeat(ctx, WorkerRecord{
+		WorkerID:     "w-verbatim",
+		AdvertiseURL: srv.URL,
+		Capabilities: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		EncodeSlots:  2,
+		FreeSlots:    2,
+	}); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+
+	cache, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := &RemoteWorkerRunner{
+		Registry:      reg,
+		Auth:          auth,
+		Client:        srv.Client(),
+		BatchSegments: 1,
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{MaxPoolSlots: 2})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	req := SegmentRequest{
+		SessionID:      1,
+		AssetID:        901,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "video",
+		SegmentIndex:   3,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+		SourceRangeURL: "http://internal/direct",
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			Input:        "http://internal/direct",
+			VideoCodec:   "h264",
+			TargetWidth:  1920,
+			TargetHeight: 1080,
+		},
+	}
+
+	// 1. Cold StreamSegmentFrames receives verbatim headers from remote worker.
+	var coldParts []mediaframe.Frame
+	fromCache, _, err := sched.StreamSegmentFrames(ctx, req, func(hdr mediaframe.Header, payload []byte) error {
+		coldParts = append(coldParts, mediaframe.Frame{Header: hdr, Payload: append([]byte(nil), payload...)})
+		return nil
+	})
+	if err != nil || fromCache || len(coldParts) != 2 {
+		t.Fatalf("cold StreamSegmentFrames = (fromCache:%v parts:%d err:%v)", fromCache, len(coldParts), err)
+	}
+	if coldParts[0].Header.DurationUS != 240_000 || coldParts[0].Header.StartUS != 12_000_000 || !coldParts[0].Header.IsIDR() || !bytes.Equal(coldParts[0].Payload, p0) {
+		t.Fatalf("cold part[0] = %+v %q", coldParts[0].Header, coldParts[0].Payload)
+	}
+	if coldParts[1].Header.DurationUS != 510_000 || coldParts[1].Header.StartUS != 12_240_000 || !coldParts[1].Header.IsFinalPart() || !bytes.Equal(coldParts[1].Payload, p1) {
+		t.Fatalf("cold part[1] = %+v %q", coldParts[1].Header, coldParts[1].Payload)
+	}
+
+	// 2. segcache holds an immutable SegmentBundle!
+	cachedRaw, err := cache.Get(ctx, req.CacheKey(3))
+	if err != nil || !mediaframe.IsBundle(cachedRaw) {
+		t.Fatalf("expected SegmentBundle in segcache, err=%v isBundle=%v", err, mediaframe.IsBundle(cachedRaw))
+	}
+
+	// 3. Warm StreamSegmentFrames decodes SegmentBundle verbatim with FlagCached set.
+	var warmParts []mediaframe.Frame
+	fromCache, _, err = sched.StreamSegmentFrames(ctx, req, func(hdr mediaframe.Header, payload []byte) error {
+		warmParts = append(warmParts, mediaframe.Frame{Header: hdr, Payload: append([]byte(nil), payload...)})
+		return nil
+	})
+	if err != nil || !fromCache || len(warmParts) != 2 {
+		t.Fatalf("warm StreamSegmentFrames = (fromCache:%v parts:%d err:%v)", fromCache, len(warmParts), err)
+	}
+	if warmParts[0].Header.DurationUS != 240_000 || warmParts[0].Header.Flags&mediaframe.FlagCached == 0 || !warmParts[0].Header.IsIDR() {
+		t.Fatalf("warm part[0] = %+v", warmParts[0].Header)
+	}
+	if warmParts[1].Header.DurationUS != 510_000 || warmParts[1].Header.Flags&mediaframe.FlagCached == 0 || !warmParts[1].Header.IsFinalPart() {
+		t.Fatalf("warm part[1] = %+v", warmParts[1].Header)
+	}
+
+	// 4. FetchSegment / raw StreamSegment strips the SegmentBundle header cleanly.
+	rawSeg, err := sched.FetchSegment(ctx, req)
+	if err != nil || !bytes.Equal(rawSeg, append(append([]byte(nil), p0...), p1...)) {
+		t.Fatalf("FetchSegment raw = %q err=%v, want %q", rawSeg, err, append(append([]byte(nil), p0...), p1...))
+	}
+}
+
+func TestRemoteWorkerBadInputDoesNotBlacklistHealthyWorker(t *testing.T) {
+	auth, err := workerwire.NewAuthenticator([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, time.Minute)
+
+	var mode atomic.Int32 // 0 = HTTP 502 invalid_stream, 1 = FlagStreamError bad_input, 2 = HTTP 502 GPU crash
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 0:
+			http.Error(w, `{"error":"gpu helper job error (invalid_stream): no video stream found"}`, http.StatusBadGateway)
+		case 1:
+			w.WriteHeader(http.StatusOK)
+			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
+				Index: -1,
+				Flags: workerwire.FlagStreamError,
+				Data:  []byte("bad_input: moov atom not found"),
+			})
+		case 2:
+			http.Error(w, `{"error":"vaapi device lost"}`, http.StatusBadGateway)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	if err := reg.Heartbeat(ctx, WorkerRecord{
+		WorkerID:     "w-healthy-gpu",
+		AdvertiseURL: srv.URL,
+		Capabilities: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		EncodeSlots:  2,
+		FreeSlots:    2,
+	}); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+
+	runner := &RemoteWorkerRunner{
+		Registry:         reg,
+		Auth:             auth,
+		Client:           srv.Client(),
+		UnhealthyBackoff: 15 * time.Second,
+	}
+	req := SegmentRequest{
+		SessionID:      1,
+		AssetID:        902,
+		MediaRevision:  1,
+		ProfileHash:    "720p-h264",
+		Track:          "video",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+		SourceRangeURL: "http://internal/corrupt",
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			Input:        "http://internal/corrupt",
+			VideoCodec:   "h264",
+			TargetWidth:  1280,
+			TargetHeight: 720,
+		},
+	}
+
+	// 1. Pre-header 502 with invalid_stream must return ErrUnsupportedInput and keep worker healthy!
+	mode.Store(0)
+	err = runner.RunStreamProgressive(ctx, req, func(int, []byte, bool) error { return nil })
+	if !errors.Is(err, ErrUnsupportedInput) {
+		t.Fatalf("case 0 err = %v, want ErrUnsupportedInput", err)
+	}
+	cands, err := reg.SelectCandidates(ctx, CapabilityRequirement{})
+	if err != nil || len(cands) != 1 || cands[0].WorkerID != "w-healthy-gpu" {
+		t.Fatalf("worker was erroneously blacklisted on invalid_stream: cands=%+v err=%v", cands, err)
+	}
+
+	// 2. Mid-stream FlagStreamError with bad_input must return ErrUnsupportedInput and keep worker healthy!
+	mode.Store(1)
+	err = runner.RunStreamProgressive(ctx, req, func(int, []byte, bool) error { return nil })
+	if !errors.Is(err, ErrUnsupportedInput) {
+		t.Fatalf("case 1 err = %v, want ErrUnsupportedInput", err)
+	}
+	cands, err = reg.SelectCandidates(ctx, CapabilityRequirement{})
+	if err != nil || len(cands) != 1 {
+		t.Fatalf("worker was erroneously blacklisted on bad_input stream error: cands=%+v err=%v", cands, err)
+	}
+
+	// 3. True GPU infrastructure failure MUST mark the worker unhealthy!
+	mode.Store(2)
+	err = runner.RunStreamProgressive(ctx, req, func(int, []byte, bool) error { return nil })
+	if err == nil || errors.Is(err, ErrUnsupportedInput) {
+		t.Fatalf("case 2 err = %v, want infra error", err)
+	}
+	cands, err = reg.SelectCandidates(ctx, CapabilityRequirement{})
+	if err == nil && len(cands) > 0 {
+		t.Fatalf("expected worker to be marked unhealthy after GPU failure, still got %+v", cands)
+	}
+}
+
+const (
+	envComputeCrashHelper = "GO_WANT_COMPUTE_CRASH_HELPER"
+	envComputeCrashCount  = "GO_COMPUTE_CRASH_COUNT_FILE"
+)
+
+func TestComputeCrashMockHelperSubprocess(t *testing.T) {
+	if os.Getenv(envComputeCrashHelper) != "1" {
+		return
+	}
+	conn, err := helperwire.OpenInheritedConn()
+	if err != nil {
+		os.Exit(2)
+	}
+	defer conn.Close()
+	hello, fds, err := conn.RecvMessage()
+	for _, f := range fds {
+		_ = f.Close()
+	}
+	if err != nil || hello.Op != helperwire.OpHello {
+		os.Exit(3)
+	}
+	_ = conn.Send(helperwire.Message{
+		Op:            helperwire.OpReady,
+		PID:           os.Getpid(),
+		HWBackend:     hello.HWBackend,
+		HWContextWarm: false,
+		SupportedJobs: []string{helperwire.JobKindTranscode},
+	})
+	countFile := os.Getenv(envComputeCrashCount)
+	for {
+		msg, rxFDs, rerr := conn.RecvMessage()
+		if rerr != nil {
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
+			os.Exit(0)
+		}
+		if msg.Op == helperwire.OpShutdown {
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
+			os.Exit(0)
+		}
+		if msg.Op != helperwire.OpRun {
+			for _, f := range rxFDs {
+				_ = f.Close()
+			}
+			continue
+		}
+		var outFD *os.File
+		for i, role := range msg.FDs {
+			if i < len(rxFDs) && role == helperwire.FDRoleOut {
+				outFD = rxFDs[i]
+			} else if i < len(rxFDs) {
+				_ = rxFDs[i].Close()
+			}
+		}
+		var job helperwire.JobStartPayload
+		_ = json.Unmarshal(msg.Spec, &job)
+
+		if countFile != "" {
+			if f, ferr := os.OpenFile(countFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); ferr == nil {
+				_, _ = f.WriteString("1\n")
+				_ = f.Close()
+			}
+		}
+
+		// Poison asset always crashes; transient asset crashes only on first invocation!
+		if strings.Contains(job.StreamKey, "a999:") {
+			if outFD != nil {
+				_ = outFD.Close()
+			}
+			os.Exit(42)
+		}
+		if strings.Contains(job.StreamKey, "a888:") {
+			raw, _ := os.ReadFile(countFile)
+			if strings.Count(string(raw), "\n") == 1 {
+				if outFD != nil {
+					_ = outFD.Close()
+				}
+				os.Exit(42)
+			}
+		}
+
+		if outFD != nil {
+			fw := mediaframe.NewWriter(outFD)
+			_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT"))
+			_ = fw.WriteFrame(mediaframe.Header{
+				Type:       mediaframe.TypePart,
+				Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
+				SegIndex:   uint32(job.StartSegment),
+				PartIndex:  0,
+				StartUS:    int64(job.StartSegment) * 4_000_000,
+				DurationUS: 4_000_000,
+			}, []byte("SEG-OK"))
+			_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagVideo | mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
+			_ = outFD.Close()
+		}
+		_ = conn.Send(helperwire.Message{Op: helperwire.OpDone, ID: msg.ID, JobID: job.JobID, Frames: 1})
+	}
+}
+
+func TestHelperPoolRunnerSingleRetryAndPoisonAssetCircuitBreaker(t *testing.T) {
+	tmpDir := t.TempDir()
+	countFile := filepath.Join(tmpDir, "invocations.log")
+	t.Setenv(envComputeCrashHelper, "1")
+	t.Setenv(envComputeCrashCount, countFile)
+
+	pool := gpupool.New(gpupool.Config{
+		HelperBin:          os.Args[0],
+		HelperArgs:         []string{"-test.run=^TestComputeCrashMockHelperSubprocess$", "--"},
+		PoolSize:           2,
+		StartupTimeout:     5 * time.Second,
+		CancelTimeout:      time.Second,
+		AcquireWait:        2 * time.Second,
+		RespawnBaseBackoff: 10 * time.Millisecond,
+		CacheDir:           filepath.Join(tmpDir, "cache"),
+		Hardware:           ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer pool.Close(context.Background())
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	runner := &HelperPoolRunner{
+		Pool:      pool,
+		Hardware:  ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		PoisonTTL: 5 * time.Minute,
+		Now:       func() time.Time { return now },
+	}
+
+	makeReq := func(assetID int64) SegmentRequest {
+		return SegmentRequest{
+			SessionID:      1,
+			AssetID:        assetID,
+			MediaRevision:  1,
+			ProfileHash:    "720p-h264",
+			Track:          "video",
+			SegmentIndex:   0,
+			GridDurationMS: 4000,
+			Mode:           ModeWindowCMAF,
+			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				Input:        "/tmp/test.mkv",
+				VideoCodec:   "h264",
+				TargetWidth:  1280,
+				TargetHeight: 720,
+			},
+		}
+	}
+
+	// 1. Transient single helper crash on asset 888 transparently retries once and succeeds!
+	var gotFrames []mediaframe.Header
+	if err := runner.RunStreamFrames(ctx, makeReq(888), func(_ int, hdr mediaframe.Header, _ []byte, _ bool) error {
+		gotFrames = append(gotFrames, hdr)
+		return nil
+	}); err != nil {
+		t.Fatalf("transient crash retry failed: %v", err)
+	}
+	if len(gotFrames) != 2 {
+		t.Fatalf("got %d frames after transparent retry, want 2", len(gotFrames))
+	}
+
+	// 2. Poison asset 999 crashes twice (attempt 0 + retry attempt 1) -> trips 2-strike breaker!
+	if err := runner.RunStreamFrames(ctx, makeReq(999), func(int, mediaframe.Header, []byte, bool) error { return nil }); err == nil {
+		t.Fatal("expected error for poison asset 999")
+	}
+	rawBefore, _ := os.ReadFile(countFile)
+	callsBefore := strings.Count(string(rawBefore), "\n")
+
+	// 3. Subsequent call for poison asset 999 is blocked immediately without spawning/crashing any helper!
+	err := runner.RunStreamFrames(ctx, makeReq(999), func(int, mediaframe.Header, []byte, bool) error { return nil })
+	if !errors.Is(err, ErrUnsupportedInput) || !strings.Contains(err.Error(), "poison-asset circuit breaker") {
+		t.Fatalf("poisoned call err = %v, want ErrUnsupportedInput poison-asset circuit breaker", err)
+	}
+	rawAfter, _ := os.ReadFile(countFile)
+	if got := strings.Count(string(rawAfter), "\n"); got != callsBefore {
+		t.Fatalf("circuit breaker still dispatched helper: calls=%d want %d", got, callsBefore)
 	}
 }

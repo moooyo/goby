@@ -12,6 +12,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -761,25 +762,51 @@ func (s *Service) ensureLLHLSSegmentProducer(
 		defer cancel()
 		req := s.buildTranscodeVideoRequest(prodCtx, asset, backend, claims, profile, trackKey, segIndex, startMS, durMS)
 
-		if prog, ok := s.transcoder.(ProgressiveTranscodeProvider); ok {
+		mfProg, hasMF := s.transcoder.(MediaFrameTranscodeProvider)
+		prog, hasProg := s.transcoder.(ProgressiveTranscodeProvider)
+		if hasMF || hasProg {
 			cacher, hasCacher := s.transcoder.(segmentCachingTranscoder)
 			shouldPutParent := s.segments != nil && (!hasCacher || !cacher.CachesSegments())
-			var fullBuf []byte
+			var (
+				fullBuf      []byte
+				bundleBuild  mediaframe.BundleBuilder
+				allPartsMeta = true
+			)
 			partIdx := 0
 
-			_, streamErr := prog.StreamSegment(prodCtx, req, func(chunk []byte) error {
+			handlePart := func(hdr mediaframe.Header, chunk []byte) error {
 				if len(chunk) == 0 {
 					return nil
 				}
 				if shouldPutParent {
+					if hdr.Type == mediaframe.TypePart {
+						cp := make([]byte, len(chunk))
+						copy(cp, chunk)
+						bundleBuild.AddPart(hdr, cp)
+					} else {
+						allPartsMeta = false
+					}
 					fullBuf = append(fullBuf, chunk...)
 				}
-				s.publishLLHLSChunk(prodCtx, stream, asset, profile, trackKey, segIndex, partIdx, durMS, chunk)
+				s.publishLLHLSChunkWithHeader(prodCtx, stream, asset, profile, trackKey, segIndex, partIdx, durMS, hdr, chunk)
 				partIdx++
 				return nil
-			})
+			}
+
+			var streamErr error
+			if hasMF {
+				_, streamErr = mfProg.StreamSegmentFrames(prodCtx, req, handlePart)
+			} else {
+				_, streamErr = prog.StreamSegment(prodCtx, req, func(chunk []byte) error {
+					return handlePart(mediaframe.Header{}, chunk)
+				})
+			}
 			if streamErr == nil && shouldPutParent && len(fullBuf) > 0 {
-				_ = s.segments.Put(prodCtx, parentKey, fullBuf)
+				if allPartsMeta && bundleBuild.Len() > 0 {
+					_ = s.segments.Put(prodCtx, parentKey, bundleBuild.Build())
+				} else {
+					_ = s.segments.Put(prodCtx, parentKey, fullBuf)
+				}
 			}
 			stream.completeSegment(segIndex, streamErr)
 			return
@@ -809,6 +836,19 @@ func (s *Service) publishLLHLSChunk(
 	segDurMS int64,
 	chunk []byte,
 ) {
+	s.publishLLHLSChunkWithHeader(ctx, stream, asset, profile, trackKey, segIndex, partIndex, segDurMS, mediaframe.Header{}, chunk)
+}
+
+func (s *Service) publishLLHLSChunkWithHeader(
+	ctx context.Context,
+	stream *llhlsStream,
+	asset AssetMeta,
+	profile, trackKey string,
+	segIndex, partIndex int,
+	segDurMS int64,
+	hdr mediaframe.Header,
+	chunk []byte,
+) {
 	if len(chunk) == 0 {
 		return
 	}
@@ -816,7 +856,20 @@ func (s *Service) publishLLHLSChunk(
 		partKey := llhlsPartCacheKey(asset.AssetID, asset.MediaRevision, profile, trackKey, segIndex, partIndex)
 		_ = s.segments.Put(ctx, partKey, chunk)
 	}
-	partDurMS := parseMOOFDurationMS(chunk, defaultVideoTimescale)
+	var (
+		partDurMS   int64
+		independent bool
+	)
+	if hdr.Type == mediaframe.TypePart {
+		// Verbatim mediaframe.v1 metadata from Rust goby-gpu-helper: zero fMP4 box parsing.
+		if hdr.DurationUS > 0 {
+			partDurMS = int64((uint64(hdr.DurationUS) + 500) / 1000)
+		}
+		independent = hdr.IsIDR()
+	} else {
+		partDurMS = parseMOOFDurationMS(chunk, defaultVideoTimescale)
+		independent = moofChunkIsIndependent(chunk, partIndex)
+	}
 	if partDurMS <= 0 {
 		partDurMS = defaultLLHLSPartTargetMS
 	}
@@ -825,7 +878,7 @@ func (s *Service) publishLLHLSChunk(
 	}
 	stream.publishPart(segIndex, partIndex, llhlsPartMeta{
 		durationMS:  partDurMS,
-		independent: moofChunkIsIndependent(chunk, partIndex),
+		independent: independent,
 	})
 }
 
@@ -838,6 +891,41 @@ func (s *Service) populateLLHLSPartsFromParent(
 	segDurMS int64,
 	parentData []byte,
 ) [][]byte {
+	// Fast zero-reparse path: derive #EXT-X-PART metadata and zero-copy byte slices
+	// directly from a cached mediaframe.SegmentBundle without calling splitMOOFMDATParts.
+	if bParts, payload, ok := mediaframe.DecodeBundle(parentData); ok {
+		parts := make([][]byte, 0, len(bParts))
+		metas := make([]llhlsPartMeta, 0, len(bParts))
+		fallbackDurMS := defaultLLHLSPartTargetMS
+		if segDurMS > 0 && len(bParts) > 0 {
+			if avg := segDurMS / int64(len(bParts)); avg > 0 && avg <= defaultLLHLSPartTargetMS {
+				fallbackDurMS = avg
+			} else if segDurMS < fallbackDurMS {
+				fallbackDurMS = segDurMS
+			}
+		}
+		for _, pm := range bParts {
+			partBytes, sok := pm.Slice(payload)
+			if !sok {
+				continue
+			}
+			partDurMS := int64((uint64(pm.DurationUS) + 500) / 1000)
+			if partDurMS <= 0 {
+				partDurMS = fallbackDurMS
+			}
+			if segDurMS > 0 && segDurMS < partDurMS {
+				partDurMS = segDurMS
+			}
+			parts = append(parts, partBytes)
+			metas = append(metas, llhlsPartMeta{
+				durationMS:  partDurMS,
+				independent: pm.IsIDR(),
+			})
+		}
+		stream.markCompleteWithParts(segIndex, metas)
+		return parts
+	}
+
 	parts := splitMOOFMDATParts(parentData)
 	metas := make([]llhlsPartMeta, 0, len(parts))
 	fallbackDurMS := defaultLLHLSPartTargetMS

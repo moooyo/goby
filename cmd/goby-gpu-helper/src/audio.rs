@@ -88,7 +88,7 @@ impl AudioPipe {
     }
 
     /// Returns true if this `AudioPipe` can be reused across an in-place seek
-    /// without calling `avcodec_open2` again.
+    /// or consecutive VOD batch without calling `avcodec_open2` again.
     pub fn can_reuse_for_session(&self) -> bool {
         if !self.enabled || self.copy_mode {
             return true;
@@ -100,6 +100,24 @@ impl AudioPipe {
             && self.dec_frame.is_some()
             && self.enc_frame.is_some()
             && self.enc_pkt.is_some()
+    }
+
+    /// Resets a drained audio encoder with `avcodec_flush_buffers` when the codec
+    /// advertises `AV_CODEC_CAP_ENCODER_FLUSH`, clearing `enc_drained` so
+    /// consecutive deterministic VOD batches reuse the warm `CachedStreamSession`.
+    pub fn try_reset_drained_encoder(&mut self) -> bool {
+        let Some(ref mut enc) = self.enc_ctx else {
+            return false;
+        };
+        let ep = enc.as_mut_ptr();
+        if unsafe { crate::av::codec_supports_encoder_flush(ep) } {
+            unsafe {
+                ffi::avcodec_flush_buffers(ep);
+            }
+            self.enc_drained = false;
+            return true;
+        }
+        false
     }
 
     /// Resets decoder/resampler/FIFO buffers, advances the monotonic encoder PTS
@@ -1178,7 +1196,11 @@ impl AudioPipe {
         if err < 0 && err != eof {
             return err;
         }
-        self.drain_encoder(ofmt, header_written, cancel)
+        let derr = self.drain_encoder(ofmt, header_written, cancel);
+        if derr >= 0 && !cancel.is_canceled_or_shutdown() {
+            self.try_reset_drained_encoder();
+        }
+        derr
     }
 }
 
@@ -1445,5 +1467,58 @@ pub fn run_audio_cmaf(
         JobResult::success(ap.encoded_frames)
     } else {
         JobResult::error("output_write_failed", false, "output pipe write failed")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drained_encoder_flush_resets_session_reuse_eligibility_when_supported() {
+        let mut ap = AudioPipe::disabled();
+        assert!(ap.can_reuse_for_session());
+        assert!(!ap.try_reset_drained_encoder());
+
+        let codec_name = to_cstring("aac").expect("cstring");
+        let enc = unsafe { ffi::avcodec_find_encoder_by_name(codec_name.as_ptr()) };
+        if enc.is_null() {
+            return;
+        }
+        let mut enc_ctx = AvCodecCtx::alloc(enc).expect("alloc aac enc ctx");
+        let dec = unsafe { ffi::avcodec_find_decoder(ffi::AV_CODEC_ID_AAC) };
+        if dec.is_null() {
+            return;
+        }
+        let dec_ctx = AvCodecCtx::alloc(dec).expect("alloc aac dec ctx");
+        let open_rc = unsafe {
+            let ep = enc_ctx.as_mut_ptr();
+            (*ep).sample_fmt = ffi::goby_pick_audio_sample_fmt(ep, enc);
+            (*ep).sample_rate = ffi::goby_pick_audio_sample_rate(ep, enc, 48_000);
+            (*ep).time_base = rational(1, (*ep).sample_rate);
+            ffi::av_channel_layout_default(&mut (*ep).ch_layout, 2);
+            ffi::avcodec_open2(ep, enc, ptr::null_mut())
+        };
+        assert!(open_rc >= 0, "open aac encoder failed: {}", open_rc);
+
+        let supports_flush = unsafe { crate::av::codec_supports_encoder_flush(enc_ctx.as_ptr()) };
+        let fifo = AvAudioFifo::alloc(unsafe { (*enc_ctx.as_ptr()).sample_fmt }, 2, 1024)
+            .expect("fifo alloc");
+        ap.enabled = true;
+        ap.dec_ctx = Some(dec_ctx);
+        ap.enc_ctx = Some(enc_ctx);
+        ap.fifo = Some(fifo);
+        ap.dec_frame = AvFrame::alloc();
+        ap.enc_frame = AvFrame::alloc();
+        ap.enc_pkt = AvPacket::alloc();
+        ap.enc_drained = true;
+
+        assert!(
+            !ap.can_reuse_for_session(),
+            "drained pipe must not be reusable before flush reset"
+        );
+        let reset_ok = ap.try_reset_drained_encoder();
+        assert_eq!(reset_ok, supports_flush);
+        assert_eq!(ap.can_reuse_for_session(), supports_flush);
     }
 }

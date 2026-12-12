@@ -278,6 +278,20 @@ impl AvCodecCtx {
     }
 }
 
+/// Reports whether `ctx`'s underlying encoder advertises
+/// `AV_CODEC_CAP_ENCODER_FLUSH`, meaning `avcodec_flush_buffers(ctx)` cleanly
+/// resets the drained EOF state for reuse across consecutive VOD batches.
+pub unsafe fn codec_supports_encoder_flush(ctx: *const ffi::AVCodecContext) -> bool {
+    if ctx.is_null() {
+        return false;
+    }
+    let codec = (*ctx).codec;
+    if codec.is_null() {
+        return false;
+    }
+    ((*codec).capabilities as u32 & (ffi::AV_CODEC_CAP_ENCODER_FLUSH as u32)) != 0
+}
+
 impl Drop for AvCodecCtx {
     fn drop(&mut self) {
         if !self.ptr.is_null() {

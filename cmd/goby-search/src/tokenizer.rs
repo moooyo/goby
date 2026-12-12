@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 use unicode_normalization::UnicodeNormalization;
 
@@ -18,9 +20,18 @@ pub fn fold_text(input: &str) -> String {
     out
 }
 
-/// Returns true for non-ASCII CJK, Kana, Hangul, and other ideographic runs.
+/// Returns true strictly for CJK, Kana, and Hangul ideographic/syllabic scripts.
+/// Accented Latin characters (e.g. 'é', 'ü') return false and are tokenized as
+/// normal folded word tokens rather than 1-char CJK bigrams.
 pub fn is_non_ascii_script(ch: char) -> bool {
-    !ch.is_ascii() && (ch.is_alphabetic() || ch.is_numeric())
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+    )
 }
 
 /// Extracts CJK bigrams (or single char when run length == 1) from folded text.
@@ -75,8 +86,9 @@ pub fn extract_fold_tokens(input: &str) -> Vec<String> {
     out
 }
 
-/// Emits edge prefixes (lengths 1..=MAX_PREFIX_CHARS) of the collapsed title string
-/// as well as leading prefixes of individual ASCII words so type-ahead queries rank highest.
+/// Emits edge prefixes (lengths 1..=MAX_PREFIX_CHARS) for BOTH the full folded
+/// title string AND individual non-CJK words so type-ahead queries like "matr"
+/// match "The Matrix" and "knigh" match "The Dark Knight".
 pub fn extract_edge_prefixes(input: &str) -> Vec<String> {
     let folded = fold_text(input);
     let trimmed = folded.trim();
@@ -84,16 +96,31 @@ pub fn extract_edge_prefixes(input: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let mut buf = String::new();
-    for (idx, ch) in trimmed.chars().enumerate() {
-        if idx >= MAX_PREFIX_CHARS {
-            break;
+    let mut seen = HashSet::new();
+
+    let mut push_prefixes = |src: &str| {
+        let mut buf = String::new();
+        for (idx, ch) in src.chars().enumerate() {
+            if idx >= MAX_PREFIX_CHARS {
+                break;
+            }
+            buf.push(ch);
+            if !buf.trim().is_empty() && seen.insert(buf.clone()) {
+                out.push(buf.clone());
+            }
         }
-        buf.push(ch);
-        if !buf.trim().is_empty() {
-            out.push(buf.clone());
+    };
+
+    // 1. Full folded title prefixes (e.g. "the mat" -> "The Matrix").
+    push_prefixes(trimmed);
+
+    // 2. Per-word prefixes for individual non-CJK words (e.g. "matr" -> "The Matrix").
+    for word in extract_fold_tokens(trimmed) {
+        if !word.chars().any(is_non_ascii_script) {
+            push_prefixes(&word);
         }
     }
+
     out
 }
 
@@ -168,5 +195,36 @@ impl Tokenizer for EdgePrefixTokenizer {
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
         VecTokenStream::from_strings(extract_edge_prefixes(text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_prefixes_cover_full_title_and_individual_words() {
+        let matrix = extract_edge_prefixes("The Matrix");
+        assert!(matrix.contains(&"the mat".to_string()));
+        assert!(matrix.contains(&"matr".to_string()));
+        assert!(matrix.contains(&"matrix".to_string()));
+
+        let knight = extract_edge_prefixes("The Dark Knight");
+        assert!(knight.contains(&"knigh".to_string()));
+        assert!(knight.contains(&"dark".to_string()));
+    }
+
+    #[test]
+    fn accented_latin_is_not_cjk_script() {
+        assert!(!is_non_ascii_script('é'));
+        assert!(!is_non_ascii_script('ü'));
+        assert!(is_non_ascii_script('巨'));
+        assert!(is_non_ascii_script('の'));
+        assert!(is_non_ascii_script('한'));
+
+        assert!(extract_cjk_bigrams("Café Amélie").is_empty());
+        let bigrams = extract_cjk_bigrams("进击的巨人");
+        assert!(bigrams.contains(&"巨人".to_string()));
+        assert!(extract_fold_tokens("Café").contains(&"café".to_string()));
     }
 }

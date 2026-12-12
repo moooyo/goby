@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/probe"
 )
 
 // TestPG17GoMaintainedNextUpRollups verifies against real PostgreSQL 17 that:
@@ -138,5 +142,189 @@ func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
 	seriesSum, err = catSvc.GetItemSummary(ctx, access, seriesID)
 	if err != nil || seriesSum.UserState.UnplayedCount != 3 || seriesSum.UserState.Watched {
 		t.Fatalf("series state after all unwatched = %+v (err=%v), want unplayed=3 watched=false", seriesSum.UserState, err)
+	}
+}
+
+// TestPG17ConcurrentSetWatchedRollupsNoLostUpdates verifies that concurrent
+// SetWatchedState calls for the same user and series under READ COMMITTED
+// serialize cleanly via pg_advisory_xact_lock with zero lost updates and zero deadlocks.
+func TestPG17ConcurrentSetWatchedRollupsNoLostUpdates(t *testing.T) {
+	dbURL := requirePG17TestURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	pool := resetCleanRoomDB(t, ctx, dbURL)
+	defer pool.Close()
+
+	var libID, userID, seriesID, seasonID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('ConcTV', 'tv', 'file:///tmp/conctv') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO users (username, password_hash, role) VALUES ('conc_user', 'hash', 'user') RETURNING id`).Scan(&userID); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title) VALUES ($1, 'series', 'series:conc', 'Conc Show', 'conc show') RETURNING id`, libID).Scan(&seriesID); err != nil {
+		t.Fatalf("insert series: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title) VALUES ($1, 'season', 'season:conc:1', 'Season 1', 'season 0001') RETURNING id`, libID).Scan(&seasonID); err != nil {
+		t.Fatalf("insert season: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num) VALUES ($1, 'aired', $2, $2, 1, 0)`, seasonID, seriesID); err != nil {
+		t.Fatalf("insert season ordering: %v", err)
+	}
+
+	const numEpisodes = 16
+	epIDs := make([]int64, numEpisodes)
+	for i := range numEpisodes {
+		var epID int64
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title)
+			VALUES ($1, 'episode', $2, $3, lower($3)) RETURNING id
+		`, libID, fmt.Sprintf("ep:conc:1:%d", i+1), fmt.Sprintf("Episode %02d", i+1)).Scan(&epID); err != nil {
+			t.Fatalf("insert ep %d: %v", i+1, err)
+		}
+		epIDs[i] = epID
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
+			VALUES ($1, 'aired', $2, $3, 1, $4)
+		`, epID, seasonID, seriesID, i+1); err != nil {
+			t.Fatalf("insert ep ordering %d: %v", i+1, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO container_item_counts (container_id, scheme, total_count)
+		VALUES ($1, 'aired', $3), ($2, 'aired', $3)
+	`, seriesID, seasonID, numEpisodes); err != nil {
+		t.Fatalf("insert container_item_counts: %v", err)
+	}
+
+	psStore := playstate.NewPGStore(pool)
+	var wg sync.WaitGroup
+	errCh := make(chan error, numEpisodes)
+	startGate := make(chan struct{})
+	for i := range numEpisodes {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+			if _, err := psStore.SetWatchedState(ctx, userID, epIDs[idx], true, time.Time{}); err != nil {
+				errCh <- fmt.Errorf("ep %d: %w", idx+1, err)
+			}
+		}(i)
+	}
+	close(startGate)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent SetWatchedState error: %v", err)
+	}
+
+	for _, cid := range []int64{seriesID, seasonID} {
+		var watchedCount int
+		if err := pool.QueryRow(ctx, `
+			SELECT watched_count
+			FROM user_container_state
+			WHERE user_id = $1 AND container_id = $2 AND scheme = 'aired'
+		`, userID, cid).Scan(&watchedCount); err != nil {
+			t.Fatalf("query user_container_state(%d): %v", cid, err)
+		}
+		if watchedCount != numEpisodes {
+			t.Fatalf("container %d watched_count = %d, want %d (READ COMMITTED lost update!)", cid, watchedCount, numEpisodes)
+		}
+	}
+}
+
+// TestPG17MusicAlbumContainerItemCounts verifies that ingesting music tracks
+// populates container_item_counts for the parent album so album progress and
+// UnplayedCount hydrate accurately.
+func TestPG17MusicAlbumContainerItemCounts(t *testing.T) {
+	dbURL := requirePG17TestURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	pool := resetCleanRoomDB(t, ctx, dbURL)
+	defer pool.Close()
+
+	var libID, userID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('Music', 'music', 'file:///tmp/music') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatalf("insert music library: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO users (username, password_hash, role) VALUES ('music_user', 'hash', 'user') RETURNING id`).Scan(&userID); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+
+	ingRepo := ingest.NewPGRepository(pool)
+	batch := ingest.IngestBatch{
+		Assets: []ingest.ScannedAsset{
+			{
+				RelPath:  "Artist/Discovery/01 - One More Time.flac",
+				FileSize: 30_000_000,
+				MtimeNS:  1000,
+				Facts:    probe.AssetFacts{Container: "flac", DurationMS: 320_000},
+				Parsed: ingest.ParsedMedia{
+					Kind:              ingest.ItemKindTrack,
+					CanonicalKey:      "track:daft:discovery:1:1",
+					Title:             "One More Time",
+					SortTitle:         "one more time",
+					AlbumCanonicalKey: "album:daft:discovery",
+					AlbumTitle:        "Discovery",
+					AlbumSortTitle:    "discovery",
+					DiscNumber:        1,
+					TrackNumber:       1,
+					ReleaseYear:       2001,
+				},
+			},
+			{
+				RelPath:  "Artist/Discovery/02 - Aerodynamic.flac",
+				FileSize: 25_000_000,
+				MtimeNS:  1001,
+				Facts:    probe.AssetFacts{Container: "flac", DurationMS: 212_000},
+				Parsed: ingest.ParsedMedia{
+					Kind:              ingest.ItemKindTrack,
+					CanonicalKey:      "track:daft:discovery:1:2",
+					Title:             "Aerodynamic",
+					SortTitle:         "aerodynamic",
+					AlbumCanonicalKey: "album:daft:discovery",
+					AlbumTitle:        "Discovery",
+					AlbumSortTitle:    "discovery",
+					DiscNumber:        1,
+					TrackNumber:       2,
+					ReleaseYear:       2001,
+				},
+			},
+		},
+	}
+
+	recs, err := ingRepo.UpsertBatch(ctx, libID, batch)
+	if err != nil {
+		t.Fatalf("ingest music UpsertBatch: %v", err)
+	}
+	if len(recs) != 2 || recs[0].SeriesID <= 0 {
+		t.Fatalf("expected album container ID in UpsertedRecord.SeriesID, got %+v", recs)
+	}
+	albumID := recs[0].SeriesID
+
+	var totalCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT total_count FROM container_item_counts WHERE container_id = $1 AND scheme = 'aired'
+	`, albumID).Scan(&totalCount); err != nil {
+		t.Fatalf("query music album container_item_counts: %v", err)
+	}
+	if totalCount != 2 {
+		t.Fatalf("album container_item_counts.total_count = %d, want 2", totalCount)
+	}
+
+	// Mark track 1 watched and verify album UnplayedCount = 1 and PlayedPercent = 50%.
+	psStore := playstate.NewPGStore(pool)
+	if _, err := psStore.SetWatchedState(ctx, userID, recs[0].ItemID, true, time.Time{}); err != nil {
+		t.Fatalf("SetWatchedState(track1): %v", err)
+	}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catalog.NewPGRepository(pool))
+	albumSum, err := catSvc.GetItemSummary(ctx, catalog.UserAccess{UserID: userID, AllLibraries: true}, albumID)
+	if err != nil {
+		t.Fatalf("GetItemSummary(album): %v", err)
+	}
+	if albumSum.UserState.UnplayedCount != 1 || albumSum.UserState.PlayedPercent != 50 {
+		t.Fatalf("album UserState = %+v, want UnplayedCount=1 PlayedPercent=50", albumSum.UserState)
 	}
 }

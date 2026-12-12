@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,6 +215,383 @@ func TestNativeStreamErrorCodeClassification(t *testing.T) {
 	}
 	if got := nativeStreamErrorCode(errors.New("boom"), "hybrid_audio_failed"); got != "hybrid_audio_failed" {
 		t.Fatalf("generic error code = %q, want hybrid_audio_failed", got)
+	}
+}
+
+type stubMediaFrameTranscoder struct {
+	ensureFn func(ctx context.Context, req TranscodeRequest) ([]byte, error)
+	framesFn func(ctx context.Context, req TranscodeRequest, writePart func(mediaframe.Header, []byte) error) (bool, error)
+	caches   bool
+}
+
+func (s *stubMediaFrameTranscoder) EnsureSegment(ctx context.Context, req TranscodeRequest) ([]byte, error) {
+	if s.ensureFn != nil {
+		return s.ensureFn(ctx, req)
+	}
+	return []byte("ftypmoov-init"), nil
+}
+
+func (s *stubMediaFrameTranscoder) ServeProgressive(context.Context, http.ResponseWriter, *http.Request, ProgressiveRequest) error {
+	return nil
+}
+
+func (s *stubMediaFrameTranscoder) StreamSegmentFrames(ctx context.Context, req TranscodeRequest, writePart func(mediaframe.Header, []byte) error) (bool, error) {
+	return s.framesFn(ctx, req, writePart)
+}
+
+func (s *stubMediaFrameTranscoder) CachesSegments() bool { return s.caches }
+
+type putCountingSegStore struct {
+	segcache.Store
+	initPuts atomic.Int32
+}
+
+func (p *putCountingSegStore) Put(ctx context.Context, key segcache.SegmentKey, data []byte) error {
+	if key.Index == -1 {
+		p.initPuts.Add(1)
+	}
+	return p.Store.Put(ctx, key, data)
+}
+
+func TestNativeStreamVerbatimMediaFrameColdAndBundleWarmHit(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "movie.mkv"), []byte("dummy"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixStore, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixStore.Close() }()
+
+	segStore, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+
+	p0 := []byte("real-part0-bytes")
+	p1 := []byte("real-part1-bytes")
+	var frameCalls atomic.Int32
+	tc := &stubMediaFrameTranscoder{
+		framesFn: func(_ context.Context, req TranscodeRequest, writePart func(mediaframe.Header, []byte) error) (bool, error) {
+			frameCalls.Add(1)
+			if err := writePart(mediaframe.Header{
+				Type:       mediaframe.TypePart,
+				Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR,
+				SegIndex:   uint32(req.SegmentIndex),
+				PartIndex:  0,
+				StartUS:    0,
+				DurationUS: 333_333,
+			}, p0); err != nil {
+				return false, err
+			}
+			return false, writePart(mediaframe.Header{
+				Type:       mediaframe.TypePart,
+				Flags:      mediaframe.FlagVideo | mediaframe.FlagFinalPart,
+				SegIndex:   uint32(req.SegmentIndex),
+				PartIndex:  1,
+				StartUS:    333_333,
+				DurationUS: 666_667,
+			}, p1)
+		},
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				710: {AssetID: 710, RelPath: "movie.mkv", Container: "mkv", DurationMS: 4_000, MediaRevision: 1},
+			},
+			backend: posixStore,
+		},
+		Segments:       segStore,
+		Transcoder:     tc,
+		GridDurationMS: 4_000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		SessionID: 1, UserID: 1, AssetID: 710, MediaRevision: 1, AllowTranscode: true,
+	}, time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	// 1. Cold stream emits exact verbatim durations (333_333 / 666_667) instead of fake 250_000 / 500_000.
+	rec1 := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/media/v1/assets/710/stream?tier=transcode&track=video&profile=1080p-h264&epoch=5&ticket="+tok, nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("cold status = %d", rec1.Code)
+	}
+	frames1 := readAllMediaFrames(t, rec1.Body.Bytes())
+	if len(frames1) != 5 { // INIT, PART0, PART1, SEG_DONE, EOS
+		t.Fatalf("cold got %d frames, want 5", len(frames1))
+	}
+	if frames1[1].hdr.DurationUS != 333_333 || frames1[1].hdr.StartUS != 0 || !frames1[1].hdr.IsIDR() || !bytes.Equal(frames1[1].payload, p0) {
+		t.Fatalf("cold part0 = %+v %q", frames1[1].hdr, frames1[1].payload)
+	}
+	if frames1[2].hdr.DurationUS != 666_667 || frames1[2].hdr.StartUS != 333_333 || frames1[2].hdr.IsIDR() || !frames1[2].hdr.IsFinalPart() || !bytes.Equal(frames1[2].payload, p1) {
+		t.Fatalf("cold part1 = %+v %q", frames1[2].hdr, frames1[2].payload)
+	}
+
+	// Verify SegmentBundle is stored in segcache.
+	rawCached, err := segStore.Get(context.Background(), segcache.SegmentKey{
+		AssetID: 710, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "video", Index: 0,
+	})
+	if err != nil || !mediaframe.IsBundle(rawCached) {
+		t.Fatalf("expected SegmentBundle in segcache, err=%v isBundle=%v", err, mediaframe.IsBundle(rawCached))
+	}
+
+	// 2. Warm hit streams EVERY PartMeta verbatim with FlagCached and ZERO new transcoder calls!
+	rec2 := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/media/v1/assets/710/stream?tier=transcode&track=video&profile=1080p-h264&epoch=6&ticket="+tok, nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("warm status = %d", rec2.Code)
+	}
+	frames2 := readAllMediaFrames(t, rec2.Body.Bytes())
+	if len(frames2) != 4 { // INIT, cached PART0, cached PART1, EOS
+		t.Fatalf("warm got %d frames, want 4", len(frames2))
+	}
+	if frames2[1].hdr.DurationUS != 333_333 || frames2[1].hdr.Flags&mediaframe.FlagCached == 0 || !frames2[1].hdr.IsIDR() || !bytes.Equal(frames2[1].payload, p0) {
+		t.Fatalf("warm part0 = %+v %q", frames2[1].hdr, frames2[1].payload)
+	}
+	if frames2[2].hdr.DurationUS != 666_667 || frames2[2].hdr.Flags&mediaframe.FlagCached == 0 || frames2[2].hdr.IsIDR() || !frames2[2].hdr.IsFinalPart() || !bytes.Equal(frames2[2].payload, p1) {
+		t.Fatalf("warm part1 = %+v %q", frames2[2].hdr, frames2[2].payload)
+	}
+	if frameCalls.Load() != 1 {
+		t.Fatalf("warm hit called transcoder again: frameCalls=%d, want 1", frameCalls.Load())
+	}
+}
+
+func TestNativeStreamColdInitHeartbeatsErrorAndAuthBeforeHeaders(t *testing.T) {
+	origInterval := nativeStreamHeartbeatInterval
+	nativeStreamHeartbeatInterval = 15 * time.Millisecond
+	t.Cleanup(func() { nativeStreamHeartbeatInterval = origInterval })
+
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "movie.mkv"), []byte("dummy"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixStore, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixStore.Close() }()
+
+	var failInit atomic.Bool
+	tc := &stubMediaFrameTranscoder{
+		ensureFn: func(_ context.Context, req TranscodeRequest) ([]byte, error) {
+			if req.SegmentIndex == -1 {
+				time.Sleep(55 * time.Millisecond)
+				if failInit.Load() {
+					return nil, errors.New("cold gpu init failed")
+				}
+				return []byte("init-ok"), nil
+			}
+			return []byte("seg-ok"), nil
+		},
+		framesFn: func(_ context.Context, _ TranscodeRequest, writePart func(mediaframe.Header, []byte) error) (bool, error) {
+			return false, writePart(mediaframe.Header{
+				Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart, DurationUS: 4_000_000,
+			}, []byte("seg0"))
+		},
+	}
+
+	segStore, _ := segcache.NewRingStore(4<<20, "")
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets:  map[int64]AssetMeta{711: {AssetID: 711, RelPath: "movie.mkv", Container: "mkv", DurationMS: 4_000, MediaRevision: 1}},
+			backend: posixStore,
+		},
+		Segments:       segStore,
+		Transcoder:     tc,
+		GridDurationMS: 4_000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// 1. Missing ticket MUST still return HTTP 401 BEFORE streaming headers!
+	rec401 := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec401, httptest.NewRequest(http.MethodGet, "/media/v1/assets/711/stream?tier=transcode&profile=1080p-h264", nil))
+	if rec401.Code != http.StatusUnauthorized {
+		t.Fatalf("missing ticket status = %d, want 401", rec401.Code)
+	}
+
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		SessionID: 1, UserID: 1, AssetID: 711, MediaRevision: 1, AllowTranscode: true,
+	}, time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	// 2. Slow cold init emits TypeHeartbeat frame(s) before TypeInit.
+	recHB := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(recHB, httptest.NewRequest(http.MethodGet, "/media/v1/assets/711/stream?tier=transcode&profile=1080p-h264&epoch=9&ticket="+tok, nil))
+	if recHB.Code != http.StatusOK {
+		t.Fatalf("heartbeat stream status = %d, want 200", recHB.Code)
+	}
+	hbFrames := readAllMediaFrames(t, recHB.Body.Bytes())
+	heartbeats := 0
+	initIdx := -1
+	for i, f := range hbFrames {
+		if f.hdr.Type == mediaframe.TypeHeartbeat {
+			heartbeats++
+		}
+		if f.hdr.Type == mediaframe.TypeInit {
+			initIdx = i
+			break
+		}
+	}
+	if heartbeats == 0 || initIdx <= 0 {
+		t.Fatalf("expected >=1 TypeHeartbeat before TypeInit, got heartbeats=%d initIdx=%d", heartbeats, initIdx)
+	}
+
+	// 3. Failed cold init emits TypeError cleanly after HTTP 200 headers.
+	failInit.Store(true)
+	_ = segStore.DeletePrefix(context.Background(), 711, 1)
+	recErr := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(recErr, httptest.NewRequest(http.MethodGet, "/media/v1/assets/711/stream?tier=transcode&profile=1080p-h264&epoch=10&ticket="+tok, nil))
+	if recErr.Code != http.StatusOK {
+		t.Fatalf("init error stream status = %d, want 200 with TypeError frame", recErr.Code)
+	}
+	errFrames := readAllMediaFrames(t, recErr.Body.Bytes())
+	last := errFrames[len(errFrames)-1]
+	if last.hdr.Type != mediaframe.TypeError || last.hdr.StreamEpoch != 10 {
+		t.Fatalf("last frame = %+v, want TypeError epoch=10", last.hdr)
+	}
+	ep, decErr := mediaframe.DecodeErrorPayload(last.payload)
+	if decErr != nil || ep.Code != "init_failed" {
+		t.Fatalf("error payload = (%+v, %v), want code=init_failed", ep, decErr)
+	}
+}
+
+func TestNativeStreamRespectsCachesSegmentsOnInitAndAttachesAudioDemux(t *testing.T) {
+	tmpDir := t.TempDir()
+	mp4Fixture := buildSyntheticAVMP4()
+	if err := os.WriteFile(filepath.Join(tmpDir, "clip.mp4"), mp4Fixture, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixStore, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixStore.Close() }()
+
+	baseSeg, _ := segcache.NewRingStore(4<<20, "")
+	countingStore := &putCountingSegStore{Store: baseSeg}
+
+	var sawAudioDemux atomic.Bool
+	tc := &stubMediaFrameTranscoder{
+		caches: true, // CachesSegments() == true -> mediaplane must NOT call segments.Put on init.mp4!
+		ensureFn: func(_ context.Context, req TranscodeRequest) ([]byte, error) {
+			if req.Mode == TranscodeModeAudioCMAF && req.DemuxWindowReader != nil {
+				sawAudioDemux.Store(true)
+			}
+			return []byte("cached-by-scheduler"), nil
+		},
+		framesFn: func(_ context.Context, req TranscodeRequest, writePart func(mediaframe.Header, []byte) error) (bool, error) {
+			if req.Mode == TranscodeModeAudioCMAF && req.DemuxWindowReader != nil {
+				sawAudioDemux.Store(true)
+			}
+			return false, writePart(mediaframe.Header{
+				Type: mediaframe.TypePart, Flags: mediaframe.FlagAudio | mediaframe.FlagIDR | mediaframe.FlagFinalPart, DurationUS: 4_000_000,
+			}, []byte("aud0"))
+		},
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				712: {
+					AssetID:       712,
+					RelPath:       "clip.mp4",
+					Container:     "mp4",
+					FileSize:      int64(len(mp4Fixture)),
+					DurationMS:    8_000,
+					MediaRevision: 1,
+					Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720},
+					AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+				},
+			},
+			backend: posixStore,
+		},
+		Segments:       countingStore,
+		Transcoder:     tc,
+		GridDurationMS: 4_000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		SessionID: 1, UserID: 1, AssetID: 712, MediaRevision: 1, AllowTranscode: true,
+	}, time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/712/stream?tier=transcode&track=audio&profile=audio-aac-2ch&epoch=2&ticket="+tok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("audio native stream status = %d", rec.Code)
+	}
+	if countingStore.initPuts.Load() != 0 {
+		t.Fatalf("duplicate init.mp4 Put count = %d, want 0 when CachesSegments()==true", countingStore.initPuts.Load())
+	}
+	if !sawAudioDemux.Load() {
+		t.Fatal("expected DemuxWindowReader attached on Tier 3 native audio stream")
+	}
+}
+
+func TestBuildTranscodeRequestPropagatesAuthGenAndPolicyVersion(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "movie.mkv"), []byte("dummy"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixStore, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixStore.Close() }()
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets:  map[int64]AssetMeta{713: {AssetID: 713, RelPath: "movie.mkv", Container: "mkv", DurationMS: 8_000, MediaRevision: 2}},
+			backend: posixStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// 1. Direct propagation via InternalTranscodeParams.
+	req1, err := svc.BuildTranscodeRequest(context.Background(), InternalTranscodeParams{
+		SessionID: 9, UserID: 4, PolicyVersion: 7, AuthGen: 42, AssetID: 713, MediaRevision: 2,
+		ProfileHash: "1080p-h264", Track: "video", SegmentIndex: 0, Mode: TranscodeModeWindowCMAF,
+	})
+	if err != nil {
+		t.Fatalf("BuildTranscodeRequest(params): %v", err)
+	}
+	if req1.Claims.AuthGen != 42 || req1.Claims.PolicyVersion != 7 {
+		t.Fatalf("claims from params = %+v, want AuthGen=42 PolicyVersion=7", req1.Claims)
+	}
+
+	// 2. Context fallback propagation via WithTicketClaims.
+	ctx := WithTicketClaims(context.Background(), ticket.Claims{PolicyVersion: 11, AuthGen: 99})
+	req2, err := svc.BuildTranscodeRequest(ctx, InternalTranscodeParams{
+		SessionID: 9, UserID: 4, AssetID: 713, MediaRevision: 2,
+		ProfileHash: "1080p-h264", Track: "video", SegmentIndex: 0, Mode: TranscodeModeWindowCMAF,
+	})
+	if err != nil {
+		t.Fatalf("BuildTranscodeRequest(ctx): %v", err)
+	}
+	if req2.Claims.AuthGen != 99 || req2.Claims.PolicyVersion != 11 {
+		t.Fatalf("claims from ctx = %+v, want AuthGen=99 PolicyVersion=11", req2.Claims)
 	}
 }
 

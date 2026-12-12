@@ -27,7 +27,7 @@ type Document struct {
 	OriginalTitle   string   `json:"original_title,omitempty"`
 	ReleaseYear     int16    `json:"release_year,omitempty"`
 	PremiereDate    string   `json:"premiere_date,omitempty"`
-	PremiereDay     int64    `json:"premiere_day,omitempty"`
+	PremiereDay     *int64   `json:"premiere_day,omitempty"`
 	AddedAtMS       int64    `json:"added_at_ms,omitempty"`
 	CommunityRating float32  `json:"community_rating,omitempty"`
 	ParentalRating  int16    `json:"parental_rating,omitempty"`

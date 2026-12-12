@@ -19,7 +19,8 @@ import (
 
 const (
 	defaultS3SpillThreshold int64 = 4 << 20        // 4 MiB
-	defaultS3RefreshAge           = 24 * time.Hour // refresh aged dedup hits so concurrent MarkAndSweep retains them
+	defaultS3RefreshAge           = 12 * time.Hour // refresh aged dedup hits well below the 24h minimum GC grace period
+	defaultS3MinGracePeriod       = 24 * time.Hour // minimum MarkAndSweep grace period for S3Store
 )
 
 // S3Store is an S3/MinIO-backed content-addressed Store using a 2-level sharded
@@ -62,10 +63,15 @@ func NewS3Store(client *s3client.Client, prefix string, opts ...Option) (*S3Stor
 }
 
 func (s *S3Store) minGCGracePeriod() time.Duration {
-	if s.refreshAge > 0 {
-		return s.refreshAge
+	refresh := s.refreshAge
+	if refresh <= 0 {
+		refresh = defaultS3RefreshAge
 	}
-	return defaultS3RefreshAge
+	minGrace := refresh * 2
+	if minGrace < defaultS3MinGracePeriod {
+		minGrace = defaultS3MinGracePeriod
+	}
+	return minGrace
 }
 
 func normalizeS3Prefix(prefix string) string {
@@ -136,11 +142,15 @@ func (s *S3Store) Put(ctx context.Context, r io.Reader) (string, int64, error) {
 	defer mu.Unlock()
 
 	// Deduplicate cleanly: skip uploading only if an identical blob already exists
-	// AND its LastModified is recent enough to remain safely inside the GC grace
-	// window. For aged (>= refreshAge) or unknown-age objects, fall through and
-	// re-PUT from the spill buffer so LastModified is refreshed before the caller
-	// commits its DB reference, preventing concurrent MarkAndSweep from deleting it.
-	refreshAge := s.minGCGracePeriod()
+	// AND its LastModified is strictly younger than refreshAge (default 12h, leaving
+	// a wide safety margin below the 24h minimum GC grace period). For aged
+	// (>= refreshAge) or unknown-age objects, fall through and re-PUT from the spill
+	// buffer so LastModified and ETag are refreshed before the caller commits its DB
+	// reference, preventing concurrent multi-node MarkAndSweep from deleting it.
+	refreshAge := s.refreshAge
+	if refreshAge <= 0 {
+		refreshAge = defaultS3RefreshAge
+	}
 	info, err := s.client.HeadObject(ctx, objKey)
 	if err == nil && info.Size == written {
 		now := s.cfg.Now().UTC()
@@ -217,9 +227,11 @@ func (s *S3Store) Delete(ctx context.Context, key string) error {
 	return s.client.DeleteObject(ctx, s.objectKey(key))
 }
 
-// DeleteIfOlderThan re-HEADs key in S3 and deletes it only when its current
-// LastModified timestamp is strictly before cutoff, closing the Walk-to-Delete
-// TOCTOU window if another writer refreshed the object concurrently.
+// DeleteIfOlderThan re-HEADs key in S3 and conditionally deletes it with
+// If-Match set to the observed ETag only when its current LastModified timestamp
+// is strictly before cutoff. If another cluster node concurrently refreshed or
+// re-PUT the blob between HEAD and DELETE, S3 returns HTTP 412 PreconditionFailed
+// which is treated as a clean non-error skip (deleted=false, err=nil).
 func (s *S3Store) DeleteIfOlderThan(ctx context.Context, key string, cutoff time.Time) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -243,7 +255,10 @@ func (s *S3Store) DeleteIfOlderThan(ctx context.Context, key string, cutoff time
 	if info.LastModified.IsZero() || !info.LastModified.Before(cutoff) {
 		return false, nil
 	}
-	if err := s.client.DeleteObject(ctx, objKey); err != nil {
+	if err := s.client.DeleteObjectIfMatch(ctx, objKey, info.ETag); err != nil {
+		if errors.Is(err, s3client.ErrPreconditionFailed) {
+			return false, nil
+		}
 		return false, err
 	}
 	return true, nil

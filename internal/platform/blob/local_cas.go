@@ -15,21 +15,26 @@ import (
 	"time"
 )
 
-const defaultLocalCASTmpSweepAge = 1 * time.Hour
+const (
+	defaultLocalCASTmpSweepAge    = 1 * time.Hour
+	defaultLocalCASMinGracePeriod = 1 * time.Hour
+)
 
 // LocalCAS is a filesystem-backed content-addressed Store using a 2-level
 // sharded directory layout: <root>/<key[0:2]>/<key[2:4]>/<key>.
 type LocalCAS struct {
-	root         string
-	tmpDir       string
-	maxBlobBytes int64
-	now          func() time.Time
-	shardMu      [256]sync.Mutex
+	root           string
+	tmpDir         string
+	maxBlobBytes   int64
+	minGracePeriod time.Duration
+	now            func() time.Time
+	shardMu        [256]sync.Mutex
 }
 
 var (
-	_ Store              = (*LocalCAS)(nil)
-	_ ConditionalDeleter = (*LocalCAS)(nil)
+	_ Store                  = (*LocalCAS)(nil)
+	_ ConditionalDeleter     = (*LocalCAS)(nil)
+	_ minGracePeriodProvider = (*LocalCAS)(nil)
 )
 
 // NewLocalCAS initializes a LocalCAS rooted at root, creating the root and
@@ -40,6 +45,10 @@ func NewLocalCAS(root string, opts ...Option) (*LocalCAS, error) {
 		return nil, errors.New("blob: empty root directory")
 	}
 	cfg := resolveConfig(opts)
+	minGrace := defaultLocalCASMinGracePeriod
+	if cfg.minGracePeriodSet {
+		minGrace = cfg.MinGracePeriod
+	}
 	cleanRoot := filepath.Clean(root)
 	tmpDir := filepath.Join(cleanRoot, ".tmp")
 	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
@@ -47,11 +56,25 @@ func NewLocalCAS(root string, opts ...Option) (*LocalCAS, error) {
 	}
 	sweepStaleTempFiles(tmpDir, cfg.Now().UTC().Add(-defaultLocalCASTmpSweepAge))
 	return &LocalCAS{
-		root:         cleanRoot,
-		tmpDir:       tmpDir,
-		maxBlobBytes: cfg.MaxBlobBytes,
-		now:          cfg.Now,
+		root:           cleanRoot,
+		tmpDir:         tmpDir,
+		maxBlobBytes:   cfg.MaxBlobBytes,
+		minGracePeriod: minGrace,
+		now:            cfg.Now,
 	}, nil
+}
+
+// MinGracePeriod returns the minimum MarkAndSweep grace period floor enforced
+// by this LocalCAS to protect in-flight writes from accidental tiny grace values.
+func (c *LocalCAS) MinGracePeriod() time.Duration {
+	if c == nil {
+		return 0
+	}
+	return c.minGracePeriod
+}
+
+func (c *LocalCAS) minGCGracePeriod() time.Duration {
+	return c.MinGracePeriod()
 }
 
 func sweepStaleTempFiles(tmpDir string, cutoff time.Time) {

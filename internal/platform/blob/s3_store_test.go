@@ -29,17 +29,19 @@ type fakeS3Obj struct {
 }
 
 type fakeBlobS3Server struct {
-	mu       sync.Mutex
-	objects  map[string]fakeS3Obj
-	pageCap  int
-	now      func() time.Time
-	onPut    func(key string)
-	putCount int
-	headCnt  int
-	getCnt   int
-	delCnt   int
-	listCnt  int
-	badHash  string
+	mu           sync.Mutex
+	objects      map[string]fakeS3Obj
+	pageCap      int
+	now          func() time.Time
+	onPut        func(key string)
+	onHead       func(key string)
+	lastDelMatch string
+	putCount     int
+	headCnt      int
+	getCnt       int
+	delCnt       int
+	listCnt      int
+	badHash      string
 }
 
 func newFakeBlobS3Server(pageCap int) (*fakeBlobS3Server, *httptest.Server) {
@@ -160,6 +162,7 @@ func (s *fakeBlobS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.headCnt++
 		obj, ok := s.objects[key]
+		onHead := s.onHead
 		s.mu.Unlock()
 		if !ok {
 			http.NotFound(w, r)
@@ -171,6 +174,9 @@ func (s *fakeBlobS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("ETag", `"`+obj.etag+`"`)
 		w.WriteHeader(http.StatusOK)
+		if onHead != nil {
+			onHead(key)
+		}
 
 	case http.MethodGet:
 		s.mu.Lock()
@@ -190,8 +196,22 @@ func (s *fakeBlobS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(obj.data)
 
 	case http.MethodDelete:
+		ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
 		s.mu.Lock()
 		s.delCnt++
+		s.lastDelMatch = ifMatch
+		if ifMatch != "" {
+			if obj, ok := s.objects[key]; ok {
+				want := `"` + obj.etag + `"`
+				if ifMatch != want && strings.Trim(ifMatch, `"`) != obj.etag {
+					s.mu.Unlock()
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = w.Write([]byte(`<Error><Code>PreconditionFailed</Code><Message>ETag mismatch</Message></Error>`))
+					return
+				}
+			}
+		}
 		delete(s.objects, key)
 		s.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
@@ -945,5 +965,106 @@ func TestS3StoreConditionalDeleteTOCTOUAndGracePeriodClamp(t *testing.T) {
 	}
 	if _, err := store.Stat(ctx, key); err != nil {
 		t.Fatalf("dedup-protected S3 blob was deleted under short gracePeriod: %v", err)
+	}
+}
+
+func TestS3StoreConditionalDeleteIfMatch412SkipAndRefreshMargin(t *testing.T) {
+	ctx := context.Background()
+	fake, srv := newFakeBlobS3Server(0)
+	defer srv.Close()
+
+	base := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	now := base
+	fake.now = func() time.Time { return now }
+
+	store, err := NewS3Store(fake.newClient(t, srv.URL), "goby", WithClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatalf("NewS3Store: %v", err)
+	}
+
+	// 1. Verify Put dedup refresh threshold (12h) has a 12h safety margin below 24h minGCGracePeriod.
+	payload := []byte("s3-refresh-margin-blob-payload")
+	key, _, err := store.Put(ctx, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("Put initial: %v", err)
+	}
+	puts0, _, _, _, _ := fake.counts()
+	if puts0 != 1 {
+		t.Fatalf("initial puts = %d, want 1", puts0)
+	}
+
+	// At +6h (< 12h): dedup skips PUT.
+	now = base.Add(6 * time.Hour)
+	if _, _, err := store.Put(ctx, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("Put +6h: %v", err)
+	}
+	puts6, _, _, _, _ := fake.counts()
+	if puts6 != 1 {
+		t.Fatalf("expected dedup skip at +6h, puts=%d want 1", puts6)
+	}
+
+	// At +13h (>= 12h, well before 24h GC grace floor): Put re-uploads to refresh LastModified & ETag.
+	now = base.Add(13 * time.Hour)
+	if _, _, err := store.Put(ctx, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("Put +13h: %v", err)
+	}
+	puts13, _, _, _, _ := fake.counts()
+	if puts13 != 2 {
+		t.Fatalf("expected dedup refresh re-PUT at +13h (>= 12h threshold), puts=%d want 2", puts13)
+	}
+
+	// 2. Multi-node concurrent ETag change between HEAD and DELETE -> S3 returns 412
+	// PreconditionFailed -> DeleteIfOlderThan returns (false, nil) and retains the blob!
+	gcNow := base.Add(10 * 24 * time.Hour)
+	now = gcNow
+	objKey := store.objectKey(key)
+
+	// Simulate another node concurrently re-PUTting the object (changing its ETag)
+	// immediately after Node A's HEAD in DeleteIfOlderThan completes.
+	mutated := false
+	fake.mu.Lock()
+	fake.onHead = func(k string) {
+		if k == objKey && !mutated {
+			mutated = true
+			fake.mu.Lock()
+			if obj, ok := fake.objects[k]; ok {
+				obj.etag = "concurrently-refreshed-etag-v2"
+				obj.modTime = gcNow
+				fake.objects[k] = obj
+			}
+			fake.mu.Unlock()
+		}
+	}
+	fake.mu.Unlock()
+
+	res, err := MarkAndSweep(ctx, store, map[string]struct{}{}, gcNow, DefaultGCGracePeriod)
+	if err != nil {
+		t.Fatalf("MarkAndSweep with 412 race: %v", err)
+	}
+	if res.Deleted != 0 || res.GraceRetained != 1 {
+		t.Fatalf("expected 412 skip -> Deleted=0 GraceRetained=1, got %+v", res)
+	}
+	fake.mu.Lock()
+	gotIfMatch := fake.lastDelMatch
+	fake.mu.Unlock()
+	if gotIfMatch == "" {
+		t.Fatal("expected DeleteIfOlderThan to send non-empty If-Match header")
+	}
+	if !fake.hasObject(objKey) {
+		t.Fatal("blob was deleted despite 412 PreconditionFailed ETag mismatch!")
+	}
+
+	// 3. Without concurrent modification, conditional DeleteIfOlderThan succeeds with matching If-Match.
+	fake.mu.Lock()
+	fake.onHead = nil
+	fake.mu.Unlock()
+	later := gcNow.Add(10 * 24 * time.Hour)
+	now = later
+	resDel, err := MarkAndSweep(ctx, store, map[string]struct{}{}, later, DefaultGCGracePeriod)
+	if err != nil {
+		t.Fatalf("MarkAndSweep clean delete: %v", err)
+	}
+	if resDel.Deleted != 1 || fake.hasObject(objKey) {
+		t.Fatalf("expected conditional delete to succeed on matching ETag, res=%+v exists=%v", resDel, fake.hasObject(objKey))
 	}
 }

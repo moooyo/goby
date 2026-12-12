@@ -28,6 +28,9 @@ const (
 	// singleflightLoadTimeout bounds singleflight DB loads so first-caller
 	// cancellation cannot cascade to coalesced waiters.
 	singleflightLoadTimeout = 30 * time.Second
+	// defaultUserDeltaTTL bounds write-through Read-Your-Writes deltas so stale
+	// entries expire automatically and never mask cross-node DB updates forever.
+	defaultUserDeltaTTL = 15 * time.Second
 )
 
 // IndexConfig configures memory and user-cache budgets for Index.
@@ -75,6 +78,7 @@ type memLibraryShard struct {
 type writeThroughDelta struct {
 	state        UserItemSummary
 	progressOnly bool
+	expiresAt    time.Time
 }
 
 type userEntry struct {
@@ -110,6 +114,8 @@ type Index struct {
 	users        map[int64]*userEntry
 	userLRU      *list.List
 	userInflight map[int64]*userLoadCall
+	deltaTTL     time.Duration
+	nowFn        func() time.Time
 }
 
 // NewIndex constructs an Index with the given budget configuration.
@@ -127,6 +133,33 @@ func NewIndex(cfg IndexConfig) *Index {
 		users:        make(map[int64]*userEntry),
 		userLRU:      list.New(),
 		userInflight: make(map[int64]*userLoadCall),
+		deltaTTL:     defaultUserDeltaTTL,
+		nowFn:        time.Now,
+	}
+}
+
+func (idx *Index) now() time.Time {
+	if idx.nowFn != nil {
+		return idx.nowFn()
+	}
+	return time.Now()
+}
+
+func (idx *Index) userDeltaTTL() time.Duration {
+	if idx.deltaTTL > 0 {
+		return idx.deltaTTL
+	}
+	return defaultUserDeltaTTL
+}
+
+func (idx *Index) pruneExpiredDeltasLocked(u *userEntry, now time.Time) {
+	if u == nil || len(u.deltas) == 0 {
+		return
+	}
+	for id, d := range u.deltas {
+		if !d.expiresAt.IsZero() && !now.Before(d.expiresAt) {
+			delete(u.deltas, id)
+		}
 	}
 }
 
@@ -404,10 +437,16 @@ func (idx *Index) ApplyUserStateDelta(userID, itemID int64, state UserItemSummar
 	if userID == 0 || itemID <= 0 {
 		return
 	}
+	now := idx.now()
 	idx.userMu.Lock()
 	u := idx.ensureUserLocked(userID)
+	idx.pruneExpiredDeltasLocked(u, now)
 	u.states[itemID] = state
-	u.deltas[itemID] = writeThroughDelta{state: state, progressOnly: false}
+	u.deltas[itemID] = writeThroughDelta{
+		state:        state,
+		progressOnly: false,
+		expiresAt:    now.Add(idx.userDeltaTTL()),
+	}
 	idx.userMu.Unlock()
 }
 
@@ -418,8 +457,10 @@ func (idx *Index) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix 
 	if userID == 0 || itemID <= 0 {
 		return
 	}
+	now := idx.now()
 	idx.userMu.Lock()
 	u := idx.ensureUserLocked(userID)
+	idx.pruneExpiredDeltasLocked(u, now)
 	st := u.states[itemID]
 	if lastPlayedUnix > 0 && st.LastPlayedUnix > lastPlayedUnix {
 		idx.userMu.Unlock()
@@ -431,6 +472,7 @@ func (idx *Index) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix 
 	}
 	u.states[itemID] = st
 
+	expiresAt := now.Add(idx.userDeltaTTL())
 	if existing, ok := u.deltas[itemID]; ok {
 		if lastPlayedUnix > 0 && existing.state.LastPlayedUnix > lastPlayedUnix {
 			idx.userMu.Unlock()
@@ -440,6 +482,7 @@ func (idx *Index) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix 
 		if lastPlayedUnix > 0 || existing.state.LastPlayedUnix == 0 {
 			existing.state.LastPlayedUnix = lastPlayedUnix
 		}
+		existing.expiresAt = expiresAt
 		u.deltas[itemID] = existing
 	} else {
 		u.deltas[itemID] = writeThroughDelta{
@@ -448,6 +491,7 @@ func (idx *Index) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix 
 				LastPlayedUnix: lastPlayedUnix,
 			},
 			progressOnly: true,
+			expiresAt:    expiresAt,
 		}
 	}
 	idx.userMu.Unlock()
@@ -500,6 +544,7 @@ func (idx *Index) getOrLoadUserStates(ctx context.Context, userID int64, loader 
 				}
 				if loadErr == nil {
 					u := idx.ensureUserLocked(userID)
+					idx.pruneExpiredDeltasLocked(u, idx.now())
 					if !u.loaded {
 						merged := make(map[int64]UserItemSummary, len(loaded)+len(u.deltas))
 						for id, st := range loaded {
@@ -549,9 +594,15 @@ func (idx *Index) getWriteThroughDeltas(userID int64) map[int64]writeThroughDelt
 	if userID == 0 {
 		return nil
 	}
+	now := idx.now()
 	idx.userMu.Lock()
 	u, ok := idx.users[userID]
 	if !ok || len(u.deltas) == 0 {
+		idx.userMu.Unlock()
+		return nil
+	}
+	idx.pruneExpiredDeltasLocked(u, now)
+	if len(u.deltas) == 0 {
 		idx.userMu.Unlock()
 		return nil
 	}

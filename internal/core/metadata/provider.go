@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/platform/netguard"
 )
 
 const (
@@ -109,20 +110,22 @@ type SubtitleProvider interface {
 // HTTPProviderConfig configures an out-of-process HTTP/JSON provider speaking
 // Goby's /v1/search, /v1/metadata, and /v1/subtitles/search protocol.
 type HTTPProviderConfig struct {
-	Name       string
-	BaseURL    string
-	Token      string
-	Timeout    time.Duration
-	HTTPClient *http.Client
+	Name          string
+	BaseURL       string
+	Token         string
+	Timeout       time.Duration
+	HTTPClient    *http.Client
+	AllowLoopback bool
 }
 
 // HTTPProvider invokes an out-of-process metadata and subtitle provider over
-// pure Go stdlib net/http with strict scheme, timeout, and 2 MiB JSON body caps.
+// pure Go stdlib net/http with strict SSRF dialing, scheme, timeout, and 2 MiB JSON body caps.
 type HTTPProvider struct {
 	name    string
 	baseURL string
 	token   string
 	client  *http.Client
+	netOpts netguard.Options
 }
 
 var (
@@ -141,6 +144,14 @@ func NewHTTPProvider(cfg HTTPProviderConfig) (*HTTPProvider, error) {
 	if err != nil {
 		return nil, fmt.Errorf("metadata: provider %q: %w", name, err)
 	}
+	allowLoopback := cfg.AllowLoopback || netguard.IsLoopbackURL(baseURL)
+	netOpts := netguard.Options{
+		AllowLoopback: allowLoopback,
+		AllowPrivate:  false,
+	}
+	if err := netguard.ValidateURL(baseURL, netOpts); err != nil {
+		return nil, fmt.Errorf("metadata: provider %q: %w", name, err)
+	}
 	token := strings.TrimSpace(cfg.Token)
 	if strings.ContainsAny(token, "\x00\r\n") {
 		return nil, fmt.Errorf("metadata: provider %q: token contains control characters", name)
@@ -152,12 +163,11 @@ func NewHTTPProvider(cfg HTTPProviderConfig) (*HTTPProvider, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{
-			Timeout: timeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		client = netguard.NewSafeHTTPClient(timeout, netOpts)
+	} else if client.CheckRedirect == nil {
+		cp := *client
+		cp.CheckRedirect = netguard.DisableRedirects
+		client = &cp
 	}
 
 	return &HTTPProvider{
@@ -165,6 +175,7 @@ func NewHTTPProvider(cfg HTTPProviderConfig) (*HTTPProvider, error) {
 		baseURL: baseURL,
 		token:   token,
 		client:  client,
+		netOpts: netOpts,
 	}, nil
 }
 
@@ -203,7 +214,7 @@ func (p *HTTPProvider) Search(ctx context.Context, req ProviderSearchRequest) ([
 		if strings.TrimSpace(c.Provider) == "" {
 			c.Provider = p.name
 		}
-		c.PosterURL = sanitizeExternalHTTPURL(c.PosterURL)
+		c.PosterURL = sanitizeExternalHTTPURL(c.PosterURL, p.netOpts)
 		out[i] = c
 	}
 	return out, nil
@@ -283,7 +294,7 @@ func (p *HTTPProvider) fetchMetadataResponse(ctx context.Context, req ProviderMe
 }
 
 func (p *HTTPProvider) downloadArtwork(ctx context.Context, rawURL string) ([]byte, bool) {
-	cleanURL := sanitizeExternalHTTPURL(rawURL)
+	cleanURL := sanitizeExternalHTTPURL(rawURL, p.netOpts)
 	if cleanURL == "" {
 		return nil, false
 	}
@@ -293,12 +304,10 @@ func (p *HTTPProvider) downloadArtwork(ctx context.Context, rawURL string) ([]by
 	}
 	client := p.client
 	if client == nil {
-		client = &http.Client{Timeout: defaultHTTPProviderTimeout}
+		client = netguard.NewSafeHTTPClient(defaultHTTPProviderTimeout, p.netOpts)
 	}
 	noRedirectClient := *client
-	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
+	noRedirectClient.CheckRedirect = netguard.DisableRedirects
 	resp, err := noRedirectClient.Do(httpReq)
 	if err != nil {
 		return nil, false
@@ -336,7 +345,7 @@ func (p *HTTPProvider) SearchSubtitles(ctx context.Context, req ProviderSubtitle
 		if strings.TrimSpace(r.Provider) == "" {
 			r.Provider = p.name
 		}
-		r.DownloadURL = sanitizeExternalHTTPURL(r.DownloadURL)
+		r.DownloadURL = sanitizeExternalHTTPURL(r.DownloadURL, p.netOpts)
 		out[i] = r
 	}
 	return out, nil
@@ -392,20 +401,16 @@ func (p *HTTPProvider) doPostJSON(ctx context.Context, endpoint string, reqBody 
 	return nil
 }
 
-func sanitizeExternalHTTPURL(raw string) string {
+func sanitizeExternalHTTPURL(raw string, opts netguard.Options) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || strings.ContainsAny(raw, "\x00\r\n") {
 		return ""
 	}
+	if err := netguard.ValidateURL(raw, opts); err != nil {
+		return ""
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return ""
-	}
-	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-	if scheme != "http" && scheme != "https" {
-		return ""
-	}
-	if strings.TrimSpace(u.Host) == "" {
 		return ""
 	}
 	return u.String()
@@ -516,7 +521,14 @@ func validateProviderBaseURL(raw string) (string, error) {
 	u.Scheme = scheme
 	u.RawQuery = ""
 	u.Fragment = ""
-	return strings.TrimRight(u.String(), "/"), nil
+	normalized := strings.TrimRight(u.String(), "/")
+	if err := netguard.ValidateURL(normalized, netguard.Options{
+		AllowLoopback: netguard.IsLoopbackURL(normalized),
+		AllowPrivate:  false,
+	}); err != nil {
+		return "", err
+	}
+	return normalized, nil
 }
 
 // TMDBProviderAdapter adapts the built-in *TMDBScraper to implement the

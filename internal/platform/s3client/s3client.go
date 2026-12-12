@@ -43,6 +43,9 @@ const (
 var (
 	// ErrNotFound is returned when the requested S3 object or bucket key does not exist.
 	ErrNotFound = errors.New("s3client: object not found")
+	// ErrPreconditionFailed is returned when a conditional S3 operation (such as
+	// DeleteObject with If-Match) fails with HTTP 412 Precondition Failed.
+	ErrPreconditionFailed = errors.New("s3client: precondition failed")
 	// ErrInvalidConfig is returned when mandatory S3 client configuration is missing.
 	ErrInvalidConfig = errors.New("s3client: invalid configuration")
 )
@@ -327,14 +330,28 @@ func (c *Client) HeadObject(ctx context.Context, key string) (ObjectInfo, error)
 
 // DeleteObject removes key. S3 treats deleting a missing key as idempotent success.
 func (c *Client) DeleteObject(ctx context.Context, key string) error {
+	return c.DeleteObjectIfMatch(ctx, key, "")
+}
+
+// DeleteObjectIfMatch removes key conditionally when etag is non-empty using
+// S3's If-Match precondition. Returns ErrPreconditionFailed on HTTP 412 when
+// another writer concurrently modified or refreshed the object, and nil on 404.
+func (c *Client) DeleteObjectIfMatch(ctx context.Context, key, etag string) error {
 	key = strings.TrimLeft(key, "/")
 	if key == "" {
 		return nil
 	}
-	_, err := c.s3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
+	input := &s3.DeleteObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(key),
-	})
+	}
+	if trimmedETag := strings.TrimSpace(etag); trimmedETag != "" {
+		if !strings.HasPrefix(trimmedETag, `"`) {
+			trimmedETag = `"` + trimmedETag + `"`
+		}
+		input.IfMatch = aws.String(trimmedETag)
+	}
+	_, err := c.s3Client.DeleteObject(ctx, input)
 	if err != nil {
 		mapped := mapS3Error("DeleteObject", key, err)
 		if errors.Is(mapped, ErrNotFound) {
@@ -501,14 +518,21 @@ func mapS3Error(op, key string, err error) error {
 		return fmt.Errorf("%w: %s %q", ErrNotFound, op, key)
 	}
 	var respErr *smithyhttp.ResponseError
-	if errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusNotFound {
-		return fmt.Errorf("%w: %s %q", ErrNotFound, op, key)
+	if errors.As(err, &respErr) {
+		switch respErr.HTTPStatusCode() {
+		case http.StatusNotFound:
+			return fmt.Errorf("%w: %s %q", ErrNotFound, op, key)
+		case http.StatusPreconditionFailed:
+			return fmt.Errorf("%w: %s %q", ErrPreconditionFailed, op, key)
+		}
 	}
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.ErrorCode() {
 		case "NoSuchKey", "NotFound", "404":
 			return fmt.Errorf("%w: %s %q", ErrNotFound, op, key)
+		case "PreconditionFailed", "412":
+			return fmt.Errorf("%w: %s %q", ErrPreconditionFailed, op, key)
 		}
 	}
 	return fmt.Errorf("s3client: %s %q: %w", op, key, err)

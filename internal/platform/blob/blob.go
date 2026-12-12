@@ -61,8 +61,14 @@ type Config struct {
 	Now func() time.Time
 	// S3RefreshAge overrides the age threshold after which S3Store.Put re-uploads
 	// deduplicated blobs to refresh LastModified for concurrent GC safety.
-	// Defaults to defaultS3RefreshAge (24h) when <= 0.
+	// Defaults to defaultS3RefreshAge (12h, well below the 24h minimum GC grace
+	// period) when <= 0.
 	S3RefreshAge time.Duration
+	// MinGracePeriod overrides the minimum MarkAndSweep grace period floor
+	// enforced by LocalCAS (defaults to 1h when unset). Setting <= 0 via
+	// WithMinGracePeriod disables the floor for fast unit tests.
+	MinGracePeriod    time.Duration
+	minGracePeriodSet bool
 }
 
 // Option customizes a Store implementation.
@@ -86,6 +92,18 @@ func WithClock(now func() time.Time) Option {
 func WithS3RefreshAge(d time.Duration) Option {
 	return func(cfg *Config) {
 		cfg.S3RefreshAge = d
+	}
+}
+
+// WithMinGracePeriod sets the minimum GC grace period floor for LocalCAS.
+// Passing d <= 0 explicitly disables the floor (intended only for fast unit tests).
+func WithMinGracePeriod(d time.Duration) Option {
+	return func(cfg *Config) {
+		if d < 0 {
+			d = 0
+		}
+		cfg.MinGracePeriod = d
+		cfg.minGracePeriodSet = true
 	}
 }
 

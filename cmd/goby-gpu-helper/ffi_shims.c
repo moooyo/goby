@@ -249,7 +249,7 @@ int goby_recv_ctrl_header(int sock, uint8_t hdr[4], int *out_fds, int max_fds, i
         }
     }
 
-    if ((msg.msg_flags & MSG_CTRUNC) != 0 || fd_err) {
+    if ((msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) != 0 || fd_err) {
         for (int i = 0; i < nfds; i++) {
             close(received_fds[i]);
         }

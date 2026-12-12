@@ -52,7 +52,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"goby_schema_migrations",
 		"users", "user_library_grants", "auth_sessions", "revocations",
 		"libraries", "storage_backends", "library_roots",
-		"catalog_items", "catalog_orderings", "catalog_item_external_ids", "library_item_counts",
+		"catalog_items", "catalog_orderings", "catalog_item_external_ids", "library_item_counts", "search_outbox",
 		"media_versions", "media_assets", "playable_segments", "media_streams", "media_attachments", "media_markers",
 		"collections", "collection_entries", "collection_shares",
 		"catalog_metadata", "entities", "item_entities",
@@ -130,6 +130,18 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"CREATE TRIGGER catalog_items_lib_counts_upd_trg",
 		"CREATE TRIGGER catalog_items_bump_search_seq_trg",
 		"CREATE TRIGGER catalog_metadata_bump_search_seq_trg",
+		"CREATE INDEX IF NOT EXISTS search_outbox_created_at_idx",
+		"CREATE TRIGGER catalog_items_search_outbox_ins_trg",
+		"CREATE TRIGGER catalog_items_search_outbox_upd_trg",
+		"CREATE TRIGGER catalog_items_search_outbox_del_trg",
+		"CREATE TRIGGER catalog_metadata_search_outbox_ins_trg",
+		"CREATE TRIGGER media_versions_search_outbox_upd_trg",
+		"CREATE TRIGGER media_assets_search_outbox_upd_trg",
+		"CREATE TRIGGER media_streams_search_outbox_ins_trg",
+		"CREATE TRIGGER item_entities_search_outbox_ins_trg",
+		"CREATE TRIGGER entities_search_outbox_upd_trg",
+		"CREATE TRIGGER libraries_search_outbox_del_trg",
+		"CREATE TRIGGER libraries_search_outbox_upd_trg",
 	} {
 		if !strings.Contains(sql, mustContain) {
 			t.Errorf("baseline schema missing required clause %q", mustContain)

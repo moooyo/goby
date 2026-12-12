@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/cluster"
+	"github.com/moooyo/goby/internal/platform/netguard"
 )
 
 const (
@@ -133,15 +135,27 @@ func NewPeerStore(local Store, cfg PeerConfig) (*PeerStore, error) {
 
 	hc := cfg.HTTPClient
 	if hc == nil {
-		var tr *http.Transport
-		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-			tr = base.Clone()
-		} else {
-			tr = &http.Transport{}
-		}
+		tr := netguard.NewSafeTransport(nil, netguard.Options{
+			AllowPrivate:  true,
+			AllowLoopback: true,
+		})
+		tr.DialContext = netguard.NewSafeDialContext(&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}, netguard.Options{
+			AllowPrivate:  true,
+			AllowLoopback: true,
+		})
 		tr.MaxIdleConns = 256
 		tr.MaxIdleConnsPerHost = 64
-		hc = &http.Client{Transport: tr}
+		hc = &http.Client{
+			Transport:     tr,
+			CheckRedirect: netguard.DisableRedirects,
+		}
+	} else if hc.CheckRedirect == nil {
+		cp := *hc
+		cp.CheckRedirect = netguard.DisableRedirects
+		hc = &cp
 	}
 
 	idleCh := make(chan struct{})
@@ -632,7 +646,10 @@ func (s *PeerStore) fetchFromSinglePeer(ctx context.Context, owner string, key S
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 		s.recordPeerSuccess(owner)
 		settled = true
-		return nil, false
+		// 404 is a normal cache miss (healthy peer), not a failure; still fall back
+		// to the clockwise secondary owner so ring membership joins/rebalances reuse
+		// warm segments held by the prior owner instead of cold re-transcoding.
+		return nil, true
 	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))

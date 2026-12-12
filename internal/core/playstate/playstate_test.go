@@ -904,6 +904,28 @@ func TestRefreshContainerRollupsAndPlaybackEventSQL(t *testing.T) {
 		}
 	}
 
+	for _, must := range []string{
+		"WITH ordered AS MATERIALIZED",
+		"ORDER BY container_id ASC",
+		"pg_advisory_xact_lock(",
+		"hashtextextended(",
+	} {
+		if !strings.Contains(pgLockContainerRollupsSQL, must) {
+			t.Errorf("pgLockContainerRollupsSQL missing %q:\n%s", must, pgLockContainerRollupsSQL)
+		}
+	}
+	for name, stmt := range map[string]string{
+		"pgSetFavoriteStateSQL":       pgSetFavoriteStateSQL,
+		"pgSetWatchedTrueSQL":         pgSetWatchedTrueSQL,
+		"pgSetWatchedFalseSQL":        pgSetWatchedFalseSQL,
+		"pgRecordStoppedCompletedSQL": pgRecordStoppedCompletedSQL,
+		"pgRecordStoppedProgressSQL":  pgRecordStoppedProgressSQL,
+	} {
+		if !strings.Contains(stmt, "now())") || !strings.Contains(stmt, "COALESCE($") {
+			t.Errorf("%s should fallback to PG server now() via COALESCE($ts::timestamptz, now()):\n%s", name, stmt)
+		}
+	}
+
 	// Verify playback_events insert SQL matches PlaybackEvent fields.
 	for _, must := range []string{
 		"INSERT INTO playback_events",

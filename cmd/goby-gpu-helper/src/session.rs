@@ -88,7 +88,13 @@ impl StreamSessionKey {
         if output_fmt != "mp4" || !job.mode.eq_ignore_ascii_case("window_cmaf") {
             return None;
         }
-        if !job.input_mode.eq_ignore_ascii_case("local_file") {
+        let is_local_or_fd = job.input_mode.eq_ignore_ascii_case("local_file")
+            || (job.input_mode.eq_ignore_ascii_case("fd")
+                && in_file
+                    .and_then(|f| f.metadata().ok())
+                    .map(|m| m.is_file())
+                    .unwrap_or(false));
+        if !is_local_or_fd {
             return None;
         }
         if job.source_interlaced
@@ -257,6 +263,21 @@ mod tests {
         let mut bad4 = sample_job();
         bad4.input_mode = "demux_stream".to_string();
         assert!(StreamSessionKey::from_job(&bad4, None, "mp4").is_none());
+
+        // Pure os.Root FD passing ("fd") is eligible when backed by a regular file,
+        // and rejected if no file descriptor is attached.
+        let mut fd_job = sample_job();
+        fd_job.input_mode = "fd".to_string();
+        fd_job.input_url.clear();
+        assert!(StreamSessionKey::from_job(&fd_job, None, "mp4").is_none());
+        let tmp_path = std::env::temp_dir().join(format!("goby-session-fd-test-{}.bin", std::process::id()));
+        std::fs::write(&tmp_path, b"test-media").expect("write temp media");
+        let tmp_file = File::open(&tmp_path).expect("open temp media");
+        let fd_key = StreamSessionKey::from_job(&fd_job, Some(&tmp_file), "mp4")
+            .expect("fd mode with regular File must be session-eligible");
+        assert!(fd_key.file_id.is_some());
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
 

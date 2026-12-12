@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/platform/netguard"
 )
 
 const (
@@ -71,11 +72,16 @@ type TMDBConfig struct {
 	// RetryBaseDelay sets the base backoff delay when HTTP 429 omits Retry-After.
 	// Zero defaults to 500ms.
 	RetryBaseDelay time.Duration
+
+	// AllowLoopback permits loopback destinations (127.0.0.0/8, ::1, localhost)
+	// for local test servers. Loopback is also permitted automatically when
+	// BaseURL or ImageBaseURL is explicitly configured to a loopback address.
+	AllowLoopback bool
 }
 
 // TMDBScraper implements Scraper against The Movie Database (TMDB) v3 REST API
-// using pure Go stdlib networking with strict response size, rate limit, retry,
-// and timeout bounds.
+// using pure Go stdlib networking with strict SSRF dialing, response size, rate
+// limit, retry, and timeout bounds.
 type TMDBScraper struct {
 	apiKey         string
 	useBearer      bool
@@ -83,6 +89,7 @@ type TMDBScraper struct {
 	imageBaseURL   string
 	language       string
 	client         *http.Client
+	netOpts        netguard.Options
 	disableArtwork bool
 	limiter        *tokenBucket
 	maxRetries     int
@@ -108,6 +115,18 @@ func NewTMDBScraper(cfg TMDBConfig) (*TMDBScraper, error) {
 		imageBaseURL = defaultTMDBImageBaseURL
 	}
 
+	allowLoopback := cfg.AllowLoopback || netguard.IsLoopbackURL(baseURL) || netguard.IsLoopbackURL(imageBaseURL)
+	netOpts := netguard.Options{
+		AllowLoopback: allowLoopback,
+		AllowPrivate:  false,
+	}
+	if err := netguard.ValidateURL(baseURL, netOpts); err != nil {
+		return nil, fmt.Errorf("metadata: tmdb base url: %w", err)
+	}
+	if err := netguard.ValidateURL(imageBaseURL, netOpts); err != nil {
+		return nil, fmt.Errorf("metadata: tmdb image base url: %w", err)
+	}
+
 	language := strings.TrimSpace(cfg.Language)
 	if language == "" {
 		language = defaultTMDBLanguage
@@ -115,12 +134,11 @@ func NewTMDBScraper(cfg TMDBConfig) (*TMDBScraper, error) {
 
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{
-			Timeout: defaultTMDBTimeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		client = netguard.NewSafeHTTPClient(defaultTMDBTimeout, netOpts)
+	} else if client.CheckRedirect == nil {
+		cp := *client
+		cp.CheckRedirect = netguard.DisableRedirects
+		client = &cp
 	}
 
 	rate := cfg.RateLimitPerSec
@@ -154,6 +172,7 @@ func NewTMDBScraper(cfg TMDBConfig) (*TMDBScraper, error) {
 		imageBaseURL:   imageBaseURL,
 		language:       language,
 		client:         client,
+		netOpts:        netOpts,
 		disableArtwork: cfg.DisableArtwork,
 		limiter:        limiter,
 		maxRetries:     maxRetries,
@@ -959,6 +978,9 @@ func (s *TMDBScraper) downloadArtwork(ctx context.Context, rawPath string) ([]by
 	}
 
 	imgURL := s.imageBaseURL + "/" + strings.TrimPrefix(imgPath, "/")
+	if err := netguard.ValidateURL(imgURL, s.netOpts); err != nil {
+		return nil, false
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, imgURL, nil)
 	if err != nil {
 		return nil, false
