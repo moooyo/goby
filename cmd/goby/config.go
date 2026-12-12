@@ -63,6 +63,9 @@ type Config struct {
 	SegCacheMaxMB          int
 	SegCacheSpillDir       string
 	CQRSMaxMB              int
+	SearchBackend          string
+	SearchBin              string
+	SearchIndexDir         string
 	FFmpegBin              string
 	FFprobeBin             string
 	HWBackend              string
@@ -333,6 +336,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		SegCacheMaxMB:          segCacheMaxMB,
 		SegCacheSpillDir:       strings.TrimSpace(getenv("GOBY_SEGCACHE_SPILL_DIR")),
 		CQRSMaxMB:              cqrsMaxMB,
+		SearchBackend:          strings.ToLower(strings.TrimSpace(getenv("GOBY_SEARCH_BACKEND"))),
+		SearchBin:              strings.TrimSpace(getenv("GOBY_SEARCH_BIN")),
+		SearchIndexDir:         strings.TrimSpace(getenv("GOBY_SEARCH_INDEX_DIR")),
 		FFmpegBin:              ffmpegBin,
 		FFprobeBin:             strings.TrimSpace(getenv("GOBY_FFPROBE")),
 		HWBackend:              strings.ToLower(strings.TrimSpace(getenv("GOBY_HW_BACKEND"))),
@@ -451,6 +457,11 @@ func (c Config) Validate() error {
 	case "", "debug", "info", "warn", "error":
 	default:
 		return fmt.Errorf("config: unsupported GOBY_LOG_LEVEL %q (must be debug|info|warn|error)", c.LogLevel)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.SearchBackend)) {
+	case "", "pg", "tantivy":
+	default:
+		return fmt.Errorf("config: unsupported GOBY_SEARCH_BACKEND %q (must be pg|tantivy)", c.SearchBackend)
 	}
 	if strings.ContainsAny(c.InternalListenAddr, "\x00\r\n") {
 		return errors.New("config: GOBY_INTERNAL_LISTEN_ADDR contains control characters")

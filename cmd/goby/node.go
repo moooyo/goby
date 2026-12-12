@@ -40,6 +40,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/s3client"
+	"github.com/moooyo/goby/internal/platform/search"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -147,6 +148,8 @@ type Node struct {
 	localHW          ffmpeg.HardwareMatrix
 	warmPool      *gpupool.Pool
 	bgPool        *gpupool.Pool
+	searchClient  *search.Client
+	searchSyncer  *catalog.SearchSyncer
 	identity    *identity.Service
 	catalog     *catalog.Service
 	collections *collections.Service
@@ -532,6 +535,28 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	})
 	catalogSvc := catalog.NewService(catalogIdx, deps.CatalogRepo)
 	catalogSvc.SetEventBus(eventBus)
+
+	var (
+		searchClient *search.Client
+		searchSyncer *catalog.SearchSyncer
+	)
+	if strings.EqualFold(strings.TrimSpace(cfg.SearchBackend), "tantivy") {
+		if searchStore, ok := deps.CatalogRepo.(catalog.SearchStore); ok {
+			indexDir := strings.TrimSpace(cfg.SearchIndexDir)
+			if indexDir == "" && strings.TrimSpace(cfg.BlobDir) != "" {
+				indexDir = filepath.Join(filepath.Dir(cfg.BlobDir), "search-index")
+			}
+			searchClient = search.NewClient(search.Config{
+				BinPath:  cfg.SearchBin,
+				IndexDir: indexDir,
+				Logger:   logger,
+			})
+			searchSyncer = catalog.NewSearchSyncer(searchStore, searchClient, eventBus, catalog.SearchSyncerConfig{
+				Logger: logger,
+			})
+			catalogSvc.SetSearchEngine(searchClient)
+		}
+	}
 
 	collectionsRepo := deps.CollectionsRepo
 	if collectionsRepo == nil {
@@ -1023,6 +1048,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		localHW:         localHW,
 		warmPool:        warmPool,
 		bgPool:          bgPool,
+		searchClient:    searchClient,
+		searchSyncer:    searchSyncer,
 		identity:        identitySvc,
 		catalog:         catalogSvc,
 		collections:     collectionsSvc,
@@ -1478,6 +1505,19 @@ func (n *Node) Start(ctx context.Context) error {
 		bgStartCancel()
 	}
 
+	if n.searchClient != nil {
+		searchStartCtx, searchStartCancel := context.WithTimeout(ctx, 15*time.Second)
+		if startErr := n.searchClient.Start(searchStartCtx); startErr != nil {
+			n.logger.Warn("tantivy goby-search startup failed; falling back to PostgreSQL search",
+				"node_id", n.cfg.NodeID,
+				"err", startErr,
+			)
+		} else if n.searchSyncer != nil {
+			n.searchSyncer.Start(ctx)
+		}
+		searchStartCancel()
+	}
+
 	n.playstate.Start(ctx)
 	n.jobsRunner.Start(ctx)
 	n.startPeriodicJobs(ctx)
@@ -1611,6 +1651,14 @@ func (n *Node) Close(ctx context.Context) error {
 	}
 	if n.ownedRingStore != nil {
 		if err := n.ownedRingStore.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.searchSyncer != nil {
+		n.searchSyncer.Close()
+	}
+	if n.searchClient != nil {
+		if err := n.searchClient.Close(ctx); err != nil {
 			errs = append(errs, err)
 		}
 	}

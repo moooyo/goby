@@ -86,11 +86,12 @@ type detailLoadCall struct {
 // overlays for instant Read-Your-Writes. When backed by an in-memory test stub,
 // Service serves from the lightweight Index in mem_index.go.
 type Service struct {
-	index       *Index
-	repo        Repository
-	detailCache *detailCache
-	eventBus    bus.Bus
-	pgDirect    bool
+	index        *Index
+	repo         Repository
+	detailCache  *detailCache
+	eventBus     bus.Bus
+	searchEngine SearchEngine
+	pgDirect     bool
 
 	libsMu           sync.RWMutex
 	cachedLibs       []LibraryView
@@ -947,6 +948,22 @@ func (s *Service) BrowseLibrary(
 	}
 
 	if s.pgDirect {
+		if s.searchEngine != nil && s.searchEngine.Ready() {
+			var kinds []ItemKind
+			if kind != "" {
+				kinds = []ItemKind{kind}
+			}
+			if items, total, used, err := s.queryGridViaEngine(ctx, access, LongTailFilter{
+				LibraryIDs: []int64{libraryID},
+				Kinds:      kinds,
+				SortBy:     sortBy,
+				Desc:       desc,
+				Offset:     offset,
+				Limit:      limit,
+			}); err == nil && used {
+				return items, total, nil
+			}
+		}
 		items, total, err := s.repo.QueryLibraryFallback(ctx, access, libraryID, kind, sortBy, desc, offset, limit)
 		if err != nil {
 			return nil, 0, err
@@ -1208,6 +1225,9 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 		}
 		if len(libIDs) == 0 {
 			return nil, nil
+		}
+		if items, used, err := s.searchViaEngine(ctx, access, libIDs, query, kinds, limit); err == nil && used {
+			return items, nil
 		}
 		fbRepo, ok := s.repo.(SearchFallbackRepository)
 		if !ok {
@@ -1665,6 +1685,11 @@ func (s *Service) SupportsLongTail() bool {
 func (s *Service) QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error) {
 	if s.repo == nil {
 		return nil, 0, ErrNotFound
+	}
+	if s.pgDirect && s.searchEngine != nil && s.searchEngine.Ready() {
+		if items, total, used, err := s.queryGridViaEngine(ctx, access, filter); err == nil && used {
+			return items, total, nil
+		}
 	}
 	items, total, err := s.repo.QueryLongTail(ctx, access, filter)
 	if err != nil {

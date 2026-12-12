@@ -238,6 +238,7 @@ func TestNoCLIFfmpegInProductionCode(t *testing.T) {
 		"internal/kernel/gpupool/pool.go":    true,
 		"internal/kernel/gpupool/hwprobe.go": true,
 		"internal/kernel/gpupool/warmup.go":  true,
+		"internal/platform/search/client.go": true, // resident Rust goby-search (Tantivy) subprocess
 	}
 	for _, top := range []string{"cmd", "internal"} {
 		base := filepath.Join(root, top)
