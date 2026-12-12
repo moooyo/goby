@@ -17,6 +17,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 )
 
 const (
@@ -150,10 +151,29 @@ func runNodeWarmHelperProcess() int {
 				continue
 			}
 			if outFD != nil {
-				_, _ = outFD.Write(initSeg)
-				for _, frag := range frags {
-					_, _ = outFD.Write(frag)
+				fw := mediaframe.NewWriter(outFD)
+				_ = fw.WriteFrame(mediaframe.Header{
+					Type:      mediaframe.TypeInit,
+					Flags:     mediaframe.FlagVideo,
+					SegIndex:  mediaframe.NoSegment,
+					PartIndex: mediaframe.NoPart,
+				}, initSeg)
+				for i, frag := range frags {
+					_ = fw.WriteFrame(mediaframe.Header{
+						Type:       mediaframe.TypePart,
+						Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
+						SegIndex:   uint32(job.StartSegment + i),
+						PartIndex:  0,
+						StartUS:    (job.StartMS + int64(i)*4000) * 1000,
+						DurationUS: 4_000_000,
+					}, frag)
 				}
+				_ = fw.WriteFrame(mediaframe.Header{
+					Type:      mediaframe.TypeEOS,
+					Flags:     mediaframe.FlagVideo | mediaframe.FlagFinalPart,
+					SegIndex:  mediaframe.NoSegment,
+					PartIndex: mediaframe.NoPart,
+				}, nil)
 			}
 			closeFDs()
 			_ = conn.Send(helperwire.Message{

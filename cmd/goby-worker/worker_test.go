@@ -22,6 +22,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
@@ -859,9 +860,15 @@ func buildWorkerSyntheticCMAFStream(t *testing.T, audioOnly bool, startBaseMS in
 		t.Fatalf("BuildInitSegment: %v", err)
 	}
 
-	var stream bytes.Buffer
-	stream.Write(initBytes)
+	var out bytes.Buffer
+	fw := mediaframe.NewWriter(&out)
+	trackFlag := mediaframe.FlagVideo
+	if audioOnly {
+		trackFlag = mediaframe.FlagAudio
+	}
+	_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: trackFlag, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, initBytes)
 
+	startSeg := int(startBaseMS / max(int64(1), fragDurMS))
 	for i := 0; i < fragCount; i++ {
 		fragStartMS := startBaseMS + int64(i)*fragDurMS
 		var segTracks []cmaf.SegmentTrack
@@ -897,14 +904,22 @@ func buildWorkerSyntheticCMAFStream(t *testing.T, audioOnly bool, startBaseMS in
 			}
 		}
 
-		segBytes, err := cmaf.BuildMediaSegment(uint32(i+1), segTracks)
+		segBytes, err := cmaf.BuildMediaSegment(uint32(startSeg+i+1), segTracks)
 		if err != nil {
 			t.Fatalf("BuildMediaSegment(%d): %v", i+1, err)
 		}
-		stream.Write(segBytes)
+		_ = fw.WriteFrame(mediaframe.Header{
+			Type:       mediaframe.TypePart,
+			Flags:      trackFlag | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
+			SegIndex:   uint32(startSeg + i),
+			PartIndex:  0,
+			StartUS:    fragStartMS * 1000,
+			DurationUS: uint32(fragDurMS * 1000),
+		}, segBytes)
 	}
+	_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: trackFlag | mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
 
-	return stream.Bytes()
+	return out.Bytes()
 }
 
 func TestWorkerFakeHelperProcess(t *testing.T) {
@@ -1011,7 +1026,7 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 			gridMS    = int64(4000)
 			fragCount = 3
 		)
-		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, false, 0, fragCount, gridMS), swHW)
+		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, false, int64(startSeg)*gridMS, fragCount, gridMS), swHW)
 
 		var frames []workerwire.SegmentFrame
 		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
@@ -1048,7 +1063,7 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 				t.Fatalf("frame[%d].Index = %d, want %d", offset+1, f.Index, wantIdx)
 			}
 			frag := parseWorkerEmittedFragment(t, initSeg, f.Data)
-			wantSeq := uint32(startSeg+offset)*stream.ChunkedSequenceStride + 1
+			wantSeq := uint32(startSeg + offset + 1)
 			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
 				t.Errorf("seg %d: mfhd.sequence_number = %d, want %d", wantIdx, frag.Sequence, wantSeq)
@@ -1061,12 +1076,12 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 
 	t.Run("window_cmaf_prefers_explicit_start_ms", func(t *testing.T) {
 		const (
-			startSeg        = 5
+			startSeg        = 3
 			explicitStartMS = int64(12000)
 			gridMS          = int64(4000)
 			fragCount       = 2
 		)
-		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, false, 0, fragCount, gridMS), swHW)
+		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, false, explicitStartMS, fragCount, gridMS), swHW)
 
 		var frames []workerwire.SegmentFrame
 		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
@@ -1097,7 +1112,7 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 		initSeg := frames[0].Data
 		for offset := 0; offset < fragCount; offset++ {
 			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Data)
-			wantSeq := uint32(startSeg+offset)*stream.ChunkedSequenceStride + 1
+			wantSeq := uint32(startSeg + offset + 1)
 			wantDTS := uint64(explicitStartMS+int64(offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
 				t.Errorf("offset %d: mfhd.sequence_number = %d, want %d", offset, frag.Sequence, wantSeq)
@@ -1114,7 +1129,7 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 			gridMS    = int64(4000)
 			fragCount = 2
 		)
-		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, true, 0, fragCount, gridMS), swHW)
+		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, true, int64(startSeg)*gridMS, fragCount, gridMS), swHW)
 
 		var frames []workerwire.SegmentFrame
 		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
@@ -1189,7 +1204,7 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 		initSeg := frames[0].Data
 		for offset := 0; offset < fragCount; offset++ {
 			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Data)
-			wantSeq := uint32(startSeg+offset)*stream.ChunkedSequenceStride + 1
+			wantSeq := uint32(startSeg + offset + 1)
 			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
 				t.Errorf("offset %d: mfhd.sequence_number = %d, want %d", offset, frag.Sequence, wantSeq)
@@ -1199,20 +1214,9 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 			}
 		}
 	})
-
-	t.Run("negative_start_segment_clamps_to_zero", func(t *testing.T) {
-		opts := jobStreamSplitOptions(workerwire.WindowJobHeader{
-			Mode:         modeWindowCMAF,
-			StartSegment: -3,
-			WindowSpec:   &ffmpeg.WindowTranscodeSpec{},
-		})
-		if opts.AnchorStartMS != 0 || opts.StartSequence != 1 {
-			t.Fatalf("unexpected clamped split opts: %+v", opts)
-		}
-	})
 }
 
-func buildWorkerMultiFrameAACStream(t *testing.T, baseStartUnits uint64, chunks, framesPerChunk int) []byte {
+func buildWorkerAlignedAudioMediaFrameStream(t *testing.T, startSeg int, schedule []workerwire.SegmentWindow) []byte {
 	t.Helper()
 	initBytes, err := cmaf.BuildInitSegment([]cmaf.TrackConfig{
 		{
@@ -1228,31 +1232,33 @@ func buildWorkerMultiFrameAACStream(t *testing.T, baseStartUnits uint64, chunks,
 		t.Fatalf("BuildInitSegment: %v", err)
 	}
 	var buf bytes.Buffer
-	buf.Write(initBytes)
-	curDTS := baseStartUnits
-	for c := 0; c < chunks; c++ {
-		samples := make([]cmaf.Sample, framesPerChunk)
-		for i := range samples {
-			samples[i] = cmaf.Sample{
-				Data:     []byte{byte(c), byte(i), 0x11, 0x22, 0x33, 0x44},
-				Duration: 1024,
-				IsSync:   true,
-			}
-		}
-		seg, err := cmaf.BuildMediaSegment(uint32(c+1), []cmaf.SegmentTrack{
+	fw := mediaframe.NewWriter(&buf)
+	_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagAudio, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, initBytes)
+	for i, slot := range schedule {
+		durMS := max(int64(1), slot.EndMS-slot.StartMS)
+		seg, err := cmaf.BuildMediaSegment(uint32(startSeg+i+1), []cmaf.SegmentTrack{
 			{
 				TrackID:             1,
 				Codec:               cmaf.CodecAAC,
-				BaseMediaDecodeTime: curDTS,
-				Samples:             samples,
+				BaseMediaDecodeTime: uint64(slot.StartMS) * 48,
+				Samples: []cmaf.Sample{
+					{Data: []byte{byte(i), 0x11, 0x22, 0x33}, Duration: uint32(durMS * 48), IsSync: true},
+				},
 			},
 		})
 		if err != nil {
-			t.Fatalf("BuildMediaSegment(%d): %v", c+1, err)
+			t.Fatalf("BuildMediaSegment(%d): %v", i, err)
 		}
-		buf.Write(seg)
-		curDTS += uint64(framesPerChunk) * 1024
+		_ = fw.WriteFrame(mediaframe.Header{
+			Type:       mediaframe.TypePart,
+			Flags:      mediaframe.FlagAudio | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
+			SegIndex:   uint32(startSeg + i),
+			PartIndex:  0,
+			StartUS:    slot.StartMS * 1000,
+			DurationUS: uint32(durMS * 1000),
+		}, seg)
 	}
+	_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagAudio | mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
 	return buf.Bytes()
 }
 
@@ -1282,9 +1288,13 @@ func TestFFmpegStreamExecutorAudioScheduleAlignment(t *testing.T) {
 	})
 
 	t.Run("synthetic_audio_schedule_aligns_and_honors_window_cap", func(t *testing.T) {
-		// 3 chunks of 188 frames (4010.67ms each = 12032ms total), starting at seg 2 (8120ms),
-		// with 4 schedule entries (windowSegs=2 + 2 lookahead padding) -> emits init + 2 aligned segments.
-		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerMultiFrameAACStream(t, 0, 3, 188), swHW)
+		sched := []workerwire.SegmentWindow{
+			{StartMS: 8120, EndMS: 11960},
+			{StartMS: 11960, EndMS: 16240},
+			{StartMS: 16240, EndMS: 20100},
+			{StartMS: 20100, EndMS: 24000},
+		}
+		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerAlignedAudioMediaFrameStream(t, 2, sched), swHW)
 
 		var frames []workerwire.SegmentFrame
 		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
@@ -1476,13 +1486,19 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 			pr, pw := io.Pipe()
 			go func() {
 				defer func() { _ = pw.Close() }()
-				_, _ = pw.Write(initBytes)
+				fw := mediaframe.NewWriter(pw)
+				_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, initBytes)
 				// Write Chunk 0 (500ms IDR) immediately, then block before Chunks 1..7.
-				_, _ = pw.Write(buildChunk(0, true))
+				_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR, SegIndex: uint32(job.StartSegment), PartIndex: 0}, buildChunk(0, true))
 				<-releaseRest
 				for ci := 1; ci < 8; ci++ {
-					_, _ = pw.Write(buildChunk(ci, false))
+					flags := mediaframe.FlagVideo
+					if ci == 7 {
+						flags |= mediaframe.FlagFinalPart
+					}
+					_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: flags, SegIndex: uint32(job.StartSegment), PartIndex: uint16(ci)}, buildChunk(ci, false))
 				}
+				_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagVideo | mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
 			}()
 			_, cerr := runCMAFPipeline(pr, job, emit)
 			_ = pr.Close()
@@ -1618,8 +1634,8 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 		if ferr != nil {
 			t.Fatalf("verify frag[%d]: %v", ci, ferr)
 		}
-		wantSeq := uint32(2)*stream.ChunkedSequenceStride + uint32(ci) + 1
-		wantDTS := uint64(8000*90) + uint64(ci)*45000 // StartSegment=2 * 4000ms = 8000ms
+		wantSeq := uint32(ci + 1)
+		wantDTS := uint64(ci) * 45000
 		if frag.Sequence != wantSeq || frag.BaseDecodeTime != wantDTS {
 			t.Fatalf("frag[%d] = {seq:%d dts:%d}, want {seq:%d dts:%d}",
 				ci, frag.Sequence, frag.BaseDecodeTime, wantSeq, wantDTS)

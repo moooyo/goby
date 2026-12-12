@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/reqid"
@@ -78,11 +77,10 @@ func isRemoteUnreachableError(err error) bool {
 // HelperPoolRunner executes local CMAF transcode jobs through a resident Rust
 // goby-gpu-helper Pool (gpupool.Pool) with zero CLI ffmpeg forks.
 type HelperPoolRunner struct {
-	Pool         *gpupool.Pool
-	Hardware     ffmpeg.HardwareMatrix
-	SplitterOpts stream.StreamSplitOptions
-	Fallback     ProgressiveBackendRunner // optional test-only fallback when helper declines a job
-	jobSeq       atomic.Uint64
+	Pool     *gpupool.Pool
+	Hardware ffmpeg.HardwareMatrix
+	Fallback ProgressiveBackendRunner // optional test-only fallback when helper declines a job
+	jobSeq   atomic.Uint64
 }
 
 var (
@@ -278,30 +276,10 @@ func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq Segm
 		}
 	}
 
-	splitOpts := r.SplitterOpts
-	if splitOpts.AnchorStartMS <= 0 {
-		if payload.StartMS > 0 {
-			splitOpts.AnchorStartMS = payload.StartMS
-		} else if startMS > 0 {
-			splitOpts.AnchorStartMS = startMS
-		}
-	}
-	if splitOpts.StartSequence == 0 {
-		splitOpts.StartSequence = uint32(startSeg + 1)
-	}
-
-	consumeOpts := CMAFConsumeOptions{
-		StartSegment: startSeg,
-		GridMS:       payload.GridDurationMS,
-		Chunked:      chunked,
-		SplitOpts:    splitOpts,
-	}
-	if useAudioSchedule {
-		consumeOpts.AudioSchedule = req.SegmentSchedule[startSeg:]
-	}
-
 	err = r.Pool.RunJob(ctx, payload, demuxRC, func(outR io.Reader) (bool, error) {
-		return ConsumeHelperOutput(outR, consumeOpts, emitChunk)
+		return ConsumeMediaFrameStream(outR, MediaFrameConsumeOptions{
+			Chunked: chunked,
+		}, emitChunk)
 	})
 	if errors.Is(err, gpupool.ErrFallbackRequired) {
 		if r.Fallback == nil && strings.Contains(err.Error(), "no idle warm helper") {

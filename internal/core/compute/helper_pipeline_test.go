@@ -79,12 +79,12 @@ func TestConsumeHelperOutputMediaFrameChunkedAndCoalesced(t *testing.T) {
 
 	// 1. Chunked mode: progressive parts emitted individually, stopping at MaxSegments=1.
 	var gotChunked []emitted
-	reached, err := ConsumeHelperOutput(buildStream(), CMAFConsumeOptions{Chunked: true, MaxSegments: 1}, func(segIndex int, data []byte, isFinal bool) error {
+	reached, err := ConsumeMediaFrameStream(buildStream(), MediaFrameConsumeOptions{Chunked: true, MaxSegments: 1}, func(segIndex int, data []byte, isFinal bool) error {
 		gotChunked = append(gotChunked, emitted{idx: segIndex, data: string(data), final: isFinal})
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("ConsumeHelperOutput(chunked): %v", err)
+		t.Fatalf("ConsumeMediaFrameStream(chunked): %v", err)
 	}
 	if !reached {
 		t.Fatal("expected windowReached=true when MaxSegments=1")
@@ -95,12 +95,12 @@ func TestConsumeHelperOutputMediaFrameChunkedAndCoalesced(t *testing.T) {
 
 	// 2. Non-chunked mode: parts of segment 5 coalesced into one complete segment.
 	var gotCoalesced []emitted
-	reached, err = ConsumeHelperOutput(buildStream(), CMAFConsumeOptions{Chunked: false}, func(segIndex int, data []byte, isFinal bool) error {
+	reached, err = ConsumeMediaFrameStream(buildStream(), MediaFrameConsumeOptions{Chunked: false}, func(segIndex int, data []byte, isFinal bool) error {
 		gotCoalesced = append(gotCoalesced, emitted{idx: segIndex, data: string(data), final: isFinal})
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("ConsumeHelperOutput(coalesced): %v", err)
+		t.Fatalf("ConsumeMediaFrameStream(coalesced): %v", err)
 	}
 	if reached {
 		t.Fatal("expected windowReached=false when MaxSegments=0")
@@ -113,7 +113,7 @@ func TestConsumeHelperOutputMediaFrameChunkedAndCoalesced(t *testing.T) {
 	var errBuf bytes.Buffer
 	ew := mediaframe.NewWriter(&errBuf)
 	_ = ew.WriteError(3, mediaframe.ErrorPayload{Code: "encode_failed", Message: "vaapi surface lost"})
-	_, err = ConsumeHelperOutput(&errBuf, CMAFConsumeOptions{Chunked: true}, func(int, []byte, bool) error { return nil })
+	_, err = ConsumeMediaFrameStream(&errBuf, MediaFrameConsumeOptions{Chunked: true}, func(int, []byte, bool) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "encode_failed") {
 		t.Fatalf("expected encode_failed error, got %v", err)
 	}

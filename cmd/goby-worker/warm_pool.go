@@ -40,7 +40,7 @@ type WarmPoolStats = gpupool.Stats
 
 // WarmPoolExecutor implements StreamExecutor over the shared resident Rust
 // goby-gpu-helper pool (internal/kernel/gpupool.Pool) using the canonical
-// compute.BuildHelperPayload + compute.ConsumeCMAFStream pipeline.
+// compute.BuildHelperPayload + compute.ConsumeMediaFrameStream pipeline.
 type WarmPoolExecutor struct {
 	pool     *gpupool.Pool
 	hw       ffmpeg.HardwareMatrix

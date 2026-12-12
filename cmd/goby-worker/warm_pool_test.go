@@ -22,9 +22,9 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
 
@@ -205,7 +205,8 @@ func runTestWarmHelperProcess() int {
 				// Emit an init chunk then crash abruptly mid-job.
 				initSeg, _, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 1, 4000)
 				if err == nil && outFD != nil {
-					_, _ = outFD.Write(initSeg)
+					fw := mediaframe.NewWriter(outFD)
+					_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, initSeg)
 				}
 				closeJobFDs()
 				return 42
@@ -219,21 +220,20 @@ func runTestWarmHelperProcess() int {
 					closeJobFDs()
 					return 15
 				}
+				var fw *mediaframe.Writer
 				if outFD != nil {
-					if _, err := outFD.Write(initSeg); err != nil {
+					fw = mediaframe.NewWriter(outFD)
+					if err := fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, initSeg); err != nil {
 						return 16
 					}
-					if _, err := outFD.Write(frags[0]); err != nil {
+					if err := fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart, SegIndex: uint32(job.StartSegment), PartIndex: 0}, frags[0]); err != nil {
 						return 17
 					}
 				}
-				flood := make([]byte, 16*1024)
-				// Valid 16 KiB MP4 'free' box so the CMAF parser stays alive while data floods.
-				flood[2] = 0x40
-				copy(flood[4:8], "free")
+				hbPayload := make([]byte, 16*1024)
 				for {
-					if outFD != nil {
-						_, _ = outFD.Write(flood)
+					if fw != nil {
+						_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeHeartbeat, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, hbPayload)
 					}
 					time.Sleep(5 * time.Millisecond)
 				}
@@ -254,12 +254,14 @@ func runTestWarmHelperProcess() int {
 					closeJobFDs()
 					return 19
 				}
+				var fw *mediaframe.Writer
 				if outFD != nil {
-					if _, err := outFD.Write(initSeg); err != nil {
+					fw = mediaframe.NewWriter(outFD)
+					if err := fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, initSeg); err != nil {
 						closeJobFDs()
 						return 20
 					}
-					if _, err := outFD.Write(frags[0]); err != nil {
+					if err := fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart, SegIndex: uint32(job.StartSegment), PartIndex: 0}, frags[0]); err != nil {
 						closeJobFDs()
 						return 21
 					}
@@ -291,8 +293,8 @@ func runTestWarmHelperProcess() int {
 					if canceled {
 						break
 					}
-					if !pipeBroken && outFD != nil {
-						if _, err := outFD.Write(frags[1]); err != nil {
+					if !pipeBroken && fw != nil {
+						if err := fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart, SegIndex: uint32(job.StartSegment) + uint32(sent), PartIndex: 0}, frags[1]); err != nil {
 							pipeBroken = true
 						} else {
 							sent++
@@ -332,12 +334,14 @@ func runTestWarmHelperProcess() int {
 					})
 					continue
 				}
+				var fw *mediaframe.Writer
 				if outFD != nil {
-					if _, err := outFD.Write(initSeg); err != nil {
+					fw = mediaframe.NewWriter(outFD)
+					if err := fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, initSeg); err != nil {
 						closeJobFDs()
 						return 7
 					}
-					if _, err := outFD.Write(frags[0]); err != nil {
+					if err := fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart, SegIndex: uint32(job.StartSegment), PartIndex: 0}, frags[0]); err != nil {
 						closeJobFDs()
 						return 8
 					}
@@ -375,8 +379,8 @@ func runTestWarmHelperProcess() int {
 					if canceled {
 						break
 					}
-					if !pipeBroken && outFD != nil {
-						if _, err := outFD.Write(frags[i]); err != nil {
+					if !pipeBroken && fw != nil {
+						if err := fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart, SegIndex: uint32(job.StartSegment + i), PartIndex: 0}, frags[i]); err != nil {
 							pipeBroken = true
 						} else {
 							sent++
@@ -446,16 +450,18 @@ func runTestWarmHelperProcess() int {
 					continue
 				}
 				if outFD != nil {
-					if _, err := outFD.Write(initSeg); err != nil {
+					fw := mediaframe.NewWriter(outFD)
+					if err := fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, initSeg); err != nil {
 						closeJobFDs()
 						return 12
 					}
-					for _, frag := range frags {
-						if _, err := outFD.Write(frag); err != nil {
+					for i, frag := range frags {
+						if err := fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart, SegIndex: uint32(job.StartSegment + i), PartIndex: 0}, frag); err != nil {
 							closeJobFDs()
 							return 13
 						}
 					}
+					_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagVideo | mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
 				}
 				closeJobFDs()
 				if err := conn.Send(helperwire.Message{
@@ -695,7 +701,7 @@ func TestWarmPoolReusesResidentHelperPIDAcrossJobs(t *testing.T) {
 				t.Fatalf("job %d frame[%d].Index = %d, want %d", i, seg+1, frames[seg+1].Index, wantIdx)
 			}
 			frag := parseWorkerEmittedFragment(t, frames[0].Data, frames[seg+1].Data)
-			wantSeq := uint32(i*3+seg)*stream.ChunkedSequenceStride + 1
+			wantSeq := uint32(seg + 1)
 			if frag.Sequence != wantSeq {
 				t.Fatalf("job %d seg %d sequence = %d, want %d", i, seg, frag.Sequence, wantSeq)
 			}

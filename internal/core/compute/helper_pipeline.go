@@ -1,14 +1,12 @@
 package compute
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -179,125 +177,12 @@ func BuildHelperPayload(
 	}
 }
 
-// CMAFConsumeOptions configures the shared fMP4 output pipeline consumed from
-// goby-gpu-helper across both continuous local streams and bounded remote batches.
-type CMAFConsumeOptions struct {
-	StartSegment  int
-	GridMS        int64
-	Chunked       bool
-	MaxSegments   int // 0 = continuous until EOF; >0 = stop cleanly once N final segments emitted
-	AudioSchedule []cmaf.SegmentSpec
-	SplitOpts     stream.StreamSplitOptions
+// MediaFrameConsumeOptions configures the zero-reparse 32-byte mediaframe.v1
+// output consumer shared by local HelperPoolRunner and remote goby-worker.
+type MediaFrameConsumeOptions struct {
+	Chunked        bool
+	MaxSegments    int // 0 = continuous until EOS/EOF; >0 = stop once N final segments emitted
 	ErrorOnInitEOF bool
-}
-
-// ConsumeCMAFStream parses the fMP4 byte stream emitted by goby-gpu-helper using
-// AudioScheduleAligner (when AudioSchedule is non-empty) or StreamSplitter +
-// SegmentChunker, invoking emit(-1, init, true) followed by each media chunk.
-// Returns windowReached=true when MaxSegments completed segments were emitted.
-func ConsumeCMAFStream(
-	r io.Reader,
-	opts CMAFConsumeOptions,
-	emit func(segIndex int, data []byte, isFinal bool) error,
-) (windowReached bool, err error) {
-	startSeg := opts.StartSegment
-	if startSeg < 0 {
-		startSeg = 0
-	}
-	gridMS := opts.GridMS
-	if gridMS <= 0 {
-		gridMS = defaultHelperGridMS
-	}
-
-	if len(opts.AudioSchedule) > 0 {
-		aligner := stream.NewAudioScheduleAligner(r, opts.AudioSchedule, uint32(startSeg+1), opts.SplitOpts)
-		initSeg, ierr := aligner.ReadInit()
-		if ierr != nil {
-			if errors.Is(ierr, io.EOF) && !opts.ErrorOnInitEOF {
-				return false, nil
-			}
-			return false, fmt.Errorf("read cmaf init: %w", ierr)
-		}
-		if err := emit(-1, initSeg, true); err != nil {
-			return false, err
-		}
-		emitted := 0
-		for {
-			if opts.MaxSegments > 0 && emitted >= opts.MaxSegments {
-				return true, nil
-			}
-			frag, ferr := aligner.NextAlignedFragment()
-			if errors.Is(ferr, io.EOF) {
-				return false, nil
-			}
-			if ferr != nil {
-				return false, fmt.Errorf("read cmaf fragment: %w", ferr)
-			}
-			if err := emit(startSeg+emitted, frag.Bytes, true); err != nil {
-				return false, err
-			}
-			emitted++
-		}
-	}
-
-	splitter := stream.NewStreamSplitter(r, opts.SplitOpts)
-	initSeg, ierr := splitter.ReadInit()
-	if ierr != nil {
-		if errors.Is(ierr, io.EOF) && !opts.ErrorOnInitEOF {
-			return false, nil
-		}
-		return false, fmt.Errorf("read cmaf init: %w", ierr)
-	}
-	if err := emit(-1, initSeg, true); err != nil {
-		return false, err
-	}
-
-	chunker := stream.NewSegmentChunker(splitter, startSeg, gridMS, opts.Chunked)
-	completed := 0
-	for {
-		if opts.MaxSegments > 0 && completed >= opts.MaxSegments {
-			return true, nil
-		}
-		ch, ferr := chunker.NextChunk()
-		if errors.Is(ferr, io.EOF) {
-			return false, nil
-		}
-		if ferr != nil {
-			return false, fmt.Errorf("read cmaf fragment: %w", ferr)
-		}
-		if err := emit(ch.Index, ch.Data, ch.IsFinal); err != nil {
-			return false, err
-		}
-		if ch.IsFinal {
-			completed++
-		}
-	}
-}
-
-// ConsumeHelperOutput consumes output from goby-gpu-helper, automatically
-// taking the zero-reparse 32-byte mediaframe.v1 fast path whenever the stream
-// begins with the "GF" magic header (including Rust-aligned hybrid audio
-// schedules), and falling back to ConsumeCMAFStream only for raw fMP4 streams.
-func ConsumeHelperOutput(
-	r io.Reader,
-	opts CMAFConsumeOptions,
-	emit func(segIndex int, data []byte, isFinal bool) error,
-) (windowReached bool, err error) {
-	br := bufio.NewReaderSize(r, 64<<10)
-	magic, perr := br.Peek(2)
-	if perr != nil {
-		if errors.Is(perr, io.EOF) && !opts.ErrorOnInitEOF {
-			return false, nil
-		}
-		if errors.Is(perr, io.EOF) {
-			return false, fmt.Errorf("read cmaf init: %w", perr)
-		}
-		return false, fmt.Errorf("peek helper output: %w", perr)
-	}
-	if magic[0] == mediaframe.Magic[0] && magic[1] == mediaframe.Magic[1] {
-		return ConsumeMediaFrameStream(br, opts, emit)
-	}
-	return ConsumeCMAFStream(br, opts, emit)
 }
 
 // ConsumeMediaFrameStream consumes a structured 32-byte mediaframe.v1 stream
@@ -309,7 +194,7 @@ func ConsumeHelperOutput(
 // coalesced until FlagFinalPart so callers receive one complete segment per emit.
 func ConsumeMediaFrameStream(
 	r io.Reader,
-	opts CMAFConsumeOptions,
+	opts MediaFrameConsumeOptions,
 	emit func(segIndex int, data []byte, isFinal bool) error,
 ) (windowReached bool, err error) {
 	fr := mediaframe.NewReader(r)

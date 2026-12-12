@@ -20,8 +20,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
@@ -616,36 +614,25 @@ func validateWindowJob(job workerwire.WindowJobHeader) error {
 	return nil
 }
 
-// runCMAFPipeline delegates fMP4 output splitting and audio schedule alignment
-// to the shared compute.ConsumeCMAFStream pipeline, encoding each emitted chunk
-// as a workerwire.SegmentFrame up to job.WindowSegments completed segments.
+// runCMAFPipeline consumes structured 32-byte mediaframe.v1 output directly from
+// goby-gpu-helper (zero fMP4 box re-parsing), encoding each emitted chunk as a
+// workerwire.SegmentFrame up to job.WindowSegments completed segments.
 func runCMAFPipeline(r io.Reader, job workerwire.WindowJobHeader, emit FrameEmitter) (windowReached bool, streamErr error) {
-	opts := compute.CMAFConsumeOptions{
-		StartSegment:   job.StartSegment,
-		GridMS:         defaultGridDurationMS,
+	opts := compute.MediaFrameConsumeOptions{
 		MaxSegments:    job.WindowSegments,
-		SplitOpts:      jobStreamSplitOptions(job),
 		ErrorOnInitEOF: true,
 	}
-	if job.Mode == modeAudioCMAF && len(job.SegmentSchedule) > 0 {
-		schedule := make([]cmaf.SegmentSpec, len(job.SegmentSchedule))
-		for i, sw := range job.SegmentSchedule {
-			schedule[i] = cmaf.SegmentSpec{
-				StartMS: sw.StartMS,
-				EndMS:   sw.EndMS,
-			}
-		}
-		opts.AudioSchedule = schedule
-	} else if job.Mode == modeWindowCMAF && job.WindowSpec != nil {
+	if job.Mode == modeWindowCMAF && job.WindowSpec != nil {
+		gridMS := defaultGridDurationMS
 		if job.WindowSpec.GridDurationMS > 0 {
-			opts.GridMS = job.WindowSpec.GridDurationMS
+			gridMS = job.WindowSpec.GridDurationMS
 		}
-		if chunkMS := ffmpeg.EffectiveChunkDurationMS(opts.GridMS, job.WindowSpec.ChunkDurationMS); chunkMS > 0 && chunkMS < opts.GridMS {
+		if chunkMS := ffmpeg.EffectiveChunkDurationMS(gridMS, job.WindowSpec.ChunkDurationMS); chunkMS > 0 && chunkMS < gridMS {
 			opts.Chunked = true
 		}
 	}
 
-	return compute.ConsumeHelperOutput(r, opts, func(segIndex int, data []byte, isFinal bool) error {
+	return compute.ConsumeMediaFrameStream(r, opts, func(segIndex int, data []byte, isFinal bool) error {
 		var flags uint8
 		if segIndex >= 0 && !isFinal {
 			flags = workerwire.FlagPartialChunk
@@ -656,44 +643,6 @@ func runCMAFPipeline(r io.Reader, job workerwire.WindowJobHeader, emit FrameEmit
 			Data:  data,
 		})
 	})
-}
-
-func jobStreamSplitOptions(job workerwire.WindowJobHeader) stream.StreamSplitOptions {
-	startSeg := job.StartSegment
-	if startSeg < 0 {
-		startSeg = 0
-	}
-
-	var (
-		startMS int64
-		gridMS  int64
-	)
-	switch job.Mode {
-	case modeWindowCMAF:
-		if job.WindowSpec != nil {
-			startMS = job.WindowSpec.StartMS
-			gridMS = job.WindowSpec.GridDurationMS
-		}
-	case modeAudioCMAF:
-		if job.AudioSpec != nil {
-			startMS = job.AudioSpec.StartMS
-			gridMS = job.AudioSpec.SegmentDurationMS
-		}
-		if startMS <= 0 && len(job.SegmentSchedule) > 0 {
-			startMS = job.SegmentSchedule[0].StartMS
-		}
-	}
-	if startMS <= 0 && startSeg > 0 {
-		if gridMS <= 0 {
-			gridMS = defaultGridDurationMS
-		}
-		startMS = int64(startSeg) * gridMS
-	}
-
-	return stream.StreamSplitOptions{
-		AnchorStartMS: startMS,
-		StartSequence: uint32(startSeg + 1),
-	}
 }
 
 var errWorkerNotRegistered = errors.New("worker not registered")

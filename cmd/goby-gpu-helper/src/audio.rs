@@ -551,7 +551,13 @@ impl AudioPipe {
             }
 
             (*pkt).stream_index = (*self.out_stream).index;
-            let err = ffi::av_interleaved_write_frame(ofmt, pkt);
+            let err = if has_sched {
+                // Single-track scheduled audio writes directly without interleave buffering
+                // so av_write_frame(ofmt, NULL) flushes the exact boundary packet immediately.
+                ffi::av_write_frame(ofmt, pkt)
+            } else {
+                ffi::av_interleaved_write_frame(ofmt, pkt)
+            };
             ffi::av_packet_unref(pkt);
             if err < 0 {
                 return err;
@@ -1290,9 +1296,11 @@ pub fn run_audio_cmaf(
     let mut mux_opts = AvDict::new();
     if !job.segment_schedule.is_empty() {
         ap.set_segment_schedule(&job.segment_schedule);
+        // Omit delay_moov with frag_custom so the very first av_write_frame(ofmt, NULL)
+        // flushes slot 0's moof+mdat instead of only flushing the delayed moov header.
         mux_opts.set(
             "movflags",
-            "frag_custom+empty_moov+delay_moov+default_base_moof+frag_discont",
+            "frag_custom+empty_moov+default_base_moof+frag_discont",
         );
     } else {
         let frag_ms = if job.grid_duration_ms > 0 {
