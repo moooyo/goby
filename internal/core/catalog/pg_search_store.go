@@ -3,7 +3,9 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -156,64 +158,88 @@ func scanSearchDocument(rows pgx.Rows) (search.Document, error) {
 	return doc, nil
 }
 
-// SafeSearchOutboxWatermark returns the highest search_outbox.seq whose
-// producing transaction is strictly behind the current MVCC visibility fence
-// (txid < pg_snapshot_xmin(pg_current_snapshot())). Taking this watermark
-// before a cold scan guarantees zero MVCC commit-order gaps.
-func (r *PGRepository) SafeSearchOutboxWatermark(ctx context.Context) (int64, error) {
+// SafeSearchOutboxWatermark returns the highest (txid, seq) cursor in
+// search_outbox whose producing transaction is strictly behind the current MVCC
+// visibility fence (txid < pg_snapshot_xmin(pg_current_snapshot())). Taking this
+// watermark before a cold scan guarantees zero MVCC commit-order gaps.
+func (r *PGRepository) SafeSearchOutboxWatermark(ctx context.Context) (SearchOutboxCursor, error) {
 	if err := r.ensurePool(); err != nil {
-		return 0, err
+		return SearchOutboxCursor{}, err
 	}
-	var seq int64
-	if err := r.pool.QueryRow(ctx, `
-		SELECT COALESCE(MAX(seq), 0)
+	var (
+		txidText string
+		seq      int64
+	)
+	err := r.pool.QueryRow(ctx, `
+		SELECT COALESCE(txid::text, '0'), COALESCE(seq, 0)
 		FROM search_outbox
-		WHERE txid < pg_snapshot_xmin(pg_current_snapshot())`,
-	).Scan(&seq); err != nil {
-		return 0, fmt.Errorf("catalog: safe search outbox watermark: %w", err)
+		WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
+		ORDER BY txid DESC, seq DESC
+		LIMIT 1`,
+	).Scan(&txidText, &seq)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return SearchOutboxCursor{}, nil
+		}
+		return SearchOutboxCursor{}, fmt.Errorf("catalog: safe search outbox watermark: %w", err)
 	}
-	return seq, nil
+	txid, err := strconv.ParseUint(txidText, 10, 64)
+	if err != nil {
+		return SearchOutboxCursor{}, fmt.Errorf("catalog: parse search outbox watermark txid %q: %w", txidText, err)
+	}
+	return SearchOutboxCursor{TxID: txid, Seq: seq}, nil
 }
 
-// FetchSearchOutboxAfterSeq reads committed search_outbox rows strictly behind
-// the current PostgreSQL MVCC visibility fence in ascending seq order.
-func (r *PGRepository) FetchSearchOutboxAfterSeq(
+// FetchSearchOutboxAfterCursor reads committed search_outbox rows strictly after
+// the composite (txid, seq) cursor and strictly behind the current PostgreSQL
+// MVCC visibility fence in ascending (txid, seq) order.
+func (r *PGRepository) FetchSearchOutboxAfterCursor(
 	ctx context.Context,
-	afterSeq int64,
+	after SearchOutboxCursor,
 	limit int,
-) ([]SearchOutboxEntry, error) {
+) ([]SearchOutboxEntry, SearchOutboxCursor, error) {
 	if err := r.ensurePool(); err != nil {
-		return nil, err
+		return nil, after, err
 	}
 	if limit <= 0 {
 		limit = 1000
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT seq, op, item_id, library_id
+		SELECT seq, txid::text, op, item_id, library_id
 		FROM search_outbox
-		WHERE seq > $1
+		WHERE (txid, seq) > ($1::text::xid8, $2::bigint)
 		  AND txid < pg_snapshot_xmin(pg_current_snapshot())
-		ORDER BY seq ASC
-		LIMIT $2`,
-		afterSeq, limit,
+		ORDER BY txid ASC, seq ASC
+		LIMIT $3`,
+		strconv.FormatUint(after.TxID, 10), after.Seq, limit,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("catalog: fetch search outbox after seq %d: %w", afterSeq, err)
+		return nil, after, fmt.Errorf("catalog: fetch search outbox after cursor %s: %w", after, err)
 	}
 	defer rows.Close()
 
 	var out []SearchOutboxEntry
+	maxCursor := after
 	for rows.Next() {
-		var e SearchOutboxEntry
-		if err := rows.Scan(&e.Seq, &e.Op, &e.ItemID, &e.LibraryID); err != nil {
-			return nil, fmt.Errorf("catalog: scan search outbox: %w", err)
+		var (
+			e        SearchOutboxEntry
+			txidText string
+		)
+		if err := rows.Scan(&e.Seq, &txidText, &e.Op, &e.ItemID, &e.LibraryID); err != nil {
+			return nil, maxCursor, fmt.Errorf("catalog: scan search outbox: %w", err)
 		}
+		txid, err := strconv.ParseUint(txidText, 10, 64)
+		if err != nil {
+			return nil, maxCursor, fmt.Errorf("catalog: parse search outbox txid %q: %w", txidText, err)
+		}
+		e.TxID = txid
 		out = append(out, e)
+		maxCursor = SearchOutboxCursor{TxID: e.TxID, Seq: e.Seq}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate search outbox: %w", err)
+		return nil, maxCursor, fmt.Errorf("catalog: iterate search outbox: %w", err)
 	}
-	return out, nil
+	return out, maxCursor, nil
 }
 
 // FetchSearchDocsByItemIDs loads complete active Tantivy documents for itemIDs

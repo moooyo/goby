@@ -7,17 +7,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
@@ -1103,5 +1107,553 @@ func TestComputeRouterPropagatesRequestIDHeader(t *testing.T) {
 	}
 	if gotID, _ := receivedReqID.Load().(string); gotID != "trace-compute-hop-55" {
 		t.Fatalf("Compute Owner received X-Request-Id = %q, want trace-compute-hop-55", gotID)
+	}
+}
+
+type captureSourceRangeRunner struct {
+	mu             sync.Mutex
+	sourceRangeURL string
+}
+
+func (r *captureSourceRangeRunner) RunStream(_ context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	r.mu.Lock()
+	r.sourceRangeURL = req.SourceRangeURL
+	r.mu.Unlock()
+	if err := emit(-1, []byte("init-authgen-test")); err != nil {
+		return err
+	}
+	return emit(req.SegmentIndex, []byte("seg-authgen-ok"))
+}
+
+func TestComputeRouterPropagatesAuthGenAndPolicyVersion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	mediaRoot := t.TempDir()
+	relPath := "Movies/AuthGen/movie.mp4"
+	absPath := filepath.Join(mediaRoot, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(absPath, buildSyntheticAVMP4(), 0o640); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	posixBackend, err := storage.NewPOSIXBackend(mediaRoot)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixBackend.Close() }()
+
+	const (
+		assetID     int64 = 901
+		mediaRev    int32 = 1
+		profileHash       = "1080p-h264"
+		track             = "video"
+		gridMS      int64 = 2000
+	)
+	resolver := &staticAssetResolver{
+		backend: posixBackend,
+		assets: map[int64]mediaplane.AssetMeta{
+			assetID: {
+				AssetID:       assetID,
+				ItemID:        10,
+				LibraryID:     1,
+				RelPath:       relPath,
+				FileSize:      4096,
+				Container:     "mp4",
+				DurationMS:    10_000,
+				MediaRevision: mediaRev,
+				Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
+			},
+		},
+	}
+
+	auth, err := workerwire.NewAuthenticator([]byte(testClusterWorkerSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte(testTicketSecret)},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	// Enforce strict non-zero AuthGen exactly as NewPGNode does in production.
+	signer.SetRequireAuthGen(true)
+
+	ownerRunner := &captureSourceRangeRunner{}
+	ownerCache, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("owner NewRingStore: %v", err)
+	}
+	ownerSched, err := compute.NewScheduler(ownerRunner, ownerCache, compute.SchedulerConfig{
+		MaxPoolSlots: 2,
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("owner NewScheduler: %v", err)
+	}
+	defer func() { _ = ownerSched.Close() }()
+
+	var ownerLogBuf bytes.Buffer
+	ownerLogger := slog.New(slog.NewTextHandler(&ownerLogBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	ownerAdapter := &schedulerTranscodeAdapter{
+		scheduler:   ownerSched,
+		internalURL: "http://owner-internal.local:8096",
+		signer:      signer,
+		now:         time.Now,
+		logger:      ownerLogger,
+	}
+	ownerMP, err := mediaplane.NewService(mediaplane.Config{
+		Signer:         signer,
+		Assets:         resolver,
+		Segments:       ownerCache,
+		Transcoder:     ownerAdapter,
+		GridDurationMS: gridMS,
+		Now:            time.Now,
+	})
+	if err != nil {
+		t.Fatalf("owner mediaplane.NewService: %v", err)
+	}
+	ownerRouter := &computeRouter{
+		auth:              auth,
+		nodeID:            "owner-node",
+		segments:          ownerCache,
+		mediaPlane:        ownerMP,
+		adapter:           ownerAdapter,
+		localMediaFrameFn: ownerAdapter.streamSegmentFramesLocal,
+		now:               time.Now,
+	}
+	ownerMux := http.NewServeMux()
+	ownerMux.HandleFunc(internalComputeSegmentPath, ownerRouter.ServeInternalComputeSegment)
+	ownerSrv := httptest.NewServer(ownerMux)
+	defer ownerSrv.Close()
+
+	peerCache, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("peer NewRingStore: %v", err)
+	}
+	ownerKey := computeOwnerKey(assetID, mediaRev, profileHash, track)
+	var ring *cluster.Ring
+	for attempt := 0; attempt < 4096; attempt++ {
+		candSelf := fmt.Sprintf("http://authgen-peer-%d.invalid:8096", attempt)
+		candRing := cluster.NewRing(cluster.RingConfig{
+			SelfURL:  candSelf,
+			PeerURLs: []string{ownerSrv.URL},
+		})
+		if owners := candRing.OwnersForKey(ownerKey, 1); len(owners) > 0 && owners[0] == ownerSrv.URL {
+			ring = candRing
+			break
+		}
+	}
+	if ring == nil {
+		t.Fatalf("could not construct ring mapping %s to %s", ownerKey, ownerSrv.URL)
+	}
+
+	peerRouter := &computeRouter{
+		ring:           ring,
+		auth:           auth,
+		nodeID:         "peer-node",
+		httpClient:     ownerSrv.Client(),
+		forwardTimeout: 5 * time.Second,
+		segments:       peerCache,
+		now:            time.Now,
+	}
+
+	got, err := peerRouter.RouteOrLocal(ctx, mediaplane.TranscodeRequest{
+		Mode:          mediaplane.TranscodeModeWindowCMAF,
+		Asset:         resolver.assets[assetID],
+		Backend:       posixBackend,
+		Claims:        ticket.Claims{UserID: 7, SessionID: 42, PolicyVersion: 5, AuthGen: 9, AssetID: assetID, MediaRevision: mediaRev},
+		ProfileHash:   profileHash,
+		Track:         track,
+		AudioTrackIdx: -1,
+		SegmentIndex:  0,
+		GridMS:        gridMS,
+		StartMS:       0,
+		DurationMS:    gridMS,
+	})
+	if err != nil {
+		t.Fatalf("RouteOrLocal with strict AuthGen: %v", err)
+	}
+	if string(got) != "seg-authgen-ok" {
+		t.Fatalf("segment payload = %q, want seg-authgen-ok", string(got))
+	}
+
+	ownerRunner.mu.Lock()
+	rangeURL := ownerRunner.sourceRangeURL
+	ownerRunner.mu.Unlock()
+	if rangeURL == "" {
+		t.Fatalf("expected non-empty SourceRangeURL on Compute Owner under SetRequireAuthGen(true), logs=%q", ownerLogBuf.String())
+	}
+	parsedURL, err := url.Parse(rangeURL)
+	if err != nil {
+		t.Fatalf("parse SourceRangeURL %q: %v", rangeURL, err)
+	}
+	tok := parsedURL.Query().Get(ticket.QueryParam)
+	if tok == "" {
+		t.Fatalf("SourceRangeURL %q missing ticket query param", rangeURL)
+	}
+	verifiedClaims, err := signer.VerifyPath(tok, parsedURL.Path, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("VerifyPath on Compute Owner SourceRangeURL ticket: %v", err)
+	}
+	if verifiedClaims.AuthGen != 9 || verifiedClaims.PolicyVersion != 5 {
+		t.Fatalf("verified SourceRangeURL claims = (AuthGen=%d, PolicyVersion=%d), want (9, 5)",
+			verifiedClaims.AuthGen, verifiedClaims.PolicyVersion)
+	}
+
+	// Verify signing failure (missing AuthGen under strict mode) emits a warning log
+	// rather than silently discarding the error.
+	ownerLogBuf.Reset()
+	segReq, err := ownerAdapter.buildSegmentRequest(ctx, mediaplane.TranscodeRequest{
+		Mode:          mediaplane.TranscodeModeWindowCMAF,
+		Asset:         resolver.assets[assetID],
+		Backend:       posixBackend,
+		Claims:        ticket.Claims{UserID: 7, SessionID: 42, AuthGen: 0, AssetID: assetID, MediaRevision: mediaRev},
+		ProfileHash:   profileHash,
+		Track:         track,
+		AudioTrackIdx: -1,
+		SegmentIndex:  1,
+		GridMS:        gridMS,
+		StartMS:       gridMS,
+		DurationMS:    gridMS,
+	})
+	if err != nil {
+		t.Fatalf("buildSegmentRequest(zero AuthGen): %v", err)
+	}
+	if segReq.SourceRangeURL != "" {
+		t.Fatalf("expected empty SourceRangeURL on missing AuthGen, got %q", segReq.SourceRangeURL)
+	}
+	if !strings.Contains(ownerLogBuf.String(), "failed to sign internal source range ticket") {
+		t.Fatalf("expected warning log when internal source range ticket signing fails, got %q", ownerLogBuf.String())
+	}
+}
+
+type mediaFramePartSpec struct {
+	hdr     mediaframe.Header
+	payload []byte
+}
+
+type fakeMediaFrameOwnerRunner struct {
+	initBytes   []byte
+	partsBySeg  map[int][]mediaFramePartSpec
+	abortAfter0 atomic.Bool
+	starts      atomic.Int64
+}
+
+func (r *fakeMediaFrameOwnerRunner) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	return r.RunStreamFrames(ctx, req, func(segIndex int, _ mediaframe.Header, payload []byte, isFinal bool) error {
+		if isFinal {
+			return emit(segIndex, payload)
+		}
+		return nil
+	})
+}
+
+func (r *fakeMediaFrameOwnerRunner) RunStreamFrames(_ context.Context, req compute.SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	r.starts.Add(1)
+	if err := emitPart(-1, mediaframe.Header{}, r.initBytes, true); err != nil {
+		return err
+	}
+	abort := r.abortAfter0.Load()
+	parts := r.partsBySeg[req.SegmentIndex]
+	for i, p := range parts {
+		isFinal := i == len(parts)-1
+		if abort && i > 0 {
+			return errors.New("simulated owner mediaframe abort mid-segment")
+		}
+		if err := emitPart(req.SegmentIndex, p.hdr, p.payload, isFinal && !abort); err != nil {
+			return err
+		}
+	}
+	if abort {
+		return errors.New("simulated owner mediaframe abort mid-segment")
+	}
+	return nil
+}
+
+func TestComputeRouterRouteOrLocalMediaFramesPreservesAtomicParts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	mediaRoot := t.TempDir()
+	relPath := "Movies/MediaFrame/movie.mp4"
+	absPath := filepath.Join(mediaRoot, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(absPath, buildSyntheticAVMP4(), 0o640); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	posixBackend, err := storage.NewPOSIXBackend(mediaRoot)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixBackend.Close() }()
+
+	const (
+		assetID     int64 = 902
+		mediaRev    int32 = 2
+		profileHash       = "1080p-h264"
+		track             = "video"
+		gridMS      int64 = 2000
+	)
+	resolver := &staticAssetResolver{
+		backend: posixBackend,
+		assets: map[int64]mediaplane.AssetMeta{
+			assetID: {
+				AssetID:       assetID,
+				ItemID:        20,
+				LibraryID:     1,
+				RelPath:       relPath,
+				FileSize:      4096,
+				Container:     "mp4",
+				DurationMS:    12_000,
+				MediaRevision: mediaRev,
+				Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
+			},
+		},
+	}
+
+	auth, err := workerwire.NewAuthenticator([]byte(testClusterWorkerSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte(testTicketSecret)},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+
+	// Build two atomic moof+mdat parts substantially larger than computeStreamReadBufBytes (32 KiB)
+	// to prove zero mid-box TCP slicing across the HTTP peer hop.
+	part0Payload := bytes.Repeat([]byte("M0OF-PART0-IDR-ATOMIC-BOX!"), 4000) // ~104 KiB (> 32 KiB)
+	part1Payload := bytes.Repeat([]byte("M0OF-PART1-NONIDR-ATOMIC!!"), 3000) // ~78 KiB (> 32 KiB)
+	wantParts := []mediaFramePartSpec{
+		{
+			hdr: mediaframe.Header{
+				Version:    mediaframe.Version1,
+				Type:       mediaframe.TypePart,
+				Flags:      mediaframe.FlagIDR | mediaframe.FlagVideo,
+				SegIndex:   0,
+				PartIndex:  0,
+				StartUS:    0,
+				DurationUS: 500_000,
+			},
+			payload: part0Payload,
+		},
+		{
+			hdr: mediaframe.Header{
+				Version:    mediaframe.Version1,
+				Type:       mediaframe.TypePart,
+				Flags:      mediaframe.FlagVideo | mediaframe.FlagFinalPart,
+				SegIndex:   0,
+				PartIndex:  1,
+				StartUS:    500_000,
+				DurationUS: 1_500_000,
+			},
+			payload: part1Payload,
+		},
+	}
+
+	ownerRunner := &fakeMediaFrameOwnerRunner{
+		initBytes: []byte("ftyp-moov-init-owner"),
+		partsBySeg: map[int][]mediaFramePartSpec{
+			0: wantParts,
+			1: wantParts,
+		},
+	}
+	ownerCache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("owner NewRingStore: %v", err)
+	}
+	ownerSched, err := compute.NewScheduler(ownerRunner, ownerCache, compute.SchedulerConfig{
+		MaxPoolSlots: 2,
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("owner NewScheduler: %v", err)
+	}
+	defer func() { _ = ownerSched.Close() }()
+
+	ownerAdapter := &schedulerTranscodeAdapter{scheduler: ownerSched, now: time.Now}
+	ownerMP, err := mediaplane.NewService(mediaplane.Config{
+		Signer:         signer,
+		Assets:         resolver,
+		Segments:       ownerCache,
+		Transcoder:     ownerAdapter,
+		GridDurationMS: gridMS,
+		Now:            time.Now,
+	})
+	if err != nil {
+		t.Fatalf("owner mediaplane.NewService: %v", err)
+	}
+	ownerRouter := &computeRouter{
+		auth:              auth,
+		nodeID:            "owner-mf-node",
+		segments:          ownerCache,
+		mediaPlane:        ownerMP,
+		adapter:           ownerAdapter,
+		localMediaFrameFn: ownerAdapter.streamSegmentFramesLocal,
+		now:               time.Now,
+	}
+	ownerMux := http.NewServeMux()
+	ownerMux.HandleFunc(internalComputeSegmentPath, ownerRouter.ServeInternalComputeSegment)
+	ownerSrv := httptest.NewServer(ownerMux)
+	defer ownerSrv.Close()
+
+	peerCache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("peer NewRingStore: %v", err)
+	}
+	peerRunner := &instrumentedStreamRunner{nodeID: "peer-should-not-run", maxSegIndex: 5}
+	peerSched, err := compute.NewScheduler(peerRunner, peerCache, compute.SchedulerConfig{
+		MaxPoolSlots: 2,
+		SeekDebounce: -1,
+		IdleTimeout:  -1,
+	})
+	if err != nil {
+		t.Fatalf("peer NewScheduler: %v", err)
+	}
+	defer func() { _ = peerSched.Close() }()
+
+	ownerKey := computeOwnerKey(assetID, mediaRev, profileHash, track)
+	var ring *cluster.Ring
+	for attempt := 0; attempt < 4096; attempt++ {
+		candSelf := fmt.Sprintf("http://mf-peer-%d.invalid:8096", attempt)
+		candRing := cluster.NewRing(cluster.RingConfig{
+			SelfURL:  candSelf,
+			PeerURLs: []string{ownerSrv.URL},
+		})
+		if owners := candRing.OwnersForKey(ownerKey, 1); len(owners) > 0 && owners[0] == ownerSrv.URL {
+			ring = candRing
+			break
+		}
+	}
+	if ring == nil {
+		t.Fatalf("could not construct ring mapping %s to %s", ownerKey, ownerSrv.URL)
+	}
+
+	peerAdapter := &schedulerTranscodeAdapter{scheduler: peerSched, now: time.Now}
+	peerRouter := &computeRouter{
+		ring:              ring,
+		auth:              auth,
+		nodeID:            "peer-mf-node",
+		httpClient:        ownerSrv.Client(),
+		forwardTimeout:    5 * time.Second,
+		segments:          peerCache,
+		adapter:           peerAdapter,
+		localMediaFrameFn: peerAdapter.streamSegmentFramesLocal,
+		now:               time.Now,
+	}
+	peerAdapter.computeRouter = peerRouter
+
+	var gotParts []mediaFramePartSpec
+	_, err = peerAdapter.StreamSegmentFrames(ctx, mediaplane.TranscodeRequest{
+		Mode:          mediaplane.TranscodeModeWindowCMAF,
+		Asset:         resolver.assets[assetID],
+		Backend:       posixBackend,
+		Claims:        ticket.Claims{UserID: 3, SessionID: 19, PolicyVersion: 2, AuthGen: 4, AssetID: assetID, MediaRevision: mediaRev},
+		ProfileHash:   profileHash,
+		Track:         track,
+		AudioTrackIdx: -1,
+		SegmentIndex:  0,
+		GridMS:        gridMS,
+		StartMS:       0,
+		DurationMS:    gridMS,
+	}, func(hdr mediaframe.Header, payload []byte) error {
+		cp := make([]byte, len(payload))
+		copy(cp, payload)
+		gotParts = append(gotParts, mediaFramePartSpec{hdr: hdr, payload: cp})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamSegmentFrames across peer hop: %v", err)
+	}
+
+	if len(gotParts) != len(wantParts) {
+		t.Fatalf("received %d parts across peer hop, want %d (no 32 KiB slicing allowed!)", len(gotParts), len(wantParts))
+	}
+	for i, want := range wantParts {
+		got := gotParts[i]
+		if got.hdr.Type != mediaframe.TypePart {
+			t.Fatalf("part[%d].Type = %v, want TypePart", i, got.hdr.Type)
+		}
+		if got.hdr.PartIndex != want.hdr.PartIndex ||
+			got.hdr.StartUS != want.hdr.StartUS ||
+			got.hdr.DurationUS != want.hdr.DurationUS ||
+			got.hdr.Flags != want.hdr.Flags {
+			t.Fatalf("part[%d] header mismatch:\n got  %+v\n want %+v", i, got.hdr, want.hdr)
+		}
+		if !bytes.Equal(got.payload, want.payload) {
+			t.Fatalf("part[%d] payload mismatch: len got=%d want=%d", i, len(got.payload), len(want.payload))
+		}
+	}
+	if peerRunner.starts.Load() != 0 || ownerRunner.starts.Load() != 1 {
+		t.Fatalf("expected peerStarts=0 ownerStarts=1, got peer=%d owner=%d",
+			peerRunner.starts.Load(), ownerRunner.starts.Load())
+	}
+	if st := peerRouter.Stats(); st.Forwarded != 1 {
+		t.Fatalf("expected peerRouter Forwarded=1, got %+v", st)
+	}
+
+	// Peer local segcache must have been backfilled as a verbatim SegmentBundle!
+	segKey := segcache.SegmentKey{
+		AssetID:       assetID,
+		MediaRevision: mediaRev,
+		ProfileHash:   profileHash,
+		Track:         track,
+		Index:         0,
+	}
+	cachedRaw, cerr := peerCache.Get(ctx, segKey)
+	if cerr != nil {
+		t.Fatalf("peerCache.Get(seg 0): %v", cerr)
+	}
+	bParts, bPayload, ok := mediaframe.DecodeBundle(cachedRaw)
+	if !ok || len(bParts) != len(wantParts) {
+		t.Fatalf("expected peer local cache SegmentBundle with %d parts, ok=%v len=%d", len(wantParts), ok, len(bParts))
+	}
+	for i, want := range wantParts {
+		if bParts[i].PartIndex != want.hdr.PartIndex ||
+			bParts[i].StartUS != want.hdr.StartUS ||
+			bParts[i].DurationUS != want.hdr.DurationUS ||
+			bParts[i].Flags != want.hdr.Flags {
+			t.Fatalf("cached bundle part[%d] meta mismatch: got %+v want %+v", i, bParts[i], want.hdr)
+		}
+		slice, sok := bParts[i].Slice(bPayload)
+		if !sok || !bytes.Equal(slice, want.payload) {
+			t.Fatalf("cached bundle part[%d] payload mismatch (ok=%v len=%d)", i, sok, len(slice))
+		}
+	}
+
+	// Verify mid-stream abort in mediaframe.v1 mode surfaces an error and does NOT pollute peerCache.
+	ownerRunner.abortAfter0.Store(true)
+	seg1Key := segKey
+	seg1Key.Index = 1
+	_, abortErr := peerAdapter.StreamSegmentFrames(ctx, mediaplane.TranscodeRequest{
+		Mode:          mediaplane.TranscodeModeWindowCMAF,
+		Asset:         resolver.assets[assetID],
+		Backend:       posixBackend,
+		Claims:        ticket.Claims{UserID: 3, SessionID: 20, PolicyVersion: 2, AuthGen: 4, AssetID: assetID, MediaRevision: mediaRev},
+		ProfileHash:   profileHash,
+		Track:         track,
+		AudioTrackIdx: -1,
+		SegmentIndex:  1,
+		GridMS:        gridMS,
+		StartMS:       gridMS,
+		DurationMS:    gridMS,
+	}, func(mediaframe.Header, []byte) error { return nil })
+	if abortErr == nil {
+		t.Fatal("expected error from mid-stream aborted mediaframe.v1 Compute Owner response, got nil")
+	}
+	if _, cerr := peerCache.Get(ctx, seg1Key); cerr == nil {
+		t.Fatal("aborted mediaframe.v1 response polluted peer local cache")
 	}
 }

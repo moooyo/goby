@@ -33,6 +33,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
@@ -1059,7 +1060,7 @@ func (s *memSecurityKeyStore) SaveKeyRing(_ context.Context, ring PersistedKeyRi
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cur, ok := s.rings[ring.Kind]; ok && ring.ActiveEpoch < cur.ActiveEpoch {
-		return nil
+		return ErrStaleKeyEpoch
 	}
 	cp := ring
 	cp.ActiveKey = append([]byte(nil), ring.ActiveKey...)
@@ -1256,6 +1257,125 @@ func TestHAClusterAtomicKeyRotationAcrossNodes(t *testing.T) {
 	}
 	if _, err := nodeC.ticketSigner.VerifyPath(tokEp2, "/media/v1/assets/77/direct", now.Add(time.Minute)); err != nil {
 		t.Fatalf("cold Node C failed to verify epoch-2 ticket: %v", err)
+	}
+}
+
+func TestHAClusterRejectsStaleKeyEpochRotation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	keyStore := newMemSecurityKeyStore()
+	sharedBus := bus.NewMemoryBus("stale-epoch-bus")
+	defer func() { _ = sharedBus.Close() }()
+
+	idRepo := identity.NewMemoryRepository()
+	psStore := playstate.NewMemoryStore()
+	metaRepo := metadata.NewMemoryRepository()
+	catStore := newMemCatalogStore(psStore, metaRepo)
+
+	epoch1TicketSecret := []byte("epoch1-ticket-secret-material-32bytes-aaa!")
+	epoch2TicketSecret := []byte("epoch2-ticket-secret-material-32bytes-bbb!")
+	epoch4TicketSecret := []byte("epoch4-ticket-secret-material-32bytes-ddd!")
+	epoch5TicketSecret := []byte("epoch5-ticket-secret-material-32bytes-eee!")
+
+	epoch1WorkerSecret := []byte("epoch1-worker-secret-material-32bytes-111!")
+	epoch2WorkerSecret := []byte("epoch2-worker-secret-material-32bytes-222!")
+	epoch4WorkerSecret := []byte("epoch4-worker-secret-material-32bytes-444!")
+	epoch5WorkerSecret := []byte("epoch5-worker-secret-material-32bytes-555!")
+
+	nodeA, err := NewNode(Config{
+		NodeID:             "node-stale-a",
+		EnableEmby:         false,
+		TicketSecret:       string(epoch1TicketSecret),
+		WorkerSharedSecret: string(epoch1WorkerSecret),
+		SegCacheMaxMB:      16,
+		CQRSMaxMB:          16,
+	}, Dependencies{
+		Bus:            sharedBus,
+		KeyRingStore:   keyStore,
+		IdentityRepo:   idRepo,
+		CatalogRepo:    catStore,
+		PlaystateStore: psStore,
+		MetadataRepo:   metaRepo,
+		IngestRepo:     catStore,
+		JobQueue:       jobs.NewMemoryQueue(),
+		AssetResolver:  catStore,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	if err := nodeA.Start(ctx); err != nil {
+		t.Fatalf("nodeA.Start: %v", err)
+	}
+	defer func() { _ = nodeA.Close(context.Background()) }()
+
+	// Advance Node A cleanly to epoch 2 for both ticket and worker rings.
+	if err := nodeA.RotateTicketKeysContext(ctx, ticket.KeyRing{
+		ActiveEpoch: 2,
+		Keys:        map[uint32][]byte{2: epoch2TicketSecret, 1: epoch1TicketSecret},
+	}); err != nil {
+		t.Fatalf("RotateTicketKeysContext(epoch 2): %v", err)
+	}
+	if err := nodeA.RotateWorkerKeysContext(ctx, workerwire.KeyRing{
+		ActiveEpoch: 2,
+		Keys:        map[uint32][]byte{2: epoch2WorkerSecret, 1: epoch1WorkerSecret},
+	}); err != nil {
+		t.Fatalf("RotateWorkerKeysContext(epoch 2): %v", err)
+	}
+
+	// Simulate another HA peer advancing the persisted cluster store to epoch 5.
+	if err := keyStore.SaveKeyRing(ctx, PersistedKeyRing{
+		Kind:          keyRingKindTicket,
+		ActiveEpoch:   5,
+		ActiveKey:     epoch5TicketSecret,
+		PreviousEpoch: 4,
+		PreviousKey:   epoch4TicketSecret,
+	}); err != nil {
+		t.Fatalf("SaveKeyRing(ticket epoch 5): %v", err)
+	}
+	if err := keyStore.SaveKeyRing(ctx, PersistedKeyRing{
+		Kind:          keyRingKindWorker,
+		ActiveEpoch:   5,
+		ActiveKey:     epoch5WorkerSecret,
+		PreviousEpoch: 4,
+		PreviousKey:   epoch4WorkerSecret,
+	}); err != nil {
+		t.Fatalf("SaveKeyRing(worker epoch 5): %v", err)
+	}
+
+	// Attempting to rotate Node A to stale epoch 4 MUST fail with ErrStaleKeyEpoch
+	// AND leave Node A's local signer & worker authenticator untouched on epoch 2!
+	tErr := nodeA.RotateTicketKeysContext(ctx, ticket.KeyRing{
+		ActiveEpoch: 4,
+		Keys:        map[uint32][]byte{4: epoch4TicketSecret},
+	})
+	if !errors.Is(tErr, ErrStaleKeyEpoch) {
+		t.Fatalf("RotateTicketKeysContext(stale epoch 4) = %v, want ErrStaleKeyEpoch", tErr)
+	}
+	if gotEp, gotCnt := nodeA.ticketSigner.KeyRingStats(); gotEp != 2 || gotCnt != 2 {
+		t.Fatalf("local ticketSigner mutated after stale rotation: epoch=%d count=%d, want (2, 2)", gotEp, gotCnt)
+	}
+
+	wErr := nodeA.RotateWorkerKeysContext(ctx, workerwire.KeyRing{
+		ActiveEpoch: 4,
+		Keys:        map[uint32][]byte{4: epoch4WorkerSecret},
+	})
+	if !errors.Is(wErr, ErrStaleKeyEpoch) {
+		t.Fatalf("RotateWorkerKeysContext(stale epoch 4) = %v, want ErrStaleKeyEpoch", wErr)
+	}
+	if gotEp, gotCnt := nodeA.workerAuth.KeyRingStats(); gotEp != 2 || gotCnt != 2 {
+		t.Fatalf("local workerAuth mutated after stale rotation: epoch=%d count=%d, want (2, 2)", gotEp, gotCnt)
+	}
+
+	// Same-epoch update (e.g., dropping previous overlap key at epoch 5) must still succeed.
+	if err := nodeA.RotateTicketKeysContext(ctx, ticket.KeyRing{
+		ActiveEpoch: 5,
+		Keys:        map[uint32][]byte{5: epoch5TicketSecret},
+	}); err != nil {
+		t.Fatalf("RotateTicketKeysContext(equal epoch 5): %v", err)
+	}
+	if gotEp, gotCnt := nodeA.ticketSigner.KeyRingStats(); gotEp != 5 || gotCnt != 1 {
+		t.Fatalf("ticketSigner after epoch 5 rotation: epoch=%d count=%d, want (5, 1)", gotEp, gotCnt)
 	}
 }
 

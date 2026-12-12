@@ -41,8 +41,9 @@ const (
 	restoreBatchMaxBytes   = 4 << 20 // 4 MiB
 )
 
-// ErrDatabaseNotEmpty is returned by Restore when the target database already
-// contains users or libraries and --force was not specified.
+// ErrDatabaseNotEmpty is returned by Restore when any persistent backed-up
+// table in the target database already contains data and --force was not
+// specified.
 var ErrDatabaseNotEmpty = errors.New("restore: target database is not empty (pass --force to overwrite)")
 
 // backupPersistentTables lists all persistent application tables from
@@ -1104,23 +1105,63 @@ type restoreTargetState interface {
 	HasExistingData(ctx context.Context) (bool, error)
 }
 
+type restoreTargetTableFinder interface {
+	FirstNonEmptyTable(ctx context.Context) (string, error)
+}
+
 type pgRestoreTargetState struct {
 	q interface {
 		QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 	}
 }
 
+func (s pgRestoreTargetState) FirstNonEmptyTable(ctx context.Context) (string, error) {
+	optionalSet := make(map[string]struct{}, len(backupOptionalTables))
+	for _, tbl := range backupOptionalTables {
+		optionalSet[tbl] = struct{}{}
+	}
+	for _, table := range backupCanonicalOrder {
+		if _, isOptional := optionalSet[table]; isOptional {
+			var exists bool
+			if err := s.q.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, "public."+table).Scan(&exists); err != nil {
+				return "", fmt.Errorf("check optional table %s existence: %w", table, err)
+			}
+			if !exists {
+				continue
+			}
+		}
+		var hasData bool
+		query := fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM %s LIMIT 1)`, pgx.Identifier{table}.Sanitize())
+		if err := s.q.QueryRow(ctx, query).Scan(&hasData); err != nil {
+			return "", fmt.Errorf("check table %s: %w", table, err)
+		}
+		if hasData {
+			return table, nil
+		}
+	}
+	return "", nil
+}
+
 func (s pgRestoreTargetState) HasExistingData(ctx context.Context) (bool, error) {
-	var hasData bool
-	err := s.q.QueryRow(ctx, `
-		SELECT EXISTS (SELECT 1 FROM users LIMIT 1)
-		    OR EXISTS (SELECT 1 FROM libraries LIMIT 1)
-	`).Scan(&hasData)
-	return hasData, err
+	table, err := s.FirstNonEmptyTable(ctx)
+	if err != nil {
+		return false, err
+	}
+	return table != "", nil
 }
 
 func checkRestoreTargetEmpty(ctx context.Context, target restoreTargetState, force bool) error {
 	if force {
+		return nil
+	}
+	if finder, ok := target.(restoreTargetTableFinder); ok {
+		table, err := finder.FirstNonEmptyTable(ctx)
+		if err != nil {
+			return fmt.Errorf("restore: check target database emptiness: %w", err)
+		}
+		if table != "" {
+			return fmt.Errorf("%w: table %q already contains rows", ErrDatabaseNotEmpty, table)
+		}
 		return nil
 	}
 	hasData, err := target.HasExistingData(ctx)

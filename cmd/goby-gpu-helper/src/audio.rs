@@ -1204,6 +1204,43 @@ impl AudioPipe {
     }
 }
 
+fn build_audio_cmaf_framing(job: &JobStartPayload) -> Option<crate::mediaframe::MediaFrameConfig> {
+    if job
+        .output_framing
+        .eq_ignore_ascii_case(crate::mediaframe::FRAMING_RAW_FMP4)
+    {
+        return None;
+    }
+    let grid_ms = if job.grid_duration_ms > 0 {
+        job.grid_duration_ms
+    } else {
+        4000
+    };
+    let anchor_ms = if job.start_ms > 0 {
+        job.start_ms
+    } else if let Some(first) = job.segment_schedule.first() {
+        first.start_ms.max(0)
+    } else {
+        0
+    };
+    let start_seg = if job.start_segment >= 0 {
+        job.start_segment as u32
+    } else {
+        (anchor_ms.max(0) / grid_ms) as u32
+    };
+    Some(crate::mediaframe::MediaFrameConfig {
+        stream_epoch: job.stream_epoch,
+        grid_duration_ms: grid_ms,
+        anchor_start_ms: anchor_ms,
+        // Use canonical 64-stride per-segment sequence numbers (seg_index * 64 + 1 + part_index)
+        // matching video.rs so chunked sequential and random-seek audio segments never collide.
+        start_sequence: 0,
+        start_segment: start_seg,
+        schedule: job.segment_schedule.clone(),
+        track_flags: crate::mediaframe::FLAG_AUDIO,
+    })
+}
+
 /// Tier 2: standalone `audio_cmaf` transcode execution.
 pub fn run_audio_cmaf(
     job: &JobStartPayload,
@@ -1215,40 +1252,7 @@ pub fn run_audio_cmaf(
         Ok(i) => i,
         Err(res) => return res,
     };
-    let framing = if !job
-        .output_framing
-        .eq_ignore_ascii_case(crate::mediaframe::FRAMING_RAW_FMP4)
-    {
-        let grid_ms = if job.grid_duration_ms > 0 {
-            job.grid_duration_ms
-        } else {
-            4000
-        };
-        let anchor_ms = if job.start_ms > 0 {
-            job.start_ms
-        } else if let Some(first) = job.segment_schedule.first() {
-            first.start_ms.max(0)
-        } else {
-            0
-        };
-        let start_seg = if job.start_segment >= 0 {
-            job.start_segment as u32
-        } else {
-            (anchor_ms.max(0) / grid_ms) as u32
-        };
-        let start_seq = start_seg.saturating_add(1);
-        Some(crate::mediaframe::MediaFrameConfig {
-            stream_epoch: job.stream_epoch,
-            grid_duration_ms: grid_ms,
-            anchor_start_ms: anchor_ms,
-            start_sequence: start_seq,
-            start_segment: start_seg,
-            schedule: job.segment_schedule.clone(),
-            track_flags: crate::mediaframe::FLAG_AUDIO,
-        })
-    } else {
-        None
-    };
+    let framing = build_audio_cmaf_framing(job);
     let mut ofmt = match AvFormatOutput::open_cmaf_framed(out_file, cancel, framing) {
         Ok(o) => o,
         Err(res) => return res,
@@ -1520,5 +1524,176 @@ mod tests {
         let reset_ok = ap.try_reset_drained_encoder();
         assert_eq!(reset_ok, supports_flush);
         assert_eq!(ap.can_reuse_for_session(), supports_flush);
+    }
+
+    fn make_test_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn make_test_audio_init(timescale: u32) -> Vec<u8> {
+        let mut mdhd_body = vec![0u8; 16]; // v0
+        mdhd_body[12..16].copy_from_slice(&timescale.to_be_bytes());
+        let mdhd = make_test_box(b"mdhd", &mdhd_body);
+        let mdia = make_test_box(b"mdia", &mdhd);
+        let trak = make_test_box(b"trak", &mdia);
+        let mut out = make_test_box(b"ftyp", b"iso5");
+        out.extend_from_slice(&make_test_box(b"moov", &trak));
+        out
+    }
+
+    fn make_test_audio_moof_mdat(tfdt_ticks: u64, sample_dur: u32, payload: &[u8]) -> Vec<u8> {
+        let mut tfdt_body = Vec::new();
+        tfdt_body.extend_from_slice(&[1, 0, 0, 0]); // v1
+        tfdt_body.extend_from_slice(&tfdt_ticks.to_be_bytes());
+        let tfdt = make_test_box(b"tfdt", &tfdt_body);
+
+        let mut trun_body = Vec::new();
+        trun_body.extend_from_slice(&[0, 0x00, 0x01, 0x04]); // first_sample_flags | sample_duration
+        trun_body.extend_from_slice(&1u32.to_be_bytes());
+        trun_body.extend_from_slice(&0x0200_0000u32.to_be_bytes()); // sync sample
+        trun_body.extend_from_slice(&sample_dur.to_be_bytes());
+        let trun = make_test_box(b"trun", &trun_body);
+
+        let mut mfhd_body = Vec::new();
+        mfhd_body.extend_from_slice(&[0, 0, 0, 0]);
+        mfhd_body.extend_from_slice(&1u32.to_be_bytes());
+        let mfhd = make_test_box(b"mfhd", &mfhd_body);
+
+        let mut traf_body = Vec::new();
+        traf_body.extend_from_slice(&tfdt);
+        traf_body.extend_from_slice(&trun);
+        let traf = make_test_box(b"traf", &traf_body);
+
+        let mut moof_body = Vec::new();
+        moof_body.extend_from_slice(&mfhd);
+        moof_body.extend_from_slice(&traf);
+
+        let mut out = make_test_box(b"moof", &moof_body);
+        out.extend_from_slice(&make_test_box(b"mdat", payload));
+        out
+    }
+
+    fn extract_part_mfhd_sequences(wire: &[u8]) -> Vec<(u32, u16, u32)> {
+        let mut off = 0usize;
+        let mut out = Vec::new();
+        while off < wire.len() {
+            let hdr = &wire[off..off + crate::mediaframe::HEADER_SIZE];
+            let ftype = hdr[2] & 0x0F;
+            let seg_idx = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+            let part_idx = u16::from_be_bytes([hdr[12], hdr[13]]);
+            let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+            if ftype == crate::mediaframe::TYPE_PART {
+                let payload = &wire[off + crate::mediaframe::HEADER_SIZE..off + crate::mediaframe::HEADER_SIZE + plen];
+                let moof_sz =
+                    u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                let moof = &payload[..moof_sz];
+                let mut child_off = 8usize;
+                let mut seq = 0u32;
+                while child_off + 8 <= moof.len() {
+                    let csz = u32::from_be_bytes([
+                        moof[child_off],
+                        moof[child_off + 1],
+                        moof[child_off + 2],
+                        moof[child_off + 3],
+                    ]) as usize;
+                    if &moof[child_off + 4..child_off + 8] == b"mfhd" && csz >= 16 {
+                        seq = u32::from_be_bytes([
+                            moof[child_off + 12],
+                            moof[child_off + 13],
+                            moof[child_off + 14],
+                            moof[child_off + 15],
+                        ]);
+                        break;
+                    }
+                    child_off += csz;
+                }
+                out.push((seg_idx, part_idx, seq));
+            }
+            off += crate::mediaframe::HEADER_SIZE + plen;
+        }
+        out
+    }
+
+    #[test]
+    fn audio_cmaf_framing_uses_canonical_64_stride_sequences_across_sequential_and_seeked_jobs() {
+        let raw_job = JobStartPayload {
+            output_framing: crate::mediaframe::FRAMING_RAW_FMP4.to_string(),
+            ..Default::default()
+        };
+        assert!(build_audio_cmaf_framing(&raw_job).is_none());
+
+        let seq_job = JobStartPayload {
+            grid_duration_ms: 4000,
+            start_ms: 0,
+            start_segment: 0,
+            stream_epoch: 1,
+            ..Default::default()
+        };
+        let seq_cfg = build_audio_cmaf_framing(&seq_job).expect("mediaframe config");
+        assert_eq!(seq_cfg.start_sequence, 0);
+        assert_eq!(seq_cfg.track_flags, crate::mediaframe::FLAG_AUDIO);
+
+        let init = make_test_audio_init(48_000);
+        let mut seq_sink = crate::mediaframe::MediaFrameMuxSink::new(seq_cfg);
+        let mut seq_wire = Vec::new();
+        seq_sink.push_bytes(&init, &mut seq_wire).unwrap();
+        // Emit 2 parts per 4s segment across segments 0, 1, and 2 (48kHz timescale).
+        for (tfdt, tag) in [
+            (0u64, b"s0p0"),
+            (2 * 48_000, b"s0p1"),
+            (4 * 48_000, b"s1p0"),
+            (6 * 48_000, b"s1p1"),
+            (8 * 48_000, b"s2p0"),
+            (10 * 48_000, b"s2p1"),
+        ] {
+            let frag = make_test_audio_moof_mdat(tfdt, 2 * 48_000, tag);
+            seq_sink.push_bytes(&frag, &mut seq_wire).unwrap();
+        }
+        seq_sink.finish(&mut seq_wire).unwrap();
+
+        let stride = crate::mediaframe::CHUNKED_SEQUENCE_STRIDE;
+        let seq_parts = extract_part_mfhd_sequences(&seq_wire);
+        assert_eq!(
+            seq_parts,
+            vec![
+                (0, 0, 1),
+                (0, 1, 2),
+                (1, 0, stride + 1),
+                (1, 1, stride + 2),
+                (2, 0, 2 * stride + 1),
+                (2, 1, 2 * stride + 2),
+            ]
+        );
+
+        // Random-seeked job starting at segment 2 (8000ms) with encoder tfdt starting at 0
+        // must produce identical canonical sequence numbers (129, 130) instead of colliding at 3..4.
+        let seek_job = JobStartPayload {
+            grid_duration_ms: 4000,
+            start_ms: 8000,
+            start_segment: 2,
+            stream_epoch: 2,
+            ..Default::default()
+        };
+        let seek_cfg = build_audio_cmaf_framing(&seek_job).expect("seek mediaframe config");
+        assert_eq!(seek_cfg.start_sequence, 0);
+
+        let mut seek_sink = crate::mediaframe::MediaFrameMuxSink::new(seek_cfg);
+        let mut seek_wire = Vec::new();
+        seek_sink.push_bytes(&init, &mut seek_wire).unwrap();
+        for (tfdt, tag) in [(0u64, b"k2p0"), (2 * 48_000, b"k2p1")] {
+            let frag = make_test_audio_moof_mdat(tfdt, 2 * 48_000, tag);
+            seek_sink.push_bytes(&frag, &mut seek_wire).unwrap();
+        }
+        seek_sink.finish(&mut seek_wire).unwrap();
+
+        let seek_parts = extract_part_mfhd_sequences(&seek_wire);
+        assert_eq!(
+            seek_parts,
+            vec![(2, 0, 2 * stride + 1), (2, 1, 2 * stride + 2)]
+        );
     }
 }

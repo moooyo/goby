@@ -809,6 +809,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		internalURL: cfg.InternalURL,
 		signer:      signer,
 		now:         nowFn,
+		logger:      logger,
 	}
 	transcodeAdapter.SetLocalHardware(localHW)
 
@@ -822,14 +823,15 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			computeHC = newDefaultComputeHTTPClient()
 		}
 		cRouter = &computeRouter{
-			ring:           computeRing,
-			auth:           workerAuth,
-			nodeID:         cfg.NodeID,
-			httpClient:     computeHC,
-			forwardTimeout: defaultComputeForwardTimeout,
-			segments:       segments,
-			adapter:        transcodeAdapter,
-			now:            nowFn,
+			ring:              computeRing,
+			auth:              workerAuth,
+			nodeID:            cfg.NodeID,
+			httpClient:        computeHC,
+			forwardTimeout:    defaultComputeForwardTimeout,
+			segments:          segments,
+			adapter:           transcodeAdapter,
+			localMediaFrameFn: transcodeAdapter.streamSegmentFramesLocal,
+			now:               nowFn,
 		}
 		transcodeAdapter.computeRouter = cRouter
 		peerComputeHandler = http.HandlerFunc(cRouter.ServeInternalComputeSegment)
@@ -1629,6 +1631,11 @@ type PersistedKeyRing struct {
 	UpdatedAt     time.Time
 }
 
+// ErrStaleKeyEpoch is returned by SecurityKeyStore.SaveKeyRing when the caller
+// attempts to persist a key ring whose active_epoch is strictly older than the
+// cluster's currently persisted active_epoch, preventing HA split-brain.
+var ErrStaleKeyEpoch = errors.New("security key rotation rejected: stale epoch behind persisted cluster epoch")
+
 // SecurityKeyStore persists cluster-wide rotated key epochs in authoritative
 // shared storage (PostgreSQL goby_security_key_rings) so all homogeneous nodes
 // converge on live rotations and survive cold restarts.
@@ -1729,7 +1736,7 @@ func (s *pgSecurityKeyStore) SaveKeyRing(ctx context.Context, ring PersistedKeyR
 		prevEpoch = int32(ring.PreviousEpoch)
 		prevKey = ring.PreviousKey
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO goby_security_key_rings (kind, active_epoch, active_key, previous_epoch, previous_key, updated_at)
 		VALUES ($1, $2, $3, $4, $5, now())
 		ON CONFLICT (kind) DO UPDATE
@@ -1740,7 +1747,13 @@ func (s *pgSecurityKeyStore) SaveKeyRing(ctx context.Context, ring PersistedKeyR
 		    updated_at     = now()
 		WHERE EXCLUDED.active_epoch >= goby_security_key_rings.active_epoch
 	`, ring.Kind, int32(ring.ActiveEpoch), ring.ActiveKey, prevEpoch, prevKey)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrStaleKeyEpoch
+	}
+	return nil
 }
 
 func persistedFromTicketRing(ring ticket.KeyRing) (PersistedKeyRing, error) {

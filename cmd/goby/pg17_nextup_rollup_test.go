@@ -328,3 +328,147 @@ func TestPG17MusicAlbumContainerItemCounts(t *testing.T) {
 		t.Fatalf("album UserState = %+v, want UnplayedCount=1 PlayedPercent=50", albumSum.UserState)
 	}
 }
+
+// TestPG17MergeItemsCrossSeasonClearsSourceUserContainerState verifies against
+// real PostgreSQL 17 that merging a watched episode from Season B into an
+// unwatched episode in Season A prunes Season B's stale user_container_state
+// row (even when Season B has zero remaining catalog_orderings children) and
+// accurately updates Season A and Series rollups.
+func TestPG17MergeItemsCrossSeasonClearsSourceUserContainerState(t *testing.T) {
+	dbURL := requirePG17TestURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	pool := resetCleanRoomDB(t, ctx, dbURL)
+	defer pool.Close()
+
+	var libID, userID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('CrossSeasonTV', 'tv', 'file:///tmp/cross-tv') RETURNING id`).Scan(&libID); err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO users (username, password_hash, role) VALUES ('merge_rollup_user', 'hash', 'user') RETURNING id`).Scan(&userID); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+
+	insertItem := func(kind, key, title string) int64 {
+		t.Helper()
+		var id int64
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title)
+			VALUES ($1, $2, $3, $4, lower($4)) RETURNING id
+		`, libID, kind, key, title).Scan(&id); err != nil {
+			t.Fatalf("insert %s %s: %v", kind, key, err)
+		}
+		return id
+	}
+	insertOrdering := func(itemID, parentID, seriesID int64, groupNum, itemNum int) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
+			VALUES ($1, 'aired', $2, $3, $4, $5)
+		`, itemID, parentID, seriesID, groupNum, itemNum); err != nil {
+			t.Fatalf("insert ordering for item %d: %v", itemID, err)
+		}
+	}
+
+	seriesID := insertItem("series", "series:cross", "Cross Show")
+	seasonA := insertItem("season", "season:cross:1", "Season 1")
+	seasonB := insertItem("season", "season:cross:2", "Season 2")
+	epA := insertItem("episode", "ep:cross:1:1", "S01E01")
+	epB := insertItem("episode", "ep:cross:2:1", "S02E01 Duplicate")
+
+	insertOrdering(seasonA, seriesID, seriesID, 1, 0)
+	insertOrdering(seasonB, seriesID, seriesID, 2, 0)
+	insertOrdering(epA, seasonA, seriesID, 1, 1)
+	insertOrdering(epB, seasonB, seriesID, 2, 1)
+
+	// Attach one media_version to each episode so MergeItems moves a version cleanly.
+	for _, epID := range []int64{epA, epB} {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO media_versions (item_id, label, is_default) VALUES ($1, '1080p', TRUE)
+		`, epID); err != nil {
+			t.Fatalf("insert version for ep %d: %v", epID, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO container_item_counts (container_id, scheme, total_count)
+		VALUES ($1, 'aired', 2), ($2, 'aired', 1), ($3, 'aired', 1)
+	`, seriesID, seasonA, seasonB); err != nil {
+		t.Fatalf("insert container_item_counts: %v", err)
+	}
+
+	psStore := playstate.NewPGStore(pool)
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catalog.NewPGRepository(pool))
+	access := catalog.UserAccess{UserID: userID, AllLibraries: true}
+
+	// Mark epB (in Season B) watched; epA (in Season A) remains unwatched.
+	t1 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	if _, err := psStore.SetWatchedState(ctx, userID, epB, true, t1); err != nil {
+		t.Fatalf("SetWatchedState(epB, true): %v", err)
+	}
+
+	// Confirm Season B has watched_count = 1 before merge.
+	var preSeasonBWatched int
+	if err := pool.QueryRow(ctx, `
+		SELECT watched_count FROM user_container_state
+		WHERE user_id = $1 AND container_id = $2 AND scheme = 'aired'
+	`, userID, seasonB).Scan(&preSeasonBWatched); err != nil || preSeasonBWatched != 1 {
+		t.Fatalf("pre-merge Season B watched_count = %d (err=%v), want 1", preSeasonBWatched, err)
+	}
+
+	// Merge watched epB (Season B) into unwatched epA (Season A).
+	// Season B now has ZERO remaining catalog_orderings children.
+	if _, err := catSvc.MergeItems(ctx, epA, []int64{epB}); err != nil {
+		t.Fatalf("MergeItems(epA, [epB]): %v", err)
+	}
+
+	// 1. Season B's stale user_container_state row MUST be pruned (0 rows).
+	var seasonBRows int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM user_container_state
+		WHERE user_id = $1 AND container_id = $2
+	`, userID, seasonB).Scan(&seasonBRows); err != nil {
+		t.Fatalf("count Season B user_container_state: %v", err)
+	}
+	if seasonBRows != 0 {
+		t.Fatalf("Season B still has %d stale user_container_state row(s) after cross-season merge; want 0", seasonBRows)
+	}
+
+	// 2. Season A's user_container_state MUST now reflect watched_count = 1 and last_watched_item_id = epA.
+	var seasonAWatched int
+	var seasonALastItem int64
+	if err := pool.QueryRow(ctx, `
+		SELECT watched_count, COALESCE(last_watched_item_id, 0)
+		FROM user_container_state
+		WHERE user_id = $1 AND container_id = $2 AND scheme = 'aired'
+	`, userID, seasonA).Scan(&seasonAWatched, &seasonALastItem); err != nil {
+		t.Fatalf("query Season A user_container_state: %v", err)
+	}
+	if seasonAWatched != 1 || seasonALastItem != epA {
+		t.Fatalf("Season A user_container_state = (watched=%d, last_item=%d), want (1, %d)", seasonAWatched, seasonALastItem, epA)
+	}
+
+	// 3. Series rollup MUST also point to epA with watched_count = 1.
+	var seriesWatched int
+	var seriesLastItem int64
+	if err := pool.QueryRow(ctx, `
+		SELECT watched_count, COALESCE(last_watched_item_id, 0)
+		FROM user_container_state
+		WHERE user_id = $1 AND container_id = $2 AND scheme = 'aired'
+	`, userID, seriesID).Scan(&seriesWatched, &seriesLastItem); err != nil {
+		t.Fatalf("query Series user_container_state: %v", err)
+	}
+	if seriesWatched != 1 || seriesLastItem != epA {
+		t.Fatalf("Series user_container_state = (watched=%d, last_item=%d), want (1, %d)", seriesWatched, seriesLastItem, epA)
+	}
+
+	// 4. Hydrated summaries agree with rollups.
+	sumA, err := catSvc.GetItemSummary(ctx, access, seasonA)
+	if err != nil || !sumA.UserState.Watched || sumA.UserState.UnplayedCount != 0 || sumA.UserState.PlayedPercent != 100 {
+		t.Fatalf("Season A summary UserState = %+v (err=%v), want watched=true unplayed=0 pct=100", sumA.UserState, err)
+	}
+	sumB, err := catSvc.GetItemSummary(ctx, access, seasonB)
+	if err != nil || sumB.UserState.Watched || sumB.UserState.UnplayedCount != 0 || sumB.UserState.PlayedPercent != 0 {
+		t.Fatalf("Season B summary UserState = %+v (err=%v), want watched=false unplayed=0 pct=0", sumB.UserState, err)
+	}
+}

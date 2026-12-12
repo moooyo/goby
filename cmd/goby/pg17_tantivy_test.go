@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -726,5 +727,159 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	ghostHits, err := tantivySvc.Search(ctx, allAccess, "Ghost", nil, 10)
 	if err != nil || len(ghostHits) != 0 {
 		t.Fatalf("expected deleted library doc (%d) to be evicted from Tantivy, got %+v (err=%v)", doomedID, ghostHits, err)
+	}
+}
+
+// TestPG17SearchOutboxOutOfOrderTxIDNoSkip verifies against real PostgreSQL 17
+// that the composite (txid, seq) search_outbox cursor never skips a concurrent
+// transaction whose seq was allocated BEFORE an older transaction's seq:
+//   - Tx A allocates txid first (smaller txid) and stays open.
+//   - Tx B starts second (larger txid), inserts an item (seq = N), and stays open.
+//   - Tx A inserts an item (seq = N+1) and commits while Tx B is still open.
+//   - CatchUp #1 sees Tx A (txid_A < xmin = txid_B) and advances cursor to (txid_A, N+1).
+//   - Tx B commits; CatchUp #2 MUST still see Tx B (txid_B > txid_A) even though seq N < N+1.
+func TestPG17SearchOutboxOutOfOrderTxIDNoSkip(t *testing.T) {
+	dbURL := requirePG17TestURL(t)
+	searchBin := requireTantivyBin(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	pool := resetCleanRoomDB(t, ctx, dbURL)
+	defer pool.Close()
+
+	var libID, lib2ID, userID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO libraries (name, kind, storage_uri) VALUES ('ConcurrentMoviesA', 'movie', 'file:///tmp/conc-movies-a') RETURNING id
+	`).Scan(&libID); err != nil {
+		t.Fatalf("insert library A: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO libraries (name, kind, storage_uri) VALUES ('ConcurrentMoviesB', 'movie', 'file:///tmp/conc-movies-b') RETURNING id
+	`).Scan(&lib2ID); err != nil {
+		t.Fatalf("insert library B: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO users (username, password_hash, role) VALUES ('txid_user', 'hash', 'user') RETURNING id
+	`).Scan(&userID); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+
+	pgRepo := catalog.NewPGRepository(pool)
+	tantivySvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), pgRepo)
+
+	client := search.NewClient(search.Config{
+		BinPath:  searchBin,
+		IndexDir: filepath.Join(t.TempDir(), "tantivy-out-of-order-txid"),
+	})
+	if err := client.Start(ctx); err != nil {
+		t.Fatalf("start goby-search: %v", err)
+	}
+	defer func() { _ = client.Close(ctx) }()
+
+	syncer := catalog.NewSearchSyncer(pgRepo, client, nil, catalog.SearchSyncerConfig{})
+	if _, err := syncer.FullRebuild(ctx); err != nil {
+		t.Fatalf("FullRebuild: %v", err)
+	}
+	tantivySvc.SetSearchEngine(client)
+
+	// 1. Tx A starts first and allocates an earlier xid8 via pg_current_xact_id().
+	txA, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txA: %v", err)
+	}
+	defer func() { _ = txA.Rollback(ctx) }()
+
+	var txAStr string
+	if err := txA.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&txAStr); err != nil {
+		t.Fatalf("txA allocate xid: %v", err)
+	}
+	txAID, err := strconv.ParseUint(txAStr, 10, 64)
+	if err != nil {
+		t.Fatalf("parse txA xid %q: %v", txAStr, err)
+	}
+
+	// 2. Tx B starts second (newer xid8), inserts an item getting seq=N, and stays open.
+	txB, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txB: %v", err)
+	}
+	defer func() { _ = txB.Rollback(ctx) }()
+
+	var itemBID int64
+	if err := txB.QueryRow(ctx, `
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
+		VALUES ($1, 'movie', 'conc:txb', 'NebulaTxBHidden', 'nebulatxbhidden', 2025)
+		RETURNING id
+	`, lib2ID).Scan(&itemBID); err != nil {
+		t.Fatalf("txB insert item: %v", err)
+	}
+	var txBStr string
+	var seqB int64
+	if err := txB.QueryRow(ctx, `
+		SELECT txid::text, seq FROM search_outbox WHERE item_id = $1 ORDER BY seq DESC LIMIT 1
+	`, itemBID).Scan(&txBStr, &seqB); err != nil {
+		t.Fatalf("txB read outbox row: %v", err)
+	}
+	txBID, err := strconv.ParseUint(txBStr, 10, 64)
+	if err != nil {
+		t.Fatalf("parse txB xid %q: %v", txBStr, err)
+	}
+
+	// 3. Tx A now inserts an item getting seq=N+1 (> seqB) with txid_A (< txid_B) and commits.
+	var itemAID int64
+	if err := txA.QueryRow(ctx, `
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
+		VALUES ($1, 'movie', 'conc:txa', 'SolarisTxAFirst', 'solaristxafirst', 2024)
+		RETURNING id
+	`, libID).Scan(&itemAID); err != nil {
+		t.Fatalf("txA insert item: %v", err)
+	}
+	var seqA int64
+	if err := txA.QueryRow(ctx, `
+		SELECT seq FROM search_outbox WHERE item_id = $1 ORDER BY seq DESC LIMIT 1
+	`, itemAID).Scan(&seqA); err != nil {
+		t.Fatalf("txA read outbox row: %v", err)
+	}
+	if txAID >= txBID || seqA <= seqB {
+		t.Fatalf("test invariant failed: want txA(%d) < txB(%d) and seqA(%d) > seqB(%d)", txAID, txBID, seqA, seqB)
+	}
+	if err := txA.Commit(ctx); err != nil {
+		t.Fatalf("commit txA: %v", err)
+	}
+
+	allAccess := catalog.UserAccess{UserID: userID, AllLibraries: true}
+
+	// 4. CatchUp while Tx B is still open: Tx A must be indexed, Tx B not yet visible.
+	applied1, err := syncer.CatchUp(ctx)
+	if err != nil {
+		t.Fatalf("CatchUp #1 (txB open): %v", err)
+	}
+	if applied1 == 0 {
+		t.Fatal("CatchUp #1 applied 0 rows, expected Tx A's outbox row")
+	}
+	hitsA, err := tantivySvc.Search(ctx, allAccess, "SolarisTxAFirst", nil, 10)
+	if err != nil || len(hitsA) != 1 || hitsA[0].ID != itemAID {
+		t.Fatalf("Search(TxA) after CatchUp #1 = %+v (err=%v), want item %d", hitsA, err, itemAID)
+	}
+	hitsBBefore, err := tantivySvc.Search(ctx, allAccess, "NebulaTxBHidden", nil, 10)
+	if err != nil || len(hitsBBefore) != 0 {
+		t.Fatalf("Search(TxB) while txB uncommitted = %+v (err=%v), want 0 hits", hitsBBefore, err)
+	}
+
+	// 5. Commit Tx B and run CatchUp #2: Tx B MUST be indexed with zero skip!
+	if err := txB.Commit(ctx); err != nil {
+		t.Fatalf("commit txB: %v", err)
+	}
+	applied2, err := syncer.CatchUp(ctx)
+	if err != nil {
+		t.Fatalf("CatchUp #2 (txB committed): %v", err)
+	}
+	if applied2 == 0 {
+		t.Fatalf("CatchUp #2 applied 0 rows; Tx B (txid=%d, seq=%d) was skipped after cursor (%+v)!", txBID, seqB, syncer.LastCursor())
+	}
+	hitsBAfter, err := tantivySvc.Search(ctx, allAccess, "NebulaTxBHidden", nil, 10)
+	if err != nil || len(hitsBAfter) != 1 || hitsBAfter[0].ID != itemBID {
+		t.Fatalf("Search(TxB) after CatchUp #2 = %+v (err=%v), want item %d", hitsBAfter, err, itemBID)
 	}
 }

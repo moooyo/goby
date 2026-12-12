@@ -6,6 +6,7 @@ import type {
 } from '../../../../shared/nativeSdk.ts';
 import { ThroughputAbrController } from './abr.ts';
 import {
+  MEDIAFRAME_NO_SEGMENT,
   MediaFrameFlag,
   MediaFrameParser,
   MediaFrameType,
@@ -85,7 +86,7 @@ type SourceBufferOp =
   | { kind: 'abort' }
   | { kind: 'remove'; start: number; end: number }
   | { kind: 'changeType'; mimeType: string }
-  | { kind: 'append'; data: Uint8Array };
+  | { kind: 'append'; data: Uint8Array; isInit?: boolean };
 
 interface TrackPipeline {
   kind: 'video' | 'audio';
@@ -98,6 +99,8 @@ interface TrackPipeline {
   abortController: AbortController | null;
   streamingPromise: Promise<void> | null;
   initSent: boolean;
+  initAppended: boolean;
+  pendingRewindSec: number | null;
   quotaRetries: number;
   quotaRetryTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -325,6 +328,7 @@ export class NativeMediaFramePlayer {
 
     for (const tp of this.tracks) {
       tp.epoch += 1;
+      tp.pendingRewindSec = null;
       if (tp.quotaRetryTimer !== null) {
         clearTimeout(tp.quotaRetryTimer);
         tp.quotaRetryTimer = null;
@@ -585,10 +589,17 @@ export class NativeMediaFramePlayer {
       abortController: null,
       streamingPromise: null,
       initSent: false,
+      initAppended: false,
+      pendingRewindSec: null,
       quotaRetries: 0,
       quotaRetryTimer: null,
     };
     sb.addEventListener('updateend', () => {
+      if (tp.pendingRewindSec !== null && !tp.sourceBuffer.updating) {
+        const rewindSec = tp.pendingRewindSec;
+        tp.pendingRewindSec = null;
+        this.rewindTrackAfterForwardEviction(tp, rewindSec);
+      }
       this.drainOps(tp);
       if (this.stallPendingGapCheck) {
         this.tryJumpBufferGap();
@@ -670,8 +681,12 @@ export class NativeMediaFramePlayer {
     fromMs: number,
     removeForwardFromSec: number | null,
   ): void {
+    const trackChanged =
+      nextMimeType !== tp.mimeType ||
+      nextTrack.stream_url_template !== tp.track.stream_url_template;
     tp.epoch += 1;
     const myEpoch = tp.epoch;
+    tp.pendingRewindSec = null;
     if (tp.quotaRetryTimer !== null) {
       clearTimeout(tp.quotaRetryTimer);
       tp.quotaRetryTimer = null;
@@ -681,6 +696,9 @@ export class NativeMediaFramePlayer {
     tp.ops.length = 0;
     tp.eosReceived = false;
     tp.initSent = false;
+    if (trackChanged) {
+      tp.initAppended = false;
+    }
     tp.track = nextTrack;
     this.wakeBackpressure();
 
@@ -710,14 +728,56 @@ export class NativeMediaFramePlayer {
     tp.streamingPromise = this.pumpTrack(tp, fromMs, myEpoch, ac.signal);
   }
 
+  private rewindTrackAfterForwardEviction(tp: TrackPipeline, rewindSec: number): void {
+    if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return;
+    tp.epoch += 1;
+    const myEpoch = tp.epoch;
+    if (tp.quotaRetryTimer !== null) {
+      clearTimeout(tp.quotaRetryTimer);
+      tp.quotaRetryTimer = null;
+    }
+    tp.abortController?.abort();
+    tp.ops = tp.ops.filter((op) => op.kind === 'changeType');
+    tp.eosReceived = false;
+    tp.initSent = tp.initAppended;
+    this.wakeBackpressure();
+
+    if (!tp.sourceBuffer.updating) {
+      try {
+        tp.sourceBuffer.abort();
+      } catch {
+        // Safe to ignore when SourceBuffer has no active segment parser state.
+      }
+    }
+
+    const nowSec = Math.max(0, this.video.currentTime);
+    let bufferedEnd: number | null = null;
+    const br = tp.sourceBuffer.buffered;
+    for (let i = 0; i < br.length; i += 1) {
+      if (br.start(i) <= nowSec + 0.5 && br.end(i) >= nowSec) {
+        bufferedEnd = br.end(i);
+        break;
+      }
+    }
+    const targetSec =
+      bufferedEnd !== null ? Math.max(nowSec, Math.min(rewindSec, bufferedEnd)) : nowSec;
+    const fromMs = Math.max(0, Math.round(targetSec * 1000));
+
+    const ac = new AbortController();
+    tp.abortController = ac;
+    tp.streamingPromise = this.pumpTrack(tp, fromMs, myEpoch, ac.signal);
+  }
+
   private buildSegmentUrl(
     template: string,
     fromMs: number,
     epoch: number,
     skipInit: boolean,
+    segIdx: number | null = null,
   ): string {
     const sep = template.includes('?') ? '&' : '?';
-    let raw = `${template}${sep}from_ms=${Math.max(0, Math.floor(fromMs))}&epoch=${epoch}&max_segs=1`;
+    const segParam = segIdx !== null && segIdx >= 0 ? `seg_idx=${Math.floor(segIdx)}&` : '';
+    let raw = `${template}${sep}${segParam}from_ms=${Math.max(0, Math.floor(fromMs))}&epoch=${epoch}&max_segs=1`;
     if (skipInit) {
       raw += '&skip_init=1';
     }
@@ -783,6 +843,7 @@ export class NativeMediaFramePlayer {
     }
 
     let nextFromMs = Math.max(0, Math.floor(fromMs));
+    let nextSegIdx: number | null = null;
     let isFirstFetch = true;
     let segRetries = 0;
     const parser = new MediaFrameParser();
@@ -802,7 +863,13 @@ export class NativeMediaFramePlayer {
       const reqFromMs = isFirstFetch ? nextFromMs : isRemuxOrHybrid ? nextFromMs : segIdx * gridMs;
       let url: string;
       try {
-        url = this.buildSegmentUrl(tp.track.stream_url_template, reqFromMs, myEpoch, tp.initSent);
+        url = this.buildSegmentUrl(
+          tp.track.stream_url_template,
+          reqFromMs,
+          myEpoch,
+          tp.initSent,
+          nextSegIdx,
+        );
       } catch (err) {
         this.failOrFallback(err instanceof Error ? err.message : 'Invalid native stream URL');
         return;
@@ -832,6 +899,7 @@ export class NativeMediaFramePlayer {
         let sawPart = false;
         let allPartsCached = true;
         let maxPartEndUs = 0;
+        let lastSegIdx = -1;
         let sawEos = false;
         let isFinalEos = false;
 
@@ -855,18 +923,25 @@ export class NativeMediaFramePlayer {
               switch (frame.header.type) {
                 case MediaFrameType.Init:
                   tp.initSent = true;
-                  this.enqueueAppend(tp, frame.payload);
+                  this.enqueueAppend(tp, frame.payload, true);
                   break;
                 case MediaFrameType.Part: {
                   if ((frame.header.flags & MediaFrameFlag.Discontinuity) !== 0) {
                     tp.ops.push({ kind: 'abort' });
                     this.drainOps(tp);
                     tp.initSent = false;
+                    tp.initAppended = false;
                   }
                   sawPart = true;
                   segBytes += frame.payload.byteLength;
                   if ((frame.header.flags & MediaFrameFlag.Cached) === 0) {
                     allPartsCached = false;
+                  }
+                  if (
+                    frame.header.segIndex !== MEDIAFRAME_NO_SEGMENT &&
+                    frame.header.segIndex > lastSegIdx
+                  ) {
+                    lastSegIdx = frame.header.segIndex;
                   }
                   const partEndUs = frame.header.startUs + frame.header.durationUs;
                   if (partEndUs > maxPartEndUs) {
@@ -878,6 +953,12 @@ export class NativeMediaFramePlayer {
                   break;
                 }
                 case MediaFrameType.SegDone: {
+                  if (
+                    frame.header.segIndex !== MEDIAFRAME_NO_SEGMENT &&
+                    frame.header.segIndex > lastSegIdx
+                  ) {
+                    lastSegIdx = frame.header.segIndex;
+                  }
                   if (sawPart && segBytes > 0) {
                     const transferMs = allPartsCached
                       ? lastChunkAt - respReceivedAt
@@ -967,17 +1048,39 @@ export class NativeMediaFramePlayer {
         }
 
         isFirstFetch = false;
-        segIdx += 1;
-        if (isRemuxOrHybrid) {
-          if (maxPartEndUs > 0) {
-            const endMs = Math.round(maxPartEndUs / 1000);
-            if (endMs > reqFromMs) {
-              nextFromMs = endMs;
-            } else if (segIdx >= totalSegs) {
+        if (lastSegIdx >= 0) {
+          nextSegIdx = lastSegIdx + 1;
+          segIdx = nextSegIdx;
+          if (isRemuxOrHybrid) {
+            nextFromMs = maxPartEndUs > 0 ? Math.round(maxPartEndUs / 1000) : segIdx * gridMs;
+          } else {
+            if (segIdx >= totalSegs) {
               tp.eosReceived = true;
               this.maybeEndOfStream();
               return;
+            }
+            nextFromMs = segIdx * gridMs;
+          }
+        } else {
+          segIdx += 1;
+          if (isRemuxOrHybrid) {
+            if (maxPartEndUs > 0) {
+              const endMs = Math.round(maxPartEndUs / 1000);
+              if (endMs > reqFromMs) {
+                nextFromMs = endMs;
+              } else if (segIdx >= totalSegs) {
+                tp.eosReceived = true;
+                this.maybeEndOfStream();
+                return;
+              } else {
+                nextFromMs = segIdx * gridMs;
+              }
             } else {
+              if (segIdx >= totalSegs) {
+                tp.eosReceived = true;
+                this.maybeEndOfStream();
+                return;
+              }
               nextFromMs = segIdx * gridMs;
             }
           } else {
@@ -988,13 +1091,6 @@ export class NativeMediaFramePlayer {
             }
             nextFromMs = segIdx * gridMs;
           }
-        } else {
-          if (segIdx >= totalSegs) {
-            tp.eosReceived = true;
-            this.maybeEndOfStream();
-            return;
-          }
-          nextFromMs = segIdx * gridMs;
         }
       } catch (err) {
         if (signal.aborted || this.destroyed || myEpoch !== tp.epoch) return;
@@ -1016,8 +1112,8 @@ export class NativeMediaFramePlayer {
     }
   }
 
-  private enqueueAppend(tp: TrackPipeline, data: Uint8Array): void {
-    tp.ops.push({ kind: 'append', data });
+  private enqueueAppend(tp: TrackPipeline, data: Uint8Array, isInit = false): void {
+    tp.ops.push({ kind: 'append', data, isInit });
     this.drainOps(tp);
   }
 
@@ -1075,6 +1171,9 @@ export class NativeMediaFramePlayer {
                 next.data.byteOffset + next.data.byteLength,
               ) as ArrayBuffer);
         tp.sourceBuffer.appendBuffer(ab);
+        if (next.isInit) {
+          tp.initAppended = true;
+        }
         tp.quotaRetries = 0;
         tp.ops.shift();
         return; // Wait for updateend.
@@ -1094,7 +1193,18 @@ export class NativeMediaFramePlayer {
           if (this.evictBehind(tp, nowSec, 1)) {
             return; // Wait for updateend from remove().
           }
-          if (this.evictForward(tp, nowSec, 6)) {
+          const forwardEvictCutoff = this.evictForward(tp, nowSec, 6);
+          if (forwardEvictCutoff !== null) {
+            // Forward eviction deleted [forwardEvictCutoff, rangeEnd]. Drop
+            // stale queued appends and abort the active pull immediately so
+            // updateend rewinds this track cleanly to forwardEvictCutoff
+            // instead of appending future segments across an unbuffered hole.
+            tp.epoch += 1;
+            tp.abortController?.abort();
+            tp.abortController = null;
+            tp.ops = tp.ops.filter((op) => op.kind === 'changeType');
+            tp.eosReceived = false;
+            tp.pendingRewindSec = forwardEvictCutoff;
             return; // Wait for updateend from remove().
           }
           const retryEpoch = tp.epoch;
@@ -1133,11 +1243,11 @@ export class NativeMediaFramePlayer {
     return false;
   }
 
-  private evictForward(tp: TrackPipeline, nowSec: number, keepAheadSec = 6): boolean {
-    if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return false;
-    if (tp.sourceBuffer.updating) return false;
+  private evictForward(tp: TrackPipeline, nowSec: number, keepAheadSec = 6): number | null {
+    if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return null;
+    if (tp.sourceBuffer.updating) return null;
     const br = tp.sourceBuffer.buffered;
-    if (br.length === 0) return false;
+    if (br.length === 0) return null;
     const lastIdx = br.length - 1;
     const rangeStart = br.start(lastIdx);
     const rangeEnd = br.end(lastIdx);
@@ -1145,12 +1255,12 @@ export class NativeMediaFramePlayer {
     if (rangeEnd > removeStart + 0.5) {
       try {
         tp.sourceBuffer.remove(removeStart, rangeEnd);
-        return true;
+        return removeStart;
       } catch {
         // Ignore concurrent remove errors.
       }
     }
-    return false;
+    return null;
   }
 
   private bufferedAheadSec(tp: TrackPipeline): number {

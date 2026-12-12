@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
@@ -424,6 +426,107 @@ func TestRestoreRefusesNonEmptyWithoutForce(t *testing.T) {
 	if err := checkRestoreTargetEmpty(ctx, stubRestoreTargetState{err: sentinel}, false); !errors.Is(err, sentinel) {
 		t.Fatalf("query error without force: got %v, want %v", err, sentinel)
 	}
+}
+
+type fakeBoolRow struct {
+	val bool
+	err error
+}
+
+func (r fakeBoolRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if len(dest) != 1 {
+		return fmt.Errorf("unexpected scan dest count: %d", len(dest))
+	}
+	b, ok := dest[0].(*bool)
+	if !ok {
+		return fmt.Errorf("unexpected scan dest type: %T", dest[0])
+	}
+	*b = r.val
+	return nil
+}
+
+type fakeRestoreQuerier struct {
+	existingOptional map[string]bool
+	nonEmptyTables   map[string]bool
+	queriedTables    []string
+}
+
+func (q *fakeRestoreQuerier) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	if strings.Contains(sql, "to_regclass") {
+		if len(args) != 1 {
+			return fakeBoolRow{err: fmt.Errorf("unexpected to_regclass args: %v", args)}
+		}
+		name, _ := args[0].(string)
+		name = strings.TrimPrefix(name, "public.")
+		return fakeBoolRow{val: q.existingOptional[name]}
+	}
+	for _, tbl := range backupCanonicalOrder {
+		if strings.Contains(sql, pgx.Identifier{tbl}.Sanitize()) {
+			q.queriedTables = append(q.queriedTables, tbl)
+			return fakeBoolRow{val: q.nonEmptyTables[tbl]}
+		}
+	}
+	return fakeBoolRow{err: fmt.Errorf("unexpected query: %s", sql)}
+}
+
+func TestRestoreChecksAllBackedUpTablesForExistingData(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("empty_db_without_optional_table", func(t *testing.T) {
+		fq := &fakeRestoreQuerier{}
+		target := pgRestoreTargetState{q: fq}
+		hasData, err := target.HasExistingData(ctx)
+		if err != nil || hasData {
+			t.Fatalf("HasExistingData(empty) = (%v, %v), want (false, nil)", hasData, err)
+		}
+		if len(fq.queriedTables) != len(backupPersistentTables) {
+			t.Fatalf("queried %d tables, want %d persistent tables (optional table absent)",
+				len(fq.queriedTables), len(backupPersistentTables))
+		}
+		if err := checkRestoreTargetEmpty(ctx, target, false); err != nil {
+			t.Fatalf("checkRestoreTargetEmpty(empty, force=false) = %v, want nil", err)
+		}
+	})
+
+	t.Run("zero_users_zero_libraries_nonempty_storage_backends", func(t *testing.T) {
+		fq := &fakeRestoreQuerier{
+			nonEmptyTables: map[string]bool{"storage_backends": true},
+		}
+		target := pgRestoreTargetState{q: fq}
+		hasData, err := target.HasExistingData(ctx)
+		if err != nil || !hasData {
+			t.Fatalf("HasExistingData(storage_backends) = (%v, %v), want (true, nil)", hasData, err)
+		}
+		err = checkRestoreTargetEmpty(ctx, target, false)
+		if !errors.Is(err, ErrDatabaseNotEmpty) || !strings.Contains(err.Error(), "storage_backends") {
+			t.Fatalf("checkRestoreTargetEmpty(storage_backends, force=false) = %v, want ErrDatabaseNotEmpty naming storage_backends", err)
+		}
+		if err := checkRestoreTargetEmpty(ctx, target, true); err != nil {
+			t.Fatalf("checkRestoreTargetEmpty(storage_backends, force=true) = %v, want nil", err)
+		}
+	})
+
+	t.Run("zero_users_zero_libraries_nonempty_security_key_rings", func(t *testing.T) {
+		fq := &fakeRestoreQuerier{
+			existingOptional: map[string]bool{"goby_security_key_rings": true},
+			nonEmptyTables:   map[string]bool{"goby_security_key_rings": true},
+		}
+		target := pgRestoreTargetState{q: fq}
+		hasData, err := target.HasExistingData(ctx)
+		if err != nil || !hasData {
+			t.Fatalf("HasExistingData(goby_security_key_rings) = (%v, %v), want (true, nil)", hasData, err)
+		}
+		err = checkRestoreTargetEmpty(ctx, target, false)
+		if !errors.Is(err, ErrDatabaseNotEmpty) || !strings.Contains(err.Error(), "goby_security_key_rings") {
+			t.Fatalf("checkRestoreTargetEmpty(goby_security_key_rings, force=false) = %v, want ErrDatabaseNotEmpty naming goby_security_key_rings", err)
+		}
+		if err := checkRestoreTargetEmpty(ctx, target, true); err != nil {
+			t.Fatalf("checkRestoreTargetEmpty(goby_security_key_rings, force=true) = %v, want nil", err)
+		}
+	})
 }
 
 func TestRestoreSearchIndexCursorReset(t *testing.T) {
@@ -942,5 +1045,37 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 	}
 	if userCount != 2 {
 		t.Fatalf("users count after --force restore = %d, want 2 (bob should be gone)", userCount)
+	}
+
+	// 9. Verify a freshly booted DB with 0 users & 0 libraries but 1 row in
+	//    goby_security_key_rings is cleanly refused without --force and succeeds with --force.
+	if _, err := pool.Exec(ctx, "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"); err != nil {
+		t.Fatalf("wipe schema for key ring emptiness check: %v", err)
+	}
+	if err := pg.Migrate(ctx, pool); err != nil {
+		t.Fatalf("pg.Migrate: %v", err)
+	}
+	freshKeyStore := newPGSecurityKeyStore(pool)
+	if err := freshKeyStore.EnsureSchema(ctx); err != nil {
+		t.Fatalf("EnsureSchema(goby_security_key_rings): %v", err)
+	}
+	if err := freshKeyStore.SaveKeyRing(ctx, PersistedKeyRing{
+		Kind:        "ticket",
+		ActiveEpoch: 1,
+		ActiveKey:   bytes.Repeat([]byte{0x11}, 32),
+	}); err != nil {
+		t.Fatalf("SaveKeyRing on fresh DB: %v", err)
+	}
+	if _, err := Restore(ctx, pool, dstBlobs, RestoreOptions{
+		InPath: archivePath,
+		Force:  false,
+	}); !errors.Is(err, ErrDatabaseNotEmpty) || !strings.Contains(err.Error(), "goby_security_key_rings") {
+		t.Fatalf("Restore with 0 users/0 libraries + 1 key ring row (force=false) = %v, want ErrDatabaseNotEmpty naming goby_security_key_rings", err)
+	}
+	if _, err := Restore(ctx, pool, dstBlobs, RestoreOptions{
+		InPath: archivePath,
+		Force:  true,
+	}); err != nil {
+		t.Fatalf("Restore with 0 users/0 libraries + 1 key ring row (force=true): %v", err)
 	}
 }

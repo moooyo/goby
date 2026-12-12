@@ -954,6 +954,32 @@ func TestRefreshContainerRollupsAndPlaybackEventSQL(t *testing.T) {
 	if err := RefreshUserContainerStateTx(ctx, nil, 0, nil); err != nil {
 		t.Fatalf("RefreshUserContainerStateTx(empty) = %v, want nil", err)
 	}
+	if err := RefreshUserContainerStateByContainerIDsTx(ctx, nil, 7, []int64{10, 20}); err != nil {
+		t.Fatalf("RefreshUserContainerStateByContainerIDsTx(nil tx) = %v, want nil", err)
+	}
+	if err := RefreshUserContainerStateByContainerIDsTx(ctx, nil, 0, nil); err != nil {
+		t.Fatalf("RefreshUserContainerStateByContainerIDsTx(empty) = %v, want nil", err)
+	}
+	for _, must := range []string{
+		"pg_advisory_xact_lock",
+		"'goby_ucs:' || $1::bigint::text || ':' || container_id::text",
+		"ORDER BY container_id ASC",
+	} {
+		if !strings.Contains(pgLockContainerRollupsByIDsSQL, must) {
+			t.Errorf("pgLockContainerRollupsByIDsSQL missing %q:\n%s", must, pgLockContainerRollupsByIDsSQL)
+		}
+	}
+	for _, must := range []string{
+		"FROM user_container_state ucs",
+		"UNION",
+		"FROM catalog_orderings co",
+		"DELETE FROM user_container_state ucs",
+		"INSERT INTO user_container_state",
+	} {
+		if !strings.Contains(pgRefreshContainerRollupsByIDsSQL, must) {
+			t.Errorf("pgRefreshContainerRollupsByIDsSQL missing %q:\n%s", must, pgRefreshContainerRollupsByIDsSQL)
+		}
+	}
 	if err := store.RecordPlaybackEvent(ctx, PlaybackEvent{
 		UserID:       7,
 		ItemID:       42,

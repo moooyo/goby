@@ -103,10 +103,9 @@ type Client struct {
 	lastStartTime   time.Time
 	onRestart       func()
 
-	closed      atomic.Bool
-	supervising atomic.Bool
-	generation  atomic.Uint64
-	stderr      atomic.Pointer[cappedBuffer]
+	closed     atomic.Bool
+	generation atomic.Uint64
+	stderr     atomic.Pointer[cappedBuffer]
 
 	writeMu   sync.Mutex
 	pendingMu sync.Mutex
@@ -208,9 +207,17 @@ func (c *Client) Start(ctx context.Context) error {
 		supCtx, supCancel := context.WithCancel(context.Background())
 		c.superviseCtx = supCtx
 		c.superviseCancel = supCancel
-		c.supervising.Store(true)
 		c.superviseWG.Add(1)
 		go c.superviseLoop(supCtx)
+	}
+	c.pendingMu.Lock()
+	broken := c.brokenErr != nil
+	c.pendingMu.Unlock()
+	if broken {
+		select {
+		case c.restartCh <- struct{}{}:
+		default:
+		}
 	}
 	c.lifeMu.Unlock()
 	return nil
@@ -274,6 +281,12 @@ func (c *Client) spawnLocked() error {
 	c.pending = make(map[uint64]chan callResult)
 	c.pendingMu.Unlock()
 
+	// Drain any stale restart token before starting readLoop for this generation.
+	select {
+	case <-c.restartCh:
+	default:
+	}
+
 	go c.readLoop(parentFile, stderrBuf, c.readDone, gen)
 	return nil
 }
@@ -285,7 +298,7 @@ func (c *Client) readLoop(conn *os.File, stderrBuf *cappedBuffer, done chan stru
 		resp, err := readFrame(br)
 		if err != nil {
 			c.failAllPending(c.wrapErrWith(err, stderrBuf))
-			if !c.closed.Load() && c.supervising.Load() && c.generation.Load() == gen {
+			if !c.closed.Load() && c.generation.Load() == gen {
 				select {
 				case c.restartCh <- struct{}{}:
 				default:
@@ -620,6 +633,10 @@ func (c *Client) wrapErrWith(err error, stderrBuf *cappedBuffer) error {
 }
 
 func (c *Client) killLocked() {
+	// Advance generation before closing the socket so an intentional kill never
+	// emits a spurious restart signal from the exiting readLoop.
+	c.generation.Add(1)
+
 	c.writeMu.Lock()
 	conn := c.conn
 	c.conn = nil

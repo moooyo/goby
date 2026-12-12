@@ -131,6 +131,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"CREATE TRIGGER catalog_items_bump_search_seq_trg",
 		"CREATE TRIGGER catalog_metadata_bump_search_seq_trg",
 		"CREATE INDEX IF NOT EXISTS search_outbox_created_at_idx",
+		"CREATE INDEX IF NOT EXISTS search_outbox_txid_seq_idx",
 		"CREATE TRIGGER catalog_items_search_outbox_ins_trg",
 		"CREATE TRIGGER catalog_items_search_outbox_upd_trg",
 		"CREATE TRIGGER catalog_items_search_outbox_del_trg",

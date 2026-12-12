@@ -29,8 +29,52 @@ const (
 	coldRebuildCommitTimeout = 120 * time.Second
 )
 
+// SearchOutboxCursor identifies a monotonic position in search_outbox ordered by
+// composite (txid, seq). Ordering by txid first guarantees that concurrent
+// PostgreSQL transactions allocating sequence values out of txid order can
+// never be skipped once txid < pg_snapshot_xmin(pg_current_snapshot()).
+type SearchOutboxCursor struct {
+	TxID uint64
+	Seq  int64
+}
+
+// IsZero reports whether the cursor is at the initial empty position.
+func (c SearchOutboxCursor) IsZero() bool {
+	return c.TxID == 0 && c.Seq == 0
+}
+
+// After reports whether c strictly follows other in (txid, seq) order.
+func (c SearchOutboxCursor) After(other SearchOutboxCursor) bool {
+	return c.TxID > other.TxID || (c.TxID == other.TxID && c.Seq > other.Seq)
+}
+
+// String formats the cursor as "<txid>:<seq>" for on-disk persistence.
+func (c SearchOutboxCursor) String() string {
+	return strconv.FormatUint(c.TxID, 10) + ":" + strconv.FormatInt(c.Seq, 10)
+}
+
+func parseSearchOutboxCursor(raw string) (SearchOutboxCursor, bool) {
+	s := strings.TrimSpace(raw)
+	txStr, seqStr, ok := strings.Cut(s, ":")
+	if !ok {
+		// Reject legacy plain-integer sync.seq files so the syncer resets
+		// cleanly to {0, 0} and catches up safely under composite (txid, seq).
+		return SearchOutboxCursor{}, false
+	}
+	txid, err := strconv.ParseUint(txStr, 10, 64)
+	if err != nil || txid == 0 {
+		return SearchOutboxCursor{}, false
+	}
+	seq, err := strconv.ParseInt(seqStr, 10, 64)
+	if err != nil || seq <= 0 {
+		return SearchOutboxCursor{}, false
+	}
+	return SearchOutboxCursor{TxID: txid, Seq: seq}, true
+}
+
 // SearchOutboxEntry represents one transactional mutation recorded in search_outbox.
 type SearchOutboxEntry struct {
+	TxID      uint64
 	Seq       int64
 	Op        int16
 	ItemID    int64
@@ -62,8 +106,8 @@ type restartAwareSearchEngine interface {
 // keyset cold-build streaming, zero-catalog-JOIN user state overlay, and sparse
 // watched/favorite ID sets.
 type SearchStore interface {
-	SafeSearchOutboxWatermark(ctx context.Context) (int64, error)
-	FetchSearchOutboxAfterSeq(ctx context.Context, afterSeq int64, limit int) ([]SearchOutboxEntry, error)
+	SafeSearchOutboxWatermark(ctx context.Context) (SearchOutboxCursor, error)
+	FetchSearchOutboxAfterCursor(ctx context.Context, after SearchOutboxCursor, limit int) (entries []SearchOutboxEntry, maxCursor SearchOutboxCursor, err error)
 	FetchSearchDocsByItemIDs(ctx context.Context, itemIDs []int64) (docs []search.Document, missingIDs []int64, err error)
 	FetchSearchDocsPage(ctx context.Context, libraryID int64, afterItemID int64, limit int) (docs []search.Document, maxItemID int64, err error)
 	ListActiveSearchLibraryIDs(ctx context.Context) ([]int64, error)
@@ -378,7 +422,7 @@ type SearchSyncer struct {
 	syncMu sync.Mutex // serializes CatchUp / FullRebuild executions
 
 	mu              sync.Mutex
-	lastSeq         int64
+	lastCursor      SearchOutboxCursor
 	initialized     bool
 	verifyLibs      bool
 	restarted       bool
@@ -439,43 +483,51 @@ func (sy *SearchSyncer) seqFilePath() string {
 	return filepath.Join(dir, "sync.seq")
 }
 
-func (sy *SearchSyncer) loadPersistedSeq(ctx context.Context) (int64, bool) {
+func (sy *SearchSyncer) loadPersistedCursor(ctx context.Context) (SearchOutboxCursor, bool) {
 	path := sy.seqFilePath()
 	if path == "" {
-		return 0, false
+		return SearchOutboxCursor{}, false
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return 0, false
+		return SearchOutboxCursor{}, false
 	}
-	v, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
-	if err != nil || v <= 0 {
-		return 0, false
+	cur, ok := parseSearchOutboxCursor(string(raw))
+	if !ok {
+		return SearchOutboxCursor{}, false
 	}
-	// If the local index was wiped/recreated (e.g. schema upgrade), reset cursor to 0.
+	// If the local index was wiped/recreated (e.g. schema upgrade), reset cursor to {0, 0}.
 	if st, err := sy.engine.Stats(ctx); err == nil && st.DocCount == 0 {
-		return 0, false
+		return SearchOutboxCursor{}, false
 	}
-	return v, true
+	return cur, true
 }
 
-func (sy *SearchSyncer) persistSeq(seq int64) {
+func (sy *SearchSyncer) persistCursor(cur SearchOutboxCursor) {
 	path := sy.seqFilePath()
 	if path == "" {
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(seq, 10)+"\n"), 0o644); err == nil {
+	if err := os.WriteFile(tmp, []byte(cur.String()+"\n"), 0o644); err == nil {
 		_ = os.Rename(tmp, path)
 	}
 }
 
-// LastSeq returns the highest search_outbox.seq committed into Tantivy.
+// LastCursor returns the highest composite (txid, seq) search_outbox cursor
+// committed into Tantivy.
+func (sy *SearchSyncer) LastCursor() SearchOutboxCursor {
+	sy.mu.Lock()
+	defer sy.mu.Unlock()
+	return sy.lastCursor
+}
+
+// LastSeq returns the seq component of the last committed search_outbox cursor.
 func (sy *SearchSyncer) LastSeq() int64 {
 	sy.mu.Lock()
 	defer sy.mu.Unlock()
-	return sy.lastSeq
+	return sy.lastCursor.Seq
 }
 
 func (sy *SearchSyncer) commitWithTimeout(ctx context.Context, timeout time.Duration) error {
@@ -517,7 +569,7 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 	for id := range sy.deletedLibs {
 		delLibs = append(delLibs, id)
 	}
-	curSeq := sy.lastSeq
+	curCursor := sy.lastCursor
 	initialized := sy.initialized
 	verifyLibs := sy.verifyLibs
 	restarted := sy.restarted
@@ -526,9 +578,9 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 	// If goby-search restarted with an empty index (e.g. in-RAM mode or wiped dir),
 	// force a clean cold rebuild from watermark + keyset scan.
 	if restarted && initialized {
-		if st, stErr := sy.engine.Stats(ctx); stErr == nil && st.DocCount == 0 && curSeq > 0 {
+		if st, stErr := sy.engine.Stats(ctx); stErr == nil && st.DocCount == 0 && !curCursor.IsZero() {
 			initialized = false
-			curSeq = 0
+			curCursor = SearchOutboxCursor{}
 		}
 	}
 
@@ -575,10 +627,10 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 			needsLongCommit = false
 		}
 
-		curSeq = watermark
+		curCursor = watermark
 		initialized = true
 		sy.mu.Lock()
-		sy.lastSeq = curSeq
+		sy.lastCursor = curCursor
 		sy.initialized = true
 		sy.restarted = false
 		sy.knownLibs = make(map[int64]struct{}, len(activeLibs))
@@ -586,7 +638,7 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 			sy.knownLibs[id] = struct{}{}
 		}
 		sy.mu.Unlock()
-		sy.persistSeq(curSeq)
+		sy.persistCursor(curCursor)
 	}
 
 	// Delete explicitly notified libraries (do NOT clear sy.deletedLibs until Commit succeeds!).
@@ -629,7 +681,7 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 
 	// Incremental drain of search_outbox strictly behind pg_snapshot_xmin().
 	for {
-		entries, err := sy.store.FetchSearchOutboxAfterSeq(ctx, curSeq, sy.batchSize)
+		entries, maxCursor, err := sy.store.FetchSearchOutboxAfterCursor(ctx, curCursor, sy.batchSize)
 		if err != nil {
 			return applied, err
 		}
@@ -648,7 +700,7 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 			needsLongCommit = true
 		}
 		applied += len(entries)
-		curSeq = entries[len(entries)-1].Seq
+		curCursor = maxCursor
 		if len(entries) < sy.batchSize {
 			break
 		}
@@ -667,7 +719,7 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 	}
 
 	sy.mu.Lock()
-	sy.lastSeq = curSeq
+	sy.lastCursor = curCursor
 	sy.initialized = true
 	sy.restarted = false
 	for _, libID := range delLibs {
@@ -683,7 +735,7 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 	}
 	sy.mu.Unlock()
 
-	sy.persistSeq(curSeq)
+	sy.persistCursor(curCursor)
 	sy.engine.SetReady(true)
 	return applied, nil
 }
@@ -800,10 +852,10 @@ func (sy *SearchSyncer) FullRebuild(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	sy.mu.Lock()
-	sy.lastSeq = 0
+	sy.lastCursor = SearchOutboxCursor{}
 	sy.initialized = false
 	sy.mu.Unlock()
-	sy.persistSeq(0)
+	sy.persistCursor(SearchOutboxCursor{})
 	sy.syncMu.Unlock()
 
 	return sy.CatchUp(ctx)
@@ -864,9 +916,9 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 	sy.wg.Add(1)
 	go func() {
 		defer sy.wg.Done()
-		resumed, hasPersisted := sy.loadPersistedSeq(ctx)
+		resumed, hasPersisted := sy.loadPersistedCursor(ctx)
 		sy.mu.Lock()
-		sy.lastSeq = resumed
+		sy.lastCursor = resumed
 		sy.initialized = hasPersisted
 		if hasPersisted {
 			sy.verifyLibs = true
@@ -878,7 +930,8 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 				sy.logger.Warn("tantivy initial catch-up failed; staying on PG fallback", "err", err)
 			}
 		} else {
-			sy.logger.Info("tantivy search index ready", "applied", n, "last_seq", sy.LastSeq())
+			cur := sy.LastCursor()
+			sy.logger.Info("tantivy search index ready", "applied", n, "last_txid", cur.TxID, "last_seq", cur.Seq)
 		}
 
 		pollTicker := time.NewTicker(sy.pollInterval)

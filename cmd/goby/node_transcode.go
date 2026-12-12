@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -60,6 +61,7 @@ type schedulerTranscodeAdapter struct {
 	signer        *ticket.Signer
 	now           func() time.Time
 	computeRouter *computeRouter
+	logger        *slog.Logger
 
 	burnSubDir      string
 	burnSubMaxBytes int64
@@ -130,16 +132,17 @@ func (a *schedulerTranscodeAdapter) StreamSegmentFrames(
 	if a.scheduler == nil {
 		return false, mediaplane.ErrNoTranscoder
 	}
-	if a.computeRouter != nil && a.computeRouter.ring != nil && a.computeRouter.auth != nil && !isForwardedComputeHop(ctx) {
-		ownerKey := computeOwnerKey(req.Asset.AssetID, req.Asset.MediaRevision, req.ProfileHash, req.Track)
-		owners := a.computeRouter.ring.OwnersForKey(ownerKey, 2)
-		selfURL := a.computeRouter.ring.SelfURL()
-		if len(owners) > 0 && owners[0] != "" && owners[0] != selfURL {
-			return a.computeRouter.RouteOrLocalStream(ctx, req, func(chunk []byte) error {
-				return writePart(mediaframe.Header{}, chunk)
-			})
-		}
-		a.computeRouter.localTotal.Add(1)
+	if a.computeRouter != nil {
+		streamKey := computeOwnerKey(req.Asset.AssetID, req.Asset.MediaRevision, req.ProfileHash, req.Track)
+		return a.computeRouter.RouteOrLocalMediaFrames(
+			ctx,
+			streamKey,
+			req,
+			func(lctx context.Context, onPart func(mediaframe.Header, []byte) error) (bool, error) {
+				return a.streamSegmentFramesLocal(lctx, req, onPart)
+			},
+			writePart,
+		)
 	}
 	return a.streamSegmentFramesLocal(ctx, req, writePart)
 }
@@ -267,6 +270,14 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 		if tok, _, err := a.signer.Sign(claims, now, ticket.InternalTTL); err == nil {
 			segReq.SourceRangeURL = fmt.Sprintf("%s/media/v1/assets/%d/direct?%s=%s",
 				a.internalURL, req.Asset.AssetID, ticket.QueryParam, url.QueryEscape(tok))
+		} else if a.logger != nil {
+			a.logger.Warn("failed to sign internal source range ticket",
+				"asset_id", req.Asset.AssetID,
+				"user_id", claims.UserID,
+				"session_id", claims.SessionID,
+				"auth_gen", claims.AuthGen,
+				"err", err,
+			)
 		}
 	}
 

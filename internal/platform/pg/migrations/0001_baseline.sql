@@ -184,6 +184,9 @@ CREATE TABLE IF NOT EXISTS search_outbox (
 CREATE INDEX IF NOT EXISTS search_outbox_created_at_idx
     ON search_outbox (created_at);
 
+CREATE INDEX IF NOT EXISTS search_outbox_txid_seq_idx
+    ON search_outbox (txid, seq);
+
 CREATE TABLE IF NOT EXISTS catalog_orderings (
     item_id   BIGINT NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
     scheme    TEXT NOT NULL CHECK (scheme IN ('aired', 'dvd', 'absolute', 'custom')),

@@ -377,8 +377,9 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 		return MergeResult{}, nil, fmt.Errorf("catalog: refresh container_item_counts on merge: %w", err)
 	}
 
-	// 10. Refresh Go-maintained sparse user_container_state rollups for affected users.
-	if err := refreshUserContainerStateTx(ctx, tx, affectedUserIDs, []int64{targetItemID}); err != nil {
+	// 10. Refresh Go-maintained sparse user_container_state rollups for all surviving
+	// affected containers (both target and source seasons/series) across affected users.
+	if err := refreshUserContainerStateByContainerIDsTx(ctx, tx, affectedUserIDs, survivingContainers); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: refresh user_container_state on merge: %w", err)
 	}
 
@@ -756,6 +757,18 @@ func refreshUserContainerStateTx(ctx context.Context, tx pgx.Tx, userIDs, itemID
 	}
 	for _, uid := range userIDs {
 		if err := playstate.RefreshUserContainerStateTx(ctx, tx, uid, itemIDs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func refreshUserContainerStateByContainerIDsTx(ctx context.Context, tx pgx.Tx, userIDs, containerIDs []int64) error {
+	if len(userIDs) == 0 || len(containerIDs) == 0 {
+		return nil
+	}
+	for _, uid := range userIDs {
+		if err := playstate.RefreshUserContainerStateByContainerIDsTx(ctx, tx, uid, containerIDs); err != nil {
 			return err
 		}
 	}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -80,6 +81,8 @@ func computeOwnerKey(assetID int64, mediaRev int32, profileHash, track string) s
 type internalComputeSegmentRequest struct {
 	SessionID     int64                     `json:"session_id"`
 	UserID        int64                     `json:"user_id"`
+	PolicyVersion int32                     `json:"policy_version,omitempty"`
+	AuthGen       int64                     `json:"auth_gen,omitempty"`
 	AssetID       int64                     `json:"asset_id"`
 	MediaRevision int32                     `json:"media_revision"`
 	ProfileHash   string                    `json:"profile_hash"`
@@ -93,6 +96,26 @@ type internalComputeSegmentRequest struct {
 	Spec          *mediaplane.TranscodeSpec `json:"spec,omitempty"`
 }
 
+func buildInternalComputeSegmentRequest(req mediaplane.TranscodeRequest) internalComputeSegmentRequest {
+	return internalComputeSegmentRequest{
+		SessionID:     req.Claims.SessionID,
+		UserID:        req.Claims.UserID,
+		PolicyVersion: req.Claims.PolicyVersion,
+		AuthGen:       req.Claims.AuthGen,
+		AssetID:       req.Asset.AssetID,
+		MediaRevision: req.Asset.MediaRevision,
+		ProfileHash:   req.ProfileHash,
+		Track:         req.Track,
+		AudioTrackIdx: req.AudioTrackIdx,
+		SegmentIndex:  req.SegmentIndex,
+		GridMS:        req.GridMS,
+		StartMS:       req.StartMS,
+		DurationMS:    req.DurationMS,
+		Mode:          req.Mode,
+		Spec:          req.Spec,
+	}
+}
+
 type computeRouterStats struct {
 	Forwarded uint64
 	Failovers uint64
@@ -104,15 +127,16 @@ type localSegmentPutter interface {
 }
 
 type computeRouter struct {
-	ring           *cluster.Ring
-	auth           *workerwire.Authenticator
-	nodeID         string
-	httpClient     *http.Client
-	forwardTimeout time.Duration
-	segments       segcache.Store
-	mediaPlane     *mediaplane.Service
-	adapter        *schedulerTranscodeAdapter
-	now            func() time.Time
+	ring              *cluster.Ring
+	auth              *workerwire.Authenticator
+	nodeID            string
+	httpClient        *http.Client
+	forwardTimeout    time.Duration
+	segments          segcache.Store
+	mediaPlane        *mediaplane.Service
+	adapter           *schedulerTranscodeAdapter
+	localMediaFrameFn func(ctx context.Context, req mediaplane.TranscodeRequest, writePart func(mediaframe.Header, []byte) error) (bool, error)
+	now               func() time.Time
 
 	forwardedTotal atomic.Uint64
 	failoversTotal atomic.Uint64
@@ -242,6 +266,202 @@ func (r *computeRouter) RouteOrLocalStream(
 	return r.adapter.streamSegmentLocal(ctx, req, writeChunk)
 }
 
+// RouteOrLocalMediaFrames streams a cold segment transcode with verbatim
+// mediaframe.v1 framing from the stream's consistent-hash Compute Owner (or
+// executes localFn directly when this node is the owner or already handling a
+// forwarded compute hop), preserving exact atomic moof+mdat part boundaries and
+// authoritative Header metadata across peer hops.
+func (r *computeRouter) RouteOrLocalMediaFrames(
+	ctx context.Context,
+	streamKey string,
+	req mediaplane.TranscodeRequest,
+	localFn func(context.Context, func(mediaframe.Header, []byte) error) (bool, error),
+	onPart func(mediaframe.Header, []byte) error,
+) (bool, error) {
+	if localFn == nil && r != nil && r.adapter != nil {
+		localFn = func(lctx context.Context, wp func(mediaframe.Header, []byte) error) (bool, error) {
+			return r.adapter.streamSegmentFramesLocal(lctx, req, wp)
+		}
+	}
+	if r == nil || r.ring == nil || r.auth == nil || isForwardedComputeHop(ctx) {
+		if r != nil {
+			r.localTotal.Add(1)
+		}
+		return localFn(ctx, onPart)
+	}
+
+	if streamKey == "" {
+		streamKey = computeOwnerKey(req.Asset.AssetID, req.Asset.MediaRevision, req.ProfileHash, req.Track)
+	}
+	owners := r.ring.OwnersForKey(streamKey, 2)
+	selfURL := r.ring.SelfURL()
+	if len(owners) == 0 || owners[0] == "" || owners[0] == selfURL {
+		r.localTotal.Add(1)
+		return localFn(ctx, onPart)
+	}
+
+	for idx, owner := range owners {
+		if owner == "" {
+			continue
+		}
+		if owner == selfURL {
+			if idx > 0 {
+				r.failoversTotal.Add(1)
+			}
+			r.localTotal.Add(1)
+			return localFn(ctx, onPart)
+		}
+
+		allowed, isProbe := r.ring.Allow(owner)
+		if !allowed {
+			continue
+		}
+
+		wroteAny, semanticErr, transportErr := r.forwardToOwnerMediaFrames(ctx, owner, isProbe, req, onPart)
+		if semanticErr != nil {
+			return false, semanticErr
+		}
+		if transportErr == nil {
+			r.forwardedTotal.Add(1)
+			if idx > 0 {
+				r.failoversTotal.Add(1)
+			}
+			return false, nil
+		}
+		if wroteAny || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, transportErr
+		}
+	}
+
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	r.failoversTotal.Add(1)
+	r.localTotal.Add(1)
+	return localFn(ctx, onPart)
+}
+
+func (r *computeRouter) sendSignedComputeRequest(
+	ctx context.Context,
+	ownerURL string,
+	req mediaplane.TranscodeRequest,
+	accept string,
+) (*http.Response, context.CancelFunc, error, error) {
+	payload := buildInternalComputeSegmentRequest(req)
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, fmt.Errorf("compute router: marshal request: %w", err), nil
+	}
+
+	timeout := r.forwardTimeout
+	if timeout <= 0 {
+		timeout = defaultComputeForwardTimeout
+	}
+	fwdCtx, cancel := context.WithTimeout(ctx, timeout)
+
+	endpoint := ownerURL + internalComputeSegmentPath
+	httpReq, err := http.NewRequestWithContext(fwdCtx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		cancel()
+		return nil, nil, nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if accept != "" {
+		httpReq.Header.Set("Accept", accept)
+	}
+	httpReq.Header.Set(headerComputeHop, "1")
+	reqid.InjectHTTP(ctx, httpReq.Header)
+	httpReq.ContentLength = int64(len(rawBody))
+
+	nodeID := strings.TrimSpace(r.nodeID)
+	if nodeID == "" {
+		nodeID = "goby-node"
+	}
+	if err := r.auth.SignRequest(httpReq, nodeID, sha256HexBytes(rawBody), r.nowTime()); err != nil {
+		cancel()
+		return nil, nil, fmt.Errorf("compute router: sign request: %w", err), nil
+	}
+
+	client := r.httpClient
+	if client == nil {
+		client = newDefaultComputeHTTPClient()
+	} else if client.CheckRedirect == nil {
+		cp := *client
+		cp.CheckRedirect = netguard.DisableRedirects
+		client = &cp
+	}
+	resp, doErr := client.Do(httpReq)
+	if doErr != nil {
+		cancel()
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err(), nil
+		}
+		return nil, nil, nil, doErr
+	}
+	return resp, cancel, nil, nil
+}
+
+func (r *computeRouter) handleComputeNonOK(
+	ctx context.Context,
+	ownerURL string,
+	resp *http.Response,
+	settled *bool,
+) (semanticErr error, transportErr error) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	switch resp.StatusCode {
+	case http.StatusServiceUnavailable:
+		r.ring.RecordSuccess(ownerURL)
+		*settled = true
+		if strings.TrimSpace(resp.Header.Get(headerComputeError)) == computeErrorNoMatchingWorker {
+			return fmt.Errorf("%w: %w", mediaplane.ErrWorkerUnavailable, compute.ErrNoMatchingWorker), nil
+		}
+		retryAfter := 2
+		if rawRetry := strings.TrimSpace(resp.Header.Get("Retry-After")); rawRetry != "" {
+			if parsed, pErr := strconv.Atoi(rawRetry); pErr == nil && parsed > 0 {
+				retryAfter = parsed
+			}
+		}
+		return poolBusyError{err: compute.ErrPoolBusy, retryAfterSec: retryAfter}, nil
+
+	case http.StatusConflict:
+		r.ring.RecordSuccess(ownerURL)
+		*settled = true
+		return fmt.Errorf("%w: %w", mediaplane.ErrRequestPreempted, compute.ErrPreempted), nil
+
+	case http.StatusGatewayTimeout:
+		r.ring.RecordSuccess(ownerURL)
+		*settled = true
+		return fmt.Errorf("%w: %w", mediaplane.ErrStreamIdle, compute.ErrStreamIdle), nil
+
+	case http.StatusBadRequest:
+		r.ring.RecordSuccess(ownerURL)
+		*settled = true
+		if strings.TrimSpace(resp.Header.Get(headerComputeError)) == computeErrorInvalidSegment {
+			return mediaplane.ErrInvalidSegment, nil
+		}
+		return mediaplane.ErrInvalidRequest, nil
+
+	case http.StatusNotFound:
+		r.ring.RecordSuccess(ownerURL)
+		*settled = true
+		return mediaplane.ErrAssetNotFound, nil
+
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return workerwire.ErrUnauthorized, nil
+
+	default:
+		if ctx.Err() != nil {
+			return ctx.Err(), nil
+		}
+		r.ring.RecordFailure(ownerURL)
+		*settled = true
+		return nil, fmt.Errorf("compute router: peer %s returned HTTP %d", ownerURL, resp.StatusCode)
+	}
+}
+
 func (r *computeRouter) forwardToOwnerStream(
 	ctx context.Context,
 	ownerURL string,
@@ -256,185 +476,254 @@ func (r *computeRouter) forwardToOwnerStream(
 		}
 	}()
 
-	payload := internalComputeSegmentRequest{
-		SessionID:     req.Claims.SessionID,
-		UserID:        req.Claims.UserID,
+	resp, cancel, semErr, trErr := r.sendSignedComputeRequest(ctx, ownerURL, req, "")
+	if semErr != nil {
+		return false, semErr, nil
+	}
+	if trErr != nil {
+		r.ring.RecordFailure(ownerURL)
+		settled = true
+		return false, nil, trErr
+	}
+	defer cancel()
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		semErr, trErr = r.handleComputeNonOK(ctx, ownerURL, resp, &settled)
+		return false, semErr, trErr
+	}
+
+	return r.consumeRawComputeBody(ctx, ownerURL, req, resp, &settled, writeChunk)
+}
+
+func (r *computeRouter) consumeRawComputeBody(
+	ctx context.Context,
+	ownerURL string,
+	req mediaplane.TranscodeRequest,
+	resp *http.Response,
+	settled *bool,
+	writeChunk func([]byte) error,
+) (wroteAny bool, semanticErr error, transportErr error) {
+	buf := make([]byte, computeStreamReadBufBytes)
+	var accum bytes.Buffer
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if int64(accum.Len()+n) > maxInternalComputeRespBytes {
+				r.ring.RecordFailure(ownerURL)
+				*settled = true
+				return wroteAny, nil, errors.New("compute router: oversized segment response")
+			}
+			chunk := buf[:n]
+			_, _ = accum.Write(chunk)
+			wroteAny = true
+			if werr := writeChunk(chunk); werr != nil {
+				r.ring.RecordSuccess(ownerURL)
+				*settled = true
+				return true, werr, nil
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			if ctx.Err() != nil {
+				return wroteAny, ctx.Err(), nil
+			}
+			r.ring.RecordFailure(ownerURL)
+			*settled = true
+			return wroteAny, nil, rerr
+		}
+	}
+
+	if trailerErr := strings.TrimSpace(resp.Trailer.Get(headerComputeError)); trailerErr != "" {
+		if trailerErr == computeErrorAborted {
+			r.ring.RecordFailure(ownerURL)
+		} else {
+			r.ring.RecordSuccess(ownerURL)
+		}
+		*settled = true
+		return wroteAny, mapComputeTrailerError(trailerErr), nil
+	}
+	if accum.Len() == 0 {
+		r.ring.RecordFailure(ownerURL)
+		*settled = true
+		return wroteAny, nil, errors.New("compute router: invalid empty segment response")
+	}
+
+	r.ring.RecordSuccess(ownerURL)
+	*settled = true
+	r.backfillLocalCache(ctx, segcache.SegmentKey{
 		AssetID:       req.Asset.AssetID,
 		MediaRevision: req.Asset.MediaRevision,
 		ProfileHash:   req.ProfileHash,
 		Track:         req.Track,
-		AudioTrackIdx: req.AudioTrackIdx,
-		SegmentIndex:  req.SegmentIndex,
-		GridMS:        req.GridMS,
-		StartMS:       req.StartMS,
-		DurationMS:    req.DurationMS,
-		Mode:          req.Mode,
-		Spec:          req.Spec,
-	}
-	rawBody, err := json.Marshal(payload)
-	if err != nil {
-		return false, fmt.Errorf("compute router: marshal request: %w", err), nil
-	}
+		Index:         req.SegmentIndex,
+	}, accum.Bytes())
+	return wroteAny, nil, nil
+}
 
-	timeout := r.forwardTimeout
-	if timeout <= 0 {
-		timeout = defaultComputeForwardTimeout
-	}
-	fwdCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	endpoint := ownerURL + internalComputeSegmentPath
-	httpReq, err := http.NewRequestWithContext(fwdCtx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
-	if err != nil {
-		return false, nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set(headerComputeHop, "1")
-	reqid.InjectHTTP(ctx, httpReq.Header)
-	httpReq.ContentLength = int64(len(rawBody))
-
-	nodeID := strings.TrimSpace(r.nodeID)
-	if nodeID == "" {
-		nodeID = "goby-node"
-	}
-	if err := r.auth.SignRequest(httpReq, nodeID, sha256HexBytes(rawBody), r.nowTime()); err != nil {
-		return false, fmt.Errorf("compute router: sign request: %w", err), nil
-	}
-
-	client := r.httpClient
-	if client == nil {
-		client = newDefaultComputeHTTPClient()
-	} else if client.CheckRedirect == nil {
-		cp := *client
-		cp.CheckRedirect = netguard.DisableRedirects
-		client = &cp
-	}
-	resp, doErr := client.Do(httpReq)
-	if doErr != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err(), nil
+func (r *computeRouter) forwardToOwnerMediaFrames(
+	ctx context.Context,
+	ownerURL string,
+	isProbe bool,
+	req mediaplane.TranscodeRequest,
+	onPart func(mediaframe.Header, []byte) error,
+) (wroteAny bool, semanticErr error, transportErr error) {
+	settled := false
+	defer func() {
+		if isProbe && !settled {
+			r.ring.ReleaseProbe(ownerURL)
 		}
+	}()
+
+	resp, cancel, semErr, trErr := r.sendSignedComputeRequest(ctx, ownerURL, req, mediaframe.ContentType)
+	if semErr != nil {
+		return false, semErr, nil
+	}
+	if trErr != nil {
 		r.ring.RecordFailure(ownerURL)
 		settled = true
-		return false, nil, doErr
+		return false, nil, trErr
 	}
+	defer cancel()
 	defer func() { _ = resp.Body.Close() }()
 
-	switch resp.StatusCode {
-	case http.StatusOK:
-		buf := make([]byte, computeStreamReadBufBytes)
-		var accum bytes.Buffer
-		for {
-			n, rerr := resp.Body.Read(buf)
-			if n > 0 {
-				if int64(accum.Len()+n) > maxInternalComputeRespBytes {
-					r.ring.RecordFailure(ownerURL)
-					settled = true
-					return wroteAny, nil, errors.New("compute router: oversized segment response")
-				}
-				chunk := buf[:n]
-				_, _ = accum.Write(chunk)
-				wroteAny = true
-				if werr := writeChunk(chunk); werr != nil {
-					r.ring.RecordSuccess(ownerURL)
-					settled = true
-					return true, werr, nil
-				}
+	if resp.StatusCode != http.StatusOK {
+		semErr, trErr = r.handleComputeNonOK(ctx, ownerURL, resp, &settled)
+		return false, semErr, trErr
+	}
+
+	if !isMediaFrameContentType(resp.Header.Get("Content-Type")) {
+		return r.consumeRawComputeBody(ctx, ownerURL, req, resp, &settled, func(chunk []byte) error {
+			return onPart(mediaframe.Header{}, chunk)
+		})
+	}
+
+	mr := mediaframe.NewReader(resp.Body)
+	var (
+		bundleBuild  mediaframe.BundleBuilder
+		rawAccum     bytes.Buffer
+		totalBytes   int64
+		allPartsMeta = true
+		sawEOS       = false
+	)
+	for {
+		frame, rerr := mr.ReadFrame()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			if ctx.Err() != nil {
+				return wroteAny, ctx.Err(), nil
 			}
-			if errors.Is(rerr, io.EOF) {
-				break
-			}
-			if rerr != nil {
-				if ctx.Err() != nil {
-					return wroteAny, ctx.Err(), nil
-				}
-				r.ring.RecordFailure(ownerURL)
-				settled = true
-				return wroteAny, nil, rerr
-			}
+			r.ring.RecordFailure(ownerURL)
+			settled = true
+			return wroteAny, nil, rerr
 		}
 
-		if trailerErr := strings.TrimSpace(resp.Trailer.Get(headerComputeError)); trailerErr != "" {
-			if trailerErr == computeErrorAborted {
+		switch frame.Header.Type {
+		case mediaframe.TypeHeartbeat, mediaframe.TypeSegDone:
+			continue
+		case mediaframe.TypeEOS:
+			sawEOS = true
+			// Drain to EOF so Go net/http populates resp.Trailer and reuses keep-alive.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		case mediaframe.TypeError:
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			errCode := computeErrorAborted
+			if ep, derr := mediaframe.DecodeErrorPayload(frame.Payload); derr == nil && strings.TrimSpace(ep.Code) != "" {
+				errCode = strings.TrimSpace(ep.Code)
+			}
+			if errCode == computeErrorAborted {
 				r.ring.RecordFailure(ownerURL)
 			} else {
 				r.ring.RecordSuccess(ownerURL)
 			}
 			settled = true
-			return wroteAny, mapComputeTrailerError(trailerErr), nil
-		}
-		if accum.Len() == 0 {
-			r.ring.RecordFailure(ownerURL)
-			settled = true
-			return wroteAny, nil, errors.New("compute router: invalid empty segment response")
-		}
-
-		r.ring.RecordSuccess(ownerURL)
-		settled = true
-		r.backfillLocalCache(ctx, segcache.SegmentKey{
-			AssetID:       req.Asset.AssetID,
-			MediaRevision: req.Asset.MediaRevision,
-			ProfileHash:   req.ProfileHash,
-			Track:         req.Track,
-			Index:         req.SegmentIndex,
-		}, accum.Bytes())
-		return wroteAny, nil, nil
-
-	case http.StatusServiceUnavailable:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		r.ring.RecordSuccess(ownerURL)
-		settled = true
-		if strings.TrimSpace(resp.Header.Get(headerComputeError)) == computeErrorNoMatchingWorker {
-			return false, fmt.Errorf("%w: %w", mediaplane.ErrWorkerUnavailable, compute.ErrNoMatchingWorker), nil
-		}
-		retryAfter := 2
-		if rawRetry := strings.TrimSpace(resp.Header.Get("Retry-After")); rawRetry != "" {
-			if parsed, pErr := strconv.Atoi(rawRetry); pErr == nil && parsed > 0 {
-				retryAfter = parsed
+			return wroteAny, mapComputeTrailerError(errCode), nil
+		case mediaframe.TypePart, mediaframe.TypeInit:
+			if len(frame.Payload) == 0 {
+				continue
+			}
+			totalBytes += int64(len(frame.Payload))
+			if totalBytes > maxInternalComputeRespBytes {
+				r.ring.RecordFailure(ownerURL)
+				settled = true
+				return wroteAny, nil, errors.New("compute router: oversized segment response")
+			}
+			if frame.Header.Type == mediaframe.TypePart {
+				cp := make([]byte, len(frame.Payload))
+				copy(cp, frame.Payload)
+				bundleBuild.AddPart(frame.Header, cp)
+			} else {
+				allPartsMeta = false
+				_, _ = rawAccum.Write(frame.Payload)
+			}
+			wroteAny = true
+			if werr := onPart(frame.Header, frame.Payload); werr != nil {
+				r.ring.RecordSuccess(ownerURL)
+				settled = true
+				return true, werr, nil
 			}
 		}
-		return false, poolBusyError{err: compute.ErrPoolBusy, retryAfterSec: retryAfter}, nil
-
-	case http.StatusConflict:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		r.ring.RecordSuccess(ownerURL)
-		settled = true
-		return false, fmt.Errorf("%w: %w", mediaplane.ErrRequestPreempted, compute.ErrPreempted), nil
-
-	case http.StatusGatewayTimeout:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		r.ring.RecordSuccess(ownerURL)
-		settled = true
-		return false, fmt.Errorf("%w: %w", mediaplane.ErrStreamIdle, compute.ErrStreamIdle), nil
-
-	case http.StatusBadRequest:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		r.ring.RecordSuccess(ownerURL)
-		settled = true
-		if strings.TrimSpace(resp.Header.Get(headerComputeError)) == computeErrorInvalidSegment {
-			return false, mediaplane.ErrInvalidSegment, nil
+		if sawEOS {
+			break
 		}
-		return false, mediaplane.ErrInvalidRequest, nil
+	}
 
-	case http.StatusNotFound:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		r.ring.RecordSuccess(ownerURL)
-		settled = true
-		return false, mediaplane.ErrAssetNotFound, nil
-
-	case http.StatusUnauthorized, http.StatusForbidden:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return false, workerwire.ErrUnauthorized, nil
-
-	default:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		if ctx.Err() != nil {
-			return false, ctx.Err(), nil
+	if trailerErr := strings.TrimSpace(resp.Trailer.Get(headerComputeError)); trailerErr != "" {
+		if trailerErr == computeErrorAborted {
+			r.ring.RecordFailure(ownerURL)
+		} else {
+			r.ring.RecordSuccess(ownerURL)
 		}
+		settled = true
+		return wroteAny, mapComputeTrailerError(trailerErr), nil
+	}
+	if !sawEOS {
 		r.ring.RecordFailure(ownerURL)
 		settled = true
-		return false, nil, fmt.Errorf("compute router: peer %s returned HTTP %d", ownerURL, resp.StatusCode)
+		return wroteAny, nil, io.ErrUnexpectedEOF
 	}
+	if totalBytes == 0 {
+		r.ring.RecordFailure(ownerURL)
+		settled = true
+		return wroteAny, nil, errors.New("compute router: invalid empty segment response")
+	}
+
+	r.ring.RecordSuccess(ownerURL)
+	settled = true
+	segKey := segcache.SegmentKey{
+		AssetID:       req.Asset.AssetID,
+		MediaRevision: req.Asset.MediaRevision,
+		ProfileHash:   req.ProfileHash,
+		Track:         req.Track,
+		Index:         req.SegmentIndex,
+	}
+	if allPartsMeta && bundleBuild.Len() > 0 {
+		r.backfillLocalCache(ctx, segKey, bundleBuild.Build())
+	} else if rawAccum.Len() > 0 {
+		r.backfillLocalCache(ctx, segKey, rawAccum.Bytes())
+	}
+	return wroteAny, nil, nil
+}
+
+func isMediaFrameContentType(ct string) bool {
+	base := strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
+	return base == mediaframe.ContentType
+}
+
+func acceptsMediaFrame(accept string) bool {
+	if strings.TrimSpace(accept) == "" {
+		return false
+	}
+	for _, part := range strings.Split(accept, ",") {
+		if isMediaFrameContentType(part) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *computeRouter) backfillLocalCache(ctx context.Context, key segcache.SegmentKey, data []byte) {
@@ -452,7 +741,7 @@ func (r *computeRouter) backfillLocalCache(ctx context.Context, key segcache.Seg
 // POST /internal/v1/compute/segment, resolving the asset locally and executing
 // strictly on this node's compute.Scheduler without ever forwarding again.
 func (r *computeRouter) ServeInternalComputeSegment(w http.ResponseWriter, req *http.Request) {
-	if r == nil || r.auth == nil || r.adapter == nil || r.mediaPlane == nil {
+	if r == nil || r.auth == nil || (r.adapter == nil && r.localMediaFrameFn == nil) || r.mediaPlane == nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -505,6 +794,8 @@ func (r *computeRouter) ServeInternalComputeSegment(w http.ResponseWriter, req *
 	tcReq, err := r.mediaPlane.BuildTranscodeRequest(execCtx, mediaplane.InternalTranscodeParams{
 		SessionID:     payload.SessionID,
 		UserID:        payload.UserID,
+		PolicyVersion: payload.PolicyVersion,
+		AuthGen:       payload.AuthGen,
 		AssetID:       payload.AssetID,
 		MediaRevision: payload.MediaRevision,
 		ProfileHash:   payload.ProfileHash,
@@ -523,6 +814,97 @@ func (r *computeRouter) ServeInternalComputeSegment(w http.ResponseWriter, req *
 	}
 
 	flusher, _ := w.(http.Flusher)
+
+	frameFn := r.localMediaFrameFn
+	if frameFn == nil && r.adapter != nil {
+		frameFn = r.adapter.streamSegmentFramesLocal
+	}
+	if acceptsMediaFrame(req.Header.Get("Accept")) && frameFn != nil {
+		var (
+			fw             *mediaframe.Writer
+			headersWritten bool
+			framedMode     bool
+		)
+		_, err = frameFn(execCtx, tcReq, func(hdr mediaframe.Header, chunk []byte) error {
+			if len(chunk) == 0 {
+				return nil
+			}
+			if !headersWritten {
+				if hdr.Type == mediaframe.TypePart || hdr.Type == mediaframe.TypeInit {
+					framedMode = true
+					w.Header().Set("Content-Type", mediaframe.ContentType)
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Trailer", headerComputeError)
+					w.WriteHeader(http.StatusOK)
+					fw = mediaframe.NewWriter(w)
+				} else {
+					framedMode = false
+					w.Header().Set("Content-Type", "application/octet-stream")
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Trailer", headerComputeError)
+					w.WriteHeader(http.StatusOK)
+				}
+				headersWritten = true
+			}
+			if framedMode {
+				if hdr.Type == 0 {
+					hdr.Type = mediaframe.TypePart
+				}
+				if werr := fw.WriteFrame(hdr, chunk); werr != nil {
+					return werr
+				}
+			} else {
+				if _, werr := w.Write(chunk); werr != nil {
+					return werr
+				}
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return nil
+		})
+		if err != nil {
+			if !headersWritten {
+				writeInternalComputeError(w, err)
+				return
+			}
+			errCode := classifyComputeTrailerError(err)
+			if framedMode && fw != nil {
+				_ = fw.WriteError(0, mediaframe.ErrorPayload{
+					Code:    errCode,
+					Message: err.Error(),
+				})
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			w.Header().Set(headerComputeError, errCode)
+			return
+		}
+		if framedMode && fw != nil {
+			_ = fw.WriteFrame(mediaframe.Header{
+				Type:      mediaframe.TypeEOS,
+				Flags:     mediaframe.FlagFinalPart,
+				SegIndex:  mediaframe.NoSegment,
+				PartIndex: mediaframe.NoPart,
+			}, nil)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+		if !headersWritten {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+		}
+		return
+	}
+
+	if r.adapter == nil {
+		http.Error(w, "compute adapter unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
 	headersWritten := false
 	_, err = r.adapter.StreamSegment(execCtx, tcReq, func(chunk []byte) error {
 		if len(chunk) == 0 {

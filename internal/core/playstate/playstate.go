@@ -1147,6 +1147,172 @@ const (
 			last_watched_at        = EXCLUDED.last_watched_at,
 			updated_at             = now()`
 
+	// pgLockContainerRollupsByIDsSQL acquires the same deterministic
+	// per-(user_id, container_id) advisory locks as pgLockContainerRollupsSQL
+	// directly from an explicit container_id list (used after cross-container
+	// item merges or deletes when source catalog_orderings no longer exist).
+	pgLockContainerRollupsByIDsSQL = `
+		WITH ordered AS MATERIALIZED (
+			SELECT DISTINCT container_id
+			FROM unnest($2::bigint[]) AS container_id
+			WHERE container_id > 0
+			ORDER BY container_id ASC
+		)
+		SELECT pg_advisory_xact_lock(
+			hashtextextended('goby_ucs:' || $1::bigint::text || ':' || container_id::text, 0)
+		)
+		FROM ordered`
+
+	// pgRefreshContainerRollupsByIDsSQL recomputes and prunes user_container_state
+	// for explicit container_ids across all schemes (unioning existing rows in
+	// user_container_state with active schemes in catalog_orderings so containers
+	// that now have zero remaining children are still pruned cleanly).
+	pgRefreshContainerRollupsByIDsSQL = `
+		WITH target_ids AS (
+			SELECT DISTINCT cid AS container_id
+			FROM unnest($2::bigint[]) AS cid
+			WHERE cid > 0
+		),
+		affected_containers AS (
+			SELECT DISTINCT
+				schemes.container_id,
+				ci.kind AS container_kind,
+				schemes.scheme
+			FROM (
+				SELECT ucs.container_id, ucs.scheme
+				FROM user_container_state ucs
+				JOIN target_ids t ON t.container_id = ucs.container_id
+				WHERE ucs.user_id = $1::bigint
+				UNION
+				SELECT co.parent_id AS container_id, co.scheme
+				FROM catalog_orderings co
+				JOIN target_ids t ON t.container_id = co.parent_id
+				WHERE co.parent_id IS NOT NULL
+				UNION
+				SELECT co.series_id AS container_id, co.scheme
+				FROM catalog_orderings co
+				JOIN target_ids t ON t.container_id = co.series_id
+				WHERE co.series_id IS NOT NULL
+			) schemes
+			LEFT JOIN catalog_items ci
+			  ON ci.id = schemes.container_id
+			 AND ci.deleted_at IS NULL
+		),
+		container_children AS (
+			SELECT
+				ac.container_id,
+				ac.scheme,
+				child_co.item_id,
+				child_co.group_num,
+				child_co.item_num,
+				COALESCE(uis.watched, FALSE) AS watched,
+				uis.last_played_at
+			FROM affected_containers ac
+			CROSS JOIN LATERAL (
+				SELECT child_co.item_id, child_co.group_num, child_co.item_num
+				FROM catalog_orderings child_co
+				WHERE child_co.scheme = ac.scheme
+				  AND child_co.parent_id = ac.container_id
+				UNION ALL
+				SELECT child_co.item_id, child_co.group_num, child_co.item_num
+				FROM catalog_orderings child_co
+				WHERE child_co.scheme = ac.scheme
+				  AND child_co.series_id = ac.container_id
+				  AND (child_co.parent_id IS NULL OR child_co.parent_id <> ac.container_id)
+			) child_co
+			JOIN catalog_items child_ci
+			  ON child_ci.id = child_co.item_id
+			 AND child_ci.deleted_at IS NULL
+			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+			JOIN user_item_state uis
+			  ON uis.user_id = $1::bigint
+			 AND uis.item_id = child_co.item_id
+			WHERE ac.container_kind IS NOT NULL
+			  AND (uis.watched OR uis.last_played_at IS NOT NULL)
+		),
+		agg AS (
+			SELECT
+				cc.container_id,
+				cc.scheme,
+				COUNT(*) FILTER (WHERE cc.watched)::integer AS watched_count,
+				MAX(cc.last_played_at) AS last_played_at
+			FROM container_children cc
+			GROUP BY cc.container_id, cc.scheme
+		),
+		top_watched AS (
+			SELECT DISTINCT ON (cc.container_id, cc.scheme)
+				cc.container_id,
+				cc.scheme,
+				cc.item_id AS last_watched_item_id,
+				cc.group_num AS last_watched_group_num,
+				cc.item_num AS last_watched_item_num,
+				cc.last_played_at AS last_watched_at
+			FROM container_children cc
+			WHERE cc.watched
+			ORDER BY
+				cc.container_id ASC,
+				cc.scheme ASC,
+				cc.last_played_at DESC NULLS LAST,
+				cc.group_num DESC,
+				cc.item_num DESC,
+				cc.item_id DESC
+		),
+		rollup AS (
+			SELECT
+				$1::bigint AS user_id,
+				ac.container_id,
+				ac.scheme,
+				ac.container_kind,
+				COALESCE(a.watched_count, 0)::integer AS watched_count,
+				a.last_played_at,
+				tw.last_watched_item_id,
+				tw.last_watched_group_num,
+				tw.last_watched_item_num,
+				tw.last_watched_at
+			FROM affected_containers ac
+			LEFT JOIN agg a
+			  ON a.container_id = ac.container_id
+			 AND a.scheme = ac.scheme
+			LEFT JOIN top_watched tw
+			  ON tw.container_id = ac.container_id
+			 AND tw.scheme = ac.scheme
+		),
+		prune_empty AS (
+			DELETE FROM user_container_state ucs
+			USING rollup r
+			WHERE ucs.user_id = r.user_id
+			  AND ucs.container_id = r.container_id
+			  AND ucs.scheme = r.scheme
+			  AND (
+				  r.container_kind IS NULL
+				  OR (r.watched_count = 0 AND r.last_played_at IS NULL)
+			  )
+		)
+		INSERT INTO user_container_state (
+			user_id, container_id, scheme, container_kind,
+			watched_count, last_played_at,
+			last_watched_item_id, last_watched_group_num, last_watched_item_num, last_watched_at,
+			updated_at
+		)
+		SELECT
+			user_id, container_id, scheme, container_kind,
+			watched_count, last_played_at,
+			last_watched_item_id, last_watched_group_num, last_watched_item_num, last_watched_at,
+			now()
+		FROM rollup
+		WHERE container_kind IS NOT NULL
+		  AND (watched_count > 0 OR last_played_at IS NOT NULL)
+		ORDER BY user_id ASC, container_id ASC, scheme ASC
+		ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET
+			container_kind         = EXCLUDED.container_kind,
+			watched_count          = EXCLUDED.watched_count,
+			last_played_at         = EXCLUDED.last_played_at,
+			last_watched_item_id   = EXCLUDED.last_watched_item_id,
+			last_watched_group_num = EXCLUDED.last_watched_group_num,
+			last_watched_item_num  = EXCLUDED.last_watched_item_num,
+			last_watched_at        = EXCLUDED.last_watched_at,
+			updated_at             = now()`
+
 	pgInsertPlaybackEventSQL = `
 		INSERT INTO playback_events (
 			user_id, item_id, asset_id, session_id, event_kind,
@@ -1338,6 +1504,38 @@ func RefreshUserContainerStateTx(ctx context.Context, tx pgx.Tx, userID int64, i
 		return nil
 	}
 	return refreshContainerRollupsExec(ctx, tx, userID, itemIDs)
+}
+
+// RefreshUserContainerStateByContainerIDsTx recomputes and prunes user_container_state
+// rollups directly for the specified containerIDs across every ordering scheme
+// (including containers that now have zero remaining catalog_orderings children)
+// inside an existing PostgreSQL transaction, acquiring deterministic sorted
+// per-(user_id, container_id) advisory transaction locks first.
+func RefreshUserContainerStateByContainerIDsTx(ctx context.Context, tx pgx.Tx, userID int64, containerIDs []int64) error {
+	if tx == nil || userID <= 0 || len(containerIDs) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(containerIDs))
+	ids := make([]int64, 0, len(containerIDs))
+	for _, id := range containerIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+	if _, err := tx.Exec(ctx, pgLockContainerRollupsByIDsSQL, userID, ids); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, pgRefreshContainerRollupsByIDsSQL, userID, ids)
+	return err
 }
 
 // RefreshContainerRollups recomputes and upserts all ancestor container rollups

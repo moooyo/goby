@@ -786,6 +786,192 @@ func TestNativeStreamBoundedMaxSegsAndSkipInit(t *testing.T) {
 	}
 }
 
+func TestNativeStreamExplicitSegIdxAcrossAllTiers(t *testing.T) {
+	tmpDir := t.TempDir()
+	mp4Fixture := buildSyntheticAVMP4() // 8s, 2 GOP segments: [0, 4000ms) and [4000ms, 8000ms)
+	if err := os.WriteFile(filepath.Join(tmpDir, "movie.mp4"), mp4Fixture, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixStore, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixStore.Close() }()
+
+	segStore, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+
+	var requestedTranscodeSegs []int
+	var requestedHybridSegs []int
+	tc := &stubMediaFrameTranscoder{
+		ensureFn: func(_ context.Context, req TranscodeRequest) ([]byte, error) {
+			if req.SegmentIndex == -1 {
+				return []byte("ftyp-init"), nil
+			}
+			requestedHybridSegs = append(requestedHybridSegs, req.SegmentIndex)
+			var bb mediaframe.BundleBuilder
+			bb.AddPart(mediaframe.Header{
+				Type:       mediaframe.TypePart,
+				Flags:      mediaframe.FlagAudio | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
+				SegIndex:   uint32(req.SegmentIndex),
+				PartIndex:  0,
+				StartUS:    req.StartMS * 1000,
+				DurationUS: uint32((req.DurationMS - 16) * 1000), // AAC boundary slightly before GOP EndMS
+			}, []byte("aac-seg"))
+			return bb.Build(), nil
+		},
+		framesFn: func(_ context.Context, req TranscodeRequest, writePart func(mediaframe.Header, []byte) error) (bool, error) {
+			requestedTranscodeSegs = append(requestedTranscodeSegs, req.SegmentIndex)
+			return false, writePart(mediaframe.Header{
+				Type:       mediaframe.TypePart,
+				Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
+				SegIndex:   uint32(req.SegmentIndex),
+				PartIndex:  0,
+				StartUS:    req.StartMS * 1000,
+				DurationUS: uint32(req.DurationMS * 1000),
+			}, []byte("vid-seg"))
+		},
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				721: {
+					AssetID:       721,
+					RelPath:       "movie.mp4",
+					Container:     "mp4",
+					FileSize:      int64(len(mp4Fixture)),
+					DurationMS:    8_000,
+					MediaRevision: 1,
+					Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720},
+					AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+				},
+			},
+			backend: posixStore,
+		},
+		Segments:       segStore,
+		Transcoder:     tc,
+		GridDurationMS: 4_000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		SessionID:      21,
+		UserID:         3,
+		AssetID:        721,
+		MediaRevision:  1,
+		AllowTranscode: true,
+	}, time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	// 1. Hybrid audio: seg_idx=1 overrides from_ms=3984 (still < seg0.EndMS=4000) and serves seg 1 directly.
+	recHybrid := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(recHybrid, httptest.NewRequest(
+		http.MethodGet,
+		"/media/v1/assets/721/stream?tier=hybrid&track=audio-0&profile=audio-aac-2ch&seg_idx=1&from_ms=3984&epoch=3&max_segs=1&skip_init=1&ticket="+tok,
+		nil,
+	))
+	if recHybrid.Code != http.StatusOK {
+		t.Fatalf("hybrid seg_idx=1 status = %d, want 200; body=%s", recHybrid.Code, recHybrid.Body.String())
+	}
+	hybridFrames := readAllMediaFrames(t, recHybrid.Body.Bytes())
+	if len(hybridFrames) != 2 || hybridFrames[0].hdr.Type != mediaframe.TypePart || hybridFrames[0].hdr.SegIndex != 1 {
+		t.Fatalf("hybrid seg_idx=1 frames = %+v, want [TypePart(seg=1), TypeEOS]", hybridFrames)
+	}
+	if hybridFrames[1].hdr.Type != mediaframe.TypeEOS || hybridFrames[1].hdr.Flags&mediaframe.FlagFinalPart == 0 {
+		t.Fatalf("hybrid seg_idx=1 EOS = %+v, want TypeEOS with FlagFinalPart", hybridFrames[1].hdr)
+	}
+	if len(requestedHybridSegs) != 1 || requestedHybridSegs[0] != 1 {
+		t.Fatalf("hybrid requested segs = %v, want [1]", requestedHybridSegs)
+	}
+
+	// 2. Remux video: seg_idx=1 with omitted from_ms serves segment 1 directly.
+	recRemux := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(recRemux, httptest.NewRequest(
+		http.MethodGet,
+		"/media/v1/assets/721/stream?tier=remux&track=video&seg_idx=1&epoch=4&max_segs=1&skip_init=1&ticket="+tok,
+		nil,
+	))
+	if recRemux.Code != http.StatusOK {
+		t.Fatalf("remux seg_idx=1 status = %d, want 200", recRemux.Code)
+	}
+	remuxFrames := readAllMediaFrames(t, recRemux.Body.Bytes())
+	if len(remuxFrames) != 2 || remuxFrames[0].hdr.Type != mediaframe.TypePart || remuxFrames[0].hdr.SegIndex != 1 {
+		t.Fatalf("remux seg_idx=1 frames = %+v, want [TypePart(seg=1), TypeEOS]", remuxFrames)
+	}
+	if remuxFrames[1].hdr.Type != mediaframe.TypeEOS || remuxFrames[1].hdr.Flags&mediaframe.FlagFinalPart == 0 {
+		t.Fatalf("remux seg_idx=1 EOS = %+v, want TypeEOS with FlagFinalPart", remuxFrames[1].hdr)
+	}
+
+	// 3. Transcode video: seg_idx=1 with earlier from_ms=0 serves segment 1 directly.
+	recTrans := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(recTrans, httptest.NewRequest(
+		http.MethodGet,
+		"/media/v1/assets/721/stream?tier=transcode&track=video&profile=1080p-h264&seg_idx=1&from_ms=0&epoch=5&max_segs=1&skip_init=1&ticket="+tok,
+		nil,
+	))
+	if recTrans.Code != http.StatusOK {
+		t.Fatalf("transcode seg_idx=1 status = %d, want 200", recTrans.Code)
+	}
+	transFrames := readAllMediaFrames(t, recTrans.Body.Bytes())
+	if len(transFrames) != 3 || transFrames[0].hdr.Type != mediaframe.TypePart || transFrames[0].hdr.SegIndex != 1 {
+		t.Fatalf("transcode seg_idx=1 frames = %+v, want [TypePart(seg=1), TypeSegDone(1), TypeEOS]", transFrames)
+	}
+	if transFrames[2].hdr.Type != mediaframe.TypeEOS || transFrames[2].hdr.Flags&mediaframe.FlagFinalPart == 0 {
+		t.Fatalf("transcode seg_idx=1 EOS = %+v, want TypeEOS with FlagFinalPart", transFrames[2].hdr)
+	}
+	if len(requestedTranscodeSegs) != 1 || requestedTranscodeSegs[0] != 1 {
+		t.Fatalf("transcode requested segs = %v, want [1]", requestedTranscodeSegs)
+	}
+
+	// 4. seg_idx >= totalSegs emits immediate TypeEOS with FlagFinalPart across all three tiers without invoking transcoder.
+	for _, tcCase := range []struct {
+		name  string
+		query string
+	}{
+		{"remux", "tier=remux&track=video&seg_idx=2&epoch=6&max_segs=1&skip_init=1"},
+		{"hybrid", "tier=hybrid&track=audio-0&profile=audio-aac-2ch&seg_idx=2&epoch=6&max_segs=1&skip_init=1"},
+		{"transcode", "tier=transcode&track=video&profile=1080p-h264&seg_idx=2&epoch=6&max_segs=1&skip_init=1"},
+	} {
+		recEOF := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(recEOF, httptest.NewRequest(
+			http.MethodGet,
+			"/media/v1/assets/721/stream?"+tcCase.query+"&ticket="+tok,
+			nil,
+		))
+		if recEOF.Code != http.StatusOK {
+			t.Fatalf("%s out-of-range seg_idx status = %d, want 200", tcCase.name, recEOF.Code)
+		}
+		eofFrames := readAllMediaFrames(t, recEOF.Body.Bytes())
+		if len(eofFrames) != 1 || eofFrames[0].hdr.Type != mediaframe.TypeEOS || eofFrames[0].hdr.Flags&mediaframe.FlagFinalPart == 0 {
+			t.Fatalf("%s out-of-range seg_idx frames = %+v, want single TypeEOS with FlagFinalPart", tcCase.name, eofFrames)
+		}
+	}
+	if len(requestedHybridSegs) != 1 || len(requestedTranscodeSegs) != 1 {
+		t.Fatalf("out-of-range seg_idx unexpectedly invoked transcoder: hybrid=%v transcode=%v", requestedHybridSegs, requestedTranscodeSegs)
+	}
+
+	// 5. Invalid seg_idx returns HTTP 400.
+	for _, badQuery := range []string{"seg_idx=-1", "seg_idx=notanint"} {
+		recBad := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(recBad, httptest.NewRequest(
+			http.MethodGet,
+			"/media/v1/assets/721/stream?tier=transcode&track=video&profile=1080p-h264&"+badQuery+"&ticket="+tok,
+			nil,
+		))
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400", badQuery, recBad.Code)
+		}
+	}
+}
+
 type decodedMediaFrame struct {
 	hdr     mediaframe.Header
 	payload []byte

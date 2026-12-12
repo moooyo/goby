@@ -3868,6 +3868,7 @@ func TestUserDeltasExpireAfterTTL(t *testing.T) {
 
 type stubSearchEngine struct {
 	mu           sync.Mutex
+	indexDir     string
 	ready        bool
 	gridCalls    int
 	deletedLibs  []int64
@@ -3878,7 +3879,7 @@ type stubSearchEngine struct {
 	docCount     uint64
 }
 
-func (e *stubSearchEngine) IndexDir() string { return "" }
+func (e *stubSearchEngine) IndexDir() string { return e.indexDir }
 func (e *stubSearchEngine) Ready() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -3942,30 +3943,45 @@ func (e *stubSearchEngine) QueryGrid(context.Context, search.GridQuery) ([]searc
 
 type stubSearchStore struct {
 	mu         sync.Mutex
-	watermark  int64
+	watermark  SearchOutboxCursor
+	xmin       uint64 // if > 0, simulates pg_snapshot_xmin(pg_current_snapshot())
 	outbox     []SearchOutboxEntry
 	docsByID   map[int64]search.Document
 	activeLibs []int64
 }
 
-func (s *stubSearchStore) SafeSearchOutboxWatermark(context.Context) (int64, error) {
+func (s *stubSearchStore) SafeSearchOutboxWatermark(context.Context) (SearchOutboxCursor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.watermark, nil
 }
-func (s *stubSearchStore) FetchSearchOutboxAfterSeq(_ context.Context, afterSeq int64, limit int) ([]SearchOutboxEntry, error) {
+func (s *stubSearchStore) FetchSearchOutboxAfterCursor(_ context.Context, after SearchOutboxCursor, limit int) ([]SearchOutboxEntry, SearchOutboxCursor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []SearchOutboxEntry
+	var eligible []SearchOutboxEntry
 	for _, e := range s.outbox {
-		if e.Seq > afterSeq {
-			out = append(out, e)
-			if len(out) >= limit {
-				break
-			}
+		if s.xmin > 0 && e.TxID >= s.xmin {
+			continue
+		}
+		if (SearchOutboxCursor{TxID: e.TxID, Seq: e.Seq}).After(after) {
+			eligible = append(eligible, e)
 		}
 	}
-	return out, nil
+	sort.Slice(eligible, func(i, j int) bool {
+		if eligible[i].TxID != eligible[j].TxID {
+			return eligible[i].TxID < eligible[j].TxID
+		}
+		return eligible[i].Seq < eligible[j].Seq
+	})
+	if len(eligible) > limit {
+		eligible = eligible[:limit]
+	}
+	maxCur := after
+	if len(eligible) > 0 {
+		last := eligible[len(eligible)-1]
+		maxCur = SearchOutboxCursor{TxID: last.TxID, Seq: last.Seq}
+	}
+	return eligible, maxCur, nil
 }
 func (s *stubSearchStore) FetchSearchDocsByItemIDs(_ context.Context, itemIDs []int64) ([]search.Document, []int64, error) {
 	s.mu.Lock()
@@ -4079,7 +4095,7 @@ func TestQueryLongTailRoutesPureUserStateDirectlyToPG(t *testing.T) {
 func TestSearchSyncerPreservesDeletedLibsUntilCommitAndHandlesEpochReset(t *testing.T) {
 	ctx := context.Background()
 	store := &stubSearchStore{
-		watermark: 10,
+		watermark: SearchOutboxCursor{TxID: 90, Seq: 10},
 		docsByID: map[int64]search.Document{
 			1: {ItemID: 1, LibraryID: 1, Kind: "movie", Title: "Alpha"},
 			2: {ItemID: 2, LibraryID: 2, Kind: "movie", Title: "Beta"},
@@ -4142,5 +4158,94 @@ func TestSearchSyncerPreservesDeletedLibsUntilCommitAndHandlesEpochReset(t *test
 	eng.mu.Unlock()
 	if !slices.Equal(deleted, []int64{1}) {
 		t.Fatalf("expected ghost library [1] to be deleted on epoch reset, got %v", deleted)
+	}
+}
+
+func TestSearchSyncerCompositeCursorOutOfOrderTxIDAndPersistence(t *testing.T) {
+	ctx := context.Background()
+	idxDir := t.TempDir()
+
+	// 1. Legacy plain-integer sync.seq must reset cleanly to {0, 0} (hasPersisted=false).
+	seqPath := filepath.Join(idxDir, "sync.seq")
+	if err := os.WriteFile(seqPath, []byte("42\n"), 0o644); err != nil {
+		t.Fatalf("write legacy sync.seq: %v", err)
+	}
+	eng := &stubSearchEngine{indexDir: idxDir, docCount: 1}
+	store := &stubSearchStore{
+		watermark: SearchOutboxCursor{TxID: 98, Seq: 48},
+		xmin:      100, // Tx B (txid=100, seq=49) is still open while Tx A (txid=99, seq=50) committed.
+		docsByID: map[int64]search.Document{
+			10: {ItemID: 10, LibraryID: 1, Kind: "movie", Title: "TxA Film"},
+			11: {ItemID: 11, LibraryID: 1, Kind: "movie", Title: "TxB Film"},
+		},
+		outbox: []SearchOutboxEntry{
+			{TxID: 100, Seq: 49, Op: SearchOutboxOpUpsertItem, ItemID: 11, LibraryID: 1},
+			{TxID: 99, Seq: 50, Op: SearchOutboxOpUpsertItem, ItemID: 10, LibraryID: 1},
+		},
+		activeLibs: []int64{1},
+	}
+
+	syncer := NewSearchSyncer(store, eng, nil, SearchSyncerConfig{})
+	if cur, ok := syncer.loadPersistedCursor(ctx); ok || !cur.IsZero() {
+		t.Fatalf("legacy sync.seq loaded = (%+v, %v), want ({0, 0}, false)", cur, ok)
+	}
+
+	// Simulate warm state already caught up to watermark (98, 48).
+	syncer.mu.Lock()
+	syncer.lastCursor = SearchOutboxCursor{TxID: 98, Seq: 48}
+	syncer.initialized = true
+	syncer.mu.Unlock()
+
+	// CatchUp #1 while Tx B (txid=100) is still open: indexes Tx A (txid=99, seq=50).
+	applied1, err := syncer.CatchUp(ctx)
+	if err != nil {
+		t.Fatalf("CatchUp #1: %v", err)
+	}
+	if applied1 != 1 {
+		t.Fatalf("CatchUp #1 applied = %d, want 1", applied1)
+	}
+	if got := syncer.LastCursor(); got != (SearchOutboxCursor{TxID: 99, Seq: 50}) {
+		t.Fatalf("cursor after CatchUp #1 = %+v, want {99, 50}", got)
+	}
+	if got := syncer.LastSeq(); got != 50 {
+		t.Fatalf("LastSeq after CatchUp #1 = %d, want 50", got)
+	}
+
+	// Verify "<txid>:<seq>" was persisted on disk and reloads cleanly.
+	raw, err := os.ReadFile(seqPath)
+	if err != nil {
+		t.Fatalf("read persisted sync.seq: %v", err)
+	}
+	if strings.TrimSpace(string(raw)) != "99:50" {
+		t.Fatalf("persisted sync.seq = %q, want %q", strings.TrimSpace(string(raw)), "99:50")
+	}
+	if resumed, ok := syncer.loadPersistedCursor(ctx); !ok || resumed != (SearchOutboxCursor{TxID: 99, Seq: 50}) {
+		t.Fatalf("loadPersistedCursor = (%+v, %v), want ({99, 50}, true)", resumed, ok)
+	}
+
+	// Now Tx B (txid=100, seq=49) commits (xmin advances past 100).
+	// Even though seq=49 < cursor.Seq=50, composite (txid, seq) MUST catch Tx B without skipping!
+	store.mu.Lock()
+	store.xmin = 101
+	store.mu.Unlock()
+	eng.mu.Lock()
+	eng.upsertedIDs = nil
+	eng.mu.Unlock()
+
+	applied2, err := syncer.CatchUp(ctx)
+	if err != nil {
+		t.Fatalf("CatchUp #2: %v", err)
+	}
+	if applied2 != 1 {
+		t.Fatalf("CatchUp #2 applied = %d, want 1 (Tx B must not be skipped)", applied2)
+	}
+	if got := syncer.LastCursor(); got != (SearchOutboxCursor{TxID: 100, Seq: 49}) {
+		t.Fatalf("cursor after CatchUp #2 = %+v, want {100, 49}", got)
+	}
+	eng.mu.Lock()
+	upserted := slices.Clone(eng.upsertedIDs)
+	eng.mu.Unlock()
+	if !slices.Equal(upserted, []int64{11}) {
+		t.Fatalf("CatchUp #2 upserted item IDs = %v, want [11]", upserted)
 	}
 }
