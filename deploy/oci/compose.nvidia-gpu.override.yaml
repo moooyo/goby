@@ -20,7 +20,6 @@ services:
       NVIDIA_DRIVER_CAPABILITIES: "video,compute,utility"
       GOBY_WORKER_HW_BACKEND: nvenc
       GOBY_WORKER_HW_DEVICE: "${GOBY_NVIDIA_HW_DEVICE:-0}"
-      GOBY_WORKER_WARM_POOL: "${GOBY_WORKER_WARM_POOL:-true}"
       GOBY_WORKER_HELPER_BIN: /usr/local/bin/goby-gpu-helper
       GOBY_WORKER_GPU_CACHE_DIR: /var/cache/goby-gpu
       GOBY_WORKER_MAX_JOBS_PER_HELPER: "${GOBY_WORKER_MAX_JOBS_PER_HELPER:-256}"

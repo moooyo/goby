@@ -23,7 +23,6 @@ services:
     environment:
       GOBY_WORKER_HW_BACKEND: vaapi
       GOBY_WORKER_HW_DEVICE: "${GOBY_HW_DEVICE:-/dev/dri/renderD128}"
-      GOBY_WORKER_WARM_POOL: "${GOBY_WORKER_WARM_POOL:-true}"
       GOBY_WORKER_HELPER_BIN: /usr/local/bin/goby-gpu-helper
       GOBY_WORKER_GPU_CACHE_DIR: /var/cache/goby-gpu
       GOBY_WORKER_MAX_JOBS_PER_HELPER: "${GOBY_WORKER_MAX_JOBS_PER_HELPER:-256}"

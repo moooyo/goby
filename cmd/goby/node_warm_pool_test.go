@@ -405,25 +405,21 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 		t.Fatalf("expected fallback runner invoked once with init+seg, got calls=%d emitted=%d", fb.calls.Load(), fbEmitted)
 	}
 
-	// Verify helper-absent single-node falls back cleanly without creating a warm pool.
+	// Verify single-node boots cleanly even when explicit helper binary is absent.
 	noHelperNode, err := NewNode(Config{
-		NodeID:           "single-node-no-helper",
-		TicketSecret:     "0123456789abcdef0123456789abcdef",
-		WarmPoolDisabled: true,
+		NodeID:       "single-node-no-helper",
+		TicketSecret: "0123456789abcdef0123456789abcdef",
+		HelperBin:    "/nonexistent/goby-gpu-helper-absent",
 	}, Dependencies{LocalHardware: &hw})
 	if err != nil {
-		t.Fatalf("NewNode (WarmPoolDisabled): %v", err)
+		t.Fatalf("NewNode (absent helper): %v", err)
 	}
 	defer noHelperNode.Close(context.Background())
-	if noHelperNode.WarmPoolStats() != nil {
-		t.Fatalf("expected nil WarmPoolStats when warm pool disabled, got %+v", noHelperNode.WarmPoolStats())
-	}
 }
 
 func TestConfigWarmPoolSingleNodeEnvVars(t *testing.T) {
 	env := map[string]string{
 		"GOBY_HELPER_BIN":          "/usr/local/bin/goby-gpu-helper",
-		"GOBY_WARM_POOL":           "false",
 		"GOBY_WARM_POOL_SIZE":      "4",
 		"GOBY_MAX_JOBS_PER_HELPER": "128",
 		"GOBY_GPU_CACHE_DIR":       "/var/cache/goby-gpu",
@@ -433,7 +429,6 @@ func TestConfigWarmPoolSingleNodeEnvVars(t *testing.T) {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	if cfg.HelperBin != "/usr/local/bin/goby-gpu-helper" ||
-		!cfg.WarmPoolDisabled ||
 		cfg.WarmPoolSize != 4 ||
 		cfg.MaxJobsPerHelper != 128 ||
 		cfg.GPUCacheDir != "/var/cache/goby-gpu" {

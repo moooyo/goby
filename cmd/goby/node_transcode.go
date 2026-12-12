@@ -1266,9 +1266,6 @@ func probeLocalVideoEncoders(helperBin string) []string {
 }
 
 func resolveLocalHelperBin(cfg Config, _ ffmpeg.HardwareMatrix) string {
-	if cfg.WarmPoolDisabled {
-		return ""
-	}
 	if explicit := strings.TrimSpace(cfg.HelperBin); explicit != "" {
 		return explicit
 	}

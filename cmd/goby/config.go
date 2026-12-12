@@ -69,7 +69,6 @@ type Config struct {
 	HWDevice               string
 	HelperBin              string
 	HelperArgs             []string
-	WarmPoolDisabled       bool
 	WarmPoolSize           int
 	MaxPoolSlots           int
 	QueueTimeout           time.Duration
@@ -194,15 +193,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("config: invalid GOBY_PG_SIMPLE_PROTOCOL %q: %w", raw, err)
 		}
 		pgSimpleProtocol = b
-	}
-
-	warmPoolDisabled := false
-	if raw := strings.TrimSpace(getenv("GOBY_WARM_POOL")); raw != "" {
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("config: invalid GOBY_WARM_POOL %q: %w", raw, err)
-		}
-		warmPoolDisabled = !b
 	}
 
 	warmPoolSize := 0
@@ -338,7 +328,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		HWBackend:              strings.ToLower(strings.TrimSpace(getenv("GOBY_HW_BACKEND"))),
 		HWDevice:               strings.TrimSpace(getenv("GOBY_HW_DEVICE")),
 		HelperBin:              strings.TrimSpace(getenv("GOBY_HELPER_BIN")),
-		WarmPoolDisabled:       warmPoolDisabled,
 		WarmPoolSize:           warmPoolSize,
 		MaxPoolSlots:           maxPoolSlots,
 		QueueTimeout:           queueTimeout,

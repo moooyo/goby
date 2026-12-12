@@ -1215,61 +1215,9 @@ func TestWarmupGPUCachesPreparesDirsAndEnv(t *testing.T) {
 	}
 
 	// Verify WarmupGPUCaches on software matrix prepares dirs with 0 shaders warmed.
-	swRes := WarmupGPUCaches(context.Background(), "/nonexistent/ffmpeg", ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, cacheRoot)
+	swRes := WarmupGPUCaches(context.Background(), "/nonexistent/goby-gpu-helper", ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, cacheRoot)
 	if swRes.CacheDir != resolved || swRes.ShadersWarmed != 0 {
 		t.Fatalf("unexpected software warmup result: %+v", swRes)
-	}
-
-	// Verify parallel pre-warm compiles for VA-API + Vulkan libplacebo.
-	hw := ffmpeg.HardwareMatrix{
-		Backend:    ffmpeg.BackendVAAPI,
-		DevicePath: "/dev/dri/renderD128",
-		Encode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
-		Filters:    ffmpeg.FilterCap{ScaleVAAPI: true, VulkanLibplacebo: true},
-	}
-
-	var (
-		mu       sync.Mutex
-		recorded [][]string
-	)
-	runner := func(_ context.Context, args []string, gotEnv []string) error {
-		mu.Lock()
-		recorded = append(recorded, append([]string(nil), args...))
-		mu.Unlock()
-		if !slices.Contains(gotEnv, "MESA_SHADER_CACHE_DISABLE=false") {
-			return errors.New("missing cache env")
-		}
-		return nil
-	}
-
-	res := warmupGPUCachesWithRunner(context.Background(), runner, hw, resolved, env)
-	if res.ShadersWarmed != 2 || len(recorded) != 2 {
-		t.Fatalf("expected 2 warmup commands to succeed, got res=%+v recorded=%d", res, len(recorded))
-	}
-	var sawEncoder, sawPlacebo bool
-	for _, args := range recorded {
-		joined := strings.Join(args, " ")
-		if strings.Contains(joined, "h264_vaapi") && strings.Contains(joined, "-frames:v 1") {
-			sawEncoder = true
-		}
-		if strings.Contains(joined, "libplacebo=") && strings.Contains(joined, "tonemapping=bt.2390:peak_detect=0") && strings.Contains(joined, "-frames:v 1") {
-			sawPlacebo = true
-		}
-	}
-	if !sawEncoder || !sawPlacebo {
-		t.Fatalf("expected both primary encoder and libplacebo HDR warmup commands, got %v", recorded)
-	}
-
-	// Partial failure must still count successes and never fail startup.
-	partialRunner := func(_ context.Context, args []string, _ []string) error {
-		if strings.Contains(strings.Join(args, " "), "libplacebo=") {
-			return errors.New("vulkan unavailable")
-		}
-		return nil
-	}
-	partialRes := warmupGPUCachesWithRunner(context.Background(), partialRunner, hw, resolved, env)
-	if partialRes.ShadersWarmed != 1 {
-		t.Fatalf("partial warmup ShadersWarmed = %d, want 1", partialRes.ShadersWarmed)
 	}
 }
 
@@ -1277,7 +1225,6 @@ func TestConfigWarmPoolEnvVars(t *testing.T) {
 	env := map[string]string{
 		"GOBY_WORKER_SHARED_SECRET":       testSharedSecret,
 		"GOBY_WORKER_HELPER_BIN":          "/usr/local/bin/goby-gpu-helper",
-		"GOBY_WORKER_WARM_POOL":           "false",
 		"GOBY_WORKER_GPU_CACHE_DIR":       "/tmp/custom-goby-gpu-cache",
 		"GOBY_WORKER_MAX_JOBS_PER_HELPER": "128",
 	}
@@ -1286,7 +1233,6 @@ func TestConfigWarmPoolEnvVars(t *testing.T) {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	if cfg.HelperBin != "/usr/local/bin/goby-gpu-helper" ||
-		cfg.WarmPool != false ||
 		cfg.GPUCacheDir != "/tmp/custom-goby-gpu-cache" ||
 		cfg.MaxJobsPerHelper != 128 {
 		t.Fatalf("unexpected warm pool config: %+v", cfg)
@@ -1302,7 +1248,7 @@ func TestConfigWarmPoolEnvVars(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig defaults: %v", err)
 	}
-	if !defCfg.WarmPool || defCfg.MaxJobsPerHelper != 256 || defCfg.GPUCacheDir != DefaultGPUCacheDir() {
+	if defCfg.MaxJobsPerHelper != 256 || defCfg.GPUCacheDir != DefaultGPUCacheDir() {
 		t.Fatalf("unexpected warm pool defaults: %+v", defCfg)
 	}
 }

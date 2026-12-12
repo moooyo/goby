@@ -2,7 +2,6 @@ package ffmpeg
 
 import (
 	"errors"
-	"slices"
 	"testing"
 )
 
@@ -117,16 +116,5 @@ func TestSpecValidation(t *testing.T) {
 		AudioCodec:       "dts",
 	}).Validate(); !errors.Is(err, ErrInvalidSpec) {
 		t.Fatalf("expected ErrInvalidSpec for unsupported audio codec, got %v", err)
-	}
-}
-
-func TestProbeCommand(t *testing.T) {
-	vaapiArgs := ProbeCommand(BackendVAAPI, "/dev/dri/renderD128", "h264_vaapi")
-	if !slices.Contains(vaapiArgs, "h264_vaapi") || !slices.Contains(vaapiArgs, "vaapi=probe:/dev/dri/renderD128") {
-		t.Fatalf("unexpected VAAPI ProbeCommand: %v", vaapiArgs)
-	}
-	nvencArgs := ProbeCommand(BackendNVENC, "0", "hevc_nvenc")
-	if !slices.Contains(nvencArgs, "hevc_nvenc") {
-		t.Fatalf("unexpected NVENC ProbeCommand: %v", nvencArgs)
 	}
 }

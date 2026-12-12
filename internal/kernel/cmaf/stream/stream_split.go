@@ -38,7 +38,7 @@ var (
 	// ErrStreamFragmentTooLarge is returned when a media fragment exceeds MaxFragmentBytes.
 	ErrStreamFragmentTooLarge = errors.New("cmaf: stream fragment exceeds size cap")
 	// ErrStreamMalformed is returned when a fragmented MP4 stream violates ISO BMFF structure.
-	ErrStreamMalformed = errors.New("cmaf: malformed fragmented mp4 stream")
+	ErrStreamMalformed = cmaf.ErrStreamMalformed
 )
 
 // StreamSplitOptions configures resource caps and canonical timeline rebasing

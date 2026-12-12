@@ -19,7 +19,6 @@ const (
 	defaultEncodeSlots       = 2
 	defaultHeartbeatInterval = 10 * time.Second
 	defaultDrainTimeout      = 30 * time.Second
-	defaultWarmPool          = true
 	defaultMaxJobsPerHelper  = 256
 	minSharedSecretBytes     = 32
 	maxKeyRingFileBytes      = 64 << 10
@@ -41,7 +40,6 @@ type Config struct {
 	HWBackend         string
 	HWDevice          string
 	HelperBin         string
-	WarmPool          bool
 	GPUCacheDir       string
 	MaxJobsPerHelper  int
 }
@@ -109,15 +107,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		hwBackend = ffmpeg.BackendSoftware
 	}
 
-	warmPool := defaultWarmPool
-	if raw := strings.TrimSpace(getenv("GOBY_WORKER_WARM_POOL")); raw != "" {
-		v, err := strconv.ParseBool(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("invalid GOBY_WORKER_WARM_POOL %q: %w", raw, err)
-		}
-		warmPool = v
-	}
-
 	gpuCacheDir := strings.TrimSpace(getenv("GOBY_WORKER_GPU_CACHE_DIR"))
 	if gpuCacheDir == "" {
 		gpuCacheDir = DefaultGPUCacheDir()
@@ -159,7 +148,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		HWBackend:         hwBackend,
 		HWDevice:          strings.TrimSpace(getenv("GOBY_WORKER_HW_DEVICE")),
 		HelperBin:         strings.TrimSpace(getenv("GOBY_WORKER_HELPER_BIN")),
-		WarmPool:          warmPool,
 		GPUCacheDir:       gpuCacheDir,
 		MaxJobsPerHelper:  maxJobsPerHelper,
 	}

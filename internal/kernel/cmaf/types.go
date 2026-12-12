@@ -42,7 +42,11 @@ const (
 )
 
 // ErrUnsupported is the sentinel error matched by every ErrFallback via errors.Is.
-var ErrUnsupported = errors.New("cmaf: unsupported")
+var (
+	ErrUnsupported = errors.New("cmaf: unsupported")
+	// ErrStreamMalformed is returned when a fragmented MP4 stream violates ISO BMFF structure.
+	ErrStreamMalformed = errors.New("cmaf: malformed fragmented mp4 stream")
+)
 
 // ErrFallback signals that a container, box, codec, or edit structure cannot be
 // handled natively by kernel/cmaf and callers should fall back to FFmpeg.

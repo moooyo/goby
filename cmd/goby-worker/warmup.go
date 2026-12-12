@@ -10,8 +10,6 @@ import (
 // WarmupResult reports the outcome of GPU shader and hardware encoder pre-warming.
 type WarmupResult = gpupool.WarmupResult
 
-type warmupRunner = gpupool.WarmupRunner
-
 // DefaultGPUCacheDir returns the default persistent GPU shader cache directory
 // inside the system temporary directory.
 func DefaultGPUCacheDir() string {
@@ -26,8 +24,7 @@ func PrepareGPUCacheEnv(cacheDir string) (resolvedDir string, env []string, err 
 }
 
 // ApplyGPUCacheEnv prepares the persistent GPU shader cache directories and
-// applies the cache environment variables to the current worker process so both
-// resident helpers and CLI FFmpeg fallback share the same disk shader cache.
+// applies the cache environment variables to the current worker process.
 func ApplyGPUCacheEnv(cacheDir string) (resolvedDir string, env []string, err error) {
 	return gpupool.ApplyGPUCacheEnv(cacheDir)
 }
@@ -37,16 +34,6 @@ func ApplyGPUCacheEnv(cacheDir string) (resolvedDir string, env []string, err er
 // shaders in-process (zero CLI ffmpeg forks).
 func WarmupGPUCaches(ctx context.Context, helperBin string, hw ffmpeg.HardwareMatrix, cacheDir string) WarmupResult {
 	return gpupool.WarmupGPUCaches(ctx, helperBin, hw, cacheDir)
-}
-
-func warmupGPUCachesWithRunner(
-	ctx context.Context,
-	run warmupRunner,
-	hw ffmpeg.HardwareMatrix,
-	resolvedDir string,
-	envOverlay []string,
-) WarmupResult {
-	return gpupool.WarmupGPUCachesWithRunner(ctx, run, hw, resolvedDir, envOverlay)
 }
 
 func mergeEnv(base, overlay []string) []string {

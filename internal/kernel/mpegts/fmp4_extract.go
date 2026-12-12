@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 )
 
 const (
@@ -40,14 +39,14 @@ func ExtractFMP4Track(initBytes, segBytes []byte) (cmaf.TrackConfig, cmaf.Segmen
 
 func nextFMP4Box(buf []byte, off int) (typ string, raw []byte, hdrLen int, next int, err error) {
 	if off+8 > len(buf) {
-		return "", nil, 0, 0, fmt.Errorf("%w: truncated mp4 box header", stream.ErrStreamMalformed)
+		return "", nil, 0, 0, fmt.Errorf("%w: truncated mp4 box header", cmaf.ErrStreamMalformed)
 	}
 	size := uint64(binary.BigEndian.Uint32(buf[off : off+4]))
 	typ = string(buf[off+4 : off+8])
 	hdrLen = 8
 	if size == 1 {
 		if off+16 > len(buf) {
-			return "", nil, 0, 0, fmt.Errorf("%w: truncated mp4 largesize box", stream.ErrStreamMalformed)
+			return "", nil, 0, 0, fmt.Errorf("%w: truncated mp4 largesize box", cmaf.ErrStreamMalformed)
 		}
 		size = binary.BigEndian.Uint64(buf[off+8 : off+16])
 		hdrLen = 16
@@ -55,7 +54,7 @@ func nextFMP4Box(buf []byte, off int) (typ string, raw []byte, hdrLen int, next 
 		size = uint64(len(buf) - off)
 	}
 	if size < uint64(hdrLen) || size > uint64(len(buf)-off) {
-		return "", nil, 0, 0, fmt.Errorf("%w: invalid mp4 box %q size %d", stream.ErrStreamMalformed, typ, size)
+		return "", nil, 0, 0, fmt.Errorf("%w: invalid mp4 box %q size %d", cmaf.ErrStreamMalformed, typ, size)
 	}
 	end := off + int(size)
 	return typ, buf[off:end], hdrLen, end, nil
@@ -75,7 +74,7 @@ func parseFMP4InitTrack(initBytes []byte) (cmaf.TrackConfig, uint32, error) {
 		pos = nextPos
 	}
 	if len(moovPayload) == 0 {
-		return cmaf.TrackConfig{}, 0, fmt.Errorf("%w: init segment missing moov", stream.ErrStreamMalformed)
+		return cmaf.TrackConfig{}, 0, fmt.Errorf("%w: init segment missing moov", cmaf.ErrStreamMalformed)
 	}
 
 	var (
@@ -127,7 +126,7 @@ func parseFMP4InitTrack(initBytes []byte) (cmaf.TrackConfig, uint32, error) {
 		mpos = nextPos
 	}
 	if !foundTrak {
-		return cmaf.TrackConfig{}, 0, fmt.Errorf("%w: init moov missing trak", stream.ErrStreamMalformed)
+		return cmaf.TrackConfig{}, 0, fmt.Errorf("%w: init moov missing trak", cmaf.ErrStreamMalformed)
 	}
 	if td, ok := trexByID[cfg.TrackID]; ok {
 		cfg.DefaultSampleDuration = td.dur
@@ -190,10 +189,10 @@ func parseFMP4InitTrak(trakPayload []byte) (cmaf.TrackConfig, error) {
 		cfg.TrackID = 1
 	}
 	if cfg.Timescale == 0 {
-		return cmaf.TrackConfig{}, fmt.Errorf("%w: init trak missing mdhd timescale", stream.ErrStreamMalformed)
+		return cmaf.TrackConfig{}, fmt.Errorf("%w: init trak missing mdhd timescale", cmaf.ErrStreamMalformed)
 	}
 	if len(stsdPayload) < 16 {
-		return cmaf.TrackConfig{}, fmt.Errorf("%w: init trak missing stsd", stream.ErrStreamMalformed)
+		return cmaf.TrackConfig{}, fmt.Errorf("%w: init trak missing stsd", cmaf.ErrStreamMalformed)
 	}
 	if err := parseFMP4STSD(stsdPayload, handlerType, &cfg); err != nil {
 		return cmaf.TrackConfig{}, err
@@ -227,19 +226,19 @@ func findNestedFMP4Box(parent []byte, childA, childB string) []byte {
 
 func parseFMP4STSD(stsd []byte, handlerType string, cfg *cmaf.TrackConfig) error {
 	if len(stsd) < 16 {
-		return fmt.Errorf("%w: truncated stsd", stream.ErrStreamMalformed)
+		return fmt.Errorf("%w: truncated stsd", cmaf.ErrStreamMalformed)
 	}
 	entrySize := int(binary.BigEndian.Uint32(stsd[8:12]))
 	fourCC := string(stsd[12:16])
 	if entrySize < 8 || 8+entrySize > len(stsd) {
-		return fmt.Errorf("%w: invalid stsd entry", stream.ErrStreamMalformed)
+		return fmt.Errorf("%w: invalid stsd entry", cmaf.ErrStreamMalformed)
 	}
 	entry := stsd[16 : 8+entrySize]
 
 	switch handlerType {
 	case "vide":
 		if len(entry) < 78 {
-			return fmt.Errorf("%w: truncated video sample entry", stream.ErrStreamMalformed)
+			return fmt.Errorf("%w: truncated video sample entry", cmaf.ErrStreamMalformed)
 		}
 		cfg.Width = binary.BigEndian.Uint16(entry[24:26])
 		cfg.Height = binary.BigEndian.Uint16(entry[26:28])
@@ -267,7 +266,7 @@ func parseFMP4STSD(stsd []byte, handlerType string, cfg *cmaf.TrackConfig) error
 
 	case "soun":
 		if len(entry) < 28 {
-			return fmt.Errorf("%w: truncated audio sample entry", stream.ErrStreamMalformed)
+			return fmt.Errorf("%w: truncated audio sample entry", cmaf.ErrStreamMalformed)
 		}
 		cfg.Channels = binary.BigEndian.Uint16(entry[16:18])
 		cfg.SampleSize = binary.BigEndian.Uint16(entry[18:20])
@@ -336,7 +335,7 @@ func parseFMP4SegmentSamples(cfg cmaf.TrackConfig, trexFlags uint32, segBytes []
 			curMoofHdr = hdrLen
 		case "mdat":
 			if len(curMoofRaw) == 0 {
-				return cmaf.SegmentTrack{}, fmt.Errorf("%w: mdat without preceding moof", stream.ErrStreamMalformed)
+				return cmaf.SegmentTrack{}, fmt.Errorf("%w: mdat without preceding moof", cmaf.ErrStreamMalformed)
 			}
 			if err := appendFMP4MoofSamples(cfg, trexFlags, curMoofRaw[curMoofHdr:], segBytes, curMoofOff, pos+hdrLen, nextPos, &track, &hasBaseDTS); err != nil {
 				return cmaf.SegmentTrack{}, err
@@ -346,7 +345,7 @@ func parseFMP4SegmentSamples(cfg cmaf.TrackConfig, trexFlags uint32, segBytes []
 		pos = nextPos
 	}
 	if len(track.Samples) == 0 {
-		return cmaf.SegmentTrack{}, fmt.Errorf("%w: media segment contains no samples", stream.ErrStreamMalformed)
+		return cmaf.SegmentTrack{}, fmt.Errorf("%w: media segment contains no samples", cmaf.ErrStreamMalformed)
 	}
 	return track, nil
 }
@@ -402,40 +401,40 @@ func appendFMP4TrafSamples(
 		switch typ {
 		case "tfhd":
 			if len(pay) < 8 {
-				return fmt.Errorf("%w: truncated tfhd", stream.ErrStreamMalformed)
+				return fmt.Errorf("%w: truncated tfhd", cmaf.ErrStreamMalformed)
 			}
 			flags := uint32(pay[1])<<16 | uint32(pay[2])<<8 | uint32(pay[3])
 			tfhdTrackID = binary.BigEndian.Uint32(pay[4:8])
 			off := 8
 			if flags&fmp4TFHDBaseDataOffsetPresent != 0 {
 				if off+8 > len(pay) {
-					return fmt.Errorf("%w: truncated tfhd base_data_offset", stream.ErrStreamMalformed)
+					return fmt.Errorf("%w: truncated tfhd base_data_offset", cmaf.ErrStreamMalformed)
 				}
 				off += 8
 			}
 			if flags&fmp4TFHDSampleDescriptionIndexPresent != 0 {
 				if off+4 > len(pay) {
-					return fmt.Errorf("%w: truncated tfhd sample_description_index", stream.ErrStreamMalformed)
+					return fmt.Errorf("%w: truncated tfhd sample_description_index", cmaf.ErrStreamMalformed)
 				}
 				off += 4
 			}
 			if flags&fmp4TFHDDefaultSampleDurationPresent != 0 {
 				if off+4 > len(pay) {
-					return fmt.Errorf("%w: truncated tfhd default_sample_duration", stream.ErrStreamMalformed)
+					return fmt.Errorf("%w: truncated tfhd default_sample_duration", cmaf.ErrStreamMalformed)
 				}
 				defaultDur = binary.BigEndian.Uint32(pay[off : off+4])
 				off += 4
 			}
 			if flags&fmp4TFHDDefaultSampleSizePresent != 0 {
 				if off+4 > len(pay) {
-					return fmt.Errorf("%w: truncated tfhd default_sample_size", stream.ErrStreamMalformed)
+					return fmt.Errorf("%w: truncated tfhd default_sample_size", cmaf.ErrStreamMalformed)
 				}
 				defaultSize = binary.BigEndian.Uint32(pay[off : off+4])
 				off += 4
 			}
 			if flags&fmp4TFHDDefaultSampleFlagsPresent != 0 {
 				if off+4 > len(pay) {
-					return fmt.Errorf("%w: truncated tfhd default_sample_flags", stream.ErrStreamMalformed)
+					return fmt.Errorf("%w: truncated tfhd default_sample_flags", cmaf.ErrStreamMalformed)
 				}
 				defaultFlags = binary.BigEndian.Uint32(pay[off : off+4])
 				off += 4
@@ -443,11 +442,11 @@ func appendFMP4TrafSamples(
 			hasTFHD = true
 		case "tfdt":
 			if len(pay) < 8 {
-				return fmt.Errorf("%w: truncated tfdt", stream.ErrStreamMalformed)
+				return fmt.Errorf("%w: truncated tfdt", cmaf.ErrStreamMalformed)
 			}
 			if pay[0] == 1 {
 				if len(pay) < 12 {
-					return fmt.Errorf("%w: truncated v1 tfdt", stream.ErrStreamMalformed)
+					return fmt.Errorf("%w: truncated v1 tfdt", cmaf.ErrStreamMalformed)
 				}
 				tfdtVal = binary.BigEndian.Uint64(pay[4:12])
 			} else {
@@ -460,7 +459,7 @@ func appendFMP4TrafSamples(
 		tpos = nextPos
 	}
 	if !hasTFHD {
-		return fmt.Errorf("%w: traf missing tfhd", stream.ErrStreamMalformed)
+		return fmt.Errorf("%w: traf missing tfhd", cmaf.ErrStreamMalformed)
 	}
 	if cfg.TrackID != 0 && tfhdTrackID != cfg.TrackID {
 		return nil
@@ -473,7 +472,7 @@ func appendFMP4TrafSamples(
 	dataPos := mdatPayloadStart
 	for _, trun := range truns {
 		if len(trun) < 8 {
-			return fmt.Errorf("%w: truncated trun", stream.ErrStreamMalformed)
+			return fmt.Errorf("%w: truncated trun", cmaf.ErrStreamMalformed)
 		}
 		flags := uint32(trun[1])<<16 | uint32(trun[2])<<8 | uint32(trun[3])
 		sampleCount := binary.BigEndian.Uint32(trun[4:8])
@@ -481,12 +480,12 @@ func appendFMP4TrafSamples(
 
 		if flags&fmp4TRUNDataOffsetPresent != 0 {
 			if off+4 > len(trun) {
-				return fmt.Errorf("%w: truncated trun data_offset", stream.ErrStreamMalformed)
+				return fmt.Errorf("%w: truncated trun data_offset", cmaf.ErrStreamMalformed)
 			}
 			dataOff := int32(binary.BigEndian.Uint32(trun[off : off+4]))
 			dataPos = moofStart + int(dataOff)
 			if dataPos < mdatPayloadStart || dataPos > mdatEnd {
-				return fmt.Errorf("%w: trun data_offset outside mdat", stream.ErrStreamMalformed)
+				return fmt.Errorf("%w: trun data_offset outside mdat", cmaf.ErrStreamMalformed)
 			}
 			off += 4
 		}
@@ -496,7 +495,7 @@ func appendFMP4TrafSamples(
 		)
 		if flags&fmp4TRUNFirstSampleFlagsPresent != 0 {
 			if off+4 > len(trun) {
-				return fmt.Errorf("%w: truncated trun first_sample_flags", stream.ErrStreamMalformed)
+				return fmt.Errorf("%w: truncated trun first_sample_flags", cmaf.ErrStreamMalformed)
 			}
 			firstFlags = binary.BigEndian.Uint32(trun[off : off+4])
 			hasFirstFlags = true
@@ -522,7 +521,7 @@ func appendFMP4TrafSamples(
 			entryBytes += 4
 		}
 		if uint64(sampleCount)*uint64(entryBytes) > uint64(len(trun)-off) {
-			return fmt.Errorf("%w: truncated trun sample entries", stream.ErrStreamMalformed)
+			return fmt.Errorf("%w: truncated trun sample entries", cmaf.ErrStreamMalformed)
 		}
 
 		for i := uint32(0); i < sampleCount; i++ {
@@ -549,7 +548,7 @@ func appendFMP4TrafSamples(
 				off += 4
 			}
 			if dataPos+int(sz) > mdatEnd {
-				return fmt.Errorf("%w: sample exceeds mdat bounds", stream.ErrStreamMalformed)
+				return fmt.Errorf("%w: sample exceeds mdat bounds", cmaf.ErrStreamMalformed)
 			}
 			isSync := !cfg.Codec.IsVideo() || ((sflags & 0x00010000) == 0)
 			dataCopy := make([]byte, sz)

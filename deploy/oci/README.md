@@ -40,7 +40,7 @@ docker compose --env-file deploy/oci/.env \
 
 ## GPU Hardware Transcode Overrides (AMD / Intel QSV / NVIDIA NVENC)
 
-All GPU overlays keep `goby-worker` rootless (`read_only: true`, `no-new-privileges:true`), enable the resident Rust `goby-gpu-helper` warm pool (`GOBY_WORKER_WARM_POOL=true`), and persist compiled shaders in the `goby-gpu-cache` volume (`/var/cache/goby-gpu`).
+All GPU overlays keep `goby-worker` rootless (`read_only: true`, `no-new-privileges:true`), run the resident Rust `goby-gpu-helper` warm pool, and persist compiled shaders in the `goby-gpu-cache` volume (`/var/cache/goby-gpu`).
 
 ### AMD Radeon (VA-API + RADV Vulkan `libplacebo`)
 
