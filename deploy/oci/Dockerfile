@@ -1,12 +1,33 @@
 # syntax=docker/dockerfile:1.7
-# Hardened rootless OCI image for the Goby homogeneous server (RFC v2.0).
+# Hardened rootless multi-arch (amd64 + arm64) OCI image for the Goby homogeneous server (RFC v3.0).
+# Bundles embedded web/player (/) and web/admin (/admin/) SPAs via -tags embed_ui.
 # Multi-target runtime:
 #   - runtime-slim (default `runtime`): lean image without Mesa/LLVM GPU drivers (~300 MB smaller),
 #     ideal for Direct Play/Remux, remote goby-worker pools, or NVIDIA container runtime.
-#   - runtime-gpu: adds Mesa VA-API / Vulkan (libplacebo) drivers (+ optional ENABLE_INTEL_QSV=1)
+#   - runtime-gpu: adds Mesa VA-API / Vulkan (libplacebo) drivers (+ optional ENABLE_INTEL_QSV=1 on amd64)
 #     for local AMD/Intel hardware transcoding and 4K HDR tone-mapping.
 
-FROM golang:1.27-bookworm AS builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS ui-player-builder
+WORKDIR /app
+COPY web/shared ./shared
+COPY web/player/package.json web/player/package-lock.json ./player/
+WORKDIR /app/player
+RUN npm ci --no-audit --no-fund
+COPY web/player ./
+RUN GOMAXPROCS=2 npm run build
+
+FROM --platform=$BUILDPLATFORM node:22-alpine AS ui-admin-builder
+WORKDIR /app
+COPY web/shared ./shared
+COPY web/admin/package.json web/admin/package-lock.json ./admin/
+WORKDIR /app/admin
+RUN npm ci --no-audit --no-fund
+COPY web/admin ./
+RUN GOMAXPROCS=2 npx tsc --noEmit && GOMAXPROCS=2 npx vite build --base=/admin/
+
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS builder
+ARG TARGETOS=linux
+ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -17,7 +38,11 @@ COPY internal/core ./internal/core
 COPY internal/mediaplane ./internal/mediaplane
 COPY internal/api ./internal/api
 COPY internal/compat ./internal/compat
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/goby ./cmd/goby
+COPY internal/webui ./internal/webui
+COPY --from=ui-player-builder /app/player/dist ./internal/webui/dist/player
+COPY --from=ui-admin-builder /app/admin/dist ./internal/webui/dist/admin
+RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-$(go env GOARCH)}" \
+    go build -tags embed_ui -trimpath -ldflags="-s -w" -o /out/goby ./cmd/goby
 
 FROM debian:trixie-slim AS helper-builder
 WORKDIR /src
@@ -66,6 +91,7 @@ EXPOSE 8096
 ENTRYPOINT ["/usr/local/bin/goby"]
 
 FROM runtime-slim AS runtime-gpu
+ARG TARGETARCH
 ARG ENABLE_INTEL_QSV=0
 USER 0:0
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -74,7 +100,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libvulkan1 \
       mesa-va-drivers \
       mesa-vulkan-drivers \
-    && if [ "$ENABLE_INTEL_QSV" = "1" ]; then \
+    && if [ "$ENABLE_INTEL_QSV" = "1" ] && [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
          apt-get install -y --no-install-recommends intel-media-va-driver libvpl2; \
          if apt-cache show libmfx-gen1.2 >/dev/null 2>&1; then \
            apt-get install -y --no-install-recommends libmfx-gen1.2; \

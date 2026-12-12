@@ -239,20 +239,20 @@ func (m *memMetadataAdmin) UnlockMetadataFields(_ context.Context, itemID int64,
 }
 
 type adminTestEnv struct {
-	now        time.Time
-	idSvc      *identity.Service
-	psSvc      *playstate.Service
-	workers    *compute.WorkerRegistry
+	now         time.Time
+	idSvc       *identity.Service
+	psSvc       *playstate.Service
+	workers     *compute.WorkerRegistry
 	jobQueue    *jobs.MemoryQueue
 	jobRunner   *jobs.Runner
 	metaAdmin   *memMetadataAdmin
 	exportBlobs *blob.MemoryStore
 	segStore    *segcache.RingStore
-	routes     http.Handler
-	adminToken string
-	userToken  string
-	userID     int64
-	userSessID int64
+	routes      http.Handler
+	adminToken  string
+	userToken   string
+	userID      int64
+	userSessID  int64
 }
 
 func setupAdminEnv(t *testing.T) *adminTestEnv {
@@ -338,11 +338,11 @@ func setupAdminEnv(t *testing.T) *adminTestEnv {
 		metaAdmin:   metaAdmin,
 		exportBlobs: exportBlobs,
 		segStore:    segStore,
-		routes:     h.Routes(),
-		adminToken: adminTok,
-		userToken:  userTok,
-		userID:     regularUser.ID,
-		userSessID: userPrincipal.SessionID,
+		routes:      h.Routes(),
+		adminToken:  adminTok,
+		userToken:   userTok,
+		userID:      regularUser.ID,
+		userSessID:  userPrincipal.SessionID,
 	}
 }
 
@@ -2035,5 +2035,86 @@ func TestMetadataProviderSearchScrapeAndUnlockEndpoints(t *testing.T) {
 	}
 	if !strings.Contains(auditBuf.String(), `"action":"metadata.unlock"`) {
 		t.Fatalf("missing metadata.unlock audit entry: %s", auditBuf.String())
+	}
+}
+
+type staticSegmentStatsProvider struct {
+	stats segcache.Stats
+}
+
+func (p staticSegmentStatsProvider) Stats() segcache.Stats { return p.stats }
+
+type staticExtendedOpsMetricsProvider struct {
+	snap adminapi.ExtendedOpsMetricsSnapshot
+}
+
+func (p staticExtendedOpsMetricsProvider) ExtendedOpsMetrics() adminapi.ExtendedOpsMetricsSnapshot {
+	return p.snap
+}
+
+func TestMetricsRendersSpillBytesAndExtendedOpsMetrics(t *testing.T) {
+	handler := adminapi.NewHandler(adminapi.Config{
+		NodeID:       "node-ext-metrics",
+		MetricsToken: "ext-metrics-token",
+		SegmentStats: staticSegmentStatsProvider{
+			stats: segcache.Stats{
+				Hits:       11,
+				Misses:     3,
+				SpillFiles: 4,
+				SpillBytes: 8388608,
+			},
+		},
+	})
+	handler.SetExtendedOpsMetrics(staticExtendedOpsMetricsProvider{
+		snap: adminapi.ExtendedOpsMetricsSnapshot{
+			SearchReady:        true,
+			SearchLastSeq:      4291,
+			SearchRestarts:     2,
+			ClusterPeersActive: 3,
+			JobsQueued:         7,
+			JobsRunning:        2,
+			JobsFailed:         1,
+			RevocationStale:    true,
+			BusEpochResets:     5,
+		},
+	})
+
+	routes := handler.Routes()
+	req := httptest.NewRequest(http.MethodGet, "/admin/v1/metrics", nil)
+	req.Header.Set("Authorization", "Bearer ext-metrics-token")
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin/v1/metrics status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	body := rec.Body.String()
+	for _, want := range []string{
+		"goby_segcache_spill_files 4\n",
+		"goby_segcache_spill_bytes 8388608\n",
+		"goby_search_ready 1\n",
+		"goby_search_last_seq 4291\n",
+		"goby_search_restarts_total 2\n",
+		"goby_cluster_peers_active 3\n",
+		"goby_jobs_queued 7\n",
+		"goby_jobs_running 2\n",
+		"goby_jobs_failed 1\n",
+		"goby_identity_revocation_stale 1\n",
+		"goby_bus_epoch_resets_total 5\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics output missing %q:\n%s", want, body)
+		}
+	}
+
+	// Clearing the provider omits extended metrics cleanly.
+	handler.SetExtendedOpsMetrics(nil)
+	recCleared := httptest.NewRecorder()
+	routes.ServeHTTP(recCleared, req)
+	if recCleared.Code != http.StatusOK {
+		t.Fatalf("GET /admin/v1/metrics after clear status=%d", recCleared.Code)
+	}
+	if strings.Contains(recCleared.Body.String(), "goby_search_ready") {
+		t.Fatalf("expected extended metrics omitted after clearing provider:\n%s", recCleared.Body.String())
 	}
 }

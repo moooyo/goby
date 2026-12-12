@@ -1,0 +1,161 @@
+# Goby 2-Container Single-Node Default Stack (RFC v3.0)
+#
+# Components:
+#   - postgres: PostgreSQL 17 (transactional truth + SKIP LOCKED jobs + search_outbox)
+#   - goby:     Hardened rootless server with embedded Player (/) and Admin (/admin/) SPAs,
+#               resident Rust goby-gpu-helper + goby-search (Tantivy), and auto-generated
+#               persistent first-boot secrets stored in /var/lib/goby/blobs/.goby-secrets.json.
+#
+# Quick start (zero manual secret setup):
+#   GOBY_MEDIA_DIR=/path/to/media docker compose -f deploy/oci/compose.single-node.yaml up -d --build
+#
+# Open:
+#   - Player: http://127.0.0.1:8096/
+#   - Admin:  http://127.0.0.1:8096/admin/
+
+services:
+  postgres:
+    image: ${GOBY_POSTGRES_IMAGE:-postgres:17-bookworm}
+    init: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    stop_signal: SIGINT
+    stop_grace_period: 1m
+    restart: unless-stopped
+    cpus: ${GOBY_POSTGRES_CPU_LIMIT:-2.0}
+    mem_limit: ${GOBY_POSTGRES_MEMORY_LIMIT:-2g}
+    memswap_limit: ${GOBY_POSTGRES_MEMORY_LIMIT:-2g}
+    pids_limit: ${GOBY_POSTGRES_PID_LIMIT:-256}
+    environment:
+      POSTGRES_DB: ${GOBY_POSTGRES_DB:-goby}
+      POSTGRES_USER: ${GOBY_POSTGRES_USER:-goby}
+      # Default password is only reachable on the internal bridge network;
+      # override GOBY_POSTGRES_PASSWORD in production environments.
+      POSTGRES_PASSWORD: ${GOBY_POSTGRES_PASSWORD:-goby-single-node}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    networks:
+      - goby-internal
+    volumes:
+      - type: volume
+        source: goby-pgdata
+        target: /var/lib/postgresql/data
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=67108864
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -h 127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  goby:
+    build:
+      context: ../..
+      dockerfile: deploy/oci/Dockerfile
+      target: ${GOBY_OCI_TARGET:-runtime-slim}
+    image: ${GOBY_OCI_IMAGE:-goby:local}
+    user: "10001:10001"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_signal: SIGTERM
+    stop_grace_period: 2m
+    restart: unless-stopped
+    cpus: ${GOBY_CPU_LIMIT:-4.0}
+    mem_limit: ${GOBY_MEMORY_LIMIT:-4g}
+    memswap_limit: ${GOBY_MEMORY_LIMIT:-4g}
+    pids_limit: ${GOBY_PID_LIMIT:-256}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GOBY_LISTEN: ":8096"
+      GOBY_SERVE_UI: "${GOBY_SERVE_UI:-true}"
+      GOBY_UI_DIR: "${GOBY_UI_DIR:-}"
+      GOBY_AUTO_SECRETS: "true"
+      GOBY_SECRETS_FILE: "${GOBY_SECRETS_FILE:-/var/lib/goby/blobs/.goby-secrets.json}"
+      GOBY_ENABLE_EMBY: "${GOBY_ENABLE_EMBY:-true}"
+      GOBY_LOG_LEVEL: ${GOBY_LOG_LEVEL:-info}
+      GOBY_METRICS_TOKEN: ${GOBY_METRICS_TOKEN:-}
+      GOBY_WEBHOOK_TOKEN: ${GOBY_WEBHOOK_TOKEN:-}
+      GOBY_DATABASE_URL: "postgres://${GOBY_POSTGRES_USER:-goby}:${GOBY_POSTGRES_PASSWORD:-goby-single-node}@postgres:5432/${GOBY_POSTGRES_DB:-goby}?sslmode=disable"
+      GOBY_PG_FG_CONNS: ${GOBY_PG_FG_CONNS:-24}
+      GOBY_PG_BG_CONNS: ${GOBY_PG_BG_CONNS:-12}
+      GOBY_MEDIA_ROOT: /media
+      GOBY_BLOB_DIR: /var/lib/goby/blobs
+      GOBY_SEGCACHE_MAX_MB: ${GOBY_SEGCACHE_MAX_MB:-256}
+      GOBY_SEGCACHE_SPILL_DIR: ${GOBY_SEGCACHE_SPILL_DIR:-/var/cache/goby/segcache}
+      GOBY_CQRS_MAX_MB: ${GOBY_CQRS_MAX_MB:-256}
+      GOBY_SEARCH_BACKEND: ${GOBY_SEARCH_BACKEND:-tantivy}
+      GOBY_SEARCH_INDEX_DIR: ${GOBY_SEARCH_INDEX_DIR:-/var/lib/goby/search-index}
+      GOBY_HW_BACKEND: ${GOBY_HW_BACKEND:-software}
+      GOBY_HW_DEVICE: ${GOBY_HW_DEVICE:-}
+      GOBY_HELPER_SESSIONS: ${GOBY_HELPER_SESSIONS:-1}
+      GOBY_GPU_CACHE_DIR: /var/cache/goby-gpu
+      GOBY_TRANSCODE_GRID_MS: ${GOBY_TRANSCODE_GRID_MS:-4000}
+      GOBY_TMDB_API_KEY: ${GOBY_TMDB_API_KEY:-}
+      GOBY_TMDB_LANGUAGE: ${GOBY_TMDB_LANGUAGE:-zh-CN}
+      GOBY_METADATA_PROVIDERS: ${GOBY_METADATA_PROVIDERS:-}
+      XDG_CACHE_HOME: /tmp
+      GOBY_BOOTSTRAP_ADMIN_USER: ${GOBY_BOOTSTRAP_ADMIN_USER:-}
+      GOBY_BOOTSTRAP_ADMIN_PASSWORD: ${GOBY_BOOTSTRAP_ADMIN_PASSWORD:-}
+      GOBY_BOOTSTRAP_LIBRARY_NAME: ${GOBY_BOOTSTRAP_LIBRARY_NAME:-}
+      GOBY_BOOTSTRAP_LIBRARY_KIND: ${GOBY_BOOTSTRAP_LIBRARY_KIND:-}
+      GOBY_BOOTSTRAP_LIBRARY_PATH: ${GOBY_BOOTSTRAP_LIBRARY_PATH:-}
+    ports:
+      - "127.0.0.1:${GOBY_PORT:-8096}:8096/tcp"
+    networks:
+      - goby-edge
+      - goby-internal
+    volumes:
+      - type: volume
+        source: goby-blobs
+        target: /var/lib/goby/blobs
+      - type: volume
+        source: goby-search-index
+        target: /var/lib/goby/search-index
+      - type: volume
+        source: goby-segcache
+        target: /var/cache/goby/segcache
+      - type: volume
+        source: goby-gpu-cache
+        target: /var/cache/goby-gpu
+      - type: bind
+        source: ${GOBY_MEDIA_DIR:?Set the read-only host media directory}
+        target: /media
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=67108864,mode=0700,uid=10001,gid=10001
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8096 && printf \"GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && head -n 1 <&3 | grep -q \"200\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+networks:
+  goby-edge:
+    driver: bridge
+  goby-internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  goby-pgdata:
+  goby-blobs:
+  goby-search-index:
+  goby-segcache:
+  goby-gpu-cache:

@@ -1,0 +1,40 @@
+# Direct Single-Node GPU Passthrough Override (RFC v3.0)
+#
+# Enables hardware transcoding (VA-API / Vulkan libplacebo / optional Intel QSV)
+# directly on the `goby` container without deploying a separate `goby-worker`.
+#
+# Usage:
+#   # Match GOBY_RENDER_GID to the host /dev/dri/renderD128 group ID:
+#   #   stat -c '%g' /dev/dri/renderD128
+#   GOBY_MEDIA_DIR=/path/to/media GOBY_RENDER_GID=993 \
+#     docker compose -f deploy/oci/compose.single-node.yaml \
+#       -f deploy/oci/compose.single-node-gpu.override.yaml up -d --build
+#
+# For Intel Quick Sync Video (amd64), pass:
+#   GOBY_ENABLE_INTEL_QSV=1 GOBY_HW_BACKEND=qsv GOBY_LIBVA_DRIVER=iHD
+
+services:
+  goby:
+    build:
+      context: ../..
+      dockerfile: deploy/oci/Dockerfile
+      target: runtime-gpu
+      args:
+        ENABLE_INTEL_QSV: "${GOBY_ENABLE_INTEL_QSV:-0}"
+    group_add:
+      - "${GOBY_RENDER_GID:-993}"
+    devices:
+      - "/dev/dri:/dev/dri"
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./seccomp.amd.json
+    environment:
+      GOBY_HW_BACKEND: "${GOBY_HW_BACKEND:-vaapi}"
+      GOBY_HW_DEVICE: "${GOBY_HW_DEVICE:-/dev/dri/renderD128}"
+      GOBY_HELPER_BIN: /usr/local/bin/goby-gpu-helper
+      GOBY_HELPER_SESSIONS: "${GOBY_HELPER_SESSIONS:-1}"
+      GOBY_GPU_CACHE_DIR: /var/cache/goby-gpu
+      GOBY_MAX_JOBS_PER_HELPER: "${GOBY_MAX_JOBS_PER_HELPER:-256}"
+      LIBVA_DRIVER_NAME: "${GOBY_LIBVA_DRIVER:-radeonsi}"
+      MESA_SHADER_CACHE_DIR: /var/cache/goby-gpu
+      XDG_CACHE_HOME: /var/cache/goby-gpu

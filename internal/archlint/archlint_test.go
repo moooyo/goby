@@ -439,6 +439,8 @@ func TestReleaseArtifactReferencesExist(t *testing.T) {
 		"deploy/oci/Dockerfile.worker",
 		"deploy/oci/README.md",
 		"deploy/oci/compose.homogeneous-ha.yaml",
+		"deploy/oci/compose.single-node.yaml",
+		"deploy/oci/compose.single-node-gpu.override.yaml",
 		"deploy/oci/seccomp.amd.json",
 		"docs/architecture/clean-room-architecture-rfc.md",
 		"docs/api/v1-openapi.yaml",
@@ -456,9 +458,9 @@ func TestReleaseArtifactReferencesExist(t *testing.T) {
 	}
 }
 
-// TestPlayerIsolationAndSafety enforces that the standalone consumer player
-// stays decoupled from /admin/v1, web/admin, external CDNs, unsafe DOM/eval
-// sinks, and Go binary embedding.
+// TestPlayerIsolationAndSafety enforces that the consumer player stays
+// decoupled from /admin/v1, web/admin, external CDNs, and unsafe DOM/eval
+// sinks, and confines any Go UI embedding strictly to internal/webui/.
 func TestPlayerIsolationAndSafety(t *testing.T) {
 	root := repoRoot(t)
 	playerSrc := filepath.Join(root, "web", "player", "src")
@@ -527,7 +529,8 @@ func TestPlayerIsolationAndSafety(t *testing.T) {
 		t.Fatalf("walk web/player/src: %v", err)
 	}
 
-	// Verify production Go files never embed web/player or web/admin assets into the backend binary.
+	// Verify production Go files only embed frontend assets inside internal/webui/
+	// (RFC v3.0 Pillar 5: single-binary UI embedding isolated from core/api/cmd).
 	embedFrontendRe := regexp.MustCompile(`(?m)^//go:embed\b.*(?:player|admin|dist)`)
 	for _, top := range []string{"cmd", "internal", "web"} {
 		base := filepath.Join(root, top)
@@ -547,13 +550,17 @@ func TestPlayerIsolationAndSafety(t *testing.T) {
 			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return nil
 			}
+			rel, _ := filepath.Rel(root, path)
+			relSlash := filepath.ToSlash(rel)
+			if strings.HasPrefix(relSlash, "internal/webui/") {
+				return nil
+			}
 			data, err := os.ReadFile(path)
 			if err != nil {
 				return err
 			}
 			if embedFrontendRe.Match(data) {
-				rel, _ := filepath.Rel(root, path)
-				t.Errorf("%s embeds frontend assets in Go; both web/player and web/admin must deploy independently", filepath.ToSlash(rel))
+				t.Errorf("%s embeds frontend assets in Go; UI embedding is permitted exclusively inside internal/webui/", relSlash)
 			}
 			return nil
 		})

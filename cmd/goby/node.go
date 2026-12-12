@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -45,6 +46,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/s3client"
 	"github.com/moooyo/goby/internal/platform/search"
 	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/webui"
 )
 
 // LibraryTargetResolver resolves a library ID into its read-only ingest scan target.
@@ -84,10 +86,10 @@ type Dependencies struct {
 	Logger *slog.Logger
 	Now    func() time.Time
 
-	Pools        *pg.Pools
-	Bus          bus.Bus
-	Blobs        blob.Store
-	Segments     segcache.Store
+	Pools             *pg.Pools
+	Bus               bus.Bus
+	Blobs             blob.Store
+	Segments          segcache.Store
 	TicketSigner      *ticket.Signer
 	WorkerAuth        *workerwire.Authenticator
 	KeyRingStore      SecurityKeyStore
@@ -102,10 +104,10 @@ type Dependencies struct {
 	CollectionsRepo   collections.Repository
 	PlaystateStore    playstate.Store
 	MetadataRepo      metadata.Repository
-	IngestRepo     ingest.Repository
-	JobQueue       jobs.Queue
-	WorkerRepo     compute.WorkerRepository
-	AssetResolver  mediaplane.AssetResolver
+	IngestRepo        ingest.Repository
+	JobQueue          jobs.Queue
+	WorkerRepo        compute.WorkerRepository
+	AssetResolver     mediaplane.AssetResolver
 
 	TranscodeRunner       compute.BackendRunner
 	LocalHardware         *ffmpeg.HardwareMatrix
@@ -152,21 +154,25 @@ type Node struct {
 	computeRouter    *computeRouter
 	codecProvider    *serverVideoCodecProvider
 	localHW          ffmpeg.HardwareMatrix
-	warmPool      *gpupool.Pool
-	bgPool        *gpupool.Pool
-	searchClient  *search.Client
-	searchSyncer  *catalog.SearchSyncer
-	identity    *identity.Service
-	catalog     *catalog.Service
-	collections *collections.Service
-	playstate   *playstate.Service
-	metadata   *metadata.Service
-	scanner    *ingest.Scanner
-	jobsRunner *jobs.Runner
-	workers    *compute.WorkerRegistry
-	scheduler     *compute.Scheduler
-	assetResolver mediaplane.AssetResolver
-	mediaPlane    *mediaplane.Service
+	warmPool         *gpupool.Pool
+	bgPool           *gpupool.Pool
+	searchClient     *search.Client
+	searchSyncer     *catalog.SearchSyncer
+	searchRestarts   *atomic.Int64
+	identity         *identity.Service
+	catalog          *catalog.Service
+	collections      *collections.Service
+	playstate        *playstate.Service
+	metadata         *metadata.Service
+	scanner          *ingest.Scanner
+	jobQueue         jobs.Queue
+	jobsRunner       *jobs.Runner
+	workers          *compute.WorkerRegistry
+	scheduler        *compute.Scheduler
+	assetResolver    mediaplane.AssetResolver
+	mediaPlane       *mediaplane.Service
+
+	busEpochResets atomic.Int64
 
 	apiV1       *apiv1.Handler
 	adminAPI    *adminapi.Handler
@@ -338,10 +344,10 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		CollectionsRepo:   collections.NewPGRepository(pools.Foreground),
 		PlaystateStore:    playstate.NewPGStore(pools.Foreground),
 		MetadataRepo:      metadata.NewPGRepository(pools.Background),
-		IngestRepo:     ingest.NewPGRepository(pools.Background),
-		JobQueue:       jobs.NewPGQueue(pools.Background),
-		WorkerRepo:     compute.NewPGWorkerRepo(pools.Foreground),
-		AssetResolver:  assetResolver,
+		IngestRepo:        ingest.NewPGRepository(pools.Background),
+		JobQueue:          jobs.NewPGQueue(pools.Background),
+		WorkerRepo:        compute.NewPGWorkerRepo(pools.Foreground),
+		AssetResolver:     assetResolver,
 		LibraryTargetResolver: func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
 			return resolvePGLibraryTarget(resolveCtx, pools.Background, storageCache, libraryID)
 		},
@@ -548,6 +554,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	catalogSvc := catalog.NewService(catalogIdx, deps.CatalogRepo)
 	catalogSvc.SetEventBus(eventBus)
 
+	searchRestarts := &atomic.Int64{}
 	var (
 		searchClient *search.Client
 		searchSyncer *catalog.SearchSyncer
@@ -565,9 +572,15 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			searchClient = search.NewClient(search.Config{
 				BinPath:  cfg.SearchBin,
 				IndexDir: indexDir,
-				Logger:   logger,
+				OnRestart: func() {
+					searchRestarts.Add(1)
+				},
+				Logger: logger,
 			})
-			searchSyncer = catalog.NewSearchSyncer(searchStore, searchClient, eventBus, catalog.SearchSyncerConfig{
+			searchSyncer = catalog.NewSearchSyncer(searchStore, &restartCountingSearchEngine{
+				Client:   searchClient,
+				restarts: searchRestarts,
+			}, eventBus, catalog.SearchSyncerConfig{
 				Logger: logger,
 			})
 			catalogSvc.SetSearchEngine(searchClient)
@@ -992,10 +1005,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			playstateSvc.ClearActiveStream(stopCtx, sessionID)
 			return nil
 		},
-		SetupLock:      deps.SetupLock,
-		SegmentStats:   segments,
-		SchedulerStats: scheduler,
-		CatalogStats:   catalogMetricsAdapter{svc: catalogSvc},
+		SetupLock:          deps.SetupLock,
+		SegmentStats:       segments,
+		SchedulerStats:     scheduler,
+		CatalogStats:       catalogMetricsAdapter{svc: catalogSvc},
 		HTTPMetrics:        httpStats,
 		PGPoolStats:        pgPoolStats,
 		IndexBlobStats:     indexBlobStatsAdapter{svc: mediaPlaneSvc},
@@ -1053,18 +1066,30 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		)
 	}
 
+	uiHandler, _ := webui.NewHandler(webui.Config{
+		Enabled: cfg.ServeUI,
+		Dir:     cfg.UIDir,
+	})
+	pprofHandler := newAdminPprofHandler(identitySvc, cfg.MetricsToken)
+	primaryMux := http.NewServeMux()
+	primaryMux.Handle("/admin/v1/debug/pprof/", pprofHandler)
+	primaryMux.Handle("/admin/v1/debug/pprof", pprofHandler)
+	primaryMux.Handle("/", buildPrimaryHandler(
+		adminAPIHandler.Routes(),
+		apiV1Handler.Routes(),
+		mediaPlaneSvc.Handler(),
+		primaryPeerSegH,
+		primaryPeerComputeH,
+		embyHandler,
+		uiHandler,
+	))
+
 	primaryHandler := wrapObservability(
-		buildPrimaryHandler(
-			adminAPIHandler.Routes(),
-			apiV1Handler.Routes(),
-			mediaPlaneSvc.Handler(),
-			primaryPeerSegH,
-			primaryPeerComputeH,
-			embyHandler,
-		),
+		primaryMux,
 		logger,
 		httpStats,
 		defaultPrimaryGroup,
+		newTrustedProxyIPResolver(cfg.TrustedProxies),
 	)
 
 	n := &Node{
@@ -1090,12 +1115,14 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		bgPool:          bgPool,
 		searchClient:    searchClient,
 		searchSyncer:    searchSyncer,
+		searchRestarts:  searchRestarts,
 		identity:        identitySvc,
 		catalog:         catalogSvc,
 		collections:     collectionsSvc,
 		playstate:       playstateSvc,
 		metadata:        metadataSvc,
 		scanner:         scanner,
+		jobQueue:        jobQueue,
 		jobsRunner:      jobsRunner,
 		workers:         workers,
 		scheduler:       scheduler,
@@ -1110,6 +1137,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		blobGCInterval:  deps.BlobGCInterval,
 	}
 	rotatorAdapter.node = n
+	adminAPIHandler.SetExtendedOpsMetrics(newExtendedOpsMetricsAdapter(n))
 
 	// Subscribe bus.TopicCatalogDelta -> incremental catalog.Service.RefreshItems (or RefreshLibrary fallback)
 	// + detail/asset cache invalidation.
@@ -1194,6 +1222,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 	})
 	unsubEpoch := eventBus.Subscribe(bus.TopicEpochReset, func(evCtx context.Context, ev bus.Event) {
+		n.busEpochResets.Add(1)
 		logger.Warn("event bus epoch reset received; reloading full catalog snapshot and security key rings",
 			"node_id", cfg.NodeID,
 			"payload", string(ev.Payload),
@@ -2208,10 +2237,22 @@ func buildInternalHandler(peerSegH, peerComputeH http.Handler) http.Handler {
 	})
 }
 
+func isExplicitWebUIPath(p string) bool {
+	if p == "/" || p == "/admin" || strings.HasPrefix(p, "/admin/") || strings.HasPrefix(p, "/assets/") {
+		return true
+	}
+	switch p {
+	case "/index.html", "/favicon.ico", "/favicon.svg", "/manifest.webmanifest":
+		return true
+	}
+	return false
+}
+
 // buildPrimaryHandler mounts native /healthz, /admin/v1/*, /api/v1/*, /media/v1/*,
-// and internal peer-segment / compute-owner routes with strict prefix isolation so
-// an enabled Emby adapter can never shadow core routes.
-func buildPrimaryHandler(adminH, apiV1H, mediaH, peerSegH, peerComputeH, embyH http.Handler) http.Handler {
+// internal peer-segment / compute-owner routes, optional embedded/static Web UI
+// (/ and /admin/), and the Emby compatibility adapter with strict prefix isolation
+// so neither the Web UI nor Emby can ever shadow core API routes.
+func buildPrimaryHandler(adminH, apiV1H, mediaH, peerSegH, peerComputeH, embyH, uiH http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		switch {
@@ -2233,9 +2274,15 @@ func buildPrimaryHandler(adminH, apiV1H, mediaH, peerSegH, peerComputeH, embyH h
 				return
 			}
 			http.NotFound(w, r)
+		case uiH != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) && isExplicitWebUIPath(p):
+			uiH.ServeHTTP(w, r)
 		default:
 			if embyH != nil {
 				embyH.ServeHTTP(w, r)
+				return
+			}
+			if uiH != nil {
+				uiH.ServeHTTP(w, r)
 				return
 			}
 			http.NotFound(w, r)

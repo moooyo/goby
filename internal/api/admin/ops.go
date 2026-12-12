@@ -11,7 +11,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"weak"
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -25,6 +27,58 @@ import (
 )
 
 const openMetricsContentType = "application/openmetrics-text; version=1.0.0; charset=utf-8"
+
+// ExtendedOpsMetricsSnapshot captures point-in-time search sync, cluster peer,
+// background job queue, revocation freshness, and event-bus epoch reset telemetry.
+type ExtendedOpsMetricsSnapshot struct {
+	SearchReady        bool
+	SearchLastSeq      int64
+	SearchRestarts     int64
+	ClusterPeersActive int
+	JobsQueued         int64
+	JobsRunning        int64
+	JobsFailed         int64
+	RevocationStale    bool
+	BusEpochResets     int64
+}
+
+// ExtendedOpsMetricsProvider exposes extended operational telemetry for
+// OpenMetrics rendering on GET /admin/v1/metrics.
+type ExtendedOpsMetricsProvider interface {
+	ExtendedOpsMetrics() ExtendedOpsMetricsSnapshot
+}
+
+var extendedOpsMetricsRegistry sync.Map // weak.Pointer[Handler] -> ExtendedOpsMetricsProvider
+
+// SetExtendedOpsMetrics attaches an optional ExtendedOpsMetricsProvider to h
+// for OpenMetrics rendering on GET /admin/v1/metrics. Passing nil clears it.
+func (h *Handler) SetExtendedOpsMetrics(provider ExtendedOpsMetricsProvider) {
+	if h == nil {
+		return
+	}
+	key := weak.Make(h)
+	if provider == nil {
+		extendedOpsMetricsRegistry.Delete(key)
+		return
+	}
+	if _, existed := extendedOpsMetricsRegistry.Swap(key, provider); !existed {
+		runtime.AddCleanup(h, func(k weak.Pointer[Handler]) {
+			extendedOpsMetricsRegistry.Delete(k)
+		}, key)
+	}
+}
+
+func (h *Handler) extendedOpsMetrics() ExtendedOpsMetricsProvider {
+	if h == nil {
+		return nil
+	}
+	if v, ok := extendedOpsMetricsRegistry.Load(weak.Make(h)); ok {
+		if p, ok := v.(ExtendedOpsMetricsProvider); ok {
+			return p
+		}
+	}
+	return nil
+}
 
 // ScanLibraryRequest carries optional flags for POST /admin/v1/libraries/{libraryId}/scan.
 type ScanLibraryRequest struct {
@@ -552,6 +606,10 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 	sb.WriteString("# TYPE goby_segcache_spill_files gauge\n")
 	fmt.Fprintf(&sb, "goby_segcache_spill_files %d\n", cacheStats.SpillFiles)
 
+	sb.WriteString("# HELP goby_segcache_spill_bytes Current bytes occupied by NVMe spilled segment files.\n")
+	sb.WriteString("# TYPE goby_segcache_spill_bytes gauge\n")
+	fmt.Fprintf(&sb, "goby_segcache_spill_bytes %d\n", cacheStats.SpillBytes)
+
 	sb.WriteString("# HELP goby_segcache_l2_hits_total Total L2 persistent segment cache hits.\n")
 	sb.WriteString("# TYPE goby_segcache_l2_hits_total counter\n")
 	fmt.Fprintf(&sb, "goby_segcache_l2_hits_total %d\n", cacheStats.L2Hits)
@@ -753,6 +811,54 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 		sb.WriteString("# HELP goby_compute_owner_local_total Total segment compute requests executed locally on this node.\n")
 		sb.WriteString("# TYPE goby_compute_owner_local_total counter\n")
 		fmt.Fprintf(&sb, "goby_compute_owner_local_total %d\n", crStats.Local)
+	}
+
+	if extProvider := h.extendedOpsMetrics(); extProvider != nil {
+		ext := extProvider.ExtendedOpsMetrics()
+		searchReady := 0
+		if ext.SearchReady {
+			searchReady = 1
+		}
+		revocationStale := 0
+		if ext.RevocationStale {
+			revocationStale = 1
+		}
+
+		sb.WriteString("# HELP goby_search_ready Whether the local Tantivy search index is running and caught up (1=ready, 0=not ready).\n")
+		sb.WriteString("# TYPE goby_search_ready gauge\n")
+		fmt.Fprintf(&sb, "goby_search_ready %d\n", searchReady)
+
+		sb.WriteString("# HELP goby_search_last_seq Highest search_outbox sequence number committed to the local Tantivy search index.\n")
+		sb.WriteString("# TYPE goby_search_last_seq gauge\n")
+		fmt.Fprintf(&sb, "goby_search_last_seq %d\n", ext.SearchLastSeq)
+
+		sb.WriteString("# HELP goby_search_restarts_total Total automatic goby-search subprocess restarts.\n")
+		sb.WriteString("# TYPE goby_search_restarts_total counter\n")
+		fmt.Fprintf(&sb, "goby_search_restarts_total %d\n", ext.SearchRestarts)
+
+		sb.WriteString("# HELP goby_cluster_peers_active Number of active cluster peers currently in the consistent-hash ring.\n")
+		sb.WriteString("# TYPE goby_cluster_peers_active gauge\n")
+		fmt.Fprintf(&sb, "goby_cluster_peers_active %d\n", ext.ClusterPeersActive)
+
+		sb.WriteString("# HELP goby_jobs_queued Number of queued background jobs.\n")
+		sb.WriteString("# TYPE goby_jobs_queued gauge\n")
+		fmt.Fprintf(&sb, "goby_jobs_queued %d\n", ext.JobsQueued)
+
+		sb.WriteString("# HELP goby_jobs_running Number of currently running background jobs.\n")
+		sb.WriteString("# TYPE goby_jobs_running gauge\n")
+		fmt.Fprintf(&sb, "goby_jobs_running %d\n", ext.JobsRunning)
+
+		sb.WriteString("# HELP goby_jobs_failed Number of failed background jobs.\n")
+		sb.WriteString("# TYPE goby_jobs_failed gauge\n")
+		fmt.Fprintf(&sb, "goby_jobs_failed %d\n", ext.JobsFailed)
+
+		sb.WriteString("# HELP goby_identity_revocation_stale Whether the identity revocation cache freshness fuse has tripped (1=stale, 0=fresh).\n")
+		sb.WriteString("# TYPE goby_identity_revocation_stale gauge\n")
+		fmt.Fprintf(&sb, "goby_identity_revocation_stale %d\n", revocationStale)
+
+		sb.WriteString("# HELP goby_bus_epoch_resets_total Total event-bus epoch reset notifications observed by this node.\n")
+		sb.WriteString("# TYPE goby_bus_epoch_resets_total counter\n")
+		fmt.Fprintf(&sb, "goby_bus_epoch_resets_total %d\n", ext.BusEpochResets)
 	}
 
 	samples := []runtimemetrics.Sample{

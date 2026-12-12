@@ -1097,3 +1097,150 @@ func TestConfigAndNodeWireMetadataProvidersEndToEnd(t *testing.T) {
 		t.Fatalf("POST scrape status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestAutoSecretsAndUIConfig(t *testing.T) {
+	t.Run("default_auto_secrets_false_rejects_missing_secrets", func(t *testing.T) {
+		env := map[string]string{
+			"GOBY_DATABASE_URL": "postgres://goby:pass@127.0.0.1:5432/goby?sslmode=disable",
+			"GOBY_BLOB_DIR":     t.TempDir(),
+		}
+		cfg, err := LoadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.AutoSecrets {
+			t.Fatal("expected AutoSecrets default false")
+		}
+		if cfg.TicketSecret != "" || cfg.WorkerSharedSecret != "" {
+			t.Fatalf("expected empty secrets when AutoSecrets=false, got ticket=%q worker=%q", cfg.TicketSecret, cfg.WorkerSharedSecret)
+		}
+		if err := cfg.ValidateForPG(); err == nil {
+			t.Fatal("expected ValidateForPG to reject missing ticket secret when AutoSecrets=false")
+		}
+	})
+
+	t.Run("auto_secrets_generates_persists_0600_and_reloads_across_restarts", func(t *testing.T) {
+		blobDir := t.TempDir()
+		env := map[string]string{
+			"GOBY_DATABASE_URL": "postgres://goby:pass@127.0.0.1:5432/goby?sslmode=disable",
+			"GOBY_BLOB_DIR":     blobDir,
+			"GOBY_AUTO_SECRETS": "true",
+		}
+
+		cfg1, err := LoadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("first boot LoadConfig: %v", err)
+		}
+		if !cfg1.AutoSecrets {
+			t.Fatal("expected AutoSecrets=true")
+		}
+		wantSecretsPath := filepath.Join(blobDir, ".goby-secrets.json")
+		if cfg1.SecretsFile != wantSecretsPath {
+			t.Fatalf("SecretsFile = %q, want %q", cfg1.SecretsFile, wantSecretsPath)
+		}
+		if len(cfg1.TicketSecret) < minSecretBytes || len(cfg1.WorkerSharedSecret) < minSecretBytes {
+			t.Fatalf("generated secrets too short: ticket=%d worker=%d", len(cfg1.TicketSecret), len(cfg1.WorkerSharedSecret))
+		}
+		if cfg1.TicketSecret == cfg1.WorkerSharedSecret {
+			t.Fatal("ticket and worker secrets must be independently generated")
+		}
+		if err := cfg1.ValidateForPG(); err != nil {
+			t.Fatalf("ValidateForPG with auto-secrets: %v", err)
+		}
+
+		info, err := os.Stat(wantSecretsPath)
+		if err != nil {
+			t.Fatalf("stat secrets file: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("secrets file mode = %04o, want 0600", perm)
+		}
+
+		// Simulated restart must reload identical secrets from disk.
+		cfg2, err := LoadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("second boot LoadConfig: %v", err)
+		}
+		if cfg2.TicketSecret != cfg1.TicketSecret || cfg2.WorkerSharedSecret != cfg1.WorkerSharedSecret {
+			t.Fatalf("secrets changed across restart: first=(%q,%q) second=(%q,%q)",
+				cfg1.TicketSecret, cfg1.WorkerSharedSecret, cfg2.TicketSecret, cfg2.WorkerSharedSecret)
+		}
+	})
+
+	t.Run("auto_secrets_explicit_file_and_explicit_secret_override", func(t *testing.T) {
+		secretsPath := filepath.Join(t.TempDir(), "nested", "secrets.json")
+		explicitTicket := strings.Repeat("k", 32)
+		env := map[string]string{
+			"GOBY_AUTO_SECRETS":  "true",
+			"GOBY_SECRETS_FILE":  secretsPath,
+			"GOBY_TICKET_SECRET": explicitTicket,
+		}
+		cfg, err := LoadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("LoadConfig explicit secrets file: %v", err)
+		}
+		if cfg.TicketSecret != explicitTicket {
+			t.Fatalf("explicit TicketSecret was overwritten: got %q", cfg.TicketSecret)
+		}
+		if len(cfg.WorkerSharedSecret) < minSecretBytes {
+			t.Fatalf("expected auto-generated WorkerSharedSecret, got len=%d", len(cfg.WorkerSharedSecret))
+		}
+	})
+
+	t.Run("auto_secrets_requires_path_or_blob_dir", func(t *testing.T) {
+		if _, err := LoadConfig(func(k string) string {
+			if k == "GOBY_AUTO_SECRETS" {
+				return "true"
+			}
+			return ""
+		}); err == nil {
+			t.Fatal("expected error when GOBY_AUTO_SECRETS=true without GOBY_SECRETS_FILE or GOBY_BLOB_DIR")
+		}
+	})
+
+	t.Run("serve_ui_and_ui_dir_parsing", func(t *testing.T) {
+		defCfg, err := LoadConfig(func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("LoadConfig default: %v", err)
+		}
+		if !defCfg.ServeUI || defCfg.UIDir != "" {
+			t.Fatalf("unexpected UI defaults: ServeUI=%v UIDir=%q", defCfg.ServeUI, defCfg.UIDir)
+		}
+
+		customCfg, err := LoadConfig(func(k string) string {
+			switch k {
+			case "GOBY_SERVE_UI":
+				return "false"
+			case "GOBY_UI_DIR":
+				return "/opt/goby/ui"
+			default:
+				return ""
+			}
+		})
+		if err != nil {
+			t.Fatalf("LoadConfig UI overrides: %v", err)
+		}
+		if customCfg.ServeUI || customCfg.UIDir != "/opt/goby/ui" {
+			t.Fatalf("unexpected UI overrides: ServeUI=%v UIDir=%q", customCfg.ServeUI, customCfg.UIDir)
+		}
+
+		for _, tc := range []struct {
+			key string
+			val string
+		}{
+			{"GOBY_SERVE_UI", "not-a-bool"},
+			{"GOBY_AUTO_SECRETS", "not-a-bool"},
+			{"GOBY_UI_DIR", "/bad\npath"},
+			{"GOBY_SECRETS_FILE", "/bad\x00file"},
+		} {
+			if _, err := LoadConfig(func(k string) string {
+				if k == tc.key {
+					return tc.val
+				}
+				return ""
+			}); err == nil {
+				t.Fatalf("expected error for %s=%q", tc.key, tc.val)
+			}
+		}
+	})
+}

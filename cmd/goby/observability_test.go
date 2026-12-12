@@ -19,8 +19,11 @@ import (
 	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/reqid"
+	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/cluster"
 )
 
 func TestObservabilityRequestIDAndTraceparent(t *testing.T) {
@@ -503,5 +506,287 @@ func TestObservabilityExcludesStreamingAndHijackedWSFromHistogram(t *testing.T) 
 	snapAPI := metrics.HTTPMetrics()
 	if len(snapAPI.Histograms) != 1 || snapAPI.Histograms[0].Group != "/api/v1" || snapAPI.Histograms[0].Count != 1 {
 		t.Fatalf("expected /api/v1 histogram count=1, got %+v", snapAPI.Histograms)
+	}
+}
+
+func TestObservabilityStreamingPathExclusions(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"/media/v1/assets/1/stream", true},
+		{"/media/v1/assets/1/stream/", true},
+		{"/media/v1/assets/1/download", true},
+		{"/media/v1/assets/1/direct", true},
+		{"/api/v1/events", true},
+		{"/api/v1/events/", true},
+		{"/api/v1/home", false},
+		{"/media/v1/assets/1/remux/seg/0.m4s", false},
+		{"/media/v1/assets/1/transcode/p0/seg/0.m4s", false},
+		{"/media/v1/assets/1/streaming", false},
+	}
+	for _, tc := range cases {
+		if got := isStreamingOrWebSocketPath(tc.path); got != tc.want {
+			t.Errorf("isStreamingOrWebSocketPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestObservabilityRecordsMetricsAndLogOnErrAbortHandler(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	metrics := newHTTPMetrics()
+
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("partial-segment"))
+		panic(http.ErrAbortHandler)
+	})
+	h := wrapObservability(inner, logger, metrics, "/other")
+
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/42/transcode/p0/seg/0.m4s", nil)
+	req.RemoteAddr = "10.0.0.9:12345"
+	req.Header.Set("X-Request-Id", "req-abort-1")
+	rec := httptest.NewRecorder()
+
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		h.ServeHTTP(rec, req)
+	}()
+
+	if recovered != http.ErrAbortHandler {
+		t.Fatalf("expected re-panic http.ErrAbortHandler, got %v", recovered)
+	}
+
+	snap := metrics.HTTPMetrics()
+	foundReq := false
+	for _, c := range snap.Requests {
+		if c.Group == "/media/v1" && c.Method == http.MethodGet && c.Status == "200" && c.Count == 1 {
+			foundReq = true
+		}
+	}
+	if !foundReq {
+		t.Fatalf("expected aborted request recorded in HTTP counters, got %+v", snap.Requests)
+	}
+	if len(snap.Histograms) != 1 || snap.Histograms[0].Group != "/media/v1" || snap.Histograms[0].Count != 1 {
+		t.Fatalf("expected aborted segment request recorded in histogram, got %+v", snap.Histograms)
+	}
+
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &entry); err != nil {
+		t.Fatalf("unmarshal access log JSON: %v (raw=%s)", err, logBuf.String())
+	}
+	if entry["event"] != "http_access" || entry["level"] != "WARN" || entry["aborted"] != true {
+		t.Fatalf("expected WARN http_access log with aborted=true, got: %+v", entry)
+	}
+	if entry["status"] != float64(200) || entry["bytes"] != float64(len("partial-segment")) || entry["request_id"] != "req-abort-1" {
+		t.Fatalf("unexpected aborted log metadata: %+v", entry)
+	}
+}
+
+func TestObservabilityProxyAwareClientIP(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	metrics := newHTTPMetrics()
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	resolver := newTrustedProxyIPResolver([]string{"127.0.0.1/32", "10.0.0.0/8"})
+	h := wrapObservability(inner, logger, metrics, "/other", resolver)
+
+	// 1. Trusted proxy hop resolves X-Forwarded-For client IP.
+	reqTrusted := httptest.NewRequest(http.MethodGet, "/api/v1/home", nil)
+	reqTrusted.RemoteAddr = "127.0.0.1:50000"
+	reqTrusted.Header.Set("X-Forwarded-For", "203.0.113.42, 10.0.0.2")
+	h.ServeHTTP(httptest.NewRecorder(), reqTrusted)
+
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &entry); err != nil {
+		t.Fatalf("unmarshal trusted log: %v", err)
+	}
+	if entry["remote_addr"] != "203.0.113.42" {
+		t.Fatalf("trusted proxy remote_addr = %v, want 203.0.113.42", entry["remote_addr"])
+	}
+
+	// 2. Untrusted direct peer ignores spoofed X-Forwarded-For.
+	logBuf.Reset()
+	reqUntrusted := httptest.NewRequest(http.MethodGet, "/api/v1/home", nil)
+	reqUntrusted.RemoteAddr = "198.51.100.7:50001"
+	reqUntrusted.Header.Set("X-Forwarded-For", "1.2.3.4")
+	h.ServeHTTP(httptest.NewRecorder(), reqUntrusted)
+
+	entry = nil
+	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &entry); err != nil {
+		t.Fatalf("unmarshal untrusted log: %v", err)
+	}
+	if entry["remote_addr"] != "198.51.100.7" {
+		t.Fatalf("untrusted peer remote_addr = %v, want 198.51.100.7", entry["remote_addr"])
+	}
+}
+
+func TestPprofAuthenticationAndNodeMount(t *testing.T) {
+	ctx := context.Background()
+	node, err := NewNode(Config{
+		NodeID:       "node-pprof-1",
+		LogLevel:     "info",
+		MetricsToken: "pprof-metrics-token-123",
+		TicketSecret: strings.Repeat("p", 32),
+	}, Dependencies{})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer func() { _ = node.Close(ctx) }()
+
+	if _, err := node.Identity().CreateUser(ctx, identity.CreateUserInput{
+		Username: "admin",
+		Password: "admin-password",
+		Role:     identity.RoleAdmin,
+	}); err != nil {
+		t.Fatalf("CreateUser admin: %v", err)
+	}
+	if _, err := node.Identity().CreateUser(ctx, identity.CreateUserInput{
+		Username: "viewer",
+		Password: "viewer-password",
+		Role:     identity.RoleUser,
+	}); err != nil {
+		t.Fatalf("CreateUser viewer: %v", err)
+	}
+	adminTok, _, err := node.Identity().Authenticate(ctx, "admin", "admin-password", "AdminUI", "adm-pprof", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate admin: %v", err)
+	}
+	viewerTok, _, err := node.Identity().Authenticate(ctx, "viewer", "viewer-password", "Web", "usr-pprof", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate viewer: %v", err)
+	}
+
+	doPprof := func(path, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		node.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Unauthenticated and invalid tokens -> 401 Unauthorized.
+	for _, p := range []string{"/admin/v1/debug/pprof/", "/admin/v1/debug/pprof", "/admin/v1/debug/pprof/heap", "/admin/v1/debug/pprof/cmdline"} {
+		if rec := doPprof(p, ""); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s unauthenticated status=%d, want 401", p, rec.Code)
+		}
+		if rec := doPprof(p, "wrong-token"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s wrong token status=%d, want 401", p, rec.Code)
+		}
+	}
+
+	// 2. Non-admin user -> 403 Forbidden.
+	for _, p := range []string{"/admin/v1/debug/pprof/", "/admin/v1/debug/pprof/heap", "/admin/v1/debug/pprof/goroutine?debug=1"} {
+		if rec := doPprof(p, viewerTok); rec.Code != http.StatusForbidden {
+			t.Fatalf("GET %s viewer status=%d, want 403", p, rec.Code)
+		}
+	}
+
+	// 3. Admin bearer token -> 200 OK across index and named profiles.
+	for _, p := range []string{
+		"/admin/v1/debug/pprof/",
+		"/admin/v1/debug/pprof",
+		"/admin/v1/debug/pprof/cmdline",
+		"/admin/v1/debug/pprof/heap",
+		"/admin/v1/debug/pprof/goroutine?debug=1",
+		"/admin/v1/debug/pprof/allocs",
+	} {
+		rec := doPprof(p, adminTok)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s with admin token status=%d body=%s", p, rec.Code, rec.Body.String())
+		}
+		if rec.Body.Len() == 0 {
+			t.Fatalf("GET %s with admin token returned empty body", p)
+		}
+	}
+
+	// 4. Static GOBY_METRICS_TOKEN -> 200 OK.
+	rec := doPprof("/admin/v1/debug/pprof/", "pprof-metrics-token-123")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "goroutine") {
+		t.Fatalf("GET /admin/v1/debug/pprof/ with metrics token status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	recHeap := doPprof("/admin/v1/debug/pprof/heap", "pprof-metrics-token-123")
+	if recHeap.Code != http.StatusOK || recHeap.Body.Len() == 0 {
+		t.Fatalf("GET /admin/v1/debug/pprof/heap with metrics token status=%d len=%d", recHeap.Code, recHeap.Body.Len())
+	}
+}
+
+func TestNodeExtendedOpenMetricsAndEpochResetCounter(t *testing.T) {
+	ctx := context.Background()
+	evBus := bus.NewMemoryBus("node-ext-1")
+	defer func() { _ = evBus.Close() }()
+
+	ring := cluster.NewRing(cluster.RingConfig{
+		SelfURL:  "http://10.0.0.1:8096",
+		PeerURLs: []string{"http://10.0.0.2:8096", "http://10.0.0.3:8096"},
+	})
+	jobQueue := jobs.NewMemoryQueue()
+	if _, _, err := jobQueue.Enqueue(ctx, jobs.EnqueueRequest{
+		Kind:        jobs.KindLibraryScan,
+		ResourceKey: "library:1",
+	}); err != nil {
+		t.Fatalf("Enqueue queued job: %v", err)
+	}
+
+	node, err := NewNode(Config{
+		NodeID:             "node-ext-1",
+		LogLevel:           "info",
+		MetricsToken:       "ext-node-scrape-token",
+		TicketSecret:       strings.Repeat("e", 32),
+		InternalURL:        "http://10.0.0.1:8096",
+		WorkerSharedSecret: strings.Repeat("w", 32),
+	}, Dependencies{
+		Bus:         evBus,
+		ComputeRing: ring,
+		JobQueue:    jobQueue,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer func() { _ = node.Close(ctx) }()
+
+	// Publish a bus epoch reset event and confirm the atomic counter increments.
+	if err := evBus.Publish(ctx, bus.TopicEpochReset, map[string]string{"reason": "test"}); err != nil {
+		t.Fatalf("Publish TopicEpochReset: %v", err)
+	}
+
+	// Wait briefly for in-memory bus async delivery if any.
+	deadline := time.Now().Add(2 * time.Second)
+	for node.busEpochResets.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/v1/metrics", nil)
+	req.Header.Set("Authorization", "Bearer ext-node-scrape-token")
+	rec := httptest.NewRecorder()
+	node.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin/v1/metrics status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	body := rec.Body.String()
+	for _, want := range []string{
+		"goby_segcache_spill_bytes 0\n",
+		"goby_search_ready 0\n",
+		"goby_search_last_seq 0\n",
+		"goby_search_restarts_total 0\n",
+		"goby_cluster_peers_active 3\n",
+		"goby_jobs_queued 1\n",
+		"goby_jobs_running 0\n",
+		"goby_jobs_failed 0\n",
+		"goby_identity_revocation_stale 0\n",
+		"goby_bus_epoch_resets_total 1\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("node metrics output missing %q:\n%s", want, body)
+		}
 	}
 }
