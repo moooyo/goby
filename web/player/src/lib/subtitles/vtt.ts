@@ -10,6 +10,11 @@ export function isVttOrSrtCodec(codec: string | undefined): boolean {
   return c === 'vtt' || c === 'webvtt' || c === 'srt' || c === 'subrip' || c === 'text';
 }
 
+export function isPgsCodec(codec: string | undefined): boolean {
+  const c = (codec ?? '').trim().toLowerCase();
+  return c === 'pgs' || c === 'pgssub' || c === 'hdmv_pgs_subtitle' || c === 'sup';
+}
+
 export function srtToWebVtt(raw: string): string {
   const withoutBom = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
   const normalized = withoutBom.replace(/\r\n?/g, '\n').trim();

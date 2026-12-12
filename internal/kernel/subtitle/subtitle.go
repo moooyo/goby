@@ -375,6 +375,8 @@ func normalizeCodec(raw string) string {
 		return "ssa"
 	case "vtt", "webvtt":
 		return "vtt"
+	case "sup", "pgs", "pgssub", "hdmv_pgs_subtitle":
+		return "pgs"
 	default:
 		return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "."))
 	}
@@ -389,6 +391,8 @@ func ContentType(format string) string {
 		return "application/x-subrip; charset=utf-8"
 	case "ass", "ssa":
 		return "text/x-ssa; charset=utf-8"
+	case "pgs", "sup", "pgssub", "hdmv_pgs_subtitle":
+		return "application/x-pgs"
 	default:
 		return "text/plain; charset=utf-8"
 	}

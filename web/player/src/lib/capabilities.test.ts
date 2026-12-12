@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GobyNativeClient } from '../../../shared/nativeSdk.ts';
 import { buildClientCapability } from './capabilities.ts';
+import {
+  disableClientPGS,
+  resetClientSubtitleCircuitBreakers,
+} from './subtitles/subtitleCapabilities.ts';
 import { resolveAssFontUrls } from './subtitles/vtt.ts';
 
 function canPlay10BitHevcAndAv1(mime: string): string {
@@ -105,4 +109,38 @@ test('resolveAssFontUrls resolves trusted /media/v1/ font URLs, deduplicates, an
     'https://goby.example.com/media/v1/blobs/aaa111?ticket=t1',
     'https://goby.example.com/media/v1/blobs/ccc333?ticket=t2',
   ]);
+});
+
+test('buildClientCapability reflects client_pgs from subtitle capabilities and circuit breaker', () => {
+  resetClientSubtitleCircuitBreakers();
+  const fullSubtitleEnv = {
+    hasWebAssembly: true,
+    hasWorker: true,
+    hasCanvas: true,
+    hasCreateImageBitmap: true,
+    deviceMemory: 8,
+  };
+
+  const capEnabled = buildClientCapability({
+    canPlayType: canPlay10BitHevcAndAv1,
+    supportsMseHls: true,
+    supportsNativeHls: false,
+    subtitleEnv: fullSubtitleEnv,
+  });
+  assert.equal(capEnabled.client_ass, true);
+  assert.equal(capEnabled.client_pgs, true);
+
+  disableClientPGS();
+  try {
+    const capFallback = buildClientCapability({
+      canPlayType: canPlay10BitHevcAndAv1,
+      supportsMseHls: true,
+      supportsNativeHls: false,
+      subtitleEnv: fullSubtitleEnv,
+    });
+    assert.equal(capFallback.client_ass, true);
+    assert.equal(capFallback.client_pgs, false);
+  } finally {
+    resetClientSubtitleCircuitBreakers();
+  }
 });

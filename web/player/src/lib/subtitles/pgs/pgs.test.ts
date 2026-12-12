@@ -1,0 +1,585 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { isPgsCodec } from '../vtt.ts';
+import {
+  decodePgsObjectRgba,
+  findPgsCueAtTime,
+  parsePgsSup,
+  PGS_CLOCK_HZ,
+  PGS_SEG_END,
+  PGS_SEG_ODS,
+  PGS_SEG_PCS,
+  PGS_SEG_PDS,
+  PGS_SEG_WDS,
+} from './parser.ts';
+import { computeVideoContentRect } from './renderer.ts';
+import { decodePgsRle, ycbcrToRgba } from './rle.ts';
+
+function buildSegment(segType: number, pts: number, payload: Uint8Array, dts = 0): Uint8Array {
+  const out = new Uint8Array(13 + payload.length);
+  const view = new DataView(out.buffer);
+  out[0] = 0x50; // 'P'
+  out[1] = 0x47; // 'G'
+  view.setUint32(2, pts >>> 0, false);
+  view.setUint32(6, dts >>> 0, false);
+  out[10] = segType;
+  view.setUint16(11, payload.length, false);
+  out.set(payload, 13);
+  return out;
+}
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((acc, p) => acc + p.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+function buildPcsPayload(opts: {
+  videoWidth: number;
+  videoHeight: number;
+  compositionNumber?: number;
+  compositionState: number;
+  paletteUpdateFlag?: number;
+  paletteId: number;
+  objects: ReadonlyArray<{
+    objectId: number;
+    windowId: number;
+    x: number;
+    y: number;
+    crop?: { x: number; y: number; width: number; height: number };
+  }>;
+}): Uint8Array {
+  let size = 11;
+  for (const obj of opts.objects) {
+    size += obj.crop ? 16 : 8;
+  }
+  const buf = new Uint8Array(size);
+  const view = new DataView(buf.buffer);
+  view.setUint16(0, opts.videoWidth, false);
+  view.setUint16(2, opts.videoHeight, false);
+  buf[4] = 0x10; // frame rate
+  view.setUint16(5, opts.compositionNumber ?? 0, false);
+  buf[7] = opts.compositionState;
+  buf[8] = opts.paletteUpdateFlag ?? 0x00;
+  buf[9] = opts.paletteId;
+  buf[10] = opts.objects.length;
+
+  let cursor = 11;
+  for (const obj of opts.objects) {
+    view.setUint16(cursor, obj.objectId, false);
+    buf[cursor + 2] = obj.windowId;
+    buf[cursor + 3] = obj.crop ? 0x40 : 0x00;
+    view.setUint16(cursor + 4, obj.x, false);
+    view.setUint16(cursor + 6, obj.y, false);
+    cursor += 8;
+    if (obj.crop) {
+      view.setUint16(cursor, obj.crop.x, false);
+      view.setUint16(cursor + 2, obj.crop.y, false);
+      view.setUint16(cursor + 4, obj.crop.width, false);
+      view.setUint16(cursor + 6, obj.crop.height, false);
+      cursor += 8;
+    }
+  }
+  return buf;
+}
+
+function buildWdsPayload(
+  windows: ReadonlyArray<{ id: number; x: number; y: number; width: number; height: number }>,
+): Uint8Array {
+  const buf = new Uint8Array(1 + windows.length * 9);
+  const view = new DataView(buf.buffer);
+  buf[0] = windows.length;
+  let cursor = 1;
+  for (const win of windows) {
+    buf[cursor] = win.id;
+    view.setUint16(cursor + 1, win.x, false);
+    view.setUint16(cursor + 3, win.y, false);
+    view.setUint16(cursor + 5, win.width, false);
+    view.setUint16(cursor + 7, win.height, false);
+    cursor += 9;
+  }
+  return buf;
+}
+
+function buildPdsPayload(
+  paletteId: number,
+  version: number,
+  entries: ReadonlyArray<readonly [number, number, number, number, number]>,
+): Uint8Array {
+  const buf = new Uint8Array(2 + entries.length * 5);
+  buf[0] = paletteId;
+  buf[1] = version;
+  let cursor = 2;
+  for (const [entryId, y, cr, cb, alpha] of entries) {
+    buf[cursor] = entryId;
+    buf[cursor + 1] = y;
+    buf[cursor + 2] = cr;
+    buf[cursor + 3] = cb;
+    buf[cursor + 4] = alpha;
+    cursor += 5;
+  }
+  return buf;
+}
+
+function buildOdsFirstPayload(opts: {
+  objectId: number;
+  version?: number;
+  seqFlag: number;
+  totalRleLen: number;
+  width: number;
+  height: number;
+  rleChunk: Uint8Array;
+}): Uint8Array {
+  const buf = new Uint8Array(11 + opts.rleChunk.length);
+  const view = new DataView(buf.buffer);
+  view.setUint16(0, opts.objectId, false);
+  buf[2] = opts.version ?? 0;
+  buf[3] = opts.seqFlag;
+  const dataLen = opts.totalRleLen + 4;
+  buf[4] = (dataLen >>> 16) & 0xff;
+  buf[5] = (dataLen >>> 8) & 0xff;
+  buf[6] = dataLen & 0xff;
+  view.setUint16(7, opts.width, false);
+  view.setUint16(9, opts.height, false);
+  buf.set(opts.rleChunk, 11);
+  return buf;
+}
+
+function buildOdsContinuationPayload(opts: {
+  objectId: number;
+  version?: number;
+  seqFlag: number;
+  rleChunk: Uint8Array;
+}): Uint8Array {
+  const buf = new Uint8Array(4 + opts.rleChunk.length);
+  const view = new DataView(buf.buffer);
+  view.setUint16(0, opts.objectId, false);
+  buf[2] = opts.version ?? 0;
+  buf[3] = opts.seqFlag;
+  buf.set(opts.rleChunk, 4);
+  return buf;
+}
+
+function pixelAt(rgba: Uint8ClampedArray, width: number, x: number, y: number): number[] {
+  const off = (y * width + x) * 4;
+  return [rgba[off]!, rgba[off + 1]!, rgba[off + 2]!, rgba[off + 3]!];
+}
+
+test('isPgsCodec recognizes PGS codec aliases case-insensitively', () => {
+  assert.equal(isPgsCodec('pgs'), true);
+  assert.equal(isPgsCodec('PGSSUB'), true);
+  assert.equal(isPgsCodec('hdmv_pgs_subtitle'), true);
+  assert.equal(isPgsCodec(' sup '), true);
+  assert.equal(isPgsCodec('ass'), false);
+  assert.equal(isPgsCodec('webvtt'), false);
+  assert.equal(isPgsCodec(undefined), false);
+});
+
+test('ycbcrToRgba converts BT.709 pure white, black, red, and transparent alpha=0 accurately', () => {
+  assert.deepEqual(ycbcrToRgba(235, 128, 128, 255), [255, 255, 255, 255]);
+  assert.deepEqual(ycbcrToRgba(16, 128, 128, 255), [0, 0, 0, 255]);
+
+  const [r, g, b, a] = ycbcrToRgba(63, 240, 102, 255);
+  assert.equal(r, 255);
+  assert.ok(g <= 1, `expected green <= 1 for BT.709 red, got ${g}`);
+  assert.equal(b, 0);
+  assert.equal(a, 255);
+
+  const [, , , transparentA] = ycbcrToRgba(235, 128, 128, 0);
+  assert.equal(transparentA, 0);
+});
+
+test('decodePgsRle decodes all 5 Blu-ray PGS RLE forms and EOL accurately', () => {
+  const palette = new Uint8ClampedArray(256 * 4);
+  // Color 0: semi-transparent blue so we verify color 0 runs actually write palette[0]
+  palette.set([10, 20, 30, 40], 0 * 4);
+  // Color 1: opaque white
+  palette.set([255, 255, 255, 255], 1 * 4);
+  // Color 2: opaque red
+  palette.set([255, 0, 0, 255], 2 * 4);
+  // Color 3: opaque green
+  palette.set([0, 255, 0, 255], 3 * 4);
+
+  // Image 140 x 3:
+  // Row 0:
+  //   - 1 single pixel of color 1 (`0x01`)
+  //   - 3 pixels of color 0 (`0x00 0x03`) -> short color-0 run (0b00xxxxxx)
+  //   - 70 pixels of color 0 (`0x00 0x40 0x46`) -> long color-0 run (0b01xxxxxx nextByte)
+  //   - 4 pixels of color 2 (`0x00 0x84 0x02`) -> short color-C run (0b10xxxxxx color)
+  //   - 62 pixels of color 3 (`0x00 0xC0 0x3E 0x03`) -> long color-C run (0b11xxxxxx nextByte color)
+  //   - EOL (`0x00 0x00`)
+  // Row 1:
+  //   - 130 pixels of color 2 (`0x00 0xC0 0x82 0x02`) -> long color-C run (> 63)
+  //   - EOL (`0x00 0x00`)
+  // Row 2:
+  //   - single pixel of color 3 (`0x03`)
+  const rle = new Uint8Array([
+    0x01,
+    0x00, 0x03,
+    0x00, 0x40, 0x46,
+    0x00, 0x84, 0x02,
+    0x00, 0xc0, 0x3e, 0x03,
+    0x00, 0x00,
+    0x00, 0xc0, 0x82, 0x02,
+    0x00, 0x00,
+    0x03,
+  ]);
+
+  const width = 140;
+  const height = 3;
+  const rgba = decodePgsRle(rle, width, height, palette);
+
+  assert.equal(rgba.length, width * height * 4);
+  // Row 0 checks
+  assert.deepEqual(pixelAt(rgba, width, 0, 0), [255, 255, 255, 255]);
+  assert.deepEqual(pixelAt(rgba, width, 1, 0), [10, 20, 30, 40]);
+  assert.deepEqual(pixelAt(rgba, width, 3, 0), [10, 20, 30, 40]);
+  assert.deepEqual(pixelAt(rgba, width, 4, 0), [10, 20, 30, 40]);
+  assert.deepEqual(pixelAt(rgba, width, 73, 0), [10, 20, 30, 40]);
+  assert.deepEqual(pixelAt(rgba, width, 74, 0), [255, 0, 0, 255]);
+  assert.deepEqual(pixelAt(rgba, width, 77, 0), [255, 0, 0, 255]);
+  assert.deepEqual(pixelAt(rgba, width, 78, 0), [0, 255, 0, 255]);
+  assert.deepEqual(pixelAt(rgba, width, 139, 0), [0, 255, 0, 255]);
+
+  // Row 1 checks
+  assert.deepEqual(pixelAt(rgba, width, 0, 1), [255, 0, 0, 255]);
+  assert.deepEqual(pixelAt(rgba, width, 129, 1), [255, 0, 0, 255]);
+  assert.deepEqual(pixelAt(rgba, width, 130, 1), [0, 0, 0, 0]); // unwritten remainder
+
+  // Row 2 checks
+  assert.deepEqual(pixelAt(rgba, width, 0, 2), [0, 255, 0, 255]);
+  assert.deepEqual(pixelAt(rgba, width, 1, 2), [0, 0, 0, 0]);
+});
+
+test('decodePgsRle is bounds-safe on truncated, overflowing, and zero-sized inputs', () => {
+  const palette = new Uint8ClampedArray(256 * 4);
+  palette.set([255, 255, 255, 255], 1 * 4);
+
+  // Zero dimensions
+  assert.equal(decodePgsRle(new Uint8Array([0x01]), 0, 10, palette).length, 0);
+  assert.equal(decodePgsRle(new Uint8Array([0x01]), 10, -1, palette).length, 0);
+
+  // Truncated after 0x00, 0x40, 0x80, 0xC0
+  for (const truncated of [
+    new Uint8Array([0x00]),
+    new Uint8Array([0x00, 0x41]),
+    new Uint8Array([0x00, 0x85]),
+    new Uint8Array([0x00, 0xc1]),
+    new Uint8Array([0x00, 0xc1, 0x05]),
+  ]) {
+    const out = decodePgsRle(truncated, 4, 2, palette);
+    assert.equal(out.length, 4 * 2 * 4);
+  }
+
+  // Run exceeding row width and extra rows exceeding height
+  const overflow = new Uint8Array([
+    0x00, 0x90, 0x01, // 16 pixels into 4px-wide row
+    0x00, 0x00,       // row 1
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, // 6 pixels into 4px-wide row
+    0x00, 0x00,       // row 2 (out of bounds for height=2)
+    0x01,
+  ]);
+  const out = decodePgsRle(overflow, 4, 2, palette);
+  assert.equal(out.length, 32);
+  assert.deepEqual(pixelAt(out, 4, 3, 0), [255, 255, 255, 255]);
+  assert.deepEqual(pixelAt(out, 4, 3, 1), [255, 255, 255, 255]);
+});
+
+test('parsePgsSup parses Epoch Start, WDS, PDS, single & multi-fragment ODS, cropped PCS, END, and clear cues', () => {
+  // Cue 1 at t = 2.0s (PTS = 180000): Epoch Start, single-fragment ODS, cropped PCS
+  const pts1 = 2 * PGS_CLOCK_HZ;
+  const rleObj1 = new Uint8Array([
+    0x01, 0x01, 0x00, 0x00, // row 0: white, white
+    0x02, 0x02, 0x00, 0x00, // row 1: red, red
+  ]);
+
+  const cue1 = concatBytes(
+    buildSegment(
+      PGS_SEG_PCS,
+      pts1,
+      buildPcsPayload({
+        videoWidth: 1920,
+        videoHeight: 1080,
+        compositionNumber: 1,
+        compositionState: 0x80, // Epoch Start
+        paletteId: 0,
+        objects: [
+          {
+            objectId: 10,
+            windowId: 0,
+            x: 400,
+            y: 900,
+            crop: { x: 1, y: 0, width: 1, height: 2 },
+          },
+        ],
+      }),
+    ),
+    buildSegment(
+      PGS_SEG_WDS,
+      pts1,
+      buildWdsPayload([{ id: 0, x: 350, y: 880, width: 1200, height: 150 }]),
+    ),
+    buildSegment(
+      PGS_SEG_PDS,
+      pts1,
+      buildPdsPayload(0, 0, [
+        [0, 16, 128, 128, 0],     // transparent
+        [1, 235, 128, 128, 255],  // white
+        [2, 63, 240, 102, 255],   // red
+      ]),
+    ),
+    buildSegment(
+      PGS_SEG_ODS,
+      pts1,
+      buildOdsFirstPayload({
+        objectId: 10,
+        seqFlag: 0xc0, // single fragment
+        totalRleLen: rleObj1.length,
+        width: 2,
+        height: 2,
+        rleChunk: rleObj1,
+      }),
+    ),
+    buildSegment(PGS_SEG_END, pts1, new Uint8Array(0)),
+  );
+
+  // Cue 2 at t = 5.0s: Clear screen (empty composition objects)
+  const pts2 = 5 * PGS_CLOCK_HZ;
+  const cue2 = concatBytes(
+    buildSegment(
+      PGS_SEG_PCS,
+      pts2,
+      buildPcsPayload({
+        videoWidth: 1920,
+        videoHeight: 1080,
+        compositionNumber: 2,
+        compositionState: 0x00, // Normal
+        paletteId: 0,
+        objects: [],
+      }),
+    ),
+    buildSegment(PGS_SEG_END, pts2, new Uint8Array(0)),
+  );
+
+  // Cue 3 at t = 8.5s: New Epoch Start + 3-fragment multi-ODS object (0x80 -> 0x00 -> 0x40)
+  const pts3 = Math.round(8.5 * PGS_CLOCK_HZ);
+  const fullRleObj3 = new Uint8Array([
+    0x00, 0x84, 0x01, // 4 pixels of color 1 (white)
+    0x00, 0x00,       // EOL
+    0x00, 0x84, 0x01, // 4 pixels of color 1
+    0x00, 0x00,       // EOL
+  ]);
+  const frag1 = fullRleObj3.subarray(0, 3);
+  const frag2 = fullRleObj3.subarray(3, 6);
+  const frag3 = fullRleObj3.subarray(6);
+
+  const cue3 = concatBytes(
+    buildSegment(
+      PGS_SEG_PCS,
+      pts3,
+      buildPcsPayload({
+        videoWidth: 1920,
+        videoHeight: 1080,
+        compositionNumber: 3,
+        compositionState: 0x80, // Epoch Start resets object 10 from epoch 1
+        paletteId: 1,
+        objects: [
+          { objectId: 10, windowId: 0, x: 0, y: 0 }, // must NOT exist anymore after Epoch Start!
+          { objectId: 20, windowId: 1, x: 500, y: 920 },
+        ],
+      }),
+    ),
+    buildSegment(
+      PGS_SEG_PDS,
+      pts3,
+      buildPdsPayload(1, 0, [[1, 235, 128, 128, 200]]),
+    ),
+    buildSegment(
+      PGS_SEG_ODS,
+      pts3,
+      buildOdsFirstPayload({
+        objectId: 20,
+        seqFlag: 0x80, // first fragment
+        totalRleLen: fullRleObj3.length,
+        width: 4,
+        height: 2,
+        rleChunk: frag1,
+      }),
+    ),
+    buildSegment(
+      PGS_SEG_ODS,
+      pts3,
+      buildOdsContinuationPayload({
+        objectId: 20,
+        seqFlag: 0x00, // middle fragment
+        rleChunk: frag2,
+      }),
+    ),
+    buildSegment(
+      PGS_SEG_ODS,
+      pts3,
+      buildOdsContinuationPayload({
+        objectId: 20,
+        seqFlag: 0x40, // last fragment
+        rleChunk: frag3,
+      }),
+    ),
+    buildSegment(PGS_SEG_END, pts3, new Uint8Array(0)),
+  );
+
+  // Append a truncated trailing segment header to verify graceful handling
+  const truncatedTail = new Uint8Array([0x50, 0x47, 0x00, 0x01]);
+  const supBytes = concatBytes(cue1, cue2, cue3, truncatedTail);
+
+  const track = parsePgsSup(supBytes);
+  assert.equal(track.cues.length, 3);
+
+  // Verify Cue 1
+  const c1 = track.cues[0]!;
+  assert.equal(c1.startSec, 2.0);
+  assert.equal(c1.videoWidth, 1920);
+  assert.equal(c1.videoHeight, 1080);
+  assert.equal(c1.objects.length, 1);
+  const obj1 = c1.objects[0]!;
+  assert.equal(obj1.objectId, 10);
+  assert.equal(obj1.x, 400);
+  assert.equal(obj1.y, 900);
+  assert.equal(obj1.width, 2);
+  assert.equal(obj1.height, 2);
+  assert.deepEqual(obj1.crop, { x: 1, y: 0, width: 1, height: 2 });
+  assert.deepEqual(obj1.window, { id: 0, x: 350, y: 880, width: 1200, height: 150 });
+  const rgba1 = decodePgsObjectRgba(obj1);
+  assert.deepEqual(pixelAt(rgba1, 2, 0, 0), [255, 255, 255, 255]);
+  assert.deepEqual(pixelAt(rgba1, 2, 1, 1)[0], 255); // red R=255
+  assert.deepEqual(pixelAt(rgba1, 2, 1, 1)[2], 0);   // red B=0
+
+  // Verify Cue 2 (clear cue)
+  const c2 = track.cues[1]!;
+  assert.equal(c2.startSec, 5.0);
+  assert.equal(c2.objects.length, 0);
+
+  // Verify Cue 3 (Epoch Start cleared object 10; multi-fragment object 20 reassembled)
+  const c3 = track.cues[2]!;
+  assert.equal(c3.startSec, 8.5);
+  assert.equal(c3.objects.length, 1);
+  const obj3 = c3.objects[0]!;
+  assert.equal(obj3.objectId, 20);
+  assert.equal(obj3.width, 4);
+  assert.equal(obj3.height, 2);
+  const rgba3 = decodePgsObjectRgba(obj3);
+  assert.deepEqual(pixelAt(rgba3, 4, 0, 0), [255, 255, 255, 200]);
+  assert.deepEqual(pixelAt(rgba3, 4, 3, 1), [255, 255, 255, 200]);
+
+  // Verify findPgsCueAtTime binary search across boundaries, clear cues, and backward seeks
+  assert.equal(findPgsCueAtTime(track, 0), null);
+  assert.equal(findPgsCueAtTime(track, 1.999), null);
+  assert.equal(findPgsCueAtTime(track, 2.0), c1);
+  assert.equal(findPgsCueAtTime(track, 3.5), c1);
+  assert.equal(findPgsCueAtTime(track, 5.0), c2);
+  assert.equal(findPgsCueAtTime(track, 7.9), c2);
+  assert.equal(findPgsCueAtTime(track, 8.5), c3);
+  assert.equal(findPgsCueAtTime(track, 999), c3);
+  // Backward seek
+  assert.equal(findPgsCueAtTime(track, 2.5), c1);
+  assert.equal(findPgsCueAtTime(track, 0.5), null);
+});
+
+test('parsePgsSup preserves immutable palette snapshots across palette-only fade updates', () => {
+  const pts1 = 1 * PGS_CLOCK_HZ;
+  const pts2 = 2 * PGS_CLOCK_HZ;
+  const rle = new Uint8Array([0x01, 0x00, 0x00]);
+
+  const sup = concatBytes(
+    // Initial cue: opaque white
+    buildSegment(
+      PGS_SEG_PCS,
+      pts1,
+      buildPcsPayload({
+        videoWidth: 1920,
+        videoHeight: 1080,
+        compositionState: 0x80,
+        paletteId: 0,
+        objects: [{ objectId: 1, windowId: 0, x: 100, y: 100 }],
+      }),
+    ),
+    buildSegment(PGS_SEG_PDS, pts1, buildPdsPayload(0, 0, [[1, 235, 128, 128, 255]])),
+    buildSegment(
+      PGS_SEG_ODS,
+      pts1,
+      buildOdsFirstPayload({
+        objectId: 1,
+        seqFlag: 0xc0,
+        totalRleLen: rle.length,
+        width: 1,
+        height: 1,
+        rleChunk: rle,
+      }),
+    ),
+    buildSegment(PGS_SEG_END, pts1, new Uint8Array(0)),
+
+    // Palette-only fade update (paletteUpdateFlag = 0x80, objects = [])
+    buildSegment(
+      PGS_SEG_PCS,
+      pts2,
+      buildPcsPayload({
+        videoWidth: 1920,
+        videoHeight: 1080,
+        compositionState: 0x00,
+        paletteUpdateFlag: 0x80,
+        paletteId: 0,
+        objects: [],
+      }),
+    ),
+    buildSegment(PGS_SEG_PDS, pts2, buildPdsPayload(0, 1, [[1, 235, 128, 128, 64]])),
+    buildSegment(PGS_SEG_END, pts2, new Uint8Array(0)),
+  );
+
+  const track = parsePgsSup(sup);
+  assert.equal(track.cues.length, 2);
+  assert.equal(track.cues[0]!.objects.length, 1);
+  assert.equal(track.cues[1]!.objects.length, 1);
+  // Cue 0 must retain original alpha=255 while Cue 1 gets updated alpha=64
+  assert.deepEqual(Array.from(decodePgsObjectRgba(track.cues[0]!.objects[0]!)), [255, 255, 255, 255]);
+  assert.deepEqual(Array.from(decodePgsObjectRgba(track.cues[1]!.objects[0]!)), [255, 255, 255, 64]);
+});
+
+test('parsePgsSup rejects invalid magic and handles empty buffer', () => {
+  assert.deepEqual(parsePgsSup(new Uint8Array(0)), { cues: [] });
+  assert.throws(
+    () => parsePgsSup(new TextEncoder().encode('<html>404</html>')),
+    /Invalid PGS \.sup header magic/,
+  );
+});
+
+test('computeVideoContentRect handles letterboxing, pillarboxing, and canvas offset', () => {
+  // 16:9 video in a 1000x1000 square box -> letterboxed (1000x562.5 centered vertically)
+  const letterbox = computeVideoContentRect({
+    videoBoxWidth: 1000,
+    videoBoxHeight: 1000,
+    intrinsicWidth: 1920,
+    intrinsicHeight: 1080,
+  });
+  assert.equal(letterbox.x, 0);
+  assert.equal(letterbox.width, 1000);
+  assert.ok(Math.abs(letterbox.height - 562.5) < 0.01);
+  assert.ok(Math.abs(letterbox.y - 218.75) < 0.01);
+
+  // 4:3 video in a 1920x1080 box with offset -> pillarboxed (1440x1080 centered horizontally)
+  const pillarbox = computeVideoContentRect({
+    videoBoxWidth: 1920,
+    videoBoxHeight: 1080,
+    intrinsicWidth: 1440,
+    intrinsicHeight: 1080,
+    offsetX: 10,
+    offsetY: 20,
+  });
+  assert.equal(pillarbox.width, 1440);
+  assert.equal(pillarbox.height, 1080);
+  assert.equal(pillarbox.x, 250);
+  assert.equal(pillarbox.y, 20);
+});

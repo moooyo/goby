@@ -44,11 +44,20 @@ import {
   shouldShowUpNext,
 } from '../lib/upNext.ts';
 import { loadJassubRuntime, type JassubInstanceLike } from '../lib/subtitles/ass/jassubRuntime.ts';
+import { PgsCanvasRenderer } from '../lib/subtitles/pgs/renderer.ts';
 import {
+  canRenderClientPGS,
   detectSubtitleCapabilities,
   disableClientASS,
+  disableClientPGS,
 } from '../lib/subtitles/subtitleCapabilities.ts';
-import { isAssCodec, isVttOrSrtCodec, resolveAssFontUrls, srtToWebVtt } from '../lib/subtitles/vtt.ts';
+import {
+  isAssCodec,
+  isPgsCodec,
+  isVttOrSrtCodec,
+  resolveAssFontUrls,
+  srtToWebVtt,
+} from '../lib/subtitles/vtt.ts';
 import { Icon } from '../components/Icons';
 
 const HEARTBEAT_INTERVAL_MS = 8_000;
@@ -79,6 +88,7 @@ export function PlayerPage({
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const assCanvasRef = useRef<HTMLCanvasElement>(null);
+  const pgsCanvasRef = useRef<HTMLCanvasElement>(null);
   const scrubberTrackRef = useRef<HTMLDivElement>(null);
 
   const [item, setItem] = useState<ItemDetail | null>(null);
@@ -447,10 +457,11 @@ export function PlayerPage({
     };
   }, [session]);
 
-  // External subtitles: ASS via bundled jassub WASM canvas OR VTT/SRT via <track>.
+  // External subtitles: ASS via bundled jassub WASM canvas, PGS via Canvas bitmap renderer, OR VTT/SRT via <track>.
   useEffect(() => {
     const video = videoRef.current;
     const canvas = assCanvasRef.current;
+    const pgsCanvas = pgsCanvasRef.current;
     if (!video || !session) return;
 
     const track: SubtitleTrackDTO | undefined =
@@ -473,6 +484,7 @@ export function PlayerPage({
 
     const controller = new AbortController();
     let jassubInstance: JassubInstanceLike | null = null;
+    let pgsRenderer: PgsCanvasRenderer | null = null;
     let createdBlobUrl = '';
 
     if (isAssCodec(track.codec)) {
@@ -520,6 +532,27 @@ export function PlayerPage({
           setRenegotiateNonce((n) => n + 1);
         }
       })();
+    } else if (isPgsCodec(track.codec)) {
+      setVttBlobUrl('');
+      if (pgsCanvas && canRenderClientPGS()) {
+        const renderer = new PgsCanvasRenderer({
+          video,
+          canvas: pgsCanvas,
+          url: resolvedSubUrl,
+        });
+        pgsRenderer = renderer;
+        void renderer.load().catch((err) => {
+          if (controller.signal.aborted) return;
+          disableClientPGS();
+          onNotify(
+            err instanceof Error
+              ? `Client PGS subtitle fallback: ${err.message}`
+              : 'Client PGS subtitle failed; switching to server fallback.',
+          );
+          resumeTargetMsRef.current = latestPosMsRef.current;
+          setRenegotiateNonce((n) => n + 1);
+        });
+      }
     } else if (isVttOrSrtCodec(track.codec)) {
       void (async () => {
         try {
@@ -544,6 +577,9 @@ export function PlayerPage({
       controller.abort();
       if (jassubInstance) {
         void jassubInstance.destroy().catch(() => undefined);
+      }
+      if (pgsRenderer) {
+        pgsRenderer.dispose();
       }
       if (createdBlobUrl) {
         URL.revokeObjectURL(createdBlobUrl);
@@ -770,11 +806,12 @@ export function PlayerPage({
     (nextIdx: number) => {
       subPreferenceTouchedRef.current = true;
       setSelectedSubIdx(nextIdx);
-      const clientAssEnabled = detectSubtitleCapabilities().ass;
+      const subCaps = detectSubtitleCapabilities();
       const decision = resolveSubtitleSwitchAction({
         nextIdx,
         session,
-        clientAssEnabled,
+        clientAssEnabled: subCaps.ass,
+        clientPgsEnabled: subCaps.pgs,
       });
       if (decision.mode === 'renegotiate') {
         resumeTargetMsRef.current = latestPosMsRef.current;
@@ -1145,6 +1182,7 @@ export function PlayerPage({
         </video>
 
         <canvas ref={assCanvasRef} className="player-ass-canvas" aria-hidden="true" />
+        <canvas ref={pgsCanvasRef} className="player-ass-canvas" aria-hidden="true" />
 
         {loading && (
           <div className="player-overlay">

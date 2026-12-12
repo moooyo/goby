@@ -60,6 +60,7 @@ var (
 		".ass": "ass",
 		".ssa": "ssa",
 		".vtt": "webvtt",
+		".sup": "pgs",
 	}
 
 	artworkSidecarExtensions = map[string]struct{}{

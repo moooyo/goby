@@ -162,10 +162,18 @@ test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in
     is_forced: false,
     is_external: false,
   };
+  const subPgsNoUrl: SubtitleTrackDTO = {
+    index: 6,
+    codec: 'pgs',
+    language: 'jpn',
+    is_default: false,
+    is_forced: false,
+    is_external: false,
+  };
 
   const extSession = makeSession({
     subtitle_delivery: 'external',
-    subtitle_tracks: [subVtt, subAss, subPgs, subNoUrl],
+    subtitle_tracks: [subVtt, subAss, subPgs, subNoUrl, subPgsNoUrl],
   });
 
   assert.deepEqual(
@@ -181,6 +189,24 @@ test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in
     { mode: 'renegotiate', reason: 'server_burn_in' },
   );
   assert.deepEqual(
+    resolveSubtitleSwitchAction({
+      nextIdx: 4,
+      session: extSession,
+      clientAssEnabled: true,
+      clientPgsEnabled: true,
+    }),
+    { mode: 'client' },
+  );
+  assert.deepEqual(
+    resolveSubtitleSwitchAction({
+      nextIdx: 4,
+      session: extSession,
+      clientAssEnabled: true,
+      clientPgsEnabled: false,
+    }),
+    { mode: 'renegotiate', reason: 'server_burn_in' },
+  );
+  assert.deepEqual(
     resolveSubtitleSwitchAction({ nextIdx: 4, session: extSession, clientAssEnabled: true }),
     { mode: 'renegotiate', reason: 'server_burn_in' },
   );
@@ -189,11 +215,20 @@ test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in
     { mode: 'renegotiate', reason: 'missing_external_url' },
   );
   assert.deepEqual(
+    resolveSubtitleSwitchAction({
+      nextIdx: 6,
+      session: extSession,
+      clientAssEnabled: true,
+      clientPgsEnabled: true,
+    }),
+    { mode: 'renegotiate', reason: 'missing_external_url' },
+  );
+  assert.deepEqual(
     resolveSubtitleSwitchAction({ nextIdx: -1, session: extSession, clientAssEnabled: true }),
     { mode: 'off' },
   );
 
-  // Leaving burn-in must renegotiate whether turning off or switching to an external VTT track.
+  // Leaving burn-in must renegotiate whether turning off or switching to an external VTT/PGS track.
   const burnSession = makeSession({
     subtitle_delivery: 'burn_in',
     selected_sub_idx: 4,
@@ -205,6 +240,15 @@ test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in
   );
   assert.deepEqual(
     resolveSubtitleSwitchAction({ nextIdx: 2, session: burnSession, clientAssEnabled: true }),
+    { mode: 'renegotiate', reason: 'disable_burn_in' },
+  );
+  assert.deepEqual(
+    resolveSubtitleSwitchAction({
+      nextIdx: 4,
+      session: burnSession,
+      clientAssEnabled: true,
+      clientPgsEnabled: true,
+    }),
     { mode: 'renegotiate', reason: 'disable_burn_in' },
   );
 });

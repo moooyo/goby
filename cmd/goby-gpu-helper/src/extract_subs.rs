@@ -19,8 +19,9 @@ pub const RECORD_KIND_SUBTITLE: u8 = 1;
 /// Binary stream record kind for an embedded font / container attachment payload.
 pub const RECORD_KIND_ATTACHMENT: u8 = 2;
 
-/// Hard per-subtitle-stream memory cap (16 MiB) to prevent OOM on malformed inputs.
-const MAX_SUBTITLE_STREAM_BYTES: usize = 16 * 1024 * 1024;
+/// Hard per-subtitle-stream memory cap (32 MiB) to accommodate full-length
+/// Blu-ray PGS bitmap tracks while preventing OOM on malformed inputs.
+const MAX_SUBTITLE_STREAM_BYTES: usize = 32 * 1024 * 1024;
 
 /// Hard per-attachment memory cap (32 MiB) matching Goby's Go-side attachment limit.
 const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
@@ -66,6 +67,7 @@ enum SubFormat {
     Ssa,
     Srt,
     WebVtt,
+    Pgs,
 }
 
 impl SubFormat {
@@ -78,6 +80,7 @@ impl SubFormat {
             | ffi::AV_CODEC_ID_SRT
             | ffi::AV_CODEC_ID_TEXT
             | ffi::AV_CODEC_ID_MOV_TEXT => Some(SubFormat::Srt),
+            ffi::AV_CODEC_ID_HDMV_PGS_SUBTITLE => Some(SubFormat::Pgs),
             _ => None,
         }
     }
@@ -88,6 +91,7 @@ impl SubFormat {
             SubFormat::Ssa => "ssa",
             SubFormat::Srt => "subrip",
             SubFormat::WebVtt => "webvtt",
+            SubFormat::Pgs => "pgs",
         }
     }
 }
@@ -128,7 +132,7 @@ impl SubTrackCollector {
             SubFormat::WebVtt => {
                 buf.extend_from_slice(b"WEBVTT\n\n");
             }
-            SubFormat::Srt => {}
+            SubFormat::Srt | SubFormat::Pgs => {}
         }
         Self {
             stream_index,
@@ -199,7 +203,49 @@ impl SubTrackCollector {
                 );
                 self.append_bytes(cue.as_bytes());
             }
+            SubFormat::Pgs => {}
         }
+    }
+
+    /// Frames one container PGS packet (MKV/M2TS/MP4) into standard Blu-ray
+    /// `.sup` segments (`"PG"` + 4B BE 90 kHz PTS + 4B BE 90 kHz DTS +
+    /// `[1B type][2B BE len][payload]`). Packets that are already `.sup`-framed
+    /// are passed through verbatim.
+    fn push_pgs_packet(&mut self, raw: &[u8], pts_90k: u32, dts_90k: u32) {
+        if self.capped || raw.is_empty() {
+            return;
+        }
+        if is_already_sup_framed(raw) {
+            self.append_bytes(raw);
+            return;
+        }
+        let mut framed = Vec::with_capacity(raw.len() + 32);
+        append_sup_segments(&mut framed, raw, pts_90k, dts_90k);
+        self.append_bytes(&framed);
+    }
+}
+
+fn is_already_sup_framed(raw: &[u8]) -> bool {
+    if raw.len() < 13 || &raw[0..2] != b"PG" {
+        return false;
+    }
+    let seg_len = u16::from_be_bytes([raw[11], raw[12]]) as usize;
+    13 + seg_len <= raw.len()
+}
+
+pub fn append_sup_segments(out: &mut Vec<u8>, raw: &[u8], pts_90k: u32, dts_90k: u32) {
+    let mut pos = 0usize;
+    while pos + 3 <= raw.len() {
+        let seg_len = u16::from_be_bytes([raw[pos + 1], raw[pos + 2]]) as usize;
+        let end = pos + 3 + seg_len;
+        if end > raw.len() {
+            break;
+        }
+        out.extend_from_slice(b"PG");
+        out.extend_from_slice(&pts_90k.to_be_bytes());
+        out.extend_from_slice(&dts_90k.to_be_bytes());
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end;
     }
 }
 
@@ -521,6 +567,7 @@ pub fn run_extract_subs(
         };
         let nopts = av_nopts();
         let ms_tb = rational(1, 1000);
+        let tb_90k = rational(1, 90_000);
 
         loop {
             if cancel.is_canceled_or_shutdown() {
@@ -548,6 +595,7 @@ pub fn run_extract_subs(
                     (p.data, p.size, p.pts, p.dts, p.duration)
                 };
                 if !data_ptr.is_null() && data_size > 0 {
+                    let raw = unsafe { std::slice::from_raw_parts(data_ptr, data_size as usize) };
                     let raw_ts = if pts != nopts {
                         pts
                     } else if dts != nopts {
@@ -555,19 +603,33 @@ pub fn run_extract_subs(
                     } else {
                         0
                     };
-                    let start_ms = if col.time_base.den > 0 {
-                        unsafe { ffi::av_rescale_q(raw_ts, col.time_base, ms_tb) }.max(0)
+                    if col.format == SubFormat::Pgs {
+                        let pts_90k = if col.time_base.den > 0 {
+                            unsafe { ffi::av_rescale_q(raw_ts, col.time_base, tb_90k) }.max(0) as u32
+                        } else {
+                            0
+                        };
+                        let raw_dts = if dts != nopts { dts } else { raw_ts };
+                        let dts_90k = if col.time_base.den > 0 {
+                            unsafe { ffi::av_rescale_q(raw_dts, col.time_base, tb_90k) }.max(0) as u32
+                        } else {
+                            pts_90k
+                        };
+                        col.push_pgs_packet(raw, pts_90k, dts_90k);
                     } else {
-                        0
-                    };
-                    let dur_ms = if dur > 0 && col.time_base.den > 0 {
-                        unsafe { ffi::av_rescale_q(dur, col.time_base, ms_tb) }.max(1)
-                    } else {
-                        DEFAULT_CUE_DURATION_MS
-                    };
-                    let end_ms = start_ms.saturating_add(dur_ms);
-                    let raw = unsafe { std::slice::from_raw_parts(data_ptr, data_size as usize) };
-                    col.push_packet(raw, start_ms, end_ms);
+                        let start_ms = if col.time_base.den > 0 {
+                            unsafe { ffi::av_rescale_q(raw_ts, col.time_base, ms_tb) }.max(0)
+                        } else {
+                            0
+                        };
+                        let dur_ms = if dur > 0 && col.time_base.den > 0 {
+                            unsafe { ffi::av_rescale_q(dur, col.time_base, ms_tb) }.max(1)
+                        } else {
+                            DEFAULT_CUE_DURATION_MS
+                        };
+                        let end_ms = start_ms.saturating_add(dur_ms);
+                        col.push_packet(raw, start_ms, end_ms);
+                    }
                 }
             }
             pkt.unref();
@@ -674,5 +736,24 @@ mod tests {
         expected.extend_from_slice(b"[Script Info]\n");
 
         assert_eq!(buf, expected);
+    }
+
+    #[test]
+    fn pgs_packet_framing_produces_valid_sup_segments() {
+        // Two back-to-back MKV PGS segments: PDS (0x14, len 2) + END (0x80, len 0).
+        let raw = [0x14u8, 0x00, 0x02, 0x01, 0x00, 0x80, 0x00, 0x00];
+        let mut out = Vec::new();
+        append_sup_segments(&mut out, &raw, 90_000, 89_500);
+
+        // Segment 1: "PG" + pts(90000) + dts(89500) + [0x14, 0x00, 0x02, 0x01, 0x00] (15 bytes)
+        // Segment 2: "PG" + pts(90000) + dts(89500) + [0x80, 0x00, 0x00] (13 bytes)
+        assert_eq!(out.len(), 28);
+        assert_eq!(&out[0..2], b"PG");
+        assert_eq!(u32::from_be_bytes([out[2], out[3], out[4], out[5]]), 90_000);
+        assert_eq!(u32::from_be_bytes([out[6], out[7], out[8], out[9]]), 89_500);
+        assert_eq!(out[10], 0x14);
+        assert_eq!(&out[15..17], b"PG");
+        assert_eq!(out[25], 0x80);
+        assert!(is_already_sup_framed(&out));
     }
 }

@@ -167,7 +167,7 @@ export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapab
     supports_dv: false,
     supports_10bit: supports10Bit,
     client_ass: subCaps.ass,
-    client_pgs: false,
+    client_pgs: subCaps.pgs,
     client_vtt: true,
     prefer_cmaf_hls: supportsMseHls || supportsNativeHls,
   };
