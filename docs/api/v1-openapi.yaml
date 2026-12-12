@@ -501,6 +501,45 @@ paths:
           description: Full media stream
         '206':
           description: Partial byte range
+  /media/v1/assets/{assetId}/stream:
+    get:
+      operationId: serveNativeMediaFrameStream
+      summary: Native mediaframe.v1 progressive 32-byte framed CMAF stream for MSE and ManagedMediaSource
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: tier
+          in: query
+          schema:
+            type: string
+            enum: [remux, hybrid, transcode]
+        - name: track
+          in: query
+          schema:
+            type: string
+        - name: profile
+          in: query
+          schema:
+            type: string
+        - name: from_ms
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: epoch
+          in: query
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Binary application/vnd.goby.mediaframe.v1 stream
   /media/v1/assets/{assetId}/remux/master.m3u8:
     get:
       operationId: serveRemuxMaster
@@ -1443,6 +1482,29 @@ components:
           enum: [direct_play, cmaf_remux, demuxed_hybrid, window_transcode]
         stream_url:
           type: string
+        native_stream:
+          type: object
+          properties:
+            duration_ms:
+              type: integer
+              format: int64
+            grid_duration_ms:
+              type: integer
+              format: int64
+            video:
+              type: object
+              properties:
+                codec:
+                  type: string
+                stream_url_template:
+                  type: string
+            audio:
+              type: object
+              properties:
+                codec:
+                  type: string
+                stream_url_template:
+                  type: string
         expires_at_unix_ms:
           type: integer
           format: int64

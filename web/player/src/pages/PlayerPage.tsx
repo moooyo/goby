@@ -21,6 +21,10 @@ import {
   ScrubCommitTracker,
 } from '../lib/playbackTuning.ts';
 import {
+  NativeMediaFramePlayer,
+  detectNativeMseEngine,
+} from '../lib/mediaframe/msePlayer.ts';
+import {
   formatEpisodeCode,
   formatSubtitleLabel,
   formatTierLabel,
@@ -327,12 +331,13 @@ export function PlayerPage({
     })();
   }, [session]);
 
-  // Attach Direct Play or hls.js CMAF media stream to <video>.
+  // Attach Direct Play, native mediaframe.v1 MSE/ManagedMediaSource, or hls.js CMAF stream to <video>.
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !session) return;
 
     let hls: Hls | null = null;
+    let nativePlayer: NativeMediaFramePlayer | null = null;
     let mediaRecoveryCount = 0;
     const startSec = msToSeconds(session.position_ms);
 
@@ -365,79 +370,112 @@ export function PlayerPage({
       video.playbackRate = playbackRateRef.current;
     };
 
-    if (useHls && Hls.isSupported()) {
-      hls = new Hls(buildLowLatencyHlsConfig(startSec, Hls.DefaultConfig.streamController));
-      hlsRef.current = hls;
-      // hls.js v1.7 parses av1C into bare 4CC "av01" on muxed fMP4 tracks, which
-      // Chromium MSE rejects unless qualified with the manifest's RFC 6381 codec.
-      const hlsInstance = hls;
-      const origTrigger = hlsInstance.trigger.bind(hlsInstance);
-      hlsInstance.trigger = ((event: string, data: unknown) => {
-        if (event === Hls.Events.BUFFER_CODECS && data && typeof data === 'object') {
-          const tracks = data as Record<string, { codec?: string; levelCodec?: string } | undefined>;
-          const av = tracks.audiovideo;
-          if (av) {
-            const lvl = hlsInstance.levels[hlsInstance.currentLevel >= 0 ? hlsInstance.currentLevel : 0];
-            const qualified = lvl?.videoCodec && lvl.videoCodec.startsWith('av01.') ? lvl.videoCodec : 'av01.0.04M.08';
-            if (av.codec && /(?:^|,)av01(?:,|$)/.test(av.codec)) {
-              av.codec = av.codec.replace(/(^|,)av01(?=,|$)/, `$1${qualified}`);
-            }
-            if (av.levelCodec && /(?:^|,)av01(?:,|$)/.test(av.levelCodec)) {
-              av.levelCodec = av.levelCodec.replace(/(^|,)av01(?=,|$)/, `$1${qualified}`);
+    const attachLegacyHlsOrDirect = () => {
+      if (useHls && Hls.isSupported()) {
+        hls = new Hls(buildLowLatencyHlsConfig(startSec, Hls.DefaultConfig.streamController));
+        hlsRef.current = hls;
+        // hls.js v1.7 parses av1C into bare 4CC "av01" on muxed fMP4 tracks, which
+        // Chromium MSE rejects unless qualified with the manifest's RFC 6381 codec.
+        const hlsInstance = hls;
+        const origTrigger = hlsInstance.trigger.bind(hlsInstance);
+        hlsInstance.trigger = ((event: string, data: unknown) => {
+          if (event === Hls.Events.BUFFER_CODECS && data && typeof data === 'object') {
+            const tracks = data as Record<string, { codec?: string; levelCodec?: string } | undefined>;
+            const av = tracks.audiovideo;
+            if (av) {
+              const lvl = hlsInstance.levels[hlsInstance.currentLevel >= 0 ? hlsInstance.currentLevel : 0];
+              const qualified = lvl?.videoCodec && lvl.videoCodec.startsWith('av01.') ? lvl.videoCodec : 'av01.0.04M.08';
+              if (av.codec && /(?:^|,)av01(?:,|$)/.test(av.codec)) {
+                av.codec = av.codec.replace(/(^|,)av01(?=,|$)/, `$1${qualified}`);
+              }
+              if (av.levelCodec && /(?:^|,)av01(?:,|$)/.test(av.levelCodec)) {
+                av.levelCodec = av.levelCodec.replace(/(^|,)av01(?=,|$)/, `$1${qualified}`);
+              }
             }
           }
-        }
-        return origTrigger(event as never, data as never);
-      }) as typeof hlsInstance.trigger;
-      hls.loadSource(resolvedUrl);
-      hls.attachMedia(video);
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        const parsedLevels: HlsLevelSummary[] = hlsInstance.levels.map((lvl, index) => ({
-          index,
-          width: lvl.width || 0,
-          height: lvl.height || 0,
-          bitrate: lvl.bitrate || 0,
-        }));
-        setHlsLevels(parsedLevels);
-        if (qualityCapRef.current && parsedLevels.length > 0) {
-          // Top variant in a capped Tier 3 master.m3u8 matches the requested cap.
-          hlsInstance.currentLevel = 0;
-          setActiveHlsLevelIdx(0);
-        } else if (hlsInstance.currentLevel >= 0) {
-          setActiveHlsLevelIdx(hlsInstance.currentLevel);
-        } else if (parsedLevels.length > 0) {
-          setActiveHlsLevelIdx(0);
-        }
+          return origTrigger(event as never, data as never);
+        }) as typeof hlsInstance.trigger;
+        hls.loadSource(resolvedUrl);
+        hls.attachMedia(video);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          const parsedLevels: HlsLevelSummary[] = hlsInstance.levels.map((lvl, index) => ({
+            index,
+            width: lvl.width || 0,
+            height: lvl.height || 0,
+            bitrate: lvl.bitrate || 0,
+          }));
+          setHlsLevels(parsedLevels);
+          if (qualityCapRef.current && parsedLevels.length > 0) {
+            // Top variant in a capped Tier 3 master.m3u8 matches the requested cap.
+            hlsInstance.currentLevel = 0;
+            setActiveHlsLevelIdx(0);
+          } else if (hlsInstance.currentLevel >= 0) {
+            setActiveHlsLevelIdx(hlsInstance.currentLevel);
+          } else if (parsedLevels.length > 0) {
+            setActiveHlsLevelIdx(0);
+          }
+          void video.play().catch(() => undefined);
+        });
+        hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+          setActiveHlsLevelIdx(data.level);
+          const lvl = hlsInstance.levels[data.level];
+          if (lvl?.height && lvl.height > 0) {
+            setVideoHeightPx(lvl.height);
+          }
+        });
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryCount < 1) {
+            mediaRecoveryCount += 1;
+            hls?.recoverMediaError();
+            return;
+          }
+          setError(`Playback error (${data.details}).`);
+        });
+      } else if (useHls && video.canPlayType('application/vnd.apple.mpegurl')) {
+        video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+        video.src = resolvedUrl;
         void video.play().catch(() => undefined);
-      });
-      hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
-        setActiveHlsLevelIdx(data.level);
-        const lvl = hlsInstance.levels[data.level];
-        if (lvl?.height && lvl.height > 0) {
-          setVideoHeightPx(lvl.height);
-        }
-      });
-      hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryCount < 1) {
-          mediaRecoveryCount += 1;
-          hls?.recoverMediaError();
-          return;
-        }
-        setError(`Playback error (${data.details}).`);
-      });
-    } else if (useHls && video.canPlayType('application/vnd.apple.mpegurl')) {
+      } else {
+        video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+        video.src = resolvedUrl;
+        void video.play().catch(() => undefined);
+      }
+    };
+
+    const nativeEngine = useHls ? detectNativeMseEngine(session.native_stream) : null;
+    if (nativeEngine && session.native_stream) {
       video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-      video.src = resolvedUrl;
-      void video.play().catch(() => undefined);
+      nativePlayer = new NativeMediaFramePlayer(
+        {
+          video,
+          manifest: session.native_stream,
+          resolveUrl: (raw) => api.resolveMediaUrl(raw),
+          startSec,
+          onReady: () => {
+            void video.play().catch(() => undefined);
+          },
+          onFallback: () => {
+            nativePlayer = null;
+            attachLegacyHlsOrDirect();
+          },
+          onError: (msg) => {
+            setError(`Playback error (${msg}).`);
+          },
+        },
+        nativeEngine,
+      );
+      nativePlayer.attach();
     } else {
-      video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-      video.src = resolvedUrl;
-      void video.play().catch(() => undefined);
+      attachLegacyHlsOrDirect();
     }
 
     return () => {
       video.removeEventListener('loadedmetadata', onLoadedMetadata);
+      if (nativePlayer) {
+        nativePlayer.destroy();
+        nativePlayer = null;
+      }
       if (hls) {
         hls.destroy();
       }

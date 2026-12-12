@@ -19,6 +19,9 @@ func (s *Service) Handler() http.Handler {
 	// Tier 0: Direct Play
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/direct", s.handleDirect)
 
+	// Native mediaframe.v1 progressive CMAF stream (MSE / ManagedMediaSource)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/stream", s.handleNativeStream)
+
 	// Tier 1: Pure-Go CMAF Remux
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/master.m3u8", s.handleRemuxMaster)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/{track}/main.m3u8", s.handleRemuxPlaylist)

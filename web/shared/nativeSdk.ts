@@ -310,6 +310,18 @@ export interface PlaybackSessionRequest {
   client: ClientCapability;
 }
 
+export interface NativeStreamTrackDTO {
+  codec: string;
+  stream_url_template: string;
+}
+
+export interface NativeStreamManifestDTO {
+  duration_ms: number;
+  grid_duration_ms: number;
+  video?: NativeStreamTrackDTO;
+  audio?: NativeStreamTrackDTO;
+}
+
 export interface PlaybackSessionResponse {
   session_id: number;
   item_id: number;
@@ -318,6 +330,7 @@ export interface PlaybackSessionResponse {
   tier: DeliveryTier;
   profile_hash: string;
   stream_url: string;
+  native_stream?: NativeStreamManifestDTO;
   ticket: string;
   expires_at_unix_ms: number;
   duration_ms: number;

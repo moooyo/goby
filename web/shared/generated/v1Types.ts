@@ -86,6 +86,18 @@ export interface PlaybackSessionResponse {
   session_id?: number;
   tier?: 'direct_play' | 'cmaf_remux' | 'demuxed_hybrid' | 'window_transcode';
   stream_url?: string;
+  native_stream?: {
+    duration_ms?: number;
+    grid_duration_ms?: number;
+    video?: {
+      codec?: string;
+      stream_url_template?: string;
+    };
+    audio?: {
+      codec?: string;
+      stream_url_template?: string;
+    };
+  };
   expires_at_unix_ms?: number;
 }
 
@@ -489,6 +501,24 @@ export interface V1Operations {
     responses: {
       200: unknown;
       206: unknown;
+    };
+  };
+  /** Native mediaframe.v1 progressive 32-byte framed CMAF stream for MSE and ManagedMediaSource */
+  serveNativeMediaFrameStream: {
+    method: 'GET';
+    path: '/media/v1/assets/{assetId}/stream';
+    pathParams: {
+      assetId: number;
+    };
+    queryParams: {
+      tier?: 'remux' | 'hybrid' | 'transcode';
+      track?: string;
+      profile?: string;
+      from_ms?: number;
+      epoch?: number;
+    };
+    responses: {
+      200: unknown;
     };
   };
   /** Tier 1 Pure-Go CMAF Remux HLS v7 master playlist (zero FFmpeg) */
@@ -906,6 +936,7 @@ export interface V1Routes {
   'POST /api/v1/workers/heartbeat': V1Operations['heartbeatComputeWorker'];
   'DELETE /api/v1/workers/{workerId}': V1Operations['unregisterComputeWorker'];
   'GET /media/v1/assets/{assetId}/direct': V1Operations['serveDirectPlay'];
+  'GET /media/v1/assets/{assetId}/stream': V1Operations['serveNativeMediaFrameStream'];
   'GET /media/v1/assets/{assetId}/remux/master.m3u8': V1Operations['serveRemuxMaster'];
   'GET /media/v1/assets/{assetId}/remux/{track}/main.m3u8': V1Operations['serveRemuxTrackPlaylist'];
   'GET /media/v1/assets/{assetId}/remux/{track}/init.mp4': V1Operations['serveRemuxTrackInit'];
