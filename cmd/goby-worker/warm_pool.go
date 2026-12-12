@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
@@ -29,17 +30,16 @@ type WarmPoolConfig struct {
 	RespawnMaxBackoff  time.Duration
 	CacheDir           string
 	Hardware           ffmpeg.HardwareMatrix
-	Fallback           StreamExecutor
+	Fallback           StreamExecutor // optional test-only fallback executor
 	Logger             *slog.Logger
 }
 
 // WarmPoolStats exposes live operational metrics for the persistent GPU helper pool.
 type WarmPoolStats = gpupool.Stats
 
-// WarmPoolExecutor implements StreamExecutor by delegating resident helper
-// lifecycle, dual Unix domain socket IPC, and instant control-socket
-// cancellation to the shared internal/kernel/gpupool.Pool, with transparent
-// fallback to CLI FFmpeg whenever a helper is unavailable or declines a job.
+// WarmPoolExecutor implements StreamExecutor over the shared resident Rust
+// goby-gpu-helper pool (internal/kernel/gpupool.Pool) using the canonical
+// compute.BuildHelperPayload + compute.ConsumeCMAFStream pipeline.
 type WarmPoolExecutor struct {
 	pool     *gpupool.Pool
 	hw       ffmpeg.HardwareMatrix
@@ -54,7 +54,7 @@ func NewWarmPoolExecutor(cfg WarmPoolConfig) *WarmPoolExecutor {
 	}
 	acquireWait := 3 * time.Second
 	if cfg.Fallback != nil {
-		acquireWait = 0 // use gpupool default 250ms when fallback executor is configured
+		acquireWait = 0 // use gpupool default 250ms when test fallback executor is configured
 	}
 	pool := gpupool.New(gpupool.Config{
 		HelperBin:          cfg.HelperBin,
@@ -103,13 +103,13 @@ func (e *WarmPoolExecutor) Start(ctx context.Context) error {
 	return e.pool.Start(ctx)
 }
 
-// Close gracefully shuts down all resident helpers and removes socket dirs.
+// Close gracefully shuts down all resident helpers.
 func (e *WarmPoolExecutor) Close(ctx context.Context) error {
 	return e.pool.Close(ctx)
 }
 
 // ExecuteWindow executes a windowed CMAF transcode job on a pre-warmed resident
-// helper when available, falling back seamlessly to CLI FFmpeg otherwise.
+// goby-gpu-helper subprocess.
 func (e *WarmPoolExecutor) ExecuteWindow(
 	ctx context.Context,
 	job workerwire.WindowJobHeader,
@@ -170,139 +170,32 @@ func (e *WarmPoolExecutor) runFallback(
 }
 
 func buildHelperJobStartPayload(job workerwire.WindowJobHeader, hw ffmpeg.HardwareMatrix) (helperwire.JobStartPayload, error) {
-	payload := helperwire.JobStartPayload{
-		JobID:                   job.JobID,
-		StreamKey:               job.StreamKey,
-		Mode:                    job.Mode,
-		InputMode:               job.InputMode,
-		VideoStreamIndex:        -1,
-		AudioStreamIndex:        -1,
-		VAAPIVulkanReverseHWMap: hw.Filters.VAAPIVulkanReverseHWMap,
-	}
+	inputURL := ""
 	if job.InputMode == inputModeRangeURL {
-		payload.InputURL = job.SourceRangeURL
+		inputURL = job.SourceRangeURL
 	}
-
-	switch job.Mode {
-	case modeWindowCMAF:
-		if job.WindowSpec == nil {
-			return helperwire.JobStartPayload{}, errors.New("window_cmaf mode requires window_spec")
-		}
-		s := job.WindowSpec
-		sel := hw.SelectBackend(ffmpeg.BackendRequest{
-			SourceCodec:      s.SourceCodec,
-			SourceBitDepth:   s.SourceBitDepth,
-			SourceChroma:     s.SourceChroma,
-			SourceHDR:        s.SourceHDR,
-			SourceInterlaced: s.SourceInterlaced,
-			PreserveHDR:      s.PreserveHDR,
-			TargetCodec:      s.VideoCodec,
-			TargetBitDepth:   s.TargetBitDepth,
-			BurnSubtitle:     s.BurnSubtitlePath != "" || len(s.BurnSubtitleData) > 0 || strings.TrimSpace(s.BurnSubtitleCodec) != "",
-		})
-
-		gridMS := s.GridDurationMS
-		if gridMS == 0 {
-			gridMS = defaultGridDurationMS
-		}
-
-		filterGraph := ""
-		if args, err := buildJobFFmpegArgs(job, hw); err == nil {
-			filterGraph = extractArgValue(args, "-vf")
-		}
-
-		payload.InputFormat = s.InputFormat
-		if payload.InputFormat == "" && job.InputMode == inputModeDemuxStream && job.DemuxInputFormat != "" {
-			payload.InputFormat = job.DemuxInputFormat
-		}
-		payload.StartMS = s.StartMS
-		payload.PreRollMS = s.PreRollMS
-		payload.DurationMS = s.DurationMS
-		payload.GridDurationMS = gridMS
-		payload.ChunkDurationMS = s.ChunkDurationMS
-		payload.VideoStreamIndex = s.VideoStreamIndex
-		payload.AudioStreamIndex = s.AudioStreamIndex
-		payload.VideoCodec = s.VideoCodec
-		payload.AudioCodec = s.AudioCodec
-		payload.TargetWidth = s.TargetWidth
-		payload.TargetHeight = s.TargetHeight
-		payload.VideoBitrateBPS = s.VideoBitrateBPS
-		payload.TargetBitDepth = s.TargetBitDepth
-		payload.AudioChannels = s.AudioChannels
-		payload.AudioBitrateBPS = s.AudioBitrateBPS
-		payload.AudioSampleRate = s.AudioSampleRate
-		payload.SourceCodec = s.SourceCodec
-		payload.SourceBitDepth = s.SourceBitDepth
-		payload.SourceHDR = s.SourceHDR
-		payload.SourceInterlaced = s.SourceInterlaced
-		payload.PreserveHDR = s.PreserveHDR
-		payload.DecodeBackend = sel.Decode
-		payload.FilterBackend = sel.Filter
-		payload.EncodeBackend = sel.Encode
-		payload.FilterGraph = filterGraph
-		payload.Threads = s.Threads
-		payload.BurnSubtitlePath = s.BurnSubtitlePath
-		payload.BurnSubtitleCodec = s.BurnSubtitleCodec
-		if s.BurnSubtitleStreamIndex >= 0 {
-			idx := s.BurnSubtitleStreamIndex
-			payload.BurnSubtitleStreamIndex = &idx
-		}
-
-	case modeAudioCMAF:
-		if job.AudioSpec == nil {
-			return helperwire.JobStartPayload{}, errors.New("audio_cmaf mode requires audio_spec")
-		}
-		s := job.AudioSpec
-		startMS := s.StartMS
-		if startMS == 0 && len(job.SegmentSchedule) > 0 && job.SegmentSchedule[0].StartMS > 0 {
-			startMS = job.SegmentSchedule[0].StartMS
-		}
-		gridMS := s.SegmentDurationMS
-		if gridMS == 0 {
-			gridMS = defaultGridDurationMS
-		}
-		payload.InputFormat = s.InputFormat
-		if payload.InputFormat == "" && job.InputMode == inputModeDemuxStream && job.DemuxInputFormat != "" {
-			payload.InputFormat = job.DemuxInputFormat
-		}
-		payload.StartMS = startMS
-		payload.PreRollMS = s.PreRollMS
-		payload.DurationMS = s.DurationMS
-		payload.GridDurationMS = gridMS
-		payload.AudioStreamIndex = s.AudioStreamIndex
-		payload.AudioCodec = s.AudioCodec
-		payload.AudioChannels = s.Channels
-		payload.AudioBitrateBPS = s.BitrateBPS
-		payload.AudioSampleRate = s.SampleRate
-		payload.DecodeBackend = ffmpeg.BackendSoftware
-		payload.FilterBackend = ffmpeg.BackendSoftware
-		payload.EncodeBackend = ffmpeg.BackendSoftware
-		payload.Threads = s.Threads
-
-	default:
-		return helperwire.JobStartPayload{}, fmt.Errorf("unsupported mode %q", job.Mode)
+	var startMS int64
+	if job.Mode == modeAudioCMAF && job.AudioSpec != nil && job.AudioSpec.StartMS == 0 && len(job.SegmentSchedule) > 0 && job.SegmentSchedule[0].StartMS > 0 {
+		startMS = job.SegmentSchedule[0].StartMS
 	}
-
-	return payload, nil
-}
-
-func extractArgValue(args []string, flag string) string {
-	for i := 0; i < len(args)-1; i++ {
-		if args[i] == flag {
-			return args[i+1]
-		}
-	}
-	return ""
+	payload, _, _, err := compute.BuildHelperPayload(compute.HelperPayloadInput{
+		JobID:            job.JobID,
+		StreamKey:        job.StreamKey,
+		Mode:             job.Mode,
+		InputMode:        job.InputMode,
+		InputURL:         inputURL,
+		DemuxInputFormat: job.DemuxInputFormat,
+		StartMS:          startMS,
+		GridDurationMS:   defaultGridDurationMS,
+		WindowSpec:       job.WindowSpec,
+		AudioSpec:        job.AudioSpec,
+	}, hw)
+	return payload, err
 }
 
 func helperSupportsJob(job workerwire.WindowJobHeader, hw ffmpeg.HardwareMatrix, ready *helperwire.ReadyPayload) bool {
 	if job.Mode == modeWindowCMAF && job.WindowSpec != nil {
-		s := job.WindowSpec
-		// Bitmap overlay burn-in (PGS/VobSub) requires multi-input filter_complex
-		// graphs that goby-gpu-helper does not implement yet; text subtitles
-		// (BurnSubtitlePath / inline BurnSubtitleData) are supported directly via
-		// libavfilter subtitles=filename=... inside video.rs.
-		if strings.TrimSpace(s.BurnSubtitleCodec) != "" {
+		if strings.TrimSpace(job.WindowSpec.BurnSubtitleCodec) != "" {
 			return false
 		}
 	}

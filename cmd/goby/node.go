@@ -728,7 +728,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	tcRunner := deps.TranscodeRunner
 	if tcRunner == nil {
-		localExec := newLocalWarmPoolRunner(warmPool, nil, localHW)
+		localExec := &compute.HelperPoolRunner{
+			Pool:     warmPool,
+			Hardware: localHW,
+		}
 		if workerAuth != nil {
 			tcRunner = &compute.HybridRunner{
 				Remote: &compute.RemoteWorkerRunner{
@@ -1497,7 +1500,7 @@ func (n *Node) Start(ctx context.Context) error {
 	if n.bgPool != nil {
 		bgStartCtx, bgStartCancel := context.WithTimeout(ctx, 15*time.Second)
 		if startErr := n.bgPool.Start(bgStartCtx); startErr != nil {
-			n.logger.Warn("background media engine pool startup had errors; CLI fallback remains active",
+			n.logger.Warn("background media engine pool startup had errors",
 				"node_id", n.cfg.NodeID,
 				"err", startErr,
 			)

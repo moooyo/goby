@@ -1637,7 +1637,7 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 
 	case "window_cmaf", "progressive":
 		fg := payload.FilterGraph
-		if strings.Contains(fg, "overlay=") {
+		if strings.Contains(fg, "overlay=") || strings.TrimSpace(payload.BurnSubtitleCodec) != "" {
 			return false
 		}
 		if payload.AudioCodec != "" && payload.AudioStreamIndex >= 0 {

@@ -355,7 +355,7 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 	}
 	defer pool.Close(context.Background())
 
-	runner := newLocalWarmPoolRunner(pool, fb, hw)
+	runner := &compute.HelperPoolRunner{Pool: pool, Fallback: fb, Hardware: hw}
 	var fbEmitted int
 	if err := runner.RunStreamProgressive(ctx, compute.SegmentRequest{
 		SessionID:       202,

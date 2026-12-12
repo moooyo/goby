@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
@@ -615,17 +616,17 @@ func validateWindowJob(job workerwire.WindowJobHeader) error {
 	return nil
 }
 
-// runCMAFPipeline parses an fMP4 byte stream from r using either
-// stream.AudioScheduleAligner (audio_cmaf with an explicit SegmentSchedule) or
-// stream.StreamSplitter + stream.SegmentChunker, emitting init and progressive
-// media SegmentFrames via emit up to job.WindowSegments completed segments.
+// runCMAFPipeline delegates fMP4 output splitting and audio schedule alignment
+// to the shared compute.ConsumeCMAFStream pipeline, encoding each emitted chunk
+// as a workerwire.SegmentFrame up to job.WindowSegments completed segments.
 func runCMAFPipeline(r io.Reader, job workerwire.WindowJobHeader, emit FrameEmitter) (windowReached bool, streamErr error) {
-	splitOpts := jobStreamSplitOptions(job)
-	startSeg := job.StartSegment
-	if startSeg < 0 {
-		startSeg = 0
+	opts := compute.CMAFConsumeOptions{
+		StartSegment:   job.StartSegment,
+		GridMS:         defaultGridDurationMS,
+		MaxSegments:    job.WindowSegments,
+		SplitOpts:      jobStreamSplitOptions(job),
+		ErrorOnInitEOF: true,
 	}
-
 	if job.Mode == modeAudioCMAF && len(job.SegmentSchedule) > 0 {
 		schedule := make([]cmaf.SegmentSpec, len(job.SegmentSchedule))
 		for i, sw := range job.SegmentSchedule {
@@ -634,81 +635,27 @@ func runCMAFPipeline(r io.Reader, job workerwire.WindowJobHeader, emit FrameEmit
 				EndMS:   sw.EndMS,
 			}
 		}
-		aligner := stream.NewAudioScheduleAligner(r, schedule, uint32(startSeg+1), splitOpts)
-		initSeg, err := aligner.ReadInit()
-		if err != nil {
-			return false, fmt.Errorf("read cmaf init: %w", err)
+		opts.AudioSchedule = schedule
+	} else if job.Mode == modeWindowCMAF && job.WindowSpec != nil {
+		if job.WindowSpec.GridDurationMS > 0 {
+			opts.GridMS = job.WindowSpec.GridDurationMS
 		}
-		if err := emit(workerwire.SegmentFrame{Index: -1, Data: initSeg}); err != nil {
-			return false, err
-		}
-		emitted := 0
-		for {
-			if job.WindowSegments > 0 && emitted >= job.WindowSegments {
-				return true, nil
-			}
-			frag, err := aligner.NextAlignedFragment()
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					return false, nil
-				}
-				return false, fmt.Errorf("read cmaf fragment: %w", err)
-			}
-			idx := int32(startSeg + emitted)
-			if err := emit(workerwire.SegmentFrame{Index: idx, Data: frag.Bytes}); err != nil {
-				return false, err
-			}
-			emitted++
+		if chunkMS := ffmpeg.EffectiveChunkDurationMS(opts.GridMS, job.WindowSpec.ChunkDurationMS); chunkMS > 0 && chunkMS < opts.GridMS {
+			opts.Chunked = true
 		}
 	}
 
-	var (
-		gridMS  int64
-		chunked bool
-	)
-	if job.Mode == modeWindowCMAF && job.WindowSpec != nil {
-		gridMS = job.WindowSpec.GridDurationMS
-		if gridMS <= 0 {
-			gridMS = defaultGridDurationMS
-		}
-		if chunkMS := ffmpeg.EffectiveChunkDurationMS(gridMS, job.WindowSpec.ChunkDurationMS); chunkMS > 0 && chunkMS < gridMS {
-			chunked = true
-		}
-	}
-
-	splitter := stream.NewStreamSplitter(r, splitOpts)
-	initSeg, err := splitter.ReadInit()
-	if err != nil {
-		return false, fmt.Errorf("read cmaf init: %w", err)
-	}
-	if err := emit(workerwire.SegmentFrame{Index: -1, Data: initSeg}); err != nil {
-		return false, err
-	}
-
-	chunker := stream.NewSegmentChunker(splitter, startSeg, gridMS, chunked)
-	completed := 0
-	for {
-		if job.WindowSegments > 0 && completed >= job.WindowSegments {
-			return true, nil
-		}
-		ch, err := chunker.NextChunk()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return false, nil
-			}
-			return false, fmt.Errorf("read cmaf fragment: %w", err)
-		}
+	return compute.ConsumeCMAFStream(r, opts, func(segIndex int, data []byte, isFinal bool) error {
 		var flags uint8
-		if !ch.IsFinal {
+		if segIndex >= 0 && !isFinal {
 			flags = workerwire.FlagPartialChunk
 		}
-		if err := emit(workerwire.SegmentFrame{Index: int32(ch.Index), Flags: flags, Data: ch.Data}); err != nil {
-			return false, err
-		}
-		if ch.IsFinal {
-			completed++
-		}
-	}
+		return emit(workerwire.SegmentFrame{
+			Index: int32(segIndex),
+			Flags: flags,
+			Data:  data,
+		})
+	})
 }
 
 func jobStreamSplitOptions(job workerwire.WindowJobHeader) stream.StreamSplitOptions {

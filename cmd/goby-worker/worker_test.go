@@ -1784,6 +1784,15 @@ func TestWorkerDemuxInputFormatMatroskaPropagation(t *testing.T) {
 	}
 }
 
+func extractArgValue(args []string, flag string) string {
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == flag {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
 func TestWorkerEmitsFlagStreamErrorAfterHeadersWritten(t *testing.T) {
 	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
 	if err != nil {

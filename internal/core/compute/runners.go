@@ -20,7 +20,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
-	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
@@ -75,12 +74,13 @@ func isRemoteUnreachableError(err error) bool {
 	return errors.As(err, &ue) && ue.WorkerUnreachable()
 }
 
-// HelperPoolRunner executes local CMAF transcode jobs exclusively through a
-// resident Rust goby-gpu-helper Pool (gpupool.Pool), zero CLI ffmpeg forks.
+// HelperPoolRunner executes local CMAF transcode jobs through a resident Rust
+// goby-gpu-helper Pool (gpupool.Pool) with zero CLI ffmpeg forks.
 type HelperPoolRunner struct {
 	Pool         *gpupool.Pool
 	Hardware     ffmpeg.HardwareMatrix
 	SplitterOpts stream.StreamSplitOptions
+	Fallback     ProgressiveBackendRunner // optional test-only fallback when helper declines a job
 	jobSeq       atomic.Uint64
 }
 
@@ -120,12 +120,37 @@ func (r *HelperPoolRunner) RunStream(ctx context.Context, rawReq SegmentRequest,
 	return r.RunStreamProgressive(ctx, rawReq, assembleChunkEmitter(emit))
 }
 
+func resolveHelperInput(req SegmentRequest, specInput string) (mode, url string, ok bool) {
+	if req.DemuxWindowReader != nil {
+		return InputModeDemuxStream, "", true
+	}
+	in := strings.TrimSpace(specInput)
+	if in == "" || in == "pipe:0" {
+		if ru := strings.TrimSpace(req.SourceRangeURL); ru != "" {
+			return InputModeRangeURL, ru, true
+		}
+		return "", "", false
+	}
+	lower := strings.ToLower(in)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return InputModeRangeURL, in, true
+	}
+	return "local_file", in, true
+}
+
+func (r *HelperPoolRunner) runFallback(ctx context.Context, rawReq SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+	if r != nil && r.Fallback != nil {
+		return r.Fallback.RunStreamProgressive(ctx, rawReq, emitChunk)
+	}
+	return errors.New("compute: resident Rust media engine pool is not configured")
+}
+
 // RunStreamProgressive executes one continuous local Rust helper transcode stream,
 // emitting init.mp4 (index -1) followed by progressive moof+mdat chunks grouped
 // onto deterministic GridDurationMS segment boundaries.
 func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
 	if r == nil || r.Pool == nil || !r.Pool.Enabled() {
-		return errors.New("compute: resident Rust media engine pool is not configured")
+		return r.runFallback(ctx, rawReq, emitChunk)
 	}
 	req, err := rawReq.normalized()
 	if err != nil {
@@ -138,7 +163,7 @@ func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq Segm
 	}
 	gridMS := req.GridDurationMS
 	if gridMS <= 0 {
-		gridMS = 4000
+		gridMS = defaultHelperGridMS
 	}
 	useAudioSchedule := req.Mode == ModeAudioCMAF && len(req.SegmentSchedule) > startSeg
 	startMS := int64(startSeg) * gridMS
@@ -153,17 +178,10 @@ func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq Segm
 		}
 	}()
 
-	payload := helperwire.JobStartPayload{
-		JobID:                   fmt.Sprintf("helper-s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
-		StreamKey:               StreamKeyForRequest(req),
-		Mode:                    req.Mode,
-		VideoStreamIndex:        -1,
-		AudioStreamIndex:        -1,
-		VAAPIVulkanReverseHWMap: r.Hardware.Filters.VAAPIVulkanReverseHWMap,
-	}
 	var (
-		durMS   int64
-		chunked bool
+		winSpec   *ffmpeg.WindowTranscodeSpec
+		audSpec   *ffmpeg.AudioTranscodeSpec
+		specInput string
 	)
 	switch req.Mode {
 	case ModeWindowCMAF:
@@ -179,108 +197,52 @@ func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq Segm
 			ephemeralSubTmp = tmpPath
 			s.BurnSubtitlePath = tmpPath
 		}
-		if s.GridDurationMS <= 0 {
-			s.GridDurationMS = gridMS
-		}
-		gridMS = s.GridDurationMS
-		if s.StartMS == 0 && startMS > 0 {
-			s.StartMS = startMS
-		} else if s.StartMS > 0 {
-			startMS = s.StartMS
-		}
-		if chunkMS := ffmpeg.EffectiveChunkDurationMS(s.GridDurationMS, s.ChunkDurationMS); chunkMS > 0 && chunkMS < s.GridDurationMS {
-			chunked = true
-		}
-		hw := r.Hardware
-		if s.Hardware.Backend != "" {
-			hw = s.Hardware
-		}
-		sel := hw.SelectBackend(ffmpeg.BackendRequest{
-			SourceCodec:      s.SourceCodec,
-			SourceBitDepth:   s.SourceBitDepth,
-			SourceChroma:     s.SourceChroma,
-			SourceHDR:        s.SourceHDR,
-			SourceInterlaced: s.SourceInterlaced,
-			PreserveHDR:      s.PreserveHDR,
-			TargetCodec:      s.VideoCodec,
-			TargetBitDepth:   s.TargetBitDepth,
-			BurnSubtitle:     s.BurnSubtitlePath != "" || strings.TrimSpace(s.BurnSubtitleCodec) != "",
-		})
-		payload.InputMode = "local_file"
-		payload.InputURL = s.Input
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.Input)), "http://") ||
-			strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.Input)), "https://") {
-			payload.InputMode = InputModeRangeURL
-		}
-		payload.InputFormat = s.InputFormat
-		payload.StartMS = s.StartMS
-		payload.PreRollMS = s.PreRollMS
-		payload.DurationMS = s.DurationMS
-		payload.GridDurationMS = s.GridDurationMS
-		payload.ChunkDurationMS = s.ChunkDurationMS
-		payload.VideoStreamIndex = s.VideoStreamIndex
-		payload.AudioStreamIndex = s.AudioStreamIndex
-		payload.VideoCodec = s.VideoCodec
-		payload.AudioCodec = s.AudioCodec
-		payload.TargetWidth = s.TargetWidth
-		payload.TargetHeight = s.TargetHeight
-		payload.VideoBitrateBPS = s.VideoBitrateBPS
-		payload.TargetBitDepth = s.TargetBitDepth
-		payload.AudioChannels = s.AudioChannels
-		payload.AudioBitrateBPS = s.AudioBitrateBPS
-		payload.AudioSampleRate = s.AudioSampleRate
-		payload.SourceCodec = s.SourceCodec
-		payload.SourceBitDepth = s.SourceBitDepth
-		payload.SourceHDR = s.SourceHDR
-		payload.SourceInterlaced = s.SourceInterlaced
-		payload.PreserveHDR = s.PreserveHDR
-		payload.DecodeBackend = sel.Decode
-		payload.FilterBackend = sel.Filter
-		payload.EncodeBackend = sel.Encode
-		payload.Threads = s.Threads
-		payload.BurnSubtitlePath = s.BurnSubtitlePath
-		payload.BurnSubtitleCodec = s.BurnSubtitleCodec
-		if s.BurnSubtitleStreamIndex >= 0 {
-			idx := s.BurnSubtitleStreamIndex
-			payload.BurnSubtitleStreamIndex = &idx
-		}
-		durMS = s.DurationMS
-
+		specInput = s.Input
+		winSpec = &s
 	case ModeAudioCMAF:
 		if req.AudioSpec == nil {
 			return fmt.Errorf("%w: audio_spec is required for %s", ErrUnsupportedInput, ModeAudioCMAF)
 		}
 		s := *req.AudioSpec
-		if s.SegmentDurationMS <= 0 {
-			s.SegmentDurationMS = gridMS
-		}
-		if useAudioSchedule {
-			s.StartMS = startMS
-		} else if s.StartMS == 0 && startMS > 0 {
-			s.StartMS = startMS
-		} else if s.StartMS > 0 {
-			startMS = s.StartMS
-		}
-		payload.InputMode = "local_file"
-		payload.InputURL = s.Input
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.Input)), "http://") ||
-			strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.Input)), "https://") {
-			payload.InputMode = InputModeRangeURL
-		}
-		payload.InputFormat = s.InputFormat
-		payload.StartMS = s.StartMS
-		payload.PreRollMS = s.PreRollMS
-		payload.DurationMS = s.DurationMS
-		payload.GridDurationMS = s.SegmentDurationMS
-		payload.AudioStreamIndex = s.AudioStreamIndex
-		payload.AudioCodec = s.AudioCodec
-		payload.AudioChannels = s.Channels
-		payload.AudioBitrateBPS = s.BitrateBPS
-		payload.AudioSampleRate = s.SampleRate
-		durMS = s.DurationMS
-
+		specInput = s.Input
+		audSpec = &s
 	default:
 		return fmt.Errorf("%w: unsupported mode %q", ErrUnsupportedInput, req.Mode)
+	}
+
+	inputMode, inputURL, inputOK := resolveHelperInput(req, specInput)
+	if !inputOK {
+		r.Pool.RecordFallback()
+		return r.runFallback(ctx, rawReq, emitChunk)
+	}
+
+	payload, durMS, chunked, err := BuildHelperPayload(HelperPayloadInput{
+		JobID:            fmt.Sprintf("helper-s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
+		StreamKey:        StreamKeyForRequest(req),
+		Mode:             req.Mode,
+		InputMode:        inputMode,
+		InputURL:         inputURL,
+		DemuxInputFormat: req.DemuxInputFormat,
+		StartMS:          startMS,
+		GridDurationMS:   gridMS,
+		UseAudioSchedule: useAudioSchedule,
+		WindowSpec:       winSpec,
+		AudioSpec:        audSpec,
+	}, r.Hardware)
+	if err != nil {
+		return err
+	}
+
+	effectiveHW := r.Hardware
+	if winSpec != nil && winSpec.Hardware.Backend != "" {
+		effectiveHW = winSpec.Hardware
+	}
+	if !gpupool.HelperSupportsJob(payload, effectiveHW, nil) {
+		r.Pool.RecordFallback()
+		if r.Fallback != nil {
+			return r.Fallback.RunStreamProgressive(ctx, rawReq, emitChunk)
+		}
+		return fmt.Errorf("%w: goby-gpu-helper does not support requested transcode pipeline", ErrUnsupportedInput)
 	}
 
 	var demuxRC io.ReadCloser
@@ -310,66 +272,39 @@ func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq Segm
 	}
 
 	splitOpts := r.SplitterOpts
-	if splitOpts.AnchorStartMS <= 0 && startMS > 0 {
-		splitOpts.AnchorStartMS = startMS
+	if splitOpts.AnchorStartMS <= 0 {
+		if payload.StartMS > 0 {
+			splitOpts.AnchorStartMS = payload.StartMS
+		} else if startMS > 0 {
+			splitOpts.AnchorStartMS = startMS
+		}
 	}
 	if splitOpts.StartSequence == 0 {
 		splitOpts.StartSequence = uint32(startSeg + 1)
 	}
 
-	return r.Pool.RunJob(ctx, payload, demuxRC, func(outR io.Reader) (bool, error) {
-		if useAudioSchedule {
-			aligner := stream.NewAudioScheduleAligner(outR, req.SegmentSchedule[startSeg:], uint32(startSeg+1), splitOpts)
-			initSeg, ierr := aligner.ReadInit()
-			if ierr != nil {
-				if errors.Is(ierr, io.EOF) {
-					return false, nil
-				}
-				return false, ierr
-			}
-			if err := emitChunk(-1, initSeg, true); err != nil {
-				return false, err
-			}
-			segIdx := startSeg
-			for {
-				frag, ferr := aligner.NextAlignedFragment()
-				if errors.Is(ferr, io.EOF) {
-					return false, nil
-				}
-				if ferr != nil {
-					return false, ferr
-				}
-				if err := emitChunk(segIdx, frag.Bytes, true); err != nil {
-					return false, err
-				}
-				segIdx++
-			}
-		}
-		splitter := stream.NewStreamSplitter(outR, splitOpts)
-		initSeg, ierr := splitter.ReadInit()
-		if ierr != nil {
-			if errors.Is(ierr, io.EOF) {
-				return false, nil
-			}
-			return false, ierr
-		}
-		if err := emitChunk(-1, initSeg, true); err != nil {
-			return false, err
-		}
-		chunker := stream.NewSegmentChunker(splitter, startSeg, gridMS, chunked)
-		for {
-			ch, ferr := chunker.NextChunk()
-			if errors.Is(ferr, io.EOF) {
-				return false, nil
-			}
-			if ferr != nil {
-				return false, ferr
-			}
-			if err := emitChunk(ch.Index, ch.Data, ch.IsFinal); err != nil {
-				return false, err
-			}
-		}
+	consumeOpts := CMAFConsumeOptions{
+		StartSegment: startSeg,
+		GridMS:       payload.GridDurationMS,
+		Chunked:      chunked,
+		SplitOpts:    splitOpts,
+	}
+	if useAudioSchedule {
+		consumeOpts.AudioSchedule = req.SegmentSchedule[startSeg:]
+	}
+
+	err = r.Pool.RunJob(ctx, payload, demuxRC, func(outR io.Reader) (bool, error) {
+		return ConsumeCMAFStream(outR, consumeOpts, emitChunk)
 	})
+	if errors.Is(err, gpupool.ErrFallbackRequired) {
+		if r.Fallback == nil && strings.Contains(err.Error(), "no idle warm helper") {
+			return fmt.Errorf("%w: %v", ErrPoolBusy, err)
+		}
+		if r.Fallback != nil {
+			return r.Fallback.RunStreamProgressive(ctx, rawReq, emitChunk)
+		}
+	}
+	return err
 }
 
 // RemoteWorkerRunner dispatches short-batch CMAF transcode jobs to healthy
