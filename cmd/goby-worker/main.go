@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
 
@@ -80,13 +81,15 @@ func main() {
 		"duration_ms", warmupRes.Duration.Milliseconds(),
 	)
 
+	procs, sessions := gpupool.ShardSlots(cfg.EncodeSlots, cfg.HelperSessions)
 	warmPool := NewWarmPoolExecutor(WarmPoolConfig{
-		HelperBin:        helperBin,
-		PoolSize:         cfg.EncodeSlots,
-		MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-		CacheDir:         resolvedCacheDir,
-		Hardware:         hw,
-		Logger:           logger,
+		HelperBin:         helperBin,
+		PoolSize:          procs,
+		SessionsPerHelper: sessions,
+		MaxJobsPerHelper:  cfg.MaxJobsPerHelper,
+		CacheDir:          resolvedCacheDir,
+		Hardware:          hw,
+		Logger:            logger,
 	})
 	warmPool.SetWarmupResult(warmupRes)
 	if helperBin != "" {

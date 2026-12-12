@@ -22,6 +22,8 @@ import (
 
 const (
 	DefaultPoolSize           = 2
+	DefaultSessionsPerHelper  = 1
+	MaxSessionsPerHelper      = 8
 	DefaultMaxJobsPerHelper   = 256
 	defaultStartupTimeout     = 10 * time.Second
 	defaultCancelTimeout      = 1 * time.Second
@@ -63,6 +65,7 @@ type Config struct {
 	HelperArgs         []string
 	Lane               string
 	PoolSize           int
+	SessionsPerHelper  int
 	MaxJobsPerHelper   int
 	StartupTimeout     time.Duration
 	CancelTimeout      time.Duration
@@ -76,33 +79,35 @@ type Config struct {
 
 // Stats exposes live operational metrics for a persistent GPU helper Pool.
 type Stats struct {
-	Enabled       bool   `json:"enabled"`
-	Lane          string `json:"lane,omitempty"`
-	PoolSize      int    `json:"pool_size"`
-	WarmReady     int    `json:"warm_ready"`
-	Busy          int    `json:"busy"`
-	JobsServed    int64  `json:"jobs_served"`
-	FallbackJobs  int64  `json:"fallback_jobs"`
-	FastCancels   int64  `json:"fast_cancels"`
-	Respawns      int64  `json:"respawns"`
-	SessionHits   int64  `json:"session_hits"`
-	SessionMisses int64  `json:"session_misses"`
-	ShadersWarmed int    `json:"shaders_warmed"`
-	CacheDir      string `json:"cache_dir,omitempty"`
+	Enabled           bool   `json:"enabled"`
+	Lane              string `json:"lane,omitempty"`
+	PoolSize          int    `json:"pool_size"`
+	HelperProcesses   int    `json:"helper_processes,omitempty"`
+	SessionsPerHelper int    `json:"sessions_per_helper,omitempty"`
+	WarmReady         int    `json:"warm_ready"`
+	Busy              int    `json:"busy"`
+	JobsServed        int64  `json:"jobs_served"`
+	FallbackJobs      int64  `json:"fallback_jobs"`
+	FastCancels       int64  `json:"fast_cancels"`
+	Respawns          int64  `json:"respawns"`
+	SessionHits       int64  `json:"session_hits"`
+	SessionMisses     int64  `json:"session_misses"`
+	ShadersWarmed     int    `json:"shaders_warmed"`
+	CacheDir          string `json:"cache_dir,omitempty"`
 }
 
 // Pool manages resident goby-gpu-helper subprocesses that keep GPU device
 // contexts, Vulkan derivations, shader caches, decoder surface pools,
 // stream-scoped AVFilterGraphs, and stateful StreamSessions warm across jobs
-// and seeks, with session-pinned LRU helper acquisition.
+// and seeks, with multi-session micro-sharding and session-pinned LRU acquisition.
 type Pool struct {
 	cfg      Config
 	cacheDir string
 	cacheEnv []string
 
 	idleMu       sync.Mutex
-	idleList     []*warmHelper // LRU ordered: index 0 = oldest, len-1 = most recently used
-	busyByStream map[string]*warmHelper
+	idleList     []*helperSlot // LRU ordered: index 0 = oldest, len-1 = most recently used
+	busyByStream map[string]*helperSlot
 	idleWake     chan struct{} // closed and replaced under idleMu whenever idleList changes
 
 	mu         sync.Mutex
@@ -132,6 +137,15 @@ type helperReadResult struct {
 	err error
 }
 
+// helperSlot represents one concurrent session slot hosted by a resident
+// warmHelper subprocess. Multiple slots share a single OS PID and warm GPU
+// device context while keeping independent stream_key affinity.
+type helperSlot struct {
+	helper          *warmHelper
+	lastStreamKey   string // protected by Pool.idleMu
+	activeStreamKey string // protected by Pool.idleMu
+}
+
 type warmHelper struct {
 	cmd        *exec.Cmd
 	procCancel context.CancelFunc
@@ -139,16 +153,25 @@ type warmHelper struct {
 	conn   *helperwire.Conn
 	stderr *syncLimitedBuffer
 
-	ctrlMsgs chan helperReadResult
+	readyCh   chan helperReadResult
+	pendingMu sync.Mutex
+	pending   map[uint64]chan helperReadResult
+	readDead  bool
+	readErr   error
+
 	stopRead chan struct{}
 	waitDone chan struct{}
 	waitErr  error
 
-	pid             int
-	ready           helperwire.ReadyPayload
-	jobsServed      int
-	lastStreamKey   string // protected by Pool.idleMu
-	activeStreamKey string // protected by Pool.idleMu
+	pid         int
+	ready       helperwire.ReadyPayload
+	maxSessions int
+
+	stateMu    sync.Mutex
+	activeJobs int
+	jobsServed int
+	draining   bool
+	retired    bool
 
 	stopOnce  sync.Once
 	killOnce  sync.Once
@@ -204,6 +227,12 @@ func New(cfg Config) *Pool {
 	if cfg.PoolSize <= 0 {
 		cfg.PoolSize = DefaultPoolSize
 	}
+	if cfg.SessionsPerHelper <= 0 {
+		cfg.SessionsPerHelper = DefaultSessionsPerHelper
+	}
+	if cfg.SessionsPerHelper > MaxSessionsPerHelper {
+		cfg.SessionsPerHelper = MaxSessionsPerHelper
+	}
 	if cfg.MaxJobsPerHelper <= 0 {
 		cfg.MaxJobsPerHelper = DefaultMaxJobsPerHelper
 	}
@@ -240,18 +269,48 @@ func New(cfg Config) *Pool {
 		cfg.Logger.Warn("failed to prepare GPU shader cache directory", "dir", cfg.CacheDir, "err", err)
 	}
 
+	maxSlots := cfg.PoolSize * cfg.SessionsPerHelper
 	poolCtx, poolCancel := context.WithCancel(context.Background())
 	return &Pool{
 		cfg:          cfg,
 		cacheDir:     resolvedDir,
 		cacheEnv:     cacheEnv,
-		idleList:     make([]*warmHelper, 0, cfg.PoolSize),
-		busyByStream: make(map[string]*warmHelper, cfg.PoolSize),
+		idleList:     make([]*helperSlot, 0, maxSlots),
+		busyByStream: make(map[string]*helperSlot, maxSlots),
 		idleWake:     make(chan struct{}),
 		allHelpers:   make(map[*warmHelper]struct{}, cfg.PoolSize),
 		poolCtx:      poolCtx,
 		poolCancel:   poolCancel,
 	}
+}
+
+func (p *Pool) maxSlots() int {
+	return p.cfg.PoolSize * p.cfg.SessionsPerHelper
+}
+
+// ShardSlots splits a target total concurrency slot count across resident
+// helper processes with up to maxSessionsPerHelper concurrent sessions each.
+// For example, ShardSlots(4, 4) -> (1 process, 4 sessions/process);
+// ShardSlots(8, 4) -> (2 processes, 4 sessions/process).
+func ShardSlots(totalSlots, maxSessionsPerHelper int) (processes, sessionsPerHelper int) {
+	if totalSlots <= 0 {
+		totalSlots = DefaultPoolSize
+	}
+	if maxSessionsPerHelper <= 0 {
+		maxSessionsPerHelper = 4
+	}
+	if maxSessionsPerHelper > MaxSessionsPerHelper {
+		maxSessionsPerHelper = MaxSessionsPerHelper
+	}
+	if totalSlots <= maxSessionsPerHelper {
+		return 1, totalSlots
+	}
+	processes = (totalSlots + maxSessionsPerHelper - 1) / maxSessionsPerHelper
+	sessionsPerHelper = (totalSlots + processes - 1) / processes
+	if sessionsPerHelper > MaxSessionsPerHelper {
+		sessionsPerHelper = MaxSessionsPerHelper
+	}
+	return processes, sessionsPerHelper
 }
 
 // SetWarmupResult records shader warmup statistics reported by WarmupGPUCaches.
@@ -301,24 +360,27 @@ func (p *Pool) Hardware() ffmpeg.HardwareMatrix {
 func (p *Pool) Stats() Stats {
 	p.mu.Lock()
 	cacheDir := p.cacheDir
+	helperProcs := len(p.allHelpers)
 	p.mu.Unlock()
 	p.idleMu.Lock()
 	warmReady := len(p.idleList)
 	p.idleMu.Unlock()
 	return Stats{
-		Enabled:       p.cfg.HelperBin != "",
-		Lane:          p.cfg.Lane,
-		PoolSize:      p.cfg.PoolSize,
-		WarmReady:     warmReady,
-		Busy:          int(p.busy.Load()),
-		JobsServed:    p.jobsServed.Load(),
-		FallbackJobs:  p.fallbackJobs.Load(),
-		FastCancels:   p.fastCancels.Load(),
-		Respawns:      p.respawns.Load(),
-		SessionHits:   p.sessionHits.Load(),
-		SessionMisses: p.sessionMisses.Load(),
-		ShadersWarmed: int(p.shadersWarmed.Load()),
-		CacheDir:      cacheDir,
+		Enabled:           p.cfg.HelperBin != "",
+		Lane:              p.cfg.Lane,
+		PoolSize:          p.maxSlots(),
+		HelperProcesses:   helperProcs,
+		SessionsPerHelper: p.cfg.SessionsPerHelper,
+		WarmReady:         warmReady,
+		Busy:              int(p.busy.Load()),
+		JobsServed:        p.jobsServed.Load(),
+		FallbackJobs:      p.fallbackJobs.Load(),
+		FastCancels:       p.fastCancels.Load(),
+		Respawns:          p.respawns.Load(),
+		SessionHits:       p.sessionHits.Load(),
+		SessionMisses:     p.sessionMisses.Load(),
+		ShadersWarmed:     int(p.shadersWarmed.Load()),
+		CacheDir:          cacheDir,
 	}
 }
 
@@ -437,15 +499,25 @@ func (p *Pool) Close(ctx context.Context) error {
 
 	var shutdownWG sync.WaitGroup
 	p.idleMu.Lock()
-	drained := append([]*warmHelper(nil), p.idleList...)
 	p.idleList = p.idleList[:0]
 	p.notifyIdleLocked()
 	p.idleMu.Unlock()
 
-	for _, h := range drained {
+	for _, h := range p.snapshotHelpers() {
 		if h == nil {
 			continue
 		}
+		h.stateMu.Lock()
+		h.draining = true
+		active := h.activeJobs
+		if active == 0 && !h.retired {
+			h.retired = true
+		} else {
+			h.stateMu.Unlock()
+			continue
+		}
+		h.stateMu.Unlock()
+
 		p.unregisterHelper(h)
 		shutdownWG.Add(1)
 		go func(helper *warmHelper) {
@@ -605,23 +677,24 @@ func (p *Pool) runJobWithFDs(
 	}
 
 	streamKey := extractStreamKeyFromSpec(spec)
-	h, ok := p.acquireHelperForStream(ctx, streamKey)
+	slot, ok := p.acquireSlotForStream(ctx, streamKey)
 	if !ok {
 		p.fallbackJobs.Add(1)
 		return nil, FallbackError{Reason: "no idle warm helper available"}
 	}
+	h := slot.helper
 
 	// Guard against helpers that exited while sitting idle in the pool.
 	select {
 	case <-h.waitDone:
-		p.retireAndRespawn(h, true)
+		p.retireSlotAndRespawn(slot, true)
 		p.fallbackJobs.Add(1)
 		return nil, FallbackError{Reason: "idle helper exited unexpectedly"}
 	default:
 	}
 
 	if validateReady != nil && !validateReady(&h.ready) {
-		p.releaseHelper(h, false)
+		p.releaseSlot(slot, false, false)
 		p.fallbackJobs.Add(1)
 		return nil, FallbackError{Reason: "warm helper hardware context mismatch"}
 	}
@@ -642,7 +715,7 @@ func (p *Pool) runJobWithFDs(
 	} else if input != nil {
 		inR, inW, err = os.Pipe()
 		if err != nil {
-			p.releaseHelper(h, false)
+			p.releaseSlot(slot, false, false)
 			return nil, fmt.Errorf("gpupool: create input pipe: %w", err)
 		}
 		fdRoles = append(fdRoles, helperwire.FDRoleIn)
@@ -658,7 +731,7 @@ func (p *Pool) runJobWithFDs(
 			if inW != nil {
 				_ = inW.Close()
 			}
-			p.releaseHelper(h, false)
+			p.releaseSlot(slot, false, false)
 			return nil, fmt.Errorf("gpupool: create output pipe: %w", err)
 		}
 		fdRoles = append(fdRoles, helperwire.FDRoleOut)
@@ -666,6 +739,26 @@ func (p *Pool) runJobWithFDs(
 	}
 
 	seq := p.jobSeq.Add(1)
+	respCh, regErr := h.registerJob(seq)
+	if regErr != nil {
+		if inR != nil {
+			_ = inR.Close()
+		}
+		if inW != nil {
+			_ = inW.Close()
+		}
+		if outR != nil {
+			_ = outR.Close()
+		}
+		if outW != nil {
+			_ = outW.Close()
+		}
+		p.retireSlotAndRespawn(slot, true)
+		p.fallbackJobs.Add(1)
+		return nil, FallbackError{Reason: fmt.Sprintf("helper closed before dispatch: %v", regErr)}
+	}
+	defer h.unregisterJob(seq)
+
 	sendErr := h.conn.Send(helperwire.Message{
 		Op:   helperwire.OpRun,
 		ID:   seq,
@@ -692,7 +785,7 @@ func (p *Pool) runJobWithFDs(
 		if outR != nil {
 			_ = outR.Close()
 		}
-		p.retireAndRespawn(h, true)
+		p.retireSlotAndRespawn(slot, true)
 		p.fallbackJobs.Add(1)
 		return nil, FallbackError{Reason: fmt.Sprintf("send run failed: %v", sendErr)}
 	}
@@ -819,7 +912,7 @@ func (p *Pool) runJobWithFDs(
 			consumeCh <-chan consumeResult
 		)
 		if !ctrlDone {
-			ctrlCh = h.ctrlMsgs
+			ctrlCh = respCh
 		}
 		if !consumeResReceived {
 			consumeCh = consumeDone
@@ -839,7 +932,7 @@ func (p *Pool) runJobWithFDs(
 			if res.err != nil {
 				// If the helper closed outW cleanly with EOF before emitting any
 				// bytes, stay in the loop so its OpErr (including FallbackOK) or
-				// crash EOF on ctrlMsgs is observed instead of canceling.
+				// crash EOF on respCh is observed instead of canceling.
 				if outputHitEOF.Load() && !emittedAny.Load() && !ctrlDone {
 					continue
 				}
@@ -893,7 +986,7 @@ func (p *Pool) runJobWithFDs(
 			<-inputPumpDone
 			inputPumpFinished = true
 			idleTimer.Stop()
-			p.retireAndRespawn(h, true)
+			p.retireSlotAndRespawn(slot, true)
 			if helperErrPay != nil {
 				return nil, fmt.Errorf("gpu helper job error (%s): %s", helperErrPay.Code, helperErrPay.Message)
 			}
@@ -906,7 +999,7 @@ func (p *Pool) runJobWithFDs(
 	}
 
 	if helperErrPay != nil {
-		p.releaseHelper(h, false)
+		p.releaseSlot(slot, false, false)
 		canFallback := helperErrPay.FallbackOK &&
 			!emittedAny.Load() &&
 			(inW == nil || !inputConsumed.Load())
@@ -917,9 +1010,8 @@ func (p *Pool) runJobWithFDs(
 		return nil, fmt.Errorf("gpu helper job error (%s): %s", helperErrPay.Code, helperErrPay.Message)
 	}
 
-	h.jobsServed++
 	p.jobsServed.Add(1)
-	p.releaseHelper(h, false)
+	p.releaseSlot(slot, true, false)
 
 	if consumeRes.err != nil && !consumeRes.earlyStop {
 		return helperDone.Result, consumeRes.err
@@ -940,7 +1032,7 @@ handleCancel:
 		defer cancelTimer.Stop()
 
 		if !ctrlDone && consumeRes.earlyStop && ctx.Err() == nil {
-			ctrlDone = drainCtrlDoneNonBlocking(h.ctrlMsgs, seq, &helperDone)
+			ctrlDone = drainCtrlDoneNonBlocking(respCh, seq, &helperDone)
 		}
 
 		var cancelSent chan error
@@ -963,7 +1055,7 @@ handleCancel:
 				pumpCh <-chan error
 			)
 			if !ctrlDone {
-				ctrlCh = h.ctrlMsgs
+				ctrlCh = respCh
 			}
 			if inputPumpStarted && !inputPumpFinished {
 				pumpCh = inputPumpDone
@@ -1016,17 +1108,16 @@ handleCancel:
 			if inputPumpStarted && !inputPumpFinished {
 				<-inputPumpDone
 			}
-			p.retireAndRespawn(h, true)
+			p.retireSlotAndRespawn(slot, true)
 			return nil, cancelReturnError(consumeRes.earlyStop, consumeRes.err, ctx.Err(), errors.New("gpu helper cancel timed out"))
 		}
 
-		h.jobsServed++
 		if consumeRes.earlyStop && ctx.Err() == nil {
 			p.jobsServed.Add(1)
 		} else {
 			p.fastCancels.Add(1)
 		}
-		p.releaseHelper(h, false)
+		p.releaseSlot(slot, true, false)
 
 		if consumeRes.earlyStop && ctx.Err() == nil {
 			return helperDone.Result, nil
@@ -1049,7 +1140,7 @@ handleIPCError:
 	if inputPumpStarted && !inputPumpFinished {
 		<-inputPumpDone
 	}
-	p.retireAndRespawn(h, true)
+	p.retireSlotAndRespawn(slot, true)
 	if stderrMsg != "" {
 		return nil, fmt.Errorf("gpu helper IPC failed: %w (stderr: %s)", ipcErr, stderrMsg)
 	}
@@ -1137,12 +1228,12 @@ func (p *Pool) notifyIdleLocked() {
 	p.idleWake = make(chan struct{})
 }
 
-// popIdleLocked selects an idle helper under p.idleMu:
+// popIdleLocked selects an idle session slot under p.idleMu:
 //  1. Exact streamKey affinity match (highest priority — hits warm StreamSession).
-//  2. If requireExact is false: prefers a cold helper (lastStreamKey == "") first,
-//     then falls back to the least-recently-used (index 0) idle helper so active
+//  2. If requireExact is false: prefers a cold slot (lastStreamKey == "") first,
+//     then falls back to the least-recently-used (index 0) idle slot so active
 //     users' warm sessions stay pinned.
-func (p *Pool) popIdleLocked(streamKey string, requireExact bool) (*warmHelper, bool) {
+func (p *Pool) popIdleLocked(streamKey string, requireExact bool) (*helperSlot, bool) {
 	if len(p.idleList) == 0 {
 		return nil, false
 	}
@@ -1161,8 +1252,8 @@ func (p *Pool) popIdleLocked(streamKey string, requireExact bool) (*warmHelper, 
 		if requireExact {
 			return nil, false
 		}
-		for i, h := range p.idleList {
-			if h.lastStreamKey == "" {
+		for i, slot := range p.idleList {
+			if slot.lastStreamKey == "" {
 				pickIdx = i
 				break
 			}
@@ -1172,10 +1263,18 @@ func (p *Pool) popIdleLocked(streamKey string, requireExact bool) (*warmHelper, 
 		}
 	}
 
-	h := p.idleList[pickIdx]
+	slot := p.idleList[pickIdx]
 	copy(p.idleList[pickIdx:], p.idleList[pickIdx+1:])
 	p.idleList[len(p.idleList)-1] = nil
 	p.idleList = p.idleList[:len(p.idleList)-1]
+
+	slot.helper.stateMu.Lock()
+	if slot.helper.draining || slot.helper.retired {
+		slot.helper.stateMu.Unlock()
+		return nil, false
+	}
+	slot.helper.activeJobs++
+	slot.helper.stateMu.Unlock()
 
 	if streamKey != "" {
 		if exactHit {
@@ -1183,19 +1282,15 @@ func (p *Pool) popIdleLocked(streamKey string, requireExact bool) (*warmHelper, 
 		} else {
 			p.sessionMisses.Add(1)
 		}
-		h.activeStreamKey = streamKey
-		p.busyByStream[streamKey] = h
+		slot.activeStreamKey = streamKey
+		p.busyByStream[streamKey] = slot
 	} else {
-		h.activeStreamKey = ""
+		slot.activeStreamKey = ""
 	}
-	return h, true
+	return slot, true
 }
 
-func (p *Pool) acquireHelper(ctx context.Context) (*warmHelper, bool) {
-	return p.acquireHelperForStream(ctx, "")
-}
-
-func (p *Pool) acquireHelperForStream(ctx context.Context, streamKey string) (*warmHelper, bool) {
+func (p *Pool) acquireSlotForStream(ctx context.Context, streamKey string) (*helperSlot, bool) {
 	if p.cfg.HelperBin == "" || p.isClosed() {
 		return nil, false
 	}
@@ -1212,16 +1307,16 @@ func (p *Pool) acquireHelperForStream(ctx context.Context, streamKey string) (*w
 		p.idleMu.Lock()
 		// Fast path: exact stream affinity hit in idleList.
 		if streamKey != "" {
-			if h, ok := p.popIdleLocked(streamKey, true); ok {
+			if slot, ok := p.popIdleLocked(streamKey, true); ok {
 				p.idleMu.Unlock()
 				p.busy.Add(1)
-				return h, true
+				return slot, true
 			}
 		}
 
-		// If the exact stream is currently busy on a helper (e.g. a concurrent seek
-		// just sent OpCancel and is ~0.5ms away from releasing that helper), wait
-		// briefly for that exact helper rather than evicting another user's warm helper.
+		// If the exact stream is currently busy on a slot (e.g. a concurrent seek
+		// just sent OpCancel and is ~0.5ms away from releasing that slot), wait
+		// briefly for that exact slot rather than evicting another user's warm session.
 		waitForExact := false
 		if streamKey != "" && p.busyByStream[streamKey] != nil {
 			now := time.Now()
@@ -1241,10 +1336,10 @@ func (p *Pool) acquireHelperForStream(ctx context.Context, streamKey string) (*w
 		}
 
 		if !waitForExact {
-			if h, ok := p.popIdleLocked(streamKey, false); ok {
+			if slot, ok := p.popIdleLocked(streamKey, false); ok {
 				p.idleMu.Unlock()
 				p.busy.Add(1)
-				return h, true
+				return slot, true
 			}
 		}
 
@@ -1258,7 +1353,7 @@ func (p *Pool) acquireHelperForStream(ctx context.Context, streamKey string) (*w
 		rem := time.Until(waitUntil)
 		if rem <= 0 {
 			if waitForExact {
-				// Grace window expired; re-loop once to take any idle LRU helper.
+				// Grace window expired; re-loop once to take any idle LRU slot.
 				continue
 			}
 			return nil, false
@@ -1281,76 +1376,109 @@ func (p *Pool) acquireHelperForStream(ctx context.Context, streamKey string) (*w
 	}
 }
 
-func (p *Pool) clearBusyStream(h *warmHelper, preserveAffinity bool) {
-	p.idleMu.Lock()
-	if h.activeStreamKey != "" {
-		if p.busyByStream[h.activeStreamKey] == h {
-			delete(p.busyByStream, h.activeStreamKey)
+func (p *Pool) clearBusyStreamLocked(slot *helperSlot, preserveAffinity bool) {
+	if slot.activeStreamKey != "" {
+		if p.busyByStream[slot.activeStreamKey] == slot {
+			delete(p.busyByStream, slot.activeStreamKey)
 		}
 		if preserveAffinity {
-			h.lastStreamKey = h.activeStreamKey
+			slot.lastStreamKey = slot.activeStreamKey
 		}
-		h.activeStreamKey = ""
+		slot.activeStreamKey = ""
 	}
-	p.idleMu.Unlock()
 }
 
-func (p *Pool) releaseHelper(h *warmHelper, forceRecycle bool) {
-	p.busy.Add(-1)
-	if p.isClosed() {
-		p.clearBusyStream(h, false)
-		p.unregisterHelper(h)
-		p.bgWG.Add(1)
-		go func() {
-			defer p.bgWG.Done()
-			h.shutdown(p.cfg.CancelTimeout)
-		}()
-		return
+func (p *Pool) removeIdleSlotsForHelperLocked(h *warmHelper) {
+	n := 0
+	for _, s := range p.idleList {
+		if s.helper != h {
+			p.idleList[n] = s
+			n++
+		}
 	}
+	for i := n; i < len(p.idleList); i++ {
+		p.idleList[i] = nil
+	}
+	if n != len(p.idleList) {
+		p.idleList = p.idleList[:n]
+		p.notifyIdleLocked()
+	}
+}
 
-	if forceRecycle || h.jobsServed >= p.cfg.MaxJobsPerHelper {
-		p.clearBusyStream(h, false)
-		p.unregisterHelper(h)
-		p.respawns.Add(1)
-		p.bgWG.Add(1)
-		go func() {
-			defer p.bgWG.Done()
-			h.shutdown(p.cfg.CancelTimeout)
-			p.respawnOne()
-		}()
-		return
-	}
+func (p *Pool) releaseSlot(slot *helperSlot, countJob bool, forceRecycle bool) {
+	p.busy.Add(-1)
+	h := slot.helper
+	closed := p.isClosed()
 
 	p.idleMu.Lock()
-	if h.activeStreamKey != "" {
-		if p.busyByStream[h.activeStreamKey] == h {
-			delete(p.busyByStream, h.activeStreamKey)
-		}
-		h.lastStreamKey = h.activeStreamKey
-		h.activeStreamKey = ""
+	p.clearBusyStreamLocked(slot, !closed && !forceRecycle)
+	h.stateMu.Lock()
+	if countJob {
+		h.jobsServed++
 	}
-	pushed := false
-	if len(p.idleList) < p.cfg.PoolSize {
-		p.idleList = append(p.idleList, h)
+	if h.activeJobs > 0 {
+		h.activeJobs--
+	}
+	shouldDrain := closed || forceRecycle || h.draining || h.jobsServed >= p.cfg.MaxJobsPerHelper
+	if !shouldDrain && len(p.idleList) < p.maxSlots() {
+		h.stateMu.Unlock()
+		p.idleList = append(p.idleList, slot)
 		p.notifyIdleLocked()
-		pushed = true
+		p.idleMu.Unlock()
+		return
 	}
+	h.draining = true
+	lastOut := h.activeJobs == 0 && !h.retired
+	if lastOut {
+		h.retired = true
+	}
+	h.stateMu.Unlock()
+	p.removeIdleSlotsForHelperLocked(h)
 	p.idleMu.Unlock()
 
-	if !pushed {
-		p.unregisterHelper(h)
+	if !lastOut {
+		return
+	}
+	p.unregisterHelper(h)
+	if closed {
 		p.bgWG.Add(1)
 		go func() {
 			defer p.bgWG.Done()
 			h.shutdown(p.cfg.CancelTimeout)
 		}()
+		return
 	}
+	p.respawns.Add(1)
+	p.bgWG.Add(1)
+	go func() {
+		defer p.bgWG.Done()
+		h.shutdown(p.cfg.CancelTimeout)
+		p.respawnOne()
+	}()
 }
 
-func (p *Pool) retireAndRespawn(h *warmHelper, countRespawn bool) {
+func (p *Pool) retireSlotAndRespawn(slot *helperSlot, countRespawn bool) {
 	p.busy.Add(-1)
-	p.clearBusyStream(h, false)
+	h := slot.helper
+
+	p.idleMu.Lock()
+	p.clearBusyStreamLocked(slot, false)
+	h.stateMu.Lock()
+	if h.activeJobs > 0 {
+		h.activeJobs--
+	}
+	h.draining = true
+	firstRetire := !h.retired
+	h.retired = true
+	h.stateMu.Unlock()
+	p.removeIdleSlotsForHelperLocked(h)
+	p.idleMu.Unlock()
+
 	p.unregisterHelper(h)
+	if !firstRetire {
+		h.kill()
+		return
+	}
 	if countRespawn {
 		p.respawns.Add(1)
 	}
@@ -1410,23 +1538,33 @@ func (p *Pool) respawnOne() {
 
 func (p *Pool) addIdleHelper(h *warmHelper) bool {
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || len(p.allHelpers) >= p.cfg.PoolSize {
 		p.mu.Unlock()
 		return false
 	}
 	p.allHelpers[h] = struct{}{}
 	p.mu.Unlock()
 
+	sessions := h.maxSessions
+	if sessions <= 0 {
+		sessions = 1
+	}
+	if sessions > p.cfg.SessionsPerHelper {
+		sessions = p.cfg.SessionsPerHelper
+	}
+
 	p.idleMu.Lock()
-	pushed := false
-	if len(p.idleList) < p.cfg.PoolSize {
-		p.idleList = append(p.idleList, h)
+	added := 0
+	for i := 0; i < sessions && len(p.idleList) < p.maxSlots(); i++ {
+		p.idleList = append(p.idleList, &helperSlot{helper: h})
+		added++
+	}
+	if added > 0 {
 		p.notifyIdleLocked()
-		pushed = true
 	}
 	p.idleMu.Unlock()
 
-	if !pushed {
+	if added == 0 {
 		p.unregisterHelper(h)
 		return false
 	}
@@ -1487,14 +1625,16 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 	}()
 
 	h := &warmHelper{
-		cmd:        cmd,
-		procCancel: procCancel,
-		conn:       parentConn,
-		stderr:     stderrBuf,
-		ctrlMsgs:   make(chan helperReadResult, ctrlMsgBufferSize),
-		stopRead:   make(chan struct{}),
-		waitDone:   make(chan struct{}),
-		pid:        cmd.Process.Pid,
+		cmd:         cmd,
+		procCancel:  procCancel,
+		conn:        parentConn,
+		stderr:      stderrBuf,
+		readyCh:     make(chan helperReadResult, 1),
+		pending:     make(map[uint64]chan helperReadResult, p.cfg.SessionsPerHelper),
+		stopRead:    make(chan struct{}),
+		waitDone:    make(chan struct{}),
+		pid:         cmd.Process.Pid,
+		maxSessions: 1,
 	}
 
 	var readWG sync.WaitGroup
@@ -1523,6 +1663,7 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		HWDevice:                p.cfg.Hardware.DevicePath,
 		CacheDir:                xdgCacheDir,
 		VAAPIVulkanReverseHWMap: p.cfg.Hardware.Filters.VAAPIVulkanReverseHWMap,
+		MaxConcurrentJobs:       p.cfg.SessionsPerHelper,
 	}
 	if err := h.conn.Send(hello); err != nil {
 		h.kill()
@@ -1533,7 +1674,7 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 	defer timer.Stop()
 
 	select {
-	case res, ok := <-h.ctrlMsgs:
+	case res, ok := <-h.readyCh:
 		closeFiles(res.fds)
 		if !ok || res.err != nil {
 			h.kill()
@@ -1551,6 +1692,14 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		if ready.PID > 0 {
 			h.pid = ready.PID
 		}
+		negotiated := ready.MaxConcurrentJobs
+		if negotiated <= 0 {
+			negotiated = 1
+		}
+		if negotiated > p.cfg.SessionsPerHelper {
+			negotiated = p.cfg.SessionsPerHelper
+		}
+		h.maxSessions = negotiated
 		return h, nil
 
 	case <-timer.C:
@@ -1563,23 +1712,103 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 	}
 }
 
+func (h *warmHelper) registerJob(seq uint64) (chan helperReadResult, error) {
+	h.pendingMu.Lock()
+	defer h.pendingMu.Unlock()
+	if h.readDead {
+		if h.readErr != nil {
+			return nil, h.readErr
+		}
+		return nil, io.ErrUnexpectedEOF
+	}
+	ch := make(chan helperReadResult, 1)
+	h.pending[seq] = ch
+	return ch, nil
+}
+
+func (h *warmHelper) unregisterJob(seq uint64) {
+	h.pendingMu.Lock()
+	delete(h.pending, seq)
+	h.pendingMu.Unlock()
+}
+
 func (h *warmHelper) readLoop() {
-	defer close(h.ctrlMsgs)
+	readySent := false
+	defer func() {
+		if !readySent {
+			close(h.readyCh)
+		}
+	}()
+
 	for {
 		msg, fds, err := h.conn.RecvMessage()
 		if err != nil {
 			closeFiles(fds)
-			select {
-			case h.ctrlMsgs <- helperReadResult{err: err}:
-			case <-h.stopRead:
+			if !readySent {
+				readySent = true
+				select {
+				case h.readyCh <- helperReadResult{err: err}:
+				case <-h.stopRead:
+				}
 			}
+			h.pendingMu.Lock()
+			h.readDead = true
+			h.readErr = err
+			for id, ch := range h.pending {
+				select {
+				case ch <- helperReadResult{err: err}:
+				default:
+				}
+				delete(h.pending, id)
+			}
+			h.pendingMu.Unlock()
 			return
 		}
-		select {
-		case h.ctrlMsgs <- helperReadResult{msg: msg, fds: fds}:
-		case <-h.stopRead:
+
+		if !readySent {
+			readySent = true
+			select {
+			case h.readyCh <- helperReadResult{msg: msg, fds: fds}:
+			case <-h.stopRead:
+				closeFiles(fds)
+				return
+			}
+			continue
+		}
+
+		if msg.Op == helperwire.OpPong {
 			closeFiles(fds)
-			return
+			continue
+		}
+
+		h.pendingMu.Lock()
+		var target chan helperReadResult
+		var targetID uint64
+		if msg.ID != 0 {
+			if ch, ok := h.pending[msg.ID]; ok {
+				target = ch
+				targetID = msg.ID
+			}
+		} else if len(h.pending) == 1 {
+			for id, ch := range h.pending {
+				target = ch
+				targetID = id
+			}
+		}
+		if target != nil {
+			delete(h.pending, targetID)
+		}
+		h.pendingMu.Unlock()
+
+		if target != nil {
+			select {
+			case target <- helperReadResult{msg: msg, fds: fds}:
+			case <-h.stopRead:
+				closeFiles(fds)
+				return
+			}
+		} else {
+			closeFiles(fds)
 		}
 	}
 }

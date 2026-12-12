@@ -21,6 +21,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
@@ -110,13 +111,15 @@ func NewWorkerServer(
 		logger = slog.Default()
 	}
 	if executor == nil {
+		procs, sessions := gpupool.ShardSlots(cfg.EncodeSlots, cfg.HelperSessions)
 		executor = NewWarmPoolExecutor(WarmPoolConfig{
-			HelperBin:        cfg.HelperBin,
-			PoolSize:         cfg.EncodeSlots,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			CacheDir:         cfg.GPUCacheDir,
-			Hardware:         hw,
-			Logger:           logger,
+			HelperBin:         cfg.HelperBin,
+			PoolSize:          procs,
+			SessionsPerHelper: sessions,
+			MaxJobsPerHelper:  cfg.MaxJobsPerHelper,
+			CacheDir:          cfg.GPUCacheDir,
+			Hardware:          hw,
+			Logger:            logger,
 		})
 	}
 	slotCount := cfg.EncodeSlots

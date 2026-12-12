@@ -74,6 +74,8 @@ pub struct HelloPayload {
     pub vaapi_vulkan_reverse_hwmap: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub lane: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub max_concurrent_jobs: u32,
 }
 
 /// Host -> Helper tagged JSON control envelope.
@@ -110,6 +112,7 @@ pub enum OutgoingMessage {
         hw_context_warm: bool,
         libav_version: String,
         supported_jobs: Vec<String>,
+        max_concurrent_jobs: u32,
     },
     Done {
         id: u64,
@@ -379,11 +382,13 @@ mod tests {
             hw_context_warm: true,
             libav_version: "ffmpeg-7.1".to_string(),
             supported_jobs: vec!["transcode".to_string()],
+            max_concurrent_jobs: 4,
         };
         let v: serde_json::Value = serde_json::to_value(&ready).unwrap();
         assert_eq!(v["op"], "ready");
         assert_eq!(v["pid"], 4242);
         assert_eq!(v["supported_jobs"], serde_json::json!(["transcode"]));
+        assert_eq!(v["max_concurrent_jobs"], 4);
 
         let done = OutgoingMessage::Done {
             id: 7,
@@ -417,7 +422,7 @@ mod tests {
     #[test]
     fn parse_incoming_messages_handles_nulls_and_omitted_fields() {
         let hello: IncomingMessage = serde_json::from_slice(
-            br#"{"op":"hello","hw_backend":"vaapi","hw_device":null,"lane":"background"}"#,
+            br#"{"op":"hello","hw_backend":"vaapi","hw_device":null,"lane":"background","max_concurrent_jobs":4}"#,
         )
         .unwrap();
         match hello {
@@ -425,6 +430,7 @@ mod tests {
                 assert_eq!(h.hw_backend, "vaapi");
                 assert_eq!(h.hw_device, "");
                 assert_eq!(h.lane, "background");
+                assert_eq!(h.max_concurrent_jobs, 4);
             }
             other => panic!("unexpected: {:?}", other),
         }

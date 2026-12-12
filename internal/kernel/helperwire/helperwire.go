@@ -96,6 +96,7 @@ type Message struct {
 	HWDevice                string `json:"hw_device,omitempty"`
 	CacheDir                string `json:"cache_dir,omitempty"`
 	VAAPIVulkanReverseHWMap bool   `json:"vaapi_vulkan_reverse_hwmap,omitempty"`
+	MaxConcurrentJobs       int    `json:"max_concurrent_jobs,omitempty"`
 
 	// Ready fields
 	PID           int      `json:"pid,omitempty"`
@@ -121,17 +122,19 @@ type HelloPayload struct {
 	HWDevice                string `json:"hw_device,omitempty"`
 	CacheDir                string `json:"cache_dir,omitempty"`
 	VAAPIVulkanReverseHWMap bool   `json:"vaapi_vulkan_reverse_hwmap,omitempty"`
+	MaxConcurrentJobs       int    `json:"max_concurrent_jobs,omitempty"`
 }
 
 // ReadyPayload is emitted by the helper once its persistent GPU/libav context is warm.
 type ReadyPayload struct {
-	Op            string   `json:"op,omitempty"`
-	PID           int      `json:"pid"`
-	HWBackend     string   `json:"hw_backend"`
-	HWDevice      string   `json:"hw_device,omitempty"`
-	HWContextWarm bool     `json:"hw_context_warm"`
-	LibavVersion  string   `json:"libav_version,omitempty"`
-	SupportedJobs []string `json:"supported_jobs,omitempty"`
+	Op                string   `json:"op,omitempty"`
+	PID               int      `json:"pid"`
+	HWBackend         string   `json:"hw_backend"`
+	HWDevice          string   `json:"hw_device,omitempty"`
+	HWContextWarm     bool     `json:"hw_context_warm"`
+	LibavVersion      string   `json:"libav_version,omitempty"`
+	SupportedJobs     []string `json:"supported_jobs,omitempty"`
+	MaxConcurrentJobs int      `json:"max_concurrent_jobs,omitempty"`
 }
 
 // SegmentWindow describes one variable-duration target segment boundary [StartMS, EndMS)
@@ -222,13 +225,14 @@ type JobErrorPayload struct {
 // ReadyPayload extracts a ReadyPayload view from a ready Message.
 func (m Message) ReadyPayload() ReadyPayload {
 	return ReadyPayload{
-		Op:            m.Op,
-		PID:           m.PID,
-		HWBackend:     m.HWBackend,
-		HWDevice:      m.HWDevice,
-		HWContextWarm: m.HWContextWarm,
-		LibavVersion:  m.LibavVersion,
-		SupportedJobs: append([]string(nil), m.SupportedJobs...),
+		Op:                m.Op,
+		PID:               m.PID,
+		HWBackend:         m.HWBackend,
+		HWDevice:          m.HWDevice,
+		HWContextWarm:     m.HWContextWarm,
+		LibavVersion:      m.LibavVersion,
+		SupportedJobs:     append([]string(nil), m.SupportedJobs...),
+		MaxConcurrentJobs: m.MaxConcurrentJobs,
 	}
 }
 

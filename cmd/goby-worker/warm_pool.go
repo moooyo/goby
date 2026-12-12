@@ -24,6 +24,7 @@ type WarmPoolConfig struct {
 	HelperBin          string
 	HelperArgs         []string
 	PoolSize           int
+	SessionsPerHelper  int
 	MaxJobsPerHelper   int
 	StartupTimeout     time.Duration
 	CancelTimeout      time.Duration
@@ -61,6 +62,7 @@ func NewWarmPoolExecutor(cfg WarmPoolConfig) *WarmPoolExecutor {
 		HelperBin:          cfg.HelperBin,
 		HelperArgs:         cfg.HelperArgs,
 		PoolSize:           cfg.PoolSize,
+		SessionsPerHelper:  cfg.SessionsPerHelper,
 		MaxJobsPerHelper:   maxJobs,
 		StartupTimeout:     cfg.StartupTimeout,
 		CancelTimeout:      cfg.CancelTimeout,

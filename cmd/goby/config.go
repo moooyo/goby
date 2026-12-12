@@ -70,6 +70,7 @@ type Config struct {
 	HelperBin              string
 	HelperArgs             []string
 	WarmPoolSize           int
+	HelperSessions         int
 	MaxPoolSlots           int
 	QueueTimeout           time.Duration
 	MaxJobsPerHelper       int
@@ -204,6 +205,15 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		warmPoolSize = v
 	}
 
+	helperSessions := 4
+	if raw := strings.TrimSpace(getenv("GOBY_HELPER_SESSIONS")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 || v > 8 {
+			return Config{}, fmt.Errorf("config: invalid GOBY_HELPER_SESSIONS %q: must be integer in [1, 8]", raw)
+		}
+		helperSessions = v
+	}
+
 	maxPoolSlots := 0
 	if raw := strings.TrimSpace(getenv("GOBY_MAX_POOL_SLOTS")); raw != "" {
 		v, err := strconv.Atoi(raw)
@@ -329,6 +339,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		HWDevice:               strings.TrimSpace(getenv("GOBY_HW_DEVICE")),
 		HelperBin:              strings.TrimSpace(getenv("GOBY_HELPER_BIN")),
 		WarmPoolSize:           warmPoolSize,
+		HelperSessions:         helperSessions,
 		MaxPoolSlots:           maxPoolSlots,
 		QueueTimeout:           queueTimeout,
 		MaxJobsPerHelper:       maxJobsPerHelper,
@@ -423,6 +434,9 @@ func (c Config) Validate() error {
 	}
 	if c.WarmPoolSize < 0 {
 		return errors.New("config: GOBY_WARM_POOL_SIZE must be >= 0")
+	}
+	if c.HelperSessions < 0 || c.HelperSessions > 8 {
+		return errors.New("config: GOBY_HELPER_SESSIONS must be in [0, 8]")
 	}
 	if c.MaxPoolSlots < 0 || c.MaxPoolSlots > 4096 {
 		return errors.New("config: GOBY_MAX_POOL_SLOTS must be in [0, 4096]")

@@ -703,27 +703,31 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 				"err", cacheErr,
 			)
 		}
+		warmProcs, warmSessions := gpupool.ShardSlots(cfg.WarmPoolSize, cfg.HelperSessions)
 		warmPool = gpupool.New(gpupool.Config{
-			HelperBin:        helperBin,
-			HelperArgs:       cfg.HelperArgs,
-			Lane:             helperwire.LaneInteractive,
-			PoolSize:         cfg.WarmPoolSize,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			AcquireWait:      3 * time.Second,
-			CacheDir:         resolvedCacheDir,
-			Hardware:         localHW,
-			Logger:           logger,
+			HelperBin:         helperBin,
+			HelperArgs:        cfg.HelperArgs,
+			Lane:              helperwire.LaneInteractive,
+			PoolSize:          warmProcs,
+			SessionsPerHelper: warmSessions,
+			MaxJobsPerHelper:  cfg.MaxJobsPerHelper,
+			AcquireWait:       3 * time.Second,
+			CacheDir:          resolvedCacheDir,
+			Hardware:          localHW,
+			Logger:            logger,
 		})
+		bgProcs, bgSessions := gpupool.ShardSlots(4, cfg.HelperSessions)
 		bgPool = gpupool.New(gpupool.Config{
-			HelperBin:        helperBin,
-			HelperArgs:       cfg.HelperArgs,
-			Lane:             helperwire.LaneBackground,
-			PoolSize:         2,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			AcquireWait:      3 * time.Second,
-			CacheDir:         resolvedCacheDir,
-			Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
-			Logger:           logger,
+			HelperBin:         helperBin,
+			HelperArgs:        cfg.HelperArgs,
+			Lane:              helperwire.LaneBackground,
+			PoolSize:          bgProcs,
+			SessionsPerHelper: bgSessions,
+			MaxJobsPerHelper:  cfg.MaxJobsPerHelper,
+			AcquireWait:       3 * time.Second,
+			CacheDir:          resolvedCacheDir,
+			Hardware:          ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			Logger:            logger,
 		})
 	}
 	tcRunner := deps.TranscodeRunner

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -70,7 +71,11 @@ func runGPUPoolMockHelper() int {
 			_ = f.Close()
 		}
 	}
-	appendLog(fmt.Sprintf("HELLO pid=%d lane=%s reverse_hwmap=%v", os.Getpid(), hello.Lane, hello.VAAPIVulkanReverseHWMap))
+	appendLog(fmt.Sprintf("HELLO pid=%d lane=%s reverse_hwmap=%v max_jobs=%d", os.Getpid(), hello.Lane, hello.VAAPIVulkanReverseHWMap, hello.MaxConcurrentJobs))
+
+	if hello.MaxConcurrentJobs > 1 {
+		return runMultiSessionMockHelper(conn, hello, appendLog)
+	}
 
 	if err := conn.Send(helperwire.Message{
 		Op:            helperwire.OpReady,
@@ -1053,55 +1058,55 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 	}
 
 	// 1. Cold acquisitions bind distinct streams to cold helpers without eviction.
-	a, ok := p.acquireHelperForStream(ctx, "stream-A")
-	if !ok || a.pid != 101 {
-		t.Fatalf("stream-A cold acquire got pid=%v ok=%v, want 101", a, ok)
+	a, ok := p.acquireSlotForStream(ctx, "stream-A")
+	if !ok || a.helper.pid != 101 {
+		t.Fatalf("stream-A cold acquire got slot=%v ok=%v, want 101", a, ok)
 	}
-	p.releaseHelper(a, false)
+	p.releaseSlot(a, false, false)
 
-	b, ok := p.acquireHelperForStream(ctx, "stream-B")
-	if !ok || b.pid != 102 {
-		t.Fatalf("stream-B cold acquire got pid=%v ok=%v, want 102", b, ok)
+	b, ok := p.acquireSlotForStream(ctx, "stream-B")
+	if !ok || b.helper.pid != 102 {
+		t.Fatalf("stream-B cold acquire got slot=%v ok=%v, want 102", b, ok)
 	}
-	p.releaseHelper(b, false)
+	p.releaseSlot(b, false, false)
 
-	c, ok := p.acquireHelperForStream(ctx, "stream-C")
-	if !ok || c.pid != 103 {
-		t.Fatalf("stream-C cold acquire got pid=%v ok=%v, want 103", c, ok)
+	c, ok := p.acquireSlotForStream(ctx, "stream-C")
+	if !ok || c.helper.pid != 103 {
+		t.Fatalf("stream-C cold acquire got slot=%v ok=%v, want 103", c, ok)
 	}
-	p.releaseHelper(c, false)
+	p.releaseSlot(c, false, false)
 
 	// 2. Re-acquiring stream-A must hit h1 (exact affinity), moving h1 to MRU tail.
-	a2, ok := p.acquireHelperForStream(ctx, "stream-A")
-	if !ok || a2.pid != 101 {
-		t.Fatalf("stream-A affinity hit got pid=%d ok=%v, want 101", a2.pid, ok)
+	a2, ok := p.acquireSlotForStream(ctx, "stream-A")
+	if !ok || a2.helper.pid != 101 {
+		t.Fatalf("stream-A affinity hit got pid=%d ok=%v, want 101", a2.helper.pid, ok)
 	}
-	p.releaseHelper(a2, false)
+	p.releaseSlot(a2, false, false)
 
 	// Idle LRU order is now: [h2 (stream-B, oldest), h3 (stream-C), h1 (stream-A, MRU)].
 	// 3. A new stream-D must evict LRU h2 (stream-B), preserving h3 and h1.
-	d, ok := p.acquireHelperForStream(ctx, "stream-D")
-	if !ok || d.pid != 102 {
-		t.Fatalf("stream-D LRU eviction got pid=%d ok=%v, want 102 (oldest)", d.pid, ok)
+	d, ok := p.acquireSlotForStream(ctx, "stream-D")
+	if !ok || d.helper.pid != 102 {
+		t.Fatalf("stream-D LRU eviction got pid=%d ok=%v, want 102 (oldest)", d.helper.pid, ok)
 	}
-	p.releaseHelper(d, false)
+	p.releaseSlot(d, false, false)
 
 	// 4. Affinity grace wait: while stream-A is busy on h1 (simulating OpCancel in
 	// flight), a concurrent seek for stream-A waits briefly for h1 instead of
 	// stealing h3 or h2.
-	aBusy, ok := p.acquireHelperForStream(ctx, "stream-A")
-	if !ok || aBusy.pid != 101 {
-		t.Fatalf("stream-A busy acquire got pid=%d, want 101", aBusy.pid)
+	aBusy, ok := p.acquireSlotForStream(ctx, "stream-A")
+	if !ok || aBusy.helper.pid != 101 {
+		t.Fatalf("stream-A busy acquire got pid=%d, want 101", aBusy.helper.pid)
 	}
 	go func() {
 		time.Sleep(3 * time.Millisecond)
-		p.releaseHelper(aBusy, false)
+		p.releaseSlot(aBusy, false, false)
 	}()
-	aNext, ok := p.acquireHelperForStream(ctx, "stream-A")
-	if !ok || aNext.pid != 101 {
-		t.Fatalf("stream-A grace-wait acquire got pid=%d ok=%v, want 101", aNext.pid, ok)
+	aNext, ok := p.acquireSlotForStream(ctx, "stream-A")
+	if !ok || aNext.helper.pid != 101 {
+		t.Fatalf("stream-A grace-wait acquire got pid=%d ok=%v, want 101", aNext.helper.pid, ok)
 	}
-	p.releaseHelper(aNext, false)
+	p.releaseSlot(aNext, false, false)
 
 	st := p.Stats()
 	if st.SessionHits != 3 {
@@ -1109,6 +1114,332 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 	}
 	if st.SessionMisses != 4 {
 		t.Fatalf("SessionMisses=%d want 4", st.SessionMisses)
+	}
+}
+
+func runMultiSessionMockHelper(conn *helperwire.Conn, hello helperwire.Message, appendLog func(string)) int {
+	if err := conn.Send(helperwire.Message{
+		Op:                helperwire.OpReady,
+		PID:               os.Getpid(),
+		HWBackend:         hello.HWBackend,
+		HWDevice:          hello.HWDevice,
+		HWContextWarm:     true,
+		LibavVersion:      "gpupool-mock/multisession",
+		SupportedJobs:     []string{helperwire.JobKindTranscode, helperwire.JobKindProbe},
+		MaxConcurrentJobs: hello.MaxConcurrentJobs,
+	}); err != nil {
+		return 7
+	}
+
+	var (
+		mu      sync.Mutex
+		cancels = make(map[uint64]chan struct{})
+		wg      sync.WaitGroup
+	)
+	cancelAll := func() {
+		mu.Lock()
+		for id, ch := range cancels {
+			close(ch)
+			delete(cancels, id)
+		}
+		mu.Unlock()
+	}
+
+	for {
+		msg, fds, err := conn.RecvMessage()
+		if err != nil {
+			closeFiles(fds)
+			cancelAll()
+			wg.Wait()
+			return 0
+		}
+		switch msg.Op {
+		case helperwire.OpShutdown:
+			closeFiles(fds)
+			cancelAll()
+			wg.Wait()
+			return 0
+		case helperwire.OpPing:
+			closeFiles(fds)
+			_ = conn.Send(helperwire.Message{Op: helperwire.OpPong})
+		case helperwire.OpCancel:
+			closeFiles(fds)
+			mu.Lock()
+			if msg.ID == 0 {
+				for id, ch := range cancels {
+					close(ch)
+					delete(cancels, id)
+				}
+			} else if ch, ok := cancels[msg.ID]; ok {
+				close(ch)
+				delete(cancels, msg.ID)
+			}
+			mu.Unlock()
+		case helperwire.OpRun:
+			inFD, outFD := mapFDsByRole(msg.FDs, fds)
+			cancelCh := make(chan struct{})
+			mu.Lock()
+			cancels[msg.ID] = cancelCh
+			mu.Unlock()
+
+			wg.Add(1)
+			go func(m helperwire.Message, inF, outF *os.File, cCh chan struct{}) {
+				defer wg.Done()
+				defer func() {
+					if inF != nil {
+						_ = inF.Close()
+					}
+					if outF != nil {
+						_ = outF.Close()
+					}
+					mu.Lock()
+					delete(cancels, m.ID)
+					mu.Unlock()
+				}()
+
+				var payload helperwire.JobStartPayload
+				_ = json.Unmarshal(m.Spec, &payload)
+				appendLog(fmt.Sprintf("RUN pid=%d id=%d job=%s", os.Getpid(), m.ID, payload.JobID))
+
+				switch {
+				case payload.JobID == "crash":
+					os.Exit(99)
+				case payload.JobID == "hold-until-cancel":
+					<-cCh
+					_ = conn.Send(helperwire.Message{Op: helperwire.OpDone, ID: m.ID, JobID: payload.JobID, Canceled: true})
+				case strings.HasPrefix(payload.JobID, "sleep-"):
+					select {
+					case <-time.After(120 * time.Millisecond):
+						if outF != nil {
+							_, _ = outF.Write([]byte("ok:" + payload.JobID))
+						}
+						_ = outF.Close()
+						outF = nil
+						_ = conn.Send(helperwire.Message{Op: helperwire.OpDone, ID: m.ID, JobID: payload.JobID, Frames: 1})
+					case <-cCh:
+						_ = conn.Send(helperwire.Message{Op: helperwire.OpDone, ID: m.ID, JobID: payload.JobID, Canceled: true})
+					}
+				default:
+					if outF != nil {
+						_, _ = outF.Write([]byte("ok:" + payload.JobID))
+					}
+					_ = outF.Close()
+					outF = nil
+					_ = conn.Send(helperwire.Message{Op: helperwire.OpDone, ID: m.ID, JobID: payload.JobID, Frames: 1})
+				}
+			}(msg, inFD, outFD, cancelCh)
+		default:
+			closeFiles(fds)
+		}
+	}
+}
+
+func TestPoolMultiSessionSharedProcessConcurrencyCancelDrainAndCrash(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socketpair helper test")
+	}
+
+	logPath := filepath.Join(t.TempDir(), "multisession.log")
+	t.Setenv(envWantGPUPoolMock, "1")
+	t.Setenv(envGPUPoolMockLog, logPath)
+
+	// Single helper process hosting 4 concurrent shared-GPU sessions.
+	pool := New(Config{
+		HelperBin:          os.Args[0],
+		HelperArgs:         []string{"-test.run=TestGPUPoolMockHelper"},
+		PoolSize:           1,
+		SessionsPerHelper:  4,
+		MaxJobsPerHelper:   6,
+		StartupTimeout:     5 * time.Second,
+		CancelTimeout:      2 * time.Second,
+		AcquireWait:        2 * time.Second,
+		RespawnBaseBackoff: 10 * time.Millisecond,
+		RespawnMaxBackoff:  50 * time.Millisecond,
+		Hardware:           ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err := pool.Start(context.Background()); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+
+	st := pool.Stats()
+	if st.HelperProcesses != 1 || st.SessionsPerHelper != 4 || st.PoolSize != 4 || st.WarmReady != 4 {
+		t.Fatalf("initial multi-session stats = %+v, want procs=1 sessions=4 pool=4 warm=4", st)
+	}
+	initialPID := pool.ActiveHelperPIDs()[0]
+
+	// 1. Run 4 jobs concurrently on the EXACT SAME single helper PID.
+	// Each sleeps 120ms; running sequentially would take >=480ms, parallel ~120ms.
+	t0 := time.Now()
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			jid := fmt.Sprintf("sleep-%d", idx)
+			var got string
+			err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+				JobID:      jid,
+				StreamKey:  fmt.Sprintf("stream-%d", idx),
+				Mode:       "window_cmaf",
+				InputMode:  "local_file",
+				VideoCodec: "h264",
+			}, nil, func(r io.Reader) (bool, error) {
+				b, rerr := io.ReadAll(r)
+				got = string(b)
+				return false, rerr
+			})
+			if err != nil {
+				errs <- fmt.Errorf("job %s: %w", jid, err)
+				return
+			}
+			if got != "ok:"+jid {
+				errs <- fmt.Errorf("job %s output=%q, want ok:%s", jid, got, jid)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(t0); elapsed >= 420*time.Millisecond {
+		t.Fatalf("4 concurrent jobs on 1 multi-session helper took %s, expected parallel execution (<420ms)", elapsed)
+	}
+	if gotPIDs := pool.ActiveHelperPIDs(); len(gotPIDs) != 1 || gotPIDs[0] != initialPID {
+		t.Fatalf("expected single helper PID %d, got %v", initialPID, gotPIDs)
+	}
+
+	// 2. Per-job isolated cancel: cancel job A while sibling job B finishes cleanly
+	// on the SAME helper PID, and hitting MaxJobsPerHelper=6 gracefully drains B
+	// before respawning 1 replacement helper process.
+	cancelCtx, cancelA := context.WithCancel(context.Background())
+	aDone := make(chan error, 1)
+	go func() {
+		aDone <- pool.RunJob(cancelCtx, helperwire.JobStartPayload{
+			JobID:      "hold-until-cancel",
+			Mode:       "window_cmaf",
+			InputMode:  "local_file",
+			VideoCodec: "h264",
+		}, nil, func(r io.Reader) (bool, error) {
+			_, rerr := io.ReadAll(r)
+			return false, rerr
+		})
+	}()
+
+	bDone := make(chan error, 1)
+	go func() {
+		var got string
+		err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+			JobID:      "sleep-sibling",
+			Mode:       "window_cmaf",
+			InputMode:  "local_file",
+			VideoCodec: "h264",
+		}, nil, func(r io.Reader) (bool, error) {
+			b, rerr := io.ReadAll(r)
+			got = string(b)
+			return false, rerr
+		})
+		if err == nil && got != "ok:sleep-sibling" {
+			err = fmt.Errorf("sibling got %q", got)
+		}
+		bDone <- err
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancelA()
+
+	if err := <-aDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled job A err = %v, want context.Canceled", err)
+	}
+	if err := <-bDone; err != nil {
+		t.Fatalf("sibling job B must survive job A cancel + graceful drain, got err = %v", err)
+	}
+
+	// Wait for graceful MaxJobsPerHelper=6 recycle to respawn 1 new helper with 4 slots.
+	deadline := time.Now().Add(3 * time.Second)
+	var recycledPID int
+	for time.Now().Before(deadline) {
+		cur := pool.Stats()
+		pids := pool.ActiveHelperPIDs()
+		if cur.Busy == 0 && cur.WarmReady == 4 && cur.HelperProcesses == 1 && cur.Respawns == 1 && len(pids) == 1 && pids[0] != initialPID {
+			recycledPID = pids[0]
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if recycledPID == 0 {
+		t.Fatalf("graceful multi-session recycle did not complete cleanly: stats=%+v pids=%v", pool.Stats(), pool.ActiveHelperPIDs())
+	}
+
+	// 3. Sudden crash with 2 jobs in flight must trigger ONLY ONE respawn (not 2).
+	holdDone := make(chan error, 1)
+	go func() {
+		holdDone <- pool.RunJob(context.Background(), helperwire.JobStartPayload{
+			JobID:      "hold-until-cancel",
+			Mode:       "window_cmaf",
+			InputMode:  "local_file",
+			VideoCodec: "h264",
+		}, nil, func(r io.Reader) (bool, error) {
+			_, rerr := io.ReadAll(r)
+			return false, rerr
+		})
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	crashErr := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+		JobID:      "crash",
+		Mode:       "window_cmaf",
+		InputMode:  "local_file",
+		VideoCodec: "h264",
+	}, nil, func(r io.Reader) (bool, error) {
+		_, rerr := io.ReadAll(r)
+		return false, rerr
+	})
+	if crashErr == nil {
+		t.Fatal("expected IPC error from crashed helper")
+	}
+	if err := <-holdDone; err == nil {
+		t.Fatal("expected sibling in-flight job to observe helper crash EOF")
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	recovered := false
+	for time.Now().Before(deadline) {
+		cur := pool.Stats()
+		pids := pool.ActiveHelperPIDs()
+		if cur.Busy == 0 && cur.WarmReady == 4 && cur.HelperProcesses == 1 && cur.Respawns == 2 && len(pids) == 1 && pids[0] != recycledPID {
+			recovered = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !recovered {
+		t.Fatalf("multi-session crash recovery did not respawn exactly once: stats=%+v pids=%v", pool.Stats(), pool.ActiveHelperPIDs())
+	}
+}
+
+func TestShardSlots(t *testing.T) {
+	cases := []struct {
+		total, maxPer  int
+		wantP, wantS   int
+	}{
+		{1, 4, 1, 1},
+		{2, 4, 1, 2},
+		{4, 4, 1, 4},
+		{6, 4, 2, 3},
+		{8, 4, 2, 4},
+		{16, 4, 4, 4},
+		{4, 1, 4, 1},
+		{0, 0, 1, 2},
+	}
+	for _, tc := range cases {
+		p, s := ShardSlots(tc.total, tc.maxPer)
+		if p != tc.wantP || s != tc.wantS {
+			t.Fatalf("ShardSlots(%d, %d) = (%d, %d), want (%d, %d)", tc.total, tc.maxPer, p, s, tc.wantP, tc.wantS)
+		}
 	}
 }
 
