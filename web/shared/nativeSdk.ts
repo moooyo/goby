@@ -315,11 +315,33 @@ export interface NativeStreamTrackDTO {
   stream_url_template: string;
 }
 
+export interface NativeStreamVideoVariantDTO {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+  bitrate_bps: number;
+  codec: string;
+  stream_url_template: string;
+}
+
+export interface NativeStreamAudioTrackDTO {
+  index: number;
+  codec: string;
+  channels?: number;
+  language?: string;
+  title?: string;
+  is_default: boolean;
+  stream_url_template: string;
+}
+
 export interface NativeStreamManifestDTO {
   duration_ms: number;
   grid_duration_ms: number;
   video?: NativeStreamTrackDTO;
   audio?: NativeStreamTrackDTO;
+  video_variants?: NativeStreamVideoVariantDTO[];
+  audio_tracks?: NativeStreamAudioTrackDTO[];
 }
 
 export interface PlaybackSessionResponse {

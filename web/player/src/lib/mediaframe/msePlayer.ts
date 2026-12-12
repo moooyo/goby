@@ -1,4 +1,10 @@
-import type { NativeStreamManifestDTO, NativeStreamTrackDTO } from '../../../../shared/nativeSdk.ts';
+import type {
+  NativeStreamAudioTrackDTO,
+  NativeStreamManifestDTO,
+  NativeStreamTrackDTO,
+  NativeStreamVideoVariantDTO,
+} from '../../../../shared/nativeSdk.ts';
+import { ThroughputAbrController } from './abr.ts';
 import {
   MediaFrameFlag,
   MediaFrameParser,
@@ -32,6 +38,8 @@ export interface NativeMediaFramePlayerOptions {
   resolveUrl: (rawPath: string) => string;
   startSec?: number;
   onReady?: () => void;
+  onVideoVariantChanged?: (variant: NativeStreamVideoVariantDTO, index: number) => void;
+  onAudioTrackChanged?: (track: NativeStreamAudioTrackDTO) => void;
   onFallback?: (reason: string) => void;
   onError?: (message: string) => void;
 }
@@ -41,9 +49,9 @@ function trackMimeType(kind: 'video' | 'audio', codec: string): string {
 }
 
 /**
- * Checks whether the current browser can play every track in the native_stream
- * manifest via Safari ManagedMediaSource (iOS 17.1+ / macOS Safari 17+) or
- * standard MediaSource Extensions. Returns null when HLS fallback should run.
+ * Checks whether the current browser can play every primary track in the
+ * native_stream manifest via Safari ManagedMediaSource (iOS 17.1+ / Safari 17+)
+ * or standard MediaSource Extensions. Returns null when HLS fallback should run.
  */
 export function detectNativeMseEngine(manifest: NativeStreamManifestDTO | undefined): DetectedMseEngine | null {
   if (!manifest || (!manifest.video && !manifest.audio)) {
@@ -73,12 +81,18 @@ export function detectNativeMseEngine(manifest: NativeStreamManifestDTO | undefi
   return null;
 }
 
+type SourceBufferOp =
+  | { kind: 'remove'; start: number; end: number }
+  | { kind: 'changeType'; mimeType: string }
+  | { kind: 'append'; data: Uint8Array };
+
 interface TrackPipeline {
   kind: 'video' | 'audio';
   track: NativeStreamTrackDTO;
   mimeType: string;
   sourceBuffer: SourceBuffer;
-  queue: Uint8Array[];
+  ops: SourceBufferOp[];
+  epoch: number;
   eosReceived: boolean;
   abortController: AbortController | null;
   streamingPromise: Promise<void> | null;
@@ -89,9 +103,9 @@ interface TrackPipeline {
  * Lightweight native MSE / Safari ManagedMediaSource player driven directly by
  * Goby's 32-byte mediaframe.v1 progressive CMAF HTTP stream.
  *
- * Eliminates .m3u8 playlist polling, fMP4 box re-parsing, and hls.js bundle
- * overhead on supported browsers while preserving instant epoch-fenced seeking
- * and tight Safari/iOS ManagedMediaSource buffer eviction.
+ * Supports independent per-track epochs for zero-renegotiation video quality
+ * hot-switching (manual + EWMA throughput ABR) and seamless multi-audio track
+ * hot-switching without interrupting the sibling track.
  */
 export class NativeMediaFramePlayer {
   private readonly video: HTMLVideoElement;
@@ -99,14 +113,22 @@ export class NativeMediaFramePlayer {
   private readonly resolveUrl: (rawPath: string) => string;
   private readonly startSec: number;
   private readonly onReady?: () => void;
+  private readonly onVideoVariantChanged?: (variant: NativeStreamVideoVariantDTO, index: number) => void;
+  private readonly onAudioTrackChanged?: (track: NativeStreamAudioTrackDTO) => void;
   private readonly onFallback?: (reason: string) => void;
   private readonly onError?: (message: string) => void;
   private readonly engine: DetectedMseEngine;
 
+  private readonly videoVariants: NativeStreamVideoVariantDTO[];
+  private readonly audioTracks: NativeStreamAudioTrackDTO[];
+  private readonly abr = new ThroughputAbrController();
+
   private mediaSource: ManagedMediaSourceInstance | MediaSource | null = null;
   private objectUrl: string | null = null;
   private tracks: TrackPipeline[] = [];
-  private epoch = 0;
+  private activeVideoVariantIdx = 0;
+  private activeAudioTrackIdx = -1;
+  private autoQuality = true;
   private destroyed = false;
   private hasPlayedFrame = false;
   private mmsStreamingAllowed = true;
@@ -123,9 +145,20 @@ export class NativeMediaFramePlayer {
     this.resolveUrl = opts.resolveUrl;
     this.startSec = Math.max(0, opts.startSec ?? 0);
     this.onReady = opts.onReady;
+    this.onVideoVariantChanged = opts.onVideoVariantChanged;
+    this.onAudioTrackChanged = opts.onAudioTrackChanged;
     this.onFallback = opts.onFallback;
     this.onError = opts.onError;
     this.engine = engine;
+
+    this.videoVariants = (opts.manifest.video_variants ?? []).filter((v) =>
+      engine.ctor.isTypeSupported(trackMimeType('video', v.codec)),
+    );
+    this.audioTracks = (opts.manifest.audio_tracks ?? []).filter((a) =>
+      engine.ctor.isTypeSupported(trackMimeType('audio', a.codec)),
+    );
+    const defaultAudio = this.audioTracks.find((a) => a.is_default) ?? this.audioTracks[0];
+    this.activeAudioTrackIdx = defaultAudio ? defaultAudio.index : -1;
 
     if (engine.kind === 'managed') {
       this.evictBehindSec = 15;
@@ -136,6 +169,83 @@ export class NativeMediaFramePlayer {
       this.maxBufferAheadSec = 45;
       this.resumeBufferAheadSec = 20;
     }
+  }
+
+  getVideoVariants(): readonly NativeStreamVideoVariantDTO[] {
+    return this.videoVariants;
+  }
+
+  getAudioTracks(): readonly NativeStreamAudioTrackDTO[] {
+    return this.audioTracks;
+  }
+
+  getActiveVideoVariantIndex(): number {
+    return this.activeVideoVariantIdx;
+  }
+
+  getActiveAudioTrackIndex(): number {
+    return this.activeAudioTrackIdx;
+  }
+
+  /**
+   * Switches video quality in-place without tearing down the session or
+   * interrupting audio playback. Pass 'auto' to re-enable EWMA ABR, or a
+   * variant ID / numeric index from `getVideoVariants()`.
+   * Returns true if handled via hot-switch, false if caller should renegotiate.
+   */
+  selectVideoVariant(target: string | number): boolean {
+    if (this.destroyed) return false;
+    if (target === 'auto') {
+      this.autoQuality = true;
+      return true;
+    }
+
+    const idx =
+      typeof target === 'number'
+        ? target
+        : this.videoVariants.findIndex((v) => v.id === target);
+    if (idx < 0 || idx >= this.videoVariants.length) {
+      return false;
+    }
+    this.autoQuality = false;
+    return this.applyVideoVariantIndex(idx);
+  }
+
+  /**
+   * Hot-switches the active audio track in-place without interrupting video
+   * playback or renegotiating the session. Returns false if the track is not
+   * in the hot-switchable manifest (caller should fall back to renegotiation).
+   */
+  selectAudioTrack(trackIndex: number): boolean {
+    if (this.destroyed) return false;
+    const target = this.audioTracks.find((a) => a.index === trackIndex);
+    if (!target) {
+      return false;
+    }
+    const audioPipeline = this.tracks.find((t) => t.kind === 'audio');
+    if (!audioPipeline) {
+      return false;
+    }
+    if (this.activeAudioTrackIdx === target.index) {
+      return true;
+    }
+
+    const nextMime = trackMimeType('audio', target.codec);
+    if (nextMime !== audioPipeline.mimeType && typeof audioPipeline.sourceBuffer.changeType !== 'function') {
+      return false;
+    }
+
+    this.activeAudioTrackIdx = target.index;
+    const nowSec = Math.max(0, this.video.currentTime);
+    this.restartSingleTrack(
+      audioPipeline,
+      { codec: target.codec, stream_url_template: target.stream_url_template },
+      nextMime,
+      Math.round(nowSec * 1000),
+      Math.max(0, nowSec - 0.1),
+    );
+    this.onAudioTrackChanged?.(target);
+    return true;
   }
 
   attach(): void {
@@ -163,16 +273,16 @@ export class NativeMediaFramePlayer {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.epoch += 1;
 
     this.video.removeEventListener('seeking', this.handleVideoSeeking);
     this.video.removeEventListener('timeupdate', this.handleVideoTimeUpdate);
     this.video.removeEventListener('playing', this.handleVideoPlaying);
 
     for (const tp of this.tracks) {
+      tp.epoch += 1;
       tp.abortController?.abort();
       tp.abortController = null;
-      tp.queue.length = 0;
+      tp.ops.length = 0;
     }
     this.tracks = [];
     this.wakeBackpressure();
@@ -200,6 +310,33 @@ export class NativeMediaFramePlayer {
       URL.revokeObjectURL(this.objectUrl);
       this.objectUrl = null;
     }
+  }
+
+  private applyVideoVariantIndex(idx: number): boolean {
+    const variant = this.videoVariants[idx];
+    const videoPipeline = this.tracks.find((t) => t.kind === 'video');
+    if (!variant || !videoPipeline) return false;
+    if (idx === this.activeVideoVariantIdx) return true;
+
+    const nextMime = trackMimeType('video', variant.codec);
+    if (nextMime !== videoPipeline.mimeType && typeof videoPipeline.sourceBuffer.changeType !== 'function') {
+      return false;
+    }
+
+    this.activeVideoVariantIdx = idx;
+    this.abr.markSwitched(performance.now());
+    const nowSec = Math.max(0, this.video.currentTime);
+    // Keep ~0.4s ahead so playback glides seamlessly into the new rung's IDR.
+    const replaceFromSec = nowSec + 0.4;
+    this.restartSingleTrack(
+      videoPipeline,
+      { codec: variant.codec, stream_url_template: variant.stream_url_template },
+      nextMime,
+      Math.round(nowSec * 1000),
+      replaceFromSec,
+    );
+    this.onVideoVariantChanged?.(variant, idx);
+    return true;
   }
 
   private handleVideoPlaying = (): void => {
@@ -242,7 +379,13 @@ export class NativeMediaFramePlayer {
       }
     }
 
-    this.startEpochAt(Math.round(this.startSec * 1000));
+    const startMs = Math.round(this.startSec * 1000);
+    for (const tp of this.tracks) {
+      this.restartSingleTrack(tp, tp.track, tp.mimeType, startMs, null);
+    }
+    if (this.videoVariants[0]) {
+      this.onVideoVariantChanged?.(this.videoVariants[0], 0);
+    }
     this.onReady?.();
   };
 
@@ -255,14 +398,15 @@ export class NativeMediaFramePlayer {
       track,
       mimeType,
       sourceBuffer: sb,
-      queue: [],
+      ops: [],
+      epoch: 0,
       eosReceived: false,
       abortController: null,
       streamingPromise: null,
       initSent: false,
     };
     sb.addEventListener('updateend', () => {
-      this.drainQueue(tp);
+      this.drainOps(tp);
       this.maybeEndOfStream();
     });
     sb.addEventListener('error', () => {
@@ -277,7 +421,10 @@ export class NativeMediaFramePlayer {
     if (this.isTimeBufferedInAllTracks(targetSec)) {
       return;
     }
-    this.startEpochAt(Math.max(0, Math.round(targetSec * 1000)));
+    const targetMs = Math.max(0, Math.round(targetSec * 1000));
+    for (const tp of this.tracks) {
+      this.restartSingleTrack(tp, tp.track, tp.mimeType, targetMs, null);
+    }
   };
 
   private handleVideoTimeUpdate = (): void => {
@@ -306,27 +453,46 @@ export class NativeMediaFramePlayer {
     return this.tracks.length > 0;
   }
 
-  private startEpochAt(fromMs: number): void {
-    this.epoch += 1;
-    const myEpoch = this.epoch;
+  private restartSingleTrack(
+    tp: TrackPipeline,
+    nextTrack: NativeStreamTrackDTO,
+    nextMimeType: string,
+    fromMs: number,
+    removeForwardFromSec: number | null,
+  ): void {
+    tp.epoch += 1;
+    const myEpoch = tp.epoch;
+    tp.abortController?.abort();
+    tp.ops.length = 0;
+    tp.eosReceived = false;
+    tp.initSent = false;
+    tp.track = nextTrack;
     this.wakeBackpressure();
 
-    for (const tp of this.tracks) {
-      tp.abortController?.abort();
-      tp.queue.length = 0;
-      tp.eosReceived = false;
-      tp.initSent = false;
-      if (this.mediaSource?.readyState === 'open' && !tp.sourceBuffer.updating) {
-        try {
-          tp.sourceBuffer.abort();
-        } catch {
-          // Safe to ignore if SourceBuffer has no active append.
-        }
+    if (this.mediaSource?.readyState === 'open' && !tp.sourceBuffer.updating) {
+      try {
+        tp.sourceBuffer.abort();
+      } catch {
+        // Safe to ignore when SourceBuffer has no active append.
       }
-      const ac = new AbortController();
-      tp.abortController = ac;
-      tp.streamingPromise = this.pumpTrack(tp, fromMs, myEpoch, ac.signal);
     }
+
+    if (removeForwardFromSec !== null) {
+      const endSec =
+        this.manifest.duration_ms > 0
+          ? this.manifest.duration_ms / 1000 + 10
+          : Number.POSITIVE_INFINITY;
+      tp.ops.push({ kind: 'remove', start: removeForwardFromSec, end: endSec });
+    }
+    if (nextMimeType !== tp.mimeType) {
+      tp.ops.push({ kind: 'changeType', mimeType: nextMimeType });
+      tp.mimeType = nextMimeType;
+    }
+    this.drainOps(tp);
+
+    const ac = new AbortController();
+    tp.abortController = ac;
+    tp.streamingPromise = this.pumpTrack(tp, fromMs, myEpoch, ac.signal);
   }
 
   private async pumpTrack(
@@ -348,7 +514,7 @@ export class NativeMediaFramePlayer {
 
     try {
       const resp = await fetch(url, { signal, credentials: 'omit' });
-      if (this.destroyed || myEpoch !== this.epoch) return;
+      if (this.destroyed || myEpoch !== tp.epoch) return;
       if (!resp.ok || !resp.body) {
         this.failOrFallback(`Native stream HTTP ${resp.status}`);
         return;
@@ -356,31 +522,52 @@ export class NativeMediaFramePlayer {
 
       const reader = resp.body.getReader();
       const parser = new MediaFrameParser();
+      let lastReadAt = performance.now();
 
-      while (!this.destroyed && myEpoch === this.epoch) {
+      while (!this.destroyed && myEpoch === tp.epoch) {
         await this.waitForBufferBudget(tp, myEpoch, signal);
-        if (this.destroyed || myEpoch !== this.epoch || signal.aborted) {
+        if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) {
           void reader.cancel().catch(() => undefined);
           return;
         }
 
+        const readStart = performance.now();
         const { done, value } = await reader.read();
+        const readEnd = performance.now();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
 
+        if (tp.kind === 'video') {
+          const dtMs = Math.max(1, readEnd - Math.max(lastReadAt, readStart));
+          this.abr.recordSample(value.byteLength, dtMs);
+        }
+        lastReadAt = readEnd;
+
         const frames = parser.push(value);
         for (const frame of frames) {
-          if (this.destroyed || myEpoch !== this.epoch) return;
+          if (this.destroyed || myEpoch !== tp.epoch) return;
           if (frame.header.streamEpoch !== myEpoch) continue;
 
           switch (frame.header.type) {
             case MediaFrameType.Init:
               tp.initSent = true;
-              this.enqueueBuffer(tp, frame.payload);
+              this.enqueueAppend(tp, frame.payload);
               break;
             case MediaFrameType.Part:
               if (frame.payload.byteLength > 0) {
-                this.enqueueBuffer(tp, frame.payload);
+                this.enqueueAppend(tp, frame.payload);
+              }
+              if (tp.kind === 'video' && this.autoQuality && this.videoVariants.length > 1) {
+                const targetIdx = this.abr.chooseVariant(
+                  this.videoVariants,
+                  this.activeVideoVariantIdx,
+                  this.bufferedAheadSec(tp),
+                  readEnd,
+                );
+                if (targetIdx !== this.activeVideoVariantIdx) {
+                  this.applyVideoVariantIndex(targetIdx);
+                  return;
+                }
               }
               break;
             case MediaFrameType.SegDone:
@@ -399,34 +586,67 @@ export class NativeMediaFramePlayer {
         }
       }
     } catch (err) {
-      if (signal.aborted || this.destroyed || myEpoch !== this.epoch) return;
+      if (signal.aborted || this.destroyed || myEpoch !== tp.epoch) return;
       const msg = err instanceof Error ? err.message : 'Native stream read failed';
       this.failOrFallback(msg);
     }
   }
 
-  private enqueueBuffer(tp: TrackPipeline, data: Uint8Array): void {
-    tp.queue.push(data);
-    this.drainQueue(tp);
+  private enqueueAppend(tp: TrackPipeline, data: Uint8Array): void {
+    tp.ops.push({ kind: 'append', data });
+    this.drainOps(tp);
   }
 
-  private drainQueue(tp: TrackPipeline): void {
+  private drainOps(tp: TrackPipeline): void {
     if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return;
-    if (tp.sourceBuffer.updating || tp.queue.length === 0) return;
+    while (!tp.sourceBuffer.updating && tp.ops.length > 0) {
+      const next = tp.ops[0]!;
+      if (next.kind === 'changeType') {
+        tp.ops.shift();
+        try {
+          tp.sourceBuffer.changeType?.(next.mimeType);
+        } catch (err) {
+          this.failOrFallback(err instanceof Error ? err.message : 'SourceBuffer.changeType failed');
+          return;
+        }
+        continue;
+      }
 
-    const next = tp.queue[0];
-    try {
-      const ab = next.buffer.slice(next.byteOffset, next.byteOffset + next.byteLength) as ArrayBuffer;
-      tp.sourceBuffer.appendBuffer(ab);
-      tp.queue.shift();
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'QuotaExceededError') {
-        // Emergency eviction under tight Safari/iOS memory pressure; retry on updateend.
-        const nowSec = this.video.currentTime;
-        this.evictBehind(tp, nowSec, 3);
+      if (next.kind === 'remove') {
+        tp.ops.shift();
+        const br = tp.sourceBuffer.buffered;
+        if (br.length === 0) continue;
+        const maxEnd = br.end(br.length - 1);
+        const start = Math.max(br.start(0), next.start);
+        const end = Math.min(maxEnd + 0.1, next.end);
+        if (end > start + 0.05) {
+          try {
+            tp.sourceBuffer.remove(start, end);
+            return; // Wait for updateend before next op.
+          } catch {
+            continue;
+          }
+        }
+        continue;
+      }
+
+      try {
+        const ab = next.data.buffer.slice(
+          next.data.byteOffset,
+          next.data.byteOffset + next.data.byteLength,
+        ) as ArrayBuffer;
+        tp.sourceBuffer.appendBuffer(ab);
+        tp.ops.shift();
+        return; // Wait for updateend.
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'QuotaExceededError') {
+          const nowSec = this.video.currentTime;
+          this.evictBehind(tp, nowSec, 3);
+          return;
+        }
+        this.failOrFallback(err instanceof Error ? err.message : 'SourceBuffer append failed');
         return;
       }
-      this.failOrFallback(err instanceof Error ? err.message : 'SourceBuffer append failed');
     }
   }
 
@@ -459,16 +679,16 @@ export class NativeMediaFramePlayer {
 
   private shouldResumePumping(): boolean {
     if (!this.mmsStreamingAllowed) return false;
-    return this.tracks.some((tp) => this.bufferedAheadSec(tp) < this.resumeBufferAheadSec && tp.queue.length < 4);
+    return this.tracks.some((tp) => this.bufferedAheadSec(tp) < this.resumeBufferAheadSec && tp.ops.length < 4);
   }
 
   private async waitForBufferBudget(tp: TrackPipeline, myEpoch: number, signal: AbortSignal): Promise<void> {
     while (
       !this.destroyed &&
-      myEpoch === this.epoch &&
+      myEpoch === tp.epoch &&
       !signal.aborted &&
       (!this.mmsStreamingAllowed ||
-        tp.queue.length >= 6 ||
+        tp.ops.length >= 6 ||
         this.bufferedAheadSec(tp) >= this.maxBufferAheadSec)
     ) {
       await new Promise<void>((resolve) => {
@@ -492,7 +712,7 @@ export class NativeMediaFramePlayer {
     if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return;
     if (this.tracks.length === 0) return;
     const allDone = this.tracks.every(
-      (tp) => tp.eosReceived && tp.queue.length === 0 && !tp.sourceBuffer.updating,
+      (tp) => tp.eosReceived && tp.ops.length === 0 && !tp.sourceBuffer.updating,
     );
     if (!allDone) return;
     try {

@@ -1505,6 +1505,45 @@ components:
                   type: string
                 stream_url_template:
                   type: string
+            video_variants:
+              type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  label:
+                    type: string
+                  width:
+                    type: integer
+                  height:
+                    type: integer
+                  bitrate_bps:
+                    type: integer
+                    format: int64
+                  codec:
+                    type: string
+                  stream_url_template:
+                    type: string
+            audio_tracks:
+              type: array
+              items:
+                type: object
+                properties:
+                  index:
+                    type: integer
+                  codec:
+                    type: string
+                  channels:
+                    type: integer
+                  language:
+                    type: string
+                  title:
+                    type: string
+                  is_default:
+                    type: boolean
+                  stream_url_template:
+                    type: string
         expires_at_unix_ms:
           type: integer
           format: int64

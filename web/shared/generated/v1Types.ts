@@ -97,6 +97,24 @@ export interface PlaybackSessionResponse {
       codec?: string;
       stream_url_template?: string;
     };
+    video_variants?: {
+      id?: string;
+      label?: string;
+      width?: number;
+      height?: number;
+      bitrate_bps?: number;
+      codec?: string;
+      stream_url_template?: string;
+    }[];
+    audio_tracks?: {
+      index?: number;
+      codec?: string;
+      channels?: number;
+      language?: string;
+      title?: string;
+      is_default?: boolean;
+      stream_url_template?: string;
+    }[];
   };
   expires_at_unix_ms?: number;
 }

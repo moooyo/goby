@@ -103,6 +103,7 @@ export function PlayerPage({
   const [durationMs, setDurationMs] = useState(0);
 
   const [selectedAudioIdx, setSelectedAudioIdx] = useState<number | undefined>(undefined);
+  const [negotiatedAudioIdx, setNegotiatedAudioIdx] = useState<number | undefined>(undefined);
   const [selectedSubIdx, setSelectedSubIdx] = useState<number>(-1);
   const [vttBlobUrl, setVttBlobUrl] = useState<string>('');
   const [renegotiateNonce, setRenegotiateNonce] = useState(0);
@@ -123,6 +124,7 @@ export function PlayerPage({
   const [bifReadyNonce, setBifReadyNonce] = useState(0);
 
   const hlsRef = useRef<Hls | null>(null);
+  const nativePlayerRef = useRef<NativeMediaFramePlayer | null>(null);
   const scrubTrackerRef = useRef<ScrubCommitTracker>(new ScrubCommitTracker());
   const bifCacheRef = useRef<BifThumbnailCache | null>(null);
   const bifFetchKeyRef = useRef<string>('');
@@ -210,7 +212,7 @@ export function PlayerPage({
         {
           item_id: itemId,
           asset_id: assetId,
-          preferred_audio_idx: selectedAudioIdx,
+          preferred_audio_idx: negotiatedAudioIdx,
           preferred_sub_idx: preferredSubIdx,
           start_position_ms: resumeTargetMsRef.current,
           client: capability,
@@ -243,9 +245,9 @@ export function PlayerPage({
       });
 
     return () => controller.abort();
-    // Only re-negotiate when itemId, assetId, audio track, quality cap, or explicit renegotiation changes.
+    // Only re-negotiate when itemId, assetId, negotiated audio track, quality cap, or explicit renegotiation changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [itemId, assetId, selectedAudioIdx, qualityCap, renegotiateNonce]);
+  }, [itemId, assetId, negotiatedAudioIdx, qualityCap, renegotiateNonce]);
 
   const sendStopOnce = useCallback(() => {
     if (stoppedRef.current) return;
@@ -453,9 +455,33 @@ export function PlayerPage({
           resolveUrl: (raw) => api.resolveMediaUrl(raw),
           startSec,
           onReady: () => {
+            const variants = nativePlayer?.getVideoVariants() ?? [];
+            if (variants.length > 0) {
+              setHlsLevels(
+                variants.map((v, index) => ({
+                  index,
+                  width: v.width,
+                  height: v.height,
+                  bitrate: v.bitrate_bps,
+                })),
+              );
+              setActiveHlsLevelIdx(0);
+              if (variants[0]!.height > 0) {
+                setVideoHeightPx(variants[0]!.height);
+              }
+            }
             void video.play().catch(() => undefined);
           },
+          onVideoVariantChanged: (variant, index) => {
+            setActiveHlsLevelIdx(index);
+            if (variant.height > 0) {
+              setVideoHeightPx(variant.height);
+            }
+          },
           onFallback: () => {
+            if (nativePlayerRef.current === nativePlayer) {
+              nativePlayerRef.current = null;
+            }
             nativePlayer = null;
             attachLegacyHlsOrDirect();
           },
@@ -465,6 +491,7 @@ export function PlayerPage({
         },
         nativeEngine,
       );
+      nativePlayerRef.current = nativePlayer;
       nativePlayer.attach();
     } else {
       attachLegacyHlsOrDirect();
@@ -474,6 +501,9 @@ export function PlayerPage({
       video.removeEventListener('loadedmetadata', onLoadedMetadata);
       if (nativePlayer) {
         nativePlayer.destroy();
+        if (nativePlayerRef.current === nativePlayer) {
+          nativePlayerRef.current = null;
+        }
         nativePlayer = null;
       }
       if (hls) {
@@ -863,11 +893,22 @@ export function PlayerPage({
           onNotify('Quality: Auto');
           return;
         }
-        if (hlsRef.current) {
+        if (nativePlayerRef.current) {
+          nativePlayerRef.current.selectVideoVariant('auto');
+        } else if (hlsRef.current) {
           hlsRef.current.currentLevel = -1;
         }
         onNotify('Quality: Auto');
         return;
+      }
+
+      if (opt.hlsLevelIndex !== undefined && nativePlayerRef.current) {
+        if (nativePlayerRef.current.selectVideoVariant(opt.hlsLevelIndex)) {
+          setActiveHlsLevelIdx(opt.hlsLevelIndex);
+          setSelectedQualityId(opt.id);
+          onNotify(`Quality: ${opt.label}`);
+          return;
+        }
       }
 
       if (opt.hlsLevelIndex !== undefined && hlsRef.current) {
@@ -964,8 +1005,15 @@ export function PlayerPage({
   }
 
   function handleAudioChange(nextIdx: number) {
-    resumeTargetMsRef.current = latestPosMsRef.current;
     setSelectedAudioIdx(nextIdx);
+    if (nativePlayerRef.current?.selectAudioTrack(nextIdx)) {
+      const track = session?.audio_tracks.find((t) => t.index === nextIdx);
+      const label = track?.title || track?.language?.toUpperCase() || `Track ${nextIdx}`;
+      onNotify(`Audio: ${label}`);
+      return;
+    }
+    resumeTargetMsRef.current = latestPosMsRef.current;
+    setNegotiatedAudioIdx(nextIdx);
   }
 
   const activeMarker: MarkerDTO | undefined = session?.markers.find(

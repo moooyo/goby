@@ -207,13 +207,39 @@ type NativeStreamTrackDTO struct {
 	StreamURLTemplate string `json:"stream_url_template"`
 }
 
-// NativeStreamManifestDTO carries track stream templates for Goby's native
-// progressive CMAF mediaframe.v1 player alongside the legacy HLS stream_url.
+// NativeStreamVideoVariantDTO describes one selectable video quality rung for
+// zero-renegotiation native MSE ABR / manual quality hot-switching.
+type NativeStreamVideoVariantDTO struct {
+	ID                string `json:"id"`
+	Label             string `json:"label"`
+	Width             int    `json:"width"`
+	Height            int    `json:"height"`
+	BitrateBPS        int64  `json:"bitrate_bps"`
+	Codec             string `json:"codec"`
+	StreamURLTemplate string `json:"stream_url_template"`
+}
+
+// NativeStreamAudioTrackDTO describes one selectable audio track endpoint for
+// zero-renegotiation native MSE audio hot-switching.
+type NativeStreamAudioTrackDTO struct {
+	Index             int    `json:"index"`
+	Codec             string `json:"codec"`
+	Channels          int    `json:"channels,omitempty"`
+	Language          string `json:"language,omitempty"`
+	Title             string `json:"title,omitempty"`
+	IsDefault         bool   `json:"is_default"`
+	StreamURLTemplate string `json:"stream_url_template"`
+}
+
+// NativeStreamManifestDTO carries track stream templates, ABR video variants,
+// and hot-switchable audio tracks for Goby's native mediaframe.v1 player.
 type NativeStreamManifestDTO struct {
-	DurationMS     int64                 `json:"duration_ms"`
-	GridDurationMS int64                 `json:"grid_duration_ms"`
-	Video          *NativeStreamTrackDTO `json:"video,omitempty"`
-	Audio          *NativeStreamTrackDTO `json:"audio,omitempty"`
+	DurationMS     int64                         `json:"duration_ms"`
+	GridDurationMS int64                         `json:"grid_duration_ms"`
+	Video          *NativeStreamTrackDTO         `json:"video,omitempty"`
+	Audio          *NativeStreamTrackDTO         `json:"audio,omitempty"`
+	VideoVariants  []NativeStreamVideoVariantDTO `json:"video_variants,omitempty"`
+	AudioTracks    []NativeStreamAudioTrackDTO   `json:"audio_tracks,omitempty"`
 }
 
 // PlaybackSessionResponse is returned by POST /api/v1/playback/sessions.
@@ -467,7 +493,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		durationMS = detail.DurationMS
 	}
 
-	nativeStream := buildNativeStreamManifest(asset, plan, tok, durationMS)
+	nativeStream := buildNativeStreamManifest(asset, plan, req.Client.ToCore(), tok, durationMS)
 
 	writeJSON(w, http.StatusOK, PlaybackSessionResponse{
 		SessionID:        principal.SessionID,
@@ -687,7 +713,7 @@ func buildStreamURL(assetID int64, plan playback.MediaPlan, signedTicket string)
 	}
 }
 
-func buildNativeStreamManifest(asset catalog.MediaAsset, plan playback.MediaPlan, signedTicket string, durationMS int64) *NativeStreamManifestDTO {
+func buildNativeStreamManifest(asset catalog.MediaAsset, plan playback.MediaPlan, client playback.ClientCapability, signedTicket string, durationMS int64) *NativeStreamManifestDTO {
 	if plan.Tier == playback.TierDirectPlay || plan.DeliveryContainer == playback.ContainerMPEGTS {
 		return nil
 	}
@@ -701,34 +727,132 @@ func buildNativeStreamManifest(asset catalog.MediaAsset, plan playback.MediaPlan
 	audioCodec := rfc6381AudioCodec(plan.TargetAudioCodec, asset, plan.SelectedAudioIdx)
 	hasAudio := plan.SelectedAudioIdx >= 0
 
+	srcW, srcH, srcBps := sourceVideoDims(asset)
+
 	switch plan.Tier {
 	case playback.TierCMAFRemux:
+		primaryURL := fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=remux&track=video", asset.ID, qTicket)
 		m.Video = &NativeStreamTrackDTO{
 			Codec:             videoCodec,
-			StreamURLTemplate: fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=remux&track=video", asset.ID, qTicket),
+			StreamURLTemplate: primaryURL,
 		}
+		m.VideoVariants = []NativeStreamVideoVariantDTO{{
+			ID:                "original",
+			Label:             "Original",
+			Width:             srcW,
+			Height:            srcH,
+			BitrateBPS:        srcBps,
+			Codec:             videoCodec,
+			StreamURLTemplate: primaryURL,
+		}}
 		if hasAudio {
 			m.Audio = &NativeStreamTrackDTO{
 				Codec:             audioCodec,
 				StreamURLTemplate: fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=remux&track=audio-%d", asset.ID, qTicket, plan.SelectedAudioIdx),
 			}
 		}
+		m.AudioTracks = buildNativeAudioTracks(asset, plan, client, qTicket)
+
 	case playback.TierDemuxedHybrid:
+		primaryURL := fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=hybrid&track=video", asset.ID, qTicket)
 		m.Video = &NativeStreamTrackDTO{
 			Codec:             videoCodec,
-			StreamURLTemplate: fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=hybrid&track=video", asset.ID, qTicket),
+			StreamURLTemplate: primaryURL,
 		}
+		m.VideoVariants = []NativeStreamVideoVariantDTO{{
+			ID:                "original",
+			Label:             "Original",
+			Width:             srcW,
+			Height:            srcH,
+			BitrateBPS:        srcBps,
+			Codec:             videoCodec,
+			StreamURLTemplate: primaryURL,
+		}}
 		if hasAudio {
 			m.Audio = &NativeStreamTrackDTO{
 				Codec:             audioCodec,
 				StreamURLTemplate: fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=hybrid&track=audio-%d&profile=%s", asset.ID, qTicket, plan.SelectedAudioIdx, url.QueryEscape(plan.ProfileHash)),
 			}
 		}
+		m.AudioTracks = buildNativeAudioTracks(asset, plan, client, qTicket)
+
 	case playback.TierWindowTranscode:
+		primaryURL := fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=transcode&track=video&profile=%s", asset.ID, qTicket, url.QueryEscape(plan.ProfileHash))
 		m.Video = &NativeStreamTrackDTO{
 			Codec:             videoCodec,
-			StreamURLTemplate: fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=transcode&track=video&profile=%s", asset.ID, qTicket, url.QueryEscape(plan.ProfileHash)),
+			StreamURLTemplate: primaryURL,
 		}
+		primaryW := plan.TargetWidth
+		if primaryW <= 0 {
+			primaryW = srcW
+		}
+		primaryH := plan.TargetHeight
+		if primaryH <= 0 {
+			primaryH = srcH
+		}
+		primaryBps := plan.TargetBitrateBPS
+		if primaryBps <= 0 {
+			primaryBps = srcBps
+		}
+		primaryLabel := playback.RungLabel("", primaryH)
+		if primaryLabel == "" {
+			primaryLabel = "primary"
+		}
+		m.VideoVariants = append(m.VideoVariants, NativeStreamVideoVariantDTO{
+			ID:                primaryLabel,
+			Label:             primaryLabel,
+			Width:             primaryW,
+			Height:            primaryH,
+			BitrateBPS:        primaryBps,
+			Codec:             videoCodec,
+			StreamURLTemplate: primaryURL,
+		})
+
+		// Emit every lower authorized ABR rung matching ServeTranscodeMaster when not burning subtitles.
+		if plan.SubtitleDelivery != playback.SubtitleBurnIn && primaryBps > 0 {
+			fitSrcW, fitSrcH := primaryW, primaryH
+			if srcW > 0 && srcH > 0 {
+				fitSrcW, fitSrcH = srcW, srcH
+			}
+			for _, rung := range playback.StandardLadder {
+				if rung.BitrateBPS >= primaryBps {
+					continue
+				}
+				if primaryW > 0 && primaryH > 0 && rung.Width > primaryW && rung.Height > primaryH {
+					continue
+				}
+				rungW, rungH := playback.FitDimensions(fitSrcW, fitSrcH, rung.Width, rung.Height)
+				if rungW <= 0 || rungH <= 0 {
+					continue
+				}
+				if (primaryW > 0 && rungW > primaryW) || (primaryH > 0 && rungH > primaryH) {
+					continue
+				}
+				rungProfile := playback.EncodeVideoProfileToken(playback.ProfileSpec{
+					Label:           rung.Name,
+					VideoCodec:      plan.TargetVideoCodec,
+					TargetWidth:     rungW,
+					TargetHeight:    rungH,
+					VideoBitrateBPS: rung.BitrateBPS,
+					TargetBitDepth:  plan.TargetBitDepth,
+					ToneMapSDR:      plan.ToneMapSDR,
+					BurnSubtitleIdx: -1,
+				})
+				if rungProfile == "" || rungProfile == plan.ProfileHash {
+					continue
+				}
+				m.VideoVariants = append(m.VideoVariants, NativeStreamVideoVariantDTO{
+					ID:                rung.Name,
+					Label:             rung.Name,
+					Width:             rungW,
+					Height:            rungH,
+					BitrateBPS:        rung.BitrateBPS,
+					Codec:             videoCodec,
+					StreamURLTemplate: fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=transcode&track=video&profile=%s", asset.ID, qTicket, url.QueryEscape(rungProfile)),
+				})
+			}
+		}
+
 		if hasAudio {
 			audioProfile := plan.AudioProfileHash
 			if audioProfile == "" {
@@ -739,10 +863,112 @@ func buildNativeStreamManifest(asset catalog.MediaAsset, plan playback.MediaPlan
 				StreamURLTemplate: fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=transcode&track=audio&profile=%s", asset.ID, qTicket, url.QueryEscape(audioProfile)),
 			}
 		}
+		m.AudioTracks = buildNativeAudioTracks(asset, plan, client, qTicket)
+
 	default:
 		return nil
 	}
 	return m
+}
+
+func sourceVideoDims(asset catalog.MediaAsset) (width, height int, bitrateBPS int64) {
+	bitrateBPS = asset.BitrateBPS
+	for _, st := range asset.Streams {
+		if strings.EqualFold(strings.TrimSpace(st.Kind), "video") {
+			width = int(st.Width)
+			height = int(st.Height)
+			break
+		}
+	}
+	return width, height, bitrateBPS
+}
+
+func buildNativeAudioTracks(
+	asset catalog.MediaAsset,
+	plan playback.MediaPlan,
+	client playback.ClientCapability,
+	qTicket string,
+) []NativeStreamAudioTrackDTO {
+	clientAudioSet := make(map[string]struct{}, len(client.AudioCodecs))
+	for _, c := range client.AudioCodecs {
+		clientAudioSet[strings.ToLower(strings.TrimSpace(c))] = struct{}{}
+	}
+	maxCh := client.MaxAudioChannels
+	targetAudioCodec := strings.ToLower(strings.TrimSpace(plan.TargetAudioCodec))
+	if targetAudioCodec == "" || targetAudioCodec == "copy" {
+		targetAudioCodec = "aac"
+	}
+	targetCh := plan.TargetChannels
+	if targetCh <= 0 {
+		targetCh = 2
+	}
+
+	tracks := make([]NativeStreamAudioTrackDTO, 0)
+	for _, st := range asset.Streams {
+		if !strings.EqualFold(strings.TrimSpace(st.Kind), "audio") {
+			continue
+		}
+		idx := int(st.StreamIndex)
+		srcCodec := strings.ToLower(strings.TrimSpace(st.Codec))
+		srcCh := int(st.Channels)
+		if srcCh <= 0 {
+			srcCh = 2
+		}
+		_, clientSupportsSrc := clientAudioSet[srcCodec]
+		canRemuxTrack := isCMAFRemuxableAudioCodec(srcCodec) &&
+			(len(clientAudioSet) == 0 || clientSupportsSrc) &&
+			(maxCh <= 0 || srcCh <= maxCh)
+
+		dto := NativeStreamAudioTrackDTO{
+			Index:     idx,
+			Channels:  srcCh,
+			Language:  st.Language,
+			Title:     st.Title,
+			IsDefault: idx == plan.SelectedAudioIdx,
+		}
+
+		switch plan.Tier {
+		case playback.TierCMAFRemux:
+			if !canRemuxTrack {
+				continue
+			}
+			dto.Codec = rfc6381AudioCodec(srcCodec, asset, idx)
+			dto.StreamURLTemplate = fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=remux&track=audio-%d", asset.ID, qTicket, idx)
+			tracks = append(tracks, dto)
+
+		case playback.TierDemuxedHybrid:
+			if idx == plan.SelectedAudioIdx {
+				dto.Codec = rfc6381AudioCodec(targetAudioCodec, asset, idx)
+				dto.StreamURLTemplate = fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=hybrid&track=audio-%d&profile=%s", asset.ID, qTicket, idx, url.QueryEscape(plan.ProfileHash))
+				tracks = append(tracks, dto)
+			} else if canRemuxTrack {
+				dto.Codec = rfc6381AudioCodec(srcCodec, asset, idx)
+				dto.StreamURLTemplate = fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=remux&track=audio-%d", asset.ID, qTicket, idx)
+				tracks = append(tracks, dto)
+			}
+
+		case playback.TierWindowTranscode:
+			ch := min(srcCh, targetCh)
+			if ch <= 0 {
+				ch = 2
+			}
+			audioProfile := playback.EncodeAudioProfileToken(targetAudioCodec, ch, idx)
+			dto.Codec = rfc6381AudioCodec(targetAudioCodec, asset, idx)
+			dto.Channels = ch
+			dto.StreamURLTemplate = fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=transcode&track=audio&profile=%s", asset.ID, qTicket, url.QueryEscape(audioProfile))
+			tracks = append(tracks, dto)
+		}
+	}
+	return tracks
+}
+
+func isCMAFRemuxableAudioCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "aac", "mp4a", "opus", "ac3", "ac-3", "eac3", "ec-3", "flac":
+		return true
+	default:
+		return false
+	}
 }
 
 func rfc6381VideoCodec(target string, asset catalog.MediaAsset) string {
