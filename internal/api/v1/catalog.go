@@ -3,6 +3,7 @@ package apiv1
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -167,8 +168,104 @@ func (h *Handler) handleLibraryItems(w http.ResponseWriter, r *http.Request, pri
 	}
 	desc := parseDescending(r)
 
+	genres := parseStringListQuery(r, "genre")
+	tags := parseStringListQuery(r, "tag")
+	years, ok := parseYearsQuery(r, "year")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid year parameter")
+		return
+	}
+	yearMin, ok := parseOptionalYearQuery(r, "year_min")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid year_min parameter")
+		return
+	}
+	yearMax, ok := parseOptionalYearQuery(r, "year_max")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid year_max parameter")
+		return
+	}
+	if yearMin != nil && yearMax != nil && *yearMin > *yearMax {
+		writeError(w, http.StatusBadRequest, "invalid_request", "year_min must not exceed year_max")
+		return
+	}
+	codec := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("codec")))
+	minHeight, ok := parseOptionalHeightQuery(r, "min_height")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid min_height parameter")
+		return
+	}
+	maxHeight, ok := parseOptionalHeightQuery(r, "max_height")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid max_height parameter")
+		return
+	}
+	if minHeight > 0 && maxHeight > 0 && minHeight > maxHeight {
+		writeError(w, http.StatusBadRequest, "invalid_request", "min_height must not exceed max_height")
+		return
+	}
+	watched, ok := parseOptionalBoolQuery(r, "watched")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid watched parameter")
+		return
+	}
+	favorite, ok := parseOptionalBoolQuery(r, "favorite")
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid favorite parameter")
+		return
+	}
+	startsWith := strings.TrimSpace(r.URL.Query().Get("starts_with"))
+
+	hasFacetFilter := len(genres) > 0 ||
+		len(tags) > 0 ||
+		len(years) > 0 ||
+		yearMin != nil ||
+		yearMax != nil ||
+		codec != "" ||
+		minHeight > 0 ||
+		maxHeight > 0 ||
+		watched != nil ||
+		favorite != nil ||
+		startsWith != ""
+
 	access := userAccessFromPrincipal(principal)
-	items, total, err := h.catalog.BrowseLibrary(r.Context(), access, libraryID, kind, sortBy, desc, offset, limit)
+	var (
+		items []catalog.ItemSummary
+		total int
+		err   error
+	)
+	if !hasFacetFilter {
+		items, total, err = h.catalog.BrowseLibrary(r.Context(), access, libraryID, kind, sortBy, desc, offset, limit)
+	} else {
+		if !access.AllowsLibrary(libraryID) {
+			writeCatalogError(w, catalog.ErrForbidden)
+			return
+		}
+		var kinds []catalog.ItemKind
+		if kind != "" {
+			kinds = []catalog.ItemKind{kind}
+		}
+		lt := catalog.LongTailFilter{
+			LibraryIDs:     []int64{libraryID},
+			Kinds:          kinds,
+			Genres:         genres,
+			Tags:           tags,
+			Years:          years,
+			YearMin:        yearMin,
+			YearMax:        yearMax,
+			Codec:          codec,
+			MinHeight:      minHeight,
+			MaxHeight:      maxHeight,
+			Watched:        watched,
+			Favorite:       favorite,
+			NameStartsWith: startsWith,
+			SortBy:         sortBy,
+			Desc:           desc,
+			Offset:         offset,
+			Limit:          limit,
+		}
+		items, total, err = h.catalog.QueryLongTail(r.Context(), access, lt)
+	}
 	if err != nil {
 		writeCatalogError(w, err)
 		return
@@ -380,4 +477,83 @@ func parseItemKinds(r *http.Request) []catalog.ItemKind {
 		}
 	}
 	return kinds
+}
+
+const (
+	minValidYear   = 1800
+	maxValidYear   = 2200
+	maxValidHeight = 32768
+)
+
+func parseStringListQuery(r *http.Request, name string) []string {
+	var out []string
+	for _, val := range r.URL.Query()[name] {
+		for part := range strings.SplitSeq(val, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
+func parseYearsQuery(r *http.Request, name string) ([]int16, bool) {
+	var out []int16
+	for _, val := range r.URL.Query()[name] {
+		for part := range strings.SplitSeq(val, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			v, err := strconv.Atoi(trimmed)
+			if err != nil || v < minValidYear || v > maxValidYear {
+				return nil, false
+			}
+			out = append(out, int16(v))
+		}
+	}
+	return out, true
+}
+
+func parseOptionalYearQuery(r *http.Request, name string) (*int16, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return nil, true
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < minValidYear || v > maxValidYear {
+		return nil, false
+	}
+	y := int16(v)
+	return &y, true
+}
+
+func parseOptionalHeightQuery(r *http.Request, name string) (int32, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return 0, true
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 || v > maxValidHeight {
+		return 0, false
+	}
+	return int32(v), true
+}
+
+func parseOptionalBoolQuery(r *http.Request, name string) (*bool, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return nil, true
+	}
+	switch strings.ToLower(raw) {
+	case "true", "1":
+		b := true
+		return &b, true
+	case "false", "0":
+		b := false
+		return &b, true
+	default:
+		return nil, false
+	}
 }

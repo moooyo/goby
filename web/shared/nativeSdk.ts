@@ -383,6 +383,17 @@ export interface BrowseLibraryOptions {
   desc?: boolean;
   offset?: number;
   limit?: number;
+  genre?: string | string[];
+  tag?: string | string[];
+  year?: number | number[];
+  year_min?: number;
+  year_max?: number;
+  codec?: string;
+  min_height?: number;
+  max_height?: number;
+  watched?: boolean;
+  favorite?: boolean;
+  starts_with?: string;
 }
 
 export interface SearchOptions {
@@ -504,6 +515,32 @@ export class GobyNativeClient {
     if (opts.desc !== undefined) params.set('desc', String(opts.desc));
     if (opts.offset !== undefined) params.set('offset', String(opts.offset));
     if (opts.limit !== undefined) params.set('limit', String(opts.limit));
+    if (Array.isArray(opts.genre)) {
+      const genres = opts.genre.map((g) => g.trim()).filter(Boolean);
+      if (genres.length > 0) params.set('genre', genres.join(','));
+    } else if (typeof opts.genre === 'string' && opts.genre.trim()) {
+      params.set('genre', opts.genre.trim());
+    }
+    if (Array.isArray(opts.tag)) {
+      const tags = opts.tag.map((t) => t.trim()).filter(Boolean);
+      if (tags.length > 0) params.set('tag', tags.join(','));
+    } else if (typeof opts.tag === 'string' && opts.tag.trim()) {
+      params.set('tag', opts.tag.trim());
+    }
+    if (Array.isArray(opts.year)) {
+      const years = opts.year.filter((y) => Number.isFinite(y));
+      if (years.length > 0) params.set('year', years.map(String).join(','));
+    } else if (typeof opts.year === 'number' && Number.isFinite(opts.year)) {
+      params.set('year', String(opts.year));
+    }
+    if (opts.year_min !== undefined) params.set('year_min', String(opts.year_min));
+    if (opts.year_max !== undefined) params.set('year_max', String(opts.year_max));
+    if (opts.codec && opts.codec.trim()) params.set('codec', opts.codec.trim().toLowerCase());
+    if (opts.min_height !== undefined) params.set('min_height', String(opts.min_height));
+    if (opts.max_height !== undefined) params.set('max_height', String(opts.max_height));
+    if (opts.watched !== undefined) params.set('watched', String(opts.watched));
+    if (opts.favorite !== undefined) params.set('favorite', String(opts.favorite));
+    if (opts.starts_with && opts.starts_with.trim()) params.set('starts_with', opts.starts_with.trim());
     const qs = params.toString();
     return this.request<ItemPageResponse>(
       'GET',

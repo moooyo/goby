@@ -250,15 +250,35 @@ export interface V1Operations {
       200: unknown;
     };
   };
-  /** Browse single library grid sorted by sort_title, added_at, premiere_date, or community_rating */
+  /** Browse and multi-facet filter a single library grid sorted by sort_title, added_at, premiere_date, or community_rating */
   browseLibrary: {
     method: 'GET';
     path: '/api/v1/libraries/{libraryId}/items';
     pathParams: {
       libraryId: number;
     };
+    queryParams: {
+      kind?: 'movie' | 'series' | 'season' | 'episode' | 'album' | 'track' | 'other';
+      sort_by?: 'sort_title' | 'added_at' | 'premiere_date' | 'community_rating';
+      desc?: boolean;
+      offset?: number;
+      limit?: number;
+      genre?: string;
+      tag?: string;
+      year?: string;
+      year_min?: number;
+      year_max?: number;
+      codec?: string;
+      min_height?: number;
+      max_height?: number;
+      watched?: boolean;
+      favorite?: boolean;
+      starts_with?: string;
+    };
     responses: {
       200: unknown;
+      400: ErrorEnvelope;
+      403: ErrorEnvelope;
     };
   };
   /** List seasons of a series with O(1) Euler-Tour unplayed counts */

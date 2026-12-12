@@ -67,7 +67,7 @@ paths:
   /api/v1/libraries/{libraryId}/items:
     get:
       operationId: browseLibrary
-      summary: Browse single library grid sorted by sort_title, added_at, premiere_date, or community_rating
+      summary: Browse and multi-facet filter a single library grid sorted by sort_title, added_at, premiere_date, or community_rating
       parameters:
         - name: libraryId
           in: path
@@ -75,9 +75,89 @@ paths:
           schema:
             type: integer
             format: int64
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [movie, series, season, episode, album, track, other]
+        - name: sort_by
+          in: query
+          schema:
+            type: string
+            enum: [sort_title, added_at, premiere_date, community_rating]
+        - name: desc
+          in: query
+          schema:
+            type: boolean
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+        - name: genre
+          in: query
+          schema:
+            type: string
+        - name: tag
+          in: query
+          schema:
+            type: string
+        - name: year
+          in: query
+          schema:
+            type: string
+        - name: year_min
+          in: query
+          schema:
+            type: integer
+        - name: year_max
+          in: query
+          schema:
+            type: integer
+        - name: codec
+          in: query
+          schema:
+            type: string
+        - name: min_height
+          in: query
+          schema:
+            type: integer
+        - name: max_height
+          in: query
+          schema:
+            type: integer
+        - name: watched
+          in: query
+          schema:
+            type: boolean
+        - name: favorite
+          in: query
+          schema:
+            type: boolean
+        - name: starts_with
+          in: query
+          schema:
+            type: string
       responses:
         '200':
           description: Paginated ItemSummary list
+        '400':
+          description: Invalid filter or pagination parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Forbidden library access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /api/v1/series/{seriesId}/seasons:
     get:
       operationId: listSeriesSeasons

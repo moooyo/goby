@@ -680,3 +680,77 @@ test('PlayerApiClient exercises all native /api/v1/collections endpoints with Be
   }
 });
 
+test('PlayerApiClient.browseLibrary encodes multi-facet filter query parameters accurately', async () => {
+  const capturedUrls: URL[] = [];
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const urlStr = input instanceof URL ? input.href : typeof input === 'string' ? input : input.url;
+    capturedUrls.push(new URL(urlStr));
+    return new Response(JSON.stringify({ items: [], total: 0, offset: 0, limit: 48 }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  await withMockFetch(mockFetch, async () => {
+    const client = new PlayerApiClient('https://goby.example', new MemoryStorage());
+    client.setSession({ token: 'tok-facet', sessionId: 12, user: SAMPLE_USER });
+
+    await client.browseLibrary(4, {
+      kind: 'movie',
+      sort_by: 'premiere_date',
+      desc: true,
+      offset: 48,
+      limit: 48,
+      genre: ['Sci-Fi', ' Drama ', ''],
+      tag: ' 4k,hdr ',
+      year: [2016, 2020],
+      year_min: 2010,
+      year_max: 2019,
+      codec: 'HEVC',
+      min_height: 2160,
+      max_height: 4320,
+      watched: false,
+      favorite: true,
+      starts_with: 'A',
+    });
+
+    await client.browseLibrary(4, {
+      genre: '   ',
+      tag: [],
+      year: 2024,
+      codec: '',
+      starts_with: ' ',
+    });
+  });
+
+  assert.equal(capturedUrls.length, 2);
+
+  const full = capturedUrls[0];
+  assert.equal(full.pathname, '/api/v1/libraries/4/items');
+  assert.equal(full.searchParams.get('kind'), 'movie');
+  assert.equal(full.searchParams.get('sort_by'), 'premiere_date');
+  assert.equal(full.searchParams.get('desc'), 'true');
+  assert.equal(full.searchParams.get('offset'), '48');
+  assert.equal(full.searchParams.get('limit'), '48');
+  assert.equal(full.searchParams.get('genre'), 'Sci-Fi,Drama');
+  assert.equal(full.searchParams.get('tag'), '4k,hdr');
+  assert.equal(full.searchParams.get('year'), '2016,2020');
+  assert.equal(full.searchParams.get('year_min'), '2010');
+  assert.equal(full.searchParams.get('year_max'), '2019');
+  assert.equal(full.searchParams.get('codec'), 'hevc');
+  assert.equal(full.searchParams.get('min_height'), '2160');
+  assert.equal(full.searchParams.get('max_height'), '4320');
+  assert.equal(full.searchParams.get('watched'), 'false');
+  assert.equal(full.searchParams.get('favorite'), 'true');
+  assert.equal(full.searchParams.get('starts_with'), 'A');
+
+  const sparse = capturedUrls[1];
+  assert.equal(sparse.searchParams.get('year'), '2024');
+  assert.equal(sparse.searchParams.has('genre'), false);
+  assert.equal(sparse.searchParams.has('tag'), false);
+  assert.equal(sparse.searchParams.has('codec'), false);
+  assert.equal(sparse.searchParams.has('starts_with'), false);
+  assert.equal(sparse.searchParams.has('watched'), false);
+  assert.equal(sparse.searchParams.has('favorite'), false);
+});
+

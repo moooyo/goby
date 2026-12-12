@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -37,11 +38,14 @@ import (
 )
 
 type stubCatalogRepo struct {
-	mu      sync.RWMutex
-	libs    map[int64]catalog.LibraryView
-	shards  map[int64][]catalog.ItemSummary
-	details map[int64]*catalog.ItemDetail
-	states  map[int64]map[int64]catalog.UserItemSummary
+	mu            sync.RWMutex
+	libs          map[int64]catalog.LibraryView
+	shards        map[int64][]catalog.ItemSummary
+	details       map[int64]*catalog.ItemDetail
+	states        map[int64]map[int64]catalog.UserItemSummary
+	longTailCalls int
+	lastLongTail  catalog.LongTailFilter
+	longTailFn    func(catalog.UserAccess, catalog.LongTailFilter) ([]catalog.ItemSummary, int, error)
 }
 
 func newStubCatalogRepo() *stubCatalogRepo {
@@ -97,7 +101,15 @@ func (r *stubCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catal
 	return &cp, nil
 }
 
-func (r *stubCatalogRepo) QueryLongTail(_ context.Context, _ catalog.UserAccess, _ catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
+func (r *stubCatalogRepo) QueryLongTail(_ context.Context, access catalog.UserAccess, filter catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
+	r.mu.Lock()
+	r.longTailCalls++
+	r.lastLongTail = filter
+	fn := r.longTailFn
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(access, filter)
+	}
 	return nil, 0, nil
 }
 
@@ -122,6 +134,7 @@ type testEnv struct {
 	now         time.Time
 	bus         *bus.MemoryBus
 	idSvc       *identity.Service
+	catRepo     *stubCatalogRepo
 	catSvc      *catalog.Service
 	psSvc       *playstate.Service
 	mpSvc       *mediaplane.Service
@@ -372,6 +385,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 		now:             now,
 		bus:             evBus,
 		idSvc:           idSvc,
+		catRepo:         catRepo,
 		catSvc:          catSvc,
 		psSvc:           psSvc,
 		mpSvc:           mpSvc,
@@ -1387,5 +1401,129 @@ func TestCreatePlaybackSessionPlayableSegmentsWindowTicket(t *testing.T) {
 	}
 	if claims.SegmentStartMS != 30_000 || claims.SegmentEndMS != 60_000 {
 		t.Fatalf("expected ticket window [30000, 60000), got [%d, %d)", claims.SegmentStartMS, claims.SegmentEndMS)
+	}
+}
+
+func TestLibraryItemsMultiFacetFilteringAndValidation(t *testing.T) {
+	env := setupTestEnv(t)
+	tok, _, err := env.idSvc.Authenticate(context.Background(), "alice", "secret123", "Web", "dev-facet", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate(alice): %v", err)
+	}
+
+	// 1. Unfiltered request stays on BrowseLibrary fast path without invoking QueryLongTail.
+	fastRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/libraries/1/items?kind=movie&sort_by=added_at&desc=true&offset=0&limit=24", tok, nil)
+	if fastRec.Code != http.StatusOK {
+		t.Fatalf("unfiltered browse status=%d body=%s", fastRec.Code, fastRec.Body.String())
+	}
+	if env.catRepo.longTailCalls != 0 {
+		t.Fatalf("expected 0 QueryLongTail calls for unfiltered browse, got %d", env.catRepo.longTailCalls)
+	}
+
+	// 2. Multi-facet query routes to QueryLongTail with every facet parsed and preserved.
+	env.catRepo.longTailFn = func(_ catalog.UserAccess, filter catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
+		return []catalog.ItemSummary{env.catRepo.shards[1][0]}, 1, nil
+	}
+
+	facetURL := "/api/v1/libraries/1/items?" +
+		"kind=movie&sort_by=premiere_date&desc=true&offset=5&limit=20" +
+		"&genre=Sci-Fi,Drama&genre=Thriller" +
+		"&tag=4k,hdr&tag=remux" +
+		"&year=2016,2017&year=2018" +
+		"&year_min=2010&year_max=2019" +
+		"&codec=HEVC&min_height=2160&max_height=4320" +
+		"&watched=false&favorite=true&starts_with=A"
+
+	rec := doJSON(t, env.mux, http.MethodGet, facetURL, tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("multi-facet browse status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var page apiv1.ItemPageResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode page: %v", err)
+	}
+	if page.Total != 1 || len(page.Items) != 1 || page.Offset != 5 || page.Limit != 20 {
+		t.Fatalf("unexpected page response: %+v", page)
+	}
+	if !strings.HasPrefix(page.Items[0].PosterURL, "/media/v1/images/") {
+		t.Fatalf("expected signed poster_url on filtered item, got %q", page.Items[0].PosterURL)
+	}
+	if env.catRepo.longTailCalls != 1 {
+		t.Fatalf("expected 1 QueryLongTail call, got %d", env.catRepo.longTailCalls)
+	}
+
+	got := env.catRepo.lastLongTail
+	if !slices.Equal(got.LibraryIDs, []int64{1}) {
+		t.Fatalf("LibraryIDs = %v, want [1]", got.LibraryIDs)
+	}
+	if !slices.Equal(got.Kinds, []catalog.ItemKind{catalog.KindMovie}) {
+		t.Fatalf("Kinds = %v, want [movie]", got.Kinds)
+	}
+	if !slices.Equal(got.Genres, []string{"Sci-Fi", "Drama", "Thriller"}) {
+		t.Fatalf("Genres = %v, want [Sci-Fi Drama Thriller]", got.Genres)
+	}
+	if !slices.Equal(got.Tags, []string{"4k", "hdr", "remux"}) {
+		t.Fatalf("Tags = %v, want [4k hdr remux]", got.Tags)
+	}
+	if !slices.Equal(got.Years, []int16{2016, 2017, 2018}) {
+		t.Fatalf("Years = %v, want [2016 2017 2018]", got.Years)
+	}
+	if got.YearMin == nil || *got.YearMin != 2010 {
+		t.Fatalf("YearMin = %v, want 2010", got.YearMin)
+	}
+	if got.YearMax == nil || *got.YearMax != 2019 {
+		t.Fatalf("YearMax = %v, want 2019", got.YearMax)
+	}
+	if got.Codec != "hevc" {
+		t.Fatalf("Codec = %q, want %q", got.Codec, "hevc")
+	}
+	if got.MinHeight != 2160 || got.MaxHeight != 4320 {
+		t.Fatalf("Height bounds = [%d, %d], want [2160, 4320]", got.MinHeight, got.MaxHeight)
+	}
+	if got.Watched == nil || *got.Watched != false {
+		t.Fatalf("Watched = %v, want false", got.Watched)
+	}
+	if got.Favorite == nil || *got.Favorite != true {
+		t.Fatalf("Favorite = %v, want true", got.Favorite)
+	}
+	if got.NameStartsWith != "A" {
+		t.Fatalf("NameStartsWith = %q, want %q", got.NameStartsWith, "A")
+	}
+	if got.SortBy != catalog.SortByPremiereDate || !got.Desc || got.Offset != 5 || got.Limit != 20 {
+		t.Fatalf("sort/page = (%s, %v, %d, %d), want (premiere_date, true, 5, 20)", got.SortBy, got.Desc, got.Offset, got.Limit)
+	}
+
+	// 3. Disallowed library returns 403 Forbidden even when multi-facet params are present.
+	forbRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/libraries/3/items?genre=Sci-Fi&watched=false", tok, nil)
+	if forbRec.Code != http.StatusForbidden {
+		t.Fatalf("restricted library filtered browse status=%d, want 403 (body=%s)", forbRec.Code, forbRec.Body.String())
+	}
+	if env.catRepo.longTailCalls != 1 {
+		t.Fatalf("disallowed library must not invoke QueryLongTail; calls=%d", env.catRepo.longTailCalls)
+	}
+
+	// 4. Invalid query parameter values return 400 Bad Request.
+	badQueries := []string{
+		"year=notayear",
+		"year=1799",
+		"year=2201",
+		"year=2020,1700",
+		"year_min=1750",
+		"year_max=2250",
+		"year_min=2025&year_max=2020",
+		"min_height=abc",
+		"min_height=0",
+		"min_height=-1080",
+		"max_height=bad",
+		"min_height=2160&max_height=1080",
+		"watched=maybe",
+		"favorite=yes",
+	}
+	for _, qs := range badQueries {
+		badRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/libraries/1/items?"+qs, tok, nil)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("query %q status=%d, want 400 (body=%s)", qs, badRec.Code, badRec.Body.String())
+		}
 	}
 }
