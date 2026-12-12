@@ -98,7 +98,7 @@ func runRustMediaJobsMockHelper() int {
 		HWBackend:     "software",
 		HWContextWarm: true,
 		LibavVersion:  "rust-media-jobs-mock/1.0",
-		SupportedJobs: []string{helperwire.JobKindExtractSubs, helperwire.JobKindBuildBIF},
+		SupportedJobs: []string{helperwire.JobKindExtractSubs, helperwire.JobKindBuildBIF, helperwire.JobKindDetectMarkers},
 	}); err != nil {
 		return 7
 	}
@@ -150,13 +150,13 @@ func runRustMediaJobsMockHelper() int {
 				}
 			}
 
-			if inFD == nil || outFD == nil {
+			if inFD == nil || (msg.Kind != helperwire.JobKindDetectMarkers && outFD == nil) {
 				closeAll()
 				_ = conn.Send(helperwire.Message{
 					Op:      helperwire.OpErr,
 					ID:      msg.ID,
 					Code:    "missing_fd",
-					Message: "both in and out fds are required",
+					Message: "required fds missing",
 				})
 				continue
 			}
@@ -250,6 +250,29 @@ func runRustMediaJobsMockHelper() int {
 					ID:     msg.ID,
 					JobID:  spec.JobID,
 					Frames: int64(len(fakeFrames)),
+				})
+
+			case helperwire.JobKindDetectMarkers:
+				var spec rustDetectMarkersSpec
+				_ = json.Unmarshal(msg.Spec, &spec)
+				if inFD != nil {
+					_, _ = io.ReadAll(inFD)
+				}
+				closeAll()
+				resBytes, _ := json.Marshal(rustDetectMarkersOutput{
+					Markers: []rustDetectedMarker{
+						{Kind: "intro", StartMS: 60_000, EndMS: 145_000, Title: "Intro", Confidence: 0.92},
+						{Kind: "credits", StartMS: 1_320_000, EndMS: 1_440_000, Title: "Credits", Confidence: 0.88},
+					},
+					FramesScanned: 48,
+					DurationMS:    1_440_000,
+				})
+				_ = conn.Send(helperwire.Message{
+					Op:     helperwire.OpDone,
+					ID:     msg.ID,
+					JobID:  spec.JobID,
+					Frames: 48,
+					Result: resBytes,
 				})
 
 			default:
@@ -426,5 +449,35 @@ func TestRustBuildBIF_EndToEnd(t *testing.T) {
 	// 3. Disabled pool returns ErrFallbackRequired.
 	if _, err := runRustBuildBIF(ctx, nil, posixBackend, "movie.mp4", 10_000, 320); !errors.Is(err, gpupool.ErrFallbackRequired) {
 		t.Fatalf("expected ErrFallbackRequired for nil pool, got %v", err)
+	}
+}
+
+func TestRustDetectMarkers_EndToEnd(t *testing.T) {
+	pool := startMockRustMediaPool(t)
+	rootDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rootDir, "ep01.mkv"), []byte("FAKE-EPISODE"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	backend, err := storage.NewPOSIXBackend(rootDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer backend.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	markers, err := runRustDetectMarkers(ctx, pool, backend, "ep01.mkv", 1_440_000)
+	if err != nil {
+		t.Fatalf("runRustDetectMarkers: %v", err)
+	}
+	if len(markers) != 2 {
+		t.Fatalf("got %d markers, want 2: %+v", len(markers), markers)
+	}
+	if markers[0].Kind != "intro" || markers[0].StartMS != 60_000 || markers[0].EndMS != 145_000 {
+		t.Fatalf("unexpected intro marker: %+v", markers[0])
+	}
+	if markers[1].Kind != "credits" || markers[1].StartMS != 1_320_000 || markers[1].EndMS != 1_440_000 {
+		t.Fatalf("unexpected credits marker: %+v", markers[1])
 	}
 }

@@ -56,12 +56,13 @@ const (
 
 // Job kind constants dispatched via OpRun.
 const (
-	JobKindTranscode   = "transcode"
-	JobKindProbe       = "probe"
-	JobKindBuildIndex  = "build_index"
-	JobKindExtractSubs = "extract_subs"
-	JobKindBuildBIF    = "build_bif"
-	JobKindResizeImage = "resize_image"
+	JobKindTranscode     = "transcode"
+	JobKindProbe         = "probe"
+	JobKindBuildIndex    = "build_index"
+	JobKindExtractSubs   = "extract_subs"
+	JobKindBuildBIF      = "build_bif"
+	JobKindResizeImage   = "resize_image"
+	JobKindDetectMarkers = "detect_markers"
 )
 
 // File descriptor role constants carried in Message.FDs.

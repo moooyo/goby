@@ -1,6 +1,7 @@
 mod audio;
 mod av;
 mod bif;
+mod detect_markers;
 mod extract_subs;
 mod hw;
 mod imaging;
@@ -258,6 +259,7 @@ fn emit_ready(
             "extract_subs".to_string(),
             "build_bif".to_string(),
             "resize_image".to_string(),
+            "detect_markers".to_string(),
         ],
         max_concurrent_jobs: max_concurrent_jobs as u32,
     };
@@ -556,6 +558,27 @@ fn execute_job(
                 let jid = spec.job_id.clone();
                 let r = imaging::run_resize_image(&spec, in_file, out_file, cancel);
                 (jid, r, None)
+            }
+            "detect_markers" => {
+                drop(out_file);
+                let spec = match detect_markers::parse_detect_markers_spec(pending.spec) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        drop(in_file);
+                        emit_job_error(
+                            ctrl_writer,
+                            req_id,
+                            "",
+                            "invalid_request",
+                            &format!("malformed detect_markers spec JSON: {}", e),
+                            false,
+                        );
+                        return;
+                    }
+                };
+                let jid = spec.job_id.clone();
+                let (r, val) = detect_markers::run_detect_markers(&spec, in_file, cancel);
+                (jid, r, val)
             }
             other => {
                 drop(in_file);

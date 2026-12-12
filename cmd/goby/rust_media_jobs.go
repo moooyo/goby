@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,7 +22,7 @@ const (
 	rustSubRecordKindSubtitle   byte = 1
 	rustSubRecordKindAttachment byte = 2
 
-	maxRustSubtitleStreamBytes = 16 << 20  // 16 MiB per extracted subtitle stream
+	maxRustSubtitleStreamBytes = 32 << 20  // 32 MiB per extracted subtitle stream (supports full Blu-ray PGS)
 	maxRustSubExtractTotal     = 128 << 20 // 128 MiB total across all records in one job
 
 	defaultRustBIFIntervalMS int64 = 10_000
@@ -318,4 +319,73 @@ func runRustBuildBIF(
 		return nil, fmt.Errorf("rust_media_jobs: invalid BIF archive from helper: %w", err)
 	}
 	return raw, nil
+}
+
+type rustDetectMarkersSpec struct {
+	JobID              string  `json:"job_id"`
+	InputURL           string  `json:"input_url,omitempty"`
+	InputFormat        string  `json:"input_format,omitempty"`
+	DurationMS         int64   `json:"duration_ms,omitempty"`
+	MinMediaDurationMS int64   `json:"min_media_duration_ms,omitempty"`
+	IntroMaxMS         int64   `json:"intro_max_ms,omitempty"`
+	BlackLumaThreshold float32 `json:"black_luma_threshold,omitempty"`
+}
+
+type rustDetectedMarker struct {
+	Kind       string  `json:"kind"`
+	StartMS    int64   `json:"start_ms"`
+	EndMS      int64   `json:"end_ms"`
+	Title      string  `json:"title"`
+	Confidence float32 `json:"confidence"`
+}
+
+type rustDetectMarkersOutput struct {
+	Markers       []rustDetectedMarker `json:"markers"`
+	FramesScanned int                  `json:"frames_scanned"`
+	DurationMS    int64                `json:"duration_ms"`
+}
+
+// runRustDetectMarkers dispatches a background keyframe luma scan to the
+// resident Rust media engine to automatically detect Intro and Credits markers.
+func runRustDetectMarkers(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	backend storage.Backend,
+	relPath string,
+	durationMS int64,
+) ([]rustDetectedMarker, error) {
+	if pool == nil || !pool.Enabled() {
+		return nil, gpupool.FallbackError{Reason: "background helper pool disabled"}
+	}
+	inFile, streamReader, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	spec := rustDetectMarkersSpec{
+		JobID:      fmt.Sprintf("markers-%d", rustMediaJobSeq.Add(1)),
+		DurationMS: durationMS,
+	}
+
+	rawRes, err := pool.RunJobWithFDs(
+		ctx,
+		helperwire.JobKindDetectMarkers,
+		spec,
+		inFile,
+		streamReader,
+		false,
+		nil,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if len(rawRes) == 0 {
+		return nil, nil
+	}
+	var parsed rustDetectMarkersOutput
+	if err := json.Unmarshal(rawRes, &parsed); err != nil {
+		return nil, fmt.Errorf("rust_media_jobs: decode detect_markers output: %w", err)
+	}
+	return parsed.Markers, nil
 }

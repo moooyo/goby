@@ -354,6 +354,18 @@ func (n *Node) registerJobHandlers(
 		}
 		defer func() { _ = ra.Close() }()
 
+		// Extract container chapters and run fast background Intro/Credits detection
+		// for full-length videos (>= 3 minutes) regardless of whether the video codec
+		// supports Tier 1 CMAF remux indexing (e.g. MPEG-4, VC-1, VP9).
+		markersUpdated, mErr := n.analyzeChaptersAndMarkers(ctx, asset.AssetID, backend, asset.RelPath, asset.DurationMS, subStore)
+		if mErr != nil && n.logger != nil {
+			n.logger.Debug("background chapter/marker analysis skipped",
+				"asset_id", asset.AssetID,
+				"rel_path", asset.RelPath,
+				"err", mErr,
+			)
+		}
+
 		videoIdx, audioIdxs := mediaplane.ResolveIndexTrackSelection(asset)
 		idx, err := cmaf.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
 		if err != nil && len(audioIdxs) > 0 {
@@ -361,6 +373,22 @@ func (n *Node) registerJobHandlers(
 		}
 		if err != nil {
 			if errors.Is(err, cmaf.ErrUnsupported) {
+				if markersUpdated {
+					if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
+						inv.InvalidateAsset(asset.AssetID)
+					}
+					if n.catalog != nil {
+						_ = n.catalog.RefreshLibrary(ctx, asset.LibraryID)
+					}
+					if n.eventBus != nil {
+						_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+							"asset_id":   asset.AssetID,
+							"library_id": asset.LibraryID,
+							"asset_only": true,
+							"reason":     "build_media_index",
+						})
+					}
+				}
 				return nil
 			}
 			return err
@@ -386,6 +414,9 @@ func (n *Node) registerJobHandlers(
 
 		if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
 			inv.InvalidateAsset(asset.AssetID)
+		}
+		if n.catalog != nil {
+			_ = n.catalog.RefreshLibrary(ctx, asset.LibraryID)
 		}
 		if n.eventBus != nil {
 			_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
@@ -667,6 +698,14 @@ func planEmbeddedSubtitleExtraction(streamIndices []int, codecs map[int]string, 
 				StoredCodec: "ssa",
 				OutputPath:  filepath.Join(subDir, fmt.Sprintf("track_%d.ssa", streamIdx)),
 			})
+		case "pgs", "pgssub", "hdmv_pgs_subtitle", "sup":
+			planned = append(planned, plannedEmbeddedTrack{
+				StreamIndex: streamIdx,
+				SourceCodec: norm,
+				FFmpegCodec: "copy",
+				StoredCodec: "pgs",
+				OutputPath:  filepath.Join(subDir, fmt.Sprintf("track_%d.sup", streamIdx)),
+			})
 		default:
 			planned = append(planned, plannedEmbeddedTrack{
 				StreamIndex: streamIdx,
@@ -740,7 +779,10 @@ func (n *Node) extractEmbeddedSubtitles(
 		}
 		storedData := sub.Data
 		storedCodec := strings.ToLower(strings.TrimSpace(sub.Codec))
-		if storedCodec != "ass" && storedCodec != "ssa" && storedCodec != "webvtt" && storedCodec != "vtt" {
+		if storedCodec == "hdmv_pgs_subtitle" || storedCodec == "pgssub" || storedCodec == "sup" {
+			storedCodec = "pgs"
+		}
+		if storedCodec != "ass" && storedCodec != "ssa" && storedCodec != "webvtt" && storedCodec != "vtt" && storedCodec != "pgs" {
 			if vtt, convErr := subtitle.ToWebVTT(storedCodec, sub.Data); convErr == nil && len(vtt) > 0 {
 				storedData = vtt
 				storedCodec = "webvtt"
@@ -891,7 +933,8 @@ func (n *Node) updateEmbeddedSubtitleCodecPG(ctx context.Context, assetID int64,
 
 func isExtractableTextSubtitleCodec(codec string) bool {
 	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "subrip", "srt", "ass", "ssa", "webvtt", "vtt", "mov_text", "text", "utf8":
+	case "subrip", "srt", "ass", "ssa", "webvtt", "vtt", "mov_text", "text", "utf8",
+		"pgs", "pgssub", "hdmv_pgs_subtitle", "sup":
 		return true
 	default:
 		return false
@@ -1012,30 +1055,9 @@ func (n *Node) runMediaAnalysis(
 		updated = true
 	}
 
-	var chapters []probe.ChapterFacts
-	var chErr error
-	if ra, size, rerr := backend.OpenReaderAt(ctx, relPath); rerr == nil {
-		facts, ok := probe.Probe(ra, size)
-		_ = ra.Close()
-		if ok && len(facts.Chapters) > 0 {
-			chapters = facts.Chapters
-		}
-	}
-	if len(chapters) == 0 && n.bgPool != nil && n.bgPool.Enabled() {
-		chapters, chErr = newRustMediaProber(n.bgPool, nil).ProbeChapters(ctx, backend, relPath)
-	}
-	if chErr != nil {
-		if n.logger != nil {
-			n.logger.Warn("container chapter extraction skipped",
-				"asset_id", payload.AssetID,
-				"rel_path", relPath,
-				"err", chErr,
-			)
-		}
-	} else if len(chapters) > 0 {
-		if err := n.replaceContainerChapters(ctx, payload.AssetID, chapters, subStore); err != nil {
-			return err
-		}
+	if markersUpdated, mErr := n.analyzeChaptersAndMarkers(ctx, payload.AssetID, backend, relPath, 0, subStore); mErr != nil {
+		return mErr
+	} else if markersUpdated {
 		updated = true
 	}
 
@@ -1053,6 +1075,86 @@ func (n *Node) runMediaAnalysis(
 		}
 	}
 	return nil
+}
+
+func (n *Node) analyzeChaptersAndMarkers(
+	ctx context.Context,
+	assetID int64,
+	backend storage.Backend,
+	relPath string,
+	durationMS int64,
+	subStore ExternalSubtitleStore,
+) (bool, error) {
+	updated := false
+	var chapters []probe.ChapterFacts
+	var chErr error
+	if ra, size, rerr := backend.OpenReaderAt(ctx, relPath); rerr == nil {
+		facts, ok := probe.Probe(ra, size)
+		_ = ra.Close()
+		if ok {
+			if len(facts.Chapters) > 0 {
+				chapters = facts.Chapters
+			}
+			if durationMS <= 0 && facts.DurationMS > 0 {
+				durationMS = facts.DurationMS
+			}
+		}
+	}
+	if len(chapters) == 0 && n.bgPool != nil && n.bgPool.Enabled() {
+		chapters, chErr = newRustMediaProber(n.bgPool, nil).ProbeChapters(ctx, backend, relPath)
+	}
+	if chErr != nil {
+		if n.logger != nil {
+			n.logger.Warn("container chapter extraction skipped",
+				"asset_id", assetID,
+				"rel_path", relPath,
+				"err", chErr,
+			)
+		}
+	} else if len(chapters) > 0 {
+		if err := n.replaceContainerChapters(ctx, assetID, chapters, subStore); err != nil {
+			return false, err
+		}
+		updated = true
+	}
+
+	// Skip keyframe luma scan for short clips (< 3 minutes) to keep short-fixture
+	// scans zero-overhead.
+	const minAutoMarkerDurationMS = 180_000
+	if durationMS > 0 && durationMS < minAutoMarkerDurationMS {
+		return updated, nil
+	}
+
+	hasIntro, hasCredits := chapterMarkersCoverIntroCredits(chapters)
+	if (!hasIntro || !hasCredits) && n.bgPool != nil && n.bgPool.Enabled() {
+		detected, detErr := runRustDetectMarkers(ctx, n.bgPool, backend, relPath, durationMS)
+		if detErr != nil {
+			if n.logger != nil {
+				n.logger.Debug("auto intro/credits marker detection skipped",
+					"asset_id", assetID,
+					"rel_path", relPath,
+					"err", detErr,
+				)
+			}
+		} else if len(detected) > 0 {
+			filtered := make([]rustDetectedMarker, 0, len(detected))
+			for _, m := range detected {
+				if (m.Kind == "intro" && hasIntro) || (m.Kind == "credits" && hasCredits) {
+					continue
+				}
+				if m.Kind == "intro" || m.Kind == "credits" {
+					filtered = append(filtered, m)
+				}
+			}
+			if len(filtered) > 0 {
+				if err := n.upsertAutoDetectedMarkers(ctx, assetID, filtered); err != nil {
+					return false, err
+				}
+				updated = true
+			}
+		}
+	}
+	return updated, nil
 }
 
 func (n *Node) replaceContainerChapters(
@@ -1078,7 +1180,7 @@ func (n *Node) replaceContainerChapters(
 
 	if _, err := tx.Exec(ctx, `
 		DELETE FROM media_markers
-		WHERE asset_id = $1 AND kind = 'chapter' AND source = 'container'
+		WHERE asset_id = $1 AND source = 'container' AND kind IN ('chapter', 'intro', 'credits')
 	`, assetID); err != nil {
 		return err
 	}
@@ -1086,6 +1188,7 @@ func (n *Node) replaceContainerChapters(
 	for _, ch := range chapters {
 		startMS := max(ch.StartMS, int64(0))
 		endMS := max(ch.EndMS, startMS)
+		title := strings.TrimSpace(ch.Title)
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
 			VALUES ($1, 'chapter', $2, $3, $4, 'container')
@@ -1093,8 +1196,114 @@ func (n *Node) replaceContainerChapters(
 				end_ms = EXCLUDED.end_ms,
 				title  = EXCLUDED.title,
 				source = EXCLUDED.source
-		`, assetID, startMS, endMS, strings.TrimSpace(ch.Title)); err != nil {
+		`, assetID, startMS, endMS, title); err != nil {
 			return fmt.Errorf("jobs: upsert container chapter marker: %w", err)
+		}
+		if promotedKind := classifyChapterMarkerKind(title); promotedKind != "" && endMS > startMS {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+				VALUES ($1, $2, $3, $4, $5, 'container')
+				ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+					end_ms = EXCLUDED.end_ms,
+					title  = EXCLUDED.title,
+					source = EXCLUDED.source
+				WHERE media_markers.source <> 'manual'
+			`, assetID, promotedKind, startMS, endMS, title); err != nil {
+				return fmt.Errorf("jobs: upsert promoted %s marker: %w", promotedKind, err)
+			}
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func classifyChapterMarkerKind(title string) string {
+	norm := strings.ToLower(strings.TrimSpace(title))
+	if norm == "" {
+		return ""
+	}
+	switch norm {
+	case "intro", "opening", "op", "opening credits", "opening theme", "title sequence", "片头", "片头曲":
+		return "intro"
+	case "credits", "end credits", "ending", "ed", "outro", "closing", "closing credits", "ending theme", "片尾", "片尾曲":
+		return "credits"
+	}
+	if strings.HasPrefix(norm, "opening ") || strings.HasPrefix(norm, "op ") || strings.Contains(norm, "opening theme") {
+		return "intro"
+	}
+	if strings.HasPrefix(norm, "ending ") || strings.HasPrefix(norm, "end credits") || strings.Contains(norm, "closing credits") {
+		return "credits"
+	}
+	return ""
+}
+
+func chapterMarkersCoverIntroCredits(chapters []probe.ChapterFacts) (hasIntro, hasCredits bool) {
+	for _, ch := range chapters {
+		if ch.EndMS <= ch.StartMS {
+			continue
+		}
+		switch classifyChapterMarkerKind(ch.Title) {
+		case "intro":
+			hasIntro = true
+		case "credits":
+			hasCredits = true
+		}
+	}
+	return hasIntro, hasCredits
+}
+
+func (n *Node) upsertAutoDetectedMarkers(
+	ctx context.Context,
+	assetID int64,
+	markers []rustDetectedMarker,
+) error {
+	if assetID <= 0 || len(markers) == 0 || n.pools == nil || n.pools.Background == nil {
+		return nil
+	}
+	tx, err := n.pools.Background.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	for _, m := range markers {
+		if (m.Kind != "intro" && m.Kind != "credits") || m.EndMS <= m.StartMS {
+			continue
+		}
+		// Never overwrite manually curated or container-chapter markers.
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM media_markers
+			WHERE asset_id = $1 AND kind = $2 AND source = 'auto_detect'
+		`, assetID, m.Kind); err != nil {
+			return fmt.Errorf("jobs: clear stale auto_detect %s marker: %w", m.Kind, err)
+		}
+		var existingManualOrContainer int
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*) FROM media_markers
+			WHERE asset_id = $1 AND kind = $2 AND source IN ('manual', 'container')
+		`, assetID, m.Kind).Scan(&existingManualOrContainer); err != nil {
+			return err
+		}
+		if existingManualOrContainer > 0 {
+			continue
+		}
+		title := strings.TrimSpace(m.Title)
+		if title == "" {
+			if m.Kind == "intro" {
+				title = "Intro"
+			} else {
+				title = "Credits"
+			}
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+			VALUES ($1, $2, $3, $4, $5, 'auto_detect')
+			ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+				end_ms = EXCLUDED.end_ms,
+				title  = EXCLUDED.title,
+				source = EXCLUDED.source
+			WHERE media_markers.source = 'auto_detect'
+		`, assetID, m.Kind, max(m.StartMS, int64(0)), m.EndMS, title); err != nil {
+			return fmt.Errorf("jobs: upsert auto_detect %s marker: %w", m.Kind, err)
 		}
 	}
 	return tx.Commit(ctx)

@@ -122,8 +122,8 @@ func TestPlanEmbeddedSubtitleExtraction(t *testing.T) {
 		9: "vobsub",
 	}
 	planned := planEmbeddedSubtitleExtraction([]int{2, 2, 3, 4, 5, 6, 7, 8, 9}, codecs, "/tmp/subs")
-	if len(planned) != 4 {
-		t.Fatalf("expected 4 extractable tracks (skipping bitmap codecs and duplicates), got %d: %+v", len(planned), planned)
+	if len(planned) != 6 {
+		t.Fatalf("expected 6 extractable tracks (text + PGS, skipping dvdsub/vobsub/duplicates), got %d: %+v", len(planned), planned)
 	}
 
 	if planned[0].StreamIndex != 2 || planned[0].FFmpegCodec != "copy" || planned[0].StoredCodec != "ass" || !strings.HasSuffix(planned[0].OutputPath, ".ass") {
@@ -137,6 +137,36 @@ func TestPlanEmbeddedSubtitleExtraction(t *testing.T) {
 	}
 	if planned[3].StreamIndex != 5 || planned[3].FFmpegCodec != "webvtt" || planned[3].StoredCodec != "webvtt" || !strings.HasSuffix(planned[3].OutputPath, ".vtt") {
 		t.Fatalf("unexpected mov_text plan: %+v", planned[3])
+	}
+	if planned[4].StreamIndex != 6 || planned[4].FFmpegCodec != "copy" || planned[4].StoredCodec != "pgs" || !strings.HasSuffix(planned[4].OutputPath, ".sup") {
+		t.Fatalf("unexpected hdmv_pgs_subtitle plan: %+v", planned[4])
+	}
+	if planned[5].StreamIndex != 8 || planned[5].FFmpegCodec != "copy" || planned[5].StoredCodec != "pgs" || !strings.HasSuffix(planned[5].OutputPath, ".sup") {
+		t.Fatalf("unexpected pgs plan: %+v", planned[5])
+	}
+}
+
+func TestClassifyChapterMarkerKind(t *testing.T) {
+	cases := []struct {
+		title string
+		want  string
+	}{
+		{"Opening", "intro"},
+		{"OP", "intro"},
+		{"Intro", "intro"},
+		{"Opening Theme", "intro"},
+		{"片头曲", "intro"},
+		{"Credits", "credits"},
+		{"End Credits", "credits"},
+		{"ED", "credits"},
+		{"Ending Theme", "credits"},
+		{"片尾", "credits"},
+		{"Chapter 01: Arrival", ""},
+	}
+	for _, tc := range cases {
+		if got := classifyChapterMarkerKind(tc.title); got != tc.want {
+			t.Fatalf("classifyChapterMarkerKind(%q) = %q, want %q", tc.title, got, tc.want)
+		}
 	}
 }
 
