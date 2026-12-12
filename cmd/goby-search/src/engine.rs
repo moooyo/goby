@@ -815,6 +815,63 @@ struct GridCollector {
     exclude_ids: HashSet<i64>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SegSortVal {
+    Ord(Option<u64>),
+    Int(i64),
+    Float(f64),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SegGridEntry {
+    val: SegSortVal,
+    item_id: i64,
+    doc: DocId,
+    desc: bool,
+}
+
+impl SegGridEntry {
+    #[inline]
+    fn cmp_output(&self, other: &Self) -> Ordering {
+        let primary = match (self.val, other.val) {
+            (SegSortVal::Ord(a), SegSortVal::Ord(b)) => a.cmp(&b),
+            (SegSortVal::Int(a), SegSortVal::Int(b)) => a.cmp(&b),
+            (SegSortVal::Float(a), SegSortVal::Float(b)) => a.total_cmp(&b),
+            _ => Ordering::Equal,
+        };
+        let ordered = if self.desc {
+            primary.reverse()
+        } else {
+            primary
+        };
+        ordered.then_with(|| {
+            if self.desc {
+                other.item_id.cmp(&self.item_id)
+            } else {
+                self.item_id.cmp(&other.item_id)
+            }
+        })
+    }
+}
+
+impl PartialEq for SegGridEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_output(other) == Ordering::Equal
+    }
+}
+impl Eq for SegGridEntry {}
+
+impl PartialOrd for SegGridEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SegGridEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_output(other)
+    }
+}
+
 struct GridSegmentCollector {
     segment_ord: u32,
     sort_mode: SortMode,
@@ -827,7 +884,7 @@ struct GridSegmentCollector {
     float_col: Option<tantivy::columnar::Column<f64>>,
     bytes_col: Option<tantivy::columnar::BytesColumn>,
     total: usize,
-    heap: BinaryHeap<GridEntry>,
+    heap: BinaryHeap<SegGridEntry>,
 }
 
 impl Collector for GridCollector {
@@ -937,15 +994,14 @@ impl SegmentCollector for GridSegmentCollector {
             return;
         }
 
+        // Within a single Tantivy segment, BytesColumn ordinals are strictly
+        // lexicographically ordered. Compare raw u64 ordinals here with zero
+        // allocations and zero SSTable lookups, resolving bytes only for the
+        // top `keep_k` winners in `harvest()`.
         let val = match self.sort_mode {
             SortMode::SortTitle => {
-                let mut buf = Vec::new();
-                if let Some(ref bc) = self.bytes_col {
-                    if let Some(ord) = bc.ords().first(doc) {
-                        let _ = bc.ord_to_bytes(ord, &mut buf);
-                    }
-                }
-                SortVal::Str(String::from_utf8_lossy(&buf).into_owned())
+                let ord = self.bytes_col.as_ref().and_then(|bc| bc.ords().first(doc));
+                SegSortVal::Ord(ord)
             }
             SortMode::AddedAt | SortMode::PremiereDate => {
                 let v = self
@@ -953,7 +1009,7 @@ impl SegmentCollector for GridSegmentCollector {
                     .as_ref()
                     .and_then(|c| c.first(doc))
                     .unwrap_or(0);
-                SortVal::Int(v)
+                SegSortVal::Int(v)
             }
             SortMode::CommunityRating => {
                 let v = self
@@ -961,14 +1017,14 @@ impl SegmentCollector for GridSegmentCollector {
                     .as_ref()
                     .and_then(|c| c.first(doc))
                     .unwrap_or(0.0);
-                SortVal::Float(v)
+                SegSortVal::Float(v)
             }
         };
 
-        let entry = GridEntry {
+        let entry = SegGridEntry {
             val,
             item_id,
-            addr: DocAddress::new(self.segment_ord, doc),
+            doc,
             desc: self.desc,
         };
         if self.heap.len() < self.keep_k {
@@ -982,7 +1038,28 @@ impl SegmentCollector for GridSegmentCollector {
     }
 
     fn harvest(self) -> Self::Fruit {
-        (self.total, self.heap.into_vec())
+        let mut buf = Vec::with_capacity(64);
+        let mut out = Vec::with_capacity(self.heap.len());
+        for e in self.heap.into_vec() {
+            let val = match e.val {
+                SegSortVal::Ord(ord_opt) => {
+                    buf.clear();
+                    if let (Some(ref bc), Some(ord)) = (&self.bytes_col, ord_opt) {
+                        let _ = bc.ord_to_bytes(ord, &mut buf);
+                    }
+                    SortVal::Str(String::from_utf8_lossy(&buf).into_owned())
+                }
+                SegSortVal::Int(v) => SortVal::Int(v),
+                SegSortVal::Float(v) => SortVal::Float(v),
+            };
+            out.push(GridEntry {
+                val,
+                item_id: e.item_id,
+                addr: DocAddress::new(self.segment_ord, e.doc),
+                desc: e.desc,
+            });
+        }
+        (self.total, out)
     }
 }
 
@@ -1002,4 +1079,98 @@ fn read_bytes_fast(seg: &SegmentReader, name: &str, doc: DocId) -> String {
         }
     }
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{AccessFilter, GridRequest, SearchDocument};
+
+    fn make_doc(item_id: i64, sort_title: &str) -> SearchDocument {
+        SearchDocument {
+            item_id,
+            library_id: 1,
+            kind: "movie".to_string(),
+            title: sort_title.to_string(),
+            sort_title: sort_title.to_string(),
+            original_title: String::new(),
+            release_year: 2020,
+            premiere_date: String::new(),
+            premiere_day: 0,
+            added_at_ms: item_id * 100,
+            parental_rating: 0,
+            community_rating: 7.5,
+            poster_blob_key: String::new(),
+            backdrop_blob_key: String::new(),
+            duration_ms: 60000,
+            series_id: 0,
+            parent_id: 0,
+            group_num: 0,
+            item_num: 0,
+            genres: vec![],
+            tags: vec![],
+            entity_ids: vec![],
+            entity_names: vec![],
+            video_codecs: vec![],
+            max_height: 1080,
+        }
+    }
+
+    #[test]
+    fn grid_ordinal_sort_matches_lexicographic_order_across_segments() {
+        let (reader, mut writer) = open_engine(None, 16).expect("open_engine");
+        // Commit two separate segments to verify per-segment ordinal pruning + cross-segment merge.
+        writer
+            .upsert_batch(
+                &[make_doc(1, "delta"), make_doc(2, "alpha"), make_doc(3, "charlie")],
+                true,
+            )
+            .expect("seg1");
+        writer
+            .upsert_batch(
+                &[make_doc(4, "bravo"), make_doc(5, "alpha"), make_doc(6, "echo")],
+                true,
+            )
+            .expect("seg2");
+
+        let mut req = GridRequest {
+            access: AccessFilter {
+                all_libraries: true,
+                allowed_library_ids: vec![],
+                max_parental_rating: None,
+                blocked_tags: vec![],
+            },
+            library_ids: vec![1],
+            kinds: vec!["movie".to_string()],
+            genres: vec![],
+            tags: vec![],
+            entity_id: 0,
+            year_min: None,
+            year_max: None,
+            years: vec![],
+            name_starts_with: String::new(),
+            codec: String::new(),
+            min_height: 0,
+            max_height: 0,
+            include_ids: None,
+            exclude_ids: vec![],
+            sort_by: "sort_title".to_string(),
+            desc: false,
+            offset: 1,
+            limit: 3,
+        };
+
+        let (ids_asc, _, total_asc) = reader.query_grid(&req).expect("asc");
+        assert_eq!(total_asc, 6);
+        // Sorted asc: [(alpha,2), (alpha,5), (bravo,4), (charlie,3), (delta,1), (echo,6)]
+        assert_eq!(ids_asc, vec![5, 4, 3]);
+
+        req.desc = true;
+        req.offset = 0;
+        req.limit = 4;
+        let (ids_desc, _, total_desc) = reader.query_grid(&req).expect("desc");
+        assert_eq!(total_desc, 6);
+        // Sorted desc: [(echo,6), (delta,1), (charlie,3), (bravo,4), ...]
+        assert_eq!(ids_desc, vec![6, 1, 3, 4]);
+    }
 }

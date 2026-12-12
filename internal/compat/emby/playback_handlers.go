@@ -682,7 +682,7 @@ func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	access := userAccessFromUser(principal.User)
-	detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
+	detail, err := a.catalog.GetDetailStatic(r.Context(), access, itemID)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
@@ -814,7 +814,7 @@ func (a *Adapter) handleAudioStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	access := userAccessFromUser(principal.User)
-	detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
+	detail, err := a.catalog.GetDetailStatic(r.Context(), access, itemID)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
@@ -913,7 +913,7 @@ func (a *Adapter) resolveEmbyRemuxTSAsset(r *http.Request) (int64, ticket.Claims
 		if claims.PolicyVersion < u.PolicyVersion {
 			return 0, ticket.Claims{}, false, http.StatusUnauthorized, "stale ticket policy"
 		}
-		detail, err := a.catalog.GetDetail(r.Context(), userAccessFromUser(u), itemID)
+		detail, err := a.catalog.GetDetailStatic(r.Context(), userAccessFromUser(u), itemID)
 		if err != nil {
 			if errors.Is(err, catalog.ErrForbidden) {
 				return 0, ticket.Claims{}, false, http.StatusForbidden, "access denied"
@@ -945,7 +945,7 @@ func (a *Adapter) resolveEmbyRemuxTSAsset(r *http.Request) (int64, ticket.Claims
 		}
 		return 0, ticket.Claims{}, false, http.StatusUnauthorized, "invalid or expired token"
 	}
-	detail, err := a.catalog.GetDetail(r.Context(), userAccessFromUser(p.User), itemID)
+	detail, err := a.catalog.GetDetailStatic(r.Context(), userAccessFromUser(p.User), itemID)
 	if err != nil {
 		if errors.Is(err, catalog.ErrForbidden) {
 			return 0, ticket.Claims{}, false, http.StatusForbidden, "access denied"
@@ -1192,7 +1192,7 @@ func (a *Adapter) resolveItemSummary(ctx context.Context, access catalog.UserAcc
 	if errors.Is(err, catalog.ErrForbidden) {
 		return catalog.ItemSummary{}, err
 	}
-	detail, detErr := a.catalog.GetDetail(ctx, access, itemID)
+	detail, detErr := a.catalog.GetDetailStatic(ctx, access, itemID)
 	if detErr != nil {
 		return catalog.ItemSummary{}, detErr
 	}
@@ -1218,7 +1218,7 @@ func (a *Adapter) handleItemDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	detail, err := a.catalog.GetDetail(r.Context(), userAccessFromUser(principal.User), itemID)
+	detail, err := a.catalog.GetDetailStatic(r.Context(), userAccessFromUser(principal.User), itemID)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
@@ -1291,7 +1291,7 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired token")
 			return
 		}
-		detail, err := a.catalog.GetDetail(r.Context(), userAccessFromUser(p.User), itemID)
+		detail, err := a.catalog.GetDetailStatic(r.Context(), userAccessFromUser(p.User), itemID)
 		if err != nil {
 			writeCatalogError(w, err)
 			return
@@ -1320,7 +1320,7 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 			}
 			access = userAccessFromUser(u)
 		}
-		detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
+		detail, err := a.catalog.GetDetailStatic(r.Context(), access, itemID)
 		if err != nil {
 			writeCatalogError(w, err)
 			return

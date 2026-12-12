@@ -324,3 +324,26 @@ After removing `hls.js` in favor of native `mediaframe.v1` MSE / `ManagedMediaSo
 | Asset (`web/player` production build) | Before (`hls.js`) | After (Native `mediaframe.v1`) | Delta / Notes |
 | --- | ---: | ---: | --- |
 | **Main Bundle (raw / gzip)** | `872.71 kB` / `267.50 kB` | **`295.41 kB`** / **`88.42 kB`** | **`-66%`**; `0` Vite warnings, `0` npm vulnerabilities |
+
+---
+
+## 12. Head-to-Head Re-Benchmark: Latest Goby (Tantivy + PG17 + `mediaframe.v1` + Phase 4 1×4) vs. Official Emby Server `4.10.3.0` (2026-12)
+
+Measured sequentially on the identical idle `test-env` host (`12` x86_64 CPU cores, Linux `6.12`, `15 GiB` RAM, local `ext4`, **zero NAS access**, `--network host` loopback) over **2,000 real 1080p MP4 movies** (75% EN + 25% CJK titles) plus a **60s 720p MPEG-4 MKV** transcode fixture, using the exact same 100-concurrency Go HTTP/1.1 load generator (`5 s` per workload after `500 ms` warmup, **`0` errors** on both servers) with internet metadata fetchers disabled on both servers.
+
+Profiling during this run uncovered and eliminated two post-Wave-3 hotspots before capturing the final numbers:
+1. `cmd/goby-search` `GridSegmentCollector::collect` previously called `BytesColumn::ord_to_bytes` + heap-allocated `String` for every matching document on `SortBy=SortName`; switching per-segment top-K pruning to raw lexicographic `u64` ordinals (`ord_to_bytes` resolved only for the top `keep_k` winners in `harvest()`) lifted `home_grid_browse` **`10.0×`** (`517.9 → 5,158.8 rps`, p99 `542.46 → 57.30 ms`).
+2. `catalog.Service.GetDetailStatic` skipped unused per-user `user_item_state` PG lookups on `PlaybackInfo` and Emby stream handlers (preserving strict RBAC on `DetailCache` hits), lifting `playback_info` / `direct_range_206` / `continuous_seek` **`2.4× – 3.6×`** and cutting PG17 average CPU by **`-77.6%`** (`250.2% → 56.0%`).
+
+| Workload (`test-env` 12 cores, `2,000` real 1080p MP4 movies, `100` workers, `0` errors) | Official Emby `4.10.3.0` | **Latest Goby + PG17 + Tantivy** | Goby vs. Official Emby |
+| --- | ---: | ---: | --- |
+| **Cold Scan (`2,000` real 1080p MP4 files)** | `21.231 s` (`94.2 files/s`) | **`0.842 s`** (`2,375 files/s`; all async bg jobs `9.142 s`) | **`25.2×` faster** (`2.32×` incl. all async bg jobs) |
+| **Warm No-Change Rescan (`2,000` files)** | `1,302.3 ms` | **`63.1 ms`** | **`20.6×` faster** |
+| **Cold Software Transcode TTFS** (`60s` 720p MKV → H.264/AAC) | `392.1 ms` (HLS, `309 KB` TS seg) | **`51.4 ms`** (Native `mediaframe.v1`, `68.9 KB` first PART) | **`7.6×` faster** |
+| **Home + Paginated Grid Browse** (`Views` + `Latest` + `Resume` + `Items?SortBy=SortName`) | `1,439.2 rps` (`p50 63.26 ms`, `p99 129.76 ms`) | **`5,158.8 rps`** (**`p50 3.97 ms`**, **`p99 57.30 ms`**) | **`3.6×` RPS** (`15.9×` lower p50) |
+| **Mixed EN + CJK Search** (`SearchTerm`, 4 EN + 4 CJK terms) | `3,520.1 rps` (`p50 26.77 ms`, `p99 49.94 ms`) | **`6,669.9 rps`** (**`p50 14.75 ms`**, **`p99 22.95 ms`**) | **`1.9×` RPS** (`2.2×` lower p99) |
+| **`PlaybackInfo` Negotiation** (`POST /emby/Items/{id}/PlaybackInfo`) | `5,368.0 rps` (`p50 17.33 ms`, `p99 34.82 ms`) | **`50,314.9 rps`** (**`p50 1.42 ms`**, **`p99 8.93 ms`**) | **`9.4×` RPS** (`12.2×` lower p50) |
+| **Direct Stream 64 KiB Range 206** (`GET /emby/Videos/{id}/stream.mp4`) | `5,463.3 rps` (`p50 17.84 ms`, `p99 37.88 ms`) | **`51,030.5 rps`** (**`p50 1.36 ms`**, **`p99 8.83 ms`**) | **`9.3×` RPS** (`13.1×` lower p50) |
+| **Continuous Seek** (`50% Progress` + `50% Range 206`) | `1,318.8 rps` (`p50 24.94 ms`, `p99 345.70 ms`) | **`51,723.4 rps`** (**`p50 1.26 ms`**, **`p99 8.85 ms`**) | **`39.2×` RPS** (`39.1×` lower p99; zero SQLite lock) |
+| **CPU Utilization (100-worker saturation)** | `304.2%` avg / `749.1%` peak | `493.8%` (`goby`) + `56.0%` (`pg17`) avg | **~`2× – 12×` higher RPS per CPU core** (`pg17` stays at `56%` avg) |
+| **Post-Load Memory Footprint (RSS)** | `271.1 MiB` (Emby + SQLite) | **`188.1 MiB`** (`goby` + Tantivy + 2 warm helpers) + `153.6 MiB` (`pg17`) | App RSS **`-30.6%`**; combined `+70.6 MiB` includes PG17 + resident Rust search & warm media helpers |

@@ -504,3 +504,40 @@ func TestDetailCacheEvictToBytesGlobalLRU(t *testing.T) {
 		t.Fatalf("expected empty detailCache after EvictToBytes(0), got len=%d bytes=%d", cache.Len(), cache.EstimatedBytes())
 	}
 }
+
+type pointStateCountingRepo struct {
+	countingDetailRepo
+	userStateCalls atomic.Int64
+}
+
+func (r *pointStateCountingRepo) LoadUserItemStates(_ context.Context, _ int64, _ []int64) (map[int64]UserItemSummary, error) {
+	r.userStateCalls.Add(1)
+	return map[int64]UserItemSummary{}, nil
+}
+
+func TestGetDetailStaticSkipsUserStateLookupAndEnforcesRBAC(t *testing.T) {
+	repo := &pointStateCountingRepo{}
+	repo.title.Store("Static Fastpath Movie")
+	svc := NewService(nil, repo)
+
+	allowed := UserAccess{UserID: 7, AllLibraries: true}
+	det, err := svc.GetDetailStatic(context.Background(), allowed, 42)
+	if err != nil || det == nil || det.Title != "Static Fastpath Movie" {
+		t.Fatalf("first GetDetailStatic = (%+v, %v)", det, err)
+	}
+	if _, err := svc.GetDetailStatic(context.Background(), allowed, 42); err != nil {
+		t.Fatalf("second GetDetailStatic: %v", err)
+	}
+	if got := repo.calls.Load(); got != 1 {
+		t.Fatalf("GetItemDetail calls = %d, want 1 (cached)", got)
+	}
+	if got := repo.userStateCalls.Load(); got != 0 {
+		t.Fatalf("LoadUserItemStates calls = %d, want 0 for GetDetailStatic", got)
+	}
+
+	// RBAC blocked tag must still return ErrForbidden on cache hit.
+	blocked := UserAccess{UserID: 7, AllLibraries: true, BlockedTags: []string{"sci-fi"}}
+	if _, err := svc.GetDetailStatic(context.Background(), blocked, 42); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("blocked GetDetailStatic err = %v, want ErrForbidden", err)
+	}
+}

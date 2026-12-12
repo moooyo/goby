@@ -1412,7 +1412,12 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 // LRU cache with safety TTL, deep-copy isolation, and per-item singleflight
 // coalescing on cache misses, while always enforcing UserAccess policies and
 // overlaying live UserState.
-func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64) (*ItemDetail, error) {
+// GetDetailStatic returns the cached, RBAC-checked static ItemDetail (metadata,
+// versions, assets, streams, subtitles, chapters) WITHOUT loading per-user
+// playstate from PostgreSQL. Hot playback/delivery paths (PlaybackInfo, direct
+// stream, remux/subtitle delivery) use this to stay strictly zero-DB-RTT on
+// DetailCache hits.
+func (s *Service) GetDetailStatic(ctx context.Context, access UserAccess, itemID int64) (*ItemDetail, error) {
 	if s.repo == nil {
 		return nil, ErrNotFound
 	}
@@ -1432,6 +1437,14 @@ func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64
 
 	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
 		return nil, ErrForbidden
+	}
+	return detail, nil
+}
+
+func (s *Service) GetDetail(ctx context.Context, access UserAccess, itemID int64) (*ItemDetail, error) {
+	detail, err := s.GetDetailStatic(ctx, access, itemID)
+	if err != nil {
+		return nil, err
 	}
 
 	if s.pgDirect {

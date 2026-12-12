@@ -226,7 +226,7 @@ func (f *SessionFacade) PlanAllSources(ctx context.Context, req AllSourcesReques
 		return nil, err
 	}
 
-	detail, err := f.catalog.GetDetail(ctx, req.Access, req.ItemID)
+	detail, err := f.catalog.GetDetailStatic(ctx, req.Access, req.ItemID)
 	if err != nil {
 		return nil, err
 	}
