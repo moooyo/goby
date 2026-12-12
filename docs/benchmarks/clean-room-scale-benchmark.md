@@ -388,3 +388,40 @@ Profiling `W2_DEEP_GRID` (`offset=40,000, limit=50`) during this run exposed `Gr
 - **`web/player` (`6/6 PASS`, `0` page errors)**: `player-native.spec.ts`, `playback-timeline.spec.ts` (3 specs incl. canonical `CHUNKED_SEQUENCE_STRIDE = 64` Tier 3 random-seek continuity), `native-mediaframe-mse.spec.ts` (4s segmented progressive pull, `hls_m3u8=0`, ABR & dual-audio hot-switch), and `ws-realtime-sync.spec.ts` (dual-tab `/api/v1/events` sync & remote revocation).
 - **`web/admin` (`1/1 PASS`, `846 ms`)**: `setup-and-admin.spec.ts` against embedded `/admin/` + live `goby-worker` container (`Dockerfile.worker`, `GOBY_WORKER_HELPER_SESSIONS=1`), verifying First-Run Setup Wizard, `/api/v1/events` WS (`101`), active worker fleet, scan trigger (`202`), RBAC user creation (`201`), and zero `/emby/` requests.
 
+---
+
+## 14. Head-to-Head Final Comparison: Goby RFC v3.0 (`5b6a1e11`) vs. Official Emby Server `4.10.3.0` (`test-env`, 2026-12-13)
+
+Measured sequentially on the identical idle `test-env` host (`12` x86_64 CPU cores, Linux `6.12`, `15.26 GiB` RAM, local `ext4`, **zero NAS access**, `--network host` loopback) with internet metadata fetchers disabled on both servers and **`0` errors** across all workloads.
+
+### 14A. 2,000-Movie Real 1080p MP4 Corpus (75% EN + 25% CJK, 100 Workers) + 60s 720p MKV Cold Software Transcode
+
+| Workload (`test-env` 12 cores, `2,000` real 1080p MP4 movies, `100` workers, `0` errors) | Official Emby `4.10.3.0` | **Goby RFC v3.0 (`5b6a1e11`) + PG17 + Tantivy** | Goby vs. Official Emby |
+| --- | ---: | ---: | --- |
+| **Cold Scan (`2,000` real 1080p MP4 files)** | `20.299 s` (`98.5 files/s`) | **`0.268 s`** (**`7,457.9 files/s`**) | **`75.7×` faster** |
+| **Warm No-Change Rescan (`2,000` files)** | `58.7 ms` | **`27.3 ms`** | **`2.15×` faster** |
+| **Cold Software Transcode TTFS** (`60s` 720p MPEG-4 MKV → H.264/AAC) | `427.0 ms` (HLS, `1.17 MB` first TS seg) | **`95.4 ms`** (`mediaframe.v1`, `146 KB` first PART) | **`4.48×` faster** |
+| **Home + Paginated Grid Browse** (`Views` + `Latest` + `Resume` + `Items?SortBy=SortName`) | `1,165.8 rps` (`p50 73.75 ms`, `p99 247.77 ms`) | **`15,174.9 rps`** (**`p50 5.95 ms`**, **`p99 19.88 ms`**) | **`13.0×` RPS** (`12.4×` lower p50, `12.5×` lower p99) |
+| **Mixed EN + CJK Search** (`SearchTerm`, 4 EN + 4 CJK terms) | `3,344.4 rps` (`p50 27.86 ms`, `p99 52.86 ms`) | **`7,838.6 rps`** (**`p50 12.09 ms`**, **`p99 32.53 ms`**) | **`2.34×` RPS** (`2.3×` lower p50) |
+| **`PlaybackInfo` Negotiation** (`POST /emby/Items/{id}/PlaybackInfo`) | `5,671.5 rps` (`p50 16.85 ms`, `p99 34.17 ms`) | **`26,308.2 rps`** (**`p50 3.54 ms`**, **`p99 9.26 ms`**) | **`4.64×` RPS** (`4.8×` lower p50) |
+| **Direct Stream 64 KiB Range 206** (`sendfile(2)` zero-copy) | `5,708.8 rps` (`p50 16.97 ms`, `p99 32.80 ms`) | **`47,223.0 rps`** (**`p50 1.36 ms`**, **`p99 9.14 ms`**) | **`8.27×` RPS** (`12.5×` lower p50) |
+| **Continuous Seek** (`50% Progress` + `50% Range 206`) | `3,599.4 rps` (`p50 26.52 ms`, `p99 55.62 ms`) | **`76,397.4 rps`** (**`p50 0.74 ms`**, **`p99 6.87 ms`**) | **`21.2×` RPS** (`35.8×` lower p50) |
+| **CPU Utilization (100-worker saturation)** | `420.7%` avg / `785.6%` peak | `384.9%` (`goby`) + `133.2%` (`pg17`) = `518.1%` avg | **`2× – 17×` higher RPS per CPU core** |
+| **Post-Load Memory Footprint (RSS)** | `261.1 MiB` (Emby + SQLite) | `278.3 MiB` (`goby` + Tantivy + 6 isolated `1:1` helpers) + `194.1 MiB` (`pg17`) | Trades `+211 MiB` for `1:1` fault isolation & PG17 truth |
+
+### 14B. 2,000 Simultaneous Active Users — Concurrent Playback & Continuous Mid-Playback Seek
+
+Provisioned **2,000 distinct registered users** (`u0001..u2000`) with real authenticated sessions over **200 real 30s 1080p MP4 movies** (`22.9 MB` each, local `ext4`, `ulimit -n 65535`). All **2,000 goroutines (1 per active user)** executed simultaneously across three phases: (1) simultaneous playback start storm (`PlaybackInfo` → `Sessions/Playing` → initial `Range 206`), (2) `12 s` sustained concurrent streaming + mid-playback seeking (`Progress` at random position + immediate new-offset `Range 206`), and (3) simultaneous playback stop (`Sessions/Playing/Stopped`).
+
+| 2,000 Simultaneous Users Benchmark (`test-env` 12 cores, `200` × `22.9 MB` 1080p MP4s, `0` errors) | Official Emby `4.10.3.0` | **Goby RFC v3.0 (`5b6a1e11`) + PG17** | Goby vs. Official Emby |
+| --- | ---: | ---: | --- |
+| **Phase 1: 2,000-User Simultaneous Playback Start Storm** | wall `3.774 s` (`p50 3,562.7 ms`, `p99 3,769.1 ms`) | wall **`0.289 s`** (**`p50 254.4 ms`**, **`p99 284.2 ms`**) | **`13.1×` faster** (`14.0×` lower p50) |
+| **Phase 2: Total Sustained HTTP Throughput (`12 s`, 2k active users)** | `3,326.4 rps` (`41,948` reqs) | **`85,371.6 rps`** (**`1,029,715` reqs**) | **`25.7×` RPS** |
+| **Phase 2: Media Stream 64 KiB Range 206** | `2,227.9 rps` (`p50 621.43 ms`, `p99 967.84 ms`) | **`56,935.0 rps`** (**`p50 9.73 ms`**, **`p99 163.33 ms`**) | **`25.6×` RPS** (`63.9×` lower p50) |
+| **Phase 2: Mid-Playback Seek `Progress` Report** | `1,098.5 rps` (`p50 542.65 ms`, `p99 851.74 ms`) | **`28,436.6 rps`** (**`p50 9.94 ms`**, **`p99 163.97 ms`**) | **`25.9×` RPS** (`54.6×` lower p50) |
+| **Phase 2: End-to-End Mid-Playback Seek RTT (`Progress` + `206` jump)** | `1,098.5 seeks/s` (`p50 1,140.87 ms`, `p99 1,579.03 ms`) | **`28,436.6 seeks/s`** (**`p50 26.48 ms`**, **`p99 225.68 ms`**) | **`25.9×` seeks/s** (`43.1×` lower p50) |
+| **Phase 3: 2,000-User Simultaneous `Stopped` Flush** | `0.312 s` (`p50 299.0 ms`, async SQLite) | `2.204 s` (`p50 1,323.9 ms`, `0` err; full ACID PG17 tx + audit + locked rollup) | Strong ACID durability under 2k stop storm |
+| **CPU Utilization (2,000 active users)** | `317.5%` avg / `581.3%` peak | `402.4%` (`goby`) + **`16.7%` (`pg17`)** / **`562.2%` peak** | **`-3.3%` lower peak CPU** at **`25.7×` throughput** (`pg17` at `16.7%`) |
+| **Post-Load Memory Footprint (RSS, 2,000 active users)** | `523.8 MiB` (Emby + SQLite) | **`277.6 MiB`** (`goby`) + `199.4 MiB` (`pg17`) = **`477.0 MiB`** | **`-8.9%` lower total RSS** (`goby` alone is `53%` of Emby) |
+
+
