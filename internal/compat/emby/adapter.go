@@ -481,6 +481,15 @@ func (a *Adapter) buildHandler() http.Handler {
 	mux.Handle("GET /emby/studios", a.requireAuth(a.handleListEntities("studio", "Studio")))
 	mux.Handle("GET /emby/users/{userId}/items", a.requireAuth(a.handleUserItemsOrCollections))
 	mux.Handle("GET /emby/users/{userId}/items/{itemId}", a.requireAuth(a.handleUserItemDetailOrCollection))
+	mux.Handle("GET /emby/items/{itemId}", a.requireAuth(a.handleUserItemDetailOrCollection))
+	mux.Handle("GET /emby/users/{userId}/items/{itemId}/intros", a.requireAuth(a.handleItemIntros))
+	mux.Handle("GET /emby/users/{userId}/items/{itemId}/specialfeatures", a.requireAuth(a.handleItemEmptyArray))
+	mux.Handle("GET /emby/users/{userId}/items/{itemId}/localtrailers", a.requireAuth(a.handleItemEmptyArray))
+	mux.Handle("GET /emby/items/{itemId}/similar", a.requireAuth(a.handleItemSimilar))
+	mux.Handle("GET /emby/movies/{itemId}/similar", a.requireAuth(a.handleItemSimilar))
+	mux.Handle("GET /emby/shows/{itemId}/similar", a.requireAuth(a.handleItemSimilar))
+	mux.Handle("GET /emby/displaypreferences/{displayPreferencesId}", a.requireAuth(a.handleGetDisplayPreferences))
+	mux.Handle("POST /emby/displaypreferences/{displayPreferencesId}", a.requireAuth(a.handlePostDisplayPreferences))
 
 	// Collections (BoxSets) & Playlists.
 	mux.Handle("POST /emby/collections", a.requireAuth(a.handleCreateCollection))
@@ -671,25 +680,39 @@ func extractEmbyToken(r *http.Request) string {
 		}
 	}
 	q := r.URL.Query()
-	if tok := strings.TrimSpace(queryParam(q, "api_key")); tok != "" {
-		return tok
-	}
-	if tok := strings.TrimSpace(queryParam(q, "ApiKey")); tok != "" {
-		return tok
+	for _, key := range []string{"api_key", "ApiKey", "X-Emby-Token", "X-MediaBrowser-Token"} {
+		if tok := strings.TrimSpace(queryParam(q, key)); tok != "" {
+			return tok
+		}
 	}
 	return ""
 }
 
 func extractClientHeader(r *http.Request) embyAuthHeader {
+	var out embyAuthHeader
 	for _, hdrName := range []string{"Authorization", "X-Emby-Authorization"} {
 		if raw := strings.TrimSpace(r.Header.Get(hdrName)); raw != "" {
 			parsed := parseMediaBrowserHeader(raw)
 			if parsed.Client != "" || parsed.Device != "" || parsed.DeviceID != "" || parsed.Token != "" {
-				return parsed
+				out = parsed
+				break
 			}
 		}
 	}
-	return embyAuthHeader{}
+	q := r.URL.Query()
+	if out.Client == "" {
+		out.Client = firstNonEmpty(strings.TrimSpace(r.Header.Get("X-Emby-Client")), strings.TrimSpace(queryParam(q, "X-Emby-Client")))
+	}
+	if out.Device == "" {
+		out.Device = firstNonEmpty(strings.TrimSpace(r.Header.Get("X-Emby-Device-Name")), strings.TrimSpace(queryParam(q, "X-Emby-Device-Name")))
+	}
+	if out.DeviceID == "" {
+		out.DeviceID = firstNonEmpty(strings.TrimSpace(r.Header.Get("X-Emby-Device-Id")), strings.TrimSpace(queryParam(q, "X-Emby-Device-Id")))
+	}
+	if out.Version == "" {
+		out.Version = firstNonEmpty(strings.TrimSpace(r.Header.Get("X-Emby-Client-Version")), strings.TrimSpace(queryParam(q, "X-Emby-Client-Version")))
+	}
+	return out
 }
 
 // parseMediaBrowserHeader parses headers such as:
@@ -907,12 +930,21 @@ type embyUserPolicyDto struct {
 	RemoteClientBitrateLimit       int64    `json:"RemoteClientBitrateLimit,omitempty"`
 }
 
+type embyUserConfigDto struct {
+	AudioLanguagePreference    string `json:"AudioLanguagePreference,omitempty"`
+	PlayDefaultAudioTrack      bool   `json:"PlayDefaultAudioTrack"`
+	SubtitleLanguagePreference string `json:"SubtitleLanguagePreference,omitempty"`
+	SubtitleMode               string `json:"SubtitleMode"`
+	EnableNextEpisodeAutoPlay  bool   `json:"EnableNextEpisodeAutoPlay"`
+}
+
 type embyUserDto struct {
 	Name                  string            `json:"Name"`
 	ServerID              string            `json:"ServerId"`
 	ID                    string            `json:"Id"`
 	HasPassword           bool              `json:"HasPassword"`
 	HasConfiguredPassword bool              `json:"HasConfiguredPassword"`
+	Configuration         embyUserConfigDto `json:"Configuration"`
 	Policy                embyUserPolicyDto `json:"Policy"`
 }
 
@@ -1014,12 +1046,30 @@ func (a *Adapter) toEmbyUserDto(u identity.User) embyUserDto {
 	for _, libID := range u.AllowedLibraries {
 		enabledFolders = append(enabledFolders, idcodec.EncodeHex32(libID))
 	}
+	audioLang, _ := u.UIPrefs["preferred_audio_lang"].(string)
+	subLang, _ := u.UIPrefs["preferred_sub_lang"].(string)
+	autoPlayNext := true
+	if v, ok := u.UIPrefs["auto_play_next"].(bool); ok {
+		autoPlayNext = v
+	}
+	subtitleMode := "Default"
+	if strings.EqualFold(strings.TrimSpace(subLang), "off") {
+		subtitleMode = "None"
+		subLang = ""
+	}
 	return embyUserDto{
 		Name:                  u.Username,
 		ServerID:              a.serverID,
 		ID:                    idcodec.EncodeHex32(u.ID),
 		HasPassword:           true,
 		HasConfiguredPassword: true,
+		Configuration: embyUserConfigDto{
+			AudioLanguagePreference:    strings.TrimSpace(audioLang),
+			PlayDefaultAudioTrack:      strings.TrimSpace(audioLang) == "",
+			SubtitleLanguagePreference: strings.TrimSpace(subLang),
+			SubtitleMode:               subtitleMode,
+			EnableNextEpisodeAutoPlay:  autoPlayNext,
+		},
 		Policy: embyUserPolicyDto{
 			IsAdministrator:                u.IsAdmin(),
 			IsDisabled:                     u.Disabled,

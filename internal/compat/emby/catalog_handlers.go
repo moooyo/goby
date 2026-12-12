@@ -90,6 +90,7 @@ type baseItemDto struct {
 	MediaSources []mediaSourceDto  `json:"MediaSources,omitempty"`
 	Chapters     []chapterDto      `json:"Chapters,omitempty"`
 	Path         string            `json:"Path,omitempty"`
+	CanDownload  bool              `json:"CanDownload,omitempty"`
 }
 
 type searchHintDto struct {
@@ -295,6 +296,9 @@ func (a *Adapter) toBaseItemDtoFromDetail(ctx context.Context, detail *catalog.I
 	if (fields.all || fields.mediaSources) && len(detail.Versions) > 0 {
 		principal, _ := principalFromContext(ctx)
 		dto.MediaSources = a.buildSummaryMediaSources(detail.ID, detail.Versions, principal)
+	}
+	if principal, ok := principalFromContext(ctx); ok && principal.User.AllowDownload && !detail.Kind.IsContainer() {
+		dto.CanDownload = true
 	}
 	if (fields.all || fields.path) && len(detail.Versions) > 0 && len(detail.Versions[0].Assets) > 0 {
 		dto.Path = detail.Versions[0].Assets[0].RelPath
@@ -2176,4 +2180,121 @@ func parsePositiveInt(raw string) int {
 		return 0
 	}
 	return v
+}
+
+// GET /emby/Users/{userId}/Items/{itemId}/Intros
+// Emby iOS / Apple TV / Android TV / Web query pre-roll intros before playback.
+func (a *Adapter) handleItemIntros(w http.ResponseWriter, r *http.Request) {
+	principal, _ := principalFromContext(r.Context())
+	if _, _, status, msg := a.resolveUserAccess(r.Context(), principal, r.PathValue("userId")); status != 0 {
+		writeEmbyError(w, status, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, itemsResultDto{
+		Items:            []baseItemDto{},
+		TotalRecordCount: 0,
+	})
+}
+
+// GET /emby/Users/{userId}/Items/{itemId}/SpecialFeatures & /LocalTrailers
+func (a *Adapter) handleItemEmptyArray(w http.ResponseWriter, r *http.Request) {
+	principal, _ := principalFromContext(r.Context())
+	if _, _, status, msg := a.resolveUserAccess(r.Context(), principal, r.PathValue("userId")); status != 0 {
+		writeEmbyError(w, status, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, []baseItemDto{})
+}
+
+// GET /emby/Items/{itemId}/Similar, /Movies/{itemId}/Similar, /Shows/{itemId}/Similar
+func (a *Adapter) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
+	if a.catalog == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	q := r.URL.Query()
+	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(q, "UserId"))
+	if status != 0 {
+		writeEmbyError(w, status, msg)
+		return
+	}
+	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
+	if err != nil {
+		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+		return
+	}
+	sum, err := a.catalog.GetItemSummary(r.Context(), access, itemID)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
+	limit := queryInt(q, "Limit", 12)
+	if limit <= 0 {
+		limit = 12
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	items, _, err := a.catalog.BrowseLibrary(r.Context(), access, sum.LibraryID, sum.Kind, catalog.SortByCommunityRating, true, 0, limit+1)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+	fields := parseRequestedFields(queryParam(q, "Fields"))
+	out := make([]baseItemDto, 0, limit)
+	for i := range items {
+		if items[i].ID == itemID {
+			continue
+		}
+		out = append(out, a.toBaseItemDtoFromSummary(&items[i], fields))
+		if len(out) >= limit {
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, itemsResultDto{
+		Items:            out,
+		TotalRecordCount: len(out),
+	})
+}
+
+type displayPreferencesDto struct {
+	ID                 string            `json:"Id"`
+	ViewType           string            `json:"ViewType,omitempty"`
+	SortBy             string            `json:"SortBy,omitempty"`
+	IndexBy            string            `json:"IndexBy,omitempty"`
+	RememberIndexing   bool              `json:"RememberIndexing"`
+	PrimaryImageHeight int               `json:"PrimaryImageHeight"`
+	PrimaryImageWidth  int               `json:"PrimaryImageWidth"`
+	CustomPrefs        map[string]string `json:"CustomPrefs"`
+	ScrollDirection    string            `json:"ScrollDirection"`
+	ShowBackdrop       bool              `json:"ShowBackdrop"`
+	RememberSorting    bool              `json:"RememberSorting"`
+	SortOrder          string            `json:"SortOrder"`
+	Client             string            `json:"Client,omitempty"`
+}
+
+// GET /emby/DisplayPreferences/{displayPreferencesId}
+func (a *Adapter) handleGetDisplayPreferences(w http.ResponseWriter, r *http.Request) {
+	prefID := strings.TrimSpace(r.PathValue("displayPreferencesId"))
+	if prefID == "" {
+		prefID = "usersettings"
+	}
+	client := strings.TrimSpace(queryParam(r.URL.Query(), "client"))
+	writeJSON(w, http.StatusOK, displayPreferencesDto{
+		ID:                 prefID,
+		PrimaryImageHeight: 250,
+		PrimaryImageWidth:  250,
+		CustomPrefs:        map[string]string{},
+		ScrollDirection:    "Horizontal",
+		ShowBackdrop:       true,
+		SortOrder:          "Ascending",
+		Client:             client,
+	})
+}
+
+// POST /emby/DisplayPreferences/{displayPreferencesId}
+func (a *Adapter) handlePostDisplayPreferences(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
 }

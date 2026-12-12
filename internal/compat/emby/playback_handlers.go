@@ -662,10 +662,11 @@ func mapStreamKindToEmby(kind string) string {
 
 // --- Direct In-Process Zero-Copy MediaPlane Delegation (Zero 302 Redirects) ---
 
-// GET /emby/Videos/{itemId}/stream (and /stream.{ext})
+// GET/HEAD /emby/Videos/{itemId}/stream (and /stream.{ext}, /original, /original.{ext})
 func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 	streamFile := r.PathValue("streamFile")
-	if streamFile != "stream" && !strings.HasPrefix(streamFile, "stream.") {
+	isOriginal := streamFile == "original" || strings.HasPrefix(streamFile, "original.")
+	if !isOriginal && streamFile != "stream" && !strings.HasPrefix(streamFile, "stream.") {
 		writeEmbyError(w, http.StatusNotFound, "not found")
 		return
 	}
@@ -703,7 +704,7 @@ func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 		wantBitrate = queryInt64(q, "VideoBitRate", 0)
 	}
 	needsProgressive := staticParam == "false" ||
-		(staticParam != "true" && (wantVideoCodec != "" || wantAudioCodec != "" || wantBitrate > 0))
+		(!isOriginal && staticParam != "true" && (wantVideoCodec != "" || wantAudioCodec != "" || wantBitrate > 0))
 
 	if !needsProgressive {
 		// Direct in-process zero-copy delegation (NO HTTP 302 redirect).
@@ -794,10 +795,14 @@ func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// GET/HEAD /emby/Audio/{itemId}/stream, /stream.{ext}, and /universal
+// GET/HEAD /emby/Audio/{itemId}/stream, /stream.{ext}, /original, /original.{ext}, and /universal
 func (a *Adapter) handleAudioStream(w http.ResponseWriter, r *http.Request) {
 	streamFile := r.PathValue("streamFile")
-	if streamFile != "stream" && !strings.HasPrefix(streamFile, "stream.") && streamFile != "universal" {
+	if streamFile != "stream" &&
+		!strings.HasPrefix(streamFile, "stream.") &&
+		streamFile != "original" &&
+		!strings.HasPrefix(streamFile, "original.") &&
+		streamFile != "universal" {
 		writeEmbyError(w, http.StatusNotFound, "not found")
 		return
 	}
