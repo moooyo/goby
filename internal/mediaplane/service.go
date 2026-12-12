@@ -18,6 +18,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -2792,12 +2793,6 @@ type indexCacheEntry struct {
 	value *cachedMediaIndex
 }
 
-type indexFlight struct {
-	done  chan struct{}
-	value *cachedMediaIndex
-	err   error
-}
-
 type mediaIndexCache struct {
 	maxItems int
 	maxBytes int64
@@ -2807,8 +2802,7 @@ type mediaIndexCache struct {
 	items     map[indexCacheKey]*list.Element
 	lru       *list.List
 
-	flightMu sync.Mutex
-	flights  map[indexCacheKey]*indexFlight
+	flights *singleflight.Group[indexCacheKey, *cachedMediaIndex]
 }
 
 func newMediaIndexCache(maxItems int, maxBytes int64) *mediaIndexCache {
@@ -2823,7 +2817,7 @@ func newMediaIndexCache(maxItems int, maxBytes int64) *mediaIndexCache {
 		maxBytes: maxBytes,
 		items:    make(map[indexCacheKey]*list.Element),
 		lru:      list.New(),
-		flights:  make(map[indexCacheKey]*indexFlight),
+		flights:  singleflight.New[indexCacheKey, *cachedMediaIndex](defaultIndexLoadTimeout),
 	}
 }
 
@@ -2877,56 +2871,16 @@ func (c *mediaIndexCache) getOrLoad(
 	if val, ok := c.get(key); ok {
 		return val, nil
 	}
-
-	c.flightMu.Lock()
-	if val, ok := c.get(key); ok {
-		c.flightMu.Unlock()
-		return val, nil
-	}
-	f, joined := c.flights[key]
-	if !joined {
-		f = &indexFlight{done: make(chan struct{})}
-		c.flights[key] = f
-	}
-	c.flightMu.Unlock()
-
-	if !joined {
-		// Detach singleflight load from the first caller's cancellation so caller A
-		// canceling does not poison coalesced waiters with context.Canceled.
-		baseCtx := ctx
-		if baseCtx == nil {
-			baseCtx = context.Background()
+	return c.flights.Do(ctx, key, func(loadCtx context.Context) (*cachedMediaIndex, error) {
+		if val, ok := c.get(key); ok {
+			return val, nil
 		}
-		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), defaultIndexLoadTimeout)
-		go func() {
-			defer cancel()
-			val, err := load(loadCtx)
-			if err == nil && val != nil {
-				c.put(key, val)
-				f.value = val
-			} else {
-				f.err = err
-			}
-			close(f.done)
-
-			c.flightMu.Lock()
-			if c.flights[key] == f {
-				delete(c.flights, key)
-			}
-			c.flightMu.Unlock()
-		}()
-	}
-
-	if ctx == nil {
-		<-f.done
-		return f.value, f.err
-	}
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-f.done:
-		return f.value, f.err
-	}
+		val, err := load(loadCtx)
+		if err == nil && val != nil {
+			c.put(key, val)
+		}
+		return val, err
+	})
 }
 
 // --- Hybrid relative URI resolution & Demux-at-Edge GOP window streaming ---

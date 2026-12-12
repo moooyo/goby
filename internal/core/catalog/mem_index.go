@@ -256,6 +256,24 @@ func (idx *Index) shardMemoryBytesLocked() (coreBytes, searchBytes int64) {
 	return coreBytes, searchBytes
 }
 
+func (idx *Index) pickColdestShardLocked(preferKeepID int64, match func(*memLibraryShard) bool) *memLibraryShard {
+	var victim *memLibraryShard
+	for _, sh := range idx.shards {
+		if sh.library.ID == preferKeepID || !match(sh) {
+			continue
+		}
+		if victim == nil || sh.lastTouch.Load() < victim.lastTouch.Load() {
+			victim = sh
+		}
+	}
+	if victim == nil {
+		if keep, ok := idx.shards[preferKeepID]; ok && match(keep) {
+			return keep
+		}
+	}
+	return victim
+}
+
 func (idx *Index) enforceBudgetLocked(preferKeepID int64) {
 	maxMem := idx.cfg.MaxMemoryBytes
 	if maxMem <= 0 {
@@ -271,24 +289,11 @@ func (idx *Index) enforceBudgetLocked(preferKeepID int64) {
 
 	// Phase 1: shed search tiers from coldest non-degraded shards first.
 	for totalMem() > maxMem {
-		var victim *memLibraryShard
-		for _, sh := range idx.shards {
-			if sh.degraded || sh.searchDegraded || sh.searchBytes == 0 {
-				continue
-			}
-			if sh.library.ID == preferKeepID {
-				continue
-			}
-			if victim == nil || sh.lastTouch.Load() < victim.lastTouch.Load() {
-				victim = sh
-			}
-		}
+		victim := idx.pickColdestShardLocked(preferKeepID, func(sh *memLibraryShard) bool {
+			return !sh.degraded && !sh.searchDegraded && sh.searchBytes > 0
+		})
 		if victim == nil {
-			if keep, ok := idx.shards[preferKeepID]; ok && !keep.degraded && !keep.searchDegraded && keep.searchBytes > 0 {
-				victim = keep
-			} else {
-				break
-			}
+			break
 		}
 		victim.searchDegraded = true
 		victim.searchBytes = 0
@@ -296,21 +301,11 @@ func (idx *Index) enforceBudgetLocked(preferKeepID int64) {
 
 	// Phase 2: degrade coldest shards until within MaxMemoryBytes.
 	for totalMem() > maxMem {
-		var victim *memLibraryShard
-		for _, sh := range idx.shards {
-			if sh.degraded || sh.library.ID == preferKeepID {
-				continue
-			}
-			if victim == nil || sh.lastTouch.Load() < victim.lastTouch.Load() {
-				victim = sh
-			}
-		}
+		victim := idx.pickColdestShardLocked(preferKeepID, func(sh *memLibraryShard) bool {
+			return !sh.degraded
+		})
 		if victim == nil {
-			if keep, ok := idx.shards[preferKeepID]; ok && !keep.degraded {
-				victim = keep
-			} else {
-				break
-			}
+			break
 		}
 		victim.degraded = true
 		victim.searchDegraded = false
@@ -498,40 +493,42 @@ func (idx *Index) getOrLoadUserStates(ctx context.Context, userID int64, loader 
 			defer cancel()
 			var loaded map[int64]UserItemSummary
 			var loadErr error
+			defer func() {
+				idx.userMu.Lock()
+				if idx.userInflight[userID] == c {
+					delete(idx.userInflight, userID)
+				}
+				if loadErr == nil {
+					u := idx.ensureUserLocked(userID)
+					if !u.loaded {
+						merged := make(map[int64]UserItemSummary, len(loaded)+len(u.deltas))
+						for id, st := range loaded {
+							merged[id] = st
+						}
+						for id, d := range u.deltas {
+							if d.progressOnly {
+								st := merged[id]
+								st.PositionMS = d.state.PositionMS
+								if d.state.LastPlayedUnix >= st.LastPlayedUnix || st.LastPlayedUnix == 0 {
+									st.LastPlayedUnix = d.state.LastPlayedUnix
+								}
+								merged[id] = st
+							} else {
+								merged[id] = d.state
+							}
+						}
+						u.states = merged
+						u.loaded = true
+					}
+					c.states = maps.Clone(u.states)
+				}
+				c.err = loadErr
+				close(c.done)
+				idx.userMu.Unlock()
+			}()
 			if loader != nil {
 				loaded, loadErr = loader(loadCtx, userID)
 			}
-			idx.userMu.Lock()
-			if idx.userInflight[userID] == c {
-				delete(idx.userInflight, userID)
-			}
-			if loadErr == nil {
-				u := idx.ensureUserLocked(userID)
-				if !u.loaded {
-					merged := make(map[int64]UserItemSummary, len(loaded)+len(u.deltas))
-					for id, st := range loaded {
-						merged[id] = st
-					}
-					for id, d := range u.deltas {
-						if d.progressOnly {
-							st := merged[id]
-							st.PositionMS = d.state.PositionMS
-							if d.state.LastPlayedUnix >= st.LastPlayedUnix || st.LastPlayedUnix == 0 {
-								st.LastPlayedUnix = d.state.LastPlayedUnix
-							}
-							merged[id] = st
-						} else {
-							merged[id] = d.state
-						}
-					}
-					u.states = merged
-					u.loaded = true
-				}
-				c.states = maps.Clone(u.states)
-			}
-			c.err = loadErr
-			close(c.done)
-			idx.userMu.Unlock()
 		}(call)
 	} else {
 		idx.userMu.Unlock()

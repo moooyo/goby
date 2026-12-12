@@ -470,41 +470,6 @@ func TestLoadDetailSingleflightFirstCallerCancelDoesNotFailWaiters(t *testing.T)
 	}
 }
 
-func TestDetailCacheEvictToBytesGlobalLRU(t *testing.T) {
-	var tick atomic.Int64
-	tick.Store(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC).UnixNano())
-	clock := func() time.Time { return time.Unix(0, tick.Add(int64(time.Millisecond))) }
-
-	cache := newDetailCacheWithOptions(128, 10*time.Minute, clock)
-	for id := int64(1); id <= 64; id++ {
-		cache.Set(&ItemDetail{
-			ItemSummary: ItemSummary{ID: id, LibraryID: 1, Title: "Detail Item"},
-			Overview:    "Rich metadata payload for LRU eviction test",
-			ArtworkURLs: map[string]string{"poster": "/img/poster.jpg"},
-		})
-	}
-
-	// Promote item 1 to MRU.
-	if _, ok := cache.Get(1); !ok {
-		t.Fatalf("expected hit for item 1")
-	}
-
-	fullBytes := cache.EstimatedBytes()
-	target := fullBytes / 2
-	freed := cache.EvictToBytes(target)
-	if freed <= 0 || cache.EstimatedBytes() > target {
-		t.Fatalf("EvictToBytes(%d) failed: freed=%d remaining=%d full=%d", target, freed, cache.EstimatedBytes(), fullBytes)
-	}
-	if _, ok := cache.Get(1); !ok {
-		t.Fatalf("expected promoted MRU item 1 to remain cached after EvictToBytes")
-	}
-
-	cache.EvictToBytes(0)
-	if cache.Len() != 0 || cache.EstimatedBytes() != 0 {
-		t.Fatalf("expected empty detailCache after EvictToBytes(0), got len=%d bytes=%d", cache.Len(), cache.EstimatedBytes())
-	}
-}
-
 type pointStateCountingRepo struct {
 	countingDetailRepo
 	userStateCalls atomic.Int64

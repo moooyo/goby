@@ -100,41 +100,16 @@ func (p *rustMediaProber) ProbeFallback(ctx context.Context, backend storage.Bac
 // Probe extracts container, elementary stream, and chapter facts for relPath
 // using the resident Rust helper pool, falling back to p.fallback when needed.
 func (p *rustMediaProber) Probe(ctx context.Context, backend storage.Backend, relPath string) (probe.AssetFacts, error) {
-	facts, _, err := p.probeDetailed(ctx, backend, relPath, false)
-	return facts, err
-}
-
-// ProbeWithReorderDepth extracts AssetFacts along with the exact maximum video
-// B-frame reorder depth reported by libavformat / initial packet scanning.
-func (p *rustMediaProber) ProbeWithReorderDepth(ctx context.Context, backend storage.Backend, relPath string) (probe.AssetFacts, int, error) {
-	return p.probeDetailed(ctx, backend, relPath, true)
-}
-
-// ProbeChapters extracts container chapter markers for relPath.
-func (p *rustMediaProber) ProbeChapters(ctx context.Context, backend storage.Backend, relPath string) ([]probe.ChapterFacts, error) {
-	facts, err := p.Probe(ctx, backend, relPath)
-	if err != nil {
-		return nil, err
-	}
-	return facts.Chapters, nil
-}
-
-func (p *rustMediaProber) probeDetailed(
-	ctx context.Context,
-	backend storage.Backend,
-	relPath string,
-	scanReorderDepth bool,
-) (probe.AssetFacts, int, error) {
 	if backend == nil {
-		return probe.AssetFacts{}, 0, fmt.Errorf("rust_probe: nil storage backend")
+		return probe.AssetFacts{}, fmt.Errorf("rust_probe: nil storage backend")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	timeout := p.timeout
-	if timeout <= 0 {
-		timeout = defaultRustProbeLimit
+	timeout := defaultRustProbeLimit
+	if p != nil && p.timeout > 0 {
+		timeout = p.timeout
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -143,7 +118,7 @@ func (p *rustMediaProber) probeDetailed(
 	// symlinks are always rejected with storage.ErrOutsideRoot.
 	inFile, inputReader, closer, err := openProbeInput(runCtx, backend, relPath)
 	if err != nil {
-		return probe.AssetFacts{}, 0, fmt.Errorf("rust_probe: open %s: %w", relPath, err)
+		return probe.AssetFacts{}, fmt.Errorf("rust_probe: open %s: %w", relPath, err)
 	}
 	if closer != nil {
 		defer func() { _ = closer.Close() }()
@@ -154,8 +129,7 @@ func (p *rustMediaProber) probeDetailed(
 	}
 
 	spec := rustProbeSpec{
-		JobID:            "probe:" + relPath,
-		ScanReorderDepth: scanReorderDepth,
+		JobID: "probe:" + relPath,
 	}
 
 	rawResult, err := p.pool.RunJobWithFDs(
@@ -171,14 +145,23 @@ func (p *rustMediaProber) probeDetailed(
 		if errors.Is(err, gpupool.ErrFallbackRequired) {
 			return p.delegateFallback(ctx, backend, relPath, err)
 		}
-		return probe.AssetFacts{}, 0, fmt.Errorf("rust_probe: %s: %w", relPath, err)
+		return probe.AssetFacts{}, fmt.Errorf("rust_probe: %s: %w", relPath, err)
 	}
 
-	facts, reorderDepth, err := decodeRustProbeResult(rawResult, ingest.ContainerHint(relPath))
+	facts, _, err := decodeRustProbeResult(rawResult, ingest.ContainerHint(relPath))
 	if err != nil {
-		return probe.AssetFacts{}, 0, fmt.Errorf("rust_probe: decode %s: %w", relPath, err)
+		return probe.AssetFacts{}, fmt.Errorf("rust_probe: decode %s: %w", relPath, err)
 	}
-	return facts, reorderDepth, nil
+	return facts, nil
+}
+
+// ProbeChapters extracts container chapter markers for relPath.
+func (p *rustMediaProber) ProbeChapters(ctx context.Context, backend storage.Backend, relPath string) ([]probe.ChapterFacts, error) {
+	facts, err := p.Probe(ctx, backend, relPath)
+	if err != nil {
+		return nil, err
+	}
+	return facts.Chapters, nil
 }
 
 func (p *rustMediaProber) delegateFallback(
@@ -186,12 +169,11 @@ func (p *rustMediaProber) delegateFallback(
 	backend storage.Backend,
 	relPath string,
 	origErr error,
-) (probe.AssetFacts, int, error) {
+) (probe.AssetFacts, error) {
 	if p != nil && p.fallback != nil {
-		facts, err := p.fallback.ProbeFallback(ctx, backend, relPath)
-		return facts, 0, err
+		return p.fallback.ProbeFallback(ctx, backend, relPath)
 	}
-	return probe.AssetFacts{}, 0, origErr
+	return probe.AssetFacts{}, origErr
 }
 
 // openProbeInput obtains a read-only *os.File for zero-copy SCM_RIGHTS pread

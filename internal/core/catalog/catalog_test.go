@@ -2455,29 +2455,24 @@ func TestAllEightSQLFallbackQueriesUsePlayableSegmentsSummary(t *testing.T) {
 		t.Fatalf("expected NameStartsWith='#' non-alpha regex predicate, got:\n%s", hashSQL)
 	}
 
-	// Verify migration 0010_wave3_catalog_sql_parity.sql contents and clean-room invariants.
-	migPath := filepath.Join("..", "..", "platform", "pg", "migrations", "0010_wave3_catalog_sql_parity.sql")
+	// Verify squashed 0001_baseline.sql defines playable-segments view/index and clean-room invariants.
+	migPath := filepath.Join("..", "..", "platform", "pg", "migrations", "0001_baseline.sql")
 	migBytes, err := os.ReadFile(migPath)
 	if err != nil {
-		t.Fatalf("read migration 0010: %v", err)
+		t.Fatalf("read baseline migration: %v", err)
 	}
 	migSQL := string(migBytes)
 	for _, must := range []string{
-		"UPDATE users",
-		"UPDATE catalog_metadata",
-		"CREATE EXTENSION IF NOT EXISTS pg_trgm",
-		"insufficient_privilege OR undefined_file",
-		"gin_trgm_ops",
 		"CREATE OR REPLACE VIEW v_version_playable_summary",
 		"playable_segments_version_part_idx",
 	} {
 		if !strings.Contains(migSQL, must) {
-			t.Errorf("migration 0010 missing required clause %q", must)
+			t.Errorf("baseline migration missing required clause %q", must)
 		}
 	}
 	for _, forbidden := range []string{"ticks", "EnableAllFolders", "is_hidden", "notification_journal_state", "auth_epoch", "catalog_epoch", "UNLOGGED"} {
 		if strings.Contains(migSQL, forbidden) {
-			t.Errorf("migration 0010 contains forbidden clean-room token %q", forbidden)
+			t.Errorf("baseline migration contains forbidden clean-room token %q", forbidden)
 		}
 	}
 }
@@ -2612,9 +2607,9 @@ func TestWave3SearchFallbackCleanNormalizedSQL(t *testing.T) {
 		BlockedTags:       []string{"NSFW"},
 	}
 
-	// Search fallback uses clean normalized SQL without retired posting tables or paradedb.
+	// Search fallback uses clean normalized SQL without retired posting tables, search_text, or paradedb.
 	stockSQL, stockArgs := buildSearchFallbackQuery(acc, []int64{1, 2}, "體國 Café 2024", []ItemKind{KindMovie}, 20)
-	for _, forbidden := range []string{"paradedb", "catalog_item_cjk_bigrams", "catalog_item_search_tokens", "ci.cjk_bigrams"} {
+	for _, forbidden := range []string{"paradedb", "catalog_item_cjk_bigrams", "catalog_item_search_tokens", "ci.cjk_bigrams", "ci.search_text"} {
 		if strings.Contains(stockSQL, forbidden) {
 			t.Errorf("clean PG17 search fallback must not reference retired %q:\n%s", forbidden, stockSQL)
 		}
@@ -3676,14 +3671,15 @@ func TestBuildLongTailQueryUnfilteredUsesO1CountsAndDirectIndexScan(t *testing.T
 		}
 	}
 
-	// 4. Single release-year browse uses direct release_year covering index scan without matched CTE.
+	// 4. Single release-year fallback uses standard release_year = ANY(...) matched CTE
+	//    (retired catalog_items_release_year_idx / catalog_items_lib_year_sort_active_idx).
 	sqlYear, yearArgs, ok := buildLongTailQuery(acc1, LongTailFilter{
 		Kinds: []ItemKind{KindMovie},
 		Years: []int16{2020},
 		Limit: 50,
 	})
-	if !ok || strings.Contains(sqlYear, "WITH matched AS") || !strings.Contains(sqlYear, "ci.release_year = $") {
-		t.Fatalf("expected direct release_year index scan without matched CTE:\n%s", sqlYear)
+	if !ok || !strings.Contains(sqlYear, "ci.release_year = ANY(") {
+		t.Fatalf("expected standard release_year = ANY(...) filter:\n%s", sqlYear)
 	}
 	for i := 1; i <= len(yearArgs); i++ {
 		if !strings.Contains(sqlYear, fmt.Sprintf("$%d", i)) {
@@ -3754,5 +3750,82 @@ func TestBuildHomeResumeQueryStreamsOrderedPrefixWithoutDuplicatePKLookup(t *tes
 	}
 	if got := homeLatestCacheKey([]int64{1, 3}, 20); got != "1,3|20" {
 		t.Fatalf("unexpected homeLatestCacheKey: %q", got)
+	}
+}
+
+type batchPGDirectStubRepo struct {
+	*pgDirectStubRepo
+	batchDetailCalls atomic.Int64
+}
+
+func (r *batchPGDirectStubRepo) GetItemDetails(_ context.Context, itemIDs []int64) (map[int64]ItemDetail, error) {
+	r.batchDetailCalls.Add(1)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[int64]ItemDetail, len(itemIDs))
+	want := make(map[int64]struct{}, len(itemIDs))
+	for _, id := range itemIDs {
+		want[id] = struct{}{}
+	}
+	for _, items := range r.itemsByLib {
+		for _, it := range items {
+			if _, ok := want[it.ID]; ok {
+				out[it.ID] = ItemDetail{ItemSummary: it, Overview: "batch " + it.Title}
+			}
+		}
+	}
+	return out, nil
+}
+
+func TestHomePGWriteThroughPromotionAvoidsNPlusOne(t *testing.T) {
+	base := newMemRepo()
+	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie, ItemCount: 3}, []ItemSummary{
+		{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Dune", SortTitle: "dune", DurationMS: 9_000_000},
+		{ID: 102, LibraryID: 1, Kind: KindMovie, Title: "Arrival", SortTitle: "arrival", DurationMS: 7_000_000},
+		{ID: 103, LibraryID: 1, Kind: KindMovie, Title: "Blade Runner", SortTitle: "blade runner", DurationMS: 8_000_000},
+	})
+	repo := &batchPGDirectStubRepo{
+		pgDirectStubRepo: &pgDirectStubRepo{
+			fullFallbackMemRepo: &fullFallbackMemRepo{memRepo: base},
+		},
+	}
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	ctx := context.Background()
+	acc := allAccess(7)
+
+	// Three un-flushed in-progress deltas not yet persisted in PG.
+	svc.ApplyProgressDelta(7, 101, 10_000, 1000)
+	svc.ApplyProgressDelta(7, 102, 20_000, 2000)
+	svc.ApplyProgressDelta(7, 103, 30_000, 3000)
+
+	// Cold detailCache: must coalesce all 3 misses into a single GetItemDetails batch
+	// and execute 0 QueryItemSummaryFallback calls.
+	home1, err := svc.Home(ctx, acc, 10)
+	if err != nil {
+		t.Fatalf("Home #1: %v", err)
+	}
+	if len(home1.Resume) != 3 || home1.Resume[0].ID != 103 || home1.Resume[1].ID != 102 || home1.Resume[2].ID != 101 {
+		t.Fatalf("unexpected promoted Resume order: %+v", home1.Resume)
+	}
+	if got := repo.summaryFallbackCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 QueryItemSummaryFallback calls, got %d", got)
+	}
+	if got := repo.batchDetailCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 batched GetItemDetails call on cold cache, got %d", got)
+	}
+
+	// Warm detailCache: subsequent Home() must perform 0 additional detail or summary calls.
+	home2, err := svc.Home(ctx, acc, 10)
+	if err != nil {
+		t.Fatalf("Home #2: %v", err)
+	}
+	if len(home2.Resume) != 3 {
+		t.Fatalf("expected 3 Resume items on warm Home, got %d", len(home2.Resume))
+	}
+	if got := repo.batchDetailCalls.Load(); got != 1 {
+		t.Fatalf("expected 0 additional GetItemDetails calls on warm detailCache, got %d", got)
+	}
+	if got := repo.summaryFallbackCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 QueryItemSummaryFallback calls on warm detailCache, got %d", got)
 	}
 }

@@ -21,7 +21,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
@@ -1338,20 +1337,274 @@ func newFakeHelperPoolRunner(t *testing.T, streamBytes []byte) *HelperPoolRunner
 	return &HelperPoolRunner{Pool: pool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
 }
 
-func parseEmittedFragment(t *testing.T, initSeg, fragBytes []byte) stream.StreamFragment {
+type computeParsedFragment struct {
+	Sequence       uint32
+	Timescale      uint32
+	BaseDecodeTime uint64
+	DurationUnits  uint64
+	DurationMS     int64
+}
+
+func walkComputeMP4Boxes(data []byte, fn func(typ string, payload []byte) error) error {
+	pos := 0
+	for pos < len(data) {
+		if pos+8 > len(data) {
+			return fmt.Errorf("truncated mp4 box header at %d", pos)
+		}
+		size := int64(binary.BigEndian.Uint32(data[pos : pos+4]))
+		typ := string(data[pos+4 : pos+8])
+		hdrLen := 8
+		switch {
+		case size == 1:
+			if pos+16 > len(data) {
+				return fmt.Errorf("truncated extended mp4 box %q at %d", typ, pos)
+			}
+			size = int64(binary.BigEndian.Uint64(data[pos+8 : pos+16]))
+			hdrLen = 16
+		case size == 0:
+			size = int64(len(data) - pos)
+		}
+		if size < int64(hdrLen) || pos+int(size) > len(data) {
+			return fmt.Errorf("invalid mp4 box %q size %d at %d", typ, size, pos)
+		}
+		if err := fn(typ, data[pos+hdrLen:pos+int(size)]); err != nil {
+			return err
+		}
+		pos += int(size)
+	}
+	return nil
+}
+
+func parseEmittedFragment(t *testing.T, initSeg, fragBytes []byte) computeParsedFragment {
 	t.Helper()
-	var buf bytes.Buffer
-	buf.Write(initSeg)
-	buf.Write(fragBytes)
-	splitter := stream.NewStreamSplitter(&buf)
-	if _, err := splitter.ReadInit(); err != nil {
-		t.Fatalf("parseEmittedFragment ReadInit: %v", err)
+	type trackInfo struct {
+		timescale  uint32
+		handler    string
+		defaultDur uint32
 	}
-	frag, err := splitter.NextFragment()
-	if err != nil {
-		t.Fatalf("parseEmittedFragment NextFragment: %v", err)
+	tracks := make(map[uint32]*trackInfo)
+	getTrack := func(id uint32) *trackInfo {
+		if tracks[id] == nil {
+			tracks[id] = &trackInfo{}
+		}
+		return tracks[id]
 	}
-	return frag
+
+	if err := walkComputeMP4Boxes(initSeg, func(typ string, payload []byte) error {
+		if typ != "moov" {
+			return nil
+		}
+		return walkComputeMP4Boxes(payload, func(ctyp string, cpay []byte) error {
+			switch ctyp {
+			case "trak":
+				var trackID, ts uint32
+				var handler string
+				if err := walkComputeMP4Boxes(cpay, func(ttyp string, tpay []byte) error {
+					switch ttyp {
+					case "tkhd":
+						if len(tpay) >= 16 && tpay[0] == 0 {
+							trackID = binary.BigEndian.Uint32(tpay[12:16])
+						} else if len(tpay) >= 24 && tpay[0] == 1 {
+							trackID = binary.BigEndian.Uint32(tpay[20:24])
+						}
+					case "mdia":
+						return walkComputeMP4Boxes(tpay, func(mtyp string, mpay []byte) error {
+							switch mtyp {
+							case "mdhd":
+								if len(mpay) >= 16 && mpay[0] == 0 {
+									ts = binary.BigEndian.Uint32(mpay[12:16])
+								} else if len(mpay) >= 24 && mpay[0] == 1 {
+									ts = binary.BigEndian.Uint32(mpay[20:24])
+								}
+							case "hdlr":
+								if len(mpay) >= 12 {
+									handler = string(mpay[8:12])
+								}
+							}
+							return nil
+						})
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+				if trackID != 0 {
+					ti := getTrack(trackID)
+					if ts > 0 {
+						ti.timescale = ts
+					}
+					if handler != "" {
+						ti.handler = handler
+					}
+				}
+			case "mvex":
+				return walkComputeMP4Boxes(cpay, func(mtyp string, mpay []byte) error {
+					if mtyp == "trex" && len(mpay) >= 24 {
+						if id := binary.BigEndian.Uint32(mpay[4:8]); id != 0 {
+							getTrack(id).defaultDur = binary.BigEndian.Uint32(mpay[12:16])
+						}
+					}
+					return nil
+				})
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("parseEmittedFragment init: %v", err)
+	}
+
+	var (
+		hasMoof bool
+		hasFrag bool
+		pending computeParsedFragment
+	)
+	if err := walkComputeMP4Boxes(fragBytes, func(typ string, payload []byte) error {
+		switch typ {
+		case "moof":
+			if hasFrag {
+				return nil
+			}
+			var seq uint32
+			type parsedTraf struct {
+				trackID     uint32
+				bdt         uint64
+				dur         uint64
+				sampleCount uint64
+				isVideo     bool
+				timescale   uint32
+			}
+			var trafs []parsedTraf
+			if err := walkComputeMP4Boxes(payload, func(ctyp string, cpay []byte) error {
+				switch ctyp {
+				case "mfhd":
+					if len(cpay) >= 8 {
+						seq = binary.BigEndian.Uint32(cpay[4:8])
+					}
+				case "traf":
+					var tr parsedTraf
+					var tfhdDefaultDur uint32
+					var hasTFHDDefaultDur bool
+					var trunDurSum, defaultDurSamples uint64
+					if err := walkComputeMP4Boxes(cpay, func(ttyp string, tpay []byte) error {
+						switch ttyp {
+						case "tfhd":
+							if len(tpay) < 8 {
+								return fmt.Errorf("truncated tfhd")
+							}
+							flags := uint32(tpay[1])<<16 | uint32(tpay[2])<<8 | uint32(tpay[3])
+							tr.trackID = binary.BigEndian.Uint32(tpay[4:8])
+							off := 8
+							if flags&0x000001 != 0 {
+								off += 8
+							}
+							if flags&0x000002 != 0 {
+								off += 4
+							}
+							if flags&0x000008 != 0 && off+4 <= len(tpay) {
+								tfhdDefaultDur = binary.BigEndian.Uint32(tpay[off : off+4])
+								hasTFHDDefaultDur = true
+							}
+						case "tfdt":
+							if len(tpay) >= 8 && tpay[0] == 0 {
+								tr.bdt = uint64(binary.BigEndian.Uint32(tpay[4:8]))
+							} else if len(tpay) >= 12 && tpay[0] == 1 {
+								tr.bdt = binary.BigEndian.Uint64(tpay[4:12])
+							}
+						case "trun":
+							if len(tpay) < 8 {
+								return fmt.Errorf("truncated trun")
+							}
+							flags := uint32(tpay[1])<<16 | uint32(tpay[2])<<8 | uint32(tpay[3])
+							sc := binary.BigEndian.Uint32(tpay[4:8])
+							off := 8
+							if flags&0x000001 != 0 {
+								off += 4
+							}
+							if flags&0x000004 != 0 {
+								off += 4
+							}
+							stride := 0
+							if flags&0x000100 != 0 {
+								stride += 4
+							}
+							if flags&0x000200 != 0 {
+								stride += 4
+							}
+							if flags&0x000400 != 0 {
+								stride += 4
+							}
+							if flags&0x000800 != 0 {
+								stride += 4
+							}
+							tr.sampleCount += uint64(sc)
+							if flags&0x000100 != 0 {
+								for i := uint32(0); i < sc && off+4 <= len(tpay); i++ {
+									trunDurSum += uint64(binary.BigEndian.Uint32(tpay[off : off+4]))
+									off += stride
+								}
+							} else {
+								defaultDurSamples += uint64(sc)
+							}
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
+					ti := tracks[tr.trackID]
+					defDur := tfhdDefaultDur
+					if !hasTFHDDefaultDur && ti != nil {
+						defDur = ti.defaultDur
+					}
+					tr.dur = trunDurSum + defaultDurSamples*uint64(defDur)
+					if ti != nil {
+						tr.timescale = ti.timescale
+						tr.isVideo = ti.handler == "vide"
+					}
+					trafs = append(trafs, tr)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if len(trafs) == 0 {
+				return fmt.Errorf("moof has no traf")
+			}
+			primary := trafs[0]
+			if !(primary.isVideo && primary.sampleCount > 0) {
+				for _, cand := range trafs[1:] {
+					if cand.isVideo && cand.sampleCount > 0 {
+						primary = cand
+						break
+					}
+				}
+			}
+			var durMS int64
+			if primary.timescale > 0 {
+				durMS = cmaf.RescaleInt64(int64(primary.dur), cmaf.MillisecondsPerSecond, int64(primary.timescale))
+			}
+			pending = computeParsedFragment{
+				Sequence:       seq,
+				Timescale:      primary.timescale,
+				BaseDecodeTime: primary.bdt,
+				DurationUnits:  primary.dur,
+				DurationMS:     durMS,
+			}
+			hasMoof = true
+		case "mdat":
+			if !hasMoof {
+				return fmt.Errorf("mdat without preceding moof")
+			}
+			hasFrag = true
+			hasMoof = false
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("parseEmittedFragment frag: %v", err)
+	}
+	if !hasFrag {
+		t.Fatal("parseEmittedFragment: no moof+mdat fragment found")
+	}
+	return pending
 }
 
 func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {

@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strconv"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/moooyo/goby/internal/kernel/textfold"
 )
 
 type bulkCatalogItem struct {
@@ -30,65 +28,6 @@ type bulkCatalogOrdering struct {
 type orderingKey struct {
 	itemID int64
 	scheme string
-}
-
-// canUseFlatMovieBulkUpsert reports whether all assets in a batch are flat
-// movies with unique canonical keys and no container chapters or sidecar
-// subtitles, allowing a 4-statement bulk UNNEST transaction instead of ~450
-// single-row round-trips.
-func canUseFlatMovieBulkUpsert(assets []ScannedAsset) bool {
-	if len(assets) < 2 {
-		return false
-	}
-	seenKeys := make(map[string]struct{}, len(assets))
-	seenPaths := make(map[string]struct{}, len(assets))
-	for _, a := range assets {
-		if a.Parsed.Kind != ItemKindMovie || a.Parsed.CanonicalKey == "" {
-			return false
-		}
-		if _, dup := seenKeys[a.Parsed.CanonicalKey]; dup {
-			return false
-		}
-		seenKeys[a.Parsed.CanonicalKey] = struct{}{}
-		if a.RelPath != "" {
-			if _, dup := seenPaths[a.RelPath]; dup {
-				return false
-			}
-			seenPaths[a.RelPath] = struct{}{}
-		}
-	}
-	return true
-}
-
-// canUseTVEpisodeBulkUpsert reports whether all assets in a batch are TV
-// episodes with unique episode canonical keys, non-empty series canonical keys,
-// and no container chapters or sidecar subtitles, allowing a bulk UNNEST
-// transaction across series, seasons, orderings, episodes, and media tables.
-func canUseTVEpisodeBulkUpsert(assets []ScannedAsset) bool {
-	if len(assets) < 2 {
-		return false
-	}
-	seenKeys := make(map[string]struct{}, len(assets))
-	seenPaths := make(map[string]struct{}, len(assets))
-	for _, a := range assets {
-		if a.Parsed.Kind != ItemKindEpisode || a.Parsed.CanonicalKey == "" || a.Parsed.SeriesCanonicalKey == "" {
-			return false
-		}
-		if a.Parsed.EndEpisodeNumber > a.Parsed.EpisodeNumber {
-			return false
-		}
-		if _, dup := seenKeys[a.Parsed.CanonicalKey]; dup {
-			return false
-		}
-		seenKeys[a.Parsed.CanonicalKey] = struct{}{}
-		if a.RelPath != "" {
-			if _, dup := seenPaths[a.RelPath]; dup {
-				return false
-			}
-			seenPaths[a.RelPath] = struct{}{}
-		}
-	}
-	return true
 }
 
 // partitionBulkAssets splits a sorted batch into disjoint homogeneous bulk
@@ -504,7 +443,6 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 	titles := make([]string, n)
 	sortTitles := make([]string, n)
 	years := make([]*int16, n)
-	searchTexts := make([]string, n)
 	for i, it := range items {
 		title := it.Title
 		if title == "" {
@@ -521,21 +459,19 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 			y := it.ReleaseYear
 			years[i] = &y
 		}
-		searchTexts[i] = buildIngestSearchText(title, it.ReleaseYear)
 	}
 
 	rows, err := tx.Query(ctx, `
-		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year, search_text)
-		SELECT $1, $2, ck, t, st, ry, stxt
-		FROM unnest($3::text[], $4::text[], $5::text[], $6::smallint[], $7::text[]) AS u(ck, t, st, ry, stxt)
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
+		SELECT $1, $2, ck, t, st, ry
+		FROM unnest($3::text[], $4::text[], $5::text[], $6::smallint[]) AS u(ck, t, st, ry)
 		ON CONFLICT (library_id, canonical_key) WHERE deleted_at IS NULL DO UPDATE SET
 			title        = COALESCE(NULLIF(catalog_items.title, ''), EXCLUDED.title),
 			sort_title   = COALESCE(NULLIF(catalog_items.sort_title, ''), EXCLUDED.sort_title),
 			release_year = COALESCE(catalog_items.release_year, EXCLUDED.release_year),
-			search_text  = CASE WHEN catalog_items.search_text = '' THEN EXCLUDED.search_text ELSE catalog_items.search_text END,
 			updated_at   = now()
 		RETURNING canonical_key, id, (xmax = 0)`,
-		libraryID, kind, canonicalKeys, titles, sortTitles, years, searchTexts,
+		libraryID, kind, canonicalKeys, titles, sortTitles, years,
 	)
 	if err != nil {
 		return nil, false, err
@@ -1259,13 +1195,6 @@ func buildBulkChapterColumns(assets []ScannedAsset, assetIDByPath map[string]int
 		cols.titles[i] = r.title
 	}
 	return cols
-}
-
-func buildIngestSearchText(title string, year int16) string {
-	if year > 0 {
-		return textfold.NormalizeSearchText(title + " " + strconv.Itoa(int(year)))
-	}
-	return textfold.NormalizeSearchText(title)
 }
 
 func (r *PGRepository) refreshContainerItemCountsTx(ctx context.Context, tx pgx.Tx, rawContainerIDs []int64) error {

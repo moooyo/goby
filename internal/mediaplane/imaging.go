@@ -20,14 +20,17 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
 const (
-	defaultImageQuality      = 85
-	maxImageSourceBytes      = 32 << 20   // 32 MiB cap when decoding source artwork
+	defaultImageQuality       = 85
+	defaultImageFlightTimeout = 30 * time.Second
+	maxImageSourceBytes       = 32 << 20   // 32 MiB cap when decoding source artwork
 	maxImagePixels           = 64_000_000 // 64 MP cap to prevent PNG/JPEG decompression OOM bombs
 	imageCacheShards         = 16
 	defaultImageCacheEntries = 512
@@ -140,16 +143,9 @@ type imgCacheShard struct {
 	items      map[imgCacheKey]*list.Element
 }
 
-type imgFlight struct {
-	done chan struct{}
-	data []byte
-	err  error
-}
-
 type imageService struct {
 	shards          [imageCacheShards]imgCacheShard
-	flightMu        sync.Mutex
-	flights         map[string]*imgFlight
+	flights         *singleflight.Group[string, []byte]
 	extMu           sync.RWMutex
 	externalResizer ExternalImageResizer
 	decodeCount     atomic.Int64
@@ -195,7 +191,7 @@ func newImageService(maxEntries int, maxBytes int64) *imageService {
 	perBytes := max(maxBytes/imageCacheShards, 1<<20)
 
 	svc := &imageService{
-		flights: make(map[string]*imgFlight),
+		flights: singleflight.New[string, []byte](defaultImageFlightTimeout),
 	}
 	for i := range svc.shards {
 		svc.shards[i] = imgCacheShard{
@@ -280,34 +276,7 @@ func (im *imageService) putL1(entry imgCacheEntry) {
 }
 
 func (im *imageService) doFlight(ctx context.Context, key string, fn func(context.Context) ([]byte, error)) ([]byte, error) {
-	im.flightMu.Lock()
-	if f, ok := im.flights[key]; ok {
-		im.flightMu.Unlock()
-		select {
-		case <-f.done:
-			return f.data, f.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	f := &imgFlight{done: make(chan struct{})}
-	im.flights[key] = f
-	im.flightMu.Unlock()
-
-	go func() {
-		f.data, f.err = fn(context.WithoutCancel(ctx))
-		close(f.done)
-		im.flightMu.Lock()
-		delete(im.flights, key)
-		im.flightMu.Unlock()
-	}()
-
-	select {
-	case <-f.done:
-		return f.data, f.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return im.flights.Do(ctx, key, fn)
 }
 
 // ServeImage delivers an artwork blob, performing quantized proportional

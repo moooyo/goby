@@ -614,19 +614,17 @@ func (r *PGRepository) upsertCatalogItem(
 		yearPtr = &y
 	}
 
-	searchText := buildIngestSearchText(title, releaseYear)
 	var id int64
 	err := tx.QueryRow(ctx, `
-		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year, search_text)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (library_id, canonical_key) WHERE deleted_at IS NULL DO UPDATE SET
 			title        = COALESCE(NULLIF(catalog_items.title, ''), EXCLUDED.title),
 			sort_title   = COALESCE(NULLIF(catalog_items.sort_title, ''), EXCLUDED.sort_title),
 			release_year = COALESCE(catalog_items.release_year, EXCLUDED.release_year),
-			search_text  = CASE WHEN catalog_items.search_text = '' THEN EXCLUDED.search_text ELSE catalog_items.search_text END,
 			updated_at   = now()
 		RETURNING id`,
-		libraryID, kind, canonicalKey, title, sortTitle, yearPtr, searchText,
+		libraryID, kind, canonicalKey, title, sortTitle, yearPtr,
 	).Scan(&id)
 	if err != nil {
 		return 0, err

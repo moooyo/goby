@@ -22,7 +22,6 @@ var (
 	_ SearchFallbackRepository         = (*PGRepository)(nil)
 	_ DrillDownFallbackRepository      = (*PGRepository)(nil)
 	_ AlbumDrillDownFallbackRepository = (*PGRepository)(nil)
-	_ ItemSummaryLoader                = (*PGRepository)(nil)
 	_ BatchDetailRepository            = (*PGRepository)(nil)
 	_ LongTailCapableRepository        = (*PGRepository)(nil)
 	_ pgSingleSourceRepo               = (*PGRepository)(nil)
@@ -95,10 +94,6 @@ func buildPageItemWithUserTail(userArg string, includeRollup bool) string {
 }
 
 func buildCountedPageWithUserTail(userArg string, includeRollup bool) string {
-	return buildCountedPageWithUserTailExtra(userArg, includeRollup, "")
-}
-
-func buildCountedPageWithUserTailExtra(userArg string, includeRollup bool, extraSelect string) string {
 	watchedExpr := `COALESCE(uis.watched, FALSE)`
 	lastPlayedExpr := `uis.last_played_at`
 	rollupCols := noRollupSelectColsSQL
@@ -137,7 +132,7 @@ func buildCountedPageWithUserTailExtra(userArg string, includeRollup bool, extra
 			COALESCE(uis.play_count, 0),
 			COALESCE(uis.favorite, FALSE),
 			%s,
-			%s%s
+			%s
 		FROM counted c
 		LEFT JOIN page p ON TRUE
 		LEFT JOIN catalog_items ci ON ci.id = p.id
@@ -146,7 +141,7 @@ func buildCountedPageWithUserTailExtra(userArg string, includeRollup bool, extra
 		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
 		LEFT JOIN user_item_state uis ON uis.item_id = ci.id AND uis.user_id = %s%s
 		LEFT JOIN page_durations dur ON dur.item_id = ci.id
-		ORDER BY p.rn ASC NULLS LAST`, watchedExpr, lastPlayedExpr, rollupCols, extraSelect, userArg, rollupJoin)
+		ORDER BY p.rn ASC NULLS LAST`, watchedExpr, lastPlayedExpr, rollupCols, userArg, rollupJoin)
 }
 
 const (
@@ -342,98 +337,6 @@ func (r *PGRepository) LoadLibraryShard(ctx context.Context, libraryID int64) (L
 	}
 	lib.ItemCount = len(items)
 	return LibraryShardData{Library: lib, Items: items}, nil
-}
-
-// LoadItemSummaries loads compact ItemSummary records for a targeted subset of items
-// within libraryID using that library's configured default_ordering_scheme.
-func (r *PGRepository) LoadItemSummaries(ctx context.Context, libraryID int64, itemIDs []int64) ([]ItemSummary, error) {
-	if err := r.ensurePool(); err != nil {
-		return nil, err
-	}
-	if len(itemIDs) == 0 {
-		return nil, nil
-	}
-
-	const q = `
-		WITH seg_durations AS (
-			SELECT
-				ps.version_id,
-				SUM(CASE WHEN ps.end_ms > ps.start_ms THEN ps.end_ms - ps.start_ms ELSE ma.duration_ms END)::bigint AS duration_ms
-			FROM media_versions mv
-			JOIN playable_segments ps ON ps.version_id = mv.id
-			JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
-			WHERE mv.item_id = ANY($2::bigint[])
-			GROUP BY ps.version_id
-		),
-		asset_durations AS (
-			SELECT
-				ma.version_id,
-				SUM(ma.duration_ms)::bigint AS duration_ms
-			FROM media_versions mv
-			JOIN media_assets ma ON ma.version_id = mv.id AND ma.status = 'active'
-			WHERE mv.item_id = ANY($2::bigint[])
-			GROUP BY ma.version_id
-		),
-		item_durations AS (
-			SELECT DISTINCT ON (mv.item_id)
-				mv.item_id,
-				COALESCE(sd.duration_ms, ad.duration_ms, 0) AS duration_ms
-			FROM media_versions mv
-			LEFT JOIN seg_durations sd ON sd.version_id = mv.id
-			LEFT JOIN asset_durations ad ON ad.version_id = mv.id
-			WHERE mv.item_id = ANY($2::bigint[])
-			  AND (sd.version_id IS NOT NULL OR ad.version_id IS NOT NULL)
-			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
-		)
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			ci.title,
-			ci.sort_title,
-			ci.original_title,
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
-			COALESCE(dur.duration_ms, 0) AS duration_ms,
-			co.series_id,
-			co.parent_id,
-			co.group_num,
-			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags
-		FROM catalog_items ci
-		JOIN libraries l ON l.id = ci.library_id
-		LEFT JOIN catalog_orderings co
-			ON co.item_id = ci.id AND co.scheme = COALESCE(NULLIF(l.default_ordering_scheme, ''), 'aired')
-		LEFT JOIN catalog_metadata cm
-			ON cm.item_id = ci.id
-		LEFT JOIN item_durations dur
-			ON dur.item_id = ci.id
-		WHERE ci.library_id = $1 AND ci.id = ANY($2::bigint[]) AND ci.deleted_at IS NULL
-		ORDER BY ci.id ASC
-	`
-	rows, err := r.pool.Query(ctx, q, libraryID, itemIDs)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: load item summaries for library %d: %w", libraryID, err)
-	}
-	defer rows.Close()
-
-	items := make([]ItemSummary, 0, len(itemIDs))
-	for rows.Next() {
-		it, err := scanItemSummaryRow(rows)
-		if err != nil {
-			return nil, fmt.Errorf("catalog: scan item summary: %w", err)
-		}
-		items = append(items, it)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate item summaries: %w", err)
-	}
-	return items, nil
 }
 
 // LoadUserState hydrates all persisted playstate rows for userID from user_item_state.
@@ -2011,46 +1914,11 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		filter.MinHeight > 0 ||
 		filter.MaxHeight > 0 ||
 		filter.Favorite != nil
-	isTitleSort := filter.SortBy == "" || filter.SortBy == SortBySortTitle
 
-	// Hot-facet fast paths when no per-user access filter or complex multi-facet
+	// Hot-facet fast path when no per-user access filter or complex multi-facet
 	// predicate restricts the query (multi-facet browsing runs in Tantivy).
 	if !hasAccessFilter && !hasComplexFacet {
-		// 3B. Single release-year grid (e.g. Years=2020, SortBy=SortTitle).
-		if isTitleSort && len(filter.Years) == 1 && len(normGenres) == 0 && filter.Watched == nil {
-			yearArg := addArg(filter.Years[0])
-			limitArg := addArg(filter.Limit)
-			offsetArg := addArg(filter.Offset)
-			yearConds := append(append([]string(nil), conds...), "ci.release_year = "+yearArg)
-			yearWhere := strings.Join(yearConds, " AND ")
-			orderSQL := buildOrderByClause(filter.SortBy, filter.Desc)
-
-			selectSQL := fmt.Sprintf(`
-				WITH counted AS (
-					SELECT COUNT(*)::int AS total_count
-					FROM catalog_items ci
-					WHERE %s
-				),
-				page_ids AS (
-					SELECT ci.id
-					FROM catalog_items ci
-					WHERE %s
-					ORDER BY %s
-					LIMIT %s OFFSET %s
-				),
-				page AS (
-					SELECT id, ROW_NUMBER() OVER () AS rn
-					FROM page_ids
-				),
-				%s
-				%s`,
-				yearWhere, yearWhere, orderSQL, limitArg, offsetArg, pageDurationsCTE,
-				buildCountedPageWithUserTail(userArg, access.UserID > 0),
-			)
-			return selectSQL, args, true
-		}
-
-		// 3C. Unwatched / Watched grid (e.g. IsPlayed=false or IsPlayed=true):
+		// Unwatched / Watched grid (e.g. IsPlayed=false or IsPlayed=true):
 		// For unwatched: O(1) library_item_counts minus user's watched count
 		// (via user_item_state_watched_idx) + streaming NOT EXISTS anti-join
 		// stopping immediately at LIMIT + OFFSET instead of sorting 50k rows.
@@ -2446,8 +2314,8 @@ func buildSearchFallbackQuery(
 	for _, tok := range tokens {
 		tokArg := addArg("%" + escapeILIKE(tok) + "%")
 		conds = append(conds, fmt.Sprintf(
-			`(lower(ci.title) LIKE %s ESCAPE '\' OR lower(ci.original_title) LIKE %s ESCAPE '\' OR ci.search_text LIKE %s ESCAPE '\')`,
-			tokArg, tokArg, tokArg,
+			`(lower(ci.title) LIKE %s ESCAPE '\' OR lower(ci.original_title) LIKE %s ESCAPE '\')`,
+			tokArg, tokArg,
 		))
 	}
 
@@ -2826,50 +2694,6 @@ func escapeILIKE(s string) string {
 	return r.Replace(s)
 }
 
-// extractCJKQueryBigrams returns deduplicated consecutive 2-rune non-ASCII
-// bigrams matching goby_extract_cjk_bigrams() in PostgreSQL migration 0013.
-func extractCJKQueryBigrams(tok string) []string {
-	runes := []rune(strings.ToLower(tok))
-	if len(runes) < 2 {
-		return nil
-	}
-	var seen map[string]struct{}
-	var out []string
-	for i := 0; i < len(runes)-1; i++ {
-		if runes[i] > 0x7F && runes[i+1] > 0x7F {
-			bg := string(runes[i : i+2])
-			if seen == nil {
-				seen = make(map[string]struct{}, len(runes)-1)
-			}
-			if _, dup := seen[bg]; !dup {
-				seen[bg] = struct{}{}
-				out = append(out, bg)
-			}
-		}
-	}
-	return out
-}
-
-// isExactCJKBigram reports whether tok is composed of exactly two non-ASCII runes,
-// in which case cjk_bigrams @> ARRAY[tok] is an exact substring match.
-func isExactCJKBigram(tok string) bool {
-	runes := []rune(tok)
-	return len(runes) == 2 && runes[0] > 0x7F && runes[1] > 0x7F
-}
-
-func isExactASCIIAlnumToken(tok string) bool {
-	if len(tok) < 2 || len(tok) > 48 {
-		return false
-	}
-	for i := 0; i < len(tok); i++ {
-		c := tok[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-			return false
-		}
-	}
-	return true
-}
-
 // normalizeBlockedTagsLower trims, lowercases, and deduplicates blocked tags so
 // SQL fallback filters match in-RAM allowsCompactItem (strings.EqualFold).
 func normalizeBlockedTagsLower(tags []string) []string {
@@ -3048,18 +2872,8 @@ func scanItemSummaryWithUserRow(rows rowScanner) (ItemSummary, error) {
 }
 
 func scanPagedItemSummaryWithUserRow(rows rowScanner) (ItemSummary, int, bool, error) {
-	it, total, _, hasItem, err := scanPagedItemSummaryWithUserRowInternal(rows, false)
-	return it, total, hasItem, err
-}
-
-func scanVersionedPagedItemSummaryWithUserRow(rows rowScanner) (ItemSummary, int, int64, bool, error) {
-	return scanPagedItemSummaryWithUserRowInternal(rows, true)
-}
-
-func scanPagedItemSummaryWithUserRowInternal(rows rowScanner, withVersion bool) (ItemSummary, int, int64, bool, error) {
 	var (
 		total           int
-		curVer          int64
 		itemID          *int64
 		it              ItemSummary
 		kind            string
@@ -3074,7 +2888,7 @@ func scanPagedItemSummaryWithUserRowInternal(rows rowScanner, withVersion bool) 
 		itemNum         *int32
 		lastPlayed      *time.Time
 	)
-	dest := []any{
+	if err := rows.Scan(
 		&total,
 		&itemID,
 		&it.LibraryID,
@@ -3102,15 +2916,11 @@ func scanPagedItemSummaryWithUserRowInternal(rows rowScanner, withVersion bool) 
 		&lastPlayed,
 		&it.UserState.UnplayedCount,
 		&it.UserState.PlayedPercent,
-	}
-	if withVersion {
-		dest = append(dest, &curVer)
-	}
-	if err := rows.Scan(dest...); err != nil {
-		return ItemSummary{}, 0, 0, false, err
+	); err != nil {
+		return ItemSummary{}, 0, false, err
 	}
 	if itemID == nil {
-		return ItemSummary{}, total, curVer, false, nil
+		return ItemSummary{}, total, false, nil
 	}
 	it.ID = *itemID
 	var added time.Time
@@ -3121,7 +2931,7 @@ func scanPagedItemSummaryWithUserRowInternal(rows rowScanner, withVersion bool) 
 	if lastPlayed != nil {
 		it.UserState.LastPlayedUnix = lastPlayed.UTC().UnixMilli()
 	}
-	return it, total, curVer, true, nil
+	return it, total, true, nil
 }
 
 func applyScannedItemFields(

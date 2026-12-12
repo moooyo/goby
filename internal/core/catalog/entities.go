@@ -44,7 +44,7 @@ func (r *PGRepository) ListEntities(ctx context.Context, access UserAccess, kind
 	if err = r.ensurePool(); err != nil {
 		return nil, 0, err
 	}
-	conds, args, metaJoin := []string{"TRUE"}, []any{}, ""
+	conds, args, metaJoin := []string{"ci.deleted_at IS NULL"}, []any{}, ""
 	arg := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
 	if nk := strings.ToLower(strings.TrimSpace(kind)); nk != "" {
 		conds = append(conds, "e.kind = "+arg(nk))

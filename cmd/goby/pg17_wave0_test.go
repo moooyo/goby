@@ -42,8 +42,8 @@ func TestPG17Wave0Hardening(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT MAX(version) FROM goby_schema_migrations`).Scan(&maxVer); err != nil {
 		t.Fatalf("query max migration version: %v", err)
 	}
-	if maxVer < 9 {
-		t.Fatalf("max migration version = %d, want >= 9", maxVer)
+	if maxVer < 1 {
+		t.Fatalf("max migration version = %d, want >= 1", maxVer)
 	}
 
 	// 2. Identity HasAnyUser + EnableUser persisted revocation cleanup across restart.

@@ -1266,6 +1266,16 @@ func refreshContainerRollupsExec(ctx context.Context, exec pgExecer, userID int6
 	return err
 }
 
+// RefreshUserContainerStateTx recomputes and upserts all ancestor container rollups
+// (parent_id and series_id across every ordering scheme) for (userID, itemIDs)
+// inside an existing PostgreSQL transaction.
+func RefreshUserContainerStateTx(ctx context.Context, tx pgx.Tx, userID int64, itemIDs []int64) error {
+	if tx == nil || userID <= 0 || len(itemIDs) == 0 {
+		return nil
+	}
+	return refreshContainerRollupsExec(ctx, tx, userID, itemIDs)
+}
+
 // RefreshContainerRollups recomputes and upserts all ancestor container rollups
 // (parent_id and series_id across every ordering scheme) for (userID, itemIDs)
 // in a single set-based CTE statement.

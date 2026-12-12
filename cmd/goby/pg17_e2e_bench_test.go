@@ -31,7 +31,6 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
@@ -673,16 +672,9 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 		if len(initSeg) == 0 || len(seg1) == 0 {
 			t.Fatalf("expected init + seg1 bytes, got init=%d seg1=%d", len(initSeg), len(seg1))
 		}
-		sp := stream.NewStreamSplitter(bytes.NewReader(append(initSeg, seg1...)))
-		if _, err := sp.ReadInit(); err != nil {
-			t.Fatalf("parse emitted init: %v", err)
-		}
-		frag, err := sp.NextFragment()
-		if err != nil {
-			t.Fatalf("parse emitted seg1: %v", err)
-		}
+		frag := parseTestFMP4Fragment(t, initSeg, seg1)
 		gotStartMS := int64(frag.BaseDecodeTime) * 1000 / int64(frag.Timescale)
-		wantSeq := uint32(1)*stream.ChunkedSequenceStride + 1
+		wantSeq := uint32(1)*testChunkedSequenceStride + 1
 		if frag.Sequence != wantSeq {
 			t.Fatalf("expected seeked seg1 mfhd.sequence_number=%d, got %d", wantSeq, frag.Sequence)
 		}

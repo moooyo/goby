@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -33,12 +34,6 @@ type mkvClusterEntry struct {
 	data []byte
 }
 
-type mkvClusterFlight struct {
-	done chan struct{}
-	data []byte
-	err  error
-}
-
 // mkvClusterCache is a bounded, singleflight-deduplicated, mutex-safe LRU cache
 // keyed by (assetID, mediaRev, offset, length) wrapping storage.Backend.OpenRange
 // as a cached io.ReaderAt for MKV cluster reads. When Tier 1 remux serves video
@@ -47,7 +42,6 @@ type mkvClusterFlight struct {
 type mkvClusterCache struct {
 	maxBytes      int64
 	maxEntryBytes int64
-	loadTimeout   time.Duration
 
 	mu        sync.Mutex
 	usedBytes int64
@@ -55,8 +49,7 @@ type mkvClusterCache struct {
 	byAsset   map[mkvClusterAssetKey]map[mkvClusterCacheKey]*list.Element
 	lru       *list.List
 
-	flightMu sync.Mutex
-	flights  map[mkvClusterCacheKey]*mkvClusterFlight
+	flights *singleflight.Group[mkvClusterCacheKey, []byte]
 }
 
 func newMKVClusterCache(maxBytes int64) *mkvClusterCache {
@@ -70,11 +63,10 @@ func newMKVClusterCache(maxBytes int64) *mkvClusterCache {
 	return &mkvClusterCache{
 		maxBytes:      maxBytes,
 		maxEntryBytes: maxEntry,
-		loadTimeout:   defaultMKVClusterLoadTimeout,
 		items:         make(map[mkvClusterCacheKey]*list.Element),
 		byAsset:       make(map[mkvClusterAssetKey]map[mkvClusterCacheKey]*list.Element),
 		lru:           list.New(),
-		flights:       make(map[mkvClusterCacheKey]*mkvClusterFlight),
+		flights:       singleflight.New[mkvClusterCacheKey, []byte](defaultMKVClusterLoadTimeout),
 	}
 }
 
@@ -166,58 +158,17 @@ func (c *mkvClusterCache) getOrLoad(
 	if data, ok := c.get(key); ok {
 		return data, nil
 	}
-
-	c.flightMu.Lock()
-	if data, ok := c.get(key); ok {
-		c.flightMu.Unlock()
+	return c.flights.Do(ctx, key, func(loadCtx context.Context) ([]byte, error) {
+		if data, ok := c.get(key); ok {
+			return data, nil
+		}
+		data, err := load(loadCtx)
+		if err != nil {
+			return nil, err
+		}
+		c.put(key, data)
 		return data, nil
-	}
-	f, joined := c.flights[key]
-	if !joined {
-		f = &mkvClusterFlight{done: make(chan struct{})}
-		c.flights[key] = f
-	}
-	c.flightMu.Unlock()
-
-	if !joined {
-		timeout := c.loadTimeout
-		if timeout <= 0 {
-			timeout = defaultMKVClusterLoadTimeout
-		}
-		baseCtx := ctx
-		if baseCtx == nil {
-			baseCtx = context.Background()
-		}
-		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), timeout)
-		go func() {
-			defer cancel()
-			data, err := load(loadCtx)
-			if err == nil {
-				c.put(key, data)
-				f.data = data
-			} else {
-				f.err = err
-			}
-			close(f.done)
-
-			c.flightMu.Lock()
-			if c.flights[key] == f {
-				delete(c.flights, key)
-			}
-			c.flightMu.Unlock()
-		}()
-	}
-
-	if ctx == nil {
-		<-f.done
-		return f.data, f.err
-	}
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-f.done:
-		return f.data, f.err
-	}
+	})
 }
 
 func (c *mkvClusterCache) newReaderAt(

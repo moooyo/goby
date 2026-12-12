@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 )
 
 // defaultFlightTimeout bounds singleflight compute duration when all callers are
@@ -154,92 +156,35 @@ type spillRef struct {
 	size     int64
 }
 
-type flight struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	data    []byte
-	err     error
-}
-
-// flightGroup coalesces concurrent computations per key with reference-counted
-// waiter cancellation so canceling one caller does not abort other waiters.
+// flightGroup coalesces concurrent segment computations per key via
+// kernel/singleflight while returning immutable copied byte slices.
 type flightGroup struct {
-	mu        sync.Mutex
-	flights   map[string]*flight
-	coalesced atomic.Int64
+	group *singleflight.Group[string, []byte]
 }
 
 func newFlightGroup() *flightGroup {
 	return &flightGroup{
-		flights: make(map[string]*flight),
+		group: singleflight.New[string, []byte](defaultFlightTimeout),
 	}
 }
 
 func (g *flightGroup) Coalesced() int64 {
-	return g.coalesced.Load()
+	return g.group.Coalesced()
 }
 
 func (g *flightGroup) Do(ctx context.Context, key string, fn func(context.Context) ([]byte, error)) ([]byte, error) {
-	g.mu.Lock()
-	f, joined := g.flights[key]
-	if !joined {
-		computeCtx, computeCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultFlightTimeout)
-		f = &flight{
-			done:    make(chan struct{}),
-			cancel:  computeCancel,
-			waiters: 1,
+	return g.group.Do(ctx, key, func(computeCtx context.Context) ([]byte, error) {
+		data, err := fn(computeCtx)
+		if err != nil {
+			return nil, err
 		}
-		g.flights[key] = f
-		g.mu.Unlock()
-
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					f.err = fmt.Errorf("segcache: compute panic: %v", r)
-				}
-				g.mu.Lock()
-				if g.flights[key] == f {
-					delete(g.flights, key)
-				}
-				g.mu.Unlock()
-				close(f.done)
-				f.cancel()
-			}()
-
-			data, err := fn(computeCtx)
-			if err == nil && len(data) > 0 {
-				cp := make([]byte, len(data))
-				copy(cp, data)
-				f.data = cp
-			} else {
-				f.err = err
-			}
-		}()
-	} else {
-		f.waiters++
-		g.coalesced.Add(1)
-		g.mu.Unlock()
-	}
-
-	select {
-	case <-ctx.Done():
-		g.mu.Lock()
-		f.waiters--
-		if f.waiters == 0 {
-			if g.flights[key] == f {
-				delete(g.flights, key)
-			}
-			f.cancel()
+		if len(data) == 0 {
+			return nil, nil
 		}
-		g.mu.Unlock()
-		return nil, ctx.Err()
-	case <-f.done:
-		if f.err != nil {
-			return nil, f.err
-		}
-		return f.data, nil
-	}
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		return cp, nil
+	})
 }
 
 type ringShard struct {

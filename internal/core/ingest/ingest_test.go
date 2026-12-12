@@ -1610,7 +1610,7 @@ func TestScannerCatalogDeltaEventIncludesItemIDsForSmallScans(t *testing.T) {
 	}
 }
 
-func TestCanUseTVEpisodeBulkUpsert(t *testing.T) {
+func TestPartitionBulkAssetsTVEligibility(t *testing.T) {
 	mkEp := func(relPath string) ScannedAsset {
 		return ScannedAsset{
 			RelPath: relPath,
@@ -1623,13 +1623,12 @@ func TestCanUseTVEpisodeBulkUpsert(t *testing.T) {
 	epAndorS2E1 := mkEp("Andor (2022)/Season 2/Andor - S02E01 - One Year Later.mkv")
 	epSevS1E1 := mkEp("Severance (2022)/Season 1/Severance - S01E01 - Good News About Hell.mkv")
 
-	// 1. Valid multi-series / multi-season batch.
+	// 1. Valid multi-series / multi-season batch routes entirely to tvEpisodes.
 	validBatch := []ScannedAsset{epAndorS1E1, epAndorS1E2, epAndorS2E1, epSevS1E1}
-	if !canUseTVEpisodeBulkUpsert(validBatch) {
-		t.Fatal("expected valid multi-series/multi-season TV batch to be eligible for bulk upsert")
-	}
-	if canUseFlatMovieBulkUpsert(validBatch) {
-		t.Fatal("TV batch must not match flat movie bulk upsert")
+	movies, eps, rem := partitionBulkAssets(validBatch)
+	if len(movies) != 0 || len(eps) != len(validBatch) || len(rem) != 0 {
+		t.Fatalf("valid TV batch partition = (%d movies, %d eps, %d rem), want (0, %d, 0)",
+			len(movies), len(eps), len(rem), len(validBatch))
 	}
 
 	// 2. Episode without explicit season (HasSeason=false, SeasonCanonicalKey="") is eligible.
@@ -1646,68 +1645,70 @@ func TestCanUseTVEpisodeBulkUpsert(t *testing.T) {
 			EpisodeNumber:      1,
 		},
 	}
-	if !canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, noSeasonEp}) {
-		t.Fatal("expected TV batch containing episode without explicit season to be eligible")
+	movies, eps, rem = partitionBulkAssets([]ScannedAsset{epAndorS1E1, noSeasonEp})
+	if len(movies) != 0 || len(eps) != 2 || len(rem) != 0 {
+		t.Fatalf("seasonless TV batch partition = (%d movies, %d eps, %d rem), want (0, 2, 0)",
+			len(movies), len(eps), len(rem))
 	}
 
-	// 3. Single episode or empty batch rejected.
-	if canUseTVEpisodeBulkUpsert(nil) || canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1}) {
-		t.Fatal("batches with < 2 episodes must not use bulk upsert")
+	// 3. Single episode or empty batch routes to remainder.
+	if m, e, r := partitionBulkAssets(nil); len(m) != 0 || len(e) != 0 || len(r) != 0 {
+		t.Fatalf("nil batch partition = (%d, %d, %d), want (0, 0, 0)", len(m), len(e), len(r))
+	}
+	if m, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1}); len(m) != 0 || len(e) != 0 || len(r) != 1 {
+		t.Fatalf("singleton batch partition = (%d, %d, %d), want (0, 0, 1)", len(m), len(e), len(r))
 	}
 
-	// 4. Duplicate episode CanonicalKey (e.g. multi-version 4K + 1080p) rejected.
+	// 4. Duplicate episode CanonicalKey (e.g. multi-version 4K + 1080p) routes to remainder.
 	epAndorS1E1Alt := mkEp("Andor (2022)/Season 1/Andor - S01E01 - Kassa [4K].mkv")
 	if epAndorS1E1.Parsed.CanonicalKey != epAndorS1E1Alt.Parsed.CanonicalKey {
 		t.Fatalf("expected matching canonical keys for multi-version episode: %q vs %q",
 			epAndorS1E1.Parsed.CanonicalKey, epAndorS1E1Alt.Parsed.CanonicalKey)
 	}
-	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, epAndorS1E1Alt}) {
-		t.Fatal("duplicate episode CanonicalKey must be rejected")
+	if _, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, epAndorS1E1Alt}); len(e) != 0 || len(r) != 2 {
+		t.Fatalf("duplicate CanonicalKey partition = (%d eps, %d rem), want (0, 2)", len(e), len(r))
 	}
 
-	// 5. Duplicate non-empty RelPath rejected.
+	// 5. Duplicate non-empty RelPath routes to remainder.
 	dupPath := epAndorS1E2
 	dupPath.RelPath = epAndorS1E1.RelPath
-	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, dupPath}) {
-		t.Fatal("duplicate RelPath must be rejected")
+	if _, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, dupPath}); len(e) != 0 || len(r) != 2 {
+		t.Fatalf("duplicate RelPath partition = (%d eps, %d rem), want (0, 2)", len(e), len(r))
 	}
 
-	// 6. Missing SeriesCanonicalKey or CanonicalKey rejected.
+	// 6. Missing SeriesCanonicalKey or CanonicalKey routes to remainder.
 	noSeriesKey := epAndorS1E2
 	noSeriesKey.Parsed.SeriesCanonicalKey = ""
-	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, noSeriesKey}) {
-		t.Fatal("episode with empty SeriesCanonicalKey must be rejected")
+	if _, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, noSeriesKey}); len(e) != 0 || len(r) != 2 {
+		t.Fatalf("empty SeriesCanonicalKey partition = (%d eps, %d rem), want (0, 2)", len(e), len(r))
 	}
 	noEpKey := epAndorS1E2
 	noEpKey.Parsed.CanonicalKey = ""
-	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, noEpKey}) {
-		t.Fatal("episode with empty CanonicalKey must be rejected")
+	if _, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, noEpKey}); len(e) != 0 || len(r) != 2 {
+		t.Fatalf("empty CanonicalKey partition = (%d eps, %d rem), want (0, 2)", len(e), len(r))
 	}
 
 	// 7. Container chapters are supported by bulk UNNEST (media_markers).
 	withChapter := epAndorS1E2
 	withChapter.Facts.Chapters = []probe.ChapterFacts{{StartMS: 0, EndMS: 60_000, Title: "Intro"}}
-	if !canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, withChapter}) {
-		t.Fatal("episode with container chapters must be accepted by bulk UNNEST")
+	if _, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, withChapter}); len(e) != 2 || len(r) != 0 {
+		t.Fatalf("chapter TV batch partition = (%d eps, %d rem), want (2, 0)", len(e), len(r))
 	}
 
 	// 8. Sidecar subtitles are supported by bulk UNNEST (external media_streams).
 	withSidecar := epAndorS1E2
 	withSidecar.SidecarSubtitles = []string{"Andor (2022)/Season 1/Andor - S01E02 - That Would Be Me.en.srt"}
-	if !canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, withSidecar}) {
-		t.Fatal("episode with sidecar subtitles must be accepted by bulk UNNEST")
+	if _, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, withSidecar}); len(e) != 2 || len(r) != 0 {
+		t.Fatalf("sidecar TV batch partition = (%d eps, %d rem), want (2, 0)", len(e), len(r))
 	}
 
-	// 9. Mixed movie + episode batch rejected by both bulk paths.
+	// 9. Mixed 1 movie + 1 episode demotes both singletons to remainder.
 	movie := ScannedAsset{
 		RelPath: "Dune (2024)/Dune (2024).mkv",
 		Parsed:  ParsePath(LibraryKindMovie, "Dune (2024)/Dune (2024).mkv"),
 	}
-	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, movie}) {
-		t.Fatal("mixed movie+episode batch must be rejected by TV bulk upsert")
-	}
-	if canUseFlatMovieBulkUpsert([]ScannedAsset{epAndorS1E1, movie}) {
-		t.Fatal("mixed movie+episode batch must be rejected by movie bulk upsert")
+	if m, e, r := partitionBulkAssets([]ScannedAsset{epAndorS1E1, movie}); len(m) != 0 || len(e) != 0 || len(r) != 2 {
+		t.Fatalf("mixed singleton batch partition = (%d movies, %d eps, %d rem), want (0, 0, 2)", len(m), len(e), len(r))
 	}
 }
 
@@ -1824,8 +1825,8 @@ func TestTVBulkHierarchyDeduplicationAndOrdering(t *testing.T) {
 		},
 	}
 
-	if !canUseTVEpisodeBulkUpsert(assets) {
-		t.Fatal("expected test batch to be eligible for TV bulk upsert")
+	if m, e, r := partitionBulkAssets(assets); len(m) != 0 || len(e) != len(assets) || len(r) != 0 {
+		t.Fatalf("expected all %d assets to partition into tvEpisodes, got (%d, %d, %d)", len(assets), len(m), len(e), len(r))
 	}
 
 	series, seasons, episodes := buildTVBulkHierarchyItems(assets)
@@ -2309,11 +2310,11 @@ func TestMultiEpisodeSpanSliceComputationAndExpansion(t *testing.T) {
 	}
 
 	single := ParsePath(LibraryKindTV, "My Show/Season 01/My.Show.S01E03.mkv")
-	if canUseTVEpisodeBulkUpsert([]ScannedAsset{
+	if _, eps, rem := partitionBulkAssets([]ScannedAsset{
 		{RelPath: parsed.RelPath, Parsed: parsed},
 		{RelPath: single.RelPath, Parsed: single},
-	}) {
-		t.Fatal("canUseTVEpisodeBulkUpsert must exclude multi-episode assets")
+	}); len(eps) != 0 || len(rem) != 2 {
+		t.Fatalf("partitionBulkAssets must exclude multi-episode assets, got (%d eps, %d rem)", len(eps), len(rem))
 	}
 
 	// 2. Span capping: <= maxMultiEpisodeSpan allowed, > maxMultiEpisodeSpan clamped to 1.

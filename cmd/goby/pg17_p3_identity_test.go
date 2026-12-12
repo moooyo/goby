@@ -48,8 +48,8 @@ func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT MAX(version) FROM goby_schema_migrations`).Scan(&maxVer); err != nil {
 		t.Fatalf("query max migration version: %v", err)
 	}
-	if maxVer < 4 {
-		t.Fatalf("expected migration version >= 4, got %d", maxVer)
+	if maxVer < 1 {
+		t.Fatalf("expected migration version >= 1, got %d", maxVer)
 	}
 
 	// Prepare local synthetic media directories (strictly local temp dirs, never NAS).

@@ -926,6 +926,12 @@ func TestRefreshContainerRollupsAndPlaybackEventSQL(t *testing.T) {
 	if err := store.RefreshContainerRollups(ctx, 0, []int64{1}); err != nil {
 		t.Fatalf("RefreshContainerRollups(userID=0) = %v, want nil", err)
 	}
+	if err := RefreshUserContainerStateTx(ctx, nil, 7, []int64{1}); err != nil {
+		t.Fatalf("RefreshUserContainerStateTx(nil tx) = %v, want nil", err)
+	}
+	if err := RefreshUserContainerStateTx(ctx, nil, 0, nil); err != nil {
+		t.Fatalf("RefreshUserContainerStateTx(empty) = %v, want nil", err)
+	}
 	if err := store.RecordPlaybackEvent(ctx, PlaybackEvent{
 		UserID:       7,
 		ItemID:       42,

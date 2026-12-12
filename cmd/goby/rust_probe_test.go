@@ -143,13 +143,9 @@ func runRustProbeMockHelper() int {
 			}
 			_ = inFD.Close()
 
-			appendLog(fmt.Sprintf("PROBE job=%s regular=%v bytes=%d content=%s scan_reorder=%v",
-				spec.JobID, isRegular, len(payload), strings.TrimSpace(string(payload)), spec.ScanReorderDepth))
+			appendLog(fmt.Sprintf("PROBE job=%s regular=%v bytes=%d content=%s",
+				spec.JobID, isRegular, len(payload), strings.TrimSpace(string(payload))))
 
-			reorderDepth := 0
-			if spec.ScanReorderDepth {
-				reorderDepth = 2
-			}
 			res := rustProbeResult{
 				Container:  "mkv",
 				DurationMS: 5400_000,
@@ -196,7 +192,6 @@ func runRustProbeMockHelper() int {
 					{StartMS: 0, EndMS: 120_000, Title: "Opening"},
 					{StartMS: 120_000, EndMS: 5400_000, Title: "Main Feature"},
 				},
-				MaxVideoReorderDepth: reorderDepth,
 			}
 			resBytes, _ := json.Marshal(res)
 			_ = conn.Send(helperwire.Message{
@@ -279,9 +274,9 @@ func TestRustProbe_ZeroCopyPOSIXAndChapters(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	facts, reorderDepth, err := prober.ProbeWithReorderDepth(ctx, backend, "movies/demo.mkv")
+	facts, err := prober.Probe(ctx, backend, "movies/demo.mkv")
 	if err != nil {
-		t.Fatalf("ProbeWithReorderDepth: %v", err)
+		t.Fatalf("Probe: %v", err)
 	}
 	if fallback.calls.Load() != 0 {
 		t.Fatalf("fallback called %d times, want 0", fallback.calls.Load())
@@ -298,9 +293,6 @@ func TestRustProbe_ZeroCopyPOSIXAndChapters(t *testing.T) {
 	}
 	if facts.BitrateBPS != 18_500_000 {
 		t.Errorf("BitrateBPS = %d, want 18500000", facts.BitrateBPS)
-	}
-	if reorderDepth != 2 {
-		t.Errorf("reorderDepth = %d, want 2", reorderDepth)
 	}
 
 	if len(facts.Streams) != 3 {

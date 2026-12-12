@@ -3,7 +3,6 @@ package catalog
 import (
 	"container/list"
 	"maps"
-	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,13 +16,12 @@ const (
 )
 
 type detailCacheEntry struct {
-	itemID         int64
-	libraryID      int64
-	detail         *ItemDetail // immutable once stored
-	storedAt       time.Time
-	lastAccessNano int64
-	estBytes       int64
-	elem           *list.Element
+	itemID    int64
+	libraryID int64
+	detail    *ItemDetail // immutable once stored
+	storedAt  time.Time
+	estBytes  int64
+	elem      *list.Element
 }
 
 type detailCacheShard struct {
@@ -35,8 +33,7 @@ type detailCacheShard struct {
 }
 
 // detailCache is a 16-shard bounded LRU cache for ItemDetail records with a
-// safety TTL, deep-copy isolation, exact byte accounting, and global LRU
-// byte-target eviction wired into the unified CQRS memory budget.
+// safety TTL, deep-copy isolation, and byte accounting.
 type detailCache struct {
 	shards   [detailCacheShards]detailCacheShard
 	ttl      time.Duration
@@ -139,7 +136,6 @@ func (c *detailCache) Get(itemID int64) (*ItemDetail, bool) {
 		sh.mu.Unlock()
 		return nil, false
 	}
-	ent.lastAccessNano = now.UnixNano()
 	sh.lru.MoveToFront(ent.elem)
 	immutable := ent.detail
 	sh.mu.Unlock()
@@ -168,7 +164,6 @@ func (c *detailCache) GetSummary(itemID int64) (ItemSummary, bool) {
 		sh.mu.Unlock()
 		return ItemSummary{}, false
 	}
-	ent.lastAccessNano = now.UnixNano()
 	sh.lru.MoveToFront(ent.elem)
 	summary := ent.detail.ItemSummary
 	sh.mu.Unlock()
@@ -177,10 +172,6 @@ func (c *detailCache) GetSummary(itemID int64) (ItemSummary, bool) {
 
 func (c *detailCache) Set(detail *ItemDetail) {
 	c.setInternal(detail, 0, false, false)
-}
-
-func (c *detailCache) SetIfEpoch(detail *ItemDetail, expectedEpoch uint64) {
-	c.setInternal(detail, expectedEpoch, true, false)
 }
 
 // SetImmutableIfEpoch stores an already-cloned, immutable ItemDetail snapshot
@@ -202,7 +193,6 @@ func (c *detailCache) setInternal(detail *ItemDetail, expectedEpoch uint64, chec
 	}
 	est := estimateItemDetailBytes(stored)
 	now := c.now()
-	nowNano := now.UnixNano()
 
 	sh := c.shard(stored.ID)
 	sh.mu.Lock()
@@ -217,7 +207,6 @@ func (c *detailCache) setInternal(detail *ItemDetail, expectedEpoch uint64, chec
 		ent.libraryID = stored.LibraryID
 		ent.detail = stored
 		ent.storedAt = now
-		ent.lastAccessNano = nowNano
 		ent.estBytes = est
 		sh.lru.MoveToFront(ent.elem)
 		c.estBytes.Add(delta)
@@ -234,101 +223,15 @@ func (c *detailCache) setInternal(detail *ItemDetail, expectedEpoch uint64, chec
 		c.estBytes.Add(-old.estBytes)
 	}
 	ent := &detailCacheEntry{
-		itemID:         stored.ID,
-		libraryID:      stored.LibraryID,
-		detail:         stored,
-		storedAt:       now,
-		lastAccessNano: nowNano,
-		estBytes:       est,
+		itemID:    stored.ID,
+		libraryID: stored.LibraryID,
+		detail:    stored,
+		storedAt:  now,
+		estBytes:  est,
 	}
 	ent.elem = sh.lru.PushFront(ent)
 	sh.items[stored.ID] = ent
 	c.estBytes.Add(est)
-}
-
-// EvictToBytes evicts the globally coldest (least-recently-used) cached
-// ItemDetail entries across all shards until EstimatedBytes() <= targetBytes
-// or the cache is empty. Returns total bytes reclaimed.
-func (c *detailCache) EvictToBytes(targetBytes int64) int64 {
-	if c == nil {
-		return 0
-	}
-	if targetBytes < 0 {
-		targetBytes = 0
-	}
-	if c.EstimatedBytes() <= targetBytes {
-		return 0
-	}
-
-	var totalFreed int64
-	if targetBytes == 0 {
-		for i := range c.shards {
-			sh := &c.shards[i]
-			sh.mu.Lock()
-			var freed int64
-			for _, ent := range sh.items {
-				freed += ent.estBytes
-			}
-			clear(sh.items)
-			sh.lru.Init()
-			if freed > 0 {
-				c.estBytes.Add(-freed)
-				totalFreed += freed
-			}
-			sh.mu.Unlock()
-		}
-		return totalFreed
-	}
-
-	for c.EstimatedBytes() > targetBytes {
-		coldIdx := -1
-		var minAccess int64 = math.MaxInt64
-		var secondMin int64 = math.MaxInt64
-
-		for i := range c.shards {
-			sh := &c.shards[i]
-			sh.mu.Lock()
-			back := sh.lru.Back()
-			if back != nil {
-				ts := back.Value.(*detailCacheEntry).lastAccessNano
-				if ts < minAccess {
-					secondMin = minAccess
-					minAccess = ts
-					coldIdx = i
-				} else if ts < secondMin {
-					secondMin = ts
-				}
-			}
-			sh.mu.Unlock()
-		}
-		if coldIdx < 0 {
-			break
-		}
-
-		sh := &c.shards[coldIdx]
-		sh.mu.Lock()
-		evictedAny := false
-		for c.EstimatedBytes() > targetBytes {
-			back := sh.lru.Back()
-			if back == nil {
-				break
-			}
-			ent := back.Value.(*detailCacheEntry)
-			if evictedAny && ent.lastAccessNano > secondMin {
-				break
-			}
-			delete(sh.items, ent.itemID)
-			sh.lru.Remove(back)
-			c.estBytes.Add(-ent.estBytes)
-			totalFreed += ent.estBytes
-			evictedAny = true
-		}
-		sh.mu.Unlock()
-		if !evictedAny {
-			break
-		}
-	}
-	return totalFreed
 }
 
 func (c *detailCache) InvalidateItem(itemID int64) {

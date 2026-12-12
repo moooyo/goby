@@ -290,6 +290,263 @@ unsafe fn extract_channel_layout(par: *const ffi::AVCodecParameters) -> String {
     String::from_utf8_lossy(&buf[..nul]).trim().to_string()
 }
 
+/// Returns true when an `AVStream.disposition` bitmask marks an embedded
+/// cover-art picture or timed thumbnail rather than a playable video stream.
+pub fn is_attached_pic_disposition(disposition: c_int) -> bool {
+    let mask = (ffi::AV_DISPOSITION_ATTACHED_PIC as c_int)
+        | (ffi::AV_DISPOSITION_TIMED_THUMBNAILS as c_int);
+    (disposition & mask) != 0
+}
+
+fn remove_emulation_prevention(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut zeros = 0usize;
+    for &b in raw {
+        if zeros == 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out.push(b);
+        if b == 0x00 {
+            zeros = zeros.saturating_add(1);
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn total_bits(&self) -> usize {
+        self.data.len().saturating_mul(8)
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        if n > 32 || self.pos.checked_add(n)? > self.total_bits() {
+            return None;
+        }
+        let mut v = 0u32;
+        for _ in 0..n {
+            let byte_idx = self.pos >> 3;
+            let bit_idx = 7 - (self.pos & 7);
+            v = (v << 1) | u32::from((self.data[byte_idx] >> bit_idx) & 1);
+            self.pos += 1;
+        }
+        Some(v)
+    }
+
+    fn skip_bits(&mut self, n: usize) -> bool {
+        match self.pos.checked_add(n) {
+            Some(next) if next <= self.total_bits() => {
+                self.pos = next;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn read_flag(&mut self) -> Option<bool> {
+        self.read_bits(1).map(|v| v == 1)
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut zeros = 0usize;
+        loop {
+            let bit = self.read_bits(1)?;
+            if bit == 1 {
+                break;
+            }
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let rest = self.read_bits(zeros)?;
+        let base = (1u64 << zeros) - 1;
+        u32::try_from(base + u64::from(rest)).ok()
+    }
+
+    fn read_se(&mut self) -> Option<i32> {
+        let ue = self.read_ue()?;
+        if (ue & 1) == 1 {
+            let mag = (u64::from(ue) + 1) >> 1;
+            i32::try_from(mag).ok()
+        } else {
+            let mag = u64::from(ue >> 1);
+            i32::try_from(mag).ok().and_then(i32::checked_neg)
+        }
+    }
+}
+
+/// Parses an H.264 SPS NAL payload (excluding the 1-byte NAL header) up to
+/// `frame_mbs_only_flag`. Returns `Some(true)` when `frame_mbs_only_flag == 0`
+/// (interlaced/MBAFF/PAFF), `Some(false)` when `frame_mbs_only_flag == 1`
+/// (progressive), or `None` when the payload is truncated or malformed.
+fn h264_sps_is_interlaced(raw_sps_payload: &[u8]) -> Option<bool> {
+    let rbsp = remove_emulation_prevention(raw_sps_payload);
+    if rbsp.len() < 3 {
+        return None;
+    }
+    let mut br = BitReader::new(&rbsp);
+    let profile_idc = br.read_bits(8)?;
+    let _constraints = br.read_bits(8)?;
+    let _level_idc = br.read_bits(8)?;
+    let _sps_id = br.read_ue()?;
+
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma_format_idc = br.read_ue()?;
+        if chroma_format_idc > 3 {
+            return None;
+        }
+        if chroma_format_idc == 3 {
+            let _separate_colour_plane = br.read_flag()?;
+        }
+        let bit_depth_luma_minus8 = br.read_ue()?;
+        if bit_depth_luma_minus8 > 6 {
+            return None;
+        }
+        let bit_depth_chroma_minus8 = br.read_ue()?;
+        if bit_depth_chroma_minus8 > 6 {
+            return None;
+        }
+        let _qpprime_y_zero_transform_bypass = br.read_flag()?;
+        let seq_scaling_matrix_present = br.read_flag()?;
+        if seq_scaling_matrix_present {
+            let count = if chroma_format_idc == 3 { 12 } else { 8 };
+            for i in 0..count {
+                let present = br.read_flag()?;
+                if present {
+                    let size = if i < 6 { 16 } else { 64 };
+                    let mut last_scale = 8i32;
+                    let mut next_scale = 8i32;
+                    for _ in 0..size {
+                        if next_scale != 0 {
+                            let delta = br.read_se()?;
+                            next_scale = last_scale.wrapping_add(delta).rem_euclid(256);
+                        }
+                        if next_scale != 0 {
+                            last_scale = next_scale;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _log2_max_frame_num_minus4 = br.read_ue()?;
+    let poc_type = br.read_ue()?;
+    match poc_type {
+        0 => {
+            let _log2_max_poc_lsb_minus4 = br.read_ue()?;
+        }
+        1 => {
+            if !br.skip_bits(1) {
+                return None;
+            }
+            let _offset_for_non_ref_pic = br.read_se()?;
+            let _offset_for_top_to_bottom_field = br.read_se()?;
+            let num_ref = br.read_ue()?;
+            if num_ref > 256 {
+                return None;
+            }
+            for _ in 0..num_ref {
+                let _offset_for_ref_frame = br.read_se()?;
+            }
+        }
+        2 => {}
+        _ => return None,
+    }
+
+    let _max_num_ref_frames = br.read_ue()?;
+    let _gaps_in_frame_num_allowed = br.read_flag()?;
+    let _pic_width_in_mbs_minus1 = br.read_ue()?;
+    let _pic_height_in_map_units_minus1 = br.read_ue()?;
+    let frame_mbs_only_flag = br.read_flag()?;
+    Some(!frame_mbs_only_flag)
+}
+
+fn find_annexb_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let limit = data.len().saturating_sub(2);
+    let mut i = from;
+    while i < limit {
+        if data[i] == 0x00 && data[i + 1] == 0x00 {
+            if data[i + 2] == 0x01 {
+                return Some((i, i + 3));
+            }
+            if data[i + 2] == 0x00 && i + 3 < data.len() && data[i + 3] == 0x01 {
+                return Some((i, i + 4));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Inspects H.264 codec extradata (AVCC `avcC` configuration record or Annex-B
+/// start-code stream) and returns `true` if any SPS NAL unit declares
+/// `frame_mbs_only_flag == 0` (interlaced / MBAFF / PAFF).
+pub fn h264_extradata_is_interlaced(extradata: &[u8]) -> bool {
+    if extradata.len() < 4 {
+        return false;
+    }
+
+    // AVCC (ISO/IEC 14496-15 AVCDecoderConfigurationRecord) begins with version 1.
+    if extradata.len() >= 7 && extradata[0] == 1 {
+        let num_sps = (extradata[5] & 0x1f) as usize;
+        let mut pos = 6usize;
+        for _ in 0..num_sps {
+            if pos + 2 > extradata.len() {
+                break;
+            }
+            let sps_len = u16::from_be_bytes([extradata[pos], extradata[pos + 1]]) as usize;
+            pos += 2;
+            if sps_len == 0 || sps_len > extradata.len() - pos {
+                break;
+            }
+            let nal = &extradata[pos..pos + sps_len];
+            pos += sps_len;
+            if (nal[0] & 0x1f) == 7 && h264_sps_is_interlaced(&nal[1..]) == Some(true) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Annex-B byte stream with 3-byte (0x000001) or 4-byte (0x00000001) start codes.
+    let mut pos = 0usize;
+    while let Some((_, nal_start)) = find_annexb_start_code(extradata, pos) {
+        let nal_end = match find_annexb_start_code(extradata, nal_start) {
+            Some((next_sc, _)) => next_sc,
+            None => extradata.len(),
+        };
+        let nal = &extradata[nal_start..nal_end];
+        if !nal.is_empty()
+            && (nal[0] & 0x1f) == 7
+            && h264_sps_is_interlaced(&nal[1..]) == Some(true)
+        {
+            return true;
+        }
+        pos = nal_end;
+    }
+
+    false
+}
+
 /// Computes the exact maximum B-frame reorder depth from a sequence of video
 /// packet PTS values in decode order. For each packet, the number of previously
 /// decoded packets with a strictly larger PTS equals the reorder buffer occupancy
@@ -411,7 +668,12 @@ pub fn run_probe(
                     }
                     let par = (*st).codecpar;
                     let kind = match (*par).codec_type {
-                        ffi::AVMEDIA_TYPE_VIDEO => "video",
+                        ffi::AVMEDIA_TYPE_VIDEO => {
+                            if is_attached_pic_disposition((*st).disposition) {
+                                continue;
+                            }
+                            "video"
+                        }
                         ffi::AVMEDIA_TYPE_AUDIO => "audio",
                         ffi::AVMEDIA_TYPE_SUBTITLE => "subtitle",
                         _ => continue,
@@ -446,10 +708,22 @@ pub fn run_probe(
                                 String::new()
                             };
                             let dv = extract_dv_profile(par);
-                            let inter = (*par).field_order == ffi::AV_FIELD_TT
+                            let mut inter = (*par).field_order == ffi::AV_FIELD_TT
                                 || (*par).field_order == ffi::AV_FIELD_BB
                                 || (*par).field_order == ffi::AV_FIELD_TB
                                 || (*par).field_order == ffi::AV_FIELD_BT;
+                            if !inter
+                                && codec == "h264"
+                                && (*par).field_order == ffi::AV_FIELD_UNKNOWN
+                                && !(*par).extradata.is_null()
+                                && (*par).extradata_size > 0
+                            {
+                                let extradata = std::slice::from_raw_parts(
+                                    (*par).extradata as *const u8,
+                                    (*par).extradata_size as usize,
+                                );
+                                inter = h264_extradata_is_interlaced(extradata);
+                            }
                             (bd, ch, (*par).width, (*par).height, cs, trc, dv, inter)
                         } else {
                             (0, String::new(), 0, 0, String::new(), String::new(), 0, false)
@@ -640,5 +914,273 @@ mod tests {
         assert_eq!(compute_reorder_depth(&[0, 3, 1, 2]), 1);
         // Hierarchical B-frames: I0, P4, B2, B1, B3 -> depth 2
         assert_eq!(compute_reorder_depth(&[0, 4, 2, 1, 3]), 2);
+    }
+
+    #[test]
+    fn attached_pic_disposition_filters_cover_art_and_keeps_playable_video() {
+        assert!(!is_attached_pic_disposition(0));
+        assert!(!is_attached_pic_disposition(
+            ffi::AV_DISPOSITION_DEFAULT as c_int
+        ));
+        assert!(!is_attached_pic_disposition(
+            ffi::AV_DISPOSITION_FORCED as c_int
+        ));
+        assert!(!is_attached_pic_disposition(
+            (ffi::AV_DISPOSITION_DEFAULT | ffi::AV_DISPOSITION_FORCED) as c_int
+        ));
+        assert!(is_attached_pic_disposition(
+            ffi::AV_DISPOSITION_ATTACHED_PIC as c_int
+        ));
+        assert!(is_attached_pic_disposition(
+            (ffi::AV_DISPOSITION_DEFAULT | ffi::AV_DISPOSITION_ATTACHED_PIC) as c_int
+        ));
+        assert!(is_attached_pic_disposition(
+            ffi::AV_DISPOSITION_TIMED_THUMBNAILS as c_int
+        ));
+    }
+
+    fn wrap_avcc(sps_nals: &[&[u8]]) -> Vec<u8> {
+        let (profile, compat, level) = sps_nals
+            .first()
+            .filter(|nal| nal.len() >= 4)
+            .map(|nal| (nal[1], nal[2], nal[3]))
+            .unwrap_or((0x4d, 0x40, 0x28));
+        let mut out = vec![
+            0x01,
+            profile,
+            compat,
+            level,
+            0xff,
+            0xe0 | (sps_nals.len() as u8 & 0x1f),
+        ];
+        for nal in sps_nals {
+            out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+        out.push(0x00); // numOfPictureParameterSets = 0
+        out
+    }
+
+    fn wrap_annexb(start_code: &[u8], nals: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for nal in nals {
+            out.extend_from_slice(start_code);
+            out.extend_from_slice(nal);
+        }
+        out
+    }
+
+    fn insert_emulation_prevention(rbsp: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rbsp.len() + 4);
+        let mut zeros = 0usize;
+        for &b in rbsp {
+            if zeros == 2 && b <= 0x03 {
+                out.push(0x03);
+                zeros = 0;
+            }
+            out.push(b);
+            if b == 0x00 {
+                zeros += 1;
+            } else {
+                zeros = 0;
+            }
+        }
+        out
+    }
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        bits_used: u8,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                bits_used: 0,
+            }
+        }
+
+        fn write_bit(&mut self, bit: bool) {
+            self.cur = (self.cur << 1) | u8::from(bit);
+            self.bits_used += 1;
+            if self.bits_used == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.bits_used = 0;
+            }
+        }
+
+        fn write_bits(&mut self, val: u32, n: usize) {
+            for i in (0..n).rev() {
+                self.write_bit(((val >> i) & 1) != 0);
+            }
+        }
+
+        fn write_ue(&mut self, val: u32) {
+            let code_num = u64::from(val) + 1;
+            let bit_len = 64 - code_num.leading_zeros() as usize;
+            let zeros = bit_len - 1;
+            for _ in 0..zeros {
+                self.write_bit(false);
+            }
+            self.write_bits(code_num as u32, bit_len);
+        }
+
+        fn write_se(&mut self, val: i32) {
+            let ue = if val > 0 {
+                (val as u32) * 2 - 1
+            } else {
+                ((-val) as u32) * 2
+            };
+            self.write_ue(ue);
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.write_bit(true); // rbsp_stop_one_bit
+            if self.bits_used > 0 {
+                self.cur <<= 8 - self.bits_used;
+                self.bytes.push(self.cur);
+            }
+            self.bytes
+        }
+    }
+
+    fn build_high_profile_sps_nal(
+        frame_mbs_only: bool,
+        with_scaling_matrix: bool,
+        poc_type_1_with_epb: bool,
+    ) -> Vec<u8> {
+        let mut bw = BitWriter::new();
+        bw.write_bits(100, 8); // High profile
+        bw.write_bits(0x00, 8); // constraint flags
+        bw.write_bits(40, 8); // Level 4.0
+        bw.write_ue(0); // seq_parameter_set_id
+        bw.write_ue(1); // chroma_format_idc = 4:2:0
+        bw.write_ue(0); // bit_depth_luma_minus8
+        bw.write_ue(0); // bit_depth_chroma_minus8
+        bw.write_bit(false); // qpprime_y_zero_transform_bypass_flag
+        bw.write_bit(with_scaling_matrix);
+        if with_scaling_matrix {
+            // 8 scaling lists for 4:2:0: first present (terminated immediately via delta=-8), rest absent.
+            bw.write_bit(true);
+            bw.write_se(-8);
+            for _ in 1..8 {
+                bw.write_bit(false);
+            }
+        }
+        bw.write_ue(0); // log2_max_frame_num_minus4
+        if poc_type_1_with_epb {
+            bw.write_ue(1); // pic_order_cnt_type = 1
+            bw.write_bit(false); // delta_pic_order_always_zero_flag
+            bw.write_se(1 << 24); // 25 leading zeros produce 0x00 0x00 0x02 -> forces 0x03 EPB
+            bw.write_se(0); // offset_for_top_to_bottom_field
+            bw.write_ue(1); // num_ref_frames_in_pic_order_cnt_cycle
+            bw.write_se(2); // offset_for_ref_frame[0]
+        } else {
+            bw.write_ue(0); // pic_order_cnt_type = 0
+            bw.write_ue(2); // log2_max_pic_order_cnt_lsb_minus4
+        }
+        bw.write_ue(4); // max_num_ref_frames
+        bw.write_bit(false); // gaps_in_frame_num_value_allowed_flag
+        bw.write_ue(119); // pic_width_in_mbs_minus1 (1920px)
+        bw.write_ue(if frame_mbs_only { 67 } else { 33 }); // pic_height_in_map_units_minus1
+        bw.write_bit(frame_mbs_only);
+        if !frame_mbs_only {
+            bw.write_bit(true); // mb_adaptive_frame_field_flag
+        }
+        let rbsp = bw.finish();
+        let escaped = insert_emulation_prevention(&rbsp);
+        if poc_type_1_with_epb {
+            assert!(
+                escaped.len() > rbsp.len(),
+                "expected emulation prevention byte to be inserted"
+            );
+        }
+        let mut nal = Vec::with_capacity(1 + escaped.len());
+        nal.push(0x67); // NAL type 7 (SPS)
+        nal.extend_from_slice(&escaped);
+        nal
+    }
+
+    #[test]
+    fn h264_extradata_is_interlaced_detects_progressive_and_interlaced_avcc_and_annexb() {
+        // Hand-verified Main profile (profile_idc=77) SPS NAL units:
+        // progressive: frame_mbs_only_flag = 1; interlaced: frame_mbs_only_flag = 0.
+        let main_prog: &[u8] = &[0x67, 0x4d, 0x40, 0x28, 0xf4, 0x4b];
+        let main_inter: &[u8] = &[0x67, 0x4d, 0x40, 0x28, 0xf4, 0x49];
+        let pps_nal: &[u8] = &[0x68, 0xee, 0x3c, 0x80];
+
+        assert!(!h264_extradata_is_interlaced(&wrap_avcc(&[main_prog])));
+        assert!(h264_extradata_is_interlaced(&wrap_avcc(&[main_inter])));
+
+        assert!(!h264_extradata_is_interlaced(&wrap_annexb(
+            &[0x00, 0x00, 0x00, 0x01],
+            &[main_prog, pps_nal],
+        )));
+        assert!(h264_extradata_is_interlaced(&wrap_annexb(
+            &[0x00, 0x00, 0x00, 0x01],
+            &[pps_nal, main_inter],
+        )));
+        assert!(!h264_extradata_is_interlaced(&wrap_annexb(
+            &[0x00, 0x00, 0x01],
+            &[main_prog],
+        )));
+        assert!(h264_extradata_is_interlaced(&wrap_annexb(
+            &[0x00, 0x00, 0x01],
+            &[main_inter],
+        )));
+
+        // High profile (profile_idc=100) with scaling matrix and emulation prevention bytes.
+        let high_prog = build_high_profile_sps_nal(true, false, false);
+        let high_inter = build_high_profile_sps_nal(false, false, false);
+        let high_scaled_prog = build_high_profile_sps_nal(true, true, false);
+        let high_scaled_inter = build_high_profile_sps_nal(false, true, false);
+        let high_epb_prog = build_high_profile_sps_nal(true, false, true);
+        let high_epb_inter = build_high_profile_sps_nal(false, false, true);
+
+        assert!(!h264_extradata_is_interlaced(&wrap_avcc(&[&high_prog])));
+        assert!(h264_extradata_is_interlaced(&wrap_avcc(&[&high_inter])));
+        assert!(!h264_extradata_is_interlaced(&wrap_avcc(&[
+            &high_scaled_prog
+        ])));
+        assert!(h264_extradata_is_interlaced(&wrap_avcc(&[
+            &high_scaled_inter
+        ])));
+        assert!(!h264_extradata_is_interlaced(&wrap_annexb(
+            &[0x00, 0x00, 0x00, 0x01],
+            &[&high_epb_prog],
+        )));
+        assert!(h264_extradata_is_interlaced(&wrap_annexb(
+            &[0x00, 0x00, 0x00, 0x01],
+            &[&high_epb_inter],
+        )));
+    }
+
+    #[test]
+    fn h264_extradata_is_interlaced_handles_truncated_and_malformed_inputs_safely() {
+        let cases: &[&[u8]] = &[
+            &[],
+            &[0x01],
+            &[0x01, 0x64, 0x00, 0x28, 0xff, 0xe0], // AVCC with 0 SPS
+            &[0x01, 0x64, 0x00, 0x28, 0xff, 0xe1, 0x00, 0x50, 0x67, 0x64], // AVCC sps_len OOB
+            &[0x01, 0x64, 0x00, 0x28, 0xff, 0xe1, 0x00, 0x00], // AVCC sps_len == 0
+            &[0x01, 0x64, 0x00, 0x28, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x64], // truncated SPS
+            &[0x01, 0x64, 0x00, 0x28, 0xff, 0xe1, 0x00, 0x04, 0x68, 0xee, 0x3c, 0x80], // PPS only
+            &[0x00, 0x00, 0x01], // bare Annex-B start code
+            &[0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01], // back-to-back start codes
+            &[0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00], // truncated Annex-B SPS
+            &[0x00; 32], // all zeros (overflows leading-zero UE limit safely)
+            &[0xff; 32], // all ones
+        ];
+        for case in cases {
+            assert!(
+                !h264_extradata_is_interlaced(case),
+                "malformed input {:?} should safely return false",
+                case
+            );
+        }
     }
 }

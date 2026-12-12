@@ -32,7 +32,7 @@ type HomeFallbackRepository interface {
 }
 
 // SearchFallbackRepository is an optional extension of Repository that executes
-// full-text / BM25 / trigram search directly against persistence.
+// search directly against persistence.
 type SearchFallbackRepository interface {
 	QuerySearchFallback(ctx context.Context, access UserAccess, libraryIDs []int64, query string, kinds []ItemKind, limit int) ([]ItemSummary, error)
 }
@@ -465,42 +465,7 @@ func (s *Service) HomeResume(ctx context.Context, access UserAccess, limit int) 
 				return nil, err
 			}
 			deltas := s.index.getWriteThroughDeltas(access.UserID)
-			if len(deltas) > 0 {
-				seen := make(map[int64]struct{}, len(items))
-				filtered := items[:0]
-				for _, it := range items {
-					if d, ok := deltas[it.ID]; ok {
-						applyWriteThroughDelta(&it, d)
-						if it.UserState.Watched || it.UserState.PositionMS == 0 {
-							continue
-						}
-					}
-					seen[it.ID] = struct{}{}
-					filtered = append(filtered, it)
-				}
-				items = filtered
-				for itemID, d := range deltas {
-					if _, already := seen[itemID]; already {
-						continue
-					}
-					if d.state.PositionMS <= 0 || (!d.progressOnly && d.state.Watched) {
-						continue
-					}
-					it, gErr := s.GetItemStaticSummary(ctx, access, itemID)
-					if gErr != nil || !it.Kind.IsPlayable() {
-						continue
-					}
-					applyWriteThroughDelta(&it, d)
-					if it.UserState.PositionMS > 0 && !it.UserState.Watched {
-						items = append(items, it)
-					}
-				}
-				sortResume(items)
-				if len(items) > limit {
-					items = items[:limit]
-				}
-			}
-			return items, nil
+			return s.overlayWriteThroughResume(ctx, access, items, deltas, limit), nil
 		}
 	}
 	home, err := s.Home(ctx, access, limit)
@@ -530,20 +495,7 @@ func (s *Service) HomeNextUp(ctx context.Context, access UserAccess, limit int) 
 				return nil, err
 			}
 			deltas := s.index.getWriteThroughDeltas(access.UserID)
-			if len(deltas) > 0 && len(items) > 0 {
-				filtered := items[:0]
-				for _, it := range items {
-					if d, ok := deltas[it.ID]; ok {
-						applyWriteThroughDelta(&it, d)
-						if it.UserState.Watched || it.UserState.PositionMS > 0 {
-							continue
-						}
-					}
-					filtered = append(filtered, it)
-				}
-				items = filtered
-			}
-			return items, nil
+			return filterWriteThroughNextUp(items, deltas), nil
 		}
 	}
 	home, err := s.Home(ctx, access, limit)
@@ -622,60 +574,8 @@ func (s *Service) homePG(ctx context.Context, access UserAccess, limit int) (Hom
 
 	deltas := s.index.getWriteThroughDeltas(access.UserID)
 	if len(deltas) > 0 {
-		// Overlay Resume and filter out items marked watched or cleared to position 0.
-		seenResume := make(map[int64]struct{}, len(res.Resume))
-		filteredResume := res.Resume[:0]
-		for _, it := range res.Resume {
-			if d, ok := deltas[it.ID]; ok {
-				applyWriteThroughDelta(&it, d)
-				if it.UserState.Watched || it.UserState.PositionMS == 0 {
-					continue
-				}
-			}
-			seenResume[it.ID] = struct{}{}
-			filteredResume = append(filteredResume, it)
-		}
-		res.Resume = filteredResume
-
-		// Promote in-flight write-through in-progress items not yet flushed to PG
-		// via detailCache-backed GetItemSummary (zero DB RTTs on warm items).
-		for itemID, d := range deltas {
-			if _, already := seenResume[itemID]; already {
-				continue
-			}
-			if d.state.PositionMS <= 0 || (!d.progressOnly && d.state.Watched) {
-				continue
-			}
-			it, err := s.GetItemSummary(ctx, access, itemID)
-			if err != nil || !it.Kind.IsPlayable() {
-				continue
-			}
-			applyWriteThroughDelta(&it, d)
-			if it.UserState.PositionMS > 0 && !it.UserState.Watched {
-				res.Resume = append(res.Resume, it)
-			}
-		}
-		sortResume(res.Resume)
-		if len(res.Resume) > limit {
-			res.Resume = res.Resume[:limit]
-		}
-
-		// Filter NextUp if a write-through delta already started or completed the episode.
-		if len(res.NextUp) > 0 {
-			filteredNext := res.NextUp[:0]
-			for _, it := range res.NextUp {
-				if d, ok := deltas[it.ID]; ok {
-					applyWriteThroughDelta(&it, d)
-					if it.UserState.Watched || it.UserState.PositionMS > 0 {
-						continue
-					}
-				}
-				filteredNext = append(filteredNext, it)
-			}
-			res.NextUp = filteredNext
-		}
-
-		// Overlay Latest items.
+		res.Resume = s.overlayWriteThroughResume(ctx, access, res.Resume, deltas, limit)
+		res.NextUp = filterWriteThroughNextUp(res.NextUp, deltas)
 		for i := range res.Latest {
 			if d, ok := deltas[res.Latest[i].ID]; ok {
 				applyWriteThroughDelta(&res.Latest[i], d)
@@ -683,6 +583,111 @@ func (s *Service) homePG(ctx context.Context, access UserAccess, limit int) (Hom
 		}
 	}
 	return res, nil
+}
+
+func (s *Service) overlayWriteThroughResume(
+	ctx context.Context,
+	access UserAccess,
+	items []ItemSummary,
+	deltas map[int64]writeThroughDelta,
+	limit int,
+) []ItemSummary {
+	if len(deltas) == 0 {
+		return items
+	}
+	seen := make(map[int64]struct{}, len(items))
+	filtered := items[:0]
+	for _, it := range items {
+		if d, ok := deltas[it.ID]; ok {
+			applyWriteThroughDelta(&it, d)
+			if it.UserState.Watched || it.UserState.PositionMS == 0 {
+				continue
+			}
+		}
+		seen[it.ID] = struct{}{}
+		filtered = append(filtered, it)
+	}
+	items = filtered
+
+	// Promote in-flight write-through in-progress items not yet flushed to PG:
+	// serve warm items directly from detailCache (0 DB RTTs, 0 deep clones) and
+	// batch any cold misses via BatchDetailRepository in a single PG round-trip.
+	var coldIDs []int64
+	var coldEpochs map[int64]uint64
+	for itemID, d := range deltas {
+		if _, already := seen[itemID]; already {
+			continue
+		}
+		if d.state.PositionMS <= 0 || (!d.progressOnly && d.state.Watched) {
+			continue
+		}
+		if s.detailCache != nil {
+			if cached, ok := s.detailCache.GetSummary(itemID); ok {
+				if access.AllowsItem(&cached) && access.AllowsTags(cached.Tags) && cached.Kind.IsPlayable() {
+					applyWriteThroughDelta(&cached, d)
+					if cached.UserState.PositionMS > 0 && !cached.UserState.Watched {
+						items = append(items, cached)
+					}
+				}
+				continue
+			}
+			if coldEpochs == nil {
+				coldEpochs = make(map[int64]uint64)
+			}
+			coldEpochs[itemID] = s.detailCache.ShardEpoch(itemID)
+		}
+		coldIDs = append(coldIDs, itemID)
+	}
+	if len(coldIDs) > 0 {
+		if _, ok := s.repo.(BatchDetailRepository); ok {
+			if fetched, err := s.fetchBatchDetailsToCache(ctx, coldIDs, coldEpochs); err == nil {
+				for _, itemID := range coldIDs {
+					det := fetched[itemID]
+					if det == nil || !access.AllowsItem(&det.ItemSummary) || !access.AllowsTags(det.Tags) || !det.Kind.IsPlayable() {
+						continue
+					}
+					it := det.ItemSummary
+					applyWriteThroughDelta(&it, deltas[itemID])
+					if it.UserState.PositionMS > 0 && !it.UserState.Watched {
+						items = append(items, it)
+					}
+				}
+			}
+		} else {
+			for _, itemID := range coldIDs {
+				it, err := s.GetItemStaticSummary(ctx, access, itemID)
+				if err != nil || !it.Kind.IsPlayable() {
+					continue
+				}
+				applyWriteThroughDelta(&it, deltas[itemID])
+				if it.UserState.PositionMS > 0 && !it.UserState.Watched {
+					items = append(items, it)
+				}
+			}
+		}
+	}
+	sortResume(items)
+	if len(items) > limit {
+		items = items[:limit]
+	}
+	return items
+}
+
+func filterWriteThroughNextUp(items []ItemSummary, deltas map[int64]writeThroughDelta) []ItemSummary {
+	if len(deltas) == 0 || len(items) == 0 {
+		return items
+	}
+	filtered := items[:0]
+	for _, it := range items {
+		if d, ok := deltas[it.ID]; ok {
+			applyWriteThroughDelta(&it, d)
+			if it.UserState.Watched || it.UserState.PositionMS > 0 {
+				continue
+			}
+		}
+		filtered = append(filtered, it)
+	}
+	return filtered
 }
 
 func (s *Service) homeMem(ctx context.Context, access UserAccess, limit int) (HomeResult, error) {
@@ -1201,8 +1206,8 @@ func (s *Service) GetItemSummary(ctx context.Context, access UserAccess, itemID 
 }
 
 // Search executes catalog search across authorized libraries.
-// In PG-direct mode, queries PostgreSQL 17 (ParadeDB pg_search BM25 when available,
-// or pg_trgm/ILIKE on stock PG17) directly.
+// In PG-direct mode, queries the attached SearchEngine (Tantivy) when ready,
+// falling back to PostgreSQL 17 directly.
 func (s *Service) Search(ctx context.Context, access UserAccess, query string, kinds []ItemKind, limit int) ([]ItemSummary, error) {
 	if limit <= 0 {
 		limit = 25
@@ -1530,11 +1535,7 @@ func (s *Service) loadDetailSingleflight(ctx context.Context, itemID int64) (*It
 			}
 			loadErr = err
 			if err == nil {
-				if len(loaded.Tags) == 0 && len(loaded.ItemSummary.Tags) > 0 {
-					loaded.Tags = loaded.ItemSummary.Tags
-				} else if len(loaded.ItemSummary.Tags) == 0 && len(loaded.Tags) > 0 {
-					loaded.ItemSummary.Tags = loaded.Tags
-				}
+				normalizeDetailTags(loaded)
 				canonical = cloneItemDetail(loaded)
 				canonical.UserState = UserItemSummary{}
 				if s.detailCache != nil {
@@ -1558,6 +1559,40 @@ func (s *Service) loadDetailSingleflight(ctx context.Context, itemID int64) (*It
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+func normalizeDetailTags(det *ItemDetail) {
+	if len(det.Tags) == 0 && len(det.ItemSummary.Tags) > 0 {
+		det.Tags = det.ItemSummary.Tags
+	} else if len(det.ItemSummary.Tags) == 0 && len(det.Tags) > 0 {
+		det.ItemSummary.Tags = det.Tags
+	}
+}
+
+func (s *Service) fetchBatchDetailsToCache(
+	ctx context.Context,
+	misses []int64,
+	missEpochs map[int64]uint64,
+) (map[int64]*ItemDetail, error) {
+	batchRepo, ok := s.repo.(BatchDetailRepository)
+	if !ok || len(misses) == 0 {
+		return nil, nil
+	}
+	fetched, err := batchRepo.GetItemDetails(ctx, misses)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]*ItemDetail, len(fetched))
+	for id, det := range fetched {
+		normalizeDetailTags(&det)
+		canonical := cloneItemDetail(&det)
+		canonical.UserState = UserItemSummary{}
+		if s.detailCache != nil {
+			s.detailCache.SetImmutableIfEpoch(canonical, missEpochs[id])
+		}
+		out[id] = cloneItemDetail(canonical)
+	}
+	return out, nil
 }
 
 // GetDetails hydrates multiple ItemDetail records, serving hits from detailCache,
@@ -1608,23 +1643,13 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 	}
 
 	if len(misses) > 0 {
-		if batchRepo, ok := s.repo.(BatchDetailRepository); ok {
-			fetched, err := batchRepo.GetItemDetails(ctx, misses)
+		if _, ok := s.repo.(BatchDetailRepository); ok {
+			fetched, err := s.fetchBatchDetailsToCache(ctx, misses, missEpochs)
 			if err != nil {
 				return nil, err
 			}
 			for id, det := range fetched {
-				if len(det.Tags) == 0 && len(det.ItemSummary.Tags) > 0 {
-					det.Tags = det.ItemSummary.Tags
-				} else if len(det.ItemSummary.Tags) == 0 && len(det.Tags) > 0 {
-					det.ItemSummary.Tags = det.Tags
-				}
-				canonical := cloneItemDetail(&det)
-				canonical.UserState = UserItemSummary{}
-				if s.detailCache != nil {
-					s.detailCache.SetImmutableIfEpoch(canonical, missEpochs[id])
-				}
-				raw[id] = cloneItemDetail(canonical)
+				raw[id] = det
 			}
 		} else {
 			for _, id := range misses {

@@ -18,10 +18,10 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
-	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -437,6 +437,7 @@ func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 	defer pool.Close(ctx)
 
 	runDirect := func(label string, startMS int64, streamKey string) {
+		startSeg := int(startMS / 4000)
 		p := helperwire.JobStartPayload{
 			JobID:            label,
 			StreamKey:        streamKey,
@@ -444,6 +445,7 @@ func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 			InputMode:        "local_file",
 			InputURL:         filepath.Join(fixDir, "h264_1080p_60s.mp4"),
 			StartMS:          startMS,
+			StartSegment:     startSeg,
 			DurationMS:       0,
 			GridDurationMS:   4000,
 			ChunkDurationMS:  500,
@@ -467,27 +469,39 @@ func TestStep4RustStatefulVODAndSeekE2E(t *testing.T) {
 		t0 := time.Now()
 		var initMS, firstMoofMS float64
 		var firstBytes int
-		startSeg := int(startMS / 4000)
 		jobCtx, cancelJob := context.WithCancel(ctx)
 		defer cancelJob()
 		err := pool.RunJob(jobCtx, p, nil, func(r io.Reader) (bool, error) {
-			splitter := stream.NewStreamSplitter(r)
-			if _, ierr := splitter.ReadInit(); ierr != nil {
-				return false, ierr
+			fr := mediaframe.NewReader(r)
+			var gotInit bool
+			for {
+				f, ferr := fr.ReadFrame()
+				if ferr != nil {
+					if errors.Is(ferr, io.EOF) {
+						return false, fmt.Errorf("unexpected EOF before first CMAF part (gotInit=%v)", gotInit)
+					}
+					return false, ferr
+				}
+				switch f.Header.Type {
+				case mediaframe.TypeHeartbeat, mediaframe.TypeSegDone:
+					continue
+				case mediaframe.TypeInit:
+					gotInit = true
+					initMS = float64(time.Since(t0).Microseconds()) / 1000.0
+				case mediaframe.TypePart:
+					firstMoofMS = float64(time.Since(t0).Microseconds()) / 1000.0
+					firstBytes = len(f.Payload)
+					if verr := verifyStep4CMAFSegment(f.Payload, startMS); verr != nil {
+						return true, verr
+					}
+					cancelJob()
+					return true, nil
+				case mediaframe.TypeError:
+					return false, fmt.Errorf("helper mediaframe error: %s", string(f.Payload))
+				case mediaframe.TypeEOS:
+					return false, fmt.Errorf("unexpected EOS before first CMAF part (gotInit=%v)", gotInit)
+				}
 			}
-			initMS = float64(time.Since(t0).Microseconds()) / 1000.0
-			chunker := stream.NewSegmentChunker(splitter, startSeg, 4000, true)
-			ch, ferr := chunker.NextChunk()
-			if ferr != nil && !errors.Is(ferr, io.EOF) {
-				return false, ferr
-			}
-			firstMoofMS = float64(time.Since(t0).Microseconds()) / 1000.0
-			firstBytes = len(ch.Data)
-			if err := verifyStep4CMAFSegment(ch.Data, startMS); err != nil {
-				return true, err
-			}
-			cancelJob()
-			return true, nil
 		})
 		if err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatalf("direct %s: %v", label, err)
