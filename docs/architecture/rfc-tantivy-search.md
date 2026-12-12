@@ -1,6 +1,6 @@
 # RFC: Embedded Node-Local Tantivy Search & Facet Offload (Route B)
 
-- **Status**: Draft
+- **Status**: Implemented (`main`)
 - **Date**: 2026-12-12
 - **Scope**: `internal/core/catalog`, `cmd/goby-search` (or resident Rust search lane), PostgreSQL 17 Schema Cleanup
 - **Related**:

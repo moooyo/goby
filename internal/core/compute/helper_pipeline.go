@@ -27,8 +27,10 @@ type HelperPayloadInput struct {
 	InputURL         string
 	DemuxInputFormat string
 	StartMS          int64
+	StartSegment     int
 	GridDurationMS   int64
 	UseAudioSchedule bool
+	AudioSchedule    []cmaf.SegmentSpec
 	WindowSpec       *ffmpeg.WindowTranscodeSpec
 	AudioSpec        *ffmpeg.AudioTranscodeSpec
 }
@@ -45,9 +47,15 @@ func BuildHelperPayload(
 		gridMS = defaultHelperGridMS
 	}
 
-	framing := helperwire.FramingMediaFrameV1
-	if in.UseAudioSchedule {
-		framing = helperwire.FramingRawFMP4
+	var wireSchedule []helperwire.SegmentWindow
+	if len(in.AudioSchedule) > 0 {
+		wireSchedule = make([]helperwire.SegmentWindow, len(in.AudioSchedule))
+		for i, seg := range in.AudioSchedule {
+			wireSchedule[i] = helperwire.SegmentWindow{
+				StartMS: seg.StartMS,
+				EndMS:   seg.EndMS,
+			}
+		}
 	}
 
 	payload = helperwire.JobStartPayload{
@@ -59,7 +67,9 @@ func BuildHelperPayload(
 		VideoStreamIndex:        -1,
 		AudioStreamIndex:        -1,
 		VAAPIVulkanReverseHWMap: defaultHW.Filters.VAAPIVulkanReverseHWMap,
-		OutputFraming:           framing,
+		OutputFraming:           helperwire.FramingMediaFrameV1,
+		StartSegment:            max(0, in.StartSegment),
+		SegmentSchedule:         wireSchedule,
 	}
 
 	switch in.Mode {
@@ -266,16 +276,13 @@ func ConsumeCMAFStream(
 
 // ConsumeHelperOutput consumes output from goby-gpu-helper, automatically
 // taking the zero-reparse 32-byte mediaframe.v1 fast path whenever the stream
-// begins with the "GF" magic header and falling back to ConsumeCMAFStream for
-// variable-schedule hybrid audio alignment or raw fMP4 streams.
+// begins with the "GF" magic header (including Rust-aligned hybrid audio
+// schedules), and falling back to ConsumeCMAFStream only for raw fMP4 streams.
 func ConsumeHelperOutput(
 	r io.Reader,
 	opts CMAFConsumeOptions,
 	emit func(segIndex int, data []byte, isFinal bool) error,
 ) (windowReached bool, err error) {
-	if len(opts.AudioSchedule) > 0 {
-		return ConsumeCMAFStream(r, opts, emit)
-	}
 	br := bufio.NewReaderSize(r, 64<<10)
 	magic, perr := br.Peek(2)
 	if perr != nil {

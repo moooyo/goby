@@ -134,6 +134,14 @@ type ReadyPayload struct {
 	SupportedJobs []string `json:"supported_jobs,omitempty"`
 }
 
+// SegmentWindow describes one variable-duration target segment boundary [StartMS, EndMS)
+// used by Tier 2 Demuxed Hybrid audio transcode to align audio fragments directly onto
+// Tier 1 natural-GOP video keyframes inside goby-gpu-helper.
+type SegmentWindow struct {
+	StartMS int64 `json:"start_ms"`
+	EndMS   int64 `json:"end_ms"`
+}
+
 // JobStartPayload describes one windowed CMAF transcode request executed on a warm helper.
 type JobStartPayload struct {
 	JobID                   string `json:"job_id"`
@@ -179,6 +187,11 @@ type JobStartPayload struct {
 	OutputFraming string `json:"output_framing,omitempty"`
 	// StreamEpoch is stamped into mediaframe.v1 headers for seek race immunity.
 	StreamEpoch uint32 `json:"stream_epoch,omitempty"`
+	// StartSegment is the starting logical segment index for this job window.
+	StartSegment int `json:"start_segment,omitempty"`
+	// SegmentSchedule carries explicit variable-duration [StartMS, EndMS) slots
+	// for Tier 2 Demuxed Hybrid audio alignment inside goby-gpu-helper.
+	SegmentSchedule []SegmentWindow `json:"segment_schedule,omitempty"`
 }
 
 const (

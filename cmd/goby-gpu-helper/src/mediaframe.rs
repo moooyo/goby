@@ -75,12 +75,14 @@ impl Header {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct MediaFrameConfig {
     pub stream_epoch: u32,
     pub grid_duration_ms: i64,
     pub anchor_start_ms: i64,
     pub start_sequence: u32,
+    pub start_segment: u32,
+    pub schedule: Vec<crate::wire::SegmentWindow>,
     pub track_flags: u8, // FLAG_VIDEO or FLAG_AUDIO
 }
 
@@ -119,6 +121,14 @@ pub struct MediaFrameMuxSink {
 
 impl MediaFrameMuxSink {
     pub fn new(cfg: MediaFrameConfig) -> Self {
+        let anchor_ms = if cfg.anchor_start_ms > 0 {
+            cfg.anchor_start_ms
+        } else if let Some(first) = cfg.schedule.first() {
+            first.start_ms.max(0)
+        } else {
+            0
+        };
+        let next_seq = cfg.start_sequence.max(1);
         Self {
             cfg,
             buf: Vec::with_capacity(64 * 1024),
@@ -127,10 +137,10 @@ impl MediaFrameMuxSink {
             pending_moof: None,
             timescale: 90_000,
             default_sample_duration: 0,
-            anchor_us: cfg.anchor_start_ms.max(0) * 1000,
+            anchor_us: anchor_ms * 1000,
             rebase_decided: false,
             rebase_delta_ticks: 0,
-            next_seq: cfg.start_sequence.max(1),
+            next_seq,
             current_seg: None,
             current_seg_start_us: 0,
             current_seg_dur_us: 0,
@@ -138,6 +148,21 @@ impl MediaFrameMuxSink {
             pending_part: None,
             finished: false,
         }
+    }
+
+    fn resolve_seg_index(&self, start_us: i64) -> u32 {
+        if !self.cfg.schedule.is_empty() {
+            for (i, slot) in self.cfg.schedule.iter().enumerate() {
+                let end_us = slot.end_ms.saturating_mul(1000);
+                // Match the first schedule slot whose end boundary exceeds this fragment's start
+                // (with a tiny 2ms tolerance for AAC/Opus frame rounding near boundaries).
+                if start_us < end_us.saturating_sub(2_000) || i + 1 == self.cfg.schedule.len() {
+                    return self.cfg.start_segment.saturating_add(i as u32);
+                }
+            }
+        }
+        let grid_us = self.cfg.grid_duration_ms.max(1000) * 1000;
+        (start_us.max(0) / grid_us) as u32
     }
 
     /// Feeds raw fMP4 bytes from libavformat and writes completed mediaframe.v1
@@ -261,8 +286,7 @@ impl MediaFrameMuxSink {
                             raw_us
                         };
 
-                        let grid_us = self.cfg.grid_duration_ms.max(1000) * 1000;
-                        let seg_index = (start_us.max(0) / grid_us) as u32;
+                        let seg_index = self.resolve_seg_index(start_us);
 
                         let mut payload = Vec::with_capacity(moof.len() + box_bytes.len());
                         payload.extend_from_slice(&moof);
@@ -700,6 +724,8 @@ mod tests {
             grid_duration_ms: 4000,
             anchor_start_ms: 0,
             start_sequence: 1,
+            start_segment: 0,
+            schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
         let mut wire = Vec::new();
@@ -763,6 +789,8 @@ mod tests {
             grid_duration_ms: 4000,
             anchor_start_ms: 24_000,
             start_sequence: 7,
+            start_segment: 6,
+            schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
         let mut wire = Vec::new();
@@ -800,5 +828,65 @@ mod tests {
             7
         );
         assert!(me > ms);
+    }
+
+    #[test]
+    fn mux_sink_aligns_variable_hybrid_audio_schedule() {
+        let mut mdhd_body = vec![0u8; 16];
+        mdhd_body[12..16].copy_from_slice(&48_000u32.to_be_bytes());
+        let mdhd = make_box(b"mdhd", &mdhd_body);
+        let mdia = make_box(b"mdia", &mdhd);
+        let trak = make_box(b"trak", &mdia);
+        let ftyp = make_box(b"ftyp", b"iso5");
+        let moov = make_box(b"moov", &trak);
+
+        // Variable MKV keyframe schedule starting at segment 10:
+        // slot 0 -> [40_000, 43_200), slot 1 -> [43_200, 47_900), slot 2 -> [47_900, 50_500)
+        let schedule = vec![
+            crate::wire::SegmentWindow { start_ms: 40_000, end_ms: 43_200 },
+            crate::wire::SegmentWindow { start_ms: 43_200, end_ms: 47_900 },
+            crate::wire::SegmentWindow { start_ms: 47_900, end_ms: 50_500 },
+        ];
+
+        // Encoder starts at tfdt=0; sink rebases to 40_000ms and maps to segs 10, 11, 12.
+        let moof0 = make_moof(0, 3_200 * 48, true);
+        let mdat0 = make_box(b"mdat", b"aud0");
+        let moof1 = make_moof(3_200 * 48, 4_700 * 48, true);
+        let mdat1 = make_box(b"mdat", b"aud1");
+        let moof2 = make_moof(7_900 * 48, 2_600 * 48, true);
+        let mdat2 = make_box(b"mdat", b"aud2");
+
+        let mut sink = MediaFrameMuxSink::new(MediaFrameConfig {
+            stream_epoch: 12,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 40_000,
+            start_sequence: 11,
+            start_segment: 10,
+            schedule,
+            track_flags: FLAG_AUDIO,
+        });
+        let mut wire = Vec::new();
+        for chunk in [&ftyp, &moov, &moof0, &mdat0, &moof1, &mdat1, &moof2, &mdat2] {
+            sink.push_bytes(chunk, &mut wire).unwrap();
+        }
+        sink.finish(&mut wire).unwrap();
+
+        let mut off = 0usize;
+        let mut part_segs = Vec::new();
+        let mut part_flags = Vec::new();
+        while off < wire.len() {
+            let hdr = &wire[off..off + HEADER_SIZE];
+            let ftype = hdr[2] & 0x0F;
+            let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+            if ftype == TYPE_PART {
+                part_segs.push(u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]));
+                part_flags.push(hdr[3]);
+            }
+            off += HEADER_SIZE + plen;
+        }
+        assert_eq!(part_segs, vec![10, 11, 12]);
+        for fl in part_flags {
+            assert_ne!(fl & (FLAG_AUDIO | FLAG_FINAL_PART), 0);
+        }
     }
 }

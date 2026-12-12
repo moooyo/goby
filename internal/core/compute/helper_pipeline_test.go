@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -12,9 +13,10 @@ import (
 
 func TestBuildHelperPayloadDefaultsToMediaFrameV1(t *testing.T) {
 	winPayload, _, _, err := BuildHelperPayload(HelperPayloadInput{
-		JobID:     "j1",
-		Mode:      ModeWindowCMAF,
-		InputMode: "local_file",
+		JobID:        "j1",
+		Mode:         ModeWindowCMAF,
+		InputMode:    "local_file",
+		StartSegment: 3,
 		WindowSpec: &ffmpeg.WindowTranscodeSpec{
 			Input:        "/tmp/movie.mkv",
 			VideoCodec:   "h264",
@@ -25,15 +27,20 @@ func TestBuildHelperPayloadDefaultsToMediaFrameV1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildHelperPayload(window): %v", err)
 	}
-	if winPayload.OutputFraming != helperwire.FramingMediaFrameV1 {
-		t.Fatalf("window OutputFraming = %q, want %q", winPayload.OutputFraming, helperwire.FramingMediaFrameV1)
+	if winPayload.OutputFraming != helperwire.FramingMediaFrameV1 || winPayload.StartSegment != 3 {
+		t.Fatalf("window payload = %+v", winPayload)
 	}
 
 	audSchedulePayload, _, _, err := BuildHelperPayload(HelperPayloadInput{
 		JobID:            "j2",
 		Mode:             ModeAudioCMAF,
 		InputMode:        "local_file",
+		StartSegment:     10,
 		UseAudioSchedule: true,
+		AudioSchedule: []cmaf.SegmentSpec{
+			{StartMS: 40_000, EndMS: 43_200},
+			{StartMS: 43_200, EndMS: 47_900},
+		},
 		AudioSpec: &ffmpeg.AudioTranscodeSpec{
 			Input:      "/tmp/movie.mkv",
 			AudioCodec: "aac",
@@ -42,8 +49,11 @@ func TestBuildHelperPayloadDefaultsToMediaFrameV1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildHelperPayload(audio schedule): %v", err)
 	}
-	if audSchedulePayload.OutputFraming != helperwire.FramingRawFMP4 {
-		t.Fatalf("audio schedule OutputFraming = %q, want %q", audSchedulePayload.OutputFraming, helperwire.FramingRawFMP4)
+	if audSchedulePayload.OutputFraming != helperwire.FramingMediaFrameV1 {
+		t.Fatalf("audio schedule OutputFraming = %q, want %q", audSchedulePayload.OutputFraming, helperwire.FramingMediaFrameV1)
+	}
+	if audSchedulePayload.StartSegment != 10 || len(audSchedulePayload.SegmentSchedule) != 2 || audSchedulePayload.SegmentSchedule[1].EndMS != 47_900 {
+		t.Fatalf("audio schedule fields = startSeg:%d schedule:%+v", audSchedulePayload.StartSegment, audSchedulePayload.SegmentSchedule)
 	}
 }
 

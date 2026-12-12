@@ -200,7 +200,7 @@ ON CONFLICT DO NOTHING;
 ANALYZE;
 SELECT
   (SELECT COUNT(*) FROM catalog_items) AS items,
-  (SELECT COUNT(*) FROM catalog_item_cjk_bigrams) AS cjk_postings,
+  (SELECT COALESCE(MAX(search_seq), 0) FROM catalog_items) AS max_search_seq,
   (SELECT COUNT(*) FROM user_item_state) AS playstates;
 SQL
 

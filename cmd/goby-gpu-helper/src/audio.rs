@@ -40,6 +40,9 @@ pub struct AudioPipe {
     enc_last_internal_pts: i64,
     enc_drained: bool,
     neg_ts_shift: i64,
+    schedule_end_ms: Vec<i64>,
+    schedule_slot: usize,
+    slot_has_pkt: bool,
 }
 
 impl AudioPipe {
@@ -72,7 +75,16 @@ impl AudioPipe {
             enc_last_internal_pts: 0,
             enc_drained: false,
             neg_ts_shift: 0,
+            schedule_end_ms: Vec::new(),
+            schedule_slot: 0,
+            slot_has_pkt: false,
         }
+    }
+
+    pub fn set_segment_schedule(&mut self, schedule: &[crate::wire::SegmentWindow]) {
+        self.schedule_end_ms = schedule.iter().map(|s| s.end_ms).collect();
+        self.schedule_slot = 0;
+        self.slot_has_pkt = false;
     }
 
     /// Returns true if this `AudioPipe` can be reused across an in-place seek
@@ -492,7 +504,8 @@ impl AudioPipe {
         };
         let nopts = av_nopts();
         unsafe {
-            ffi::av_packet_rescale_ts(pkt, src_tb, (*self.out_stream).time_base);
+            let dst_tb = (*self.out_stream).time_base;
+            ffi::av_packet_rescale_ts(pkt, src_tb, dst_tb);
             let min_ts = if (*pkt).dts != nopts {
                 (*pkt).dts
             } else {
@@ -509,10 +522,55 @@ impl AudioPipe {
                     (*pkt).dts += self.neg_ts_shift;
                 }
             }
+
+            let mut pkt_end_ms = 0i64;
+            let has_sched = !self.schedule_end_ms.is_empty();
+            if has_sched {
+                let dts_val = if (*pkt).dts != nopts {
+                    (*pkt).dts
+                } else if (*pkt).pts != nopts {
+                    (*pkt).pts
+                } else {
+                    0
+                };
+                let dur_val = (*pkt).duration.max(0);
+                let pkt_dts_ms = ffi::av_rescale_q(dts_val, dst_tb, rational(1, 1000));
+                pkt_end_ms = ffi::av_rescale_q(dts_val + dur_val, dst_tb, rational(1, 1000));
+                while self.slot_has_pkt
+                    && self.schedule_slot + 1 < self.schedule_end_ms.len()
+                    && pkt_dts_ms >= self.schedule_end_ms[self.schedule_slot]
+                {
+                    let ferr = ffi::av_write_frame(ofmt, ptr::null_mut());
+                    if ferr < 0 {
+                        ffi::av_packet_unref(pkt);
+                        return ferr;
+                    }
+                    self.schedule_slot += 1;
+                    self.slot_has_pkt = false;
+                }
+            }
+
             (*pkt).stream_index = (*self.out_stream).index;
             let err = ffi::av_interleaved_write_frame(ofmt, pkt);
             ffi::av_packet_unref(pkt);
-            err
+            if err < 0 {
+                return err;
+            }
+
+            if has_sched {
+                self.slot_has_pkt = true;
+                if self.schedule_slot + 1 < self.schedule_end_ms.len()
+                    && pkt_end_ms >= self.schedule_end_ms[self.schedule_slot]
+                {
+                    let ferr = ffi::av_write_frame(ofmt, ptr::null_mut());
+                    if ferr < 0 {
+                        return ferr;
+                    }
+                    self.schedule_slot += 1;
+                    self.slot_has_pkt = false;
+                }
+            }
+            0
         }
     }
 
@@ -1138,12 +1196,26 @@ pub fn run_audio_cmaf(
         } else {
             4000
         };
-        let start_seq = ((job.start_ms.max(0) / grid_ms) as u32).saturating_add(1);
+        let anchor_ms = if job.start_ms > 0 {
+            job.start_ms
+        } else if let Some(first) = job.segment_schedule.first() {
+            first.start_ms.max(0)
+        } else {
+            0
+        };
+        let start_seg = if job.start_segment >= 0 {
+            job.start_segment as u32
+        } else {
+            (anchor_ms.max(0) / grid_ms) as u32
+        };
+        let start_seq = start_seg.saturating_add(1);
         Some(crate::mediaframe::MediaFrameConfig {
             stream_epoch: job.stream_epoch,
             grid_duration_ms: grid_ms,
-            anchor_start_ms: job.start_ms,
+            anchor_start_ms: anchor_ms,
             start_sequence: start_seq,
+            start_segment: start_seg,
+            schedule: job.segment_schedule.clone(),
             track_flags: crate::mediaframe::FLAG_AUDIO,
         })
     } else {
@@ -1215,17 +1287,25 @@ pub fn run_audio_cmaf(
         target_start_us = base_us + job.pre_roll_ms * 1000;
     }
 
-    let frag_ms = if job.grid_duration_ms > 0 {
-        job.grid_duration_ms
-    } else {
-        4000
-    };
     let mut mux_opts = AvDict::new();
-    mux_opts.set(
-        "movflags",
-        "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont",
-    );
-    mux_opts.set("frag_duration", &(frag_ms * 1000).to_string());
+    if !job.segment_schedule.is_empty() {
+        ap.set_segment_schedule(&job.segment_schedule);
+        mux_opts.set(
+            "movflags",
+            "frag_custom+empty_moov+delay_moov+default_base_moof+frag_discont",
+        );
+    } else {
+        let frag_ms = if job.grid_duration_ms > 0 {
+            job.grid_duration_ms
+        } else {
+            4000
+        };
+        mux_opts.set(
+            "movflags",
+            "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont",
+        );
+        mux_opts.set("frag_duration", &(frag_ms * 1000).to_string());
+    }
     let err = unsafe { ffi::avformat_write_header(ofmt.as_mut_ptr(), mux_opts.as_mut_ptr_ptr()) };
     drop(mux_opts);
     if err < 0 {

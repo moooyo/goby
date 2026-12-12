@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
@@ -216,6 +217,10 @@ func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq Segm
 		return r.runFallback(ctx, rawReq, emitChunk)
 	}
 
+	var audioSchedule []cmaf.SegmentSpec
+	if useAudioSchedule {
+		audioSchedule = req.SegmentSchedule[startSeg:]
+	}
 	payload, durMS, chunked, err := BuildHelperPayload(HelperPayloadInput{
 		JobID:            fmt.Sprintf("helper-s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
 		StreamKey:        StreamKeyForRequest(req),
@@ -224,8 +229,10 @@ func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq Segm
 		InputURL:         inputURL,
 		DemuxInputFormat: req.DemuxInputFormat,
 		StartMS:          startMS,
+		StartSegment:     startSeg,
 		GridDurationMS:   gridMS,
 		UseAudioSchedule: useAudioSchedule,
+		AudioSchedule:    audioSchedule,
 		WindowSpec:       winSpec,
 		AudioSpec:        audSpec,
 	}, r.Hardware)

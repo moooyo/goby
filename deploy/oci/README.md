@@ -36,7 +36,7 @@ docker compose --env-file deploy/oci/.env \
 - `deploy/oci/Caddyfile.example` routes `/api/v1`, `/media/v1`, `/emby`, `/embywebsocket`, and `/healthz` on `GOBY_PUBLIC_DOMAIN` to `goby` replicas while isolating `/admin/v1` and `goby-admin` to `GOBY_ADMIN_DOMAIN`.
 - `deploy/oci/compose.ha-proxy.override.yaml` runs `caddy:2-alpine` rootless (`10001:10001`, read-only rootfs, `cap_drop: [ALL]`) on container ports `8080`/`8443` mapped to host ports `80`/`443` (TCP + UDP/HTTP3).
 - For shared multi-replica media storage, configure `GOBY_S3_ENDPOINT` / `GOBY_S3_BUCKET` (S3/MinIO BlobStore CAS + L2 SegmentStore) and `GOBY_PEER_URLS` with unique per-replica `GOBY_INTERNAL_URL` addresses for LAN Peer-Fetch.
-- Set `GOBY_TRANSCODE_GRID_MS=2000` (default) for low-TTFS deterministic CMAF transcode windows (`1000`–`10000` ms supported), `GOBY_LOG_LEVEL=info` (`debug|info|warn|error`), and optional `GOBY_TMDB_API_KEY` for built-in online metadata scraping.
+- Set `GOBY_TRANSCODE_GRID_MS=4000` (default) for deterministic CMAF transcode windows (`1000`–`10000` ms supported; sub-second first chunks stream progressively over `/media/v1/assets/{assetId}/stream` `mediaframe.v1` and LL-HLS), `GOBY_SEARCH_BACKEND=tantivy` (default) for node-local embedded Rust Tantivy search (`GOBY_SEARCH_INDEX_DIR=/var/lib/goby/search-index`), `GOBY_LOG_LEVEL=info` (`debug|info|warn|error`), and optional `GOBY_TMDB_API_KEY` for built-in online metadata scraping.
 
 ## GPU Hardware Transcode Overrides (AMD / Intel QSV / NVIDIA NVENC)
 

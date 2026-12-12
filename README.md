@@ -1,11 +1,13 @@
 # Goby
 
-Goby is a high-performance, protocol-neutral Linux media server built around three single-responsibility planes — a `CGO_ENABLED=0` Go control and zero-copy delivery plane, a unified memory-safe Rust resident media compute plane (`goby-media-engine`), and PostgreSQL 17 + content-addressed object storage — featuring first-class Native (`/api/v1`, `/admin/v1`, `/media/v1`) and Emby playback compatibility, pure-Go CMAF/fMP4 and MPEG-TS media kernels, and standalone React frontends (`web/player` and `web/admin`).
+Goby is a high-performance, protocol-neutral Linux media server built around three single-responsibility planes — a `CGO_ENABLED=0` Go control and zero-copy delivery plane, resident memory-safe Rust compute (`goby-gpu-helper`) and search (`goby-search` / Tantivy) processes, and PostgreSQL 17 + content-addressed object storage — featuring first-class Native (`/api/v1`, `/admin/v1`, `/media/v1` including `mediaframe.v1` native MSE / Safari `ManagedMediaSource` streaming) and Emby playback compatibility, pure-Go CMAF/fMP4 and MPEG-TS media kernels, and standalone React frontends (`web/player` and `web/admin`).
 
 ## Architecture
 
 - [Clean-Room Architecture Specification (RFC v2.0)](docs/architecture/clean-room-architecture-rfc.md)
-- [Clean-Room PostgreSQL 17 & FFmpeg Scale Benchmarks](docs/benchmarks/clean-room-scale-benchmark.md)
+- [Unified 32-Byte Media Framing Protocol (`mediaframe.v1`)](docs/architecture/rfc-mediaframe-v1.md)
+- [Embedded Node-Local Rust Tantivy Search & Facet Offload](docs/architecture/rfc-tantivy-search.md)
+- [Clean-Room PostgreSQL 17 & Scale Benchmarks](docs/benchmarks/clean-room-scale-benchmark.md)
 - [Native API v1 & MediaPlane v1 OpenAPI](docs/api/v1-openapi.yaml)
 - [Admin API v1 OpenAPI](docs/api/admin-v1-openapi.yaml)
 

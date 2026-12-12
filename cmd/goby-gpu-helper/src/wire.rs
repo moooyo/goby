@@ -210,6 +210,18 @@ pub struct JobStartPayload {
     pub output_framing: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stream_epoch: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub start_segment: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub segment_schedule: Vec<SegmentWindow>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub struct SegmentWindow {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub start_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub end_ms: i64,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -1851,12 +1851,19 @@ pub fn run_window_cmaf(
         } else {
             4000
         };
-        let start_seq = ((job.start_ms.max(0) / grid_ms) as u32).saturating_add(1);
+        let start_seg = if job.start_segment >= 0 {
+            job.start_segment as u32
+        } else {
+            (job.start_ms.max(0) / grid_ms) as u32
+        };
+        let start_seq = start_seg.saturating_add(1);
         Some(crate::mediaframe::MediaFrameConfig {
             stream_epoch: job.stream_epoch,
             grid_duration_ms: grid_ms,
             anchor_start_ms: job.start_ms,
             start_sequence: start_seq,
+            start_segment: start_seg,
+            schedule: Vec::new(),
             track_flags: crate::mediaframe::FLAG_VIDEO,
         })
     } else {

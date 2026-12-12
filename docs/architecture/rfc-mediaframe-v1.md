@@ -1,6 +1,6 @@
 # RFC: `mediaframe.v1` — Unified 32-Byte Structured Media Frame Protocol
 
-- **Status**: Draft
+- **Status**: Implemented (`main`)
 - **Date**: 2026-12-12
 - **Scope**: `goby-media-engine` (Rust) <-> `goby` / `goby-worker` (Go) <-> `web/player` (Native MSE / ManagedMediaSource) + HLS/MPEG-TS Compat Output
 - **Related**: [Clean-Room Architecture Specification (RFC v2.0)](clean-room-architecture-rfc.md)

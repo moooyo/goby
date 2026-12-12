@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
@@ -178,6 +179,13 @@ func buildHelperJobStartPayload(job workerwire.WindowJobHeader, hw ffmpeg.Hardwa
 	if job.Mode == modeAudioCMAF && job.AudioSpec != nil && job.AudioSpec.StartMS == 0 && len(job.SegmentSchedule) > 0 && job.SegmentSchedule[0].StartMS > 0 {
 		startMS = job.SegmentSchedule[0].StartMS
 	}
+	var audioSchedule []cmaf.SegmentSpec
+	if job.Mode == modeAudioCMAF && len(job.SegmentSchedule) > 0 {
+		audioSchedule = make([]cmaf.SegmentSpec, len(job.SegmentSchedule))
+		for i, sw := range job.SegmentSchedule {
+			audioSchedule[i] = cmaf.SegmentSpec{StartMS: sw.StartMS, EndMS: sw.EndMS}
+		}
+	}
 	payload, _, _, err := compute.BuildHelperPayload(compute.HelperPayloadInput{
 		JobID:            job.JobID,
 		StreamKey:        job.StreamKey,
@@ -186,8 +194,10 @@ func buildHelperJobStartPayload(job workerwire.WindowJobHeader, hw ffmpeg.Hardwa
 		InputURL:         inputURL,
 		DemuxInputFormat: job.DemuxInputFormat,
 		StartMS:          startMS,
+		StartSegment:     job.StartSegment,
 		GridDurationMS:   defaultGridDurationMS,
-		UseAudioSchedule: job.Mode == modeAudioCMAF && len(job.SegmentSchedule) > 0,
+		UseAudioSchedule: len(audioSchedule) > 0,
+		AudioSchedule:    audioSchedule,
 		WindowSpec:       job.WindowSpec,
 		AudioSpec:        job.AudioSpec,
 	}, hw)
