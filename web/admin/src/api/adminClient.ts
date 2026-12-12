@@ -214,6 +214,24 @@ export class AdminClient {
     this.bearerCredential = null;
   }
 
+  getEventsWebSocketUrl(locationOrigin?: string): string | null {
+    if (!this.bearerCredential) {
+      return null;
+    }
+    const origin =
+      this.baseUrl ||
+      locationOrigin ||
+      (typeof location !== 'undefined' && location.origin ? location.origin : '');
+    if (!origin) {
+      return null;
+    }
+    const wsOrigin = origin
+      .replace(/^https:\/\//i, 'wss://')
+      .replace(/^http:\/\//i, 'ws://')
+      .replace(/\/+$/, '');
+    return `${wsOrigin}/api/v1/events?access_token=${encodeURIComponent(this.bearerCredential)}`;
+  }
+
   async login(
     username: string,
     password: string,

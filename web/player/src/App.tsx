@@ -7,7 +7,14 @@ import {
 } from './lib/api.ts';
 import { RealtimeEventClient } from './lib/events.ts';
 import { parseUserPrefs, toUiPrefsPatch, type UserPlaybackPrefs } from './lib/preferences.ts';
+import {
+  appendToQueue,
+  EMPTY_AUDIO_QUEUE,
+  setQueueAndPlay,
+  type AudioQueueState,
+} from './lib/audioQueue.ts';
 import { Icon } from './components/Icons';
+import { MusicPlayerBar } from './components/MusicPlayerBar';
 import { LoginPage } from './pages/LoginPage';
 import { HomePage } from './pages/HomePage';
 import { LibraryPage } from './pages/LibraryPage';
@@ -115,6 +122,7 @@ export function App() {
   const [views, setViews] = useState<LibraryView[]>([]);
   const [revision, setRevision] = useState(0);
   const [toast, setToast] = useState('');
+  const [audioQueue, setAudioQueue] = useState<AudioQueueState>(EMPTY_AUDIO_QUEUE);
   const routePageRef = useRef<Route['page']>(route.page);
   routePageRef.current = route.page;
 
@@ -300,6 +308,7 @@ export function App() {
     } finally {
       setSession(null);
       setViews([]);
+      setAudioQueue(EMPTY_AUDIO_QUEUE);
       setRoute({ page: 'home' });
       history.replaceState({}, '', '#/home');
     }
@@ -319,15 +328,35 @@ export function App() {
     [navigate],
   );
 
+  const playTracks = useCallback(
+    (tracks: readonly ItemSummary[], startIndex = 0) => {
+      if (tracks.length === 0) return;
+      setAudioQueue((prev) => setQueueAndPlay(prev, tracks, startIndex));
+    },
+    [],
+  );
+
+  const enqueueTrack = useCallback(
+    (track: ItemSummary) => {
+      setAudioQueue((prev) => appendToQueue(prev, [track]));
+      notify(`Queued "${track.title}".`);
+    },
+    [notify],
+  );
+
   const playSummary = useCallback(
     (item: ItemSummary, restart = false) => {
+      if (item.kind === 'track') {
+        playTracks([item], 0);
+        return;
+      }
       if (item.kind === 'series' || item.kind === 'season' || item.kind === 'album') {
         navigate({ page: 'item', id: item.id });
         return;
       }
       navigate({ page: 'play', id: item.id, restart });
     },
-    [navigate],
+    [navigate, playTracks],
   );
 
   const playById = useCallback(
@@ -452,7 +481,11 @@ export function App() {
         </header>
       )}
 
-      <main className={`app-main ${route.page === 'play' ? 'app-main--player' : ''}`}>
+      <main
+        className={`app-main ${route.page === 'play' ? 'app-main--player' : ''} ${
+          audioQueue.items.length > 0 && route.page !== 'play' ? 'app-main--has-music-bar' : ''
+        }`}
+      >
         {route.page === 'home' && (
           <HomePage
             revision={revision}
@@ -492,9 +525,12 @@ export function App() {
             itemId={route.id}
             revision={revision}
             allowDownload={Boolean(session.user.allow_download)}
+            isAdmin={session.user.role === 'admin'}
             onBack={goBack}
             onOpenItem={openItem}
             onPlayItem={playById}
+            onPlayTracks={playTracks}
+            onEnqueueTrack={enqueueTrack}
             onStateChanged={bumpRevision}
             onNotify={notify}
           />
@@ -523,6 +559,16 @@ export function App() {
           />
         )}
       </main>
+
+      <MusicPlayerBar
+        queue={audioQueue}
+        suspended={route.page === 'play'}
+        onChangeQueue={setAudioQueue}
+        onClearQueue={() => setAudioQueue(EMPTY_AUDIO_QUEUE)}
+        onOpenItem={openItem}
+        onStateChanged={bumpRevision}
+        onNotify={notify}
+      />
 
       {toast && (
         <div className="toast" role="status">

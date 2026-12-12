@@ -43,6 +43,8 @@ import type {
   SubtitleDelivery,
   SubtitleTrackDTO,
   UpdatePreferencesRequest,
+  UploadExternalSubtitleRequest,
+  UpsertMarkerRequest,
   UserItemSummary,
   UserSessionItem,
   UserSessionsResponse,
@@ -90,6 +92,8 @@ export type {
   SubtitleDelivery,
   SubtitleTrackDTO,
   UpdatePreferencesRequest,
+  UploadExternalSubtitleRequest,
+  UpsertMarkerRequest,
   UserItemSummary,
   UserSessionItem,
   UserSessionsResponse,
@@ -410,6 +414,31 @@ export class PlayerApiClient {
     signal?: AbortSignal,
   ): Promise<ItemDownloadResponse> {
     return this.sdk.getItemDownloadUrl(itemId, opts, signal);
+  }
+
+  upsertManualMarker(
+    itemId: number,
+    payload: UpsertMarkerRequest,
+    signal?: AbortSignal,
+  ): Promise<MediaMarker> {
+    return this.sdk.upsertManualMarker(itemId, payload, signal);
+  }
+
+  deleteManualMarker(
+    itemId: number,
+    kind: 'intro' | 'credits' | 'recap',
+    assetId?: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return this.sdk.deleteManualMarker(itemId, kind, assetId, signal);
+  }
+
+  uploadExternalSubtitle(
+    itemId: number,
+    payload: UploadExternalSubtitleRequest,
+    signal?: AbortSignal,
+  ): Promise<MediaStream> {
+    return this.sdk.uploadExternalSubtitle(itemId, payload, signal);
   }
 
   private async requestNativeJson<T>(

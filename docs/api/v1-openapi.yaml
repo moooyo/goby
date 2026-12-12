@@ -335,6 +335,89 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+  /api/v1/items/{itemId}/markers:
+    put:
+      operationId: upsertManualMarker
+      summary: Admin-only upsert of a manual intro/credits/recap marker (source=manual, never overwritten by auto-detect)
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertMarkerRequest'
+      responses:
+        '200':
+          description: Saved manual marker
+        '403':
+          description: Administrator privileges required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /api/v1/items/{itemId}/markers/{kind}:
+    delete:
+      operationId: deleteManualMarker
+      summary: Admin-only deletion of intro/credits/recap markers for an item asset
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [intro, credits, recap]
+        - name: asset_id
+          in: query
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: Marker deleted
+        '403':
+          description: Administrator privileges required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /api/v1/items/{itemId}/subtitles:
+    post:
+      operationId: uploadExternalSubtitle
+      summary: Admin-only upload of an external subtitle file (.srt, .vtt, .ass, .ssa, .sup/.pgs) stored in CAS blobs
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadExternalSubtitleRequest'
+      responses:
+        '201':
+          description: External subtitle stream created
+        '403':
+          description: Administrator privileges required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /api/v1/search:
     get:
       operationId: searchCatalog
@@ -1978,7 +2061,7 @@ components:
       properties:
         type:
           type: string
-          enum: [connected, pong, catalog_changed, playstate_changed, session_revoked]
+          enum: [connected, pong, catalog_changed, playstate_changed, session_revoked, live_sessions_changed, workers_changed, jobs_changed]
         timestamp_ms:
           type: integer
           format: int64
@@ -2088,4 +2171,41 @@ components:
         expires_in_ms:
           type: integer
           format: int64
+    UpsertMarkerRequest:
+      type: object
+      required: [kind, start_ms, end_ms]
+      properties:
+        asset_id:
+          type: integer
+          format: int64
+        kind:
+          type: string
+          enum: [intro, credits, recap]
+        start_ms:
+          type: integer
+          format: int64
+        end_ms:
+          type: integer
+          format: int64
+        title:
+          type: string
+    UploadExternalSubtitleRequest:
+      type: object
+      required: [codec, content_base64]
+      properties:
+        asset_id:
+          type: integer
+          format: int64
+        codec:
+          type: string
+        language:
+          type: string
+        title:
+          type: string
+        is_default:
+          type: boolean
+        is_forced:
+          type: boolean
+        content_base64:
+          type: string
 

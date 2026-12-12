@@ -22,6 +22,8 @@ import type {
   PlaybackStopRequest,
   RealtimeEvent,
   UpdatePreferencesRequest,
+  UploadExternalSubtitleRequest,
+  UpsertMarkerRequest,
   User as GeneratedUser,
   UserSessionItem,
   UserSessionsResponse,
@@ -53,6 +55,8 @@ export type {
   PlaybackStopRequest,
   RealtimeEvent,
   UpdatePreferencesRequest,
+  UploadExternalSubtitleRequest,
+  UpsertMarkerRequest,
   UserSessionItem,
   UserSessionsResponse,
   V1OperationId,
@@ -701,6 +705,48 @@ export class GobyNativeClient {
       ? `/api/v1/items/${encodeURIComponent(String(itemId))}/download?${qs}`
       : `/api/v1/items/${encodeURIComponent(String(itemId))}/download`;
     return this.request<ItemDownloadResponse>('GET', path, undefined, { signal });
+  }
+
+  async upsertManualMarker(
+    itemId: number,
+    payload: UpsertMarkerRequest,
+    signal?: AbortSignal,
+  ): Promise<MediaMarker> {
+    return this.request<MediaMarker>(
+      'PUT',
+      `/api/v1/items/${encodeURIComponent(String(itemId))}/markers`,
+      payload,
+      { signal },
+    );
+  }
+
+  async deleteManualMarker(
+    itemId: number,
+    kind: 'intro' | 'credits' | 'recap',
+    assetId?: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const qs =
+      typeof assetId === 'number' && assetId > 0 ? `?asset_id=${encodeURIComponent(String(assetId))}` : '';
+    await this.request<void>(
+      'DELETE',
+      `/api/v1/items/${encodeURIComponent(String(itemId))}/markers/${encodeURIComponent(kind)}${qs}`,
+      undefined,
+      { signal },
+    );
+  }
+
+  async uploadExternalSubtitle(
+    itemId: number,
+    payload: UploadExternalSubtitleRequest,
+    signal?: AbortSignal,
+  ): Promise<MediaStream> {
+    return this.request<MediaStream>(
+      'POST',
+      `/api/v1/items/${encodeURIComponent(String(itemId))}/subtitles`,
+      payload,
+      { signal },
+    );
   }
 
   getEventsWebSocketUrl(locationOrigin?: string): string | null {

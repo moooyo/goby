@@ -9,6 +9,7 @@ import type {
 
 export interface PlaybackPageProps {
   client: AdminClient;
+  realtimeTick?: number;
   onUnauthorized: () => void;
 }
 
@@ -90,7 +91,7 @@ function formatTraceMediaSummary(trace: PlaybackDecisionTrace): string {
   return src || dst || '—';
 }
 
-export function PlaybackPage({ client, onUnauthorized }: PlaybackPageProps) {
+export function PlaybackPage({ client, realtimeTick = 0, onUnauthorized }: PlaybackPageProps) {
   const [streams, setStreams] = useState<ActiveStream[]>([]);
   const [diagnostics, setDiagnostics] = useState<PlaybackDiagnosticsResponse | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -126,7 +127,7 @@ export function PlaybackPage({ client, onUnauthorized }: PlaybackPageProps) {
 
   useEffect(() => {
     void loadPlaybackData();
-  }, [loadPlaybackData]);
+  }, [loadPlaybackData, realtimeTick]);
 
   useEffect(() => {
     if (!autoRefresh) {

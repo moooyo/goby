@@ -907,6 +907,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	loginRLCfg.Now = nowFn
 	loginLimiter := identity.NewLoginRateLimiter(loginRLCfg)
 
+	var mediaCurator apiv1.MediaCurator
+	if deps.Pools != nil && deps.Pools.Foreground != nil {
+		mediaCurator = newPGMediaCurator(deps.Pools.Foreground, blobs, catalogSvc, eventBus)
+	}
+
 	apiV1Handler := apiv1.NewHandler(apiv1.Config{
 		NodeID:                    cfg.NodeID,
 		Identity:                  identitySvc,
@@ -915,6 +920,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Collections:               collectionsSvc,
 		Playstate:                 playstateSvc,
 		MediaPlane:                mediaPlaneSvc,
+		Curator:                   mediaCurator,
 		EventBus:                  eventBus,
 		Workers:                   workers,
 		WorkerAuth:                workerAuth,

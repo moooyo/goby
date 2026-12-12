@@ -8,6 +8,7 @@ import type {
 } from './api/adminClient';
 import gobyIcon from './assets/goby.svg';
 import { Layout } from './components/Layout';
+import { AdminRealtimeClient, type AdminRealtimeStatus } from './lib/events';
 import type { AdminSection } from './router';
 import { formatAdminHash, parseAdminHash } from './router';
 import { LibrariesPage } from './pages/LibrariesPage';
@@ -33,6 +34,11 @@ export function App() {
   const [setupState, setSetupState] = useState<SetupState>('checking');
   const [setupCheckError, setSetupCheckError] = useState<string | null>(null);
   const [setupCheckNonce, setSetupCheckNonce] = useState(0);
+  const [realtimeStatus, setRealtimeStatus] = useState<AdminRealtimeStatus>('disconnected');
+  const [overviewTick, setOverviewTick] = useState(0);
+  const [librariesTick, setLibrariesTick] = useState(0);
+  const [playbackTick, setPlaybackTick] = useState(0);
+  const [workersTick, setWorkersTick] = useState(0);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -137,6 +143,74 @@ export function App() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
+  // Connect live /api/v1/events WebSocket while an admin session is active in memory.
+  useEffect(() => {
+    if (!user || !client.hasSession()) {
+      setRealtimeStatus('disconnected');
+      return;
+    }
+    let debounceTimer: number | null = null;
+    const pending = { overview: false, libraries: false, playback: false, workers: false };
+
+    const scheduleFlush = () => {
+      if (debounceTimer !== null) return;
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        if (pending.overview) {
+          pending.overview = false;
+          setOverviewTick((v) => v + 1);
+        }
+        if (pending.libraries) {
+          pending.libraries = false;
+          setLibrariesTick((v) => v + 1);
+        }
+        if (pending.playback) {
+          pending.playback = false;
+          setPlaybackTick((v) => v + 1);
+        }
+        if (pending.workers) {
+          pending.workers = false;
+          setWorkersTick((v) => v + 1);
+        }
+      }, 300);
+    };
+
+    const rt = new AdminRealtimeClient({
+      getUrl: () => client.getEventsWebSocketUrl(),
+      onStatusChange: setRealtimeStatus,
+      onSessionRevoked: handleUnauthorized,
+      onEvent: (ev) => {
+        switch (ev.type) {
+          case 'catalog_changed':
+          case 'jobs_changed':
+            pending.libraries = true;
+            pending.overview = true;
+            scheduleFlush();
+            break;
+          case 'live_sessions_changed':
+          case 'playstate_changed':
+            pending.playback = true;
+            pending.overview = true;
+            scheduleFlush();
+            break;
+          case 'workers_changed':
+            pending.workers = true;
+            pending.overview = true;
+            scheduleFlush();
+            break;
+        }
+      },
+    });
+    rt.start();
+
+    return () => {
+      rt.stop();
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+    };
+  }, [client, user, handleUnauthorized]);
+
   if (!user || !client.hasSession()) {
     if (setupState === 'checking') {
       return (
@@ -214,6 +288,7 @@ export function App() {
       onSelectSection={handleSelectSection}
       user={user}
       health={health}
+      realtimeStatus={realtimeStatus}
       theme={theme}
       onToggleTheme={handleToggleTheme}
       onLogout={handleLogout}
@@ -221,6 +296,7 @@ export function App() {
       {section === 'overview' && (
         <OverviewPage
           client={client}
+          realtimeTick={overviewTick}
           onHealthUpdate={setHealth}
           onUnauthorized={handleUnauthorized}
         />
@@ -233,16 +309,28 @@ export function App() {
         />
       )}
       {section === 'libraries' && (
-        <LibrariesPage client={client} onUnauthorized={handleUnauthorized} />
+        <LibrariesPage
+          client={client}
+          realtimeTick={librariesTick}
+          onUnauthorized={handleUnauthorized}
+        />
       )}
       {section === 'metadata' && (
         <MetadataPage client={client} onUnauthorized={handleUnauthorized} />
       )}
       {section === 'playback' && (
-        <PlaybackPage client={client} onUnauthorized={handleUnauthorized} />
+        <PlaybackPage
+          client={client}
+          realtimeTick={playbackTick}
+          onUnauthorized={handleUnauthorized}
+        />
       )}
       {section === 'workers' && (
-        <WorkersPage client={client} onUnauthorized={handleUnauthorized} />
+        <WorkersPage
+          client={client}
+          realtimeTick={workersTick}
+          onUnauthorized={handleUnauthorized}
+        />
       )}
     </Layout>
   );

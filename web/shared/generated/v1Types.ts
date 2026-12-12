@@ -216,7 +216,7 @@ export interface CollectionShareRequest {
 }
 
 export interface RealtimeEvent {
-  type: 'connected' | 'pong' | 'catalog_changed' | 'playstate_changed' | 'session_revoked';
+  type: 'connected' | 'pong' | 'catalog_changed' | 'playstate_changed' | 'session_revoked' | 'live_sessions_changed' | 'workers_changed' | 'jobs_changed';
   timestamp_ms: number;
   session_id?: number;
   library_id?: number;
@@ -266,6 +266,24 @@ export interface ItemDownloadResponse {
   container?: string;
   download_url: string;
   expires_in_ms: number;
+}
+
+export interface UpsertMarkerRequest {
+  asset_id?: number;
+  kind: 'intro' | 'credits' | 'recap';
+  start_ms: number;
+  end_ms: number;
+  title?: string;
+}
+
+export interface UploadExternalSubtitleRequest {
+  asset_id?: number;
+  codec: string;
+  language?: string;
+  title?: string;
+  is_default?: boolean;
+  is_forced?: boolean;
+  content_base64: string;
 }
 
 export interface V1Operations {
@@ -432,6 +450,48 @@ export interface V1Operations {
     };
     responses: {
       200: ItemDownloadResponse;
+      403: ErrorEnvelope;
+    };
+  };
+  /** Admin-only upsert of a manual intro/credits/recap marker (source=manual, never overwritten by auto-detect) */
+  upsertManualMarker: {
+    method: 'PUT';
+    path: '/api/v1/items/{itemId}/markers';
+    pathParams: {
+      itemId: number;
+    };
+    requestBody: UpsertMarkerRequest;
+    responses: {
+      200: unknown;
+      403: ErrorEnvelope;
+    };
+  };
+  /** Admin-only deletion of intro/credits/recap markers for an item asset */
+  deleteManualMarker: {
+    method: 'DELETE';
+    path: '/api/v1/items/{itemId}/markers/{kind}';
+    pathParams: {
+      itemId: number;
+      kind: 'intro' | 'credits' | 'recap';
+    };
+    queryParams: {
+      asset_id?: number;
+    };
+    responses: {
+      204: void;
+      403: ErrorEnvelope;
+    };
+  };
+  /** Admin-only upload of an external subtitle file (.srt, .vtt, .ass, .ssa, .sup/.pgs) stored in CAS blobs */
+  uploadExternalSubtitle: {
+    method: 'POST';
+    path: '/api/v1/items/{itemId}/subtitles';
+    pathParams: {
+      itemId: number;
+    };
+    requestBody: UploadExternalSubtitleRequest;
+    responses: {
+      201: unknown;
       403: ErrorEnvelope;
     };
   };
@@ -1093,6 +1153,9 @@ export interface V1Routes {
   'GET /api/v1/series/{seriesId}/episodes': V1Operations['listSeriesEpisodes'];
   'GET /api/v1/items/{itemId}': V1Operations['getItemDetail'];
   'GET /api/v1/items/{itemId}/download': V1Operations['getItemDownloadUrl'];
+  'PUT /api/v1/items/{itemId}/markers': V1Operations['upsertManualMarker'];
+  'DELETE /api/v1/items/{itemId}/markers/{kind}': V1Operations['deleteManualMarker'];
+  'POST /api/v1/items/{itemId}/subtitles': V1Operations['uploadExternalSubtitle'];
   'GET /api/v1/search': V1Operations['searchCatalog'];
   'GET /api/v1/collections': V1Operations['listCollections'];
   'POST /api/v1/collections': V1Operations['createCollection'];

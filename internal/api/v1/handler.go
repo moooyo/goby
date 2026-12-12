@@ -36,6 +36,7 @@ type Config struct {
 	Collections       *collections.Service
 	Playstate         *playstate.Service
 	MediaPlane        *mediaplane.Service
+	Curator           MediaCurator
 	EventBus          bus.Bus
 	WSPingInterval    time.Duration
 	WSReadTimeout     time.Duration
@@ -60,6 +61,7 @@ type Handler struct {
 	collections       *collections.Service
 	playstate         *playstate.Service
 	mediaPlane        *mediaplane.Service
+	curator           MediaCurator
 	events            *eventHub
 	workers           *compute.WorkerRegistry
 	workerAuth        *workerwire.Authenticator
@@ -125,6 +127,7 @@ func NewHandler(cfg Config) *Handler {
 		collections:       cfg.Collections,
 		playstate:         cfg.Playstate,
 		mediaPlane:        cfg.MediaPlane,
+		curator:           cfg.Curator,
 		events:            newEventHub(cfg.EventBus, nowFn, cfg.WSPingInterval, cfg.WSReadTimeout),
 		workers:           cfg.Workers,
 		workerAuth:        cfg.WorkerAuth,
@@ -172,6 +175,9 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/series/{seriesId}/episodes", h.withAuth(h.handleSeriesEpisodes))
 	mux.HandleFunc("GET /api/v1/items/{itemId}", h.withAuth(h.handleGetItem))
 	mux.HandleFunc("GET /api/v1/items/{itemId}/download", h.withAuth(h.handleItemDownload))
+	mux.HandleFunc("PUT /api/v1/items/{itemId}/markers", h.withAdmin(h.handleUpsertMarker))
+	mux.HandleFunc("DELETE /api/v1/items/{itemId}/markers/{kind}", h.withAdmin(h.handleDeleteMarker))
+	mux.HandleFunc("POST /api/v1/items/{itemId}/subtitles", h.withAdmin(h.handleUploadExternalSubtitle))
 	mux.HandleFunc("GET /api/v1/search", h.withAuth(h.handleSearch))
 
 	// Collections & Playlists (boxsets + ordered playlists with per-user ACL shares)
@@ -229,6 +235,16 @@ func (h *Handler) withAuth(next authedHandler) http.HandlerFunc {
 		}
 		next(w, r, principal)
 	}
+}
+
+func (h *Handler) withAdmin(next authedHandler) http.HandlerFunc {
+	return h.withAuth(func(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+		if !principal.User.IsAdmin() {
+			writeError(w, http.StatusForbidden, "forbidden", "administrator privileges required")
+			return
+		}
+		next(w, r, principal)
+	})
 }
 
 func extractBearerToken(authHeader string) (string, bool) {

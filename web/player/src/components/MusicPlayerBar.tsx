@@ -1,0 +1,402 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, type ItemSummary, type PlaybackSessionResponse } from '../lib/api.ts';
+import { buildClientCapability } from '../lib/capabilities.ts';
+import { formatTimestampMs, msToSeconds, secondsToMs } from '../lib/format.ts';
+import {
+  advanceQueue,
+  currentQueueTrack,
+  cycleRepeatMode,
+  previousQueue,
+  removeFromQueue,
+  type AudioQueueState,
+} from '../lib/audioQueue.ts';
+import { Icon } from './Icons';
+
+interface MusicPlayerBarProps {
+  queue: AudioQueueState;
+  suspended?: boolean;
+  onChangeQueue: (updater: (prev: AudioQueueState) => AudioQueueState) => void;
+  onClearQueue: () => void;
+  onOpenItem: (item: ItemSummary) => void;
+  onStateChanged: () => void;
+  onNotify: (message: string) => void;
+}
+
+export function MusicPlayerBar({
+  queue,
+  suspended = false,
+  onChangeQueue,
+  onClearQueue,
+  onOpenItem,
+  onStateChanged,
+  onNotify,
+}: MusicPlayerBarProps) {
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const activeSessionRef = useRef<PlaybackSessionResponse | null>(null);
+  const latestPosMsRef = useRef<number>(0);
+
+  const [session, setSession] = useState<PlaybackSessionResponse | null>(null);
+  const [paused, setPaused] = useState(true);
+  const [positionMs, setPositionMs] = useState(0);
+  const [durationMs, setDurationMs] = useState(0);
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(false);
+  const [showDrawer, setShowDrawer] = useState(false);
+
+  const track = currentQueueTrack(queue);
+
+  const reportCurrentStop = useCallback(() => {
+    const active = activeSessionRef.current;
+    if (!active) return;
+    activeSessionRef.current = null;
+    void api
+      .reportStop({
+        item_id: active.item_id,
+        position_ms: latestPosMsRef.current,
+        duration_ms: active.duration_ms || durationMs,
+      })
+      .then(() => onStateChanged())
+      .catch(() => undefined);
+  }, [durationMs, onStateChanged]);
+
+  // Pause audio cleanly whenever full-screen video playback takes over.
+  useEffect(() => {
+    if (suspended && audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+  }, [suspended]);
+
+  // Start playback session whenever active queue track changes.
+  useEffect(() => {
+    if (!track) {
+      reportCurrentStop();
+      setSession(null);
+      setPositionMs(0);
+      setDurationMs(0);
+      setPaused(true);
+      return;
+    }
+
+    const controller = new AbortController();
+    reportCurrentStop();
+    setPositionMs(0);
+    setDurationMs(track.duration_ms ?? 0);
+    latestPosMsRef.current = 0;
+
+    const capability = buildClientCapability({
+      supportsMseHls: false,
+      supportsNativeHls: Boolean(audioRef.current?.canPlayType('application/vnd.apple.mpegurl')),
+    });
+
+    api
+      .startPlaybackSession(
+        {
+          item_id: track.id,
+          start_position_ms: 0,
+          client: capability,
+        },
+        controller.signal,
+      )
+      .then((resp) => {
+        if (controller.signal.aborted) return;
+        activeSessionRef.current = resp;
+        setSession(resp);
+        setDurationMs(resp.duration_ms || track.duration_ms || 0);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          onNotify(err instanceof Error ? err.message : 'Unable to play audio track.');
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [track?.id]);
+
+  // Bind session stream URL to <audio> element.
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el || !session) return;
+    let url: string;
+    try {
+      url = api.resolveMediaUrl(session.stream_url);
+    } catch {
+      onNotify('Invalid audio stream URL.');
+      return;
+    }
+    el.src = url;
+    el.volume = volume;
+    el.muted = muted;
+    if (!suspended) {
+      void el.play().catch(() => {
+        setPaused(true);
+      });
+    }
+    return () => {
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+    };
+  }, [session]);
+
+  // Report periodic playback progress while playing.
+  useEffect(() => {
+    if (!session || paused) return;
+    const timer = window.setInterval(() => {
+      void api
+        .reportProgress({
+          item_id: session.item_id,
+          asset_id: session.asset_id,
+          tier: session.tier,
+          position_ms: latestPosMsRef.current,
+          paused: false,
+        })
+        .catch(() => undefined);
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [session, paused]);
+
+  // Stop reporting cleanly on unmount.
+  useEffect(() => () => reportCurrentStop(), [reportCurrentStop]);
+
+  if (!track || suspended) {
+    return <audio ref={audioRef} className="sr-only" />;
+  }
+
+  const posterUrl = track.poster_url ? api.resolveMediaUrl(track.poster_url) : '';
+  const totalMs = Math.max(durationMs, session?.duration_ms ?? 0, 1);
+
+  const togglePlay = () => {
+    const el = audioRef.current;
+    if (!el) return;
+    if (el.paused) {
+      void el.play().catch(() => undefined);
+    } else {
+      el.pause();
+    }
+  };
+
+  const handlePrev = () => {
+    const el = audioRef.current;
+    if (el && el.currentTime > 3) {
+      el.currentTime = 0;
+      setPositionMs(0);
+      latestPosMsRef.current = 0;
+      return;
+    }
+    onChangeQueue((q) => previousQueue(q));
+  };
+
+  const handleNext = (manual: boolean) => {
+    const nextState = advanceQueue(queue, { manual });
+    if (nextState.currentIndex === queue.currentIndex && !manual && queue.repeat === 'one' && audioRef.current) {
+      audioRef.current.currentTime = 0;
+      void audioRef.current.play().catch(() => undefined);
+      return;
+    }
+    onChangeQueue(() => nextState);
+  };
+
+  return (
+    <aside className="music-bar" aria-label="Music player">
+      <audio
+        ref={audioRef}
+        onPlay={() => setPaused(false)}
+        onPause={() => setPaused(true)}
+        onTimeUpdate={(e) => {
+          const ms = secondsToMs(e.currentTarget.currentTime);
+          latestPosMsRef.current = ms;
+          setPositionMs(ms);
+        }}
+        onLoadedMetadata={(e) => {
+          const d = secondsToMs(e.currentTarget.duration);
+          if (d > 0) setDurationMs(d);
+        }}
+        onEnded={() => handleNext(false)}
+      />
+
+      {showDrawer && (
+        <div className="music-queue-drawer" role="region" aria-label="Playback queue">
+          <div className="music-queue-drawer__header">
+            <strong>Queue ({queue.items.length})</strong>
+            <button type="button" className="btn btn--ghost" onClick={onClearQueue}>
+              Clear
+            </button>
+          </div>
+          <ul className="music-queue-drawer__list">
+            {queue.items.map((item, idx) => (
+              <li
+                key={`${item.id}-${idx}`}
+                className={`music-queue-drawer__item ${idx === queue.currentIndex ? 'is-active' : ''}`}
+              >
+                <button
+                  type="button"
+                  className="music-queue-drawer__hit"
+                  onClick={() => onChangeQueue((q) => ({ ...q, currentIndex: idx }))}
+                >
+                  <span className="music-queue-drawer__idx">{idx + 1}</span>
+                  <span className="music-queue-drawer__title">{item.title}</span>
+                  {item.duration_ms ? (
+                    <span className="music-queue-drawer__dur">
+                      {formatTimestampMs(item.duration_ms)}
+                    </span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--icon"
+                  aria-label={`Remove ${item.title} from queue`}
+                  onClick={() => onChangeQueue((q) => removeFromQueue(q, idx))}
+                >
+                  <Icon name="trash" size={14} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <div className="music-bar__inner">
+        <button
+          type="button"
+          className="music-bar__track"
+          onClick={() => onOpenItem(track)}
+          title={track.title}
+        >
+          {posterUrl ? (
+            <img src={posterUrl} alt="" className="music-bar__art" />
+          ) : (
+            <span className="music-bar__art music-bar__art--placeholder">
+              <Icon name="audio" size={18} />
+            </span>
+          )}
+          <span className="music-bar__meta">
+            <strong>{track.title}</strong>
+            <small>
+              Track {queue.currentIndex + 1} of {queue.items.length}
+            </small>
+          </span>
+        </button>
+
+        <div className="music-bar__center">
+          <div className="music-bar__controls">
+            <button
+              type="button"
+              className={`btn btn--ghost music-bar__pill ${queue.shuffle ? 'is-active' : ''}`}
+              aria-pressed={queue.shuffle}
+              onClick={() => onChangeQueue((q) => ({ ...q, shuffle: !q.shuffle }))}
+            >
+              Shuffle
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost btn--icon"
+              aria-label="Previous track"
+              onClick={handlePrev}
+            >
+              <Icon name="back" size={16} />
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary btn--icon"
+              aria-label={paused ? 'Play audio' : 'Pause audio'}
+              onClick={togglePlay}
+            >
+              <Icon name={paused ? 'play' : 'pause'} size={16} />
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost btn--icon"
+              aria-label="Next track"
+              onClick={() => handleNext(true)}
+            >
+              <Icon name="skipForward" size={16} />
+            </button>
+            <button
+              type="button"
+              className={`btn btn--ghost music-bar__pill ${queue.repeat !== 'off' ? 'is-active' : ''}`}
+              onClick={() => onChangeQueue((q) => ({ ...q, repeat: cycleRepeatMode(q.repeat) }))}
+            >
+              {queue.repeat === 'one' ? 'Repeat 1' : queue.repeat === 'all' ? 'Repeat All' : 'Repeat Off'}
+            </button>
+          </div>
+
+          <div className="music-bar__scrubber">
+            <span>{formatTimestampMs(positionMs)}</span>
+            <input
+              type="range"
+              aria-label="Audio progress"
+              min={0}
+              max={totalMs}
+              step={500}
+              value={Math.min(positionMs, totalMs)}
+              onChange={(e) => {
+                const nextMs = Number(e.target.value);
+                setPositionMs(nextMs);
+                latestPosMsRef.current = nextMs;
+                if (audioRef.current) {
+                  audioRef.current.currentTime = msToSeconds(nextMs);
+                }
+              }}
+            />
+            <span>{formatTimestampMs(totalMs)}</span>
+          </div>
+        </div>
+
+        <div className="music-bar__right">
+          <button
+            type="button"
+            className="btn btn--ghost btn--icon"
+            aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+            onClick={() => {
+              const next = !muted;
+              setMuted(next);
+              if (audioRef.current) audioRef.current.muted = next;
+            }}
+          >
+            <Icon name={muted || volume === 0 ? 'mute' : 'volume'} size={16} />
+          </button>
+          <input
+            type="range"
+            className="music-bar__volume"
+            aria-label="Audio volume"
+            min={0}
+            max={1}
+            step={0.05}
+            value={muted ? 0 : volume}
+            onChange={(e) => {
+              const next = Number(e.target.value);
+              setVolume(next);
+              setMuted(next === 0);
+              if (audioRef.current) {
+                audioRef.current.volume = next;
+                audioRef.current.muted = next === 0;
+              }
+            }}
+          />
+          <button
+            type="button"
+            className={`btn btn--ghost music-bar__pill ${showDrawer ? 'is-active' : ''}`}
+            aria-expanded={showDrawer}
+            onClick={() => setShowDrawer((v) => !v)}
+          >
+            Queue ({queue.items.length})
+          </button>
+          <button
+            type="button"
+            className="btn btn--ghost"
+            aria-label="Close music player"
+            onClick={() => {
+              reportCurrentStop();
+              setShowDrawer(false);
+              onClearQueue();
+            }}
+          >
+            ×
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+}

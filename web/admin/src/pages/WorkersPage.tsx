@@ -4,6 +4,7 @@ import type { AdminClient, CodecCap, WorkerRecord } from '../api/adminClient';
 
 export interface WorkersPageProps {
   client: AdminClient;
+  realtimeTick?: number;
   onUnauthorized: () => void;
 }
 
@@ -27,7 +28,7 @@ function formatHeartbeat(iso: string): string {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
 }
 
-export function WorkersPage({ client, onUnauthorized }: WorkersPageProps) {
+export function WorkersPage({ client, realtimeTick = 0, onUnauthorized }: WorkersPageProps) {
   const [workers, setWorkers] = useState<WorkerRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -60,7 +61,7 @@ export function WorkersPage({ client, onUnauthorized }: WorkersPageProps) {
 
   useEffect(() => {
     void loadWorkers();
-  }, [loadWorkers]);
+  }, [loadWorkers, realtimeTick]);
 
   async function handleWorkerAction(workerId: string, drain: boolean) {
     setBusyWorkerId(workerId);

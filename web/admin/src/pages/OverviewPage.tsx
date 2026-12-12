@@ -13,11 +13,17 @@ import type {
 
 export interface OverviewPageProps {
   client: AdminClient;
+  realtimeTick?: number;
   onHealthUpdate: (health: HealthResponse) => void;
   onUnauthorized: () => void;
 }
 
-export function OverviewPage({ client, onHealthUpdate, onUnauthorized }: OverviewPageProps) {
+export function OverviewPage({
+  client,
+  realtimeTick = 0,
+  onHealthUpdate,
+  onUnauthorized,
+}: OverviewPageProps) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [streams, setStreams] = useState<ActiveStream[]>([]);
   const [workers, setWorkers] = useState<WorkerRecord[]>([]);
@@ -56,7 +62,7 @@ export function OverviewPage({ client, onHealthUpdate, onUnauthorized }: Overvie
 
   useEffect(() => {
     void loadOverview();
-  }, [loadOverview]);
+  }, [loadOverview, realtimeTick]);
 
   const parsedMetrics = useMemo(() => parseOpenMetrics(metricsText), [metricsText]);
 

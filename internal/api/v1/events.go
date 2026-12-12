@@ -32,11 +32,14 @@ const (
 type RealtimeEventType string
 
 const (
-	EventTypeConnected        RealtimeEventType = "connected"
-	EventTypePong             RealtimeEventType = "pong"
-	EventTypeCatalogChanged   RealtimeEventType = "catalog_changed"
-	EventTypePlaystateChanged RealtimeEventType = "playstate_changed"
-	EventTypeSessionRevoked   RealtimeEventType = "session_revoked"
+	EventTypeConnected           RealtimeEventType = "connected"
+	EventTypePong                RealtimeEventType = "pong"
+	EventTypeCatalogChanged      RealtimeEventType = "catalog_changed"
+	EventTypePlaystateChanged    RealtimeEventType = "playstate_changed"
+	EventTypeSessionRevoked      RealtimeEventType = "session_revoked"
+	EventTypeLiveSessionsChanged RealtimeEventType = "live_sessions_changed"
+	EventTypeWorkersChanged      RealtimeEventType = "workers_changed"
+	EventTypeJobsChanged         RealtimeEventType = "jobs_changed"
 )
 
 // RealtimeEvent is the protocol-neutral JSON envelope pushed over GET /api/v1/events.
@@ -86,6 +89,7 @@ type eventWSConn struct {
 	sendCh    chan wsOutboundFrame
 	sessionID int64
 	userID    int64
+	isAdmin   bool
 	access    catalog.UserAccess
 	closeOnce sync.Once
 }
@@ -125,10 +129,13 @@ type eventHub struct {
 	closed bool
 	conns  map[int64]map[*eventWSConn]struct{} // sessionID -> connections
 
-	unsubMu         sync.Mutex
-	unsubCatalog    func()
-	unsubPlaystate  func()
-	unsubRevocation func()
+	unsubMu          sync.Mutex
+	unsubCatalog     func()
+	unsubPlaystate   func()
+	unsubRevocation  func()
+	unsubLiveSession func()
+	unsubWorkerState func()
+	unsubJobsWakeup  func()
 }
 
 func newEventHub(eventBus bus.Bus, nowFn func() time.Time, pingInterval, readTimeout time.Duration) *eventHub {
@@ -197,6 +204,16 @@ func (hub *eventHub) subscribeBus() {
 			hub.revokeUser(entry.TargetID, "user_revoked")
 		}
 	})
+
+	hub.unsubLiveSession = hub.eventBus.Subscribe(bus.TopicLiveSession, func(_ context.Context, _ bus.Event) {
+		hub.pushAdminSignal(EventTypeLiveSessionsChanged)
+	})
+	hub.unsubWorkerState = hub.eventBus.Subscribe(bus.TopicWorkerState, func(_ context.Context, _ bus.Event) {
+		hub.pushAdminSignal(EventTypeWorkersChanged)
+	})
+	hub.unsubJobsWakeup = hub.eventBus.Subscribe(bus.TopicJobsWakeup, func(_ context.Context, _ bus.Event) {
+		hub.pushAdminSignal(EventTypeJobsChanged)
+	})
 }
 
 func (hub *eventHub) Close() error {
@@ -207,9 +224,15 @@ func (hub *eventHub) Close() error {
 	unsubCat := hub.unsubCatalog
 	unsubPS := hub.unsubPlaystate
 	unsubRev := hub.unsubRevocation
+	unsubLive := hub.unsubLiveSession
+	unsubWorker := hub.unsubWorkerState
+	unsubJobs := hub.unsubJobsWakeup
 	hub.unsubCatalog = nil
 	hub.unsubPlaystate = nil
 	hub.unsubRevocation = nil
+	hub.unsubLiveSession = nil
+	hub.unsubWorkerState = nil
+	hub.unsubJobsWakeup = nil
 	hub.unsubMu.Unlock()
 
 	if unsubCat != nil {
@@ -220,6 +243,15 @@ func (hub *eventHub) Close() error {
 	}
 	if unsubRev != nil {
 		unsubRev()
+	}
+	if unsubLive != nil {
+		unsubLive()
+	}
+	if unsubWorker != nil {
+		unsubWorker()
+	}
+	if unsubJobs != nil {
+		unsubJobs()
 	}
 
 	hub.mu.Lock()
@@ -453,6 +485,36 @@ func (hub *eventHub) revokeUser(userID int64, reason string) {
 	}
 }
 
+// pushAdminSignal fans out lightweight cluster telemetry wakeups strictly to
+// authenticated administrator connections (never to standard playback users).
+func (hub *eventHub) pushAdminSignal(eventType RealtimeEventType) {
+	hub.mu.RLock()
+	var targets []*eventWSConn
+	for _, set := range hub.conns {
+		for wc := range set {
+			if wc.isAdmin {
+				targets = append(targets, wc)
+			}
+		}
+	}
+	hub.mu.RUnlock()
+
+	if len(targets) == 0 {
+		return
+	}
+	raw, err := json.Marshal(RealtimeEvent{
+		Type:        eventType,
+		TimestampMS: hub.now().UnixMilli(),
+	})
+	if err != nil {
+		return
+	}
+	frame := wsOutboundFrame{payload: raw}
+	for _, wc := range targets {
+		wc.enqueue(frame)
+	}
+}
+
 // handleEvents upgrades GET /api/v1/events to an RFC 6455 WebSocket stream
 // delivering RBAC-filtered catalog, playstate, and session revocation events.
 func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -497,6 +559,7 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		sendCh:    make(chan wsOutboundFrame, eventsOutboundQueueCap),
 		sessionID: principal.SessionID,
 		userID:    principal.User.ID,
+		isAdmin:   principal.User.IsAdmin(),
 		access:    userAccessFromPrincipal(principal),
 	}
 

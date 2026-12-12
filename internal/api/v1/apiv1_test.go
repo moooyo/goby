@@ -142,6 +142,7 @@ type testEnv struct {
 	workerAuth  *workerwire.Authenticator
 	diagnostics      *playback.DecisionLog
 	releasedSessions []int64
+	curator          *stubMediaCurator
 	handler          *apiv1.Handler
 	mux              *http.ServeMux
 	subBlobKey       string
@@ -401,12 +402,16 @@ func setupTestEnv(t *testing.T) *testEnv {
 		subBytes:        subBytes,
 	}
 
+	curator := newStubMediaCurator(catRepo, catSvc, evBus)
+	env.curator = curator
+
 	h := apiv1.NewHandler(apiv1.Config{
 		NodeID:      "node-test-1",
 		Identity:    idSvc,
 		Catalog:     catSvc,
 		Playstate:   psSvc,
 		MediaPlane:  mpSvc,
+		Curator:     curator,
 		EventBus:    evBus,
 		Workers:     workers,
 		WorkerAuth:  workerAuth,

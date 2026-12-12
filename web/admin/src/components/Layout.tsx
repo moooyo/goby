@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import gobyIcon from '../assets/goby.svg';
 import type { AdminUser, HealthResponse } from '../api/adminClient';
+import type { AdminRealtimeStatus } from '../lib/events';
 import type { AdminSection } from '../router';
 
 export type { AdminSection };
@@ -10,6 +11,7 @@ export interface LayoutProps {
   onSelectSection: (next: AdminSection) => void;
   user: AdminUser;
   health: HealthResponse | null;
+  realtimeStatus?: AdminRealtimeStatus;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   onLogout: () => void;
@@ -30,6 +32,7 @@ export function Layout({
   onSelectSection,
   user,
   health,
+  realtimeStatus = 'disconnected',
   theme,
   onToggleTheme,
   onLogout,
@@ -72,7 +75,12 @@ export function Layout({
                 {health ? `Node ${health.node_id}` : 'Checking node...'}
               </div>
               <div className="node-status-sub">
-                {health ? `Status: ${health.status}` : 'GET /healthz'}
+                {health ? `Status: ${health.status}` : 'GET /healthz'} ·{' '}
+                {realtimeStatus === 'connected'
+                  ? 'Live WS'
+                  : realtimeStatus === 'connecting'
+                    ? 'Connecting WS...'
+                    : 'Polling fallback'}
               </div>
             </div>
           </div>

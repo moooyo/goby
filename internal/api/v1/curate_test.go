@@ -1,0 +1,257 @@
+package apiv1_test
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	apiv1 "github.com/moooyo/goby/internal/api/v1"
+	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/platform/bus"
+)
+
+type stubMediaCurator struct {
+	mu      sync.Mutex
+	repo    *stubCatalogRepo
+	catSvc  *catalog.Service
+	evBus   bus.Bus
+	uploads int
+}
+
+func newStubMediaCurator(repo *stubCatalogRepo, catSvc *catalog.Service, evBus bus.Bus) *stubMediaCurator {
+	return &stubMediaCurator{repo: repo, catSvc: catSvc, evBus: evBus}
+}
+
+func (c *stubMediaCurator) UpsertManualMarker(ctx context.Context, itemID, libraryID, assetID int64, marker catalog.MediaMarker) (catalog.MediaMarker, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.repo.mu.Lock()
+	if det, ok := c.repo.details[itemID]; ok {
+		kept := make([]catalog.MediaMarker, 0, len(det.Markers)+1)
+		for _, m := range det.Markers {
+			if m.AssetID == assetID && m.Kind == marker.Kind {
+				continue
+			}
+			kept = append(kept, m)
+		}
+		marker.AssetID = assetID
+		marker.Source = "manual"
+		det.Markers = append(kept, marker)
+	}
+	c.repo.mu.Unlock()
+	c.catSvc.InvalidateDetail(itemID)
+	_ = c.evBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{"library_id": libraryID, "item_id": itemID, "reason": "manual_marker"})
+	return marker, nil
+}
+
+func (c *stubMediaCurator) DeleteMarker(ctx context.Context, itemID, libraryID, assetID int64, kind string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.repo.mu.Lock()
+	if det, ok := c.repo.details[itemID]; ok {
+		kept := make([]catalog.MediaMarker, 0, len(det.Markers))
+		for _, m := range det.Markers {
+			if m.AssetID == assetID && m.Kind == kind {
+				continue
+			}
+			kept = append(kept, m)
+		}
+		det.Markers = kept
+	}
+	c.repo.mu.Unlock()
+	c.catSvc.InvalidateDetail(itemID)
+	_ = c.evBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{"library_id": libraryID, "item_id": itemID, "reason": "delete_marker"})
+	return nil
+}
+
+func (c *stubMediaCurator) AddExternalSubtitle(ctx context.Context, itemID, libraryID, assetID int64, upload apiv1.ExternalSubtitleUpload) (catalog.MediaStream, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.uploads++
+	stream := catalog.MediaStream{
+		AssetID:     assetID,
+		StreamIndex: int32(100 + c.uploads),
+		Kind:        "subtitle",
+		Codec:       upload.Codec,
+		Language:    upload.Language,
+		Title:       upload.Title,
+		IsDefault:   upload.IsDefault,
+		IsForced:    upload.IsForced,
+		IsExternal:  true,
+		BlobKey:     "blob-sub-uploaded",
+	}
+	c.repo.mu.Lock()
+	if det, ok := c.repo.details[itemID]; ok {
+		for vi := range det.Versions {
+			for ai := range det.Versions[vi].Assets {
+				if det.Versions[vi].Assets[ai].ID == assetID {
+					det.Versions[vi].Assets[ai].Streams = append(det.Versions[vi].Assets[ai].Streams, stream)
+				}
+			}
+		}
+	}
+	c.repo.mu.Unlock()
+	c.catSvc.InvalidateDetail(itemID)
+	_ = c.evBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{"library_id": libraryID, "item_id": itemID, "reason": "upload_subtitle"})
+	return stream, nil
+}
+
+func TestAdminOnlyMarkersAndExternalSubtitleUpload(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	// Create an admin user alongside non-admin alice.
+	_, err := env.idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "rootadmin",
+		Password: "admin-password-1",
+		Role:     identity.RoleAdmin,
+	})
+	if err != nil {
+		t.Fatalf("create admin user: %v", err)
+	}
+	adminTok, _, err := env.idSvc.Authenticate(ctx, "rootadmin", "admin-password-1", "web", "adm-1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth admin: %v", err)
+	}
+	aliceTok, _, err := env.idSvc.Authenticate(ctx, "alice", "secret123", "web", "u-1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth alice: %v", err)
+	}
+
+	// 1. Standard non-admin user MUST receive 403 on all 3 curation endpoints.
+	if rec := doJSON(t, env.mux, http.MethodPut, "/api/v1/items/101/markers", aliceTok, map[string]any{
+		"kind": "intro", "start_ms": 12000, "end_ms": 50000,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin PUT markers status=%d, want 403", rec.Code)
+	}
+	if rec := doJSON(t, env.mux, http.MethodDelete, "/api/v1/items/101/markers/intro", aliceTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin DELETE markers status=%d, want 403", rec.Code)
+	}
+	vttB64 := base64.StdEncoding.EncodeToString([]byte("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello\n"))
+	if rec := doJSON(t, env.mux, http.MethodPost, "/api/v1/items/101/subtitles", aliceTok, map[string]any{
+		"codec": "vtt", "language": "zho", "title": "Chinese", "content_base64": vttB64,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin POST subtitles status=%d, want 403", rec.Code)
+	}
+
+	// 2. Admin upserts manual intro marker -> 200 with source='manual'.
+	putRec := doJSON(t, env.mux, http.MethodPut, "/api/v1/items/101/markers", adminTok, map[string]any{
+		"kind": "intro", "start_ms": 15000, "end_ms": 65000, "title": "Custom Opening",
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("admin PUT markers status=%d body=%s", putRec.Code, putRec.Body.String())
+	}
+	var savedMarker catalog.MediaMarker
+	if err := json.Unmarshal(putRec.Body.Bytes(), &savedMarker); err != nil {
+		t.Fatalf("unmarshal marker: %v", err)
+	}
+	if savedMarker.Source != "manual" || savedMarker.StartMS != 15000 || savedMarker.EndMS != 65000 {
+		t.Fatalf("unexpected savedMarker: %+v", savedMarker)
+	}
+
+	// Invalid marker bounds rejected with 400.
+	if badRec := doJSON(t, env.mux, http.MethodPut, "/api/v1/items/101/markers", adminTok, map[string]any{
+		"kind": "intro", "start_ms": 50000, "end_ms": 10000,
+	}); badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid bounds status=%d, want 400", badRec.Code)
+	}
+
+	// 3. Admin deletes intro marker -> 204.
+	if delRec := doJSON(t, env.mux, http.MethodDelete, "/api/v1/items/101/markers/intro", adminTok, nil); delRec.Code != http.StatusNoContent {
+		t.Fatalf("admin DELETE marker status=%d body=%s", delRec.Code, delRec.Body.String())
+	}
+
+	// 4. Admin uploads external .sup (normalized to pgs) & .vtt subtitles -> 201.
+	subRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/items/101/subtitles", adminTok, map[string]any{
+		"codec":          "sup",
+		"language":       "eng",
+		"title":          "Blu-ray PGS",
+		"is_default":     true,
+		"content_base64": vttB64,
+	})
+	if subRec.Code != http.StatusCreated {
+		t.Fatalf("admin POST subtitle status=%d body=%s", subRec.Code, subRec.Body.String())
+	}
+	var uploaded catalog.MediaStream
+	if err := json.Unmarshal(subRec.Body.Bytes(), &uploaded); err != nil {
+		t.Fatalf("unmarshal uploaded stream: %v", err)
+	}
+	if uploaded.Codec != "pgs" || !uploaded.IsExternal || uploaded.BlobKey == "" {
+		t.Fatalf("unexpected uploaded stream: %+v", uploaded)
+	}
+
+	// Unsupported codec rejected with 400.
+	if badSub := doJSON(t, env.mux, http.MethodPost, "/api/v1/items/101/subtitles", adminTok, map[string]any{
+		"codec": "exe", "content_base64": vttB64,
+	}); badSub.Code != http.StatusBadRequest {
+		t.Fatalf("unsupported codec status=%d, want 400", badSub.Code)
+	}
+}
+
+func TestAdminOnlyWebSocketTelemetrySignals(t *testing.T) {
+	env := setupTestEnv(t)
+	srv := httptest.NewServer(env.mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/events"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := env.idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "opsadmin",
+		Password: "admin-password-2",
+		Role:     identity.RoleAdmin,
+	})
+	if err != nil {
+		t.Fatalf("create opsadmin: %v", err)
+	}
+	adminTok, _, err := env.idSvc.Authenticate(ctx, "opsadmin", "admin-password-2", "admin-web", "a1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth opsadmin: %v", err)
+	}
+	aliceTok, _, err := env.idSvc.Authenticate(ctx, "alice", "secret123", "player-web", "u1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth alice: %v", err)
+	}
+
+	adminConn, _, err := websocket.Dial(ctx, wsURL+"?access_token="+adminTok, nil)
+	if err != nil {
+		t.Fatalf("dial admin ws: %v", err)
+	}
+	defer func() { _ = adminConn.Close(websocket.StatusNormalClosure, "") }()
+	adminR := startEventReader(t, adminConn)
+
+	userConn, _, err := websocket.Dial(ctx, wsURL+"?access_token="+aliceTok, nil)
+	if err != nil {
+		t.Fatalf("dial user ws: %v", err)
+	}
+	defer func() { _ = userConn.Close(websocket.StatusNormalClosure, "") }()
+	userR := startEventReader(t, userConn)
+
+	_ = adminR.next(t, 2*time.Second)
+	_ = userR.next(t, 2*time.Second)
+
+	// Publish cluster telemetry topics: admin receives all 3, standard user receives NONE!
+	_ = env.bus.Publish(ctx, bus.TopicLiveSession, map[string]any{"session_id": 1})
+	_ = env.bus.Publish(ctx, bus.TopicWorkerState, map[string]any{"worker_id": "w1"})
+	_ = env.bus.Publish(ctx, bus.TopicJobsWakeup, map[string]any{"jobs_enqueued": 1})
+
+	got := []apiv1.RealtimeEventType{
+		adminR.next(t, 2*time.Second).Type,
+		adminR.next(t, 2*time.Second).Type,
+		adminR.next(t, 2*time.Second).Type,
+	}
+	if got[0] != apiv1.EventTypeLiveSessionsChanged || got[1] != apiv1.EventTypeWorkersChanged || got[2] != apiv1.EventTypeJobsChanged {
+		t.Fatalf("admin telemetry events = %v", got)
+	}
+	userR.expectNone(t, 150*time.Millisecond)
+}

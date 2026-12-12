@@ -14,6 +14,7 @@ import type {
 
 export interface LibrariesPageProps {
   client: AdminClient;
+  realtimeTick?: number;
   onUnauthorized: () => void;
 }
 
@@ -67,7 +68,7 @@ function formatJobTimestamp(iso: string): string {
   return new Date(parsed).toLocaleTimeString();
 }
 
-export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
+export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: LibrariesPageProps) {
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [scanningId, setScanningId] = useState<number | null>(null);
@@ -146,7 +147,7 @@ export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
   useEffect(() => {
     void loadLibraries();
     void loadJobs();
-  }, [loadLibraries, loadJobs]);
+  }, [loadLibraries, loadJobs, realtimeTick]);
 
   useEffect(() => {
     if (!jobsAutoPoll) {
