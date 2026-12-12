@@ -389,6 +389,41 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 		return MediaPlan{}, fmt.Errorf("playback: transcoding required but disallowed by user policy")
 	}
 
+	// Audio-only asset (e.g., FLAC/ALAC/DTS/AC-3 music track with no video stream):
+	// plan an audio-only transcode without fabricating a video track.
+	if video == nil && audio != nil {
+		targetAudio := pickTargetAudioCodec(client)
+		targetCh := audio.Channels
+		if targetCh <= 0 {
+			targetCh = 2
+		}
+		if maxCh := effectiveMaxAudioChannels(client, targetAudio); maxCh > 0 && targetCh > maxCh {
+			targetCh = maxCh
+		}
+		plan.Tier = TierWindowTranscode
+		if client.PreferMPEGTS && mpegts.SupportsAudioCodec(cmaf.Codec(targetAudio)) {
+			plan.DeliveryContainer = ContainerMPEGTS
+		} else {
+			plan.DeliveryContainer = ContainerCMAF
+		}
+		plan.TargetVideoCodec = ""
+		plan.TargetWidth = 0
+		plan.TargetHeight = 0
+		plan.TargetBitDepth = 0
+		plan.TargetBitrateBPS = 0
+		plan.TargetAudioCodec = targetAudio
+		plan.TargetChannels = targetCh
+		if !audioOK {
+			plan.TranscodeReason = "audio_codec_incompatible"
+		} else {
+			plan.TranscodeReason = "container_transcode"
+		}
+		audioTok := EncodeAudioProfileToken(targetAudio, targetCh, plan.SelectedAudioIdx)
+		plan.AudioProfileHash = audioTok
+		plan.ProfileHash = audioTok
+		return plan, nil
+	}
+
 	// Tier 2: Demuxed Hybrid — Emby's #1 half-transcode case:
 	// Video stays 100% Pure-Go CMAF copy (zero FFmpeg), only incompatible audio transcodes.
 	if videoOK && cmafContainerOK && audio != nil && !audioOK {

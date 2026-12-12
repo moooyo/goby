@@ -7,12 +7,13 @@ import (
 
 // Execution backend identifiers for hardware decode, filter, and encode stages.
 const (
-	BackendSoftware = "software"
-	BackendVAAPI    = "vaapi"
-	BackendNVENC    = "nvenc"
-	BackendQSV      = "qsv"
-	BackendVulkan   = "vulkan"
-	BackendCUDA     = "cuda"
+	BackendSoftware     = "software"
+	BackendVAAPI        = "vaapi"
+	BackendNVENC        = "nvenc"
+	BackendQSV          = "qsv"
+	BackendVulkan       = "vulkan"
+	BackendCUDA         = "cuda"
+	BackendVideoToolbox = "videotoolbox"
 )
 
 // GPU vendor identifiers recorded in HardwareMatrix.
@@ -174,9 +175,11 @@ func (m HardwareMatrix) SupportsEncode(codec string, bitDepth int) bool {
 // enforcing proven hardware constraints:
 //   - Full VA-API progressive 8-bit and 10-bit SDR uses zero-copy scale_vaapi.
 //   - Interlaced sources never use deinterlace_vaapi when DeinterlaceVAAPI is false,
-//     routing through Vulkan YADIF when available or software bwdif otherwise.
-//   - HDR10, HLG, and Dolby Vision tone-mapping route through Vulkan libplacebo
-//     when supported, otherwise software zscale/tonemap. Dolby Vision forces
+//     and never route to BackendVulkan (the Rust helper reserves Vulkan strictly for
+//     non-interlaced HDR libplacebo tone-mapping), routing instead through verified
+//     VA-API, CUDA (yadif_cuda), QSV (vpp_qsv), or safe software bwdif.
+//   - Non-interlaced HDR10, HLG, and Dolby Vision tone-mapping route through Vulkan
+//     libplacebo when supported, otherwise software zscale/tonemap. Dolby Vision forces
 //     software decode so RPU frame side-data is never dropped before libplacebo.
 //   - Unsupported source chroma/depth (e.g., 10-bit 4:2:2 on 4:2:0-only GPUs)
 //     gracefully falls back to software decode while keeping hardware encode if available.
@@ -222,6 +225,8 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 			sel.Decode = BackendQSV
 		case BackendVulkan:
 			sel.Decode = BackendVulkan
+		case BackendVideoToolbox:
+			sel.Decode = BackendVideoToolbox
 		}
 	}
 
@@ -234,13 +239,15 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 			sel.Encode = BackendNVENC
 		case BackendQSV:
 			sel.Encode = BackendQSV
+		case BackendVideoToolbox:
+			sel.Encode = BackendVideoToolbox
 		}
 	}
 
 	// Select filter backend and VA-API zero-copy eligibility.
 	switch {
 	case toneMapHDR:
-		if m.Filters.VulkanLibplacebo {
+		if m.Filters.VulkanLibplacebo && !req.SourceInterlaced {
 			sel.Filter = BackendVulkan
 		} else {
 			sel.Filter = BackendSoftware
@@ -253,8 +260,12 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 				!req.BurnSubtitle && m.Filters.ScaleVAAPI && (dstDepth == 8 || dstDepth == 10) {
 				sel.ZeroCopyVAAPI = true
 			}
-		} else if m.Filters.VulkanYadif {
-			sel.Filter = BackendVulkan
+		} else if sel.Decode == BackendCUDA && sel.Encode == BackendNVENC &&
+			!req.BurnSubtitle && (dstDepth == 8 || dstDepth == 10) {
+			sel.Filter = BackendCUDA
+		} else if sel.Decode == BackendQSV && sel.Encode == BackendQSV &&
+			!req.BurnSubtitle && (dstDepth == 8 || dstDepth == 10) {
+			sel.Filter = BackendQSV
 		} else {
 			sel.Filter = BackendSoftware
 		}
@@ -292,6 +303,8 @@ func normalizeBackend(s string) string {
 		return BackendQSV
 	case BackendVulkan:
 		return BackendVulkan
+	case BackendVideoToolbox:
+		return BackendVideoToolbox
 	default:
 		return strings.ToLower(strings.TrimSpace(s))
 	}

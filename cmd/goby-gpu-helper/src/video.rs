@@ -532,7 +532,8 @@ impl<'a> VideoEncPipe<'a> {
         let graph_cacheable = hw_frames_cacheable
             && !job.stream_key.is_empty()
             && !job.source_interlaced
-            && job.burn_subtitle_path.is_empty();
+            && job.burn_subtitle_path.is_empty()
+            && job.burn_subtitle_codec.trim().is_empty();
         self.init_dec_frames_epoch = self.hw.dec_frames_epoch();
 
         let (src_tb, src_sar, src_fr, color_space, color_range, color_primaries, color_trc) = unsafe {
@@ -1757,6 +1758,16 @@ pub fn run_window_cmaf(
     out_file: File,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
+    if !job.burn_subtitle_codec.trim().is_empty() {
+        return JobResult::error(
+            "unsupported",
+            true,
+            format!(
+                "bitmap subtitle burn-in ('{}') is not supported in goby-gpu-helper",
+                job.burn_subtitle_codec.trim()
+            ),
+        );
+    }
     let preserve_hdr = should_preserve_hdr(job);
     let allow_vk_hdr = can_run_vulkan_hdr(job, hw);
     if is_dolby_vision_source(&job.source_hdr) && !preserve_hdr && !allow_vk_hdr {
@@ -1842,6 +1853,7 @@ pub fn run_window_cmaf(
     let session_key = StreamSessionKey::from_job(job, in_file.as_ref(), output_fmt);
 
     let framing = if output_fmt == "mp4"
+        && !job.mode.eq_ignore_ascii_case("progressive")
         && !job
             .output_framing
             .eq_ignore_ascii_case(crate::mediaframe::FRAMING_RAW_FMP4)

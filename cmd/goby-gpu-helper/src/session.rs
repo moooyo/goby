@@ -91,7 +91,10 @@ impl StreamSessionKey {
         if !job.input_mode.eq_ignore_ascii_case("local_file") {
             return None;
         }
-        if job.source_interlaced || !job.burn_subtitle_path.is_empty() {
+        if job.source_interlaced
+            || !job.burn_subtitle_path.is_empty()
+            || !job.burn_subtitle_codec.trim().is_empty()
+        {
             return None;
         }
         let file_id = in_file

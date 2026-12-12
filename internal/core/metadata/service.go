@@ -353,12 +353,27 @@ func (s *Service) ReidentifyItem(
 		return metacodec.CanonicalMetadata{}, nil, err
 	}
 
-	incoming, err := provider.Fetch(ctx, ProviderMetadataRequest{
+	artworkLocked := !unlockAll && isFieldLocked(existing.LockedFields, "artwork")
+	metaReq := ProviderMetadataRequest{
 		ExternalID: extID,
 		Kind:       existing.Canonical.Kind,
 		Title:      existing.Canonical.Title,
 		Year:       existing.Canonical.ReleaseYear,
-	})
+	}
+
+	var (
+		incoming   metacodec.CanonicalMetadata
+		rawArtwork map[string][]byte
+	)
+	if !artworkLocked {
+		if artProvider, ok := provider.(ArtworkMetadataProvider); ok {
+			incoming, rawArtwork, err = artProvider.FetchWithArtwork(ctx, metaReq)
+		} else {
+			incoming, err = provider.Fetch(ctx, metaReq)
+		}
+	} else {
+		incoming, err = provider.Fetch(ctx, metaReq)
+	}
 	if err != nil {
 		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: provider %q: %w", provider.Name(), err)
 	}
@@ -373,6 +388,34 @@ func (s *Service) ReidentifyItem(
 	// identity keys or inject arbitrary internal BlobStore artwork keys.
 	incoming.CanonicalKey = ""
 	incoming.Artwork = nil
+
+	if len(rawArtwork) > 0 && !artworkLocked {
+		slots := sortedMapKeys(rawArtwork)
+		for _, slot := range slots {
+			data := rawArtwork[slot]
+			if int64(len(data)) > maxArtworkBytes {
+				return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: provider %q artwork %q exceeds %d bytes", provider.Name(), slot, maxArtworkBytes)
+			}
+			if _, err := DetectImageFormat(data); err != nil {
+				return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: provider %q artwork %q: %w", provider.Name(), slot, err)
+			}
+		}
+		if s.blobs == nil {
+			return metacodec.CanonicalMetadata{}, nil, errors.New("metadata: nil blob store")
+		}
+		incoming.Artwork = make(map[string]string, len(slots))
+		for _, slot := range slots {
+			normSlot := strings.ToLower(strings.TrimSpace(slot))
+			if normSlot == "" {
+				continue
+			}
+			blobKey, _, err := s.blobs.Put(ctx, bytes.NewReader(rawArtwork[slot]))
+			if err != nil {
+				return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: store provider artwork %q: %w", normSlot, err)
+			}
+			incoming.Artwork[normSlot] = blobKey
+		}
+	}
 
 	prepared, err := prepareCanonicalDoc(incoming)
 	if err != nil {

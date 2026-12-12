@@ -51,6 +51,21 @@ fn extract_stream_key(spec: &serde_json::Value) -> String {
         .to_string()
 }
 
+fn extract_job_id(spec: &serde_json::Value) -> String {
+    spec.get("job_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchOutcome {
+    Dispatched,
+    Busy,
+    Shutdown,
+}
+
 struct PendingJob {
     id: u64,
     kind: String,
@@ -83,7 +98,6 @@ struct DispatcherState {
 struct JobDispatcher {
     state: Mutex<DispatcherState>,
     work_ready: Condvar,
-    slot_free: Condvar,
 }
 
 impl JobDispatcher {
@@ -107,7 +121,6 @@ impl JobDispatcher {
                 active_cancels: HashMap::with_capacity(n),
             }),
             work_ready: Condvar::new(),
-            slot_free: Condvar::new(),
         }
     }
 
@@ -146,18 +159,16 @@ impl JobDispatcher {
         fds: Vec<String>,
         spec: serde_json::Value,
         files: Vec<File>,
-    ) -> bool {
+    ) -> DispatchOutcome {
         let stream_key = extract_stream_key(&spec);
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let slot_idx = loop {
-            if g.shutdown {
-                drop(files);
-                return false;
-            }
-            if let Some(idx) = Self::pick_idle_slot(&g.slots, &stream_key) {
-                break idx;
-            }
-            g = self.slot_free.wait(g).unwrap_or_else(|e| e.into_inner());
+        if g.shutdown {
+            drop(files);
+            return DispatchOutcome::Shutdown;
+        }
+        let Some(slot_idx) = Self::pick_idle_slot(&g.slots, &stream_key) else {
+            drop(files);
+            return DispatchOutcome::Busy;
         };
 
         let slot_cancel = Arc::clone(&g.slots[slot_idx].cancel);
@@ -176,7 +187,7 @@ impl JobDispatcher {
             cancel: slot_cancel,
         });
         self.work_ready.notify_all();
-        true
+        DispatchOutcome::Dispatched
     }
 
     fn cancel_job(&self, id: u64) {
@@ -206,7 +217,6 @@ impl JobDispatcher {
                 s.cancel.set_canceled(true);
             }
             self.work_ready.notify_all();
-            self.slot_free.notify_all();
         }
         if let Some(w) = ctrl_writer {
             w.shutdown_both();
@@ -238,7 +248,6 @@ impl JobDispatcher {
             slot.last_stream_key = stream_key.to_string();
         }
         slot.last_used_seq = seq;
-        self.slot_free.notify_one();
     }
 }
 
@@ -690,8 +699,22 @@ fn ctrl_reader_main(
                 fds,
                 spec,
             } => {
-                if !dispatcher.dispatch(id, kind, fds, spec, files) {
-                    return;
+                let job_id = extract_job_id(&spec);
+                match dispatcher.dispatch(id, kind, fds, spec, files) {
+                    DispatchOutcome::Dispatched => {}
+                    DispatchOutcome::Busy => {
+                        emit_job_error(
+                            &ctrl_writer,
+                            id,
+                            &job_id,
+                            "busy",
+                            "all worker slots busy",
+                            true,
+                        );
+                    }
+                    DispatchOutcome::Shutdown => {
+                        return;
+                    }
                 }
             }
             IncomingMessage::Shutdown => {
@@ -864,20 +887,26 @@ mod tests {
     fn dispatcher_routes_stream_affinity_and_isolates_per_job_cancel() {
         let disp = JobDispatcher::new(2);
 
-        assert!(disp.dispatch(
-            1,
-            "transcode".to_string(),
-            vec![],
-            serde_json::json!({"stream_key": "movie-a"}),
-            vec![],
-        ));
-        assert!(disp.dispatch(
-            2,
-            "transcode".to_string(),
-            vec![],
-            serde_json::json!({"stream_key": "movie-b"}),
-            vec![],
-        ));
+        assert_eq!(
+            disp.dispatch(
+                1,
+                "transcode".to_string(),
+                vec![],
+                serde_json::json!({"stream_key": "movie-a"}),
+                vec![],
+            ),
+            DispatchOutcome::Dispatched
+        );
+        assert_eq!(
+            disp.dispatch(
+                2,
+                "transcode".to_string(),
+                vec![],
+                serde_json::json!({"stream_key": "movie-b"}),
+                vec![],
+            ),
+            DispatchOutcome::Dispatched
+        );
 
         let j1 = disp.take_job(0).expect("slot 0 job");
         let j2 = disp.take_job(1).expect("slot 1 job");
@@ -895,13 +924,16 @@ mod tests {
         // Next seek for "movie-b" must route straight back to slot 1 (warm session hit)
         // reusing the exact same per-slot Arc<CancelState> with canceled reset to false.
         let slot1_cancel_ptr = Arc::as_ptr(&j2.cancel);
-        assert!(disp.dispatch(
-            3,
-            "transcode".to_string(),
-            vec![],
-            serde_json::json!({"stream_key": "movie-b"}),
-            vec![],
-        ));
+        assert_eq!(
+            disp.dispatch(
+                3,
+                "transcode".to_string(),
+                vec![],
+                serde_json::json!({"stream_key": "movie-b"}),
+                vec![],
+            ),
+            DispatchOutcome::Dispatched
+        );
         let j3 = disp.take_job(1).expect("slot 1 affinity hit for movie-b");
         assert_eq!(j3.id, 3);
         assert_eq!(Arc::as_ptr(&j3.cancel), slot1_cancel_ptr);
@@ -917,5 +949,96 @@ mod tests {
         disp.finish_job(1, j3.id, &j3.stream_key);
         assert!(disp.take_job(0).is_none());
         assert!(disp.take_job(1).is_none());
+    }
+
+    #[test]
+    fn dispatch_returns_immediately_when_busy_and_ctrl_reader_stays_non_blocking() {
+        use std::io::{Read, Write};
+
+        let disp = Arc::new(JobDispatcher::new(1));
+        assert_eq!(
+            disp.dispatch(
+                1,
+                "transcode".to_string(),
+                vec![],
+                serde_json::json!({"job_id": "j1", "stream_key": "movie-a"}),
+                vec![],
+            ),
+            DispatchOutcome::Dispatched
+        );
+        let j1 = disp.take_job(0).expect("slot 0 job");
+        assert_eq!(j1.id, 1);
+
+        // Direct dispatch when all slots are busy must return Busy immediately without blocking.
+        assert_eq!(
+            disp.dispatch(
+                2,
+                "transcode".to_string(),
+                vec![],
+                serde_json::json!({"job_id": "j2"}),
+                vec![],
+            ),
+            DispatchOutcome::Busy
+        );
+        assert!(!j1.cancel.is_canceled());
+
+        // Verify ctrl_reader_main emits an immediate busy error and still processes
+        // Ping, Cancel, and Shutdown without blocking while slot 0 remains occupied.
+        let (mut host_sock, child_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let child_read = child_sock.try_clone().expect("clone child_sock");
+        let child_writer = Arc::new(SocketControlWriter::new(child_sock));
+        let reader_disp = Arc::clone(&disp);
+        let reader_writer = Arc::clone(&child_writer);
+        let reader_thread = thread::spawn(move || {
+            ctrl_reader_main(child_read, reader_writer, reader_disp);
+        });
+
+        let send_frame = |sock: &mut UnixStream, raw: &serde_json::Value| {
+            let bytes = serde_json::to_vec(raw).expect("serialize frame");
+            sock.write_all(&(bytes.len() as u32).to_be_bytes())
+                .expect("write frame len");
+            sock.write_all(&bytes).expect("write frame payload");
+            sock.flush().expect("flush frame");
+        };
+        let recv_frame = |sock: &mut UnixStream| -> OutgoingMessage {
+            let mut hdr = [0u8; 4];
+            sock.read_exact(&mut hdr).expect("read reply len");
+            let len = u32::from_be_bytes(hdr) as usize;
+            let mut buf = vec![0u8; len];
+            sock.read_exact(&mut buf).expect("read reply payload");
+            serde_json::from_slice(&buf).expect("parse OutgoingMessage")
+        };
+
+        send_frame(
+            &mut host_sock,
+            &serde_json::json!({
+                "op": "run",
+                "id": 3,
+                "kind": "transcode",
+                "fds": [],
+                "spec": {"job_id": "j3"}
+            }),
+        );
+        assert_eq!(
+            recv_frame(&mut host_sock),
+            OutgoingMessage::Err {
+                id: 3,
+                job_id: "j3".to_string(),
+                code: "busy".to_string(),
+                message: "all worker slots busy".to_string(),
+                fallback_ok: true,
+            }
+        );
+
+        send_frame(&mut host_sock, &serde_json::json!({"op": "ping"}));
+        assert_eq!(recv_frame(&mut host_sock), OutgoingMessage::Pong);
+
+        send_frame(&mut host_sock, &serde_json::json!({"op": "cancel", "id": 1}));
+        send_frame(&mut host_sock, &serde_json::json!({"op": "shutdown"}));
+        reader_thread.join().expect("ctrl_reader_main thread join");
+
+        assert!(j1.cancel.is_canceled());
+        assert!(j1.cancel.is_shutdown());
+        disp.finish_job(0, j1.id, &j1.stream_key);
     }
 }

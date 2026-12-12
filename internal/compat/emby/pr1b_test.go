@@ -441,3 +441,322 @@ func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbyPlayingStoppedReleasesTranscodeSession(t *testing.T) {
+	env := newP4EmbyEnv(t)
+	h := env.handler
+
+	var committed playstate.ItemState
+	env.playstate.OnDelta(func(st playstate.ItemState) {
+		committed = st
+	})
+
+	body, err := json.Marshal(map[string]any{
+		"ItemId":        idcodec.EncodeHex32(101),
+		"PositionTicks": int64(60_000) * TicksPerMillisecond,
+	})
+	if err != nil {
+		t.Fatalf("marshal stopped request: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/emby/Sessions/Playing/Stopped", bytes.NewReader(body))
+	req.Header.Set("X-Emby-Token", env.aliceToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("POST /emby/Sessions/Playing/Stopped status = %d, want 204 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	env.releasedMu.Lock()
+	released := append([]int64(nil), env.releasedSessions...)
+	env.releasedMu.Unlock()
+
+	found := false
+	for _, sid := range released {
+		if sid == env.alicePrincipal.SessionID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected session %d to be released on Playing/Stopped, got released=%v", env.alicePrincipal.SessionID, released)
+	}
+
+	if committed.ItemID != 101 || committed.PositionMS != 60_000 {
+		t.Fatalf("committed playstate = %+v, want item=101 pos=60000", committed)
+	}
+}
+
+func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	evBus := bus.NewMemoryBus("node-trickplay-policy")
+	t.Cleanup(func() { _ = evBus.Close() })
+
+	idRepo := identity.NewMemoryRepository()
+	idSvc := identity.NewService(idRepo, evBus, identity.WithBcryptCost(4), identity.WithClock(clock))
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	allowTC := true
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "alice",
+		Password:         "pass123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	_, principal, err := idSvc.Authenticate(ctx, "alice", "pass123", "Infuse", "dev-1", "emby", 0)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	var bifBuf bytes.Buffer
+	if err := bif.Encode(&bifBuf, 10_000, [][]byte{{0xFF, 0xD8, 0xFF, 0xD9}}); err != nil {
+		t.Fatalf("bif.Encode: %v", err)
+	}
+	bifBytes := bifBuf.Bytes()
+
+	blobStore := blob.NewMemoryStore(blob.WithClock(clock))
+	bifKey, _, err := blobStore.Put(ctx, bytes.NewReader(bifBytes))
+	if err != nil {
+		t.Fatalf("blobStore.Put: %v", err)
+	}
+
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"Movies/Arrival.mkv": []byte("movie"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	t.Cleanup(func() { _ = memBackend.Close() })
+
+	movie := catalog.ItemSummary{ID: 101, LibraryID: 1, Kind: catalog.KindMovie, Title: "Arrival", SortTitle: "Arrival", ReleaseYear: 2016}
+	catRepo := &testCatalogRepo{
+		shards: map[int64]catalog.LibraryShardData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
+				Items:   []catalog.ItemSummary{movie},
+			},
+		},
+		details: map[int64]*catalog.ItemDetail{
+			101: {
+				ItemSummary: movie,
+				Versions: []catalog.MediaVersion{{
+					ID: 1001, ItemID: 101, IsDefault: true,
+					Assets: []catalog.MediaAsset{{
+						ID: 6001, VersionID: 1001, LibraryID: 1, RelPath: "Movies/Arrival.mkv", Container: "mkv",
+					}},
+				}},
+			},
+		},
+	}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte("trickplay-policy-secret-32-bytes")},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	resolver := &testAssetResolver{
+		assets: map[int64]mediaplane.AssetMeta{
+			6001: {
+				AssetID: 6001, ItemID: 101, LibraryID: 1, RelPath: "Movies/Arrival.mkv", Container: "mkv",
+				Attachments: []mediaplane.AttachmentMeta{
+					{Filename: mediaplane.TrickplayBIFFilename, MimeType: mediaplane.ContentTypeBIF, BlobKey: bifKey},
+				},
+			},
+		},
+		backend: memBackend,
+	}
+	mp, err := mediaplane.NewService(mediaplane.Config{
+		Signer: signer,
+		Assets: resolver,
+		Blobs:  blobStore,
+		Now:    clock,
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+
+	adapter := NewAdapter(Config{
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		MediaPlane: mp,
+		Blobs:      blobStore,
+		Bus:        evBus,
+		Now:        clock,
+	})
+	t.Cleanup(func() { _ = adapter.Close() })
+
+	itemHex := idcodec.EncodeHex32(101)
+	path := "/emby/Videos/" + itemHex + "/Trickplay/320/0.bif"
+
+	// 1. Fresh ticket carrying current PolicyVersion succeeds (200).
+	freshTok, _, err := signer.Sign(ticket.Claims{
+		UserID:        principal.User.ID,
+		SessionID:     principal.SessionID,
+		AssetID:       6001,
+		PolicyVersion: principal.User.PolicyVersion,
+		AllowedPrefix: "/emby/videos/",
+		AllowDirect:   true,
+	}, now, time.Hour)
+	if err != nil {
+		t.Fatalf("Sign fresh ticket: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	adapter.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"?ticket="+freshTok, nil))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), bifBytes) {
+		t.Fatalf("fresh ticket status=%d len=%d, want 200 len=%d", rec.Code, rec.Body.Len(), len(bifBytes))
+	}
+
+	// 2. Bumping user PolicyVersion invalidates the previously minted ticket (401).
+	newAllowTC := false
+	if _, err := idSvc.UpdateUserPolicy(ctx, principal.User.ID, identity.PolicyUpdate{
+		AllowTranscode: &newAllowTC,
+	}); err != nil {
+		t.Fatalf("UpdateUserPolicy: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	adapter.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"?ticket="+freshTok, nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("stale PolicyVersion ticket status = %d, want 401 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 3. Adapter without identity service fails closed (503) instead of defaulting to AllLibraries.
+	noIDAdapter := NewAdapter(Config{
+		Catalog:    catSvc,
+		MediaPlane: mp,
+		Blobs:      blobStore,
+		Now:        clock,
+	})
+	t.Cleanup(func() { _ = noIDAdapter.Close() })
+	rec = httptest.NewRecorder()
+	noIDAdapter.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"?ticket="+freshTok, nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil identity trickplay status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestEmbyWebSocketNonBlockingPushDropsSlowClient(t *testing.T) {
+	env := newP4EmbyEnv(t)
+	srv := httptest.NewServer(env.handler)
+	defer srv.Close()
+
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Connect a healthy client that reads pushed frames.
+	healthyConn, _, err := websocket.Dial(ctx, wsBase+"/embywebsocket?api_key="+env.aliceToken, nil)
+	if err != nil {
+		t.Fatalf("dial healthy ws: %v", err)
+	}
+	defer func() { _ = healthyConn.CloseNow() }()
+
+	// Register a simulated stalled client whose outbound queue is completely full
+	// and has no writer draining it.
+	slowCtx, slowCancel := context.WithCancel(context.Background())
+	defer slowCancel()
+	slowWC := &wsConn{
+		cancel:    slowCancel,
+		sendCh:    make(chan []byte, wsOutboundQueueCap),
+		sessionID: env.alicePrincipal.SessionID,
+		userID:    env.alicePrincipal.User.ID,
+		access:    userAccessFromUser(env.alicePrincipal.User),
+	}
+	for range wsOutboundQueueCap {
+		slowWC.sendCh <- []byte(`{"MessageType":"KeepAlive"}`)
+	}
+	if !env.adapter.registerWS(slowWC) {
+		t.Fatal("registerWS(slowWC) returned false")
+	}
+	defer env.adapter.unregisterWS(slowWC)
+
+	// Push fan-out must complete immediately without blocking for wsWriteTimeout (5s).
+	start := time.Now()
+	env.adapter.pushUserDataChanged(playstate.ItemState{
+		UserID:     env.alicePrincipal.User.ID,
+		ItemID:     101,
+		PositionMS: 12_345,
+		Watched:    false,
+	})
+	env.adapter.pushPlaystateCommand(env.alicePrincipal.SessionID, "Pause", nil, env.alicePrincipal.User.ID)
+	env.adapter.pushLibraryChanged(catalogDeltaBusMsg{LibraryID: 1, ItemID: 101, Upserted: 1})
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("event-bus WebSocket fan-out stalled for %v on slow client, want non-blocking (<500ms)", elapsed)
+	}
+
+	// Slow client must have been closed via closeNow().
+	select {
+	case <-slowCtx.Done():
+	default:
+		t.Fatal("expected stalled wsConn to be canceled when outbound queue overflowed")
+	}
+
+	// Healthy client must still receive its UserDataChanged push promptly.
+	_, raw, err := healthyConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("healthy client read: %v", err)
+	}
+	var msg embyWSOutbound
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("unmarshal pushed frame: %v", err)
+	}
+	if msg.MessageType != "UserDataChanged" {
+		t.Fatalf("healthy client got MessageType=%q, want UserDataChanged", msg.MessageType)
+	}
+}
+
+func TestEmbyWebSocketRejectsCrossSchemeOrigin(t *testing.T) {
+	if sameOriginHost("example.com", "http", "example.com", "https") {
+		t.Fatal("sameOriginHost accepted http Origin against https request (implicit ports)")
+	}
+	if sameOriginHost("example.com", "https", "example.com", "http") {
+		t.Fatal("sameOriginHost accepted https Origin against http request (implicit ports)")
+	}
+	if sameOriginHost("example.com:8096", "http", "example.com:8096", "https") {
+		t.Fatal("sameOriginHost accepted http Origin against https request (explicit matching port)")
+	}
+	if !sameOriginHost("example.com", "https", "example.com:443", "https") {
+		t.Fatal("sameOriginHost rejected equivalent https Origin with default port 443")
+	}
+
+	env := newP4EmbyEnv(t)
+
+	// HTTP Origin against an HTTPS (X-Forwarded-Proto: https) upgrade request MUST be rejected with 403.
+	req := httptest.NewRequest(http.MethodGet, "/embywebsocket?api_key="+env.aliceToken, nil)
+	req.Host = "media.example.com"
+	req.Header.Set("Origin", "http://media.example.com")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	rec := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-scheme http Origin against https request status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// HTTPS Origin against plain HTTP upgrade request MUST also be rejected with 403.
+	req2 := httptest.NewRequest(http.MethodGet, "/embywebsocket?api_key="+env.aliceToken, nil)
+	req2.Host = "media.example.com"
+	req2.Header.Set("Origin", "https://media.example.com")
+	req2.Header.Set("Connection", "Upgrade")
+	req2.Header.Set("Upgrade", "websocket")
+	rec2 := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("cross-scheme https Origin against http request status = %d, want 403 (body=%s)", rec2.Code, rec2.Body.String())
+	}
+}

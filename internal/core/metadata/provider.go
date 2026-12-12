@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	defaultHTTPProviderTimeout = 10 * time.Second
-	maxHTTPProviderJSONBytes   = 2 << 20 // 2 MiB JSON response cap
-	maxTMDBSearchCandidates    = 20
+	defaultHTTPProviderTimeout  = 10 * time.Second
+	maxHTTPProviderJSONBytes    = 2 << 20  // 2 MiB JSON response cap
+	maxHTTPProviderArtworkBytes = 16 << 20 // 16 MiB artwork download cap (<= maxArtworkBytes)
+	maxTMDBSearchCandidates     = 20
 )
 
 var (
@@ -91,6 +92,14 @@ type MetadataProvider interface {
 	Fetch(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, error)
 }
 
+// ArtworkMetadataProvider is an optional extension of MetadataProvider for
+// providers that also return raw artwork bytes (keyed by artwork slot such as
+// "poster", "backdrop", "still") alongside canonical metadata.
+type ArtworkMetadataProvider interface {
+	MetadataProvider
+	FetchWithArtwork(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, map[string][]byte, error)
+}
+
 // SubtitleProvider abstracts out-of-process subtitle candidate discovery.
 type SubtitleProvider interface {
 	Name() string
@@ -117,8 +126,9 @@ type HTTPProvider struct {
 }
 
 var (
-	_ MetadataProvider = (*HTTPProvider)(nil)
-	_ SubtitleProvider = (*HTTPProvider)(nil)
+	_ MetadataProvider        = (*HTTPProvider)(nil)
+	_ ArtworkMetadataProvider = (*HTTPProvider)(nil)
+	_ SubtitleProvider        = (*HTTPProvider)(nil)
 )
 
 // NewHTTPProvider validates cfg and constructs an HTTPProvider.
@@ -199,23 +209,114 @@ func (p *HTTPProvider) Search(ctx context.Context, req ProviderSearchRequest) ([
 	return out, nil
 }
 
+type httpProviderMetadataResponse struct {
+	metacodec.CanonicalMetadata
+	ArtworkURLs map[string]string `json:"artwork_urls,omitempty"`
+}
+
 // Fetch retrieves and strictly validates a goby.meta.v1 document via
 // POST <baseURL>/v1/metadata.
 func (p *HTTPProvider) Fetch(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, error) {
-	if err := ctx.Err(); err != nil {
+	resp, err := p.fetchMetadataResponse(ctx, req)
+	if err != nil {
 		return metacodec.CanonicalMetadata{}, err
+	}
+	return resp.CanonicalMetadata, nil
+}
+
+// FetchWithArtwork retrieves a validated goby.meta.v1 document via
+// POST <baseURL>/v1/metadata and downloads any valid external HTTP(S) artwork
+// URLs returned in artwork or artwork_urls without following redirects.
+func (p *HTTPProvider) FetchWithArtwork(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, map[string][]byte, error) {
+	resp, err := p.fetchMetadataResponse(ctx, req)
+	if err != nil {
+		return metacodec.CanonicalMetadata{}, nil, err
+	}
+
+	candidates := make(map[string]string, len(resp.Artwork)+len(resp.ArtworkURLs))
+	for slot, rawURL := range resp.Artwork {
+		if norm := strings.ToLower(strings.TrimSpace(slot)); norm != "" {
+			candidates[norm] = rawURL
+		}
+	}
+	for slot, rawURL := range resp.ArtworkURLs {
+		if norm := strings.ToLower(strings.TrimSpace(slot)); norm != "" {
+			candidates[norm] = rawURL
+		}
+	}
+
+	var artwork map[string][]byte
+	for _, slot := range sortedMapKeys(candidates) {
+		if err := ctx.Err(); err != nil {
+			return metacodec.CanonicalMetadata{}, nil, err
+		}
+		data, ok := p.downloadArtwork(ctx, candidates[slot])
+		if !ok {
+			continue
+		}
+		if artwork == nil {
+			artwork = make(map[string][]byte, len(candidates))
+		}
+		artwork[slot] = data
+	}
+
+	doc := resp.CanonicalMetadata
+	doc.Artwork = nil
+	return doc, artwork, nil
+}
+
+func (p *HTTPProvider) fetchMetadataResponse(ctx context.Context, req ProviderMetadataRequest) (httpProviderMetadataResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return httpProviderMetadataResponse{}, err
 	}
 	if strings.TrimSpace(req.ExternalID) == "" {
-		return metacodec.CanonicalMetadata{}, fmt.Errorf("metadata: provider %q: external_id is required", p.name)
+		return httpProviderMetadataResponse{}, fmt.Errorf("metadata: provider %q: external_id is required", p.name)
 	}
-	var doc metacodec.CanonicalMetadata
-	if err := p.doPostJSON(ctx, "/v1/metadata", req, &doc); err != nil {
-		return metacodec.CanonicalMetadata{}, err
+	var resp httpProviderMetadataResponse
+	if err := p.doPostJSON(ctx, "/v1/metadata", req, &resp); err != nil {
+		return httpProviderMetadataResponse{}, err
 	}
-	if err := doc.Validate(); err != nil {
-		return metacodec.CanonicalMetadata{}, fmt.Errorf("metadata: provider %q returned invalid canonical metadata: %w", p.name, err)
+	if err := resp.CanonicalMetadata.Validate(); err != nil {
+		return httpProviderMetadataResponse{}, fmt.Errorf("metadata: provider %q returned invalid canonical metadata: %w", p.name, err)
 	}
-	return doc, nil
+	return resp, nil
+}
+
+func (p *HTTPProvider) downloadArtwork(ctx context.Context, rawURL string) ([]byte, bool) {
+	cleanURL := sanitizeExternalHTTPURL(rawURL)
+	if cleanURL == "" {
+		return nil, false
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cleanURL, nil)
+	if err != nil {
+		return nil, false
+	}
+	client := p.client
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPProviderTimeout}
+	}
+	noRedirectClient := *client
+	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := noRedirectClient.Do(httpReq)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPProviderArtworkBytes+1))
+	if err != nil || int64(len(data)) > maxHTTPProviderArtworkBytes {
+		return nil, false
+	}
+	if _, err := DetectImageFormat(data); err != nil {
+		return nil, false
+	}
+	return data, true
 }
 
 // SearchSubtitles queries POST <baseURL>/v1/subtitles/search for subtitle matches.
@@ -424,7 +525,10 @@ type TMDBProviderAdapter struct {
 	scraper *TMDBScraper
 }
 
-var _ MetadataProvider = (*TMDBProviderAdapter)(nil)
+var (
+	_ MetadataProvider        = (*TMDBProviderAdapter)(nil)
+	_ ArtworkMetadataProvider = (*TMDBProviderAdapter)(nil)
+)
 
 // NewTMDBProviderAdapter wraps scraper as a MetadataProvider.
 func NewTMDBProviderAdapter(scraper *TMDBScraper) *TMDBProviderAdapter {
@@ -564,15 +668,22 @@ func (a *TMDBProviderAdapter) Search(ctx context.Context, req ProviderSearchRequ
 
 // Fetch retrieves a validated CanonicalMetadata document from TMDB for req.ExternalID.
 func (a *TMDBProviderAdapter) Fetch(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, error) {
+	doc, _, err := a.FetchWithArtwork(ctx, req)
+	return doc, err
+}
+
+// FetchWithArtwork retrieves a validated CanonicalMetadata document and any
+// downloaded raw artwork bytes from TMDB for req.ExternalID.
+func (a *TMDBProviderAdapter) FetchWithArtwork(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, map[string][]byte, error) {
 	if a == nil || a.scraper == nil {
-		return metacodec.CanonicalMetadata{}, errors.New("metadata: nil tmdb scraper")
+		return metacodec.CanonicalMetadata{}, nil, errors.New("metadata: nil tmdb scraper")
 	}
 	if err := ctx.Err(); err != nil {
-		return metacodec.CanonicalMetadata{}, err
+		return metacodec.CanonicalMetadata{}, nil, err
 	}
 	extID := strings.TrimSpace(req.ExternalID)
 	if extID == "" {
-		return metacodec.CanonicalMetadata{}, errors.New("metadata: tmdb external_id is required")
+		return metacodec.CanonicalMetadata{}, nil, errors.New("metadata: tmdb external_id is required")
 	}
 
 	scrapeReq := ScrapeRequest{
@@ -585,14 +696,14 @@ func (a *TMDBProviderAdapter) Fetch(ctx context.Context, req ProviderMetadataReq
 			"tmdb_series": extID,
 		},
 	}
-	doc, _, err := a.scraper.Fetch(ctx, scrapeReq)
+	doc, artwork, err := a.scraper.Fetch(ctx, scrapeReq)
 	if err != nil {
-		return metacodec.CanonicalMetadata{}, err
+		return metacodec.CanonicalMetadata{}, nil, err
 	}
 	if err := doc.Validate(); err != nil {
-		return metacodec.CanonicalMetadata{}, fmt.Errorf("metadata: tmdb returned invalid canonical metadata: %w", err)
+		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: tmdb returned invalid canonical metadata: %w", err)
 	}
-	return doc, nil
+	return doc, artwork, nil
 }
 
 func scoreTMDBCandidate(title, origTitle string, year int, query string, wantYear int, rank int) float64 {

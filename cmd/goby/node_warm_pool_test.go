@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +21,8 @@ import (
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
+	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const (
@@ -119,8 +124,8 @@ func runNodeWarmHelperProcess() int {
 				_ = conn.Send(helperwire.Message{Op: helperwire.OpErr, ID: msg.ID, Code: "bad_job", Message: err.Error()})
 				continue
 			}
-			appendLog(fmt.Sprintf("JOB pid=%d input_mode=%s stream_key=%s reverse_hwmap=%v",
-				os.Getpid(), job.InputMode, job.StreamKey, job.VAAPIVulkanReverseHWMap))
+			appendLog(fmt.Sprintf("JOB pid=%d mode=%s framing=%s input_mode=%s stream_key=%s reverse_hwmap=%v",
+				os.Getpid(), job.Mode, job.OutputFraming, job.InputMode, job.StreamKey, job.VAAPIVulkanReverseHWMap))
 
 			if inFD != nil {
 				_, _ = io.Copy(io.Discard, inFD)
@@ -151,29 +156,36 @@ func runNodeWarmHelperProcess() int {
 				continue
 			}
 			if outFD != nil {
-				fw := mediaframe.NewWriter(outFD)
-				_ = fw.WriteFrame(mediaframe.Header{
-					Type:      mediaframe.TypeInit,
-					Flags:     mediaframe.FlagVideo,
-					SegIndex:  mediaframe.NoSegment,
-					PartIndex: mediaframe.NoPart,
-				}, initSeg)
-				for i, frag := range frags {
+				if strings.EqualFold(job.OutputFraming, helperwire.FramingRawFMP4) {
+					_, _ = outFD.Write(initSeg)
+					for _, frag := range frags {
+						_, _ = outFD.Write(frag)
+					}
+				} else {
+					fw := mediaframe.NewWriter(outFD)
 					_ = fw.WriteFrame(mediaframe.Header{
-						Type:       mediaframe.TypePart,
-						Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
-						SegIndex:   uint32(job.StartSegment + i),
-						PartIndex:  0,
-						StartUS:    (job.StartMS + int64(i)*4000) * 1000,
-						DurationUS: 4_000_000,
-					}, frag)
+						Type:      mediaframe.TypeInit,
+						Flags:     mediaframe.FlagVideo,
+						SegIndex:  mediaframe.NoSegment,
+						PartIndex: mediaframe.NoPart,
+					}, initSeg)
+					for i, frag := range frags {
+						_ = fw.WriteFrame(mediaframe.Header{
+							Type:       mediaframe.TypePart,
+							Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR | mediaframe.FlagFinalPart,
+							SegIndex:   uint32(job.StartSegment + i),
+							PartIndex:  0,
+							StartUS:    (job.StartMS + int64(i)*4000) * 1000,
+							DurationUS: 4_000_000,
+						}, frag)
+					}
+					_ = fw.WriteFrame(mediaframe.Header{
+						Type:      mediaframe.TypeEOS,
+						Flags:     mediaframe.FlagVideo | mediaframe.FlagFinalPart,
+						SegIndex:  mediaframe.NoSegment,
+						PartIndex: mediaframe.NoPart,
+					}, nil)
 				}
-				_ = fw.WriteFrame(mediaframe.Header{
-					Type:      mediaframe.TypeEOS,
-					Flags:     mediaframe.FlagVideo | mediaframe.FlagFinalPart,
-					SegIndex:  mediaframe.NoSegment,
-					PartIndex: mediaframe.NoPart,
-				}, nil)
 			}
 			closeFDs()
 			_ = conn.Send(helperwire.Message{
@@ -433,5 +445,87 @@ func TestConfigWarmPoolSingleNodeEnvVars(t *testing.T) {
 		cfg.MaxJobsPerHelper != 128 ||
 		cfg.GPUCacheDir != "/var/cache/goby-gpu" {
 		t.Fatalf("unexpected warm pool config: %+v", cfg)
+	}
+}
+
+func TestServeProgressiveUsesRawFMP4Framing(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "progressive-helper.log")
+	mediaDir := filepath.Join(tmpDir, "media")
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll mediaDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mediaDir, "movie.mkv"), []byte("synthetic"), 0o644); err != nil {
+		t.Fatalf("WriteFile movie.mkv: %v", err)
+	}
+	backend, err := storage.NewPOSIXBackend(mediaDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	t.Setenv(envWantNodeWarmHelper, "1")
+	t.Setenv(envNodeWarmHelperLog, logPath)
+
+	hw := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+	pool := gpupool.New(gpupool.Config{
+		HelperBin:      os.Args[0],
+		HelperArgs:     []string{"-test.run=^TestNodeWarmHelperSubprocess$", "--"},
+		PoolSize:       1,
+		StartupTimeout: 5 * time.Second,
+		CancelTimeout:  time.Second,
+		CacheDir:       filepath.Join(tmpDir, "gpu-cache"),
+		Hardware:       hw,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+
+	adapter := &schedulerTranscodeAdapter{
+		warmPool: pool,
+		localHW:  hw,
+	}
+	rec := httptest.NewRecorder()
+	httpReq := httptest.NewRequest(http.MethodGet, "/media/v1/assets/88/progressive", nil)
+	err = adapter.ServeProgressive(ctx, rec, httpReq, mediaplane.ProgressiveRequest{
+		Asset: mediaplane.AssetMeta{
+			AssetID: 88,
+			RelPath: "movie.mkv",
+			Video:   &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720, BitDepth: 8},
+		},
+		Backend:       backend,
+		Container:     "mp4",
+		ProfileHash:   "h264_720p",
+		AudioTrackIdx: -1,
+	})
+	if err != nil {
+		t.Fatalf("ServeProgressive: %v", err)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ServeProgressive status = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "video/mp4" {
+		t.Fatalf("Content-Type = %q, want video/mp4", ct)
+	}
+	body := rec.Body.Bytes()
+	if len(body) < 8 {
+		t.Fatalf("expected non-empty fMP4 body, got %d bytes", len(body))
+	}
+	if bytes.HasPrefix(body, []byte("GMF1")) {
+		t.Fatalf("ServeProgressive leaked mediaframe.v1 binary header into video/mp4 stream")
+	}
+	if string(body[4:8]) != "ftyp" {
+		t.Fatalf("expected raw fMP4 starting with ftyp box at offset 4..8, got %q", string(body[4:8]))
+	}
+
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read helper log: %v", err)
+	}
+	if !strings.Contains(string(rawLog), "mode=progressive framing=raw_fmp4") {
+		t.Fatalf("expected helper to receive mode=progressive framing=raw_fmp4, got log:\n%s", string(rawLog))
 	}
 }

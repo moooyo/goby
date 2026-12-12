@@ -656,6 +656,7 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		InputMode:               inputMode,
 		InputURL:                inputPath,
 		OutputContainer:         container,
+		OutputFraming:           helperwire.FramingRawFMP4,
 		StartMS:                 progSpec.StartMS,
 		VideoStreamIndex:        progSpec.VideoStreamIndex,
 		AudioStreamIndex:        progSpec.AudioStreamIndex,

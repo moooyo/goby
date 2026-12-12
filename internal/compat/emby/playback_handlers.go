@@ -1303,6 +1303,10 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 		}
 		assetID = selectAssetID(detail.Versions, queryParam(r.URL.Query(), "MediaSourceId"))
 	} else if ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam) != "" {
+		if a.identity == nil {
+			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
+			return
+		}
 		claims, err := a.mediaPlane.AuthorizeRequest(r)
 		if err != nil {
 			if errors.Is(err, mediaplane.ErrForbidden) {
@@ -1312,19 +1316,24 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired ticket")
 			return
 		}
-		access := catalog.UserAccess{AllLibraries: true}
-		if a.identity != nil && claims.UserID > 0 {
-			u, err := a.identity.GetUser(r.Context(), claims.UserID)
-			if err != nil {
-				writeEmbyError(w, http.StatusUnauthorized, "invalid ticket user")
-				return
-			}
-			if u.Disabled {
-				writeEmbyError(w, http.StatusForbidden, "user account disabled")
-				return
-			}
-			access = userAccessFromUser(u)
+		if claims.UserID <= 0 {
+			writeEmbyError(w, http.StatusUnauthorized, "invalid ticket user")
+			return
 		}
+		u, err := a.identity.GetUser(r.Context(), claims.UserID)
+		if err != nil {
+			writeEmbyError(w, http.StatusUnauthorized, "invalid ticket user")
+			return
+		}
+		if u.Disabled {
+			writeEmbyError(w, http.StatusForbidden, "user account disabled")
+			return
+		}
+		if claims.PolicyVersion > 0 && claims.PolicyVersion < u.PolicyVersion {
+			writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
+			return
+		}
+		access := userAccessFromUser(u)
 		detail, err := a.catalog.GetDetailStatic(r.Context(), access, itemID)
 		if err != nil {
 			writeCatalogError(w, err)
@@ -1487,7 +1496,7 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 
 // POST /emby/Sessions/Playing/Stopped
 func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Request) {
-	if a.playstate == nil {
+	if a.playbackFacade == nil || a.playstate == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "playstate service unavailable")
 		return
 	}
@@ -1504,27 +1513,22 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	var durationMS int64
-	if a.catalog != nil {
-		access := userAccessFromUser(principal.User)
-		summary, err := a.catalog.GetItemStaticSummary(r.Context(), access, itemID)
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		durationMS = summary.DurationMS
-	}
-
-	if _, err := a.playstate.ReportStopped(
+	if _, err := a.playbackFacade.StopSession(
 		r.Context(),
-		principal.SessionID,
-		principal.User.ID,
+		principal,
+		userAccessFromUser(principal.User),
 		itemID,
 		ticksToMS(req.PositionTicks),
-		durationMS,
-		a.now().UTC(),
+		0,
 	); err != nil {
-		writeEmbyError(w, http.StatusInternalServerError, "failed to record playback stop")
+		switch {
+		case errors.Is(err, playback.ErrServiceUnavailable):
+			writeEmbyError(w, http.StatusServiceUnavailable, "playstate service unavailable")
+		case errors.Is(err, catalog.ErrNotFound), errors.Is(err, catalog.ErrForbidden):
+			writeCatalogError(w, err)
+		default:
+			writeEmbyError(w, http.StatusInternalServerError, "failed to record playback stop")
+		}
 		return
 	}
 

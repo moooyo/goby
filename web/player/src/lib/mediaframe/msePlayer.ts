@@ -97,6 +97,15 @@ interface TrackPipeline {
   abortController: AbortController | null;
   streamingPromise: Promise<void> | null;
   initSent: boolean;
+  quotaRetries: number;
+  quotaRetryTimer: ReturnType<typeof setTimeout> | null;
+}
+
+function isQuotaExceededError(err: unknown): boolean {
+  if (typeof DOMException !== 'undefined' && err instanceof DOMException) {
+    return err.name === 'QuotaExceededError';
+  }
+  return typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'QuotaExceededError';
 }
 
 /**
@@ -108,6 +117,9 @@ interface TrackPipeline {
  * hot-switching without interrupting the sibling track.
  */
 export class NativeMediaFramePlayer {
+  private static readonly MAX_QUOTA_RETRIES = 6;
+  private static readonly QUOTA_RETRY_DELAY_MS = 250;
+
   private readonly video: HTMLVideoElement;
   private readonly manifest: NativeStreamManifestDTO;
   private readonly resolveUrl: (rawPath: string) => string;
@@ -131,13 +143,15 @@ export class NativeMediaFramePlayer {
   private autoQuality = true;
   private destroyed = false;
   private hasPlayedFrame = false;
+  private pendingInitialSeekSec: number | null = null;
   private mmsStreamingAllowed = true;
   private backpressureWake: Array<() => void> = [];
 
   // Tighter buffer bounds for ManagedMediaSource (iOS Safari memory budget).
+  // bufferAheadSec shrinks dynamically under QuotaExceededError pressure.
   private readonly evictBehindSec: number;
-  private readonly maxBufferAheadSec: number;
-  private readonly resumeBufferAheadSec: number;
+  private bufferAheadSec: number;
+  private resumeBufferAheadSec: number;
 
   constructor(opts: NativeMediaFramePlayerOptions, engine: DetectedMseEngine) {
     this.video = opts.video;
@@ -162,11 +176,11 @@ export class NativeMediaFramePlayer {
 
     if (engine.kind === 'managed') {
       this.evictBehindSec = 15;
-      this.maxBufferAheadSec = 24;
+      this.bufferAheadSec = 24;
       this.resumeBufferAheadSec = 12;
     } else {
       this.evictBehindSec = 30;
-      this.maxBufferAheadSec = 45;
+      this.bufferAheadSec = 45;
       this.resumeBufferAheadSec = 20;
     }
   }
@@ -273,6 +287,7 @@ export class NativeMediaFramePlayer {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.pendingInitialSeekSec = null;
 
     this.video.removeEventListener('seeking', this.handleVideoSeeking);
     this.video.removeEventListener('timeupdate', this.handleVideoTimeUpdate);
@@ -280,6 +295,10 @@ export class NativeMediaFramePlayer {
 
     for (const tp of this.tracks) {
       tp.epoch += 1;
+      if (tp.quotaRetryTimer !== null) {
+        clearTimeout(tp.quotaRetryTimer);
+        tp.quotaRetryTimer = null;
+      }
       tp.abortController?.abort();
       tp.abortController = null;
       tp.ops.length = 0;
@@ -341,6 +360,7 @@ export class NativeMediaFramePlayer {
 
   private handleVideoPlaying = (): void => {
     this.hasPlayedFrame = true;
+    this.pendingInitialSeekSec = null;
   };
 
   private handleStartStreaming = (): void => {
@@ -372,9 +392,11 @@ export class NativeMediaFramePlayer {
     }
 
     if (this.startSec > 0) {
+      this.pendingInitialSeekSec = this.startSec;
       try {
         this.video.currentTime = this.startSec;
       } catch {
+        this.pendingInitialSeekSec = null;
         // Ignore initial seek rejection before first frame.
       }
     }
@@ -404,6 +426,8 @@ export class NativeMediaFramePlayer {
       abortController: null,
       streamingPromise: null,
       initSent: false,
+      quotaRetries: 0,
+      quotaRetryTimer: null,
     };
     sb.addEventListener('updateend', () => {
       this.drainOps(tp);
@@ -418,6 +442,14 @@ export class NativeMediaFramePlayer {
   private handleVideoSeeking = (): void => {
     if (this.destroyed || this.tracks.length === 0) return;
     const targetSec = this.video.currentTime;
+    if (
+      this.pendingInitialSeekSec !== null &&
+      Math.abs(targetSec - this.pendingInitialSeekSec) < 0.5
+    ) {
+      this.pendingInitialSeekSec = null;
+      return;
+    }
+    this.pendingInitialSeekSec = null;
     if (this.isTimeBufferedInAllTracks(targetSec)) {
       return;
     }
@@ -443,7 +475,14 @@ export class NativeMediaFramePlayer {
       let found = false;
       const br = tp.sourceBuffer.buffered;
       for (let i = 0; i < br.length; i += 1) {
-        if (targetSec >= br.start(i) - 0.15 && targetSec <= br.end(i) - 0.15) {
+        const start = br.start(i);
+        const end = br.end(i);
+        if (end - start < 0.2) {
+          if (targetSec >= start && targetSec < end) {
+            found = true;
+            break;
+          }
+        } else if (targetSec >= start && targetSec <= end - 0.15) {
           found = true;
           break;
         }
@@ -462,6 +501,11 @@ export class NativeMediaFramePlayer {
   ): void {
     tp.epoch += 1;
     const myEpoch = tp.epoch;
+    if (tp.quotaRetryTimer !== null) {
+      clearTimeout(tp.quotaRetryTimer);
+      tp.quotaRetryTimer = null;
+    }
+    tp.quotaRetries = 0;
     tp.abortController?.abort();
     tp.ops.length = 0;
     tp.eosReceived = false;
@@ -636,12 +680,37 @@ export class NativeMediaFramePlayer {
           next.data.byteOffset + next.data.byteLength,
         ) as ArrayBuffer;
         tp.sourceBuffer.appendBuffer(ab);
+        tp.quotaRetries = 0;
         tp.ops.shift();
         return; // Wait for updateend.
       } catch (err) {
-        if (err instanceof DOMException && err.name === 'QuotaExceededError') {
+        if (isQuotaExceededError(err)) {
+          tp.quotaRetries += 1;
+          if (tp.quotaRetries > NativeMediaFramePlayer.MAX_QUOTA_RETRIES) {
+            this.failOrFallback('SourceBuffer quota exceeded');
+            return;
+          }
+          this.bufferAheadSec = Math.max(8, Math.floor(this.bufferAheadSec * 0.6));
+          this.resumeBufferAheadSec = Math.min(
+            this.resumeBufferAheadSec,
+            Math.max(4, Math.floor(this.bufferAheadSec * 0.5)),
+          );
           const nowSec = this.video.currentTime;
-          this.evictBehind(tp, nowSec, 3);
+          if (this.evictBehind(tp, nowSec, 1)) {
+            return; // Wait for updateend from remove().
+          }
+          if (this.evictForward(tp, nowSec, 6)) {
+            return; // Wait for updateend from remove().
+          }
+          const retryEpoch = tp.epoch;
+          if (tp.quotaRetryTimer !== null) {
+            clearTimeout(tp.quotaRetryTimer);
+          }
+          tp.quotaRetryTimer = setTimeout(() => {
+            tp.quotaRetryTimer = null;
+            if (this.destroyed || tp.epoch !== retryEpoch) return;
+            this.drainOps(tp);
+          }, NativeMediaFramePlayer.QUOTA_RETRY_DELAY_MS);
           return;
         }
         this.failOrFallback(err instanceof Error ? err.message : 'SourceBuffer append failed');
@@ -650,20 +719,43 @@ export class NativeMediaFramePlayer {
     }
   }
 
-  private evictBehind(tp: TrackPipeline, nowSec: number, behindWindow = this.evictBehindSec): void {
-    if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return;
-    if (tp.sourceBuffer.updating) return;
+  private evictBehind(tp: TrackPipeline, nowSec: number, behindWindow = this.evictBehindSec): boolean {
+    if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return false;
+    if (tp.sourceBuffer.updating) return false;
     const br = tp.sourceBuffer.buffered;
-    if (br.length === 0) return;
+    if (br.length === 0) return false;
     const start = br.start(0);
     const removeEnd = nowSec - behindWindow;
-    if (removeEnd > start + 2) {
+    const minSpan = behindWindow <= 1 ? 0.25 : 2;
+    if (removeEnd > start + minSpan) {
       try {
         tp.sourceBuffer.remove(start, removeEnd);
+        return true;
       } catch {
         // Ignore concurrent remove errors.
       }
     }
+    return false;
+  }
+
+  private evictForward(tp: TrackPipeline, nowSec: number, keepAheadSec = 6): boolean {
+    if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return false;
+    if (tp.sourceBuffer.updating) return false;
+    const br = tp.sourceBuffer.buffered;
+    if (br.length === 0) return false;
+    const lastIdx = br.length - 1;
+    const rangeStart = br.start(lastIdx);
+    const rangeEnd = br.end(lastIdx);
+    const removeStart = Math.max(nowSec + keepAheadSec, rangeStart);
+    if (rangeEnd > removeStart + 0.5) {
+      try {
+        tp.sourceBuffer.remove(removeStart, rangeEnd);
+        return true;
+      } catch {
+        // Ignore concurrent remove errors.
+      }
+    }
+    return false;
   }
 
   private bufferedAheadSec(tp: TrackPipeline): number {
@@ -689,7 +781,7 @@ export class NativeMediaFramePlayer {
       !signal.aborted &&
       (!this.mmsStreamingAllowed ||
         tp.ops.length >= 6 ||
-        this.bufferedAheadSec(tp) >= this.maxBufferAheadSec)
+        this.bufferedAheadSec(tp) >= this.bufferAheadSec)
     ) {
       await new Promise<void>((resolve) => {
         const onAbort = () => resolve();

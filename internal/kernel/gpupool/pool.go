@@ -34,7 +34,6 @@ const (
 	inputChunkBytes           = 64 << 10
 	ctrlMsgBufferSize         = 32
 	maxStderrCaptureBytes     = 16 << 10
-	backendVideoToolbox       = "videotoolbox"
 )
 
 // ErrFallbackRequired indicates that a job could not be executed by the warm
@@ -171,6 +170,7 @@ type warmHelper struct {
 	activeJobs int
 	jobsServed int
 	draining   bool
+	respawned  bool
 	retired    bool
 
 	stopOnce  sync.Once
@@ -290,14 +290,15 @@ func (p *Pool) maxSlots() int {
 
 // ShardSlots splits a target total concurrency slot count across resident
 // helper processes with up to maxSessionsPerHelper concurrent sessions each.
-// For example, ShardSlots(4, 4) -> (1 process, 4 sessions/process);
-// ShardSlots(8, 4) -> (2 processes, 4 sessions/process).
+// When maxSessionsPerHelper <= 0, it defaults to DefaultSessionsPerHelper (1),
+// isolating each session in its own OS process fault domain. Explicit values
+// in [1, MaxSessionsPerHelper] remain supported (e.g. ShardSlots(8, 4) -> (2, 4)).
 func ShardSlots(totalSlots, maxSessionsPerHelper int) (processes, sessionsPerHelper int) {
 	if totalSlots <= 0 {
 		totalSlots = DefaultPoolSize
 	}
 	if maxSessionsPerHelper <= 0 {
-		maxSessionsPerHelper = 4
+		maxSessionsPerHelper = DefaultSessionsPerHelper
 	}
 	if maxSessionsPerHelper > MaxSessionsPerHelper {
 		maxSessionsPerHelper = MaxSessionsPerHelper
@@ -1428,6 +1429,13 @@ func (p *Pool) releaseSlot(slot *helperSlot, countJob bool, forceRecycle bool) {
 		return
 	}
 	h.draining = true
+	// Shadow-spawn (blue-green replacement): spawn a replacement helper on the
+	// first drain transition rather than waiting for all active jobs on h to finish
+	// or for h.shutdown latency, eliminating pool blackouts during recycling.
+	needRespawn := !closed && !h.respawned
+	if needRespawn {
+		h.respawned = true
+	}
 	lastOut := h.activeJobs == 0 && !h.retired
 	if lastOut {
 		h.retired = true
@@ -1436,30 +1444,30 @@ func (p *Pool) releaseSlot(slot *helperSlot, countJob bool, forceRecycle bool) {
 	p.removeIdleSlotsForHelperLocked(h)
 	p.idleMu.Unlock()
 
+	if needRespawn {
+		p.respawns.Add(1)
+		p.bgWG.Add(1)
+		go func() {
+			defer p.bgWG.Done()
+			p.respawnOne()
+		}()
+	}
+
 	if !lastOut {
 		return
 	}
 	p.unregisterHelper(h)
-	if closed {
-		p.bgWG.Add(1)
-		go func() {
-			defer p.bgWG.Done()
-			h.shutdown(p.cfg.CancelTimeout)
-		}()
-		return
-	}
-	p.respawns.Add(1)
 	p.bgWG.Add(1)
 	go func() {
 		defer p.bgWG.Done()
 		h.shutdown(p.cfg.CancelTimeout)
-		p.respawnOne()
 	}()
 }
 
 func (p *Pool) retireSlotAndRespawn(slot *helperSlot, countRespawn bool) {
 	p.busy.Add(-1)
 	h := slot.helper
+	closed := p.isClosed()
 
 	p.idleMu.Lock()
 	p.clearBusyStreamLocked(slot, false)
@@ -1468,6 +1476,10 @@ func (p *Pool) retireSlotAndRespawn(slot *helperSlot, countRespawn bool) {
 		h.activeJobs--
 	}
 	h.draining = true
+	needRespawn := !closed && !h.respawned
+	if needRespawn {
+		h.respawned = true
+	}
 	firstRetire := !h.retired
 	h.retired = true
 	h.stateMu.Unlock()
@@ -1479,14 +1491,14 @@ func (p *Pool) retireSlotAndRespawn(slot *helperSlot, countRespawn bool) {
 		h.kill()
 		return
 	}
-	if countRespawn {
+	if needRespawn && countRespawn {
 		p.respawns.Add(1)
 	}
 	p.bgWG.Add(1)
 	go func() {
 		defer p.bgWG.Done()
 		h.kill()
-		if !p.isClosed() {
+		if needRespawn && !p.isClosed() {
 			p.respawnOne()
 		}
 	}()
@@ -1538,7 +1550,22 @@ func (p *Pool) respawnOne() {
 
 func (p *Pool) addIdleHelper(h *warmHelper) bool {
 	p.mu.Lock()
-	if p.closed || len(p.allHelpers) >= p.cfg.PoolSize {
+	if p.closed {
+		p.mu.Unlock()
+		return false
+	}
+	// Count only non-draining helpers against PoolSize so shadow-spawned
+	// replacements can enter idleList while an old helper finishes draining.
+	activeHelpers := 0
+	for existing := range p.allHelpers {
+		existing.stateMu.Lock()
+		isDraining := existing.draining || existing.retired
+		existing.stateMu.Unlock()
+		if !isDraining {
+			activeHelpers++
+		}
+	}
+	if activeHelpers >= p.cfg.PoolSize {
 		p.mu.Unlock()
 		return false
 	}
@@ -1905,6 +1932,9 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 		isDV := hdr == "dolbyvision" || hdr == "dolby_vision" || hdr == "dovi" || hdr == "dv"
 		preserveHDR := payload.PreserveHDR && isHDR && !isDV && vcodec != "h264" && vcodec != "avc"
 
+		if sel.Filter == ffmpeg.BackendVulkan && payload.SourceInterlaced {
+			return false
+		}
 		if isHDR && !preserveHDR {
 			if isDV && (sel.Filter != ffmpeg.BackendVulkan || !hw.Filters.VulkanLibplacebo) {
 				return false
@@ -1942,9 +1972,6 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 }
 
 func normalizePoolHWBackend(backend string) string {
-	if strings.EqualFold(strings.TrimSpace(backend), backendVideoToolbox) {
-		return backendVideoToolbox
-	}
 	return normalizeHWBackend(backend)
 }
 
@@ -1959,7 +1986,7 @@ func helperSupportsVideoCodec(codec, encodeBackend string) bool {
 			return false
 		}
 	}
-	if eb == backendVideoToolbox {
+	if eb == ffmpeg.BackendVideoToolbox {
 		switch c {
 		case "h264", "avc", "hevc", "h265":
 			return true

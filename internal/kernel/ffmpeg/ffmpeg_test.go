@@ -44,7 +44,7 @@ func TestSelectBackendMatrixRouting(t *testing.T) {
 		},
 	}
 
-	t.Run("AMD VAAPI interlaced routes filter to Vulkan YADIF", func(t *testing.T) {
+	t.Run("AMD VAAPI interlaced avoids Vulkan and falls back to software bwdif", func(t *testing.T) {
 		sel := vaapiHW.SelectBackend(BackendRequest{
 			SourceCodec:      "h264",
 			SourceBitDepth:   8,
@@ -52,8 +52,101 @@ func TestSelectBackendMatrixRouting(t *testing.T) {
 			TargetCodec:      "h264",
 			TargetBitDepth:   8,
 		})
-		if sel.Decode != BackendVAAPI || sel.Filter != BackendVulkan || sel.Encode != BackendVAAPI {
-			t.Fatalf("SelectBackend(interlaced) = %+v", sel)
+		if sel.Decode != BackendVAAPI || sel.Filter != BackendSoftware || sel.Encode != BackendVAAPI {
+			t.Fatalf("SelectBackend(interlaced) = %+v, want Decode=vaapi Filter=software Encode=vaapi", sel)
+		}
+	})
+
+	t.Run("VAAPI with verified DeinterlaceVAAPI selects VAAPI filter", func(t *testing.T) {
+		hw := vaapiHW
+		hw.Filters.DeinterlaceVAAPI = true
+		sel := hw.SelectBackend(BackendRequest{
+			SourceCodec:      "h264",
+			SourceBitDepth:   8,
+			SourceInterlaced: true,
+			TargetCodec:      "h264",
+			TargetBitDepth:   8,
+		})
+		if sel.Decode != BackendVAAPI || sel.Filter != BackendVAAPI || sel.Encode != BackendVAAPI || !sel.ZeroCopyVAAPI {
+			t.Fatalf("SelectBackend(VAAPI deinterlace) = %+v, want zero-copy VAAPI", sel)
+		}
+	})
+
+	t.Run("CUDA/NVENC interlaced selects CUDA filter instead of Vulkan", func(t *testing.T) {
+		cudaHW := HardwareMatrix{
+			Backend: BackendNVENC,
+			Vendor:  VendorNVIDIA,
+			Decode:  []CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{Chroma420}}},
+			Encode:  []CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+			Filters: FilterCap{ScaleCUDA: true, VulkanYadif: true},
+		}
+		sel := cudaHW.SelectBackend(BackendRequest{
+			SourceCodec:      "h264",
+			SourceBitDepth:   8,
+			SourceInterlaced: true,
+			TargetCodec:      "h264",
+			TargetBitDepth:   8,
+		})
+		if sel.Decode != BackendCUDA || sel.Filter != BackendCUDA || sel.Encode != BackendNVENC {
+			t.Fatalf("SelectBackend(CUDA interlaced) = %+v, want Decode=cuda Filter=cuda Encode=nvenc", sel)
+		}
+	})
+
+	t.Run("QSV interlaced selects QSV filter instead of Vulkan", func(t *testing.T) {
+		qsvHW := HardwareMatrix{
+			Backend: BackendQSV,
+			Vendor:  VendorIntel,
+			Decode:  []CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{Chroma420}}},
+			Encode:  []CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+			Filters: FilterCap{ScaleQSV: true, VulkanYadif: true},
+		}
+		sel := qsvHW.SelectBackend(BackendRequest{
+			SourceCodec:      "h264",
+			SourceBitDepth:   8,
+			SourceInterlaced: true,
+			TargetCodec:      "h264",
+			TargetBitDepth:   8,
+		})
+		if sel.Decode != BackendQSV || sel.Filter != BackendQSV || sel.Encode != BackendQSV {
+			t.Fatalf("SelectBackend(QSV interlaced) = %+v, want Decode=qsv Filter=qsv Encode=qsv", sel)
+		}
+	})
+
+	t.Run("HDR10 interlaced avoids Vulkan libplacebo and uses software filter", func(t *testing.T) {
+		sel := vaapiHW.SelectBackend(BackendRequest{
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceHDR:        HDR10,
+			SourceInterlaced: true,
+			TargetCodec:      "h264",
+			TargetBitDepth:   8,
+		})
+		if sel.Filter != BackendSoftware || sel.Encode != BackendVAAPI {
+			t.Fatalf("SelectBackend(HDR10 interlaced) = %+v, want Filter=software Encode=vaapi", sel)
+		}
+	})
+
+	t.Run("VideoToolbox selects decode and encode with software filter", func(t *testing.T) {
+		vtHW := HardwareMatrix{
+			Backend: BackendVideoToolbox,
+			Decode: []CodecCap{
+				{Codec: "h264", MaxBitDepth: 8, Chroma: []string{Chroma420}},
+				{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{Chroma420}},
+			},
+			Encode: []CodecCap{
+				{Codec: "h264", MaxBitDepth: 8},
+				{Codec: "hevc", MaxBitDepth: 10},
+			},
+		}
+		sel := vtHW.SelectBackend(BackendRequest{
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceInterlaced: true,
+			TargetCodec:      "hevc",
+			TargetBitDepth:   10,
+		})
+		if sel.Decode != BackendVideoToolbox || sel.Encode != BackendVideoToolbox || sel.Filter != BackendSoftware {
+			t.Fatalf("SelectBackend(VideoToolbox) = %+v, want Decode=videotoolbox Encode=videotoolbox Filter=software", sel)
 		}
 	})
 
@@ -116,5 +209,26 @@ func TestSpecValidation(t *testing.T) {
 		AudioCodec:       "dts",
 	}).Validate(); !errors.Is(err, ErrInvalidSpec) {
 		t.Fatalf("expected ErrInvalidSpec for unsupported audio codec, got %v", err)
+	}
+
+	if err := (WindowTranscodeSpec{
+		Input:            "/media/movie.mkv",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+		VideoCodec:       "hevc",
+		Hardware:         HardwareMatrix{Backend: BackendVideoToolbox},
+	}).Validate(); err != nil {
+		t.Fatalf("WindowTranscodeSpec with BackendVideoToolbox failed: %v", err)
+	}
+
+	if err := (ProgressiveSpec{
+		Input:            "/media/movie.mkv",
+		Container:        "mp4",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+		VideoCodec:       "h264",
+		Hardware:         HardwareMatrix{Backend: BackendVideoToolbox},
+	}).Validate(); err != nil {
+		t.Fatalf("ProgressiveSpec with BackendVideoToolbox failed: %v", err)
 	}
 }

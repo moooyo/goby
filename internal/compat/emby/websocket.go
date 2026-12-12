@@ -20,6 +20,7 @@ import (
 const (
 	wsMaxFrameSize        = 64 << 10 // 64 KiB max incoming WebSocket message size
 	wsWriteTimeout        = 5 * time.Second
+	wsOutboundQueueCap    = 64
 	defaultWSPingInterval = 30 * time.Second
 	defaultWSReadTimeout  = 75 * time.Second
 )
@@ -27,11 +28,11 @@ const (
 type wsConn struct {
 	conn      *websocket.Conn
 	cancel    context.CancelFunc
+	sendCh    chan []byte
 	sessionID int64
 	userID    int64
 	access    catalog.UserAccess
 
-	writeMu   sync.Mutex
 	closeOnce sync.Once
 }
 
@@ -64,17 +65,30 @@ func (c *wsConn) closeNow() {
 	})
 }
 
-func (c *wsConn) writeJSON(v any) error {
+func (c *wsConn) enqueue(payload []byte) bool {
+	if c.sendCh == nil {
+		c.closeNow()
+		return false
+	}
+	select {
+	case c.sendCh <- payload:
+		return true
+	default:
+		// Slow or stalled consumer: disconnect instead of blocking event-bus fan-out.
+		c.closeNow()
+		return false
+	}
+}
+
+func (c *wsConn) enqueueJSON(v any) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), wsWriteTimeout)
-	defer cancel()
-	return c.conn.Write(ctx, websocket.MessageText, raw)
+	if !c.enqueue(raw) {
+		return context.Canceled
+	}
+	return nil
 }
 
 type embyWSInbound struct {
@@ -152,6 +166,7 @@ func (a *Adapter) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	wc := &wsConn{
 		conn:      conn,
 		cancel:    cancel,
+		sendCh:    make(chan []byte, wsOutboundQueueCap),
 		sessionID: principal.SessionID,
 		userID:    principal.User.ID,
 		access:    userAccessFromUser(principal.User),
@@ -178,6 +193,30 @@ func (a *Adapter) serveWSLoop(connCtx context.Context, r *http.Request, principa
 	if pingInterval <= 0 {
 		pingInterval = defaultWSPingInterval
 	}
+
+	// Dedicated per-connection outbound writer goroutine so event-bus pushes never
+	// block on slow or unresponsive WebSocket clients.
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case payload := <-wc.sendCh:
+				if len(payload) == 0 {
+					continue
+				}
+				wCtx, wCancel := context.WithTimeout(connCtx, wsWriteTimeout)
+				err := wc.conn.Write(wCtx, websocket.MessageText, payload)
+				wCancel()
+				if err != nil {
+					wc.closeNow()
+					return
+				}
+			}
+		}
+	}()
 
 	// Send periodic WebSocket Ping frames and bound Pong wait with readTimeout so
 	// dead or idle connections always terminate and reclaim their goroutines.
@@ -208,6 +247,7 @@ func (a *Adapter) serveWSLoop(connCtx context.Context, r *http.Request, principa
 		close(stopPing)
 		wc.close(websocket.StatusNormalClosure, "")
 		<-pingDone
+		<-writerDone
 	}()
 
 	for {
@@ -230,13 +270,13 @@ func (a *Adapter) handleWSTextMessage(r *http.Request, principal identity.Princi
 	}
 	switch strings.ToLower(strings.TrimSpace(msg.MessageType)) {
 	case "keepalive":
-		return wc.writeJSON(embyWSOutbound{
+		return wc.enqueueJSON(embyWSOutbound{
 			MessageType: "KeepAlive",
 			MessageID:   msg.MessageID,
 		})
 	case "sessionsstart":
 		sessions := a.collectAuthorizedSessions(r.Context(), principal)
-		return wc.writeJSON(embyWSOutbound{
+		return wc.enqueueJSON(embyWSOutbound{
 			MessageType: "Sessions",
 			MessageID:   msg.MessageID,
 			Data:        sessions,
@@ -357,10 +397,12 @@ func (a *Adapter) pushPlaystateCommand(sessionID int64, command string, seekPosi
 			ControllingUserID: ctrlHex,
 		},
 	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return
+	}
 	for _, wc := range targets {
-		if err := wc.writeJSON(out); err != nil {
-			wc.closeNow()
-		}
+		wc.enqueue(raw)
 	}
 }
 
@@ -395,10 +437,12 @@ func (a *Adapter) pushUserDataChanged(st playstate.ItemState) {
 			},
 		},
 	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return
+	}
 	for _, wc := range targets {
-		if err := wc.writeJSON(out); err != nil {
-			wc.closeNow()
-		}
+		wc.enqueue(raw)
 	}
 }
 
@@ -458,10 +502,12 @@ func (a *Adapter) pushLibraryChanged(delta catalogDeltaBusMsg) {
 			CollectionFolders:  collectionFolders,
 		},
 	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return
+	}
 	for _, wc := range targets {
-		if err := wc.writeJSON(out); err != nil {
-			wc.closeNow()
-		}
+		wc.enqueue(raw)
 	}
 }
 
@@ -529,6 +575,9 @@ func defaultPortForScheme(scheme string) string {
 }
 
 func sameOriginHost(originHost, originScheme, reqHost, reqScheme string) bool {
+	if !strings.EqualFold(originScheme, reqScheme) {
+		return false
+	}
 	oHost, oPort, ok := splitHostOptionalPort(originHost)
 	if !ok {
 		return false
@@ -539,9 +588,6 @@ func sameOriginHost(originHost, originScheme, reqHost, reqScheme string) bool {
 	}
 	if !strings.EqualFold(oHost, rHost) {
 		return false
-	}
-	if oPort == "" && rPort == "" {
-		return true
 	}
 	if oPort == "" {
 		oPort = defaultPortForScheme(originScheme)

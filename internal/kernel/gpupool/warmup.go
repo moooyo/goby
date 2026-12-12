@@ -170,6 +170,8 @@ func normalizeHWBackend(backend string) string {
 		return ffmpeg.BackendQSV
 	case ffmpeg.BackendVulkan:
 		return ffmpeg.BackendVulkan
+	case ffmpeg.BackendVideoToolbox:
+		return ffmpeg.BackendVideoToolbox
 	default:
 		return ffmpeg.BackendSoftware
 	}

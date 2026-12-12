@@ -127,6 +127,47 @@ func TestLoadConfigQueueTimeout(t *testing.T) {
 	}
 }
 
+func TestLoadConfigHelperSessionsAndVideoToolbox(t *testing.T) {
+	defCfg, err := LoadConfig(func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("LoadConfig default: %v", err)
+	}
+	if defCfg.HelperSessions != 1 {
+		t.Fatalf("default HelperSessions = %d, want 1 (1 Process = 1 Session)", defCfg.HelperSessions)
+	}
+
+	explicitCfg, err := LoadConfig(func(k string) string {
+		switch k {
+		case "GOBY_HELPER_SESSIONS":
+			return "4"
+		case "GOBY_HW_BACKEND":
+			return ffmpeg.BackendVideoToolbox
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("LoadConfig explicit sessions + videotoolbox: %v", err)
+	}
+	if explicitCfg.HelperSessions != 4 {
+		t.Fatalf("explicit HelperSessions = %d, want 4", explicitCfg.HelperSessions)
+	}
+	if explicitCfg.HWBackend != ffmpeg.BackendVideoToolbox {
+		t.Fatalf("HWBackend = %q, want %q", explicitCfg.HWBackend, ffmpeg.BackendVideoToolbox)
+	}
+
+	for _, raw := range []string{"0", "-1", "9", "abc"} {
+		if _, err := LoadConfig(func(k string) string {
+			if k == "GOBY_HELPER_SESSIONS" {
+				return raw
+			}
+			return ""
+		}); err == nil {
+			t.Fatalf("expected error for GOBY_HELPER_SESSIONS=%q, got nil", raw)
+		}
+	}
+}
+
 func TestConfigWithDefaultsAndValidateTranscodeGridMS(t *testing.T) {
 	cfg := (Config{NodeID: "n1"}).withDefaults()
 	if cfg.TranscodeGridMS != defaultTranscodeGridMS {

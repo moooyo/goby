@@ -72,3 +72,69 @@ jobs:
           npm ci --no-audit --no-fund
           npm run test:unit
           npm run build
+
+  rust-engines:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie-slim
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain and libav development libraries
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            rustc \
+            cargo \
+            bindgen \
+            clang \
+            pkg-config \
+            libavformat-dev \
+            libavcodec-dev \
+            libavfilter-dev \
+            libavutil-dev \
+            libswresample-dev
+      - name: Test and build goby-search
+        working-directory: cmd/goby-search
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+      - name: Test and build goby-gpu-helper
+        working-directory: cmd/goby-gpu-helper
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+
+  oci-images:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: goby-server
+            context: .
+            file: deploy/oci/Dockerfile
+            target: runtime-slim
+          - name: goby-worker
+            context: .
+            file: deploy/oci/Dockerfile.worker
+            target: runtime-slim
+          - name: goby-player
+            context: web
+            file: web/player/Dockerfile
+            target: runtime
+          - name: goby-admin
+            context: web
+            file: web/admin/Dockerfile
+            target: runtime
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          push: false
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

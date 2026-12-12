@@ -941,10 +941,44 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 			want: true,
 		},
 		{
+			name:    "interlaced vaapi with VulkanYadif enabled stays supported without Vulkan filter",
+			payload: baseInterlaced,
+			hw: func() ffmpeg.HardwareMatrix {
+				m := testVAAPIMatrix(false)
+				m.Filters.VulkanYadif = true
+				return m
+			}(),
+			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVAAPI, HWContextWarm: true},
+			want:  true,
+		},
+		{
+			name: "interlaced HDR10 with explicit Vulkan filter rejected",
+			payload: func() helperwire.JobStartPayload {
+				p := baseInterlaced
+				p.SourceHDR = ffmpeg.HDR10
+				p.FilterBackend = ffmpeg.BackendVulkan
+				return p
+			}(),
+			hw:    testVAAPIMatrix(false),
+			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVAAPI, HWContextWarm: true},
+			want:  false,
+		},
+		{
 			name: "bitmap overlay filter graph rejected",
 			payload: func() helperwire.JobStartPayload {
 				p := baseInterlaced
 				p.FilterGraph = "overlay=0:0"
+				return p
+			}(),
+			hw:   testVAAPIMatrix(false),
+			want: false,
+		},
+		{
+			name: "bitmap PGS burn subtitle codec rejected",
+			payload: func() helperwire.JobStartPayload {
+				p := baseInterlaced
+				p.SourceInterlaced = false
+				p.BurnSubtitleCodec = "pgs"
 				return p
 			}(),
 			hw:   testVAAPIMatrix(false),
@@ -980,26 +1014,28 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 			name: "interlaced videotoolbox h264",
 			payload: func() helperwire.JobStartPayload {
 				p := baseInterlaced
-				p.DecodeBackend = "videotoolbox"
-				p.EncodeBackend = "videotoolbox"
+				p.DecodeBackend = ffmpeg.BackendVideoToolbox
+				p.EncodeBackend = ffmpeg.BackendVideoToolbox
 				return p
 			}(),
-			hw:    ffmpeg.HardwareMatrix{Backend: "videotoolbox"},
-			ready: &helperwire.ReadyPayload{HWBackend: "videotoolbox", HWContextWarm: true},
+			hw:    ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendVideoToolbox},
+			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVideoToolbox, HWContextWarm: true},
 			want:  true,
 		},
 		{
-			name: "progressive videotoolbox hevc",
+			name: "progressive videotoolbox hevc auto-selected via HardwareMatrix",
 			payload: helperwire.JobStartPayload{
 				Mode:             "window_cmaf",
 				VideoCodec:       "hevc",
 				SourceCodec:      "hevc",
-				DecodeBackend:    "videotoolbox",
-				EncodeBackend:    "videotoolbox",
 				AudioStreamIndex: -1,
 			},
-			hw:    ffmpeg.HardwareMatrix{Backend: "videotoolbox"},
-			ready: &helperwire.ReadyPayload{HWBackend: "videotoolbox", HWContextWarm: true},
+			hw: ffmpeg.HardwareMatrix{
+				Backend: ffmpeg.BackendVideoToolbox,
+				Decode:  []ffmpeg.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{ffmpeg.Chroma420}}},
+				Encode:  []ffmpeg.CodecCap{{Codec: "hevc", MaxBitDepth: 10}},
+			},
+			ready: &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVideoToolbox, HWContextWarm: true},
 			want:  true,
 		},
 		{
@@ -1421,10 +1457,181 @@ func TestPoolMultiSessionSharedProcessConcurrencyCancelDrainAndCrash(t *testing.
 	}
 }
 
+func TestPoolShadowSpawnRecyclingNoBlackout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("AF_UNIX socketpair helper pool requires Unix")
+	}
+
+	logPath := filepath.Join(t.TempDir(), "shadow-spawn.log")
+	t.Setenv(envWantGPUPoolMock, "1")
+	t.Setenv(envGPUPoolMockLog, logPath)
+
+	// 1x2 helper pool with MaxJobsPerHelper=1: as soon as one slot finishes while
+	// the sibling slot is still busy, a shadow replacement must spawn immediately
+	// before the busy job finishes (zero pool blackout, and exactly 1 respawn).
+	pool := New(Config{
+		HelperBin:          os.Args[0],
+		HelperArgs:         []string{"-test.run=TestGPUPoolMockHelper"},
+		PoolSize:           1,
+		SessionsPerHelper:  2,
+		MaxJobsPerHelper:   1,
+		StartupTimeout:     5 * time.Second,
+		CancelTimeout:      2 * time.Second,
+		AcquireWait:        2 * time.Second,
+		RespawnBaseBackoff: 10 * time.Millisecond,
+		RespawnMaxBackoff:  50 * time.Millisecond,
+		Hardware:           ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err := pool.Start(context.Background()); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+
+	initialPIDs := pool.ActiveHelperPIDs()
+	if len(initialPIDs) != 1 {
+		t.Fatalf("expected 1 initial helper PID, got %v", initialPIDs)
+	}
+	initialPID := initialPIDs[0]
+
+	// Occupy slot 0 with a long-running job until explicitly canceled.
+	holdCtx, cancelHold := context.WithCancel(context.Background())
+	defer cancelHold()
+	holdDone := make(chan error, 1)
+	go func() {
+		holdDone <- pool.RunJob(holdCtx, helperwire.JobStartPayload{
+			JobID:      "hold-until-cancel",
+			StreamKey:  "hold-stream",
+			Mode:       "window_cmaf",
+			InputMode:  "local_file",
+			VideoCodec: "h264",
+		}, nil, func(r io.Reader) (bool, error) {
+			_, rerr := io.ReadAll(r)
+			return false, rerr
+		})
+	}()
+
+	// Wait until slot 0 is actively busy on initialPID.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if pool.Stats().Busy == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pool.Stats().Busy != 1 {
+		t.Fatalf("expected busy=1 for held job, got stats=%+v", pool.Stats())
+	}
+
+	// Run a quick job on slot 1 of the SAME helper; completing it hits MaxJobsPerHelper=1
+	// while the held job is still active on slot 0.
+	if err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+		JobID:      "trigger-drain",
+		StreamKey:  "trigger-stream",
+		Mode:       "window_cmaf",
+		InputMode:  "local_file",
+		VideoCodec: "h264",
+	}, nil, func(r io.Reader) (bool, error) {
+		b, rerr := io.ReadAll(r)
+		if rerr != nil {
+			return false, rerr
+		}
+		if string(b) != "ok:trigger-drain" {
+			return false, fmt.Errorf("unexpected output %q", string(b))
+		}
+		return false, nil
+	}); err != nil {
+		t.Fatalf("trigger job failed: %v", err)
+	}
+
+	// Shadow-spawn MUST bring a brand-new helper online into idleList BEFORE
+	// hold-until-cancel finishes (zero blackout).
+	var shadowPID int
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := pool.Stats()
+		pids := pool.ActiveHelperPIDs()
+		if st.WarmReady == 2 && st.Respawns == 1 {
+			for _, pid := range pids {
+				if pid != initialPID {
+					shadowPID = pid
+					break
+				}
+			}
+			if shadowPID != 0 {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if shadowPID == 0 {
+		t.Fatalf("shadow replacement helper did not become ready while old helper was draining: stats=%+v pids=%v initialPID=%d",
+			pool.Stats(), pool.ActiveHelperPIDs(), initialPID)
+	}
+
+	// Run a fresh job WHILE hold-until-cancel is STILL running on initialPID;
+	// it must execute on shadowPID without blocking or failing.
+	if err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+		JobID:      "served-by-shadow",
+		StreamKey:  "shadow-stream",
+		Mode:       "window_cmaf",
+		InputMode:  "local_file",
+		VideoCodec: "h264",
+	}, nil, func(r io.Reader) (bool, error) {
+		b, rerr := io.ReadAll(r)
+		if rerr != nil {
+			return false, rerr
+		}
+		if string(b) != "ok:served-by-shadow" {
+			return false, fmt.Errorf("unexpected output %q", string(b))
+		}
+		return false, nil
+	}); err != nil {
+		t.Fatalf("job on shadow helper failed while old helper still draining: %v", err)
+	}
+	if got := pool.LastHelperPID(); got != shadowPID {
+		t.Fatalf("expected new job to run on shadow PID %d, ran on PID %d", shadowPID, got)
+	}
+
+	// Now cancel the held job on initialPID. Old helper must retire cleanly without
+	// triggering a duplicate respawn for initialPID (note: shadowPID itself has now
+	// served 1 job == MaxJobsPerHelper so it will recycle once to a 3rd PID,
+	// meaning total Respawns == 2, NOT 3!).
+	cancelHold()
+	if err := <-holdDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("held job err = %v, want context.Canceled", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	drained := false
+	for time.Now().Before(deadline) {
+		st := pool.Stats()
+		pids := pool.ActiveHelperPIDs()
+		hasOld := false
+		for _, pid := range pids {
+			if pid == initialPID {
+				hasOld = true
+			}
+		}
+		if !hasOld && st.Busy == 0 && st.HelperProcesses == 1 && st.WarmReady == 2 {
+			if st.Respawns != 2 {
+				t.Fatalf("expected exactly 2 respawns (1 for initialPID shadow + 1 for shadowPID after serving its job), got %d", st.Respawns)
+			}
+			drained = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !drained {
+		t.Fatalf("draining initial helper did not retire cleanly: stats=%+v pids=%v initialPID=%d",
+			pool.Stats(), pool.ActiveHelperPIDs(), initialPID)
+	}
+}
+
 func TestShardSlots(t *testing.T) {
 	cases := []struct {
-		total, maxPer  int
-		wantP, wantS   int
+		total, maxPer int
+		wantP, wantS  int
 	}{
 		{1, 4, 1, 1},
 		{2, 4, 1, 2},
@@ -1433,7 +1640,8 @@ func TestShardSlots(t *testing.T) {
 		{8, 4, 2, 4},
 		{16, 4, 4, 4},
 		{4, 1, 4, 1},
-		{0, 0, 1, 2},
+		{4, 0, 4, 1},
+		{0, 0, 2, 1},
 	}
 	for _, tc := range cases {
 		p, s := ShardSlots(tc.total, tc.maxPer)

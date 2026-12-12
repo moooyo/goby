@@ -966,3 +966,115 @@ func TestWave2DecoupledProfileTokensAndAudioShareVideoProfile(t *testing.T) {
 	}
 }
 
+func TestPlanAudioOnlyAssetTranscode(t *testing.T) {
+	flacAsset := AssetDescriptor{
+		AssetID:    401,
+		Container:  "flac",
+		DurationMS: 240_000,
+		BitrateBPS: 1_100_000,
+		Video:      nil,
+		AudioStreams: []AudioStream{
+			{Index: 0, Codec: "flac", Channels: 2, SampleRate: 44100, IsDefault: true},
+		},
+	}
+
+	aacOnlyClient := ClientCapability{
+		Containers:       []string{"mp4"},
+		VideoCodecs:      []string{"h264"},
+		AudioCodecs:      []string{"aac"},
+		MaxWidth:         1920,
+		MaxHeight:        1080,
+		MaxAudioChannels: 2,
+	}
+
+	pFlac, err := Plan(PlanRequest{
+		Asset:          flacAsset,
+		Client:         aacOnlyClient,
+		AllowTranscode: true,
+	})
+	if err != nil {
+		t.Fatalf("Plan(audio-only FLAC -> AAC): %v", err)
+	}
+	if pFlac.Tier != TierWindowTranscode {
+		t.Fatalf("Tier = %s, want %s", pFlac.Tier, TierWindowTranscode)
+	}
+	if pFlac.TargetVideoCodec != "" || pFlac.TargetWidth != 0 || pFlac.TargetHeight != 0 ||
+		pFlac.TargetBitDepth != 0 || pFlac.TargetBitrateBPS != 0 {
+		t.Fatalf("audio-only transcode fabricated video fields: %+v", pFlac)
+	}
+	if pFlac.TargetAudioCodec != "aac" || pFlac.TargetChannels != 2 || pFlac.SelectedAudioIdx != 0 {
+		t.Fatalf("unexpected audio target: %+v", pFlac)
+	}
+	if pFlac.TranscodeReason != "audio_codec_incompatible" {
+		t.Fatalf("TranscodeReason = %q, want audio_codec_incompatible", pFlac.TranscodeReason)
+	}
+	if pFlac.AudioProfileHash != "audio-aac-c2-a0" || pFlac.ProfileHash != pFlac.AudioProfileHash {
+		t.Fatalf("unexpected profile hashes: profile=%q audio=%q", pFlac.ProfileHash, pFlac.AudioProfileHash)
+	}
+	dec, ok := DecodeProfileToken(pFlac.ProfileHash)
+	if !ok || !dec.IsAudioOnly() || dec.VideoCodec != "" || dec.AudioCodec != "aac" || dec.AudioChannels != 2 || dec.SelectedAudioIdx != 0 {
+		t.Fatalf("DecodeProfileToken(%q) = (%+v, %v), want audio-only AAC 2ch idx 0", pFlac.ProfileHash, dec, ok)
+	}
+
+	// Audio-only 5.1 DTS track on stereo Opus-only client downmixes to 2ch Opus with zero video fields.
+	dtsAsset := AssetDescriptor{
+		AssetID:    402,
+		Container:  "mkv",
+		DurationMS: 300_000,
+		BitrateBPS: 1_536_000,
+		Video:      nil,
+		AudioStreams: []AudioStream{
+			{Index: 0, Codec: "dts", Channels: 6, SampleRate: 48000, IsDefault: true},
+		},
+	}
+	opusClient := ClientCapability{
+		Containers:       []string{"webm"},
+		AudioCodecs:      []string{"opus"},
+		MaxAudioChannels: 2,
+	}
+	pDTS, err := Plan(PlanRequest{
+		Asset:          dtsAsset,
+		Client:         opusClient,
+		AllowTranscode: true,
+	})
+	if err != nil {
+		t.Fatalf("Plan(audio-only DTS 5.1 -> Opus 2ch): %v", err)
+	}
+	if pDTS.TargetVideoCodec != "" || pDTS.TargetWidth != 0 || pDTS.TargetHeight != 0 || pDTS.TargetBitDepth != 0 {
+		t.Fatalf("DTS audio-only transcode fabricated video fields: %+v", pDTS)
+	}
+	if pDTS.TargetAudioCodec != "opus" || pDTS.TargetChannels != 2 {
+		t.Fatalf("expected opus 2ch, got codec=%q ch=%d", pDTS.TargetAudioCodec, pDTS.TargetChannels)
+	}
+	if pDTS.ProfileHash != "audio-opus-c2-a0" {
+		t.Fatalf("ProfileHash = %q, want audio-opus-c2-a0", pDTS.ProfileHash)
+	}
+
+	// Compatible audio-only FLAC client still gets TierDirectPlay with empty video codec.
+	flacClient := ClientCapability{
+		Containers:       []string{"flac", "mp4"},
+		AudioCodecs:      []string{"flac", "aac"},
+		MaxAudioChannels: 2,
+	}
+	pDirect, err := Plan(PlanRequest{
+		Asset:          flacAsset,
+		Client:         flacClient,
+		AllowTranscode: false,
+	})
+	if err != nil {
+		t.Fatalf("Plan(audio-only FLAC direct play): %v", err)
+	}
+	if pDirect.Tier != TierDirectPlay || pDirect.TargetVideoCodec != "" || pDirect.TargetAudioCodec != "flac" {
+		t.Fatalf("unexpected FLAC direct play plan: %+v", pDirect)
+	}
+
+	// Disallowed transcode on incompatible audio-only asset must error cleanly.
+	if _, err := Plan(PlanRequest{
+		Asset:          flacAsset,
+		Client:         aacOnlyClient,
+		AllowTranscode: false,
+	}); err == nil {
+		t.Fatal("expected error when audio-only transcode is required but AllowTranscode=false")
+	}
+}
+

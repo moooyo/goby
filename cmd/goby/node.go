@@ -91,12 +91,13 @@ type Dependencies struct {
 	ClusterLeaseStore cluster.LeaseStore
 	ComputeHTTPClient *http.Client
 
-	IdentityRepo    identity.Repository
-	IdentityOpts    []identity.Option
-	CatalogRepo     catalog.Repository
-	CollectionsRepo collections.Repository
-	PlaystateStore  playstate.Store
-	MetadataRepo   metadata.Repository
+	IdentityRepo      identity.Repository
+	IdentityOpts      []identity.Option
+	CatalogRepo       catalog.Repository
+	SearchCatalogRepo catalog.SearchStore
+	CollectionsRepo   collections.Repository
+	PlaystateStore    playstate.Store
+	MetadataRepo      metadata.Repository
 	IngestRepo     ingest.Repository
 	JobQueue       jobs.Queue
 	WorkerRepo     compute.WorkerRepository
@@ -324,11 +325,12 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		Segments:          segStore,
 		ClusterLeaseStore: leaseStore,
 		LocalHardware:     localHW,
-		IdentityRepo:    identity.NewPGRepository(pools.Foreground),
-		CatalogRepo:     catalog.NewPGRepository(pools.Foreground),
-		CollectionsRepo: collections.NewPGRepository(pools.Foreground),
-		PlaystateStore:  playstate.NewPGStore(pools.Foreground),
-		MetadataRepo:   metadata.NewPGRepository(pools.Foreground),
+		IdentityRepo:      identity.NewPGRepository(pools.Foreground),
+		CatalogRepo:       catalog.NewPGRepository(pools.Foreground),
+		SearchCatalogRepo: catalog.NewPGRepository(pools.Background),
+		CollectionsRepo:   collections.NewPGRepository(pools.Foreground),
+		PlaystateStore:    playstate.NewPGStore(pools.Foreground),
+		MetadataRepo:      metadata.NewPGRepository(pools.Background),
 		IngestRepo:     ingest.NewPGRepository(pools.Background),
 		JobQueue:       jobs.NewPGQueue(pools.Background),
 		WorkerRepo:     compute.NewPGWorkerRepo(pools.Foreground),
@@ -541,7 +543,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		searchSyncer *catalog.SearchSyncer
 	)
 	if strings.EqualFold(strings.TrimSpace(cfg.SearchBackend), "tantivy") {
-		if searchStore, ok := deps.CatalogRepo.(catalog.SearchStore); ok {
+		searchStore := deps.SearchCatalogRepo
+		if searchStore == nil {
+			searchStore, _ = deps.CatalogRepo.(catalog.SearchStore)
+		}
+		if searchStore != nil {
 			indexDir := strings.TrimSpace(cfg.SearchIndexDir)
 			if indexDir == "" && strings.TrimSpace(cfg.BlobDir) != "" {
 				indexDir = filepath.Join(filepath.Dir(cfg.BlobDir), "search-index")

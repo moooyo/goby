@@ -115,3 +115,251 @@ func TestBuildNativeStreamManifestVariantsAndAudioTracks(t *testing.T) {
 		}
 	})
 }
+
+func TestRFC6381CodecStrings(t *testing.T) {
+	cases := []struct {
+		name     string
+		target   string
+		asset    catalog.MediaAsset
+		bitDepth int
+		height   int
+		want     string
+	}{
+		{
+			name:     "HEVC 10-bit 2160p",
+			target:   "hevc",
+			bitDepth: 10,
+			height:   2160,
+			want:     "hvc1.2.4.L150.B0",
+		},
+		{
+			name:     "HEVC 10-bit 1080p",
+			target:   "h265",
+			bitDepth: 10,
+			height:   1080,
+			want:     "hvc1.2.4.L120.B0",
+		},
+		{
+			name:     "HEVC 8-bit 2160p",
+			target:   "hevc",
+			bitDepth: 8,
+			height:   2160,
+			want:     "hvc1.1.6.L150.90",
+		},
+		{
+			name:     "HEVC 8-bit 1080p",
+			target:   "hevc",
+			bitDepth: 8,
+			height:   1080,
+			want:     "hvc1.1.6.L120.90",
+		},
+		{
+			name:     "AV1 10-bit 2160p",
+			target:   "av1",
+			bitDepth: 10,
+			height:   2160,
+			want:     "av01.0.12M.10",
+		},
+		{
+			name:     "AV1 10-bit 1080p",
+			target:   "av1",
+			bitDepth: 10,
+			height:   1080,
+			want:     "av01.0.08M.10",
+		},
+		{
+			name:     "AV1 8-bit 2160p",
+			target:   "av1",
+			bitDepth: 8,
+			height:   2160,
+			want:     "av01.0.12M.08",
+		},
+		{
+			name:     "AV1 8-bit 1080p",
+			target:   "av1",
+			bitDepth: 8,
+			height:   1080,
+			want:     "av01.0.04M.08",
+		},
+		{
+			name:     "H264 2160p",
+			target:   "h264",
+			bitDepth: 8,
+			height:   2160,
+			want:     "avc1.640033",
+		},
+		{
+			name:     "H264 1080p",
+			target:   "avc",
+			bitDepth: 8,
+			height:   1080,
+			want:     "avc1.640028",
+		},
+		{
+			name:   "copy inherits source 10-bit 2160p HEVC",
+			target: "copy",
+			asset: catalog.MediaAsset{
+				Streams: []catalog.MediaStream{
+					{Kind: "video", StreamIndex: 0, Codec: "hevc", BitDepth: 10, Width: 3840, Height: 2160},
+				},
+			},
+			want: "hvc1.2.4.L150.B0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := rfc6381VideoCodec(tc.target, tc.asset, tc.bitDepth, tc.height)
+			if got != tc.want {
+				t.Fatalf("rfc6381VideoCodec(%q, bd=%d, h=%d) = %q, want %q", tc.target, tc.bitDepth, tc.height, got, tc.want)
+			}
+		})
+	}
+
+	flacAsset := catalog.MediaAsset{
+		Streams: []catalog.MediaStream{
+			{Kind: "audio", StreamIndex: 0, Codec: "flac", Channels: 2},
+		},
+	}
+	if got := rfc6381AudioCodec("flac", flacAsset, 0); got != "fLaC" {
+		t.Fatalf("rfc6381AudioCodec(flac) = %q, want %q", got, "fLaC")
+	}
+	if got := rfc6381AudioCodec("copy", flacAsset, 0); got != "fLaC" {
+		t.Fatalf("rfc6381AudioCodec(copy from flac) = %q, want %q", got, "fLaC")
+	}
+}
+
+func TestBuildNativeStreamManifestAudioOnlyAnd10BitVideo(t *testing.T) {
+	t.Run("audio-only FLAC remux omits Video and VideoVariants and emits fLaC", func(t *testing.T) {
+		audioAsset := catalog.MediaAsset{
+			ID:         77,
+			BitrateBPS: 1_411_200,
+			DurationMS: 240_000,
+			Streams: []catalog.MediaStream{
+				{Kind: "audio", StreamIndex: 0, Codec: "flac", Channels: 2, Language: "und", Title: "Stereo FLAC"},
+			},
+		}
+		client := playback.ClientCapability{
+			AudioCodecs:      []string{"flac", "aac"},
+			MaxAudioChannels: 2,
+		}
+		plan := playback.MediaPlan{
+			Tier:             playback.TierCMAFRemux,
+			GridDurationMS:   4000,
+			SelectedAudioIdx: 0,
+			TargetVideoCodec: "",
+			TargetAudioCodec: "flac",
+		}
+		m := buildNativeStreamManifest(audioAsset, plan, client, "tok-audio", 240_000)
+		if m == nil {
+			t.Fatal("expected non-nil audio-only manifest")
+		}
+		if m.Video != nil {
+			t.Fatalf("expected Video == nil for audio-only asset, got %+v", m.Video)
+		}
+		if len(m.VideoVariants) != 0 {
+			t.Fatalf("expected no VideoVariants for audio-only asset, got %+v", m.VideoVariants)
+		}
+		if m.Audio == nil {
+			t.Fatal("expected non-nil Audio track")
+		}
+		if m.Audio.Codec != "fLaC" {
+			t.Fatalf("Audio.Codec = %q, want %q", m.Audio.Codec, "fLaC")
+		}
+		if len(m.AudioTracks) != 1 || m.AudioTracks[0].Codec != "fLaC" {
+			t.Fatalf("AudioTracks = %+v, want single fLaC track", m.AudioTracks)
+		}
+	})
+
+	t.Run("audio-only window transcode omits Video even if TargetVideoCodec is populated", func(t *testing.T) {
+		audioAsset := catalog.MediaAsset{
+			ID:         78,
+			BitrateBPS: 1_411_200,
+			DurationMS: 180_000,
+			Streams: []catalog.MediaStream{
+				{Kind: "audio", StreamIndex: 0, Codec: "flac", Channels: 2},
+			},
+		}
+		client := playback.ClientCapability{
+			AudioCodecs:      []string{"aac"},
+			MaxAudioChannels: 2,
+		}
+		plan := playback.MediaPlan{
+			Tier:             playback.TierWindowTranscode,
+			ProfileHash:      "audio-only",
+			AudioProfileHash: playback.EncodeAudioProfileToken("aac", 2, 0),
+			GridDurationMS:   4000,
+			SelectedAudioIdx: 0,
+			TargetVideoCodec: "h264",
+			TargetAudioCodec: "aac",
+			TargetChannels:   2,
+		}
+		m := buildNativeStreamManifest(audioAsset, plan, client, "tok-audio", 180_000)
+		if m == nil {
+			t.Fatal("expected non-nil audio-only manifest")
+		}
+		if m.Video != nil || len(m.VideoVariants) != 0 {
+			t.Fatalf("expected no video fields for audio-only transcode, got Video=%+v Variants=%+v", m.Video, m.VideoVariants)
+		}
+		if m.Audio == nil || m.Audio.Codec != "mp4a.40.2" {
+			t.Fatalf("Audio = %+v, want mp4a.40.2", m.Audio)
+		}
+	})
+
+	t.Run("4K 10-bit HEVC transcode emits per-rung RFC 6381 codec strings", func(t *testing.T) {
+		uhdAsset := catalog.MediaAsset{
+			ID:         99,
+			BitrateBPS: 40_000_000,
+			DurationMS: 5_400_000,
+			Streams: []catalog.MediaStream{
+				{Kind: "video", StreamIndex: 0, Codec: "hevc", BitDepth: 10, Width: 3840, Height: 2160},
+				{Kind: "audio", StreamIndex: 1, Codec: "aac", Channels: 2},
+			},
+		}
+		client := playback.ClientCapability{
+			VideoCodecs:      []string{"hevc"},
+			AudioCodecs:      []string{"aac"},
+			MaxAudioChannels: 2,
+			Supports10Bit:    true,
+		}
+		primaryProfile := playback.EncodeVideoProfileToken(playback.ProfileSpec{
+			Label:           "2160p-20m",
+			VideoCodec:      "hevc",
+			TargetWidth:     3840,
+			TargetHeight:    2160,
+			VideoBitrateBPS: 20_000_000,
+			TargetBitDepth:  10,
+			BurnSubtitleIdx: -1,
+		})
+		plan := playback.MediaPlan{
+			Tier:             playback.TierWindowTranscode,
+			ProfileHash:      primaryProfile,
+			AudioProfileHash: playback.EncodeAudioProfileToken("aac", 2, 1),
+			GridDurationMS:   4000,
+			SelectedAudioIdx: 1,
+			TargetVideoCodec: "hevc",
+			TargetAudioCodec: "aac",
+			TargetWidth:      3840,
+			TargetHeight:     2160,
+			TargetBitrateBPS: 20_000_000,
+			TargetBitDepth:   10,
+			TargetChannels:   2,
+		}
+		m := buildNativeStreamManifest(uhdAsset, plan, client, "tok-uhd", 5_400_000)
+		if m == nil || m.Video == nil {
+			t.Fatalf("expected non-nil manifest with Video, got %+v", m)
+		}
+		if m.Video.Codec != "hvc1.2.4.L150.B0" {
+			t.Fatalf("Video.Codec = %q, want %q", m.Video.Codec, "hvc1.2.4.L150.B0")
+		}
+		if len(m.VideoVariants) < 2 {
+			t.Fatalf("expected multiple ABR rungs, got %+v", m.VideoVariants)
+		}
+		if m.VideoVariants[0].Codec != "hvc1.2.4.L150.B0" {
+			t.Fatalf("primary variant codec = %q, want hvc1.2.4.L150.B0", m.VideoVariants[0].Codec)
+		}
+		if m.VideoVariants[1].Height <= 1080 && m.VideoVariants[1].Codec != "hvc1.2.4.L120.B0" {
+			t.Fatalf("1080p variant codec = %q, want hvc1.2.4.L120.B0", m.VideoVariants[1].Codec)
+		}
+	})
+}

@@ -1,9 +1,11 @@
 package metadata
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 )
 
@@ -592,5 +595,215 @@ func TestHTTPProviderSecurityBoundaries(t *testing.T) {
 	}
 	if got.Artwork["poster"] != "trusted-blob-key" {
 		t.Fatalf("external provider overwrote internal Artwork blob key: got %+v", got.Artwork)
+	}
+}
+
+func TestReidentifyItemPreservesTMDBArtworkAndRespectsArtworkLock(t *testing.T) {
+	validPNG := append(append([]byte(nil), pngMagic...), []byte("fake-png-payload")...)
+	validJPEG := append(append([]byte(nil), jpegMagic...), []byte("fake-jpeg-payload")...)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/3/movie/603":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             603,
+				"title":          "The Matrix",
+				"original_title": "The Matrix",
+				"overview":       "A hacker discovers reality is a simulation.",
+				"release_date":   "1999-03-31",
+				"poster_path":    "/matrix-poster.png",
+				"backdrop_path":  "/matrix-backdrop.jpg",
+			})
+		case "/img/matrix-poster.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(validPNG)
+		case "/img/matrix-backdrop.jpg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(validJPEG)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	tmdb, err := NewTMDBScraper(TMDBConfig{
+		APIKey:          "tmdb-test-key",
+		BaseURL:         srv.URL + "/3",
+		ImageBaseURL:    srv.URL + "/img",
+		RateLimitPerSec: -1,
+		MaxRetries:      -1,
+	})
+	if err != nil {
+		t.Fatalf("NewTMDBScraper: %v", err)
+	}
+
+	repo := NewMemoryRepository()
+	blobStore := blob.NewMemoryStore()
+	svc := NewService(repo, blobStore, nil, WithScraper(tmdb))
+	ctx := context.Background()
+
+	// 1. Unlocked item: ReidentifyItem downloads, validates, stores, and wires poster & backdrop blob keys.
+	if _, err := repo.Save(ctx, 101, metacodec.CanonicalMetadata{
+		Format:  metacodec.FormatTag,
+		Version: metacodec.FormatVersion,
+		Kind:    metacodec.KindMovie,
+		Title:   "Wrong Title",
+		Artwork: map[string]string{"poster": "old-poster-key"},
+	}, nil); err != nil {
+		t.Fatalf("seed unlocked item: %v", err)
+	}
+
+	doc, locks, err := svc.ReidentifyItem(ctx, 101, "tmdb", "603", false)
+	if err != nil {
+		t.Fatalf("ReidentifyItem(unlocked): %v", err)
+	}
+	if len(locks) != 0 {
+		t.Fatalf("unexpected locks: %v", locks)
+	}
+	posterKey := doc.Artwork["poster"]
+	backdropKey := doc.Artwork["backdrop"]
+	if posterKey == "" || posterKey == "old-poster-key" {
+		t.Fatalf("expected updated poster blob key, got %q", posterKey)
+	}
+	if backdropKey == "" {
+		t.Fatalf("expected backdrop blob key, got empty")
+	}
+
+	readBlob := func(key string) []byte {
+		t.Helper()
+		rc, _, err := blobStore.Get(ctx, key)
+		if err != nil {
+			t.Fatalf("blobStore.Get(%q): %v", key, err)
+		}
+		defer func() { _ = rc.Close() }()
+		raw, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("read blob %q: %v", key, err)
+		}
+		return raw
+	}
+	if !bytes.Equal(readBlob(posterKey), validPNG) {
+		t.Fatalf("persisted poster blob bytes mismatch")
+	}
+	if !bytes.Equal(readBlob(backdropKey), validJPEG) {
+		t.Fatalf("persisted backdrop blob bytes mismatch")
+	}
+
+	// 2. Locked "artwork": ReidentifyItem updates metadata fields but leaves existing artwork untouched.
+	if _, err := repo.Save(ctx, 102, metacodec.CanonicalMetadata{
+		Format:  metacodec.FormatTag,
+		Version: metacodec.FormatVersion,
+		Kind:    metacodec.KindMovie,
+		Title:   "Old Title",
+		Artwork: map[string]string{"poster": "custom-locked-poster"},
+	}, []string{"artwork"}); err != nil {
+		t.Fatalf("seed locked-artwork item: %v", err)
+	}
+
+	lockedDoc, lockedFields, err := svc.ReidentifyItem(ctx, 102, "tmdb", "603", false)
+	if err != nil {
+		t.Fatalf("ReidentifyItem(artwork locked): %v", err)
+	}
+	if lockedDoc.Title != "The Matrix" {
+		t.Fatalf("unlocked title was not updated: got %q", lockedDoc.Title)
+	}
+	if lockedDoc.Artwork["poster"] != "custom-locked-poster" || lockedDoc.Artwork["backdrop"] != "" {
+		t.Fatalf("locked artwork was modified: got %+v", lockedDoc.Artwork)
+	}
+	if !slices.Equal(lockedFields, []string{"artwork"}) {
+		t.Fatalf("expected artwork lock preserved, got %v", lockedFields)
+	}
+
+	// 3. unlockAll=true clears artwork lock and persists new TMDB artwork into BlobStore.
+	unlockedDoc, unlockedLocks, err := svc.ReidentifyItem(ctx, 102, "tmdb", "603", true)
+	if err != nil {
+		t.Fatalf("ReidentifyItem(unlockAll): %v", err)
+	}
+	if len(unlockedLocks) != 0 {
+		t.Fatalf("expected locks cleared on unlockAll, got %v", unlockedLocks)
+	}
+	if unlockedDoc.Artwork["poster"] != posterKey || unlockedDoc.Artwork["backdrop"] != backdropKey {
+		t.Fatalf("expected unlockAll to store TMDB artwork keys (%q, %q), got %+v", posterKey, backdropKey, unlockedDoc.Artwork)
+	}
+}
+
+func TestReidentifyItemHTTPProviderArtworkSafetyAndPersistence(t *testing.T) {
+	validPNG := append(append([]byte(nil), pngMagic...), []byte("http-provider-poster")...)
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/metadata":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"format":       metacodec.FormatTag,
+				"version":      metacodec.FormatVersion,
+				"kind":         metacodec.KindMovie,
+				"title":        "Spirited Away",
+				"release_year": 2001,
+				"artwork": map[string]string{
+					"poster":   srvURL + "/assets/poster.png",
+					"backdrop": srvURL + "/assets/redirect.png",
+					"logo":     srvURL + "/assets/not-an-image.html",
+					"banner":   "file:///etc/passwd",
+					"thumb":    "injected-internal-blob-key",
+				},
+			})
+		case "/assets/poster.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(validPNG)
+		case "/assets/redirect.png":
+			http.Redirect(w, r, srvURL+"/assets/poster.png", http.StatusFound)
+		case "/assets/not-an-image.html":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>not an image</html>"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	hp, err := NewHTTPProvider(HTTPProviderConfig{
+		Name:    "extart",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPProvider: %v", err)
+	}
+
+	repo := NewMemoryRepository()
+	blobStore := blob.NewMemoryStore()
+	svc := NewService(repo, blobStore, nil, WithProvider(hp))
+	ctx := context.Background()
+
+	if _, err := repo.Save(ctx, 201, metacodec.CanonicalMetadata{
+		Format:  metacodec.FormatTag,
+		Version: metacodec.FormatVersion,
+		Kind:    metacodec.KindMovie,
+		Title:   "Old",
+	}, nil); err != nil {
+		t.Fatalf("seed item: %v", err)
+	}
+
+	doc, _, err := svc.ReidentifyItem(ctx, 201, "extart", "ext-1", false)
+	if err != nil {
+		t.Fatalf("ReidentifyItem: %v", err)
+	}
+	if len(doc.Artwork) != 1 || doc.Artwork["poster"] == "" {
+		t.Fatalf("expected only valid poster artwork to be persisted, got %+v", doc.Artwork)
+	}
+	rc, _, err := blobStore.Get(ctx, doc.Artwork["poster"])
+	if err != nil {
+		t.Fatalf("blobStore.Get(poster): %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+	gotBytes, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("read poster blob: %v", err)
+	}
+	if !bytes.Equal(gotBytes, validPNG) {
+		t.Fatalf("persisted HTTPProvider poster bytes mismatch")
 	}
 }

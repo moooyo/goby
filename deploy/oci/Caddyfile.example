@@ -54,7 +54,7 @@
 	# Stateless Goby backend replicas (native API, MediaPlane CMAF/Range, Emby compat —
 	# both /emby/* and bare Emby client paths — and WebSockets).
 	# Caddy v2 automatically passes WebSocket Upgrade/Connection headers on reverse_proxy.
-	@goby_backend path_regexp goby_backend (?i)^/(api/v1|media/v1|emby|embywebsocket|socket|healthz|system|users|items|videos|shows|sessions|audio|search|branding|mediasegments|episode)(/|$)
+	@goby_backend path_regexp goby_backend (?i)^/(api/v1|media/v1|emby|embywebsocket|socket|healthz|system|users|items|videos|shows|sessions|audio|search|branding|mediasegments|episode|collections|playlists|genres|persons|studios|displaypreferences)(/|$)
 	handle @goby_backend {
 		reverse_proxy {
 			# Dynamic DNS A-record resolution discovers all Docker Compose replicas behind
@@ -97,7 +97,7 @@
 	# 	respond 403
 	# }
 
-	@goby_admin_backend path /admin/v1 /admin/v1/* /api/v1/auth /api/v1/auth/* /api/v1/search /healthz
+	@goby_admin_backend path /admin/v1 /admin/v1/* /api/v1/auth /api/v1/auth/* /api/v1/events /api/v1/search /healthz
 	handle @goby_admin_backend {
 		reverse_proxy {
 			dynamic a {$GOBY_UPSTREAM_HOST:goby} {$GOBY_UPSTREAM_PORT:8096} {
@@ -111,8 +111,8 @@
 			header_up X-Real-IP {remote_host}
 			transport http {
 				dial_timeout 5s
-				read_timeout 120s
-				write_timeout 120s
+				read_timeout 3600s
+				write_timeout 3600s
 			}
 		}
 	}

@@ -573,6 +573,8 @@ func TestPlayerNginxProxyContract(t *testing.T) {
 
 	requiredDirectives := []string{
 		"server_tokens off;",
+		"map $http_x_forwarded_proto $goby_forwarded_proto",
+		"proxy_set_header X-Forwarded-Proto $goby_forwarded_proto;",
 		"proxy_buffering off;",
 		"proxy_request_buffering off;",
 		"proxy_cache off;",
@@ -587,6 +589,9 @@ func TestPlayerNginxProxyContract(t *testing.T) {
 		if !strings.Contains(text, dir) {
 			t.Errorf("web/player/nginx.conf missing required directive %q", dir)
 		}
+	}
+	if strings.Contains(text, "proxy_set_header X-Forwarded-Proto $scheme;") {
+		t.Error("web/player/nginx.conf must preserve upstream X-Forwarded-Proto via $goby_forwarded_proto instead of hardcoding $scheme")
 	}
 
 	// Ensure access logs redact query strings (bearer tokens in media URLs).
@@ -608,6 +613,102 @@ func TestPlayerNginxProxyContract(t *testing.T) {
 	if !foundLogFormat {
 		t.Error("web/player/nginx.conf missing explicit redacted log_format directive")
 	}
+}
+
+// TestAdminNginxAndCaddyProxyContracts enforces WebSocket /api/v1/events routing,
+// upstream X-Forwarded-Proto preservation, and bare Emby path coverage across
+// web/admin/nginx.conf, web/player/nginx.conf, and deploy/oci/Caddyfile.example.
+func TestAdminNginxAndCaddyProxyContracts(t *testing.T) {
+	root := repoRoot(t)
+
+	t.Run("web/admin/nginx.conf", func(t *testing.T) {
+		data, err := os.ReadFile(filepath.Join(root, "web", "admin", "nginx.conf"))
+		if err != nil {
+			t.Fatalf("read web/admin/nginx.conf: %v", err)
+		}
+		text := string(data)
+		required := []string{
+			"map $http_x_forwarded_proto $goby_forwarded_proto",
+			"proxy_set_header X-Forwarded-Proto $goby_forwarded_proto;",
+			"/api/v1/events",
+			"proxy_set_header Upgrade $http_upgrade;",
+			`proxy_set_header Connection "upgrade";`,
+			"proxy_buffering off;",
+			"proxy_read_timeout 3600s;",
+			"proxy_send_timeout 3600s;",
+		}
+		for _, dir := range required {
+			if !strings.Contains(text, dir) {
+				t.Errorf("web/admin/nginx.conf missing required directive %q", dir)
+			}
+		}
+		if strings.Contains(text, "proxy_set_header X-Forwarded-Proto $scheme;") {
+			t.Error("web/admin/nginx.conf must preserve upstream X-Forwarded-Proto via $goby_forwarded_proto instead of hardcoding $scheme")
+		}
+	})
+
+	t.Run("web/player/nginx.conf X-Forwarded-Proto preservation", func(t *testing.T) {
+		data, err := os.ReadFile(filepath.Join(root, "web", "player", "nginx.conf"))
+		if err != nil {
+			t.Fatalf("read web/player/nginx.conf: %v", err)
+		}
+		text := string(data)
+		if !strings.Contains(text, "map $http_x_forwarded_proto $goby_forwarded_proto") {
+			t.Error("web/player/nginx.conf missing map $http_x_forwarded_proto $goby_forwarded_proto")
+		}
+		if !strings.Contains(text, "proxy_set_header X-Forwarded-Proto $goby_forwarded_proto;") {
+			t.Error("web/player/nginx.conf missing proxy_set_header X-Forwarded-Proto $goby_forwarded_proto;")
+		}
+		if strings.Contains(text, "proxy_set_header X-Forwarded-Proto $scheme;") {
+			t.Error("web/player/nginx.conf must not hardcode proxy_set_header X-Forwarded-Proto $scheme;")
+		}
+	})
+
+	t.Run("deploy/oci/Caddyfile.example", func(t *testing.T) {
+		data, err := os.ReadFile(filepath.Join(root, "deploy", "oci", "Caddyfile.example"))
+		if err != nil {
+			t.Fatalf("read deploy/oci/Caddyfile.example: %v", err)
+		}
+		text := string(data)
+
+		adminMatcherRe := regexp.MustCompile(`(?m)^\s*@goby_admin_backend\s+path\s+(.+)$`)
+		adminMatch := adminMatcherRe.FindStringSubmatch(text)
+		if adminMatch == nil {
+			t.Fatal("deploy/oci/Caddyfile.example missing @goby_admin_backend path matcher")
+		}
+		if !strings.Contains(adminMatch[1], "/api/v1/events") {
+			t.Errorf("@goby_admin_backend matcher %q must include /api/v1/events for admin WebSocket", adminMatch[1])
+		}
+
+		backendMatcherRe := regexp.MustCompile(`(?m)^\s*@goby_backend\s+path_regexp\s+goby_backend\s+(\S+)\s*$`)
+		backendMatch := backendMatcherRe.FindStringSubmatch(text)
+		if backendMatch == nil {
+			t.Fatal("deploy/oci/Caddyfile.example missing @goby_backend path_regexp matcher")
+		}
+		routeRe, err := regexp.Compile(backendMatch[1])
+		if err != nil {
+			t.Fatalf("compile @goby_backend regex %q: %v", backendMatch[1], err)
+		}
+		requiredBareEmbyPaths := []string{
+			"/collections",
+			"/collections/123",
+			"/playlists",
+			"/playlists/45/items",
+			"/genres",
+			"/genres/Action",
+			"/persons",
+			"/persons/Jane",
+			"/studios",
+			"/studios/A24",
+			"/displaypreferences",
+			"/displaypreferences/usersettings",
+		}
+		for _, p := range requiredBareEmbyPaths {
+			if !routeRe.MatchString(p) {
+				t.Errorf("@goby_backend path_regexp %q does not match required bare Emby route %q", backendMatch[1], p)
+			}
+		}
+	})
 }
 
 // TestRootMarkdownLinksValid checks that non-archived root markdown docs

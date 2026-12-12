@@ -125,7 +125,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		maxJobsPerHelper = v
 	}
 
-	helperSessions := 4
+	helperSessions := 1
 	if raw := strings.TrimSpace(getenv("GOBY_WORKER_HELPER_SESSIONS")); raw != "" {
 		v, err := strconv.Atoi(raw)
 		if err != nil || v <= 0 || v > 8 {
@@ -210,7 +210,7 @@ func (c Config) Validate() error {
 		}
 	}
 	switch strings.ToLower(strings.TrimSpace(c.HWBackend)) {
-	case "", ffmpeg.BackendSoftware, ffmpeg.BackendVAAPI, ffmpeg.BackendNVENC, ffmpeg.BackendCUDA, ffmpeg.BackendQSV, ffmpeg.BackendVulkan:
+	case "", ffmpeg.BackendSoftware, ffmpeg.BackendVAAPI, ffmpeg.BackendNVENC, ffmpeg.BackendCUDA, ffmpeg.BackendQSV, ffmpeg.BackendVulkan, ffmpeg.BackendVideoToolbox:
 	default:
 		return fmt.Errorf("config: unsupported GOBY_WORKER_HW_BACKEND %q", c.HWBackend)
 	}

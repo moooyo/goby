@@ -205,7 +205,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		warmPoolSize = v
 	}
 
-	helperSessions := 4
+	helperSessions := 1
 	if raw := strings.TrimSpace(getenv("GOBY_HELPER_SESSIONS")); raw != "" {
 		v, err := strconv.Atoi(raw)
 		if err != nil || v <= 0 || v > 8 {
@@ -419,7 +419,7 @@ func (c Config) Validate() error {
 		return errors.New("config: GOBY_WORKER_KEYS_FILE contains control characters")
 	}
 	switch strings.ToLower(strings.TrimSpace(c.HWBackend)) {
-	case "", ffmpeg.BackendSoftware, ffmpeg.BackendVAAPI, ffmpeg.BackendNVENC, ffmpeg.BackendCUDA, ffmpeg.BackendQSV, ffmpeg.BackendVulkan:
+	case "", ffmpeg.BackendSoftware, ffmpeg.BackendVAAPI, ffmpeg.BackendNVENC, ffmpeg.BackendCUDA, ffmpeg.BackendQSV, ffmpeg.BackendVulkan, ffmpeg.BackendVideoToolbox:
 	default:
 		return fmt.Errorf("config: unsupported GOBY_HW_BACKEND %q", c.HWBackend)
 	}

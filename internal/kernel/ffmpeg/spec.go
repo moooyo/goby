@@ -581,7 +581,7 @@ func validateAudioParams(codec string, channels int, bitrateBPS int64, sampleRat
 
 func validateHardwareMatrix(m HardwareMatrix) error {
 	switch normalizeBackend(m.Backend) {
-	case BackendSoftware, BackendVAAPI, BackendNVENC, BackendCUDA, BackendQSV, BackendVulkan:
+	case BackendSoftware, BackendVAAPI, BackendNVENC, BackendCUDA, BackendQSV, BackendVulkan, BackendVideoToolbox:
 	default:
 		return invalidSpec("unsupported hardware backend %q", m.Backend)
 	}
