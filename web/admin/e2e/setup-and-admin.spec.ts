@@ -87,7 +87,7 @@ test.describe('Goby Admin first-run setup & control plane', () => {
     await page.locator('#create-username').fill(CONSUMER_USER);
     await page.locator('#create-password').fill(CONSUMER_PASS);
     await page.locator('#create-role').selectOption('user');
-    await page.locator('#create-libs').fill(moviesLibraryId);
+    await page.locator(`#create-lib-${moviesLibraryId}`).check();
 
     const createUserPromise = page.waitForResponse(
       (res) => res.url().includes('/admin/v1/users') && res.request().method() === 'POST',
