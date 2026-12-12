@@ -424,4 +424,17 @@ Provisioned **2,000 distinct registered users** (`u0001..u2000`) with real authe
 | **CPU Utilization (2,000 active users)** | `317.5%` avg / `581.3%` peak | `402.4%` (`goby`) + **`16.7%` (`pg17`)** / **`562.2%` peak** | **`-3.3%` lower peak CPU** at **`25.7×` throughput** (`pg17` at `16.7%`) |
 | **Post-Load Memory Footprint (RSS, 2,000 active users)** | `523.8 MiB` (Emby + SQLite) | **`277.6 MiB`** (`goby`) + `199.4 MiB` (`pg17`) = **`477.0 MiB`** | **`-8.9%` lower total RSS** (`goby` alone is `53%` of Emby) |
 
+#### Live Memory Profile Across All 2,000-User Phases (`400 ms` `docker stats` sampling)
+
+| Phase (`2,000` simultaneous active users) | Official Emby `4.10.3.0` | **Goby Container** *(Go + Tantivy + 6× `1:1` helpers)* | **PG17 Container** | **Goby + PG17 Combined** | Combined vs. Official Emby |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Pre-Load** *(2,000 sessions ready, idle)* | `202.7 MiB` | `129.2 MiB` | `88.3 MiB` | `217.5 MiB` | `+7.3%` |
+| **Phase 1 Peak** *(2,000-user start storm)* | `362.6 MiB` | `249.4 MiB` | `150.5 MiB` | `399.9 MiB` | `+10.3%` |
+| **Phase 2 Sustained Avg** *(2k play + seek)* | `525.6 MiB` | **`288.3 MiB`** | `150.9 MiB` | **`439.2 MiB`** | **`-16.4%` (`-86.4 MiB`)** |
+| **Phase 2 Sustained Peak** *(2k play + seek)* | `545.9 MiB` | **`298.4 MiB`** | `151.4 MiB` | **`449.3 MiB`** | **`-17.7%` (`-96.6 MiB`)** |
+| **Phase 3 Peak** *(2,000 simultaneous `Stopped`)* | `535.9 MiB` | `285.2 MiB` | `198.9 MiB` | `484.1 MiB` | **`-9.7%` (`-51.8 MiB`)** |
+| **Post-Load** *(1 s after stop)* | `535.8 MiB` | **`284.6 MiB`** | `199.6 MiB` | **`484.2 MiB`** | **`-9.6%` (`-51.6 MiB`)** |
+
+*Goby internal Go runtime metrics 1 s post-load (`/admin/v1/metrics`): `goby_go_goroutines = 64` (zero leaked goroutines/connections), `goby_go_heap_alloc_bytes = 55.8 MiB`, `goby_go_memory_total_bytes = 159.3 MiB`, `goby_go_gc_cycles_total = 266`.*
+
 
