@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import Hls from 'hls.js';
 import {
   api,
   type ItemDetail,
@@ -16,10 +15,7 @@ import {
   findActiveChapter,
   parseBif,
 } from '../lib/bif.ts';
-import {
-  buildLowLatencyHlsConfig,
-  ScrubCommitTracker,
-} from '../lib/playbackTuning.ts';
+import { ScrubCommitTracker } from '../lib/playbackTuning.ts';
 import {
   NativeMediaFramePlayer,
   detectNativeMseEngine,
@@ -123,7 +119,6 @@ export function PlayerPage({
   const [scrubbingMs, setScrubbingMs] = useState<number | null>(null);
   const [bifReadyNonce, setBifReadyNonce] = useState(0);
 
-  const hlsRef = useRef<Hls | null>(null);
   const nativePlayerRef = useRef<NativeMediaFramePlayer | null>(null);
   const scrubTrackerRef = useRef<ScrubCommitTracker>(new ScrubCommitTracker());
   const bifCacheRef = useRef<BifThumbnailCache | null>(null);
@@ -197,7 +192,10 @@ export function PlayerPage({
     stoppedRef.current = false;
 
     const capability = buildClientCapability({
-      supportsMseHls: Hls.isSupported(),
+      supportsMseHls:
+        typeof window !== 'undefined' &&
+        (typeof window.ManagedMediaSource === 'function' ||
+          typeof window.MediaSource === 'function'),
       supportsNativeHls: Boolean(videoRef.current?.canPlayType('application/vnd.apple.mpegurl')),
       maxWidth: qualityCap?.width,
       maxHeight: qualityCap?.height,
@@ -333,14 +331,12 @@ export function PlayerPage({
     })();
   }, [session]);
 
-  // Attach Direct Play, native mediaframe.v1 MSE/ManagedMediaSource, or hls.js CMAF stream to <video>.
+  // Attach Direct Play, native mediaframe.v1 MSE/ManagedMediaSource, or native Safari HLS to <video>.
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !session) return;
 
-    let hls: Hls | null = null;
     let nativePlayer: NativeMediaFramePlayer | null = null;
-    let mediaRecoveryCount = 0;
     const startSec = msToSeconds(session.position_ms);
 
     setHlsLevels([]);
@@ -372,77 +368,14 @@ export function PlayerPage({
       video.playbackRate = playbackRateRef.current;
     };
 
-    const attachLegacyHlsOrDirect = () => {
-      if (useHls && Hls.isSupported()) {
-        hls = new Hls(buildLowLatencyHlsConfig(startSec, Hls.DefaultConfig.streamController));
-        hlsRef.current = hls;
-        // hls.js v1.7 parses av1C into bare 4CC "av01" on muxed fMP4 tracks, which
-        // Chromium MSE rejects unless qualified with the manifest's RFC 6381 codec.
-        const hlsInstance = hls;
-        const origTrigger = hlsInstance.trigger.bind(hlsInstance);
-        hlsInstance.trigger = ((event: string, data: unknown) => {
-          if (event === Hls.Events.BUFFER_CODECS && data && typeof data === 'object') {
-            const tracks = data as Record<string, { codec?: string; levelCodec?: string } | undefined>;
-            const av = tracks.audiovideo;
-            if (av) {
-              const lvl = hlsInstance.levels[hlsInstance.currentLevel >= 0 ? hlsInstance.currentLevel : 0];
-              const qualified = lvl?.videoCodec && lvl.videoCodec.startsWith('av01.') ? lvl.videoCodec : 'av01.0.04M.08';
-              if (av.codec && /(?:^|,)av01(?:,|$)/.test(av.codec)) {
-                av.codec = av.codec.replace(/(^|,)av01(?=,|$)/, `$1${qualified}`);
-              }
-              if (av.levelCodec && /(?:^|,)av01(?:,|$)/.test(av.levelCodec)) {
-                av.levelCodec = av.levelCodec.replace(/(^|,)av01(?=,|$)/, `$1${qualified}`);
-              }
-            }
-          }
-          return origTrigger(event as never, data as never);
-        }) as typeof hlsInstance.trigger;
-        hls.loadSource(resolvedUrl);
-        hls.attachMedia(video);
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          const parsedLevels: HlsLevelSummary[] = hlsInstance.levels.map((lvl, index) => ({
-            index,
-            width: lvl.width || 0,
-            height: lvl.height || 0,
-            bitrate: lvl.bitrate || 0,
-          }));
-          setHlsLevels(parsedLevels);
-          if (qualityCapRef.current && parsedLevels.length > 0) {
-            // Top variant in a capped Tier 3 master.m3u8 matches the requested cap.
-            hlsInstance.currentLevel = 0;
-            setActiveHlsLevelIdx(0);
-          } else if (hlsInstance.currentLevel >= 0) {
-            setActiveHlsLevelIdx(hlsInstance.currentLevel);
-          } else if (parsedLevels.length > 0) {
-            setActiveHlsLevelIdx(0);
-          }
-          void video.play().catch(() => undefined);
-        });
-        hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
-          setActiveHlsLevelIdx(data.level);
-          const lvl = hlsInstance.levels[data.level];
-          if (lvl?.height && lvl.height > 0) {
-            setVideoHeightPx(lvl.height);
-          }
-        });
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (!data.fatal) return;
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryCount < 1) {
-            mediaRecoveryCount += 1;
-            hls?.recoverMediaError();
-            return;
-          }
-          setError(`Playback error (${data.details}).`);
-        });
-      } else if (useHls && video.canPlayType('application/vnd.apple.mpegurl')) {
-        video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-        video.src = resolvedUrl;
-        void video.play().catch(() => undefined);
-      } else {
-        video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-        video.src = resolvedUrl;
-        void video.play().catch(() => undefined);
+    const attachNativeVideoOrSafariHls = () => {
+      if (useHls && !video.canPlayType('application/vnd.apple.mpegurl')) {
+        setError('This browser does not support native MSE/ManagedMediaSource or HLS playback.');
+        return;
       }
+      video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+      video.src = resolvedUrl;
+      void video.play().catch(() => undefined);
     };
 
     const nativeEngine = useHls ? detectNativeMseEngine(session.native_stream) : null;
@@ -483,7 +416,7 @@ export function PlayerPage({
               nativePlayerRef.current = null;
             }
             nativePlayer = null;
-            attachLegacyHlsOrDirect();
+            attachNativeVideoOrSafariHls();
           },
           onError: (msg) => {
             setError(`Playback error (${msg}).`);
@@ -494,7 +427,7 @@ export function PlayerPage({
       nativePlayerRef.current = nativePlayer;
       nativePlayer.attach();
     } else {
-      attachLegacyHlsOrDirect();
+      attachNativeVideoOrSafariHls();
     }
 
     return () => {
@@ -505,12 +438,6 @@ export function PlayerPage({
           nativePlayerRef.current = null;
         }
         nativePlayer = null;
-      }
-      if (hls) {
-        hls.destroy();
-      }
-      if (hlsRef.current === hls) {
-        hlsRef.current = null;
       }
       setHlsLevels([]);
       setActiveHlsLevelIdx(-1);
@@ -895,8 +822,6 @@ export function PlayerPage({
         }
         if (nativePlayerRef.current) {
           nativePlayerRef.current.selectVideoVariant('auto');
-        } else if (hlsRef.current) {
-          hlsRef.current.currentLevel = -1;
         }
         onNotify('Quality: Auto');
         return;
@@ -909,14 +834,6 @@ export function PlayerPage({
           onNotify(`Quality: ${opt.label}`);
           return;
         }
-      }
-
-      if (opt.hlsLevelIndex !== undefined && hlsRef.current) {
-        hlsRef.current.currentLevel = opt.hlsLevelIndex;
-        setActiveHlsLevelIdx(opt.hlsLevelIndex);
-        setSelectedQualityId(opt.id);
-        onNotify(`Quality: ${opt.label}`);
-        return;
       }
 
       resumeTargetMsRef.current = latestPosMsRef.current;

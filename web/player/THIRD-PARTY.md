@@ -2,7 +2,7 @@
 
 The player reuses React, TypeScript, Vite, and Playwright versions from the
 administrator toolchain. The lockfile is the dependency inventory for this
-independent package. React and hls.js are MIT licensed. Noto Sans SC, Noto Serif
+independent package. React is MIT licensed. Noto Sans SC, Noto Serif
 SC, League Gothic, and IBM Plex Mono are bundled through Fontsource; their font
 licenses are SIL Open Font License. Package license texts remain in the
 corresponding installed packages.

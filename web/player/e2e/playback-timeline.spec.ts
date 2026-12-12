@@ -627,7 +627,7 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
     expect(forbiddenRequests).toEqual([]);
   });
 
-  test('forced Tier 3 transcoded HLS random-seek tfdt cache continuity and hls.js browser playback', async ({
+  test('forced Tier 3 transcoded random-seek tfdt cache continuity and native MSE browser playback', async ({
     page,
   }) => {
     test.setTimeout(90_000);
@@ -785,13 +785,16 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
       }
     });
 
-    // 7. Load that live Tier 3 stream in Chromium <video> via web/player's bundled hls.js.
+    // 7. Load that live Tier 3 stream in Chromium <video> via web/player's native mediaframe.v1 MSE player.
     const transcodeResponses: Array<{ url: string; status: number }> = [];
     page.on('response', (res) => {
       try {
         const u = new URL(res.url());
-        if (u.pathname.includes('/transcode/') && res.status() === 200) {
-          transcodeResponses.push({ url: u.pathname, status: res.status() });
+        const isTier3 =
+          u.pathname.includes('/transcode/') ||
+          (u.pathname.endsWith('/stream') && u.searchParams.get('tier') === 'transcode');
+        if (isTier3 && res.status() === 200) {
+          transcodeResponses.push({ url: u.pathname + u.search, status: res.status() });
         }
       } catch {
         // Ignore non-HTTP URLs.
@@ -822,7 +825,7 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
     await expect
       .poll(() => transcodeResponses.length, {
         timeout: 25_000,
-        message: 'Expected browser hls.js to fetch Tier 3 /transcode/ resources with HTTP 200',
+        message: 'Expected browser native MSE player to fetch Tier 3 stream resources with HTTP 200',
       })
       .toBeGreaterThan(0);
 
