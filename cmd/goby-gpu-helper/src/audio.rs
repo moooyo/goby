@@ -1129,7 +1129,24 @@ pub fn run_audio_cmaf(
         Ok(i) => i,
         Err(res) => return res,
     };
-    let mut ofmt = match AvFormatOutput::open_cmaf(out_file, cancel) {
+    let framing = if job
+        .output_framing
+        .eq_ignore_ascii_case(crate::mediaframe::FRAMING_MEDIAFRAME_V1)
+    {
+        Some(crate::mediaframe::MediaFrameConfig {
+            stream_epoch: job.stream_epoch,
+            grid_duration_ms: if job.grid_duration_ms > 0 {
+                job.grid_duration_ms
+            } else {
+                4000
+            },
+            anchor_start_ms: job.start_ms,
+            track_flags: crate::mediaframe::FLAG_AUDIO,
+        })
+    } else {
+        None
+    };
+    let mut ofmt = match AvFormatOutput::open_cmaf_framed(out_file, cancel, framing) {
         Ok(o) => o,
         Err(res) => return res,
     };
@@ -1328,6 +1345,7 @@ pub fn run_audio_cmaf(
             );
         }
         ofmt.flush_pb();
+        ofmt.finish_framing();
     }
 
     if cancel.is_canceled_or_shutdown() {

@@ -4,6 +4,7 @@ mod bif;
 mod extract_subs;
 mod hw;
 mod imaging;
+mod mediaframe;
 mod probe;
 mod session;
 mod video;

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -606,6 +607,7 @@ pub struct OutputAvioState {
     file: File,
     cancel: Arc<CancelState>,
     write_failed: AtomicBool,
+    framer: Option<RefCell<crate::mediaframe::MediaFrameMuxSink>>,
 }
 
 unsafe extern "C" fn file_avio_write(
@@ -625,7 +627,11 @@ unsafe extern "C" fn file_avio_write(
     }
     let slice = std::slice::from_raw_parts(buf, buf_size as usize);
     let mut f = &st.file;
-    if f.write_all(slice).is_err() {
+    let res = match &st.framer {
+        Some(cell) => cell.borrow_mut().push_bytes(slice, &mut f),
+        None => f.write_all(slice),
+    };
+    if res.is_err() {
         st.write_failed.store(true, Ordering::SeqCst);
         return av_err_epipe();
     }
@@ -877,13 +883,30 @@ pub struct AvFormatOutput {
 
 impl AvFormatOutput {
     pub fn open_cmaf(out_file: File, cancel: &Arc<CancelState>) -> Result<Self, JobResult> {
-        Self::open_container("mp4", out_file, cancel)
+        Self::open_container_framed("mp4", out_file, cancel, None)
+    }
+
+    pub fn open_cmaf_framed(
+        out_file: File,
+        cancel: &Arc<CancelState>,
+        framing: Option<crate::mediaframe::MediaFrameConfig>,
+    ) -> Result<Self, JobResult> {
+        Self::open_container_framed("mp4", out_file, cancel, framing)
     }
 
     pub fn open_container(
         format_name: &str,
         out_file: File,
         cancel: &Arc<CancelState>,
+    ) -> Result<Self, JobResult> {
+        Self::open_container_framed(format_name, out_file, cancel, None)
+    }
+
+    pub fn open_container_framed(
+        format_name: &str,
+        out_file: File,
+        cancel: &Arc<CancelState>,
+        framing: Option<crate::mediaframe::MediaFrameConfig>,
     ) -> Result<Self, JobResult> {
         let mut ofmt: *mut ffi::AVFormatContext = ptr::null_mut();
         let fmt_cstr = CString::new(format_name).unwrap_or_else(|_| CString::new("mp4").unwrap());
@@ -917,6 +940,7 @@ impl AvFormatOutput {
             file: out_file,
             cancel: Arc::clone(cancel),
             write_failed: AtomicBool::new(false),
+            framer: framing.map(|cfg| RefCell::new(crate::mediaframe::MediaFrameMuxSink::new(cfg))),
         });
         let opaque_ptr = (&*io_state as *const OutputAvioState) as *mut c_void;
 
@@ -961,6 +985,17 @@ impl AvFormatOutput {
         unsafe {
             if !self.fmt.is_null() && !(*self.fmt).pb.is_null() {
                 ffi::avio_flush((*self.fmt).pb);
+            }
+        }
+    }
+
+    /// Emits final PART (with FLAG_FINAL_PART), SEG_DONE, and EOS when mediaframe.v1
+    /// framing is enabled; a no-op for raw fMP4 output.
+    pub fn finish_framing(&mut self) {
+        if let Some(cell) = &self.io_state.framer {
+            let mut f = &self.io_state.file;
+            if cell.borrow_mut().finish(&mut f).is_err() {
+                self.io_state.write_failed.store(true, Ordering::SeqCst);
             }
         }
     }

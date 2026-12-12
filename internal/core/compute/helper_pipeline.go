@@ -10,6 +10,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf/stream"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 )
 
 const defaultHelperGridMS int64 = 4000
@@ -252,6 +253,55 @@ func ConsumeCMAFStream(
 		}
 		if ch.IsFinal {
 			completed++
+		}
+	}
+}
+
+// ConsumeMediaFrameStream consumes a structured 32-byte mediaframe.v1 stream
+// directly from goby-gpu-helper with ZERO ISO BMFF / fMP4 box re-parsing,
+// invoking emit(-1, init, true) for TypeInit and emit(segIdx, payload, isFinal)
+// for each TypePart up to maxSegments completed segments.
+func ConsumeMediaFrameStream(
+	r io.Reader,
+	maxSegments int,
+	emit func(segIndex int, data []byte, isFinal bool) error,
+) (windowReached bool, err error) {
+	fr := mediaframe.NewReader(r)
+	completed := 0
+	for {
+		if maxSegments > 0 && completed >= maxSegments {
+			return true, nil
+		}
+		f, rerr := fr.ReadFrame()
+		if errors.Is(rerr, io.EOF) {
+			return false, nil
+		}
+		if rerr != nil {
+			return false, fmt.Errorf("read mediaframe: %w", rerr)
+		}
+		switch f.Header.Type {
+		case mediaframe.TypeHeartbeat, mediaframe.TypeSegDone:
+			continue
+		case mediaframe.TypeInit:
+			if err := emit(-1, f.Payload, true); err != nil {
+				return false, err
+			}
+		case mediaframe.TypePart:
+			isFinal := f.Header.IsFinalPart()
+			if err := emit(int(f.Header.SegIndex), f.Payload, isFinal); err != nil {
+				return false, err
+			}
+			if isFinal {
+				completed++
+			}
+		case mediaframe.TypeEOS:
+			return false, nil
+		case mediaframe.TypeError:
+			ep, derr := mediaframe.DecodeErrorPayload(f.Payload)
+			if derr != nil {
+				return false, fmt.Errorf("mediaframe remote error: %s", string(f.Payload))
+			}
+			return false, fmt.Errorf("mediaframe remote error (%s): %s", ep.Code, ep.Message)
 		}
 	}
 }

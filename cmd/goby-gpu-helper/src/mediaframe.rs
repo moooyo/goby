@@ -1,0 +1,643 @@
+//! Unified 32-byte big-endian mediaframe.v1 producer for goby-media-engine.
+//!
+//! Matches `internal/kernel/mediaframe` byte-for-byte:
+//!   Bytes  0..2  : magic ("GF" = 0x47, 0x46)
+//!   Byte   2     : (version << 4) | frame_type   (version = 1)
+//!   Byte   3     : flags (IDR=0x01, DISCONT=0x02, CACHED=0x04, FINAL_PART=0x08, AUDIO=0x10, VIDEO=0x20)
+//!   Bytes  4..8  : stream_epoch (u32 BE)
+//!   Bytes  8..12 : seg_index    (u32 BE)
+//!   Bytes 12..14 : part_index   (u16 BE)
+//!   Bytes 14..16 : reserved     (u16 BE, 0 in v1)
+//!   Bytes 16..24 : start_us     (i64 BE)
+//!   Bytes 24..28 : duration_us  (u32 BE)
+//!   Bytes 28..32 : payload_len  (u32 BE)
+
+use std::io::{self, Write};
+
+pub const HEADER_SIZE: usize = 32;
+pub const VERSION_1: u8 = 1;
+pub const MAGIC: [u8; 2] = *b"GF";
+pub const FRAMING_MEDIAFRAME_V1: &str = "mediaframe.v1";
+
+pub const NO_SEGMENT: u32 = 0xFFFF_FFFF;
+pub const NO_PART: u16 = 0xFFFF;
+
+pub const TYPE_INIT: u8 = 0x1;
+pub const TYPE_PART: u8 = 0x2;
+pub const TYPE_SEG_DONE: u8 = 0x3;
+pub const TYPE_EOS: u8 = 0x4;
+#[allow(dead_code)]
+pub const TYPE_ERROR: u8 = 0x5;
+#[allow(dead_code)]
+pub const TYPE_HEARTBEAT: u8 = 0x6;
+
+pub const FLAG_IDR: u8 = 0x01;
+#[allow(dead_code)]
+pub const FLAG_DISCONT: u8 = 0x02;
+#[allow(dead_code)]
+pub const FLAG_CACHED: u8 = 0x04;
+pub const FLAG_FINAL_PART: u8 = 0x08;
+pub const FLAG_AUDIO: u8 = 0x10;
+pub const FLAG_VIDEO: u8 = 0x20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub frame_type: u8,
+    pub flags: u8,
+    pub stream_epoch: u32,
+    pub seg_index: u32,
+    pub part_index: u16,
+    pub start_us: i64,
+    pub duration_us: u32,
+    pub payload_len: u32,
+}
+
+impl Header {
+    pub fn encode(&self) -> [u8; HEADER_SIZE] {
+        let mut dst = [0u8; HEADER_SIZE];
+        dst[0] = MAGIC[0];
+        dst[1] = MAGIC[1];
+        dst[2] = (VERSION_1 << 4) | (self.frame_type & 0x0F);
+        dst[3] = self.flags;
+        dst[4..8].copy_from_slice(&self.stream_epoch.to_be_bytes());
+        dst[8..12].copy_from_slice(&self.seg_index.to_be_bytes());
+        dst[12..14].copy_from_slice(&self.part_index.to_be_bytes());
+        dst[14..16].copy_from_slice(&0u16.to_be_bytes());
+        dst[16..24].copy_from_slice(&self.start_us.to_be_bytes());
+        dst[24..28].copy_from_slice(&self.duration_us.to_be_bytes());
+        dst[28..32].copy_from_slice(&self.payload_len.to_be_bytes());
+        dst
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MediaFrameConfig {
+    pub stream_epoch: u32,
+    pub grid_duration_ms: i64,
+    pub anchor_start_ms: i64,
+    pub track_flags: u8, // FLAG_VIDEO or FLAG_AUDIO
+}
+
+struct PendingPart {
+    seg_index: u32,
+    part_index: u16,
+    start_us: i64,
+    duration_us: u32,
+    is_idr: bool,
+    payload: Vec<u8>,
+}
+
+/// Captures raw fMP4 boxes produced by libavformat inside `file_avio_write` and
+/// emits structured 32-byte `mediaframe.v1` frames (`INIT`, `PART`, `SEG_DONE`,
+/// `EOS`) with authoritative timing and zero box mutation.
+pub struct MediaFrameMuxSink {
+    cfg: MediaFrameConfig,
+    buf: Vec<u8>,
+    init_acc: Vec<u8>,
+    init_emitted: bool,
+    pending_moof: Option<Vec<u8>>,
+    timescale: u32,
+    default_sample_duration: u32,
+    anchor_us: i64,
+    first_tfdt_us: Option<i64>,
+    current_seg: Option<u32>,
+    current_seg_start_us: i64,
+    current_seg_dur_us: u64,
+    next_part_index: u16,
+    pending_part: Option<PendingPart>,
+    finished: bool,
+}
+
+impl MediaFrameMuxSink {
+    pub fn new(cfg: MediaFrameConfig) -> Self {
+        Self {
+            cfg,
+            buf: Vec::with_capacity(64 * 1024),
+            init_acc: Vec::with_capacity(4096),
+            init_emitted: false,
+            pending_moof: None,
+            timescale: 90_000,
+            default_sample_duration: 0,
+            anchor_us: cfg.anchor_start_ms.max(0) * 1000,
+            first_tfdt_us: None,
+            current_seg: None,
+            current_seg_start_us: 0,
+            current_seg_dur_us: 0,
+            next_part_index: 0,
+            pending_part: None,
+            finished: false,
+        }
+    }
+
+    /// Feeds raw fMP4 bytes from libavformat and writes completed mediaframe.v1
+    /// frames into `out`.
+    pub fn push_bytes<W: Write>(&mut self, data: &[u8], out: &mut W) -> io::Result<()> {
+        self.buf.extend_from_slice(data);
+        self.drain_boxes(out)
+    }
+
+    /// Flushes any final pending PART (stamped with FLAG_FINAL_PART), emits
+    /// SEG_DONE, and emits terminal EOS.
+    pub fn finish<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.drain_boxes(out)?;
+        if let Some(last) = self.pending_part.take() {
+            self.write_part(out, &last, true)?;
+            self.write_seg_done(out, last.seg_index)?;
+        }
+        let eos = Header {
+            frame_type: TYPE_EOS,
+            flags: FLAG_FINAL_PART | self.cfg.track_flags,
+            stream_epoch: self.cfg.stream_epoch,
+            seg_index: NO_SEGMENT,
+            part_index: NO_PART,
+            start_us: 0,
+            duration_us: 0,
+            payload_len: 0,
+        };
+        out.write_all(&eos.encode())
+    }
+
+    fn drain_boxes<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        let mut cursor = 0usize;
+        while self.buf.len() - cursor >= 8 {
+            let slice = &self.buf[cursor..];
+            let sz32 = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+            let box_type = [slice[4], slice[5], slice[6], slice[7]];
+            let box_size = if sz32 == 1 {
+                if slice.len() < 16 {
+                    break;
+                }
+                u64::from_be_bytes([
+                    slice[8], slice[9], slice[10], slice[11], slice[12], slice[13], slice[14],
+                    slice[15],
+                ]) as usize
+            } else if sz32 == 0 {
+                break;
+            } else {
+                sz32
+            };
+            if box_size < 8 || slice.len() < box_size {
+                break;
+            }
+
+            let box_bytes = slice[..box_size].to_vec();
+            cursor += box_size;
+
+            match &box_type {
+                b"ftyp" | b"styp" => {
+                    if !self.init_emitted {
+                        self.init_acc.extend_from_slice(&box_bytes);
+                    }
+                }
+                b"moov" => {
+                    if !self.init_emitted {
+                        if let Some((ts, def_dur)) = parse_moov_timing(&box_bytes) {
+                            if ts > 0 {
+                                self.timescale = ts;
+                            }
+                            self.default_sample_duration = def_dur;
+                        }
+                        self.init_acc.extend_from_slice(&box_bytes);
+                        let init_payload = std::mem::take(&mut self.init_acc);
+                        let hdr = Header {
+                            frame_type: TYPE_INIT,
+                            flags: self.cfg.track_flags,
+                            stream_epoch: self.cfg.stream_epoch,
+                            seg_index: NO_SEGMENT,
+                            part_index: NO_PART,
+                            start_us: 0,
+                            duration_us: 0,
+                            payload_len: init_payload.len() as u32,
+                        };
+                        out.write_all(&hdr.encode())?;
+                        out.write_all(&init_payload)?;
+                        self.init_emitted = true;
+                    }
+                }
+                b"moof" => {
+                    self.pending_moof = Some(box_bytes);
+                }
+                b"mdat" => {
+                    if let Some(moof) = self.pending_moof.take() {
+                        let meta = parse_moof_meta(&moof, self.timescale, self.default_sample_duration);
+                        let raw_us = meta.start_us;
+                        let start_us = match self.first_tfdt_us {
+                            Some(first) => {
+                                if raw_us < first {
+                                    self.anchor_us
+                                } else if self.anchor_us > 0 && first < self.anchor_us / 2 {
+                                    self.anchor_us + (raw_us - first)
+                                } else {
+                                    raw_us
+                                }
+                            }
+                            None => {
+                                self.first_tfdt_us = Some(raw_us);
+                                if self.anchor_us > 0 && raw_us < self.anchor_us / 2 {
+                                    self.anchor_us
+                                } else {
+                                    raw_us
+                                }
+                            }
+                        };
+
+                        let grid_us = self.cfg.grid_duration_ms.max(1000) * 1000;
+                        let seg_index = (start_us.max(0) / grid_us) as u32;
+
+                        let mut payload = Vec::with_capacity(moof.len() + box_bytes.len());
+                        payload.extend_from_slice(&moof);
+                        payload.extend_from_slice(&box_bytes);
+
+                        // Flush previous pending PART: if segment advanced, mark FINAL_PART + SEG_DONE.
+                        if let Some(prev) = self.pending_part.take() {
+                            let seg_changed = seg_index != prev.seg_index;
+                            self.write_part(out, &prev, seg_changed)?;
+                            if seg_changed {
+                                self.write_seg_done(out, prev.seg_index)?;
+                            }
+                        }
+
+                        if self.current_seg != Some(seg_index) {
+                            self.current_seg = Some(seg_index);
+                            self.current_seg_start_us = start_us;
+                            self.current_seg_dur_us = 0;
+                            self.next_part_index = 0;
+                        }
+                        let part_index = self.next_part_index;
+                        self.next_part_index = self.next_part_index.saturating_add(1);
+                        self.current_seg_dur_us =
+                            self.current_seg_dur_us.saturating_add(meta.duration_us as u64);
+
+                        self.pending_part = Some(PendingPart {
+                            seg_index,
+                            part_index,
+                            start_us,
+                            duration_us: meta.duration_us,
+                            is_idr: meta.is_idr,
+                            payload,
+                        });
+                    }
+                }
+                _ => {
+                    // Ignore trailing mfra/free/skip boxes cleanly.
+                }
+            }
+        }
+        if cursor > 0 {
+            self.buf.drain(..cursor);
+        }
+        Ok(())
+    }
+
+    fn write_part<W: Write>(&self, out: &mut W, part: &PendingPart, is_final: bool) -> io::Result<()> {
+        let mut flags = self.cfg.track_flags;
+        if part.is_idr {
+            flags |= FLAG_IDR;
+        }
+        if is_final {
+            flags |= FLAG_FINAL_PART;
+        }
+        let hdr = Header {
+            frame_type: TYPE_PART,
+            flags,
+            stream_epoch: self.cfg.stream_epoch,
+            seg_index: part.seg_index,
+            part_index: part.part_index,
+            start_us: part.start_us,
+            duration_us: part.duration_us,
+            payload_len: part.payload.len() as u32,
+        };
+        out.write_all(&hdr.encode())?;
+        out.write_all(&part.payload)
+    }
+
+    fn write_seg_done<W: Write>(&self, out: &mut W, seg_index: u32) -> io::Result<()> {
+        let hdr = Header {
+            frame_type: TYPE_SEG_DONE,
+            flags: self.cfg.track_flags,
+            stream_epoch: self.cfg.stream_epoch,
+            seg_index,
+            part_index: NO_PART,
+            start_us: self.current_seg_start_us,
+            duration_us: self.current_seg_dur_us.min(u32::MAX as u64) as u32,
+            payload_len: 0,
+        };
+        out.write_all(&hdr.encode())
+    }
+}
+
+struct MoofMeta {
+    start_us: i64,
+    duration_us: u32,
+    is_idr: bool,
+}
+
+fn find_child_box<'a>(container: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut off = 8usize;
+    while off + 8 <= container.len() {
+        let sz = u32::from_be_bytes([
+            container[off],
+            container[off + 1],
+            container[off + 2],
+            container[off + 3],
+        ]) as usize;
+        if sz < 8 || off + sz > container.len() {
+            break;
+        }
+        if &container[off + 4..off + 8] == want {
+            return Some(&container[off..off + sz]);
+        }
+        off += sz;
+    }
+    None
+}
+
+/// Extracts (timescale, default_sample_duration) from moov/trak/mdia/mdhd and moov/mvex/trex.
+fn parse_moov_timing(moov: &[u8]) -> Option<(u32, u32)> {
+    let mut timescale = 0u32;
+    if let Some(trak) = find_child_box(moov, b"trak") {
+        if let Some(mdia) = find_child_box(trak, b"mdia") {
+            if let Some(mdhd) = find_child_box(mdia, b"mdhd") {
+                if mdhd.len() >= 24 {
+                    let version = mdhd[8];
+                    if version == 0 && mdhd.len() >= 24 {
+                        timescale = u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]);
+                    } else if version == 1 && mdhd.len() >= 32 {
+                        timescale = u32::from_be_bytes([mdhd[28], mdhd[29], mdhd[30], mdhd[31]]);
+                    }
+                }
+            }
+        }
+    }
+    let mut def_dur = 0u32;
+    if let Some(mvex) = find_child_box(moov, b"mvex") {
+        if let Some(trex) = find_child_box(mvex, b"trex") {
+            if trex.len() >= 24 {
+                def_dur = u32::from_be_bytes([trex[20], trex[21], trex[22], trex[23]]);
+            }
+        }
+    }
+    if timescale > 0 || def_dur > 0 {
+        Some((timescale, def_dur))
+    } else {
+        None
+    }
+}
+
+/// Extracts (start_us, duration_us, is_idr) from the first traf inside moof.
+fn parse_moof_meta(moof: &[u8], timescale: u32, trex_def_dur: u32) -> MoofMeta {
+    let ts = timescale.max(1) as u64;
+    let mut start_ticks = 0u64;
+    let mut dur_ticks = 0u64;
+    let mut tfhd_def_dur = trex_def_dur;
+    let mut tfhd_def_flags = 0u32;
+    let mut is_idr = false;
+
+    if let Some(traf) = find_child_box(moof, b"traf") {
+        if let Some(tfhd) = find_child_box(traf, b"tfhd") {
+            if tfhd.len() >= 16 {
+                let flags = u32::from_be_bytes([0, tfhd[9], tfhd[10], tfhd[11]]);
+                let mut pos = 16usize;
+                if flags & 0x000001 != 0 {
+                    pos += 8; // base_data_offset
+                }
+                if flags & 0x000002 != 0 {
+                    pos += 4; // sample_description_index
+                }
+                if flags & 0x000008 != 0 && pos + 4 <= tfhd.len() {
+                    tfhd_def_dur = u32::from_be_bytes([
+                        tfhd[pos],
+                        tfhd[pos + 1],
+                        tfhd[pos + 2],
+                        tfhd[pos + 3],
+                    ]);
+                    pos += 4;
+                }
+                if flags & 0x000010 != 0 {
+                    pos += 4; // default_sample_size
+                }
+                if flags & 0x000020 != 0 && pos + 4 <= tfhd.len() {
+                    tfhd_def_flags = u32::from_be_bytes([
+                        tfhd[pos],
+                        tfhd[pos + 1],
+                        tfhd[pos + 2],
+                        tfhd[pos + 3],
+                    ]);
+                }
+            }
+        }
+        if let Some(tfdt) = find_child_box(traf, b"tfdt") {
+            if tfdt.len() >= 16 {
+                let version = tfdt[8];
+                if version == 0 && tfdt.len() >= 16 {
+                    start_ticks =
+                        u32::from_be_bytes([tfdt[12], tfdt[13], tfdt[14], tfdt[15]]) as u64;
+                } else if version == 1 && tfdt.len() >= 20 {
+                    start_ticks = u64::from_be_bytes([
+                        tfdt[12], tfdt[13], tfdt[14], tfdt[15], tfdt[16], tfdt[17], tfdt[18],
+                        tfdt[19],
+                    ]);
+                }
+            }
+        }
+        if let Some(trun) = find_child_box(traf, b"trun") {
+            if trun.len() >= 16 {
+                let flags = u32::from_be_bytes([0, trun[9], trun[10], trun[11]]);
+                let sample_count =
+                    u32::from_be_bytes([trun[12], trun[13], trun[14], trun[15]]) as usize;
+                let mut pos = 16usize;
+                if flags & 0x000001 != 0 {
+                    pos += 4; // data_offset
+                }
+                let mut first_sample_flags = tfhd_def_flags;
+                let has_first_flags = (flags & 0x000004) != 0;
+                if has_first_flags && pos + 4 <= trun.len() {
+                    first_sample_flags = u32::from_be_bytes([
+                        trun[pos],
+                        trun[pos + 1],
+                        trun[pos + 2],
+                        trun[pos + 3],
+                    ]);
+                    pos += 4;
+                }
+                let has_dur = (flags & 0x000100) != 0;
+                let has_size = (flags & 0x000200) != 0;
+                let has_flags = (flags & 0x000400) != 0;
+                let has_cto = (flags & 0x000800) != 0;
+
+                for i in 0..sample_count {
+                    if has_dur {
+                        if pos + 4 > trun.len() {
+                            break;
+                        }
+                        dur_ticks += u32::from_be_bytes([
+                            trun[pos],
+                            trun[pos + 1],
+                            trun[pos + 2],
+                            trun[pos + 3],
+                        ]) as u64;
+                        pos += 4;
+                    } else {
+                        dur_ticks += tfhd_def_dur as u64;
+                    }
+                    if has_size {
+                        pos += 4;
+                    }
+                    if has_flags {
+                        if pos + 4 <= trun.len() && i == 0 && !has_first_flags {
+                            first_sample_flags = u32::from_be_bytes([
+                                trun[pos],
+                                trun[pos + 1],
+                                trun[pos + 2],
+                                trun[pos + 3],
+                            ]);
+                        }
+                        pos += 4;
+                    }
+                    if has_cto {
+                        pos += 4;
+                    }
+                }
+                // ISO BMFF sample_is_non_sync_sample bit = 0x0001_0000.
+                is_idr = sample_count > 0 && (first_sample_flags & 0x0001_0000) == 0;
+            }
+        }
+    }
+
+    let start_us = ((start_ticks as u128 * 1_000_000) / ts as u128) as i64;
+    let duration_us = (((dur_ticks as u128 * 1_000_000) / ts as u128).min(u32::MAX as u128)) as u32;
+    MoofMeta {
+        start_us,
+        duration_us,
+        is_idr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exact byte-for-byte mirror of Go `TestGolden32ByteHeaderLayout`.
+    #[test]
+    fn golden_32_byte_header_matches_go() {
+        let h = Header {
+            frame_type: TYPE_PART,
+            flags: FLAG_IDR | FLAG_FINAL_PART | FLAG_VIDEO,
+            stream_epoch: 7,
+            seg_index: 30,
+            part_index: 3,
+            start_us: 120_000_000,
+            duration_us: 500_000,
+            payload_len: 65_536,
+        };
+        let want: [u8; HEADER_SIZE] = [
+            0x47, 0x46, 0x12, 0x29,
+            0x00, 0x00, 0x00, 0x07,
+            0x00, 0x00, 0x00, 0x1E,
+            0x00, 0x03, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x07, 0x27, 0x0E, 0x00,
+            0x00, 0x07, 0xA1, 0x20,
+            0x00, 0x01, 0x00, 0x00,
+        ];
+        assert_eq!(h.encode(), want);
+    }
+
+    fn make_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn make_moof(tfdt_ticks: u64, sample_dur: u32, is_idr: bool) -> Vec<u8> {
+        let mut tfdt_body = Vec::new();
+        tfdt_body.extend_from_slice(&[1, 0, 0, 0]); // v1
+        tfdt_body.extend_from_slice(&tfdt_ticks.to_be_bytes());
+        let tfdt = make_box(b"tfdt", &tfdt_body);
+
+        let mut trun_body = Vec::new();
+        // flags: 0x000104 = first_sample_flags | sample_duration
+        trun_body.extend_from_slice(&[0, 0x00, 0x01, 0x04]);
+        trun_body.extend_from_slice(&1u32.to_be_bytes()); // sample_count = 1
+        let sample_flags: u32 = if is_idr { 0x0200_0000 } else { 0x0101_0000 };
+        trun_body.extend_from_slice(&sample_flags.to_be_bytes());
+        trun_body.extend_from_slice(&sample_dur.to_be_bytes());
+        let trun = make_box(b"trun", &trun_body);
+
+        let mut traf_body = Vec::new();
+        traf_body.extend_from_slice(&tfdt);
+        traf_body.extend_from_slice(&trun);
+        let traf = make_box(b"traf", &traf_body);
+        make_box(b"moof", &traf)
+    }
+
+    #[test]
+    fn mux_sink_frames_init_parts_seg_done_and_eos() {
+        let mut mdhd_body = vec![0u8; 16]; // v0
+        mdhd_body[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+        let mdhd = make_box(b"mdhd", &mdhd_body);
+        let mdia = make_box(b"mdia", &mdhd);
+        let trak = make_box(b"trak", &mdia);
+        let ftyp = make_box(b"ftyp", b"iso5");
+        let moov = make_box(b"moov", &trak);
+
+        let moof0 = make_moof(0, 22_500, true); // 0s, 250ms, IDR -> seg 0 part 0
+        let mdat0 = make_box(b"mdat", b"aaaa");
+        let moof1 = make_moof(22_500, 45_000, false); // 0.25s, 500ms -> seg 0 part 1
+        let mdat1 = make_box(b"mdat", b"bbbb");
+        let moof2 = make_moof(360_000, 45_000, true); // 4.0s, 500ms, IDR -> seg 1 part 0
+        let mdat2 = make_box(b"mdat", b"cccc");
+
+        let mut sink = MediaFrameMuxSink::new(MediaFrameConfig {
+            stream_epoch: 5,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 0,
+            track_flags: FLAG_VIDEO,
+        });
+        let mut wire = Vec::new();
+        for chunk in [&ftyp, &moov, &moof0, &mdat0, &moof1, &mdat1, &moof2, &mdat2] {
+            sink.push_bytes(chunk, &mut wire).unwrap();
+        }
+        sink.finish(&mut wire).unwrap();
+
+        // Parse emitted frames back and verify sequence:
+        // INIT -> PART(seg0,p0,IDR) -> PART(seg0,p1,FINAL) -> SEG_DONE(seg0) -> PART(seg1,p0,IDR|FINAL) -> SEG_DONE(seg1) -> EOS
+        let mut off = 0usize;
+        let mut types = Vec::new();
+        let mut flags_list = Vec::new();
+        let mut segs = Vec::new();
+        while off < wire.len() {
+            let hdr = &wire[off..off + HEADER_SIZE];
+            assert_eq!(&hdr[0..2], b"GF");
+            assert_eq!(hdr[2] >> 4, VERSION_1);
+            types.push(hdr[2] & 0x0F);
+            flags_list.push(hdr[3]);
+            segs.push(u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]));
+            let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+            off += HEADER_SIZE + plen;
+        }
+        assert_eq!(off, wire.len());
+        assert_eq!(
+            types,
+            vec![
+                TYPE_INIT,
+                TYPE_PART,
+                TYPE_PART,
+                TYPE_SEG_DONE,
+                TYPE_PART,
+                TYPE_SEG_DONE,
+                TYPE_EOS,
+            ]
+        );
+        assert_eq!(segs, vec![NO_SEGMENT, 0, 0, 0, 1, 1, NO_SEGMENT]);
+        assert_ne!(flags_list[1] & FLAG_IDR, 0);
+        assert_eq!(flags_list[1] & FLAG_FINAL_PART, 0);
+        assert_ne!(flags_list[2] & FLAG_FINAL_PART, 0);
+        assert_ne!(flags_list[4] & (FLAG_IDR | FLAG_FINAL_PART), 0);
+    }
+}
