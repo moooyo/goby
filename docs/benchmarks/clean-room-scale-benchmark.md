@@ -437,4 +437,20 @@ Provisioned **2,000 distinct registered users** (`u0001..u2000`) with real authe
 
 *Goby internal Go runtime metrics 1 s post-load (`/admin/v1/metrics`): `goby_go_goroutines = 64` (zero leaked goroutines/connections), `goby_go_heap_alloc_bytes = 55.8 MiB`, `goby_go_memory_total_bytes = 159.3 MiB`, `goby_go_gc_cycles_total = 266`.*
 
+### 14C. Single-Node Idle & 2,000-User Memory Footprint Optimization (`5301f0fc`, `compose.single-node.yaml`)
+
+Following the RFC v3.0 `1:1` helper isolation rollout, four zero-TTFS-regression memory optimizations were added in `5301f0fc`: elastic `gpupool` reaping (`bgPool` `MinWarmProcs=0` / `60 s` scale-to-zero; `warmPool` `MinWarmProcs=1` / `5 m` reap), lazy & `60 s` idle-dropped Tantivy `IndexWriter` (`16 MiB` default writer heap + Linux `malloc_trim(0)`), `pgxpool` idle reclaim (`MinConns=0`, `MaxConnIdleTime=2m`), and single-node `compose.single-node.yaml` defaults (`GOMEMLIMIT=384MiB`, PG17 `shared_buffers=64MB`, `work_mem=2MB`, `max_connections=64`, `GOBY_PG_FG_CONNS=20`, `GOBY_PG_BG_CONNS=8`).
+
+Measured on the hardened 2-container `compose.single-node.yaml` stack (`test-env`, 2,000 local 1080p MP4 movies, 2,000 authenticated users, `400 ms` `docker stats` sampling, `0` errors across all 24,000 concurrent playback/seek requests):
+
+| Stage / Metric | Before (`5b6a1e11`) | **After (`5301f0fc`)** | Delta vs. Before | vs. Official Emby `4.10.3.0` |
+| --- | ---: | ---: | --- | --- |
+| **Cold Boot Idle** *(0 movies, healthy)* | — | **`60.4 MiB`** (`goby 24.1` + `pg17 36.3`) | — | **`-70.2%`** (`202.7 MiB`) |
+| **Warm Idle** *(2,000 movies indexed, post-reap)* | `217.5 MiB` (`129.2` + `88.3`) | **`129.7 MiB`** (`goby 48.1` + `pg17 81.6`) | **`-40.4%`** (`goby -62.8%`) | **`-36.0%`** (`202.7 MiB`) |
+| **2,000-User Playback & Seek Peak** | `484.1 MiB` (`285.2` + `198.9`) | **`322.0 MiB`** (`goby 137.9` + `pg17 184.1`) | **`-33.5%`** (`goby -53.8%` vs. `298.4` peak) | **`-41.0%`** (`545.9 MiB`) |
+| **Post-Load (`+1 s`)** | `484.2 MiB` (`284.6` + `199.6`) | **`283.4 MiB`** (`goby 98.3` + `pg17 185.1`) | **`-41.5%`** (`goby -65.5%`) | **`-47.1%`** (`535.8 MiB`) |
+
+*Key post-reap observations (`5301f0fc`): after ingesting 2,000 movies and waiting `70 s` idle, `bgPool` scales completely to `0` resident processes while `warmPool` retains `1` pre-warmed `goby-gpu-helper` (`39.5 MiB` VmRSS), `goby-search` drops its `IndexWriter` down to `13.8 MiB` VmRSS (`5.4 MiB` at cold boot) while serving immediate queries in `3.16 ms`, and the 2,000-user Phase 2 seek burst sustains `15,896.4 seeks/s` (`p50 14.05 ms`, `p95 30.81 ms`, `0` errors) with post-load Go heap at `23.7 MiB` (`goby_go_memory_total_bytes = 71.4 MiB`).*
+
+
 
