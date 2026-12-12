@@ -1076,6 +1076,15 @@ const (
 			LEFT JOIN top_watched tw
 			  ON tw.container_id = ac.container_id
 			 AND tw.scheme = ac.scheme
+		),
+		prune_empty AS (
+			DELETE FROM user_container_state ucs
+			USING rollup r
+			WHERE ucs.user_id = r.user_id
+			  AND ucs.container_id = r.container_id
+			  AND ucs.scheme = r.scheme
+			  AND r.watched_count = 0
+			  AND r.last_played_at IS NULL
 		)
 		INSERT INTO user_container_state (
 			user_id, container_id, scheme, container_kind,
@@ -1089,6 +1098,7 @@ const (
 			last_watched_item_id, last_watched_group_num, last_watched_item_num, last_watched_at,
 			now()
 		FROM rollup
+		WHERE watched_count > 0 OR last_played_at IS NOT NULL
 		ORDER BY user_id ASC, container_id ASC, scheme ASC
 		ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET
 			container_kind         = EXCLUDED.container_kind,
@@ -1141,6 +1151,7 @@ func (p *PGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
 	playCounts := make([]int32, len(states))
 	favorites := make([]bool, len(states))
 	lastPlayed := make([]*time.Time, len(states))
+	itemsByUser := make(map[int64][]int64)
 	for i, st := range states {
 		userIDs[i] = st.UserID
 		itemIDs[i] = st.ItemID
@@ -1152,11 +1163,35 @@ func (p *PGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
 			ts := time.UnixMilli(st.LastPlayedUnix).UTC()
 			lastPlayed[i] = &ts
 		}
+		if st.UserID > 0 && st.ItemID > 0 {
+			itemsByUser[st.UserID] = append(itemsByUser[st.UserID], st.ItemID)
+		}
 	}
-	_, err := p.pool.Exec(ctx, pgUpsertBatchSQL,
+
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, pgUpsertBatchSQL,
 		userIDs, itemIDs, watched, posMS, playCounts, favorites, lastPlayed,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+
+	// Maintain user_container_state in canonical user_id ASC lock order inside the same tx.
+	orderedUsers := make([]int64, 0, len(itemsByUser))
+	for uid := range itemsByUser {
+		orderedUsers = append(orderedUsers, uid)
+	}
+	slices.Sort(orderedUsers)
+	for _, uid := range orderedUsers {
+		if err := refreshContainerRollupsExec(ctx, tx, uid, itemsByUser[uid]); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // UpsertProgressBatch persists coalesced playback position heartbeats via bulk UNNEST
@@ -1272,10 +1307,21 @@ func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, wat
 		sqlStmt = pgSetWatchedTrueSQL
 		eventKind = "watched"
 	}
-	// Statement-level transition-table triggers on user_item_state atomically
-	// maintain user_container_state (watched_count, last_played_at, last_watched_*).
-	st, err := scanItemState(p.pool.QueryRow(ctx, sqlStmt, userID, itemID, updatedAt.UTC()))
+
+	tx, err := p.pool.Begin(ctx)
 	if err != nil {
+		return ItemState{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	st, err := scanItemState(tx.QueryRow(ctx, sqlStmt, userID, itemID, updatedAt.UTC()))
+	if err != nil {
+		return ItemState{}, err
+	}
+	if err := refreshContainerRollupsExec(ctx, tx, userID, []int64{itemID}); err != nil {
+		return ItemState{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return ItemState{}, err
 	}
 
@@ -1296,18 +1342,25 @@ func (p *PGStore) RecordStoppedState(ctx context.Context, userID, itemID, positi
 	pos := max(positionMS, 0)
 	completed := durationMS > 0 && pos*100 >= durationMS*90
 
-	// Statement-level transition-table triggers on user_item_state atomically
-	// maintain user_container_state without extra round-trips or double-counting.
-	var (
-		st  ItemState
-		err error
-	)
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return ItemState{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var st ItemState
 	if completed {
-		st, err = scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, updatedAt.UTC()))
+		st, err = scanItemState(tx.QueryRow(ctx, pgRecordStoppedCompletedSQL, userID, itemID, updatedAt.UTC()))
 	} else {
-		st, err = scanItemState(p.pool.QueryRow(ctx, pgRecordStoppedProgressSQL, userID, itemID, pos, updatedAt.UTC()))
+		st, err = scanItemState(tx.QueryRow(ctx, pgRecordStoppedProgressSQL, userID, itemID, pos, updatedAt.UTC()))
 	}
 	if err != nil {
+		return ItemState{}, err
+	}
+	if err := refreshContainerRollupsExec(ctx, tx, userID, []int64{itemID}); err != nil {
+		return ItemState{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return ItemState{}, err
 	}
 

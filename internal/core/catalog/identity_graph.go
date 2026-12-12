@@ -355,6 +355,11 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 		return MergeResult{}, nil, fmt.Errorf("catalog: delete merged source items: %w", err)
 	}
 
+	// 10. Refresh Go-maintained sparse user_container_state rollups for affected users.
+	if err := refreshUserContainerStateTx(ctx, tx, affectedUserIDs, []int64{targetItemID}); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: refresh user_container_state on merge: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: commit merge tx: %w", err)
 	}
@@ -575,6 +580,10 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 	}
 	sort.Slice(affectedUserIDs, func(i, j int) bool { return affectedUserIDs[i] < affectedUserIDs[j] })
 
+	if err := refreshUserContainerStateTx(ctx, tx, affectedUserIDs, []int64{sourceItemID, newItemID}); err != nil {
+		return SplitResult{}, fmt.Errorf("catalog: refresh user_container_state on split: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return SplitResult{}, fmt.Errorf("catalog: commit split tx: %w", err)
 	}
@@ -587,6 +596,152 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 		LibraryID:        libraryID,
 		AffectedUserIDs:  affectedUserIDs,
 	}, nil
+}
+
+func refreshUserContainerStateTx(ctx context.Context, tx pgx.Tx, userIDs, itemIDs []int64) error {
+	if len(userIDs) == 0 || len(itemIDs) == 0 {
+		return nil
+	}
+	const q = `
+		WITH affected_containers AS (
+			SELECT DISTINCT
+				ancestors.container_id,
+				ancestors.scheme,
+				ci.kind AS container_kind
+			FROM (
+				SELECT co.parent_id AS container_id, co.scheme
+				FROM catalog_orderings co
+				WHERE co.item_id = ANY($2::bigint[])
+				  AND co.parent_id IS NOT NULL
+				UNION
+				SELECT co.series_id AS container_id, co.scheme
+				FROM catalog_orderings co
+				WHERE co.item_id = ANY($2::bigint[])
+				  AND co.series_id IS NOT NULL
+			) ancestors
+			JOIN catalog_items ci
+			  ON ci.id = ancestors.container_id
+			 AND ci.deleted_at IS NULL
+		),
+		container_children AS (
+			SELECT
+				ac.container_id,
+				ac.scheme,
+				child_co.item_id,
+				child_co.group_num,
+				child_co.item_num,
+				COALESCE(uis.watched, FALSE) AS watched,
+				uis.last_played_at
+			FROM affected_containers ac
+			CROSS JOIN LATERAL (
+				SELECT child_co.item_id, child_co.group_num, child_co.item_num
+				FROM catalog_orderings child_co
+				WHERE child_co.scheme = ac.scheme
+				  AND child_co.parent_id = ac.container_id
+				UNION ALL
+				SELECT child_co.item_id, child_co.group_num, child_co.item_num
+				FROM catalog_orderings child_co
+				WHERE child_co.scheme = ac.scheme
+				  AND child_co.series_id = ac.container_id
+				  AND (child_co.parent_id IS NULL OR child_co.parent_id <> ac.container_id)
+			) child_co
+			JOIN catalog_items child_ci
+			  ON child_ci.id = child_co.item_id
+			 AND child_ci.deleted_at IS NULL
+			 AND child_ci.kind IN ('movie', 'episode', 'track', 'other')
+			JOIN user_item_state uis
+			  ON uis.user_id = $1::bigint
+			 AND uis.item_id = child_co.item_id
+			WHERE uis.watched OR uis.last_played_at IS NOT NULL
+		),
+		agg AS (
+			SELECT
+				cc.container_id,
+				cc.scheme,
+				COUNT(*) FILTER (WHERE cc.watched)::integer AS watched_count,
+				MAX(cc.last_played_at) AS last_played_at
+			FROM container_children cc
+			GROUP BY cc.container_id, cc.scheme
+		),
+		top_watched AS (
+			SELECT DISTINCT ON (cc.container_id, cc.scheme)
+				cc.container_id,
+				cc.scheme,
+				cc.item_id AS last_watched_item_id,
+				cc.group_num AS last_watched_group_num,
+				cc.item_num AS last_watched_item_num,
+				cc.last_played_at AS last_watched_at
+			FROM container_children cc
+			WHERE cc.watched
+			ORDER BY
+				cc.container_id ASC,
+				cc.scheme ASC,
+				cc.last_played_at DESC NULLS LAST,
+				cc.group_num DESC,
+				cc.item_num DESC,
+				cc.item_id DESC
+		),
+		rollup AS (
+			SELECT
+				$1::bigint AS user_id,
+				ac.container_id,
+				ac.scheme,
+				ac.container_kind,
+				COALESCE(a.watched_count, 0)::integer AS watched_count,
+				a.last_played_at,
+				tw.last_watched_item_id,
+				tw.last_watched_group_num,
+				tw.last_watched_item_num,
+				tw.last_watched_at
+			FROM affected_containers ac
+			LEFT JOIN agg a
+			  ON a.container_id = ac.container_id
+			 AND a.scheme = ac.scheme
+			LEFT JOIN top_watched tw
+			  ON tw.container_id = ac.container_id
+			 AND tw.scheme = ac.scheme
+		),
+		prune_empty AS (
+			DELETE FROM user_container_state ucs
+			USING rollup r
+			WHERE ucs.user_id = r.user_id
+			  AND ucs.container_id = r.container_id
+			  AND ucs.scheme = r.scheme
+			  AND r.watched_count = 0
+			  AND r.last_played_at IS NULL
+		)
+		INSERT INTO user_container_state (
+			user_id, container_id, scheme, container_kind,
+			watched_count, last_played_at,
+			last_watched_item_id, last_watched_group_num, last_watched_item_num, last_watched_at,
+			updated_at
+		)
+		SELECT
+			user_id, container_id, scheme, container_kind,
+			watched_count, last_played_at,
+			last_watched_item_id, last_watched_group_num, last_watched_item_num, last_watched_at,
+			now()
+		FROM rollup
+		WHERE watched_count > 0 OR last_played_at IS NOT NULL
+		ORDER BY user_id ASC, container_id ASC, scheme ASC
+		ON CONFLICT (user_id, container_id, scheme) DO UPDATE SET
+			container_kind         = EXCLUDED.container_kind,
+			watched_count          = EXCLUDED.watched_count,
+			last_played_at         = EXCLUDED.last_played_at,
+			last_watched_item_id   = EXCLUDED.last_watched_item_id,
+			last_watched_group_num = EXCLUDED.last_watched_group_num,
+			last_watched_item_num  = EXCLUDED.last_watched_item_num,
+			last_watched_at        = EXCLUDED.last_watched_at,
+			updated_at             = now()`
+	for _, uid := range userIDs {
+		if uid <= 0 {
+			continue
+		}
+		if _, err := tx.Exec(ctx, q, uid, itemIDs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // FindItemsByExternalID queries catalog_item_external_ids for matching item IDs,

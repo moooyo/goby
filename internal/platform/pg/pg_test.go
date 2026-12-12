@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 20 {
-		t.Fatalf("expected 20 migrations (v1..v20), got %d", len(migrations))
+	if len(migrations) != 21 {
+		t.Fatalf("expected 21 migrations (v1..v21), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -84,6 +84,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[20].Name != "0020_retire_pg_search_and_add_search_seq.sql" {
 		t.Fatalf("unexpected v20 migration name %q", byVersion[20].Name)
 	}
+	if byVersion[21].Name != "0021_retire_nextup_rollup_triggers.sql" {
+		t.Fatalf("unexpected v21 migration name %q", byVersion[21].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -105,6 +108,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV18 := byVersion[18].SQL
 	sqlV19 := byVersion[19].SQL
 	sqlV20 := byVersion[20].SQL
+	sqlV21 := byVersion[21].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -452,6 +456,19 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	}
 	if nonIdempotentIdx.MatchString(sqlV19) {
 		t.Errorf("migration v19 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+	// Verify v21 retires user_item_state PL/pgSQL container rollup triggers.
+	for _, mustContain := range []string{
+		"DROP TRIGGER IF EXISTS user_item_state_container_ins_trg ON user_item_state",
+		"DROP TRIGGER IF EXISTS user_item_state_container_del_trg ON user_item_state",
+		"DROP TRIGGER IF EXISTS user_item_state_container_upd_trg ON user_item_state",
+		"DROP FUNCTION IF EXISTS goby_user_container_state_ins()",
+		"DROP FUNCTION IF EXISTS goby_user_container_state_del()",
+		"DROP FUNCTION IF EXISTS goby_user_container_state_upd()",
+	} {
+		if !strings.Contains(sqlV21, mustContain) {
+			t.Errorf("migration v21 missing required clause %q", mustContain)
+		}
 	}
 	if nonIdempotentIdx.MatchString(sqlV20) {
 		t.Errorf("migration v20 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
