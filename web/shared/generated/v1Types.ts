@@ -215,6 +215,24 @@ export interface CollectionShareRequest {
   can_edit?: boolean;
 }
 
+export interface RealtimeEvent {
+  type: 'connected' | 'pong' | 'catalog_changed' | 'playstate_changed' | 'session_revoked';
+  timestamp_ms: number;
+  session_id?: number;
+  library_id?: number;
+  library_deleted?: boolean;
+  item_id?: number;
+  item_ids?: number[];
+  upserted?: number;
+  marked_missing?: number;
+  position_ms?: number;
+  watched?: boolean;
+  favorite?: boolean;
+  play_count?: number;
+  last_played_unix?: number;
+  reason?: string;
+}
+
 export interface V1Operations {
   /** Authenticate user and issue a protocol-neutral Bearer token */
   loginNative: {
@@ -240,6 +258,19 @@ export interface V1Operations {
     path: '/api/v1/auth/me';
     responses: {
       200: MeResponse;
+    };
+  };
+  /** RFC 6455 WebSocket stream for RBAC-filtered catalog, playstate, and session revocation events */
+  subscribeRealtimeEvents: {
+    method: 'GET';
+    path: '/api/v1/events';
+    queryParams: {
+      access_token?: string;
+    };
+    responses: {
+      101: unknown;
+      401: ErrorEnvelope;
+      403: ErrorEnvelope;
     };
   };
   /** Aggregated Home views (Views, Resume, NextUp, Latest) served from sharded CQRS index */
@@ -948,6 +979,7 @@ export interface V1Routes {
   'POST /api/v1/auth/login': V1Operations['loginNative'];
   'POST /api/v1/auth/logout': V1Operations['logoutNative'];
   'GET /api/v1/auth/me': V1Operations['getCurrentUser'];
+  'GET /api/v1/events': V1Operations['subscribeRealtimeEvents'];
   'GET /api/v1/home': V1Operations['getHome'];
   'GET /api/v1/libraries/{libraryId}/items': V1Operations['browseLibrary'];
   'GET /api/v1/series/{seriesId}/seasons': V1Operations['listSeriesSeasons'];

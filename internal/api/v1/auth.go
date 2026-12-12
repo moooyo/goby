@@ -93,12 +93,14 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	if err := h.identity.RevokeSession(r.Context(), principal.SessionID); err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
+			h.events.revokeSession(principal.SessionID, "logout")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to revoke session")
 		return
 	}
+	h.events.revokeSession(principal.SessionID, "logout")
 	w.WriteHeader(http.StatusNoContent)
 }
 

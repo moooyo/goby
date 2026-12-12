@@ -142,6 +142,7 @@ type testEnv struct {
 	workerAuth  *workerwire.Authenticator
 	diagnostics      *playback.DecisionLog
 	releasedSessions []int64
+	handler          *apiv1.Handler
 	mux              *http.ServeMux
 	subBlobKey       string
 	posterBlobKey    string
@@ -406,6 +407,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 		Catalog:     catSvc,
 		Playstate:   psSvc,
 		MediaPlane:  mpSvc,
+		EventBus:    evBus,
 		Workers:     workers,
 		WorkerAuth:  workerAuth,
 		Diagnostics: diagnostics,
@@ -414,6 +416,8 @@ func setupTestEnv(t *testing.T) *testEnv {
 		},
 		Now: nowFn,
 	})
+	t.Cleanup(func() { _ = h.Close() })
+	env.handler = h
 
 	rootMux := http.NewServeMux()
 	rootMux.Handle("/api/v1/", h.Routes())

@@ -34,6 +34,7 @@ import type {
   PlaybackSessionResponse,
   PlaybackStopRequest,
   PlaystateResponse,
+  RealtimeEvent,
   RenditionInfo,
   SearchOptions,
   SortField,
@@ -75,6 +76,7 @@ export type {
   PlaybackSessionResponse,
   PlaybackStopRequest,
   PlaystateResponse,
+  RealtimeEvent,
   RenditionInfo,
   SearchOptions,
   SortField,
@@ -347,6 +349,10 @@ export class PlayerApiClient {
 
   getTrickplayBifUrl(assetId: number, ticket: string): string {
     return this.sdk.getTrickplayBifUrl(assetId, ticket);
+  }
+
+  getEventsWebSocketUrl(locationOrigin?: string): string | null {
+    return this.sdk.getEventsWebSocketUrl(locationOrigin);
   }
 
   private async requestNativeJson<T>(

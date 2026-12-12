@@ -18,6 +18,7 @@ import type {
   PlaybackProgressRequest,
   PlaybackSessionResponse as GeneratedPlaybackSessionResponse,
   PlaybackStopRequest,
+  RealtimeEvent,
   User as GeneratedUser,
   V1OperationId,
   V1Operations,
@@ -43,6 +44,7 @@ export type {
   MeResponse,
   PlaybackProgressRequest,
   PlaybackStopRequest,
+  RealtimeEvent,
   V1OperationId,
   V1Operations,
   V1RouteKey,
@@ -628,6 +630,24 @@ export class GobyNativeClient {
       { favorite },
       { signal },
     );
+  }
+
+  getEventsWebSocketUrl(locationOrigin?: string): string | null {
+    if (!this.token) {
+      return null;
+    }
+    const origin =
+      this.baseUrl ||
+      locationOrigin ||
+      (typeof location !== 'undefined' && location.origin ? location.origin : '');
+    if (!origin) {
+      return null;
+    }
+    const wsOrigin = origin
+      .replace(/^https:\/\//i, 'wss://')
+      .replace(/^http:\/\//i, 'ws://')
+      .replace(/\/+$/, '');
+    return `${wsOrigin}/api/v1/events?access_token=${encodeURIComponent(this.token)}`;
   }
 
   protected async request<T>(

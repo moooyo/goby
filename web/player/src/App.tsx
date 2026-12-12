@@ -1,10 +1,11 @@
-import { Component, useCallback, useEffect, useState, type ReactNode } from 'react';
+import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   api,
   type ItemSummary,
   type LibraryView,
   type PlayerAuthSession,
 } from './lib/api.ts';
+import { RealtimeEventClient } from './lib/events.ts';
 import { Icon } from './components/Icons';
 import { LoginPage } from './pages/LoginPage';
 import { HomePage } from './pages/HomePage';
@@ -106,6 +107,8 @@ export function App() {
   const [views, setViews] = useState<LibraryView[]>([]);
   const [revision, setRevision] = useState(0);
   const [toast, setToast] = useState('');
+  const routePageRef = useRef<Route['page']>(route.page);
+  routePageRef.current = route.page;
 
   const notify = useCallback((message: string) => setToast(message), []);
   const bumpRevision = useCallback(() => setRevision((v) => v + 1), []);
@@ -187,6 +190,71 @@ export function App() {
       });
     return () => controller.abort();
   }, [session?.token, views.length, route.page]);
+
+  // Subscribe to native /api/v1/events WebSocket for real-time catalog, playstate,
+  // and session revocation synchronization across tabs and devices.
+  useEffect(() => {
+    if (!session?.token) return;
+    let refreshTimer: number | null = null;
+    let pendingViewsRefresh = false;
+    let viewsAbort: AbortController | null = null;
+
+    const scheduleRefresh = (refreshViews: boolean) => {
+      if (refreshViews) {
+        pendingViewsRefresh = true;
+      }
+      if (refreshTimer !== null) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = null;
+        const shouldRefreshViews = pendingViewsRefresh;
+        pendingViewsRefresh = false;
+
+        if (routePageRef.current !== 'play') {
+          bumpRevision();
+        }
+        if (shouldRefreshViews && routePageRef.current !== 'home') {
+          viewsAbort?.abort();
+          viewsAbort = new AbortController();
+          api
+            .getHome(1, viewsAbort.signal)
+            .then((res) => {
+              if (!viewsAbort?.signal.aborted && res.views) {
+                setViews(res.views);
+              }
+            })
+            .catch(() => {
+              // Non-fatal: views refresh again on next Home visit.
+            });
+        }
+      }, 350);
+    };
+
+    const client = new RealtimeEventClient({
+      getUrl: () => api.getEventsWebSocketUrl(),
+      onEvent: (event) => {
+        if (event.type === 'catalog_changed') {
+          scheduleRefresh(true);
+        } else if (event.type === 'playstate_changed') {
+          if (routePageRef.current !== 'play') {
+            scheduleRefresh(false);
+          }
+        }
+      },
+      onSessionRevoked: () => {
+        api.clearSession();
+        notify('Your session was signed out.');
+      },
+    });
+    client.start();
+
+    return () => {
+      client.stop();
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer);
+      }
+      viewsAbort?.abort();
+    };
+  }, [session?.token, bumpRevision, notify]);
 
   // Auto-dismiss toast notifications.
   useEffect(() => {

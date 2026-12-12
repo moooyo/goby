@@ -915,6 +915,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Collections:               collectionsSvc,
 		Playstate:                 playstateSvc,
 		MediaPlane:                mediaPlaneSvc,
+		EventBus:                  eventBus,
 		Workers:                   workers,
 		WorkerAuth:                workerAuth,
 		Diagnostics:               diagnostics,
@@ -1684,6 +1685,11 @@ func (n *Node) Close(ctx context.Context) error {
 	}
 	if n.workers != nil {
 		if err := n.workers.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.apiV1 != nil {
+		if err := n.apiV1.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}

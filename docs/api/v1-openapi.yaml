@@ -57,6 +57,32 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MeResponse'
+  /api/v1/events:
+    get:
+      operationId: subscribeRealtimeEvents
+      summary: RFC 6455 WebSocket stream for RBAC-filtered catalog, playstate, and session revocation events
+      parameters:
+        - name: access_token
+          in: query
+          required: false
+          description: Optional bearer access token for browser WebSocket upgrades that cannot set Authorization headers
+          schema:
+            type: string
+      responses:
+        '101':
+          description: Switching Protocols to RFC 6455 WebSocket stream pushing RealtimeEvent JSON frames
+        '401':
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Forbidden origin or disabled user account
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /api/v1/home:
     get:
       operationId: getHome
@@ -1821,4 +1847,48 @@ components:
       properties:
         can_edit:
           type: boolean
+    RealtimeEvent:
+      type: object
+      required: [type, timestamp_ms]
+      properties:
+        type:
+          type: string
+          enum: [connected, pong, catalog_changed, playstate_changed, session_revoked]
+        timestamp_ms:
+          type: integer
+          format: int64
+        session_id:
+          type: integer
+          format: int64
+        library_id:
+          type: integer
+          format: int64
+        library_deleted:
+          type: boolean
+        item_id:
+          type: integer
+          format: int64
+        item_ids:
+          type: array
+          items:
+            type: integer
+            format: int64
+        upserted:
+          type: integer
+        marked_missing:
+          type: integer
+        position_ms:
+          type: integer
+          format: int64
+        watched:
+          type: boolean
+        favorite:
+          type: boolean
+        play_count:
+          type: integer
+        last_played_unix:
+          type: integer
+          format: int64
+        reason:
+          type: string
 

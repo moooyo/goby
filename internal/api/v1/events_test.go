@@ -1,0 +1,334 @@
+package apiv1_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	apiv1 "github.com/moooyo/goby/internal/api/v1"
+	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/platform/bus"
+)
+
+type wsEventReader struct {
+	events   chan apiv1.RealtimeEvent
+	closed   chan error
+	cancelFn context.CancelFunc
+}
+
+func startEventReader(t *testing.T, conn *websocket.Conn) *wsEventReader {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &wsEventReader{
+		events:   make(chan apiv1.RealtimeEvent, 32),
+		closed:   make(chan error, 1),
+		cancelFn: cancel,
+	}
+	go func() {
+		for {
+			msgType, raw, err := conn.Read(ctx)
+			if err != nil {
+				r.closed <- err
+				return
+			}
+			if msgType != websocket.MessageText {
+				continue
+			}
+			var ev apiv1.RealtimeEvent
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				r.closed <- err
+				return
+			}
+			r.events <- ev
+		}
+	}()
+	t.Cleanup(cancel)
+	return r
+}
+
+func (r *wsEventReader) next(t *testing.T, timeout time.Duration) apiv1.RealtimeEvent {
+	t.Helper()
+	select {
+	case ev := <-r.events:
+		return ev
+	case err := <-r.closed:
+		t.Fatalf("ws closed unexpectedly while waiting for event: %v", err)
+		return apiv1.RealtimeEvent{}
+	case <-time.After(timeout):
+		t.Fatalf("timed out after %v waiting for event", timeout)
+		return apiv1.RealtimeEvent{}
+	}
+}
+
+func (r *wsEventReader) expectNone(t *testing.T, wait time.Duration) {
+	t.Helper()
+	select {
+	case ev := <-r.events:
+		t.Fatalf("expected no event within %v, got: %+v", wait, ev)
+	case err := <-r.closed:
+		t.Fatalf("ws closed unexpectedly while asserting silence: %v", err)
+	case <-time.After(wait):
+	}
+}
+
+func (r *wsEventReader) expectCloseStatus(t *testing.T, want websocket.StatusCode, timeout time.Duration) {
+	t.Helper()
+	select {
+	case err := <-r.closed:
+		if got := websocket.CloseStatus(err); got != want {
+			t.Fatalf("ws close status = %v (err=%v), want %v", got, err, want)
+		}
+	case <-time.After(timeout):
+		t.Fatalf("timed out after %v waiting for close status %v", timeout, want)
+	}
+}
+
+func TestEventsWebSocketAuthAndOrigin(t *testing.T) {
+	env := setupTestEnv(t)
+	srv := httptest.NewServer(env.mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/events"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Missing token -> 401 before upgrade.
+	_, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err == nil {
+		t.Fatalf("expected dial without token to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status without token = %v, want 401", resp)
+	}
+
+	// 2. Invalid token -> 401 before upgrade.
+	_, resp, err = websocket.Dial(ctx, wsURL+"?access_token=bogus", nil)
+	if err == nil {
+		t.Fatalf("expected dial with bogus token to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status with bogus token = %v, want 401", resp)
+	}
+
+	aliceToken, alicePrincipal, err := env.idSvc.Authenticate(ctx, "alice", "secret123", "web", "dev-1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("authenticate alice: %v", err)
+	}
+
+	// 3. Cross-origin browser header -> 403 before upgrade.
+	_, resp, err = websocket.Dial(ctx, wsURL+"?access_token="+aliceToken, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"https://evil.example"}},
+	})
+	if err == nil {
+		t.Fatalf("expected cross-origin dial to fail")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin status = %v, want 403", resp)
+	}
+
+	// 4. Same-origin with query ?access_token= -> 101 + connected handshake + ping/pong.
+	conn, _, err := websocket.Dial(ctx, wsURL+"?access_token="+aliceToken, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{srv.URL}},
+	})
+	if err != nil {
+		t.Fatalf("same-origin dial failed: %v", err)
+	}
+	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
+	reader := startEventReader(t, conn)
+
+	hello := reader.next(t, 2*time.Second)
+	if hello.Type != apiv1.EventTypeConnected || hello.SessionID != alicePrincipal.SessionID {
+		t.Fatalf("unexpected hello event: %+v", hello)
+	}
+
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	pong := reader.next(t, 2*time.Second)
+	if pong.Type != apiv1.EventTypePong {
+		t.Fatalf("pong event = %+v, want type=pong", pong)
+	}
+}
+
+func TestEventsWebSocketRBACPlaystateAndRevocation(t *testing.T) {
+	env := setupTestEnv(t)
+	srv := httptest.NewServer(env.mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/events"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Alice has libraries [1, 2]; directonly (Bob) has library [1] only.
+	aliceTok1, aliceP1, err := env.idSvc.Authenticate(ctx, "alice", "secret123", "web-1", "a1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth alice 1: %v", err)
+	}
+	aliceTok2, _, err := env.idSvc.Authenticate(ctx, "alice", "secret123", "web-2", "a2", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth alice 2: %v", err)
+	}
+	bobTok, _, err := env.idSvc.Authenticate(ctx, "directonly", "secret123", "web-bob", "b1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth directonly: %v", err)
+	}
+
+	aliceConn1, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + aliceTok1}},
+	})
+	if err != nil {
+		t.Fatalf("dial alice 1: %v", err)
+	}
+	defer func() { _ = aliceConn1.Close(websocket.StatusNormalClosure, "") }()
+	alice1 := startEventReader(t, aliceConn1)
+
+	aliceConn2, _, err := websocket.Dial(ctx, wsURL+"?access_token="+aliceTok2, nil)
+	if err != nil {
+		t.Fatalf("dial alice 2: %v", err)
+	}
+	defer func() { _ = aliceConn2.Close(websocket.StatusNormalClosure, "") }()
+	alice2 := startEventReader(t, aliceConn2)
+
+	bobConn, _, err := websocket.Dial(ctx, wsURL+"?access_token="+bobTok, nil)
+	if err != nil {
+		t.Fatalf("dial bob: %v", err)
+	}
+	defer func() { _ = bobConn.Close(websocket.StatusNormalClosure, "") }()
+	bob := startEventReader(t, bobConn)
+
+	// Drain connected handshakes.
+	if ev := alice1.next(t, 2*time.Second); ev.Type != apiv1.EventTypeConnected {
+		t.Fatalf("alice1 hello = %+v", ev)
+	}
+	if ev := alice2.next(t, 2*time.Second); ev.Type != apiv1.EventTypeConnected {
+		t.Fatalf("alice2 hello = %+v", ev)
+	}
+	if ev := bob.next(t, 2*time.Second); ev.Type != apiv1.EventTypeConnected {
+		t.Fatalf("bob hello = %+v", ev)
+	}
+
+	// 1. Playstate change for Alice -> BOTH of Alice's sessions receive it; Bob MUST NOT.
+	if err := env.bus.Publish(ctx, bus.TopicPlaystate, playstate.ItemState{
+		UserID:         aliceP1.User.ID,
+		ItemID:         101,
+		PositionMS:     123_456,
+		Watched:        true,
+		Favorite:       true,
+		PlayCount:      3,
+		LastPlayedUnix: 1700000123000,
+	}); err != nil {
+		t.Fatalf("publish TopicPlaystate: %v", err)
+	}
+
+	for name, r := range map[string]*wsEventReader{"alice1": alice1, "alice2": alice2} {
+		ev := r.next(t, 2*time.Second)
+		if ev.Type != apiv1.EventTypePlaystateChanged || ev.ItemID != 101 ||
+			ev.PositionMS == nil || *ev.PositionMS != 123_456 ||
+			ev.Watched == nil || !*ev.Watched ||
+			ev.Favorite == nil || !*ev.Favorite ||
+			ev.PlayCount == nil || *ev.PlayCount != 3 {
+			t.Fatalf("%s unexpected playstate event: %+v", name, ev)
+		}
+	}
+	bob.expectNone(t, 150*time.Millisecond)
+
+	// 2. Catalog delta for Library 1 -> both Alice and Bob receive deduplicated item_ids.
+	if err := env.bus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+		"library_id": int64(1),
+		"item_id":    int64(101),
+		"item_ids":   []int64{101, 102},
+		"upserted":   2,
+	}); err != nil {
+		t.Fatalf("publish TopicCatalogDelta lib 1: %v", err)
+	}
+	for name, r := range map[string]*wsEventReader{"alice1": alice1, "alice2": alice2, "bob": bob} {
+		ev := r.next(t, 2*time.Second)
+		if ev.Type != apiv1.EventTypeCatalogChanged || ev.LibraryID != 1 || ev.Upserted != 2 || !slices.Equal(ev.ItemIDs, []int64{101, 102}) {
+			t.Fatalf("%s unexpected lib1 catalog event: %+v", name, ev)
+		}
+	}
+
+	// 3. Catalog delta for Library 2 -> Alice receives it; Bob MUST NOT (RBAC).
+	if err := env.bus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+		"library_id": int64(2),
+		"item_id":    int64(202),
+		"reason":     "metadata_refresh",
+	}); err != nil {
+		t.Fatalf("publish TopicCatalogDelta lib 2: %v", err)
+	}
+	evA := alice1.next(t, 2*time.Second)
+	if evA.Type != apiv1.EventTypeCatalogChanged || evA.LibraryID != 2 || evA.ItemID != 202 || evA.Reason != "metadata_refresh" {
+		t.Fatalf("alice1 unexpected lib2 event: %+v", evA)
+	}
+	_ = alice2.next(t, 2*time.Second)
+	bob.expectNone(t, 150*time.Millisecond)
+
+	// 4. Internal asset_only=true delta must NOT spam WebSocket clients.
+	if err := env.bus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+		"library_id": int64(1),
+		"asset_id":   int64(501),
+		"asset_only": true,
+		"reason":     "build_media_index",
+	}); err != nil {
+		t.Fatalf("publish asset_only delta: %v", err)
+	}
+	alice1.expectNone(t, 120*time.Millisecond)
+	bob.expectNone(t, 120*time.Millisecond)
+
+	// 5. Boolean deleted=true library removal event is preserved as library_deleted=true.
+	if err := env.bus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+		"library_id": int64(1),
+		"deleted":    true,
+	}); err != nil {
+		t.Fatalf("publish deleted lib delta: %v", err)
+	}
+	evDel := bob.next(t, 2*time.Second)
+	if evDel.Type != apiv1.EventTypeCatalogChanged || evDel.LibraryID != 1 || !evDel.LibraryDeleted {
+		t.Fatalf("bob unexpected library_deleted event: %+v", evDel)
+	}
+	_ = alice1.next(t, 2*time.Second)
+	_ = alice2.next(t, 2*time.Second)
+
+	// 6. Revoking Alice's session 1 pushes session_revoked + closes ONLY session 1 with 1008;
+	// Alice's session 2 stays alive!
+	if err := env.idSvc.RevokeSession(ctx, aliceP1.SessionID); err != nil {
+		t.Fatalf("RevokeSession: %v", err)
+	}
+	evRev := alice1.next(t, 2*time.Second)
+	if evRev.Type != apiv1.EventTypeSessionRevoked || evRev.SessionID != aliceP1.SessionID {
+		t.Fatalf("alice1 unexpected revocation event: %+v", evRev)
+	}
+	alice1.expectCloseStatus(t, websocket.StatusPolicyViolation, 2*time.Second)
+
+	// Verify aliceConn2 still responds to ping/pong after session 1 was revoked.
+	if err := aliceConn2.Write(ctx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatalf("alice2 write ping: %v", err)
+	}
+	if ev := alice2.next(t, 2*time.Second); ev.Type != apiv1.EventTypePong {
+		t.Fatalf("alice2 expected pong, got %+v", ev)
+	}
+
+	// 7. Disabling Alice revokes remaining session 2 immediately.
+	if err := env.idSvc.DisableUser(ctx, aliceP1.User.ID); err != nil {
+		t.Fatalf("disable alice: %v", err)
+	}
+	evDis := alice2.next(t, 2*time.Second)
+	if evDis.Type != apiv1.EventTypeSessionRevoked || evDis.Reason != "user_disabled" {
+		t.Fatalf("alice2 unexpected user_disabled event: %+v", evDis)
+	}
+	alice2.expectCloseStatus(t, websocket.StatusPolicyViolation, 2*time.Second)
+
+	// 8. Handler.Close() gracefully shuts down Bob's remaining connection with StatusGoingAway.
+	if err := env.handler.Close(); err != nil {
+		t.Fatalf("handler.Close: %v", err)
+	}
+	bob.expectCloseStatus(t, websocket.StatusGoingAway, 2*time.Second)
+}

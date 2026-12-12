@@ -19,6 +19,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 const (
@@ -35,6 +36,9 @@ type Config struct {
 	Collections       *collections.Service
 	Playstate         *playstate.Service
 	MediaPlane        *mediaplane.Service
+	EventBus          bus.Bus
+	WSPingInterval    time.Duration
+	WSReadTimeout     time.Duration
 	Workers           *compute.WorkerRegistry
 	WorkerAuth        *workerwire.Authenticator
 	Diagnostics               *playback.DecisionLog
@@ -56,6 +60,7 @@ type Handler struct {
 	collections       *collections.Service
 	playstate         *playstate.Service
 	mediaPlane        *mediaplane.Service
+	events            *eventHub
 	workers           *compute.WorkerRegistry
 	workerAuth        *workerwire.Authenticator
 	diagnostics               *playback.DecisionLog
@@ -120,6 +125,7 @@ func NewHandler(cfg Config) *Handler {
 		collections:       cfg.Collections,
 		playstate:         cfg.Playstate,
 		mediaPlane:        cfg.MediaPlane,
+		events:            newEventHub(cfg.EventBus, nowFn, cfg.WSPingInterval, cfg.WSReadTimeout),
 		workers:           cfg.Workers,
 		workerAuth:        cfg.WorkerAuth,
 		diagnostics:               cfg.Diagnostics,
@@ -134,6 +140,14 @@ func NewHandler(cfg Config) *Handler {
 	}
 }
 
+// Close detaches event-bus subscriptions and cleanly closes open WebSocket connections.
+func (h *Handler) Close() error {
+	if h == nil || h.events == nil {
+		return nil
+	}
+	return h.events.Close()
+}
+
 // Routes returns an http.Handler mounting all native /api/v1 endpoints on a
 // standard library http.ServeMux.
 func (h *Handler) Routes() http.Handler {
@@ -143,6 +157,9 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/login", h.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", h.withAuth(h.handleLogout))
 	mux.HandleFunc("GET /api/v1/auth/me", h.withAuth(h.handleMe))
+
+	// Realtime WebSocket state synchronization (RFC 6455)
+	mux.HandleFunc("GET /api/v1/events", h.handleEvents)
 
 	// Catalog & Search (all timestamps/durations in ms, IDs as int64)
 	mux.HandleFunc("GET /api/v1/home", h.withAuth(h.handleHome))
