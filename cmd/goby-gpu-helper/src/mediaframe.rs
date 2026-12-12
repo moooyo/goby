@@ -24,6 +24,11 @@ pub const FRAMING_RAW_FMP4: &str = "raw_fmp4";
 /// Matches Go StreamSplitter's 20ms lip-sync deadband before rebasing fragment tfdt.
 const TIMESTAMP_REBASE_DEADBAND_US: i64 = 20_000;
 
+/// Canonical per-segment `mfhd.sequence_number` stride for chunked deterministic-grid
+/// CMAF streams (`seg_index * 64 + 1 + part_index`), guaranteeing identical strictly
+/// monotonic fragment sequence numbers across sequential and random-seek transcodes.
+pub const CHUNKED_SEQUENCE_STRIDE: u32 = 64;
+
 pub const NO_SEGMENT: u32 = 0xFFFF_FFFF;
 pub const NO_PART: u16 = 0xFFFF;
 
@@ -274,11 +279,12 @@ impl MediaFrameMuxSink {
                             }
                         }
 
-                        let seq = self.next_seq;
-                        self.next_seq = self.next_seq.saturating_add(1);
-                        let effective_ticks =
-                            patch_moof_in_place(&mut moof, seq, self.rebase_delta_ticks)
-                                .unwrap_or(meta.start_ticks);
+                        let effective_ticks = if self.rebase_delta_ticks != 0 {
+                            (meta.start_ticks as i128 + self.rebase_delta_ticks)
+                                .clamp(0, u64::MAX as i128) as u64
+                        } else {
+                            meta.start_ticks
+                        };
                         let start_us = if self.timescale > 0 {
                             ((effective_ticks as u128) * 1_000_000u128 / (self.timescale as u128))
                                 as i64
@@ -287,10 +293,6 @@ impl MediaFrameMuxSink {
                         };
 
                         let seg_index = self.resolve_seg_index(start_us);
-
-                        let mut payload = Vec::with_capacity(moof.len() + box_bytes.len());
-                        payload.extend_from_slice(&moof);
-                        payload.extend_from_slice(&box_bytes);
 
                         // Flush previous pending PART: if segment advanced, mark FINAL_PART + SEG_DONE.
                         if let Some(prev) = self.pending_part.take() {
@@ -311,6 +313,22 @@ impl MediaFrameMuxSink {
                         self.next_part_index = self.next_part_index.saturating_add(1);
                         self.current_seg_dur_us =
                             self.current_seg_dur_us.saturating_add(meta.duration_us as u64);
+
+                        let seq = if self.cfg.start_sequence == 0 {
+                            seg_index
+                                .saturating_mul(CHUNKED_SEQUENCE_STRIDE)
+                                .saturating_add(1)
+                                .saturating_add(part_index as u32)
+                        } else {
+                            let s = self.next_seq.max(1);
+                            self.next_seq = s.saturating_add(1);
+                            s
+                        };
+                        let _ = patch_moof_in_place(&mut moof, seq, self.rebase_delta_ticks);
+
+                        let mut payload = Vec::with_capacity(moof.len() + box_bytes.len());
+                        payload.extend_from_slice(&moof);
+                        payload.extend_from_slice(&box_bytes);
 
                         self.pending_part = Some(PendingPart {
                             seg_index,
@@ -888,5 +906,62 @@ mod tests {
         for fl in part_flags {
             assert_ne!(fl & (FLAG_AUDIO | FLAG_FINAL_PART), 0);
         }
+    }
+
+    #[test]
+    fn mux_sink_uses_canonical_chunked_sequence_stride() {
+        let mut mdhd_body = vec![0u8; 16];
+        mdhd_body[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+        let mdhd = make_box(b"mdhd", &mdhd_body);
+        let mdia = make_box(b"mdia", &mdhd);
+        let trak = make_box(b"trak", &mdia);
+        let ftyp = make_box(b"ftyp", b"iso5");
+        let moov = make_box(b"moov", &trak);
+
+        let moof0 = make_moof(0, 22_500, true); // seg 0 part 0 -> seq 1
+        let mdat0 = make_box(b"mdat", b"aaaa");
+        let moof1 = make_moof(22_500, 45_000, false); // seg 0 part 1 -> seq 2
+        let mdat1 = make_box(b"mdat", b"bbbb");
+        let moof2 = make_moof(360_000, 22_500, true); // seg 1 part 0 -> seq 65
+        let mdat2 = make_box(b"mdat", b"cccc");
+
+        let mut sink = MediaFrameMuxSink::new(MediaFrameConfig {
+            stream_epoch: 1,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 0,
+            start_sequence: 0,
+            start_segment: 0,
+            schedule: Vec::new(),
+            track_flags: FLAG_VIDEO,
+        });
+        let mut wire = Vec::new();
+        for chunk in [&ftyp, &moov, &moof0, &mdat0, &moof1, &mdat1, &moof2, &mdat2] {
+            sink.push_bytes(chunk, &mut wire).unwrap();
+        }
+        sink.finish(&mut wire).unwrap();
+
+        let mut off = 0usize;
+        let mut seqs = Vec::new();
+        while off < wire.len() {
+            let hdr = &wire[off..off + HEADER_SIZE];
+            let ftype = hdr[2] & 0x0F;
+            let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+            if ftype == TYPE_PART {
+                let payload = &wire[off + HEADER_SIZE..off + HEADER_SIZE + plen];
+                let moof_sz =
+                    u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                let moof = &payload[..moof_sz];
+                let (ms, _) = find_child_box_range(moof, b"mfhd").unwrap();
+                let seq = u32::from_be_bytes([
+                    moof[ms + 12],
+                    moof[ms + 13],
+                    moof[ms + 14],
+                    moof[ms + 15],
+                ]);
+                seqs.push(seq);
+            }
+            off += HEADER_SIZE + plen;
+        }
+        assert_eq!(seqs, vec![1, 2, 65]);
     }
 }
