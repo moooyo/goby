@@ -39,3 +39,35 @@ test('ABR triggers immediate emergency step-down when buffer is critically low',
   // Buffer is 2.0s (< 3.5s threshold) -> steps down immediately on first check
   assert.equal(abr.chooseVariant(LADDER, 0, 2.0, 1000), 1);
 });
+
+test('ABR ignores cold encoder-paced samples and sub-25ms kernel-buffer spikes, but downgrades on slow cached transfers', () => {
+  const abr = new ThroughputAbrController();
+
+  // Sub-25ms kernel-buffer burst (e.g. 500 KiB in 1ms = 4 Gbps phantom spike) must be ignored.
+  abr.recordSample(500_000, 1, { cached: true });
+  abr.recordSample(500_000, 10, { cached: true });
+  assert.equal(abr.getEstimatedBandwidthBps(), 0);
+
+  // Cold uncached encoder-paced chunks (~1.6 Mbps apparent over 2s) must NOT seed a downgrade.
+  abr.recordSample(400_000, 2000, { cached: false });
+  abr.recordSample(400_000, 2000, { cached: false });
+  assert.equal(abr.getEstimatedBandwidthBps(), 0);
+  assert.equal(abr.chooseVariant(LADDER, 0, 2.0, 2000), 0);
+
+  // Seed healthy cached bandwidth (20 Mbps), then feed slow cold encoder-paced chunks -> must NOT drag EWMA down.
+  abr.recordSample(2_500_000, 1000, { cached: true });
+  abr.recordSample(2_500_000, 1000, { cached: true });
+  assert.equal(abr.getEstimatedBandwidthBps(), 20_000_000);
+  abr.recordSample(250_000, 2000, { cached: false }); // 1 Mbps cold encoder pacing
+  abr.recordSample(250_000, 2000, { cached: false });
+  assert.equal(abr.getEstimatedBandwidthBps(), 20_000_000);
+  assert.equal(abr.chooseVariant(LADDER, 0, 8.0, 4000), 0);
+
+  // Genuinely slow cached transfers (>= 25ms) DO pull EWMA down and trigger downgrade.
+  for (let i = 0; i < 8; i += 1) {
+    abr.recordSample(250_000, 1000, { cached: true }); // 2 Mbps cached
+  }
+  assert.ok(abr.getEstimatedBandwidthBps() < 3_000_000);
+  assert.equal(abr.chooseVariant(LADDER, 0, 8.0, 5000), 0); // streak 1
+  assert.equal(abr.chooseVariant(LADDER, 0, 8.0, 6000), 2); // streak 2 -> 480p
+});

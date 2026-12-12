@@ -23,6 +23,7 @@ import (
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/wshub"
 )
 
 const (
@@ -57,6 +58,7 @@ type Config struct {
 	ServerVideoCodecs         []string
 	ServerVideoCodecsProvider func() []string
 	GridDurationMS            int64
+	TrustedProxies            []string
 
 	Identity         *identity.Service
 	LoginRateLimiter *identity.LoginRateLimiter
@@ -107,9 +109,8 @@ type Adapter struct {
 	remoteCapsLastPrune time.Time
 
 	// Active RFC 6455 WebSocket connections keyed by auth session ID.
-	wsMu           sync.RWMutex
-	wsConns        map[int64]map[*wsConn]struct{}
-	wsClosed       bool
+	wsHub          *wshub.Hub[*wsConn]
+	trustedProxies *wshub.TrustedProxySet
 	wsPingInterval time.Duration
 	wsReadTimeout  time.Duration
 
@@ -198,7 +199,8 @@ func NewAdapter(cfg Config) *Adapter {
 		releaseSession:    cfg.ReleaseSession,
 		now:               nowFn,
 		remoteCaps:        make(map[int64]sessionCapabilities),
-		wsConns:           make(map[int64]map[*wsConn]struct{}),
+		wsHub:             wshub.NewHub[*wsConn](),
+		trustedProxies:    wshub.NewTrustedProxySet(cfg.TrustedProxies),
 	}
 	var ticketMinter playback.TicketMinter
 	if cfg.MediaPlane != nil {

@@ -77,23 +77,33 @@ type TMDBConfig struct {
 	// for local test servers. Loopback is also permitted automatically when
 	// BaseURL or ImageBaseURL is explicitly configured to a loopback address.
 	AllowLoopback bool
+
+	// BreakerFailureThreshold sets consecutive transient failures before the
+	// circuit breaker opens. Zero defaults to 5.
+	BreakerFailureThreshold int
+
+	// BreakerCooldown sets how long the circuit breaker stays open before
+	// allowing a single half-open probe. Zero defaults to 30s.
+	BreakerCooldown time.Duration
 }
 
 // TMDBScraper implements Scraper against The Movie Database (TMDB) v3 REST API
 // using pure Go stdlib networking with strict SSRF dialing, response size, rate
-// limit, retry, and timeout bounds.
+// limit, circuit breaker, bounded retry, and timeout bounds.
 type TMDBScraper struct {
-	apiKey         string
-	useBearer      bool
-	baseURL        string
-	imageBaseURL   string
-	language       string
-	client         *http.Client
-	netOpts        netguard.Options
-	disableArtwork bool
-	limiter        *tokenBucket
-	maxRetries     int
-	retryBaseDelay time.Duration
+	apiKey                  string
+	useBearer               bool
+	baseURL                 string
+	imageBaseURL            string
+	language                string
+	client                  *http.Client
+	netOpts                 netguard.Options
+	disableArtwork          bool
+	limiter                 *tokenBucket
+	breaker                 *circuitBreaker
+	maxRetries              int
+	retryBaseDelay          time.Duration
+	transientRetryBaseDelay time.Duration
 }
 
 var _ Scraper = (*TMDBScraper)(nil)
@@ -159,30 +169,38 @@ func NewTMDBScraper(cfg TMDBConfig) (*TMDBScraper, error) {
 	}
 
 	retryBaseDelay := cfg.RetryBaseDelay
+	transientRetryBaseDelay := cfg.RetryBaseDelay
 	if retryBaseDelay <= 0 {
 		retryBaseDelay = defaultTMDBRetryBaseDelay
+		transientRetryBaseDelay = defaultTransientRetryBaseDelay
 	}
 
 	useBearer := strings.Contains(apiKey, ".") || len(apiKey) >= 64
 
 	return &TMDBScraper{
-		apiKey:         apiKey,
-		useBearer:      useBearer,
-		baseURL:        baseURL,
-		imageBaseURL:   imageBaseURL,
-		language:       language,
-		client:         client,
-		netOpts:        netOpts,
-		disableArtwork: cfg.DisableArtwork,
-		limiter:        limiter,
-		maxRetries:     maxRetries,
-		retryBaseDelay: retryBaseDelay,
+		apiKey:                  apiKey,
+		useBearer:               useBearer,
+		baseURL:                 baseURL,
+		imageBaseURL:            imageBaseURL,
+		language:                language,
+		client:                  client,
+		netOpts:                 netOpts,
+		disableArtwork:          cfg.DisableArtwork,
+		limiter:                 limiter,
+		breaker:                 newCircuitBreaker(cfg.BreakerFailureThreshold, cfg.BreakerCooldown, nil),
+		maxRetries:              maxRetries,
+		retryBaseDelay:          retryBaseDelay,
+		transientRetryBaseDelay: transientRetryBaseDelay,
 	}, nil
 }
 
 // Name returns the built-in scraper identifier "tmdb".
 func (s *TMDBScraper) Name() string {
 	return "tmdb"
+}
+
+func (s *TMDBScraper) asMetadataProvider() MetadataProvider {
+	return NewTMDBProviderAdapter(s)
 }
 
 // Fetch resolves and downloads canonical metadata and best-effort artwork from
@@ -758,6 +776,19 @@ func (s *TMDBScraper) findByIMDb(ctx context.Context, imdbID, lang string) (tmdb
 }
 
 func (s *TMDBScraper) doJSON(ctx context.Context, endpoint string, query url.Values, dst any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.breaker.Allow(); err != nil {
+		return fmt.Errorf("tmdb %s: %w", endpoint, err)
+	}
+	recorded := false
+	defer func() {
+		if !recorded {
+			s.breaker.ReleaseProbe()
+		}
+	}()
+
 	params := make(url.Values, len(query)+1)
 	for k, vals := range query {
 		params[k] = slices.Clone(vals)
@@ -770,6 +801,8 @@ func (s *TMDBScraper) doJSON(ctx context.Context, endpoint string, query url.Val
 	if encoded := params.Encode(); encoded != "" {
 		rawURL += "?" + encoded
 	}
+
+	maxTransientRetries := min(s.maxRetries, defaultTransientMaxRetries)
 
 	for attempt := 0; ; attempt++ {
 		if err := s.limiter.wait(ctx); err != nil {
@@ -787,6 +820,21 @@ func (s *TMDBScraper) doJSON(ctx context.Context, endpoint string, query url.Val
 
 		resp, err := s.client.Do(httpReq)
 		if err != nil {
+			if !isTransientTransportError(err) {
+				return s.sanitizeRequestError(endpoint, err)
+			}
+			if ctx.Err() == nil && attempt < maxTransientRetries {
+				if sleepErr := sleepContext(ctx, jitteredBackoff(s.transientRetryBaseDelay, attempt)); sleepErr != nil {
+					if errors.Is(sleepErr, context.DeadlineExceeded) {
+						s.breaker.RecordFailure()
+						recorded = true
+					}
+					return sleepErr
+				}
+				continue
+			}
+			s.breaker.RecordFailure()
+			recorded = true
 			return s.sanitizeRequestError(endpoint, err)
 		}
 
@@ -797,12 +845,38 @@ func (s *TMDBScraper) doJSON(ctx context.Context, endpoint string, query url.Val
 
 			if attempt < s.maxRetries {
 				delay := s.computeRetryDelay(retryAfterHeader, attempt)
-				if err := sleepContext(ctx, delay); err != nil {
-					return err
+				if sleepErr := sleepContext(ctx, delay); sleepErr != nil {
+					if errors.Is(sleepErr, context.DeadlineExceeded) {
+						s.breaker.RecordFailure()
+						recorded = true
+					}
+					return sleepErr
 				}
 				continue
 			}
+			s.breaker.RecordFailure()
+			recorded = true
 			return fmt.Errorf("tmdb %s: rate limited (HTTP 429)", endpoint)
+		}
+
+		if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
+			status := resp.StatusCode
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+
+			if attempt < maxTransientRetries {
+				if sleepErr := sleepContext(ctx, jitteredBackoff(s.transientRetryBaseDelay, attempt)); sleepErr != nil {
+					if errors.Is(sleepErr, context.DeadlineExceeded) {
+						s.breaker.RecordFailure()
+						recorded = true
+					}
+					return sleepErr
+				}
+				continue
+			}
+			s.breaker.RecordFailure()
+			recorded = true
+			return fmt.Errorf("tmdb %s: unexpected HTTP %d", endpoint, status)
 		}
 
 		var statusErr error
@@ -815,16 +889,40 @@ func (s *TMDBScraper) doJSON(ctx context.Context, endpoint string, query url.Val
 			statusErr = fmt.Errorf("tmdb %s: unexpected HTTP %d", endpoint, resp.StatusCode)
 		}
 		if statusErr != nil {
+			status := resp.StatusCode
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
+			if isDeterministicClientHTTPStatus(status) {
+				s.breaker.RecordSuccess()
+				recorded = true
+			}
 			return statusErr
 		}
 
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxTMDBJSONBytes+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
+			if !isTransientTransportError(readErr) {
+				return s.sanitizeRequestError(endpoint, readErr)
+			}
+			if ctx.Err() == nil && attempt < maxTransientRetries {
+				if sleepErr := sleepContext(ctx, jitteredBackoff(s.transientRetryBaseDelay, attempt)); sleepErr != nil {
+					if errors.Is(sleepErr, context.DeadlineExceeded) {
+						s.breaker.RecordFailure()
+						recorded = true
+					}
+					return sleepErr
+				}
+				continue
+			}
+			s.breaker.RecordFailure()
+			recorded = true
 			return s.sanitizeRequestError(endpoint, readErr)
 		}
+
+		s.breaker.RecordSuccess()
+		recorded = true
+
 		if int64(len(body)) > maxTMDBJSONBytes {
 			return fmt.Errorf("tmdb %s: response exceeds %d byte limit", endpoint, maxTMDBJSONBytes)
 		}
@@ -837,7 +935,7 @@ func (s *TMDBScraper) doJSON(ctx context.Context, endpoint string, query url.Val
 }
 
 func (s *TMDBScraper) computeRetryDelay(retryAfterHeader string, attempt int) time.Duration {
-	if d, ok := parseRetryAfter(retryAfterHeader, time.Now()); ok {
+	if d, ok := parseRetryAfter(retryAfterHeader, time.Now(), maxTMDBRetryAfter); ok {
 		return d
 	}
 	delay := s.retryBaseDelay << min(attempt, 6)
@@ -845,48 +943,6 @@ func (s *TMDBScraper) computeRetryDelay(retryAfterHeader string, attempt int) ti
 		delay = maxTMDBRetryAfter
 	}
 	return delay
-}
-
-func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
-	raw := strings.TrimSpace(header)
-	if raw == "" {
-		return 0, false
-	}
-	if secs, err := strconv.Atoi(raw); err == nil {
-		if secs < 0 {
-			secs = 0
-		}
-		d := time.Duration(secs) * time.Second
-		if d > maxTMDBRetryAfter {
-			d = maxTMDBRetryAfter
-		}
-		return d, true
-	}
-	if t, err := http.ParseTime(raw); err == nil {
-		d := t.Sub(now)
-		if d < 0 {
-			d = 0
-		}
-		if d > maxTMDBRetryAfter {
-			d = maxTMDBRetryAfter
-		}
-		return d, true
-	}
-	return 0, false
-}
-
-func sleepContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }
 
 type tokenBucket struct {

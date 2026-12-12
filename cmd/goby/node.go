@@ -946,6 +946,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		GridDurationMS:            cfg.TranscodeGridMS,
 		Now:                       nowFn,
 	})
+	apiV1Handler.SetTrustedProxies(cfg.TrustedProxies)
 
 	httpStats := newHTTPMetrics()
 	var (
@@ -1013,6 +1014,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			ListenAddr:                cfg.ListenAddr,
 			ServerVideoCodecsProvider: codecProvider.Codecs,
 			GridDurationMS:            cfg.TranscodeGridMS,
+			TrustedProxies:            cfg.TrustedProxies,
 			Identity:                  identitySvc,
 			LoginRateLimiter:          loginLimiter,
 			Catalog:                   catalogSvc,
@@ -1987,6 +1989,7 @@ func (n *Node) Start(ctx context.Context) error {
 		}
 		srv := &http.Server{
 			Handler:           n.primaryHandler,
+			Protocols:         newH2CProtocols(),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       60 * time.Second,
 		}
@@ -2017,6 +2020,7 @@ func (n *Node) Start(ctx context.Context) error {
 		}
 		srv := &http.Server{
 			Handler:           n.internalHandler,
+			Protocols:         newH2CProtocols(),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       60 * time.Second,
 		}
@@ -2046,6 +2050,16 @@ func (n *Node) Start(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// newH2CProtocols enables HTTP/1.1 alongside unencrypted HTTP/2 (h2c) so LAN,
+// Docker, and proxy-to-origin connections multiplex concurrent segment pulls
+// over a single TCP connection without external dependencies.
+func newH2CProtocols() *http.Protocols {
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	return &protocols
 }
 
 // Close gracefully shuts down HTTP listeners, jobs runner, playstate flusher,

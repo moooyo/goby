@@ -22,6 +22,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
+	"github.com/moooyo/goby/internal/platform/wshub"
 )
 
 func TestEmbyWebSocketLiveUserDataAndLibraryChangedPush(t *testing.T) {
@@ -666,17 +667,17 @@ func TestEmbyWebSocketNonBlockingPushDropsSlowClient(t *testing.T) {
 
 	// Register a simulated stalled client whose outbound queue is completely full
 	// and has no writer draining it.
-	slowCtx, slowCancel := context.WithCancel(context.Background())
-	defer slowCancel()
+	slowConn := wshub.NewConn(nil, wsOutboundQueueCap, wsWriteTimeout)
 	slowWC := &wsConn{
-		cancel:    slowCancel,
-		sendCh:    make(chan []byte, wsOutboundQueueCap),
+		conn:      slowConn,
 		sessionID: env.alicePrincipal.SessionID,
 		userID:    env.alicePrincipal.User.ID,
 		access:    userAccessFromUser(env.alicePrincipal.User),
 	}
 	for range wsOutboundQueueCap {
-		slowWC.sendCh <- []byte(`{"MessageType":"KeepAlive"}`)
+		if !slowConn.TrySend([]byte(`{"MessageType":"KeepAlive"}`)) {
+			t.Fatal("expected prefill TrySend to succeed")
+		}
 	}
 	if !env.adapter.registerWS(slowWC) {
 		t.Fatal("registerWS(slowWC) returned false")
@@ -698,11 +699,11 @@ func TestEmbyWebSocketNonBlockingPushDropsSlowClient(t *testing.T) {
 		t.Fatalf("event-bus WebSocket fan-out stalled for %v on slow client, want non-blocking (<500ms)", elapsed)
 	}
 
-	// Slow client must have been closed via closeNow().
+	// Slow client must have been closed via CloseNow().
 	select {
-	case <-slowCtx.Done():
+	case <-slowConn.Done():
 	default:
-		t.Fatal("expected stalled wsConn to be canceled when outbound queue overflowed")
+		t.Fatal("expected stalled wsConn to be closed when outbound queue overflowed")
 	}
 
 	// Healthy client must still receive its UserDataChanged push promptly.
@@ -720,23 +721,25 @@ func TestEmbyWebSocketNonBlockingPushDropsSlowClient(t *testing.T) {
 }
 
 func TestEmbyWebSocketRejectsCrossSchemeOrigin(t *testing.T) {
-	if sameOriginHost("example.com", "http", "example.com", "https") {
-		t.Fatal("sameOriginHost accepted http Origin against https request (implicit ports)")
+	if wshub.SameOriginHost("http", "example.com", "https", "example.com") {
+		t.Fatal("SameOriginHost accepted http Origin against https request (implicit ports)")
 	}
-	if sameOriginHost("example.com", "https", "example.com", "http") {
-		t.Fatal("sameOriginHost accepted https Origin against http request (implicit ports)")
+	if wshub.SameOriginHost("https", "example.com", "http", "example.com") {
+		t.Fatal("SameOriginHost accepted https Origin against http request (implicit ports)")
 	}
-	if sameOriginHost("example.com:8096", "http", "example.com:8096", "https") {
-		t.Fatal("sameOriginHost accepted http Origin against https request (explicit matching port)")
+	if wshub.SameOriginHost("http", "example.com:8096", "https", "example.com:8096") {
+		t.Fatal("SameOriginHost accepted http Origin against https request (explicit matching port)")
 	}
-	if !sameOriginHost("example.com", "https", "example.com:443", "https") {
-		t.Fatal("sameOriginHost rejected equivalent https Origin with default port 443")
+	if !wshub.SameOriginHost("https", "example.com", "https", "example.com:443") {
+		t.Fatal("SameOriginHost rejected equivalent https Origin with default port 443")
 	}
 
 	env := newP4EmbyEnv(t)
+	env.adapter.trustedProxies = wshub.NewTrustedProxySet([]string{"192.0.2.0/24"})
 
-	// HTTP Origin against an HTTPS (X-Forwarded-Proto: https) upgrade request MUST be rejected with 403.
+	// HTTP Origin against an HTTPS (X-Forwarded-Proto: https from trusted proxy) upgrade request MUST be rejected with 403.
 	req := httptest.NewRequest(http.MethodGet, "/embywebsocket?api_key="+env.aliceToken, nil)
+	req.RemoteAddr = "192.0.2.10:1234"
 	req.Host = "media.example.com"
 	req.Header.Set("Origin", "http://media.example.com")
 	req.Header.Set("X-Forwarded-Proto", "https")
@@ -746,6 +749,20 @@ func TestEmbyWebSocketRejectsCrossSchemeOrigin(t *testing.T) {
 	env.handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("cross-scheme http Origin against https request status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// HTTPS Origin against plain HTTP with spoofed X-Forwarded-Proto from untrusted peer MUST be rejected with 403.
+	reqSpoof := httptest.NewRequest(http.MethodGet, "/embywebsocket?api_key="+env.aliceToken, nil)
+	reqSpoof.RemoteAddr = "203.0.113.9:1234"
+	reqSpoof.Host = "media.example.com"
+	reqSpoof.Header.Set("Origin", "https://media.example.com")
+	reqSpoof.Header.Set("X-Forwarded-Proto", "https")
+	reqSpoof.Header.Set("Connection", "Upgrade")
+	reqSpoof.Header.Set("Upgrade", "websocket")
+	recSpoof := httptest.NewRecorder()
+	env.handler.ServeHTTP(recSpoof, reqSpoof)
+	if recSpoof.Code != http.StatusForbidden {
+		t.Fatalf("spoofed X-Forwarded-Proto status = %d, want 403 (body=%s)", recSpoof.Code, recSpoof.Body.String())
 	}
 
 	// HTTPS Origin against plain HTTP upgrade request MUST also be rejected with 403.

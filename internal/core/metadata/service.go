@@ -28,6 +28,13 @@ const (
 	// maxArtworkBytes bounds single artwork image ingestion to 32 MiB.
 	maxArtworkBytes = 32 << 20
 
+	// defaultProviderSearchTimeout bounds each individual provider search during
+	// single-provider queries and parallel multi-provider fan-out.
+	defaultProviderSearchTimeout = 10 * time.Second
+
+	// maxConcurrentProviderSearches bounds parallel outbound provider searches.
+	maxConcurrentProviderSearches = 8
+
 	// ArchiveFormatTag identifies Goby portable metadata export archives.
 	ArchiveFormatTag = "goby.export.v1"
 )
@@ -128,31 +135,47 @@ func WithExportPageSize(pageSize int) Option {
 	}
 }
 
+// WithProviderSearchTimeout overrides the per-provider context timeout applied
+// during SearchProviders (bounded by the caller's context deadline).
+// Defaults to defaultProviderSearchTimeout (10s) when <= 0.
+func WithProviderSearchTimeout(timeout time.Duration) Option {
+	return func(s *Service) {
+		if timeout > 0 {
+			s.providerSearchTimeout = timeout
+		}
+	}
+}
+
+type providerEntry struct {
+	provider MetadataProvider
+	scraper  Scraper
+}
+
 // Service orchestrates canonical metadata ingestion, read-only sidecar
-// discovery, admin edits with field locks, built-in scrapers, and portable
-// metadata exports without ever mutating read-only media roots.
+// discovery, admin edits with field locks, unified metadata providers/scrapers,
+// and portable metadata exports without ever mutating read-only media roots.
 type Service struct {
-	repo           Repository
-	blobs          blob.Store
-	bus            bus.Bus
-	registry       *metacodec.Registry
-	exportPageSize int
+	repo                  Repository
+	blobs                 blob.Store
+	bus                   bus.Bus
+	registry              *metacodec.Registry
+	exportPageSize        int
+	providerSearchTimeout time.Duration
 
 	mu        sync.RWMutex
-	scrapers  map[string]Scraper
-	providers map[string]MetadataProvider
+	providers map[string]providerEntry
 }
 
 // NewService constructs a metadata Service wired to repo, blobs, and eventBus.
 func NewService(repo Repository, blobs blob.Store, eventBus bus.Bus, opts ...Option) *Service {
 	s := &Service{
-		repo:           repo,
-		blobs:          blobs,
-		bus:            eventBus,
-		registry:       metacodec.DefaultRegistry(),
-		exportPageSize: DefaultExportPageSize,
-		scrapers:       make(map[string]Scraper),
-		providers:      make(map[string]MetadataProvider),
+		repo:                  repo,
+		blobs:                 blobs,
+		bus:                   eventBus,
+		registry:              metacodec.DefaultRegistry(),
+		exportPageSize:        DefaultExportPageSize,
+		providerSearchTimeout: defaultProviderSearchTimeout,
+		providers:             make(map[string]providerEntry),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -162,6 +185,13 @@ func NewService(repo Repository, blobs blob.Store, eventBus bus.Bus, opts ...Opt
 	return s
 }
 
+func (s *Service) searchTimeout() time.Duration {
+	if s.providerSearchTimeout > 0 {
+		return s.providerSearchTimeout
+	}
+	return defaultProviderSearchTimeout
+}
+
 // Registry returns the metacodec.Registry backing this service so callers may
 // inspect or register additional stateless codecs.
 func (s *Service) Registry() *metacodec.Registry {
@@ -169,27 +199,23 @@ func (s *Service) Registry() *metacodec.Registry {
 }
 
 // RegisterScraper installs or replaces a built-in scraper by normalized
-// lowercase name. When sc is a *TMDBScraper, a TMDBProviderAdapter is also
-// automatically registered in the provider registry for search and re-identification.
+// lowercase name and automatically bridges it into the unified MetadataProvider
+// pipeline for search and re-identification.
 func (s *Service) RegisterScraper(sc Scraper) error {
 	if sc == nil {
 		return errors.New("metadata: nil scraper")
 	}
-	name := strings.ToLower(strings.TrimSpace(sc.Name()))
-	if name == "" {
-		return errors.New("metadata: empty scraper name")
+	name, err := normalizeProviderName(sc.Name())
+	if err != nil {
+		return err
 	}
 	s.mu.Lock()
-	if s.scrapers == nil {
-		s.scrapers = make(map[string]Scraper)
+	if s.providers == nil {
+		s.providers = make(map[string]providerEntry)
 	}
-	s.scrapers[name] = sc
-	if tmdb, ok := sc.(*TMDBScraper); ok {
-		if s.providers == nil {
-			s.providers = make(map[string]MetadataProvider)
-		}
-		adapter := NewTMDBProviderAdapter(tmdb)
-		s.providers[strings.ToLower(strings.TrimSpace(adapter.Name()))] = adapter
+	s.providers[name] = providerEntry{
+		provider: bridgeScraperToProvider(sc),
+		scraper:  sc,
 	}
 	s.mu.Unlock()
 	return nil
@@ -198,9 +224,11 @@ func (s *Service) RegisterScraper(sc Scraper) error {
 // ScraperNames returns all registered built-in scraper names in sorted order.
 func (s *Service) ScraperNames() []string {
 	s.mu.RLock()
-	names := make([]string, 0, len(s.scrapers))
-	for k := range s.scrapers {
-		names = append(names, k)
+	names := make([]string, 0, len(s.providers))
+	for k, entry := range s.providers {
+		if entry.scraper != nil {
+			names = append(names, k)
+		}
 	}
 	s.mu.RUnlock()
 	slices.Sort(names)
@@ -208,7 +236,7 @@ func (s *Service) ScraperNames() []string {
 }
 
 // RegisterProvider installs or replaces a metadata provider by normalized
-// lowercase name.
+// lowercase name in the unified provider registry.
 func (s *Service) RegisterProvider(p MetadataProvider) error {
 	if p == nil {
 		return errors.New("metadata: nil provider")
@@ -219,9 +247,16 @@ func (s *Service) RegisterProvider(p MetadataProvider) error {
 	}
 	s.mu.Lock()
 	if s.providers == nil {
-		s.providers = make(map[string]MetadataProvider)
+		s.providers = make(map[string]providerEntry)
 	}
-	s.providers[name] = p
+	entry := s.providers[name]
+	entry.provider = p
+	if entry.scraper == nil {
+		if adapter, ok := p.(*TMDBProviderAdapter); ok && adapter.scraper != nil {
+			entry.scraper = adapter.scraper
+		}
+	}
+	s.providers[name] = entry
 	s.mu.Unlock()
 	return nil
 }
@@ -230,8 +265,10 @@ func (s *Service) RegisterProvider(p MetadataProvider) error {
 func (s *Service) ProviderNames() []string {
 	s.mu.RLock()
 	names := make([]string, 0, len(s.providers))
-	for k := range s.providers {
-		names = append(names, k)
+	for k, entry := range s.providers {
+		if entry.provider != nil {
+			names = append(names, k)
+		}
 	}
 	s.mu.RUnlock()
 	slices.Sort(names)
@@ -239,7 +276,8 @@ func (s *Service) ProviderNames() []string {
 }
 
 // SearchProviders queries a specific provider (when providerName is non-empty)
-// or fans out across all registered providers in sorted order.
+// or fans out concurrently across all registered searchable providers,
+// collecting results in deterministic sorted provider order.
 func (s *Service) SearchProviders(
 	ctx context.Context,
 	providerName string,
@@ -248,15 +286,18 @@ func (s *Service) SearchProviders(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	timeout := s.searchTimeout()
 	target := strings.ToLower(strings.TrimSpace(providerName))
 	if target != "" {
 		s.mu.RLock()
-		p, ok := s.providers[target]
+		entry, ok := s.providers[target]
 		s.mu.RUnlock()
-		if !ok {
+		if !ok || entry.provider == nil {
 			return nil, fmt.Errorf("%w: %q", ErrUnknownProvider, providerName)
 		}
-		cands, err := p.Search(ctx, req)
+		pCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		cands, err := entry.provider.Search(pCtx, req)
 		if err != nil {
 			return nil, err
 		}
@@ -265,13 +306,15 @@ func (s *Service) SearchProviders(
 
 	s.mu.RLock()
 	names := make([]string, 0, len(s.providers))
-	for k := range s.providers {
-		names = append(names, k)
+	for k, entry := range s.providers {
+		if entry.provider != nil && isSearchableProvider(entry.provider) {
+			names = append(names, k)
+		}
 	}
 	slices.Sort(names)
 	providers := make([]MetadataProvider, 0, len(names))
 	for _, n := range names {
-		providers = append(providers, s.providers[n])
+		providers = append(providers, s.providers[n].provider)
 	}
 	s.mu.RUnlock()
 
@@ -279,21 +322,64 @@ func (s *Service) SearchProviders(
 		return []ProviderCandidate{}, nil
 	}
 
+	type providerSearchResult struct {
+		cands []ProviderCandidate
+		err   error
+	}
+	results := make([]providerSearchResult, len(providers))
+
+	if len(providers) == 1 {
+		pCtx, cancel := context.WithTimeout(ctx, timeout)
+		cands, err := providers[0].Search(pCtx, req)
+		cancel()
+		if err != nil {
+			results[0].err = err
+		} else {
+			results[0].cands = normalizeCandidateProviders(cands, names[0])
+		}
+	} else {
+		sem := make(chan struct{}, min(len(providers), maxConcurrentProviderSearches))
+		var wg sync.WaitGroup
+		for i, p := range providers {
+			wg.Add(1)
+			go func(idx int, name string, prov MetadataProvider) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					results[idx] = providerSearchResult{err: ctx.Err()}
+					return
+				}
+				pCtx, cancel := context.WithTimeout(ctx, timeout)
+				defer cancel()
+				cands, err := prov.Search(pCtx, req)
+				if err != nil {
+					results[idx] = providerSearchResult{err: err}
+					return
+				}
+				results[idx] = providerSearchResult{
+					cands: normalizeCandidateProviders(cands, name),
+				}
+			}(i, names[i], p)
+		}
+		wg.Wait()
+	}
+
 	var (
 		all       []ProviderCandidate
 		firstErr  error
 		succeeded int
 	)
-	for i, p := range providers {
-		cands, err := p.Search(ctx, req)
-		if err != nil {
+	for _, res := range results {
+		if res.err != nil {
 			if firstErr == nil {
-				firstErr = err
+				firstErr = res.err
 			}
 			continue
 		}
 		succeeded++
-		all = append(all, normalizeCandidateProviders(cands, names[i])...)
+		all = append(all, res.cands...)
 	}
 	if succeeded == 0 && firstErr != nil {
 		return nil, firstErr
@@ -337,11 +423,12 @@ func (s *Service) ReidentifyItem(
 
 	providerKey := strings.ToLower(strings.TrimSpace(providerName))
 	s.mu.RLock()
-	provider, ok := s.providers[providerKey]
+	entry, ok := s.providers[providerKey]
 	s.mu.RUnlock()
-	if !ok {
+	if !ok || entry.provider == nil {
 		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: %q", ErrUnknownProvider, providerName)
 	}
+	provider := entry.provider
 
 	extID := strings.TrimSpace(externalID)
 	if extID == "" {
@@ -384,24 +471,57 @@ func (s *Service) ReidentifyItem(
 	if strings.TrimSpace(incoming.ExternalIDs[providerKey]) == "" {
 		incoming.ExternalIDs[providerKey] = extID
 	}
-	// Trust boundary: external providers must never overwrite internal catalog
-	// identity keys or inject arbitrary internal BlobStore artwork keys.
+
+	stored, err := s.persistFetchedMetadata(
+		ctx,
+		itemID,
+		fmt.Sprintf("provider %q", provider.Name()),
+		existing,
+		incoming,
+		rawArtwork,
+		unlockAll,
+		true,
+		"reidentify",
+	)
+	if err != nil {
+		return metacodec.CanonicalMetadata{}, nil, err
+	}
+	return stored.Canonical, stored.LockedFields, nil
+}
+
+func (s *Service) persistFetchedMetadata(
+	ctx context.Context,
+	itemID int64,
+	sourceLabel string,
+	existing StoredMetadata,
+	incoming metacodec.CanonicalMetadata,
+	rawArtwork map[string][]byte,
+	unlockAll bool,
+	requireExists bool,
+	deltaReason string,
+) (StoredMetadata, error) {
+	// Trust boundary: external providers and scrapers must never overwrite
+	// internal catalog identity keys or inject arbitrary internal BlobStore keys.
 	incoming.CanonicalKey = ""
 	incoming.Artwork = nil
 
-	if len(rawArtwork) > 0 && !artworkLocked {
-		slots := sortedMapKeys(rawArtwork)
-		for _, slot := range slots {
-			data := rawArtwork[slot]
-			if int64(len(data)) > maxArtworkBytes {
-				return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: provider %q artwork %q exceeds %d bytes", provider.Name(), slot, maxArtworkBytes)
-			}
-			if _, err := DetectImageFormat(data); err != nil {
-				return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: provider %q artwork %q: %w", provider.Name(), slot, err)
-			}
+	// Validate every artwork payload before committing any blob so malformed or
+	// spoofed artwork fails atomically without leaving orphaned blobs.
+	slots := sortedMapKeys(rawArtwork)
+	for _, slot := range slots {
+		data := rawArtwork[slot]
+		if int64(len(data)) > maxArtworkBytes {
+			return StoredMetadata{}, fmt.Errorf("metadata: %s artwork %q exceeds %d bytes", sourceLabel, slot, maxArtworkBytes)
 		}
+		if _, err := DetectImageFormat(data); err != nil {
+			return StoredMetadata{}, fmt.Errorf("metadata: %s artwork %q: %w", sourceLabel, slot, err)
+		}
+	}
+
+	artworkLocked := !unlockAll && isFieldLocked(existing.LockedFields, "artwork")
+	if len(slots) > 0 && !artworkLocked {
 		if s.blobs == nil {
-			return metacodec.CanonicalMetadata{}, nil, errors.New("metadata: nil blob store")
+			return StoredMetadata{}, errors.New("metadata: nil blob store")
 		}
 		incoming.Artwork = make(map[string]string, len(slots))
 		for _, slot := range slots {
@@ -411,7 +531,7 @@ func (s *Service) ReidentifyItem(
 			}
 			blobKey, _, err := s.blobs.Put(ctx, bytes.NewReader(rawArtwork[slot]))
 			if err != nil {
-				return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: store provider artwork %q: %w", normSlot, err)
+				return StoredMetadata{}, fmt.Errorf("metadata: store %s artwork %q: %w", sourceLabel, normSlot, err)
 			}
 			incoming.Artwork[normSlot] = blobKey
 		}
@@ -419,11 +539,11 @@ func (s *Service) ReidentifyItem(
 
 	prepared, err := prepareCanonicalDoc(incoming)
 	if err != nil {
-		return metacodec.CanonicalMetadata{}, nil, err
+		return StoredMetadata{}, err
 	}
 
 	stored, err := s.repo.Update(ctx, itemID, func(latest StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
-		if !exists {
+		if requireExists && !exists {
 			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}
 		locks := latest.LockedFields
@@ -434,11 +554,11 @@ func (s *Service) ReidentifyItem(
 		return merged, locks, nil
 	})
 	if err != nil {
-		return metacodec.CanonicalMetadata{}, nil, err
+		return StoredMetadata{}, err
 	}
 
-	s.publishDelta(ctx, stored, "reidentify")
-	return stored.Canonical, stored.LockedFields, nil
+	s.publishDelta(ctx, stored, deltaReason)
+	return stored, nil
 }
 
 func normalizeCandidateProviders(cands []ProviderCandidate, defaultProvider string) []ProviderCandidate {
@@ -1128,11 +1248,12 @@ func (s *Service) RunScraper(
 
 	key := strings.ToLower(strings.TrimSpace(scraperName))
 	s.mu.RLock()
-	scraper, ok := s.scrapers[key]
+	entry, ok := s.providers[key]
 	s.mu.RUnlock()
-	if !ok {
+	if !ok || entry.scraper == nil {
 		return StoredMetadata{}, fmt.Errorf("%w: %q", ErrUnknownScraper, scraperName)
 	}
+	scraper := entry.scraper
 
 	existing, err := s.loadOrEmpty(ctx, itemID)
 	if err != nil {
@@ -1186,54 +1307,17 @@ func (s *Service) RunScraper(
 		return StoredMetadata{}, fmt.Errorf("metadata: scraper %q: %w", scraper.Name(), err)
 	}
 
-	// Validate every artwork payload before committing any blob so malformed or
-	// spoofed artwork fails atomically without leaving orphaned blobs.
-	slots := sortedMapKeys(rawArtwork)
-	for _, slot := range slots {
-		data := rawArtwork[slot]
-		if int64(len(data)) > maxArtworkBytes {
-			return StoredMetadata{}, fmt.Errorf("metadata: scraper %q artwork %q exceeds %d bytes", scraper.Name(), slot, maxArtworkBytes)
-		}
-		if _, err := DetectImageFormat(data); err != nil {
-			return StoredMetadata{}, fmt.Errorf("metadata: scraper %q artwork %q: %w", scraper.Name(), slot, err)
-		}
-	}
-
-	if len(slots) > 0 && !isFieldLocked(existing.LockedFields, "artwork") {
-		if s.blobs == nil {
-			return StoredMetadata{}, errors.New("metadata: nil blob store")
-		}
-		if incoming.Artwork == nil {
-			incoming.Artwork = make(map[string]string, len(slots))
-		}
-		for _, slot := range slots {
-			normSlot := strings.ToLower(strings.TrimSpace(slot))
-			if normSlot == "" {
-				continue
-			}
-			blobKey, _, err := s.blobs.Put(ctx, bytes.NewReader(rawArtwork[slot]))
-			if err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: store scraper artwork %q: %w", normSlot, err)
-			}
-			incoming.Artwork[normSlot] = blobKey
-		}
-	}
-
-	prepared, err := prepareCanonicalDoc(incoming)
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-
-	stored, err := s.repo.Update(ctx, itemID, func(latest StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
-		merged := metacodec.ApplyWithLocks(latest.Canonical, prepared, latest.LockedFields)
-		return merged, latest.LockedFields, nil
-	})
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-
-	s.publishDelta(ctx, stored, "scrape")
-	return stored, nil
+	return s.persistFetchedMetadata(
+		ctx,
+		itemID,
+		fmt.Sprintf("scraper %q", scraper.Name()),
+		existing,
+		incoming,
+		rawArtwork,
+		false,
+		false,
+		"scrape",
+	)
 }
 
 // DetectImageFormat validates magic bytes and returns "jpeg", "png", or "webp".

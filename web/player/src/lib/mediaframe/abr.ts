@@ -7,6 +7,16 @@ export interface AbrControllerConfig {
   readonly safeUpgradeBufferSec?: number;
   readonly downgradeSafetyFactor?: number;
   readonly upgradeSafetyFactor?: number;
+  readonly minSampleMs?: number;
+}
+
+export interface AbrSampleOptions {
+  /**
+   * True when the transfer was served from warm cache (MediaFrameFlag.Cached)
+   * or unthrottled remux I/O. False when paced by a cold real-time server
+   * encoder whose elapsed wall-clock time does not reflect network bandwidth.
+   */
+  readonly cached?: boolean;
 }
 
 /**
@@ -21,6 +31,7 @@ export class ThroughputAbrController {
   private readonly safeUpgradeBufferSec: number;
   private readonly downgradeSafetyFactor: number;
   private readonly upgradeSafetyFactor: number;
+  private readonly minSampleMs: number;
 
   private ewmaBps = 0;
   private samples = 0;
@@ -34,12 +45,26 @@ export class ThroughputAbrController {
     this.safeUpgradeBufferSec = cfg.safeUpgradeBufferSec ?? 10;
     this.downgradeSafetyFactor = cfg.downgradeSafetyFactor ?? 0.85;
     this.upgradeSafetyFactor = cfg.upgradeSafetyFactor ?? 1.35;
+    this.minSampleMs = cfg.minSampleMs ?? 25;
   }
 
-  recordSample(bytes: number, elapsedMs: number): void {
-    if (bytes < 4096 || elapsedMs <= 0) return;
+  recordSample(bytes: number, elapsedMs: number, opts?: AbrSampleOptions): void {
+    if (bytes < 4096 || elapsedMs < this.minSampleMs) return;
     const instantBps = (bytes * 8 * 1000) / elapsedMs;
     if (!Number.isFinite(instantBps) || instantBps <= 0) return;
+
+    const cached = opts?.cached ?? true;
+    if (!cached) {
+      // Cold server-side transcodes are paced by the encoder, not the client's
+      // network link. Never seed or drag EWMA downward from encoder pacing;
+      // only allow upward updates when even the cold rate beats our estimate.
+      if (this.samples > 0 && instantBps > this.ewmaBps) {
+        this.ewmaBps = this.alpha * instantBps + (1 - this.alpha) * this.ewmaBps;
+        this.samples += 1;
+      }
+      return;
+    }
+
     if (this.samples === 0) {
       this.ewmaBps = instantBps;
     } else {

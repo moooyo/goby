@@ -156,6 +156,45 @@ func TestEventsWebSocketAuthAndOrigin(t *testing.T) {
 	if pong.Type != apiv1.EventTypePong {
 		t.Fatalf("pong event = %+v, want type=pong", pong)
 	}
+
+	// 5. Trusted proxy X-Forwarded-Proto enforcement:
+	//    - Untrusted peer cannot spoof X-Forwarded-Proto: https to satisfy https Origin on plain HTTP.
+	//    - Trusted proxy honoring X-Forwarded-Proto: https rejects http Origin and accepts https Origin.
+	env.handler.SetTrustedProxies([]string{"127.0.0.1/32"})
+	reqUntrusted := httptest.NewRequest(http.MethodGet, "/api/v1/events?access_token="+aliceToken, nil)
+	reqUntrusted.RemoteAddr = "203.0.113.44:9999"
+	reqUntrusted.Host = "media.example.com"
+	reqUntrusted.Header.Set("X-Forwarded-Proto", "https")
+	reqUntrusted.Header.Set("Origin", "https://media.example.com")
+	recUntrusted := httptest.NewRecorder()
+	env.mux.ServeHTTP(recUntrusted, reqUntrusted)
+	if recUntrusted.Code != http.StatusForbidden {
+		t.Fatalf("untrusted X-Forwarded-Proto status = %d, want 403", recUntrusted.Code)
+	}
+
+	reqTrustedCrossScheme := httptest.NewRequest(http.MethodGet, "/api/v1/events?access_token="+aliceToken, nil)
+	reqTrustedCrossScheme.RemoteAddr = "127.0.0.1:54321"
+	reqTrustedCrossScheme.Host = "media.example.com"
+	reqTrustedCrossScheme.Header.Set("X-Forwarded-Proto", "https")
+	reqTrustedCrossScheme.Header.Set("Origin", "http://media.example.com")
+	recTrustedCrossScheme := httptest.NewRecorder()
+	env.mux.ServeHTTP(recTrustedCrossScheme, reqTrustedCrossScheme)
+	if recTrustedCrossScheme.Code != http.StatusForbidden {
+		t.Fatalf("trusted proxy cross-scheme status = %d, want 403", recTrustedCrossScheme.Code)
+	}
+
+	// Trusted proxy dial over loopback with X-Forwarded-Proto: https + matching https Origin succeeds.
+	httpsOrigin := "https" + strings.TrimPrefix(srv.URL, "http")
+	connProxy, _, err := websocket.Dial(ctx, wsURL+"?access_token="+aliceToken, &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Origin":            []string{httpsOrigin},
+			"X-Forwarded-Proto": []string{"https"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("trusted proxy https origin dial failed: %v", err)
+	}
+	_ = connProxy.Close(websocket.StatusNormalClosure, "")
 }
 
 func TestEventsWebSocketRBACPlaystateAndRevocation(t *testing.T) {

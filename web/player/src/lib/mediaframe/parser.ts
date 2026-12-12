@@ -117,59 +117,131 @@ export function decodeErrorPayload(payload: Uint8Array): MediaFrameErrorPayload 
   };
 }
 
+const INITIAL_RING_CAPACITY = 64 * 1024;
+const MAX_RETAINED_RING_CAPACITY = 4 * 1024 * 1024;
+
 /**
  * Incremental streaming parser for application/vnd.goby.mediaframe.v1 byte chunks.
- * Handles arbitrary chunk boundaries with minimal copying.
+ * Uses an amortized O(1) compacting backing buffer so multi-megabyte 4K parts
+ * split across arbitrary network chunks never trigger O(N^2) re-allocations.
  */
 export class MediaFrameParser {
-  private pending: Uint8Array = new Uint8Array(0);
+  private buf: Uint8Array = new Uint8Array(0);
+  private readPos = 0;
+  private writePos = 0;
   private currentHeader: MediaFrameHeader | null = null;
+
+  get pendingBytes(): number {
+    return this.writePos - this.readPos;
+  }
 
   push(chunk: Uint8Array): MediaFrame[] {
     if (chunk.byteLength === 0) return [];
-    let buf: Uint8Array;
-    if (this.pending.byteLength === 0) {
-      buf = chunk;
-    } else {
-      buf = new Uint8Array(this.pending.byteLength + chunk.byteLength);
-      buf.set(this.pending, 0);
-      buf.set(chunk, this.pending.byteLength);
-    }
 
     const frames: MediaFrame[] = [];
-    let pos = 0;
 
-    while (pos < buf.byteLength) {
-      if (this.currentHeader === null) {
-        if (buf.byteLength - pos < MEDIAFRAME_HEADER_SIZE) {
+    // Fast path: no buffered unread bytes — parse complete frames directly from chunk
+    // and only copy any trailing partial frame into the reusable backing buffer.
+    if (this.readPos === this.writePos) {
+      let pos = 0;
+      while (pos < chunk.byteLength) {
+        if (this.currentHeader === null) {
+          if (chunk.byteLength - pos < MEDIAFRAME_HEADER_SIZE) {
+            break;
+          }
+          this.currentHeader = decodeHeader(chunk, pos);
+          pos += MEDIAFRAME_HEADER_SIZE;
+        }
+
+        const need = this.currentHeader.payloadLen;
+        if (chunk.byteLength - pos < need) {
           break;
         }
-        this.currentHeader = decodeHeader(buf, pos);
-        pos += MEDIAFRAME_HEADER_SIZE;
+
+        // Slice produces a standalone Uint8Array (byteOffset === 0) ready for appendBuffer.
+        const payload = need === 0 ? new Uint8Array(0) : chunk.slice(pos, pos + need);
+        pos += need;
+        frames.push({ header: this.currentHeader, payload });
+        this.currentHeader = null;
+      }
+
+      if (pos < chunk.byteLength) {
+        this.appendToBuffer(chunk.subarray(pos));
+      }
+      return frames;
+    }
+
+    // Buffered path: append incoming chunk into the compacting backing buffer.
+    this.appendToBuffer(chunk);
+
+    while (this.readPos < this.writePos) {
+      if (this.currentHeader === null) {
+        if (this.writePos - this.readPos < MEDIAFRAME_HEADER_SIZE) {
+          break;
+        }
+        this.currentHeader = decodeHeader(this.buf, this.readPos);
+        this.readPos += MEDIAFRAME_HEADER_SIZE;
       }
 
       const need = this.currentHeader.payloadLen;
-      if (buf.byteLength - pos < need) {
+      if (this.writePos - this.readPos < need) {
         break;
       }
 
-      // Slice copies into a tight standalone ArrayBuffer suitable for SourceBuffer.appendBuffer.
-      const payload = need === 0 ? new Uint8Array(0) : buf.slice(pos, pos + need);
-      pos += need;
+      // Slice produces a standalone Uint8Array (byteOffset === 0) ready for appendBuffer.
+      const payload =
+        need === 0 ? new Uint8Array(0) : this.buf.slice(this.readPos, this.readPos + need);
+      this.readPos += need;
       frames.push({ header: this.currentHeader, payload });
       this.currentHeader = null;
     }
 
-    if (pos < buf.byteLength) {
-      this.pending = buf.slice(pos);
-    } else {
-      this.pending = new Uint8Array(0);
+    if (this.readPos === this.writePos) {
+      this.readPos = 0;
+      this.writePos = 0;
     }
     return frames;
   }
 
   reset(): void {
-    this.pending = new Uint8Array(0);
+    this.readPos = 0;
+    this.writePos = 0;
     this.currentHeader = null;
+    if (this.buf.byteLength > MAX_RETAINED_RING_CAPACITY) {
+      this.buf = new Uint8Array(0);
+    }
+  }
+
+  private appendToBuffer(data: Uint8Array): void {
+    const addLen = data.byteLength;
+    if (addLen === 0) return;
+
+    const unread = this.writePos - this.readPos;
+    const tailSpace = this.buf.byteLength - this.writePos;
+    if (tailSpace < addLen) {
+      const needed = unread + addLen;
+      if (needed <= this.buf.byteLength) {
+        if (unread > 0 && this.readPos > 0) {
+          this.buf.copyWithin(0, this.readPos, this.writePos);
+        }
+        this.readPos = 0;
+        this.writePos = unread;
+      } else {
+        let nextCap = this.buf.byteLength > 0 ? this.buf.byteLength : INITIAL_RING_CAPACITY;
+        while (nextCap < needed) {
+          nextCap *= 2;
+        }
+        const nextBuf = new Uint8Array(nextCap);
+        if (unread > 0) {
+          nextBuf.set(this.buf.subarray(this.readPos, this.writePos), 0);
+        }
+        this.buf = nextBuf;
+        this.readPos = 0;
+        this.writePos = unread;
+      }
+    }
+
+    this.buf.set(data, this.writePos);
+    this.writePos += addLen;
   }
 }

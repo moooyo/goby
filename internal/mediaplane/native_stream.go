@@ -22,11 +22,13 @@ var nativeStreamHeartbeatInterval = time.Second
 
 // NativeStreamOptions configures a GET /media/v1/assets/{assetId}/stream request.
 type NativeStreamOptions struct {
-	Tier    string // "remux" | "hybrid" | "transcode"
-	Track   string // "video" | "audio" | "audio0" .. "audioN"
-	Profile string // transcode/hybrid profile token
-	FromMS  int64  // requested start position in milliseconds
-	Epoch   uint32 // monotonic client seek generation stamped into every frame
+	Tier     string // "remux" | "hybrid" | "transcode"
+	Track    string // "video" | "audio" | "audio0" .. "audioN"
+	Profile  string // transcode/hybrid profile token
+	FromMS   int64  // requested start position in milliseconds
+	Epoch    uint32 // monotonic client seek generation stamped into every frame
+	MaxSegs  int    // 0 = unbounded to EOF; >0 = stream at most MaxSegs segments starting at startSeg
+	SkipInit bool   // when true, omit TypeInit frame (client SourceBuffer already initialized)
 }
 
 func (s *Service) handleNativeStream(w http.ResponseWriter, r *http.Request) {
@@ -67,13 +69,36 @@ func (s *Service) handleNativeStream(w http.ResponseWriter, r *http.Request) {
 		}
 		epoch = uint32(v)
 	}
+	var maxSegs int
+	if raw := strings.TrimSpace(q.Get("max_segs")); raw != "" {
+		v, perr := strconv.Atoi(raw)
+		if perr != nil || v < 0 {
+			writeError(w, ErrInvalidRequest)
+			return
+		}
+		maxSegs = v
+	}
+	var skipInit bool
+	if raw := strings.ToLower(strings.TrimSpace(q.Get("skip_init"))); raw != "" {
+		switch raw {
+		case "1", "true":
+			skipInit = true
+		case "0", "false":
+			skipInit = false
+		default:
+			writeError(w, ErrInvalidRequest)
+			return
+		}
+	}
 
 	opts := NativeStreamOptions{
-		Tier:    tier,
-		Track:   track,
-		Profile: profile,
-		FromMS:  fromMS,
-		Epoch:   epoch,
+		Tier:     tier,
+		Track:    track,
+		Profile:  profile,
+		FromMS:   fromMS,
+		Epoch:    epoch,
+		MaxSegs:  maxSegs,
+		SkipInit: skipInit,
 	}
 	if err := s.ServeNativeStream(withRequestClaims(r.Context(), claims), w, r, claims, assetID, opts); err != nil {
 		writeError(w, err)
@@ -92,6 +117,9 @@ func (s *Service) ServeNativeStream(
 	assetID int64,
 	opts NativeStreamOptions,
 ) error {
+	if opts.MaxSegs < 0 {
+		return ErrInvalidRequest
+	}
 	switch opts.Tier {
 	case "remux":
 		return s.serveNativeRemuxStream(ctx, w, claims, assetID, opts)
@@ -264,9 +292,17 @@ func (s *Service) serveNativeRemuxStream(
 	}
 
 	startLocal := findRemuxStartSegment(segments, win.startMS+opts.FromMS)
-	initData, err := s.loadRemuxInitBytes(ctx, asset, cached, isVideo, audioPos, canonicalTrack)
-	if err != nil {
-		return err
+	endLocal := len(segments)
+	if opts.MaxSegs > 0 && startLocal+opts.MaxSegs < endLocal {
+		endLocal = startLocal + opts.MaxSegs
+	}
+
+	var initData []byte
+	if !opts.SkipInit {
+		initData, err = s.loadRemuxInitBytes(ctx, asset, cached, isVideo, audioPos, canonicalTrack)
+		if err != nil {
+			return err
+		}
 	}
 
 	trackFlag := mediaframe.FlagAudio
@@ -275,20 +311,22 @@ func (s *Service) serveNativeRemuxStream(
 	}
 
 	fw, flusher := startNativeStreamHeaders(w)
-	if err := fw.WriteFrame(mediaframe.Header{
-		Type:        mediaframe.TypeInit,
-		Flags:       trackFlag,
-		StreamEpoch: opts.Epoch,
-		SegIndex:    mediaframe.NoSegment,
-		PartIndex:   mediaframe.NoPart,
-	}, initData); err != nil {
-		return nil
-	}
-	if flusher != nil {
-		flusher.Flush()
+	if !opts.SkipInit {
+		if err := fw.WriteFrame(mediaframe.Header{
+			Type:        mediaframe.TypeInit,
+			Flags:       trackFlag,
+			StreamEpoch: opts.Epoch,
+			SegIndex:    mediaframe.NoSegment,
+			PartIndex:   mediaframe.NoPart,
+		}, initData); err != nil {
+			return nil
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
 	}
 
-	for localIdx := startLocal; localIdx < len(segments); localIdx++ {
+	for localIdx := startLocal; localIdx < endLocal; localIdx++ {
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -352,9 +390,13 @@ func (s *Service) serveNativeRemuxStream(
 		}
 	}
 
+	eosFlags := trackFlag
+	if endLocal >= len(segments) {
+		eosFlags |= mediaframe.FlagFinalPart
+	}
 	_ = fw.WriteFrame(mediaframe.Header{
 		Type:        mediaframe.TypeEOS,
-		Flags:       trackFlag | mediaframe.FlagFinalPart,
+		Flags:       eosFlags,
 		StreamEpoch: opts.Epoch,
 		SegIndex:    mediaframe.NoSegment,
 		PartIndex:   mediaframe.NoPart,
@@ -442,6 +484,10 @@ func (s *Service) serveNativeHybridAudioStream(
 		return ErrInvalidSegment
 	}
 	startLocal := findRemuxStartSegment(segments, win.startMS+opts.FromMS)
+	endLocal := len(segments)
+	if opts.MaxSegs > 0 && startLocal+opts.MaxSegs < endLocal {
+		endLocal = startLocal + opts.MaxSegs
+	}
 
 	var specPtr *TranscodeSpec
 	if spec, ok := s.LookupTranscodeSpec(opts.Profile); ok {
@@ -491,37 +537,39 @@ func (s *Service) serveNativeHybridAudioStream(
 	}
 
 	fw, flusher := startNativeStreamHeaders(w)
-	initBytes, err := fetchInitWithHeartbeats(ctx, fw, flusher, opts.Epoch, mediaframe.FlagAudio, func(fetchCtx context.Context) ([]byte, error) {
-		return fetchSeg(-1)
-	})
-	if err != nil {
-		if ctx.Err() != nil {
+	if !opts.SkipInit {
+		initBytes, err := fetchInitWithHeartbeats(ctx, fw, flusher, opts.Epoch, mediaframe.FlagAudio, func(fetchCtx context.Context) ([]byte, error) {
+			return fetchSeg(-1)
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			_ = fw.WriteError(opts.Epoch, mediaframe.ErrorPayload{
+				Code:      nativeStreamErrorCode(err, "hybrid_audio_init_failed"),
+				Message:   err.Error(),
+				Retryable: true,
+			})
+			if flusher != nil {
+				flusher.Flush()
+			}
 			return nil
 		}
-		_ = fw.WriteError(opts.Epoch, mediaframe.ErrorPayload{
-			Code:      nativeStreamErrorCode(err, "hybrid_audio_init_failed"),
-			Message:   err.Error(),
-			Retryable: true,
-		})
+		if err := fw.WriteFrame(mediaframe.Header{
+			Type:        mediaframe.TypeInit,
+			Flags:       mediaframe.FlagAudio,
+			StreamEpoch: opts.Epoch,
+			SegIndex:    mediaframe.NoSegment,
+			PartIndex:   mediaframe.NoPart,
+		}, initBytes); err != nil {
+			return nil
+		}
 		if flusher != nil {
 			flusher.Flush()
 		}
-		return nil
-	}
-	if err := fw.WriteFrame(mediaframe.Header{
-		Type:        mediaframe.TypeInit,
-		Flags:       mediaframe.FlagAudio,
-		StreamEpoch: opts.Epoch,
-		SegIndex:    mediaframe.NoSegment,
-		PartIndex:   mediaframe.NoPart,
-	}, initBytes); err != nil {
-		return nil
-	}
-	if flusher != nil {
-		flusher.Flush()
 	}
 
-	for localIdx := startLocal; localIdx < len(segments); localIdx++ {
+	for localIdx := startLocal; localIdx < endLocal; localIdx++ {
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -548,9 +596,13 @@ func (s *Service) serveNativeHybridAudioStream(
 		}
 	}
 
+	eosFlags := mediaframe.FlagAudio
+	if endLocal >= len(segments) {
+		eosFlags |= mediaframe.FlagFinalPart
+	}
 	_ = fw.WriteFrame(mediaframe.Header{
 		Type:        mediaframe.TypeEOS,
-		Flags:       mediaframe.FlagAudio | mediaframe.FlagFinalPart,
+		Flags:       eosFlags,
 		StreamEpoch: opts.Epoch,
 		SegIndex:    mediaframe.NoSegment,
 		PartIndex:   mediaframe.NoPart,
@@ -607,6 +659,10 @@ func (s *Service) serveNativeTranscodeStream(
 	if startSeg >= totalSegs {
 		startSeg = totalSegs - 1
 	}
+	endSeg := totalSegs
+	if opts.MaxSegs > 0 && startSeg+opts.MaxSegs < endSeg {
+		endSeg = startSeg + opts.MaxSegs
+	}
 
 	var specPtr *TranscodeSpec
 	if ts, ok := s.LookupTranscodeSpec(opts.Profile); ok {
@@ -657,9 +713,13 @@ func (s *Service) serveNativeTranscodeStream(
 		return s.buildTranscodeVideoRequest(ctx, asset, backend, claims, opts.Profile, trackKey, segIdx, startMS, durMS)
 	}
 
-	_, firstDurMS, serr := s.gridSlotBounds(win.durationMS, -1)
-	if serr != nil {
-		return serr
+	var firstDurMS int64
+	if !opts.SkipInit {
+		var serr error
+		_, firstDurMS, serr = s.gridSlotBounds(win.durationMS, -1)
+		if serr != nil {
+			return serr
+		}
 	}
 
 	mfProg, hasMF := s.transcoder.(MediaFrameTranscodeProvider)
@@ -667,62 +727,67 @@ func (s *Service) serveNativeTranscodeStream(
 	cacher, hasCacher := s.transcoder.(segmentCachingTranscoder)
 	shouldPutCache := s.segments != nil && (!hasCacher || !cacher.CachesSegments())
 
-	// Fast RAM lookup for init.mp4 before flushing HTTP 200 headers.
-	initKey := segcache.SegmentKey{
-		AssetID:       asset.AssetID,
-		MediaRevision: asset.MediaRevision,
-		ProfileHash:   opts.Profile,
-		Track:         trackKey,
-		Index:         -1,
-	}
+	var initKey segcache.SegmentKey
 	var initBytes []byte
-	if s.segments != nil {
-		if data, herr := s.segments.Get(ctx, initKey); herr == nil {
-			initBytes = data
+	if !opts.SkipInit {
+		// Fast RAM lookup for init.mp4 before flushing HTTP 200 headers.
+		initKey = segcache.SegmentKey{
+			AssetID:       asset.AssetID,
+			MediaRevision: asset.MediaRevision,
+			ProfileHash:   opts.Profile,
+			Track:         trackKey,
+			Index:         -1,
+		}
+		if s.segments != nil {
+			if data, herr := s.segments.Get(ctx, initKey); herr == nil {
+				initBytes = data
+			}
 		}
 	}
 
 	// Flush HTTP 200 headers immediately after all auth/asset/grid checks pass,
 	// emitting periodic TypeHeartbeat frames if cold init.mp4 generation takes >1s.
 	fw, flusher := startNativeStreamHeaders(w)
-	if len(initBytes) == 0 {
-		data, terr := fetchInitWithHeartbeats(ctx, fw, flusher, opts.Epoch, trackFlag, func(fetchCtx context.Context) ([]byte, error) {
-			return s.transcoder.EnsureSegment(fetchCtx, buildReq(-1, win.startMS, firstDurMS))
-		})
-		if terr != nil {
-			if ctx.Err() != nil {
+	if !opts.SkipInit {
+		if len(initBytes) == 0 {
+			data, terr := fetchInitWithHeartbeats(ctx, fw, flusher, opts.Epoch, trackFlag, func(fetchCtx context.Context) ([]byte, error) {
+				return s.transcoder.EnsureSegment(fetchCtx, buildReq(-1, win.startMS, firstDurMS))
+			})
+			if terr != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				_ = fw.WriteError(opts.Epoch, mediaframe.ErrorPayload{
+					Code:      nativeStreamErrorCode(terr, "init_failed"),
+					Message:   terr.Error(),
+					Retryable: true,
+				})
+				if flusher != nil {
+					flusher.Flush()
+				}
 				return nil
 			}
-			_ = fw.WriteError(opts.Epoch, mediaframe.ErrorPayload{
-				Code:      nativeStreamErrorCode(terr, "init_failed"),
-				Message:   terr.Error(),
-				Retryable: true,
-			})
-			if flusher != nil {
-				flusher.Flush()
+			initBytes = data
+			if shouldPutCache {
+				_ = s.segments.Put(ctx, initKey, data)
 			}
+		}
+
+		if err := fw.WriteFrame(mediaframe.Header{
+			Type:        mediaframe.TypeInit,
+			Flags:       trackFlag,
+			StreamEpoch: opts.Epoch,
+			SegIndex:    mediaframe.NoSegment,
+			PartIndex:   mediaframe.NoPart,
+		}, initBytes); err != nil {
 			return nil
 		}
-		initBytes = data
-		if shouldPutCache {
-			_ = s.segments.Put(ctx, initKey, data)
+		if flusher != nil {
+			flusher.Flush()
 		}
 	}
 
-	if err := fw.WriteFrame(mediaframe.Header{
-		Type:        mediaframe.TypeInit,
-		Flags:       trackFlag,
-		StreamEpoch: opts.Epoch,
-		SegIndex:    mediaframe.NoSegment,
-		PartIndex:   mediaframe.NoPart,
-	}, initBytes); err != nil {
-		return nil
-	}
-	if flusher != nil {
-		flusher.Flush()
-	}
-
-	for segIdx := startSeg; segIdx < totalSegs; segIdx++ {
+	for segIdx := startSeg; segIdx < endSeg; segIdx++ {
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -957,9 +1022,13 @@ func (s *Service) serveNativeTranscodeStream(
 		}
 	}
 
+	eosFlags := trackFlag
+	if endSeg >= totalSegs {
+		eosFlags |= mediaframe.FlagFinalPart
+	}
 	_ = fw.WriteFrame(mediaframe.Header{
 		Type:        mediaframe.TypeEOS,
-		Flags:       trackFlag | mediaframe.FlagFinalPart,
+		Flags:       eosFlags,
 		StreamEpoch: opts.Epoch,
 		SegIndex:    mediaframe.NoSegment,
 		PartIndex:   mediaframe.NoPart,

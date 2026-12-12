@@ -110,22 +110,30 @@ type SubtitleProvider interface {
 // HTTPProviderConfig configures an out-of-process HTTP/JSON provider speaking
 // Goby's /v1/search, /v1/metadata, and /v1/subtitles/search protocol.
 type HTTPProviderConfig struct {
-	Name          string
-	BaseURL       string
-	Token         string
-	Timeout       time.Duration
-	HTTPClient    *http.Client
-	AllowLoopback bool
+	Name                    string
+	BaseURL                 string
+	Token                   string
+	Timeout                 time.Duration
+	HTTPClient              *http.Client
+	AllowLoopback           bool
+	MaxRetries              int           // 0 defaults to 2 transient retries; negative disables retries
+	RetryBaseDelay          time.Duration // 0 defaults to 100ms
+	BreakerFailureThreshold int           // 0 defaults to 5 consecutive transient failures
+	BreakerCooldown         time.Duration // 0 defaults to 30s
 }
 
 // HTTPProvider invokes an out-of-process metadata and subtitle provider over
-// pure Go stdlib net/http with strict SSRF dialing, scheme, timeout, and 2 MiB JSON body caps.
+// pure Go stdlib net/http with strict SSRF dialing, scheme, timeout, circuit
+// breaker, bounded transient retry, and 2 MiB JSON body caps.
 type HTTPProvider struct {
-	name    string
-	baseURL string
-	token   string
-	client  *http.Client
-	netOpts netguard.Options
+	name           string
+	baseURL        string
+	token          string
+	client         *http.Client
+	netOpts        netguard.Options
+	breaker        *circuitBreaker
+	maxRetries     int
+	retryBaseDelay time.Duration
 }
 
 var (
@@ -170,12 +178,26 @@ func NewHTTPProvider(cfg HTTPProviderConfig) (*HTTPProvider, error) {
 		client = &cp
 	}
 
+	maxRetries := cfg.MaxRetries
+	if maxRetries == 0 {
+		maxRetries = defaultTransientMaxRetries
+	} else if maxRetries < 0 {
+		maxRetries = 0
+	}
+	retryBaseDelay := cfg.RetryBaseDelay
+	if retryBaseDelay <= 0 {
+		retryBaseDelay = defaultTransientRetryBaseDelay
+	}
+
 	return &HTTPProvider{
-		name:    name,
-		baseURL: baseURL,
-		token:   token,
-		client:  client,
-		netOpts: netOpts,
+		name:           name,
+		baseURL:        baseURL,
+		token:          token,
+		client:         client,
+		netOpts:        netOpts,
+		breaker:        newCircuitBreaker(cfg.BreakerFailureThreshold, cfg.BreakerCooldown, nil),
+		maxRetries:     maxRetries,
+		retryBaseDelay: retryBaseDelay,
 	}, nil
 }
 
@@ -352,53 +374,134 @@ func (p *HTTPProvider) SearchSubtitles(ctx context.Context, req ProviderSubtitle
 }
 
 func (p *HTTPProvider) doPostJSON(ctx context.Context, endpoint string, reqBody any, dst any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := p.breaker.Allow(); err != nil {
+		return fmt.Errorf("metadata: provider %q %s: %w", p.name, endpoint, err)
+	}
+	recorded := false
+	defer func() {
+		if !recorded {
+			p.breaker.ReleaseProbe()
+		}
+	}()
+
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
 		return fmt.Errorf("metadata: provider %q %s: encode request: %w", p.name, endpoint, err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return p.sanitizeError(endpoint, err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
-	if p.token != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+p.token)
-	}
+	for attempt := 0; ; attempt++ {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return p.sanitizeError(endpoint, err)
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "application/json")
+		if p.token != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+p.token)
+		}
 
-	resp, err := p.client.Do(httpReq)
-	if err != nil {
-		return p.sanitizeError(endpoint, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
+		resp, err := p.client.Do(httpReq)
+		if err != nil {
+			if !isTransientTransportError(err) {
+				return p.sanitizeError(endpoint, err)
+			}
+			if ctx.Err() == nil && attempt < p.maxRetries {
+				if sleepErr := sleepContext(ctx, jitteredBackoff(p.retryBaseDelay, attempt)); sleepErr != nil {
+					if errors.Is(sleepErr, context.DeadlineExceeded) {
+						p.breaker.RecordFailure()
+						recorded = true
+					}
+					return sleepErr
+				}
+				continue
+			}
+			p.breaker.RecordFailure()
+			recorded = true
+			return p.sanitizeError(endpoint, err)
+		}
 
-	switch {
-	case resp.StatusCode == http.StatusNotFound:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("%w: provider %q %s returned HTTP 404", ErrNotFound, p.name, endpoint)
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("metadata: provider %q %s unauthorized (HTTP %d)", p.name, endpoint, resp.StatusCode)
-	case resp.StatusCode < 200 || resp.StatusCode >= 300:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("metadata: provider %q %s returned HTTP %d", p.name, endpoint, resp.StatusCode)
-	}
+		status := resp.StatusCode
+		if isTransientHTTPStatus(status) {
+			retryAfterHeader := resp.Header.Get("Retry-After")
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPProviderJSONBytes+1))
-	if err != nil {
-		return p.sanitizeError(endpoint, err)
+			if attempt < p.maxRetries {
+				delay := jitteredBackoff(p.retryBaseDelay, attempt)
+				if status == http.StatusTooManyRequests {
+					if ra, ok := parseRetryAfter(retryAfterHeader, time.Now(), maxTransientRetryDelay); ok {
+						delay = ra
+					}
+				}
+				if sleepErr := sleepContext(ctx, delay); sleepErr != nil {
+					if errors.Is(sleepErr, context.DeadlineExceeded) {
+						p.breaker.RecordFailure()
+						recorded = true
+					}
+					return sleepErr
+				}
+				continue
+			}
+			p.breaker.RecordFailure()
+			recorded = true
+			return fmt.Errorf("metadata: provider %q %s returned HTTP %d", p.name, endpoint, status)
+		}
+
+		if status < 200 || status >= 300 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if isDeterministicClientHTTPStatus(status) {
+				p.breaker.RecordSuccess()
+				recorded = true
+			}
+			switch status {
+			case http.StatusNotFound:
+				return fmt.Errorf("%w: provider %q %s returned HTTP 404", ErrNotFound, p.name, endpoint)
+			case http.StatusUnauthorized, http.StatusForbidden:
+				return fmt.Errorf("metadata: provider %q %s unauthorized (HTTP %d)", p.name, endpoint, status)
+			default:
+				return fmt.Errorf("metadata: provider %q %s returned HTTP %d", p.name, endpoint, status)
+			}
+		}
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPProviderJSONBytes+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			if !isTransientTransportError(readErr) {
+				return p.sanitizeError(endpoint, readErr)
+			}
+			if ctx.Err() == nil && attempt < p.maxRetries {
+				if sleepErr := sleepContext(ctx, jitteredBackoff(p.retryBaseDelay, attempt)); sleepErr != nil {
+					if errors.Is(sleepErr, context.DeadlineExceeded) {
+						p.breaker.RecordFailure()
+						recorded = true
+					}
+					return sleepErr
+				}
+				continue
+			}
+			p.breaker.RecordFailure()
+			recorded = true
+			return p.sanitizeError(endpoint, readErr)
+		}
+
+		p.breaker.RecordSuccess()
+		recorded = true
+
+		if int64(len(body)) > maxHTTPProviderJSONBytes {
+			return fmt.Errorf("%w: provider %q %s response exceeds %d byte limit", metacodec.ErrPayloadTooLarge, p.name, endpoint, maxHTTPProviderJSONBytes)
+		}
+		if len(bytes.TrimSpace(body)) == 0 {
+			return fmt.Errorf("%w: provider %q %s returned empty body", metacodec.ErrEmptyPayload, p.name, endpoint)
+		}
+		if err := json.Unmarshal(body, dst); err != nil {
+			return fmt.Errorf("metadata: provider %q %s: decode json: %w", p.name, endpoint, err)
+		}
+		return nil
 	}
-	if int64(len(body)) > maxHTTPProviderJSONBytes {
-		return fmt.Errorf("%w: provider %q %s response exceeds %d byte limit", metacodec.ErrPayloadTooLarge, p.name, endpoint, maxHTTPProviderJSONBytes)
-	}
-	if len(bytes.TrimSpace(body)) == 0 {
-		return fmt.Errorf("%w: provider %q %s returned empty body", metacodec.ErrEmptyPayload, p.name, endpoint)
-	}
-	if err := json.Unmarshal(body, dst); err != nil {
-		return fmt.Errorf("metadata: provider %q %s: decode json: %w", p.name, endpoint, err)
-	}
-	return nil
 }
 
 func sanitizeExternalHTTPURL(raw string, opts netguard.Options) string {
@@ -736,3 +839,97 @@ func scoreTMDBCandidate(title, origTitle string, year int, query string, wantYea
 		return score
 	}
 }
+
+// providerBridge is implemented by built-in scrapers (such as *TMDBScraper)
+// that expose a dedicated MetadataProvider adapter with search support.
+type providerBridge interface {
+	asMetadataProvider() MetadataProvider
+}
+
+// searchableProvider is an optional internal capability check allowing
+// SearchProviders fan-out to skip fetch-only bridged scrapers.
+type searchableProvider interface {
+	supportsSearch() bool
+}
+
+func isSearchableProvider(p MetadataProvider) bool {
+	if p == nil {
+		return false
+	}
+	if sp, ok := p.(searchableProvider); ok {
+		return sp.supportsSearch()
+	}
+	return true
+}
+
+func bridgeScraperToProvider(sc Scraper) MetadataProvider {
+	if sc == nil {
+		return nil
+	}
+	if b, ok := sc.(providerBridge); ok {
+		return b.asMetadataProvider()
+	}
+	return &scraperProviderAdapter{scraper: sc}
+}
+
+// scraperProviderAdapter bridges any generic Scraper into the unified
+// ArtworkMetadataProvider pipeline for re-identification by external ID.
+type scraperProviderAdapter struct {
+	scraper Scraper
+}
+
+var (
+	_ MetadataProvider        = (*scraperProviderAdapter)(nil)
+	_ ArtworkMetadataProvider = (*scraperProviderAdapter)(nil)
+	_ searchableProvider      = (*scraperProviderAdapter)(nil)
+)
+
+func (a *scraperProviderAdapter) Name() string {
+	if a == nil || a.scraper == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(a.scraper.Name()))
+}
+
+func (a *scraperProviderAdapter) supportsSearch() bool {
+	return false
+}
+
+func (a *scraperProviderAdapter) Search(ctx context.Context, _ ProviderSearchRequest) ([]ProviderCandidate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return []ProviderCandidate{}, nil
+}
+
+func (a *scraperProviderAdapter) Fetch(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, error) {
+	doc, _, err := a.FetchWithArtwork(ctx, req)
+	return doc, err
+}
+
+func (a *scraperProviderAdapter) FetchWithArtwork(ctx context.Context, req ProviderMetadataRequest) (metacodec.CanonicalMetadata, map[string][]byte, error) {
+	if a == nil || a.scraper == nil {
+		return metacodec.CanonicalMetadata{}, nil, errors.New("metadata: nil scraper")
+	}
+	if err := ctx.Err(); err != nil {
+		return metacodec.CanonicalMetadata{}, nil, err
+	}
+	extID := strings.TrimSpace(req.ExternalID)
+	if extID == "" {
+		return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("metadata: provider %q: external_id is required", a.Name())
+	}
+	doc, artwork, err := a.scraper.Fetch(ctx, ScrapeRequest{
+		Kind:        req.Kind,
+		Title:       req.Title,
+		ReleaseYear: req.Year,
+		Language:    req.Language,
+		ExternalIDs: map[string]string{
+			a.Name(): extID,
+		},
+	})
+	if err != nil {
+		return metacodec.CanonicalMetadata{}, nil, err
+	}
+	return doc, artwork, nil
+}
+

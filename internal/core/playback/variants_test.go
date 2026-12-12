@@ -1,0 +1,223 @@
+package playback
+
+import "testing"
+
+func TestRFC6381VideoAndAudioCodecs(t *testing.T) {
+	videoCases := []struct {
+		codec    string
+		bitDepth int
+		height   int
+		want     string
+	}{
+		{"hevc", 10, 2160, "hvc1.2.4.L150.B0"},
+		{"h265", 10, 1080, "hvc1.2.4.L120.B0"},
+		{"hevc", 8, 2160, "hvc1.1.6.L150.90"},
+		{"hevc", 8, 1080, "hvc1.1.6.L120.90"},
+		{"av1", 10, 2160, "av01.0.12M.10"},
+		{"av01", 10, 1080, "av01.0.08M.10"},
+		{"av1", 8, 2160, "av01.0.12M.08"},
+		{"av1", 8, 1080, "av01.0.04M.08"},
+		{"vp9", 10, 1080, "vp09.02.41.10"},
+		{"vp9", 8, 1080, "vp09.00.41.08"},
+		{"h264", 8, 2160, "avc1.640033"},
+		{"avc", 8, 1080, "avc1.640028"},
+	}
+	for _, tc := range videoCases {
+		if got := RFC6381VideoCodec(tc.codec, tc.bitDepth, tc.height); got != tc.want {
+			t.Errorf("RFC6381VideoCodec(%q, %d, %d) = %q, want %q", tc.codec, tc.bitDepth, tc.height, got, tc.want)
+		}
+	}
+
+	audioCases := []struct {
+		codec string
+		want  string
+	}{
+		{"opus", "opus"},
+		{"libopus", "opus"},
+		{"ac3", "ac-3"},
+		{"ac-3", "ac-3"},
+		{"eac3", "ec-3"},
+		{"ec-3", "ec-3"},
+		{"flac", "fLaC"},
+		{"aac", "mp4a.40.2"},
+		{"unknown", "mp4a.40.2"},
+	}
+	for _, tc := range audioCases {
+		if got := RFC6381AudioCodec(tc.codec); got != tc.want {
+			t.Errorf("RFC6381AudioCodec(%q) = %q, want %q", tc.codec, got, tc.want)
+		}
+	}
+}
+
+func TestBuildVideoVariantLadder(t *testing.T) {
+	desc4K := AssetDescriptor{
+		AssetID:    99,
+		BitrateBPS: 40_000_000,
+		Video: &VideoStream{
+			Index:    0,
+			Codec:    "hevc",
+			BitDepth: 10,
+			Width:    3840,
+			Height:   2160,
+		},
+	}
+
+	t.Run("remux copies source codec and bit depth", func(t *testing.T) {
+		plan := MediaPlan{
+			Tier:             TierCMAFRemux,
+			TargetVideoCodec: "copy",
+		}
+		variants := BuildVideoVariantLadder(desc4K, plan)
+		if len(variants) != 1 {
+			t.Fatalf("variants len = %d, want 1", len(variants))
+		}
+		v := variants[0]
+		if v.ID != "original" || v.Codec != "hvc1.2.4.L150.B0" || v.Width != 3840 || v.Height != 2160 {
+			t.Fatalf("unexpected remux variant: %+v", v)
+		}
+	})
+
+	t.Run("window transcode builds descending ABR ladder with per-rung codecs", func(t *testing.T) {
+		primaryProfile := EncodeVideoProfileToken(ProfileSpec{
+			Label:           "2160p-20m",
+			VideoCodec:      "hevc",
+			TargetWidth:     3840,
+			TargetHeight:    2160,
+			VideoBitrateBPS: 20_000_000,
+			TargetBitDepth:  10,
+			BurnSubtitleIdx: -1,
+		})
+		plan := MediaPlan{
+			Tier:             TierWindowTranscode,
+			ProfileHash:      primaryProfile,
+			TargetVideoCodec: "hevc",
+			TargetWidth:      3840,
+			TargetHeight:     2160,
+			TargetBitrateBPS: 20_000_000,
+			TargetBitDepth:   10,
+		}
+		variants := BuildVideoVariantLadder(desc4K, plan)
+		if len(variants) < 3 {
+			t.Fatalf("expected >= 3 variants, got %d: %+v", len(variants), variants)
+		}
+		if variants[0].Codec != "hvc1.2.4.L150.B0" || variants[0].ProfileHash != primaryProfile {
+			t.Fatalf("unexpected primary variant: %+v", variants[0])
+		}
+		for i := 1; i < len(variants); i++ {
+			if variants[i].BitrateBPS >= variants[i-1].BitrateBPS {
+				t.Fatalf("variants not strictly descending by bitrate: %+v", variants)
+			}
+			if variants[i].Height < 2160 && variants[i].Codec != "hvc1.2.4.L120.B0" {
+				t.Fatalf("sub-4K variant[%d] codec = %q, want hvc1.2.4.L120.B0", i, variants[i].Codec)
+			}
+		}
+	})
+
+	t.Run("burn-in locks ladder to primary variant only", func(t *testing.T) {
+		plan := MediaPlan{
+			Tier:             TierWindowTranscode,
+			ProfileHash:      "1080p-h264-none-1920x1080-b8000-c0-d8-tm0-an-s4",
+			SubtitleDelivery: SubtitleBurnIn,
+			TargetVideoCodec: "h264",
+			TargetWidth:      1920,
+			TargetHeight:     1080,
+			TargetBitrateBPS: 8_000_000,
+		}
+		variants := BuildVideoVariantLadder(desc4K, plan)
+		if len(variants) != 1 {
+			t.Fatalf("burn-in variants len = %d, want 1", len(variants))
+		}
+	})
+
+	t.Run("audio-only asset emits no video variants", func(t *testing.T) {
+		audioOnly := AssetDescriptor{
+			AssetID: 77,
+			AudioStreams: []AudioStream{
+				{Index: 0, Codec: "flac", Channels: 2},
+			},
+		}
+		plan := MediaPlan{
+			Tier:             TierWindowTranscode,
+			TargetVideoCodec: "h264",
+		}
+		if variants := BuildVideoVariantLadder(audioOnly, plan); len(variants) != 0 {
+			t.Fatalf("expected no video variants for audio-only asset, got %+v", variants)
+		}
+	})
+}
+
+func TestFilterCMAFAudioTracks(t *testing.T) {
+	desc := AssetDescriptor{
+		AssetID: 42,
+		AudioStreams: []AudioStream{
+			{Index: 1, Codec: "aac", Channels: 2, Language: "eng", Title: "English"},
+			{Index: 2, Codec: "opus", Channels: 2, Language: "jpn", Title: "Japanese"},
+			{Index: 3, Codec: "dts", Channels: 6, Language: "fra", Title: "French DTS"},
+			{Index: 4, Codec: "eac3", Channels: 6, Language: "spa", Title: "Spanish 5.1"},
+		},
+	}
+	client := ClientCapability{
+		AudioCodecs:      []string{"aac", "opus", "eac3"},
+		MaxAudioChannels: 2,
+	}
+
+	t.Run("remux excludes non-CMAF and over-channel tracks", func(t *testing.T) {
+		tracks := FilterCMAFAudioTracks(desc, MediaPlan{
+			Tier:             TierCMAFRemux,
+			SelectedAudioIdx: 1,
+			TargetAudioCodec: "copy",
+		}, client)
+		if len(tracks) != 2 {
+			t.Fatalf("remux tracks len = %d, want 2: %+v", len(tracks), tracks)
+		}
+		if tracks[0].Index != 1 || !tracks[0].IsDefault || tracks[0].Codec != "mp4a.40.2" {
+			t.Fatalf("track[0] = %+v", tracks[0])
+		}
+		if tracks[1].Index != 2 || tracks[1].IsDefault || tracks[1].Codec != "opus" {
+			t.Fatalf("track[1] = %+v", tracks[1])
+		}
+	})
+
+	t.Run("hybrid exposes transcoded selected track plus compatible remux siblings", func(t *testing.T) {
+		tracks := FilterCMAFAudioTracks(desc, MediaPlan{
+			Tier:             TierDemuxedHybrid,
+			ProfileHash:      "hybrid-none-aac-0x0-b0-c2-d8-tm0-a3-sn",
+			SelectedAudioIdx: 3,
+			TargetAudioCodec: "aac",
+		}, client)
+		if len(tracks) != 3 {
+			t.Fatalf("hybrid tracks len = %d, want 3: %+v", len(tracks), tracks)
+		}
+		if tracks[2].Index != 3 || tracks[2].Tier != TierDemuxedHybrid || tracks[2].Codec != "mp4a.40.2" {
+			t.Fatalf("selected hybrid track = %+v", tracks[2])
+		}
+	})
+
+	t.Run("window transcode exposes all audio tracks downmixed to TargetChannels", func(t *testing.T) {
+		tracks := FilterCMAFAudioTracks(desc, MediaPlan{
+			Tier:             TierWindowTranscode,
+			SelectedAudioIdx: 1,
+			TargetAudioCodec: "aac",
+			TargetChannels:   2,
+		}, client)
+		if len(tracks) != 4 {
+			t.Fatalf("transcode tracks len = %d, want 4", len(tracks))
+		}
+		if tracks[2].Channels != 2 || tracks[2].ProfileHash != "audio-aac-c2-a3" {
+			t.Fatalf("transcoded DTS track = %+v", tracks[2])
+		}
+	})
+
+	t.Run("SelectedAudioRFC6381Codec inherits source flac on copy", func(t *testing.T) {
+		flacDesc := AssetDescriptor{
+			AudioStreams: []AudioStream{{Index: 0, Codec: "flac", Channels: 2}},
+		}
+		got := SelectedAudioRFC6381Codec(flacDesc, MediaPlan{
+			SelectedAudioIdx: 0,
+			TargetAudioCodec: "copy",
+		})
+		if got != "fLaC" {
+			t.Fatalf("SelectedAudioRFC6381Codec = %q, want fLaC", got)
+		}
+	})
+}

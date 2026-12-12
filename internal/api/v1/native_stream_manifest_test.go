@@ -209,9 +209,23 @@ func TestRFC6381CodecStrings(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := rfc6381VideoCodec(tc.target, tc.asset, tc.bitDepth, tc.height)
+			var got string
+			if tc.target == "copy" {
+				variants := playback.BuildVideoVariantLadder(playback.BuildAssetDescriptor(tc.asset), playback.MediaPlan{
+					Tier:             playback.TierCMAFRemux,
+					TargetVideoCodec: "copy",
+					TargetBitDepth:   tc.bitDepth,
+					TargetHeight:     tc.height,
+				})
+				if len(variants) != 1 {
+					t.Fatalf("expected 1 remux variant, got %+v", variants)
+				}
+				got = variants[0].Codec
+			} else {
+				got = playback.RFC6381VideoCodec(tc.target, tc.bitDepth, tc.height)
+			}
 			if got != tc.want {
-				t.Fatalf("rfc6381VideoCodec(%q, bd=%d, h=%d) = %q, want %q", tc.target, tc.bitDepth, tc.height, got, tc.want)
+				t.Fatalf("RFC6381VideoCodec(%q, bd=%d, h=%d) = %q, want %q", tc.target, tc.bitDepth, tc.height, got, tc.want)
 			}
 		})
 	}
@@ -221,11 +235,14 @@ func TestRFC6381CodecStrings(t *testing.T) {
 			{Kind: "audio", StreamIndex: 0, Codec: "flac", Channels: 2},
 		},
 	}
-	if got := rfc6381AudioCodec("flac", flacAsset, 0); got != "fLaC" {
-		t.Fatalf("rfc6381AudioCodec(flac) = %q, want %q", got, "fLaC")
+	if got := playback.RFC6381AudioCodec("flac"); got != "fLaC" {
+		t.Fatalf("RFC6381AudioCodec(flac) = %q, want %q", got, "fLaC")
 	}
-	if got := rfc6381AudioCodec("copy", flacAsset, 0); got != "fLaC" {
-		t.Fatalf("rfc6381AudioCodec(copy from flac) = %q, want %q", got, "fLaC")
+	if got := playback.SelectedAudioRFC6381Codec(playback.BuildAssetDescriptor(flacAsset), playback.MediaPlan{
+		SelectedAudioIdx: 0,
+		TargetAudioCodec: "copy",
+	}); got != "fLaC" {
+		t.Fatalf("SelectedAudioRFC6381Codec(copy from flac) = %q, want %q", got, "fLaC")
 	}
 }
 

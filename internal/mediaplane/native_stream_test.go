@@ -595,6 +595,197 @@ func TestBuildTranscodeRequestPropagatesAuthGenAndPolicyVersion(t *testing.T) {
 	}
 }
 
+func TestNativeStreamBoundedMaxSegsAndSkipInit(t *testing.T) {
+	tmpDir := t.TempDir()
+	mp4Fixture := buildSyntheticAVMP4()
+	if err := os.WriteFile(filepath.Join(tmpDir, "movie.mp4"), mp4Fixture, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixStore, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixStore.Close() }()
+
+	segStore, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+
+	var initEnsureCalls atomic.Int32
+	var frameCalls atomic.Int32
+	tc := &stubMediaFrameTranscoder{
+		ensureFn: func(_ context.Context, req TranscodeRequest) ([]byte, error) {
+			if req.SegmentIndex == -1 {
+				initEnsureCalls.Add(1)
+			}
+			return []byte("ftyp-init-seg"), nil
+		},
+		framesFn: func(_ context.Context, req TranscodeRequest, writePart func(mediaframe.Header, []byte) error) (bool, error) {
+			frameCalls.Add(1)
+			if err := writePart(mediaframe.Header{
+				Type:       mediaframe.TypePart,
+				Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR,
+				SegIndex:   uint32(req.SegmentIndex),
+				PartIndex:  0,
+				StartUS:    req.StartMS * 1000,
+				DurationUS: 250_000,
+			}, []byte("p0")); err != nil {
+				return false, err
+			}
+			return false, writePart(mediaframe.Header{
+				Type:       mediaframe.TypePart,
+				Flags:      mediaframe.FlagVideo | mediaframe.FlagFinalPart,
+				SegIndex:   uint32(req.SegmentIndex),
+				PartIndex:  1,
+				StartUS:    req.StartMS*1000 + 250_000,
+				DurationUS: 3_750_000,
+			}, []byte("p1"))
+		},
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				720: {
+					AssetID:       720,
+					RelPath:       "movie.mp4",
+					Container:     "mp4",
+					FileSize:      int64(len(mp4Fixture)),
+					DurationMS:    12_000, // 3 x 4s grid segments (0, 1, 2)
+					MediaRevision: 1,
+					Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1280, Height: 720},
+					AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+				},
+			},
+			backend: posixStore,
+		},
+		Segments:       segStore,
+		Transcoder:     tc,
+		GridDurationMS: 4_000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		SessionID:      20,
+		UserID:         3,
+		AssetID:        720,
+		MediaRevision:  1,
+		AllowTranscode: true,
+	}, time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	// 1. Segment 0 with max_segs=1 -> INIT + PART0 + PART1 + SEG_DONE + EOS (NO FlagFinalPart).
+	rec0 := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec0, httptest.NewRequest(
+		http.MethodGet,
+		"/media/v1/assets/720/stream?tier=transcode&track=video&profile=1080p-h264&from_ms=0&epoch=1&max_segs=1&ticket="+tok,
+		nil,
+	))
+	if rec0.Code != http.StatusOK {
+		t.Fatalf("seg0 status = %d, want 200", rec0.Code)
+	}
+	frames0 := readAllMediaFrames(t, rec0.Body.Bytes())
+	if len(frames0) != 5 {
+		t.Fatalf("seg0 got %d frames, want 5 (INIT, PART0, PART1, SEG_DONE, EOS)", len(frames0))
+	}
+	if frames0[0].hdr.Type != mediaframe.TypeInit {
+		t.Fatalf("seg0 frame[0] = %+v, want TypeInit", frames0[0].hdr)
+	}
+	if frames0[1].hdr.SegIndex != 0 || frames0[2].hdr.SegIndex != 0 {
+		t.Fatalf("seg0 parts had unexpected seg index: %+v %+v", frames0[1].hdr, frames0[2].hdr)
+	}
+	eos0 := frames0[4].hdr
+	if eos0.Type != mediaframe.TypeEOS {
+		t.Fatalf("seg0 last frame = %+v, want TypeEOS", eos0)
+	}
+	if eos0.Flags&mediaframe.FlagFinalPart != 0 {
+		t.Fatalf("seg0 EOS unexpectedly set FlagFinalPart: flags=0x%x", eos0.Flags)
+	}
+	if initEnsureCalls.Load() != 1 || frameCalls.Load() != 1 {
+		t.Fatalf("after seg0: initEnsureCalls=%d frameCalls=%d, want 1, 1", initEnsureCalls.Load(), frameCalls.Load())
+	}
+
+	// 2. Segment 1 with max_segs=1&skip_init=1 -> NO TypeInit, NO EnsureSegment(-1), EOS without FlagFinalPart.
+	_ = segStore.DeletePrefix(context.Background(), 720, 1) // Clear init cache to prove EnsureSegment(-1) is truly skipped!
+	rec1 := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec1, httptest.NewRequest(
+		http.MethodGet,
+		"/media/v1/assets/720/stream?tier=transcode&track=video&profile=1080p-h264&from_ms=4000&epoch=1&max_segs=1&skip_init=1&ticket="+tok,
+		nil,
+	))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("seg1 status = %d, want 200", rec1.Code)
+	}
+	frames1 := readAllMediaFrames(t, rec1.Body.Bytes())
+	if len(frames1) != 4 {
+		t.Fatalf("seg1 got %d frames, want 4 (PART0, PART1, SEG_DONE, EOS)", len(frames1))
+	}
+	if frames1[0].hdr.Type != mediaframe.TypePart || frames1[0].hdr.SegIndex != 1 {
+		t.Fatalf("seg1 frame[0] = %+v, want TypePart seg=1", frames1[0].hdr)
+	}
+	if frames1[3].hdr.Type != mediaframe.TypeEOS || frames1[3].hdr.Flags&mediaframe.FlagFinalPart != 0 {
+		t.Fatalf("seg1 EOS = %+v, want TypeEOS without FlagFinalPart", frames1[3].hdr)
+	}
+	if initEnsureCalls.Load() != 1 {
+		t.Fatalf("skip_init=1 still invoked EnsureSegment(-1): initEnsureCalls=%d, want 1", initEnsureCalls.Load())
+	}
+
+	// 3. Final segment (seg 2, from_ms=8000) with max_segs=1&skip_init=true -> EOS WITH FlagFinalPart.
+	rec2 := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec2, httptest.NewRequest(
+		http.MethodGet,
+		"/media/v1/assets/720/stream?tier=transcode&track=video&profile=1080p-h264&from_ms=8000&epoch=1&max_segs=1&skip_init=true&ticket="+tok,
+		nil,
+	))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("seg2 status = %d, want 200", rec2.Code)
+	}
+	frames2 := readAllMediaFrames(t, rec2.Body.Bytes())
+	if len(frames2) != 4 {
+		t.Fatalf("seg2 got %d frames, want 4", len(frames2))
+	}
+	if frames2[0].hdr.Type != mediaframe.TypePart || frames2[0].hdr.SegIndex != 2 {
+		t.Fatalf("seg2 frame[0] = %+v, want TypePart seg=2", frames2[0].hdr)
+	}
+	if frames2[3].hdr.Type != mediaframe.TypeEOS || frames2[3].hdr.Flags&mediaframe.FlagFinalPart == 0 {
+		t.Fatalf("final seg2 EOS = %+v, want TypeEOS WITH FlagFinalPart", frames2[3].hdr)
+	}
+
+	// 4. Remux path also honors skip_init=1 and max_segs=1.
+	recRemux := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(recRemux, httptest.NewRequest(
+		http.MethodGet,
+		"/media/v1/assets/720/stream?tier=remux&track=video&from_ms=0&epoch=2&max_segs=1&skip_init=1&ticket="+tok,
+		nil,
+	))
+	if recRemux.Code != http.StatusOK {
+		t.Fatalf("remux skip_init status = %d, want 200", recRemux.Code)
+	}
+	remuxFrames := readAllMediaFrames(t, recRemux.Body.Bytes())
+	if len(remuxFrames) != 2 || remuxFrames[0].hdr.Type != mediaframe.TypePart || remuxFrames[1].hdr.Type != mediaframe.TypeEOS {
+		t.Fatalf("remux skip_init frames = %d (first=%+v), want [TypePart, TypeEOS]", len(remuxFrames), remuxFrames[0].hdr)
+	}
+
+	// 5. Invalid max_segs and skip_init values return HTTP 400.
+	for _, badQuery := range []string{"max_segs=-1", "max_segs=notanint", "skip_init=maybe"} {
+		recBad := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(recBad, httptest.NewRequest(
+			http.MethodGet,
+			"/media/v1/assets/720/stream?tier=transcode&track=video&profile=1080p-h264&"+badQuery+"&ticket="+tok,
+			nil,
+		))
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400", badQuery, recBad.Code)
+		}
+	}
+}
+
 type decodedMediaFrame struct {
 	hdr     mediaframe.Header
 	payload []byte

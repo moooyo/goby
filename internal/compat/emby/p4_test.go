@@ -1380,9 +1380,7 @@ func TestEmbyWebSocketOriginValidationAndIdleDeadline(t *testing.T) {
 	// Do not send Pong; wait for server read deadline to close and unregister the connection.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		env.adapter.wsMu.RLock()
-		active := len(env.adapter.wsConns[env.alicePrincipal.SessionID])
-		env.adapter.wsMu.RUnlock()
+		active := len(env.adapter.wsHub.Session(env.alicePrincipal.SessionID))
 		if active == 0 {
 			break
 		}
@@ -1586,17 +1584,12 @@ func TestEmbyCrossNodeLogoutCleansRemoteCapsAndClosesPeerWebSocket(t *testing.T)
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		adapterB.wsMu.RLock()
-		active := len(adapterB.wsConns[principal.SessionID])
-		adapterB.wsMu.RUnlock()
-		if active == 0 {
+		if len(adapterB.wsHub.Session(principal.SessionID)) == 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	adapterB.wsMu.RLock()
-	activeAfter := len(adapterB.wsConns[principal.SessionID])
-	adapterB.wsMu.RUnlock()
+	activeAfter := len(adapterB.wsHub.Session(principal.SessionID))
 	if activeAfter != 0 {
 		t.Fatalf("Node B still tracks %d WebSocket(s) for logged-out session", activeAfter)
 	}

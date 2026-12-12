@@ -82,6 +82,7 @@ export function detectNativeMseEngine(manifest: NativeStreamManifestDTO | undefi
 }
 
 type SourceBufferOp =
+  | { kind: 'abort' }
   | { kind: 'remove'; start: number; end: number }
   | { kind: 'changeType'; mimeType: string }
   | { kind: 'append'; data: Uint8Array };
@@ -108,17 +109,37 @@ function isQuotaExceededError(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'QuotaExceededError';
 }
 
+function isNonRetryableHttpStatus(status: number): boolean {
+  return status === 400 || status === 401 || status === 403 || status === 404 || status === 410;
+}
+
+class RetryableSegmentError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RetryableSegmentError';
+  }
+}
+
 /**
  * Lightweight native MSE / Safari ManagedMediaSource player driven directly by
  * Goby's 32-byte mediaframe.v1 progressive CMAF HTTP stream.
  *
+ * Uses 4s grid-segmented progressive pull (`max_segs=1`, `skip_init=1`) so
+ * pausing or filling the forward buffer holds zero open HTTP connections or
+ * server transcode slots, while preserving sub-100ms progressive part flushing.
+ *
  * Supports independent per-track epochs for zero-renegotiation video quality
- * hot-switching (manual + EWMA throughput ABR) and seamless multi-audio track
- * hot-switching without interrupting the sibling track.
+ * hot-switching (manual + FlagCached-aware EWMA ABR), seamless multi-audio
+ * hot-switching, per-segment network retry, and automatic buffer-hole jumping.
  */
 export class NativeMediaFramePlayer {
   private static readonly MAX_QUOTA_RETRIES = 6;
   private static readonly QUOTA_RETRY_DELAY_MS = 250;
+  private static readonly MAX_SEGMENT_RETRIES = 3;
+  private static readonly SEGMENT_RETRY_BACKOFF_MS: readonly number[] = [250, 750, 1500];
+  private static readonly MAX_GAP_JUMP_SEC = 1.5;
+  private static readonly GAP_JUMP_NUDGE_SEC = 0.01;
+  private static readonly GAP_JUMP_COOLDOWN_MS = 500;
 
   private readonly video: HTMLVideoElement;
   private readonly manifest: NativeStreamManifestDTO;
@@ -144,6 +165,9 @@ export class NativeMediaFramePlayer {
   private destroyed = false;
   private hasPlayedFrame = false;
   private pendingInitialSeekSec: number | null = null;
+  private lastGapJumpTarget: number | null = null;
+  private lastGapJumpAtMs = -Infinity;
+  private stallPendingGapCheck = false;
   private mmsStreamingAllowed = true;
   private backpressureWake: Array<() => void> = [];
 
@@ -282,16 +306,22 @@ export class NativeMediaFramePlayer {
     this.video.addEventListener('seeking', this.handleVideoSeeking);
     this.video.addEventListener('timeupdate', this.handleVideoTimeUpdate);
     this.video.addEventListener('playing', this.handleVideoPlaying);
+    this.video.addEventListener('waiting', this.handleVideoStall);
+    this.video.addEventListener('stalled', this.handleVideoStall);
   }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
     this.pendingInitialSeekSec = null;
+    this.lastGapJumpTarget = null;
+    this.stallPendingGapCheck = false;
 
     this.video.removeEventListener('seeking', this.handleVideoSeeking);
     this.video.removeEventListener('timeupdate', this.handleVideoTimeUpdate);
     this.video.removeEventListener('playing', this.handleVideoPlaying);
+    this.video.removeEventListener('waiting', this.handleVideoStall);
+    this.video.removeEventListener('stalled', this.handleVideoStall);
 
     for (const tp of this.tracks) {
       tp.epoch += 1;
@@ -361,7 +391,136 @@ export class NativeMediaFramePlayer {
   private handleVideoPlaying = (): void => {
     this.hasPlayedFrame = true;
     this.pendingInitialSeekSec = null;
+    this.stallPendingGapCheck = false;
+    if (
+      this.lastGapJumpTarget !== null &&
+      Math.abs(this.video.currentTime - this.lastGapJumpTarget) > 0.25
+    ) {
+      this.lastGapJumpTarget = null;
+    }
   };
+
+  private handleVideoStall = (): void => {
+    if (this.destroyed) return;
+    this.stallPendingGapCheck = true;
+    this.tryJumpBufferGap();
+  };
+
+  /**
+   * Inspects SourceBuffer buffered ranges across all active tracks and nudges
+   * `video.currentTime` across small gaps (<= 1.5s) such as non-zero MKV
+   * initial PTS (e.g. 0.042s) or minor IDR seams so playback never deadlocks.
+   */
+  private tryJumpBufferGap(): boolean {
+    if (this.destroyed || this.tracks.length === 0) return false;
+    const nowMs = performance.now();
+    if (nowMs - this.lastGapJumpAtMs < NativeMediaFramePlayer.GAP_JUMP_COOLDOWN_MS) {
+      return false;
+    }
+    const nowSec = this.video.currentTime;
+
+    type TrackRangeInfo = { inRange: boolean; start: number; end: number };
+    const infos: TrackRangeInfo[] = [];
+    let anyGap = false;
+    let candidateStart = nowSec;
+
+    for (const tp of this.tracks) {
+      const info = this.inspectTrackBufferAt(tp, nowSec);
+      if (!info) {
+        // Track has no data covering or within MAX_GAP_JUMP_SEC ahead; wait for appends.
+        return false;
+      }
+      infos.push(info);
+      if (!info.inRange) {
+        anyGap = true;
+        if (info.start > candidateStart) {
+          candidateStart = info.start;
+        }
+      }
+    }
+
+    if (!anyGap || candidateStart <= nowSec) {
+      return false;
+    }
+    if (candidateStart - nowSec > NativeMediaFramePlayer.MAX_GAP_JUMP_SEC) {
+      return false;
+    }
+
+    // Confirm candidateStart falls within a buffered range on EVERY track.
+    let minEnd = Number.POSITIVE_INFINITY;
+    for (const tp of this.tracks) {
+      const br = tp.sourceBuffer.buffered;
+      let coveredEnd: number | null = null;
+      for (let i = 0; i < br.length; i += 1) {
+        const rs = br.start(i);
+        const re = br.end(i);
+        if (rs <= candidateStart + 0.001 && re > candidateStart) {
+          coveredEnd = re;
+          break;
+        }
+      }
+      if (coveredEnd === null) {
+        return false;
+      }
+      if (coveredEnd < minEnd) {
+        minEnd = coveredEnd;
+      }
+    }
+
+    const span = minEnd - candidateStart;
+    if (span <= 0) return false;
+    const target =
+      span > 0.02
+        ? candidateStart + NativeMediaFramePlayer.GAP_JUMP_NUDGE_SEC
+        : candidateStart + span * 0.5;
+    if (target <= nowSec) return false;
+
+    if (this.lastGapJumpTarget !== null && Math.abs(target - this.lastGapJumpTarget) < 0.02) {
+      return false;
+    }
+
+    this.lastGapJumpTarget = target;
+    this.lastGapJumpAtMs = nowMs;
+    this.stallPendingGapCheck = false;
+    try {
+      this.video.currentTime = target;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private inspectTrackBufferAt(
+    tp: TrackPipeline,
+    nowSec: number,
+  ): { inRange: boolean; start: number; end: number } | null {
+    const br = tp.sourceBuffer.buffered;
+    for (let i = 0; i < br.length; i += 1) {
+      const s = br.start(i);
+      const e = br.end(i);
+      if (nowSec >= s && nowSec < e - 0.02) {
+        return { inRange: true, start: s, end: e };
+      }
+      if (nowSec >= s && nowSec <= e) {
+        // Sitting right at the end of range i; check for a subsequent range within MAX_GAP_JUMP_SEC.
+        if (i + 1 < br.length) {
+          const ns = br.start(i + 1);
+          const ne = br.end(i + 1);
+          if (ns > nowSec && ns - nowSec <= NativeMediaFramePlayer.MAX_GAP_JUMP_SEC) {
+            return { inRange: false, start: ns, end: ne };
+          }
+        }
+        return { inRange: true, start: s, end: e };
+      }
+      if (s > nowSec) {
+        if (s - nowSec <= NativeMediaFramePlayer.MAX_GAP_JUMP_SEC) {
+          return { inRange: false, start: s, end: e };
+        }
+        return null;
+      }
+    }
+    return null;
+  }
 
   private handleStartStreaming = (): void => {
     this.mmsStreamingAllowed = true;
@@ -431,6 +590,9 @@ export class NativeMediaFramePlayer {
     };
     sb.addEventListener('updateend', () => {
       this.drainOps(tp);
+      if (this.stallPendingGapCheck) {
+        this.tryJumpBufferGap();
+      }
       this.maybeEndOfStream();
     });
     sb.addEventListener('error', () => {
@@ -450,6 +612,15 @@ export class NativeMediaFramePlayer {
       return;
     }
     this.pendingInitialSeekSec = null;
+    if (
+      this.lastGapJumpTarget !== null &&
+      Math.abs(targetSec - this.lastGapJumpTarget) < 0.05 &&
+      performance.now() - this.lastGapJumpAtMs < NativeMediaFramePlayer.GAP_JUMP_COOLDOWN_MS
+    ) {
+      return;
+    }
+    this.lastGapJumpTarget = null;
+    this.stallPendingGapCheck = false;
     if (this.isTimeBufferedInAllTracks(targetSec)) {
       return;
     }
@@ -539,100 +710,309 @@ export class NativeMediaFramePlayer {
     tp.streamingPromise = this.pumpTrack(tp, fromMs, myEpoch, ac.signal);
   }
 
+  private buildSegmentUrl(
+    template: string,
+    fromMs: number,
+    epoch: number,
+    skipInit: boolean,
+  ): string {
+    const sep = template.includes('?') ? '&' : '?';
+    let raw = `${template}${sep}from_ms=${Math.max(0, Math.floor(fromMs))}&epoch=${epoch}&max_segs=1`;
+    if (skipInit) {
+      raw += '&skip_init=1';
+    }
+    return this.resolveUrl(raw);
+  }
+
+  private sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted || ms <= 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  private evaluateVideoAbr(
+    tp: TrackPipeline,
+    segBytes: number,
+    transferMs: number,
+    cached: boolean,
+    nowMs: number,
+  ): boolean {
+    if (tp.kind !== 'video') return false;
+    if (segBytes > 0 && transferMs > 0) {
+      this.abr.recordSample(segBytes, transferMs, { cached });
+    }
+    if (this.autoQuality && this.videoVariants.length > 1) {
+      const targetIdx = this.abr.chooseVariant(
+        this.videoVariants,
+        this.activeVideoVariantIdx,
+        this.bufferedAheadSec(tp),
+        nowMs,
+      );
+      if (targetIdx !== this.activeVideoVariantIdx) {
+        this.applyVideoVariantIndex(targetIdx);
+        return true;
+      }
+    }
+    return false;
+  }
+
   private async pumpTrack(
     tp: TrackPipeline,
     fromMs: number,
     myEpoch: number,
     signal: AbortSignal,
   ): Promise<void> {
-    let url: string;
-    try {
-      const sep = tp.track.stream_url_template.includes('?') ? '&' : '?';
-      url = this.resolveUrl(
-        `${tp.track.stream_url_template}${sep}from_ms=${Math.max(0, Math.floor(fromMs))}&epoch=${myEpoch}`,
-      );
-    } catch (err) {
-      this.failOrFallback(err instanceof Error ? err.message : 'Invalid native stream URL');
-      return;
+    const gridMs = this.manifest.grid_duration_ms > 0 ? this.manifest.grid_duration_ms : 4000;
+    const durationMs = this.manifest.duration_ms > 0 ? this.manifest.duration_ms : 0;
+    const totalSegs =
+      durationMs > 0 ? Math.max(1, Math.ceil(durationMs / gridMs)) : Number.POSITIVE_INFINITY;
+    const isRemuxOrHybrid = /[?&]tier=(remux|hybrid)(?:&|$)/i.test(tp.track.stream_url_template);
+
+    let segIdx = Math.max(0, Math.floor(fromMs / gridMs));
+    if (Number.isFinite(totalSegs) && segIdx >= totalSegs) {
+      segIdx = totalSegs - 1;
     }
 
-    try {
-      const resp = await fetch(url, { signal, credentials: 'omit' });
-      if (this.destroyed || myEpoch !== tp.epoch) return;
-      if (!resp.ok || !resp.body) {
-        this.failOrFallback(`Native stream HTTP ${resp.status}`);
+    let nextFromMs = Math.max(0, Math.floor(fromMs));
+    let isFirstFetch = true;
+    let segRetries = 0;
+    const parser = new MediaFrameParser();
+
+    while (!this.destroyed && myEpoch === tp.epoch && !signal.aborted) {
+      if (!isRemuxOrHybrid && segIdx >= totalSegs) {
+        tp.eosReceived = true;
+        this.maybeEndOfStream();
         return;
       }
 
-      const reader = resp.body.getReader();
-      const parser = new MediaFrameParser();
-      let lastReadAt = performance.now();
+      // Wait for buffer budget BEFORE opening the next segment request so
+      // pausing or filling the forward buffer holds ZERO open HTTP connections.
+      await this.waitForBufferBudget(tp, myEpoch, signal);
+      if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
 
-      while (!this.destroyed && myEpoch === tp.epoch) {
-        await this.waitForBufferBudget(tp, myEpoch, signal);
-        if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) {
-          void reader.cancel().catch(() => undefined);
-          return;
+      const reqFromMs = isFirstFetch ? nextFromMs : isRemuxOrHybrid ? nextFromMs : segIdx * gridMs;
+      let url: string;
+      try {
+        url = this.buildSegmentUrl(tp.track.stream_url_template, reqFromMs, myEpoch, tp.initSent);
+      } catch (err) {
+        this.failOrFallback(err instanceof Error ? err.message : 'Invalid native stream URL');
+        return;
+      }
+
+      parser.reset();
+
+      try {
+        const resp = await fetch(url, { signal, credentials: 'omit' });
+        if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
+        if (!resp.ok) {
+          if (isNonRetryableHttpStatus(resp.status)) {
+            this.failOrFallback(`Native stream HTTP ${resp.status}`);
+            return;
+          }
+          throw new RetryableSegmentError(`Native stream HTTP ${resp.status}`);
+        }
+        if (!resp.body) {
+          throw new RetryableSegmentError('Native stream empty response body');
         }
 
-        const readStart = performance.now();
-        const { done, value } = await reader.read();
-        const readEnd = performance.now();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
+        const reader = resp.body.getReader();
+        let respReceivedAt = performance.now();
+        let firstChunkAt: number | null = null;
+        let lastChunkAt = respReceivedAt;
+        let segBytes = 0;
+        let sawPart = false;
+        let allPartsCached = true;
+        let maxPartEndUs = 0;
+        let sawEos = false;
+        let isFinalEos = false;
 
-        if (tp.kind === 'video') {
-          const dtMs = Math.max(1, readEnd - Math.max(lastReadAt, readStart));
-          this.abr.recordSample(value.byteLength, dtMs);
-        }
-        lastReadAt = readEnd;
+        try {
+          while (!this.destroyed && myEpoch === tp.epoch && !signal.aborted) {
+            const { done, value } = await reader.read();
+            const readEnd = performance.now();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
 
-        const frames = parser.push(value);
-        for (const frame of frames) {
-          if (this.destroyed || myEpoch !== tp.epoch) return;
-          if (frame.header.streamEpoch !== myEpoch) continue;
+            if (firstChunkAt === null) {
+              firstChunkAt = readEnd;
+            }
+            lastChunkAt = readEnd;
 
-          switch (frame.header.type) {
-            case MediaFrameType.Init:
-              tp.initSent = true;
-              this.enqueueAppend(tp, frame.payload);
-              break;
-            case MediaFrameType.Part:
-              if (frame.payload.byteLength > 0) {
-                this.enqueueAppend(tp, frame.payload);
-              }
-              if (tp.kind === 'video' && this.autoQuality && this.videoVariants.length > 1) {
-                const targetIdx = this.abr.chooseVariant(
-                  this.videoVariants,
-                  this.activeVideoVariantIdx,
-                  this.bufferedAheadSec(tp),
-                  readEnd,
-                );
-                if (targetIdx !== this.activeVideoVariantIdx) {
-                  this.applyVideoVariantIndex(targetIdx);
+            const frames = parser.push(value);
+            for (const frame of frames) {
+              if (this.destroyed || myEpoch !== tp.epoch) return;
+              if (frame.header.streamEpoch !== myEpoch) continue;
+
+              switch (frame.header.type) {
+                case MediaFrameType.Init:
+                  tp.initSent = true;
+                  this.enqueueAppend(tp, frame.payload);
+                  break;
+                case MediaFrameType.Part: {
+                  if ((frame.header.flags & MediaFrameFlag.Discontinuity) !== 0) {
+                    tp.ops.push({ kind: 'abort' });
+                    this.drainOps(tp);
+                    tp.initSent = false;
+                  }
+                  sawPart = true;
+                  segBytes += frame.payload.byteLength;
+                  if ((frame.header.flags & MediaFrameFlag.Cached) === 0) {
+                    allPartsCached = false;
+                  }
+                  const partEndUs = frame.header.startUs + frame.header.durationUs;
+                  if (partEndUs > maxPartEndUs) {
+                    maxPartEndUs = partEndUs;
+                  }
+                  if (frame.payload.byteLength > 0) {
+                    this.enqueueAppend(tp, frame.payload);
+                  }
+                  break;
+                }
+                case MediaFrameType.SegDone: {
+                  if (sawPart && segBytes > 0) {
+                    const transferMs = allPartsCached
+                      ? lastChunkAt - respReceivedAt
+                      : firstChunkAt !== null
+                        ? lastChunkAt - firstChunkAt
+                        : 0;
+                    const switched = this.evaluateVideoAbr(
+                      tp,
+                      segBytes,
+                      transferMs,
+                      allPartsCached,
+                      readEnd,
+                    );
+                    if (switched) {
+                      await reader.cancel().catch(() => undefined);
+                      return;
+                    }
+                  }
+                  segBytes = 0;
+                  sawPart = false;
+                  allPartsCached = true;
+                  firstChunkAt = null;
+                  respReceivedAt = readEnd;
+                  break;
+                }
+                case MediaFrameType.Heartbeat:
+                  break;
+                case MediaFrameType.EOS:
+                  sawEos = true;
+                  isFinalEos = (frame.header.flags & MediaFrameFlag.FinalPart) !== 0;
+                  break;
+                case MediaFrameType.Error: {
+                  const ep = decodeErrorPayload(frame.payload);
+                  if (ep.retryable) {
+                    throw new RetryableSegmentError(`${ep.code}: ${ep.message}`);
+                  }
+                  this.failOrFallback(`${ep.code}: ${ep.message}`);
                   return;
                 }
               }
+
+              if (sawEos) break;
+            }
+
+            if (sawEos) {
+              await reader.cancel().catch(() => undefined);
               break;
-            case MediaFrameType.SegDone:
-            case MediaFrameType.Heartbeat:
-              break;
-            case MediaFrameType.EOS:
+            }
+          }
+        } finally {
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignore if lock was already released.
+          }
+        }
+
+        if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
+
+        if (!sawEos) {
+          throw new RetryableSegmentError('Native stream truncated before EOS');
+        }
+
+        // Flush ABR sample for warm cache hits (which emit TypePart* + TypeEOS without TypeSegDone).
+        if (sawPart && segBytes > 0) {
+          const transferMs = allPartsCached
+            ? lastChunkAt - respReceivedAt
+            : firstChunkAt !== null
+              ? lastChunkAt - firstChunkAt
+              : 0;
+          const switched = this.evaluateVideoAbr(
+            tp,
+            segBytes,
+            transferMs,
+            allPartsCached,
+            lastChunkAt,
+          );
+          if (switched) return;
+        }
+
+        segRetries = 0;
+
+        if (isFinalEos) {
+          tp.eosReceived = true;
+          this.maybeEndOfStream();
+          return;
+        }
+
+        isFirstFetch = false;
+        segIdx += 1;
+        if (isRemuxOrHybrid) {
+          if (maxPartEndUs > 0) {
+            const endMs = Math.round(maxPartEndUs / 1000);
+            if (endMs > reqFromMs) {
+              nextFromMs = endMs;
+            } else if (segIdx >= totalSegs) {
               tp.eosReceived = true;
               this.maybeEndOfStream();
               return;
-            case MediaFrameType.Error: {
-              const ep = decodeErrorPayload(frame.payload);
-              this.failOrFallback(`${ep.code}: ${ep.message}`);
+            } else {
+              nextFromMs = segIdx * gridMs;
+            }
+          } else {
+            if (segIdx >= totalSegs) {
+              tp.eosReceived = true;
+              this.maybeEndOfStream();
               return;
             }
+            nextFromMs = segIdx * gridMs;
           }
+        } else {
+          if (segIdx >= totalSegs) {
+            tp.eosReceived = true;
+            this.maybeEndOfStream();
+            return;
+          }
+          nextFromMs = segIdx * gridMs;
         }
+      } catch (err) {
+        if (signal.aborted || this.destroyed || myEpoch !== tp.epoch) return;
+        if (err instanceof Error && err.name === 'AbortError') return;
+
+        segRetries += 1;
+        const msg = err instanceof Error ? err.message : 'Native stream read failed';
+        if (segRetries > NativeMediaFramePlayer.MAX_SEGMENT_RETRIES) {
+          this.failOrFallback(msg);
+          return;
+        }
+        const delayMs =
+          NativeMediaFramePlayer.SEGMENT_RETRY_BACKOFF_MS[segRetries - 1] ??
+          NativeMediaFramePlayer.SEGMENT_RETRY_BACKOFF_MS[
+            NativeMediaFramePlayer.SEGMENT_RETRY_BACKOFF_MS.length - 1
+          ]!;
+        await this.sleepAbortable(delayMs, signal);
       }
-    } catch (err) {
-      if (signal.aborted || this.destroyed || myEpoch !== tp.epoch) return;
-      const msg = err instanceof Error ? err.message : 'Native stream read failed';
-      this.failOrFallback(msg);
     }
   }
 
@@ -645,6 +1025,16 @@ export class NativeMediaFramePlayer {
     if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return;
     while (!tp.sourceBuffer.updating && tp.ops.length > 0) {
       const next = tp.ops[0]!;
+      if (next.kind === 'abort') {
+        tp.ops.shift();
+        try {
+          tp.sourceBuffer.abort();
+        } catch {
+          // Safe to ignore when SourceBuffer has no active segment parser state.
+        }
+        continue;
+      }
+
       if (next.kind === 'changeType') {
         tp.ops.shift();
         try {
@@ -675,10 +1065,15 @@ export class NativeMediaFramePlayer {
       }
 
       try {
-        const ab = next.data.buffer.slice(
-          next.data.byteOffset,
-          next.data.byteOffset + next.data.byteLength,
-        ) as ArrayBuffer;
+        const ab =
+          next.data.byteOffset === 0 &&
+          next.data.byteLength === next.data.buffer.byteLength &&
+          next.data.buffer instanceof ArrayBuffer
+            ? next.data.buffer
+            : (next.data.buffer.slice(
+                next.data.byteOffset,
+                next.data.byteOffset + next.data.byteLength,
+              ) as ArrayBuffer);
         tp.sourceBuffer.appendBuffer(ab);
         tp.quotaRetries = 0;
         tp.ops.shift();

@@ -2,11 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { NativeStreamManifestDTO } from '../../../../shared/nativeSdk.ts';
 import { NativeMediaFramePlayer, type DetectedMseEngine } from './msePlayer.ts';
-import { MEDIAFRAME_HEADER_SIZE, MEDIAFRAME_NO_PART, MEDIAFRAME_NO_SEGMENT, MediaFrameType } from './parser.ts';
+import {
+  MEDIAFRAME_HEADER_SIZE,
+  MEDIAFRAME_NO_PART,
+  MEDIAFRAME_NO_SEGMENT,
+  MediaFrameFlag,
+  MediaFrameType,
+} from './parser.ts';
 
 function encodeFrame(opts: {
   type: number;
+  flags?: number;
   streamEpoch: number;
+  segIndex?: number;
+  partIndex?: number;
+  startUs?: number;
+  durationUs?: number;
   payload?: Uint8Array;
 }): Uint8Array {
   const payload = opts.payload ?? new Uint8Array(0);
@@ -15,14 +26,15 @@ function encodeFrame(opts: {
   out[0] = 0x47;
   out[1] = 0x46;
   out[2] = (1 << 4) | (opts.type & 0x0f);
-  out[3] = 0;
+  out[3] = opts.flags ?? 0;
   view.setUint32(4, opts.streamEpoch, false);
-  view.setUint32(8, MEDIAFRAME_NO_SEGMENT, false);
-  view.setUint16(12, MEDIAFRAME_NO_PART, false);
+  view.setUint32(8, opts.segIndex ?? MEDIAFRAME_NO_SEGMENT, false);
+  view.setUint16(12, opts.partIndex ?? MEDIAFRAME_NO_PART, false);
   view.setUint16(14, 0, false);
-  view.setInt32(16, 0, false);
-  view.setUint32(20, 0, false);
-  view.setUint32(24, 0, false);
+  const startUs = opts.startUs ?? 0;
+  view.setInt32(16, Math.floor(startUs / 0x100000000), false);
+  view.setUint32(20, startUs >>> 0, false);
+  view.setUint32(24, opts.durationUs ?? 0, false);
   view.setUint32(28, payload.byteLength, false);
   out.set(payload, MEDIAFRAME_HEADER_SIZE);
   return out;
@@ -228,7 +240,7 @@ test('QuotaExceededError with empty behind-buffer evicts forward and never deadl
     const epoch = Number(new URL(url, 'http://localhost').searchParams.get('epoch') ?? '1');
     const payload = concatBytes(
       encodeFrame({ type: MediaFrameType.Init, streamEpoch: epoch, payload: new Uint8Array([1, 2, 3, 4]) }),
-      encodeFrame({ type: MediaFrameType.EOS, streamEpoch: epoch }),
+      encodeFrame({ type: MediaFrameType.EOS, flags: MediaFrameFlag.FinalPart, streamEpoch: epoch }),
     );
     return makeStreamResponse(payload);
   }) as typeof fetch;
@@ -297,7 +309,7 @@ test('QuotaExceededError with no evictable buffer retries via bounded backoff an
     const epoch = Number(new URL(url, 'http://localhost').searchParams.get('epoch') ?? '1');
     const payload = concatBytes(
       encodeFrame({ type: MediaFrameType.Init, streamEpoch: epoch, payload: new Uint8Array([9, 8, 7]) }),
-      encodeFrame({ type: MediaFrameType.EOS, streamEpoch: epoch }),
+      encodeFrame({ type: MediaFrameType.EOS, flags: MediaFrameFlag.FinalPart, streamEpoch: epoch }),
     );
     return makeStreamResponse(payload);
   }) as typeof fetch;
@@ -392,13 +404,13 @@ test('isTimeBufferedInAllTracks does not treat targetSec < br.start(0) as buffer
     video.currentTime = 9.9;
     video.dispatchEvent(new Event('seeking'));
     await waitFor(() => requestedUrls.length === 2);
-    assert.match(requestedUrls[1]!, /from_ms=9900&epoch=2$/);
+    assert.match(requestedUrls[1]!, /from_ms=9900&epoch=2&max_segs=1$/);
 
     // Seeking within 150ms of br.end(0) (19.95 > 19.85) must NOT be considered buffered.
     video.currentTime = 19.95;
     video.dispatchEvent(new Event('seeking'));
     await waitFor(() => requestedUrls.length === 3);
-    assert.match(requestedUrls[2]!, /from_ms=19950&epoch=3$/);
+    assert.match(requestedUrls[2]!, /from_ms=19950&epoch=3&max_segs=1$/);
 
     player.destroy();
   } finally {
@@ -458,15 +470,388 @@ test('startup with non-zero startSec suppresses initial seeking duplicate-epoch 
       await new Promise((r) => setTimeout(r, 30));
 
       assert.equal(requestedUrls.length, 1, `mode=${mode}: expected single initial fetch, got ${requestedUrls.join(', ')}`);
-      assert.match(requestedUrls[0]!, /from_ms=45000&epoch=1$/);
+      assert.match(requestedUrls[0]!, /from_ms=45000&epoch=1&max_segs=1$/);
       assert.deepEqual(abortedEpochs, [], `mode=${mode}: epoch=1 must not be aborted by initial seeking event`);
 
       // A subsequent real user seek to 120s must still work and advance to epoch=2.
       video.currentTime = 120;
       await waitFor(() => requestedUrls.length === 2);
-      assert.match(requestedUrls[1]!, /from_ms=120000&epoch=2$/);
+      assert.match(requestedUrls[1]!, /from_ms=120000&epoch=2&max_segs=1$/);
       assert.deepEqual(abortedEpochs, [1]);
 
+      player.destroy();
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('segmented pull issues max_segs=1 requests, sends skip_init=1 from segment 2, and ends cleanly', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock';
+  URL.revokeObjectURL = () => undefined;
+
+  const requestedUrls: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = String(input);
+    requestedUrls.push(urlStr);
+    const parsed = new URL(urlStr, 'http://localhost');
+    const epoch = Number(parsed.searchParams.get('epoch') ?? '1');
+    const fromMs = Number(parsed.searchParams.get('from_ms') ?? '0');
+    const skipInit = parsed.searchParams.get('skip_init') === '1';
+    const segIdx = Math.floor(fromMs / 4000);
+    const isLast = segIdx >= 2;
+
+    const frames: Uint8Array[] = [];
+    if (!skipInit) {
+      frames.push(
+        encodeFrame({
+          type: MediaFrameType.Init,
+          flags: MediaFrameFlag.Video,
+          streamEpoch: epoch,
+          payload: new Uint8Array([0x66, 0x74, 0x79, 0x70]),
+        }),
+      );
+    }
+    frames.push(
+      encodeFrame({
+        type: MediaFrameType.Part,
+        flags: MediaFrameFlag.Video | MediaFrameFlag.IDR | MediaFrameFlag.FinalPart,
+        streamEpoch: epoch,
+        segIndex: segIdx,
+        partIndex: 0,
+        startUs: segIdx * 4_000_000,
+        durationUs: 4_000_000,
+        payload: new Uint8Array([0x10 + segIdx, 0x20, 0x30]),
+      }),
+      encodeFrame({
+        type: MediaFrameType.EOS,
+        flags: MediaFrameFlag.Video | (isLast ? MediaFrameFlag.FinalPart : 0),
+        streamEpoch: epoch,
+      }),
+    );
+    return makeStreamResponse(concatBytes(...frames));
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const { engine, getMediaSource } = makeEngine();
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 12_000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        stream_url_template: '/media/v1/assets/1/stream?ticket=t&tier=transcode&track=video&profile=1080p',
+      },
+    };
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+      },
+      engine,
+    );
+
+    player.attach();
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+
+    await waitFor(() => ms.ended, 2000);
+
+    assert.equal(requestedUrls.length, 3);
+    assert.match(requestedUrls[0]!, /from_ms=0&epoch=1&max_segs=1$/);
+    assert.doesNotMatch(requestedUrls[0]!, /skip_init=/);
+    assert.match(requestedUrls[1]!, /from_ms=4000&epoch=1&max_segs=1&skip_init=1$/);
+    assert.match(requestedUrls[2]!, /from_ms=8000&epoch=1&max_segs=1&skip_init=1$/);
+
+    const sb = ms.sourceBuffers[0]!;
+    // 1 init + 3 part frames = 4 appended chunks
+    assert.equal(sb.appendedChunks.length, 4);
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('transient network error on segment 2 retries and recovers without failing playback', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock';
+  URL.revokeObjectURL = () => undefined;
+
+  const requestedUrls: string[] = [];
+  let seg1Failures = 0;
+  let errorMsg: string | null = null;
+  let fallbackReason: string | null = null;
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = String(input);
+    requestedUrls.push(urlStr);
+    const parsed = new URL(urlStr, 'http://localhost');
+    const epoch = Number(parsed.searchParams.get('epoch') ?? '1');
+    const fromMs = Number(parsed.searchParams.get('from_ms') ?? '0');
+    const segIdx = Math.floor(fromMs / 4000);
+
+    if (segIdx === 1 && seg1Failures === 0) {
+      seg1Failures += 1;
+      throw new TypeError('Failed to fetch');
+    }
+
+    const frames: Uint8Array[] = [];
+    if (segIdx === 0) {
+      frames.push(
+        encodeFrame({
+          type: MediaFrameType.Init,
+          flags: MediaFrameFlag.Video,
+          streamEpoch: epoch,
+          payload: new Uint8Array([1, 2, 3]),
+        }),
+      );
+    }
+    frames.push(
+      encodeFrame({
+        type: MediaFrameType.Part,
+        flags: MediaFrameFlag.Video | MediaFrameFlag.IDR | MediaFrameFlag.FinalPart,
+        streamEpoch: epoch,
+        segIndex: segIdx,
+        partIndex: 0,
+        startUs: segIdx * 4_000_000,
+        durationUs: 4_000_000,
+        payload: new Uint8Array([segIdx + 1, 9]),
+      }),
+      encodeFrame({
+        type: MediaFrameType.EOS,
+        flags: MediaFrameFlag.Video | (segIdx >= 1 ? MediaFrameFlag.FinalPart : 0),
+        streamEpoch: epoch,
+      }),
+    );
+    return makeStreamResponse(concatBytes(...frames));
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const { engine, getMediaSource } = makeEngine();
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 8_000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        stream_url_template: '/media/v1/assets/1/stream?ticket=t&tier=transcode&track=video&profile=1080p',
+      },
+    };
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        onError: (m) => {
+          errorMsg = m;
+        },
+        onFallback: (r) => {
+          fallbackReason = r;
+        },
+      },
+      engine,
+    );
+
+    player.attach();
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+
+    await waitFor(() => ms.ended, 3000);
+
+    assert.equal(errorMsg, null);
+    assert.equal(fallbackReason, null);
+    // seg0 (ok) + seg1 (fail) + seg1 (retry ok) = 3 fetch calls
+    assert.equal(requestedUrls.length, 3);
+    assert.equal(requestedUrls[1], requestedUrls[2]);
+    assert.equal(ms.sourceBuffers[0]!.appendedChunks.length, 3);
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('video waiting event at t=0 with [0.042, 4.0] buffered automatically jumps the 42ms PTS gap', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock';
+  URL.revokeObjectURL = () => undefined;
+
+  const requestedUrls: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    requestedUrls.push(String(input));
+    const stream = new ReadableStream<Uint8Array>({
+      start() {
+        // Stay pending until aborted.
+      },
+    });
+    return new Response(stream, { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    video.emitSeekingMode = 'sync';
+    video.currentTime = 0;
+    const { engine, getMediaSource } = makeEngine();
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest: singleVideoManifest(),
+        resolveUrl: (p) => `http://localhost${p}`,
+      },
+      engine,
+    );
+
+    player.attach();
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+    await waitFor(() => requestedUrls.length === 1);
+
+    const sb = ms.sourceBuffers[0]!;
+    sb.ranges = [[0.042, 4.0]];
+
+    // Firing 'waiting' at t=0 should nudge currentTime across the 42ms non-zero MKV initial PTS gap.
+    video.dispatchEvent(new Event('waiting'));
+    assert.ok(
+      Math.abs(video.currentTime - 0.052) < 0.002,
+      `expected currentTime ~0.052, got ${video.currentTime}`,
+    );
+    // Gap jump must NOT trigger a redundant seek/re-fetch!
+    assert.equal(requestedUrls.length, 1);
+
+    // Firing 'waiting' again immediately must respect cooldown / loop guard and not loop.
+    const jumpedTime = video.currentTime;
+    video.dispatchEvent(new Event('waiting'));
+    assert.equal(video.currentTime, jumpedTime);
+
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('non-retryable HTTP 403 fails immediately without retrying and Discontinuity resets initSent cleanly', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock';
+  URL.revokeObjectURL = () => undefined;
+
+  try {
+    // 1. Non-retryable HTTP 403 fails immediately on first attempt.
+    let fetchCount403 = 0;
+    let fallbackReason: string | null = null;
+    globalThis.fetch = (async () => {
+      fetchCount403 += 1;
+      return new Response('forbidden', { status: 403 });
+    }) as typeof fetch;
+
+    {
+      const video = new MockVideoElement();
+      const { engine, getMediaSource } = makeEngine();
+      const player = new NativeMediaFramePlayer(
+        {
+          video: video as unknown as HTMLVideoElement,
+          manifest: singleVideoManifest(),
+          resolveUrl: (p) => `http://localhost${p}`,
+          onFallback: (r) => {
+            fallbackReason = r;
+          },
+        },
+        engine,
+      );
+      player.attach();
+      getMediaSource().triggerSourceOpen();
+      await waitFor(() => fallbackReason !== null, 1000);
+      assert.equal(fetchCount403, 1);
+      assert.match(fallbackReason!, /403/);
+      player.destroy();
+    }
+
+    // 2. Discontinuity flag handles cleanly and forces fresh init (omits skip_init=1) on next segment.
+    const discUrls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const urlStr = String(input);
+      discUrls.push(urlStr);
+      const parsed = new URL(urlStr, 'http://localhost');
+      const epoch = Number(parsed.searchParams.get('epoch') ?? '1');
+      const fromMs = Number(parsed.searchParams.get('from_ms') ?? '0');
+      const segIdx = Math.floor(fromMs / 4000);
+      const isLast = segIdx >= 1;
+      const frames: Uint8Array[] = [
+        encodeFrame({
+          type: MediaFrameType.Init,
+          flags: MediaFrameFlag.Video,
+          streamEpoch: epoch,
+          payload: new Uint8Array([1, 2]),
+        }),
+        encodeFrame({
+          type: MediaFrameType.Part,
+          flags:
+            MediaFrameFlag.Video |
+            MediaFrameFlag.IDR |
+            (segIdx === 0 ? MediaFrameFlag.Discontinuity : 0),
+          streamEpoch: epoch,
+          segIndex: segIdx,
+          partIndex: 0,
+          startUs: segIdx * 4_000_000,
+          durationUs: 4_000_000,
+          payload: new Uint8Array([3, 4]),
+        }),
+        encodeFrame({
+          type: MediaFrameType.EOS,
+          flags: MediaFrameFlag.Video | (isLast ? MediaFrameFlag.FinalPart : 0),
+          streamEpoch: epoch,
+        }),
+      ];
+      return makeStreamResponse(concatBytes(...frames));
+    }) as typeof fetch;
+
+    {
+      const video = new MockVideoElement();
+      const { engine, getMediaSource } = makeEngine();
+      const manifest: NativeStreamManifestDTO = {
+        duration_ms: 8_000,
+        grid_duration_ms: 4000,
+        video: {
+          codec: 'avc1.640028',
+          stream_url_template: '/media/v1/assets/1/stream?ticket=t&tier=transcode&track=video&profile=1080p',
+        },
+      };
+      const player = new NativeMediaFramePlayer(
+        {
+          video: video as unknown as HTMLVideoElement,
+          manifest,
+          resolveUrl: (p) => `http://localhost${p}`,
+        },
+        engine,
+      );
+      player.attach();
+      const ms = getMediaSource();
+      ms.triggerSourceOpen();
+      await waitFor(() => ms.ended, 2000);
+      assert.equal(discUrls.length, 2);
+      assert.doesNotMatch(discUrls[1]!, /skip_init=/);
       player.destroy();
     }
   } finally {
