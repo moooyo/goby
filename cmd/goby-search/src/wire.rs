@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -69,6 +69,17 @@ impl Request {
             | Request::Shutdown { seq } => *seq,
         }
     }
+
+    pub fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Request::Reset { .. }
+                | Request::UpsertBatch { .. }
+                | Request::DeleteItems { .. }
+                | Request::DeleteLibrary { .. }
+                | Request::Commit { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +95,8 @@ pub struct SearchDocument {
     #[serde(default)]
     pub release_year: i16,
     #[serde(default)]
+    pub premiere_date: String,
+    #[serde(default)]
     pub premiere_day: i64,
     #[serde(default)]
     pub added_at_ms: i64,
@@ -91,6 +104,20 @@ pub struct SearchDocument {
     pub community_rating: f32,
     #[serde(default)]
     pub parental_rating: i16,
+    #[serde(default)]
+    pub poster_blob_key: String,
+    #[serde(default)]
+    pub backdrop_blob_key: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub series_id: i64,
+    #[serde(default)]
+    pub parent_id: i64,
+    #[serde(default)]
+    pub group_num: i32,
+    #[serde(default)]
+    pub item_num: i32,
     #[serde(default)]
     pub genres: Vec<String>,
     #[serde(default)]
@@ -103,6 +130,84 @@ pub struct SearchDocument {
     pub video_codecs: Vec<String>,
     #[serde(default)]
     pub max_height: i32,
+}
+
+/// Static ItemSummary projection stored directly inside Tantivy so search and
+/// grid queries require ZERO PostgreSQL static-table JOINs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredSummary {
+    pub id: i64,
+    pub library_id: i64,
+    pub kind: String,
+    pub title: String,
+    pub sort_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub original_title: String,
+    #[serde(default, skip_serializing_if = "is_zero_i16")]
+    pub release_year: i16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub premiere_date: String,
+    #[serde(default, skip_serializing_if = "is_zero_i16")]
+    pub parental_rating: i16,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub community_rating: f32,
+    #[serde(default)]
+    pub added_at_unix: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub poster_blob_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub backdrop_blob_key: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub duration_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub series_id: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub parent_id: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub group_num: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub item_num: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+fn is_zero_i16(v: &i16) -> bool {
+    *v == 0
+}
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+impl From<&SearchDocument> for StoredSummary {
+    fn from(d: &SearchDocument) -> Self {
+        Self {
+            id: d.item_id,
+            library_id: d.library_id,
+            kind: d.kind.clone(),
+            title: d.title.clone(),
+            sort_title: d.sort_title.clone(),
+            original_title: d.original_title.clone(),
+            release_year: d.release_year,
+            premiere_date: d.premiere_date.clone(),
+            parental_rating: d.parental_rating,
+            community_rating: d.community_rating,
+            added_at_unix: d.added_at_ms,
+            poster_blob_key: d.poster_blob_key.clone(),
+            backdrop_blob_key: d.backdrop_blob_key.clone(),
+            duration_ms: d.duration_ms,
+            series_id: d.series_id,
+            parent_id: d.parent_id,
+            group_num: d.group_num,
+            item_num: d.item_num,
+            tags: d.tags.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -193,6 +298,8 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item_ids: Option<Vec<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub summaries: Option<Vec<StoredSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<usize>,
 }
 
@@ -206,6 +313,7 @@ impl Response {
             doc_count: None,
             segment_count: None,
             item_ids: None,
+            summaries: None,
             total: None,
         }
     }
@@ -219,6 +327,7 @@ impl Response {
             doc_count: None,
             segment_count: None,
             item_ids: None,
+            summaries: None,
             total: None,
         }
     }

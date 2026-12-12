@@ -2603,7 +2603,7 @@ func TestWave3NativeGINTagsSoftDeleteAndContainerRollups(t *testing.T) {
 	}
 }
 
-func TestWave3SearchFallbackPGSearchBM25AndStockPG17(t *testing.T) {
+func TestWave3SearchFallbackCleanNormalizedSQL(t *testing.T) {
 	maxRating := int16(16)
 	acc := UserAccess{
 		UserID:            12,
@@ -2612,113 +2612,36 @@ func TestWave3SearchFallbackPGSearchBM25AndStockPG17(t *testing.T) {
 		BlockedTags:       []string{"NSFW"},
 	}
 
-	// 1. ParadeDB pg_search BM25 path (with Tantivy syntax escaping).
-	bm25SQL, bm25Args := buildSearchFallbackSQL(true, acc, []int64{1, 2}, "matrix: 1999", []ItemKind{KindMovie}, 20)
+	// Search fallback uses clean normalized SQL without retired posting tables or paradedb.
+	stockSQL, stockArgs := buildSearchFallbackQuery(acc, []int64{1, 2}, "體國 Café 2024", []ItemKind{KindMovie}, 20)
+	for _, forbidden := range []string{"paradedb", "catalog_item_cjk_bigrams", "catalog_item_search_tokens", "ci.cjk_bigrams"} {
+		if strings.Contains(stockSQL, forbidden) {
+			t.Errorf("clean PG17 search fallback must not reference retired %q:\n%s", forbidden, stockSQL)
+		}
+	}
 	for _, must := range []string{
 		"ci.deleted_at IS NULL",
-		"ci.id @@@ paradedb.parse(",
-		"ORDER BY paradedb.score(ci.id) DESC, ci.id ASC",
 		"ci.kind = ANY(",
 		"ci.parental_rating IS NULL OR ci.parental_rating <= ",
 		"(cm.tags IS NULL OR NOT (cm.tags && ",
 		"LEFT JOIN user_container_state ucs ON ucs.user_id = ",
 	} {
-		if !strings.Contains(bm25SQL, must) {
-			t.Errorf("pg_search BM25 SQL missing %q:\n%s", must, bm25SQL)
+		if !strings.Contains(stockSQL, must) {
+			t.Errorf("clean PG17 search fallback missing %q:\n%s", must, stockSQL)
 		}
 	}
-	limitPos := strings.Index(bm25SQL, "LIMIT $")
-	bm25Pos := strings.Index(bm25SQL, "paradedb.parse(")
-	if bm25Pos < 0 || limitPos < 0 || bm25Pos >= limitPos {
-		t.Errorf("expected paradedb.parse filter before LIMIT:\n%s", bm25SQL)
-	}
-	foundQueryArg := false
-	for _, a := range bm25Args {
-		if s, ok := a.(string); ok && s == `matrix\: 1999` {
-			foundQueryArg = true
-		}
-	}
-	if !foundQueryArg {
-		t.Errorf("pg_search BM25 args missing escaped query 'matrix\\: 1999': %#v", bm25Args)
-	}
-
-	// 2. Stock PG17 multi-token folded search_text + CJK bigram GIN path (zero COALESCE).
-	stockSQL, stockArgs := buildSearchFallbackSQL(false, acc, []int64{1, 2}, "體國 Café 2024", []ItemKind{KindMovie}, 20)
-	if strings.Contains(stockSQL, "paradedb") || strings.Contains(stockSQL, "@@@") {
-		t.Errorf("stock PG17 search SQL must not reference paradedb:\n%s", stockSQL)
-	}
-	if !strings.Contains(stockSQL, "ci.deleted_at IS NULL") {
-		t.Errorf("stock PG17 search SQL missing ci.deleted_at IS NULL:\n%s", stockSQL)
-	}
-	if !strings.Contains(stockSQL, "ci.cjk_bigrams @> ") {
-		t.Errorf("stock PG17 search SQL missing CJK bigram GIN predicate:\n%s", stockSQL)
-	}
-	if got := strings.Count(stockSQL, "ci.search_text LIKE "); got != 2 {
-		t.Errorf("expected 2 direct multi-token search_text LIKE predicates (for cafe & 2024), got %d:\n%s", got, stockSQL)
-	}
-	if strings.Contains(stockSQL, "COALESCE(ci.search_text") {
-		t.Errorf("stock PG17 search SQL must not wrap NOT NULL search_text in COALESCE:\n%s", stockSQL)
-	}
-	wantTokens := map[string]bool{"%cafe%": false, "%2024%": false}
-	foundCJKBigram := false
+	wantTokens := map[string]bool{"%体国%": false, "%cafe%": false, "%2024%": false}
 	for _, a := range stockArgs {
-		switch v := a.(type) {
-		case string:
-			if _, tracked := wantTokens[v]; tracked {
-				wantTokens[v] = true
-			}
-		case []string:
-			for _, bg := range v {
-				if bg == "体国" {
-					foundCJKBigram = true
-				}
+		if s, ok := a.(string); ok {
+			if _, tracked := wantTokens[s]; tracked {
+				wantTokens[s] = true
 			}
 		}
-	}
-	if !foundCJKBigram {
-		t.Errorf("stock PG17 search args missing folded CJK bigram '体国'; args=%#v", stockArgs)
 	}
 	for tok, found := range wantTokens {
 		if !found {
-			t.Errorf("stock PG17 search args missing folded token %q; args=%#v", tok, stockArgs)
+			t.Errorf("clean PG17 search fallback args missing folded token %q; args=%#v", tok, stockArgs)
 		}
-	}
-
-	// 3. Single 2-rune CJK bigram O(K) B-Tree posting fast path (e.g. "星际").
-	cjkSQL, cjkArgs := buildSearchFallbackSQL(false, acc, []int64{1, 2}, "星际", []ItemKind{KindMovie}, 24)
-	for _, must := range []string{
-		"FROM catalog_item_cjk_bigrams b",
-		"WHERE b.bigram = (",
-		`ORDER BY b.sort_title_lower COLLATE "C" ASC, b.item_id ASC`,
-		`lower(ci.title) COLLATE "C" >= (`,
-		`lower(ci.title) COLLATE "C" < (`,
-		`lower(ci.original_title) COLLATE "C" >= (`,
-		"ci.deleted_at IS NULL",
-	} {
-		if !strings.Contains(cjkSQL, must) {
-			t.Errorf("single-bigram CJK O(K) SQL missing %q:\n%s", must, cjkSQL)
-		}
-	}
-	if strings.Contains(cjkSQL, "ci.cjk_bigrams @>") {
-		t.Errorf("single-bigram CJK O(K) SQL should use catalog_item_cjk_bigrams B-Tree instead of GIN scan:\n%s", cjkSQL)
-	}
-	if strings.Contains(cjkSQL, " LIKE ") {
-		t.Errorf("single-bigram CJK O(K) SQL must use [lower, upper) range bounds instead of parameterized LIKE:\n%s", cjkSQL)
-	}
-	foundExactBG := false
-	foundUpper := false
-	for _, a := range cjkArgs {
-		if s, ok := a.(string); ok {
-			if s == "星际" {
-				foundExactBG = true
-			}
-			if s == "星陆" {
-				foundUpper = true
-			}
-		}
-	}
-	if !foundExactBG || !foundUpper {
-		t.Errorf("single-bigram CJK O(K) args missing bigram/upper bound: %#v", cjkArgs)
 	}
 }
 
@@ -3738,14 +3661,14 @@ func TestBuildLongTailQueryUnfilteredUsesO1CountsAndDirectIndexScan(t *testing.T
 		t.Fatalf("expected O(1) SUM(item_count) direct scan for AllLibraries browse:\n%s", sqlAll)
 	}
 
-	// 3. Single-genre browse uses O(1) library_genre_counts + O(LIMIT) catalog_item_genres.
+	// 3. Single-genre fallback uses normalized catalog_metadata.genres && filter (retired catalog_item_genres).
 	sqlGenre, genreArgs, ok := buildLongTailQuery(acc1, LongTailFilter{
 		Kinds:  []ItemKind{KindMovie},
 		Genres: []string{"Sci-Fi"},
 		Limit:  50,
 	})
-	if !ok || strings.Contains(sqlGenre, "WITH matched AS") || !strings.Contains(sqlGenre, "library_genre_counts") || !strings.Contains(sqlGenre, "FROM catalog_item_genres g") {
-		t.Fatalf("expected O(1)/O(LIMIT) catalog_item_genres fastpath for single-genre filter:\n%s", sqlGenre)
+	if !ok || !strings.Contains(sqlGenre, "cm.genres && ") || strings.Contains(sqlGenre, "catalog_item_genres") {
+		t.Fatalf("expected clean cm.genres && query without retired catalog_item_genres:\n%s", sqlGenre)
 	}
 	for i := 1; i <= len(genreArgs); i++ {
 		if !strings.Contains(sqlGenre, fmt.Sprintf("$%d", i)) {
@@ -3796,94 +3719,17 @@ func TestBuildLongTailQueryUnfilteredUsesO1CountsAndDirectIndexScan(t *testing.T
 	}
 }
 
-func TestBuildSearchFallbackSQLNonCJKUsesPrefixShortCircuit(t *testing.T) {
-	maxRating := int16(13)
-	acc := UserAccess{
-		UserID:            7,
-		AllowedLibraries:  map[int64]struct{}{1: {}},
-		MaxParentalRating: &maxRating,
-		BlockedTags:       []string{"NSFW"},
-	}
-	sqlText, args := buildSearchFallbackSQL(false, acc, []int64{1}, "Cosmos", []ItemKind{KindMovie}, 30)
-	for _, must := range []string{
-		"WITH title_prefix_raw AS MATERIALIZED",
-		"orig_prefix_raw AS MATERIALIZED",
-		"exact_prefix AS MATERIALIZED",
-		"token_hits AS MATERIALIZED",
-		"FROM catalog_item_search_tokens t",
-		`lower(ci.title) COLLATE "C" >= (`,
-		`WHERE (SELECT COUNT(*) FROM exact_prefix) < `,
-		`WHERE ((SELECT COUNT(*) FROM exact_prefix) + (SELECT COUNT(*) FROM token_hits)) < `,
-		"ci.search_text LIKE ",
-	} {
-		if !strings.Contains(sqlText, must) {
-			t.Fatalf("expected %q in non-CJK prefix short-circuit SQL:\n%s", must, sqlText)
-		}
-	}
-	firstLimit := strings.Index(sqlText, "LIMIT ")
-	if firstLimit < 0 {
-		t.Fatalf("expected LIMIT in SQL:\n%s", sqlText)
-	}
-	for _, rbacPred := range []string{"ci.kind = ANY(", "ci.parental_rating <=", "catalog_metadata cm"} {
-		pos := strings.Index(sqlText, rbacPred)
-		if pos < 0 || pos > firstLimit {
-			t.Fatalf("expected RBAC predicate %q before first LIMIT (pos=%d, limit=%d):\n%s", rbacPred, pos, firstLimit, sqlText)
-		}
-	}
-	foundLower := false
-	foundUpper := false
-	for _, a := range args {
-		if s, ok := a.(string); ok {
-			if s == "cosmos" {
-				foundLower = true
-			}
-			if s == "cosmot" {
-				foundUpper = true
-			}
-		}
-	}
-	if !foundLower || !foundUpper {
-		t.Fatalf("expected [cosmos, cosmot) prefix bounds in args, got %#v", args)
-	}
-}
-
-func TestBuildLibraryFallbackAnchoredQueryAndOuterRowNumber(t *testing.T) {
+func TestBuildLibraryFallbackOuterRowNumber(t *testing.T) {
 	acc := UserAccess{UserID: 7, AllowedLibraries: map[int64]struct{}{1: {}}}
 
-	// Standard fallback query should compute ROW_NUMBER() outside LIMIT/OFFSET via page_ids.
+	// Standard fallback query should compute ROW_NUMBER() outside LIMIT/OFFSET via page_ids
+	// and must not reference retired library_grid_versions.
 	stdSQL, _ := buildLibraryFallbackQuery(acc, 1, KindMovie, SortBySortTitle, false, 25000, 50)
 	if !strings.Contains(stdSQL, "page_ids AS (") || !strings.Contains(stdSQL, "ROW_NUMBER() OVER () AS rn") {
 		t.Fatalf("expected page_ids + outer ROW_NUMBER() in standard library fallback SQL:\n%s", stdSQL)
 	}
-
-	// Anchored query (ASC SortTitle) should emit MVCC version-guarded fast_ids + fallback_ids.
-	ascSQL, ascArgs := buildLibraryFallbackAnchoredQuery(
-		acc, 1, KindMovie, SortBySortTitle, false, 25000, 50,
-		42, gridAnchor{sortTitle: "solaris chronicle 24832", id: 24832}, 168,
-	)
-	for _, must := range []string{
-		"library_grid_versions",
-		"AS cur_ver",
-		"WHERE (SELECT cur_ver FROM counted) = ",
-		"WHERE (SELECT cur_ver FROM counted) <> ",
-		`(lower(ci.sort_title) COLLATE "C", ci.id) > (`,
-		"c.cur_ver",
-	} {
-		if !strings.Contains(ascSQL, must) {
-			t.Fatalf("expected %q in anchored ASC SQL:\n%s", must, ascSQL)
-		}
-	}
-	if len(ascArgs) != 9 {
-		t.Fatalf("expected 9 args for anchored kind-filtered ASC query, got %d (%#v)", len(ascArgs), ascArgs)
-	}
-
-	// Anchored query (DESC AddedAt) should flip comparison operator to '<'.
-	descSQL, _ := buildLibraryFallbackAnchoredQuery(
-		acc, 1, "", SortByAddedAt, true, 25000, 50,
-		99, gridAnchor{addedAt: time.Unix(1700000000, 0).UTC(), id: 12345}, 168,
-	)
-	if !strings.Contains(descSQL, "(ci.added_at, ci.id) < (") {
-		t.Fatalf("expected DESC AddedAt keyset comparison '<' in anchored SQL:\n%s", descSQL)
+	if strings.Contains(stdSQL, "library_grid_versions") {
+		t.Fatalf("library fallback SQL must not reference retired library_grid_versions:\n%s", stdSQL)
 	}
 }
 
@@ -3908,39 +3754,5 @@ func TestBuildHomeResumeQueryStreamsOrderedPrefixWithoutDuplicatePKLookup(t *tes
 	}
 	if got := homeLatestCacheKey([]int64{1, 3}, 20); got != "1,3|20" {
 		t.Fatalf("unexpected homeLatestCacheKey: %q", got)
-	}
-}
-
-func TestBuildSearchFallbackSQLAvoidsUnnestForSingleAndSmallMultiLib(t *testing.T) {
-	acc := UserAccess{UserID: 7, AllowedLibraries: map[int64]struct{}{1: {}, 2: {}}}
-
-	// Single-library CJK query must emit scalar library_id equality (no unnest)
-	// with every placeholder $1..$N referenced (zero parameter gaps) so PG17
-	// caches the generic prepared plan instead of re-planning every call.
-	singleCJK, singleArgs := buildSearchFallbackSQL(false, acc, []int64{1}, "星际", []ItemKind{KindMovie}, 30)
-	if strings.Contains(singleCJK, "unnest(") {
-		t.Fatalf("single-library CJK search should avoid unnest():\n%s", singleCJK)
-	}
-	if !strings.Contains(singleCJK, "WHERE ci.library_id = $") || !strings.Contains(singleCJK, "AND b.library_id = $") {
-		t.Fatalf("single-library CJK search should use scalar library_id equality:\n%s", singleCJK)
-	}
-	for i := 1; i <= len(singleArgs); i++ {
-		ph := fmt.Sprintf("$%d", i)
-		if !strings.Contains(singleCJK, ph) {
-			t.Fatalf("single-library CJK search has unused parameter %s (total args=%d):\n%s", ph, len(singleArgs), singleCJK)
-		}
-	}
-
-	// Small multi-library CJK query (2..8 libs) should use exact-cardinality VALUES
-	// with every placeholder $1..$N referenced.
-	multiCJK, multiArgs := buildSearchFallbackSQL(false, acc, []int64{1, 2}, "星际", []ItemKind{KindMovie}, 30)
-	if strings.Contains(multiCJK, "unnest(") || !strings.Contains(multiCJK, "(VALUES ") {
-		t.Fatalf("small multi-library CJK search should use exact-cardinality VALUES:\n%s", multiCJK)
-	}
-	for i := 1; i <= len(multiArgs); i++ {
-		ph := fmt.Sprintf("$%d", i)
-		if !strings.Contains(multiCJK, ph) {
-			t.Fatalf("multi-library CJK search has unused parameter %s (total args=%d):\n%s", ph, len(multiArgs), multiCJK)
-		}
 	}
 }

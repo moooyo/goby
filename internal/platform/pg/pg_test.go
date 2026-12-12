@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 19 {
-		t.Fatalf("expected 19 migrations (v1..v19), got %d", len(migrations))
+	if len(migrations) != 20 {
+		t.Fatalf("expected 20 migrations (v1..v20), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -81,6 +81,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[19].Name != "0019_schema_index_and_soft_delete_fixes.sql" {
 		t.Fatalf("unexpected v19 migration name %q", byVersion[19].Name)
 	}
+	if byVersion[20].Name != "0020_retire_pg_search_and_add_search_seq.sql" {
+		t.Fatalf("unexpected v20 migration name %q", byVersion[20].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -101,6 +104,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV17 := byVersion[17].SQL
 	sqlV18 := byVersion[18].SQL
 	sqlV19 := byVersion[19].SQL
+	sqlV20 := byVersion[20].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -432,8 +436,25 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if nonIdempotentIdx.MatchString(sqlV15) {
 		t.Errorf("migration v15 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
+	// Verify v20 retires in-DB search tables/triggers and introduces monotonic search_seq.
+	for _, mustContain := range []string{
+		"DROP TABLE IF EXISTS catalog_item_cjk_bigrams",
+		"DROP TABLE IF EXISTS catalog_item_search_tokens",
+		"DROP TABLE IF EXISTS catalog_item_genres",
+		"DROP TABLE IF EXISTS library_genre_counts",
+		"DROP TABLE IF EXISTS library_grid_versions",
+		"CREATE SEQUENCE IF NOT EXISTS catalog_items_search_seq_seq",
+		"CREATE INDEX IF NOT EXISTS catalog_items_search_seq_idx",
+	} {
+		if !strings.Contains(sqlV20, mustContain) {
+			t.Errorf("migration v20 missing required clause %q", mustContain)
+		}
+	}
 	if nonIdempotentIdx.MatchString(sqlV19) {
 		t.Errorf("migration v19 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+	if nonIdempotentIdx.MatchString(sqlV20) {
+		t.Errorf("migration v20 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 

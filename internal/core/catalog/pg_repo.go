@@ -150,10 +150,6 @@ func buildCountedPageWithUserTailExtra(userArg string, includeRollup bool, extra
 }
 
 const (
-	gridCheckpointMinOffset = 256
-	gridCheckpointStride    = 256
-	gridCheckpointMaxKeys   = 64
-
 	homeLatestCacheMaxKeys = 64
 	homeLatestCacheTTL     = 30 * time.Second
 )
@@ -167,43 +163,9 @@ type homeLatestCacheEntry struct {
 	cachedAt      time.Time
 }
 
-type gridCheckpointKey struct {
-	libraryID int64
-	kind      ItemKind
-	sortBy    SortField
-	desc      bool
-}
-
-type gridAnchor struct {
-	sortTitle string
-	addedAt   time.Time
-	id        int64
-}
-
-type gridCheckpointSet struct {
-	version int64
-	stride  int
-	anchors []gridAnchor
-}
-
-type gridCheckpointFlight struct {
-	done chan struct{}
-	set  *gridCheckpointSet
-	err  error
-}
-
-// PGRepository implements Repository against Goby's RFC v1.2 normalized PostgreSQL 17 schema.
+// PGRepository implements Repository against Goby's RFC v2.0 normalized PostgreSQL 17 schema.
 type PGRepository struct {
 	pool *pgxpool.Pool
-
-	pgSearchMu     sync.Mutex
-	pgSearchProbed bool
-	pgSearchOK     bool
-
-	gridCheckpointMu sync.RWMutex
-	gridCheckpoints  map[gridCheckpointKey]*gridCheckpointSet
-	gridFlightMu     sync.Mutex
-	gridFlights      map[gridCheckpointKey]*gridCheckpointFlight
 
 	homeLatestMu    sync.RWMutex
 	homeLatestCache map[string]*homeLatestCacheEntry
@@ -212,52 +174,6 @@ type PGRepository struct {
 // NewPGRepository constructs a PostgreSQL 17 catalog repository using pool.
 func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
-}
-
-// hasPGSearch reports whether both the ParadeDB pg_search extension and
-// catalog_items_bm25_idx exist. Transient DB errors are not latched.
-func (r *PGRepository) hasPGSearch(ctx context.Context) bool {
-	if r == nil || r.pool == nil {
-		return false
-	}
-	r.pgSearchMu.Lock()
-	if r.pgSearchProbed {
-		ok := r.pgSearchOK
-		r.pgSearchMu.Unlock()
-		return ok
-	}
-	r.pgSearchMu.Unlock()
-
-	var exists bool
-	err := r.pool.QueryRow(ctx, `
-		SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search')
-		   AND EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'catalog_items_bm25_idx')
-	`).Scan(&exists)
-	if err != nil {
-		return false
-	}
-	r.pgSearchMu.Lock()
-	r.pgSearchProbed = true
-	r.pgSearchOK = exists
-	r.pgSearchMu.Unlock()
-	return exists
-}
-
-// escapeParadeDBQuery escapes Tantivy query-parser metacharacters so arbitrary
-// user input (e.g. titles containing ":" or parentheses) cannot cause runtime
-// parse failures or field-targeted syntax injection.
-func escapeParadeDBQuery(raw string) string {
-	var sb strings.Builder
-	sb.Grow(len(raw) + 8)
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		switch c {
-		case '+', '-', '&', '|', '!', '(', ')', '{', '}', '[', ']', '^', '"', '~', '*', '?', ':', '\\', '/':
-			sb.WriteByte('\\')
-		}
-		sb.WriteByte(c)
-	}
-	return sb.String()
 }
 
 // SupportsLongTail reports that PGRepository executes full multi-facet SQL queries.
@@ -1072,153 +988,7 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 }
 
 // QueryLibraryFallback serves single-library browse queries directly from normalized
-// PostgreSQL 17 indexes when a library's CQRS shard is degraded or unloaded.
-// Uses a single MVCC-consistent CTE query for count + pagination + set-based duration join.
-func isCheckpointSortable(sortBy SortField) bool {
-	return sortBy == "" || sortBy == SortBySortTitle || sortBy == SortByAddedAt
-}
-
-func normalizeCheckpointSort(sortBy SortField) SortField {
-	if sortBy == "" {
-		return SortBySortTitle
-	}
-	return sortBy
-}
-
-func (r *PGRepository) getGridCheckpoint(key gridCheckpointKey) *gridCheckpointSet {
-	r.gridCheckpointMu.RLock()
-	defer r.gridCheckpointMu.RUnlock()
-	if r.gridCheckpoints == nil {
-		return nil
-	}
-	return r.gridCheckpoints[key]
-}
-
-func (r *PGRepository) storeGridCheckpoint(key gridCheckpointKey, set *gridCheckpointSet) {
-	r.gridCheckpointMu.Lock()
-	defer r.gridCheckpointMu.Unlock()
-	if r.gridCheckpoints == nil {
-		r.gridCheckpoints = make(map[gridCheckpointKey]*gridCheckpointSet)
-	}
-	if len(r.gridCheckpoints) >= gridCheckpointMaxKeys {
-		if _, exists := r.gridCheckpoints[key]; !exists {
-			clear(r.gridCheckpoints)
-		}
-	}
-	r.gridCheckpoints[key] = set
-}
-
-// loadGridCheckpoints snapshots library_grid_versions.grid_version and stride
-// keyset anchors in a single PostgreSQL MVCC query, deduplicated per key.
-func (r *PGRepository) loadGridCheckpoints(ctx context.Context, key gridCheckpointKey) (*gridCheckpointSet, error) {
-	r.gridFlightMu.Lock()
-	if r.gridFlights == nil {
-		r.gridFlights = make(map[gridCheckpointKey]*gridCheckpointFlight)
-	}
-	if flight, ok := r.gridFlights[key]; ok {
-		r.gridFlightMu.Unlock()
-		select {
-		case <-flight.done:
-			return flight.set, flight.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	flight := &gridCheckpointFlight{done: make(chan struct{})}
-	r.gridFlights[key] = flight
-	r.gridFlightMu.Unlock()
-
-	defer func() {
-		r.gridFlightMu.Lock()
-		delete(r.gridFlights, key)
-		r.gridFlightMu.Unlock()
-		close(flight.done)
-	}()
-
-	orderSQL := buildOrderByClause(key.sortBy, key.desc)
-	var args []any
-	args = append(args, key.libraryID)
-	kindCond := ""
-	if key.kind != "" {
-		args = append(args, string(key.kind))
-		kindCond = fmt.Sprintf(" AND ci.kind = $%d", len(args))
-	}
-	args = append(args, gridCheckpointStride)
-	strideArg := fmt.Sprintf("$%d", len(args))
-
-	var keyCol string
-	if key.sortBy == SortByAddedAt {
-		keyCol = "ci.added_at"
-	} else {
-		keyCol = `lower(ci.sort_title) COLLATE "C"`
-	}
-
-	query := fmt.Sprintf(`
-		WITH ver AS (
-			SELECT COALESCE((SELECT grid_version FROM library_grid_versions WHERE library_id = $1), 0)::bigint AS grid_version
-		),
-		ordered AS (
-			SELECT
-				ROW_NUMBER() OVER (ORDER BY %s) AS rn,
-				%s AS anchor_key,
-				ci.id
-			FROM catalog_items ci
-			WHERE ci.library_id = $1
-			  AND ci.deleted_at IS NULL%s
-		)
-		SELECT v.grid_version, o.anchor_key, o.id
-		FROM ver v
-		LEFT JOIN ordered o ON (o.rn %% %s) = 0
-		ORDER BY o.rn ASC NULLS LAST`, orderSQL, keyCol, kindCond, strideArg)
-
-	rows, err := r.pool.Query(ctx, query, args...)
-	if err != nil {
-		flight.err = err
-		return nil, err
-	}
-	defer rows.Close()
-
-	set := &gridCheckpointSet{stride: gridCheckpointStride}
-	for rows.Next() {
-		var (
-			ver     int64
-			itemID  *int64
-			sortKey *string
-			addedAt *time.Time
-		)
-		if key.sortBy == SortByAddedAt {
-			if err := rows.Scan(&ver, &addedAt, &itemID); err != nil {
-				flight.err = err
-				return nil, err
-			}
-		} else {
-			if err := rows.Scan(&ver, &sortKey, &itemID); err != nil {
-				flight.err = err
-				return nil, err
-			}
-		}
-		set.version = ver
-		if itemID == nil {
-			continue
-		}
-		a := gridAnchor{id: *itemID}
-		if key.sortBy == SortByAddedAt && addedAt != nil {
-			a.addedAt = *addedAt
-		} else if sortKey != nil {
-			a.sortTitle = *sortKey
-		}
-		set.anchors = append(set.anchors, a)
-	}
-	if err := rows.Err(); err != nil {
-		flight.err = err
-		return nil, err
-	}
-
-	r.storeGridCheckpoint(key, set)
-	flight.set = set
-	return set, nil
-}
-
+// PostgreSQL 17 indexes when embedded Tantivy search is not attached or warming up.
 func (r *PGRepository) QueryLibraryFallback(
 	ctx context.Context,
 	access UserAccess,
@@ -1239,70 +1009,6 @@ func (r *PGRepository) QueryLibraryFallback(
 	}
 	if limit < 0 {
 		limit = 0
-	}
-
-	// For deep unfiltered pages on keyset-sortable fields, seek directly from a
-	// cached stride checkpoint guarded inside the same PG17 MVCC snapshot by
-	// library_grid_versions.grid_version. If any concurrent write on any node
-	// changed the library, PG17 atomically executes the full OFFSET fallback
-	// branch inside the same query and we refresh the checkpoint set.
-	if offset >= gridCheckpointMinOffset && limit > 0 && !access.HasItemFilters() && isCheckpointSortable(sortBy) {
-		key := gridCheckpointKey{
-			libraryID: libraryID,
-			kind:      kind,
-			sortBy:    normalizeCheckpointSort(sortBy),
-			desc:      desc,
-		}
-		cp := r.getGridCheckpoint(key)
-		if cp == nil {
-			if loaded, err := r.loadGridCheckpoints(ctx, key); err == nil {
-				cp = loaded
-			}
-		}
-		if cp != nil && len(cp.anchors) > 0 {
-			anchorIdx := offset / cp.stride
-			if anchorIdx > len(cp.anchors) {
-				anchorIdx = len(cp.anchors)
-			}
-			anchor := cp.anchors[anchorIdx-1]
-			remOffset := offset - anchorIdx*cp.stride
-
-			selectSQL, args := buildLibraryFallbackAnchoredQuery(
-				access, libraryID, kind, key.sortBy, desc, offset, limit,
-				cp.version, anchor, remOffset,
-			)
-			rows, err := r.pool.Query(ctx, selectSQL, args...)
-			if err != nil {
-				return nil, 0, fmt.Errorf("catalog: anchored fallback query library %d: %w", libraryID, err)
-			}
-			defer rows.Close()
-
-			var (
-				items   []ItemSummary
-				total   int
-				curVer  int64
-				haveVer bool
-			)
-			for rows.Next() {
-				it, rowTotal, rowVer, hasItem, err := scanVersionedPagedItemSummaryWithUserRow(rows)
-				if err != nil {
-					return nil, 0, fmt.Errorf("catalog: scan anchored fallback item: %w", err)
-				}
-				total = rowTotal
-				curVer = rowVer
-				haveVer = true
-				if hasItem {
-					items = append(items, it)
-				}
-			}
-			if err := rows.Err(); err != nil {
-				return nil, 0, err
-			}
-			if haveVer && curVer != cp.version {
-				_, _ = r.loadGridCheckpoints(ctx, key)
-			}
-			return items, total, nil
-		}
 	}
 
 	selectSQL, args := buildLibraryFallbackQuery(access, libraryID, kind, sortBy, desc, offset, limit)
@@ -1331,107 +1037,6 @@ func (r *PGRepository) QueryLibraryFallback(
 		return nil, 0, err
 	}
 	return items, total, nil
-}
-
-func buildLibraryFallbackAnchoredQuery(
-	access UserAccess,
-	libraryID int64,
-	kind ItemKind,
-	sortBy SortField,
-	desc bool,
-	offset, limit int,
-	expectedVersion int64,
-	anchor gridAnchor,
-	remOffset int,
-) (string, []any) {
-	var conds []string
-	var args []any
-	addArg := func(v any) string {
-		args = append(args, v)
-		return fmt.Sprintf("$%d", len(args))
-	}
-
-	libArg := addArg(libraryID)
-	conds = append(conds,
-		"ci.library_id = "+libArg,
-		"ci.deleted_at IS NULL",
-	)
-	var kindArg string
-	if kind != "" {
-		kindArg = addArg(string(kind))
-		conds = append(conds, "ci.kind = "+kindArg)
-	}
-	whereSQL := strings.Join(conds, " AND ")
-
-	userArg := addArg(access.UserID)
-	limitArg := addArg(limit)
-	offsetArg := addArg(offset)
-	remOffsetArg := addArg(remOffset)
-	verArg := addArg(expectedVersion)
-	orderSQL := buildOrderByClause(sortBy, desc)
-
-	cmpOp := ">"
-	if desc {
-		cmpOp = "<"
-	}
-	var keysetPred string
-	if sortBy == SortByAddedAt {
-		anchorTimeArg := addArg(anchor.addedAt)
-		anchorIDArg := addArg(anchor.id)
-		keysetPred = fmt.Sprintf("(ci.added_at, ci.id) %s (%s, %s)", cmpOp, anchorTimeArg, anchorIDArg)
-	} else {
-		anchorSortArg := addArg(anchor.sortTitle)
-		anchorIDArg := addArg(anchor.id)
-		keysetPred = fmt.Sprintf(`(lower(ci.sort_title) COLLATE "C", ci.id) %s (%s COLLATE "C", %s)`, cmpOp, anchorSortArg, anchorIDArg)
-	}
-
-	var totalExpr string
-	if kindArg != "" {
-		totalExpr = fmt.Sprintf(`COALESCE((SELECT item_count FROM library_item_counts WHERE library_id = %s AND kind = %s), 0)::int`, libArg, kindArg)
-	} else {
-		totalExpr = fmt.Sprintf(`COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = %s), 0)::int`, libArg)
-	}
-
-	selectSQL := fmt.Sprintf(`
-		WITH counted AS (
-			SELECT
-				%s AS total_count,
-				COALESCE((SELECT grid_version FROM library_grid_versions WHERE library_id = %s), 0)::bigint AS cur_ver
-		),
-		fast_ids AS (
-			SELECT ci.id
-			FROM catalog_items ci
-			WHERE (SELECT cur_ver FROM counted) = %s
-			  AND %s
-			  AND %s
-			ORDER BY %s
-			LIMIT %s OFFSET %s
-		),
-		fallback_ids AS (
-			SELECT ci.id
-			FROM catalog_items ci
-			WHERE (SELECT cur_ver FROM counted) <> %s
-			  AND %s
-			ORDER BY %s
-			LIMIT %s OFFSET %s
-		),
-		page AS (
-			SELECT id, ROW_NUMBER() OVER () AS rn
-			FROM (
-				SELECT id FROM fast_ids
-				UNION ALL
-				SELECT id FROM fallback_ids
-			) p
-		),
-		%s
-		%s`,
-		totalExpr, libArg,
-		verArg, whereSQL, keysetPred, orderSQL, limitArg, remOffsetArg,
-		verArg, whereSQL, orderSQL, limitArg, offsetArg,
-		pageDurationsCTE,
-		buildCountedPageWithUserTailExtra(userArg, access.UserID > 0, ",\n\t\t\tc.cur_ver"),
-	)
-	return selectSQL, args
 }
 
 func buildLibraryFallbackQuery(
@@ -1640,7 +1245,7 @@ func (r *PGRepository) QueryHomeFallback(
 
 	const latestVersionHydrateSQL = `
 		SELECT
-			(SELECT COALESCE(SUM(grid_version), 0)::bigint FROM library_grid_versions WHERE library_id = ANY($1::bigint[])) AS cur_ver,
+			(SELECT COALESCE(MAX(search_seq), 0)::bigint FROM catalog_items) AS cur_ver,
 			uis.item_id,
 			uis.watched,
 			uis.position_ms,
@@ -1648,15 +1253,15 @@ func (r *PGRepository) QueryHomeFallback(
 			uis.favorite,
 			uis.last_played_at
 		FROM (SELECT 1) _anchor
-		LEFT JOIN user_item_state uis ON uis.user_id = $2 AND uis.item_id = ANY($3::bigint[])`
+		LEFT JOIN user_item_state uis ON uis.user_id = $1 AND uis.item_id = ANY($2::bigint[])`
 	const latestVersionAndSeriesSQL = `
 		SELECT
-			COALESCE((SELECT SUM(grid_version) FROM library_grid_versions WHERE library_id = ANY($1::bigint[])), 0)::bigint,
+			COALESCE((SELECT MAX(search_seq) FROM catalog_items), 0)::bigint,
 			COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = ANY($1::bigint[]) AND kind = 'series'), 0)::int`
 
 	if useLatestFastPath {
 		if hasUser && len(cachedLatest.itemIDs) > 0 {
-			batch.Queue(latestVersionHydrateSQL, allowedLibs, access.UserID, cachedLatest.itemIDs)
+			batch.Queue(latestVersionHydrateSQL, access.UserID, cachedLatest.itemIDs)
 		} else {
 			batch.Queue(latestVersionAndSeriesSQL, allowedLibs)
 		}
@@ -2408,74 +2013,10 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		filter.Favorite != nil
 	isTitleSort := filter.SortBy == "" || filter.SortBy == SortBySortTitle
 
-	// Hot-facet O(LIMIT) fast paths when no per-user access filter or complex
-	// multi-facet predicate restricts the query: avoids materializing and sorting
-	// tens of thousands of rows inside a doubly-referenced matched CTE.
+	// Hot-facet fast paths when no per-user access filter or complex multi-facet
+	// predicate restricts the query (multi-facet browsing runs in Tantivy).
 	if !hasAccessFilter && !hasComplexFacet {
-		// 3A. Single-genre grid (e.g. Genres=Sci-Fi, SortBy=SortTitle):
-		// O(1) total_count from library_genre_counts + O(LIMIT) Index-Only Scan
-		// on catalog_item_genres_pkey (genre, library_id, sort_title_lower, item_id) INCLUDE (kind).
-		if isTitleSort && len(normGenres) == 1 && len(filter.Years) == 0 && filter.Watched == nil {
-			genreArg := addArg(normGenres[0])
-			limitArg := addArg(filter.Limit)
-			offsetArg := addArg(filter.Offset)
-
-			gConds := []string{fmt.Sprintf(`g.genre = (%s COLLATE "C")`, genreArg)}
-			cConds := []string{fmt.Sprintf(`genre = (%s COLLATE "C")`, genreArg)}
-			if len(allowedLibs) == 1 {
-				gConds = append(gConds, "g.library_id = "+libCondForCount[len("library_id = "):])
-				cConds = append(cConds, libCondForCount)
-			} else if len(allowedLibs) > 1 {
-				gConds = append(gConds, "g."+libCondForCount)
-				cConds = append(cConds, libCondForCount)
-			}
-			if len(filter.Kinds) == 1 {
-				gConds = append(gConds, "g."+kindCondForCount)
-				cConds = append(cConds, kindCondForCount)
-			} else if len(filter.Kinds) > 1 {
-				gConds = append(gConds, "g."+kindCondForCount)
-				cConds = append(cConds, kindCondForCount)
-			}
-
-			var countedSQL string
-			if len(allowedLibs) == 1 && len(filter.Kinds) == 1 {
-				countedSQL = fmt.Sprintf(
-					`counted AS (SELECT COALESCE((SELECT item_count FROM library_genre_counts WHERE %s), 0)::int AS total_count)`,
-					strings.Join(cConds, " AND "),
-				)
-			} else {
-				countedSQL = fmt.Sprintf(
-					`counted AS (SELECT COALESCE((SELECT SUM(item_count) FROM library_genre_counts WHERE %s), 0)::int AS total_count)`,
-					strings.Join(cConds, " AND "),
-				)
-			}
-			gOrder := `g.sort_title_lower COLLATE "C" ASC, g.item_id ASC`
-			if filter.Desc {
-				gOrder = `g.sort_title_lower COLLATE "C" DESC, g.item_id DESC`
-			}
-			selectSQL := fmt.Sprintf(`
-				WITH %s,
-				page_ids AS (
-					SELECT g.item_id AS id
-					FROM catalog_item_genres g
-					WHERE %s
-					ORDER BY %s
-					LIMIT %s OFFSET %s
-				),
-				page AS (
-					SELECT id, ROW_NUMBER() OVER () AS rn
-					FROM page_ids
-				),
-				%s
-				%s`,
-				countedSQL, strings.Join(gConds, " AND "), gOrder, limitArg, offsetArg, pageDurationsCTE,
-				buildCountedPageWithUserTail(userArg, access.UserID > 0),
-			)
-			return selectSQL, args, true
-		}
-
-		// 3B. Single release-year grid (e.g. Years=2020, SortBy=SortTitle):
-		// Index-Only COUNT(*) + O(LIMIT) Index-Only Scan on catalog_items_lib_year_sort_active_idx.
+		// 3B. Single release-year grid (e.g. Years=2020, SortBy=SortTitle).
 		if isTitleSort && len(filter.Years) == 1 && len(normGenres) == 0 && filter.Watched == nil {
 			yearArg := addArg(filter.Years[0])
 			limitArg := addArg(filter.Limit)
@@ -2838,7 +2379,7 @@ func (r *PGRepository) QuerySearchFallback(
 		return nil, nil
 	}
 
-	selectSQL, args := buildSearchFallbackSQL(r.hasPGSearch(ctx), access, allowedLibs, q, kinds, limit)
+	selectSQL, args := buildSearchFallbackQuery(access, allowedLibs, q, kinds, limit)
 
 	rows, err := r.pool.Query(ctx, selectSQL, args...)
 	if err != nil {
@@ -2867,17 +2408,6 @@ func buildSearchFallbackQuery(
 	kinds []ItemKind,
 	limit int,
 ) (string, []any) {
-	return buildSearchFallbackSQL(false, access, allowedLibs, query, kinds, limit)
-}
-
-func buildSearchFallbackSQL(
-	usePGSearch bool,
-	access UserAccess,
-	allowedLibs []int64,
-	query string,
-	kinds []ItemKind,
-	limit int,
-) (string, []any) {
 	var args []any
 	addArg := func(v any) string {
 		args = append(args, v)
@@ -2885,576 +2415,62 @@ func buildSearchFallbackSQL(
 	}
 
 	userArg := addArg(access.UserID)
-	var (
-		libsArg      string
-		singleLibArg string
-		libCond      string
-	)
+	var libCond string
 	if len(allowedLibs) == 1 {
-		singleLibArg = addArg(allowedLibs[0])
-		libCond = fmt.Sprintf("ci.library_id = %s", singleLibArg)
+		libCond = fmt.Sprintf("ci.library_id = %s", addArg(allowedLibs[0]))
 	} else {
-		libsArg = addArg(allowedLibs)
-		libCond = fmt.Sprintf("ci.library_id = ANY(%s)", libsArg)
+		libCond = fmt.Sprintf("ci.library_id = ANY(%s)", addArg(allowedLibs))
 	}
 
 	conds := []string{
 		libCond,
 		"ci.deleted_at IS NULL",
 	}
-	kindStrs := normalizeItemKindStrings(kinds)
-	kindArg := ""
-	if len(kindStrs) > 0 {
-		kindArg = addArg(kindStrs)
-		conds = append(conds, fmt.Sprintf("ci.kind = ANY(%s::text[])", kindArg))
+	if kindStrs := normalizeItemKindStrings(kinds); len(kindStrs) > 0 {
+		conds = append(conds, fmt.Sprintf("ci.kind = ANY(%s::text[])", addArg(kindStrs)))
 	}
 	if access.MaxParentalRating != nil {
-		p := addArg(*access.MaxParentalRating)
-		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
+		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", addArg(*access.MaxParentalRating)))
 	}
 	pageMetaJoin := ""
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
 		pageMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
-		p := addArg(blockedTags)
-		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
+		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", addArg(blockedTags)))
 	}
 
-	tailSQL := buildPageItemWithUserTail(userArg, access.UserID > 0)
-
-	if usePGSearch {
-		queryArg := addArg(escapeParadeDBQuery(query))
-		conds = append(conds, fmt.Sprintf("ci.id @@@ paradedb.parse(%s)", queryArg))
-		limitArg := addArg(limit)
-
-		selectSQL := fmt.Sprintf(`
-		WITH page AS (
-			SELECT
-				ci.id,
-				ROW_NUMBER() OVER (
-					ORDER BY paradedb.score(ci.id) DESC, ci.id ASC
-				) AS rn
-			FROM catalog_items ci
-			%s
-			WHERE %s
-			ORDER BY paradedb.score(ci.id) DESC, ci.id ASC
-			LIMIT %s
-		),
-		%s
-		%s`,
-			pageMetaJoin, strings.Join(conds, " AND "),
-			limitArg, pageDurationsCTE, tailSQL,
-		)
-		return selectSQL, args
-	}
-
-	// Stock PG17 fallback: fold query tokens via textfold.NormalizeSearchText so multi-token,
-	// tags, release year, and folded CJK/diacritics match ci.search_text (maintained by
-	// catalog_items_search_*_trg). Isolate GIN-indexable predicates (cjk_bigrams @> for
-	// >=2-rune non-ASCII tokens, or search_text ILIKE for >=3-rune tokens) inside a
-	// MATERIALIZED search_hits CTE without library_id so PG17 always chooses the GIN
-	// index instead of scanning catalog_items_library_active_idx when stats are stale.
 	folded := textfold.NormalizeSearchText(query)
 	tokens := strings.Fields(folded)
 	if len(tokens) == 0 {
-		tokens = []string{strings.TrimSpace(query)}
+		tokens = []string{strings.ToLower(strings.TrimSpace(query))}
 	}
-	var allCJK []string
-	var seenCJK map[string]struct{}
-	var tokenConds []string
 	for _, tok := range tokens {
-		bigrams := extractCJKQueryBigrams(tok)
-		for _, bg := range bigrams {
-			if seenCJK == nil {
-				seenCJK = make(map[string]struct{})
-			}
-			if _, dup := seenCJK[bg]; !dup {
-				seenCJK[bg] = struct{}{}
-				allCJK = append(allCJK, bg)
-			}
-		}
-		// When a token is purely a single 2-rune non-ASCII bigram (e.g. "星际"),
-		// ci.cjk_bigrams @> ARRAY[tok] is an exact substring match and skips a
-		// redundant UTF-8 ILIKE recheck on every GIN candidate row.
-		if isExactCJKBigram(tok) {
-			continue
-		}
 		tokArg := addArg("%" + escapeILIKE(tok) + "%")
-		tokenConds = append(tokenConds, fmt.Sprintf(`ci.search_text LIKE %s ESCAPE '\'`, tokArg))
+		conds = append(conds, fmt.Sprintf(
+			`(lower(ci.title) LIKE %s ESCAPE '\' OR lower(ci.original_title) LIKE %s ESCAPE '\' OR ci.search_text LIKE %s ESCAPE '\')`,
+			tokArg, tokArg, tokArg,
+		))
 	}
 
-	lowerTrimmed := strings.ToLower(strings.TrimSpace(query))
-	lowerQueryArg := addArg(lowerTrimmed)
-
-	// Build shared prefix-probe CTEs (title_prefix_raw, orig_prefix_raw, exact_prefix)
-	// using per-library active COLLATE "C" B-Tree prefix indexes with explicit
-	// [lower, upper) range bounds so PG17 generic prepared plans always use an Index
-	// Scan, project (id, rank, sort_k) directly without redundant PK re-lookups, and
-	// enforce all item/RBAC filters (kind, parental_rating, blocked_tags) before LIMIT.
-	// For single-library queries we emit a scalar `library_id = $n` predicate (and
-	// for 2..8 libraries an exact-cardinality VALUES clause) instead of `unnest($n)`
-	// so PG17's generic-plan cost estimate is not inflated 10x by unnest's default
-	// 10-row estimate, ensuring generic prepared plans are cached after call #5.
-	var libSourceSQL string
-	if singleLibArg == "" {
-		if len(allowedLibs) <= 8 {
-			valRows := make([]string, len(allowedLibs))
-			for i := range allowedLibs {
-				valRows[i] = fmt.Sprintf("((%s::bigint[])[%d])", libsArg, i+1)
-			}
-			libSourceSQL = fmt.Sprintf("(VALUES %s) AS lib(id)", strings.Join(valRows, ", "))
-		} else {
-			libSourceSQL = fmt.Sprintf("unnest(%s::bigint[]) AS lib(id)", libsArg)
-		}
+	rankQuery := folded
+	if rankQuery == "" {
+		rankQuery = strings.ToLower(strings.TrimSpace(query))
 	}
-
-	buildPrefixCTEs := func(upperPrefixArg, limExpr string) string {
-		prefixExtraConds := ""
-		if len(conds) > 2 {
-			prefixExtraConds = "\n\t\t\t\t\t  AND " + strings.Join(conds[2:], "\n\t\t\t\t\t  AND ")
-		}
-		if singleLibArg != "" {
-			return fmt.Sprintf(`WITH title_prefix_raw AS MATERIALIZED (
-				SELECT
-					ci.id,
-					CASE WHEN lower(ci.title) = %s THEN 0 ELSE 1 END AS rank,
-					lower(ci.sort_title) COLLATE "C" AS sort_k
-				FROM catalog_items ci
-				%s
-				WHERE ci.library_id = %s
-				  AND ci.deleted_at IS NULL%s
-				  AND lower(ci.title) COLLATE "C" >= (%s COLLATE "C")
-				  AND lower(ci.title) COLLATE "C" < (%s COLLATE "C")
-				ORDER BY lower(ci.title) COLLATE "C" ASC, ci.id ASC
-				LIMIT %s
-			),
-			orig_prefix_raw AS MATERIALIZED (
-				SELECT
-					ci.id,
-					CASE WHEN lower(ci.original_title) = %s THEN 0 ELSE 1 END AS rank,
-					lower(ci.sort_title) COLLATE "C" AS sort_k
-				FROM catalog_items ci
-				%s
-				WHERE ci.library_id = %s
-				  AND ci.deleted_at IS NULL%s
-				  AND ci.original_title <> ''
-				  AND lower(ci.original_title) COLLATE "C" >= (%s COLLATE "C")
-				  AND lower(ci.original_title) COLLATE "C" < (%s COLLATE "C")
-				ORDER BY lower(ci.original_title) COLLATE "C" ASC, ci.id ASC
-				LIMIT %s
-			),
-			exact_prefix AS MATERIALIZED (
-				SELECT
-					id,
-					MIN(rank) AS rank,
-					MIN(sort_k) AS sort_k
-				FROM (
-					SELECT id, rank, sort_k FROM title_prefix_raw
-					UNION ALL
-					SELECT id, rank, sort_k FROM orig_prefix_raw
-				) raw_hits
-				GROUP BY id
-				ORDER BY MIN(rank) ASC, MIN(sort_k) ASC, id ASC
-				LIMIT %s
-			)`,
-				lowerQueryArg, pageMetaJoin, singleLibArg, prefixExtraConds, lowerQueryArg, upperPrefixArg, limExpr,
-				lowerQueryArg, pageMetaJoin, singleLibArg, prefixExtraConds, lowerQueryArg, upperPrefixArg, limExpr,
-				limExpr,
-			)
-		}
-		return fmt.Sprintf(`WITH title_prefix_raw AS MATERIALIZED (
-				SELECT hit.id, hit.rank, hit.sort_k
-				FROM %s
-				CROSS JOIN LATERAL (
-					SELECT
-						ci.id,
-						CASE WHEN lower(ci.title) = %s THEN 0 ELSE 1 END AS rank,
-						lower(ci.sort_title) COLLATE "C" AS sort_k
-					FROM catalog_items ci
-					%s
-					WHERE ci.library_id = lib.id
-					  AND ci.deleted_at IS NULL%s
-					  AND lower(ci.title) COLLATE "C" >= (%s COLLATE "C")
-					  AND lower(ci.title) COLLATE "C" < (%s COLLATE "C")
-					ORDER BY lower(ci.title) COLLATE "C" ASC, ci.id ASC
-					LIMIT %s
-				) hit
-			),
-			orig_prefix_raw AS MATERIALIZED (
-				SELECT hit.id, hit.rank, hit.sort_k
-				FROM %s
-				CROSS JOIN LATERAL (
-					SELECT
-						ci.id,
-						CASE WHEN lower(ci.original_title) = %s THEN 0 ELSE 1 END AS rank,
-						lower(ci.sort_title) COLLATE "C" AS sort_k
-					FROM catalog_items ci
-					%s
-					WHERE ci.library_id = lib.id
-					  AND ci.deleted_at IS NULL%s
-					  AND ci.original_title <> ''
-					  AND lower(ci.original_title) COLLATE "C" >= (%s COLLATE "C")
-					  AND lower(ci.original_title) COLLATE "C" < (%s COLLATE "C")
-					ORDER BY lower(ci.original_title) COLLATE "C" ASC, ci.id ASC
-					LIMIT %s
-				) hit
-			),
-			exact_prefix AS MATERIALIZED (
-				SELECT
-					id,
-					MIN(rank) AS rank,
-					MIN(sort_k) AS sort_k
-				FROM (
-					SELECT id, rank, sort_k FROM title_prefix_raw
-					UNION ALL
-					SELECT id, rank, sort_k FROM orig_prefix_raw
-				) raw_hits
-				GROUP BY id
-				ORDER BY MIN(rank) ASC, MIN(sort_k) ASC, id ASC
-				LIMIT %s
-			)`,
-			libSourceSQL, lowerQueryArg, pageMetaJoin, prefixExtraConds, lowerQueryArg, upperPrefixArg, limExpr,
-			libSourceSQL, lowerQueryArg, pageMetaJoin, prefixExtraConds, lowerQueryArg, upperPrefixArg, limExpr,
-			limExpr,
-		)
-	}
-
-	// O(K) fast path for single 2-rune CJK bigram queries (e.g. "星际"):
-	// 1. Exact/prefix matches (rank 0/1) resolve in O(LIMIT) via exact_prefix.
-	// 2. Substring matches (rank 2) are InitPlan-gated behind
-	//    `(SELECT COUNT(*) FROM exact_prefix) < limit`; when needed, they run an
-	//    Index-Only Scan per accessible library on catalog_item_cjk_bigrams_pkey
-	//    in pre-sorted order and stop after O(limit) rows.
-	// 3. Inline small bounded LIMIT values (1..100) as integer literals so PG17
-	//    knows exact CTE row counts in generic plans and caches the generic plan
-	//    after call #5 instead of re-planning on 100% of calls.
-	if upperPrefix, ok := nextUTF8PrefixBound(lowerTrimmed); ok && len(tokens) == 1 && len(allCJK) == 1 && len(tokenConds) == 0 {
-		bgArg := addArg(allCJK[0])
-		upperPrefixArg := addArg(upperPrefix)
-		var (
-			cjkLimitExpr    string
-			cjkSubLimitExpr string
-		)
-		if limit > 0 && limit <= 100 {
-			cjkLimitExpr = strconv.Itoa(limit)
-			cjkSubLimitExpr = strconv.Itoa(limit * 2)
-		} else {
-			cjkLimitExpr = addArg(limit)
-			cjkSubLimitExpr = addArg(limit * 2)
-		}
-
-		subKindCond := ""
-		if kindArg != "" {
-			subKindCond = fmt.Sprintf("\n\t\t\t\t\t  AND b.kind = ANY(%s::text[])", kindArg)
-		}
-		subFilterJoin := ""
-		if access.HasItemFilters() {
-			subFilterJoin = fmt.Sprintf(`
-					CROSS JOIN LATERAL (
-						SELECT 1
-						FROM catalog_items ci
-						%s
-						WHERE ci.id = b.item_id
-						  AND %s
-						LIMIT 1
-					) ok`, pageMetaJoin, strings.Join(conds, " AND "))
-		}
-
-		var subHitsSQL string
-		if singleLibArg != "" {
-			subHitsSQL = fmt.Sprintf(`sub_hits AS (
-				SELECT
-					raw.id,
-					2 AS rank,
-					raw.sort_k
-				FROM (
-					SELECT
-						b.item_id AS id,
-						b.sort_title_lower AS sort_k
-					FROM catalog_item_cjk_bigrams b%s
-					WHERE (SELECT COUNT(*) FROM exact_prefix) < %s
-					  AND b.bigram = (%s COLLATE "C")
-					  AND b.library_id = %s%s
-					ORDER BY b.sort_title_lower COLLATE "C" ASC, b.item_id ASC
-					LIMIT %s
-				) raw
-				WHERE NOT EXISTS (SELECT 1 FROM exact_prefix ep WHERE ep.id = raw.id)
-			)`, subFilterJoin, cjkLimitExpr, bgArg, singleLibArg, subKindCond, cjkSubLimitExpr)
-		} else {
-			subHitsSQL = fmt.Sprintf(`sub_hits AS (
-				SELECT
-					hit.id,
-					2 AS rank,
-					hit.sort_k
-				FROM %s
-				CROSS JOIN LATERAL (
-					SELECT
-						b.item_id AS id,
-						b.sort_title_lower AS sort_k
-					FROM catalog_item_cjk_bigrams b%s
-					WHERE b.bigram = (%s COLLATE "C")
-					  AND b.library_id = lib.id%s
-					ORDER BY b.sort_title_lower COLLATE "C" ASC, b.item_id ASC
-					LIMIT %s
-				) hit
-				WHERE (SELECT COUNT(*) FROM exact_prefix) < %s
-				  AND NOT EXISTS (SELECT 1 FROM exact_prefix ep WHERE ep.id = hit.id)
-			)`, libSourceSQL, subFilterJoin, bgArg, subKindCond, cjkSubLimitExpr, cjkLimitExpr)
-		}
-
-		selectSQL := fmt.Sprintf(`
-			%s,
-			%s,
-			page AS (
-				SELECT top.id, ROW_NUMBER() OVER () AS rn
-				FROM (
-					SELECT id, rank, sort_k FROM exact_prefix
-					UNION ALL
-					SELECT id, rank, sort_k FROM sub_hits
-					ORDER BY rank ASC, sort_k ASC, id ASC
-					LIMIT %s
-				) top
-			),
-			%s
-			%s`,
-			buildPrefixCTEs(upperPrefixArg, cjkLimitExpr),
-			subHitsSQL,
-			cjkLimitExpr,
-			pageDurationsCTE, tailSQL,
-		)
-		return selectSQL, args
-	}
-
-	// 3-tier O(K) InitPlan cascade for single ASCII alphanumeric word queries
-	// (e.g. "Cosmos" or mid-title word "Odyssey"):
-	// 1. exact_prefix (rank 0/1): COLLATE "C" prefix B-Tree index scan.
-	// 2. token_hits (rank 2): InitPlan-gated O(LIMIT) Index-Only Scan on
-	//    catalog_item_search_tokens_pkey (token, library_id, sort_title_lower,
-	//    item_id) INCLUDE (kind) when exact_prefix has < limit rows.
-	// 3. sub_hits (rank 2): InitPlan-gated pg_trgm fallback ONLY when exact_prefix
-	//    + token_hits still have < limit rows (preserving partial mid-word recall).
-	if upperPrefix, ok := nextUTF8PrefixBound(lowerTrimmed); ok && len(tokens) == 1 && len(allCJK) == 0 && len(tokenConds) == 1 && isExactASCIIAlnumToken(tokens[0]) {
-		upperPrefixArg := addArg(upperPrefix)
-		tokExactArg := addArg(tokens[0])
-		var (
-			enLimitExpr    string
-			enSubLimitExpr string
-		)
-		if !access.HasItemFilters() && limit > 0 && limit <= 100 {
-			enLimitExpr = strconv.Itoa(limit)
-			enSubLimitExpr = strconv.Itoa(limit * 2)
-		} else {
-			enLimitExpr = addArg(limit)
-			enSubLimitExpr = addArg(limit * 2)
-		}
-
-		tokKindCond := ""
-		if kindArg != "" {
-			tokKindCond = fmt.Sprintf("\n\t\t\t\t\t  AND t.kind = ANY(%s::text[])", kindArg)
-		}
-		tokFilterJoin := ""
-		if access.HasItemFilters() {
-			tokFilterJoin = fmt.Sprintf(`
-					CROSS JOIN LATERAL (
-						SELECT 1
-						FROM catalog_items ci
-						%s
-						WHERE ci.id = t.item_id
-						  AND %s
-						LIMIT 1
-					) ok`, pageMetaJoin, strings.Join(conds, " AND "))
-		}
-
-		var tokenHitsSQL string
-		if singleLibArg != "" {
-			tokenHitsSQL = fmt.Sprintf(`token_hits AS MATERIALIZED (
-				SELECT
-					raw.id,
-					2 AS rank,
-					raw.sort_k
-				FROM (
-					SELECT
-						t.item_id AS id,
-						t.sort_title_lower AS sort_k
-					FROM catalog_item_search_tokens t%s
-					WHERE (SELECT COUNT(*) FROM exact_prefix) < %s
-					  AND t.token = (%s COLLATE "C")
-					  AND t.library_id = %s%s
-					ORDER BY t.sort_title_lower COLLATE "C" ASC, t.item_id ASC
-					LIMIT %s
-				) raw
-				WHERE NOT EXISTS (SELECT 1 FROM exact_prefix ep WHERE ep.id = raw.id)
-			)`, tokFilterJoin, enLimitExpr, tokExactArg, singleLibArg, tokKindCond, enSubLimitExpr)
-		} else {
-			tokenHitsSQL = fmt.Sprintf(`token_hits AS MATERIALIZED (
-				SELECT
-					hit.id,
-					2 AS rank,
-					hit.sort_k
-				FROM %s
-				CROSS JOIN LATERAL (
-					SELECT
-						t.item_id AS id,
-						t.sort_title_lower AS sort_k
-					FROM catalog_item_search_tokens t%s
-					WHERE t.token = (%s COLLATE "C")
-					  AND t.library_id = lib.id%s
-					ORDER BY t.sort_title_lower COLLATE "C" ASC, t.item_id ASC
-					LIMIT %s
-				) hit
-				WHERE (SELECT COUNT(*) FROM exact_prefix) < %s
-				  AND NOT EXISTS (SELECT 1 FROM exact_prefix ep WHERE ep.id = hit.id)
-			)`, libSourceSQL, tokFilterJoin, tokExactArg, tokKindCond, enSubLimitExpr, enLimitExpr)
-		}
-
-		subConds := append(append([]string(nil), conds...), tokenConds...)
-		subRankExpr := fmt.Sprintf(`CASE
-						WHEN starts_with(lt.t, %s) THEN CASE WHEN lt.t = %s THEN 0 ELSE 1 END
-						WHEN ci.original_title <> '' AND starts_with(lower(ci.original_title), %s) THEN CASE WHEN lower(ci.original_title) = %s THEN 0 ELSE 1 END
-						ELSE 2
-					END`, lowerQueryArg, lowerQueryArg, lowerQueryArg, lowerQueryArg)
-
-		selectSQL := fmt.Sprintf(`
-			%s,
-			%s,
-			sub_hits AS (
-				SELECT
-					ci.id,
-					%s AS rank,
-					lower(ci.sort_title) COLLATE "C" AS sort_k
-				FROM catalog_items ci
-				%s
-				CROSS JOIN LATERAL (SELECT lower(ci.title) AS t) lt
-				WHERE ((SELECT COUNT(*) FROM exact_prefix) + (SELECT COUNT(*) FROM token_hits)) < %s
-				  AND %s
-				  AND NOT EXISTS (SELECT 1 FROM exact_prefix ep WHERE ep.id = ci.id)
-				  AND NOT EXISTS (SELECT 1 FROM token_hits th WHERE th.id = ci.id)
-				ORDER BY
-					%s ASC,
-					lower(ci.sort_title) COLLATE "C" ASC,
-					ci.id ASC
-				LIMIT %s
-			),
-			page AS (
-				SELECT top.id, ROW_NUMBER() OVER () AS rn
-				FROM (
-					SELECT id, rank, sort_k FROM exact_prefix
-					UNION ALL
-					SELECT id, rank, sort_k FROM token_hits
-					UNION ALL
-					SELECT id, rank, sort_k FROM sub_hits
-					ORDER BY rank ASC, sort_k ASC, id ASC
-					LIMIT %s
-				) top
-			),
-			%s
-			%s`,
-			buildPrefixCTEs(upperPrefixArg, enLimitExpr),
-			tokenHitsSQL,
-			subRankExpr, pageMetaJoin, enLimitExpr, strings.Join(subConds, " AND "), subRankExpr, enLimitExpr,
-			enLimitExpr,
-			pageDurationsCTE, tailSQL,
-		)
-		return selectSQL, args
-	}
-
+	lowerQueryArg := addArg(rankQuery)
 	limitArg := addArg(limit)
 
-	// Prefix-first O(K) short-circuit for multi-word / non-alnum non-CJK queries:
-	// Gate the fallback trigram/ILIKE substring scan behind an InitPlan check
-	// `(SELECT COUNT(*) FROM exact_prefix) < $limit`: when prefix hits already
-	// saturate LIMIT, PG17 skips the trigram scan entirely (One-Time Filter: false);
-	// otherwise it seamlessly backfills remaining substring matches in exact rank order.
-	if upperPrefix, ok := nextUTF8PrefixBound(lowerTrimmed); ok && len(allCJK) == 0 && len(tokenConds) > 0 {
-		upperPrefixArg := addArg(upperPrefix)
-		subConds := append(append([]string(nil), conds...), tokenConds...)
-		subRankExpr := fmt.Sprintf(`CASE
-						WHEN starts_with(lt.t, %s) THEN CASE WHEN lt.t = %s THEN 0 ELSE 1 END
-						WHEN ci.original_title <> '' AND starts_with(lower(ci.original_title), %s) THEN CASE WHEN lower(ci.original_title) = %s THEN 0 ELSE 1 END
-						ELSE 2
-					END`, lowerQueryArg, lowerQueryArg, lowerQueryArg, lowerQueryArg)
-
-		selectSQL := fmt.Sprintf(`
-			%s,
-			sub_hits AS (
-				SELECT
-					ci.id,
-					%s AS rank,
-					lower(ci.sort_title) COLLATE "C" AS sort_k
-				FROM catalog_items ci
-				%s
-				CROSS JOIN LATERAL (SELECT lower(ci.title) AS t) lt
-				WHERE (SELECT COUNT(*) FROM exact_prefix) < %s
-				  AND %s
-				  AND NOT EXISTS (SELECT 1 FROM exact_prefix ep WHERE ep.id = ci.id)
-				ORDER BY
-					%s ASC,
-					lower(ci.sort_title) COLLATE "C" ASC,
-					ci.id ASC
-				LIMIT %s
-			),
-			page AS (
-				SELECT top.id, ROW_NUMBER() OVER () AS rn
-				FROM (
-					SELECT id, rank, sort_k FROM exact_prefix
-					UNION ALL
-					SELECT id, rank, sort_k FROM sub_hits
-					ORDER BY rank ASC, sort_k ASC, id ASC
-					LIMIT %s
-				) top
-			),
-			%s
-			%s`,
-			buildPrefixCTEs(upperPrefixArg, limitArg),
-			subRankExpr, pageMetaJoin, limitArg, strings.Join(subConds, " AND "), subRankExpr, limitArg,
-			limitArg,
-			pageDurationsCTE, tailSQL,
-		)
-		return selectSQL, args
-	}
-
-	var fromClause string
-	var pageConds []string
-	if len(allCJK) > 0 {
-		bgArg := addArg(allCJK)
-		searchTextCol := ""
-		if len(tokenConds) > 0 {
-			searchTextCol = ", ci.search_text"
-		}
-		// Keep ONLY ci.cjk_bigrams @> inside search_hits (no deleted_at/library_id)
-		// so PG17 always chooses catalog_items_cjk_bigrams_gin_idx even before ANALYZE.
-		fromClause = fmt.Sprintf(`search_hits AS MATERIALIZED (
-			SELECT
-				ci.id, ci.library_id, ci.kind, ci.parental_rating, ci.deleted_at,
-				ci.title, ci.original_title, ci.sort_title%s
-			FROM catalog_items ci
-			WHERE ci.cjk_bigrams @> %s::text[]
-		),
-		page AS (`, searchTextCol, bgArg)
-		pageConds = append(append([]string(nil), conds...), tokenConds...)
-	} else {
-		fromClause = `page AS (`
-		pageConds = append(append([]string(nil), conds...), tokenConds...)
-	}
-	pageSource := "catalog_items ci"
-	if len(allCJK) > 0 {
-		pageSource = "search_hits ci"
-	}
-
-	// Push ORDER BY ... LIMIT inside a subquery BEFORE ROW_NUMBER() so PG17 uses
-	// O(N log K) Top-N Heapsort (25 KB) instead of full O(N log N) quicksort, and
-	// compute lower(title) once with C-level starts_with() + empty original_title guard.
 	rankExpr := fmt.Sprintf(`CASE
-						WHEN starts_with(lt.t, %s) THEN CASE WHEN lt.t = %s THEN 0 ELSE 1 END
-						WHEN ci.original_title <> '' AND starts_with(lower(ci.original_title), %s) THEN CASE WHEN lower(ci.original_title) = %s THEN 0 ELSE 1 END
-						ELSE 2
-					END`, lowerQueryArg, lowerQueryArg, lowerQueryArg, lowerQueryArg)
+		WHEN starts_with(lt.t, %s) THEN CASE WHEN lt.t = %s THEN 0 ELSE 1 END
+		WHEN ci.original_title <> '' AND starts_with(lower(ci.original_title), %s) THEN CASE WHEN lower(ci.original_title) = %s THEN 0 ELSE 1 END
+		ELSE 2
+	END`, lowerQueryArg, lowerQueryArg, lowerQueryArg, lowerQueryArg)
 
+	tailSQL := buildPageItemWithUserTail(userArg, access.UserID > 0)
 	selectSQL := fmt.Sprintf(`
-		WITH %s
+		WITH page AS (
 			SELECT top.id, ROW_NUMBER() OVER () AS rn
 			FROM (
 				SELECT ci.id
-				FROM %s
+				FROM catalog_items ci
 				%s
 				CROSS JOIN LATERAL (SELECT lower(ci.title) AS t) lt
 				WHERE %s
@@ -3467,34 +2483,11 @@ func buildSearchFallbackSQL(
 		),
 		%s
 		%s`,
-		fromClause,
-		pageSource, pageMetaJoin, strings.Join(pageConds, " AND "),
-		rankExpr,
-		limitArg, pageDurationsCTE, tailSQL,
+		pageMetaJoin, strings.Join(conds, " AND "),
+		rankExpr, limitArg,
+		pageDurationsCTE, tailSQL,
 	)
 	return selectSQL, args
-}
-
-// nextUTF8PrefixBound returns the tight exclusive upper bound for all UTF-8
-// strings starting with prefix under bytewise COLLATE "C" ordering (which is
-// strictly monotonic with Unicode scalar-value order). Using explicit
-// [prefix, upper) range predicates ensures PostgreSQL generic prepared plans
-// always choose a B-Tree Index Scan instead of falling back to a full scan on
-// parameterized LIKE $n.
-func nextUTF8PrefixBound(prefix string) (string, bool) {
-	runes := []rune(prefix)
-	for i := len(runes) - 1; i >= 0; i-- {
-		r := runes[i]
-		if r < 0x10FFFF {
-			next := r + 1
-			if next >= 0xD800 && next <= 0xDFFF {
-				next = 0xE000
-			}
-			runes[i] = next
-			return string(runes[:i+1]), true
-		}
-	}
-	return "", false
 }
 
 // QuerySeriesDrillDownFallback queries seasons of seriesID (when seasonID == 0) or

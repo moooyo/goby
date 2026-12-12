@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,40 +15,68 @@ import (
 	"github.com/moooyo/goby/internal/platform/search"
 )
 
-// SearchEngine is the protocol-neutral search and multi-facet grid boundary
-// (RFC: Embedded Node-Local Tantivy Search & Facet Offload).
-// Implementations return ordered item IDs and total counts; PostgreSQL 17
-// hydrates the page via SearchStore.
+// SearchEngine is the protocol-neutral search and multi-facet grid boundary.
+// Implementations store and return static ItemSummary projections directly so
+// catalog search and browsing execute zero static PostgreSQL JOINs.
 type SearchEngine interface {
+	IndexDir() string
 	Ready() bool
 	SetReady(ready bool)
+	Stats(ctx context.Context) (search.Stats, error)
 	Reset(ctx context.Context) error
 	UpsertBatch(ctx context.Context, docs []search.Document, commit bool) error
 	DeleteItems(ctx context.Context, itemIDs []int64, commit bool) error
 	DeleteLibrary(ctx context.Context, libraryID int64, commit bool) error
 	Commit(ctx context.Context) error
-	Search(ctx context.Context, q search.SearchQuery) ([]int64, error)
-	QueryGrid(ctx context.Context, q search.GridQuery) ([]int64, int, error)
+	Search(ctx context.Context, q search.SearchQuery) ([]search.Summary, error)
+	QueryGrid(ctx context.Context, q search.GridQuery) ([]search.Summary, int, error)
 }
 
-// SearchStore extends Repository with bulk document export, ordered page
-// hydration, and sparse per-user watched/favorite ID queries.
+// SearchStore extends Repository with monotonic search_seq delta export,
+// zero-catalog-JOIN user state overlay, and sparse watched/favorite ID sets.
 type SearchStore interface {
-	FetchSearchDocsBatch(ctx context.Context, afterID int64, limit int) (docs []search.Document, lastID int64, err error)
-	FetchSearchDocsByIDs(ctx context.Context, itemIDs []int64) (docs []search.Document, deletedIDs []int64, err error)
-	FetchSearchDocsByLibrary(ctx context.Context, libraryID int64, afterID int64, limit int) (docs []search.Document, lastID int64, err error)
-	HydrateItemSummariesByIDs(ctx context.Context, userID int64, orderedIDs []int64) ([]ItemSummary, error)
+	FetchSearchDeltaAfterSeq(ctx context.Context, afterSeq int64, limit int) (docs []search.Document, deletedIDs []int64, maxSeq int64, totalRows int, err error)
+	LoadUserStatesForSummaries(ctx context.Context, userID int64, items []ItemSummary) error
 	FetchUserWatchedItemIDs(ctx context.Context, userID int64, libraryIDs []int64) ([]int64, error)
 	FetchUserFavoriteItemIDs(ctx context.Context, userID int64, libraryIDs []int64) ([]int64, error)
 }
 
-// SetSearchEngine attaches an optional CatalogSearch backend (e.g. Tantivy)
-// to Service. When Ready() returns true in pgDirect mode, Search, BrowseLibrary,
-// and QueryLongTail route through the SearchEngine and hydrate pages from PG17.
+// SetSearchEngine attaches the embedded Tantivy SearchEngine to Service.
 func (s *Service) SetSearchEngine(engine SearchEngine) {
 	if s != nil {
 		s.searchEngine = engine
 	}
+}
+
+func summariesToItemSummaries(src []search.Summary) []ItemSummary {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]ItemSummary, len(src))
+	for i, ss := range src {
+		out[i] = ItemSummary{
+			ID:              ss.ID,
+			LibraryID:       ss.LibraryID,
+			Kind:            ItemKind(ss.Kind),
+			Title:           ss.Title,
+			SortTitle:       ss.SortTitle,
+			OriginalTitle:   ss.OriginalTitle,
+			ReleaseYear:     ss.ReleaseYear,
+			PremiereDate:    ss.PremiereDate,
+			ParentalRating:  ss.ParentalRating,
+			CommunityRating: ss.CommunityRating,
+			AddedAtUnix:     ss.AddedAtUnix,
+			PosterBlobKey:   ss.PosterBlobKey,
+			BackdropBlobKey: ss.BackdropBlobKey,
+			DurationMS:      ss.DurationMS,
+			SeriesID:        ss.SeriesID,
+			ParentID:        ss.ParentID,
+			GroupNum:        ss.GroupNum,
+			ItemNum:         ss.ItemNum,
+			Tags:            ss.Tags,
+		}
+	}
+	return out
 }
 
 func buildSearchAccessFilter(access UserAccess, allowedLibIDs []int64) search.AccessFilter {
@@ -94,7 +126,7 @@ func (s *Service) searchViaEngine(
 	if !ok {
 		return nil, false, nil
 	}
-	ids, err := s.searchEngine.Search(ctx, search.SearchQuery{
+	raw, err := s.searchEngine.Search(ctx, search.SearchQuery{
 		Q:      query,
 		Access: buildSearchAccessFilter(access, libIDs),
 		Kinds:  itemKindsToStrings(kinds),
@@ -103,14 +135,16 @@ func (s *Service) searchViaEngine(
 	if err != nil {
 		return nil, false, err
 	}
-	if len(ids) == 0 {
+	if len(raw) == 0 {
 		return nil, true, nil
 	}
-	items, err := store.HydrateItemSummariesByIDs(ctx, access.UserID, ids)
-	if err != nil {
-		return nil, false, err
+	items := summariesToItemSummaries(raw)
+	if access.UserID > 0 {
+		if err := store.LoadUserStatesForSummaries(ctx, access.UserID, items); err != nil {
+			return nil, false, err
+		}
+		s.overlayWriteThroughList(access.UserID, items)
 	}
-	s.overlayWriteThroughList(access.UserID, items)
 	return items, true, nil
 }
 
@@ -127,7 +161,6 @@ func (s *Service) queryGridViaEngine(
 		return nil, 0, false, nil
 	}
 
-	// Resolve effective library list against RBAC.
 	libs, err := s.getLibrariesPG(ctx)
 	if err != nil {
 		return nil, 0, false, err
@@ -150,7 +183,6 @@ func (s *Service) queryGridViaEngine(
 		return nil, 0, true, nil
 	}
 
-	// Sparse per-user watched/favorite filtering without writing user state to Tantivy.
 	var includeIDs *[]int64
 	var excludeIDs []int64
 
@@ -159,7 +191,6 @@ func (s *Service) queryGridViaEngine(
 		if err != nil {
 			return nil, 0, false, err
 		}
-		// Apply write-through deltas so Read-Your-Writes stays exact.
 		watchedIDs = s.applyWriteThroughWatchedSet(access.UserID, watchedIDs)
 		if *filter.Watched {
 			cp := watchedIDs
@@ -193,7 +224,7 @@ func (s *Service) queryGridViaEngine(
 		sortBy = SortBySortTitle
 	}
 
-	ids, total, err := s.searchEngine.QueryGrid(ctx, search.GridQuery{
+	raw, total, err := s.searchEngine.QueryGrid(ctx, search.GridQuery{
 		Access:         buildSearchAccessFilter(access, allowedLibs),
 		LibraryIDs:     allowedLibs,
 		Kinds:          itemKindsToStrings(filter.Kinds),
@@ -217,14 +248,16 @@ func (s *Service) queryGridViaEngine(
 	if err != nil {
 		return nil, 0, false, err
 	}
-	if len(ids) == 0 {
+	if len(raw) == 0 {
 		return nil, total, true, nil
 	}
-	items, err := store.HydrateItemSummariesByIDs(ctx, access.UserID, ids)
-	if err != nil {
-		return nil, 0, false, err
+	items := summariesToItemSummaries(raw)
+	if access.UserID > 0 {
+		if err := store.LoadUserStatesForSummaries(ctx, access.UserID, items); err != nil {
+			return nil, 0, false, err
+		}
+		s.overlayWriteThroughList(access.UserID, items)
 	}
-	s.overlayWriteThroughList(access.UserID, items)
 	return items, total, true, nil
 }
 
@@ -297,152 +330,188 @@ func intersectIDs(a, b []int64) []int64 {
 	return out
 }
 
-// SearchSyncer keeps a local SearchEngine synchronized with PostgreSQL 17 via
-// cold-start bulk build + debounced TopicCatalogDelta incremental updates.
+// SearchSyncer keeps a node-local Tantivy SearchEngine synchronized with
+// PostgreSQL 17 using the monotonic catalog_items.search_seq cursor persisted
+// on disk (<IndexDir>/sync.seq). Cold starts catch up from seq 0; restarts
+// resume in milliseconds; periodic full rebuilds are eliminated completely.
 type SearchSyncer struct {
 	store    SearchStore
 	engine   SearchEngine
 	eventBus bus.Bus
 	logger   *slog.Logger
 
-	debounce   time.Duration
-	batchSize  int
-	reconcile  time.Duration
+	debounce     time.Duration
+	batchSize    int
+	pollInterval time.Duration
 
 	mu          sync.Mutex
-	dirtyItems  map[int64]struct{}
-	dirtyLibs   map[int64]struct{}
+	lastSeq     int64
 	deletedLibs map[int64]struct{}
 	wakeCh      chan struct{}
 
-	cancel   context.CancelFunc
-	unsub    func()
-	wg       sync.WaitGroup
+	cancel context.CancelFunc
+	unsub  func()
+	wg     sync.WaitGroup
 }
 
-// SearchSyncerConfig configures SearchSyncer batching and reconciliation intervals.
+// SearchSyncerConfig configures SearchSyncer debounce, batch size, and fallback cursor poll.
 type SearchSyncerConfig struct {
-	Debounce  time.Duration
-	BatchSize int
-	Reconcile time.Duration
-	Logger    *slog.Logger
+	Debounce     time.Duration
+	BatchSize    int
+	PollInterval time.Duration
+	Logger       *slog.Logger
 }
 
-// NewSearchSyncer creates a SearchSyncer backed by store, engine, and optional eventBus.
+// NewSearchSyncer constructs a cursor-based SearchSyncer.
 func NewSearchSyncer(store SearchStore, engine SearchEngine, eventBus bus.Bus, cfg SearchSyncerConfig) *SearchSyncer {
 	if cfg.Debounce <= 0 {
-		cfg.Debounce = 200 * time.Millisecond
+		cfg.Debounce = 100 * time.Millisecond
 	}
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = 1000
 	}
-	if cfg.Reconcile <= 0 {
-		cfg.Reconcile = 15 * time.Minute
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 30 * time.Second
 	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &SearchSyncer{
-		store:       store,
-		engine:      engine,
-		eventBus:    eventBus,
-		logger:      logger,
-		debounce:    cfg.Debounce,
-		batchSize:   cfg.BatchSize,
-		reconcile:   cfg.Reconcile,
-		dirtyItems:  make(map[int64]struct{}),
-		dirtyLibs:   make(map[int64]struct{}),
-		deletedLibs: make(map[int64]struct{}),
-		wakeCh:      make(chan struct{}, 1),
+		store:        store,
+		engine:       engine,
+		eventBus:     eventBus,
+		logger:       logger,
+		debounce:     cfg.Debounce,
+		batchSize:    cfg.BatchSize,
+		pollInterval: cfg.PollInterval,
+		deletedLibs:  make(map[int64]struct{}),
+		wakeCh:       make(chan struct{}, 1),
 	}
 }
 
-// FullRebuild performs a synchronous cold full build of the Tantivy index from PostgreSQL 17
-// and marks the engine ready upon completion.
+func (sy *SearchSyncer) seqFilePath() string {
+	dir := strings.TrimSpace(sy.engine.IndexDir())
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "sync.seq")
+}
+
+func (sy *SearchSyncer) loadPersistedSeq(ctx context.Context) int64 {
+	path := sy.seqFilePath()
+	if path == "" {
+		return 0
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	// If the local index was wiped/recreated (e.g. schema upgrade), reset cursor to 0.
+	if st, err := sy.engine.Stats(ctx); err == nil && st.DocCount == 0 {
+		return 0
+	}
+	return v
+}
+
+func (sy *SearchSyncer) persistSeq(seq int64) {
+	path := sy.seqFilePath()
+	if path == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(seq, 10)+"\n"), 0o644); err == nil {
+		_ = os.Rename(tmp, path)
+	}
+}
+
+// LastSeq returns the highest search_seq committed into Tantivy.
+func (sy *SearchSyncer) LastSeq() int64 {
+	sy.mu.Lock()
+	defer sy.mu.Unlock()
+	return sy.lastSeq
+}
+
+// CatchUp incrementally applies all PostgreSQL changes with search_seq > lastSeq,
+// commits once, persists the new cursor, and marks the engine ready.
+func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
+	sy.mu.Lock()
+	delLibs := make([]int64, 0, len(sy.deletedLibs))
+	for id := range sy.deletedLibs {
+		delLibs = append(delLibs, id)
+	}
+	clear(sy.deletedLibs)
+	curSeq := sy.lastSeq
+	sy.mu.Unlock()
+
+	dirty := false
+	for _, libID := range delLibs {
+		if err := sy.engine.DeleteLibrary(ctx, libID, false); err != nil {
+			return applied, err
+		}
+		dirty = true
+	}
+
+	for {
+		docs, deletedIDs, maxSeq, totalRows, err := sy.store.FetchSearchDeltaAfterSeq(ctx, curSeq, sy.batchSize)
+		if err != nil {
+			return applied, err
+		}
+		if totalRows == 0 {
+			break
+		}
+		if len(deletedIDs) > 0 {
+			if err := sy.engine.DeleteItems(ctx, deletedIDs, false); err != nil {
+				return applied, err
+			}
+			dirty = true
+		}
+		if len(docs) > 0 {
+			if err := sy.engine.UpsertBatch(ctx, docs, false); err != nil {
+				return applied, err
+			}
+			dirty = true
+		}
+		applied += totalRows
+		curSeq = maxSeq
+		if totalRows < sy.batchSize {
+			break
+		}
+	}
+
+	if dirty {
+		if err := sy.engine.Commit(ctx); err != nil {
+			return applied, err
+		}
+	}
+
+	sy.mu.Lock()
+	sy.lastSeq = curSeq
+	sy.mu.Unlock()
+	sy.persistSeq(curSeq)
+	sy.engine.SetReady(true)
+	return applied, nil
+}
+
+// FullRebuild wipes Tantivy and rebuilds cleanly from search_seq = 0.
 func (sy *SearchSyncer) FullRebuild(ctx context.Context) (int, error) {
 	if err := sy.engine.Reset(ctx); err != nil {
 		return 0, err
 	}
-	var (
-		afterID int64
-		total   int
-	)
-	for {
-		docs, lastID, err := sy.store.FetchSearchDocsBatch(ctx, afterID, sy.batchSize)
-		if err != nil {
-			return total, err
-		}
-		if len(docs) == 0 {
-			break
-		}
-		if err := sy.engine.UpsertBatch(ctx, docs, false); err != nil {
-			return total, err
-		}
-		total += len(docs)
-		afterID = lastID
-		if len(docs) < sy.batchSize {
-			break
-		}
-	}
-	if err := sy.engine.Commit(ctx); err != nil {
-		return total, err
-	}
-	sy.engine.SetReady(true)
-	return total, nil
+	sy.mu.Lock()
+	sy.lastSeq = 0
+	sy.mu.Unlock()
+	sy.persistSeq(0)
+	return sy.CatchUp(ctx)
 }
 
-// SyncItems synchronously refreshes specific item IDs (upserting active rows and deleting soft-deleted/missing rows).
-func (sy *SearchSyncer) SyncItems(ctx context.Context, itemIDs []int64) error {
-	if len(itemIDs) == 0 {
-		return nil
-	}
-	docs, deleted, err := sy.store.FetchSearchDocsByIDs(ctx, itemIDs)
-	if err != nil {
-		return err
-	}
-	if len(deleted) > 0 {
-		if err := sy.engine.DeleteItems(ctx, deleted, false); err != nil {
-			return err
-		}
-	}
-	if len(docs) > 0 {
-		if err := sy.engine.UpsertBatch(ctx, docs, false); err != nil {
-			return err
-		}
-	}
-	return sy.engine.Commit(ctx)
-}
-
-// SyncLibrary synchronously replaces all indexed documents for libraryID.
-func (sy *SearchSyncer) SyncLibrary(ctx context.Context, libraryID int64) error {
-	if libraryID <= 0 {
-		return nil
-	}
-	if err := sy.engine.DeleteLibrary(ctx, libraryID, false); err != nil {
-		return err
-	}
-	var afterID int64
-	for {
-		docs, lastID, err := sy.store.FetchSearchDocsByLibrary(ctx, libraryID, afterID, sy.batchSize)
-		if err != nil {
-			return err
-		}
-		if len(docs) == 0 {
-			break
-		}
-		if err := sy.engine.UpsertBatch(ctx, docs, false); err != nil {
-			return err
-		}
-		afterID = lastID
-		if len(docs) < sy.batchSize {
-			break
-		}
-	}
-	return sy.engine.Commit(ctx)
-}
-
-// Start launches background initial build, bus subscription, and periodic reconciliation.
+// Start resumes from the persisted search_seq cursor, subscribes to TopicCatalogDelta
+// for low-latency wakeups, and polls the lightweight O(1) cursor index as a safety net.
 func (sy *SearchSyncer) Start(parentCtx context.Context) {
 	ctx, cancel := context.WithCancel(parentCtx)
 	sy.cancel = cancel
@@ -450,11 +519,9 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 	if sy.eventBus != nil {
 		sy.unsub = sy.eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
 			var payload struct {
-				LibraryID int64   `json:"library_id"`
-				Deleted   bool    `json:"deleted"`
-				ItemID    int64   `json:"item_id"`
-				ItemIDs   []int64 `json:"item_ids"`
-				AssetOnly bool    `json:"asset_only"`
+				LibraryID int64 `json:"library_id"`
+				Deleted   bool  `json:"deleted"`
+				AssetOnly bool  `json:"asset_only"`
 			}
 			if len(ev.Payload) > 0 {
 				_ = json.Unmarshal(ev.Payload, &payload)
@@ -462,23 +529,11 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 			if payload.AssetOnly {
 				return
 			}
-			sy.mu.Lock()
 			if payload.Deleted && payload.LibraryID > 0 {
+				sy.mu.Lock()
 				sy.deletedLibs[payload.LibraryID] = struct{}{}
-				delete(sy.dirtyLibs, payload.LibraryID)
-			} else if len(payload.ItemIDs) > 0 || payload.ItemID > 0 {
-				if payload.ItemID > 0 {
-					sy.dirtyItems[payload.ItemID] = struct{}{}
-				}
-				for _, id := range payload.ItemIDs {
-					if id > 0 {
-						sy.dirtyItems[id] = struct{}{}
-					}
-				}
-			} else if payload.LibraryID > 0 {
-				sy.dirtyLibs[payload.LibraryID] = struct{}{}
+				sy.mu.Unlock()
 			}
-			sy.mu.Unlock()
 			select {
 			case sy.wakeCh <- struct{}{}:
 			default:
@@ -489,16 +544,21 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 	sy.wg.Add(1)
 	go func() {
 		defer sy.wg.Done()
-		if n, err := sy.FullRebuild(ctx); err != nil {
+		resumed := sy.loadPersistedSeq(ctx)
+		sy.mu.Lock()
+		sy.lastSeq = resumed
+		sy.mu.Unlock()
+
+		if n, err := sy.CatchUp(ctx); err != nil {
 			if ctx.Err() == nil {
-				sy.logger.Warn("tantivy initial full rebuild failed; staying on PG fallback", "err", err)
+				sy.logger.Warn("tantivy initial catch-up failed; staying on PG fallback", "err", err)
 			}
 		} else {
-			sy.logger.Info("tantivy search index ready", "docs", n)
+			sy.logger.Info("tantivy search index ready", "applied", n, "last_seq", sy.LastSeq())
 		}
 
-		reconcileTicker := time.NewTicker(sy.reconcile)
-		defer reconcileTicker.Stop()
+		pollTicker := time.NewTicker(sy.pollInterval)
+		defer pollTicker.Stop()
 
 		for {
 			select {
@@ -512,53 +572,19 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 					return
 				case <-timer.C:
 				}
-				sy.flushPending(ctx)
-			case <-reconcileTicker.C:
-				if _, err := sy.FullRebuild(ctx); err != nil && ctx.Err() == nil {
-					sy.logger.Warn("tantivy periodic reconcile failed", "err", err)
+				if _, err := sy.CatchUp(ctx); err != nil && ctx.Err() == nil {
+					sy.logger.Warn("tantivy delta catch-up failed", "err", err)
+				}
+			case <-pollTicker.C:
+				if _, err := sy.CatchUp(ctx); err != nil && ctx.Err() == nil {
+					sy.logger.Warn("tantivy safety cursor poll failed", "err", err)
 				}
 			}
 		}
 	}()
 }
 
-func (sy *SearchSyncer) flushPending(ctx context.Context) {
-	sy.mu.Lock()
-	delLibs := make([]int64, 0, len(sy.deletedLibs))
-	for id := range sy.deletedLibs {
-		delLibs = append(delLibs, id)
-	}
-	dirtyLibs := make([]int64, 0, len(sy.dirtyLibs))
-	for id := range sy.dirtyLibs {
-		dirtyLibs = append(dirtyLibs, id)
-	}
-	dirtyItems := make([]int64, 0, len(sy.dirtyItems))
-	for id := range sy.dirtyItems {
-		dirtyItems = append(dirtyItems, id)
-	}
-	clear(sy.deletedLibs)
-	clear(sy.dirtyLibs)
-	clear(sy.dirtyItems)
-	sy.mu.Unlock()
-
-	for _, libID := range delLibs {
-		if err := sy.engine.DeleteLibrary(ctx, libID, true); err != nil && ctx.Err() == nil {
-			sy.logger.Warn("tantivy delete library failed", "library_id", libID, "err", err)
-		}
-	}
-	for _, libID := range dirtyLibs {
-		if err := sy.SyncLibrary(ctx, libID); err != nil && ctx.Err() == nil {
-			sy.logger.Warn("tantivy sync library failed", "library_id", libID, "err", err)
-		}
-	}
-	if len(dirtyItems) > 0 {
-		if err := sy.SyncItems(ctx, dirtyItems); err != nil && ctx.Err() == nil {
-			sy.logger.Warn("tantivy sync items failed", "count", len(dirtyItems), "err", err)
-		}
-	}
-}
-
-// Close stops background indexing and unsubscribes from the event bus.
+// Close stops background syncing and unsubscribes from the event bus.
 func (sy *SearchSyncer) Close() {
 	if sy == nil {
 		return

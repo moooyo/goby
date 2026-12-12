@@ -1350,16 +1350,20 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 		t.Fatalf("QuerySearchFallback('星際') len=%d want=%d", len(gotTrad), len(wantOrder))
 	}
 
-	// Soft-delete idToDelete and verify trigger immediately removes its posting rows.
+	// Soft-delete idToDelete and verify monotonic search_seq advances for incremental Tantivy sync.
+	var seqBefore int64
+	if err := pool.QueryRow(ctx, `SELECT search_seq FROM catalog_items WHERE id = $1`, idToDelete).Scan(&seqBefore); err != nil {
+		t.Fatalf("read search_seq before delete: %v", err)
+	}
 	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET deleted_at = NOW() WHERE id = $1`, idToDelete); err != nil {
 		t.Fatalf("soft-delete: %v", err)
 	}
-	var delPostings int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM catalog_item_cjk_bigrams WHERE item_id = $1`, idToDelete).Scan(&delPostings); err != nil {
-		t.Fatalf("count deleted postings: %v", err)
+	var seqAfter int64
+	if err := pool.QueryRow(ctx, `SELECT search_seq FROM catalog_items WHERE id = $1`, idToDelete).Scan(&seqAfter); err != nil {
+		t.Fatalf("read search_seq after delete: %v", err)
 	}
-	if delPostings != 0 {
-		t.Fatalf("expected 0 posting rows after soft-delete, got %d", delPostings)
+	if seqAfter <= seqBefore {
+		t.Fatalf("expected search_seq to advance on soft-delete (%d -> %d)", seqBefore, seqAfter)
 	}
 
 	// Rename idSubZ sort_title ahead of idSubA and verify posting table re-orders immediately.

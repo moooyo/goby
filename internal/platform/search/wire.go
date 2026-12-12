@@ -12,11 +12,12 @@ const (
 	// MaxFrameBytes bounds a single IPC frame exchanged with goby-search.
 	MaxFrameBytes = 32 << 20
 	// SchemaVersion is the wire schema version negotiated during hello.
-	SchemaVersion = 1
+	SchemaVersion = 2
 )
 
-// Document is the normalized static catalog document indexed into Tantivy.
-// Per-user playstate is intentionally excluded to prevent write amplification.
+// Document is the normalized static catalog document indexed into Tantivy,
+// including all static ItemSummary projection fields so search and grid reads
+// require zero PostgreSQL static-table JOINs.
 type Document struct {
 	ItemID          int64    `json:"item_id"`
 	LibraryID       int64    `json:"library_id"`
@@ -25,16 +26,48 @@ type Document struct {
 	SortTitle       string   `json:"sort_title,omitempty"`
 	OriginalTitle   string   `json:"original_title,omitempty"`
 	ReleaseYear     int16    `json:"release_year,omitempty"`
+	PremiereDate    string   `json:"premiere_date,omitempty"`
 	PremiereDay     int64    `json:"premiere_day,omitempty"`
 	AddedAtMS       int64    `json:"added_at_ms,omitempty"`
 	CommunityRating float32  `json:"community_rating,omitempty"`
 	ParentalRating  int16    `json:"parental_rating,omitempty"`
+	PosterBlobKey   string   `json:"poster_blob_key,omitempty"`
+	BackdropBlobKey string   `json:"backdrop_blob_key,omitempty"`
+	DurationMS      int64    `json:"duration_ms,omitempty"`
+	SeriesID        int64    `json:"series_id,omitempty"`
+	ParentID        int64    `json:"parent_id,omitempty"`
+	GroupNum        int32    `json:"group_num,omitempty"`
+	ItemNum         int32    `json:"item_num,omitempty"`
 	Genres          []string `json:"genres,omitempty"`
 	Tags            []string `json:"tags,omitempty"`
 	EntityIDs       []int64  `json:"entity_ids,omitempty"`
 	EntityNames     []string `json:"entity_names,omitempty"`
 	VideoCodecs     []string `json:"video_codecs,omitempty"`
 	MaxHeight       int32    `json:"max_height,omitempty"`
+}
+
+// Summary is the static ItemSummary projection returned directly from Tantivy's
+// stored doc block without touching PostgreSQL catalog tables.
+type Summary struct {
+	ID              int64    `json:"id"`
+	LibraryID       int64    `json:"library_id"`
+	Kind            string   `json:"kind"`
+	Title           string   `json:"title"`
+	SortTitle       string   `json:"sort_title"`
+	OriginalTitle   string   `json:"original_title,omitempty"`
+	ReleaseYear     int16    `json:"release_year,omitempty"`
+	PremiereDate    string   `json:"premiere_date,omitempty"`
+	ParentalRating  int16    `json:"parental_rating,omitempty"`
+	CommunityRating float32  `json:"community_rating,omitempty"`
+	AddedAtUnix     int64    `json:"added_at_unix"`
+	PosterBlobKey   string   `json:"poster_blob_key,omitempty"`
+	BackdropBlobKey string   `json:"backdrop_blob_key,omitempty"`
+	DurationMS      int64    `json:"duration_ms,omitempty"`
+	SeriesID        int64    `json:"series_id,omitempty"`
+	ParentID        int64    `json:"parent_id,omitempty"`
+	GroupNum        int32    `json:"group_num,omitempty"`
+	ItemNum         int32    `json:"item_num,omitempty"`
+	Tags            []string `json:"tags,omitempty"`
 }
 
 // AccessFilter encodes static RBAC clauses evaluated natively inside Tantivy.
@@ -85,24 +118,25 @@ type Stats struct {
 }
 
 type wireRequest struct {
-	Op        string       `json:"op"`
-	Seq       uint64       `json:"seq"`
-	Docs      []Document   `json:"docs,omitempty"`
-	ItemIDs   []int64      `json:"item_ids,omitempty"`
-	LibraryID int64        `json:"library_id,omitempty"`
-	Commit    bool         `json:"commit,omitempty"`
-	Query     any          `json:"query,omitempty"`
+	Op        string     `json:"op"`
+	Seq       uint64     `json:"seq"`
+	Docs      []Document `json:"docs,omitempty"`
+	ItemIDs   []int64    `json:"item_ids,omitempty"`
+	LibraryID int64      `json:"library_id,omitempty"`
+	Commit    bool       `json:"commit,omitempty"`
+	Query     any        `json:"query,omitempty"`
 }
 
 type wireResponse struct {
-	Seq           uint64  `json:"seq"`
-	OK            bool    `json:"ok"`
-	Error         string  `json:"error,omitempty"`
-	SchemaVersion uint32  `json:"schema_version,omitempty"`
-	DocCount      uint64  `json:"doc_count,omitempty"`
-	SegmentCount  int     `json:"segment_count,omitempty"`
-	ItemIDs       []int64 `json:"item_ids,omitempty"`
-	Total         int     `json:"total,omitempty"`
+	Seq           uint64    `json:"seq"`
+	OK            bool      `json:"ok"`
+	Error         string    `json:"error,omitempty"`
+	SchemaVersion uint32    `json:"schema_version,omitempty"`
+	DocCount      uint64    `json:"doc_count,omitempty"`
+	SegmentCount  int       `json:"segment_count,omitempty"`
+	ItemIDs       []int64   `json:"item_ids,omitempty"`
+	Summaries     []Summary `json:"summaries,omitempty"`
+	Total         int       `json:"total,omitempty"`
 }
 
 func writeFrame(w io.Writer, req wireRequest) error {

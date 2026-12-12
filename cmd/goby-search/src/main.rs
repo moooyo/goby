@@ -8,19 +8,25 @@ use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 
-use engine::SearchEngine;
+use engine::{open_engine, SearchReader, SearchWriter};
 use wire::{read_frame, write_frame, Request, Response, SCHEMA_VERSION};
 
 struct CliArgs {
     index_dir: Option<PathBuf>,
     writer_heap_mb: usize,
+    read_threads: usize,
 }
 
 fn parse_args() -> CliArgs {
     let mut args = env::args().skip(1);
     let mut index_dir: Option<PathBuf> = None;
     let mut writer_heap_mb: usize = 32;
+    let mut read_threads: usize = thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -38,6 +44,13 @@ fn parse_args() -> CliArgs {
                     }
                 }
             }
+            "--read-threads" => {
+                if let Some(val) = args.next() {
+                    if let Ok(n) = val.parse::<usize>() {
+                        read_threads = n.clamp(1, 32);
+                    }
+                }
+            }
             "--version" => {
                 println!("goby-search schema={SCHEMA_VERSION}");
                 process::exit(0);
@@ -49,33 +62,146 @@ fn parse_args() -> CliArgs {
     CliArgs {
         index_dir,
         writer_heap_mb,
+        read_threads,
+    }
+}
+
+fn send_resp(out: &Arc<Mutex<UnixStream>>, resp: &Response) {
+    if let Ok(mut guard) = out.lock() {
+        let _ = write_frame(&mut *guard, resp);
+    }
+}
+
+fn handle_read(reader: &SearchReader, req: Request) -> Response {
+    let seq = req.seq();
+    match req {
+        Request::Hello { .. } | Request::Stats { .. } => {
+            let (docs, segs) = reader.stats();
+            let mut r = Response::ok(seq);
+            r.schema_version = Some(SCHEMA_VERSION);
+            r.doc_count = Some(docs);
+            r.segment_count = Some(segs);
+            r
+        }
+        Request::Ping { .. } => Response::ok(seq),
+        Request::Search { query, .. } => match reader.search(&query) {
+            Ok((ids, summaries)) => {
+                let mut r = Response::ok(seq);
+                r.item_ids = Some(ids);
+                r.summaries = Some(summaries);
+                r
+            }
+            Err(e) => Response::err(seq, format!("search: {e}")),
+        },
+        Request::QueryGrid { query, .. } => match reader.query_grid(&query) {
+            Ok((ids, summaries, total)) => {
+                let mut r = Response::ok(seq);
+                r.item_ids = Some(ids);
+                r.summaries = Some(summaries);
+                r.total = Some(total);
+                r
+            }
+            Err(e) => Response::err(seq, format!("query_grid: {e}")),
+        },
+        _ => Response::err(seq, "unexpected op on read lane"),
+    }
+}
+
+fn handle_write(writer: &mut SearchWriter, req: Request) -> Response {
+    let seq = req.seq();
+    match req {
+        Request::Reset { .. } => match writer.reset() {
+            Ok(()) => Response::ok(seq),
+            Err(e) => Response::err(seq, format!("reset: {e}")),
+        },
+        Request::UpsertBatch { docs, commit, .. } => match writer.upsert_batch(&docs, commit) {
+            Ok(()) => Response::ok(seq),
+            Err(e) => Response::err(seq, format!("upsert_batch: {e}")),
+        },
+        Request::DeleteItems {
+            item_ids, commit, ..
+        } => match writer.delete_items(&item_ids, commit) {
+            Ok(()) => Response::ok(seq),
+            Err(e) => Response::err(seq, format!("delete_items: {e}")),
+        },
+        Request::DeleteLibrary {
+            library_id, commit, ..
+        } => match writer.delete_library(library_id, commit) {
+            Ok(()) => Response::ok(seq),
+            Err(e) => Response::err(seq, format!("delete_library: {e}")),
+        },
+        Request::Commit { .. } => match writer.commit() {
+            Ok(()) => Response::ok(seq),
+            Err(e) => Response::err(seq, format!("commit: {e}")),
+        },
+        _ => Response::err(seq, "unexpected op on write lane"),
     }
 }
 
 fn main() {
     let cli = parse_args();
-    let mut engine = match SearchEngine::open(cli.index_dir.as_deref(), cli.writer_heap_mb) {
-        Ok(e) => e,
-        Err(err) => {
-            eprintln!("goby-search: failed to open tantivy index: {err}");
-            process::exit(2);
-        }
-    };
+    let (search_reader, mut search_writer) =
+        match open_engine(cli.index_dir.as_deref(), cli.writer_heap_mb) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("goby-search: failed to open tantivy index: {err}");
+                process::exit(2);
+            }
+        };
 
     // Inherited anonymous AF_UNIX socketpair passed by Go via cmd.ExtraFiles on fd 3.
-    let mut stream = unsafe { UnixStream::from_raw_fd(3) };
-    let mut reader = match stream.try_clone() {
+    let stream = unsafe { UnixStream::from_raw_fd(3) };
+    let mut rx_reader = match stream.try_clone() {
         Ok(r) => io::BufReader::new(r),
         Err(err) => {
             eprintln!("goby-search: failed to clone fd 3 socket: {err}");
             process::exit(2);
         }
     };
+    let tx_stream = Arc::new(Mutex::new(stream));
 
+    // Dedicated single writer thread (never blocks concurrent readers).
+    let (write_tx, write_rx) = mpsc::channel::<Request>();
+    let write_out = Arc::clone(&tx_stream);
+    let write_handle = thread::spawn(move || {
+        while let Ok(req) = write_rx.recv() {
+            let resp = handle_write(&mut search_writer, req);
+            send_resp(&write_out, &resp);
+        }
+    });
+
+    // Lock-free concurrent read worker pool sharing Arc<SearchReader>.
+    let (read_tx, read_rx) = mpsc::channel::<Request>();
+    let shared_read_rx = Arc::new(Mutex::new(read_rx));
+    let mut read_handles = Vec::with_capacity(cli.read_threads);
+    for _ in 0..cli.read_threads {
+        let rx = Arc::clone(&shared_read_rx);
+        let rdr = Arc::clone(&search_reader);
+        let out = Arc::clone(&tx_stream);
+        read_handles.push(thread::spawn(move || loop {
+            let next = {
+                let guard = match rx.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                guard.recv()
+            };
+            match next {
+                Ok(req) => {
+                    let resp = handle_read(&rdr, req);
+                    send_resp(&out, &resp);
+                }
+                Err(_) => break,
+            }
+        }));
+    }
+
+    // Main demux loop: dispatches reads concurrently and writes sequentially.
+    let mut shutdown_seq: Option<u64> = None;
     loop {
-        let frame = match read_frame(&mut reader) {
+        let frame = match read_frame(&mut rx_reader) {
             Ok(Some(f)) => f,
-            Ok(None) => break, // clean EOF from parent
+            Ok(None) => break,
             Err(err) => {
                 eprintln!("goby-search: ipc read error: {err}");
                 break;
@@ -85,78 +211,32 @@ fn main() {
         let req: Request = match serde_json::from_slice(&frame) {
             Ok(r) => r,
             Err(err) => {
-                let resp = Response::err(0, format!("decode request: {err}"));
-                let _ = write_frame(&mut stream, &resp);
+                send_resp(&tx_stream, &Response::err(0, format!("decode request: {err}")));
                 continue;
             }
         };
 
-        let seq = req.seq();
-        let mut should_exit = false;
-
-        let resp = match req {
-            Request::Hello { .. } | Request::Stats { .. } => {
-                let (docs, segs) = engine.stats();
-                let mut r = Response::ok(seq);
-                r.schema_version = Some(SCHEMA_VERSION);
-                r.doc_count = Some(docs);
-                r.segment_count = Some(segs);
-                r
-            }
-            Request::Ping { .. } => Response::ok(seq),
-            Request::Reset { .. } => match engine.reset() {
-                Ok(()) => Response::ok(seq),
-                Err(e) => Response::err(seq, format!("reset: {e}")),
-            },
-            Request::UpsertBatch { docs, commit, .. } => match engine.upsert_batch(&docs, commit) {
-                Ok(()) => Response::ok(seq),
-                Err(e) => Response::err(seq, format!("upsert_batch: {e}")),
-            },
-            Request::DeleteItems {
-                item_ids, commit, ..
-            } => match engine.delete_items(&item_ids, commit) {
-                Ok(()) => Response::ok(seq),
-                Err(e) => Response::err(seq, format!("delete_items: {e}")),
-            },
-            Request::DeleteLibrary {
-                library_id, commit, ..
-            } => match engine.delete_library(library_id, commit) {
-                Ok(()) => Response::ok(seq),
-                Err(e) => Response::err(seq, format!("delete_library: {e}")),
-            },
-            Request::Commit { .. } => match engine.commit() {
-                Ok(()) => Response::ok(seq),
-                Err(e) => Response::err(seq, format!("commit: {e}")),
-            },
-            Request::Search { query, .. } => match engine.search(&query) {
-                Ok(ids) => {
-                    let mut r = Response::ok(seq);
-                    r.item_ids = Some(ids);
-                    r
-                }
-                Err(e) => Response::err(seq, format!("search: {e}")),
-            },
-            Request::QueryGrid { query, .. } => match engine.query_grid(&query) {
-                Ok((ids, total)) => {
-                    let mut r = Response::ok(seq);
-                    r.item_ids = Some(ids);
-                    r.total = Some(total);
-                    r
-                }
-                Err(e) => Response::err(seq, format!("query_grid: {e}")),
-            },
-            Request::Shutdown { .. } => {
-                should_exit = true;
-                Response::ok(seq)
-            }
-        };
-
-        if let Err(err) = write_frame(&mut stream, &resp) {
-            eprintln!("goby-search: ipc write error: {err}");
+        if let Request::Shutdown { seq } = req {
+            shutdown_seq = Some(seq);
             break;
         }
-        if should_exit {
+
+        if req.is_write() {
+            if write_tx.send(req).is_err() {
+                break;
+            }
+        } else if read_tx.send(req).is_err() {
             break;
         }
+    }
+
+    drop(write_tx);
+    drop(read_tx);
+    let _ = write_handle.join();
+    for h in read_handles {
+        let _ = h.join();
+    }
+    if let Some(seq) = shutdown_seq {
+        send_resp(&tx_stream, &Response::ok(seq));
     }
 }

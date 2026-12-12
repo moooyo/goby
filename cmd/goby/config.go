@@ -274,6 +274,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if busBackend == "" {
 		busBackend = string(bus.BackendPGOutbox)
 	}
+	searchBackend := strings.ToLower(strings.TrimSpace(getenv("GOBY_SEARCH_BACKEND")))
+	if searchBackend == "" {
+		searchBackend = "tantivy"
+	}
 	natsStream := strings.TrimSpace(getenv("GOBY_NATS_STREAM"))
 	if natsStream == "" {
 		natsStream = bus.DefaultNATSStream
@@ -336,7 +340,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		SegCacheMaxMB:          segCacheMaxMB,
 		SegCacheSpillDir:       strings.TrimSpace(getenv("GOBY_SEGCACHE_SPILL_DIR")),
 		CQRSMaxMB:              cqrsMaxMB,
-		SearchBackend:          strings.ToLower(strings.TrimSpace(getenv("GOBY_SEARCH_BACKEND"))),
+		SearchBackend:          searchBackend,
 		SearchBin:              strings.TrimSpace(getenv("GOBY_SEARCH_BIN")),
 		SearchIndexDir:         strings.TrimSpace(getenv("GOBY_SEARCH_INDEX_DIR")),
 		FFmpegBin:              ffmpegBin,

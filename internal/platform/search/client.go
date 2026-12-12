@@ -27,26 +27,40 @@ type Config struct {
 	BinPath        string
 	IndexDir       string
 	WriterHeapMB   int
+	ReadThreads    int
 	StartupTimeout time.Duration
 	Logger         *slog.Logger
 }
 
-// Client manages a single resident goby-search Rust subprocess communicating
-// over an inherited anonymous AF_UNIX socketpair (fd 3).
+type callResult struct {
+	resp wireResponse
+	err  error
+}
+
+// Client manages a resident goby-search Rust subprocess over an inherited
+// anonymous AF_UNIX socketpair (fd 3) with full concurrent request multiplexing:
+// writes serialize only the frame emission while a background readLoop demuxes
+// responses by seq across all concurrent callers.
 type Client struct {
 	cfg    Config
 	logger *slog.Logger
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	cancel  context.CancelFunc
-	conn    *os.File
-	reader  *bufio.Reader
-	stderr  *bytes.Buffer
-	started bool
-	closed  bool
-	seq     atomic.Uint64
-	ready   atomic.Bool
+	lifeMu   sync.Mutex
+	cmd      *exec.Cmd
+	cancel   context.CancelFunc
+	conn     *os.File
+	stderr   *bytes.Buffer
+	started  bool
+	closed   bool
+	readDone chan struct{}
+
+	writeMu   sync.Mutex
+	pendingMu sync.Mutex
+	pending   map[uint64]chan callResult
+	brokenErr error
+
+	seq   atomic.Uint64
+	ready atomic.Bool
 }
 
 // NewClient constructs a resident Tantivy Client. Call Start before issuing queries.
@@ -62,25 +76,54 @@ func NewClient(cfg Config) *Client {
 		logger = slog.Default()
 	}
 	return &Client{
-		cfg:    cfg,
-		logger: logger,
+		cfg:     cfg,
+		logger:  logger,
+		pending: make(map[uint64]chan callResult),
 	}
 }
 
-// Start spawns the goby-search subprocess and completes the hello handshake.
+// IndexDir returns the configured persistent index directory (empty for in-RAM mode).
+func (c *Client) IndexDir() string {
+	return strings.TrimSpace(c.cfg.IndexDir)
+}
+
+// Start spawns the goby-search subprocess, starts the concurrent response demuxer,
+// and completes the hello handshake.
 func (c *Client) Start(ctx context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lifeMu.Lock()
 	if c.closed {
+		c.lifeMu.Unlock()
 		return errors.New("search: client closed")
 	}
 	if c.started {
+		c.lifeMu.Unlock()
 		return nil
 	}
-	return c.spawnLocked(ctx)
+	if err := c.spawnLocked(); err != nil {
+		c.lifeMu.Unlock()
+		return err
+	}
+	c.lifeMu.Unlock()
+
+	helloCtx, helloCancel := context.WithTimeout(ctx, c.cfg.StartupTimeout)
+	defer helloCancel()
+	resp, err := c.call(helloCtx, wireRequest{Op: "hello"})
+	if err != nil {
+		c.lifeMu.Lock()
+		c.killLocked()
+		c.lifeMu.Unlock()
+		return fmt.Errorf("search: hello handshake failed: %w", err)
+	}
+	if resp.SchemaVersion != SchemaVersion {
+		c.lifeMu.Lock()
+		c.killLocked()
+		c.lifeMu.Unlock()
+		return fmt.Errorf("search: schema version mismatch: got %d, want %d", resp.SchemaVersion, SchemaVersion)
+	}
+	return nil
 }
 
-func (c *Client) spawnLocked(ctx context.Context) error {
+func (c *Client) spawnLocked() error {
 	bin := strings.TrimSpace(c.cfg.BinPath)
 	if bin == "" {
 		found, err := exec.LookPath("goby-search")
@@ -100,6 +143,9 @@ func (c *Client) spawnLocked(ctx context.Context) error {
 	args := []string{
 		"--writer-heap-mb", fmt.Sprintf("%d", c.cfg.WriterHeapMB),
 	}
+	if c.cfg.ReadThreads > 0 {
+		args = append(args, "--read-threads", fmt.Sprintf("%d", c.cfg.ReadThreads))
+	}
 	if dir := strings.TrimSpace(c.cfg.IndexDir); dir != "" {
 		args = append(args, "--index-dir", dir)
 	}
@@ -116,39 +162,62 @@ func (c *Client) spawnLocked(ctx context.Context) error {
 		_ = childFile.Close()
 		return fmt.Errorf("search: start %q: %w", bin, err)
 	}
-	// Parent closes its duplicate of child fd after fork.
 	_ = childFile.Close()
 
 	c.cmd = cmd
 	c.cancel = procCancel
 	c.conn = parentFile
-	c.reader = bufio.NewReaderSize(parentFile, 64*1024)
 	c.stderr = &stderrBuf
 	c.started = true
+	c.readDone = make(chan struct{})
 
-	helloCtx, helloCancel := context.WithTimeout(ctx, c.cfg.StartupTimeout)
-	defer helloCancel()
-	resp, err := c.roundTripLocked(helloCtx, wireRequest{
-		Op:  "hello",
-		Seq: c.seq.Add(1),
-	})
-	if err != nil {
-		c.killLocked()
-		return fmt.Errorf("search: hello handshake failed: %w", err)
-	}
-	if resp.SchemaVersion != SchemaVersion {
-		c.killLocked()
-		return fmt.Errorf("search: schema version mismatch: got %d, want %d", resp.SchemaVersion, SchemaVersion)
-	}
+	c.pendingMu.Lock()
+	c.brokenErr = nil
+	c.pending = make(map[uint64]chan callResult)
+	c.pendingMu.Unlock()
+
+	go c.readLoop(parentFile, c.readDone)
 	return nil
 }
 
-// SetReady marks whether the initial cold index build has finished.
+func (c *Client) readLoop(conn *os.File, done chan struct{}) {
+	defer close(done)
+	br := bufio.NewReaderSize(conn, 64*1024)
+	for {
+		resp, err := readFrame(br)
+		if err != nil {
+			c.failAllPending(c.wrapErr(err))
+			return
+		}
+		c.pendingMu.Lock()
+		ch, ok := c.pending[resp.Seq]
+		if ok {
+			delete(c.pending, resp.Seq)
+		}
+		c.pendingMu.Unlock()
+		if ok {
+			ch <- callResult{resp: resp}
+		}
+	}
+}
+
+func (c *Client) failAllPending(err error) {
+	c.ready.Store(false)
+	c.pendingMu.Lock()
+	c.brokenErr = err
+	for seq, ch := range c.pending {
+		ch <- callResult{err: err}
+		delete(c.pending, seq)
+	}
+	c.pendingMu.Unlock()
+}
+
+// SetReady marks whether the initial search_seq sync has caught up.
 func (c *Client) SetReady(ready bool) {
 	c.ready.Store(ready)
 }
 
-// Ready reports whether the resident process is running and has finished initial sync.
+// Ready reports whether the resident process is running and caught up.
 func (c *Client) Ready() bool {
 	return c.ready.Load()
 }
@@ -221,8 +290,9 @@ func (c *Client) Commit(ctx context.Context) error {
 	return err
 }
 
-// Search executes full-text / CJK bigram / prefix search and returns ordered item IDs.
-func (c *Client) Search(ctx context.Context, q SearchQuery) ([]int64, error) {
+// Search executes full-text / CJK bigram / prefix search and returns stored
+// static Summary projections directly from Tantivy (zero PG static JOINs).
+func (c *Client) Search(ctx context.Context, q SearchQuery) ([]Summary, error) {
 	resp, err := c.call(ctx, wireRequest{
 		Op:    "search",
 		Query: q,
@@ -230,12 +300,12 @@ func (c *Client) Search(ctx context.Context, q SearchQuery) ([]int64, error) {
 	if err != nil {
 		return nil, err
 	}
-	return resp.ItemIDs, nil
+	return resp.Summaries, nil
 }
 
 // QueryGrid executes multi-facet filtering, sorting, and pagination, returning
-// the page's ordered item IDs and exact total match count.
-func (c *Client) QueryGrid(ctx context.Context, q GridQuery) ([]int64, int, error) {
+// stored static Summary projections and the exact total match count.
+func (c *Client) QueryGrid(ctx context.Context, q GridQuery) ([]Summary, int, error) {
 	resp, err := c.call(ctx, wireRequest{
 		Op:    "query_grid",
 		Query: q,
@@ -243,72 +313,103 @@ func (c *Client) QueryGrid(ctx context.Context, q GridQuery) ([]int64, int, erro
 	if err != nil {
 		return nil, 0, err
 	}
-	return resp.ItemIDs, resp.Total, nil
+	return resp.Summaries, resp.Total, nil
 }
 
 // Close gracefully shuts down the resident goby-search subprocess.
 func (c *Client) Close(ctx context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lifeMu.Lock()
 	c.ready.Store(false)
 	if c.closed {
+		c.lifeMu.Unlock()
 		return nil
 	}
 	c.closed = true
-	if !c.started {
-		return nil
+	started := c.started
+	c.lifeMu.Unlock()
+
+	if started {
+		shutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, _ = c.callRaw(shutCtx, wireRequest{Op: "shutdown"})
+		cancel()
 	}
 
-	shutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	_, _ = c.roundTripLocked(shutCtx, wireRequest{
-		Op:  "shutdown",
-		Seq: c.seq.Add(1),
-	})
+	c.lifeMu.Lock()
 	c.killLocked()
+	c.lifeMu.Unlock()
 	return nil
 }
 
 func (c *Client) call(ctx context.Context, req wireRequest) (wireResponse, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
+	c.lifeMu.Lock()
+	closed := c.closed
+	started := c.started
+	c.lifeMu.Unlock()
+	if closed {
 		return wireResponse{}, errors.New("search: client closed")
 	}
-	if !c.started {
+	if !started {
 		return wireResponse{}, errors.New("search: client not started")
 	}
-	req.Seq = c.seq.Add(1)
-	resp, err := c.roundTripLocked(ctx, req)
-	if err != nil {
-		c.ready.Store(false)
+	return c.callRaw(ctx, req)
+}
+
+func (c *Client) callRaw(ctx context.Context, req wireRequest) (wireResponse, error) {
+	seq := c.seq.Add(1)
+	req.Seq = seq
+	ch := make(chan callResult, 1)
+
+	c.pendingMu.Lock()
+	if c.brokenErr != nil {
+		err := c.brokenErr
+		c.pendingMu.Unlock()
 		return wireResponse{}, err
 	}
-	return resp, nil
+	c.pending[seq] = ch
+	c.pendingMu.Unlock()
+
+	c.writeMu.Lock()
+	conn := c.conn
+	var writeErr error
+	if conn == nil {
+		writeErr = errors.New("search: ipc connection closed")
+	} else {
+		writeErr = writeFrame(conn, req)
+	}
+	c.writeMu.Unlock()
+
+	if writeErr != nil {
+		c.pendingMu.Lock()
+		delete(c.pending, seq)
+		c.pendingMu.Unlock()
+		c.failAllPending(c.wrapErr(writeErr))
+		return wireResponse{}, c.wrapErr(writeErr)
+	}
+
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultRequestTimeout)
+		defer cancel()
+	}
+
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			return wireResponse{}, res.err
+		}
+		if !res.resp.OK {
+			return wireResponse{}, fmt.Errorf("search: remote error on %s: %s", req.Op, res.resp.Error)
+		}
+		return res.resp, nil
+	case <-ctx.Done():
+		c.pendingMu.Lock()
+		delete(c.pending, seq)
+		c.pendingMu.Unlock()
+		return wireResponse{}, ctx.Err()
+	}
 }
 
-func (c *Client) roundTripLocked(ctx context.Context, req wireRequest) (wireResponse, error) {
-	deadline, hasDeadline := ctx.Deadline()
-	if !hasDeadline {
-		deadline = time.Now().Add(defaultRequestTimeout)
-	}
-	_ = c.conn.SetDeadline(deadline)
-	defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
-
-	if err := writeFrame(c.conn, req); err != nil {
-		return wireResponse{}, c.wrapErrLocked(err)
-	}
-	resp, err := readFrame(c.reader)
-	if err != nil {
-		return wireResponse{}, c.wrapErrLocked(err)
-	}
-	if !resp.OK {
-		return wireResponse{}, fmt.Errorf("search: remote error on %s: %s", req.Op, resp.Error)
-	}
-	return resp, nil
-}
-
-func (c *Client) wrapErrLocked(err error) error {
+func (c *Client) wrapErr(err error) error {
 	if c.stderr != nil {
 		if msg := strings.TrimSpace(c.stderr.String()); msg != "" {
 			return fmt.Errorf("%w (stderr: %s)", err, msg)
@@ -322,6 +423,10 @@ func (c *Client) killLocked() {
 		_ = c.conn.Close()
 		c.conn = nil
 	}
+	if c.readDone != nil {
+		<-c.readDone
+		c.readDone = nil
+	}
 	if c.cancel != nil {
 		c.cancel()
 		c.cancel = nil
@@ -330,6 +435,5 @@ func (c *Client) killLocked() {
 		_ = c.cmd.Wait()
 		c.cmd = nil
 	}
-	c.reader = nil
 	c.started = false
 }

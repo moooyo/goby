@@ -2,22 +2,28 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
 use std::fs;
 use std::ops::Bound;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 use tantivy::collector::{Collector, SegmentCollector, TopDocs};
 use tantivy::directory::MmapDirectory;
-use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, Occur, Query, RangeQuery, TermQuery, TermSetQuery};
+use tantivy::query::{
+    AllQuery, BooleanQuery, BoostQuery, Occur, Query, RangeQuery, TermQuery, TermSetQuery,
+};
 use tantivy::schema::{
     BytesOptions, Field, IndexRecordOption, NumericOptions, Schema, TextFieldIndexing, TextOptions,
-    FAST, INDEXED, STORED, STRING,
+    Value, FAST, INDEXED, STORED, STRING,
 };
-use tantivy::{DocId, Index, IndexReader, IndexWriter, ReloadPolicy, Score, SegmentReader, TantivyDocument, Term};
+use tantivy::{
+    DocAddress, DocId, Index, IndexReader, IndexWriter, ReloadPolicy, Score, Searcher,
+    SegmentReader, TantivyDocument, Term,
+};
 
 use crate::tokenizer::{
     extract_cjk_bigrams, extract_fold_tokens, fold_text, CjkBigramTokenizer, EdgePrefixTokenizer,
     FoldTokenizer, TOKENIZER_CJK_BIGRAM, TOKENIZER_EDGE_PREFIX, TOKENIZER_FOLD,
 };
-use crate::wire::{AccessFilter, GridRequest, SearchDocument, SearchRequest};
+use crate::wire::{AccessFilter, GridRequest, SearchDocument, SearchRequest, StoredSummary};
 
 const DEFAULT_WRITER_HEAP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PREFIX_QUERY_CHARS: usize = 12;
@@ -44,59 +50,70 @@ pub struct Fields {
     pub entity_ids: Field,
     pub video_codecs: Field,
     pub max_height: Field,
+    pub summary_json: Field,
 }
 
-pub struct SearchEngine {
-    index_dir: Option<PathBuf>,
-    writer_heap_bytes: usize,
-    index: Index,
+/// Lock-free concurrent read handle shared across worker threads via Arc.
+pub struct SearchReader {
     reader: IndexReader,
-    writer: IndexWriter,
     fields: Fields,
 }
 
-impl SearchEngine {
-    pub fn open(index_dir: Option<&Path>, writer_heap_mb: usize) -> tantivy::Result<Self> {
-        let heap = if writer_heap_mb > 0 {
-            writer_heap_mb.clamp(16, 256) * 1024 * 1024
-        } else {
-            DEFAULT_WRITER_HEAP_BYTES
-        };
-        let (schema, fields) = build_schema();
-        let index = match index_dir {
-            Some(dir) => {
-                fs::create_dir_all(dir)?;
-                let mmap = MmapDirectory::open(dir)?;
-                Index::open_or_create(mmap, schema)?
+/// Dedicated single-thread writer handle owning IndexWriter so writes never block reads.
+pub struct SearchWriter {
+    writer: IndexWriter,
+    reader: Arc<SearchReader>,
+    fields: Fields,
+}
+
+pub fn open_engine(
+    index_dir: Option<&Path>,
+    writer_heap_mb: usize,
+) -> tantivy::Result<(Arc<SearchReader>, SearchWriter)> {
+    let heap = if writer_heap_mb > 0 {
+        writer_heap_mb.clamp(16, 256) * 1024 * 1024
+    } else {
+        DEFAULT_WRITER_HEAP_BYTES
+    };
+    let (schema, fields) = build_schema();
+    let index = match index_dir {
+        Some(dir) => {
+            fs::create_dir_all(dir)?;
+            let mmap = MmapDirectory::open(dir)?;
+            match Index::open_or_create(mmap, schema.clone()) {
+                Ok(idx) => idx,
+                Err(_) => {
+                    // Clean-room schema upgrade: wipe incompatible local index directory and recreate.
+                    let _ = fs::remove_dir_all(dir);
+                    fs::create_dir_all(dir)?;
+                    let fresh = MmapDirectory::open(dir)?;
+                    Index::create_in_dir(dir, schema).or_else(|_| Index::open_or_create(fresh, build_schema().0))?
+                }
             }
-            None => Index::create_in_ram(schema),
-        };
-        register_tokenizers(&index);
-        let reader = index
-            .reader_builder()
-            .reload_policy(ReloadPolicy::Manual)
-            .try_into()?;
-        // Cap writer to 1 thread so background indexing never starves foreground media compute.
-        let writer = index.writer_with_num_threads(1, heap)?;
-        Ok(Self {
-            index_dir: index_dir.map(|p| p.to_path_buf()),
-            writer_heap_bytes: heap,
-            index,
-            reader,
-            writer,
-            fields,
-        })
-    }
+        }
+        None => Index::create_in_ram(schema),
+    };
+    register_tokenizers(&index);
+    let reader = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()?;
+    // Single writer thread ensures background indexing never contends with live playback CPU.
+    let writer = index.writer_with_num_threads(1, heap)?;
+    let shared_reader = Arc::new(SearchReader { reader, fields });
+    let search_writer = SearchWriter {
+        writer,
+        reader: Arc::clone(&shared_reader),
+        fields,
+    };
+    Ok((shared_reader, search_writer))
+}
 
-    pub fn stats(&self) -> (u64, usize) {
-        let searcher = self.reader.searcher();
-        (searcher.num_docs(), searcher.segment_readers().len())
-    }
-
+impl SearchWriter {
     pub fn reset(&mut self) -> tantivy::Result<()> {
         self.writer.delete_all_documents()?;
         self.writer.commit()?;
-        self.reader.reload()?;
+        self.reader.reader.reload()?;
         Ok(())
     }
 
@@ -107,7 +124,7 @@ impl SearchEngine {
             }
             let id_term = Term::from_field_u64(self.fields.item_id, doc.item_id as u64);
             self.writer.delete_term(id_term);
-            self.writer.add_document(self.to_tantivy_doc(doc))?;
+            self.writer.add_document(to_tantivy_doc(self.fields, doc))?;
         }
         if commit {
             self.commit()?;
@@ -143,21 +160,28 @@ impl SearchEngine {
 
     pub fn commit(&mut self) -> tantivy::Result<()> {
         self.writer.commit()?;
-        self.reader.reload()?;
+        self.reader.reader.reload()?;
         Ok(())
     }
+}
 
-    pub fn search(&self, req: &SearchRequest) -> tantivy::Result<Vec<i64>> {
+impl SearchReader {
+    pub fn stats(&self) -> (u64, usize) {
+        let searcher = self.reader.searcher();
+        (searcher.num_docs(), searcher.segment_readers().len())
+    }
+
+    pub fn search(&self, req: &SearchRequest) -> tantivy::Result<(Vec<i64>, Vec<StoredSummary>)> {
         let limit = req.limit.clamp(1, 200);
         let q_folded = fold_text(&req.q);
         let q_trimmed = q_folded.trim();
         if q_trimmed.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         let mut must_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         if !append_access_clauses(&mut must_clauses, self.fields, &req.access, &[]) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         if !req.kinds.is_empty() {
             let kind_terms: Vec<Term> = req
@@ -168,7 +192,6 @@ impl SearchEngine {
             must_clauses.push((Occur::Must, Box::new(TermSetQuery::new(kind_terms))));
         }
 
-        // Build multi-signal relevance query combining prefix, exact/word tokens, and CJK bigrams.
         let mut should_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
         // 1. Leading prefix boost (mirrors COLLATE "C" prefix B-tree priority).
@@ -235,22 +258,21 @@ impl SearchEngine {
         }
 
         if should_clauses.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         must_clauses.push((Occur::Must, Box::new(BooleanQuery::new(should_clauses))));
         let final_query = BooleanQuery::new(must_clauses);
 
         let searcher = self.reader.searcher();
-        // Fetch slightly more candidates to apply deterministic (score_bucket, sort_title, item_id) tie-breaking.
         let top_docs = searcher.search(&final_query, &TopDocs::with_limit(limit))?;
 
-        let mut scored: Vec<(Score, String, i64)> = Vec::with_capacity(top_docs.len());
+        let mut scored: Vec<(Score, String, i64, DocAddress)> = Vec::with_capacity(top_docs.len());
         for (score, addr) in top_docs {
             let seg = searcher.segment_reader(addr.segment_ord);
             let item_id = read_u64_fast(seg, "item_id", addr.doc_id) as i64;
             let sort_key = read_bytes_fast(seg, "sort_title_key", addr.doc_id);
-            scored.push((score, sort_key, item_id));
+            scored.push((score, sort_key, item_id, addr));
         }
         scored.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)
@@ -259,20 +281,30 @@ impl SearchEngine {
                 .then_with(|| a.2.cmp(&b.2))
         });
 
-        Ok(scored.into_iter().take(limit).map(|x| x.2).collect())
+        let mut ids = Vec::with_capacity(scored.len().min(limit));
+        let mut summaries = Vec::with_capacity(scored.len().min(limit));
+        for (_, _, id, addr) in scored.into_iter().take(limit) {
+            ids.push(id);
+            if let Some(sum) = load_stored_summary(&searcher, self.fields.summary_json, addr) {
+                summaries.push(sum);
+            }
+        }
+        Ok((ids, summaries))
     }
 
-    pub fn query_grid(&self, req: &GridRequest) -> tantivy::Result<(Vec<i64>, usize)> {
-        // Short-circuit empty include_ids mask (e.g. Watched=true or Favorite=true with 0 rows).
+    pub fn query_grid(
+        &self,
+        req: &GridRequest,
+    ) -> tantivy::Result<(Vec<i64>, Vec<StoredSummary>, usize)> {
         if let Some(ref inc) = req.include_ids {
             if inc.is_empty() {
-                return Ok((Vec::new(), 0));
+                return Ok((Vec::new(), Vec::new(), 0));
             }
         }
 
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         if !append_access_clauses(&mut clauses, self.fields, &req.access, &req.library_ids) {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), Vec::new(), 0));
         }
 
         if !req.kinds.is_empty() {
@@ -284,7 +316,6 @@ impl SearchEngine {
             clauses.push((Occur::Must, Box::new(TermSetQuery::new(terms))));
         }
 
-        // Genres: PG cm.genres && $genres (any-match / overlap semantics).
         if !req.genres.is_empty() {
             let terms: Vec<Term> = req
                 .genres
@@ -298,7 +329,6 @@ impl SearchEngine {
             }
         }
 
-        // Tags: PG cm.tags && $tags (any-match / overlap semantics).
         if !req.tags.is_empty() {
             let terms: Vec<Term> = req
                 .tags
@@ -336,7 +366,15 @@ impl SearchEngine {
                 .year_max
                 .map(|y| Bound::Included(Term::from_field_i64(self.fields.release_year, y as i64)))
                 .unwrap_or(Bound::Unbounded);
-            clauses.push((Occur::Must, Box::new(RangeQuery::new_term_bounds("release_year".to_string(), tantivy::schema::Type::I64, &lo, &hi))));
+            clauses.push((
+                Occur::Must,
+                Box::new(RangeQuery::new_term_bounds(
+                    "release_year".to_string(),
+                    tantivy::schema::Type::I64,
+                    &lo,
+                    &hi,
+                )),
+            ));
         }
 
         let name_sw = req.name_starts_with.trim().to_lowercase();
@@ -410,97 +448,110 @@ impl SearchEngine {
 
         let searcher = self.reader.searcher();
         let res = searcher.search(&query, &collector)?;
-        Ok((res.item_ids, res.total))
+        let mut ids = Vec::with_capacity(res.hits.len());
+        let mut summaries = Vec::with_capacity(res.hits.len());
+        for (id, addr) in res.hits {
+            ids.push(id);
+            if let Some(sum) = load_stored_summary(&searcher, self.fields.summary_json, addr) {
+                summaries.push(sum);
+            }
+        }
+        Ok((ids, summaries, res.total))
+    }
+}
+
+fn load_stored_summary(
+    searcher: &Searcher,
+    summary_field: Field,
+    addr: DocAddress,
+) -> Option<StoredSummary> {
+    let doc: TantivyDocument = searcher.doc(addr).ok()?;
+    let raw = doc.get_first(summary_field)?.as_bytes()?;
+    serde_json::from_slice(raw).ok()
+}
+
+fn to_tantivy_doc(fields: Fields, d: &SearchDocument) -> TantivyDocument {
+    let mut doc = TantivyDocument::new();
+    doc.add_u64(fields.item_id, d.item_id as u64);
+    doc.add_u64(fields.library_id, d.library_id as u64);
+    doc.add_u64(fields.kind, encode_kind(&d.kind));
+
+    doc.add_text(fields.title, &d.title);
+    if !d.original_title.is_empty() {
+        doc.add_text(fields.original_title, &d.original_title);
     }
 
-    fn to_tantivy_doc(&self, d: &SearchDocument) -> TantivyDocument {
-        let mut doc = TantivyDocument::new();
-        doc.add_u64(self.fields.item_id, d.item_id as u64);
-        doc.add_u64(self.fields.library_id, d.library_id as u64);
-        doc.add_u64(self.fields.kind, encode_kind(&d.kind));
-
-        doc.add_text(self.fields.title, &d.title);
-        if !d.original_title.is_empty() {
-            doc.add_text(self.fields.original_title, &d.original_title);
-        }
-
-        doc.add_text(self.fields.title_prefix, &d.title);
-        if !d.original_title.is_empty() {
-            doc.add_text(self.fields.title_prefix, &d.original_title);
-        }
-
-        doc.add_text(self.fields.title_cjk, &d.title);
-        if !d.original_title.is_empty() {
-            doc.add_text(self.fields.title_cjk, &d.original_title);
-        }
-
-        let mut extra_parts: Vec<String> = Vec::new();
-        if d.release_year > 0 {
-            extra_parts.push(d.release_year.to_string());
-        }
-        for g in &d.genres {
-            let norm = g.trim().to_lowercase();
-            if !norm.is_empty() {
-                doc.add_text(self.fields.genres, &norm);
-                extra_parts.push(norm);
-            }
-        }
-        for t in &d.tags {
-            let norm = t.trim().to_lowercase();
-            if !norm.is_empty() {
-                doc.add_text(self.fields.tags, &norm);
-                extra_parts.push(norm);
-            }
-        }
-        for name in &d.entity_names {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                extra_parts.push(trimmed.to_string());
-            }
-        }
-        if !extra_parts.is_empty() {
-            doc.add_text(self.fields.search_extra, &extra_parts.join(" "));
-        }
-
-        let sort_src = if d.sort_title.trim().is_empty() {
-            &d.title
-        } else {
-            &d.sort_title
-        };
-        let sort_key = sort_src.to_lowercase();
-        doc.add_bytes(self.fields.sort_title_key, sort_key.as_bytes());
-        doc.add_text(self.fields.name_initial, &name_initial_key(&sort_key));
-
-        doc.add_i64(self.fields.release_year, d.release_year as i64);
-        doc.add_i64(self.fields.premiere_day, d.premiere_day);
-        doc.add_i64(self.fields.added_at_ms, d.added_at_ms);
-        doc.add_f64(self.fields.community_rating, d.community_rating as f64);
-        doc.add_i64(self.fields.parental_rating, d.parental_rating as i64);
-
-        for &eid in &d.entity_ids {
-            if eid > 0 {
-                doc.add_u64(self.fields.entity_ids, eid as u64);
-            }
-        }
-        for c in &d.video_codecs {
-            let norm = c.trim().to_lowercase();
-            if !norm.is_empty() {
-                doc.add_text(self.fields.video_codecs, &norm);
-            }
-        }
-        doc.add_i64(self.fields.max_height, d.max_height as i64);
-        doc
+    doc.add_text(fields.title_prefix, &d.title);
+    if !d.original_title.is_empty() {
+        doc.add_text(fields.title_prefix, &d.original_title);
     }
 
-    #[allow(dead_code)]
-    pub fn index_dir(&self) -> Option<&Path> {
-        self.index_dir.as_deref()
+    doc.add_text(fields.title_cjk, &d.title);
+    if !d.original_title.is_empty() {
+        doc.add_text(fields.title_cjk, &d.original_title);
     }
 
-    #[allow(dead_code)]
-    pub fn writer_heap_bytes(&self) -> usize {
-        self.writer_heap_bytes
+    let mut extra_parts: Vec<String> = Vec::new();
+    if d.release_year > 0 {
+        extra_parts.push(d.release_year.to_string());
     }
+    for g in &d.genres {
+        let norm = g.trim().to_lowercase();
+        if !norm.is_empty() {
+            doc.add_text(fields.genres, &norm);
+            extra_parts.push(norm);
+        }
+    }
+    for t in &d.tags {
+        let norm = t.trim().to_lowercase();
+        if !norm.is_empty() {
+            doc.add_text(fields.tags, &norm);
+            extra_parts.push(norm);
+        }
+    }
+    for name in &d.entity_names {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            extra_parts.push(trimmed.to_string());
+        }
+    }
+    if !extra_parts.is_empty() {
+        doc.add_text(fields.search_extra, &extra_parts.join(" "));
+    }
+
+    let sort_src = if d.sort_title.trim().is_empty() {
+        &d.title
+    } else {
+        &d.sort_title
+    };
+    let sort_key = sort_src.to_lowercase();
+    doc.add_bytes(fields.sort_title_key, sort_key.as_bytes());
+    doc.add_text(fields.name_initial, &name_initial_key(&sort_key));
+
+    doc.add_i64(fields.release_year, d.release_year as i64);
+    doc.add_i64(fields.premiere_day, d.premiere_day);
+    doc.add_i64(fields.added_at_ms, d.added_at_ms);
+    doc.add_f64(fields.community_rating, d.community_rating as f64);
+    doc.add_i64(fields.parental_rating, d.parental_rating as i64);
+
+    for &eid in &d.entity_ids {
+        if eid > 0 {
+            doc.add_u64(fields.entity_ids, eid as u64);
+        }
+    }
+    for c in &d.video_codecs {
+        let norm = c.trim().to_lowercase();
+        if !norm.is_empty() {
+            doc.add_text(fields.video_codecs, &norm);
+        }
+    }
+    doc.add_i64(fields.max_height, d.max_height as i64);
+
+    let summary = StoredSummary::from(d);
+    if let Ok(bytes) = serde_json::to_vec(&summary) {
+        doc.add_bytes(fields.summary_json, bytes);
+    }
+    doc
 }
 
 fn build_schema() -> (Schema, Fields) {
@@ -512,7 +563,7 @@ fn build_schema() -> (Schema, Fields) {
 
     let item_id = sb.add_u64_field("item_id", u64_idx_fast.clone().set_stored());
     let library_id = sb.add_u64_field("library_id", u64_idx_fast.clone());
-    let kind = sb.add_u64_field("kind", u64_idx_fast.clone());
+    let kind = sb.add_u64_field("kind", u64_idx_fast);
 
     let fold_opts = TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
@@ -549,6 +600,7 @@ fn build_schema() -> (Schema, Fields) {
     let entity_ids = sb.add_u64_field("entity_ids", INDEXED);
     let video_codecs = sb.add_text_field("video_codecs", STRING);
     let max_height = sb.add_i64_field("max_height", i64_idx_fast);
+    let summary_json = sb.add_bytes_field("summary_json", BytesOptions::default().set_stored());
 
     let fields = Fields {
         item_id,
@@ -571,6 +623,7 @@ fn build_schema() -> (Schema, Fields) {
         entity_ids,
         video_codecs,
         max_height,
+        summary_json,
     };
     let _ = STORED;
     (sb.build(), fields)
@@ -602,8 +655,6 @@ fn name_initial_key(s: &str) -> String {
     }
 }
 
-/// Appends library + parental_rating + blocked_tags RBAC clauses.
-/// Returns false when the effective library intersection is empty (guaranteed 0 hits).
 fn append_access_clauses(
     clauses: &mut Vec<(Occur, Box<dyn Query>)>,
     fields: Fields,
@@ -705,11 +756,11 @@ enum SortVal {
 struct GridEntry {
     val: SortVal,
     item_id: i64,
+    addr: DocAddress,
     desc: bool,
 }
 
 impl GridEntry {
-    /// Logical ordering in the output list: Smaller means earlier in the returned page.
     fn cmp_output(&self, other: &Self) -> Ordering {
         let primary = match (&self.val, &other.val) {
             (SortVal::Str(a), SortVal::Str(b)) => a.cmp(b),
@@ -739,7 +790,6 @@ impl PartialEq for GridEntry {
 }
 impl Eq for GridEntry {}
 
-/// Max-heap by output position so `heap.peek()` is always the worst (last) entry in top-K.
 impl PartialOrd for GridEntry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -752,7 +802,7 @@ impl Ord for GridEntry {
 }
 
 struct GridResult {
-    item_ids: Vec<i64>,
+    hits: Vec<(i64, DocAddress)>,
     total: usize,
 }
 
@@ -766,6 +816,7 @@ struct GridCollector {
 }
 
 struct GridSegmentCollector {
+    segment_ord: u32,
     sort_mode: SortMode,
     desc: bool,
     keep_k: usize,
@@ -785,7 +836,7 @@ impl Collector for GridCollector {
 
     fn for_segment(
         &self,
-        _segment_local_id: u32,
+        segment_local_id: u32,
         segment_reader: &SegmentReader,
     ) -> tantivy::Result<Self::Child> {
         let ff = segment_reader.fast_fields();
@@ -798,6 +849,7 @@ impl Collector for GridCollector {
         };
         let keep_k = self.offset.saturating_add(self.limit);
         Ok(GridSegmentCollector {
+            segment_ord: segment_local_id,
             sort_mode: self.sort_mode,
             desc: self.desc,
             keep_k,
@@ -816,7 +868,10 @@ impl Collector for GridCollector {
         false
     }
 
-    fn merge_fruits(&self, segment_fruits: Vec<(usize, Vec<GridEntry>)>) -> tantivy::Result<GridResult> {
+    fn merge_fruits(
+        &self,
+        segment_fruits: Vec<(usize, Vec<GridEntry>)>,
+    ) -> tantivy::Result<GridResult> {
         let keep_k = self.offset.saturating_add(self.limit);
         let mut total = 0usize;
         let mut merged: BinaryHeap<GridEntry> = BinaryHeap::with_capacity(keep_k.min(4096) + 1);
@@ -838,7 +893,7 @@ impl Collector for GridCollector {
         }
         if self.limit == 0 || self.offset >= total {
             return Ok(GridResult {
-                item_ids: Vec::new(),
+                hits: Vec::new(),
                 total,
             });
         }
@@ -846,14 +901,14 @@ impl Collector for GridCollector {
         sorted.sort_by(|a, b| a.cmp_output(b));
         let end = (self.offset + self.limit).min(sorted.len());
         let page = if self.offset < end {
-            sorted[self.offset..end].iter().map(|e| e.item_id).collect()
+            sorted[self.offset..end]
+                .iter()
+                .map(|e| (e.item_id, e.addr))
+                .collect()
         } else {
             Vec::new()
         };
-        Ok(GridResult {
-            item_ids: page,
-            total,
-        })
+        Ok(GridResult { hits: page, total })
     }
 }
 
@@ -913,6 +968,7 @@ impl SegmentCollector for GridSegmentCollector {
         let entry = GridEntry {
             val,
             item_id,
+            addr: DocAddress::new(self.segment_ord, doc),
             desc: self.desc,
         };
         if self.heap.len() < self.keep_k {

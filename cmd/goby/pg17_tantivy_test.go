@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -186,10 +187,13 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		BlockedTags:       []string{"nsfw"},
 	}
 
-	// 1. ASCII prefix & word search.
+	// 1. ASCII prefix & word search + verify stored static ItemSummary fields (zero static PG JOIN).
 	gotInter, err := tantivySvc.Search(ctx, allAccess, "Inter", nil, 10)
 	if err != nil || len(gotInter) == 0 || gotInter[0].ID != ids[0] {
 		t.Fatalf("Search('Inter') = %+v, err=%v; want Interstellar (%d) first", gotInter, err, ids[0])
+	}
+	if gotInter[0].DurationMS != 7200000 || gotInter[0].ReleaseYear != 2014 || gotInter[0].PremiereDate != "2014-11-07" || !gotInter[0].UserState.Watched || !gotInter[0].UserState.Favorite {
+		t.Fatalf("stored projection + direct user state mismatch: %+v", gotInter[0])
 	}
 
 	// 2. CJK bigram search (Chinese & Japanese original_title).
@@ -310,26 +314,104 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		})
 	}
 
-	// 5. Incremental sync + soft-delete removal.
+	// 5. Monotonic search_seq incremental catch-up on soft-delete & metadata update (zero manual item IDs).
 	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET deleted_at = now() WHERE id = $1`, ids[1]); err != nil {
 		t.Fatalf("soft-delete Inception: %v", err)
 	}
-	if err := syncer.SyncItems(ctx, []int64{ids[1]}); err != nil {
-		t.Fatalf("SyncItems after soft-delete: %v", err)
+	appliedDel, err := syncer.CatchUp(ctx)
+	if err != nil {
+		t.Fatalf("CatchUp after soft-delete: %v", err)
+	}
+	if appliedDel != 1 {
+		t.Fatalf("CatchUp applied = %d, want 1", appliedDel)
 	}
 	gotAfterDel, err := tantivySvc.Search(ctx, allAccess, "Inception", nil, 10)
 	if err != nil || len(gotAfterDel) != 0 {
 		t.Fatalf("expected soft-deleted Inception to be removed from Tantivy, got %+v (err=%v)", gotAfterDel, err)
 	}
 
-	st, err := client.Stats(ctx)
+	// 6. True concurrent multiplexed reads across 32 goroutines.
+	var concWG sync.WaitGroup
+	concErr := make(chan error, 32)
+	for g := range 32 {
+		concWG.Add(1)
+		go func(worker int) {
+			defer concWG.Done()
+			for range 10 {
+				if worker%2 == 0 {
+					res, err := tantivySvc.Search(ctx, allAccess, "巨人", nil, 5)
+					if err != nil || len(res) != 1 || res[0].ID != ids[4] {
+						concErr <- fmt.Errorf("concurrent search mismatch: res=%+v err=%v", res, err)
+						return
+					}
+				} else {
+					res, tot, err := tantivySvc.QueryLongTail(ctx, kidAccess, catalog.LongTailFilter{
+						Watched: &boolFalse,
+						SortBy:  catalog.SortBySortTitle,
+						Limit:   20,
+					})
+					if err != nil || tot == 0 || len(res) == 0 {
+						concErr <- fmt.Errorf("concurrent grid mismatch: len=%d tot=%d err=%v", len(res), tot, err)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	concWG.Wait()
+	close(concErr)
+	for err := range concErr {
+		t.Fatal(err)
+	}
+
+	// 7. Restart goby-search on the same persisted index dir and verify search_seq cursor resume.
+	indexDir := client.IndexDir()
+	seqBeforeRestart := syncer.LastSeq()
+	_ = client.Close(ctx)
+
+	// Insert 1 new movie while goby-search is offline.
+	var newID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
+		VALUES ($1, 'movie', 'm-resume', 'Dune Part Two', 'dune part two', 2024)
+		RETURNING id
+	`, libMovies).Scan(&newID); err != nil {
+		t.Fatalf("insert Dune while offline: %v", err)
+	}
+
+	client2 := search.NewClient(search.Config{BinPath: searchBin, IndexDir: indexDir})
+	if err := client2.Start(ctx); err != nil {
+		t.Fatalf("restart goby-search: %v", err)
+	}
+	defer func() { _ = client2.Close(ctx) }()
+
+	syncer2 := catalog.NewSearchSyncer(pgRepo, client2, evBus, catalog.SearchSyncerConfig{})
+	syncer2.Start(ctx)
+	defer syncer2.Close()
+
+	// Wait briefly for Start() to load sync.seq and catch up the 1 offline row.
+	deadline := time.Now().Add(5 * time.Second)
+	for !client2.Ready() || syncer2.LastSeq() <= seqBeforeRestart {
+		if time.Now().After(deadline) {
+			t.Fatalf("restarted syncer did not resume cursor (ready=%v seq=%d prev=%d)", client2.Ready(), syncer2.LastSeq(), seqBeforeRestart)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tantivySvc.SetSearchEngine(client2)
+	gotDune, err := tantivySvc.Search(ctx, allAccess, "Dune", nil, 5)
+	if err != nil || len(gotDune) != 1 || gotDune[0].ID != newID {
+		t.Fatalf("Search('Dune') after restart cursor resume = %+v, err=%v; want %d", gotDune, err, newID)
+	}
+
+	st, err := client2.Stats(ctx)
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
-	if st.DocCount != uint64(len(seeds)-1) {
-		t.Fatalf("Tantivy doc_count = %d, want %d", st.DocCount, len(seeds)-1)
+	if st.DocCount != uint64(len(seeds)) {
+		t.Fatalf("Tantivy doc_count = %d, want %d", st.DocCount, len(seeds))
 	}
-	t.Logf("Tantivy Phase 2 parity PASSED: docs=%d segments=%d", st.DocCount, st.SegmentCount)
+	t.Logf("Tantivy Tier 1 complete verification PASSED: docs=%d segments=%d resumed_seq=%d->%d",
+		st.DocCount, st.SegmentCount, seqBeforeRestart, syncer2.LastSeq())
 }
 
 // TestPG17Tantivy10kLatencyComparison benchmarks cold build and multi-facet/RBAC/CJK
