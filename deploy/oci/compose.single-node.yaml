@@ -41,6 +41,16 @@ services:
       # override GOBY_POSTGRES_PASSWORD in production environments.
       POSTGRES_PASSWORD: ${GOBY_POSTGRES_PASSWORD:-goby-single-node}
       PGDATA: /var/lib/postgresql/data/pgdata
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${GOBY_POSTGRES_SHARED_BUFFERS:-64MB}
+      - -c
+      - work_mem=${GOBY_POSTGRES_WORK_MEM:-2MB}
+      - -c
+      - maintenance_work_mem=${GOBY_POSTGRES_MAINTENANCE_WORK_MEM:-32MB}
+      - -c
+      - max_connections=${GOBY_POSTGRES_MAX_CONNECTIONS:-64}
     networks:
       - goby-internal
     volumes:
@@ -89,9 +99,10 @@ services:
       GOBY_LOG_LEVEL: ${GOBY_LOG_LEVEL:-info}
       GOBY_METRICS_TOKEN: ${GOBY_METRICS_TOKEN:-}
       GOBY_WEBHOOK_TOKEN: ${GOBY_WEBHOOK_TOKEN:-}
+      GOMEMLIMIT: ${GOBY_GOMEMLIMIT:-384MiB}
       GOBY_DATABASE_URL: "postgres://${GOBY_POSTGRES_USER:-goby}:${GOBY_POSTGRES_PASSWORD:-goby-single-node}@postgres:5432/${GOBY_POSTGRES_DB:-goby}?sslmode=disable"
-      GOBY_PG_FG_CONNS: ${GOBY_PG_FG_CONNS:-24}
-      GOBY_PG_BG_CONNS: ${GOBY_PG_BG_CONNS:-12}
+      GOBY_PG_FG_CONNS: ${GOBY_PG_FG_CONNS:-20}
+      GOBY_PG_BG_CONNS: ${GOBY_PG_BG_CONNS:-8}
       GOBY_MEDIA_ROOT: /media
       GOBY_BLOB_DIR: /var/lib/goby/blobs
       GOBY_SEGCACHE_MAX_MB: ${GOBY_SEGCACHE_MAX_MB:-256}

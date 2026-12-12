@@ -18,7 +18,8 @@ import (
 const (
 	defaultStartupTimeout    = 10 * time.Second
 	defaultRequestTimeout    = 15 * time.Second
-	defaultWriterHeapMB      = 32
+	defaultWriterHeapMB      = 16
+	defaultWriterIdleTimeout = 60 * time.Second
 	defaultRestartMinBackoff = 200 * time.Millisecond
 	defaultRestartMaxBackoff = 5 * time.Second
 	defaultHealthyResetAfter = 30 * time.Second
@@ -69,6 +70,7 @@ type Config struct {
 	BinPath           string
 	IndexDir          string
 	WriterHeapMB      int
+	WriterIdleTimeout time.Duration
 	ReadThreads       int
 	StartupTimeout    time.Duration
 	RestartMinBackoff time.Duration
@@ -123,6 +125,9 @@ func NewClient(cfg Config) *Client {
 	}
 	if cfg.WriterHeapMB <= 0 {
 		cfg.WriterHeapMB = defaultWriterHeapMB
+	}
+	if cfg.WriterIdleTimeout == 0 {
+		cfg.WriterIdleTimeout = defaultWriterIdleTimeout
 	}
 	if cfg.RestartMinBackoff <= 0 {
 		cfg.RestartMinBackoff = defaultRestartMinBackoff
@@ -242,6 +247,15 @@ func (c *Client) spawnLocked() error {
 
 	args := []string{
 		"--writer-heap-mb", fmt.Sprintf("%d", c.cfg.WriterHeapMB),
+	}
+	if c.cfg.WriterIdleTimeout > 0 {
+		secs := int(c.cfg.WriterIdleTimeout / time.Second)
+		if secs <= 0 {
+			secs = 1
+		}
+		args = append(args, "--writer-idle-secs", fmt.Sprintf("%d", secs))
+	} else if c.cfg.WriterIdleTimeout < 0 {
+		args = append(args, "--writer-idle-secs", "0")
 	}
 	if c.cfg.ReadThreads > 0 {
 		args = append(args, "--read-threads", fmt.Sprintf("%d", c.cfg.ReadThreads))

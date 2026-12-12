@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use engine::{open_engine, SearchReader, SearchWriter};
 use wire::{read_frame, write_frame, Request, Response, SCHEMA_VERSION};
@@ -17,13 +18,15 @@ use wire::{read_frame, write_frame, Request, Response, SCHEMA_VERSION};
 struct CliArgs {
     index_dir: Option<PathBuf>,
     writer_heap_mb: usize,
+    writer_idle_secs: u64,
     read_threads: usize,
 }
 
 fn parse_args() -> CliArgs {
     let mut args = env::args().skip(1);
     let mut index_dir: Option<PathBuf> = None;
-    let mut writer_heap_mb: usize = 32;
+    let mut writer_heap_mb: usize = 16;
+    let mut writer_idle_secs: u64 = 60;
     let mut read_threads: usize = thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8))
         .unwrap_or(4);
@@ -41,6 +44,13 @@ fn parse_args() -> CliArgs {
                 if let Some(val) = args.next() {
                     if let Ok(n) = val.parse::<usize>() {
                         writer_heap_mb = n;
+                    }
+                }
+            }
+            "--writer-idle-secs" => {
+                if let Some(val) = args.next() {
+                    if let Ok(n) = val.parse::<u64>() {
+                        writer_idle_secs = n;
                     }
                 }
             }
@@ -62,6 +72,7 @@ fn parse_args() -> CliArgs {
     CliArgs {
         index_dir,
         writer_heap_mb,
+        writer_idle_secs,
         read_threads,
     }
 }
@@ -161,12 +172,35 @@ fn main() {
     let tx_stream = Arc::new(Mutex::new(stream));
 
     // Dedicated single writer thread (never blocks concurrent readers).
+    // Drops the Tantivy IndexWriter after writer_idle_secs of write inactivity
+    // so idle / read-only nodes return the writer arena immediately to the OS.
     let (write_tx, write_rx) = mpsc::channel::<Request>();
     let write_out = Arc::clone(&tx_stream);
-    let write_handle = thread::spawn(move || {
-        while let Ok(req) = write_rx.recv() {
-            let resp = handle_write(&mut search_writer, req);
-            send_resp(&write_out, &resp);
+    let writer_idle_timeout = Duration::from_secs(cli.writer_idle_secs);
+    let write_handle = thread::spawn(move || loop {
+        let next = if writer_idle_timeout.is_zero() || !search_writer.has_writer() {
+            write_rx.recv().map(Some).map_err(|_| ())
+        } else {
+            match write_rx.recv_timeout(writer_idle_timeout) {
+                Ok(req) => Ok(Some(req)),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(()),
+            }
+        };
+        match next {
+            Ok(Some(req)) => {
+                let resp = handle_write(&mut search_writer, req);
+                send_resp(&write_out, &resp);
+            }
+            Ok(None) => {
+                if let Err(err) = search_writer.release_idle_writer() {
+                    eprintln!("goby-search: idle writer release error: {err}");
+                }
+            }
+            Err(()) => {
+                let _ = search_writer.release_idle_writer();
+                break;
+            }
         }
     });
 

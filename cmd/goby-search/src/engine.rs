@@ -25,9 +25,22 @@ use crate::tokenizer::{
 };
 use crate::wire::{AccessFilter, GridRequest, SearchDocument, SearchRequest, StoredSummary};
 
-const DEFAULT_WRITER_HEAP_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_WRITER_HEAP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PREFIX_QUERY_CHARS: usize = 12;
 const PREMIERE_DAY_MISSING: i64 = i64::MIN;
+
+#[cfg(target_env = "gnu")]
+fn trim_glibc_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn trim_glibc_heap() {}
 
 #[derive(Clone, Copy)]
 pub struct Fields {
@@ -60,9 +73,14 @@ pub struct SearchReader {
     fields: Fields,
 }
 
-/// Dedicated single-thread writer handle owning IndexWriter so writes never block reads.
+/// Dedicated single-thread writer handle that lazily opens IndexWriter on the
+/// first mutation and drops it after an idle window so read-only / idle nodes
+/// hold zero writer arena memory while keeping the mmap IndexReader hot.
 pub struct SearchWriter {
-    writer: IndexWriter,
+    index: Index,
+    writer_heap_bytes: usize,
+    writer: Option<IndexWriter>,
+    dirty: bool,
     reader: Arc<SearchReader>,
     fields: Fields,
 }
@@ -110,11 +128,12 @@ pub fn open_engine(
         .reader_builder()
         .reload_policy(ReloadPolicy::Manual)
         .try_into()?;
-    // Single writer thread ensures background indexing never contends with live playback CPU.
-    let writer = index.writer_with_num_threads(1, heap)?;
     let shared_reader = Arc::new(SearchReader { reader, fields });
     let search_writer = SearchWriter {
-        writer,
+        index,
+        writer_heap_bytes: heap,
+        writer: None,
+        dirty: false,
         reader: Arc::clone(&shared_reader),
         fields,
     };
@@ -122,21 +141,60 @@ pub fn open_engine(
 }
 
 impl SearchWriter {
+    pub fn has_writer(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    fn ensure_writer(&mut self) -> tantivy::Result<&mut IndexWriter> {
+        if self.writer.is_none() {
+            // Single writer thread ensures background indexing never contends with live playback CPU.
+            let w = self.index.writer_with_num_threads(1, self.writer_heap_bytes)?;
+            self.writer = Some(w);
+        }
+        Ok(self.writer.as_mut().expect("writer initialized"))
+    }
+
+    pub fn release_idle_writer(&mut self) -> tantivy::Result<bool> {
+        if let Some(mut writer) = self.writer.take() {
+            if self.dirty {
+                writer.commit()?;
+                self.dirty = false;
+                self.reader.reader.reload()?;
+            }
+            let _ = writer.wait_merging_threads();
+            trim_glibc_heap();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn reset(&mut self) -> tantivy::Result<()> {
-        self.writer.delete_all_documents()?;
-        self.writer.commit()?;
+        if self.writer.is_none() && self.reader.stats().0 == 0 {
+            return Ok(());
+        }
+        let w = self.ensure_writer()?;
+        w.delete_all_documents()?;
+        w.commit()?;
+        self.dirty = false;
         self.reader.reader.reload()?;
         Ok(())
     }
 
     pub fn upsert_batch(&mut self, docs: &[SearchDocument], commit: bool) -> tantivy::Result<()> {
+        let fields = self.fields;
+        let mut wrote_any = false;
         for doc in docs {
             if doc.item_id <= 0 {
                 continue;
             }
-            let id_term = Term::from_field_u64(self.fields.item_id, doc.item_id as u64);
-            self.writer.delete_term(id_term);
-            self.writer.add_document(to_tantivy_doc(self.fields, doc))?;
+            let w = self.ensure_writer()?;
+            let id_term = Term::from_field_u64(fields.item_id, doc.item_id as u64);
+            w.delete_term(id_term);
+            w.add_document(to_tantivy_doc(fields, doc))?;
+            wrote_any = true;
+        }
+        if wrote_any {
+            self.dirty = true;
         }
         if commit {
             self.commit()?;
@@ -145,11 +203,17 @@ impl SearchWriter {
     }
 
     pub fn delete_items(&mut self, item_ids: &[i64], commit: bool) -> tantivy::Result<()> {
+        let fields = self.fields;
+        let mut wrote_any = false;
         for &id in item_ids {
             if id > 0 {
-                self.writer
-                    .delete_term(Term::from_field_u64(self.fields.item_id, id as u64));
+                let w = self.ensure_writer()?;
+                w.delete_term(Term::from_field_u64(fields.item_id, id as u64));
+                wrote_any = true;
             }
+        }
+        if wrote_any {
+            self.dirty = true;
         }
         if commit {
             self.commit()?;
@@ -159,10 +223,10 @@ impl SearchWriter {
 
     pub fn delete_library(&mut self, library_id: i64, commit: bool) -> tantivy::Result<()> {
         if library_id > 0 {
-            self.writer.delete_term(Term::from_field_u64(
-                self.fields.library_id,
-                library_id as u64,
-            ));
+            let fields = self.fields;
+            let w = self.ensure_writer()?;
+            w.delete_term(Term::from_field_u64(fields.library_id, library_id as u64));
+            self.dirty = true;
         }
         if commit {
             self.commit()?;
@@ -171,7 +235,10 @@ impl SearchWriter {
     }
 
     pub fn commit(&mut self) -> tantivy::Result<()> {
-        self.writer.commit()?;
+        if let Some(w) = self.writer.as_mut() {
+            w.commit()?;
+            self.dirty = false;
+        }
         self.reader.reader.reload()?;
         Ok(())
     }
@@ -1622,5 +1689,44 @@ mod tests {
                 .collect();
             assert_eq!(ids, want, "desc mismatch at offset={} limit={}", offset, limit);
         }
+    }
+
+    #[test]
+    fn lazy_writer_opens_on_write_releases_on_idle_and_reopens_cleanly() {
+        let (reader, mut writer) = open_engine(None, 16).expect("open_engine");
+        assert!(!writer.has_writer(), "writer must not be allocated at startup");
+        assert_eq!(reader.stats().0, 0);
+
+        // No-op commit/reset/empty upsert must keep writer unallocated.
+        writer.commit().expect("noop commit");
+        writer.reset().expect("noop reset");
+        writer.upsert_batch(&[], true).expect("empty upsert");
+        assert!(!writer.has_writer(), "no-op writes must not allocate writer");
+
+        // First real mutation allocates writer lazily (even without explicit commit).
+        writer
+            .upsert_batch(&[make_doc(1, "alpha"), make_doc(2, "bravo")], false)
+            .expect("upsert");
+        assert!(writer.has_writer(), "writer must be allocated on mutation");
+
+        // Idle release commits dirty documents, reloads reader, and drops writer.
+        assert!(writer.release_idle_writer().expect("release_idle_writer"));
+        assert!(!writer.has_writer(), "writer must be dropped after idle release");
+        assert!(!writer.release_idle_writer().expect("second release is noop"));
+        assert_eq!(reader.stats().0, 2);
+
+        // Reader remains fully queryable with zero IndexWriter allocated.
+        let (ids, _, total) = reader.query_grid(&base_grid_req("sort_title")).expect("grid");
+        assert_eq!(total, 2);
+        assert_eq!(ids, vec![1, 2]);
+
+        // Subsequent write reopens writer seamlessly.
+        writer
+            .upsert_batch(&[make_doc(3, "charlie")], true)
+            .expect("reopen upsert");
+        assert!(writer.has_writer());
+        assert_eq!(reader.stats().0, 3);
+        assert!(writer.release_idle_writer().expect("final release"));
+        assert!(!writer.has_writer());
     }
 }

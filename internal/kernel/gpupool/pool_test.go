@@ -1671,6 +1671,230 @@ func TestShardSlots(t *testing.T) {
 	}
 }
 
+func TestPoolElasticScaleToZeroAndIdleReap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("AF_UNIX socketpair helper pool requires Unix")
+	}
+
+	logPath := filepath.Join(t.TempDir(), "elastic-zero.log")
+	t.Setenv(envWantGPUPoolMock, "1")
+	t.Setenv(envGPUPoolMockLog, logPath)
+
+	pool := New(Config{
+		HelperBin:         os.Args[0],
+		HelperArgs:        []string{"-test.run=TestGPUPoolMockHelper"},
+		Lane:              helperwire.LaneBackground,
+		PoolSize:          2,
+		MinWarmProcs:      0,
+		IdleReapTimeout:   120 * time.Millisecond,
+		SessionsPerHelper: 1,
+		StartupTimeout:    5 * time.Second,
+		CancelTimeout:     2 * time.Second,
+		AcquireWait:       3 * time.Second,
+		Hardware:          ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err := pool.Start(context.Background()); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+
+	// Scale-to-zero must start with 0 resident helpers.
+	if st := pool.Stats(); st.HelperProcesses != 0 || st.WarmReady != 0 {
+		t.Fatalf("expected 0 helpers at idle start, got %+v", st)
+	}
+
+	// Burst two concurrent jobs -> must lazily scale up to 2 helpers.
+	holdCtx, cancelHold := context.WithCancel(context.Background())
+	holdDone := make(chan error, 1)
+	go func() {
+		holdDone <- pool.RunJob(holdCtx, helperwire.JobStartPayload{
+			JobID:      "cancel-under-bulk-1",
+			StreamKey:  "bg-1",
+			Mode:       "window_cmaf",
+			InputMode:  "local_file",
+			VideoCodec: "h264",
+		}, nil, func(r io.Reader) (bool, error) {
+			_, rerr := io.ReadAll(r)
+			return false, rerr
+		})
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if pool.Stats().Busy == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pool.Stats().Busy != 1 {
+		cancelHold()
+		t.Fatalf("expected first on-demand helper busy, got %+v", pool.Stats())
+	}
+
+	if err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+		JobID:      "slow-80ms-second",
+		StreamKey:  "bg-2",
+		Mode:       "window_cmaf",
+		InputMode:  "local_file",
+		VideoCodec: "h264",
+	}, nil, func(r io.Reader) (bool, error) {
+		b, rerr := io.ReadAll(r)
+		if rerr != nil {
+			return false, rerr
+		}
+		if string(b) != "OUT:slow-80ms-second:bg-2" {
+			return false, fmt.Errorf("unexpected output %q", string(b))
+		}
+		return false, nil
+	}); err != nil {
+		cancelHold()
+		t.Fatalf("second concurrent on-demand job failed: %v", err)
+	}
+	if st := pool.Stats(); st.HelperProcesses != 2 {
+		cancelHold()
+		t.Fatalf("expected scale-up to 2 helpers, got %+v", st)
+	}
+
+	cancelHold()
+	if err := <-holdDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("held job err = %v, want context.Canceled", err)
+	}
+
+	// Wait for idle reaper to reclaim both helpers back to 0.
+	deadline = time.Now().Add(3 * time.Second)
+	reaped := false
+	for time.Now().Before(deadline) {
+		st := pool.Stats()
+		if st.HelperProcesses == 0 && st.WarmReady == 0 && st.Busy == 0 {
+			reaped = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !reaped {
+		t.Fatalf("expected scale-to-zero idle reap to 0 helpers, got %+v", pool.Stats())
+	}
+
+	// Re-spawn cleanly on next job after scale-to-zero.
+	if err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+		JobID:      "slow-80ms-reap",
+		StreamKey:  "bg-3",
+		Mode:       "window_cmaf",
+		InputMode:  "local_file",
+		VideoCodec: "h264",
+	}, nil, func(r io.Reader) (bool, error) {
+		b, rerr := io.ReadAll(r)
+		if rerr != nil {
+			return false, rerr
+		}
+		if string(b) != "OUT:slow-80ms-reap:bg-3" {
+			return false, fmt.Errorf("unexpected output %q", string(b))
+		}
+		return false, nil
+	}); err != nil {
+		t.Fatalf("post-reap job failed: %v", err)
+	}
+}
+
+func TestPoolElasticMinWarmKeptAfterBurstReap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("AF_UNIX socketpair helper pool requires Unix")
+	}
+
+	logPath := filepath.Join(t.TempDir(), "elastic-min1.log")
+	t.Setenv(envWantGPUPoolMock, "1")
+	t.Setenv(envGPUPoolMockLog, logPath)
+
+	pool := New(Config{
+		HelperBin:         os.Args[0],
+		HelperArgs:        []string{"-test.run=TestGPUPoolMockHelper"},
+		Lane:              helperwire.LaneInteractive,
+		PoolSize:          2,
+		MinWarmProcs:      1,
+		IdleReapTimeout:   120 * time.Millisecond,
+		SessionsPerHelper: 1,
+		StartupTimeout:    5 * time.Second,
+		CancelTimeout:     2 * time.Second,
+		AcquireWait:       3 * time.Second,
+		Hardware:          ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err := pool.Start(context.Background()); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+
+	// Must start with exactly 1 pre-warmed helper (MinWarmProcs=1, PoolSize=2).
+	if st := pool.Stats(); st.HelperProcesses != 1 || st.WarmReady != 1 {
+		t.Fatalf("expected 1 pre-warmed helper at start, got %+v", st)
+	}
+
+	// Burst to 2 helpers concurrently.
+	holdCtx, cancelHold := context.WithCancel(context.Background())
+	holdDone := make(chan error, 1)
+	go func() {
+		holdDone <- pool.RunJob(holdCtx, helperwire.JobStartPayload{
+			JobID:      "cancel-under-bulk-2",
+			StreamKey:  "int-1",
+			Mode:       "window_cmaf",
+			InputMode:  "local_file",
+			VideoCodec: "h264",
+		}, nil, func(r io.Reader) (bool, error) {
+			_, rerr := io.ReadAll(r)
+			return false, rerr
+		})
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if pool.Stats().Busy == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
+		JobID:      "slow-80ms-int-2",
+		StreamKey:  "int-2",
+		Mode:       "window_cmaf",
+		InputMode:  "local_file",
+		VideoCodec: "h264",
+	}, nil, func(r io.Reader) (bool, error) {
+		_, rerr := io.ReadAll(r)
+		return false, rerr
+	}); err != nil {
+		cancelHold()
+		t.Fatalf("burst interactive job failed: %v", err)
+	}
+	if st := pool.Stats(); st.HelperProcesses != 2 {
+		cancelHold()
+		t.Fatalf("expected burst to 2 helpers, got %+v", st)
+	}
+
+	cancelHold()
+	<-holdDone
+
+	// Idle reaper must reclaim the 2nd burst helper and retain exactly MinWarmProcs=1.
+	deadline = time.Now().Add(3 * time.Second)
+	settled := false
+	for time.Now().Before(deadline) {
+		st := pool.Stats()
+		if st.HelperProcesses == 1 && st.WarmReady == 1 && st.Busy == 0 {
+			settled = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !settled {
+		t.Fatalf("expected reap back to MinWarmProcs=1, got %+v", pool.Stats())
+	}
+	// Hold another 250ms (> 2x IdleReapTimeout) to verify the 1 warm helper is never reaped.
+	time.Sleep(250 * time.Millisecond)
+	if st := pool.Stats(); st.HelperProcesses != 1 || st.WarmReady != 1 {
+		t.Fatalf("expected MinWarmProcs=1 helper preserved across idle windows, got %+v", st)
+	}
+}
+
 type blockingUntilClosedReader struct {
 	ch        chan struct{}
 	closeOnce sync.Once

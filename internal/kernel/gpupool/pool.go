@@ -32,6 +32,9 @@ const (
 	defaultAffinityGraceWait  = 15 * time.Millisecond
 	defaultRespawnBaseBackoff = 25 * time.Millisecond
 	defaultRespawnMaxBackoff  = 30 * time.Second
+	defaultSpawnFailCooldown  = 250 * time.Millisecond
+	maxIdleReapInterval       = 15 * time.Second
+	minIdleReapInterval       = 20 * time.Millisecond
 	inputChunkBytes           = 64 << 10
 	ctrlMsgBufferSize         = 32
 	maxStderrCaptureBytes     = 16 << 10
@@ -65,6 +68,16 @@ type Config struct {
 	HelperArgs         []string
 	Lane               string
 	PoolSize           int
+	// MinWarmProcs is the minimum number of resident helper processes kept warm
+	// at idle when elastic scaling is enabled (IdleReapTimeout > 0 or
+	// MinWarmProcs > 0). When both MinWarmProcs <= 0 and IdleReapTimeout <= 0,
+	// all PoolSize processes are spawned eagerly and never reaped.
+	MinWarmProcs       int
+	// IdleReapTimeout enables elastic on-demand scaling: Startup only spawns
+	// MinWarmProcs helpers (which may be 0 for scale-to-zero), additional
+	// helpers up to PoolSize spawn on demand when jobs arrive, and idle helpers
+	// above MinWarmProcs are gracefully retired after IdleReapTimeout.
+	IdleReapTimeout    time.Duration
 	SessionsPerHelper  int
 	MaxJobsPerHelper   int
 	StartupTimeout     time.Duration
@@ -110,10 +123,13 @@ type Pool struct {
 	busyByStream map[string]*helperSlot
 	idleWake     chan struct{} // closed and replaced under idleMu whenever idleList changes
 
-	mu         sync.Mutex
-	started    bool
-	closed     bool
-	allHelpers map[*warmHelper]struct{}
+	mu                 sync.Mutex
+	started            bool
+	closed             bool
+	minWarmProcs       int
+	spawning           int
+	spawnCooldownUntil time.Time
+	allHelpers         map[*warmHelper]struct{}
 
 	poolCtx    context.Context
 	poolCancel context.CancelFunc
@@ -121,6 +137,7 @@ type Pool struct {
 
 	jobSeq        atomic.Uint64
 	busy          atomic.Int64
+	waiting       atomic.Int64
 	jobsServed    atomic.Int64
 	fallbackJobs  atomic.Int64
 	fastCancels   atomic.Int64
@@ -170,6 +187,7 @@ type warmHelper struct {
 	stateMu    sync.Mutex
 	activeJobs int
 	jobsServed int
+	lastUsedAt time.Time
 	draining   bool
 	respawned  bool
 	retired    bool
@@ -270,10 +288,22 @@ func New(cfg Config) *Pool {
 		cfg.Logger.Warn("failed to prepare GPU shader cache directory", "dir", cfg.CacheDir, "err", err)
 	}
 
+	minWarm := cfg.PoolSize
+	if cfg.IdleReapTimeout > 0 || cfg.MinWarmProcs > 0 {
+		minWarm = cfg.MinWarmProcs
+		if minWarm < 0 {
+			minWarm = 0
+		}
+		if minWarm > cfg.PoolSize {
+			minWarm = cfg.PoolSize
+		}
+	}
+
 	maxSlots := cfg.PoolSize * cfg.SessionsPerHelper
 	poolCtx, poolCancel := context.WithCancel(context.Background())
 	return &Pool{
 		cfg:          cfg,
+		minWarmProcs: minWarm,
 		cacheDir:     resolvedDir,
 		cacheEnv:     cacheEnv,
 		idleList:     make([]*helperSlot, 0, maxSlots),
@@ -430,7 +460,7 @@ func (p *Pool) Start(ctx context.Context) error {
 		spawned int
 	)
 
-	for i := 0; i < p.cfg.PoolSize; i++ {
+	for i := 0; i < p.minWarmProcs; i++ {
 		wg.Add(1)
 		go func(slot int) {
 			defer wg.Done()
@@ -460,14 +490,14 @@ func (p *Pool) Start(ctx context.Context) error {
 	}
 	wg.Wait()
 
-	if len(errs) > 0 && spawned == 0 {
+	if p.minWarmProcs > 0 && len(errs) > 0 && spawned == 0 {
 		return errors.Join(errs...)
 	}
 	if len(errs) > 0 {
 		p.cfg.Logger.Warn("warm GPU helper pool started partially; scheduling background recovery for missing slots",
 			"lane", p.cfg.Lane,
 			"ready", spawned,
-			"target", p.cfg.PoolSize,
+			"target", p.minWarmProcs,
 			"missing", len(errs),
 			"err", errors.Join(errs...),
 		)
@@ -478,6 +508,13 @@ func (p *Pool) Start(ctx context.Context) error {
 				p.respawnOne()
 			}()
 		}
+	}
+	if p.cfg.IdleReapTimeout > 0 {
+		p.bgWG.Add(1)
+		go func() {
+			defer p.bgWG.Done()
+			p.reapIdleHelpersLoop()
+		}()
 	}
 	return nil
 }
@@ -1326,6 +1363,12 @@ func (p *Pool) acquireSlotForStream(ctx context.Context, streamKey string) (*hel
 	deadline := time.Now().Add(wait)
 	var affinityDeadline time.Time
 	affinityChecked := false
+	isWaiting := false
+	defer func() {
+		if isWaiting {
+			p.waiting.Add(-1)
+		}
+	}()
 
 	for {
 		p.idleMu.Lock()
@@ -1369,6 +1412,14 @@ func (p *Pool) acquireSlotForStream(ctx context.Context, streamKey string) (*hel
 
 		wake := p.idleWake
 		p.idleMu.Unlock()
+
+		if !isWaiting {
+			isWaiting = true
+			p.waiting.Add(1)
+		}
+		if !waitForExact {
+			p.tryStartDemandSpawn()
+		}
 
 		waitUntil := deadline
 		if waitForExact && affinityDeadline.Before(waitUntil) {
@@ -1443,6 +1494,9 @@ func (p *Pool) releaseSlot(slot *helperSlot, countJob bool, forceRecycle bool) {
 	if h.activeJobs > 0 {
 		h.activeJobs--
 	}
+	if h.activeJobs == 0 {
+		h.lastUsedAt = time.Now()
+	}
 	shouldDrain := closed || forceRecycle || h.draining || h.jobsServed >= p.cfg.MaxJobsPerHelper
 	if !shouldDrain && len(p.idleList) < p.maxSlots() {
 		h.stateMu.Unlock()
@@ -1453,8 +1507,8 @@ func (p *Pool) releaseSlot(slot *helperSlot, countJob bool, forceRecycle bool) {
 	}
 	h.draining = true
 	// Shadow-spawn (blue-green replacement): spawn a replacement helper on the
-	// first drain transition rather than waiting for all active jobs on h to finish
-	// or for h.shutdown latency, eliminating pool blackouts during recycling.
+	// first drain transition when below MinWarmProcs or when callers are waiting,
+	// eliminating pool blackouts during recycling without keeping burst helpers warm.
 	needRespawn := !closed && !h.respawned
 	if needRespawn {
 		h.respawned = true
@@ -1467,7 +1521,7 @@ func (p *Pool) releaseSlot(slot *helperSlot, countJob bool, forceRecycle bool) {
 	p.removeIdleSlotsForHelperLocked(h)
 	p.idleMu.Unlock()
 
-	if needRespawn {
+	if needRespawn && p.shouldRespawn() {
 		p.respawns.Add(1)
 		p.bgWG.Add(1)
 		go func() {
@@ -1514,17 +1568,175 @@ func (p *Pool) retireSlotAndRespawn(slot *helperSlot, countRespawn bool) {
 		h.kill()
 		return
 	}
-	if needRespawn && countRespawn {
+	doRespawn := needRespawn && p.shouldRespawn()
+	if doRespawn && countRespawn {
 		p.respawns.Add(1)
 	}
 	p.bgWG.Add(1)
 	go func() {
 		defer p.bgWG.Done()
 		h.kill()
-		if needRespawn && !p.isClosed() {
+		if doRespawn && !p.isClosed() {
 			p.respawnOne()
 		}
 	}()
+}
+
+func (p *Pool) countActiveHelpersLocked() int {
+	activeHelpers := 0
+	for existing := range p.allHelpers {
+		existing.stateMu.Lock()
+		isDraining := existing.draining || existing.retired
+		existing.stateMu.Unlock()
+		if !isDraining {
+			activeHelpers++
+		}
+	}
+	return activeHelpers
+}
+
+func (p *Pool) shouldRespawn() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
+	active := p.countActiveHelpersLocked()
+	total := active + p.spawning
+	if total >= p.cfg.PoolSize {
+		return false
+	}
+	if total < p.minWarmProcs {
+		return true
+	}
+	return p.waiting.Load() > 0
+}
+
+func (p *Pool) tryStartDemandSpawn() {
+	p.mu.Lock()
+	if p.closed || !p.started {
+		p.mu.Unlock()
+		return
+	}
+	if !p.spawnCooldownUntil.IsZero() && time.Now().Before(p.spawnCooldownUntil) {
+		p.mu.Unlock()
+		return
+	}
+	active := p.countActiveHelpersLocked()
+	if active+p.spawning >= p.cfg.PoolSize {
+		p.mu.Unlock()
+		return
+	}
+	waiting := int(p.waiting.Load())
+	if waiting <= 0 || p.spawning*p.cfg.SessionsPerHelper >= waiting {
+		p.mu.Unlock()
+		return
+	}
+	p.spawning++
+	p.bgWG.Add(1)
+	p.mu.Unlock()
+
+	go func() {
+		defer p.bgWG.Done()
+		h, err := p.spawnHelper(p.poolCtx)
+		if err != nil {
+			p.mu.Lock()
+			if p.spawning > 0 {
+				p.spawning--
+			}
+			p.spawnCooldownUntil = time.Now().Add(defaultSpawnFailCooldown)
+			p.mu.Unlock()
+			p.cfg.Logger.Warn("on-demand GPU helper spawn failed",
+				"lane", p.cfg.Lane,
+				"err", err,
+			)
+			p.idleMu.Lock()
+			p.notifyIdleLocked()
+			p.idleMu.Unlock()
+			return
+		}
+		if !p.addSpawnedHelper(h) {
+			h.shutdown(p.cfg.CancelTimeout)
+			return
+		}
+		p.cfg.Logger.Info("on-demand GPU helper ready",
+			"lane", p.cfg.Lane,
+			"pid", h.pid,
+			"hw_backend", h.ready.HWBackend,
+			"hw_context_warm", h.ready.HWContextWarm,
+		)
+	}()
+}
+
+func (p *Pool) reapIdleHelpersLoop() {
+	interval := p.cfg.IdleReapTimeout / 2
+	if interval < minIdleReapInterval {
+		interval = minIdleReapInterval
+	}
+	if interval > maxIdleReapInterval {
+		interval = maxIdleReapInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.poolCtx.Done():
+			return
+		case <-ticker.C:
+			p.reapIdleHelpersOnce(time.Now())
+		}
+	}
+}
+
+func (p *Pool) reapIdleHelpersOnce(now time.Time) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	active := p.countActiveHelpersLocked()
+	excess := active - p.minWarmProcs
+	if excess <= 0 {
+		p.mu.Unlock()
+		return
+	}
+	candidates := make([]*warmHelper, 0, len(p.allHelpers))
+	for h := range p.allHelpers {
+		candidates = append(candidates, h)
+	}
+	p.mu.Unlock()
+
+	for _, h := range candidates {
+		if excess <= 0 || p.isClosed() {
+			break
+		}
+		p.idleMu.Lock()
+		h.stateMu.Lock()
+		canReap := !h.draining && !h.retired && h.activeJobs == 0 &&
+			!h.lastUsedAt.IsZero() && now.Sub(h.lastUsedAt) >= p.cfg.IdleReapTimeout
+		if canReap {
+			h.draining = true
+			h.retired = true
+			h.respawned = true
+		}
+		h.stateMu.Unlock()
+		if canReap {
+			p.removeIdleSlotsForHelperLocked(h)
+		}
+		p.idleMu.Unlock()
+
+		if !canReap {
+			continue
+		}
+		excess--
+		p.unregisterHelper(h)
+		p.cfg.Logger.Info("reaping idle GPU helper",
+			"lane", p.cfg.Lane,
+			"pid", h.pid,
+			"idle_timeout", p.cfg.IdleReapTimeout.String(),
+		)
+		h.shutdown(p.cfg.CancelTimeout)
+	}
 }
 
 func (p *Pool) respawnOne() {
@@ -1572,23 +1784,25 @@ func (p *Pool) respawnOne() {
 }
 
 func (p *Pool) addIdleHelper(h *warmHelper) bool {
+	return p.addHelper(h, false)
+}
+
+func (p *Pool) addSpawnedHelper(h *warmHelper) bool {
+	return p.addHelper(h, true)
+}
+
+func (p *Pool) addHelper(h *warmHelper, decSpawning bool) bool {
 	p.mu.Lock()
+	if decSpawning && p.spawning > 0 {
+		p.spawning--
+	}
 	if p.closed {
 		p.mu.Unlock()
 		return false
 	}
 	// Count only non-draining helpers against PoolSize so shadow-spawned
 	// replacements can enter idleList while an old helper finishes draining.
-	activeHelpers := 0
-	for existing := range p.allHelpers {
-		existing.stateMu.Lock()
-		isDraining := existing.draining || existing.retired
-		existing.stateMu.Unlock()
-		if !isDraining {
-			activeHelpers++
-		}
-	}
-	if activeHelpers >= p.cfg.PoolSize {
+	if p.countActiveHelpersLocked() >= p.cfg.PoolSize {
 		p.mu.Unlock()
 		return false
 	}
@@ -1685,6 +1899,7 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		waitDone:    make(chan struct{}),
 		pid:         cmd.Process.Pid,
 		maxSessions: 1,
+		lastUsedAt:  time.Now(),
 	}
 
 	var readWG sync.WaitGroup

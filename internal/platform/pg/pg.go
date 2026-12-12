@@ -193,7 +193,9 @@ func buildPoolConfig(url string, maxConns int32, stmtTimeout, idleTxTimeout time
 		return nil, err
 	}
 	pcfg.MaxConns = maxConns
-	pcfg.MinConns = 1
+	pcfg.MinConns = 0
+	pcfg.MaxConnIdleTime = 2 * time.Minute
+	pcfg.HealthCheckPeriod = 30 * time.Second
 	if simpleProtocol {
 		pcfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
 	} else {
