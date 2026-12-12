@@ -95,7 +95,6 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		TicketSecret:  testTicketSecret,
 		SegCacheMaxMB: 32,
 		CQRSMaxMB:     32,
-		FFmpegBin:     "ffmpeg",
 	}, Dependencies{
 		Bus:                   eventBus,
 		Blobs:                 localBlobs,
@@ -492,7 +491,6 @@ func TestTwoNodeHomogeneousHAAndInstantRevocation(t *testing.T) {
 			TicketSecret:  testTicketSecret,
 			SegCacheMaxMB: 32,
 			CQRSMaxMB:     32,
-			FFmpegBin:     "ffmpeg",
 		}, Dependencies{
 			Bus:             sharedBus,
 			Blobs:           sharedBlobs,
@@ -755,7 +753,6 @@ func TestEmbyFirstClassAndPlexCoexistence(t *testing.T) {
 		TicketSecret:  testTicketSecret,
 		SegCacheMaxMB: 32,
 		CQRSMaxMB:     32,
-		FFmpegBin:     "ffmpeg",
 	}, Dependencies{
 		Now:            nowFn,
 		IdentityRepo:   idRepo,
@@ -934,7 +931,6 @@ func TestHomogeneousDistributedJobClaiming(t *testing.T) {
 			TicketSecret:  testTicketSecret,
 			SegCacheMaxMB: 16,
 			CQRSMaxMB:     16,
-			FFmpegBin:     "ffmpeg",
 		}, Dependencies{
 			Bus:        sharedBus,
 			IngestRepo: countingRepo,

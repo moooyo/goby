@@ -2,8 +2,8 @@
 
 Goby deploys as four independently packaged, hardened rootless OCI images built directly from this repository:
 
-- **`deploy/oci/Dockerfile`**: Homogeneous stateless `goby` server (`cmd/goby`, `CGO_ENABLED=0`, `debian:trixie-slim`, non-root `10001:10001`). Bundles FFmpeg 7.x + Mesa VA-API/Vulkan runtime and CA roots for built-in online metadata scraping (TMDB). Serves `/api/v1`, `/admin/v1`, `/media/v1`, optional `compat/emby` (`:8096`), and optional `compat/plex` (`:32400`).
-- **`deploy/oci/Dockerfile.worker`**: Stateless Demux-at-Edge compute worker (`cmd/goby-worker`, `debian:trixie-slim`, zero DB credentials, zero media mounts). Bundles FFmpeg 7.x + Mesa `radeonsi` VA-API and RADV Vulkan (`libplacebo`) for zero-copy SDR transcode and 4K HDR10/HLG hardware tone-mapping. Pass `--build-arg ENABLE_INTEL_QSV=1` to include Intel `intel-media-va-driver`.
+- **`deploy/oci/Dockerfile`**: Homogeneous stateless `goby` server (`cmd/goby`, `CGO_ENABLED=0`, `debian:trixie-slim`, non-root `10001:10001`). Bundles the resident Rust `goby-gpu-helper` (`libav*`), `goby-search` (Tantivy), optional Mesa VA-API/Vulkan runtime (`runtime-gpu`), and CA roots for online metadata scraping (TMDB). Serves `/api/v1`, `/admin/v1`, `/media/v1`, and optional `compat/emby` (`:8096`).
+- **`deploy/oci/Dockerfile.worker`**: Stateless Demux-at-Edge compute worker (`cmd/goby-worker`, `debian:trixie-slim`, zero DB credentials, zero media mounts). Bundles resident Rust `goby-gpu-helper` (`libav*`) + Mesa `radeonsi` VA-API and RADV Vulkan (`libplacebo`) for zero-copy SDR transcode and 4K HDR10/HLG hardware tone-mapping. Pass `--build-arg ENABLE_INTEL_QSV=1` to include Intel `intel-media-va-driver`.
 - **`web/player/Dockerfile`**: Standalone consumer player SPA (`nginxinc/nginx-unprivileged`, non-root `101:101`, `/api/v1` + `/media/v1` only).
 - **`web/admin/Dockerfile`**: Standalone administrator SPA (`nginxinc/nginx-unprivileged`, non-root `101:101`, `/admin/v1` + `/api/v1/auth` + `/api/v1/search` only).
 
@@ -105,16 +105,6 @@ GOBY_PG_SIMPLE_PROTOCOL=true
 Goby selects its cross-node event bus with a single environment switch (`GOBY_BUS_BACKEND`) without changing any core domain logic:
 
 - **`pg_outbox` (default)**: Dual-channel PostgreSQL outbox v2 (`cluster_events` + tiny `<160B` `pg_notify` pointer envelopes for durable state; zero-table `pg_notify` for ephemeral signals). Zero extra infrastructure required.
-- **`pg_wal`**: Streams PostgreSQL 17 logical replication (`pgoutput` v1) straight out of the WAL over `GOBY_DATABASE_DIRECT_URL` (`replication=database`) while keeping ephemeral signals on zero-table `pg_notify`. Requires `wal_level = logical` on PostgreSQL and a publication covering the state tables:
-  ```sql
-  CREATE PUBLICATION goby_state_pub FOR TABLE
-    users, revocations, libraries, catalog_items, media_assets, catalog_metadata, user_item_state;
-  ```
-  ```env
-  GOBY_BUS_BACKEND=pg_wal
-  GOBY_WAL_PUBLICATION=goby_state_pub
-  GOBY_WAL_SLOT_PREFIX=goby_wal
-  ```
 - **`nats`**: Routes durable state topics (`goby.state.>`) through NATS 2.x JetStream (stream auto-provisioned idempotently, default `GOBY_STATE`) and ephemeral signals (`goby.signal.>`) through zero-persistence NATS Core:
   ```env
   GOBY_BUS_BACKEND=nats

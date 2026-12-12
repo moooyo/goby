@@ -41,7 +41,6 @@ func testConfig(slots int) Config {
 		ListenAddr:        ":8098",
 		AdvertiseURL:      "http://127.0.0.1:8098",
 		SharedSecret:      testSharedSecret,
-		FFmpegBin:         "ffmpeg",
 		EncodeSlots:       slots,
 		HeartbeatInterval: 25 * time.Millisecond,
 		DrainTimeout:      2 * time.Second,
@@ -116,7 +115,6 @@ func TestConfigLoadAndValidate(t *testing.T) {
 		"GOBY_WORKER_LISTEN_ADDR":        "0.0.0.0:9098",
 		"GOBY_WORKER_ADVERTISE_URL":      "http://10.0.0.5:9098/",
 		"GOBY_WORKER_SHARED_SECRET":      testSharedSecret,
-		"GOBY_WORKER_FFMPEG":             "/usr/bin/ffmpeg",
 		"GOBY_WORKER_ENCODE_SLOTS":       "4",
 		"GOBY_WORKER_HEARTBEAT_INTERVAL": "12s",
 		"GOBY_WORKER_DRAIN_TIMEOUT":      "45s",
@@ -131,7 +129,6 @@ func TestConfigLoadAndValidate(t *testing.T) {
 		cfg.ControlURL != "http://goby-control:8096" ||
 		cfg.ListenAddr != "0.0.0.0:9098" ||
 		cfg.AdvertiseURL != "http://10.0.0.5:9098" ||
-		cfg.FFmpegBin != "/usr/bin/ffmpeg" ||
 		cfg.EncodeSlots != 4 ||
 		cfg.HeartbeatInterval != 12*time.Second ||
 		cfg.DrainTimeout != 45*time.Second ||

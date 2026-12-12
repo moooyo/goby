@@ -24,7 +24,6 @@ const (
 	defaultLogLevel              = "info"
 	defaultSegCacheMaxMB         = 256
 	defaultCQRSMaxMB             = 256
-	defaultFFmpegBin             = "ffmpeg"
 	defaultTranscodeGridMS int64 = 4000
 	minTranscodeGridMS     int64 = 1000
 	maxTranscodeGridMS     int64 = 10000
@@ -66,8 +65,6 @@ type Config struct {
 	SearchBackend          string
 	SearchBin              string
 	SearchIndexDir         string
-	FFmpegBin              string
-	FFprobeBin             string
 	HWBackend              string
 	HWDevice               string
 	HelperBin              string
@@ -152,11 +149,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("config: invalid GOBY_CQRS_MAX_MB %q: must be positive integer", raw)
 		}
 		cqrsMaxMB = v
-	}
-
-	ffmpegBin := strings.TrimSpace(getenv("GOBY_FFMPEG"))
-	if ffmpegBin == "" {
-		ffmpegBin = defaultFFmpegBin
 	}
 
 	transcodeGridMS := defaultTranscodeGridMS
@@ -343,8 +335,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		SearchBackend:          searchBackend,
 		SearchBin:              strings.TrimSpace(getenv("GOBY_SEARCH_BIN")),
 		SearchIndexDir:         strings.TrimSpace(getenv("GOBY_SEARCH_INDEX_DIR")),
-		FFmpegBin:              ffmpegBin,
-		FFprobeBin:             strings.TrimSpace(getenv("GOBY_FFPROBE")),
 		HWBackend:              strings.ToLower(strings.TrimSpace(getenv("GOBY_HW_BACKEND"))),
 		HWDevice:               strings.TrimSpace(getenv("GOBY_HW_DEVICE")),
 		HelperBin:              strings.TrimSpace(getenv("GOBY_HELPER_BIN")),
@@ -402,9 +392,6 @@ func (c Config) Validate() error {
 	}
 	if c.PGBackgroundConns <= 0 {
 		return errors.New("config: GOBY_PG_BG_CONNS must be > 0")
-	}
-	if strings.TrimSpace(c.FFmpegBin) == "" {
-		return errors.New("config: GOBY_FFMPEG must not be empty")
 	}
 	if c.TranscodeGridMS < minTranscodeGridMS || c.TranscodeGridMS > maxTranscodeGridMS {
 		return fmt.Errorf("config: GOBY_TRANSCODE_GRID_MS must be in [%d, %d], got %d", minTranscodeGridMS, maxTranscodeGridMS, c.TranscodeGridMS)
@@ -560,9 +547,6 @@ func (c Config) withDefaults() Config {
 	}
 	if c.CQRSMaxMB <= 0 {
 		c.CQRSMaxMB = defaultCQRSMaxMB
-	}
-	if strings.TrimSpace(c.FFmpegBin) == "" {
-		c.FFmpegBin = defaultFFmpegBin
 	}
 	if c.TranscodeGridMS <= 0 {
 		c.TranscodeGridMS = defaultTranscodeGridMS

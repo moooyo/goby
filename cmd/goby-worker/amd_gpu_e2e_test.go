@@ -245,7 +245,6 @@ func TestAMDGPUHardwareTranscodeAndWorkerE2E(t *testing.T) {
 	wCfg := Config{
 		WorkerID:          "amd-gpu-worker-1",
 		EncodeSlots:       4,
-		FFmpegBin:         ffmpegBin,
 		HeartbeatInterval: 10 * time.Second,
 		DrainTimeout:      10 * time.Second,
 	}

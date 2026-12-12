@@ -72,7 +72,6 @@ func TestDynamicServerVideoCodecsReflectsLateWorkerRegistration(t *testing.T) {
 	workerRepo := compute.NewMemoryWorkerRepo()
 	cfg := Config{
 		NodeID:             "node-codecs",
-		FFmpegBin:          "/nonexistent-ffmpeg-binary",
 		TicketSecret:       "0123456789abcdef0123456789abcdef-codecs",
 		WorkerSharedSecret: "0123456789abcdef0123456789abcdef-worker",
 		ListenAddr:         "",

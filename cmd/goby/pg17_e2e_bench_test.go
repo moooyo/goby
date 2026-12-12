@@ -150,7 +150,6 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 		BlobDir:            blobDir,
 		SegCacheMaxMB:      64,
 		CQRSMaxMB:          64,
-		FFmpegBin:          ffmpegBin,
 	}
 	cfgB := cfgA
 	cfgB.NodeID = "pg-node-b"

@@ -16,7 +16,6 @@ import (
 
 const (
 	defaultListenAddr        = ":8098"
-	defaultFFmpegBin         = "ffmpeg"
 	defaultEncodeSlots       = 2
 	defaultHeartbeatInterval = 10 * time.Second
 	defaultDrainTimeout      = 30 * time.Second
@@ -36,7 +35,6 @@ type Config struct {
 	SharedSecret      string
 	WorkerSharedKeys  string
 	WorkerKeysFile    string
-	FFmpegBin         string
 	EncodeSlots       int
 	HeartbeatInterval time.Duration
 	DrainTimeout      time.Duration
@@ -77,11 +75,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	advertiseURL := strings.TrimRight(strings.TrimSpace(getenv("GOBY_WORKER_ADVERTISE_URL")), "/")
 	if advertiseURL == "" && controlURL != "" {
 		advertiseURL = deriveAdvertiseURL(listenAddr)
-	}
-
-	ffmpegBin := strings.TrimSpace(getenv("GOBY_WORKER_FFMPEG"))
-	if ffmpegBin == "" {
-		ffmpegBin = defaultFFmpegBin
 	}
 
 	encodeSlots := defaultEncodeSlots
@@ -160,7 +153,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		SharedSecret:      getenv("GOBY_WORKER_SHARED_SECRET"),
 		WorkerSharedKeys:  workerSharedKeys,
 		WorkerKeysFile:    workerKeysFile,
-		FFmpegBin:         ffmpegBin,
 		EncodeSlots:       encodeSlots,
 		HeartbeatInterval: heartbeatInterval,
 		DrainTimeout:      drainTimeout,
@@ -200,9 +192,6 @@ func (c Config) Validate() error {
 	}
 	if _, err := workerwire.ParseKeyRing(effectiveKeys, c.SharedSecret); err != nil {
 		return fmt.Errorf("config: GOBY_WORKER_SHARED_KEYS, GOBY_WORKER_KEYS_FILE, or GOBY_WORKER_SHARED_SECRET (>=%d bytes) is required: %w", minSharedSecretBytes, err)
-	}
-	if strings.TrimSpace(c.FFmpegBin) == "" {
-		return errors.New("config: GOBY_WORKER_FFMPEG must not be empty")
 	}
 	if c.EncodeSlots <= 0 {
 		return errors.New("config: GOBY_WORKER_ENCODE_SLOTS must be > 0")
