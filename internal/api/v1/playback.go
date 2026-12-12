@@ -577,6 +577,9 @@ func (h *Handler) handlePlaybackStop(w http.ResponseWriter, r *http.Request, pri
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to commit playback stop")
 		return
 	}
+	if h.releaseSession != nil && principal.SessionID > 0 {
+		h.releaseSession(principal.SessionID)
+	}
 	writeJSON(w, http.StatusOK, playstateResponseFromCore(st))
 }
 

@@ -619,7 +619,7 @@ func (r *PGRepository) upsertCatalogItem(
 	err := tx.QueryRow(ctx, `
 		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year, search_text)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (library_id, canonical_key) DO UPDATE SET
+		ON CONFLICT (library_id, canonical_key) WHERE deleted_at IS NULL DO UPDATE SET
 			title        = COALESCE(NULLIF(catalog_items.title, ''), EXCLUDED.title),
 			sort_title   = COALESCE(NULLIF(catalog_items.sort_title, ''), EXCLUDED.sort_title),
 			release_year = COALESCE(catalog_items.release_year, EXCLUDED.release_year),

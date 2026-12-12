@@ -298,7 +298,11 @@ func extractArgValue(args []string, flag string) string {
 func helperSupportsJob(job workerwire.WindowJobHeader, hw ffmpeg.HardwareMatrix, ready *helperwire.ReadyPayload) bool {
 	if job.Mode == modeWindowCMAF && job.WindowSpec != nil {
 		s := job.WindowSpec
-		if s.BurnSubtitlePath != "" || len(s.BurnSubtitleData) > 0 || strings.TrimSpace(s.BurnSubtitleCodec) != "" {
+		// Bitmap overlay burn-in (PGS/VobSub) requires multi-input filter_complex
+		// graphs that goby-gpu-helper does not implement yet; text subtitles
+		// (BurnSubtitlePath / inline BurnSubtitleData) are supported directly via
+		// libavfilter subtitles=filename=... inside video.rs.
+		if strings.TrimSpace(s.BurnSubtitleCodec) != "" {
 			return false
 		}
 	}

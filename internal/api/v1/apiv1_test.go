@@ -127,7 +127,8 @@ type testEnv struct {
 	mpSvc       *mediaplane.Service
 	workers     *compute.WorkerRegistry
 	workerAuth  *workerwire.Authenticator
-	diagnostics *playback.DecisionLog
+	diagnostics      *playback.DecisionLog
+	releasedSessions []int64
 	mux              *http.ServeMux
 	subBlobKey       string
 	posterBlobKey    string
@@ -367,6 +368,24 @@ func setupTestEnv(t *testing.T) *testEnv {
 
 	diagnostics := playback.NewDecisionLog(64)
 
+	env := &testEnv{
+		now:             now,
+		bus:             evBus,
+		idSvc:           idSvc,
+		catSvc:          catSvc,
+		psSvc:           psSvc,
+		mpSvc:           mpSvc,
+		workers:         workers,
+		workerAuth:      workerAuth,
+		diagnostics:     diagnostics,
+		subBlobKey:      subBlobKey,
+		posterBlobKey:   posterBlobKey,
+		backdropBlobKey: backdropBlobKey,
+		secretPosterKey: secretPosterKey,
+		movieBytes:      movieBytes,
+		subBytes:        subBytes,
+	}
+
 	h := apiv1.NewHandler(apiv1.Config{
 		NodeID:      "node-test-1",
 		Identity:    idSvc,
@@ -376,31 +395,18 @@ func setupTestEnv(t *testing.T) *testEnv {
 		Workers:     workers,
 		WorkerAuth:  workerAuth,
 		Diagnostics: diagnostics,
-		Now:         nowFn,
+		ReleaseSession: func(sessionID int64) {
+			env.releasedSessions = append(env.releasedSessions, sessionID)
+		},
+		Now: nowFn,
 	})
 
 	rootMux := http.NewServeMux()
 	rootMux.Handle("/api/v1/", h.Routes())
 	rootMux.Handle("/media/v1/", mpSvc.Handler())
+	env.mux = rootMux
 
-	return &testEnv{
-		now:         now,
-		bus:         evBus,
-		idSvc:       idSvc,
-		catSvc:      catSvc,
-		psSvc:       psSvc,
-		mpSvc:       mpSvc,
-		workers:     workers,
-		workerAuth:  workerAuth,
-		diagnostics: diagnostics,
-		mux:             rootMux,
-		subBlobKey:      subBlobKey,
-		posterBlobKey:   posterBlobKey,
-		backdropBlobKey: backdropBlobKey,
-		secretPosterKey: secretPosterKey,
-		movieBytes:      movieBytes,
-		subBytes:        subBytes,
-	}
+	return env
 }
 
 func doJSON(t *testing.T, handler http.Handler, method, target, bearer string, body any) *httptest.ResponseRecorder {
@@ -732,6 +738,9 @@ func TestEndToEndNativeLoginBrowsePlaybackAndPlaystateRYW(t *testing.T) {
 	_ = json.Unmarshal(stopRec.Body.Bytes(), &stopState)
 	if !stopState.Watched || stopState.PositionMS != 0 || stopState.PlayCount != 1 {
 		t.Fatalf("unexpected stop playstate: %+v", stopState)
+	}
+	if len(env.releasedSessions) != 1 || env.releasedSessions[0] <= 0 {
+		t.Fatalf("expected /api/v1/playback/stop to release compute session, got %+v", env.releasedSessions)
 	}
 
 	// Mark episode 1 watched -> NextUp immediately proposes episode 2.

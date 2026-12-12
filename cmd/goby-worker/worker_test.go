@@ -2181,9 +2181,21 @@ func TestWorkerBurnSubtitleBodyPreambleLargeASS(t *testing.T) {
 		t.Fatalf("bad hash status=%d, want 400", resp3.StatusCode)
 	}
 
-	// 4. WarmPool helperSupportsJob must decline inline BurnSubtitleData jobs so they fall back to CLI FFmpeg.
-	if helperSupportsJob(gotJob, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, nil) {
-		t.Fatal("helperSupportsJob returned true for inline BurnSubtitleData job, want false")
+	// 4. WarmPool helperSupportsJob must accept inline text BurnSubtitleData jobs
+	//    (which ExecuteWindow materializes into BurnSubtitlePath for Rust video.rs),
+	//    while still declining unsupported bitmap overlay BurnSubtitleCodec jobs.
+	if !helperSupportsJob(gotJob, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, nil) {
+		t.Fatal("helperSupportsJob returned false for inline text BurnSubtitleData job, want true")
+	}
+	bitmapJob := gotJob
+	bitmapSpec := *gotJob.WindowSpec
+	bitmapSpec.BurnSubtitleData = nil
+	bitmapSpec.BurnSubtitleExt = ""
+	bitmapSpec.BurnSubtitleCodec = "pgs"
+	bitmapSpec.BurnSubtitleStreamIndex = 3
+	bitmapJob.WindowSpec = &bitmapSpec
+	if helperSupportsJob(bitmapJob, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, nil) {
+		t.Fatal("helperSupportsJob returned true for bitmap PGS BurnSubtitleCodec job, want false")
 	}
 }
 

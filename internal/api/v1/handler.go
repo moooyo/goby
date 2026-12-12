@@ -38,6 +38,7 @@ type Config struct {
 	Workers           *compute.WorkerRegistry
 	WorkerAuth        *workerwire.Authenticator
 	Diagnostics               *playback.DecisionLog
+	ReleaseSession            func(sessionID int64)
 	ServerVideoCodecs         []string
 	ServerVideoCodecsProvider func() []string
 	GridDurationMS            int64
@@ -58,6 +59,7 @@ type Handler struct {
 	workers           *compute.WorkerRegistry
 	workerAuth        *workerwire.Authenticator
 	diagnostics               *playback.DecisionLog
+	releaseSession            func(sessionID int64)
 	serverVideoCodecs         []string
 	serverVideoCodecsProvider func() []string
 	gridDurationMS            int64
@@ -104,6 +106,7 @@ func NewHandler(cfg Config) *Handler {
 		workers:           cfg.Workers,
 		workerAuth:        cfg.WorkerAuth,
 		diagnostics:               cfg.Diagnostics,
+		releaseSession:            cfg.ReleaseSession,
 		serverVideoCodecs:         append([]string(nil), cfg.ServerVideoCodecs...),
 		serverVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
 		gridDurationMS:            cfg.GridDurationMS,

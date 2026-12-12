@@ -886,6 +886,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Workers:                   workers,
 		WorkerAuth:                workerAuth,
 		Diagnostics:               diagnostics,
+		ReleaseSession:            scheduler.ReleaseSession,
 		ServerVideoCodecsProvider: codecProvider.Codecs,
 		GridDurationMS:            cfg.TranscodeGridMS,
 		Now:                       nowFn,

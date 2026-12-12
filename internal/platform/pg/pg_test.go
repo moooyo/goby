@@ -14,8 +14,8 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) != 18 {
-		t.Fatalf("expected 18 migrations (v1..v18), got %d", len(migrations))
+	if len(migrations) != 19 {
+		t.Fatalf("expected 19 migrations (v1..v19), got %d", len(migrations))
 	}
 	byVersion := make(map[int]Migration, len(migrations))
 	var allSQLBuilder strings.Builder
@@ -78,6 +78,9 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	if byVersion[18].Name != "0018_step3e_token_postings_and_facet_indexes.sql" {
 		t.Fatalf("unexpected v18 migration name %q", byVersion[18].Name)
 	}
+	if byVersion[19].Name != "0019_schema_index_and_soft_delete_fixes.sql" {
+		t.Fatalf("unexpected v19 migration name %q", byVersion[19].Name)
+	}
 
 	sqlV1 := byVersion[1].SQL
 	sqlV2 := byVersion[2].SQL
@@ -97,6 +100,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	sqlV16 := byVersion[16].SQL
 	sqlV17 := byVersion[17].SQL
 	sqlV18 := byVersion[18].SQL
+	sqlV19 := byVersion[19].SQL
 	allSQL := allSQLBuilder.String()
 
 	// Verify RFC v1.2 clean-room invariants on all migrations.
@@ -414,8 +418,22 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 			t.Errorf("migration v18 missing required clause %q", mustContain)
 		}
 	}
+	// Verify v19 duplicate resume index cleanup and active-only canonical_key uniqueness.
+	for _, mustContain := range []string{
+		"DROP INDEX IF EXISTS user_item_state_resume_v2_idx",
+		"CREATE UNIQUE INDEX IF NOT EXISTS catalog_items_lib_canonical_active_uidx",
+		"ON catalog_items (library_id, canonical_key)",
+		"WHERE deleted_at IS NULL",
+	} {
+		if !strings.Contains(sqlV19, mustContain) {
+			t.Errorf("migration v19 missing required clause %q", mustContain)
+		}
+	}
 	if nonIdempotentIdx.MatchString(sqlV15) {
 		t.Errorf("migration v15 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
+	}
+	if nonIdempotentIdx.MatchString(sqlV19) {
+		t.Errorf("migration v19 contains non-idempotent CREATE INDEX without IF NOT EXISTS")
 	}
 }
 
