@@ -1842,18 +1842,21 @@ pub fn run_window_cmaf(
     let session_key = StreamSessionKey::from_job(job, in_file.as_ref(), output_fmt);
 
     let framing = if output_fmt == "mp4"
-        && job
+        && !job
             .output_framing
-            .eq_ignore_ascii_case(crate::mediaframe::FRAMING_MEDIAFRAME_V1)
+            .eq_ignore_ascii_case(crate::mediaframe::FRAMING_RAW_FMP4)
     {
+        let grid_ms = if job.grid_duration_ms > 0 {
+            job.grid_duration_ms
+        } else {
+            4000
+        };
+        let start_seq = ((job.start_ms.max(0) / grid_ms) as u32).saturating_add(1);
         Some(crate::mediaframe::MediaFrameConfig {
             stream_epoch: job.stream_epoch,
-            grid_duration_ms: if job.grid_duration_ms > 0 {
-                job.grid_duration_ms
-            } else {
-                4000
-            },
+            grid_duration_ms: grid_ms,
             anchor_start_ms: job.start_ms,
+            start_sequence: start_seq,
             track_flags: crate::mediaframe::FLAG_VIDEO,
         })
     } else {

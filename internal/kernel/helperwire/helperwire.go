@@ -174,14 +174,19 @@ type JobStartPayload struct {
 	BurnSubtitleStreamIndex *int   `json:"burn_subtitle_stream_index,omitempty"`
 	OutputContainer         string `json:"output_container,omitempty"`
 	// OutputFraming selects the output byte format emitted on the out fd:
-	// "" (default) emits raw fMP4; "mediaframe.v1" emits 32-byte framed CMAF parts.
+	// "" or "mediaframe.v1" (default) emits 32-byte framed CMAF parts;
+	// "raw_fmp4" opts out into unframed fMP4 (used for variable-schedule audio alignment).
 	OutputFraming string `json:"output_framing,omitempty"`
 	// StreamEpoch is stamped into mediaframe.v1 headers for seek race immunity.
 	StreamEpoch uint32 `json:"stream_epoch,omitempty"`
 }
 
-// FramingMediaFrameV1 opts a transcode job into structured 32-byte mediaframe.v1 output.
-const FramingMediaFrameV1 = "mediaframe.v1"
+const (
+	// FramingMediaFrameV1 selects structured 32-byte mediaframe.v1 output (default).
+	FramingMediaFrameV1 = "mediaframe.v1"
+	// FramingRawFMP4 opts out into raw fMP4 boxes (for variable-schedule audio alignment).
+	FramingRawFMP4 = "raw_fmp4"
+)
 
 // JobDonePayload is sent by the helper when a job finishes cleanly or after OpCancel.
 type JobDonePayload struct {

@@ -136,13 +136,6 @@ func TestAMDGPUHardwareTranscodeAndWorkerE2E(t *testing.T) {
 		Hardware:         matrix,
 		Threads:          2,
 	}
-	args720, err := ffmpeg.BuildWindowCMAFArgs(*spec720)
-	if err != nil {
-		t.Fatalf("BuildWindowCMAFArgs 720p: %v", err)
-	}
-	if !strings.Contains(strings.Join(args720, " "), "scale_vaapi=1280:720:nv12") {
-		t.Fatalf("expected zero-copy scale_vaapi=1280:720:nv12 in args: %v", args720)
-	}
 	err = runner.RunStream(ctx, compute.SegmentRequest{
 		SessionID: 1, AssetID: 10, MediaRevision: 1, ProfileHash: "720p-3m-vaapi",
 		Track: "muxed", SegmentIndex: 0, GridDurationMS: 4000, TotalDurationMS: 8000,
@@ -199,13 +192,6 @@ func TestAMDGPUHardwareTranscodeAndWorkerE2E(t *testing.T) {
 				AudioBitrateBPS:  128_000,
 				Hardware:         matrix,
 				Threads:          2,
-			}
-			args4K, err := ffmpeg.BuildWindowCMAFArgs(*spec4K)
-			if err != nil {
-				t.Fatalf("%s BuildWindowCMAFArgs: %v", tc.name, err)
-			}
-			if !strings.Contains(strings.Join(args4K, " "), tc.wantVF) {
-				t.Fatalf("%s expected zero-copy %s in args: %v", tc.name, tc.wantVF, args4K)
 			}
 			st := time.Now()
 			var cInit, cSegs int
@@ -514,13 +500,15 @@ func TestAMDGPU4KHDRToneMapping(t *testing.T) {
 			Hardware:         matrix,
 			Threads:          2,
 		}
-		args, err := ffmpeg.BuildWindowCMAFArgs(*spec)
-		if err != nil {
-			t.Fatalf("%s BuildWindowCMAFArgs: %v", tc.name, err)
-		}
-		joined := strings.Join(args, " ")
-		if !strings.Contains(joined, "hwmap=derive_device=vulkan,libplacebo=") {
-			t.Fatalf("%s expected zero-copy VA-API->Vulkan hwmap + libplacebo in args: %s", tc.name, joined)
+		sel := matrix.SelectBackend(ffmpeg.BackendRequest{
+			SourceCodec:    "hevc",
+			SourceBitDepth: 10,
+			SourceHDR:      tc.sourceHDR,
+			TargetCodec:    "h264",
+			TargetBitDepth: 8,
+		})
+		if sel.Filter != ffmpeg.BackendVulkan {
+			t.Fatalf("%s expected Vulkan filter backend, got %+v", tc.name, sel)
 		}
 
 		st := time.Now()

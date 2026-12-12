@@ -1081,14 +1081,6 @@ func TestProgressiveSlotGovernanceHardwarePropagationAndClusterCodecs(t *testing
 	if spec.Hardware.Backend != ffmpeg.BackendVAAPI || spec.Hardware.DevicePath != "/dev/dri/renderD128" {
 		t.Fatalf("expected localHW propagated into ProgressiveSpec.Hardware, got %+v", spec.Hardware)
 	}
-	args, err := ffmpeg.BuildProgressiveArgs(spec)
-	if err != nil {
-		t.Fatalf("BuildProgressiveArgs with VAAPI hardware: %v", err)
-	}
-	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "h264_vaapi") {
-		t.Fatalf("expected VAAPI hardware encoder in progressive FFmpeg args, got: %s", joined)
-	}
 
 	// 3. probeServerVideoCodecs unions active remote GPU workers with local encoders
 	// even when local ffmpeg binary is unavailable.

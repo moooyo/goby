@@ -21,9 +21,3 @@ func ProbeHardware(ctx context.Context, helperBin, backend, devicePath string) f
 func ProbeHardwareWithEncoders(ctx context.Context, helperBin, backend, devicePath string) (ffmpeg.HardwareMatrix, []string) {
 	return gpupool.ProbeHardwareWithHelper(ctx, helperBin, backend, devicePath)
 }
-
-// ProbeHardwareWithRunner executes ProbeHardware using an injected ProbeRunner
-// for deterministic unit testing.
-func ProbeHardwareWithRunner(ctx context.Context, run ffmpeg.ProbeRunner, backend, devicePath string) ffmpeg.HardwareMatrix {
-	return ffmpeg.ProbeHardwareWithRunner(ctx, run, backend, devicePath)
-}

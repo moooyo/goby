@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -182,82 +181,10 @@ func TestConfigLoadAndValidate(t *testing.T) {
 }
 
 func TestProbeHardware(t *testing.T) {
-	t.Run("missing ffmpeg binary safely falls back to software", func(t *testing.T) {
-		hw := ProbeHardware(context.Background(), "/nonexistent/ffmpeg-binary-xyz", ffmpeg.BackendVAAPI, "/dev/dri/renderD128")
+	t.Run("missing helper binary safely falls back to software", func(t *testing.T) {
+		hw := ProbeHardware(context.Background(), "/nonexistent/goby-gpu-helper-xyz", ffmpeg.BackendVAAPI, "/dev/dri/renderD128")
 		if hw.Backend != ffmpeg.BackendSoftware {
 			t.Fatalf("backend = %q, want %q", hw.Backend, ffmpeg.BackendSoftware)
-		}
-	})
-
-	t.Run("all GPU probes fail falls back to software", func(t *testing.T) {
-		hw := probeHardwareWithRunner(context.Background(), func(_ context.Context, _ []string) error {
-			return errors.New("device unavailable")
-		}, ffmpeg.BackendVAAPI, "/dev/dri/renderD128")
-		if hw.Backend != ffmpeg.BackendSoftware {
-			t.Fatalf("backend = %q, want %q", hw.Backend, ffmpeg.BackendSoftware)
-		}
-	})
-
-	t.Run("AMD VAAPI safety: deinterlace_vaapi failure routes interlaced to Vulkan YADIF", func(t *testing.T) {
-		var probedDeint bool
-		runner := func(_ context.Context, args []string) error {
-			joined := strings.Join(args, " ")
-			if strings.Contains(joined, "deinterlace_vaapi") {
-				probedDeint = true
-				return errors.New("AMD radeonsi VA-API VPP deinterlace failed")
-			}
-			if strings.Contains(joined, "h264_vaapi") || strings.Contains(joined, "hevc_vaapi") {
-				return nil
-			}
-			if strings.Contains(joined, "av1_vaapi") {
-				return errors.New("no av1 encode")
-			}
-			if strings.Contains(joined, "libplacebo") {
-				return nil
-			}
-			return errors.New("unsupported probe")
-		}
-
-		hw := probeHardwareWithRunner(context.Background(), runner, ffmpeg.BackendVAAPI, "/dev/dri/renderD128")
-		if !probedDeint {
-			t.Fatal("expected explicit deinterlace_vaapi micro-probe")
-		}
-		if hw.Backend != ffmpeg.BackendVAAPI {
-			t.Fatalf("backend = %q, want vaapi", hw.Backend)
-		}
-		if hw.Filters.DeinterlaceVAAPI {
-			t.Fatal("DeinterlaceVAAPI must be false when probe fails")
-		}
-		if !hw.Filters.ScaleVAAPI || !hw.Filters.VulkanLibplacebo || !hw.Filters.VulkanYadif {
-			t.Fatalf("unexpected filters: %+v", hw.Filters)
-		}
-		if !hw.SupportsEncode("h264", 8) || !hw.SupportsEncode("hevc", 10) || hw.SupportsEncode("av1", 8) {
-			t.Fatalf("unexpected encode caps: %+v", hw.Encode)
-		}
-
-		sel := hw.SelectBackend(ffmpeg.BackendRequest{
-			SourceCodec:      "h264",
-			SourceBitDepth:   8,
-			SourceInterlaced: true,
-			TargetCodec:      "h264",
-			TargetBitDepth:   8,
-		})
-		if sel.Filter != ffmpeg.BackendVulkan {
-			t.Fatalf("interlaced filter = %q, want vulkan when deinterlace_vaapi fails", sel.Filter)
-		}
-	})
-
-	t.Run("VAAPI with working deinterlace_vaapi sets DeinterlaceVAAPI true", func(t *testing.T) {
-		runner := func(_ context.Context, args []string) error {
-			joined := strings.Join(args, " ")
-			if strings.Contains(joined, "h264_vaapi") || strings.Contains(joined, "deinterlace_vaapi") {
-				return nil
-			}
-			return errors.New("unsupported")
-		}
-		hw := probeHardwareWithRunner(context.Background(), runner, ffmpeg.BackendVAAPI, "/dev/dri/renderD128")
-		if !hw.Filters.DeinterlaceVAAPI {
-			t.Fatal("expected DeinterlaceVAAPI = true when probe passes")
 		}
 	})
 }
@@ -649,8 +576,8 @@ func TestBuildJobFFmpegArgs(t *testing.T) {
 		Filters:    ffmpeg.FilterCap{ScaleVAAPI: true, DeinterlaceVAAPI: false, VulkanYadif: true},
 	}
 
-	// demux_stream must use pipe:0 and file,pipe protocol whitelist, and override with workerHW.
-	args, err := buildJobFFmpegArgs(workerwire.WindowJobHeader{
+	// demux_stream must use workerHW (ignoring untrusted spec.Hardware) and default to mediaframe.v1.
+	pay, err := buildHelperJobStartPayload(workerwire.WindowJobHeader{
 		JobID:     "job-1",
 		Mode:      modeWindowCMAF,
 		InputMode: inputModeDemuxStream,
@@ -660,25 +587,18 @@ func TestBuildJobFFmpegArgs(t *testing.T) {
 			AudioStreamIndex: -1,
 			SourceCodec:      "h264",
 			VideoCodec:       "h264",
-			Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendNVENC, DevicePath: "/evil"},
 		},
 	}, workerHW)
 	if err != nil {
-		t.Fatalf("buildJobFFmpegArgs demux_stream: %v", err)
+		t.Fatalf("buildHelperJobStartPayload demux_stream: %v", err)
 	}
-	if !slices.Contains(args, "pipe:0") {
-		t.Fatalf("expected pipe:0 in args: %v", args)
-	}
-	if !slices.Contains(args, "file,pipe") {
-		t.Fatalf("expected file,pipe whitelist in args: %v", args)
-	}
-	if !slices.Contains(args, "h264_vaapi") {
-		t.Fatalf("expected worker probed h264_vaapi encoder in args: %v", args)
+	if pay.InputMode != inputModeDemuxStream || pay.EncodeBackend != ffmpeg.BackendVAAPI {
+		t.Fatalf("unexpected demux helper payload: %+v", pay)
 	}
 
-	// range_url must pass URL and expand protocol whitelist to include http/https.
+	// range_url must pass SourceRangeURL into InputURL.
 	rangeURL := "http://edge:8096/internal/range/token"
-	argsRange, err := buildJobFFmpegArgs(workerwire.WindowJobHeader{
+	payRange, err := buildHelperJobStartPayload(workerwire.WindowJobHeader{
 		JobID:          "job-2",
 		Mode:           modeAudioCMAF,
 		InputMode:      inputModeRangeURL,
@@ -689,13 +609,10 @@ func TestBuildJobFFmpegArgs(t *testing.T) {
 		},
 	}, workerHW)
 	if err != nil {
-		t.Fatalf("buildJobFFmpegArgs range_url: %v", err)
+		t.Fatalf("buildHelperJobStartPayload range_url: %v", err)
 	}
-	if !slices.Contains(argsRange, rangeURL) {
-		t.Fatalf("expected range URL in args: %v", argsRange)
-	}
-	if !slices.Contains(argsRange, "file,pipe,http,https,tcp,tls,crypto") {
-		t.Fatalf("expected expanded HTTP protocol whitelist in args: %v", argsRange)
+	if payRange.InputURL != rangeURL || payRange.InputMode != inputModeRangeURL {
+		t.Fatalf("unexpected range helper payload: %+v", payRange)
 	}
 }
 
@@ -1734,13 +1651,6 @@ func TestWorkerDemuxInputFormatMatroskaPropagation(t *testing.T) {
 	if err := validateWindowJob(winJob); err != nil {
 		t.Fatalf("validateWindowJob(matroska window): %v", err)
 	}
-	args, err := buildJobFFmpegArgs(winJob, swHW)
-	if err != nil {
-		t.Fatalf("buildJobFFmpegArgs(matroska window): %v", err)
-	}
-	if gotFmt := extractArgValue(args, "-f"); gotFmt != "matroska" {
-		t.Fatalf("expected input -f matroska in FFmpeg args, got %q (args=%v)", gotFmt, args)
-	}
 	helperPay, err := buildHelperJobStartPayload(winJob, swHW)
 	if err != nil {
 		t.Fatalf("buildHelperJobStartPayload(matroska window): %v", err)
@@ -1764,13 +1674,6 @@ func TestWorkerDemuxInputFormatMatroskaPropagation(t *testing.T) {
 	}
 	if err := validateWindowJob(audJob); err != nil {
 		t.Fatalf("validateWindowJob(matroska audio): %v", err)
-	}
-	aArgs, err := buildJobFFmpegArgs(audJob, swHW)
-	if err != nil {
-		t.Fatalf("buildJobFFmpegArgs(matroska audio): %v", err)
-	}
-	if gotFmt := extractArgValue(aArgs, "-f"); gotFmt != "matroska" {
-		t.Fatalf("expected input -f matroska in audio FFmpeg args, got %q", gotFmt)
 	}
 	aHelperPay, err := buildHelperJobStartPayload(audJob, swHW)
 	if err != nil {

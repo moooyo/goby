@@ -882,24 +882,12 @@ pub struct AvFormatOutput {
 }
 
 impl AvFormatOutput {
-    pub fn open_cmaf(out_file: File, cancel: &Arc<CancelState>) -> Result<Self, JobResult> {
-        Self::open_container_framed("mp4", out_file, cancel, None)
-    }
-
     pub fn open_cmaf_framed(
         out_file: File,
         cancel: &Arc<CancelState>,
         framing: Option<crate::mediaframe::MediaFrameConfig>,
     ) -> Result<Self, JobResult> {
         Self::open_container_framed("mp4", out_file, cancel, framing)
-    }
-
-    pub fn open_container(
-        format_name: &str,
-        out_file: File,
-        cancel: &Arc<CancelState>,
-    ) -> Result<Self, JobResult> {
-        Self::open_container_framed(format_name, out_file, cancel, None)
     }
 
     pub fn open_container_framed(

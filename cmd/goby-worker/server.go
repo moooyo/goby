@@ -645,7 +645,7 @@ func runCMAFPipeline(r io.Reader, job workerwire.WindowJobHeader, emit FrameEmit
 		}
 	}
 
-	return compute.ConsumeCMAFStream(r, opts, func(segIndex int, data []byte, isFinal bool) error {
+	return compute.ConsumeHelperOutput(r, opts, func(segIndex int, data []byte, isFinal bool) error {
 		var flags uint8
 		if segIndex >= 0 && !isFinal {
 			flags = workerwire.FlagPartialChunk
@@ -694,84 +694,6 @@ func jobStreamSplitOptions(job workerwire.WindowJobHeader) stream.StreamSplitOpt
 		AnchorStartMS: startMS,
 		StartSequence: uint32(startSeg + 1),
 	}
-}
-
-func buildJobFFmpegArgs(job workerwire.WindowJobHeader, workerHW ffmpeg.HardwareMatrix) ([]string, error) {
-	if err := validateWindowJob(job); err != nil {
-		return nil, err
-	}
-
-	effectiveInput := "pipe:0"
-	if job.InputMode == inputModeRangeURL {
-		effectiveInput = job.SourceRangeURL
-	}
-
-	var (
-		args []string
-		err  error
-	)
-	switch job.Mode {
-	case modeWindowCMAF:
-		spec := *job.WindowSpec
-		spec.Input = effectiveInput
-		if job.InputMode == inputModeDemuxStream && spec.InputFormat == "" && job.DemuxInputFormat != "" {
-			spec.InputFormat = job.DemuxInputFormat
-		}
-		spec.Hardware = workerHW
-		args, err = ffmpeg.BuildWindowCMAFArgs(spec)
-	case modeAudioCMAF:
-		spec := *job.AudioSpec
-		spec.Input = effectiveInput
-		if job.InputMode == inputModeDemuxStream && spec.InputFormat == "" && job.DemuxInputFormat != "" {
-			spec.InputFormat = job.DemuxInputFormat
-		}
-		if spec.StartMS == 0 && len(job.SegmentSchedule) > 0 && job.SegmentSchedule[0].StartMS > 0 {
-			spec.StartMS = job.SegmentSchedule[0].StartMS
-		}
-		args, err = ffmpeg.BuildAudioCMAFArgs(spec)
-	default:
-		return nil, fmt.Errorf("unsupported mode %q", job.Mode)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	if job.InputMode == inputModeRangeURL {
-		args = allowHTTPRangeProtocolWhitelist(args)
-	}
-	return args, nil
-}
-
-func allowHTTPRangeProtocolWhitelist(args []string) []string {
-	out := append([]string(nil), args...)
-	for i := 0; i < len(out)-1; i++ {
-		if out[i] == "-protocol_whitelist" {
-			out[i+1] = "file,pipe,http,https,tcp,tls,crypto"
-			break
-		}
-	}
-	return out
-}
-
-type limitedBuffer struct {
-	limit int
-	buf   bytes.Buffer
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	n := len(p)
-	if b.buf.Len() < b.limit {
-		rem := b.limit - b.buf.Len()
-		if len(p) > rem {
-			p = p[:rem]
-		}
-		_, _ = b.buf.Write(p)
-	}
-	return n, nil
-}
-
-func (b *limitedBuffer) String() string {
-	return b.buf.String()
 }
 
 var errWorkerNotRegistered = errors.New("worker not registered")

@@ -17,7 +17,12 @@ use std::io::{self, Write};
 pub const HEADER_SIZE: usize = 32;
 pub const VERSION_1: u8 = 1;
 pub const MAGIC: [u8; 2] = *b"GF";
+#[allow(dead_code)]
 pub const FRAMING_MEDIAFRAME_V1: &str = "mediaframe.v1";
+pub const FRAMING_RAW_FMP4: &str = "raw_fmp4";
+
+/// Matches Go StreamSplitter's 20ms lip-sync deadband before rebasing fragment tfdt.
+const TIMESTAMP_REBASE_DEADBAND_US: i64 = 20_000;
 
 pub const NO_SEGMENT: u32 = 0xFFFF_FFFF;
 pub const NO_PART: u16 = 0xFFFF;
@@ -75,6 +80,7 @@ pub struct MediaFrameConfig {
     pub stream_epoch: u32,
     pub grid_duration_ms: i64,
     pub anchor_start_ms: i64,
+    pub start_sequence: u32,
     pub track_flags: u8, // FLAG_VIDEO or FLAG_AUDIO
 }
 
@@ -87,9 +93,10 @@ struct PendingPart {
     payload: Vec<u8>,
 }
 
-/// Captures raw fMP4 boxes produced by libavformat inside `file_avio_write` and
-/// emits structured 32-byte `mediaframe.v1` frames (`INIT`, `PART`, `SEG_DONE`,
-/// `EOS`) with authoritative timing and zero box mutation.
+/// Captures raw fMP4 boxes produced by libavformat inside `file_avio_write`,
+/// applies canonical seek-anchor tfdt rebasing and monotonic mfhd sequencing
+/// in-place, and emits structured 32-byte `mediaframe.v1` frames (`INIT`,
+/// `PART`, `SEG_DONE`, `EOS`) so Go never has to re-parse fMP4 boxes.
 pub struct MediaFrameMuxSink {
     cfg: MediaFrameConfig,
     buf: Vec<u8>,
@@ -99,7 +106,9 @@ pub struct MediaFrameMuxSink {
     timescale: u32,
     default_sample_duration: u32,
     anchor_us: i64,
-    first_tfdt_us: Option<i64>,
+    rebase_decided: bool,
+    rebase_delta_ticks: i128,
+    next_seq: u32,
     current_seg: Option<u32>,
     current_seg_start_us: i64,
     current_seg_dur_us: u64,
@@ -119,7 +128,9 @@ impl MediaFrameMuxSink {
             timescale: 90_000,
             default_sample_duration: 0,
             anchor_us: cfg.anchor_start_ms.max(0) * 1000,
-            first_tfdt_us: None,
+            rebase_decided: false,
+            rebase_delta_ticks: 0,
+            next_seq: cfg.start_sequence.max(1),
             current_seg: None,
             current_seg_start_us: 0,
             current_seg_dur_us: 0,
@@ -222,27 +233,32 @@ impl MediaFrameMuxSink {
                     self.pending_moof = Some(box_bytes);
                 }
                 b"mdat" => {
-                    if let Some(moof) = self.pending_moof.take() {
+                    if let Some(mut moof) = self.pending_moof.take() {
                         let meta = parse_moof_meta(&moof, self.timescale, self.default_sample_duration);
                         let raw_us = meta.start_us;
-                        let start_us = match self.first_tfdt_us {
-                            Some(first) => {
-                                if raw_us < first {
-                                    self.anchor_us
-                                } else if self.anchor_us > 0 && first < self.anchor_us / 2 {
-                                    self.anchor_us + (raw_us - first)
-                                } else {
-                                    raw_us
+                        if !self.rebase_decided {
+                            self.rebase_decided = true;
+                            if self.anchor_us > 0 {
+                                let delta_us = self.anchor_us - raw_us;
+                                if delta_us.abs() > TIMESTAMP_REBASE_DEADBAND_US {
+                                    let anchor_ticks =
+                                        (self.anchor_us as i128) * (self.timescale as i128) / 1_000_000;
+                                    self.rebase_delta_ticks =
+                                        anchor_ticks - (meta.start_ticks as i128);
                                 }
                             }
-                            None => {
-                                self.first_tfdt_us = Some(raw_us);
-                                if self.anchor_us > 0 && raw_us < self.anchor_us / 2 {
-                                    self.anchor_us
-                                } else {
-                                    raw_us
-                                }
-                            }
+                        }
+
+                        let seq = self.next_seq;
+                        self.next_seq = self.next_seq.saturating_add(1);
+                        let effective_ticks =
+                            patch_moof_in_place(&mut moof, seq, self.rebase_delta_ticks)
+                                .unwrap_or(meta.start_ticks);
+                        let start_us = if self.timescale > 0 {
+                            ((effective_ticks as u128) * 1_000_000u128 / (self.timescale as u128))
+                                as i64
+                        } else {
+                            raw_us
                         };
 
                         let grid_us = self.cfg.grid_duration_ms.max(1000) * 1000;
@@ -331,9 +347,86 @@ impl MediaFrameMuxSink {
 }
 
 struct MoofMeta {
+    start_ticks: u64,
     start_us: i64,
     duration_us: u32,
     is_idr: bool,
+}
+
+fn find_child_box_range(parent: &[u8], child_type: &[u8; 4]) -> Option<(usize, usize)> {
+    let mut off = 8usize;
+    while off + 8 <= parent.len() {
+        let sz = u32::from_be_bytes([
+            parent[off],
+            parent[off + 1],
+            parent[off + 2],
+            parent[off + 3],
+        ]) as usize;
+        if sz < 8 || off + sz > parent.len() {
+            break;
+        }
+        if &parent[off + 4..off + 8] == child_type {
+            return Some((off, off + sz));
+        }
+        off += sz;
+    }
+    None
+}
+
+/// Rewrites `mfhd.sequence_number` and (when `rebase_delta_ticks != 0`) shifts
+/// `traf/tfdt.baseMediaDecodeTime` in-place inside `moof`, returning the
+/// resulting baseMediaDecodeTime in track timescale ticks.
+fn patch_moof_in_place(moof: &mut [u8], seq: u32, rebase_delta_ticks: i128) -> Option<u64> {
+    if let Some((m_start, m_end)) = find_child_box_range(moof, b"mfhd") {
+        if m_end - m_start >= 16 {
+            moof[m_start + 12..m_start + 16].copy_from_slice(&seq.to_be_bytes());
+        }
+    }
+    let (t_start, t_end) = find_child_box_range(moof, b"traf")?;
+    let (d_rel_start, d_rel_end) = find_child_box_range(&moof[t_start..t_end], b"tfdt")?;
+    let d_start = t_start + d_rel_start;
+    let d_len = d_rel_end - d_rel_start;
+    if d_len < 16 {
+        return None;
+    }
+    let version = moof[d_start + 8];
+    if version == 0 && d_len >= 16 {
+        let cur = u32::from_be_bytes([
+            moof[d_start + 12],
+            moof[d_start + 13],
+            moof[d_start + 14],
+            moof[d_start + 15],
+        ]) as u64;
+        let next = if rebase_delta_ticks != 0 {
+            let shifted = (cur as i128 + rebase_delta_ticks).clamp(0, u32::MAX as i128) as u32;
+            moof[d_start + 12..d_start + 16].copy_from_slice(&shifted.to_be_bytes());
+            shifted as u64
+        } else {
+            cur
+        };
+        return Some(next);
+    }
+    if version == 1 && d_len >= 20 {
+        let cur = u64::from_be_bytes([
+            moof[d_start + 12],
+            moof[d_start + 13],
+            moof[d_start + 14],
+            moof[d_start + 15],
+            moof[d_start + 16],
+            moof[d_start + 17],
+            moof[d_start + 18],
+            moof[d_start + 19],
+        ]);
+        let next = if rebase_delta_ticks != 0 {
+            let shifted = (cur as i128 + rebase_delta_ticks).clamp(0, u64::MAX as i128) as u64;
+            moof[d_start + 12..d_start + 20].copy_from_slice(&shifted.to_be_bytes());
+            shifted
+        } else {
+            cur
+        };
+        return Some(next);
+    }
+    None
 }
 
 fn find_child_box<'a>(container: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
@@ -511,6 +604,7 @@ fn parse_moof_meta(moof: &[u8], timescale: u32, trex_def_dur: u32) -> MoofMeta {
     let start_us = ((start_ticks as u128 * 1_000_000) / ts as u128) as i64;
     let duration_us = (((dur_ticks as u128 * 1_000_000) / ts as u128).min(u32::MAX as u128)) as u32;
     MoofMeta {
+        start_ticks,
         start_us,
         duration_us,
         is_idr,
@@ -569,11 +663,19 @@ mod tests {
         trun_body.extend_from_slice(&sample_dur.to_be_bytes());
         let trun = make_box(b"trun", &trun_body);
 
+        let mut mfhd_body = Vec::new();
+        mfhd_body.extend_from_slice(&[0, 0, 0, 0]); // v0 flags=0
+        mfhd_body.extend_from_slice(&1u32.to_be_bytes()); // initial seq=1
+        let mfhd = make_box(b"mfhd", &mfhd_body);
+
         let mut traf_body = Vec::new();
         traf_body.extend_from_slice(&tfdt);
         traf_body.extend_from_slice(&trun);
         let traf = make_box(b"traf", &traf_body);
-        make_box(b"moof", &traf)
+        let mut moof_body = Vec::new();
+        moof_body.extend_from_slice(&mfhd);
+        moof_body.extend_from_slice(&traf);
+        make_box(b"moof", &moof_body)
     }
 
     #[test]
@@ -597,6 +699,7 @@ mod tests {
             stream_epoch: 5,
             grid_duration_ms: 4000,
             anchor_start_ms: 0,
+            start_sequence: 1,
             track_flags: FLAG_VIDEO,
         });
         let mut wire = Vec::new();
@@ -639,5 +742,63 @@ mod tests {
         assert_eq!(flags_list[1] & FLAG_FINAL_PART, 0);
         assert_ne!(flags_list[2] & FLAG_FINAL_PART, 0);
         assert_ne!(flags_list[4] & (FLAG_IDR | FLAG_FINAL_PART), 0);
+    }
+
+    #[test]
+    fn mux_sink_rebases_tfdt_and_sequence_on_seek_anchor() {
+        let mut mdhd_body = vec![0u8; 16];
+        mdhd_body[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+        let mdhd = make_box(b"mdhd", &mdhd_body);
+        let mdia = make_box(b"mdia", &mdhd);
+        let trak = make_box(b"trak", &mdia);
+        let ftyp = make_box(b"ftyp", b"iso5");
+        let moov = make_box(b"moov", &trak);
+
+        // Encoder starts at tfdt=0 for a seek to 24_000ms (seg 6).
+        let moof0 = make_moof(0, 45_000, true);
+        let mdat0 = make_box(b"mdat", b"seekdata");
+
+        let mut sink = MediaFrameMuxSink::new(MediaFrameConfig {
+            stream_epoch: 9,
+            grid_duration_ms: 4000,
+            anchor_start_ms: 24_000,
+            start_sequence: 7,
+            track_flags: FLAG_VIDEO,
+        });
+        let mut wire = Vec::new();
+        for chunk in [&ftyp, &moov, &moof0, &mdat0] {
+            sink.push_bytes(chunk, &mut wire).unwrap();
+        }
+        sink.finish(&mut wire).unwrap();
+
+        // Skip INIT frame and inspect PART frame header + rebased moof bytes.
+        let init_len = u32::from_be_bytes([wire[28], wire[29], wire[30], wire[31]]) as usize;
+        let part_off = HEADER_SIZE + init_len;
+        let hdr = &wire[part_off..part_off + HEADER_SIZE];
+        assert_eq!(hdr[2] & 0x0F, TYPE_PART);
+        assert_eq!(u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]), 6);
+        assert_eq!(
+            i64::from_be_bytes([
+                hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23]
+            ]),
+            24_000_000
+        );
+        let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+        let payload = &wire[part_off + HEADER_SIZE..part_off + HEADER_SIZE + plen];
+        let moof_sz = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+        let rebased_moof = &payload[..moof_sz];
+        let meta = parse_moof_meta(rebased_moof, 90_000, 0);
+        assert_eq!(meta.start_ticks, 24 * 90_000);
+        let (ms, me) = find_child_box_range(rebased_moof, b"mfhd").unwrap();
+        assert_eq!(
+            u32::from_be_bytes([
+                rebased_moof[ms + 12],
+                rebased_moof[ms + 13],
+                rebased_moof[ms + 14],
+                rebased_moof[ms + 15]
+            ]),
+            7
+        );
+        assert!(me > ms);
     }
 }

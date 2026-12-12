@@ -1,6 +1,7 @@
 package compute
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +45,11 @@ func BuildHelperPayload(
 		gridMS = defaultHelperGridMS
 	}
 
+	framing := helperwire.FramingMediaFrameV1
+	if in.UseAudioSchedule {
+		framing = helperwire.FramingRawFMP4
+	}
+
 	payload = helperwire.JobStartPayload{
 		JobID:                   in.JobID,
 		StreamKey:               in.StreamKey,
@@ -53,6 +59,7 @@ func BuildHelperPayload(
 		VideoStreamIndex:        -1,
 		AudioStreamIndex:        -1,
 		VAAPIVulkanReverseHWMap: defaultHW.Filters.VAAPIVulkanReverseHWMap,
+		OutputFraming:           framing,
 	}
 
 	switch in.Mode {
@@ -257,23 +264,63 @@ func ConsumeCMAFStream(
 	}
 }
 
+// ConsumeHelperOutput consumes output from goby-gpu-helper, automatically
+// taking the zero-reparse 32-byte mediaframe.v1 fast path whenever the stream
+// begins with the "GF" magic header and falling back to ConsumeCMAFStream for
+// variable-schedule hybrid audio alignment or raw fMP4 streams.
+func ConsumeHelperOutput(
+	r io.Reader,
+	opts CMAFConsumeOptions,
+	emit func(segIndex int, data []byte, isFinal bool) error,
+) (windowReached bool, err error) {
+	if len(opts.AudioSchedule) > 0 {
+		return ConsumeCMAFStream(r, opts, emit)
+	}
+	br := bufio.NewReaderSize(r, 64<<10)
+	magic, perr := br.Peek(2)
+	if perr != nil {
+		if errors.Is(perr, io.EOF) && !opts.ErrorOnInitEOF {
+			return false, nil
+		}
+		if errors.Is(perr, io.EOF) {
+			return false, fmt.Errorf("read cmaf init: %w", perr)
+		}
+		return false, fmt.Errorf("peek helper output: %w", perr)
+	}
+	if magic[0] == mediaframe.Magic[0] && magic[1] == mediaframe.Magic[1] {
+		return ConsumeMediaFrameStream(br, opts, emit)
+	}
+	return ConsumeCMAFStream(br, opts, emit)
+}
+
 // ConsumeMediaFrameStream consumes a structured 32-byte mediaframe.v1 stream
 // directly from goby-gpu-helper with ZERO ISO BMFF / fMP4 box re-parsing,
 // invoking emit(-1, init, true) for TypeInit and emit(segIdx, payload, isFinal)
-// for each TypePart up to maxSegments completed segments.
+// for each TypePart up to opts.MaxSegments completed segments.
+//
+// When opts.Chunked is false, multiple parts belonging to the same segment are
+// coalesced until FlagFinalPart so callers receive one complete segment per emit.
 func ConsumeMediaFrameStream(
 	r io.Reader,
-	maxSegments int,
+	opts CMAFConsumeOptions,
 	emit func(segIndex int, data []byte, isFinal bool) error,
 ) (windowReached bool, err error) {
 	fr := mediaframe.NewReader(r)
 	completed := 0
+	initSeen := false
+	var (
+		accSeg int = -1
+		accBuf []byte
+	)
 	for {
-		if maxSegments > 0 && completed >= maxSegments {
+		if opts.MaxSegments > 0 && completed >= opts.MaxSegments {
 			return true, nil
 		}
 		f, rerr := fr.ReadFrame()
 		if errors.Is(rerr, io.EOF) {
+			if !initSeen && opts.ErrorOnInitEOF {
+				return false, fmt.Errorf("read cmaf init: %w", io.EOF)
+			}
 			return false, nil
 		}
 		if rerr != nil {
@@ -283,18 +330,56 @@ func ConsumeMediaFrameStream(
 		case mediaframe.TypeHeartbeat, mediaframe.TypeSegDone:
 			continue
 		case mediaframe.TypeInit:
+			initSeen = true
 			if err := emit(-1, f.Payload, true); err != nil {
 				return false, err
 			}
 		case mediaframe.TypePart:
+			segIdx := int(f.Header.SegIndex)
 			isFinal := f.Header.IsFinalPart()
-			if err := emit(int(f.Header.SegIndex), f.Payload, isFinal); err != nil {
-				return false, err
-			}
-			if isFinal {
-				completed++
+			if opts.Chunked {
+				if err := emit(segIdx, f.Payload, isFinal); err != nil {
+					return false, err
+				}
+				if isFinal {
+					completed++
+				}
+			} else {
+				if accSeg != segIdx && len(accBuf) > 0 {
+					if err := emit(accSeg, accBuf, true); err != nil {
+						return false, err
+					}
+					completed++
+					accBuf = nil
+					if opts.MaxSegments > 0 && completed >= opts.MaxSegments {
+						return true, nil
+					}
+				}
+				accSeg = segIdx
+				if isFinal && len(accBuf) == 0 {
+					if err := emit(segIdx, f.Payload, true); err != nil {
+						return false, err
+					}
+					completed++
+					accSeg = -1
+				} else {
+					accBuf = append(accBuf, f.Payload...)
+					if isFinal {
+						if err := emit(segIdx, accBuf, true); err != nil {
+							return false, err
+						}
+						completed++
+						accBuf = nil
+						accSeg = -1
+					}
+				}
 			}
 		case mediaframe.TypeEOS:
+			if len(accBuf) > 0 && accSeg >= 0 {
+				if err := emit(accSeg, accBuf, true); err != nil {
+					return false, err
+				}
+			}
 			return false, nil
 		case mediaframe.TypeError:
 			ep, derr := mediaframe.DecodeErrorPayload(f.Payload)

@@ -187,6 +187,7 @@ func buildHelperJobStartPayload(job workerwire.WindowJobHeader, hw ffmpeg.Hardwa
 		DemuxInputFormat: job.DemuxInputFormat,
 		StartMS:          startMS,
 		GridDurationMS:   defaultGridDurationMS,
+		UseAudioSchedule: job.Mode == modeAudioCMAF && len(job.SegmentSchedule) > 0,
 		WindowSpec:       job.WindowSpec,
 		AudioSpec:        job.AudioSpec,
 	}, hw)

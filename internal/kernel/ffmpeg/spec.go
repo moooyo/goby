@@ -195,30 +195,26 @@ type ProgressiveSpec struct {
 	Threads          int
 }
 
-// SubtitleExtractTrack describes one embedded subtitle output in a single-pass
-// extraction run.
-type SubtitleExtractTrack struct {
-	StreamIndex int
-	Codec       string // defaults to "copy" ("copy", "webvtt", "srt", "subrip", "ass", "ssa", "sup")
-	OutputPath  string
-}
-
-// AttachmentExtractTarget describes one embedded attachment (for example an
-// ASS font) dumped via FFmpeg -dump_attachment in the same sequential pass.
-type AttachmentExtractTarget struct {
-	StreamIndex int
-	OutputPath  string
-}
-
-// SubtitleExtractSpec configures single-pass MKV embedded subtitle and
-// attachment extraction.
-type SubtitleExtractSpec struct {
-	Input              string
-	InputFormat        string
-	Tracks             []SubtitleExtractTrack
-	Attachments        []AttachmentExtractTarget
-	DumpAttachmentsDir string // when set, emit -dump_attachment:t "" before -i (caller sets cmd.Dir)
-	Threads            int
+// EffectiveChunkDurationMS resolves the active progressive CMAF fragment
+// duration in milliseconds for a given deterministic GOP grid duration.
+// Returns 0 when progressive sub-segment chunking is disabled.
+func EffectiveChunkDurationMS(gridMS, chunkMS int64) int64 {
+	if gridMS <= 0 {
+		gridMS = defaultGridDurationMS
+	}
+	if chunkMS < 0 {
+		return 0
+	}
+	if chunkMS == 0 {
+		if gridMS >= 2000 {
+			return defaultChunkDurationMS
+		}
+		return 0
+	}
+	if chunkMS >= gridMS {
+		return 0
+	}
+	return chunkMS
 }
 
 // Validate validates an AudioTranscodeSpec.
@@ -434,49 +430,6 @@ func (s ProgressiveSpec) Validate() error {
 	}
 	if err := validateHardwareMatrix(s.Hardware); err != nil {
 		return err
-	}
-	if err := validateThreads(s.Threads); err != nil {
-		return err
-	}
-	return nil
-}
-
-// Validate validates a SubtitleExtractSpec.
-func (s SubtitleExtractSpec) Validate() error {
-	if err := validateInputSource(s.Input); err != nil {
-		return err
-	}
-	if err := validateInputFormat(s.InputFormat); err != nil {
-		return err
-	}
-	if len(s.Tracks) == 0 && len(s.Attachments) == 0 && strings.TrimSpace(s.DumpAttachmentsDir) == "" {
-		return invalidSpec("at least one subtitle track or attachment target is required")
-	}
-	if err := validateOptionalPath(s.DumpAttachmentsDir, "dump attachments dir"); err != nil {
-		return err
-	}
-	for i, tr := range s.Tracks {
-		if tr.StreamIndex < 0 || tr.StreamIndex > maxStreamIndex {
-			return invalidSpec("track %d stream index", i)
-		}
-		codec := strings.ToLower(strings.TrimSpace(tr.Codec))
-		if codec == "" {
-			codec = "copy"
-		}
-		if _, ok := allowedSubtitleExtractCodecs[codec]; !ok {
-			return invalidSpec("track %d unsupported subtitle codec %q", i, tr.Codec)
-		}
-		if err := validateRequiredOutputPath(tr.OutputPath, fmt.Sprintf("track %d output path", i)); err != nil {
-			return err
-		}
-	}
-	for i, att := range s.Attachments {
-		if att.StreamIndex < 0 || att.StreamIndex > maxStreamIndex {
-			return invalidSpec("attachment %d stream index", i)
-		}
-		if err := validateRequiredOutputPath(att.OutputPath, fmt.Sprintf("attachment %d output path", i)); err != nil {
-			return err
-		}
 	}
 	if err := validateThreads(s.Threads); err != nil {
 		return err

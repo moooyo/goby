@@ -294,7 +294,7 @@ func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq Segm
 	}
 
 	err = r.Pool.RunJob(ctx, payload, demuxRC, func(outR io.Reader) (bool, error) {
-		return ConsumeCMAFStream(outR, consumeOpts, emitChunk)
+		return ConsumeHelperOutput(outR, consumeOpts, emitChunk)
 	})
 	if errors.Is(err, gpupool.ErrFallbackRequired) {
 		if r.Fallback == nil && strings.Contains(err.Error(), "no idle warm helper") {
@@ -1011,34 +1011,4 @@ func writeEphemeralBurnSubtitle(data []byte, ext string) (string, error) {
 		return "", err
 	}
 	return name, nil
-}
-
-type boundedBuffer struct {
-	mu  sync.Mutex
-	max int
-	buf bytes.Buffer
-}
-
-func newBoundedBuffer(maxBytes int) *boundedBuffer {
-	return &boundedBuffer{max: maxBytes}
-}
-
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	rem := b.max - b.buf.Len()
-	if rem > 0 {
-		if len(p) > rem {
-			_, _ = b.buf.Write(p[:rem])
-		} else {
-			_, _ = b.buf.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
-func (b *boundedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
