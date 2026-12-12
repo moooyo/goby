@@ -347,3 +347,44 @@ Profiling during this run uncovered and eliminated two post-Wave-3 hotspots befo
 | **Continuous Seek** (`50% Progress` + `50% Range 206`) | `1,318.8 rps` (`p50 24.94 ms`, `p99 345.70 ms`) | **`51,723.4 rps`** (**`p50 1.26 ms`**, **`p99 8.85 ms`**) | **`39.2×` RPS** (`39.1×` lower p99; zero SQLite lock) |
 | **CPU Utilization (100-worker saturation)** | `304.2%` avg / `749.1%` peak | `493.8%` (`goby`) + `56.0%` (`pg17`) avg | **~`2× – 12×` higher RPS per CPU core** (`pg17` stays at `56%` avg) |
 | **Post-Load Memory Footprint (RSS)** | `271.1 MiB` (Emby + SQLite) | **`188.1 MiB`** (`goby` + Tantivy + 2 warm helpers) + `153.6 MiB` (`pg17`) | App RSS **`-30.6%`**; combined `+70.6 MiB` includes PG17 + resident Rust search & warm media helpers |
+
+---
+
+## 13. Post-RFC v3.0 Orthogonal Convergence Benchmarks & Deep-Grid K-Way Selection (`test-env`, 2026-12-13)
+
+Measured on `test-env` (`12` x86_64 CPU cores, Linux `6.12`, Go `1.27.4`, real `postgres:17-bookworm`, local `ext4` synthetic fixtures only, **zero NAS access**) after landing RFC v3.0 Waves 0–4 (`1 Process = 1 Session` isolation, squashed `0001_baseline.sql` without `search_text`, transactional `search_outbox` + `pg_snapshot_xmin()` fence, verbatim `mediaframe.v1` `SegmentBundle`, 4s segmented progressive pull MSE player, unified `wshub`, embedded UI 2-container OCI image, and `goby-search` O(N) + k-way order-statistic deep-grid selection).
+
+### 13A. Core Scale Benchmarks (`TestPG17ScaleBenchmarks` & `TestPG17Tantivy10kLatencyComparison`)
+
+| Workload (`test-env`, real PG17, `0` errors) | Prior v2.0 Wave 0–4 Baseline | **RFC v3.0 Measured** | Delta / Notes |
+| --- | ---: | ---: | --- |
+| **1A. 10,000-Item Mixed Cold Scan** (`2.5k` Movies + `7.5k` TV Episodes, real MP4 + `pf1:` + `search_outbox`) | `2.409 s` (`4,151.2 files/s`) | **`1.440 s`** (**`6,944.8 files/s`**, `10,000/10,000` native) | **`+67.3%` faster** (`-40.2%` wall) after schema diet & dropping `search_text` |
+| **1B. 10,000-Item Warm No-Change Rescan** (`0` changes, `0` probes) | `0.071 s` (`139,985 files/s`) | **`0.069 s`** (**`145,124 files/s`**, `0` probes) | **`+3.7%` faster** |
+| **2T-A. Tantivy 10k Multi-Facet + RBAC + Unwatched + Deep Page** (`total=1,485`) | `1.53 ms` (vs PG `4.85 ms`) | **`1.52 ms`** (vs PG `4.71 ms`, cold build `200 ms`) | **`3.1×` faster** than PG with `search_outbox` + `Arc` `exclude_ids` |
+| **2T-B. Tantivy 10k 4-Char CJK + RBAC Search** | `1.07 ms` (vs PG `6.40 ms`) | **`1.26 ms`** (vs PG `5.55 ms`) | **`4.4×` faster** than PG with word-level prefixes & accented Latin parity |
+| **3. 100-Concurrency Pure-Go CMAF Remux Delivery** (`?ticket=`, zero DB RTT) | `70,187.1 rps` (`p50 0.92 ms`) | **`76,070.4 rps`** (**`p50 0.94 ms`**, **`p99 6.09 ms`**) | **`+8.4%` RPS** |
+| **4. 100-Concurrency Continuous Seek + Go Heap** (`Progress` + CMAF jump) | `89,286 rps`, `46.5 MiB` heap | **`72,807.5 rps`** (`p50 0.80 ms`, `p99 6.41 ms`, **`0` err**), **`26.3 MiB` heap** | **`-43.4%` `HeapAlloc`** across 50k items + 5k users + 200k playstate rows |
+
+### 13B. 50,000-Item × 100-User × 100,000-Playstate Containerized Scale Benchmark (`Wave 4 OCI` + Real Tantivy, 64 Workers)
+
+Profiling `W2_DEEP_GRID` (`offset=40,000, limit=50`) during this run exposed `GridSegmentCollector::harvest()` resolving `BytesColumn::ord_to_bytes()` + heap `String` for all `40,050` entries per segment. Replacing eager `harvest()` string materialization with flat deep collection + single-segment `select_nth_unstable_by` + multi-segment O(S·log²N) k-way order-statistic selection lifted deep-grid and mixed RW throughput by **`39× – 43×`**:
+
+| Workload (`50,000` items × `100` users × `100k` playstates, `64` workers, `5 s`, `0` errors) | Before K-Way Selection | **After K-Way Selection (RFC v3.0)** | Speedup / Notes |
+| --- | ---: | ---: | --- |
+| **Single-Query Deep Grid (`offset=40000, limit=50`)** | `329.85 ms` | **`9.61 ms`** | **`34.3×` faster** |
+| **`GOBY_NAT_W1_HOME`** (Native Home) | `4,582.3 rps` (`p99 25.3 ms`) | **`4,567.3 rps`** (`p50 13.2 ms`, `p99 26.2 ms`) | Consistent |
+| **`GOBY_EMBY_W1_HOME_RESUME`** (Emby Home/Resume) | `4,709.7 rps` (`p99 24.5 ms`) | **`4,681.8 rps`** (`p50 13.0 ms`, `p99 24.9 ms`) | Consistent |
+| **`GOBY_NAT_W2_DEEP_GRID`** (`offset=40000`) | `19.6 rps` (`p99 3,486.3 ms`) | **`845.8 rps`** (`p50 75.0 ms`, **`p99 86.6 ms`**) | **`43.2×` RPS** (`40.3×` lower p99) |
+| **`GOBY_EMBY_W2_DEEP_GRID`** (`offset=40000`) | `19.8 rps` (`p99 3,412.0 ms`) | **`799.4 rps`** (`p50 79.4 ms`, **`p99 86.9 ms`**) | **`40.4×` RPS** (`39.3×` lower p99) |
+| **`GOBY_NAT_W3_SEARCH_CJK`** (50k CJK Search) | `4,122.5 rps` (`p99 23.1 ms`) | **`4,088.0 rps`** (`p50 15.5 ms`, `p99 23.6 ms`) | `2.96 ms` single-query |
+| **`GOBY_NAT_W4_SEARCH_EN`** (50k EN Search) | `4,055.7 rps` (`p99 23.7 ms`) | **`3,944.5 rps`** (`p50 16.0 ms`, `p99 27.0 ms`) | `3.14 ms` single-query |
+| **`GOBY_NAT_W5_MIXED_RW`** (Browse + Search + Write) | `67.3 rps` (`p99 2,611.0 ms`) | **`2,711.6 rps`** (`p50 16.2 ms`, **`p99 74.1 ms`**) | **`40.3×` RPS** (`35.2×` lower p99) |
+| **`GOBY_EMBY_W5_MIXED_RW`** (Emby Mixed RW) | `66.5 rps` (`p99 2,700.5 ms`) | **`2,582.2 rps`** (`p50 16.2 ms`, **`p99 81.3 ms`**) | **`38.8×` RPS** (`33.2×` lower p99) |
+| **`GOBY_NAT_SUBSTR_CJK` / `SUBSTR_EN`** | `4,141.9 / 4,135.3 rps` | **`4,205.0 / 4,182.2 rps`** (`p50 15.1 ms`, `p99 23.1 ms`) | `~2.0 ms` single-query |
+| **Post-Load Container Memory** | PG `283.6 MiB` / Goby `325.7 MiB` | PG **`291.7 MiB`** / Goby **`295.3 MiB`** (`-9.3%` RSS) | Idle CPU `0.02%` |
+
+### 13C. Real Chromium Playwright E2E Gate on Hardened 2-Container Wave 4 OCI Stack
+
+- **`web/player` (`6/6 PASS`, `0` page errors)**: `player-native.spec.ts`, `playback-timeline.spec.ts` (3 specs incl. canonical `CHUNKED_SEQUENCE_STRIDE = 64` Tier 3 random-seek continuity), `native-mediaframe-mse.spec.ts` (4s segmented progressive pull, `hls_m3u8=0`, ABR & dual-audio hot-switch), and `ws-realtime-sync.spec.ts` (dual-tab `/api/v1/events` sync & remote revocation).
+- **`web/admin` (`1/1 PASS`, `846 ms`)**: `setup-and-admin.spec.ts` against embedded `/admin/` + live `goby-worker` container (`Dockerfile.worker`, `GOBY_WORKER_HELPER_SESSIONS=1`), verifying First-Run Setup Wizard, `/api/v1/events` WS (`101`), active worker fleet, scan trigger (`202`), RBAC user creation (`201`), and zero `/emby/` requests.
+
