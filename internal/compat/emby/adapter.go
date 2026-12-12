@@ -94,6 +94,7 @@ type Adapter struct {
 	eventBus       bus.Bus
 	diagnostics    *playback.DecisionLog
 	releaseSession func(sessionID int64)
+	playbackFacade *playback.SessionFacade
 	now            func() time.Time
 
 	handler http.Handler
@@ -199,6 +200,22 @@ func NewAdapter(cfg Config) *Adapter {
 		remoteCaps:        make(map[int64]sessionCapabilities),
 		wsConns:           make(map[int64]map[*wsConn]struct{}),
 	}
+	var ticketMinter playback.TicketMinter
+	if cfg.MediaPlane != nil {
+		ticketMinter = cfg.MediaPlane
+	}
+	a.playbackFacade = playback.NewSessionFacade(playback.FacadeConfig{
+		Catalog:                   cfg.Catalog,
+		Playstate:                 cfg.Playstate,
+		Tickets:                   ticketMinter,
+		Diagnostics:               cfg.Diagnostics,
+		ReleaseSession:            cfg.ReleaseSession,
+		ServerVideoCodecs:         cfg.ServerVideoCodecs,
+		ServerVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
+		GridDurationMS:            cfg.GridDurationMS,
+		TicketTTL:                 ticketTTL,
+		Now:                       nowFn,
+	})
 	a.handler = a.buildHandler()
 	return a
 }

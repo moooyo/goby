@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -225,31 +224,6 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := a.now().UTC()
-	if a.playstate != nil && principal.User.MaxActiveSessions > 0 {
-		activeCount := a.playstate.ActiveCountForUser(principal.User.ID, now)
-		if activeCount >= principal.User.MaxActiveSessions {
-			sameSessionActive := false
-			for _, st := range a.playstate.ActiveStreams(now) {
-				if st.UserID == principal.User.ID && st.SessionID == principal.SessionID {
-					sameSessionActive = true
-					break
-				}
-			}
-			if !sameSessionActive {
-				w.Header().Set("Retry-After", "5")
-				writeEmbyError(w, http.StatusTooManyRequests, "maximum concurrent playback sessions reached")
-				return
-			}
-		}
-	}
-
-	detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
-	if err != nil {
-		writeCatalogError(w, err)
-		return
-	}
-
 	var requestedAssetID int64
 	if strings.TrimSpace(req.MediaSourceID) != "" {
 		if parsed, err := idcodec.ParseFlexibleID(req.MediaSourceID); err == nil {
@@ -264,100 +238,52 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	startMS := ticksToMS(req.StartTimeTicks)
 
+	planned, err := a.playbackFacade.PlanAllSources(r.Context(), playback.AllSourcesRequest{
+		Protocol:          "emby",
+		Principal:         principal,
+		Access:            access,
+		ItemID:            itemID,
+		RequestedAssetID:  requestedAssetID,
+		Client:            clientCap,
+		PreferredAudioIdx: req.AudioStreamIndex,
+		PreferredSubIdx:   req.SubtitleStreamIndex,
+		AllowTranscode:    &allowTranscode,
+		AllowedPrefixFn: func(detItemID, _ int64, plan playback.MediaPlan) string {
+			if plan.Tier == playback.TierCMAFRemux && plan.DeliveryContainer == playback.ContainerMPEGTS {
+				return fmt.Sprintf("/emby/videos/%s/remux-ts/", strings.ToLower(idcodec.EncodeHex32(detItemID)))
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, playback.ErrServiceUnavailable):
+			writeEmbyError(w, http.StatusServiceUnavailable, "playback services unavailable")
+		case errors.Is(err, playback.ErrConcurrencyLimit):
+			w.Header().Set("Retry-After", "5")
+			writeEmbyError(w, http.StatusTooManyRequests, "maximum concurrent playback sessions reached")
+		case errors.Is(err, playback.ErrTranscodeDisallowed), errors.Is(err, playback.ErrUnplayableProfile):
+			writeEmbyError(w, http.StatusForbidden, err.Error())
+		case errors.Is(err, playback.ErrTicketSignFailed):
+			writeEmbyError(w, http.StatusInternalServerError, "failed to sign media ticket")
+		default:
+			writeCatalogError(w, err)
+		}
+		return
+	}
+
 	var subProfiles []embySubtitleProfile
 	if req.DeviceProfile != nil {
 		subProfiles = req.DeviceProfile.SubtitleProfiles
 	}
-
-	mediaSources := make([]mediaSourceDto, 0)
 	signBlob := func(blobKey string) string {
 		return a.mintSubtitleBlobTicket(principal, blobKey)
 	}
 
-	for _, version := range detail.Versions {
-		for _, asset := range version.Assets {
-			if requestedAssetID > 0 && asset.ID != requestedAssetID {
-				continue
-			}
-
-			segStartMS, segEndMS, hasSubWindow := resolveVersionAssetWindow(version, asset)
-			desc := buildAssetDescriptor(asset)
-			assetCap := clientCap
-			assetForDTO := asset
-			if hasSubWindow {
-				assetCap.PreferCMAFHLS = true
-				if segEndMS > segStartMS {
-					desc.DurationMS = segEndMS - segStartMS
-					assetForDTO.DurationMS = segEndMS - segStartMS
-				}
-			}
-			serverVideoCodecs := a.serverVideoCodecs
-			if a.serverVideoCodecsProvider != nil {
-				serverVideoCodecs = a.serverVideoCodecsProvider()
-			}
-			planStart := time.Now()
-			plan, err := playback.Plan(playback.PlanRequest{
-				Asset:             desc,
-				Client:            assetCap,
-				PreferredAudioIdx: req.AudioStreamIndex,
-				PreferredSubIdx:   req.SubtitleStreamIndex,
-				UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
-				AllowTranscode:    allowTranscode,
-				ServerVideoCodecs: serverVideoCodecs,
-				GridDurationMS:    a.gridDurationMS,
-			})
-			planDur := time.Since(planStart)
-			if err != nil {
-				writeEmbyError(w, http.StatusForbidden, err.Error())
-				return
-			}
-			a.diagnostics.Record(playback.TraceFromPlan("emby", principal.User.ID, principal.SessionID, detail.ID, desc, plan, planDur, a.now().UTC()))
-
-			allowedPrefix := ""
-			if plan.Tier == playback.TierCMAFRemux && plan.DeliveryContainer == playback.ContainerMPEGTS {
-				allowedPrefix = fmt.Sprintf("/emby/videos/%s/remux-ts/", strings.ToLower(idcodec.EncodeHex32(detail.ID)))
-			}
-			claims := ticket.Claims{
-				UserID:         principal.User.ID,
-				SessionID:      principal.SessionID,
-				AssetID:        asset.ID,
-				MediaRevision:  asset.MediaRevision,
-				PolicyVersion:  principal.User.PolicyVersion,
-				AuthGen:        principal.User.AuthGen,
-				AllowedPrefix:  allowedPrefix,
-				AllowDirect:    plan.Tier == playback.TierDirectPlay || principal.User.AllowDownload,
-				AllowTranscode: allowTranscode && plan.Tier != playback.TierDirectPlay,
-				AllowDownload:  principal.User.AllowDownload,
-			}
-			if hasSubWindow {
-				claims.SegmentStartMS = segStartMS
-				claims.SegmentEndMS = segEndMS
-			}
-			switch plan.Tier {
-			case playback.TierWindowTranscode:
-				claims.MaxVideoWidth = plan.TargetWidth
-				claims.MaxVideoHeight = plan.TargetHeight
-				claims.MaxBitrateBPS = plan.TargetBitrateBPS
-				if principal.User.MaxBitrateBPS > 0 && (claims.MaxBitrateBPS == 0 || principal.User.MaxBitrateBPS < claims.MaxBitrateBPS) {
-					claims.MaxBitrateBPS = principal.User.MaxBitrateBPS
-				}
-				if plan.SubtitleDelivery == playback.SubtitleBurnIn {
-					claims.AllowedProfile = plan.ProfileHash
-				}
-			case playback.TierDemuxedHybrid, playback.TierCMAFRemux:
-				claims.MaxVideoWidth = plan.TargetWidth
-				claims.MaxVideoHeight = plan.TargetHeight
-				claims.MaxBitrateBPS = principal.User.MaxBitrateBPS
-			}
-			assetTok, _, err := a.mediaPlane.MintAssetTicket(claims, a.ticketTTL)
-			if err != nil {
-				writeEmbyError(w, http.StatusInternalServerError, "failed to sign media ticket")
-				return
-			}
-
-			ms := buildPlannedMediaSource(detail.ID, version.Label, assetForDTO, plan, subProfiles, assetTok, signBlob, startMS)
-			mediaSources = append(mediaSources, ms)
-		}
+	mediaSources := make([]mediaSourceDto, 0, len(planned.Sources))
+	for _, src := range planned.Sources {
+		ms := buildPlannedMediaSource(planned.Detail.ID, src.VersionLabel, src.Asset, src.Plan, subProfiles, src.Ticket, signBlob, startMS)
+		mediaSources = append(mediaSources, ms)
 	}
 
 	writeJSON(w, http.StatusOK, playbackInfoResponse{
@@ -538,59 +464,6 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 	}
 
 	return cap
-}
-
-func buildAssetDescriptor(asset catalog.MediaAsset) playback.AssetDescriptor {
-	desc := playback.AssetDescriptor{
-		AssetID:       asset.ID,
-		MediaRevision: asset.MediaRevision,
-		Container:     asset.Container,
-		DurationMS:    asset.DurationMS,
-		BitrateBPS:    asset.BitrateBPS,
-	}
-	for _, st := range asset.Streams {
-		switch strings.ToLower(st.Kind) {
-		case "video":
-			if desc.Video == nil {
-				ct := strings.ToLower(st.ColorTransfer)
-				isHDR := ct == "smpte2084" || ct == "arib-std-b67" || ct == "pq" || ct == "hlg"
-				desc.Video = &playback.VideoStream{
-					Index:       int(st.StreamIndex),
-					Codec:       st.Codec,
-					Profile:     st.Profile,
-					BitDepth:    int(st.BitDepth),
-					Chroma:      st.Chroma,
-					Width:       int(st.Width),
-					Height:      int(st.Height),
-					HDR:         isHDR,
-					DolbyVision: st.DVProfile > 0,
-					Interlaced:  st.IsInterlaced,
-					BitrateBPS:  asset.BitrateBPS,
-				}
-			}
-		case "audio":
-			desc.AudioStreams = append(desc.AudioStreams, playback.AudioStream{
-				Index:      int(st.StreamIndex),
-				Codec:      st.Codec,
-				Channels:   int(st.Channels),
-				SampleRate: int(st.SampleRate),
-				Language:   st.Language,
-				Title:      st.Title,
-				IsDefault:  st.IsDefault,
-			})
-		case "subtitle":
-			desc.Subtitles = append(desc.Subtitles, playback.SubtitleStream{
-				Index:      int(st.StreamIndex),
-				Codec:      st.Codec,
-				Language:   st.Language,
-				Title:      st.Title,
-				IsDefault:  st.IsDefault,
-				IsForced:   st.IsForced,
-				IsExternal: st.IsExternal || st.BlobKey != "",
-			})
-		}
-	}
-	return desc
 }
 
 func buildPlannedMediaSource(
@@ -1087,23 +960,6 @@ func (a *Adapter) resolveEmbyRemuxTSAsset(r *http.Request) (int64, ticket.Claims
 		return 0, ticket.Claims{}, false, http.StatusNotFound, "no playable asset found"
 	}
 	return assetID, ticket.Claims{}, false, 0, ""
-}
-
-func resolveVersionAssetWindow(version catalog.MediaVersion, asset catalog.MediaAsset) (startMS, endMS int64, active bool) {
-	for _, seg := range version.Segments {
-		if seg.AssetID != asset.ID {
-			continue
-		}
-		end := seg.EndMS
-		if end <= 0 && asset.DurationMS > seg.StartMS {
-			end = asset.DurationMS
-		}
-		if seg.StartMS > 0 || (end > 0 && asset.DurationMS > 0 && end < asset.DurationMS) {
-			return seg.StartMS, end, true
-		}
-		return 0, 0, false
-	}
-	return 0, 0, false
 }
 
 func detailContainsAsset(versions []catalog.MediaVersion, assetID int64) bool {

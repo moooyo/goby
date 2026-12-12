@@ -60,6 +60,7 @@ type Handler struct {
 	workerAuth        *workerwire.Authenticator
 	diagnostics               *playback.DecisionLog
 	releaseSession            func(sessionID int64)
+	playbackFacade            *playback.SessionFacade
 	serverVideoCodecs         []string
 	serverVideoCodecsProvider func() []string
 	gridDurationMS            int64
@@ -95,6 +96,22 @@ func NewHandler(cfg Config) *Handler {
 		rlCfg.Now = nowFn
 		loginLimiter = identity.NewLoginRateLimiter(rlCfg)
 	}
+	var ticketMinter playback.TicketMinter
+	if cfg.MediaPlane != nil {
+		ticketMinter = cfg.MediaPlane
+	}
+	facade := playback.NewSessionFacade(playback.FacadeConfig{
+		Catalog:                   cfg.Catalog,
+		Playstate:                 cfg.Playstate,
+		Tickets:                   ticketMinter,
+		Diagnostics:               cfg.Diagnostics,
+		ReleaseSession:            cfg.ReleaseSession,
+		ServerVideoCodecs:         cfg.ServerVideoCodecs,
+		ServerVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
+		GridDurationMS:            cfg.GridDurationMS,
+		TicketTTL:                 ticketTTL,
+		Now:                       nowFn,
+	})
 	return &Handler{
 		nodeID:            nodeID,
 		identity:          cfg.Identity,
@@ -107,6 +124,7 @@ func NewHandler(cfg Config) *Handler {
 		workerAuth:        cfg.WorkerAuth,
 		diagnostics:               cfg.Diagnostics,
 		releaseSession:            cfg.ReleaseSession,
+		playbackFacade:            facade,
 		serverVideoCodecs:         append([]string(nil), cfg.ServerVideoCodecs...),
 		serverVideoCodecsProvider: cfg.ServerVideoCodecsProvider,
 		gridDurationMS:            cfg.GridDurationMS,

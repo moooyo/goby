@@ -2,12 +2,12 @@ package apiv1
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
-	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -302,7 +302,7 @@ func (h *Handler) handlePlaybackCapabilities(w http.ResponseWriter, _ *http.Requ
 }
 
 func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.catalog == nil || h.mediaPlane == nil {
+	if h.catalog == nil || h.mediaPlane == nil || h.playbackFacade == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playback services unavailable")
 		return
 	}
@@ -313,86 +313,51 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 	}
 
 	now := h.now().UTC()
-	if h.playstate != nil && principal.User.MaxActiveSessions > 0 {
-		activeStreams := h.playstate.ActiveStreams(now)
-		userCount := 0
-		sameSessionActive := false
-		for _, st := range activeStreams {
-			if st.UserID == principal.User.ID {
-				userCount++
-				if st.SessionID == principal.SessionID {
-					sameSessionActive = true
-				}
-			}
-		}
-		if !sameSessionActive && userCount >= principal.User.MaxActiveSessions {
-			w.Header().Set("Retry-After", "5")
-			writeError(w, http.StatusTooManyRequests, "concurrency_limit", "maximum concurrent playback sessions reached")
-			return
-		}
-	}
-
 	access := userAccessFromPrincipal(principal)
-	detail, err := h.catalog.GetDetail(r.Context(), access, req.ItemID)
-	if err != nil {
-		writeCatalogError(w, err)
-		return
-	}
-	if !detail.Kind.IsPlayable() {
-		writeError(w, http.StatusUnprocessableEntity, "not_playable", "catalog item is not directly playable")
-		return
-	}
-
-	asset, segStartMS, segEndMS, hasSubWindow, ok := selectPlayableAssetWithWindow(detail, req.VersionID, req.AssetID)
-	if !ok {
-		writeError(w, http.StatusNotFound, "asset_not_found", "no playable media asset found for item")
-		return
-	}
-
-	desc := buildAssetDescriptor(asset)
-	clientCap := req.Client.ToCore()
-	if hasSubWindow {
-		clientCap.PreferCMAFHLS = true
-		if segEndMS > segStartMS {
-			desc.DurationMS = segEndMS - segStartMS
-		}
-	}
-	serverVideoCodecs := h.serverVideoCodecs
-	if h.serverVideoCodecsProvider != nil {
-		serverVideoCodecs = h.serverVideoCodecsProvider()
-	}
-	planStart := time.Now()
-	plan, err := playback.Plan(playback.PlanRequest{
-		Asset:             desc,
-		Client:            clientCap,
+	planned, err := h.playbackFacade.PlanSingle(r.Context(), playback.SingleSessionRequest{
+		Protocol:          "native",
+		Principal:         principal,
+		Access:            access,
+		ItemID:            req.ItemID,
+		VersionID:         req.VersionID,
+		AssetID:           req.AssetID,
+		Client:            req.Client.ToCore(),
 		PreferredAudioIdx: req.PreferredAudioIdx,
 		PreferredSubIdx:   req.PreferredSubIdx,
-		UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
-		AllowTranscode:    principal.User.AllowTranscode,
-		ServerVideoCodecs: serverVideoCodecs,
-		GridDurationMS:    h.effectiveGridDurationMS(),
+		AllowedPrefixFn: func(_, assetID int64, _ playback.MediaPlan) string {
+			return fmt.Sprintf("/media/v1/assets/%d/", assetID)
+		},
 	})
-	planDur := time.Since(planStart)
 	if err != nil {
-		if !principal.User.AllowTranscode {
+		switch {
+		case errors.Is(err, playback.ErrServiceUnavailable):
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playback services unavailable")
+		case errors.Is(err, playback.ErrConcurrencyLimit):
+			w.Header().Set("Retry-After", "5")
+			writeError(w, http.StatusTooManyRequests, "concurrency_limit", "maximum concurrent playback sessions reached")
+		case errors.Is(err, playback.ErrNotPlayable):
+			writeError(w, http.StatusUnprocessableEntity, "not_playable", "catalog item is not directly playable")
+		case errors.Is(err, playback.ErrAssetNotFound):
+			writeError(w, http.StatusNotFound, "asset_not_found", "no playable media asset found for item")
+		case errors.Is(err, playback.ErrTranscodeDisallowed):
 			writeError(w, http.StatusForbidden, "transcode_disallowed", err.Error())
-			return
+		case errors.Is(err, playback.ErrUnplayableProfile):
+			writeError(w, http.StatusUnprocessableEntity, "unplayable_profile", err.Error())
+		case errors.Is(err, playback.ErrTicketSignFailed):
+			writeError(w, http.StatusInternalServerError, "ticket_sign_failed", "failed to sign media ticket")
+		default:
+			writeCatalogError(w, err)
 		}
-		writeError(w, http.StatusUnprocessableEntity, "unplayable_profile", err.Error())
 		return
 	}
-	h.diagnostics.Record(playback.TraceFromPlan("native", principal.User.ID, principal.SessionID, detail.ID, desc, plan, planDur, now))
 
-	claims := buildPlaybackTicketClaims(principal, asset.ID, asset.MediaRevision, plan)
-	if hasSubWindow {
-		claims.SegmentStartMS = segStartMS
-		claims.SegmentEndMS = segEndMS
-	}
-	tok, _, err := h.mediaPlane.MintAssetTicket(claims, h.ticketTTL)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "ticket_sign_failed", "failed to sign media ticket")
-		return
-	}
+	detail := planned.Detail
+	asset := planned.Asset
+	plan := planned.Plan
+	tok := planned.Ticket
+	segStartMS := planned.SegStartMS
+	segEndMS := planned.SegEndMS
+	hasSubWindow := planned.HasSubWindow
 
 	streamURL := buildStreamURL(asset.ID, plan, tok)
 
@@ -541,7 +506,7 @@ func (h *Handler) handlePlaybackProgress(w http.ResponseWriter, r *http.Request,
 }
 
 func (h *Handler) handlePlaybackStop(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
-	if h.playstate == nil {
+	if h.playbackFacade == nil || h.playstate == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playstate service unavailable")
 		return
 	}
@@ -551,34 +516,21 @@ func (h *Handler) handlePlaybackStop(w http.ResponseWriter, r *http.Request, pri
 		return
 	}
 
-	durationMS := req.DurationMS
-	if h.catalog != nil {
-		access := userAccessFromPrincipal(principal)
-		sum, err := h.catalog.GetItemStaticSummary(r.Context(), access, req.ItemID)
-		if err != nil {
+	st, err := h.playbackFacade.StopSession(
+		r.Context(),
+		principal,
+		userAccessFromPrincipal(principal),
+		req.ItemID,
+		req.PositionMS,
+		req.DurationMS,
+	)
+	if err != nil {
+		if errors.Is(err, catalog.ErrNotFound) || errors.Is(err, catalog.ErrForbidden) {
 			writeCatalogError(w, err)
 			return
 		}
-		if durationMS <= 0 {
-			durationMS = sum.DurationMS
-		}
-	}
-
-	st, err := h.playstate.ReportStopped(
-		r.Context(),
-		principal.SessionID,
-		principal.User.ID,
-		req.ItemID,
-		req.PositionMS,
-		durationMS,
-		h.now().UTC(),
-	)
-	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to commit playback stop")
 		return
-	}
-	if h.releaseSession != nil && principal.SessionID > 0 {
-		h.releaseSession(principal.SessionID)
 	}
 	writeJSON(w, http.StatusOK, playstateResponseFromCore(st))
 }
@@ -664,147 +616,6 @@ func playstateResponseFromCore(st playstate.ItemState) PlaystateResponse {
 	}
 }
 
-func selectPlayableAssetWithWindow(detail *catalog.ItemDetail, versionID, assetID int64) (asset catalog.MediaAsset, segStartMS, segEndMS int64, hasSubWindow bool, ok bool) {
-	if detail == nil || len(detail.Versions) == 0 {
-		return catalog.MediaAsset{}, 0, 0, false, false
-	}
-	extractWin := func(v catalog.MediaVersion, a catalog.MediaAsset) (int64, int64, bool) {
-		for _, seg := range v.Segments {
-			if seg.AssetID != a.ID {
-				continue
-			}
-			end := seg.EndMS
-			if end <= 0 && a.DurationMS > seg.StartMS {
-				end = a.DurationMS
-			}
-			if seg.StartMS > 0 || (end > 0 && a.DurationMS > 0 && end < a.DurationMS) {
-				return seg.StartMS, end, true
-			}
-			return 0, 0, false
-		}
-		return 0, 0, false
-	}
-	if assetID > 0 {
-		for _, v := range detail.Versions {
-			for _, a := range v.Assets {
-				if a.ID == assetID && isAssetPlayable(a) {
-					s, e, sub := extractWin(v, a)
-					return a, s, e, sub, true
-				}
-			}
-		}
-		return catalog.MediaAsset{}, 0, 0, false, false
-	}
-	if versionID > 0 {
-		for _, v := range detail.Versions {
-			if v.ID == versionID {
-				if a, found := firstPlayableAsset(v.Assets); found {
-					s, e, sub := extractWin(v, a)
-					return a, s, e, sub, true
-				}
-				return catalog.MediaAsset{}, 0, 0, false, false
-			}
-		}
-		return catalog.MediaAsset{}, 0, 0, false, false
-	}
-	for _, v := range detail.Versions {
-		if v.IsDefault {
-			if a, found := firstPlayableAsset(v.Assets); found {
-				s, e, sub := extractWin(v, a)
-				return a, s, e, sub, true
-			}
-		}
-	}
-	for _, v := range detail.Versions {
-		if a, found := firstPlayableAsset(v.Assets); found {
-			s, e, sub := extractWin(v, a)
-			return a, s, e, sub, true
-		}
-	}
-	return catalog.MediaAsset{}, 0, 0, false, false
-}
-
-func selectPlayableAsset(detail *catalog.ItemDetail, versionID, assetID int64) (catalog.MediaAsset, bool) {
-	a, _, _, _, ok := selectPlayableAssetWithWindow(detail, versionID, assetID)
-	return a, ok
-}
-
-func firstPlayableAsset(assets []catalog.MediaAsset) (catalog.MediaAsset, bool) {
-	for _, a := range assets {
-		if isAssetPlayable(a) {
-			return a, true
-		}
-	}
-	return catalog.MediaAsset{}, false
-}
-
-func isAssetPlayable(a catalog.MediaAsset) bool {
-	if a.ID <= 0 {
-		return false
-	}
-	return a.Status == "" || strings.EqualFold(a.Status, "active")
-}
-
-func buildAssetDescriptor(asset catalog.MediaAsset) playback.AssetDescriptor {
-	desc := playback.AssetDescriptor{
-		AssetID:       asset.ID,
-		MediaRevision: asset.MediaRevision,
-		Container:     asset.Container,
-		DurationMS:    asset.DurationMS,
-		BitrateBPS:    asset.BitrateBPS,
-	}
-	for _, st := range asset.Streams {
-		switch strings.ToLower(strings.TrimSpace(st.Kind)) {
-		case "video":
-			if desc.Video == nil {
-				desc.Video = &playback.VideoStream{
-					Index:       int(st.StreamIndex),
-					Codec:       st.Codec,
-					Profile:     st.Profile,
-					BitDepth:    int(st.BitDepth),
-					Chroma:      st.Chroma,
-					Width:       int(st.Width),
-					Height:      int(st.Height),
-					HDR:         st.DVProfile > 0 || isHDRTransfer(st.ColorTransfer),
-					DolbyVision: st.DVProfile > 0,
-					Interlaced:  st.IsInterlaced,
-					BitrateBPS:  asset.BitrateBPS,
-				}
-			}
-		case "audio":
-			desc.AudioStreams = append(desc.AudioStreams, playback.AudioStream{
-				Index:      int(st.StreamIndex),
-				Codec:      st.Codec,
-				Channels:   int(st.Channels),
-				SampleRate: int(st.SampleRate),
-				Language:   st.Language,
-				Title:      st.Title,
-				IsDefault:  st.IsDefault,
-			})
-		case "subtitle":
-			desc.Subtitles = append(desc.Subtitles, playback.SubtitleStream{
-				Index:      int(st.StreamIndex),
-				Codec:      st.Codec,
-				Language:   st.Language,
-				Title:      st.Title,
-				IsDefault:  st.IsDefault,
-				IsForced:   st.IsForced,
-				IsExternal: st.IsExternal,
-			})
-		}
-	}
-	return desc
-}
-
-func isHDRTransfer(transfer string) bool {
-	switch strings.ToLower(strings.TrimSpace(transfer)) {
-	case "smpte2084", "pq", "arib-std-b67", "hlg", "hdr10", "hdr10+":
-		return true
-	default:
-		return false
-	}
-}
-
 func isFontAttachment(filename, mimeType string) bool {
 	mime := strings.ToLower(strings.TrimSpace(mimeType))
 	if strings.HasPrefix(mime, "font/") {
@@ -827,38 +638,6 @@ func isFontAttachment(filename, mimeType string) bool {
 	default:
 		return false
 	}
-}
-
-func buildPlaybackTicketClaims(principal identity.Principal, assetID int64, mediaRev int32, plan playback.MediaPlan) ticket.Claims {
-	claims := ticket.Claims{
-		UserID:         principal.User.ID,
-		SessionID:      principal.SessionID,
-		AssetID:        assetID,
-		MediaRevision:  mediaRev,
-		PolicyVersion:  principal.User.PolicyVersion,
-		AuthGen:        principal.User.AuthGen,
-		AllowedPrefix:  fmt.Sprintf("/media/v1/assets/%d/", assetID),
-		AllowDirect:    plan.Tier == playback.TierDirectPlay || principal.User.AllowDownload,
-		AllowTranscode: principal.User.AllowTranscode && plan.Tier != playback.TierDirectPlay,
-		AllowDownload:  principal.User.AllowDownload,
-	}
-	switch plan.Tier {
-	case playback.TierWindowTranscode:
-		claims.MaxVideoWidth = plan.TargetWidth
-		claims.MaxVideoHeight = plan.TargetHeight
-		claims.MaxBitrateBPS = plan.TargetBitrateBPS
-		if principal.User.MaxBitrateBPS > 0 && (claims.MaxBitrateBPS == 0 || principal.User.MaxBitrateBPS < claims.MaxBitrateBPS) {
-			claims.MaxBitrateBPS = principal.User.MaxBitrateBPS
-		}
-		if plan.SubtitleDelivery == playback.SubtitleBurnIn {
-			claims.AllowedProfile = plan.ProfileHash
-		}
-	case playback.TierDemuxedHybrid, playback.TierCMAFRemux:
-		claims.MaxVideoWidth = plan.TargetWidth
-		claims.MaxVideoHeight = plan.TargetHeight
-		claims.MaxBitrateBPS = principal.User.MaxBitrateBPS
-	}
-	return claims
 }
 
 func buildStreamURL(assetID int64, plan playback.MediaPlan, signedTicket string) string {
