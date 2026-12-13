@@ -7,6 +7,8 @@ import {
   PLAYBACK_SPEED_OPTIONS,
   resolveNextEpisode,
   shouldShowUpNext,
+  shouldTickUpNextCountdown,
+  stepPlaybackSpeed,
 } from './upNext.ts';
 
 function makeEpisode(id: number, season: number, ep: number, seriesId = 100): ItemSummary {
@@ -106,4 +108,34 @@ test('shouldShowUpNext triggers on ended, credits marker, or near end of long ep
 test('PLAYBACK_SPEED_OPTIONS covers standard playback rates', () => {
   assert.deepEqual([...PLAYBACK_SPEED_OPTIONS], [0.75, 1, 1.25, 1.5, 2]);
   assert.equal(formatPlaybackSpeedLabel(1.25), '1.25×');
+});
+
+test('shouldTickUpNextCountdown pauses when video is paused mid-credits and resumes on play or end', () => {
+  assert.equal(
+    shouldTickUpNextCountdown({ visible: true, autoPlayNext: true, paused: false, ended: false }),
+    true,
+  );
+  assert.equal(
+    shouldTickUpNextCountdown({ visible: true, autoPlayNext: true, paused: true, ended: false }),
+    false,
+  );
+  assert.equal(
+    shouldTickUpNextCountdown({ visible: true, autoPlayNext: true, paused: true, ended: true }),
+    true,
+  );
+  assert.equal(
+    shouldTickUpNextCountdown({ visible: true, autoPlayNext: false, paused: false, ended: false }),
+    false,
+  );
+  assert.equal(
+    shouldTickUpNextCountdown({ visible: false, autoPlayNext: true, paused: false, ended: false }),
+    false,
+  );
+});
+
+test('stepPlaybackSpeed steps cleanly across PLAYBACK_SPEED_OPTIONS with clamping', () => {
+  assert.equal(stepPlaybackSpeed(1, 1), 1.25);
+  assert.equal(stepPlaybackSpeed(1, -1), 0.75);
+  assert.equal(stepPlaybackSpeed(0.75, -1), 0.75);
+  assert.equal(stepPlaybackSpeed(2, 1), 2);
 });

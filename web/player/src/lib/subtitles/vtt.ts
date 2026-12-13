@@ -86,6 +86,33 @@ export function shiftVttTimestamps(vtt: string, offsetMs: number): string {
   );
 }
 
+/**
+ * Applies a vertical bottom-lift offset (0..16%) to WebVTT cues that do not
+ * already declare an explicit `line:` cue setting.
+ * Offset 0 leaves cues at the browser's default bottom baseline; positive values
+ * lift cues upward by setting `line:(96 - offset)%`.
+ */
+export function applyVttBottomOffset(vtt: string, bottomOffsetPct: number): string {
+  if (!Number.isFinite(bottomOffsetPct)) {
+    return vtt;
+  }
+  const clamped = Math.round(Math.min(16, Math.max(0, bottomOffsetPct)));
+  if (clamped <= 0) {
+    return vtt;
+  }
+  const linePct = Math.max(50, Math.min(96, 96 - clamped));
+  return vtt.replace(
+    /^((?:\d{2,}:)?\d{2}:\d{2}\.\d{3}\s*-->\s*(?:\d{2,}:)?\d{2}:\d{2}\.\d{3})(.*)$/gm,
+    (_full, timing: string, rest: string) => {
+      if (/(?:^|\s)line:/i.test(rest)) {
+        return `${timing}${rest}`;
+      }
+      const trimmedRest = rest.trimEnd();
+      return `${timing}${trimmedRest} line:${linePct}%`;
+    },
+  );
+}
+
 export function resolveAssFontUrls(
   fontUrls: readonly string[] | undefined,
   resolveUrl: (rawUrl: string) => string,

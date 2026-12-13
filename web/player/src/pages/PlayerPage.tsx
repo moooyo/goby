@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
+} from 'react';
 import {
   api,
   type ItemDetail,
@@ -42,6 +50,8 @@ import {
   PLAYBACK_SPEED_OPTIONS,
   resolveNextEpisode,
   shouldShowUpNext,
+  shouldTickUpNextCountdown,
+  stepPlaybackSpeed,
 } from '../lib/upNext.ts';
 import { loadJassubRuntime, type JassubInstanceLike } from '../lib/subtitles/ass/jassubRuntime.ts';
 import { PgsCanvasRenderer } from '../lib/subtitles/pgs/renderer.ts';
@@ -52,6 +62,7 @@ import {
   disableClientPGS,
 } from '../lib/subtitles/subtitleCapabilities.ts';
 import {
+  applyVttBottomOffset,
   isAssCodec,
   isPgsCodec,
   isVttOrSrtCodec,
@@ -62,12 +73,24 @@ import {
 import {
   DEFAULT_USER_PREFS,
   formatSubtitleOffsetMs,
+  loadLocalPlaybackPrefs,
   matchPreferredTrackIndex,
+  saveLocalPlaybackPrefs,
   type UserPlaybackPrefs,
 } from '../lib/preferences.ts';
-import { Icon } from '../components/Icons';
+import {
+  digitKeyToSeekMs,
+  PLAYER_SHORTCUT_LEGEND,
+  shouldIgnorePlayerShortcut,
+} from '../lib/playerShortcuts.ts';
+import { Icon, type IconName } from '../components/Icons';
 
 const HEARTBEAT_INTERVAL_MS = 8_000;
+const CHROME_AUTO_HIDE_MS = 3_000;
+const INLINE_PREFS_DEBOUNCE_MS = 300;
+const HUD_FEEDBACK_MS = 850;
+const DOUBLE_CLICK_DELAY_MS = 210;
+const DOUBLE_TAP_WINDOW_MS = 270;
 
 interface PlayerPageProps {
   itemId: number;
@@ -83,6 +106,32 @@ interface PlayerPageProps {
 
 function isHlsStream(session: PlaybackSessionResponse, resolvedUrl: string): boolean {
   return session.tier !== 'direct_play' || /\.m3u8(?:\?|$)/i.test(resolvedUrl);
+}
+
+function resolveStoredQualityCap(
+  storedId: string,
+  ladder: readonly RenditionInfo[],
+): QualityCap | null {
+  if (!storedId || storedId === 'auto') return null;
+  if (storedId.startsWith('rung:')) {
+    const rungName = storedId.slice('rung:'.length);
+    const rung = ladder.find((r) => r.name === rungName);
+    if (rung) {
+      return {
+        id: storedId,
+        width: rung.width,
+        height: rung.height,
+        bitrateBps: rung.bitrate_bps,
+      };
+    }
+  }
+  return null;
+}
+
+function blurOnPointerClick(event: ReactMouseEvent<HTMLButtonElement>): void {
+  if (event.detail > 0) {
+    event.currentTarget.blur();
+  }
 }
 
 export function PlayerPage({
@@ -101,6 +150,13 @@ export function PlayerPage({
   const assCanvasRef = useRef<HTMLCanvasElement>(null);
   const pgsCanvasRef = useRef<HTMLCanvasElement>(null);
   const scrubberTrackRef = useRef<HTMLDivElement>(null);
+  const subTuneAnchorRef = useRef<HTMLDivElement>(null);
+
+  const initialLocalPrefs = useMemo(() => loadLocalPlaybackPrefs(), []);
+  const initialQualityCap = useMemo(
+    () => resolveStoredQualityCap(initialLocalPrefs.qualityCap, DEFAULT_RENDITION_LADDER),
+    [initialLocalPrefs.qualityCap],
+  );
 
   const [item, setItem] = useState<ItemDetail | null>(null);
   const [session, setSession] = useState<PlaybackSessionResponse | null>(null);
@@ -108,16 +164,33 @@ export function PlayerPage({
   const [error, setError] = useState('');
 
   const [paused, setPaused] = useState(true);
-  const [muted, setMuted] = useState(false);
-  const [volume, setVolume] = useState(1);
-  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [muted, setMuted] = useState(initialLocalPrefs.muted);
+  const [volume, setVolume] = useState(initialLocalPrefs.volume);
+  const [playbackRate, setPlaybackRate] = useState<number>(initialLocalPrefs.playbackRate);
   const [isPip, setIsPip] = useState(false);
   const [ended, setEnded] = useState(false);
   const [nextEpisode, setNextEpisode] = useState<ItemSummary | null>(null);
   const [upNextDismissed, setUpNextDismissed] = useState(false);
   const [upNextCountdown, setUpNextCountdown] = useState<number>(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
+  const [autoPlayNext, setAutoPlayNext] = useState<boolean>(prefs.auto_play_next);
   const [positionMs, setPositionMs] = useState(0);
   const [durationMs, setDurationMs] = useState(0);
+
+  // Local immediate subtitle style preview synced from user preferences and debounced on write.
+  const [subFontScale, setSubFontScale] = useState<number>(prefs.subtitle_font_scale);
+  const [subBgOpacity, setSubBgOpacity] = useState<number>(prefs.subtitle_bg_opacity);
+  const [subBottomOffset, setSubBottomOffset] = useState<number>(prefs.subtitle_bottom_offset);
+
+  // Auto-hide chrome, overlays, and center HUD feedback.
+  const [chromeIdle, setChromeIdle] = useState(false);
+  const [hoveringControls, setHoveringControls] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showMobileSheet, setShowMobileSheet] = useState(false);
+  const [hudFeedback, setHudFeedback] = useState<{
+    id: number;
+    label: string;
+    icon?: IconName;
+  } | null>(null);
 
   const [selectedAudioIdx, setSelectedAudioIdx] = useState<number | undefined>(undefined);
   const [negotiatedAudioIdx, setNegotiatedAudioIdx] = useState<number | undefined>(undefined);
@@ -129,6 +202,8 @@ export function PlayerPage({
 
   const subtitleOffsetMsRef = useRef<number>(0);
   subtitleOffsetMsRef.current = subtitleOffsetMs;
+  const subBottomOffsetRef = useRef<number>(subBottomOffset);
+  subBottomOffsetRef.current = subBottomOffset;
   const rawVttRef = useRef<string>('');
   const vttBlobUrlRef = useRef<string>('');
   const jassubRef = useRef<JassubInstanceLike | null>(null);
@@ -136,9 +211,13 @@ export function PlayerPage({
   const prefTracksAppliedRef = useRef<boolean>(false);
   const autoSkippedMarkersRef = useRef<Set<string>>(new Set());
 
-  const [renditionLadder, setRenditionLadder] = useState<readonly RenditionInfo[]>(DEFAULT_RENDITION_LADDER);
-  const [qualityCap, setQualityCap] = useState<QualityCap | null>(null);
-  const [selectedQualityId, setSelectedQualityId] = useState<string>('auto');
+  const [renditionLadder, setRenditionLadder] = useState<readonly RenditionInfo[]>(
+    DEFAULT_RENDITION_LADDER,
+  );
+  const [qualityCap, setQualityCap] = useState<QualityCap | null>(initialQualityCap);
+  const [selectedQualityId, setSelectedQualityId] = useState<string>(
+    initialQualityCap ? initialQualityCap.id : 'auto',
+  );
   const [hlsLevels, setHlsLevels] = useState<HlsLevelSummary[]>([]);
   const [activeHlsLevelIdx, setActiveHlsLevelIdx] = useState<number>(-1);
   const [videoHeightPx, setVideoHeightPx] = useState<number>(0);
@@ -157,18 +236,87 @@ export function PlayerPage({
   const bifFetchKeyRef = useRef<string>('');
   const bifAbortRef = useRef<AbortController | null>(null);
   const bifPrefetchTimerRef = useRef<number | null>(null);
-  const qualityCapRef = useRef<QualityCap | null>(null);
-  const playbackRateRef = useRef<number>(1);
+  const qualityCapRef = useRef<QualityCap | null>(qualityCap);
+  const volumeRef = useRef<number>(volume);
+  const mutedRef = useRef<boolean>(muted);
+  const playbackRateRef = useRef<number>(playbackRate);
   const subPreferenceTouchedRef = useRef(false);
   const latestPosMsRef = useRef(0);
   const latestDurMsRef = useRef(0);
   const resumeTargetMsRef = useRef<number | undefined>(restart ? 0 : undefined);
   const activeSessionRef = useRef<PlaybackSessionResponse | null>(null);
   const stoppedRef = useRef(false);
+  const unloadFlushedRef = useRef(false);
+
+  const idleTimerRef = useRef<number | null>(null);
+  const hudTimerRef = useRef<number | null>(null);
+  const hudSeqRef = useRef<number>(0);
+  const clickTimerRef = useRef<number | null>(null);
+  const lastPointerTypeRef = useRef<string>('mouse');
+  const lastTapRef = useRef<{ time: number; zone: 'left' | 'center' | 'right' } | null>(null);
+  const tapTimerRef = useRef<number | null>(null);
+  const prefsDebounceTimerRef = useRef<number | null>(null);
+  const pendingPrefsPatchRef = useRef<Partial<UserPlaybackPrefs>>({});
+  const onUpdatePrefsRef = useRef(onUpdatePrefs);
 
   qualityCapRef.current = qualityCap;
+  volumeRef.current = volume;
+  mutedRef.current = muted;
   playbackRateRef.current = playbackRate;
+  onUpdatePrefsRef.current = onUpdatePrefs;
+
   const pipSupported = typeof document !== 'undefined' && Boolean(document.pictureInPictureEnabled);
+
+  // Sync local mirror states whenever persisted user preferences update externally.
+  useEffect(() => {
+    setAutoPlayNext(prefs.auto_play_next);
+    setSubFontScale(prefs.subtitle_font_scale);
+    setSubBgOpacity(prefs.subtitle_bg_opacity);
+    setSubBottomOffset(prefs.subtitle_bottom_offset);
+  }, [
+    prefs.auto_play_next,
+    prefs.subtitle_font_scale,
+    prefs.subtitle_bg_opacity,
+    prefs.subtitle_bottom_offset,
+  ]);
+
+  const flushDebouncedPrefs = useCallback(() => {
+    if (prefsDebounceTimerRef.current !== null) {
+      window.clearTimeout(prefsDebounceTimerRef.current);
+      prefsDebounceTimerRef.current = null;
+    }
+    const patch = pendingPrefsPatchRef.current;
+    if (Object.keys(patch).length === 0) return;
+    pendingPrefsPatchRef.current = {};
+    if (onUpdatePrefsRef.current) {
+      void onUpdatePrefsRef.current(patch).catch(() => undefined);
+    }
+  }, []);
+
+  const scheduleDebouncedPrefsPatch = useCallback(
+    (patch: Partial<UserPlaybackPrefs>) => {
+      pendingPrefsPatchRef.current = { ...pendingPrefsPatchRef.current, ...patch };
+      if (prefsDebounceTimerRef.current !== null) {
+        window.clearTimeout(prefsDebounceTimerRef.current);
+      }
+      prefsDebounceTimerRef.current = window.setTimeout(() => {
+        flushDebouncedPrefs();
+      }, INLINE_PREFS_DEBOUNCE_MS);
+    },
+    [flushDebouncedPrefs],
+  );
+
+  const flashHud = useCallback((label: string, icon?: IconName) => {
+    hudSeqRef.current += 1;
+    setHudFeedback({ id: hudSeqRef.current, label, icon });
+    if (hudTimerRef.current !== null) {
+      window.clearTimeout(hudTimerRef.current);
+    }
+    hudTimerRef.current = window.setTimeout(() => {
+      hudTimerRef.current = null;
+      setHudFeedback(null);
+    }, HUD_FEEDBACK_MS);
+  }, []);
 
   // Fetch canonical rendition ladder once for quality switching.
   useEffect(() => {
@@ -222,6 +370,7 @@ export function PlayerPage({
     setError('');
     setEnded(false);
     stoppedRef.current = false;
+    unloadFlushedRef.current = false;
 
     const capability = buildClientCapability({
       supportsMseHls:
@@ -284,7 +433,11 @@ export function PlayerPage({
               }
             }
           }
-        } else if (!subPreferenceTouchedRef.current && resp.selected_sub_idx >= 0 && selectedSubIdx < 0) {
+        } else if (
+          !subPreferenceTouchedRef.current &&
+          resp.selected_sub_idx >= 0 &&
+          selectedSubIdx < 0
+        ) {
           setSelectedSubIdx(resp.selected_sub_idx);
         }
       })
@@ -321,20 +474,60 @@ export function PlayerPage({
       .catch(() => undefined);
   }, [onStateChanged]);
 
-  // Ensure stop is reported and BIF blob URLs are revoked if the player unmounts.
+  // Flush playback position via keepalive fetch when closing/reloading the browser tab.
+  useEffect(() => {
+    const flushOnUnload = () => {
+      if (unloadFlushedRef.current || stoppedRef.current) return;
+      const active = activeSessionRef.current;
+      if (!active) return;
+      unloadFlushedRef.current = true;
+      api.reportProgressKeepalive({
+        item_id: active.item_id,
+        asset_id: active.asset_id,
+        tier: active.tier,
+        position_ms: latestPosMsRef.current,
+        paused: true,
+      });
+    };
+    window.addEventListener('pagehide', flushOnUnload);
+    window.addEventListener('beforeunload', flushOnUnload);
+    return () => {
+      window.removeEventListener('pagehide', flushOnUnload);
+      window.removeEventListener('beforeunload', flushOnUnload);
+    };
+  }, []);
+
+  // Ensure stop is reported, timers cleared, pending prefs flushed, and BIF blob URLs revoked on unmount.
   useEffect(() => {
     return () => {
+      flushDebouncedPrefs();
       sendStopOnce();
       if (bifPrefetchTimerRef.current !== null) {
         window.clearTimeout(bifPrefetchTimerRef.current);
         bifPrefetchTimerRef.current = null;
+      }
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current);
+        idleTimerRef.current = null;
+      }
+      if (hudTimerRef.current !== null) {
+        window.clearTimeout(hudTimerRef.current);
+        hudTimerRef.current = null;
+      }
+      if (clickTimerRef.current !== null) {
+        window.clearTimeout(clickTimerRef.current);
+        clickTimerRef.current = null;
+      }
+      if (tapTimerRef.current !== null) {
+        window.clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
       }
       bifAbortRef.current?.abort();
       bifCacheRef.current?.dispose();
       bifCacheRef.current = null;
       scrubTrackerRef.current.reset();
     };
-  }, [sendStopOnce]);
+  }, [sendStopOnce, flushDebouncedPrefs]);
 
   // Dispose cached BIF thumbnails whenever the active asset changes.
   useEffect(() => {
@@ -400,6 +593,11 @@ export function PlayerPage({
     setActiveHlsLevelIdx(-1);
     setVideoHeightPx(0);
 
+    // Restore persisted audio/rate preferences on element attach.
+    video.volume = volumeRef.current;
+    video.muted = mutedRef.current;
+    video.playbackRate = playbackRateRef.current;
+
     let resolvedUrl: string;
     try {
       resolvedUrl = api.resolveMediaUrl(session.stream_url);
@@ -422,6 +620,8 @@ export function PlayerPage({
       if (video.videoHeight > 0) {
         setVideoHeightPx(video.videoHeight);
       }
+      video.volume = volumeRef.current;
+      video.muted = mutedRef.current;
       video.playbackRate = playbackRateRef.current;
     };
 
@@ -504,6 +704,11 @@ export function PlayerPage({
     };
   }, [session]);
 
+  const buildProcessedVtt = useCallback((rawVtt: string, offsetMs: number, bottomOffset: number) => {
+    const shifted = shiftVttTimestamps(rawVtt, offsetMs);
+    return applyVttBottomOffset(shifted, bottomOffset);
+  }, []);
+
   // External subtitles: ASS via bundled jassub WASM canvas, PGS via Canvas bitmap renderer, OR VTT/SRT via <track>.
   useEffect(() => {
     const video = videoRef.current;
@@ -544,7 +749,10 @@ export function PlayerPage({
       setVttBlobUrl('');
       void (async () => {
         try {
-          const resp = await fetch(resolvedSubUrl, { signal: controller.signal, credentials: 'omit' });
+          const resp = await fetch(resolvedSubUrl, {
+            signal: controller.signal,
+            credentials: 'omit',
+          });
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           const scriptText = await resp.text();
           if (controller.signal.aborted) return;
@@ -614,14 +822,21 @@ export function PlayerPage({
     } else if (isVttOrSrtCodec(track.codec)) {
       void (async () => {
         try {
-          const resp = await fetch(resolvedSubUrl, { signal: controller.signal, credentials: 'omit' });
+          const resp = await fetch(resolvedSubUrl, {
+            signal: controller.signal,
+            credentials: 'omit',
+          });
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           const raw = await resp.text();
           if (controller.signal.aborted) return;
           const vtt = srtToWebVtt(raw);
           rawVttRef.current = vtt;
-          const shifted = shiftVttTimestamps(vtt, subtitleOffsetMsRef.current);
-          const nextUrl = URL.createObjectURL(new Blob([shifted], { type: 'text/vtt' }));
+          const processed = buildProcessedVtt(
+            vtt,
+            subtitleOffsetMsRef.current,
+            subBottomOffsetRef.current,
+          );
+          const nextUrl = URL.createObjectURL(new Blob([processed], { type: 'text/vtt' }));
           if (vttBlobUrlRef.current) {
             URL.revokeObjectURL(vttBlobUrlRef.current);
           }
@@ -659,9 +874,9 @@ export function PlayerPage({
       }
       rawVttRef.current = '';
     };
-  }, [session, selectedSubIdx, onNotify]);
+  }, [session, selectedSubIdx, onNotify, buildProcessedVtt]);
 
-  // Apply live subtitle timing offset across VTT/SRT, ASS (jassub), and PGS without network re-fetch.
+  // Apply live subtitle timing offset and vertical bottom offset without network re-fetch.
   useEffect(() => {
     if (jassubRef.current) {
       jassubRef.current.timeOffset = -(subtitleOffsetMs / 1000);
@@ -671,15 +886,15 @@ export function PlayerPage({
       pgsRendererRef.current.setTimeOffsetMs(subtitleOffsetMs);
     }
     if (rawVttRef.current) {
-      const shifted = shiftVttTimestamps(rawVttRef.current, subtitleOffsetMs);
-      const nextUrl = URL.createObjectURL(new Blob([shifted], { type: 'text/vtt' }));
+      const processed = buildProcessedVtt(rawVttRef.current, subtitleOffsetMs, subBottomOffset);
+      const nextUrl = URL.createObjectURL(new Blob([processed], { type: 'text/vtt' }));
       if (vttBlobUrlRef.current) {
         URL.revokeObjectURL(vttBlobUrlRef.current);
       }
       vttBlobUrlRef.current = nextUrl;
       setVttBlobUrl(nextUrl);
     }
-  }, [subtitleOffsetMs]);
+  }, [subtitleOffsetMs, subBottomOffset, buildProcessedVtt]);
 
   // Synchronize HTMLMediaElement.textTracks mode so dynamically mounted/removed WebVTT
   // <track> elements immediately display cues or turn completely off in Chromium/WebKit.
@@ -696,7 +911,6 @@ export function PlayerPage({
         }
         return;
       }
-      // Show the most recently attached subtitle track and disable stale ones.
       for (let i = 0; i < tracks.length; i += 1) {
         tracks[i]!.mode = i === tracks.length - 1 ? 'showing' : 'disabled';
       }
@@ -759,30 +973,49 @@ export function PlayerPage({
   }, [session]);
 
   const handleExit = useCallback(() => {
+    flushDebouncedPrefs();
     sendStopOnce();
     onExit();
-  }, [sendStopOnce, onExit]);
+  }, [flushDebouncedPrefs, sendStopOnce, onExit]);
 
-  const togglePlayPause = useCallback(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    if (video.paused) {
-      void video.play().catch(() => undefined);
-    } else {
-      video.pause();
-    }
-  }, []);
+  const togglePlayPause = useCallback(
+    (showHud = false) => {
+      const video = videoRef.current;
+      if (!video) return;
+      if (video.paused) {
+        if (showHud) flashHud('Play', 'play');
+        void video.play().catch(() => undefined);
+      } else {
+        if (showHud) flashHud('Paused', 'pause');
+        video.pause();
+      }
+    },
+    [flashHud],
+  );
 
-  const seekByMs = useCallback((deltaMs: number) => {
-    const video = videoRef.current;
-    if (!video) return;
-    const maxSec = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : msToSeconds(latestDurMsRef.current);
-    const nextSec = Math.max(0, Math.min(maxSec || Number.MAX_SAFE_INTEGER, video.currentTime + deltaMs / 1000));
-    video.currentTime = nextSec;
-    const nextMs = secondsToMs(nextSec);
-    setPositionMs(nextMs);
-    latestPosMsRef.current = nextMs;
-  }, []);
+  const seekByMs = useCallback(
+    (deltaMs: number, showHud = false) => {
+      const video = videoRef.current;
+      if (!video) return;
+      const maxSec =
+        Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : msToSeconds(latestDurMsRef.current);
+      const nextSec = Math.max(
+        0,
+        Math.min(maxSec || Number.MAX_SAFE_INTEGER, video.currentTime + deltaMs / 1000),
+      );
+      video.currentTime = nextSec;
+      const nextMs = secondsToMs(nextSec);
+      setPositionMs(nextMs);
+      latestPosMsRef.current = nextMs;
+      if (showHud) {
+        const sec = Math.round(deltaMs / 1000);
+        flashHud(sec > 0 ? `+${sec}s` : `${sec}s`, sec > 0 ? 'skipForward' : 'restart');
+      }
+    },
+    [flashHud],
+  );
 
   const seekToMs = useCallback((targetMs: number) => {
     const video = videoRef.current;
@@ -792,6 +1025,65 @@ export function PlayerPage({
     setPositionMs(safeMs);
     latestPosMsRef.current = safeMs;
   }, []);
+
+  const updateVolume = useCallback(
+    (nextVol: number, showHud = false) => {
+      const clamped = Math.round(Math.min(1, Math.max(0, nextVol)) * 100) / 100;
+      const nextMuted = clamped === 0;
+      setVolume(clamped);
+      setMuted(nextMuted);
+      saveLocalPlaybackPrefs({ volume: clamped, muted: nextMuted });
+      if (videoRef.current) {
+        videoRef.current.volume = clamped;
+        videoRef.current.muted = nextMuted;
+      }
+      if (showHud) {
+        flashHud(
+          nextMuted ? 'Muted' : `Volume ${Math.round(clamped * 100)}%`,
+          nextMuted ? 'mute' : 'volume',
+        );
+      }
+    },
+    [flashHud],
+  );
+
+  const toggleMute = useCallback(
+    (showHud = false) => {
+      const video = videoRef.current;
+      const nextMuted = !(video ? video.muted : mutedRef.current);
+      if (video) {
+        video.muted = nextMuted;
+        if (!nextMuted && video.volume === 0) {
+          video.volume = 0.5;
+          setVolume(0.5);
+          saveLocalPlaybackPrefs({ volume: 0.5, muted: false });
+        } else {
+          saveLocalPlaybackPrefs({ muted: nextMuted });
+        }
+      } else {
+        saveLocalPlaybackPrefs({ muted: nextMuted });
+      }
+      setMuted(nextMuted);
+      if (showHud) {
+        flashHud(nextMuted ? 'Muted' : 'Unmuted', nextMuted ? 'mute' : 'volume');
+      }
+    },
+    [flashHud],
+  );
+
+  const updatePlaybackRate = useCallback(
+    (nextRate: number, showHud = false) => {
+      setPlaybackRate(nextRate);
+      saveLocalPlaybackPrefs({ playbackRate: nextRate });
+      if (videoRef.current) {
+        videoRef.current.playbackRate = nextRate;
+      }
+      if (showHud) {
+        flashHud(`Speed ${formatPlaybackSpeedLabel(nextRate)}`);
+      }
+    },
+    [flashHud],
+  );
 
   const toggleFullscreen = useCallback(() => {
     const el = stageRef.current;
@@ -815,9 +1107,10 @@ export function PlayerPage({
 
   const handlePlayNextEpisode = useCallback(() => {
     if (!nextEpisode || !onPlayItem) return;
+    flushDebouncedPrefs();
     sendStopOnce();
     onPlayItem(nextEpisode.id, false);
-  }, [nextEpisode, onPlayItem, sendStopOnce]);
+  }, [nextEpisode, onPlayItem, flushDebouncedPrefs, sendStopOnce]);
 
   const creditsMarker = session?.markers.find((m) => m.kind === 'credits');
   const upNextVisible = Boolean(
@@ -834,23 +1127,90 @@ export function PlayerPage({
       }),
   );
 
-  // Countdown timer for auto-playing the next episode once Up Next is visible.
+  // Reset Up Next countdown only when card hides or auto-play is disabled.
   useEffect(() => {
-    if (!upNextVisible || !prefs.auto_play_next) {
+    if (!upNextVisible || !autoPlayNext) {
       setUpNextCountdown(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
-      return undefined;
     }
+  }, [upNextVisible, autoPlayNext]);
+
+  // Tick Up Next countdown only while playing (or after video ended); pause cleanly when user pauses!
+  const upNextShouldTick = shouldTickUpNextCountdown({
+    visible: upNextVisible,
+    autoPlayNext,
+    paused,
+    ended,
+  });
+
+  useEffect(() => {
+    if (!upNextShouldTick) return undefined;
     const timer = window.setInterval(() => {
       setUpNextCountdown((prev) => (prev > 0 ? prev - 1 : 0));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [upNextVisible, prefs.auto_play_next]);
+  }, [upNextShouldTick]);
 
   useEffect(() => {
-    if (upNextVisible && prefs.auto_play_next && upNextCountdown === 0) {
+    if (upNextShouldTick && upNextCountdown === 0) {
       handlePlayNextEpisode();
     }
-  }, [upNextVisible, prefs.auto_play_next, upNextCountdown, handlePlayNextEpisode]);
+  }, [upNextShouldTick, upNextCountdown, handlePlayNextEpisode]);
+
+  const canAutoHide =
+    !paused &&
+    !loading &&
+    !error &&
+    scrubbingMs === null &&
+    !hoveringControls &&
+    !showSubTune &&
+    !showShortcuts &&
+    !showMobileSheet &&
+    !upNextVisible;
+
+  const canAutoHideRef = useRef(canAutoHide);
+  canAutoHideRef.current = canAutoHide;
+
+  const wakeChrome = useCallback(() => {
+    setChromeIdle(false);
+    if (idleTimerRef.current !== null) {
+      window.clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = null;
+    }
+    if (canAutoHideRef.current) {
+      idleTimerRef.current = window.setTimeout(() => {
+        idleTimerRef.current = null;
+        if (canAutoHideRef.current) {
+          setChromeIdle(true);
+        }
+      }, CHROME_AUTO_HIDE_MS);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!canAutoHide) {
+      setChromeIdle(false);
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current);
+        idleTimerRef.current = null;
+      }
+      return;
+    }
+    if (idleTimerRef.current !== null) {
+      window.clearTimeout(idleTimerRef.current);
+    }
+    idleTimerRef.current = window.setTimeout(() => {
+      idleTimerRef.current = null;
+      if (canAutoHideRef.current) {
+        setChromeIdle(true);
+      }
+    }, CHROME_AUTO_HIDE_MS);
+    return () => {
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current);
+        idleTimerRef.current = null;
+      }
+    };
+  }, [canAutoHide]);
 
   const sourceVideoMeta = useMemo(
     () => extractSourceVideoMeta(item, session?.asset_id),
@@ -900,6 +1260,9 @@ export function PlayerPage({
     (nextIdx: number) => {
       subPreferenceTouchedRef.current = true;
       setSelectedSubIdx(nextIdx);
+      if (nextIdx < 0) {
+        setShowSubTune(false);
+      }
       const subCaps = detectSubtitleCapabilities();
       const decision = resolveSubtitleSwitchAction({
         nextIdx,
@@ -924,19 +1287,24 @@ export function PlayerPage({
     const tracks = session?.subtitle_tracks;
     if (!tracks || tracks.length === 0) return;
     if (selectedSubIdx < 0) {
-      handleSubtitleChange(tracks[0]!.index);
+      const first = tracks[0]!;
+      handleSubtitleChange(first.index);
+      flashHud(`Subtitles: ${formatSubtitleLabel(first)}`, 'subtitles');
       return;
     }
     const curPos = tracks.findIndex((t) => t.index === selectedSubIdx);
     if (curPos < 0 || curPos === tracks.length - 1) {
       handleSubtitleChange(-1);
       onNotify('Subtitles Off');
+      flashHud('Subtitles Off', 'subtitles');
       return;
     }
     const next = tracks[curPos + 1]!;
     handleSubtitleChange(next.index);
-    onNotify(`Subtitles: ${formatSubtitleLabel(next)}`);
-  }, [session, selectedSubIdx, handleSubtitleChange, onNotify]);
+    const label = formatSubtitleLabel(next);
+    onNotify(`Subtitles: ${label}`);
+    flashHud(`Subtitles: ${label}`, 'subtitles');
+  }, [session, selectedSubIdx, handleSubtitleChange, onNotify, flashHud]);
 
   const handleQualityChange = useCallback(
     (nextId: string) => {
@@ -945,6 +1313,7 @@ export function PlayerPage({
 
       if (nextId === 'auto') {
         setSelectedQualityId('auto');
+        saveLocalPlaybackPrefs({ qualityCap: 'auto' });
         if (qualityCap !== null) {
           resumeTargetMsRef.current = latestPosMsRef.current;
           setQualityCap(null);
@@ -956,6 +1325,10 @@ export function PlayerPage({
         }
         onNotify('Quality: Auto');
         return;
+      }
+
+      if (opt.id.startsWith('rung:')) {
+        saveLocalPlaybackPrefs({ qualityCap: opt.id });
       }
 
       if (opt.hlsLevelIndex !== undefined && nativePlayerRef.current) {
@@ -980,22 +1353,104 @@ export function PlayerPage({
     [qualityOptions, qualityCap, onNotify],
   );
 
+  const activeMarker: MarkerDTO | undefined = session?.markers.find(
+    (m) =>
+      (m.kind === 'intro' || m.kind === 'recap' || m.kind === 'credits') &&
+      positionMs >= m.start_ms &&
+      positionMs < m.end_ms - 1000,
+  );
+
+  const triggerSkipActiveMarker = useCallback(() => {
+    if (!activeMarker) return;
+    seekToMs(activeMarker.end_ms);
+    const label = activeMarker.title || (activeMarker.kind === 'credits' ? 'Credits' : 'Intro');
+    flashHud(`Skipped ${label}`, 'skipForward');
+  }, [activeMarker, seekToMs, flashHud]);
+
+  // Honor user auto-skip Intro / Credits preferences at most once per marker interval.
+  useEffect(() => {
+    if (!activeMarker || loading || error) return;
+    const shouldSkipIntro = activeMarker.kind === 'intro' && prefs.auto_skip_intro;
+    const shouldSkipCredits =
+      activeMarker.kind === 'credits' && prefs.auto_skip_credits && !upNextVisible;
+    if (!shouldSkipIntro && !shouldSkipCredits) return;
+    const key = `${activeMarker.kind}:${activeMarker.start_ms}:${activeMarker.end_ms}`;
+    if (autoSkippedMarkersRef.current.has(key)) return;
+    autoSkippedMarkersRef.current.add(key);
+    seekToMs(activeMarker.end_ms);
+    onNotify(
+      `Auto-skipped ${activeMarker.title || (activeMarker.kind === 'credits' ? 'Credits' : 'Intro')}`,
+    );
+  }, [
+    activeMarker,
+    loading,
+    error,
+    prefs.auto_skip_intro,
+    prefs.auto_skip_credits,
+    upNextVisible,
+    seekToMs,
+    onNotify,
+  ]);
+
+  const effectiveDurationMs = Math.max(durationMs, session?.duration_ms ?? 0, 1);
+
   // Keyboard shortcuts while player is mounted.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.target as HTMLElement | null)?.closest('select,input,button')) return;
+      if (
+        shouldIgnorePlayerShortcut({
+          key: event.key,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          altKey: event.altKey,
+          target: event.target as HTMLElement | null,
+        })
+      ) {
+        return;
+      }
+
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (showShortcuts) {
+          setShowShortcuts(false);
+          return;
+        }
+        if (showSubTune) {
+          setShowSubTune(false);
+          return;
+        }
+        if (showMobileSheet) {
+          setShowMobileSheet(false);
+          return;
+        }
+        handleExit();
+        return;
+      }
+
+      wakeChrome();
+
+      const digitTarget = digitKeyToSeekMs(event.key, effectiveDurationMs);
+      if (digitTarget !== null) {
+        event.preventDefault();
+        seekToMs(digitTarget);
+        flashHud(`${Number.parseInt(event.key, 10) * 10}% · ${formatTimestampMs(digitTarget)}`);
+        return;
+      }
+
       switch (event.key) {
         case ' ':
         case 'k':
         case 'K':
           event.preventDefault();
-          togglePlayPause();
+          togglePlayPause(true);
           break;
         case '[':
           event.preventDefault();
           setSubtitleOffsetMs((prev) => {
             const next = Math.max(-30_000, prev - 100);
-            onNotify(`Subtitle timing: ${formatSubtitleOffsetMs(next)}`);
+            const label = formatSubtitleOffsetMs(next);
+            onNotify(`Subtitle timing: ${label}`);
+            flashHud(`Subtitles ${label}`, 'subtitles');
             return next;
           });
           break;
@@ -1003,24 +1458,44 @@ export function PlayerPage({
           event.preventDefault();
           setSubtitleOffsetMs((prev) => {
             const next = Math.min(30_000, prev + 100);
-            onNotify(`Subtitle timing: ${formatSubtitleOffsetMs(next)}`);
+            const label = formatSubtitleOffsetMs(next);
+            onNotify(`Subtitle timing: ${label}`);
+            flashHud(`Subtitles ${label}`, 'subtitles');
             return next;
           });
           break;
         case 'ArrowLeft':
+        case 'j':
+        case 'J':
           event.preventDefault();
-          seekByMs(-10_000);
+          seekByMs(-10_000, true);
           break;
         case 'ArrowRight':
+        case 'l':
+        case 'L':
           event.preventDefault();
-          seekByMs(10_000);
+          seekByMs(10_000, true);
+          break;
+        case 'ArrowUp':
+          event.preventDefault();
+          updateVolume((mutedRef.current ? 0 : volumeRef.current) + 0.05, true);
+          break;
+        case 'ArrowDown':
+          event.preventDefault();
+          updateVolume((mutedRef.current ? 0 : volumeRef.current) - 0.05, true);
+          break;
+        case '<':
+          event.preventDefault();
+          updatePlaybackRate(stepPlaybackSpeed(playbackRateRef.current, -1), true);
+          break;
+        case '>':
+          event.preventDefault();
+          updatePlaybackRate(stepPlaybackSpeed(playbackRateRef.current, 1), true);
           break;
         case 'm':
         case 'M':
-          if (videoRef.current) {
-            videoRef.current.muted = !videoRef.current.muted;
-            setMuted(videoRef.current.muted);
-          }
+          event.preventDefault();
+          toggleMute(true);
           break;
         case 'c':
         case 'C':
@@ -1029,16 +1504,79 @@ export function PlayerPage({
           break;
         case 'f':
         case 'F':
+          event.preventDefault();
           toggleFullscreen();
           break;
-        case 'Escape':
-          handleExit();
+        case 'p':
+        case 'P':
+          if (pipSupported) {
+            event.preventDefault();
+            togglePip();
+          }
+          break;
+        case 's':
+        case 'S':
+          if (activeMarker) {
+            event.preventDefault();
+            triggerSkipActiveMarker();
+          }
+          break;
+        case 'n':
+        case 'N':
+          if (nextEpisode && onPlayItem) {
+            event.preventDefault();
+            handlePlayNextEpisode();
+          }
+          break;
+        case '?':
+          event.preventDefault();
+          setShowShortcuts((v) => !v);
           break;
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [togglePlayPause, seekByMs, cycleSubtitles, toggleFullscreen, handleExit]);
+  }, [
+    showShortcuts,
+    showSubTune,
+    showMobileSheet,
+    handleExit,
+    wakeChrome,
+    effectiveDurationMs,
+    seekToMs,
+    flashHud,
+    togglePlayPause,
+    onNotify,
+    seekByMs,
+    updateVolume,
+    updatePlaybackRate,
+    toggleMute,
+    cycleSubtitles,
+    toggleFullscreen,
+    pipSupported,
+    togglePip,
+    activeMarker,
+    triggerSkipActiveMarker,
+    nextEpisode,
+    onPlayItem,
+    handlePlayNextEpisode,
+  ]);
+
+  // Close the Subtitle Sync popover when clicking elsewhere in the topbar or control bar
+  // (while keeping it open when clicking the video viewport so users can pause/resume while syncing).
+  useEffect(() => {
+    if (!showSubTune) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (subTuneAnchorRef.current?.contains(target)) return;
+      if (target.closest('.player-topbar, .player-controls')) {
+        setShowSubTune(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [showSubTune]);
 
   async function handleToggleWatched() {
     if (!item) return;
@@ -1080,37 +1618,81 @@ export function PlayerPage({
     setNegotiatedAudioIdx(nextIdx);
   }
 
-  const activeMarker: MarkerDTO | undefined = session?.markers.find(
-    (m) =>
-      (m.kind === 'intro' || m.kind === 'recap' || m.kind === 'credits') &&
-      positionMs >= m.start_ms &&
-      positionMs < m.end_ms - 1000,
-  );
+  const handleVideoClick = useCallback(
+    (event: ReactMouseEvent<HTMLVideoElement>) => {
+      const pointerType = lastPointerTypeRef.current;
 
-  // Honor user auto-skip Intro / Credits preferences at most once per marker interval.
-  useEffect(() => {
-    if (!activeMarker || loading || error) return;
-    const shouldSkipIntro = activeMarker.kind === 'intro' && prefs.auto_skip_intro;
-    const shouldSkipCredits =
-      activeMarker.kind === 'credits' && prefs.auto_skip_credits && !upNextVisible;
-    if (!shouldSkipIntro && !shouldSkipCredits) return;
-    const key = `${activeMarker.kind}:${activeMarker.start_ms}:${activeMarker.end_ms}`;
-    if (autoSkippedMarkersRef.current.has(key)) return;
-    autoSkippedMarkersRef.current.add(key);
-    seekToMs(activeMarker.end_ms);
-    onNotify(
-      `Auto-skipped ${activeMarker.title || (activeMarker.kind === 'credits' ? 'Credits' : 'Intro')}`,
-    );
-  }, [
-    activeMarker,
-    loading,
-    error,
-    prefs.auto_skip_intro,
-    prefs.auto_skip_credits,
-    upNextVisible,
-    seekToMs,
-    onNotify,
-  ]);
+      if (pointerType === 'touch') {
+        const rect = event.currentTarget.getBoundingClientRect();
+        const ratio = rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0.5;
+        const zone: 'left' | 'center' | 'right' =
+          ratio < 0.33 ? 'left' : ratio > 0.67 ? 'right' : 'center';
+        const now = Date.now();
+        const prev = lastTapRef.current;
+
+        if (prev && now - prev.time <= DOUBLE_TAP_WINDOW_MS && prev.zone === zone) {
+          lastTapRef.current = null;
+          if (tapTimerRef.current !== null) {
+            window.clearTimeout(tapTimerRef.current);
+            tapTimerRef.current = null;
+          }
+          if (zone === 'left') {
+            seekByMs(-10_000, true);
+          } else if (zone === 'right') {
+            seekByMs(10_000, true);
+          } else {
+            togglePlayPause(true);
+          }
+          return;
+        }
+
+        lastTapRef.current = { time: now, zone };
+        if (tapTimerRef.current !== null) {
+          window.clearTimeout(tapTimerRef.current);
+        }
+        tapTimerRef.current = window.setTimeout(() => {
+          tapTimerRef.current = null;
+          lastTapRef.current = null;
+          setChromeIdle((idle) => {
+            const nextIdle = !idle;
+            if (!nextIdle && canAutoHideRef.current) {
+              if (idleTimerRef.current !== null) {
+                window.clearTimeout(idleTimerRef.current);
+              }
+              idleTimerRef.current = window.setTimeout(() => {
+                idleTimerRef.current = null;
+                if (canAutoHideRef.current) {
+                  setChromeIdle(true);
+                }
+              }, CHROME_AUTO_HIDE_MS);
+            }
+            return nextIdle;
+          });
+        }, DOUBLE_TAP_WINDOW_MS);
+        return;
+      }
+
+      // Mouse / pen: single click toggles play/pause; double-click toggles fullscreen cleanly.
+      wakeChrome();
+      if (event.detail >= 2) {
+        if (clickTimerRef.current !== null) {
+          window.clearTimeout(clickTimerRef.current);
+          clickTimerRef.current = null;
+        }
+        toggleFullscreen();
+        return;
+      }
+
+      if (clickTimerRef.current !== null) {
+        window.clearTimeout(clickTimerRef.current);
+      }
+      clickTimerRef.current = window.setTimeout(() => {
+        clickTimerRef.current = null;
+        togglePlayPause(true);
+      }, DOUBLE_CLICK_DELAY_MS);
+    },
+    [seekByMs, togglePlayPause, toggleFullscreen, wakeChrome],
+  );
 
   const chapters = useMemo(
     () => extractChapterMarkers(session?.markers),
@@ -1121,8 +1703,6 @@ export function PlayerPage({
     () => findActiveChapter(chapters, positionMs),
     [chapters, positionMs],
   );
-
-  const effectiveDurationMs = Math.max(durationMs, session?.duration_ms ?? 0, 1);
 
   // Refresh active hover thumbnail once a lazy BIF fetch finishes.
   useEffect(() => {
@@ -1158,7 +1738,6 @@ export function PlayerPage({
   const scheduleBifPrefetch = useCallback(() => {
     if (!session || bifFetchKeyRef.current !== '') return;
     if (bifPrefetchTimerRef.current !== null) return;
-    // Defer slightly past initial frame decode so BIF never competes with init.mp4 + first chunk.
     bifPrefetchTimerRef.current = window.setTimeout(() => {
       bifPrefetchTimerRef.current = null;
       ensureBifLoaded();
@@ -1173,70 +1752,77 @@ export function PlayerPage({
     }
   }, [seekToMs]);
 
+  const handleInlineSubFontScale = (next: number) => {
+    setSubFontScale(next);
+    scheduleDebouncedPrefsPatch({ subtitle_font_scale: next });
+  };
+
+  const handleInlineSubBgOpacity = (next: number) => {
+    setSubBgOpacity(next);
+    scheduleDebouncedPrefsPatch({ subtitle_bg_opacity: next });
+  };
+
+  const handleInlineSubBottomOffset = (next: number) => {
+    setSubBottomOffset(next);
+    scheduleDebouncedPrefsPatch({ subtitle_bottom_offset: next });
+  };
+
+  const handleToggleAutoPlayNext = (next: boolean) => {
+    setAutoPlayNext(next);
+    if (onUpdatePrefs) {
+      void onUpdatePrefs({ auto_play_next: next }).catch(() => undefined);
+    }
+  };
+
   const displayedPositionMs = scrubbingMs ?? positionMs;
 
   const playerStageStyle = {
-    '--goby-sub-scale': String(prefs.subtitle_font_scale),
-    '--goby-sub-bg-alpha': String(prefs.subtitle_bg_opacity),
-    '--goby-sub-bottom': `${prefs.subtitle_bottom_offset}%`,
+    '--goby-sub-scale': String(subFontScale),
+    '--goby-sub-bg-alpha': String(subBgOpacity),
+    '--goby-sub-bottom': `${subBottomOffset}%`,
   } as CSSProperties;
 
+  const nextEpisodeThumbUrl = useMemo(() => {
+    const raw = nextEpisode?.backdrop_url || nextEpisode?.poster_url || '';
+    if (!raw) return '';
+    try {
+      return api.resolveMediaUrl(raw);
+    } catch {
+      return '';
+    }
+  }, [nextEpisode?.backdrop_url, nextEpisode?.poster_url]);
+
+  const isChromeHidden = canAutoHide && chromeIdle;
+  const upNextProgressPct = Math.max(
+    0,
+    Math.min(100, (upNextCountdown / DEFAULT_UP_NEXT_COUNTDOWN_SEC) * 100),
+  );
+
   return (
-    <div className="player-shell" ref={stageRef} style={playerStageStyle}>
-      <header className="player-topbar">
-        <div className="player-topbar__left">
-          <button type="button" className="btn btn--ghost" onClick={handleExit}>
-            <Icon name="back" size={18} />
-            <span>Back</span>
-          </button>
-          <div className="player-title">
-            <strong>{item?.title ?? `Item #${itemId}`}</strong>
-            {session && (
-              <span className="tier-pill">{formatTierLabel(session.tier)}</span>
-            )}
-            {session && activeHeightBadge && (
-              <span className="tier-pill tier-pill--muted" data-testid="active-quality-badge">
-                {activeHeightBadge}
-              </span>
-            )}
-            {session?.subtitle_delivery === 'burn_in' && (
-              <span className="tier-pill tier-pill--muted">Sub Burn-in</span>
-            )}
-          </div>
-        </div>
-
-        <div className="player-topbar__right">
-          {item && (
-            <>
-              <button
-                type="button"
-                className={`btn btn--ghost btn--icon ${item.user_state.watched ? 'is-active' : ''}`}
-                title={item.user_state.watched ? 'Watched' : 'Mark watched'}
-                aria-label="Toggle watched"
-                onClick={handleToggleWatched}
-              >
-                <Icon name="check" size={18} />
-              </button>
-              <button
-                type="button"
-                className={`btn btn--ghost btn--icon ${item.user_state.favorite ? 'is-active' : ''}`}
-                title={item.user_state.favorite ? 'Favorited' : 'Favorite'}
-                aria-label="Toggle favorite"
-                onClick={handleToggleFavorite}
-              >
-                <Icon name={item.user_state.favorite ? 'heartFilled' : 'heart'} size={18} />
-              </button>
-            </>
-          )}
-        </div>
-      </header>
-
+    <div
+      className={`player-shell ${isChromeHidden ? 'player-shell--idle' : ''}`}
+      ref={stageRef}
+      style={playerStageStyle}
+      onPointerMove={(e) => {
+        if (e.pointerType !== 'touch') {
+          wakeChrome();
+        }
+      }}
+      onPointerDown={(e) => {
+        if (e.pointerType !== 'touch') {
+          wakeChrome();
+        }
+      }}
+    >
       <div className="player-viewport">
         <video
           ref={videoRef}
           className="player-video"
           playsInline
-          onClick={togglePlayPause}
+          onPointerDown={(e) => {
+            lastPointerTypeRef.current = e.pointerType || 'mouse';
+          }}
+          onClick={handleVideoClick}
           onPlay={(e) => {
             setPaused(false);
             setEnded(false);
@@ -1325,6 +1911,18 @@ export function PlayerPage({
         <canvas ref={assCanvasRef} className="player-ass-canvas" aria-hidden="true" />
         <canvas ref={pgsCanvasRef} className="player-ass-canvas" aria-hidden="true" />
 
+        {hudFeedback && (
+          <div
+            key={hudFeedback.id}
+            className="player-hud-feedback"
+            role="status"
+            aria-live="polite"
+          >
+            {hudFeedback.icon && <Icon name={hudFeedback.icon} size={20} />}
+            <span>{hudFeedback.label}</span>
+          </div>
+        )}
+
         {loading && (
           <div className="player-overlay">
             <div className="spinner" aria-label="Loading stream" />
@@ -1359,7 +1957,10 @@ export function PlayerPage({
           <button
             type="button"
             className="skip-marker-btn"
-            onClick={() => seekToMs(activeMarker.end_ms)}
+            onClick={(e) => {
+              blurOnPointerClick(e);
+              triggerSkipActiveMarker();
+            }}
           >
             <Icon name="skipForward" size={16} />
             <span>
@@ -1370,39 +1971,400 @@ export function PlayerPage({
 
         {upNextVisible && nextEpisode && (
           <aside className="up-next-card" aria-label="Up Next">
-            <div className="up-next-card__kicker">
-              {prefs.auto_play_next ? `Up Next · Playing in ${upNextCountdown}s` : 'Up Next'}
-            </div>
-            <div className="up-next-card__title">
-              {formatEpisodeCode(nextEpisode.group_num, nextEpisode.item_num) ? (
-                <span className="up-next-card__code">
-                  {formatEpisodeCode(nextEpisode.group_num, nextEpisode.item_num)}
-                </span>
-              ) : null}
-              <strong>{nextEpisode.title}</strong>
-            </div>
-            <div className="up-next-card__actions">
-              <button
-                type="button"
-                className="btn btn--primary"
-                onClick={handlePlayNextEpisode}
-              >
-                <Icon name="play" size={16} />
-                <span>Play Next</span>
-              </button>
-              <button
-                type="button"
-                className="btn btn--ghost"
-                onClick={() => setUpNextDismissed(true)}
-              >
-                Cancel
-              </button>
+            {nextEpisodeThumbUrl && (
+              <div className="up-next-card__thumb">
+                <img src={nextEpisodeThumbUrl} alt="" />
+              </div>
+            )}
+            <div className="up-next-card__body">
+              <div className="up-next-card__kicker">
+                {autoPlayNext
+                  ? paused && !ended
+                    ? `Up Next · Paused (${upNextCountdown}s)`
+                    : `Up Next · Playing in ${upNextCountdown}s`
+                  : 'Up Next'}
+              </div>
+              <div className="up-next-card__title">
+                {formatEpisodeCode(nextEpisode.group_num, nextEpisode.item_num) ? (
+                  <span className="up-next-card__code">
+                    {formatEpisodeCode(nextEpisode.group_num, nextEpisode.item_num)}
+                  </span>
+                ) : null}
+                <strong>{nextEpisode.title}</strong>
+              </div>
+              {autoPlayNext && (
+                <div className="up-next-card__bar" aria-hidden="true">
+                  <span style={{ width: `${upNextProgressPct}%` }} />
+                </div>
+              )}
+              <div className="up-next-card__actions">
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={handlePlayNextEpisode}
+                >
+                  <Icon name="play" size={16} />
+                  <span>Play Next</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost"
+                  onClick={() => setUpNextDismissed(true)}
+                >
+                  Cancel
+                </button>
+              </div>
+              <label className="up-next-card__toggle">
+                <input
+                  type="checkbox"
+                  checked={autoPlayNext}
+                  onChange={(e) => handleToggleAutoPlayNext(e.target.checked)}
+                />
+                <span>Auto-play next</span>
+              </label>
             </div>
           </aside>
         )}
+
+        {showShortcuts && (
+          <div
+            className="player-modal-backdrop"
+            role="presentation"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                setShowShortcuts(false);
+              }
+            }}
+          >
+            <div
+              className="shortcuts-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Keyboard shortcuts"
+            >
+              <div className="shortcuts-modal__header">
+                <strong>Keyboard Shortcuts</strong>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--icon"
+                  aria-label="Close keyboard shortcuts"
+                  onClick={() => setShowShortcuts(false)}
+                >
+                  <Icon name="close" size={16} />
+                </button>
+              </div>
+              <ul className="shortcuts-modal__list">
+                {PLAYER_SHORTCUT_LEGEND.map((entry) => (
+                  <li key={entry.description} className="shortcuts-modal__row">
+                    <span>{entry.description}</span>
+                    <span className="shortcuts-modal__keys">
+                      {entry.keys.map((k) => (
+                        <kbd key={k}>{k}</kbd>
+                      ))}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+
+        {showMobileSheet && (
+          <div
+            className="player-modal-backdrop player-modal-backdrop--sheet"
+            role="presentation"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                setShowMobileSheet(false);
+              }
+            }}
+          >
+            <div
+              className="player-mobile-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Playback settings and tracks"
+            >
+              <div className="player-mobile-sheet__header">
+                <strong>Tracks &amp; Settings</strong>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--icon"
+                  aria-label="Close playback settings"
+                  onClick={() => setShowMobileSheet(false)}
+                >
+                  <Icon name="close" size={16} />
+                </button>
+              </div>
+
+              <div className="player-mobile-sheet__body">
+                {session && qualityOptions.length > 1 && (
+                  <label className="player-mobile-sheet__field">
+                    <span>Quality</span>
+                    <select
+                      value={activeQualityOptionId}
+                      onChange={(e) => handleQualityChange(e.target.value)}
+                    >
+                      {qualityOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {session && session.audio_tracks.length > 0 && (
+                  <label className="player-mobile-sheet__field">
+                    <span>Audio</span>
+                    <select
+                      value={selectedAudioIdx ?? session.selected_audio_idx}
+                      onChange={(e) => handleAudioChange(Number(e.target.value))}
+                    >
+                      {session.audio_tracks.map((track) => (
+                        <option key={track.index} value={track.index}>
+                          {[
+                            track.title || track.language?.toUpperCase() || `Track ${track.index}`,
+                            track.codec.toUpperCase(),
+                            track.channels ? `${track.channels}ch` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {session && session.subtitle_tracks.length > 0 && (
+                  <label className="player-mobile-sheet__field">
+                    <span>Subtitles</span>
+                    <select
+                      value={selectedSubIdx}
+                      onChange={(e) => handleSubtitleChange(Number(e.target.value))}
+                    >
+                      <option value={-1}>Subtitles Off</option>
+                      {session.subtitle_tracks.map((track) => (
+                        <option key={track.index} value={track.index}>
+                          {formatSubtitleLabel(track)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {session &&
+                  selectedSubIdx >= 0 &&
+                  session.subtitle_delivery !== 'burn_in' && (
+                    <div className="player-mobile-sheet__subtune">
+                      <div className="subtitle-tune-popover__header">
+                        <span>Subtitle Sync</span>
+                        <span className="subtitle-tune-popover__value">
+                          {formatSubtitleOffsetMs(subtitleOffsetMs)}
+                        </span>
+                      </div>
+                      <div className="subtitle-tune-popover__offsets">
+                        <button
+                          type="button"
+                          className="btn btn--ghost"
+                          onClick={() => setSubtitleOffsetMs((v) => Math.max(-30_000, v - 500))}
+                        >
+                          -500ms
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn--ghost"
+                          onClick={() => setSubtitleOffsetMs((v) => Math.max(-30_000, v - 100))}
+                        >
+                          -100ms
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn--ghost"
+                          onClick={() => setSubtitleOffsetMs(0)}
+                        >
+                          0ms
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn--ghost"
+                          onClick={() => setSubtitleOffsetMs((v) => Math.min(30_000, v + 100))}
+                        >
+                          +100ms
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn--ghost"
+                          onClick={() => setSubtitleOffsetMs((v) => Math.min(30_000, v + 500))}
+                        >
+                          +500ms
+                        </button>
+                      </div>
+                      {onUpdatePrefs && (
+                        <div className="subtitle-tune-popover__styles">
+                          <label className="subtitle-tune-popover__slider">
+                            <span>Size ({Math.round(subFontScale * 100)}%)</span>
+                            <input
+                              type="range"
+                              min={0.75}
+                              max={1.75}
+                              step={0.05}
+                              value={subFontScale}
+                              onChange={(e) => handleInlineSubFontScale(Number(e.target.value))}
+                            />
+                          </label>
+                          <label className="subtitle-tune-popover__slider">
+                            <span>Background ({Math.round(subBgOpacity * 100)}%)</span>
+                            <input
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.05}
+                              value={subBgOpacity}
+                              onChange={(e) => handleInlineSubBgOpacity(Number(e.target.value))}
+                            />
+                          </label>
+                          <label className="subtitle-tune-popover__slider">
+                            <span>Bottom Offset ({subBottomOffset}%)</span>
+                            <input
+                              type="range"
+                              min={0}
+                              max={16}
+                              step={1}
+                              value={subBottomOffset}
+                              onChange={(e) => handleInlineSubBottomOffset(Number(e.target.value))}
+                            />
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                <label className="player-mobile-sheet__field">
+                  <span>Playback Speed</span>
+                  <select
+                    value={playbackRate}
+                    onChange={(e) => updatePlaybackRate(Number(e.target.value), true)}
+                  >
+                    {PLAYBACK_SPEED_OPTIONS.map((rate) => (
+                      <option key={rate} value={rate}>
+                        {formatPlaybackSpeedLabel(rate)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {chapters.length > 0 && (
+                  <label className="player-mobile-sheet__field">
+                    <span>Chapters</span>
+                    <select
+                      value={activeChapter ? activeChapter.start_ms : chapters[0]!.start_ms}
+                      onChange={(e) => {
+                        seekToMs(Number(e.target.value));
+                        setShowMobileSheet(false);
+                      }}
+                    >
+                      {chapters.map((ch, idx) => (
+                        <option key={`${ch.start_ms}-${idx}`} value={ch.start_ms}>
+                          {`${formatTimestampMs(ch.start_ms)} · ${ch.title || `Chapter ${idx + 1}`}`}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
-      <footer className="player-controls">
+      <header
+        className="player-topbar"
+        onPointerEnter={() => setHoveringControls(true)}
+        onPointerLeave={() => setHoveringControls(false)}
+        onFocus={wakeChrome}
+      >
+        <div className="player-topbar__left">
+          <button
+            type="button"
+            className="btn btn--ghost"
+            onClick={(e) => {
+              blurOnPointerClick(e);
+              handleExit();
+            }}
+          >
+            <Icon name="back" size={18} />
+            <span>Back</span>
+          </button>
+          <div className="player-title">
+            <strong>{item?.title ?? `Item #${itemId}`}</strong>
+            {session && <span className="tier-pill">{formatTierLabel(session.tier)}</span>}
+            {session && activeHeightBadge && (
+              <span className="tier-pill tier-pill--muted" data-testid="active-quality-badge">
+                {activeHeightBadge}
+              </span>
+            )}
+            {session?.subtitle_delivery === 'burn_in' && (
+              <span className="tier-pill tier-pill--muted">Sub Burn-in</span>
+            )}
+          </div>
+        </div>
+
+        <div className="player-topbar__right">
+          <button
+            type="button"
+            className={`btn btn--ghost btn--icon player-shortcuts-btn ${
+              showShortcuts ? 'is-active' : ''
+            }`}
+            title="Keyboard shortcuts (?)"
+            aria-label="Keyboard shortcuts"
+            aria-expanded={showShortcuts}
+            onClick={(e) => {
+              blurOnPointerClick(e);
+              setShowShortcuts((v) => !v);
+            }}
+          >
+            <Icon name="keyboard" size={18} />
+          </button>
+          {item && (
+            <>
+              <button
+                type="button"
+                className={`btn btn--ghost btn--icon ${item.user_state.watched ? 'is-active' : ''}`}
+                title={item.user_state.watched ? 'Watched' : 'Mark watched'}
+                aria-label="Toggle watched"
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  void handleToggleWatched();
+                }}
+              >
+                <Icon name="check" size={18} />
+              </button>
+              <button
+                type="button"
+                className={`btn btn--ghost btn--icon ${
+                  item.user_state.favorite ? 'is-active' : ''
+                }`}
+                title={item.user_state.favorite ? 'Favorited' : 'Favorite'}
+                aria-label="Toggle favorite"
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  void handleToggleFavorite();
+                }}
+              >
+                <Icon name={item.user_state.favorite ? 'heartFilled' : 'heart'} size={18} />
+              </button>
+            </>
+          )}
+        </div>
+      </header>
+
+      <footer
+        className="player-controls"
+        onPointerEnter={() => setHoveringControls(true)}
+        onPointerLeave={() => setHoveringControls(false)}
+        onFocus={wakeChrome}
+      >
         <div className="player-scrubber">
           <span className="player-time">{formatTimestampMs(displayedPositionMs)}</span>
           <div
@@ -1435,9 +2397,7 @@ export function PlayerPage({
                     {formatTimestampMs(scrubPreview.ms)}
                   </span>
                   {scrubPreview.chapterTitle && (
-                    <span className="scrub-preview__chapter">
-                      {scrubPreview.chapterTitle}
-                    </span>
+                    <span className="scrub-preview__chapter">{scrubPreview.chapterTitle}</span>
                   )}
                 </div>
               </div>
@@ -1504,7 +2464,9 @@ export function PlayerPage({
               }}
             />
           </div>
-          <span className="player-time">{formatTimestampMs(durationMs || session?.duration_ms)}</span>
+          <span className="player-time">
+            {formatTimestampMs(durationMs || session?.duration_ms)}
+          </span>
         </div>
 
         <div className="player-bar">
@@ -1513,7 +2475,10 @@ export function PlayerPage({
               type="button"
               className="btn btn--primary btn--icon"
               aria-label={paused ? 'Play' : 'Pause'}
-              onClick={togglePlayPause}
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                togglePlayPause(false);
+              }}
             >
               <Icon name={paused ? 'play' : 'pause'} size={18} />
             </button>
@@ -1521,14 +2486,20 @@ export function PlayerPage({
             <button
               type="button"
               className="btn btn--ghost"
-              onClick={() => seekByMs(-10_000)}
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                seekByMs(-10_000, true);
+              }}
             >
               -10s
             </button>
             <button
               type="button"
               className="btn btn--ghost"
-              onClick={() => seekByMs(10_000)}
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                seekByMs(10_000, true);
+              }}
             >
               +10s
             </button>
@@ -1537,10 +2508,9 @@ export function PlayerPage({
               type="button"
               className="btn btn--ghost btn--icon"
               aria-label={muted ? 'Unmute' : 'Mute'}
-              onClick={() => {
-                if (!videoRef.current) return;
-                videoRef.current.muted = !videoRef.current.muted;
-                setMuted(videoRef.current.muted);
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                toggleMute(false);
               }}
             >
               <Icon name={muted || volume === 0 ? 'mute' : 'volume'} size={18} />
@@ -1554,231 +2524,271 @@ export function PlayerPage({
               step={0.05}
               value={muted ? 0 : volume}
               aria-label="Volume"
-              onChange={(e) => {
-                const next = Number(e.target.value);
-                setVolume(next);
-                if (videoRef.current) {
-                  videoRef.current.volume = next;
-                  videoRef.current.muted = next === 0;
-                  setMuted(next === 0);
-                }
-              }}
+              onChange={(e) => updateVolume(Number(e.target.value), false)}
             />
           </div>
 
           <div className="player-bar__group">
-            {chapters.length > 0 && (
-              <label className="track-picker" data-testid="chapter-picker">
-                <Icon name="collections" size={16} />
-                <select
-                  aria-label="Chapters"
-                  value={activeChapter ? activeChapter.start_ms : chapters[0]!.start_ms}
-                  onChange={(e) => seekToMs(Number(e.target.value))}
-                >
-                  {chapters.map((ch, idx) => (
-                    <option key={`${ch.start_ms}-${idx}`} value={ch.start_ms}>
-                      {`${formatTimestampMs(ch.start_ms)} · ${ch.title || `Chapter ${idx + 1}`}`}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-
-            {session && qualityOptions.length > 1 && (
-              <label className="track-picker">
-                <Icon name="quality" size={16} />
-                <select
-                  aria-label="Video quality"
-                  value={activeQualityOptionId}
-                  onChange={(e) => handleQualityChange(e.target.value)}
-                >
-                  {qualityOptions.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-
-            {session && session.audio_tracks.length > 0 && (
-              <label className="track-picker">
-                <Icon name="audio" size={16} />
-                <select
-                  aria-label="Audio track"
-                  value={selectedAudioIdx ?? session.selected_audio_idx}
-                  onChange={(e) => handleAudioChange(Number(e.target.value))}
-                >
-                  {session.audio_tracks.map((track) => (
-                    <option key={track.index} value={track.index}>
-                      {[
-                        track.title || track.language?.toUpperCase() || `Track ${track.index}`,
-                        track.codec.toUpperCase(),
-                        track.channels ? `${track.channels}ch` : '',
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-
-            {session && session.subtitle_tracks.length > 0 && (
-              <>
-                <label className="track-picker">
-                  <Icon name="subtitles" size={16} />
+            <div className="player-bar__secondary">
+              {chapters.length > 0 && (
+                <label className="track-picker" data-testid="chapter-picker">
+                  <Icon name="collections" size={16} />
                   <select
-                    aria-label="Subtitle track"
-                    value={selectedSubIdx}
-                    onChange={(e) => handleSubtitleChange(Number(e.target.value))}
+                    aria-label="Chapters"
+                    value={activeChapter ? activeChapter.start_ms : chapters[0]!.start_ms}
+                    onChange={(e) => seekToMs(Number(e.target.value))}
                   >
-                    <option value={-1}>Subtitles Off</option>
-                    {session.subtitle_tracks.map((track) => (
-                      <option key={track.index} value={track.index}>
-                        {formatSubtitleLabel(track)}
+                    {chapters.map((ch, idx) => (
+                      <option key={`${ch.start_ms}-${idx}`} value={ch.start_ms}>
+                        {`${formatTimestampMs(ch.start_ms)} · ${ch.title || `Chapter ${idx + 1}`}`}
                       </option>
                     ))}
                   </select>
                 </label>
+              )}
 
-                {selectedSubIdx >= 0 && session.subtitle_delivery !== 'burn_in' && (
-                  <div className="subtitle-tune-anchor">
-                    <button
-                      type="button"
-                      className={`btn btn--ghost subtitle-tune-trigger ${
-                        showSubTune || subtitleOffsetMs !== 0 ? 'is-active' : ''
-                      }`}
-                      aria-label="Subtitle timing and style"
-                      aria-expanded={showSubTune}
-                      title="Subtitle timing offset ([ / ]) and style"
-                      onClick={() => setShowSubTune((v) => !v)}
+              {session && qualityOptions.length > 1 && (
+                <label className="track-picker">
+                  <Icon name="quality" size={16} />
+                  <select
+                    aria-label="Video quality"
+                    value={activeQualityOptionId}
+                    onChange={(e) => handleQualityChange(e.target.value)}
+                  >
+                    {qualityOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              {session && session.audio_tracks.length > 0 && (
+                <label className="track-picker">
+                  <Icon name="audio" size={16} />
+                  <select
+                    aria-label="Audio track"
+                    value={selectedAudioIdx ?? session.selected_audio_idx}
+                    onChange={(e) => handleAudioChange(Number(e.target.value))}
+                  >
+                    {session.audio_tracks.map((track) => (
+                      <option key={track.index} value={track.index}>
+                        {[
+                          track.title || track.language?.toUpperCase() || `Track ${track.index}`,
+                          track.codec.toUpperCase(),
+                          track.channels ? `${track.channels}ch` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              {session && session.subtitle_tracks.length > 0 && (
+                <>
+                  <label className="track-picker">
+                    <Icon name="subtitles" size={16} />
+                    <select
+                      aria-label="Subtitle track"
+                      value={selectedSubIdx}
+                      onChange={(e) => handleSubtitleChange(Number(e.target.value))}
                     >
-                      <span>{subtitleOffsetMs === 0 ? 'Sync' : formatSubtitleOffsetMs(subtitleOffsetMs)}</span>
-                    </button>
+                      <option value={-1}>Subtitles Off</option>
+                      {session.subtitle_tracks.map((track) => (
+                        <option key={track.index} value={track.index}>
+                          {formatSubtitleLabel(track)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
 
-                    {showSubTune && (
-                      <div
-                        className="subtitle-tune-popover"
-                        role="dialog"
-                        aria-label="Subtitle timing and style controls"
+                  {selectedSubIdx >= 0 && session.subtitle_delivery !== 'burn_in' && (
+                    <div className="subtitle-tune-anchor" ref={subTuneAnchorRef}>
+                      <button
+                        type="button"
+                        className={`btn btn--ghost subtitle-tune-trigger ${
+                          showSubTune || subtitleOffsetMs !== 0 ? 'is-active' : ''
+                        }`}
+                        aria-label="Subtitle timing and style"
+                        aria-expanded={showSubTune}
+                        title="Subtitle timing offset ([ / ]) and style"
+                        onClick={(e) => {
+                          blurOnPointerClick(e);
+                          setShowSubTune((v) => !v);
+                        }}
                       >
-                        <div className="subtitle-tune-popover__header">
-                          <strong>Subtitle Sync</strong>
-                          <span className="subtitle-tune-popover__value">
-                            {formatSubtitleOffsetMs(subtitleOffsetMs)}
-                          </span>
-                        </div>
-                        <div className="subtitle-tune-popover__offsets">
-                          <button
-                            type="button"
-                            className="btn btn--ghost"
-                            onClick={() => setSubtitleOffsetMs((v) => Math.max(-30_000, v - 500))}
-                          >
-                            -500ms
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn--ghost"
-                            onClick={() => setSubtitleOffsetMs((v) => Math.max(-30_000, v - 100))}
-                          >
-                            -100ms
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn--ghost"
-                            onClick={() => setSubtitleOffsetMs(0)}
-                          >
-                            0ms
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn--ghost"
-                            onClick={() => setSubtitleOffsetMs((v) => Math.min(30_000, v + 100))}
-                          >
-                            +100ms
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn--ghost"
-                            onClick={() => setSubtitleOffsetMs((v) => Math.min(30_000, v + 500))}
-                          >
-                            +500ms
-                          </button>
-                        </div>
+                        <span>
+                          {subtitleOffsetMs === 0
+                            ? 'Sync'
+                            : formatSubtitleOffsetMs(subtitleOffsetMs)}
+                        </span>
+                      </button>
 
-                        {onUpdatePrefs && (
-                          <div className="subtitle-tune-popover__styles">
-                            <label className="subtitle-tune-popover__slider">
-                              <span>Size ({Math.round(prefs.subtitle_font_scale * 100)}%)</span>
-                              <input
-                                type="range"
-                                aria-label="Inline subtitle font size"
-                                min={0.75}
-                                max={1.75}
-                                step={0.05}
-                                value={prefs.subtitle_font_scale}
-                                onChange={(e) => {
-                                  void onUpdatePrefs({
-                                    subtitle_font_scale: Number(e.target.value),
-                                  }).catch(() => undefined);
-                                }}
-                              />
-                            </label>
-                            <label className="subtitle-tune-popover__slider">
-                              <span>
-                                Background ({Math.round(prefs.subtitle_bg_opacity * 100)}%)
+                      {showSubTune && (
+                        <div
+                          className="subtitle-tune-popover"
+                          role="dialog"
+                          aria-label="Subtitle timing and style controls"
+                        >
+                          <div className="subtitle-tune-popover__header">
+                            <strong>Subtitle Sync</strong>
+                            <div className="subtitle-tune-popover__header-right">
+                              <span className="subtitle-tune-popover__value">
+                                {formatSubtitleOffsetMs(subtitleOffsetMs)}
                               </span>
-                              <input
-                                type="range"
-                                aria-label="Inline subtitle background opacity"
-                                min={0}
-                                max={1}
-                                step={0.05}
-                                value={prefs.subtitle_bg_opacity}
-                                onChange={(e) => {
-                                  void onUpdatePrefs({
-                                    subtitle_bg_opacity: Number(e.target.value),
-                                  }).catch(() => undefined);
-                                }}
-                              />
-                            </label>
+                              <button
+                                type="button"
+                                className="btn btn--ghost subtitle-tune-popover__close"
+                                aria-label="Close subtitle controls"
+                                onClick={() => setShowSubTune(false)}
+                              >
+                                <Icon name="close" size={14} />
+                              </button>
+                            </div>
                           </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </>
-            )}
+                          <div className="subtitle-tune-popover__offsets">
+                            <button
+                              type="button"
+                              className="btn btn--ghost"
+                              onClick={() =>
+                                setSubtitleOffsetMs((v) => Math.max(-30_000, v - 500))
+                              }
+                            >
+                              -500ms
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn--ghost"
+                              onClick={() =>
+                                setSubtitleOffsetMs((v) => Math.max(-30_000, v - 100))
+                              }
+                            >
+                              -100ms
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn--ghost"
+                              onClick={() => setSubtitleOffsetMs(0)}
+                            >
+                              0ms
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn--ghost"
+                              onClick={() =>
+                                setSubtitleOffsetMs((v) => Math.min(30_000, v + 100))
+                              }
+                            >
+                              +100ms
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn--ghost"
+                              onClick={() =>
+                                setSubtitleOffsetMs((v) => Math.min(30_000, v + 500))
+                              }
+                            >
+                              +500ms
+                            </button>
+                          </div>
 
-            <label className="track-picker">
-              <select
-                aria-label="Playback speed"
-                value={playbackRate}
-                onChange={(e) => {
-                  const nextRate = Number(e.target.value);
-                  setPlaybackRate(nextRate);
-                  if (videoRef.current) {
-                    videoRef.current.playbackRate = nextRate;
-                  }
-                }}
-              >
-                {PLAYBACK_SPEED_OPTIONS.map((rate) => (
-                  <option key={rate} value={rate}>
-                    {formatPlaybackSpeedLabel(rate)}
-                  </option>
-                ))}
-              </select>
-            </label>
+                          {onUpdatePrefs && (
+                            <div className="subtitle-tune-popover__styles">
+                              <label className="subtitle-tune-popover__slider">
+                                <span>Size ({Math.round(subFontScale * 100)}%)</span>
+                                <input
+                                  type="range"
+                                  aria-label="Inline subtitle font size"
+                                  min={0.75}
+                                  max={1.75}
+                                  step={0.05}
+                                  value={subFontScale}
+                                  onChange={(e) =>
+                                    handleInlineSubFontScale(Number(e.target.value))
+                                  }
+                                />
+                              </label>
+                              <label className="subtitle-tune-popover__slider">
+                                <span>Background ({Math.round(subBgOpacity * 100)}%)</span>
+                                <input
+                                  type="range"
+                                  aria-label="Inline subtitle background opacity"
+                                  min={0}
+                                  max={1}
+                                  step={0.05}
+                                  value={subBgOpacity}
+                                  onChange={(e) =>
+                                    handleInlineSubBgOpacity(Number(e.target.value))
+                                  }
+                                />
+                              </label>
+                              <label className="subtitle-tune-popover__slider">
+                                <span>Bottom Offset ({subBottomOffset}%)</span>
+                                <input
+                                  type="range"
+                                  aria-label="Inline subtitle bottom offset"
+                                  min={0}
+                                  max={16}
+                                  step={1}
+                                  value={subBottomOffset}
+                                  onChange={(e) =>
+                                    handleInlineSubBottomOffset(Number(e.target.value))
+                                  }
+                                />
+                              </label>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+
+              <label className="track-picker">
+                <select
+                  aria-label="Playback speed"
+                  value={playbackRate}
+                  onChange={(e) => updatePlaybackRate(Number(e.target.value), true)}
+                >
+                  {PLAYBACK_SPEED_OPTIONS.map((rate) => (
+                    <option key={rate} value={rate}>
+                      {formatPlaybackSpeedLabel(rate)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <button
+              type="button"
+              className={`btn btn--ghost btn--icon player-mobile-sheet-btn ${
+                showMobileSheet ? 'is-active' : ''
+              }`}
+              aria-label="Playback settings and tracks"
+              aria-expanded={showMobileSheet}
+              title="Tracks & Settings"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                setShowMobileSheet((v) => !v);
+              }}
+            >
+              <Icon name="settings" size={18} />
+            </button>
 
             {pipSupported && (
               <button
                 type="button"
                 className={`btn btn--ghost btn--icon ${isPip ? 'is-active' : ''}`}
                 aria-label={isPip ? 'Exit picture-in-picture' : 'Picture-in-picture'}
-                title="Picture-in-Picture"
-                onClick={togglePip}
+                title="Picture-in-Picture (P)"
+                onClick={(e) => {
+                  blurOnPointerClick(e);
+                  togglePip();
+                }}
               >
                 <Icon name="pip" size={18} />
               </button>
@@ -1788,7 +2798,11 @@ export function PlayerPage({
               type="button"
               className="btn btn--ghost btn--icon"
               aria-label="Toggle fullscreen"
-              onClick={toggleFullscreen}
+              title="Fullscreen (F)"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                toggleFullscreen();
+              }}
             >
               <Icon name="fullscreen" size={18} />
             </button>

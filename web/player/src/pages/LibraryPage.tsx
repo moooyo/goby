@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   api,
   type ItemKind,
@@ -6,17 +6,20 @@ import {
   type LibraryView,
   type SortField,
 } from '../lib/api.ts';
+import {
+  parseLibraryQuery,
+  serializeLibraryQuery,
+  type LibraryCodecFilter,
+  type LibraryDecadeFilter,
+  type LibraryResolutionFilter,
+  type LibraryStatusFilter,
+} from '../lib/routeQuery.ts';
 import { MediaCard } from '../components/MediaCard';
 
 const PAGE_SIZE = 48;
 const TEXT_FILTER_DEBOUNCE_MS = 250;
 
-type StatusFilter = '' | 'unwatched' | 'watched';
-type ResolutionFilter = '' | '2160' | '1080' | '720';
-type CodecFilter = '' | 'hevc' | 'h264' | 'av1';
-type DecadeFilter = '' | '2020s' | '2010s' | '2000s' | '1990s' | 'classic';
-
-function resolveDecadeRange(decade: DecadeFilter): { year_min?: number; year_max?: number } {
+function resolveDecadeRange(decade: LibraryDecadeFilter): { year_min?: number; year_max?: number } {
   switch (decade) {
     case '2020s':
       return { year_min: 2020, year_max: 2029 };
@@ -36,7 +39,9 @@ function resolveDecadeRange(decade: DecadeFilter): { year_min?: number; year_max
 interface LibraryPageProps {
   libraryId: number;
   library?: LibraryView;
+  routeQuery?: string;
   revision: number;
+  onQueryChange?: (libraryId: number, query: string) => void;
   onOpenItem: (item: ItemSummary) => void;
   onPlayItem: (item: ItemSummary, restart?: boolean) => void;
 }
@@ -44,41 +49,87 @@ interface LibraryPageProps {
 export function LibraryPage({
   libraryId,
   library,
+  routeQuery,
   revision,
+  onQueryChange,
   onOpenItem,
   onPlayItem,
 }: LibraryPageProps) {
-  const [sortBy, setSortBy] = useState<SortField>('sort_title');
-  const [desc, setDesc] = useState(false);
-  const [kindFilter, setKindFilter] = useState<ItemKind | ''>('');
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('');
-  const [favoriteOnly, setFavoriteOnly] = useState(false);
-  const [minHeightFilter, setMinHeightFilter] = useState<ResolutionFilter>('');
-  const [codecFilter, setCodecFilter] = useState<CodecFilter>('');
-  const [decadeFilter, setDecadeFilter] = useState<DecadeFilter>('');
-  const [genreInput, setGenreInput] = useState('');
-  const [genreFilter, setGenreFilter] = useState('');
-  const [tagInput, setTagInput] = useState('');
-  const [tagFilter, setTagFilter] = useState('');
-  const [offset, setOffset] = useState(0);
+  const initial = parseLibraryQuery(routeQuery);
+  const [sortBy, setSortBy] = useState<SortField>(initial.sortBy);
+  const [desc, setDesc] = useState(initial.desc);
+  const [kindFilter, setKindFilter] = useState<ItemKind | ''>(initial.kind);
+  const [statusFilter, setStatusFilter] = useState<LibraryStatusFilter>(initial.status);
+  const [favoriteOnly, setFavoriteOnly] = useState(initial.favoriteOnly);
+  const [minHeightFilter, setMinHeightFilter] = useState<LibraryResolutionFilter>(initial.minHeight);
+  const [codecFilter, setCodecFilter] = useState<LibraryCodecFilter>(initial.codec);
+  const [decadeFilter, setDecadeFilter] = useState<LibraryDecadeFilter>(initial.decade);
+  const [genreInput, setGenreInput] = useState(initial.genre);
+  const [genreFilter, setGenreFilter] = useState(initial.genre);
+  const [tagInput, setTagInput] = useState(initial.tag);
+  const [tagFilter, setTagFilter] = useState(initial.tag);
+  const [offset, setOffset] = useState((initial.page - 1) * PAGE_SIZE);
   const [items, setItems] = useState<ItemSummary[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [retryNonce, setRetryNonce] = useState(0);
 
+  const hydratedKeyRef = useRef<string>(`${libraryId}?${routeQuery ?? ''}`);
+
+  // Re-hydrate filter/sort/page state when switching libraries or navigating via Back/Forward.
   useEffect(() => {
-    setOffset(0);
-    setKindFilter('');
-    setStatusFilter('');
-    setFavoriteOnly(false);
-    setMinHeightFilter('');
-    setCodecFilter('');
-    setDecadeFilter('');
-    setGenreInput('');
-    setGenreFilter('');
-    setTagInput('');
-    setTagFilter('');
-  }, [libraryId]);
+    const nextKey = `${libraryId}?${routeQuery ?? ''}`;
+    if (hydratedKeyRef.current === nextKey) return;
+    hydratedKeyRef.current = nextKey;
+    const parsed = parseLibraryQuery(routeQuery);
+    setSortBy(parsed.sortBy);
+    setDesc(parsed.desc);
+    setKindFilter(parsed.kind);
+    setStatusFilter(parsed.status);
+    setFavoriteOnly(parsed.favoriteOnly);
+    setMinHeightFilter(parsed.minHeight);
+    setCodecFilter(parsed.codec);
+    setDecadeFilter(parsed.decade);
+    setGenreInput(parsed.genre);
+    setGenreFilter(parsed.genre);
+    setTagInput(parsed.tag);
+    setTagFilter(parsed.tag);
+    setOffset((parsed.page - 1) * PAGE_SIZE);
+  }, [libraryId, routeQuery]);
+
+  // Persist active library filters/sort/page to URL hash query params.
+  useEffect(() => {
+    const nextQuery = serializeLibraryQuery({
+      kind: kindFilter,
+      sortBy,
+      desc,
+      status: statusFilter,
+      favoriteOnly,
+      minHeight: minHeightFilter,
+      codec: codecFilter,
+      decade: decadeFilter,
+      genre: genreFilter,
+      tag: tagFilter,
+      page: Math.floor(offset / PAGE_SIZE) + 1,
+    });
+    hydratedKeyRef.current = `${libraryId}?${nextQuery}`;
+    onQueryChange?.(libraryId, nextQuery);
+  }, [
+    libraryId,
+    kindFilter,
+    sortBy,
+    desc,
+    statusFilter,
+    favoriteOnly,
+    minHeightFilter,
+    codecFilter,
+    decadeFilter,
+    genreFilter,
+    tagFilter,
+    offset,
+    onQueryChange,
+  ]);
 
   useEffect(() => {
     const trimmed = genreInput.trim();
@@ -156,6 +207,7 @@ export function LibraryPage({
     tagFilter,
     offset,
     revision,
+    retryNonce,
   ]);
 
   const commitGenre = () => {
@@ -263,7 +315,7 @@ export function LibraryPage({
             aria-label="Status filter"
             value={statusFilter}
             onChange={(e) => {
-              setStatusFilter(e.target.value as StatusFilter);
+              setStatusFilter(e.target.value as LibraryStatusFilter);
               setOffset(0);
             }}
           >
@@ -291,7 +343,7 @@ export function LibraryPage({
             aria-label="Resolution filter"
             value={minHeightFilter}
             onChange={(e) => {
-              setMinHeightFilter(e.target.value as ResolutionFilter);
+              setMinHeightFilter(e.target.value as LibraryResolutionFilter);
               setOffset(0);
             }}
           >
@@ -308,7 +360,7 @@ export function LibraryPage({
             aria-label="Video codec filter"
             value={codecFilter}
             onChange={(e) => {
-              setCodecFilter(e.target.value as CodecFilter);
+              setCodecFilter(e.target.value as LibraryCodecFilter);
               setOffset(0);
             }}
           >
@@ -325,7 +377,7 @@ export function LibraryPage({
             aria-label="Year range filter"
             value={decadeFilter}
             onChange={(e) => {
-              setDecadeFilter(e.target.value as DecadeFilter);
+              setDecadeFilter(e.target.value as LibraryDecadeFilter);
               setOffset(0);
             }}
           >
@@ -393,23 +445,37 @@ export function LibraryPage({
       </section>
 
       {error && (
-        <p className="alert alert--error" role="alert">
-          {error}
-        </p>
+        <div className="inline-error-bar">
+          <p className="alert alert--error" role="alert">
+            {error}
+          </p>
+          <button
+            type="button"
+            className="btn btn--primary"
+            onClick={() => setRetryNonce((n) => n + 1)}
+          >
+            Retry
+          </button>
+        </div>
       )}
 
       {loading && items.length === 0 ? (
-        <section className="page-state">
-          <div className="spinner" aria-label="Loading" />
-          <p>Loading library…</p>
-        </section>
-      ) : items.length === 0 ? (
+        <div className="media-grid" aria-busy="true" aria-label="Loading library">
+          {Array.from({ length: 18 }, (_, i) => (
+            <div key={i} className="media-card">
+              <div className="skeleton-block skeleton-art--poster" />
+              <div className="skeleton-block skeleton-line" />
+              <div className="skeleton-block skeleton-line skeleton-line--short" />
+            </div>
+          ))}
+        </div>
+      ) : error && items.length === 0 ? null : items.length === 0 ? (
         <section className="page-state">
           <p>No items match the current filter.</p>
         </section>
       ) : (
         <>
-          <div className="media-grid">
+          <div className={`media-grid ${loading ? 'media-grid--loading' : ''}`} aria-busy={loading}>
             {items.map((item) => (
               <MediaCard
                 key={item.id}
@@ -427,7 +493,10 @@ export function LibraryPage({
                 type="button"
                 className="btn btn--ghost"
                 disabled={offset === 0 || loading}
-                onClick={() => setOffset((v) => Math.max(0, v - PAGE_SIZE))}
+                onClick={() => {
+                  setOffset((v) => Math.max(0, v - PAGE_SIZE));
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
               >
                 Previous
               </button>
@@ -438,7 +507,10 @@ export function LibraryPage({
                 type="button"
                 className="btn btn--ghost"
                 disabled={offset + PAGE_SIZE >= total || loading}
-                onClick={() => setOffset((v) => v + PAGE_SIZE)}
+                onClick={() => {
+                  setOffset((v) => v + PAGE_SIZE);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
               >
                 Next
               </button>

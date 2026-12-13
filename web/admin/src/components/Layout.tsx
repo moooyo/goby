@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import gobyIcon from '../assets/goby.svg';
 import type { AdminUser, HealthResponse } from '../api/adminClient';
@@ -23,7 +24,7 @@ const NAV_ITEMS: ReadonlyArray<{ id: AdminSection; label: string; hint: string }
   { id: 'users', label: 'Users & RBAC', hint: 'Policies & sessions' },
   { id: 'libraries', label: 'Libraries', hint: 'Distributed scan jobs' },
   { id: 'metadata', label: 'Metadata', hint: 'goby.meta.v1 & codecs' },
-  { id: 'playback', label: 'Active Playback', hint: 'Live read-only streams' },
+  { id: 'playback', label: 'Active Playback', hint: 'Live streams & diagnostics' },
   { id: 'workers', label: 'Compute Workers', hint: 'Hardware fleet & drain' },
 ];
 
@@ -38,9 +39,70 @@ export function Layout({
   onLogout,
   children,
 }: LayoutProps) {
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  useEffect(() => {
+    if (!drawerOpen) {
+      return undefined;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [drawerOpen]);
+
+  const activeNav = NAV_ITEMS.find((item) => item.id === section) ?? NAV_ITEMS[0];
+
+  function handleNavClick(next: AdminSection) {
+    setDrawerOpen(false);
+    onSelectSection(next);
+  }
+
   return (
     <div className="admin-shell">
-      <aside className="admin-sidebar" aria-label="Primary administration navigation">
+      <header className="mobile-topbar">
+        <div className="mobile-topbar-brand">
+          <img src={gobyIcon} alt="" className="brand-icon" width={28} height={28} />
+          <div className="mobile-topbar-titles">
+            <span className="mobile-topbar-title">GOBY ADMIN</span>
+            <span className="mobile-topbar-section">{activeNav.label}</span>
+          </div>
+        </div>
+        <div className="mobile-topbar-actions">
+          <span
+            className={`status-dot ${health?.status === 'ok' ? 'is-ok' : 'is-warn'}`}
+            title={health ? `Node ${health.node_id}: ${health.status}` : 'Checking node...'}
+          />
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            aria-expanded={drawerOpen}
+            aria-controls="admin-sidebar-nav"
+            onClick={() => setDrawerOpen((prev) => !prev)}
+          >
+            {drawerOpen ? 'Close' : 'Menu'}
+          </button>
+        </div>
+      </header>
+
+      {drawerOpen && (
+        <div
+          className="mobile-drawer-backdrop"
+          role="presentation"
+          onClick={() => setDrawerOpen(false)}
+        />
+      )}
+
+      <aside
+        id="admin-sidebar-nav"
+        className={`admin-sidebar${drawerOpen ? ' is-open' : ''}`}
+        aria-label="Primary administration navigation"
+      >
         <div className="brand-block">
           <img src={gobyIcon} alt="" className="brand-icon" width={34} height={34} />
           <div>
@@ -58,7 +120,7 @@ export function Layout({
                 type="button"
                 className={`nav-item${active ? ' is-active' : ''}`}
                 aria-current={active ? 'page' : undefined}
-                onClick={() => onSelectSection(item.id)}
+                onClick={() => handleNavClick(item.id)}
               >
                 <span className="nav-label">{item.label}</span>
                 <span className="nav-hint">{item.hint}</span>

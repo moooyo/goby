@@ -6,9 +6,13 @@ import { fileURLToPath } from 'node:url';
 import {
   AdminApiError,
   AdminClient,
+  bpsToMbpsInput,
+  evaluateHealthAlerts,
   formatBitrate,
   formatBytes,
   formatDurationMs,
+  formatParentalRatingLabel,
+  mbpsInputToBps,
   parseOpenMetrics,
 } from './api/adminClient.ts';
 import type { FetchFn } from './api/adminClient.ts';
@@ -24,6 +28,7 @@ function createMockFetch(
   responder: (call: CapturedCall) => {
     status?: number;
     contentType?: string;
+    headers?: Record<string, string>;
     body?: string | object;
   },
 ): { fetchImpl: FetchFn; calls: CapturedCall[] } {
@@ -58,7 +63,7 @@ function createMockFetch(
       res.contentType ?? (typeof res.body === 'string' ? 'text/plain; charset=utf-8' : 'application/json');
     return new Response(bodyText, {
       status,
-      headers: { 'Content-Type': contentType },
+      headers: { 'Content-Type': contentType, ...(res.headers ?? {}) },
     });
   };
   return { fetchImpl, calls };
@@ -868,7 +873,191 @@ test('AdminClient metadata provider search, scrape re-identification, and field 
   );
 });
 
-test('Pure formatting helpers use canonical milliseconds and standard SI/binary units', () => {
+test('AdminClient covers listJobs filters, library metadata export/download, catalog item detail, language search, and security key rotation', async () => {
+  const blobKey = 'a'.repeat(64);
+  const { fetchImpl, calls } = createMockFetch((call) => {
+    if (call.method === 'GET' && call.url.startsWith('/admin/v1/jobs?')) {
+      return {
+        body: {
+          jobs: [
+            {
+              id: 71,
+              kind: 'metadata_export',
+              resource_key: 'library:5:codec:emby_nfo',
+              priority: 90,
+              state: 'done',
+              attempts: 1,
+              max_attempts: 3,
+              payload: { library_id: 5, codec: 'emby_nfo', blob_key: blobKey, size_bytes: 4096 },
+              created_at: '2026-01-03T00:00:00Z',
+              updated_at: '2026-01-03T00:01:00Z',
+            },
+          ],
+          total: 1,
+        },
+      };
+    }
+    if (call.method === 'POST' && call.url === '/admin/v1/libraries/5/metadata/export') {
+      return {
+        status: 202,
+        body: {
+          job_id: 71,
+          kind: 'metadata_export',
+          library_id: 5,
+          codec: 'emby_nfo',
+          enqueued: true,
+        },
+      };
+    }
+    if (call.method === 'GET' && call.url === `/admin/v1/metadata/exports/${blobKey}`) {
+      return {
+        contentType: 'application/gzip',
+        headers: {
+          'Content-Disposition': `attachment; filename="goby-metadata-export-${blobKey.slice(0, 12)}.tar.gz"`,
+        },
+        body: 'fake-gzip-bytes',
+      };
+    }
+    if (call.method === 'GET' && call.url === '/api/v1/items/42') {
+      return {
+        body: {
+          id: 42,
+          library_id: 5,
+          kind: 'movie',
+          title: 'The Matrix',
+          release_year: 1999,
+          poster_url: '/media/v1/blobs/poster',
+          versions: [
+            {
+              id: 305,
+              item_id: 42,
+              label: '4K Remux',
+              is_default: true,
+              assets: [
+                {
+                  id: 901,
+                  version_id: 305,
+                  part_index: 0,
+                  library_id: 5,
+                  rel_path: 'Movies/The Matrix (1999)/Matrix.mkv',
+                  file_size: 40_000_000_000,
+                  container: 'matroska',
+                  duration_ms: 8_160_000,
+                  bitrate_bps: 38_000_000,
+                  status: 'ready',
+                  probe_source: 'rust',
+                },
+              ],
+            },
+          ],
+        },
+      };
+    }
+    if (call.method === 'GET' && call.url.startsWith('/admin/v1/metadata/search?')) {
+      return { body: { candidates: [] } };
+    }
+    if (call.method === 'POST' && call.url === '/admin/v1/security/rotate-keys') {
+      return {
+        body: {
+          ticket_active_epoch: 2,
+          ticket_key_count: 2,
+          worker_active_epoch: 3,
+          worker_key_count: 2,
+        },
+      };
+    }
+    return { status: 404 };
+  });
+
+  const client = new AdminClient('', fetchImpl);
+  client.setSession('adm-token');
+
+  const jobsRes = await client.listJobs({ limit: 25, state: 'failed', kind: 'library_scan' });
+  assert.equal(jobsRes.total, 1);
+  assert.equal(calls[0].url, '/admin/v1/jobs?limit=25&state=failed&kind=library_scan');
+
+  const expRes = await client.exportLibraryMetadata(5, { codec: 'emby_nfo' });
+  assert.equal(expRes.job_id, 71);
+  assert.equal(expRes.codec, 'emby_nfo');
+  assert.deepEqual(JSON.parse(calls[1].body ?? '{}'), { codec: 'emby_nfo' });
+
+  const dl = await client.downloadMetadataExport(blobKey);
+  assert.equal(dl.filename, `goby-metadata-export-${blobKey.slice(0, 12)}.tar.gz`);
+  assert.equal(dl.contentType, 'application/gzip');
+  assert.equal(await dl.blob.text(), 'fake-gzip-bytes');
+  await assert.rejects(
+    () => client.downloadMetadataExport('   '),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+
+  const item = await client.getCatalogItem(42);
+  assert.equal(item.id, 42);
+  assert.equal(item.versions?.[0].id, 305);
+  assert.equal(calls[3].url, '/api/v1/items/42');
+
+  await client.searchMetadataCandidates('Matrix', { language: 'zh-CN' });
+  assert.ok(calls[4].url.includes('language=zh-CN'));
+
+  const rotated = await client.rotateSecurityKeys({
+    ticket_keys: ' 2:secret-ticket-key-aaaaaaaaaaaaaaaaaaaa ',
+    worker_keys: ' 3:secret-worker-key-bbbbbbbbbbbbbbbbbbbb ',
+  });
+  assert.equal(rotated.ticket_active_epoch, 2);
+  assert.equal(rotated.worker_active_epoch, 3);
+  assert.deepEqual(JSON.parse(calls[5].body ?? '{}'), {
+    ticket_keys: '2:secret-ticket-key-aaaaaaaaaaaaaaaaaaaa',
+    worker_keys: '3:secret-worker-key-bbbbbbbbbbbbbbbbbbbb',
+  });
+  await assert.rejects(
+    () => client.rotateSecurityKeys({ ticket_keys: '  ', worker_keys: '' }),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+});
+
+test('evaluateHealthAlerts maps OpenMetrics gauges/counters into ok/warn/err health alerts', () => {
+  const degradedMetrics = parseOpenMetrics(
+    [
+      'goby_jobs_queued 4',
+      'goby_jobs_running 1',
+      'goby_jobs_failed 2',
+      'goby_cqrs_loaded_shards 3',
+      'goby_cqrs_degraded_shards 1',
+      'goby_search_ready 0',
+      'goby_search_restarts_total 2',
+      'goby_identity_revocation_stale 1',
+      'goby_scheduler_pool_busy_rejects_total 5',
+      'goby_scheduler_used_slots 4',
+      'goby_scheduler_max_slots 4',
+      'goby_cluster_peers_active 3',
+      'goby_go_heap_alloc_bytes 104857600',
+      'goby_go_goroutines 128',
+    ].join('\n'),
+  );
+  const alerts = evaluateHealthAlerts(degradedMetrics, { status: 'ok', node_id: 'node-1' });
+  const byId = new Map(alerts.map((a) => [a.id, a]));
+  assert.equal(byId.get('jobs')?.severity, 'err');
+  assert.equal(byId.get('cqrs')?.severity, 'err');
+  assert.equal(byId.get('search')?.severity, 'err');
+  assert.equal(byId.get('revocation')?.severity, 'err');
+  assert.equal(byId.get('scheduler')?.severity, 'warn');
+  assert.equal(byId.get('peers')?.severity, 'ok');
+  assert.equal(byId.get('peers')?.value, '3 peers');
+  assert.equal(byId.get('go_runtime')?.severity, 'ok');
+
+  const healthyMetrics = parseOpenMetrics(
+    [
+      'goby_jobs_failed 0',
+      'goby_cqrs_degraded_shards 0',
+      'goby_search_ready 1',
+      'goby_identity_revocation_stale 0',
+      'goby_scheduler_pool_busy_rejects_total 0',
+    ].join('\n'),
+  );
+  const okAlerts = evaluateHealthAlerts(healthyMetrics, { status: 'ok', node_id: 'node-1' });
+  assert.ok(okAlerts.every((a) => a.severity === 'ok'));
+});
+
+test('Pure formatting and policy helpers convert Mbps/bps and parental ratings cleanly', () => {
   assert.equal(formatDurationMs(0), '00:00');
   assert.equal(formatDurationMs(95_000), '01:35');
   assert.equal(formatDurationMs(3_725_000), '01:02:05');
@@ -876,6 +1065,24 @@ test('Pure formatting helpers use canonical milliseconds and standard SI/binary 
   assert.equal(formatBitrate(8_000_000), '8 Mbps');
   assert.equal(formatBitrate(512_000), '512 Kbps');
   assert.equal(formatBytes(2 * 1024 * 1024), '2.0 MiB');
+
+  assert.equal(bpsToMbpsInput(0), '');
+  assert.equal(bpsToMbpsInput(8_000_000), '8');
+  assert.equal(bpsToMbpsInput(4_500_000), '4.5');
+  assert.equal(mbpsInputToBps(''), 0);
+  assert.equal(mbpsInputToBps('0'), 0);
+  assert.equal(mbpsInputToBps('15'), 15_000_000);
+  assert.equal(mbpsInputToBps('4.5'), 4_500_000);
+  assert.equal(mbpsInputToBps('-1'), null);
+  assert.equal(mbpsInputToBps('abc'), null);
+
+  assert.equal(formatParentalRatingLabel(null), 'Any');
+  assert.equal(formatParentalRatingLabel(undefined), 'Any');
+  assert.equal(formatParentalRatingLabel(0), '<= 0 (G)');
+  assert.equal(formatParentalRatingLabel(13), '<= 13 (PG-13)');
+  assert.equal(formatParentalRatingLabel(17), '<= 17 (R)');
+  assert.equal(formatParentalRatingLabel(18), '<= 18 (NC-17)');
+  assert.equal(formatParentalRatingLabel(16), '<= 16');
 });
 
 test('web/admin/src contains zero browser-storage secret writes and zero legacy protocol leakage', () => {

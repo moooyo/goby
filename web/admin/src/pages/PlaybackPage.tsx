@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AdminApiError, formatBitrate, formatDurationMs } from '../api/adminClient';
 import type {
   ActiveStream,
@@ -6,10 +6,14 @@ import type {
   PlaybackDecisionTrace,
   PlaybackDiagnosticsResponse,
 } from '../api/adminClient';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { useToast } from '../components/ToastStack';
+import { formatAdminHash } from '../router';
 
 export interface PlaybackPageProps {
   client: AdminClient;
   realtimeTick?: number;
+  onInspectItem?: (itemId: number) => void;
   onUnauthorized: () => void;
 }
 
@@ -91,74 +95,154 @@ function formatTraceMediaSummary(trace: PlaybackDecisionTrace): string {
   return src || dst || '—';
 }
 
-export function PlaybackPage({ client, realtimeTick = 0, onUnauthorized }: PlaybackPageProps) {
+export function PlaybackPage({
+  client,
+  realtimeTick = 0,
+  onInspectItem,
+  onUnauthorized,
+}: PlaybackPageProps) {
+  const { pushToast } = useToast();
   const [streams, setStreams] = useState<ActiveStream[]>([]);
   const [diagnostics, setDiagnostics] = useState<PlaybackDiagnosticsResponse | null>(null);
+  const [diagError, setDiagError] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [loading, setLoading] = useState(true);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const [pendingStopStream, setPendingStopStream] = useState<ActiveStream | null>(null);
   const [stoppingSessionId, setStoppingSessionId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+  const hasLoadedRef = useRef(false);
 
-  const loadPlaybackData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [activeRes, diagRes] = await Promise.all([
-        client.listActivePlayback(),
-        client.getPlaybackDiagnostics(50).catch(() => null),
-      ]);
-      setStreams(activeRes.streams);
-      if (diagRes !== null) {
-        setDiagnostics(diagRes);
+  const loadPlaybackData = useCallback(
+    async (opts: { silent?: boolean } = {}) => {
+      const silent = opts.silent ?? false;
+      if (!silent) {
+        if (hasLoadedRef.current) {
+          setManualRefreshing(true);
+        } else {
+          setInitialLoading(true);
+        }
+        setError(null);
       }
-      setLastUpdated(new Date().toLocaleTimeString());
-    } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
+      try {
+        const [activeSettled, diagSettled] = await Promise.allSettled([
+          client.listActivePlayback(),
+          client.getPlaybackDiagnostics(50),
+        ]);
+
+        if (
+          (activeSettled.status === 'rejected' &&
+            activeSettled.reason instanceof AdminApiError &&
+            activeSettled.reason.status === 401) ||
+          (diagSettled.status === 'rejected' &&
+            diagSettled.reason instanceof AdminApiError &&
+            diagSettled.reason.status === 401)
+        ) {
+          onUnauthorized();
+          return;
+        }
+
+        if (activeSettled.status === 'fulfilled') {
+          hasLoadedRef.current = true;
+          setStreams(activeSettled.value.streams);
+          setError(null);
+        } else {
+          setError(
+            activeSettled.reason instanceof Error
+              ? activeSettled.reason.message
+              : 'Failed to load active playback streams.',
+          );
+        }
+
+        if (diagSettled.status === 'fulfilled') {
+          setDiagnostics(diagSettled.value);
+          setDiagError(null);
+        } else {
+          setDiagError(
+            diagSettled.reason instanceof Error
+              ? diagSettled.reason.message
+              : 'Failed to load playback diagnostics.',
+          );
+        }
+
+        if (activeSettled.status === 'fulfilled' || diagSettled.status === 'fulfilled') {
+          setLastUpdated(new Date().toLocaleTimeString());
+        }
+      } finally {
+        setInitialLoading(false);
+        setManualRefreshing(false);
       }
-      setError(err instanceof Error ? err.message : 'Failed to load active playback streams.');
-    } finally {
-      setLoading(false);
-    }
-  }, [client, onUnauthorized]);
+    },
+    [client, onUnauthorized],
+  );
 
   useEffect(() => {
-    void loadPlaybackData();
-  }, [loadPlaybackData, realtimeTick]);
+    void loadPlaybackData({ silent: false });
+  }, [loadPlaybackData]);
+
+  useEffect(() => {
+    if (realtimeTick > 0) {
+      void loadPlaybackData({ silent: true });
+    }
+  }, [realtimeTick, loadPlaybackData]);
 
   useEffect(() => {
     if (!autoRefresh) {
       return undefined;
     }
     const timer = window.setInterval(() => {
-      void loadPlaybackData();
+      void loadPlaybackData({ silent: true });
     }, 5000);
     return () => window.clearInterval(timer);
   }, [autoRefresh, loadPlaybackData]);
 
-  async function handleStopStream(stream: ActiveStream) {
+  async function executeStopStream(stream: ActiveStream) {
     setStoppingSessionId(stream.session_id);
     setError(null);
     setNotice(null);
     try {
       await client.stopActiveStream(stream.session_id);
       setStreams((prev) => prev.filter((s) => s.session_id !== stream.session_id));
-      setNotice(
-        `Stopped active stream for session #${stream.session_id} (item #${stream.item_id}).`,
-      );
-      void loadPlaybackData();
+      const msg = `Stopped active stream for session #${stream.session_id} (item #${stream.item_id}).`;
+      setNotice(msg);
+      pushToast('ok', msg);
+      setPendingStopStream(null);
+      void loadPlaybackData({ silent: true });
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to stop active stream.');
+      const msg = err instanceof Error ? err.message : 'Failed to stop active stream.';
+      setError(msg);
+      pushToast('err', msg);
+      setPendingStopStream(null);
     } finally {
       setStoppingSessionId(null);
     }
+  }
+
+  function renderItemLink(itemId: number) {
+    if (!Number.isSafeInteger(itemId) || itemId <= 0) {
+      return <span className="mono">{itemId}</span>;
+    }
+    return (
+      <a
+        href={formatAdminHash('metadata', itemId)}
+        className="item-link mono"
+        title={`Inspect metadata for item #${itemId}`}
+        onClick={(e) => {
+          if (onInspectItem) {
+            e.preventDefault();
+            onInspectItem(itemId);
+          }
+        }}
+      >
+        #{itemId}
+      </a>
+    );
   }
 
   const tierEntries = Object.entries(diagnostics?.summary.by_tier ?? {}).sort(
@@ -168,12 +252,13 @@ export function PlaybackPage({ client, realtimeTick = 0, onUnauthorized }: Playb
     ([, a], [, b]) => b - a,
   );
   const recentDecisions = diagnostics?.recent ?? [];
+  const refreshBusy = initialLoading || manualRefreshing;
 
   return (
     <section className="page">
       <header className="page-header">
         <div>
-          <h1 className="page-title">Active Playback & Diagnostics</h1>
+          <h1 className="page-title">Active Playback &amp; Diagnostics</h1>
           <p className="page-subtitle">
             Observe cluster-wide live streams from <code>GET /admin/v1/playback/active</code>, stop active sessions, and inspect planning decisions from <code>GET /admin/v1/playback/diagnostics</code>.
           </p>
@@ -191,10 +276,10 @@ export function PlaybackPage({ client, realtimeTick = 0, onUnauthorized }: Playb
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void loadPlaybackData()}
-            disabled={loading}
+            onClick={() => void loadPlaybackData({ silent: false })}
+            disabled={refreshBusy}
           >
-            {loading ? 'Refreshing...' : 'Refresh'}
+            {refreshBusy ? 'Refreshing...' : 'Refresh'}
           </button>
         </div>
       </header>
@@ -214,7 +299,9 @@ export function PlaybackPage({ client, realtimeTick = 0, onUnauthorized }: Playb
 
         {streams.length === 0 ? (
           <div className="empty-state">
-            {loading ? 'Loading active playback streams...' : 'No active playback streams across the cluster.'}
+            {initialLoading
+              ? 'Loading active playback streams...'
+              : 'No active playback streams across the cluster.'}
           </div>
         ) : (
           <div className="table-wrap">
@@ -241,7 +328,7 @@ export function PlaybackPage({ client, realtimeTick = 0, onUnauthorized }: Playb
                     <tr key={stream.session_id}>
                       <td className="mono">{stream.session_id}</td>
                       <td className="mono">{stream.user_id}</td>
-                      <td className="mono">{stream.item_id}</td>
+                      <td>{renderItemLink(stream.item_id)}</td>
                       <td className="mono">{stream.asset_id}</td>
                       <td>
                         <span className={`badge ${tierBadgeClass(stream.tier)}`}>
@@ -262,7 +349,7 @@ export function PlaybackPage({ client, realtimeTick = 0, onUnauthorized }: Playb
                           type="button"
                           className="btn btn-danger btn-sm"
                           disabled={stopping}
-                          onClick={() => void handleStopStream(stream)}
+                          onClick={() => setPendingStopStream(stream)}
                         >
                           {stopping ? 'Stopping...' : 'Stop Stream'}
                         </button>
@@ -285,6 +372,12 @@ export function PlaybackPage({ client, realtimeTick = 0, onUnauthorized }: Playb
             </p>
           </div>
         </div>
+
+        {diagError && (
+          <div className="alert alert-warn" role="alert">
+            Unable to refresh playback diagnostics: {diagError}
+          </div>
+        )}
 
         <div className="kpi-grid">
           <div className="kpi-card">
@@ -352,7 +445,7 @@ export function PlaybackPage({ client, realtimeTick = 0, onUnauthorized }: Playb
                       <span className="badge badge-neutral">{trace.protocol || 'native'}</span>
                     </td>
                     <td className="mono">
-                      #{trace.item_id} / #{trace.asset_id}
+                      {renderItemLink(trace.item_id)} / #{trace.asset_id}
                     </td>
                     <td className="mono">
                       #{trace.user_id} / #{trace.session_id}
@@ -379,6 +472,30 @@ export function PlaybackPage({ client, realtimeTick = 0, onUnauthorized }: Playb
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={pendingStopStream !== null}
+        title={`Stop Active Stream (Session #${pendingStopStream?.session_id ?? ''})?`}
+        description={
+          pendingStopStream && (
+            <>
+              This will cancel any active transcode scheduler work and clear live playback for
+              session <code>#{pendingStopStream.session_id}</code> (user{' '}
+              <code>#{pendingStopStream.user_id}</code>, item{' '}
+              <code>#{pendingStopStream.item_id}</code>).
+            </>
+          )
+        }
+        confirmLabel="Stop Stream"
+        variant="danger"
+        busy={stoppingSessionId !== null}
+        onConfirm={() => {
+          if (pendingStopStream) {
+            void executeStopStream(pendingStopStream);
+          }
+        }}
+        onCancel={() => setPendingStopStream(null)}
+      />
     </section>
   );
 }

@@ -26,10 +26,10 @@ import { SettingsPage } from './pages/SettingsPage';
 
 type Route =
   | { page: 'home' }
-  | { page: 'library'; id: number }
+  | { page: 'library'; id: number; query?: string }
   | { page: 'collections'; id?: number }
   | { page: 'item'; id: number }
-  | { page: 'search' }
+  | { page: 'search'; query?: string }
   | { page: 'settings' }
   | { page: 'play'; id: number; restart?: boolean; assetId?: number };
 
@@ -41,13 +41,15 @@ function parsePositiveId(raw: string | undefined): number | null {
 
 function readRoute(): Route {
   const rawHash = location.hash.replace(/^#\/?/, '');
-  const [pathPart, queryPart] = rawHash.split('?');
-  const parts = (pathPart ?? '').split('/').filter(Boolean);
+  const qIdx = rawHash.indexOf('?');
+  const pathPart = qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash;
+  const queryPart = qIdx >= 0 ? rawHash.slice(qIdx + 1) : '';
+  const parts = pathPart.split('/').filter(Boolean);
   const [page, rawId, flag] = parts;
   const params = queryPart ? new URLSearchParams(queryPart) : null;
   if (page === 'library') {
     const id = parsePositiveId(rawId);
-    if (id) return { page: 'library', id };
+    if (id) return queryPart ? { page: 'library', id, query: queryPart } : { page: 'library', id };
   }
   if (page === 'collections') {
     const id = parsePositiveId(rawId);
@@ -63,7 +65,7 @@ function readRoute(): Route {
     if (id) return { page: 'play', id, restart: flag === 'restart', assetId };
   }
   if (page === 'search') {
-    return { page: 'search' };
+    return queryPart ? { page: 'search', query: queryPart } : { page: 'search' };
   }
   if (page === 'settings') {
     return { page: 'settings' };
@@ -76,13 +78,13 @@ function routeToHash(route: Route): string {
     case 'home':
       return '#/home';
     case 'library':
-      return `#/library/${route.id}`;
+      return route.query ? `#/library/${route.id}?${route.query}` : `#/library/${route.id}`;
     case 'collections':
       return route.id ? `#/collections/${route.id}` : '#/collections';
     case 'item':
       return `#/item/${route.id}`;
     case 'search':
-      return '#/search';
+      return route.query ? `#/search?${route.query}` : '#/search';
     case 'settings':
       return '#/settings';
     case 'play': {
@@ -143,6 +145,20 @@ export function App() {
     }
     setRoute(next);
     window.scrollTo(0, 0);
+  }, []);
+
+  const replaceLibraryQuery = useCallback((libraryId: number, query: string) => {
+    const nextHash = routeToHash({ page: 'library', id: libraryId, query: query || undefined });
+    if (location.hash !== nextHash) {
+      history.replaceState(history.state ?? { goby: true }, '', nextHash);
+    }
+  }, []);
+
+  const replaceSearchQuery = useCallback((query: string) => {
+    const nextHash = routeToHash({ page: 'search', query: query || undefined });
+    if (location.hash !== nextHash) {
+      history.replaceState(history.state ?? { goby: true }, '', nextHash);
+    }
   }, []);
 
   const goBack = useCallback(() => {
@@ -500,7 +516,9 @@ export function App() {
           <LibraryPage
             libraryId={route.id}
             library={activeLibrary}
+            routeQuery={route.query}
             revision={revision}
+            onQueryChange={replaceLibraryQuery}
             onOpenItem={openItem}
             onPlayItem={playSummary}
           />
@@ -537,7 +555,12 @@ export function App() {
         )}
 
         {route.page === 'search' && (
-          <SearchPage onOpenItem={openItem} onPlayItem={playSummary} />
+          <SearchPage
+            routeQuery={route.query}
+            onQueryChange={replaceSearchQuery}
+            onOpenItem={openItem}
+            onPlayItem={playSummary}
+          />
         )}
 
         {route.page === 'settings' && (

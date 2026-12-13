@@ -174,3 +174,82 @@ export function formatFileSize(bytes: number | undefined): string {
   }
   return `${val >= 100 || idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`;
 }
+
+export interface LocalPlaybackPrefs {
+  volume: number;       // 0 .. 1
+  muted: boolean;
+  playbackRate: number; // 0.5 .. 2
+  qualityCap: string;   // 'auto' or rendition option id e.g. 'rung:1080p-8m'
+}
+
+export const DEFAULT_LOCAL_PLAYBACK_PREFS: LocalPlaybackPrefs = {
+  volume: 1,
+  muted: false,
+  playbackRate: 1,
+  qualityCap: 'auto',
+};
+
+const LOCAL_PLAYBACK_PREFS_KEY = 'goby.player.local.prefs.v1';
+
+export interface PreferenceStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+function getBrowserLocalStorage(): PreferenceStorageLike | null {
+  try {
+    const ls = (globalThis as { localStorage?: PreferenceStorageLike }).localStorage;
+    if (ls && typeof ls.getItem === 'function' && typeof ls.setItem === 'function') {
+      return ls;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function normalizeLocalPlaybackPrefs(raw: Partial<LocalPlaybackPrefs> | null | undefined): LocalPlaybackPrefs {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_LOCAL_PLAYBACK_PREFS };
+  }
+  const volume = Math.round(clampNumber(raw.volume, DEFAULT_LOCAL_PLAYBACK_PREFS.volume, 0, 1) * 100) / 100;
+  const muted = typeof raw.muted === 'boolean' ? raw.muted : DEFAULT_LOCAL_PLAYBACK_PREFS.muted;
+  const playbackRate =
+    Math.round(clampNumber(raw.playbackRate, DEFAULT_LOCAL_PLAYBACK_PREFS.playbackRate, 0.5, 2) * 100) / 100;
+  const qualityCap =
+    typeof raw.qualityCap === 'string' && raw.qualityCap.trim().length > 0
+      ? raw.qualityCap.trim()
+      : DEFAULT_LOCAL_PLAYBACK_PREFS.qualityCap;
+  return { volume, muted, playbackRate, qualityCap };
+}
+
+export function loadLocalPlaybackPrefs(
+  storage: PreferenceStorageLike | null = getBrowserLocalStorage(),
+): LocalPlaybackPrefs {
+  if (!storage) return { ...DEFAULT_LOCAL_PLAYBACK_PREFS };
+  try {
+    const raw = storage.getItem(LOCAL_PLAYBACK_PREFS_KEY);
+    if (!raw) return { ...DEFAULT_LOCAL_PLAYBACK_PREFS };
+    const parsed = JSON.parse(raw) as Partial<LocalPlaybackPrefs>;
+    return normalizeLocalPlaybackPrefs(parsed);
+  } catch {
+    return { ...DEFAULT_LOCAL_PLAYBACK_PREFS };
+  }
+}
+
+export function saveLocalPlaybackPrefs(
+  patch: Partial<LocalPlaybackPrefs>,
+  storage: PreferenceStorageLike | null = getBrowserLocalStorage(),
+): LocalPlaybackPrefs {
+  const current = loadLocalPlaybackPrefs(storage);
+  const next = normalizeLocalPlaybackPrefs({ ...current, ...patch });
+  if (storage) {
+    try {
+      storage.setItem(LOCAL_PLAYBACK_PREFS_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota or private-mode write failures.
+    }
+  }
+  return next;
+}
+

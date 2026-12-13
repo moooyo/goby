@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_LOCAL_PLAYBACK_PREFS,
   DEFAULT_USER_PREFS,
   formatFileSize,
   formatSubtitleOffsetMs,
+  loadLocalPlaybackPrefs,
   matchPreferredTrackIndex,
   parseUserPrefs,
+  saveLocalPlaybackPrefs,
   toUiPrefsPatch,
 } from './preferences.ts';
-import { shiftVttTimestamps } from './subtitles/vtt.ts';
+import { applyVttBottomOffset, shiftVttTimestamps } from './subtitles/vtt.ts';
 
 test('parseUserPrefs normalizes and clamps user ui_prefs safely', () => {
   assert.deepEqual(parseUserPrefs(undefined), DEFAULT_USER_PREFS);
@@ -89,4 +92,71 @@ test('formatSubtitleOffsetMs and formatFileSize format display labels cleanly', 
   assert.equal(formatFileSize(0), '');
   assert.equal(formatFileSize(1536), '1.5 KB');
   assert.equal(formatFileSize(2 * 1024 * 1024 * 1024), '2.0 GB');
+});
+
+test('applyVttBottomOffset lifts default cues without overwriting explicit line settings', () => {
+  const sample = [
+    'WEBVTT',
+    '',
+    '00:00:01.000 --> 00:00:03.000',
+    'Default cue',
+    '',
+    '00:00:04.000 --> 00:00:06.000 align:center',
+    'Centered cue',
+    '',
+    '00:00:07.000 --> 00:00:09.000 line:10% align:center',
+    'Top sign cue',
+    '',
+  ].join('\n');
+
+  assert.equal(applyVttBottomOffset(sample, 0), sample);
+
+  const lifted = applyVttBottomOffset(sample, 8);
+  assert.match(lifted, /00:00:01\.000 --> 00:00:03\.000 line:88%/);
+  assert.match(lifted, /00:00:04\.000 --> 00:00:06\.000 align:center line:88%/);
+  assert.match(lifted, /00:00:07\.000 --> 00:00:09\.000 line:10% align:center/);
+  assert.doesNotMatch(lifted, /line:10%.*line:88%/);
+
+  const maxClamped = applyVttBottomOffset(sample, 99);
+  assert.match(maxClamped, /00:00:01\.000 --> 00:00:03\.000 line:80%/);
+
+  const shiftedAndLifted = applyVttBottomOffset(shiftVttTimestamps(sample, 500), 4);
+  assert.match(shiftedAndLifted, /00:00:01\.500 --> 00:00:03\.500 line:92%/);
+});
+
+test('loadLocalPlaybackPrefs and saveLocalPlaybackPrefs persist and clamp UI playback prefs', () => {
+  const map = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      map.set(k, v);
+    },
+  };
+
+  assert.deepEqual(loadLocalPlaybackPrefs(storage), DEFAULT_LOCAL_PLAYBACK_PREFS);
+
+  const saved = saveLocalPlaybackPrefs(
+    { volume: 0.65, muted: true, playbackRate: 1.5, qualityCap: 'rung:1080p-8m' },
+    storage,
+  );
+  assert.deepEqual(saved, {
+    volume: 0.65,
+    muted: true,
+    playbackRate: 1.5,
+    qualityCap: 'rung:1080p-8m',
+  });
+  assert.deepEqual(loadLocalPlaybackPrefs(storage), saved);
+
+  // Partial patch preserves existing fields and clamps invalid numbers.
+  const patched = saveLocalPlaybackPrefs({ volume: 3.5, playbackRate: 0.1 }, storage);
+  assert.deepEqual(patched, {
+    volume: 1,
+    muted: true,
+    playbackRate: 0.5,
+    qualityCap: 'rung:1080p-8m',
+  });
+
+  // Malformed JSON falls back safely to defaults.
+  map.set('goby.player.local.prefs.v1', '{not-json');
+  assert.deepEqual(loadLocalPlaybackPrefs(storage), DEFAULT_LOCAL_PLAYBACK_PREFS);
 });

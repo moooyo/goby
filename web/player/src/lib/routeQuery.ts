@@ -1,0 +1,145 @@
+// URL hash query-string serialization and parsing for LibraryPage and SearchPage.
+
+import type { ItemKind, SortField } from './api.ts';
+
+export type LibraryStatusFilter = '' | 'unwatched' | 'watched';
+export type LibraryResolutionFilter = '' | '2160' | '1080' | '720';
+export type LibraryCodecFilter = '' | 'hevc' | 'h264' | 'av1';
+export type LibraryDecadeFilter = '' | '2020s' | '2010s' | '2000s' | '1990s' | 'classic';
+
+export interface LibraryQueryState {
+  kind: ItemKind | '';
+  sortBy: SortField;
+  desc: boolean;
+  status: LibraryStatusFilter;
+  favoriteOnly: boolean;
+  minHeight: LibraryResolutionFilter;
+  codec: LibraryCodecFilter;
+  decade: LibraryDecadeFilter;
+  genre: string;
+  tag: string;
+  page: number; // 1-indexed
+}
+
+export const DEFAULT_LIBRARY_QUERY: LibraryQueryState = {
+  kind: '',
+  sortBy: 'sort_title',
+  desc: false,
+  status: '',
+  favoriteOnly: false,
+  minHeight: '',
+  codec: '',
+  decade: '',
+  genre: '',
+  tag: '',
+  page: 1,
+};
+
+const VALID_LIBRARY_KINDS = new Set<string>(['movie', 'series', 'episode', 'album', 'track']);
+const VALID_SORT_FIELDS = new Set<string>([
+  'sort_title',
+  'added_at',
+  'premiere_date',
+  'community_rating',
+]);
+const VALID_STATUS = new Set<string>(['unwatched', 'watched']);
+const VALID_RES = new Set<string>(['2160', '1080', '720']);
+const VALID_CODEC = new Set<string>(['hevc', 'h264', 'av1']);
+const VALID_DECADE = new Set<string>(['2020s', '2010s', '2000s', '1990s', 'classic']);
+
+export function parseLibraryQuery(rawQuery?: string | null): LibraryQueryState {
+  if (!rawQuery) {
+    return { ...DEFAULT_LIBRARY_QUERY };
+  }
+  const cleaned = rawQuery.startsWith('?') ? rawQuery.slice(1) : rawQuery;
+  const params = new URLSearchParams(cleaned);
+
+  const rawKind = (params.get('kind') ?? '').trim().toLowerCase();
+  const kind = VALID_LIBRARY_KINDS.has(rawKind) ? (rawKind as ItemKind) : '';
+
+  const rawSort = (params.get('sort') ?? '').trim().toLowerCase();
+  const sortBy = VALID_SORT_FIELDS.has(rawSort) ? (rawSort as SortField) : 'sort_title';
+
+  const rawDesc = (params.get('desc') ?? '').trim().toLowerCase();
+  const desc = rawDesc === '1' || rawDesc === 'true';
+
+  const rawStatus = (params.get('status') ?? '').trim().toLowerCase();
+  const status = VALID_STATUS.has(rawStatus) ? (rawStatus as LibraryStatusFilter) : '';
+
+  const rawFav = (params.get('fav') ?? '').trim().toLowerCase();
+  const favoriteOnly = rawFav === '1' || rawFav === 'true';
+
+  const rawRes = (params.get('res') ?? '').trim();
+  const minHeight = VALID_RES.has(rawRes) ? (rawRes as LibraryResolutionFilter) : '';
+
+  const rawCodec = (params.get('codec') ?? '').trim().toLowerCase();
+  const codec = VALID_CODEC.has(rawCodec) ? (rawCodec as LibraryCodecFilter) : '';
+
+  const rawDecade = (params.get('decade') ?? '').trim().toLowerCase();
+  const decade = VALID_DECADE.has(rawDecade) ? (rawDecade as LibraryDecadeFilter) : '';
+
+  const genre = (params.get('genre') ?? '').trim();
+  const tag = (params.get('tag') ?? '').trim();
+
+  const rawPage = Number.parseInt(params.get('page') ?? '1', 10);
+  const page = Number.isSafeInteger(rawPage) && rawPage >= 1 ? rawPage : 1;
+
+  return {
+    kind,
+    sortBy,
+    desc,
+    status,
+    favoriteOnly,
+    minHeight,
+    codec,
+    decade,
+    genre,
+    tag,
+    page,
+  };
+}
+
+export function serializeLibraryQuery(state: LibraryQueryState): string {
+  const params = new URLSearchParams();
+  if (state.kind) params.set('kind', state.kind);
+  if (state.sortBy !== 'sort_title') params.set('sort', state.sortBy);
+  if (state.desc) params.set('desc', '1');
+  if (state.status) params.set('status', state.status);
+  if (state.favoriteOnly) params.set('fav', '1');
+  if (state.minHeight) params.set('res', state.minHeight);
+  if (state.codec) params.set('codec', state.codec);
+  if (state.decade) params.set('decade', state.decade);
+  const genre = state.genre.trim();
+  if (genre) params.set('genre', genre);
+  const tag = state.tag.trim();
+  if (tag) params.set('tag', tag);
+  if (state.page > 1) params.set('page', String(Math.floor(state.page)));
+  return params.toString();
+}
+
+export interface SearchQueryState {
+  q: string;
+  kind?: ItemKind;
+}
+
+const VALID_SEARCH_KINDS = new Set<string>(['movie', 'series', 'episode', 'album', 'track']);
+
+export function parseSearchQuery(rawQuery?: string | null): SearchQueryState {
+  if (!rawQuery) {
+    return { q: '' };
+  }
+  const cleaned = rawQuery.startsWith('?') ? rawQuery.slice(1) : rawQuery;
+  const params = new URLSearchParams(cleaned);
+  const q = params.get('q') ?? '';
+  const rawKind = (params.get('kind') ?? '').trim().toLowerCase();
+  const kind = VALID_SEARCH_KINDS.has(rawKind) ? (rawKind as ItemKind) : undefined;
+  return { q, kind };
+}
+
+export function serializeSearchQuery(state: SearchQueryState): string {
+  const params = new URLSearchParams();
+  const trimmed = state.q.trim();
+  if (trimmed) params.set('q', trimmed);
+  if (state.kind && VALID_SEARCH_KINDS.has(state.kind)) params.set('kind', state.kind);
+  return params.toString();
+}

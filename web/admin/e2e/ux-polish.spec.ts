@@ -1,0 +1,1621 @@
+import { expect, test } from '@playwright/test';
+import type { Page, Route } from '@playwright/test';
+
+const ADMIN_URL = (process.env.GOBY_ADMIN_URL || 'http://127.0.0.1:18181').replace(/\/+$/, '');
+
+// 1x1 PNG pixel so <img> elements load cleanly with naturalWidth > 0 without external network access.
+const TINY_PNG_BUFFER = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
+
+interface RecordedRequest {
+  method: string;
+  pathname: string;
+  search: string;
+  searchParams: Record<string, string>;
+  body: unknown;
+}
+
+interface MockState {
+  metricsText: string;
+  libraries: Array<{
+    id: number;
+    name: string;
+    kind: 'movie' | 'tv' | 'music' | 'mixed';
+    storage_uri: string;
+    default_ordering_scheme?: 'aired' | 'dvd' | 'absolute' | 'custom';
+    item_count: number;
+  }>;
+  jobs: Array<{
+    id: number;
+    kind: string;
+    resource_key: string;
+    priority: number;
+    state: 'queued' | 'running' | 'done' | 'failed';
+    attempts: number;
+    max_attempts: number;
+    last_error?: string;
+    payload?: Record<string, unknown>;
+    created_at: string;
+    updated_at: string;
+  }>;
+  users: Array<{
+    id: number;
+    username: string;
+    role: 'admin' | 'user';
+    disabled: boolean;
+    max_parental_rating?: number | null;
+    blocked_tags?: string[];
+    max_bitrate_bps: number;
+    max_active_sessions: number;
+    allow_transcode: boolean;
+    allow_download: boolean;
+    policy_version: number;
+    allowed_libraries?: number[];
+    created_at: string;
+    updated_at: string;
+  }>;
+  sessionsByUser: Record<
+    number,
+    Array<{
+      id: number;
+      client_name: string;
+      device_id: string;
+      protocol: string;
+      expires_at: string;
+      last_seen_at: string;
+    }>
+  >;
+  workers: Array<{
+    worker_id: string;
+    advertise_url: string;
+    capabilities: {
+      backend: string;
+      device_path?: string;
+      vendor?: string;
+      decode: Array<{ codec: string; max_bit_depth: number; chroma?: string[] }>;
+      encode: Array<{ codec: string; max_bit_depth: number; chroma?: string[] }>;
+      filters: {
+        scale_vaapi: boolean;
+        deinterlace_vaapi: boolean;
+        vulkan_libplacebo: boolean;
+        vulkan_yadif: boolean;
+      };
+    };
+    encode_slots: number;
+    free_slots: number;
+    ewma_load: number;
+    draining: boolean;
+    last_heartbeat_at: string;
+  }>;
+  streams: Array<{
+    session_id: number;
+    user_id: number;
+    item_id: number;
+    asset_id: number;
+    tier: 'direct_play' | 'cmaf_remux' | 'demuxed_hybrid' | 'window_transcode';
+    position_ms: number;
+    paused: boolean;
+    node_id: string;
+    updated_at: number;
+  }>;
+  itemVersions: Record<
+    number,
+    Array<{
+      id: number;
+      item_id: number;
+      label: string;
+      is_default: boolean;
+      assets: Array<{
+        id: number;
+        version_id: number;
+        part_index: number;
+        library_id: number;
+        rel_path: string;
+        file_size: number;
+        container: string;
+        duration_ms: number;
+        bitrate_bps: number;
+        status: string;
+        probe_source: string;
+        streams: Array<{
+          asset_id: number;
+          stream_index: number;
+          kind: string;
+          codec: string;
+          bit_depth?: number;
+          width?: number;
+          height?: number;
+          color_transfer?: string;
+          channels?: number;
+        }>;
+      }>;
+    }>
+  >;
+}
+
+const DEGRADED_OPENMETRICS = [
+  '# HELP goby_jobs_failed Number of failed background jobs',
+  '# TYPE goby_jobs_failed gauge',
+  'goby_jobs_failed 3',
+  'goby_jobs_queued 2',
+  'goby_jobs_running 1',
+  'goby_cqrs_loaded_shards 4',
+  'goby_cqrs_degraded_shards 1',
+  'goby_search_ready 0',
+  'goby_search_restarts_total 2',
+  'goby_identity_revocation_stale 0',
+  'goby_scheduler_pool_busy_rejects_total 0',
+  'goby_scheduler_used_slots 1',
+  'goby_scheduler_max_slots 4',
+  'goby_cluster_peers_active 2',
+  'goby_go_heap_alloc_bytes 134217728',
+  'goby_go_goroutines 86',
+  'goby_segcache_hits_total 940',
+  'goby_segcache_misses_total 60',
+  'goby_segcache_used_bytes 536870912',
+  'goby_segcache_max_bytes 2147483648',
+  'goby_segcache_entries 312',
+].join('\n');
+
+function createInitialState(): MockState {
+  const nowIso = '2026-12-13T10:00:00Z';
+  const laterIso = '2026-12-20T10:00:00Z';
+  return {
+    metricsText: DEGRADED_OPENMETRICS,
+    libraries: [
+      {
+        id: 1,
+        name: 'Movies',
+        kind: 'movie',
+        storage_uri: '/media/movies',
+        default_ordering_scheme: 'aired',
+        item_count: 128,
+      },
+      {
+        id: 2,
+        name: 'Anime Vault',
+        kind: 'tv',
+        storage_uri: '/media/anime',
+        default_ordering_scheme: 'absolute',
+        item_count: 42,
+      },
+    ],
+    jobs: [
+      {
+        id: 501,
+        kind: 'library_scan',
+        resource_key: 'library:1:Action/2025',
+        priority: 10,
+        state: 'failed',
+        attempts: 3,
+        max_attempts: 3,
+        last_error:
+          'probe timeout: ffprobe worker did not respond within 30s for /media/movies/Action/2025/corrupted-remux-4k.mkv (exit_code=124)',
+        payload: {
+          library_id: 1,
+          prefix: 'Action/2025',
+          force: true,
+        },
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      {
+        id: 502,
+        kind: 'metadata_export',
+        resource_key: 'library:1:export:goby',
+        priority: 5,
+        state: 'done',
+        attempts: 1,
+        max_attempts: 3,
+        payload: {
+          library_id: 1,
+          codec: 'goby',
+          size_bytes: 2_621_440,
+          blob_key: 'export-lib1-abcdef123456.tar.gz',
+        },
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      {
+        id: 503,
+        kind: 'subtitle_extract',
+        resource_key: 'asset:4201',
+        priority: 3,
+        state: 'running',
+        attempts: 1,
+        max_attempts: 3,
+        payload: {
+          library_id: 1,
+        },
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+    ],
+    users: [
+      {
+        id: 1,
+        username: 'admin',
+        role: 'admin',
+        disabled: false,
+        max_parental_rating: null,
+        blocked_tags: [],
+        max_bitrate_bps: 0,
+        max_active_sessions: 0,
+        allow_transcode: true,
+        allow_download: true,
+        policy_version: 1,
+        allowed_libraries: [],
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      {
+        id: 2,
+        username: 'bob',
+        role: 'user',
+        disabled: false,
+        max_parental_rating: 13,
+        blocked_tags: ['spoiler'],
+        max_bitrate_bps: 4_000_000,
+        max_active_sessions: 2,
+        allow_transcode: true,
+        allow_download: false,
+        policy_version: 2,
+        allowed_libraries: [1],
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+    ],
+    sessionsByUser: {
+      1: [
+        {
+          id: 9001,
+          client_name: 'goby-admin-web',
+          device_id: 'admin-browser',
+          protocol: 'native',
+          last_seen_at: nowIso,
+          expires_at: laterIso,
+        },
+      ],
+      2: [
+        {
+          id: 9012,
+          client_name: 'goby-player-tv',
+          device_id: 'living-room-tv',
+          protocol: 'native',
+          last_seen_at: nowIso,
+          expires_at: laterIso,
+        },
+      ],
+    },
+    workers: [
+      {
+        worker_id: 'gpu-worker-01',
+        advertise_url: 'http://10.0.0.51:9090',
+        capabilities: {
+          backend: 'vaapi',
+          device_path: '/dev/dri/renderD128',
+          vendor: 'Intel Arc',
+          decode: [
+            { codec: 'hevc', max_bit_depth: 10, chroma: ['4:2:0'] },
+            { codec: 'av1', max_bit_depth: 10, chroma: ['4:2:0'] },
+          ],
+          encode: [
+            { codec: 'h264', max_bit_depth: 8, chroma: ['4:2:0'] },
+            { codec: 'hevc', max_bit_depth: 10, chroma: ['4:2:0'] },
+          ],
+          filters: {
+            scale_vaapi: true,
+            deinterlace_vaapi: true,
+            vulkan_libplacebo: true,
+            vulkan_yadif: false,
+          },
+        },
+        encode_slots: 4,
+        free_slots: 3,
+        ewma_load: 0.25,
+        draining: false,
+        last_heartbeat_at: nowIso,
+      },
+      {
+        worker_id: 'cpu-worker-02',
+        advertise_url: 'http://10.0.0.52:9090',
+        capabilities: {
+          backend: 'software',
+          vendor: 'AMD EPYC',
+          decode: [{ codec: 'h264', max_bit_depth: 8 }],
+          encode: [{ codec: 'h264', max_bit_depth: 8 }],
+          filters: {
+            scale_vaapi: false,
+            deinterlace_vaapi: false,
+            vulkan_libplacebo: false,
+            vulkan_yadif: false,
+          },
+        },
+        encode_slots: 2,
+        free_slots: 2,
+        ewma_load: 0.1,
+        draining: false,
+        last_heartbeat_at: nowIso,
+      },
+    ],
+    streams: [
+      {
+        session_id: 9012,
+        user_id: 2,
+        item_id: 42,
+        asset_id: 4201,
+        tier: 'cmaf_remux',
+        position_ms: 1_845_000,
+        paused: false,
+        node_id: 'node-alpha',
+        updated_at: 1797156000,
+      },
+    ],
+    itemVersions: {
+      42: [
+        {
+          id: 301,
+          item_id: 42,
+          label: '4K HDR Remux',
+          is_default: true,
+          assets: [
+            {
+              id: 4201,
+              version_id: 301,
+              part_index: 0,
+              library_id: 1,
+              rel_path: 'Sci-Fi/Dune (2021)/Dune.2021.2160p.HDR.Remux.mkv',
+              file_size: 48_318_382_080,
+              container: 'mkv',
+              duration_ms: 9_300_000,
+              bitrate_bps: 42_000_000,
+              status: 'ready',
+              probe_source: 'rust_probe',
+              streams: [
+                {
+                  asset_id: 4201,
+                  stream_index: 0,
+                  kind: 'video',
+                  codec: 'hevc',
+                  bit_depth: 10,
+                  width: 3840,
+                  height: 2160,
+                  color_transfer: 'smpte2084',
+                },
+                {
+                  asset_id: 4201,
+                  stream_index: 1,
+                  kind: 'audio',
+                  codec: 'truehd',
+                  channels: 8,
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: 302,
+          item_id: 42,
+          label: '1080p SDR BluRay',
+          is_default: false,
+          assets: [
+            {
+              id: 4202,
+              version_id: 302,
+              part_index: 0,
+              library_id: 1,
+              rel_path: 'Sci-Fi/Dune (2021)/Dune.2021.1080p.BluRay.mkv',
+              file_size: 12_884_901_888,
+              container: 'mkv',
+              duration_ms: 9_300_000,
+              bitrate_bps: 11_000_000,
+              status: 'ready',
+              probe_source: 'rust_probe',
+              streams: [
+                {
+                  asset_id: 4202,
+                  stream_index: 0,
+                  kind: 'video',
+                  codec: 'h264',
+                  bit_depth: 8,
+                  width: 1920,
+                  height: 1080,
+                },
+                {
+                  asset_id: 4202,
+                  stream_index: 1,
+                  kind: 'audio',
+                  codec: 'aac',
+                  channels: 6,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+interface Harness {
+  state: MockState;
+  requests: RecordedRequest[];
+  pageErrors: string[];
+  legacyRequests: string[];
+  findRequests: (method: string, pathPattern: string | RegExp) => RecordedRequest[];
+}
+
+async function installAdminMocks(page: Page): Promise<Harness> {
+  const state = createInitialState();
+  const requests: RecordedRequest[] = [];
+  const pageErrors: string[] = [];
+  const legacyRequests: string[] = [];
+
+  page.on('pageerror', (err) => {
+    pageErrors.push(err.message);
+  });
+
+  page.on('request', (req) => {
+    const url = new URL(req.url());
+    if (/^\/emby(?:\/|$)/i.test(url.pathname)) {
+      legacyRequests.push(`${req.method()} ${url.pathname}`);
+    }
+  });
+
+  const record = (route: Route): RecordedRequest => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const searchParams: Record<string, string> = {};
+    for (const [k, v] of url.searchParams.entries()) {
+      searchParams[k] = v;
+    }
+    let body: unknown = undefined;
+    const rawBody = req.postData();
+    if (rawBody) {
+      try {
+        body = JSON.parse(rawBody);
+      } catch {
+        body = rawBody;
+      }
+    }
+    const entry: RecordedRequest = {
+      method: req.method(),
+      pathname: url.pathname,
+      search: url.search,
+      searchParams,
+      body,
+    };
+    requests.push(entry);
+    return entry;
+  };
+
+  await page.route('**/healthz', async (route) => {
+    record(route);
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 'ok', node_id: 'node-alpha' }),
+    });
+  });
+
+  await page.route('**/api/v1/**', async (route) => {
+    const rec = record(route);
+    const { method, pathname, searchParams } = rec;
+
+    if (method === 'POST' && pathname === '/api/v1/auth/login') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          access_token: 'mock-admin-bearer-token',
+          token_type: 'Bearer',
+          session_id: 9001,
+          user: state.users[0],
+        }),
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/logout') {
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
+    if (method === 'GET' && pathname.startsWith('/api/v1/blobs/')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'image/png',
+        body: TINY_PNG_BUFFER,
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/v1/search') {
+      const q = (searchParams.q ?? '').toLowerCase();
+      const catalog = [
+        { id: 42, library_id: 1, kind: 'movie', title: 'Dune', release_year: 2021 },
+        { id: 43, library_id: 1, kind: 'movie', title: 'Dune (Duplicate Rip)', release_year: 2021 },
+        { id: 44, library_id: 1, kind: 'movie', title: 'Dune (Alt Cut)', release_year: 2021 },
+      ];
+      const matched = catalog.filter((item) => item.title.toLowerCase().includes(q));
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ items: matched, total: matched.length }),
+      });
+      return;
+    }
+
+    const itemMatch = /^\/api\/v1\/items\/(\d+)$/.exec(pathname);
+    if (method === 'GET' && itemMatch) {
+      const itemId = Number.parseInt(itemMatch[1], 10);
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: itemId,
+          library_id: 1,
+          kind: 'movie',
+          title: itemId === 42 ? 'Dune' : `Catalog Item #${itemId}`,
+          release_year: 2021,
+          duration_ms: 9_300_000,
+          poster_url: `/api/v1/blobs/poster-${itemId}.png`,
+          backdrop_url: `/api/v1/blobs/backdrop-${itemId}.png`,
+          overview: 'Paul Atreides travels to the most dangerous planet in the universe.',
+          versions: state.itemVersions[itemId] ?? [],
+        }),
+      });
+      return;
+    }
+
+    await route.fulfill({
+      status: 404,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: { code: 'not_found', message: `Unhandled ${method} ${pathname}` } }),
+    });
+  });
+
+  await page.route('**/admin/v1/**', async (route) => {
+    const rec = record(route);
+    const { method, pathname, searchParams, body } = rec;
+
+    if (method === 'GET' && pathname === '/admin/v1/setup/status') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ initialized: true }),
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/admin/v1/metrics') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/openmetrics-text; version=1.0.0; charset=utf-8',
+        body: state.metricsText,
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/admin/v1/security/rotate-keys') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ticket_active_epoch: 2,
+          ticket_key_count: 2,
+          worker_active_epoch: 3,
+          worker_key_count: 2,
+        }),
+      });
+      return;
+    }
+
+    // Playback
+    if (method === 'GET' && pathname === '/admin/v1/playback/active') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ streams: state.streams, total: state.streams.length }),
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/admin/v1/playback/diagnostics') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          summary: {
+            total_plans: 14,
+            by_tier: { direct_play: 9, cmaf_remux: 4, window_transcode: 1 },
+            by_reason: { bitrate_cap: 1 },
+          },
+          recent: [
+            {
+              timestamp: '2026-12-13T09:58:00Z',
+              protocol: 'native',
+              user_id: 2,
+              session_id: 9012,
+              item_id: 42,
+              asset_id: 4201,
+              tier: 'cmaf_remux',
+              profile_hash: 'prof-abc',
+              subtitle_delivery: 'sidecar_vtt',
+              source_video_codec: 'hevc',
+              source_width: 3840,
+              source_height: 2160,
+              source_hdr: true,
+              target_video_codec: 'hevc',
+              target_width: 3840,
+              target_height: 2160,
+              target_bitrate_bps: 42_000_000,
+              plan_duration_us: 420,
+            },
+          ],
+        }),
+      });
+      return;
+    }
+
+    const stopStreamMatch = /^\/admin\/v1\/playback\/active\/(\d+)\/stop$/.exec(pathname);
+    if (method === 'POST' && stopStreamMatch) {
+      const sid = Number.parseInt(stopStreamMatch[1], 10);
+      state.streams = state.streams.filter((s) => s.session_id !== sid);
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
+    // Workers
+    if (method === 'GET' && pathname === '/admin/v1/workers') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ workers: state.workers, total: state.workers.length }),
+      });
+      return;
+    }
+
+    const deleteWorkerMatch = /^\/admin\/v1\/workers\/([^/]+)$/.exec(pathname);
+    if (method === 'DELETE' && deleteWorkerMatch) {
+      const workerId = decodeURIComponent(deleteWorkerMatch[1]);
+      if (searchParams.drain === 'true') {
+        state.workers = state.workers.map((w) =>
+          w.worker_id === workerId ? { ...w, draining: true } : w,
+        );
+      } else {
+        state.workers = state.workers.filter((w) => w.worker_id !== workerId);
+      }
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
+    // Libraries & Jobs
+    if (method === 'GET' && pathname === '/admin/v1/libraries') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ libraries: state.libraries, total: state.libraries.length }),
+      });
+      return;
+    }
+
+    const deleteLibMatch = /^\/admin\/v1\/libraries\/(\d+)$/.exec(pathname);
+    if (method === 'DELETE' && deleteLibMatch) {
+      const libId = Number.parseInt(deleteLibMatch[1], 10);
+      state.libraries = state.libraries.filter((l) => l.id !== libId);
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
+    const exportLibMatch = /^\/admin\/v1\/libraries\/(\d+)\/metadata\/export$/.exec(pathname);
+    if (method === 'POST' && exportLibMatch) {
+      const libId = Number.parseInt(exportLibMatch[1], 10);
+      const codec = ((body as { codec?: string } | undefined)?.codec ?? 'goby') as
+        | 'goby'
+        | 'emby_nfo'
+        | 'plex';
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          job_id: 599,
+          kind: 'metadata_export',
+          library_id: libId,
+          codec,
+          enqueued: true,
+        }),
+      });
+      return;
+    }
+
+    const downloadExportMatch = /^\/admin\/v1\/metadata\/exports\/([^/]+)$/.exec(pathname);
+    if (method === 'GET' && downloadExportMatch) {
+      const blobKey = decodeURIComponent(downloadExportMatch[1]);
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'application/gzip',
+          'Content-Disposition': `attachment; filename="${blobKey}"`,
+        },
+        body: Buffer.from('mock-tar-gz-bytes'),
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/admin/v1/jobs') {
+      let filtered = [...state.jobs];
+      if (searchParams.state) {
+        filtered = filtered.filter((j) => j.state === searchParams.state);
+      }
+      if (searchParams.kind) {
+        filtered = filtered.filter((j) => j.kind === searchParams.kind);
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ jobs: filtered, total: filtered.length }),
+      });
+      return;
+    }
+
+    // Users & Sessions
+    if (method === 'GET' && pathname === '/admin/v1/users') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ users: state.users, total: state.users.length }),
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/admin/v1/users') {
+      const payload = (body ?? {}) as Record<string, unknown>;
+      const nextId = Math.max(0, ...state.users.map((u) => u.id)) + 1;
+      const nowIso = '2026-12-13T10:05:00Z';
+      const created = {
+        id: nextId,
+        username: String(payload.username ?? 'newuser'),
+        role: (payload.role === 'admin' ? 'admin' : 'user') as 'admin' | 'user',
+        disabled: false,
+        max_parental_rating:
+          payload.max_parental_rating !== undefined
+            ? (payload.max_parental_rating as number | null)
+            : null,
+        blocked_tags: Array.isArray(payload.blocked_tags)
+          ? (payload.blocked_tags as string[])
+          : [],
+        max_bitrate_bps: Number(payload.max_bitrate_bps ?? 0),
+        max_active_sessions: Number(payload.max_active_sessions ?? 0),
+        allow_transcode: Boolean(payload.allow_transcode ?? true),
+        allow_download: Boolean(payload.allow_download ?? false),
+        policy_version: 1,
+        allowed_libraries: Array.isArray(payload.allowed_libraries)
+          ? (payload.allowed_libraries as number[])
+          : [],
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      state.users.push(created);
+      await route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        body: JSON.stringify(created),
+      });
+      return;
+    }
+
+    const patchPolicyMatch = /^\/admin\/v1\/users\/(\d+)\/policy$/.exec(pathname);
+    if (method === 'PATCH' && patchPolicyMatch) {
+      const userId = Number.parseInt(patchPolicyMatch[1], 10);
+      const payload = (body ?? {}) as Record<string, unknown>;
+      let updatedUser = state.users.find((u) => u.id === userId);
+      if (updatedUser) {
+        updatedUser = {
+          ...updatedUser,
+          role: (payload.role as 'admin' | 'user') ?? updatedUser.role,
+          max_bitrate_bps:
+            payload.max_bitrate_bps !== undefined
+              ? Number(payload.max_bitrate_bps)
+              : updatedUser.max_bitrate_bps,
+          max_active_sessions:
+            payload.max_active_sessions !== undefined
+              ? Number(payload.max_active_sessions)
+              : updatedUser.max_active_sessions,
+          allow_transcode:
+            payload.allow_transcode !== undefined
+              ? Boolean(payload.allow_transcode)
+              : updatedUser.allow_transcode,
+          allow_download:
+            payload.allow_download !== undefined
+              ? Boolean(payload.allow_download)
+              : updatedUser.allow_download,
+          max_parental_rating: payload.clear_max_parental
+            ? null
+            : payload.max_parental_rating !== undefined
+              ? (payload.max_parental_rating as number)
+              : updatedUser.max_parental_rating,
+          blocked_tags: Array.isArray(payload.blocked_tags)
+            ? (payload.blocked_tags as string[])
+            : updatedUser.blocked_tags,
+          allowed_libraries: Array.isArray(payload.allowed_libraries)
+            ? (payload.allowed_libraries as number[])
+            : updatedUser.allowed_libraries,
+          policy_version: updatedUser.policy_version + 1,
+        };
+        state.users = state.users.map((u) => (u.id === userId ? updatedUser! : u));
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(updatedUser),
+      });
+      return;
+    }
+
+    const disableUserMatch = /^\/admin\/v1\/users\/(\d+)\/disable$/.exec(pathname);
+    if (method === 'POST' && disableUserMatch) {
+      const userId = Number.parseInt(disableUserMatch[1], 10);
+      state.users = state.users.map((u) => (u.id === userId ? { ...u, disabled: true } : u));
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
+    const userSessionsMatch = /^\/admin\/v1\/users\/(\d+)\/sessions$/.exec(pathname);
+    if (method === 'GET' && userSessionsMatch) {
+      const userId = Number.parseInt(userSessionsMatch[1], 10);
+      const list = state.sessionsByUser[userId] ?? [];
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ sessions: list, total: list.length }),
+      });
+      return;
+    }
+
+    const revokeSessionMatch = /^\/admin\/v1\/sessions\/(\d+)$/.exec(pathname);
+    if (method === 'DELETE' && revokeSessionMatch) {
+      const sid = Number.parseInt(revokeSessionMatch[1], 10);
+      for (const uid of Object.keys(state.sessionsByUser)) {
+        state.sessionsByUser[Number(uid)] = state.sessionsByUser[Number(uid)].filter(
+          (s) => s.id !== sid,
+        );
+      }
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
+    // Metadata
+    if (method === 'GET' && pathname === '/admin/v1/metadata/providers') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ providers: ['tmdb', 'tvdb'] }),
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/admin/v1/metadata/search') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          candidates: [
+            {
+              provider: 'tmdb',
+              external_id: '438631',
+              title: '沙丘',
+              original_title: 'Dune',
+              year: 2021,
+              kind: 'movie',
+              confidence: 0.94,
+              poster_url: '/api/v1/blobs/cand-tmdb-438631.png',
+              overview:
+                'Paul Atreides, a brilliant and gifted young man born into a great destiny beyond his understanding.',
+            },
+            {
+              provider: 'tmdb',
+              external_id: '841',
+              title: 'Dune',
+              year: 1984,
+              kind: 'movie',
+              confidence: 0.62,
+              poster_url: '/api/v1/blobs/cand-tmdb-841.png',
+              overview: 'In the year 10,191, the most precious substance in the universe is spice.',
+            },
+          ],
+        }),
+      });
+      return;
+    }
+
+    const getMetaMatch = /^\/admin\/v1\/items\/(\d+)\/metadata$/.exec(pathname);
+    if (method === 'GET' && getMetaMatch) {
+      const itemId = Number.parseInt(getMetaMatch[1], 10);
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          item_id: itemId,
+          metadata: {
+            format: 'goby.meta.v1',
+            version: 1,
+            kind: 'movie',
+            title: itemId === 42 ? 'Dune' : `Catalog Item #${itemId}`,
+            sort_title: 'Dune',
+            original_title: 'Dune',
+            tagline: 'Beyond fear, destiny awaits.',
+            overview: 'Paul Atreides travels to the most dangerous planet in the universe.',
+            release_year: 2021,
+            premiere_date: '2021-10-22',
+            parental_rating: 'PG-13',
+            community_rating: 8.1,
+            genres: ['Sci-Fi', 'Adventure'],
+            tags: ['imax', 'hdr'],
+            studios: ['Legendary Pictures'],
+            external_ids: { tmdb: '438631', imdb: 'tt1160419' },
+          },
+          locked_fields: ['title'],
+        }),
+      });
+      return;
+    }
+
+    const splitMatch = /^\/admin\/v1\/items\/(\d+)\/split$/.exec(pathname);
+    if (method === 'POST' && splitMatch) {
+      const sourceItemId = Number.parseInt(splitMatch[1], 10);
+      const payload = (body ?? {}) as { version_id: number; title?: string };
+      if (state.itemVersions[sourceItemId]) {
+        state.itemVersions[sourceItemId] = state.itemVersions[sourceItemId].filter(
+          (v) => v.id !== payload.version_id,
+        );
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          source_item_id: sourceItemId,
+          new_item_id: 99,
+          moved_version_id: payload.version_id,
+          copied_playstates: 2,
+          library_id: 1,
+        }),
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/admin/v1/items/merge') {
+      const payload = (body ?? {}) as { target_item_id: number; source_item_ids: number[] };
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          target_item_id: payload.target_item_id,
+          merged_source_ids: payload.source_item_ids,
+          moved_versions: payload.source_item_ids.length,
+          merged_playstates: 1,
+          library_id: 1,
+        }),
+      });
+      return;
+    }
+
+    await route.fulfill({
+      status: 404,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: { code: 'not_found', message: `Unhandled ${method} ${pathname}` } }),
+    });
+  });
+
+  return {
+    state,
+    requests,
+    pageErrors,
+    legacyRequests,
+    findRequests: (method: string, pathPattern: string | RegExp) =>
+      requests.filter((r) => {
+        if (r.method !== method) return false;
+        return typeof pathPattern === 'string'
+          ? r.pathname === pathPattern
+          : pathPattern.test(r.pathname);
+      }),
+  };
+}
+
+async function signIn(page: Page, initialHash = '') {
+  await page.goto(`${ADMIN_URL}/${initialHash}`);
+  await expect(page.getByRole('heading', { name: /GOBY ADMINISTRATION/i })).toBeVisible();
+  await page.locator('#admin-username').fill('admin');
+  await page.locator('#admin-password').fill('admin-secret-pass');
+  await page.getByRole('button', { name: /^Sign in$/i }).click();
+}
+
+test.describe('Goby Admin UX Polish E2E (Hermetic Chromium)', () => {
+  test('1. Overview health alerts strip & guarded security key rotation (1440x1000)', async ({
+    page,
+  }) => {
+    const harness = await installAdminMocks(page);
+    await signIn(page);
+
+    await expect(page.getByRole('heading', { name: 'Cluster Overview' })).toBeVisible();
+
+    // Verify structured System Health & Alerts panel renders ABOVE OpenMetrics Telemetry.
+    const alertsPanel = page.locator('.panel', {
+      has: page.getByRole('heading', { name: /System Health & Alerts/i }),
+    });
+    const metricsPanel = page.locator('.panel', {
+      has: page.getByRole('heading', { name: /OpenMetrics Telemetry/i }),
+    });
+    await expect(alertsPanel).toBeVisible();
+    await expect(metricsPanel).toBeVisible();
+
+    const alertsBox = await alertsPanel.boundingBox();
+    const metricsBox = await metricsPanel.boundingBox();
+    expect(alertsBox).not.toBeNull();
+    expect(metricsBox).not.toBeNull();
+    expect(alertsBox!.y).toBeLessThan(metricsBox!.y);
+
+    // Verify overall Degraded badge and individual degraded alert cards.
+    await expect(alertsPanel.locator('.badge-err').first()).toHaveText('Degraded');
+
+    const jobsCard = alertsPanel.locator('.health-alert-card.is-err', {
+      hasText: 'Background Jobs',
+    });
+    await expect(jobsCard).toBeVisible();
+    await expect(jobsCard).toContainText('3 failed');
+
+    const cqrsCard = alertsPanel.locator('.health-alert-card.is-err', {
+      hasText: 'CQRS Shards',
+    });
+    await expect(cqrsCard).toBeVisible();
+    await expect(cqrsCard).toContainText('1 degraded');
+
+    const searchCard = alertsPanel.locator('.health-alert-card.is-err', {
+      hasText: 'Search Index',
+    });
+    await expect(searchCard).toBeVisible();
+    await expect(searchCard).toContainText('Not Ready');
+
+    // Guarded Security Key Rotation: Escape cancels without calling POST /admin/v1/security/rotate-keys.
+    const ticketSecret = '2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    await page.locator('#rotate-ticket-keys').fill(ticketSecret);
+    await page.getByRole('button', { name: /^Rotate Security Keys$/i }).click();
+
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Confirm Live Security Key Rotation');
+
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    expect(harness.findRequests('POST', '/admin/v1/security/rotate-keys')).toHaveLength(0);
+
+    // Confirm rotation -> calls POST /admin/v1/security/rotate-keys and surfaces sticky Toast.
+    await page.getByRole('button', { name: /^Rotate Security Keys$/i }).click();
+    await expect(dialog).toBeVisible();
+
+    const rotateRespPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes('/admin/v1/security/rotate-keys') && res.request().method() === 'POST',
+    );
+    await dialog.getByRole('button', { name: /^Rotate Keys Now$/i }).click();
+    const rotateResp = await rotateRespPromise;
+    expect(rotateResp.status()).toBe(200);
+
+    const rotateReqs = harness.findRequests('POST', '/admin/v1/security/rotate-keys');
+    expect(rotateReqs).toHaveLength(1);
+    expect(rotateReqs[0].body).toEqual({ ticket_keys: ticketSecret });
+
+    const toast = page.locator('.toast-stack .toast-item.toast-ok');
+    await expect(toast).toBeVisible();
+    await expect(toast).toContainText(/Rotated security key ring/i);
+
+    expect(harness.pageErrors).toEqual([]);
+    expect(harness.legacyRequests).toEqual([]);
+  });
+
+  test('2. Libraries job diagnostics, filters, metadata export/download & guarded delete (1440x1000)', async ({
+    page,
+  }) => {
+    const harness = await installAdminMocks(page);
+    await signIn(page);
+
+    await page.getByRole('button', { name: /^Libraries/i }).click();
+    await expect(page.getByRole('heading', { name: 'Libraries & Scan Jobs' })).toBeVisible();
+
+    // Verify failed job displays payload context and inline + expandable last_error diagnostic.
+    const failedJobRow = page.locator('tbody tr', { hasText: '#501' }).first();
+    await expect(failedJobRow).toBeVisible();
+    await expect(failedJobRow).toContainText('lib:#1');
+    await expect(failedJobRow).toContainText('prefix:Action/2025');
+    await expect(failedJobRow).toContainText('force');
+    await expect(failedJobRow.locator('.job-error-preview')).toContainText('probe timeout');
+
+    await failedJobRow.getByRole('button', { name: /^Inspect Error$/i }).click();
+    const errorBox = page.locator('.job-error-box');
+    await expect(errorBox).toBeVisible();
+    await expect(errorBox).toContainText('corrupted-remux-4k.mkv (exit_code=124)');
+    await failedJobRow.getByRole('button', { name: /^Hide Error$/i }).click();
+    await expect(errorBox).toBeHidden();
+
+    // Change state & kind filters -> verify GET /admin/v1/jobs called with state= and kind=.
+    const stateFilterPromise = page.waitForResponse((res) => {
+      const url = new URL(res.url());
+      return (
+        url.pathname === '/admin/v1/jobs' &&
+        url.searchParams.get('state') === 'failed'
+      );
+    });
+    await page.locator('#jobs-state-filter').selectOption('failed');
+    await stateFilterPromise;
+    await expect(page.locator('tbody tr', { hasText: '#501' })).toBeVisible();
+    await expect(page.locator('tbody tr', { hasText: '#502' })).toHaveCount(0);
+
+    const kindFilterPromise = page.waitForResponse((res) => {
+      const url = new URL(res.url());
+      return (
+        url.pathname === '/admin/v1/jobs' &&
+        url.searchParams.get('state') === 'failed' &&
+        url.searchParams.get('kind') === 'library_scan'
+      );
+    });
+    await page.locator('#jobs-kind-filter').selectOption('library_scan');
+    await kindFilterPromise;
+
+    const filteredReqs = harness.findRequests('GET', '/admin/v1/jobs');
+    expect(
+      filteredReqs.some(
+        (r) => r.searchParams.state === 'failed' && r.searchParams.kind === 'library_scan',
+      ),
+    ).toBe(true);
+
+    // Reset filters so completed metadata_export job #502 is visible.
+    await page.locator('#jobs-state-filter').selectOption('');
+    await page.locator('#jobs-kind-filter').selectOption('');
+    const exportJobRow = page.locator('tbody tr', { hasText: '#502' }).first();
+    await expect(exportJobRow).toBeVisible();
+
+    // Trigger Export Metadata on Movies library -> POST /admin/v1/libraries/1/metadata/export.
+    const moviesRow = page.locator('tbody tr', { hasText: 'Movies' }).first();
+    const exportRespPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes('/admin/v1/libraries/1/metadata/export') &&
+        res.request().method() === 'POST',
+    );
+    await moviesRow.getByRole('button', { name: /^Export Metadata$/i }).click();
+    const exportResp = await exportRespPromise;
+    expect(exportResp.status()).toBe(202);
+    expect(harness.findRequests('POST', '/admin/v1/libraries/1/metadata/export')).toHaveLength(1);
+
+    // Download Archive on completed metadata_export job #502 -> GET /admin/v1/metadata/exports/{blobKey}.
+    const downloadRespPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes('/admin/v1/metadata/exports/export-lib1-abcdef123456.tar.gz') &&
+        res.request().method() === 'GET',
+    );
+    await exportJobRow.getByRole('button', { name: /^Download Archive$/i }).click();
+    const downloadResp = await downloadRespPromise;
+    expect(downloadResp.status()).toBe(200);
+    await expect(page.locator('.toast-stack .toast-item.toast-ok').last()).toContainText(
+      /Downloaded archive/i,
+    );
+
+    // Delete Library opens ConfirmDialog before calling DELETE.
+    const animeRow = page.locator('tbody tr', { hasText: 'Anime Vault' }).first();
+    await animeRow.getByRole('button', { name: /^Delete$/i }).click();
+
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Delete Library "Anime Vault"');
+    await dialog.getByRole('button', { name: /^Cancel$/i }).click();
+    await expect(dialog).toBeHidden();
+    expect(harness.findRequests('DELETE', '/admin/v1/libraries/2')).toHaveLength(0);
+
+    await animeRow.getByRole('button', { name: /^Delete$/i }).click();
+    await expect(dialog).toBeVisible();
+    const deleteRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/libraries/2') && res.request().method() === 'DELETE',
+    );
+    await dialog.getByRole('button', { name: /^Delete Library$/i }).click();
+    const deleteResp = await deleteRespPromise;
+    expect(deleteResp.status()).toBe(204);
+    await expect(page.locator('tbody tr', { hasText: 'Anime Vault' })).toHaveCount(0);
+
+    expect(harness.pageErrors).toEqual([]);
+    expect(harness.legacyRequests).toEqual([]);
+  });
+
+  test('3. Playback deep-link -> Metadata artwork/versions, Split, Re-ID posters/confidence & Merge chips (1440x1000)', async ({
+    page,
+  }) => {
+    const harness = await installAdminMocks(page);
+    await signIn(page);
+
+    // Navigate to PlaybackPage and verify live stream item ID links to #/metadata/42.
+    await page.getByRole('button', { name: /Active Playback/i }).click();
+    await expect(page.getByRole('heading', { name: /Active Playback & Diagnostics/i })).toBeVisible();
+
+    const liveStreamsPanel = page.locator('.panel', {
+      has: page.getByRole('heading', { name: /Live Streams/i }),
+    });
+    const deepLink = liveStreamsPanel.locator('a.item-link[href="#/metadata/42"]');
+    await expect(deepLink).toBeVisible();
+    await expect(deepLink).toHaveText('#42');
+
+    // Clicking the deep link auto-loads MetadataPage for item #42.
+    const metaLoadPromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/items/42/metadata') && res.request().method() === 'GET',
+    );
+    const detailLoadPromise = page.waitForResponse(
+      (res) => res.url().includes('/api/v1/items/42') && res.request().method() === 'GET',
+    );
+    await deepLink.click();
+    await Promise.all([metaLoadPromise, detailLoadPromise]);
+
+    await expect(page.getByRole('heading', { name: /Canonical Metadata/i })).toBeVisible();
+    await expect(page).toHaveURL(/#\/metadata\/42$/);
+    await expect(page.locator('#meta-title')).toHaveValue('Dune');
+
+    // Verify item artwork preview & media versions table from GET /api/v1/items/42.
+    const posterImg = page.locator('img.item-poster-thumb');
+    const backdropImg = page.locator('img.item-backdrop-thumb');
+    await expect(posterImg).toBeVisible();
+    await expect(backdropImg).toBeVisible();
+    await expect
+      .poll(async () =>
+        posterImg.evaluate((el) => (el as HTMLImageElement).complete && (el as HTMLImageElement).naturalWidth > 0),
+      )
+      .toBe(true);
+
+    const artworkPanel = page.locator('.panel', {
+      has: page.getByRole('heading', { name: /Item Artwork & Attached Media Versions \(2\)/i }),
+    });
+    await expect(artworkPanel).toContainText('4K HDR Remux');
+    await expect(artworkPanel).toContainText('1080p SDR BluRay');
+    await expect(artworkPanel).toContainText('3840×2160 · HEVC · 10-bit · HDR');
+
+    // Verify Split Version lists actual media versions and opens ConfirmDialog before splitting.
+    const splitSelect = page.locator('#split-version-select');
+    await expect(splitSelect).toBeVisible();
+    const optionTexts = await splitSelect.locator('option').allTextContents();
+    expect(optionTexts.some((t) => t.includes('#301') && t.includes('4K HDR Remux'))).toBe(true);
+    expect(optionTexts.some((t) => t.includes('#302') && t.includes('1080p SDR BluRay'))).toBe(true);
+
+    await splitSelect.selectOption('302');
+    await page.locator('#split-title').fill('Dune (1080p Cut)');
+    await page.getByRole('button', { name: /^Split Version$/i }).click();
+
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Split Version #302 Off Item #42');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    expect(harness.findRequests('POST', '/admin/v1/items/42/split')).toHaveLength(0);
+
+    await page.getByRole('button', { name: /^Split Version$/i }).click();
+    await expect(dialog).toBeVisible();
+    const splitRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/items/42/split') && res.request().method() === 'POST',
+    );
+    await dialog.getByRole('button', { name: /^Confirm Split$/i }).click();
+    const splitResp = await splitRespPromise;
+    expect(splitResp.status()).toBe(200);
+    expect(harness.findRequests('POST', '/admin/v1/items/42/split')[0].body).toEqual({
+      version_id: 302,
+      title: 'Dune (1080p Cut)',
+    });
+
+    // Run Search & Re-Identify with language filter -> verify language= sent, poster & confidence badge rendered.
+    const reidPanel = page.locator('.panel', {
+      has: page.getByRole('heading', { name: /Search & Re-Identify/i }),
+    });
+    await reidPanel.locator('#reid-language').fill('zh-CN');
+    const reidSearchPromise = page.waitForResponse((res) => {
+      const url = new URL(res.url());
+      return (
+        url.pathname === '/admin/v1/metadata/search' &&
+        url.searchParams.get('language') === 'zh-CN'
+      );
+    });
+    await reidPanel.getByRole('button', { name: /^Search$/i }).click();
+    await reidSearchPromise;
+
+    const firstCandidate = reidPanel.locator('.candidate-row').first();
+    await expect(firstCandidate).toBeVisible();
+    await expect(firstCandidate).toContainText('沙丘');
+    await expect(firstCandidate).toContainText('94% match');
+    const candPoster = firstCandidate.locator('img.candidate-poster');
+    await expect(candPoster).toBeVisible();
+    await expect
+      .poll(async () =>
+        candPoster.evaluate((el) => (el as HTMLImageElement).complete && (el as HTMLImageElement).naturalWidth > 0),
+      )
+      .toBe(true);
+
+    // Verify Merge Items catalog search adds removable source item chips.
+    const mergeSubpanel = page.locator('.subpanel', {
+      has: page.getByRole('heading', { name: /Merge Duplicate Items/i }),
+    });
+    await mergeSubpanel.locator('#merge-search-query').fill('Dune');
+    await mergeSubpanel.getByRole('button', { name: /^Find$/i }).click();
+
+    const dupRow43 = mergeSubpanel.locator('.search-result-item', { hasText: '#43' });
+    const dupRow44 = mergeSubpanel.locator('.search-result-item', { hasText: '#44' });
+    await expect(dupRow43).toBeVisible();
+    await expect(dupRow44).toBeVisible();
+
+    await dupRow43.getByRole('button', { name: /\+ Add Source/i }).click();
+    await dupRow44.getByRole('button', { name: /\+ Add Source/i }).click();
+
+    const chips = mergeSubpanel.locator('.chip-list .item-chip');
+    await expect(chips).toHaveCount(2);
+    await expect(chips.nth(0)).toContainText('Dune (Duplicate Rip)');
+    await expect(chips.nth(0)).toContainText('#43');
+    await expect(chips.nth(1)).toContainText('#44');
+
+    // Remove #44 chip and verify it disappears and input updates to "43".
+    await mergeSubpanel.getByRole('button', { name: 'Remove item #44' }).click();
+    await expect(chips).toHaveCount(1);
+    await expect(mergeSubpanel.locator('#merge-source-ids')).toHaveValue('43');
+
+    // Review Merge opens ConfirmDialog before calling POST /admin/v1/items/merge.
+    await mergeSubpanel.getByRole('button', { name: /^Review Merge$/i }).click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Confirm Lossless Merge into Item #42');
+    const mergeRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/items/merge') && res.request().method() === 'POST',
+    );
+    await dialog.getByRole('button', { name: /^Confirm Merge$/i }).click();
+    const mergeResp = await mergeRespPromise;
+    expect(mergeResp.status()).toBe(200);
+    expect(harness.findRequests('POST', '/admin/v1/items/merge')[0].body).toEqual({
+      target_item_id: 42,
+      source_item_ids: [43],
+    });
+
+    expect(harness.pageErrors).toEqual([]);
+    expect(harness.legacyRequests).toEqual([]);
+  });
+
+  test('4. Users Mbps/parental presets & destructive ConfirmDialogs on Users and Workers (1440x1000)', async ({
+    page,
+  }) => {
+    const harness = await installAdminMocks(page);
+    await signIn(page);
+
+    await page.getByRole('button', { name: /Users & RBAC/i }).click();
+    await expect(page.getByRole('heading', { name: /Users, RBAC Policies & Sessions/i })).toBeVisible();
+
+    // Create user with 8 Mbps preset & PG-13 (13) parental rating preset -> max_bitrate_bps: 8000000.
+    const createPanel = page.locator('.panel', {
+      has: page.getByRole('heading', { name: 'Create Managed User' }),
+    });
+    await createPanel.locator('#create-username').fill('charlie');
+    await createPanel.locator('#create-password').fill('charlie-secret-99');
+    await createPanel.locator('#create-role').selectOption('user');
+    await createPanel.getByRole('button', { name: /^8 Mbps$/i }).click();
+    await expect(createPanel.locator('#create-bitrate')).toHaveValue('8');
+    await createPanel.locator('#create-parental-preset').selectOption('13');
+    await expect(createPanel.locator('#create-parental')).toHaveValue('13');
+
+    const createRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/users') && res.request().method() === 'POST',
+    );
+    await createPanel.getByRole('button', { name: /^Create User$/i }).click();
+    const createResp = await createRespPromise;
+    expect(createResp.status()).toBe(201);
+
+    const createReqs = harness.findRequests('POST', '/admin/v1/users');
+    expect(createReqs).toHaveLength(1);
+    expect((createReqs[0].body as Record<string, unknown>).max_bitrate_bps).toBe(8_000_000);
+    expect((createReqs[0].body as Record<string, unknown>).max_parental_rating).toBe(13);
+
+    // Edit user policy with 15 Mbps preset & PG / TV-PG (10) preset -> PATCH max_bitrate_bps: 15000000.
+    const bobRow = page.locator('tbody tr', { hasText: 'bob' }).first();
+    await bobRow.getByRole('button', { name: /^Edit Policy$/i }).click();
+    const editPanel = page.locator('.panel-highlight', {
+      has: page.getByRole('heading', { name: /Edit RBAC Policy: bob/i }),
+    });
+    await expect(editPanel).toBeVisible();
+    await editPanel.getByRole('button', { name: /^15 Mbps$/i }).click();
+    await editPanel.locator('#edit-parental-preset').selectOption('10');
+
+    const patchRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/users/2/policy') && res.request().method() === 'PATCH',
+    );
+    await editPanel.getByRole('button', { name: /^Save Policy$/i }).click();
+    const patchResp = await patchRespPromise;
+    expect(patchResp.status()).toBe(200);
+    const patchBody = harness.findRequests('PATCH', '/admin/v1/users/2/policy')[0].body as Record<
+      string,
+      unknown
+    >;
+    expect(patchBody.max_bitrate_bps).toBe(15_000_000);
+    expect(patchBody.max_parental_rating).toBe(10);
+
+    // Revoke Session opens ConfirmDialog before calling DELETE /admin/v1/sessions/9012.
+    await bobRow.getByRole('button', { name: /^Sessions$/i }).click();
+    const sessionRow = page.locator('tbody tr', { hasText: 'living-room-tv' }).first();
+    await expect(sessionRow).toBeVisible();
+    await sessionRow.getByRole('button', { name: /^Revoke$/i }).click();
+
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Revoke Session #9012');
+    await dialog.getByRole('button', { name: /^Cancel$/i }).click();
+    await expect(dialog).toBeHidden();
+    expect(harness.findRequests('DELETE', '/admin/v1/sessions/9012')).toHaveLength(0);
+
+    await sessionRow.getByRole('button', { name: /^Revoke$/i }).click();
+    await expect(dialog).toBeVisible();
+    const revokeRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/sessions/9012') && res.request().method() === 'DELETE',
+    );
+    await dialog.getByRole('button', { name: /^Revoke Session$/i }).click();
+    const revokeResp = await revokeRespPromise;
+    expect(revokeResp.status()).toBe(204);
+
+    // Disable User opens ConfirmDialog before calling POST /admin/v1/users/2/disable.
+    await bobRow.getByRole('button', { name: /^Disable$/i }).click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Disable User "bob"');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    expect(harness.findRequests('POST', '/admin/v1/users/2/disable')).toHaveLength(0);
+
+    await bobRow.getByRole('button', { name: /^Disable$/i }).click();
+    await expect(dialog).toBeVisible();
+    const disableRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/users/2/disable') && res.request().method() === 'POST',
+    );
+    await dialog.getByRole('button', { name: /^Disable User$/i }).click();
+    const disableResp = await disableRespPromise;
+    expect(disableResp.status()).toBe(204);
+
+    // Navigate to WorkersPage -> Drain & Evict open ConfirmDialog before calling API.
+    await page.getByRole('button', { name: /Compute Workers/i }).click();
+    await expect(page.getByRole('heading', { name: 'Compute Worker Fleet' })).toBeVisible();
+
+    const gpuRow = page.locator('tbody tr', { hasText: 'gpu-worker-01' }).first();
+    await expect(gpuRow).toBeVisible();
+
+    // Drain -> Cancel first, then confirm.
+    await gpuRow.getByRole('button', { name: /^Drain$/i }).click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Drain Worker "gpu-worker-01"');
+    await dialog.getByRole('button', { name: /^Cancel$/i }).click();
+    await expect(dialog).toBeHidden();
+    expect(harness.findRequests('DELETE', '/admin/v1/workers/gpu-worker-01')).toHaveLength(0);
+
+    await gpuRow.getByRole('button', { name: /^Drain$/i }).click();
+    await expect(dialog).toBeVisible();
+    const drainRespPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes('/admin/v1/workers/gpu-worker-01?drain=true') &&
+        res.request().method() === 'DELETE',
+    );
+    await dialog.getByRole('button', { name: /^Drain Worker$/i }).click();
+    const drainResp = await drainRespPromise;
+    expect(drainResp.status()).toBe(204);
+    await expect(gpuRow).toContainText('draining');
+
+    // Evict -> Cancel first, then confirm.
+    const cpuRow = page.locator('tbody tr', { hasText: 'cpu-worker-02' }).first();
+    await cpuRow.getByRole('button', { name: /^Evict$/i }).click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Evict Worker "cpu-worker-02"');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    expect(harness.findRequests('DELETE', '/admin/v1/workers/cpu-worker-02')).toHaveLength(0);
+
+    await cpuRow.getByRole('button', { name: /^Evict$/i }).click();
+    await expect(dialog).toBeVisible();
+    const evictRespPromise = page.waitForResponse(
+      (res) =>
+        res.url().endsWith('/admin/v1/workers/cpu-worker-02') &&
+        res.request().method() === 'DELETE',
+    );
+    await dialog.getByRole('button', { name: /^Evict Worker$/i }).click();
+    const evictResp = await evictRespPromise;
+    expect(evictResp.status()).toBe(204);
+    await expect(page.locator('tbody tr', { hasText: 'cpu-worker-02' })).toHaveCount(0);
+
+    expect(harness.pageErrors).toEqual([]);
+    expect(harness.legacyRequests).toEqual([]);
+  });
+
+  test('5. Mobile viewport drawer & zero horizontal overflow across all 6 pages (375x812)', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 375, height: 812 });
+    const harness = await installAdminMocks(page);
+    await signIn(page);
+
+    const topbar = page.locator('.mobile-topbar');
+    const sidebar = page.locator('#admin-sidebar-nav');
+    const menuBtn = topbar.getByRole('button', { name: /^(Menu|Close)$/i });
+
+    await expect(topbar).toBeVisible();
+    await expect(menuBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(sidebar).not.toHaveClass(/is-open/);
+
+    // Open drawer -> closes on Escape.
+    await menuBtn.click();
+    await expect(menuBtn).toHaveAttribute('aria-expanded', 'true');
+    await expect(sidebar).toHaveClass(/is-open/);
+
+    await page.keyboard.press('Escape');
+    await expect(menuBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(sidebar).not.toHaveClass(/is-open/);
+
+    const assertNoHorizontalOverflow = async (label: string) => {
+      const metrics = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      }));
+      expect(
+        metrics.scrollWidth,
+        `${label}: horizontal overflow detected (scrollWidth=${metrics.scrollWidth} > innerWidth=${metrics.innerWidth})`,
+      ).toBeLessThanOrEqual(metrics.innerWidth + 1);
+    };
+
+    const navigateViaDrawer = async (navRegex: RegExp, headingRegex: RegExp) => {
+      await menuBtn.click();
+      await expect(sidebar).toHaveClass(/is-open/);
+      await sidebar.getByRole('button', { name: navRegex }).click();
+      // Drawer closes automatically upon navigation.
+      await expect(sidebar).not.toHaveClass(/is-open/);
+      await expect(menuBtn).toHaveAttribute('aria-expanded', 'false');
+      await expect(page.getByRole('heading', { name: headingRegex })).toBeVisible();
+    };
+
+    // 1. Overview
+    await expect(page.getByRole('heading', { name: 'Cluster Overview' })).toBeVisible();
+    await assertNoHorizontalOverflow('Overview');
+
+    // 2. Libraries (including expanded failed job diagnostic box)
+    await navigateViaDrawer(/^Libraries/i, /Libraries & Scan Jobs/i);
+    await expect(page.locator('tbody tr', { hasText: 'Movies' }).first()).toBeVisible();
+    await page
+      .locator('tbody tr', { hasText: '#501' })
+      .first()
+      .getByRole('button', { name: /^Inspect Error$/i })
+      .click();
+    await expect(page.locator('.job-error-box')).toBeVisible();
+    await assertNoHorizontalOverflow('Libraries (with expanded job error)');
+
+    // 3. Metadata (load item #42 + Re-ID candidates + Merge chips)
+    await navigateViaDrawer(/^Metadata/i, /Canonical Metadata/i);
+    await page.locator('#meta-item-id').fill('42');
+    await page.getByRole('button', { name: /^Load Metadata$/i }).click();
+    await expect(page.locator('img.item-poster-thumb')).toBeVisible();
+    const reidPanelMobile = page.locator('.panel', {
+      has: page.getByRole('heading', { name: /Search & Re-Identify/i }),
+    });
+    await reidPanelMobile.getByRole('button', { name: /^Search$/i }).click();
+    await expect(reidPanelMobile.locator('.candidate-row').first()).toBeVisible();
+    await assertNoHorizontalOverflow('Metadata (loaded item + Re-ID candidates)');
+
+    // 4. Users (including Edit Policy + Sessions panels)
+    await navigateViaDrawer(/Users & RBAC/i, /Users, RBAC Policies & Sessions/i);
+    const bobMobileRow = page.locator('tbody tr', { hasText: 'bob' }).first();
+    await expect(bobMobileRow).toBeVisible();
+    await bobMobileRow.getByRole('button', { name: /^Edit Policy$/i }).click();
+    await expect(page.getByRole('heading', { name: /Edit RBAC Policy: bob/i })).toBeVisible();
+    await assertNoHorizontalOverflow('Users (with Edit Policy)');
+
+    // 5. Playback
+    await navigateViaDrawer(/Active Playback/i, /Active Playback & Diagnostics/i);
+    await expect(page.locator('a.item-link[href="#/metadata/42"]').first()).toBeVisible();
+    await assertNoHorizontalOverflow('Playback');
+
+    // 6. Workers
+    await navigateViaDrawer(/Compute Workers/i, /Compute Worker Fleet/i);
+    await expect(page.locator('tbody tr', { hasText: 'gpu-worker-01' }).first()).toBeVisible();
+    await assertNoHorizontalOverflow('Workers');
+
+    expect(harness.pageErrors).toEqual([]);
+    expect(harness.legacyRequests).toEqual([]);
+  });
+});

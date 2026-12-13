@@ -1,0 +1,1435 @@
+import { expect, test, type Page } from '@playwright/test';
+
+const PLAYER_URL = (process.env.GOBY_PLAYER_URL || 'http://127.0.0.1:18180').replace(/\/+$/, '');
+const LOCAL_PREFS_KEY = 'goby.player.local.prefs.v1';
+
+/** Builds a valid silent 8kHz 8-bit mono PCM WAV buffer so Chromium decodes & seeks natively. */
+function buildSilentWav(durationSec: number): Buffer {
+  const sampleRate = 8000;
+  const numSamples = Math.max(1, Math.round(durationSec * sampleRate));
+  const buf = Buffer.alloc(44 + numSamples);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + numSamples, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16); // PCM fmt chunk size
+  buf.writeUInt16LE(1, 20); // PCM format
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate, 28); // byte rate
+  buf.writeUInt16LE(1, 32); // block align
+  buf.writeUInt16LE(8, 34); // bits per sample
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(numSamples, 40);
+  buf.fill(0x80, 44); // 8-bit unsigned PCM silence
+  return buf;
+}
+
+const MOCK_MEDIA_WAV = buildSilentWav(65);
+
+interface MockState {
+  user: {
+    id: number;
+    username: string;
+    role: string;
+    allow_download: boolean;
+    ui_prefs: Record<string, unknown>;
+  };
+  itemStates: Map<
+    number,
+    {
+      watched: boolean;
+      favorite: boolean;
+      position_ms: number;
+      play_count: number;
+      last_played_unix: number;
+      unplayed_count: number;
+      played_percent: number;
+    }
+  >;
+  prefsPatches: Array<Record<string, unknown>>;
+  libraryRequests: string[];
+  failNextHome: boolean;
+  failNextSearch: boolean;
+  homeFailuresServed: number;
+  searchFailuresServed: number;
+}
+
+interface MockFixtureOptions {
+  failFirstHome?: boolean;
+  failFirstSearch?: boolean;
+}
+
+function createMockBackend(opts: MockFixtureOptions = {}) {
+  const state: MockState = {
+    user: {
+      id: 7,
+      username: 'viewer',
+      role: 'user',
+      allow_download: true,
+      ui_prefs: {
+        preferred_audio_lang: '',
+        preferred_sub_lang: '',
+        auto_play_next: true,
+        auto_skip_intro: false,
+        auto_skip_credits: false,
+        subtitle_font_scale: 1,
+        subtitle_bg_opacity: 0.72,
+        subtitle_bottom_offset: 4,
+      },
+    },
+    itemStates: new Map([
+      [
+        101,
+        {
+          watched: false,
+          favorite: false,
+          position_ms: 15_000,
+          play_count: 0,
+          last_played_unix: 1700000100,
+          unplayed_count: 0,
+          played_percent: 12.5,
+        },
+      ],
+      [
+        102,
+        {
+          watched: false,
+          favorite: true,
+          position_ms: 1_200_000,
+          play_count: 0,
+          last_played_unix: 1700000090,
+          unplayed_count: 0,
+          played_percent: 22,
+        },
+      ],
+      [
+        103,
+        {
+          watched: false,
+          favorite: false,
+          position_ms: 600_000,
+          play_count: 0,
+          last_played_unix: 1700000080,
+          unplayed_count: 0,
+          played_percent: 15,
+        },
+      ],
+      [
+        200,
+        {
+          watched: false,
+          favorite: false,
+          position_ms: 0,
+          play_count: 0,
+          last_played_unix: 0,
+          unplayed_count: 4,
+          played_percent: 0,
+        },
+      ],
+      [
+        201,
+        {
+          watched: false,
+          favorite: false,
+          position_ms: 0,
+          play_count: 0,
+          last_played_unix: 0,
+          unplayed_count: 2,
+          played_percent: 0,
+        },
+      ],
+      [
+        202,
+        {
+          watched: false,
+          favorite: false,
+          position_ms: 0,
+          play_count: 0,
+          last_played_unix: 0,
+          unplayed_count: 2,
+          played_percent: 0,
+        },
+      ],
+      [
+        211,
+        {
+          watched: false,
+          favorite: false,
+          position_ms: 420_000,
+          play_count: 0,
+          last_played_unix: 1700000070,
+          unplayed_count: 0,
+          played_percent: 25,
+        },
+      ],
+      [
+        212,
+        {
+          watched: false,
+          favorite: false,
+          position_ms: 300_000,
+          play_count: 0,
+          last_played_unix: 1700000060,
+          unplayed_count: 0,
+          played_percent: 18,
+        },
+      ],
+      [
+        221,
+        {
+          watched: false,
+          favorite: false,
+          position_ms: 510_000,
+          play_count: 0,
+          last_played_unix: 1700000050,
+          unplayed_count: 0,
+          played_percent: 30,
+        },
+      ],
+      [
+        222,
+        {
+          watched: false,
+          favorite: false,
+          position_ms: 0,
+          play_count: 0,
+          last_played_unix: 0,
+          unplayed_count: 0,
+          played_percent: 0,
+        },
+      ],
+      [
+        300,
+        {
+          watched: false,
+          favorite: false,
+          position_ms: 0,
+          play_count: 0,
+          last_played_unix: 0,
+          unplayed_count: 0,
+          played_percent: 0,
+        },
+      ],
+      [
+        301,
+        {
+          watched: false,
+          favorite: false,
+          position_ms: 0,
+          play_count: 0,
+          last_played_unix: 0,
+          unplayed_count: 0,
+          played_percent: 0,
+        },
+      ],
+      [
+        302,
+        {
+          watched: false,
+          favorite: false,
+          position_ms: 0,
+          play_count: 0,
+          last_played_unix: 0,
+          unplayed_count: 0,
+          played_percent: 0,
+        },
+      ],
+    ]),
+    prefsPatches: [],
+    libraryRequests: [],
+    failNextHome: Boolean(opts.failFirstHome),
+    failNextSearch: Boolean(opts.failFirstSearch),
+    homeFailuresServed: 0,
+    searchFailuresServed: 0,
+  };
+
+  const getUserState = (id: number) =>
+    state.itemStates.get(id) ?? {
+      watched: false,
+      favorite: false,
+      position_ms: 0,
+      play_count: 0,
+      last_played_unix: 0,
+      unplayed_count: 0,
+      played_percent: 0,
+    };
+
+  const views = [
+    { id: 10, name: 'Cinema Vault', kind: 'mixed', item_count: 4 },
+    { id: 20, name: 'Music Room', kind: 'music', item_count: 3 },
+  ];
+
+  const baseItems: Array<Record<string, unknown>> = [
+    {
+      id: 101,
+      library_id: 10,
+      kind: 'movie',
+      title: 'Solar Drift',
+      sort_title: 'solar drift',
+      release_year: 2025,
+      community_rating: 8.7,
+      duration_ms: 120_000,
+      overview: 'A quiet probe navigates the outer heliosphere.',
+      genres: ['Sci-Fi', 'Drama'],
+      versions: [
+        {
+          id: 1001,
+          item_id: 101,
+          label: '4K HDR Remux',
+          is_default: true,
+          assets: [
+            {
+              id: 501,
+              version_id: 1001,
+              part_index: 0,
+              library_id: 10,
+              rel_path: 'Solar Drift (2025) [2160p].mkv',
+              file_size: 8_500_000_000,
+              mtime_ns: 1,
+              container: 'mkv',
+              duration_ms: 120_000,
+              bitrate_bps: 22_000_000,
+              media_revision: 1,
+              status: 'ready',
+              probe_source: 'rust',
+              streams: [
+                {
+                  asset_id: 501,
+                  stream_index: 0,
+                  kind: 'video',
+                  codec: 'hevc',
+                  width: 3840,
+                  height: 2160,
+                  bit_depth: 10,
+                },
+                {
+                  asset_id: 501,
+                  stream_index: 1,
+                  kind: 'audio',
+                  codec: 'aac',
+                  channels: 6,
+                  language: 'eng',
+                  title: 'English 5.1',
+                  is_default: true,
+                },
+                {
+                  asset_id: 501,
+                  stream_index: 2,
+                  kind: 'subtitle',
+                  codec: 'vtt',
+                  language: 'eng',
+                  title: 'English',
+                  is_default: true,
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: 1002,
+          item_id: 101,
+          label: '1080p WebDL',
+          is_default: false,
+          assets: [
+            {
+              id: 502,
+              version_id: 1002,
+              part_index: 0,
+              library_id: 10,
+              rel_path: 'Solar Drift (2025) [1080p].mp4',
+              file_size: 2_100_000_000,
+              mtime_ns: 1,
+              container: 'mp4',
+              duration_ms: 120_000,
+              bitrate_bps: 6_500_000,
+              media_revision: 1,
+              status: 'ready',
+              probe_source: 'rust',
+              streams: [
+                {
+                  asset_id: 502,
+                  stream_index: 0,
+                  kind: 'video',
+                  codec: 'h264',
+                  width: 1920,
+                  height: 1080,
+                  bit_depth: 8,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: 102,
+      library_id: 10,
+      kind: 'movie',
+      title: 'Glass Horizon',
+      sort_title: 'glass horizon',
+      release_year: 2024,
+      community_rating: 9.2,
+      duration_ms: 5_400_000,
+      overview: 'Coastal architects map an ancient tidal sanctuary.',
+      genres: ['Mystery'],
+    },
+    {
+      id: 103,
+      library_id: 10,
+      kind: 'movie',
+      title: 'Amber Meridian',
+      sort_title: 'amber meridian',
+      release_year: 2022,
+      community_rating: 7.9,
+      duration_ms: 4_800_000,
+    },
+    {
+      id: 200,
+      library_id: 10,
+      kind: 'series',
+      title: 'Starlight Archive',
+      sort_title: 'starlight archive',
+      release_year: 2023,
+      community_rating: 8.9,
+      overview: 'Two-season anthology chronicling orbital relay stations.',
+      genres: ['Sci-Fi', 'Anthology'],
+      versions: [
+        { id: 2001, item_id: 200, label: '4K Master', is_default: true, assets: [] },
+        { id: 2002, item_id: 200, label: '1080p Archive', is_default: false, assets: [] },
+      ],
+    },
+    {
+      id: 201,
+      library_id: 10,
+      kind: 'season',
+      title: 'Season 1',
+      sort_title: 'season 01',
+      series_id: 200,
+      parent_id: 200,
+      group_num: 1,
+    },
+    {
+      id: 202,
+      library_id: 10,
+      kind: 'season',
+      title: 'Season 2',
+      sort_title: 'season 02',
+      series_id: 200,
+      parent_id: 200,
+      group_num: 2,
+    },
+    {
+      id: 211,
+      library_id: 10,
+      kind: 'episode',
+      title: 'First Signal',
+      sort_title: 's01e01 first signal',
+      series_id: 200,
+      parent_id: 201,
+      group_num: 1,
+      item_num: 1,
+      duration_ms: 1_800_000,
+    },
+    {
+      id: 212,
+      library_id: 10,
+      kind: 'episode',
+      title: 'Deep Echo',
+      sort_title: 's01e02 deep echo',
+      series_id: 200,
+      parent_id: 201,
+      group_num: 1,
+      item_num: 2,
+      duration_ms: 1_920_000,
+    },
+    {
+      id: 221,
+      library_id: 10,
+      kind: 'episode',
+      title: 'Return Orbit',
+      sort_title: 's02e01 return orbit',
+      series_id: 200,
+      parent_id: 202,
+      group_num: 2,
+      item_num: 1,
+      duration_ms: 2_100_000,
+      versions: [
+        {
+          id: 2211,
+          item_id: 221,
+          label: 'Director Cut 4K',
+          is_default: true,
+          assets: [
+            {
+              id: 621,
+              version_id: 2211,
+              part_index: 0,
+              library_id: 10,
+              rel_path: 'S02E01-4K.mkv',
+              file_size: 4_200_000_000,
+              mtime_ns: 1,
+              container: 'mkv',
+              duration_ms: 2_100_000,
+              bitrate_bps: 16_000_000,
+              media_revision: 1,
+              status: 'ready',
+              probe_source: 'rust',
+              streams: [
+                {
+                  asset_id: 621,
+                  stream_index: 0,
+                  kind: 'video',
+                  codec: 'hevc',
+                  width: 3840,
+                  height: 2160,
+                  bit_depth: 10,
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: 2212,
+          item_id: 221,
+          label: 'Broadcast 1080p',
+          is_default: false,
+          assets: [
+            {
+              id: 622,
+              version_id: 2212,
+              part_index: 0,
+              library_id: 10,
+              rel_path: 'S02E01-1080p.mp4',
+              file_size: 1_400_000_000,
+              mtime_ns: 1,
+              container: 'mp4',
+              duration_ms: 2_100_000,
+              bitrate_bps: 5_200_000,
+              media_revision: 1,
+              status: 'ready',
+              probe_source: 'rust',
+              streams: [
+                {
+                  asset_id: 622,
+                  stream_index: 0,
+                  kind: 'video',
+                  codec: 'h264',
+                  width: 1920,
+                  height: 1080,
+                  bit_depth: 8,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: 222,
+      library_id: 10,
+      kind: 'episode',
+      title: 'Final Beacon',
+      sort_title: 's02e02 final beacon',
+      series_id: 200,
+      parent_id: 202,
+      group_num: 2,
+      item_num: 2,
+      duration_ms: 2_040_000,
+    },
+    {
+      id: 300,
+      library_id: 20,
+      kind: 'album',
+      title: 'Orbital Suites',
+      sort_title: 'orbital suites',
+      release_year: 2025,
+      overview: 'Ambient synthesizer sketches recorded live.',
+    },
+    {
+      id: 301,
+      library_id: 20,
+      kind: 'track',
+      title: 'Orbital Overture',
+      sort_title: 'orbital overture',
+      parent_id: 300,
+      item_num: 1,
+      duration_ms: 215_000,
+    },
+    {
+      id: 302,
+      library_id: 20,
+      kind: 'track',
+      title: 'Orbital Telemetry',
+      sort_title: 'orbital telemetry',
+      parent_id: 300,
+      item_num: 2,
+      duration_ms: 198_000,
+    },
+  ];
+
+  const withState = (entry: Record<string, unknown>) => ({
+    ...entry,
+    user_state: { ...getUserState(Number(entry.id)) },
+  });
+
+  const findItem = (id: number) => {
+    const entry = baseItems.find((item) => item.id === id);
+    return entry ? withState(entry) : null;
+  };
+
+  async function install(page: Page) {
+    const pageErrors: string[] = [];
+    const forbiddenRequests: string[] = [];
+
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+    page.on('request', (req) => {
+      const url = req.url();
+      if (/\/emby\//i.test(url) || /\/admin\/v1\b/i.test(url)) {
+        forbiddenRequests.push(`${req.method()} ${url}`);
+      }
+    });
+
+    await page.routeWebSocket('**/api/v1/events*', () => {
+      // Keep native realtime event socket accepted without backend dependency.
+    });
+
+    await page.route('**/media/v1/**', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname.endsWith('.vtt')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/vtt; charset=utf-8',
+          body: ['WEBVTT', '', '00:00:01.000 --> 00:01:00.000', 'Mock subtitle line', ''].join(
+            '\n',
+          ),
+        });
+        return;
+      }
+      if (url.pathname.endsWith('trickplay.bif')) {
+        await route.fulfill({ status: 404, body: '' });
+        return;
+      }
+      const rangeHeader = route.request().headers()['range'];
+      if (rangeHeader) {
+        const match = rangeHeader.match(/bytes=(\d+)-(\d*)/);
+        if (match) {
+          const start = Number(match[1]);
+          const end = match[2] ? Math.min(Number(match[2]), MOCK_MEDIA_WAV.length - 1) : MOCK_MEDIA_WAV.length - 1;
+          const slice = MOCK_MEDIA_WAV.subarray(start, end + 1);
+          await route.fulfill({
+            status: 206,
+            headers: {
+              'Content-Type': 'audio/wav',
+              'Accept-Ranges': 'bytes',
+              'Content-Range': `bytes ${start}-${end}/${MOCK_MEDIA_WAV.length}`,
+              'Content-Length': String(slice.length),
+            },
+            body: slice,
+          });
+          return;
+        }
+      }
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'audio/wav',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(MOCK_MEDIA_WAV.length),
+        },
+        body: MOCK_MEDIA_WAV,
+      });
+    });
+
+    await page.route('**/api/v1/**', async (route) => {
+      const req = route.request();
+      const method = req.method();
+      const url = new URL(req.url());
+      const path = url.pathname;
+
+      const json = (status: number, body: unknown) =>
+        route.fulfill({
+          status,
+          contentType: 'application/json',
+          body: JSON.stringify(body),
+        });
+
+      if (method === 'POST' && path === '/api/v1/auth/login') {
+        await json(200, {
+          access_token: 'mock-access-token',
+          session_id: 42,
+          user: state.user,
+        });
+        return;
+      }
+
+      if (method === 'POST' && path === '/api/v1/auth/logout') {
+        await route.fulfill({ status: 204, body: '' });
+        return;
+      }
+
+      if (method === 'GET' && path === '/api/v1/auth/me') {
+        await json(200, {
+          session_id: 42,
+          user: state.user,
+        });
+        return;
+      }
+
+      if (method === 'PATCH' && path === '/api/v1/auth/me/preferences') {
+        const payload = (req.postDataJSON() ?? {}) as { ui_prefs?: Record<string, unknown> };
+        const patch = payload.ui_prefs ?? {};
+        state.prefsPatches.push(patch);
+        state.user = {
+          ...state.user,
+          ui_prefs: {
+            ...state.user.ui_prefs,
+            ...patch,
+          },
+        };
+        await json(200, {
+          session_id: 42,
+          user: state.user,
+        });
+        return;
+      }
+
+      if (method === 'GET' && path === '/api/v1/home') {
+        if (state.failNextHome) {
+          state.failNextHome = false;
+          state.homeFailuresServed += 1;
+          await json(500, {
+            error: { code: 'internal_error', message: 'Temporary home feed outage.' },
+          });
+          return;
+        }
+        const resumeIds = [101, 102, 103, 211, 212, 221];
+        const nextUpIds = [212, 221, 222];
+        const latestIds = [101, 102, 200, 300];
+        await json(200, {
+          views,
+          resume: resumeIds.map((id) => findItem(id)).filter(Boolean),
+          next_up: nextUpIds.map((id) => findItem(id)).filter(Boolean),
+          latest: latestIds.map((id) => findItem(id)).filter(Boolean),
+        });
+        return;
+      }
+
+      const libMatch = path.match(/^\/api\/v1\/libraries\/(\d+)\/items$/);
+      if (method === 'GET' && libMatch) {
+        const libraryId = Number(libMatch[1]);
+        state.libraryRequests.push(url.search);
+        const kind = url.searchParams.get('kind') || '';
+        const sortBy = url.searchParams.get('sort_by') || 'sort_title';
+        const desc = url.searchParams.get('desc') === 'true';
+
+        let items = baseItems
+          .filter(
+            (entry) =>
+              entry.library_id === libraryId &&
+              entry.kind !== 'season' &&
+              (!kind || entry.kind === kind),
+          )
+          .map(withState);
+
+        items.sort((a, b) => {
+          let cmp = 0;
+          if (sortBy === 'community_rating') {
+            cmp = Number(a.community_rating ?? 0) - Number(b.community_rating ?? 0);
+          } else {
+            cmp = String(a.sort_title ?? '').localeCompare(String(b.sort_title ?? ''));
+          }
+          return desc ? -cmp : cmp;
+        });
+
+        await json(200, {
+          items,
+          total: items.length,
+          offset: Number(url.searchParams.get('offset') ?? 0),
+          limit: Number(url.searchParams.get('limit') ?? 48),
+        });
+        return;
+      }
+
+      if (method === 'GET' && path === '/api/v1/search') {
+        if (state.failNextSearch) {
+          state.failNextSearch = false;
+          state.searchFailuresServed += 1;
+          await json(500, {
+            error: { code: 'search_unavailable', message: 'Search service temporarily unavailable.' },
+          });
+          return;
+        }
+        const q = (url.searchParams.get('q') ?? '').trim().toLowerCase();
+        const kindsParam = (url.searchParams.get('kinds') ?? '').trim();
+        const kinds = kindsParam ? kindsParam.split(',').filter(Boolean) : [];
+        const items = baseItems
+          .filter((entry) => {
+            if (entry.kind === 'season') return false;
+            const titleMatch = !q || String(entry.title).toLowerCase().includes(q);
+            const kindMatch = kinds.length === 0 || kinds.includes(String(entry.kind));
+            return titleMatch && kindMatch;
+          })
+          .map(withState);
+        await json(200, { items, total: items.length });
+        return;
+      }
+
+      const itemMatch = path.match(/^\/api\/v1\/items\/(\d+)$/);
+      if (method === 'GET' && itemMatch) {
+        const item = findItem(Number(itemMatch[1]));
+        if (!item) {
+          await json(404, { error: { code: 'not_found', message: 'Item not found.' } });
+          return;
+        }
+        await json(200, item);
+        return;
+      }
+
+      const watchedMatch = path.match(/^\/api\/v1\/items\/(\d+)\/watched$/);
+      if (method === 'POST' && watchedMatch) {
+        const id = Number(watchedMatch[1]);
+        const payload = (req.postDataJSON() ?? {}) as { watched?: boolean };
+        const prev = getUserState(id);
+        const next = {
+          ...prev,
+          watched: Boolean(payload.watched),
+          played_percent: payload.watched ? 100 : 0,
+        };
+        state.itemStates.set(id, next);
+        await json(200, {
+          item_id: id,
+          watched: next.watched,
+          position_ms: next.position_ms,
+          play_count: next.play_count,
+          favorite: next.favorite,
+          last_played_unix: next.last_played_unix,
+        });
+        return;
+      }
+
+      const favMatch = path.match(/^\/api\/v1\/items\/(\d+)\/favorite$/);
+      if (method === 'POST' && favMatch) {
+        const id = Number(favMatch[1]);
+        const payload = (req.postDataJSON() ?? {}) as { favorite?: boolean };
+        const prev = getUserState(id);
+        const next = {
+          ...prev,
+          favorite: Boolean(payload.favorite),
+        };
+        state.itemStates.set(id, next);
+        await json(200, {
+          item_id: id,
+          watched: next.watched,
+          position_ms: next.position_ms,
+          play_count: next.play_count,
+          favorite: next.favorite,
+          last_played_unix: next.last_played_unix,
+        });
+        return;
+      }
+
+      const seasonsMatch = path.match(/^\/api\/v1\/series\/(\d+)\/seasons$/);
+      if (method === 'GET' && seasonsMatch) {
+        const parentId = Number(seasonsMatch[1]);
+        const children = baseItems
+          .filter((entry) => entry.parent_id === parentId)
+          .map(withState);
+        await json(200, { items: children, total: children.length });
+        return;
+      }
+
+      const episodesMatch = path.match(/^\/api\/v1\/series\/(\d+)\/episodes$/);
+      if (method === 'GET' && episodesMatch) {
+        const seriesId = Number(episodesMatch[1]);
+        const seasonId = Number(url.searchParams.get('season_id') ?? 0);
+        const episodes = baseItems
+          .filter(
+            (entry) =>
+              entry.kind === 'episode' &&
+              entry.series_id === seriesId &&
+              (!seasonId || entry.parent_id === seasonId),
+          )
+          .map(withState);
+        await json(200, { items: episodes, total: episodes.length });
+        return;
+      }
+
+      if (method === 'GET' && path === '/api/v1/playback/capabilities') {
+        await json(200, {
+          api_version: 'v1',
+          media_base_path: '/media/v1',
+          ticket_query_param: 'ticket',
+          ticket_max_ttl_ms: 3600_000,
+          grid_duration_ms: 4_000,
+          supported_tiers: ['direct_play', 'cmaf_remux', 'window_transcode'],
+          rendition_ladder: [
+            { name: '2160p-20m', width: 3840, height: 2160, bitrate_bps: 20_000_000 },
+            { name: '1080p-8m', width: 1920, height: 1080, bitrate_bps: 8_000_000 },
+            { name: '720p-4m', width: 1280, height: 720, bitrate_bps: 4_000_000 },
+          ],
+          features: {
+            cmaf_remux: true,
+            demuxed_hybrid: true,
+            window_transcode: true,
+            signed_tickets: true,
+            external_subtitles: true,
+            single_rtt_bootstrap: true,
+          },
+        });
+        return;
+      }
+
+      if (method === 'POST' && path === '/api/v1/playback/sessions') {
+        const payload = (req.postDataJSON() ?? {}) as {
+          item_id?: number;
+          start_position_ms?: number;
+        };
+        const itemId = payload.item_id ?? 101;
+        const isAudio = itemId === 301 || itemId === 302;
+        if (isAudio) {
+          await json(200, {
+            session_id: 900 + itemId,
+            item_id: itemId,
+            asset_id: 601,
+            media_revision: 1,
+            tier: 'direct_play',
+            profile_hash: 'audio-direct',
+            stream_url: `/media/v1/assets/601/direct?ticket=mock-audio-${itemId}`,
+            ticket: `mock-audio-${itemId}`,
+            expires_at_unix_ms: Date.now() + 3600_000,
+            duration_ms: itemId === 301 ? 215_000 : 198_000,
+            position_ms: 0,
+            grid_duration_ms: 4_000,
+            selected_audio_idx: 0,
+            selected_sub_idx: -1,
+            subtitle_delivery: 'none',
+            audio_tracks: [],
+            subtitle_tracks: [],
+            markers: [],
+          });
+          return;
+        }
+
+        await json(200, {
+          session_id: 801,
+          item_id: itemId,
+          asset_id: 501,
+          media_revision: 1,
+          tier: 'direct_play',
+          profile_hash: 'direct-v1',
+          stream_url: '/media/v1/assets/501/direct?ticket=mock-video-ticket',
+          ticket: 'mock-video-ticket',
+          expires_at_unix_ms: Date.now() + 3600_000,
+          duration_ms: 65_000,
+          position_ms:
+            typeof payload.start_position_ms === 'number' ? payload.start_position_ms : 15_000,
+          grid_duration_ms: 4_000,
+          selected_audio_idx: 1,
+          selected_sub_idx: 2,
+          subtitle_delivery: 'external',
+          audio_tracks: [
+            {
+              index: 1,
+              codec: 'aac',
+              channels: 6,
+              language: 'eng',
+              title: 'English 5.1',
+              is_default: true,
+            },
+            {
+              index: 3,
+              codec: 'aac',
+              channels: 2,
+              language: 'jpn',
+              title: 'Japanese Stereo',
+              is_default: false,
+            },
+          ],
+          subtitle_tracks: [
+            {
+              index: 2,
+              codec: 'vtt',
+              language: 'eng',
+              title: 'English',
+              is_default: true,
+              is_forced: false,
+              is_external: true,
+              url: '/media/v1/assets/501/subtitles/2.vtt?ticket=mock-video-ticket',
+            },
+            {
+              index: 4,
+              codec: 'vtt',
+              language: 'zho',
+              title: 'Chinese',
+              is_default: false,
+              is_forced: false,
+              is_external: true,
+              url: '/media/v1/assets/501/subtitles/4.vtt?ticket=mock-video-ticket',
+            },
+          ],
+          markers: [
+            { kind: 'intro', start_ms: 5_000, end_ms: 45_000, title: 'Opening', source: 'manual' },
+            { kind: 'chapter', start_ms: 0, end_ms: 30_000, title: 'Act I' },
+            { kind: 'chapter', start_ms: 30_000, end_ms: 65_000, title: 'Act II' },
+          ],
+        });
+        return;
+      }
+
+      if (method === 'POST' && path === '/api/v1/playback/progress') {
+        await route.fulfill({ status: 204, body: '' });
+        return;
+      }
+
+      if (method === 'POST' && path === '/api/v1/playback/stop') {
+        const payload = (req.postDataJSON() ?? {}) as { item_id?: number; position_ms?: number };
+        const id = payload.item_id ?? 101;
+        const cur = getUserState(id);
+        await json(200, {
+          item_id: id,
+          watched: cur.watched,
+          position_ms: payload.position_ms ?? cur.position_ms,
+          play_count: cur.play_count,
+          favorite: cur.favorite,
+          last_played_unix: cur.last_played_unix,
+        });
+        return;
+      }
+
+      if (method === 'GET' && path === '/api/v1/collections') {
+        await json(200, { collections: [], total: 0, offset: 0, limit: 100 });
+        return;
+      }
+
+      await json(404, { error: { code: 'unmocked_route', message: `Unmocked ${method} ${path}` } });
+    });
+
+    return {
+      state,
+      assertClean() {
+        expect(pageErrors, 'Expected zero uncaught pageerror exceptions').toEqual([]);
+        expect(forbiddenRequests, 'Expected zero /emby/ or /admin/v1 requests').toEqual([]);
+      },
+    };
+  }
+
+  return { state, install };
+}
+
+async function signIn(page: Page) {
+  await page.goto(PLAYER_URL);
+  await page.getByPlaceholder('Enter username').fill('viewer');
+  await page.getByPlaceholder('Enter password').fill('viewer-pass');
+  await page.getByRole('button', { name: /Sign In/i }).click();
+  await expect(page.locator('.topbar')).toBeVisible();
+}
+
+async function assertNoHorizontalOverflow(page: Page, screenName: string) {
+  const metrics = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }));
+  expect(
+    metrics.scrollWidth,
+    `${screenName}: scrollWidth (${metrics.scrollWidth}) exceeded innerWidth (${metrics.innerWidth})`,
+  ).toBeLessThanOrEqual(metrics.innerWidth + 1);
+}
+
+test.describe('Player UX Polish E2E (Hermetic Chromium)', () => {
+  test('1. Desktop Browse, URL State Persistence & Error Retry (1440x900)', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const mock = createMockBackend({ failFirstHome: true, failFirstSearch: true });
+    const guard = await mock.install(page);
+
+    // Login -> initial Home fails once -> verify Retry button recovers cleanly.
+    await signIn(page);
+    await expect(page.getByRole('alert')).toContainText(/Temporary home feed outage/i);
+    await expect(page.getByRole('button', { name: /^Retry$/i })).toBeVisible();
+    await page.getByRole('button', { name: /^Retry$/i }).click();
+
+    // Home renders horizontal scroll shelves for Continue Watching / Next Up + Recently Added grid.
+    await expect(page.getByRole('heading', { name: 'Continue Watching' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Next Up' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Recently Added' })).toBeVisible();
+
+    const continueShelf = page
+      .locator('.shelf', { has: page.getByRole('heading', { name: 'Continue Watching' }) })
+      .locator('.card-row--landscape');
+    const shelfMetrics = await continueShelf.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        display: cs.display,
+        flexWrap: cs.flexWrap,
+        overflowX: cs.overflowX,
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+      };
+    });
+    expect(shelfMetrics.display).toBe('flex');
+    expect(shelfMetrics.flexWrap).toBe('nowrap');
+    expect(shelfMetrics.overflowX).toBe('auto');
+    expect(shelfMetrics.scrollWidth).toBeGreaterThan(shelfMetrics.clientWidth);
+    await assertNoHorizontalOverflow(page, 'Desktop Home');
+
+    // Navigate to Library -> apply Kind + Sort filter -> verify URL hash updates with query params.
+    await page.locator('.library-tile', { hasText: 'Cinema Vault' }).click();
+    await expect(page.getByRole('heading', { name: 'Cinema Vault' })).toBeVisible();
+
+    const kindSelect = page.locator('.toolbar__select', { hasText: 'Kind' }).locator('select');
+    const sortSelect = page.locator('.toolbar__select', { hasText: 'Sort' }).locator('select');
+    await kindSelect.selectOption('movie');
+    await sortSelect.selectOption('community_rating');
+    await page.getByRole('button', { name: /Ascending/i }).click();
+
+    await expect
+      .poll(() => page.evaluate(() => location.hash))
+      .toBe('#/library/10?kind=movie&sort=community_rating&desc=1');
+
+    // Open an item Detail page, then go Back and confirm filters & query params are restored.
+    await page.locator('.media-card__hit', { hasText: 'Glass Horizon' }).click();
+    await expect(page.getByRole('heading', { name: 'Glass Horizon' })).toBeVisible();
+    expect(await page.evaluate(() => location.hash)).toBe('#/item/102');
+
+    await page.goBack();
+    await expect(page.getByRole('heading', { name: 'Cinema Vault' })).toBeVisible();
+    expect(await page.evaluate(() => location.hash)).toBe(
+      '#/library/10?kind=movie&sort=community_rating&desc=1',
+    );
+    await expect(kindSelect).toHaveValue('movie');
+    await expect(sortSelect).toHaveValue('community_rating');
+    await expect(page.getByRole('button', { name: /Descending/i })).toBeVisible();
+
+    // Navigate to Search -> verify Albums and Tracks filter chips exist + URL hash sync + error Retry.
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    await expect(page.getByLabel('Search catalog')).toBeVisible();
+
+    const albumsChip = page.locator('.chip--button', { hasText: /^Albums$/ });
+    const tracksChip = page.locator('.chip--button', { hasText: /^Tracks$/ });
+    await expect(albumsChip).toBeVisible();
+    await expect(tracksChip).toBeVisible();
+
+    await page.getByLabel('Search catalog').fill('Orbital');
+    await albumsChip.click();
+
+    await expect
+      .poll(() => page.evaluate(() => location.hash))
+      .toBe('#/search?q=Orbital&kind=album');
+
+    // First Search request fails -> Retry recovers and renders matching album.
+    await expect(page.getByRole('alert')).toContainText(/Search service temporarily unavailable/i);
+    await page.getByRole('button', { name: /^Retry$/i }).click();
+    await expect(page.locator('.media-card__hit', { hasText: 'Orbital Suites' })).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+
+    // Switch to Tracks chip -> URL hash updates and renders track results.
+    await tracksChip.click();
+    await expect
+      .poll(() => page.evaluate(() => location.hash))
+      .toBe('#/search?q=Orbital&kind=track');
+    await expect(page.locator('.media-card__hit', { hasText: 'Orbital Overture' })).toBeVisible();
+
+    expect(mock.state.homeFailuresServed).toBe(1);
+    expect(mock.state.searchFailuresServed).toBe(1);
+    guard.assertClean();
+  });
+
+  test('2. DetailPage Revision Stability for Seasons & Versions (1440x900)', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const mock = createMockBackend();
+    const guard = await mock.install(page);
+
+    await signIn(page);
+    await page.evaluate(() => {
+      location.hash = '#/item/200';
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    await expect(page.getByRole('heading', { name: 'Starlight Archive' })).toBeVisible();
+    const season1Tab = page.getByRole('tab', { name: /Season 1/i });
+    const season2Tab = page.getByRole('tab', { name: /Season 2/i });
+    await expect(season1Tab).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('.episode-row', { hasText: 'First Signal' })).toBeVisible();
+
+    // Select Season 2 and wait for Season 2 episodes.
+    await season2Tab.click();
+    await expect(season2Tab).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('.episode-row', { hasText: 'Return Orbit' })).toBeVisible();
+
+    // Observe DOM during Favorite & Watched mutations to ensure no full-page loading skeleton flash.
+    await page.evaluate(() => {
+      (window as unknown as { __sawDetailSkeleton: boolean }).__sawDetailSkeleton = false;
+      const obs = new MutationObserver(() => {
+        if (document.querySelector('.page--detail[aria-busy="true"]')) {
+          (window as unknown as { __sawDetailSkeleton: boolean }).__sawDetailSkeleton = true;
+        }
+      });
+      obs.observe(document.body, { childList: true, subtree: true, attributes: true });
+      (window as unknown as { __detailObs: MutationObserver }).__detailObs = obs;
+    });
+
+    await page.getByRole('button', { name: /^Favorite$/i }).click();
+    await expect(page.getByRole('button', { name: /^Favorited$/i })).toBeVisible();
+    await expect(season2Tab).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('.episode-row', { hasText: 'Return Orbit' })).toBeVisible();
+
+    await page.getByRole('button', { name: /^Mark Watched$/i }).click();
+    await expect(page.getByRole('button', { name: /^Watched$/i })).toBeVisible();
+    await expect(season2Tab).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('.episode-row', { hasText: 'Final Beacon' })).toBeVisible();
+
+    const sawSeriesSkeleton = await page.evaluate(() => {
+      const w = window as unknown as {
+        __sawDetailSkeleton: boolean;
+        __detailObs: MutationObserver;
+      };
+      w.__detailObs.disconnect();
+      return w.__sawDetailSkeleton;
+    });
+    expect(sawSeriesSkeleton, 'Series DetailPage must not flash full-page loading skeleton on revision bump').toBe(false);
+
+    // Also verify version picker stability on a playable episode with 2 versions.
+    await page.locator('.episode-row__main', { hasText: 'Return Orbit' }).click();
+    await expect(page.getByRole('heading', { name: 'Return Orbit' })).toBeVisible();
+
+    const versionSelect = page.getByLabel('Media version');
+    await expect(versionSelect).toHaveValue('2211');
+    await versionSelect.selectOption('2212');
+    await expect(versionSelect).toHaveValue('2212');
+
+    await page.getByRole('button', { name: /^Favorite$/i }).click();
+    await expect(page.getByRole('button', { name: /^Favorited$/i })).toBeVisible();
+    await expect(versionSelect).toHaveValue('2212');
+
+    guard.assertClean();
+  });
+
+  test('3. Player Immersive Layout, Shortcuts, Focus Trap Fix, Subtitle Bottom Offset & Local Prefs (1440x900)', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const mock = createMockBackend();
+    const guard = await mock.install(page);
+
+    await signIn(page);
+    await page.goto(`${PLAYER_URL}/#/play/101`);
+
+    const shell = page.locator('.player-shell');
+    const topbar = page.locator('.player-topbar');
+    const controls = page.locator('.player-controls');
+    const video = page.locator('.player-video');
+
+    await expect(shell).toBeVisible();
+    await expect(page.locator('.player-title strong')).toHaveText('Solar Drift');
+    await expect(page.locator('.skip-marker-btn')).toContainText('Skip Opening');
+
+    // Verify full-bleed 100vh/100dvh layout with overlaid topbar & controls and uncapped video.
+    const layout = await page.evaluate(() => {
+      const shellEl = document.querySelector('.player-shell')!;
+      const topbarEl = document.querySelector('.player-topbar')!;
+      const controlsEl = document.querySelector('.player-controls')!;
+      const videoEl = document.querySelector('.player-video')!;
+      return {
+        viewportW: window.innerWidth,
+        viewportH: window.innerHeight,
+        shellRect: shellEl.getBoundingClientRect().toJSON(),
+        videoRect: videoEl.getBoundingClientRect().toJSON(),
+        topbarPos: getComputedStyle(topbarEl).position,
+        controlsPos: getComputedStyle(controlsEl).position,
+      };
+    });
+    expect(layout.shellRect.height).toBeCloseTo(layout.viewportH, 0);
+    expect(layout.shellRect.width).toBeCloseTo(layout.viewportW, 0);
+    expect(layout.topbarPos).toBe('absolute');
+    expect(layout.controlsPos).toBe('absolute');
+    expect(layout.videoRect.height).toBeGreaterThanOrEqual(layout.viewportH - 2);
+
+    // Click Mute control button (pointer click) and also explicitly focus a button to verify focus trap fix.
+    const muteBtn = page.getByRole('button', { name: /^Mute$/i });
+    await muteBtn.click();
+    await expect(page.getByRole('button', { name: /^Unmute$/i })).toBeVisible();
+    await page.getByRole('button', { name: /^Unmute$/i }).focus();
+
+    // Press '?' while button is focused -> shortcuts overlay opens.
+    await page.keyboard.press('?');
+    const shortcutsDialog = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
+    await expect(shortcutsDialog).toBeVisible();
+
+    // Press Escape -> closes shortcuts overlay WITHOUT exiting player!
+    await page.keyboard.press('Escape');
+    await expect(shortcutsDialog).toHaveCount(0);
+    await expect(shell).toBeVisible();
+    expect(await page.evaluate(() => location.hash)).toBe('#/play/101');
+
+    // Focus Sync trigger button and press ']' -> subtitle sync nudges to +100ms.
+    const syncBtn = page.getByRole('button', { name: 'Subtitle timing and style' });
+    await syncBtn.focus();
+    await page.keyboard.press(']');
+    await expect(syncBtn).toContainText('+100ms');
+
+    // Press 'S' while button is focused -> skips active intro marker [5s..45s] to 00:45!
+    await expect(page.locator('.skip-marker-btn')).toContainText('Skip Opening');
+    await page.keyboard.press('s');
+    await expect(page.locator('.skip-marker-btn')).toHaveCount(0);
+    await expect(page.locator('.player-hud-feedback')).toContainText('Skipped Opening');
+    await expect
+      .poll(() => page.evaluate(() => Math.round((document.querySelector('video') as HTMLVideoElement).currentTime)))
+      .toBeGreaterThanOrEqual(45);
+
+    // Open Sync popover -> verify Escape closes popover without exiting player.
+    await syncBtn.click();
+    const subDialog = page.getByRole('dialog', { name: 'Subtitle timing and style controls' });
+    await expect(subDialog).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(subDialog).toHaveCount(0);
+    await expect(shell).toBeVisible();
+
+    // Re-open Sync popover -> adjust Bottom Offset slider rapidly -> verify debounced PATCH (single call) & live offset update.
+    await syncBtn.click();
+    await expect(subDialog).toBeVisible();
+    const bottomSlider = page.getByLabel('Inline subtitle bottom offset');
+    await expect(bottomSlider).toHaveValue('4');
+
+    const patchCountBefore = mock.state.prefsPatches.length;
+    await bottomSlider.fill('7');
+    await bottomSlider.fill('10');
+    await bottomSlider.fill('12');
+
+    await expect(subDialog).toContainText('Bottom Offset (12%)');
+    expect(await shell.evaluate((el) => (el as HTMLElement).style.getPropertyValue('--goby-sub-bottom'))).toBe('12%');
+
+    // Wait past the 300ms debounce window and confirm exactly ONE PATCH was sent with final value 12.
+    await expect
+      .poll(() => mock.state.prefsPatches.length, { timeout: 2_000 })
+      .toBe(patchCountBefore + 1);
+    await page.waitForTimeout(450);
+    expect(mock.state.prefsPatches.length).toBe(patchCountBefore + 1);
+    expect(mock.state.prefsPatches[patchCountBefore]).toEqual({ subtitle_bottom_offset: 12 });
+
+    // Confirm generated WebVTT track reflects both the +100ms sync nudge and lifted bottom offset (96 - 12 = 84%).
+    const trackVttText = await page.evaluate(async () => {
+      const trackEl = document.querySelector('video track') as HTMLTrackElement | null;
+      if (!trackEl?.src) return '';
+      const resp = await fetch(trackEl.src);
+      return resp.text();
+    });
+    expect(trackVttText).toContain('00:00:01.100 --> 00:01:00.100');
+    expect(trackVttText).toContain('line:84%');
+
+    // Adjust local playback prefs (volume + playbackRate), verify localStorage persistence across reload.
+    await page.getByRole('button', { name: 'Close subtitle controls' }).click();
+    const volumeSlider = page.getByLabel('Volume', { exact: true });
+    const speedSelect = page.getByLabel('Playback speed');
+
+    await volumeSlider.fill('0.65');
+    await speedSelect.selectOption('1.5');
+
+    const storedPrefs = await page.evaluate((key) => {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : null;
+    }, LOCAL_PREFS_KEY);
+    expect(storedPrefs).toMatchObject({
+      volume: 0.65,
+      muted: false,
+      playbackRate: 1.5,
+    });
+
+    await page.reload();
+    await expect(page.locator('.player-title strong')).toHaveText('Solar Drift');
+    await expect(page.getByLabel('Volume', { exact: true })).toHaveValue('0.65');
+    await expect(page.getByLabel('Playback speed')).toHaveValue('1.5');
+
+    guard.assertClean();
+  });
+
+  test('4. Mobile Viewport Ergonomics & Zero Horizontal Overflow (375x812)', async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 812 });
+    const mock = createMockBackend();
+    const guard = await mock.install(page);
+
+    // Home at 375x812
+    await signIn(page);
+    await expect(page.getByRole('heading', { name: 'Continue Watching' })).toBeVisible();
+    await assertNoHorizontalOverflow(page, 'Mobile Home (375x812)');
+
+    // Library at 375x812
+    await page.locator('.library-tile', { hasText: 'Cinema Vault' }).click();
+    await expect(page.getByRole('heading', { name: 'Cinema Vault' })).toBeVisible();
+    await expect(page.locator('.media-card').first()).toBeVisible();
+    await assertNoHorizontalOverflow(page, 'Mobile Library (375x812)');
+
+    // Search at 375x812
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    await page.getByLabel('Search catalog').fill('Orbital');
+    await expect(page.locator('.media-card__hit', { hasText: 'Orbital Suites' })).toBeVisible();
+    await assertNoHorizontalOverflow(page, 'Mobile Search (375x812)');
+
+    // Series Detail at 375x812
+    await page.goto(`${PLAYER_URL}/#/item/200`);
+    await expect(page.getByRole('heading', { name: 'Starlight Archive' })).toBeVisible();
+    await expect(page.locator('.episode-row', { hasText: 'First Signal' })).toBeVisible();
+    await assertNoHorizontalOverflow(page, 'Mobile Series Detail (375x812)');
+
+    // Album Detail + active MusicPlayerBar at 375x812
+    await page.goto(`${PLAYER_URL}/#/item/300`);
+    await expect(page.getByRole('heading', { name: 'Orbital Suites' })).toBeVisible();
+    await page.getByRole('button', { name: /Play Album/i }).click();
+
+    const musicBar = page.locator('.music-bar');
+    await expect(musicBar).toBeVisible();
+    await expect(musicBar).toContainText('Orbital Overture');
+
+    const musicBarInnerBounds = await page.locator('.music-bar__inner').evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      return {
+        left: rect.left,
+        right: rect.right,
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+        viewportWidth: window.innerWidth,
+      };
+    });
+    expect(musicBarInnerBounds.left).toBeGreaterThanOrEqual(-1);
+    expect(musicBarInnerBounds.right).toBeLessThanOrEqual(musicBarInnerBounds.viewportWidth + 1);
+    expect(musicBarInnerBounds.scrollWidth).toBeLessThanOrEqual(musicBarInnerBounds.clientWidth + 1);
+    await assertNoHorizontalOverflow(page, 'Mobile Album Detail + MusicPlayerBar (375x812)');
+
+    // Open Music Queue drawer on mobile and verify zero overflow.
+    await musicBar.getByRole('button', { name: /Queue \(2\)/i }).click();
+    await expect(page.getByRole('region', { name: 'Playback queue' })).toBeVisible();
+    await assertNoHorizontalOverflow(page, 'Mobile MusicPlayerBar + Queue Drawer (375x812)');
+
+    // PlayerPage at 375x812: verify compact mobile Tracks & Settings sheet opens/closes cleanly and Escape closes it before exiting.
+    await page.goto(`${PLAYER_URL}/#/play/101`);
+    await expect(page.locator('.player-shell')).toBeVisible();
+    await expect(page.locator('.player-title strong')).toHaveText('Solar Drift');
+    await expect(page.locator('.player-bar__secondary')).toBeHidden();
+
+    const sheetToggle = page.getByRole('button', { name: 'Playback settings and tracks' });
+    await expect(sheetToggle).toBeVisible();
+    await assertNoHorizontalOverflow(page, 'Mobile PlayerPage (375x812)');
+
+    // Open mobile sheet via toggle -> verify controls inside and zero overflow.
+    await sheetToggle.click();
+    const mobileSheet = page.getByRole('dialog', { name: 'Playback settings and tracks' });
+    await expect(mobileSheet).toBeVisible();
+    await expect(mobileSheet).toContainText('Tracks & Settings');
+    await assertNoHorizontalOverflow(page, 'Mobile PlayerPage + Settings Sheet (375x812)');
+
+    // Escape closes mobile sheet WITHOUT exiting player.
+    await page.keyboard.press('Escape');
+    await expect(mobileSheet).toHaveCount(0);
+    await expect(page.locator('.player-shell')).toBeVisible();
+    expect(await page.evaluate(() => location.hash)).toBe('#/play/101');
+
+    // Re-open and close via sheet close button cleanly.
+    await sheetToggle.click();
+    await expect(mobileSheet).toBeVisible();
+    await page.getByRole('button', { name: 'Close playback settings' }).click();
+    await expect(mobileSheet).toHaveCount(0);
+
+    guard.assertClean();
+  });
+});

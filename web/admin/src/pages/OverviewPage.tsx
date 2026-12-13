@@ -1,15 +1,21 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
 import {
   AdminApiError,
+  evaluateHealthAlerts,
   formatBytes,
   parseOpenMetrics,
 } from '../api/adminClient';
 import type {
   ActiveStream,
   AdminClient,
+  HealthAlertSeverity,
   HealthResponse,
+  RotateKeysResponse,
   WorkerRecord,
 } from '../api/adminClient';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { useToast } from '../components/ToastStack';
 
 export interface OverviewPageProps {
   client: AdminClient;
@@ -18,53 +24,111 @@ export interface OverviewPageProps {
   onUnauthorized: () => void;
 }
 
+function severityBadgeClass(sev: HealthAlertSeverity): string {
+  switch (sev) {
+    case 'err':
+      return 'badge-err';
+    case 'warn':
+      return 'badge-warn';
+    default:
+      return 'badge-ok';
+  }
+}
+
 export function OverviewPage({
   client,
   realtimeTick = 0,
   onHealthUpdate,
   onUnauthorized,
 }: OverviewPageProps) {
+  const { pushToast } = useToast();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [streams, setStreams] = useState<ActiveStream[]>([]);
   const [workers, setWorkers] = useState<WorkerRecord[]>([]);
   const [metricsText, setMetricsText] = useState('');
   const [metricFilter, setMetricFilter] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshedAt, setRefreshedAt] = useState<string | null>(null);
+  const hasLoadedRef = useRef(false);
 
-  const loadOverview = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [healthRes, playbackRes, workersRes, metricsRes] = await Promise.all([
-        client.getHealth(),
-        client.listActivePlayback(),
-        client.listWorkers(),
-        client.getMetrics(),
-      ]);
-      setHealth(healthRes);
-      onHealthUpdate(healthRes);
-      setStreams(playbackRes.streams);
-      setWorkers(workersRes.workers);
-      setMetricsText(metricsRes);
-      setRefreshedAt(new Date().toLocaleTimeString());
-    } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
+  // Guarded security key rotation state
+  const [ticketKeysInput, setTicketKeysInput] = useState('');
+  const [workerKeysInput, setWorkerKeysInput] = useState('');
+  const [confirmRotateOpen, setConfirmRotateOpen] = useState(false);
+  const [rotatingKeys, setRotatingKeys] = useState(false);
+  const [rotationResult, setRotationResult] = useState<RotateKeysResponse | null>(null);
+  const [rotationError, setRotationError] = useState<string | null>(null);
+
+  const loadOverview = useCallback(
+    async (opts: { silent?: boolean } = {}) => {
+      const silent = opts.silent ?? false;
+      if (!silent) {
+        if (hasLoadedRef.current) {
+          setManualRefreshing(true);
+        } else {
+          setInitialLoading(true);
+        }
+        setError(null);
       }
-      setError(err instanceof Error ? err.message : 'Failed to load cluster overview.');
-    } finally {
-      setLoading(false);
-    }
-  }, [client, onHealthUpdate, onUnauthorized]);
+      try {
+        const [healthRes, playbackRes, workersRes, metricsRes] = await Promise.all([
+          client.getHealth(),
+          client.listActivePlayback(),
+          client.listWorkers(),
+          client.getMetrics(),
+        ]);
+        hasLoadedRef.current = true;
+        setHealth(healthRes);
+        onHealthUpdate(healthRes);
+        setStreams(playbackRes.streams);
+        setWorkers(workersRes.workers);
+        setMetricsText(metricsRes);
+        setRefreshedAt(new Date().toLocaleTimeString());
+        if (silent) {
+          setError(null);
+        }
+      } catch (err: unknown) {
+        if (err instanceof AdminApiError && err.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        const msg = err instanceof Error ? err.message : 'Failed to load cluster overview.';
+        setError(msg);
+      } finally {
+        setInitialLoading(false);
+        setManualRefreshing(false);
+      }
+    },
+    [client, onHealthUpdate, onUnauthorized],
+  );
 
   useEffect(() => {
-    void loadOverview();
-  }, [loadOverview, realtimeTick]);
+    void loadOverview({ silent: false });
+  }, [loadOverview]);
+
+  useEffect(() => {
+    if (realtimeTick > 0) {
+      void loadOverview({ silent: true });
+    }
+  }, [realtimeTick, loadOverview]);
 
   const parsedMetrics = useMemo(() => parseOpenMetrics(metricsText), [metricsText]);
+  const healthAlerts = useMemo(
+    () => evaluateHealthAlerts(parsedMetrics, health),
+    [parsedMetrics, health],
+  );
+
+  const overallHealthSeverity: HealthAlertSeverity = useMemo(() => {
+    if (healthAlerts.some((a) => a.severity === 'err')) {
+      return 'err';
+    }
+    if (healthAlerts.some((a) => a.severity === 'warn')) {
+      return 'warn';
+    }
+    return 'ok';
+  }, [healthAlerts]);
 
   const metricByName = useMemo(() => {
     const map = new Map<string, number>();
@@ -108,6 +172,48 @@ export function OverviewPage({
   const segMaxBytes = metricByName.get('goby_segcache_max_bytes') ?? 0;
   const segEntries = metricByName.get('goby_segcache_entries') ?? 0;
 
+  function handleRequestKeyRotation(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setRotationError(null);
+    if (!ticketKeysInput.trim() && !workerKeysInput.trim()) {
+      setRotationError('Provide at least one of Ticket Key Ring or Worker/Peer Key Ring.');
+      return;
+    }
+    setConfirmRotateOpen(true);
+  }
+
+  async function handleConfirmKeyRotation() {
+    setRotatingKeys(true);
+    setRotationError(null);
+    try {
+      const res = await client.rotateSecurityKeys({
+        ticket_keys: ticketKeysInput.trim() || undefined,
+        worker_keys: workerKeysInput.trim() || undefined,
+      });
+      setRotationResult(res);
+      setTicketKeysInput('');
+      setWorkerKeysInput('');
+      setConfirmRotateOpen(false);
+      pushToast(
+        'ok',
+        `Rotated security key ring(s): ticket epoch=${res.ticket_active_epoch} (${res.ticket_key_count} keys), worker epoch=${res.worker_active_epoch} (${res.worker_key_count} keys).`,
+      );
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to rotate security keys.';
+      setRotationError(msg);
+      setConfirmRotateOpen(false);
+      pushToast('err', msg);
+    } finally {
+      setRotatingKeys(false);
+    }
+  }
+
+  const refreshBusy = initialLoading || manualRefreshing;
+
   return (
     <section className="page">
       <header className="page-header">
@@ -122,10 +228,10 @@ export function OverviewPage({
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void loadOverview()}
-            disabled={loading}
+            onClick={() => void loadOverview({ silent: false })}
+            disabled={refreshBusy}
           >
-            {loading ? 'Refreshing...' : 'Refresh'}
+            {refreshBusy ? 'Refreshing...' : 'Refresh'}
           </button>
         </div>
       </header>
@@ -173,6 +279,115 @@ export function OverviewPage({
       <div className="panel">
         <div className="panel-header">
           <div>
+            <h2 className="panel-title">System Health &amp; Alerts</h2>
+            <p className="panel-subtitle">
+              Structured health indicators evaluated from live <code>/admin/v1/metrics</code> gauges and counters.
+            </p>
+          </div>
+          <span className={`badge ${severityBadgeClass(overallHealthSeverity)}`}>
+            {overallHealthSeverity === 'err'
+              ? 'Degraded'
+              : overallHealthSeverity === 'warn'
+                ? 'Warnings'
+                : 'All Systems Healthy'}
+          </span>
+        </div>
+
+        {healthAlerts.length === 0 ? (
+          <div className="empty-state">
+            {initialLoading ? 'Evaluating system health...' : 'No health indicators available yet.'}
+          </div>
+        ) : (
+          <div className="health-alerts-grid">
+            {healthAlerts.map((alert) => (
+              <div key={alert.id} className={`health-alert-card is-${alert.severity}`}>
+                <div className="health-alert-top">
+                  <span className="health-alert-label">{alert.label}</span>
+                  <span className={`badge ${severityBadgeClass(alert.severity)}`}>
+                    {alert.value}
+                  </span>
+                </div>
+                <div className="health-alert-detail">{alert.detail}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Security Key Rotation</h2>
+            <p className="panel-subtitle">
+              Atomically rotate media capability ticket and/or mutual-HMAC worker/peer key rings without downtime via{' '}
+              <code>POST /admin/v1/security/rotate-keys</code>.
+            </p>
+          </div>
+        </div>
+
+        {rotationError && (
+          <div className="alert alert-err" role="alert">
+            {rotationError}
+          </div>
+        )}
+        {rotationResult && (
+          <div className="alert alert-ok" role="status">
+            Active key rings updated: ticket epoch <code>{rotationResult.ticket_active_epoch}</code> (
+            {rotationResult.ticket_key_count} key(s)) · worker epoch{' '}
+            <code>{rotationResult.worker_active_epoch}</code> ({rotationResult.worker_key_count} key(s)).
+          </div>
+        )}
+
+        <form className="form-grid" onSubmit={handleRequestKeyRotation}>
+          <div className="field">
+            <label htmlFor="rotate-ticket-keys">Ticket Key Ring (optional)</label>
+            <input
+              id="rotate-ticket-keys"
+              type="password"
+              autoComplete="off"
+              className="mono"
+              placeholder="e.g. 2:<>=32-byte-secret>,1:<previous-secret>"
+              value={ticketKeysInput}
+              onChange={(e) => setTicketKeysInput(e.target.value)}
+              disabled={rotatingKeys}
+            />
+            <span className="muted-mono">
+              Format: comma-separated <code>&lt;epoch&gt;:&lt;secret&gt;</code> entries (&ge;32-byte secrets).
+            </span>
+          </div>
+
+          <div className="field">
+            <label htmlFor="rotate-worker-keys">Worker / Peer Key Ring (optional)</label>
+            <input
+              id="rotate-worker-keys"
+              type="password"
+              autoComplete="off"
+              className="mono"
+              placeholder="e.g. 2:<>=32-byte-secret>,1:<previous-secret>"
+              value={workerKeysInput}
+              onChange={(e) => setWorkerKeysInput(e.target.value)}
+              disabled={rotatingKeys}
+            />
+            <span className="muted-mono">
+              Include the previous epoch during rollout so in-flight workers and peers keep verifying.
+            </span>
+          </div>
+
+          <div className="form-actions field-wide">
+            <button
+              type="submit"
+              className="btn btn-danger"
+              disabled={rotatingKeys || (!ticketKeysInput.trim() && !workerKeysInput.trim())}
+            >
+              {rotatingKeys ? 'Rotating Keys...' : 'Rotate Security Keys'}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div className="panel">
+        <div className="panel-header">
+          <div>
             <h2 className="panel-title">OpenMetrics Telemetry</h2>
             <p className="panel-subtitle">
               Live output from <code>GET /admin/v1/metrics</code> ({parsedMetrics.length} samples)
@@ -187,8 +402,41 @@ export function OverviewPage({
             onChange={(e) => setMetricFilter(e.target.value)}
           />
         </div>
-        <pre className="code-viewer">{filteredMetrics || (loading ? 'Loading metrics...' : 'No metrics returned.')}</pre>
+        <pre className="code-viewer">
+          {filteredMetrics || (initialLoading ? 'Loading metrics...' : 'No metrics returned.')}
+        </pre>
       </div>
+
+      <ConfirmDialog
+        open={confirmRotateOpen}
+        title="Confirm Live Security Key Rotation"
+        description={
+          <>
+            <p style={{ margin: '0 0 8px' }}>
+              You are about to atomically replace the active{' '}
+              <strong>
+                {[
+                  ticketKeysInput.trim() ? 'Media Ticket' : null,
+                  workerKeysInput.trim() ? 'Worker / Peer HMAC' : null,
+                ]
+                  .filter(Boolean)
+                  .join(' and ')}
+              </strong>{' '}
+              key ring(s) on this node.
+            </p>
+            <p style={{ margin: 0 }}>
+              Ensure the previous epoch remains included in the ring until all cluster nodes and
+              workers finish rolling over, or active playback tickets and worker RPCs may be
+              rejected.
+            </p>
+          </>
+        }
+        confirmLabel="Rotate Keys Now"
+        variant="danger"
+        busy={rotatingKeys}
+        onConfirm={() => void handleConfirmKeyRotation()}
+        onCancel={() => setConfirmRotateOpen(false)}
+      />
     </section>
   );
 }

@@ -1,13 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import {
   AdminApiError,
+  formatBitrate,
+  formatBytes,
+  formatDurationMs,
   LOCKABLE_METADATA_FIELDS,
 } from '../api/adminClient';
 import type {
   AdminClient,
   CanonicalKind,
   CanonicalMetadata,
+  CatalogItemDetail,
+  CatalogMediaVersion,
   CatalogSearchItem,
   MergeItemsResponse,
   MetadataCandidate,
@@ -15,9 +20,13 @@ import type {
   MetadataFormat,
   SplitVersionResponse,
 } from '../api/adminClient';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { useToast } from '../components/ToastStack';
 
 export interface MetadataPageProps {
   client: AdminClient;
+  initialItemId?: number;
+  onItemLoaded?: (itemId: number) => void;
   onUnauthorized: () => void;
 }
 
@@ -36,6 +45,11 @@ const CODEC_FORMATS: ReadonlyArray<{ id: MetadataFormat; label: string; ext: str
   { id: 'emby_nfo', label: 'NFO XML Codec (emby_nfo)', ext: '.nfo' },
   { id: 'plex', label: 'Plex Metadata Codec (plex)', ext: '.plex.json' },
 ];
+
+type PendingMetadataConfirm =
+  | { kind: 'unlock_all'; itemId: number; lockedCount: number }
+  | { kind: 'merge'; targetId: number; sourceIds: number[] }
+  | { kind: 'split'; sourceItemId: number; versionId: number; title?: string };
 
 function listToCsv(values?: string[]): string {
   return (values ?? []).join(', ');
@@ -104,9 +118,77 @@ function parsePositiveIdList(raw: string): number[] | null {
   return ids;
 }
 
-export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
-  const [itemIdInput, setItemIdInput] = useState('1');
+function formatConfidencePercent(confidence?: number): { label: string; badgeClass: string } | null {
+  if (confidence === undefined || !Number.isFinite(confidence) || confidence <= 0) {
+    return null;
+  }
+  const pct = confidence <= 1 ? Math.round(confidence * 100) : Math.round(confidence);
+  const clamped = Math.max(0, Math.min(100, pct));
+  const badgeClass =
+    clamped >= 80 ? 'badge-ok' : clamped >= 50 ? 'badge-warn' : 'badge-neutral';
+  return { label: `${clamped}% match`, badgeClass };
+}
+
+function describeMediaVersion(version: CatalogMediaVersion): {
+  summary: string;
+  filePath: string;
+  sizeLabel: string;
+} {
+  const firstAsset = version.assets?.[0];
+  if (!firstAsset) {
+    return { summary: 'No probed media asset', filePath: '—', sizeLabel: '—' };
+  }
+  const video = firstAsset.streams?.find((s) => s.kind === 'video');
+  const audio = firstAsset.streams?.find((s) => s.kind === 'audio');
+  const parts: string[] = [];
+  if (video?.width && video?.height) {
+    parts.push(`${video.width}×${video.height}`);
+  }
+  if (video?.codec) {
+    parts.push(video.codec.toUpperCase());
+  }
+  if (video?.bit_depth && video.bit_depth >= 10) {
+    parts.push(`${video.bit_depth}-bit`);
+  }
+  if (video?.dv_profile) {
+    parts.push(`DV P${video.dv_profile}`);
+  } else if (
+    video?.color_transfer &&
+    /smpte2084|arib-std-b67|pq|hlg/i.test(video.color_transfer)
+  ) {
+    parts.push('HDR');
+  }
+  if (audio?.codec) {
+    const ch = audio.channels ? ` ${audio.channels}ch` : '';
+    parts.push(`${audio.codec.toUpperCase()}${ch}`);
+  }
+  if (firstAsset.container) {
+    parts.push(firstAsset.container.toUpperCase());
+  }
+  if (firstAsset.bitrate_bps > 0) {
+    parts.push(formatBitrate(firstAsset.bitrate_bps));
+  }
+  const assetCountSuffix =
+    version.assets && version.assets.length > 1 ? ` (+${version.assets.length - 1} part)` : '';
+  return {
+    summary: (parts.join(' · ') || 'Media asset') + assetCountSuffix,
+    filePath: firstAsset.rel_path || '—',
+    sizeLabel: firstAsset.file_size > 0 ? formatBytes(firstAsset.file_size) : '—',
+  };
+}
+
+export function MetadataPage({
+  client,
+  initialItemId,
+  onItemLoaded,
+  onUnauthorized,
+}: MetadataPageProps) {
+  const { pushToast } = useToast();
+  const [itemIdInput, setItemIdInput] = useState(initialItemId ? String(initialItemId) : '1');
   const [loadedDoc, setLoadedDoc] = useState<MetadataDocument | null>(null);
+  const [loadedItemDetail, setLoadedItemDetail] = useState<CatalogItemDetail | null>(null);
+  const [posterBroken, setPosterBroken] = useState(false);
+  const [backdropBroken, setBackdropBroken] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -142,11 +224,43 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
   const [reidQuery, setReidQuery] = useState('');
   const [reidYear, setReidYear] = useState('');
   const [reidKind, setReidKind] = useState<CanonicalKind | ''>('');
+  const [reidLanguage, setReidLanguage] = useState('');
   const [reidUnlockAll, setReidUnlockAll] = useState(false);
   const [reidCandidates, setReidCandidates] = useState<MetadataCandidate[]>([]);
+  const [brokenCandidatePosters, setBrokenCandidatePosters] = useState<Record<string, boolean>>({});
   const [reidSearching, setReidSearching] = useState(false);
   const [reidHasSearched, setReidHasSearched] = useState(false);
   const [reidApplyingKey, setReidApplyingKey] = useState<string | null>(null);
+
+  // Import/export controls
+  const [importFormat, setImportFormat] = useState<MetadataFormat>('goby');
+  const [importPayload, setImportPayload] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [exportFormat, setExportFormat] = useState<MetadataFormat>('goby');
+  const [exportOutput, setExportOutput] = useState('');
+  const [exportContentType, setExportContentType] = useState('');
+  const [exporting, setExporting] = useState(false);
+
+  // Identity graph merge & split controls
+  const [mergeTargetId, setMergeTargetId] = useState('');
+  const [mergeSourceIdsInput, setMergeSourceIdsInput] = useState('');
+  const [mergeSourceTitles, setMergeSourceTitles] = useState<Record<number, string>>({});
+  const [mergeSearchQuery, setMergeSearchQuery] = useState('');
+  const [mergeSearchResults, setMergeSearchResults] = useState<CatalogSearchItem[]>([]);
+  const [mergeSearching, setMergeSearching] = useState(false);
+  const [mergeHasSearched, setMergeHasSearched] = useState(false);
+  const [merging, setMerging] = useState(false);
+  const [mergeResult, setMergeResult] = useState<MergeItemsResponse | null>(null);
+
+  const [splitVersionSelect, setSplitVersionSelect] = useState('');
+  const [splitVersionManual, setSplitVersionManual] = useState('');
+  const [splitTitleInput, setSplitTitleInput] = useState('');
+  const [splitting, setSplitting] = useState(false);
+  const [splitResult, setSplitResult] = useState<SplitVersionResponse | null>(null);
+
+  // Confirmation dialog state
+  const [pendingConfirm, setPendingConfirm] = useState<PendingMetadataConfirm | null>(null);
+  const lastDeepLinkedIdRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     let active = true;
@@ -170,33 +284,9 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     };
   }, [client, onUnauthorized]);
 
-  // Import/export controls
-  const [importFormat, setImportFormat] = useState<MetadataFormat>('goby');
-  const [importPayload, setImportPayload] = useState('');
-  const [importing, setImporting] = useState(false);
-  const [exportFormat, setExportFormat] = useState<MetadataFormat>('goby');
-  const [exportOutput, setExportOutput] = useState('');
-  const [exportContentType, setExportContentType] = useState('');
-  const [exporting, setExporting] = useState(false);
-
-  // Identity graph merge & split controls
-  const [mergeTargetId, setMergeTargetId] = useState('');
-  const [mergeSourceIdsInput, setMergeSourceIdsInput] = useState('');
-  const [pendingMerge, setPendingMerge] = useState<{ targetId: number; sourceIds: number[] } | null>(
-    null,
-  );
-  const [merging, setMerging] = useState(false);
-  const [mergeResult, setMergeResult] = useState<MergeItemsResponse | null>(null);
-
-  const [splitVersionIdInput, setSplitVersionIdInput] = useState('');
-  const [splitTitleInput, setSplitTitleInput] = useState('');
-  const [splitting, setSplitting] = useState(false);
-  const [splitResult, setSplitResult] = useState<SplitVersionResponse | null>(null);
-
-  function hydrateEditor(doc: MetadataDocument) {
+  const hydrateEditor = useCallback((doc: MetadataDocument) => {
     setLoadedDoc(doc);
     setMergeTargetId(String(doc.item_id));
-    setPendingMerge(null);
     const meta = doc.metadata;
     setKind((meta.kind as CanonicalKind) || 'movie');
     setTitle(meta.title ?? '');
@@ -222,7 +312,82 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     }
     setReidYear(meta.release_year ? String(meta.release_year) : '');
     setReidKind((meta.kind as CanonicalKind) || '');
-  }
+  }, []);
+
+  const loadItemById = useCallback(
+    async (itemId: number) => {
+      setLoading(true);
+      setError(null);
+      setNotice(null);
+      setPosterBroken(false);
+      setBackdropBroken(false);
+      try {
+        const [metaSettled, detailSettled] = await Promise.allSettled([
+          client.getItemMetadata(itemId),
+          client.getCatalogItem(itemId),
+        ]);
+
+        if (
+          (metaSettled.status === 'rejected' &&
+            metaSettled.reason instanceof AdminApiError &&
+            metaSettled.reason.status === 401) ||
+          (detailSettled.status === 'rejected' &&
+            detailSettled.reason instanceof AdminApiError &&
+            detailSettled.reason.status === 401)
+        ) {
+          onUnauthorized();
+          return;
+        }
+
+        if (metaSettled.status === 'rejected') {
+          throw metaSettled.reason;
+        }
+
+        const doc = metaSettled.value;
+        hydrateEditor(doc);
+        if (detailSettled.status === 'fulfilled') {
+          const detail = detailSettled.value;
+          setLoadedItemDetail(detail);
+          const versions = detail.versions ?? [];
+          if (versions.length > 0) {
+            setSplitVersionSelect(String(versions[0].id));
+          } else {
+            setSplitVersionSelect('__manual__');
+          }
+        } else {
+          setLoadedItemDetail(null);
+          setSplitVersionSelect('__manual__');
+        }
+        onItemLoaded?.(doc.item_id);
+        setNotice(`Loaded canonical metadata for item #${doc.item_id}.`);
+      } catch (err: unknown) {
+        if (err instanceof AdminApiError && err.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        const msg = err instanceof Error ? err.message : 'Failed to load item metadata.';
+        setError(msg);
+        pushToast('err', msg);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [client, hydrateEditor, onItemLoaded, onUnauthorized, pushToast],
+  );
+
+  // Auto-load item when navigated via deep-link #/metadata/<itemId>
+  useEffect(() => {
+    if (
+      initialItemId !== undefined &&
+      Number.isSafeInteger(initialItemId) &&
+      initialItemId > 0 &&
+      lastDeepLinkedIdRef.current !== initialItemId
+    ) {
+      lastDeepLinkedIdRef.current = initialItemId;
+      setItemIdInput(String(initialItemId));
+      void loadItemById(initialItemId);
+    }
+  }, [initialItemId, loadItemById]);
 
   function parseItemId(): number | null {
     const id = Number.parseInt(itemIdInput.trim(), 10);
@@ -233,31 +398,13 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     return id;
   }
 
-  async function loadItemById(itemId: number) {
-    setLoading(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const doc = await client.getItemMetadata(itemId);
-      hydrateEditor(doc);
-      setNotice(`Loaded canonical metadata for item #${doc.item_id}.`);
-    } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      setError(err instanceof Error ? err.message : 'Failed to load item metadata.');
-    } finally {
-      setLoading(false);
-    }
-  }
-
   async function handleLoadItem(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const itemId = parseItemId();
     if (itemId === null) {
       return;
     }
+    lastDeepLinkedIdRef.current = itemId;
     await loadItemById(itemId);
   }
 
@@ -280,7 +427,9 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to search catalog items.');
+      const msg = err instanceof Error ? err.message : 'Failed to search catalog items.';
+      setError(msg);
+      pushToast('err', msg);
     } finally {
       setSearching(false);
     }
@@ -288,6 +437,7 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
 
   function handleSelectSearchItem(item: CatalogSearchItem) {
     setItemIdInput(String(item.id));
+    lastDeepLinkedIdRef.current = item.id;
     void loadItemById(item.id);
   }
 
@@ -297,11 +447,7 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     );
   }
 
-  async function handleUnlockFields(fields: string[], unlockAll: boolean) {
-    const itemId = loadedDoc?.item_id ?? parseItemId();
-    if (itemId === null) {
-      return;
-    }
+  async function executeUnlockFields(itemId: number, fields: string[], unlockAll: boolean) {
     setUnlocking(true);
     setError(null);
     setNotice(null);
@@ -311,20 +457,40 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
         unlock_all: unlockAll,
       });
       hydrateEditor(updated);
-      setNotice(
-        unlockAll
-          ? `Unlocked all metadata fields for item #${updated.item_id}.`
-          : `Unlocked ${fields.length} field(s) for item #${updated.item_id} (${updated.locked_fields.length} still locked).`,
-      );
+      setPendingConfirm(null);
+      const msg = unlockAll
+        ? `Unlocked all metadata fields for item #${updated.item_id}.`
+        : `Unlocked ${fields.length} field(s) for item #${updated.item_id} (${updated.locked_fields.length} still locked).`;
+      setNotice(msg);
+      pushToast('ok', msg);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to unlock metadata fields.');
+      const msg = err instanceof Error ? err.message : 'Failed to unlock metadata fields.';
+      setError(msg);
+      pushToast('err', msg);
+      setPendingConfirm(null);
     } finally {
       setUnlocking(false);
     }
+  }
+
+  function handleUnlockFields(fields: string[], unlockAll: boolean) {
+    const itemId = loadedDoc?.item_id ?? parseItemId();
+    if (itemId === null) {
+      return;
+    }
+    if (unlockAll) {
+      setPendingConfirm({
+        kind: 'unlock_all',
+        itemId,
+        lockedCount: loadedDoc?.locked_fields.length ?? lockedFields.length,
+      });
+      return;
+    }
+    void executeUnlockFields(itemId, fields, false);
   }
 
   async function handleSearchProviders(event: FormEvent<HTMLFormElement>) {
@@ -346,11 +512,13 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     setReidSearching(true);
     setError(null);
     setNotice(null);
+    setBrokenCandidatePosters({});
     try {
       const res = await client.searchMetadataCandidates(trimmed, {
         kind: reidKind || undefined,
         year: parsedYear,
         provider: reidProvider || undefined,
+        language: reidLanguage.trim() || undefined,
       });
       setReidCandidates(res.candidates ?? []);
       setReidHasSearched(true);
@@ -359,7 +527,9 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to search metadata providers.');
+      const msg = err instanceof Error ? err.message : 'Failed to search metadata providers.';
+      setError(msg);
+      pushToast('err', msg);
     } finally {
       setReidSearching(false);
     }
@@ -381,15 +551,26 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
         unlock_all: reidUnlockAll,
       });
       hydrateEditor(updated);
-      setNotice(
-        `Applied match "${cand.title}" (${cand.provider}:${cand.external_id}) to item #${updated.item_id} (${updated.locked_fields.length} locked fields).`,
-      );
+      // Refresh catalog detail so updated artwork/poster previews appear immediately.
+      void client
+        .getCatalogItem(updated.item_id)
+        .then((det) => {
+          setLoadedItemDetail(det);
+          setPosterBroken(false);
+          setBackdropBroken(false);
+        })
+        .catch(() => {});
+      const msg = `Applied match "${cand.title}" (${cand.provider}:${cand.external_id}) to item #${updated.item_id} (${updated.locked_fields.length} locked fields).`;
+      setNotice(msg);
+      pushToast('ok', msg);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to apply metadata match.');
+      const msg = err instanceof Error ? err.message : 'Failed to apply metadata match.';
+      setError(msg);
+      pushToast('err', msg);
     } finally {
       setReidApplyingKey(null);
     }
@@ -445,15 +626,17 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
         lock_fields: lockedFields,
       });
       hydrateEditor(updated);
-      setNotice(
-        `Saved goby.meta.v1 metadata for item #${updated.item_id} (${updated.locked_fields.length} locked fields).`,
-      );
+      const msg = `Saved goby.meta.v1 metadata for item #${updated.item_id} (${updated.locked_fields.length} locked fields).`;
+      setNotice(msg);
+      pushToast('ok', msg);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to save item metadata.');
+      const msg = err instanceof Error ? err.message : 'Failed to save item metadata.';
+      setError(msg);
+      pushToast('err', msg);
     } finally {
       setSaving(false);
     }
@@ -475,15 +658,17 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     try {
       const updated = await client.importItemMetadata(itemId, importFormat, importPayload);
       hydrateEditor(updated);
-      setNotice(
-        `Imported ${importFormat} metadata into item #${updated.item_id} (preserving ${updated.locked_fields.length} locked fields).`,
-      );
+      const msg = `Imported ${importFormat} metadata into item #${updated.item_id} (preserving ${updated.locked_fields.length} locked fields).`;
+      setNotice(msg);
+      pushToast('ok', msg);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to import metadata.');
+      const msg = err instanceof Error ? err.message : 'Failed to import metadata.';
+      setError(msg);
+      pushToast('err', msg);
     } finally {
       setImporting(false);
     }
@@ -510,13 +695,17 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
       const result = await client.exportItemMetadata(itemId, exportFormat);
       setExportOutput(result.body);
       setExportContentType(result.contentType);
-      setNotice(`Exported item #${itemId} as ${exportFormat}.`);
+      const msg = `Exported item #${itemId} as ${exportFormat}.`;
+      setNotice(msg);
+      pushToast('ok', msg);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to export metadata.');
+      const msg = err instanceof Error ? err.message : 'Failed to export metadata.';
+      setError(msg);
+      pushToast('err', msg);
     } finally {
       setExporting(false);
     }
@@ -540,6 +729,53 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     URL.revokeObjectURL(url);
   }
 
+  // Merge catalog search + chip helpers
+  const parsedMergeSourceIds = useMemo(
+    () => parsePositiveIdList(mergeSourceIdsInput) ?? [],
+    [mergeSourceIdsInput],
+  );
+
+  async function handleMergeSearch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmed = mergeSearchQuery.trim();
+    if (!trimmed) {
+      setMergeSearchResults([]);
+      setMergeHasSearched(false);
+      return;
+    }
+    setMergeSearching(true);
+    setError(null);
+    try {
+      const res = await client.searchCatalog(trimmed, { limit: 12 });
+      setMergeSearchResults(res.items ?? []);
+      setMergeHasSearched(true);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to search items to merge.';
+      setError(msg);
+      pushToast('err', msg);
+    } finally {
+      setMergeSearching(false);
+    }
+  }
+
+  function handleAddMergeSourceItem(item: CatalogSearchItem) {
+    setMergeSourceTitles((prev) => ({ ...prev, [item.id]: item.title }));
+    const current = parsePositiveIdList(mergeSourceIdsInput) ?? [];
+    if (!current.includes(item.id)) {
+      setMergeSourceIdsInput([...current, item.id].join(', '));
+    }
+  }
+
+  function handleRemoveMergeSourceId(idToRemove: number) {
+    const current = parsePositiveIdList(mergeSourceIdsInput) ?? [];
+    const next = current.filter((id) => id !== idToRemove);
+    setMergeSourceIdsInput(next.join(', '));
+  }
+
   function handleRequestMerge(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
@@ -555,7 +791,7 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
 
     const sourceIds = parsePositiveIdList(mergeSourceIdsInput);
     if (!sourceIds || sourceIds.length === 0) {
-      setError('Enter one or more comma-separated positive integer source item IDs to merge.');
+      setError('Select or enter one or more positive integer source item IDs to merge.');
       return;
     }
     if (sourceIds.includes(targetId)) {
@@ -563,47 +799,48 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
       return;
     }
 
-    setPendingMerge({ targetId, sourceIds });
+    setPendingConfirm({ kind: 'merge', targetId, sourceIds });
   }
 
-  async function handleConfirmMerge() {
-    if (!pendingMerge) {
-      return;
-    }
+  async function executeMerge(targetId: number, sourceIds: number[]) {
     setMerging(true);
     setError(null);
     setNotice(null);
     try {
       const res = await client.mergeItems({
-        target_item_id: pendingMerge.targetId,
-        source_item_ids: pendingMerge.sourceIds,
+        target_item_id: targetId,
+        source_item_ids: sourceIds,
       });
       setMergeResult(res);
-      setPendingMerge(null);
+      setPendingConfirm(null);
       setMergeSourceIdsInput('');
-      setNotice(
-        `Merged ${res.merged_source_ids.length} source item(s) into #${res.target_item_id}: moved ${res.moved_versions} version(s), merged ${res.merged_playstates} playstate(s).`,
-      );
+      const msg = `Merged ${res.merged_source_ids.length} source item(s) into #${res.target_item_id}: moved ${res.moved_versions} version(s), merged ${res.merged_playstates} playstate(s).`;
+      setNotice(msg);
+      pushToast('ok', msg);
       if (loadedDoc?.item_id === res.target_item_id) {
-        try {
-          const refreshed = await client.getItemMetadata(res.target_item_id);
-          hydrateEditor(refreshed);
-        } catch {
-          // Keep merge confirmation visible even if metadata refresh fails.
-        }
+        void loadItemById(res.target_item_id);
       }
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to merge catalog items.');
+      const msg = err instanceof Error ? err.message : 'Failed to merge catalog items.';
+      setError(msg);
+      pushToast('err', msg);
+      setPendingConfirm(null);
     } finally {
       setMerging(false);
     }
   }
 
-  async function handleSplitVersion(event: FormEvent<HTMLFormElement>) {
+  const loadedVersions = loadedItemDetail?.versions ?? [];
+  const effectiveSplitVersionRaw =
+    loadedVersions.length > 0 && splitVersionSelect !== '__manual__'
+      ? splitVersionSelect
+      : splitVersionManual;
+
+  function handleRequestSplitVersion(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
     setNotice(null);
@@ -612,35 +849,64 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     if (sourceItemId === null) {
       return;
     }
-    const rawVersion = splitVersionIdInput.trim();
+    const rawVersion = effectiveSplitVersionRaw.trim();
     const versionId = /^\d+$/.test(rawVersion) ? Number.parseInt(rawVersion, 10) : NaN;
     if (!Number.isSafeInteger(versionId) || versionId <= 0) {
-      setError('Enter a valid positive integer version ID to split.');
+      setError('Select a media version or enter a valid positive integer version ID to split.');
       return;
     }
 
+    setPendingConfirm({
+      kind: 'split',
+      sourceItemId,
+      versionId,
+      title: splitTitleInput.trim() || undefined,
+    });
+  }
+
+  async function executeSplitVersion(sourceItemId: number, versionId: number, newTitle?: string) {
     setSplitting(true);
+    setError(null);
+    setNotice(null);
     try {
       const res = await client.splitVersion(sourceItemId, {
         version_id: versionId,
-        title: splitTitleInput.trim() || undefined,
+        title: newTitle,
       });
       setSplitResult(res);
-      setSplitVersionIdInput('');
+      setPendingConfirm(null);
+      setSplitVersionManual('');
       setSplitTitleInput('');
-      setNotice(
-        `Split version #${res.moved_version_id} off item #${res.source_item_id} into new item #${res.new_item_id} (${res.copied_playstates} playstate(s) copied).`,
-      );
+      const msg = `Split version #${res.moved_version_id} off item #${res.source_item_id} into new item #${res.new_item_id} (${res.copied_playstates} playstate(s) copied).`;
+      setNotice(msg);
+      pushToast('ok', msg);
+      if (loadedDoc?.item_id === sourceItemId) {
+        void client
+          .getCatalogItem(sourceItemId)
+          .then((det) => {
+            setLoadedItemDetail(det);
+            const remaining = det.versions ?? [];
+            setSplitVersionSelect(remaining.length > 0 ? String(remaining[0].id) : '__manual__');
+          })
+          .catch(() => {});
+      }
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to split media version.');
+      const msg = err instanceof Error ? err.message : 'Failed to split media version.';
+      setError(msg);
+      pushToast('err', msg);
+      setPendingConfirm(null);
     } finally {
       setSplitting(false);
     }
   }
+
+  const posterUrl = loadedItemDetail?.poster_url || loadedItemDetail?.artwork_urls?.poster;
+  const backdropUrl = loadedItemDetail?.backdrop_url || loadedItemDetail?.artwork_urls?.backdrop;
+  const confirmBusy = unlocking || merging || splitting;
 
   return (
     <section className="page">
@@ -648,7 +914,7 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
         <div>
           <h1 className="page-title">Canonical Metadata (goby.meta.v1)</h1>
           <p className="page-subtitle">
-            Inspect, edit, field-lock, and import/export item metadata using the <code>goby</code>, <code>emby_nfo</code>, and <code>plex</code> codecs.
+            Inspect, edit, field-lock, re-identify, and import/export item metadata using the <code>goby</code>, <code>emby_nfo</code>, and <code>plex</code> codecs.
           </p>
         </div>
       </header>
@@ -661,7 +927,7 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
           <div>
             <h2 className="panel-title">Locate Catalog Item</h2>
             <p className="panel-subtitle">
-              Search by title via <code>GET /api/v1/search</code> or load directly by numeric Catalog Item ID.
+              Search by title via <code>GET /api/v1/search</code> or load directly by numeric Catalog Item ID (supports deep-link <code>#/metadata/&lt;id&gt;</code>).
             </p>
           </div>
         </div>
@@ -743,10 +1009,108 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
         </form>
       </div>
 
+      {loadedDoc && (
+        <div className="panel">
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">
+                Item Artwork &amp; Attached Media Versions ({loadedVersions.length})
+              </h2>
+              <p className="panel-subtitle">
+                Live catalog snapshot from <code>GET /api/v1/items/{loadedDoc.item_id}</code>
+              </p>
+            </div>
+          </div>
+
+          <div className="item-preview-card">
+            <div className="item-preview-artwork">
+              {posterUrl && !posterBroken ? (
+                <img
+                  src={posterUrl}
+                  alt={loadedDoc.metadata.title || `Item #${loadedDoc.item_id}`}
+                  className="item-poster-thumb"
+                  onError={() => setPosterBroken(true)}
+                />
+              ) : (
+                <div className="poster-placeholder item-poster-thumb" aria-label="No poster">
+                  No Poster
+                </div>
+              )}
+
+              {backdropUrl && !backdropBroken && (
+                <img
+                  src={backdropUrl}
+                  alt="Backdrop preview"
+                  className="item-backdrop-thumb"
+                  onError={() => setBackdropBroken(true)}
+                />
+              )}
+            </div>
+
+            <div className="item-preview-meta">
+              <div className="item-preview-heading">
+                <strong>{loadedDoc.metadata.title || loadedItemDetail?.title || `Item #${loadedDoc.item_id}`}</strong>
+                <span className="badge badge-acc">{loadedDoc.metadata.kind || loadedItemDetail?.kind || 'other'}</span>
+                {(loadedDoc.metadata.release_year || loadedItemDetail?.release_year) && (
+                  <span className="muted-mono">
+                    {loadedDoc.metadata.release_year || loadedItemDetail?.release_year}
+                  </span>
+                )}
+                {loadedItemDetail?.library_id ? (
+                  <span className="badge badge-neutral">Library #{loadedItemDetail.library_id}</span>
+                ) : null}
+                {loadedItemDetail?.duration_ms ? (
+                  <span className="muted-mono">{formatDurationMs(loadedItemDetail.duration_ms)}</span>
+                ) : null}
+              </div>
+
+              {loadedVersions.length === 0 ? (
+                <div className="muted-mono">
+                  {loadedItemDetail
+                    ? 'No media versions attached to this item (container/series or unlinked entry).'
+                    : 'Catalog item detail unavailable for this ID.'}
+                </div>
+              ) : (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Version ID</th>
+                        <th>Label</th>
+                        <th>Streams &amp; Container</th>
+                        <th>File Path</th>
+                        <th>Size</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {loadedVersions.map((ver) => {
+                        const info = describeMediaVersion(ver);
+                        return (
+                          <tr key={ver.id}>
+                            <td className="mono">#{ver.id}</td>
+                            <td>
+                              <strong>{ver.label || 'Default'}</strong>
+                              {ver.is_default && <span className="badge badge-ok">default</span>}
+                            </td>
+                            <td className="mono">{info.summary}</td>
+                            <td className="mono">{info.filePath}</td>
+                            <td className="mono">{info.sizeLabel}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Canonical Fields & Lock Controls</h2>
+            <h2 className="panel-title">Canonical Fields &amp; Lock Controls</h2>
             <p className="panel-subtitle">
               Locked fields are preserved verbatim whenever sidecars or external codecs are imported.
             </p>
@@ -921,18 +1285,18 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
                         type="button"
                         className="btn btn-ghost btn-sm"
                         disabled={unlocking}
-                        onClick={() => void handleUnlockFields(deselected, false)}
+                        onClick={() => handleUnlockFields(deselected, false)}
                       >
                         {unlocking ? 'Unlocking...' : `Unlock Selected (${deselected.length})`}
                       </button>
                     )}
                     <button
                       type="button"
-                      className="btn btn-ghost btn-sm"
+                      className="btn btn-danger btn-sm"
                       disabled={unlocking}
-                      onClick={() => void handleUnlockFields([], true)}
+                      onClick={() => handleUnlockFields([], true)}
                     >
-                      {unlocking ? 'Unlocking...' : 'Unlock Locked Fields'}
+                      {unlocking ? 'Unlocking...' : 'Unlock All Fields'}
                     </button>
                   </div>
                 );
@@ -1035,6 +1399,17 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
             />
           </div>
 
+          <div className="field">
+            <label htmlFor="reid-language">Language</label>
+            <input
+              id="reid-language"
+              type="text"
+              placeholder="en-US, zh-CN"
+              value={reidLanguage}
+              onChange={(e) => setReidLanguage(e.target.value)}
+            />
+          </div>
+
           <button
             type="submit"
             className="btn btn-primary"
@@ -1044,7 +1419,7 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
           </button>
         </form>
 
-        <div className="checkbox-group" style={{ marginTop: 10 }}>
+        <div className="checkbox-group">
           <label className="checkbox-row">
             <input
               type="checkbox"
@@ -1057,17 +1432,34 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
 
         {reidHasSearched && (
           reidCandidates.length === 0 ? (
-            <div className="muted-mono" style={{ marginTop: 12 }}>
+            <div className="muted-mono">
               No provider candidates matched &ldquo;{reidQuery.trim()}&rdquo;.
             </div>
           ) : (
-            <div className="search-results-list" role="list" style={{ marginTop: 12 }}>
+            <div className="search-results-list candidate-results-list" role="list">
               {reidCandidates.map((cand) => {
                 const candKey = `${cand.provider}:${cand.external_id}`;
                 const applying = reidApplyingKey === candKey;
+                const confidence = formatConfidencePercent(cand.confidence);
+                const showPoster = Boolean(cand.poster_url && !brokenCandidatePosters[candKey]);
                 return (
-                  <div key={candKey} className="search-result-item" role="listitem">
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: 1 }}>
+                  <div key={candKey} className="search-result-item candidate-row" role="listitem">
+                    {showPoster ? (
+                      <img
+                        src={cand.poster_url}
+                        alt=""
+                        className="candidate-poster"
+                        loading="lazy"
+                        onError={() =>
+                          setBrokenCandidatePosters((prev) => ({ ...prev, [candKey]: true }))
+                        }
+                      />
+                    ) : (
+                      <div className="poster-placeholder candidate-poster" aria-hidden="true">
+                        —
+                      </div>
+                    )}
+                    <div className="candidate-body">
                       <div className="search-result-title">
                         {cand.title}
                         {cand.original_title && cand.original_title !== cand.title ? (
@@ -1075,17 +1467,20 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
                         ) : null}
                       </div>
                       {cand.overview && (
-                        <div className="muted-mono" style={{ whiteSpace: 'normal' }}>
+                        <div className="muted-mono candidate-overview">
                           {cand.overview.length > 180
                             ? `${cand.overview.slice(0, 180)}...`
                             : cand.overview}
                         </div>
                       )}
                     </div>
-                    <div className="search-result-meta">
+                    <div className="search-result-meta candidate-actions">
                       <span className="badge badge-acc">{cand.provider}</span>
-                      {cand.kind ? <span className="badge">{cand.kind}</span> : null}
+                      {cand.kind ? <span className="badge badge-neutral">{cand.kind}</span> : null}
                       {cand.year ? <span className="muted-mono">{cand.year}</span> : null}
+                      {confidence && (
+                        <span className={`badge ${confidence.badgeClass}`}>{confidence.label}</span>
+                      )}
                       <span className="muted-mono">{cand.external_id}</span>
                       <button
                         type="button"
@@ -1234,6 +1629,61 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
               </p>
             </div>
 
+            <form className="inline-form" onSubmit={handleMergeSearch}>
+              <div className="field field-grow">
+                <label htmlFor="merge-search-query">Find Source Items to Add</label>
+                <input
+                  id="merge-search-query"
+                  type="text"
+                  placeholder="Search duplicate title to add as chip..."
+                  value={mergeSearchQuery}
+                  onChange={(e) => setMergeSearchQuery(e.target.value)}
+                  disabled={merging}
+                />
+              </div>
+              <button
+                type="submit"
+                className="btn btn-ghost btn-sm"
+                disabled={mergeSearching || !mergeSearchQuery.trim()}
+              >
+                {mergeSearching ? 'Searching...' : 'Find'}
+              </button>
+            </form>
+
+            {mergeHasSearched && (
+              mergeSearchResults.length === 0 ? (
+                <div className="muted-mono">No catalog items matched &ldquo;{mergeSearchQuery.trim()}&rdquo;.</div>
+              ) : (
+                <div className="search-results-list" role="list">
+                  {mergeSearchResults.map((item) => {
+                    const alreadyAdded = parsedMergeSourceIds.includes(item.id);
+                    const isTarget = String(item.id) === mergeTargetId.trim();
+                    return (
+                      <div key={item.id} className="search-result-item" role="listitem">
+                        <span className="search-result-title">
+                          {item.title}{' '}
+                          <span className="muted-mono">
+                            {item.release_year ? `(${item.release_year}) ` : ''}#{item.id}
+                          </span>
+                        </span>
+                        <span className="search-result-meta">
+                          <span className="badge badge-acc">{item.kind}</span>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            disabled={alreadyAdded || isTarget}
+                            onClick={() => handleAddMergeSourceItem(item)}
+                          >
+                            {isTarget ? 'Target' : alreadyAdded ? 'Added' : '+ Add Source'}
+                          </button>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )
+            )}
+
             <form className="form-stack" onSubmit={handleRequestMerge}>
               <div className="field">
                 <label htmlFor="merge-target-id">Target Item ID (kept)</label>
@@ -1244,14 +1694,32 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
                   step={1}
                   placeholder={loadedDoc ? String(loadedDoc.item_id) : 'e.g. 10'}
                   value={mergeTargetId}
-                  onChange={(e) => {
-                    setMergeTargetId(e.target.value);
-                    setPendingMerge(null);
-                  }}
+                  onChange={(e) => setMergeTargetId(e.target.value)}
                   disabled={merging}
                   required
                 />
               </div>
+
+              {parsedMergeSourceIds.length > 0 && (
+                <div className="chip-list" aria-label="Selected source items to merge">
+                  {parsedMergeSourceIds.map((id) => (
+                    <span key={id} className="item-chip">
+                      <span>
+                        {mergeSourceTitles[id] ? `${mergeSourceTitles[id]} ` : 'Item '}
+                        <code>#{id}</code>
+                      </span>
+                      <button
+                        type="button"
+                        className="item-chip-remove"
+                        aria-label={`Remove item #${id}`}
+                        onClick={() => handleRemoveMergeSourceId(id)}
+                      >
+                        &times;
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
 
               <div className="field">
                 <label htmlFor="merge-source-ids">Source Item IDs to Merge (comma-separated)</label>
@@ -1261,53 +1729,21 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
                   className="mono"
                   placeholder="e.g. 11, 12"
                   value={mergeSourceIdsInput}
-                  onChange={(e) => {
-                    setMergeSourceIdsInput(e.target.value);
-                    setPendingMerge(null);
-                  }}
+                  onChange={(e) => setMergeSourceIdsInput(e.target.value)}
                   disabled={merging}
                   required
                 />
               </div>
 
-              {pendingMerge ? (
-                <div className="alert alert-warn" role="status">
-                  <div>
-                    Confirm lossless merge of source item(s){' '}
-                    <code>{pendingMerge.sourceIds.map((id) => `#${id}`).join(', ')}</code> into
-                    target item <code>#{pendingMerge.targetId}</code>? Source items will be removed
-                    after versions and playstates transfer.
-                  </div>
-                  <div className="action-row" style={{ marginTop: 10 }}>
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-sm"
-                      disabled={merging}
-                      onClick={() => void handleConfirmMerge()}
-                    >
-                      {merging ? 'Merging...' : 'Confirm Merge'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={merging}
-                      onClick={() => setPendingMerge(null)}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="action-row">
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={merging || !mergeSourceIdsInput.trim()}
-                  >
-                    Review Merge
-                  </button>
-                </div>
-              )}
+              <div className="action-row">
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={merging || !mergeSourceIdsInput.trim()}
+                >
+                  Review Merge
+                </button>
+              </div>
             </form>
 
             {mergeResult && (
@@ -1329,21 +1765,45 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
               </p>
             </div>
 
-            <form className="form-stack" onSubmit={handleSplitVersion}>
-              <div className="field">
-                <label htmlFor="split-version-id">Version ID to Split</label>
-                <input
-                  id="split-version-id"
-                  type="number"
-                  min={1}
-                  step={1}
-                  placeholder="e.g. 305"
-                  value={splitVersionIdInput}
-                  onChange={(e) => setSplitVersionIdInput(e.target.value)}
-                  disabled={splitting}
-                  required
-                />
-              </div>
+            <form className="form-stack" onSubmit={handleRequestSplitVersion}>
+              {loadedVersions.length > 0 && (
+                <div className="field">
+                  <label htmlFor="split-version-select">Select Attached Version</label>
+                  <select
+                    id="split-version-select"
+                    value={splitVersionSelect}
+                    onChange={(e) => setSplitVersionSelect(e.target.value)}
+                    disabled={splitting}
+                  >
+                    {loadedVersions.map((ver) => {
+                      const info = describeMediaVersion(ver);
+                      return (
+                        <option key={ver.id} value={String(ver.id)}>
+                          #{ver.id} · {ver.label || 'Default'} ({info.summary}) — {info.filePath}
+                        </option>
+                      );
+                    })}
+                    <option value="__manual__">Enter custom version ID manually...</option>
+                  </select>
+                </div>
+              )}
+
+              {(loadedVersions.length === 0 || splitVersionSelect === '__manual__') && (
+                <div className="field">
+                  <label htmlFor="split-version-id">Version ID to Split</label>
+                  <input
+                    id="split-version-id"
+                    type="number"
+                    min={1}
+                    step={1}
+                    placeholder="e.g. 305"
+                    value={splitVersionManual}
+                    onChange={(e) => setSplitVersionManual(e.target.value)}
+                    disabled={splitting}
+                    required
+                  />
+                </div>
+              )}
 
               <div className="field">
                 <label htmlFor="split-title">New Item Title (optional)</label>
@@ -1361,7 +1821,7 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
                 <button
                   type="submit"
                   className="btn btn-primary"
-                  disabled={splitting || !splitVersionIdInput.trim()}
+                  disabled={splitting || !effectiveSplitVersionRaw.trim()}
                 >
                   {splitting ? 'Splitting...' : 'Split Version'}
                 </button>
@@ -1382,6 +1842,7 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
                     className="btn btn-ghost btn-sm"
                     onClick={() => {
                       setItemIdInput(String(splitResult.new_item_id));
+                      lastDeepLinkedIdRef.current = splitResult.new_item_id;
                       void loadItemById(splitResult.new_item_id);
                     }}
                   >
@@ -1393,6 +1854,74 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
           </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        title={
+          pendingConfirm?.kind === 'unlock_all'
+            ? `Unlock All Metadata Fields for Item #${pendingConfirm.itemId}?`
+            : pendingConfirm?.kind === 'merge'
+              ? `Confirm Lossless Merge into Item #${pendingConfirm.targetId}?`
+              : pendingConfirm?.kind === 'split'
+                ? `Split Version #${pendingConfirm.versionId} Off Item #${pendingConfirm.sourceItemId}?`
+                : ''
+        }
+        description={
+          pendingConfirm?.kind === 'unlock_all' ? (
+            <>
+              Unlocking all <strong>{pendingConfirm.lockedCount}</strong> locked field(s) allows
+              future sidecar imports and provider scrapes to overwrite your manual edits on item{' '}
+              <code>#{pendingConfirm.itemId}</code>.
+            </>
+          ) : pendingConfirm?.kind === 'merge' ? (
+            <>
+              Source item(s){' '}
+              <code>{pendingConfirm.sourceIds.map((id) => `#${id}`).join(', ')}</code> will be
+              merged into target item <code>#{pendingConfirm.targetId}</code>. All versions,
+              playstates, collections, and external IDs transfer transactionally, and source items
+              will be removed.
+            </>
+          ) : pendingConfirm?.kind === 'split' ? (
+            <>
+              Version <code>#{pendingConfirm.versionId}</code> will be detached from item{' '}
+              <code>#{pendingConfirm.sourceItemId}</code> into a new standalone catalog item
+              {pendingConfirm.title ? (
+                <>
+                  {' '}
+                  titled <strong>{pendingConfirm.title}</strong>
+                </>
+              ) : null}
+              . User playstates will be copied losslessly.
+            </>
+          ) : null
+        }
+        confirmLabel={
+          pendingConfirm?.kind === 'unlock_all'
+            ? 'Unlock All Fields'
+            : pendingConfirm?.kind === 'merge'
+              ? 'Confirm Merge'
+              : 'Confirm Split'
+        }
+        variant="danger"
+        busy={confirmBusy}
+        onConfirm={() => {
+          if (!pendingConfirm) {
+            return;
+          }
+          if (pendingConfirm.kind === 'unlock_all') {
+            void executeUnlockFields(pendingConfirm.itemId, [], true);
+          } else if (pendingConfirm.kind === 'merge') {
+            void executeMerge(pendingConfirm.targetId, pendingConfirm.sourceIds);
+          } else if (pendingConfirm.kind === 'split') {
+            void executeSplitVersion(
+              pendingConfirm.sourceItemId,
+              pendingConfirm.versionId,
+              pendingConfirm.title,
+            );
+          }
+        }}
+        onCancel={() => setPendingConfirm(null)}
+      />
     </section>
   );
 }

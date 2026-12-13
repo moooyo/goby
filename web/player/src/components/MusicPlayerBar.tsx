@@ -11,6 +11,7 @@ import {
   type AudioQueueState,
 } from '../lib/audioQueue.ts';
 import { Icon } from './Icons';
+import { loadLocalPlaybackPrefs, saveLocalPlaybackPrefs } from '../lib/preferences.ts';
 
 interface MusicPlayerBarProps {
   queue: AudioQueueState;
@@ -39,8 +40,8 @@ export function MusicPlayerBar({
   const [paused, setPaused] = useState(true);
   const [positionMs, setPositionMs] = useState(0);
   const [durationMs, setDurationMs] = useState(0);
-  const [volume, setVolume] = useState(1);
-  const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(() => loadLocalPlaybackPrefs().volume);
+  const [muted, setMuted] = useState(() => loadLocalPlaybackPrefs().muted);
   const [showDrawer, setShowDrawer] = useState(false);
 
   const track = currentQueueTrack(queue);
@@ -352,6 +353,7 @@ export function MusicPlayerBar({
             onClick={() => {
               const next = !muted;
               setMuted(next);
+              saveLocalPlaybackPrefs({ muted: next });
               if (audioRef.current) audioRef.current.muted = next;
             }}
           >
@@ -367,11 +369,13 @@ export function MusicPlayerBar({
             value={muted ? 0 : volume}
             onChange={(e) => {
               const next = Number(e.target.value);
+              const nextMuted = next === 0;
               setVolume(next);
-              setMuted(next === 0);
+              setMuted(nextMuted);
+              saveLocalPlaybackPrefs({ volume: next, muted: nextMuted });
               if (audioRef.current) {
                 audioRef.current.volume = next;
-                audioRef.current.muted = next === 0;
+                audioRef.current.muted = nextMuted;
               }
             }}
           />

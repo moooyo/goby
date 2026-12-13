@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   api,
   type CollectionKind,
@@ -92,46 +92,74 @@ export function DetailPage({
   const [subIsDefault, setSubIsDefault] = useState(false);
   const [subIsForced, setSubIsForced] = useState(false);
   const [adminBusy, setAdminBusy] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+
+  const loadedItemIdRef = useRef<number | null>(null);
+  const loadedEpisodesKeyRef = useRef<string>('');
 
   useEffect(() => {
     const controller = new AbortController();
-    setLoading(true);
-    setError('');
-    setFailedPosterSrc('');
-    setSelectedVersionId(null);
-    setSeasons([]);
-    setEpisodes([]);
-    setAlbumTracks([]);
-    setSelectedSeasonId(null);
-    setShowListPicker(false);
-    setQuickListTitle('');
+    const isItemChange = loadedItemIdRef.current !== itemId;
+    if (isItemChange) {
+      loadedItemIdRef.current = null;
+      loadedEpisodesKeyRef.current = '';
+      setDetail(null);
+      setLoading(true);
+      setError('');
+      setFailedPosterSrc('');
+      setSelectedVersionId(null);
+      setSeasons([]);
+      setEpisodes([]);
+      setAlbumTracks([]);
+      setSelectedSeasonId(null);
+      setShowListPicker(false);
+      setQuickListTitle('');
+    } else if (error) {
+      setLoading(true);
+      setError('');
+    }
 
     api
       .getItem(itemId, controller.signal)
       .then(async (item) => {
+        if (controller.signal.aborted) return;
+        loadedItemIdRef.current = item.id;
         setDetail(item);
-        setSelectedVersionId(defaultVersion(item)?.id ?? null);
+        setSelectedVersionId((prev) =>
+          prev && (item.versions ?? []).some((v) => v.id === prev)
+            ? prev
+            : defaultVersion(item)?.id ?? null,
+        );
         if (item.kind === 'series') {
           const seasonResp = await api.getSeriesSeasons(item.id, controller.signal);
+          if (controller.signal.aborted) return;
           const seasonList = seasonResp.items ?? [];
           const onlySeasons = seasonList.filter((entry) => entry.kind === 'season');
           if (onlySeasons.length > 0) {
             setSeasons(onlySeasons);
-            setSelectedSeasonId(onlySeasons[0].id);
+            setSelectedSeasonId((prev) =>
+              prev && onlySeasons.some((s) => s.id === prev) ? prev : onlySeasons[0]!.id,
+            );
           } else {
             // Flat series without explicit season containers.
+            setSeasons([]);
+            setSelectedSeasonId(null);
             setEpisodes(seasonList.filter((entry) => entry.kind === 'episode'));
           }
         } else if (item.kind === 'season' && item.series_id) {
           const epResp = await api.getSeriesEpisodes(item.series_id, item.id, controller.signal);
-          setEpisodes(epResp.items ?? []);
+          if (!controller.signal.aborted) {
+            setEpisodes(epResp.items ?? []);
+          }
         } else if (item.kind === 'album') {
           const trackResp = await api.getSeriesSeasons(item.id, controller.signal);
-          setAlbumTracks((trackResp.items ?? []).filter((entry) => entry.kind === 'track'));
+          if (!controller.signal.aborted) {
+            setAlbumTracks((trackResp.items ?? []).filter((entry) => entry.kind === 'track'));
+          }
         }
       })
       .catch((err) => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && isItemChange) {
           setError(err instanceof Error ? err.message : 'Failed to load item details.');
         }
       })
@@ -142,17 +170,30 @@ export function DetailPage({
       });
 
     return () => controller.abort();
-  }, [itemId, revision]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [itemId, revision, retryNonce]);
+
+  const detailId = detail?.id;
+  const detailKind = detail?.kind;
 
   useEffect(() => {
-    if (!detail || detail.kind !== 'series' || !selectedSeasonId) return;
+    if (!detailId || detailKind !== 'series' || !selectedSeasonId) return;
     const controller = new AbortController();
-    setEpisodesLoading(true);
+    const epKey = `${detailId}:${selectedSeasonId}`;
+    const isSeasonChange = loadedEpisodesKeyRef.current !== epKey;
+    if (isSeasonChange) {
+      setEpisodesLoading(true);
+    }
     api
-      .getSeriesEpisodes(detail.id, selectedSeasonId, controller.signal)
-      .then((resp) => setEpisodes(resp.items ?? []))
-      .catch((err) => {
+      .getSeriesEpisodes(detailId, selectedSeasonId, controller.signal)
+      .then((resp) => {
         if (!controller.signal.aborted) {
+          loadedEpisodesKeyRef.current = epKey;
+          setEpisodes(resp.items ?? []);
+        }
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted && isSeasonChange) {
           onNotify(err instanceof Error ? err.message : 'Failed to load episodes.');
         }
       })
@@ -162,7 +203,7 @@ export function DetailPage({
         }
       });
     return () => controller.abort();
-  }, [detail, selectedSeasonId, onNotify]);
+  }, [detailId, detailKind, selectedSeasonId, revision, retryNonce, onNotify]);
 
   async function toggleWatched() {
     if (!detail || busyAction) return;
@@ -387,10 +428,29 @@ export function DetailPage({
 
   if (loading && !detail) {
     return (
-      <section className="page-state">
-        <div className="spinner" aria-label="Loading" />
-        <p>Loading details…</p>
-      </section>
+      <div className="page page--detail" aria-busy="true" aria-label="Loading details">
+        <div className="detail-nav">
+          <button type="button" className="btn btn--ghost" onClick={onBack}>
+            <Icon name="back" size={16} />
+            <span>Back</span>
+          </button>
+        </div>
+        <section className="detail-hero">
+          <div className="skeleton-block skeleton-detail-poster" />
+          <div className="detail-copy skeleton-detail-copy">
+            <div className="skeleton-block skeleton-line skeleton-line--short" />
+            <div className="skeleton-block skeleton-title" />
+            <div className="skeleton-actions">
+              <div className="skeleton-block skeleton-btn" />
+              <div className="skeleton-block skeleton-btn" />
+              <div className="skeleton-block skeleton-btn" />
+            </div>
+            <div className="skeleton-block skeleton-line" />
+            <div className="skeleton-block skeleton-line" />
+            <div className="skeleton-block skeleton-line skeleton-line--short" />
+          </div>
+        </section>
+      </div>
     );
   }
 
@@ -400,9 +460,18 @@ export function DetailPage({
         <p className="alert alert--error" role="alert">
           {error || 'Item not found.'}
         </p>
-        <button type="button" className="btn btn--ghost" onClick={onBack}>
-          Back
-        </button>
+        <div className="page-state__actions">
+          <button
+            type="button"
+            className="btn btn--primary"
+            onClick={() => setRetryNonce((n) => n + 1)}
+          >
+            Retry
+          </button>
+          <button type="button" className="btn btn--ghost" onClick={onBack}>
+            Back
+          </button>
+        </div>
       </section>
     );
   }

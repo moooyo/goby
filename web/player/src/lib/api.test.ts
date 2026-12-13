@@ -754,3 +754,46 @@ test('PlayerApiClient.browseLibrary encodes multi-facet filter query parameters 
   assert.equal(sparse.searchParams.has('favorite'), false);
 });
 
+test('PlayerApiClient.reportProgressKeepalive posts to /api/v1/playback/progress with keepalive and Bearer auth', async () => {
+  const calls: Array<{ url: string; method?: string; keepalive?: boolean; auth: string | null }> = [];
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = input instanceof URL ? input.href : typeof input === 'string' ? input : input.url;
+    const headers = new Headers(init?.headers);
+    calls.push({
+      url: urlStr,
+      method: init?.method,
+      keepalive: init?.keepalive,
+      auth: headers.get('Authorization'),
+    });
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  await withMockFetch(mockFetch, async () => {
+    const client = new PlayerApiClient('https://goby.example', new MemoryStorage());
+    // Signed-out client is a no-op.
+    client.reportProgressKeepalive({
+      item_id: 42,
+      asset_id: 420,
+      tier: 'cmaf_remux',
+      position_ms: 90_000,
+      paused: true,
+    });
+    assert.equal(calls.length, 0);
+
+    client.setSession({ token: 'tok-keepalive', sessionId: 3, user: SAMPLE_USER });
+    client.reportProgressKeepalive({
+      item_id: 42,
+      asset_id: 420,
+      tier: 'cmaf_remux',
+      position_ms: 90_000,
+      paused: true,
+    });
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.url, 'https://goby.example/api/v1/playback/progress');
+  assert.equal(calls[0]!.method, 'POST');
+  assert.equal(calls[0]!.keepalive, true);
+  assert.equal(calls[0]!.auth, 'Bearer tok-keepalive');
+});
+

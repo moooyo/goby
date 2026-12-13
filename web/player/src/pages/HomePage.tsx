@@ -21,6 +21,7 @@ export function HomePage({
   const [data, setData] = useState<HomeResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [retryNonce, setRetryNonce] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -43,14 +44,52 @@ export function HomePage({
         }
       });
     return () => controller.abort();
-  }, [revision, onViewsLoaded]);
+  }, [revision, retryNonce, onViewsLoaded]);
 
   if (loading && !data) {
     return (
-      <section className="page-state">
-        <div className="spinner" aria-label="Loading" />
-        <p>Loading your libraries…</p>
-      </section>
+      <div className="page page--home" aria-busy="true" aria-label="Loading home feed">
+        <section className="shelf">
+          <div className="shelf__header">
+            <span className="skeleton-block skeleton-heading" />
+          </div>
+          <div className="library-tiles">
+            {Array.from({ length: 4 }, (_, i) => (
+              <div key={i} className="skeleton-block skeleton-tile" />
+            ))}
+          </div>
+        </section>
+
+        <section className="shelf">
+          <div className="shelf__header">
+            <span className="skeleton-block skeleton-heading" />
+          </div>
+          <div className="card-row card-row--landscape">
+            {Array.from({ length: 4 }, (_, i) => (
+              <div key={i} className="media-card media-card--landscape">
+                <div className="skeleton-block skeleton-art--landscape" />
+                <div className="skeleton-block skeleton-line" />
+                <div className="skeleton-block skeleton-line skeleton-line--short" />
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section className="shelf">
+          <div className="shelf__header">
+            <span className="skeleton-block skeleton-heading" />
+          </div>
+          <div className="media-grid">
+            {Array.from({ length: 12 }, (_, i) => (
+              <div key={i} className="media-card">
+                <div className="skeleton-block skeleton-art--poster" />
+                <div className="skeleton-block skeleton-line" />
+                <div className="skeleton-block skeleton-line skeleton-line--short" />
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
     );
   }
 
@@ -60,6 +99,13 @@ export function HomePage({
         <p className="alert alert--error" role="alert">
           {error}
         </p>
+        <button
+          type="button"
+          className="btn btn--primary"
+          onClick={() => setRetryNonce((n) => n + 1)}
+        >
+          Retry
+        </button>
       </section>
     );
   }

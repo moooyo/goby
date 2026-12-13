@@ -6,6 +6,7 @@ import {
   formatAdminHash,
   isAdminSection,
   parseAdminHash,
+  parseAdminRoute,
 } from './router.ts';
 
 test('parseAdminHash resolves every valid AdminSection across canonical and shorthand forms', () => {
@@ -26,4 +27,21 @@ test('parseAdminHash falls back to overview for empty or unknown hashes', () => 
   assert.equal(parseAdminHash('#/'), DEFAULT_ADMIN_SECTION);
   assert.equal(parseAdminHash('#/unknown-section'), DEFAULT_ADMIN_SECTION);
   assert.equal(isAdminSection('unknown-section'), false);
+});
+
+test('parseAdminRoute and formatAdminHash support deep-linking #/metadata/<itemId>', () => {
+  assert.deepEqual(parseAdminRoute('#/metadata/42'), { section: 'metadata', itemId: 42 });
+  assert.deepEqual(parseAdminRoute('#metadata/42'), { section: 'metadata', itemId: 42 });
+  assert.deepEqual(parseAdminRoute('#/metadata/42/'), { section: 'metadata', itemId: 42 });
+  assert.deepEqual(parseAdminRoute('#/metadata/42?tab=locks'), { section: 'metadata', itemId: 42 });
+  assert.deepEqual(parseAdminRoute('#/metadata'), { section: 'metadata' });
+  assert.deepEqual(parseAdminRoute('#/metadata/0'), { section: 'metadata' });
+  assert.deepEqual(parseAdminRoute('#/metadata/-5'), { section: 'metadata' });
+  assert.deepEqual(parseAdminRoute('#/metadata/not-a-number'), { section: 'metadata' });
+  assert.deepEqual(parseAdminRoute('#/libraries/42'), { section: 'libraries' });
+
+  assert.equal(formatAdminHash('metadata', 42), '#/metadata/42');
+  assert.equal(formatAdminHash('metadata', 0), '#/metadata');
+  assert.equal(formatAdminHash('metadata', -1), '#/metadata');
+  assert.equal(formatAdminHash('overview', 42), '#/overview');
 });

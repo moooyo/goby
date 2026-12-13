@@ -96,3 +96,33 @@ export function shouldShowUpNext(params: UpNextTriggerParams): boolean {
   const threshold = params.thresholdMs ?? DEFAULT_UP_NEXT_THRESHOLD_MS;
   return params.durationMs - params.positionMs <= threshold;
 }
+
+export interface UpNextCountdownParams {
+  readonly visible: boolean;
+  readonly autoPlayNext: boolean;
+  readonly paused: boolean;
+  readonly ended: boolean;
+}
+
+/**
+ * Returns true when the Up Next auto-play countdown should actively tick.
+ * Pauses the countdown whenever the user pauses playback before the video ends.
+ */
+export function shouldTickUpNextCountdown(params: UpNextCountdownParams): boolean {
+  return Boolean(params.visible && params.autoPlayNext && (!params.paused || params.ended));
+}
+
+export function stepPlaybackSpeed(currentRate: number, direction: -1 | 1): number {
+  let closestIdx = 0;
+  let bestDelta = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < PLAYBACK_SPEED_OPTIONS.length; i += 1) {
+    const delta = Math.abs(PLAYBACK_SPEED_OPTIONS[i]! - currentRate);
+    if (delta < bestDelta) {
+      bestDelta = delta;
+      closestIdx = i;
+    }
+  }
+  const nextIdx = Math.max(0, Math.min(PLAYBACK_SPEED_OPTIONS.length - 1, closestIdx + direction));
+  return PLAYBACK_SPEED_OPTIONS[nextIdx]!;
+}
+

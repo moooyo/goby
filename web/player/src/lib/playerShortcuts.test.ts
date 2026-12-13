@@ -1,0 +1,59 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  digitKeyToSeekMs,
+  shouldIgnorePlayerShortcut,
+  type ShortcutTargetLike,
+} from './playerShortcuts.ts';
+
+function fakeTarget(tagName: string, extra: Partial<ShortcutTargetLike> = {}): ShortcutTargetLike {
+  return {
+    tagName,
+    closest(selector: string) {
+      const lower = tagName.toLowerCase();
+      return selector.split(',').some((s) => s.trim() === lower) ? this : null;
+    },
+    ...extra,
+  };
+}
+
+test('shouldIgnorePlayerShortcut suppresses form inputs, allows non-activation keys on buttons, and always allows Escape', () => {
+  const input = fakeTarget('INPUT');
+  const select = fakeTarget('SELECT');
+  const button = fakeTarget('BUTTON');
+  const editable = fakeTarget('DIV', { isContentEditable: true });
+  const body = fakeTarget('BODY');
+
+  // Editable controls block normal shortcuts, except Escape.
+  assert.equal(shouldIgnorePlayerShortcut({ key: ' ', target: input }), true);
+  assert.equal(shouldIgnorePlayerShortcut({ key: 'ArrowRight', target: select }), true);
+  assert.equal(shouldIgnorePlayerShortcut({ key: 'f', target: editable }), true);
+  assert.equal(shouldIgnorePlayerShortcut({ key: 'Escape', target: input }), false);
+
+  // Focused buttons allow non-activation shortcuts (fixing the button focus trap),
+  // while leaving Space/Enter for keyboard button activation.
+  assert.equal(shouldIgnorePlayerShortcut({ key: ']', target: button }), false);
+  assert.equal(shouldIgnorePlayerShortcut({ key: 'ArrowLeft', target: button }), false);
+  assert.equal(shouldIgnorePlayerShortcut({ key: 'ArrowUp', target: button }), false);
+  assert.equal(shouldIgnorePlayerShortcut({ key: 'f', target: button }), false);
+  assert.equal(shouldIgnorePlayerShortcut({ key: '?', target: button }), false);
+  assert.equal(shouldIgnorePlayerShortcut({ key: 'Escape', target: button }), false);
+  assert.equal(shouldIgnorePlayerShortcut({ key: ' ', target: button }), true);
+  assert.equal(shouldIgnorePlayerShortcut({ key: 'Enter', target: button }), true);
+
+  // Normal body target allows Space and modified keys are ignored.
+  assert.equal(shouldIgnorePlayerShortcut({ key: ' ', target: body }), false);
+  assert.equal(shouldIgnorePlayerShortcut({ key: 'f', ctrlKey: true, target: body }), true);
+  assert.equal(shouldIgnorePlayerShortcut({ key: 'r', metaKey: true, target: body }), true);
+  assert.equal(shouldIgnorePlayerShortcut({ key: 'ArrowLeft', altKey: true, target: body }), true);
+});
+
+test('digitKeyToSeekMs maps 0-9 to 0%-90% of duration and rejects non-digits or invalid durations', () => {
+  assert.equal(digitKeyToSeekMs('0', 100_000), 0);
+  assert.equal(digitKeyToSeekMs('5', 100_000), 50_000);
+  assert.equal(digitKeyToSeekMs('9', 100_000), 90_000);
+  assert.equal(digitKeyToSeekMs('a', 100_000), null);
+  assert.equal(digitKeyToSeekMs('10', 100_000), null);
+  assert.equal(digitKeyToSeekMs('3', 0), null);
+  assert.equal(digitKeyToSeekMs('3', Number.NaN), null);
+});

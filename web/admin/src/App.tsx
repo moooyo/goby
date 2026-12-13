@@ -8,9 +8,10 @@ import type {
 } from './api/adminClient';
 import gobyIcon from './assets/goby.svg';
 import { Layout } from './components/Layout';
+import { ToastProvider } from './components/ToastStack';
 import { AdminRealtimeClient, type AdminRealtimeStatus } from './lib/events';
-import type { AdminSection } from './router';
-import { formatAdminHash, parseAdminHash } from './router';
+import type { AdminRoute, AdminSection } from './router';
+import { formatAdminHash, parseAdminRoute } from './router';
 import { LibrariesPage } from './pages/LibrariesPage';
 import { LoginPage } from './pages/LoginPage';
 import { MetadataPage } from './pages/MetadataPage';
@@ -22,14 +23,37 @@ import { WorkersPage } from './pages/WorkersPage';
 
 type SetupState = 'checking' | 'setup' | 'ready';
 
+const THEME_PREF_KEY = 'goby_admin_theme';
+
+function detectInitialTheme(): 'dark' | 'light' {
+  if (typeof window === 'undefined') {
+    return 'dark';
+  }
+  try {
+    const saved = window.localStorage.getItem(THEME_PREF_KEY);
+    if (saved === 'light' || saved === 'dark') {
+      return saved;
+    }
+  } catch {
+    // Ignore restricted storage environments.
+  }
+  if (
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-color-scheme: light)').matches
+  ) {
+    return 'light';
+  }
+  return 'dark';
+}
+
 export function App() {
   const client = useMemo(() => new AdminClient(''), []);
   const [user, setUser] = useState<AdminUser | null>(null);
-  const [section, setSection] = useState<AdminSection>(() =>
-    typeof window !== 'undefined' ? parseAdminHash(window.location.hash) : 'overview',
+  const [route, setRoute] = useState<AdminRoute>(() =>
+    typeof window !== 'undefined' ? parseAdminRoute(window.location.hash) : { section: 'overview' },
   );
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [theme, setTheme] = useState<'dark' | 'light'>(detectInitialTheme);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [setupState, setSetupState] = useState<SetupState>('checking');
   const [setupCheckError, setSetupCheckError] = useState<string | null>(null);
@@ -46,7 +70,7 @@ export function App() {
 
   useEffect(() => {
     const syncFromHash = () => {
-      setSection(parseAdminHash(window.location.hash));
+      setRoute(parseAdminRoute(window.location.hash));
     };
     window.addEventListener('hashchange', syncFromHash);
     return () => {
@@ -55,10 +79,30 @@ export function App() {
   }, []);
 
   const handleSelectSection = useCallback((next: AdminSection) => {
-    setSection(next);
+    setRoute({ section: next });
     const targetHash = formatAdminHash(next);
     if (window.location.hash !== targetHash) {
       window.location.hash = targetHash;
+    }
+  }, []);
+
+  const handleNavigateToMetadata = useCallback((itemId: number) => {
+    setRoute({ section: 'metadata', itemId });
+    const targetHash = formatAdminHash('metadata', itemId);
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+  }, []);
+
+  const handleSyncMetadataHash = useCallback((itemId: number) => {
+    const targetHash = formatAdminHash('metadata', itemId);
+    setRoute((prev) =>
+      prev.section === 'metadata' && prev.itemId === itemId
+        ? prev
+        : { section: 'metadata', itemId },
+    );
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(null, '', targetHash);
     }
   }, []);
 
@@ -108,9 +152,9 @@ export function App() {
     setSetupState('ready');
     setUser(session.user);
     setAuthNotice(null);
-    const target = parseAdminHash(window.location.hash);
-    setSection(target);
-    const canonicalHash = formatAdminHash(target);
+    const target = parseAdminRoute(window.location.hash);
+    setRoute(target);
+    const canonicalHash = formatAdminHash(target.section, target.itemId);
     if (window.location.hash !== canonicalHash) {
       window.history.replaceState(null, '', canonicalHash);
     }
@@ -140,7 +184,15 @@ export function App() {
   }, [client]);
 
   const handleToggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+    setTheme((prev) => {
+      const next = prev === 'dark' ? 'light' : 'dark';
+      try {
+        window.localStorage.setItem(THEME_PREF_KEY, next);
+      } catch {
+        // Ignore restricted storage environments.
+      }
+      return next;
+    });
   }, []);
 
   // Connect live /api/v1/events WebSocket while an admin session is active in memory.
@@ -282,56 +334,66 @@ export function App() {
     );
   }
 
+  const section = route.section;
+
   return (
-    <Layout
-      section={section}
-      onSelectSection={handleSelectSection}
-      user={user}
-      health={health}
-      realtimeStatus={realtimeStatus}
-      theme={theme}
-      onToggleTheme={handleToggleTheme}
-      onLogout={handleLogout}
-    >
-      {section === 'overview' && (
-        <OverviewPage
-          client={client}
-          realtimeTick={overviewTick}
-          onHealthUpdate={setHealth}
-          onUnauthorized={handleUnauthorized}
-        />
-      )}
-      {section === 'users' && (
-        <UsersPage
-          client={client}
-          currentUserId={user.id}
-          onUnauthorized={handleUnauthorized}
-        />
-      )}
-      {section === 'libraries' && (
-        <LibrariesPage
-          client={client}
-          realtimeTick={librariesTick}
-          onUnauthorized={handleUnauthorized}
-        />
-      )}
-      {section === 'metadata' && (
-        <MetadataPage client={client} onUnauthorized={handleUnauthorized} />
-      )}
-      {section === 'playback' && (
-        <PlaybackPage
-          client={client}
-          realtimeTick={playbackTick}
-          onUnauthorized={handleUnauthorized}
-        />
-      )}
-      {section === 'workers' && (
-        <WorkersPage
-          client={client}
-          realtimeTick={workersTick}
-          onUnauthorized={handleUnauthorized}
-        />
-      )}
-    </Layout>
+    <ToastProvider>
+      <Layout
+        section={section}
+        onSelectSection={handleSelectSection}
+        user={user}
+        health={health}
+        realtimeStatus={realtimeStatus}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        onLogout={handleLogout}
+      >
+        {section === 'overview' && (
+          <OverviewPage
+            client={client}
+            realtimeTick={overviewTick}
+            onHealthUpdate={setHealth}
+            onUnauthorized={handleUnauthorized}
+          />
+        )}
+        {section === 'users' && (
+          <UsersPage
+            client={client}
+            currentUserId={user.id}
+            onUnauthorized={handleUnauthorized}
+          />
+        )}
+        {section === 'libraries' && (
+          <LibrariesPage
+            client={client}
+            realtimeTick={librariesTick}
+            onUnauthorized={handleUnauthorized}
+          />
+        )}
+        {section === 'metadata' && (
+          <MetadataPage
+            client={client}
+            initialItemId={route.itemId}
+            onItemLoaded={handleSyncMetadataHash}
+            onUnauthorized={handleUnauthorized}
+          />
+        )}
+        {section === 'playback' && (
+          <PlaybackPage
+            client={client}
+            realtimeTick={playbackTick}
+            onInspectItem={handleNavigateToMetadata}
+            onUnauthorized={handleUnauthorized}
+          />
+        )}
+        {section === 'workers' && (
+          <WorkersPage
+            client={client}
+            realtimeTick={workersTick}
+            onUnauthorized={handleUnauthorized}
+          />
+        )}
+      </Layout>
+    </ToastProvider>
   );
 }

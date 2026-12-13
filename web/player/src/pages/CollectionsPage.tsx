@@ -56,6 +56,7 @@ export function CollectionsPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   // Create form state.
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -95,7 +96,7 @@ export function CollectionsPage({
       });
 
     return () => controller.abort();
-  }, [collectionId, kindFilter, revision]);
+  }, [collectionId, kindFilter, revision, retryNonce]);
 
   // Load detail view when collectionId is present.
   useEffect(() => {
@@ -121,7 +122,7 @@ export function CollectionsPage({
       });
 
     return () => controller.abort();
-  }, [collectionId, revision]);
+  }, [collectionId, revision, retryNonce]);
 
   async function handleCreateSubmit(event: FormEvent) {
     event.preventDefault();
@@ -198,10 +199,14 @@ export function CollectionsPage({
   if (collectionId) {
     if (loading && !detail) {
       return (
-        <section className="page-state">
-          <div className="spinner" aria-label="Loading" />
-          <p>Loading collection…</p>
-        </section>
+        <div className="page page--collections" aria-busy="true" aria-label="Loading collection">
+          <div className="skeleton-block skeleton-heading" style={{ marginBottom: 18 }} />
+          <div className="collection-entry-list">
+            {Array.from({ length: 6 }, (_, i) => (
+              <div key={i} className="skeleton-block skeleton-row" />
+            ))}
+          </div>
+        </div>
       );
     }
 
@@ -211,10 +216,19 @@ export function CollectionsPage({
           <p className="alert alert--error" role="alert">
             {error || 'Collection not found.'}
           </p>
-          <button type="button" className="btn btn--ghost" onClick={onBackToList}>
-            <Icon name="back" size={16} />
-            <span>All Collections</span>
-          </button>
+          <div className="page-state__actions">
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={() => setRetryNonce((n) => n + 1)}
+            >
+              Retry
+            </button>
+            <button type="button" className="btn btn--ghost" onClick={onBackToList}>
+              <Icon name="back" size={16} />
+              <span>All Collections</span>
+            </button>
+          </div>
         </section>
       );
     }
@@ -457,16 +471,30 @@ export function CollectionsPage({
         ))}
       </div>
 
-      {loading ? (
-        <section className="page-state">
-          <div className="spinner" aria-label="Loading" />
-          <p>Loading collections…</p>
-        </section>
+      {loading && collections.length === 0 ? (
+        <div className="collections-grid" aria-busy="true" aria-label="Loading collections">
+          {Array.from({ length: 6 }, (_, i) => (
+            <div key={i} className="collection-card">
+              <div className="skeleton-block skeleton-art--landscape" />
+              <div className="collection-card__meta">
+                <div className="skeleton-block skeleton-line" />
+                <div className="skeleton-block skeleton-line skeleton-line--short" />
+              </div>
+            </div>
+          ))}
+        </div>
       ) : error ? (
         <section className="page-state">
           <p className="alert alert--error" role="alert">
             {error}
           </p>
+          <button
+            type="button"
+            className="btn btn--primary"
+            onClick={() => setRetryNonce((n) => n + 1)}
+          >
+            Retry
+          </button>
         </section>
       ) : collections.length === 0 ? (
         <section className="page-state">

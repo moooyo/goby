@@ -27,7 +27,9 @@ export type IconName =
   | 'arrowUp'
   | 'arrowDown'
   | 'settings'
-  | 'download';
+  | 'download'
+  | 'keyboard'
+  | 'close';
 
 interface IconProps {
   name: IconName;
@@ -246,6 +248,27 @@ export function Icon({ name, size = 18 }: IconProps) {
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
           <path d="M7 10l5 5 5-5" />
           <path d="M12 15V3" />
+        </svg>
+      );
+    case 'keyboard':
+      return (
+        <svg {...common}>
+          <rect x="2.5" y="5" width="19" height="14" rx="2.5" />
+          <path d="M6.5 9.5h.01" />
+          <path d="M10 9.5h.01" />
+          <path d="M14 9.5h.01" />
+          <path d="M17.5 9.5h.01" />
+          <path d="M6.5 13h.01" />
+          <path d="M17.5 13h.01" />
+          <path d="M9.5 13h5" />
+          <path d="M7.5 16h9" />
+        </svg>
+      );
+    case 'close':
+      return (
+        <svg {...common}>
+          <path d="M18 6L6 18" />
+          <path d="M6 6l12 12" />
         </svg>
       );
   }

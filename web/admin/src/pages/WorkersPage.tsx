@@ -1,11 +1,18 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AdminApiError } from '../api/adminClient';
 import type { AdminClient, CodecCap, WorkerRecord } from '../api/adminClient';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { useToast } from '../components/ToastStack';
 
 export interface WorkersPageProps {
   client: AdminClient;
   realtimeTick?: number;
   onUnauthorized: () => void;
+}
+
+interface PendingWorkerAction {
+  workerId: string;
+  drain: boolean;
 }
 
 function formatCodecCaps(caps?: CodecCap[]): string {
@@ -29,41 +36,67 @@ function formatHeartbeat(iso: string): string {
 }
 
 export function WorkersPage({ client, realtimeTick = 0, onUnauthorized }: WorkersPageProps) {
+  const { pushToast } = useToast();
   const [workers, setWorkers] = useState<WorkerRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const [busyWorkerId, setBusyWorkerId] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingWorkerAction | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const hasLoadedRef = useRef(false);
 
-  const loadWorkers = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await client.listWorkers();
-      setWorkers(res.workers);
-      setSelectedId((prev) => {
-        if (prev && res.workers.some((w) => w.worker_id === prev)) {
-          return prev;
+  const loadWorkers = useCallback(
+    async (opts: { silent?: boolean } = {}) => {
+      const silent = opts.silent ?? false;
+      if (!silent) {
+        if (hasLoadedRef.current) {
+          setManualRefreshing(true);
+        } else {
+          setInitialLoading(true);
         }
-        return res.workers[0]?.worker_id ?? null;
-      });
-    } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
+        setError(null);
       }
-      setError(err instanceof Error ? err.message : 'Failed to load compute workers.');
-    } finally {
-      setLoading(false);
-    }
-  }, [client, onUnauthorized]);
+      try {
+        const res = await client.listWorkers();
+        hasLoadedRef.current = true;
+        setWorkers(res.workers);
+        setSelectedId((prev) => {
+          if (prev && res.workers.some((w) => w.worker_id === prev)) {
+            return prev;
+          }
+          return res.workers[0]?.worker_id ?? null;
+        });
+        if (silent) {
+          setError(null);
+        }
+      } catch (err: unknown) {
+        if (err instanceof AdminApiError && err.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        setError(err instanceof Error ? err.message : 'Failed to load compute workers.');
+      } finally {
+        setInitialLoading(false);
+        setManualRefreshing(false);
+      }
+    },
+    [client, onUnauthorized],
+  );
 
   useEffect(() => {
-    void loadWorkers();
-  }, [loadWorkers, realtimeTick]);
+    void loadWorkers({ silent: false });
+  }, [loadWorkers]);
 
-  async function handleWorkerAction(workerId: string, drain: boolean) {
+  useEffect(() => {
+    if (realtimeTick > 0) {
+      void loadWorkers({ silent: true });
+    }
+  }, [realtimeTick, loadWorkers]);
+
+  async function executeWorkerAction(action: PendingWorkerAction) {
+    const { workerId, drain } = action;
     setBusyWorkerId(workerId);
     setError(null);
     setNotice(null);
@@ -73,28 +106,36 @@ export function WorkersPage({ client, realtimeTick = 0, onUnauthorized }: Worker
         setWorkers((prev) =>
           prev.map((w) => (w.worker_id === workerId ? { ...w, draining: true } : w)),
         );
-        setNotice(`Marked worker "${workerId}" as draining.`);
+        const msg = `Marked worker "${workerId}" as draining.`;
+        setNotice(msg);
+        pushToast('ok', msg);
       } else {
         setWorkers((prev) => prev.filter((w) => w.worker_id !== workerId));
         setSelectedId((prev) => (prev === workerId ? null : prev));
-        setNotice(`Evicted worker "${workerId}" from active compute pool.`);
+        const msg = `Evicted worker "${workerId}" from active compute pool.`;
+        setNotice(msg);
+        pushToast('ok', msg);
       }
+      setPendingAction(null);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(
+      const msg =
         err instanceof Error
           ? err.message
-          : `Failed to ${drain ? 'drain' : 'evict'} worker ${workerId}.`,
-      );
+          : `Failed to ${drain ? 'drain' : 'evict'} worker ${workerId}.`;
+      setError(msg);
+      pushToast('err', msg);
+      setPendingAction(null);
     } finally {
       setBusyWorkerId(null);
     }
   }
 
   const selectedWorker = workers.find((w) => w.worker_id === selectedId) ?? null;
+  const refreshBusy = initialLoading || manualRefreshing;
 
   return (
     <section className="page">
@@ -109,10 +150,10 @@ export function WorkersPage({ client, realtimeTick = 0, onUnauthorized }: Worker
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void loadWorkers()}
-            disabled={loading}
+            onClick={() => void loadWorkers({ silent: false })}
+            disabled={refreshBusy}
           >
-            {loading ? 'Refreshing...' : 'Refresh'}
+            {refreshBusy ? 'Refreshing...' : 'Refresh'}
           </button>
         </div>
       </header>
@@ -132,7 +173,7 @@ export function WorkersPage({ client, realtimeTick = 0, onUnauthorized }: Worker
 
         {workers.length === 0 ? (
           <div className="empty-state">
-            {loading
+            {initialLoading
               ? 'Loading registered compute workers...'
               : 'No remote compute workers are currently registered.'}
           </div>
@@ -185,7 +226,9 @@ export function WorkersPage({ client, realtimeTick = 0, onUnauthorized }: Worker
                             type="button"
                             className="btn btn-ghost btn-sm"
                             disabled={busy || worker.draining}
-                            onClick={() => void handleWorkerAction(worker.worker_id, true)}
+                            onClick={() =>
+                              setPendingAction({ workerId: worker.worker_id, drain: true })
+                            }
                           >
                             Drain
                           </button>
@@ -193,7 +236,9 @@ export function WorkersPage({ client, realtimeTick = 0, onUnauthorized }: Worker
                             type="button"
                             className="btn btn-danger btn-sm"
                             disabled={busy}
-                            onClick={() => void handleWorkerAction(worker.worker_id, false)}
+                            onClick={() =>
+                              setPendingAction({ workerId: worker.worker_id, drain: false })
+                            }
                           >
                             Evict
                           </button>
@@ -279,6 +324,38 @@ export function WorkersPage({ client, realtimeTick = 0, onUnauthorized }: Worker
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={pendingAction !== null}
+        title={
+          pendingAction?.drain
+            ? `Drain Worker "${pendingAction.workerId}"?`
+            : `Evict Worker "${pendingAction?.workerId ?? ''}"?`
+        }
+        description={
+          pendingAction?.drain ? (
+            <>
+              Marking <code>{pendingAction.workerId}</code> as draining stops the scheduler from
+              dispatching new transcode windows to it while allowing in-flight work to finish.
+            </>
+          ) : (
+            <>
+              Evicting <code>{pendingAction?.workerId}</code> immediately removes it from the active
+              compute worker registry. New segments will fail over to remaining workers or local
+              transcode.
+            </>
+          )
+        }
+        confirmLabel={pendingAction?.drain ? 'Drain Worker' : 'Evict Worker'}
+        variant={pendingAction?.drain ? 'primary' : 'danger'}
+        busy={busyWorkerId !== null}
+        onConfirm={() => {
+          if (pendingAction) {
+            void executeWorkerAction(pendingAction);
+          }
+        }}
+        onCancel={() => setPendingAction(null)}
+      />
     </section>
   );
 }

@@ -1,6 +1,14 @@
 import { Fragment, useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { AdminApiError, formatBitrate } from '../api/adminClient';
+import {
+  AdminApiError,
+  BITRATE_PRESETS_MBPS,
+  bpsToMbpsInput,
+  formatBitrate,
+  formatParentalRatingLabel,
+  mbpsInputToBps,
+  PARENTAL_RATING_PRESETS,
+} from '../api/adminClient';
 import type {
   AdminClient,
   AdminUser,
@@ -10,6 +18,8 @@ import type {
   UserRole,
   UserSession,
 } from '../api/adminClient';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { useToast } from '../components/ToastStack';
 
 export interface UsersPageProps {
   client: AdminClient;
@@ -19,7 +29,7 @@ export interface UsersPageProps {
 
 interface PolicyDraft {
   role: UserRole;
-  maxBitrateBps: string;
+  maxBitrateMbps: string;
   maxActiveSessions: string;
   allowTranscode: boolean;
   allowDownload: boolean;
@@ -29,10 +39,16 @@ interface PolicyDraft {
   allowedLibraryIds: number[];
 }
 
+type PendingConfirm =
+  | { kind: 'disable_user'; user: AdminUser }
+  | { kind: 'revoke_user_session'; userId: number; username: string; sessionId: number }
+  | { kind: 'revoke_manual_session'; sessionId: number }
+  | { kind: 'self_demote'; user: AdminUser; req: UpdateUserPolicyRequest };
+
 function userToPolicyDraft(user: AdminUser): PolicyDraft {
   return {
     role: user.role,
-    maxBitrateBps: String(user.max_bitrate_bps ?? 0),
+    maxBitrateMbps: bpsToMbpsInput(user.max_bitrate_bps ?? 0),
     maxActiveSessions: String(user.max_active_sessions ?? 0),
     allowTranscode: user.allow_transcode,
     allowDownload: user.allow_download,
@@ -71,9 +87,19 @@ function formatTimestamp(iso: string): string {
   return new Date(parsed).toLocaleString();
 }
 
+function ratingPresetValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (PARENTAL_RATING_PRESETS.some((p) => p.value === trimmed)) {
+    return trimmed;
+  }
+  return '__custom__';
+}
+
 export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPageProps) {
+  const { pushToast } = useToast();
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
+  const [librariesError, setLibrariesError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -82,7 +108,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('user');
-  const [newMaxBitrateBps, setNewMaxBitrateBps] = useState('0');
+  const [newMaxBitrateMbps, setNewMaxBitrateMbps] = useState('');
   const [newMaxActiveSessions, setNewMaxActiveSessions] = useState('0');
   const [newAllowTranscode, setNewAllowTranscode] = useState(true);
   const [newAllowDownload, setNewAllowDownload] = useState(false);
@@ -115,22 +141,51 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   const [sessionIdInput, setSessionIdInput] = useState('');
   const [revokingSession, setRevokingSession] = useState(false);
 
+  // Unified destructive confirmation dialog
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setLibrariesError(null);
     try {
-      const [usersRes, libsRes] = await Promise.all([
+      const [usersSettled, libsSettled] = await Promise.allSettled([
         client.listUsers(),
-        client.listLibraries().catch(() => ({ libraries: [] as LibrarySummary[], total: 0 })),
+        client.listLibraries(),
       ]);
-      setUsers(usersRes.users);
-      setLibraries(libsRes.libraries);
-    } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
+
+      if (
+        (usersSettled.status === 'rejected' &&
+          usersSettled.reason instanceof AdminApiError &&
+          usersSettled.reason.status === 401) ||
+        (libsSettled.status === 'rejected' &&
+          libsSettled.reason instanceof AdminApiError &&
+          libsSettled.reason.status === 401)
+      ) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to load users.');
+
+      if (usersSettled.status === 'fulfilled') {
+        setUsers(usersSettled.value.users);
+      } else {
+        setError(
+          usersSettled.reason instanceof Error
+            ? usersSettled.reason.message
+            : 'Failed to load users.',
+        );
+      }
+
+      if (libsSettled.status === 'fulfilled') {
+        setLibraries(libsSettled.value.libraries);
+        setLibrariesError(null);
+      } else {
+        setLibrariesError(
+          libsSettled.reason instanceof Error
+            ? libsSettled.reason.message
+            : 'Failed to load libraries.',
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -152,12 +207,14 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
           onUnauthorized();
           return;
         }
-        setError(err instanceof Error ? err.message : 'Failed to load user sessions.');
+        const msg = err instanceof Error ? err.message : 'Failed to load user sessions.';
+        setError(msg);
+        pushToast('err', msg);
       } finally {
         setLoadingSessionsUserId(null);
       }
     },
-    [client, onUnauthorized],
+    [client, onUnauthorized, pushToast],
   );
 
   function toggleSessionsPanel(userId: number) {
@@ -169,7 +226,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     void loadUserSessions(userId);
   }
 
-  async function handleRevokeUserSession(userId: number, sessionId: number) {
+  async function executeRevokeUserSession(userId: number, sessionId: number) {
     setRevokingSessionId(sessionId);
     setError(null);
     setNotice(null);
@@ -179,13 +236,19 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         ...prev,
         [userId]: (prev[userId] ?? []).filter((s) => s.id !== sessionId),
       }));
-      setNotice(`Revoked session #${sessionId} and broadcast ticket invalidation.`);
+      const msg = `Revoked session #${sessionId} and broadcast ticket invalidation.`;
+      setNotice(msg);
+      pushToast('ok', msg);
+      setPendingConfirm(null);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to revoke session.');
+      const msg = err instanceof Error ? err.message : 'Failed to revoke session.';
+      setError(msg);
+      pushToast('err', msg);
+      setPendingConfirm(null);
     } finally {
       setRevokingSessionId(null);
     }
@@ -196,10 +259,10 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     setError(null);
     setNotice(null);
 
-    const maxBitrate = Number.parseInt(newMaxBitrateBps.trim() || '0', 10);
+    const maxBitrate = mbpsInputToBps(newMaxBitrateMbps);
     const maxSessions = Number.parseInt(newMaxActiveSessions.trim() || '0', 10);
-    if (!Number.isFinite(maxBitrate) || maxBitrate < 0) {
-      setError('Max bitrate (bps) must be a non-negative integer.');
+    if (maxBitrate === null) {
+      setError('Max bitrate (Mbps) must be a valid non-negative number (or blank for unlimited).');
       return;
     }
     if (!Number.isFinite(maxSessions) || maxSessions < 0) {
@@ -234,16 +297,21 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       setUsers((prev) => [...prev, created]);
       setNewUsername('');
       setNewPassword('');
+      setNewMaxBitrateMbps('');
       setNewBlockedTags('');
       setNewMaxParentalRating('');
       setNewAllowedLibraryIds([]);
-      setNotice(`Created user "${created.username}" (ID #${created.id}).`);
+      const msg = `Created user "${created.username}" (ID #${created.id}).`;
+      setNotice(msg);
+      pushToast('ok', msg);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to create user.');
+      const msg = err instanceof Error ? err.message : 'Failed to create user.';
+      setError(msg);
+      pushToast('err', msg);
     } finally {
       setCreating(false);
     }
@@ -286,7 +354,9 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     setNotice(null);
     try {
       await client.resetUserPassword(resetPasswordUser.id, resetPasswordValue);
-      setNotice(`Reset password for "${resetPasswordUser.username}" (#${resetPasswordUser.id}).`);
+      const msg = `Reset password for "${resetPasswordUser.username}" (#${resetPasswordUser.id}).`;
+      setNotice(msg);
+      pushToast('ok', msg);
       setResetPasswordUser(null);
       setResetPasswordValue('');
       setResetPasswordConfirm('');
@@ -295,9 +365,38 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to reset user password.');
+      const msg = err instanceof Error ? err.message : 'Failed to reset user password.';
+      setError(msg);
+      pushToast('err', msg);
     } finally {
       setResettingPassword(false);
+    }
+  }
+
+  async function executeSavePolicy(targetUser: AdminUser, req: UpdateUserPolicyRequest) {
+    setSavingPolicy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await client.updateUserPolicy(targetUser.id, req);
+      setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
+      setEditingUser(updated);
+      setPolicyDraft(userToPolicyDraft(updated));
+      setPendingConfirm(null);
+      const msg = `Updated RBAC policy for "${updated.username}" (policy_version=${updated.policy_version}).`;
+      setNotice(msg);
+      pushToast('ok', msg);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to update user policy.';
+      setError(msg);
+      pushToast('err', msg);
+      setPendingConfirm(null);
+    } finally {
+      setSavingPolicy(false);
     }
   }
 
@@ -309,10 +408,10 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     setError(null);
     setNotice(null);
 
-    const maxBitrate = Number.parseInt(policyDraft.maxBitrateBps.trim() || '0', 10);
+    const maxBitrate = mbpsInputToBps(policyDraft.maxBitrateMbps);
     const maxSessions = Number.parseInt(policyDraft.maxActiveSessions.trim() || '0', 10);
-    if (!Number.isFinite(maxBitrate) || maxBitrate < 0) {
-      setError('Max bitrate (bps) must be a non-negative integer.');
+    if (maxBitrate === null) {
+      setError('Max bitrate (Mbps) must be a valid non-negative number (or blank for unlimited).');
       return;
     }
     if (!Number.isFinite(maxSessions) || maxSessions < 0) {
@@ -341,27 +440,19 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       req.max_parental_rating = parsedRating;
     }
 
-    setSavingPolicy(true);
-    try {
-      const updated = await client.updateUserPolicy(editingUser.id, req);
-      setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
-      setEditingUser(updated);
-      setPolicyDraft(userToPolicyDraft(updated));
-      setNotice(
-        `Updated RBAC policy for "${updated.username}" (policy_version=${updated.policy_version}).`,
-      );
-    } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      setError(err instanceof Error ? err.message : 'Failed to update user policy.');
-    } finally {
-      setSavingPolicy(false);
+    if (
+      editingUser.id === currentUserId &&
+      editingUser.role === 'admin' &&
+      policyDraft.role !== 'admin'
+    ) {
+      setPendingConfirm({ kind: 'self_demote', user: editingUser, req });
+      return;
     }
+
+    await executeSavePolicy(editingUser, req);
   }
 
-  async function handleDisableUser(user: AdminUser) {
+  async function executeDisableUser(user: AdminUser) {
     setTogglingUserId(user.id);
     setError(null);
     setNotice(null);
@@ -373,15 +464,19 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       if (editingUser?.id === user.id) {
         setEditingUser((prev) => (prev ? { ...prev, disabled: true } : prev));
       }
-      setNotice(
-        `Disabled user "${user.username}" (#${user.id}) and broadcast cross-node revocation.`,
-      );
+      setPendingConfirm(null);
+      const msg = `Disabled user "${user.username}" (#${user.id}) and broadcast cross-node revocation.`;
+      setNotice(msg);
+      pushToast('ok', msg);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to disable user.');
+      const msg = err instanceof Error ? err.message : 'Failed to disable user.';
+      setError(msg);
+      pushToast('err', msg);
+      setPendingConfirm(null);
     } finally {
       setTogglingUserId(null);
     }
@@ -399,25 +494,33 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       if (editingUser?.id === user.id) {
         setEditingUser((prev) => (prev ? { ...prev, disabled: false } : prev));
       }
-      setNotice(`Re-enabled user "${user.username}" (#${user.id}).`);
+      const msg = `Re-enabled user "${user.username}" (#${user.id}).`;
+      setNotice(msg);
+      pushToast('ok', msg);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to re-enable user.');
+      const msg = err instanceof Error ? err.message : 'Failed to re-enable user.';
+      setError(msg);
+      pushToast('err', msg);
     } finally {
       setTogglingUserId(null);
     }
   }
 
-  async function handleRevokeSession(event: FormEvent<HTMLFormElement>) {
+  function handleRequestManualRevoke(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const sessionId = Number.parseInt(sessionIdInput.trim(), 10);
     if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
       setError('Enter a valid positive integer session ID.');
       return;
     }
+    setPendingConfirm({ kind: 'revoke_manual_session', sessionId });
+  }
+
+  async function executeManualRevokeSession(sessionId: number) {
     setRevokingSession(true);
     setError(null);
     setNotice(null);
@@ -431,16 +534,116 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         }
         return next;
       });
-      setNotice(`Revoked session #${sessionId} and broadcast ticket invalidation.`);
+      setPendingConfirm(null);
+      const msg = `Revoked session #${sessionId} and broadcast ticket invalidation.`;
+      setNotice(msg);
+      pushToast('ok', msg);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : 'Failed to revoke session.');
+      const msg = err instanceof Error ? err.message : 'Failed to revoke session.';
+      setError(msg);
+      pushToast('err', msg);
+      setPendingConfirm(null);
     } finally {
       setRevokingSession(false);
     }
+  }
+
+  function renderBitrateField(
+    inputId: string,
+    valueMbps: string,
+    onChange: (next: string) => void,
+  ) {
+    const previewBps = mbpsInputToBps(valueMbps);
+    return (
+      <div className="field">
+        <label htmlFor={inputId}>
+          Max Bitrate (Mbps)
+          <span className="muted-mono" style={{ marginLeft: 6 }}>
+            {previewBps !== null ? `· ${formatBitrate(previewBps)}` : '· invalid'}
+          </span>
+        </label>
+        <input
+          id={inputId}
+          type="number"
+          min={0}
+          step="0.5"
+          placeholder="Unlimited"
+          value={valueMbps}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        <div className="preset-row" role="group" aria-label="Bitrate presets">
+          {BITRATE_PRESETS_MBPS.map((preset) => {
+            const active =
+              (preset.mbps === '' && (valueMbps.trim() === '' || valueMbps.trim() === '0')) ||
+              valueMbps.trim() === preset.mbps;
+            return (
+              <button
+                key={preset.label}
+                type="button"
+                className={`preset-btn${active ? ' is-active' : ''}`}
+                onClick={() => onChange(preset.mbps)}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  function renderParentalField(
+    inputId: string,
+    selectId: string,
+    value: string,
+    disabled: boolean,
+    onChange: (next: string) => void,
+  ) {
+    const selectedPreset = ratingPresetValue(value);
+    return (
+      <div className="field">
+        <label htmlFor={inputId}>Max Parental Rating</label>
+        <div className="parental-input-row">
+          <select
+            id={selectId}
+            aria-label="Parental rating preset"
+            disabled={disabled}
+            value={selectedPreset}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v !== '__custom__') {
+                onChange(v);
+              }
+            }}
+          >
+            {PARENTAL_RATING_PRESETS.map((p) => (
+              <option key={p.label} value={p.value}>
+                {p.label}
+              </option>
+            ))}
+            <option value="__custom__">Custom score...</option>
+          </select>
+          <input
+            id={inputId}
+            type="number"
+            min={0}
+            max={100}
+            step={1}
+            placeholder="Any"
+            disabled={disabled}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+          />
+        </div>
+        <span className="muted-mono">
+          Scale: 0=G · 7=TV-Y7 · 10=PG · 13=PG-13 · 14=TV-14 · 17=R · 18=NC-17
+        </span>
+      </div>
+    );
   }
 
   function renderLibraryPicker(
@@ -477,7 +680,12 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
           )}
         </div>
 
-        {libraries.length === 0 ? (
+        {librariesError ? (
+          <div className="alert alert-warn" role="alert">
+            Unable to load libraries ({librariesError}). Refresh the page to configure library
+            grants.
+          </div>
+        ) : libraries.length === 0 ? (
           <div className="muted-mono">
             No libraries configured yet. Create a library in the Libraries tab to scope access.
           </div>
@@ -525,11 +733,17 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     );
   }
 
+  const confirmBusy =
+    togglingUserId !== null ||
+    revokingSessionId !== null ||
+    revokingSession ||
+    savingPolicy;
+
   return (
     <section className="page">
       <header className="page-header">
         <div>
-          <h1 className="page-title">Users, RBAC Policies & Sessions</h1>
+          <h1 className="page-title">Users, RBAC Policies &amp; Sessions</h1>
           <p className="page-subtitle">
             Manage normalized RBAC user policies, account status, password resets, and immediate cross-node session revocations.
           </p>
@@ -626,9 +840,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
                           </div>
                         </td>
                         <td className="mono">
-                          {user.max_parental_rating !== undefined && user.max_parental_rating !== null
-                            ? `<= ${user.max_parental_rating}`
-                            : 'Any'}
+                          {formatParentalRatingLabel(user.max_parental_rating)}
                           {user.blocked_tags && user.blocked_tags.length > 0
                             ? ` · -${user.blocked_tags.length} tags`
                             : ''}
@@ -672,7 +884,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
                                 type="button"
                                 className="btn btn-danger btn-sm"
                                 disabled={statusBusy || user.id === currentUserId}
-                                onClick={() => void handleDisableUser(user)}
+                                onClick={() => setPendingConfirm({ kind: 'disable_user', user })}
                               >
                                 {statusBusy ? 'Disabling...' : 'Disable'}
                               </button>
@@ -743,7 +955,12 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
                                                 className="btn btn-danger btn-sm"
                                                 disabled={revoking}
                                                 onClick={() =>
-                                                  void handleRevokeUserSession(user.id, sess.id)
+                                                  setPendingConfirm({
+                                                    kind: 'revoke_user_session',
+                                                    userId: user.id,
+                                                    username: user.username,
+                                                    sessionId: sess.id,
+                                                  })
                                                 }
                                               >
                                                 {revoking ? 'Revoking...' : 'Revoke'}
@@ -867,19 +1084,9 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
               </select>
             </div>
 
-            <div className="field">
-              <label htmlFor="edit-max-bitrate">Max Bitrate (bps, 0 = unlimited)</label>
-              <input
-                id="edit-max-bitrate"
-                type="number"
-                min={0}
-                step={100000}
-                value={policyDraft.maxBitrateBps}
-                onChange={(e) =>
-                  setPolicyDraft({ ...policyDraft, maxBitrateBps: e.target.value })
-                }
-              />
-            </div>
+            {renderBitrateField('edit-max-bitrate', policyDraft.maxBitrateMbps, (next) =>
+              setPolicyDraft({ ...policyDraft, maxBitrateMbps: next }),
+            )}
 
             <div className="field">
               <label htmlFor="edit-max-sessions">Max Active Sessions (0 = unlimited)</label>
@@ -895,20 +1102,13 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
               />
             </div>
 
-            <div className="field">
-              <label htmlFor="edit-parental">Max Parental Rating (optional integer)</label>
-              <input
-                id="edit-parental"
-                type="number"
-                min={0}
-                step={1}
-                disabled={policyDraft.clearMaxParental}
-                value={policyDraft.maxParentalRating}
-                onChange={(e) =>
-                  setPolicyDraft({ ...policyDraft, maxParentalRating: e.target.value })
-                }
-              />
-            </div>
+            {renderParentalField(
+              'edit-parental',
+              'edit-parental-preset',
+              policyDraft.maxParentalRating,
+              policyDraft.clearMaxParental,
+              (next) => setPolicyDraft({ ...policyDraft, maxParentalRating: next }),
+            )}
 
             <div className="field field-wide">
               <label htmlFor="edit-blocked-tags">Blocked Tags (comma-separated)</label>
@@ -1021,20 +1221,10 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
               </select>
             </div>
 
-            <div className="field">
-              <label htmlFor="create-bitrate">Max Bitrate (bps)</label>
-              <input
-                id="create-bitrate"
-                type="number"
-                min={0}
-                step={100000}
-                value={newMaxBitrateBps}
-                onChange={(e) => setNewMaxBitrateBps(e.target.value)}
-              />
-            </div>
+            {renderBitrateField('create-bitrate', newMaxBitrateMbps, setNewMaxBitrateMbps)}
 
             <div className="field">
-              <label htmlFor="create-sessions">Max Active Sessions</label>
+              <label htmlFor="create-sessions">Max Active Sessions (0 = unlimited)</label>
               <input
                 id="create-sessions"
                 type="number"
@@ -1045,24 +1235,20 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
               />
             </div>
 
-            <div className="field">
-              <label htmlFor="create-parental">Max Parental Rating</label>
-              <input
-                id="create-parental"
-                type="number"
-                min={0}
-                step={1}
-                placeholder="Unrestricted"
-                value={newMaxParentalRating}
-                onChange={(e) => setNewMaxParentalRating(e.target.value)}
-              />
-            </div>
+            {renderParentalField(
+              'create-parental',
+              'create-parental-preset',
+              newMaxParentalRating,
+              false,
+              setNewMaxParentalRating,
+            )}
 
             <div className="field field-wide">
               <label htmlFor="create-tags">Blocked Tags (comma-separated)</label>
               <input
                 id="create-tags"
                 type="text"
+                placeholder="gore, spoiler"
                 value={newBlockedTags}
                 onChange={(e) => setNewBlockedTags(e.target.value)}
               />
@@ -1110,7 +1296,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
             </div>
           </div>
 
-          <form className="form-stack" onSubmit={handleRevokeSession}>
+          <form className="form-stack" onSubmit={handleRequestManualRevoke}>
             <div className="field">
               <label htmlFor="revoke-session-id">Session ID</label>
               <input
@@ -1130,6 +1316,71 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
           </form>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        title={
+          pendingConfirm?.kind === 'disable_user'
+            ? `Disable User "${pendingConfirm.user.username}"?`
+            : pendingConfirm?.kind === 'revoke_user_session'
+              ? `Revoke Session #${pendingConfirm.sessionId}?`
+              : pendingConfirm?.kind === 'revoke_manual_session'
+                ? `Revoke Session #${pendingConfirm.sessionId}?`
+                : pendingConfirm?.kind === 'self_demote'
+                  ? 'Demote Your Own Administrator Account?'
+                  : ''
+        }
+        description={
+          pendingConfirm?.kind === 'disable_user' ? (
+            <>
+              Disabling <strong>{pendingConfirm.user.username}</strong> (
+              <code>#{pendingConfirm.user.id}</code>) immediately invalidates all active sessions
+              and broadcasts cross-node ticket revocation.
+            </>
+          ) : pendingConfirm?.kind === 'revoke_user_session' ? (
+            <>
+              Revoking session <code>#{pendingConfirm.sessionId}</code> for{' '}
+              <strong>{pendingConfirm.username}</strong> signs out that client and invalidates its
+              active playback tickets across the cluster.
+            </>
+          ) : pendingConfirm?.kind === 'revoke_manual_session' ? (
+            <>
+              Revoking session <code>#{pendingConfirm.sessionId}</code> signs out the associated
+              client and broadcasts cross-node ticket invalidation.
+            </>
+          ) : pendingConfirm?.kind === 'self_demote' ? (
+            <>
+              Changing your own account (<strong>{pendingConfirm.user.username}</strong>) from{' '}
+              <code>admin</code> to <code>user</code> will immediately remove your administrator
+              privileges for subsequent <code>/admin/v1</code> requests.
+            </>
+          ) : null
+        }
+        confirmLabel={
+          pendingConfirm?.kind === 'disable_user'
+            ? 'Disable User'
+            : pendingConfirm?.kind === 'self_demote'
+              ? 'Demote Self'
+              : 'Revoke Session'
+        }
+        variant="danger"
+        busy={confirmBusy}
+        onConfirm={() => {
+          if (!pendingConfirm) {
+            return;
+          }
+          if (pendingConfirm.kind === 'disable_user') {
+            void executeDisableUser(pendingConfirm.user);
+          } else if (pendingConfirm.kind === 'revoke_user_session') {
+            void executeRevokeUserSession(pendingConfirm.userId, pendingConfirm.sessionId);
+          } else if (pendingConfirm.kind === 'revoke_manual_session') {
+            void executeManualRevokeSession(pendingConfirm.sessionId);
+          } else if (pendingConfirm.kind === 'self_demote') {
+            void executeSavePolicy(pendingConfirm.user, pendingConfirm.req);
+          }
+        }}
+        onCancel={() => setPendingConfirm(null)}
+      />
     </section>
   );
 }

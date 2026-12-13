@@ -349,6 +349,25 @@ export class PlayerApiClient {
     return this.sdk.reportProgress(payload, signal);
   }
 
+  reportProgressKeepalive(payload: PlaybackProgressRequest): void {
+    const token = this.session?.token;
+    if (!token) return;
+    try {
+      void fetch(`${this.baseUrl}/api/v1/playback/progress`, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      }).catch(() => undefined);
+    } catch {
+      // Ignore best-effort unload errors.
+    }
+  }
+
   reportStop(payload: PlaybackStopRequest, signal?: AbortSignal): Promise<PlaystateResponse> {
     return this.sdk.reportStop(payload, signal);
   }
