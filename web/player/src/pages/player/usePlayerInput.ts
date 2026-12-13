@@ -32,6 +32,9 @@ export interface UsePlayerInputOptions {
   setShowShortcuts: Dispatch<SetStateAction<boolean>>;
   showStats: boolean;
   setShowStats: Dispatch<SetStateAction<boolean>>;
+  showEpisodes: boolean;
+  setShowEpisodes: Dispatch<SetStateAction<boolean>>;
+  hasEpisodes: boolean;
   showSubTune: boolean;
   setShowSubTune: Dispatch<SetStateAction<boolean>>;
   showMobileSheet: boolean;
@@ -71,6 +74,9 @@ export function usePlayerInput({
   setShowShortcuts,
   showStats,
   setShowStats,
+  showEpisodes,
+  setShowEpisodes,
+  hasEpisodes,
   showSubTune,
   setShowSubTune,
   showMobileSheet,
@@ -186,6 +192,10 @@ export function usePlayerInput({
           setShowSubTune(false);
           return;
         }
+        if (showEpisodes) {
+          setShowEpisodes(false);
+          return;
+        }
         if (showStats) {
           setShowStats(false);
           return;
@@ -293,6 +303,13 @@ export function usePlayerInput({
             handlePlayNextEpisode();
           }
           break;
+        case 'e':
+        case 'E':
+          if (hasEpisodes) {
+            event.preventDefault();
+            setShowEpisodes((v) => !v);
+          }
+          break;
         case 'z':
         case 'Z':
           event.preventDefault();
@@ -316,6 +333,9 @@ export function usePlayerInput({
     setShowShortcuts,
     showStats,
     setShowStats,
+    showEpisodes,
+    setShowEpisodes,
+    hasEpisodes,
     showSubTune,
     setShowSubTune,
     showMobileSheet,

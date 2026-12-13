@@ -23,6 +23,7 @@ import {
   shiftVttTimestamps,
   srtToWebVtt,
 } from '../../lib/subtitles/vtt.ts';
+import type { LocalSubtitleTrack } from '../../lib/subtitles/localSubtitle.ts';
 
 export interface UseSubtitleRendererOptions {
   videoRef: RefObject<HTMLVideoElement | null>;
@@ -30,6 +31,7 @@ export interface UseSubtitleRendererOptions {
   pgsCanvasRef: RefObject<HTMLCanvasElement | null>;
   session: PlaybackSessionResponse | null;
   selectedSubIdx: number;
+  localSubtitle: LocalSubtitleTrack | null;
   subtitleOffsetMs: number;
   subBottomOffset: number;
   onNotify: (message: string) => void;
@@ -42,6 +44,7 @@ export function useSubtitleRenderer({
   pgsCanvasRef,
   session,
   selectedSubIdx,
+  localSubtitle,
   subtitleOffsetMs,
   subBottomOffset,
   onNotify,
@@ -64,12 +67,92 @@ export function useSubtitleRenderer({
     return applyVttBottomOffset(shifted, bottomOffset);
   }, []);
 
-  // External subtitles: ASS via bundled jassub WASM canvas, PGS via Canvas bitmap renderer, OR VTT/SRT via <track>.
+  // External subtitles: local temporary subtitle OR server ASS/PGS/VobSub/VTT track.
   useEffect(() => {
     const video = videoRef.current;
     const canvas = assCanvasRef.current;
     const pgsCanvas = pgsCanvasRef.current;
-    if (!video || !session) return;
+    if (!video) return;
+
+    if (localSubtitle) {
+      const controller = new AbortController();
+      let jassubInstance: JassubInstanceLike | null = null;
+
+      if (localSubtitle.codec === 'ass') {
+        rawVttRef.current = '';
+        if (vttBlobUrlRef.current) {
+          URL.revokeObjectURL(vttBlobUrlRef.current);
+          vttBlobUrlRef.current = '';
+        }
+        setVttBlobUrl('');
+        void (async () => {
+          try {
+            const bundle = await loadJassubRuntime();
+            if (controller.signal.aborted) return;
+            const embeddedFontUrls = resolveAssFontUrls(session?.font_urls, (rawUrl) =>
+              api.resolveMediaUrl(rawUrl),
+            );
+            jassubInstance = bundle.createInstance({
+              video,
+              canvas: canvas ?? undefined,
+              subContent: localSubtitle.content,
+              timeOffset: -(subtitleOffsetMsRef.current / 1000),
+              workerUrl: bundle.assets.workerUrl,
+              wasmUrl: bundle.assets.wasmUrl,
+              modernWasmUrl: bundle.assets.modernWasmUrl,
+              wasmWorkerUrl: bundle.assets.wasmWorkerUrl,
+              modernWasmWorkerUrl: bundle.assets.modernWasmWorkerUrl,
+              ...(embeddedFontUrls.length > 0 ? { fonts: embeddedFontUrls } : {}),
+              availableFonts: { 'liberation sans': bundle.assets.defaultFontUrl },
+              defaultFont: 'liberation sans',
+              queryFonts: false,
+              libassMemoryLimit: 64,
+              libassGlyphLimit: 2048,
+            });
+            jassubRef.current = jassubInstance;
+            await jassubInstance.ready;
+          } catch (err) {
+            if (!controller.signal.aborted) {
+              onNotify(
+                err instanceof Error
+                  ? `Local ASS render error: ${err.message}`
+                  : 'Unable to render local ASS subtitle.',
+              );
+            }
+          }
+        })();
+      } else {
+        rawVttRef.current = localSubtitle.content;
+        const processed = buildProcessedVtt(
+          localSubtitle.content,
+          subtitleOffsetMsRef.current,
+          subBottomOffsetRef.current,
+        );
+        const nextUrl = URL.createObjectURL(new Blob([processed], { type: 'text/vtt' }));
+        if (vttBlobUrlRef.current) {
+          URL.revokeObjectURL(vttBlobUrlRef.current);
+        }
+        vttBlobUrlRef.current = nextUrl;
+        setVttBlobUrl(nextUrl);
+      }
+
+      return () => {
+        controller.abort();
+        if (jassubInstance) {
+          if (jassubRef.current === jassubInstance) {
+            jassubRef.current = null;
+          }
+          void jassubInstance.destroy().catch(() => undefined);
+        }
+        if (vttBlobUrlRef.current) {
+          URL.revokeObjectURL(vttBlobUrlRef.current);
+          vttBlobUrlRef.current = '';
+        }
+        rawVttRef.current = '';
+      };
+    }
+
+    if (!session) return;
 
     const track: SubtitleTrackDTO | undefined =
       selectedSubIdx >= 0
@@ -282,6 +365,7 @@ export function useSubtitleRenderer({
     pgsCanvasRef,
     session,
     selectedSubIdx,
+    localSubtitle,
     onNotify,
     onFallbackRenegotiate,
     buildProcessedVtt,

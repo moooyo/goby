@@ -48,6 +48,12 @@ import {
   nextVideoFitMode,
   type VideoFitMode,
 } from '../lib/videoFit.ts';
+import {
+  detectLocalSubtitleExtension,
+  parseLocalSubtitleText,
+  type LocalSubtitleTrack,
+} from '../lib/subtitles/localSubtitle.ts';
+import { PlayerEpisodeDrawer } from './player/PlayerEpisodeDrawer.tsx';
 import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
 import { PlayerOverlays } from './player/PlayerOverlays.tsx';
 import { PlayerTopBar } from './player/PlayerTopBar.tsx';
@@ -101,6 +107,11 @@ export function PlayerPage({
   const [controlsFocused, setControlsFocused] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showStats, setShowStats] = useState(false);
+  const [showEpisodes, setShowEpisodes] = useState(false);
+  const [localSubtitle, setLocalSubtitle] = useState<LocalSubtitleTrack | null>(null);
+  const [isDraggingSubtitle, setIsDraggingSubtitle] = useState(false);
+  const dragDepthRef = useRef(0);
+  const localSubInputRef = useRef<HTMLInputElement | null>(null);
   const [videoFit, setVideoFit] = useState<VideoFitMode>('contain');
   const [longPressBoostRate, setLongPressBoostRate] = useState<number | null>(null);
   const [showMobileSheet, setShowMobileSheet] = useState(false);
@@ -130,6 +141,8 @@ export function PlayerPage({
     setDurationMs(0);
     setControlsFocused(false);
     setShowShortcuts(false);
+    setShowEpisodes(false);
+    setLocalSubtitle(null);
     setShowMobileSheet(false);
     setShowSubTune(false);
     setSelectedAudioIdx(undefined);
@@ -232,6 +245,7 @@ export function PlayerPage({
     error,
     setError,
     nextEpisode,
+    seriesEpisodes,
     renditionLadder,
     hlsLevels,
     activeHlsLevelIdx,
@@ -294,6 +308,7 @@ export function PlayerPage({
     pgsCanvasRef,
     session,
     selectedSubIdx,
+    localSubtitle,
     subtitleOffsetMs,
     subBottomOffset,
     onNotify,
@@ -534,6 +549,7 @@ export function PlayerPage({
   const handleSubtitleChange = useCallback(
     (nextIdx: number) => {
       subPreferenceTouchedRef.current = true;
+      setLocalSubtitle(null);
       setSelectedSubIdx(nextIdx);
       if (nextIdx < 0) {
         setShowSubTune(false);
@@ -657,6 +673,34 @@ export function PlayerPage({
     return !v || v.paused;
   }, [videoRef]);
 
+  const hasEpisodes = Boolean(seriesEpisodes.length > 1 && onPlayItem);
+
+  const handleSelectEpisodeFromDrawer = useCallback(
+    (episodeId: number) => {
+      if (!onPlayItem) return;
+      setShowEpisodes(false);
+      flushDebouncedPrefs();
+      sendStopOnce();
+      onPlayItem(episodeId, false);
+    },
+    [onPlayItem, flushDebouncedPrefs, sendStopOnce],
+  );
+
+  const loadLocalSubtitleFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = parseLocalSubtitleText(file.name, text, file.size);
+        setLocalSubtitle(parsed);
+        flashHud(`Local Sub: ${parsed.label}`, 'subtitles');
+        onNotify(`Loaded local subtitle: ${parsed.filename}`);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : 'Unable to load subtitle file.');
+      }
+    },
+    [flashHud, onNotify],
+  );
+
   const {
     handleVideoPointerDown,
     handleVideoPointerMove,
@@ -668,6 +712,9 @@ export function PlayerPage({
     setShowShortcuts,
     showStats,
     setShowStats,
+    showEpisodes,
+    setShowEpisodes,
+    hasEpisodes,
     showSubTune,
     setShowSubTune,
     showMobileSheet,
@@ -878,7 +925,50 @@ export function PlayerPage({
           wakeChrome();
         }
       }}
+      onDragEnter={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        dragDepthRef.current += 1;
+        setIsDraggingSubtitle(true);
+      }}
+      onDragOver={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+      }}
+      onDragLeave={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) {
+          setIsDraggingSubtitle(false);
+        }
+      }}
+      onDrop={(e) => {
+        if (!e.dataTransfer?.files?.length) return;
+        e.preventDefault();
+        dragDepthRef.current = 0;
+        setIsDraggingSubtitle(false);
+        const files = Array.from(e.dataTransfer.files);
+        const subFile = files.find((f) => detectLocalSubtitleExtension(f.name) !== null) ?? files[0];
+        if (subFile) {
+          void loadLocalSubtitleFile(subFile);
+        }
+      }}
     >
+      <input
+        ref={localSubInputRef}
+        type="file"
+        accept=".srt,.vtt,.ass,.ssa"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (f) {
+            void loadLocalSubtitleFile(f);
+          }
+        }}
+      />
       <div className="player-viewport">
         <video
           ref={videoRef}
@@ -1049,6 +1139,25 @@ export function PlayerPage({
           </div>
         )}
 
+        {isDraggingSubtitle && (
+          <div className="player-drop-overlay" data-testid="player-subtitle-drop-overlay">
+            <div className="player-drop-overlay__card">
+              <Icon name="subtitles" size={28} />
+              <strong>Drop subtitle to load</strong>
+              <span>Supports .srt, .vtt, .ass, .ssa (local only)</span>
+            </div>
+          </div>
+        )}
+
+        <PlayerEpisodeDrawer
+          open={showEpisodes}
+          currentItemId={itemId}
+          currentSeasonNum={item?.group_num}
+          episodes={seriesEpisodes}
+          onSelectEpisode={handleSelectEpisodeFromDrawer}
+          onClose={() => setShowEpisodes(false)}
+        />
+
         <PlayerStatsOverlay
           open={showStats}
           videoRef={videoRef}
@@ -1071,10 +1180,19 @@ export function PlayerPage({
         activeHeightBadge={activeHeightBadge}
         wasmAudioActive={wasmAudioActive}
         videoFitBadge={formatVideoFitShortBadge(videoFit)}
+        localSubtitleLabel={localSubtitle?.label}
+        hasEpisodes={hasEpisodes}
+        showEpisodes={showEpisodes}
         showStats={showStats}
         showShortcuts={showShortcuts}
         onExit={handleExit}
         onCycleVideoFit={cycleVideoFit}
+        onPickLocalSubtitle={() => localSubInputRef.current?.click()}
+        onClearLocalSubtitle={() => {
+          setLocalSubtitle(null);
+          flashHud('Local subtitle cleared', 'subtitles');
+        }}
+        onToggleEpisodes={() => setShowEpisodes((v) => !v)}
         onToggleStats={() => setShowStats((v) => !v)}
         onToggleShortcuts={() => setShowShortcuts((v) => !v)}
         onToggleWatched={() => {

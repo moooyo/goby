@@ -114,6 +114,7 @@ export const PLAYER_SHORTCUT_LEGEND: readonly ShortcutLegendEntry[] = [
   { keys: ['[', ']'], description: 'Subtitle sync ±100ms' },
   { keys: ['S'], description: 'Skip active Intro / Credits' },
   { keys: ['N'], description: 'Play next episode' },
+  { keys: ['E'], description: 'Toggle episode drawer' },
   { keys: ['P'], description: 'Picture-in-Picture' },
   { keys: ['F'], description: 'Toggle fullscreen' },
   { keys: ['Z'], description: 'Cycle video zoom (Fit / Fill / Stretch)' },

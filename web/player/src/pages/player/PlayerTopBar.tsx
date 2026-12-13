@@ -10,10 +10,16 @@ export interface PlayerTopBarProps {
   activeHeightBadge: string;
   wasmAudioActive: boolean;
   videoFitBadge: string;
+  localSubtitleLabel?: string;
+  hasEpisodes: boolean;
+  showEpisodes: boolean;
   showStats: boolean;
   showShortcuts: boolean;
   onExit: () => void;
   onCycleVideoFit: () => void;
+  onPickLocalSubtitle: () => void;
+  onClearLocalSubtitle: () => void;
+  onToggleEpisodes: () => void;
   onToggleStats: () => void;
   onToggleShortcuts: () => void;
   onToggleWatched: () => void;
@@ -29,10 +35,16 @@ export function PlayerTopBar({
   activeHeightBadge,
   wasmAudioActive,
   videoFitBadge,
+  localSubtitleLabel,
+  hasEpisodes,
+  showEpisodes,
   showStats,
   showShortcuts,
   onExit,
   onCycleVideoFit,
+  onPickLocalSubtitle,
+  onClearLocalSubtitle,
+  onToggleEpisodes,
   onToggleStats,
   onToggleShortcuts,
   onToggleWatched,
@@ -86,6 +98,20 @@ export function PlayerTopBar({
               {videoFitBadge}
             </button>
           )}
+          {localSubtitleLabel && (
+            <button
+              type="button"
+              className="tier-pill tier-pill--muted tier-pill--interactive"
+              data-testid="local-subtitle-badge"
+              title="Click to clear temporary local subtitle"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                onClearLocalSubtitle();
+              }}
+            >
+              Local: {localSubtitleLabel} ×
+            </button>
+          )}
           {session?.subtitle_delivery === 'burn_in' && (
             <span className="tier-pill tier-pill--muted">Sub Burn-in</span>
           )}
@@ -93,6 +119,36 @@ export function PlayerTopBar({
       </div>
 
       <div className="player-topbar__right">
+        {hasEpisodes && (
+          <button
+            type="button"
+            className={`btn btn--ghost ${showEpisodes ? 'is-active' : ''}`}
+            data-testid="toggle-episodes-btn"
+            title="Episodes (E)"
+            aria-label="Episodes"
+            aria-expanded={showEpisodes}
+            onClick={(e) => {
+              blurOnPointerClick(e);
+              onToggleEpisodes();
+            }}
+          >
+            <Icon name="collections" size={16} />
+            <span>Episodes</span>
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn btn--ghost btn--icon"
+          data-testid="load-local-subtitle-btn"
+          title="Load local subtitle (.srt, .vtt, .ass)"
+          aria-label="Load local subtitle"
+          onClick={(e) => {
+            blurOnPointerClick(e);
+            onPickLocalSubtitle();
+          }}
+        >
+          <Icon name="subtitles" size={18} />
+        </button>
         <button
           type="button"
           className={`btn btn--ghost btn--icon ${showStats ? 'is-active' : ''}`}

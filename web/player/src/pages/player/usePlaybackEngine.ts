@@ -102,6 +102,7 @@ export function usePlaybackEngine({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [nextEpisode, setNextEpisode] = useState<ItemSummary | null>(null);
+  const [seriesEpisodes, setSeriesEpisodes] = useState<ItemSummary[]>([]);
   const [renditionLadder, setRenditionLadder] = useState<readonly RenditionInfo[]>(
     DEFAULT_RENDITION_LADDER,
   );
@@ -167,6 +168,7 @@ export function usePlaybackEngine({
     const controller = new AbortController();
     setItem(null);
     setNextEpisode(null);
+    setSeriesEpisodes([]);
     setEnded(false);
     api
       .getItem(itemId, controller.signal)
@@ -179,6 +181,7 @@ export function usePlaybackEngine({
   useEffect(() => {
     if (!item || item.kind !== 'episode' || !item.series_id) {
       setNextEpisode(null);
+      setSeriesEpisodes([]);
       return;
     }
     const controller = new AbortController();
@@ -186,7 +189,9 @@ export function usePlaybackEngine({
       .getSeriesEpisodes(item.series_id, undefined, controller.signal)
       .then((resp) => {
         if (!controller.signal.aborted) {
-          setNextEpisode(resolveNextEpisode(item, resp.items ?? []));
+          const eps = resp.items ?? [];
+          setSeriesEpisodes(eps);
+          setNextEpisode(resolveNextEpisode(item, eps));
         }
       })
       .catch(() => undefined);
@@ -619,6 +624,7 @@ export function usePlaybackEngine({
     error,
     setError,
     nextEpisode,
+    seriesEpisodes,
     renditionLadder,
     hlsLevels,
     activeHlsLevelIdx,
