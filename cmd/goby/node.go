@@ -39,6 +39,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/platform/s3client"
 	"github.com/moooyo/goby/internal/platform/search"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/webui"
@@ -85,6 +86,8 @@ type Dependencies struct {
 	Bus               bus.Bus
 	Blobs             blob.Store
 	Segments          segcache.Store
+	SegmentS3Client   *s3client.Client
+	SegmentS3Prefix   string
 	TicketSigner      *ticket.Signer
 	WorkerAuth        *workerwire.Authenticator
 	KeyRingStore      SecurityKeyStore
@@ -151,6 +154,7 @@ type Node struct {
 	codecProvider    *serverVideoCodecProvider
 	localHW          ffmpeg.HardwareMatrix
 	warmPool         *gpupool.Pool
+	audioPool        *gpupool.Pool
 	bgPool           *gpupool.Pool
 	indexBuilder     mediaplane.MediaIndexBuilder
 	searchClient     *search.Client
@@ -309,9 +313,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	var (
-		peerStore      *segcache.PeerStore
-		peerSegHandler http.Handler
-		leaseManager   *cluster.LeaseManager
+		peerStore        *segcache.PeerStore
+		peerSegHandler   http.Handler
+		ownedTieredStore *segcache.TieredStore
+		leaseManager     *cluster.LeaseManager
 	)
 	if enableClusterMesh {
 		var err error
@@ -332,6 +337,20 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		}
 		segments = peerStore
 		peerSegHandler = http.HandlerFunc(peerStore.ServeInternalSegment)
+	}
+	// Wrap L1 (RingStore, or PeerStore(RingStore) in HA mesh) with shared S3 L2
+	// AFTER PeerStore so reads always check L1 -> LAN Peer -> S3 L2, writes
+	// upload to S3 exactly once, and DeletePrefix sweeps S3 once instead of N times.
+	if deps.SegmentS3Client != nil {
+		var err error
+		ownedTieredStore, err = segcache.NewTieredStore(segments, deps.SegmentS3Client, deps.SegmentS3Prefix)
+		if err != nil {
+			if ownsBus {
+				_ = eventBus.Close()
+			}
+			return nil, fmt.Errorf("goby-next: init S3 tiered segcache: %w", err)
+		}
+		segments = ownedTieredStore
 	}
 	if deps.ClusterLeaseStore != nil && computeRing != nil && cfg.InternalURL != "" {
 		var err error
@@ -532,7 +551,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	var warmPool *gpupool.Pool
-	var bgPool *gpupool.Pool
+	var (
+		audioPool *gpupool.Pool
+		bgPool    *gpupool.Pool
+	)
 	if helperBin != "" {
 		resolvedCacheDir, _, cacheErr := gpupool.PrepareGPUCacheEnv(cfg.GPUCacheDir)
 		if cacheErr != nil {
@@ -555,6 +577,22 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Hardware:         localHW,
 			Logger:           logger,
 		})
+		// Dedicated lightweight software pool for interactive CPU-only audio
+		// transcoding (zero GPU/VRAM context, scale-to-zero when idle, isolated
+		// from background scan/BIF workloads).
+		audioPool = gpupool.New(gpupool.Config{
+			HelperBin:        helperBin,
+			HelperArgs:       cfg.HelperArgs,
+			Lane:             helperwire.LaneInteractive,
+			PoolSize:         4,
+			MinWarmProcs:     0,
+			IdleReapTimeout:  60 * time.Second,
+			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+			AcquireWait:      3 * time.Second,
+			CacheDir:         resolvedCacheDir,
+			Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			Logger:           logger,
+		})
 		bgPool = gpupool.New(gpupool.Config{
 			HelperBin:        helperBin,
 			HelperArgs:       cfg.HelperArgs,
@@ -572,8 +610,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	tcRunner := deps.TranscodeRunner
 	if tcRunner == nil {
 		localExec := &compute.HelperPoolRunner{
-			Pool:     warmPool,
-			Hardware: localHW,
+			Pool:      warmPool,
+			AudioPool: audioPool,
+			Hardware:  localHW,
 		}
 		if workerAuth != nil {
 			workerClient := &http.Client{
@@ -938,19 +977,21 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		eventBus:        eventBus,
 		ownsBus:         ownsBus,
 		blobs:           blobs,
-		segments:        segments,
-		peerStore:       peerStore,
-		ownedRingStore:  ownedRingStore,
-		ticketSigner:    signer,
-		workerAuth:      workerAuth,
-		keyStore:        keyStore,
-		computeRing:     computeRing,
-		leaseManager:    leaseManager,
-		computeRouter:   cRouter,
-		codecProvider:   codecProvider,
-		localHW:         localHW,
-		warmPool:        warmPool,
-		bgPool:          bgPool,
+		segments:         segments,
+		peerStore:        peerStore,
+		ownedTieredStore: ownedTieredStore,
+		ownedRingStore:   ownedRingStore,
+		ticketSigner:     signer,
+		workerAuth:       workerAuth,
+		keyStore:         keyStore,
+		computeRing:      computeRing,
+		leaseManager:     leaseManager,
+		computeRouter:    cRouter,
+		codecProvider:    codecProvider,
+		localHW:          localHW,
+		warmPool:         warmPool,
+		audioPool:        audioPool,
+		bgPool:           bgPool,
 		indexBuilder:    indexBuilder,
 		searchClient:    searchClient,
 		searchSyncer:    searchSyncer,

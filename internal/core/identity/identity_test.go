@@ -1418,3 +1418,168 @@ func TestRevocationCacheFreshnessFuseStrictAuthGenAndReconcileClear(t *testing.T
 		t.Fatalf("expected stale auth_gen=1 ticket to remain rejected, got %v", err)
 	}
 }
+
+func TestUpdateOwnPreferencesPreservesAuthGenAndRefreshesPeerTokenCache(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	repo := NewMemoryRepository()
+	evBus := bus.NewMemoryBus("prefs-cluster")
+	defer evBus.Close()
+
+	nodeA := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeA.Close()
+	nodeB := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeB.Close()
+
+	alice, err := nodeA.CreateUser(ctx, CreateUserInput{
+		Username:         "alice-prefs",
+		Password:         "secret123",
+		Role:             RoleUser,
+		AllowedLibraries: []int64{1, 2},
+		UIPrefs:          map[string]any{"preferred_audio_lang": "eng"},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	bob, err := nodeA.CreateUser(ctx, CreateUserInput{
+		Username:         "bob-prefs",
+		Password:         "secret123",
+		Role:             RoleUser,
+		AllowedLibraries: []int64{1},
+		UIPrefs:          map[string]any{"preferred_audio_lang": "fra"},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser bob: %v", err)
+	}
+
+	aliceTok1, aliceP1, err := nodeA.Authenticate(ctx, "alice-prefs", "secret123", "web-1", "d1", DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate alice 1: %v", err)
+	}
+	aliceTok2, _, err := nodeA.Authenticate(ctx, "alice-prefs", "secret123", "web-2", "d2", DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate alice 2: %v", err)
+	}
+	bobTok, _, err := nodeA.Authenticate(ctx, "bob-prefs", "secret123", "web-bob", "db", DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate bob: %v", err)
+	}
+
+	// Populate tokenCache on BOTH nodeA and nodeB for all sessions.
+	for name, svc := range map[string]*Service{"nodeA": nodeA, "nodeB": nodeB} {
+		for _, tok := range []string{aliceTok1, aliceTok2} {
+			p, err := svc.ResolveToken(ctx, tok)
+			if err != nil {
+				t.Fatalf("%s ResolveToken alice: %v", name, err)
+			}
+			if p.User.UIPrefs["preferred_audio_lang"] != "eng" {
+				t.Fatalf("%s initial alice ui_prefs = %+v", name, p.User.UIPrefs)
+			}
+		}
+		if _, err := svc.ResolveToken(ctx, bobTok); err != nil {
+			t.Fatalf("%s ResolveToken bob: %v", name, err)
+		}
+	}
+
+	existingTicket := ticket.Claims{
+		UserID:        alice.ID,
+		SessionID:     aliceP1.SessionID,
+		AssetID:       77,
+		AuthGen:       alice.AuthGen,
+		PolicyVersion: alice.PolicyVersion,
+	}
+
+	// Update Alice's UI preferences on nodeA.
+	updated, err := nodeA.UpdateOwnPreferences(ctx, alice.ID, map[string]any{
+		"preferred_audio_lang": "jpn",
+		"preferred_sub_lang":   "zho",
+		"auto_play_next":       false,
+	})
+	if err != nil {
+		t.Fatalf("UpdateOwnPreferences: %v", err)
+	}
+	if updated.AuthGen != alice.AuthGen {
+		t.Fatalf("AuthGen changed on UpdateOwnPreferences: got %d, want %d", updated.AuthGen, alice.AuthGen)
+	}
+	if updated.PolicyVersion != alice.PolicyVersion {
+		t.Fatalf("PolicyVersion changed on UpdateOwnPreferences: got %d, want %d", updated.PolicyVersion, alice.PolicyVersion)
+	}
+	if !slices.Equal(updated.AllowedLibraries, []int64{1, 2}) {
+		t.Fatalf("AllowedLibraries altered by UpdateOwnPreferences: %v", updated.AllowedLibraries)
+	}
+
+	// Existing media tickets MUST remain valid on both local and peer nodes,
+	// and RevocationCache MUST remain untouched.
+	for name, svc := range map[string]*Service{"nodeA": nodeA, "nodeB": nodeB} {
+		if svc.RevocationCache().IsTicketRevoked(existingTicket, now) {
+			t.Fatalf("%s unexpectedly revoked existing ticket on UpdateOwnPreferences", name)
+		}
+		if svc.RevocationCache().Len() != 0 || svc.RevocationCache().UserStateLen() != 0 {
+			t.Fatalf("%s RevocationCache mutated by UpdateOwnPreferences: ttl=%d userStates=%d",
+				name, svc.RevocationCache().Len(), svc.RevocationCache().UserStateLen())
+		}
+	}
+
+	// Bob's cached session entry must remain intact on both nodes (only Alice's entries evicted).
+	for name, svc := range map[string]*Service{"nodeA": nodeA, "nodeB": nodeB} {
+		mapLen, listLen := svc.tokens.stats()
+		if mapLen != 1 || listLen != 1 {
+			t.Fatalf("%s tokenCache after Alice prefs update: mapLen=%d listLen=%d, want 1 (Bob only)", name, mapLen, listLen)
+		}
+	}
+
+	// ResolveToken on BOTH nodeA and peer nodeB immediately reflects updated UIPrefs.
+	for name, svc := range map[string]*Service{"nodeA": nodeA, "nodeB": nodeB} {
+		for _, tok := range []string{aliceTok1, aliceTok2} {
+			p, err := svc.ResolveToken(ctx, tok)
+			if err != nil {
+				t.Fatalf("%s ResolveToken alice after prefs update: %v", name, err)
+			}
+			if p.User.AuthGen != alice.AuthGen || p.User.PolicyVersion != alice.PolicyVersion {
+				t.Fatalf("%s ResolveToken returned changed gen/policy: auth_gen=%d policy=%d",
+					name, p.User.AuthGen, p.User.PolicyVersion)
+			}
+			if p.User.UIPrefs["preferred_audio_lang"] != "jpn" ||
+				p.User.UIPrefs["preferred_sub_lang"] != "zho" ||
+				p.User.UIPrefs["auto_play_next"] != false {
+				t.Fatalf("%s ResolveToken stale ui_prefs: %+v", name, p.User.UIPrefs)
+			}
+		}
+		pBob, err := svc.ResolveToken(ctx, bobTok)
+		if err != nil || pBob.User.ID != bob.ID || pBob.User.UIPrefs["preferred_audio_lang"] != "fra" {
+			t.Fatalf("%s ResolveToken bob corrupted: p=%+v err=%v", name, pBob, err)
+		}
+	}
+
+	// Clearing a key with nil also preserves AuthGen/PolicyVersion and refreshes peer cache.
+	cleared, err := nodeA.UpdateOwnPreferences(ctx, alice.ID, map[string]any{"preferred_sub_lang": nil})
+	if err != nil {
+		t.Fatalf("UpdateOwnPreferences clear key: %v", err)
+	}
+	if cleared.AuthGen != alice.AuthGen || cleared.PolicyVersion != alice.PolicyVersion {
+		t.Fatalf("clear key bumped auth_gen=%d policy_version=%d", cleared.AuthGen, cleared.PolicyVersion)
+	}
+	pPeer, err := nodeB.ResolveToken(ctx, aliceTok1)
+	if err != nil {
+		t.Fatalf("nodeB ResolveToken after clear key: %v", err)
+	}
+	if _, exists := pPeer.User.UIPrefs["preferred_sub_lang"]; exists {
+		t.Fatalf("nodeB still returned cleared ui_prefs key: %+v", pPeer.User.UIPrefs)
+	}
+
+	// Standalone service with bus == nil must still refresh local tokenCache immediately.
+	standalone := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer standalone.Close()
+	if _, err := standalone.ResolveToken(ctx, aliceTok1); err != nil {
+		t.Fatalf("standalone ResolveToken warm: %v", err)
+	}
+	if _, err := standalone.UpdateOwnPreferences(ctx, alice.ID, map[string]any{"theme": "oled"}); err != nil {
+		t.Fatalf("standalone UpdateOwnPreferences: %v", err)
+	}
+	pLocal, err := standalone.ResolveToken(ctx, aliceTok1)
+	if err != nil || pLocal.User.UIPrefs["theme"] != "oled" {
+		t.Fatalf("standalone ResolveToken did not reflect local ui_prefs update: p=%+v err=%v", pLocal, err)
+	}
+}

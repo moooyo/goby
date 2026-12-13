@@ -172,7 +172,7 @@ func (r *PGRepository) ensurePool() error {
 	return nil
 }
 
-// ListLibraries returns all configured libraries and their current item counts.
+// ListLibraries returns all active libraries and their trigger-maintained item counts.
 func (r *PGRepository) ListLibraries(ctx context.Context) ([]LibraryView, error) {
 	if err := r.ensurePool(); err != nil {
 		return nil, err
@@ -184,14 +184,9 @@ func (r *PGRepository) ListLibraries(ctx context.Context) ([]LibraryView, error)
 			l.name,
 			l.kind,
 			l.default_ordering_scheme,
-			COALESCE(c.cnt, 0) AS item_count
+			COALESCE((SELECT SUM(lic.item_count) FROM library_item_counts lic WHERE lic.library_id = l.id), 0)::int AS item_count
 		FROM libraries l
-		LEFT JOIN (
-			SELECT library_id, COUNT(*)::int AS cnt
-			FROM catalog_items
-			WHERE deleted_at IS NULL
-			GROUP BY library_id
-		) c ON c.library_id = l.id
+		WHERE l.deleted_at IS NULL
 		ORDER BY l.id ASC
 	`
 	rows, err := r.pool.Query(ctx, q)

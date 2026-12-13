@@ -80,6 +80,7 @@ export interface PlaybackSessionRequest {
   audio_stream_index?: number;
   subtitle_stream_index?: number;
   max_bitrate_bps?: number;
+  force_transcode?: boolean;
 }
 
 export interface PlaybackSessionResponse {

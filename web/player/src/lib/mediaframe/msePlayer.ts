@@ -27,6 +27,10 @@ export interface DetectedMseEngine {
   ctor: typeof MediaSource | ManagedMediaSourceCtor;
 }
 
+export interface NativeFallbackDetail {
+  readonly httpStatus?: number;
+}
+
 export interface NativeMediaFramePlayerOptions {
   video: HTMLVideoElement;
   manifest: NativeStreamManifestDTO;
@@ -35,7 +39,7 @@ export interface NativeMediaFramePlayerOptions {
   onReady?: () => void;
   onVideoVariantChanged?: (variant: NativeStreamVideoVariantDTO, index: number) => void;
   onAudioTrackChanged?: (track: NativeStreamAudioTrackDTO) => void;
-  onFallback?: (reason: string) => void;
+  onFallback?: (reason: string, detail?: NativeFallbackDetail) => void;
   onError?: (message: string) => void;
 }
 
@@ -107,7 +111,14 @@ function isQuotaExceededError(err: unknown): boolean {
 }
 
 function isNonRetryableHttpStatus(status: number): boolean {
-  return status === 400 || status === 401 || status === 403 || status === 404 || status === 410;
+  return (
+    status === 400 ||
+    status === 401 ||
+    status === 403 ||
+    status === 404 ||
+    status === 410 ||
+    status === 422
+  );
 }
 
 function parseNonNegativeHeaderInt(raw: string | null | undefined): number | null {
@@ -154,7 +165,7 @@ export class NativeMediaFramePlayer {
   private readonly onReady?: () => void;
   private readonly onVideoVariantChanged?: (variant: NativeStreamVideoVariantDTO, index: number) => void;
   private readonly onAudioTrackChanged?: (track: NativeStreamAudioTrackDTO) => void;
-  private readonly onFallback?: (reason: string) => void;
+  private readonly onFallback?: (reason: string, detail?: NativeFallbackDetail) => void;
   private readonly onError?: (message: string) => void;
   private readonly engine: DetectedMseEngine;
 
@@ -816,7 +827,7 @@ export class NativeMediaFramePlayer {
     if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return false;
     if (!resp.ok) {
       if (isNonRetryableHttpStatus(resp.status)) {
-        this.failOrFallback(`CMAF init HTTP ${resp.status}`);
+        this.failOrFallback(`CMAF init HTTP ${resp.status}`, { httpStatus: resp.status });
         return false;
       }
       throw new RetryableSegmentError(`CMAF init HTTP ${resp.status}`);
@@ -858,6 +869,10 @@ export class NativeMediaFramePlayer {
     if (segBytes > 0 && transferMs > 0) {
       this.abr.recordSample(segBytes, transferMs, { cached });
     }
+    // Cold server-side transcode misses are paced by encoder speed rather than
+    // client bandwidth; never trigger ABR variant switches on MISS segments so
+    // slow software encodes do not spiral into repeated cold down-switches.
+    if (!cached) return false;
     if (this.autoQuality && this.videoVariants.length > 1) {
       const targetIdx = this.abr.chooseVariant(
         this.videoVariants,
@@ -930,7 +945,7 @@ export class NativeMediaFramePlayer {
             return;
           }
           if (isNonRetryableHttpStatus(resp.status)) {
-            this.failOrFallback(`CMAF segment HTTP ${resp.status}`);
+            this.failOrFallback(`CMAF segment HTTP ${resp.status}`, { httpStatus: resp.status });
             return;
           }
           throw new RetryableSegmentError(`CMAF segment HTTP ${resp.status}`);
@@ -1256,11 +1271,11 @@ export class NativeMediaFramePlayer {
     }
   }
 
-  private failOrFallback(reason: string): void {
+  private failOrFallback(reason: string, detail?: NativeFallbackDetail): void {
     if (this.destroyed) return;
-    if (!this.hasPlayedFrame && this.onFallback) {
+    if ((!this.hasPlayedFrame || detail?.httpStatus === 422) && this.onFallback) {
       this.destroy();
-      this.onFallback(reason);
+      this.onFallback(reason, detail);
       return;
     }
     this.onError?.(reason);

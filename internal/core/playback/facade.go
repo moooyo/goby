@@ -98,6 +98,7 @@ type SingleSessionRequest struct {
 	PreferredAudioIdx *int
 	PreferredSubIdx   *int
 	AllowTranscode    *bool // nil uses principal.User.AllowTranscode
+	ForceTranscode    bool  // skips Tier 0/1/2 (e.g., cue-less MKV fallback after HTTP 422)
 	AllowedPrefixFn   func(itemID, assetID int64, plan MediaPlan) string
 }
 
@@ -207,7 +208,7 @@ func (f *SessionFacade) PlanSingle(ctx context.Context, req SingleSessionRequest
 		req.Protocol, req.Principal, detail, versionLabel, asset,
 		segStartMS, segEndMS, hasSubWindow,
 		req.Client, req.PreferredAudioIdx, req.PreferredSubIdx,
-		allowTranscode, req.AllowedPrefixFn, now,
+		allowTranscode, req.ForceTranscode, req.AllowedPrefixFn, now,
 	)
 	if err != nil {
 		return nil, err
@@ -247,7 +248,7 @@ func (f *SessionFacade) PlanAllSources(ctx context.Context, req AllSourcesReques
 				req.Protocol, req.Principal, detail, version.Label, asset,
 				segStartMS, segEndMS, hasSubWindow,
 				req.Client, req.PreferredAudioIdx, req.PreferredSubIdx,
-				allowTranscode, req.AllowedPrefixFn, now,
+				allowTranscode, false, req.AllowedPrefixFn, now,
 			)
 			if err != nil {
 				return nil, err
@@ -312,6 +313,7 @@ func (f *SessionFacade) planAndMintSource(
 	preferredAudioIdx *int,
 	preferredSubIdx *int,
 	allowTranscode bool,
+	forceTranscode bool,
 	allowedPrefixFn func(itemID, assetID int64, plan MediaPlan) string,
 	now time.Time,
 ) (PlannedSource, error) {
@@ -334,6 +336,7 @@ func (f *SessionFacade) planAndMintSource(
 		PreferredSubIdx:   preferredSubIdx,
 		UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
 		AllowTranscode:    allowTranscode,
+		ForceTranscode:    forceTranscode,
 		ServerVideoCodecs: f.effectiveVideoCodecs(),
 		GridDurationMS:    f.effectiveGridMS(),
 	})

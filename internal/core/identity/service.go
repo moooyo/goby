@@ -66,6 +66,7 @@ type Repository interface {
 	ListUsers(ctx context.Context) ([]User, error)
 	ListUserAuthStates(ctx context.Context) ([]UserAuthState, error)
 	UpdateUserPolicy(ctx context.Context, userID int64, update PolicyUpdate, now time.Time) (User, error)
+	UpdateUserUIPrefs(ctx context.Context, userID int64, uiPrefs map[string]any, now time.Time) (User, error)
 	SetLibraryGrants(ctx context.Context, userID int64, libraryIDs []int64, now time.Time) (User, error)
 	UpdatePasswordHash(ctx context.Context, userID int64, passwordHash string, now time.Time) (UserAuthState, error)
 	SetUserDisabled(ctx context.Context, userID int64, disabled bool, now time.Time) (UserAuthState, error)
@@ -231,6 +232,18 @@ func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
 	}
 	if s.bus != nil {
 		unsubRev := s.revocations.Subscribe(s.bus)
+		unsubTokenRefresh := s.bus.Subscribe(bus.TopicRevocation, func(_ context.Context, ev bus.Event) {
+			if len(ev.Payload) == 0 || s.tokens == nil {
+				return
+			}
+			var entry RevocationEntry
+			if err := json.Unmarshal(ev.Payload, &entry); err != nil {
+				return
+			}
+			if entry.RefreshTokenOnly && entry.TargetID > 0 {
+				s.tokens.DeleteUser(entry.TargetID)
+			}
+		})
 		unsubEpoch := s.bus.Subscribe(bus.TopicEpochReset, func(evCtx context.Context, _ bus.Event) {
 			if evCtx == nil {
 				evCtx = context.Background()
@@ -241,6 +254,7 @@ func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
 		})
 		s.unsub = func() {
 			unsubRev()
+			unsubTokenRefresh()
 			unsubEpoch()
 		}
 	}
@@ -708,8 +722,9 @@ const (
 )
 
 // UpdateOwnPreferences merges user-facing playback and subtitle preferences
-// into users.ui_prefs with strict size bounds and broadcasts updated auth state
-// so cached session views reflect the new preferences immediately.
+// into users.ui_prefs with strict size bounds and invalidates cached session
+// token views locally and across peers without bumping auth_gen, bumping
+// policy_version, or revoking active media capability tickets.
 func (s *Service) UpdateOwnPreferences(ctx context.Context, userID int64, patch map[string]any) (User, error) {
 	if userID <= 0 {
 		return User{}, ErrNotFound
@@ -744,7 +759,26 @@ func (s *Service) UpdateOwnPreferences(ctx context.Context, userID int64, patch 
 	if len(encoded) > maxUIPrefsBytes {
 		return User{}, fmt.Errorf("identity: ui_prefs exceeds maximum size (%d bytes)", maxUIPrefsBytes)
 	}
-	return s.UpdateUserPolicy(ctx, userID, PolicyUpdate{UIPrefs: merged})
+
+	now := s.now().UTC()
+	updated, err := s.repo.UpdateUserUIPrefs(ctx, userID, merged, now)
+	if err != nil {
+		return User{}, err
+	}
+	if s.tokens != nil {
+		s.tokens.DeleteUser(userID)
+	}
+	if s.bus != nil {
+		entry := RevocationEntry{
+			Scope:            RevocationUser,
+			TargetID:         userID,
+			RefreshTokenOnly: true,
+		}
+		if err := s.bus.Publish(ctx, bus.TopicRevocation, entry); err != nil {
+			return updated, fmt.Errorf("identity: broadcast preference refresh: %w", err)
+		}
+	}
+	return updated, nil
 }
 
 // Authenticate verifies username and password via bcrypt, enforces the disabled

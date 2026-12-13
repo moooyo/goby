@@ -532,3 +532,29 @@ func TestHelperPoolRunnerSingleRetryAndPoisonAssetCircuitBreaker(t *testing.T) {
 		t.Fatalf("circuit breaker still dispatched helper: calls=%d want %d", got, callsBefore)
 	}
 }
+
+func TestHelperPoolRunnerRoutesAudioToDedicatedCPUPool(t *testing.T) {
+	videoPool := gpupool.New(gpupool.Config{HelperBin: "/bin/true", PoolSize: 2})
+	audioPool := gpupool.New(gpupool.Config{HelperBin: "/bin/true", PoolSize: 2})
+	disabledPool := gpupool.New(gpupool.Config{})
+
+	r := &HelperPoolRunner{
+		Pool:      videoPool,
+		AudioPool: audioPool,
+	}
+	if got := r.poolForMode(ModeAudioCMAF); got != audioPool {
+		t.Fatalf("poolForMode(audio_cmaf) = %p, want audioPool %p", got, audioPool)
+	}
+	if got := r.poolForMode(ModeWindowCMAF); got != videoPool {
+		t.Fatalf("poolForMode(window_cmaf) = %p, want videoPool %p", got, videoPool)
+	}
+
+	rFallback := &HelperPoolRunner{
+		Pool:      videoPool,
+		AudioPool: disabledPool,
+	}
+	if got := rFallback.poolForMode(ModeAudioCMAF); got != videoPool {
+		t.Fatalf("poolForMode(audio_cmaf) with disabled AudioPool = %p, want videoPool %p", got, videoPool)
+	}
+}
+

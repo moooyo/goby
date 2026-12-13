@@ -897,6 +897,46 @@ func TestSnapToLadderRespectsLowBitrateCapAndTightProfileBounds(t *testing.T) {
 	}
 }
 
+func TestPlanForceTranscodeSkipsRemuxAndRespectsPolicy(t *testing.T) {
+	asset := AssetDescriptor{
+		AssetID:      77,
+		Container:    "mkv",
+		DurationMS:   120_000,
+		BitrateBPS:   6_000_000,
+		Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+		AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+	}
+	client := ClientCapability{
+		Containers:    []string{"mp4", "mkv", "cmaf"},
+		VideoCodecs:   []string{"h264"},
+		AudioCodecs:   []string{"aac"},
+		MaxWidth:      1920,
+		MaxHeight:     1080,
+		MaxBitrateBPS: 20_000_000,
+		PreferCMAFHLS: true,
+	}
+
+	normal, err := Plan(PlanRequest{Asset: asset, Client: client, AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("normal Plan: %v", err)
+	}
+	if normal.Tier != TierCMAFRemux {
+		t.Fatalf("normal Tier = %s, want %s", normal.Tier, TierCMAFRemux)
+	}
+
+	forced, err := Plan(PlanRequest{Asset: asset, Client: client, AllowTranscode: true, ForceTranscode: true})
+	if err != nil {
+		t.Fatalf("forced Plan: %v", err)
+	}
+	if forced.Tier != TierWindowTranscode {
+		t.Fatalf("forced Tier = %s, want %s", forced.Tier, TierWindowTranscode)
+	}
+
+	if _, err := Plan(PlanRequest{Asset: asset, Client: client, AllowTranscode: false, ForceTranscode: true}); err == nil {
+		t.Fatalf("expected ForceTranscode with AllowTranscode=false to fail")
+	}
+}
+
 func TestWave2DecoupledProfileTokensAndAudioShareVideoProfile(t *testing.T) {
 	// Round-trip compact 4-part audio tokens and 10-part video-only tokens.
 	aTok := EncodeAudioProfileToken("opus", 6, 2)

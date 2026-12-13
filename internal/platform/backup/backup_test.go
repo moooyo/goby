@@ -172,6 +172,7 @@ func TestBackupTableCoverageMatchesBaselineSchema(t *testing.T) {
 	skipped := map[string]bool{
 		"goby_schema_migrations": true,
 		"search_outbox":          true,
+		"search_outbox_state":    true,
 		"jobs":                   true,
 		"cluster_events":         true,
 		"cluster_nodes":          true,

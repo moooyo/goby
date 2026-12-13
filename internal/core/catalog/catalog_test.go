@@ -3876,6 +3876,7 @@ type stubSearchEngine struct {
 	upsertedIDs  []int64
 	failCommit   bool
 	commitCalls  int
+	resetCalls   int
 	docCount     uint64
 }
 
@@ -3897,6 +3898,7 @@ func (e *stubSearchEngine) Stats(context.Context) (search.Stats, error) {
 }
 func (e *stubSearchEngine) Reset(context.Context) error {
 	e.mu.Lock()
+	e.resetCalls++
 	e.docCount = 0
 	e.mu.Unlock()
 	return nil
@@ -4247,5 +4249,222 @@ func TestSearchSyncerCompositeCursorOutOfOrderTxIDAndPersistence(t *testing.T) {
 	eng.mu.Unlock()
 	if !slices.Equal(upserted, []int64{11}) {
 		t.Fatalf("CatchUp #2 upserted item IDs = %v, want [11]", upserted)
+	}
+}
+
+type pruningStubSearchStore struct {
+	*stubSearchStore
+	pruneMu       sync.Mutex
+	floor         SearchOutboxCursor
+	floorErr      error
+	pruneErr      error
+	pruneCalls    int
+	lastOlderThan time.Duration
+	lastKeepMin   int
+	prunedReturn  int64
+}
+
+func (s *pruningStubSearchStore) SearchOutboxFloor(context.Context) (SearchOutboxCursor, error) {
+	s.pruneMu.Lock()
+	defer s.pruneMu.Unlock()
+	if s.floorErr != nil {
+		return SearchOutboxCursor{}, s.floorErr
+	}
+	return s.floor, nil
+}
+
+func (s *pruningStubSearchStore) PruneSearchOutbox(_ context.Context, olderThan time.Duration, keepMinRows int) (int64, error) {
+	s.pruneMu.Lock()
+	defer s.pruneMu.Unlock()
+	s.pruneCalls++
+	s.lastOlderThan = olderThan
+	s.lastKeepMin = keepMinRows
+	if s.pruneErr != nil {
+		return 0, s.pruneErr
+	}
+	return s.prunedReturn, nil
+}
+
+func TestSearchSyncerOutboxFloorTriggersRebuildOnlyWhenBehind(t *testing.T) {
+	// Verify cursorBehind composite (txid, seq) semantics.
+	if !cursorBehind(SearchOutboxCursor{TxID: 99, Seq: 500}, SearchOutboxCursor{TxID: 100, Seq: 1}) {
+		t.Fatal("expected {99,500} behind {100,1}")
+	}
+	if !cursorBehind(SearchOutboxCursor{TxID: 100, Seq: 49}, SearchOutboxCursor{TxID: 100, Seq: 50}) {
+		t.Fatal("expected {100,49} behind {100,50}")
+	}
+	if cursorBehind(SearchOutboxCursor{TxID: 100, Seq: 50}, SearchOutboxCursor{TxID: 100, Seq: 50}) {
+		t.Fatal("equal cursors must not be considered behind")
+	}
+	if cursorBehind(SearchOutboxCursor{TxID: 101, Seq: 1}, SearchOutboxCursor{TxID: 100, Seq: 999}) {
+		t.Fatal("higher txid must not be considered behind")
+	}
+
+	ctx := context.Background()
+	idxDir := t.TempDir()
+	eng := &stubSearchEngine{indexDir: idxDir}
+	baseStore := &stubSearchStore{
+		watermark: SearchOutboxCursor{TxID: 100, Seq: 50},
+		docsByID: map[int64]search.Document{
+			1: {ItemID: 1, LibraryID: 1, Kind: "movie", Title: "Alpha"},
+			2: {ItemID: 2, LibraryID: 1, Kind: "movie", Title: "Beta"},
+		},
+		activeLibs: []int64{1},
+	}
+	store := &pruningStubSearchStore{
+		stubSearchStore: baseStore,
+		floor:           SearchOutboxCursor{TxID: 90, Seq: 40},
+	}
+
+	syncer := NewSearchSyncer(store, eng, nil, SearchSyncerConfig{
+		Debounce:      5 * time.Millisecond,
+		PollInterval:  time.Hour,
+		PruneInterval: 15 * time.Millisecond,
+	})
+
+	// Initial cold build catches up to watermark {100, 50}.
+	if n, err := syncer.CatchUp(ctx); err != nil || n != 2 {
+		t.Fatalf("cold CatchUp = (%d, %v), want (2, nil)", n, err)
+	}
+	if got := syncer.LastCursor(); got != (SearchOutboxCursor{TxID: 100, Seq: 50}) {
+		t.Fatalf("cursor after cold build = %+v, want {100, 50}", got)
+	}
+	if eng.resetCalls != 0 {
+		t.Fatalf("expected 0 resets on initial cold build, got %d", eng.resetCalls)
+	}
+
+	// Case 1: curCursor > floor ({100, 50} > {90, 40}) -> NO rebuild, incremental drain only.
+	baseStore.mu.Lock()
+	baseStore.docsByID[3] = search.Document{ItemID: 3, LibraryID: 1, Kind: "movie", Title: "Gamma"}
+	baseStore.outbox = []SearchOutboxEntry{
+		{TxID: 105, Seq: 55, Op: SearchOutboxOpUpsertItem, ItemID: 3, LibraryID: 1},
+	}
+	baseStore.mu.Unlock()
+	eng.mu.Lock()
+	eng.upsertedIDs = nil
+	eng.mu.Unlock()
+
+	if n, err := syncer.CatchUp(ctx); err != nil || n != 1 {
+		t.Fatalf("incremental CatchUp (cursor > floor) = (%d, %v), want (1, nil)", n, err)
+	}
+	if eng.resetCalls != 0 {
+		t.Fatalf("expected 0 resets when curCursor > floor, got %d", eng.resetCalls)
+	}
+	if got := syncer.LastCursor(); got != (SearchOutboxCursor{TxID: 105, Seq: 55}) {
+		t.Fatalf("cursor after incremental drain = %+v, want {105, 55}", got)
+	}
+
+	// Case 2: curCursor == floor ({105, 55} == {105, 55}) -> NO rebuild!
+	store.pruneMu.Lock()
+	store.floor = SearchOutboxCursor{TxID: 105, Seq: 55}
+	store.pruneMu.Unlock()
+	eng.mu.Lock()
+	eng.upsertedIDs = nil
+	eng.mu.Unlock()
+
+	if n, err := syncer.CatchUp(ctx); err != nil || n != 0 {
+		t.Fatalf("CatchUp (cursor == floor) = (%d, %v), want (0, nil)", n, err)
+	}
+	if eng.resetCalls != 0 {
+		t.Fatalf("expected 0 resets when curCursor == floor, got %d", eng.resetCalls)
+	}
+
+	// Case 3: floor advances past curCursor on same txid ({105, 55} < {105, 56}) -> triggers clean full rebuild!
+	store.pruneMu.Lock()
+	store.floor = SearchOutboxCursor{TxID: 105, Seq: 56}
+	store.pruneMu.Unlock()
+	baseStore.mu.Lock()
+	baseStore.watermark = SearchOutboxCursor{TxID: 120, Seq: 80}
+	delete(baseStore.docsByID, 2) // Item 2 was deleted while node lagged behind pruned floor.
+	baseStore.outbox = nil
+	baseStore.mu.Unlock()
+	eng.mu.Lock()
+	eng.upsertedIDs = nil
+	eng.mu.Unlock()
+
+	if n, err := syncer.CatchUp(ctx); err != nil || n != 2 {
+		t.Fatalf("CatchUp (cursor < floor same txid) = (%d, %v), want (2, nil)", n, err)
+	}
+	if eng.resetCalls != 1 {
+		t.Fatalf("expected 1 Reset when curCursor < floor (same txid), got %d", eng.resetCalls)
+	}
+	if got := syncer.LastCursor(); got != (SearchOutboxCursor{TxID: 120, Seq: 80}) {
+		t.Fatalf("cursor after floor-triggered rebuild = %+v, want {120, 80}", got)
+	}
+	eng.mu.Lock()
+	rebuiltIDs := slices.Clone(eng.upsertedIDs)
+	eng.mu.Unlock()
+	if !slices.Equal(rebuiltIDs, []int64{1, 3}) {
+		t.Fatalf("rebuilt item IDs = %v, want [1 3]", rebuiltIDs)
+	}
+
+	// Case 4: floor advances to higher txid ({120, 80} < {200, 1}) -> triggers another clean full rebuild!
+	store.pruneMu.Lock()
+	store.floor = SearchOutboxCursor{TxID: 200, Seq: 1}
+	store.pruneMu.Unlock()
+	baseStore.mu.Lock()
+	baseStore.watermark = SearchOutboxCursor{TxID: 210, Seq: 10}
+	baseStore.mu.Unlock()
+
+	if _, err := syncer.CatchUp(ctx); err != nil {
+		t.Fatalf("CatchUp (cursor < floor higher txid): %v", err)
+	}
+	if eng.resetCalls != 2 {
+		t.Fatalf("expected 2 total Resets after higher-txid floor jump, got %d", eng.resetCalls)
+	}
+	if got := syncer.LastCursor(); got != (SearchOutboxCursor{TxID: 210, Seq: 10}) {
+		t.Fatalf("cursor after second rebuild = %+v, want {210, 10}", got)
+	}
+
+	// Case 5: Periodic prune ticker in Start runs best-effort (even on error) with 24h / 10000 defaults.
+	store.pruneMu.Lock()
+	store.pruneErr = errors.New("transient prune error")
+	store.pruneMu.Unlock()
+	syncer.Start(ctx)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		store.pruneMu.Lock()
+		calls := store.pruneCalls
+		store.pruneMu.Unlock()
+		if calls >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	syncer.Close()
+
+	store.pruneMu.Lock()
+	pruneCalls := store.pruneCalls
+	gotOlderThan := store.lastOlderThan
+	gotKeepMin := store.lastKeepMin
+	store.pruneMu.Unlock()
+	if pruneCalls < 1 {
+		t.Fatalf("expected periodic prune ticker to invoke PruneSearchOutbox at least once, got %d", pruneCalls)
+	}
+	if gotOlderThan != 24*time.Hour || gotKeepMin != 10000 {
+		t.Fatalf("PruneSearchOutbox args = (%v, %d), want (24h, 10000)", gotOlderThan, gotKeepMin)
+	}
+
+	// Verify searchDocFromJoinsSQL traverses playable_segments for video codecs/height,
+	// and baseline SQL defines search_outbox_state + playable_segments triggers.
+	if !strings.Contains(searchDocFromJoinsSQL, "JOIN playable_segments ps ON ps.version_id = mv.id") {
+		t.Fatalf("searchDocFromJoinsSQL missing playable_segments video join:\n%s", searchDocFromJoinsSQL)
+	}
+	migBytes, err := os.ReadFile(filepath.Join("..", "..", "platform", "pg", "migrations", "0001_baseline.sql"))
+	if err != nil {
+		t.Fatalf("read baseline migration: %v", err)
+	}
+	migSQL := string(migBytes)
+	for _, must := range []string{
+		"CREATE TABLE IF NOT EXISTS search_outbox_state",
+		"playable_segments_search_outbox_ins_trg",
+		"playable_segments_search_outbox_upd_trg",
+		"playable_segments_search_outbox_del_trg",
+		"JOIN playable_segments ps ON ps.asset_id = n.id",
+		"SELECT ps.version_id FROM playable_segments ps WHERE ps.asset_id = ma.id",
+	} {
+		if !strings.Contains(migSQL, must) {
+			t.Errorf("0001_baseline.sql missing expected clause %q", must)
+		}
 	}
 }

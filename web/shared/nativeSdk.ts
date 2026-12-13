@@ -323,6 +323,7 @@ export interface PlaybackSessionRequest {
   preferred_audio_idx?: number;
   preferred_sub_idx?: number;
   start_position_ms?: number;
+  force_transcode?: boolean;
   client: ClientCapability;
 }
 

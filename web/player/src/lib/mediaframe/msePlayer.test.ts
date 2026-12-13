@@ -851,3 +851,159 @@ test('hybrid audio variable-GOP pull advances deterministically via X-Goby-Seg-I
     URL.revokeObjectURL = origRevokeObjectURL;
   }
 });
+
+test('HTTP 422 on remux init.mp4 fails immediately without retry and reports httpStatus 422', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock';
+  URL.revokeObjectURL = () => undefined;
+
+  let fetchCount = 0;
+  let fallbackReason: string | null = null;
+  let fallbackStatus: number | undefined;
+
+  globalThis.fetch = (async () => {
+    fetchCount += 1;
+    return new Response('unindexable mkv', { status: 422 });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const { engine, getMediaSource } = makeEngine();
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 16_000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/1/remux/video/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/1/remux/video/seg/{index}.m4s?ticket=t',
+      },
+    };
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        onFallback: (reason, detail) => {
+          fallbackReason = reason;
+          fallbackStatus = detail?.httpStatus;
+        },
+      },
+      engine,
+    );
+    player.attach();
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+
+    await waitFor(() => fallbackReason !== null, 2000);
+    assert.equal(fetchCount, 1, 'HTTP 422 must not be retried');
+    assert.equal(fallbackStatus, 422);
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('ABR ignores cold X-Goby-Cache MISS segments and does not down-switch on encoder pacing', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  URL.createObjectURL = () => 'blob:mock';
+  URL.revokeObjectURL = () => undefined;
+
+  const variantSwitches: number[] = [];
+  const requestedUrls: string[] = [];
+  const bigPayload = concatBytes(
+    makeBox('moof', new Uint8Array(64)),
+    makeBox('mdat', new Uint8Array(8192)),
+  );
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const urlStr = String(input);
+    requestedUrls.push(urlStr);
+    if (urlStr.includes('/init.mp4')) {
+      return makeStreamResponse(makeInitSegment(1));
+    }
+    const match = /\/seg\/(\d+)\.m4s/.exec(urlStr);
+    const segIdx = Number(match![1]);
+    const isHit = segIdx < 2;
+    if (!isHit) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    return makeStreamResponse(bigPayload, {
+      'X-Goby-Cache': isHit ? 'HIT' : 'MISS',
+      'X-Goby-Seg-Index': String(segIdx),
+      'X-Goby-Seg-Count': '4',
+    });
+  }) as typeof fetch;
+
+  try {
+    const video = new MockVideoElement();
+    const { engine, getMediaSource } = makeEngine();
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 16_000,
+      grid_duration_ms: 4000,
+      video: {
+        codec: 'avc1.640028',
+        init_url: '/media/v1/assets/1/transcode/1080p/init.mp4?ticket=t',
+        segment_url_template: '/media/v1/assets/1/transcode/1080p/seg/{index}.m4s?ticket=t',
+      },
+      video_variants: [
+        {
+          id: '1080p',
+          label: '1080p',
+          width: 1920,
+          height: 1080,
+          bitrate_bps: 8_000_000,
+          codec: 'avc1.640028',
+          init_url: '/media/v1/assets/1/transcode/1080p/init.mp4?ticket=t',
+          segment_url_template: '/media/v1/assets/1/transcode/1080p/seg/{index}.m4s?ticket=t',
+        },
+        {
+          id: '480p',
+          label: '480p',
+          width: 854,
+          height: 480,
+          bitrate_bps: 1_500_000,
+          codec: 'avc1.640028',
+          init_url: '/media/v1/assets/1/transcode/480p/init.mp4?ticket=t',
+          segment_url_template: '/media/v1/assets/1/transcode/480p/seg/{index}.m4s?ticket=t',
+        },
+      ],
+    };
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        onVideoVariantChanged: (_v, idx) => variantSwitches.push(idx),
+      },
+      engine,
+    );
+    player.attach();
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+
+    await waitFor(() => ms.ended, 3000);
+    assert.equal(
+      variantSwitches.some((idx) => idx !== 0),
+      false,
+      `MISS segments must never trigger ABR down-switches, got ${JSON.stringify(variantSwitches)}`,
+    );
+    assert.equal(
+      requestedUrls.some((u) => u.includes('/480p/')),
+      false,
+      `expected no 480p down-switch fetch, got ${JSON.stringify(requestedUrls)}`,
+    );
+    player.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});

@@ -84,12 +84,12 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	}
 
 	var (
-		blobStore   blob.Store
-		segStore    segcache.Store = ringStore
-		tieredStore *segcache.TieredStore
+		blobStore blob.Store
+		s3c       *s3client.Client
 	)
 	if cfg.S3Endpoint != "" && cfg.S3Bucket != "" {
-		s3c, s3Err := s3client.New(s3client.Config{
+		var s3Err error
+		s3c, s3Err = s3client.New(s3client.Config{
 			Endpoint:        cfg.S3Endpoint,
 			Region:          cfg.S3Region,
 			Bucket:          cfg.S3Bucket,
@@ -111,14 +111,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 			pools.Close()
 			return nil, fmt.Errorf("goby-next: init S3 blob store: %w", err)
 		}
-		tieredStore, err = segcache.NewTieredStore(ringStore, s3c, cfg.S3Prefix)
-		if err != nil {
-			_ = ringStore.Close()
-			_ = eventBus.Close()
-			pools.Close()
-			return nil, fmt.Errorf("goby-next: init S3 tiered segcache: %w", err)
-		}
-		segStore = tieredStore
 	} else {
 		blobDir := cfg.BlobDir
 		if blobDir == "" {
@@ -167,7 +159,9 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		Pools:             pools,
 		Bus:               eventBus,
 		Blobs:             blobStore,
-		Segments:          segStore,
+		Segments:          ringStore,
+		SegmentS3Client:   s3c,
+		SegmentS3Prefix:   cfg.S3Prefix,
 		KeyRingStore:      newPGSecurityKeyStore(pools.Foreground),
 		ClusterLeaseStore: leaseStore,
 		LocalHardware:     localHW,
@@ -198,9 +192,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 
 	node, err := NewNode(cfg, deps)
 	if err != nil {
-		if tieredStore != nil {
-			_ = tieredStore.Close()
-		}
 		_ = ringStore.Close()
 		storageCache.Close()
 		_ = eventBus.Close()
@@ -211,7 +202,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	node.ownsBus = true
 	node.ownedStorage = storageCache
 	node.ownedRingStore = ringStore
-	node.ownedTieredStore = tieredStore
 	if node.ticketSigner != nil {
 		node.ticketSigner.SetRequireAuthGen(true)
 	}
@@ -311,6 +301,17 @@ func (n *Node) Start(ctx context.Context) error {
 			)
 		}
 		startCancel()
+	}
+
+	if n.audioPool != nil {
+		audStartCtx, audStartCancel := context.WithTimeout(ctx, 15*time.Second)
+		if startErr := n.audioPool.Start(audStartCtx); startErr != nil {
+			n.logger.Warn("audio CPU media engine pool startup had errors",
+				"node_id", n.cfg.NodeID,
+				"err", startErr,
+			)
+		}
+		audStartCancel()
 	}
 
 	if n.bgPool != nil {
@@ -495,6 +496,11 @@ func (n *Node) Close(ctx context.Context) error {
 	}
 	if n.bgPool != nil {
 		if err := n.bgPool.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.audioPool != nil {
+		if err := n.audioPool.Close(ctx); err != nil {
 			errs = append(errs, err)
 		}
 	}

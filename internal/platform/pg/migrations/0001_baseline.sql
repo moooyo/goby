@@ -181,6 +181,14 @@ CREATE INDEX IF NOT EXISTS search_outbox_created_at_idx
 CREATE INDEX IF NOT EXISTS search_outbox_txid_seq_idx
     ON search_outbox (txid, seq);
 
+CREATE TABLE IF NOT EXISTS search_outbox_state (
+    id          SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    pruned_txid xid8 NOT NULL DEFAULT '0'::xid8,
+    pruned_seq  BIGINT NOT NULL DEFAULT 0,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO search_outbox_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS catalog_orderings (
     item_id   BIGINT NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
     scheme    TEXT NOT NULL CHECK (scheme IN ('aired', 'dvd', 'absolute', 'custom')),
@@ -975,13 +983,74 @@ CREATE TRIGGER media_versions_search_outbox_del_trg
     REFERENCING OLD TABLE AS old_rows
     FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_item_id_del();
 
-CREATE OR REPLACE FUNCTION goby_search_outbox_media_assets_ins() RETURNS trigger AS $$
+CREATE OR REPLACE FUNCTION goby_search_outbox_playable_segments_ins() RETURNS trigger AS $$
 BEGIN
     INSERT INTO search_outbox (op, item_id)
     SELECT DISTINCT 1, mv.item_id
     FROM new_rows r
+    JOIN media_versions mv ON mv.id = r.version_id;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_playable_segments_upd() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, mv.item_id
+    FROM (
+        SELECT version_id FROM old_rows
+        UNION
+        SELECT version_id FROM new_rows
+    ) r
     JOIN media_versions mv ON mv.id = r.version_id
-    WHERE r.version_id IS NOT NULL;
+    JOIN catalog_items ci ON ci.id = mv.item_id;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_playable_segments_del() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, mv.item_id
+    FROM old_rows r
+    JOIN media_versions mv ON mv.id = r.version_id
+    JOIN catalog_items ci ON ci.id = mv.item_id;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS playable_segments_search_outbox_ins_trg ON playable_segments;
+CREATE TRIGGER playable_segments_search_outbox_ins_trg
+    AFTER INSERT ON playable_segments
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_playable_segments_ins();
+
+DROP TRIGGER IF EXISTS playable_segments_search_outbox_upd_trg ON playable_segments;
+CREATE TRIGGER playable_segments_search_outbox_upd_trg
+    AFTER UPDATE ON playable_segments
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_playable_segments_upd();
+
+DROP TRIGGER IF EXISTS playable_segments_search_outbox_del_trg ON playable_segments;
+CREATE TRIGGER playable_segments_search_outbox_del_trg
+    AFTER DELETE ON playable_segments
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION goby_search_outbox_playable_segments_del();
+
+CREATE OR REPLACE FUNCTION goby_search_outbox_media_assets_ins() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO search_outbox (op, item_id)
+    SELECT DISTINCT 1, mv.item_id
+    FROM (
+        SELECT r.version_id
+        FROM new_rows r
+        WHERE r.version_id IS NOT NULL
+        UNION
+        SELECT ps.version_id
+        FROM new_rows r
+        JOIN playable_segments ps ON ps.asset_id = r.id
+    ) v
+    JOIN media_versions mv ON mv.id = v.version_id;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -1004,6 +1073,14 @@ BEGIN
         WHERE o.version_id IS DISTINCT FROM n.version_id
            OR o.status IS DISTINCT FROM n.status
            OR o.duration_ms IS DISTINCT FROM n.duration_ms
+        UNION
+        SELECT ps.version_id
+        FROM old_rows o
+        JOIN new_rows n ON n.id = o.id
+        JOIN playable_segments ps ON ps.asset_id = n.id
+        WHERE o.version_id IS DISTINCT FROM n.version_id
+           OR o.status IS DISTINCT FROM n.status
+           OR o.duration_ms IS DISTINCT FROM n.duration_ms
     ) chg
     JOIN media_versions mv ON mv.id = chg.version_id
     JOIN catalog_items ci ON ci.id = mv.item_id
@@ -1016,10 +1093,17 @@ CREATE OR REPLACE FUNCTION goby_search_outbox_media_assets_del() RETURNS trigger
 BEGIN
     INSERT INTO search_outbox (op, item_id)
     SELECT DISTINCT 1, mv.item_id
-    FROM old_rows r
-    JOIN media_versions mv ON mv.id = r.version_id
-    JOIN catalog_items ci ON ci.id = mv.item_id
-    WHERE r.version_id IS NOT NULL;
+    FROM (
+        SELECT r.version_id
+        FROM old_rows r
+        WHERE r.version_id IS NOT NULL
+        UNION
+        SELECT ps.version_id
+        FROM old_rows r
+        JOIN playable_segments ps ON ps.asset_id = r.id
+    ) v
+    JOIN media_versions mv ON mv.id = v.version_id
+    JOIN catalog_items ci ON ci.id = mv.item_id;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -1048,9 +1132,13 @@ BEGIN
     SELECT DISTINCT 1, mv.item_id
     FROM new_rows r
     JOIN media_assets ma ON ma.id = r.asset_id
-    JOIN media_versions mv ON mv.id = ma.version_id
-    WHERE r.kind = 'video'
-      AND ma.version_id IS NOT NULL;
+    JOIN LATERAL (
+        SELECT ma.version_id WHERE ma.version_id IS NOT NULL
+        UNION
+        SELECT ps.version_id FROM playable_segments ps WHERE ps.asset_id = ma.id
+    ) v ON TRUE
+    JOIN media_versions mv ON mv.id = v.version_id
+    WHERE r.kind = 'video';
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -1065,9 +1153,13 @@ BEGIN
         SELECT asset_id FROM new_rows WHERE kind = 'video'
     ) r
     JOIN media_assets ma ON ma.id = r.asset_id
-    JOIN media_versions mv ON mv.id = ma.version_id
-    JOIN catalog_items ci ON ci.id = mv.item_id
-    WHERE ma.version_id IS NOT NULL;
+    JOIN LATERAL (
+        SELECT ma.version_id WHERE ma.version_id IS NOT NULL
+        UNION
+        SELECT ps.version_id FROM playable_segments ps WHERE ps.asset_id = ma.id
+    ) v ON TRUE
+    JOIN media_versions mv ON mv.id = v.version_id
+    JOIN catalog_items ci ON ci.id = mv.item_id;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -1078,10 +1170,14 @@ BEGIN
     SELECT DISTINCT 1, mv.item_id
     FROM old_rows r
     JOIN media_assets ma ON ma.id = r.asset_id
-    JOIN media_versions mv ON mv.id = ma.version_id
+    JOIN LATERAL (
+        SELECT ma.version_id WHERE ma.version_id IS NOT NULL
+        UNION
+        SELECT ps.version_id FROM playable_segments ps WHERE ps.asset_id = ma.id
+    ) v ON TRUE
+    JOIN media_versions mv ON mv.id = v.version_id
     JOIN catalog_items ci ON ci.id = mv.item_id
-    WHERE r.kind = 'video'
-      AND ma.version_id IS NOT NULL;
+    WHERE r.kind = 'video';
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;

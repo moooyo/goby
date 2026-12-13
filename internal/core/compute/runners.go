@@ -156,7 +156,12 @@ func isRemoteUnreachableError(err error) bool {
 // transparent retry on unexpected helper death before any emission, and a
 // 2-strike poison-asset circuit breaker.
 type HelperPoolRunner struct {
-	Pool      *gpupool.Pool
+	Pool *gpupool.Pool
+	// AudioPool optionally executes CPU-only ModeAudioCMAF jobs on a dedicated
+	// lightweight software helper pool (zero GPU/VRAM context, scale-to-zero)
+	// so audio transcodes never occupy GPU video helper slots. Falls back to
+	// Pool when nil or disabled.
+	AudioPool *gpupool.Pool
 	Hardware  ffmpeg.HardwareMatrix
 	Fallback  ProgressiveBackendRunner // optional test-only fallback when helper declines a job
 	PoisonTTL time.Duration            // defaults to 5m
@@ -165,6 +170,16 @@ type HelperPoolRunner struct {
 	jobSeq   atomic.Uint64
 	poisonMu sync.Mutex
 	poison   map[poisonAssetKey]poisonAssetEntry
+}
+
+func (r *HelperPoolRunner) poolForMode(mode string) *gpupool.Pool {
+	if r == nil {
+		return nil
+	}
+	if mode == ModeAudioCMAF && r.AudioPool != nil && r.AudioPool.Enabled() {
+		return r.AudioPool
+	}
+	return r.Pool
 }
 
 var (
@@ -341,12 +356,17 @@ func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq Segm
 // RunStreamFrames executes one continuous local Rust helper transcode stream,
 // preserving verbatim mediaframe.v1 Header metadata on every emitted part.
 func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
-	if r == nil || r.Pool == nil || !r.Pool.Enabled() {
+	targetPool := r.poolForMode(rawReq.Mode)
+	if r == nil || targetPool == nil || !targetPool.Enabled() {
 		return r.runFallbackFrames(ctx, rawReq, emitPart)
 	}
 	req, err := rawReq.normalized()
 	if err != nil {
 		return err
+	}
+	targetPool = r.poolForMode(req.Mode)
+	if targetPool == nil || !targetPool.Enabled() {
+		return r.runFallbackFrames(ctx, rawReq, emitPart)
 	}
 	if r.isPoisonedAsset(req.AssetID, req.MediaRevision) {
 		return fmt.Errorf("%w: asset %d rev %d blocked by poison-asset circuit breaker after repeated helper crashes",
@@ -408,7 +428,7 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 
 	inputMode, inputURL, inputOK := resolveHelperInput(req, specInput)
 	if !inputOK {
-		r.Pool.RecordFallback()
+		targetPool.RecordFallback()
 		return r.runFallbackFrames(ctx, rawReq, emitPart)
 	}
 
@@ -440,7 +460,7 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 		effectiveHW = winSpec.Hardware
 	}
 	if !gpupool.HelperSupportsJob(basePayload, effectiveHW, nil) {
-		r.Pool.RecordFallback()
+		targetPool.RecordFallback()
 		if r.Fallback != nil {
 			return r.runFallbackFrames(ctx, rawReq, emitPart)
 		}
@@ -495,7 +515,7 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 		}
 
 		emittedAny := false
-		runErr := r.Pool.RunJob(ctx, payload, inputReader, func(outR io.Reader) (bool, error) {
+		runErr := targetPool.RunJob(ctx, payload, inputReader, func(outR io.Reader) (bool, error) {
 			return ConsumeMediaFrameStreamParts(outR, MediaFrameConsumeOptions{
 				Chunked: chunked,
 			}, func(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool) error {

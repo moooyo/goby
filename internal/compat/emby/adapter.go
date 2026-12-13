@@ -297,7 +297,7 @@ func (a *Adapter) Start(_ context.Context) error {
 			return
 		}
 		var entry identity.RevocationEntry
-		if err := json.Unmarshal(ev.Payload, &entry); err != nil || entry.Clear {
+		if err := json.Unmarshal(ev.Payload, &entry); err != nil || entry.Clear || entry.RefreshTokenOnly {
 			return
 		}
 		switch {
@@ -305,6 +305,8 @@ func (a *Adapter) Start(_ context.Context) error {
 			a.cleanupSession(entry.TargetID)
 		case entry.AuthState != nil && entry.AuthState.Disabled && entry.AuthState.UserID > 0:
 			a.cleanupUserSessions(entry.AuthState.UserID)
+		case entry.Scope == identity.RevocationPolicy && entry.TargetID > 0:
+			a.cleanupUserSessions(entry.TargetID)
 		case entry.Scope == identity.RevocationUser && entry.AuthState == nil && entry.TargetID > 0:
 			a.cleanupUserSessions(entry.TargetID)
 		}

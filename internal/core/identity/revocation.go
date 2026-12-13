@@ -138,6 +138,9 @@ func (c *RevocationCache) Subscribe(eventBus bus.Bus) func() {
 		if err := json.Unmarshal(ev.Payload, &entry); err != nil {
 			return
 		}
+		if entry.RefreshTokenOnly {
+			return
+		}
 		if entry.AuthState != nil {
 			c.ApplyUserAuthState(*entry.AuthState)
 			if !entry.AuthState.Disabled {
@@ -226,7 +229,7 @@ func (c *RevocationCache) applyUserAuthStateLocked(st UserAuthState) {
 
 // Record inserts or monotonically extends a TTL-bounded revocation entry.
 func (c *RevocationCache) Record(entry RevocationEntry) {
-	if c == nil || entry.TargetID <= 0 || entry.ExpiresAt.IsZero() || !entry.Scope.Valid() {
+	if c == nil || entry.RefreshTokenOnly || entry.TargetID <= 0 || entry.ExpiresAt.IsZero() || !entry.Scope.Valid() {
 		return
 	}
 	expNano := entry.ExpiresAt.UTC().UnixNano()

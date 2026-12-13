@@ -102,6 +102,24 @@ func (c *tokenCache) delete(sum [32]byte) {
 	sh.mu.Unlock()
 }
 
+// DeleteUser evicts all cached session entries belonging to userID across all shards.
+func (c *tokenCache) DeleteUser(userID int64) {
+	if c == nil || userID <= 0 {
+		return
+	}
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		for k, elem := range sh.entries {
+			if elem.Value.(*tokenCacheItem).value.principal.User.ID == userID {
+				sh.lru.Remove(elem)
+				delete(sh.entries, k)
+			}
+		}
+		sh.mu.Unlock()
+	}
+}
+
 func (c *tokenCache) stats() (mapLen, listLen int) {
 	for i := range c.shards {
 		sh := &c.shards[i]

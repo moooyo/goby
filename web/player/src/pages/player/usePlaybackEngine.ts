@@ -101,6 +101,9 @@ export function usePlaybackEngine({
   const [activeHlsLevelIdx, setActiveHlsLevelIdx] = useState<number>(-1);
   const [videoHeightPx, setVideoHeightPx] = useState<number>(0);
   const [bifReadyNonce, setBifReadyNonce] = useState(0);
+  const currentAssetKey = `${itemId}:${assetId ?? 0}`;
+  const [forceTranscodeKey, setForceTranscodeKey] = useState<string>('');
+  const forceTranscode = forceTranscodeKey === currentAssetKey;
 
   const prefTracksAppliedRef = useRef<boolean>(false);
   const nativePlayerRef = useRef<NativeMediaFramePlayer | null>(null);
@@ -193,6 +196,7 @@ export function usePlaybackEngine({
           preferred_audio_idx: negotiatedAudioIdx,
           preferred_sub_idx: preferredSubIdx,
           start_position_ms: resumeTargetMsRef.current,
+          force_transcode: forceTranscode || undefined,
           client: capability,
         },
         controller.signal,
@@ -252,9 +256,9 @@ export function usePlaybackEngine({
       });
 
     return () => controller.abort();
-    // Only re-negotiate when itemId, assetId, negotiated audio track, quality cap, or explicit renegotiation changes.
+    // Only re-negotiate when itemId, assetId, negotiated audio track, quality cap, forceTranscode fallback, or explicit renegotiation changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [itemId, assetId, negotiatedAudioIdx, qualityCap, renegotiateNonce]);
+  }, [itemId, assetId, negotiatedAudioIdx, qualityCap, forceTranscode, renegotiateNonce]);
 
   const sendStopOnce = useCallback(() => {
     if (stoppedRef.current) return;
@@ -459,11 +463,23 @@ export function usePlaybackEngine({
               setVideoHeightPx(variant.height);
             }
           },
-          onFallback: () => {
+          onFallback: (_reason, detail) => {
             if (nativePlayerRef.current === nativePlayer) {
               nativePlayerRef.current = null;
             }
             nativePlayer = null;
+            // Unindexable Tier 1/2 assets (e.g., cue-less MKVs) return HTTP 422 on
+            // /remux/.../init.mp4; transparently renegotiate once onto Tier 3 transcode.
+            if (
+              detail?.httpStatus === 422 &&
+              !forceTranscode &&
+              (session.tier === 'cmaf_remux' || session.tier === 'demuxed_hybrid')
+            ) {
+              resumeTargetMsRef.current =
+                latestPosMsRef.current > 0 ? latestPosMsRef.current : session.position_ms;
+              setForceTranscodeKey(currentAssetKey);
+              return;
+            }
             attachNativeVideoOrSafariHls();
           },
           onError: (msg) => {

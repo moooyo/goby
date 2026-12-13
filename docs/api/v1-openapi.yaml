@@ -1746,6 +1746,8 @@ components:
         max_bitrate_bps:
           type: integer
           format: int64
+        force_transcode:
+          type: boolean
     PlaybackSessionResponse:
       type: object
       properties:

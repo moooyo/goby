@@ -12,7 +12,12 @@ import (
 	"github.com/moooyo/goby/internal/platform/search"
 )
 
-var _ SearchStore = (*PGRepository)(nil)
+var (
+	_ SearchStore        = (*PGRepository)(nil)
+	_ SearchOutboxPruner = (*PGRepository)(nil)
+)
+
+const searchOutboxPruneBatchLimit = 5000
 
 const searchDocFromJoinsSQL = `
 FROM catalog_items ci
@@ -40,10 +45,19 @@ LEFT JOIN LATERAL (
 	SELECT
 		ARRAY_AGG(DISTINCT lower(ms.codec)) FILTER (WHERE ms.codec IS NOT NULL AND ms.codec <> '') AS codecs,
 		COALESCE(MAX(ms.height), 0)::integer AS max_height
-	FROM media_versions mv
-	JOIN media_assets ma ON ma.version_id = mv.id AND ma.status = 'active'
+	FROM (
+		SELECT ps.asset_id
+		FROM media_versions mv
+		JOIN playable_segments ps ON ps.version_id = mv.id
+		WHERE mv.item_id = ci.id
+		UNION
+		SELECT ma.id AS asset_id
+		FROM media_versions mv
+		JOIN media_assets ma ON ma.version_id = mv.id
+		WHERE mv.item_id = ci.id
+	) va
+	JOIN media_assets ma ON ma.id = va.asset_id AND ma.status = 'active'
 	JOIN media_streams ms ON ms.asset_id = ma.id AND ms.kind = 'video'
-	WHERE mv.item_id = ci.id
 ) vid ON TRUE
 `
 
@@ -233,6 +247,185 @@ func (r *PGRepository) FetchSearchOutboxAfterCursor(
 		return nil, maxCursor, fmt.Errorf("catalog: iterate search outbox: %w", err)
 	}
 	return out, maxCursor, nil
+}
+
+// SearchOutboxFloor returns the highest composite (txid, seq) cursor that has
+// been pruned from search_outbox. Any syncer behind this floor must execute a
+// full rebuild so pruned mutations are never skipped.
+func (r *PGRepository) SearchOutboxFloor(ctx context.Context) (SearchOutboxCursor, error) {
+	if err := r.ensurePool(); err != nil {
+		return SearchOutboxCursor{}, err
+	}
+	var (
+		txidText string
+		seq      int64
+	)
+	err := r.pool.QueryRow(ctx, `
+		SELECT pruned_txid::text, pruned_seq
+		FROM search_outbox_state
+		WHERE id = 1`,
+	).Scan(&txidText, &seq)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return SearchOutboxCursor{}, nil
+		}
+		return SearchOutboxCursor{}, fmt.Errorf("catalog: search outbox floor: %w", err)
+	}
+	txid, err := strconv.ParseUint(txidText, 10, 64)
+	if err != nil {
+		return SearchOutboxCursor{}, fmt.Errorf("catalog: parse search outbox floor txid %q: %w", txidText, err)
+	}
+	return SearchOutboxCursor{TxID: txid, Seq: seq}, nil
+}
+
+// PruneSearchOutbox deletes up to 5000 committed search_outbox entries older
+// than olderThan while retaining at least keepMinRows of the newest entries,
+// and atomically advances search_outbox_state using composite (txid, seq)
+// comparison. Serialized across replicas via a non-blocking transaction-scoped
+// advisory lock.
+func (r *PGRepository) PruneSearchOutbox(ctx context.Context, olderThan time.Duration, keepMinRows int) (int64, error) {
+	if err := r.ensurePool(); err != nil {
+		return 0, err
+	}
+	if olderThan < 0 {
+		olderThan = 0
+	}
+	if keepMinRows < 0 {
+		keepMinRows = 0
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("catalog: begin prune search outbox tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var locked bool
+	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('goby_prune_search_outbox', 0))`).Scan(&locked); err != nil {
+		return 0, fmt.Errorf("catalog: acquire prune search outbox lock: %w", err)
+	}
+	if !locked {
+		return 0, nil
+	}
+
+	var (
+		deletedCount int64
+		maxTxIDText  string
+		maxSeq       int64
+	)
+	olderThanUS := olderThan.Microseconds()
+
+	if keepMinRows > 0 {
+		var (
+			cutoffTxIDText string
+			cutoffSeq      int64
+		)
+		err = tx.QueryRow(ctx, `
+			SELECT txid::text, seq
+			FROM search_outbox
+			ORDER BY txid DESC, seq DESC
+			OFFSET $1
+			LIMIT 1`,
+			keepMinRows-1,
+		).Scan(&cutoffTxIDText, &cutoffSeq)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return 0, nil
+			}
+			return 0, fmt.Errorf("catalog: compute prune search outbox cutoff: %w", err)
+		}
+
+		err = tx.QueryRow(ctx, `
+			WITH candidates AS (
+				SELECT seq
+				FROM search_outbox
+				WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
+				  AND created_at < now() - ($1::bigint * interval '1 microsecond')
+				  AND (txid, seq) < ($2::text::xid8, $3::bigint)
+				ORDER BY txid ASC, seq ASC
+				LIMIT $4
+			),
+			deleted AS (
+				DELETE FROM search_outbox o
+				USING candidates c
+				WHERE o.seq = c.seq
+				RETURNING o.txid, o.seq
+			),
+			top_deleted AS (
+				SELECT txid, seq
+				FROM deleted
+				ORDER BY txid DESC, seq DESC
+				LIMIT 1
+			)
+			SELECT
+				(SELECT COUNT(*)::bigint FROM deleted),
+				COALESCE((SELECT txid::text FROM top_deleted), '0'),
+				COALESCE((SELECT seq FROM top_deleted), 0)`,
+			olderThanUS, cutoffTxIDText, cutoffSeq, searchOutboxPruneBatchLimit,
+		).Scan(&deletedCount, &maxTxIDText, &maxSeq)
+	} else {
+		err = tx.QueryRow(ctx, `
+			WITH candidates AS (
+				SELECT seq
+				FROM search_outbox
+				WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
+				  AND created_at < now() - ($1::bigint * interval '1 microsecond')
+				ORDER BY txid ASC, seq ASC
+				LIMIT $2
+			),
+			deleted AS (
+				DELETE FROM search_outbox o
+				USING candidates c
+				WHERE o.seq = c.seq
+				RETURNING o.txid, o.seq
+			),
+			top_deleted AS (
+				SELECT txid, seq
+				FROM deleted
+				ORDER BY txid DESC, seq DESC
+				LIMIT 1
+			)
+			SELECT
+				(SELECT COUNT(*)::bigint FROM deleted),
+				COALESCE((SELECT txid::text FROM top_deleted), '0'),
+				COALESCE((SELECT seq FROM top_deleted), 0)`,
+			olderThanUS, searchOutboxPruneBatchLimit,
+		).Scan(&deletedCount, &maxTxIDText, &maxSeq)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("catalog: delete pruned search outbox rows: %w", err)
+	}
+
+	if deletedCount > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO search_outbox_state (id, pruned_txid, pruned_seq, updated_at)
+			VALUES (1, $1::text::xid8, $2::bigint, now())
+			ON CONFLICT (id) DO UPDATE SET
+				pruned_txid = CASE
+					WHEN (EXCLUDED.pruned_txid, EXCLUDED.pruned_seq) > (search_outbox_state.pruned_txid, search_outbox_state.pruned_seq)
+					THEN EXCLUDED.pruned_txid
+					ELSE search_outbox_state.pruned_txid
+				END,
+				pruned_seq = CASE
+					WHEN (EXCLUDED.pruned_txid, EXCLUDED.pruned_seq) > (search_outbox_state.pruned_txid, search_outbox_state.pruned_seq)
+					THEN EXCLUDED.pruned_seq
+					ELSE search_outbox_state.pruned_seq
+				END,
+				updated_at = CASE
+					WHEN (EXCLUDED.pruned_txid, EXCLUDED.pruned_seq) > (search_outbox_state.pruned_txid, search_outbox_state.pruned_seq)
+					THEN now()
+					ELSE search_outbox_state.updated_at
+				END`,
+			maxTxIDText, maxSeq,
+		); err != nil {
+			return 0, fmt.Errorf("catalog: advance search outbox state: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("catalog: commit prune search outbox tx: %w", err)
+	}
+	return deletedCount, nil
 }
 
 // FetchSearchDocsByItemIDs loads complete active Tantivy documents for itemIDs

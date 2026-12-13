@@ -135,6 +135,22 @@ func (r *MemoryRepository) UpdateUserPolicy(_ context.Context, userID int64, upd
 	return u.Clone(), nil
 }
 
+func (r *MemoryRepository) UpdateUserUIPrefs(_ context.Context, userID int64, uiPrefs map[string]any, now time.Time) (User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	u, ok := r.usersByID[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	u = u.Clone()
+	u.UIPrefs = cloneMapOrEmpty(uiPrefs)
+	u.UpdatedAt = now.UTC()
+
+	r.usersByID[userID] = u
+	return u.Clone(), nil
+}
+
 func (r *MemoryRepository) SetLibraryGrants(_ context.Context, userID int64, libraryIDs []int64, now time.Time) (User, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

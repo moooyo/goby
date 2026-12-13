@@ -161,14 +161,17 @@ func (s RevocationScope) Valid() bool {
 // RevocationEntry is a compact revocation event stored in the revocations table
 // and broadcast over bus.TopicRevocation. When AuthState is non-nil, peer nodes
 // apply the monotonic UserAuthState snapshot directly; when Clear is true, peer
-// nodes remove any explicit user-scoped revocation entry.
+// nodes remove any explicit user-scoped revocation entry; when RefreshTokenOnly
+// is true, peer nodes evict cached session views for TargetID without mutating
+// auth_gen, policy_version, media tickets, or open WebSocket connections.
 type RevocationEntry struct {
-	Scope     RevocationScope `json:"scope"`
-	TargetID  int64           `json:"target_id"`
-	MinEpoch  int32           `json:"min_epoch,omitempty"`
-	ExpiresAt time.Time       `json:"expires_at,omitempty"`
-	Clear     bool            `json:"clear,omitempty"`
-	AuthState *UserAuthState  `json:"auth_state,omitempty"`
+	Scope            RevocationScope `json:"scope"`
+	TargetID         int64           `json:"target_id"`
+	MinEpoch         int32           `json:"min_epoch,omitempty"`
+	ExpiresAt        time.Time       `json:"expires_at,omitempty"`
+	Clear            bool            `json:"clear,omitempty"`
+	RefreshTokenOnly bool            `json:"refresh_token_only,omitempty"`
+	AuthState        *UserAuthState  `json:"auth_state,omitempty"`
 }
 
 // CreateUserInput defines parameters for creating a new user.

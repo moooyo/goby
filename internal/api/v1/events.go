@@ -173,7 +173,7 @@ func (hub *eventHub) subscribeBus() {
 			return
 		}
 		var entry identity.RevocationEntry
-		if err := json.Unmarshal(ev.Payload, &entry); err != nil || entry.Clear {
+		if err := json.Unmarshal(ev.Payload, &entry); err != nil || entry.Clear || entry.RefreshTokenOnly {
 			return
 		}
 		switch {
@@ -181,6 +181,8 @@ func (hub *eventHub) subscribeBus() {
 			hub.revokeSession(entry.TargetID, "session_revoked")
 		case entry.AuthState != nil && entry.AuthState.Disabled && entry.AuthState.UserID > 0:
 			hub.revokeUser(entry.AuthState.UserID, "user_disabled")
+		case entry.Scope == identity.RevocationPolicy && entry.TargetID > 0:
+			hub.revokeUser(entry.TargetID, "policy_updated")
 		case entry.Scope == identity.RevocationUser && entry.AuthState == nil && entry.TargetID > 0:
 			hub.revokeUser(entry.TargetID, "user_revoked")
 		}

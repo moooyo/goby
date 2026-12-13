@@ -163,6 +163,7 @@ type CreatePlaybackSessionRequest struct {
 	PreferredAudioIdx *int             `json:"preferred_audio_idx,omitempty"`
 	PreferredSubIdx   *int             `json:"preferred_sub_idx,omitempty"`
 	StartPositionMS   *int64           `json:"start_position_ms,omitempty"`
+	ForceTranscode    bool             `json:"force_transcode,omitempty"`
 	Client            ClientCapability `json:"client"`
 }
 
@@ -374,6 +375,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		Client:            req.Client.ToCore(),
 		PreferredAudioIdx: req.PreferredAudioIdx,
 		PreferredSubIdx:   req.PreferredSubIdx,
+		ForceTranscode:    req.ForceTranscode,
 		AllowedPrefixFn: func(_, assetID int64, _ playback.MediaPlan) string {
 			return fmt.Sprintf("/media/v1/assets/%d/", assetID)
 		},

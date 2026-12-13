@@ -938,4 +938,421 @@ func TestTieredStoreDeletePrefixPreventsAsyncUploadResurrection(t *testing.T) {
 	}
 }
 
+func TestTieredPeerStoreHierarchyReadWriteAndDelete(t *testing.T) {
+	fakeS3, s3Srv := newFakeS3Server(100)
+	defer s3Srv.Close()
+
+	auth := newTestAuthenticator(t, "0123456789abcdef0123456789abcdef-tiered-peer-hierarchy")
+
+	ringA, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore A: %v", err)
+	}
+	defer func() { _ = ringA.Close() }()
+	ringB, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore B: %v", err)
+	}
+	defer func() { _ = ringB.Close() }()
+
+	var peerA, peerB *PeerStore
+	var peerAGets, peerAPuts, peerADeletes atomic.Int64
+	var peerBGets, peerBPuts, peerBDeletes atomic.Int64
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			peerAGets.Add(1)
+		case http.MethodPut:
+			peerAPuts.Add(1)
+		case http.MethodDelete:
+			peerADeletes.Add(1)
+		}
+		peerA.ServeInternalSegment(w, r)
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			peerBGets.Add(1)
+		case http.MethodPut:
+			peerBPuts.Add(1)
+		case http.MethodDelete:
+			peerBDeletes.Add(1)
+		}
+		peerB.ServeInternalSegment(w, r)
+	}))
+	defer srvB.Close()
+
+	allPeers := []string{srvA.URL, srvB.URL}
+
+	peerA, err = NewPeerStore(ringA, PeerConfig{
+		SelfURL:      srvA.URL,
+		PeerURLs:     allPeers,
+		Auth:         auth,
+		NodeID:       "node-a",
+		HTTPClient:   srvA.Client(),
+		FetchTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerStore A: %v", err)
+	}
+	peerB, err = NewPeerStore(ringB, PeerConfig{
+		SelfURL:      srvB.URL,
+		PeerURLs:     allPeers,
+		Auth:         auth,
+		NodeID:       "node-b",
+		HTTPClient:   srvB.Client(),
+		FetchTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerStore B: %v", err)
+	}
+
+	// Compose true L1 RingStore -> LAN Peer -> S3 L2 hierarchy: TieredStore(PeerStore(RingStore)).
+	tieredA, err := NewTieredStore(peerA, newTestS3Client(t, s3Srv.URL), "hierarchy")
+	if err != nil {
+		t.Fatalf("NewTieredStore A: %v", err)
+	}
+	defer func() { _ = tieredA.Close() }()
+
+	tieredB, err := NewTieredStore(peerB, newTestS3Client(t, s3Srv.URL), "hierarchy")
+	if err != nil {
+		t.Fatalf("NewTieredStore B: %v", err)
+	}
+	defer func() { _ = tieredB.Close() }()
+
+	// Locate an asset deterministically owned by Node A.
+	var assetOwnedByA int64 = -1
+	for id := int64(1); id <= 2000; id++ {
+		probeKey := SegmentKey{AssetID: id, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+		if peerA.OwnerURL(probeKey) == srvA.URL && peerB.OwnerURL(probeKey) == srvA.URL {
+			assetOwnedByA = id
+			break
+		}
+	}
+	if assetOwnedByA < 0 {
+		t.Fatal("failed to locate an asset owned by node A")
+	}
+
+	ctx := context.Background()
+
+	// 1) Peer read hits LAN peer with 0 S3 GETs (both Get and GetOrCompute).
+	peerReadKey := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	peerComputeKey := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 1}
+	peerReadPayload := bytes.Repeat([]byte{0x11}, 2048)
+	peerComputePayload := bytes.Repeat([]byte{0x22}, 2048)
+
+	if err := tieredA.Put(ctx, peerReadKey, peerReadPayload); err != nil {
+		t.Fatalf("tieredA.Put peerReadKey: %v", err)
+	}
+	if err := tieredA.Put(ctx, peerComputeKey, peerComputePayload); err != nil {
+		t.Fatalf("tieredA.Put peerComputeKey: %v", err)
+	}
+	if err := tieredA.WaitUploads(ctx); err != nil {
+		t.Fatalf("tieredA.WaitUploads: %v", err)
+	}
+
+	s3GetsBefore := fakeS3.gets.Load()
+	s3PutsBefore := fakeS3.puts.Load()
+	peerAGetsBefore := peerAGets.Load()
+
+	gotPeer, err := tieredB.Get(ctx, peerReadKey)
+	if err != nil || !bytes.Equal(gotPeer, peerReadPayload) {
+		t.Fatalf("tieredB.Get(peerReadKey) = (len=%d, %v), want payload len=%d", len(gotPeer), err, len(peerReadPayload))
+	}
+	var computeCalls atomic.Int32
+	gotPeerCompute, err := tieredB.GetOrCompute(ctx, peerComputeKey, func(context.Context) ([]byte, error) {
+		computeCalls.Add(1)
+		return []byte("should-not-compute"), nil
+	})
+	if err != nil || !bytes.Equal(gotPeerCompute, peerComputePayload) {
+		t.Fatalf("tieredB.GetOrCompute(peerComputeKey) = (len=%d, %v), want payload len=%d", len(gotPeerCompute), err, len(peerComputePayload))
+	}
+	if computeCalls.Load() != 0 {
+		t.Fatalf("expected 0 compute calls on LAN peer hit, got %d", computeCalls.Load())
+	}
+	if fakeS3.gets.Load() != s3GetsBefore {
+		t.Fatalf("expected 0 S3 GETs on LAN peer hits, got +%d", fakeS3.gets.Load()-s3GetsBefore)
+	}
+	if fakeS3.puts.Load() != s3PutsBefore {
+		t.Fatalf("expected 0 S3 PUTs on LAN peer hits, got +%d", fakeS3.puts.Load()-s3PutsBefore)
+	}
+	if peerAGets.Load()-peerAGetsBefore != 2 {
+		t.Fatalf("expected 2 LAN GETs to owner Node A, got %d", peerAGets.Load()-peerAGetsBefore)
+	}
+	if tieredB.Stats().PeerHits != 2 {
+		t.Fatalf("tieredB PeerHits = %d, want 2", tieredB.Stats().PeerHits)
+	}
+
+	// 2) Non-owner write (Put and GetOrCompute) replicates to owner RingStore and uploads to S3 ONCE (not 2x).
+	nonOwnerPutKey := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 2}
+	nonOwnerPutPayload := bytes.Repeat([]byte{0x33}, 2048)
+
+	s3PutsBefore = fakeS3.puts.Load()
+	peerAPutsBefore := peerAPuts.Load()
+	aL2WritesBefore := tieredA.Stats().L2Writes
+
+	if err := tieredB.Put(ctx, nonOwnerPutKey, nonOwnerPutPayload); err != nil {
+		t.Fatalf("tieredB.Put(nonOwnerPutKey): %v", err)
+	}
+	if err := peerB.WaitReplications(ctx); err != nil {
+		t.Fatalf("peerB.WaitReplications: %v", err)
+	}
+	if err := tieredB.WaitUploads(ctx); err != nil {
+		t.Fatalf("tieredB.WaitUploads: %v", err)
+	}
+	if err := tieredA.WaitUploads(ctx); err != nil {
+		t.Fatalf("tieredA.WaitUploads: %v", err)
+	}
+
+	if gotDelta := fakeS3.puts.Load() - s3PutsBefore; gotDelta != 1 {
+		t.Fatalf("non-owner Put S3 PUT delta = %d, want exactly 1", gotDelta)
+	}
+	if gotDelta := peerAPuts.Load() - peerAPutsBefore; gotDelta != 1 {
+		t.Fatalf("non-owner Put LAN replication PUTs to owner A = %d, want 1", gotDelta)
+	}
+	if tieredA.Stats().L2Writes != aL2WritesBefore {
+		t.Fatalf("owner Node A must not re-upload replicated segment to S3: L2Writes delta=%d", tieredA.Stats().L2Writes-aL2WritesBefore)
+	}
+	if gotOwner, err := ringA.Get(ctx, nonOwnerPutKey); err != nil || !bytes.Equal(gotOwner, nonOwnerPutPayload) {
+		t.Fatalf("owner ringA.Get(nonOwnerPutKey) = (len=%d, %v), want replicated payload", len(gotOwner), err)
+	}
+
+	// Also verify non-owner GetOrCompute on full miss uploads to S3 exactly ONCE.
+	nonOwnerComputeKey := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 3}
+	nonOwnerComputePayload := bytes.Repeat([]byte{0x44}, 2048)
+
+	s3PutsBefore = fakeS3.puts.Load()
+	peerAPutsBefore = peerAPuts.Load()
+	aL2WritesBefore = tieredA.Stats().L2Writes
+
+	var missComputeCalls atomic.Int32
+	gotComputed, err := tieredB.GetOrCompute(ctx, nonOwnerComputeKey, func(context.Context) ([]byte, error) {
+		missComputeCalls.Add(1)
+		return nonOwnerComputePayload, nil
+	})
+	if err != nil || !bytes.Equal(gotComputed, nonOwnerComputePayload) || missComputeCalls.Load() != 1 {
+		t.Fatalf("tieredB.GetOrCompute(nonOwnerComputeKey) = (len=%d, %v, calls=%d)", len(gotComputed), err, missComputeCalls.Load())
+	}
+	if err := peerB.WaitReplications(ctx); err != nil {
+		t.Fatalf("peerB.WaitReplications compute: %v", err)
+	}
+	if err := tieredB.WaitUploads(ctx); err != nil {
+		t.Fatalf("tieredB.WaitUploads compute: %v", err)
+	}
+	if err := tieredA.WaitUploads(ctx); err != nil {
+		t.Fatalf("tieredA.WaitUploads compute: %v", err)
+	}
+	if gotDelta := fakeS3.puts.Load() - s3PutsBefore; gotDelta != 1 {
+		t.Fatalf("non-owner GetOrCompute S3 PUT delta = %d, want exactly 1", gotDelta)
+	}
+	if gotDelta := peerAPuts.Load() - peerAPutsBefore; gotDelta != 1 {
+		t.Fatalf("non-owner GetOrCompute LAN replication PUTs = %d, want 1", gotDelta)
+	}
+	if tieredA.Stats().L2Writes != aL2WritesBefore {
+		t.Fatalf("owner Node A must not re-upload GetOrCompute replicated segment to S3: delta=%d", tieredA.Stats().L2Writes-aL2WritesBefore)
+	}
+	if gotOwner, err := ringA.Get(ctx, nonOwnerComputeKey); err != nil || !bytes.Equal(gotOwner, nonOwnerComputePayload) {
+		t.Fatalf("owner ringA.Get(nonOwnerComputeKey) = (len=%d, %v), want replicated payload", len(gotOwner), err)
+	}
+
+	// 3) S3 L2 hit on Get backfills local RingStore via PutLocal without redundant remote peer replication.
+	// Find a second revision for assetOwnedByA that is also owned by Node A (StreamOwnerKey includes MediaRevision),
+	// seed it in S3, then clear both local RingStores so both L1 and LAN peer miss.
+	var rev2OwnedByA int32 = -1
+	for rev := int32(2); rev <= 200; rev++ {
+		probeKey := SegmentKey{AssetID: assetOwnedByA, MediaRevision: rev, ProfileHash: "1080p", Track: "video", Index: 0}
+		if peerA.OwnerURL(probeKey) == srvA.URL && peerB.OwnerURL(probeKey) == srvA.URL {
+			rev2OwnedByA = rev
+			break
+		}
+	}
+	if rev2OwnedByA < 0 {
+		t.Fatal("failed to locate a second revision owned by node A")
+	}
+	s3OnlyGetKey := SegmentKey{AssetID: assetOwnedByA, MediaRevision: rev2OwnedByA, ProfileHash: "1080p", Track: "video", Index: 0}
+	s3OnlyComputeKey := SegmentKey{AssetID: assetOwnedByA, MediaRevision: rev2OwnedByA, ProfileHash: "1080p", Track: "video", Index: 1}
+	s3OnlyGetPayload := bytes.Repeat([]byte{0x55}, 1024)
+	s3OnlyComputePayload := bytes.Repeat([]byte{0x66}, 1024)
+
+	if err := tieredA.Put(ctx, s3OnlyGetKey, s3OnlyGetPayload); err != nil {
+		t.Fatalf("seed s3OnlyGetKey: %v", err)
+	}
+	if err := tieredA.Put(ctx, s3OnlyComputeKey, s3OnlyComputePayload); err != nil {
+		t.Fatalf("seed s3OnlyComputeKey: %v", err)
+	}
+	if err := tieredA.WaitUploads(ctx); err != nil {
+		t.Fatalf("tieredA.WaitUploads seed rev %d: %v", rev2OwnedByA, err)
+	}
+	if err := ringA.DeletePrefix(ctx, assetOwnedByA, rev2OwnedByA); err != nil {
+		t.Fatalf("ringA.DeletePrefix rev %d: %v", rev2OwnedByA, err)
+	}
+	if err := ringB.DeletePrefix(ctx, assetOwnedByA, rev2OwnedByA); err != nil {
+		t.Fatalf("ringB.DeletePrefix rev %d: %v", rev2OwnedByA, err)
+	}
+
+	s3GetsBefore = fakeS3.gets.Load()
+	s3PutsBefore = fakeS3.puts.Load()
+	peerAPutsBefore = peerAPuts.Load()
+
+	gotS3Get, err := tieredB.Get(ctx, s3OnlyGetKey)
+	if err != nil || !bytes.Equal(gotS3Get, s3OnlyGetPayload) {
+		t.Fatalf("tieredB.Get(s3OnlyGetKey) = (len=%d, %v), want payload", len(gotS3Get), err)
+	}
+	if err := peerB.WaitReplications(ctx); err != nil {
+		t.Fatalf("peerB.WaitReplications s3OnlyGetKey: %v", err)
+	}
+	if fakeS3.gets.Load()-s3GetsBefore != 1 {
+		t.Fatalf("expected 1 S3 GET on cold Get, got +%d", fakeS3.gets.Load()-s3GetsBefore)
+	}
+	if fakeS3.puts.Load() != s3PutsBefore {
+		t.Fatalf("expected 0 S3 PUTs on L2 hit Get, got +%d", fakeS3.puts.Load()-s3PutsBefore)
+	}
+	if peerAPuts.Load() != peerAPutsBefore {
+		t.Fatalf("expected 0 peer PUT replications on Get L2 backfill (PutLocal), got +%d", peerAPuts.Load()-peerAPutsBefore)
+	}
+	if _, err := ringB.Get(ctx, s3OnlyGetKey); err != nil {
+		t.Fatalf("expected local ringB backfill on L2 hit Get: %v", err)
+	}
+	if _, err := ringA.Get(ctx, s3OnlyGetKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected owner ringA untouched on Get PutLocal backfill, got err=%v", err)
+	}
+
+	// 4) S3 L2 hit on GetOrCompute causes 0 compute calls and 0 S3 PUTs, while warming owner L1.
+	s3GetsBefore = fakeS3.gets.Load()
+	s3PutsBefore = fakeS3.puts.Load()
+	var s3HitComputeCalls atomic.Int32
+	gotS3Compute, err := tieredB.GetOrCompute(ctx, s3OnlyComputeKey, func(context.Context) ([]byte, error) {
+		s3HitComputeCalls.Add(1)
+		return []byte("must-not-compute"), nil
+	})
+	if err != nil || !bytes.Equal(gotS3Compute, s3OnlyComputePayload) || s3HitComputeCalls.Load() != 0 {
+		t.Fatalf("tieredB.GetOrCompute(s3OnlyComputeKey) = (len=%d, %v, calls=%d)", len(gotS3Compute), err, s3HitComputeCalls.Load())
+	}
+	if err := peerB.WaitReplications(ctx); err != nil {
+		t.Fatalf("peerB.WaitReplications s3OnlyComputeKey: %v", err)
+	}
+	if err := tieredB.WaitUploads(ctx); err != nil {
+		t.Fatalf("tieredB.WaitUploads s3OnlyComputeKey: %v", err)
+	}
+	if err := tieredA.WaitUploads(ctx); err != nil {
+		t.Fatalf("tieredA.WaitUploads s3OnlyComputeKey: %v", err)
+	}
+	if fakeS3.gets.Load()-s3GetsBefore != 1 {
+		t.Fatalf("expected 1 S3 GET on GetOrCompute L2 hit, got +%d", fakeS3.gets.Load()-s3GetsBefore)
+	}
+	if fakeS3.puts.Load() != s3PutsBefore {
+		t.Fatalf("expected 0 S3 PUTs on GetOrCompute L2 hit, got +%d", fakeS3.puts.Load()-s3PutsBefore)
+	}
+	if _, err := ringA.Get(ctx, s3OnlyComputeKey); err != nil {
+		t.Fatalf("expected owner ringA warmed after GetOrCompute L2 hit: %v", err)
+	}
+
+	// 5) DeletePrefix across 2-node cluster executes S3 list/delete ONCE (not 2x) while clearing both L1 RingStores.
+	rev1Keys := []SegmentKey{peerReadKey, peerComputeKey, nonOwnerPutKey, nonOwnerComputeKey}
+	for _, k := range rev1Keys {
+		if _, err := ringA.Get(ctx, k); err != nil {
+			t.Fatalf("pre-delete ringA missing %s: %v", k.String(), err)
+		}
+		if _, err := ringB.Get(ctx, k); err != nil {
+			t.Fatalf("pre-delete ringB missing %s: %v", k.String(), err)
+		}
+	}
+
+	listsBefore := fakeS3.lists.Load()
+	batchDeletesBefore := fakeS3.batchDeletes.Load()
+	serialDeletesBefore := fakeS3.deletes.Load()
+	peerBDeletesBefore := peerBDeletes.Load()
+
+	if err := tieredA.DeletePrefix(ctx, assetOwnedByA, 1); err != nil {
+		t.Fatalf("tieredA.DeletePrefix: %v", err)
+	}
+
+	if gotDelta := peerBDeletes.Load() - peerBDeletesBefore; gotDelta != 1 {
+		t.Fatalf("expected 1 LAN DELETE fan-out to peer B, got %d", gotDelta)
+	}
+	if gotDelta := fakeS3.lists.Load() - listsBefore; gotDelta != 1 {
+		t.Fatalf("expected exactly 1 S3 ListObjectsV2 call across 2-node DeletePrefix, got %d", gotDelta)
+	}
+	if gotDelta := fakeS3.batchDeletes.Load() - batchDeletesBefore; gotDelta != 1 {
+		t.Fatalf("expected exactly 1 S3 batch DeleteObjects call across 2-node DeletePrefix, got %d", gotDelta)
+	}
+	if fakeS3.deletes.Load() != serialDeletesBefore {
+		t.Fatalf("expected 0 serial S3 DeleteObject calls, got +%d", fakeS3.deletes.Load()-serialDeletesBefore)
+	}
+
+	for _, k := range rev1Keys {
+		if _, err := ringA.Get(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("post-delete ringA.Get(%s) = %v, want ErrNotFound", k.String(), err)
+		}
+		if _, err := ringB.Get(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("post-delete ringB.Get(%s) = %v, want ErrNotFound", k.String(), err)
+		}
+		if _, err := tieredB.Get(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("post-delete tieredB.Get(%s) = %v, want ErrNotFound", k.String(), err)
+		}
+	}
+
+	// Unrelated revision must remain intact in S3.
+	if got, err := tieredA.Get(ctx, s3OnlyGetKey); err != nil || !bytes.Equal(got, s3OnlyGetPayload) {
+		t.Fatalf("unrelated rev %d segment damaged after rev 1 DeletePrefix: len=%d err=%v", rev2OwnedByA, len(got), err)
+	}
+	_ = peerADeletes.Load()
+	_ = peerBGets.Load()
+	_ = peerBPuts.Load()
+}
+
+type closerSpyStore struct {
+	Store
+	closeCalls atomic.Int32
+	closeErr   error
+}
+
+func (c *closerSpyStore) Close() error {
+	c.closeCalls.Add(1)
+	return c.closeErr
+}
+
+func TestTieredStoreCloseClosesCloserL1(t *testing.T) {
+	_, srv := newFakeS3Server(10)
+	defer srv.Close()
+
+	ring, err := NewRingStore(1<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	wantErr := errors.New("l1 close failed")
+	spy := &closerSpyStore{Store: ring, closeErr: wantErr}
+
+	ts, err := NewTieredStore(spy, newTestS3Client(t, srv.URL), "close-test")
+	if err != nil {
+		t.Fatalf("NewTieredStore: %v", err)
+	}
+	if err := ts.Close(); !errors.Is(err, wantErr) {
+		t.Fatalf("first Close() err = %v, want %v", err, wantErr)
+	}
+	// Second Close() must be idempotent and not call l1.Close() again.
+	if err := ts.Close(); err != nil {
+		t.Fatalf("second Close() err = %v, want nil", err)
+	}
+	if spy.closeCalls.Load() != 1 {
+		t.Fatalf("l1.Close() calls = %d, want 1", spy.closeCalls.Load())
+	}
+
+	// Non-closer Store (PeerStore) must close cleanly without panic.
+	peer, err := NewPeerStore(ring, PeerConfig{SelfURL: "http://node-self:8080"})
+	if err != nil {
+		t.Fatalf("NewPeerStore: %v", err)
+	}
+	tsPeer, err := NewTieredStore(peer, newTestS3Client(t, srv.URL), "close-peer")
+	if err != nil {
+		t.Fatalf("NewTieredStore(peer): %v", err)
+	}
+	if err := tsPeer.Close(); err != nil {
+		t.Fatalf("tsPeer.Close() err = %v, want nil", err)
+	}
+}
+
 

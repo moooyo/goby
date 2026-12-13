@@ -27,6 +27,11 @@ const (
 	SearchOutboxOpReindexLibrary int16 = 4
 
 	coldRebuildCommitTimeout = 120 * time.Second
+
+	defaultSearchOutboxPruneInterval = 10 * time.Minute
+	defaultSearchOutboxRetention     = 24 * time.Hour
+	defaultSearchOutboxKeepMinRows   = 10000
+	searchOutboxPruneTimeout         = 30 * time.Second
 )
 
 // SearchOutboxCursor identifies a monotonic position in search_outbox ordered by
@@ -46,6 +51,10 @@ func (c SearchOutboxCursor) IsZero() bool {
 // After reports whether c strictly follows other in (txid, seq) order.
 func (c SearchOutboxCursor) After(other SearchOutboxCursor) bool {
 	return c.TxID > other.TxID || (c.TxID == other.TxID && c.Seq > other.Seq)
+}
+
+func cursorBehind(a, b SearchOutboxCursor) bool {
+	return a.TxID < b.TxID || (a.TxID == b.TxID && a.Seq < b.Seq)
 }
 
 // String formats the cursor as "<txid>:<seq>" for on-disk persistence.
@@ -114,6 +123,14 @@ type SearchStore interface {
 	LoadUserStatesForSummaries(ctx context.Context, userID int64, items []ItemSummary) error
 	FetchUserWatchedItemIDs(ctx context.Context, userID int64, libraryIDs []int64) ([]int64, error)
 	FetchUserFavoriteItemIDs(ctx context.Context, userID int64, libraryIDs []int64) ([]int64, error)
+}
+
+// SearchOutboxPruner is an optional interface implemented by SearchStore
+// backends that support bounded search_outbox retention pruning with a
+// persisted watermark floor.
+type SearchOutboxPruner interface {
+	SearchOutboxFloor(ctx context.Context) (SearchOutboxCursor, error)
+	PruneSearchOutbox(ctx context.Context, olderThan time.Duration, keepMinRows int) (int64, error)
 }
 
 // SetSearchEngine attaches the embedded Tantivy SearchEngine to Service.
@@ -415,9 +432,10 @@ type SearchSyncer struct {
 	eventBus bus.Bus
 	logger   *slog.Logger
 
-	debounce     time.Duration
-	batchSize    int
-	pollInterval time.Duration
+	debounce      time.Duration
+	batchSize     int
+	pollInterval  time.Duration
+	pruneInterval time.Duration
 
 	syncMu sync.Mutex // serializes CatchUp / FullRebuild executions
 
@@ -437,12 +455,14 @@ type SearchSyncer struct {
 	wg         sync.WaitGroup
 }
 
-// SearchSyncerConfig configures SearchSyncer debounce, batch size, and fallback cursor poll.
+// SearchSyncerConfig configures SearchSyncer debounce, batch size, fallback cursor poll,
+// and periodic search_outbox retention pruning.
 type SearchSyncerConfig struct {
-	Debounce     time.Duration
-	BatchSize    int
-	PollInterval time.Duration
-	Logger       *slog.Logger
+	Debounce      time.Duration
+	BatchSize     int
+	PollInterval  time.Duration
+	PruneInterval time.Duration
+	Logger        *slog.Logger
 }
 
 // NewSearchSyncer constructs a transactional search_outbox SearchSyncer.
@@ -456,6 +476,9 @@ func NewSearchSyncer(store SearchStore, engine SearchEngine, eventBus bus.Bus, c
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 30 * time.Second
 	}
+	if cfg.PruneInterval <= 0 {
+		cfg.PruneInterval = defaultSearchOutboxPruneInterval
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -468,6 +491,7 @@ func NewSearchSyncer(store SearchStore, engine SearchEngine, eventBus bus.Bus, c
 		debounce:        cfg.Debounce,
 		batchSize:       cfg.BatchSize,
 		pollInterval:    cfg.PollInterval,
+		pruneInterval:   cfg.PruneInterval,
 		deletedLibs:     make(map[int64]struct{}),
 		knownLibs:       make(map[int64]struct{}),
 		wakeCh:          make(chan struct{}, 1),
@@ -581,6 +605,34 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 		if st, stErr := sy.engine.Stats(ctx); stErr == nil && st.DocCount == 0 && !curCursor.IsZero() {
 			initialized = false
 			curCursor = SearchOutboxCursor{}
+		}
+	}
+
+	// If our saved cursor has fallen behind the pruned search_outbox floor, reset
+	// the local Tantivy index and trigger a clean full rebuild so a lagging node
+	// never misses pruned outbox entries.
+	if initialized && !curCursor.IsZero() {
+		if pruner, ok := sy.store.(SearchOutboxPruner); ok {
+			floor, floorErr := pruner.SearchOutboxFloor(ctx)
+			if floorErr != nil {
+				sy.logger.Warn("tantivy search_outbox floor check failed", "err", floorErr)
+			} else if !floor.IsZero() && cursorBehind(curCursor, floor) {
+				sy.logger.Warn(
+					"tantivy cursor behind pruned search_outbox floor; triggering full rebuild",
+					"cursor", curCursor.String(),
+					"floor", floor.String(),
+				)
+				if err := sy.engine.Reset(ctx); err != nil {
+					return applied, err
+				}
+				initialized = false
+				curCursor = SearchOutboxCursor{}
+				sy.mu.Lock()
+				sy.lastCursor = SearchOutboxCursor{}
+				sy.initialized = false
+				sy.mu.Unlock()
+				sy.persistCursor(SearchOutboxCursor{})
+			}
 		}
 	}
 
@@ -937,6 +989,14 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 		pollTicker := time.NewTicker(sy.pollInterval)
 		defer pollTicker.Stop()
 
+		pruner, hasPruner := sy.store.(SearchOutboxPruner)
+		var pruneCh <-chan time.Time
+		if hasPruner && sy.pruneInterval > 0 {
+			pruneTicker := time.NewTicker(sy.pruneInterval)
+			defer pruneTicker.Stop()
+			pruneCh = pruneTicker.C
+		}
+
 		for {
 			select {
 			case <-ctx.Done():
@@ -961,6 +1021,17 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 			case <-pollTicker.C:
 				if _, err := sy.CatchUp(ctx); err != nil && ctx.Err() == nil {
 					sy.logger.Warn("tantivy safety cursor poll failed", "err", err)
+				}
+			case <-pruneCh:
+				pruneCtx, pruneCancel := context.WithTimeout(ctx, searchOutboxPruneTimeout)
+				pruned, err := pruner.PruneSearchOutbox(pruneCtx, defaultSearchOutboxRetention, defaultSearchOutboxKeepMinRows)
+				pruneCancel()
+				if err != nil {
+					if ctx.Err() == nil {
+						sy.logger.Warn("search_outbox retention prune failed", "err", err)
+					}
+				} else if pruned > 0 {
+					sy.logger.Info("pruned search_outbox entries", "deleted", pruned)
 				}
 			}
 		}

@@ -322,6 +322,38 @@ func (r *PGRepository) UpdateUserPolicy(ctx context.Context, userID int64, updat
 	return u, nil
 }
 
+func (r *PGRepository) UpdateUserUIPrefs(ctx context.Context, userID int64, uiPrefs map[string]any, now time.Time) (User, error) {
+	if r == nil || r.pool == nil {
+		return User{}, errors.New("identity: nil pg pool")
+	}
+
+	uiPrefsJSON, err := marshalUIPrefs(uiPrefs)
+	if err != nil {
+		return User{}, err
+	}
+
+	row := r.pool.QueryRow(ctx, `
+		UPDATE users u
+		SET ui_prefs = $2, updated_at = $3
+		WHERE u.id = $1
+		RETURNING
+			u.id, u.username, u.password_hash, u.role, u.disabled,
+			u.max_parental_rating, u.blocked_tags, u.max_bitrate_bps,
+			u.max_active_sessions, u.allow_transcode, u.allow_download,
+			u.ui_prefs, u.policy_version, u.auth_gen, u.created_at, u.updated_at,
+			ARRAY(
+				SELECT g.library_id
+				FROM user_library_grants g
+				WHERE g.user_id = u.id
+				ORDER BY g.library_id
+			)`,
+		userID,
+		uiPrefsJSON,
+		now.UTC(),
+	)
+	return scanUserWithLibraries(row)
+}
+
 func (r *PGRepository) SetLibraryGrants(ctx context.Context, userID int64, libraryIDs []int64, now time.Time) (User, error) {
 	libs := normalizeLibraryIDs(libraryIDs)
 	return r.UpdateUserPolicy(ctx, userID, PolicyUpdate{AllowedLibraries: &libs}, now)

@@ -61,8 +61,9 @@ func (a *pgLibraryAdmin) ListLibraries(ctx context.Context) ([]adminapi.LibraryS
 	}
 	rows, err := a.pool.Query(ctx, `
 		SELECT l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
-		       COALESCE((SELECT COUNT(*) FROM catalog_items c WHERE c.library_id = l.id), 0)::int
+		       COALESCE((SELECT SUM(lic.item_count) FROM library_item_counts lic WHERE lic.library_id = l.id), 0)::int
 		FROM libraries l
+		WHERE l.deleted_at IS NULL
 		ORDER BY l.id ASC`)
 	if err != nil {
 		return nil, err
@@ -114,8 +115,9 @@ func (a *pgLibraryAdmin) UpdateLibrary(ctx context.Context, libraryID int64, inp
 		    default_ordering_scheme = COALESCE($3, l.default_ordering_scheme),
 		    updated_at = now()
 		WHERE l.id = $1
+		  AND l.deleted_at IS NULL
 		RETURNING l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
-		          COALESCE((SELECT COUNT(*) FROM catalog_items c WHERE c.library_id = l.id), 0)::int`,
+		          COALESCE((SELECT SUM(lic.item_count) FROM library_item_counts lic WHERE lic.library_id = l.id), 0)::int`,
 		libraryID, input.Name, input.DefaultOrderingScheme,
 	).Scan(&lib.ID, &lib.Name, &lib.Kind, &lib.StorageURI, &lib.DefaultOrderingScheme, &lib.ItemCount)
 	if err != nil {

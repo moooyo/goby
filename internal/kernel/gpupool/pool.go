@@ -20,7 +20,10 @@ import (
 )
 
 const (
-	DefaultPoolSize           = 2
+	// DefaultPoolSize aligns default warm helper capacity with concurrent
+	// interactive transcoding workloads while elastic reaping (MinWarmProcs=1)
+	// keeps idle memory bounded to a single warm process.
+	DefaultPoolSize           = 4
 	DefaultMaxJobsPerHelper   = 256
 	defaultStartupTimeout     = 10 * time.Second
 	defaultCancelTimeout      = 1 * time.Second

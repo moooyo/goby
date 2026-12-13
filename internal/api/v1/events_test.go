@@ -59,7 +59,18 @@ func (r *wsEventReader) next(t *testing.T, timeout time.Duration) apiv1.Realtime
 	select {
 	case ev := <-r.events:
 		return ev
+	default:
+	}
+	select {
+	case ev := <-r.events:
+		return ev
 	case err := <-r.closed:
+		select {
+		case ev := <-r.events:
+			r.closed <- err
+			return ev
+		default:
+		}
 		t.Fatalf("ws closed unexpectedly while waiting for event: %v", err)
 		return apiv1.RealtimeEvent{}
 	case <-time.After(timeout):
@@ -370,4 +381,113 @@ func TestEventsWebSocketRBACPlaystateAndRevocation(t *testing.T) {
 		t.Fatalf("handler.Close: %v", err)
 	}
 	bob.expectCloseStatus(t, websocket.StatusGoingAway, 2*time.Second)
+}
+
+func TestEventsWebSocketPolicyRevocationAndPreferencesRefresh(t *testing.T) {
+	env := setupTestEnv(t)
+	srv := httptest.NewServer(env.mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/events"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	aliceTok1, aliceP1, err := env.idSvc.Authenticate(ctx, "alice", "secret123", "web-1", "a1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth alice 1: %v", err)
+	}
+	aliceTok2, _, err := env.idSvc.Authenticate(ctx, "alice", "secret123", "web-2", "a2", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth alice 2: %v", err)
+	}
+	bobTok, bobP, err := env.idSvc.Authenticate(ctx, "directonly", "secret123", "web-bob", "b1", identity.DefaultProtocol, time.Hour)
+	if err != nil {
+		t.Fatalf("auth directonly: %v", err)
+	}
+
+	aliceConn1, _, err := websocket.Dial(ctx, wsURL+"?access_token="+aliceTok1, nil)
+	if err != nil {
+		t.Fatalf("dial alice 1: %v", err)
+	}
+	defer func() { _ = aliceConn1.Close(websocket.StatusNormalClosure, "") }()
+	alice1 := startEventReader(t, aliceConn1)
+
+	aliceConn2, _, err := websocket.Dial(ctx, wsURL+"?access_token="+aliceTok2, nil)
+	if err != nil {
+		t.Fatalf("dial alice 2: %v", err)
+	}
+	defer func() { _ = aliceConn2.Close(websocket.StatusNormalClosure, "") }()
+	alice2 := startEventReader(t, aliceConn2)
+
+	bobConn, _, err := websocket.Dial(ctx, wsURL+"?access_token="+bobTok, nil)
+	if err != nil {
+		t.Fatalf("dial bob: %v", err)
+	}
+	defer func() { _ = bobConn.Close(websocket.StatusNormalClosure, "") }()
+	bob := startEventReader(t, bobConn)
+
+	for name, r := range map[string]*wsEventReader{"alice1": alice1, "alice2": alice2, "bob": bob} {
+		if ev := r.next(t, 2*time.Second); ev.Type != apiv1.EventTypeConnected {
+			t.Fatalf("%s hello = %+v", name, ev)
+		}
+	}
+
+	// 1. UpdateOwnPreferences broadcasts RefreshTokenOnly=true -> MUST NOT close open WebSockets.
+	if _, err := env.idSvc.UpdateOwnPreferences(ctx, aliceP1.User.ID, map[string]any{
+		"preferred_audio_lang": "jpn",
+		"auto_skip_intro":      true,
+	}); err != nil {
+		t.Fatalf("UpdateOwnPreferences: %v", err)
+	}
+	alice1.expectNone(t, 120*time.Millisecond)
+	alice2.expectNone(t, 120*time.Millisecond)
+	bob.expectNone(t, 120*time.Millisecond)
+
+	// Confirm Alice's connections remain live and responsive via ping/pong.
+	for name, pair := range map[string]struct {
+		c *websocket.Conn
+		r *wsEventReader
+	}{
+		"alice1": {aliceConn1, alice1},
+		"alice2": {aliceConn2, alice2},
+	} {
+		if err := pair.c.Write(ctx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+			t.Fatalf("%s write ping after prefs update: %v", name, err)
+		}
+		if ev := pair.r.next(t, 2*time.Second); ev.Type != apiv1.EventTypePong {
+			t.Fatalf("%s expected pong after prefs update, got %+v", name, ev)
+		}
+	}
+
+	// 2. SetLibraryGrants broadcasts RevocationPolicy -> closes ALL of Alice's open WebSockets
+	//    with reason="policy_updated" and StatusPolicyViolation, leaving Bob untouched.
+	if _, err := env.idSvc.SetLibraryGrants(ctx, aliceP1.User.ID, []int64{1}); err != nil {
+		t.Fatalf("SetLibraryGrants: %v", err)
+	}
+	for name, r := range map[string]*wsEventReader{"alice1": alice1, "alice2": alice2} {
+		ev := r.next(t, 2*time.Second)
+		if ev.Type != apiv1.EventTypeSessionRevoked || ev.Reason != "policy_updated" {
+			t.Fatalf("%s unexpected policy revocation event: %+v", name, ev)
+		}
+		r.expectCloseStatus(t, websocket.StatusPolicyViolation, 2*time.Second)
+	}
+
+	// Bob remains connected and responsive.
+	if err := bobConn.Write(ctx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatalf("bob write ping: %v", err)
+	}
+	if ev := bob.next(t, 2*time.Second); ev.Type != apiv1.EventTypePong {
+		t.Fatalf("bob expected pong, got %+v", ev)
+	}
+
+	// 3. UpdateUserPolicy (e.g., role/download change) broadcasts RevocationPolicy -> closes Bob's WS.
+	allowDL := true
+	if _, err := env.idSvc.UpdateUserPolicy(ctx, bobP.User.ID, identity.PolicyUpdate{AllowDownload: &allowDL}); err != nil {
+		t.Fatalf("UpdateUserPolicy bob: %v", err)
+	}
+	evBob := bob.next(t, 2*time.Second)
+	if evBob.Type != apiv1.EventTypeSessionRevoked || evBob.Reason != "policy_updated" {
+		t.Fatalf("bob unexpected policy revocation event: %+v", evBob)
+	}
+	bob.expectCloseStatus(t, websocket.StatusPolicyViolation, 2*time.Second)
 }

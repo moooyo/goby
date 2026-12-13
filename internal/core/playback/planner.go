@@ -145,6 +145,11 @@ type PlanRequest struct {
 	// GridDurationMS configures the deterministic CMAF transcode grid size in
 	// milliseconds. Defaults to DefaultGridDurationMS (2000) when <= 0.
 	GridDurationMS int64
+	// ForceTranscode skips Tier 0/1/2 (Direct Play, Pure-Go Remux, and Demuxed
+	// Hybrid) and plans directly onto Tier 3 deterministic-grid transcode. Used
+	// when a client encounters an unindexable container (e.g., cue-less MKV
+	// returning HTTP 422 on Tier 1/2 init). Still honors AllowTranscode policy.
+	ForceTranscode bool
 }
 
 // RenditionRung is one discrete canonical tier on the standard ladder so
@@ -334,7 +339,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	cmafContainerOK := isCMAFIndexable(asset.Container) && isCMAFVideoCodec(video)
 
 	// Tier 0: Direct Play (container + video + audio compatible, no burn-in, not forcing CMAF).
-	if videoOK && audioOK && containerOK && !client.PreferCMAFHLS {
+	if !req.ForceTranscode && videoOK && audioOK && containerOK && !client.PreferCMAFHLS {
 		plan.Tier = TierDirectPlay
 		plan.ProfileHash = "direct"
 		if video != nil {
@@ -351,7 +356,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	}
 
 	// Tier 1: Pure-Go Zero-Transcode Remux (MPEG-TS for legacy TS-only TVs, or CMAF fMP4).
-	if client.PreferMPEGTS {
+	if !req.ForceTranscode && client.PreferMPEGTS {
 		if videoOK && audioOK && isCMAFIndexable(asset.Container) && isMPEGTSVideoCodec(video) && isMPEGTSAudioCodec(audio) {
 			plan.Tier = TierCMAFRemux
 			plan.DeliveryContainer = ContainerMPEGTS
@@ -368,7 +373,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 			}
 			return plan, nil
 		}
-	} else if videoOK && audioOK && cmafContainerOK && isCMAFAudioCodec(audio) {
+	} else if !req.ForceTranscode && videoOK && audioOK && cmafContainerOK && isCMAFAudioCodec(audio) {
 		plan.Tier = TierCMAFRemux
 		plan.DeliveryContainer = ContainerCMAF
 		plan.ProfileHash = "cmaf-remux"
@@ -426,7 +431,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 
 	// Tier 2: Demuxed Hybrid — Emby's #1 half-transcode case:
 	// Video stays 100% Pure-Go CMAF copy (zero FFmpeg), only incompatible audio transcodes.
-	if videoOK && cmafContainerOK && audio != nil && !audioOK {
+	if !req.ForceTranscode && videoOK && cmafContainerOK && audio != nil && !audioOK {
 		targetAudio := pickTargetAudioCodec(client)
 		targetCh := audio.Channels
 		if targetCh <= 0 {
