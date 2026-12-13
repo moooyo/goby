@@ -21,6 +21,7 @@ import (
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -136,19 +137,21 @@ func TestAMDGPUHardwareTranscodeAndWorkerE2E(t *testing.T) {
 		Hardware:         matrix,
 		Threads:          2,
 	}
-	err = runner.RunStream(ctx, compute.SegmentRequest{
+	err = runner.RunStreamFrames(ctx, compute.SegmentRequest{
 		SessionID: 1, AssetID: 10, MediaRevision: 1, ProfileHash: "720p-3m-vaapi",
 		Track: "muxed", SegmentIndex: 0, GridDurationMS: 4000, TotalDurationMS: 8000,
 		Mode: "window_cmaf", WindowSpec: spec720,
-	}, func(segIdx int, data []byte) error {
+	}, func(segIdx int, _ mediaframe.Header, data []byte, isFinal bool) error {
 		if segIdx == -1 {
 			initBytes = len(data)
 		} else {
-			if segCount == 0 {
+			if segCount == 0 && len(data) > 0 {
 				ttfs = time.Since(t0)
 			}
-			segCount++
 			segBytes += len(data)
+			if isFinal {
+				segCount++
+			}
 		}
 		return nil
 	})
@@ -196,18 +199,20 @@ func TestAMDGPUHardwareTranscodeAndWorkerE2E(t *testing.T) {
 			st := time.Now()
 			var cInit, cSegs int
 			var cTTFS time.Duration
-			err = runner.RunStream(ctx, compute.SegmentRequest{
+			err = runner.RunStreamFrames(ctx, compute.SegmentRequest{
 				SessionID: 2, AssetID: 20, MediaRevision: 1, ProfileHash: tc.name,
 				Track: "muxed", SegmentIndex: 0, GridDurationMS: 4000, TotalDurationMS: 6000,
 				Mode: "window_cmaf", WindowSpec: spec4K,
-			}, func(segIdx int, data []byte) error {
+			}, func(segIdx int, _ mediaframe.Header, data []byte, isFinal bool) error {
 				if segIdx == -1 {
 					cInit = len(data)
 				} else {
-					if cSegs == 0 {
+					if cSegs == 0 && len(data) > 0 {
 						cTTFS = time.Since(st)
 					}
-					cSegs++
+					if isFinal {
+						cSegs++
+					}
 				}
 				return nil
 			})
@@ -515,19 +520,23 @@ func TestAMDGPU4KHDRToneMapping(t *testing.T) {
 		var initSeg, firstSeg []byte
 		var segCount int
 		var ttfs time.Duration
-		err = runner.RunStream(ctx, compute.SegmentRequest{
+		err = runner.RunStreamFrames(ctx, compute.SegmentRequest{
 			SessionID: int64(10 + i), AssetID: int64(30 + i), MediaRevision: 1, ProfileHash: tc.name,
 			Track: "muxed", SegmentIndex: 0, GridDurationMS: 4000, TotalDurationMS: 6000,
 			Mode: "window_cmaf", WindowSpec: spec,
-		}, func(segIdx int, data []byte) error {
+		}, func(segIdx int, _ mediaframe.Header, data []byte, isFinal bool) error {
 			if segIdx == -1 {
 				initSeg = append([]byte(nil), data...)
 			} else {
 				if segCount == 0 {
-					ttfs = time.Since(st)
-					firstSeg = append([]byte(nil), data...)
+					if len(firstSeg) == 0 && len(data) > 0 {
+						ttfs = time.Since(st)
+					}
+					firstSeg = append(firstSeg, data...)
 				}
-				segCount++
+				if isFinal {
+					segCount++
+				}
 			}
 			return nil
 		})
@@ -736,8 +745,8 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 	measureTTFS := func(exec StreamExecutor, job workerwire.WindowJobHeader) (ttfs, wall time.Duration, segs int) {
 		t0 := time.Now()
 		var firstSeg bool
-		if err := exec.ExecuteWindow(ctx, job, nil, func(f workerwire.SegmentFrame) error {
-			if f.Index >= 0 && len(f.Data) > 0 {
+		if err := exec.ExecuteWindowMediaFrames(ctx, job, nil, func(hdr mediaframe.Header, payload []byte) error {
+			if hdr.Type == mediaframe.TypePart && len(payload) > 0 {
 				if !firstSeg {
 					ttfs = time.Since(t0)
 					firstSeg = true
@@ -951,15 +960,15 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 			t0 := time.Now()
 			var gotFirst bool
 			var ttfs time.Duration
-			if err := warmPool.ExecuteWindow(ctx, makeHDRJob(fmt.Sprintf("hdr10-warm-%d-s%d", i, seg), seg), nil, func(f workerwire.SegmentFrame) error {
-				if f.Index == -1 && i == 0 {
-					warmHDRInit = append([]byte(nil), f.Data...)
-				} else if f.Index >= 0 && len(f.Data) > 0 {
+			if err := warmPool.ExecuteWindowMediaFrames(ctx, makeHDRJob(fmt.Sprintf("hdr10-warm-%d-s%d", i, seg), seg), nil, func(hdr mediaframe.Header, payload []byte) error {
+				if hdr.Type == mediaframe.TypeInit && i == 0 {
+					warmHDRInit = append([]byte(nil), payload...)
+				} else if hdr.Type == mediaframe.TypePart && len(payload) > 0 {
 					if !gotFirst {
 						ttfs = time.Since(t0)
 						gotFirst = true
 						if i == 0 {
-							warmHDRSeg0 = append([]byte(nil), f.Data...)
+							warmHDRSeg0 = append([]byte(nil), payload...)
 						}
 					}
 				}
@@ -1077,15 +1086,15 @@ func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
 			t0 := time.Now()
 			var gotFirst bool
 			var ttfs time.Duration
-			if err := warmPool.ExecuteWindow(ctx, makeHDR2sJob(fmt.Sprintf("hdr10-2s-warm-%d-s%d", i, seg), seg), nil, func(f workerwire.SegmentFrame) error {
-				if f.Index == -1 && i == 0 {
-					warmHDR2sInit = append([]byte(nil), f.Data...)
-				} else if f.Index >= 0 && len(f.Data) > 0 {
+			if err := warmPool.ExecuteWindowMediaFrames(ctx, makeHDR2sJob(fmt.Sprintf("hdr10-2s-warm-%d-s%d", i, seg), seg), nil, func(hdr mediaframe.Header, payload []byte) error {
+				if hdr.Type == mediaframe.TypeInit && i == 0 {
+					warmHDR2sInit = append([]byte(nil), payload...)
+				} else if hdr.Type == mediaframe.TypePart && len(payload) > 0 {
 					if !gotFirst {
 						ttfs = time.Since(t0)
 						gotFirst = true
 						if i == 0 {
-							warmHDR2sSeg0 = append([]byte(nil), f.Data...)
+							warmHDR2sSeg0 = append([]byte(nil), payload...)
 						}
 					}
 				}

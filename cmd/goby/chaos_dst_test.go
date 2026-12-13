@@ -27,6 +27,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -106,23 +107,14 @@ type chaosProgressiveChunkRunner struct {
 	starts        atomic.Int64
 }
 
-func (r *chaosProgressiveChunkRunner) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
-	return r.RunStreamProgressive(ctx, req, func(segIndex int, chunk []byte, isFinal bool) error {
-		if segIndex == -1 {
-			return emit(-1, chunk)
-		}
-		if isFinal {
-			return emit(segIndex, chaosCanonicalSegment(req.AssetID, segIndex))
-		}
-		return nil
-	})
-}
-
-func (r *chaosProgressiveChunkRunner) RunStreamProgressive(
+func (r *chaosProgressiveChunkRunner) RunStreamFrames(
 	ctx context.Context,
 	req compute.SegmentRequest,
-	emitChunk func(segIndex int, chunk []byte, isFinal bool) error,
+	emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error,
 ) error {
+	emitChunk := func(segIndex int, chunk []byte, isFinal bool) error {
+		return emitPart(segIndex, mediaframe.Header{}, chunk, isFinal)
+	}
 	r.starts.Add(1)
 	if err := emitChunk(-1, chaosCanonicalInit(req.AssetID), true); err != nil {
 		return err
@@ -685,13 +677,14 @@ func (w *chaosWorkerNode) handle(rw http.ResponseWriter, r *http.Request) {
 	if free < 0 {
 		free = 0
 	}
-	rw.Header().Set("Content-Type", "application/octet-stream")
+	rw.Header().Set("Content-Type", mediaframe.ContentType)
 	rw.Header().Set(workerwire.HeaderWorkerFreeSlots, strconv.Itoa(free))
 	rw.WriteHeader(http.StatusOK)
 
 	flusher, _ := rw.(http.Flusher)
-	emit := func(frame workerwire.SegmentFrame) error {
-		if err := workerwire.WriteSegmentFrame(rw, frame); err != nil {
+	mw := mediaframe.NewWriter(rw)
+	emit := func(hdr mediaframe.Header, payload []byte) error {
+		if err := mw.WriteFrame(hdr, payload); err != nil {
 			return err
 		}
 		if flusher != nil {
@@ -700,12 +693,12 @@ func (w *chaosWorkerNode) handle(rw http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 
-	_ = emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init-ok:" + w.id)})
-	segIdx := int32(hdr.StartSegment)
-	_ = emit(workerwire.SegmentFrame{Index: segIdx, Flags: workerwire.FlagPartialChunk, Data: []byte("chunk0:")})
-	_ = emit(workerwire.SegmentFrame{Index: segIdx, Flags: workerwire.FlagPartialChunk, Data: []byte("chunk1:")})
-	_ = emit(workerwire.SegmentFrame{Index: segIdx, Data: []byte(fmt.Sprintf("seg-%d-final", segIdx))})
-	_ = emit(workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+	_ = emit(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("init-ok:"+w.id))
+	segIdx := uint32(hdr.StartSegment)
+	_ = emit(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR, SegIndex: segIdx, PartIndex: 0}, []byte("chunk0:"))
+	_ = emit(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo, SegIndex: segIdx, PartIndex: 1}, []byte("chunk1:"))
+	_ = emit(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagFinalPart, SegIndex: segIdx, PartIndex: 2}, []byte(fmt.Sprintf("seg-%d-final", segIdx)))
+	_ = emit(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
 	w.successes.Add(1)
 }
 
@@ -788,7 +781,7 @@ func TestChaosDST_MultiWorkerBusyDrainingAndMidStreamDeath(t *testing.T) {
 			segBuf   bytes.Buffer
 			gotFinal bool
 		)
-		err := runner.RunStreamProgressive(ctx, compute.SegmentRequest{
+		err := runner.RunStreamFrames(ctx, compute.SegmentRequest{
 			SessionID:      int64(2000 + streamID),
 			AssetID:        8001,
 			MediaRevision:  1,
@@ -808,7 +801,7 @@ func TestChaosDST_MultiWorkerBusyDrainingAndMidStreamDeath(t *testing.T) {
 				TargetBitDepth:   8,
 				VideoBitrateBPS:  2_000_000,
 			},
-		}, func(idx int, chunk []byte, isFinal bool) error {
+		}, func(idx int, _ mediaframe.Header, chunk []byte, isFinal bool) error {
 			if idx == -1 {
 				gotInit = len(chunk) > 0
 				return nil

@@ -186,9 +186,9 @@ func (r *computeRouter) nowTime() time.Time {
 // primary owner or the request already arrived via an internal compute hop.
 func (r *computeRouter) RouteOrLocal(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
 	var buf bytes.Buffer
-	_, err := r.RouteOrLocalStream(ctx, req, func(chunk []byte) error {
-		if len(chunk) > 0 {
-			_, _ = buf.Write(chunk)
+	_, err := r.RouteOrLocalMediaFrames(ctx, "", req, nil, func(_ mediaframe.Header, payload []byte) error {
+		if len(payload) > 0 {
+			_, _ = buf.Write(payload)
 		}
 		return nil
 	})
@@ -196,74 +196,6 @@ func (r *computeRouter) RouteOrLocal(ctx context.Context, req mediaplane.Transco
 		return nil, err
 	}
 	return buf.Bytes(), nil
-}
-
-// RouteOrLocalStream progressively streams a cold segment transcode from the
-// stream's consistent-hash Compute Owner (or local scheduler when this node is
-// primary owner or already executing a forwarded compute hop), backfilling local
-// L1 segcache only once the complete segment reaches clean EOF.
-func (r *computeRouter) RouteOrLocalStream(
-	ctx context.Context,
-	req mediaplane.TranscodeRequest,
-	writeChunk func([]byte) error,
-) (bool, error) {
-	if r == nil || r.ring == nil || r.auth == nil || isForwardedComputeHop(ctx) {
-		if r != nil {
-			r.localTotal.Add(1)
-		}
-		return r.adapter.streamSegmentLocal(ctx, req, writeChunk)
-	}
-
-	ownerKey := computeOwnerKey(req.Asset.AssetID, req.Asset.MediaRevision, req.ProfileHash, req.Track)
-	owners := r.ring.OwnersForKey(ownerKey, 2)
-	selfURL := r.ring.SelfURL()
-	if len(owners) == 0 || owners[0] == "" || owners[0] == selfURL {
-		r.localTotal.Add(1)
-		return r.adapter.streamSegmentLocal(ctx, req, writeChunk)
-	}
-
-	for idx, owner := range owners {
-		if owner == "" {
-			continue
-		}
-		if owner == selfURL {
-			if idx > 0 {
-				r.failoversTotal.Add(1)
-			}
-			r.localTotal.Add(1)
-			return r.adapter.streamSegmentLocal(ctx, req, writeChunk)
-		}
-
-		allowed, isProbe := r.ring.Allow(owner)
-		if !allowed {
-			continue
-		}
-
-		wroteAny, semanticErr, transportErr := r.forwardToOwnerStream(ctx, owner, isProbe, req, writeChunk)
-		if semanticErr != nil {
-			return false, semanticErr
-		}
-		if transportErr == nil {
-			r.forwardedTotal.Add(1)
-			if idx > 0 {
-				r.failoversTotal.Add(1)
-			}
-			return false, nil
-		}
-		if wroteAny || ctx.Err() != nil {
-			if ctx.Err() != nil {
-				return false, ctx.Err()
-			}
-			return false, transportErr
-		}
-	}
-
-	if ctx.Err() != nil {
-		return false, ctx.Err()
-	}
-	r.failoversTotal.Add(1)
-	r.localTotal.Add(1)
-	return r.adapter.streamSegmentLocal(ctx, req, writeChunk)
 }
 
 // RouteOrLocalMediaFrames streams a cold segment transcode with verbatim
@@ -460,40 +392,6 @@ func (r *computeRouter) handleComputeNonOK(
 		*settled = true
 		return nil, fmt.Errorf("compute router: peer %s returned HTTP %d", ownerURL, resp.StatusCode)
 	}
-}
-
-func (r *computeRouter) forwardToOwnerStream(
-	ctx context.Context,
-	ownerURL string,
-	isProbe bool,
-	req mediaplane.TranscodeRequest,
-	writeChunk func([]byte) error,
-) (wroteAny bool, semanticErr error, transportErr error) {
-	settled := false
-	defer func() {
-		if isProbe && !settled {
-			r.ring.ReleaseProbe(ownerURL)
-		}
-	}()
-
-	resp, cancel, semErr, trErr := r.sendSignedComputeRequest(ctx, ownerURL, req, "")
-	if semErr != nil {
-		return false, semErr, nil
-	}
-	if trErr != nil {
-		r.ring.RecordFailure(ownerURL)
-		settled = true
-		return false, nil, trErr
-	}
-	defer cancel()
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		semErr, trErr = r.handleComputeNonOK(ctx, ownerURL, resp, &settled)
-		return false, semErr, trErr
-	}
-
-	return r.consumeRawComputeBody(ctx, ownerURL, req, resp, &settled, writeChunk)
 }
 
 func (r *computeRouter) consumeRawComputeBody(
@@ -714,18 +612,6 @@ func isMediaFrameContentType(ct string) bool {
 	return base == mediaframe.ContentType
 }
 
-func acceptsMediaFrame(accept string) bool {
-	if strings.TrimSpace(accept) == "" {
-		return false
-	}
-	for _, part := range strings.Split(accept, ",") {
-		if isMediaFrameContentType(part) {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *computeRouter) backfillLocalCache(ctx context.Context, key segcache.SegmentKey, data []byte) {
 	if r.segments == nil || len(data) == 0 {
 		return
@@ -819,106 +705,51 @@ func (r *computeRouter) ServeInternalComputeSegment(w http.ResponseWriter, req *
 	if frameFn == nil && r.adapter != nil {
 		frameFn = r.adapter.streamSegmentFramesLocal
 	}
-	if acceptsMediaFrame(req.Header.Get("Accept")) && frameFn != nil {
-		var (
-			fw             *mediaframe.Writer
-			headersWritten bool
-			framedMode     bool
-		)
-		_, err = frameFn(execCtx, tcReq, func(hdr mediaframe.Header, chunk []byte) error {
-			if len(chunk) == 0 {
-				return nil
-			}
-			if !headersWritten {
-				if hdr.Type == mediaframe.TypePart || hdr.Type == mediaframe.TypeInit {
-					framedMode = true
-					w.Header().Set("Content-Type", mediaframe.ContentType)
-					w.Header().Set("Cache-Control", "no-store")
-					w.Header().Set("Trailer", headerComputeError)
-					w.WriteHeader(http.StatusOK)
-					fw = mediaframe.NewWriter(w)
-				} else {
-					framedMode = false
-					w.Header().Set("Content-Type", "application/octet-stream")
-					w.Header().Set("Cache-Control", "no-store")
-					w.Header().Set("Trailer", headerComputeError)
-					w.WriteHeader(http.StatusOK)
-				}
-				headersWritten = true
-			}
-			if framedMode {
-				if hdr.Type == 0 {
-					hdr.Type = mediaframe.TypePart
-				}
-				if werr := fw.WriteFrame(hdr, chunk); werr != nil {
-					return werr
-				}
-			} else {
-				if _, werr := w.Write(chunk); werr != nil {
-					return werr
-				}
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-			return nil
-		})
-		if err != nil {
-			if !headersWritten {
-				writeInternalComputeError(w, err)
-				return
-			}
-			errCode := classifyComputeTrailerError(err)
-			if framedMode && fw != nil {
-				_ = fw.WriteError(0, mediaframe.ErrorPayload{
-					Code:    errCode,
-					Message: err.Error(),
-				})
-				if flusher != nil {
-					flusher.Flush()
-				}
-			}
-			w.Header().Set(headerComputeError, errCode)
-			return
-		}
-		if framedMode && fw != nil {
-			_ = fw.WriteFrame(mediaframe.Header{
-				Type:      mediaframe.TypeEOS,
-				Flags:     mediaframe.FlagFinalPart,
-				SegIndex:  mediaframe.NoSegment,
-				PartIndex: mediaframe.NoPart,
-			}, nil)
-			if flusher != nil {
-				flusher.Flush()
-			}
-			return
-		}
-		if !headersWritten {
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.WriteHeader(http.StatusOK)
-		}
-		return
-	}
-
-	if r.adapter == nil {
+	if frameFn == nil {
 		http.Error(w, "compute adapter unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
-	headersWritten := false
-	_, err = r.adapter.StreamSegment(execCtx, tcReq, func(chunk []byte) error {
+	var (
+		fw             *mediaframe.Writer
+		headersWritten bool
+		framedMode     bool
+	)
+	localExec := func(lctx context.Context, onPart func(mediaframe.Header, []byte) error) (bool, error) {
+		return frameFn(lctx, tcReq, onPart)
+	}
+	_, err = r.RouteOrLocalMediaFrames(execCtx, "", tcReq, localExec, func(hdr mediaframe.Header, chunk []byte) error {
 		if len(chunk) == 0 {
 			return nil
 		}
 		if !headersWritten {
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Trailer", headerComputeError)
-			w.WriteHeader(http.StatusOK)
+			if hdr.Type == mediaframe.TypePart || hdr.Type == mediaframe.TypeInit {
+				framedMode = true
+				w.Header().Set("Content-Type", mediaframe.ContentType)
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Trailer", headerComputeError)
+				w.WriteHeader(http.StatusOK)
+				fw = mediaframe.NewWriter(w)
+			} else {
+				framedMode = false
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Trailer", headerComputeError)
+				w.WriteHeader(http.StatusOK)
+			}
 			headersWritten = true
 		}
-		if _, werr := w.Write(chunk); werr != nil {
-			return werr
+		if framedMode {
+			if hdr.Type == 0 {
+				hdr.Type = mediaframe.TypePart
+			}
+			if werr := fw.WriteFrame(hdr, chunk); werr != nil {
+				return werr
+			}
+		} else {
+			if _, werr := w.Write(chunk); werr != nil {
+				return werr
+			}
 		}
 		if flusher != nil {
 			flusher.Flush()
@@ -930,7 +761,29 @@ func (r *computeRouter) ServeInternalComputeSegment(w http.ResponseWriter, req *
 			writeInternalComputeError(w, err)
 			return
 		}
-		w.Header().Set(headerComputeError, classifyComputeTrailerError(err))
+		errCode := classifyComputeTrailerError(err)
+		if framedMode && fw != nil {
+			_ = fw.WriteError(0, mediaframe.ErrorPayload{
+				Code:    errCode,
+				Message: err.Error(),
+			})
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		w.Header().Set(headerComputeError, errCode)
+		return
+	}
+	if framedMode && fw != nil {
+		_ = fw.WriteFrame(mediaframe.Header{
+			Type:      mediaframe.TypeEOS,
+			Flags:     mediaframe.FlagFinalPart,
+			SegIndex:  mediaframe.NoSegment,
+			PartIndex: mediaframe.NoPart,
+		}, nil)
+		if flusher != nil {
+			flusher.Flush()
+		}
 		return
 	}
 	if !headersWritten {

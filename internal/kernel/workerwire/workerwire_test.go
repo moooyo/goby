@@ -14,7 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 )
 
-func TestAuthenticatorAndSegmentFraming(t *testing.T) {
+func TestAuthenticator(t *testing.T) {
 	auth, err := NewAuthenticator(bytes.Repeat([]byte("s"), 32))
 	if err != nil {
 		t.Fatalf("NewAuthenticator: %v", err)
@@ -32,26 +32,6 @@ func TestAuthenticatorAndSegmentFraming(t *testing.T) {
 	// Replay must fail.
 	if _, err := auth.VerifyRequest(req, "deadbeef", now.Add(6*time.Second)); !errors.Is(err, ErrReplayDetected) {
 		t.Fatalf("expected ErrReplayDetected, got %v", err)
-	}
-
-	// Frame round-trip.
-	var buf bytes.Buffer
-	if err := WriteSegmentFrame(&buf, SegmentFrame{Index: -1, Data: []byte("initmp4")}); err != nil {
-		t.Fatalf("Write init: %v", err)
-	}
-	if err := WriteSegmentFrame(&buf, SegmentFrame{Index: 0, Data: []byte("seg0m4s")}); err != nil {
-		t.Fatalf("Write seg0: %v", err)
-	}
-	f1, err := ReadSegmentFrame(&buf)
-	if err != nil || f1.Index != -1 || string(f1.Data) != "initmp4" {
-		t.Fatalf("Read f1: %+v %v", f1, err)
-	}
-	f2, err := ReadSegmentFrame(&buf)
-	if err != nil || f2.Index != 0 || string(f2.Data) != "seg0m4s" {
-		t.Fatalf("Read f2: %+v %v", f2, err)
-	}
-	if _, err := ReadSegmentFrame(&buf); !errors.Is(err, io.EOF) {
-		t.Fatalf("expected EOF, got %v", err)
 	}
 }
 
@@ -200,79 +180,6 @@ func TestParseKeyRingAndMultiEpochRotation(t *testing.T) {
 	}
 }
 
-func TestMaxFrameSize64MiB(t *testing.T) {
-	if maxFrameSize != 64<<20 {
-		t.Fatalf("maxFrameSize = %d, want %d", maxFrameSize, 64<<20)
-	}
-	// Reject payload > 64 MiB without allocating 64 MiB during read header validation.
-	hdr := []byte{0, 0, 0, 1, 0x04, 0x00, 0x00, 0x01} // index=1, length=64MiB+1
-	if _, err := ReadSegmentFrame(bytes.NewReader(hdr)); !errors.Is(err, ErrFrameTooLarge) {
-		t.Fatalf("ReadSegmentFrame(64MiB+1) = %v, want ErrFrameTooLarge", err)
-	}
-}
-
-func TestPartialChunkFrameRoundTrip(t *testing.T) {
-	var buf bytes.Buffer
-	framesIn := []SegmentFrame{
-		{Index: -1, Data: []byte("init")},
-		{Index: 3, Flags: FlagPartialChunk, Data: []byte("chunk0")},
-		{Index: 3, Flags: FlagPartialChunk | FlagMediaFrame, Data: []byte("hdr32+chunk1")},
-		{Index: 3, Flags: FlagMediaFrame, Data: []byte("hdr32+chunk2")},
-		{Index: 3, Flags: 0, Data: nil},
-	}
-	for _, f := range framesIn {
-		if err := WriteSegmentFrame(&buf, f); err != nil {
-			t.Fatalf("WriteSegmentFrame(%+v): %v", f, err)
-		}
-	}
-	for i, want := range framesIn {
-		got, err := ReadSegmentFrame(&buf)
-		if err != nil {
-			t.Fatalf("ReadSegmentFrame[%d]: %v", i, err)
-		}
-		if got.Index != want.Index || got.Flags != want.Flags || got.IsFinal() != want.IsFinal() || got.IsMediaFrame() != want.IsMediaFrame() || string(got.Data) != string(want.Data) {
-			t.Fatalf("frame[%d] = %+v, want %+v", i, got, want)
-		}
-	}
-	if _, err := ReadSegmentFrame(&buf); !errors.Is(err, io.EOF) {
-		t.Fatalf("expected EOF, got %v", err)
-	}
-}
-
-func TestTerminalControlFramesRoundTrip(t *testing.T) {
-	var buf bytes.Buffer
-	framesIn := []SegmentFrame{
-		{Index: -1, Data: []byte("init")},
-		{Index: 0, Flags: 0, Data: []byte("seg0")},
-		{Index: -1, Flags: FlagStreamEndOK},
-		{Index: -1, Flags: FlagStreamError, Data: []byte("ffmpeg exited with code 1")},
-	}
-	for _, f := range framesIn {
-		if err := WriteSegmentFrame(&buf, f); err != nil {
-			t.Fatalf("WriteSegmentFrame(%+v): %v", f, err)
-		}
-	}
-
-	for i, want := range framesIn {
-		got, err := ReadSegmentFrame(&buf)
-		if err != nil {
-			t.Fatalf("ReadSegmentFrame[%d]: %v", i, err)
-		}
-		if got.Index != want.Index || got.Flags != want.Flags || string(got.Data) != string(want.Data) {
-			t.Fatalf("frame[%d] = %+v, want %+v", i, got, want)
-		}
-		if got.IsStreamEndOK() != (want.Flags&FlagStreamEndOK != 0) {
-			t.Fatalf("frame[%d].IsStreamEndOK() = %v", i, got.IsStreamEndOK())
-		}
-		if got.IsStreamError() != (want.Flags&FlagStreamError != 0) {
-			t.Fatalf("frame[%d].IsStreamError() = %v", i, got.IsStreamError())
-		}
-	}
-	if _, err := ReadSegmentFrame(&buf); !errors.Is(err, io.EOF) {
-		t.Fatalf("expected EOF, got %v", err)
-	}
-}
-
 func TestVerifyRequestHeadersAndBoundedNonceEviction(t *testing.T) {
 	auth, err := NewAuthenticator(bytes.Repeat([]byte("k"), 32))
 	if err != nil {
@@ -343,12 +250,7 @@ func TestBurnSubtitlePreambleFraming(t *testing.T) {
 	}
 
 	var wire bytes.Buffer
-	if err := WriteBurnSubtitlePreamble(&wire, subPayload); err != nil {
-		t.Fatalf("WriteBurnSubtitlePreamble: %v", err)
-	}
-	if !bytes.Equal(wire.Bytes(), encoded) {
-		t.Fatal("WriteBurnSubtitlePreamble output differs from EncodeBurnSubtitlePreamble")
-	}
+	wire.Write(encoded)
 	wire.Write(demuxTail)
 
 	gotSub, err := ReadBurnSubtitlePreamble(&wire)

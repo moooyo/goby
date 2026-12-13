@@ -15,6 +15,11 @@ export function isPgsCodec(codec: string | undefined): boolean {
   return c === 'pgs' || c === 'pgssub' || c === 'hdmv_pgs_subtitle' || c === 'sup';
 }
 
+export function isVobSubCodec(codec: string | undefined): boolean {
+  const c = (codec ?? '').trim().toLowerCase();
+  return c === 'vobsub' || c === 'dvdsub' || c === 'dvd_subtitle';
+}
+
 export function srtToWebVtt(raw: string): string {
   const withoutBom = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
   const normalized = withoutBom.replace(/\r\n?/g, '\n').trim();

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -19,10 +20,10 @@ func TestPrecomputedIndexBlobColdStartZeroStorageReads(t *testing.T) {
 	ctx := context.Background()
 	mp4Bytes := buildSyntheticAVMP4()
 
-	// Precompute goby.idx.v1 with embedded prebuilt init.mp4 segments.
-	origIdx, err := cmaf.IndexMultiAudio(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
+	// Precompute goby.idx.v2 with embedded prebuilt init.mp4 segments.
+	origIdx, err := cmaftest.BuildIndex(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
 	if err != nil {
-		t.Fatalf("IndexMultiAudio: %v", err)
+		t.Fatalf("BuildIndex: %v", err)
 	}
 	wantVInit, err := origIdx.BuildVideoInitSegment()
 	if err != nil {
@@ -32,7 +33,7 @@ func TestPrecomputedIndexBlobColdStartZeroStorageReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildAudioInitSegment: %v", err)
 	}
-	idxBlobBytes, err := cmaf.MarshalMultiAudioIndex(origIdx, 1735689600_000000000, cmaf.IndexEncodeOptions{
+	idxBlobBytes, err := cmaftest.MarshalMultiAudioIndex(origIdx, 1735689600_000000000, cmaftest.IndexEncodeOptions{
 		IncludePrebuiltInits: true,
 	})
 	if err != nil {

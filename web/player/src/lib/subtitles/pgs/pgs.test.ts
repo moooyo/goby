@@ -12,8 +12,9 @@ import {
   PGS_SEG_PDS,
   PGS_SEG_WDS,
 } from './parser.ts';
-import { computeVideoContentRect } from './renderer.ts';
+import { computeVideoContentRect, findDecodedPgsCueAtTime, PgsCanvasRenderer } from './renderer.ts';
 import { decodePgsRle, ycbcrToRgba } from './rle.ts';
+import { decodePgsBufferToTrack } from './worker.ts';
 
 function buildSegment(segType: number, pts: number, payload: Uint8Array, dts = 0): Uint8Array {
   const out = new Uint8Array(13 + payload.length);
@@ -582,4 +583,130 @@ test('computeVideoContentRect handles letterboxing, pillarboxing, and canvas off
   assert.equal(pillarbox.height, 1080);
   assert.equal(pillarbox.x, 250);
   assert.equal(pillarbox.y, 20);
+});
+
+test('PgsCanvasRenderer streams chunked windows on demand and prefetches next window', async () => {
+  const pts0 = 2 * PGS_CLOCK_HZ;
+  const supWin0 = concatBytes(
+    buildSegment(
+      PGS_SEG_PCS,
+      pts0,
+      buildPcsPayload({
+        videoWidth: 1920,
+        videoHeight: 1080,
+        compositionState: 0x80,
+        paletteUpdateFlag: 0,
+        paletteId: 0,
+        objects: [{ objectId: 1, windowId: 0, x: 10, y: 20 }],
+      }),
+    ),
+    buildSegment(PGS_SEG_PDS, pts0, buildPdsPayload(0, 0, [[1, 235, 128, 128, 255]])),
+    buildSegment(
+      PGS_SEG_ODS,
+      pts0,
+      buildOdsFirstPayload({
+        objectId: 1,
+        version: 0,
+        seqFlag: 0xc0,
+        totalRleLen: 3,
+        width: 1,
+        height: 1,
+        rleChunk: new Uint8Array([1, 0, 0]),
+      }),
+    ),
+    buildSegment(PGS_SEG_END, pts0, new Uint8Array(0)),
+  );
+
+  // Also verify decodePgsBufferToTrack produces RGBA fallback cleanly in Node.
+  const win0Buf = new Uint8Array(supWin0).buffer;
+  const decoded = await decodePgsBufferToTrack(win0Buf.slice(0));
+  assert.equal(decoded.cues.length, 1);
+  assert.equal(findDecodedPgsCueAtTime(decoded, 2.5).index, 0);
+  assert.deepEqual(Array.from(decoded.cues[0]!.objects[0]!.rgba!), [255, 255, 255, 255]);
+
+  const requestedUrls: string[] = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = String(input);
+    requestedUrls.push(u);
+    if (u.endsWith('manifest.json')) {
+      return new Response(
+        JSON.stringify({
+          version: 1,
+          window_ms: 60_000,
+          duration_ms: 180_000,
+          total_bytes: supWin0.byteLength * 2,
+          windows: [
+            { index: 0, start_ms: 0, end_ms: 60_000, byte_offset: 0, byte_length: supWin0.byteLength, cue_count: 1 },
+            { index: 1, start_ms: 60_000, end_ms: 120_000, byte_offset: 0, byte_length: supWin0.byteLength, cue_count: 1 },
+            { index: 3, start_ms: 180_000, end_ms: 240_000, byte_offset: 0, byte_length: supWin0.byteLength, cue_count: 1 },
+          ],
+          window_url_template: '/media/v1/assets/1/sub/2/pgs/{window}.sup?ticket=t',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(win0Buf.slice(0), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const listeners = new Map<string, Set<() => void>>();
+    const video = {
+      currentTime: 2.5,
+      paused: true,
+      ended: false,
+      clientWidth: 1920,
+      clientHeight: 1080,
+      videoWidth: 1920,
+      videoHeight: 1080,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+      addEventListener: (ev: string, fn: () => void) => {
+        if (!listeners.has(ev)) listeners.set(ev, new Set());
+        listeners.get(ev)!.add(fn);
+      },
+      removeEventListener: (ev: string, fn: () => void) => {
+        listeners.get(ev)?.delete(fn);
+      },
+    } as unknown as HTMLVideoElement;
+
+    const fakeCtx = {
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: 'high',
+      clearRect: () => {},
+      drawImage: () => {},
+      save: () => {},
+      restore: () => {},
+      beginPath: () => {},
+      rect: () => {},
+      clip: () => {},
+    } as unknown as CanvasRenderingContext2D;
+
+    const canvas = {
+      width: 0,
+      height: 0,
+      style: { pointerEvents: '' },
+      getContext: () => fakeCtx,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+    } as unknown as HTMLCanvasElement;
+
+    const renderer = new PgsCanvasRenderer({
+      video,
+      canvas,
+      url: '/media/v1/blobs/full.sup?ticket=t',
+      manifestUrl: '/media/v1/assets/1/sub/2/pgs/manifest.json',
+      resolveWindowUrl: (raw) => `https://goby.local${raw}`,
+    });
+
+    await renderer.load();
+    // Should fetch manifest + window 0 + prefetch window 1, NOT window 3 or full.sup!
+    assert.ok(requestedUrls.includes('/media/v1/assets/1/sub/2/pgs/manifest.json'));
+    assert.ok(requestedUrls.some((u) => u.includes('/pgs/0.sup')));
+    assert.ok(requestedUrls.some((u) => u.includes('/pgs/1.sup')));
+    assert.ok(!requestedUrls.some((u) => u.includes('/pgs/3.sup')));
+    assert.ok(!requestedUrls.some((u) => u.includes('full.sup')));
+
+    renderer.dispose();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

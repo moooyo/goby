@@ -254,6 +254,7 @@ export interface ClientCapability {
   supports_10bit?: boolean;
   client_ass?: boolean;
   client_pgs?: boolean;
+  client_vobsub?: boolean;
   client_vtt?: boolean;
   prefer_cmaf_hls?: boolean;
 }
@@ -306,6 +307,7 @@ export interface SubtitleTrackDTO {
   is_external: boolean;
   blob_key?: string;
   url?: string;
+  manifest_url?: string;
   font_urls?: string[];
 }
 

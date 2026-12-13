@@ -9,80 +9,22 @@ import (
 )
 
 const (
-	mkvIDHeader              = 0x1A45DFA3
-	mkvIDDocType             = 0x4282
-	mkvIDSegment             = 0x18538067
-	mkvIDSeekHead            = 0x114D9B74
-	mkvIDSeek                = 0x4DBB
-	mkvIDSeekID              = 0x53AB
-	mkvIDSeekPosition        = 0x53AC
-	mkvIDInfo                = 0x1549A966
-	mkvIDTimestampScale      = 0x2AD7B1
-	mkvIDDuration            = 0x4489
-	mkvIDTracks              = 0x1654AE6B
-	mkvIDTrackEntry          = 0xAE
-	mkvIDTrackNumber         = 0xD7
-	mkvIDTrackType           = 0x83
-	mkvIDFlagDefault         = 0x88
-	mkvIDFlagForced          = 0x55AA
-	mkvIDDefaultDuration     = 0x23E383
-	mkvIDTrackName           = 0x536E
-	mkvIDLanguage            = 0x22B59C
-	mkvIDLanguageBCP47       = 0x22B59D
-	mkvIDCodecID             = 0x86
-	mkvIDCodecPrivate        = 0x63A2
-	mkvIDBlockAddMapping     = 0x41E4
-	mkvIDBlockAddIDType      = 0x41E7
-	mkvIDBlockAddIDExtraData = 0x41ED
-	mkvIDContentEncodings    = 0x6D80
-	mkvIDContentEncoding     = 0x6240
-	mkvIDContentEncodingType = 0x5033
-	mkvIDContentCompression  = 0x5034
-	mkvIDContentEncryption   = 0x5035
-	mkvIDVideo               = 0xE0
-	mkvIDPixelWidth          = 0xB0
-	mkvIDPixelHeight         = 0xBA
-	mkvIDColour              = 0x55B0
-	mkvIDMatrixCoeffs        = 0x55B1
-	mkvIDColorRange          = 0x55B9
-	mkvIDTransferChars       = 0x55BA
-	mkvIDPrimaries           = 0x55BB
-	mkvIDMaxCLL              = 0x55BC
-	mkvIDMaxFALL             = 0x55BD
-	mkvIDMasteringMetadata   = 0x55D0
-	mkvIDPrimaryRX           = 0x55D1
-	mkvIDPrimaryRY           = 0x55D2
-	mkvIDPrimaryGX           = 0x55D3
-	mkvIDPrimaryGY           = 0x55D4
-	mkvIDPrimaryBX           = 0x55D5
-	mkvIDPrimaryBY           = 0x55D6
-	mkvIDWhitePointX         = 0x55D7
-	mkvIDWhitePointY         = 0x55D8
-	mkvIDLuminanceMax        = 0x55D9
-	mkvIDLuminanceMin        = 0x55DA
-	mkvIDAudio               = 0xE1
-	mkvIDSamplingFreq        = 0xB5
-	mkvIDOutputSamplingFreq  = 0x78B5
-	mkvIDChannels            = 0x9F
-	mkvIDBitDepth            = 0x6264
-	mkvIDCues                = 0x1C53BB6B
-	mkvIDCuePoint            = 0xBB
-	mkvIDCueTime             = 0xB3
-	mkvIDCueTrackPositions   = 0xB7
-	mkvIDCueTrack            = 0xF7
-	mkvIDCueClusterPosition  = 0xF1
-	mkvIDCluster             = 0x1F43B675
-	mkvIDClusterTimestamp    = 0xE7
-	mkvIDSimpleBlock         = 0xA3
-	mkvIDBlockGroup          = 0xA0
-	mkvIDBlock               = 0xA1
-	mkvIDBlockDuration       = 0x9B
-	mkvIDReferenceBlock      = 0xFB
-	mkvIDChapters            = 0x1043A770
-	mkvIDAttachments         = 0x1941A469
-	mkvIDTags                = 0x1254C367
-	mkvIDVoid                = 0xEC
-	mkvIDCRC32               = 0xBF
+	mkvIDSeekHead         = 0x114D9B74
+	mkvIDInfo             = 0x1549A966
+	mkvIDTracks           = 0x1654AE6B
+	mkvIDCues             = 0x1C53BB6B
+	mkvIDCluster          = 0x1F43B675
+	mkvIDClusterTimestamp = 0xE7
+	mkvIDSimpleBlock      = 0xA3
+	mkvIDBlockGroup       = 0xA0
+	mkvIDBlock            = 0xA1
+	mkvIDBlockDuration    = 0x9B
+	mkvIDReferenceBlock   = 0xFB
+	mkvIDChapters         = 0x1043A770
+	mkvIDAttachments      = 0x1941A469
+	mkvIDTags             = 0x1254C367
+	mkvIDVoid             = 0xEC
+	mkvIDCRC32            = 0xBF
 )
 
 // MKVLacingMode identifies the Matroska block lacing mode (RFC 9559 Section 10.3).
@@ -112,13 +54,12 @@ type mkvCueEntry struct {
 }
 
 type mkvTrackInfo struct {
-	cfg             TrackConfig
-	trackNumber     uint64
-	defaultDurNs    uint64
-	needFrameConfig bool // true for A_AC3 / A_EAC3 without CodecPrivate
-	codecID         string
-	title           string
-	cmafMuxable     bool
+	cfg          TrackConfig
+	trackNumber  uint64
+	defaultDurNs uint64
+	codecID      string
+	title        string
+	cmafMuxable  bool
 }
 
 // DecodeMKVBlock decodes an MKV SimpleBlock (0xA3) or Block (0xA1) payload,
@@ -1105,10 +1046,6 @@ func mkvTimeToMS(mkvTime int64, timestampScale uint64) int64 {
 	return RescaleInt64(mkvTime, int64(timestampScale), 1_000_000)
 }
 
-func mkvTimeToTimescale(mkvTime int64, timestampScale uint64, timescale int64) int64 {
-	return RescaleInt64(mkvTime*int64(timestampScale), timescale, 1_000_000_000)
-}
-
 func readEBMLHeader(data []byte, pos int) (id uint32, size int64, hdrLen int, unknown bool, ok bool) {
 	id, idLen, ok := readEBMLID(data, pos)
 	if !ok {
@@ -1135,50 +1072,6 @@ func readEBMLHeaderAt(r io.ReaderAt, limit int64, window []byte, offset int64) (
 		return 0, 0, 0, false, false
 	}
 	return readEBMLHeader(tmp[:n], 0)
-}
-
-func readWindowOrReader(r io.ReaderAt, window []byte, offset, size, maxCap int64) ([]byte, bool) {
-	if size < 0 || size > maxCap {
-		return nil, false
-	}
-	if len(window) > 0 && offset >= 0 && offset+size <= int64(len(window)) {
-		return window[offset : offset+size], true
-	}
-	out := make([]byte, size)
-	if _, err := readFullAt(r, out, offset); err != nil {
-		return nil, false
-	}
-	return out, true
-}
-
-func readEBMLElementPayloadAt(r io.ReaderAt, limit, offset int64, expectedID uint32, maxCap int64) ([]byte, error) {
-	if offset < 0 || offset >= limit {
-		return nil, ErrFallback{Reason: "mkv_seek_out_of_range"}
-	}
-	var tmp [16]byte
-	rem := min(limit-offset, int64(len(tmp)))
-	n, err := r.ReadAt(tmp[:rem], offset)
-	if err != nil && n < 2 {
-		return nil, ErrFallback{Reason: "mkv_seek_read_failed"}
-	}
-	id, size, hdrLen, unknown, ok := readEBMLHeader(tmp[:n], 0)
-	if !ok || id != expectedID || unknown || size < 0 {
-		return nil, ErrFallback{Reason: "mkv_seek_mismatch"}
-	}
-	if size > maxCap {
-		if expectedID == mkvIDCues {
-			return nil, ErrFallback{Reason: "mkv_cues_too_large"}
-		}
-		return nil, ErrFallback{Reason: "mkv_element_too_large"}
-	}
-	if offset+int64(hdrLen)+size > limit {
-		return nil, ErrFallback{Reason: "mkv_seek_truncated"}
-	}
-	out := make([]byte, size)
-	if _, err := readFullAt(r, out, offset+int64(hdrLen)); err != nil {
-		return nil, ErrFallback{Reason: "mkv_seek_read_failed"}
-	}
-	return out, nil
 }
 
 func readEBMLID(data []byte, pos int) (id uint32, length int, ok bool) {
@@ -1261,19 +1154,6 @@ func ebmlUint(data []byte) (uint64, bool) {
 		v = (v << 8) | uint64(b)
 	}
 	return v, true
-}
-
-func ebmlFloat(data []byte) (float64, bool) {
-	switch len(data) {
-	case 0:
-		return 0, true
-	case 4:
-		return float64(math.Float32frombits(binary.BigEndian.Uint32(data))), true
-	case 8:
-		return math.Float64frombits(binary.BigEndian.Uint64(data)), true
-	default:
-		return 0, false
-	}
 }
 
 func readEBMLHeaderFromBufio(br *bufio.Reader) (id uint32, size int64, hdrLen int, unknown bool, ok bool) {

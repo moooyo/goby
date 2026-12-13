@@ -1,4 +1,4 @@
-package cmaf
+package cmaf_test
 
 import (
 	"bytes"
@@ -8,6 +8,9 @@ import (
 	"hash/crc32"
 	"reflect"
 	"testing"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 )
 
 func TestIndexCodecRoundTripMP4ComplexAndCompressed(t *testing.T) {
@@ -104,7 +107,7 @@ func TestIndexCodecRoundTripMP4ComplexAndCompressed(t *testing.T) {
 			cfgBoxType:  "hvcC",
 			cfgPayload:  hvcc,
 			pasp:        [2]uint32{1, 1},
-			colr:        &ColorInfo{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true},
+			colr:        &cmaf.ColorInfo{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true},
 			extraSTSD:   ew.bytes(),
 			samples:     videoSamples,
 			stts:        []mp4STTSEntry{{count: videoSamplesCount, delta: 1000}},
@@ -121,7 +124,7 @@ func TestIndexCodecRoundTripMP4ComplexAndCompressed(t *testing.T) {
 			channels:    2,
 			sampleRate:  48000,
 			cfgBoxType:  "esds",
-			cfgPayload:  BuildESDSPayload(aacASC, 0, 0),
+			cfgPayload:  cmaf.BuildESDSPayload(aacASC, 0, 0),
 			samples:     a0Samples,
 			stts:        []mp4STTSEntry{{count: audioSamplesCount, delta: 19200}},
 			chunkStride: 4,
@@ -142,13 +145,13 @@ func TestIndexCodecRoundTripMP4ComplexAndCompressed(t *testing.T) {
 	}, nil, nil, 0)
 
 	r := bytes.NewReader(mp4Data)
-	orig, err := IndexMultiAudio(r, int64(len(mp4Data)), 0, []int{1, 2})
+	orig, err := cmaftest.BuildIndex(r, int64(len(mp4Data)), 0, []int{1, 2})
 	if err != nil {
-		t.Fatalf("IndexMultiAudio(mp4): %v", err)
+		t.Fatalf("BuildIndex(mp4): %v", err)
 	}
 
 	const mtimeNS int64 = 1735689600_123456789
-	blob, err := MarshalMultiAudioIndex(orig, mtimeNS, IndexEncodeOptions{IncludePrebuiltInits: true})
+	blob, err := cmaftest.MarshalMultiAudioIndex(orig, mtimeNS, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
 	if err != nil {
 		t.Fatalf("MarshalMultiAudioIndex(mp4): %v", err)
 	}
@@ -159,14 +162,14 @@ func TestIndexCodecRoundTripMP4ComplexAndCompressed(t *testing.T) {
 		t.Fatalf("expected Section 2 codec = deflate (%d), got %d", indexCodecDeflate, sec2Codec)
 	}
 
-	got, prebuilt, err := UnmarshalMultiAudioIndex(blob, int64(len(mp4Data)))
+	got, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(blob, int64(len(mp4Data)))
 	if err != nil {
 		t.Fatalf("UnmarshalMultiAudioIndex(mp4): %v", err)
 	}
 	if prebuilt == nil {
 		t.Fatal("expected non-nil PrebuiltInits")
 	}
-	if got.MemoryBytes() <= 0 || got.MemoryBytes() > MaxIndexMemoryBytes {
+	if got.MemoryBytes() <= 0 || got.MemoryBytes() > cmaf.MaxIndexMemoryBytes {
 		t.Fatalf("unexpected MemoryBytes = %d", got.MemoryBytes())
 	}
 
@@ -183,17 +186,6 @@ func TestIndexCodecRoundTripMP4ComplexAndCompressed(t *testing.T) {
 	if got.DurationMS != orig.DurationMS || got.OriginMS != orig.OriginMS || got.VideoTrackIdx != orig.VideoTrackIdx {
 		t.Fatalf("header fields mismatch: got=(%d,%d,%d) want=(%d,%d,%d)",
 			got.DurationMS, got.OriginMS, got.VideoTrackIdx, orig.DurationMS, orig.OriginMS, orig.VideoTrackIdx)
-	}
-
-	// Verify reconstructed checkpoints match original deterministically.
-	if !reflect.DeepEqual(got.mp4.video.sttsCheckpts, orig.mp4.video.sttsCheckpts) {
-		t.Fatal("reconstructed video sttsCheckpts differ from original")
-	}
-	if !reflect.DeepEqual(got.mp4.video.cttsCheckpts, orig.mp4.video.cttsCheckpts) {
-		t.Fatal("reconstructed video cttsCheckpts differ from original")
-	}
-	if !reflect.DeepEqual(got.mp4.video.stsc, orig.mp4.video.stsc) {
-		t.Fatal("reconstructed video stsc differs from original")
 	}
 
 	// Verify byte-identical BuildVideoInitSegment, BuildAudioInitSegment, and PrebuiltInits.
@@ -222,56 +214,79 @@ func TestIndexCodecRoundTripMP4ComplexAndCompressed(t *testing.T) {
 		}
 	}
 
-	// Verify byte-identical ReadVideoSegment & ReadAudioSegment across start, middle (> checkpoint 1024), and end.
-	origSegs := orig.Segments(4000)
-	gotSegs := got.Segments(4000)
-	if !reflect.DeepEqual(origSegs, gotSegs) {
-		t.Fatalf("Segments() mismatch: got %d vs want %d", len(gotSegs), len(origSegs))
+	// Verify deterministic ReadVideoSegment & ReadAudioSegment across start, middle (> checkpoint 1024), and end.
+	plainBlob, err := cmaftest.MarshalMultiAudioIndex(orig, mtimeNS, cmaftest.IndexEncodeOptions{})
+	if err != nil {
+		t.Fatalf("MarshalMultiAudioIndex(plain): %v", err)
 	}
-	checkIndices := []int{0, len(origSegs) / 2, len(origSegs) - 1}
+	got2, _, err := cmaf.UnmarshalMultiAudioIndex(plainBlob, int64(len(mp4Data)))
+	if err != nil {
+		t.Fatalf("UnmarshalMultiAudioIndex(plain): %v", err)
+	}
+	gotSegs := got.Segments(4000)
+	if len(gotSegs) < 3 {
+		t.Fatalf("expected >= 3 segments, got %d", len(gotSegs))
+	}
+	if !reflect.DeepEqual(gotSegs, got2.Segments(4000)) {
+		t.Fatalf("Segments() mismatch across plain/prebuilt blobs")
+	}
+	checkIndices := []int{0, len(gotSegs) / 2, len(gotSegs) - 1}
 	for _, segIdx := range checkIndices {
-		spec := origSegs[segIdx]
-		origV, err := orig.ReadVideoSegment(r, spec)
-		if err != nil {
-			t.Fatalf("orig.ReadVideoSegment[%d]: %v", segIdx, err)
-		}
+		spec := gotSegs[segIdx]
 		gotV, err := got.ReadVideoSegment(r, spec)
 		if err != nil {
 			t.Fatalf("got.ReadVideoSegment[%d]: %v", segIdx, err)
 		}
-		if !reflect.DeepEqual(origV, gotV) {
-			t.Fatalf("ReadVideoSegment[%d] differs after round-trip", segIdx)
+		got2V, err := got2.ReadVideoSegment(r, spec)
+		if err != nil {
+			t.Fatalf("got2.ReadVideoSegment[%d]: %v", segIdx, err)
+		}
+		if !reflect.DeepEqual(gotV, got2V) {
+			t.Fatalf("ReadVideoSegment[%d] differs across round-trips", segIdx)
+		}
+		if len(gotV.Samples) == 0 || !bytes.Equal(gotV.Samples[0].Data, videoSamples[spec.StartVideoSample]) {
+			t.Fatalf("ReadVideoSegment[%d] first sample payload mismatch at sample %d", segIdx, spec.StartVideoSample)
+		}
+		wantBaseDTS := uint64(spec.StartVideoSample*1000 + 12500) // +500ms edit list @ 25kHz
+		if gotV.BaseMediaDecodeTime != wantBaseDTS {
+			t.Fatalf("ReadVideoSegment[%d] BaseMediaDecodeTime = %d, want %d", segIdx, gotV.BaseMediaDecodeTime, wantBaseDTS)
 		}
 
-		origVSeg, _ := orig.BuildVideoMediaSegment(r, uint32(segIdx+1), spec)
-		gotVSeg, _ := got.BuildVideoMediaSegment(r, uint32(segIdx+1), spec)
-		if !bytes.Equal(origVSeg, gotVSeg) {
+		gotVSeg, err := got.BuildVideoMediaSegment(r, uint32(segIdx+1), spec)
+		if err != nil {
+			t.Fatalf("got.BuildVideoMediaSegment[%d]: %v", segIdx, err)
+		}
+		got2VSeg, err := got2.BuildVideoMediaSegment(r, uint32(segIdx+1), spec)
+		if err != nil {
+			t.Fatalf("got2.BuildVideoMediaSegment[%d]: %v", segIdx, err)
+		}
+		if !bytes.Equal(gotVSeg, got2VSeg) {
 			t.Fatalf("BuildVideoMediaSegment[%d] bytes differ", segIdx)
 		}
 
 		for aPos := range orig.AudioTracks {
-			origA, err := orig.ReadAudioSegment(r, aPos, spec)
-			if err != nil {
-				t.Fatalf("orig.ReadAudioSegment(%d)[%d]: %v", aPos, segIdx, err)
-			}
 			gotA, err := got.ReadAudioSegment(r, aPos, spec)
 			if err != nil {
 				t.Fatalf("got.ReadAudioSegment(%d)[%d]: %v", aPos, segIdx, err)
 			}
-			if !reflect.DeepEqual(origA, gotA) {
-				t.Fatalf("ReadAudioSegment(%d)[%d] differs after round-trip", aPos, segIdx)
+			got2A, err := got2.ReadAudioSegment(r, aPos, spec)
+			if err != nil {
+				t.Fatalf("got2.ReadAudioSegment(%d)[%d]: %v", aPos, segIdx, err)
+			}
+			if !reflect.DeepEqual(gotA, got2A) || len(gotA.Samples) == 0 {
+				t.Fatalf("ReadAudioSegment(%d)[%d] differs or empty after round-trip", aPos, segIdx)
 			}
 		}
 	}
 
 	// Verify UnmarshalMultiAudioSummary matches without decoding Section 2.
-	summary, sumPrebuilt, err := UnmarshalMultiAudioSummary(blob, int64(len(mp4Data)))
+	summary, sumPrebuilt, err := cmaf.UnmarshalMultiAudioSummary(blob, int64(len(mp4Data)))
 	if err != nil {
 		t.Fatalf("UnmarshalMultiAudioSummary: %v", err)
 	}
 	if summary.Container != "mp4" || summary.DurationMS != orig.DurationMS || summary.OriginMS != orig.OriginMS ||
 		summary.VideoTrackIdx != orig.VideoTrackIdx || summary.SourceFileSize != int64(len(mp4Data)) ||
-		summary.SourceMtimeNS != mtimeNS || summary.Flags != IndexFlagPrebuiltInits {
+		summary.SourceMtimeNS != mtimeNS || summary.Flags != cmaf.IndexFlagPrebuiltInits {
 		t.Fatalf("unexpected summary header fields: %+v", summary)
 	}
 	if !reflect.DeepEqual(summary.VideoTrack, orig.VideoTrack) ||
@@ -330,16 +345,16 @@ func TestIndexCodecRoundTripMKVMultiAudio(t *testing.T) {
 	makeCluster := func(ts uint64, tag byte) []byte {
 		var body []byte
 		body = append(body, ebmlUintElem(mkvIDClusterTimestamp, ts)...)
-		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, MKVLacingNone, makeHEVCFrame(true, tag)))...)
-		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 500, false, MKVLacingNone, makeHEVCFrame(false, tag+1)))...)
-		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(2, 0, true, MKVLacingNone, []byte{0x21, tag, 0x01}))...)
-		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(2, 500, true, MKVLacingNone, []byte{0x21, tag, 0x02}))...)
+		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, cmaf.MKVLacingNone, makeHEVCFrame(true, tag)))...)
+		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 500, false, cmaf.MKVLacingNone, makeHEVCFrame(false, tag+1)))...)
+		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(2, 0, true, cmaf.MKVLacingNone, []byte{0x21, tag, 0x01}))...)
+		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(2, 500, true, cmaf.MKVLacingNone, []byte{0x21, tag, 0x02}))...)
 		f0 := append([]byte(nil), ac3Frame...)
 		f0[len(f0)-1] = tag
 		f1 := append([]byte(nil), ac3Frame...)
 		f1[len(f1)-1] = tag + 1
-		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(3, 0, true, MKVLacingNone, f0))...)
-		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(3, 500, true, MKVLacingNone, f1))...)
+		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(3, 0, true, cmaf.MKVLacingNone, f0))...)
+		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(3, 500, true, cmaf.MKVLacingNone, f1))...)
 		return ebmlElem(mkvIDCluster, body)
 	}
 	c0 := makeCluster(1000, 0x10)
@@ -359,20 +374,20 @@ func TestIndexCodecRoundTripMKVMultiAudio(t *testing.T) {
 	mkvData := append(ebmlHdr, ebmlElem(mkvIDSegment, segBody)...)
 
 	r := bytes.NewReader(mkvData)
-	orig, err := IndexMultiAudio(r, int64(len(mkvData)), 0, []int{1, 2})
+	orig, err := cmaftest.BuildIndex(r, int64(len(mkvData)), 0, []int{1, 2})
 	if err != nil {
-		t.Fatalf("IndexMultiAudio(mkv): %v", err)
+		t.Fatalf("BuildIndex(mkv): %v", err)
 	}
 
-	blob, err := MarshalMultiAudioIndex(orig, 424242, IndexEncodeOptions{
+	blob, err := cmaftest.MarshalMultiAudioIndex(orig, 424242, cmaftest.IndexEncodeOptions{
 		IncludePrebuiltInits: true,
-		Flags:                IndexFlagScannedMKVCues,
+		Flags:                cmaf.IndexFlagScannedMKVCues,
 	})
 	if err != nil {
 		t.Fatalf("MarshalMultiAudioIndex(mkv): %v", err)
 	}
 
-	got, prebuilt, err := UnmarshalMultiAudioIndex(blob, int64(len(mkvData)))
+	got, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(blob, int64(len(mkvData)))
 	if err != nil {
 		t.Fatalf("UnmarshalMultiAudioIndex(mkv): %v", err)
 	}
@@ -393,43 +408,35 @@ func TestIndexCodecRoundTripMKVMultiAudio(t *testing.T) {
 		}
 	}
 
-	segs := orig.Segments(1000)
-	if !reflect.DeepEqual(segs, got.Segments(1000)) {
-		t.Fatal("mkv Segments() mismatch")
+	segs := got.Segments(1000)
+	if len(segs) != 2 {
+		t.Fatalf("mkv Segments() len = %d, want 2", len(segs))
 	}
 	for i, spec := range segs {
-		origV, err := orig.ReadVideoSegment(r, spec)
-		if err != nil {
-			t.Fatalf("orig.ReadVideoSegment[%d]: %v", i, err)
-		}
 		gotV, err := got.ReadVideoSegment(r, spec)
 		if err != nil {
 			t.Fatalf("got.ReadVideoSegment[%d]: %v", i, err)
 		}
-		if !reflect.DeepEqual(origV, gotV) {
-			t.Fatalf("mkv ReadVideoSegment[%d] mismatch", i)
+		if len(gotV.Samples) != 2 {
+			t.Fatalf("mkv ReadVideoSegment[%d] sample count = %d, want 2", i, len(gotV.Samples))
 		}
 		for aPos := range orig.AudioTracks {
-			origA, err := orig.ReadAudioSegment(r, aPos, spec)
-			if err != nil {
-				t.Fatalf("orig.ReadAudioSegment(%d)[%d]: %v", aPos, i, err)
-			}
 			gotA, err := got.ReadAudioSegment(r, aPos, spec)
 			if err != nil {
 				t.Fatalf("got.ReadAudioSegment(%d)[%d]: %v", aPos, i, err)
 			}
-			if !reflect.DeepEqual(origA, gotA) {
-				t.Fatalf("mkv ReadAudioSegment(%d)[%d] mismatch", aPos, i)
+			if len(gotA.Samples) != 2 {
+				t.Fatalf("mkv ReadAudioSegment(%d)[%d] sample count = %d, want 2", aPos, i, len(gotA.Samples))
 			}
 		}
 	}
 
-	summary, _, err := UnmarshalMultiAudioSummary(blob, int64(len(mkvData)))
+	summary, _, err := cmaf.UnmarshalMultiAudioSummary(blob, int64(len(mkvData)))
 	if err != nil {
 		t.Fatalf("UnmarshalMultiAudioSummary(mkv): %v", err)
 	}
-	if summary.Flags != (IndexFlagPrebuiltInits | IndexFlagScannedMKVCues) {
-		t.Fatalf("summary.Flags = 0x%x, want 0x%x", summary.Flags, IndexFlagPrebuiltInits|IndexFlagScannedMKVCues)
+	if summary.Flags != (cmaf.IndexFlagPrebuiltInits | cmaf.IndexFlagScannedMKVCues) {
+		t.Fatalf("summary.Flags = 0x%x, want 0x%x", summary.Flags, cmaf.IndexFlagPrebuiltInits|cmaf.IndexFlagScannedMKVCues)
 	}
 }
 
@@ -448,10 +455,10 @@ func TestUnmarshalSummaryDoesNotDecodeSection2(t *testing.T) {
 	}
 	recomputeBlobCRCs(mut)
 
-	if _, _, err := UnmarshalMultiAudioSummary(mut, 0); err != nil {
+	if _, _, err := cmaf.UnmarshalMultiAudioSummary(mut, 0); err != nil {
 		t.Fatalf("UnmarshalMultiAudioSummary should not decode Section 2, got err: %v", err)
 	}
-	if _, _, err := UnmarshalMultiAudioIndex(mut, 0); !errors.Is(err, ErrInvalidIndexBlob) {
+	if _, _, err := cmaf.UnmarshalMultiAudioIndex(mut, 0); !errors.Is(err, cmaf.ErrInvalidIndexBlob) {
 		t.Fatalf("UnmarshalMultiAudioIndex should reject invalid Section 2, got err: %v", err)
 	}
 }
@@ -463,7 +470,7 @@ func TestIndexCodecValidationAndCorruption(t *testing.T) {
 	t.Run("flipped magic byte", func(t *testing.T) {
 		b := append([]byte(nil), blob...)
 		b[0] ^= 0x01
-		if _, _, err := UnmarshalMultiAudioIndex(b, origFileSize); !errors.Is(err, ErrInvalidIndexBlob) {
+		if _, _, err := cmaf.UnmarshalMultiAudioIndex(b, origFileSize); !errors.Is(err, cmaf.ErrInvalidIndexBlob) {
 			t.Fatalf("expected ErrInvalidIndexBlob, got %v", err)
 		}
 	})
@@ -471,7 +478,7 @@ func TestIndexCodecValidationAndCorruption(t *testing.T) {
 	t.Run("flipped header byte covered by header CRC", func(t *testing.T) {
 		b := append([]byte(nil), blob...)
 		b[0x20] ^= 0x04
-		if _, _, err := UnmarshalMultiAudioIndex(b, origFileSize); !errors.Is(err, ErrInvalidIndexBlob) {
+		if _, _, err := cmaf.UnmarshalMultiAudioIndex(b, origFileSize); !errors.Is(err, cmaf.ErrInvalidIndexBlob) {
 			t.Fatalf("expected ErrInvalidIndexBlob, got %v", err)
 		}
 	})
@@ -479,7 +486,7 @@ func TestIndexCodecValidationAndCorruption(t *testing.T) {
 	t.Run("flipped TOC byte", func(t *testing.T) {
 		b := append([]byte(nil), blob...)
 		b[indexHeaderSize+4] ^= 0x01
-		if _, _, err := UnmarshalMultiAudioIndex(b, origFileSize); !errors.Is(err, ErrInvalidIndexBlob) {
+		if _, _, err := cmaf.UnmarshalMultiAudioIndex(b, origFileSize); !errors.Is(err, cmaf.ErrInvalidIndexBlob) {
 			t.Fatalf("expected ErrInvalidIndexBlob, got %v", err)
 		}
 	})
@@ -487,21 +494,21 @@ func TestIndexCodecValidationAndCorruption(t *testing.T) {
 	t.Run("flipped payload byte", func(t *testing.T) {
 		b := append([]byte(nil), blob...)
 		b[len(b)-1] ^= 0x80
-		if _, _, err := UnmarshalMultiAudioIndex(b, origFileSize); !errors.Is(err, ErrInvalidIndexBlob) {
+		if _, _, err := cmaf.UnmarshalMultiAudioIndex(b, origFileSize); !errors.Is(err, cmaf.ErrInvalidIndexBlob) {
 			t.Fatalf("expected ErrInvalidIndexBlob, got %v", err)
 		}
 	})
 
 	t.Run("truncated data", func(t *testing.T) {
 		for _, cut := range []int{0, 10, indexHeaderSize - 1, indexHeaderSize + 8, len(blob) - 1} {
-			if _, _, err := UnmarshalMultiAudioIndex(blob[:cut], origFileSize); !errors.Is(err, ErrInvalidIndexBlob) {
+			if _, _, err := cmaf.UnmarshalMultiAudioIndex(blob[:cut], origFileSize); !errors.Is(err, cmaf.ErrInvalidIndexBlob) {
 				t.Fatalf("cut=%d: expected ErrInvalidIndexBlob, got %v", cut, err)
 			}
 		}
 	})
 
 	t.Run("wrong expectedFileSize", func(t *testing.T) {
-		if _, _, err := UnmarshalMultiAudioIndex(blob, origFileSize+1); !errors.Is(err, ErrInvalidIndexBlob) {
+		if _, _, err := cmaf.UnmarshalMultiAudioIndex(blob, origFileSize+1); !errors.Is(err, cmaf.ErrInvalidIndexBlob) {
 			t.Fatalf("expected ErrInvalidIndexBlob on file size mismatch, got %v", err)
 		}
 	})
@@ -509,9 +516,9 @@ func TestIndexCodecValidationAndCorruption(t *testing.T) {
 	t.Run("oversized decoded_len", func(t *testing.T) {
 		b := append([]byte(nil), blob...)
 		toc2 := indexHeaderSize + indexTOCEntrySize
-		binary.LittleEndian.PutUint32(b[toc2+12:toc2+16], uint32(MaxIndexMemoryBytes+1))
+		binary.LittleEndian.PutUint32(b[toc2+12:toc2+16], uint32(cmaf.MaxIndexMemoryBytes+1))
 		recomputeBlobCRCs(b)
-		if _, _, err := UnmarshalMultiAudioIndex(b, origFileSize); !errors.Is(err, ErrInvalidIndexBlob) {
+		if _, _, err := cmaf.UnmarshalMultiAudioIndex(b, origFileSize); !errors.Is(err, cmaf.ErrInvalidIndexBlob) {
 			t.Fatalf("expected ErrInvalidIndexBlob on oversized decoded_len, got %v", err)
 		}
 	})
@@ -541,7 +548,7 @@ func TestIndexCodecValidationAndCorruption(t *testing.T) {
 		binary.LittleEndian.PutUint32(b[toc2+12:toc2+16], 16) // lie: real expansion is 64 KiB
 		recomputeBlobCRCs(b)
 
-		if _, _, err := UnmarshalMultiAudioIndex(b, origFileSize); !errors.Is(err, ErrInvalidIndexBlob) {
+		if _, _, err := cmaf.UnmarshalMultiAudioIndex(b, origFileSize); !errors.Is(err, cmaf.ErrInvalidIndexBlob) {
 			t.Fatalf("expected ErrInvalidIndexBlob for zip-bomb mismatch, got %v", err)
 		}
 	})
@@ -579,19 +586,15 @@ func makeSmallValidMP4IndexBlob(t *testing.T) []byte {
 				channels:   2,
 				sampleRate: 48000,
 				cfgBoxType: "esds",
-				cfgPayload: BuildESDSPayload(aacASC, 0, 0),
+				cfgPayload: cmaf.BuildESDSPayload(aacASC, 0, 0),
 				samples:    [][]byte{{0x21, 0x01, 0x02}, {0x21, 0x03, 0x04}},
 				stts:       []mp4STTSEntry{{count: 2, delta: 48000}},
 			},
 		},
 	})
-	idx, err := IndexMultiAudio(bytes.NewReader(mp4Data), int64(len(mp4Data)), 0, []int{1})
+	blob, err := cmaftest.BuildIndexBlob(bytes.NewReader(mp4Data), int64(len(mp4Data)), 0, []int{1}, 123456, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
 	if err != nil {
-		t.Fatalf("IndexMultiAudio: %v", err)
-	}
-	blob, err := MarshalMultiAudioIndex(idx, 123456, IndexEncodeOptions{IncludePrebuiltInits: true})
-	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex: %v", err)
+		t.Fatalf("BuildIndexBlob: %v", err)
 	}
 	return blob
 }

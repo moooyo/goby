@@ -14,10 +14,12 @@ export interface SubtitleCapabilityEnv {
 export interface SubtitleCapabilities {
   readonly ass: boolean;
   readonly pgs: boolean;
+  readonly vobsub: boolean;
 }
 
 let clientAssDisabled = false;
 let clientPgsDisabled = false;
+let clientVobSubDisabled = false;
 
 function hasSufficientMemory(deviceMemory: number | undefined): boolean {
   if (deviceMemory === undefined) {
@@ -87,6 +89,14 @@ export function disableClientPGS(): void {
   clientPgsDisabled = true;
 }
 
+/**
+ * Permanently disables client-side DVD VobSub rendering for the rest of the
+ * browser session (e.g., after a decoder or canvas failure).
+ */
+export function disableClientVobSub(): void {
+  clientVobSubDisabled = true;
+}
+
 export function isClientASSDisabled(): boolean {
   return clientAssDisabled;
 }
@@ -95,18 +105,23 @@ export function isClientPGSDisabled(): boolean {
   return clientPgsDisabled;
 }
 
+export function isClientVobSubDisabled(): boolean {
+  return clientVobSubDisabled;
+}
+
 /**
  * Resets session-scoped circuit breakers (intended for unit tests).
  */
 export function resetClientSubtitleCircuitBreakers(): void {
   clientAssDisabled = false;
   clientPgsDisabled = false;
+  clientVobSubDisabled = false;
 }
 
 /**
- * Detects whether client-side ASS and PGS subtitle rendering can be used in the
- * given environment (or current runtime globals when omitted), factoring in
- * session-scoped circuit breakers.
+ * Detects whether client-side ASS, PGS, and VobSub subtitle rendering can be
+ * used in the given environment (or current runtime globals when omitted),
+ * factoring in session-scoped circuit breakers.
  */
 export function detectSubtitleCapabilities(
   env: SubtitleCapabilityEnv = probeSubtitleCapabilityEnv(),
@@ -124,7 +139,8 @@ export function detectSubtitleCapabilities(
     Boolean(env.hasCreateImageBitmap) &&
     Boolean(env.hasCanvas) &&
     memoryOk;
-  return { ass, pgs };
+  const vobsub = !clientVobSubDisabled && Boolean(env.hasCanvas) && memoryOk;
+  return { ass, pgs, vobsub };
 }
 
 export function canRenderClientASS(env?: SubtitleCapabilityEnv): boolean {
@@ -133,4 +149,8 @@ export function canRenderClientASS(env?: SubtitleCapabilityEnv): boolean {
 
 export function canRenderClientPGS(env?: SubtitleCapabilityEnv): boolean {
   return detectSubtitleCapabilities(env).pgs;
+}
+
+export function canRenderClientVobSub(env?: SubtitleCapabilityEnv): boolean {
+  return detectSubtitleCapabilities(env).vobsub;
 }

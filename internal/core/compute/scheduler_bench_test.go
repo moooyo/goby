@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
@@ -15,11 +16,11 @@ type benchStreamRunner struct {
 	hold    bool
 }
 
-func (r *benchStreamRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
-	if err := emit(-1, r.payload); err != nil {
+func (r *benchStreamRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	if err := emitPart(-1, mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, r.payload, true); err != nil {
 		return err
 	}
-	if err := emit(req.SegmentIndex, r.payload); err != nil {
+	if err := emitPart(req.SegmentIndex, mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: uint32(req.SegmentIndex)}, r.payload, true); err != nil {
 		return err
 	}
 	if r.hold {

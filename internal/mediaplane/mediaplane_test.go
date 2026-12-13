@@ -21,6 +21,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -3190,8 +3191,22 @@ func (s *stubProgressiveTranscoder) ServeProgressive(_ context.Context, _ http.R
 	return nil
 }
 
-func (s *stubProgressiveTranscoder) StreamSegment(ctx context.Context, req TranscodeRequest, writeChunk func([]byte) error) (bool, error) {
-	return s.streamFn(ctx, req, writeChunk)
+func (s *stubProgressiveTranscoder) StreamSegmentFrames(ctx context.Context, req TranscodeRequest, writePart func(mediaframe.Header, []byte) error) (bool, error) {
+	partIdx := uint16(0)
+	return s.streamFn(ctx, req, func(chunk []byte) error {
+		flags := mediaframe.FlagVideo
+		if partIdx == 0 {
+			flags |= mediaframe.FlagIDR
+		}
+		hdr := mediaframe.Header{
+			Type:      mediaframe.TypePart,
+			Flags:     flags,
+			SegIndex:  uint32(req.SegmentIndex),
+			PartIndex: partIdx,
+		}
+		partIdx++
+		return writePart(hdr, chunk)
+	})
 }
 
 func TestColdProgressiveStreamNoStoreAndAbortOnTruncation(t *testing.T) {

@@ -1098,6 +1098,39 @@ export interface V1Operations {
       404: unknown;
     };
   };
+  /** Epoch-aligned 60-second chunked streaming manifest for a Blu-ray PGS subtitle track */
+  servePGSManifest: {
+    method: 'GET';
+    path: '/media/v1/assets/{assetId}/sub/{track}/pgs/manifest.json';
+    pathParams: {
+      assetId: number;
+      track: string;
+    };
+    responses: {
+      200: unknown;
+      304: void;
+      401: unknown;
+      403: unknown;
+      404: unknown;
+    };
+  };
+  /** Self-contained Epoch-aligned Blu-ray PGS .sup byte window for sliding-window client rendering */
+  servePGSWindow: {
+    method: 'GET';
+    path: '/media/v1/assets/{assetId}/sub/{track}/pgs/{window}';
+    pathParams: {
+      assetId: number;
+      track: string;
+      window: string;
+    };
+    responses: {
+      200: unknown;
+      304: void;
+      401: unknown;
+      403: unknown;
+      404: unknown;
+    };
+  };
   /** Immutable Roku/Emby/Jellyfin BIF v0 trickplay scrub thumbnail archive for an asset */
   serveTrickplayBIF: {
     method: 'GET';
@@ -1216,6 +1249,8 @@ export interface V1Routes {
   'GET /media/v1/assets/{assetId}/sub/{track}/main.m3u8': V1Operations['serveSubtitlePlaylist'];
   'GET /media/v1/assets/{assetId}/sub/{track}/sub.vtt': V1Operations['serveSubtitleVTT'];
   'GET /media/v1/assets/{assetId}/sub/{track}/fonts/{blobKey}': V1Operations['serveSubtitleFont'];
+  'GET /media/v1/assets/{assetId}/sub/{track}/pgs/manifest.json': V1Operations['servePGSManifest'];
+  'GET /media/v1/assets/{assetId}/sub/{track}/pgs/{window}': V1Operations['servePGSWindow'];
   'GET /media/v1/assets/{assetId}/trickplay.bif': V1Operations['serveTrickplayBIF'];
   'GET /media/v1/blobs/{blobKey}': V1Operations['serveBlob'];
   'GET /media/v1/images/{blobKey}': V1Operations['serveImage'];

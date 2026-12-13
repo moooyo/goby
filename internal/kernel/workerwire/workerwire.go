@@ -32,35 +32,16 @@ const (
 	WorkerReasonDraining  = "draining"
 	WorkerReasonSlotsBusy = "slots_busy"
 
-	MaxClockSkew      = 30 * time.Second
-	maxFrameSize      = 64 << 20 // 64 MiB per CMAF segment frame
-	frameLengthMask   = uint32(0x0FFF_FFFF)
-	frameFlagsShift   = 28
-	maxFrameFlags     = uint8(0x0F)
-	minSecretLen      = 32
-	nonceShards       = 32
-	nonceShardCap     = 2048
-
-	// FlagPartialChunk marks a SegmentFrame as a non-final progressive moof+mdat
-	// chunk belonging to SegmentFrame.Index. Frames without FlagPartialChunk set
-	// mark the completion of SegmentFrame.Index (with optional trailing payload).
-	FlagPartialChunk uint8 = 1 << 0
-	// FlagStreamEndOK marks an explicit clean end-of-stream terminal control frame.
-	// Receivers treat io.EOF without FlagStreamEndOK as a truncated stream error.
-	FlagStreamEndOK uint8 = 1 << 1
-	// FlagStreamError marks an explicit mid-stream failure terminal control frame
-	// carrying an error description in SegmentFrame.Data.
-	FlagStreamError uint8 = 1 << 2
-	// FlagMediaFrame marks a SegmentFrame whose Data begins with a 32-byte
-	// big-endian mediaframe.v1 Header immediately followed by raw fMP4 payload bytes.
-	FlagMediaFrame uint8 = 1 << 3
+	MaxClockSkew  = 30 * time.Second
+	minSecretLen  = 32
+	nonceShards   = 32
+	nonceShardCap = 2048
 )
 
 var (
 	ErrUnauthorized         = errors.New("workerwire: unauthorized")
 	ErrClockSkew            = errors.New("workerwire: timestamp outside skew window")
 	ErrReplayDetected       = errors.New("workerwire: nonce replay detected")
-	ErrFrameTooLarge        = errors.New("workerwire: frame exceeds max size")
 	ErrWeakSecret           = errors.New("workerwire: shared secret must be at least 32 bytes")
 	ErrBurnSubtitleTooLarge = errors.New("workerwire: burn subtitle preamble exceeds max size")
 )
@@ -420,82 +401,6 @@ func computeSignature(secret []byte, method, path, workerID, ts, nonce, bodyHash
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// SegmentFrame is one length-prefixed CMAF init (-1) or media (>=0) segment
-// (or progressive sub-segment chunk when FlagPartialChunk is set) streamed back
-// from a remote worker.
-type SegmentFrame struct {
-	Index int32
-	Flags uint8
-	Data  []byte
-}
-
-// IsFinal reports whether this frame completes Index (either a single-frame
-// complete segment or the final chunk/marker of a progressively streamed segment).
-func (f SegmentFrame) IsFinal() bool {
-	return f.Flags&FlagPartialChunk == 0
-}
-
-// IsStreamEndOK reports whether this frame is an explicit clean end-of-stream marker.
-func (f SegmentFrame) IsStreamEndOK() bool {
-	return f.Flags&FlagStreamEndOK != 0
-}
-
-// IsStreamError reports whether this frame is an explicit mid-stream error marker.
-func (f SegmentFrame) IsStreamError() bool {
-	return f.Flags&FlagStreamError != 0
-}
-
-// IsMediaFrame reports whether SegmentFrame.Data carries a 32-byte mediaframe.v1
-// header prefix followed by raw payload bytes.
-func (f SegmentFrame) IsMediaFrame() bool {
-	return f.Flags&FlagMediaFrame != 0
-}
-
-// WriteSegmentFrame writes [4-byte signed index][4-byte flags|length][payload].
-func WriteSegmentFrame(w io.Writer, frame SegmentFrame) error {
-	if len(frame.Data) > maxFrameSize {
-		return ErrFrameTooLarge
-	}
-	if frame.Flags > maxFrameFlags {
-		return fmt.Errorf("workerwire: invalid frame flags 0x%x", frame.Flags)
-	}
-	var hdr [8]byte
-	binary.BigEndian.PutUint32(hdr[0:4], uint32(frame.Index))
-	word := (uint32(frame.Flags) << frameFlagsShift) | (uint32(len(frame.Data)) & frameLengthMask)
-	binary.BigEndian.PutUint32(hdr[4:8], word)
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	if len(frame.Data) == 0 {
-		return nil
-	}
-	_, err := w.Write(frame.Data)
-	return err
-}
-
-// ReadSegmentFrame reads the next length-prefixed SegmentFrame or returns io.EOF.
-func ReadSegmentFrame(r io.Reader) (SegmentFrame, error) {
-	var hdr [8]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return SegmentFrame{}, err
-	}
-	idx := int32(binary.BigEndian.Uint32(hdr[0:4]))
-	word := binary.BigEndian.Uint32(hdr[4:8])
-	flags := uint8(word >> frameFlagsShift)
-	length := word & frameLengthMask
-	if length > maxFrameSize {
-		return SegmentFrame{}, fmt.Errorf("%w: %d", ErrFrameTooLarge, length)
-	}
-	var buf []byte
-	if length > 0 {
-		buf = make([]byte, length)
-		if _, err := io.ReadFull(r, buf); err != nil {
-			return SegmentFrame{}, err
-		}
-	}
-	return SegmentFrame{Index: idx, Flags: flags, Data: buf}, nil
-}
-
 // EncodeBurnSubtitlePreamble encodes raw inline burn-in subtitle bytes into a
 // length-prefixed binary body preamble: [4-byte big-endian uint32 length][bytes].
 // Payloads larger than ffmpeg.MaxInlineBurnSubtitleBytes (4 MiB) are rejected.
@@ -507,24 +412,6 @@ func EncodeBurnSubtitlePreamble(data []byte) ([]byte, error) {
 	binary.BigEndian.PutUint32(out[0:4], uint32(len(data)))
 	copy(out[4:], data)
 	return out, nil
-}
-
-// WriteBurnSubtitlePreamble writes a length-prefixed inline burn-in subtitle
-// preamble [4-byte big-endian uint32 length][bytes] to w.
-func WriteBurnSubtitlePreamble(w io.Writer, data []byte) error {
-	if len(data) > ffmpeg.MaxInlineBurnSubtitleBytes {
-		return fmt.Errorf("%w: %d > %d", ErrBurnSubtitleTooLarge, len(data), ffmpeg.MaxInlineBurnSubtitleBytes)
-	}
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	if len(data) == 0 {
-		return nil
-	}
-	_, err := w.Write(data)
-	return err
 }
 
 // ReadBurnSubtitlePreamble reads a length-prefixed inline burn-in subtitle

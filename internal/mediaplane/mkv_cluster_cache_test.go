@@ -16,6 +16,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -233,11 +234,11 @@ func TestMKVClusterLRUCacheDeduplicatesVideoAudioAndSubtitleReads(t *testing.T) 
 	// Single-cluster MKV with video (H.264), AAC, TrueHD, and SRT/ASS subtitles.
 	mkvBytes := buildTestMultiTrackMKV(t, 1)
 
-	origIdx, err := cmaf.IndexMultiAudio(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, []int{1, 2})
+	origIdx, err := cmaftest.BuildIndex(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, []int{1, 2})
 	if err != nil {
-		t.Fatalf("IndexMultiAudio: %v", err)
+		t.Fatalf("BuildIndex: %v", err)
 	}
-	idxBlobBytes, err := cmaf.MarshalMultiAudioIndex(origIdx, 1000, cmaf.IndexEncodeOptions{IncludePrebuiltInits: true})
+	idxBlobBytes, err := cmaftest.MarshalMultiAudioIndex(origIdx, 1000, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
 	if err != nil {
 		t.Fatalf("MarshalMultiAudioIndex: %v", err)
 	}
@@ -588,7 +589,7 @@ func TestStreamDemuxWindowPropagatesAudioReadErrors(t *testing.T) {
 	}
 	defer func() { _ = memStore.Close() }()
 
-	idx, err := cmaf.IndexMultiAudio(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
+	idx, err := cmaftest.IndexMultiAudio(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
 	if err != nil {
 		t.Fatalf("IndexMultiAudio: %v", err)
 	}

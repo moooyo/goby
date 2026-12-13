@@ -12,6 +12,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/mpegts"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -344,7 +345,7 @@ func TestWave2PureGoMPEGTSFinalMuxingFromSharedCMAFSegcache(t *testing.T) {
 	// feed them through a stub TranscodeProvider, and verify Tier 3 transcode-ts
 	// muxes valid 188-byte MPEG-TS packets in pure Go while populating shared CMAF segcache!
 	mp4Bytes := buildMultiGOPSyntheticAVMP4(2, 4, 512, 128)
-	idx, err := cmaf.IndexMultiAudio(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
+	idx, err := cmaftest.IndexMultiAudio(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
 	if err != nil {
 		t.Fatalf("IndexMultiAudio: %v", err)
 	}

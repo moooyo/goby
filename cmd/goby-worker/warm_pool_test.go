@@ -678,29 +678,29 @@ func TestWarmPoolReusesResidentHelperPIDAcrossJobs(t *testing.T) {
 		jobID := fmt.Sprintf("reuse-job-%d", i)
 		job := makeWindowJob(jobID, inputModeDemuxStream, i*3, 3)
 
-		var frames []workerwire.SegmentFrame
-		err := pool.ExecuteWindow(ctx, job, bytes.NewReader([]byte("synthetic-demux-bytes")), func(f workerwire.SegmentFrame) error {
-			frames = append(frames, workerwire.SegmentFrame{
-				Index: f.Index,
-				Data:  append([]byte(nil), f.Data...),
+		var frames []mediaframe.Frame
+		err := pool.ExecuteWindowMediaFrames(ctx, job, bytes.NewReader([]byte("synthetic-demux-bytes")), func(hdr mediaframe.Header, payload []byte) error {
+			frames = append(frames, mediaframe.Frame{
+				Header:  hdr,
+				Payload: append([]byte(nil), payload...),
 			})
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("job %d ExecuteWindow: %v", i, err)
+			t.Fatalf("job %d ExecuteWindowMediaFrames: %v", i, err)
 		}
 		if len(frames) != 4 {
 			t.Fatalf("job %d got %d frames, want 4 (init + 3 media)", i, len(frames))
 		}
-		if frames[0].Index != -1 {
-			t.Fatalf("job %d frame[0].Index = %d, want -1", i, frames[0].Index)
+		if frames[0].Header.Type != mediaframe.TypeInit {
+			t.Fatalf("job %d frame[0].Header.Type = %d, want TypeInit", i, frames[0].Header.Type)
 		}
 		for seg := 0; seg < 3; seg++ {
-			wantIdx := int32(i*3 + seg)
-			if frames[seg+1].Index != wantIdx {
-				t.Fatalf("job %d frame[%d].Index = %d, want %d", i, seg+1, frames[seg+1].Index, wantIdx)
+			wantIdx := uint32(i*3 + seg)
+			if frames[seg+1].Header.Type != mediaframe.TypePart || frames[seg+1].Header.SegIndex != wantIdx {
+				t.Fatalf("job %d frame[%d] = %+v, want TypePart SegIndex=%d", i, seg+1, frames[seg+1].Header, wantIdx)
 			}
-			frag := parseWorkerEmittedFragment(t, frames[0].Data, frames[seg+1].Data)
+			frag := parseWorkerEmittedFragment(t, frames[0].Payload, frames[seg+1].Payload)
 			wantSeq := uint32(seg + 1)
 			if frag.Sequence != wantSeq {
 				t.Fatalf("job %d seg %d sequence = %d, want %d", i, seg, frag.Sequence, wantSeq)
@@ -762,8 +762,8 @@ func TestWarmPoolFastSeekCancelKeepsHelperWarm(t *testing.T) {
 		cancelAt     time.Time
 	)
 	job := makeWindowJob("stream-cancel-1", inputModeRangeURL, 0, 20)
-	err := pool.ExecuteWindow(jobCtx, job, nil, func(f workerwire.SegmentFrame) error {
-		if f.Index == 0 {
+	err := pool.ExecuteWindowMediaFrames(jobCtx, job, nil, func(hdr mediaframe.Header, _ []byte) error {
+		if hdr.Type == mediaframe.TypePart && hdr.SegIndex == 0 {
 			receivedSeg0 = true
 			cancelAt = time.Now()
 			jobCancel()
@@ -792,7 +792,7 @@ func TestWarmPoolFastSeekCancelKeepsHelperWarm(t *testing.T) {
 	nextCtx, nextCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer nextCancel()
 	var nextFrames int
-	err = pool.ExecuteWindow(nextCtx, makeWindowJob("after-cancel-1", inputModeRangeURL, 4, 3), nil, func(workerwire.SegmentFrame) error {
+	err = pool.ExecuteWindowMediaFrames(nextCtx, makeWindowJob("after-cancel-1", inputModeRangeURL, 4, 3), nil, func(mediaframe.Header, []byte) error {
 		nextFrames++
 		return nil
 	})
@@ -890,8 +890,8 @@ func TestWarmPoolCancelDeadlockFullStdinKillsAndRespawns(t *testing.T) {
 	execErrCh := make(chan error, 1)
 	go func() {
 		job := makeWindowJob("stall-stdin-deadlock-1", inputModeDemuxStream, 0, 10)
-		execErrCh <- pool.ExecuteWindow(jobCtx, job, reader, func(f workerwire.SegmentFrame) error {
-			if f.Index == 0 {
+		execErrCh <- pool.ExecuteWindowMediaFrames(jobCtx, job, reader, func(hdr mediaframe.Header, _ []byte) error {
+			if hdr.Type == mediaframe.TypePart && hdr.SegIndex == 0 {
 				gotSeg0Once.Do(func() { close(gotSeg0) })
 			}
 			return nil
@@ -943,7 +943,7 @@ func TestWarmPoolCancelDeadlockFullStdinKillsAndRespawns(t *testing.T) {
 	nextCtx, nextCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer nextCancel()
 	var nextFrames int
-	if err := pool.ExecuteWindow(nextCtx, makeWindowJob("post-deadlock-1", inputModeDemuxStream, 0, 3), bytes.NewReader([]byte("fresh-demux")), func(workerwire.SegmentFrame) error {
+	if err := pool.ExecuteWindowMediaFrames(nextCtx, makeWindowJob("post-deadlock-1", inputModeDemuxStream, 0, 3), bytes.NewReader([]byte("fresh-demux")), func(mediaframe.Header, []byte) error {
 		nextFrames++
 		return nil
 	}); err != nil {
@@ -978,8 +978,8 @@ func TestWarmPoolCancelDrainsStdoutFloodKeepsHelperWarm(t *testing.T) {
 	var cancelAt time.Time
 	var cancelOnce sync.Once
 	job := makeWindowJob("flood-stdout-cancel-1", inputModeDemuxStream, 0, 10)
-	err := pool.ExecuteWindow(jobCtx, job, reader, func(f workerwire.SegmentFrame) error {
-		if f.Index == 0 {
+	err := pool.ExecuteWindowMediaFrames(jobCtx, job, reader, func(hdr mediaframe.Header, _ []byte) error {
+		if hdr.Type == mediaframe.TypePart && hdr.SegIndex == 0 {
 			cancelOnce.Do(func() {
 				cancelAt = time.Now()
 				jobCancel()
@@ -1006,12 +1006,12 @@ func TestWarmPoolCancelDrainsStdoutFloodKeepsHelperWarm(t *testing.T) {
 func TestWarmPoolFallbackOnUnsupportedHelperError(t *testing.T) {
 	var fallbackCalls atomic.Int32
 	fallback := &mockStreamExecutor{
-		fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+		fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit MediaFrameEmitter) error {
 			fallbackCalls.Add(1)
-			if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("fallback-init")}); err != nil {
+			if err := emit(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("fallback-init")); err != nil {
 				return err
 			}
-			return emit(workerwire.SegmentFrame{Index: 0, Data: []byte("fallback-seg-0")})
+			return emit(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: 0}, []byte("fallback-seg-0"))
 		},
 	}
 
@@ -1024,18 +1024,18 @@ func TestWarmPoolFallbackOnUnsupportedHelperError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	var frames []workerwire.SegmentFrame
-	err := pool.ExecuteWindow(ctx, makeWindowJob("unsupported-range-1", inputModeRangeURL, 0, 2), nil, func(f workerwire.SegmentFrame) error {
-		frames = append(frames, workerwire.SegmentFrame{Index: f.Index, Data: append([]byte(nil), f.Data...)})
+	var frames []mediaframe.Frame
+	err := pool.ExecuteWindowMediaFrames(ctx, makeWindowJob("unsupported-range-1", inputModeRangeURL, 0, 2), nil, func(hdr mediaframe.Header, payload []byte) error {
+		frames = append(frames, mediaframe.Frame{Header: hdr, Payload: append([]byte(nil), payload...)})
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("ExecuteWindow with FallbackOK error failed: %v", err)
+		t.Fatalf("ExecuteWindowMediaFrames with FallbackOK error failed: %v", err)
 	}
 	if fallbackCalls.Load() != 1 {
 		t.Fatalf("fallback calls = %d, want 1", fallbackCalls.Load())
 	}
-	if len(frames) != 2 || string(frames[0].Data) != "fallback-init" {
+	if len(frames) != 2 || string(frames[0].Payload) != "fallback-init" {
 		t.Fatalf("unexpected fallback frames: %+v", frames)
 	}
 
@@ -1046,7 +1046,7 @@ func TestWarmPoolFallbackOnUnsupportedHelperError(t *testing.T) {
 
 	// Confirm the original helper remained warm and serves the next job.
 	var nextCount int
-	if err := pool.ExecuteWindow(ctx, makeWindowJob("supported-after-fallback", inputModeRangeURL, 0, 3), nil, func(workerwire.SegmentFrame) error {
+	if err := pool.ExecuteWindowMediaFrames(ctx, makeWindowJob("supported-after-fallback", inputModeRangeURL, 0, 3), nil, func(mediaframe.Header, []byte) error {
 		nextCount++
 		return nil
 	}); err != nil {
@@ -1068,7 +1068,7 @@ func TestWarmPoolAutoHealsCrashedHelper(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	err := pool.ExecuteWindow(ctx, makeWindowJob("crash-mid-job", inputModeRangeURL, 0, 3), nil, func(workerwire.SegmentFrame) error {
+	err := pool.ExecuteWindowMediaFrames(ctx, makeWindowJob("crash-mid-job", inputModeRangeURL, 0, 3), nil, func(mediaframe.Header, []byte) error {
 		return nil
 	})
 	if err == nil {
@@ -1087,7 +1087,7 @@ func TestWarmPoolAutoHealsCrashedHelper(t *testing.T) {
 	})
 
 	var frames int
-	if err := pool.ExecuteWindow(ctx, makeWindowJob("post-crash-job", inputModeRangeURL, 0, 3), nil, func(workerwire.SegmentFrame) error {
+	if err := pool.ExecuteWindowMediaFrames(ctx, makeWindowJob("post-crash-job", inputModeRangeURL, 0, 3), nil, func(mediaframe.Header, []byte) error {
 		frames++
 		return nil
 	}); err != nil {
@@ -1115,7 +1115,7 @@ func TestWarmPoolRecyclesAfterMaxJobsPerHelper(t *testing.T) {
 
 	runJob := func(id string) int {
 		var count int
-		if err := pool.ExecuteWindow(ctx, makeWindowJob(id, inputModeRangeURL, 0, 3), nil, func(workerwire.SegmentFrame) error {
+		if err := pool.ExecuteWindowMediaFrames(ctx, makeWindowJob(id, inputModeRangeURL, 0, 3), nil, func(mediaframe.Header, []byte) error {
 			count++
 			return nil
 		}); err != nil {
@@ -1341,10 +1341,10 @@ func TestRealC11HelperBinaryEndToEnd(t *testing.T) {
 			Threads:          2,
 		},
 	}
-	if err := pool.ExecuteWindow(ctx, job1, nil, func(f workerwire.SegmentFrame) error {
-		if f.Index == -1 {
-			j1Init = append([]byte(nil), f.Data...)
-		} else if len(f.Data) > 0 {
+	if err := pool.ExecuteWindowMediaFrames(ctx, job1, nil, func(hdr mediaframe.Header, payload []byte) error {
+		if hdr.Type == mediaframe.TypeInit {
+			j1Init = append([]byte(nil), payload...)
+		} else if len(payload) > 0 {
 			j1Segs++
 		}
 		return nil
@@ -1380,10 +1380,10 @@ func TestRealC11HelperBinaryEndToEnd(t *testing.T) {
 			Threads:           2,
 		},
 	}
-	if err := pool.ExecuteWindow(ctx, job2, bytes.NewReader(clipBytes), func(f workerwire.SegmentFrame) error {
-		if f.Index == -1 {
-			j2Init = append([]byte(nil), f.Data...)
-		} else if len(f.Data) > 0 {
+	if err := pool.ExecuteWindowMediaFrames(ctx, job2, bytes.NewReader(clipBytes), func(hdr mediaframe.Header, payload []byte) error {
+		if hdr.Type == mediaframe.TypeInit {
+			j2Init = append([]byte(nil), payload...)
+		} else if len(payload) > 0 {
 			j2Segs++
 		}
 		return nil
@@ -1432,13 +1432,13 @@ func TestWarmPoolDemuxStreamPreCheckPreservesInputBeforeFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotBody []byte
 			fallback := &mockStreamExecutor{
-				fn: func(_ context.Context, _ workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error {
+				fn: func(_ context.Context, _ workerwire.WindowJobHeader, input io.Reader, emit MediaFrameEmitter) error {
 					var err error
 					gotBody, err = io.ReadAll(input)
 					if err != nil {
 						return err
 					}
-					return emit(workerwire.SegmentFrame{Index: -1, Data: []byte("fb-init")})
+					return emit(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("fb-init"))
 				},
 			}
 
@@ -1449,7 +1449,7 @@ func TestWarmPoolDemuxStreamPreCheckPreservesInputBeforeFallback(t *testing.T) {
 			job := makeWindowJob("demux-precheck-"+tc.name, inputModeDemuxStream, 0, 2)
 			tc.mutate(job.WindowSpec)
 
-			if err := pool.ExecuteWindow(ctx, job, bytes.NewReader(expectedBody), func(workerwire.SegmentFrame) error {
+			if err := pool.ExecuteWindowMediaFrames(ctx, job, bytes.NewReader(expectedBody), func(mediaframe.Header, []byte) error {
 				return nil
 			}); err != nil {
 				t.Fatalf("ExecuteWindow fallback failed: %v", err)
@@ -1562,7 +1562,7 @@ func TestWarmPoolRecoversFullSlotsAfterFiveTransientStartupFailures(t *testing.T
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := pool.ExecuteWindow(ctx, makeWindowJob("crash-gpu-reset", inputModeRangeURL, 0, 2), nil, func(workerwire.SegmentFrame) error {
+	if err := pool.ExecuteWindowMediaFrames(ctx, makeWindowJob("crash-gpu-reset", inputModeRangeURL, 0, 2), nil, func(mediaframe.Header, []byte) error {
 		return nil
 	}); err == nil {
 		t.Fatal("expected error from crashed helper")
@@ -1594,7 +1594,7 @@ func TestWarmPoolRecoversFullSlotsAfterFiveTransientStartupFailures(t *testing.T
 
 	// Confirm the recovered pool serves follow-up jobs cleanly.
 	var frames int
-	if err := pool.ExecuteWindow(ctx, makeWindowJob("post-gpu-reset-recovery", inputModeRangeURL, 0, 3), nil, func(workerwire.SegmentFrame) error {
+	if err := pool.ExecuteWindowMediaFrames(ctx, makeWindowJob("post-gpu-reset-recovery", inputModeRangeURL, 0, 3), nil, func(mediaframe.Header, []byte) error {
 		frames++
 		return nil
 	}); err != nil {

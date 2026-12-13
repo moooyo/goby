@@ -4,6 +4,7 @@ import { GobyNativeClient } from '../../../shared/nativeSdk.ts';
 import { buildClientCapability } from './capabilities.ts';
 import {
   disableClientPGS,
+  disableClientVobSub,
   resetClientSubtitleCircuitBreakers,
 } from './subtitles/subtitleCapabilities.ts';
 import { resolveAssFontUrls } from './subtitles/vtt.ts';
@@ -131,8 +132,10 @@ test('buildClientCapability reflects client_pgs from subtitle capabilities and c
   });
   assert.equal(capEnabled.client_ass, true);
   assert.equal(capEnabled.client_pgs, true);
+  assert.equal(capEnabled.client_vobsub, true);
 
   disableClientPGS();
+  disableClientVobSub();
   try {
     const capFallback = buildClientCapability({
       canPlayType: canPlay10BitHevcAndAv1,
@@ -142,6 +145,7 @@ test('buildClientCapability reflects client_pgs from subtitle capabilities and c
     });
     assert.equal(capFallback.client_ass, true);
     assert.equal(capFallback.client_pgs, false);
+    assert.equal(capFallback.client_vobsub, false);
   } finally {
     resetClientSubtitleCircuitBreakers();
   }

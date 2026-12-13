@@ -1,4 +1,4 @@
-package cmaf
+package cmaf_test
 
 import (
 	"bytes"
@@ -8,6 +8,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 )
 
 func buildFullTrackSyntheticMKV(t *testing.T) []byte {
@@ -109,7 +112,7 @@ func buildFullTrackSyntheticMKV(t *testing.T) []byte {
 	}, nil))
 
 	makeBlockGroup := func(trackNum uint64, relTS int16, dur uint64, payload []byte) []byte {
-		blk := makeMKVSimpleBlock(trackNum, relTS, false, MKVLacingNone, payload)
+		blk := makeMKVSimpleBlock(trackNum, relTS, false, cmaf.MKVLacingNone, payload)
 		return ebmlElem(mkvIDBlockGroup, append(
 			ebmlElem(mkvIDBlock, blk),
 			ebmlUintElem(mkvIDBlockDuration, dur)...,
@@ -122,10 +125,10 @@ func buildFullTrackSyntheticMKV(t *testing.T) []byte {
 		body = append(body, ebmlUintElem(mkvIDClusterTimestamp, ts)...)
 		for i := 0; i < 4; i++ {
 			rel := int16(i * 1000)
-			body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, rel, i == 0, MKVLacingNone, makeHEVCFrame(i == 0, tag+byte(i))))...)
-			body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(2, rel, true, MKVLacingNone, []byte{0x21, tag, byte(i)}))...)
-			body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(3, rel, true, MKVLacingNone, []byte{0xF8, 0x72, 0x6F, 0xBA, tag, byte(i)}))...)
-			body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(4, rel, true, MKVLacingNone, []byte{0x7F, 0xFE, 0x80, 0x01, tag, byte(i)}))...)
+			body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, rel, i == 0, cmaf.MKVLacingNone, makeHEVCFrame(i == 0, tag+byte(i))))...)
+			body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(2, rel, true, cmaf.MKVLacingNone, []byte{0x21, tag, byte(i)}))...)
+			body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(3, rel, true, cmaf.MKVLacingNone, []byte{0xF8, 0x72, 0x6F, 0xBA, tag, byte(i)}))...)
+			body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(4, rel, true, cmaf.MKVLacingNone, []byte{0x7F, 0xFE, 0x80, 0x01, tag, byte(i)}))...)
 		}
 		body = append(body, makeBlockGroup(5, 500, 2500, []byte(srtText))...)
 		body = append(body, makeBlockGroup(6, 750, 2000, []byte(assText))...)
@@ -165,30 +168,27 @@ func TestIndexV2FullTrackMKVRoundTripAndV1Rejection(t *testing.T) {
 	r := bytes.NewReader(mkvData)
 
 	// Index video + ALL audio tracks (AAC, TrueHD, DTS) and auto-captured subtitles.
-	orig, err := IndexMultiAudio(r, int64(len(mkvData)), 0, []int{1, 2, 3})
+	orig, err := cmaftest.BuildIndex(r, int64(len(mkvData)), 0, []int{1, 2, 3})
 	if err != nil {
-		t.Fatalf("IndexMultiAudio(mkv full track): %v", err)
+		t.Fatalf("BuildIndex(mkv full track): %v", err)
 	}
 
 	if len(orig.AudioTracks) != 3 {
 		t.Fatalf("expected 3 audio tracks, got %d", len(orig.AudioTracks))
 	}
-	if !orig.AudioTracks[0].CMAFMuxable || orig.AudioTracks[0].Config.Codec != CodecAAC || orig.AudioTracks[0].CodecID != "A_AAC" {
+	if !orig.AudioTracks[0].CMAFMuxable || orig.AudioTracks[0].Config.Codec != cmaf.CodecAAC || orig.AudioTracks[0].CodecID != "A_AAC" {
 		t.Fatalf("track 0 should be CMAF-muxable AAC, got %+v", orig.AudioTracks[0])
 	}
-	if orig.AudioTracks[1].CMAFMuxable || orig.AudioTracks[1].Config.Codec != CodecTrueHD || orig.AudioTracks[1].CodecID != "A_TRUEHD" || orig.AudioTracks[1].Title != "English TrueHD Atmos 7.1" {
+	if orig.AudioTracks[1].CMAFMuxable || orig.AudioTracks[1].Config.Codec != cmaf.CodecTrueHD || orig.AudioTracks[1].CodecID != "A_TRUEHD" || orig.AudioTracks[1].Title != "English TrueHD Atmos 7.1" {
 		t.Fatalf("track 1 should be non-CMAF TrueHD, got %+v", orig.AudioTracks[1])
 	}
-	if orig.AudioTracks[2].CMAFMuxable || orig.AudioTracks[2].Config.Codec != CodecDTS || orig.AudioTracks[2].CodecID != "A_DTS" || orig.AudioTracks[2].Config.Channels != 6 {
+	if orig.AudioTracks[2].CMAFMuxable || orig.AudioTracks[2].Config.Codec != cmaf.CodecDTS || orig.AudioTracks[2].CodecID != "A_DTS" || orig.AudioTracks[2].Config.Channels != 6 {
 		t.Fatalf("track 2 should be non-CMAF DTS 5.1, got %+v", orig.AudioTracks[2])
 	}
 
 	// Non-CMAF audio tracks must be rejected by Tier 1 CMAF init/segment builders.
-	if _, err := orig.BuildAudioInitSegment(1); !errors.Is(err, ErrUnsupported) {
+	if _, err := orig.BuildAudioInitSegment(1); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for TrueHD BuildAudioInitSegment, got %v", err)
-	}
-	if _, err := orig.ReadAudioSegment(r, 2, orig.Segments(4000)[0]); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported for DTS ReadAudioSegment, got %v", err)
 	}
 
 	if len(orig.SubtitleTracks) != 4 {
@@ -208,10 +208,10 @@ func TestIndexV2FullTrackMKVRoundTripAndV1Rejection(t *testing.T) {
 	}
 
 	// Round-trip through goby.idx.v2 with prebuilt inits.
-	if IndexFormatVersion != 2 {
-		t.Fatalf("IndexFormatVersion = %d, want 2", IndexFormatVersion)
+	if cmaf.IndexFormatVersion != 2 {
+		t.Fatalf("IndexFormatVersion = %d, want 2", cmaf.IndexFormatVersion)
 	}
-	blob, err := MarshalMultiAudioIndex(orig, 987654321, IndexEncodeOptions{IncludePrebuiltInits: true})
+	blob, err := cmaftest.MarshalMultiAudioIndex(orig, 987654321, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
 	if err != nil {
 		t.Fatalf("MarshalMultiAudioIndex: %v", err)
 	}
@@ -223,13 +223,19 @@ func TestIndexV2FullTrackMKVRoundTripAndV1Rejection(t *testing.T) {
 	v1Mut := append([]byte(nil), blob...)
 	binary.LittleEndian.PutUint16(v1Mut[0x04:0x06], 1)
 	recomputeBlobCRCs(v1Mut)
-	if _, _, err := UnmarshalMultiAudioIndex(v1Mut, int64(len(mkvData))); !errors.Is(err, ErrInvalidIndexBlob) {
+	if _, _, err := cmaf.UnmarshalMultiAudioIndex(v1Mut, int64(len(mkvData))); !errors.Is(err, cmaf.ErrInvalidIndexBlob) {
 		t.Fatalf("expected ErrInvalidIndexBlob for legacy v1 version, got %v", err)
 	}
 
-	got, prebuilt, err := UnmarshalMultiAudioIndex(blob, int64(len(mkvData)))
+	got, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(blob, int64(len(mkvData)))
 	if err != nil {
 		t.Fatalf("UnmarshalMultiAudioIndex(v2): %v", err)
+	}
+	if _, err := got.BuildAudioInitSegment(1); !errors.Is(err, cmaf.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported for TrueHD BuildAudioInitSegment on decoded index, got %v", err)
+	}
+	if _, err := got.ReadAudioSegment(r, 2, got.Segments(4000)[0]); !errors.Is(err, cmaf.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported for DTS ReadAudioSegment, got %v", err)
 	}
 	if prebuilt == nil || len(prebuilt.Video) == 0 || len(prebuilt.Audios) != 3 {
 		t.Fatalf("unexpected prebuilt inits: %+v", prebuilt)
@@ -249,7 +255,7 @@ func TestIndexV2FullTrackMKVRoundTripAndV1Rejection(t *testing.T) {
 	}
 
 	// Verify auto-discovery when audioTrackIdxs == nil on MKV.
-	autoIdx, err := IndexMultiAudio(r, int64(len(mkvData)), 0, nil)
+	autoIdx, err := cmaftest.IndexMultiAudio(r, int64(len(mkvData)), 0, nil)
 	if err != nil {
 		t.Fatalf("IndexMultiAudio(mkv auto): %v", err)
 	}
@@ -290,10 +296,10 @@ func TestMKVClusterOver32MiBStreamsWithoutError(t *testing.T) {
 
 	const voidPadSize = 36 << 20 // 36 MiB > 32 MiB old MaxMP4MoovBytes limit
 	tsElem := ebmlUintElem(mkvIDClusterTimestamp, 0)
-	vBlk := ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, MKVLacingNone, idr))
-	aBlk := ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(2, 0, true, MKVLacingNone, []byte{0x21, 0x42, 0x99}))
+	vBlk := ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, cmaf.MKVLacingNone, idr))
+	aBlk := ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(2, 0, true, cmaf.MKVLacingNone, []byte{0x21, 0x42, 0x99}))
 	voidHdr := appendEBMLSize(appendEBMLID(nil, mkvIDVoid), voidPadSize)
-	vBlk2 := ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 1000, false, MKVLacingNone, idr))
+	vBlk2 := ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 1000, false, cmaf.MKVLacingNone, idr))
 
 	clusterPayloadLen := uint64(len(tsElem) + len(vBlk) + len(aBlk) + len(voidHdr) + voidPadSize + len(vBlk2))
 	clusterHdr := appendEBMLSize(appendEBMLID(nil, mkvIDCluster), clusterPayloadLen)
@@ -327,7 +333,7 @@ func TestMKVClusterOver32MiBStreamsWithoutError(t *testing.T) {
 		},
 	}
 
-	idx, err := IndexMultiAudio(sr, totalSize, 0, []int{1})
+	idx, err := cmaftest.IndexMultiAudio(sr, totalSize, 0, []int{1})
 	if err != nil {
 		t.Fatalf("IndexMultiAudio (>32MiB cluster): %v", err)
 	}
@@ -384,7 +390,7 @@ func TestMKVGlobalBFrameReorderPreventsCrossSegmentTFDTOverlap(t *testing.T) {
 	var c0Body []byte
 	c0Body = append(c0Body, ebmlUintElem(mkvIDClusterTimestamp, 0)...)
 	for i := 0; i < 20; i++ {
-		c0Body = append(c0Body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, int16(i*200), i == 0, MKVLacingNone, makeFrame(i == 0, byte(i))))...)
+		c0Body = append(c0Body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, int16(i*200), i == 0, cmaf.MKVLacingNone, makeFrame(i == 0, byte(i))))...)
 	}
 	c0 := ebmlElem(mkvIDCluster, c0Body)
 
@@ -400,7 +406,7 @@ func TestMKVGlobalBFrameReorderPreventsCrossSegmentTFDTOverlap(t *testing.T) {
 		3000, 3800, 3600, 3400, 3200,
 	}
 	for i, rel := range c1Rels {
-		c1Body = append(c1Body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, rel, i == 0, MKVLacingNone, makeFrame(i == 0, byte(0x40+i))))...)
+		c1Body = append(c1Body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, rel, i == 0, cmaf.MKVLacingNone, makeFrame(i == 0, byte(0x40+i))))...)
 	}
 	c1 := ebmlElem(mkvIDCluster, c1Body)
 
@@ -408,7 +414,7 @@ func TestMKVGlobalBFrameReorderPreventsCrossSegmentTFDTOverlap(t *testing.T) {
 	var c2Body []byte
 	c2Body = append(c2Body, ebmlUintElem(mkvIDClusterTimestamp, 8000)...)
 	for i := 0; i < 20; i++ {
-		c2Body = append(c2Body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, int16(i*200), i == 0, MKVLacingNone, makeFrame(i == 0, byte(0x80+i))))...)
+		c2Body = append(c2Body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, int16(i*200), i == 0, cmaf.MKVLacingNone, makeFrame(i == 0, byte(0x80+i))))...)
 	}
 	c2 := ebmlElem(mkvIDCluster, c2Body)
 
@@ -429,9 +435,9 @@ func TestMKVGlobalBFrameReorderPreventsCrossSegmentTFDTOverlap(t *testing.T) {
 	)
 
 	r := bytes.NewReader(mkvData)
-	orig, err := IndexMultiAudio(r, int64(len(mkvData)), 0, nil)
+	orig, err := cmaftest.BuildIndex(r, int64(len(mkvData)), 0, nil)
 	if err != nil {
-		t.Fatalf("IndexMultiAudio: %v", err)
+		t.Fatalf("BuildIndex: %v", err)
 	}
 	if orig.GlobalMaxReorderDepth != 3 || orig.VideoReorderShift != 600 {
 		t.Fatalf("expected GlobalMaxReorderDepth=3 VideoReorderShift=600, got depth=%d shift=%d",
@@ -439,11 +445,11 @@ func TestMKVGlobalBFrameReorderPreventsCrossSegmentTFDTOverlap(t *testing.T) {
 	}
 
 	// Verify goby.idx.v2 preserves GlobalMaxReorderDepth and VideoReorderShift.
-	blob, err := MarshalMultiAudioIndex(orig, 111, IndexEncodeOptions{})
+	blob, err := cmaftest.MarshalMultiAudioIndex(orig, 111, cmaftest.IndexEncodeOptions{})
 	if err != nil {
 		t.Fatalf("MarshalMultiAudioIndex: %v", err)
 	}
-	idx, _, err := UnmarshalMultiAudioIndex(blob, int64(len(mkvData)))
+	idx, _, err := cmaf.UnmarshalMultiAudioIndex(blob, int64(len(mkvData)))
 	if err != nil {
 		t.Fatalf("UnmarshalMultiAudioIndex: %v", err)
 	}
@@ -481,14 +487,14 @@ func TestWriteMKVRawWindowAndTextSubtitleExtraction(t *testing.T) {
 	mkvData := buildFullTrackSyntheticMKV(t)
 	r := bytes.NewReader(mkvData)
 
-	idx, err := IndexMultiAudio(r, int64(len(mkvData)), 0, []int{1, 2, 3})
+	idx, err := cmaftest.IndexMultiAudio(r, int64(len(mkvData)), 0, []int{1, 2, 3})
 	if err != nil {
 		t.Fatalf("IndexMultiAudio: %v", err)
 	}
 
 	// 1. Raw MKV window for [5000, 8000): aligns backward to cue 1 (4000ms) with preRollMS=1000ms,
 	// writes ONLY cluster 1 (4000ms), preserves ALL 8 tracks including TrueHD, DTS, ASS, PGS!
-	span, err := ResolveMKVWindowSpan(idx, 5000, 8000)
+	span, err := cmaf.ResolveMKVWindowSpan(idx, 5000, 8000)
 	if err != nil {
 		t.Fatalf("ResolveMKVWindowSpan: %v", err)
 	}
@@ -497,7 +503,7 @@ func TestWriteMKVRawWindowAndTextSubtitleExtraction(t *testing.T) {
 	}
 
 	var winBuf bytes.Buffer
-	if err := WriteMKVRawWindow(context.Background(), r, idx, 5000, 8000, &winBuf); err != nil {
+	if err := cmaf.WriteMKVRawWindow(context.Background(), r, idx, 5000, 8000, &winBuf); err != nil {
 		t.Fatalf("WriteMKVRawWindow: %v", err)
 	}
 	winBytes := winBuf.Bytes()
@@ -561,7 +567,7 @@ func TestWriteMKVRawWindowAndTextSubtitleExtraction(t *testing.T) {
 
 	// Verify final-cue window trims trailing Cues cleanly.
 	var tailWin bytes.Buffer
-	if err := WriteMKVRawWindow(context.Background(), r, idx, 8000, 12000, &tailWin); err != nil {
+	if err := cmaf.WriteMKVRawWindow(context.Background(), r, idx, 8000, 12000, &tailWin); err != nil {
 		t.Fatalf("WriteMKVRawWindow(tail): %v", err)
 	}
 	if bytes.Contains(tailWin.Bytes(), []byte{0x1C, 0x53, 0xBB, 0x6B}) {
@@ -569,24 +575,24 @@ func TestWriteMKVRawWindowAndTextSubtitleExtraction(t *testing.T) {
 	}
 
 	// 2. Pure-Go on-the-fly text subtitle extraction: S_TEXT/UTF8 (trackNumber=5)
-	srtCues, err := ExtractMKVTextSubtitles(r, idx, 5, 0, 0)
+	srtCues, err := cmaf.ExtractMKVTextSubtitles(r, idx, 5, 0, 0)
 	if err != nil {
 		t.Fatalf("ExtractMKVTextSubtitles(SRT): %v", err)
 	}
 	if len(srtCues) != 3 || srtCues[0].StartMS != 500 || srtCues[0].EndMS != 3000 || srtCues[0].Text != "Hello first line" {
 		t.Fatalf("unexpected SRT cues: %+v", srtCues)
 	}
-	vttDoc := string(RenderWebVTT(srtCues, "S_TEXT/UTF8"))
+	vttDoc := string(cmaf.RenderWebVTT(srtCues, "S_TEXT/UTF8"))
 	if !strings.HasPrefix(vttDoc, "WEBVTT\n\n") || !strings.Contains(vttDoc, "00:00:00.500 --> 00:00:03.000\nHello first line") || !strings.Contains(vttDoc, "Final subtitle") {
 		t.Fatalf("unexpected WebVTT from SRT:\n%s", vttDoc)
 	}
-	srtDoc := string(RenderSRT(srtCues, "S_TEXT/UTF8"))
+	srtDoc := string(cmaf.RenderSRT(srtCues, "S_TEXT/UTF8"))
 	if !strings.Contains(srtDoc, "1\n00:00:00,500 --> 00:00:03,000\nHello first line") {
 		t.Fatalf("unexpected SRT render:\n%s", srtDoc)
 	}
 
 	// Windowed extraction [3500, 7500) captures ONLY cue 1 (4500..7000).
-	winCues, err := ExtractMKVTextSubtitles(r, idx, 5, 3500, 7500)
+	winCues, err := cmaf.ExtractMKVTextSubtitles(r, idx, 5, 3500, 7500)
 	if err != nil {
 		t.Fatalf("ExtractMKVTextSubtitles(window): %v", err)
 	}
@@ -595,31 +601,31 @@ func TestWriteMKVRawWindowAndTextSubtitleExtraction(t *testing.T) {
 	}
 
 	// 3. S_TEXT/ASS (trackNumber=6): RenderASS preserves CodecPrivate + reconstructs Dialogue lines; RenderWebVTT strips override tags.
-	assCues, err := ExtractMKVTextSubtitles(r, idx, 6, 0, 0)
+	assCues, err := cmaf.ExtractMKVTextSubtitles(r, idx, 6, 0, 0)
 	if err != nil {
 		t.Fatalf("ExtractMKVTextSubtitles(ASS): %v", err)
 	}
 	if len(assCues) != 3 {
 		t.Fatalf("expected 3 ASS cues, got %d", len(assCues))
 	}
-	assDoc := string(RenderASS(assCues, idx.SubtitleTracks[1].CodecPrivate, "S_TEXT/ASS"))
+	assDoc := string(cmaf.RenderASS(assCues, idx.SubtitleTracks[1].CodecPrivate, "S_TEXT/ASS"))
 	if !strings.Contains(assDoc, "[Script Info]") || !strings.Contains(assDoc, `Dialogue: 0,0:00:00.75,0:00:02.75,Default,,0,0,0,,{\i1}Styled{\i0}\NLine 1`) ||
 		!strings.Contains(assDoc, `Dialogue: 1,0:00:08.75,0:00:10.75,Default,,0,0,0,,Final{\b1}Bold{\b0}`) {
 		t.Fatalf("unexpected ASS render:\n%s", assDoc)
 	}
-	assAsVTT := string(RenderWebVTT(assCues, "S_TEXT/ASS"))
+	assAsVTT := string(cmaf.RenderWebVTT(assCues, "S_TEXT/ASS"))
 	if !strings.Contains(assAsVTT, "Styled\nLine 1") || !strings.Contains(assAsVTT, "Second ASS") || strings.Contains(assAsVTT, `{\i1}`) {
 		t.Fatalf("unexpected WebVTT from ASS:\n%s", assAsVTT)
 	}
 
 	// 4. S_TEXT/WEBVTT (trackNumber=7)
-	vttCues, err := ExtractMKVTextSubtitles(r, idx, 7, 0, 0)
+	vttCues, err := cmaf.ExtractMKVTextSubtitles(r, idx, 7, 0, 0)
 	if err != nil || len(vttCues) != 3 || vttCues[1].Text != "Bonjour 2" {
 		t.Fatalf("unexpected S_TEXT/WEBVTT cues: %+v err=%v", vttCues, err)
 	}
 
 	// 5. Bitmap PGS (trackNumber=8) must return ErrUnsupported cleanly.
-	if _, err := ExtractMKVTextSubtitles(r, idx, 8, 0, 0); !errors.Is(err, ErrUnsupported) {
+	if _, err := cmaf.ExtractMKVTextSubtitles(r, idx, 8, 0, 0); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for PGS bitmap subtitle, got %v", err)
 	}
 }
@@ -628,14 +634,14 @@ func TestResolveAndWriteMKVWindowExtraLeadingCueForBurnIn(t *testing.T) {
 	mkvData := buildFullTrackSyntheticMKV(t)
 	r := bytes.NewReader(mkvData)
 
-	idx, err := IndexMultiAudio(r, int64(len(mkvData)), 0, []int{1, 2, 3})
+	idx, err := cmaftest.IndexMultiAudio(r, int64(len(mkvData)), 0, []int{1, 2, 3})
 	if err != nil {
 		t.Fatalf("IndexMultiAudio: %v", err)
 	}
 
 	// Synthetic MKV has 3 cues at 0ms, 4000ms, 8000ms.
 	// Standard [5000, 8000) starts at cue 1 (4000ms) with PreRollMS=1000ms.
-	baseSpan, err := ResolveMKVWindowSpan(idx, 5000, 8000)
+	baseSpan, err := cmaf.ResolveMKVWindowSpan(idx, 5000, 8000)
 	if err != nil {
 		t.Fatalf("ResolveMKVWindowSpan: %v", err)
 	}
@@ -645,7 +651,7 @@ func TestResolveAndWriteMKVWindowExtraLeadingCueForBurnIn(t *testing.T) {
 
 	// With extraLeadingCues=1, [5000, 8000) backs up to cue 0 (0ms) with PreRollMS=5000ms,
 	// so embedded subtitle cues originating in cluster 0 and spanning past 5000ms are included.
-	burnSpan, err := ResolveMKVWindowSpanWithExtraCues(idx, 5000, 8000, 1)
+	burnSpan, err := cmaf.ResolveMKVWindowSpanWithExtraCues(idx, 5000, 8000, 1)
 	if err != nil {
 		t.Fatalf("ResolveMKVWindowSpanWithExtraCues(5000,8000,1): %v", err)
 	}
@@ -654,7 +660,7 @@ func TestResolveAndWriteMKVWindowExtraLeadingCueForBurnIn(t *testing.T) {
 	}
 
 	// [8500, 12000) with extraLeadingCues=1 backs up from cue 2 (8000ms) to cue 1 (4000ms) with PreRollMS=4500ms.
-	lateSpan, err := ResolveMKVWindowSpanWithExtraCues(idx, 8500, 12000, 1)
+	lateSpan, err := cmaf.ResolveMKVWindowSpanWithExtraCues(idx, 8500, 12000, 1)
 	if err != nil {
 		t.Fatalf("ResolveMKVWindowSpanWithExtraCues(8500,12000,1): %v", err)
 	}
@@ -663,7 +669,7 @@ func TestResolveAndWriteMKVWindowExtraLeadingCueForBurnIn(t *testing.T) {
 	}
 
 	// [1000, 4000) with extraLeadingCues=1 clamps cleanly to cue 0 (0ms) with PreRollMS=1000ms.
-	clampedSpan, err := ResolveMKVWindowSpanWithExtraCues(idx, 1000, 4000, 1)
+	clampedSpan, err := cmaf.ResolveMKVWindowSpanWithExtraCues(idx, 1000, 4000, 1)
 	if err != nil {
 		t.Fatalf("ResolveMKVWindowSpanWithExtraCues(1000,4000,1): %v", err)
 	}
@@ -673,7 +679,7 @@ func TestResolveAndWriteMKVWindowExtraLeadingCueForBurnIn(t *testing.T) {
 
 	// WriteMKVRawWindowWithExtraCues writes both cluster 0 and cluster 1 (2 clusters total) for [5000, 8000).
 	var winBuf bytes.Buffer
-	if err := WriteMKVRawWindowWithExtraCues(context.Background(), r, idx, 5000, 8000, 1, &winBuf); err != nil {
+	if err := cmaf.WriteMKVRawWindowWithExtraCues(context.Background(), r, idx, 5000, 8000, 1, &winBuf); err != nil {
 		t.Fatalf("WriteMKVRawWindowWithExtraCues: %v", err)
 	}
 	winBytes := winBuf.Bytes()

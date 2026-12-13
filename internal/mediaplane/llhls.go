@@ -2,7 +2,6 @@ package mediaplane
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -23,7 +22,6 @@ const (
 	defaultLLHLSProducerTimeout = 2 * time.Minute
 	defaultLLHLSMaxStreams      = 512
 	defaultLLHLSPartTargetMS    = hls.DefaultLLHLSPartTargetMS
-	defaultVideoTimescale       = uint32(90_000)
 )
 
 type llhlsStreamKey struct {
@@ -529,6 +527,13 @@ func (s *Service) ServeTranscodePart(
 			writeBytesResponse(w, r, contentTypeISOSegment, cacheControlImmutable, data)
 			return nil
 		}
+		if parentData, hitErr := s.segments.Get(ctx, parentKey); hitErr == nil && len(parentData) > 0 {
+			parts := s.populateLLHLSPartsFromParent(ctx, stream, asset, profile, trackKey, segIndex, durMS, parentData)
+			if partIndex < len(parts) {
+				writeBytesResponse(w, r, contentTypeISOSegment, cacheControlImmutable, parts[partIndex])
+				return nil
+			}
+		}
 	}
 	return ErrInvalidSegment
 }
@@ -772,9 +777,7 @@ func (s *Service) ensureLLHLSSegmentProducer(
 		defer cancel()
 		req := s.buildTranscodeVideoRequest(prodCtx, asset, backend, claims, profile, trackKey, segIndex, startMS, durMS)
 
-		mfProg, hasMF := s.transcoder.(MediaFrameTranscodeProvider)
-		prog, hasProg := s.transcoder.(ProgressiveTranscodeProvider)
-		if hasMF || hasProg {
+		if mfProg, hasMF := s.transcoder.(MediaFrameTranscodeProvider); hasMF {
 			cacher, hasCacher := s.transcoder.(segmentCachingTranscoder)
 			shouldPutParent := s.segments != nil && (!hasCacher || !cacher.CachesSegments())
 			var (
@@ -803,14 +806,7 @@ func (s *Service) ensureLLHLSSegmentProducer(
 				return nil
 			}
 
-			var streamErr error
-			if hasMF {
-				_, streamErr = mfProg.StreamSegmentFrames(prodCtx, req, handlePart)
-			} else {
-				_, streamErr = prog.StreamSegment(prodCtx, req, func(chunk []byte) error {
-					return handlePart(mediaframe.Header{}, chunk)
-				})
-			}
+			_, streamErr := mfProg.StreamSegmentFrames(prodCtx, req, handlePart)
 			if streamErr == nil && shouldPutParent && len(fullBuf) > 0 {
 				if allPartsMeta && bundleBuild.Len() > 0 {
 					_ = s.segments.Put(prodCtx, parentKey, bundleBuild.Build())
@@ -835,18 +831,6 @@ func (s *Service) ensureLLHLSSegmentProducer(
 		}
 		s.populateLLHLSPartsFromParent(prodCtx, stream, asset, profile, trackKey, segIndex, durMS, data)
 	}()
-}
-
-func (s *Service) publishLLHLSChunk(
-	ctx context.Context,
-	stream *llhlsStream,
-	asset AssetMeta,
-	profile, trackKey string,
-	segIndex, partIndex int,
-	segDurMS int64,
-	chunk []byte,
-) {
-	s.publishLLHLSChunkWithHeader(ctx, stream, asset, profile, trackKey, segIndex, partIndex, segDurMS, mediaframe.Header{}, chunk)
 }
 
 func (s *Service) publishLLHLSChunkWithHeader(
@@ -877,8 +861,7 @@ func (s *Service) publishLLHLSChunkWithHeader(
 		}
 		independent = hdr.IsIDR()
 	} else {
-		partDurMS = parseMOOFDurationMS(chunk, defaultVideoTimescale)
-		independent = moofChunkIsIndependent(chunk, partIndex)
+		independent = partIndex == 0
 	}
 	if partDurMS <= 0 {
 		partDurMS = defaultLLHLSPartTargetMS
@@ -893,16 +876,16 @@ func (s *Service) publishLLHLSChunkWithHeader(
 }
 
 func (s *Service) populateLLHLSPartsFromParent(
-	ctx context.Context,
+	_ context.Context,
 	stream *llhlsStream,
-	asset AssetMeta,
-	profile, trackKey string,
+	_ AssetMeta,
+	_, _ string,
 	segIndex int,
 	segDurMS int64,
 	parentData []byte,
 ) [][]byte {
-	// Fast zero-reparse path: derive #EXT-X-PART metadata and zero-copy byte slices
-	// directly from a cached mediaframe.SegmentBundle without calling splitMOOFMDATParts.
+	// Zero-reparse path: derive #EXT-X-PART metadata and zero-copy byte slices
+	// directly from a cached mediaframe.SegmentBundle.
 	if bParts, payload, ok := mediaframe.DecodeBundle(parentData); ok {
 		parts := make([][]byte, 0, len(bParts))
 		metas := make([]llhlsPartMeta, 0, len(bParts))
@@ -936,311 +919,17 @@ func (s *Service) populateLLHLSPartsFromParent(
 		return parts
 	}
 
-	parts := splitMOOFMDATParts(parentData)
-	metas := make([]llhlsPartMeta, 0, len(parts))
-	fallbackDurMS := defaultLLHLSPartTargetMS
-	if segDurMS > 0 && len(parts) > 0 {
-		if avg := segDurMS / int64(len(parts)); avg > 0 && avg <= defaultLLHLSPartTargetMS {
-			fallbackDurMS = avg
-		} else if segDurMS < fallbackDurMS {
-			fallbackDurMS = segDurMS
-		}
-	}
-	for i, partBytes := range parts {
-		if s.segments != nil && len(partBytes) > 0 {
-			partKey := llhlsPartCacheKey(asset.AssetID, asset.MediaRevision, profile, trackKey, segIndex, i)
-			_ = s.segments.Put(ctx, partKey, partBytes)
-		}
-		partDurMS := parseMOOFDurationMS(partBytes, defaultVideoTimescale)
-		if partDurMS <= 0 {
-			partDurMS = fallbackDurMS
-		}
-		if segDurMS > 0 && segDurMS < partDurMS {
-			partDurMS = segDurMS
-		}
-		metas = append(metas, llhlsPartMeta{
-			durationMS:  partDurMS,
-			independent: moofChunkIsIndependent(partBytes, i),
-		})
-	}
-	stream.markCompleteWithParts(segIndex, metas)
-	return parts
-}
-
-// splitMOOFMDATParts splits a CMAF media segment into atomic moof+mdat partial
-// segment slices (attaching any leading styp/sidx boxes to part 0). If data
-// does not contain ISO BMFF moof boxes, the entire slice is returned as part 0.
-func splitMOOFMDATParts(data []byte) [][]byte {
-	if len(data) == 0 {
+	if len(parentData) == 0 {
+		stream.markCompleteWithParts(segIndex, nil)
 		return nil
 	}
-	var parts [][]byte
-	pos := 0
-	partStart := 0
-	seenMOOF := false
-
-	for pos+8 <= len(data) {
-		boxSize := int64(binary.BigEndian.Uint32(data[pos : pos+4]))
-		boxType := string(data[pos+4 : pos+8])
-		hdrLen := int64(8)
-		if boxSize == 1 {
-			if pos+16 > len(data) {
-				break
-			}
-			boxSize = int64(binary.BigEndian.Uint64(data[pos+8 : pos+16]))
-			hdrLen = 16
-		} else if boxSize == 0 {
-			boxSize = int64(len(data) - pos)
-		}
-		if boxSize < hdrLen || int64(pos)+boxSize > int64(len(data)) {
-			break
-		}
-		if boxType == "moof" {
-			if seenMOOF && pos > partStart {
-				parts = append(parts, data[partStart:pos])
-				partStart = pos
-			}
-			seenMOOF = true
-		}
-		pos += int(boxSize)
+	partDurMS := defaultLLHLSPartTargetMS
+	if segDurMS > 0 && segDurMS < partDurMS {
+		partDurMS = segDurMS
 	}
-	if !seenMOOF {
-		return [][]byte{data}
-	}
-	if partStart < len(data) {
-		parts = append(parts, data[partStart:])
-	}
-	return parts
-}
-
-// moofChunkIsIndependent reports whether a progressive CMAF chunk starts with
-// an independent IDR frame. Part 0 of every fixed-grid segment always begins on
-// a forced IDR keyframe; subsequent parts inspect tfhd/trun sample flags if
-// present.
-func moofChunkIsIndependent(chunk []byte, partIdx int) bool {
-	if partIdx == 0 {
-		return true
-	}
-	// Walk top-level boxes looking for moof -> traf -> tfhd/trun sample flags.
-	pos := 0
-	for pos+8 <= len(chunk) {
-		sz := int(binary.BigEndian.Uint32(chunk[pos : pos+4]))
-		typ := string(chunk[pos+4 : pos+8])
-		if sz < 8 || pos+sz > len(chunk) {
-			return false
-		}
-		if typ == "moof" {
-			return inspectMOOFIndependent(chunk[pos+8 : pos+sz])
-		}
-		pos += sz
-	}
-	return false
-}
-
-func inspectMOOFIndependent(moofPayload []byte) bool {
-	pos := 0
-	for pos+8 <= len(moofPayload) {
-		sz := int(binary.BigEndian.Uint32(moofPayload[pos : pos+4]))
-		typ := string(moofPayload[pos+4 : pos+8])
-		if sz < 8 || pos+sz > len(moofPayload) {
-			return false
-		}
-		if typ == "traf" {
-			return inspectTRAFIndependent(moofPayload[pos+8 : pos+sz])
-		}
-		pos += sz
-	}
-	return false
-}
-
-func inspectTRAFIndependent(trafPayload []byte) bool {
-	var (
-		hasDefFlags   bool
-		defFlags      uint32
-		hasFirstFlags bool
-		firstFlags    uint32
-	)
-	pos := 0
-	for pos+8 <= len(trafPayload) {
-		sz := int(binary.BigEndian.Uint32(trafPayload[pos : pos+4]))
-		typ := string(trafPayload[pos+4 : pos+8])
-		if sz < 8 || pos+sz > len(trafPayload) {
-			return false
-		}
-		body := trafPayload[pos+8 : pos+sz]
-		switch typ {
-		case "tfhd":
-			if len(body) >= 8 {
-				flags := uint32(body[1])<<16 | uint32(body[2])<<8 | uint32(body[3])
-				off := 8
-				if (flags & 0x000001) != 0 {
-					off += 8
-				}
-				if (flags & 0x000002) != 0 {
-					off += 4
-				}
-				if (flags & 0x000008) != 0 {
-					off += 4
-				}
-				if (flags & 0x000010) != 0 {
-					off += 4
-				}
-				if (flags&0x000020) != 0 && off+4 <= len(body) {
-					defFlags = binary.BigEndian.Uint32(body[off : off+4])
-					hasDefFlags = true
-				}
-			}
-		case "trun":
-			if len(body) >= 8 {
-				flags := uint32(body[1])<<16 | uint32(body[2])<<8 | uint32(body[3])
-				sampleCount := binary.BigEndian.Uint32(body[4:8])
-				off := 8
-				if (flags & 0x000001) != 0 {
-					off += 4
-				}
-				if (flags&0x000004) != 0 && off+4 <= len(body) {
-					firstFlags = binary.BigEndian.Uint32(body[off : off+4])
-					hasFirstFlags = true
-				} else if sampleCount > 0 && (flags&0x000400) != 0 {
-					if (flags & 0x000100) != 0 {
-						off += 4
-					}
-					if (flags & 0x000200) != 0 {
-						off += 4
-					}
-					if off+4 <= len(body) {
-						firstFlags = binary.BigEndian.Uint32(body[off : off+4])
-						hasFirstFlags = true
-					}
-				}
-			}
-		}
-		pos += sz
-	}
-	var sf uint32
-	switch {
-	case hasFirstFlags:
-		sf = firstFlags
-	case hasDefFlags:
-		sf = defFlags
-	default:
-		return false
-	}
-	// ISO/IEC 14496-12 sample_flags:
-	//   sample_is_non_sync_sample = bit 16 (0x00010000) == 0
-	//   sample_depends_on         = bits 24..25 ((sf >> 24) & 0x03) == 2 (I-frame)
-	return (sf&0x00010000) == 0 && ((sf>>24)&0x03) == 2
-}
-
-// parseMOOFDurationMS extracts the summed sample duration of the first moof box
-// in chunk using timescale (90,000 Hz for Goby video CMAF). Returns 0 when the
-// chunk carries no traf/trun sample duration metadata (e.g. minimal fixtures).
-func parseMOOFDurationMS(chunk []byte, timescale uint32) int64 {
-	if timescale == 0 || len(chunk) < 16 {
-		return 0
-	}
-	pos := 0
-	for pos+8 <= len(chunk) {
-		sz := int(binary.BigEndian.Uint32(chunk[pos : pos+4]))
-		typ := string(chunk[pos+4 : pos+8])
-		if sz < 8 || pos+sz > len(chunk) {
-			return 0
-		}
-		if typ == "moof" {
-			return parseMOOFPayloadDurationMS(chunk[pos+8:pos+sz], timescale)
-		}
-		pos += sz
-	}
-	return 0
-}
-
-func parseMOOFPayloadDurationMS(moofPayload []byte, timescale uint32) int64 {
-	pos := 0
-	for pos+8 <= len(moofPayload) {
-		sz := int(binary.BigEndian.Uint32(moofPayload[pos : pos+4]))
-		typ := string(moofPayload[pos+4 : pos+8])
-		if sz < 8 || pos+sz > len(moofPayload) {
-			return 0
-		}
-		if typ == "traf" {
-			return parseTRAFDurationMS(moofPayload[pos+8:pos+sz], timescale)
-		}
-		pos += sz
-	}
-	return 0
-}
-
-func parseTRAFDurationMS(trafPayload []byte, timescale uint32) int64 {
-	var (
-		defDur     uint32
-		totalUnits uint64
-	)
-	pos := 0
-	for pos+8 <= len(trafPayload) {
-		sz := int(binary.BigEndian.Uint32(trafPayload[pos : pos+4]))
-		typ := string(trafPayload[pos+4 : pos+8])
-		if sz < 8 || pos+sz > len(trafPayload) {
-			return 0
-		}
-		body := trafPayload[pos+8 : pos+sz]
-		switch typ {
-		case "tfhd":
-			if len(body) >= 8 {
-				flags := uint32(body[1])<<16 | uint32(body[2])<<8 | uint32(body[3])
-				off := 8
-				if (flags & 0x000001) != 0 {
-					off += 8
-				}
-				if (flags & 0x000002) != 0 {
-					off += 4
-				}
-				if (flags&0x000008) != 0 && off+4 <= len(body) {
-					defDur = binary.BigEndian.Uint32(body[off : off+4])
-				}
-			}
-		case "trun":
-			if len(body) >= 8 {
-				flags := uint32(body[1])<<16 | uint32(body[2])<<8 | uint32(body[3])
-				sampleCount := binary.BigEndian.Uint32(body[4:8])
-				off := 8
-				if (flags & 0x000001) != 0 {
-					off += 4
-				}
-				if (flags & 0x000004) != 0 {
-					off += 4
-				}
-				hasDur := (flags & 0x000100) != 0
-				hasSize := (flags & 0x000200) != 0
-				hasFlags := (flags & 0x000400) != 0
-				hasCTO := (flags & 0x000800) != 0
-				entryStride := 0
-				if hasDur {
-					entryStride += 4
-				}
-				if hasSize {
-					entryStride += 4
-				}
-				if hasFlags {
-					entryStride += 4
-				}
-				if hasCTO {
-					entryStride += 4
-				}
-				if !hasDur {
-					totalUnits += uint64(sampleCount) * uint64(defDur)
-				} else {
-					for i := uint32(0); i < sampleCount && off+entryStride <= len(body); i++ {
-						totalUnits += uint64(binary.BigEndian.Uint32(body[off : off+4]))
-						off += entryStride
-					}
-				}
-			}
-		}
-		pos += sz
-	}
-	if totalUnits == 0 {
-		return 0
-	}
-	// Round to nearest millisecond to avoid 249ms jitter on 24fps 3750-tick frames.
-	return int64((totalUnits*1000 + uint64(timescale)/2) / uint64(timescale))
+	stream.markCompleteWithParts(segIndex, []llhlsPartMeta{{
+		durationMS:  partDurMS,
+		independent: true,
+	}})
+	return [][]byte{parentData}
 }

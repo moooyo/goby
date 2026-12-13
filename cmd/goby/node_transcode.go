@@ -72,9 +72,8 @@ type schedulerTranscodeAdapter struct {
 }
 
 var (
-	_ mediaplane.TranscodeProvider            = (*schedulerTranscodeAdapter)(nil)
-	_ mediaplane.ProgressiveTranscodeProvider = (*schedulerTranscodeAdapter)(nil)
-	_ mediaplane.MediaFrameTranscodeProvider  = (*schedulerTranscodeAdapter)(nil)
+	_ mediaplane.TranscodeProvider           = (*schedulerTranscodeAdapter)(nil)
+	_ mediaplane.MediaFrameTranscodeProvider = (*schedulerTranscodeAdapter)(nil)
 )
 
 // CachesSegments reports that compute.Scheduler already writes emitted segments
@@ -108,20 +107,6 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 		return a.computeRouter.RouteOrLocal(ctx, req)
 	}
 	return a.ensureSegmentLocal(ctx, req)
-}
-
-func (a *schedulerTranscodeAdapter) StreamSegment(
-	ctx context.Context,
-	req mediaplane.TranscodeRequest,
-	writeChunk func([]byte) error,
-) (bool, error) {
-	if a.scheduler == nil {
-		return false, mediaplane.ErrNoTranscoder
-	}
-	if a.computeRouter != nil {
-		return a.computeRouter.RouteOrLocalStream(ctx, req, writeChunk)
-	}
-	return a.streamSegmentLocal(ctx, req, writeChunk)
 }
 
 func (a *schedulerTranscodeAdapter) StreamSegmentFrames(
@@ -160,25 +145,6 @@ func (a *schedulerTranscodeAdapter) ensureSegmentLocal(ctx context.Context, req 
 		return nil, mapComputeError(err)
 	}
 	return data, nil
-}
-
-func (a *schedulerTranscodeAdapter) streamSegmentLocal(
-	ctx context.Context,
-	req mediaplane.TranscodeRequest,
-	writeChunk func([]byte) error,
-) (bool, error) {
-	if a.scheduler == nil {
-		return false, mediaplane.ErrNoTranscoder
-	}
-	segReq, err := a.buildSegmentRequest(ctx, req)
-	if err != nil {
-		return false, err
-	}
-	fromCache, _, err := a.scheduler.StreamSegment(ctx, segReq, writeChunk)
-	if err != nil {
-		return fromCache, mapComputeError(err)
-	}
-	return fromCache, nil
 }
 
 func (a *schedulerTranscodeAdapter) streamSegmentFramesLocal(
@@ -1525,15 +1491,6 @@ func mergeVideoCodecs(groups ...[]string) []string {
 		out = append(out, rest...)
 	}
 	return out
-}
-
-// probeLocalVideoEncoders queries the Rust goby-gpu-helper (`--probe-hw`) for
-// compiled-in software video encoders ("h264", "hevc", "av1") without invoking CLI ffmpeg.
-func probeLocalVideoEncoders(helperBin string) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, codecs := compute.ProbeHardwareWithEncoders(ctx, helperBin, ffmpeg.BackendSoftware, "")
-	return codecs
 }
 
 func resolveLocalHelperBin(cfg Config, _ ffmpeg.HardwareMatrix) string {

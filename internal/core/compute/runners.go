@@ -163,9 +163,9 @@ type HelperPoolRunner struct {
 	// Pool when nil or disabled.
 	AudioPool     *gpupool.Pool
 	Hardware      ffmpeg.HardwareMatrix
-	Fallback      ProgressiveBackendRunner // optional test-only fallback when helper declines a job
-	BatchSegments int                      // short-batch size per dispatch; defaults to DefaultRemoteBatchSegments (4), <0 disables batching
-	PoisonTTL     time.Duration            // defaults to 5m
+	Fallback      BackendRunner // optional test-only fallback when helper declines a job
+	BatchSegments int           // short-batch size per dispatch; defaults to DefaultRemoteBatchSegments (4), <0 disables batching
+	PoisonTTL     time.Duration // defaults to 5m
 	Now           func() time.Time
 
 	jobSeq   atomic.Uint64
@@ -197,14 +197,11 @@ func (r *HelperPoolRunner) poolForMode(mode string) *gpupool.Pool {
 }
 
 var (
-	_ ProgressiveBackendRunner = (*HelperPoolRunner)(nil)
-	_ MediaFrameBackendRunner  = (*HelperPoolRunner)(nil)
-	_ BatchRunner              = (*HelperPoolRunner)(nil)
-	_ ProgressiveBackendRunner = (*RemoteWorkerRunner)(nil)
-	_ MediaFrameBackendRunner  = (*RemoteWorkerRunner)(nil)
-	_ ProgressiveBackendRunner = (*HybridRunner)(nil)
-	_ MediaFrameBackendRunner  = (*HybridRunner)(nil)
-	_ BatchRunner              = (*RemoteWorkerRunner)(nil)
+	_ BackendRunner = (*HelperPoolRunner)(nil)
+	_ BatchRunner   = (*HelperPoolRunner)(nil)
+	_ BackendRunner = (*RemoteWorkerRunner)(nil)
+	_ BatchRunner   = (*RemoteWorkerRunner)(nil)
+	_ BackendRunner = (*HybridRunner)(nil)
 )
 
 func (r *HelperPoolRunner) poisonNow() time.Time {
@@ -297,35 +294,6 @@ func (r *HelperPoolRunner) clearAssetStrikes(assetID int64, mediaRev int32) {
 	r.poisonMu.Unlock()
 }
 
-// assembleChunkEmitter adapts a whole-segment emit callback to a progressive
-// chunk emitter by buffering partial chunks per segIndex until isFinal is true.
-func assembleChunkEmitter(emit func(segIndex int, data []byte) error) func(segIndex int, chunk []byte, isFinal bool) error {
-	pending := make(map[int][]byte)
-	return func(segIndex int, chunk []byte, isFinal bool) error {
-		if !isFinal {
-			if len(chunk) > 0 {
-				pending[segIndex] = append(pending[segIndex], chunk...)
-			}
-			return nil
-		}
-		buf, had := pending[segIndex]
-		if had {
-			delete(pending, segIndex)
-			if len(chunk) > 0 {
-				buf = append(buf, chunk...)
-			}
-			return emit(segIndex, buf)
-		}
-		return emit(segIndex, chunk)
-	}
-}
-
-// RunStream executes one continuous local Rust helper transcode stream and emits
-// init.mp4 (index -1) followed by complete media segments starting at startSeg.
-func (r *HelperPoolRunner) RunStream(ctx context.Context, rawReq SegmentRequest, emit func(segIndex int, data []byte) error) error {
-	return r.RunStreamProgressive(ctx, rawReq, assembleChunkEmitter(emit))
-}
-
 func resolveHelperInput(req SegmentRequest, specInput string) (mode, url string, ok bool) {
 	if req.DemuxWindowReader != nil {
 		return InputModeDemuxStream, "", true
@@ -349,23 +317,9 @@ func resolveHelperInput(req SegmentRequest, specInput string) (mode, url string,
 
 func (r *HelperPoolRunner) runFallbackFrames(ctx context.Context, rawReq SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
 	if r != nil && r.Fallback != nil {
-		if mf, ok := r.Fallback.(MediaFrameBackendRunner); ok {
-			return mf.RunStreamFrames(ctx, rawReq, emitPart)
-		}
-		return r.Fallback.RunStreamProgressive(ctx, rawReq, func(segIndex int, chunk []byte, isFinal bool) error {
-			return emitPart(segIndex, mediaframe.Header{}, chunk, isFinal)
-		})
+		return r.Fallback.RunStreamFrames(ctx, rawReq, emitPart)
 	}
 	return errors.New("compute: resident Rust media engine pool is not configured")
-}
-
-// RunStreamProgressive executes one continuous local Rust helper transcode stream,
-// emitting init.mp4 (index -1) followed by progressive moof+mdat chunks grouped
-// onto deterministic GridDurationMS segment boundaries.
-func (r *HelperPoolRunner) RunStreamProgressive(ctx context.Context, rawReq SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
-	return r.RunStreamFrames(ctx, rawReq, func(segIndex int, _ mediaframe.Header, payload []byte, isFinal bool) error {
-		return emitChunk(segIndex, payload, isFinal)
-	})
 }
 
 // RunStreamFrames executes one continuous local Rust helper transcode stream,
@@ -752,20 +706,6 @@ func JobSpecDigestHex(specJSON []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// RunStream selects ranked matching remote workers and emits complete CMAF
-// segments by delegating to RunStreamProgressive.
-func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentRequest, emit func(segIndex int, data []byte) error) error {
-	return r.RunStreamProgressive(ctx, rawReq, assembleChunkEmitter(emit))
-}
-
-// RunStreamProgressive selects ranked matching remote workers and streams
-// progressive raw CMAF chunks by delegating to RunStreamFrames.
-func (r *RemoteWorkerRunner) RunStreamProgressive(ctx context.Context, rawReq SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
-	return r.RunStreamFrames(ctx, rawReq, func(segIndex int, _ mediaframe.Header, payload []byte, isFinal bool) error {
-		return emitChunk(segIndex, payload, isFinal)
-	})
-}
-
 // RunStreamFrames selects ranked matching remote workers, streams either a
 // Demux-at-Edge chunk (demux_stream) or a scoped fallback Range URL (range_url)
 // to POST <advertise_url>/worker/v1/transcode/window where the worker itself
@@ -1127,105 +1067,42 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 		return false, false, fmt.Errorf("compute: remote worker %q returned HTTP %d", worker.WorkerID, resp.StatusCode)
 	}
 
-	if strings.HasPrefix(resp.Header.Get("Content-Type"), mediaframe.ContentType) {
-		var emitErr error
-		_, mfErr := ConsumeMediaFrameStreamParts(resp.Body, MediaFrameConsumeOptions{
-			Chunked:    true,
-			RequireEOS: true,
-		}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
-			emittedAny = true
-			if err := emitPart(segIdx, hdr, data, isFinal); err != nil {
-				emitErr = err
-				return err
-			}
-			return nil
-		})
-		if emitErr != nil {
-			return emittedAny, false, emitErr
-		}
-		if mfErr == nil {
-			return emittedAny, false, nil
-		}
-		if ctx.Err() != nil {
-			return emittedAny, false, ctx.Err()
-		}
-		if isDeterministicInputErrorMessage(mfErr.Error()) {
-			return emittedAny, false, fmt.Errorf("%w: remote worker %q stream error: %v", ErrUnsupportedInput, worker.WorkerID, mfErr)
-		}
+	if !strings.HasPrefix(resp.Header.Get("Content-Type"), mediaframe.ContentType) {
 		r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
-		wrapped := fmt.Errorf("compute: remote worker %q mediaframe stream error: %w", worker.WorkerID, mfErr)
-		if !emittedAny {
-			return false, true, remoteUnreachableError{err: wrapped}
-		}
-		return true, false, wrapped
+		ctErr := fmt.Errorf("compute: remote worker %q returned unsupported Content-Type %q (want %s)", worker.WorkerID, resp.Header.Get("Content-Type"), mediaframe.ContentType)
+		return false, true, remoteUnreachableError{err: ctErr}
 	}
 
-	for {
-		frame, ferr := workerwire.ReadSegmentFrame(resp.Body)
-		if errors.Is(ferr, io.EOF) {
-			if ctx.Err() != nil {
-				return emittedAny, false, ctx.Err()
-			}
-			r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
-			truncErr := fmt.Errorf("compute: remote worker %q stream truncated before end marker: %w", worker.WorkerID, io.ErrUnexpectedEOF)
-			if !emittedAny {
-				return false, true, remoteUnreachableError{err: truncErr}
-			}
-			return true, false, truncErr
-		}
-		if ferr != nil {
-			if ctx.Err() != nil {
-				return emittedAny, false, ctx.Err()
-			}
-			r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
-			if !emittedAny {
-				return false, true, remoteUnreachableError{
-					err: fmt.Errorf("compute: read remote segment frame: %w", ferr),
-				}
-			}
-			return true, false, fmt.Errorf("compute: read remote segment frame: %w", ferr)
-		}
-		if frame.IsStreamEndOK() {
-			return emittedAny, false, nil
-		}
-		if frame.IsStreamError() {
-			msg := strings.TrimSpace(string(frame.Data))
-			if msg == "" {
-				msg = "remote worker stream error"
-			}
-			// Distinguish deterministic bad-input failures from worker/GPU faults so a
-			// single corrupt file never blacklists healthy remote workers.
-			if isDeterministicInputErrorMessage(msg) {
-				return emittedAny, false, fmt.Errorf("%w: remote worker %q stream error: %s", ErrUnsupportedInput, worker.WorkerID, msg)
-			}
-			r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
-			streamErr := fmt.Errorf("compute: remote worker %q stream error: %s", worker.WorkerID, msg)
-			if !emittedAny {
-				return false, true, remoteUnreachableError{err: streamErr}
-			}
-			return true, false, streamErr
-		}
-		var (
-			mfHdr   mediaframe.Header
-			payload = frame.Data
-		)
-		if frame.IsMediaFrame() {
-			var decErr error
-			mfHdr, payload, decErr = mediaframe.DecodeFrameBytes(frame.Data)
-			if decErr != nil {
-				r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
-				corruptErr := fmt.Errorf("compute: decode remote mediaframe from %q: %w", worker.WorkerID, decErr)
-				if !emittedAny {
-					return false, true, remoteUnreachableError{err: corruptErr}
-				}
-				return true, false, corruptErr
-			}
-		}
+	var emitErr error
+	_, mfErr := ConsumeMediaFrameStreamParts(resp.Body, MediaFrameConsumeOptions{
+		Chunked:    true,
+		RequireEOS: true,
+	}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
 		emittedAny = true
-		if emitErr := emitPart(int(frame.Index), mfHdr, payload, frame.IsFinal()); emitErr != nil {
-			return true, false, emitErr
+		if err := emitPart(segIdx, hdr, data, isFinal); err != nil {
+			emitErr = err
+			return err
 		}
+		return nil
+	})
+	if emitErr != nil {
+		return emittedAny, false, emitErr
 	}
+	if mfErr == nil {
+		return emittedAny, false, nil
+	}
+	if ctx.Err() != nil {
+		return emittedAny, false, ctx.Err()
+	}
+	if isDeterministicInputErrorMessage(mfErr.Error()) {
+		return emittedAny, false, fmt.Errorf("%w: remote worker %q stream error: %v", ErrUnsupportedInput, worker.WorkerID, mfErr)
+	}
+	r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
+	wrapped := fmt.Errorf("compute: remote worker %q mediaframe stream error: %w", worker.WorkerID, mfErr)
+	if !emittedAny {
+		return false, true, remoteUnreachableError{err: wrapped}
+	}
+	return true, false, wrapped
 }
 
 // StreamKeyForRequest returns the canonical per-stream identity key used to
@@ -1240,28 +1117,12 @@ func StreamKeyForRequest(req SegmentRequest) string {
 
 // HybridRunner dispatches transcode streams to healthy remote goby-worker nodes
 // via Remote when available, and seamlessly falls back to Local execution
-// (warm Rust GPU pool or local FFmpeg) when no healthy remote worker is
-// available, all remote workers are busy, or remote workers are unreachable
-// before any segment is emitted.
+// (warm Rust GPU pool) when no healthy remote worker is available, all remote
+// workers are busy, or remote workers are unreachable before any segment is
+// emitted.
 type HybridRunner struct {
 	Remote *RemoteWorkerRunner
-	Local  ProgressiveBackendRunner
-}
-
-// RunStream attempts remote worker execution first (preferring GPU/stateless
-// pool capacity) and falls back to Local on ErrNoMatchingWorker, ErrPoolBusy,
-// or unreachable/502 worker errors before any segment has been emitted.
-func (h *HybridRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
-	return h.RunStreamProgressive(ctx, req, assembleChunkEmitter(emit))
-}
-
-// RunStreamProgressive attempts progressive remote worker streaming first and
-// falls back to Local on ErrNoMatchingWorker, ErrPoolBusy, or unreachable/502
-// worker errors before any chunk has been emitted.
-func (h *HybridRunner) RunStreamProgressive(ctx context.Context, req SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
-	return h.RunStreamFrames(ctx, req, func(segIndex int, _ mediaframe.Header, payload []byte, isFinal bool) error {
-		return emitChunk(segIndex, payload, isFinal)
-	})
+	Local  BackendRunner
 }
 
 // RunStreamFrames preserves verbatim mediaframe.v1 Header metadata across both
@@ -1296,12 +1157,7 @@ func (h *HybridRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, 
 	if localInputAvailable(localReq) {
 		localReq.DemuxWindowReader = nil
 	}
-	if mfLocal, ok := h.Local.(MediaFrameBackendRunner); ok {
-		return mfLocal.RunStreamFrames(ctx, localReq, emitPart)
-	}
-	return h.Local.RunStreamProgressive(ctx, localReq, func(segIndex int, chunk []byte, isFinal bool) error {
-		return emitPart(segIndex, mediaframe.Header{}, chunk, isFinal)
-	})
+	return h.Local.RunStreamFrames(ctx, localReq, emitPart)
 }
 
 func shouldFallbackToLocal(err error) bool {

@@ -7,7 +7,7 @@ import type {
   SubtitleTrackDTO,
 } from '../../../shared/nativeSdk.ts';
 import { formatBitrateBps } from './format.ts';
-import { isAssCodec, isPgsCodec, isVttOrSrtCodec } from './subtitles/vtt.ts';
+import { isAssCodec, isPgsCodec, isVobSubCodec, isVttOrSrtCodec } from './subtitles/vtt.ts';
 
 export const DEFAULT_RENDITION_LADDER: readonly RenditionInfo[] = [
   { name: '2160p-20m', width: 3840, height: 2160, bitrate_bps: 20_000_000 },
@@ -217,12 +217,13 @@ export interface SubtitleSwitchDecision {
 
 export function canRenderSubtitleOnClient(
   track: SubtitleTrackDTO | undefined,
-  opts: { clientAssEnabled: boolean; clientPgsEnabled?: boolean },
+  opts: { clientAssEnabled: boolean; clientPgsEnabled?: boolean; clientVobSubEnabled?: boolean },
 ): boolean {
-  if (!track || !track.url) return false;
-  if (isVttOrSrtCodec(track.codec)) return true;
-  if (isAssCodec(track.codec)) return opts.clientAssEnabled;
+  if (!track || (!track.url && !track.manifest_url)) return false;
+  if (isVttOrSrtCodec(track.codec)) return Boolean(track.url);
+  if (isAssCodec(track.codec)) return opts.clientAssEnabled && Boolean(track.url);
   if (isPgsCodec(track.codec)) return Boolean(opts.clientPgsEnabled);
+  if (isVobSubCodec(track.codec)) return Boolean(opts.clientVobSubEnabled) && Boolean(track.url);
   return false;
 }
 
@@ -231,8 +232,9 @@ export function resolveSubtitleSwitchAction(params: {
   readonly session: PlaybackSessionResponse | null;
   readonly clientAssEnabled: boolean;
   readonly clientPgsEnabled?: boolean;
+  readonly clientVobSubEnabled?: boolean;
 }): SubtitleSwitchDecision {
-  const { nextIdx, session, clientAssEnabled, clientPgsEnabled } = params;
+  const { nextIdx, session, clientAssEnabled, clientPgsEnabled, clientVobSubEnabled } = params;
   const currentlyBurnIn = session?.subtitle_delivery === 'burn_in';
 
   if (nextIdx < 0) {
@@ -249,7 +251,7 @@ export function resolveSubtitleSwitchAction(params: {
       : { mode: 'off' };
   }
 
-  if (canRenderSubtitleOnClient(track, { clientAssEnabled, clientPgsEnabled })) {
+  if (canRenderSubtitleOnClient(track, { clientAssEnabled, clientPgsEnabled, clientVobSubEnabled })) {
     if (currentlyBurnIn) {
       // Leaving server burn-in so the video stream no longer has baked-in subtitles.
       return { mode: 'renegotiate', reason: 'disable_burn_in' };

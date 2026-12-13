@@ -26,6 +26,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
@@ -155,10 +156,12 @@ func TestHybridRunnerRemoteDispatchAndHDRPropagation(t *testing.T) {
 		capturedMu.Unlock()
 		remoteCalls.Add(1)
 
+		w.Header().Set("Content-Type", mediaframe.ContentType)
 		w.WriteHeader(http.StatusOK)
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("fake-init-mp4")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: int32(hdr.StartSegment), Data: []byte("remote-hdr-tonemapped-seg0")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+		mw := mediaframe.NewWriter(w)
+		_ = mw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("fake-init-mp4"))
+		_ = mw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: uint32(hdr.StartSegment)}, []byte("remote-hdr-tonemapped-seg0"))
+		_ = mw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
 	}))
 	defer fakeWorker.Close()
 
@@ -296,14 +299,14 @@ func TestHybridRunnerFallsBackToLocalWhenNoHealthyWorker(t *testing.T) {
 		Local:  &compute.HelperPoolRunner{},
 	}
 
-	err = hybrid.RunStream(ctx, compute.SegmentRequest{
+	err = hybrid.RunStreamFrames(ctx, compute.SegmentRequest{
 		SessionID: 1, AssetID: 1, MediaRevision: 1, ProfileHash: "720p",
 		Track: "muxed", SegmentIndex: 0, GridDurationMS: 4000, Mode: compute.ModeWindowCMAF,
 		SourceRangeURL: "http://example.invalid/direct",
 		WindowSpec: &ffmpeg.WindowTranscodeSpec{
 			Input: "/tmp/local.mkv", VideoStreamIndex: 0, AudioStreamIndex: 1, VideoCodec: "h264", AudioCodec: "aac",
 		},
-	}, func(int, []byte) error { return nil })
+	}, func(int, mediaframe.Header, []byte, bool) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "resident Rust media engine pool is not configured") {
 		t.Fatalf("expected fallback to local HelperPoolRunner when no healthy remote worker exists, got: %v", err)
 	}
@@ -317,16 +320,6 @@ type memEmbeddedSubStore struct {
 
 func (s *memEmbeddedSubStore) ReplaceExternalSubtitles(context.Context, int64, []ExternalSubtitleRecord) error {
 	return nil
-}
-
-func (s *memEmbeddedSubStore) GetEmbeddedSubtitleCodecs(context.Context, int64) (map[int]string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cp := make(map[int]string, len(s.codecs))
-	for k, v := range s.codecs {
-		cp[k] = v
-	}
-	return cp, nil
 }
 
 func (s *memEmbeddedSubStore) SetEmbeddedSubtitleBlob(_ context.Context, _ int64, streamIndex int, blobKey string) error {
@@ -471,14 +464,14 @@ type captureComputeRunner struct {
 	lastReq compute.SegmentRequest
 }
 
-func (r *captureComputeRunner) RunStream(_ context.Context, req compute.SegmentRequest, emit func(int, []byte) error) error {
+func (r *captureComputeRunner) RunStreamFrames(_ context.Context, req compute.SegmentRequest, emitPart func(int, mediaframe.Header, []byte, bool) error) error {
 	r.mu.Lock()
 	r.lastReq = req
 	r.mu.Unlock()
-	if err := emit(-1, []byte("init")); err != nil {
+	if err := emitPart(-1, mediaframe.Header{}, []byte("init"), true); err != nil {
 		return err
 	}
-	return emit(req.SegmentIndex, []byte("seg"))
+	return emitPart(req.SegmentIndex, mediaframe.Header{}, []byte("seg"), true)
 }
 
 func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
@@ -968,8 +961,10 @@ func TestNodePeriodicBlobGCScheduler(t *testing.T) {
 
 type staticRunnerFunc func(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error
 
-func (f staticRunnerFunc) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
-	return f(ctx, req, emit)
+func (f staticRunnerFunc) RunStreamFrames(ctx context.Context, req compute.SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	return f(ctx, req, func(segIndex int, data []byte) error {
+		return emitPart(segIndex, mediaframe.Header{}, data, true)
+	})
 }
 
 type countingSegCache struct {

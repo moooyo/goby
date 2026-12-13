@@ -761,31 +761,6 @@ func (s *pgExternalSubtitleStore) ReplaceExternalSubtitles(ctx context.Context, 
 	return tx.Commit(ctx)
 }
 
-func (s *pgExternalSubtitleStore) GetEmbeddedSubtitleCodecs(ctx context.Context, assetID int64) (map[int]string, error) {
-	if s == nil || s.pool == nil || assetID <= 0 {
-		return nil, nil
-	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT stream_index, codec
-		FROM media_streams
-		WHERE asset_id = $1 AND kind = 'subtitle' AND is_external = FALSE
-	`, assetID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make(map[int]string)
-	for rows.Next() {
-		var idx int32
-		var codec string
-		if err := rows.Scan(&idx, &codec); err != nil {
-			return nil, err
-		}
-		out[int(idx)] = codec
-	}
-	return out, rows.Err()
-}
-
 func (s *pgExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, assetID int64, streamIndex int, blobKey string) error {
 	if s == nil || s.pool == nil || assetID <= 0 || strings.TrimSpace(blobKey) == "" {
 		return nil

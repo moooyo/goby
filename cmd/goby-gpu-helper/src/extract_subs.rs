@@ -68,6 +68,7 @@ enum SubFormat {
     Srt,
     WebVtt,
     Pgs,
+    VobSub,
 }
 
 impl SubFormat {
@@ -81,6 +82,7 @@ impl SubFormat {
             | ffi::AV_CODEC_ID_TEXT
             | ffi::AV_CODEC_ID_MOV_TEXT => Some(SubFormat::Srt),
             ffi::AV_CODEC_ID_HDMV_PGS_SUBTITLE => Some(SubFormat::Pgs),
+            ffi::AV_CODEC_ID_DVD_SUBTITLE => Some(SubFormat::VobSub),
             _ => None,
         }
     }
@@ -92,6 +94,7 @@ impl SubFormat {
             SubFormat::Srt => "subrip",
             SubFormat::WebVtt => "webvtt",
             SubFormat::Pgs => "pgs",
+            SubFormat::VobSub => "vobsub",
         }
     }
 }
@@ -131,6 +134,10 @@ impl SubTrackCollector {
             }
             SubFormat::WebVtt => {
                 buf.extend_from_slice(b"WEBVTT\n\n");
+            }
+            SubFormat::VobSub => {
+                let (width, height, palette) = parse_vobsub_extradata(extradata);
+                write_gvob_header(&mut buf, width, height, &palette);
             }
             SubFormat::Srt | SubFormat::Pgs => {}
         }
@@ -203,7 +210,7 @@ impl SubTrackCollector {
                 );
                 self.append_bytes(cue.as_bytes());
             }
-            SubFormat::Pgs => {}
+            SubFormat::Pgs | SubFormat::VobSub => {}
         }
     }
 
@@ -223,6 +230,97 @@ impl SubTrackCollector {
         append_sup_segments(&mut framed, raw, pts_90k, dts_90k);
         self.append_bytes(&framed);
     }
+
+    /// Appends one DVD SPU packet into the self-contained `GVOB` v1 container
+    /// (`[8B BE pts_ms][4B BE duration_ms][4B BE spu_len][spu_data]`) and
+    /// updates the header cue_count at bytes [57..61].
+    fn push_vobsub_packet(&mut self, raw: &[u8], pts_ms: i64, duration_ms: u32) {
+        if self.capped || raw.is_empty() || raw.len() > (u32::MAX as usize) {
+            return;
+        }
+        let need = 8 + 4 + 4 + raw.len();
+        if self.buf.len().saturating_add(need) > MAX_SUBTITLE_STREAM_BYTES {
+            self.capped = true;
+            return;
+        }
+        self.buf.extend_from_slice(&pts_ms.to_be_bytes());
+        self.buf.extend_from_slice(&duration_ms.to_be_bytes());
+        self.buf.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        self.buf.extend_from_slice(raw);
+        self.cue_index = self.cue_index.saturating_add(1);
+        if self.buf.len() >= GVOB_HEADER_LEN {
+            self.buf[57..61].copy_from_slice(&self.cue_index.to_be_bytes());
+        }
+    }
+}
+
+/// Fixed byte length of the `GVOB` v1 binary header:
+/// `"GVOB"` (4) + version (1) + width (2) + height (2) + 16*RGB palette (48) + cue_count (4) = 61 bytes.
+pub const GVOB_HEADER_LEN: usize = 61;
+
+fn default_vobsub_palette() -> [[u8; 3]; 16] {
+    [
+        [0x00, 0x00, 0x00],
+        [0xFF, 0xFF, 0xFF],
+        [0x10, 0x10, 0x10],
+        [0xEB, 0xEB, 0xEB],
+        [0x80, 0x80, 0x80],
+        [0xC0, 0xC0, 0xC0],
+        [0x40, 0x40, 0x40],
+        [0xFF, 0xFF, 0x00],
+        [0x00, 0x00, 0x00],
+        [0xFF, 0xFF, 0xFF],
+        [0x20, 0x20, 0x20],
+        [0xD0, 0xD0, 0xD0],
+        [0x60, 0x60, 0x60],
+        [0xA0, 0xA0, 0xA0],
+        [0xE0, 0xE0, 0x00],
+        [0xFF, 0xFF, 0xFF],
+    ]
+}
+
+pub fn parse_vobsub_extradata(extradata: &[u8]) -> (u16, u16, [[u8; 3]; 16]) {
+    let mut width: u16 = 720;
+    let mut height: u16 = 480;
+    let mut palette = default_vobsub_palette();
+
+    let text = String::from_utf8_lossy(trim_trailing_nuls(extradata));
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("size:") {
+            let dims = rest.trim();
+            if let Some((w_str, h_str)) = dims.split_once('x').or_else(|| dims.split_once('X')) {
+                if let (Ok(w), Ok(h)) = (w_str.trim().parse::<u16>(), h_str.trim().parse::<u16>()) {
+                    if w > 0 && h > 0 && w <= 4096 && h <= 4096 {
+                        width = w;
+                        height = h;
+                    }
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("palette:") {
+            for (i, token) in rest.split(',').take(16).enumerate() {
+                let hex = token.trim().trim_start_matches("0x").trim_start_matches("0X");
+                if hex.len() == 6 {
+                    if let Ok(v) = u32::from_str_radix(hex, 16) {
+                        palette[i] = [((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8];
+                    }
+                }
+            }
+        }
+    }
+
+    (width, height, palette)
+}
+
+pub fn write_gvob_header(buf: &mut Vec<u8>, width: u16, height: u16, palette: &[[u8; 3]; 16]) {
+    buf.extend_from_slice(b"GVOB");
+    buf.push(1u8);
+    buf.extend_from_slice(&width.to_be_bytes());
+    buf.extend_from_slice(&height.to_be_bytes());
+    for rgb in palette {
+        buf.extend_from_slice(rgb);
+    }
+    buf.extend_from_slice(&0u32.to_be_bytes()); // cue_count placeholder at [57..61]
 }
 
 fn is_already_sup_framed(raw: &[u8]) -> bool {
@@ -616,6 +714,23 @@ pub fn run_extract_subs(
                             pts_90k
                         };
                         col.push_pgs_packet(raw, pts_90k, dts_90k);
+                    } else if col.format == SubFormat::VobSub {
+                        let start_ms = if col.time_base.den > 0 {
+                            unsafe { ffi::av_rescale_q(raw_ts, col.time_base, ms_tb) }.max(0)
+                        } else {
+                            0
+                        };
+                        let dur_ms = if dur > 0 && col.time_base.den > 0 {
+                            let d = unsafe { ffi::av_rescale_q(dur, col.time_base, ms_tb) };
+                            if d > 0 {
+                                d.min(u32::MAX as i64) as u32
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        col.push_vobsub_packet(raw, start_ms, dur_ms);
                     } else {
                         let start_ms = if col.time_base.den > 0 {
                             unsafe { ffi::av_rescale_q(raw_ts, col.time_base, ms_tb) }.max(0)
@@ -642,7 +757,7 @@ pub fn run_extract_subs(
             return JobResult::canceled(emitted_count);
         }
         if let Some(col) = collectors.get(&idx) {
-            if col.buf.is_empty() {
+            if col.buf.is_empty() || (col.format == SubFormat::VobSub && col.cue_index == 0) {
                 continue;
             }
             if let Err(e) = write_subtitle_record(
@@ -755,5 +870,43 @@ mod tests {
         assert_eq!(&out[15..17], b"PG");
         assert_eq!(out[25], 0x80);
         assert!(is_already_sup_framed(&out));
+    }
+
+    #[test]
+    fn vobsub_gvob_encoding_parses_extradata_and_updates_cue_count() {
+        let extra = b"size: 720x576\npalette: 000000, ffffff, 112233, 445566, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, 000000, abcdef\n";
+        let (w, h, pal) = parse_vobsub_extradata(extra);
+        assert_eq!((w, h), (720, 576));
+        assert_eq!(pal[0], [0x00, 0x00, 0x00]);
+        assert_eq!(pal[1], [0xFF, 0xFF, 0xFF]);
+        assert_eq!(pal[2], [0x11, 0x22, 0x33]);
+        assert_eq!(pal[15], [0xAB, 0xCD, 0xEF]);
+
+        let mut col = SubTrackCollector::new(
+            4,
+            ffi::AV_CODEC_ID_DVD_SUBTITLE,
+            SubFormat::VobSub,
+            rational(1, 1000),
+            extra,
+        );
+        assert_eq!(col.buf.len(), GVOB_HEADER_LEN);
+        assert_eq!(&col.buf[0..4], b"GVOB");
+        assert_eq!(col.buf[4], 1);
+        assert_eq!(u16::from_be_bytes([col.buf[5], col.buf[6]]), 720);
+        assert_eq!(u16::from_be_bytes([col.buf[7], col.buf[8]]), 576);
+
+        col.push_vobsub_packet(&[0x00, 0x0A, 0x00, 0x04, 0xAA, 0xBB], 12_345, 2_500);
+        col.push_vobsub_packet(&[0x00, 0x08, 0x00, 0x04, 0xCC], 20_000, 0);
+        assert_eq!(u32::from_be_bytes([col.buf[57], col.buf[58], col.buf[59], col.buf[60]]), 2);
+        assert_eq!(
+            i64::from_be_bytes(col.buf[61..69].try_into().unwrap()),
+            12_345
+        );
+        assert_eq!(
+            u32::from_be_bytes(col.buf[69..73].try_into().unwrap()),
+            2_500
+        );
+        assert_eq!(u32::from_be_bytes(col.buf[73..77].try_into().unwrap()), 6);
+        assert_eq!(&col.buf[77..83], &[0x00, 0x0A, 0x00, 0x04, 0xAA, 0xBB]);
     }
 }

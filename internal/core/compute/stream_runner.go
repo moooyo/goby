@@ -354,18 +354,7 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		}
 	}
 
-	var runErr error
-	if mfRunner, ok := s.runner.(MediaFrameBackendRunner); ok {
-		runErr = mfRunner.RunStreamFrames(runCtx, req, emitPart)
-	} else if progRunner, ok := s.runner.(ProgressiveBackendRunner); ok {
-		runErr = progRunner.RunStreamProgressive(runCtx, req, func(segIdx int, chunk []byte, isFinal bool) error {
-			return emitPart(segIdx, mediaframe.Header{}, chunk, isFinal)
-		})
-	} else {
-		runErr = s.runner.RunStream(runCtx, req, func(segIdx int, data []byte) error {
-			return emitPart(segIdx, mediaframe.Header{}, data, true)
-		})
-	}
+	runErr := s.runner.RunStreamFrames(runCtx, req, emitPart)
 	if errors.Is(runErr, errBatchComplete) {
 		return nil
 	}

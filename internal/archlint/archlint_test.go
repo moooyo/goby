@@ -277,14 +277,17 @@ func TestNoCLIFfmpegInProductionCode(t *testing.T) {
 }
 
 // TestNoGoMediaIndexBuilderInProductionCode enforces that production Go code
-// never calls the test-only Go container index builders (cmaf.IndexMultiAudio
-// or cmaf.MarshalMultiAudioIndex). Production goby.idx.v2 index building runs
-// exclusively in the resident Rust goby-gpu-helper (kind="build_index").
+// never imports the test-only Go container index builder package
+// (internal/kernel/cmaf/cmaftest) or invokes its index builder entry points.
+// Production goby.idx.v2 index building runs exclusively in the resident Rust
+// goby-gpu-helper (kind="build_index").
 func TestNoGoMediaIndexBuilderInProductionCode(t *testing.T) {
 	root := repoRoot(t)
+	forbiddenImport := modulePath + "/internal/kernel/cmaf/cmaftest"
 	forbiddenCalls := []string{
 		"IndexMultiAudio(",
 		"MarshalMultiAudioIndex(",
+		"BuildIndexBlob(",
 	}
 	for _, top := range []string{"cmd", "internal"} {
 		base := filepath.Join(root, top)
@@ -294,8 +297,20 @@ func TestNoGoMediaIndexBuilderInProductionCode(t *testing.T) {
 			}
 			rel, _ := filepath.Rel(root, path)
 			rel = filepath.ToSlash(rel)
-			if strings.HasPrefix(rel, "internal/kernel/cmaf/test_builder_") {
+			if strings.HasPrefix(rel, "internal/kernel/cmaf/cmaftest/") {
 				return nil
+			}
+			fset := token.NewFileSet()
+			file, perr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+			if perr != nil {
+				t.Errorf("parse %s: %v", rel, perr)
+				return nil
+			}
+			for _, imp := range file.Imports {
+				impPath := strings.Trim(imp.Path.Value, `"`)
+				if impPath == forbiddenImport || strings.HasPrefix(impPath, forbiddenImport+"/") {
+					t.Errorf("%s imports test-only %s in production code; production goby.idx.v2 index building must run in Rust goby-gpu-helper", rel, impPath)
+				}
 			}
 			data, rerr := os.ReadFile(path)
 			if rerr != nil {
@@ -303,9 +318,9 @@ func TestNoGoMediaIndexBuilderInProductionCode(t *testing.T) {
 				return nil
 			}
 			src := string(data)
-			for _, token := range forbiddenCalls {
-				if strings.Contains(src, token) {
-					t.Errorf("%s calls %s in production code; production goby.idx.v2 index building must run in Rust goby-gpu-helper", rel, token)
+			for _, tok := range forbiddenCalls {
+				if strings.Contains(src, tok) {
+					t.Errorf("%s calls %s in production code; production goby.idx.v2 index building must run in Rust goby-gpu-helper", rel, tok)
 				}
 			}
 			return nil

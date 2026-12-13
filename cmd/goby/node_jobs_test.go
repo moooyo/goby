@@ -50,16 +50,6 @@ func (s *memEmbeddedSubtitleAndAttachmentStore) ReplaceExternalSubtitles(context
 	return nil
 }
 
-func (s *memEmbeddedSubtitleAndAttachmentStore) GetEmbeddedSubtitleCodecs(_ context.Context, _ int64) (map[int]string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make(map[int]string, len(s.codecs))
-	for k, v := range s.codecs {
-		out[k] = v
-	}
-	return out, nil
-}
-
 func (s *memEmbeddedSubtitleAndAttachmentStore) SetEmbeddedSubtitleBlob(_ context.Context, _ int64, streamIndex int, blobKey string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -108,42 +98,6 @@ func (s *memEmbeddedSubtitleAndAttachmentStore) ReplaceContainerChapters(_ conte
 	copy(cp, chapters)
 	s.chapters[assetID] = cp
 	return nil
-}
-
-func TestPlanEmbeddedSubtitleExtraction(t *testing.T) {
-	codecs := map[int]string{
-		2: "ass",
-		3: "ssa",
-		4: "subrip",
-		5: "mov_text",
-		6: "hdmv_pgs_subtitle",
-		7: "dvdsub",
-		8: "pgs",
-		9: "vobsub",
-	}
-	planned := planEmbeddedSubtitleExtraction([]int{2, 2, 3, 4, 5, 6, 7, 8, 9}, codecs, "/tmp/subs")
-	if len(planned) != 6 {
-		t.Fatalf("expected 6 extractable tracks (text + PGS, skipping dvdsub/vobsub/duplicates), got %d: %+v", len(planned), planned)
-	}
-
-	if planned[0].StreamIndex != 2 || planned[0].FFmpegCodec != "copy" || planned[0].StoredCodec != "ass" || !strings.HasSuffix(planned[0].OutputPath, ".ass") {
-		t.Fatalf("unexpected ASS plan: %+v", planned[0])
-	}
-	if planned[1].StreamIndex != 3 || planned[1].FFmpegCodec != "copy" || planned[1].StoredCodec != "ssa" || !strings.HasSuffix(planned[1].OutputPath, ".ssa") {
-		t.Fatalf("unexpected SSA plan: %+v", planned[1])
-	}
-	if planned[2].StreamIndex != 4 || planned[2].FFmpegCodec != "webvtt" || planned[2].StoredCodec != "webvtt" || !strings.HasSuffix(planned[2].OutputPath, ".vtt") {
-		t.Fatalf("unexpected subrip plan: %+v", planned[2])
-	}
-	if planned[3].StreamIndex != 5 || planned[3].FFmpegCodec != "webvtt" || planned[3].StoredCodec != "webvtt" || !strings.HasSuffix(planned[3].OutputPath, ".vtt") {
-		t.Fatalf("unexpected mov_text plan: %+v", planned[3])
-	}
-	if planned[4].StreamIndex != 6 || planned[4].FFmpegCodec != "copy" || planned[4].StoredCodec != "pgs" || !strings.HasSuffix(planned[4].OutputPath, ".sup") {
-		t.Fatalf("unexpected hdmv_pgs_subtitle plan: %+v", planned[4])
-	}
-	if planned[5].StreamIndex != 8 || planned[5].FFmpegCodec != "copy" || planned[5].StoredCodec != "pgs" || !strings.HasSuffix(planned[5].OutputPath, ".sup") {
-		t.Fatalf("unexpected pgs plan: %+v", planned[5])
-	}
 }
 
 func TestClassifyChapterMarkerKind(t *testing.T) {

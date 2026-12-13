@@ -5,15 +5,19 @@ import {
   type JassubInstanceLike,
 } from '../../lib/subtitles/ass/jassubRuntime.ts';
 import { PgsCanvasRenderer } from '../../lib/subtitles/pgs/renderer.ts';
+import { VobSubCanvasRenderer } from '../../lib/subtitles/vobsub/renderer.ts';
 import {
   canRenderClientPGS,
+  canRenderClientVobSub,
   disableClientASS,
   disableClientPGS,
+  disableClientVobSub,
 } from '../../lib/subtitles/subtitleCapabilities.ts';
 import {
   applyVttBottomOffset,
   isAssCodec,
   isPgsCodec,
+  isVobSubCodec,
   isVttOrSrtCodec,
   resolveAssFontUrls,
   shiftVttTimestamps,
@@ -53,6 +57,7 @@ export function useSubtitleRenderer({
   const vttBlobUrlRef = useRef<string>('');
   const jassubRef = useRef<JassubInstanceLike | null>(null);
   const pgsRendererRef = useRef<PgsCanvasRenderer | null>(null);
+  const vobsubRendererRef = useRef<VobSubCanvasRenderer | null>(null);
 
   const buildProcessedVtt = useCallback((rawVtt: string, offsetMs: number, bottomOffset: number) => {
     const shifted = shiftVttTimestamps(rawVtt, offsetMs);
@@ -71,7 +76,7 @@ export function useSubtitleRenderer({
         ? session.subtitle_tracks.find((t) => t.index === selectedSubIdx)
         : undefined;
 
-    if (!track || !track.url || session.subtitle_delivery === 'burn_in') {
+    if (!track || (!track.url && !track.manifest_url) || session.subtitle_delivery === 'burn_in') {
       rawVttRef.current = '';
       if (vttBlobUrlRef.current) {
         URL.revokeObjectURL(vttBlobUrlRef.current);
@@ -81,10 +86,23 @@ export function useSubtitleRenderer({
       return;
     }
 
-    let resolvedSubUrl: string;
-    try {
-      resolvedSubUrl = api.resolveMediaUrl(track.url);
-    } catch {
+    let resolvedSubUrl = '';
+    if (track.url) {
+      try {
+        resolvedSubUrl = api.resolveMediaUrl(track.url);
+      } catch {
+        resolvedSubUrl = '';
+      }
+    }
+    let resolvedManifestUrl: string | undefined;
+    if (track.manifest_url) {
+      try {
+        resolvedManifestUrl = api.resolveMediaUrl(track.manifest_url);
+      } catch {
+        resolvedManifestUrl = undefined;
+      }
+    }
+    if (!resolvedSubUrl && !resolvedManifestUrl) {
       rawVttRef.current = '';
       setVttBlobUrl('');
       return;
@@ -93,6 +111,7 @@ export function useSubtitleRenderer({
     const controller = new AbortController();
     let jassubInstance: JassubInstanceLike | null = null;
     let pgsRenderer: PgsCanvasRenderer | null = null;
+    let vobsubRenderer: VobSubCanvasRenderer | null = null;
 
     if (isAssCodec(track.codec)) {
       rawVttRef.current = '';
@@ -156,6 +175,8 @@ export function useSubtitleRenderer({
           video,
           canvas: pgsCanvas,
           url: resolvedSubUrl,
+          manifestUrl: resolvedManifestUrl,
+          resolveWindowUrl: (raw) => api.resolveMediaUrl(raw),
           timeOffsetMs: subtitleOffsetMsRef.current,
         });
         pgsRenderer = renderer;
@@ -167,6 +188,29 @@ export function useSubtitleRenderer({
             err instanceof Error
               ? `Client PGS subtitle fallback: ${err.message}`
               : 'Client PGS subtitle failed; switching to server fallback.',
+          );
+          onFallbackRenegotiate();
+        });
+      }
+    } else if (isVobSubCodec(track.codec)) {
+      rawVttRef.current = '';
+      setVttBlobUrl('');
+      if (pgsCanvas && resolvedSubUrl && canRenderClientVobSub()) {
+        const renderer = new VobSubCanvasRenderer({
+          video,
+          canvas: pgsCanvas,
+          url: resolvedSubUrl,
+          timeOffsetMs: subtitleOffsetMsRef.current,
+        });
+        vobsubRenderer = renderer;
+        vobsubRendererRef.current = renderer;
+        void renderer.load().catch((err) => {
+          if (controller.signal.aborted) return;
+          disableClientVobSub();
+          onNotify(
+            err instanceof Error
+              ? `Client VobSub subtitle fallback: ${err.message}`
+              : 'Client VobSub subtitle failed; switching to server fallback.',
           );
           onFallbackRenegotiate();
         });
@@ -220,6 +264,12 @@ export function useSubtitleRenderer({
         }
         pgsRenderer.dispose();
       }
+      if (vobsubRenderer) {
+        if (vobsubRendererRef.current === vobsubRenderer) {
+          vobsubRendererRef.current = null;
+        }
+        vobsubRenderer.dispose();
+      }
       if (vttBlobUrlRef.current) {
         URL.revokeObjectURL(vttBlobUrlRef.current);
         vttBlobUrlRef.current = '';
@@ -245,6 +295,9 @@ export function useSubtitleRenderer({
     }
     if (pgsRendererRef.current) {
       pgsRendererRef.current.setTimeOffsetMs(subtitleOffsetMs);
+    }
+    if (vobsubRendererRef.current) {
+      vobsubRendererRef.current.setTimeOffsetMs(subtitleOffsetMs);
     }
     if (rawVttRef.current) {
       const processed = buildProcessedVtt(rawVttRef.current, subtitleOffsetMs, subBottomOffset);

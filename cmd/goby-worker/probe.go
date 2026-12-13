@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"strings"
 
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
@@ -13,23 +12,4 @@ import (
 func ProbeHardware(ctx context.Context, helperBin, backend, devicePath string) ffmpeg.HardwareMatrix {
 	hw, _ := gpupool.ProbeHardwareWithHelper(ctx, helperBin, backend, devicePath)
 	return hw
-}
-
-func normalizeHWBackend(backend string) string {
-	switch strings.ToLower(strings.TrimSpace(backend)) {
-	case "", ffmpeg.BackendSoftware:
-		return ffmpeg.BackendSoftware
-	case ffmpeg.BackendVAAPI:
-		return ffmpeg.BackendVAAPI
-	case ffmpeg.BackendNVENC:
-		return ffmpeg.BackendNVENC
-	case ffmpeg.BackendCUDA:
-		return ffmpeg.BackendCUDA
-	case ffmpeg.BackendQSV:
-		return ffmpeg.BackendQSV
-	case ffmpeg.BackendVulkan:
-		return ffmpeg.BackendVulkan
-	default:
-		return ffmpeg.BackendSoftware
-	}
 }

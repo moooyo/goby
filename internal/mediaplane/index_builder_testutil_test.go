@@ -3,7 +3,7 @@ package mediaplane
 import (
 	"context"
 
-	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -28,14 +28,10 @@ func (testGoMediaIndexBuilder) BuildMediaIndex(
 	}
 	defer func() { _ = ra.Close() }()
 
-	idx, err := cmaf.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
+	opts := cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true}
+	blob, err := cmaftest.BuildIndexBlob(ra, size, videoIdx, audioIdxs, sourceMtimeNS, opts)
 	if err != nil && len(audioIdxs) > 0 {
-		idx, err = cmaf.IndexMultiAudio(ra, size, videoIdx, nil)
+		blob, err = cmaftest.BuildIndexBlob(ra, size, videoIdx, nil, sourceMtimeNS, opts)
 	}
-	if err != nil {
-		return nil, err
-	}
-	return cmaf.MarshalMultiAudioIndex(idx, sourceMtimeNS, cmaf.IndexEncodeOptions{
-		IncludePrebuiltInits: true,
-	})
+	return blob, err
 }

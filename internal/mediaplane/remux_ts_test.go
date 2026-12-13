@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/mpegts"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -21,12 +22,12 @@ func TestRemuxTSRoutesColdIndexBlobAndSegCache(t *testing.T) {
 	ctx := context.Background()
 	mp4Bytes := buildSyntheticAVMP4()
 
-	// Precompute goby.idx.v1 index blob for cold-start zero-seek verification.
-	origIdx, err := cmaf.IndexMultiAudio(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
+	// Precompute goby.idx.v2 index blob for cold-start zero-seek verification.
+	origIdx, err := cmaftest.BuildIndex(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
 	if err != nil {
-		t.Fatalf("IndexMultiAudio: %v", err)
+		t.Fatalf("BuildIndex: %v", err)
 	}
-	idxBlobBytes, err := cmaf.MarshalMultiAudioIndex(origIdx, 1735689600_000000000, cmaf.IndexEncodeOptions{
+	idxBlobBytes, err := cmaftest.MarshalMultiAudioIndex(origIdx, 1735689600_000000000, cmaftest.IndexEncodeOptions{
 		IncludePrebuiltInits: true,
 	})
 	if err != nil {

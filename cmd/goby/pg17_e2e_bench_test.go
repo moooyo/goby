@@ -34,6 +34,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -343,7 +344,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 		// Tier 2: Audio-Only CMAF transcode (AAC -> Opus CMAF).
 		var audioInit []byte
 		var audioSegs int
-		err := runner.RunStream(ctx, compute.SegmentRequest{
+		err := runner.RunStreamFrames(ctx, compute.SegmentRequest{
 			SessionID:       viewer.ID,
 			AssetID:         assetID,
 			MediaRevision:   1,
@@ -363,10 +364,10 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 				StartMS:           0,
 				SegmentDurationMS: 4000,
 			},
-		}, func(segIdx int, data []byte) error {
+		}, func(segIdx int, _ mediaframe.Header, data []byte, isFinal bool) error {
 			if segIdx == -1 {
 				audioInit = append([]byte(nil), data...)
-			} else if len(data) > 0 {
+			} else if isFinal {
 				audioSegs++
 			}
 			return nil
@@ -382,7 +383,7 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 		// Tier 3: 4s Deterministic-Grid AV1+AAC CMAF transcode.
 		var videoInit []byte
 		var videoSegs int
-		err = runner.RunStream(ctx, compute.SegmentRequest{
+		err = runner.RunStreamFrames(ctx, compute.SegmentRequest{
 			SessionID:       viewer.ID,
 			AssetID:         assetID,
 			MediaRevision:   1,
@@ -413,10 +414,10 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 				Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
 				Threads:          2,
 			},
-		}, func(segIdx int, data []byte) error {
+		}, func(segIdx int, _ mediaframe.Header, data []byte, isFinal bool) error {
 			if segIdx == -1 {
 				videoInit = append([]byte(nil), data...)
-			} else if len(data) > 0 {
+			} else if isFinal {
 				videoSegs++
 			}
 			return nil
@@ -627,7 +628,7 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 			initSeg []byte
 			seg1    []byte
 		)
-		err := runner.RunStream(ctx, compute.SegmentRequest{
+		err := runner.RunStreamFrames(ctx, compute.SegmentRequest{
 			SessionID:      2001,
 			AssetID:        9001,
 			MediaRevision:  1,
@@ -657,11 +658,11 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 				Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
 				Threads:          2,
 			},
-		}, func(segIdx int, data []byte) error {
+		}, func(segIdx int, _ mediaframe.Header, data []byte, _ bool) error {
 			if segIdx == -1 {
 				initSeg = append([]byte(nil), data...)
-			} else if segIdx == 1 && len(seg1) == 0 {
-				seg1 = append([]byte(nil), data...)
+			} else if segIdx == 1 {
+				seg1 = append(seg1, data...)
 			}
 			return nil
 		})

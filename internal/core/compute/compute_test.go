@@ -31,6 +31,44 @@ import (
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
 
+func testRunStream(ctx context.Context, runner BackendRunner, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	pending := make(map[int][]byte)
+	return runner.RunStreamFrames(ctx, req, func(segIndex int, _ mediaframe.Header, payload []byte, isFinal bool) error {
+		if !isFinal {
+			if len(payload) > 0 {
+				pending[segIndex] = append(pending[segIndex], payload...)
+			}
+			return nil
+		}
+		if buf, had := pending[segIndex]; had {
+			delete(pending, segIndex)
+			if len(payload) > 0 {
+				buf = append(buf, payload...)
+			}
+			return emit(segIndex, buf)
+		}
+		return emit(segIndex, payload)
+	})
+}
+
+func startTestMFResponse(w http.ResponseWriter) *mediaframe.Writer {
+	w.Header().Set("Content-Type", mediaframe.ContentType)
+	w.WriteHeader(http.StatusOK)
+	return mediaframe.NewWriter(w)
+}
+
+func writeTestMFInit(mw *mediaframe.Writer, data []byte) {
+	_ = mw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, data)
+}
+
+func writeTestMFSeg(mw *mediaframe.Writer, segIdx int, data []byte) {
+	_ = mw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: uint32(segIdx), PartIndex: 0}, data)
+}
+
+func writeTestMFEOS(mw *mediaframe.Writer) {
+	_ = mw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
+}
+
 func TestWorkerRegistryCapabilityMatchingAndLifecycle(t *testing.T) {
 	ctx := context.Background()
 	eventBus := bus.NewMemoryBus("test-node")
@@ -273,7 +311,10 @@ func newSyntheticStreamRunner(maxSeg int, emitDelay time.Duration) *syntheticStr
 	}
 }
 
-func (r *syntheticStreamRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
+func (r *syntheticStreamRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	emit := func(segIndex int, data []byte) error {
+		return emitPart(segIndex, mediaframe.Header{}, data, true)
+	}
 	r.starts.Add(1)
 	cur := r.active.Add(1)
 	for {
@@ -964,19 +1005,13 @@ func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
 		seenDemuxFormats = append(seenDemuxFormats, hdr.DemuxInputFormat)
 		mu.Unlock()
 
-		w.WriteHeader(http.StatusOK)
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
-			Index: -1,
-			Data:  []byte("remote-init-" + hdr.InputMode),
-		})
+		mw := startTestMFResponse(w)
+		writeTestMFInit(mw, []byte("remote-init-"+hdr.InputMode))
 		for i := 0; i < 3; i++ {
-			idx := int32(hdr.StartSegment + i)
-			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
-				Index: idx,
-				Data:  []byte(fmt.Sprintf("remote-%s-seg-%d", hdr.InputMode, idx)),
-			})
+			idx := hdr.StartSegment + i
+			writeTestMFSeg(mw, idx, []byte(fmt.Sprintf("remote-%s-seg-%d", hdr.InputMode, idx)))
 		}
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+		writeTestMFEOS(mw)
 	}))
 	defer srv.Close()
 
@@ -1091,13 +1126,13 @@ func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
 		CallerID: "rogue-node",
 		Client:   srv.Client(),
 	}
-	if err := badRunner.RunStream(ctx, rangeReq, func(int, []byte) error { return nil }); !errors.Is(err, workerwire.ErrUnauthorized) {
+	if err := testRunStream(ctx, badRunner, rangeReq, func(int, []byte) error { return nil }); !errors.Is(err, workerwire.ErrUnauthorized) {
 		t.Fatalf("expected workerwire.ErrUnauthorized for bad HMAC secret, got %v", err)
 	}
 
 	// 4. Verify remote HTTP 503 maps cleanly to ErrPoolBusy.
 	forceBusy.Store(true)
-	if err := remoteRunner.RunStream(ctx, rangeReq, func(int, []byte) error { return nil }); !errors.Is(err, ErrPoolBusy) {
+	if err := testRunStream(ctx, remoteRunner, rangeReq, func(int, []byte) error { return nil }); !errors.Is(err, ErrPoolBusy) {
 		t.Fatalf("expected ErrPoolBusy on remote HTTP 503, got %v", err)
 	}
 	forceBusy.Store(false)
@@ -1624,7 +1659,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 			emitted = make(map[int][]byte)
 			order   []int
 		)
-		err := runner.RunStream(ctx, SegmentRequest{
+		err := testRunStream(ctx, runner,SegmentRequest{
 			SessionID:      1,
 			AssetID:        42,
 			MediaRevision:  1,
@@ -1686,7 +1721,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 			initSeg []byte
 			emitted = make(map[int][]byte)
 		)
-		err := runner.RunStream(ctx, SegmentRequest{
+		err := testRunStream(ctx, runner,SegmentRequest{
 			SessionID:      2,
 			AssetID:        43,
 			MediaRevision:  1,
@@ -1741,7 +1776,7 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 			initSeg []byte
 			emitted = make(map[int][]byte)
 		)
-		err := runner.RunStream(ctx, SegmentRequest{
+		err := testRunStream(ctx, runner,SegmentRequest{
 			SessionID:      3,
 			AssetID:        44,
 			MediaRevision:  1,
@@ -1894,7 +1929,7 @@ func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
 			order   []int
 			emitted = make(map[int][]byte)
 		)
-		err := runner.RunStream(ctx, SegmentRequest{
+		err := testRunStream(ctx, runner,SegmentRequest{
 			SessionID:       10,
 			AssetID:         100,
 			MediaRevision:   1,
@@ -1977,7 +2012,7 @@ func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
 			order   []int
 			emitted = make(map[int][]byte)
 		)
-		err = runner.RunStream(ctx, SegmentRequest{
+		err = testRunStream(ctx, runner,SegmentRequest{
 			SessionID:       11,
 			AssetID:         101,
 			MediaRevision:   1,
@@ -2054,10 +2089,10 @@ func TestRemoteWorkerRunnerSlicesBoundedAudioSegmentSchedule(t *testing.T) {
 			return
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
-		w.WriteHeader(http.StatusOK)
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: int32(gotJob.StartSegment), Data: []byte("seg")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+		mw := startTestMFResponse(w)
+		writeTestMFInit(mw, []byte("init"))
+		writeTestMFSeg(mw, gotJob.StartSegment, []byte("seg"))
+		writeTestMFEOS(mw)
 	}))
 	defer srv.Close()
 
@@ -2089,7 +2124,7 @@ func TestRemoteWorkerRunnerSlicesBoundedAudioSegmentSchedule(t *testing.T) {
 		Client:         srv.Client(),
 		WindowSegments: 4,
 	}
-	err = runner.RunStream(ctx, SegmentRequest{
+	err = testRunStream(ctx, runner,SegmentRequest{
 		SessionID:       901,
 		AssetID:         902,
 		MediaRevision:   1,
@@ -2369,10 +2404,10 @@ func TestRemoteWorkerRunnerRankedFailoverAndWorkerOwnedSlotAdmission(t *testing.
 			return
 		}
 		w.Header().Set(workerwire.HeaderWorkerFreeSlots, "3")
-		w.WriteHeader(http.StatusOK)
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("w1-init")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("w1-seg-0")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+		mw := startTestMFResponse(w)
+		writeTestMFInit(mw, []byte("w1-init"))
+		writeTestMFSeg(mw, 0, []byte("w1-seg-0"))
+		writeTestMFEOS(mw)
 	}))
 	defer srv1.Close()
 
@@ -2390,10 +2425,10 @@ func TestRemoteWorkerRunnerRankedFailoverAndWorkerOwnedSlotAdmission(t *testing.
 		w3Bodies = append(w3Bodies, string(body))
 		w3BodyLog.Unlock()
 		w.Header().Set(workerwire.HeaderWorkerFreeSlots, "1")
-		w.WriteHeader(http.StatusOK)
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("w3-init")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("w3-seg-0")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+		mw := startTestMFResponse(w)
+		writeTestMFInit(mw, []byte("w3-init"))
+		writeTestMFSeg(mw, 0, []byte("w3-seg-0"))
+		writeTestMFEOS(mw)
 	}))
 	defer srv3.Close()
 
@@ -2448,7 +2483,7 @@ func TestRemoteWorkerRunnerRankedFailoverAndWorkerOwnedSlotAdmission(t *testing.
 	}
 
 	emitted := make(map[int]string)
-	if err := runner.RunStream(ctx, req, func(idx int, data []byte) error {
+	if err := testRunStream(ctx, runner,req, func(idx int, data []byte) error {
 		emitted[idx] = string(data)
 		return nil
 	}); err != nil {
@@ -2471,7 +2506,7 @@ func TestRemoteWorkerRunnerRankedFailoverAndWorkerOwnedSlotAdmission(t *testing.
 
 	// Immediately (within 500ms): w1-busy is in 500ms busy cooldown AND w2-dead is in 15s unhealthy backoff,
 	// so the next request routes directly to w3-good without wasting RTTs on w1 or w2.
-	if err := runner.RunStream(ctx, req, func(int, []byte) error { return nil }); err != nil {
+	if err := testRunStream(ctx, runner,req, func(int, []byte) error { return nil }); err != nil {
 		t.Fatalf("second RunStream: %v", err)
 	}
 	if w1Hits.Load() != 1 || w2Hits.Load() != 1 || w3Hits.Load() != 2 {
@@ -2486,7 +2521,7 @@ func TestRemoteWorkerRunnerRankedFailoverAndWorkerOwnedSlotAdmission(t *testing.
 		t.Fatalf("Delete w3: %v", err)
 	}
 	emittedW1 := make(map[int]string)
-	if err := runner.RunStream(ctx, req, func(idx int, data []byte) error {
+	if err := testRunStream(ctx, runner,req, func(idx int, data []byte) error {
 		emittedW1[idx] = string(data)
 		return nil
 	}); err != nil {
@@ -2499,7 +2534,7 @@ func TestRemoteWorkerRunnerRankedFailoverAndWorkerOwnedSlotAdmission(t *testing.
 
 	// If all eligible workers return 503 slots_busy, RunStream returns ErrPoolBusy.
 	w1Status.Store(http.StatusServiceUnavailable)
-	if err := runner.RunStream(ctx, req, func(int, []byte) error { return nil }); !errors.Is(err, ErrPoolBusy) {
+	if err := testRunStream(ctx, runner,req, func(int, []byte) error { return nil }); !errors.Is(err, ErrPoolBusy) {
 		t.Fatalf("expected ErrPoolBusy when all eligible workers return 503, got %v", err)
 	}
 }
@@ -2528,10 +2563,10 @@ func TestRemoteWorkerDrainingLocalExclusionAndTieBreakSpread(t *testing.T) {
 		healthyHits.Add(1)
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set(workerwire.HeaderWorkerFreeSlots, "3")
-		w.WriteHeader(http.StatusOK)
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("ok-init")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("ok-seg-0")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+		mw := startTestMFResponse(w)
+		writeTestMFInit(mw, []byte("ok-init"))
+		writeTestMFSeg(mw, 0, []byte("ok-seg-0"))
+		writeTestMFEOS(mw)
 	}))
 	defer srvHealthy.Close()
 
@@ -2570,11 +2605,11 @@ func TestRemoteWorkerDrainingLocalExclusionAndTieBreakSpread(t *testing.T) {
 	}
 
 	// First request hits w-draining (503 draining), flips it draining locally with 0 DB writes, and fails over to w-healthy.
-	if err := runner.RunStream(ctx, req, func(int, []byte) error { return nil }); err != nil {
+	if err := testRunStream(ctx, runner,req, func(int, []byte) error { return nil }); err != nil {
 		t.Fatalf("first RunStream: %v", err)
 	}
 	// Second request must skip w-draining completely.
-	if err := runner.RunStream(ctx, req, func(int, []byte) error { return nil }); err != nil {
+	if err := testRunStream(ctx, runner,req, func(int, []byte) error { return nil }); err != nil {
 		t.Fatalf("second RunStream: %v", err)
 	}
 	if drainHits.Load() != 1 || healthyHits.Load() != 2 {
@@ -2660,7 +2695,7 @@ func TestHybridRunnerResilientFallback(t *testing.T) {
 
 	// 1. Remote 503 (ErrPoolBusy) falls back to local HelperPoolRunner when local POSIX input is available.
 	statusCode.Store(http.StatusServiceUnavailable)
-	err = hybrid.RunStream(ctx, posixReq, func(int, []byte) error { return nil })
+	err = testRunStream(ctx, hybrid,posixReq, func(int, []byte) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "resident Rust media engine pool is not configured") {
 		t.Fatalf("expected HybridRunner fallback to Local on 503 ErrPoolBusy, got %v", err)
 	}
@@ -2668,7 +2703,7 @@ func TestHybridRunnerResilientFallback(t *testing.T) {
 	// 2. Remote 502 (unreachable) falls back to local HelperPoolRunner when local POSIX input is available.
 	time.Sleep(5 * time.Millisecond) // allow 1ms busy cooldown to expire
 	statusCode.Store(http.StatusBadGateway)
-	err = hybrid.RunStream(ctx, posixReq, func(int, []byte) error { return nil })
+	err = testRunStream(ctx, hybrid,posixReq, func(int, []byte) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "resident Rust media engine pool is not configured") {
 		t.Fatalf("expected HybridRunner fallback to Local on 502 Bad Gateway, got %v", err)
 	}
@@ -2681,7 +2716,7 @@ func TestHybridRunnerResilientFallback(t *testing.T) {
 	remoteOnlyReq.WindowSpec = &ffmpeg.WindowTranscodeSpec{
 		Input: "http://example.invalid/direct", VideoStreamIndex: 0, AudioStreamIndex: 1, VideoCodec: "h264", AudioCodec: "aac",
 	}
-	err = hybrid.RunStream(ctx, remoteOnlyReq, func(int, []byte) error { return nil })
+	err = testRunStream(ctx, hybrid,remoteOnlyReq, func(int, []byte) error { return nil })
 	if !errors.Is(err, ErrPoolBusy) {
 		t.Fatalf("expected ErrPoolBusy without local fallback when input is non-local, got %v", err)
 	}
@@ -2689,7 +2724,7 @@ func TestHybridRunnerResilientFallback(t *testing.T) {
 	// 4. Remote 401 (ErrUnauthorized) must NOT fall back to local.
 	time.Sleep(5 * time.Millisecond) // allow 1ms busy cooldown to expire
 	statusCode.Store(http.StatusUnauthorized)
-	err = hybrid.RunStream(ctx, posixReq, func(int, []byte) error { return nil })
+	err = testRunStream(ctx, hybrid,posixReq, func(int, []byte) error { return nil })
 	if !errors.Is(err, workerwire.ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized without local fallback, got %v", err)
 	}
@@ -2852,11 +2887,10 @@ type gatedProgressiveRunner struct {
 	onRun       func(ctx context.Context, req SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error
 }
 
-func (r *gatedProgressiveRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
-	return r.RunStreamProgressive(ctx, req, assembleChunkEmitter(emit))
-}
-
-func (r *gatedProgressiveRunner) RunStreamProgressive(ctx context.Context, req SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+func (r *gatedProgressiveRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	emitChunk := func(segIndex int, chunk []byte, isFinal bool) error {
+		return emitPart(segIndex, mediaframe.Header{}, chunk, isFinal)
+	}
 	r.starts.Add(1)
 	if r.onRun != nil {
 		return r.onRun(ctx, req, emitChunk)
@@ -3221,7 +3255,10 @@ type multiAssetGatedRunner struct {
 	releaseGate chan struct{}
 }
 
-func (r *multiAssetGatedRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
+func (r *multiAssetGatedRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	emit := func(segIndex int, data []byte) error {
+		return emitPart(segIndex, mediaframe.Header{}, data, true)
+	}
 	r.starts.Add(1)
 	if r.startedCh != nil {
 		r.startedCh <- req.AssetID
@@ -3343,7 +3380,10 @@ type perSegGatedRunner struct {
 	seg0Done    chan struct{}
 }
 
-func (r *perSegGatedRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
+func (r *perSegGatedRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	emit := func(segIndex int, data []byte) error {
+		return emitPart(segIndex, mediaframe.Header{}, data, true)
+	}
 	r.starts.Add(1)
 	if err := emit(-1, []byte("init")); err != nil {
 		return err
@@ -3501,10 +3541,10 @@ func TestRemoteWorkerRunnerRejectsTruncatedEOFAndStreamError(t *testing.T) {
 	t.Run("truncated_EOF_without_FlagStreamEndOK", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
-			w.WriteHeader(http.StatusOK)
-			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
-			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("partial-seg0")})
-			// Deliberately close without FlagStreamEndOK.
+			mw := startTestMFResponse(w)
+			writeTestMFInit(mw, []byte("init"))
+			writeTestMFSeg(mw, 0, []byte("partial-seg0"))
+			// Deliberately close without TypeEOS.
 		}))
 		defer srv.Close()
 
@@ -3526,7 +3566,7 @@ func TestRemoteWorkerRunnerRejectsTruncatedEOFAndStreamError(t *testing.T) {
 			Client:           srv.Client(),
 			UnhealthyBackoff: time.Minute,
 		}
-		err := runner.RunStream(ctx, SegmentRequest{
+		err := testRunStream(ctx, runner,SegmentRequest{
 			Mode:           ModeWindowCMAF,
 			AssetID:        1,
 			MediaRevision:  1,
@@ -3549,13 +3589,9 @@ func TestRemoteWorkerRunnerRejectsTruncatedEOFAndStreamError(t *testing.T) {
 	t.Run("explicit_FlagStreamError_frame", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
-			w.WriteHeader(http.StatusOK)
-			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
-			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
-				Index: -1,
-				Flags: workerwire.FlagStreamError,
-				Data:  []byte("gpu device lost"),
-			})
+			mw := startTestMFResponse(w)
+			writeTestMFInit(mw, []byte("init"))
+			_ = mw.WriteError(0, mediaframe.ErrorPayload{Code: "transcode_error", Message: "gpu device lost"})
 		}))
 		defer srv.Close()
 
@@ -3577,7 +3613,7 @@ func TestRemoteWorkerRunnerRejectsTruncatedEOFAndStreamError(t *testing.T) {
 			Client:           srv.Client(),
 			UnhealthyBackoff: time.Minute,
 		}
-		err := runner.RunStream(ctx, SegmentRequest{
+		err := testRunStream(ctx, runner,SegmentRequest{
 			Mode:           ModeWindowCMAF,
 			AssetID:        1,
 			MediaRevision:  1,
@@ -3631,22 +3667,13 @@ func TestRemoteWorkerShortBatchReleasesSlotsImmediatelyAndPrefetchesAt50Percent(
 		dispatchMu.Unlock()
 		workerDispatches.Add(1)
 
-		w.WriteHeader(http.StatusOK)
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
-			Index: -1,
-			Data:  []byte("init-short-batch"),
-		})
+		mw := startTestMFResponse(w)
+		writeTestMFInit(mw, []byte("init-short-batch"))
 		for i := 0; i < hdr.WindowSegments; i++ {
 			segIdx := hdr.StartSegment + i
-			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
-				Index: int32(segIdx),
-				Data:  []byte(fmt.Sprintf("batch-seg-%d", segIdx)),
-			})
+			writeTestMFSeg(mw, segIdx, []byte(fmt.Sprintf("batch-seg-%d", segIdx)))
 		}
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
-			Index: -1,
-			Flags: workerwire.FlagStreamEndOK,
-		})
+		writeTestMFEOS(mw)
 	}))
 	defer srv.Close()
 
@@ -3735,8 +3762,8 @@ func TestRemoteWorkerShortBatchReleasesSlotsImmediatelyAndPrefetchesAt50Percent(
 	}
 	for i := 0; i < 4; i++ {
 		data, cerr := cache.Get(ctx, baseReq.CacheKey(i))
-		if cerr != nil || string(data) != fmt.Sprintf("batch-seg-%d", i) {
-			t.Fatalf("expected batch segment %d warm in cache, got (%q, %v)", i, string(data), cerr)
+		if cerr != nil || string(mediaframe.RawPayload(data)) != fmt.Sprintf("batch-seg-%d", i) {
+			t.Fatalf("expected batch segment %d warm in cache, got (%q, %v)", i, string(mediaframe.RawPayload(data)), cerr)
 		}
 	}
 
@@ -3899,10 +3926,10 @@ func TestRemoteWorkerRunnerPropagatesRequestID(t *testing.T) {
 		seenReqIDs = append(seenReqIDs, r.Header.Get(reqid.Header))
 		mu.Unlock()
 		_, _ = io.Copy(io.Discard, r.Body)
-		w.WriteHeader(http.StatusOK)
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init-bytes")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("seg0-bytes")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+		mw := startTestMFResponse(w)
+		writeTestMFInit(mw, []byte("init-bytes"))
+		writeTestMFSeg(mw, 0, []byte("seg0-bytes"))
+		writeTestMFEOS(mw)
 	}))
 	defer workerSrv.Close()
 
@@ -3941,7 +3968,7 @@ func TestRemoteWorkerRunnerPropagatesRequestID(t *testing.T) {
 	}
 
 	// 1. Direct RemoteWorkerRunner.RunStream carries X-Request-Id from ctx.
-	if err := runner.RunStream(ctx, req, func(int, []byte) error { return nil }); err != nil {
+	if err := testRunStream(ctx, runner,req, func(int, []byte) error { return nil }); err != nil {
 		t.Fatalf("RunStream: %v", err)
 	}
 
@@ -4037,10 +4064,10 @@ func TestRemoteWorkerRunnerStreamsLargeBurnSubtitleInBodyPreamble(t *testing.T) 
 		})
 		mu.Unlock()
 
-		w.WriteHeader(http.StatusOK)
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("seg0")})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+		mw := startTestMFResponse(w)
+		writeTestMFInit(mw, []byte("init"))
+		writeTestMFSeg(mw, 0, []byte("seg0"))
+		writeTestMFEOS(mw)
 	}))
 	defer workerSrv.Close()
 
@@ -4088,7 +4115,7 @@ func TestRemoteWorkerRunnerStreamsLargeBurnSubtitleInBodyPreamble(t *testing.T) 
 			BurnSubtitleExt:  ".ass",
 		},
 	}
-	if err := runner.RunStream(context.Background(), demuxReq, func(int, []byte) error { return nil }); err != nil {
+	if err := testRunStream(context.Background(), runner,demuxReq, func(int, []byte) error { return nil }); err != nil {
 		t.Fatalf("RunStream(demux_stream): %v", err)
 	}
 
@@ -4110,7 +4137,7 @@ func TestRemoteWorkerRunnerStreamsLargeBurnSubtitleInBodyPreamble(t *testing.T) 
 			BurnSubtitleExt:  ".ass",
 		},
 	}
-	if err := runner.RunStream(context.Background(), rangeReq, func(int, []byte) error { return nil }); err != nil {
+	if err := testRunStream(context.Background(), runner,rangeReq, func(int, []byte) error { return nil }); err != nil {
 		t.Fatalf("RunStream(range_url): %v", err)
 	}
 
@@ -4263,10 +4290,10 @@ func TestRemoteWorkerRunnerSessionAffinityAndFailover(t *testing.T) {
 			mu.Unlock()
 
 			w.Header().Set(workerwire.HeaderWorkerFreeSlots, "2")
-			w.WriteHeader(http.StatusOK)
-			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init-" + workerID)})
-			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: int32(hdr.StartSegment), Data: []byte("seg-" + workerID)})
-			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+			mw := startTestMFResponse(w)
+			writeTestMFInit(mw, []byte("init-"+workerID))
+			writeTestMFSeg(mw, hdr.StartSegment, []byte("seg-"+workerID))
+			writeTestMFEOS(mw)
 		}))
 	}
 
@@ -4323,7 +4350,7 @@ func TestRemoteWorkerRunnerSessionAffinityAndFailover(t *testing.T) {
 			SourceRangeURL: "http://edge/media/500/direct",
 			WindowSpec:     &ffmpeg.WindowTranscodeSpec{VideoCodec: "h264", AudioCodec: "aac"},
 		}
-		err := runner.RunStream(ctx, req, func(idx int, data []byte) error {
+		err := testRunStream(ctx, runner,req, func(idx int, data []byte) error {
 			if idx == -1 && strings.HasPrefix(string(data), "init-") {
 				gotWorker = strings.TrimPrefix(string(data), "init-")
 			}
@@ -4519,8 +4546,10 @@ func TestWorkerRegistryAdminDrainSurvivesPeriodicHeartbeat(t *testing.T) {
 
 type funcStreamRunner func(ctx context.Context, req SegmentRequest, emit func(int, []byte) error) error
 
-func (f funcStreamRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(int, []byte) error) error {
-	return f(ctx, req, emit)
+func (f funcStreamRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	return f(ctx, req, func(segIdx int, data []byte) error {
+		return emitPart(segIdx, mediaframe.Header{}, data, true)
+	})
 }
 
 func TestSchedulerShortForwardSeekPreemptsInsteadOfLinearWait(t *testing.T) {
@@ -4622,8 +4651,10 @@ type fnRunner struct {
 	fn func(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error
 }
 
-func (f *fnRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
-	return f.fn(ctx, req, emit)
+func (f *fnRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	return f.fn(ctx, req, func(segIdx int, data []byte) error {
+		return emitPart(segIdx, mediaframe.Header{}, data, true)
+	})
 }
 
 type batchCountingRunner struct {
@@ -4635,7 +4666,10 @@ type batchCountingRunner struct {
 
 func (r *batchCountingRunner) BatchSize() int { return r.batchSize }
 
-func (r *batchCountingRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
+func (r *batchCountingRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	emit := func(segIdx int, data []byte) error {
+		return emitPart(segIdx, mediaframe.Header{}, data, true)
+	}
 	start := req.SegmentIndex
 	if start < 0 {
 		start = 0
@@ -5102,8 +5136,10 @@ type gatedBatchCountingRunner struct {
 
 func (r *gatedBatchCountingRunner) BatchSize() int { return r.batchSize }
 
-func (r *gatedBatchCountingRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIdx int, data []byte) error) error {
-	return r.onRun(ctx, req, emit)
+func (r *gatedBatchCountingRunner) RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	return r.onRun(ctx, req, func(segIdx int, data []byte) error {
+		return emitPart(segIdx, mediaframe.Header{}, data, true)
+	})
 }
 
 func TestSchedulerAcquireSlotWakesImmediatelyOnCacheFill(t *testing.T) {

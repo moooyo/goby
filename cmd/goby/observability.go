@@ -30,17 +30,6 @@ import (
 	"github.com/moooyo/goby/internal/platform/search"
 )
 
-// withRequestID stores a correlation request ID in ctx.
-func withRequestID(ctx context.Context, id string) context.Context {
-	return reqid.WithContext(ctx, id)
-}
-
-// requestIDFromContext retrieves the correlation request ID stored by the
-// observability middleware, or empty string if none is present.
-func requestIDFromContext(ctx context.Context) string {
-	return reqid.FromContext(ctx)
-}
-
 func extractOrGenerateRequestID(r *http.Request) string {
 	if r != nil {
 		if id := reqid.Sanitize(r.Header.Get(reqid.Header)); id != "" {

@@ -84,16 +84,6 @@ var allowedAudioSampleRates = map[int]struct{}{
 	96000: {},
 }
 
-var allowedSubtitleExtractCodecs = map[string]struct{}{
-	"copy":   {},
-	"webvtt": {},
-	"srt":    {},
-	"subrip": {},
-	"ass":    {},
-	"ssa":    {},
-	"sup":    {},
-}
-
 var allowedBitmapSubtitleCodecs = map[string]struct{}{
 	"pgs":               {},
 	"hdmv_pgs_subtitle": {},
@@ -454,19 +444,6 @@ func validateInputSource(input string) error {
 	}
 	if strings.ContainsAny(input, "\x00\r\n") {
 		return invalidSpec("input contains control characters")
-	}
-	return nil
-}
-
-func validateRequiredOutputPath(path, label string) error {
-	if path == "" {
-		return invalidSpec("empty %s", label)
-	}
-	if strings.HasPrefix(path, "-") {
-		return invalidSpec("%s must not start with '-'", label)
-	}
-	if strings.ContainsAny(path, "\x00\r\n") {
-		return invalidSpec("%s contains control characters", label)
 	}
 	return nil
 }

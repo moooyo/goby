@@ -1,10 +1,13 @@
-package cmaf
+package cmaf_test
 
 import (
 	"bytes"
 	"encoding/binary"
 	"errors"
 	"testing"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 )
 
 type synthMultiMP4Track struct {
@@ -327,7 +330,7 @@ func TestMultiAudioMP4DemuxAndTFDTAlignment(t *testing.T) {
 	}
 	elstBytes := makeDelayELST(500, 2000)
 
-	opusDOps, err := OpusHeadToDOps(sampleOpusHead(6, 312, 48000, 0, 1, []byte{4, 2, 0, 4, 1, 2, 3, 5}))
+	opusDOps, err := cmaf.OpusHeadToDOps(sampleOpusHead(6, 312, 48000, 0, 1, []byte{4, 2, 0, 4, 1, 2, 3, 5}))
 	if err != nil {
 		t.Fatalf("OpusHeadToDOps: %v", err)
 	}
@@ -358,7 +361,7 @@ func TestMultiAudioMP4DemuxAndTFDTAlignment(t *testing.T) {
 				channels:    2,
 				fourCC:      "mp4a",
 				cfgBoxType:  "esds",
-				cfgPayload:  BuildESDSPayload(sampleAACASC(2, 3, 2), 128000, 128000),
+				cfgPayload:  cmaf.BuildESDSPayload(sampleAACASC(2, 3, 2), 128000, 128000),
 				elst:        elstBytes,
 				stts:        []mp4STTSEntry{{count: 8, delta: 12000}},
 				samples:     a0Samples,
@@ -385,7 +388,7 @@ func TestMultiAudioMP4DemuxAndTFDTAlignment(t *testing.T) {
 	})
 
 	r := bytes.NewReader(mp4Bytes)
-	idx, err := IndexMultiAudio(r, int64(len(mp4Bytes)), 0, []int{1, 2})
+	idx, err := cmaftest.IndexMultiAudio(r, int64(len(mp4Bytes)), 0, []int{1, 2})
 	if err != nil {
 		t.Fatalf("IndexMultiAudio(MP4): %v", err)
 	}
@@ -399,15 +402,15 @@ func TestMultiAudioMP4DemuxAndTFDTAlignment(t *testing.T) {
 		t.Fatalf("unexpected tracks: video=%v audios=%d", idx.VideoTrack != nil, len(idx.AudioTracks))
 	}
 
-	vCodec, err := CodecString(*idx.VideoTrack)
+	vCodec, err := cmaf.CodecString(*idx.VideoTrack)
 	if err != nil || vCodec != "avc1.640028" {
 		t.Fatalf("video CodecString = %q, err=%v", vCodec, err)
 	}
-	a0Codec, err := CodecString(idx.AudioTracks[0].Config)
+	a0Codec, err := cmaf.CodecString(idx.AudioTracks[0].Config)
 	if err != nil || a0Codec != "mp4a.40.2" {
 		t.Fatalf("audio0 CodecString = %q, err=%v", a0Codec, err)
 	}
-	a1Codec, err := CodecString(idx.AudioTracks[1].Config)
+	a1Codec, err := cmaf.CodecString(idx.AudioTracks[1].Config)
 	if err != nil || a1Codec != "Opus" {
 		t.Fatalf("audio1 CodecString = %q, err=%v", a1Codec, err)
 	}
@@ -473,9 +476,9 @@ func TestMultiAudioMP4DemuxAndTFDTAlignment(t *testing.T) {
 			t.Fatalf("seg %d sample counts = %d/%d/%d, want 4/4/4", i, vCnt, a0Cnt, a1Cnt)
 		}
 
-		vMS := RescaleInt64(int64(vTFDT), MillisecondsPerSecond, int64(vTS))
-		a0MS := RescaleInt64(int64(a0TFDT), MillisecondsPerSecond, int64(a0TS))
-		a1MS := RescaleInt64(int64(a1TFDT), MillisecondsPerSecond, int64(a1TS))
+		vMS := cmaf.RescaleInt64(int64(vTFDT), cmaf.MillisecondsPerSecond, int64(vTS))
+		a0MS := cmaf.RescaleInt64(int64(a0TFDT), cmaf.MillisecondsPerSecond, int64(a0TS))
+		a1MS := cmaf.RescaleInt64(int64(a1TFDT), cmaf.MillisecondsPerSecond, int64(a1TS))
 
 		if vMS != expectedOriginMS[i] || a0MS != vMS || a1MS != vMS {
 			t.Fatalf("seg %d tfdt timeline drift: video=%dms, audio0=%dms, audio1=%dms, want %dms",
@@ -545,16 +548,16 @@ func TestMultiAudioMKVDemuxAndTFDTAlignment(t *testing.T) {
 	makeCluster := func(ts uint64, tag byte) []byte {
 		var body []byte
 		body = append(body, ebmlUintElem(mkvIDClusterTimestamp, ts)...)
-		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, MKVLacingNone, makeHEVCFrame(true, tag)))...)
-		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 500, false, MKVLacingNone, makeHEVCFrame(false, tag+1)))...)
-		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(2, 0, true, MKVLacingNone, []byte{0x21, tag, 0x01}))...)
-		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(2, 500, true, MKVLacingNone, []byte{0x21, tag, 0x02}))...)
+		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, cmaf.MKVLacingNone, makeHEVCFrame(true, tag)))...)
+		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 500, false, cmaf.MKVLacingNone, makeHEVCFrame(false, tag+1)))...)
+		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(2, 0, true, cmaf.MKVLacingNone, []byte{0x21, tag, 0x01}))...)
+		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(2, 500, true, cmaf.MKVLacingNone, []byte{0x21, tag, 0x02}))...)
 		f0 := append([]byte(nil), ac3Frame...)
 		f0[len(f0)-1] = tag
 		f1 := append([]byte(nil), ac3Frame...)
 		f1[len(f1)-1] = tag + 1
-		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(3, 0, true, MKVLacingNone, f0))...)
-		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(3, 500, true, MKVLacingNone, f1))...)
+		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(3, 0, true, cmaf.MKVLacingNone, f0))...)
+		body = append(body, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(3, 500, true, cmaf.MKVLacingNone, f1))...)
 		return ebmlElem(mkvIDCluster, body)
 	}
 
@@ -577,7 +580,7 @@ func TestMultiAudioMKVDemuxAndTFDTAlignment(t *testing.T) {
 	mkvBytes := append(makeMKVHeader(), ebmlElem(mkvIDSegment, segPayload)...)
 
 	r := bytes.NewReader(mkvBytes)
-	idx, err := IndexMultiAudio(r, int64(len(mkvBytes)), 0, []int{1, 2})
+	idx, err := cmaftest.IndexMultiAudio(r, int64(len(mkvBytes)), 0, []int{1, 2})
 	if err != nil {
 		t.Fatalf("IndexMultiAudio(MKV): %v", err)
 	}
@@ -588,15 +591,15 @@ func TestMultiAudioMKVDemuxAndTFDTAlignment(t *testing.T) {
 		t.Fatalf("OriginMS = %d, want 1000", idx.OriginMS)
 	}
 
-	vCodec, err := CodecString(*idx.VideoTrack)
+	vCodec, err := cmaf.CodecString(*idx.VideoTrack)
 	if err != nil || vCodec != "hvc1.1.6.L93.B0" {
 		t.Fatalf("video CodecString = %q, err=%v", vCodec, err)
 	}
-	a0Codec, err := CodecString(idx.AudioTracks[0].Config)
+	a0Codec, err := cmaf.CodecString(idx.AudioTracks[0].Config)
 	if err != nil || a0Codec != "mp4a.40.2" {
 		t.Fatalf("audio0 CodecString = %q, err=%v", a0Codec, err)
 	}
-	a1Codec, err := CodecString(idx.AudioTracks[1].Config)
+	a1Codec, err := cmaf.CodecString(idx.AudioTracks[1].Config)
 	if err != nil || a1Codec != "ac-3" {
 		t.Fatalf("audio1 CodecString = %q, err=%v", a1Codec, err)
 	}
@@ -657,9 +660,9 @@ func TestMultiAudioMKVDemuxAndTFDTAlignment(t *testing.T) {
 			t.Fatalf("seg %d counts = %d/%d/%d, want 2/2/2", i, vCnt, a0Cnt, a1Cnt)
 		}
 
-		vMS := RescaleInt64(int64(vTFDT), MillisecondsPerSecond, int64(vTS))
-		a0MS := RescaleInt64(int64(a0TFDT), MillisecondsPerSecond, int64(a0TS))
-		a1MS := RescaleInt64(int64(a1TFDT), MillisecondsPerSecond, int64(a1TS))
+		vMS := cmaf.RescaleInt64(int64(vTFDT), cmaf.MillisecondsPerSecond, int64(vTS))
+		a0MS := cmaf.RescaleInt64(int64(a0TFDT), cmaf.MillisecondsPerSecond, int64(a0TS))
+		a1MS := cmaf.RescaleInt64(int64(a1TFDT), cmaf.MillisecondsPerSecond, int64(a1TS))
 
 		if vMS != wantMS[i] || a0MS != vMS || a1MS != vMS {
 			t.Fatalf("seg %d MKV tfdt drift: v=%d a0=%d a1=%d want=%d", i, vMS, a0MS, a1MS, wantMS[i])
@@ -680,9 +683,9 @@ func TestSingleTrackInitHelpersAndValidation(t *testing.T) {
 		{"", "und"},
 		{"invalid-code", "und"},
 	} {
-		initBytes, err := BuildAudioOnlyInitSegment(TrackConfig{
+		initBytes, err := cmaf.BuildAudioOnlyInitSegment(cmaf.TrackConfig{
 			TrackID:     99,
-			Codec:       CodecAAC,
+			Codec:       cmaf.CodecAAC,
 			Timescale:   48000,
 			SampleRate:  48000,
 			Channels:    2,
@@ -698,24 +701,24 @@ func TestSingleTrackInitHelpersAndValidation(t *testing.T) {
 		}
 	}
 
-	if _, err := BuildVideoOnlyInitSegment(TrackConfig{Codec: CodecAAC, Timescale: 48000}); !errors.Is(err, ErrUnsupported) {
+	if _, err := cmaf.BuildVideoOnlyInitSegment(cmaf.TrackConfig{Codec: cmaf.CodecAAC, Timescale: 48000}); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for audio codec in BuildVideoOnlyInitSegment, got %v", err)
 	}
-	if _, err := BuildAudioOnlyInitSegment(TrackConfig{Codec: CodecH264, Timescale: 90000}); !errors.Is(err, ErrUnsupported) {
+	if _, err := cmaf.BuildAudioOnlyInitSegment(cmaf.TrackConfig{Codec: cmaf.CodecH264, Timescale: 90000}); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for video codec in BuildAudioOnlyInitSegment, got %v", err)
 	}
 
 	dummy := bytes.NewReader(make([]byte, 32))
-	if _, err := IndexMultiAudio(dummy, 32, -1, nil); !errors.Is(err, ErrUnsupported) {
+	if _, err := cmaftest.IndexMultiAudio(dummy, 32, -1, nil); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for no tracks, got %v", err)
 	}
-	if _, err := IndexMultiAudio(dummy, 32, 0, []int{0}); !errors.Is(err, ErrUnsupported) {
+	if _, err := cmaftest.IndexMultiAudio(dummy, 32, 0, []int{0}); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for duplicate video/audio index, got %v", err)
 	}
-	if _, err := IndexMultiAudio(dummy, 32, 0, []int{1, 1}); !errors.Is(err, ErrUnsupported) {
+	if _, err := cmaftest.IndexMultiAudio(dummy, 32, 0, []int{1, 1}); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for duplicate audio index, got %v", err)
 	}
-	if _, err := IndexMultiAudio(dummy, 32, 0, []int{-1}); !errors.Is(err, ErrUnsupported) {
+	if _, err := cmaftest.IndexMultiAudio(dummy, 32, 0, []int{-1}); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for negative audio index, got %v", err)
 	}
 }

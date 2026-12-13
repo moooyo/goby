@@ -29,7 +29,7 @@ import (
 func TestObservabilityRequestIDAndTraceparent(t *testing.T) {
 	var seenCtxID string
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seenCtxID = requestIDFromContext(r.Context())
+		seenCtxID = reqid.FromContext(r.Context())
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})

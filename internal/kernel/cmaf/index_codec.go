@@ -40,7 +40,6 @@ const (
 	indexMaxShortBytes     = 256
 	indexMaxShortString    = 64
 	indexMaxTitleString    = 512
-	indexDeflateMinBytes   = 4 << 10 // compress Section 2 with raw deflate when > 4 KiB
 
 	indexContainerMP4 uint8 = 1
 	indexContainerMKV uint8 = 2

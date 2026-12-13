@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -22,7 +23,7 @@ func BenchmarkMKVClusterCacheRemuxAndRawWindow(b *testing.B) {
 	}
 	defer func() { _ = memStore.Close() }()
 
-	idx, err := cmaf.IndexMultiAudio(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, []int{1})
+	idx, err := cmaftest.IndexMultiAudio(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, []int{1})
 	if err != nil {
 		b.Fatalf("IndexMultiAudio: %v", err)
 	}

@@ -486,6 +486,48 @@ func TestProfileHashCollisionFreeAcrossAudioSubsBitDepthAndToneMap(t *testing.T)
 	}
 }
 
+func TestPlanClientVobSubExternalVsBurnIn(t *testing.T) {
+	asset := AssetDescriptor{
+		AssetID:       91,
+		MediaRevision: 1,
+		Container:     "mkv",
+		DurationMS:    5400_000,
+		BitrateBPS:    5_000_000,
+		Video:         &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+		AudioStreams:  []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+		Subtitles:     []SubtitleStream{{Index: 2, Codec: "vobsub", Language: "en"}},
+	}
+
+	subIdx := 2
+	clientExt := ClientCapability{
+		Containers:       []string{"mp4"},
+		VideoCodecs:      []string{"h264"},
+		AudioCodecs:      []string{"aac"},
+		MaxWidth:         1920,
+		MaxHeight:        1080,
+		MaxBitrateBPS:    20_000_000,
+		MaxAudioChannels: 2,
+		ClientVobSub:     true,
+	}
+	pExt, err := Plan(PlanRequest{Asset: asset, Client: clientExt, PreferredSubIdx: &subIdx, AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("Plan(ClientVobSub=true): %v", err)
+	}
+	if pExt.SubtitleDelivery != SubtitleExternal || pExt.Tier != TierCMAFRemux {
+		t.Fatalf("expected external VobSub on TierCMAFRemux, got delivery=%s tier=%s", pExt.SubtitleDelivery, pExt.Tier)
+	}
+
+	clientBurn := clientExt
+	clientBurn.ClientVobSub = false
+	pBurn, err := Plan(PlanRequest{Asset: asset, Client: clientBurn, PreferredSubIdx: &subIdx, AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("Plan(ClientVobSub=false): %v", err)
+	}
+	if pBurn.SubtitleDelivery != SubtitleBurnIn || pBurn.Tier != TierWindowTranscode {
+		t.Fatalf("expected server burn-in when ClientVobSub=false, got delivery=%s tier=%s", pBurn.SubtitleDelivery, pBurn.Tier)
+	}
+}
+
 func TestPlanLegacyTVPreferMPEGTS(t *testing.T) {
 	tsTV := ClientCapability{
 		Containers:       []string{"mp4"},

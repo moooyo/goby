@@ -13,6 +13,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
@@ -208,7 +209,7 @@ func TestPG17Wave1DualChannelBusAndAuthGen(t *testing.T) {
 
 // TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles verifies PR-M1 against real FFmpeg:
 //   - Synthesizes a real MKV containing H.264 video + non-CMAF PCM audio + embedded SRT text subtitle.
-//   - Indexes it in pure Go via cmaf.IndexMultiAudio and round-trips goby.idx.v2 binary codec.
+//   - Indexes it in pure Go via cmaftest.BuildIndex and round-trips goby.idx.v2 binary codec.
 //   - Slices a raw Matroska Demux-at-Edge window via cmaf.WriteMKVRawWindow and proves real FFmpeg
 //     cleanly decodes both video and non-CMAF PCM audio from the sliced stream.
 //   - Extracts embedded SRT subtitles on the fly via cmaf.ExtractMKVTextSubtitles + RenderWebVTT.
@@ -282,9 +283,9 @@ func TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles(t *testing.T) {
 		t.Fatalf("stat mkv: %v", err)
 	}
 
-	idx, err := cmaf.IndexMultiAudio(f, fi.Size(), 0, nil)
+	idx, err := cmaftest.BuildIndex(f, fi.Size(), 0, nil)
 	if err != nil {
-		t.Fatalf("IndexMultiAudio(real MKV): %v", err)
+		t.Fatalf("BuildIndex(real MKV): %v", err)
 	}
 	if len(idx.AudioTracks) != 1 || idx.AudioTracks[0].CMAFMuxable {
 		t.Fatalf("expected 1 non-CMAF PCM audio track, got %+v", idx.AudioTracks)
@@ -294,7 +295,7 @@ func TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles(t *testing.T) {
 	}
 
 	// Round-trip through goby.idx.v2 binary serializer.
-	blobBytes, err := cmaf.MarshalMultiAudioIndex(idx, fi.ModTime().UnixNano(), cmaf.IndexEncodeOptions{IncludePrebuiltInits: true})
+	blobBytes, err := cmaftest.MarshalMultiAudioIndex(idx, fi.ModTime().UnixNano(), cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
 	if err != nil {
 		t.Fatalf("MarshalMultiAudioIndex(v2): %v", err)
 	}

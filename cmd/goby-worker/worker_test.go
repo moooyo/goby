@@ -49,10 +49,10 @@ func testConfig(slots int) Config {
 }
 
 type mockStreamExecutor struct {
-	fn func(ctx context.Context, job workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error
+	fn func(ctx context.Context, job workerwire.WindowJobHeader, input io.Reader, emit MediaFrameEmitter) error
 }
 
-func (m *mockStreamExecutor) ExecuteWindow(ctx context.Context, job workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error {
+func (m *mockStreamExecutor) ExecuteWindowMediaFrames(ctx context.Context, job workerwire.WindowJobHeader, input io.Reader, emit MediaFrameEmitter) error {
 	return m.fn(ctx, job, input, emit)
 }
 
@@ -85,23 +85,24 @@ func signedTranscodeRequest(
 	return req
 }
 
-func readAllFrames(t *testing.T, r io.Reader) []workerwire.SegmentFrame {
+func readAllFrames(t *testing.T, r io.Reader) []mediaframe.Frame {
 	t.Helper()
-	var frames []workerwire.SegmentFrame
-	sawEndOK := false
+	mr := mediaframe.NewReader(r)
+	var frames []mediaframe.Frame
+	sawEOS := false
 	for {
-		f, err := workerwire.ReadSegmentFrame(r)
+		f, err := mr.ReadFrame()
 		if errors.Is(err, io.EOF) {
-			if !sawEndOK {
-				t.Fatalf("stream ended without FlagStreamEndOK terminal frame")
+			if !sawEOS {
+				t.Fatalf("stream ended without TypeEOS terminal frame")
 			}
 			return frames
 		}
 		if err != nil {
-			t.Fatalf("ReadSegmentFrame: %v", err)
+			t.Fatalf("ReadFrame: %v", err)
 		}
-		if f.IsStreamEndOK() {
-			sawEndOK = true
+		if f.Header.Type == mediaframe.TypeEOS {
+			sawEOS = true
 			continue
 		}
 		frames = append(frames, f)
@@ -244,8 +245,8 @@ func TestTranscodeWindowMutualHMACAndReplayRejection(t *testing.T) {
 	now := time.Unix(1_730_000_000, 0).UTC()
 	cfg := testConfig(2)
 	execMock := &mockStreamExecutor{
-		fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
-			return emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
+		fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit MediaFrameEmitter) error {
+			return emit(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("init"))
 		},
 	}
 	srv := NewWorkerServer(cfg, auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, execMock, testLogger())
@@ -311,7 +312,7 @@ func TestTranscodeWindowMutualHMACAndReplayRejection(t *testing.T) {
 	}
 	frames := readAllFrames(t, res.Body)
 	res.Body.Close()
-	if res.StatusCode != http.StatusOK || len(frames) != 1 || frames[0].Index != -1 {
+	if res.StatusCode != http.StatusOK || len(frames) != 1 || frames[0].Header.Type != mediaframe.TypeInit {
 		t.Fatalf("valid response: status=%d frames=%+v", res.StatusCode, frames)
 	}
 
@@ -347,7 +348,7 @@ func TestTranscodeWindowDemuxStreamRangeURLAndSlotSaturation(t *testing.T) {
 	)
 
 	execMock := &mockStreamExecutor{
-		fn: func(_ context.Context, job workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error {
+		fn: func(_ context.Context, job workerwire.WindowJobHeader, input io.Reader, emit MediaFrameEmitter) error {
 			mu.Lock()
 			shouldHold := holdNext
 			if holdNext {
@@ -375,13 +376,13 @@ func TestTranscodeWindowDemuxStreamRangeURLAndSlotSaturation(t *testing.T) {
 				mu.Unlock()
 			}
 
-			if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("ftyp+moov:init.mp4")}); err != nil {
+			if err := emit(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("ftyp+moov:init.mp4")); err != nil {
 				return err
 			}
 			for i := 0; i < 3; i++ {
-				idx := int32(job.StartSegment + i)
+				idx := uint32(job.StartSegment + i)
 				payload := []byte("moof+mdat:seg" + string(rune('0'+i)))
-				if err := emit(workerwire.SegmentFrame{Index: idx, Data: payload}); err != nil {
+				if err := emit(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: idx}, payload); err != nil {
 					return err
 				}
 			}
@@ -432,14 +433,13 @@ func TestTranscodeWindowDemuxStreamRangeURLAndSlotSaturation(t *testing.T) {
 	if len(frames) != 4 {
 		t.Fatalf("got %d frames, want 4 (init + seg0..seg2)", len(frames))
 	}
-	wantIdx := []int32{-1, 0, 1, 2}
-	for i, w := range wantIdx {
-		if frames[i].Index != w {
-			t.Fatalf("frame[%d].Index = %d, want %d", i, frames[i].Index, w)
-		}
+	if frames[0].Header.Type != mediaframe.TypeInit || string(frames[0].Payload) != "ftyp+moov:init.mp4" {
+		t.Fatalf("init frame = %+v payload=%q", frames[0].Header, frames[0].Payload)
 	}
-	if string(frames[0].Data) != "ftyp+moov:init.mp4" {
-		t.Fatalf("init payload = %q", frames[0].Data)
+	for i := 0; i < 3; i++ {
+		if frames[i+1].Header.Type != mediaframe.TypePart || frames[i+1].Header.SegIndex != uint32(i) {
+			t.Fatalf("frame[%d] = %+v, want TypePart SegIndex=%d", i+1, frames[i+1].Header, i)
+		}
 	}
 
 	// 2. Exotic container range_url fallback.
@@ -470,7 +470,7 @@ func TestTranscodeWindowDemuxStreamRangeURLAndSlotSaturation(t *testing.T) {
 		t.Fatalf("range_url check failed: inputWasNil=%v url=%q", gotInputWasNil, gotRangeURL)
 	}
 	mu.Unlock()
-	if len(rangeFrames) != 4 || rangeFrames[0].Index != -1 || rangeFrames[1].Index != 10 || rangeFrames[3].Index != 12 {
+	if len(rangeFrames) != 4 || rangeFrames[0].Header.Type != mediaframe.TypeInit || rangeFrames[1].Header.SegIndex != 10 || rangeFrames[3].Header.SegIndex != 12 {
 		t.Fatalf("unexpected range_url frames: %+v", rangeFrames)
 	}
 
@@ -703,10 +703,10 @@ func TestRegistrationHeartbeatAndGracefulUnregisterLifecycle(t *testing.T) {
 	releaseJob := make(chan struct{})
 	jobStarted := make(chan struct{})
 	execMock := &mockStreamExecutor{
-		fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+		fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit MediaFrameEmitter) error {
 			close(jobStarted)
 			<-releaseJob
-			return emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
+			return emit(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("init"))
 		},
 	}
 
@@ -1294,8 +1294,8 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 		)
 		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, false, int64(startSeg)*gridMS, fragCount, gridMS), swHW)
 
-		var frames []workerwire.SegmentFrame
-		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
+		var frames []mediaframe.Frame
+		err := exec.ExecuteWindowMediaFrames(ctx, workerwire.WindowJobHeader{
 			JobID:          "job-seek-default-grid",
 			Mode:           modeWindowCMAF,
 			InputMode:      inputModeDemuxStream,
@@ -1307,28 +1307,28 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 				VideoCodec:       "h264",
 				AudioCodec:       "aac",
 			},
-		}, bytes.NewReader([]byte("demux-input")), func(frame workerwire.SegmentFrame) error {
-			frames = append(frames, workerwire.SegmentFrame{
-				Index: frame.Index,
-				Data:  append([]byte(nil), frame.Data...),
+		}, bytes.NewReader([]byte("demux-input")), func(hdr mediaframe.Header, payload []byte) error {
+			frames = append(frames, mediaframe.Frame{
+				Header:  hdr,
+				Payload: append([]byte(nil), payload...),
 			})
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("ExecuteWindow: %v", err)
+			t.Fatalf("ExecuteWindowMediaFrames: %v", err)
 		}
-		if len(frames) != 1+fragCount || frames[0].Index != -1 {
-			t.Fatalf("unexpected frames count=%d firstIdx=%d", len(frames), frames[0].Index)
+		if len(frames) != 1+fragCount || frames[0].Header.Type != mediaframe.TypeInit {
+			t.Fatalf("unexpected frames count=%d firstType=%d", len(frames), frames[0].Header.Type)
 		}
 
-		initSeg := frames[0].Data
+		initSeg := frames[0].Payload
 		for offset := 0; offset < fragCount; offset++ {
 			f := frames[offset+1]
-			wantIdx := int32(startSeg + offset)
-			if f.Index != wantIdx {
-				t.Fatalf("frame[%d].Index = %d, want %d", offset+1, f.Index, wantIdx)
+			wantIdx := uint32(startSeg + offset)
+			if f.Header.Type != mediaframe.TypePart || f.Header.SegIndex != wantIdx {
+				t.Fatalf("frame[%d] = %+v, want TypePart SegIndex=%d", offset+1, f.Header, wantIdx)
 			}
-			frag := parseWorkerEmittedFragment(t, initSeg, f.Data)
+			frag := parseWorkerEmittedFragment(t, initSeg, f.Payload)
 			wantSeq := uint32(startSeg + offset + 1)
 			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
@@ -1349,8 +1349,8 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 		)
 		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, false, explicitStartMS, fragCount, gridMS), swHW)
 
-		var frames []workerwire.SegmentFrame
-		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
+		var frames []mediaframe.Frame
+		err := exec.ExecuteWindowMediaFrames(ctx, workerwire.WindowJobHeader{
 			JobID:          "job-seek-explicit-ms",
 			Mode:           modeWindowCMAF,
 			InputMode:      inputModeDemuxStream,
@@ -1364,20 +1364,20 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 				StartMS:          explicitStartMS,
 				GridDurationMS:   gridMS,
 			},
-		}, bytes.NewReader([]byte("demux-input")), func(frame workerwire.SegmentFrame) error {
-			frames = append(frames, workerwire.SegmentFrame{
-				Index: frame.Index,
-				Data:  append([]byte(nil), frame.Data...),
+		}, bytes.NewReader([]byte("demux-input")), func(hdr mediaframe.Header, payload []byte) error {
+			frames = append(frames, mediaframe.Frame{
+				Header:  hdr,
+				Payload: append([]byte(nil), payload...),
 			})
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("ExecuteWindow: %v", err)
+			t.Fatalf("ExecuteWindowMediaFrames: %v", err)
 		}
 
-		initSeg := frames[0].Data
+		initSeg := frames[0].Payload
 		for offset := 0; offset < fragCount; offset++ {
-			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Data)
+			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Payload)
 			wantSeq := uint32(startSeg + offset + 1)
 			wantDTS := uint64(explicitStartMS+int64(offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
@@ -1397,8 +1397,8 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 		)
 		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, true, int64(startSeg)*gridMS, fragCount, gridMS), swHW)
 
-		var frames []workerwire.SegmentFrame
-		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
+		var frames []mediaframe.Frame
+		err := exec.ExecuteWindowMediaFrames(ctx, workerwire.WindowJobHeader{
 			JobID:          "job-audio-seek",
 			Mode:           modeAudioCMAF,
 			InputMode:      inputModeRangeURL,
@@ -1409,20 +1409,20 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 				AudioStreamIndex: 1,
 				AudioCodec:       "aac",
 			},
-		}, nil, func(frame workerwire.SegmentFrame) error {
-			frames = append(frames, workerwire.SegmentFrame{
-				Index: frame.Index,
-				Data:  append([]byte(nil), frame.Data...),
+		}, nil, func(hdr mediaframe.Header, payload []byte) error {
+			frames = append(frames, mediaframe.Frame{
+				Header:  hdr,
+				Payload: append([]byte(nil), payload...),
 			})
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("ExecuteWindow: %v", err)
+			t.Fatalf("ExecuteWindowMediaFrames: %v", err)
 		}
 
-		initSeg := frames[0].Data
+		initSeg := frames[0].Payload
 		for offset := 0; offset < fragCount; offset++ {
-			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Data)
+			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Payload)
 			wantSeq := uint32(startSeg + 1 + offset)
 			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 48
 			if frag.Sequence != wantSeq {
@@ -1442,8 +1442,8 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 		)
 		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerSyntheticCMAFStream(t, false, int64(startSeg)*gridMS, fragCount, gridMS), swHW)
 
-		var frames []workerwire.SegmentFrame
-		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
+		var frames []mediaframe.Frame
+		err := exec.ExecuteWindowMediaFrames(ctx, workerwire.WindowJobHeader{
 			JobID:          "job-seek-already-anchored",
 			Mode:           modeWindowCMAF,
 			InputMode:      inputModeDemuxStream,
@@ -1456,20 +1456,20 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 				AudioCodec:       "aac",
 				GridDurationMS:   gridMS,
 			},
-		}, bytes.NewReader([]byte("demux-input")), func(frame workerwire.SegmentFrame) error {
-			frames = append(frames, workerwire.SegmentFrame{
-				Index: frame.Index,
-				Data:  append([]byte(nil), frame.Data...),
+		}, bytes.NewReader([]byte("demux-input")), func(hdr mediaframe.Header, payload []byte) error {
+			frames = append(frames, mediaframe.Frame{
+				Header:  hdr,
+				Payload: append([]byte(nil), payload...),
 			})
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("ExecuteWindow: %v", err)
+			t.Fatalf("ExecuteWindowMediaFrames: %v", err)
 		}
 
-		initSeg := frames[0].Data
+		initSeg := frames[0].Payload
 		for offset := 0; offset < fragCount; offset++ {
-			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Data)
+			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Payload)
 			wantSeq := uint32(startSeg + offset + 1)
 			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 90
 			if frag.Sequence != wantSeq {
@@ -1562,8 +1562,8 @@ func TestFFmpegStreamExecutorAudioScheduleAlignment(t *testing.T) {
 		}
 		exec := newFakeWorkerWarmPoolExecutor(t, buildWorkerAlignedAudioMediaFrameStream(t, 2, sched), swHW)
 
-		var frames []workerwire.SegmentFrame
-		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
+		var frames []mediaframe.Frame
+		err := exec.ExecuteWindowMediaFrames(ctx, workerwire.WindowJobHeader{
 			JobID:          "job-audio-aligned",
 			Mode:           modeAudioCMAF,
 			InputMode:      inputModeDemuxStream,
@@ -1579,23 +1579,23 @@ func TestFFmpegStreamExecutorAudioScheduleAlignment(t *testing.T) {
 				{StartMS: 16240, EndMS: 20100},
 				{StartMS: 20100, EndMS: 24000},
 			},
-		}, bytes.NewReader([]byte("demux-audio")), func(frame workerwire.SegmentFrame) error {
-			frames = append(frames, workerwire.SegmentFrame{
-				Index: frame.Index,
-				Data:  append([]byte(nil), frame.Data...),
+		}, bytes.NewReader([]byte("demux-audio")), func(hdr mediaframe.Header, payload []byte) error {
+			frames = append(frames, mediaframe.Frame{
+				Header:  hdr,
+				Payload: append([]byte(nil), payload...),
 			})
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("ExecuteWindow: %v", err)
+			t.Fatalf("ExecuteWindowMediaFrames: %v", err)
 		}
-		if len(frames) != 3 || frames[0].Index != -1 || frames[1].Index != 2 || frames[2].Index != 3 {
+		if len(frames) != 3 || frames[0].Header.Type != mediaframe.TypeInit || frames[1].Header.SegIndex != 2 || frames[2].Header.SegIndex != 3 {
 			t.Fatalf("unexpected emitted frame indices: len=%d", len(frames))
 		}
 
-		initSeg := frames[0].Data
-		f2 := parseWorkerEmittedFragment(t, initSeg, frames[1].Data)
-		f3 := parseWorkerEmittedFragment(t, initSeg, frames[2].Data)
+		initSeg := frames[0].Payload
+		f2 := parseWorkerEmittedFragment(t, initSeg, frames[1].Payload)
+		f3 := parseWorkerEmittedFragment(t, initSeg, frames[2].Payload)
 
 		wantStartUnits := uint64(8120 * 48) // 389760
 		if f2.Sequence != 3 || f2.BaseDecodeTime != wantStartUnits {
@@ -1646,8 +1646,8 @@ func TestFFmpegStreamExecutorAudioScheduleAlignment(t *testing.T) {
 			t.Fatalf("WarmPoolExecutor.Start: %v", err)
 		}
 		defer func() { _ = executor.Close(context.Background()) }()
-		var frames []workerwire.SegmentFrame
-		err = executor.ExecuteWindow(ctx, workerwire.WindowJobHeader{
+		var frames []mediaframe.Frame
+		err = executor.ExecuteWindowMediaFrames(ctx, workerwire.WindowJobHeader{
 			JobID:          "job-real-ffmpeg-audio-align",
 			Mode:           modeAudioCMAF,
 			InputMode:      inputModeDemuxStream,
@@ -1665,23 +1665,23 @@ func TestFFmpegStreamExecutorAudioScheduleAlignment(t *testing.T) {
 				{StartMS: 3840, EndMS: 8120},
 				{StartMS: 8120, EndMS: 12000},
 			},
-		}, bytes.NewReader(wavBytes), func(frame workerwire.SegmentFrame) error {
-			frames = append(frames, workerwire.SegmentFrame{
-				Index: frame.Index,
-				Data:  append([]byte(nil), frame.Data...),
+		}, bytes.NewReader(wavBytes), func(hdr mediaframe.Header, payload []byte) error {
+			frames = append(frames, mediaframe.Frame{
+				Header:  hdr,
+				Payload: append([]byte(nil), payload...),
 			})
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("real ffmpeg ExecuteWindow: %v", err)
+			t.Fatalf("real ffmpeg ExecuteWindowMediaFrames: %v", err)
 		}
-		if len(frames) != 4 || frames[0].Index != -1 || frames[1].Index != 0 || frames[2].Index != 1 || frames[3].Index != 2 {
+		if len(frames) != 4 || frames[0].Header.Type != mediaframe.TypeInit || frames[1].Header.SegIndex != 0 || frames[2].Header.SegIndex != 1 || frames[3].Header.SegIndex != 2 {
 			t.Fatalf("real ffmpeg unexpected frame count=%d", len(frames))
 		}
-		initSeg := frames[0].Data
-		f0 := parseWorkerEmittedFragment(t, initSeg, frames[1].Data)
-		f1 := parseWorkerEmittedFragment(t, initSeg, frames[2].Data)
-		f2 := parseWorkerEmittedFragment(t, initSeg, frames[3].Data)
+		initSeg := frames[0].Payload
+		f0 := parseWorkerEmittedFragment(t, initSeg, frames[1].Payload)
+		f1 := parseWorkerEmittedFragment(t, initSeg, frames[2].Payload)
+		f2 := parseWorkerEmittedFragment(t, initSeg, frames[3].Payload)
 		if f0.Sequence != 1 || f1.Sequence != 2 || f2.Sequence != 3 {
 			t.Fatalf("real ffmpeg sequences = %d,%d,%d, want 1,2,3", f0.Sequence, f1.Sequence, f2.Sequence)
 		}
@@ -1751,7 +1751,7 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(releaseRest) }) }
 	defer release()
 	exec := &mockStreamExecutor{
-		fn: func(_ context.Context, job workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+		fn: func(_ context.Context, job workerwire.WindowJobHeader, _ io.Reader, emit MediaFrameEmitter) error {
 			pr, pw := io.Pipe()
 			go func() {
 				defer func() { _ = pw.Close() }()
@@ -1769,7 +1769,7 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 				}
 				_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagVideo | mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
 			}()
-			_, cerr := runCMAFPipeline(pr, job, emit)
+			_, cerr := runCMAFPipelineMediaFrames(pr, job, emit)
 			_ = pr.Close()
 			return cerr
 		},
@@ -1825,24 +1825,25 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 	}
 
 	// Read init (-1) and Chunk 0 (partial) BEFORE releasing Chunks 1..7!
-	fInit, err := workerwire.ReadSegmentFrame(resp.Body)
-	if err != nil || fInit.Index != -1 || !fInit.IsFinal() || !bytes.Equal(fInit.Data, initBytes) {
-		t.Fatalf("init frame = {idx:%d final:%v len:%d err:%v}", fInit.Index, fInit.IsFinal(), len(fInit.Data), err)
+	mr := mediaframe.NewReader(resp.Body)
+	fInit, err := mr.ReadFrame()
+	if err != nil || fInit.Header.Type != mediaframe.TypeInit || !bytes.Equal(fInit.Payload, initBytes) {
+		t.Fatalf("init frame = {hdr:%+v len:%d err:%v}", fInit.Header, len(fInit.Payload), err)
 	}
 
 	chunk0Ch := make(chan struct {
-		frame workerwire.SegmentFrame
+		frame mediaframe.Frame
 		err   error
 	}, 1)
 	go func() {
-		f, rerr := workerwire.ReadSegmentFrame(resp.Body)
+		f, rerr := mr.ReadFrame()
 		chunk0Ch <- struct {
-			frame workerwire.SegmentFrame
+			frame mediaframe.Frame
 			err   error
 		}{frame: f, err: rerr}
 	}()
 
-	var chunk0 workerwire.SegmentFrame
+	var chunk0 mediaframe.Frame
 	select {
 	case res := <-chunk0Ch:
 		if res.err != nil {
@@ -1853,56 +1854,46 @@ func TestWorkerStreamsPartialChunkFramesImmediatelyOverHTTP(t *testing.T) {
 		t.Fatal("timed out waiting for immediate partial Chunk 0 frame over HTTP before Chunks 1..7 were produced")
 	}
 
-	if chunk0.Index != 2 || chunk0.IsFinal() || !chunk0.IsMediaFrame() || chunk0.Flags != (workerwire.FlagPartialChunk|workerwire.FlagMediaFrame) || len(chunk0.Data) == 0 {
-		t.Fatalf("chunk0 frame = {idx:%d flags:0x%x final:%v len:%d}, want idx=2 partial+mediaframe non-empty",
-			chunk0.Index, chunk0.Flags, chunk0.IsFinal(), len(chunk0.Data))
-	}
-	hdr0, pay0, decErr := mediaframe.DecodeFrameBytes(chunk0.Data)
-	if decErr != nil {
-		t.Fatalf("DecodeFrameBytes(chunk0): %v", decErr)
-	}
-	if hdr0.Type != mediaframe.TypePart || hdr0.SegIndex != 2 || hdr0.PartIndex != 0 || !hdr0.IsIDR() || hdr0.DurationUS != 500_000 {
-		t.Fatalf("unexpected chunk0 mediaframe header: %+v", hdr0)
+	hdr0 := chunk0.Header
+	pay0 := chunk0.Payload
+	if hdr0.Type != mediaframe.TypePart || hdr0.SegIndex != 2 || hdr0.PartIndex != 0 || hdr0.IsFinalPart() || !hdr0.IsIDR() || hdr0.DurationUS != 500_000 || len(pay0) == 0 {
+		t.Fatalf("unexpected chunk0 mediaframe header: %+v len=%d", hdr0, len(pay0))
 	}
 
 	// Unblock Chunks 1..7 and read remaining partial frames + finalization frame.
 	release()
 	var combined bytes.Buffer
-	combined.Write(fInit.Data)
+	combined.Write(fInit.Payload)
 	combined.Write(pay0)
 	chunkCount := 1
 	sawFinal := false
 	sawEndOK := false
 	for {
-		f, rerr := workerwire.ReadSegmentFrame(resp.Body)
+		f, rerr := mr.ReadFrame()
 		if errors.Is(rerr, io.EOF) {
 			break
 		}
 		if rerr != nil {
-			t.Fatalf("ReadSegmentFrame: %v", rerr)
+			t.Fatalf("ReadFrame: %v", rerr)
 		}
-		if f.IsStreamEndOK() {
+		if f.Header.Type == mediaframe.TypeEOS {
 			sawEndOK = true
 			continue
 		}
-		if f.Index != 2 {
-			t.Fatalf("unexpected frame index %d, want 2", f.Index)
+		if f.Header.SegIndex != 2 {
+			t.Fatalf("unexpected frame seg index %d, want 2", f.Header.SegIndex)
 		}
-		if len(f.Data) > 0 {
-			if !f.IsMediaFrame() {
-				t.Fatalf("expected FlagMediaFrame on part %d, got flags=0x%x", chunkCount, f.Flags)
+		if len(f.Payload) > 0 {
+			if f.Header.Type != mediaframe.TypePart {
+				t.Fatalf("expected TypePart on part %d, got %+v", chunkCount, f.Header)
 			}
-			phdr, ppay, perr := mediaframe.DecodeFrameBytes(f.Data)
-			if perr != nil {
-				t.Fatalf("DecodeFrameBytes(part %d): %v", chunkCount, perr)
+			if int(f.Header.PartIndex) != chunkCount {
+				t.Fatalf("part %d header PartIndex = %d", chunkCount, f.Header.PartIndex)
 			}
-			if int(phdr.PartIndex) != chunkCount {
-				t.Fatalf("part %d header PartIndex = %d", chunkCount, phdr.PartIndex)
-			}
-			combined.Write(ppay)
+			combined.Write(f.Payload)
 			chunkCount++
 		}
-		if f.IsFinal() {
+		if f.Header.IsFinalPart() || f.Header.Type == mediaframe.TypeSegDone {
 			sawFinal = true
 		}
 	}
@@ -2000,8 +1991,8 @@ func TestWorkerEmitsFlagStreamErrorAfterHeadersWritten(t *testing.T) {
 	cfg := testConfig(2)
 
 	exec := &mockStreamExecutor{
-		fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
-			if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init")}); err != nil {
+		fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit MediaFrameEmitter) error {
+			if err := emit(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("init")); err != nil {
 				return err
 			}
 			return errors.New("ffmpeg crashed mid-window")
@@ -2034,13 +2025,18 @@ func TestWorkerEmitsFlagStreamErrorAfterHeadersWritten(t *testing.T) {
 		t.Fatalf("status = %d, want 200 (headers already sent)", resp.StatusCode)
 	}
 
-	f1, err := workerwire.ReadSegmentFrame(resp.Body)
-	if err != nil || f1.Index != -1 || string(f1.Data) != "init" {
+	mr := mediaframe.NewReader(resp.Body)
+	f1, err := mr.ReadFrame()
+	if err != nil || f1.Header.Type != mediaframe.TypeInit || string(f1.Payload) != "init" {
 		t.Fatalf("first frame = %+v err=%v", f1, err)
 	}
-	f2, err := workerwire.ReadSegmentFrame(resp.Body)
-	if err != nil || !f2.IsStreamError() || !strings.Contains(string(f2.Data), "ffmpeg crashed mid-window") {
-		t.Fatalf("second frame = %+v err=%v, want FlagStreamError carrying error message", f2, err)
+	f2, err := mr.ReadFrame()
+	if err != nil || f2.Header.Type != mediaframe.TypeError {
+		t.Fatalf("second frame = %+v err=%v, want TypeError", f2, err)
+	}
+	ep, derr := mediaframe.DecodeErrorPayload(f2.Payload)
+	if derr != nil || !strings.Contains(ep.Message, "ffmpeg crashed mid-window") {
+		t.Fatalf("second frame error payload = (%+v, %v), want error containing 'ffmpeg crashed mid-window'", ep, derr)
 	}
 }
 
@@ -2086,7 +2082,7 @@ func TestWorkerKeyFileReloadAndRequestIDLoggingAndEcho(t *testing.T) {
 	inFlightStarted := make(chan struct{})
 	releaseInFlight := make(chan struct{})
 	exec := &mockStreamExecutor{
-		fn: func(ctx context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+		fn: func(ctx context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit MediaFrameEmitter) error {
 			seenMu.Lock()
 			seenExecReqID = reqid.FromContext(ctx)
 			seenMu.Unlock()
@@ -2096,10 +2092,10 @@ func TestWorkerKeyFileReloadAndRequestIDLoggingAndEcho(t *testing.T) {
 				close(inFlightStarted)
 			}
 			<-releaseInFlight
-			if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init")}); err != nil {
+			if err := emit(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("init")); err != nil {
 				return err
 			}
-			return emit(workerwire.SegmentFrame{Index: 0, Data: []byte("seg0")})
+			return emit(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: 0}, []byte("seg0"))
 		},
 	}
 
@@ -2263,7 +2259,7 @@ func TestWorkerBurnSubtitleBodyPreambleLargeASS(t *testing.T) {
 		gotNilBody bool
 	)
 	exec := &mockStreamExecutor{
-		fn: func(_ context.Context, job workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error {
+		fn: func(_ context.Context, job workerwire.WindowJobHeader, input io.Reader, emit MediaFrameEmitter) error {
 			mu.Lock()
 			gotJob = job
 			gotNilBody = (input == nil)
@@ -2278,10 +2274,10 @@ func TestWorkerBurnSubtitleBodyPreambleLargeASS(t *testing.T) {
 				gotInput = nil
 			}
 			mu.Unlock()
-			if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init")}); err != nil {
+			if err := emit(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("init")); err != nil {
 				return err
 			}
-			return emit(workerwire.SegmentFrame{Index: 0, Data: []byte("seg0")})
+			return emit(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: 0}, []byte("seg0"))
 		},
 	}
 
@@ -2425,7 +2421,7 @@ func TestWorkerServerDemuxStreamFullDuplexNoTruncation(t *testing.T) {
 		readErr      error
 	)
 	exec := &mockStreamExecutor{
-		fn: func(ctx context.Context, job workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error {
+		fn: func(ctx context.Context, job workerwire.WindowJobHeader, input io.Reader, emit MediaFrameEmitter) error {
 			if input == nil {
 				return errors.New("expected non-nil demux_stream input")
 			}
@@ -2438,7 +2434,7 @@ func TestWorkerServerDemuxStreamFullDuplexNoTruncation(t *testing.T) {
 				readErr = fmt.Errorf("read initial %d bytes: %w", initReadBytes, err)
 				return readErr
 			}
-			if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init-bytes")}); err != nil {
+			if err := emit(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("init-bytes")); err != nil {
 				return err
 			}
 
@@ -2451,7 +2447,7 @@ func TestWorkerServerDemuxStreamFullDuplexNoTruncation(t *testing.T) {
 			}
 			full := append(head, rest...)
 			gotHash = sha256Hex(full)
-			return emit(workerwire.SegmentFrame{Index: 0, Data: []byte("seg-0-bytes")})
+			return emit(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: 0}, []byte("seg-0-bytes"))
 		},
 	}
 
@@ -2510,22 +2506,27 @@ func TestWorkerServerDemuxStreamFullDuplexNoTruncation(t *testing.T) {
 
 	var gotFrames []int32
 	var gotEndOK bool
+	mr := mediaframe.NewReader(resp.Body)
 	for {
-		fr, ferr := workerwire.ReadSegmentFrame(resp.Body)
+		fr, ferr := mr.ReadFrame()
 		if errors.Is(ferr, io.EOF) {
 			break
 		}
 		if ferr != nil {
-			t.Fatalf("ReadSegmentFrame: %v", ferr)
+			t.Fatalf("ReadFrame: %v", ferr)
 		}
-		if fr.Flags&workerwire.FlagStreamError != 0 {
-			t.Fatalf("unexpected FlagStreamError: %s", string(fr.Data))
+		if fr.Header.Type == mediaframe.TypeError {
+			t.Fatalf("unexpected TypeError: %s", string(fr.Payload))
 		}
-		if fr.Flags&workerwire.FlagStreamEndOK != 0 {
+		if fr.Header.Type == mediaframe.TypeEOS {
 			gotEndOK = true
 			break
 		}
-		gotFrames = append(gotFrames, fr.Index)
+		if fr.Header.Type == mediaframe.TypeInit {
+			gotFrames = append(gotFrames, -1)
+		} else {
+			gotFrames = append(gotFrames, int32(fr.Header.SegIndex))
+		}
 	}
 	if werr := <-writeDone; werr != nil {
 		t.Fatalf("request body pipe write error: %v", werr)
@@ -2562,7 +2563,7 @@ func TestWorkerServerSameSessionSeekPreemptsAndReusesSlot(t *testing.T) {
 	startedContig0 := make(chan struct{})
 
 	exec := &mockStreamExecutor{
-		fn: func(ctx context.Context, job workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+		fn: func(ctx context.Context, job workerwire.WindowJobHeader, _ io.Reader, emit MediaFrameEmitter) error {
 			switch job.JobID {
 			case "seek-old-seg0":
 				close(startedSeg0)
@@ -2576,9 +2577,9 @@ func TestWorkerServerSameSessionSeekPreemptsAndReusesSlot(t *testing.T) {
 				case <-ctx.Done():
 					return ctx.Err()
 				}
-				return emit(workerwire.SegmentFrame{Index: 0, Data: []byte("seg0")})
+				return emit(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: 0}, []byte("seg0"))
 			default:
-				return emit(workerwire.SegmentFrame{Index: int32(job.StartSegment), Data: []byte("ok")})
+				return emit(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart, SegIndex: uint32(job.StartSegment)}, []byte("ok"))
 			}
 		},
 	}
@@ -2794,8 +2795,8 @@ func TestWorkerVerbatimMediaFrameV1StreamingAndH2C(t *testing.T) {
 
 	t.Run("mid_stream_error_emits_TypeError_in_mediaframe_mode", func(t *testing.T) {
 		exec := &mockStreamExecutor{
-			fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
-				if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("INIT")}); err != nil {
+			fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit MediaFrameEmitter) error {
+				if err := emit(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT")); err != nil {
 					return err
 				}
 				return errors.New("vaapi surface lost mid-window")
@@ -2844,12 +2845,12 @@ func TestWorkerVerbatimMediaFrameV1StreamingAndH2C(t *testing.T) {
 
 		var gotProtoMajor int
 		exec := &mockStreamExecutor{
-			fn: func(_ context.Context, _ workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error {
+			fn: func(_ context.Context, _ workerwire.WindowJobHeader, input io.Reader, emit MediaFrameEmitter) error {
 				head := make([]byte, 32<<10)
 				if _, err := io.ReadFull(input, head); err != nil {
 					return err
 				}
-				if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("INIT-H2C")}); err != nil {
+				if err := emit(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT-H2C")); err != nil {
 					return err
 				}
 				rest, err := io.ReadAll(input)
@@ -2859,17 +2860,16 @@ func TestWorkerVerbatimMediaFrameV1StreamingAndH2C(t *testing.T) {
 				if !bytes.Equal(append(head, rest...), expectedBody) {
 					return errors.New("h2c demux_stream body mismatch")
 				}
-				f0, _ := mediaframe.EncodeFrameBytes(mediaframe.Header{
+				if err := emit(mediaframe.Header{
 					Type:       mediaframe.TypePart,
 					Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR,
 					SegIndex:   0,
 					PartIndex:  0,
 					DurationUS: 500_000,
-				}, []byte("H2C-PART-0"))
-				if err := emit(workerwire.SegmentFrame{Index: 0, Flags: workerwire.FlagPartialChunk | workerwire.FlagMediaFrame, Data: f0}); err != nil {
+				}, []byte("H2C-PART-0")); err != nil {
 					return err
 				}
-				return emit(workerwire.SegmentFrame{Index: 0})
+				return emit(mediaframe.Header{Type: mediaframe.TypeSegDone, SegIndex: 0, PartIndex: mediaframe.NoPart}, nil)
 			},
 		}
 		srv := NewWorkerServer(testConfig(2), auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, exec, testLogger())

@@ -241,6 +241,7 @@ type Service struct {
 	clusterCache      *mkvClusterCache
 	imaging           *imageService
 	fonts             *fontService
+	pgs               *pgsStreamService
 	llhls             *llhlsTracker
 
 	onIndexMiss      func(ctx context.Context, asset AssetMeta)
@@ -304,6 +305,7 @@ func NewService(cfg Config) (*Service, error) {
 		clusterCache:      newMKVClusterCache(cfg.MKVClusterCacheMaxBytes),
 		imaging:           newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
 		fonts:             newFontService(),
+		pgs:               newPGSStreamService(),
 		llhls:             newLLHLSTracker(defaultLLHLSMaxStreams),
 		indexBuilder:      cfg.IndexBuilder,
 		onIndexMiss:       cfg.OnIndexMiss,
@@ -503,17 +505,6 @@ func (s *Service) AuthorizeBlobRequestScoped(r *http.Request, blobKey, expectedS
 		return ticket.BlobClaims{}, ErrTicketRevoked
 	}
 	return claims, nil
-}
-
-// ResolveAssetMeta resolves immutable metadata (including owning ItemID and
-// LibraryID) for assetID so protocol adapters can enforce item-level RBAC before
-// delegating to ServeDirect.
-func (s *Service) ResolveAssetMeta(ctx context.Context, assetID int64) (AssetMeta, error) {
-	meta, _, err := s.resolveAsset(ctx, assetID)
-	if err != nil {
-		return AssetMeta{}, err
-	}
-	return meta, nil
 }
 
 // ServeDirect implements Tier 0 Direct Play, streaming the original asset from

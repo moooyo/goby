@@ -147,8 +147,7 @@ func (s *Service) serveTranscodedCMAFSegment(
 
 	// Cold miss progressive streaming path for media segments when supported by transcoder.
 	mfProg, hasMF := s.transcoder.(MediaFrameTranscodeProvider)
-	prog, hasProg := s.transcoder.(ProgressiveTranscodeProvider)
-	if (hasMF || hasProg) && p.segIndex >= 0 && (r == nil || r.Method != http.MethodHead) {
+	if hasMF && p.segIndex >= 0 && (r == nil || r.Method != http.MethodHead) {
 		req := p.buildReq(ctx)
 		flusher, _ := w.(http.Flusher)
 		headersWritten := false
@@ -216,14 +215,7 @@ func (s *Service) serveTranscodedCMAFSegment(
 			return nil
 		}
 
-		var streamErr error
-		if hasMF {
-			_, streamErr = mfProg.StreamSegmentFrames(ctx, req, handleChunk)
-		} else {
-			_, streamErr = prog.StreamSegment(ctx, req, func(chunk []byte) error {
-				return handleChunk(mediaframe.Header{}, chunk)
-			})
-		}
+		_, streamErr := mfProg.StreamSegmentFrames(ctx, req, handleChunk)
 		if streamErr != nil {
 			if llStarted && llStream != nil {
 				llStream.completeSegment(p.segIndex, streamErr)

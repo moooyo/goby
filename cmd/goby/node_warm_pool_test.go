@@ -247,16 +247,10 @@ type mockProgressiveRunner struct {
 	fn    func(ctx context.Context, req compute.SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error
 }
 
-func (m *mockProgressiveRunner) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
-	return m.RunStreamProgressive(ctx, req, func(segIndex int, chunk []byte, isFinal bool) error {
-		if isFinal {
-			return emit(segIndex, chunk)
-		}
-		return nil
-	})
-}
-
-func (m *mockProgressiveRunner) RunStreamProgressive(ctx context.Context, req compute.SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+func (m *mockProgressiveRunner) RunStreamFrames(ctx context.Context, req compute.SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	emitChunk := func(segIndex int, chunk []byte, isFinal bool) error {
+		return emitPart(segIndex, mediaframe.Header{}, chunk, isFinal)
+	}
 	m.calls.Add(1)
 	if m.fn != nil {
 		return m.fn(ctx, req, emitChunk)
@@ -389,7 +383,7 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 
 	runner := &compute.HelperPoolRunner{Pool: pool, Fallback: fb, Hardware: hw}
 	var fbEmitted int
-	if err := runner.RunStreamProgressive(ctx, compute.SegmentRequest{
+	if err := runner.RunStreamFrames(ctx, compute.SegmentRequest{
 		SessionID:       202,
 		AssetID:         77,
 		MediaRevision:   1,
@@ -407,7 +401,7 @@ func TestSingleNodeWarmPoolWiringAndFallback(t *testing.T) {
 			SourceCodec:      "h264",
 			GridDurationMS:   4000,
 		},
-	}, func(_ int, _ []byte, _ bool) error {
+	}, func(_ int, _ mediaframe.Header, _ []byte, _ bool) error {
 		fbEmitted++
 		return nil
 	}); err != nil {

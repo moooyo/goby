@@ -465,6 +465,7 @@ export function PlayerPage({
         session,
         clientAssEnabled: subCaps.ass,
         clientPgsEnabled: subCaps.pgs,
+        clientVobSubEnabled: subCaps.vobsub,
       });
       if (decision.mode === 'renegotiate') {
         resumeTargetMsRef.current = latestPosMsRef.current;

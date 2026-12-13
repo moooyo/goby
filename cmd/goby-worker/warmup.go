@@ -35,7 +35,3 @@ func ApplyGPUCacheEnv(cacheDir string) (resolvedDir string, env []string, err er
 func WarmupGPUCaches(ctx context.Context, helperBin string, hw ffmpeg.HardwareMatrix, cacheDir string) WarmupResult {
 	return gpupool.WarmupGPUCaches(ctx, helperBin, hw, cacheDir)
 }
-
-func mergeEnv(base, overlay []string) []string {
-	return gpupool.MergeEnv(base, overlay)
-}

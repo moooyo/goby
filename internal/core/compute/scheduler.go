@@ -161,25 +161,12 @@ type SegmentChunkSink func(chunk []byte) error
 // decoded from a cached mediaframe.SegmentBundle; hdr.Type == 0 when absent).
 type SegmentPartSink func(hdr mediaframe.Header, payload []byte) error
 
-// BackendRunner executes a continuous CMAF transcode stream (either via local
-// FFmpeg or a remote goby-worker) and invokes emit for each init (-1) and media
-// (>=0) segment. Blocking inside emit applies stdout/TCP backpressure so FFmpeg
-// pauses at ~0% CPU when lookahead reaches the configured watermark.
+// BackendRunner executes a CMAF transcode stream (either via local resident
+// Rust goby-gpu-helper or a remote goby-worker) and invokes emitPart for each
+// init (-1) and media (>=0) part with verbatim mediaframe.v1 Header metadata.
+// Blocking inside emitPart applies stdout/TCP backpressure when lookahead
+// reaches the configured watermark.
 type BackendRunner interface {
-	RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error
-}
-
-// ProgressiveBackendRunner is optionally implemented by BackendRunner
-// implementations capable of streaming sub-segment CMAF moof+mdat chunks
-// progressively before the full deterministic segment completes.
-type ProgressiveBackendRunner interface {
-	RunStreamProgressive(ctx context.Context, req SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error
-}
-
-// MediaFrameBackendRunner is optionally implemented by BackendRunner
-// implementations capable of streaming sub-segment CMAF parts paired with
-// verbatim mediaframe.v1 Header metadata end-to-end.
-type MediaFrameBackendRunner interface {
 	RunStreamFrames(ctx context.Context, req SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error
 }
 

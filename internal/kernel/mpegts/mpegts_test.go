@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 )
 
@@ -711,7 +712,7 @@ func TestDTSInterleavingAnd33BitWraparound(t *testing.T) {
 }
 
 // TestFFmpegFFprobeValidation synthesizes real H.264+AAC (with B-frames) and
-// HEVC+AC-3 MP4 fixtures via ffmpeg, indexes them with cmaf.IndexMultiAudio,
+// HEVC+AC-3 MP4 fixtures via ffmpeg, indexes them with cmaftest.IndexMultiAudio,
 // muxes initial and middle seek segments with BuildSegment, and validates every
 // segment with ffprobe (stream detection, timestamps, A/V sync < 25ms) and
 // ffmpeg full decode (zero errors/warnings).
@@ -792,7 +793,7 @@ func TestFFmpegFFprobeValidation(t *testing.T) {
 				t.Fatalf("stat mp4: %v", err)
 			}
 
-			idx, err := cmaf.IndexMultiAudio(f, st.Size(), 0, []int{1})
+			idx, err := cmaftest.IndexMultiAudio(f, st.Size(), 0, []int{1})
 			if err != nil {
 				t.Fatalf("IndexMultiAudio: %v", err)
 			}

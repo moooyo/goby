@@ -20,8 +20,10 @@ import (
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/mpegts"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -683,17 +685,13 @@ func newMQHelperRunner(t *testing.T, ctx context.Context) *compute.HelperPoolRun
 	return &compute.HelperPoolRunner{Pool: pool, Hardware: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}}
 }
 
-func (g *mqGatedLocalRunner) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
-	return g.inner.RunStream(ctx, req, emit)
-}
-
-func (g *mqGatedLocalRunner) RunStreamProgressive(ctx context.Context, req compute.SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+func (g *mqGatedLocalRunner) RunStreamFrames(ctx context.Context, req compute.SegmentRequest, emitFrame func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
 	seenInGateSeg := 0
-	return g.inner.RunStreamProgressive(ctx, req, func(segIndex int, chunk []byte, isFinal bool) error {
-		if segIndex == g.gateSegIndex && len(chunk) > 0 && !isFinal {
+	return g.inner.RunStreamFrames(ctx, req, func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error {
+		if segIndex == g.gateSegIndex && len(payload) > 0 && !isFinal {
 			seenInGateSeg++
 			if seenInGateSeg == 1 {
-				if err := emitChunk(segIndex, chunk, isFinal); err != nil {
+				if err := emitFrame(segIndex, hdr, payload, isFinal); err != nil {
 					return err
 				}
 				g.firstChunkOne.Do(func() { close(g.firstChunkCh) })
@@ -707,7 +705,18 @@ func (g *mqGatedLocalRunner) RunStreamProgressive(ctx context.Context, req compu
 				}
 			}
 		}
-		return emitChunk(segIndex, chunk, isFinal)
+		return emitFrame(segIndex, hdr, payload, isFinal)
+	})
+}
+
+func runMQProgressive(
+	ctx context.Context,
+	runner compute.BackendRunner,
+	req compute.SegmentRequest,
+	emitChunk func(segIndex int, chunk []byte, isFinal bool) error,
+) error {
+	return runner.RunStreamFrames(ctx, req, func(segIndex int, _ mediaframe.Header, payload []byte, isFinal bool) error {
+		return emitChunk(segIndex, payload, isFinal)
 	})
 }
 
@@ -742,7 +751,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 			finalized   = make(map[int]bool)
 		)
 
-		err := runner.RunStreamProgressive(ctx, compute.SegmentRequest{
+		err := runMQProgressive(ctx, runner, compute.SegmentRequest{
 			SessionID:      1001,
 			AssetID:        9001,
 			MediaRevision:  1,
@@ -883,15 +892,15 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 			t.Fatalf("stat SDR fixture: %v", err)
 		}
 
-		origIdx, err := cmaf.IndexMultiAudio(f, fi.Size(), 0, []int{1})
+		origIdx, err := cmaftest.BuildIndex(f, fi.Size(), 0, []int{1})
 		if err != nil {
-			t.Fatalf("cmaf.IndexMultiAudio: %v", err)
+			t.Fatalf("cmaftest.BuildIndex: %v", err)
 		}
-		idxBlob, err := cmaf.MarshalMultiAudioIndex(origIdx, fi.ModTime().UnixNano(), cmaf.IndexEncodeOptions{
+		idxBlob, err := cmaftest.MarshalMultiAudioIndex(origIdx, fi.ModTime().UnixNano(), cmaftest.IndexEncodeOptions{
 			IncludePrebuiltInits: true,
 		})
 		if err != nil {
-			t.Fatalf("cmaf.MarshalMultiAudioIndex: %v", err)
+			t.Fatalf("cmaftest.MarshalMultiAudioIndex: %v", err)
 		}
 		rtIdx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(idxBlob, fi.Size())
 		if err != nil {
@@ -957,7 +966,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		var t2Init []byte
 		var t2Body bytes.Buffer
 		t2SegCount := 0
-		err = runner.RunStreamProgressive(ctx, compute.SegmentRequest{
+		err = runMQProgressive(ctx, runner, compute.SegmentRequest{
 			SessionID:      2001,
 			AssetID:        9002,
 			MediaRevision:  1,
@@ -1026,7 +1035,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 			defer runCancel()
 
 			errStop := errors.New("mq-target-segment-complete")
-			rerr := runner.RunStreamProgressive(runCtx, compute.SegmentRequest{
+			rerr := runMQProgressive(runCtx, runner, compute.SegmentRequest{
 				SessionID:      2002 + int64(targetSeg),
 				AssetID:        9003,
 				MediaRevision:  1,
@@ -1199,15 +1208,15 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 			t.Fatalf("stat HDR10 fixture: %v", err)
 		}
 
-		idx, err := cmaf.IndexMultiAudio(f, fi.Size(), 0, nil)
+		idx, err := cmaftest.BuildIndex(f, fi.Size(), 0, nil)
 		if err != nil {
-			t.Fatalf("cmaf.IndexMultiAudio(HDR10): %v", err)
+			t.Fatalf("cmaftest.BuildIndex(HDR10): %v", err)
 		}
 		if idx.VideoTrack == nil || idx.VideoTrack.ColorInfo == nil {
 			t.Fatalf("expected non-nil VideoTrack.ColorInfo after indexing HDR10 MP4")
 		}
 
-		blobBytes, err := cmaf.MarshalMultiAudioIndex(idx, fi.ModTime().UnixNano(), cmaf.IndexEncodeOptions{
+		blobBytes, err := cmaftest.MarshalMultiAudioIndex(idx, fi.ModTime().UnixNano(), cmaftest.IndexEncodeOptions{
 			IncludePrebuiltInits: true,
 		})
 		if err != nil {
@@ -1534,7 +1543,7 @@ func TestRustPGSBitmapSubtitleBurnIn_EndToEnd(t *testing.T) {
 
 	runner := newMQHelperRunner(t, ctx)
 	var initSeg, seg0 []byte
-	err := runner.RunStreamProgressive(ctx, compute.SegmentRequest{
+	err := runMQProgressive(ctx, runner, compute.SegmentRequest{
 		SessionID:      2001,
 		AssetID:        9201,
 		MediaRevision:  1,

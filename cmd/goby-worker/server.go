@@ -21,7 +21,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
-	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
@@ -52,23 +51,14 @@ type activeWorkerJob struct {
 	cancel         context.CancelFunc
 }
 
-// FrameEmitter writes a single length-prefixed CMAF SegmentFrame onto the HTTP
-// response stream and flushes it immediately.
-type FrameEmitter func(frame workerwire.SegmentFrame) error
-
 // MediaFrameEmitter writes a single verbatim 32-byte mediaframe.v1 frame directly
-// onto the HTTP response stream without EncodeFrameBytes reallocation or
-// workerwire.SegmentFrame double-wrapping.
+// onto the HTTP response stream without intermediate re-framing.
 type MediaFrameEmitter func(hdr mediaframe.Header, payload []byte) error
 
 // StreamExecutor runs a validated windowed CMAF transcode job. In demux_stream
-// mode input is the live HTTP request body fed directly to FFmpeg stdin; in
-// range_url mode input is nil and FFmpeg reads job.SourceRangeURL.
+// mode input is the live HTTP request body fed directly to the helper stdin; in
+// range_url mode input is nil and the helper reads job.SourceRangeURL.
 type StreamExecutor interface {
-	ExecuteWindow(ctx context.Context, job workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error
-}
-
-type mediaFrameStreamExecutor interface {
 	ExecuteWindowMediaFrames(ctx context.Context, job workerwire.WindowJobHeader, input io.Reader, emit MediaFrameEmitter) error
 }
 
@@ -293,10 +283,6 @@ func (s *WorkerServer) registerActiveSessionJob(job workerwire.WindowJobHeader, 
 	}
 }
 
-func (s *WorkerServer) tryAcquireSlot() (release func(), ok bool) {
-	return s.tryAcquireSlotWithGrace(context.Background(), 0)
-}
-
 func (s *WorkerServer) tryAcquireSlotWithGrace(ctx context.Context, grace time.Duration) (release func(), ok bool) {
 	acquireOnce := func() (func(), bool) {
 		s.drainMu.RLock()
@@ -479,18 +465,13 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 		input = r.Body
 	}
 
-	wantMediaFrame := strings.Contains(r.Header.Get("Accept"), mediaframe.ContentType)
 	flusher, _ := w.(http.Flusher)
 	headersWritten := false
 	writeStreamHeaders := func() {
 		if headersWritten {
 			return
 		}
-		if wantMediaFrame {
-			w.Header().Set("Content-Type", mediaframe.ContentType)
-		} else {
-			w.Header().Set("Content-Type", "application/octet-stream")
-		}
+		w.Header().Set("Content-Type", mediaframe.ContentType)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set(workerwire.HeaderWorkerFreeSlots, strconv.Itoa(s.FreeSlots()))
@@ -498,42 +479,20 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 		headersWritten = true
 	}
 
-	var mfw *mediaframe.Writer
-	if wantMediaFrame {
-		mfw = mediaframe.NewWriter(w)
-	}
+	mfw := mediaframe.NewWriter(w)
 
 	jobStart := time.Now()
-	var execErr error
-	if wantMediaFrame {
-		emitMF := func(hdr mediaframe.Header, payload []byte) error {
-			writeStreamHeaders()
-			if err := mfw.WriteFrame(hdr, payload); err != nil {
-				return err
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-			return nil
+	emitMF := func(hdr mediaframe.Header, payload []byte) error {
+		writeStreamHeaders()
+		if err := mfw.WriteFrame(hdr, payload); err != nil {
+			return err
 		}
-		if mfExec, ok := s.executor.(mediaFrameStreamExecutor); ok {
-			execErr = mfExec.ExecuteWindowMediaFrames(jobCtx, job, input, emitMF)
-		} else {
-			execErr = s.executor.ExecuteWindow(jobCtx, job, input, segmentFrameToMediaFrameEmitter(emitMF))
+		if flusher != nil {
+			flusher.Flush()
 		}
-	} else {
-		emit := func(frame workerwire.SegmentFrame) error {
-			writeStreamHeaders()
-			if err := workerwire.WriteSegmentFrame(w, frame); err != nil {
-				return err
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-			return nil
-		}
-		execErr = s.executor.ExecuteWindow(jobCtx, job, input, emit)
+		return nil
 	}
+	execErr := s.executor.ExecuteWindowMediaFrames(jobCtx, job, input, emitMF)
 
 	if execErr != nil {
 		if !headersWritten {
@@ -560,18 +519,10 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 		if len(errMsg) > 4096 {
 			errMsg = errMsg[:4096]
 		}
-		if wantMediaFrame {
-			_ = mfw.WriteError(0, mediaframe.ErrorPayload{
-				Code:    "transcode_error",
-				Message: errMsg,
-			})
-		} else {
-			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
-				Index: -1,
-				Flags: workerwire.FlagStreamError,
-				Data:  []byte(errMsg),
-			})
-		}
+		_ = mfw.WriteError(0, mediaframe.ErrorPayload{
+			Code:    "transcode_error",
+			Message: errMsg,
+		})
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -579,19 +530,12 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 	}
 
 	writeStreamHeaders()
-	if wantMediaFrame {
-		_ = mfw.WriteFrame(mediaframe.Header{
-			Type:      mediaframe.TypeEOS,
-			Flags:     mediaframe.FlagFinalPart,
-			SegIndex:  mediaframe.NoSegment,
-			PartIndex: mediaframe.NoPart,
-		}, nil)
-	} else {
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
-			Index: -1,
-			Flags: workerwire.FlagStreamEndOK,
-		})
-	}
+	_ = mfw.WriteFrame(mediaframe.Header{
+		Type:      mediaframe.TypeEOS,
+		Flags:     mediaframe.FlagFinalPart,
+		SegIndex:  mediaframe.NoSegment,
+		PartIndex: mediaframe.NoPart,
+	}, nil)
 	if flusher != nil {
 		flusher.Flush()
 	}
@@ -698,104 +642,9 @@ func cmafConsumeOptions(job workerwire.WindowJobHeader) compute.MediaFrameConsum
 	return opts
 }
 
-func segmentFrameToMediaFrameEmitter(emit MediaFrameEmitter) FrameEmitter {
-	return func(frame workerwire.SegmentFrame) error {
-		if frame.Index < 0 {
-			return emit(mediaframe.Header{
-				Type:      mediaframe.TypeInit,
-				SegIndex:  mediaframe.NoSegment,
-				PartIndex: mediaframe.NoPart,
-			}, frame.Data)
-		}
-		if frame.IsMediaFrame() {
-			hdr, payload, err := mediaframe.DecodeFrameBytes(frame.Data)
-			if err != nil {
-				return err
-			}
-			return emit(hdr, payload)
-		}
-		if frame.IsFinal() && len(frame.Data) == 0 {
-			return emit(mediaframe.Header{
-				Type:      mediaframe.TypeSegDone,
-				SegIndex:  uint32(frame.Index),
-				PartIndex: mediaframe.NoPart,
-			}, nil)
-		}
-		var flags uint8
-		if frame.IsFinal() {
-			flags |= mediaframe.FlagFinalPart
-		}
-		return emit(mediaframe.Header{
-			Type:     mediaframe.TypePart,
-			Flags:    flags,
-			SegIndex: uint32(frame.Index),
-		}, frame.Data)
-	}
-}
-
-// ExecuteWindowMediaFrames runs a windowed transcode on the warm helper pool
-// and streams verbatim 32-byte mediaframe.v1 frames directly to emit without
-// EncodeFrameBytes reallocation or workerwire.SegmentFrame wrapping.
-func (e *WarmPoolExecutor) ExecuteWindowMediaFrames(
-	ctx context.Context,
-	job workerwire.WindowJobHeader,
-	input io.Reader,
-	emit MediaFrameEmitter,
-) error {
-	if err := validateWindowJob(job); err != nil {
-		return err
-	}
-
-	var ephemeralSubTmp string
-	defer func() {
-		if ephemeralSubTmp != "" {
-			_ = os.Remove(ephemeralSubTmp)
-		}
-	}()
-	if job.Mode == modeWindowCMAF && job.WindowSpec != nil &&
-		job.WindowSpec.BurnSubtitlePath == "" && len(job.WindowSpec.BurnSubtitleData) > 0 {
-		tmpPath, err := writeEphemeralBurnSubtitle(job.WindowSpec.BurnSubtitleData, job.WindowSpec.BurnSubtitleExt)
-		if err != nil {
-			return fmt.Errorf("materialize inline burn subtitle: %w", err)
-		}
-		ephemeralSubTmp = tmpPath
-		specCopy := *job.WindowSpec
-		specCopy.BurnSubtitlePath = tmpPath
-		job.WindowSpec = &specCopy
-	}
-
-	runFallbackMF := func() error {
-		if e.fallback == nil {
-			return errors.New("warm pool fallback executor is not configured")
-		}
-		if mfFallback, ok := e.fallback.(mediaFrameStreamExecutor); ok {
-			return mfFallback.ExecuteWindowMediaFrames(ctx, job, input, emit)
-		}
-		return e.fallback.ExecuteWindow(ctx, job, input, segmentFrameToMediaFrameEmitter(emit))
-	}
-
-	if !e.pool.Enabled() || !helperSupportsJob(job, e.hw, nil) {
-		e.pool.RecordFallback()
-		return runFallbackMF()
-	}
-
-	payload, err := buildHelperJobStartPayload(job, e.hw)
-	if err != nil {
-		return err
-	}
-
-	err = e.pool.RunJob(ctx, payload, input, func(r io.Reader) (bool, error) {
-		return runCMAFPipelineMediaFrames(r, job, emit)
-	})
-	if errors.Is(err, gpupool.ErrFallbackRequired) {
-		return runFallbackMF()
-	}
-	return err
-}
-
 // runCMAFPipelineMediaFrames consumes structured 32-byte mediaframe.v1 output
 // directly from goby-gpu-helper and forwards each verbatim frame to emit with
-// zero EncodeFrameBytes reallocation and zero workerwire wrapping.
+// zero intermediate re-framing.
 func runCMAFPipelineMediaFrames(r io.Reader, job workerwire.WindowJobHeader, emit MediaFrameEmitter) (windowReached bool, streamErr error) {
 	return compute.ConsumeMediaFrameStreamParts(r, cmafConsumeOptions(job), func(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool) error {
 		if segIndex < 0 {
@@ -818,35 +667,6 @@ func runCMAFPipelineMediaFrames(r io.Reader, job workerwire.WindowJobHeader, emi
 			hdr.Flags |= mediaframe.FlagFinalPart
 		}
 		return emit(hdr, data)
-	})
-}
-
-// runCMAFPipeline consumes structured 32-byte mediaframe.v1 output directly from
-// goby-gpu-helper (zero fMP4 box re-parsing), encoding each emitted media part
-// as a workerwire.SegmentFrame carrying FlagMediaFrame + [32B Header][payload]
-// so verbatim part metadata flows end-to-end up to job.WindowSegments segments.
-func runCMAFPipeline(r io.Reader, job workerwire.WindowJobHeader, emit FrameEmitter) (windowReached bool, streamErr error) {
-	return compute.ConsumeMediaFrameStreamParts(r, cmafConsumeOptions(job), func(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool) error {
-		var flags uint8
-		frameData := data
-		if segIndex >= 0 && hdr.Type == mediaframe.TypePart {
-			if !isFinal {
-				flags |= workerwire.FlagPartialChunk
-			}
-			encoded, err := mediaframe.EncodeFrameBytes(hdr, data)
-			if err != nil {
-				return err
-			}
-			flags |= workerwire.FlagMediaFrame
-			frameData = encoded
-		} else if segIndex >= 0 && !isFinal {
-			flags |= workerwire.FlagPartialChunk
-		}
-		return emit(workerwire.SegmentFrame{
-			Index: int32(segIndex),
-			Flags: flags,
-			Data:  frameData,
-		})
 	})
 }
 

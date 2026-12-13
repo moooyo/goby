@@ -31,6 +31,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
@@ -1457,7 +1458,7 @@ type blockingRunner struct {
 	block chan struct{}
 }
 
-func (r *blockingRunner) RunStream(ctx context.Context, _ compute.SegmentRequest, _ func(int, []byte) error) error {
+func (r *blockingRunner) RunStreamFrames(ctx context.Context, _ compute.SegmentRequest, _ func(int, mediaframe.Header, []byte, bool) error) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

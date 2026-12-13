@@ -170,10 +170,19 @@ test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in
     is_forced: false,
     is_external: false,
   };
+  const subVobSub: SubtitleTrackDTO = {
+    index: 7,
+    codec: 'vobsub',
+    language: 'eng',
+    is_default: false,
+    is_forced: false,
+    is_external: false,
+    url: '/media/v1/blobs/vob1?ticket=t',
+  };
 
   const extSession = makeSession({
     subtitle_delivery: 'external',
-    subtitle_tracks: [subVtt, subAss, subPgs, subNoUrl, subPgsNoUrl],
+    subtitle_tracks: [subVtt, subAss, subPgs, subNoUrl, subPgsNoUrl, subVobSub],
   });
 
   assert.deepEqual(
@@ -222,6 +231,24 @@ test('resolveSubtitleSwitchAction routes VTT/SRT/ASS client-side and PGS/burn-in
       clientPgsEnabled: true,
     }),
     { mode: 'renegotiate', reason: 'missing_external_url' },
+  );
+  assert.deepEqual(
+    resolveSubtitleSwitchAction({
+      nextIdx: 7,
+      session: extSession,
+      clientAssEnabled: true,
+      clientVobSubEnabled: true,
+    }),
+    { mode: 'client' },
+  );
+  assert.deepEqual(
+    resolveSubtitleSwitchAction({
+      nextIdx: 7,
+      session: extSession,
+      clientAssEnabled: true,
+      clientVobSubEnabled: false,
+    }),
+    { mode: 'renegotiate', reason: 'server_burn_in' },
   );
   assert.deepEqual(
     resolveSubtitleSwitchAction({ nextIdx: -1, session: extSession, clientAssEnabled: true }),

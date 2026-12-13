@@ -56,10 +56,12 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode-ts/{profile}/{track}/main.m3u8", s.handleTranscodeTSPlaylist)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode-ts/{profile}/{track}/seg/{segment}", s.handleTranscodeTSSegment)
 
-	// WebVTT HLS subtitle playlists & tracks (shared across Tier 1, Tier 2, and Tier 3)
+	// WebVTT HLS subtitle playlists, subsetted ASS fonts & chunked PGS streaming
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/main.m3u8", s.handleSubtitlePlaylist)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/sub.vtt", s.handleSubtitleVTT)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/fonts/{blobKey}", s.handleSubtitleFont)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/pgs/manifest.json", s.handlePGSManifest)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/pgs/{window}", s.handlePGSWindow)
 
 	// Trickplay BIF scrub thumbnails (authenticated via asset capability ticket)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/trickplay.bif", s.handleTrickplayBIF)
@@ -508,6 +510,28 @@ func (s *Service) handleSubtitleFont(w http.ResponseWriter, r *http.Request) {
 		r.PathValue("blobKey"),
 		faceIndex,
 	); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handlePGSManifest(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.ServePGSManifest(r.Context(), w, r, assetID, r.PathValue("track")); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handlePGSWindow(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.ServePGSWindow(r.Context(), w, r, assetID, r.PathValue("track"), r.PathValue("window")); err != nil {
 		writeError(w, err)
 	}
 }

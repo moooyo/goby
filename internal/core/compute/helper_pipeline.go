@@ -187,26 +187,13 @@ type MediaFrameConsumeOptions struct {
 	RequireEOS     bool // when true, raw io.EOF before TypeEOS returns io.ErrUnexpectedEOF
 }
 
-// ConsumeMediaFrameStream consumes a structured 32-byte mediaframe.v1 stream
-// directly from goby-gpu-helper with ZERO ISO BMFF / fMP4 box re-parsing,
-// invoking emit(-1, init, true) for TypeInit and emit(segIdx, payload, isFinal)
-// for each TypePart up to opts.MaxSegments completed segments.
+// ConsumeMediaFrameStreamParts consumes a structured 32-byte mediaframe.v1 stream
+// directly from goby-gpu-helper with ZERO ISO BMFF / fMP4 box re-parsing while
+// preserving every frame's verbatim mediaframe.Header metadata (StartUS,
+// DurationUS, PartIndex, Flags) end-to-end.
 //
 // When opts.Chunked is false, multiple parts belonging to the same segment are
 // coalesced until FlagFinalPart so callers receive one complete segment per emit.
-func ConsumeMediaFrameStream(
-	r io.Reader,
-	opts MediaFrameConsumeOptions,
-	emit func(segIndex int, data []byte, isFinal bool) error,
-) (windowReached bool, err error) {
-	return ConsumeMediaFrameStreamParts(r, opts, func(segIndex int, _ mediaframe.Header, data []byte, isFinal bool) error {
-		return emit(segIndex, data, isFinal)
-	})
-}
-
-// ConsumeMediaFrameStreamParts consumes a structured 32-byte mediaframe.v1 stream
-// directly from goby-gpu-helper while preserving every frame's verbatim
-// mediaframe.Header metadata (StartUS, DurationUS, PartIndex, Flags) end-to-end.
 func ConsumeMediaFrameStreamParts(
 	r io.Reader,
 	opts MediaFrameConsumeOptions,

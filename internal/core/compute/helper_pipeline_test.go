@@ -92,12 +92,12 @@ func TestConsumeHelperOutputMediaFrameChunkedAndCoalesced(t *testing.T) {
 
 	// 1. Chunked mode: progressive parts emitted individually, stopping at MaxSegments=1.
 	var gotChunked []emitted
-	reached, err := ConsumeMediaFrameStream(buildStream(), MediaFrameConsumeOptions{Chunked: true, MaxSegments: 1}, func(segIndex int, data []byte, isFinal bool) error {
+	reached, err := ConsumeMediaFrameStreamParts(buildStream(), MediaFrameConsumeOptions{Chunked: true, MaxSegments: 1}, func(segIndex int, _ mediaframe.Header, data []byte, isFinal bool) error {
 		gotChunked = append(gotChunked, emitted{idx: segIndex, data: string(data), final: isFinal})
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("ConsumeMediaFrameStream(chunked): %v", err)
+		t.Fatalf("ConsumeMediaFrameStreamParts(chunked): %v", err)
 	}
 	if !reached {
 		t.Fatal("expected windowReached=true when MaxSegments=1")
@@ -108,12 +108,12 @@ func TestConsumeHelperOutputMediaFrameChunkedAndCoalesced(t *testing.T) {
 
 	// 2. Non-chunked mode: parts of segment 5 coalesced into one complete segment.
 	var gotCoalesced []emitted
-	reached, err = ConsumeMediaFrameStream(buildStream(), MediaFrameConsumeOptions{Chunked: false}, func(segIndex int, data []byte, isFinal bool) error {
+	reached, err = ConsumeMediaFrameStreamParts(buildStream(), MediaFrameConsumeOptions{Chunked: false}, func(segIndex int, _ mediaframe.Header, data []byte, isFinal bool) error {
 		gotCoalesced = append(gotCoalesced, emitted{idx: segIndex, data: string(data), final: isFinal})
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("ConsumeMediaFrameStream(coalesced): %v", err)
+		t.Fatalf("ConsumeMediaFrameStreamParts(coalesced): %v", err)
 	}
 	if reached {
 		t.Fatal("expected windowReached=false when MaxSegments=0")
@@ -126,7 +126,7 @@ func TestConsumeHelperOutputMediaFrameChunkedAndCoalesced(t *testing.T) {
 	var errBuf bytes.Buffer
 	ew := mediaframe.NewWriter(&errBuf)
 	_ = ew.WriteError(3, mediaframe.ErrorPayload{Code: "encode_failed", Message: "vaapi surface lost"})
-	_, err = ConsumeMediaFrameStream(&errBuf, MediaFrameConsumeOptions{Chunked: true}, func(int, []byte, bool) error { return nil })
+	_, err = ConsumeMediaFrameStreamParts(&errBuf, MediaFrameConsumeOptions{Chunked: true}, func(int, mediaframe.Header, []byte, bool) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "encode_failed") {
 		t.Fatalf("expected encode_failed error, got %v", err)
 	}
@@ -142,10 +142,11 @@ func TestRemoteWorkerVerbatimMediaFramePassthroughAndSegmentBundle(t *testing.T)
 	p0 := []byte("moof0-mdat0-idr")
 	p1 := []byte("moof1-mdat1-steady")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Type", mediaframe.ContentType)
 		w.WriteHeader(http.StatusOK)
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("INIT")})
-		f0, _ := mediaframe.EncodeFrameBytes(mediaframe.Header{
+		mw := mediaframe.NewWriter(w)
+		_ = mw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT"))
+		_ = mw.WriteFrame(mediaframe.Header{
 			Type:       mediaframe.TypePart,
 			Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR,
 			SegIndex:   3,
@@ -153,7 +154,7 @@ func TestRemoteWorkerVerbatimMediaFramePassthroughAndSegmentBundle(t *testing.T)
 			StartUS:    12_000_000,
 			DurationUS: 240_000,
 		}, p0)
-		f1, _ := mediaframe.EncodeFrameBytes(mediaframe.Header{
+		_ = mw.WriteFrame(mediaframe.Header{
 			Type:       mediaframe.TypePart,
 			Flags:      mediaframe.FlagVideo | mediaframe.FlagFinalPart,
 			SegIndex:   3,
@@ -161,9 +162,7 @@ func TestRemoteWorkerVerbatimMediaFramePassthroughAndSegmentBundle(t *testing.T)
 			StartUS:    12_240_000,
 			DurationUS: 510_000,
 		}, p1)
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 3, Flags: workerwire.FlagPartialChunk | workerwire.FlagMediaFrame, Data: f0})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 3, Flags: workerwire.FlagMediaFrame, Data: f1})
-		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Flags: workerwire.FlagStreamEndOK})
+		_ = mw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
 	}))
 	defer srv.Close()
 
@@ -270,11 +269,11 @@ func TestRemoteWorkerBadInputDoesNotBlacklistHealthyWorker(t *testing.T) {
 		case 0:
 			http.Error(w, `{"error":"gpu helper job error (invalid_stream): no video stream found"}`, http.StatusBadGateway)
 		case 1:
+			w.Header().Set("Content-Type", mediaframe.ContentType)
 			w.WriteHeader(http.StatusOK)
-			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
-				Index: -1,
-				Flags: workerwire.FlagStreamError,
-				Data:  []byte("bad_input: moov atom not found"),
+			_ = mediaframe.NewWriter(w).WriteError(0, mediaframe.ErrorPayload{
+				Code:    "bad_input",
+				Message: "moov atom not found",
 			})
 		case 2:
 			http.Error(w, `{"error":"vaapi device lost"}`, http.StatusBadGateway)
@@ -319,7 +318,7 @@ func TestRemoteWorkerBadInputDoesNotBlacklistHealthyWorker(t *testing.T) {
 
 	// 1. Pre-header 502 with invalid_stream must return ErrUnsupportedInput and keep worker healthy!
 	mode.Store(0)
-	err = runner.RunStreamProgressive(ctx, req, func(int, []byte, bool) error { return nil })
+	err = runner.RunStreamFrames(ctx, req, func(int, mediaframe.Header, []byte, bool) error { return nil })
 	if !errors.Is(err, ErrUnsupportedInput) {
 		t.Fatalf("case 0 err = %v, want ErrUnsupportedInput", err)
 	}
@@ -328,9 +327,9 @@ func TestRemoteWorkerBadInputDoesNotBlacklistHealthyWorker(t *testing.T) {
 		t.Fatalf("worker was erroneously blacklisted on invalid_stream: cands=%+v err=%v", cands, err)
 	}
 
-	// 2. Mid-stream FlagStreamError with bad_input must return ErrUnsupportedInput and keep worker healthy!
+	// 2. Mid-stream TypeError with bad_input must return ErrUnsupportedInput and keep worker healthy!
 	mode.Store(1)
-	err = runner.RunStreamProgressive(ctx, req, func(int, []byte, bool) error { return nil })
+	err = runner.RunStreamFrames(ctx, req, func(int, mediaframe.Header, []byte, bool) error { return nil })
 	if !errors.Is(err, ErrUnsupportedInput) {
 		t.Fatalf("case 1 err = %v, want ErrUnsupportedInput", err)
 	}
@@ -341,7 +340,7 @@ func TestRemoteWorkerBadInputDoesNotBlacklistHealthyWorker(t *testing.T) {
 
 	// 3. True GPU infrastructure failure MUST mark the worker unhealthy!
 	mode.Store(2)
-	err = runner.RunStreamProgressive(ctx, req, func(int, []byte, bool) error { return nil })
+	err = runner.RunStreamFrames(ctx, req, func(int, mediaframe.Header, []byte, bool) error { return nil })
 	if err == nil || errors.Is(err, ErrUnsupportedInput) {
 		t.Fatalf("case 2 err = %v, want infra error", err)
 	}

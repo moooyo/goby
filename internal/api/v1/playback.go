@@ -33,30 +33,10 @@ type ClientCapability struct {
 	Supports10Bit    bool     `json:"supports_10bit,omitempty"`
 	ClientASS        bool     `json:"client_ass,omitempty"`
 	ClientPGS        bool     `json:"client_pgs,omitempty"`
+	ClientVobSub     bool     `json:"client_vobsub,omitempty"`
 	ClientVTT        bool     `json:"client_vtt,omitempty"`
 	PreferCMAFHLS    bool     `json:"prefer_cmaf_hls,omitempty"`
 	PreferMPEGTS     bool     `json:"prefer_mpegts,omitempty"`
-}
-
-// FromCoreClientCapability converts playback.ClientCapability into its native API JSON DTO.
-func FromCoreClientCapability(c playback.ClientCapability) ClientCapability {
-	return ClientCapability{
-		Containers:       c.Containers,
-		VideoCodecs:      c.VideoCodecs,
-		AudioCodecs:      c.AudioCodecs,
-		MaxWidth:         c.MaxWidth,
-		MaxHeight:        c.MaxHeight,
-		MaxBitrateBPS:    c.MaxBitrateBPS,
-		MaxAudioChannels: c.MaxAudioChannels,
-		SupportsHDR:      c.SupportsHDR,
-		SupportsDV:       c.SupportsDV,
-		Supports10Bit:    c.Supports10Bit,
-		ClientASS:        c.ClientASS,
-		ClientPGS:        c.ClientPGS,
-		ClientVTT:        c.ClientVTT,
-		PreferCMAFHLS:    c.PreferCMAFHLS,
-		PreferMPEGTS:     c.PreferMPEGTS,
-	}
 }
 
 // ToCore converts ClientCapability into playback.ClientCapability.
@@ -74,6 +54,7 @@ func (c ClientCapability) ToCore() playback.ClientCapability {
 		Supports10Bit:    c.Supports10Bit,
 		ClientASS:        c.ClientASS,
 		ClientPGS:        c.ClientPGS,
+		ClientVobSub:     c.ClientVobSub,
 		ClientVTT:        c.ClientVTT,
 		PreferCMAFHLS:    c.PreferCMAFHLS,
 		PreferMPEGTS:     c.PreferMPEGTS,
@@ -119,6 +100,7 @@ func (c *ClientCapability) UnmarshalJSON(data []byte) error {
 	merged.Supports10Bit = merged.Supports10Bit || core.Supports10Bit
 	merged.ClientASS = merged.ClientASS || core.ClientASS
 	merged.ClientPGS = merged.ClientPGS || core.ClientPGS
+	merged.ClientVobSub = merged.ClientVobSub || core.ClientVobSub
 	merged.ClientVTT = merged.ClientVTT || core.ClientVTT
 	merged.PreferCMAFHLS = merged.PreferCMAFHLS || core.PreferCMAFHLS
 	merged.PreferMPEGTS = merged.PreferMPEGTS || core.PreferMPEGTS
@@ -182,16 +164,17 @@ type AudioTrackDTO struct {
 
 // SubtitleTrackDTO describes a selectable subtitle stream and its optional signed URL.
 type SubtitleTrackDTO struct {
-	Index      int      `json:"index"`
-	Codec      string   `json:"codec"`
-	Language   string   `json:"language,omitempty"`
-	Title      string   `json:"title,omitempty"`
-	IsDefault  bool     `json:"is_default"`
-	IsForced   bool     `json:"is_forced"`
-	IsExternal bool     `json:"is_external"`
-	BlobKey    string   `json:"blob_key,omitempty"`
-	URL        string   `json:"url,omitempty"`
-	FontURLs   []string `json:"font_urls,omitempty"`
+	Index       int      `json:"index"`
+	Codec       string   `json:"codec"`
+	Language    string   `json:"language,omitempty"`
+	Title       string   `json:"title,omitempty"`
+	IsDefault   bool     `json:"is_default"`
+	IsForced    bool     `json:"is_forced"`
+	IsExternal  bool     `json:"is_external"`
+	BlobKey     string   `json:"blob_key,omitempty"`
+	URL         string   `json:"url,omitempty"`
+	ManifestURL string   `json:"manifest_url,omitempty"`
+	FontURLs    []string `json:"font_urls,omitempty"`
 }
 
 // MarkerDTO describes a timed chapter, intro, recap, or credits segment in milliseconds.
@@ -461,15 +444,21 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 					subDTO.URL = signedURL
 				}
 			}
-			if h.mediaPlane != nil && len(fontAssetMeta.Attachments) > 0 {
-				subDTO.FontURLs = h.mediaPlane.PlanSubtitleFontURLs(r.Context(), fontAssetMeta, mediaplane.SubtitleMeta{
+			if h.mediaPlane != nil {
+				subMeta := mediaplane.SubtitleMeta{
 					Index:      int(st.StreamIndex),
 					Codec:      st.Codec,
 					Language:   st.Language,
 					Title:      st.Title,
 					IsExternal: st.IsExternal,
 					BlobKey:    st.BlobKey,
-				}, tok)
+				}
+				if len(fontAssetMeta.Attachments) > 0 {
+					subDTO.FontURLs = h.mediaPlane.PlanSubtitleFontURLs(r.Context(), fontAssetMeta, subMeta, tok)
+				}
+				if mURL := h.mediaPlane.PlanPGSManifestURL(asset.ID, subMeta, tok); mURL != "" {
+					subDTO.ManifestURL = mURL
+				}
 			}
 			subTracks = append(subTracks, subDTO)
 		}

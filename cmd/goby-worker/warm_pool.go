@@ -109,13 +109,14 @@ func (e *WarmPoolExecutor) Close(ctx context.Context) error {
 	return e.pool.Close(ctx)
 }
 
-// ExecuteWindow executes a windowed CMAF transcode job on a pre-warmed resident
-// goby-gpu-helper subprocess.
-func (e *WarmPoolExecutor) ExecuteWindow(
+// ExecuteWindowMediaFrames runs a windowed transcode on a pre-warmed resident
+// goby-gpu-helper subprocess and streams verbatim 32-byte mediaframe.v1 frames
+// directly to emit.
+func (e *WarmPoolExecutor) ExecuteWindowMediaFrames(
 	ctx context.Context,
 	job workerwire.WindowJobHeader,
 	input io.Reader,
-	emit FrameEmitter,
+	emit MediaFrameEmitter,
 ) error {
 	if err := validateWindowJob(job); err != nil {
 		return err
@@ -139,9 +140,16 @@ func (e *WarmPoolExecutor) ExecuteWindow(
 		job.WindowSpec = &specCopy
 	}
 
+	runFallback := func() error {
+		if e.fallback == nil {
+			return errors.New("warm pool fallback executor is not configured")
+		}
+		return e.fallback.ExecuteWindowMediaFrames(ctx, job, input, emit)
+	}
+
 	if !e.pool.Enabled() || !helperSupportsJob(job, e.hw, nil) {
 		e.pool.RecordFallback()
-		return e.runFallback(ctx, job, input, emit)
+		return runFallback()
 	}
 
 	payload, err := buildHelperJobStartPayload(job, e.hw)
@@ -150,24 +158,12 @@ func (e *WarmPoolExecutor) ExecuteWindow(
 	}
 
 	err = e.pool.RunJob(ctx, payload, input, func(r io.Reader) (bool, error) {
-		return runCMAFPipeline(r, job, emit)
+		return runCMAFPipelineMediaFrames(r, job, emit)
 	})
 	if errors.Is(err, gpupool.ErrFallbackRequired) {
-		return e.runFallback(ctx, job, input, emit)
+		return runFallback()
 	}
 	return err
-}
-
-func (e *WarmPoolExecutor) runFallback(
-	ctx context.Context,
-	job workerwire.WindowJobHeader,
-	input io.Reader,
-	emit FrameEmitter,
-) error {
-	if e.fallback == nil {
-		return errors.New("warm pool fallback executor is not configured")
-	}
-	return e.fallback.ExecuteWindow(ctx, job, input, emit)
 }
 
 func buildHelperJobStartPayload(job workerwire.WindowJobHeader, hw ffmpeg.HardwareMatrix) (helperwire.JobStartPayload, error) {

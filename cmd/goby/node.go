@@ -72,7 +72,6 @@ type ExternalSubtitleStore interface {
 // EmbeddedSubtitleStore optionally updates extracted blob keys on embedded
 // text subtitle streams so players can serve them without burn-in.
 type EmbeddedSubtitleStore interface {
-	GetEmbeddedSubtitleCodecs(ctx context.Context, assetID int64) (map[int]string, error)
 	SetEmbeddedSubtitleBlob(ctx context.Context, assetID int64, streamIndex int, blobKey string) error
 }
 

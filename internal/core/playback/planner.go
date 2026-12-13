@@ -71,6 +71,7 @@ type ClientCapability struct {
 	Supports10Bit    bool
 	ClientASS        bool // e.g. JASSUB WASM or native ASS renderer
 	ClientPGS        bool // client-side bitmap PGS decoder
+	ClientVobSub     bool // client-side bitmap DVD VobSub decoder
 	ClientVTT        bool // standard WebVTT / SRT external text subtitles
 	PreferCMAFHLS    bool
 	PreferMPEGTS     bool
@@ -587,6 +588,11 @@ func negotiateSubtitle(sub SubtitleStream, client ClientCapability) SubtitleDeli
 		return SubtitleBurnIn
 	case "pgs", "hdmv_pgs_subtitle":
 		if client.ClientPGS {
+			return SubtitleExternal
+		}
+		return SubtitleBurnIn
+	case "vobsub", "dvdsub", "dvd_subtitle":
+		if client.ClientVobSub {
 			return SubtitleExternal
 		}
 		return SubtitleBurnIn

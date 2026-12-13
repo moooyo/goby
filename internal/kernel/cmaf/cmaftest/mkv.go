@@ -1,26 +1,127 @@
-package cmaf
-
-// Test-only pure-Go Matroska/WebM container index builder.
-// Production goby.idx.v2 index building runs exclusively in Rust (cmd/goby-gpu-helper
-// kind="build_index"); this file is retained solely for pure-Go unit tests and
-// cross-language Rust parity verification (enforced by internal/archlint).
+package cmaftest
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"io"
 	"math"
 	"sort"
 	"strings"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 )
 
-// --- MKV multi-audio indexing & single-track reading ---
+const (
+	mkvIDHeader              = 0x1A45DFA3
+	mkvIDDocType             = 0x4282
+	mkvIDSegment             = 0x18538067
+	mkvIDSeekHead            = 0x114D9B74
+	mkvIDSeek                = 0x4DBB
+	mkvIDSeekID              = 0x53AB
+	mkvIDSeekPosition        = 0x53AC
+	mkvIDInfo                = 0x1549A966
+	mkvIDTimestampScale      = 0x2AD7B1
+	mkvIDDuration            = 0x4489
+	mkvIDTracks              = 0x1654AE6B
+	mkvIDTrackEntry          = 0xAE
+	mkvIDTrackNumber         = 0xD7
+	mkvIDTrackType           = 0x83
+	mkvIDFlagDefault         = 0x88
+	mkvIDFlagForced          = 0x55AA
+	mkvIDDefaultDuration     = 0x23E383
+	mkvIDTrackName           = 0x536E
+	mkvIDLanguage            = 0x22B59C
+	mkvIDLanguageBCP47       = 0x22B59D
+	mkvIDCodecID             = 0x86
+	mkvIDCodecPrivate        = 0x63A2
+	mkvIDBlockAddMapping     = 0x41E4
+	mkvIDBlockAddIDType      = 0x41E7
+	mkvIDBlockAddIDExtraData = 0x41ED
+	mkvIDContentEncodings    = 0x6D80
+	mkvIDContentEncoding     = 0x6240
+	mkvIDContentEncodingType = 0x5033
+	mkvIDContentCompression  = 0x5034
+	mkvIDContentEncryption   = 0x5035
+	mkvIDVideo               = 0xE0
+	mkvIDPixelWidth          = 0xB0
+	mkvIDPixelHeight         = 0xBA
+	mkvIDColour              = 0x55B0
+	mkvIDMatrixCoeffs        = 0x55B1
+	mkvIDColorRange          = 0x55B9
+	mkvIDTransferChars       = 0x55BA
+	mkvIDPrimaries           = 0x55BB
+	mkvIDMaxCLL              = 0x55BC
+	mkvIDMaxFALL             = 0x55BD
+	mkvIDMasteringMetadata   = 0x55D0
+	mkvIDPrimaryRX           = 0x55D1
+	mkvIDPrimaryRY           = 0x55D2
+	mkvIDPrimaryGX           = 0x55D3
+	mkvIDPrimaryGY           = 0x55D4
+	mkvIDPrimaryBX           = 0x55D5
+	mkvIDPrimaryBY           = 0x55D6
+	mkvIDWhitePointX         = 0x55D7
+	mkvIDWhitePointY         = 0x55D8
+	mkvIDLuminanceMax        = 0x55D9
+	mkvIDLuminanceMin        = 0x55DA
+	mkvIDAudio               = 0xE1
+	mkvIDSamplingFreq        = 0xB5
+	mkvIDOutputSamplingFreq  = 0x78B5
+	mkvIDChannels            = 0x9F
+	mkvIDBitDepth            = 0x6264
+	mkvIDCues                = 0x1C53BB6B
+	mkvIDCuePoint            = 0xBB
+	mkvIDCueTime             = 0xB3
+	mkvIDCueTrackPositions   = 0xB7
+	mkvIDCueTrack            = 0xF7
+	mkvIDCueClusterPosition  = 0xF1
+	mkvIDCluster             = 0x1F43B675
+	mkvIDClusterTimestamp    = 0xE7
+	mkvIDSimpleBlock         = 0xA3
+	mkvIDBlockGroup          = 0xA0
+	mkvIDBlock               = 0xA1
+	mkvIDBlockDuration       = 0x9B
+	mkvIDReferenceBlock      = 0xFB
+	mkvIDChapters            = 0x1043A770
+	mkvIDAttachments         = 0x1941A469
+	mkvIDTags                = 0x1254C367
+	mkvIDVoid                = 0xEC
+	mkvIDCRC32               = 0xBF
 
-func indexMultiAudioMKV(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackIdxs []int) (*MultiAudioIndex, error) {
-	return indexMultiAudioMKVCore(r, size, videoTrackIdx, audioTrackIdxs, true)
+	mkvClusterSingleReadCap int64 = 8 << 20
+)
+
+type mkvCueEntry struct {
+	cueTime       int64
+	timeMS        int64
+	clusterOffset int64
 }
 
-func indexMultiAudioMKVCore(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackIdxs []int, allowNonCMAFAudio bool) (*MultiAudioIndex, error) {
+type mkvTrackInfo struct {
+	cfg             cmaf.TrackConfig
+	trackNumber     uint64
+	defaultDurNs    uint64
+	needFrameConfig bool
+	codecID         string
+	title           string
+	cmafMuxable     bool
+}
+
+type mkvMultiAudioIndex struct {
+	fileSize              int64
+	segDataOffset         int64
+	segEndOffset          int64
+	timestampScale        uint64
+	video                 *mkvTrackInfo
+	audios                []*mkvTrackInfo
+	subtitles             []cmaf.SubtitleTrack
+	rawHeader             []byte
+	cues                  []mkvCueEntry
+	globalMaxReorderDepth int
+	videoReorderShift     int64
+}
+
+func indexMultiAudioMKVCore(r io.ReaderAt, size int64, videoTrackIdx int, audioTrackIdxs []int, allowNonCMAFAudio bool) (*BuiltIndex, error) {
 	meta, err := readMKVContainerMeta(r, size)
 	if err != nil {
 		return nil, err
@@ -42,7 +143,7 @@ func indexMultiAudioMKVCore(r io.ReaderAt, size int64, videoTrackIdx int, audioT
 		return nil, err
 	}
 	if len(cues) == 0 {
-		return nil, ErrFallback{Reason: "mkv_no_cues"}
+		return nil, cmaf.ErrFallback{Reason: "mkv_no_cues"}
 	}
 
 	rawHeader := buildMKVRawHeader(meta.ebmlHeaderRaw, meta.infoPayload, meta.tracksPayload)
@@ -57,8 +158,8 @@ func indexMultiAudioMKVCore(r io.ReaderAt, size int64, videoTrackIdx int, audioT
 	for _, st := range subtitleTracks {
 		memUsed += int64(len(st.CodecPrivate)) + 128
 	}
-	if memUsed > MaxIndexMemoryBytes {
-		return nil, ErrFallback{Reason: "mkv_index_too_large"}
+	if memUsed > cmaf.MaxIndexMemoryBytes {
+		return nil, cmaf.ErrFallback{Reason: "mkv_index_too_large"}
 	}
 
 	clusterOff := meta.firstClusterOffset
@@ -75,13 +176,13 @@ func indexMultiAudioMKVCore(r io.ReaderAt, size int64, videoTrackIdx int, audioT
 
 	globalMaxReorderDepth, videoReorderShift := computeMKVGlobalVideoReorder(r, meta.segEndOffset, meta.timestampScale, videoTrack, cues)
 
-	var keyframes []Keyframe
+	var keyframes []cmaf.Keyframe
 	if videoTrack != nil {
-		keyframes = make([]Keyframe, len(cues))
+		keyframes = make([]cmaf.Keyframe, len(cues))
 		vTS := int64(videoTrack.cfg.Timescale)
 		for i, c := range cues {
 			pts := mkvTimeToTimescale(c.cueTime, meta.timestampScale, vTS)
-			keyframes[i] = Keyframe{
+			keyframes[i] = cmaf.Keyframe{
 				SampleIndex: i,
 				PTS:         pts,
 				DTS:         pts,
@@ -103,9 +204,9 @@ func indexMultiAudioMKVCore(r io.ReaderAt, size int64, videoTrackIdx int, audioT
 		originMS = cues[0].timeMS
 	}
 
-	audioOut := make([]MultiAudioTrack, len(audioTracks))
+	audioOut := make([]cmaf.MultiAudioTrack, len(audioTracks))
 	for i, a := range audioTracks {
-		audioOut[i] = MultiAudioTrack{
+		audioOut[i] = cmaf.MultiAudioTrack{
 			ContainerTrackIndex: resolvedAudioIdxs[i],
 			TrackNumber:         a.trackNumber,
 			CodecID:             a.codecID,
@@ -115,7 +216,7 @@ func indexMultiAudioMKVCore(r io.ReaderAt, size int64, videoTrackIdx int, audioT
 		}
 	}
 
-	idx := &MultiAudioIndex{
+	idx := &BuiltIndex{
 		Container:             "mkv",
 		DurationMS:            durationMS,
 		OriginMS:              originMS,
@@ -125,7 +226,6 @@ func indexMultiAudioMKVCore(r io.ReaderAt, size int64, videoTrackIdx int, audioT
 		Keyframes:             keyframes,
 		GlobalMaxReorderDepth: globalMaxReorderDepth,
 		VideoReorderShift:     videoReorderShift,
-		memoryBytes:           memUsed,
 		mkv: &mkvMultiAudioIndex{
 			fileSize:              size,
 			segDataOffset:         meta.segDataOffset,
@@ -153,7 +253,7 @@ func parseMKVTracksBoxMulti(
 	videoTrackIdx int,
 	audioTrackIdxs []int,
 	allowNonCMAFAudio bool,
-) (*mkvTrackInfo, []*mkvTrackInfo, []int, []SubtitleTrack, error) {
+) (*mkvTrackInfo, []*mkvTrackInfo, []int, []cmaf.SubtitleTrack, error) {
 	explicitAudio := len(audioTrackIdxs) > 0 || !allowNonCMAFAudio
 	audioSlotByIdx := make(map[int]int, len(audioTrackIdxs))
 	for slot, idx := range audioTrackIdxs {
@@ -165,7 +265,7 @@ func parseMKVTracksBoxMulti(
 		videoTrack     *mkvTrackInfo
 		audioTracks    []*mkvTrackInfo
 		resolvedIdxs   []int
-		subtitleTracks []SubtitleTrack
+		subtitleTracks []cmaf.SubtitleTrack
 		parseErr       error
 	)
 	if len(audioTrackIdxs) > 0 {
@@ -183,11 +283,11 @@ func parseMKVTracksBoxMulti(
 		if sub, isSub := parseMKVSubtitleTrackEntry(payload, curIdx); isSub {
 			subtitleTracks = append(subtitleTracks, sub)
 			if curIdx == videoTrackIdx {
-				parseErr = ErrFallback{Reason: "video_track_not_found"}
+				parseErr = cmaf.ErrFallback{Reason: "video_track_not_found"}
 				return false
 			}
 			if _, wantAudio := audioSlotByIdx[curIdx]; wantAudio {
-				parseErr = ErrFallback{Reason: "audio_track_not_found"}
+				parseErr = cmaf.ErrFallback{Reason: "audio_track_not_found"}
 				return false
 			}
 			return true
@@ -235,14 +335,14 @@ func parseMKVTracksBoxMulti(
 		return nil, nil, nil, nil, parseErr
 	}
 	if !ok {
-		return nil, nil, nil, nil, ErrFallback{Reason: "mkv_invalid_tracks"}
+		return nil, nil, nil, nil, cmaf.ErrFallback{Reason: "mkv_invalid_tracks"}
 	}
 	if videoTrackIdx >= 0 && videoTrack == nil {
-		return nil, nil, nil, nil, ErrFallback{Reason: "video_track_not_found"}
+		return nil, nil, nil, nil, cmaf.ErrFallback{Reason: "video_track_not_found"}
 	}
 	for _, a := range audioTracks {
 		if a == nil {
-			return nil, nil, nil, nil, ErrFallback{Reason: "audio_track_not_found"}
+			return nil, nil, nil, nil, cmaf.ErrFallback{Reason: "audio_track_not_found"}
 		}
 	}
 	return videoTrack, audioTracks, resolvedIdxs, subtitleTracks, nil
@@ -264,23 +364,23 @@ func readMKVContainerMeta(r io.ReaderAt, size int64) (mkvContainerMeta, error) {
 	const initialWindow int64 = 64 << 10
 	win := make([]byte, min(size, initialWindow))
 	if _, err := readFullAt(r, win, 0); err != nil {
-		return mkvContainerMeta{}, ErrFallback{Reason: "mkv_read_header_failed"}
+		return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_read_header_failed"}
 	}
 
 	pos := 0
 	id, elSize, hdrLen, unknown, ok := readEBMLHeader(win, pos)
 	if !ok || id != mkvIDHeader || unknown || elSize < 0 || int64(pos+hdrLen)+elSize > int64(len(win)) {
-		return mkvContainerMeta{}, ErrFallback{Reason: "mkv_invalid_ebml_header"}
+		return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_invalid_ebml_header"}
 	}
 	if !validateMKVDocType(win[pos+hdrLen : pos+hdrLen+int(elSize)]) {
-		return mkvContainerMeta{}, ErrFallback{Reason: "mkv_unsupported_doctype"}
+		return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_unsupported_doctype"}
 	}
 	pos += hdrLen + int(elSize)
 	ebmlHeaderRaw := append([]byte(nil), win[:pos]...)
 
 	segID, segSize, segHdrLen, segUnknown, ok := readEBMLHeader(win, pos)
 	if !ok || segID != mkvIDSegment {
-		return mkvContainerMeta{}, ErrFallback{Reason: "mkv_missing_segment"}
+		return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_missing_segment"}
 	}
 	segDataOffset := int64(pos + segHdrLen)
 	segEndOffset := size
@@ -310,41 +410,41 @@ func readMKVContainerMeta(r io.ReaderAt, size int64) (mkvContainerMeta, error) {
 			break
 		}
 		if elUnk || elSz < 0 || curOffset+int64(elHL)+elSz > segEndOffset {
-			return mkvContainerMeta{}, ErrFallback{Reason: "mkv_malformed_top_element"}
+			return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_malformed_top_element"}
 		}
 		payloadOffset := curOffset + int64(elHL)
 		switch elID {
 		case mkvIDSeekHead:
-			if elSz <= MaxMKVHeaderElementBytes {
-				if sh, ok := readWindowOrReader(r, win, payloadOffset, elSz, MaxMKVHeaderElementBytes); ok {
+			if elSz <= cmaf.MaxMKVHeaderElementBytes {
+				if sh, ok := readWindowOrReader(r, win, payloadOffset, elSz, cmaf.MaxMKVHeaderElementBytes); ok {
 					parseMKVSeekHead(sh, &seekInfoPos, &seekTracksPos, &seekCuesPos, &secondarySeekHeads)
 				}
 			}
 		case mkvIDInfo:
-			if elSz > MaxMKVHeaderElementBytes {
-				return mkvContainerMeta{}, ErrFallback{Reason: "mkv_info_too_large"}
+			if elSz > cmaf.MaxMKVHeaderElementBytes {
+				return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_info_too_large"}
 			}
-			p, ok := readWindowOrReader(r, win, payloadOffset, elSz, MaxMKVHeaderElementBytes)
+			p, ok := readWindowOrReader(r, win, payloadOffset, elSz, cmaf.MaxMKVHeaderElementBytes)
 			if !ok {
-				return mkvContainerMeta{}, ErrFallback{Reason: "mkv_read_info_failed"}
+				return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_read_info_failed"}
 			}
 			infoPayload = p
 		case mkvIDTracks:
-			if elSz > MaxMKVHeaderElementBytes {
-				return mkvContainerMeta{}, ErrFallback{Reason: "mkv_tracks_too_large"}
+			if elSz > cmaf.MaxMKVHeaderElementBytes {
+				return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_tracks_too_large"}
 			}
-			p, ok := readWindowOrReader(r, win, payloadOffset, elSz, MaxMKVHeaderElementBytes)
+			p, ok := readWindowOrReader(r, win, payloadOffset, elSz, cmaf.MaxMKVHeaderElementBytes)
 			if !ok {
-				return mkvContainerMeta{}, ErrFallback{Reason: "mkv_read_tracks_failed"}
+				return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_read_tracks_failed"}
 			}
 			tracksPayload = p
 		case mkvIDCues:
-			if elSz > MaxMKVCuesBytes {
-				return mkvContainerMeta{}, ErrFallback{Reason: "mkv_cues_too_large"}
+			if elSz > cmaf.MaxMKVCuesBytes {
+				return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_cues_too_large"}
 			}
-			p, ok := readWindowOrReader(r, win, payloadOffset, elSz, MaxMKVCuesBytes)
+			p, ok := readWindowOrReader(r, win, payloadOffset, elSz, cmaf.MaxMKVCuesBytes)
 			if !ok {
-				return mkvContainerMeta{}, ErrFallback{Reason: "mkv_read_cues_failed"}
+				return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_read_cues_failed"}
 			}
 			cuesPayload = p
 		}
@@ -352,26 +452,26 @@ func readMKVContainerMeta(r io.ReaderAt, size int64) (mkvContainerMeta, error) {
 	}
 
 	for i := 0; i < len(secondarySeekHeads) && i < 2 && (infoPayload == nil || tracksPayload == nil || cuesPayload == nil); i++ {
-		if sh, err := readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+secondarySeekHeads[i], mkvIDSeekHead, MaxMKVHeaderElementBytes); err == nil {
+		if sh, err := readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+secondarySeekHeads[i], mkvIDSeekHead, cmaf.MaxMKVHeaderElementBytes); err == nil {
 			parseMKVSeekHead(sh, &seekInfoPos, &seekTracksPos, &seekCuesPos, nil)
 		}
 	}
 	if infoPayload == nil && seekInfoPos >= 0 {
-		p, err := readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+seekInfoPos, mkvIDInfo, MaxMKVHeaderElementBytes)
+		p, err := readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+seekInfoPos, mkvIDInfo, cmaf.MaxMKVHeaderElementBytes)
 		if err != nil {
 			return mkvContainerMeta{}, err
 		}
 		infoPayload = p
 	}
 	if tracksPayload == nil && seekTracksPos >= 0 {
-		p, err := readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+seekTracksPos, mkvIDTracks, MaxMKVHeaderElementBytes)
+		p, err := readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+seekTracksPos, mkvIDTracks, cmaf.MaxMKVHeaderElementBytes)
 		if err != nil {
 			return mkvContainerMeta{}, err
 		}
 		tracksPayload = p
 	}
 	if cuesPayload == nil && seekCuesPos >= 0 {
-		p, err := readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+seekCuesPos, mkvIDCues, MaxMKVCuesBytes)
+		p, err := readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+seekCuesPos, mkvIDCues, cmaf.MaxMKVCuesBytes)
 		if err != nil {
 			return mkvContainerMeta{}, err
 		}
@@ -385,13 +485,13 @@ func readMKVContainerMeta(r io.ReaderAt, size int64) (mkvContainerMeta, error) {
 		cuesPayload = p
 	}
 	if infoPayload == nil {
-		return mkvContainerMeta{}, ErrFallback{Reason: "mkv_missing_info"}
+		return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_missing_info"}
 	}
 	if tracksPayload == nil {
-		return mkvContainerMeta{}, ErrFallback{Reason: "mkv_missing_tracks"}
+		return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_missing_tracks"}
 	}
 	if cuesPayload == nil {
-		return mkvContainerMeta{}, ErrFallback{Reason: "mkv_no_cues"}
+		return mkvContainerMeta{}, cmaf.ErrFallback{Reason: "mkv_no_cues"}
 	}
 	timestampScale, durationMS, err := parseMKVInfoBox(infoPayload)
 	if err != nil {
@@ -472,15 +572,15 @@ func parseMKVSeekHead(data []byte, infoPos, tracksPos, cuesPos *int64, secondary
 
 func discoverTrailingMKVCues(r io.ReaderAt, segDataOffset, segEndOffset int64) ([]byte, error) {
 	if segEndOffset <= segDataOffset {
-		return nil, ErrFallback{Reason: "mkv_no_cues"}
+		return nil, cmaf.ErrFallback{Reason: "mkv_no_cues"}
 	}
-	scanStart := segEndOffset - MKVTrailingCuesScanBytes
+	scanStart := segEndOffset - cmaf.MKVTrailingCuesScanBytes
 	if scanStart < segDataOffset {
 		scanStart = segDataOffset
 	}
 	tail := make([]byte, segEndOffset-scanStart)
 	if _, err := readFullAt(r, tail, scanStart); err != nil {
-		return nil, ErrFallback{Reason: "mkv_no_cues"}
+		return nil, cmaf.ErrFallback{Reason: "mkv_no_cues"}
 	}
 
 	cuesSig := []byte{0x1C, 0x53, 0xBB, 0x6B}
@@ -495,8 +595,8 @@ func discoverTrailingMKVCues(r io.ReaderAt, segDataOffset, segEndOffset int64) (
 		if ok && id == mkvIDCues && !unknown && elSize > 0 {
 			absPayloadStart := scanStart + int64(pos) + int64(hdrLen)
 			if absPayloadStart+elSize <= segEndOffset {
-				if elSize > MaxMKVCuesBytes {
-					return nil, ErrFallback{Reason: "mkv_cues_too_large"}
+				if elSize > cmaf.MaxMKVCuesBytes {
+					return nil, cmaf.ErrFallback{Reason: "mkv_cues_too_large"}
 				}
 				var payload []byte
 				if pos+hdrLen+int(elSize) <= len(tail) {
@@ -504,7 +604,7 @@ func discoverTrailingMKVCues(r io.ReaderAt, segDataOffset, segEndOffset int64) (
 				} else {
 					payload = make([]byte, elSize)
 					if _, err := readFullAt(r, payload, absPayloadStart); err != nil {
-						return nil, ErrFallback{Reason: "mkv_read_cues_failed"}
+						return nil, cmaf.ErrFallback{Reason: "mkv_read_cues_failed"}
 					}
 				}
 				if cid, _, _, _, ok2 := readEBMLHeader(payload, 0); ok2 && cid == mkvIDCuePoint {
@@ -528,17 +628,17 @@ func discoverTrailingMKVCues(r io.ReaderAt, segDataOffset, segEndOffset int64) (
 			var infoPos, tracksPos, cuesPos int64 = -1, -1, -1
 			parseMKVSeekHead(tail[pos+hdrLen:pos+hdrLen+int(elSize)], &infoPos, &tracksPos, &cuesPos, nil)
 			if cuesPos >= 0 {
-				return readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+cuesPos, mkvIDCues, MaxMKVCuesBytes)
+				return readEBMLElementPayloadAt(r, segEndOffset, segDataOffset+cuesPos, mkvIDCues, cmaf.MaxMKVCuesBytes)
 			}
 		}
 		searchFrom = pos + 4
 	}
 
-	return nil, ErrFallback{Reason: "mkv_no_cues"}
+	return nil, cmaf.ErrFallback{Reason: "mkv_no_cues"}
 }
 
 func parseMKVInfoBox(data []byte) (timestampScale uint64, durationMS int64, err error) {
-	timestampScale = 1_000_000 // Matroska default: 1 ms
+	timestampScale = 1_000_000
 	var duration float64
 	var hasDuration bool
 	ok := walkEBML(data, func(id uint32, payload []byte) bool {
@@ -560,12 +660,12 @@ func parseMKVInfoBox(data []byte) (timestampScale uint64, durationMS int64, err 
 		return true
 	})
 	if !ok {
-		return 0, 0, ErrFallback{Reason: "mkv_invalid_info"}
+		return 0, 0, cmaf.ErrFallback{Reason: "mkv_invalid_info"}
 	}
 	if hasDuration && duration > 0 {
 		ns := duration * float64(timestampScale)
 		if ns > float64(math.MaxInt64/2) {
-			return 0, 0, ErrFallback{Reason: "mkv_invalid_duration"}
+			return 0, 0, cmaf.ErrFallback{Reason: "mkv_invalid_duration"}
 		}
 		durationMS = int64(math.Round(ns / 1_000_000.0))
 	}
@@ -631,10 +731,10 @@ func parseMKVTrackEntryBoxEx(data []byte, timestampScale uint64, wantVideo bool,
 		return true
 	})
 	if contentEncodingReason != "" && (wantVideo || !allowNonCMAFAudio || contentEncodingReason == "mkv_encrypted") {
-		return nil, ErrFallback{Reason: contentEncodingReason}
+		return nil, cmaf.ErrFallback{Reason: contentEncodingReason}
 	}
 	if !ok || trackNumber == 0 || codecID == "" {
-		return nil, ErrFallback{Reason: "mkv_invalid_track_entry"}
+		return nil, cmaf.ErrFallback{Reason: "mkv_invalid_track_entry"}
 	}
 
 	lang := language
@@ -644,10 +744,10 @@ func parseMKVTrackEntryBoxEx(data []byte, timestampScale uint64, wantVideo bool,
 
 	if wantVideo {
 		if trackType != 1 {
-			return nil, ErrFallback{Reason: "video_track_not_found"}
+			return nil, cmaf.ErrFallback{Reason: "video_track_not_found"}
 		}
 		var pixelW, pixelH uint16
-		var colorInfo *ColorInfo
+		var colorInfo *cmaf.ColorInfo
 		var masteringDisplay []byte
 		var contentLightLevel []byte
 		if len(videoPayload) > 0 {
@@ -662,7 +762,7 @@ func parseMKVTrackEntryBoxEx(data []byte, timestampScale uint64, wantVideo bool,
 						pixelH = uint16(v)
 					}
 				case mkvIDColour:
-					ci := &ColorInfo{}
+					ci := &cmaf.ColorInfo{}
 					var hasAny bool
 					var maxCLL, maxFALL uint64
 					var hasCLL bool
@@ -727,7 +827,7 @@ func parseMKVTrackEntryBoxEx(data []byte, timestampScale uint64, wantVideo bool,
 			}
 		}
 
-		cfg := TrackConfig{
+		cfg := cmaf.TrackConfig{
 			Timescale:         videoTS,
 			Language:          lang,
 			Width:             pixelW,
@@ -742,26 +842,26 @@ func parseMKVTrackEntryBoxEx(data []byte, timestampScale uint64, wantVideo bool,
 		switch codecID {
 		case "V_MPEG4/ISO/AVC":
 			if len(codecPrivate) < 7 || codecPrivate[0] != 1 {
-				return nil, ErrFallback{Reason: "h264_invalid_avcc"}
+				return nil, cmaf.ErrFallback{Reason: "h264_invalid_avcc"}
 			}
-			cfg.Codec = CodecH264
+			cfg.Codec = cmaf.CodecH264
 			cfg.NALLengthSize = int(codecPrivate[4]&0x03) + 1
 		case "V_MPEGH/ISO/HEVC":
 			if len(codecPrivate) < 23 || codecPrivate[0] != 1 {
-				return nil, ErrFallback{Reason: "hevc_invalid_hvcc"}
+				return nil, cmaf.ErrFallback{Reason: "hevc_invalid_hvcc"}
 			}
-			cfg.Codec = CodecHEVC
+			cfg.Codec = cmaf.CodecHEVC
 			cfg.NALLengthSize = int(codecPrivate[21]&0x03) + 1
 		case "V_AV1":
 			if len(codecPrivate) < 4 || codecPrivate[0] != 0x81 {
-				return nil, ErrFallback{Reason: "av1_invalid_av1c"}
+				return nil, cmaf.ErrFallback{Reason: "av1_invalid_av1c"}
 			}
-			cfg.Codec = CodecAV1
+			cfg.Codec = cmaf.CodecAV1
 		default:
-			return nil, ErrFallback{Reason: "mkv_unsupported_video_codec"}
+			return nil, cmaf.ErrFallback{Reason: "mkv_unsupported_video_codec"}
 		}
 		if cfg.Width == 0 || cfg.Height == 0 {
-			return nil, ErrFallback{Reason: "mkv_missing_video_dimensions"}
+			return nil, cmaf.ErrFallback{Reason: "mkv_missing_video_dimensions"}
 		}
 		return &mkvTrackInfo{
 			cfg:          cfg,
@@ -774,7 +874,7 @@ func parseMKVTrackEntryBoxEx(data []byte, timestampScale uint64, wantVideo bool,
 	}
 
 	if trackType != 2 {
-		return nil, ErrFallback{Reason: "audio_track_not_found"}
+		return nil, cmaf.ErrFallback{Reason: "audio_track_not_found"}
 	}
 	var sampleRate, outSampleRate float64
 	channels := uint16(1)
@@ -807,7 +907,7 @@ func parseMKVTrackEntryBoxEx(data []byte, timestampScale uint64, wantVideo bool,
 	}
 	sr := uint32(math.Round(sampleRate))
 
-	cfg := TrackConfig{
+	cfg := cmaf.TrackConfig{
 		Language:   lang,
 		SampleRate: sr,
 		Channels:   channels,
@@ -821,16 +921,16 @@ func parseMKVTrackEntryBoxEx(data []byte, timestampScale uint64, wantVideo bool,
 		case "A_AAC":
 			if len(codecPrivate) < 2 {
 				if !allowNonCMAFAudio {
-					return nil, ErrFallback{Reason: "aac_invalid_config"}
+					return nil, cmaf.ErrFallback{Reason: "aac_invalid_config"}
 				}
 				cmafMuxable = false
-				cfg.Codec = CodecAAC
+				cfg.Codec = cmaf.CodecAAC
 			} else {
-				cfg.Codec = CodecAAC
+				cfg.Codec = cmaf.CodecAAC
 				cfg.CodecConfig = codecPrivate
 			}
 		case "A_AAC/MPEG4/LC", "A_AAC/MPEG2/LC", "A_AAC/MPEG4/MAIN", "A_AAC/MPEG2/MAIN", "A_AAC/MPEG4/SBR":
-			cfg.Codec = CodecAAC
+			cfg.Codec = cmaf.CodecAAC
 			if len(codecPrivate) >= 2 {
 				cfg.CodecConfig = codecPrivate
 			} else {
@@ -852,29 +952,29 @@ func parseMKVTrackEntryBoxEx(data []byte, timestampScale uint64, wantVideo bool,
 				}
 			}
 		case "A_OPUS":
-			dops, err := OpusHeadToDOps(codecPrivate)
+			dops, err := cmaf.OpusHeadToDOps(codecPrivate)
 			if err != nil {
 				if !allowNonCMAFAudio {
 					return nil, err
 				}
 				cmafMuxable = false
-				cfg.Codec = CodecOpus
+				cfg.Codec = cmaf.CodecOpus
 			} else {
-				cfg.Codec = CodecOpus
+				cfg.Codec = cmaf.CodecOpus
 				cfg.CodecConfig = dops
 				cfg.SampleRate = 48000
 				cfg.Channels = uint16(dops[1])
 			}
 		case "A_FLAC":
-			dfla, err := BuildDFLaPayload(codecPrivate)
+			dfla, err := cmaf.BuildDFLaPayload(codecPrivate)
 			if err != nil {
 				if !allowNonCMAFAudio {
 					return nil, err
 				}
 				cmafMuxable = false
-				cfg.Codec = CodecFLAC
+				cfg.Codec = cmaf.CodecFLAC
 			} else {
-				cfg.Codec = CodecFLAC
+				cfg.Codec = cmaf.CodecFLAC
 				cfg.CodecConfig = dfla
 				if fsr, fch, fbd, ok := parseFLACMetadata(dfla); ok {
 					cfg.SampleRate = fsr
@@ -883,14 +983,14 @@ func parseMKVTrackEntryBoxEx(data []byte, timestampScale uint64, wantVideo bool,
 				}
 			}
 		case "A_AC3":
-			cfg.Codec = CodecAC3
+			cfg.Codec = cmaf.CodecAC3
 			if len(codecPrivate) >= 3 {
 				cfg.CodecConfig = codecPrivate[:3]
 			} else {
 				needFrameConfig = true
 			}
 		case "A_EAC3":
-			cfg.Codec = CodecEAC3
+			cfg.Codec = cmaf.CodecEAC3
 			if len(codecPrivate) >= 5 {
 				cfg.CodecConfig = codecPrivate
 			} else {
@@ -898,14 +998,12 @@ func parseMKVTrackEntryBoxEx(data []byte, timestampScale uint64, wantVideo bool,
 			}
 		default:
 			if !allowNonCMAFAudio {
-				return nil, ErrFallback{Reason: "mkv_unsupported_audio_codec"}
+				return nil, cmaf.ErrFallback{Reason: "mkv_unsupported_audio_codec"}
 			}
 			cmafMuxable = false
 			cfg.Codec = mapMKVNonCMAFAudioCodec(codecID)
 		}
 	} else {
-		// Content-compressed audio track (e.g. Matroska header removal): keep for
-		// raw MKV Demux-at-Edge transcode without exposing in Tier 1 CMAF Remux.
 		cfg.Codec = mapMKVNonCMAFAudioCodec(codecID)
 	}
 
@@ -925,37 +1023,37 @@ func parseMKVTrackEntryBoxEx(data []byte, timestampScale uint64, wantVideo bool,
 	}, nil
 }
 
-func mapMKVNonCMAFAudioCodec(codecID string) Codec {
+func mapMKVNonCMAFAudioCodec(codecID string) cmaf.Codec {
 	upper := strings.ToUpper(strings.TrimSpace(codecID))
 	switch {
 	case upper == "A_TRUEHD" || strings.HasPrefix(upper, "A_TRUEHD/") || upper == "A_MLP":
-		return CodecTrueHD
+		return cmaf.CodecTrueHD
 	case upper == "A_DTS" || strings.HasPrefix(upper, "A_DTS/"):
-		return CodecDTS
+		return cmaf.CodecDTS
 	case strings.HasPrefix(upper, "A_PCM"):
-		return CodecPCM
+		return cmaf.CodecPCM
 	case upper == "A_VORBIS":
-		return CodecVorbis
+		return cmaf.CodecVorbis
 	case upper == "A_MPEG/L3":
-		return CodecMP3
+		return cmaf.CodecMP3
 	case upper == "A_MPEG/L2" || upper == "A_MPEG/L1":
-		return CodecMP2
+		return cmaf.CodecMP2
 	case upper == "A_AC3":
-		return CodecAC3
+		return cmaf.CodecAC3
 	case upper == "A_EAC3":
-		return CodecEAC3
+		return cmaf.CodecEAC3
 	case upper == "A_AAC" || strings.HasPrefix(upper, "A_AAC/"):
-		return CodecAAC
+		return cmaf.CodecAAC
 	case upper == "A_OPUS":
-		return CodecOpus
+		return cmaf.CodecOpus
 	case upper == "A_FLAC":
-		return CodecFLAC
+		return cmaf.CodecFLAC
 	default:
-		return CodecOther
+		return cmaf.CodecOther
 	}
 }
 
-func parseMKVSubtitleTrackEntry(data []byte, containerIdx int) (SubtitleTrack, bool) {
+func parseMKVSubtitleTrackEntry(data []byte, containerIdx int) (cmaf.SubtitleTrack, bool) {
 	var (
 		trackNumber  uint64
 		trackType    uint64
@@ -1004,13 +1102,13 @@ func parseMKVSubtitleTrackEntry(data []byte, containerIdx int) (SubtitleTrack, b
 		return true
 	})
 	if !ok || trackType != 17 || trackNumber == 0 || codecID == "" {
-		return SubtitleTrack{}, false
+		return cmaf.SubtitleTrack{}, false
 	}
 	lang := language
 	if langBCP47 != "" && len(langBCP47) == 3 {
 		lang = langBCP47
 	}
-	return SubtitleTrack{
+	return cmaf.SubtitleTrack{
 		ContainerTrackIndex: containerIdx,
 		TrackNumber:         trackNumber,
 		CodecID:             codecID,
@@ -1059,7 +1157,6 @@ func classifyMKVContentEncodings(data []byte) string {
 		} else if sawComp || (sawType && encType == 0) {
 			hasCompression = true
 		} else {
-			// Matroska spec default for ContentEncodingType is 0 (Compression).
 			hasCompression = true
 		}
 		return true
@@ -1131,7 +1228,6 @@ func parseMKVMasteringMetadata(data []byte) []byte {
 		}
 		return uint32(scaled)
 	}
-	// ISO/IEC 14496-12 mdcv primary order is G, B, R (matching SMPTE ST 2086 / H.265).
 	mdcv := make([]byte, 24)
 	binary.BigEndian.PutUint16(mdcv[0:2], scaleChroma(gx))
 	binary.BigEndian.PutUint16(mdcv[2:4], scaleChroma(gy))
@@ -1247,10 +1343,10 @@ func parseMKVCuesBox(data []byte, segDataOffset, segEndOffset int64, timestampSc
 		return true
 	})
 	if !ok {
-		return nil, ErrFallback{Reason: "mkv_invalid_cues"}
+		return nil, cmaf.ErrFallback{Reason: "mkv_invalid_cues"}
 	}
 	if len(cues) == 0 {
-		return nil, ErrFallback{Reason: "mkv_no_cues"}
+		return nil, cmaf.ErrFallback{Reason: "mkv_no_cues"}
 	}
 
 	sort.Slice(cues, func(i, j int) bool {
@@ -1272,16 +1368,16 @@ func parseMKVCuesBox(data []byte, segDataOffset, segEndOffset int64, timestampSc
 
 func populateMKVAudioConfigFromCluster(r io.ReaderAt, segEndOffset, clusterOff int64, audio *mkvTrackInfo) error {
 	if clusterOff < 0 || clusterOff >= segEndOffset {
-		return ErrFallback{Reason: "mkv_missing_audio_frame"}
+		return cmaf.ErrFallback{Reason: "mkv_missing_audio_frame"}
 	}
 	readLen := min(segEndOffset-clusterOff, 256<<10)
 	buf := make([]byte, readLen)
 	if _, err := readFullAt(r, buf, clusterOff); err != nil {
-		return ErrFallback{Reason: "mkv_read_cluster_failed"}
+		return cmaf.ErrFallback{Reason: "mkv_read_cluster_failed"}
 	}
 	id, _, hdrLen, _, ok := readEBMLHeader(buf, 0)
 	if !ok || id != mkvIDCluster {
-		return ErrFallback{Reason: "mkv_invalid_cluster"}
+		return cmaf.ErrFallback{Reason: "mkv_invalid_cluster"}
 	}
 	var firstFrame []byte
 	pos := hdrLen
@@ -1297,13 +1393,13 @@ func populateMKVAudioConfigFromCluster(r io.ReaderAt, segEndOffset, clusterOff i
 		}
 		switch cid {
 		case mkvIDSimpleBlock:
-			if blk, err := DecodeMKVBlock(buf[pStart:pEnd], true); err == nil && blk.TrackNumber == audio.trackNumber && len(blk.Frames) > 0 {
+			if blk, err := cmaf.DecodeMKVBlock(buf[pStart:pEnd], true); err == nil && blk.TrackNumber == audio.trackNumber && len(blk.Frames) > 0 {
 				firstFrame = blk.Frames[0]
 			}
 		case mkvIDBlockGroup:
 			walkEBML(buf[pStart:pEnd], func(bid uint32, bp []byte) bool {
 				if bid == mkvIDBlock && firstFrame == nil {
-					if blk, err := DecodeMKVBlock(bp, false); err == nil && blk.TrackNumber == audio.trackNumber && len(blk.Frames) > 0 {
+					if blk, err := cmaf.DecodeMKVBlock(bp, false); err == nil && blk.TrackNumber == audio.trackNumber && len(blk.Frames) > 0 {
 						firstFrame = blk.Frames[0]
 					}
 				}
@@ -1313,10 +1409,10 @@ func populateMKVAudioConfigFromCluster(r io.ReaderAt, segEndOffset, clusterOff i
 		pos = pEnd
 	}
 	if len(firstFrame) == 0 {
-		return ErrFallback{Reason: "mkv_missing_audio_frame"}
+		return cmaf.ErrFallback{Reason: "mkv_missing_audio_frame"}
 	}
 	switch audio.cfg.Codec {
-	case CodecAC3:
+	case cmaf.CodecAC3:
 		dac3, sr, ch, err := synthesizeDAC3FromFrame(firstFrame)
 		if err != nil {
 			return err
@@ -1325,7 +1421,7 @@ func populateMKVAudioConfigFromCluster(r io.ReaderAt, segEndOffset, clusterOff i
 		audio.cfg.SampleRate = sr
 		audio.cfg.Timescale = sr
 		audio.cfg.Channels = ch
-	case CodecEAC3:
+	case cmaf.CodecEAC3:
 		dec3, sr, ch, err := synthesizeDEC3FromFrame(firstFrame)
 		if err != nil {
 			return err
@@ -1354,8 +1450,6 @@ func appendEBMLID(dst []byte, id uint32) []byte {
 
 func appendEBMLSize(dst []byte, size uint64) []byte {
 	for n := uint(1); n <= 8; n++ {
-		// Maximum representable known size in n bytes is (1 << (7*n)) - 2
-		// (all-ones is reserved for unknown size).
 		maxKnown := (uint64(1) << (7 * n)) - 2
 		if size <= maxKnown {
 			var tmp [8]byte
@@ -1367,7 +1461,6 @@ func appendEBMLSize(dst []byte, size uint64) []byte {
 			return append(dst, tmp[:n]...)
 		}
 	}
-	// Fallback 8-byte unknown size marker if >= 2^56-1.
 	return append(dst, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
 }
 
@@ -1377,25 +1470,15 @@ func appendEBMLElement(dst []byte, id uint32, payload []byte) []byte {
 	return append(dst, payload...)
 }
 
-// buildMKVRawHeader synthesizes a self-contained Matroska stream header prefix:
-// original EBML Header + unknown-size Segment header + Info + Tracks.
-// SeekHead and Cues are intentionally omitted so raw sliced Cluster windows
-// stream cleanly over non-seekable pipes (pipe:0) with all tracks preserved verbatim.
 func buildMKVRawHeader(ebmlHeaderRaw, infoPayload, tracksPayload []byte) []byte {
 	out := make([]byte, 0, len(ebmlHeaderRaw)+12+len(infoPayload)+len(tracksPayload)+32)
 	out = append(out, ebmlHeaderRaw...)
-	// Segment ID (0x18538067) + 8-byte EBML unknown size (RFC 8794 Section 6.2).
 	out = append(out, 0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
 	out = appendEBMLElement(out, mkvIDInfo, infoPayload)
 	out = appendEBMLElement(out, mkvIDTracks, tracksPayload)
 	return out
 }
 
-// computeMKVGlobalVideoReorder inspects video block PTS ordering across cues
-// (every cue when <= 32 cues, or 32 evenly distributed cues on long files) to
-// determine the full-file maximum B-frame reorder depth and DTS shift in video
-// timescale units. Using one global shift across all segments prevents cross-
-// segment tfdt overlaps when B-frame pyramid depth varies between segments.
 func computeMKVGlobalVideoReorder(
 	r io.ReaderAt,
 	segEndOffset int64,
@@ -1449,8 +1532,8 @@ func computeMKVGlobalVideoReorder(
 			if end-start < 2 {
 				return
 			}
-			gopDepth, gopShift := computeMKVGOPReorder(pts[start:end], nil)
-			if gopDepth > MaxMKVReorderDepth {
+			gopDepth, gopShift := computeMKVGOPReorder(pts[start:end])
+			if gopDepth > cmaf.MaxMKVReorderDepth {
 				return
 			}
 			if gopDepth > maxDepth {
@@ -1479,7 +1562,7 @@ func computeMKVGlobalVideoReorder(
 			limit = cues[cIdx+1].clusterOffset
 		}
 		var points []videoPTSPoint
-		_, _ = walkMKVClusterSpan(r, clusterOff, limit, segEndOffset, nil, func(blk MKVDecodedBlock, cTS int64, bDur uint64, _ int64) bool {
+		_, _ = walkMKVClusterSpan(r, clusterOff, limit, segEndOffset, func(blk cmaf.MKVDecodedBlock, cTS int64, bDur uint64, _ int64) bool {
 			if blk.TrackNumber != video.trackNumber {
 				return false
 			}
@@ -1492,7 +1575,7 @@ func computeMKVGlobalVideoReorder(
 				if len(points) >= maxFramesPerSampleCue {
 					return true
 				}
-				ptsTS := max(int64(0), RescaleInt64(baseNs+int64(i)*frameDurNs, vTS, 1_000_000_000))
+				ptsTS := max(int64(0), cmaf.RescaleInt64(baseNs+int64(i)*frameDurNs, vTS, 1_000_000_000))
 				points = append(points, videoPTSPoint{ptsTS: ptsTS, isKey: blk.Keyframe && i == 0})
 			}
 			return len(points) >= maxFramesPerSampleCue
@@ -1501,4 +1584,549 @@ func computeMKVGlobalVideoReorder(
 	}
 
 	return maxDepth, maxShift
+}
+
+func computeMKVGOPReorder(pts []int64) (maxReorder int, maxShift int64) {
+	n := len(pts)
+	ordered := true
+	for i := 1; i < n; i++ {
+		if pts[i] < pts[i-1] {
+			ordered = false
+			break
+		}
+	}
+	if ordered {
+		return 0, 0
+	}
+	type ptsRank struct {
+		pts     int64
+		origIdx int
+	}
+	ranked := make([]ptsRank, n)
+	for i, p := range pts {
+		ranked[i] = ptsRank{pts: p, origIdx: i}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].pts < ranked[j].pts })
+	for r, pr := range ranked {
+		disp := r - pr.origIdx
+		if disp < 0 {
+			disp = -disp
+		}
+		if disp > maxReorder {
+			maxReorder = disp
+		}
+		d := ranked[r].pts
+		if d-pts[r] > maxShift {
+			maxShift = d - pts[r]
+		}
+	}
+	return maxReorder, maxShift
+}
+
+func walkMKVClusterSpan(
+	r io.ReaderAt,
+	spanStart, spanEnd, segEndOffset int64,
+	onBlock func(blk cmaf.MKVDecodedBlock, clusterTS int64, blockDur uint64, clusterOffset int64) (stop bool),
+) (bool, error) {
+	spanLen := spanEnd - spanStart
+	if spanLen <= 0 {
+		return false, nil
+	}
+	if spanLen > mkvClusterSingleReadCap {
+		return walkMKVClusterSpanStreaming(r, spanStart, spanEnd, onBlock)
+	}
+
+	spanBuf := make([]byte, spanLen)
+	if _, err := readFullAt(r, spanBuf, spanStart); err != nil {
+		return false, err
+	}
+
+	pos := 0
+	for pos < len(spanBuf) {
+		elID, elSize, hdrLen, unknown, ok := readEBMLHeader(spanBuf, pos)
+		if !ok {
+			break
+		}
+		if elID != mkvIDCluster {
+			if (elID == mkvIDVoid || elID == mkvIDCRC32) && !unknown && elSize >= 0 && int64(pos+hdrLen)+elSize <= int64(len(spanBuf)) {
+				pos += hdrLen + int(elSize)
+				continue
+			}
+			break
+		}
+		clusterOffset := spanStart + int64(pos)
+		pStart := pos + hdrLen
+		var clusterPayload []byte
+		if !unknown && elSize >= 0 {
+			if elSize > cmaf.MaxMKVClusterBytes {
+				return false, cmaf.ErrFallback{Reason: "mkv_cluster_too_large"}
+			}
+			if int64(pStart)+elSize > int64(len(spanBuf)) {
+				streamEnd := min(segEndOffset, clusterOffset+int64(hdrLen)+elSize)
+				return walkMKVClusterSpanStreaming(r, clusterOffset, streamEnd, onBlock)
+			}
+			clusterPayload = spanBuf[pStart : pStart+int(elSize)]
+			pos = pStart + int(elSize)
+		} else {
+			clusterPayload = spanBuf[pStart:]
+			pos = len(spanBuf)
+		}
+		stopped, err := walkMKVClusterPayload(clusterPayload, clusterOffset, onBlock)
+		if err != nil || stopped {
+			return stopped, err
+		}
+	}
+	return false, nil
+}
+
+func walkMKVClusterPayload(
+	payload []byte,
+	clusterOffset int64,
+	onBlock func(cmaf.MKVDecodedBlock, int64, uint64, int64) bool,
+) (bool, error) {
+	var (
+		clusterTS    int64
+		hasClusterTS bool
+	)
+	for pos := 0; pos < len(payload); {
+		id, elSize, hdrLen, unknown, ok := readEBMLHeader(payload, pos)
+		if !ok || unknown || elSize < 0 || isMKVTopLevelID(id) {
+			break
+		}
+		pStart := pos + hdrLen
+		pEnd := pStart + int(elSize)
+		if pEnd > len(payload) {
+			break
+		}
+		stopped, err := dispatchMKVClusterChild(id, payload[pStart:pEnd], clusterOffset, &clusterTS, &hasClusterTS, onBlock)
+		if err != nil || stopped {
+			return stopped, err
+		}
+		pos = pEnd
+	}
+	return false, nil
+}
+
+func walkMKVClusterSpanStreaming(
+	r io.ReaderAt,
+	spanStart, spanEnd int64,
+	onBlock func(cmaf.MKVDecodedBlock, int64, uint64, int64) bool,
+) (bool, error) {
+	spanLen := spanEnd - spanStart
+	if spanLen <= 0 {
+		return false, nil
+	}
+	br := bufio.NewReaderSize(io.NewSectionReader(r, spanStart, spanLen), 256<<10)
+
+	var (
+		relOff         int64
+		hasPending     bool
+		pendingID      uint32
+		pendingSize    int64
+		pendingUnknown bool
+		pendingOff     int64
+	)
+	for relOff < spanLen || hasPending {
+		var (
+			elID          uint32
+			elSize        int64
+			unknown       bool
+			clusterOffset int64
+		)
+		if hasPending {
+			elID, elSize, unknown, clusterOffset = pendingID, pendingSize, pendingUnknown, pendingOff
+			hasPending = false
+		} else {
+			var hdrLen int
+			var ok bool
+			clusterOffset = spanStart + relOff
+			elID, elSize, hdrLen, unknown, ok = readEBMLHeaderFromBufio(br)
+			if !ok {
+				break
+			}
+			relOff += int64(hdrLen)
+		}
+		if elID != mkvIDCluster {
+			if (elID == mkvIDVoid || elID == mkvIDCRC32) && !unknown && elSize >= 0 {
+				if err := discardN(br, elSize); err != nil {
+					break
+				}
+				relOff += elSize
+				continue
+			}
+			break
+		}
+		if !unknown && elSize > cmaf.MaxMKVClusterBytes {
+			return false, cmaf.ErrFallback{Reason: "mkv_cluster_too_large"}
+		}
+
+		var (
+			consumed     int64
+			clusterTS    int64
+			hasClusterTS bool
+		)
+		for unknown || consumed < elSize {
+			if relOff >= spanLen {
+				break
+			}
+			childOff := spanStart + relOff
+			cid, csz, chl, cunk, ok := readEBMLHeaderFromBufio(br)
+			if !ok {
+				break
+			}
+			relOff += int64(chl)
+			if isMKVTopLevelID(cid) {
+				hasPending, pendingID, pendingSize, pendingUnknown, pendingOff = true, cid, csz, cunk, childOff
+				break
+			}
+			consumed += int64(chl)
+			if cunk || csz < 0 || (!unknown && consumed+csz > elSize) {
+				break
+			}
+			switch cid {
+			case mkvIDClusterTimestamp, mkvIDSimpleBlock, mkvIDBlockGroup, mkvIDBlock:
+				if csz > cmaf.MaxMKVBlockBytes {
+					return false, cmaf.ErrFallback{Reason: "mkv_block_too_large"}
+				}
+				buf := make([]byte, csz)
+				if _, err := io.ReadFull(br, buf); err != nil {
+					return false, err
+				}
+				relOff += csz
+				consumed += csz
+				stopped, err := dispatchMKVClusterChild(cid, buf, clusterOffset, &clusterTS, &hasClusterTS, onBlock)
+				if err != nil || stopped {
+					return stopped, err
+				}
+			default:
+				if err := discardN(br, csz); err != nil {
+					return false, err
+				}
+				relOff += csz
+				consumed += csz
+			}
+		}
+	}
+	return false, nil
+}
+
+func dispatchMKVClusterChild(
+	id uint32,
+	buf []byte,
+	clusterOffset int64,
+	clusterTS *int64,
+	hasClusterTS *bool,
+	onBlock func(cmaf.MKVDecodedBlock, int64, uint64, int64) bool,
+) (bool, error) {
+	switch id {
+	case mkvIDClusterTimestamp:
+		if v, ok := ebmlUint(buf); ok && v <= math.MaxInt64 {
+			*clusterTS = int64(v)
+			*hasClusterTS = true
+		}
+	case mkvIDSimpleBlock:
+		if *hasClusterTS {
+			blk, err := cmaf.DecodeMKVBlock(buf, true)
+			if err != nil {
+				return false, err
+			}
+			if onBlock(blk, *clusterTS, 0, clusterOffset) {
+				return true, nil
+			}
+		}
+	case mkvIDBlockGroup:
+		if *hasClusterTS {
+			blk, blockDur, ok, err := decodeMKVBlockGroupPayload(buf)
+			if err != nil {
+				return false, err
+			}
+			if ok && onBlock(blk, *clusterTS, blockDur, clusterOffset) {
+				return true, nil
+			}
+		}
+	case mkvIDBlock:
+		if *hasClusterTS {
+			blk, err := cmaf.DecodeMKVBlock(buf, false)
+			if err != nil {
+				return false, err
+			}
+			if onBlock(blk, *clusterTS, 0, clusterOffset) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func decodeMKVBlockGroupPayload(buf []byte) (blk cmaf.MKVDecodedBlock, blockDur uint64, hasBlock bool, err error) {
+	var blockPayload []byte
+	hasRef := false
+	walkEBML(buf, func(bid uint32, bp []byte) bool {
+		switch bid {
+		case mkvIDBlock:
+			blockPayload = bp
+		case mkvIDBlockDuration:
+			if v, ok := ebmlUint(bp); ok {
+				blockDur = v
+			}
+		case mkvIDReferenceBlock:
+			hasRef = true
+		}
+		return true
+	})
+	if len(blockPayload) == 0 {
+		return cmaf.MKVDecodedBlock{}, 0, false, nil
+	}
+	blk, err = cmaf.DecodeMKVBlock(blockPayload, false)
+	if err != nil {
+		return cmaf.MKVDecodedBlock{}, 0, false, err
+	}
+	blk.Keyframe = !hasRef
+	return blk, blockDur, true, nil
+}
+
+func isMKVTopLevelID(id uint32) bool {
+	switch id {
+	case mkvIDCluster, mkvIDCues, mkvIDTags, mkvIDChapters, mkvIDAttachments, mkvIDSeekHead, mkvIDInfo, mkvIDTracks:
+		return true
+	}
+	return false
+}
+
+func mkvTimeToMS(mkvTime int64, timestampScale uint64) int64 {
+	return cmaf.RescaleInt64(mkvTime, int64(timestampScale), 1_000_000)
+}
+
+func mkvTimeToTimescale(mkvTime int64, timestampScale uint64, timescale int64) int64 {
+	return cmaf.RescaleInt64(mkvTime*int64(timestampScale), timescale, 1_000_000_000)
+}
+
+func readEBMLHeader(data []byte, pos int) (id uint32, size int64, hdrLen int, unknown bool, ok bool) {
+	id, idLen, ok := readEBMLID(data, pos)
+	if !ok {
+		return 0, 0, 0, false, false
+	}
+	size, sizeLen, unknown, ok := readEBMLSize(data, pos+idLen)
+	if !ok {
+		return 0, 0, 0, false, false
+	}
+	return id, size, idLen + sizeLen, unknown, true
+}
+
+func readEBMLHeaderAt(r io.ReaderAt, limit int64, window []byte, offset int64) (id uint32, size int64, hdrLen int, unknown bool, ok bool) {
+	if offset < 0 || offset >= limit {
+		return 0, 0, 0, false, false
+	}
+	if len(window) > 0 && offset+16 <= int64(len(window)) {
+		return readEBMLHeader(window, int(offset))
+	}
+	var tmp [16]byte
+	rem := min(limit-offset, int64(len(tmp)))
+	n, err := r.ReadAt(tmp[:rem], offset)
+	if err != nil && n < 2 {
+		return 0, 0, 0, false, false
+	}
+	return readEBMLHeader(tmp[:n], 0)
+}
+
+func readWindowOrReader(r io.ReaderAt, window []byte, offset, size, maxCap int64) ([]byte, bool) {
+	if size < 0 || size > maxCap {
+		return nil, false
+	}
+	if len(window) > 0 && offset >= 0 && offset+size <= int64(len(window)) {
+		return window[offset : offset+size], true
+	}
+	out := make([]byte, size)
+	if _, err := readFullAt(r, out, offset); err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func readEBMLElementPayloadAt(r io.ReaderAt, limit, offset int64, expectedID uint32, maxCap int64) ([]byte, error) {
+	if offset < 0 || offset >= limit {
+		return nil, cmaf.ErrFallback{Reason: "mkv_seek_out_of_range"}
+	}
+	var tmp [16]byte
+	rem := min(limit-offset, int64(len(tmp)))
+	n, err := r.ReadAt(tmp[:rem], offset)
+	if err != nil && n < 2 {
+		return nil, cmaf.ErrFallback{Reason: "mkv_seek_read_failed"}
+	}
+	id, size, hdrLen, unknown, ok := readEBMLHeader(tmp[:n], 0)
+	if !ok || id != expectedID || unknown || size < 0 {
+		return nil, cmaf.ErrFallback{Reason: "mkv_seek_mismatch"}
+	}
+	if size > maxCap {
+		if expectedID == mkvIDCues {
+			return nil, cmaf.ErrFallback{Reason: "mkv_cues_too_large"}
+		}
+		return nil, cmaf.ErrFallback{Reason: "mkv_element_too_large"}
+	}
+	if offset+int64(hdrLen)+size > limit {
+		return nil, cmaf.ErrFallback{Reason: "mkv_seek_truncated"}
+	}
+	out := make([]byte, size)
+	if _, err := readFullAt(r, out, offset+int64(hdrLen)); err != nil {
+		return nil, cmaf.ErrFallback{Reason: "mkv_seek_read_failed"}
+	}
+	return out, nil
+}
+
+func readEBMLID(data []byte, pos int) (id uint32, length int, ok bool) {
+	if pos >= len(data) {
+		return 0, 0, false
+	}
+	first := data[pos]
+	if first == 0 {
+		return 0, 0, false
+	}
+	mask := byte(0x80)
+	length = 1
+	for length <= 4 && (first&mask) == 0 {
+		mask >>= 1
+		length++
+	}
+	if length > 4 || pos+length > len(data) {
+		return 0, 0, false
+	}
+	for i := 0; i < length; i++ {
+		id = (id << 8) | uint32(data[pos+i])
+	}
+	return id, length, true
+}
+
+func readEBMLSize(data []byte, pos int) (size int64, length int, unknown bool, ok bool) {
+	if pos >= len(data) {
+		return 0, 0, false, false
+	}
+	first := data[pos]
+	if first == 0 {
+		return 0, 0, false, false
+	}
+	mask := byte(0x80)
+	length = 1
+	for length <= 8 && (first&mask) == 0 {
+		mask >>= 1
+		length++
+	}
+	if length > 8 || pos+length > len(data) {
+		return 0, 0, false, false
+	}
+	val := uint64(first & (mask - 1))
+	allOnes := uint64(mask - 1)
+	for i := 1; i < length; i++ {
+		val = (val << 8) | uint64(data[pos+i])
+		allOnes = (allOnes << 8) | 0xFF
+	}
+	if val == allOnes {
+		return -1, length, true, true
+	}
+	if val > math.MaxInt64 {
+		return 0, 0, false, false
+	}
+	return int64(val), length, false, true
+}
+
+func walkEBML(data []byte, fn func(id uint32, payload []byte) bool) bool {
+	pos := 0
+	for pos < len(data) {
+		id, size, hdrLen, unknown, ok := readEBMLHeader(data, pos)
+		if !ok || unknown || size < 0 || int64(pos+hdrLen)+size > int64(len(data)) {
+			return false
+		}
+		payload := data[pos+hdrLen : pos+hdrLen+int(size)]
+		if !fn(id, payload) {
+			return false
+		}
+		pos += hdrLen + int(size)
+	}
+	return true
+}
+
+func ebmlUint(data []byte) (uint64, bool) {
+	if len(data) > 8 {
+		return 0, false
+	}
+	var v uint64
+	for _, b := range data {
+		v = (v << 8) | uint64(b)
+	}
+	return v, true
+}
+
+func ebmlFloat(data []byte) (float64, bool) {
+	switch len(data) {
+	case 0:
+		return 0, true
+	case 4:
+		return float64(math.Float32frombits(binary.BigEndian.Uint32(data))), true
+	case 8:
+		return math.Float64frombits(binary.BigEndian.Uint64(data)), true
+	default:
+		return 0, false
+	}
+}
+
+func readEBMLHeaderFromBufio(br *bufio.Reader) (id uint32, size int64, hdrLen int, unknown bool, ok bool) {
+	b0, err := br.ReadByte()
+	if err != nil || b0 == 0 {
+		return 0, 0, 0, false, false
+	}
+	mask := byte(0x80)
+	idLen := 1
+	for idLen <= 4 && (b0&mask) == 0 {
+		mask >>= 1
+		idLen++
+	}
+	if idLen > 4 {
+		return 0, 0, 0, false, false
+	}
+	id = uint32(b0)
+	for i := 1; i < idLen; i++ {
+		b, err := br.ReadByte()
+		if err != nil {
+			return 0, 0, 0, false, false
+		}
+		id = (id << 8) | uint32(b)
+	}
+
+	s0, err := br.ReadByte()
+	if err != nil || s0 == 0 {
+		return 0, 0, 0, false, false
+	}
+	smask := byte(0x80)
+	sizeLen := 1
+	for sizeLen <= 8 && (s0&smask) == 0 {
+		smask >>= 1
+		sizeLen++
+	}
+	if sizeLen > 8 {
+		return 0, 0, 0, false, false
+	}
+	val := uint64(s0 & (smask - 1))
+	allOnes := uint64(smask - 1)
+	for i := 1; i < sizeLen; i++ {
+		b, err := br.ReadByte()
+		if err != nil {
+			return 0, 0, 0, false, false
+		}
+		val = (val << 8) | uint64(b)
+		allOnes = (allOnes << 8) | 0xFF
+	}
+	if val == allOnes {
+		return id, -1, idLen + sizeLen, true, true
+	}
+	if val > math.MaxInt64 {
+		return 0, 0, 0, false, false
+	}
+	return id, int64(val), idLen + sizeLen, false, true
+}
+
+func discardN(br *bufio.Reader, n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	_, err := io.CopyN(io.Discard, br, n)
+	return err
 }

@@ -187,13 +187,6 @@ type TranscodeProvider interface {
 	ServeProgressive(ctx context.Context, w http.ResponseWriter, r *http.Request, req ProgressiveRequest) error
 }
 
-// ProgressiveTranscodeProvider is optionally implemented by TranscodeProvider
-// adapters capable of streaming sub-segment CMAF moof+mdat chunks progressively
-// on cold transcode misses before the full deterministic segment completes.
-type ProgressiveTranscodeProvider interface {
-	StreamSegment(ctx context.Context, req TranscodeRequest, writeChunk func([]byte) error) (fromCache bool, err error)
-}
-
 // MediaFrameTranscodeProvider is optionally implemented by TranscodeProvider
 // adapters capable of streaming sub-segment CMAF parts paired with verbatim
 // mediaframe.v1 Header metadata (from live Rust/worker streams or cached

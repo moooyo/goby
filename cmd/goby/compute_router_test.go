@@ -55,7 +55,10 @@ type instrumentedStreamRunner struct {
 	totalStarts *atomic.Int64
 }
 
-func (r *instrumentedStreamRunner) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
+func (r *instrumentedStreamRunner) RunStreamFrames(ctx context.Context, req compute.SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	emit := func(segIndex int, data []byte) error {
+		return emitPart(segIndex, mediaframe.Header{}, data, true)
+	}
 	r.starts.Add(1)
 	if r.totalStarts != nil {
 		r.totalStarts.Add(1)
@@ -712,16 +715,10 @@ type gatedOwnerProgressiveRunner struct {
 	starts      atomic.Int64
 }
 
-func (r *gatedOwnerProgressiveRunner) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
-	return r.RunStreamProgressive(ctx, req, func(segIndex int, chunk []byte, isFinal bool) error {
-		if isFinal {
-			return emit(segIndex, chunk)
-		}
-		return nil
-	})
-}
-
-func (r *gatedOwnerProgressiveRunner) RunStreamProgressive(ctx context.Context, req compute.SegmentRequest, emitChunk func(segIndex int, chunk []byte, isFinal bool) error) error {
+func (r *gatedOwnerProgressiveRunner) RunStreamFrames(ctx context.Context, req compute.SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
+	emitChunk := func(segIndex int, chunk []byte, isFinal bool) error {
+		return emitPart(segIndex, mediaframe.Header{}, chunk, isFinal)
+	}
 	r.starts.Add(1)
 	if err := emitChunk(-1, []byte("init-owner-progressive"), true); err != nil {
 		return err
@@ -1005,7 +1002,7 @@ func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
 	close(ownerRunner.releaseGate)
 	seg1Key := segKey
 	seg1Key.Index = 1
-	_, abortErr := peerAdapter.StreamSegment(ctx, mediaplane.TranscodeRequest{
+	_, abortErr := peerAdapter.StreamSegmentFrames(ctx, mediaplane.TranscodeRequest{
 		Mode:          mediaplane.TranscodeModeWindowCMAF,
 		Asset:         resolver.assets[assetID],
 		Backend:       posixBackend,
@@ -1017,7 +1014,7 @@ func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
 		GridMS:        gridMS,
 		StartMS:       4000,
 		DurationMS:    4000,
-	}, func([]byte) error { return nil })
+	}, func(mediaframe.Header, []byte) error { return nil })
 	if abortErr == nil {
 		t.Fatal("expected error from mid-segment aborted Compute Owner stream, got nil")
 	}
@@ -1114,14 +1111,14 @@ type captureSourceRangeRunner struct {
 	sourceRangeURL string
 }
 
-func (r *captureSourceRangeRunner) RunStream(_ context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
+func (r *captureSourceRangeRunner) RunStreamFrames(_ context.Context, req compute.SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {
 	r.mu.Lock()
 	r.sourceRangeURL = req.SourceRangeURL
 	r.mu.Unlock()
-	if err := emit(-1, []byte("init-authgen-test")); err != nil {
+	if err := emitPart(-1, mediaframe.Header{}, []byte("init-authgen-test"), true); err != nil {
 		return err
 	}
-	return emit(req.SegmentIndex, []byte("seg-authgen-ok"))
+	return emitPart(req.SegmentIndex, mediaframe.Header{}, []byte("seg-authgen-ok"), true)
 }
 
 func TestComputeRouterPropagatesAuthGenAndPolicyVersion(t *testing.T) {
@@ -1342,15 +1339,6 @@ type fakeMediaFrameOwnerRunner struct {
 	partsBySeg  map[int][]mediaFramePartSpec
 	abortAfter0 atomic.Bool
 	starts      atomic.Int64
-}
-
-func (r *fakeMediaFrameOwnerRunner) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
-	return r.RunStreamFrames(ctx, req, func(segIndex int, _ mediaframe.Header, payload []byte, isFinal bool) error {
-		if isFinal {
-			return emit(segIndex, payload)
-		}
-		return nil
-	})
 }
 
 func (r *fakeMediaFrameOwnerRunner) RunStreamFrames(_ context.Context, req compute.SegmentRequest, emitPart func(segIndex int, hdr mediaframe.Header, payload []byte, isFinal bool) error) error {

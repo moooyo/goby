@@ -1,7 +1,6 @@
 package ffmpeg
 
 import (
-	"slices"
 	"strings"
 )
 
@@ -369,12 +368,4 @@ func shouldPreserveHDR(hdr string, preserve bool, targetCodec string) bool {
 		return false
 	}
 	return hdr == HDR10 || hdr == HDRHLG
-}
-
-// HasProfile reports whether cap lists the given profile (case-insensitive).
-func (c CodecCap) HasProfile(profile string) bool {
-	want := strings.ToLower(strings.TrimSpace(profile))
-	return slices.ContainsFunc(c.Profiles, func(p string) bool {
-		return strings.ToLower(strings.TrimSpace(p)) == want
-	})
 }

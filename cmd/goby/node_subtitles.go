@@ -5,8 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
@@ -54,92 +52,6 @@ func (n *Node) ingestSidecarSubtitles(
 		return false, err
 	}
 	return true, nil
-}
-
-type plannedEmbeddedTrack struct {
-	StreamIndex int
-	SourceCodec string
-	FFmpegCodec string
-	StoredCodec string
-	OutputPath  string
-}
-
-func planEmbeddedSubtitleExtraction(streamIndices []int, codecs map[int]string, subDir string) []plannedEmbeddedTrack {
-	seen := make(map[int]struct{}, len(streamIndices))
-	planned := make([]plannedEmbeddedTrack, 0, len(streamIndices))
-	for _, streamIdx := range streamIndices {
-		if streamIdx < 0 {
-			continue
-		}
-		if _, dup := seen[streamIdx]; dup {
-			continue
-		}
-		seen[streamIdx] = struct{}{}
-
-		srcCodec := ""
-		if codecs != nil {
-			if c, found := codecs[streamIdx]; found {
-				if !isExtractableTextSubtitleCodec(c) {
-					continue
-				}
-				srcCodec = c
-			}
-		}
-
-		norm := strings.ToLower(strings.TrimSpace(srcCodec))
-		switch norm {
-		case "ass":
-			planned = append(planned, plannedEmbeddedTrack{
-				StreamIndex: streamIdx,
-				SourceCodec: norm,
-				FFmpegCodec: "copy",
-				StoredCodec: "ass",
-				OutputPath:  filepath.Join(subDir, fmt.Sprintf("track_%d.ass", streamIdx)),
-			})
-		case "ssa":
-			planned = append(planned, plannedEmbeddedTrack{
-				StreamIndex: streamIdx,
-				SourceCodec: norm,
-				FFmpegCodec: "copy",
-				StoredCodec: "ssa",
-				OutputPath:  filepath.Join(subDir, fmt.Sprintf("track_%d.ssa", streamIdx)),
-			})
-		case "pgs", "pgssub", "hdmv_pgs_subtitle", "sup":
-			planned = append(planned, plannedEmbeddedTrack{
-				StreamIndex: streamIdx,
-				SourceCodec: norm,
-				FFmpegCodec: "copy",
-				StoredCodec: "pgs",
-				OutputPath:  filepath.Join(subDir, fmt.Sprintf("track_%d.sup", streamIdx)),
-			})
-		default:
-			planned = append(planned, plannedEmbeddedTrack{
-				StreamIndex: streamIdx,
-				SourceCodec: norm,
-				FFmpegCodec: "webvtt",
-				StoredCodec: "webvtt",
-				OutputPath:  filepath.Join(subDir, fmt.Sprintf("track_%d.vtt", streamIdx)),
-			})
-		}
-	}
-	return planned
-}
-
-func fontAttachmentMimeType(filename string) (string, bool) {
-	switch strings.ToLower(filepath.Ext(strings.TrimSpace(filename))) {
-	case ".ttf":
-		return "font/ttf", true
-	case ".otf":
-		return "font/otf", true
-	case ".ttc":
-		return "font/collection", true
-	case ".woff":
-		return "font/woff", true
-	case ".woff2":
-		return "font/woff2", true
-	default:
-		return "", false
-	}
 }
 
 func (n *Node) extractEmbeddedSubtitles(
@@ -238,52 +150,6 @@ func (n *Node) extractEmbeddedSubtitles(
 	return updated, nil
 }
 
-func (n *Node) ingestExtractedFontAttachments(
-	ctx context.Context,
-	assetID int64,
-	attDir string,
-) ([]catalog.MediaAttachment, error) {
-	entries, err := os.ReadDir(attDir)
-	if err != nil {
-		return nil, nil
-	}
-	attachments := make([]catalog.MediaAttachment, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || !entry.Type().IsRegular() {
-			continue
-		}
-		name := entry.Name()
-		if name == "" || name == "." || name == ".." || filepath.Base(name) != name {
-			continue
-		}
-		mimeType, ok := fontAttachmentMimeType(name)
-		if !ok {
-			continue
-		}
-		fullPath := filepath.Join(attDir, name)
-		info, statErr := entry.Info()
-		if statErr != nil || info.Size() <= 0 || info.Size() > maxAttachmentBytes {
-			continue
-		}
-		f, openErr := os.Open(fullPath)
-		if openErr != nil {
-			continue
-		}
-		key, _, putErr := n.blobs.Put(ctx, io.LimitReader(f, maxAttachmentBytes))
-		_ = f.Close()
-		if putErr != nil {
-			return nil, fmt.Errorf("jobs: store font attachment %q: %w", name, putErr)
-		}
-		attachments = append(attachments, catalog.MediaAttachment{
-			AssetID:  assetID,
-			Filename: name,
-			MimeType: mimeType,
-			BlobKey:  key,
-		})
-	}
-	return attachments, nil
-}
-
 func (n *Node) upsertMediaAttachments(
 	ctx context.Context,
 	assetID int64,
@@ -323,44 +189,6 @@ func (n *Node) upsertMediaAttachments(
 		}
 	}
 	return tx.Commit(ctx)
-}
-
-func (n *Node) updateEmbeddedSubtitleCodecPG(ctx context.Context, assetID int64, streamIndex int, codec string) error {
-	if n.pools == nil || n.pools.Background == nil || assetID <= 0 || strings.TrimSpace(codec) == "" {
-		return nil
-	}
-	_, err := n.pools.Background.Exec(ctx, `
-		UPDATE media_streams
-		SET codec = $3
-		WHERE asset_id = $1 AND stream_index = $2 AND kind = 'subtitle' AND is_external = FALSE
-	`, assetID, streamIndex, codec)
-	return err
-}
-
-func isExtractableTextSubtitleCodec(codec string) bool {
-	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "subrip", "srt", "ass", "ssa", "webvtt", "vtt", "mov_text", "text", "utf8",
-		"pgs", "pgssub", "hdmv_pgs_subtitle", "sup":
-		return true
-	default:
-		return false
-	}
-}
-
-func readBoundedFile(path string, maxBytes int) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(raw) == 0 || len(raw) > maxBytes {
-		return nil, nil
-	}
-	return raw, nil
 }
 
 type boundedFileWriter struct {

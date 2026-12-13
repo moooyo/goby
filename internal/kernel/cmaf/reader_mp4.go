@@ -58,7 +58,6 @@ type mp4TrackTable struct {
 	editShift int64
 	dtsShift  int64
 	ctsShift  int32
-	rawELST   []byte
 }
 
 func readFullAt(r io.ReaderAt, buf []byte, off int64) (int, error) {
@@ -160,13 +159,6 @@ func buildCTTSCheckpoints(entries []mp4CTTSEntry, memSoFar int64) ([]mp4CTSCheck
 		curSample = runEnd
 	}
 	return checkpoints, int64(len(checkpoints)) * 12, nil
-}
-
-func (t *mp4TrackTable) chunkCount() uint32 {
-	if len(t.co64) > 0 {
-		return uint32(len(t.co64))
-	}
-	return uint32(len(t.stco32))
 }
 
 func (t *mp4TrackTable) chunkOffset(chunkIdx uint32) (int64, bool) {
@@ -357,29 +349,6 @@ func (t *mp4TrackTable) locateSampleChunk(sampleIdx uint32) (chunkIdx uint32, ch
 	chunkIdx = (e.firstChunk - 1) + chunkDelta
 	chunkFirstSample = e.firstSample + chunkDelta*e.samplesPerChunk
 	return chunkIdx, chunkFirstSample, e.samplesPerChunk, true
-}
-
-func (t *mp4TrackTable) sampleOffsetAndSize(idx int) (int64, uint32, error) {
-	if idx < 0 || uint32(idx) >= t.sampleCount {
-		return 0, 0, ErrFallback{Reason: "mp4_sample_out_of_range"}
-	}
-	chunkIdx, chunkFirstSample, _, ok := t.locateSampleChunk(uint32(idx))
-	if !ok {
-		return 0, 0, ErrFallback{Reason: "mp4_invalid_stsc_lookup"}
-	}
-	base, ok := t.chunkOffset(chunkIdx)
-	if !ok {
-		return 0, 0, ErrFallback{Reason: "mp4_chunk_out_of_range"}
-	}
-	if t.constSize != 0 {
-		off := base + int64(uint32(idx)-chunkFirstSample)*int64(t.constSize)
-		return off, t.constSize, nil
-	}
-	off := base
-	for s := int(chunkFirstSample); s < idx; s++ {
-		off += int64(t.sampleSizes[s])
-	}
-	return off, t.sampleSizes[idx], nil
 }
 
 type sampleReadReq struct {
