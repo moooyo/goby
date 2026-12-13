@@ -1304,3 +1304,149 @@ func TestDolbyVisionProfiles5_7_8PlanningAcrossClients(t *testing.T) {
 	})
 }
 
+func TestAllowTranscodeFalseZeroTranscodePassthroughPolicies(t *testing.T) {
+	// Typical 1080p SDR Chrome browser reporting 10-bit HEVC/AV1 decode, 40 Mbps soft cap, 2ch stereo cap.
+	sdrBrowser := ClientCapability{
+		Containers:       []string{"mp4", "webm", "cmaf"},
+		VideoCodecs:      []string{"h264", "hevc", "av1"},
+		AudioCodecs:      []string{"aac", "opus", "flac"},
+		MaxWidth:         1920,
+		MaxHeight:        1080,
+		MaxBitrateBPS:    40_000_000,
+		MaxAudioChannels: 2,
+		Supports10Bit:    true,
+		SupportsHDR:      false,
+		SupportsDV:       false,
+		ClientVTT:        true,
+		ClientASS:        true,
+		ClientPGS:        true,
+		ClientVobSub:     false,
+		PreferCMAFHLS:    true,
+	}
+
+	t.Run("multi-track MKV auto-selects compatible audio when default is TrueHD", func(t *testing.T) {
+		asset := AssetDescriptor{
+			AssetID:    901,
+			Container:  "mkv",
+			DurationMS: 7_200_000,
+			BitrateBPS: 65_000_000, // exceeds 40 Mbps soft client cap
+			Video:      &VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, HDR: true},
+			AudioStreams: []AudioStream{
+				{Index: 1, Codec: "truehd", Channels: 8, IsDefault: true},
+				{Index: 2, Codec: "aac", Channels: 6, IsDefault: false},
+			},
+		}
+		plan, err := Plan(PlanRequest{
+			Asset:          asset,
+			Client:         sdrBrowser,
+			AllowTranscode: false,
+		})
+		if err != nil {
+			t.Fatalf("expected zero-transcode Tier 1 Remux, got error: %v", err)
+		}
+		if plan.Tier != TierCMAFRemux || plan.DeliveryContainer != ContainerCMAF || plan.SelectedAudioIdx != 2 || plan.TargetAudioCodec != "aac" {
+			t.Fatalf("unexpected plan: %+v", plan)
+		}
+	})
+
+	t.Run("prefers strict stereo compatible track over 5.1 fallback when both exist", func(t *testing.T) {
+		asset := AssetDescriptor{
+			AssetID:    902,
+			Container:  "mkv",
+			DurationMS: 600_000,
+			Video:      &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{
+				{Index: 1, Codec: "dts", Channels: 6, IsDefault: true},
+				{Index: 2, Codec: "aac", Channels: 6},
+				{Index: 3, Codec: "aac", Channels: 2},
+			},
+		}
+		plan, err := Plan(PlanRequest{
+			Asset:          asset,
+			Client:         sdrBrowser,
+			AllowTranscode: false,
+		})
+		if err != nil || plan.Tier != TierCMAFRemux || plan.SelectedAudioIdx != 3 {
+			t.Fatalf("expected strict 2ch track 3 via TierCMAFRemux, got (%+v, %v)", plan, err)
+		}
+	})
+
+	t.Run("allows DV Profile 8.1 and drops incompatible VobSub burn-in instead of failing", func(t *testing.T) {
+		vobSubIdx := 4
+		asset := AssetDescriptor{
+			AssetID:    903,
+			Container:  "mkv",
+			DurationMS: 600_000,
+			BitrateBPS: 55_000_000,
+			Video: &VideoStream{
+				Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10,
+				HDR: true, DolbyVision: true, DVProfile: 8, DVBLCompatID: 1,
+			},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "opus", Channels: 6, IsDefault: true}},
+			Subtitles:    []SubtitleStream{{Index: 4, Codec: "vobsub", Language: "eng"}},
+		}
+		plan, err := Plan(PlanRequest{
+			Asset:           asset,
+			Client:          sdrBrowser,
+			PreferredSubIdx: &vobSubIdx,
+			AllowTranscode:  false,
+		})
+		if err != nil {
+			t.Fatalf("expected Tier 1 Remux with dropped burn-in, got err: %v", err)
+		}
+		if plan.Tier != TierCMAFRemux || plan.SubtitleDelivery != SubtitleNone || plan.SelectedSubIdx != -1 {
+			t.Fatalf("expected SubtitleNone without burn-in, got %+v", plan)
+		}
+	})
+
+	t.Run("still enforces hard guardrails: DV P5, UserMaxBitrateBPS, 8-bit decoder, explicit TrueHD", func(t *testing.T) {
+		// 1. DV Profile 5 without DV support must still fail.
+		dvP5 := AssetDescriptor{
+			AssetID:      904,
+			Container:    "mkv",
+			DurationMS:   600_000,
+			Video:        &VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, HDR: true, DolbyVision: true, DVProfile: 5},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+		}
+		if _, err := Plan(PlanRequest{Asset: dvP5, Client: sdrBrowser, AllowTranscode: false}); err == nil {
+			t.Fatal("expected DV Profile 5 on non-DV client with AllowTranscode=false to fail")
+		}
+
+		// 2. Explicit admin UserMaxBitrateBPS must still be enforced.
+		highBitrate := AssetDescriptor{
+			AssetID:      905,
+			Container:    "mkv",
+			DurationMS:   600_000,
+			BitrateBPS:   60_000_000,
+			Video:        &VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, HDR: true},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+		}
+		if _, err := Plan(PlanRequest{Asset: highBitrate, Client: sdrBrowser, UserMaxBitrateBPS: 20_000_000, AllowTranscode: false}); err == nil {
+			t.Fatal("expected UserMaxBitrateBPS cap to be enforced when AllowTranscode=false")
+		}
+
+		// 3. 10-bit video on 8-bit-only client must still fail.
+		eightBitClient := sdrBrowser
+		eightBitClient.Supports10Bit = false
+		if _, err := Plan(PlanRequest{Asset: highBitrate, Client: eightBitClient, AllowTranscode: false}); err == nil {
+			t.Fatal("expected 10-bit video on 8-bit client with AllowTranscode=false to fail")
+		}
+
+		// 4. Explicitly requested incompatible TrueHD track must not silently swap to another track.
+		reqTrueHD := 1
+		multiAudio := AssetDescriptor{
+			AssetID:    906,
+			Container:  "mkv",
+			DurationMS: 600_000,
+			Video:      &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{
+				{Index: 1, Codec: "truehd", Channels: 8, IsDefault: true},
+				{Index: 2, Codec: "aac", Channels: 2},
+			},
+		}
+		if _, err := Plan(PlanRequest{Asset: multiAudio, Client: sdrBrowser, PreferredAudioIdx: &reqTrueHD, AllowTranscode: false}); err == nil {
+			t.Fatal("expected explicitly requested incompatible TrueHD track to fail when AllowTranscode=false")
+		}
+	})
+}
+

@@ -395,6 +395,11 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	}
 
 	if !req.AllowTranscode {
+		if !req.ForceTranscode {
+			if fallback, ok := planZeroTranscodePassthrough(req, asset, client, gridMS); ok {
+				return fallback, nil
+			}
+		}
 		return MediaPlan{}, fmt.Errorf("playback: transcoding required but disallowed by user policy")
 	}
 
@@ -581,6 +586,179 @@ func pickSubtitle(streams []SubtitleStream, preferred *int) *SubtitleStream {
 		}
 	}
 	return nil
+}
+
+// planZeroTranscodePassthrough performs a best-effort Tier 0 / Tier 1 plan when
+// AllowTranscode is false and strict compatibility checks did not pass. It never
+// enables server-side transcoding or subtitle burn-in and still strictly enforces
+// codec, bit-depth, chroma/profile, interlaced, DV Profile 5, and explicit
+// operator UserMaxBitrateBPS boundaries, while relaxing soft client hints:
+//   - Drops SubtitleBurnIn (falls back to SubtitleNone) instead of failing playback.
+//   - Allows 10-bit HDR10 and HDR10-compatible-base-layer DV (P8.1/P7) on SDR
+//     displays when the client supports 10-bit decoding for the video codec.
+//   - Ignores soft client.MaxWidth / client.MaxHeight / client.MaxBitrateBPS hints.
+//   - Allows client-decodable multi-channel audio (e.g. 5.1 AAC/Opus downmixed by browser).
+//   - When PreferredAudioIdx is nil, automatically selects a client-compatible
+//     audio track (e.g. Track 2 AAC/AC-3 when default Track 1 is TrueHD/DTS).
+func planZeroTranscodePassthrough(
+	req PlanRequest,
+	asset AssetDescriptor,
+	client ClientCapability,
+	gridMS int64,
+) (MediaPlan, bool) {
+	video := asset.Video
+	if !isVideoZeroTranscodePlayable(video, client, req.UserMaxBitrateBPS, asset.BitrateBPS) {
+		return MediaPlan{}, false
+	}
+
+	plan := MediaPlan{
+		SelectedAudioIdx: -1,
+		SelectedSubIdx:   -1,
+		SubtitleDelivery: SubtitleNone,
+		GridDurationMS:   gridMS,
+	}
+
+	// Keep external client-rendered subtitles; drop burn-in rather than failing.
+	if sub := pickSubtitle(asset.Subtitles, req.PreferredSubIdx); sub != nil {
+		if deliv := negotiateSubtitle(*sub, client); deliv != SubtitleBurnIn {
+			plan.SelectedSubIdx = sub.Index
+			plan.SubtitleDelivery = deliv
+		}
+	}
+
+	fillVideoMeta := func(p *MediaPlan) {
+		if video != nil {
+			p.TargetVideoCodec = normalize(video.Codec)
+			p.TargetWidth = video.Width
+			p.TargetHeight = video.Height
+			p.TargetBitDepth = resolvedBitDepth(video.BitDepth)
+		}
+	}
+	fillAudioMeta := func(p *MediaPlan, audio *AudioStream) {
+		if audio != nil {
+			p.SelectedAudioIdx = audio.Index
+			p.TargetAudioCodec = normalize(audio.Codec)
+			p.TargetChannels = audio.Channels
+		}
+	}
+
+	// Tier 0: Direct Play candidate.
+	if !client.PreferCMAFHLS {
+		audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, client, func(a *AudioStream) bool {
+			return directPlayContainerComboOK(asset, video, a, client)
+		})
+		if ok && (len(asset.AudioStreams) > 0 || directPlayContainerComboOK(asset, video, nil, client)) {
+			plan.Tier = TierDirectPlay
+			plan.ProfileHash = "direct"
+			fillVideoMeta(&plan)
+			fillAudioMeta(&plan, audio)
+			return plan, true
+		}
+	}
+
+	// Tier 1: Pure-Go Zero-Transcode Remux (MPEG-TS or CMAF).
+	if client.PreferMPEGTS {
+		if isCMAFIndexable(asset.Container) && isMPEGTSVideoCodec(video) {
+			audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, client, func(a *AudioStream) bool {
+				return isMPEGTSAudioCodec(a)
+			})
+			if ok {
+				plan.Tier = TierCMAFRemux
+				plan.DeliveryContainer = ContainerMPEGTS
+				plan.ProfileHash = "remux-ts"
+				fillVideoMeta(&plan)
+				fillAudioMeta(&plan, audio)
+				return plan, true
+			}
+		}
+	} else if isCMAFIndexable(asset.Container) && isCMAFVideoCodec(video) {
+		audio, ok := pickZeroTranscodeAudio(asset.AudioStreams, req.PreferredAudioIdx, client, func(a *AudioStream) bool {
+			return isCMAFAudioCodec(a)
+		})
+		if ok {
+			plan.Tier = TierCMAFRemux
+			plan.DeliveryContainer = ContainerCMAF
+			plan.ProfileHash = "cmaf-remux"
+			fillVideoMeta(&plan)
+			fillAudioMeta(&plan, audio)
+			return plan, true
+		}
+	}
+
+	return MediaPlan{}, false
+}
+
+func isVideoZeroTranscodePlayable(v *VideoStream, c ClientCapability, userMaxBitrate, totalBitrate int64) bool {
+	if v == nil {
+		return true
+	}
+	if !clientSupportsVideoCodec(c, v.Codec) {
+		return false
+	}
+	if v.Interlaced || hasUnsupportedChromaOrProfile(v) {
+		return false
+	}
+	if v.BitDepth >= 10 && !clientSupportsVideo10Bit(c, v.Codec) {
+		return false
+	}
+	// DV Profile 5 and legacy unknown DV require true DV support (cannot be mapped via HDR10 base layer).
+	// HDR10 and DV Profile 8.1/7 with an HDR10 base layer can be decoded and tone-mapped by 10-bit clients.
+	if v.DolbyVision && !clientSupportsVideoDV(c, v.Codec) && !hasHDR10CompatibleBaseLayer(*v) {
+		return false
+	}
+	if userMaxBitrate > 0 {
+		srcRate := v.BitrateBPS
+		if srcRate <= 0 {
+			srcRate = totalBitrate
+		}
+		if srcRate > userMaxBitrate {
+			return false
+		}
+	}
+	return true
+}
+
+func pickZeroTranscodeAudio(
+	streams []AudioStream,
+	preferred *int,
+	client ClientCapability,
+	deliveryOK func(*AudioStream) bool,
+) (*AudioStream, bool) {
+	if len(streams) == 0 {
+		return nil, true
+	}
+	if preferred != nil {
+		a := pickAudio(streams, preferred)
+		if a == nil || !clientSupportsAudioCodec(client, a.Codec) || !deliveryOK(a) {
+			return nil, false
+		}
+		return a, true
+	}
+
+	// Pass 1: prefer a track that satisfies both codec and MaxAudioChannels (default track first).
+	var bestStrict *AudioStream
+	// Pass 2: fallback to any codec-compatible track the client can downmix (default track first).
+	var bestRelaxed *AudioStream
+	for i := range streams {
+		a := &streams[i]
+		if !clientSupportsAudioCodec(client, a.Codec) || !deliveryOK(a) {
+			continue
+		}
+		if isAudioCompatible(a, client) {
+			if bestStrict == nil || (a.IsDefault && !bestStrict.IsDefault) {
+				bestStrict = a
+			}
+		} else if bestRelaxed == nil || (a.IsDefault && !bestRelaxed.IsDefault) {
+			bestRelaxed = a
+		}
+	}
+	if bestStrict != nil {
+		return bestStrict, true
+	}
+	if bestRelaxed != nil {
+		return bestRelaxed, true
+	}
+	return nil, false
 }
 
 func negotiateSubtitle(sub SubtitleStream, client ClientCapability) SubtitleDelivery {
