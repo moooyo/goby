@@ -103,69 +103,12 @@ impl CachedVideoGraph {
     }
 }
 
-/// Process-wide immutable hardware device contexts initialized once during the
-/// `Hello` handshake and shared across concurrent worker threads via atomic
-/// `av_buffer_ref` cloning.
-pub struct SharedHwDevice {
-    pub hw_device_ctx: Option<AvBufferRef>,
-    pub vulkan_ctx: Option<AvBufferRef>,
-    pub hw_device_type: ffi::AVHWDeviceType,
-    pub hw_context_warm: bool,
-    pub hw_backend: String,
-    pub hw_device: String,
-    pub vaapi_vulkan_reverse_hwmap: bool,
-}
-
-// SAFETY: `SharedHwDevice` is initialized once on the main thread before worker
-// threads spawn and is strictly read-only thereafter. `AvBufferRef::try_clone`
-// calls `av_buffer_ref` (atomic refcount inside libavutil), and libav
-// `AVHWDeviceContext` instances are safe to share across independent worker
-// threads creating separate codec and filter contexts.
-unsafe impl Send for SharedHwDevice {}
-unsafe impl Sync for SharedHwDevice {}
-
-impl SharedHwDevice {
-    pub fn from_hello(hello: &HelloPayload) -> Self {
-        let mut hw = PersistentHwState::new();
-        if !hello.lane.eq_ignore_ascii_case("background") {
-            hw.init(hello);
-        }
-        Self {
-            hw_device_ctx: hw.hw_device_ctx.take(),
-            vulkan_ctx: hw.vulkan_ctx.take(),
-            hw_device_type: hw.hw_device_type,
-            hw_context_warm: hw.hw_context_warm,
-            hw_backend: hw.hw_backend.clone(),
-            hw_device: hw.hw_device.clone(),
-            vaapi_vulkan_reverse_hwmap: hw.vaapi_vulkan_reverse_hwmap,
-        }
-    }
-
-    /// Creates a thread-local `PersistentHwState` holding atomic `av_buffer_ref`
-    /// handles to the shared GPU device contexts and independent per-worker
-    /// `CachedStreamSession`, `CachedVideoGraph`, and decoder frames caches.
-    pub fn fork_worker_state(&self) -> PersistentHwState {
-        PersistentHwState {
-            cached_stream: RefCell::new(None),
-            cached_vgraph: RefCell::new(None),
-            cached_dec_hw_frames: RefCell::new(None),
-            hw_device_ctx: self.hw_device_ctx.as_ref().and_then(|c| c.try_clone()),
-            vulkan_ctx: self.vulkan_ctx.as_ref().and_then(|c| c.try_clone()),
-            hw_device_type: self.hw_device_type,
-            hw_context_warm: self.hw_context_warm,
-            hw_backend: self.hw_backend.clone(),
-            hw_device: self.hw_device.clone(),
-            vaapi_vulkan_reverse_hwmap: self.vaapi_vulkan_reverse_hwmap,
-            dec_frames_epoch: Cell::new(0),
-        }
-    }
-}
-
 /// Persistent GPU device contexts & caches kept warm in resident helper memory
 /// across consecutive seek/transcode jobs.
 ///
-/// Accessed exclusively from its owning worker thread; `RefCell` permits
-/// safe synchronous borrowing inside libavcodec's `hw_get_format` callback.
+/// Accessed exclusively from the single owning worker thread (`1 Process = 1
+/// Fault Domain`, zero `Send`/`Sync` sharing); `RefCell` permits safe
+/// synchronous borrowing inside libavcodec's `hw_get_format` callback.
 ///
 /// Drop order matters: `cached_stream`, `cached_vgraph`, and `cached_dec_hw_frames`
 /// hold libav references into `hw_device_ctx` / `vulkan_ctx` and therefore MUST be

@@ -98,13 +98,6 @@ ORDER BY ci.id ASC
 LIMIT $3
 `
 
-const searchDeltaSelectSQL = `SELECT ci.search_seq, (ci.deleted_at IS NOT NULL) AS is_deleted, ` +
-	searchDocSelectColsSQL + searchDocFromJoinsSQL + `
-WHERE ci.search_seq > $1
-ORDER BY ci.search_seq ASC
-LIMIT $2
-`
-
 func floorDivInt64(a, b int64) int64 {
 	q := a / b
 	if a < 0 && a%b != 0 {
@@ -346,87 +339,6 @@ func (r *PGRepository) ListActiveSearchLibraryIDs(ctx context.Context) ([]int64,
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
-}
-
-// FetchSearchDeltaAfterSeq returns catalog changes with search_seq > afterSeq.
-func (r *PGRepository) FetchSearchDeltaAfterSeq(
-	ctx context.Context,
-	afterSeq int64,
-	limit int,
-) (docs []search.Document, deletedIDs []int64, maxSeq int64, totalRows int, err error) {
-	if err := r.ensurePool(); err != nil {
-		return nil, nil, afterSeq, 0, err
-	}
-	if limit <= 0 {
-		limit = 1000
-	}
-	rows, err := r.pool.Query(ctx, searchDeltaSelectSQL, afterSeq, limit)
-	if err != nil {
-		return nil, nil, afterSeq, 0, fmt.Errorf("catalog: fetch search delta after seq %d: %w", afterSeq, err)
-	}
-	defer rows.Close()
-
-	maxSeq = afterSeq
-	for rows.Next() {
-		var (
-			seq       int64
-			isDeleted bool
-			doc       search.Document
-			premiere  sql.NullTime
-			addedAt   time.Time
-			rating    float64
-		)
-		if err := rows.Scan(
-			&seq,
-			&isDeleted,
-			&doc.ItemID,
-			&doc.LibraryID,
-			&doc.Kind,
-			&doc.Title,
-			&doc.SortTitle,
-			&doc.OriginalTitle,
-			&doc.ReleaseYear,
-			&premiere,
-			&addedAt,
-			&rating,
-			&doc.ParentalRating,
-			&doc.PosterBlobKey,
-			&doc.BackdropBlobKey,
-			&doc.DurationMS,
-			&doc.SeriesID,
-			&doc.ParentID,
-			&doc.GroupNum,
-			&doc.ItemNum,
-			&doc.Genres,
-			&doc.Tags,
-			&doc.EntityIDs,
-			&doc.EntityNames,
-			&doc.VideoCodecs,
-			&doc.MaxHeight,
-		); err != nil {
-			return nil, nil, maxSeq, totalRows, fmt.Errorf("catalog: scan search delta: %w", err)
-		}
-		totalRows++
-		if seq > maxSeq {
-			maxSeq = seq
-		}
-		if isDeleted {
-			deletedIDs = append(deletedIDs, doc.ItemID)
-			continue
-		}
-		if premiere.Valid {
-			doc.PremiereDate = premiere.Time.UTC().Format("2006-01-02")
-			day := floorDivInt64(premiere.Time.UTC().Unix(), 86400)
-			doc.PremiereDay = &day
-		}
-		doc.AddedAtMS = addedAt.UTC().UnixMilli()
-		doc.CommunityRating = float32(rating)
-		docs = append(docs, doc)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, maxSeq, totalRows, fmt.Errorf("catalog: iterate search delta: %w", err)
-	}
-	return docs, deletedIDs, maxSeq, totalRows, nil
 }
 
 // LoadUserStatesForSummaries overlays live per-user playstate and container progress

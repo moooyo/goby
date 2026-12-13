@@ -42,7 +42,6 @@ type Config struct {
 	HelperBin         string
 	GPUCacheDir       string
 	MaxJobsPerHelper  int
-	HelperSessions    int
 }
 
 // LoadConfigFromEnv loads worker configuration from process environment variables.
@@ -125,15 +124,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		maxJobsPerHelper = v
 	}
 
-	helperSessions := 1
-	if raw := strings.TrimSpace(getenv("GOBY_WORKER_HELPER_SESSIONS")); raw != "" {
-		v, err := strconv.Atoi(raw)
-		if err != nil || v <= 0 || v > 8 {
-			return Config{}, fmt.Errorf("invalid GOBY_WORKER_HELPER_SESSIONS %q: must be integer in [1, 8]", raw)
-		}
-		helperSessions = v
-	}
-
 	workerSharedKeys := getenv("GOBY_WORKER_SHARED_KEYS")
 	workerKeysFile := strings.TrimSpace(getenv("GOBY_WORKER_KEYS_FILE"))
 	if strings.TrimSpace(workerSharedKeys) == "" && workerKeysFile != "" {
@@ -160,7 +150,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		HelperBin:         strings.TrimSpace(getenv("GOBY_WORKER_HELPER_BIN")),
 		GPUCacheDir:       gpuCacheDir,
 		MaxJobsPerHelper:  maxJobsPerHelper,
-		HelperSessions:    helperSessions,
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -225,9 +214,6 @@ func (c Config) Validate() error {
 	}
 	if c.MaxJobsPerHelper < 0 {
 		return errors.New("config: GOBY_WORKER_MAX_JOBS_PER_HELPER must be >= 0")
-	}
-	if c.HelperSessions < 0 || c.HelperSessions > 8 {
-		return errors.New("config: GOBY_WORKER_HELPER_SESSIONS must be in [0, 8]")
 	}
 	return nil
 }

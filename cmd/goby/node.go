@@ -732,35 +732,31 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 				"err", cacheErr,
 			)
 		}
-		warmProcs, warmSessions := gpupool.ShardSlots(cfg.WarmPoolSize, cfg.HelperSessions)
 		warmPool = gpupool.New(gpupool.Config{
-			HelperBin:         helperBin,
-			HelperArgs:        cfg.HelperArgs,
-			Lane:              helperwire.LaneInteractive,
-			PoolSize:          warmProcs,
-			MinWarmProcs:      1,
-			IdleReapTimeout:   5 * time.Minute,
-			SessionsPerHelper: warmSessions,
-			MaxJobsPerHelper:  cfg.MaxJobsPerHelper,
-			AcquireWait:       3 * time.Second,
-			CacheDir:          resolvedCacheDir,
-			Hardware:          localHW,
-			Logger:            logger,
+			HelperBin:        helperBin,
+			HelperArgs:       cfg.HelperArgs,
+			Lane:             helperwire.LaneInteractive,
+			PoolSize:         cfg.WarmPoolSize,
+			MinWarmProcs:     1,
+			IdleReapTimeout:  5 * time.Minute,
+			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+			AcquireWait:      3 * time.Second,
+			CacheDir:         resolvedCacheDir,
+			Hardware:         localHW,
+			Logger:           logger,
 		})
-		bgProcs, bgSessions := gpupool.ShardSlots(4, cfg.HelperSessions)
 		bgPool = gpupool.New(gpupool.Config{
-			HelperBin:         helperBin,
-			HelperArgs:        cfg.HelperArgs,
-			Lane:              helperwire.LaneBackground,
-			PoolSize:          bgProcs,
-			MinWarmProcs:      0,
-			IdleReapTimeout:   60 * time.Second,
-			SessionsPerHelper: bgSessions,
-			MaxJobsPerHelper:  cfg.MaxJobsPerHelper,
-			AcquireWait:       3 * time.Second,
-			CacheDir:          resolvedCacheDir,
-			Hardware:          ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
-			Logger:            logger,
+			HelperBin:        helperBin,
+			HelperArgs:       cfg.HelperArgs,
+			Lane:             helperwire.LaneBackground,
+			PoolSize:         4,
+			MinWarmProcs:     0,
+			IdleReapTimeout:  60 * time.Second,
+			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+			AcquireWait:      3 * time.Second,
+			CacheDir:         resolvedCacheDir,
+			Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+			Logger:           logger,
 		})
 	}
 	tcRunner := deps.TranscodeRunner

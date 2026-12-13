@@ -1341,20 +1341,21 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 		t.Fatalf("QuerySearchFallback('星際') len=%d want=%d", len(gotTrad), len(wantOrder))
 	}
 
-	// Soft-delete idToDelete and verify monotonic search_seq advances for incremental Tantivy sync.
+	// Soft-delete idToDelete and verify search_outbox records a delete tombstone (op=2) for Tantivy sync.
 	var seqBefore int64
-	if err := pool.QueryRow(ctx, `SELECT search_seq FROM catalog_items WHERE id = $1`, idToDelete).Scan(&seqBefore); err != nil {
-		t.Fatalf("read search_seq before delete: %v", err)
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(MAX(seq), 0) FROM search_outbox`).Scan(&seqBefore); err != nil {
+		t.Fatalf("read search_outbox max seq before delete: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET deleted_at = NOW() WHERE id = $1`, idToDelete); err != nil {
 		t.Fatalf("soft-delete: %v", err)
 	}
 	var seqAfter int64
-	if err := pool.QueryRow(ctx, `SELECT search_seq FROM catalog_items WHERE id = $1`, idToDelete).Scan(&seqAfter); err != nil {
-		t.Fatalf("read search_seq after delete: %v", err)
+	var opAfter int16
+	if err := pool.QueryRow(ctx, `SELECT seq, op FROM search_outbox WHERE item_id = $1 ORDER BY seq DESC LIMIT 1`, idToDelete).Scan(&seqAfter, &opAfter); err != nil {
+		t.Fatalf("read search_outbox after delete: %v", err)
 	}
-	if seqAfter <= seqBefore {
-		t.Fatalf("expected search_seq to advance on soft-delete (%d -> %d)", seqBefore, seqAfter)
+	if seqAfter <= seqBefore || opAfter != 2 {
+		t.Fatalf("expected search_outbox op=2 with seq > %d on soft-delete (got seq=%d op=%d)", seqBefore, seqAfter, opAfter)
 	}
 
 	// Rename idSubZ sort_title ahead of idSubA and verify posting table re-orders immediately.

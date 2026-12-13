@@ -315,7 +315,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		})
 	}
 
-	// 5. Monotonic search_seq incremental catch-up on soft-delete & metadata update (zero manual item IDs).
+	// 5. Transactional search_outbox incremental catch-up on soft-delete & metadata update (zero manual item IDs).
 	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET deleted_at = now() WHERE id = $1`, ids[1]); err != nil {
 		t.Fatalf("soft-delete Inception: %v", err)
 	}
@@ -365,7 +365,7 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 7. Restart goby-search on the same persisted index dir and verify search_seq cursor resume.
+	// 7. Restart goby-search on the same persisted index dir and verify search_outbox cursor resume.
 	indexDir := client.IndexDir()
 	seqBeforeRestart := syncer.LastSeq()
 	_ = client.Close(ctx)

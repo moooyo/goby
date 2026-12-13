@@ -73,18 +73,15 @@ func runGPUPoolMockHelper() int {
 	}
 	appendLog(fmt.Sprintf("HELLO pid=%d lane=%s reverse_hwmap=%v max_jobs=%d", os.Getpid(), hello.Lane, hello.VAAPIVulkanReverseHWMap, hello.MaxConcurrentJobs))
 
-	if hello.MaxConcurrentJobs > 1 {
-		return runMultiSessionMockHelper(conn, hello, appendLog)
-	}
-
 	if err := conn.Send(helperwire.Message{
-		Op:            helperwire.OpReady,
-		PID:           os.Getpid(),
-		HWBackend:     hello.HWBackend,
-		HWDevice:      hello.HWDevice,
-		HWContextWarm: true,
-		LibavVersion:  "gpupool-mock/2.0",
-		SupportedJobs: []string{helperwire.JobKindTranscode, helperwire.JobKindProbe},
+		Op:                helperwire.OpReady,
+		PID:               os.Getpid(),
+		HWBackend:         hello.HWBackend,
+		HWDevice:          hello.HWDevice,
+		HWContextWarm:     true,
+		LibavVersion:      "gpupool-mock/2.0",
+		SupportedJobs:     []string{helperwire.JobKindTranscode, helperwire.JobKindProbe},
+		MaxConcurrentJobs: 1,
 	}); err != nil {
 		return 7
 	}
@@ -214,6 +211,74 @@ func runGPUPoolMockHelper() int {
 				job.JobID, os.Getpid(), hello.Lane, job.StreamKey, job.VAAPIVulkanReverseHWMap, inFD != nil))
 
 			switch {
+			case job.JobID == "crash":
+				os.Exit(99)
+
+			case job.JobID == "hold-until-cancel":
+				for cm := range ctrlCh {
+					closeFiles(cm.fds)
+					if cm.err != nil || cm.msg.Op == helperwire.OpShutdown {
+						closeJobFDs()
+						return 0
+					}
+					if cm.msg.Op == helperwire.OpCancel {
+						break
+					}
+				}
+				closeJobFDs()
+				_ = conn.Send(helperwire.Message{
+					Op:       helperwire.OpDone,
+					ID:       item.msg.ID,
+					JobID:    job.JobID,
+					Canceled: true,
+				})
+
+			case strings.HasPrefix(job.JobID, "sleep-"):
+				canceled := false
+				timer := time.NewTimer(120 * time.Millisecond)
+			sleepLoop:
+				for {
+					select {
+					case <-timer.C:
+						break sleepLoop
+					case cm, ok := <-ctrlCh:
+						closeFiles(cm.fds)
+						if !ok || cm.err != nil || cm.msg.Op == helperwire.OpShutdown {
+							timer.Stop()
+							closeJobFDs()
+							return 0
+						}
+						if cm.msg.Op == helperwire.OpCancel {
+							canceled = true
+							timer.Stop()
+							break sleepLoop
+						}
+					}
+				}
+				if !canceled && outFD != nil {
+					_, _ = outFD.Write([]byte("ok:" + job.JobID))
+				}
+				closeJobFDs()
+				_ = conn.Send(helperwire.Message{
+					Op:       helperwire.OpDone,
+					ID:       item.msg.ID,
+					JobID:    job.JobID,
+					Canceled: canceled,
+					Frames:   1,
+				})
+
+			case job.JobID == "trigger-drain" || job.JobID == "served-by-shadow":
+				if outFD != nil {
+					_, _ = outFD.Write([]byte("ok:" + job.JobID))
+				}
+				closeJobFDs()
+				_ = conn.Send(helperwire.Message{
+					Op:     helperwire.OpDone,
+					ID:     item.msg.ID,
+					JobID:  job.JobID,
+					Frames: 1,
+				})
+
 			case strings.HasPrefix(job.JobID, "fallback-"):
 				closeJobFDs()
 				_ = conn.Send(helperwire.Message{
@@ -1173,139 +1238,21 @@ func TestPoolSessionAffinityAndLRUEviction(t *testing.T) {
 	}
 }
 
-func runMultiSessionMockHelper(conn *helperwire.Conn, hello helperwire.Message, appendLog func(string)) int {
-	if err := conn.Send(helperwire.Message{
-		Op:                helperwire.OpReady,
-		PID:               os.Getpid(),
-		HWBackend:         hello.HWBackend,
-		HWDevice:          hello.HWDevice,
-		HWContextWarm:     true,
-		LibavVersion:      "gpupool-mock/multisession",
-		SupportedJobs:     []string{helperwire.JobKindTranscode, helperwire.JobKindProbe},
-		MaxConcurrentJobs: hello.MaxConcurrentJobs,
-	}); err != nil {
-		return 7
-	}
-
-	var (
-		mu      sync.Mutex
-		cancels = make(map[uint64]chan struct{})
-		wg      sync.WaitGroup
-	)
-	cancelAll := func() {
-		mu.Lock()
-		for id, ch := range cancels {
-			close(ch)
-			delete(cancels, id)
-		}
-		mu.Unlock()
-	}
-
-	for {
-		msg, fds, err := conn.RecvMessage()
-		if err != nil {
-			closeFiles(fds)
-			cancelAll()
-			wg.Wait()
-			return 0
-		}
-		switch msg.Op {
-		case helperwire.OpShutdown:
-			closeFiles(fds)
-			cancelAll()
-			wg.Wait()
-			return 0
-		case helperwire.OpPing:
-			closeFiles(fds)
-			_ = conn.Send(helperwire.Message{Op: helperwire.OpPong})
-		case helperwire.OpCancel:
-			closeFiles(fds)
-			mu.Lock()
-			if msg.ID == 0 {
-				for id, ch := range cancels {
-					close(ch)
-					delete(cancels, id)
-				}
-			} else if ch, ok := cancels[msg.ID]; ok {
-				close(ch)
-				delete(cancels, msg.ID)
-			}
-			mu.Unlock()
-		case helperwire.OpRun:
-			inFD, outFD := mapFDsByRole(msg.FDs, fds)
-			cancelCh := make(chan struct{})
-			mu.Lock()
-			cancels[msg.ID] = cancelCh
-			mu.Unlock()
-
-			wg.Add(1)
-			go func(m helperwire.Message, inF, outF *os.File, cCh chan struct{}) {
-				defer wg.Done()
-				defer func() {
-					if inF != nil {
-						_ = inF.Close()
-					}
-					if outF != nil {
-						_ = outF.Close()
-					}
-					mu.Lock()
-					delete(cancels, m.ID)
-					mu.Unlock()
-				}()
-
-				var payload helperwire.JobStartPayload
-				_ = json.Unmarshal(m.Spec, &payload)
-				appendLog(fmt.Sprintf("RUN pid=%d id=%d job=%s", os.Getpid(), m.ID, payload.JobID))
-
-				switch {
-				case payload.JobID == "crash":
-					os.Exit(99)
-				case payload.JobID == "hold-until-cancel":
-					<-cCh
-					_ = conn.Send(helperwire.Message{Op: helperwire.OpDone, ID: m.ID, JobID: payload.JobID, Canceled: true})
-				case strings.HasPrefix(payload.JobID, "sleep-"):
-					select {
-					case <-time.After(120 * time.Millisecond):
-						if outF != nil {
-							_, _ = outF.Write([]byte("ok:" + payload.JobID))
-						}
-						_ = outF.Close()
-						outF = nil
-						_ = conn.Send(helperwire.Message{Op: helperwire.OpDone, ID: m.ID, JobID: payload.JobID, Frames: 1})
-					case <-cCh:
-						_ = conn.Send(helperwire.Message{Op: helperwire.OpDone, ID: m.ID, JobID: payload.JobID, Canceled: true})
-					}
-				default:
-					if outF != nil {
-						_, _ = outF.Write([]byte("ok:" + payload.JobID))
-					}
-					_ = outF.Close()
-					outF = nil
-					_ = conn.Send(helperwire.Message{Op: helperwire.OpDone, ID: m.ID, JobID: payload.JobID, Frames: 1})
-				}
-			}(msg, inFD, outFD, cancelCh)
-		default:
-			closeFiles(fds)
-		}
-	}
-}
-
-func TestPoolMultiSessionSharedProcessConcurrencyCancelDrainAndCrash(t *testing.T) {
+func TestPoolProcessIsolatedFaultDomainsConcurrencyAndCrash(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix socketpair helper test")
 	}
 
-	logPath := filepath.Join(t.TempDir(), "multisession.log")
+	logPath := filepath.Join(t.TempDir(), "isolated.log")
 	t.Setenv(envWantGPUPoolMock, "1")
 	t.Setenv(envGPUPoolMockLog, logPath)
 
-	// Single helper process hosting 4 concurrent shared-GPU sessions.
+	// 4x1 isolated helper pool (`1 Process = 1 Fault Domain`).
 	pool := New(Config{
 		HelperBin:          os.Args[0],
 		HelperArgs:         []string{"-test.run=TestGPUPoolMockHelper"},
-		PoolSize:           1,
-		SessionsPerHelper:  4,
-		MaxJobsPerHelper:   6,
+		PoolSize:           4,
+		MaxJobsPerHelper:   16,
 		StartupTimeout:     5 * time.Second,
 		CancelTimeout:      2 * time.Second,
 		AcquireWait:        2 * time.Second,
@@ -1320,12 +1267,18 @@ func TestPoolMultiSessionSharedProcessConcurrencyCancelDrainAndCrash(t *testing.
 	defer func() { _ = pool.Close(context.Background()) }()
 
 	st := pool.Stats()
-	if st.HelperProcesses != 1 || st.SessionsPerHelper != 4 || st.PoolSize != 4 || st.WarmReady != 4 {
-		t.Fatalf("initial multi-session stats = %+v, want procs=1 sessions=4 pool=4 warm=4", st)
+	if st.HelperProcesses != 4 || st.PoolSize != 4 || st.WarmReady != 4 {
+		t.Fatalf("initial isolated stats = %+v, want procs=4 pool=4 warm=4", st)
 	}
-	initialPID := pool.ActiveHelperPIDs()[0]
+	initialPIDs := make(map[int]struct{}, 4)
+	for _, pid := range pool.ActiveHelperPIDs() {
+		initialPIDs[pid] = struct{}{}
+	}
+	if len(initialPIDs) != 4 {
+		t.Fatalf("expected 4 distinct helper PIDs, got %v", initialPIDs)
+	}
 
-	// 1. Run 4 jobs concurrently on the EXACT SAME single helper PID.
+	// 1. Run 4 jobs concurrently across the 4 isolated processes.
 	// Each sleeps 120ms; running sequentially would take >=480ms, parallel ~120ms.
 	t0 := time.Now()
 	var wg sync.WaitGroup
@@ -1362,34 +1315,17 @@ func TestPoolMultiSessionSharedProcessConcurrencyCancelDrainAndCrash(t *testing.
 		t.Fatal(err)
 	}
 	if elapsed := time.Since(t0); elapsed >= 420*time.Millisecond {
-		t.Fatalf("4 concurrent jobs on 1 multi-session helper took %s, expected parallel execution (<420ms)", elapsed)
-	}
-	if gotPIDs := pool.ActiveHelperPIDs(); len(gotPIDs) != 1 || gotPIDs[0] != initialPID {
-		t.Fatalf("expected single helper PID %d, got %v", initialPID, gotPIDs)
+		t.Fatalf("4 concurrent jobs on 4 isolated helpers took %s, expected parallel execution (<420ms)", elapsed)
 	}
 
-	// 2. Per-job isolated cancel: cancel job A while sibling job B finishes cleanly
-	// on the SAME helper PID, and hitting MaxJobsPerHelper=6 gracefully drains B
-	// before respawning 1 replacement helper process.
-	cancelCtx, cancelA := context.WithCancel(context.Background())
-	aDone := make(chan error, 1)
-	go func() {
-		aDone <- pool.RunJob(cancelCtx, helperwire.JobStartPayload{
-			JobID:      "hold-until-cancel",
-			Mode:       "window_cmaf",
-			InputMode:  "local_file",
-			VideoCodec: "h264",
-		}, nil, func(r io.Reader) (bool, error) {
-			_, rerr := io.ReadAll(r)
-			return false, rerr
-		})
-	}()
-
-	bDone := make(chan error, 1)
+	// 2. Crash fault isolation: crashing one helper process MUST NOT disrupt a
+	// sibling in-flight job on another helper process, and must respawn only 1 process.
+	siblingDone := make(chan error, 1)
 	go func() {
 		var got string
 		err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
 			JobID:      "sleep-sibling",
+			StreamKey:  "sibling-stream",
 			Mode:       "window_cmaf",
 			InputMode:  "local_file",
 			VideoCodec: "h264",
@@ -1401,52 +1337,13 @@ func TestPoolMultiSessionSharedProcessConcurrencyCancelDrainAndCrash(t *testing.
 		if err == nil && got != "ok:sleep-sibling" {
 			err = fmt.Errorf("sibling got %q", got)
 		}
-		bDone <- err
-	}()
-
-	time.Sleep(25 * time.Millisecond)
-	cancelA()
-
-	if err := <-aDone; !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled job A err = %v, want context.Canceled", err)
-	}
-	if err := <-bDone; err != nil {
-		t.Fatalf("sibling job B must survive job A cancel + graceful drain, got err = %v", err)
-	}
-
-	// Wait for graceful MaxJobsPerHelper=6 recycle to respawn 1 new helper with 4 slots.
-	deadline := time.Now().Add(3 * time.Second)
-	var recycledPID int
-	for time.Now().Before(deadline) {
-		cur := pool.Stats()
-		pids := pool.ActiveHelperPIDs()
-		if cur.Busy == 0 && cur.WarmReady == 4 && cur.HelperProcesses == 1 && cur.Respawns == 1 && len(pids) == 1 && pids[0] != initialPID {
-			recycledPID = pids[0]
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if recycledPID == 0 {
-		t.Fatalf("graceful multi-session recycle did not complete cleanly: stats=%+v pids=%v", pool.Stats(), pool.ActiveHelperPIDs())
-	}
-
-	// 3. Sudden crash with 2 jobs in flight must trigger ONLY ONE respawn (not 2).
-	holdDone := make(chan error, 1)
-	go func() {
-		holdDone <- pool.RunJob(context.Background(), helperwire.JobStartPayload{
-			JobID:      "hold-until-cancel",
-			Mode:       "window_cmaf",
-			InputMode:  "local_file",
-			VideoCodec: "h264",
-		}, nil, func(r io.Reader) (bool, error) {
-			_, rerr := io.ReadAll(r)
-			return false, rerr
-		})
+		siblingDone <- err
 	}()
 	time.Sleep(25 * time.Millisecond)
 
 	crashErr := pool.RunJob(context.Background(), helperwire.JobStartPayload{
 		JobID:      "crash",
+		StreamKey:  "crash-stream",
 		Mode:       "window_cmaf",
 		InputMode:  "local_file",
 		VideoCodec: "h264",
@@ -1457,23 +1354,31 @@ func TestPoolMultiSessionSharedProcessConcurrencyCancelDrainAndCrash(t *testing.
 	if crashErr == nil {
 		t.Fatal("expected IPC error from crashed helper")
 	}
-	if err := <-holdDone; err == nil {
-		t.Fatal("expected sibling in-flight job to observe helper crash EOF")
+	if err := <-siblingDone; err != nil {
+		t.Fatalf("sibling job on isolated helper must survive peer crash, got err = %v", err)
 	}
 
-	deadline = time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	recovered := false
 	for time.Now().Before(deadline) {
 		cur := pool.Stats()
 		pids := pool.ActiveHelperPIDs()
-		if cur.Busy == 0 && cur.WarmReady == 4 && cur.HelperProcesses == 1 && cur.Respawns == 2 && len(pids) == 1 && pids[0] != recycledPID {
-			recovered = true
-			break
+		if cur.Busy == 0 && cur.WarmReady == 4 && cur.HelperProcesses == 4 && cur.Respawns == 1 && len(pids) == 4 {
+			survivors := 0
+			for _, pid := range pids {
+				if _, ok := initialPIDs[pid]; ok {
+					survivors++
+				}
+			}
+			if survivors == 3 {
+				recovered = true
+				break
+			}
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	if !recovered {
-		t.Fatalf("multi-session crash recovery did not respawn exactly once: stats=%+v pids=%v", pool.Stats(), pool.ActiveHelperPIDs())
+		t.Fatalf("isolated crash recovery did not preserve 3 healthy helpers + respawn 1: stats=%+v pids=%v", pool.Stats(), pool.ActiveHelperPIDs())
 	}
 }
 
@@ -1486,14 +1391,13 @@ func TestPoolShadowSpawnRecyclingNoBlackout(t *testing.T) {
 	t.Setenv(envWantGPUPoolMock, "1")
 	t.Setenv(envGPUPoolMockLog, logPath)
 
-	// 1x2 helper pool with MaxJobsPerHelper=1: as soon as one slot finishes while
-	// the sibling slot is still busy, a shadow replacement must spawn immediately
-	// before the busy job finishes (zero pool blackout, and exactly 1 respawn).
+	// 2x1 helper pool with MaxJobsPerHelper=1: while helper A is busy, completing
+	// a job on helper B triggers immediate shadow-spawn replacement so subsequent
+	// jobs execute on a fresh PID without waiting for helper A (zero blackout).
 	pool := New(Config{
 		HelperBin:          os.Args[0],
 		HelperArgs:         []string{"-test.run=TestGPUPoolMockHelper"},
-		PoolSize:           1,
-		SessionsPerHelper:  2,
+		PoolSize:           2,
 		MaxJobsPerHelper:   1,
 		StartupTimeout:     5 * time.Second,
 		CancelTimeout:      2 * time.Second,
@@ -1508,13 +1412,16 @@ func TestPoolShadowSpawnRecyclingNoBlackout(t *testing.T) {
 	}
 	defer func() { _ = pool.Close(context.Background()) }()
 
-	initialPIDs := pool.ActiveHelperPIDs()
-	if len(initialPIDs) != 1 {
-		t.Fatalf("expected 1 initial helper PID, got %v", initialPIDs)
+	initialPIDList := pool.ActiveHelperPIDs()
+	if len(initialPIDList) != 2 {
+		t.Fatalf("expected 2 initial helper PIDs, got %v", initialPIDList)
 	}
-	initialPID := initialPIDs[0]
+	initialPIDs := map[int]struct{}{
+		initialPIDList[0]: {},
+		initialPIDList[1]: {},
+	}
 
-	// Occupy slot 0 with a long-running job until explicitly canceled.
+	// Occupy one helper with a long-running job until explicitly canceled.
 	holdCtx, cancelHold := context.WithCancel(context.Background())
 	defer cancelHold()
 	holdDone := make(chan error, 1)
@@ -1531,7 +1438,7 @@ func TestPoolShadowSpawnRecyclingNoBlackout(t *testing.T) {
 		})
 	}()
 
-	// Wait until slot 0 is actively busy on initialPID.
+	// Wait until the held job is actively busy.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if pool.Stats().Busy == 1 {
@@ -1543,8 +1450,7 @@ func TestPoolShadowSpawnRecyclingNoBlackout(t *testing.T) {
 		t.Fatalf("expected busy=1 for held job, got stats=%+v", pool.Stats())
 	}
 
-	// Run a quick job on slot 1 of the SAME helper; completing it hits MaxJobsPerHelper=1
-	// while the held job is still active on slot 0.
+	// Run a quick job on the second helper; completing it hits MaxJobsPerHelper=1.
 	if err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
 		JobID:      "trigger-drain",
 		StreamKey:  "trigger-stream",
@@ -1563,6 +1469,7 @@ func TestPoolShadowSpawnRecyclingNoBlackout(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("trigger job failed: %v", err)
 	}
+	drainedPID := pool.LastHelperPID()
 
 	// Shadow-spawn MUST bring a brand-new helper online into idleList BEFORE
 	// hold-until-cancel finishes (zero blackout).
@@ -1571,9 +1478,9 @@ func TestPoolShadowSpawnRecyclingNoBlackout(t *testing.T) {
 	for time.Now().Before(deadline) {
 		st := pool.Stats()
 		pids := pool.ActiveHelperPIDs()
-		if st.WarmReady == 2 && st.Respawns == 1 {
+		if st.WarmReady == 1 && st.Respawns == 1 {
 			for _, pid := range pids {
-				if pid != initialPID {
+				if _, isInitial := initialPIDs[pid]; !isInitial {
 					shadowPID = pid
 					break
 				}
@@ -1585,12 +1492,11 @@ func TestPoolShadowSpawnRecyclingNoBlackout(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	if shadowPID == 0 {
-		t.Fatalf("shadow replacement helper did not become ready while old helper was draining: stats=%+v pids=%v initialPID=%d",
-			pool.Stats(), pool.ActiveHelperPIDs(), initialPID)
+		t.Fatalf("shadow replacement helper did not become ready while peer was busy: stats=%+v pids=%v initialPIDs=%v",
+			pool.Stats(), pool.ActiveHelperPIDs(), initialPIDList)
 	}
 
-	// Run a fresh job WHILE hold-until-cancel is STILL running on initialPID;
-	// it must execute on shadowPID without blocking or failing.
+	// Run a fresh job WHILE hold-until-cancel is STILL running; it must execute on shadowPID.
 	if err := pool.RunJob(context.Background(), helperwire.JobStartPayload{
 		JobID:      "served-by-shadow",
 		StreamKey:  "shadow-stream",
@@ -1607,67 +1513,37 @@ func TestPoolShadowSpawnRecyclingNoBlackout(t *testing.T) {
 		}
 		return false, nil
 	}); err != nil {
-		t.Fatalf("job on shadow helper failed while old helper still draining: %v", err)
+		t.Fatalf("job on shadow helper failed while peer still busy: %v", err)
 	}
 	if got := pool.LastHelperPID(); got != shadowPID {
 		t.Fatalf("expected new job to run on shadow PID %d, ran on PID %d", shadowPID, got)
 	}
 
-	// Now cancel the held job on initialPID. Old helper must retire cleanly without
-	// triggering a duplicate respawn for initialPID (note: shadowPID itself has now
-	// served 1 job == MaxJobsPerHelper so it will recycle once to a 3rd PID,
-	// meaning total Respawns == 2, NOT 3!).
 	cancelHold()
 	if err := <-holdDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("held job err = %v, want context.Canceled", err)
 	}
 
 	deadline = time.Now().Add(3 * time.Second)
-	drained := false
+	settled := false
 	for time.Now().Before(deadline) {
 		st := pool.Stats()
 		pids := pool.ActiveHelperPIDs()
-		hasOld := false
+		hasDrained := false
 		for _, pid := range pids {
-			if pid == initialPID {
-				hasOld = true
+			if pid == drainedPID {
+				hasDrained = true
 			}
 		}
-		if !hasOld && st.Busy == 0 && st.HelperProcesses == 1 && st.WarmReady == 2 {
-			if st.Respawns != 2 {
-				t.Fatalf("expected exactly 2 respawns (1 for initialPID shadow + 1 for shadowPID after serving its job), got %d", st.Respawns)
-			}
-			drained = true
+		if !hasDrained && st.Busy == 0 && st.HelperProcesses == 2 && st.WarmReady == 2 {
+			settled = true
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !drained {
-		t.Fatalf("draining initial helper did not retire cleanly: stats=%+v pids=%v initialPID=%d",
-			pool.Stats(), pool.ActiveHelperPIDs(), initialPID)
-	}
-}
-
-func TestShardSlots(t *testing.T) {
-	cases := []struct {
-		total, maxPer int
-		wantP, wantS  int
-	}{
-		{1, 4, 1, 1},
-		{2, 4, 1, 2},
-		{4, 4, 1, 4},
-		{6, 4, 2, 3},
-		{8, 4, 2, 4},
-		{16, 4, 4, 4},
-		{4, 1, 4, 1},
-		{4, 0, 4, 1},
-		{0, 0, 2, 1},
-	}
-	for _, tc := range cases {
-		p, s := ShardSlots(tc.total, tc.maxPer)
-		if p != tc.wantP || s != tc.wantS {
-			t.Fatalf("ShardSlots(%d, %d) = (%d, %d), want (%d, %d)", tc.total, tc.maxPer, p, s, tc.wantP, tc.wantS)
-		}
+	if !settled {
+		t.Fatalf("recycled pool did not settle cleanly: stats=%+v pids=%v drainedPID=%d",
+			pool.Stats(), pool.ActiveHelperPIDs(), drainedPID)
 	}
 }
 
@@ -1687,7 +1563,6 @@ func TestPoolElasticScaleToZeroAndIdleReap(t *testing.T) {
 		PoolSize:          2,
 		MinWarmProcs:      0,
 		IdleReapTimeout:   120 * time.Millisecond,
-		SessionsPerHelper: 1,
 		StartupTimeout:    5 * time.Second,
 		CancelTimeout:     2 * time.Second,
 		AcquireWait:       3 * time.Second,
@@ -1813,7 +1688,6 @@ func TestPoolElasticMinWarmKeptAfterBurstReap(t *testing.T) {
 		PoolSize:          2,
 		MinWarmProcs:      1,
 		IdleReapTimeout:   120 * time.Millisecond,
-		SessionsPerHelper: 1,
 		StartupTimeout:    5 * time.Second,
 		CancelTimeout:     2 * time.Second,
 		AcquireWait:       3 * time.Second,

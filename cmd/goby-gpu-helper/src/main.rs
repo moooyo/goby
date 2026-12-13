@@ -11,32 +11,28 @@ mod session;
 mod video;
 mod wire;
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::av::{ffi, ignore_sigpipe, libav_version_string, CancelState};
-use crate::hw::{PersistentHwState, SharedHwDevice};
+use crate::hw::PersistentHwState;
 use crate::wire::{
-    parse_transcode_spec, read_ctrl_message, IncomingMessage, JobResult, OutgoingMessage,
-    SocketControlWriter,
+    parse_transcode_spec, read_ctrl_message, HelloPayload, IncomingMessage, JobResult,
+    OutgoingMessage, SocketControlWriter,
 };
 
-/// Inherited anonymous AF_UNIX SOCK_STREAM control socket passed by the Go host on fd 3.
+/// Inherited anonymous AF_UNIX control socket passed by the Go host on fd 3.
 const CONTROL_FD: RawFd = 3;
 
-/// Hard upper bound on concurrent shared-GPU sessions hosted inside a single
-/// resident `goby-gpu-helper` process.
-const MAX_CONCURRENT_SESSIONS: usize = 8;
-
-/// Default idle TTL (seconds) before a worker thread evicts pinned VRAM caches
-/// (`cached_stream`, `cached_vgraph`, `cached_dec_hw_frames`) while keeping the
-/// lightweight `AVHWDeviceContext` warm. Overridable via
+/// Default idle TTL (seconds) before the single worker thread evicts pinned
+/// VRAM caches (`cached_stream`, `cached_vgraph`, `cached_dec_hw_frames`) while
+/// keeping the lightweight `AVHWDeviceContext` warm. Overridable via
 /// `GOBY_HELPER_IDLE_VRAM_TTL_SECS` (0 disables idle eviction).
 const DEFAULT_IDLE_VRAM_TTL_SECS: u64 = 60;
 
@@ -47,15 +43,6 @@ fn resolve_idle_vram_ttl() -> Duration {
             Err(_) => Duration::from_secs(DEFAULT_IDLE_VRAM_TTL_SECS),
         },
         Err(_) => Duration::from_secs(DEFAULT_IDLE_VRAM_TTL_SECS),
-    }
-}
-
-fn resolve_max_sessions(requested: u32) -> usize {
-    let req = requested as usize;
-    if req == 0 {
-        1
-    } else {
-        req.clamp(1, MAX_CONCURRENT_SESSIONS)
     }
 }
 
@@ -92,80 +79,39 @@ struct PendingJob {
     cancel: Arc<CancelState>,
 }
 
-struct WorkerSlotState {
+struct SingleSlotState {
+    shutdown: bool,
     busy: bool,
+    active_job_id: u64,
     last_stream_key: String,
-    last_used_seq: u64,
     pending: Option<PendingJob>,
-    /// Persistent per-worker `CancelState` so cached `AvFormatInput` instances
-    /// inside `CachedStreamSession` (whose libav `interrupt_callback` holds a
-    /// raw pointer to this `CancelState`) remain valid and cleanly reset across
-    /// consecutive jobs and seeks on this worker slot.
+    /// Persistent `CancelState` for the single worker thread so cached
+    /// `AvFormatInput` instances inside `CachedStreamSession` (whose libav
+    /// `interrupt_callback` holds a raw pointer to this `CancelState`) remain
+    /// valid and cleanly reset across consecutive jobs and seeks.
     cancel: Arc<CancelState>,
 }
 
-struct DispatcherState {
-    shutdown: bool,
-    use_seq: u64,
-    slots: Vec<WorkerSlotState>,
-    active_cancels: HashMap<u64, Arc<CancelState>>,
-}
-
-struct JobDispatcher {
-    state: Mutex<DispatcherState>,
+/// Strictly single-session mailbox (`1 Process = 1 Fault Domain`) bridging the
+/// non-blocking control reader thread and the single-threaded media executor.
+struct SingleSlotDispatcher {
+    state: Mutex<SingleSlotState>,
     work_ready: Condvar,
 }
 
-impl JobDispatcher {
-    fn new(num_slots: usize) -> Self {
-        let n = num_slots.max(1);
-        let mut slots = Vec::with_capacity(n);
-        for _ in 0..n {
-            slots.push(WorkerSlotState {
+impl SingleSlotDispatcher {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SingleSlotState {
+                shutdown: false,
                 busy: false,
+                active_job_id: 0,
                 last_stream_key: String::new(),
-                last_used_seq: 0,
                 pending: None,
                 cancel: Arc::new(CancelState::new()),
-            });
-        }
-        Self {
-            state: Mutex::new(DispatcherState {
-                shutdown: false,
-                use_seq: 0,
-                slots,
-                active_cancels: HashMap::with_capacity(n),
             }),
             work_ready: Condvar::new(),
         }
-    }
-
-    fn pick_idle_slot(slots: &[WorkerSlotState], stream_key: &str) -> Option<usize> {
-        // 1. Exact stream_key affinity hit (reuses warm CachedStreamSession).
-        if !stream_key.is_empty() {
-            if let Some((idx, _)) = slots
-                .iter()
-                .enumerate()
-                .find(|(_, s)| !s.busy && s.pending.is_none() && s.last_stream_key == stream_key)
-            {
-                return Some(idx);
-            }
-        }
-        // 2. Cold slot with no pinned stream session.
-        if let Some((idx, _)) = slots
-            .iter()
-            .enumerate()
-            .find(|(_, s)| !s.busy && s.pending.is_none() && s.last_stream_key.is_empty())
-        {
-            return Some(idx);
-        }
-        // 3. Least-recently-used idle slot.
-        slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| !s.busy && s.pending.is_none())
-            .min_by_key(|(_, s)| s.last_used_seq)
-            .map(|(idx, _)| idx)
     }
 
     fn dispatch(
@@ -182,40 +128,33 @@ impl JobDispatcher {
             drop(files);
             return DispatchOutcome::Shutdown;
         }
-        let Some(slot_idx) = Self::pick_idle_slot(&g.slots, &stream_key) else {
+        if g.busy || g.pending.is_some() {
             drop(files);
             return DispatchOutcome::Busy;
-        };
+        }
 
-        let slot_cancel = Arc::clone(&g.slots[slot_idx].cancel);
-        slot_cancel.set_canceled(false);
-        slot_cancel.set_active_job_id(id);
-        g.active_cancels.insert(id, Arc::clone(&slot_cancel));
-        let slot = &mut g.slots[slot_idx];
-        slot.busy = true;
-        slot.pending = Some(PendingJob {
+        let cancel = Arc::clone(&g.cancel);
+        cancel.set_canceled(false);
+        cancel.set_active_job_id(id);
+        g.active_job_id = id;
+        g.busy = true;
+        g.pending = Some(PendingJob {
             id,
             kind,
             stream_key,
             fds,
             spec,
             files,
-            cancel: slot_cancel,
+            cancel,
         });
-        self.work_ready.notify_all();
+        self.work_ready.notify_one();
         DispatchOutcome::Dispatched
     }
 
     fn cancel_job(&self, id: u64) {
         let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if id == 0 {
-            for s in &g.slots {
-                s.cancel.set_canceled(true);
-            }
-        } else if let Some(c) = g.active_cancels.get(&id) {
-            if c.active_job_id() == id {
-                c.set_canceled(true);
-            }
+        if id == 0 || (g.busy && g.active_job_id == id && g.cancel.active_job_id() == id) {
+            g.cancel.set_canceled(true);
         }
     }
 
@@ -228,11 +167,9 @@ impl JobDispatcher {
         {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             g.shutdown = true;
-            for s in &g.slots {
-                s.cancel.set_shutdown(true);
-                s.cancel.set_canceled(true);
-            }
-            self.work_ready.notify_all();
+            g.cancel.set_shutdown(true);
+            g.cancel.set_canceled(true);
+            self.work_ready.notify_one();
         }
         if let Some(w) = ctrl_writer {
             w.shutdown_both();
@@ -240,17 +177,15 @@ impl JobDispatcher {
     }
 
     #[cfg(test)]
-    fn take_job(&self, slot_idx: usize) -> Option<PendingJob> {
-        self.take_job_with_idle_eviction(slot_idx, Duration::ZERO, || {})
+    fn take_job(&self) -> Option<PendingJob> {
+        self.take_job_with_idle_eviction(Duration::ZERO, || {})
     }
 
-    /// Waits for the next job assigned to `slot_idx`. When `idle_ttl` is non-zero
-    /// and the slot remains idle past `idle_ttl`, drops the dispatcher lock and
-    /// invokes `on_idle` once to evict pinned GPU surfaces while keeping the
-    /// underlying `AVHWDeviceContext` warm.
+    /// Waits for the next job. When `idle_ttl` is non-zero and the worker
+    /// remains idle past `idle_ttl`, drops the lock and invokes `on_idle` once
+    /// to evict pinned GPU surfaces while keeping `AVHWDeviceContext` warm.
     fn take_job_with_idle_eviction<F: FnMut()>(
         &self,
-        slot_idx: usize,
         idle_ttl: Duration,
         mut on_idle: F,
     ) -> Option<PendingJob> {
@@ -258,7 +193,7 @@ impl JobDispatcher {
         let idle_since = Instant::now();
         let mut evicted_for_current_idle = false;
         loop {
-            if let Some(job) = g.slots[slot_idx].pending.take() {
+            if let Some(job) = g.pending.take() {
                 return Some(job);
             }
             if g.shutdown {
@@ -274,8 +209,8 @@ impl JobDispatcher {
                 on_idle();
                 evicted_for_current_idle = true;
                 g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !g.slots[slot_idx].busy && g.slots[slot_idx].pending.is_none() {
-                    g.slots[slot_idx].last_stream_key.clear();
+                if !g.busy && g.pending.is_none() {
+                    g.last_stream_key.clear();
                 }
                 continue;
             }
@@ -285,37 +220,32 @@ impl JobDispatcher {
                 .wait_timeout(g, rem)
                 .unwrap_or_else(|e| e.into_inner());
             g = next_g;
-            if wait_res.timed_out() && g.slots[slot_idx].pending.is_none() && !g.shutdown {
+            if wait_res.timed_out() && g.pending.is_none() && !g.shutdown {
                 drop(g);
                 on_idle();
                 evicted_for_current_idle = true;
                 g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !g.slots[slot_idx].busy && g.slots[slot_idx].pending.is_none() {
-                    g.slots[slot_idx].last_stream_key.clear();
+                if !g.busy && g.pending.is_none() {
+                    g.last_stream_key.clear();
                 }
             }
         }
     }
 
-    fn finish_job(&self, slot_idx: usize, job_id: u64, stream_key: &str) {
+    fn finish_job(&self, _job_id: u64, stream_key: &str) {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.active_cancels.remove(&job_id);
-        g.use_seq = g.use_seq.saturating_add(1);
-        let seq = g.use_seq;
-        let slot = &mut g.slots[slot_idx];
-        slot.cancel.set_active_job_id(0);
-        slot.busy = false;
+        g.active_job_id = 0;
+        g.cancel.set_active_job_id(0);
+        g.busy = false;
         if !stream_key.is_empty() {
-            slot.last_stream_key = stream_key.to_string();
+            g.last_stream_key = stream_key.to_string();
         }
-        slot.last_used_seq = seq;
     }
 }
 
 fn emit_ready(
     ctrl_writer: &SocketControlWriter,
-    hw: &SharedHwDevice,
-    max_concurrent_jobs: usize,
+    hw: &PersistentHwState,
 ) -> Result<(), wire::WireError> {
     let ready = OutgoingMessage::Ready {
         pid: std::process::id(),
@@ -331,7 +261,7 @@ fn emit_ready(
             "resize_image".to_string(),
             "detect_markers".to_string(),
         ],
-        max_concurrent_jobs: max_concurrent_jobs as u32,
+        max_concurrent_jobs: 1,
     };
     ctrl_writer.write_message(&ready)
 }
@@ -709,22 +639,30 @@ fn execute_job(
 }
 
 fn worker_main(
-    slot_idx: usize,
-    shared_hw: Arc<SharedHwDevice>,
-    dispatcher: Arc<JobDispatcher>,
+    hello: HelloPayload,
+    dispatcher: Arc<SingleSlotDispatcher>,
     ctrl_writer: Arc<SocketControlWriter>,
+    ready_tx: mpsc::SyncSender<Result<(), wire::WireError>>,
 ) {
-    let hw = shared_hw.fork_worker_state();
+    let mut hw = PersistentHwState::new();
+    if !hello.lane.eq_ignore_ascii_case("background") {
+        hw.init(&hello);
+    }
+    let ready_res = emit_ready(&ctrl_writer, &hw);
+    let ready_ok = ready_res.is_ok();
+    let _ = ready_tx.send(ready_res);
+    if !ready_ok {
+        return;
+    }
+
     let idle_vram_ttl = resolve_idle_vram_ttl();
-    while let Some(pending) =
-        dispatcher.take_job_with_idle_eviction(slot_idx, idle_vram_ttl, || {
-            hw.release_persistent_caches();
-        })
-    {
+    while let Some(pending) = dispatcher.take_job_with_idle_eviction(idle_vram_ttl, || {
+        hw.release_persistent_caches();
+    }) {
         let job_id = pending.id;
         let stream_key = pending.stream_key.clone();
         execute_job(pending, &hw, &ctrl_writer);
-        dispatcher.finish_job(slot_idx, job_id, &stream_key);
+        dispatcher.finish_job(job_id, &stream_key);
     }
     drop(hw);
 }
@@ -732,7 +670,7 @@ fn worker_main(
 fn ctrl_reader_main(
     mut ctrl_read: UnixStream,
     ctrl_writer: Arc<SocketControlWriter>,
-    dispatcher: Arc<JobDispatcher>,
+    dispatcher: Arc<SingleSlotDispatcher>,
 ) {
     loop {
         let (msg, files) = match read_ctrl_message(&mut ctrl_read) {
@@ -774,7 +712,7 @@ fn ctrl_reader_main(
                             id,
                             &job_id,
                             "busy",
-                            "all worker slots busy",
+                            "worker slot busy",
                             true,
                         );
                     }
@@ -859,7 +797,7 @@ fn main() -> ExitCode {
         return code;
     }
 
-    // Inherit anonymous AF_UNIX SOCK_STREAM control socket from Go host on fd 3.
+    // Inherit anonymous AF_UNIX control socket from Go host on fd 3.
     let ctrl_stream = unsafe { UnixStream::from_raw_fd(CONTROL_FD) };
     let mut ctrl_read = match ctrl_stream.try_clone() {
         Ok(s) => s,
@@ -871,7 +809,7 @@ fn main() -> ExitCode {
     let ctrl_writer = Arc::new(SocketControlWriter::new(ctrl_stream));
 
     // Phase 1: Wait synchronously on control socket for Hello.
-    let (shared_hw, max_sessions) = loop {
+    let hello = loop {
         let (msg, _files) = match read_ctrl_message(&mut ctrl_read) {
             Ok(Some(m)) => m,
             Ok(None) | Err(_) => return ExitCode::SUCCESS,
@@ -881,15 +819,7 @@ fn main() -> ExitCode {
                 let _ = ctrl_writer.write_message(&OutgoingMessage::Pong);
             }
             IncomingMessage::Shutdown => return ExitCode::SUCCESS,
-            IncomingMessage::Hello(hello) => {
-                let sessions = resolve_max_sessions(hello.max_concurrent_jobs);
-                let hw = Arc::new(SharedHwDevice::from_hello(&hello));
-                if let Err(e) = emit_ready(&ctrl_writer, &hw, sessions) {
-                    eprintln!("goby-gpu-helper: failed to emit Ready: {}", e);
-                    return ExitCode::FAILURE;
-                }
-                break (hw, sessions);
-            }
+            IncomingMessage::Hello(hello) => break hello,
             other => {
                 eprintln!(
                     "goby-gpu-helper: ignoring pre-hello ctrl message: {:?}",
@@ -899,40 +829,44 @@ fn main() -> ExitCode {
         }
     };
 
-    // Phase 2: Spawn `max_sessions` worker threads sharing the warm GPU device
-    // context, then drive the control socket reader on the main thread.
-    let dispatcher = Arc::new(JobDispatcher::new(max_sessions));
-    let mut workers = Vec::with_capacity(max_sessions);
-    for slot_idx in 0..max_sessions {
-        let hw = Arc::clone(&shared_hw);
+    // Phase 2: Spawn the single media executor thread (`1 Process = 1 Session`),
+    // which exclusively owns `PersistentHwState` without any cross-thread GPU sharing,
+    // then drive the non-blocking control reader on the main thread.
+    let dispatcher = Arc::new(SingleSlotDispatcher::new());
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let worker = {
         let disp = Arc::clone(&dispatcher);
         let cw = Arc::clone(&ctrl_writer);
         match thread::Builder::new()
-            .name(format!("worker-{}", slot_idx))
-            .spawn(move || worker_main(slot_idx, hw, disp, cw))
+            .name("worker".to_string())
+            .spawn(move || worker_main(hello, disp, cw, ready_tx))
         {
-            Ok(h) => workers.push(h),
+            Ok(h) => h,
             Err(e) => {
-                eprintln!(
-                    "goby-gpu-helper: failed to start worker thread {}: {}",
-                    slot_idx, e
-                );
-                dispatcher.trigger_shutdown(Some(&ctrl_writer));
-                for wh in workers {
-                    let _ = wh.join();
-                }
-                drop(shared_hw);
+                eprintln!("goby-gpu-helper: failed to start worker thread: {}", e);
                 return ExitCode::FAILURE;
             }
+        }
+    };
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            eprintln!("goby-gpu-helper: failed to emit Ready: {}", e);
+            dispatcher.trigger_shutdown(Some(&ctrl_writer));
+            let _ = worker.join();
+            return ExitCode::FAILURE;
+        }
+        Err(_) => {
+            dispatcher.trigger_shutdown(Some(&ctrl_writer));
+            let _ = worker.join();
+            return ExitCode::FAILURE;
         }
     }
 
     ctrl_reader_main(ctrl_read, Arc::clone(&ctrl_writer), Arc::clone(&dispatcher));
     dispatcher.trigger_shutdown(Some(&ctrl_writer));
-    for wh in workers {
-        let _ = wh.join();
-    }
-    drop(shared_hw);
+    let _ = worker.join();
     ExitCode::SUCCESS
 }
 
@@ -941,17 +875,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_max_sessions_clamps_bounds() {
-        assert_eq!(resolve_max_sessions(0), 1);
-        assert_eq!(resolve_max_sessions(1), 1);
-        assert_eq!(resolve_max_sessions(4), 4);
-        assert_eq!(resolve_max_sessions(8), 8);
-        assert_eq!(resolve_max_sessions(99), MAX_CONCURRENT_SESSIONS);
-    }
-
-    #[test]
-    fn dispatcher_routes_stream_affinity_and_isolates_per_job_cancel() {
-        let disp = JobDispatcher::new(2);
+    fn dispatcher_reuses_cancel_state_and_ignores_stale_cancel() {
+        let disp = SingleSlotDispatcher::new();
 
         assert_eq!(
             disp.dispatch(
@@ -963,6 +888,15 @@ mod tests {
             ),
             DispatchOutcome::Dispatched
         );
+        let j1 = disp.take_job().expect("job 1");
+        assert_eq!(j1.id, 1);
+
+        disp.cancel_job(1);
+        assert!(j1.cancel.is_canceled());
+        disp.finish_job(j1.id, &j1.stream_key);
+
+        // Next job reuses the exact same Arc<CancelState> with canceled reset to false.
+        let cancel_ptr = Arc::as_ptr(&j1.cancel);
         assert_eq!(
             disp.dispatch(
                 2,
@@ -973,55 +907,28 @@ mod tests {
             ),
             DispatchOutcome::Dispatched
         );
-
-        let j1 = disp.take_job(0).expect("slot 0 job");
-        let j2 = disp.take_job(1).expect("slot 1 job");
-        assert_eq!(j1.id, 1);
+        let j2 = disp.take_job().expect("job 2");
         assert_eq!(j2.id, 2);
-
-        // Canceling job 1 must NOT cancel sibling job 2 running in the same process.
-        disp.cancel_job(1);
-        assert!(j1.cancel.is_canceled());
+        assert_eq!(Arc::as_ptr(&j2.cancel), cancel_ptr);
         assert!(!j2.cancel.is_canceled());
 
-        disp.finish_job(0, j1.id, &j1.stream_key);
-        disp.finish_job(1, j2.id, &j2.stream_key);
-
-        // Next seek for "movie-b" must route straight back to slot 1 (warm session hit)
-        // reusing the exact same per-slot Arc<CancelState> with canceled reset to false.
-        let slot1_cancel_ptr = Arc::as_ptr(&j2.cancel);
-        assert_eq!(
-            disp.dispatch(
-                3,
-                "transcode".to_string(),
-                vec![],
-                serde_json::json!({"stream_key": "movie-b"}),
-                vec![],
-            ),
-            DispatchOutcome::Dispatched
-        );
-        let j3 = disp.take_job(1).expect("slot 1 affinity hit for movie-b");
-        assert_eq!(j3.id, 3);
-        assert_eq!(Arc::as_ptr(&j3.cancel), slot1_cancel_ptr);
-        assert!(!j3.cancel.is_canceled());
-        // A stale cancel for already-finished job 1 must NOT cancel active job 3.
+        // A stale cancel for already-finished job 1 must NOT cancel active job 2.
         disp.cancel_job(1);
-        assert!(!j3.cancel.is_canceled());
+        assert!(!j2.cancel.is_canceled());
 
-        // Shutdown cancels active job 3 cleanly.
+        // Shutdown cancels active job 2 cleanly.
         disp.trigger_shutdown(None);
-        assert!(j3.cancel.is_shutdown());
-        assert!(j3.cancel.is_canceled());
-        disp.finish_job(1, j3.id, &j3.stream_key);
-        assert!(disp.take_job(0).is_none());
-        assert!(disp.take_job(1).is_none());
+        assert!(j2.cancel.is_shutdown());
+        assert!(j2.cancel.is_canceled());
+        disp.finish_job(j2.id, &j2.stream_key);
+        assert!(disp.take_job().is_none());
     }
 
     #[test]
     fn dispatch_returns_immediately_when_busy_and_ctrl_reader_stays_non_blocking() {
         use std::io::{Read, Write};
 
-        let disp = Arc::new(JobDispatcher::new(1));
+        let disp = Arc::new(SingleSlotDispatcher::new());
         assert_eq!(
             disp.dispatch(
                 1,
@@ -1032,10 +939,10 @@ mod tests {
             ),
             DispatchOutcome::Dispatched
         );
-        let j1 = disp.take_job(0).expect("slot 0 job");
+        let j1 = disp.take_job().expect("slot job");
         assert_eq!(j1.id, 1);
 
-        // Direct dispatch when all slots are busy must return Busy immediately without blocking.
+        // Direct dispatch when the single slot is busy must return Busy immediately without blocking.
         assert_eq!(
             disp.dispatch(
                 2,
@@ -1049,7 +956,7 @@ mod tests {
         assert!(!j1.cancel.is_canceled());
 
         // Verify ctrl_reader_main emits an immediate busy error and still processes
-        // Ping, Cancel, and Shutdown without blocking while slot 0 remains occupied.
+        // Ping, Cancel, and Shutdown without blocking while the worker remains occupied.
         let (mut host_sock, child_sock) = UnixStream::pair().expect("UnixStream::pair");
         let child_read = child_sock.try_clone().expect("clone child_sock");
         let child_writer = Arc::new(SocketControlWriter::new(child_sock));
@@ -1091,7 +998,7 @@ mod tests {
                 id: 3,
                 job_id: "j3".to_string(),
                 code: "busy".to_string(),
-                message: "all worker slots busy".to_string(),
+                message: "worker slot busy".to_string(),
                 fallback_ok: true,
             }
         );
@@ -1105,14 +1012,14 @@ mod tests {
 
         assert!(j1.cancel.is_canceled());
         assert!(j1.cancel.is_shutdown());
-        disp.finish_job(0, j1.id, &j1.stream_key);
+        disp.finish_job(j1.id, &j1.stream_key);
     }
 
     #[test]
     fn worker_idle_vram_ttl_evicts_caches_once_and_keeps_slot_usable() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let disp = Arc::new(JobDispatcher::new(1));
+        let disp = Arc::new(SingleSlotDispatcher::new());
         assert_eq!(
             disp.dispatch(
                 1,
@@ -1123,14 +1030,14 @@ mod tests {
             ),
             DispatchOutcome::Dispatched
         );
-        let j1 = disp.take_job(0).expect("slot 0 job");
-        disp.finish_job(0, j1.id, &j1.stream_key);
+        let j1 = disp.take_job().expect("slot job");
+        disp.finish_job(j1.id, &j1.stream_key);
 
         let evictions = Arc::new(AtomicUsize::new(0));
         let ev_clone = Arc::clone(&evictions);
         let disp_clone = Arc::clone(&disp);
         let worker = thread::spawn(move || {
-            let job = disp_clone.take_job_with_idle_eviction(0, Duration::from_millis(25), || {
+            let job = disp_clone.take_job_with_idle_eviction(Duration::from_millis(25), || {
                 ev_clone.fetch_add(1, Ordering::SeqCst);
             });
             job.map(|j| j.id)
@@ -1140,10 +1047,10 @@ mod tests {
         thread::sleep(Duration::from_millis(90));
         assert_eq!(evictions.load(Ordering::SeqCst), 1);
 
-        // Verify slot affinity key was cleared on idle eviction.
+        // Verify affinity key was cleared on idle eviction.
         {
             let g = disp.state.lock().unwrap();
-            assert!(g.slots[0].last_stream_key.is_empty());
+            assert!(g.last_stream_key.is_empty());
         }
 
         // Dispatch a follow-up job to confirm the slot remains healthy and responsive.
@@ -1158,6 +1065,6 @@ mod tests {
             DispatchOutcome::Dispatched
         );
         assert_eq!(worker.join().unwrap(), Some(2));
-        disp.finish_job(0, 2, "movie-next");
+        disp.finish_job(2, "movie-next");
     }
 }

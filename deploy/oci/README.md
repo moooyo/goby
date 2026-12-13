@@ -87,9 +87,9 @@ docker compose --env-file deploy/oci/.env \
 
 ## GPU Hardware Transcode Overrides (AMD / Intel QSV / NVIDIA NVENC)
 
-All GPU overlays keep `goby-worker` rootless (`read_only: true`, `no-new-privileges:true`), run the resident multi-session Rust `goby-gpu-helper` shared-GPU engine, and persist compiled shaders in the `goby-gpu-cache` volume (`/var/cache/goby-gpu`).
+All GPU overlays keep `goby-worker` rootless (`read_only: true`, `no-new-privileges:true`), run fault-isolated `1 Process = 1 Session` resident Rust `goby-gpu-helper` processes, and persist compiled shaders in the `goby-gpu-cache` volume (`/var/cache/goby-gpu`).
 
-- **Phase 4 Multi-Session Shared-GPU Tuning**: `GOBY_WORKER_HELPER_SESSIONS` (on `goby-worker`) and `GOBY_HELPER_SESSIONS` (on `goby`) default to `4` (valid range `1..8`), multiplexing up to 8 concurrent transcode sessions inside each resident `goby-gpu-helper` process over a shared warm `AVHWDeviceContext` + Vulkan derivation (cutting helper OS processes and GPU device contexts by 75% vs. 1 session/process).
+- **Fault-Isolated Compute (`1 Process = 1 Session`)**: Every concurrent transcode slot runs in its own isolated `goby-gpu-helper` OS process with zero cross-session GPU/C-driver sharing, shadow-spawn recycling on `GOBY_MAX_JOBS_PER_HELPER` / `GOBY_WORKER_MAX_JOBS_PER_HELPER`, and idle VRAM surface eviction.
 - **Concurrency & Queueing**: Tune `GOBY_WORKER_ENCODE_SLOTS` (per-worker advertised slots, default `4` in Compose / `2` in binary), `GOBY_MAX_POOL_SLOTS` (control-plane concurrency cap across remote workers + local pool, default `8`, range `1..4096`), and `GOBY_QUEUE_TIMEOUT` (max foreground slot wait before `503`, default `8s`, range `(0s, 60s]`).
 
 ### AMD Radeon (VA-API + RADV Vulkan `libplacebo`)

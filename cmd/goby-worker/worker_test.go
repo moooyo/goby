@@ -2693,32 +2693,14 @@ func TestLoadConfigHelperSessionsDefaultAndVideoToolbox(t *testing.T) {
 		}
 	}
 
-	defCfg, err := LoadConfig(baseEnv(nil))
-	if err != nil {
-		t.Fatalf("LoadConfig default: %v", err)
-	}
-	if defCfg.HelperSessions != 1 {
-		t.Fatalf("default worker HelperSessions = %d, want 1 (1 Process = 1 Session)", defCfg.HelperSessions)
-	}
-
 	explicitCfg, err := LoadConfig(baseEnv(map[string]string{
-		"GOBY_WORKER_HELPER_SESSIONS": "4",
-		"GOBY_WORKER_HW_BACKEND":      ffmpeg.BackendVideoToolbox,
+		"GOBY_WORKER_HW_BACKEND": ffmpeg.BackendVideoToolbox,
 	}))
 	if err != nil {
-		t.Fatalf("LoadConfig explicit sessions + videotoolbox: %v", err)
-	}
-	if explicitCfg.HelperSessions != 4 {
-		t.Fatalf("explicit worker HelperSessions = %d, want 4", explicitCfg.HelperSessions)
+		t.Fatalf("LoadConfig videotoolbox: %v", err)
 	}
 	if explicitCfg.HWBackend != ffmpeg.BackendVideoToolbox {
 		t.Fatalf("worker HWBackend = %q, want %q", explicitCfg.HWBackend, ffmpeg.BackendVideoToolbox)
-	}
-
-	for _, raw := range []string{"0", "-1", "9", "abc"} {
-		if _, err := LoadConfig(baseEnv(map[string]string{"GOBY_WORKER_HELPER_SESSIONS": raw})); err == nil {
-			t.Fatalf("expected error for GOBY_WORKER_HELPER_SESSIONS=%q, got nil", raw)
-		}
 	}
 }
 

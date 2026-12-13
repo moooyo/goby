@@ -22,8 +22,6 @@ import (
 
 const (
 	DefaultPoolSize           = 2
-	DefaultSessionsPerHelper  = 1
-	MaxSessionsPerHelper      = 8
 	DefaultMaxJobsPerHelper   = 256
 	defaultStartupTimeout     = 10 * time.Second
 	defaultCancelTimeout      = 1 * time.Second
@@ -41,10 +39,9 @@ const (
 )
 
 // ErrFallbackRequired indicates that a job could not be executed by the warm
-// GPU helper pool (helper absent, busy, or declined with FallbackOK before
-// emitting any output or consuming input) and the caller should transparently
-// fall back to CLI FFmpeg.
-var ErrFallbackRequired = errors.New("gpupool: fallback to CLI ffmpeg required")
+// media helper pool (helper absent, busy, or declined with FallbackOK before
+// emitting any output or consuming input).
+var ErrFallbackRequired = errors.New("gpupool: helper unavailable or declined")
 
 // FallbackError wraps a reason with ErrFallbackRequired so callers can match
 // errors.Is(err, gpupool.ErrFallbackRequired) while preserving diagnostics.
@@ -78,7 +75,6 @@ type Config struct {
 	// helpers up to PoolSize spawn on demand when jobs arrive, and idle helpers
 	// above MinWarmProcs are gracefully retired after IdleReapTimeout.
 	IdleReapTimeout    time.Duration
-	SessionsPerHelper  int
 	MaxJobsPerHelper   int
 	StartupTimeout     time.Duration
 	CancelTimeout      time.Duration
@@ -94,10 +90,9 @@ type Config struct {
 type Stats struct {
 	Enabled           bool   `json:"enabled"`
 	Lane              string `json:"lane,omitempty"`
-	PoolSize          int    `json:"pool_size"`
-	HelperProcesses   int    `json:"helper_processes,omitempty"`
-	SessionsPerHelper int    `json:"sessions_per_helper,omitempty"`
-	WarmReady         int    `json:"warm_ready"`
+	PoolSize        int    `json:"pool_size"`
+	HelperProcesses int    `json:"helper_processes,omitempty"`
+	WarmReady       int    `json:"warm_ready"`
 	Busy              int    `json:"busy"`
 	JobsServed        int64  `json:"jobs_served"`
 	FallbackJobs      int64  `json:"fallback_jobs"`
@@ -180,9 +175,8 @@ type warmHelper struct {
 	waitDone chan struct{}
 	waitErr  error
 
-	pid         int
-	ready       helperwire.ReadyPayload
-	maxSessions int
+	pid   int
+	ready helperwire.ReadyPayload
 
 	stateMu    sync.Mutex
 	activeJobs int
@@ -241,16 +235,11 @@ func (t *trackingOutputReader) Read(p []byte) (int, error) {
 }
 
 // New constructs a Pool with safe defaults and prepares its persistent GPU
-// shader cache directory.
+// shader cache directory. Each slot is backed by its own isolated resident
+// helper process (`1 Process = 1 Fault Domain`).
 func New(cfg Config) *Pool {
 	if cfg.PoolSize <= 0 {
 		cfg.PoolSize = DefaultPoolSize
-	}
-	if cfg.SessionsPerHelper <= 0 {
-		cfg.SessionsPerHelper = DefaultSessionsPerHelper
-	}
-	if cfg.SessionsPerHelper > MaxSessionsPerHelper {
-		cfg.SessionsPerHelper = MaxSessionsPerHelper
 	}
 	if cfg.MaxJobsPerHelper <= 0 {
 		cfg.MaxJobsPerHelper = DefaultMaxJobsPerHelper
@@ -299,15 +288,14 @@ func New(cfg Config) *Pool {
 		}
 	}
 
-	maxSlots := cfg.PoolSize * cfg.SessionsPerHelper
 	poolCtx, poolCancel := context.WithCancel(context.Background())
 	return &Pool{
 		cfg:          cfg,
 		minWarmProcs: minWarm,
 		cacheDir:     resolvedDir,
 		cacheEnv:     cacheEnv,
-		idleList:     make([]*helperSlot, 0, maxSlots),
-		busyByStream: make(map[string]*helperSlot, maxSlots),
+		idleList:     make([]*helperSlot, 0, cfg.PoolSize),
+		busyByStream: make(map[string]*helperSlot, cfg.PoolSize),
 		idleWake:     make(chan struct{}),
 		allHelpers:   make(map[*warmHelper]struct{}, cfg.PoolSize),
 		poolCtx:      poolCtx,
@@ -316,33 +304,7 @@ func New(cfg Config) *Pool {
 }
 
 func (p *Pool) maxSlots() int {
-	return p.cfg.PoolSize * p.cfg.SessionsPerHelper
-}
-
-// ShardSlots splits a target total concurrency slot count across resident
-// helper processes with up to maxSessionsPerHelper concurrent sessions each.
-// When maxSessionsPerHelper <= 0, it defaults to DefaultSessionsPerHelper (1),
-// isolating each session in its own OS process fault domain. Explicit values
-// in [1, MaxSessionsPerHelper] remain supported (e.g. ShardSlots(8, 4) -> (2, 4)).
-func ShardSlots(totalSlots, maxSessionsPerHelper int) (processes, sessionsPerHelper int) {
-	if totalSlots <= 0 {
-		totalSlots = DefaultPoolSize
-	}
-	if maxSessionsPerHelper <= 0 {
-		maxSessionsPerHelper = DefaultSessionsPerHelper
-	}
-	if maxSessionsPerHelper > MaxSessionsPerHelper {
-		maxSessionsPerHelper = MaxSessionsPerHelper
-	}
-	if totalSlots <= maxSessionsPerHelper {
-		return 1, totalSlots
-	}
-	processes = (totalSlots + maxSessionsPerHelper - 1) / maxSessionsPerHelper
-	sessionsPerHelper = (totalSlots + processes - 1) / processes
-	if sessionsPerHelper > MaxSessionsPerHelper {
-		sessionsPerHelper = MaxSessionsPerHelper
-	}
-	return processes, sessionsPerHelper
+	return p.cfg.PoolSize
 }
 
 // SetWarmupResult records shader warmup statistics reported by WarmupGPUCaches.
@@ -398,13 +360,12 @@ func (p *Pool) Stats() Stats {
 	warmReady := len(p.idleList)
 	p.idleMu.Unlock()
 	return Stats{
-		Enabled:           p.cfg.HelperBin != "",
-		Lane:              p.cfg.Lane,
-		PoolSize:          p.maxSlots(),
-		HelperProcesses:   helperProcs,
-		SessionsPerHelper: p.cfg.SessionsPerHelper,
-		WarmReady:         warmReady,
-		Busy:              int(p.busy.Load()),
+		Enabled:         p.cfg.HelperBin != "",
+		Lane:            p.cfg.Lane,
+		PoolSize:        p.maxSlots(),
+		HelperProcesses: helperProcs,
+		WarmReady:       warmReady,
+		Busy:            int(p.busy.Load()),
 		JobsServed:        p.jobsServed.Load(),
 		FallbackJobs:      p.fallbackJobs.Load(),
 		FastCancels:       p.fastCancels.Load(),
@@ -1628,7 +1589,7 @@ func (p *Pool) tryStartDemandSpawn() {
 		return
 	}
 	waiting := int(p.waiting.Load())
-	if waiting <= 0 || p.spawning*p.cfg.SessionsPerHelper >= waiting {
+	if waiting <= 0 || p.spawning >= waiting {
 		p.mu.Unlock()
 		return
 	}
@@ -1809,26 +1770,16 @@ func (p *Pool) addHelper(h *warmHelper, decSpawning bool) bool {
 	p.allHelpers[h] = struct{}{}
 	p.mu.Unlock()
 
-	sessions := h.maxSessions
-	if sessions <= 0 {
-		sessions = 1
-	}
-	if sessions > p.cfg.SessionsPerHelper {
-		sessions = p.cfg.SessionsPerHelper
-	}
-
 	p.idleMu.Lock()
-	added := 0
-	for i := 0; i < sessions && len(p.idleList) < p.maxSlots(); i++ {
+	added := false
+	if len(p.idleList) < p.maxSlots() {
 		p.idleList = append(p.idleList, &helperSlot{helper: h})
-		added++
-	}
-	if added > 0 {
 		p.notifyIdleLocked()
+		added = true
 	}
 	p.idleMu.Unlock()
 
-	if added == 0 {
+	if !added {
 		p.unregisterHelper(h)
 		return false
 	}
@@ -1889,17 +1840,16 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 	}()
 
 	h := &warmHelper{
-		cmd:         cmd,
-		procCancel:  procCancel,
-		conn:        parentConn,
-		stderr:      stderrBuf,
-		readyCh:     make(chan helperReadResult, 1),
-		pending:     make(map[uint64]chan helperReadResult, p.cfg.SessionsPerHelper),
-		stopRead:    make(chan struct{}),
-		waitDone:    make(chan struct{}),
-		pid:         cmd.Process.Pid,
-		maxSessions: 1,
-		lastUsedAt:  time.Now(),
+		cmd:        cmd,
+		procCancel: procCancel,
+		conn:       parentConn,
+		stderr:     stderrBuf,
+		readyCh:    make(chan helperReadResult, 1),
+		pending:    make(map[uint64]chan helperReadResult, 1),
+		stopRead:   make(chan struct{}),
+		waitDone:   make(chan struct{}),
+		pid:        cmd.Process.Pid,
+		lastUsedAt: time.Now(),
 	}
 
 	var readWG sync.WaitGroup
@@ -1928,7 +1878,7 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		HWDevice:                p.cfg.Hardware.DevicePath,
 		CacheDir:                xdgCacheDir,
 		VAAPIVulkanReverseHWMap: p.cfg.Hardware.Filters.VAAPIVulkanReverseHWMap,
-		MaxConcurrentJobs:       p.cfg.SessionsPerHelper,
+		MaxConcurrentJobs:       1,
 	}
 	if err := h.conn.Send(hello); err != nil {
 		h.kill()
@@ -1957,14 +1907,6 @@ func (p *Pool) spawnHelper(ctx context.Context) (*warmHelper, error) {
 		if ready.PID > 0 {
 			h.pid = ready.PID
 		}
-		negotiated := ready.MaxConcurrentJobs
-		if negotiated <= 0 {
-			negotiated = 1
-		}
-		if negotiated > p.cfg.SessionsPerHelper {
-			negotiated = p.cfg.SessionsPerHelper
-		}
-		h.maxSessions = negotiated
 		return h, nil
 
 	case <-timer.C:

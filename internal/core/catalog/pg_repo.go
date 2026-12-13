@@ -1148,7 +1148,7 @@ func (r *PGRepository) QueryHomeFallback(
 
 	const latestVersionHydrateSQL = `
 		SELECT
-			(SELECT COALESCE(MAX(search_seq), 0)::bigint FROM catalog_items) AS cur_ver,
+			(SELECT COALESCE(MAX(seq), 0)::bigint FROM search_outbox) AS cur_ver,
 			uis.item_id,
 			uis.watched,
 			uis.position_ms,
@@ -1159,7 +1159,7 @@ func (r *PGRepository) QueryHomeFallback(
 		LEFT JOIN user_item_state uis ON uis.user_id = $1 AND uis.item_id = ANY($2::bigint[])`
 	const latestVersionAndSeriesSQL = `
 		SELECT
-			COALESCE((SELECT MAX(search_seq) FROM catalog_items), 0)::bigint,
+			COALESCE((SELECT MAX(seq) FROM search_outbox), 0)::bigint,
 			COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = ANY($1::bigint[]) AND kind = 'series'), 0)::int`
 
 	if useLatestFastPath {

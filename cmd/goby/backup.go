@@ -1538,32 +1538,6 @@ func restoreOneTableFromReaderTx(ctx context.Context, tx pgx.Tx, table string, r
 	if err := flushBatch(); err != nil {
 		return err
 	}
-
-	// Advance catalog_items_search_seq_seq immediately after restoring
-	// catalog_items so subsequent catalog_metadata insert triggers remain
-	// strictly monotonic.
-	if table == "catalog_items" {
-		if err := resetSearchSeqTx(ctx, tx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func resetSearchSeqTx(ctx context.Context, tx pgx.Tx) error {
-	var maxSeq *int64
-	if err := tx.QueryRow(ctx, `SELECT MAX(search_seq) FROM catalog_items`).Scan(&maxSeq); err != nil {
-		return fmt.Errorf("restore: query max search_seq: %w", err)
-	}
-	if maxSeq != nil && *maxSeq > 0 {
-		if _, err := tx.Exec(ctx, `SELECT setval('catalog_items_search_seq_seq', $1, true)`, *maxSeq); err != nil {
-			return fmt.Errorf("restore: setval catalog_items_search_seq_seq: %w", err)
-		}
-		return nil
-	}
-	if _, err := tx.Exec(ctx, `SELECT setval('catalog_items_search_seq_seq', 1, false)`); err != nil {
-		return fmt.Errorf("restore: reset catalog_items_search_seq_seq: %w", err)
-	}
 	return nil
 }
 
@@ -1591,7 +1565,7 @@ func resetAllSequencesTx(ctx context.Context, tx pgx.Tx) error {
 			}
 		}
 	}
-	return resetSearchSeqTx(ctx, tx)
+	return nil
 }
 
 func resetSearchIndexCursor(searchIndexDir string) (bool, error) {
