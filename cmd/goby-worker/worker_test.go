@@ -1682,8 +1682,11 @@ func TestFFmpegStreamExecutorAudioScheduleAlignment(t *testing.T) {
 		f0 := parseWorkerEmittedFragment(t, initSeg, frames[1].Payload)
 		f1 := parseWorkerEmittedFragment(t, initSeg, frames[2].Payload)
 		f2 := parseWorkerEmittedFragment(t, initSeg, frames[3].Payload)
-		if f0.Sequence != 1 || f1.Sequence != 2 || f2.Sequence != 3 {
-			t.Fatalf("real ffmpeg sequences = %d,%d,%d, want 1,2,3", f0.Sequence, f1.Sequence, f2.Sequence)
+		// Canonical per-segment mfhd.sequence_number stride is 64 (seg_index*64 + 1 + part_index).
+		const wantSeq0, wantSeq1, wantSeq2 uint32 = 1, 65, 129
+		if f0.Sequence != wantSeq0 || f1.Sequence != wantSeq1 || f2.Sequence != wantSeq2 {
+			t.Fatalf("real ffmpeg sequences = %d,%d,%d, want %d,%d,%d",
+				f0.Sequence, f1.Sequence, f2.Sequence, wantSeq0, wantSeq1, wantSeq2)
 		}
 		if f1.BaseDecodeTime != f0.BaseDecodeTime+f0.DurationUnits || f2.BaseDecodeTime != f1.BaseDecodeTime+f1.DurationUnits {
 			t.Fatalf("real ffmpeg non-monotonic tfdt: f0=(%d+%d) f1=(%d+%d) f2=(%d)",
