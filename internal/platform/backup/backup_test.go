@@ -176,6 +176,7 @@ func TestBackupTableCoverageMatchesBaselineSchema(t *testing.T) {
 		"search_outbox_state":     true,
 		"jobs":                    true,
 		"cluster_events":          true,
+		"cluster_events_state":    true,
 		"cluster_nodes":           true,
 		"compute_workers":         true,
 	}

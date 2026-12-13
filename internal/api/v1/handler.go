@@ -362,6 +362,9 @@ func writeCatalogError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, "forbidden", "access denied")
 	case errors.Is(err, catalog.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
+	case errors.Is(err, catalog.ErrSearchUnavailable):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "search_unavailable", "catalog search index warming up")
 	default:
 		writeError(w, http.StatusInternalServerError, "internal_error", "catalog query failed")
 	}

@@ -65,13 +65,42 @@ type EpochResetPayload struct {
 	ToSeq   int64  `json:"to_seq"`
 }
 
+// Watermark identifies a monotonic position in a durable state stream.
+// PGBus uses composite PostgreSQL MVCC (TxID, Seq) strictly behind
+// pg_snapshot_xmin(pg_current_snapshot()); NATSBus uses Seq (with TxID == 0).
+type Watermark struct {
+	TxID uint64 `json:"txid,omitempty"`
+	Seq  int64  `json:"seq,omitempty"`
+}
+
+// IsZero reports whether the watermark is at the initial empty position.
+func (w Watermark) IsZero() bool {
+	return w.TxID == 0 && w.Seq == 0
+}
+
+// After reports whether w strictly follows other in composite (TxID, Seq) order.
+func (w Watermark) After(other Watermark) bool {
+	return w.TxID > other.TxID || (w.TxID == other.TxID && w.Seq > other.Seq)
+}
+
+// Behind reports whether w strictly precedes other in composite (TxID, Seq) order.
+func (w Watermark) Behind(other Watermark) bool {
+	return w.TxID < other.TxID || (w.TxID == other.TxID && w.Seq < other.Seq)
+}
+
 // Event is a compact cross-node notification envelope.
 type Event struct {
+	TxID      uint64          `json:"txid,omitempty"`
 	Seq       int64           `json:"seq,omitempty"`
 	Topic     Topic           `json:"topic"`
 	NodeID    string          `json:"node_id,omitempty"`
 	Timestamp time.Time       `json:"ts"`
 	Payload   json.RawMessage `json:"payload,omitempty"`
+}
+
+// Watermark returns the event's composite (TxID, Seq) position.
+func (e Event) Watermark() Watermark {
+	return Watermark{TxID: e.TxID, Seq: e.Seq}
 }
 
 // Handler consumes events from a subscribed topic.
@@ -92,8 +121,8 @@ type Bus interface {
 // strictly after W0 with zero missed events.
 type StateStream interface {
 	Bus
-	CurrentWatermark(ctx context.Context) (int64, error)
-	StartFrom(ctx context.Context, watermark int64) error
+	CurrentWatermark(ctx context.Context) (Watermark, error)
+	StartFrom(ctx context.Context, watermark Watermark) error
 }
 
 // ErrClosed is returned when publishing to a closed bus.

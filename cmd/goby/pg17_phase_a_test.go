@@ -285,9 +285,9 @@ func TestPG17UnifiedCatalogOutboxProjectorE2E(t *testing.T) {
 	}
 
 	rtB := catalog.NewSearchRuntime(catalog.SearchRuntimeConfig{
-		NodeID:      "peer-node-b",
-		Backend:     "pg",
-		SearchStore: catRepo,
+		NodeID:              "peer-node-b",
+		DisableSearchClient: true,
+		SearchStore:         catRepo,
 		CatalogRepo: catRepo,
 		EventBus:    busB,
 		Catalog:     catSvcB,

@@ -1275,6 +1275,9 @@ func writeCatalogError(w http.ResponseWriter, err error) {
 		writeEmbyError(w, http.StatusNotFound, "item not found")
 	case errors.Is(err, catalog.ErrForbidden):
 		writeEmbyError(w, http.StatusForbidden, "access denied")
+	case errors.Is(err, catalog.ErrSearchUnavailable):
+		w.Header().Set("Retry-After", "1")
+		writeEmbyError(w, http.StatusServiceUnavailable, "catalog search index warming up")
 	default:
 		writeEmbyError(w, http.StatusInternalServerError, "catalog error")
 	}

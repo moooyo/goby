@@ -836,18 +836,18 @@ func TestLoadConfigBusBackends(t *testing.T) {
 
 type spyStateStream struct {
 	*bus.MemoryBus
-	watermark    int64
-	startedFrom  int64
+	watermark    bus.Watermark
+	startedFrom  bus.Watermark
 	startCalls   int
 	watermarkHit bool
 }
 
-func (s *spyStateStream) CurrentWatermark(_ context.Context) (int64, error) {
+func (s *spyStateStream) CurrentWatermark(_ context.Context) (bus.Watermark, error) {
 	s.watermarkHit = true
 	return s.watermark, nil
 }
 
-func (s *spyStateStream) StartFrom(_ context.Context, watermark int64) error {
+func (s *spyStateStream) StartFrom(_ context.Context, watermark bus.Watermark) error {
 	s.startCalls++
 	s.startedFrom = watermark
 	return nil
@@ -856,7 +856,7 @@ func (s *spyStateStream) StartFrom(_ context.Context, watermark int64) error {
 func TestNodeStartStagesGenericStateStreamWatermark(t *testing.T) {
 	spy := &spyStateStream{
 		MemoryBus: bus.NewMemoryBus("spy-node"),
-		watermark: 4242,
+		watermark: bus.Watermark{TxID: 99, Seq: 4242},
 	}
 	defer func() { _ = spy.Close() }()
 
@@ -874,9 +874,10 @@ func TestNodeStartStagesGenericStateStreamWatermark(t *testing.T) {
 	}
 	defer func() { _ = node.Close(context.Background()) }()
 
-	if !spy.watermarkHit || spy.startCalls != 1 || spy.startedFrom != 4242 {
-		t.Fatalf("StateStream staging mismatch: watermarkHit=%v startCalls=%d startedFrom=%d, want (true, 1, 4242)",
-			spy.watermarkHit, spy.startCalls, spy.startedFrom)
+	wantWM := bus.Watermark{TxID: 99, Seq: 4242}
+	if !spy.watermarkHit || spy.startCalls != 1 || spy.startedFrom != wantWM {
+		t.Fatalf("StateStream staging mismatch: watermarkHit=%v startCalls=%d startedFrom=%+v, want (true, 1, %+v)",
+			spy.watermarkHit, spy.startCalls, spy.startedFrom, wantWM)
 	}
 }
 

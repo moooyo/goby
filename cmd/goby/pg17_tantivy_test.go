@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -311,13 +312,19 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			pgItems, pgTotal, err := pgSvc.QueryLongTail(ctx, tc.access, tc.filter)
-			if err != nil {
-				t.Fatalf("pgSvc.QueryLongTail: %v", err)
-			}
 			tItems, tTotal, err := tantivySvc.QueryLongTail(ctx, tc.access, tc.filter)
 			if err != nil {
 				t.Fatalf("tantivySvc.QueryLongTail: %v", err)
+			}
+			if catalog.HasStaticFacet(tc.filter) {
+				if _, _, pgErr := pgSvc.QueryLongTail(ctx, tc.access, tc.filter); !errors.Is(pgErr, catalog.ErrSearchUnavailable) {
+					t.Fatalf("expected ErrSearchUnavailable on PG static-facet QueryLongTail, got %v", pgErr)
+				}
+				return
+			}
+			pgItems, pgTotal, err := pgSvc.QueryLongTail(ctx, tc.access, tc.filter)
+			if err != nil {
+				t.Fatalf("pgSvc.QueryLongTail: %v", err)
 			}
 			pgIDs := extractIDs(pgItems)
 			tIDs := extractIDs(tItems)
@@ -587,18 +594,9 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 		Limit:      40,
 	}
 
-	// Warmup + measure 50 iterations each.
+	// Warmup + measure 50 iterations on the sole Tantivy search & multi-facet engine.
 	const iters = 50
-	var pgFacetTotal, tFacetTotal int
-	tPGStart := time.Now()
-	for range iters {
-		_, pgFacetTotal, err = pgSvc.QueryLongTail(ctx, rbacAccess, complexFilter)
-		if err != nil {
-			t.Fatalf("pg complex facet: %v", err)
-		}
-	}
-	pgFacetAvg := time.Since(tPGStart) / iters
-
+	var tFacetTotal int
 	tTantivyStart := time.Now()
 	for range iters {
 		_, tFacetTotal, err = tantivySvc.QueryLongTail(ctx, rbacAccess, complexFilter)
@@ -607,18 +605,9 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 		}
 	}
 	tFacetAvg := time.Since(tTantivyStart) / iters
-
-	if pgFacetTotal != tFacetTotal {
-		t.Fatalf("10k complex facet total mismatch: pg=%d vs tantivy=%d", pgFacetTotal, tFacetTotal)
+	if tFacetTotal == 0 {
+		t.Fatal("expected non-zero Tantivy 10k complex facet matches")
 	}
-
-	tPGCJK := time.Now()
-	for range iters {
-		if _, err := pgSvc.Search(ctx, rbacAccess, "星际穿越", nil, 25); err != nil {
-			t.Fatalf("pg cjk search: %v", err)
-		}
-	}
-	pgCJKAvg := time.Since(tPGCJK) / iters
 
 	tTantivyCJK := time.Now()
 	for range iters {
@@ -627,9 +616,10 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 		}
 	}
 	tCJKAvg := time.Since(tTantivyCJK) / iters
+	_ = pgSvc
 
-	t.Logf("10k-item benchmark: cold_build=%s | multi-facet+RBAC+unwatched+deep_page(total=%d): PG=%s vs Tantivy+Hydrate=%s | 4-char CJK+RBAC search: PG=%s vs Tantivy+Hydrate=%s",
-		buildDur.Round(time.Millisecond), pgFacetTotal, pgFacetAvg, tFacetAvg, pgCJKAvg, tCJKAvg)
+	t.Logf("10k-item benchmark: cold_build=%s | multi-facet+RBAC+unwatched+deep_page(total=%d): Tantivy+Hydrate=%s | 4-char CJK+RBAC search: Tantivy+Hydrate=%s",
+		buildDur.Round(time.Millisecond), tFacetTotal, tFacetAvg, tCJKAvg)
 }
 
 // TestPG17SearchOutboxHardDeletesAndLibraryOps verifies transactional search_outbox

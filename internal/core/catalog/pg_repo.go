@@ -16,7 +16,6 @@ import (
 var (
 	_ Repository                       = (*PGRepository)(nil)
 	_ HomeFallbackRepository           = (*PGRepository)(nil)
-	_ SearchFallbackRepository         = (*PGRepository)(nil)
 	_ DrillDownFallbackRepository      = (*PGRepository)(nil)
 	_ AlbumDrillDownFallbackRepository = (*PGRepository)(nil)
 	_ BatchDetailRepository            = (*PGRepository)(nil)
@@ -796,13 +795,8 @@ func (r *PGRepository) loadItemSummaryRaw(ctx context.Context, userID, itemID in
 	return it, nil
 }
 
-func escapeILIKE(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	return r.Replace(s)
-}
-
 // normalizeBlockedTagsLower trims, lowercases, and deduplicates blocked tags so
-// SQL fallback filters match in-RAM allowsCompactItem (strings.EqualFold).
+// SQL filters match in-RAM allowsCompactItem (strings.EqualFold).
 func normalizeBlockedTagsLower(tags []string) []string {
 	if len(tags) == 0 {
 		return nil
@@ -821,13 +815,6 @@ func normalizeBlockedTagsLower(tags []string) []string {
 		out = append(out, t)
 	}
 	return out
-}
-
-// tagsMatchSQL builds a direct GIN-indexable SQL array-overlap predicate
-// against lowercased catalog_metadata.tags (no COALESCE wrapper) so PostgreSQL
-// hits catalog_metadata_tags_gin_idx.
-func tagsMatchSQL(tagsExpr, paramPlaceholder string) string {
-	return fmt.Sprintf("%s && %s::text[]", tagsExpr, paramPlaceholder)
 }
 
 // blockedTagsNotMatchSQL builds a GIN-indexable SQL predicate against lowercased

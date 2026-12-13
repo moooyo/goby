@@ -249,28 +249,28 @@ func (b *NATSBus) ensureStream(ctx context.Context) error {
 }
 
 // CurrentWatermark queries JetStream stream metadata and returns the current
-// highest stream sequence number (0 if the stream is empty).
-func (b *NATSBus) CurrentWatermark(ctx context.Context) (int64, error) {
+// highest stream sequence number (zero Watermark if the stream is empty).
+func (b *NATSBus) CurrentWatermark(ctx context.Context) (Watermark, error) {
 	if b.closed.Load() {
-		return 0, ErrClosed
+		return Watermark{}, ErrClosed
 	}
 	if b.stream == nil {
-		return 0, errors.New("bus/nats: stream not initialized")
+		return Watermark{}, errors.New("bus/nats: stream not initialized")
 	}
 	reqCtx, cancel := b.withRequestTimeout(ctx)
 	defer cancel()
 
 	info, err := b.stream.Info(reqCtx)
 	if err != nil {
-		return 0, fmt.Errorf("bus/nats: stream info %s: %w", b.cfg.Stream, err)
+		return Watermark{}, fmt.Errorf("bus/nats: stream info %s: %w", b.cfg.Stream, err)
 	}
-	return int64(info.State.LastSeq), nil
+	return Watermark{Seq: int64(info.State.LastSeq)}, nil
 }
 
 // StartFrom locks the initial JetStream consumption sequence strictly after
-// watermark (starting at OptStartSeq = watermark + 1) and starts an ordered
-// JetStream consumer.
-func (b *NATSBus) StartFrom(ctx context.Context, watermark int64) error {
+// watermark.Seq (starting at OptStartSeq = watermark.Seq + 1) and starts an
+// ordered JetStream consumer.
+func (b *NATSBus) StartFrom(ctx context.Context, watermark Watermark) error {
 	if b.closed.Load() {
 		return ErrClosed
 	}
@@ -279,8 +279,8 @@ func (b *NATSBus) StartFrom(ctx context.Context, watermark int64) error {
 		b.jsMu.Unlock()
 		return nil
 	}
-	if watermark > 0 {
-		b.lastStreamSeq = uint64(watermark)
+	if watermark.Seq > 0 {
+		b.lastStreamSeq = uint64(watermark.Seq)
 	}
 	b.consumingJS = true
 	b.jsMu.Unlock()

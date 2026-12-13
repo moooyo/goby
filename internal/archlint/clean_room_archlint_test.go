@@ -576,15 +576,19 @@ func TestOutboxWriteBoundaryAndZeroTriggersGuardrail(t *testing.T) {
 		})
 	})
 
-	// 3. Enforce single catalog change stream: TopicCatalogDelta is retired
-	//    and must never be re-introduced; catalog mutations flow strictly
-	//    through transactional search_outbox + ephemeral TopicCatalogWakeup.
+	// 3. Enforce single catalog change stream & single search engine:
+	//    TopicCatalogDelta and GOBY_SEARCH_BACKEND dual-engine toggle are retired.
 	walkProductionGoFiles(t, root, func(relPath string, fset *token.FileSet, file *ast.File) {
 		ast.Inspect(file, func(n ast.Node) bool {
-			ident, ok := n.(*ast.Ident)
-			if ok && ident.Name == "TopicCatalogDelta" {
+			if ident, ok := n.(*ast.Ident); ok && ident.Name == "TopicCatalogDelta" {
 				pos := fset.Position(ident.Pos())
 				t.Errorf("%s:%d references retired TopicCatalogDelta; catalog mutations must flow exclusively through search_outbox + TopicCatalogWakeup", relPath, pos.Line)
+			}
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				if s, err := strconv.Unquote(lit.Value); err == nil && s == "GOBY_SEARCH_BACKEND" {
+					pos := fset.Position(lit.Pos())
+					t.Errorf("%s:%d references retired GOBY_SEARCH_BACKEND; Tantivy is the sole production search & multi-facet engine", relPath, pos.Line)
+				}
 			}
 			return true
 		})

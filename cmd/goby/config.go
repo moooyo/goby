@@ -64,7 +64,6 @@ type Config struct {
 	BlobDir                string
 	SegCacheMaxMB          int
 	SegCacheSpillDir       string
-	SearchBackend          string
 	SearchBin              string
 	SearchIndexDir         string
 	HWBackend              string
@@ -281,7 +280,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		BlobDir:                p.str("GOBY_BLOB_DIR", ""),
 		SegCacheMaxMB:          p.posInt("GOBY_SEGCACHE_MAX_MB", defaultSegCacheMaxMB),
 		SegCacheSpillDir:       p.str("GOBY_SEGCACHE_SPILL_DIR", ""),
-		SearchBackend:          p.lower("GOBY_SEARCH_BACKEND", "tantivy"),
 		SearchBin:              p.str("GOBY_SEARCH_BIN", ""),
 		SearchIndexDir:         p.str("GOBY_SEARCH_INDEX_DIR", ""),
 		HWBackend:              p.lower("GOBY_HW_BACKEND", ""),
@@ -398,11 +396,6 @@ func (c Config) Validate() error {
 	case "", "debug", "info", "warn", "error":
 	default:
 		return fmt.Errorf("config: unsupported GOBY_LOG_LEVEL %q (must be debug|info|warn|error)", c.LogLevel)
-	}
-	switch strings.ToLower(strings.TrimSpace(c.SearchBackend)) {
-	case "", "pg", "tantivy":
-	default:
-		return fmt.Errorf("config: unsupported GOBY_SEARCH_BACKEND %q (must be pg|tantivy)", c.SearchBackend)
 	}
 	for _, f := range []struct{ env, val string }{
 		{"GOBY_NODE_ID", c.NodeID},

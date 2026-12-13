@@ -16,19 +16,19 @@ import (
 const defaultSearchStartTimeout = 15 * time.Second
 
 // SearchRuntimeConfig configures the unified catalog outbox projector and
-// optional Tantivy full-text search engine wiring.
+// embedded node-local Tantivy search & multi-facet engine.
 type SearchRuntimeConfig struct {
-	NodeID       string
-	Backend      string
-	BinPath      string
-	IndexDir     string
-	BlobDir      string
-	SearchStore  SearchStore
-	CatalogRepo  Repository
-	EventBus     bus.Bus
-	Catalog      *Service
-	OnProjection func(context.Context, CatalogProjectionBatch)
-	Logger       *slog.Logger
+	NodeID              string
+	DisableSearchClient bool // test-only: run cache/WS outbox projector without spawning goby-search
+	BinPath             string
+	IndexDir            string
+	BlobDir             string
+	SearchStore         SearchStore
+	CatalogRepo         Repository
+	EventBus            bus.Bus
+	Catalog             *Service
+	OnProjection        func(context.Context, CatalogProjectionBatch)
+	Logger              *slog.Logger
 }
 
 // SearchRuntime owns the unified search_outbox projector, optional Tantivy
@@ -84,7 +84,7 @@ func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 	rt.store = searchStore
 
 	var engine SearchEngine
-	if strings.EqualFold(strings.TrimSpace(cfg.Backend), "tantivy") {
+	if !cfg.DisableSearchClient {
 		indexDir := strings.TrimSpace(cfg.IndexDir)
 		if indexDir == "" && strings.TrimSpace(cfg.BlobDir) != "" {
 			indexDir = filepath.Join(filepath.Dir(cfg.BlobDir), "search-index")

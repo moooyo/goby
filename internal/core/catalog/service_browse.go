@@ -125,8 +125,10 @@ func (s *Service) GetItemSummary(ctx context.Context, access UserAccess, itemID 
 	return ItemSummary{}, ErrNotFound
 }
 
-// Search executes catalog search across authorized libraries, querying the
-// attached SearchEngine (Tantivy) when ready and falling back to Repository directly.
+// Search executes full-text catalog search across authorized libraries via the
+// attached node-local Tantivy SearchEngine. In-memory unit-test repositories
+// implementing SearchFallbackRepository remain supported; PostgreSQL production
+// deployments return ErrSearchUnavailable when Tantivy is not yet ready.
 func (s *Service) Search(ctx context.Context, access UserAccess, query string, kinds []ItemKind, limit int) ([]ItemSummary, error) {
 	if limit <= 0 {
 		limit = 25
@@ -151,16 +153,15 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 	if items, used, err := s.searchViaEngine(ctx, access, libIDs, query, kinds, limit); err == nil && used {
 		return items, nil
 	}
-	fbRepo, ok := s.repo.(SearchFallbackRepository)
-	if !ok {
-		return nil, nil
+	if fbRepo, ok := s.repo.(SearchFallbackRepository); ok {
+		items, err := fbRepo.QuerySearchFallback(ctx, access, libIDs, query, kinds, limit)
+		if err != nil {
+			return nil, err
+		}
+		s.overlayWriteThroughList(access.UserID, items)
+		return items, nil
 	}
-	items, err := fbRepo.QuerySearchFallback(ctx, access, libIDs, query, kinds, limit)
-	if err != nil {
-		return nil, err
-	}
-	s.overlayWriteThroughList(access.UserID, items)
-	return items, nil
+	return nil, ErrSearchUnavailable
 }
 
 // GetDetailStatic returns the cached, RBAC-checked static ItemDetail (metadata,
@@ -554,6 +555,22 @@ func (s *Service) SupportsLongTail() bool {
 	return false
 }
 
+// HasStaticFacet reports whether f carries any static multi-facet predicate
+// (genres, tags, entity, codec, resolution, year, or title prefix) that belongs
+// exclusively to Tantivy rather than PostgreSQL.
+func HasStaticFacet(f LongTailFilter) bool {
+	return len(f.Genres) > 0 ||
+		len(f.Tags) > 0 ||
+		f.EntityID != 0 ||
+		f.Codec != "" ||
+		f.MinHeight > 0 ||
+		f.MaxHeight > 0 ||
+		len(f.Years) > 0 ||
+		f.YearMin != nil ||
+		f.YearMax != nil ||
+		strings.TrimSpace(f.NameStartsWith) != ""
+}
+
 // isPureUserStateGridFilter reports whether filter is a pure user-state browse
 // (Watched / Favorite only, without static multi-facet predicates). Such queries
 // execute directly on PG17's indexed streaming semi/anti-joins instead of
@@ -562,16 +579,7 @@ func isPureUserStateGridFilter(f LongTailFilter) bool {
 	if f.Watched == nil && f.Favorite == nil {
 		return false
 	}
-	return len(f.Genres) == 0 &&
-		len(f.Tags) == 0 &&
-		f.EntityID == 0 &&
-		f.Codec == "" &&
-		f.MinHeight == 0 &&
-		f.MaxHeight == 0 &&
-		len(f.Years) == 0 &&
-		f.YearMin == nil &&
-		f.YearMax == nil &&
-		strings.TrimSpace(f.NameStartsWith) == ""
+	return !HasStaticFacet(f)
 }
 
 // QueryLongTail routes multi-facet queries directly to Repository (or Tantivy for

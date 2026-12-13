@@ -97,7 +97,7 @@ func TestPG17Wave1DualChannelBusAndAuthGen(t *testing.T) {
 	defer unsubLarge()
 
 	if err := subBus.StartFrom(ctx, w0); err != nil {
-		t.Fatalf("StartFrom(w0=%d): %v", w0, err)
+		t.Fatalf("StartFrom(w0=%+v): %v", w0, err)
 	}
 	select {
 	case n := <-gotLarge:

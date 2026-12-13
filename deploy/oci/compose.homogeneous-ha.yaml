@@ -97,7 +97,6 @@ services:
       GOBY_BLOB_DIR: /var/lib/goby/blobs
       GOBY_SEGCACHE_MAX_MB: ${GOBY_SEGCACHE_MAX_MB:-256}
       GOBY_SEGCACHE_SPILL_DIR: ${GOBY_SEGCACHE_SPILL_DIR:-/var/cache/goby/segcache}
-      GOBY_SEARCH_BACKEND: ${GOBY_SEARCH_BACKEND:-tantivy}
       GOBY_SEARCH_INDEX_DIR: ${GOBY_SEARCH_INDEX_DIR:-/var/lib/goby/search-index}
       GOBY_HW_BACKEND: ${GOBY_HW_BACKEND:-software}
       GOBY_HW_DEVICE: ${GOBY_HW_DEVICE:-}

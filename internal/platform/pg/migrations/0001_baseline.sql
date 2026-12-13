@@ -556,6 +556,7 @@ CREATE INDEX IF NOT EXISTS jobs_updated_idx
 
 CREATE TABLE IF NOT EXISTS cluster_events (
     seq        BIGSERIAL PRIMARY KEY,
+    txid       xid8 NOT NULL DEFAULT pg_current_xact_id(),
     topic      TEXT NOT NULL,
     node_id    TEXT NOT NULL DEFAULT '',
     payload    JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -564,6 +565,17 @@ CREATE TABLE IF NOT EXISTS cluster_events (
 
 CREATE INDEX IF NOT EXISTS cluster_events_created_idx
     ON cluster_events (created_at);
+
+CREATE INDEX IF NOT EXISTS cluster_events_txid_seq_idx
+    ON cluster_events (txid, seq);
+
+CREATE TABLE IF NOT EXISTS cluster_events_state (
+    id          SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    pruned_txid xid8 NOT NULL DEFAULT '0'::xid8,
+    pruned_seq  BIGINT NOT NULL DEFAULT 0,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO cluster_events_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS cluster_nodes (
     node_id           TEXT PRIMARY KEY,

@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-
-	"github.com/moooyo/goby/internal/kernel/textfold"
 )
 
 // QueryLibraryFallback serves single-library browse queries directly from normalized
@@ -150,12 +148,17 @@ func buildLibraryFallbackQuery(
 	return selectSQL, args
 }
 
-// QueryLongTail executes arbitrary multi-facet queries (genre, tags, person/entity,
-// release year range, video codec/resolution, watched/favorite state) directly
-// against PostgreSQL 17 indexes using a single MVCC-consistent CTE query.
+// QueryLongTail executes unfiltered library browse and pure user-state
+// (Watched / Favorite) grids directly against PostgreSQL 17 indexes. All static
+// multi-facet queries (genres, tags, entity, year, codec, resolution, prefix)
+// are served exclusively by Tantivy and return ErrSearchUnavailable if Tantivy
+// is not ready.
 func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error) {
 	if err := r.ensurePool(); err != nil {
 		return nil, 0, err
+	}
+	if HasStaticFacet(filter) {
+		return nil, 0, ErrSearchUnavailable
 	}
 	selectSQL, args, ok := buildLongTailQuery(access, filter)
 	if !ok {
@@ -301,94 +304,49 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		kindCondForCount = fmt.Sprintf("kind = ANY(%s)", kindArg)
 	}
 	hasAccessFilter := access.MaxParentalRating != nil || len(normalizeBlockedTagsLower(access.BlockedTags)) > 0
-	normGenres := normalizeBlockedTagsLower(filter.Genres)
-	normTags := normalizeBlockedTagsLower(filter.Tags)
-	hasComplexFacet := len(normTags) > 0 ||
-		filter.EntityID != 0 ||
-		filter.YearMin != nil ||
-		filter.YearMax != nil ||
-		strings.TrimSpace(filter.NameStartsWith) != "" ||
-		filter.Codec != "" ||
-		filter.MinHeight > 0 ||
-		filter.MaxHeight > 0 ||
-		filter.Favorite != nil
 
-	// Hot-facet fast path when no per-user access filter or complex multi-facet
-	// predicate restricts the query (multi-facet browsing runs in Tantivy).
-	if !hasAccessFilter && !hasComplexFacet {
-		// Unwatched / Watched grid (e.g. IsPlayed=false or IsPlayed=true):
-		// For unwatched: O(1) library_item_counts minus user's watched count
-		// (via user_item_state_watched_idx) + streaming NOT EXISTS anti-join
-		// stopping immediately at LIMIT + OFFSET instead of sorting 50k rows.
-		// For watched: drive directly from user_item_state_watched_idx instead
-		// of scanning the full library.
-		if filter.Watched != nil && len(normGenres) == 0 && len(filter.Years) == 0 && access.UserID > 0 {
-			limitArg := addArg(filter.Limit)
-			offsetArg := addArg(filter.Offset)
-			orderSQL := buildOrderByClause(filter.SortBy, filter.Desc)
-			baseWhere := strings.Join(conds, " AND ")
+	// Pure Watched / Unwatched fast path without per-user parental/tag filters:
+	// Unwatched subtracts user's watched count from O(1) library_item_counts and
+	// streams a NOT EXISTS anti-join stopping at LIMIT + OFFSET.
+	// Watched drives directly from user_item_state_watched_idx + user_container_state.
+	if !hasAccessFilter && filter.Watched != nil && filter.Favorite == nil && access.UserID > 0 {
+		limitArg := addArg(filter.Limit)
+		offsetArg := addArg(filter.Offset)
+		orderSQL := buildOrderByClause(filter.SortBy, filter.Desc)
+		baseWhere := strings.Join(conds, " AND ")
 
-			if !*filter.Watched {
-				var countPreds []string
-				if libCondForCount != "" {
-					countPreds = append(countPreds, libCondForCount)
-				}
-				if kindCondForCount != "" {
-					countPreds = append(countPreds, kindCondForCount)
-				}
-				var totalLibExpr string
-				if len(allowedLibs) == 1 && len(filter.Kinds) == 1 {
-					totalLibExpr = fmt.Sprintf(`COALESCE((SELECT item_count FROM library_item_counts WHERE %s), 0)::int`, strings.Join(countPreds, " AND "))
-				} else if len(countPreds) > 0 {
-					totalLibExpr = fmt.Sprintf(`COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE %s), 0)::int`, strings.Join(countPreds, " AND "))
-				} else {
-					totalLibExpr = `COALESCE((SELECT SUM(item_count) FROM library_item_counts), 0)::int`
-				}
-				selectSQL := fmt.Sprintf(`
-					WITH counted AS (
-						SELECT GREATEST(
-							0,
-							%s - (
-								SELECT COUNT(*)::int
-								FROM (%s) w
-							)
-						)::int AS total_count
-					),
-					page_ids AS (
-						SELECT ci.id
-						FROM catalog_items ci
-						WHERE %s
-						  AND NOT %s
-						  AND NOT %s
-						ORDER BY %s
-						LIMIT %s OFFSET %s
-					),
-					page AS (
-						SELECT id, ROW_NUMBER() OVER () AS rn
-						FROM page_ids
-					),
-					%s
-					%s`,
-					totalLibExpr, buildUserWatchedItemIDsUnionSQL(userArg, baseWhere),
-					baseWhere, buildDirectWatchedExistsSQL(userArg), buildContainerWatchedExistsSQL(userArg),
-					orderSQL, limitArg, offsetArg,
-					pageDurationsCTE,
-					buildCountedPageWithUserTail(userArg, true),
-				)
-				return selectSQL, args, true
+		if !*filter.Watched {
+			var countPreds []string
+			if libCondForCount != "" {
+				countPreds = append(countPreds, libCondForCount)
 			}
-
+			if kindCondForCount != "" {
+				countPreds = append(countPreds, kindCondForCount)
+			}
+			var totalLibExpr string
+			if len(allowedLibs) == 1 && len(filter.Kinds) == 1 {
+				totalLibExpr = fmt.Sprintf(`COALESCE((SELECT item_count FROM library_item_counts WHERE %s), 0)::int`, strings.Join(countPreds, " AND "))
+			} else if len(countPreds) > 0 {
+				totalLibExpr = fmt.Sprintf(`COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE %s), 0)::int`, strings.Join(countPreds, " AND "))
+			} else {
+				totalLibExpr = `COALESCE((SELECT SUM(item_count) FROM library_item_counts), 0)::int`
+			}
 			selectSQL := fmt.Sprintf(`
-				WITH watched_ids AS (%s),
-				matched AS (
-					SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
-					FROM watched_ids w
-					JOIN catalog_items ci ON ci.id = w.item_id
+				WITH counted AS (
+					SELECT GREATEST(
+						0,
+						%s - (
+							SELECT COUNT(*)::int
+							FROM (%s) w
+						)
+					)::int AS total_count
 				),
-				counted AS (SELECT COUNT(*)::int AS total_count FROM matched),
 				page_ids AS (
 					SELECT ci.id
-					FROM matched ci
+					FROM catalog_items ci
+					WHERE %s
+					  AND NOT %s
+					  AND NOT %s
 					ORDER BY %s
 					LIMIT %s OFFSET %s
 				),
@@ -398,105 +356,59 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 				),
 				%s
 				%s`,
-				buildUserWatchedItemIDsUnionSQL(userArg, baseWhere),
-				orderSQL, limitArg, offsetArg, pageDurationsCTE,
+				totalLibExpr, buildUserWatchedItemIDsUnionSQL(userArg, baseWhere),
+				baseWhere, buildDirectWatchedExistsSQL(userArg), buildContainerWatchedExistsSQL(userArg),
+				orderSQL, limitArg, offsetArg,
+				pageDurationsCTE,
 				buildCountedPageWithUserTail(userArg, true),
 			)
 			return selectSQL, args, true
 		}
+
+		selectSQL := fmt.Sprintf(`
+			WITH watched_ids AS (%s),
+			matched AS (
+				SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
+				FROM watched_ids w
+				JOIN catalog_items ci ON ci.id = w.item_id
+			),
+			counted AS (SELECT COUNT(*)::int AS total_count FROM matched),
+			page_ids AS (
+				SELECT ci.id
+				FROM matched ci
+				ORDER BY %s
+				LIMIT %s OFFSET %s
+			),
+			page AS (
+				SELECT id, ROW_NUMBER() OVER () AS rn
+				FROM page_ids
+			),
+			%s
+			%s`,
+			buildUserWatchedItemIDsUnionSQL(userArg, baseWhere),
+			orderSQL, limitArg, offsetArg, pageDurationsCTE,
+			buildCountedPageWithUserTail(userArg, true),
+		)
+		return selectSQL, args, true
 	}
 
-	hasFacetOrAccessFilter := false
+	hasFilter := false
 	if access.MaxParentalRating != nil {
-		hasFacetOrAccessFilter = true
+		hasFilter = true
 		p := addArg(*access.MaxParentalRating)
 		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
 	}
 
-	needMetaJoin := false
-	requireMetaRow := false
+	var matchedJoins []string
 	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
-		hasFacetOrAccessFilter = true
-		needMetaJoin = true
+		hasFilter = true
+		matchedJoins = append(matchedJoins, "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id")
 		p := addArg(blockedTags)
 		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", p))
 	}
-	if len(normGenres) > 0 {
-		hasFacetOrAccessFilter = true
-		needMetaJoin = true
-		requireMetaRow = true
-		p := addArg(normGenres)
-		conds = append(conds, fmt.Sprintf("cm.genres && %s::text[]", p))
-	}
-	if len(normTags) > 0 {
-		hasFacetOrAccessFilter = true
-		needMetaJoin = true
-		requireMetaRow = true
-		p := addArg(normTags)
-		conds = append(conds, tagsMatchSQL("cm.tags", p))
-	}
-	if filter.EntityID != 0 {
-		hasFacetOrAccessFilter = true
-		conds = append(conds, fmt.Sprintf(
-			"EXISTS (SELECT 1 FROM item_entities ie WHERE ie.item_id = ci.id AND ie.entity_id = %s)",
-			addArg(filter.EntityID),
-		))
-	}
-	if filter.YearMin != nil {
-		hasFacetOrAccessFilter = true
-		conds = append(conds, fmt.Sprintf("ci.release_year >= %s", addArg(*filter.YearMin)))
-	}
-	if filter.YearMax != nil {
-		hasFacetOrAccessFilter = true
-		conds = append(conds, fmt.Sprintf("ci.release_year <= %s", addArg(*filter.YearMax)))
-	}
-	if len(filter.Years) > 0 {
-		hasFacetOrAccessFilter = true
-		conds = append(conds, fmt.Sprintf("ci.release_year = ANY(%s::smallint[])", addArg(filter.Years)))
-	}
-	if prefix := strings.TrimSpace(filter.NameStartsWith); prefix != "" {
-		hasFacetOrAccessFilter = true
-		if prefix == "#" {
-			conds = append(conds, `COALESCE(NULLIF(btrim(ci.sort_title), ''), btrim(ci.title)) ~ '^[^[:alpha:]]'`)
-		} else {
-			p := addArg(escapeILIKE(prefix) + "%")
-			conds = append(conds, fmt.Sprintf(`(ci.title ILIKE %s ESCAPE '\' OR ci.sort_title ILIKE %s ESCAPE '\')`, p, p))
-		}
-	}
-	if filter.Codec != "" || filter.MinHeight > 0 || filter.MaxHeight > 0 {
-		hasFacetOrAccessFilter = true
-		var streamConds []string
-		streamConds = append(streamConds, "ms.kind = 'video'")
-		if filter.Codec != "" {
-			streamConds = append(streamConds, fmt.Sprintf("lower(ms.codec) = lower(%s)", addArg(filter.Codec)))
-		}
-		if filter.MinHeight > 0 {
-			streamConds = append(streamConds, fmt.Sprintf("ms.height >= %s", addArg(filter.MinHeight)))
-		}
-		if filter.MaxHeight > 0 {
-			streamConds = append(streamConds, fmt.Sprintf("ms.height <= %s", addArg(filter.MaxHeight)))
-		}
-		conds = append(conds, fmt.Sprintf(`EXISTS (
-			SELECT 1
-			FROM (
-				SELECT ps.asset_id
-				FROM media_versions mv
-				JOIN playable_segments ps ON ps.version_id = mv.id
-				WHERE mv.item_id = ci.id
-				UNION ALL
-				SELECT ma.id AS asset_id
-				FROM media_versions mv
-				JOIN media_assets ma ON ma.version_id = mv.id
-				WHERE mv.item_id = ci.id
-			) va
-			JOIN media_assets ma ON ma.id = va.asset_id AND ma.status = 'active'
-			JOIN media_streams ms ON ms.asset_id = ma.id
-			WHERE %s
-		)`, strings.Join(streamConds, " AND ")))
-	}
 
 	if filter.Watched != nil {
-		hasFacetOrAccessFilter = true
+		hasFilter = true
 		if *filter.Watched {
 			conds = append(conds, fmt.Sprintf(
 				"(%s OR %s)",
@@ -512,7 +424,7 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		}
 	}
 	if filter.Favorite != nil {
-		hasFacetOrAccessFilter = true
+		hasFilter = true
 		if *filter.Favorite {
 			conds = append(conds, fmt.Sprintf(
 				"EXISTS (SELECT 1 FROM user_item_state uis WHERE uis.user_id = %s AND uis.item_id = ci.id AND uis.favorite)",
@@ -526,15 +438,6 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		}
 	}
 
-	var matchedJoins []string
-	if needMetaJoin {
-		if requireMetaRow {
-			matchedJoins = append(matchedJoins, "JOIN catalog_metadata cm ON cm.item_id = ci.id")
-		} else {
-			matchedJoins = append(matchedJoins, "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id")
-		}
-	}
-
 	whereSQL := "TRUE"
 	if len(conds) > 0 {
 		whereSQL = strings.Join(conds, " AND ")
@@ -544,11 +447,8 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 	offsetArg := addArg(filter.Offset)
 	orderSQL := buildOrderByClause(filter.SortBy, filter.Desc)
 
-	// Fast path when no facet or per-user access filter restricts the result set:
-	// read total_count in O(1) from trigger-maintained library_item_counts and query
-	// catalog_items directly inside page (avoiding a doubly-referenced matched CTE)
-	// so PostgreSQL 17 walks partial sort indexes and stops after LIMIT + OFFSET rows.
-	if !hasFacetOrAccessFilter {
+	// O(1) unfiltered browse fast path via library_item_counts + partial sort index.
+	if !hasFilter {
 		var countPreds []string
 		if libCondForCount != "" {
 			countPreds = append(countPreds, libCondForCount)
@@ -613,146 +513,6 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		strings.Join(matchedJoins, "\n\t\t\t"), whereSQL, orderSQL, limitArg, offsetArg, pageDurationsCTE,
 		buildCountedPageWithUserTail(userArg, access.UserID > 0))
 	return selectSQL, args, true
-}
-
-// QuerySearchFallback performs case-insensitive ILIKE search on title and original_title
-// across authorized libraryIDs directly against PostgreSQL 17 when CQRS shards are degraded
-// or unloaded, enforcing kinds, MaxParentalRating, BlockedTags, and user playstate hydration.
-func (r *PGRepository) QuerySearchFallback(
-	ctx context.Context,
-	access UserAccess,
-	libraryIDs []int64,
-	query string,
-	kinds []ItemKind,
-	limit int,
-) ([]ItemSummary, error) {
-	if err := r.ensurePool(); err != nil {
-		return nil, err
-	}
-	q := strings.TrimSpace(query)
-	if q == "" || limit <= 0 || len(libraryIDs) == 0 {
-		return nil, nil
-	}
-
-	allowedLibs := make([]int64, 0, len(libraryIDs))
-	for _, id := range libraryIDs {
-		if access.AllowsLibrary(id) {
-			allowedLibs = append(allowedLibs, id)
-		}
-	}
-	if len(allowedLibs) == 0 {
-		return nil, nil
-	}
-
-	selectSQL, args := buildSearchFallbackQuery(access, allowedLibs, q, kinds, limit)
-
-	rows, err := r.pool.Query(ctx, selectSQL, args...)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: search fallback: %w", err)
-	}
-	defer rows.Close()
-
-	var items []ItemSummary
-	for rows.Next() {
-		it, err := scanItemSummaryWithUserRow(rows)
-		if err != nil {
-			return nil, fmt.Errorf("catalog: scan search fallback item: %w", err)
-		}
-		items = append(items, it)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-func buildSearchFallbackQuery(
-	access UserAccess,
-	allowedLibs []int64,
-	query string,
-	kinds []ItemKind,
-	limit int,
-) (string, []any) {
-	var args []any
-	addArg := func(v any) string {
-		args = append(args, v)
-		return fmt.Sprintf("$%d", len(args))
-	}
-
-	userArg := addArg(access.UserID)
-	var libCond string
-	if len(allowedLibs) == 1 {
-		libCond = fmt.Sprintf("ci.library_id = %s", addArg(allowedLibs[0]))
-	} else {
-		libCond = fmt.Sprintf("ci.library_id = ANY(%s)", addArg(allowedLibs))
-	}
-
-	conds := []string{
-		libCond,
-		"ci.deleted_at IS NULL",
-	}
-	if kindStrs := normalizeItemKindStrings(kinds); len(kindStrs) > 0 {
-		conds = append(conds, fmt.Sprintf("ci.kind = ANY(%s::text[])", addArg(kindStrs)))
-	}
-	if access.MaxParentalRating != nil {
-		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", addArg(*access.MaxParentalRating)))
-	}
-	pageMetaJoin := ""
-	if blockedTags := normalizeBlockedTagsLower(access.BlockedTags); len(blockedTags) > 0 {
-		pageMetaJoin = "LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id"
-		conds = append(conds, blockedTagsNotMatchSQL("cm.tags", addArg(blockedTags)))
-	}
-
-	folded := textfold.NormalizeSearchText(query)
-	tokens := strings.Fields(folded)
-	if len(tokens) == 0 {
-		tokens = []string{strings.ToLower(strings.TrimSpace(query))}
-	}
-	for _, tok := range tokens {
-		tokArg := addArg("%" + escapeILIKE(tok) + "%")
-		conds = append(conds, fmt.Sprintf(
-			`(lower(ci.title) LIKE %s ESCAPE '\' OR lower(ci.original_title) LIKE %s ESCAPE '\')`,
-			tokArg, tokArg,
-		))
-	}
-
-	rankQuery := folded
-	if rankQuery == "" {
-		rankQuery = strings.ToLower(strings.TrimSpace(query))
-	}
-	lowerQueryArg := addArg(rankQuery)
-	limitArg := addArg(limit)
-
-	rankExpr := fmt.Sprintf(`CASE
-		WHEN starts_with(lt.t, %s) THEN CASE WHEN lt.t = %s THEN 0 ELSE 1 END
-		WHEN ci.original_title <> '' AND starts_with(lower(ci.original_title), %s) THEN CASE WHEN lower(ci.original_title) = %s THEN 0 ELSE 1 END
-		ELSE 2
-	END`, lowerQueryArg, lowerQueryArg, lowerQueryArg, lowerQueryArg)
-
-	tailSQL := buildPageItemWithUserTail(userArg, access.UserID > 0)
-	selectSQL := fmt.Sprintf(`
-		WITH page AS (
-			SELECT top.id, ROW_NUMBER() OVER () AS rn
-			FROM (
-				SELECT ci.id
-				FROM catalog_items ci
-				%s
-				CROSS JOIN LATERAL (SELECT lower(ci.title) AS t) lt
-				WHERE %s
-				ORDER BY
-					%s ASC,
-					lower(ci.sort_title) COLLATE "C" ASC,
-					ci.id ASC
-				LIMIT %s
-			) top
-		),
-		%s
-		%s`,
-		pageMetaJoin, strings.Join(conds, " AND "),
-		rankExpr, limitArg,
-		pageDurationsCTE, tailSQL,
-	)
-	return selectSQL, args
 }
 
 // QuerySeriesDrillDownFallback queries seasons of seriesID (when seasonID == 0) or

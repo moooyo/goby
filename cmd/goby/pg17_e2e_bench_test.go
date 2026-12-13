@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -1318,32 +1319,28 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 	idToDelete := insertItem("电影 星际迷航", "", "0-delete-me", "del-me")
 
 	repo := catalog.NewPGRepository(pool)
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), repo)
 	access := catalog.UserAccess{
 		UserID:           1,
 		AllowedLibraries: map[int64]struct{}{libAllowed: {}},
 	}
 
-	got, err := repo.QuerySearchFallback(ctx, access, []int64{libAllowed, libBlocked}, "星际", nil, 10)
-	if err != nil {
-		t.Fatalf("QuerySearchFallback('星际'): %v", err)
+	// Without Tantivy attached, full-text Search and static-facet QueryLongTail must fail-fast with ErrSearchUnavailable.
+	if _, err := catSvc.Search(ctx, access, "星际", nil, 10); !errors.Is(err, catalog.ErrSearchUnavailable) {
+		t.Fatalf("expected ErrSearchUnavailable for Search without Tantivy, got %v", err)
 	}
-	wantOrder := []int64{idExact, idPrefixOrig, idPrefix, idToDelete, idSubA, idSubZ}
-	if len(got) != len(wantOrder) {
-		t.Fatalf("QuerySearchFallback('星际') len=%d want=%d (items=%+v)", len(got), len(wantOrder), got)
-	}
-	for i, wantID := range wantOrder {
-		if got[i].ID != wantID {
-			t.Fatalf("QuerySearchFallback('星际')[%d].ID = %d (%q), want %d", i, got[i].ID, got[i].Title, wantID)
-		}
+	if _, _, err := catSvc.QueryLongTail(ctx, access, catalog.LongTailFilter{NameStartsWith: "星", Limit: 10}); !errors.Is(err, catalog.ErrSearchUnavailable) {
+		t.Fatalf("expected ErrSearchUnavailable for static-facet QueryLongTail without Tantivy, got %v", err)
 	}
 
-	// Traditional Chinese query "星際" folds to bigram "星际" and hits all 6 items.
-	gotTrad, err := repo.QuerySearchFallback(ctx, access, []int64{libAllowed, libBlocked}, "星際", nil, 10)
+	// Verify Tantivy search document export streams all 6 accessible CJK items cleanly.
+	docs, _, err := repo.FetchSearchDocsPage(ctx, libAllowed, 0, 50)
 	if err != nil {
-		t.Fatalf("QuerySearchFallback('星際'): %v", err)
+		t.Fatalf("FetchSearchDocsPage: %v", err)
 	}
-	if len(gotTrad) != len(wantOrder) {
-		t.Fatalf("QuerySearchFallback('星際') len=%d want=%d", len(gotTrad), len(wantOrder))
+	wantIDs := []int64{idSubZ, idSubA, idPrefixOrig, idPrefix, idExact, idToDelete}
+	if len(docs) != len(wantIDs) {
+		t.Fatalf("FetchSearchDocsPage len=%d want=%d", len(docs), len(wantIDs))
 	}
 
 	// Soft-delete idToDelete and verify search_outbox records a delete tombstone (op=2) for Tantivy sync.
@@ -1377,22 +1374,19 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 		t.Fatalf("expected search_outbox op=2 with seq > %d on soft-delete (got seq=%d op=%d)", seqBefore, seqAfter, opAfter)
 	}
 
-	// Rename idSubZ sort_title ahead of idSubA and verify posting table re-orders immediately.
+	// Rename idSubZ sort_title and verify FetchSearchDocsByItemIDs reflects the update and marks idToDelete missing.
 	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET sort_title = '0-renamed-first' WHERE id = $1`, idSubZ); err != nil {
 		t.Fatalf("rename sort_title: %v", err)
 	}
-	gotAfter, err := repo.QuerySearchFallback(ctx, access, []int64{libAllowed, libBlocked}, "星际", nil, 10)
+	updatedDocs, missingIDs, err := repo.FetchSearchDocsByItemIDs(ctx, []int64{idSubZ, idToDelete})
 	if err != nil {
-		t.Fatalf("QuerySearchFallback after update: %v", err)
+		t.Fatalf("FetchSearchDocsByItemIDs: %v", err)
 	}
-	wantAfter := []int64{idExact, idPrefixOrig, idPrefix, idSubZ, idSubA}
-	if len(gotAfter) != len(wantAfter) {
-		t.Fatalf("QuerySearchFallback after update len=%d want=%d", len(gotAfter), len(wantAfter))
+	if len(updatedDocs) != 1 || updatedDocs[0].ItemID != idSubZ || updatedDocs[0].SortTitle != "0-renamed-first" {
+		t.Fatalf("unexpected updatedDocs: %+v", updatedDocs)
 	}
-	for i, wantID := range wantAfter {
-		if gotAfter[i].ID != wantID {
-			t.Fatalf("QuerySearchFallback after update[%d].ID = %d (%q), want %d", i, gotAfter[i].ID, gotAfter[i].Title, wantID)
-		}
+	if len(missingIDs) != 1 || missingIDs[0] != idToDelete {
+		t.Fatalf("missingIDs = %v, want [%d]", missingIDs, idToDelete)
 	}
 }
 

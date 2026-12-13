@@ -177,7 +177,7 @@ func (n *Node) Start(ctx context.Context) error {
 
 	var (
 		stateStream bus.StateStream
-		watermark   int64
+		watermark   bus.Watermark
 	)
 	if ss, ok := n.eventBus.(bus.StateStream); ok {
 		stateStream = ss

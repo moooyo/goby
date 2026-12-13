@@ -288,7 +288,7 @@ func TestNATSBusClosedBehavior(t *testing.T) {
 	if _, err := nb.CurrentWatermark(ctx); !errors.Is(err, ErrClosed) {
 		t.Fatalf("CurrentWatermark after Close = %v, want ErrClosed", err)
 	}
-	if err := nb.StartFrom(ctx, 10); !errors.Is(err, ErrClosed) {
+	if err := nb.StartFrom(ctx, Watermark{Seq: 10}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("StartFrom after Close = %v, want ErrClosed", err)
 	}
 	if calls.Load() != 0 {

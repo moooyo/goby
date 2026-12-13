@@ -7,8 +7,9 @@ import (
 
 // Standard domain errors returned by the catalog package.
 var (
-	ErrNotFound  = errors.New("catalog: item not found")
-	ErrForbidden = errors.New("catalog: access denied")
+	ErrNotFound          = errors.New("catalog: item not found")
+	ErrForbidden         = errors.New("catalog: access denied")
+	ErrSearchUnavailable = errors.New("catalog: search engine unavailable")
 )
 
 // ItemKind identifies the canonical type of a catalog item.

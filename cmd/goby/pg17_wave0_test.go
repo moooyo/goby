@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -259,22 +260,26 @@ func TestPG17Wave0Hardening(t *testing.T) {
 		AllowedLibraries: map[int64]struct{}{libID: {}},
 		BlockedTags:      []string{"nsfw"}, // lowercase vs DB 'NSFW'
 	}
-	fbItems, err := catRepo.QuerySearchFallback(ctx, accessBlocked, []int64{libID}, "arrival", nil, 10)
+	fbItems, _, err := catRepo.QueryLibraryFallback(ctx, accessBlocked, libID, "", catalog.SortBySortTitle, false, 0, 10)
 	if err != nil {
-		t.Fatalf("QuerySearchFallback(blocked): %v", err)
+		t.Fatalf("QueryLibraryFallback(blocked): %v", err)
 	}
 	for _, it := range fbItems {
 		if it.ID == liveItemID {
-			t.Fatalf("BlockedTags case-insensitive SQL fallback failed: leaked item %d tagged NSFW", liveItemID)
+			t.Fatalf("BlockedTags case-insensitive SQL filter failed: leaked item %d tagged NSFW", liveItemID)
 		}
 	}
-	// Pushdown kinds=['series'] with limit=1 must return the series even when a movie matches too.
+	// Kind pushdown on QueryLibraryFallback returns only the series item.
 	accessOpen := catalog.UserAccess{UserID: user.ID, AllowedLibraries: map[int64]struct{}{libID: {}}}
-	seriesOnly, err := catRepo.QuerySearchFallback(ctx, accessOpen, []int64{libID}, "arrival", []catalog.ItemKind{catalog.KindSeries}, 1)
+	seriesOnly, _, err := catRepo.QueryLibraryFallback(ctx, accessOpen, libID, catalog.KindSeries, catalog.SortBySortTitle, false, 0, 1)
 	if err != nil {
-		t.Fatalf("QuerySearchFallback(kinds=series, limit=1): %v", err)
+		t.Fatalf("QueryLibraryFallback(kind=series, limit=1): %v", err)
 	}
 	if len(seriesOnly) != 1 || seriesOnly[0].ID != seriesID || seriesOnly[0].Kind != catalog.KindSeries {
-		t.Fatalf("QuerySearchFallback(kinds=series, limit=1) = %+v, want only series %d", seriesOnly, seriesID)
+		t.Fatalf("QueryLibraryFallback(kind=series, limit=1) = %+v, want only series %d", seriesOnly, seriesID)
+	}
+	// Static-facet QueryLongTail without Tantivy must return ErrSearchUnavailable.
+	if _, _, err := catRepo.QueryLongTail(ctx, accessOpen, catalog.LongTailFilter{Genres: []string{"Sci-Fi"}, Limit: 10}); !errors.Is(err, catalog.ErrSearchUnavailable) {
+		t.Fatalf("expected ErrSearchUnavailable for static-facet PG QueryLongTail, got %v", err)
 	}
 }

@@ -210,6 +210,18 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 			updated_at = now()`); err != nil {
 		return RestoreResult{}, fmt.Errorf("restore: reset search_outbox_state: %w", err)
 	}
+	if _, err := tx.Exec(ctx, `TRUNCATE TABLE cluster_events RESTART IDENTITY`); err != nil {
+		return RestoreResult{}, fmt.Errorf("restore: clear cluster_events: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO cluster_events_state (id, pruned_txid, pruned_seq, updated_at)
+		VALUES (1, '0'::xid8, 0, now())
+		ON CONFLICT (id) DO UPDATE SET
+			pruned_txid = '0'::xid8,
+			pruned_seq = 0,
+			updated_at = now()`); err != nil {
+		return RestoreResult{}, fmt.Errorf("restore: reset cluster_events_state: %w", err)
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return RestoreResult{}, fmt.Errorf("restore: commit transaction: %w", err)
