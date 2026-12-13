@@ -7,6 +7,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/moooyo/goby/internal/platform/backup"
 )
 
 const (
@@ -18,9 +20,9 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "backup":
-			os.Exit(runBackupCLI(os.Args[2:]))
+			os.Exit(backup.RunBackupCLI(os.Args[2:]))
 		case "restore":
-			os.Exit(runRestoreCLI(os.Args[2:]))
+			os.Exit(backup.RunRestoreCLI(os.Args[2:]))
 		}
 	}
 

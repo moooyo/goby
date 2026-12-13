@@ -1,4 +1,4 @@
-package main
+package backup
 
 import (
 	"archive/tar"
@@ -19,9 +19,37 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
+
+func requirePG17TestURL(t *testing.T) string {
+	t.Helper()
+	u := strings.TrimSpace(os.Getenv("GOBY_PG17_TEST_URL"))
+	if u == "" {
+		t.Skip("set GOBY_PG17_TEST_URL to run real PostgreSQL 17 integration tests")
+	}
+	return u
+}
+
+func resetCleanRoomDB(t *testing.T, ctx context.Context, dbURL string) *pgxpool.Pool {
+	t.Helper()
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"); err != nil {
+		pool.Close()
+		t.Fatalf("reset schema: %v", err)
+	}
+	if err := pg.Migrate(ctx, pool); err != nil {
+		pool.Close()
+		t.Fatalf("pg.Migrate: %v", err)
+	}
+	return pool
+}
 
 type tarSpecEntry struct {
 	Name     string
@@ -558,17 +586,17 @@ func TestBackupRestoreCLIValidation(t *testing.T) {
 	t.Setenv("GOBY_DATABASE_URL", "")
 	t.Setenv("GOBY_DATABASE_DIRECT_URL", "")
 
-	if code := runBackupCLI(nil); code != 1 {
-		t.Fatalf("runBackupCLI(nil) = %d, want 1", code)
+	if code := RunBackupCLI(nil); code != 1 {
+		t.Fatalf("RunBackupCLI(nil) = %d, want 1", code)
 	}
-	if code := runBackupCLI([]string{"--out", filepath.Join(t.TempDir(), "b.tar.gz")}); code != 1 {
-		t.Fatalf("runBackupCLI(no db url) = %d, want 1", code)
+	if code := RunBackupCLI([]string{"--out", filepath.Join(t.TempDir(), "b.tar.gz")}); code != 1 {
+		t.Fatalf("RunBackupCLI(no db url) = %d, want 1", code)
 	}
-	if code := runRestoreCLI(nil); code != 1 {
-		t.Fatalf("runRestoreCLI(nil) = %d, want 1", code)
+	if code := RunRestoreCLI(nil); code != 1 {
+		t.Fatalf("RunRestoreCLI(nil) = %d, want 1", code)
 	}
-	if code := runRestoreCLI([]string{"--in", filepath.Join(t.TempDir(), "b.tar.gz")}); code != 1 {
-		t.Fatalf("runRestoreCLI(no db url) = %d, want 1", code)
+	if code := RunRestoreCLI([]string{"--in", filepath.Join(t.TempDir(), "b.tar.gz")}); code != 1 {
+		t.Fatalf("RunRestoreCLI(no db url) = %d, want 1", code)
 	}
 }
 
@@ -586,9 +614,8 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 	defer pool.Close()
 
 	// Ensure optional security key rings table exists and has BYTEA rows.
-	keyStore := newPGSecurityKeyStore(pool)
-	if err := keyStore.EnsureSchema(ctx); err != nil {
-		t.Fatalf("EnsureSchema(goby_security_key_rings): %v", err)
+	if err := ensureSecurityKeyRingsSchema(ctx, pool); err != nil {
+		t.Fatalf("ensureSecurityKeyRingsSchema: %v", err)
 	}
 
 	srcBlobDir := t.TempDir()
@@ -847,14 +874,11 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 
 	activeKeyBytes := bytes.Repeat([]byte{0xab}, 32)
 	prevKeyBytes := bytes.Repeat([]byte{0xcd}, 32)
-	if err := keyStore.SaveKeyRing(ctx, PersistedKeyRing{
-		Kind:          "ticket",
-		ActiveEpoch:   2,
-		ActiveKey:     activeKeyBytes,
-		PreviousEpoch: 1,
-		PreviousKey:   prevKeyBytes,
-	}); err != nil {
-		t.Fatalf("SaveKeyRing: %v", err)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO goby_security_key_rings (kind, active_epoch, active_key, previous_epoch, previous_key, updated_at)
+		VALUES ('ticket', 2, $1, 1, $2, now())
+	`, activeKeyBytes, prevKeyBytes); err != nil {
+		t.Fatalf("insert goby_security_key_rings: %v", err)
 	}
 
 	// 1. Run consistent snapshot Backup.
@@ -963,12 +987,21 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("expected clean search_outbox after restore, got %d rows", gotOutboxCnt)
 	}
 
-	gotRing, ok, err := newPGSecurityKeyStore(pool).LoadKeyRing(ctx, "ticket")
-	if err != nil || !ok {
-		t.Fatalf("LoadKeyRing(ticket) = (%+v, %v, %v), want found", gotRing, ok, err)
+	var (
+		gotActiveEpoch int32
+		gotActiveKey   []byte
+		gotPrevEpoch   *int32
+		gotPrevKey     []byte
+	)
+	if err := pool.QueryRow(ctx, `
+		SELECT active_epoch, active_key, previous_epoch, previous_key
+		FROM goby_security_key_rings
+		WHERE kind = 'ticket'
+	`).Scan(&gotActiveEpoch, &gotActiveKey, &gotPrevEpoch, &gotPrevKey); err != nil {
+		t.Fatalf("query restored goby_security_key_rings: %v", err)
 	}
-	if gotRing.ActiveEpoch != 2 || !bytes.Equal(gotRing.ActiveKey, activeKeyBytes) || !bytes.Equal(gotRing.PreviousKey, prevKeyBytes) {
-		t.Fatalf("restored key ring mismatch: %+v", gotRing)
+	if gotActiveEpoch != 2 || !bytes.Equal(gotActiveKey, activeKeyBytes) || gotPrevEpoch == nil || *gotPrevEpoch != 1 || !bytes.Equal(gotPrevKey, prevKeyBytes) {
+		t.Fatalf("restored key ring mismatch: active_epoch=%d prev_epoch=%v", gotActiveEpoch, gotPrevEpoch)
 	}
 
 	// 6. Verify every live blob byte in dstBlobs matches original content.
@@ -1055,16 +1088,14 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 	if err := pg.Migrate(ctx, pool); err != nil {
 		t.Fatalf("pg.Migrate: %v", err)
 	}
-	freshKeyStore := newPGSecurityKeyStore(pool)
-	if err := freshKeyStore.EnsureSchema(ctx); err != nil {
-		t.Fatalf("EnsureSchema(goby_security_key_rings): %v", err)
+	if err := ensureSecurityKeyRingsSchema(ctx, pool); err != nil {
+		t.Fatalf("ensureSecurityKeyRingsSchema: %v", err)
 	}
-	if err := freshKeyStore.SaveKeyRing(ctx, PersistedKeyRing{
-		Kind:        "ticket",
-		ActiveEpoch: 1,
-		ActiveKey:   bytes.Repeat([]byte{0x11}, 32),
-	}); err != nil {
-		t.Fatalf("SaveKeyRing on fresh DB: %v", err)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO goby_security_key_rings (kind, active_epoch, active_key, updated_at)
+		VALUES ('ticket', 1, $1, now())
+	`, bytes.Repeat([]byte{0x11}, 32)); err != nil {
+		t.Fatalf("insert goby_security_key_rings on fresh DB: %v", err)
 	}
 	if _, err := Restore(ctx, pool, dstBlobs, RestoreOptions{
 		InPath: archivePath,
