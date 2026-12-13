@@ -24,6 +24,7 @@ const NAV_ITEMS: ReadonlyArray<{ id: AdminSection; label: string; hint: string }
   { id: 'users', label: 'Users & RBAC', hint: 'Policies & sessions' },
   { id: 'libraries', label: 'Libraries', hint: 'Distributed scan jobs' },
   { id: 'metadata', label: 'Metadata', hint: 'goby.meta.v1 & codecs' },
+  { id: 'diagnostics', label: 'Media Health', hint: 'Unmatched, probes & missing' },
   { id: 'playback', label: 'Active Playback', hint: 'Live streams & diagnostics' },
   { id: 'workers', label: 'Compute Workers', hint: 'Hardware fleet & drain' },
 ];

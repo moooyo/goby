@@ -1,0 +1,548 @@
+package adminapi_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	adminapi "github.com/moooyo/goby/internal/api/admin"
+	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/platform/bus"
+)
+
+type stubMediaDiagnosticsAdmin struct {
+	mu sync.Mutex
+
+	lastFilter       adminapi.MediaDiagnosticsFilter
+	queryReport      adminapi.MediaDiagnosticsReport
+	queryErr         error
+	reprobeAssetID   int64
+	reprobeAssetResp adminapi.ReprobeAssetResponse
+	reprobeAssetErr  error
+	reprobeLibID     int64
+	reprobeLibScope  string
+	reprobeLibLimit  int
+	reprobeLibResp   adminapi.ReprobeLibraryResponse
+	reprobeLibErr    error
+	rescrapeItemID   int64
+	rescrapeItemResp adminapi.RescrapeItemResponse
+	rescrapeItemErr  error
+}
+
+func (s *stubMediaDiagnosticsAdmin) QueryMediaDiagnostics(_ context.Context, filter adminapi.MediaDiagnosticsFilter) (adminapi.MediaDiagnosticsReport, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastFilter = filter
+	if s.queryErr != nil {
+		return adminapi.MediaDiagnosticsReport{}, s.queryErr
+	}
+	return s.queryReport, nil
+}
+
+func (s *stubMediaDiagnosticsAdmin) ReprobeAsset(_ context.Context, assetID int64) (adminapi.ReprobeAssetResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reprobeAssetID = assetID
+	if s.reprobeAssetErr != nil {
+		return adminapi.ReprobeAssetResponse{}, s.reprobeAssetErr
+	}
+	return s.reprobeAssetResp, nil
+}
+
+func (s *stubMediaDiagnosticsAdmin) ReprobeLibrary(_ context.Context, libraryID int64, scope string, limit int) (adminapi.ReprobeLibraryResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reprobeLibID = libraryID
+	s.reprobeLibScope = scope
+	s.reprobeLibLimit = limit
+	if s.reprobeLibErr != nil {
+		return adminapi.ReprobeLibraryResponse{}, s.reprobeLibErr
+	}
+	return s.reprobeLibResp, nil
+}
+
+func (s *stubMediaDiagnosticsAdmin) RescrapeItem(_ context.Context, itemID int64) (adminapi.RescrapeItemResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rescrapeItemID = itemID
+	if s.rescrapeItemErr != nil {
+		return adminapi.RescrapeItemResponse{}, s.rescrapeItemErr
+	}
+	return s.rescrapeItemResp, nil
+}
+
+type diagTestEnv struct {
+	routes     http.Handler
+	adminToken string
+	userToken  string
+	auditBuf   *bytes.Buffer
+	stub       *stubMediaDiagnosticsAdmin
+}
+
+func setupMediaDiagnosticsEnv(t *testing.T, diag adminapi.MediaDiagnosticsAdmin) *diagTestEnv {
+	t.Helper()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	evBus := bus.NewMemoryBus("diag-node-1")
+	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+		identity.WithBcryptCost(bcrypt.MinCost),
+		identity.WithClock(nowFn),
+	)
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	if _, err := idSvc.CreateUser(context.Background(), identity.CreateUserInput{
+		Username: "admin",
+		Password: "admin-password",
+		Role:     identity.RoleAdmin,
+	}); err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	if _, err := idSvc.CreateUser(context.Background(), identity.CreateUserInput{
+		Username: "viewer",
+		Password: "viewer-password",
+		Role:     identity.RoleUser,
+	}); err != nil {
+		t.Fatalf("create viewer: %v", err)
+	}
+
+	adminTok, _, err := idSvc.Authenticate(context.Background(), "admin", "admin-password", "AdminUI", "adm-1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("auth admin: %v", err)
+	}
+	userTok, _, err := idSvc.Authenticate(context.Background(), "viewer", "viewer-password", "Player", "dev-1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("auth viewer: %v", err)
+	}
+
+	var auditBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&auditBuf, nil))
+
+	h := adminapi.NewHandler(adminapi.Config{
+		NodeID:           "diag-node-1",
+		Logger:           logger,
+		Identity:         idSvc,
+		MediaDiagnostics: diag,
+		Now:              nowFn,
+	})
+
+	stub, _ := diag.(*stubMediaDiagnosticsAdmin)
+	return &diagTestEnv{
+		routes:     h.Routes(),
+		adminToken: adminTok,
+		userToken:  userTok,
+		auditBuf:   &auditBuf,
+		stub:       stub,
+	}
+}
+
+func doDiagReq(t *testing.T, routes http.Handler, method, target, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reqBody *bytes.Reader
+	if body != "" {
+		reqBody = bytes.NewReader([]byte(body))
+	} else {
+		reqBody = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, target, reqBody)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestMediaDiagnosticsAuthEnforcement(t *testing.T) {
+	env := setupMediaDiagnosticsEnv(t, &stubMediaDiagnosticsAdmin{})
+
+	endpoints := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/admin/v1/diagnostics/media"},
+		{http.MethodPost, "/admin/v1/assets/10/reprobe"},
+		{http.MethodPost, "/admin/v1/libraries/2/reprobe"},
+		{http.MethodPost, "/admin/v1/items/5/rescrape"},
+	}
+
+	for _, ep := range endpoints {
+		t.Run("unauthenticated_"+ep.method+"_"+ep.path, func(t *testing.T) {
+			rec := doDiagReq(t, env.routes, ep.method, ep.path, "", "")
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("expected 401, got %d (%s)", rec.Code, rec.Body.String())
+			}
+		})
+		t.Run("non_admin_"+ep.method+"_"+ep.path, func(t *testing.T) {
+			rec := doDiagReq(t, env.routes, ep.method, ep.path, env.userToken, "")
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("expected 403, got %d (%s)", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestMediaDiagnosticsServiceUnavailableWhenNil(t *testing.T) {
+	env := setupMediaDiagnosticsEnv(t, nil)
+
+	endpoints := []struct {
+		method      string
+		path        string
+		auditAction string
+	}{
+		{http.MethodGet, "/admin/v1/diagnostics/media", ""},
+		{http.MethodPost, "/admin/v1/assets/10/reprobe", "asset.reprobe"},
+		{http.MethodPost, "/admin/v1/libraries/2/reprobe", "library.reprobe"},
+		{http.MethodPost, "/admin/v1/items/5/rescrape", "item.rescrape"},
+	}
+
+	for _, ep := range endpoints {
+		t.Run(ep.method+"_"+ep.path, func(t *testing.T) {
+			env.auditBuf.Reset()
+			rec := doDiagReq(t, env.routes, ep.method, ep.path, env.adminToken, "")
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("expected 503, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			if ep.auditAction != "" {
+				logText := env.auditBuf.String()
+				if !strings.Contains(logText, `"event":"admin_audit"`) || !strings.Contains(logText, `"action":"`+ep.auditAction+`"`) {
+					t.Fatalf("expected admin_audit log for %s, got: %s", ep.auditAction, logText)
+				}
+			}
+		})
+	}
+}
+
+func TestGetMediaDiagnosticsSuccessAndSanitization(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	stub := &stubMediaDiagnosticsAdmin{
+		queryReport: adminapi.MediaDiagnosticsReport{
+			Summary: adminapi.MediaDiagnosticsSummary{
+				UnmatchedItems:      3,
+				MissingArtworkItems: 2,
+				ProbeFailedAssets:   1,
+				ProbePendingAssets:  4,
+				MissingAssets:       1,
+				OrphanAssets:        2,
+				DuplicateGroups:     1,
+			},
+			Category: "probe_failed",
+			Total:    1,
+			Limit:    200,
+			Offset:   10,
+			Items: []adminapi.MediaDiagnosticEntry{
+				{
+					ItemID:          101,
+					LibraryID:       7,
+					LibraryName:     "Movies",
+					Kind:            "movie",
+					Title:           "Broken Clip",
+					ReleaseYear:     2024,
+					AssetID:         501,
+					VersionID:       201,
+					RelPath:         "Broken/Clip.mkv",
+					Status:          "active",
+					ProbeSource:     "failed",
+					FileSize:        4096,
+					HasPoster:       false,
+					HasOverview:     false,
+					ExternalIDCount: 0,
+					Issues:          nil, // verify handler sanitizes nil -> []
+					UpdatedAt:       now,
+				},
+			},
+			Duplicates: nil, // verify handler sanitizes nil -> []
+		},
+	}
+	env := setupMediaDiagnosticsEnv(t, stub)
+
+	rec := doDiagReq(t, env.routes, http.MethodGet,
+		"/admin/v1/diagnostics/media?library_id=7&category=probe_failed&kind=movie&q=Broken&limit=999&offset=10",
+		env.adminToken, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	if stub.lastFilter.LibraryID != 7 ||
+		stub.lastFilter.Category != "probe_failed" ||
+		stub.lastFilter.Kind != "movie" ||
+		stub.lastFilter.Query != "Broken" ||
+		stub.lastFilter.Limit != 200 ||
+		stub.lastFilter.Offset != 10 {
+		t.Fatalf("unexpected forwarded filter: %+v", stub.lastFilter)
+	}
+
+	raw := rec.Body.String()
+	if strings.Contains(raw, `"issues":null`) || strings.Contains(raw, `"duplicates":null`) || strings.Contains(raw, `"items":null`) {
+		t.Fatalf("expected non-nil JSON slices, got: %s", raw)
+	}
+
+	var got adminapi.MediaDiagnosticsReport
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got.Summary.UnmatchedItems != 3 || got.Summary.ProbeFailedAssets != 1 || got.Summary.DuplicateGroups != 1 {
+		t.Fatalf("unexpected summary: %+v", got.Summary)
+	}
+	if len(got.Items) != 1 || got.Items[0].AssetID != 501 || got.Items[0].Issues == nil {
+		t.Fatalf("unexpected items: %+v", got.Items)
+	}
+	if got.Duplicates == nil {
+		t.Fatalf("expected non-nil duplicates slice")
+	}
+}
+
+func TestGetMediaDiagnosticsDefaultsAndDuplicatesSanitization(t *testing.T) {
+	stub := &stubMediaDiagnosticsAdmin{
+		queryReport: adminapi.MediaDiagnosticsReport{
+			Category: "duplicates",
+			Total:    1,
+			Limit:    50,
+			Offset:   0,
+			Items:    nil,
+			Duplicates: []adminapi.MediaDuplicateGroup{
+				{
+					MatchType:   "external_id",
+					MatchKey:    "tmdb:27205",
+					LibraryID:   1,
+					LibraryName: "Movies",
+					Kind:        "movie",
+					Items:       nil, // verify sanitized to []
+				},
+			},
+		},
+	}
+	env := setupMediaDiagnosticsEnv(t, stub)
+
+	rec := doDiagReq(t, env.routes, http.MethodGet, "/admin/v1/diagnostics/media", env.adminToken, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if stub.lastFilter.Category != "unmatched" || stub.lastFilter.Limit != 50 || stub.lastFilter.Offset != 0 || stub.lastFilter.LibraryID != 0 {
+		t.Fatalf("unexpected default filter: %+v", stub.lastFilter)
+	}
+	if strings.Contains(rec.Body.String(), `"items":null`) {
+		t.Fatalf("expected non-nil items in report and duplicate group, got: %s", rec.Body.String())
+	}
+}
+
+func TestGetMediaDiagnosticsValidationAndErrors(t *testing.T) {
+	stub := &stubMediaDiagnosticsAdmin{}
+	env := setupMediaDiagnosticsEnv(t, stub)
+
+	badQueries := []string{
+		"/admin/v1/diagnostics/media?library_id=0",
+		"/admin/v1/diagnostics/media?library_id=-2",
+		"/admin/v1/diagnostics/media?library_id=abc",
+		"/admin/v1/diagnostics/media?category=unknown_tab",
+		"/admin/v1/diagnostics/media?kind=podcast",
+		"/admin/v1/diagnostics/media?limit=0",
+		"/admin/v1/diagnostics/media?limit=-5",
+		"/admin/v1/diagnostics/media?limit=NaN",
+		"/admin/v1/diagnostics/media?offset=-1",
+		"/admin/v1/diagnostics/media?offset=bad",
+	}
+	for _, target := range badQueries {
+		rec := doDiagReq(t, env.routes, http.MethodGet, target, env.adminToken, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d (%s)", target, rec.Code, rec.Body.String())
+		}
+	}
+
+	stub.queryErr = errors.New("boom")
+	rec := doDiagReq(t, env.routes, http.MethodGet, "/admin/v1/diagnostics/media", env.adminToken, "")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on store error, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPostReprobeAsset(t *testing.T) {
+	stub := &stubMediaDiagnosticsAdmin{
+		reprobeAssetResp: adminapi.ReprobeAssetResponse{
+			AssetID:   42,
+			LibraryID: 3,
+			RelPath:   "Movies/Test.mkv",
+			JobID:     9001,
+			Kind:      jobs.KindBuildMediaIndex,
+			Enqueued:  true,
+		},
+	}
+	env := setupMediaDiagnosticsEnv(t, stub)
+
+	// Success -> 202 + audit
+	rec := doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/assets/42/reprobe", env.adminToken, "")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if stub.reprobeAssetID != 42 {
+		t.Fatalf("expected assetID=42, got %d", stub.reprobeAssetID)
+	}
+	var got adminapi.ReprobeAssetResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got.JobID != 9001 || !got.Enqueued || got.Kind != jobs.KindBuildMediaIndex {
+		t.Fatalf("unexpected response: %+v", got)
+	}
+	logText := env.auditBuf.String()
+	if !strings.Contains(logText, `"action":"asset.reprobe"`) || !strings.Contains(logText, `"target":"asset:42"`) || !strings.Contains(logText, `"status":202`) {
+		t.Fatalf("expected admin_audit entry for asset.reprobe, got: %s", logText)
+	}
+
+	// Invalid assetId -> 400
+	for _, bad := range []string{"/admin/v1/assets/0/reprobe", "/admin/v1/assets/-5/reprobe", "/admin/v1/assets/abc/reprobe"} {
+		rec = doDiagReq(t, env.routes, http.MethodPost, bad, env.adminToken, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d", bad, rec.Code)
+		}
+	}
+
+	// Not found -> 404
+	stub.reprobeAssetErr = adminapi.ErrDiagnosticTargetNotFound
+	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/assets/999/reprobe", env.adminToken, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// catalog.ErrNotFound also maps to 404
+	stub.reprobeAssetErr = catalog.ErrNotFound
+	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/assets/999/reprobe", env.adminToken, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for catalog.ErrNotFound, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPostReprobeLibrary(t *testing.T) {
+	stub := &stubMediaDiagnosticsAdmin{
+		reprobeLibResp: adminapi.ReprobeLibraryResponse{
+			LibraryID:     7,
+			Scope:         "failed",
+			MatchedAssets: 5,
+			JobsEnqueued:  5,
+			Kind:          jobs.KindBuildMediaIndex,
+		},
+	}
+	env := setupMediaDiagnosticsEnv(t, stub)
+
+	// Empty body -> defaults to scope=failed, limit=500
+	rec := doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/libraries/7/reprobe", env.adminToken, "")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if stub.reprobeLibID != 7 || stub.reprobeLibScope != "failed" || stub.reprobeLibLimit != 500 {
+		t.Fatalf("unexpected defaults: id=%d scope=%q limit=%d", stub.reprobeLibID, stub.reprobeLibScope, stub.reprobeLibLimit)
+	}
+	if !strings.Contains(env.auditBuf.String(), `"action":"library.reprobe"`) || !strings.Contains(env.auditBuf.String(), `"target":"library:7"`) {
+		t.Fatalf("expected library.reprobe audit log, got: %s", env.auditBuf.String())
+	}
+
+	// JSON body scope + limit
+	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/libraries/7/reprobe", env.adminToken, `{"scope":"pending","limit":120}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if stub.reprobeLibScope != "pending" || stub.reprobeLibLimit != 120 {
+		t.Fatalf("unexpected JSON forwarding: scope=%q limit=%d", stub.reprobeLibScope, stub.reprobeLibLimit)
+	}
+
+	// Query params + limit clamp (>2000 -> 2000)
+	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/libraries/7/reprobe?scope=all&limit=9999", env.adminToken, "")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if stub.reprobeLibScope != "all" || stub.reprobeLibLimit != 2000 {
+		t.Fatalf("unexpected query forwarding/clamp: scope=%q limit=%d", stub.reprobeLibScope, stub.reprobeLibLimit)
+	}
+
+	// Validation errors -> 400
+	badCases := []struct {
+		path string
+		body string
+	}{
+		{"/admin/v1/libraries/0/reprobe", ""},
+		{"/admin/v1/libraries/abc/reprobe", ""},
+		{"/admin/v1/libraries/7/reprobe", "{invalid-json"},
+		{"/admin/v1/libraries/7/reprobe", `{"scope":"bogus"}`},
+		{"/admin/v1/libraries/7/reprobe?scope=bogus", ""},
+		{"/admin/v1/libraries/7/reprobe", `{"limit":-1}`},
+		{"/admin/v1/libraries/7/reprobe?limit=0", ""},
+		{"/admin/v1/libraries/7/reprobe?limit=abc", ""},
+	}
+	for _, bc := range badCases {
+		rec = doDiagReq(t, env.routes, http.MethodPost, bc.path, env.adminToken, bc.body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s (%s): expected 400, got %d (%s)", bc.path, bc.body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Missing library -> 404
+	stub.reprobeLibErr = adminapi.ErrDiagnosticTargetNotFound
+	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/libraries/777/reprobe", env.adminToken, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPostRescrapeItem(t *testing.T) {
+	stub := &stubMediaDiagnosticsAdmin{
+		rescrapeItemResp: adminapi.RescrapeItemResponse{
+			ItemID:    99,
+			LibraryID: 4,
+			RelPath:   "Movies/Arrival (2016)/Arrival.mkv",
+			JobID:     8801,
+			Kind:      jobs.KindMetadataImport,
+			Enqueued:  true,
+		},
+	}
+	env := setupMediaDiagnosticsEnv(t, stub)
+
+	// Success -> 202 + audit
+	rec := doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/items/99/rescrape", env.adminToken, "")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if stub.rescrapeItemID != 99 {
+		t.Fatalf("expected itemID=99, got %d", stub.rescrapeItemID)
+	}
+	var got adminapi.RescrapeItemResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got.JobID != 8801 || !got.Enqueued || got.Kind != jobs.KindMetadataImport || got.RelPath != "Movies/Arrival (2016)/Arrival.mkv" {
+		t.Fatalf("unexpected response: %+v", got)
+	}
+	logText := env.auditBuf.String()
+	if !strings.Contains(logText, `"action":"item.rescrape"`) || !strings.Contains(logText, `"target":"item:99"`) || !strings.Contains(logText, `"status":202`) {
+		t.Fatalf("expected item.rescrape audit log, got: %s", logText)
+	}
+
+	// Invalid itemId -> 400
+	for _, bad := range []string{"/admin/v1/items/0/rescrape", "/admin/v1/items/-1/rescrape", "/admin/v1/items/bad/rescrape"} {
+		rec = doDiagReq(t, env.routes, http.MethodPost, bad, env.adminToken, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d", bad, rec.Code)
+		}
+	}
+
+	// Not found -> 404
+	stub.rescrapeItemErr = adminapi.ErrDiagnosticTargetNotFound
+	rec = doDiagReq(t, env.routes, http.MethodPost, "/admin/v1/items/404/rescrape", env.adminToken, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}

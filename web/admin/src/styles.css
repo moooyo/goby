@@ -1258,6 +1258,276 @@ pre,
   opacity: 1;
 }
 
+/* Overview Media Health Summary Callout */
+.media-health-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  border-radius: 12px;
+  background: var(--s1);
+  border: 1px solid var(--warn);
+}
+
+.media-health-callout-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.media-health-callout-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+/* Media Health & Diagnostics Page */
+.diag-filters-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 12px;
+  align-items: end;
+}
+
+.diag-filter-field,
+.diag-filter-search {
+  min-width: 0;
+}
+
+.diag-search-box {
+  width: 100%;
+  max-width: 100%;
+}
+
+.diag-tab-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.diag-tab-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line2);
+  background: var(--s2);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  min-width: 0;
+  transition: background 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.diag-tab-card:hover {
+  background: var(--s3);
+  border-color: var(--acc);
+}
+
+.diag-tab-card.is-warn {
+  border-color: var(--warn);
+}
+
+.diag-tab-card.is-err {
+  border-color: var(--err);
+}
+
+.diag-tab-card.is-active {
+  background: var(--acc-soft);
+  border-color: var(--acc);
+  box-shadow: inset 0 0 0 1px var(--acc);
+}
+
+.diag-tab-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.diag-tab-count {
+  font-family: var(--mono);
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.1;
+  color: var(--ink);
+}
+
+.diag-tab-card.is-err .diag-tab-count {
+  color: var(--err);
+}
+
+.diag-tab-card.is-warn .diag-tab-count {
+  color: var(--warn);
+}
+
+.diag-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.diag-batch-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.diag-title-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.diag-title-main {
+  word-break: break-word;
+}
+
+.diag-path-cell {
+  max-width: 340px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.diag-path-text {
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.diag-empty-healthy {
+  color: var(--ok);
+}
+
+.diag-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+/* Duplicate Group Cards */
+.diag-dup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.diag-dup-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--s2);
+  border: 1px solid var(--line2);
+  min-width: 0;
+}
+
+.diag-dup-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.diag-match-key {
+  font-size: 12px;
+  color: var(--ink);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.diag-dup-items {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diag-dup-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--s1);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+
+.diag-dup-item.is-target {
+  border-color: var(--acc);
+  background: var(--acc-soft);
+}
+
+.diag-dup-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink2);
+  padding-top: 2px;
+}
+
+.diag-dup-item.is-target .diag-dup-radio {
+  color: var(--acc-ink);
+}
+
+.diag-dup-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.diag-dup-item-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.diag-dup-inspect {
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.diag-dup-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
 @media (max-width: 900px) {
   .admin-shell {
     display: flex;
@@ -1354,6 +1624,19 @@ pre,
 
   .candidate-row {
     flex-wrap: wrap;
+  }
+
+  .diag-tab-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .diag-dup-item {
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .diag-batch-bar {
+    width: 100%;
   }
 
   .toast-stack {

@@ -13,6 +13,7 @@ import {
   formatDurationMs,
   formatParentalRatingLabel,
   mbpsInputToBps,
+  parentDirPrefix,
   parseOpenMetrics,
 } from './api/adminClient.ts';
 import type { FetchFn } from './api/adminClient.ts';
@@ -1083,6 +1084,134 @@ test('Pure formatting and policy helpers convert Mbps/bps and parental ratings c
   assert.equal(formatParentalRatingLabel(17), '<= 17 (R)');
   assert.equal(formatParentalRatingLabel(18), '<= 18 (NC-17)');
   assert.equal(formatParentalRatingLabel(16), '<= 16');
+
+  assert.equal(parentDirPrefix('Movies/Dune (2021)/Dune.mkv'), 'Movies/Dune (2021)');
+  assert.equal(parentDirPrefix('/Movies/Action/2025/Film.mkv'), 'Movies/Action/2025');
+  assert.equal(parentDirPrefix('Movies\\Sci-Fi\\Arrival.mkv'), 'Movies/Sci-Fi');
+  assert.equal(parentDirPrefix('RootMovie.mkv'), '');
+  assert.equal(parentDirPrefix('/RootMovie.mkv'), '');
+  assert.equal(parentDirPrefix('   '), '');
+});
+
+test('AdminClient covers media diagnostics, asset/library reprobe, and item rescrape endpoints', async () => {
+  const { fetchImpl, calls } = createMockFetch((call) => {
+    if (call.method === 'GET' && call.url.startsWith('/admin/v1/diagnostics/media')) {
+      return {
+        body: {
+          summary: {
+            unmatched_items: 2,
+            missing_artwork_items: 1,
+            probe_failed_assets: 3,
+            probe_pending_assets: 4,
+            missing_assets: 1,
+            orphan_assets: 2,
+            duplicate_groups: 1,
+          },
+          category: 'probe_failed',
+          total: 3,
+          limit: 25,
+          offset: 10,
+          items: [],
+          duplicates: [],
+        },
+      };
+    }
+    if (call.method === 'POST' && call.url === '/admin/v1/assets/901/reprobe') {
+      return {
+        status: 202,
+        body: {
+          asset_id: 901,
+          library_id: 5,
+          rel_path: 'Movies/Broken.mkv',
+          job_id: 801,
+          kind: 'media_probe',
+          enqueued: true,
+        },
+      };
+    }
+    if (call.method === 'POST' && call.url === '/admin/v1/libraries/5/reprobe') {
+      return {
+        status: 202,
+        body: {
+          library_id: 5,
+          scope: 'failed',
+          matched_assets: 3,
+          jobs_enqueued: 3,
+          kind: 'media_probe',
+        },
+      };
+    }
+    if (call.method === 'POST' && call.url === '/admin/v1/items/42/rescrape') {
+      return {
+        status: 202,
+        body: {
+          item_id: 42,
+          library_id: 5,
+          rel_path: 'Movies/Unmatched.mkv',
+          job_id: 802,
+          kind: 'metadata_import',
+          enqueued: true,
+        },
+      };
+    }
+    return { status: 404 };
+  });
+
+  const client = new AdminClient('', fetchImpl);
+  client.setSession('adm-token');
+
+  const bareReport = await client.getMediaDiagnostics();
+  assert.equal(bareReport.summary.unmatched_items, 2);
+  assert.equal(calls[0].url, '/admin/v1/diagnostics/media');
+  assert.equal(calls[0].headers.Authorization, 'Bearer adm-token');
+
+  const filteredReport = await client.getMediaDiagnostics({
+    libraryId: 5,
+    category: 'probe_failed',
+    kind: 'movie',
+    q: '  dune  ',
+    limit: 25,
+    offset: 10,
+  });
+  assert.equal(filteredReport.total, 3);
+  assert.equal(
+    calls[1].url,
+    '/admin/v1/diagnostics/media?library_id=5&category=probe_failed&kind=movie&q=dune&limit=25&offset=10',
+  );
+
+  const assetReprobe = await client.reprobeAsset(901);
+  assert.equal(assetReprobe.job_id, 801);
+  assert.equal(calls[2].method, 'POST');
+  assert.equal(calls[2].url, '/admin/v1/assets/901/reprobe');
+
+  const libReprobe = await client.reprobeLibrary(5, { scope: 'failed', limit: 100 });
+  assert.equal(libReprobe.jobs_enqueued, 3);
+  assert.equal(calls[3].method, 'POST');
+  assert.equal(calls[3].url, '/admin/v1/libraries/5/reprobe');
+  assert.deepEqual(JSON.parse(calls[3].body ?? '{}'), { scope: 'failed', limit: 100 });
+
+  const itemRescrape = await client.rescrapeItem(42);
+  assert.equal(itemRescrape.job_id, 802);
+  assert.equal(calls[4].method, 'POST');
+  assert.equal(calls[4].url, '/admin/v1/items/42/rescrape');
+
+  await assert.rejects(
+    () => client.getMediaDiagnostics({ libraryId: 0 }),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+  await assert.rejects(
+    () => client.reprobeAsset(0),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+  await assert.rejects(
+    () => client.reprobeLibrary(-1, { scope: 'failed' }),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+  await assert.rejects(
+    () => client.rescrapeItem(0),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+  assert.equal(calls.length, 5);
 });
 
 test('web/admin/src contains zero browser-storage secret writes and zero legacy protocol leakage', () => {

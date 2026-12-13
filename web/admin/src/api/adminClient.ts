@@ -26,6 +26,11 @@ import type {
   JobSummary,
   LibrariesResponse,
   LibrarySummary,
+  MediaDiagnosticEntry,
+  MediaDiagnosticsReport,
+  MediaDiagnosticsSummary,
+  MediaDuplicateGroup,
+  MediaDuplicateItem,
   MergeItemsRequest,
   MergeItemsResult,
   MetadataCandidate,
@@ -37,6 +42,10 @@ import type {
   PlaybackDecisionSummary,
   PlaybackDecisionTrace,
   PlaybackDiagnosticsResponse,
+  ReprobeAssetResponse,
+  ReprobeLibraryRequest,
+  ReprobeLibraryResponse,
+  RescrapeItemResponse,
   ResetPasswordRequest,
   RotateKeysRequest,
   RotateKeysResponse,
@@ -86,6 +95,11 @@ export type {
   JobSummary,
   LibrariesResponse,
   LibrarySummary,
+  MediaDiagnosticEntry,
+  MediaDiagnosticsReport,
+  MediaDiagnosticsSummary,
+  MediaDuplicateGroup,
+  MediaDuplicateItem,
   MergeItemsRequest,
   MergeItemsResult,
   MetadataCandidate,
@@ -97,6 +111,10 @@ export type {
   PlaybackDecisionSummary,
   PlaybackDecisionTrace,
   PlaybackDiagnosticsResponse,
+  ReprobeAssetResponse,
+  ReprobeLibraryRequest,
+  ReprobeLibraryResponse,
+  RescrapeItemResponse,
   ResetPasswordRequest,
   RotateKeysRequest,
   RotateKeysResponse,
@@ -138,6 +156,17 @@ export type CanonicalKind = Exclude<CanonicalMetadata['kind'], ''>;
 export type MetadataFormat = NonNullable<
   AdminV1Operations['exportItemMetadata']['queryParams']['format']
 >;
+export type MediaDiagnosticsCategory = MediaDiagnosticsReport['category'];
+export type ReprobeLibraryScope = NonNullable<ReprobeLibraryRequest['scope']>;
+
+export interface GetMediaDiagnosticsOptions {
+  libraryId?: number;
+  category?: MediaDiagnosticsCategory;
+  kind?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
 
 export interface ListJobsOptions {
   limit?: number;
@@ -778,6 +807,69 @@ export class AdminClient {
     return (await resp.json()) as WebhookIngestResponse;
   }
 
+  async getMediaDiagnostics(
+    opts: GetMediaDiagnosticsOptions = {},
+  ): Promise<MediaDiagnosticsReport> {
+    const params = new URLSearchParams();
+    if (opts.libraryId !== undefined) {
+      params.set('library_id', encodeId(opts.libraryId));
+    }
+    if (opts.category) {
+      params.set('category', opts.category);
+    }
+    const trimmedKind = opts.kind?.trim();
+    if (trimmedKind) {
+      params.set('kind', trimmedKind);
+    }
+    const trimmedQ = opts.q?.trim();
+    if (trimmedQ) {
+      params.set('q', trimmedQ);
+    }
+    if (opts.limit !== undefined && Number.isFinite(opts.limit) && opts.limit > 0) {
+      params.set('limit', String(Math.floor(opts.limit)));
+    }
+    if (opts.offset !== undefined && Number.isFinite(opts.offset) && opts.offset >= 0) {
+      params.set('offset', String(Math.floor(opts.offset)));
+    }
+    const qs = params.toString();
+    return this.requestJson<MediaDiagnosticsReport>(
+      'GET',
+      qs ? `/admin/v1/diagnostics/media?${qs}` : '/admin/v1/diagnostics/media',
+    );
+  }
+
+  async reprobeAsset(assetId: number): Promise<ReprobeAssetResponse> {
+    return this.requestJson<ReprobeAssetResponse>(
+      'POST',
+      `/admin/v1/assets/${encodeId(assetId)}/reprobe`,
+    );
+  }
+
+  async reprobeLibrary(
+    libraryId: number,
+    opts: ReprobeLibraryRequest = {},
+  ): Promise<ReprobeLibraryResponse> {
+    const payload: ReprobeLibraryRequest = {};
+    if (opts.scope) {
+      payload.scope = opts.scope;
+    }
+    if (opts.limit !== undefined && Number.isFinite(opts.limit) && opts.limit > 0) {
+      payload.limit = Math.floor(opts.limit);
+    }
+    return this.requestJson<ReprobeLibraryResponse>(
+      'POST',
+      `/admin/v1/libraries/${encodeId(libraryId)}/reprobe`,
+      payload,
+    );
+  }
+
+  async rescrapeItem(itemId: number): Promise<RescrapeItemResponse> {
+    return this.requestJson<RescrapeItemResponse>(
+      'POST',
+      `/admin/v1/items/${encodeId(itemId)}/rescrape`,
+    );
+  }
+
   async rotateSecurityKeys(req: RotateKeysRequest): Promise<RotateKeysResponse> {
     const ticketKeys = req.ticket_keys?.trim() ?? '';
     const workerKeys = req.worker_keys?.trim() ?? '';
@@ -1188,4 +1280,23 @@ export function formatParentalRatingLabel(rating?: number | null): string {
   }
   const known = PARENTAL_LABEL_BY_SCORE[rating];
   return known ? `<= ${rating} (${known})` : `<= ${rating}`;
+}
+
+/**
+ * Extract the parent folder path of a library-relative file path for targeted
+ * folder rescan requests. Returns an empty string for root-level or blank paths.
+ */
+export function parentDirPrefix(relPath: string): string {
+  const normalized = relPath
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+  if (!normalized) {
+    return '';
+  }
+  const lastSlash = normalized.lastIndexOf('/');
+  if (lastSlash <= 0) {
+    return '';
+  }
+  return normalized.slice(0, lastSlash);
 }

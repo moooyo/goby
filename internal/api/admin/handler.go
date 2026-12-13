@@ -213,6 +213,7 @@ type Config struct {
 	SetupLock           SetupLock
 	SegmentStats        SegmentStatsProvider
 	Diagnostics         *playback.DecisionLog
+	MediaDiagnostics    MediaDiagnosticsAdmin
 	SchedulerStats      SchedulerStatsProvider
 	CatalogStats        CatalogStatsProvider
 	HTTPMetrics         HTTPMetricsProvider
@@ -245,6 +246,7 @@ type Handler struct {
 	setupLock           SetupLock
 	segmentStats        SegmentStatsProvider
 	diagnostics         *playback.DecisionLog
+	mediaDiagnostics    MediaDiagnosticsAdmin
 	schedulerStats      SchedulerStatsProvider
 	catalogStats        CatalogStatsProvider
 	httpMetrics         HTTPMetricsProvider
@@ -289,6 +291,7 @@ func NewHandler(cfg Config) *Handler {
 		setupLock:           cfg.SetupLock,
 		segmentStats:        cfg.SegmentStats,
 		diagnostics:         cfg.Diagnostics,
+		mediaDiagnostics:    cfg.MediaDiagnostics,
 		schedulerStats:      cfg.SchedulerStats,
 		catalogStats:        cfg.CatalogStats,
 		httpMetrics:         cfg.HTTPMetrics,
@@ -353,6 +356,12 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /admin/v1/items/{itemId}/metadata/export", h.requireAdmin(h.handleExportMetadata))
 	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/metadata/export", h.requireAdmin(h.handleEnqueueLibraryMetadataExport))
 	mux.HandleFunc("GET /admin/v1/metadata/exports/{blobKey}", h.requireAdmin(h.handleDownloadMetadataExport))
+
+	// Media diagnostics, probe retry & item rescrape
+	mux.HandleFunc("GET /admin/v1/diagnostics/media", h.requireAdmin(h.handleMediaDiagnostics))
+	mux.HandleFunc("POST /admin/v1/assets/{assetId}/reprobe", h.requireAdmin(h.handleReprobeAsset))
+	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/reprobe", h.requireAdmin(h.handleReprobeLibrary))
+	mux.HandleFunc("POST /admin/v1/items/{itemId}/rescrape", h.requireAdmin(h.handleRescrapeItem))
 
 	// Zero-downtime live key rotation
 	mux.HandleFunc("POST /admin/v1/security/rotate-keys", h.requireAdmin(h.handleRotateKeys))

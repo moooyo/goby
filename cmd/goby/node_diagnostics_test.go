@@ -1,0 +1,244 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	adminapi "github.com/moooyo/goby/internal/api/admin"
+	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+type fakeDiagnosticsStore struct {
+	report          catalog.MediaDiagnosticsReport
+	queryErr        error
+	resetAsset      catalog.AssetReprobeTarget
+	resetAssetErr   error
+	resetLibTargets []catalog.AssetReprobeTarget
+	resetLibErr     error
+	rescrapeTarget  catalog.ItemRescrapeTarget
+	rescrapeErr     error
+}
+
+func (f *fakeDiagnosticsStore) QueryMediaDiagnostics(_ context.Context, _ catalog.MediaDiagnosticsFilter) (catalog.MediaDiagnosticsReport, error) {
+	return f.report, f.queryErr
+}
+
+func (f *fakeDiagnosticsStore) ResetAssetProbePending(_ context.Context, _ int64) (catalog.AssetReprobeTarget, error) {
+	return f.resetAsset, f.resetAssetErr
+}
+
+func (f *fakeDiagnosticsStore) ResetLibraryProbesPending(_ context.Context, _ int64, _ string, _ int) ([]catalog.AssetReprobeTarget, error) {
+	return f.resetLibTargets, f.resetLibErr
+}
+
+func (f *fakeDiagnosticsStore) GetItemRescrapeTarget(_ context.Context, _ int64) (catalog.ItemRescrapeTarget, error) {
+	return f.rescrapeTarget, f.rescrapeErr
+}
+
+type diagTrackingAssetResolver struct {
+	mu          sync.Mutex
+	invalidated []int64
+}
+
+func (r *diagTrackingAssetResolver) ResolveAsset(_ context.Context, _ int64) (mediaplane.AssetMeta, storage.Backend, error) {
+	return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
+}
+
+func (r *diagTrackingAssetResolver) InvalidateAsset(assetID int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.invalidated = append(r.invalidated, assetID)
+}
+
+func TestNewNodeMediaDiagnosticsAdapterNilPools(t *testing.T) {
+	got := newNodeMediaDiagnosticsAdapter(nil, nil, nil, nil)
+	if got != nil {
+		t.Fatalf("expected untyped nil interface when pools is nil, got %#v", got)
+	}
+}
+
+func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
+	ctx := context.Background()
+	evBus := bus.NewMemoryBus("diag-test-node")
+	q := jobs.NewMemoryQueue()
+	runner := jobs.NewRunner(q, evBus, jobs.RunnerConfig{NodeID: "diag-test-node"})
+	resolver := &diagTrackingAssetResolver{}
+
+	var deltaEvents []bus.Event
+	var deltaMu sync.Mutex
+	unsub := evBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+		deltaMu.Lock()
+		deltaEvents = append(deltaEvents, ev)
+		deltaMu.Unlock()
+	})
+	defer unsub()
+
+	store := &fakeDiagnosticsStore{
+		resetAsset: catalog.AssetReprobeTarget{
+			AssetID:       55,
+			LibraryID:     2,
+			RelPath:       "Movies/Blade.mkv",
+			MediaRevision: 3,
+		},
+		resetLibTargets: []catalog.AssetReprobeTarget{
+			{AssetID: 61, LibraryID: 2, RelPath: "Movies/A.mkv", MediaRevision: 1},
+			{AssetID: 62, LibraryID: 2, RelPath: "Movies/B.mkv", MediaRevision: 2},
+		},
+		rescrapeTarget: catalog.ItemRescrapeTarget{
+			ItemID:       88,
+			LibraryID:    2,
+			Kind:         ingest.ItemKindSeries,
+			CanonicalKey: "series:dark",
+			Title:        "Dark",
+			ReleaseYear:  2017,
+			RelPath:      "TV/Dark/Season 01/S01E01.mkv",
+		},
+	}
+
+	adapter := &nodeMediaDiagnosticsAdapter{
+		store:         store,
+		jobsRunner:    runner,
+		assetResolver: resolver,
+		eventBus:      evBus,
+	}
+
+	// 1. ReprobeAsset resets probe, invalidates cache, publishes delta, enqueues build_media_index.
+	aResp, err := adapter.ReprobeAsset(ctx, 55)
+	if err != nil {
+		t.Fatalf("ReprobeAsset: %v", err)
+	}
+	if aResp.AssetID != 55 || !aResp.Enqueued || aResp.Kind != jobs.KindBuildMediaIndex || aResp.JobID <= 0 {
+		t.Fatalf("unexpected ReprobeAsset response: %+v", aResp)
+	}
+
+	// Second call while queued deduplicates cleanly.
+	aRespDup, err := adapter.ReprobeAsset(ctx, 55)
+	if err != nil {
+		t.Fatalf("ReprobeAsset duplicate: %v", err)
+	}
+	if aRespDup.Enqueued {
+		t.Fatalf("expected duplicate queued reprobe to report Enqueued=false")
+	}
+
+	// 2. ReprobeLibrary invalidates and enqueues each target.
+	lResp, err := adapter.ReprobeLibrary(ctx, 2, "failed", 500)
+	if err != nil {
+		t.Fatalf("ReprobeLibrary: %v", err)
+	}
+	if lResp.MatchedAssets != 2 || lResp.JobsEnqueued != 2 || lResp.Kind != jobs.KindBuildMediaIndex {
+		t.Fatalf("unexpected ReprobeLibrary response: %+v", lResp)
+	}
+
+	// 3. RescrapeItem enqueues metadata_import with SidecarHintsKnown=false and SeriesTitle set.
+	rResp, err := adapter.RescrapeItem(ctx, 88)
+	if err != nil {
+		t.Fatalf("RescrapeItem: %v", err)
+	}
+	if rResp.ItemID != 88 || !rResp.Enqueued || rResp.Kind != jobs.KindMetadataImport {
+		t.Fatalf("unexpected RescrapeItem response: %+v", rResp)
+	}
+
+	queued, err := q.ListRecent(ctx, 20, jobs.StateQueued, "")
+	if err != nil {
+		t.Fatalf("ListRecent: %v", err)
+	}
+	if len(queued) != 4 {
+		t.Fatalf("expected 4 queued jobs (3 build_media_index + 1 metadata_import), got %d", len(queued))
+	}
+
+	foundRescrape := false
+	foundAsset55 := false
+	for _, j := range queued {
+		switch j.Kind {
+		case jobs.KindMetadataImport:
+			var p ingest.MetadataImportPayload
+			if err := json.Unmarshal(j.Payload, &p); err != nil {
+				t.Fatalf("unmarshal metadata_import payload: %v", err)
+			}
+			if p.ItemID == 88 && !p.SidecarHintsKnown && p.SeriesTitle == "Dark" && p.ReleaseYear == 2017 && p.RelPath == "TV/Dark/Season 01/S01E01.mkv" {
+				foundRescrape = true
+			}
+		case jobs.KindBuildMediaIndex:
+			var p ingest.BuildMediaIndexPayload
+			if err := json.Unmarshal(j.Payload, &p); err != nil {
+				t.Fatalf("unmarshal build_media_index payload: %v", err)
+			}
+			if p.AssetID == 55 && p.LibraryID == 2 && p.RelPath == "Movies/Blade.mkv" && p.MediaRevision == 3 {
+				foundAsset55 = true
+			}
+		}
+	}
+	if !foundRescrape {
+		t.Fatalf("did not find expected metadata_import payload in queued jobs")
+	}
+	if !foundAsset55 {
+		t.Fatalf("did not find expected build_media_index payload for asset 55")
+	}
+
+	resolver.mu.Lock()
+	invCount := len(resolver.invalidated)
+	resolver.mu.Unlock()
+	if invCount < 3 {
+		t.Fatalf("expected resolver invalidations for assets 55, 61, 62; got %d", invCount)
+	}
+
+	deltaMu.Lock()
+	evCount := len(deltaEvents)
+	deltaMu.Unlock()
+	if evCount < 2 {
+		t.Fatalf("expected catalog delta events for asset/library reprobe, got %d", evCount)
+	}
+
+	// 4. Not-found error mapping.
+	store.resetAssetErr = catalog.ErrNotFound
+	if _, err := adapter.ReprobeAsset(ctx, 999); !errors.Is(err, adminapi.ErrDiagnosticTargetNotFound) {
+		t.Fatalf("expected ErrDiagnosticTargetNotFound, got %v", err)
+	}
+	store.resetLibErr = catalog.ErrNotFound
+	if _, err := adapter.ReprobeLibrary(ctx, 999, "failed", 10); !errors.Is(err, adminapi.ErrDiagnosticTargetNotFound) {
+		t.Fatalf("expected ErrDiagnosticTargetNotFound, got %v", err)
+	}
+	store.rescrapeErr = catalog.ErrNotFound
+	if _, err := adapter.RescrapeItem(ctx, 999); !errors.Is(err, adminapi.ErrDiagnosticTargetNotFound) {
+		t.Fatalf("expected ErrDiagnosticTargetNotFound, got %v", err)
+	}
+
+	// 5. QueryMediaDiagnostics report conversion preserves summary and slices.
+	now := time.Now().UTC()
+	store.report = catalog.MediaDiagnosticsReport{
+		Summary:  catalog.MediaDiagnosticsSummary{UnmatchedItems: 2, DuplicateGroups: 1},
+		Category: catalog.DiagCategoryUnmatched,
+		Total:    1,
+		Limit:    50,
+		Offset:   0,
+		Items: []catalog.MediaDiagnosticEntry{
+			{ItemID: 1, LibraryID: 2, LibraryName: "Movies", Title: "Unknown", Issues: []string{"unmatched"}, UpdatedAt: now},
+		},
+		Duplicates: []catalog.MediaDuplicateGroup{
+			{
+				MatchType:   "title_year",
+				MatchKey:    "heat (1995)",
+				LibraryID:   2,
+				LibraryName: "Movies",
+				Kind:        "movie",
+				Items:       []catalog.MediaDuplicateItem{{ItemID: 10, Title: "Heat", ReleaseYear: 1995, VersionCount: 1, AssetCount: 1}},
+			},
+		},
+	}
+	rep, err := adapter.QueryMediaDiagnostics(ctx, adminapi.MediaDiagnosticsFilter{Category: "unmatched", Limit: 50})
+	if err != nil {
+		t.Fatalf("QueryMediaDiagnostics: %v", err)
+	}
+	if rep.Summary.UnmatchedItems != 2 || len(rep.Items) != 1 || len(rep.Duplicates) != 1 || len(rep.Duplicates[0].Items) != 1 {
+		t.Fatalf("unexpected converted report: %+v", rep)
+	}
+}

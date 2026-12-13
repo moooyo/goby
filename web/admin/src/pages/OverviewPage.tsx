@@ -11,6 +11,7 @@ import type {
   AdminClient,
   HealthAlertSeverity,
   HealthResponse,
+  MediaDiagnosticsSummary,
   RotateKeysResponse,
   WorkerRecord,
 } from '../api/adminClient';
@@ -21,6 +22,7 @@ export interface OverviewPageProps {
   client: AdminClient;
   realtimeTick?: number;
   onHealthUpdate: (health: HealthResponse) => void;
+  onOpenDiagnostics?: () => void;
   onUnauthorized: () => void;
 }
 
@@ -39,6 +41,7 @@ export function OverviewPage({
   client,
   realtimeTick = 0,
   onHealthUpdate,
+  onOpenDiagnostics,
   onUnauthorized,
 }: OverviewPageProps) {
   const { pushToast } = useToast();
@@ -46,6 +49,7 @@ export function OverviewPage({
   const [streams, setStreams] = useState<ActiveStream[]>([]);
   const [workers, setWorkers] = useState<WorkerRecord[]>([]);
   const [metricsText, setMetricsText] = useState('');
+  const [mediaDiagSummary, setMediaDiagSummary] = useState<MediaDiagnosticsSummary | null>(null);
   const [metricFilter, setMetricFilter] = useState('');
   const [initialLoading, setInitialLoading] = useState(true);
   const [manualRefreshing, setManualRefreshing] = useState(false);
@@ -73,11 +77,17 @@ export function OverviewPage({
         setError(null);
       }
       try {
-        const [healthRes, playbackRes, workersRes, metricsRes] = await Promise.all([
+        const [healthRes, playbackRes, workersRes, metricsRes, mediaDiagRes] = await Promise.all([
           client.getHealth(),
           client.listActivePlayback(),
           client.listWorkers(),
           client.getMetrics(),
+          client.getMediaDiagnostics({ limit: 1 }).catch((err: unknown) => {
+            if (err instanceof AdminApiError && err.status === 401) {
+              throw err;
+            }
+            return null;
+          }),
         ]);
         hasLoadedRef.current = true;
         setHealth(healthRes);
@@ -85,6 +95,7 @@ export function OverviewPage({
         setStreams(playbackRes.streams);
         setWorkers(workersRes.workers);
         setMetricsText(metricsRes);
+        setMediaDiagSummary(mediaDiagRes ? mediaDiagRes.summary : null);
         setRefreshedAt(new Date().toLocaleTimeString());
         if (silent) {
           setError(null);
@@ -214,6 +225,22 @@ export function OverviewPage({
 
   const refreshBusy = initialLoading || manualRefreshing;
 
+  const hasMediaHealthFindings =
+    mediaDiagSummary !== null &&
+    (mediaDiagSummary.unmatched_items > 0 ||
+      mediaDiagSummary.missing_artwork_items > 0 ||
+      mediaDiagSummary.probe_failed_assets > 0 ||
+      mediaDiagSummary.missing_assets > 0 ||
+      mediaDiagSummary.duplicate_groups > 0);
+
+  function handleJumpToDiagnostics() {
+    if (onOpenDiagnostics) {
+      onOpenDiagnostics();
+    } else if (typeof window !== 'undefined') {
+      window.location.hash = '#/diagnostics';
+    }
+  }
+
   return (
     <section className="page">
       <header className="page-header">
@@ -275,6 +302,53 @@ export function OverviewPage({
           </div>
         </article>
       </div>
+
+      {hasMediaHealthFindings && mediaDiagSummary && (
+        <div className="media-health-callout" role="region" aria-label="Media Health Summary">
+          <div className="media-health-callout-body">
+            <div className="media-health-callout-title">Media Health Summary</div>
+            <div className="tag-row">
+              {mediaDiagSummary.unmatched_items > 0 && (
+                <span className="badge badge-warn">
+                  {mediaDiagSummary.unmatched_items} unmatched
+                </span>
+              )}
+              {mediaDiagSummary.missing_artwork_items > 0 && (
+                <span className="badge badge-warn">
+                  {mediaDiagSummary.missing_artwork_items} missing poster
+                </span>
+              )}
+              {mediaDiagSummary.probe_failed_assets > 0 && (
+                <span className="badge badge-err">
+                  {mediaDiagSummary.probe_failed_assets} probe failed
+                </span>
+              )}
+              {mediaDiagSummary.missing_assets > 0 && (
+                <span className="badge badge-err">
+                  {mediaDiagSummary.missing_assets} missing files
+                </span>
+              )}
+              {mediaDiagSummary.duplicate_groups > 0 && (
+                <span className="badge badge-warn">
+                  {mediaDiagSummary.duplicate_groups} duplicate group(s)
+                </span>
+              )}
+              {mediaDiagSummary.orphan_assets > 0 && (
+                <span className="badge badge-neutral">
+                  {mediaDiagSummary.orphan_assets} orphan asset(s)
+                </span>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={handleJumpToDiagnostics}
+          >
+            Inspect Media Health
+          </button>
+        </div>
+      )}
 
       <div className="panel">
         <div className="panel-header">

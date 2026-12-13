@@ -45,3 +45,18 @@ test('parseAdminRoute and formatAdminHash support deep-linking #/metadata/<itemI
   assert.equal(formatAdminHash('metadata', -1), '#/metadata');
   assert.equal(formatAdminHash('overview', 42), '#/overview');
 });
+
+test('parseAdminRoute resolves #/diagnostics and shorthand aliases #/health and #/media-health', () => {
+  assert.deepEqual(parseAdminRoute('#/diagnostics'), { section: 'diagnostics' });
+  assert.deepEqual(parseAdminRoute('#diagnostics'), { section: 'diagnostics' });
+  assert.deepEqual(parseAdminRoute('#/health'), { section: 'diagnostics' });
+  assert.deepEqual(parseAdminRoute('#health'), { section: 'diagnostics' });
+  assert.deepEqual(parseAdminRoute('#/media-health'), { section: 'diagnostics' });
+  assert.deepEqual(parseAdminRoute('#/MEDIA-HEALTH?category=duplicates'), {
+    section: 'diagnostics',
+  });
+  assert.equal(parseAdminHash('#/health'), 'diagnostics');
+  assert.equal(formatAdminHash('diagnostics'), '#/diagnostics');
+  assert.equal(isAdminSection('diagnostics'), true);
+  assert.equal(isAdminSection('health'), false);
+});

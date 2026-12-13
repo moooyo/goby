@@ -852,6 +852,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		ComputeRouterStats: computeRouterStatsAdapter{router: cRouter},
 		KeyRotator:         rotatorAdapter,
 		Diagnostics:        diagnostics,
+		MediaDiagnostics:   newNodeMediaDiagnosticsAdapter(deps.Pools, jobsRunner, deps.AssetResolver, eventBus),
 		HealthChecker:      healthChecker,
 		Now:                nowFn,
 	})

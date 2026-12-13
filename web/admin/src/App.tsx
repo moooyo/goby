@@ -12,6 +12,7 @@ import { ToastProvider } from './components/ToastStack';
 import { AdminRealtimeClient, type AdminRealtimeStatus } from './lib/events';
 import type { AdminRoute, AdminSection } from './router';
 import { formatAdminHash, parseAdminRoute } from './router';
+import { DiagnosticsPage } from './pages/DiagnosticsPage';
 import { LibrariesPage } from './pages/LibrariesPage';
 import { LoginPage } from './pages/LoginPage';
 import { MetadataPage } from './pages/MetadataPage';
@@ -61,6 +62,7 @@ export function App() {
   const [realtimeStatus, setRealtimeStatus] = useState<AdminRealtimeStatus>('disconnected');
   const [overviewTick, setOverviewTick] = useState(0);
   const [librariesTick, setLibrariesTick] = useState(0);
+  const [diagnosticsTick, setDiagnosticsTick] = useState(0);
   const [playbackTick, setPlaybackTick] = useState(0);
   const [workersTick, setWorkersTick] = useState(0);
 
@@ -202,7 +204,13 @@ export function App() {
       return;
     }
     let debounceTimer: number | null = null;
-    const pending = { overview: false, libraries: false, playback: false, workers: false };
+    const pending = {
+      overview: false,
+      libraries: false,
+      diagnostics: false,
+      playback: false,
+      workers: false,
+    };
 
     const scheduleFlush = () => {
       if (debounceTimer !== null) return;
@@ -215,6 +223,10 @@ export function App() {
         if (pending.libraries) {
           pending.libraries = false;
           setLibrariesTick((v) => v + 1);
+        }
+        if (pending.diagnostics) {
+          pending.diagnostics = false;
+          setDiagnosticsTick((v) => v + 1);
         }
         if (pending.playback) {
           pending.playback = false;
@@ -236,6 +248,7 @@ export function App() {
           case 'catalog_changed':
           case 'jobs_changed':
             pending.libraries = true;
+            pending.diagnostics = true;
             pending.overview = true;
             scheduleFlush();
             break;
@@ -353,6 +366,7 @@ export function App() {
             client={client}
             realtimeTick={overviewTick}
             onHealthUpdate={setHealth}
+            onOpenDiagnostics={() => handleSelectSection('diagnostics')}
             onUnauthorized={handleUnauthorized}
           />
         )}
@@ -375,6 +389,15 @@ export function App() {
             client={client}
             initialItemId={route.itemId}
             onItemLoaded={handleSyncMetadataHash}
+            onUnauthorized={handleUnauthorized}
+          />
+        )}
+        {section === 'diagnostics' && (
+          <DiagnosticsPage
+            client={client}
+            librariesTick={librariesTick}
+            refreshTick={diagnosticsTick}
+            onOpenMetadata={handleNavigateToMetadata}
             onUnauthorized={handleUnauthorized}
           />
         )}

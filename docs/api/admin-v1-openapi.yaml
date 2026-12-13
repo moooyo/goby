@@ -788,6 +788,187 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/diagnostics/media:
+    get:
+      operationId: getMediaDiagnostics
+      summary: Inspect unmatched catalog items, missing artwork, probe failures, pending probes, missing/orphan assets, and duplicate groups
+      parameters:
+        - name: library_id
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: category
+          in: query
+          schema:
+            type: string
+            enum: [unmatched, missing_artwork, probe_failed, probe_pending, missing_files, duplicates]
+            default: unmatched
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [movie, series, season, episode, album, track, other]
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+            maximum: 200
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: Media diagnostics summary and paginated items or duplicate groups
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaDiagnosticsReport'
+        '400':
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Media diagnostics unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/assets/{assetId}/reprobe:
+    post:
+      operationId: reprobeMediaAsset
+      summary: Reset an active media asset to probe_source=pending and enqueue a background Rust probe/index build job
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '202':
+          description: Asset reprobe job queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReprobeAssetResponse'
+        '400':
+          description: Invalid assetId
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Active media asset not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Media diagnostics unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/libraries/{libraryId}/reprobe:
+    post:
+      operationId: reprobeLibraryAssets
+      summary: Reset matching active assets in a library (failed, pending, or all) to probe_source=pending and enqueue Rust probe/index jobs
+      parameters:
+        - name: libraryId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: scope
+          in: query
+          schema:
+            type: string
+            enum: [failed, pending, all]
+            default: failed
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 500
+            maximum: 2000
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReprobeLibraryRequest'
+      responses:
+        '202':
+          description: Library reprobe jobs queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReprobeLibraryResponse'
+        '400':
+          description: Invalid libraryId, scope, or limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Library not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Media diagnostics unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/items/{itemId}/rescrape:
+    post:
+      operationId: rescrapeCatalogItem
+      summary: Enqueue a background metadata_import job (sidecar discovery + online scraper fallback) for a catalog item
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '202':
+          description: Item rescrape job queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RescrapeItemResponse'
+        '400':
+          description: Invalid itemId
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Catalog item not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Media diagnostics unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /admin/v1/security/rotate-keys:
     post:
       operationId: rotateSecurityKeys
@@ -1727,3 +1908,197 @@ components:
           format: uint32
         worker_key_count:
           type: integer
+    MediaDiagnosticsSummary:
+      type: object
+      required: [unmatched_items, missing_artwork_items, probe_failed_assets, probe_pending_assets, missing_assets, orphan_assets, duplicate_groups]
+      properties:
+        unmatched_items:
+          type: integer
+        missing_artwork_items:
+          type: integer
+        probe_failed_assets:
+          type: integer
+        probe_pending_assets:
+          type: integer
+        missing_assets:
+          type: integer
+        orphan_assets:
+          type: integer
+        duplicate_groups:
+          type: integer
+    MediaDiagnosticEntry:
+      type: object
+      required: [library_id, library_name, has_poster, has_overview, external_id_count, issues, updated_at]
+      properties:
+        item_id:
+          type: integer
+          format: int64
+        library_id:
+          type: integer
+          format: int64
+        library_name:
+          type: string
+        kind:
+          type: string
+        title:
+          type: string
+        release_year:
+          type: integer
+        asset_id:
+          type: integer
+          format: int64
+        version_id:
+          type: integer
+          format: int64
+        rel_path:
+          type: string
+        status:
+          type: string
+        probe_source:
+          type: string
+        duration_ms:
+          type: integer
+          format: int64
+        file_size:
+          type: integer
+          format: int64
+        has_poster:
+          type: boolean
+        has_overview:
+          type: boolean
+        external_id_count:
+          type: integer
+        issues:
+          type: array
+          items:
+            type: string
+        updated_at:
+          type: string
+          format: date-time
+    MediaDuplicateItem:
+      type: object
+      required: [item_id, title, version_count, asset_count, has_poster]
+      properties:
+        item_id:
+          type: integer
+          format: int64
+        title:
+          type: string
+        release_year:
+          type: integer
+        version_count:
+          type: integer
+        asset_count:
+          type: integer
+        rel_path:
+          type: string
+        has_poster:
+          type: boolean
+    MediaDuplicateGroup:
+      type: object
+      required: [match_type, match_key, library_id, library_name, kind, items]
+      properties:
+        match_type:
+          type: string
+          enum: [external_id, title_year]
+        match_key:
+          type: string
+        library_id:
+          type: integer
+          format: int64
+        library_name:
+          type: string
+        kind:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MediaDuplicateItem'
+    MediaDiagnosticsReport:
+      type: object
+      required: [summary, category, total, limit, offset, items, duplicates]
+      properties:
+        summary:
+          $ref: '#/components/schemas/MediaDiagnosticsSummary'
+        category:
+          type: string
+          enum: [unmatched, missing_artwork, probe_failed, probe_pending, missing_files, duplicates]
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MediaDiagnosticEntry'
+        duplicates:
+          type: array
+          items:
+            $ref: '#/components/schemas/MediaDuplicateGroup'
+    ReprobeAssetResponse:
+      type: object
+      required: [asset_id, library_id, rel_path, job_id, kind, enqueued]
+      properties:
+        asset_id:
+          type: integer
+          format: int64
+        library_id:
+          type: integer
+          format: int64
+        rel_path:
+          type: string
+        job_id:
+          type: integer
+          format: int64
+        kind:
+          type: string
+        enqueued:
+          type: boolean
+    ReprobeLibraryRequest:
+      type: object
+      properties:
+        scope:
+          type: string
+          enum: [failed, pending, all]
+          default: failed
+        limit:
+          type: integer
+          default: 500
+          maximum: 2000
+    ReprobeLibraryResponse:
+      type: object
+      required: [library_id, scope, matched_assets, jobs_enqueued, kind]
+      properties:
+        library_id:
+          type: integer
+          format: int64
+        scope:
+          type: string
+          enum: [failed, pending, all]
+        matched_assets:
+          type: integer
+        jobs_enqueued:
+          type: integer
+        kind:
+          type: string
+    RescrapeItemResponse:
+      type: object
+      required: [item_id, library_id, job_id, kind, enqueued]
+      properties:
+        item_id:
+          type: integer
+          format: int64
+        library_id:
+          type: integer
+          format: int64
+        rel_path:
+          type: string
+        job_id:
+          type: integer
+          format: int64
+        kind:
+          type: string
+        enqueued:
+          type: boolean

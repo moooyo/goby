@@ -422,6 +422,97 @@ export interface RotateKeysResponse {
   worker_key_count: number;
 }
 
+export interface MediaDiagnosticsSummary {
+  unmatched_items: number;
+  missing_artwork_items: number;
+  probe_failed_assets: number;
+  probe_pending_assets: number;
+  missing_assets: number;
+  orphan_assets: number;
+  duplicate_groups: number;
+}
+
+export interface MediaDiagnosticEntry {
+  item_id?: number;
+  library_id: number;
+  library_name: string;
+  kind?: string;
+  title?: string;
+  release_year?: number;
+  asset_id?: number;
+  version_id?: number;
+  rel_path?: string;
+  status?: string;
+  probe_source?: string;
+  duration_ms?: number;
+  file_size?: number;
+  has_poster: boolean;
+  has_overview: boolean;
+  external_id_count: number;
+  issues: string[];
+  updated_at: string;
+}
+
+export interface MediaDuplicateItem {
+  item_id: number;
+  title: string;
+  release_year?: number;
+  version_count: number;
+  asset_count: number;
+  rel_path?: string;
+  has_poster: boolean;
+}
+
+export interface MediaDuplicateGroup {
+  match_type: 'external_id' | 'title_year';
+  match_key: string;
+  library_id: number;
+  library_name: string;
+  kind: string;
+  items: MediaDuplicateItem[];
+}
+
+export interface MediaDiagnosticsReport {
+  summary: MediaDiagnosticsSummary;
+  category: 'unmatched' | 'missing_artwork' | 'probe_failed' | 'probe_pending' | 'missing_files' | 'duplicates';
+  total: number;
+  limit: number;
+  offset: number;
+  items: MediaDiagnosticEntry[];
+  duplicates: MediaDuplicateGroup[];
+}
+
+export interface ReprobeAssetResponse {
+  asset_id: number;
+  library_id: number;
+  rel_path: string;
+  job_id: number;
+  kind: string;
+  enqueued: boolean;
+}
+
+export interface ReprobeLibraryRequest {
+  scope?: 'failed' | 'pending' | 'all';
+  limit?: number;
+}
+
+export interface ReprobeLibraryResponse {
+  library_id: number;
+  scope: 'failed' | 'pending' | 'all';
+  matched_assets: number;
+  jobs_enqueued: number;
+  kind: string;
+}
+
+export interface RescrapeItemResponse {
+  item_id: number;
+  library_id: number;
+  rel_path?: string;
+  job_id: number;
+  kind: string;
+  enqueued: boolean;
+}
+
 export interface AdminV1Operations {
   /** Liveness and readiness check */
   getHealthz: {
@@ -823,6 +914,71 @@ export interface AdminV1Operations {
       409: ErrorEnvelope;
     };
   };
+  /** Inspect unmatched catalog items, missing artwork, probe failures, pending probes, missing/orphan assets, and duplicate groups */
+  getMediaDiagnostics: {
+    method: 'GET';
+    path: '/admin/v1/diagnostics/media';
+    queryParams: {
+      library_id?: number;
+      category?: 'unmatched' | 'missing_artwork' | 'probe_failed' | 'probe_pending' | 'missing_files' | 'duplicates';
+      kind?: 'movie' | 'series' | 'season' | 'episode' | 'album' | 'track' | 'other';
+      q?: string;
+      limit?: number;
+      offset?: number;
+    };
+    responses: {
+      200: MediaDiagnosticsReport;
+      400: ErrorEnvelope;
+      503: ErrorEnvelope;
+    };
+  };
+  /** Reset an active media asset to probe_source=pending and enqueue a background Rust probe/index build job */
+  reprobeMediaAsset: {
+    method: 'POST';
+    path: '/admin/v1/assets/{assetId}/reprobe';
+    pathParams: {
+      assetId: number;
+    };
+    responses: {
+      202: ReprobeAssetResponse;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
+      503: ErrorEnvelope;
+    };
+  };
+  /** Reset matching active assets in a library (failed, pending, or all) to probe_source=pending and enqueue Rust probe/index jobs */
+  reprobeLibraryAssets: {
+    method: 'POST';
+    path: '/admin/v1/libraries/{libraryId}/reprobe';
+    pathParams: {
+      libraryId: number;
+    };
+    queryParams: {
+      scope?: 'failed' | 'pending' | 'all';
+      limit?: number;
+    };
+    requestBody?: ReprobeLibraryRequest;
+    responses: {
+      202: ReprobeLibraryResponse;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
+      503: ErrorEnvelope;
+    };
+  };
+  /** Enqueue a background metadata_import job (sidecar discovery + online scraper fallback) for a catalog item */
+  rescrapeCatalogItem: {
+    method: 'POST';
+    path: '/admin/v1/items/{itemId}/rescrape';
+    pathParams: {
+      itemId: number;
+    };
+    responses: {
+      202: RescrapeItemResponse;
+      400: ErrorEnvelope;
+      404: ErrorEnvelope;
+      503: ErrorEnvelope;
+    };
+  };
   /** Atomically rotate media capability ticket and/or mutual-HMAC worker/peer key rings without downtime */
   rotateSecurityKeys: {
     method: 'POST';
@@ -880,6 +1036,10 @@ export interface AdminV1Routes {
   'POST /admin/v1/webhooks/ingest': AdminV1Operations['webhookIngest'];
   'POST /admin/v1/items/merge': AdminV1Operations['mergeCatalogItems'];
   'POST /admin/v1/items/{itemId}/split': AdminV1Operations['splitCatalogItemVersion'];
+  'GET /admin/v1/diagnostics/media': AdminV1Operations['getMediaDiagnostics'];
+  'POST /admin/v1/assets/{assetId}/reprobe': AdminV1Operations['reprobeMediaAsset'];
+  'POST /admin/v1/libraries/{libraryId}/reprobe': AdminV1Operations['reprobeLibraryAssets'];
+  'POST /admin/v1/items/{itemId}/rescrape': AdminV1Operations['rescrapeCatalogItem'];
   'POST /admin/v1/security/rotate-keys': AdminV1Operations['rotateSecurityKeys'];
   'GET /admin/v1/metrics': AdminV1Operations['getAdminMetrics'];
 }

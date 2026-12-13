@@ -133,6 +133,102 @@ interface MockState {
       }>;
     }>
   >;
+  diagnostics: {
+    orphanAssets: number;
+    unmatched: Array<{
+      item_id: number;
+      library_id: number;
+      library_name: string;
+      kind: string;
+      title: string;
+      release_year?: number;
+      rel_path: string;
+      has_poster: boolean;
+      has_overview: boolean;
+      external_id_count: number;
+      issues: string[];
+      updated_at: string;
+    }>;
+    missingArtwork: Array<{
+      item_id: number;
+      library_id: number;
+      library_name: string;
+      kind: string;
+      title: string;
+      release_year?: number;
+      rel_path: string;
+      has_poster: boolean;
+      has_overview: boolean;
+      external_id_count: number;
+      issues: string[];
+      updated_at: string;
+    }>;
+    probeFailed: Array<{
+      item_id?: number;
+      library_id: number;
+      library_name: string;
+      kind?: string;
+      title?: string;
+      asset_id: number;
+      rel_path: string;
+      status: string;
+      probe_source: string;
+      file_size: number;
+      has_poster: boolean;
+      has_overview: boolean;
+      external_id_count: number;
+      issues: string[];
+      updated_at: string;
+    }>;
+    probePending: Array<{
+      item_id?: number;
+      library_id: number;
+      library_name: string;
+      kind?: string;
+      title?: string;
+      asset_id: number;
+      rel_path: string;
+      status: string;
+      probe_source: string;
+      file_size: number;
+      has_poster: boolean;
+      has_overview: boolean;
+      external_id_count: number;
+      issues: string[];
+      updated_at: string;
+    }>;
+    missingFiles: Array<{
+      item_id?: number;
+      library_id: number;
+      library_name: string;
+      kind?: string;
+      title?: string;
+      asset_id: number;
+      rel_path: string;
+      status: string;
+      has_poster: boolean;
+      has_overview: boolean;
+      external_id_count: number;
+      issues: string[];
+      updated_at: string;
+    }>;
+    duplicates: Array<{
+      match_type: 'external_id' | 'title_year';
+      match_key: string;
+      library_id: number;
+      library_name: string;
+      kind: string;
+      items: Array<{
+        item_id: number;
+        title: string;
+        release_year?: number;
+        version_count: number;
+        asset_count: number;
+        rel_path?: string;
+        has_poster: boolean;
+      }>;
+    }>;
+  };
 }
 
 const DEGRADED_OPENMETRICS = [
@@ -436,6 +532,125 @@ function createInitialState(): MockState {
         },
       ],
     },
+    diagnostics: {
+      orphanAssets: 2,
+      unmatched: [
+        {
+          item_id: 42,
+          library_id: 1,
+          library_name: 'Movies',
+          kind: 'movie',
+          title: 'Dune.2021.Unmatched.Rip',
+          release_year: 2021,
+          rel_path: 'Sci-Fi/Dune (2021)/Dune.2021.Unmatched.Rip.mkv',
+          has_poster: false,
+          has_overview: false,
+          external_id_count: 0,
+          issues: ['no_external_ids', 'missing_poster'],
+          updated_at: nowIso,
+        },
+      ],
+      missingArtwork: [
+        {
+          item_id: 43,
+          library_id: 1,
+          library_name: 'Movies',
+          kind: 'movie',
+          title: 'Arrival',
+          release_year: 2016,
+          rel_path: 'Sci-Fi/Arrival (2016)/Arrival.mkv',
+          has_poster: false,
+          has_overview: true,
+          external_id_count: 2,
+          issues: ['missing_poster'],
+          updated_at: nowIso,
+        },
+      ],
+      probeFailed: [
+        {
+          item_id: 42,
+          library_id: 1,
+          library_name: 'Movies',
+          kind: 'movie',
+          title: 'Dune',
+          asset_id: 7101,
+          rel_path: 'Sci-Fi/Dune (2021)/Dune.Corrupt.mkv',
+          status: 'active',
+          probe_source: 'failed',
+          file_size: 8_589_934_592,
+          has_poster: true,
+          has_overview: true,
+          external_id_count: 2,
+          issues: ['probe_failed'],
+          updated_at: nowIso,
+        },
+      ],
+      probePending: [
+        {
+          item_id: 44,
+          library_id: 2,
+          library_name: 'Anime Vault',
+          kind: 'episode',
+          title: 'Frieren S01E01',
+          asset_id: 7202,
+          rel_path: 'Frieren/Season 01/Frieren.S01E01.mkv',
+          status: 'active',
+          probe_source: 'pending',
+          file_size: 2_147_483_648,
+          has_poster: true,
+          has_overview: true,
+          external_id_count: 1,
+          issues: ['probe_pending'],
+          updated_at: nowIso,
+        },
+      ],
+      missingFiles: [
+        {
+          item_id: 45,
+          library_id: 1,
+          library_name: 'Movies',
+          kind: 'movie',
+          title: 'Lost Film',
+          asset_id: 7303,
+          rel_path: 'Sci-Fi/Lost Film (2020)/Lost.Film.2020.mkv',
+          status: 'missing',
+          has_poster: true,
+          has_overview: true,
+          external_id_count: 1,
+          issues: ['file_missing'],
+          updated_at: nowIso,
+        },
+      ],
+      duplicates: [
+        {
+          match_type: 'external_id',
+          match_key: 'tmdb:438631',
+          library_id: 1,
+          library_name: 'Movies',
+          kind: 'movie',
+          items: [
+            {
+              item_id: 42,
+              title: 'Dune',
+              release_year: 2021,
+              version_count: 2,
+              asset_count: 2,
+              rel_path: 'Sci-Fi/Dune (2021)/Dune.2021.2160p.HDR.Remux.mkv',
+              has_poster: true,
+            },
+            {
+              item_id: 43,
+              title: 'Dune (Duplicate Rip)',
+              release_year: 2021,
+              version_count: 1,
+              asset_count: 1,
+              rel_path: 'Sci-Fi/Dune (2021)/Dune.2021.1080p.WEB-DL.mkv',
+              has_poster: false,
+            },
+          ],
+        },
+      ],
+    },
   };
 }
 
@@ -707,6 +922,169 @@ async function installAdminMocks(page: Page): Promise<Harness> {
       const libId = Number.parseInt(deleteLibMatch[1], 10);
       state.libraries = state.libraries.filter((l) => l.id !== libId);
       await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
+    const scanLibMatch = /^\/admin\/v1\/libraries\/(\d+)\/scan$/.exec(pathname);
+    if (method === 'POST' && scanLibMatch) {
+      const libId = Number.parseInt(scanLibMatch[1], 10);
+      const payload = (body ?? {}) as { force?: boolean; prefix?: string };
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          job_id: 612,
+          kind: 'library_scan',
+          library_id: libId,
+          prefix: payload.prefix,
+          enqueued: true,
+        }),
+      });
+      return;
+    }
+
+    const reprobeLibMatch = /^\/admin\/v1\/libraries\/(\d+)\/reprobe$/.exec(pathname);
+    if (method === 'POST' && reprobeLibMatch) {
+      const libId = Number.parseInt(reprobeLibMatch[1], 10);
+      const payload = (body ?? {}) as { scope?: 'failed' | 'pending' | 'all' };
+      const scope = payload.scope ?? 'failed';
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          library_id: libId,
+          scope,
+          matched_assets: 1,
+          jobs_enqueued: 1,
+          kind: 'media_probe',
+        }),
+      });
+      return;
+    }
+
+    const reprobeAssetMatch = /^\/admin\/v1\/assets\/(\d+)\/reprobe$/.exec(pathname);
+    if (method === 'POST' && reprobeAssetMatch) {
+      const assetId = Number.parseInt(reprobeAssetMatch[1], 10);
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          asset_id: assetId,
+          library_id: 1,
+          rel_path: 'Sci-Fi/Dune (2021)/Dune.Corrupt.mkv',
+          job_id: 615,
+          kind: 'media_probe',
+          enqueued: true,
+        }),
+      });
+      return;
+    }
+
+    const rescrapeItemMatch = /^\/admin\/v1\/items\/(\d+)\/rescrape$/.exec(pathname);
+    if (method === 'POST' && rescrapeItemMatch) {
+      const itemId = Number.parseInt(rescrapeItemMatch[1], 10);
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          item_id: itemId,
+          library_id: 1,
+          rel_path: 'Sci-Fi/Dune (2021)/Dune.2021.Unmatched.Rip.mkv',
+          job_id: 618,
+          kind: 'metadata_import',
+          enqueued: true,
+        }),
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/admin/v1/diagnostics/media') {
+      const category = (searchParams.category || 'unmatched') as
+        | 'unmatched'
+        | 'missing_artwork'
+        | 'probe_failed'
+        | 'probe_pending'
+        | 'missing_files'
+        | 'duplicates';
+      const libFilter = searchParams.library_id ? Number.parseInt(searchParams.library_id, 10) : null;
+      const kindFilter = searchParams.kind || '';
+      const q = (searchParams.q || '').toLowerCase();
+      const limit = searchParams.limit ? Number.parseInt(searchParams.limit, 10) : 50;
+      const offset = searchParams.offset ? Number.parseInt(searchParams.offset, 10) : 0;
+
+      const filterEntry = <T extends { library_id: number; kind?: string; title?: string; rel_path?: string }>(
+        list: T[],
+      ) =>
+        list.filter((e) => {
+          if (libFilter && e.library_id !== libFilter) return false;
+          if (kindFilter && e.kind !== kindFilter) return false;
+          if (
+            q &&
+            !(e.title ?? '').toLowerCase().includes(q) &&
+            !(e.rel_path ?? '').toLowerCase().includes(q)
+          ) {
+            return false;
+          }
+          return true;
+        });
+
+      const unmatched = filterEntry(state.diagnostics.unmatched);
+      const missingArtwork = filterEntry(state.diagnostics.missingArtwork);
+      const probeFailed = filterEntry(state.diagnostics.probeFailed);
+      const probePending = filterEntry(state.diagnostics.probePending);
+      const missingFiles = filterEntry(state.diagnostics.missingFiles);
+      const duplicates = state.diagnostics.duplicates.filter((g) => {
+        if (libFilter && g.library_id !== libFilter) return false;
+        if (kindFilter && g.kind !== kindFilter) return false;
+        if (
+          q &&
+          !g.match_key.toLowerCase().includes(q) &&
+          !g.items.some(
+            (item) =>
+              item.title.toLowerCase().includes(q) ||
+              (item.rel_path ?? '').toLowerCase().includes(q),
+          )
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+      const summary = {
+        unmatched_items: unmatched.length,
+        missing_artwork_items: missingArtwork.length,
+        probe_failed_assets: probeFailed.length,
+        probe_pending_assets: probePending.length,
+        missing_assets: missingFiles.length,
+        orphan_assets: state.diagnostics.orphanAssets,
+        duplicate_groups: duplicates.length,
+      };
+
+      const itemsByCategory = {
+        unmatched,
+        missing_artwork: missingArtwork,
+        probe_failed: probeFailed,
+        probe_pending: probePending,
+        missing_files: missingFiles,
+      };
+
+      const allItems = category === 'duplicates' ? [] : itemsByCategory[category];
+      const allDups = category === 'duplicates' ? duplicates : [];
+      const total = category === 'duplicates' ? allDups.length : allItems.length;
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          summary,
+          category,
+          total,
+          limit,
+          offset,
+          items: allItems.slice(offset, offset + limit),
+          duplicates: allDups.slice(offset, offset + limit),
+        }),
+      });
       return;
     }
 
@@ -988,6 +1366,13 @@ async function installAdminMocks(page: Page): Promise<Harness> {
 
     if (method === 'POST' && pathname === '/admin/v1/items/merge') {
       const payload = (body ?? {}) as { target_item_id: number; source_item_ids: number[] };
+      const mergedSet = new Set(payload.source_item_ids);
+      state.diagnostics.duplicates = state.diagnostics.duplicates
+        .map((g) => ({
+          ...g,
+          items: g.items.filter((item) => !mergedSet.has(item.item_id)),
+        }))
+        .filter((g) => g.items.length > 1);
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -1614,6 +1999,164 @@ test.describe('Goby Admin UX Polish E2E (Hermetic Chromium)', () => {
     await navigateViaDrawer(/Compute Workers/i, /Compute Worker Fleet/i);
     await expect(page.locator('tbody tr', { hasText: 'gpu-worker-01' }).first()).toBeVisible();
     await assertNoHorizontalOverflow('Workers');
+
+    // 7. Media Health & Diagnostics (unmatched table + duplicate cards)
+    await navigateViaDrawer(/Media Health/i, /Media Health & Diagnostics/i);
+    await expect(page.locator('tbody tr', { hasText: 'Dune.2021.Unmatched.Rip' }).first()).toBeVisible();
+    await assertNoHorizontalOverflow('Diagnostics (Unmatched table)');
+
+    await page.getByRole('tab', { name: /Duplicates/i }).click();
+    await expect(page.locator('.diag-dup-card').first()).toBeVisible();
+    await assertNoHorizontalOverflow('Diagnostics (Duplicates cards)');
+
+    expect(harness.pageErrors).toEqual([]);
+    expect(harness.legacyRequests).toEqual([]);
+  });
+
+  test('6. Media Health & Diagnostics: all 6 tabs, Identify jump, Auto-Scrape, Re-probe single/batch, Rescan Folder & Duplicate Merge (1440x1000)', async ({
+    page,
+  }) => {
+    const harness = await installAdminMocks(page);
+    await signIn(page);
+
+    // Overview displays the Media Health Summary callout and jumps to #/diagnostics.
+    const mediaCallout = page.locator('.media-health-callout');
+    await expect(mediaCallout).toBeVisible();
+    await expect(mediaCallout).toContainText('1 unmatched');
+    await expect(mediaCallout).toContainText('1 probe failed');
+    await mediaCallout.getByRole('button', { name: /Inspect Media Health/i }).click();
+
+    await expect(page.getByRole('heading', { name: 'Media Health & Diagnostics' })).toBeVisible();
+    await expect(page).toHaveURL(/#\/diagnostics$/);
+    await expect(page.getByText('Orphan Assets: 2')).toBeVisible();
+
+    // 1. Unmatched tab: Auto-Scrape queues rescrape + Identify jumps directly to #/metadata/42.
+    const unmatchedRow = page.locator('tbody tr', { hasText: 'Dune.2021.Unmatched.Rip' }).first();
+    await expect(unmatchedRow).toBeVisible();
+
+    const rescrapePromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/items/42/rescrape') && res.request().method() === 'POST',
+    );
+    await unmatchedRow.getByRole('button', { name: /^Auto-Scrape$/i }).click();
+    const rescrapeResp = await rescrapePromise;
+    expect(rescrapeResp.status()).toBe(202);
+    await expect(page.locator('.toast-stack .toast-item.toast-ok').last()).toContainText(
+      /Queued metadata scrape job #618/i,
+    );
+
+    await unmatchedRow.getByRole('button', { name: /^Identify$/i }).click();
+    await expect(page).toHaveURL(/#\/metadata\/42$/);
+    await expect(page.getByRole('heading', { name: /Canonical Metadata/i })).toBeVisible();
+    await expect(page.locator('#meta-title')).toHaveValue('Dune');
+
+    // Navigate back to Media Health via sidebar.
+    await page.getByRole('button', { name: /Media Health/i }).click();
+    await expect(page.getByRole('heading', { name: 'Media Health & Diagnostics' })).toBeVisible();
+
+    // 2. Missing Poster tab.
+    await page.getByRole('tab', { name: /Missing Poster/i }).click();
+    await expect(page.locator('tbody tr', { hasText: 'Arrival' }).first()).toBeVisible();
+
+    // 3. Probe Failed tab: single Re-probe + guarded batch Re-probe All Failed.
+    await page.getByRole('tab', { name: /Probe Failed/i }).click();
+    const failedRow = page.locator('tbody tr', { hasText: 'Dune.Corrupt.mkv' }).first();
+    await expect(failedRow).toBeVisible();
+
+    const singleReprobePromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/assets/7101/reprobe') && res.request().method() === 'POST',
+    );
+    await failedRow.getByRole('button', { name: /^Re-probe$/i }).click();
+    const singleReprobeResp = await singleReprobePromise;
+    expect(singleReprobeResp.status()).toBe(202);
+    await expect(page.locator('.toast-stack .toast-item.toast-ok').last()).toContainText(
+      /Queued re-probe job #615/i,
+    );
+
+    await page.getByRole('button', { name: /^Re-probe All Failed$/i }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Re-probe All Failed Assets');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    expect(harness.findRequests('POST', '/admin/v1/libraries/1/reprobe')).toHaveLength(0);
+
+    await page.getByRole('button', { name: /^Re-probe All Failed$/i }).click();
+    await expect(dialog).toBeVisible();
+    const batchReprobePromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/libraries/1/reprobe') && res.request().method() === 'POST',
+    );
+    await dialog.getByRole('button', { name: /^Confirm Re-probe Failed$/i }).click();
+    const batchReprobeResp = await batchReprobePromise;
+    expect(batchReprobeResp.status()).toBe(202);
+    expect(harness.findRequests('POST', '/admin/v1/libraries/1/reprobe')[0].body).toEqual({
+      scope: 'failed',
+    });
+    await expect(page.locator('.toast-stack .toast-item.toast-ok').last()).toContainText(
+      /Queued 1 re-probe job/i,
+    );
+
+    // 4. Probe Pending tab.
+    await page.getByRole('tab', { name: /Probe Pending/i }).click();
+    await expect(page.locator('tbody tr', { hasText: 'Frieren.S01E01.mkv' }).first()).toBeVisible();
+    await expect(page.getByRole('button', { name: /^Re-probe All Pending$/i })).toBeVisible();
+
+    // 5. Missing Files tab: Rescan Folder sends parentDirPrefix.
+    await page.getByRole('tab', { name: /Missing Files/i }).click();
+    const missingRow = page.locator('tbody tr', { hasText: 'Lost.Film.2020.mkv' }).first();
+    await expect(missingRow).toBeVisible();
+    const rescanPromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/libraries/1/scan') && res.request().method() === 'POST',
+    );
+    await missingRow.getByRole('button', { name: /^Rescan Folder$/i }).click();
+    const rescanResp = await rescanPromise;
+    expect(rescanResp.status()).toBe(202);
+    expect(harness.findRequests('POST', '/admin/v1/libraries/1/scan')[0].body).toEqual({
+      force: true,
+      prefix: 'Sci-Fi/Lost Film (2020)',
+    });
+    await expect(page.locator('.toast-stack .toast-item.toast-ok').last()).toContainText(
+      /Queued folder rescan job #612/i,
+    );
+
+    // 6. Duplicates tab: select target and Merge into Target via ConfirmDialog.
+    await page.getByRole('tab', { name: /Duplicates/i }).click();
+    const dupCard = page.locator('.diag-dup-card').first();
+    await expect(dupCard).toBeVisible();
+    await expect(dupCard).toContainText('External ID');
+    await expect(dupCard).toContainText('tmdb:438631');
+
+    // Default target should be #42 (2 versions, has poster). Switch to #43, then back to #42.
+    const radios = dupCard.locator('input[type="radio"]');
+    await expect(radios.nth(0)).toBeChecked();
+    await radios.nth(1).check();
+    await expect(radios.nth(1)).toBeChecked();
+    await radios.nth(0).check();
+    await expect(radios.nth(0)).toBeChecked();
+
+    await dupCard.getByRole('button', { name: /^Merge into Target$/i }).click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText('Merge Duplicate Group into #42');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    expect(harness.findRequests('POST', '/admin/v1/items/merge')).toHaveLength(0);
+
+    await dupCard.getByRole('button', { name: /^Merge into Target$/i }).click();
+    await expect(dialog).toBeVisible();
+    const mergeRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/admin/v1/items/merge') && res.request().method() === 'POST',
+    );
+    await dialog.getByRole('button', { name: /^Confirm Merge$/i }).click();
+    const mergeResp = await mergeRespPromise;
+    expect(mergeResp.status()).toBe(200);
+    expect(harness.findRequests('POST', '/admin/v1/items/merge')[0].body).toEqual({
+      target_item_id: 42,
+      source_item_ids: [43],
+    });
+    await expect(page.locator('.toast-stack .toast-item.toast-ok').last()).toContainText(
+      /Merged 1 item\(s\) into #42/i,
+    );
+    await expect(page.locator('.diag-dup-card')).toHaveCount(0);
+    await expect(page.locator('.diag-empty-healthy')).toContainText(/No duplicate groups detected/i);
 
     expect(harness.pageErrors).toEqual([]);
     expect(harness.legacyRequests).toEqual([]);
