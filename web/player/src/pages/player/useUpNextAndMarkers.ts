@@ -1,0 +1,179 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, type ItemSummary, type MarkerDTO, type PlaybackSessionResponse } from '../../lib/api.ts';
+import {
+  DEFAULT_UP_NEXT_COUNTDOWN_SEC,
+  shouldShowUpNext,
+  shouldTickUpNextCountdown,
+} from '../../lib/upNext.ts';
+import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
+
+export interface UseUpNextAndMarkersOptions {
+  itemId: number;
+  session: PlaybackSessionResponse | null;
+  nextEpisode: ItemSummary | null;
+  loading: boolean;
+  error: string;
+  positionMs: number;
+  durationMs: number;
+  paused: boolean;
+  ended: boolean;
+  prefs: UserPlaybackPrefs;
+  onUpdatePrefs?: (patch: Partial<UserPlaybackPrefs>) => Promise<void>;
+  onPlayItem?: (itemId: number, restart?: boolean, assetId?: number) => void;
+  flushDebouncedPrefs: () => void;
+  sendStopOnce: () => void;
+  seekToMs: (targetMs: number) => void;
+  onNotify: (message: string) => void;
+}
+
+export function useUpNextAndMarkers({
+  itemId,
+  session,
+  nextEpisode,
+  loading,
+  error,
+  positionMs,
+  durationMs,
+  paused,
+  ended,
+  prefs,
+  onUpdatePrefs,
+  onPlayItem,
+  flushDebouncedPrefs,
+  sendStopOnce,
+  seekToMs,
+  onNotify,
+}: UseUpNextAndMarkersOptions) {
+  const [upNextDismissed, setUpNextDismissed] = useState(false);
+  const [upNextCountdown, setUpNextCountdown] = useState<number>(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
+  const [autoPlayNext, setAutoPlayNext] = useState<boolean>(prefs.auto_play_next);
+  const autoSkippedMarkersRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setAutoPlayNext(prefs.auto_play_next);
+  }, [prefs.auto_play_next]);
+
+  useEffect(() => {
+    setUpNextDismissed(false);
+  }, [itemId]);
+
+  const handlePlayNextEpisode = useCallback(() => {
+    if (!nextEpisode || !onPlayItem) return;
+    flushDebouncedPrefs();
+    sendStopOnce();
+    onPlayItem(nextEpisode.id, false);
+  }, [nextEpisode, onPlayItem, flushDebouncedPrefs, sendStopOnce]);
+
+  const creditsMarker = session?.markers.find((m) => m.kind === 'credits');
+  const upNextVisible = Boolean(
+    nextEpisode &&
+      onPlayItem &&
+      !upNextDismissed &&
+      !loading &&
+      !error &&
+      shouldShowUpNext({
+        positionMs,
+        durationMs: durationMs || session?.duration_ms || 0,
+        ended,
+        creditsStartMs: creditsMarker?.start_ms,
+      }),
+  );
+
+  // Reset Up Next countdown only when card hides or auto-play is disabled.
+  useEffect(() => {
+    if (!upNextVisible || !autoPlayNext) {
+      setUpNextCountdown(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
+    }
+  }, [upNextVisible, autoPlayNext]);
+
+  // Tick Up Next countdown only while playing (or after video ended); pause cleanly when user pauses!
+  const upNextShouldTick = shouldTickUpNextCountdown({
+    visible: upNextVisible,
+    autoPlayNext,
+    paused,
+    ended,
+  });
+
+  useEffect(() => {
+    if (!upNextShouldTick) return undefined;
+    const timer = window.setInterval(() => {
+      setUpNextCountdown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [upNextShouldTick]);
+
+  useEffect(() => {
+    if (upNextShouldTick && upNextCountdown === 0) {
+      handlePlayNextEpisode();
+    }
+  }, [upNextShouldTick, upNextCountdown, handlePlayNextEpisode]);
+
+  const activeMarker: MarkerDTO | undefined = session?.markers.find(
+    (m) =>
+      (m.kind === 'intro' || m.kind === 'recap' || m.kind === 'credits') &&
+      positionMs >= m.start_ms &&
+      positionMs < m.end_ms - 1000,
+  );
+
+  // Honor user auto-skip Intro / Credits preferences at most once per marker interval.
+  useEffect(() => {
+    if (!activeMarker || loading || error) return;
+    const shouldSkipIntro = activeMarker.kind === 'intro' && prefs.auto_skip_intro;
+    const shouldSkipCredits =
+      activeMarker.kind === 'credits' && prefs.auto_skip_credits && !upNextVisible;
+    if (!shouldSkipIntro && !shouldSkipCredits) return;
+    const key = `${activeMarker.kind}:${activeMarker.start_ms}:${activeMarker.end_ms}`;
+    if (autoSkippedMarkersRef.current.has(key)) return;
+    autoSkippedMarkersRef.current.add(key);
+    seekToMs(activeMarker.end_ms);
+    onNotify(
+      `Auto-skipped ${activeMarker.title || (activeMarker.kind === 'credits' ? 'Credits' : 'Intro')}`,
+    );
+  }, [
+    activeMarker,
+    loading,
+    error,
+    prefs.auto_skip_intro,
+    prefs.auto_skip_credits,
+    upNextVisible,
+    seekToMs,
+    onNotify,
+  ]);
+
+  const handleToggleAutoPlayNext = useCallback(
+    (next: boolean) => {
+      setAutoPlayNext(next);
+      if (onUpdatePrefs) {
+        void onUpdatePrefs({ auto_play_next: next }).catch(() => undefined);
+      }
+    },
+    [onUpdatePrefs],
+  );
+
+  const nextEpisodeThumbUrl = useMemo(() => {
+    const raw = nextEpisode?.backdrop_url || nextEpisode?.poster_url || '';
+    if (!raw) return '';
+    try {
+      return api.resolveMediaUrl(raw);
+    } catch {
+      return '';
+    }
+  }, [nextEpisode?.backdrop_url, nextEpisode?.poster_url]);
+
+  const upNextProgressPct = Math.max(
+    0,
+    Math.min(100, (upNextCountdown / DEFAULT_UP_NEXT_COUNTDOWN_SEC) * 100),
+  );
+
+  return {
+    upNextVisible,
+    upNextCountdown,
+    upNextProgressPct,
+    autoPlayNext,
+    nextEpisodeThumbUrl,
+    activeMarker,
+    dismissUpNext: useCallback(() => setUpNextDismissed(true), []),
+    handlePlayNextEpisode,
+    handleToggleAutoPlayNext,
+  };
+}

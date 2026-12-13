@@ -1,0 +1,285 @@
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { api, type PlaybackSessionResponse, type SubtitleTrackDTO } from '../../lib/api.ts';
+import {
+  loadJassubRuntime,
+  type JassubInstanceLike,
+} from '../../lib/subtitles/ass/jassubRuntime.ts';
+import { PgsCanvasRenderer } from '../../lib/subtitles/pgs/renderer.ts';
+import {
+  canRenderClientPGS,
+  disableClientASS,
+  disableClientPGS,
+} from '../../lib/subtitles/subtitleCapabilities.ts';
+import {
+  applyVttBottomOffset,
+  isAssCodec,
+  isPgsCodec,
+  isVttOrSrtCodec,
+  resolveAssFontUrls,
+  shiftVttTimestamps,
+  srtToWebVtt,
+} from '../../lib/subtitles/vtt.ts';
+
+export interface UseSubtitleRendererOptions {
+  videoRef: RefObject<HTMLVideoElement | null>;
+  assCanvasRef: RefObject<HTMLCanvasElement | null>;
+  pgsCanvasRef: RefObject<HTMLCanvasElement | null>;
+  session: PlaybackSessionResponse | null;
+  selectedSubIdx: number;
+  subtitleOffsetMs: number;
+  subBottomOffset: number;
+  onNotify: (message: string) => void;
+  onFallbackRenegotiate: () => void;
+}
+
+export function useSubtitleRenderer({
+  videoRef,
+  assCanvasRef,
+  pgsCanvasRef,
+  session,
+  selectedSubIdx,
+  subtitleOffsetMs,
+  subBottomOffset,
+  onNotify,
+  onFallbackRenegotiate,
+}: UseSubtitleRendererOptions): { vttBlobUrl: string } {
+  const [vttBlobUrl, setVttBlobUrl] = useState<string>('');
+
+  const subtitleOffsetMsRef = useRef<number>(subtitleOffsetMs);
+  subtitleOffsetMsRef.current = subtitleOffsetMs;
+  const subBottomOffsetRef = useRef<number>(subBottomOffset);
+  subBottomOffsetRef.current = subBottomOffset;
+  const rawVttRef = useRef<string>('');
+  const vttBlobUrlRef = useRef<string>('');
+  const jassubRef = useRef<JassubInstanceLike | null>(null);
+  const pgsRendererRef = useRef<PgsCanvasRenderer | null>(null);
+
+  const buildProcessedVtt = useCallback((rawVtt: string, offsetMs: number, bottomOffset: number) => {
+    const shifted = shiftVttTimestamps(rawVtt, offsetMs);
+    return applyVttBottomOffset(shifted, bottomOffset);
+  }, []);
+
+  // External subtitles: ASS via bundled jassub WASM canvas, PGS via Canvas bitmap renderer, OR VTT/SRT via <track>.
+  useEffect(() => {
+    const video = videoRef.current;
+    const canvas = assCanvasRef.current;
+    const pgsCanvas = pgsCanvasRef.current;
+    if (!video || !session) return;
+
+    const track: SubtitleTrackDTO | undefined =
+      selectedSubIdx >= 0
+        ? session.subtitle_tracks.find((t) => t.index === selectedSubIdx)
+        : undefined;
+
+    if (!track || !track.url || session.subtitle_delivery === 'burn_in') {
+      rawVttRef.current = '';
+      if (vttBlobUrlRef.current) {
+        URL.revokeObjectURL(vttBlobUrlRef.current);
+        vttBlobUrlRef.current = '';
+      }
+      setVttBlobUrl('');
+      return;
+    }
+
+    let resolvedSubUrl: string;
+    try {
+      resolvedSubUrl = api.resolveMediaUrl(track.url);
+    } catch {
+      rawVttRef.current = '';
+      setVttBlobUrl('');
+      return;
+    }
+
+    const controller = new AbortController();
+    let jassubInstance: JassubInstanceLike | null = null;
+    let pgsRenderer: PgsCanvasRenderer | null = null;
+
+    if (isAssCodec(track.codec)) {
+      rawVttRef.current = '';
+      setVttBlobUrl('');
+      void (async () => {
+        try {
+          const resp = await fetch(resolvedSubUrl, {
+            signal: controller.signal,
+            credentials: 'omit',
+          });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const scriptText = await resp.text();
+          if (controller.signal.aborted) return;
+
+          const bundle = await loadJassubRuntime();
+          if (controller.signal.aborted) return;
+
+          const embeddedFontUrls = resolveAssFontUrls(session.font_urls, (rawUrl) =>
+            api.resolveMediaUrl(rawUrl),
+          );
+
+          jassubInstance = bundle.createInstance({
+            video,
+            canvas: canvas ?? undefined,
+            subContent: scriptText,
+            timeOffset: -(subtitleOffsetMsRef.current / 1000),
+            workerUrl: bundle.assets.workerUrl,
+            wasmUrl: bundle.assets.wasmUrl,
+            modernWasmUrl: bundle.assets.modernWasmUrl,
+            wasmWorkerUrl: bundle.assets.wasmWorkerUrl,
+            modernWasmWorkerUrl: bundle.assets.modernWasmWorkerUrl,
+            ...(embeddedFontUrls.length > 0 ? { fonts: embeddedFontUrls } : {}),
+            availableFonts: { 'liberation sans': bundle.assets.defaultFontUrl },
+            defaultFont: 'liberation sans',
+            queryFonts: false,
+            libassMemoryLimit: 64,
+            libassGlyphLimit: 2048,
+          });
+          jassubRef.current = jassubInstance;
+          await jassubInstance.ready;
+        } catch (err) {
+          if (controller.signal.aborted) return;
+          disableClientASS();
+          onNotify(
+            err instanceof Error
+              ? `Client ASS subtitle fallback: ${err.message}`
+              : 'Client ASS subtitle failed; switching to server fallback.',
+          );
+          onFallbackRenegotiate();
+        }
+      })();
+    } else if (isPgsCodec(track.codec)) {
+      rawVttRef.current = '';
+      setVttBlobUrl('');
+      if (pgsCanvas && canRenderClientPGS()) {
+        const renderer = new PgsCanvasRenderer({
+          video,
+          canvas: pgsCanvas,
+          url: resolvedSubUrl,
+          timeOffsetMs: subtitleOffsetMsRef.current,
+        });
+        pgsRenderer = renderer;
+        pgsRendererRef.current = renderer;
+        void renderer.load().catch((err) => {
+          if (controller.signal.aborted) return;
+          disableClientPGS();
+          onNotify(
+            err instanceof Error
+              ? `Client PGS subtitle fallback: ${err.message}`
+              : 'Client PGS subtitle failed; switching to server fallback.',
+          );
+          onFallbackRenegotiate();
+        });
+      }
+    } else if (isVttOrSrtCodec(track.codec)) {
+      void (async () => {
+        try {
+          const resp = await fetch(resolvedSubUrl, {
+            signal: controller.signal,
+            credentials: 'omit',
+          });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const raw = await resp.text();
+          if (controller.signal.aborted) return;
+          const vtt = srtToWebVtt(raw);
+          rawVttRef.current = vtt;
+          const processed = buildProcessedVtt(
+            vtt,
+            subtitleOffsetMsRef.current,
+            subBottomOffsetRef.current,
+          );
+          const nextUrl = URL.createObjectURL(new Blob([processed], { type: 'text/vtt' }));
+          if (vttBlobUrlRef.current) {
+            URL.revokeObjectURL(vttBlobUrlRef.current);
+          }
+          vttBlobUrlRef.current = nextUrl;
+          setVttBlobUrl(nextUrl);
+        } catch {
+          if (!controller.signal.aborted) {
+            rawVttRef.current = '';
+            setVttBlobUrl('');
+          }
+        }
+      })();
+    } else {
+      rawVttRef.current = '';
+      setVttBlobUrl('');
+    }
+
+    return () => {
+      controller.abort();
+      if (jassubInstance) {
+        if (jassubRef.current === jassubInstance) {
+          jassubRef.current = null;
+        }
+        void jassubInstance.destroy().catch(() => undefined);
+      }
+      if (pgsRenderer) {
+        if (pgsRendererRef.current === pgsRenderer) {
+          pgsRendererRef.current = null;
+        }
+        pgsRenderer.dispose();
+      }
+      if (vttBlobUrlRef.current) {
+        URL.revokeObjectURL(vttBlobUrlRef.current);
+        vttBlobUrlRef.current = '';
+      }
+      rawVttRef.current = '';
+    };
+  }, [
+    videoRef,
+    assCanvasRef,
+    pgsCanvasRef,
+    session,
+    selectedSubIdx,
+    onNotify,
+    onFallbackRenegotiate,
+    buildProcessedVtt,
+  ]);
+
+  // Apply live subtitle timing offset and vertical bottom offset without network re-fetch.
+  useEffect(() => {
+    if (jassubRef.current) {
+      jassubRef.current.timeOffset = -(subtitleOffsetMs / 1000);
+      void jassubRef.current.resize(true).catch(() => undefined);
+    }
+    if (pgsRendererRef.current) {
+      pgsRendererRef.current.setTimeOffsetMs(subtitleOffsetMs);
+    }
+    if (rawVttRef.current) {
+      const processed = buildProcessedVtt(rawVttRef.current, subtitleOffsetMs, subBottomOffset);
+      const nextUrl = URL.createObjectURL(new Blob([processed], { type: 'text/vtt' }));
+      if (vttBlobUrlRef.current) {
+        URL.revokeObjectURL(vttBlobUrlRef.current);
+      }
+      vttBlobUrlRef.current = nextUrl;
+      setVttBlobUrl(nextUrl);
+    }
+  }, [subtitleOffsetMs, subBottomOffset, buildProcessedVtt]);
+
+  // Synchronize HTMLMediaElement.textTracks mode so dynamically mounted/removed WebVTT
+  // <track> elements immediately display cues or turn completely off in Chromium/WebKit.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const syncTracks = () => {
+      const tracks = video.textTracks;
+      if (!tracks) return;
+      if (!vttBlobUrl) {
+        for (let i = 0; i < tracks.length; i += 1) {
+          tracks[i]!.mode = 'disabled';
+        }
+        return;
+      }
+      for (let i = 0; i < tracks.length; i += 1) {
+        tracks[i]!.mode = i === tracks.length - 1 ? 'showing' : 'disabled';
+      }
+    };
+
+    syncTracks();
+    const list = video.textTracks;
+    list?.addEventListener?.('addtrack', syncTracks);
+    return () => {
+      list?.removeEventListener?.('addtrack', syncTracks);
+    };
+  }, [videoRef, vttBlobUrl, selectedSubIdx, session]);
+
+  return { vttBlobUrl };
+}

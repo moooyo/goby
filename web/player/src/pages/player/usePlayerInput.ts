@@ -1,0 +1,369 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  type Dispatch,
+  type MouseEvent as ReactMouseEvent,
+  type MutableRefObject,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+  type SetStateAction,
+} from 'react';
+import type { ItemSummary, MarkerDTO } from '../../lib/api.ts';
+import { formatTimestampMs } from '../../lib/format.ts';
+import { stepPlaybackSpeed } from '../../lib/upNext.ts';
+import { formatSubtitleOffsetMs } from '../../lib/preferences.ts';
+import { digitKeyToSeekMs, shouldIgnorePlayerShortcut } from '../../lib/playerShortcuts.ts';
+import type { IconName } from '../../components/Icons';
+import { DOUBLE_CLICK_DELAY_MS, DOUBLE_TAP_WINDOW_MS } from './types.ts';
+
+export interface UsePlayerInputOptions {
+  subTuneAnchorRef: RefObject<HTMLDivElement | null>;
+  showShortcuts: boolean;
+  setShowShortcuts: Dispatch<SetStateAction<boolean>>;
+  showSubTune: boolean;
+  setShowSubTune: Dispatch<SetStateAction<boolean>>;
+  showMobileSheet: boolean;
+  setShowMobileSheet: Dispatch<SetStateAction<boolean>>;
+  setSubtitleOffsetMs: Dispatch<SetStateAction<number>>;
+  effectiveDurationMs: number;
+  volumeRef: MutableRefObject<number>;
+  mutedRef: MutableRefObject<boolean>;
+  playbackRateRef: MutableRefObject<number>;
+  pipSupported: boolean;
+  activeMarker: MarkerDTO | undefined;
+  nextEpisode: ItemSummary | null;
+  hasOnPlayItem: boolean;
+  handleExit: () => void;
+  wakeChrome: () => void;
+  toggleChromeIdleOnTap: () => void;
+  flashHud: (label: string, icon?: IconName) => void;
+  onNotify: (message: string) => void;
+  togglePlayPause: (showHud?: boolean) => void;
+  seekByMs: (deltaMs: number, showHud?: boolean) => void;
+  seekToMs: (targetMs: number) => void;
+  updateVolume: (nextVol: number, showHud?: boolean) => void;
+  updatePlaybackRate: (nextRate: number, showHud?: boolean) => void;
+  toggleMute: (showHud?: boolean) => void;
+  cycleSubtitles: () => void;
+  toggleFullscreen: () => void;
+  togglePip: () => void;
+  triggerSkipActiveMarker: () => void;
+  handlePlayNextEpisode: () => void;
+}
+
+export function usePlayerInput({
+  subTuneAnchorRef,
+  showShortcuts,
+  setShowShortcuts,
+  showSubTune,
+  setShowSubTune,
+  showMobileSheet,
+  setShowMobileSheet,
+  setSubtitleOffsetMs,
+  effectiveDurationMs,
+  volumeRef,
+  mutedRef,
+  playbackRateRef,
+  pipSupported,
+  activeMarker,
+  nextEpisode,
+  hasOnPlayItem,
+  handleExit,
+  wakeChrome,
+  toggleChromeIdleOnTap,
+  flashHud,
+  onNotify,
+  togglePlayPause,
+  seekByMs,
+  seekToMs,
+  updateVolume,
+  updatePlaybackRate,
+  toggleMute,
+  cycleSubtitles,
+  toggleFullscreen,
+  togglePip,
+  triggerSkipActiveMarker,
+  handlePlayNextEpisode,
+}: UsePlayerInputOptions) {
+  const clickTimerRef = useRef<number | null>(null);
+  const lastPointerTypeRef = useRef<string>('mouse');
+  const lastTapRef = useRef<{ time: number; zone: 'left' | 'center' | 'right' } | null>(null);
+  const tapTimerRef = useRef<number | null>(null);
+
+  // Clear click/tap gesture timers on unmount.
+  useEffect(() => {
+    return () => {
+      if (clickTimerRef.current !== null) {
+        window.clearTimeout(clickTimerRef.current);
+        clickTimerRef.current = null;
+      }
+      if (tapTimerRef.current !== null) {
+        window.clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Keyboard shortcuts while player is mounted.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        shouldIgnorePlayerShortcut({
+          key: event.key,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          altKey: event.altKey,
+          target: event.target as HTMLElement | null,
+        })
+      ) {
+        return;
+      }
+
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (showShortcuts) {
+          setShowShortcuts(false);
+          return;
+        }
+        if (showSubTune) {
+          setShowSubTune(false);
+          return;
+        }
+        if (showMobileSheet) {
+          setShowMobileSheet(false);
+          return;
+        }
+        handleExit();
+        return;
+      }
+
+      wakeChrome();
+
+      const digitTarget = digitKeyToSeekMs(event.key, effectiveDurationMs);
+      if (digitTarget !== null) {
+        event.preventDefault();
+        seekToMs(digitTarget);
+        flashHud(`${Number.parseInt(event.key, 10) * 10}% · ${formatTimestampMs(digitTarget)}`);
+        return;
+      }
+
+      switch (event.key) {
+        case ' ':
+        case 'k':
+        case 'K':
+          event.preventDefault();
+          togglePlayPause(true);
+          break;
+        case '[':
+          event.preventDefault();
+          setSubtitleOffsetMs((prev) => {
+            const next = Math.max(-30_000, prev - 100);
+            const label = formatSubtitleOffsetMs(next);
+            onNotify(`Subtitle timing: ${label}`);
+            flashHud(`Subtitles ${label}`, 'subtitles');
+            return next;
+          });
+          break;
+        case ']':
+          event.preventDefault();
+          setSubtitleOffsetMs((prev) => {
+            const next = Math.min(30_000, prev + 100);
+            const label = formatSubtitleOffsetMs(next);
+            onNotify(`Subtitle timing: ${label}`);
+            flashHud(`Subtitles ${label}`, 'subtitles');
+            return next;
+          });
+          break;
+        case 'ArrowLeft':
+        case 'j':
+        case 'J':
+          event.preventDefault();
+          seekByMs(-10_000, true);
+          break;
+        case 'ArrowRight':
+        case 'l':
+        case 'L':
+          event.preventDefault();
+          seekByMs(10_000, true);
+          break;
+        case 'ArrowUp':
+          event.preventDefault();
+          updateVolume((mutedRef.current ? 0 : volumeRef.current) + 0.05, true);
+          break;
+        case 'ArrowDown':
+          event.preventDefault();
+          updateVolume((mutedRef.current ? 0 : volumeRef.current) - 0.05, true);
+          break;
+        case '<':
+          event.preventDefault();
+          updatePlaybackRate(stepPlaybackSpeed(playbackRateRef.current, -1), true);
+          break;
+        case '>':
+          event.preventDefault();
+          updatePlaybackRate(stepPlaybackSpeed(playbackRateRef.current, 1), true);
+          break;
+        case 'm':
+        case 'M':
+          event.preventDefault();
+          toggleMute(true);
+          break;
+        case 'c':
+        case 'C':
+          event.preventDefault();
+          cycleSubtitles();
+          break;
+        case 'f':
+        case 'F':
+          event.preventDefault();
+          toggleFullscreen();
+          break;
+        case 'p':
+        case 'P':
+          if (pipSupported) {
+            event.preventDefault();
+            togglePip();
+          }
+          break;
+        case 's':
+        case 'S':
+          if (activeMarker) {
+            event.preventDefault();
+            triggerSkipActiveMarker();
+          }
+          break;
+        case 'n':
+        case 'N':
+          if (nextEpisode && hasOnPlayItem) {
+            event.preventDefault();
+            handlePlayNextEpisode();
+          }
+          break;
+        case '?':
+          event.preventDefault();
+          setShowShortcuts((v) => !v);
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    showShortcuts,
+    setShowShortcuts,
+    showSubTune,
+    setShowSubTune,
+    showMobileSheet,
+    setShowMobileSheet,
+    setSubtitleOffsetMs,
+    handleExit,
+    wakeChrome,
+    effectiveDurationMs,
+    seekToMs,
+    flashHud,
+    togglePlayPause,
+    onNotify,
+    seekByMs,
+    updateVolume,
+    volumeRef,
+    mutedRef,
+    updatePlaybackRate,
+    playbackRateRef,
+    toggleMute,
+    cycleSubtitles,
+    toggleFullscreen,
+    pipSupported,
+    togglePip,
+    activeMarker,
+    triggerSkipActiveMarker,
+    nextEpisode,
+    hasOnPlayItem,
+    handlePlayNextEpisode,
+  ]);
+
+  // Close the Subtitle Sync popover when clicking elsewhere in the topbar or control bar
+  // (while keeping it open when clicking the video viewport so users can pause/resume while syncing).
+  useEffect(() => {
+    if (!showSubTune) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (subTuneAnchorRef.current?.contains(target)) return;
+      if (target.closest('.player-topbar, .player-controls')) {
+        setShowSubTune(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [showSubTune, subTuneAnchorRef, setShowSubTune]);
+
+  const handleVideoPointerDown = useCallback((event: ReactPointerEvent<HTMLVideoElement>) => {
+    lastPointerTypeRef.current = event.pointerType || 'mouse';
+  }, []);
+
+  const handleVideoClick = useCallback(
+    (event: ReactMouseEvent<HTMLVideoElement>) => {
+      const pointerType = lastPointerTypeRef.current;
+
+      if (pointerType === 'touch') {
+        const rect = event.currentTarget.getBoundingClientRect();
+        const ratio = rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0.5;
+        const zone: 'left' | 'center' | 'right' =
+          ratio < 0.33 ? 'left' : ratio > 0.67 ? 'right' : 'center';
+        const now = Date.now();
+        const prev = lastTapRef.current;
+
+        if (prev && now - prev.time <= DOUBLE_TAP_WINDOW_MS && prev.zone === zone) {
+          lastTapRef.current = null;
+          if (tapTimerRef.current !== null) {
+            window.clearTimeout(tapTimerRef.current);
+            tapTimerRef.current = null;
+          }
+          if (zone === 'left') {
+            seekByMs(-10_000, true);
+          } else if (zone === 'right') {
+            seekByMs(10_000, true);
+          } else {
+            togglePlayPause(true);
+          }
+          return;
+        }
+
+        lastTapRef.current = { time: now, zone };
+        if (tapTimerRef.current !== null) {
+          window.clearTimeout(tapTimerRef.current);
+        }
+        tapTimerRef.current = window.setTimeout(() => {
+          tapTimerRef.current = null;
+          lastTapRef.current = null;
+          toggleChromeIdleOnTap();
+        }, DOUBLE_TAP_WINDOW_MS);
+        return;
+      }
+
+      // Mouse / pen: single click toggles play/pause; double-click toggles fullscreen cleanly.
+      wakeChrome();
+      if (event.detail >= 2) {
+        if (clickTimerRef.current !== null) {
+          window.clearTimeout(clickTimerRef.current);
+          clickTimerRef.current = null;
+        }
+        toggleFullscreen();
+        return;
+      }
+
+      if (clickTimerRef.current !== null) {
+        window.clearTimeout(clickTimerRef.current);
+      }
+      clickTimerRef.current = window.setTimeout(() => {
+        clickTimerRef.current = null;
+        togglePlayPause(true);
+      }, DOUBLE_CLICK_DELAY_MS);
+    },
+    [seekByMs, togglePlayPause, toggleFullscreen, wakeChrome, toggleChromeIdleOnTap],
+  );
+
+  return {
+    handleVideoPointerDown,
+    handleVideoClick,
+  };
+}

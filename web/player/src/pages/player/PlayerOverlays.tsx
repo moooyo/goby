@@ -1,0 +1,457 @@
+import type { ItemSummary, MarkerDTO, PlaybackSessionResponse } from '../../lib/api.ts';
+import { formatEpisodeCode, formatSubtitleLabel, formatTimestampMs } from '../../lib/format.ts';
+import type { QualityOption } from '../../lib/quality.ts';
+import { formatPlaybackSpeedLabel, PLAYBACK_SPEED_OPTIONS } from '../../lib/upNext.ts';
+import { formatSubtitleOffsetMs } from '../../lib/preferences.ts';
+import { PLAYER_SHORTCUT_LEGEND } from '../../lib/playerShortcuts.ts';
+import { Icon } from '../../components/Icons';
+import { blurOnPointerClick, type HudFeedback } from './types.ts';
+
+export interface PlayerOverlaysProps {
+  hudFeedback: HudFeedback | null;
+  loading: boolean;
+  error: string;
+  onRetry: () => void;
+  onExit: () => void;
+  activeMarker: MarkerDTO | undefined;
+  onSkipActiveMarker: () => void;
+  upNextVisible: boolean;
+  nextEpisode: ItemSummary | null;
+  nextEpisodeThumbUrl: string;
+  autoPlayNext: boolean;
+  paused: boolean;
+  ended: boolean;
+  upNextCountdown: number;
+  upNextProgressPct: number;
+  onPlayNextEpisode: () => void;
+  onDismissUpNext: () => void;
+  onToggleAutoPlayNext: (next: boolean) => void;
+  showShortcuts: boolean;
+  onCloseShortcuts: () => void;
+  showMobileSheet: boolean;
+  onCloseMobileSheet: () => void;
+  session: PlaybackSessionResponse | null;
+  qualityOptions: readonly QualityOption[];
+  activeQualityOptionId: string;
+  onQualityChange: (nextId: string) => void;
+  selectedAudioIdx: number | undefined;
+  onAudioChange: (nextIdx: number) => void;
+  selectedSubIdx: number;
+  onSubtitleChange: (nextIdx: number) => void;
+  subtitleOffsetMs: number;
+  onAdjustSubtitleOffsetMs: (delta: number) => void;
+  onResetSubtitleOffsetMs: () => void;
+  canUpdatePrefs: boolean;
+  subFontScale: number;
+  subBgOpacity: number;
+  subBottomOffset: number;
+  onSubFontScaleChange: (next: number) => void;
+  onSubBgOpacityChange: (next: number) => void;
+  onSubBottomOffsetChange: (next: number) => void;
+  playbackRate: number;
+  onPlaybackRateChange: (nextRate: number) => void;
+  chapters: readonly MarkerDTO[];
+  activeChapter: MarkerDTO | null;
+  onSelectChapter: (startMs: number) => void;
+}
+
+export function PlayerOverlays({
+  hudFeedback,
+  loading,
+  error,
+  onRetry,
+  onExit,
+  activeMarker,
+  onSkipActiveMarker,
+  upNextVisible,
+  nextEpisode,
+  nextEpisodeThumbUrl,
+  autoPlayNext,
+  paused,
+  ended,
+  upNextCountdown,
+  upNextProgressPct,
+  onPlayNextEpisode,
+  onDismissUpNext,
+  onToggleAutoPlayNext,
+  showShortcuts,
+  onCloseShortcuts,
+  showMobileSheet,
+  onCloseMobileSheet,
+  session,
+  qualityOptions,
+  activeQualityOptionId,
+  onQualityChange,
+  selectedAudioIdx,
+  onAudioChange,
+  selectedSubIdx,
+  onSubtitleChange,
+  subtitleOffsetMs,
+  onAdjustSubtitleOffsetMs,
+  onResetSubtitleOffsetMs,
+  canUpdatePrefs,
+  subFontScale,
+  subBgOpacity,
+  subBottomOffset,
+  onSubFontScaleChange,
+  onSubBgOpacityChange,
+  onSubBottomOffsetChange,
+  playbackRate,
+  onPlaybackRateChange,
+  chapters,
+  activeChapter,
+  onSelectChapter,
+}: PlayerOverlaysProps) {
+  return (
+    <>
+      {hudFeedback && (
+        <div
+          key={hudFeedback.id}
+          className="player-hud-feedback"
+          role="status"
+          aria-live="polite"
+        >
+          {hudFeedback.icon && <Icon name={hudFeedback.icon} size={20} />}
+          <span>{hudFeedback.label}</span>
+        </div>
+      )}
+
+      {loading && (
+        <div className="player-overlay">
+          <div className="spinner" aria-label="Loading stream" />
+          <p>Preparing stream…</p>
+        </div>
+      )}
+
+      {error && (
+        <div className="player-overlay">
+          <p className="alert alert--error" role="alert">
+            {error}
+          </p>
+          <div className="player-overlay__actions">
+            <button type="button" className="btn btn--primary" onClick={onRetry}>
+              Retry
+            </button>
+            <button type="button" className="btn btn--ghost" onClick={onExit}>
+              Back
+            </button>
+          </div>
+        </div>
+      )}
+
+      {activeMarker && !(upNextVisible && activeMarker.kind === 'credits') && (
+        <button
+          type="button"
+          className="skip-marker-btn"
+          onClick={(e) => {
+            blurOnPointerClick(e);
+            onSkipActiveMarker();
+          }}
+        >
+          <Icon name="skipForward" size={16} />
+          <span>
+            Skip {activeMarker.title || (activeMarker.kind === 'credits' ? 'Credits' : 'Intro')}
+          </span>
+        </button>
+      )}
+
+      {upNextVisible && nextEpisode && (
+        <aside className="up-next-card" aria-label="Up Next">
+          {nextEpisodeThumbUrl && (
+            <div className="up-next-card__thumb">
+              <img src={nextEpisodeThumbUrl} alt="" />
+            </div>
+          )}
+          <div className="up-next-card__body">
+            <div className="up-next-card__kicker">
+              {autoPlayNext
+                ? paused && !ended
+                  ? `Up Next · Paused (${upNextCountdown}s)`
+                  : `Up Next · Playing in ${upNextCountdown}s`
+                : 'Up Next'}
+            </div>
+            <div className="up-next-card__title">
+              {formatEpisodeCode(nextEpisode.group_num, nextEpisode.item_num) ? (
+                <span className="up-next-card__code">
+                  {formatEpisodeCode(nextEpisode.group_num, nextEpisode.item_num)}
+                </span>
+              ) : null}
+              <strong>{nextEpisode.title}</strong>
+            </div>
+            {autoPlayNext && (
+              <div className="up-next-card__bar" aria-hidden="true">
+                <span style={{ width: `${upNextProgressPct}%` }} />
+              </div>
+            )}
+            <div className="up-next-card__actions">
+              <button type="button" className="btn btn--primary" onClick={onPlayNextEpisode}>
+                <Icon name="play" size={16} />
+                <span>Play Next</span>
+              </button>
+              <button type="button" className="btn btn--ghost" onClick={onDismissUpNext}>
+                Cancel
+              </button>
+            </div>
+            <label className="up-next-card__toggle">
+              <input
+                type="checkbox"
+                checked={autoPlayNext}
+                onChange={(e) => onToggleAutoPlayNext(e.target.checked)}
+              />
+              <span>Auto-play next</span>
+            </label>
+          </div>
+        </aside>
+      )}
+
+      {showShortcuts && (
+        <div
+          className="player-modal-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              onCloseShortcuts();
+            }
+          }}
+        >
+          <div
+            className="shortcuts-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Keyboard shortcuts"
+          >
+            <div className="shortcuts-modal__header">
+              <strong>Keyboard Shortcuts</strong>
+              <button
+                type="button"
+                className="btn btn--ghost btn--icon"
+                aria-label="Close keyboard shortcuts"
+                onClick={onCloseShortcuts}
+              >
+                <Icon name="close" size={16} />
+              </button>
+            </div>
+            <ul className="shortcuts-modal__list">
+              {PLAYER_SHORTCUT_LEGEND.map((entry) => (
+                <li key={entry.description} className="shortcuts-modal__row">
+                  <span>{entry.description}</span>
+                  <span className="shortcuts-modal__keys">
+                    {entry.keys.map((k) => (
+                      <kbd key={k}>{k}</kbd>
+                    ))}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
+      {showMobileSheet && (
+        <div
+          className="player-modal-backdrop player-modal-backdrop--sheet"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              onCloseMobileSheet();
+            }
+          }}
+        >
+          <div
+            className="player-mobile-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Playback settings and tracks"
+          >
+            <div className="player-mobile-sheet__header">
+              <strong>Tracks &amp; Settings</strong>
+              <button
+                type="button"
+                className="btn btn--ghost btn--icon"
+                aria-label="Close playback settings"
+                onClick={onCloseMobileSheet}
+              >
+                <Icon name="close" size={16} />
+              </button>
+            </div>
+
+            <div className="player-mobile-sheet__body">
+              {session && qualityOptions.length > 1 && (
+                <label className="player-mobile-sheet__field">
+                  <span>Quality</span>
+                  <select
+                    value={activeQualityOptionId}
+                    onChange={(e) => onQualityChange(e.target.value)}
+                  >
+                    {qualityOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              {session && session.audio_tracks.length > 0 && (
+                <label className="player-mobile-sheet__field">
+                  <span>Audio</span>
+                  <select
+                    value={selectedAudioIdx ?? session.selected_audio_idx}
+                    onChange={(e) => onAudioChange(Number(e.target.value))}
+                  >
+                    {session.audio_tracks.map((track) => (
+                      <option key={track.index} value={track.index}>
+                        {[
+                          track.title || track.language?.toUpperCase() || `Track ${track.index}`,
+                          track.codec.toUpperCase(),
+                          track.channels ? `${track.channels}ch` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              {session && session.subtitle_tracks.length > 0 && (
+                <label className="player-mobile-sheet__field">
+                  <span>Subtitles</span>
+                  <select
+                    value={selectedSubIdx}
+                    onChange={(e) => onSubtitleChange(Number(e.target.value))}
+                  >
+                    <option value={-1}>Subtitles Off</option>
+                    {session.subtitle_tracks.map((track) => (
+                      <option key={track.index} value={track.index}>
+                        {formatSubtitleLabel(track)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              {session && selectedSubIdx >= 0 && session.subtitle_delivery !== 'burn_in' && (
+                <div className="player-mobile-sheet__subtune">
+                  <div className="subtitle-tune-popover__header">
+                    <span>Subtitle Sync</span>
+                    <span className="subtitle-tune-popover__value">
+                      {formatSubtitleOffsetMs(subtitleOffsetMs)}
+                    </span>
+                  </div>
+                  <div className="subtitle-tune-popover__offsets">
+                    <button
+                      type="button"
+                      className="btn btn--ghost"
+                      onClick={() => onAdjustSubtitleOffsetMs(-500)}
+                    >
+                      -500ms
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--ghost"
+                      onClick={() => onAdjustSubtitleOffsetMs(-100)}
+                    >
+                      -100ms
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--ghost"
+                      onClick={onResetSubtitleOffsetMs}
+                    >
+                      0ms
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--ghost"
+                      onClick={() => onAdjustSubtitleOffsetMs(100)}
+                    >
+                      +100ms
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--ghost"
+                      onClick={() => onAdjustSubtitleOffsetMs(500)}
+                    >
+                      +500ms
+                    </button>
+                  </div>
+                  {canUpdatePrefs && (
+                    <div className="subtitle-tune-popover__styles">
+                      <label className="subtitle-tune-popover__slider">
+                        <span>Size ({Math.round(subFontScale * 100)}%)</span>
+                        <input
+                          type="range"
+                          min={0.75}
+                          max={1.75}
+                          step={0.05}
+                          value={subFontScale}
+                          onChange={(e) => onSubFontScaleChange(Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="subtitle-tune-popover__slider">
+                        <span>Background ({Math.round(subBgOpacity * 100)}%)</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={subBgOpacity}
+                          onChange={(e) => onSubBgOpacityChange(Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="subtitle-tune-popover__slider">
+                        <span>Bottom Offset ({subBottomOffset}%)</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={16}
+                          step={1}
+                          value={subBottomOffset}
+                          onChange={(e) => onSubBottomOffsetChange(Number(e.target.value))}
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <label className="player-mobile-sheet__field">
+                <span>Playback Speed</span>
+                <select
+                  value={playbackRate}
+                  onChange={(e) => onPlaybackRateChange(Number(e.target.value))}
+                >
+                  {PLAYBACK_SPEED_OPTIONS.map((rate) => (
+                    <option key={rate} value={rate}>
+                      {formatPlaybackSpeedLabel(rate)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {chapters.length > 0 && (
+                <label className="player-mobile-sheet__field">
+                  <span>Chapters</span>
+                  <select
+                    value={activeChapter ? activeChapter.start_ms : chapters[0]!.start_ms}
+                    onChange={(e) => {
+                      onSelectChapter(Number(e.target.value));
+                      onCloseMobileSheet();
+                    }}
+                  >
+                    {chapters.map((ch, idx) => (
+                      <option key={`${ch.start_ms}-${idx}`} value={ch.start_ms}>
+                        {`${formatTimestampMs(ch.start_ms)} · ${ch.title || `Chapter ${idx + 1}`}`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
