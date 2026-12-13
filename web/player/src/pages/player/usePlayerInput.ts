@@ -25,6 +25,8 @@ export interface UsePlayerInputOptions {
   subTuneAnchorRef: RefObject<HTMLDivElement | null>;
   showShortcuts: boolean;
   setShowShortcuts: Dispatch<SetStateAction<boolean>>;
+  showStats: boolean;
+  setShowStats: Dispatch<SetStateAction<boolean>>;
   showSubTune: boolean;
   setShowSubTune: Dispatch<SetStateAction<boolean>>;
   showMobileSheet: boolean;
@@ -59,6 +61,8 @@ export function usePlayerInput({
   subTuneAnchorRef,
   showShortcuts,
   setShowShortcuts,
+  showStats,
+  setShowStats,
   showSubTune,
   setShowSubTune,
   showMobileSheet,
@@ -149,6 +153,10 @@ export function usePlayerInput({
         event.preventDefault();
         if (showSubTune) {
           setShowSubTune(false);
+          return;
+        }
+        if (showStats) {
+          setShowStats(false);
           return;
         }
         handleExit();
@@ -254,6 +262,11 @@ export function usePlayerInput({
             handlePlayNextEpisode();
           }
           break;
+        case 'i':
+        case 'I':
+          event.preventDefault();
+          setShowStats((v) => !v);
+          break;
         case '?':
           event.preventDefault();
           setShowShortcuts((v) => !v);
@@ -265,6 +278,8 @@ export function usePlayerInput({
   }, [
     showShortcuts,
     setShowShortcuts,
+    showStats,
+    setShowStats,
     showSubTune,
     setShowSubTune,
     showMobileSheet,

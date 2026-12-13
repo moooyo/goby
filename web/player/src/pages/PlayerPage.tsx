@@ -40,6 +40,9 @@ import { useSubtitleRenderer } from './player/useSubtitleRenderer.ts';
 import { useUpNextAndMarkers } from './player/useUpNextAndMarkers.ts';
 import { usePlayerChrome } from './player/usePlayerChrome.ts';
 import { usePlayerInput } from './player/usePlayerInput.ts';
+import { useMediaSession } from './player/useMediaSession.ts';
+import { isWasmAudioActiveForSession } from '../lib/playerStats.ts';
+import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
 import { PlayerOverlays } from './player/PlayerOverlays.tsx';
 import { PlayerTopBar } from './player/PlayerTopBar.tsx';
 import { PlayerControlsBar } from './player/PlayerControlsBar.tsx';
@@ -90,6 +93,7 @@ export function PlayerPage({
   const [hoveringControls, setHoveringControls] = useState(false);
   const [controlsFocused, setControlsFocused] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showStats, setShowStats] = useState(false);
   const [showMobileSheet, setShowMobileSheet] = useState(false);
 
   const [selectedAudioIdx, setSelectedAudioIdx] = useState<number | undefined>(undefined);
@@ -628,6 +632,8 @@ export function PlayerPage({
     subTuneAnchorRef,
     showShortcuts,
     setShowShortcuts,
+    showStats,
+    setShowStats,
     showSubTune,
     setShowSubTune,
     showMobileSheet,
@@ -657,6 +663,48 @@ export function PlayerPage({
     triggerSkipActiveMarker,
     handlePlayNextEpisode,
   });
+
+  const mediaArtworkUrl = useMemo(() => {
+    const raw = item?.backdrop_url || item?.poster_url || '';
+    if (!raw) return '';
+    try {
+      return api.resolveMediaUrl(raw);
+    } catch {
+      return '';
+    }
+  }, [item?.backdrop_url, item?.poster_url]);
+
+  useMediaSession({
+    itemId,
+    item,
+    artworkUrl: mediaArtworkUrl,
+    paused,
+    positionMs,
+    durationMs: effectiveDurationMs,
+    playbackRate,
+    nextEpisode,
+    hasOnPlayItem: Boolean(onPlayItem),
+    onPlay: () => {
+      const v = videoRef.current;
+      if (v && v.paused) {
+        void v.play().catch(() => undefined);
+      }
+    },
+    onPause: () => {
+      const v = videoRef.current;
+      if (v && !v.paused) {
+        v.pause();
+      }
+    },
+    onSeekByMs: (deltaMs) => seekByMs(deltaMs, false),
+    onSeekToMs: (targetMs) => seekToMs(targetMs),
+    onNextEpisode: handlePlayNextEpisode,
+  });
+
+  const wasmAudioActive = useMemo(
+    () => isWasmAudioActiveForSession(session, selectedAudioIdx),
+    [session, selectedAudioIdx],
+  );
 
   async function handleToggleWatched() {
     if (!item) return;
@@ -953,6 +1001,19 @@ export function PlayerPage({
           isPip={isPip}
           onTogglePip={togglePip}
         />
+        <PlayerStatsOverlay
+          open={showStats}
+          videoRef={videoRef}
+          session={session}
+          selectedAudioIdx={selectedAudioIdx}
+          selectedSubIdx={selectedSubIdx}
+          activeBitrateBps={
+            activeHlsLevelIdx >= 0
+              ? hlsLevels.find((l) => l.index === activeHlsLevelIdx)?.bitrate
+              : undefined
+          }
+          onClose={() => setShowStats(false)}
+        />
       </div>
 
       <PlayerTopBar
@@ -960,8 +1021,11 @@ export function PlayerPage({
         item={item}
         session={session}
         activeHeightBadge={activeHeightBadge}
+        wasmAudioActive={wasmAudioActive}
+        showStats={showStats}
         showShortcuts={showShortcuts}
         onExit={handleExit}
+        onToggleStats={() => setShowStats((v) => !v)}
         onToggleShortcuts={() => setShowShortcuts((v) => !v)}
         onToggleWatched={() => {
           void handleToggleWatched();

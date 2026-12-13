@@ -8,8 +8,11 @@ export interface PlayerTopBarProps {
   item: ItemDetail | null;
   session: PlaybackSessionResponse | null;
   activeHeightBadge: string;
+  wasmAudioActive: boolean;
+  showStats: boolean;
   showShortcuts: boolean;
   onExit: () => void;
+  onToggleStats: () => void;
   onToggleShortcuts: () => void;
   onToggleWatched: () => void;
   onToggleFavorite: () => void;
@@ -22,8 +25,11 @@ export function PlayerTopBar({
   item,
   session,
   activeHeightBadge,
+  wasmAudioActive,
+  showStats,
   showShortcuts,
   onExit,
+  onToggleStats,
   onToggleShortcuts,
   onToggleWatched,
   onToggleFavorite,
@@ -57,6 +63,11 @@ export function PlayerTopBar({
               {activeHeightBadge}
             </span>
           )}
+          {wasmAudioActive && (
+            <span className="tier-pill tier-pill--muted" data-testid="wasm-audio-badge">
+              WASM FLAC
+            </span>
+          )}
           {session?.subtitle_delivery === 'burn_in' && (
             <span className="tier-pill tier-pill--muted">Sub Burn-in</span>
           )}
@@ -64,6 +75,19 @@ export function PlayerTopBar({
       </div>
 
       <div className="player-topbar__right">
+        <button
+          type="button"
+          className={`btn btn--ghost btn--icon ${showStats ? 'is-active' : ''}`}
+          title="Playback technical info (I)"
+          aria-label="Playback technical info"
+          aria-expanded={showStats}
+          onClick={(e) => {
+            blurOnPointerClick(e);
+            onToggleStats();
+          }}
+        >
+          <Icon name="info" size={18} />
+        </button>
         <button
           type="button"
           className={`btn btn--ghost btn--icon player-shortcuts-btn ${

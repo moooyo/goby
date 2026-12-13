@@ -29,6 +29,7 @@ export type IconName =
   | 'settings'
   | 'download'
   | 'keyboard'
+  | 'info'
   | 'close';
 
 interface IconProps {
@@ -262,6 +263,14 @@ export function Icon({ name, size = 18 }: IconProps) {
           <path d="M17.5 13h.01" />
           <path d="M9.5 13h5" />
           <path d="M7.5 16h9" />
+        </svg>
+      );
+    case 'info':
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9.5" />
+          <path d="M12 16v-4.5" />
+          <path d="M12 8h.01" />
         </svg>
       );
     case 'close':
