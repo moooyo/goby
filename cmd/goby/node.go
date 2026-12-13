@@ -770,11 +770,28 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Hardware: localHW,
 		}
 		if workerAuth != nil {
+			workerClient := &http.Client{
+				Transport: &http.Transport{
+					Proxy: http.ProxyFromEnvironment,
+					DialContext: (&net.Dialer{
+						Timeout:   5 * time.Second,
+						KeepAlive: 30 * time.Second,
+					}).DialContext,
+					ForceAttemptHTTP2:     true,
+					MaxIdleConns:          128,
+					MaxIdleConnsPerHost:   32,
+					IdleConnTimeout:       90 * time.Second,
+					TLSHandshakeTimeout:   10 * time.Second,
+					ResponseHeaderTimeout: 30 * time.Second,
+					ExpectContinueTimeout: 1 * time.Second,
+				},
+			}
 			tcRunner = &compute.HybridRunner{
 				Remote: &compute.RemoteWorkerRunner{
 					Registry: workers,
 					Auth:     workerAuth,
 					CallerID: cfg.NodeID,
+					Client:   workerClient,
 					Now:      nowFn,
 				},
 				Local: localExec,

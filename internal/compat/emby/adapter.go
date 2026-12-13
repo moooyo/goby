@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -46,7 +47,35 @@ const (
 	// remoteCapsTTL expires stale remote-control capability registrations after 24 hours.
 	remoteCapsTTL           = 24 * time.Hour
 	remoteCapsPruneInterval = time.Minute
+
+	// maxEmbyJSONBodyBytes caps JSON request bodies accepted by Emby compatibility
+	// endpoints (including unauthenticated /Users/AuthenticateByName) to prevent OOM DoS.
+	maxEmbyJSONBodyBytes int64 = 1 << 20
 )
+
+func decodeEmbyJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
+	if r.Body == nil {
+		if allowEmpty {
+			return nil
+		}
+		return io.EOF
+	}
+	limited := http.MaxBytesReader(w, r.Body, maxEmbyJSONBodyBytes)
+	err := json.NewDecoder(limited).Decode(dst)
+	if allowEmpty && errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
+func writeEmbyDecodeError(w http.ResponseWriter, err error, badReqMsg string) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeEmbyError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	writeEmbyError(w, http.StatusBadRequest, badReqMsg)
+}
 
 // Config configures the first-class Emby playback & consumption protocol adapter.
 type Config struct {
@@ -963,8 +992,8 @@ func (a *Adapter) handleAuthenticateByName(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req authenticateByNameRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid request body")
+	if err := decodeEmbyJSON(w, r, &req, false); err != nil {
+		writeEmbyDecodeError(w, err, "invalid request body")
 		return
 	}
 	clientIP := a.loginLimiter.ClientIP(r)

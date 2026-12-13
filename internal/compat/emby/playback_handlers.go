@@ -2,10 +2,8 @@ package emby
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -181,11 +179,9 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req playbackInfoRequest
-	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeEmbyError(w, http.StatusBadRequest, "invalid PlaybackInfo JSON body")
-			return
-		}
+	if err := decodeEmbyJSON(w, r, &req, true); err != nil {
+		writeEmbyDecodeError(w, err, "invalid PlaybackInfo JSON body")
+		return
 	}
 
 	// Merge query parameters (Emby clients pass fields in either query or body).
@@ -1456,8 +1452,8 @@ func (a *Adapter) handlePlaybackHeartbeat(w http.ResponseWriter, r *http.Request
 	principal, _ := principalFromContext(r.Context())
 
 	var req playbackProgressRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid progress body")
+	if err := decodeEmbyJSON(w, r, &req, false); err != nil {
+		writeEmbyDecodeError(w, err, "invalid progress body")
 		return
 	}
 	itemID, err := idcodec.ParseFlexibleID(req.ItemID)
@@ -1503,8 +1499,8 @@ func (a *Adapter) handleSessionPlayingStopped(w http.ResponseWriter, r *http.Req
 	principal, _ := principalFromContext(r.Context())
 
 	var req playbackProgressRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeEmbyError(w, http.StatusBadRequest, "invalid stopped body")
+	if err := decodeEmbyJSON(w, r, &req, false); err != nil {
+		writeEmbyDecodeError(w, err, "invalid stopped body")
 		return
 	}
 	itemID, err := idcodec.ParseFlexibleID(req.ItemID)
@@ -1765,8 +1761,12 @@ func (a *Adapter) applyRemoteCaps(dto *sessionInfoDto, sessionID int64) {
 func (a *Adapter) handlePostCapabilities(w http.ResponseWriter, r *http.Request) {
 	principal, _ := principalFromContext(r.Context())
 	var req capabilitiesRequest
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := decodeEmbyJSON(w, r, &req, true); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeEmbyError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
 	}
 	hdr := extractClientHeader(r)
 	now := a.now().UTC()
@@ -1826,7 +1826,13 @@ func (a *Adapter) handleRemotePlayCommand(w http.ResponseWriter, r *http.Request
 		var body struct {
 			SeekPositionTicks *int64 `json:"SeekPositionTicks"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err == nil && body.SeekPositionTicks != nil && *body.SeekPositionTicks >= 0 {
+		if err := decodeEmbyJSON(w, r, &body, true); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeEmbyError(w, http.StatusRequestEntityTooLarge, "request body too large")
+				return
+			}
+		} else if body.SeekPositionTicks != nil && *body.SeekPositionTicks >= 0 {
 			seekTicks = body.SeekPositionTicks
 		}
 	}

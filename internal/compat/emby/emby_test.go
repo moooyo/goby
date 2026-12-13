@@ -3266,3 +3266,70 @@ func encodeTestLang(lang string) uint16 {
 	}
 	return uint16(lang[0]-0x60)<<10 | uint16(lang[1]-0x60)<<5 | uint16(lang[2]-0x60)
 }
+
+func TestEmbyJSONBodySizeLimit(t *testing.T) {
+	ctx := context.Background()
+	eventBus := bus.NewMemoryBus("node-limit")
+	defer func() { _ = eventBus.Close() }()
+
+	idSvc := identity.NewService(identity.NewMemoryRepository(), eventBus, identity.WithBcryptCost(4))
+	defer func() { _ = idSvc.Close() }()
+
+	_, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "alice",
+		Password: "alice-password-123",
+		Role:     identity.RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	adapter := NewAdapter(Config{
+		ServerID:   "srv-limit",
+		ServerName: "LimitTest",
+		Identity:   idSvc,
+	})
+	ts := httptest.NewServer(adapter.Handler())
+	defer ts.Close()
+
+	// Authenticate normally to obtain an Emby token.
+	authResp, err := http.Post(ts.URL+"/Users/AuthenticateByName", "application/json", strings.NewReader(`{"Username":"alice","Pw":"alice-password-123"}`))
+	if err != nil {
+		t.Fatalf("POST AuthenticateByName (valid): %v", err)
+	}
+	var authBody struct {
+		AccessToken string `json:"AccessToken"`
+	}
+	decodeJSON(t, authResp, &authBody)
+	if authBody.AccessToken == "" {
+		t.Fatal("expected non-empty AccessToken")
+	}
+
+	oversized := `{"Username":"alice","Pw":"` + strings.Repeat("A", int(maxEmbyJSONBodyBytes)+64) + `"}`
+
+	// 1. Unauthenticated /Users/AuthenticateByName rejects >1 MiB body with 413.
+	resp, err := http.Post(ts.URL+"/Users/AuthenticateByName", "application/json", strings.NewReader(oversized))
+	if err != nil {
+		t.Fatalf("POST AuthenticateByName (oversized): %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("AuthenticateByName oversized status = %d, want 413", resp.StatusCode)
+	}
+
+	// 2. Authenticated /Sessions/Capabilities rejects >1 MiB body with 413.
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/Sessions/Capabilities", strings.NewReader(oversized))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Emby-Token", authBody.AccessToken)
+	resp2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST Capabilities: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("Capabilities oversized status = %d, want 413", resp2.StatusCode)
+	}
+}
