@@ -389,18 +389,18 @@ func buildSubtitleFontURL(assetID int64, subIdx int, blobKey string, faceIndex u
 }
 
 // PlanSubtitleFontURLs returns the signed per-track /media/v1 font URLs for an
-// ASS/SSA subtitle track. When the subtitle blob and embedded SFNT/TTC name
-// tables are available, it filters attachments to only the fonts (and specific
-// TTC face indices) referenced by that track so sibling-language fonts are
-// never downloaded by the browser; otherwise it safely includes all font
-// attachments on the asset.
+// ASS/SSA subtitle track. Embedded asset font attachments take precedence; any
+// referenced font families not satisfied by embedded attachments automatically
+// fall back to the optional SharedFontLibrary (GOBY_FONT_DIR) and are served
+// through the same subsetting + WOFF2 pipeline.
 func (s *Service) PlanSubtitleFontURLs(
 	ctx context.Context,
 	asset AssetMeta,
 	sub SubtitleMeta,
 	assetTicket string,
 ) []string {
-	if s == nil || !isASSSubtitleCodec(sub.Codec) || assetTicket == "" || len(asset.Attachments) == 0 {
+	if s == nil || !isASSSubtitleCodec(sub.Codec) || assetTicket == "" ||
+		(len(asset.Attachments) == 0 && (s.sharedFonts == nil || s.sharedFonts.Count() == 0)) {
 		return nil
 	}
 
@@ -417,11 +417,11 @@ func (s *Service) PlanSubtitleFontURLs(
 		seen[att.BlobKey] = struct{}{}
 		fontAtts = append(fontAtts, att)
 	}
-	if len(fontAtts) == 0 {
-		return nil
-	}
 
 	allFallback := func() []string {
+		if len(fontAtts) == 0 {
+			return nil
+		}
 		urls := make([]string, 0, len(fontAtts))
 		for _, att := range fontAtts {
 			urls = append(urls, buildSubtitleFontURL(asset.AssetID, sub.Index, att.BlobKey, 0, assetTicket))
@@ -429,8 +429,8 @@ func (s *Service) PlanSubtitleFontURLs(
 		return urls
 	}
 
-	// Only attempt SFNT filtering when the subtitle is already stored in BlobStore
-	// so session creation stays sub-millisecond and never triggers MKV scans.
+	// Only attempt SFNT filtering & shared-font lookup when the subtitle is
+	// stored in BlobStore so session creation stays sub-millisecond.
 	if sub.BlobKey == "" || s.blobs == nil {
 		return allFallback()
 	}
@@ -446,6 +446,7 @@ func (s *Service) PlanSubtitleFontURLs(
 	}
 	var matchedSFNT []fontSelection
 	var nonSFNT []fontSelection
+	satisfiedNames := make(map[string]struct{}, len(analysis.ReferencedFonts))
 
 	for _, att := range fontAtts {
 		entry, iErr := s.inspectFontAttachmentNames(ctx, att.BlobKey)
@@ -457,29 +458,75 @@ func (s *Service) PlanSubtitleFontURLs(
 		faces := subtitle.MatchReferencedFontFaces(entry.faces, att.Filename, analysis.ReferencedFonts)
 		for _, fi := range faces {
 			matchedSFNT = append(matchedSFNT, fontSelection{blobKey: att.BlobKey, faceIndex: fi})
+			for _, f := range entry.faces {
+				if f.FaceIndex == fi {
+					for _, n := range f.Names {
+						if norm := subtitle.NormalizeASSFontName(n); norm != "" {
+							satisfiedNames[norm] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+		if len(faces) > 0 && len(entry.faces) <= 1 {
+			stem := strings.TrimSuffix(filepath.Base(att.Filename), filepath.Ext(att.Filename))
+			if norm := subtitle.NormalizeASSFontName(stem); norm != "" {
+				satisfiedNames[norm] = struct{}{}
+			}
 		}
 	}
 
-	// Fail-safe: if none of the SFNT attachments matched (e.g., unusual alias),
-	// retain all attachments so JASSUB never loses an embedded font.
-	if len(matchedSFNT) == 0 {
-		return allFallback()
+	// Look up any remaining unmatched referenced font families in the shared font library.
+	var matchedShared []fontSelection
+	if s.sharedFonts != nil && s.sharedFonts.Count() > 0 {
+		unmatched := make([]string, 0, len(analysis.ReferencedFonts))
+		for _, rf := range analysis.ReferencedFonts {
+			norm := subtitle.NormalizeASSFontName(rf)
+			if norm == "" {
+				continue
+			}
+			if _, ok := satisfiedNames[norm]; !ok {
+				unmatched = append(unmatched, rf)
+			}
+		}
+		for _, m := range s.sharedFonts.MatchReferencedFonts(unmatched) {
+			matchedShared = append(matchedShared, fontSelection{blobKey: m.Key, faceIndex: m.FaceIndex})
+		}
 	}
 
-	out := make([]string, 0, len(matchedSFNT)+len(nonSFNT))
+	// Fail-safe: if asset has embedded font attachments but none matched by SFNT
+	// name (e.g. unusual alias), retain all embedded attachments alongside any
+	// matched shared fonts so JASSUB never loses an embedded font.
+	if len(fontAtts) > 0 && len(matchedSFNT) == 0 {
+		out := allFallback()
+		for _, sel := range matchedShared {
+			out = append(out, buildSubtitleFontURL(asset.AssetID, sub.Index, sel.blobKey, sel.faceIndex, assetTicket))
+		}
+		return out
+	}
+
+	total := len(matchedSFNT) + len(nonSFNT) + len(matchedShared)
+	if total == 0 {
+		return nil
+	}
+	out := make([]string, 0, total)
 	for _, sel := range matchedSFNT {
 		out = append(out, buildSubtitleFontURL(asset.AssetID, sub.Index, sel.blobKey, sel.faceIndex, assetTicket))
 	}
 	for _, sel := range nonSFNT {
 		out = append(out, buildSubtitleFontURL(asset.AssetID, sub.Index, sel.blobKey, sel.faceIndex, assetTicket))
 	}
+	for _, sel := range matchedShared {
+		out = append(out, buildSubtitleFontURL(asset.AssetID, sub.Index, sel.blobKey, sel.faceIndex, assetTicket))
+	}
 	return out
 }
 
 // ServeSubtitleFont serves a per-track subsetted (and WOFF2-compressed) font
-// for an ASS/SSA subtitle track with L1+L2 caching, singleflight coalescing,
-// strong ETag / 304 support, and transparent passthrough to the original font
-// blob on any error or when no subsetter is available.
+// for an ASS/SSA subtitle track (from either an asset's embedded attachment or
+// the shared font library) with L1+L2 caching, singleflight coalescing, strong
+// ETag / 304 support, and transparent passthrough on any error or when no
+// subsetter is available.
 func (s *Service) ServeSubtitleFont(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -489,7 +536,8 @@ func (s *Service) ServeSubtitleFont(
 	fontBlobKey string,
 	faceIndex uint32,
 ) error {
-	if !blob.IsValidKey(fontBlobKey) || faceIndex >= maxFontSubsetFaceIndex {
+	isShared := IsSharedFontKey(fontBlobKey)
+	if (!isShared && !blob.IsValidKey(fontBlobKey)) || faceIndex >= maxFontSubsetFaceIndex {
 		return fmt.Errorf("%w: invalid font request", ErrInvalidRequest)
 	}
 	subIdx, err := parseSubtitleTrackIndex(track)
@@ -501,22 +549,80 @@ func (s *Service) ServeSubtitleFont(
 		return err
 	}
 
-	// Enforce attachment membership on this asset to prevent arbitrary blob reads.
-	var foundAtt *AttachmentMeta
-	for i := range asset.Attachments {
-		if asset.Attachments[i].BlobKey == fontBlobKey &&
-			IsFontAttachment(asset.Attachments[i].Filename, asset.Attachments[i].MimeType) {
-			foundAtt = &asset.Attachments[i]
-			break
+	if isShared {
+		if s.sharedFonts == nil {
+			return ErrBlobNotFound
+		}
+		if _, ok := s.sharedFonts.LookupKey(fontBlobKey); !ok {
+			return ErrBlobNotFound
+		}
+	} else {
+		// Enforce attachment membership on this asset to prevent arbitrary blob reads.
+		var foundAtt *AttachmentMeta
+		for i := range asset.Attachments {
+			if asset.Attachments[i].BlobKey == fontBlobKey &&
+				IsFontAttachment(asset.Attachments[i].Filename, asset.Attachments[i].MimeType) {
+				foundAtt = &asset.Attachments[i]
+				break
+			}
+		}
+		if foundAtt == nil {
+			return ErrBlobNotFound
 		}
 	}
-	if foundAtt == nil {
-		return ErrBlobNotFound
+
+	readOriginalFont := func(rctx context.Context) ([]byte, error) {
+		if isShared {
+			data, _, rErr := s.sharedFonts.ReadFont(fontBlobKey)
+			return data, rErr
+		}
+		if s.blobs == nil {
+			return nil, ErrBlobNotFound
+		}
+		rc, size, gErr := s.blobs.Get(rctx, fontBlobKey)
+		if gErr != nil {
+			return nil, mapBlobError(gErr)
+		}
+		if size > maxFontSubsetInputBytes {
+			_ = rc.Close()
+			return nil, errors.New("font exceeds subsetting size cap")
+		}
+		rawFont, rErr := io.ReadAll(io.LimitReader(rc, maxFontSubsetInputBytes+1))
+		_ = rc.Close()
+		if rErr != nil {
+			return nil, rErr
+		}
+		if len(rawFont) == 0 || len(rawFont) > maxFontSubsetInputBytes {
+			return nil, errors.New("invalid font byte length")
+		}
+		return rawFont, nil
 	}
 
 	passthrough := func() error {
 		w.Header().Set("X-Goby-Font-Subset", "passthrough")
-		return s.ServeBlob(ctx, w, r, fontBlobKey)
+		if !isShared {
+			return s.ServeBlob(ctx, w, r, fontBlobKey)
+		}
+		raw, rErr := readOriginalFont(ctx)
+		if rErr != nil {
+			return rErr
+		}
+		etag := `"` + fontBlobKey + `"`
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControlImmutable)
+		w.Header().Set("Content-Type", detectBlobContentType(raw))
+		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return nil
+		}
+		w.WriteHeader(http.StatusOK)
+		_, wErr := w.Write(raw)
+		return wErr
 	}
 
 	var foundSub *SubtitleMeta
@@ -541,9 +647,16 @@ func (s *Service) ServeSubtitleFont(
 	}
 
 	cacheKey, digest, etag := fontSubsetCacheKey(fontBlobKey, faceIndex, analysis.CodepointsHash)
+	l2AssetID := asset.AssetID
+	l2MediaRev := asset.MediaRevision
+	if isShared {
+		// Cross-asset L2 reuse for identical (sharedFont, face, codepointsHash) subsets.
+		l2AssetID = 0
+		l2MediaRev = 0
+	}
 	l2Key := segcache.SegmentKey{
-		AssetID:       asset.AssetID,
-		MediaRevision: asset.MediaRevision,
+		AssetID:       l2AssetID,
+		MediaRevision: l2MediaRev,
 		ProfileHash:   "fsub" + fontSubsetCacheVersion + "-" + digest,
 		Track:         "font",
 		Index:         int(faceIndex),
@@ -597,21 +710,9 @@ func (s *Service) ServeSubtitleFont(
 		subCtx, cancel := context.WithTimeout(fctx, defaultFontFlightTimeout)
 		defer cancel()
 
-		rc, size, gErr := s.blobs.Get(subCtx, fontBlobKey)
-		if gErr != nil {
-			return cachedFontSubset{}, mapBlobError(gErr)
-		}
-		if size > maxFontSubsetInputBytes {
-			_ = rc.Close()
-			return cachedFontSubset{}, errors.New("font exceeds subsetting size cap")
-		}
-		rawFont, rErr := io.ReadAll(io.LimitReader(rc, maxFontSubsetInputBytes+1))
-		_ = rc.Close()
+		rawFont, rErr := readOriginalFont(subCtx)
 		if rErr != nil {
 			return cachedFontSubset{}, rErr
-		}
-		if len(rawFont) == 0 || len(rawFont) > maxFontSubsetInputBytes {
-			return cachedFontSubset{}, errors.New("invalid font byte length")
 		}
 
 		// Skip already-compressed WOFF/WOFF2 inputs; serve original directly.

@@ -2,7 +2,9 @@ package cmaf
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"sort"
@@ -12,6 +14,20 @@ import (
 const (
 	defaultSubtitleCueDurationMS int64 = 2_000
 	mkvWindowCopyChunkBytes      int64 = 256 << 10
+	maxMKVPGSFrameBytes          int64 = 4 << 20 // 4 MiB decompressed single-block cap
+	maxMKVPGSWindowBytes         int   = 16 << 20 // 16 MiB cap for one 60s window
+	mkvPGSTailMarginMS           int64 = 2_000
+	mkvPGSExtraLeadingCues             = 3
+
+	mkvIDSegment             uint32 = 0x18538067
+	mkvIDTrackEntry          uint32 = 0xAE
+	mkvIDTrackNumber         uint32 = 0xD7
+	mkvIDContentEncodings    uint32 = 0x6D80
+	mkvIDContentEncoding     uint32 = 0x6240
+	mkvIDContentEncodingType uint32 = 0x5033
+	mkvIDContentCompression  uint32 = 0x5034
+	mkvIDContentCompAlgo     uint32 = 0x4254
+	mkvIDContentCompSettings uint32 = 0x4255
 )
 
 // MKVWindowSpan describes the cue-aligned raw Matroska Cluster range covering
@@ -395,6 +411,456 @@ func ExtractMKVTextSubtitles(
 		})
 	}
 	return cues, nil
+}
+
+type mkvTrackCompression struct {
+	hasCompression bool
+	algo           uint64 // 0 = zlib, 3 = header stripping
+	settings       []byte
+	encrypted      bool
+}
+
+func readEBMLUint(buf []byte) uint64 {
+	var v uint64
+	for _, b := range buf {
+		v = (v << 8) | uint64(b)
+	}
+	return v
+}
+
+// parseMKVTrackCompression inspects idx.mkv.rawHeader for ContentEncodings on
+// trackNumber so compressed Matroska subtitle tracks (e.g. zlib-compressed
+// S_HDMV/PGS blocks written by mkvmerge/FFmpeg) are decoded transparently.
+func parseMKVTrackCompression(rawHeader []byte, trackNumber uint64) (mkvTrackCompression, error) {
+	pos := 0
+	for pos < len(rawHeader) {
+		elID, elSize, hdrLen, unknown, ok := readEBMLHeader(rawHeader, pos)
+		if !ok {
+			break
+		}
+		if elID == mkvIDSegment {
+			pos += hdrLen
+			continue
+		}
+		if unknown || elSize < 0 {
+			break
+		}
+		bodyStart := pos + hdrLen
+		bodyEnd := bodyStart + int(elSize)
+		if bodyEnd > len(rawHeader) {
+			break
+		}
+		if elID == mkvIDTracks {
+			return parseTracksCompression(rawHeader[bodyStart:bodyEnd], trackNumber)
+		}
+		pos = bodyEnd
+	}
+	return mkvTrackCompression{}, nil
+}
+
+func parseTracksCompression(tracksBuf []byte, targetTrack uint64) (mkvTrackCompression, error) {
+	pos := 0
+	for pos < len(tracksBuf) {
+		elID, elSize, hdrLen, unknown, ok := readEBMLHeader(tracksBuf, pos)
+		if !ok || unknown || elSize < 0 {
+			break
+		}
+		bodyStart := pos + hdrLen
+		bodyEnd := bodyStart + int(elSize)
+		if bodyEnd > len(tracksBuf) {
+			break
+		}
+		if elID == mkvIDTrackEntry {
+			comp, matched, err := parseTrackEntryCompression(tracksBuf[bodyStart:bodyEnd], targetTrack)
+			if err != nil {
+				return mkvTrackCompression{}, err
+			}
+			if matched {
+				return comp, nil
+			}
+		}
+		pos = bodyEnd
+	}
+	return mkvTrackCompression{}, nil
+}
+
+func parseTrackEntryCompression(entryBuf []byte, targetTrack uint64) (mkvTrackCompression, bool, error) {
+	var (
+		tNum    uint64
+		encBody []byte
+	)
+	pos := 0
+	for pos < len(entryBuf) {
+		elID, elSize, hdrLen, unknown, ok := readEBMLHeader(entryBuf, pos)
+		if !ok || unknown || elSize < 0 {
+			break
+		}
+		bodyStart := pos + hdrLen
+		bodyEnd := bodyStart + int(elSize)
+		if bodyEnd > len(entryBuf) {
+			break
+		}
+		switch elID {
+		case mkvIDTrackNumber:
+			tNum = readEBMLUint(entryBuf[bodyStart:bodyEnd])
+		case mkvIDContentEncodings:
+			encBody = entryBuf[bodyStart:bodyEnd]
+		}
+		pos = bodyEnd
+	}
+	if tNum != targetTrack {
+		return mkvTrackCompression{}, false, nil
+	}
+	if len(encBody) == 0 {
+		return mkvTrackCompression{}, true, nil
+	}
+
+	var comp mkvTrackCompression
+	ep := 0
+	for ep < len(encBody) {
+		elID, elSize, hdrLen, unknown, ok := readEBMLHeader(encBody, ep)
+		if !ok || unknown || elSize < 0 {
+			break
+		}
+		bodyStart := ep + hdrLen
+		bodyEnd := bodyStart + int(elSize)
+		if bodyEnd > len(encBody) {
+			break
+		}
+		if elID == mkvIDContentEncoding {
+			var (
+				encType  uint64
+				compBody []byte
+			)
+			cp := bodyStart
+			for cp < bodyEnd {
+				cid, csz, chl, cunk, cok := readEBMLHeader(encBody, cp)
+				if !cok || cunk || csz < 0 {
+					break
+				}
+				cs := cp + chl
+				ce := cs + int(csz)
+				if ce > bodyEnd {
+					break
+				}
+				switch cid {
+				case mkvIDContentEncodingType:
+					encType = readEBMLUint(encBody[cs:ce])
+				case mkvIDContentCompression:
+					compBody = encBody[cs:ce]
+				}
+				cp = ce
+			}
+			if encType == 1 {
+				comp.encrypted = true
+				return comp, true, ErrFallback{Reason: "mkv_pgs_encrypted"}
+			}
+			if len(compBody) > 0 {
+				comp.hasCompression = true
+				comp.algo = 0 // RFC 9559 default ContentCompAlgo = 0 (zlib)
+				pp := 0
+				for pp < len(compBody) {
+					pid, psz, phl, punk, pok := readEBMLHeader(compBody, pp)
+					if !pok || punk || psz < 0 {
+						break
+					}
+					ps := pp + phl
+					pe := ps + int(psz)
+					if pe > len(compBody) {
+						break
+					}
+					switch pid {
+					case mkvIDContentCompAlgo:
+						comp.algo = readEBMLUint(compBody[ps:pe])
+					case mkvIDContentCompSettings:
+						comp.settings = append([]byte(nil), compBody[ps:pe]...)
+					}
+					pp = pe
+				}
+			}
+		}
+		ep = bodyEnd
+	}
+	return comp, true, nil
+}
+
+func decodeMKVPGSFrame(frame []byte, comp mkvTrackCompression) ([]byte, error) {
+	if comp.encrypted {
+		return nil, ErrFallback{Reason: "mkv_pgs_encrypted"}
+	}
+	if !comp.hasCompression {
+		return frame, nil
+	}
+	switch comp.algo {
+	case 0: // zlib
+		zr, err := zlib.NewReader(bytes.NewReader(frame))
+		if err != nil {
+			return nil, fmt.Errorf("cmaf: open zlib PGS block: %w", err)
+		}
+		raw, err := io.ReadAll(io.LimitReader(zr, maxMKVPGSFrameBytes+1))
+		_ = zr.Close()
+		if err != nil {
+			return nil, fmt.Errorf("cmaf: inflate zlib PGS block: %w", err)
+		}
+		if int64(len(raw)) > maxMKVPGSFrameBytes {
+			return nil, ErrFallback{Reason: "mkv_pgs_frame_too_large"}
+		}
+		return raw, nil
+	case 3: // header stripping
+		out := make([]byte, len(comp.settings)+len(frame))
+		copy(out, comp.settings)
+		copy(out[len(comp.settings):], frame)
+		return out, nil
+	default:
+		return nil, ErrFallback{Reason: "mkv_pgs_unsupported_compression"}
+	}
+}
+
+func isValidPGSSegmentType(segType byte) bool {
+	switch segType {
+	case 0x14, 0x15, 0x16, 0x17, 0x80:
+		return true
+	default:
+		return false
+	}
+}
+
+// ExtractMKVPGSSubtitleWindow extracts a self-contained, Epoch-aligned Blu-ray
+// PGS (.sup) byte slice covering [startMS, endMS) directly from Matroska
+// clusters without scanning the entire file or spawning FFmpeg. It handles
+// raw and zlib-compressed (ContentCompAlgo=0) S_HDMV/PGS tracks and backs up
+// to the nearest preceding Epoch Start / Acquisition Point display set so
+// every window decodes independently after arbitrary seeks.
+func ExtractMKVPGSSubtitleWindow(
+	r io.ReaderAt,
+	idx *MultiAudioIndex,
+	trackNumber uint64,
+	startMS, endMS int64,
+) ([]byte, error) {
+	if r == nil || idx == nil || idx.Container != "mkv" || idx.mkv == nil {
+		return nil, ErrFallback{Reason: "mkv_not_indexed"}
+	}
+	m := idx.mkv
+	if len(m.cues) == 0 {
+		return nil, ErrFallback{Reason: "mkv_no_cues"}
+	}
+
+	var (
+		subTrack SubtitleTrack
+		found    bool
+	)
+	for _, st := range idx.SubtitleTracks {
+		if st.TrackNumber == trackNumber {
+			subTrack = st
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, ErrFallback{Reason: "mkv_subtitle_track_not_found"}
+	}
+	if subTrack.NormalizedCodec() != "pgs" {
+		return nil, ErrFallback{Reason: "mkv_subtitle_not_pgs"}
+	}
+
+	comp, err := parseMKVTrackCompression(m.rawHeader, trackNumber)
+	if err != nil {
+		return nil, err
+	}
+
+	startMS = max(int64(0), startMS)
+	spanEndMS := endMS
+	if spanEndMS > 0 {
+		spanEndMS += mkvPGSTailMarginMS
+	}
+	span, err := ResolveMKVWindowSpanWithExtraCues(idx, startMS, spanEndMS, mkvPGSExtraLeadingCues)
+	if err != nil {
+		return nil, err
+	}
+
+	type pgsDS struct {
+		ptsMS     int64
+		startByte int
+		endByte   int
+		isKey     bool
+		isClear   bool
+	}
+
+	var (
+		supBuf  []byte
+		sets    []pgsDS
+		dsStart = -1
+		dsPTSMS int64
+		dsKey   bool
+		dsClear bool
+		dsPCS   bool
+		walkErr error
+	)
+
+	appendPGSPacket := func(ptsMS int64, pts90k uint32, segType byte, segData []byte) {
+		if len(supBuf)+13+len(segData) > maxMKVPGSWindowBytes {
+			walkErr = ErrFallback{Reason: "mkv_pgs_window_too_large"}
+			return
+		}
+		pktStart := len(supBuf)
+		var hdr [13]byte
+		hdr[0] = 'P'
+		hdr[1] = 'G'
+		binary.BigEndian.PutUint32(hdr[2:6], pts90k)
+		// DTS = 0 (4 bytes)
+		hdr[10] = segType
+		binary.BigEndian.PutUint16(hdr[11:13], uint16(len(segData)))
+		supBuf = append(supBuf, hdr[:]...)
+		supBuf = append(supBuf, segData...)
+
+		if dsStart < 0 {
+			dsStart = pktStart
+			dsPTSMS = ptsMS
+			dsKey = false
+			dsClear = false
+			dsPCS = false
+		}
+		if segType == 0x16 && len(segData) >= 11 { // PCS
+			dsPCS = true
+			compState := segData[7]
+			dsKey = compState == 0x80 || compState == 0x40
+			dsClear = segData[10] == 0
+		}
+		if segType == 0x80 { // END
+			sets = append(sets, pgsDS{
+				ptsMS:     dsPTSMS,
+				startByte: dsStart,
+				endByte:   len(supBuf),
+				isKey:     dsKey || !dsPCS,
+				isClear:   dsClear,
+			})
+			dsStart = -1
+		}
+	}
+
+	onClusterTS := func(clusterTS int64) bool {
+		return spanEndMS > 0 && mkvTimeToMS(clusterTS, m.timestampScale) >= spanEndMS
+	}
+	onBlock := func(blk MKVDecodedBlock, clusterTS int64, _ uint64, _ int64) bool {
+		if walkErr != nil {
+			return true
+		}
+		if blk.TrackNumber != trackNumber {
+			return false
+		}
+		ptsNs := (clusterTS + int64(blk.RelativeTS)) * int64(m.timestampScale)
+		if ptsNs < 0 {
+			ptsNs = 0
+		}
+		ptsMS := nsToMS(ptsNs)
+		pts90k := uint32((ptsNs * 90) / 1_000_000)
+
+		for _, frame := range blk.Frames {
+			if len(frame) == 0 {
+				continue
+			}
+			decoded, decErr := decodeMKVPGSFrame(frame, comp)
+			if decErr != nil {
+				walkErr = decErr
+				return true
+			}
+			off := 0
+			for off+3 <= len(decoded) {
+				segType := decoded[off]
+				if !isValidPGSSegmentType(segType) {
+					break
+				}
+				segLen := int(binary.BigEndian.Uint16(decoded[off+1 : off+3]))
+				if off+3+segLen > len(decoded) {
+					break
+				}
+				appendPGSPacket(ptsMS, pts90k, segType, decoded[off+3:off+3+segLen])
+				if walkErr != nil {
+					return true
+				}
+				off += 3 + segLen
+			}
+		}
+		return false
+	}
+
+	for cueIdx := span.StartCue; cueIdx < span.EndCue; cueIdx++ {
+		spanStart := m.cues[cueIdx].clusterOffset
+		spanEnd := m.segEndOffset
+		if cueIdx+1 < len(m.cues) && m.cues[cueIdx+1].clusterOffset > spanStart {
+			spanEnd = m.cues[cueIdx+1].clusterOffset
+		}
+		if spanEnd <= spanStart {
+			continue
+		}
+		stopped, err := walkMKVClusterSpan(r, spanStart, spanEnd, m.segEndOffset, onClusterTS, onBlock)
+		if err != nil {
+			return nil, err
+		}
+		if walkErr != nil {
+			return nil, walkErr
+		}
+		if stopped {
+			break
+		}
+	}
+
+	if dsStart >= 0 && dsStart < len(supBuf) {
+		sets = append(sets, pgsDS{
+			ptsMS:     dsPTSMS,
+			startByte: dsStart,
+			endByte:   len(supBuf),
+			isKey:     dsKey || !dsPCS,
+			isClear:   dsClear,
+		})
+	}
+	if len(sets) == 0 {
+		return []byte{}, nil
+	}
+
+	// Select display sets intersecting [startMS, endMS) and rewind to the nearest
+	// Epoch Start / Acquisition Point key display set.
+	lastIdx := len(sets) - 1
+	if endMS > 0 {
+		lastIdx = -1
+		for i := range sets {
+			if sets[i].ptsMS < endMS {
+				lastIdx = i
+			} else {
+				break
+			}
+		}
+		if lastIdx < 0 {
+			return []byte{}, nil
+		}
+	}
+
+	firstInWin := len(sets)
+	for i := 0; i <= lastIdx; i++ {
+		if sets[i].ptsMS >= startMS {
+			firstInWin = i
+			break
+		}
+	}
+
+	anchor := -1
+	if firstInWin > 0 && !sets[firstInWin-1].isClear {
+		// Previous display set started before startMS and remains visible into this window.
+		anchor = firstInWin - 1
+	} else if firstInWin <= lastIdx {
+		anchor = firstInWin
+	} else {
+		return []byte{}, nil
+	}
+
+	startIdx := anchor
+	for startIdx > 0 && !sets[startIdx].isKey {
+		startIdx--
+	}
+
+	out := make([]byte, sets[lastIdx].endByte-sets[startIdx].startByte)
+	copy(out, supBuf[sets[startIdx].startByte:sets[lastIdx].endByte])
+	return out, nil
 }
 
 func normalizeCuePlainText(text string, isASS bool) string {

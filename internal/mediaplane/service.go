@@ -204,6 +204,7 @@ type Config struct {
 	ImageL2Cache            segcache.Store // optional dedicated L2 image cache; defaults to an isolated bounded RingStore
 	ImageL2MaxBytes         int64          // defaults to 64 MiB when ImageL2Cache is nil
 	Blobs                   blob.Store
+	SharedFonts             *SharedFontLibrary // optional read-only operator font directory (GOBY_FONT_DIR)
 	Transcoder              TranscodeProvider
 	IndexCacheMaxItems      int
 	IndexCacheMaxBytes      int64
@@ -226,6 +227,7 @@ type Service struct {
 	segments          segcache.Store
 	imageL2           segcache.Store
 	blobs             blob.Store
+	sharedFonts       *SharedFontLibrary
 	transcoder   TranscodeProvider
 	gridMS       int64
 	now          func() time.Time
@@ -285,6 +287,7 @@ func NewService(cfg Config) (*Service, error) {
 		segments:       segStore,
 		imageL2:        imageL2,
 		blobs:          cfg.Blobs,
+		sharedFonts:    cfg.SharedFonts,
 		transcoder:     cfg.Transcoder,
 		gridMS:         gridMS,
 		now:            nowFn,

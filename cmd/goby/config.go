@@ -61,6 +61,7 @@ type Config struct {
 	WorkerSharedKeys       string
 	WorkerKeysFile         string
 	MediaRoot              string
+	FontDir                string
 	BlobDir                string
 	SegCacheMaxMB          int
 	SegCacheSpillDir       string
@@ -277,6 +278,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		WorkerSharedKeys:       workerSharedKeys,
 		WorkerKeysFile:         workerKeysFile,
 		MediaRoot:              p.str("GOBY_MEDIA_ROOT", ""),
+		FontDir:                p.str("GOBY_FONT_DIR", ""),
 		BlobDir:                p.str("GOBY_BLOB_DIR", ""),
 		SegCacheMaxMB:          p.posInt("GOBY_SEGCACHE_MAX_MB", defaultSegCacheMaxMB),
 		SegCacheSpillDir:       p.str("GOBY_SEGCACHE_SPILL_DIR", ""),
@@ -406,6 +408,7 @@ func (c Config) Validate() error {
 		{"GOBY_CPU_HELPER_BIN", c.CPUHelperBin},
 		{"GOBY_FONT_HELPER_BIN", c.FontHelperBin},
 		{"GOBY_GPU_CACHE_DIR", c.GPUCacheDir},
+		{"GOBY_FONT_DIR", c.FontDir},
 		{"GOBY_INTERNAL_LISTEN_ADDR", c.InternalListenAddr},
 		{"GOBY_METRICS_TOKEN", c.MetricsToken},
 		{"GOBY_WEBHOOK_TOKEN", c.WebhookToken},

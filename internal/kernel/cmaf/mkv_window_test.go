@@ -2,6 +2,7 @@ package cmaf_test
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 )
 
 func buildFullTrackSyntheticMKV(t *testing.T) ([]byte, *cmaftest.BuiltIndex) {
@@ -878,5 +880,221 @@ func TestResolveAndWriteMKVWindowExtraLeadingCueForBurnIn(t *testing.T) {
 	if clusterCount != 2 || !sawCluster0Sub || !sawCluster1Sub {
 		t.Fatalf("expected 2 clusters containing cluster 0 and cluster 1 subtitles, got clusters=%d c0=%v c1=%v",
 			clusterCount, sawCluster0Sub, sawCluster1Sub)
+	}
+}
+
+func buildSyntheticPGSMKV(t *testing.T, useZlib bool) ([]byte, *cmaf.MultiAudioIndex) {
+	t.Helper()
+	hvcc := sampleHVCC(1, false, 0x60000000, 93, 0xB0, 4)
+	makeHEVCFrame := func(tag byte) []byte {
+		nal := []byte{19 << 1, 0x01, tag, 0x55}
+		return append(binary.BigEndian.AppendUint32(nil, uint32(len(nal))), nal...)
+	}
+
+	// Build raw Matroska PGS segment payload (without 10-byte PG+PTS+DTS .sup header).
+	makePGSSeg := func(segType byte, payload []byte) []byte {
+		out := make([]byte, 3+len(payload))
+		out[0] = segType
+		binary.BigEndian.PutUint16(out[1:3], uint16(len(payload)))
+		copy(out[3:], payload)
+		return out
+	}
+	makePCS := func(compState byte, objCount byte) []byte {
+		p := make([]byte, 11)
+		binary.BigEndian.PutUint16(p[0:2], 1920)
+		binary.BigEndian.PutUint16(p[2:4], 1080)
+		p[4] = 0x10
+		p[7] = compState
+		p[10] = objCount
+		return makePGSSeg(0x16, p)
+	}
+	makeEND := func() []byte { return makePGSSeg(0x80, nil) }
+
+	maybeCompress := func(raw []byte) []byte {
+		if !useZlib {
+			return raw
+		}
+		var buf bytes.Buffer
+		zw := zlib.NewWriter(&buf)
+		if _, err := zw.Write(raw); err != nil {
+			t.Fatalf("zlib write: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("zlib close: %v", err)
+		}
+		return buf.Bytes()
+	}
+
+	infoElem := ebmlElem(mkvIDInfo, append(
+		ebmlUintElem(mkvIDTimestampScale, 1_000_000),
+		ebmlFloat64Elem(mkvIDDuration, 180_000.0)...,
+	))
+	videoEntry := ebmlElem(mkvIDTrackEntry, bytes.Join([][]byte{
+		ebmlUintElem(mkvIDTrackNumber, 1),
+		ebmlUintElem(mkvIDTrackType, 1),
+		ebmlElem(mkvIDCodecID, []byte("V_MPEGH/ISO/HEVC")),
+		ebmlElem(mkvIDCodecPrivate, hvcc),
+		ebmlElem(mkvIDVideo, append(ebmlUintElem(mkvIDPixelWidth, 1920), ebmlUintElem(mkvIDPixelHeight, 1080)...)),
+	}, nil))
+
+	pgsParts := [][]byte{
+		ebmlUintElem(mkvIDTrackNumber, 3),
+		ebmlUintElem(mkvIDTrackType, 17),
+		ebmlElem(mkvIDCodecID, []byte("S_HDMV/PGS")),
+	}
+	if useZlib {
+		// ContentEncodings -> ContentEncoding -> ContentCompression (default algo=0 zlib)
+		comp := ebmlElem(0x5034, ebmlUintElem(0x4254, 0))
+		enc := ebmlElem(0x6240, comp)
+		pgsParts = append(pgsParts, ebmlElem(0x6D80, enc))
+	}
+	pgsEntry := ebmlElem(mkvIDTrackEntry, bytes.Join(pgsParts, nil))
+	tracksElem := ebmlElem(mkvIDTracks, append(videoEntry, pgsEntry...))
+
+	// Build 5 clusters:
+	//   Cluster 0 (0ms):    PGS Epoch Start (obj=1) at 5s + END
+	//   Cluster 1 (58000ms): PGS Epoch Start (obj=1) at 58s + END (active across 60s boundary!)
+	//   Cluster 2 (62000ms): PGS Normal Update (obj=1) at 62s + END, then Clear (obj=0) at 65s + END
+	//   Cluster 3 (120000ms): video only (empty window 2!)
+	//   Cluster 4 (150000ms): video only
+	sb := func(trackNum uint64, relTS int16, payload []byte) []byte {
+		return ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(trackNum, relTS, true, cmaf.MKVLacingNone, payload))
+	}
+	c0 := ebmlElem(mkvIDCluster, bytes.Join([][]byte{
+		ebmlUintElem(mkvIDClusterTimestamp, 0),
+		sb(1, 0, makeHEVCFrame(0x01)),
+		sb(3, 5000, maybeCompress(append(makePCS(0x80, 1), makeEND()...))),
+	}, nil))
+	c1 := ebmlElem(mkvIDCluster, bytes.Join([][]byte{
+		ebmlUintElem(mkvIDClusterTimestamp, 58_000),
+		sb(1, 0, makeHEVCFrame(0x02)),
+		sb(3, 0, maybeCompress(makePCS(0x80, 1))),
+		sb(3, 0, maybeCompress(makeEND())),
+	}, nil))
+	c2 := ebmlElem(mkvIDCluster, bytes.Join([][]byte{
+		ebmlUintElem(mkvIDClusterTimestamp, 62_000),
+		sb(1, 0, makeHEVCFrame(0x03)),
+		sb(3, 0, maybeCompress(append(makePCS(0x00, 1), makeEND()...))),
+		sb(3, 3000, maybeCompress(append(makePCS(0x80, 0), makeEND()...))),
+	}, nil))
+	c3 := ebmlElem(mkvIDCluster, bytes.Join([][]byte{
+		ebmlUintElem(mkvIDClusterTimestamp, 120_000),
+		sb(1, 0, makeHEVCFrame(0x04)),
+	}, nil))
+	c4 := ebmlElem(mkvIDCluster, bytes.Join([][]byte{
+		ebmlUintElem(mkvIDClusterTimestamp, 150_000),
+		sb(1, 0, makeHEVCFrame(0x05)),
+	}, nil))
+
+	ebmlHdr := ebmlElem(mkvIDHeader, ebmlElem(mkvIDDocType, []byte("matroska")))
+	segBody := bytes.Join([][]byte{infoElem, tracksElem, c0, c1, c2, c3, c4}, nil)
+	segHdr := appendEBMLSize(appendEBMLID(nil, mkvIDSegment), uint64(len(segBody)))
+	fileBytes := bytes.Join([][]byte{ebmlHdr, segHdr, segBody}, nil)
+	segDataOff := int64(len(ebmlHdr) + len(segHdr))
+	off0 := segDataOff + int64(len(infoElem)+len(tracksElem))
+	off1 := off0 + int64(len(c0))
+	off2 := off1 + int64(len(c1))
+	off3 := off2 + int64(len(c2))
+	off4 := off3 + int64(len(c3))
+	cues := []cmaftest.MKVCueEntry{
+		{CueTime: 0, TimeMS: 0, ClusterOffset: off0},
+		{CueTime: 58_000, TimeMS: 58_000, ClusterOffset: off1},
+		{CueTime: 62_000, TimeMS: 62_000, ClusterOffset: off2},
+		{CueTime: 120_000, TimeMS: 120_000, ClusterOffset: off3},
+		{CueTime: 150_000, TimeMS: 150_000, ClusterOffset: off4},
+	}
+	vCfg := cmaf.TrackConfig{
+		TrackID:       1,
+		Codec:         cmaf.CodecHEVC,
+		Timescale:     1000,
+		Duration:      180_000,
+		Language:      "und",
+		Width:         1920,
+		Height:        1080,
+		CodecConfig:   hvcc,
+		NALLengthSize: 4,
+	}
+	built := &cmaftest.BuiltIndex{
+		Container:     "mkv",
+		DurationMS:    180_000,
+		VideoTrack:    &vCfg,
+		VideoTrackIdx: 0,
+		SubtitleTracks: []cmaf.SubtitleTrack{
+			{
+				ContainerTrackIndex: 1,
+				TrackNumber:         3,
+				CodecID:             "S_HDMV/PGS",
+			},
+		},
+		Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cues),
+		MKV: &cmaftest.MKVIndexData{
+			FileSize:       int64(len(fileBytes)),
+			SegDataOffset:  segDataOff,
+			SegEndOffset:   int64(len(fileBytes)),
+			TimestampScale: 1_000_000,
+			Video:          &cmaftest.MKVTrackInfo{TrackNumber: 1},
+			RawHeader:      cmaftest.BuildMKVRawHeader(ebmlHdr, infoElem, tracksElem),
+			Cues:           cues,
+		},
+	}
+
+	idx, err := cmaftest.UnmarshalBuiltIndex(built)
+	if err != nil {
+		t.Fatalf("UnmarshalBuiltIndex: %v", err)
+	}
+	return fileBytes, idx
+}
+
+func TestExtractMKVPGSSubtitleWindowRawAndZlibEpochRewind(t *testing.T) {
+	rawFile, rawIdx := buildSyntheticPGSMKV(t, false)
+	zlibFile, zlibIdx := buildSyntheticPGSMKV(t, true)
+
+	// Window 0 [0, 60s): contains 5s Epoch Start and 58s Epoch Start.
+	w0Raw, err := cmaf.ExtractMKVPGSSubtitleWindow(bytes.NewReader(rawFile), rawIdx, 3, 0, 60_000)
+	if err != nil {
+		t.Fatalf("w0 raw: %v", err)
+	}
+	w0Zlib, err := cmaf.ExtractMKVPGSSubtitleWindow(bytes.NewReader(zlibFile), zlibIdx, 3, 0, 60_000)
+	if err != nil {
+		t.Fatalf("w0 zlib: %v", err)
+	}
+	if !bytes.Equal(w0Raw, w0Zlib) {
+		t.Fatalf("raw vs zlib window 0 mismatch: len(raw)=%d len(zlib)=%d", len(w0Raw), len(w0Zlib))
+	}
+	m0, err := subtitle.BuildPGSWindowManifest(w0Raw, 60_000)
+	if err != nil || len(m0.Windows) == 0 || m0.Windows[0].CueCount != 2 {
+		t.Fatalf("window 0 parsed manifest mismatch: %+v err=%v", m0, err)
+	}
+
+	// Window 1 [60s, 120s): MUST rewind to the 58s Epoch Start display set (still visible across 60s!)
+	// and include the 62s Normal Update + 65s Clear.
+	w1Raw, err := cmaf.ExtractMKVPGSSubtitleWindow(bytes.NewReader(rawFile), rawIdx, 3, 60_000, 120_000)
+	if err != nil {
+		t.Fatalf("w1 raw: %v", err)
+	}
+	w1Zlib, err := cmaf.ExtractMKVPGSSubtitleWindow(bytes.NewReader(zlibFile), zlibIdx, 3, 60_000, 120_000)
+	if err != nil {
+		t.Fatalf("w1 zlib: %v", err)
+	}
+	if !bytes.Equal(w1Raw, w1Zlib) {
+		t.Fatalf("raw vs zlib window 1 mismatch")
+	}
+	if len(w1Raw) < 13 || w1Raw[0] != 'P' || w1Raw[1] != 'G' {
+		t.Fatalf("window 1 missing PG magic: len=%d", len(w1Raw))
+	}
+	// First packet PTS must be 58s (58_000 * 90 = 5_220_000) proving Epoch-Start rewind!
+	firstPTS90k := binary.BigEndian.Uint32(w1Raw[2:6])
+	if firstPTS90k != 58_000*90 {
+		t.Fatalf("window 1 first packet PTS90k = %d (%dms), want %d (58000ms Epoch Start rewind)",
+			firstPTS90k, firstPTS90k/90, 58_000*90)
+	}
+
+	// Window 2 [120s, 180s): previous display set at 65s was a clear screen and no new cues -> empty 0-byte slice!
+	w2Raw, err := cmaf.ExtractMKVPGSSubtitleWindow(bytes.NewReader(rawFile), rawIdx, 3, 120_000, 180_000)
+	if err != nil {
+		t.Fatalf("w2 raw: %v", err)
+	}
+	if len(w2Raw) != 0 {
+		t.Fatalf("expected empty 0-byte slice for silent window 2, got %d bytes", len(w2Raw))
 	}
 }

@@ -394,10 +394,16 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 			})
 		}
 
-		// Enqueue low-priority subtitle extraction once per physical asset when embedded or sidecar subtitles exist.
+		// Enqueue low-priority subtitle extraction once per physical asset when embedded
+		// or sidecar subtitles exist. Embedded Matroska PGS tracks are streamed on-demand
+		// per 60s window via goby.idx.v2 without scanning full 60 GiB Blu-ray files.
+		isMKV := isMKVAssetContainer(asset.Facts.Container, asset.RelPath)
 		var embeddedSubIndices []int
 		for _, st := range asset.Facts.Streams {
 			if st.Kind == probe.KindSubtitle {
+				if isMKV && isPGSSubtitleCodecName(st.Codec) {
+					continue
+				}
 				embeddedSubIndices = append(embeddedSubIndices, st.Index)
 			}
 		}
@@ -451,6 +457,28 @@ func isCMAFIndexableContainer(container, relPath string) bool {
 	}
 	switch key {
 	case "mp4", "m4v", "mov", "mkv", "matroska", "webm":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMKVAssetContainer(container, relPath string) bool {
+	key := strings.ToLower(strings.TrimSpace(container))
+	if key == "" {
+		key = strings.TrimPrefix(strings.ToLower(path.Ext(relPath)), ".")
+	}
+	switch key {
+	case "mkv", "matroska", "webm", "mka", "mks":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPGSSubtitleCodecName(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "pgs", "pgssub", "hdmv_pgs_subtitle", "sup":
 		return true
 	default:
 		return false

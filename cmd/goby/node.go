@@ -385,9 +385,19 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	addCleanup(func() { _ = scheduler.Close() })
 
+	sharedFonts, err := mediaplane.OpenSharedFontLibrary(cfg.FontDir)
+	if err != nil {
+		return nil, fmt.Errorf("goby-next: open shared font library: %w", err)
+	}
+	if sharedFonts != nil {
+		addCleanup(func() { _ = sharedFonts.Close() })
+		logger.Info("goby-next shared font library loaded", "dir", cfg.FontDir, "fonts", sharedFonts.Count())
+	}
+
 	transcodeAdapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
 		Scheduler:     scheduler,
 		Blobs:         blobs,
+		SharedFonts:   sharedFonts,
 		WarmPool:      helperRT.WarmPool,
 		InternalURL:   cfg.InternalURL,
 		Signer:        signer,
@@ -439,6 +449,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Assets:         deps.AssetResolver,
 		Segments:       segments,
 		Blobs:          blobs,
+		SharedFonts:    sharedFonts,
 		Transcoder:     transcodeAdapter,
 		GridDurationMS: cfg.TranscodeGridMS,
 		OnIndexMiss:    handlers.OnIndexMiss(jobsRunner, logger, cfg.NodeID),

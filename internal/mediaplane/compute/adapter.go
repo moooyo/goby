@@ -21,6 +21,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -53,6 +54,7 @@ var globalBurnSubMu sync.Mutex
 type AdapterConfig struct {
 	Scheduler       *corecompute.Scheduler
 	Blobs           blob.Store
+	SharedFonts     *mediaplane.SharedFontLibrary
 	WarmPool        *gpupool.Pool
 	InternalURL     string
 	Signer          *ticket.Signer
@@ -72,6 +74,7 @@ type AdapterConfig struct {
 type Adapter struct {
 	scheduler     *corecompute.Scheduler
 	blobs         blob.Store
+	sharedFonts   *mediaplane.SharedFontLibrary
 	warmPool      *gpupool.Pool
 	internalURL   string
 	signer        *ticket.Signer
@@ -97,6 +100,7 @@ func NewAdapter(cfg AdapterConfig) *Adapter {
 	return &Adapter{
 		scheduler:       cfg.Scheduler,
 		blobs:           cfg.Blobs,
+		sharedFonts:     cfg.SharedFonts,
 		warmPool:        cfg.WarmPool,
 		internalURL:     cfg.InternalURL,
 		signer:          cfg.Signer,
@@ -408,8 +412,8 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 					}
 				} else if p, bErr := a.MaterializeBurnSubtitle(ctx, req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); bErr == nil && p != "" {
 					burnSubPath = p
-					if len(req.Asset.Attachments) > 0 {
-						if fdir, fErr := a.materializeBurnSubtitleFonts(ctx, req.Asset.AssetID, req.Asset.MediaRevision, req.Asset.Attachments); fErr == nil && fdir != "" {
+					if len(req.Asset.Attachments) > 0 || (a.sharedFonts != nil && a.sharedFonts.Count() > 0) {
+						if fdir, fErr := a.materializeBurnSubtitleFonts(ctx, req.Asset.AssetID, req.Asset.MediaRevision, req.Asset.Attachments, p); fErr == nil && fdir != "" {
 							burnSubFontsDir = fdir
 						} else if fErr != nil && a.logger != nil {
 							a.logger.Warn("failed to materialize burn subtitle fonts",
@@ -623,24 +627,36 @@ func (a *Adapter) MaterializeBurnSubtitle(ctx context.Context, subs []mediaplane
 }
 
 // materializeBurnSubtitleFonts writes embedded font attachments (e.g. MKV ASS fonts)
-// into a deterministic per-asset subdirectory inside the burn-subtitle cache dir so
-// libass can load them via FFmpeg's `subtitles=...:fontsdir=...` option.
+// and any matched shared fonts from GOBY_FONT_DIR into a deterministic per-asset
+// subdirectory inside the burn-subtitle cache dir so libass can load them via
+// FFmpeg's `subtitles=...:fontsdir=...` option.
 func (a *Adapter) materializeBurnSubtitleFonts(
 	ctx context.Context,
 	assetID int64,
 	mediaRev int32,
 	attachments []mediaplane.AttachmentMeta,
+	burnSubPath string,
 ) (string, error) {
-	if a.blobs == nil || len(attachments) == 0 {
-		return "", nil
-	}
 	var fonts []mediaplane.AttachmentMeta
-	for _, att := range attachments {
-		if isFontAttachment(att) {
-			fonts = append(fonts, att)
+	if a.blobs != nil {
+		for _, att := range attachments {
+			if isFontAttachment(att) {
+				fonts = append(fonts, att)
+			}
 		}
 	}
-	if len(fonts) == 0 {
+
+	var sharedRefFonts []string
+	if a.sharedFonts != nil && a.sharedFonts.Count() > 0 && burnSubPath != "" {
+		ext := strings.ToLower(filepath.Ext(burnSubPath))
+		if ext == ".ass" || ext == ".ssa" {
+			if rawSub, rErr := os.ReadFile(burnSubPath); rErr == nil && len(rawSub) > 0 {
+				analysis := subtitle.AnalyzeASS(rawSub)
+				sharedRefFonts = analysis.ReferencedFonts
+			}
+		}
+	}
+	if len(fonts) == 0 && len(sharedRefFonts) == 0 {
 		return "", nil
 	}
 
@@ -721,6 +737,16 @@ func (a *Adapter) materializeBurnSubtitleFonts(
 			materialized++
 		}
 		globalBurnSubMu.Unlock()
+	}
+
+	if len(sharedRefFonts) > 0 && a.sharedFonts != nil {
+		globalBurnSubMu.Lock()
+		n, sErr := a.sharedFonts.MaterializeMatchedFonts(fontsDir, sharedRefFonts, maxFontBytes)
+		globalBurnSubMu.Unlock()
+		materialized += n
+		if sErr != nil && firstErr == nil {
+			firstErr = sErr
+		}
 	}
 
 	if materialized == 0 {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path"
 	"strings"
 	"time"
 
@@ -426,9 +427,13 @@ func (a *Analyzer) EnsureAssetProbedEx(
 				})
 			}
 			if a.jobsRunner != nil {
+				isMKV := isMKVRelPathOrContainer(facts.Container, relPath)
 				var embeddedSubIndices []int
 				for _, st := range facts.Streams {
 					if st.Kind == probe.KindSubtitle {
+						if isMKV && isPGSSubtitleCodec(st.Codec) {
+							continue
+						}
 						embeddedSubIndices = append(embeddedSubIndices, st.Index)
 					}
 				}
@@ -550,6 +555,28 @@ func (a *Analyzer) AnalyzeChaptersAndMarkers(
 		}
 	}
 	return updated, nil
+}
+
+func isMKVRelPathOrContainer(container, relPath string) bool {
+	key := strings.ToLower(strings.TrimSpace(container))
+	if key == "" {
+		key = strings.TrimPrefix(strings.ToLower(path.Ext(relPath)), ".")
+	}
+	switch key {
+	case "mkv", "matroska", "webm", "mka", "mks":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPGSSubtitleCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "pgs", "pgssub", "hdmv_pgs_subtitle", "sup":
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *Analyzer) upsertMediaAttachments(

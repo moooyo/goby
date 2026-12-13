@@ -404,6 +404,9 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 
 	fontAssetMeta := mediaplane.AssetMeta{
 		AssetID:       asset.ID,
+		RelPath:       asset.RelPath,
+		Container:     asset.Container,
+		DurationMS:    asset.DurationMS,
 		MediaRevision: asset.MediaRevision,
 		Attachments:   make([]mediaplane.AttachmentMeta, 0, len(asset.Attachments)),
 	}
@@ -453,10 +456,8 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 					IsExternal: st.IsExternal,
 					BlobKey:    st.BlobKey,
 				}
-				if len(fontAssetMeta.Attachments) > 0 {
-					subDTO.FontURLs = h.mediaPlane.PlanSubtitleFontURLs(r.Context(), fontAssetMeta, subMeta, tok)
-				}
-				if mURL := h.mediaPlane.PlanPGSManifestURL(asset.ID, subMeta, tok); mURL != "" {
+				subDTO.FontURLs = h.mediaPlane.PlanSubtitleFontURLs(r.Context(), fontAssetMeta, subMeta, tok)
+				if mURL := h.mediaPlane.PlanPGSManifestURL(fontAssetMeta, subMeta, tok); mURL != "" {
 					subDTO.ManifestURL = mURL
 				}
 			}

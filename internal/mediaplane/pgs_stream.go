@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,10 +14,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const (
@@ -38,19 +41,21 @@ type cachedPGSManifest struct {
 }
 
 type pgsStreamService struct {
-	mu      sync.Mutex
-	maxEnts int
-	entries map[string]*list.Element
-	order   *list.List
-	flights *singleflight.Group[string, subtitle.PGSWindowManifest]
+	mu         sync.Mutex
+	maxEnts    int
+	entries    map[string]*list.Element
+	order      *list.List
+	flights    *singleflight.Group[string, subtitle.PGSWindowManifest]
+	winFlights *singleflight.Group[string, []byte]
 }
 
 func newPGSStreamService() *pgsStreamService {
 	return &pgsStreamService{
-		maxEnts: defaultPGSManifestEnts,
-		entries: make(map[string]*list.Element, 32),
-		order:   list.New(),
-		flights: singleflight.New[string, subtitle.PGSWindowManifest](defaultPGSFlightTime),
+		maxEnts:    defaultPGSManifestEnts,
+		entries:    make(map[string]*list.Element, 32),
+		order:      list.New(),
+		flights:    singleflight.New[string, subtitle.PGSWindowManifest](defaultPGSFlightTime),
+		winFlights: singleflight.New[string, []byte](defaultPGSFlightTime),
 	}
 }
 
@@ -96,14 +101,22 @@ func isPGSSubtitleCodec(codec string) bool {
 	}
 }
 
+func canLiveExtractMKVPGS(asset AssetMeta, sub SubtitleMeta) bool {
+	return !sub.IsExternal && isPGSSubtitleCodec(sub.Codec) && isMKVContainer(asset.Container, asset.RelPath)
+}
+
 // PlanPGSManifestURL returns the signed chunked PGS streaming manifest URL for
-// a PGS subtitle track stored in BlobStore, or "" for non-PGS/unextracted tracks.
-func (s *Service) PlanPGSManifestURL(assetID int64, sub SubtitleMeta, assetTicket string) string {
-	if s == nil || assetID <= 0 || assetTicket == "" || sub.BlobKey == "" || !isPGSSubtitleCodec(sub.Codec) {
+// either a pre-extracted BlobStore PGS track or an embedded Matroska PGS track
+// eligible for zero-wait on-demand window extraction.
+func (s *Service) PlanPGSManifestURL(asset AssetMeta, sub SubtitleMeta, assetTicket string) string {
+	if s == nil || asset.AssetID <= 0 || assetTicket == "" || !isPGSSubtitleCodec(sub.Codec) {
+		return ""
+	}
+	if sub.BlobKey == "" && !canLiveExtractMKVPGS(asset, sub) {
 		return ""
 	}
 	return fmt.Sprintf("/media/v1/assets/%d/sub/%d/pgs/manifest.json?%s=%s",
-		assetID, sub.Index, ticket.QueryParam, url.QueryEscape(assetTicket))
+		asset.AssetID, sub.Index, ticket.QueryParam, url.QueryEscape(assetTicket))
 }
 
 func (s *Service) loadPGSManifest(ctx context.Context, blobKey string) (subtitle.PGSWindowManifest, error) {
@@ -149,7 +162,10 @@ func findPGSSubtitleTrack(asset AssetMeta, track string) (*SubtitleMeta, error) 
 	for i := range asset.Subtitles {
 		if asset.Subtitles[i].Index == subIdx {
 			sub := &asset.Subtitles[i]
-			if !isPGSSubtitleCodec(sub.Codec) || sub.BlobKey == "" {
+			if !isPGSSubtitleCodec(sub.Codec) {
+				return nil, ErrTrackNotFound
+			}
+			if sub.BlobKey == "" && !canLiveExtractMKVPGS(asset, *sub) {
 				return nil, ErrTrackNotFound
 			}
 			return sub, nil
@@ -158,9 +174,60 @@ func findPGSSubtitleTrack(asset AssetMeta, track string) (*SubtitleMeta, error) 
 	return nil, ErrTrackNotFound
 }
 
+func buildSyntheticLivePGSManifest(durationMS int64, windowMS int64) subtitle.PGSWindowManifest {
+	if windowMS <= 0 {
+		windowMS = subtitle.DefaultPGSWindowMS
+	}
+	if durationMS <= 0 {
+		durationMS = windowMS
+	}
+	numWindows := int((durationMS + windowMS - 1) / windowMS)
+	if numWindows < 1 {
+		numWindows = 1
+	}
+	windows := make([]subtitle.PGSWindowEntry, numWindows)
+	for i := 0; i < numWindows; i++ {
+		startMS := int64(i) * windowMS
+		endMS := min(startMS+windowMS, durationMS)
+		windows[i] = subtitle.PGSWindowEntry{
+			Index:   i,
+			StartMS: startMS,
+			EndMS:   endMS,
+		}
+	}
+	return subtitle.PGSWindowManifest{
+		Version:    1,
+		WindowMS:   windowMS,
+		DurationMS: durationMS,
+		Windows:    windows,
+	}
+}
+
+func (s *Service) resolveMKVPGSTrack(
+	ctx context.Context,
+	asset AssetMeta,
+	backend storage.Backend,
+	sub SubtitleMeta,
+) (*cachedMediaIndex, cmaf.SubtitleTrack, error) {
+	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	if err != nil {
+		if errors.Is(err, cmaf.ErrUnsupported) {
+			return nil, cmaf.SubtitleTrack{}, ErrTrackNotFound
+		}
+		return nil, cmaf.SubtitleTrack{}, err
+	}
+	for _, st := range cached.index.SubtitleTracks {
+		if st.ContainerTrackIndex == sub.Index && st.NormalizedCodec() == "pgs" {
+			return cached, st, nil
+		}
+	}
+	return nil, cmaf.SubtitleTrack{}, ErrTrackNotFound
+}
+
 // ServePGSManifest serves the Epoch-aligned chunked streaming manifest JSON for
 // a Blu-ray PGS subtitle track so clients can fetch 60-second self-contained
-// windows on demand instead of downloading the entire .sup file up front.
+// windows on demand — either from a pre-extracted BlobStore .sup track or live
+// from Matroska clusters via goby.idx.v2 without waiting for full-file extraction.
 func (s *Service) ServePGSManifest(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -168,7 +235,7 @@ func (s *Service) ServePGSManifest(
 	assetID int64,
 	track string,
 ) error {
-	asset, _, err := s.resolveAsset(ctx, assetID)
+	asset, backend, err := s.resolveAsset(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -177,17 +244,36 @@ func (s *Service) ServePGSManifest(
 		return err
 	}
 
-	etag := `"pgsm-v1-` + sub.BlobKey + `"`
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", cacheControlImmutable)
-	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return nil
-	}
-
-	manifest, err := s.loadPGSManifest(ctx, sub.BlobKey)
-	if err != nil {
-		return err
+	var (
+		etag     string
+		manifest subtitle.PGSWindowManifest
+	)
+	if sub.BlobKey != "" {
+		etag = `"pgsm-v1-` + sub.BlobKey + `"`
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControlImmutable)
+		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+		manifest, err = s.loadPGSManifest(ctx, sub.BlobKey)
+		if err != nil {
+			return err
+		}
+	} else {
+		etag = fmt.Sprintf(`"pgsm-live-v1-%d-%d-%d"`, asset.AssetID, asset.MediaRevision, sub.Index)
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControlImmutable)
+		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+		cached, _, rErr := s.resolveMKVPGSTrack(ctx, asset, backend, *sub)
+		if rErr != nil {
+			return rErr
+		}
+		durMS := max(asset.DurationMS, cached.index.DurationMS)
+		manifest = buildSyntheticLivePGSManifest(durMS, subtitle.DefaultPGSWindowMS)
 	}
 
 	rawTicket := r.URL.Query().Get(ticket.QueryParam)
@@ -215,8 +301,9 @@ func (s *Service) ServePGSManifest(
 }
 
 // ServePGSWindow serves one Epoch-self-contained .sup byte window for a PGS
-// subtitle track with isolated L2 caching, strong ETag / 304 support, and
-// bounded streaming reads from BlobStore.
+// subtitle track with isolated L2 caching, singleflight coalescing, strong
+// ETag / 304 support, and either BlobStore slicing or on-demand MKV cluster
+// extraction backed by BlockReadAheadCache.
 func (s *Service) ServePGSWindow(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -234,7 +321,7 @@ func (s *Service) ServePGSWindow(
 		return ErrInvalidSegment
 	}
 
-	asset, _, err := s.resolveAsset(ctx, assetID)
+	asset, backend, err := s.resolveAsset(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -243,63 +330,140 @@ func (s *Service) ServePGSWindow(
 		return err
 	}
 
-	manifest, err := s.loadPGSManifest(ctx, sub.BlobKey)
-	if err != nil {
-		return err
-	}
-	entry, found := manifest.FindPGSWindow(winIdx)
-	if !found || entry.ByteLength <= 0 {
-		return ErrBlobNotFound
-	}
-
-	etag := fmt.Sprintf(`"pgsw-v1-%s-%d"`, sub.BlobKey, winIdx)
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", cacheControlImmutable)
-	w.Header().Set("X-Goby-PGS-Window", strconv.Itoa(winIdx))
-	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return nil
-	}
-
-	blobPrefix := sub.BlobKey
-	if len(blobPrefix) > 16 {
-		blobPrefix = blobPrefix[:16]
-	}
-	l2Key := segcache.SegmentKey{
-		AssetID:       asset.AssetID,
-		MediaRevision: asset.MediaRevision,
-		ProfileHash:   "pgsv1-" + blobPrefix,
-		Track:         "pgs-" + strconv.Itoa(sub.Index),
-		Index:         winIdx,
-	}
-
 	var slice []byte
-	if s.imageL2 != nil {
-		if cached, gErr := s.imageL2.Get(ctx, l2Key); gErr == nil && len(cached) > 0 {
-			slice = cached
+	if sub.BlobKey != "" {
+		manifest, mErr := s.loadPGSManifest(ctx, sub.BlobKey)
+		if mErr != nil {
+			return mErr
 		}
-	}
-	if slice == nil {
-		if s.blobs == nil {
+		entry, found := manifest.FindPGSWindow(winIdx)
+		if !found || entry.ByteLength <= 0 {
 			return ErrBlobNotFound
 		}
-		rc, _, gErr := s.blobs.Get(ctx, sub.BlobKey)
-		if gErr != nil {
-			return mapBlobError(gErr)
-		}
-		defer func() { _ = rc.Close() }()
 
-		if entry.ByteOffset > 0 {
-			if _, skipErr := io.CopyN(io.Discard, rc, entry.ByteOffset); skipErr != nil {
-				return skipErr
+		etag := fmt.Sprintf(`"pgsw-v1-%s-%d"`, sub.BlobKey, winIdx)
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControlImmutable)
+		w.Header().Set("X-Goby-PGS-Window", strconv.Itoa(winIdx))
+		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+
+		blobPrefix := sub.BlobKey
+		if len(blobPrefix) > 16 {
+			blobPrefix = blobPrefix[:16]
+		}
+		l2Key := segcache.SegmentKey{
+			AssetID:       asset.AssetID,
+			MediaRevision: asset.MediaRevision,
+			ProfileHash:   "pgsv1-" + blobPrefix,
+			Track:         "pgs-" + strconv.Itoa(sub.Index),
+			Index:         winIdx,
+		}
+
+		if s.imageL2 != nil {
+			if cached, gErr := s.imageL2.Get(ctx, l2Key); gErr == nil && len(cached) > 0 {
+				slice = cached
 			}
 		}
-		slice = make([]byte, entry.ByteLength)
-		if _, readErr := io.ReadFull(rc, slice); readErr != nil {
-			return readErr
+		if slice == nil {
+			if s.blobs == nil {
+				return ErrBlobNotFound
+			}
+			rc, _, gErr := s.blobs.Get(ctx, sub.BlobKey)
+			if gErr != nil {
+				return mapBlobError(gErr)
+			}
+			defer func() { _ = rc.Close() }()
+
+			if entry.ByteOffset > 0 {
+				if _, skipErr := io.CopyN(io.Discard, rc, entry.ByteOffset); skipErr != nil {
+					return skipErr
+				}
+			}
+			slice = make([]byte, entry.ByteLength)
+			if _, readErr := io.ReadFull(rc, slice); readErr != nil {
+				return readErr
+			}
+			if s.imageL2 != nil {
+				_ = s.imageL2.Put(ctx, l2Key, slice)
+			}
 		}
+	} else {
+		cached, subTrack, rErr := s.resolveMKVPGSTrack(ctx, asset, backend, *sub)
+		if rErr != nil {
+			return rErr
+		}
+		durMS := max(asset.DurationMS, cached.index.DurationMS)
+		manifest := buildSyntheticLivePGSManifest(durMS, subtitle.DefaultPGSWindowMS)
+		entry, found := manifest.FindPGSWindow(winIdx)
+		if !found {
+			return ErrBlobNotFound
+		}
+
+		etag := fmt.Sprintf(`"pgsw-live-v1-%d-%d-%d-%d"`, asset.AssetID, asset.MediaRevision, sub.Index, winIdx)
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cacheControlImmutable)
+		w.Header().Set("X-Goby-PGS-Window", strconv.Itoa(winIdx))
+		w.Header().Set("X-Goby-PGS-Source", "live-mkv")
+		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+
+		l2Key := segcache.SegmentKey{
+			AssetID:       asset.AssetID,
+			MediaRevision: asset.MediaRevision,
+			ProfileHash:   "pgslive1",
+			Track:         "pgs-" + strconv.Itoa(sub.Index),
+			Index:         winIdx,
+		}
+		// Live windows are stored with a 1-byte version prefix (0x01) so empty
+		// 0-byte subtitle windows also cache cleanly in segcache without re-scanning.
 		if s.imageL2 != nil {
-			_ = s.imageL2.Put(ctx, l2Key, slice)
+			if raw, gErr := s.imageL2.Get(ctx, l2Key); gErr == nil && len(raw) >= 1 && raw[0] == 1 {
+				slice = raw[1:]
+			}
+		}
+		if slice == nil {
+			flightKey := fmt.Sprintf("pgslive:%d:%d:%d:%d", asset.AssetID, asset.MediaRevision, sub.Index, winIdx)
+			var fErr error
+			slice, fErr = s.pgs.winFlights.Do(ctx, flightKey, func(fctx context.Context) ([]byte, error) {
+				if s.imageL2 != nil {
+					if raw, gErr := s.imageL2.Get(fctx, l2Key); gErr == nil && len(raw) >= 1 && raw[0] == 1 {
+						return raw[1:], nil
+					}
+				}
+				var ra io.ReaderAt
+				if s.clusterCache != nil || s.blockCache != nil {
+					ra = s.newMKVReaderAt(fctx, backend, asset)
+				} else {
+					rac, _, openErr := backend.OpenReaderAt(fctx, asset.RelPath)
+					if openErr != nil {
+						return nil, mapStorageError(openErr)
+					}
+					defer func() { _ = rac.Close() }()
+					ra = rac
+				}
+				extracted, exErr := cmaf.ExtractMKVPGSSubtitleWindow(ra, cached.index, subTrack.TrackNumber, entry.StartMS, entry.EndMS)
+				if exErr != nil {
+					if errors.Is(exErr, cmaf.ErrUnsupported) {
+						return nil, ErrTrackNotFound
+					}
+					return nil, exErr
+				}
+				if s.imageL2 != nil {
+					wrapped := make([]byte, 1+len(extracted))
+					wrapped[0] = 1
+					copy(wrapped[1:], extracted)
+					_ = s.imageL2.Put(fctx, l2Key, wrapped)
+				}
+				return extracted, nil
+			})
+			if fErr != nil {
+				return fErr
+			}
 		}
 	}
 
