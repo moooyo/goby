@@ -7,9 +7,16 @@ import type { AdminSection } from '../router';
 
 export type { AdminSection };
 
+export interface NavBadges {
+  readonly activeStreams?: number;
+  readonly healthIssues?: number;
+}
+
 export interface LayoutProps {
   section: AdminSection;
   onSelectSection: (next: AdminSection) => void;
+  onOpenCommandPalette?: () => void;
+  badges?: NavBadges;
   user: AdminUser;
   health: HealthResponse | null;
   realtimeStatus?: AdminRealtimeStatus;
@@ -39,6 +46,8 @@ function detectMobileViewport(): boolean {
 export function Layout({
   section,
   onSelectSection,
+  onOpenCommandPalette,
+  badges,
   user,
   health,
   realtimeStatus = 'disconnected',
@@ -181,9 +190,26 @@ export function Layout({
           </div>
         </div>
 
+        {onOpenCommandPalette && (
+          <button
+            type="button"
+            className="sidebar-cmdk-btn"
+            data-testid="open-command-palette"
+            onClick={() => {
+              setDrawerOpen(false);
+              onOpenCommandPalette();
+            }}
+          >
+            <span>Quick jump...</span>
+            <kbd className="cmdk-kbd">⌘K</kbd>
+          </button>
+        )}
+
         <nav className="nav-list">
           {NAV_ITEMS.map((item) => {
             const active = item.id === section;
+            const streamCount = item.id === 'playback' ? badges?.activeStreams ?? 0 : 0;
+            const issueCount = item.id === 'diagnostics' ? badges?.healthIssues ?? 0 : 0;
             return (
               <button
                 key={item.id}
@@ -192,7 +218,27 @@ export function Layout({
                 aria-current={active ? 'page' : undefined}
                 onClick={() => handleNavClick(item.id)}
               >
-                <span className="nav-label">{item.label}</span>
+                <span className="nav-label-row">
+                  <span className="nav-label">{item.label}</span>
+                  {streamCount > 0 && (
+                    <span
+                      className="nav-badge nav-badge--live"
+                      data-testid="nav-badge-playback"
+                      title={`${streamCount} active playback stream${streamCount === 1 ? '' : 's'}`}
+                    >
+                      {streamCount}
+                    </span>
+                  )}
+                  {issueCount > 0 && (
+                    <span
+                      className="nav-badge nav-badge--warn"
+                      data-testid="nav-badge-diagnostics"
+                      title={`${issueCount} media health item${issueCount === 1 ? '' : 's'} needing attention`}
+                    >
+                      {issueCount > 999 ? '999+' : issueCount}
+                    </span>
+                  )}
+                </span>
                 <span className="nav-hint">{item.hint}</span>
               </button>
             );

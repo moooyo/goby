@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdminApiError, formatBitrate, formatDurationMs } from '../api/adminClient';
 import type {
   ActiveStream,
@@ -8,6 +8,12 @@ import type {
 } from '../api/adminClient';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastStack';
+import {
+  countStreamsByTier,
+  filterActiveStreams,
+  PLAYBACK_TIER_FILTERS,
+  type PlaybackTierFilter,
+} from '../playbackFilters';
 import { formatAdminHash } from '../router';
 
 export interface PlaybackPageProps {
@@ -113,7 +119,15 @@ export function PlaybackPage({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+  const [tierFilter, setTierFilter] = useState<PlaybackTierFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const hasLoadedRef = useRef(false);
+
+  const tierCounts = useMemo(() => countStreamsByTier(streams), [streams]);
+  const filteredStreams = useMemo(
+    () => filterActiveStreams(streams, tierFilter, searchQuery),
+    [streams, tierFilter, searchQuery],
+  );
 
   const loadPlaybackData = useCallback(
     async (opts: { silent?: boolean } = {}) => {
@@ -290,12 +304,42 @@ export function PlaybackPage({
       <div className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Live Streams ({streams.length})</h2>
+            <h2 className="panel-title">
+              Live Streams ({filteredStreams.length}
+              {filteredStreams.length !== streams.length ? ` / ${streams.length}` : ''})
+            </h2>
             <p className="panel-subtitle">
               {lastUpdated ? `Last observed at ${lastUpdated}` : 'Waiting for initial fetch'}
             </p>
           </div>
+          {streams.length > 0 && (
+            <div className="playback-filter-controls">
+              <input
+                type="search"
+                className="input playback-search-input"
+                placeholder="Filter session, user, item, node..."
+                aria-label="Filter active streams"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </div>
+          )}
         </div>
+
+        {streams.length > 0 && (
+          <div className="playback-tier-pills" role="group" aria-label="Filter streams by delivery tier">
+            {PLAYBACK_TIER_FILTERS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`btn btn-sm ${tierFilter === opt.id ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => setTierFilter(opt.id)}
+              >
+                {opt.label} ({tierCounts[opt.id]})
+              </button>
+            ))}
+          </div>
+        )}
 
         {streams.length === 0 ? (
           <div className="empty-state">
@@ -303,33 +347,37 @@ export function PlaybackPage({
               ? 'Loading active playback streams...'
               : 'No active playback streams across the cluster.'}
           </div>
+        ) : filteredStreams.length === 0 ? (
+          <div className="empty-state">
+            No live streams match the active filter.
+          </div>
         ) : (
           <div className="table-wrap">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Session ID</th>
-                  <th>User ID</th>
-                  <th>Item ID</th>
-                  <th>Asset ID</th>
+                  <th>Session</th>
+                  <th>User</th>
+                  <th>Item / Asset</th>
                   <th>Delivery Tier</th>
                   <th>State</th>
-                  <th>Position (mm:ss)</th>
-                  <th>Position (ms)</th>
-                  <th>Node ID</th>
+                  <th>Position</th>
+                  <th>Node</th>
                   <th>Updated</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {streams.map((stream) => {
+                {filteredStreams.map((stream) => {
                   const stopping = stoppingSessionId === stream.session_id;
                   return (
                     <tr key={stream.session_id}>
                       <td className="mono">{stream.session_id}</td>
                       <td className="mono">{stream.user_id}</td>
-                      <td>{renderItemLink(stream.item_id)}</td>
-                      <td className="mono">{stream.asset_id}</td>
+                      <td>
+                        {renderItemLink(stream.item_id)}{' '}
+                        <span className="muted-mono">#{stream.asset_id}</span>
+                      </td>
                       <td>
                         <span className={`badge ${tierBadgeClass(stream.tier)}`}>
                           {stream.tier || 'unknown'}
@@ -340,8 +388,9 @@ export function PlaybackPage({
                           {stream.paused ? 'paused' : 'playing'}
                         </span>
                       </td>
-                      <td className="mono">{formatDurationMs(stream.position_ms)}</td>
-                      <td className="mono">{stream.position_ms.toLocaleString()} ms</td>
+                      <td className="mono" title={`${stream.position_ms.toLocaleString()} ms`}>
+                        {formatDurationMs(stream.position_ms)}
+                      </td>
                       <td className="mono">{stream.node_id}</td>
                       <td className="mono">{formatUnixSeconds(stream.updated_at)}</td>
                       <td>

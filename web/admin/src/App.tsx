@@ -7,7 +7,9 @@ import type {
   LoginResponse,
 } from './api/adminClient';
 import gobyIcon from './assets/goby.svg';
+import { CommandPalette } from './components/CommandPalette';
 import { Layout } from './components/Layout';
+import type { CommandAction } from './commandPalette';
 import { ToastProvider } from './components/ToastStack';
 import { AdminRealtimeClient, type AdminRealtimeStatus } from './lib/events';
 import type { AdminRoute, AdminSection, DiagnosticsRouteCategory } from './router';
@@ -65,6 +67,9 @@ export function App() {
   const [diagnosticsTick, setDiagnosticsTick] = useState(0);
   const [playbackTick, setPlaybackTick] = useState(0);
   const [workersTick, setWorkersTick] = useState(0);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [activeStreamCount, setActiveStreamCount] = useState(0);
+  const [healthIssueCount, setHealthIssueCount] = useState(0);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -302,6 +307,74 @@ export function App() {
     };
   }, [client, user, handleUnauthorized]);
 
+  // Global Cmd+K / Ctrl+K shortcut for quick admin navigation.
+  useEffect(() => {
+    if (!user || !client.hasSession()) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [client, user]);
+
+  // Keep lightweight sidebar status badges synced on login and WebSocket ticks.
+  useEffect(() => {
+    if (!user || !client.hasSession()) {
+      setActiveStreamCount(0);
+      return;
+    }
+    let cancelled = false;
+    client
+      .listActivePlayback()
+      .then((res) => {
+        if (!cancelled) {
+          setActiveStreamCount(res.streams?.length ?? 0);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [client, user, playbackTick]);
+
+  useEffect(() => {
+    if (!user || !client.hasSession()) {
+      setHealthIssueCount(0);
+      return;
+    }
+    let cancelled = false;
+    client
+      .getMediaDiagnostics({ limit: 1 })
+      .then((rep) => {
+        if (!cancelled && rep?.summary) {
+          const s = rep.summary;
+          setHealthIssueCount(
+            (s.unmatched_items ?? 0) + (s.missing_assets ?? 0) + (s.probe_failed_assets ?? 0),
+          );
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [client, user, diagnosticsTick]);
+
+  const handleExecuteCommand = useCallback(
+    (action: CommandAction) => {
+      if (action.kind === 'section') {
+        handleSelectSection(action.section);
+      } else if (action.kind === 'diagnostics') {
+        handleNavigateToDiagnostics(action.category);
+      } else if (action.kind === 'toggle_theme') {
+        handleToggleTheme();
+      }
+    },
+    [handleSelectSection, handleNavigateToDiagnostics, handleToggleTheme],
+  );
+
   if (!user || !client.hasSession()) {
     if (setupState === 'checking') {
       return (
@@ -380,6 +453,8 @@ export function App() {
       <Layout
         section={section}
         onSelectSection={handleSelectSection}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        badges={{ activeStreams: activeStreamCount, healthIssues: healthIssueCount }}
         user={user}
         health={health}
         realtimeStatus={realtimeStatus}
@@ -387,6 +462,12 @@ export function App() {
         onToggleTheme={handleToggleTheme}
         onLogout={handleLogout}
       >
+        <CommandPalette
+          open={commandPaletteOpen}
+          theme={theme}
+          onClose={() => setCommandPaletteOpen(false)}
+          onExecute={handleExecuteCommand}
+        />
         {section === 'overview' && (
           <OverviewPage
             client={client}
