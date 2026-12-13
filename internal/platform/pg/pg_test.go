@@ -51,7 +51,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	required := []string{
 		"goby_schema_migrations",
 		"users", "user_library_grants", "auth_sessions", "revocations",
-		"libraries", "storage_backends", "library_roots",
+		"libraries",
 		"catalog_items", "catalog_orderings", "catalog_item_external_ids", "library_item_counts", "search_outbox",
 		"media_versions", "media_assets", "playable_segments", "media_streams", "media_attachments", "media_markers",
 		"collections", "collection_entries", "collection_shares",

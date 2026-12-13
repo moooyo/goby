@@ -46,9 +46,7 @@ var backupPersistentTables = []string{
 	"users",
 	"auth_sessions",
 	"revocations",
-	"storage_backends",
 	"libraries",
-	"library_roots",
 	"user_library_grants",
 	"catalog_items",
 	"catalog_item_external_ids",
@@ -85,7 +83,6 @@ var backupSerialIDTables = []string{
 	"users",
 	"auth_sessions",
 	"revocations",
-	"storage_backends",
 	"libraries",
 	"catalog_items",
 	"media_versions",
@@ -170,29 +167,6 @@ type RestoreResult struct {
 	BlobBytes         int64
 	SearchCursorReset bool
 }
-
-// liveBlobKeysQuery matches cmd/goby/node_asset_cache.go:listPGLiveBlobKeys so
-// backup snapshots capture the exact set of referenced CAS blobs under the same
-// REPEATABLE READ MVCC snapshot.
-const backupLiveBlobKeysQuery = `
-	SELECT key FROM (
-		SELECT value AS key FROM catalog_metadata, jsonb_each_text(artwork)
-		UNION
-		SELECT blob_key AS key FROM media_streams WHERE blob_key <> ''
-		UNION
-		SELECT blob_key AS key FROM media_attachments WHERE blob_key <> ''
-		UNION
-		SELECT index_blob_key AS key FROM media_assets WHERE index_blob_key <> ''
-		UNION
-		SELECT image_blob_key AS key FROM entities WHERE image_blob_key <> ''
-		UNION
-		SELECT poster_blob_key AS key FROM collections WHERE poster_blob_key <> ''
-		UNION
-		SELECT payload->>'blob_key' AS key FROM jobs
-		WHERE kind = 'metadata_export' AND state = 'done' AND COALESCE(payload->>'blob_key', '') <> ''
-	) refs
-	WHERE key <> ''
-`
 
 // Backup captures a single-transaction REPEATABLE READ READ ONLY MVCC snapshot
 // of all persistent PostgreSQL tables plus (when IncludeBlobs is true) all
@@ -378,27 +352,16 @@ func pgTableExists(ctx context.Context, q interface {
 }
 
 func queryLiveBlobKeysTx(ctx context.Context, tx pgx.Tx) ([]string, error) {
-	rows, err := tx.Query(ctx, backupLiveBlobKeysQuery)
+	live, err := blob.ListPGLiveBlobKeysTx(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var keys []string
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		if blob.IsValidKey(key) {
-			keys = append(keys, key)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	keys := make([]string, 0, len(live))
+	for key := range live {
+		keys = append(keys, key)
 	}
 	slices.Sort(keys)
-	return slices.Compact(keys), nil
+	return keys, nil
 }
 
 // exportTableToTar streams one table row-by-row via row_to_json(t) into a

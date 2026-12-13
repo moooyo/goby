@@ -521,21 +521,21 @@ func TestRestoreChecksAllBackedUpTablesForExistingData(t *testing.T) {
 		}
 	})
 
-	t.Run("zero_users_zero_libraries_nonempty_storage_backends", func(t *testing.T) {
+	t.Run("zero_users_zero_libraries_nonempty_entities", func(t *testing.T) {
 		fq := &fakeRestoreQuerier{
-			nonEmptyTables: map[string]bool{"storage_backends": true},
+			nonEmptyTables: map[string]bool{"entities": true},
 		}
 		target := pgRestoreTargetState{q: fq}
 		hasData, err := target.HasExistingData(ctx)
 		if err != nil || !hasData {
-			t.Fatalf("HasExistingData(storage_backends) = (%v, %v), want (true, nil)", hasData, err)
+			t.Fatalf("HasExistingData(entities) = (%v, %v), want (true, nil)", hasData, err)
 		}
 		err = checkRestoreTargetEmpty(ctx, target, false)
-		if !errors.Is(err, ErrDatabaseNotEmpty) || !strings.Contains(err.Error(), "storage_backends") {
-			t.Fatalf("checkRestoreTargetEmpty(storage_backends, force=false) = %v, want ErrDatabaseNotEmpty naming storage_backends", err)
+		if !errors.Is(err, ErrDatabaseNotEmpty) || !strings.Contains(err.Error(), "entities") {
+			t.Fatalf("checkRestoreTargetEmpty(entities, force=false) = %v, want ErrDatabaseNotEmpty naming entities", err)
 		}
 		if err := checkRestoreTargetEmpty(ctx, target, true); err != nil {
-			t.Fatalf("checkRestoreTargetEmpty(storage_backends, force=true) = %v, want nil", err)
+			t.Fatalf("checkRestoreTargetEmpty(entities, force=true) = %v, want nil", err)
 		}
 	})
 
@@ -687,15 +687,6 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("insert revocation: %v", err)
 	}
 
-	var backendID int64
-	if err := pool.QueryRow(ctx, `
-		INSERT INTO storage_backends (name, kind, uri, config)
-		VALUES ('local-primary', 'posix', '/media', '{"readonly":true}'::jsonb)
-		RETURNING id
-	`).Scan(&backendID); err != nil {
-		t.Fatalf("insert storage_backend: %v", err)
-	}
-
 	var libID int64
 	if err := pool.QueryRow(ctx, `
 		INSERT INTO libraries (name, kind, storage_uri, metadata_config)
@@ -703,13 +694,6 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 		RETURNING id
 	`).Scan(&libID); err != nil {
 		t.Fatalf("insert library: %v", err)
-	}
-
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO library_roots (library_id, backend_id, subpath, priority)
-		VALUES ($1, $2, 'movies', 10)
-	`, libID, backendID); err != nil {
-		t.Fatalf("insert library_root: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO user_library_grants (user_id, library_id)

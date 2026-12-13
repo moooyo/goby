@@ -69,7 +69,7 @@ CREATE INDEX IF NOT EXISTS revocations_active_idx
     ON revocations (expires_at, scope, target_id);
 
 -- ============================================================================
--- B. Libraries & Multi-Root Storage Backends
+-- B. Libraries
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS libraries (
@@ -94,25 +94,6 @@ ALTER TABLE user_library_grants
 ALTER TABLE user_library_grants
     ADD CONSTRAINT user_library_grants_library_id_fkey
     FOREIGN KEY (library_id) REFERENCES libraries(id) ON DELETE CASCADE;
-
-CREATE TABLE IF NOT EXISTS storage_backends (
-    id         BIGSERIAL PRIMARY KEY,
-    name       TEXT NOT NULL UNIQUE,
-    kind       TEXT NOT NULL CHECK (kind IN ('posix', 's3')),
-    uri        TEXT NOT NULL,
-    config     JSONB NOT NULL DEFAULT '{}'::jsonb,
-    status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'degraded', 'disabled')),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS library_roots (
-    library_id BIGINT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-    backend_id BIGINT NOT NULL REFERENCES storage_backends(id) ON DELETE RESTRICT,
-    subpath    TEXT NOT NULL DEFAULT '',
-    priority   INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (library_id, backend_id, subpath)
-);
 
 -- ============================================================================
 -- C. 4-Layer Catalog & Media Graph

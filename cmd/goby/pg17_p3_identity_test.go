@@ -284,7 +284,6 @@ func TestPG17PlayableSegmentsAndIdentityGraph(t *testing.T) {
 		WebhookToken:       "p3-webhook-secret",
 		MediaRoot:          movieRoot,
 		BlobDir:            blobDir,
-		CQRSMaxMB:          64,
 		SegCacheMaxMB:      16,
 		PGForegroundConns:  4,
 		PGBackgroundConns:  4,

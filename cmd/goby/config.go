@@ -27,7 +27,6 @@ const (
 	defaultListenAddr            = ":8096"
 	defaultLogLevel              = "info"
 	defaultSegCacheMaxMB         = 256
-	defaultCQRSMaxMB             = 256
 	defaultTranscodeGridMS int64 = 4000
 	minTranscodeGridMS     int64 = 1000
 	maxTranscodeGridMS     int64 = 10000
@@ -71,7 +70,6 @@ type Config struct {
 	BlobDir                string
 	SegCacheMaxMB          int
 	SegCacheSpillDir       string
-	CQRSMaxMB              int
 	SearchBackend          string
 	SearchBin              string
 	SearchIndexDir         string
@@ -167,15 +165,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("config: invalid GOBY_SEGCACHE_MAX_MB %q: must be positive integer", raw)
 		}
 		segCacheMaxMB = v
-	}
-
-	cqrsMaxMB := defaultCQRSMaxMB
-	if raw := strings.TrimSpace(getenv("GOBY_CQRS_MAX_MB")); raw != "" {
-		v, err := strconv.Atoi(raw)
-		if err != nil || v <= 0 {
-			return Config{}, fmt.Errorf("config: invalid GOBY_CQRS_MAX_MB %q: must be positive integer", raw)
-		}
-		cqrsMaxMB = v
 	}
 
 	transcodeGridMS := defaultTranscodeGridMS
@@ -371,7 +360,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		BlobDir:                strings.TrimSpace(getenv("GOBY_BLOB_DIR")),
 		SegCacheMaxMB:          segCacheMaxMB,
 		SegCacheSpillDir:       strings.TrimSpace(getenv("GOBY_SEGCACHE_SPILL_DIR")),
-		CQRSMaxMB:              cqrsMaxMB,
 		SearchBackend:          searchBackend,
 		SearchBin:              strings.TrimSpace(getenv("GOBY_SEARCH_BIN")),
 		SearchIndexDir:         strings.TrimSpace(getenv("GOBY_SEARCH_INDEX_DIR")),
@@ -427,9 +415,6 @@ func (c Config) Validate() error {
 	}
 	if c.SegCacheMaxMB <= 0 {
 		return errors.New("config: GOBY_SEGCACHE_MAX_MB must be > 0")
-	}
-	if c.CQRSMaxMB <= 0 {
-		return errors.New("config: GOBY_CQRS_MAX_MB must be > 0")
 	}
 	if c.PGForegroundConns <= 0 {
 		return errors.New("config: GOBY_PG_FG_CONNS must be > 0")
@@ -737,9 +722,6 @@ func (c Config) withDefaults() Config {
 	}
 	if c.SegCacheMaxMB <= 0 {
 		c.SegCacheMaxMB = defaultSegCacheMaxMB
-	}
-	if c.CQRSMaxMB <= 0 {
-		c.CQRSMaxMB = defaultCQRSMaxMB
 	}
 	if c.TranscodeGridMS <= 0 {
 		c.TranscodeGridMS = defaultTranscodeGridMS

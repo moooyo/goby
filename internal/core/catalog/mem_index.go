@@ -31,6 +31,10 @@ const (
 	// defaultUserDeltaTTL bounds write-through Read-Your-Writes deltas so stale
 	// entries expire automatically and never mask cross-node DB updates forever.
 	defaultUserDeltaTTL = 15 * time.Second
+	// userOverlayShards shards per-user playstate/write-through overlay state
+	// across 64 independent mutexes to eliminate cross-user lock contention on
+	// hot catalog reads and playstate heartbeats.
+	userOverlayShards = 64
 )
 
 // IndexConfig configures memory and user-cache budgets for Index.
@@ -95,6 +99,14 @@ type userLoadCall struct {
 	err    error
 }
 
+type userOverlayShard struct {
+	mu           sync.Mutex
+	cap          int
+	users        map[int64]*userEntry
+	userLRU      *list.List
+	userInflight map[int64]*userLoadCall
+}
+
 // Index is a lightweight, thread-safe in-memory catalog index used for
 // unit-test stubs, write-through playstate Read-Your-Writes overlays, and
 // shared DetailCache ownership. Production PostgreSQL 17 deployments bypass
@@ -110,10 +122,9 @@ type Index struct {
 	rebuildCount int64
 	touchClock   atomic.Int64
 
-	userMu            sync.Mutex
-	users             map[int64]*userEntry
-	userLRU           *list.List
-	userInflight      map[int64]*userLoadCall
+	userShards        [userOverlayShards]userOverlayShard
+	cachedUsers       atomic.Int64
+	evictCursor       atomic.Uint64
 	deltaTTL          time.Duration
 	nowFn             func() time.Time
 	userInvalidGen    [playstateGenBuckets]atomic.Uint64
@@ -128,16 +139,37 @@ func NewIndex(cfg IndexConfig) *Index {
 	if cfg.MaxCachedUsers <= 0 {
 		cfg.MaxCachedUsers = DefaultMaxCachedUsers
 	}
-	return &Index{
-		cfg:          cfg,
-		detailCache:  newDetailCache(defaultDetailCacheCap),
-		shards:       make(map[int64]*memLibraryShard),
-		users:        make(map[int64]*userEntry),
-		userLRU:      list.New(),
-		userInflight: make(map[int64]*userLoadCall),
-		deltaTTL:     defaultUserDeltaTTL,
-		nowFn:        time.Now,
+	perShardCap := max(1, (cfg.MaxCachedUsers+userOverlayShards-1)/userOverlayShards)
+	idx := &Index{
+		cfg:         cfg,
+		detailCache: newDetailCache(defaultDetailCacheCap),
+		shards:      make(map[int64]*memLibraryShard),
+		deltaTTL:    defaultUserDeltaTTL,
+		nowFn:       time.Now,
 	}
+	for i := range idx.userShards {
+		idx.userShards[i] = userOverlayShard{
+			cap:          perShardCap,
+			users:        make(map[int64]*userEntry),
+			userLRU:      list.New(),
+			userInflight: make(map[int64]*userLoadCall),
+		}
+	}
+	return idx
+}
+
+func userOverlayShardIndex(userID int64) int {
+	h := uint64(userID)
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	h *= 0xc4ceb9fe1a85ec53
+	h ^= h >> 33
+	return int(h & (userOverlayShards - 1))
+}
+
+func (idx *Index) userShard(userID int64) *userOverlayShard {
+	return &idx.userShards[userOverlayShardIndex(userID)]
 }
 
 func (idx *Index) now() time.Time {
@@ -391,14 +423,19 @@ func (idx *Index) Stats() IndexStats {
 	}
 	idx.mu.RUnlock()
 
-	idx.userMu.Lock()
-	st.CachedUsers = len(idx.users)
+	var cachedUsers int
 	var userBytes int64
-	for _, u := range idx.users {
-		userBytes += 128 + int64(len(u.states)+len(u.deltas))*64
+	for i := range idx.userShards {
+		sh := &idx.userShards[i]
+		sh.mu.Lock()
+		cachedUsers += len(sh.users)
+		for _, u := range sh.users {
+			userBytes += 128 + int64(len(u.states)+len(u.deltas))*64
+		}
+		sh.mu.Unlock()
 	}
-	idx.userMu.Unlock()
 
+	st.CachedUsers = cachedUsers
 	st.UserStateBytes = userBytes
 	if idx.detailCache != nil {
 		st.DetailCacheBytes = idx.detailCache.EstimatedBytes()
@@ -409,28 +446,70 @@ func (idx *Index) Stats() IndexStats {
 
 // --- User State & Write-Through Read-Your-Writes Overlay ---
 
-func (idx *Index) ensureUserLocked(userID int64) *userEntry {
-	if u, ok := idx.users[userID]; ok {
-		idx.userLRU.MoveToFront(u.elem)
-		return u
+func (idx *Index) ensureUserLocked(sh *userOverlayShard, userID int64) (*userEntry, bool) {
+	if u, ok := sh.users[userID]; ok {
+		sh.userLRU.MoveToFront(u.elem)
+		return u, false
 	}
 	u := &userEntry{
 		userID: userID,
 		states: make(map[int64]UserItemSummary),
 		deltas: make(map[int64]writeThroughDelta),
 	}
-	u.elem = idx.userLRU.PushFront(u)
-	idx.users[userID] = u
-	for len(idx.users) > idx.cfg.MaxCachedUsers {
-		back := idx.userLRU.Back()
+	u.elem = sh.userLRU.PushFront(u)
+	sh.users[userID] = u
+	var delta int64 = 1
+	for len(sh.users) > sh.cap {
+		back := sh.userLRU.Back()
 		if back == nil {
 			break
 		}
 		old := back.Value.(*userEntry)
-		idx.userLRU.Remove(back)
-		delete(idx.users, old.userID)
+		sh.userLRU.Remove(back)
+		delete(sh.users, old.userID)
+		delta--
 	}
-	return u
+	if delta != 0 {
+		newTotal := idx.cachedUsers.Add(delta)
+		return u, newTotal > int64(idx.cfg.MaxCachedUsers)
+	}
+	return u, false
+}
+
+// evictGlobalOverflow enforces the global MaxCachedUsers bound when
+// cfg.MaxCachedUsers is smaller than or not evenly divisible by userOverlayShards.
+// Caller must not hold any shard mutex.
+func (idx *Index) evictGlobalOverflow(skipShard int) {
+	maxUsers := int64(idx.cfg.MaxCachedUsers)
+	for attempts := 0; attempts < userOverlayShards && idx.cachedUsers.Load() > maxUsers; attempts++ {
+		evicted := false
+		start := int(idx.evictCursor.Add(1)-1) & (userOverlayShards - 1)
+		for step := 0; step < userOverlayShards; step++ {
+			i := (start + step) & (userOverlayShards - 1)
+			if i == skipShard {
+				continue
+			}
+			sh := &idx.userShards[i]
+			sh.mu.Lock()
+			if idx.cachedUsers.Load() <= maxUsers {
+				sh.mu.Unlock()
+				return
+			}
+			if back := sh.userLRU.Back(); back != nil {
+				old := back.Value.(*userEntry)
+				sh.userLRU.Remove(back)
+				delete(sh.users, old.userID)
+				idx.cachedUsers.Add(-1)
+				evicted = true
+				sh.mu.Unlock()
+				break
+			}
+			sh.mu.Unlock()
+		}
+		if !evicted {
+			return
+		}
+	}
 }
 
 // ApplyUserStateDelta synchronously writes a full UserItemSummary for (userID, itemID),
@@ -440,8 +519,10 @@ func (idx *Index) ApplyUserStateDelta(userID, itemID int64, state UserItemSummar
 		return
 	}
 	now := idx.now()
-	idx.userMu.Lock()
-	u := idx.ensureUserLocked(userID)
+	shardIdx := userOverlayShardIndex(userID)
+	sh := &idx.userShards[shardIdx]
+	sh.mu.Lock()
+	u, overflow := idx.ensureUserLocked(sh, userID)
 	idx.pruneExpiredDeltasLocked(u, now)
 	u.states[itemID] = state
 	u.deltas[itemID] = writeThroughDelta{
@@ -449,8 +530,11 @@ func (idx *Index) ApplyUserStateDelta(userID, itemID int64, state UserItemSummar
 		progressOnly: false,
 		expiresAt:    now.Add(idx.userDeltaTTL()),
 	}
-	idx.userMu.Unlock()
+	sh.mu.Unlock()
 	idx.userInvalidGen[uint64(userID)&(playstateGenBuckets-1)].Add(1)
+	if overflow {
+		idx.evictGlobalOverflow(shardIdx)
+	}
 }
 
 // ApplyProgressDelta synchronously merges an incremental playback position update
@@ -461,12 +545,17 @@ func (idx *Index) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix 
 		return
 	}
 	now := idx.now()
-	idx.userMu.Lock()
-	u := idx.ensureUserLocked(userID)
+	shardIdx := userOverlayShardIndex(userID)
+	sh := &idx.userShards[shardIdx]
+	sh.mu.Lock()
+	u, overflow := idx.ensureUserLocked(sh, userID)
 	idx.pruneExpiredDeltasLocked(u, now)
 	st := u.states[itemID]
 	if lastPlayedUnix > 0 && st.LastPlayedUnix > lastPlayedUnix {
-		idx.userMu.Unlock()
+		sh.mu.Unlock()
+		if overflow {
+			idx.evictGlobalOverflow(shardIdx)
+		}
 		return
 	}
 	st.PositionMS = positionMS
@@ -478,7 +567,10 @@ func (idx *Index) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix 
 	expiresAt := now.Add(idx.userDeltaTTL())
 	if existing, ok := u.deltas[itemID]; ok {
 		if lastPlayedUnix > 0 && existing.state.LastPlayedUnix > lastPlayedUnix {
-			idx.userMu.Unlock()
+			sh.mu.Unlock()
+			if overflow {
+				idx.evictGlobalOverflow(shardIdx)
+			}
 			return
 		}
 		existing.state.PositionMS = positionMS
@@ -497,18 +589,23 @@ func (idx *Index) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix 
 			expiresAt:    expiresAt,
 		}
 	}
-	idx.userMu.Unlock()
+	sh.mu.Unlock()
 	idx.userInvalidGen[uint64(userID)&(playstateGenBuckets-1)].Add(1)
+	if overflow {
+		idx.evictGlobalOverflow(shardIdx)
+	}
 }
 
 // InvalidateUser evicts cached playstate and write-through deltas for userID.
 func (idx *Index) InvalidateUser(userID int64) {
-	idx.userMu.Lock()
-	if u, ok := idx.users[userID]; ok {
-		idx.userLRU.Remove(u.elem)
-		delete(idx.users, userID)
+	sh := idx.userShard(userID)
+	sh.mu.Lock()
+	if u, ok := sh.users[userID]; ok {
+		sh.userLRU.Remove(u.elem)
+		delete(sh.users, userID)
+		idx.cachedUsers.Add(-1)
 	}
-	idx.userMu.Unlock()
+	sh.mu.Unlock()
 	if userID == 0 {
 		idx.userInvalidAllGen.Add(1)
 	} else {
@@ -518,10 +615,16 @@ func (idx *Index) InvalidateUser(userID int64) {
 
 // InvalidateAllUsers evicts all cached user playstate entries.
 func (idx *Index) InvalidateAllUsers() {
-	idx.userMu.Lock()
-	idx.users = make(map[int64]*userEntry)
-	idx.userLRU.Init()
-	idx.userMu.Unlock()
+	for i := range idx.userShards {
+		sh := &idx.userShards[i]
+		sh.mu.Lock()
+		if n := len(sh.users); n > 0 {
+			sh.users = make(map[int64]*userEntry)
+			sh.userLRU.Init()
+			idx.cachedUsers.Add(-int64(n))
+		}
+		sh.mu.Unlock()
+	}
 	idx.userInvalidAllGen.Add(1)
 }
 
@@ -529,18 +632,20 @@ func (idx *Index) getOrLoadUserStates(ctx context.Context, userID int64, loader 
 	if userID == 0 {
 		return nil, nil
 	}
-	idx.userMu.Lock()
-	if u, ok := idx.users[userID]; ok && u.loaded {
-		idx.userLRU.MoveToFront(u.elem)
+	shardIdx := userOverlayShardIndex(userID)
+	sh := &idx.userShards[shardIdx]
+	sh.mu.Lock()
+	if u, ok := sh.users[userID]; ok && u.loaded {
+		sh.userLRU.MoveToFront(u.elem)
 		cp := maps.Clone(u.states)
-		idx.userMu.Unlock()
+		sh.mu.Unlock()
 		return cp, nil
 	}
-	call, joining := idx.userInflight[userID]
+	call, joining := sh.userInflight[userID]
 	if !joining {
 		call = &userLoadCall{done: make(chan struct{})}
-		idx.userInflight[userID] = call
-		idx.userMu.Unlock()
+		sh.userInflight[userID] = call
+		sh.mu.Unlock()
 
 		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightLoadTimeout)
 		go func(c *userLoadCall) {
@@ -548,12 +653,14 @@ func (idx *Index) getOrLoadUserStates(ctx context.Context, userID int64, loader 
 			var loaded map[int64]UserItemSummary
 			var loadErr error
 			defer func() {
-				idx.userMu.Lock()
-				if idx.userInflight[userID] == c {
-					delete(idx.userInflight, userID)
+				var overflow bool
+				sh.mu.Lock()
+				if sh.userInflight[userID] == c {
+					delete(sh.userInflight, userID)
 				}
 				if loadErr == nil {
-					u := idx.ensureUserLocked(userID)
+					var u *userEntry
+					u, overflow = idx.ensureUserLocked(sh, userID)
 					idx.pruneExpiredDeltasLocked(u, idx.now())
 					if !u.loaded {
 						merged := make(map[int64]UserItemSummary, len(loaded)+len(u.deltas))
@@ -578,15 +685,18 @@ func (idx *Index) getOrLoadUserStates(ctx context.Context, userID int64, loader 
 					c.states = maps.Clone(u.states)
 				}
 				c.err = loadErr
+				sh.mu.Unlock()
+				if overflow {
+					idx.evictGlobalOverflow(shardIdx)
+				}
 				close(c.done)
-				idx.userMu.Unlock()
 			}()
 			if loader != nil {
 				loaded, loadErr = loader(loadCtx, userID)
 			}
 		}(call)
 	} else {
-		idx.userMu.Unlock()
+		sh.mu.Unlock()
 	}
 
 	select {
@@ -604,20 +714,21 @@ func (idx *Index) getWriteThroughDeltas(userID int64) map[int64]writeThroughDelt
 	if userID == 0 {
 		return nil
 	}
-	now := idx.now()
-	idx.userMu.Lock()
-	u, ok := idx.users[userID]
-	if !ok || len(u.deltas) == 0 {
-		idx.userMu.Unlock()
+	sh := idx.userShard(userID)
+	sh.mu.Lock()
+	u := sh.users[userID]
+	if u == nil || len(u.deltas) == 0 {
+		sh.mu.Unlock()
 		return nil
 	}
+	now := idx.now()
 	idx.pruneExpiredDeltasLocked(u, now)
 	if len(u.deltas) == 0 {
-		idx.userMu.Unlock()
+		sh.mu.Unlock()
 		return nil
 	}
 	cp := maps.Clone(u.deltas)
-	idx.userMu.Unlock()
+	sh.mu.Unlock()
 	return cp
 }
 

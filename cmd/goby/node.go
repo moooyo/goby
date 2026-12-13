@@ -38,6 +38,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/cluster"
+	"github.com/moooyo/goby/internal/platform/netguard"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/s3client"
 	"github.com/moooyo/goby/internal/platform/search"
@@ -376,10 +377,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	// identity.NewService subscribes identitySvc.RevocationCache() to bus.TopicRevocation.
 	identitySvc := identity.NewService(identityRepo, eventBus, idOpts...)
 
-	catalogIdx := catalog.NewIndex(catalog.IndexConfig{
-		MaxMemoryBytes: int64(cfg.CQRSMaxMB) << 20,
-		MaxCachedUsers: catalog.DefaultMaxCachedUsers,
-	})
+	catalogIdx := catalog.NewIndex(catalog.DefaultIndexConfig())
 	catalogSvc := catalog.NewService(catalogIdx, deps.CatalogRepo)
 	catalogSvc.SetEventBus(eventBus)
 
@@ -618,10 +616,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			workerClient := &http.Client{
 				Transport: &http.Transport{
 					Proxy: http.ProxyFromEnvironment,
-					DialContext: (&net.Dialer{
+					DialContext: netguard.NewSafeDialContext(&net.Dialer{
 						Timeout:   5 * time.Second,
 						KeepAlive: 30 * time.Second,
-					}).DialContext,
+					}, netguard.Options{
+						AllowLoopback: true,
+						AllowPrivate:  true,
+					}),
 					ForceAttemptHTTP2:     true,
 					MaxIdleConns:          128,
 					MaxIdleConnsPerHost:   32,
@@ -630,6 +631,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 					ResponseHeaderTimeout: 30 * time.Second,
 					ExpectContinueTimeout: 1 * time.Second,
 				},
+				CheckRedirect: netguard.DisableRedirects,
 			}
 			tcRunner = &compute.HybridRunner{
 				Remote: &compute.RemoteWorkerRunner{

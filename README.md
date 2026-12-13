@@ -1,10 +1,10 @@
 # Goby
 
-Goby is a high-performance, protocol-neutral Linux media server built around three single-responsibility planes — a `CGO_ENABLED=0` Go control and zero-copy delivery plane, resident memory-safe Rust compute (`goby-gpu-helper`) and search (`goby-search` / Tantivy) processes, and PostgreSQL 17 + content-addressed object storage — featuring first-class Native (`/api/v1`, `/admin/v1`, `/media/v1` including `mediaframe.v1` native MSE / Safari `ManagedMediaSource` streaming) and Emby playback compatibility, pure-Go CMAF/fMP4 and MPEG-TS media kernels, and standalone React frontends (`web/player` and `web/admin`).
+Goby is a high-performance, protocol-neutral Linux media server built around three single-responsibility planes — a `CGO_ENABLED=0` Go control and zero-copy delivery plane, resident memory-safe Rust compute (`goby-gpu-helper`) and search (`goby-search` / Tantivy) processes, and PostgreSQL 17 + content-addressed object storage — featuring first-class Native (`/api/v1`, `/admin/v1`, `/media/v1` standard Chunked CMAF for native MSE / Safari `ManagedMediaSource` streaming backed by internal `mediaframe.v1` IPC) and Emby playback compatibility, pure-Go CMAF/fMP4 and MPEG-TS media kernels, and standalone React frontends (`web/player` and `web/admin`).
 
 ## Architecture
 
-- [First-Principles Consolidation Specification (RFC v4.0 — Proposed)](docs/architecture/rfc-v4-first-principles-consolidation.md)
+- [First-Principles Consolidation Specification (RFC v4.0)](docs/architecture/rfc-v4-first-principles-consolidation.md)
 - [Orthogonal Convergence Specification (RFC v3.0)](docs/architecture/rfc-v3-orthogonal-convergence.md)
 - [Clean-Room Architecture Specification (RFC v2.0)](docs/architecture/clean-room-architecture-rfc.md)
 - [Unified 32-Byte Media Framing Protocol (`mediaframe.v1`)](docs/architecture/rfc-mediaframe-v1.md)

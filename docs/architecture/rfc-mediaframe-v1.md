@@ -1,9 +1,11 @@
 # RFC: `mediaframe.v1` — Unified 32-Byte Structured Media Frame Protocol
 
-- **Status**: Implemented (`main`)
-- **Date**: 2026-12-12
-- **Scope**: `goby-media-engine` (Rust) <-> `goby` / `goby-worker` (Go) <-> `web/player` (Native MSE / ManagedMediaSource) + HLS/MPEG-TS Compat Output
-- **Related**: [Clean-Room Architecture Specification (RFC v2.0)](clean-room-architecture-rfc.md)
+- **Status**: Implemented as Internal IPC & Cache Bundle Protocol (`main`; external browser delivery unified onto standard Chunked CMAF in `75f11ec7`, zero-delay `TYPE_PART` + `TYPE_SEG_DONE` and verbatim `h2c` worker transport delivered in RFC v4.0)
+- **Date**: 2026-12-12 (Updated 2026-12-13)
+- **Scope**: `goby-media-engine` (Rust) <-> `goby` / `goby-worker` (Go) <-> `segcache` (`SegmentBundle`) (external clients consume standard Chunked CMAF / HLS / MPEG-TS)
+- **Related**:
+  - [First-Principles Consolidation Specification (RFC v4.0)](rfc-v4-first-principles-consolidation.md)
+  - [Clean-Room Architecture Specification (RFC v2.0)](clean-room-architecture-rfc.md)
 
 ---
 

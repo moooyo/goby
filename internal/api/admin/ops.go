@@ -11,9 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
-	"weak"
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -48,36 +46,25 @@ type ExtendedOpsMetricsProvider interface {
 	ExtendedOpsMetrics() ExtendedOpsMetricsSnapshot
 }
 
-var extendedOpsMetricsRegistry sync.Map // weak.Pointer[Handler] -> ExtendedOpsMetricsProvider
-
 // SetExtendedOpsMetrics attaches an optional ExtendedOpsMetricsProvider to h
 // for OpenMetrics rendering on GET /admin/v1/metrics. Passing nil clears it.
 func (h *Handler) SetExtendedOpsMetrics(provider ExtendedOpsMetricsProvider) {
 	if h == nil {
 		return
 	}
-	key := weak.Make(h)
-	if provider == nil {
-		extendedOpsMetricsRegistry.Delete(key)
-		return
-	}
-	if _, existed := extendedOpsMetricsRegistry.Swap(key, provider); !existed {
-		runtime.AddCleanup(h, func(k weak.Pointer[Handler]) {
-			extendedOpsMetricsRegistry.Delete(k)
-		}, key)
-	}
+	h.extOpsMu.Lock()
+	h.extOpsMetrics = provider
+	h.extOpsMu.Unlock()
 }
 
 func (h *Handler) extendedOpsMetrics() ExtendedOpsMetricsProvider {
 	if h == nil {
 		return nil
 	}
-	if v, ok := extendedOpsMetricsRegistry.Load(weak.Make(h)); ok {
-		if p, ok := v.(ExtendedOpsMetricsProvider); ok {
-			return p
-		}
-	}
-	return nil
+	h.extOpsMu.RLock()
+	p := h.extOpsMetrics
+	h.extOpsMu.RUnlock()
+	return p
 }
 
 // ScanLibraryRequest carries optional flags for POST /admin/v1/libraries/{libraryId}/scan.

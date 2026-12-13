@@ -148,7 +148,6 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 		MediaRoot:          mediaRoot,
 		BlobDir:            blobDir,
 		SegCacheMaxMB:      64,
-		CQRSMaxMB:          64,
 	}
 	cfgB := cfgA
 	cfgB.NodeID = "pg-node-b"
@@ -800,7 +799,6 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		MediaRoot:          scanRoot,
 		BlobDir:            t.TempDir(),
 		SegCacheMaxMB:      256,
-		CQRSMaxMB:          256,
 	})
 	if err != nil {
 		t.Fatalf("NewPGNode bench: %v", err)

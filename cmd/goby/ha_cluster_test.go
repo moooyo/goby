@@ -97,7 +97,6 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		EnableEmby:    false,
 		TicketSecret:  testTicketSecret,
 		SegCacheMaxMB: 32,
-		CQRSMaxMB:     32,
 	}, Dependencies{
 		Bus:                   eventBus,
 		Blobs:                 localBlobs,
@@ -494,7 +493,6 @@ func TestTwoNodeHomogeneousHAAndInstantRevocation(t *testing.T) {
 			EnableEmby:    false,
 			TicketSecret:  testTicketSecret,
 			SegCacheMaxMB: 32,
-			CQRSMaxMB:     32,
 		}, Dependencies{
 			Bus:             sharedBus,
 			Blobs:           sharedBlobs,
@@ -757,7 +755,6 @@ func TestEmbyFirstClassAndPlexCoexistence(t *testing.T) {
 		EnableEmby:    true,
 		TicketSecret:  testTicketSecret,
 		SegCacheMaxMB: 32,
-		CQRSMaxMB:     32,
 	}, Dependencies{
 		Now:            nowFn,
 		IdentityRepo:   idRepo,
@@ -935,7 +932,6 @@ func TestHomogeneousDistributedJobClaiming(t *testing.T) {
 			EnableEmby:    false,
 			TicketSecret:  testTicketSecret,
 			SegCacheMaxMB: 16,
-			CQRSMaxMB:     16,
 		}, Dependencies{
 			Bus:        sharedBus,
 			IngestRepo: countingRepo,
@@ -1140,7 +1136,6 @@ func TestHAClusterAtomicKeyRotationAcrossNodes(t *testing.T) {
 			TicketSecret:       epoch1TicketSecret,
 			WorkerSharedSecret: epoch1WorkerSecret,
 			SegCacheMaxMB:      16,
-			CQRSMaxMB:          16,
 		}, Dependencies{
 			Bus:            sharedBus,
 			KeyRingStore:   keyStore,
@@ -1291,7 +1286,6 @@ func TestHAClusterRejectsStaleKeyEpochRotation(t *testing.T) {
 		TicketSecret:       string(epoch1TicketSecret),
 		WorkerSharedSecret: string(epoch1WorkerSecret),
 		SegCacheMaxMB:      16,
-		CQRSMaxMB:          16,
 	}, Dependencies{
 		Bus:            sharedBus,
 		KeyRingStore:   keyStore,
@@ -1404,7 +1398,6 @@ func TestHAClusterDuplicateInternalURLFailFast(t *testing.T) {
 			WorkerSharedSecret: workerSecret,
 			InternalURL:        internalURL,
 			SegCacheMaxMB:      16,
-			CQRSMaxMB:          16,
 		}, Dependencies{
 			Bus:               sharedBus,
 			ClusterLeaseStore: leaseStore,

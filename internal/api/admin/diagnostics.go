@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/diagnostics"
 	"github.com/moooyo/goby/internal/core/identity"
 )
 
@@ -164,14 +165,14 @@ func (h *Handler) handleMediaDiagnostics(w http.ResponseWriter, r *http.Request,
 		libraryID = parsed
 	}
 
-	category, ok := catalog.NormalizeDiagnosticsCategory(q.Get("category"))
+	category, ok := diagnostics.NormalizeDiagnosticsCategory(q.Get("category"))
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request",
 			"category must be one of unmatched|missing_artwork|probe_failed|probe_pending|missing_files|duplicates")
 		return
 	}
 
-	kind, ok := catalog.NormalizeDiagnosticsKind(q.Get("kind"))
+	kind, ok := diagnostics.NormalizeDiagnosticsKind(q.Get("kind"))
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request",
 			"kind must be one of movie|series|season|episode|album|track|other")
@@ -290,7 +291,7 @@ func (h *Handler) handleReprobeLibrary(w http.ResponseWriter, r *http.Request, p
 	if rawScope == "" {
 		rawScope = strings.TrimSpace(r.URL.Query().Get("scope"))
 	}
-	scope, ok := catalog.NormalizeReprobeScope(rawScope)
+	scope, ok := diagnostics.NormalizeReprobeScope(rawScope)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request", "scope must be one of failed|pending|all")
 		h.audit(w, r, principal, "library.reprobe", target, http.StatusBadRequest)
@@ -361,7 +362,7 @@ func writeMediaDiagnosticsError(w http.ResponseWriter, err error, fallbackMsg st
 	case errors.Is(err, ErrDiagnosticTargetNotFound), errors.Is(err, catalog.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "requested media diagnostic target not found")
 		return http.StatusNotFound
-	case errors.Is(err, ErrInvalidMediaDiagnosticsRequest), errors.Is(err, catalog.ErrInvalidDiagnosticsFilter):
+	case errors.Is(err, ErrInvalidMediaDiagnosticsRequest), errors.Is(err, diagnostics.ErrInvalidDiagnosticsFilter):
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return http.StatusBadRequest
 	default:

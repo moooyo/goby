@@ -748,7 +748,6 @@ func TestPG17TwoPhaseColdScanAndOnDemandRustProbe(t *testing.T) {
 		BlobDir:            blobDir,
 		HelperBin:          helperBin,
 		SegCacheMaxMB:      32,
-		CQRSMaxMB:          32,
 	})
 	if err != nil {
 		t.Fatalf("NewPGNode: %v", err)

@@ -165,7 +165,6 @@ func TestComputeOwnerRouting3NodeNonStickyChaos(t *testing.T) {
 			PeerURLs:           peerURLs,
 			TranscodeGridMS:    gridMS,
 			SegCacheMaxMB:      16,
-			CQRSMaxMB:          16,
 		}, Dependencies{
 			Bus:             sharedBus,
 			Segments:        localSegs,

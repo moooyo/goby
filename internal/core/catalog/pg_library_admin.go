@@ -1,0 +1,125 @@
+package catalog
+
+import (
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+)
+
+var (
+	// ErrLibraryNotFound indicates the target library does not exist or is soft-deleted.
+	ErrLibraryNotFound = errors.New("catalog: library not found")
+	// ErrLibraryNameConflict indicates a library with the requested name already exists.
+	ErrLibraryNameConflict = errors.New("catalog: library already exists")
+)
+
+// LibraryAdminRecord holds administrative library fields persisted in PostgreSQL.
+type LibraryAdminRecord struct {
+	ID                    int64
+	Name                  string
+	Kind                  string
+	StorageURI            string
+	DefaultOrderingScheme string
+	ItemCount             int
+}
+
+// ListLibraryAdminRecords returns all active libraries with their summed item counts.
+func (r *PGRepository) ListLibraryAdminRecords(ctx context.Context) ([]LibraryAdminRecord, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
+		       COALESCE((SELECT SUM(lic.item_count) FROM library_item_counts lic WHERE lic.library_id = l.id), 0)::int
+		FROM libraries l
+		WHERE l.deleted_at IS NULL
+		ORDER BY l.id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]LibraryAdminRecord, 0)
+	for rows.Next() {
+		var rec LibraryAdminRecord
+		if err := rows.Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme, &rec.ItemCount); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// CreateLibraryRecord inserts a new media library row and returns its record.
+func (r *PGRepository) CreateLibraryRecord(ctx context.Context, name, kind, storageURI string) (LibraryAdminRecord, error) {
+	if err := r.ensurePool(); err != nil {
+		return LibraryAdminRecord{}, err
+	}
+	var rec LibraryAdminRecord
+	err := r.pool.QueryRow(ctx, `
+		INSERT INTO libraries (name, kind, storage_uri)
+		VALUES ($1, $2, $3)
+		RETURNING id, name, kind, storage_uri, default_ordering_scheme`,
+		name, kind, storageURI,
+	).Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme)
+	if err != nil {
+		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
+	}
+	return rec, nil
+}
+
+// UpdateLibraryRecord updates mutable attributes on an active media library.
+func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64, name, defaultOrderingScheme *string) (LibraryAdminRecord, error) {
+	if err := r.ensurePool(); err != nil {
+		return LibraryAdminRecord{}, err
+	}
+	var rec LibraryAdminRecord
+	err := r.pool.QueryRow(ctx, `
+		UPDATE libraries l
+		SET name = COALESCE($2, l.name),
+		    default_ordering_scheme = COALESCE($3, l.default_ordering_scheme),
+		    updated_at = now()
+		WHERE l.id = $1
+		  AND l.deleted_at IS NULL
+		RETURNING l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
+		          COALESCE((SELECT SUM(lic.item_count) FROM library_item_counts lic WHERE lic.library_id = l.id), 0)::int`,
+		libraryID, name, defaultOrderingScheme,
+	).Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme, &rec.ItemCount)
+	if err != nil {
+		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
+	}
+	return rec, nil
+}
+
+// DeleteLibraryRecord deletes a media library by ID.
+func (r *PGRepository) DeleteLibraryRecord(ctx context.Context, libraryID int64) error {
+	if err := r.ensurePool(); err != nil {
+		return err
+	}
+	tag, err := r.pool.Exec(ctx, `DELETE FROM libraries WHERE id = $1`, libraryID)
+	if err != nil {
+		return mapLibraryAdminPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLibraryNotFound
+	}
+	return nil
+}
+
+func mapLibraryAdminPGError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrLibraryNotFound
+	}
+	type sqlStater interface {
+		SQLState() string
+	}
+	var st sqlStater
+	if errors.As(err, &st) && st.SQLState() == "23505" {
+		return ErrLibraryNameConflict
+	}
+	return err
+}

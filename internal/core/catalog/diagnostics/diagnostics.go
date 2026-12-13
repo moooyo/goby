@@ -1,4 +1,4 @@
-package catalog
+package diagnostics
 
 import (
 	"context"
@@ -9,6 +9,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/moooyo/goby/internal/core/catalog"
 )
 
 // Diagnostic category constants accepted by DiagnosticsStore.QueryMediaDiagnostics.
@@ -170,8 +172,8 @@ func NormalizeDiagnosticsKind(raw string) (string, bool) {
 	if k == "" {
 		return "", true
 	}
-	switch ItemKind(k) {
-	case KindMovie, KindSeries, KindSeason, KindEpisode, KindAlbum, KindTrack, KindOther:
+	switch catalog.ItemKind(k) {
+	case catalog.KindMovie, catalog.KindSeries, catalog.KindSeason, catalog.KindEpisode, catalog.KindAlbum, catalog.KindTrack, catalog.KindOther:
 		return k, true
 	default:
 		return "", false
@@ -882,7 +884,7 @@ func computeDiagnosticIssues(e MediaDiagnosticEntry) []string {
 		}
 	}
 	if e.ItemID > 0 {
-		if e.ExternalIDCount == 0 && e.Kind != string(KindSeason) {
+		if e.ExternalIDCount == 0 && e.Kind != string(catalog.KindSeason) {
 			issues = append(issues, "unmatched")
 		}
 		if !e.HasPoster {
@@ -902,7 +904,7 @@ func (s *DiagnosticsStore) ResetAssetProbePending(ctx context.Context, assetID i
 		return AssetReprobeTarget{}, err
 	}
 	if assetID <= 0 {
-		return AssetReprobeTarget{}, ErrNotFound
+		return AssetReprobeTarget{}, catalog.ErrNotFound
 	}
 	var target AssetReprobeTarget
 	err := s.pool.QueryRow(ctx, `
@@ -917,7 +919,7 @@ func (s *DiagnosticsStore) ResetAssetProbePending(ctx context.Context, assetID i
 		RETURNING ma.id, ma.library_id, ma.rel_path, ma.media_revision
 	`, assetID).Scan(&target.AssetID, &target.LibraryID, &target.RelPath, &target.MediaRevision)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return AssetReprobeTarget{}, ErrNotFound
+		return AssetReprobeTarget{}, catalog.ErrNotFound
 	}
 	if err != nil {
 		return AssetReprobeTarget{}, fmt.Errorf("catalog: reset asset %d probe_source: %w", assetID, err)
@@ -939,7 +941,7 @@ func (s *DiagnosticsStore) ResetLibraryProbesPending(
 		return nil, err
 	}
 	if libraryID <= 0 {
-		return nil, ErrNotFound
+		return nil, catalog.ErrNotFound
 	}
 	normScope, ok := NormalizeReprobeScope(scope)
 	if !ok {
@@ -959,7 +961,7 @@ func (s *DiagnosticsStore) ResetLibraryProbesPending(
 		WHERE id = $1 AND deleted_at IS NULL
 	`, libraryID).Scan(&exists); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
+			return nil, catalog.ErrNotFound
 		}
 		return nil, fmt.Errorf("catalog: verify library %d: %w", libraryID, err)
 	}
@@ -1040,7 +1042,7 @@ func (s *DiagnosticsStore) GetItemRescrapeTarget(ctx context.Context, itemID int
 		return ItemRescrapeTarget{}, err
 	}
 	if itemID <= 0 {
-		return ItemRescrapeTarget{}, ErrNotFound
+		return ItemRescrapeTarget{}, catalog.ErrNotFound
 	}
 
 	var target ItemRescrapeTarget
@@ -1089,7 +1091,7 @@ func (s *DiagnosticsStore) GetItemRescrapeTarget(ctx context.Context, itemID int
 		&target.RelPath,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ItemRescrapeTarget{}, ErrNotFound
+		return ItemRescrapeTarget{}, catalog.ErrNotFound
 	}
 	if err != nil {
 		return ItemRescrapeTarget{}, fmt.Errorf("catalog: get item %d rescrape target: %w", itemID, err)

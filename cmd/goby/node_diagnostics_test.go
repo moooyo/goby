@@ -10,6 +10,7 @@ import (
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/diagnostics"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -18,29 +19,29 @@ import (
 )
 
 type fakeDiagnosticsStore struct {
-	report          catalog.MediaDiagnosticsReport
+	report          diagnostics.MediaDiagnosticsReport
 	queryErr        error
-	resetAsset      catalog.AssetReprobeTarget
+	resetAsset      diagnostics.AssetReprobeTarget
 	resetAssetErr   error
-	resetLibTargets []catalog.AssetReprobeTarget
+	resetLibTargets []diagnostics.AssetReprobeTarget
 	resetLibErr     error
-	rescrapeTarget  catalog.ItemRescrapeTarget
+	rescrapeTarget  diagnostics.ItemRescrapeTarget
 	rescrapeErr     error
 }
 
-func (f *fakeDiagnosticsStore) QueryMediaDiagnostics(_ context.Context, _ catalog.MediaDiagnosticsFilter) (catalog.MediaDiagnosticsReport, error) {
+func (f *fakeDiagnosticsStore) QueryMediaDiagnostics(_ context.Context, _ diagnostics.MediaDiagnosticsFilter) (diagnostics.MediaDiagnosticsReport, error) {
 	return f.report, f.queryErr
 }
 
-func (f *fakeDiagnosticsStore) ResetAssetProbePending(_ context.Context, _ int64) (catalog.AssetReprobeTarget, error) {
+func (f *fakeDiagnosticsStore) ResetAssetProbePending(_ context.Context, _ int64) (diagnostics.AssetReprobeTarget, error) {
 	return f.resetAsset, f.resetAssetErr
 }
 
-func (f *fakeDiagnosticsStore) ResetLibraryProbesPending(_ context.Context, _ int64, _ string, _ int) ([]catalog.AssetReprobeTarget, error) {
+func (f *fakeDiagnosticsStore) ResetLibraryProbesPending(_ context.Context, _ int64, _ string, _ int) ([]diagnostics.AssetReprobeTarget, error) {
 	return f.resetLibTargets, f.resetLibErr
 }
 
-func (f *fakeDiagnosticsStore) GetItemRescrapeTarget(_ context.Context, _ int64) (catalog.ItemRescrapeTarget, error) {
+func (f *fakeDiagnosticsStore) GetItemRescrapeTarget(_ context.Context, _ int64) (diagnostics.ItemRescrapeTarget, error) {
 	return f.rescrapeTarget, f.rescrapeErr
 }
 
@@ -83,17 +84,17 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 	defer unsub()
 
 	store := &fakeDiagnosticsStore{
-		resetAsset: catalog.AssetReprobeTarget{
+		resetAsset: diagnostics.AssetReprobeTarget{
 			AssetID:       55,
 			LibraryID:     2,
 			RelPath:       "Movies/Blade.mkv",
 			MediaRevision: 3,
 		},
-		resetLibTargets: []catalog.AssetReprobeTarget{
+		resetLibTargets: []diagnostics.AssetReprobeTarget{
 			{AssetID: 61, LibraryID: 2, RelPath: "Movies/A.mkv", MediaRevision: 1},
 			{AssetID: 62, LibraryID: 2, RelPath: "Movies/B.mkv", MediaRevision: 2},
 		},
-		rescrapeTarget: catalog.ItemRescrapeTarget{
+		rescrapeTarget: diagnostics.ItemRescrapeTarget{
 			ItemID:       88,
 			LibraryID:    2,
 			Kind:         ingest.ItemKindSeries,
@@ -214,23 +215,23 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 
 	// 5. QueryMediaDiagnostics report conversion preserves summary and slices.
 	now := time.Now().UTC()
-	store.report = catalog.MediaDiagnosticsReport{
-		Summary:  catalog.MediaDiagnosticsSummary{UnmatchedItems: 2, DuplicateGroups: 1},
-		Category: catalog.DiagCategoryUnmatched,
+	store.report = diagnostics.MediaDiagnosticsReport{
+		Summary:  diagnostics.MediaDiagnosticsSummary{UnmatchedItems: 2, DuplicateGroups: 1},
+		Category: diagnostics.DiagCategoryUnmatched,
 		Total:    1,
 		Limit:    50,
 		Offset:   0,
-		Items: []catalog.MediaDiagnosticEntry{
+		Items: []diagnostics.MediaDiagnosticEntry{
 			{ItemID: 1, LibraryID: 2, LibraryName: "Movies", Title: "Unknown", Issues: []string{"unmatched"}, UpdatedAt: now},
 		},
-		Duplicates: []catalog.MediaDuplicateGroup{
+		Duplicates: []diagnostics.MediaDuplicateGroup{
 			{
 				MatchType:   "title_year",
 				MatchKey:    "heat (1995)",
 				LibraryID:   2,
 				LibraryName: "Movies",
 				Kind:        "movie",
-				Items:       []catalog.MediaDuplicateItem{{ItemID: 10, Title: "Heat", ReleaseYear: 1995, VersionCount: 1, AssetCount: 1}},
+				Items:       []diagnostics.MediaDuplicateItem{{ItemID: 10, Title: "Heat", ReleaseYear: 1995, VersionCount: 1, AssetCount: 1}},
 			},
 		},
 	}

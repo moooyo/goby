@@ -704,41 +704,7 @@ func resolvePGLibraryTarget(
 }
 
 func listPGLiveBlobKeys(ctx context.Context, pool *pgxpool.Pool) (map[string]struct{}, error) {
-	live := make(map[string]struct{})
-	const q = `
-		SELECT key FROM (
-			SELECT value AS key FROM catalog_metadata, jsonb_each_text(artwork)
-			UNION
-			SELECT blob_key AS key FROM media_streams WHERE blob_key <> ''
-			UNION
-			SELECT blob_key AS key FROM media_attachments WHERE blob_key <> ''
-			UNION
-			SELECT index_blob_key AS key FROM media_assets WHERE index_blob_key <> ''
-			UNION
-			SELECT image_blob_key AS key FROM entities WHERE image_blob_key <> ''
-			UNION
-			SELECT poster_blob_key AS key FROM collections WHERE poster_blob_key <> ''
-			UNION
-			SELECT payload->>'blob_key' AS key FROM jobs
-			WHERE kind = 'metadata_export' AND state = 'done' AND COALESCE(payload->>'blob_key', '') <> ''
-		) refs
-		WHERE key <> ''
-	`
-	rows, err := pool.Query(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		if blob.IsValidKey(key) {
-			live[key] = struct{}{}
-		}
-	}
-	return live, rows.Err()
+	return blob.ListPGLiveBlobKeys(ctx, pool)
 }
 
 type pgExternalSubtitleStore struct {

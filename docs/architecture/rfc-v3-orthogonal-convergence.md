@@ -1,7 +1,7 @@
 # Goby Architecture Specification (RFC v3.0): Orthogonal Convergence
 
 - **Title**: Minimal Orthogonal Primitives — Fault-Isolated Compute, True End-to-End Framing, Gap-Free Sync, and 2-Container Default Delivery
-- **Status**: Implemented — Waves 0–4 Delivered on `main` (Supersedes RFC v2.0 Convergence Plan)
+- **Status**: Implemented — Waves 0–4 Delivered on `main` (Subsequently consolidated by [RFC v4.0](rfc-v4-first-principles-consolidation.md))
 - **Date**: 2026-12-13
 - **Related**:
   - [Clean-Room Architecture Specification (RFC v2.0)](clean-room-architecture-rfc.md)

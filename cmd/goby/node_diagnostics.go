@@ -7,6 +7,7 @@ import (
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/diagnostics"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -21,10 +22,10 @@ const (
 )
 
 type mediaDiagnosticsStore interface {
-	QueryMediaDiagnostics(ctx context.Context, filter catalog.MediaDiagnosticsFilter) (catalog.MediaDiagnosticsReport, error)
-	ResetAssetProbePending(ctx context.Context, assetID int64) (catalog.AssetReprobeTarget, error)
-	ResetLibraryProbesPending(ctx context.Context, libraryID int64, scope string, limit int) ([]catalog.AssetReprobeTarget, error)
-	GetItemRescrapeTarget(ctx context.Context, itemID int64) (catalog.ItemRescrapeTarget, error)
+	QueryMediaDiagnostics(ctx context.Context, filter diagnostics.MediaDiagnosticsFilter) (diagnostics.MediaDiagnosticsReport, error)
+	ResetAssetProbePending(ctx context.Context, assetID int64) (diagnostics.AssetReprobeTarget, error)
+	ResetLibraryProbesPending(ctx context.Context, libraryID int64, scope string, limit int) ([]diagnostics.AssetReprobeTarget, error)
+	GetItemRescrapeTarget(ctx context.Context, itemID int64) (diagnostics.ItemRescrapeTarget, error)
 }
 
 type nodeMediaDiagnosticsAdapter struct {
@@ -51,7 +52,7 @@ func newNodeMediaDiagnosticsAdapter(
 		return nil
 	}
 	return &nodeMediaDiagnosticsAdapter{
-		store:         catalog.NewDiagnosticsStore(pool),
+		store:         diagnostics.NewDiagnosticsStore(pool),
 		jobsRunner:    jobsRunner,
 		assetResolver: assetResolver,
 		eventBus:      eventBus,
@@ -62,7 +63,7 @@ func (a *nodeMediaDiagnosticsAdapter) QueryMediaDiagnostics(
 	ctx context.Context,
 	filter adminapi.MediaDiagnosticsFilter,
 ) (adminapi.MediaDiagnosticsReport, error) {
-	rep, err := a.store.QueryMediaDiagnostics(ctx, catalog.MediaDiagnosticsFilter{
+	rep, err := a.store.QueryMediaDiagnostics(ctx, diagnostics.MediaDiagnosticsFilter{
 		LibraryID: filter.LibraryID,
 		Category:  filter.Category,
 		Kind:      filter.Kind,
@@ -236,13 +237,13 @@ func mapDiagnosticsError(err error) error {
 	if errors.Is(err, catalog.ErrNotFound) {
 		return adminapi.ErrDiagnosticTargetNotFound
 	}
-	if errors.Is(err, catalog.ErrInvalidDiagnosticsFilter) {
+	if errors.Is(err, diagnostics.ErrInvalidDiagnosticsFilter) {
 		return fmt.Errorf("%w: %v", adminapi.ErrInvalidMediaDiagnosticsRequest, err)
 	}
 	return err
 }
 
-func convertDiagnosticsReport(in catalog.MediaDiagnosticsReport) adminapi.MediaDiagnosticsReport {
+func convertDiagnosticsReport(in diagnostics.MediaDiagnosticsReport) adminapi.MediaDiagnosticsReport {
 	items := make([]adminapi.MediaDiagnosticEntry, len(in.Items))
 	for i, it := range in.Items {
 		issues := it.Issues

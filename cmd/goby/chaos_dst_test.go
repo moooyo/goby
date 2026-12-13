@@ -258,7 +258,6 @@ func TestChaosDST_MultiNodeComputeOwnerCrashAndNonStickyLB(t *testing.T) {
 			PeerURLs:           peerURLs,
 			TranscodeGridMS:    gridMS,
 			SegCacheMaxMB:      16,
-			CQRSMaxMB:          16,
 		}, Dependencies{
 			Bus:             sharedBus,
 			Segments:        store,
@@ -1165,7 +1164,6 @@ func TestChaosDST_EventBusReorderDropAndCorruptIndexFallback(t *testing.T) {
 			NodeID:        id,
 			TicketSecret:  testTicketSecret,
 			SegCacheMaxMB: 16,
-			CQRSMaxMB:     16,
 		}, Dependencies{
 			Bus:            faultBus,
 			Blobs:          blobStore,

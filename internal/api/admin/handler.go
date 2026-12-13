@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
@@ -256,6 +257,8 @@ type Handler struct {
 	keyRotator          KeyRotator
 	healthChecker       func(ctx context.Context) error
 	now                 func() time.Time
+	extOpsMu            sync.RWMutex
+	extOpsMetrics       ExtendedOpsMetricsProvider
 }
 
 // NewHandler constructs an adminapi Handler.

@@ -74,7 +74,6 @@ func TestPG17FourReplicaAndScanBottleneckProfile(t *testing.T) {
 		MediaRoot:          scanRoot,
 		BlobDir:            t.TempDir(),
 		SegCacheMaxMB:      128,
-		CQRSMaxMB:          128,
 	})
 	if err != nil {
 		t.Fatalf("NewPGNode single: %v", err)
@@ -128,7 +127,6 @@ func TestPG17FourReplicaAndScanBottleneckProfile(t *testing.T) {
 			MediaRoot:          scanRoot,
 			BlobDir:            t.TempDir(),
 			SegCacheMaxMB:      128,
-			CQRSMaxMB:          256,
 		})
 		if err != nil {
 			t.Fatalf("NewPGNode %d: %v", i+1, err)

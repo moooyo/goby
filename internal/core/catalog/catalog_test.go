@@ -4581,3 +4581,151 @@ func TestPGSearchParityWatchedContainersAndCommunityRatingSentinel(t *testing.T)
 		t.Fatalf("searchDocSelectColsSQL must use -1::real NULL sentinel for community_rating:\n%s", searchDocSelectColsSQL)
 	}
 }
+
+func TestIndexUserOverlay64ShardsConcurrentRaceAndIsolation(t *testing.T) {
+	idx := NewIndex(DefaultIndexConfig())
+	if len(idx.userShards) != 64 || userOverlayShards != 64 {
+		t.Fatalf("expected 64 user overlay shards, got len=%d const=%d", len(idx.userShards), userOverlayShards)
+	}
+
+	// Pick one userID per shard so every single one of the 64 shards is exercised.
+	var shardUsers [userOverlayShards]int64
+	found := 0
+	for uid := int64(1); found < userOverlayShards && uid < 100_000; uid++ {
+		s := userOverlayShardIndex(uid)
+		if shardUsers[s] == 0 {
+			shardUsers[s] = uid
+			found++
+		}
+	}
+	if found != userOverlayShards {
+		t.Fatalf("hash failed to cover all %d shards within 100k IDs (covered %d)", userOverlayShards, found)
+	}
+
+	// Verify fast-path getWriteThroughDeltas returns nil with zero allocations when no deltas exist.
+	if got := idx.getWriteThroughDeltas(shardUsers[0]); got != nil {
+		t.Fatalf("expected nil deltas for cold user, got %+v", got)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if d := idx.getWriteThroughDeltas(shardUsers[0]); d != nil {
+			t.Fatalf("expected nil deltas on fast path")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs on getWriteThroughDeltas fast path, got %v", allocs)
+	}
+
+	// Verify strict shard isolation: holding shard 0's mutex must NOT block operations on shard 1.
+	idx.userShards[0].mu.Lock()
+	isolatedDone := make(chan struct{})
+	go func() {
+		defer close(isolatedDone)
+		u1 := shardUsers[1]
+		idx.ApplyUserStateDelta(u1, 501, UserItemSummary{Watched: true, PlayCount: 2, LastPlayedUnix: 1000})
+		idx.ApplyProgressDelta(u1, 502, 12_345, 2000)
+		d := idx.getWriteThroughDeltas(u1)
+		if len(d) != 2 || !d[501].state.Watched || d[502].state.PositionMS != 12_345 {
+			t.Errorf("unexpected isolated shard deltas: %+v", d)
+		}
+		idx.InvalidateUser(u1)
+		if dAfter := idx.getWriteThroughDeltas(u1); dAfter != nil {
+			t.Errorf("expected nil deltas after InvalidateUser, got %+v", dAfter)
+		}
+	}()
+	select {
+	case <-isolatedDone:
+	case <-time.After(2 * time.Second):
+		idx.userShards[0].mu.Unlock()
+		t.Fatal("operation on shard 1 blocked while shard 0 mutex was held")
+	}
+	idx.userShards[0].mu.Unlock()
+
+	// Exercise 64 concurrent goroutines performing ApplyProgressDelta, ApplyUserStateDelta,
+	// getWriteThroughDeltas, InvalidateUser, and InvalidateAllUsers across all 64 shards.
+	const (
+		goroutines = userOverlayShards
+		iters      = 250
+	)
+	var wg sync.WaitGroup
+	errCh := make(chan error, goroutines)
+
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			uid := shardUsers[worker]
+			baseItem := int64((worker + 1) * 1000)
+			for i := 1; i <= iters; i++ {
+				itemProg := baseItem + 1
+				itemFull := baseItem + 2
+				ts := int64(10_000 + i)
+
+				idx.ApplyProgressDelta(uid, itemProg, int64(i*100), ts)
+				// Stale timestamp must be safely ignored under concurrency.
+				idx.ApplyProgressDelta(uid, itemProg, 1, ts-500)
+				idx.ApplyUserStateDelta(uid, itemFull, UserItemSummary{
+					Watched:        i%2 == 0,
+					Favorite:       i%3 == 0,
+					PlayCount:      int32(i),
+					PositionMS:     int64(i * 50),
+					LastPlayedUnix: ts,
+				})
+
+				if deltas := idx.getWriteThroughDeltas(uid); deltas != nil {
+					for itemID := range deltas {
+						if itemID != itemProg && itemID != itemFull {
+							errCh <- fmt.Errorf("worker %d (uid %d): leaked foreign itemID %d", worker, uid, itemID)
+							return
+						}
+					}
+				}
+
+				if i%17 == 0 {
+					idx.InvalidateUser(uid)
+				}
+				if worker == 0 && i%40 == 0 {
+					idx.InvalidateAllUsers()
+				}
+				if worker == 1 && i%25 == 0 {
+					_ = idx.Stats()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Final InvalidateAllUsers must cleanly drain every shard and reset accounting to 0.
+	idx.InvalidateAllUsers()
+	if st := idx.Stats(); st.CachedUsers != 0 {
+		t.Fatalf("expected CachedUsers=0 after InvalidateAllUsers, got %d", st.CachedUsers)
+	}
+	if got := idx.cachedUsers.Load(); got != 0 {
+		t.Fatalf("expected cachedUsers atomic=0 after InvalidateAllUsers, got %d", got)
+	}
+	for _, uid := range shardUsers {
+		if d := idx.getWriteThroughDeltas(uid); d != nil {
+			t.Fatalf("expected nil deltas for uid %d after InvalidateAllUsers, got %+v", uid, d)
+		}
+	}
+
+	// Verify all 64 shards remain healthy and isolated for post-invalidation writes.
+	for i, uid := range shardUsers {
+		itemID := int64(i + 1)
+		idx.ApplyUserStateDelta(uid, itemID, UserItemSummary{Watched: true, PlayCount: 1, LastPlayedUnix: 50_000})
+		idx.ApplyProgressDelta(uid, itemID, 9_999, 50_001)
+	}
+	if st := idx.Stats(); st.CachedUsers != userOverlayShards {
+		t.Fatalf("expected CachedUsers=%d after repopulating 64 shards, got %d", userOverlayShards, st.CachedUsers)
+	}
+	for i, uid := range shardUsers {
+		itemID := int64(i + 1)
+		d := idx.getWriteThroughDeltas(uid)
+		if len(d) != 1 || !d[itemID].state.Watched || d[itemID].state.PositionMS != 9_999 || d[itemID].state.LastPlayedUnix != 50_001 {
+			t.Fatalf("uid %d (shard %d) unexpected post-reset delta: %+v", uid, i, d)
+		}
+	}
+}
