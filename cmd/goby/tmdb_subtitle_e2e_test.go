@@ -21,6 +21,7 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
@@ -140,7 +141,7 @@ func (f *memSubtitleCatalogFixture) QueryItemSummaryFallback(_ context.Context, 
 	return catalogtest.QueryItemSummary(byLib, nil, access, itemID)
 }
 
-func (f *memSubtitleCatalogFixture) ReplaceExternalSubtitles(_ context.Context, assetID int64, subs []ExternalSubtitleRecord) error {
+func (f *memSubtitleCatalogFixture) ReplaceExternalSubtitles(_ context.Context, assetID int64, subs []media.ExternalSubtitleRecord) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for vi := range f.item.Versions {

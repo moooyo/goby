@@ -1,13 +1,10 @@
-package main
+package media
 
 import (
 	"container/list"
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,189 +13,37 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
-	"github.com/moooyo/goby/internal/mediaplane"
-	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-// --- PostgreSQL Production Storage, Asset Resolver & Blob GC Helpers ---
-
-type pgStorageCache struct {
-	mediaRoot string
-
-	mu       sync.RWMutex
-	byURI    map[string]*storage.POSIXBackend
-	backends map[string]*storage.POSIXBackend
-}
-
-func newPGStorageCache(mediaRoot string) *pgStorageCache {
-	return &pgStorageCache{
-		mediaRoot: strings.TrimSpace(mediaRoot),
-		byURI:     make(map[string]*storage.POSIXBackend),
-		backends:  make(map[string]*storage.POSIXBackend),
-	}
-}
-
-func (c *pgStorageCache) BackendForURI(storageURI string) (storage.Backend, error) {
-	raw := strings.TrimSpace(storageURI)
-
-	c.mu.RLock()
-	if b, ok := c.byURI[raw]; ok {
-		c.mu.RUnlock()
-		return b, nil
-	}
-	c.mu.RUnlock()
-
-	dir, err := resolveStorageDir(c.mediaRoot, raw)
-	if err != nil {
-		return nil, err
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if b, ok := c.byURI[raw]; ok {
-		return b, nil
-	}
-	if b, ok := c.backends[dir]; ok {
-		c.byURI[raw] = b
-		return b, nil
-	}
-	b, err := storage.NewPOSIXBackend(dir)
-	if err != nil {
-		return nil, err
-	}
-	c.backends[dir] = b
-	c.byURI[raw] = b
-	return b, nil
-}
-
-func (c *pgStorageCache) Close() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k, b := range c.backends {
-		_ = b.Close()
-		delete(c.backends, k)
-	}
-	clear(c.byURI)
-}
-
-func resolveStorageDir(mediaRoot, storageURI string) (string, error) {
-	mediaRoot = strings.TrimSpace(mediaRoot)
-	raw := strings.TrimSpace(storageURI)
-	if strings.ContainsRune(raw, 0) {
-		return "", fmt.Errorf("%w: storage_uri contains NUL byte", storage.ErrInvalidPath)
-	}
-	if strings.HasPrefix(raw, "file://") {
-		u, err := url.Parse(raw)
-		if err != nil {
-			return "", fmt.Errorf("%w: invalid file URI: %v", storage.ErrInvalidPath, err)
-		}
-		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
-			return "", fmt.Errorf("%w: non-local file URI host %q", storage.ErrInvalidPath, u.Host)
-		}
-		raw = u.Path
-	}
-
-	if mediaRoot == "" {
-		if raw == "" {
-			return "", errors.New("storage: empty storage_uri and GOBY_MEDIA_ROOT")
-		}
-		return filepath.Clean(raw), nil
-	}
-
-	rootAbs, err := filepath.Abs(filepath.Clean(mediaRoot))
-	if err != nil {
-		return "", fmt.Errorf("storage: resolve GOBY_MEDIA_ROOT: %w", err)
-	}
-	rootReal, err := evalSymlinksPrefix(rootAbs)
-	if err != nil {
-		return "", fmt.Errorf("storage: resolve GOBY_MEDIA_ROOT symlinks: %w", err)
-	}
-	if raw == "" {
-		return rootReal, nil
-	}
-
-	var candidate string
-	if filepath.IsAbs(raw) {
-		candidate = filepath.Clean(raw)
-	} else {
-		candidate = filepath.Clean(filepath.Join(rootAbs, raw))
-	}
-	if !isWithinRoot(rootAbs, candidate) && !isWithinRoot(rootReal, candidate) {
-		return "", fmt.Errorf("%w: storage_uri %q escapes GOBY_MEDIA_ROOT", storage.ErrOutsideRoot, storageURI)
-	}
-
-	targetReal, err := evalSymlinksPrefix(candidate)
-	if err != nil {
-		return "", fmt.Errorf("storage: resolve storage_uri symlinks: %w", err)
-	}
-	if !isWithinRoot(rootReal, targetReal) {
-		return "", fmt.Errorf("%w: storage_uri %q resolves outside GOBY_MEDIA_ROOT", storage.ErrOutsideRoot, storageURI)
-	}
-	return targetReal, nil
-}
-
-// isWithinRoot reports whether target is equal to base or strictly inside base.
-func isWithinRoot(base, target string) bool {
-	rel, err := filepath.Rel(base, target)
-	if err != nil {
-		return false
-	}
-	if rel == "." {
-		return true
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
-}
-
-// evalSymlinksPrefix resolves symlinks for the deepest existing ancestor of p
-// and appends any remaining non-existent trailing path segments. This prevents
-// symlinked parent directories from escaping confinement even when the leaf
-// directory has not been created yet.
-func evalSymlinksPrefix(p string) (string, error) {
-	cur := filepath.Clean(p)
-	var suffix []string
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			for i := len(suffix) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, suffix[i])
-			}
-			return filepath.Clean(resolved), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return filepath.Clean(p), nil
-		}
-		suffix = append(suffix, filepath.Base(cur))
-		cur = parent
-	}
-}
-
 const (
-	assetCacheShards  = 16
-	assetCachePerShrd = 256 // 4,096 hot assets bounded in memory
-)
-
-const (
+	assetCacheShards        = 16
+	assetCachePerShard      = 256 // 4,096 hot assets bounded in memory
 	defaultAssetCacheTTL    = 10 * time.Minute
 	defaultAssetFlightLimit = 4096
 )
 
+// AssetCacheStats summarizes bounded in-memory PGAssetResolver cache occupancy.
+type AssetCacheStats struct {
+	Shards           int
+	CapacityPerShard int
+	CachedItems      int
+}
+
 type cachedAssetEntry struct {
 	assetID  int64
-	meta     mediaplane.AssetMeta
+	meta     AssetMeta
 	backend  storage.Backend
 	storedAt time.Time
 	el       *list.Element
 }
 
 type resolvedAssetResult struct {
-	meta    mediaplane.AssetMeta
+	meta    AssetMeta
 	backend storage.Backend
 }
 
@@ -209,17 +54,20 @@ type assetCacheShard struct {
 	order *list.List // front = newest, back = oldest
 }
 
-type pgAssetResolver struct {
+// PGAssetResolver resolves active media assets from PostgreSQL with a 16-shard
+// epoch-fenced true-LRU cache, TTL expiration, and singleflight coalescing.
+type PGAssetResolver struct {
 	pool    *pgxpool.Pool
-	storage *pgStorageCache
+	storage *storage.ConfinedCache
 	ttl     time.Duration
 	now     func() time.Time
 	flight  *singleflight.Group[int64, resolvedAssetResult]
 	shards  [assetCacheShards]assetCacheShard
 }
 
-func newPGAssetResolver(pool *pgxpool.Pool, storageCache *pgStorageCache) *pgAssetResolver {
-	r := &pgAssetResolver{
+// NewPGAssetResolver constructs a PGAssetResolver backed by pool and storageCache.
+func NewPGAssetResolver(pool *pgxpool.Pool, storageCache *storage.ConfinedCache) *PGAssetResolver {
+	r := &PGAssetResolver{
 		pool:    pool,
 		storage: storageCache,
 		ttl:     defaultAssetCacheTTL,
@@ -233,21 +81,53 @@ func newPGAssetResolver(pool *pgxpool.Pool, storageCache *pgStorageCache) *pgAss
 	return r
 }
 
-func (r *pgAssetResolver) nowFn() time.Time {
+// SetTTL overrides the asset cache TTL.
+func (r *PGAssetResolver) SetTTL(d time.Duration) {
+	if r != nil {
+		r.ttl = d
+	}
+}
+
+// SetClock overrides the clock used for TTL checks (useful in deterministic tests).
+func (r *PGAssetResolver) SetClock(fn func() time.Time) {
+	if r != nil {
+		r.now = fn
+	}
+}
+
+// Stats returns a point-in-time snapshot of cache occupancy across all shards.
+func (r *PGAssetResolver) Stats() AssetCacheStats {
+	st := AssetCacheStats{
+		Shards:           assetCacheShards,
+		CapacityPerShard: assetCachePerShard,
+	}
+	if r == nil {
+		return st
+	}
+	for i := range r.shards {
+		sh := &r.shards[i]
+		sh.mu.Lock()
+		st.CachedItems += len(sh.items)
+		sh.mu.Unlock()
+	}
+	return st
+}
+
+func (r *PGAssetResolver) nowFn() time.Time {
 	if r != nil && r.now != nil {
 		return r.now()
 	}
 	return time.Now()
 }
 
-func (r *pgAssetResolver) effectiveTTL() time.Duration {
+func (r *PGAssetResolver) effectiveTTL() time.Duration {
 	if r != nil && r.ttl > 0 {
 		return r.ttl
 	}
 	return defaultAssetCacheTTL
 }
 
-func (r *pgAssetResolver) shard(assetID int64) *assetCacheShard {
+func (r *PGAssetResolver) shard(assetID int64) *assetCacheShard {
 	h := uint64(assetID)
 	h ^= h >> 33
 	h *= 0xff51afd7ed558ccd
@@ -255,7 +135,7 @@ func (r *pgAssetResolver) shard(assetID int64) *assetCacheShard {
 	return &r.shards[h&(assetCacheShards-1)]
 }
 
-func (r *pgAssetResolver) getCached(assetID int64) (mediaplane.AssetMeta, storage.Backend, uint64, bool) {
+func (r *PGAssetResolver) getCached(assetID int64) (AssetMeta, storage.Backend, uint64, bool) {
 	sh := r.shard(assetID)
 	now := r.nowFn()
 	ttl := r.effectiveTTL()
@@ -270,7 +150,7 @@ func (r *pgAssetResolver) getCached(assetID int64) (mediaplane.AssetMeta, storag
 			}
 			delete(sh.items, assetID)
 			sh.mu.Unlock()
-			return mediaplane.AssetMeta{}, nil, epoch, false
+			return AssetMeta{}, nil, epoch, false
 		}
 		if sh.order != nil && ent.el != nil {
 			sh.order.MoveToFront(ent.el)
@@ -280,10 +160,10 @@ func (r *pgAssetResolver) getCached(assetID int64) (mediaplane.AssetMeta, storag
 		return meta, backend, epoch, true
 	}
 	sh.mu.Unlock()
-	return mediaplane.AssetMeta{}, nil, epoch, false
+	return AssetMeta{}, nil, epoch, false
 }
 
-func (r *pgAssetResolver) putCached(assetID int64, meta mediaplane.AssetMeta, backend storage.Backend) {
+func (r *PGAssetResolver) putCached(assetID int64, meta AssetMeta, backend storage.Backend) {
 	if r == nil || assetID <= 0 {
 		return
 	}
@@ -293,7 +173,7 @@ func (r *pgAssetResolver) putCached(assetID int64, meta mediaplane.AssetMeta, ba
 	sh.mu.Unlock()
 }
 
-func (r *pgAssetResolver) putCachedIfEpoch(assetID int64, expectEpoch uint64, meta mediaplane.AssetMeta, backend storage.Backend) {
+func (r *PGAssetResolver) putCachedIfEpoch(assetID int64, expectEpoch uint64, meta AssetMeta, backend storage.Backend) {
 	if r == nil || assetID <= 0 {
 		return
 	}
@@ -305,7 +185,7 @@ func (r *pgAssetResolver) putCachedIfEpoch(assetID int64, expectEpoch uint64, me
 	sh.mu.Unlock()
 }
 
-func (r *pgAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, meta mediaplane.AssetMeta, backend storage.Backend, now time.Time) {
+func (r *PGAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, meta AssetMeta, backend storage.Backend, now time.Time) {
 	if sh.items == nil {
 		sh.items = make(map[int64]*cachedAssetEntry, 64)
 	}
@@ -323,7 +203,7 @@ func (r *pgAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, me
 		}
 		return
 	}
-	for len(sh.items) >= assetCachePerShrd {
+	for len(sh.items) >= assetCachePerShard {
 		back := sh.order.Back()
 		if back == nil {
 			break
@@ -342,7 +222,8 @@ func (r *pgAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, me
 	sh.items[assetID] = ent
 }
 
-func (r *pgAssetResolver) InvalidateAsset(assetID int64) {
+// InvalidateAsset evicts assetID and advances its shard epoch to fence concurrent loads.
+func (r *PGAssetResolver) InvalidateAsset(assetID int64) {
 	if r == nil || assetID <= 0 {
 		return
 	}
@@ -359,7 +240,8 @@ func (r *pgAssetResolver) InvalidateAsset(assetID int64) {
 	sh.mu.Unlock()
 }
 
-func (r *pgAssetResolver) InvalidateLibrary(libraryID int64) {
+// InvalidateLibrary evicts all cached assets belonging to libraryID.
+func (r *PGAssetResolver) InvalidateLibrary(libraryID int64) {
 	if r == nil || libraryID <= 0 {
 		return
 	}
@@ -380,7 +262,8 @@ func (r *pgAssetResolver) InvalidateLibrary(libraryID int64) {
 	}
 }
 
-func (r *pgAssetResolver) InvalidateAll() {
+// InvalidateAll clears all cached assets and advances every shard epoch.
+func (r *PGAssetResolver) InvalidateAll() {
 	if r == nil {
 		return
 	}
@@ -396,11 +279,12 @@ func (r *pgAssetResolver) InvalidateAll() {
 	}
 }
 
-var _ mediaplane.AssetResolver = (*pgAssetResolver)(nil)
+var _ AssetResolver = (*PGAssetResolver)(nil)
 
-func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (mediaplane.AssetMeta, storage.Backend, error) {
+// ResolveAsset returns the AssetMeta and read-only storage.Backend for assetID.
+func (r *PGAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (AssetMeta, storage.Backend, error) {
 	if r == nil || r.pool == nil {
-		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
+		return AssetMeta{}, nil, ErrAssetNotFound
 	}
 	if meta, backend, _, ok := r.getCached(assetID); ok {
 		return meta, backend, nil
@@ -454,7 +338,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 		defer func() { _ = br.Close() }()
 
 		var (
-			meta       mediaplane.AssetMeta
+			meta       AssetMeta
 			storageURI string
 		)
 		err := br.QueryRow().Scan(
@@ -474,7 +358,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 		)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return resolvedAssetResult{}, mediaplane.ErrAssetNotFound
+				return resolvedAssetResult{}, ErrAssetNotFound
 			}
 			return resolvedAssetResult{}, err
 		}
@@ -516,7 +400,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 			switch strings.ToLower(strings.TrimSpace(kind)) {
 			case "video":
 				if meta.Video == nil {
-					meta.Video = &mediaplane.VideoTrackMeta{
+					meta.Video = &VideoTrackMeta{
 						Index:         int(idx),
 						Codec:         codec,
 						Profile:       profile,
@@ -531,7 +415,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 					}
 				}
 			case "audio":
-				meta.AudioTracks = append(meta.AudioTracks, mediaplane.TrackMeta{
+				meta.AudioTracks = append(meta.AudioTracks, TrackMeta{
 					Index:     int(idx),
 					Codec:     codec,
 					Language:  language,
@@ -540,7 +424,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 					IsDefault: isDefault,
 				})
 			case "subtitle":
-				meta.Subtitles = append(meta.Subtitles, mediaplane.SubtitleMeta{
+				meta.Subtitles = append(meta.Subtitles, SubtitleMeta{
 					Index:      int(idx),
 					Codec:      codec,
 					Language:   language,
@@ -563,7 +447,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 			return resolvedAssetResult{}, err
 		}
 		for attRows.Next() {
-			var att mediaplane.AttachmentMeta
+			var att AttachmentMeta
 			if err := attRows.Scan(&att.Filename, &att.MimeType, &att.BlobKey); err != nil {
 				attRows.Close()
 				return resolvedAssetResult{}, err
@@ -593,7 +477,9 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 	return res.meta, res.backend, err
 }
 
-func (r *pgAssetResolver) ResolveAssetItemIDs(ctx context.Context, assetID int64) ([]int64, error) {
+// ResolveAssetItemIDs returns all distinct catalog item IDs referencing assetID
+// via either media_versions or playable_segments.
+func (r *PGAssetResolver) ResolveAssetItemIDs(ctx context.Context, assetID int64) ([]int64, error) {
 	if r == nil || r.pool == nil || assetID <= 0 {
 		return nil, nil
 	}
@@ -628,7 +514,8 @@ func (r *pgAssetResolver) ResolveAssetItemIDs(ctx context.Context, assetID int64
 	return ids, rows.Err()
 }
 
-func (r *pgAssetResolver) ResolveAssetLibraryID(ctx context.Context, assetID int64) (int64, bool) {
+// ResolveAssetLibraryID returns the owning library_id for assetID.
+func (r *PGAssetResolver) ResolveAssetLibraryID(ctx context.Context, assetID int64) (int64, bool) {
 	if r == nil || r.pool == nil || assetID <= 0 {
 		return 0, false
 	}
@@ -643,7 +530,8 @@ func (r *pgAssetResolver) ResolveAssetLibraryID(ctx context.Context, assetID int
 	return libID, true
 }
 
-func (r *pgAssetResolver) ResolveAssetItemID(ctx context.Context, assetID int64) (int64, bool) {
+// ResolveAssetItemID returns the primary owning catalog item_id for assetID.
+func (r *PGAssetResolver) ResolveAssetItemID(ctx context.Context, assetID int64) (int64, bool) {
 	if r == nil || r.pool == nil || assetID <= 0 {
 		return 0, false
 	}
@@ -671,10 +559,21 @@ func (r *pgAssetResolver) ResolveAssetItemID(ctx context.Context, assetID int64)
 	return itemID, itemID > 0
 }
 
-func resolvePGLibraryTarget(
+// ResolveLibraryTarget resolves libraryID into an ingest.LibraryTarget using
+// the resolver's pool and confined storage cache.
+func (r *PGAssetResolver) ResolveLibraryTarget(ctx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
+	if r == nil || r.pool == nil || r.storage == nil {
+		return ingest.LibraryTarget{}, errors.New("media: resolver unavailable")
+	}
+	return ResolveLibraryTarget(ctx, r.pool, r.storage, libraryID)
+}
+
+// ResolveLibraryTarget queries PostgreSQL for libraryID's kind and storage_uri
+// and opens its confined POSIX storage backend.
+func ResolveLibraryTarget(
 	ctx context.Context,
 	pool *pgxpool.Pool,
-	storageCache *pgStorageCache,
+	storageCache *storage.ConfinedCache,
 	libraryID int64,
 ) (ingest.LibraryTarget, error) {
 	var (
@@ -703,15 +602,23 @@ func resolvePGLibraryTarget(
 	}, nil
 }
 
-func listPGLiveBlobKeys(ctx context.Context, pool *pgxpool.Pool) (map[string]struct{}, error) {
-	return blob.ListPGLiveBlobKeys(ctx, pool)
-}
-
-type pgExternalSubtitleStore struct {
+// PGExternalSubtitleStore persists external sidecar and extracted embedded
+// subtitle blobs in PostgreSQL media_streams.
+type PGExternalSubtitleStore struct {
 	pool *pgxpool.Pool
 }
 
-func (s *pgExternalSubtitleStore) ReplaceExternalSubtitles(ctx context.Context, assetID int64, subs []ExternalSubtitleRecord) error {
+// NewPGExternalSubtitleStore constructs a PGExternalSubtitleStore backed by pool.
+func NewPGExternalSubtitleStore(pool *pgxpool.Pool) *PGExternalSubtitleStore {
+	return &PGExternalSubtitleStore{pool: pool}
+}
+
+var (
+	_ ExternalSubtitleStore = (*PGExternalSubtitleStore)(nil)
+	_ EmbeddedSubtitleStore = (*PGExternalSubtitleStore)(nil)
+)
+
+func (s *PGExternalSubtitleStore) ReplaceExternalSubtitles(ctx context.Context, assetID int64, subs []ExternalSubtitleRecord) error {
 	if s == nil || s.pool == nil || assetID <= 0 {
 		return nil
 	}
@@ -761,7 +668,7 @@ func (s *pgExternalSubtitleStore) ReplaceExternalSubtitles(ctx context.Context, 
 	return tx.Commit(ctx)
 }
 
-func (s *pgExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, assetID int64, streamIndex int, blobKey string) error {
+func (s *PGExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, assetID int64, streamIndex int, blobKey string) error {
 	if s == nil || s.pool == nil || assetID <= 0 || strings.TrimSpace(blobKey) == "" {
 		return nil
 	}
@@ -773,18 +680,19 @@ func (s *pgExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, a
 	return err
 }
 
-// MediaIndexStore persists precomputed goby.idx.v1 blob keys on media_assets.
-type MediaIndexStore interface {
-	SetMediaIndexBlob(ctx context.Context, assetID int64, mediaRev int32, blobKey string, indexVersion int16) error
-}
-
-type pgMediaIndexStore struct {
+// PGMediaIndexStore persists precomputed goby.idx.v2 blob keys on media_assets.
+type PGMediaIndexStore struct {
 	pool *pgxpool.Pool
 }
 
-var _ MediaIndexStore = (*pgMediaIndexStore)(nil)
+// NewPGMediaIndexStore constructs a PGMediaIndexStore backed by pool.
+func NewPGMediaIndexStore(pool *pgxpool.Pool) *PGMediaIndexStore {
+	return &PGMediaIndexStore{pool: pool}
+}
 
-func (s *pgMediaIndexStore) SetMediaIndexBlob(ctx context.Context, assetID int64, mediaRev int32, blobKey string, indexVersion int16) error {
+var _ MediaIndexStore = (*PGMediaIndexStore)(nil)
+
+func (s *PGMediaIndexStore) SetMediaIndexBlob(ctx context.Context, assetID int64, mediaRev int32, blobKey string, indexVersion int16) error {
 	if s == nil || s.pool == nil || assetID <= 0 || strings.TrimSpace(blobKey) == "" {
 		return nil
 	}
@@ -796,4 +704,192 @@ func (s *pgMediaIndexStore) SetMediaIndexBlob(ctx context.Context, assetID int64
 		WHERE id = $1 AND media_revision = $2
 	`, assetID, mediaRev, blobKey, indexVersion)
 	return err
+}
+
+// PGMediaStore persists container chapters, auto-detected intro/credits markers,
+// media attachments (ASS fonts, trickplay.bif), and asset->item lookups in PostgreSQL.
+type PGMediaStore struct {
+	pool *pgxpool.Pool
+}
+
+// NewPGMediaStore constructs a PGMediaStore backed by pool.
+func NewPGMediaStore(pool *pgxpool.Pool) *PGMediaStore {
+	if pool == nil {
+		return nil
+	}
+	return &PGMediaStore{pool: pool}
+}
+
+var (
+	_ MediaAttachmentStore = (*PGMediaStore)(nil)
+	_ MediaMarkerStore     = (*PGMediaStore)(nil)
+	_ AutoMarkerStore      = (*PGMediaStore)(nil)
+	_ AssetItemIDResolver  = (*PGMediaStore)(nil)
+)
+
+// ReplaceContainerChapters atomically replaces container-sourced chapter/intro/credits
+// markers for assetID while never overwriting manually curated markers.
+func (s *PGMediaStore) ReplaceContainerChapters(ctx context.Context, assetID int64, chapters []probe.ChapterFacts) error {
+	if s == nil || s.pool == nil || assetID <= 0 || len(chapters) == 0 {
+		return nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM media_markers
+		WHERE asset_id = $1 AND source = 'container' AND kind IN ('chapter', 'intro', 'credits')
+	`, assetID); err != nil {
+		return err
+	}
+
+	for _, ch := range chapters {
+		startMS := max(ch.StartMS, int64(0))
+		endMS := max(ch.EndMS, startMS)
+		title := strings.TrimSpace(ch.Title)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+			VALUES ($1, 'chapter', $2, $3, $4, 'container')
+			ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+				end_ms = EXCLUDED.end_ms,
+				title  = EXCLUDED.title,
+				source = EXCLUDED.source
+		`, assetID, startMS, endMS, title); err != nil {
+			return fmt.Errorf("jobs: upsert container chapter marker: %w", err)
+		}
+		if promotedKind := ClassifyChapterMarkerKind(title); promotedKind != "" && endMS > startMS {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+				VALUES ($1, $2, $3, $4, $5, 'container')
+				ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+					end_ms = EXCLUDED.end_ms,
+					title  = EXCLUDED.title,
+					source = EXCLUDED.source
+				WHERE media_markers.source <> 'manual'
+			`, assetID, promotedKind, startMS, endMS, title); err != nil {
+				return fmt.Errorf("jobs: upsert promoted %s marker: %w", promotedKind, err)
+			}
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// UpsertAutoDetectedMarkers persists auto-detected intro/credits markers while
+// preserving any manual or container-sourced markers.
+func (s *PGMediaStore) UpsertAutoDetectedMarkers(ctx context.Context, assetID int64, markers []DetectedMarker) error {
+	if s == nil || s.pool == nil || assetID <= 0 || len(markers) == 0 {
+		return nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	for _, m := range markers {
+		if (m.Kind != "intro" && m.Kind != "credits") || m.EndMS <= m.StartMS {
+			continue
+		}
+		// Never overwrite manually curated or container-chapter markers.
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM media_markers
+			WHERE asset_id = $1 AND kind = $2 AND source = 'auto_detect'
+		`, assetID, m.Kind); err != nil {
+			return fmt.Errorf("jobs: clear stale auto_detect %s marker: %w", m.Kind, err)
+		}
+		var existingManualOrContainer int
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*) FROM media_markers
+			WHERE asset_id = $1 AND kind = $2 AND source IN ('manual', 'container')
+		`, assetID, m.Kind).Scan(&existingManualOrContainer); err != nil {
+			return err
+		}
+		if existingManualOrContainer > 0 {
+			continue
+		}
+		title := strings.TrimSpace(m.Title)
+		if title == "" {
+			if m.Kind == "intro" {
+				title = "Intro"
+			} else {
+				title = "Credits"
+			}
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+			VALUES ($1, $2, $3, $4, $5, 'auto_detect')
+			ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+				end_ms = EXCLUDED.end_ms,
+				title  = EXCLUDED.title,
+				source = EXCLUDED.source
+			WHERE media_markers.source = 'auto_detect'
+		`, assetID, m.Kind, max(m.StartMS, int64(0)), m.EndMS, title); err != nil {
+			return fmt.Errorf("jobs: upsert auto_detect %s marker: %w", m.Kind, err)
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// UpsertMediaAttachments upserts deduplicated media attachments (fonts, BIF)
+// for assetID in a single transaction.
+func (s *PGMediaStore) UpsertMediaAttachments(ctx context.Context, assetID int64, attachments []catalog.MediaAttachment) error {
+	if s == nil || s.pool == nil || assetID <= 0 || len(attachments) == 0 {
+		return nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	for _, att := range attachments {
+		if strings.TrimSpace(att.Filename) == "" || strings.TrimSpace(att.BlobKey) == "" {
+			continue
+		}
+		mimeType := strings.TrimSpace(att.MimeType)
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO media_attachments (asset_id, filename, mime_type, blob_key)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (asset_id, filename) DO UPDATE
+			SET mime_type = EXCLUDED.mime_type,
+			    blob_key  = EXCLUDED.blob_key
+		`, assetID, att.Filename, mimeType, att.BlobKey); err != nil {
+			return fmt.Errorf("jobs: upsert media_attachment %q: %w", att.Filename, err)
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// ResolveAssetItemID resolves a media_assets.id to its primary owning item_id.
+func (s *PGMediaStore) ResolveAssetItemID(ctx context.Context, assetID int64) (int64, error) {
+	if s == nil || s.pool == nil || assetID <= 0 {
+		return 0, nil
+	}
+	var itemID int64
+	err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(mv.item_id, ps_mv.item_id, 0)
+		FROM media_assets ma
+		LEFT JOIN media_versions mv ON mv.id = ma.version_id
+		LEFT JOIN LATERAL (
+			SELECT mv2.item_id
+			FROM playable_segments ps
+			JOIN media_versions mv2 ON mv2.id = ps.version_id
+			WHERE ps.asset_id = ma.id
+			ORDER BY ps.version_id ASC, ps.part_index ASC
+			LIMIT 1
+		) ps_mv ON mv.item_id IS NULL
+		WHERE ma.id = $1
+	`, assetID).Scan(&itemID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return itemID, nil
 }

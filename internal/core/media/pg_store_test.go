@@ -1,0 +1,128 @@
+package media
+
+import (
+	"testing"
+	"time"
+)
+
+func TestPGAssetResolverEpochFenceTTLAndTrueLRU(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	r := NewPGAssetResolver(nil, nil)
+	r.SetTTL(5 * time.Minute)
+	r.SetClock(func() time.Time { return now })
+
+	// 1. Epoch fence: concurrent invalidation prevents stale writeback.
+	_, _, startEpoch, ok := r.getCached(42)
+	if ok {
+		t.Fatal("expected cold miss for asset 42")
+	}
+	r.InvalidateAsset(42)
+	r.putCachedIfEpoch(42, startEpoch, AssetMeta{AssetID: 42, LibraryID: 1, RelPath: "stale.mkv"}, nil)
+	if _, _, _, hit := r.getCached(42); hit {
+		t.Fatal("epoch fence failed: stale asset written after InvalidateAsset")
+	}
+
+	// Matching epoch writes cleanly.
+	_, _, freshEpoch, _ := r.getCached(42)
+	r.putCachedIfEpoch(42, freshEpoch, AssetMeta{AssetID: 42, LibraryID: 1, RelPath: "fresh.mkv"}, nil)
+	got, _, _, hit := r.getCached(42)
+	if !hit || got.RelPath != "fresh.mkv" {
+		t.Fatalf("getCached(42) = (%+v, hit=%v), want fresh.mkv", got, hit)
+	}
+	if st := r.Stats(); st.CachedItems != 1 || st.Shards != assetCacheShards {
+		t.Fatalf("Stats() = %+v, want CachedItems=1 Shards=%d", st, assetCacheShards)
+	}
+
+	// 2. TTL expiration evicts aged entries.
+	now = now.Add(6 * time.Minute)
+	if _, _, _, hit := r.getCached(42); hit {
+		t.Fatal("expected TTL expiration after 6m > 5m")
+	}
+
+	// 3. True LRU: touching hot asset moves it to front so cold insertions evict oldest untouched entry.
+	sh0 := r.shard(100)
+	var sameShardIDs []int64
+	for id := int64(1); len(sameShardIDs) < assetCachePerShard+2; id++ {
+		if r.shard(id) == sh0 {
+			sameShardIDs = append(sameShardIDs, id)
+		}
+	}
+	hotID := sameShardIDs[0]
+	coldID := sameShardIDs[1]
+	for i := 0; i < assetCachePerShard; i++ {
+		id := sameShardIDs[i]
+		r.putCached(id, AssetMeta{AssetID: id, LibraryID: 1}, nil)
+	}
+	// Touch hotID (oldest inserted) -> moves to front.
+	if _, _, _, hit := r.getCached(hotID); !hit {
+		t.Fatalf("expected hit on hotID=%d before eviction", hotID)
+	}
+	// Insert one more entry into the full shard -> must evict coldID, NOT hotID.
+	extraID := sameShardIDs[assetCachePerShard]
+	r.putCached(extraID, AssetMeta{AssetID: extraID, LibraryID: 1}, nil)
+	if _, _, _, hit := r.getCached(hotID); !hit {
+		t.Fatalf("true LRU failed: touched hotID=%d was evicted", hotID)
+	}
+	if _, _, _, hit := r.getCached(coldID); hit {
+		t.Fatalf("true LRU failed: untouched coldID=%d should have been evicted", coldID)
+	}
+}
+
+func TestPGAssetResolverBoundedEvictionUnderRepeatedInvalidateInsert(t *testing.T) {
+	r := NewPGAssetResolver(nil, nil)
+
+	// Pick IDs that hash into the same shard to stress one shard past assetCachePerShard.
+	targetShard := r.shard(1)
+	var sameShardIDs []int64
+	for id := int64(1); len(sameShardIDs) < assetCachePerShard*4; id++ {
+		if r.shard(id) == targetShard {
+			sameShardIDs = append(sameShardIDs, id)
+		}
+	}
+
+	// Repeatedly insert + invalidate individual assets and whole libraries.
+	for round := 0; round < 5; round++ {
+		for idx, id := range sameShardIDs {
+			r.putCached(id, AssetMeta{
+				AssetID:   id,
+				LibraryID: int64(1 + (idx % 3)),
+			}, nil)
+			if idx%2 == 0 {
+				r.InvalidateAsset(id)
+			}
+		}
+		r.InvalidateLibrary(2)
+
+		targetShard.mu.Lock()
+		itemsLen := len(targetShard.items)
+		orderLen := targetShard.order.Len()
+		targetShard.mu.Unlock()
+
+		if itemsLen != orderLen {
+			t.Fatalf("round %d: shard items (%d) != order.Len (%d) — eviction list leaked dead IDs", round, itemsLen, orderLen)
+		}
+		if itemsLen > assetCachePerShard {
+			t.Fatalf("round %d: shard items (%d) exceeded cap %d", round, itemsLen, assetCachePerShard)
+		}
+	}
+
+	// Fill shard past capacity without invalidating and verify strict cap enforcement.
+	for _, id := range sameShardIDs {
+		r.putCached(id, AssetMeta{AssetID: id, LibraryID: 9}, nil)
+	}
+	targetShard.mu.Lock()
+	itemsLen := len(targetShard.items)
+	orderLen := targetShard.order.Len()
+	targetShard.mu.Unlock()
+	if itemsLen != assetCachePerShard || orderLen != assetCachePerShard {
+		t.Fatalf("after saturation: items=%d order=%d, want %d/%d", itemsLen, orderLen, assetCachePerShard, assetCachePerShard)
+	}
+
+	r.InvalidateAll()
+	targetShard.mu.Lock()
+	if len(targetShard.items) != 0 || targetShard.order.Len() != 0 {
+		targetShard.mu.Unlock()
+		t.Fatalf("InvalidateAll did not clear shard cleanly")
+	}
+	targetShard.mu.Unlock()
+}

@@ -19,6 +19,8 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/jobs/handlers"
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
@@ -29,6 +31,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/s3client"
 	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 // NewPGNode opens isolated PostgreSQL 17 foreground/background pools, executes
@@ -126,8 +129,8 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		}
 	}
 
-	storageCache := newPGStorageCache(cfg.MediaRoot)
-	assetResolver := newPGAssetResolver(pools.Foreground, storageCache)
+	storageCache := storage.NewConfinedCache(cfg.MediaRoot)
+	assetResolver := media.NewPGAssetResolver(pools.Foreground, storageCache)
 	libAdmin := &pgLibraryAdmin{pool: pools.Foreground, eventBus: eventBus, mediaRoot: cfg.MediaRoot}
 	setupLock := newPGSetupLock(pools)
 
@@ -158,13 +161,13 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		WorkerRepo:        compute.NewPGWorkerRepo(pools.Foreground),
 		AssetResolver:     assetResolver,
 		LibraryTargetResolver: func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
-			return resolvePGLibraryTarget(resolveCtx, pools.Background, storageCache, libraryID)
+			return media.ResolveLibraryTarget(resolveCtx, pools.Background, storageCache, libraryID)
 		},
 		LiveBlobKeyLister: func(listCtx context.Context) (map[string]struct{}, error) {
-			return listPGLiveBlobKeys(listCtx, pools.Background)
+			return blob.ListPGLiveBlobKeys(listCtx, pools.Background)
 		},
-		ExternalSubtitleStore: &pgExternalSubtitleStore{pool: pools.Background},
-		MediaIndexStore:       &pgMediaIndexStore{pool: pools.Background},
+		ExternalSubtitleStore: media.NewPGExternalSubtitleStore(pools.Background),
+		MediaIndexStore:       media.NewPGMediaIndexStore(pools.Background),
 		AssetLibraryResolver:  assetResolver.ResolveAssetLibraryID,
 		AssetItemResolver:     assetResolver.ResolveAssetItemID,
 		LibraryAdmin:          libAdmin,
@@ -528,6 +531,46 @@ func (n *Node) Close(ctx context.Context) error {
 		n.pools.Close()
 	}
 	return errors.Join(errs...)
+}
+
+func (n *Node) startPeriodicJobs(ctx context.Context) {
+	runBlobGC := n.blobs != nil && n.liveBlobLister != nil && n.jobsRunner != nil
+	runKeySync := n.keyStore != nil
+	if !runBlobGC && !runKeySync {
+		return
+	}
+
+	bgCtx, cancel := context.WithCancel(ctx)
+	n.mu.Lock()
+	n.bgCancel = cancel
+	n.mu.Unlock()
+
+	if runBlobGC {
+		n.bgWG.Add(1)
+		go func() {
+			defer n.bgWG.Done()
+			handlers.RunPeriodicBlobGC(bgCtx, n.jobsRunner, n.blobGCInterval, n.logger, n.cfg.NodeID)
+		}()
+	}
+
+	if runKeySync {
+		n.bgWG.Add(1)
+		go func() {
+			defer n.bgWG.Done()
+			n.runKeyRingSyncLoop(bgCtx)
+		}()
+	}
+}
+
+func (n *Node) stopPeriodicJobs() {
+	n.mu.Lock()
+	cancel := n.bgCancel
+	n.bgCancel = nil
+	n.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	n.bgWG.Wait()
 }
 
 // buildInternalHandler mounts strictly the mutual-HMAC authenticated peer-to-peer

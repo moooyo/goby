@@ -24,6 +24,8 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/jobs/handlers"
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
@@ -46,7 +48,7 @@ type memEmbeddedSubtitleAndAttachmentStore struct {
 	chapters    map[int64][]probe.ChapterFacts
 }
 
-func (s *memEmbeddedSubtitleAndAttachmentStore) ReplaceExternalSubtitles(context.Context, int64, []ExternalSubtitleRecord) error {
+func (s *memEmbeddedSubtitleAndAttachmentStore) ReplaceExternalSubtitles(context.Context, int64, []media.ExternalSubtitleRecord) error {
 	return nil
 }
 
@@ -118,8 +120,8 @@ func TestClassifyChapterMarkerKind(t *testing.T) {
 		{"Chapter 01: Arrival", ""},
 	}
 	for _, tc := range cases {
-		if got := classifyChapterMarkerKind(tc.title); got != tc.want {
-			t.Fatalf("classifyChapterMarkerKind(%q) = %q, want %q", tc.title, got, tc.want)
+		if got := media.ClassifyChapterMarkerKind(tc.title); got != tc.want {
+			t.Fatalf("media.ClassifyChapterMarkerKind(%q) = %q, want %q", tc.title, got, tc.want)
 		}
 	}
 }
@@ -174,7 +176,7 @@ func TestNodeJobsFakeBGHelperProcess(t *testing.T) {
 			case helperwire.JobKindExtractSubs:
 				var buf bytes.Buffer
 				writeSub := func(idx int, codec, body string) {
-					buf.WriteByte(rustSubRecordKindSubtitle)
+					buf.WriteByte(media.RustSubRecordKindSubtitle)
 					_ = binary.Write(&buf, binary.BigEndian, uint32(idx))
 					_ = binary.Write(&buf, binary.BigEndian, uint16(len(codec)))
 					buf.WriteString(codec)
@@ -182,7 +184,7 @@ func TestNodeJobsFakeBGHelperProcess(t *testing.T) {
 					buf.WriteString(body)
 				}
 				writeAtt := func(idx int, name, mime, body string) {
-					buf.WriteByte(rustSubRecordKindAttachment)
+					buf.WriteByte(media.RustSubRecordKindAttachment)
 					_ = binary.Write(&buf, binary.BigEndian, uint32(idx))
 					_ = binary.Write(&buf, binary.BigEndian, uint16(len(name)))
 					buf.WriteString(name)
@@ -202,7 +204,7 @@ func TestNodeJobsFakeBGHelperProcess(t *testing.T) {
 				}
 			case helperwire.JobKindBuildBIF:
 				var bifBuf bytes.Buffer
-				_ = bif.Encode(&bifBuf, defaultTrickplayIntervalMS, [][]byte{
+				_ = bif.Encode(&bifBuf, media.DefaultTrickplayIntervalMS, [][]byte{
 					[]byte("\xff\xd8\xff\xe0FRAME1\xff\xd9"),
 					[]byte("\xff\xd8\xff\xe0FRAME2\xff\xd9"),
 					[]byte("\xff\xd8\xff\xe0FRAME3\xff\xd9"),
@@ -285,13 +287,13 @@ func TestSinglePassEmbeddedSubtitleAndFontExtraction(t *testing.T) {
 		},
 	}
 
-	node := &Node{
-		bgPool: bgPool,
-		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		blobs:  memBlobs,
-	}
+	subPipeline := media.NewSubtitlePipeline(media.SubtitlePipelineConfig{
+		BGPool: bgPool,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Blobs:  memBlobs,
+	})
 
-	updated, err := node.extractEmbeddedSubtitles(ctx, posix, ingest.SubtitleExtractPayload{
+	updated, err := subPipeline.ExtractEmbeddedSubtitles(ctx, posix, ingest.SubtitleExtractPayload{
 		LibraryID:             1,
 		AssetID:               42,
 		RelPath:               mkvRel,
@@ -390,7 +392,7 @@ type stubSubtitleItemResolverStore struct {
 	itemIDByAsset map[int64]int64
 }
 
-func (s *stubSubtitleItemResolverStore) ReplaceExternalSubtitles(context.Context, int64, []ExternalSubtitleRecord) error {
+func (s *stubSubtitleItemResolverStore) ReplaceExternalSubtitles(context.Context, int64, []media.ExternalSubtitleRecord) error {
 	return nil
 }
 
@@ -485,16 +487,8 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 	scanner := ingest.NewScanner(ingestRepo, q, evBus, nil, ingest.ScannerConfig{Workers: 2, BatchSize: 16})
 	metaSvc := metadata.NewService(metadata.NewMemoryRepository(), blob.NewMemoryStore(), evBus)
 
-	node := &Node{
-		cfg:        Config{NodeID: "test-node"},
-		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		blobs:      blob.NewMemoryStore(),
-		eventBus:   evBus,
-		catalog:    catSvc,
-		scanner:    scanner,
-		metadata:   metaSvc,
-		jobsRunner: runner,
-	}
+	blobs := blob.NewMemoryStore()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	subStore := &stubSubtitleItemResolverStore{
 		itemIDByAsset: map[int64]int64{99: 555},
@@ -502,7 +496,22 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 	resolver := func(_ context.Context, libID int64) (ingest.LibraryTarget, error) {
 		return ingest.LibraryTarget{LibraryID: libID, Kind: ingest.LibraryKindMovie, Backend: memBackend}, nil
 	}
-	node.registerJobHandlers(resolver, nil, subStore, nil)
+	handlers.RegisterAll(handlers.Deps{
+		NodeID:                "test-node",
+		Logger:                logger,
+		Blobs:                 blobs,
+		EventBus:              evBus,
+		Catalog:               catSvc,
+		Scanner:               scanner,
+		Metadata:              metaSvc,
+		Runner:                runner,
+		TargetResolver:        resolver,
+		ExternalSubtitleStore: subStore,
+		Subtitles: media.NewSubtitlePipeline(media.SubtitlePipelineConfig{
+			Blobs:  blobs,
+			Logger: logger,
+		}),
+	})
 
 	runCtx, cancelRunner := context.WithCancel(ctx)
 	runner.Start(runCtx)
@@ -915,7 +924,7 @@ func TestMetadataExportJobStreamsIntoBlobStoreAndUpdatesJobPayload(t *testing.T)
 	jobID, inserted, err := node.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
 		Kind:        jobs.KindMetadataExport,
 		ResourceKey: "library:7:codec:goby",
-		Payload:     MetadataExportPayload{LibraryID: libID, Codec: "goby"},
+		Payload:     handlers.MetadataExportPayload{LibraryID: libID, Codec: "goby"},
 	})
 	if err != nil || !inserted || jobID <= 0 {
 		t.Fatalf("Enqueue metadata_export: id=%d inserted=%v err=%v", jobID, inserted, err)
@@ -936,7 +945,7 @@ func TestMetadataExportJobStreamsIntoBlobStoreAndUpdatesJobPayload(t *testing.T)
 		t.Fatal("timed out waiting for metadata_export job to complete")
 	}
 
-	var resPayload MetadataExportPayload
+	var resPayload handlers.MetadataExportPayload
 	if err := json.Unmarshal(doneJob.Payload, &resPayload); err != nil {
 		t.Fatalf("unmarshal completed job payload: %v", err)
 	}
@@ -1054,7 +1063,7 @@ func TestMediaAnalysisJobGeneratesBIFAndChapterMarkers(t *testing.T) {
 	jobID, inserted, err := node.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
 		Kind:        jobs.KindMediaAnalysis,
 		ResourceKey: "asset:88",
-		Payload: MediaAnalysisPayload{
+		Payload: handlers.MediaAnalysisPayload{
 			AssetID:   88,
 			LibraryID: 1,
 			RelPath:   relPath,
@@ -1091,7 +1100,7 @@ func TestMediaAnalysisJobGeneratesBIFAndChapterMarkers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bif.Decode: %v", err)
 	}
-	if arch.IntervalMS != defaultTrickplayIntervalMS || len(arch.Frames) != 3 {
+	if arch.IntervalMS != media.DefaultTrickplayIntervalMS || len(arch.Frames) != 3 {
 		t.Fatalf("unexpected decoded BIF archive: interval=%d frames=%d", arch.IntervalMS, len(arch.Frames))
 	}
 	if !strings.Contains(string(arch.Frames[0].Data), "FRAME1") || !strings.Contains(string(arch.Frames[2].Data), "FRAME3") {

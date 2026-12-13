@@ -19,10 +19,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/probe"
-	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -108,7 +108,7 @@ func runRustProbeMockHelper() int {
 				}
 			}
 
-			var spec rustProbeSpec
+			var spec media.RustProbeSpec
 			_ = json.Unmarshal(msg.Spec, &spec)
 
 			if os.Getenv(envRustProbeMockMode) == "fallback" {
@@ -152,11 +152,11 @@ func runRustProbeMockHelper() int {
 			appendLog(fmt.Sprintf("PROBE job=%s regular=%v bytes=%d content=%s",
 				spec.JobID, isRegular, len(payload), strings.TrimSpace(string(payload))))
 
-			res := rustProbeResult{
+			res := media.RustProbeResult{
 				Container:  "mkv",
 				DurationMS: 5400_000,
 				BitrateBPS: 18_500_000,
-				Streams: []rustProbeStreamFact{
+				Streams: []media.RustProbeStreamFact{
 					{
 						StreamIndex:   0,
 						Kind:          "video",
@@ -194,7 +194,7 @@ func runRustProbeMockHelper() int {
 						IsForced:    true,
 					},
 				},
-				Chapters: []rustProbeChapterFact{
+				Chapters: []media.RustProbeChapterFact{
 					{StartMS: 0, EndMS: 120_000, Title: "Opening"},
 					{StartMS: 120_000, EndMS: 5400_000, Title: "Main Feature"},
 				},
@@ -275,7 +275,7 @@ func TestRustProbe_ZeroCopyPOSIXAndChapters(t *testing.T) {
 	t.Cleanup(func() { _ = backend.Close() })
 
 	fallback := &stubFallbackProber{}
-	prober := newRustMediaProber(pool, fallback)
+	prober := media.NewRustMediaProber(pool, fallback)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -288,8 +288,8 @@ func TestRustProbe_ZeroCopyPOSIXAndChapters(t *testing.T) {
 		t.Fatalf("fallback called %d times, want 0", fallback.calls.Load())
 	}
 
-	if facts.ProbeSource != probeSourceRust {
-		t.Errorf("ProbeSource = %q, want %q", facts.ProbeSource, probeSourceRust)
+	if facts.ProbeSource != media.ProbeSourceRust {
+		t.Errorf("ProbeSource = %q, want %q", facts.ProbeSource, media.ProbeSourceRust)
 	}
 	if facts.Container != "mkv" {
 		t.Errorf("Container = %q, want mkv", facts.Container)
@@ -360,7 +360,7 @@ func TestRustProbe_StreamingNonPOSIXBackend(t *testing.T) {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
 	}
 
-	prober := newRustMediaProber(pool, nil)
+	prober := media.NewRustMediaProber(pool, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -400,7 +400,7 @@ func TestRustProbe_FallbackWhenPoolDisabledOrNil(t *testing.T) {
 
 	// Case 1: nil pool
 	fb1 := &stubFallbackProber{facts: want}
-	pNil := newRustMediaProber(nil, fb1)
+	pNil := media.NewRustMediaProber(nil, fb1)
 	got, err := pNil.Probe(context.Background(), mem, "movies/test.avi")
 	if err != nil {
 		t.Fatalf("nil pool Probe: %v", err)
@@ -415,7 +415,7 @@ func TestRustProbe_FallbackWhenPoolDisabledOrNil(t *testing.T) {
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	fb2 := &stubFallbackProber{facts: want}
-	pDisabled := newRustMediaProber(disabledPool, fb2)
+	pDisabled := media.NewRustMediaProber(disabledPool, fb2)
 	chapters, err := pDisabled.ProbeChapters(context.Background(), mem, "movies/test.avi")
 	if err != nil {
 		t.Fatalf("disabled pool ProbeChapters: %v", err)
@@ -425,7 +425,7 @@ func TestRustProbe_FallbackWhenPoolDisabledOrNil(t *testing.T) {
 	}
 
 	// Case 3: nil pool with nil fallback returns ErrFallbackRequired
-	pNoFallback := newRustMediaProber(nil, nil)
+	pNoFallback := media.NewRustMediaProber(nil, nil)
 	_, err = pNoFallback.Probe(context.Background(), mem, "movies/test.avi")
 	if !errors.Is(err, gpupool.ErrFallbackRequired) {
 		t.Fatalf("expected ErrFallbackRequired, got %v", err)
@@ -457,7 +457,7 @@ func TestRustProbe_FallbackOnHelperDeclined(t *testing.T) {
 		},
 	}
 
-	prober := newRustMediaProber(pool, fb)
+	prober := media.NewRustMediaProber(pool, fb)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -617,16 +617,15 @@ func TestOnDemandProbeSingleflightAndCorruptFailure(t *testing.T) {
 	}}
 
 	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), store)
-	node := &Node{
-		catalog:     catSvc,
-		mediaProber: prober,
-		probeRepo:   store,
-		probeFlight: singleflight.New[int64, probeFlightResult](5 * time.Second),
-		targetResolver: func(_ context.Context, libID int64) (ingest.LibraryTarget, error) {
+	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
+		Catalog:   catSvc,
+		Prober:    prober,
+		ProbeRepo: store,
+		TargetResolver: func(_ context.Context, libID int64) (ingest.LibraryTarget, error) {
 			return ingest.LibraryTarget{LibraryID: libID, Kind: ingest.LibraryKindMovie, Backend: mem}, nil
 		},
-	}
-	catSvc.SetOnDemandProber(node.onDemandProbeItem)
+	})
+	catSvc.SetOnDemandProber(analyzer.OnDemandProbeItem)
 
 	access := catalog.UserAccess{UserID: 1, AllLibraries: true}
 

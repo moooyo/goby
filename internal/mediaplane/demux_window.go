@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
-	"path"
 	"strings"
 
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -187,29 +187,11 @@ func (s *Service) getOrEnsureTranscodedSegment(
 }
 
 func isMKVContainer(container, relPath string) bool {
-	key := strings.ToLower(strings.TrimSpace(container))
-	if key == "" {
-		key = strings.TrimPrefix(strings.ToLower(path.Ext(relPath)), ".")
-	}
-	switch key {
-	case "mkv", "matroska", "webm":
-		return true
-	default:
-		return false
-	}
+	return media.IsMKVContainer(container, relPath)
 }
 
 func isCMAFIndexableContainer(container, relPath string) bool {
-	key := strings.ToLower(strings.TrimSpace(container))
-	if key == "" {
-		key = strings.TrimPrefix(strings.ToLower(path.Ext(relPath)), ".")
-	}
-	switch key {
-	case "mp4", "m4v", "mov", "mkv", "matroska", "webm":
-		return true
-	default:
-		return false
-	}
+	return media.IsCMAFIndexableContainer(container, relPath)
 }
 
 func findAudioTrackPos(idx *cmaf.MultiAudioIndex, containerTrackIdx int) int {

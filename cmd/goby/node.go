@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,13 +24,14 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/jobs/handlers"
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
-	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -43,37 +43,9 @@ import (
 	"github.com/moooyo/goby/internal/platform/s3client"
 	"github.com/moooyo/goby/internal/platform/search"
 	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/platform/storage"
 	"github.com/moooyo/goby/internal/webui"
 )
-
-// LibraryTargetResolver resolves a library ID into its read-only ingest scan target.
-type LibraryTargetResolver func(ctx context.Context, libraryID int64) (ingest.LibraryTarget, error)
-
-// LiveBlobKeyLister returns the set of all currently referenced SHA-256 blob keys
-// for Mark-and-Sweep garbage collection.
-type LiveBlobKeyLister func(ctx context.Context) (map[string]struct{}, error)
-
-// ExternalSubtitleRecord describes one sidecar subtitle file ingested into
-// blob.Store and registered on a media asset.
-type ExternalSubtitleRecord struct {
-	Codec     string
-	Language  string
-	Title     string
-	IsDefault bool
-	IsForced  bool
-	BlobKey   string
-}
-
-// ExternalSubtitleStore persists external sidecar subtitle streams for an asset.
-type ExternalSubtitleStore interface {
-	ReplaceExternalSubtitles(ctx context.Context, assetID int64, subs []ExternalSubtitleRecord) error
-}
-
-// EmbeddedSubtitleStore optionally updates extracted blob keys on embedded
-// text subtitle streams so players can serve them without burn-in.
-type EmbeddedSubtitleStore interface {
-	SetEmbeddedSubtitleBlob(ctx context.Context, assetID int64, streamIndex int, blobKey string) error
-}
 
 // Dependencies supplies clean-room substrates for constructing a homogeneous Node.
 // NewPGNode wires production PostgreSQL 17 substrates; tests construct Dependencies
@@ -105,17 +77,17 @@ type Dependencies struct {
 	IngestRepo        ingest.Repository
 	JobQueue          jobs.Queue
 	WorkerRepo        compute.WorkerRepository
-	AssetResolver     mediaplane.AssetResolver
+	AssetResolver     media.AssetResolver
 
 	TranscodeRunner       compute.BackendRunner
 	LocalHardware         *ffmpeg.HardwareMatrix
 	SchedulerConfig       compute.SchedulerConfig
 	Prober                ingest.Prober
-	LibraryTargetResolver LibraryTargetResolver
-	LiveBlobKeyLister     LiveBlobKeyLister
-	ExternalSubtitleStore ExternalSubtitleStore
-	MediaIndexStore       MediaIndexStore
-	MediaIndexBuilder     mediaplane.MediaIndexBuilder
+	LibraryTargetResolver media.LibraryTargetResolver
+	LiveBlobKeyLister     media.LiveBlobKeyLister
+	ExternalSubtitleStore media.ExternalSubtitleStore
+	MediaIndexStore       media.MediaIndexStore
+	MediaIndexBuilder     media.MediaIndexBuilder
 	AssetLibraryResolver  func(ctx context.Context, assetID int64) (int64, bool)
 	AssetItemResolver     func(ctx context.Context, assetID int64) (int64, bool)
 	LibraryAdmin          adminapi.LibraryAdmin
@@ -138,7 +110,7 @@ type Node struct {
 	ownsPools    bool
 	eventBus     bus.Bus
 	ownsBus      bool
-	ownedStorage *pgStorageCache
+	ownedStorage *storage.ConfinedCache
 
 	blobs            blob.Store
 	segments         segcache.Store
@@ -156,7 +128,7 @@ type Node struct {
 	warmPool         *gpupool.Pool
 	audioPool        *gpupool.Pool
 	bgPool           *gpupool.Pool
-	indexBuilder     mediaplane.MediaIndexBuilder
+	indexBuilder     media.MediaIndexBuilder
 	searchClient     *search.Client
 	searchSyncer     *catalog.SearchSyncer
 	searchRestarts   *atomic.Int64
@@ -166,15 +138,13 @@ type Node struct {
 	playstate        *playstate.Service
 	metadata         *metadata.Service
 	scanner          *ingest.Scanner
-	mediaProber      ingest.Prober
-	probeRepo        ingest.AssetProbeRepository
-	targetResolver   LibraryTargetResolver
-	probeFlight      *singleflight.Group[int64, probeFlightResult]
+	analyzer         *media.Analyzer
+	subtitles        *media.SubtitlePipeline
 	jobQueue         jobs.Queue
 	jobsRunner       *jobs.Runner
 	workers          *compute.WorkerRegistry
 	scheduler        *compute.Scheduler
-	assetResolver    mediaplane.AssetResolver
+	assetResolver    media.AssetResolver
 	mediaPlane       *mediaplane.Service
 
 	busEpochResets atomic.Int64
@@ -187,7 +157,7 @@ type Node struct {
 	internalHandler http.Handler
 
 	unsubCatalog   func()
-	liveBlobLister LiveBlobKeyLister
+	liveBlobLister media.LiveBlobKeyLister
 	blobGCInterval time.Duration
 
 	mu          sync.Mutex
@@ -710,7 +680,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	mediaProber := deps.Prober
 	if bgPool != nil {
-		mediaProber = newRustMediaProber(bgPool, mediaProber)
+		mediaProber = media.NewRustMediaProber(bgPool, mediaProber)
 	}
 	probeRepo, _ := deps.IngestRepo.(ingest.AssetProbeRepository)
 	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, eventBus, mediaProber, ingest.ScannerConfig{})
@@ -729,32 +699,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Blobs:          blobs,
 		Transcoder:     transcodeAdapter,
 		GridDurationMS: cfg.TranscodeGridMS,
-		OnIndexMiss: func(missCtx context.Context, asset mediaplane.AssetMeta) {
-			if asset.AssetID <= 0 {
-				return
-			}
-			enqCtx, cancel := context.WithTimeout(missCtx, 5*time.Second)
-			defer cancel()
-			_, _, enqErr := jobsRunner.Enqueue(enqCtx, jobs.EnqueueRequest{
-				Kind:        jobs.KindBuildMediaIndex,
-				ResourceKey: fmt.Sprintf("asset:%d", asset.AssetID),
-				Priority:    130,
-				Payload: ingest.BuildMediaIndexPayload{
-					LibraryID:     asset.LibraryID,
-					AssetID:       asset.AssetID,
-					RelPath:       asset.RelPath,
-					MediaRevision: asset.MediaRevision,
-				},
-			})
-			if enqErr != nil && !errors.Is(enqErr, context.Canceled) {
-				logger.Warn("enqueue build_media_index on miss failed",
-					"node_id", cfg.NodeID,
-					"asset_id", asset.AssetID,
-					"err", enqErr,
-				)
-			}
-		},
-		Now: nowFn,
+		OnIndexMiss:    handlers.OnIndexMiss(jobsRunner, logger, cfg.NodeID),
+		Now:            nowFn,
 	})
 	if err != nil {
 		_ = scheduler.Close()
@@ -771,64 +717,15 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	if bgPool != nil {
 		mediaPlaneSvc.SetExternalResizer(func(rctx context.Context, src []byte, width, height, quality int, format string) ([]byte, string, error) {
-			if !bgPool.Enabled() {
-				return nil, "", gpupool.ErrFallbackRequired
-			}
-			var out bytes.Buffer
-			_, rerr := bgPool.RunJobWithFDs(rctx, helperwire.JobKindResizeImage, map[string]any{
-				"job_id":        "img-resize",
-				"target_width":  width,
-				"target_height": height,
-				"quality":       quality,
-				"output_format": format,
-			}, nil, bytes.NewReader(src), true, func(r io.Reader) (bool, error) {
-				_, cerr := io.Copy(&out, r)
-				return false, cerr
-			})
-			if rerr != nil {
-				return nil, "", rerr
-			}
-			ct := "image/jpeg"
-			switch strings.ToLower(strings.TrimSpace(format)) {
-			case "webp":
-				ct = "image/webp"
-			case "png":
-				ct = "image/png"
-			}
-			return out.Bytes(), ct, nil
+			return media.ResizeImage(rctx, bgPool, src, width, height, quality, format)
 		})
 		mediaPlaneSvc.SetExternalFontSubsetter(func(rctx context.Context, src []byte, faceIndex uint32, codepoints []uint32, outputFormat string) ([]byte, string, error) {
-			if !bgPool.Enabled() {
-				return nil, "", gpupool.ErrFallbackRequired
-			}
-			var out bytes.Buffer
-			rawRes, rerr := bgPool.RunJobWithFDs(rctx, helperwire.JobKindSubsetFont, map[string]any{
-				"job_id":        "font-subset",
-				"face_index":    faceIndex,
-				"codepoints":    codepoints,
-				"output_format": outputFormat,
-			}, nil, bytes.NewReader(src), true, func(r io.Reader) (bool, error) {
-				_, cerr := io.Copy(&out, r)
-				return false, cerr
-			})
-			if rerr != nil {
-				return nil, "", rerr
-			}
-			ct := ""
-			if len(rawRes) > 0 {
-				var meta struct {
-					ContentType string `json:"content_type"`
-				}
-				if json.Unmarshal(rawRes, &meta) == nil {
-					ct = meta.ContentType
-				}
-			}
-			return out.Bytes(), ct, nil
+			return media.SubsetFont(rctx, bgPool, src, faceIndex, codepoints, outputFormat)
 		})
 	}
 	indexBuilder := deps.MediaIndexBuilder
 	if indexBuilder == nil && bgPool != nil {
-		indexBuilder = &rustMediaIndexBuilder{pool: bgPool}
+		indexBuilder = media.NewRustMediaIndexBuilder(bgPool)
 	}
 	if indexBuilder != nil {
 		mediaPlaneSvc.SetMediaIndexBuilder(indexBuilder)
@@ -998,14 +895,51 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		newTrustedProxyIPResolver(cfg.TrustedProxies),
 	)
 
+	var (
+		pgMediaStore    *media.PGMediaStore
+		attStore        media.MediaAttachmentStore
+		markerStore     media.MediaMarkerStore
+		autoMarkerStore media.AutoMarkerStore
+		itemIDResolver  media.AssetItemIDResolver
+	)
+	if deps.Pools != nil && deps.Pools.Background != nil {
+		pgMediaStore = media.NewPGMediaStore(deps.Pools.Background)
+		attStore = pgMediaStore
+		markerStore = pgMediaStore
+		autoMarkerStore = pgMediaStore
+		itemIDResolver = pgMediaStore
+	}
+
+	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
+		Logger:          logger,
+		Blobs:           blobs,
+		BGPool:          bgPool,
+		Prober:          mediaProber,
+		ProbeRepo:       probeRepo,
+		TargetResolver:  deps.LibraryTargetResolver,
+		AssetResolver:   deps.AssetResolver,
+		Catalog:         catalogSvc,
+		EventBus:        eventBus,
+		JobsRunner:      jobsRunner,
+		AttachmentStore: attStore,
+		MarkerStore:     markerStore,
+		AutoMarkerStore: autoMarkerStore,
+	})
+	subPipeline := media.NewSubtitlePipeline(media.SubtitlePipelineConfig{
+		Blobs:           blobs,
+		BGPool:          bgPool,
+		AttachmentStore: attStore,
+		Logger:          logger,
+	})
+
 	n := &Node{
-		cfg:             cfg,
-		logger:          logger,
-		now:             nowFn,
-		pools:           deps.Pools,
-		eventBus:        eventBus,
-		ownsBus:         ownsBus,
-		blobs:           blobs,
+		cfg:              cfg,
+		logger:           logger,
+		now:              nowFn,
+		pools:            deps.Pools,
+		eventBus:         eventBus,
+		ownsBus:          ownsBus,
+		blobs:            blobs,
 		segments:         segments,
 		peerStore:        peerStore,
 		ownedTieredStore: ownedTieredStore,
@@ -1021,38 +955,36 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		warmPool:         warmPool,
 		audioPool:        audioPool,
 		bgPool:           bgPool,
-		indexBuilder:    indexBuilder,
-		searchClient:    searchClient,
-		searchSyncer:    searchSyncer,
-		searchRestarts:  searchRestarts,
-		identity:        identitySvc,
-		catalog:         catalogSvc,
-		collections:     collectionsSvc,
-		playstate:       playstateSvc,
-		metadata:        metadataSvc,
-		scanner:         scanner,
-		mediaProber:     mediaProber,
-		probeRepo:       probeRepo,
-		targetResolver:  deps.LibraryTargetResolver,
-		probeFlight:     singleflight.New[int64, probeFlightResult](defaultRustProbeLimit),
-		jobQueue:        jobQueue,
-		jobsRunner:      jobsRunner,
-		workers:         workers,
-		scheduler:       scheduler,
-		assetResolver:   deps.AssetResolver,
-		mediaPlane:      mediaPlaneSvc,
-		apiV1:           apiV1Handler,
-		adminAPI:        adminAPIHandler,
-		embyAdapter:     embyAdapter,
-		primaryHandler:  primaryHandler,
-		internalHandler: internalHandler,
-		liveBlobLister:  deps.LiveBlobKeyLister,
-		blobGCInterval:  deps.BlobGCInterval,
+		indexBuilder:     indexBuilder,
+		searchClient:     searchClient,
+		searchSyncer:     searchSyncer,
+		searchRestarts:   searchRestarts,
+		identity:         identitySvc,
+		catalog:          catalogSvc,
+		collections:      collectionsSvc,
+		playstate:        playstateSvc,
+		metadata:         metadataSvc,
+		scanner:          scanner,
+		analyzer:         analyzer,
+		subtitles:        subPipeline,
+		jobQueue:         jobQueue,
+		jobsRunner:       jobsRunner,
+		workers:          workers,
+		scheduler:        scheduler,
+		assetResolver:    deps.AssetResolver,
+		mediaPlane:       mediaPlaneSvc,
+		apiV1:            apiV1Handler,
+		adminAPI:         adminAPIHandler,
+		embyAdapter:      embyAdapter,
+		primaryHandler:   primaryHandler,
+		internalHandler:  internalHandler,
+		liveBlobLister:   deps.LiveBlobKeyLister,
+		blobGCInterval:   deps.BlobGCInterval,
 	}
 	rotatorAdapter.node = n
 	adminAPIHandler.SetExtendedOpsMetrics(newExtendedOpsMetricsAdapter(n))
 	if mediaProber != nil && probeRepo != nil {
-		catalogSvc.SetOnDemandProber(n.onDemandProbeItem)
+		catalogSvc.SetOnDemandProber(analyzer.OnDemandProbeItem)
 	}
 
 	// Subscribe bus.TopicCatalogDelta -> incremental catalog.Service.RefreshItems (or RefreshLibrary fallback)
@@ -1185,7 +1117,28 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	// Register homogeneous background job handlers.
-	n.registerJobHandlers(deps.LibraryTargetResolver, deps.LiveBlobKeyLister, deps.ExternalSubtitleStore, deps.MediaIndexStore)
+	handlers.RegisterAll(handlers.Deps{
+		NodeID:                cfg.NodeID,
+		Logger:                logger,
+		Now:                   nowFn,
+		TMDBAPIKey:            cfg.TMDBAPIKey,
+		TMDBLanguage:          cfg.TMDBLanguage,
+		Runner:                jobsRunner,
+		Scanner:               scanner,
+		Catalog:               catalogSvc,
+		Metadata:              metadataSvc,
+		Blobs:                 blobs,
+		EventBus:              eventBus,
+		AssetResolver:         deps.AssetResolver,
+		IndexBuilder:          indexBuilder,
+		TargetResolver:        deps.LibraryTargetResolver,
+		LiveBlobLister:        deps.LiveBlobKeyLister,
+		ExternalSubtitleStore: deps.ExternalSubtitleStore,
+		MediaIndexStore:       deps.MediaIndexStore,
+		AssetItemIDResolver:   itemIDResolver,
+		Analyzer:              analyzer,
+		Subtitles:             subPipeline,
+	})
 
 	return n, nil
 }

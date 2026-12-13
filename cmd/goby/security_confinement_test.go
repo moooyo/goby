@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -72,7 +73,7 @@ func TestResolveStorageDirConfinement(t *testing.T) {
 	}
 	for _, tc := range validCases {
 		t.Run("accept/"+tc.name, func(t *testing.T) {
-			got, err := resolveStorageDir(mediaRoot, tc.uri)
+			got, err := storage.ResolveStorageDir(mediaRoot, tc.uri)
 			if err != nil {
 				t.Fatalf("resolveStorageDir(%q, %q) unexpected error: %v", mediaRoot, tc.uri, err)
 			}
@@ -101,7 +102,7 @@ func TestResolveStorageDirConfinement(t *testing.T) {
 	}
 	for _, tc := range rejectCases {
 		t.Run("reject/"+tc.name, func(t *testing.T) {
-			got, err := resolveStorageDir(mediaRoot, tc.uri)
+			got, err := storage.ResolveStorageDir(mediaRoot, tc.uri)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("resolveStorageDir(%q, %q) = (%q, %v), want error %v", mediaRoot, tc.uri, got, err, tc.wantErr)
 			}
@@ -172,7 +173,7 @@ func TestResolvePOSIXInputPathConfinement(t *testing.T) {
 	}
 
 	// rustMediaProber must reject escaping symlinks before opening or sending fds to the helper.
-	prober := newRustMediaProber(nil, nil)
+	prober := media.NewRustMediaProber(nil, nil)
 	if _, err := prober.Probe(context.Background(), posix, "escape.mkv"); !errors.Is(err, storage.ErrOutsideRoot) {
 		t.Fatalf("Probe(escape.mkv) err = %v, want ErrOutsideRoot", err)
 	}

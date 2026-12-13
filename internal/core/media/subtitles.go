@@ -1,26 +1,58 @@
-package main
+package media
 
 import (
 	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
+	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-func (n *Node) ingestSidecarSubtitles(
+// SubtitlePipelineConfig configures a SubtitlePipeline.
+type SubtitlePipelineConfig struct {
+	Blobs           blob.Store
+	BGPool          *gpupool.Pool
+	AttachmentStore MediaAttachmentStore
+	Logger          *slog.Logger
+}
+
+// SubtitlePipeline ingests external sidecar subtitles and extracts embedded
+// subtitle tracks and ASS font attachments via the resident Rust helper pool.
+type SubtitlePipeline struct {
+	blobs           blob.Store
+	bgPool          *gpupool.Pool
+	attachmentStore MediaAttachmentStore
+	logger          *slog.Logger
+}
+
+// NewSubtitlePipeline constructs a SubtitlePipeline.
+func NewSubtitlePipeline(cfg SubtitlePipelineConfig) *SubtitlePipeline {
+	return &SubtitlePipeline{
+		blobs:           cfg.Blobs,
+		bgPool:          cfg.BGPool,
+		attachmentStore: cfg.AttachmentStore,
+		logger:          cfg.Logger,
+	}
+}
+
+// IngestSidecarSubtitles reads sidecar subtitle files from backend, stores
+// them in BlobStore, and replaces the asset's external subtitle stream records.
+func (p *SubtitlePipeline) IngestSidecarSubtitles(
 	ctx context.Context,
 	backend storage.Backend,
 	payload ingest.SubtitleExtractPayload,
 	subStore ExternalSubtitleStore,
 	maxSubtitleBytes int,
 ) (bool, error) {
-	if len(payload.SidecarSubtitles) == 0 || subStore == nil {
+	if p == nil || p.blobs == nil || len(payload.SidecarSubtitles) == 0 || subStore == nil {
 		return false, nil
 	}
 	records := make([]ExternalSubtitleRecord, 0, len(payload.SidecarSubtitles))
@@ -34,7 +66,7 @@ func (n *Node) ingestSidecarSubtitles(
 		if readErr != nil || len(raw) == 0 || len(raw) > maxSubtitleBytes {
 			continue
 		}
-		key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(raw))
+		key, _, putErr := p.blobs.Put(ctx, bytes.NewReader(raw))
 		if putErr != nil {
 			return false, fmt.Errorf("jobs: store sidecar subtitle %q: %w", subRelPath, putErr)
 		}
@@ -54,14 +86,16 @@ func (n *Node) ingestSidecarSubtitles(
 	return true, nil
 }
 
-func (n *Node) extractEmbeddedSubtitles(
+// ExtractEmbeddedSubtitles extracts embedded subtitle tracks and font
+// attachments via the resident Rust background pool and persists them.
+func (p *SubtitlePipeline) ExtractEmbeddedSubtitles(
 	ctx context.Context,
 	backend storage.Backend,
 	payload ingest.SubtitleExtractPayload,
 	subStore ExternalSubtitleStore,
 	maxSubtitleBytes int,
 ) (bool, error) {
-	if len(payload.EmbeddedStreamIndices) == 0 || payload.RelPath == "" || backend == nil {
+	if p == nil || p.blobs == nil || len(payload.EmbeddedStreamIndices) == 0 || payload.RelPath == "" || backend == nil {
 		return false, nil
 	}
 	embStore, ok := subStore.(EmbeddedSubtitleStore)
@@ -69,19 +103,19 @@ func (n *Node) extractEmbeddedSubtitles(
 		return false, nil
 	}
 
-	if n.bgPool == nil || !n.bgPool.Enabled() {
-		if n.logger != nil {
-			n.logger.Warn("embedded subtitle extraction skipped: resident Rust media engine pool is not configured",
+	if p.bgPool == nil || !p.bgPool.Enabled() {
+		if p.logger != nil {
+			p.logger.Warn("embedded subtitle extraction skipped: resident Rust media engine pool is not configured",
 				"asset_id", payload.AssetID,
 				"rel_path", payload.RelPath,
 			)
 		}
 		return false, nil
 	}
-	rustSubs, rustFonts, rustErr := runRustSubtitleExtract(ctx, n.bgPool, backend, payload.RelPath, payload.EmbeddedStreamIndices, true)
+	rustSubs, rustFonts, rustErr := RunExtractSubtitles(ctx, p.bgPool, backend, payload.RelPath, payload.EmbeddedStreamIndices, true)
 	if rustErr != nil {
-		if n.logger != nil {
-			n.logger.Warn("rust embedded subtitle extraction failed",
+		if p.logger != nil {
+			p.logger.Warn("rust embedded subtitle extraction failed",
 				"asset_id", payload.AssetID,
 				"rel_path", payload.RelPath,
 				"err", rustErr,
@@ -106,7 +140,7 @@ func (n *Node) extractEmbeddedSubtitles(
 				storedCodec = "webvtt"
 			}
 		}
-		key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(storedData))
+		key, _, putErr := p.blobs.Put(ctx, bytes.NewReader(storedData))
 		if putErr != nil {
 			return false, fmt.Errorf("jobs: store rust-extracted subtitle %s#%d: %w", payload.RelPath, sub.StreamIndex, putErr)
 		}
@@ -125,7 +159,7 @@ func (n *Node) extractEmbeddedSubtitles(
 			if len(f.Data) == 0 || strings.TrimSpace(f.Filename) == "" {
 				continue
 			}
-			key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(f.Data))
+			key, _, putErr := p.blobs.Put(ctx, bytes.NewReader(f.Data))
 			if putErr != nil {
 				return false, fmt.Errorf("jobs: store rust-extracted font %s: %w", f.Filename, putErr)
 			}
@@ -141,7 +175,7 @@ func (n *Node) extractEmbeddedSubtitles(
 			})
 		}
 		if len(atts) > 0 {
-			if err := n.upsertMediaAttachments(ctx, payload.AssetID, atts, subStore); err != nil {
+			if err := p.UpsertMediaAttachments(ctx, payload.AssetID, atts, subStore); err != nil {
 				return false, err
 			}
 			updated = true
@@ -150,7 +184,9 @@ func (n *Node) extractEmbeddedSubtitles(
 	return updated, nil
 }
 
-func (n *Node) upsertMediaAttachments(
+// UpsertMediaAttachments persists asset attachments via subStore when it
+// implements MediaAttachmentStore, falling back to the pipeline's AttachmentStore.
+func (p *SubtitlePipeline) UpsertMediaAttachments(
 	ctx context.Context,
 	assetID int64,
 	attachments []catalog.MediaAttachment,
@@ -162,46 +198,8 @@ func (n *Node) upsertMediaAttachments(
 	if attStore, ok := subStore.(MediaAttachmentStore); ok {
 		return attStore.UpsertMediaAttachments(ctx, assetID, attachments)
 	}
-	if n.pools == nil || n.pools.Background == nil {
-		return nil
+	if p != nil && p.attachmentStore != nil {
+		return p.attachmentStore.UpsertMediaAttachments(ctx, assetID, attachments)
 	}
-	tx, err := n.pools.Background.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	for _, att := range attachments {
-		if strings.TrimSpace(att.Filename) == "" || strings.TrimSpace(att.BlobKey) == "" {
-			continue
-		}
-		mimeType := strings.TrimSpace(att.MimeType)
-		if mimeType == "" {
-			mimeType = "application/octet-stream"
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO media_attachments (asset_id, filename, mime_type, blob_key)
-			VALUES ($1, $2, $3, $4)
-			ON CONFLICT (asset_id, filename) DO UPDATE
-			SET mime_type = EXCLUDED.mime_type,
-			    blob_key  = EXCLUDED.blob_key
-		`, assetID, att.Filename, mimeType, att.BlobKey); err != nil {
-			return fmt.Errorf("jobs: upsert media_attachment %q: %w", att.Filename, err)
-		}
-	}
-	return tx.Commit(ctx)
-}
-
-type boundedFileWriter struct {
-	w       io.Writer
-	limit   int64
-	written int64
-}
-
-func (b *boundedFileWriter) Write(p []byte) (int, error) {
-	if b.limit > 0 && b.written+int64(len(p)) > b.limit {
-		return 0, fmt.Errorf("metadata export exceeds %d byte limit", b.limit)
-	}
-	n, err := b.w.Write(p)
-	b.written += int64(n)
-	return n, err
+	return nil
 }

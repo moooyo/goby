@@ -1,4 +1,4 @@
-package main
+package media
 
 import (
 	"bytes"
@@ -18,42 +18,43 @@ import (
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/probe"
-	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const (
-	rustSubRecordKindSubtitle   byte = 1
-	rustSubRecordKindAttachment byte = 2
+	RustSubRecordKindSubtitle   byte = 1
+	RustSubRecordKindAttachment byte = 2
 
+	MaxAttachmentBytes         = 32 << 20  // 32 MiB per embedded font attachment
 	maxRustSubtitleStreamBytes = 32 << 20  // 32 MiB per extracted subtitle stream (supports full Blu-ray PGS)
 	maxRustSubExtractTotal     = 128 << 20 // 128 MiB total across all records in one job
 
-	defaultRustBIFIntervalMS int64 = 10_000
-	defaultRustBIFWidth            = 320
-	defaultRustBIFMaxFrames        = 720
+	DefaultRustBIFIntervalMS int64 = 10_000
+	DefaultRustBIFWidth            = 320
+	DefaultRustBIFMaxFrames        = 720
 )
 
 var rustMediaJobSeq atomic.Uint64
 
-// rustExtractedSub holds one complete text subtitle stream emitted by the
-// Rust background helper's extract_subs job.
-type rustExtractedSub struct {
+// ExtractedSub holds one complete subtitle stream emitted by the Rust
+// background helper's extract_subs job.
+type ExtractedSub struct {
 	StreamIndex int
 	Codec       string
 	Data        []byte
 }
 
-// rustExtractedFont holds one embedded font/attachment payload emitted by the
+// ExtractedFont holds one embedded font/attachment payload emitted by the
 // Rust background helper's extract_subs job.
-type rustExtractedFont struct {
+type ExtractedFont struct {
 	StreamIndex int
 	Filename    string
 	MimeType    string
 	Data        []byte
 }
 
-type rustExtractSubsSpec struct {
+// RustExtractSubsSpec mirrors cmd/goby-gpu-helper/src/extract_subs.rs ExtractSubsSpec.
+type RustExtractSubsSpec struct {
 	JobID              string `json:"job_id"`
 	InputURL           string `json:"input_url,omitempty"`
 	InputFormat        string `json:"input_format,omitempty"`
@@ -61,7 +62,8 @@ type rustExtractSubsSpec struct {
 	ExtractAttachments bool   `json:"extract_attachments"`
 }
 
-type rustBuildBIFSpec struct {
+// RustBuildBIFSpec mirrors cmd/goby-gpu-helper/src/bif.rs BuildBIFSpec.
+type RustBuildBIFSpec struct {
 	JobID       string `json:"job_id"`
 	InputURL    string `json:"input_url,omitempty"`
 	InputFormat string `json:"input_format,omitempty"`
@@ -70,13 +72,64 @@ type rustBuildBIFSpec struct {
 	MaxFrames   int    `json:"max_frames"`
 }
 
-// parseRustExtractedSubStream decodes the binary record stream produced by
+// RustDetectMarkersSpec mirrors cmd/goby-gpu-helper/src/markers.rs DetectMarkersSpec.
+type RustDetectMarkersSpec struct {
+	JobID              string  `json:"job_id"`
+	InputURL           string  `json:"input_url,omitempty"`
+	InputFormat        string  `json:"input_format,omitempty"`
+	DurationMS         int64   `json:"duration_ms,omitempty"`
+	MinMediaDurationMS int64   `json:"min_media_duration_ms,omitempty"`
+	IntroMaxMS         int64   `json:"intro_max_ms,omitempty"`
+	BlackLumaThreshold float32 `json:"black_luma_threshold,omitempty"`
+}
+
+// DetectedMarker describes an intro or credits marker returned by detect_markers.
+type DetectedMarker struct {
+	Kind       string  `json:"kind"`
+	StartMS    int64   `json:"start_ms"`
+	EndMS      int64   `json:"end_ms"`
+	Title      string  `json:"title"`
+	Confidence float32 `json:"confidence"`
+}
+
+// RustDetectMarkersOutput mirrors cmd/goby-gpu-helper/src/markers.rs DetectMarkersOutput.
+type RustDetectMarkersOutput struct {
+	Markers       []DetectedMarker `json:"markers"`
+	FramesScanned int              `json:"frames_scanned"`
+	DurationMS    int64            `json:"duration_ms"`
+}
+
+// RustBuildIndexSpec mirrors cmd/goby-gpu-helper/src/build_index.rs BuildIndexSpec.
+type RustBuildIndexSpec struct {
+	JobID             string `json:"job_id"`
+	InputURL          string `json:"input_url,omitempty"`
+	SourceMtimeNS     int64  `json:"source_mtime_ns"`
+	VideoTrackIdx     int    `json:"video_track_idx"`
+	AudioTrackIdxs    []int  `json:"audio_track_idxs,omitempty"`
+	FallbackAutoAudio bool   `json:"fallback_auto_audio"`
+	IncludeProbe      bool   `json:"include_probe,omitempty"`
+}
+
+// RustBuildIndexOutput mirrors cmd/goby-gpu-helper/src/build_index.rs BuildIndexOutput.
+type RustBuildIndexOutput struct {
+	Container              string          `json:"container"`
+	DurationMS             int64           `json:"duration_ms"`
+	VideoTrackIdx          int             `json:"video_track_idx"`
+	AudioTrackCount        int             `json:"audio_track_count"`
+	SubtitleTrackCount     int             `json:"subtitle_track_count"`
+	KeyframeCount          int             `json:"keyframe_count"`
+	BlobBytes              int             `json:"blob_bytes"`
+	Probe                  json.RawMessage `json:"probe,omitempty"`
+	IndexUnsupportedReason string          `json:"index_unsupported_reason,omitempty"`
+}
+
+// ParseExtractedSubStream decodes the binary record stream produced by
 // cmd/goby-gpu-helper/src/extract_subs.rs:
 //   - record_kind == 1 (subtitle):
 //     [1B kind=1][4B BE stream_index (i32)][2B BE codec_len][codec_utf8][4B BE data_len][raw_bytes]
 //   - record_kind == 2 (attachment):
 //     [1B kind=2][4B BE stream_index (i32)][2B BE filename_len][filename_utf8][2B BE mime_len][mime_utf8][4B BE data_len][raw_bytes]
-func parseRustExtractedSubStream(r io.Reader) (subs []rustExtractedSub, fonts []rustExtractedFont, err error) {
+func ParseExtractedSubStream(r io.Reader) (subs []ExtractedSub, fonts []ExtractedFont, err error) {
 	if r == nil {
 		return nil, nil, errors.New("rust_media_jobs: nil subtitle stream reader")
 	}
@@ -138,7 +191,7 @@ func parseRustExtractedSubStream(r io.Reader) (subs []rustExtractedSub, fonts []
 		streamIdx := int(int32(binary.BigEndian.Uint32(u32Buf[:])))
 
 		switch kindBuf[0] {
-		case rustSubRecordKindSubtitle:
+		case RustSubRecordKindSubtitle:
 			codec, err := readString("subtitle codec")
 			if err != nil {
 				return nil, nil, err
@@ -147,12 +200,12 @@ func parseRustExtractedSubStream(r io.Reader) (subs []rustExtractedSub, fonts []
 			if err != nil {
 				return nil, nil, err
 			}
-			subs = append(subs, rustExtractedSub{
+			subs = append(subs, ExtractedSub{
 				StreamIndex: streamIdx,
 				Codec:       codec,
 				Data:        data,
 			})
-		case rustSubRecordKindAttachment:
+		case RustSubRecordKindAttachment:
 			filename, err := readString("attachment filename")
 			if err != nil {
 				return nil, nil, err
@@ -161,11 +214,11 @@ func parseRustExtractedSubStream(r io.Reader) (subs []rustExtractedSub, fonts []
 			if err != nil {
 				return nil, nil, err
 			}
-			data, err := readData("attachment payload", maxAttachmentBytes)
+			data, err := readData("attachment payload", MaxAttachmentBytes)
 			if err != nil {
 				return nil, nil, err
 			}
-			fonts = append(fonts, rustExtractedFont{
+			fonts = append(fonts, ExtractedFont{
 				StreamIndex: streamIdx,
 				Filename:    filename,
 				MimeType:    mimeType,
@@ -192,7 +245,7 @@ func openRustMediaJobInput(
 		return nil, nil, nil, errors.New("rust_media_jobs: empty relPath")
 	}
 
-	if posixPath, perr := resolvePOSIXInputPath(backend, relPath); perr == nil && posixPath != "" {
+	if posixPath, perr := storage.ResolvePOSIXPath(backend, relPath); perr == nil && posixPath != "" {
 		if f, oerr := os.Open(posixPath); oerr == nil {
 			return f, nil, func() { _ = f.Close() }, nil
 		}
@@ -214,16 +267,16 @@ func openRustMediaJobInput(
 	return nil, rc, func() { _ = rc.Close() }, nil
 }
 
-// runRustSubtitleExtract dispatches an extract_subs job to the warm Rust
-// helper pool over SCM_RIGHTS fds without forking CLI ffmpeg.
-func runRustSubtitleExtract(
+// RunExtractSubtitles dispatches an extract_subs job to the warm Rust helper
+// pool over SCM_RIGHTS fds without forking CLI ffmpeg.
+func RunExtractSubtitles(
 	ctx context.Context,
 	pool *gpupool.Pool,
 	backend storage.Backend,
 	relPath string,
 	streamIndices []int,
 	extractFonts bool,
-) ([]rustExtractedSub, []rustExtractedFont, error) {
+) ([]ExtractedSub, []ExtractedFont, error) {
 	if pool == nil || !pool.Enabled() {
 		return nil, nil, gpupool.FallbackError{Reason: "background helper pool disabled"}
 	}
@@ -233,15 +286,15 @@ func runRustSubtitleExtract(
 	}
 	defer cleanup()
 
-	spec := rustExtractSubsSpec{
+	spec := RustExtractSubsSpec{
 		JobID:              fmt.Sprintf("sub-%d", rustMediaJobSeq.Add(1)),
 		StreamIndices:      append([]int(nil), streamIndices...),
 		ExtractAttachments: extractFonts,
 	}
 
 	var (
-		subs  []rustExtractedSub
-		fonts []rustExtractedFont
+		subs  []ExtractedSub
+		fonts []ExtractedFont
 	)
 	_, err = pool.RunJobWithFDs(
 		ctx,
@@ -252,7 +305,7 @@ func runRustSubtitleExtract(
 		true,
 		func(r io.Reader) (bool, error) {
 			var perr error
-			subs, fonts, perr = parseRustExtractedSubStream(r)
+			subs, fonts, perr = ParseExtractedSubStream(r)
 			return false, perr
 		},
 	)
@@ -262,9 +315,9 @@ func runRustSubtitleExtract(
 	return subs, fonts, nil
 }
 
-// runRustBuildBIF dispatches a build_bif job to the warm Rust helper pool over
+// RunBuildBIF dispatches a build_bif job to the warm Rust helper pool over
 // SCM_RIGHTS fds, returning a validated Roku BIF v0 archive without forking CLI ffmpeg.
-func runRustBuildBIF(
+func RunBuildBIF(
 	ctx context.Context,
 	pool *gpupool.Pool,
 	backend storage.Backend,
@@ -276,10 +329,10 @@ func runRustBuildBIF(
 		return nil, gpupool.FallbackError{Reason: "background helper pool disabled"}
 	}
 	if intervalMS <= 0 {
-		intervalMS = defaultRustBIFIntervalMS
+		intervalMS = DefaultRustBIFIntervalMS
 	}
 	if width <= 0 {
-		width = defaultRustBIFWidth
+		width = DefaultRustBIFWidth
 	}
 
 	inFile, streamReader, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
@@ -288,11 +341,11 @@ func runRustBuildBIF(
 	}
 	defer cleanup()
 
-	spec := rustBuildBIFSpec{
+	spec := RustBuildBIFSpec{
 		JobID:      fmt.Sprintf("bif-%d", rustMediaJobSeq.Add(1)),
 		IntervalMS: intervalMS,
 		Width:      width,
-		MaxFrames:  defaultRustBIFMaxFrames,
+		MaxFrames:  DefaultRustBIFMaxFrames,
 	}
 
 	var raw []byte
@@ -325,39 +378,15 @@ func runRustBuildBIF(
 	return raw, nil
 }
 
-type rustDetectMarkersSpec struct {
-	JobID              string  `json:"job_id"`
-	InputURL           string  `json:"input_url,omitempty"`
-	InputFormat        string  `json:"input_format,omitempty"`
-	DurationMS         int64   `json:"duration_ms,omitempty"`
-	MinMediaDurationMS int64   `json:"min_media_duration_ms,omitempty"`
-	IntroMaxMS         int64   `json:"intro_max_ms,omitempty"`
-	BlackLumaThreshold float32 `json:"black_luma_threshold,omitempty"`
-}
-
-type rustDetectedMarker struct {
-	Kind       string  `json:"kind"`
-	StartMS    int64   `json:"start_ms"`
-	EndMS      int64   `json:"end_ms"`
-	Title      string  `json:"title"`
-	Confidence float32 `json:"confidence"`
-}
-
-type rustDetectMarkersOutput struct {
-	Markers       []rustDetectedMarker `json:"markers"`
-	FramesScanned int                  `json:"frames_scanned"`
-	DurationMS    int64                `json:"duration_ms"`
-}
-
-// runRustDetectMarkers dispatches a background keyframe luma scan to the
-// resident Rust media engine to automatically detect Intro and Credits markers.
-func runRustDetectMarkers(
+// RunDetectMarkers dispatches a background keyframe luma scan to the resident
+// Rust media engine to automatically detect Intro and Credits markers.
+func RunDetectMarkers(
 	ctx context.Context,
 	pool *gpupool.Pool,
 	backend storage.Backend,
 	relPath string,
 	durationMS int64,
-) ([]rustDetectedMarker, error) {
+) ([]DetectedMarker, error) {
 	if pool == nil || !pool.Enabled() {
 		return nil, gpupool.FallbackError{Reason: "background helper pool disabled"}
 	}
@@ -367,7 +396,7 @@ func runRustDetectMarkers(
 	}
 	defer cleanup()
 
-	spec := rustDetectMarkersSpec{
+	spec := RustDetectMarkersSpec{
 		JobID:      fmt.Sprintf("markers-%d", rustMediaJobSeq.Add(1)),
 		DurationMS: durationMS,
 	}
@@ -387,41 +416,19 @@ func runRustDetectMarkers(
 	if len(rawRes) == 0 {
 		return nil, nil
 	}
-	var parsed rustDetectMarkersOutput
+	var parsed RustDetectMarkersOutput
 	if err := json.Unmarshal(rawRes, &parsed); err != nil {
 		return nil, fmt.Errorf("rust_media_jobs: decode detect_markers output: %w", err)
 	}
 	return parsed.Markers, nil
 }
 
-type rustBuildIndexSpec struct {
-	JobID             string `json:"job_id"`
-	InputURL          string `json:"input_url,omitempty"`
-	SourceMtimeNS     int64  `json:"source_mtime_ns"`
-	VideoTrackIdx     int    `json:"video_track_idx"`
-	AudioTrackIdxs    []int  `json:"audio_track_idxs,omitempty"`
-	FallbackAutoAudio bool   `json:"fallback_auto_audio"`
-	IncludeProbe      bool   `json:"include_probe,omitempty"`
-}
-
-type rustBuildIndexOutput struct {
-	Container              string          `json:"container"`
-	DurationMS             int64           `json:"duration_ms"`
-	VideoTrackIdx          int             `json:"video_track_idx"`
-	AudioTrackCount        int             `json:"audio_track_count"`
-	SubtitleTrackCount     int             `json:"subtitle_track_count"`
-	KeyframeCount          int             `json:"keyframe_count"`
-	BlobBytes              int             `json:"blob_bytes"`
-	Probe                  json.RawMessage `json:"probe,omitempty"`
-	IndexUnsupportedReason string          `json:"index_unsupported_reason,omitempty"`
-}
-
-// runRustProbeAndBuildMediaIndex executes Phase 2 libavformat media probing and
+// RunProbeAndBuildMediaIndex executes Phase 2 libavformat media probing and
 // goby.idx.v2 index building in a single Rust helper IPC round-trip over one
 // SCM_RIGHTS input file descriptor. When the container/codec cannot be Tier 1
 // indexed, indexBlob is nil and indexUnsupportedReason carries the reason while
 // facts still contains the complete probed stream and chapter metadata.
-func runRustProbeAndBuildMediaIndex(
+func RunProbeAndBuildMediaIndex(
 	ctx context.Context,
 	pool *gpupool.Pool,
 	backend storage.Backend,
@@ -443,7 +450,7 @@ func runRustProbeAndBuildMediaIndex(
 		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "fused probe+index requires seekable file fd"}
 	}
 
-	spec := rustBuildIndexSpec{
+	spec := RustBuildIndexSpec{
 		JobID:         fmt.Sprintf("probe-idx-%d", rustMediaJobSeq.Add(1)),
 		SourceMtimeNS: sourceMtimeNS,
 		IncludeProbe:  true,
@@ -475,14 +482,14 @@ func runRustProbeAndBuildMediaIndex(
 	if len(rawRes) == 0 {
 		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "empty fused probe+index result payload"}
 	}
-	var out rustBuildIndexOutput
+	var out RustBuildIndexOutput
 	if err := json.Unmarshal(rawRes, &out); err != nil {
 		return probe.AssetFacts{}, nil, "", fmt.Errorf("rust_media_jobs: decode fused probe+index result: %w", err)
 	}
 	if len(out.Probe) == 0 {
 		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "missing probe payload in fused build_index result"}
 	}
-	facts, _, err = decodeRustProbeResult(out.Probe, ingest.ContainerHint(relPath))
+	facts, _, err = DecodeRustProbeResult(out.Probe, ingest.ContainerHint(relPath))
 	if err != nil {
 		return probe.AssetFacts{}, nil, "", fmt.Errorf("rust_media_jobs: decode fused probe facts: %w", err)
 	}
@@ -495,10 +502,10 @@ func runRustProbeAndBuildMediaIndex(
 	return facts, indexBlob, strings.TrimSpace(out.IndexUnsupportedReason), nil
 }
 
-// runRustBuildMediaIndex dispatches a `build_index` job to the resident Rust
-// helper pool over zero-copy SCM_RIGHTS file descriptors, returning a validated
-// binary `goby.idx.v2` blob ready for direct BlobStore persistence or L1 decoding.
-func runRustBuildMediaIndex(
+// RunBuildMediaIndex dispatches a build_index job to the resident Rust helper
+// pool over zero-copy SCM_RIGHTS file descriptors, returning a validated binary
+// goby.idx.v2 blob ready for direct BlobStore persistence or L1 decoding.
+func RunBuildMediaIndex(
 	ctx context.Context,
 	pool *gpupool.Pool,
 	backend storage.Backend,
@@ -516,7 +523,7 @@ func runRustBuildMediaIndex(
 	}
 	defer cleanup()
 
-	spec := rustBuildIndexSpec{
+	spec := RustBuildIndexSpec{
 		JobID:             fmt.Sprintf("idx-%d", rustMediaJobSeq.Add(1)),
 		SourceMtimeNS:     sourceMtimeNS,
 		VideoTrackIdx:     videoIdx,
@@ -560,15 +567,94 @@ func runRustBuildMediaIndex(
 	return raw, nil
 }
 
-// rustMediaIndexBuilder adapts the resident background gpupool.Pool to
-// mediaplane.MediaIndexBuilder for L3 index misses.
-type rustMediaIndexBuilder struct {
+// ResizeImage dispatches an image resize/transcode job to the resident Rust
+// background helper pool and returns the encoded image bytes and MIME type.
+func ResizeImage(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	src []byte,
+	width, height, quality int,
+	format string,
+) ([]byte, string, error) {
+	if pool == nil || !pool.Enabled() {
+		return nil, "", gpupool.ErrFallbackRequired
+	}
+	var out bytes.Buffer
+	_, err := pool.RunJobWithFDs(ctx, helperwire.JobKindResizeImage, map[string]any{
+		"job_id":        "img-resize",
+		"target_width":  width,
+		"target_height": height,
+		"quality":       quality,
+		"output_format": format,
+	}, nil, bytes.NewReader(src), true, func(r io.Reader) (bool, error) {
+		_, cerr := io.Copy(&out, r)
+		return false, cerr
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	ct := "image/jpeg"
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "webp":
+		ct = "image/webp"
+	case "png":
+		ct = "image/png"
+	}
+	return out.Bytes(), ct, nil
+}
+
+// SubsetFont dispatches a font subsetting + optional WOFF2 encoding job to the
+// resident Rust background helper pool.
+func SubsetFont(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	src []byte,
+	faceIndex uint32,
+	codepoints []uint32,
+	outputFormat string,
+) ([]byte, string, error) {
+	if pool == nil || !pool.Enabled() {
+		return nil, "", gpupool.ErrFallbackRequired
+	}
+	var out bytes.Buffer
+	rawRes, err := pool.RunJobWithFDs(ctx, helperwire.JobKindSubsetFont, map[string]any{
+		"job_id":        "font-subset",
+		"face_index":    faceIndex,
+		"codepoints":    codepoints,
+		"output_format": outputFormat,
+	}, nil, bytes.NewReader(src), true, func(r io.Reader) (bool, error) {
+		_, cerr := io.Copy(&out, r)
+		return false, cerr
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	ct := ""
+	if len(rawRes) > 0 {
+		var meta struct {
+			ContentType string `json:"content_type"`
+		}
+		if json.Unmarshal(rawRes, &meta) == nil {
+			ct = meta.ContentType
+		}
+	}
+	return out.Bytes(), ct, nil
+}
+
+// RustMediaIndexBuilder adapts the resident background gpupool.Pool to
+// MediaIndexBuilder for L3 index misses.
+type RustMediaIndexBuilder struct {
 	pool *gpupool.Pool
 }
 
-var _ mediaplane.MediaIndexBuilder = (*rustMediaIndexBuilder)(nil)
+// NewRustMediaIndexBuilder wraps pool as a MediaIndexBuilder.
+func NewRustMediaIndexBuilder(pool *gpupool.Pool) *RustMediaIndexBuilder {
+	return &RustMediaIndexBuilder{pool: pool}
+}
 
-func (b *rustMediaIndexBuilder) BuildMediaIndex(
+var _ MediaIndexBuilder = (*RustMediaIndexBuilder)(nil)
+
+func (b *RustMediaIndexBuilder) BuildMediaIndex(
 	ctx context.Context,
 	backend storage.Backend,
 	relPath string,
@@ -577,12 +663,12 @@ func (b *rustMediaIndexBuilder) BuildMediaIndex(
 	audioIdxs []int,
 ) ([]byte, error) {
 	if b == nil || b.pool == nil || !b.pool.Enabled() {
-		return nil, mediaplane.ErrIndexBuilderUnavailable
+		return nil, ErrIndexBuilderUnavailable
 	}
-	raw, err := runRustBuildMediaIndex(ctx, b.pool, backend, relPath, sourceMtimeNS, videoIdx, audioIdxs)
+	raw, err := RunBuildMediaIndex(ctx, b.pool, backend, relPath, sourceMtimeNS, videoIdx, audioIdxs)
 	if err != nil {
 		if errors.Is(err, gpupool.ErrFallbackRequired) {
-			return nil, mediaplane.ErrIndexBuilderUnavailable
+			return nil, ErrIndexBuilderUnavailable
 		}
 		return nil, err
 	}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -24,7 +25,7 @@ var (
 	ErrUnauthorized      = errors.New("mediaplane: unauthorized")
 	ErrForbidden         = errors.New("mediaplane: forbidden")
 	ErrTicketRevoked     = errors.New("mediaplane: ticket revoked")
-	ErrAssetNotFound     = errors.New("mediaplane: asset not found")
+	ErrAssetNotFound     = media.ErrAssetNotFound
 	ErrBlobNotFound      = errors.New("mediaplane: blob not found")
 	ErrTrackNotFound     = errors.New("mediaplane: track not found")
 	ErrInvalidRequest    = errors.New("mediaplane: invalid request")
@@ -36,80 +37,16 @@ var (
 	ErrWorkerUnavailable = errors.New("mediaplane: no matching worker available")
 )
 
-// AssetMeta describes the immutable, protocol-neutral technical metadata of a
-// physical media asset required by the hot delivery plane.
-type AssetMeta struct {
-	AssetID       int64
-	ItemID        int64
-	LibraryID     int64
-	RelPath       string
-	FileSize      int64
-	MtimeNS       int64
-	Container     string
-	DurationMS    int64
-	MediaRevision int32
-	ProbeSource   string
-	IndexBlobKey  string
-	IndexVersion  int16
-	ContentType   string
-	Video         *VideoTrackMeta
-	AudioTracks   []TrackMeta
-	Subtitles     []SubtitleMeta
-	Attachments   []AttachmentMeta
-}
-
-// AttachmentMeta describes one deduplicated embedded attachment (e.g. ASS font) stored in BlobStore.
-type AttachmentMeta struct {
-	Filename string
-	MimeType string
-	BlobKey  string
-}
-
-// VideoTrackMeta describes the primary video stream technical properties used
-// for hardware decode/encode selection and HDR tone-mapping.
-type VideoTrackMeta struct {
-	Index         int
-	Codec         string
-	Profile       string
-	BitDepth      int
-	Chroma        string
-	Width         int
-	Height        int
-	ColorSpace    string
-	ColorTransfer string
-	DVProfile     int
-	Interlaced    bool
-}
-
-// TrackMeta describes one audio stream belonging to an AssetMeta.
-type TrackMeta struct {
-	Index     int
-	Codec     string
-	Language  string
-	Title     string
-	Channels  int
-	IsDefault bool
-}
-
-// SubtitleMeta describes one embedded or sidecar subtitle stream belonging to an AssetMeta.
-type SubtitleMeta struct {
-	Index      int
-	Codec      string
-	Language   string
-	Title      string
-	IsDefault  bool
-	IsForced   bool
-	IsExternal bool
-	BlobKey    string
-	RelPath    string
-}
-
-// AssetResolver resolves an asset ID into its technical metadata and read-only
-// storage backend. In production this is backed by a short-lived in-memory cache
-// or catalog read model so hot segment requests perform zero database round trips.
-type AssetResolver interface {
-	ResolveAsset(ctx context.Context, assetID int64) (AssetMeta, storage.Backend, error)
-}
+// Canonical pure media asset metadata types aliased from internal/core/media so
+// core packages never depend on internal/mediaplane.
+type (
+	AssetMeta      = media.AssetMeta
+	AttachmentMeta = media.AttachmentMeta
+	VideoTrackMeta = media.VideoTrackMeta
+	TrackMeta      = media.TrackMeta
+	SubtitleMeta   = media.SubtitleMeta
+	AssetResolver  = media.AssetResolver
+)
 
 // TranscodeSpec holds structured playback planner encoding targets decoded
 // directly from a stateless canonical ProfileHash token so any node in a

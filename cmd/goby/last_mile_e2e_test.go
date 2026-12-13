@@ -21,6 +21,7 @@ import (
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -81,11 +82,11 @@ func TestFFprobeFallbackJSONParsing(t *testing.T) {
 		]
 	}`
 
-	facts, _, err := decodeRustProbeResult([]byte(sample), "mkv")
+	facts, _, err := media.DecodeRustProbeResult([]byte(sample), "mkv")
 	if err != nil {
 		t.Fatalf("decodeRustProbeResult failed: %v", err)
 	}
-	if facts.Container != "mkv" || facts.DurationMS != 7200500 || facts.BitrateBPS != 24500000 || facts.ProbeSource != probeSourceRust {
+	if facts.Container != "mkv" || facts.DurationMS != 7200500 || facts.BitrateBPS != 24500000 || facts.ProbeSource != media.ProbeSourceRust {
 		t.Fatalf("unexpected container facts: %+v", facts)
 	}
 	if len(facts.Streams) != 3 {
@@ -318,7 +319,7 @@ type memEmbeddedSubStore struct {
 	blobs  map[int]string
 }
 
-func (s *memEmbeddedSubStore) ReplaceExternalSubtitles(context.Context, int64, []ExternalSubtitleRecord) error {
+func (s *memEmbeddedSubStore) ReplaceExternalSubtitles(context.Context, int64, []media.ExternalSubtitleRecord) error {
 	return nil
 }
 
@@ -727,7 +728,7 @@ func TestFFprobeFallbackFieldOrderInterlaced(t *testing.T) {
 			{"stream_index": 5, "kind": "audio", "codec": "aac", "channels": 2, "sample_rate": 48000}
 		]
 	}`)
-	facts, _, err := decodeRustProbeResult(raw, "ts")
+	facts, _, err := media.DecodeRustProbeResult(raw, "ts")
 	if err != nil {
 		t.Fatalf("decodeRustProbeResult: %v", err)
 	}

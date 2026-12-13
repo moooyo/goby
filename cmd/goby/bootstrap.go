@@ -14,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const pgSetupAdvisoryLockKey int64 = 0x676f6279_73657475 // "gobysetu"
@@ -74,7 +75,7 @@ func (a *pgLibraryAdmin) CreateLibrary(ctx context.Context, input adminapi.Creat
 	if a == nil || a.pool == nil {
 		return adminapi.LibrarySummary{}, errors.New("library admin: nil pg pool")
 	}
-	if _, err := resolveStorageDir(a.mediaRoot, input.StorageURI); err != nil {
+	if _, err := storage.ResolveStorageDir(a.mediaRoot, input.StorageURI); err != nil {
 		return adminapi.LibrarySummary{}, fmt.Errorf("%w: %v", adminapi.ErrInvalidStorageURI, err)
 	}
 	rec, err := catalog.NewPGRepository(a.pool).CreateLibraryRecord(ctx, input.Name, input.Kind, input.StorageURI)

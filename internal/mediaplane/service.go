@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
@@ -34,9 +35,9 @@ const (
 	contentTypeISOSegment = "video/iso.segment"
 
 	// TrickplayBIFFilename is the canonical media_attachments.filename for BIF v0 trickplay archives.
-	TrickplayBIFFilename = "trickplay.bif"
+	TrickplayBIFFilename = media.TrickplayBIFFilename
 	// ContentTypeBIF is the MIME type served for Roku/Emby/Jellyfin .bif trickplay archives.
-	ContentTypeBIF = "application/x-bif"
+	ContentTypeBIF = media.ContentTypeBIF
 
 	cacheControlImmutable = "private, max-age=31536000, immutable"
 	cacheControlPlaylist  = "private, max-age=60"
@@ -188,20 +189,11 @@ type IndexStats struct {
 // ErrIndexBuilderUnavailable is returned by a MediaIndexBuilder when the
 // resident Rust helper pool is disabled or temporarily unavailable, allowing
 // mediaplane L3 fallback to index directly in Go.
-var ErrIndexBuilderUnavailable = errors.New("mediaplane: external index builder unavailable")
+var ErrIndexBuilderUnavailable = media.ErrIndexBuilderUnavailable
 
 // MediaIndexBuilder constructs a binary goby.idx.v2 index blob for an asset
 // (implemented in production by the resident Rust goby-gpu-helper pool).
-type MediaIndexBuilder interface {
-	BuildMediaIndex(
-		ctx context.Context,
-		backend storage.Backend,
-		relPath string,
-		sourceMtimeNS int64,
-		videoIdx int,
-		audioIdxs []int,
-	) ([]byte, error)
-}
+type MediaIndexBuilder = media.MediaIndexBuilder
 
 // Config configures a protocol-neutral mediaplane Service.
 type Config struct {

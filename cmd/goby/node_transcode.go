@@ -1048,11 +1048,7 @@ func openConfinedLocalFile(ctx context.Context, backend storage.Backend, relPath
 }
 
 func resolvePOSIXInputPath(backend storage.Backend, relPath string) (string, error) {
-	posix, ok := backend.(*storage.POSIXBackend)
-	if !ok || posix == nil {
-		return "", nil
-	}
-	return posix.ConfinedPath(relPath)
+	return storage.ResolvePOSIXPath(backend, relPath)
 }
 
 func inferTranscodeProfile(profileHash string) (vcodec, acodec string, width, height int, bitrateBPS int64) {

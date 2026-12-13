@@ -1,4 +1,4 @@
-package main
+package media
 
 import (
 	"context"
@@ -18,23 +18,23 @@ import (
 )
 
 const (
-	probeSourceRust       = probe.SourceRust
-	defaultRustProbeLimit = 30 * time.Second
-	maxRustProbePipeBytes = 16 << 20
+	ProbeSourceRust       = probe.SourceRust
+	DefaultRustProbeLimit = 30 * time.Second
+	MaxRustProbePipeBytes = 16 << 20
 )
 
-// rustProbeSpec mirrors cmd/goby-gpu-helper/src/probe.rs ProbeSpec.
-type rustProbeSpec struct {
+// RustProbeSpec mirrors cmd/goby-gpu-helper/src/probe.rs ProbeSpec.
+type RustProbeSpec struct {
 	JobID            string `json:"job_id,omitempty"`
 	InputURL         string `json:"input_url,omitempty"`
 	InputFormat      string `json:"input_format,omitempty"`
 	ScanReorderDepth bool   `json:"scan_reorder_depth,omitempty"`
 }
 
-// rustProbeStreamFact mirrors cmd/goby-gpu-helper/src/probe.rs ProbeStreamFact.
-type rustProbeStreamFact struct {
-	StreamIndex   int    `json:"stream_index"`
-	Kind          string `json:"kind"`
+// RustProbeStreamFact mirrors cmd/goby-gpu-helper/src/probe.rs ProbeStreamFact.
+type RustProbeStreamFact struct {
+	StreamIndex   int     `json:"stream_index"`
+	Kind          string  `json:"kind"`
 	Codec         string  `json:"codec"`
 	Profile       string  `json:"profile"`
 	CodecLevel    int     `json:"codec_level"`
@@ -45,58 +45,67 @@ type rustProbeStreamFact struct {
 	BitrateBPS    int64   `json:"bitrate_bps"`
 	FrameRate     float32 `json:"frame_rate"`
 	ColorSpace    string  `json:"color_space"`
-	ColorTransfer string `json:"color_transfer"`
-	DVProfile     int    `json:"dv_profile"`
-	Interlaced    bool   `json:"interlaced"`
-	Channels      int    `json:"channels"`
-	ChannelLayout string `json:"channel_layout"`
-	SampleRate    int    `json:"sample_rate"`
-	Language      string `json:"language"`
-	Title         string `json:"title"`
-	IsDefault     bool   `json:"is_default"`
-	IsForced      bool   `json:"is_forced"`
+	ColorTransfer string  `json:"color_transfer"`
+	DVProfile     int     `json:"dv_profile"`
+	Interlaced    bool    `json:"interlaced"`
+	Channels      int     `json:"channels"`
+	ChannelLayout string  `json:"channel_layout"`
+	SampleRate    int     `json:"sample_rate"`
+	Language      string  `json:"language"`
+	Title         string  `json:"title"`
+	IsDefault     bool    `json:"is_default"`
+	IsForced      bool    `json:"is_forced"`
 }
 
-// rustProbeChapterFact mirrors cmd/goby-gpu-helper/src/probe.rs ProbeChapterFact.
-type rustProbeChapterFact struct {
+// RustProbeChapterFact mirrors cmd/goby-gpu-helper/src/probe.rs ProbeChapterFact.
+type RustProbeChapterFact struct {
 	StartMS int64  `json:"start_ms"`
 	EndMS   int64  `json:"end_ms"`
 	Title   string `json:"title"`
 }
 
-// rustProbeResult mirrors cmd/goby-gpu-helper/src/probe.rs ProbeResult.
-type rustProbeResult struct {
+// RustProbeResult mirrors cmd/goby-gpu-helper/src/probe.rs ProbeResult.
+type RustProbeResult struct {
 	Container            string                 `json:"container"`
 	DurationMS           int64                  `json:"duration_ms"`
 	BitrateBPS           int64                  `json:"bitrate_bps"`
-	Streams              []rustProbeStreamFact  `json:"streams"`
-	Chapters             []rustProbeChapterFact `json:"chapters"`
+	Streams              []RustProbeStreamFact  `json:"streams"`
+	Chapters             []RustProbeChapterFact `json:"chapters"`
 	MaxVideoReorderDepth int                    `json:"max_video_reorder_depth"`
 }
 
-// rustMediaProber executes zero-fork libavformat media probing on a resident
+// RustMediaProber executes zero-fork libavformat media probing on a resident
 // background gpupool.Pool via SCM_RIGHTS file descriptor passing, optionally
 // delegating to a test fallback prober when the pool is disabled or declines a
 // job with gpupool.ErrFallbackRequired.
-type rustMediaProber struct {
+type RustMediaProber struct {
 	pool     *gpupool.Pool
 	fallback ingest.Prober
 	timeout  time.Duration
 }
 
-var _ ingest.Prober = (*rustMediaProber)(nil)
+var _ ingest.Prober = (*RustMediaProber)(nil)
 
-func newRustMediaProber(pool *gpupool.Pool, fallback ingest.Prober) *rustMediaProber {
-	return &rustMediaProber{
+// NewRustMediaProber constructs a RustMediaProber backed by pool with an
+// optional fallback prober.
+func NewRustMediaProber(pool *gpupool.Pool, fallback ingest.Prober) *RustMediaProber {
+	return &RustMediaProber{
 		pool:     pool,
 		fallback: fallback,
-		timeout:  defaultRustProbeLimit,
+		timeout:  DefaultRustProbeLimit,
+	}
+}
+
+// SetTimeout overrides the per-probe timeout duration.
+func (p *RustMediaProber) SetTimeout(d time.Duration) {
+	if p != nil {
+		p.timeout = d
 	}
 }
 
 // Probe extracts container, elementary stream, and chapter facts for relPath
 // using the resident Rust helper pool, falling back to p.fallback when needed.
-func (p *rustMediaProber) Probe(ctx context.Context, backend storage.Backend, relPath string) (probe.AssetFacts, error) {
+func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, relPath string) (probe.AssetFacts, error) {
 	if backend == nil {
 		return probe.AssetFacts{}, fmt.Errorf("rust_probe: nil storage backend")
 	}
@@ -104,7 +113,7 @@ func (p *rustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 		ctx = context.Background()
 	}
 
-	timeout := defaultRustProbeLimit
+	timeout := DefaultRustProbeLimit
 	if p != nil && p.timeout > 0 {
 		timeout = p.timeout
 	}
@@ -113,7 +122,7 @@ func (p *rustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 
 	// Validate path confinement before checking pool availability so escaping
 	// symlinks are always rejected with storage.ErrOutsideRoot.
-	inFile, inputReader, closer, err := openProbeInput(runCtx, backend, relPath)
+	inFile, inputReader, closer, err := OpenProbeInput(runCtx, backend, relPath)
 	if err != nil {
 		return probe.AssetFacts{}, fmt.Errorf("rust_probe: open %s: %w", relPath, err)
 	}
@@ -125,7 +134,7 @@ func (p *rustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 		return p.delegateFallback(ctx, backend, relPath, gpupool.FallbackError{Reason: "rust probe pool unavailable"})
 	}
 
-	spec := rustProbeSpec{
+	spec := RustProbeSpec{
 		JobID: "probe:" + relPath,
 	}
 
@@ -145,7 +154,7 @@ func (p *rustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 		return probe.AssetFacts{}, fmt.Errorf("rust_probe: %s: %w", relPath, err)
 	}
 
-	facts, _, err := decodeRustProbeResult(rawResult, ingest.ContainerHint(relPath))
+	facts, _, err := DecodeRustProbeResult(rawResult, ingest.ContainerHint(relPath))
 	if err != nil {
 		return probe.AssetFacts{}, fmt.Errorf("rust_probe: decode %s: %w", relPath, err)
 	}
@@ -153,7 +162,7 @@ func (p *rustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 }
 
 // ProbeChapters extracts container chapter markers for relPath.
-func (p *rustMediaProber) ProbeChapters(ctx context.Context, backend storage.Backend, relPath string) ([]probe.ChapterFacts, error) {
+func (p *RustMediaProber) ProbeChapters(ctx context.Context, backend storage.Backend, relPath string) ([]probe.ChapterFacts, error) {
 	facts, err := p.Probe(ctx, backend, relPath)
 	if err != nil {
 		return nil, err
@@ -161,7 +170,7 @@ func (p *rustMediaProber) ProbeChapters(ctx context.Context, backend storage.Bac
 	return facts.Chapters, nil
 }
 
-func (p *rustMediaProber) delegateFallback(
+func (p *RustMediaProber) delegateFallback(
 	ctx context.Context,
 	backend storage.Backend,
 	relPath string,
@@ -173,10 +182,10 @@ func (p *rustMediaProber) delegateFallback(
 	return probe.AssetFacts{}, origErr
 }
 
-// openProbeInput obtains a read-only *os.File for zero-copy SCM_RIGHTS pread
+// OpenProbeInput obtains a read-only *os.File for zero-copy SCM_RIGHTS pread
 // when backed by POSIX/SeekableOpener storage, or a bounded streaming io.Reader
 // for non-POSIX backends (e.g. MemoryBackend, S3).
-func openProbeInput(
+func OpenProbeInput(
 	ctx context.Context,
 	backend storage.Backend,
 	relPath string,
@@ -192,7 +201,7 @@ func openProbeInput(
 		_ = rsc.Close()
 	}
 
-	if inputPath, pathErr := resolvePOSIXInputPath(backend, relPath); pathErr != nil {
+	if inputPath, pathErr := storage.ResolvePOSIXPath(backend, relPath); pathErr != nil {
 		return nil, nil, nil, pathErr
 	} else if inputPath != "" {
 		f, openErr := os.Open(inputPath)
@@ -202,14 +211,16 @@ func openProbeInput(
 		return f, nil, f, nil
 	}
 
-	rc, openErr := backend.OpenRange(ctx, relPath, 0, maxRustProbePipeBytes)
+	rc, openErr := backend.OpenRange(ctx, relPath, 0, MaxRustProbePipeBytes)
 	if openErr != nil {
 		return nil, nil, nil, openErr
 	}
 	return nil, rc, rc, nil
 }
 
-func normalizeProbeContainer(raw, hint string) string {
+// NormalizeProbeContainer maps libavformat comma-separated format names into
+// canonical Goby container identifiers.
+func NormalizeProbeContainer(raw, hint string) string {
 	for _, token := range strings.Split(strings.ToLower(strings.TrimSpace(raw)), ",") {
 		switch strings.TrimSpace(token) {
 		case "matroska", "mkv":
@@ -239,16 +250,18 @@ func normalizeProbeContainer(raw, hint string) string {
 	return strings.ToLower(strings.TrimSpace(raw))
 }
 
-func decodeRustProbeResult(raw json.RawMessage, containerHint string) (probe.AssetFacts, int, error) {
+// DecodeRustProbeResult parses the JSON ProbeResult payload returned by the
+// resident Rust helper into canonical probe.AssetFacts and video reorder depth.
+func DecodeRustProbeResult(raw json.RawMessage, containerHint string) (probe.AssetFacts, int, error) {
 	if len(raw) == 0 {
 		return probe.AssetFacts{}, 0, errors.New("empty probe result payload")
 	}
-	var doc rustProbeResult
+	var doc RustProbeResult
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return probe.AssetFacts{}, 0, err
 	}
 
-	container := normalizeProbeContainer(doc.Container, containerHint)
+	container := NormalizeProbeContainer(doc.Container, containerHint)
 	durationMS := max(doc.DurationMS, int64(0))
 	bitrateBPS := max(doc.BitrateBPS, int64(0))
 
@@ -256,7 +269,7 @@ func decodeRustProbeResult(raw json.RawMessage, containerHint string) (probe.Ass
 		Container:   container,
 		DurationMS:  durationMS,
 		BitrateBPS:  bitrateBPS,
-		ProbeSource: probeSourceRust,
+		ProbeSource: ProbeSourceRust,
 	}
 
 	for _, st := range doc.Streams {

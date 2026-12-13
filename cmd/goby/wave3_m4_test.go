@@ -136,65 +136,6 @@ func TestDynamicServerVideoCodecsReflectsLateWorkerRegistration(t *testing.T) {
 	}
 }
 
-func TestPGAssetResolverBoundedEvictionUnderRepeatedInvalidateInsert(t *testing.T) {
-	r := newPGAssetResolver(nil, nil)
-
-	// Pick IDs that hash into the same shard to stress one shard past assetCachePerShrd.
-	targetShard := r.shard(1)
-	var sameShardIDs []int64
-	for id := int64(1); len(sameShardIDs) < assetCachePerShrd*4; id++ {
-		if r.shard(id) == targetShard {
-			sameShardIDs = append(sameShardIDs, id)
-		}
-	}
-
-	// Repeatedly insert + invalidate individual assets and whole libraries.
-	for round := 0; round < 5; round++ {
-		for idx, id := range sameShardIDs {
-			r.putCached(id, mediaplane.AssetMeta{
-				AssetID:   id,
-				LibraryID: int64(1 + (idx % 3)),
-			}, nil)
-			if idx%2 == 0 {
-				r.InvalidateAsset(id)
-			}
-		}
-		r.InvalidateLibrary(2)
-
-		targetShard.mu.Lock()
-		itemsLen := len(targetShard.items)
-		orderLen := targetShard.order.Len()
-		targetShard.mu.Unlock()
-
-		if itemsLen != orderLen {
-			t.Fatalf("round %d: shard items (%d) != order.Len (%d) — eviction list leaked dead IDs", round, itemsLen, orderLen)
-		}
-		if itemsLen > assetCachePerShrd {
-			t.Fatalf("round %d: shard items (%d) exceeded cap %d", round, itemsLen, assetCachePerShrd)
-		}
-	}
-
-	// Fill shard past capacity without invalidating and verify strict cap enforcement.
-	for _, id := range sameShardIDs {
-		r.putCached(id, mediaplane.AssetMeta{AssetID: id, LibraryID: 9}, nil)
-	}
-	targetShard.mu.Lock()
-	itemsLen := len(targetShard.items)
-	orderLen := targetShard.order.Len()
-	targetShard.mu.Unlock()
-	if itemsLen != assetCachePerShrd || orderLen != assetCachePerShrd {
-		t.Fatalf("after saturation: items=%d order=%d, want %d/%d", itemsLen, orderLen, assetCachePerShrd, assetCachePerShrd)
-	}
-
-	r.InvalidateAll()
-	targetShard.mu.Lock()
-	if len(targetShard.items) != 0 || targetShard.order.Len() != 0 {
-		targetShard.mu.Unlock()
-		t.Fatalf("InvalidateAll did not clear shard cleanly")
-	}
-	targetShard.mu.Unlock()
-}
-
 type trackingAssetResolver struct {
 	mu           sync.Mutex
 	meta         mediaplane.AssetMeta

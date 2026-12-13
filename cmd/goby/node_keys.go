@@ -448,3 +448,23 @@ func (n *Node) reloadKeyRingKind(ctx context.Context, kind string, allowEqual bo
 		return nil
 	}
 }
+
+const defaultKeyRingSyncInterval = 60 * time.Second
+
+func (n *Node) runKeyRingSyncLoop(ctx context.Context) {
+	tk := time.NewTicker(defaultKeyRingSyncInterval)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+			syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+			err := n.syncKeyRingsFromStore(syncCtx, false)
+			syncCancel()
+			if err != nil && !errors.Is(err, context.Canceled) {
+				n.logger.Warn("periodic key ring reconciliation failed", "node_id", n.cfg.NodeID, "err", err)
+			}
+		}
+	}
+}

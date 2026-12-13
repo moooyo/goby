@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/singleflight"
@@ -209,87 +210,20 @@ func (s *Service) buildCachedMediaIndex(idx *cmaf.MultiAudioIndex, prebuilt *cma
 }
 
 // ResolveIndexTrackSelection computes the deterministic 0-based video and audio
-// container track indices selected when indexing asset. For Matroska/WebM assets,
-// all audio tracks (including non-CMAF Blu-ray/legacy codecs such as TrueHD, DTS,
-// PCM, Vorbis, and MP3) are included so goby.idx.v2 captures the full track table.
+// container track indices selected when indexing asset.
 func ResolveIndexTrackSelection(asset AssetMeta) (videoIdx int, audioIdxs []int) {
-	if isMKVContainer(asset.Container, asset.RelPath) {
-		return resolveVideoTrackIndex(asset), selectAllAudioTrackIndices(asset)
-	}
-	return resolveVideoTrackIndex(asset), selectCMAFAudioTrackIndices(asset)
+	return media.ResolveIndexTrackSelection(asset)
 }
 
 // IsCMAFIndexableContainer reports whether container/relPath is a CMAF-indexable
 // MP4/MOV/MKV/WebM container.
 func IsCMAFIndexableContainer(container, relPath string) bool {
-	return isCMAFIndexableContainer(container, relPath)
+	return media.IsCMAFIndexableContainer(container, relPath)
 }
 
 func resolveVideoTrackIndex(asset AssetMeta) int {
-	if asset.Video != nil && asset.Video.Index >= 0 {
-		return asset.Video.Index
-	}
-	taken := make(map[int]bool, len(asset.AudioTracks)+len(asset.Subtitles))
-	for _, a := range asset.AudioTracks {
-		if a.Index >= 0 {
-			taken[a.Index] = true
-		}
-	}
-	for _, sub := range asset.Subtitles {
-		if !sub.IsExternal && sub.Index >= 0 {
-			taken[sub.Index] = true
-		}
-	}
-	for idx := 0; idx < 16; idx++ {
-		if !taken[idx] {
-			return idx
-		}
-	}
-	return 0
-}
-
-func selectAllAudioTrackIndices(asset AssetMeta) []int {
-	if len(asset.AudioTracks) == 0 {
-		return nil
-	}
-	seen := make(map[int]bool, len(asset.AudioTracks))
-	out := make([]int, 0, len(asset.AudioTracks))
-	for _, tr := range asset.AudioTracks {
-		if tr.Index < 0 || seen[tr.Index] {
-			continue
-		}
-		seen[tr.Index] = true
-		out = append(out, tr.Index)
-	}
-	return out
-}
-
-func selectCMAFAudioTrackIndices(asset AssetMeta) []int {
-	if len(asset.AudioTracks) == 0 {
-		return nil
-	}
-	seen := make(map[int]bool, len(asset.AudioTracks))
-	out := make([]int, 0, len(asset.AudioTracks))
-	for _, tr := range asset.AudioTracks {
-		if tr.Index < 0 || seen[tr.Index] {
-			continue
-		}
-		if tr.Codec != "" && !isCMAFAudioCodecName(tr.Codec) {
-			continue
-		}
-		seen[tr.Index] = true
-		out = append(out, tr.Index)
-	}
-	return out
-}
-
-func isCMAFAudioCodecName(codec string) bool {
-	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "aac", "mp4a", "opus", "ac3", "ac-3", "eac3", "ec-3", "flac":
-		return true
-	default:
-		return false
-	}
+	videoIdx, _ := media.ResolveIndexTrackSelection(asset)
+	return videoIdx
 }
 
 func resolveRemuxTrack(idx *cmaf.MultiAudioIndex, track string) (isVideo bool, audioPos int, canonical string, err error) {

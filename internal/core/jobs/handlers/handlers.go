@@ -1,0 +1,675 @@
+package handlers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/media"
+	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+const (
+	DefaultBlobGCInterval  = 24 * time.Hour
+	BlobGCResourceKey      = "global"
+	MaxMetadataExportBytes = blob.DefaultMaxBlobBytes
+)
+
+// MediaAnalysisPayload is the JSON payload for jobs.KindMediaAnalysis.
+type MediaAnalysisPayload = media.AnalysisPayload
+
+// MetadataExportPayload is the JSON payload for jobs.KindMetadataExport. Upon
+// completion, BlobKey, SizeBytes, and ExportedAt are written back to the job
+// payload so administrators can retrieve the export from GET /admin/v1/jobs.
+type MetadataExportPayload struct {
+	LibraryID  int64  `json:"library_id"`
+	Codec      string `json:"codec"`
+	BlobKey    string `json:"blob_key,omitempty"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
+	ExportedAt string `json:"exported_at,omitempty"`
+}
+
+// Deps supplies the clean-room core and platform dependencies required to
+// register all homogeneous background job handlers on a jobs.Runner.
+type Deps struct {
+	NodeID       string
+	Logger       *slog.Logger
+	Now          func() time.Time
+	TMDBAPIKey   string
+	TMDBLanguage string
+
+	Runner   *jobs.Runner
+	Scanner  *ingest.Scanner
+	Catalog  *catalog.Service
+	Metadata *metadata.Service
+	Blobs    blob.Store
+	EventBus bus.Bus
+
+	AssetResolver         media.AssetResolver
+	IndexBuilder          media.MediaIndexBuilder
+	TargetResolver        media.LibraryTargetResolver
+	LiveBlobLister        media.LiveBlobKeyLister
+	ExternalSubtitleStore media.ExternalSubtitleStore
+	MediaIndexStore       media.MediaIndexStore
+	AssetItemIDResolver   media.AssetItemIDResolver
+	Analyzer              *media.Analyzer
+	Subtitles             *media.SubtitlePipeline
+}
+
+// BoundedFileWriter wraps an io.Writer and aborts writes once Limit bytes have
+// been exceeded.
+type BoundedFileWriter struct {
+	W       io.Writer
+	Limit   int64
+	Written int64
+}
+
+func (b *BoundedFileWriter) Write(p []byte) (int, error) {
+	if b.Limit > 0 && b.Written+int64(len(p)) > b.Limit {
+		return 0, fmt.Errorf("metadata export exceeds %d byte limit", b.Limit)
+	}
+	n, err := b.W.Write(p)
+	b.Written += int64(n)
+	return n, err
+}
+
+// InvalidateAssetAndItems performs targeted local and cross-node DetailCache +
+// AssetResolver invalidation for all catalog items referencing assetID.
+func InvalidateAssetAndItems(
+	ctx context.Context,
+	assetResolver media.AssetResolver,
+	cat *catalog.Service,
+	eventBus bus.Bus,
+	assetID, libraryID, fallbackItemID int64,
+	reason string,
+) {
+	media.InvalidateAssetAndItems(ctx, assetResolver, cat, eventBus, assetID, libraryID, fallbackItemID, reason)
+}
+
+// OnIndexMiss returns a callback suitable for mediaplane.Config.OnIndexMiss
+// that asynchronously enqueues a build_media_index background job on L3 miss.
+func OnIndexMiss(runner *jobs.Runner, logger *slog.Logger, nodeID string) func(ctx context.Context, asset media.AssetMeta) {
+	return func(missCtx context.Context, asset media.AssetMeta) {
+		if runner == nil || asset.AssetID <= 0 {
+			return
+		}
+		enqCtx, cancel := context.WithTimeout(missCtx, 5*time.Second)
+		defer cancel()
+		_, _, enqErr := runner.Enqueue(enqCtx, jobs.EnqueueRequest{
+			Kind:        jobs.KindBuildMediaIndex,
+			ResourceKey: fmt.Sprintf("asset:%d", asset.AssetID),
+			Priority:    130,
+			Payload: ingest.BuildMediaIndexPayload{
+				LibraryID:     asset.LibraryID,
+				AssetID:       asset.AssetID,
+				RelPath:       asset.RelPath,
+				MediaRevision: asset.MediaRevision,
+			},
+		})
+		if enqErr != nil && !errors.Is(enqErr, context.Canceled) && logger != nil {
+			logger.Warn("enqueue build_media_index on miss failed",
+				"node_id", nodeID,
+				"asset_id", asset.AssetID,
+				"err", enqErr,
+			)
+		}
+	}
+}
+
+// RunPeriodicBlobGC enqueues a global blob_gc job on interval until ctx is canceled.
+func RunPeriodicBlobGC(ctx context.Context, runner *jobs.Runner, interval time.Duration, logger *slog.Logger, nodeID string) {
+	if runner == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = DefaultBlobGCInterval
+	}
+	tk := time.NewTicker(interval)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+			enqCtx, enqCancel := context.WithTimeout(ctx, 10*time.Second)
+			_, _, err := runner.Enqueue(enqCtx, jobs.EnqueueRequest{
+				Kind:        jobs.KindBlobGC,
+				ResourceKey: BlobGCResourceKey,
+				Priority:    200,
+			})
+			enqCancel()
+			if err != nil && !errors.Is(err, context.Canceled) && logger != nil {
+				logger.Warn("periodic blob_gc enqueue failed", "node_id", nodeID, "err", err)
+			}
+		}
+	}
+}
+
+// RegisterAll registers all 7 homogeneous background job handlers on deps.Runner.
+func RegisterAll(deps Deps) {
+	if deps.Runner == nil {
+		return
+	}
+	nowFn := deps.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+
+	deps.Runner.Register(jobs.KindLibraryScan, func(ctx context.Context, job jobs.Job) error {
+		var payload struct {
+			LibraryID int64  `json:"library_id"`
+			Prefix    string `json:"prefix,omitempty"`
+			Force     bool   `json:"force,omitempty"`
+		}
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode library_scan payload: %w", err)
+			}
+		}
+		if payload.LibraryID <= 0 {
+			return errors.New("jobs: library_scan requires positive library_id")
+		}
+		if deps.TargetResolver == nil {
+			return errors.New("jobs: library target resolver not configured")
+		}
+		target, err := deps.TargetResolver(ctx, payload.LibraryID)
+		if err != nil {
+			return err
+		}
+		if rawPrefix := strings.TrimSpace(payload.Prefix); rawPrefix != "" {
+			cleanPrefix, err := storage.CleanRelPath(rawPrefix)
+			if err != nil {
+				return fmt.Errorf("jobs: invalid library_scan prefix %q: %w", rawPrefix, err)
+			}
+			target.Prefix = cleanPrefix
+		}
+		stats, err := deps.Scanner.ScanLibrary(ctx, target)
+		if err != nil {
+			return err
+		}
+		if deps.Catalog != nil {
+			smallDelta := !payload.Force && stats.MarkedMissing == 0 && len(stats.ItemIDs) > 0 && len(stats.ItemIDs) <= 32
+			if payload.Force || stats.MarkedMissing > 0 || (stats.Upserted > 0 && !smallDelta) {
+				_ = deps.Catalog.RefreshLibrary(ctx, payload.LibraryID)
+			} else if smallDelta && deps.EventBus == nil {
+				_ = deps.Catalog.RefreshItems(ctx, payload.LibraryID, stats.ItemIDs)
+			}
+		}
+		return nil
+	})
+
+	deps.Runner.Register(jobs.KindMetadataImport, func(ctx context.Context, job jobs.Job) error {
+		var payload ingest.MetadataImportPayload
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode metadata_import payload: %w", err)
+			}
+		}
+		if payload.ItemID <= 0 || payload.RelPath == "" || deps.TargetResolver == nil {
+			return nil
+		}
+		target, err := deps.TargetResolver(ctx, payload.LibraryID)
+		if err != nil {
+			return err
+		}
+		hints := metadata.SidecarHints{
+			Known:         payload.SidecarHintsKnown,
+			MetadataPaths: payload.SidecarMetadata,
+			PosterPaths:   payload.SidecarPosters,
+			BackdropPaths: payload.SidecarBackdrops,
+		}
+		if _, err := deps.Metadata.ImportSidecarWithHints(ctx, payload.ItemID, target.Backend, payload.RelPath, hints); err != nil {
+			if !errors.Is(err, metadata.ErrNotFound) {
+				return err
+			}
+			// No adjacent .goby.json / .nfo / artwork sidecars: automatically fall back
+			// to the built-in TMDB online scraper when configured.
+			if strings.TrimSpace(deps.TMDBAPIKey) == "" {
+				return nil
+			}
+			parsed := ingest.ParsePath(target.Kind, payload.RelPath)
+			req := BuildTMDBScrapeRequest(payload, parsed, deps.TMDBLanguage)
+			if existing, getErr := deps.Metadata.Get(ctx, payload.ItemID); getErr == nil {
+				if req.Title == "" {
+					req.Title = existing.Canonical.Title
+				}
+				if req.ReleaseYear == 0 {
+					req.ReleaseYear = existing.Canonical.ReleaseYear
+				}
+				if len(existing.Canonical.ExternalIDs) > 0 {
+					if req.ExternalIDs == nil {
+						req.ExternalIDs = make(map[string]string, len(existing.Canonical.ExternalIDs))
+					}
+					for k, v := range existing.Canonical.ExternalIDs {
+						if _, exists := req.ExternalIDs[k]; !exists && v != "" {
+							req.ExternalIDs[k] = v
+						}
+					}
+				}
+			}
+			if _, scrapeErr := deps.Metadata.RunScraper(ctx, payload.ItemID, "tmdb", req); scrapeErr != nil {
+				if errors.Is(scrapeErr, metadata.ErrNotFound) {
+					return nil
+				}
+				return scrapeErr
+			}
+		}
+		return nil
+	})
+
+	deps.Runner.Register(jobs.KindSubtitleExtract, func(ctx context.Context, job jobs.Job) error {
+		const maxSubtitleBytes = 8 << 20
+		var payload ingest.SubtitleExtractPayload
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode subtitle_extract payload: %w", err)
+			}
+		}
+		if payload.AssetID <= 0 || deps.TargetResolver == nil || deps.Blobs == nil || deps.Subtitles == nil {
+			return nil
+		}
+		if len(payload.SidecarSubtitles) == 0 && len(payload.EmbeddedStreamIndices) == 0 {
+			return nil
+		}
+		target, err := deps.TargetResolver(ctx, payload.LibraryID)
+		if err != nil {
+			return err
+		}
+
+		sidecarUpdated, err := deps.Subtitles.IngestSidecarSubtitles(ctx, target.Backend, payload, deps.ExternalSubtitleStore, maxSubtitleBytes)
+		if err != nil {
+			return err
+		}
+		embeddedUpdated, err := deps.Subtitles.ExtractEmbeddedSubtitles(ctx, target.Backend, payload, deps.ExternalSubtitleStore, maxSubtitleBytes)
+		if err != nil {
+			return err
+		}
+
+		if (sidecarUpdated || embeddedUpdated) && deps.EventBus != nil && payload.LibraryID > 0 {
+			itemID := payload.ItemID
+			if itemID <= 0 {
+				itemID = resolveAssetItemID(ctx, payload.AssetID, deps.ExternalSubtitleStore, deps.AssetItemIDResolver)
+			}
+			ev := map[string]any{
+				"library_id": payload.LibraryID,
+				"asset_id":   payload.AssetID,
+				"reason":     "subtitle_extract",
+			}
+			if itemID > 0 {
+				ev["item_id"] = itemID
+			}
+			_ = deps.EventBus.Publish(ctx, bus.TopicCatalogDelta, ev)
+		}
+		return nil
+	})
+
+	deps.Runner.Register(jobs.KindBlobGC, func(ctx context.Context, job jobs.Job) error {
+		if deps.Blobs == nil || deps.LiveBlobLister == nil {
+			return nil
+		}
+		var payload struct {
+			GracePeriodSeconds int64 `json:"grace_period_seconds,omitempty"`
+		}
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode blob_gc payload: %w", err)
+			}
+		}
+		grace := blob.DefaultGCGracePeriod
+		if payload.GracePeriodSeconds > 0 {
+			grace = time.Duration(payload.GracePeriodSeconds) * time.Second
+		}
+		liveKeys, err := deps.LiveBlobLister(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = blob.MarkAndSweep(ctx, deps.Blobs, liveKeys, nowFn().UTC(), grace)
+		return err
+	})
+
+	deps.Runner.Register(jobs.KindBuildMediaIndex, func(ctx context.Context, job jobs.Job) error {
+		var payload ingest.BuildMediaIndexPayload
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode build_media_index payload: %w", err)
+			}
+		}
+		if payload.AssetID <= 0 || deps.Blobs == nil || deps.AssetResolver == nil {
+			return nil
+		}
+
+		asset, backend, err := deps.AssetResolver.ResolveAsset(ctx, payload.AssetID)
+		if err != nil {
+			if errors.Is(err, media.ErrAssetNotFound) {
+				return nil
+			}
+			return err
+		}
+		if payload.MediaRevision > 0 && asset.MediaRevision < payload.MediaRevision {
+			if inv, ok := deps.AssetResolver.(interface{ InvalidateAsset(int64) }); ok {
+				inv.InvalidateAsset(payload.AssetID)
+				asset, backend, err = deps.AssetResolver.ResolveAsset(ctx, payload.AssetID)
+				if err != nil {
+					if errors.Is(err, media.ErrAssetNotFound) {
+						return nil
+					}
+					return err
+				}
+			}
+		}
+		if backend == nil {
+			return nil
+		}
+
+		// Phase 2 authoritative Rust media probe (+ fused goby.idx.v2 build in
+		// one helper IPC round-trip when backed by the warm Rust pool).
+		var (
+			probedChapters        []probe.ChapterFacts
+			alreadyProbed         bool
+			fusedIndexBlob        []byte
+			fusedIndexUnsupported bool
+		)
+		if deps.Analyzer != nil && (asset.ProbeSource == probe.SourcePending || (asset.ProbeSource == "" && asset.Video == nil && len(asset.AudioTracks) == 0)) {
+			probeRes, probeErr := deps.Analyzer.EnsureAssetProbedEx(
+				ctx,
+				asset.AssetID,
+				asset.LibraryID,
+				asset.RelPath,
+				asset.MtimeNS,
+				asset.MediaRevision,
+				backend,
+				media.DefaultRustProbeLimit,
+				true,
+			)
+			if probeErr != nil && deps.Logger != nil {
+				deps.Logger.Warn("background rust media probe failed",
+					"asset_id", asset.AssetID,
+					"rel_path", asset.RelPath,
+					"err", probeErr,
+				)
+			}
+			if probeRes.Updated {
+				alreadyProbed = true
+				probedChapters = probeRes.Facts.Chapters
+				fusedIndexBlob = probeRes.IndexBlob
+				fusedIndexUnsupported = probeRes.IndexUnsupported
+				if refreshed, refreshedBE, rerr := deps.AssetResolver.ResolveAsset(ctx, payload.AssetID); rerr == nil {
+					asset = refreshed
+					if refreshedBE != nil {
+						backend = refreshedBE
+					}
+				}
+			}
+		}
+
+		// Extract/promote container chapters and run fast background Intro/Credits
+		// detection for full-length videos (>= 3 minutes) regardless of whether the
+		// container/codec supports Tier 1 CMAF remux indexing.
+		markersUpdated := false
+		if deps.Analyzer != nil {
+			var mErr error
+			markersUpdated, mErr = deps.Analyzer.AnalyzeChaptersAndMarkers(
+				ctx,
+				asset.AssetID,
+				backend,
+				asset.RelPath,
+				asset.DurationMS,
+				probedChapters,
+				alreadyProbed,
+				deps.ExternalSubtitleStore,
+			)
+			if mErr != nil && deps.Logger != nil {
+				deps.Logger.Debug("background chapter/marker analysis skipped",
+					"asset_id", asset.AssetID,
+					"rel_path", asset.RelPath,
+					"err", mErr,
+				)
+			}
+		}
+
+		if !media.IsCMAFIndexableContainer(asset.Container, asset.RelPath) {
+			if markersUpdated {
+				InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.EventBus, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
+			}
+			return nil
+		}
+
+		publishMarkersIfUpdated := func() {
+			if !markersUpdated {
+				return
+			}
+			InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.EventBus, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
+		}
+
+		var raw []byte
+		switch {
+		case len(fusedIndexBlob) > 0:
+			raw = fusedIndexBlob
+		case fusedIndexUnsupported:
+			publishMarkersIfUpdated()
+			return nil
+		default:
+			if deps.IndexBuilder == nil {
+				publishMarkersIfUpdated()
+				return nil
+			}
+			videoIdx, audioIdxs := media.ResolveIndexTrackSelection(asset)
+			var buildErr error
+			raw, buildErr = deps.IndexBuilder.BuildMediaIndex(
+				ctx,
+				backend,
+				asset.RelPath,
+				asset.MtimeNS,
+				videoIdx,
+				audioIdxs,
+			)
+			if buildErr != nil {
+				if errors.Is(buildErr, storage.ErrNotFound) {
+					return nil
+				}
+				if errors.Is(buildErr, cmaf.ErrUnsupported) || errors.Is(buildErr, media.ErrIndexBuilderUnavailable) {
+					publishMarkersIfUpdated()
+					return nil
+				}
+				return buildErr
+			}
+		}
+
+		blobKey, _, err := deps.Blobs.Put(ctx, bytes.NewReader(raw))
+		if err != nil {
+			return fmt.Errorf("jobs: store media index blob for asset %d: %w", asset.AssetID, err)
+		}
+
+		if deps.MediaIndexStore != nil {
+			if err := deps.MediaIndexStore.SetMediaIndexBlob(ctx, asset.AssetID, asset.MediaRevision, blobKey, int16(cmaf.IndexFormatVersion)); err != nil {
+				return fmt.Errorf("jobs: persist media index blob key for asset %d: %w", asset.AssetID, err)
+			}
+		}
+
+		InvalidateAssetAndItems(ctx, deps.AssetResolver, deps.Catalog, deps.EventBus, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
+		return nil
+	})
+
+	deps.Runner.Register(jobs.KindMediaAnalysis, func(ctx context.Context, job jobs.Job) error {
+		var payload MediaAnalysisPayload
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode media_analysis payload: %w", err)
+			}
+		}
+		if payload.AssetID <= 0 || deps.Blobs == nil || deps.Analyzer == nil {
+			return nil
+		}
+		return deps.Analyzer.RunMediaAnalysis(ctx, payload, deps.TargetResolver, deps.ExternalSubtitleStore)
+	})
+
+	deps.Runner.Register(jobs.KindMetadataExport, func(ctx context.Context, job jobs.Job) error {
+		var payload MetadataExportPayload
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode metadata_export payload: %w", err)
+			}
+		}
+		if payload.LibraryID <= 0 {
+			return errors.New("jobs: metadata_export requires positive library_id")
+		}
+		if deps.Metadata == nil || deps.Blobs == nil {
+			return errors.New("jobs: metadata export dependencies unavailable")
+		}
+		codec := strings.ToLower(strings.TrimSpace(payload.Codec))
+		if codec == "" {
+			codec = "goby"
+		}
+		if _, ok := deps.Metadata.Registry().Get(codec); !ok {
+			return fmt.Errorf("jobs: %w: %q", metacodec.ErrUnknownCodec, codec)
+		}
+
+		tmpFile, err := os.CreateTemp("", "goby-meta-export-*.tar.gz")
+		if err != nil {
+			return fmt.Errorf("jobs: create metadata export temp file: %w", err)
+		}
+		tmpPath := tmpFile.Name()
+		defer func() {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}()
+
+		bw := &BoundedFileWriter{W: tmpFile, Limit: MaxMetadataExportBytes}
+		if err := deps.Metadata.ExportLibraryArchive(ctx, payload.LibraryID, codec, bw); err != nil {
+			return fmt.Errorf("jobs: export metadata archive for library %d: %w", payload.LibraryID, err)
+		}
+		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("jobs: rewind metadata export temp file: %w", err)
+		}
+
+		blobKey, sizeBytes, err := deps.Blobs.Put(ctx, tmpFile)
+		if err != nil {
+			return fmt.Errorf("jobs: store metadata export blob for library %d: %w", payload.LibraryID, err)
+		}
+
+		resultPayload := MetadataExportPayload{
+			LibraryID:  payload.LibraryID,
+			Codec:      codec,
+			BlobKey:    blobKey,
+			SizeBytes:  sizeBytes,
+			ExportedAt: nowFn().UTC().Format(time.RFC3339),
+		}
+		if err := deps.Runner.UpdatePayload(ctx, job.ID, resultPayload); err != nil {
+			return fmt.Errorf("jobs: persist metadata export result on job %d: %w", job.ID, err)
+		}
+		return nil
+	})
+}
+
+// BuildTMDBScrapeRequest builds a metadata.ScrapeRequest by combining explicit
+// MetadataImportPayload fields with path-parsed hints and external IDs.
+func BuildTMDBScrapeRequest(payload ingest.MetadataImportPayload, parsed ingest.ParsedMedia, lang string) metadata.ScrapeRequest {
+	kind := strings.ToLower(strings.TrimSpace(payload.Kind))
+	if kind == "" {
+		kind = parsed.Kind
+	}
+
+	req := metadata.ScrapeRequest{
+		ItemID:      payload.ItemID,
+		Kind:        kind,
+		Title:       parsed.Title,
+		ReleaseYear: payload.ReleaseYear,
+		Language:    lang,
+	}
+	if req.ReleaseYear == 0 {
+		req.ReleaseYear = int(parsed.ReleaseYear)
+	}
+
+	switch kind {
+	case ingest.ItemKindSeries:
+		if payload.SeriesTitle != "" {
+			req.Title = payload.SeriesTitle
+		} else if parsed.SeriesTitle != "" {
+			req.Title = parsed.SeriesTitle
+		}
+	case ingest.ItemKindSeason:
+		if payload.SeriesTitle != "" {
+			req.Title = payload.SeriesTitle
+		} else if parsed.SeriesTitle != "" {
+			req.Title = parsed.SeriesTitle
+		}
+		if payload.SeasonNumber > 0 {
+			req.SeasonNumber = payload.SeasonNumber
+		} else {
+			req.SeasonNumber = parsed.SeasonNumber
+		}
+	case ingest.ItemKindEpisode:
+		if payload.SeriesTitle != "" {
+			req.Title = payload.SeriesTitle
+		} else if parsed.SeriesTitle != "" {
+			req.Title = parsed.SeriesTitle
+		}
+		if payload.SeasonNumber > 0 {
+			req.SeasonNumber = payload.SeasonNumber
+		} else {
+			req.SeasonNumber = parsed.SeasonNumber
+		}
+		if payload.EpisodeNumber > 0 {
+			req.EpisodeNumber = payload.EpisodeNumber
+		} else {
+			req.EpisodeNumber = parsed.EpisodeNumber
+		}
+	}
+
+	if len(parsed.ExternalIDs) > 0 || len(payload.ExternalIDs) > 0 {
+		ext := make(map[string]string, len(parsed.ExternalIDs)+len(payload.ExternalIDs))
+		for k, v := range parsed.ExternalIDs {
+			if v != "" {
+				ext[k] = v
+			}
+		}
+		for k, v := range payload.ExternalIDs {
+			if v != "" {
+				ext[k] = v
+			}
+		}
+		if len(ext) > 0 {
+			req.ExternalIDs = ext
+		}
+	}
+
+	return req
+}
+
+func resolveAssetItemID(
+	ctx context.Context,
+	assetID int64,
+	subStore media.ExternalSubtitleStore,
+	fallback media.AssetItemIDResolver,
+) int64 {
+	if assetID <= 0 {
+		return 0
+	}
+	if resolver, ok := subStore.(media.AssetItemIDResolver); ok {
+		if id, err := resolver.ResolveAssetItemID(ctx, assetID); err == nil && id > 0 {
+			return id
+		}
+	}
+	if fallback != nil {
+		if id, err := fallback.ResolveAssetItemID(ctx, assetID); err == nil && id > 0 {
+			return id
+		}
+	}
+	return 0
+}

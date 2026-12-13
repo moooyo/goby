@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
@@ -71,7 +72,7 @@ func TestMockRustBuildIndexHelperProcess(t *testing.T) {
 			}
 			continue
 		}
-		var spec rustBuildIndexSpec
+		var spec media.RustBuildIndexSpec
 		_ = json.Unmarshal(msg.Spec, &spec)
 		for _, f := range fds {
 			_ = f.Close()
@@ -124,7 +125,7 @@ func TestRustBuildMediaIndex_UnsupportedMapsToCMAFError(t *testing.T) {
 	}
 	defer backend.Close()
 
-	_, err = runRustBuildMediaIndex(ctx, pool, backend, "drm.mp4", 12345, 0, []int{1})
+	_, err = media.RunBuildMediaIndex(ctx, pool, backend, "drm.mp4", 12345, 0, []int{1})
 	if !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected cmaf.ErrUnsupported, got %v", err)
 	}
@@ -250,9 +251,9 @@ func TestRealRustBuildMediaIndexParityAndRemux(t *testing.T) {
 		}
 
 		mtimeNS := int64(1735689600_000000000)
-		rustBlob, err := runRustBuildMediaIndex(ctx, pool, backend, relPath, mtimeNS, videoIdx, audioIdxs)
+		rustBlob, err := media.RunBuildMediaIndex(ctx, pool, backend, relPath, mtimeNS, videoIdx, audioIdxs)
 		if err != nil {
-			t.Fatalf("Rust runRustBuildMediaIndex(%s): %v", relPath, err)
+			t.Fatalf("Rust media.RunBuildMediaIndex(%s): %v", relPath, err)
 		}
 
 		rustIdx, _, err := cmaf.UnmarshalMultiAudioIndex(rustBlob, size)
@@ -362,9 +363,9 @@ func TestRealRustBuildMediaIndexParityAndRemux(t *testing.T) {
 
 	// Verify fused Phase 2 probe+build_index executes BOTH in 1 single helper IPC call.
 	beforeJobs := pool.Stats().JobsServed
-	fusedFacts, fusedBlob, unsupReason, err := runRustProbeAndBuildMediaIndex(ctx, pool, backend, "sample.mkv", 1735689600_000000000)
+	fusedFacts, fusedBlob, unsupReason, err := media.RunProbeAndBuildMediaIndex(ctx, pool, backend, "sample.mkv", 1735689600_000000000)
 	if err != nil {
-		t.Fatalf("runRustProbeAndBuildMediaIndex(sample.mkv): %v", err)
+		t.Fatalf("media.RunProbeAndBuildMediaIndex(sample.mkv): %v", err)
 	}
 	if pool.Stats().JobsServed != beforeJobs+1 {
 		t.Fatalf("expected fused probe+index to consume 1 helper job, got delta=%d", pool.Stats().JobsServed-beforeJobs)
@@ -380,7 +381,7 @@ func TestRealRustBuildMediaIndexParityAndRemux(t *testing.T) {
 	}
 
 	// Corrupt file must deterministically return cmaf.ErrUnsupported (no fallback loop).
-	if _, err := runRustBuildMediaIndex(ctx, pool, backend, "corrupt.mkv", 0, 0, nil); !errors.Is(err, cmaf.ErrUnsupported) {
+	if _, err := media.RunBuildMediaIndex(ctx, pool, backend, "corrupt.mkv", 0, 0, nil); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected cmaf.ErrUnsupported for corrupt.mkv, got %v", err)
 	}
 
@@ -430,7 +431,7 @@ func TestRealRustBuildMediaIndexParityAndRemux(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mediaplane.NewService: %v", err)
 	}
-	mpSvc.SetMediaIndexBuilder(&rustMediaIndexBuilder{pool: pool})
+	mpSvc.SetMediaIndexBuilder(media.NewRustMediaIndexBuilder(pool))
 
 	tok, _, err := signer.Sign(ticket.Claims{
 		SessionID:      1,

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
@@ -30,7 +31,7 @@ func TestRustMediaJobsMockHelper(t *testing.T) {
 
 func writeMockSubRecord(w io.Writer, streamIdx int, codec string, data []byte) error {
 	var hdr [1 + 4 + 2]byte
-	hdr[0] = rustSubRecordKindSubtitle
+	hdr[0] = media.RustSubRecordKindSubtitle
 	binary.BigEndian.PutUint32(hdr[1:5], uint32(int32(streamIdx)))
 	binary.BigEndian.PutUint16(hdr[5:7], uint16(len(codec)))
 	if _, err := w.Write(hdr[:]); err != nil {
@@ -50,7 +51,7 @@ func writeMockSubRecord(w io.Writer, streamIdx int, codec string, data []byte) e
 
 func writeMockFontRecord(w io.Writer, streamIdx int, filename, mime string, data []byte) error {
 	var hdr [1 + 4 + 2]byte
-	hdr[0] = rustSubRecordKindAttachment
+	hdr[0] = media.RustSubRecordKindAttachment
 	binary.BigEndian.PutUint32(hdr[1:5], uint32(int32(streamIdx)))
 	binary.BigEndian.PutUint16(hdr[5:7], uint16(len(filename)))
 	if _, err := w.Write(hdr[:]); err != nil {
@@ -176,7 +177,7 @@ func runRustMediaJobsMockHelper() int {
 
 			switch msg.Kind {
 			case helperwire.JobKindExtractSubs:
-				var spec rustExtractSubsSpec
+				var spec media.RustExtractSubsSpec
 				if err := json.Unmarshal(msg.Spec, &spec); err != nil {
 					closeAll()
 					_ = conn.Send(helperwire.Message{
@@ -218,7 +219,7 @@ func runRustMediaJobsMockHelper() int {
 				})
 
 			case helperwire.JobKindBuildBIF:
-				var spec rustBuildBIFSpec
+				var spec media.RustBuildBIFSpec
 				if err := json.Unmarshal(msg.Spec, &spec); err != nil {
 					closeAll()
 					_ = conn.Send(helperwire.Message{
@@ -253,14 +254,14 @@ func runRustMediaJobsMockHelper() int {
 				})
 
 			case helperwire.JobKindDetectMarkers:
-				var spec rustDetectMarkersSpec
+				var spec media.RustDetectMarkersSpec
 				_ = json.Unmarshal(msg.Spec, &spec)
 				if inFD != nil {
 					_, _ = io.ReadAll(inFD)
 				}
 				closeAll()
-				resBytes, _ := json.Marshal(rustDetectMarkersOutput{
-					Markers: []rustDetectedMarker{
+				resBytes, _ := json.Marshal(media.RustDetectMarkersOutput{
+					Markers: []media.DetectedMarker{
 						{Kind: "intro", StartMS: 60_000, EndMS: 145_000, Title: "Intro", Confidence: 0.92},
 						{Kind: "credits", StartMS: 1_320_000, EndMS: 1_440_000, Title: "Credits", Confidence: 0.88},
 					},
@@ -326,7 +327,7 @@ func TestRustSubtitleExtract_BinaryParser(t *testing.T) {
 		t.Fatalf("write vtt record: %v", err)
 	}
 
-	subs, fonts, err := parseRustExtractedSubStream(&buf)
+	subs, fonts, err := media.ParseExtractedSubStream(&buf)
 	if err != nil {
 		t.Fatalf("parseRustExtractedSubStream: %v", err)
 	}
@@ -347,11 +348,11 @@ func TestRustSubtitleExtract_BinaryParser(t *testing.T) {
 	}
 
 	// Reject unknown record kind.
-	if _, _, err := parseRustExtractedSubStream(bytes.NewReader([]byte{99, 0, 0, 0, 1})); err == nil {
+	if _, _, err := media.ParseExtractedSubStream(bytes.NewReader([]byte{99, 0, 0, 0, 1})); err == nil {
 		t.Fatal("expected error for unknown record kind")
 	}
 	// Reject truncated record.
-	if _, _, err := parseRustExtractedSubStream(bytes.NewReader([]byte{rustSubRecordKindSubtitle, 0, 0})); err == nil {
+	if _, _, err := media.ParseExtractedSubStream(bytes.NewReader([]byte{media.RustSubRecordKindSubtitle, 0, 0})); err == nil {
 		t.Fatal("expected error for truncated record")
 	}
 }
@@ -373,7 +374,7 @@ func TestRustSubtitleExtract_EndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	subs, fonts, err := runRustSubtitleExtract(ctx, pool, backend, "episode01.mkv", []int{2, 3}, true)
+	subs, fonts, err := media.RunExtractSubtitles(ctx, pool, backend, "episode01.mkv", []int{2, 3}, true)
 	if err != nil {
 		t.Fatalf("runRustSubtitleExtract: %v", err)
 	}
@@ -412,7 +413,7 @@ func TestRustBuildBIF_EndToEnd(t *testing.T) {
 	defer cancel()
 
 	// 1. Zero-copy POSIX file fd path.
-	raw, err := runRustBuildBIF(ctx, pool, posixBackend, "movie.mp4", 5_000, 320)
+	raw, err := media.RunBuildBIF(ctx, pool, posixBackend, "movie.mp4", 5_000, 320)
 	if err != nil {
 		t.Fatalf("runRustBuildBIF (POSIX): %v", err)
 	}
@@ -434,7 +435,7 @@ func TestRustBuildBIF_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
 	}
-	rawMem, err := runRustBuildBIF(ctx, pool, memBackend, "stream.mkv", 10_000, 320)
+	rawMem, err := media.RunBuildBIF(ctx, pool, memBackend, "stream.mkv", 10_000, 320)
 	if err != nil {
 		t.Fatalf("runRustBuildBIF (MemoryBackend): %v", err)
 	}
@@ -447,7 +448,7 @@ func TestRustBuildBIF_EndToEnd(t *testing.T) {
 	}
 
 	// 3. Disabled pool returns ErrFallbackRequired.
-	if _, err := runRustBuildBIF(ctx, nil, posixBackend, "movie.mp4", 10_000, 320); !errors.Is(err, gpupool.ErrFallbackRequired) {
+	if _, err := media.RunBuildBIF(ctx, nil, posixBackend, "movie.mp4", 10_000, 320); !errors.Is(err, gpupool.ErrFallbackRequired) {
 		t.Fatalf("expected ErrFallbackRequired for nil pool, got %v", err)
 	}
 }
@@ -467,7 +468,7 @@ func TestRustDetectMarkers_EndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	markers, err := runRustDetectMarkers(ctx, pool, backend, "ep01.mkv", 1_440_000)
+	markers, err := media.RunDetectMarkers(ctx, pool, backend, "ep01.mkv", 1_440_000)
 	if err != nil {
 		t.Fatalf("runRustDetectMarkers: %v", err)
 	}
