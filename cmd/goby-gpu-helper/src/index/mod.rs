@@ -43,7 +43,7 @@ pub struct BuildIndexSpec {
 
 /// Structured telemetry emitted in `OutgoingMessage::Done.result` alongside the
 /// binary `goby.idx.v2` blob streamed to the `out` fd.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct BuildIndexResult {
     pub container: String,
     pub duration_ms: i64,

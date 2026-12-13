@@ -66,6 +66,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		NATSURL:           cfg.NATSURL,
 		NATSToken:         cfg.NATSToken,
 		NATSStream:        cfg.NATSStream,
+		NATSReplicas:      cfg.NATSReplicas,
 	})
 	if err != nil {
 		pools.Close()

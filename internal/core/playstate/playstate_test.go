@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/moooyo/goby/internal/platform/bus"
 )
 
@@ -993,5 +995,356 @@ func TestRefreshContainerRollupsAndPlaybackEventSQL(t *testing.T) {
 		DeliveryTier: "direct_play",
 	}); err != nil {
 		t.Fatalf("RecordPlaybackEvent(nil pool) = %v, want nil", err)
+	}
+}
+
+func TestRecordPeerCriticalAcceptsFavoriteAndUnwatchWithOlderLastPlayed(t *testing.T) {
+	ctx := context.Background()
+	sharedBus := bus.NewMemoryBus("node-a")
+	defer sharedBus.Close()
+
+	store := NewMemoryStore()
+	svc := NewService(store, sharedBus, Config{NodeID: "node-a", FlushInterval: time.Hour})
+	svc.Start(ctx)
+	defer svc.Stop()
+
+	var mu sync.Mutex
+	var hookStates []ItemState
+	svc.OnDelta(func(st ItemState) {
+		mu.Lock()
+		hookStates = append(hookStates, st)
+		mu.Unlock()
+	})
+
+	tEarlier := time.Unix(1_700_000_000, 0).UTC()
+	tStop := tEarlier.Add(30 * time.Second)
+	tFav := tStop.Add(2 * time.Second)
+	tUnwatch := tStop.Add(4 * time.Second)
+	tStale := tStop.Add(-5 * time.Second)
+
+	// 1. Local node commits ReportStopped at tStop -> sets lastCritical to tStop.
+	stopped, err := svc.ReportStopped(ctx, 10, 7, 42, 950_000, 1_000_000, tStop)
+	if err != nil {
+		t.Fatalf("ReportStopped: %v", err)
+	}
+	if stopped.EventUnixMS != tStop.UnixMilli() {
+		t.Fatalf("stopped.EventUnixMS = %d, want %d", stopped.EventUnixMS, tStop.UnixMilli())
+	}
+
+	// 2. Peer sends SetFavorite(true) with EventUnixMS > tStop even though LastPlayedUnix < tStop.
+	rawFav, err := json.Marshal(ItemState{
+		UserID:         7,
+		ItemID:         42,
+		Watched:        true,
+		Favorite:       true,
+		PlayCount:      1,
+		LastPlayedUnix: tEarlier.UnixMilli(),
+		EventUnixMS:    tFav.UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("marshal fav: %v", err)
+	}
+	if err := sharedBus.Dispatch(ctx, bus.Event{
+		Topic:     bus.TopicPlaystate,
+		NodeID:    "node-b",
+		Timestamp: tFav,
+		Payload:   rawFav,
+	}); err != nil {
+		t.Fatalf("dispatch peer fav: %v", err)
+	}
+
+	// 3. Peer sends SetWatched(false) with EventUnixMS > tFav even though LastPlayedUnix < tStop.
+	rawUnwatch, err := json.Marshal(ItemState{
+		UserID:         7,
+		ItemID:         42,
+		Watched:        false,
+		Favorite:       true,
+		PlayCount:      1,
+		LastPlayedUnix: tEarlier.UnixMilli(),
+		EventUnixMS:    tUnwatch.UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("marshal unwatch: %v", err)
+	}
+	if err := sharedBus.Dispatch(ctx, bus.Event{
+		Topic:     bus.TopicPlaystate,
+		NodeID:    "node-b",
+		Timestamp: tUnwatch,
+		Payload:   rawUnwatch,
+	}); err != nil {
+		t.Fatalf("dispatch peer unwatch: %v", err)
+	}
+
+	// 4. Stale peer event with EventUnixMS < tUnwatch must still be rejected.
+	rawStale, err := json.Marshal(ItemState{
+		UserID:         7,
+		ItemID:         42,
+		Watched:        true,
+		Favorite:       false,
+		LastPlayedUnix: tStop.UnixMilli(),
+		EventUnixMS:    tStale.UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("marshal stale: %v", err)
+	}
+	if err := sharedBus.Dispatch(ctx, bus.Event{
+		Topic:     bus.TopicPlaystate,
+		NodeID:    "node-b",
+		Timestamp: tStale,
+		Payload:   rawStale,
+	}); err != nil {
+		t.Fatalf("dispatch stale peer: %v", err)
+	}
+
+	mu.Lock()
+	got := append([]ItemState(nil), hookStates...)
+	mu.Unlock()
+
+	if len(got) != 3 {
+		t.Fatalf("expected 3 hook calls (local stop + peer fav + peer unwatch, stale rejected), got %d: %+v", len(got), got)
+	}
+	if !got[1].Favorite || got[1].EventUnixMS != tFav.UnixMilli() {
+		t.Fatalf("peer SetFavorite hook mismatch: %+v", got[1])
+	}
+	if got[2].Watched || !got[2].Favorite || got[2].EventUnixMS != tUnwatch.UnixMilli() {
+		t.Fatalf("peer SetWatched(false) hook mismatch: %+v", got[2])
+	}
+}
+
+func TestTelemetryBatcherMicroBatchFlushAndGracefulStop(t *testing.T) {
+	// Verify bulk UNNEST SQL structure for playback_events.
+	for _, must := range []string{
+		"INSERT INTO playback_events",
+		"FROM unnest(",
+		"NULLIF(u.asset_id, 0)",
+		"NULLIF(u.session_id, 0)",
+		"$10::text[]",
+	} {
+		if !strings.Contains(pgInsertPlaybackEventBatchSQL, must) {
+			t.Errorf("pgInsertPlaybackEventBatchSQL missing %q:\n%s", must, pgInsertPlaybackEventBatchSQL)
+		}
+	}
+
+	var (
+		mu      sync.Mutex
+		batches [][]PlaybackEvent
+		total   atomic.Int64
+	)
+	store := NewPGStore(nil)
+	store.telemetryBatchSize = 4
+	store.telemetryFlushInterval = 40 * time.Millisecond
+	store.telemetryQueueSize = 64
+	store.telemetryFlushFn = func(_ context.Context, batch []PlaybackEvent) error {
+		mu.Lock()
+		batches = append(batches, batch)
+		mu.Unlock()
+		total.Add(int64(len(batch)))
+		return nil
+	}
+
+	ctx := context.Background()
+
+	// 1. When telemetry is not running, RecordPlaybackEvent falls back to direct single-row insert.
+	if err := store.RecordPlaybackEvent(ctx, PlaybackEvent{UserID: 1, ItemID: 10, EventKind: "start"}); err != nil {
+		t.Fatalf("direct fallback RecordPlaybackEvent: %v", err)
+	}
+	if got := total.Load(); got != 1 {
+		t.Fatalf("direct fallback flushed %d events, want 1", got)
+	}
+
+	// Reset recorded batches and wire store into Service so Start/Stop manage telemetry lifecycle.
+	mu.Lock()
+	batches = nil
+	mu.Unlock()
+	total.Store(0)
+
+	svc := NewService(store, nil, Config{NodeID: "node-telem", FlushInterval: time.Hour})
+	svc.Start(ctx)
+
+	// 2. Enqueue 5 events: first 4 must flush immediately on batch-size threshold,
+	//    remaining 1 must flush on periodic timer.
+	for i := int64(1); i <= 5; i++ {
+		if err := store.RecordPlaybackEvent(ctx, PlaybackEvent{
+			UserID:     7,
+			ItemID:     i,
+			EventKind:  "stop",
+			PositionMS: i * 1000,
+		}); err != nil {
+			t.Fatalf("RecordPlaybackEvent(%d): %v", i, err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for total.Load() < 5 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := total.Load(); got != 5 {
+		t.Fatalf("expected 5 flushed events after threshold + timer, got %d", got)
+	}
+	mu.Lock()
+	firstBatchLen := len(batches[0])
+	mu.Unlock()
+	if firstBatchLen != 4 {
+		t.Fatalf("first micro-batch size = %d, want 4", firstBatchLen)
+	}
+
+	// 3. Enqueue 3 more events (< batchSize, with long timer) and immediately call svc.Stop().
+	//    Graceful shutdown must drain and flush all 3 buffered events before Stop() returns.
+	for i := int64(6); i <= 8; i++ {
+		if err := store.RecordPlaybackEvent(ctx, PlaybackEvent{
+			UserID:     7,
+			ItemID:     i,
+			EventKind:  "watched",
+			PositionMS: 0,
+		}); err != nil {
+			t.Fatalf("RecordPlaybackEvent(%d): %v", i, err)
+		}
+	}
+	svc.Stop()
+
+	if got := total.Load(); got != 8 {
+		t.Fatalf("expected Stop() to drain all 8 buffered events, got %d", got)
+	}
+	if store.telemetryRunning.Load() {
+		t.Fatal("telemetryRunning should be false after Service.Stop()")
+	}
+
+	// 4. Non-blocking drop when buffer is full so telemetry never stalls stop storms.
+	blockCh := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	dropStore := NewPGStore(nil)
+	dropStore.telemetryBatchSize = 1
+	dropStore.telemetryFlushInterval = time.Hour
+	dropStore.telemetryQueueSize = 2
+	dropStore.telemetryFlushFn = func(_ context.Context, _ []PlaybackEvent) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-blockCh
+		return nil
+	}
+	dropStore.StartTelemetry(ctx)
+	_ = dropStore.RecordPlaybackEvent(ctx, PlaybackEvent{UserID: 1, ItemID: 1, EventKind: "stop"})
+	<-entered
+	start := time.Now()
+	for i := int64(2); i <= 50; i++ {
+		if err := dropStore.RecordPlaybackEvent(ctx, PlaybackEvent{UserID: 1, ItemID: i, EventKind: "stop"}); err != nil {
+			t.Fatalf("overflow RecordPlaybackEvent(%d): %v", i, err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("full telemetry buffer stalled RecordPlaybackEvent for %v", elapsed)
+	}
+	close(blockCh)
+	if err := dropStore.StopTelemetry(ctx); err != nil {
+		t.Fatalf("StopTelemetry: %v", err)
+	}
+}
+
+type spyTxBus struct {
+	*bus.MemoryBus
+	pubCount    atomic.Int64
+	txPubCount  atomic.Int64
+	lastPayload atomic.Value
+}
+
+func (s *spyTxBus) Publish(ctx context.Context, topic bus.Topic, payload any) error {
+	if topic == bus.TopicPlaystate {
+		s.pubCount.Add(1)
+		s.lastPayload.Store(payload)
+	}
+	return s.MemoryBus.Publish(ctx, topic, payload)
+}
+
+func (s *spyTxBus) PublishTx(_ context.Context, _ pgx.Tx, topic bus.Topic, payload any) (int64, error) {
+	if topic == bus.TopicPlaystate {
+		s.txPubCount.Add(1)
+		s.lastPayload.Store(payload)
+	}
+	return 1, nil
+}
+
+type txAwareFieldStore struct {
+	*MemoryStore
+	txPub TxEventPublisher
+}
+
+func (t *txAwareFieldStore) SetTxPublisher(pub TxEventPublisher) {
+	t.txPub = pub
+}
+
+func (t *txAwareFieldStore) PublishesPlaystateInTx() bool {
+	return t.txPub != nil
+}
+
+func TestPublishesPlaystateInTxSkipsDuplicateExternalPublish(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. PGStore auto-wiring in NewService when eventBus implements TxEventPublisher.
+	memBus := bus.NewMemoryBus("node-mem")
+	defer memBus.Close()
+	pgNoTx := NewPGStore(nil)
+	_ = NewService(pgNoTx, memBus, Config{NodeID: "node-mem"})
+	if pgNoTx.PublishesPlaystateInTx() {
+		t.Fatal("PGStore.PublishesPlaystateInTx() should be false with non-transactional MemoryBus")
+	}
+
+	txBus := &spyTxBus{MemoryBus: bus.NewMemoryBus("node-tx")}
+	defer txBus.Close()
+	pgWithTx := NewPGStore(nil)
+	_ = NewService(pgWithTx, txBus, Config{NodeID: "node-tx"})
+	if !pgWithTx.PublishesPlaystateInTx() {
+		t.Fatal("PGStore.PublishesPlaystateInTx() should be true when wired with TxEventPublisher")
+	}
+
+	// 2. Service skips redundant external eventBus.Publish when store publishes in tx.
+	inTxStore := &txAwareFieldStore{MemoryStore: NewMemoryStore()}
+	svcInTx := NewService(inTxStore, txBus, Config{NodeID: "node-tx", FlushInterval: time.Hour})
+	if !inTxStore.PublishesPlaystateInTx() {
+		t.Fatal("expected NewService to auto-wire SetTxPublisher on txAwareFieldStore")
+	}
+
+	var localHooks atomic.Int64
+	svcInTx.OnDelta(func(st ItemState) {
+		if st.EventUnixMS <= 0 {
+			t.Errorf("expected EventUnixMS > 0 in local hook, got %+v", st)
+		}
+		localHooks.Add(1)
+	})
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	if _, err := svcInTx.ReportStopped(ctx, 1, 7, 42, 950_000, 1_000_000, now); err != nil {
+		t.Fatalf("ReportStopped: %v", err)
+	}
+	if _, err := svcInTx.SetWatched(ctx, 7, 42, false, now.Add(time.Second)); err != nil {
+		t.Fatalf("SetWatched(false): %v", err)
+	}
+	if _, err := svcInTx.SetFavorite(ctx, 7, 42, true); err != nil {
+		t.Fatalf("SetFavorite: %v", err)
+	}
+
+	if got := localHooks.Load(); got != 3 {
+		t.Fatalf("local hooks fired %d times, want 3", got)
+	}
+	if got := txBus.pubCount.Load(); got != 0 {
+		t.Fatalf("expected 0 external TopicPlaystate publishes when store publishes in tx, got %d", got)
+	}
+
+	// 3. When store does NOT publish in tx, Service publishes every critical transition externally.
+	plainBus := &spyTxBus{MemoryBus: bus.NewMemoryBus("node-plain")}
+	defer plainBus.Close()
+	svcPlain := NewService(NewMemoryStore(), plainBus, Config{NodeID: "node-plain", FlushInterval: time.Hour})
+	if _, err := svcPlain.ReportStopped(ctx, 2, 7, 43, 50_000, 1_000_000, now); err != nil {
+		t.Fatalf("plain ReportStopped: %v", err)
+	}
+	if _, err := svcPlain.SetWatched(ctx, 7, 43, true, now.Add(time.Second)); err != nil {
+		t.Fatalf("plain SetWatched: %v", err)
+	}
+	if _, err := svcPlain.SetFavorite(ctx, 7, 43, true); err != nil {
+		t.Fatalf("plain SetFavorite: %v", err)
+	}
+	if got := plainBus.pubCount.Load(); got != 3 {
+		t.Fatalf("expected 3 external TopicPlaystate publishes for non-tx store, got %d", got)
 	}
 }

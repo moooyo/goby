@@ -149,7 +149,9 @@ func (m *MemoryStore) SetFavoriteState(_ context.Context, userID, itemID int64, 
 			favoriteUpdatedMS: ts,
 		}
 		m.data[key] = rec
-		return rec.state, nil
+		out := rec.state
+		out.EventUnixMS = ts
+		return out, nil
 	}
 	if rec.favoriteUpdatedMS == 0 || rec.favoriteUpdatedMS <= ts {
 		rec.state.Favorite = favorite
@@ -158,7 +160,9 @@ func (m *MemoryStore) SetFavoriteState(_ context.Context, userID, itemID int64, 
 		rec.favoriteUpdatedMS = ts
 	}
 	m.data[key] = rec
-	return rec.state, nil
+	out := rec.state
+	out.EventUnixMS = ts
+	return out, nil
 }
 
 func (m *MemoryStore) SetWatchedState(_ context.Context, userID, itemID int64, watched bool, updatedAt time.Time) (ItemState, error) {
@@ -180,7 +184,9 @@ func (m *MemoryStore) SetWatchedState(_ context.Context, userID, itemID int64, w
 			rec.positionUpdatedMS = ts
 		}
 		m.data[key] = rec
-		return rec.state, nil
+		out := rec.state
+		out.EventUnixMS = ts
+		return out, nil
 	}
 	if rec.watchedUpdatedMS == 0 || rec.watchedUpdatedMS <= ts {
 		rec.state.Watched = watched
@@ -204,7 +210,9 @@ func (m *MemoryStore) SetWatchedState(_ context.Context, userID, itemID int64, w
 		}
 	}
 	m.data[key] = rec
-	return rec.state, nil
+	out := rec.state
+	out.EventUnixMS = ts
+	return out, nil
 }
 
 func (m *MemoryStore) RecordStoppedState(_ context.Context, userID, itemID, positionMS, durationMS int64, updatedAt time.Time) (ItemState, error) {
@@ -230,7 +238,9 @@ func (m *MemoryStore) RecordStoppedState(_ context.Context, userID, itemID, posi
 			rec.watchedUpdatedMS = ts
 		}
 		m.data[key] = rec
-		return rec.state, nil
+		out := rec.state
+		out.EventUnixMS = ts
+		return out, nil
 	}
 	if completed {
 		if rec.watchedUpdatedMS == 0 || rec.watchedUpdatedMS <= ts {
@@ -257,7 +267,9 @@ func (m *MemoryStore) RecordStoppedState(_ context.Context, userID, itemID, posi
 		rec.positionUpdatedMS = ts
 	}
 	m.data[key] = rec
-	return rec.state, nil
+	out := rec.state
+	out.EventUnixMS = ts
+	return out, nil
 }
 
 func (m *MemoryStore) Get(_ context.Context, userID, itemID int64) (ItemState, bool, error) {

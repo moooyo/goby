@@ -59,6 +59,8 @@ type Config struct {
 	NATSURL                string
 	NATSToken              string
 	NATSStream             string
+	NATSReplicas           int
+	AllowSharedFSBlobs     bool
 	TicketSecret           string
 	TicketKeys             string
 	TicketKeysFile         string
@@ -290,6 +292,22 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if natsStream == "" {
 		natsStream = bus.DefaultNATSStream
 	}
+	natsReplicas := 0
+	if raw := strings.TrimSpace(getenv("GOBY_NATS_REPLICAS")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 5 {
+			return Config{}, fmt.Errorf("config: invalid GOBY_NATS_REPLICAS %q: must be integer in [1, 5]", raw)
+		}
+		natsReplicas = v
+	}
+	allowSharedFSBlobs := false
+	if raw := strings.TrimSpace(getenv("GOBY_ALLOW_SHARED_FS_BLOBS")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: invalid GOBY_ALLOW_SHARED_FS_BLOBS %q: %w", raw, err)
+		}
+		allowSharedFSBlobs = b
+	}
 
 	ticketKeys := getenv("GOBY_TICKET_KEYS")
 	ticketKeysFile := strings.TrimSpace(getenv("GOBY_TICKET_KEYS_FILE"))
@@ -341,6 +359,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		NATSURL:                strings.TrimSpace(getenv("GOBY_NATS_URL")),
 		NATSToken:              strings.TrimSpace(getenv("GOBY_NATS_TOKEN")),
 		NATSStream:             natsStream,
+		NATSReplicas:           natsReplicas,
+		AllowSharedFSBlobs:     allowSharedFSBlobs,
 		TicketSecret:           getenv("GOBY_TICKET_SECRET"),
 		TicketKeys:             ticketKeys,
 		TicketKeysFile:         ticketKeysFile,
@@ -534,6 +554,10 @@ func (c Config) ValidateForPG() error {
 	}
 	if _, err := ticket.ParseKeyRing(ticketKeys, c.TicketSecret); err != nil {
 		return fmt.Errorf("config: GOBY_TICKET_KEYS, GOBY_TICKET_KEYS_FILE, or GOBY_TICKET_SECRET (>=%d bytes) is required: %w", minSecretBytes, err)
+	}
+	hasS3 := strings.TrimSpace(c.S3Endpoint) != "" && strings.TrimSpace(c.S3Bucket) != ""
+	if len(c.PeerURLs) > 0 && !hasS3 && !c.AllowSharedFSBlobs {
+		return errors.New("config: multi-node HA (GOBY_PEER_URLS) requires shared S3 storage (GOBY_S3_ENDPOINT + GOBY_S3_BUCKET) or explicit GOBY_ALLOW_SHARED_FS_BLOBS=true")
 	}
 	return nil
 }

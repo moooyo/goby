@@ -188,6 +188,54 @@ func (r *PGRepository) QueryLongTail(ctx context.Context, access UserAccess, fil
 	return items, total, nil
 }
 
+func buildDirectWatchedExistsSQL(userArg string) string {
+	return fmt.Sprintf(
+		"EXISTS (SELECT 1 FROM user_item_state uis WHERE uis.user_id = %s AND uis.item_id = ci.id AND uis.watched)",
+		userArg,
+	)
+}
+
+func buildContainerWatchedExistsSQL(userArg string) string {
+	return fmt.Sprintf(`EXISTS (
+		SELECT 1
+		FROM user_container_state ucs
+		JOIN libraries l ON l.id = ci.library_id
+		JOIN container_item_counts cic
+		  ON cic.container_id = ci.id
+		 AND cic.scheme = l.default_ordering_scheme
+		WHERE ucs.user_id = %s
+		  AND ucs.container_id = ci.id
+		  AND ucs.scheme = l.default_ordering_scheme
+		  AND cic.total_count > 0
+		  AND ucs.watched_count >= cic.total_count
+	)`, userArg)
+}
+
+func buildUserWatchedItemIDsUnionSQL(userArg, baseWhere string) string {
+	return fmt.Sprintf(`
+		SELECT uis.item_id AS item_id
+		FROM user_item_state uis
+		JOIN catalog_items ci ON ci.id = uis.item_id
+		WHERE uis.user_id = %s
+		  AND uis.watched
+		  AND %s
+		UNION
+		SELECT ucs.container_id AS item_id
+		FROM user_container_state ucs
+		JOIN catalog_items ci ON ci.id = ucs.container_id
+		JOIN libraries l ON l.id = ci.library_id
+		JOIN container_item_counts cic
+		  ON cic.container_id = ci.id
+		 AND cic.scheme = l.default_ordering_scheme
+		WHERE ucs.user_id = %s
+		  AND ucs.scheme = l.default_ordering_scheme
+		  AND cic.total_count > 0
+		  AND ucs.watched_count >= cic.total_count
+		  AND %s`,
+		userArg, baseWhere, userArg, baseWhere,
+	)
+}
+
 func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any, bool) {
 	if filter.Offset < 0 {
 		filter.Offset = 0
@@ -302,11 +350,7 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 							0,
 							%s - (
 								SELECT COUNT(*)::int
-								FROM user_item_state uis
-								JOIN catalog_items ci ON ci.id = uis.item_id
-								WHERE uis.user_id = %s
-								  AND uis.watched
-								  AND %s
+								FROM (%s) w
 							)
 						)::int AS total_count
 					),
@@ -314,13 +358,8 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 						SELECT ci.id
 						FROM catalog_items ci
 						WHERE %s
-						  AND NOT EXISTS (
-							SELECT 1
-							FROM user_item_state uis
-							WHERE uis.user_id = %s
-							  AND uis.item_id = ci.id
-							  AND uis.watched
-						  )
+						  AND NOT %s
+						  AND NOT %s
 						ORDER BY %s
 						LIMIT %s OFFSET %s
 					),
@@ -330,8 +369,9 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 					),
 					%s
 					%s`,
-					totalLibExpr, userArg, baseWhere,
-					baseWhere, userArg, orderSQL, limitArg, offsetArg,
+					totalLibExpr, buildUserWatchedItemIDsUnionSQL(userArg, baseWhere),
+					baseWhere, buildDirectWatchedExistsSQL(userArg), buildContainerWatchedExistsSQL(userArg),
+					orderSQL, limitArg, offsetArg,
 					pageDurationsCTE,
 					buildCountedPageWithUserTail(userArg, true),
 				)
@@ -339,13 +379,11 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 			}
 
 			selectSQL := fmt.Sprintf(`
-				WITH matched AS (
+				WITH watched_ids AS (%s),
+				matched AS (
 					SELECT ci.id, ci.sort_title, ci.added_at, ci.premiere_date, ci.release_year, ci.community_rating
-					FROM user_item_state uis
-					JOIN catalog_items ci ON ci.id = uis.item_id
-					WHERE uis.user_id = %s
-					  AND uis.watched
-					  AND %s
+					FROM watched_ids w
+					JOIN catalog_items ci ON ci.id = w.item_id
 				),
 				counted AS (SELECT COUNT(*)::int AS total_count FROM matched),
 				page_ids AS (
@@ -360,7 +398,8 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 				),
 				%s
 				%s`,
-				userArg, baseWhere, orderSQL, limitArg, offsetArg, pageDurationsCTE,
+				buildUserWatchedItemIDsUnionSQL(userArg, baseWhere),
+				orderSQL, limitArg, offsetArg, pageDurationsCTE,
 				buildCountedPageWithUserTail(userArg, true),
 			)
 			return selectSQL, args, true
@@ -460,13 +499,15 @@ func buildLongTailQuery(access UserAccess, filter LongTailFilter) (string, []any
 		hasFacetOrAccessFilter = true
 		if *filter.Watched {
 			conds = append(conds, fmt.Sprintf(
-				"EXISTS (SELECT 1 FROM user_item_state uis WHERE uis.user_id = %s AND uis.item_id = ci.id AND uis.watched)",
-				userArg,
+				"(%s OR %s)",
+				buildDirectWatchedExistsSQL(userArg),
+				buildContainerWatchedExistsSQL(userArg),
 			))
 		} else {
 			conds = append(conds, fmt.Sprintf(
-				"NOT EXISTS (SELECT 1 FROM user_item_state uis WHERE uis.user_id = %s AND uis.item_id = ci.id AND uis.watched)",
-				userArg,
+				"(NOT %s AND NOT %s)",
+				buildDirectWatchedExistsSQL(userArg),
+				buildContainerWatchedExistsSQL(userArg),
 			))
 		}
 	}

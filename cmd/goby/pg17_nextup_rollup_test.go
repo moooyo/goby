@@ -101,9 +101,12 @@ func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
 	t3 := t2.Add(time.Hour)
 
 	// 3. Watch ep1 -> NextUp proposes ep2; series has UnplayedCount = 2.
+	// Direct psStore writes bypass playstate.Service hooks that bump catSvc's
+	// playstate generation, so invalidate the user's Home cache explicitly.
 	if _, err := psStore.SetWatchedState(ctx, userID, ep1, true, t1); err != nil {
 		t.Fatalf("SetWatchedState(ep1, true): %v", err)
 	}
+	catSvc.InvalidateUser(userID)
 	nextUp, err := catSvc.HomeNextUp(ctx, access, 10)
 	if err != nil || len(nextUp) != 1 || nextUp[0].ID != ep2 {
 		t.Fatalf("HomeNextUp after ep1 watched = %+v (err=%v), want ep2 (%d)", nextUp, err, ep2)
@@ -117,6 +120,7 @@ func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
 	if _, err := psStore.RecordStoppedState(ctx, userID, ep2, 950_000, 1_000_000, t2); err != nil {
 		t.Fatalf("RecordStoppedState(ep2, 95%%): %v", err)
 	}
+	catSvc.InvalidateUser(userID)
 	nextUp, err = catSvc.HomeNextUp(ctx, access, 10)
 	if err != nil || len(nextUp) != 1 || nextUp[0].ID != ep3 {
 		t.Fatalf("HomeNextUp after ep2 completed = %+v (err=%v), want ep3 (%d)", nextUp, err, ep3)
@@ -126,6 +130,7 @@ func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
 	if _, err := psStore.SetWatchedState(ctx, userID, ep2, false, t3); err != nil {
 		t.Fatalf("SetWatchedState(ep2, false): %v", err)
 	}
+	catSvc.InvalidateUser(userID)
 	nextUp, err = catSvc.HomeNextUp(ctx, access, 10)
 	if err != nil || len(nextUp) != 1 || nextUp[0].ID != ep2 {
 		t.Fatalf("HomeNextUp after ep2 unwatched = %+v (err=%v), want ep2 (%d)", nextUp, err, ep2)
@@ -135,6 +140,7 @@ func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
 	if _, err := psStore.SetWatchedState(ctx, userID, ep1, false, t3.Add(time.Minute)); err != nil {
 		t.Fatalf("SetWatchedState(ep1, false): %v", err)
 	}
+	catSvc.InvalidateUser(userID)
 	nextUp, err = catSvc.HomeNextUp(ctx, access, 10)
 	if err != nil || len(nextUp) != 0 {
 		t.Fatalf("HomeNextUp after all unwatched = %+v (err=%v), want empty", nextUp, err)

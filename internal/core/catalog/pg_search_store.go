@@ -71,7 +71,7 @@ const searchDocSelectColsSQL = `
 	COALESCE(ci.release_year, 0),
 	ci.premiere_date,
 	ci.added_at,
-	COALESCE(ci.community_rating, 0),
+	COALESCE(ci.community_rating, -1)::real,
 	COALESCE(ci.parental_rating, 0),
 	COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
 	COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,

@@ -4468,3 +4468,116 @@ func TestSearchSyncerOutboxFloorTriggersRebuildOnlyWhenBehind(t *testing.T) {
 		}
 	}
 }
+
+func TestPGSearchParityWatchedContainersAndCommunityRatingSentinel(t *testing.T) {
+	acc := UserAccess{UserID: 42, AllowedLibraries: map[int64]struct{}{1: {}}}
+	watchedTrue := true
+	watchedFalse := false
+
+	checkAllArgsUsed := func(name, sqlText string, args []any) {
+		t.Helper()
+		for i := 1; i <= len(args); i++ {
+			if !strings.Contains(sqlText, fmt.Sprintf("$%d", i)) {
+				t.Fatalf("%s: unused arg $%d in SQL:\n%s", name, i, sqlText)
+			}
+		}
+	}
+
+	// 1. Fast-path Watched=true must union user_item_state and fully-watched containers.
+	sqlFastWatched, argsFastWatched, ok := buildLongTailQuery(acc, LongTailFilter{
+		Kinds:   []ItemKind{KindSeries},
+		Watched: &watchedTrue,
+		Limit:   25,
+	})
+	if !ok {
+		t.Fatal("expected fast-path Watched=true ok=true")
+	}
+	checkAllArgsUsed("fast-watched", sqlFastWatched, argsFastWatched)
+	for _, must := range []string{
+		"FROM user_item_state uis",
+		"UNION",
+		"FROM user_container_state ucs",
+		"JOIN container_item_counts cic",
+		"l.default_ordering_scheme",
+		"cic.total_count > 0",
+		"ucs.watched_count >= cic.total_count",
+	} {
+		if !strings.Contains(sqlFastWatched, must) {
+			t.Errorf("fast-path Watched=true SQL missing %q:\n%s", must, sqlFastWatched)
+		}
+	}
+
+	// 2. Fast-path Watched=false must subtract UNION watched count and anti-join both tables.
+	sqlFastUnwatched, argsFastUnwatched, ok := buildLongTailQuery(acc, LongTailFilter{
+		Kinds:   []ItemKind{KindSeries},
+		Watched: &watchedFalse,
+		Limit:   25,
+	})
+	if !ok {
+		t.Fatal("expected fast-path Watched=false ok=true")
+	}
+	checkAllArgsUsed("fast-unwatched", sqlFastUnwatched, argsFastUnwatched)
+	for _, must := range []string{
+		"library_item_counts",
+		"UNION",
+		"AND NOT EXISTS (SELECT 1 FROM user_item_state uis",
+		"FROM user_container_state ucs",
+		"JOIN container_item_counts cic",
+		"ucs.watched_count >= cic.total_count",
+	} {
+		if !strings.Contains(sqlFastUnwatched, must) {
+			t.Errorf("fast-path Watched=false SQL missing %q:\n%s", must, sqlFastUnwatched)
+		}
+	}
+
+	// 3. Multi-facet general path Watched=true uses (EXISTS(uis) OR EXISTS(ucs+cic)).
+	sqlMultiWatched, argsMultiWatched, ok := buildLongTailQuery(acc, LongTailFilter{
+		Kinds:   []ItemKind{KindSeries},
+		Genres:  []string{"Drama"},
+		Watched: &watchedTrue,
+		Limit:   25,
+	})
+	if !ok {
+		t.Fatal("expected multi-facet Watched=true ok=true")
+	}
+	checkAllArgsUsed("multi-watched", sqlMultiWatched, argsMultiWatched)
+	for _, must := range []string{
+		"(EXISTS (SELECT 1 FROM user_item_state uis",
+		"OR EXISTS (",
+		"FROM user_container_state ucs",
+		"JOIN container_item_counts cic",
+		"ucs.watched_count >= cic.total_count",
+	} {
+		if !strings.Contains(sqlMultiWatched, must) {
+			t.Errorf("multi-facet Watched=true SQL missing %q:\n%s", must, sqlMultiWatched)
+		}
+	}
+
+	// 4. Multi-facet general path Watched=false uses exact negation (NOT EXISTS(uis) AND NOT EXISTS(ucs+cic)).
+	sqlMultiUnwatched, argsMultiUnwatched, ok := buildLongTailQuery(acc, LongTailFilter{
+		Kinds:   []ItemKind{KindSeries},
+		Genres:  []string{"Drama"},
+		Watched: &watchedFalse,
+		Limit:   25,
+	})
+	if !ok {
+		t.Fatal("expected multi-facet Watched=false ok=true")
+	}
+	checkAllArgsUsed("multi-unwatched", sqlMultiUnwatched, argsMultiUnwatched)
+	for _, must := range []string{
+		"(NOT EXISTS (SELECT 1 FROM user_item_state uis",
+		"AND NOT EXISTS (",
+		"FROM user_container_state ucs",
+		"JOIN container_item_counts cic",
+		"ucs.watched_count >= cic.total_count",
+	} {
+		if !strings.Contains(sqlMultiUnwatched, must) {
+			t.Errorf("multi-facet Watched=false SQL missing %q:\n%s", must, sqlMultiUnwatched)
+		}
+	}
+
+	// 5. Tantivy document SQL must emit -1::real sentinel for NULL community_rating so ASC NULLS LAST works.
+	if !strings.Contains(searchDocSelectColsSQL, "COALESCE(ci.community_rating, -1)::real") {
+		t.Fatalf("searchDocSelectColsSQL must use -1::real NULL sentinel for community_rating:\n%s", searchDocSelectColsSQL)
+	}
+}

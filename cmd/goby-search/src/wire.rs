@@ -186,6 +186,11 @@ fn is_zero_f32(v: &f32) -> bool {
 
 impl From<&SearchDocument> for StoredSummary {
     fn from(d: &SearchDocument) -> Self {
+        let clamped_rating = if d.community_rating.is_finite() && d.community_rating >= 0.0 {
+            d.community_rating
+        } else {
+            0.0
+        };
         Self {
             id: d.item_id,
             library_id: d.library_id,
@@ -196,7 +201,7 @@ impl From<&SearchDocument> for StoredSummary {
             release_year: d.release_year,
             premiere_date: d.premiere_date.clone(),
             parental_rating: d.parental_rating,
-            community_rating: d.community_rating,
+            community_rating: clamped_rating,
             added_at_unix: d.added_at_ms,
             poster_blob_key: d.poster_blob_key.clone(),
             backdrop_blob_key: d.backdrop_blob_key.clone(),

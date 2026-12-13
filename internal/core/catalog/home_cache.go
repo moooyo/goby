@@ -11,7 +11,8 @@ const (
 	homeCacheShards     = 16
 	defaultHomeCacheCap = 2048 // 128 entries per shard
 	defaultHomeCacheTTL = 15 * time.Second
-	playstateGenBuckets = 256
+	playstateGenBuckets = 4096
+	libraryGenBuckets   = 256
 )
 
 type homeCacheKind uint8
@@ -25,8 +26,15 @@ const (
 type homeCacheKey struct {
 	userID   int64
 	kind     homeCacheKind
+	allLibs  bool
 	limit    int
 	libsHash uint64
+}
+
+type homeFlightKey struct {
+	cacheKey homeCacheKey
+	catGen   uint64
+	psGen    uint64
 }
 
 type homeCacheEntry struct {

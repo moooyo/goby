@@ -161,10 +161,10 @@ func TestPGAssetResolverBoundedEvictionUnderRepeatedInvalidateInsert(t *testing.
 		}
 		r.InvalidateLibrary(2)
 
-		targetShard.mu.RLock()
+		targetShard.mu.Lock()
 		itemsLen := len(targetShard.items)
 		orderLen := targetShard.order.Len()
-		targetShard.mu.RUnlock()
+		targetShard.mu.Unlock()
 
 		if itemsLen != orderLen {
 			t.Fatalf("round %d: shard items (%d) != order.Len (%d) — eviction list leaked dead IDs", round, itemsLen, orderLen)
@@ -178,21 +178,21 @@ func TestPGAssetResolverBoundedEvictionUnderRepeatedInvalidateInsert(t *testing.
 	for _, id := range sameShardIDs {
 		r.putCached(id, mediaplane.AssetMeta{AssetID: id, LibraryID: 9}, nil)
 	}
-	targetShard.mu.RLock()
+	targetShard.mu.Lock()
 	itemsLen := len(targetShard.items)
 	orderLen := targetShard.order.Len()
-	targetShard.mu.RUnlock()
+	targetShard.mu.Unlock()
 	if itemsLen != assetCachePerShrd || orderLen != assetCachePerShrd {
 		t.Fatalf("after saturation: items=%d order=%d, want %d/%d", itemsLen, orderLen, assetCachePerShrd, assetCachePerShrd)
 	}
 
 	r.InvalidateAll()
-	targetShard.mu.RLock()
+	targetShard.mu.Lock()
 	if len(targetShard.items) != 0 || targetShard.order.Len() != 0 {
-		targetShard.mu.RUnlock()
+		targetShard.mu.Unlock()
 		t.Fatalf("InvalidateAll did not clear shard cleanly")
 	}
-	targetShard.mu.RUnlock()
+	targetShard.mu.Unlock()
 }
 
 type trackingAssetResolver struct {

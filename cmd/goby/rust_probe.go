@@ -35,13 +35,16 @@ type rustProbeSpec struct {
 type rustProbeStreamFact struct {
 	StreamIndex   int    `json:"stream_index"`
 	Kind          string `json:"kind"`
-	Codec         string `json:"codec"`
-	Profile       string `json:"profile"`
-	BitDepth      int    `json:"bit_depth"`
-	Chroma        string `json:"chroma"`
-	Width         int    `json:"width"`
-	Height        int    `json:"height"`
-	ColorSpace    string `json:"color_space"`
+	Codec         string  `json:"codec"`
+	Profile       string  `json:"profile"`
+	CodecLevel    int     `json:"codec_level"`
+	BitDepth      int     `json:"bit_depth"`
+	Chroma        string  `json:"chroma"`
+	Width         int     `json:"width"`
+	Height        int     `json:"height"`
+	BitrateBPS    int64   `json:"bitrate_bps"`
+	FrameRate     float32 `json:"frame_rate"`
+	ColorSpace    string  `json:"color_space"`
 	ColorTransfer string `json:"color_transfer"`
 	DVProfile     int    `json:"dv_profile"`
 	Interlaced    bool   `json:"interlaced"`
@@ -279,10 +282,13 @@ func decodeRustProbeResult(raw json.RawMessage, containerHint string) (probe.Ass
 			Kind:          kind,
 			Codec:         strings.ToLower(strings.TrimSpace(st.Codec)),
 			Profile:       strings.TrimSpace(st.Profile),
+			CodecLevel:    max(st.CodecLevel, 0),
 			BitDepth:      st.BitDepth,
 			Chroma:        strings.TrimSpace(st.Chroma),
 			Width:         st.Width,
 			Height:        st.Height,
+			BitrateBPS:    max(st.BitrateBPS, int64(0)),
+			FrameRate:     max(st.FrameRate, float32(0)),
 			ColorSpace:    strings.ToLower(strings.TrimSpace(st.ColorSpace)),
 			ColorTransfer: strings.ToLower(strings.TrimSpace(st.ColorTransfer)),
 			DVProfile:     st.DVProfile,

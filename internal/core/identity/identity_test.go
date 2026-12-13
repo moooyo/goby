@@ -1583,3 +1583,102 @@ func TestUpdateOwnPreferencesPreservesAuthGenAndRefreshesPeerTokenCache(t *testi
 		t.Fatalf("standalone ResolveToken did not reflect local ui_prefs update: p=%+v err=%v", pLocal, err)
 	}
 }
+
+type slowCountingTokenRepo struct {
+	*MemoryRepository
+	getSessionCalls atomic.Int64
+	onLookup        func()
+}
+
+func (r *slowCountingTokenRepo) GetSessionByTokenHash(ctx context.Context, tokenHash []byte) (Session, User, error) {
+	r.getSessionCalls.Add(1)
+	if r.onLookup != nil {
+		r.onLookup()
+	}
+	return r.MemoryRepository.GetSessionByTokenHash(ctx, tokenHash)
+}
+
+func TestResolveTokenSingleflightCoalescesConcurrentColdMisses(t *testing.T) {
+	ctx := context.Background()
+	const workers = 16
+
+	base := NewMemoryRepository()
+	repo := &slowCountingTokenRepo{MemoryRepository: base}
+	svc := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost))
+	defer svc.Close()
+
+	user, err := svc.CreateUser(ctx, CreateUserInput{
+		Username:         "sf-user",
+		Password:         "secret-pass",
+		Role:             RoleUser,
+		AllowedLibraries: []int64{1, 2},
+		UIPrefs:          map[string]any{"theme": "dark"},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	rawTok, authP, err := svc.Authenticate(ctx, "sf-user", "secret-pass", "Web", "dev-sf", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	repo.onLookup = func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for svc.tokenFlight.Coalesced() < workers-1 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			p, err := svc.ResolveToken(ctx, rawTok)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if p.User.ID != user.ID || p.SessionID != authP.SessionID || p.User.Username != "sf-user" {
+				errCh <- errors.New("principal mismatch")
+				return
+			}
+			// Mutate returned map/slice to prove per-caller clone isolation under -race.
+			p.User.UIPrefs["caller"] = idx
+			if len(p.User.AllowedLibraries) > 0 {
+				p.User.AllowedLibraries[0] = int64(100 + idx)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent ResolveToken: %v", err)
+	}
+
+	if got := repo.getSessionCalls.Load(); got != 1 {
+		t.Fatalf("GetSessionByTokenHash calls = %d, want exactly 1 for %d concurrent cold misses", got, workers)
+	}
+	if got := svc.tokenFlight.Coalesced(); got != workers-1 {
+		t.Fatalf("tokenFlight.Coalesced() = %d, want %d", got, workers-1)
+	}
+
+	// Verify cached entry was not mutated by any caller.
+	pAfter, err := svc.ResolveToken(ctx, rawTok)
+	if err != nil {
+		t.Fatalf("warm ResolveToken: %v", err)
+	}
+	if _, leaked := pAfter.User.UIPrefs["caller"]; leaked {
+		t.Fatalf("tokenCache was mutated by concurrent caller: %+v", pAfter.User.UIPrefs)
+	}
+	if !slices.Equal(pAfter.User.AllowedLibraries, []int64{1, 2}) {
+		t.Fatalf("AllowedLibraries mutated: %v", pAfter.User.AllowedLibraries)
+	}
+	if got := repo.getSessionCalls.Load(); got != 1 {
+		t.Fatalf("expected warm hit after singleflight (1 total DB call), got %d", got)
+	}
+}

@@ -186,14 +186,60 @@ func (s *PGLeaseStore) UpsertLease(ctx context.Context, nodeID, internalURL stri
 	if err != nil {
 		return err
 	}
+	ttlMS := ttl.Milliseconds()
+	if ttlMS <= 0 {
+		ttlMS = DefaultLeaseTTL.Milliseconds()
+	}
+
+	// Production PG path: serialize duplicate-URL detection and lease upsert in
+	// a single transaction guarded by a per-URL advisory lock so simultaneous
+	// boots with identical GOBY_INTERNAL_URL cannot race past the check.
+	if s.pool != nil && s.execFn == nil && s.conflictCheckFn == nil {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('goby_cluster_url:' || $1, 0))`, validatedURL); err != nil {
+			return err
+		}
+		var otherID string
+		err = tx.QueryRow(ctx, `
+			SELECT node_id
+			FROM cluster_nodes
+			WHERE internal_url = $1
+			  AND node_id <> $2
+			  AND lease_until > now()
+			LIMIT 1
+		`, validatedURL, nodeID).Scan(&otherID)
+		if err == nil {
+			return fmt.Errorf("%w: %q is held by active node %q", ErrDuplicateInternalURL, validatedURL, otherID)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO cluster_nodes (node_id, internal_url, last_heartbeat_at, lease_until)
+			VALUES ($1, $2, now(), now() + ($3 * interval '1 millisecond'))
+			ON CONFLICT (node_id) DO UPDATE
+			SET internal_url      = EXCLUDED.internal_url,
+			    last_heartbeat_at = now(),
+			    lease_until       = now() + ($3 * interval '1 millisecond')
+		`, nodeID, validatedURL, ttlMS); err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		s.maybePruneExpired(ctx)
+		return nil
+	}
+
 	if s.conflictCheckFn != nil || s.pool != nil {
 		if err := s.CheckURLConflict(ctx, nodeID, validatedURL); err != nil {
 			return err
 		}
-	}
-	ttlMS := ttl.Milliseconds()
-	if ttlMS <= 0 {
-		ttlMS = DefaultLeaseTTL.Milliseconds()
 	}
 	if err := s.exec(ctx, `
 		INSERT INTO cluster_nodes (node_id, internal_url, last_heartbeat_at, lease_until)

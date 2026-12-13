@@ -25,6 +25,7 @@ var (
 	_ Store            = (*PGStore)(nil)
 	_ ProgressStore    = (*PGStore)(nil)
 	_ FieldUpdateStore = (*PGStore)(nil)
+	_ TelemetryBatcher = (*PGStore)(nil)
 	_ Store            = (*MemoryStore)(nil)
 	_ ProgressStore    = (*MemoryStore)(nil)
 	_ FieldUpdateStore = (*MemoryStore)(nil)
@@ -39,6 +40,7 @@ type ItemState struct {
 	PlayCount       int32
 	Favorite        bool
 	LastPlayedUnix  int64 // Unix timestamp in milliseconds
+	EventUnixMS     int64 `json:"event_unix_ms,omitempty"`
 	PartialProgress bool  `json:"-"`
 }
 
@@ -110,6 +112,21 @@ type FieldUpdateStore interface {
 	RecordStoppedState(ctx context.Context, userID, itemID, positionMS, durationMS int64, updatedAt time.Time) (ItemState, error)
 }
 
+// TelemetryBatcher is an optional extension of Store supporting asynchronous
+// micro-batched persistence of append-only playback_events telemetry.
+type TelemetryBatcher interface {
+	StartTelemetry(ctx context.Context)
+	StopTelemetry(ctx context.Context) error
+}
+
+type txPublisherSetter interface {
+	SetTxPublisher(pub TxEventPublisher)
+}
+
+type txPlaystatePublisher interface {
+	PublishesPlaystateInTx() bool
+}
+
 // Config controls coalesced heartbeat flush cadence, active stream TTL, and
 // cross-node live-session broadcast throttling.
 type Config struct {
@@ -147,7 +164,7 @@ type Service struct {
 
 	pendingMu          sync.Mutex
 	pendingProgress    map[userItemKey]ProgressDelta
-	lastCritical       map[userItemKey]int64 // highest critical LastPlayedUnix (ms) committed or observed per (user, item)
+	lastCritical       map[userItemKey]int64 // highest critical event timestamp (ms) committed or observed per (user, item)
 	maxCriticalEntries int                   // defaults to maxTrackedCritical; overridable in tests
 
 	activeMu      sync.RWMutex
@@ -179,6 +196,11 @@ func NewService(store Store, eventBus bus.Bus, cfg Config) *Service {
 	}
 	if cfg.LiveBroadcastInterval <= 0 {
 		cfg.LiveBroadcastInterval = defaultLiveBroadcastInterval
+	}
+	if pub, ok := eventBus.(TxEventPublisher); ok {
+		if setter, ok := store.(txPublisherSetter); ok {
+			setter.SetTxPublisher(pub)
+		}
 	}
 	return &Service{
 		store:           store,
@@ -213,6 +235,10 @@ func (s *Service) Start(ctx context.Context) {
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	s.running.Store(true)
+
+	if tb, ok := s.store.(TelemetryBatcher); ok {
+		tb.StartTelemetry(runCtx)
+	}
 
 	var unsubPS, unsubLive func()
 	if s.eventBus != nil {
@@ -289,13 +315,18 @@ func (s *Service) Start(ctx context.Context) {
 	}()
 }
 
-// Stop flushes pending heartbeats and stops background goroutines.
+// Stop flushes pending heartbeats, drains buffered telemetry, and stops background goroutines.
 func (s *Service) Stop() {
 	s.running.Store(false)
 	if r := s.cancel; r != nil {
 		r()
 	}
 	s.wg.Wait()
+	if tb, ok := s.store.(TelemetryBatcher); ok {
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
+		_ = tb.StopTelemetry(flushCtx)
+		flushCancel()
+	}
 }
 
 // ReportHeartbeat processes a regular playback progress heartbeat:
@@ -368,17 +399,20 @@ func (s *Service) ReportStopped(ctx context.Context, sessionID, userID, itemID, 
 		})
 	}
 
+	eventNow := now
+	if !explicitNow {
+		eventNow = time.Now().UTC()
+	}
+
 	if fs, ok := s.store.(FieldUpdateStore); ok {
 		st, err := fs.RecordStoppedState(ctx, userID, itemID, max(positionMS, 0), durationMS, now)
 		if err != nil {
 			return ItemState{}, err
 		}
-		critTS := st.LastPlayedUnix
-		if explicitNow {
-			critTS = max(critTS, now.UnixMilli())
-		} else if critTS == 0 {
-			critTS = time.Now().UTC().UnixMilli()
+		if st.EventUnixMS <= 0 {
+			st.EventUnixMS = eventNow.UnixMilli()
 		}
+		critTS := max(st.LastPlayedUnix, st.EventUnixMS)
 		key := userItemKey{userID: userID, itemID: itemID}
 		s.pendingMu.Lock()
 		s.recordCriticalLocked(key, critTS)
@@ -393,20 +427,18 @@ func (s *Service) ReportStopped(ctx context.Context, sessionID, userID, itemID, 
 		s.pendingMu.Unlock()
 
 		s.emitLocalHooks(st)
-		if s.eventBus != nil {
-			_ = s.eventBus.Publish(ctx, bus.TopicPlaystate, st)
-		}
+		s.publishPlaystate(ctx, st)
 		return st, nil
 	}
 
-	if !explicitNow {
-		now = time.Now().UTC()
-	}
+	now = eventNow
 	st, err := s.loadCurrent(ctx, userID, itemID)
 	if err != nil {
 		return ItemState{}, err
 	}
-	if nowMS := now.UnixMilli(); nowMS > st.LastPlayedUnix {
+	nowMS := now.UnixMilli()
+	st.EventUnixMS = nowMS
+	if nowMS > st.LastPlayedUnix {
 		st.LastPlayedUnix = nowMS
 	}
 	if durationMS > 0 && positionMS*100 >= durationMS*90 {
@@ -422,20 +454,22 @@ func (s *Service) ReportStopped(ctx context.Context, sessionID, userID, itemID, 
 // SetWatched marks an item watched/unwatched immediately with synchronous write-through.
 func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched bool, now time.Time) (ItemState, error) {
 	explicitNow := !now.IsZero()
+	eventNow := now
+	if !explicitNow {
+		eventNow = time.Now().UTC()
+	}
 	if fs, ok := s.store.(FieldUpdateStore); ok {
 		st, err := fs.SetWatchedState(ctx, userID, itemID, watched, now)
 		if err != nil {
 			return ItemState{}, err
 		}
+		if st.EventUnixMS <= 0 {
+			st.EventUnixMS = eventNow.UnixMilli()
+		}
 		key := userItemKey{userID: userID, itemID: itemID}
 		s.pendingMu.Lock()
 		if watched {
-			critTS := st.LastPlayedUnix
-			if explicitNow {
-				critTS = max(critTS, now.UnixMilli())
-			} else if critTS == 0 {
-				critTS = time.Now().UTC().UnixMilli()
-			}
+			critTS := max(st.LastPlayedUnix, st.EventUnixMS)
 			s.recordCriticalLocked(key, critTS)
 			if cur, hasPending := s.pendingProgress[key]; hasPending {
 				if cur.LastPlayedUnix <= critTS {
@@ -445,33 +479,34 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 					st.LastPlayedUnix = cur.LastPlayedUnix
 				}
 			}
-		} else if cur, hasPending := s.pendingProgress[key]; hasPending && (st.LastPlayedUnix == 0 || cur.LastPlayedUnix > st.LastPlayedUnix) {
-			st.PositionMS = cur.PositionMS
-			st.LastPlayedUnix = cur.LastPlayedUnix
+		} else {
+			s.recordCriticalLocked(key, st.EventUnixMS)
+			if cur, hasPending := s.pendingProgress[key]; hasPending && (st.LastPlayedUnix == 0 || cur.LastPlayedUnix > st.LastPlayedUnix) {
+				st.PositionMS = cur.PositionMS
+				st.LastPlayedUnix = cur.LastPlayedUnix
+			}
 		}
 		s.pendingMu.Unlock()
 
 		s.emitLocalHooks(st)
-		if s.eventBus != nil {
-			_ = s.eventBus.Publish(ctx, bus.TopicPlaystate, st)
-		}
+		s.publishPlaystate(ctx, st)
 		return st, nil
 	}
 
-	if !explicitNow {
-		now = time.Now().UTC()
-	}
+	now = eventNow
 	st, err := s.loadCurrent(ctx, userID, itemID)
 	if err != nil {
 		return ItemState{}, err
 	}
+	nowMS := now.UnixMilli()
+	st.EventUnixMS = nowMS
 	st.Watched = watched
 	if watched {
 		st.PositionMS = 0
 		if st.PlayCount == 0 {
 			st.PlayCount = 1
 		}
-		if nowMS := now.UnixMilli(); nowMS > st.LastPlayedUnix {
+		if nowMS > st.LastPlayedUnix {
 			st.LastPlayedUnix = nowMS
 		}
 	}
@@ -480,13 +515,18 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 
 // SetFavorite toggles favorite state immediately with synchronous write-through.
 func (s *Service) SetFavorite(ctx context.Context, userID, itemID int64, favorite bool) (ItemState, error) {
+	eventNow := time.Now().UTC()
 	if fs, ok := s.store.(FieldUpdateStore); ok {
 		st, err := fs.SetFavoriteState(ctx, userID, itemID, favorite, time.Time{})
 		if err != nil {
 			return ItemState{}, err
 		}
+		if st.EventUnixMS <= 0 {
+			st.EventUnixMS = eventNow.UnixMilli()
+		}
 		key := userItemKey{userID: userID, itemID: itemID}
 		s.pendingMu.Lock()
+		s.recordCriticalLocked(key, st.EventUnixMS)
 		if cur, hasPending := s.pendingProgress[key]; hasPending && (st.LastPlayedUnix == 0 || cur.LastPlayedUnix > st.LastPlayedUnix) {
 			st.PositionMS = cur.PositionMS
 			st.LastPlayedUnix = cur.LastPlayedUnix
@@ -494,9 +534,7 @@ func (s *Service) SetFavorite(ctx context.Context, userID, itemID int64, favorit
 		s.pendingMu.Unlock()
 
 		s.emitLocalHooks(st)
-		if s.eventBus != nil {
-			_ = s.eventBus.Publish(ctx, bus.TopicPlaystate, st)
-		}
+		s.publishPlaystate(ctx, st)
 		return st, nil
 	}
 
@@ -504,6 +542,7 @@ func (s *Service) SetFavorite(ctx context.Context, userID, itemID int64, favorit
 	if err != nil {
 		return ItemState{}, err
 	}
+	st.EventUnixMS = eventNow.UnixMilli()
 	st.Favorite = favorite
 	return s.commitCritical(ctx, st)
 }
@@ -643,14 +682,30 @@ func (s *Service) loadCurrent(ctx context.Context, userID, itemID int64) (ItemSt
 	return st, nil
 }
 
+func (s *Service) publishPlaystate(ctx context.Context, st ItemState) {
+	if s.eventBus == nil {
+		return
+	}
+	if txPub, ok := s.store.(txPlaystatePublisher); ok && txPub.PublishesPlaystateInTx() {
+		return
+	}
+	_ = s.eventBus.Publish(ctx, bus.TopicPlaystate, st)
+}
+
 func (s *Service) commitCritical(ctx context.Context, st ItemState) (ItemState, error) {
 	if err := s.store.UpsertBatch(ctx, []ItemState{st}); err != nil {
 		return ItemState{}, err
 	}
 
+	critTS := st.EventUnixMS
+	if critTS <= 0 {
+		critTS = st.LastPlayedUnix
+	} else if st.LastPlayedUnix > critTS {
+		critTS = st.LastPlayedUnix
+	}
 	key := userItemKey{userID: st.UserID, itemID: st.ItemID}
 	s.pendingMu.Lock()
-	s.recordCriticalLocked(key, st.LastPlayedUnix)
+	s.recordCriticalLocked(key, critTS)
 	if cur, ok := s.pendingProgress[key]; ok && (st.LastPlayedUnix == 0 || cur.LastPlayedUnix <= st.LastPlayedUnix) {
 		delete(s.pendingProgress, key)
 	}
@@ -729,13 +784,17 @@ func (s *Service) pruneOldestCriticalLocked(limit int) {
 // local pending progress before emitting hooks.
 func (s *Service) recordPeerCritical(st ItemState) bool {
 	key := userItemKey{userID: st.UserID, itemID: st.ItemID}
+	ts := st.EventUnixMS
+	if ts <= 0 {
+		ts = st.LastPlayedUnix
+	}
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
 
-	if critTS, ok := s.lastCritical[key]; ok && st.LastPlayedUnix > 0 && st.LastPlayedUnix < critTS {
+	if critTS, ok := s.lastCritical[key]; ok && ts > 0 && ts < critTS {
 		return false
 	}
-	s.recordCriticalLocked(key, st.LastPlayedUnix)
+	s.recordCriticalLocked(key, ts)
 	if cur, ok := s.pendingProgress[key]; ok && st.LastPlayedUnix > 0 && cur.LastPlayedUnix <= st.LastPlayedUnix {
 		delete(s.pendingProgress, key)
 	}

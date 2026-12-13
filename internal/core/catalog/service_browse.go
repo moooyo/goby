@@ -2,6 +2,8 @@ package catalog
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -661,25 +663,136 @@ func normalizeDetailTags(det *ItemDetail) {
 func (s *Service) fetchBatchDetailsToCache(
 	ctx context.Context,
 	misses []int64,
-	missEpochs map[int64]uint64,
+	_ map[int64]uint64,
 ) (map[int64]*ItemDetail, error) {
 	batchRepo, ok := s.repo.(BatchDetailRepository)
 	if !ok || len(misses) == 0 {
 		return nil, nil
 	}
-	fetched, err := batchRepo.GetItemDetails(ctx, misses)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out := make(map[int64]*ItemDetail, len(fetched))
-	for id, det := range fetched {
-		normalizeDetailTags(&det)
-		canonical := cloneItemDetail(&det)
-		canonical.UserState = UserItemSummary{}
+
+	type ownedDetailCall struct {
+		id    int64
+		call  *detailLoadCall
+		epoch uint64
+	}
+	type waitDetailCall struct {
+		id   int64
+		call *detailLoadCall
+	}
+
+	out := make(map[int64]*ItemDetail, len(misses))
+	var owned []ownedDetailCall
+	var ownedIDs []int64
+	var waitCalls []waitDetailCall
+
+	s.detailFlightMu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.detailFlightMu.Unlock()
+		return nil, err
+	}
+	for _, id := range misses {
 		if s.detailCache != nil {
-			s.detailCache.SetImmutableIfEpoch(canonical, missEpochs[id])
+			if cached, hit := s.detailCache.Get(id); hit {
+				out[id] = cached
+				continue
+			}
 		}
-		out[id] = cloneItemDetail(canonical)
+		if existing, joining := s.detailInflight[id]; joining {
+			waitCalls = append(waitCalls, waitDetailCall{id: id, call: existing})
+			continue
+		}
+		var shardEpoch uint64
+		if s.detailCache != nil {
+			shardEpoch = s.detailCache.ShardEpoch(id)
+		}
+		call := &detailLoadCall{done: make(chan struct{})}
+		s.detailInflight[id] = call
+		owned = append(owned, ownedDetailCall{id: id, call: call, epoch: shardEpoch})
+		ownedIDs = append(ownedIDs, id)
+	}
+	s.detailFlightMu.Unlock()
+
+	if len(owned) > 0 {
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightLoadTimeout)
+		go func() {
+			defer cancel()
+			var (
+				canonicals map[int64]*ItemDetail
+				batchErr   error
+			)
+			defer func() {
+				if r := recover(); r != nil {
+					batchErr = fmt.Errorf("catalog: batch detail load panic: %v", r)
+				}
+				s.detailFlightMu.Lock()
+				for _, item := range owned {
+					if s.detailInflight[item.id] == item.call {
+						delete(s.detailInflight, item.id)
+					}
+					if batchErr != nil {
+						item.call.err = batchErr
+					} else if canonical, found := canonicals[item.id]; found {
+						item.call.detail = canonical
+					} else {
+						item.call.err = ErrNotFound
+					}
+					close(item.call.done)
+				}
+				s.detailFlightMu.Unlock()
+			}()
+
+			fetched, err := batchRepo.GetItemDetails(loadCtx, ownedIDs)
+			if err != nil {
+				batchErr = err
+				return
+			}
+			canonicals = make(map[int64]*ItemDetail, len(fetched))
+			epochByID := make(map[int64]uint64, len(owned))
+			for _, item := range owned {
+				epochByID[item.id] = item.epoch
+			}
+			for id, det := range fetched {
+				normalizeDetailTags(&det)
+				canonical := cloneItemDetail(&det)
+				canonical.UserState = UserItemSummary{}
+				if s.detailCache != nil {
+					s.detailCache.SetImmutableIfEpoch(canonical, epochByID[id])
+				}
+				canonicals[id] = canonical
+			}
+		}()
+	}
+
+	awaitCall := func(id int64, call *detailLoadCall) error {
+		select {
+		case <-call.done:
+			if call.err != nil {
+				if errors.Is(call.err, ErrNotFound) {
+					return nil
+				}
+				return call.err
+			}
+			if call.detail != nil {
+				out[id] = cloneItemDetail(call.detail)
+			}
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	for _, item := range owned {
+		if err := awaitCall(item.id, item.call); err != nil {
+			return nil, err
+		}
+	}
+	for _, w := range waitCalls {
+		if err := awaitCall(w.id, w.call); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -731,7 +844,16 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 		misses = append(misses, id)
 	}
 
-	if len(misses) > 0 {
+	if len(misses) == 1 {
+		loaded, err := s.loadDetailSingleflight(ctx, misses[0])
+		if err != nil {
+			if !errors.Is(err, ErrNotFound) {
+				return nil, err
+			}
+		} else {
+			raw[misses[0]] = loaded
+		}
+	} else if len(misses) > 1 {
 		if _, ok := s.repo.(BatchDetailRepository); ok {
 			fetched, err := s.fetchBatchDetailsToCache(ctx, misses, missEpochs)
 			if err != nil {
@@ -744,7 +866,7 @@ func (s *Service) GetDetails(ctx context.Context, access UserAccess, itemIDs []i
 			for _, id := range misses {
 				loaded, err := s.loadDetailSingleflight(ctx, id)
 				if err != nil {
-					if err == ErrNotFound {
+					if errors.Is(err, ErrNotFound) {
 						continue
 					}
 					return nil, err

@@ -934,21 +934,23 @@ func (r *PGRepository) bulkPersistMediaForItems(
 	if len(cols.assetIDs) > 0 {
 		pgBatch.Queue(`
 			INSERT INTO media_streams (
-				asset_id, stream_index, kind, codec, profile, bit_depth, chroma,
-				width, height, is_interlaced, color_space, color_transfer, dv_profile, channels,
+				asset_id, stream_index, kind, codec, profile, codec_level, bit_depth, chroma,
+				width, height, bitrate_bps, frame_rate, is_interlaced, color_space, color_transfer, dv_profile, channels,
 				channel_layout, sample_rate, language, title, is_default, is_forced, is_external, blob_key
 			)
-			SELECT aid, idx, k, c, pr, bd, chm, w, h, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, ext, ''
+			SELECT aid, idx, k, c, pr, lvl, bd, chm, w, h, bps, fps, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, ext, ''
 			FROM unnest(
 				$1::bigint[], $2::integer[], $3::text[], $4::text[], $5::text[],
-				$6::smallint[], $7::text[], $8::integer[], $9::integer[], $10::boolean[],
-				$11::text[], $12::text[], $13::smallint[], $14::smallint[], $15::text[],
-				$16::integer[], $17::text[], $18::text[], $19::boolean[], $20::boolean[], $21::boolean[]
-			) AS u(aid, idx, k, c, pr, bd, chm, w, h, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, ext)`,
-			cols.assetIDs, cols.indices, cols.kinds, cols.codecs, cols.profiles, cols.bitDepths, cols.chromas,
-			cols.widths, cols.heights, cols.interlaced, cols.colorSpaces, cols.colorTransfers, cols.dvProfiles,
-			cols.channels, cols.channelLayouts, cols.sampleRates, cols.languages, cols.titles,
-			cols.isDefaults, cols.isForced, cols.isExternal,
+				$6::integer[], $7::smallint[], $8::text[], $9::integer[], $10::integer[],
+				$11::bigint[], $12::real[], $13::boolean[], $14::text[], $15::text[],
+				$16::smallint[], $17::smallint[], $18::text[], $19::integer[], $20::text[],
+				$21::text[], $22::boolean[], $23::boolean[], $24::boolean[]
+			) AS u(aid, idx, k, c, pr, lvl, bd, chm, w, h, bps, fps, intl, cs, ct, dv, ch, cl, sr, lang, ttl, def, frc, ext)`,
+			cols.assetIDs, cols.indices, cols.kinds, cols.codecs, cols.profiles,
+			cols.codecLevels, cols.bitDepths, cols.chromas, cols.widths, cols.heights,
+			cols.bitrates, cols.frameRates, cols.interlaced, cols.colorSpaces, cols.colorTransfers,
+			cols.dvProfiles, cols.channels, cols.channelLayouts, cols.sampleRates, cols.languages,
+			cols.titles, cols.isDefaults, cols.isForced, cols.isExternal,
 		)
 	}
 
@@ -1005,10 +1007,13 @@ type bulkMediaStreamColumns struct {
 	kinds          []string
 	codecs         []string
 	profiles       []string
+	codecLevels    []int
 	bitDepths      []int16
 	chromas        []string
 	widths         []int
 	heights        []int
+	bitrates       []int64
+	frameRates     []float32
 	interlaced     []bool
 	colorSpaces    []string
 	colorTransfers []string
@@ -1061,10 +1066,13 @@ func buildBulkMediaStreamColumns(
 				cols.kinds[pos] = string(st.Kind)
 				cols.codecs[pos] = codec
 				cols.profiles[pos] = st.Profile
+				cols.codecLevels[pos] = max(st.CodecLevel, 0)
 				cols.bitDepths[pos] = int16(st.BitDepth)
 				cols.chromas[pos] = st.Chroma
 				cols.widths[pos] = st.Width
 				cols.heights[pos] = st.Height
+				cols.bitrates[pos] = max(st.BitrateBPS, int64(0))
+				cols.frameRates[pos] = max(st.FrameRate, float32(0))
 				cols.interlaced[pos] = st.Interlaced
 				cols.colorSpaces[pos] = st.ColorSpace
 				cols.colorTransfers[pos] = st.ColorTransfer
@@ -1085,10 +1093,13 @@ func buildBulkMediaStreamColumns(
 			cols.kinds = append(cols.kinds, string(st.Kind))
 			cols.codecs = append(cols.codecs, codec)
 			cols.profiles = append(cols.profiles, st.Profile)
+			cols.codecLevels = append(cols.codecLevels, max(st.CodecLevel, 0))
 			cols.bitDepths = append(cols.bitDepths, int16(st.BitDepth))
 			cols.chromas = append(cols.chromas, st.Chroma)
 			cols.widths = append(cols.widths, st.Width)
 			cols.heights = append(cols.heights, st.Height)
+			cols.bitrates = append(cols.bitrates, max(st.BitrateBPS, int64(0)))
+			cols.frameRates = append(cols.frameRates, max(st.FrameRate, float32(0)))
 			cols.interlaced = append(cols.interlaced, st.Interlaced)
 			cols.colorSpaces = append(cols.colorSpaces, st.ColorSpace)
 			cols.colorTransfers = append(cols.colorTransfers, st.ColorTransfer)
@@ -1113,10 +1124,13 @@ func buildBulkMediaStreamColumns(
 			cols.kinds = append(cols.kinds, "subtitle")
 			cols.codecs = append(cols.codecs, info.Codec)
 			cols.profiles = append(cols.profiles, "")
+			cols.codecLevels = append(cols.codecLevels, 0)
 			cols.bitDepths = append(cols.bitDepths, 0)
 			cols.chromas = append(cols.chromas, "")
 			cols.widths = append(cols.widths, 0)
 			cols.heights = append(cols.heights, 0)
+			cols.bitrates = append(cols.bitrates, 0)
+			cols.frameRates = append(cols.frameRates, 0)
 			cols.interlaced = append(cols.interlaced, false)
 			cols.colorSpaces = append(cols.colorSpaces, "")
 			cols.colorTransfers = append(cols.colorTransfers, "")

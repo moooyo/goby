@@ -22,6 +22,8 @@ type homeCacheTestRepo struct {
 	homeLatestCalls   atomic.Int64
 
 	onQueryHomeFallback func()
+	onQueryHomeResume   func()
+	onQueryHomeNextUp   func()
 }
 
 func newHomeCacheTestRepo() *homeCacheTestRepo {
@@ -127,6 +129,9 @@ func (r *homeCacheTestRepo) QueryHomeFallback(_ context.Context, access UserAcce
 
 func (r *homeCacheTestRepo) QueryHomeResume(_ context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
 	r.homeResumeCalls.Add(1)
+	if r.onQueryHomeResume != nil {
+		r.onQueryHomeResume()
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return filterTestItems(r.resumeByUser[access.UserID], access, libraryIDs, limit), nil
@@ -134,6 +139,9 @@ func (r *homeCacheTestRepo) QueryHomeResume(_ context.Context, access UserAccess
 
 func (r *homeCacheTestRepo) QueryHomeNextUp(_ context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
 	r.homeNextUpCalls.Add(1)
+	if r.onQueryHomeNextUp != nil {
+		r.onQueryHomeNextUp()
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return filterTestItems(r.nextUpByUser[access.UserID], access, libraryIDs, limit), nil
@@ -671,6 +679,420 @@ func BenchmarkHomePGCached(b *testing.B) {
 			if _, err := svc.Home(ctx, acc, 20); err != nil {
 				b.Fatalf("Home: %v", err)
 			}
+		}
+	})
+}
+
+func TestHomePGCachePerLibraryCatalogGenIsolation(t *testing.T) {
+	ctx := context.Background()
+	repo := newHomeCacheTestRepo()
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+
+	accLib1 := UserAccess{UserID: 10, AllowedLibraries: map[int64]struct{}{1: {}}}
+	accLib2 := UserAccess{UserID: 20, AllowedLibraries: map[int64]struct{}{2: {}}}
+	accAll := UserAccess{UserID: 30, AllLibraries: true}
+
+	// Warm all three users across Home, HomeResume, and HomeNextUp.
+	for _, acc := range []UserAccess{accLib1, accLib2, accAll} {
+		if _, err := svc.Home(ctx, acc, 10); err != nil {
+			t.Fatalf("warmup Home(uid=%d): %v", acc.UserID, err)
+		}
+		if _, err := svc.HomeResume(ctx, acc, 10); err != nil {
+			t.Fatalf("warmup HomeResume(uid=%d): %v", acc.UserID, err)
+		}
+		if _, err := svc.HomeNextUp(ctx, acc, 10); err != nil {
+			t.Fatalf("warmup HomeNextUp(uid=%d): %v", acc.UserID, err)
+		}
+	}
+	if repo.homeFallbackCalls.Load() != 3 || repo.homeResumeCalls.Load() != 3 || repo.homeNextUpCalls.Load() != 3 {
+		t.Fatalf("unexpected warmup counts: fallback=%d resume=%d nextup=%d",
+			repo.homeFallbackCalls.Load(), repo.homeResumeCalls.Load(), repo.homeNextUpCalls.Load())
+	}
+
+	// Mutating Library 1 via RefreshLibrary must keep Library 2 user's HomeCache warm!
+	if err := svc.RefreshLibrary(ctx, 1); err != nil {
+		t.Fatalf("RefreshLibrary(1): %v", err)
+	}
+	if _, err := svc.Home(ctx, accLib2, 10); err != nil {
+		t.Fatalf("Home(lib2) after RefreshLibrary(1): %v", err)
+	}
+	if _, err := svc.HomeResume(ctx, accLib2, 10); err != nil {
+		t.Fatalf("HomeResume(lib2) after RefreshLibrary(1): %v", err)
+	}
+	if _, err := svc.HomeNextUp(ctx, accLib2, 10); err != nil {
+		t.Fatalf("HomeNextUp(lib2) after RefreshLibrary(1): %v", err)
+	}
+	if repo.homeFallbackCalls.Load() != 3 || repo.homeResumeCalls.Load() != 3 || repo.homeNextUpCalls.Load() != 3 {
+		t.Fatalf("Library 2 user cache was invalidated by Library 1 RefreshLibrary: fallback=%d resume=%d nextup=%d",
+			repo.homeFallbackCalls.Load(), repo.homeResumeCalls.Load(), repo.homeNextUpCalls.Load())
+	}
+
+	// Library 1 user and AllLibraries user MUST miss after RefreshLibrary(1).
+	if _, err := svc.Home(ctx, accLib1, 10); err != nil {
+		t.Fatalf("Home(lib1): %v", err)
+	}
+	if _, err := svc.Home(ctx, accAll, 10); err != nil {
+		t.Fatalf("Home(all): %v", err)
+	}
+	if got := repo.homeFallbackCalls.Load(); got != 5 {
+		t.Fatalf("expected lib1 + all users to miss after RefreshLibrary(1), got %d calls", got)
+	}
+
+	// Mutating Library 1 via RefreshItems and InvalidateLibraryDetails must ALSO keep Library 2 warm.
+	if err := svc.RefreshItems(ctx, 1, []int64{101}); err != nil {
+		t.Fatalf("RefreshItems(1): %v", err)
+	}
+	svc.InvalidateLibraryDetails(1)
+	if _, err := svc.Home(ctx, accLib2, 10); err != nil {
+		t.Fatalf("Home(lib2) after RefreshItems(1): %v", err)
+	}
+	if got := repo.homeFallbackCalls.Load(); got != 5 {
+		t.Fatalf("Library 2 user cache was invalidated by Library 1 RefreshItems/InvalidateLibraryDetails: got %d calls", got)
+	}
+	if _, err := svc.Home(ctx, accLib1, 10); err != nil {
+		t.Fatalf("Home(lib1) after RefreshItems(1): %v", err)
+	}
+	if _, err := svc.Home(ctx, accAll, 10); err != nil {
+		t.Fatalf("Home(all) after RefreshItems(1): %v", err)
+	}
+	if got := repo.homeFallbackCalls.Load(); got != 7 {
+		t.Fatalf("expected lib1 + all users to miss after RefreshItems(1), got %d calls", got)
+	}
+
+	// Global invalidation via RefreshAll and RemoveLibrary invalidates Library 2 too.
+	if err := svc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+	if _, err := svc.Home(ctx, accLib2, 10); err != nil {
+		t.Fatalf("Home(lib2) after RefreshAll: %v", err)
+	}
+	if got := repo.homeFallbackCalls.Load(); got != 8 {
+		t.Fatalf("expected lib2 user to miss after RefreshAll, got %d calls", got)
+	}
+
+	svc.RemoveLibrary(999)
+	if _, err := svc.Home(ctx, accLib2, 10); err != nil {
+		t.Fatalf("Home(lib2) after RemoveLibrary: %v", err)
+	}
+	if got := repo.homeFallbackCalls.Load(); got != 9 {
+		t.Fatalf("expected lib2 user to miss after RemoveLibrary, got %d calls", got)
+	}
+}
+
+func TestHomePGCache4096PlaystateBuckets(t *testing.T) {
+	if playstateGenBuckets != 4096 {
+		t.Fatalf("playstateGenBuckets = %d, want 4096", playstateGenBuckets)
+	}
+	ctx := context.Background()
+	repo := newHomeCacheTestRepo()
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+
+	// User 1 and User 257 collided under the old 256-bucket table; under 4096 buckets they are distinct.
+	acc1 := UserAccess{UserID: 1, AllLibraries: true}
+	acc257 := UserAccess{UserID: 257, AllLibraries: true}
+	acc2049 := UserAccess{UserID: 2049, AllLibraries: true}
+
+	for _, acc := range []UserAccess{acc1, acc257, acc2049} {
+		if _, err := svc.Home(ctx, acc, 10); err != nil {
+			t.Fatalf("warmup Home(uid=%d): %v", acc.UserID, err)
+		}
+	}
+	if got := repo.homeFallbackCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 warmup calls, got %d", got)
+	}
+
+	svc.ApplyPlaystate(1, 101, UserItemSummary{Watched: true, PlayCount: 1, LastPlayedUnix: 10_000})
+	svc.ApplyProgressDelta(1, 101, 5_000, 11_000)
+
+	if _, err := svc.Home(ctx, acc257, 10); err != nil {
+		t.Fatalf("Home(257): %v", err)
+	}
+	if _, err := svc.Home(ctx, acc2049, 10); err != nil {
+		t.Fatalf("Home(2049): %v", err)
+	}
+	if got := repo.homeFallbackCalls.Load(); got != 3 {
+		t.Fatalf("users 257/2049 were invalidated by user 1 playstate mutation (expected 3 calls, got %d)", got)
+	}
+
+	if _, err := svc.Home(ctx, acc1, 10); err != nil {
+		t.Fatalf("Home(1): %v", err)
+	}
+	if got := repo.homeFallbackCalls.Load(); got != 4 {
+		t.Fatalf("expected user 1 to miss after ApplyPlaystate, got %d calls", got)
+	}
+}
+
+func TestHomePGCacheSingleflightCoalescing(t *testing.T) {
+	ctx := context.Background()
+	const workers = 16
+
+	waitCoalesced := func(coalescedFn func() int64, want int64) {
+		deadline := time.Now().Add(2 * time.Second)
+		for coalescedFn() < want && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	t.Run("Home", func(t *testing.T) {
+		repo := newHomeCacheTestRepo()
+		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+		repo.onQueryHomeFallback = func() {
+			waitCoalesced(svc.homeFlight.Coalesced, workers-1)
+		}
+
+		acc := UserAccess{UserID: 1, AllLibraries: true}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				res, err := svc.Home(ctx, acc, 10)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				// Mutate returned slices to verify per-caller isolation under -race.
+				if len(res.Views) > 0 {
+					res.Views[0].Name = "mutated"
+				}
+				if len(res.Resume) > 0 {
+					res.Resume[0].Title = "mutated"
+				}
+				if len(res.NextUp) > 0 {
+					res.NextUp[0].Title = "mutated"
+				}
+				if len(res.Latest) > 0 {
+					res.Latest[0].Title = "mutated"
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent Home: %v", err)
+		}
+		if got := repo.homeFallbackCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 coalesced QueryHomeFallback call for %d callers, got %d", workers, got)
+		}
+	})
+
+	t.Run("HomeResume", func(t *testing.T) {
+		repo := newHomeCacheTestRepo()
+		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+		repo.onQueryHomeResume = func() {
+			waitCoalesced(svc.resumeFlight.Coalesced, workers-1)
+		}
+
+		acc := UserAccess{UserID: 1, AllLibraries: true}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				items, err := svc.HomeResume(ctx, acc, 10)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if len(items) > 0 {
+					items[0].Title = "mutated"
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent HomeResume: %v", err)
+		}
+		if got := repo.homeResumeCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 coalesced QueryHomeResume call for %d callers, got %d", workers, got)
+		}
+	})
+
+	t.Run("HomeNextUp", func(t *testing.T) {
+		repo := newHomeCacheTestRepo()
+		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+		repo.onQueryHomeNextUp = func() {
+			waitCoalesced(svc.nextUpFlight.Coalesced, workers-1)
+		}
+
+		acc := UserAccess{UserID: 1, AllLibraries: true}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				items, err := svc.HomeNextUp(ctx, acc, 10)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if len(items) > 0 {
+					items[0].Title = "mutated"
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent HomeNextUp: %v", err)
+		}
+		if got := repo.homeNextUpCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 coalesced QueryHomeNextUp call for %d callers, got %d", workers, got)
+		}
+	})
+}
+
+type slowBatchDetailTestRepo struct {
+	*homeCacheTestRepo
+	singleCalls atomic.Int64
+	batchCalls  atomic.Int64
+	onSingle    func()
+	onBatch     func()
+}
+
+func (r *slowBatchDetailTestRepo) GetItemDetail(ctx context.Context, itemID int64) (*ItemDetail, error) {
+	r.singleCalls.Add(1)
+	if r.onSingle != nil {
+		r.onSingle()
+	}
+	return r.homeCacheTestRepo.GetItemDetail(ctx, itemID)
+}
+
+func (r *slowBatchDetailTestRepo) GetItemDetails(_ context.Context, itemIDs []int64) (map[int64]ItemDetail, error) {
+	r.batchCalls.Add(1)
+	if r.onBatch != nil {
+		r.onBatch()
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[int64]ItemDetail, len(itemIDs))
+	for _, id := range itemIDs {
+		if d, ok := r.details[id]; ok {
+			out[id] = *cloneItemDetail(d)
+		}
+	}
+	return out, nil
+}
+
+func TestGetDetailsSingleflightCoalescing(t *testing.T) {
+	ctx := context.Background()
+	const workers = 16
+	acc := UserAccess{UserID: 0, AllLibraries: true}
+
+	t.Run("SingleItemMissCoalescesWithGetDetail", func(t *testing.T) {
+		repo := &slowBatchDetailTestRepo{homeCacheTestRepo: newHomeCacheTestRepo()}
+		release := make(chan struct{})
+		entered := make(chan struct{}, 1)
+		repo.onSingle = func() {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				if idx%2 == 0 {
+					got, err := svc.GetDetails(ctx, acc, []int64{101})
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if det, ok := got[101]; !ok || det.Title != "Dune" {
+						errCh <- ErrNotFound
+					}
+				} else {
+					det, err := svc.GetDetail(ctx, acc, 101)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if det.Title != "Dune" {
+						errCh <- ErrNotFound
+					}
+				}
+			}(i)
+		}
+		close(start)
+		<-entered
+		time.Sleep(20 * time.Millisecond)
+		close(release)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent single-item GetDetails/GetDetail: %v", err)
+		}
+		if got := repo.singleCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 singleflight GetItemDetail call, got %d", got)
+		}
+		if got := repo.batchCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 batch GetItemDetails calls for single-item miss, got %d", got)
+		}
+	})
+
+	t.Run("MultiItemMissCoalescesBatchCalls", func(t *testing.T) {
+		repo := &slowBatchDetailTestRepo{homeCacheTestRepo: newHomeCacheTestRepo()}
+		release := make(chan struct{})
+		entered := make(chan struct{}, 1)
+		repo.onBatch = func() {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				got, err := svc.GetDetails(ctx, acc, []int64{101, 202})
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if len(got) != 2 {
+					errCh <- ErrNotFound
+				}
+			}()
+		}
+		close(start)
+		<-entered
+		time.Sleep(20 * time.Millisecond)
+		close(release)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent multi-item GetDetails: %v", err)
+		}
+		if got := repo.batchCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 coalesced batch GetItemDetails call, got %d", got)
 		}
 	})
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -315,9 +314,7 @@ type SecurityKeyStore interface {
 }
 
 type pgSecurityKeyStore struct {
-	pool       *pgxpool.Pool
-	schemaMu   sync.Mutex
-	schemaDone bool
+	pool *pgxpool.Pool
 }
 
 func newPGSecurityKeyStore(pool *pgxpool.Pool) *pgSecurityKeyStore {
@@ -327,33 +324,10 @@ func newPGSecurityKeyStore(pool *pgxpool.Pool) *pgSecurityKeyStore {
 	return &pgSecurityKeyStore{pool: pool}
 }
 
-func (s *pgSecurityKeyStore) EnsureSchema(ctx context.Context) error {
-	if s == nil || s.pool == nil {
-		return nil
-	}
-	s.schemaMu.Lock()
-	if s.schemaDone {
-		s.schemaMu.Unlock()
-		return nil
-	}
-	s.schemaMu.Unlock()
-
-	if _, err := s.pool.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS goby_security_key_rings (
-			kind           TEXT PRIMARY KEY,
-			active_epoch   INTEGER NOT NULL,
-			active_key     BYTEA NOT NULL,
-			previous_epoch INTEGER,
-			previous_key   BYTEA,
-			updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
-		)
-	`); err != nil {
-		return err
-	}
-
-	s.schemaMu.Lock()
-	s.schemaDone = true
-	s.schemaMu.Unlock()
+// EnsureSchema is a no-op because goby_security_key_rings is created by the
+// PostgreSQL baseline migration (0001_baseline.sql), avoiding runtime DDL under
+// least-privilege database roles.
+func (s *pgSecurityKeyStore) EnsureSchema(_ context.Context) error {
 	return nil
 }
 
@@ -414,7 +388,9 @@ func (s *pgSecurityKeyStore) SaveKeyRing(ctx context.Context, ring PersistedKeyR
 		    previous_epoch = EXCLUDED.previous_epoch,
 		    previous_key   = EXCLUDED.previous_key,
 		    updated_at     = now()
-		WHERE EXCLUDED.active_epoch >= goby_security_key_rings.active_epoch
+		WHERE EXCLUDED.active_epoch > goby_security_key_rings.active_epoch
+		   OR (EXCLUDED.active_epoch = goby_security_key_rings.active_epoch
+		       AND EXCLUDED.active_key = goby_security_key_rings.active_key)
 	`, ring.Kind, int32(ring.ActiveEpoch), ring.ActiveKey, prevEpoch, prevKey)
 	if err != nil {
 		return err

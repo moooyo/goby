@@ -26,16 +26,22 @@ pub struct ProbeSpec {
 
 /// Elementary stream metadata extracted by libavformat/libavcodec, aligned with
 /// Go `internal/kernel/probe.StreamFacts`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ProbeStreamFact {
     pub stream_index: i32,
     pub kind: String,
     pub codec: String,
     pub profile: String,
+    #[serde(default)]
+    pub codec_level: i32,
     pub bit_depth: i32,
     pub chroma: String,
     pub width: i32,
     pub height: i32,
+    #[serde(default)]
+    pub bitrate_bps: i64,
+    #[serde(default)]
+    pub frame_rate: f32,
     pub color_space: String,
     pub color_transfer: String,
     pub dv_profile: i32,
@@ -58,7 +64,7 @@ pub struct ProbeChapterFact {
 }
 
 /// Structured probe output serialized into `OutgoingMessage::Done.result`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ProbeResult {
     pub container: String,
     pub duration_ms: i64,
@@ -750,16 +756,40 @@ pub fn run_probe(
                         ((*st).disposition & (ffi::AV_DISPOSITION_DEFAULT as c_int)) != 0;
                     let is_forced =
                         ((*st).disposition & (ffi::AV_DISPOSITION_FORCED as c_int)) != 0;
+                    let codec_level = if (*par).level > 0 { (*par).level } else { 0 };
+                    let stream_bitrate_bps = if (*par).bit_rate > 0 { (*par).bit_rate } else { 0 };
+                    let frame_rate = if kind == "video" {
+                        let fr = if (*st).avg_frame_rate.num > 0 && (*st).avg_frame_rate.den > 0 {
+                            (*st).avg_frame_rate
+                        } else {
+                            (*st).r_frame_rate
+                        };
+                        if fr.num > 0 && fr.den > 0 {
+                            let val = (fr.num as f64) / (fr.den as f64);
+                            if val.is_finite() && val > 0.0 && val <= 1000.0 {
+                                val as f32
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
 
                     streams.push(ProbeStreamFact {
                         stream_index: (*st).index,
                         kind: kind.to_string(),
                         codec,
                         profile,
+                        codec_level,
                         bit_depth,
                         chroma,
                         width,
                         height,
+                        bitrate_bps: stream_bitrate_bps,
+                        frame_rate,
                         color_space,
                         color_transfer,
                         dv_profile,

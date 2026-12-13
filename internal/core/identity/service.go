@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/bus"
 )
@@ -55,7 +56,12 @@ const (
 	sessionTokenBytes    = 32
 	touchSessionInterval = time.Minute
 	maxPendingTouches    = 65536
+	tokenFlightTimeout   = 15 * time.Second
 )
+
+type tokenFlightResult struct {
+	principal Principal
+}
 
 // Repository defines persistence operations for users, normalized library grants,
 // authentication sessions, and durable revocations.
@@ -182,6 +188,7 @@ type Service struct {
 	bus                    bus.Bus
 	revocations            *RevocationCache
 	tokens                 *tokenCache
+	tokenFlight            *singleflight.Group[[32]byte, tokenFlightResult]
 	bcryptCost             int
 	revocationTTL          time.Duration
 	tokenCacheTTL          time.Duration
@@ -212,6 +219,7 @@ func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
 		bus:                eventBus,
 		revocations:        NewRevocationCache(),
 		tokens:             newTokenCache(),
+		tokenFlight:        singleflight.New[[32]byte, tokenFlightResult](tokenFlightTimeout),
 		bcryptCost:         bcrypt.DefaultCost,
 		revocationTTL:      DefaultRevocationTTL,
 		tokenCacheTTL:      DefaultTokenCacheTTL,
@@ -854,8 +862,8 @@ func (s *Service) Authenticate(
 
 // ResolveToken hashes rawToken with SHA-256 and resolves the active Principal,
 // using a bounded sharded in-memory session cache strictly gated by
-// RevocationCache (user/session/policy) so hot API requests avoid per-request
-// PostgreSQL lookups with zero global auth_epoch invalidation storms.
+// RevocationCache (user/session/policy) with singleflight deduplication on cold
+// misses so hot API requests avoid per-request PostgreSQL lookups and stampedes.
 func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal, error) {
 	if rawToken == "" {
 		return Principal{}, ErrUnauthorized
@@ -863,36 +871,72 @@ func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal,
 	sum := sha256.Sum256([]byte(rawToken))
 	now := s.now().UTC()
 
-	if s.tokens != nil {
-		if entry, ok := s.tokens.get(sum); ok {
-			p := entry.principal
-			revoked := s.revocations.IsTicketRevoked(ticket.Claims{
-				UserID:        p.User.ID,
-				SessionID:     p.SessionID,
-				AuthGen:       p.User.AuthGen,
-				PolicyVersion: p.User.PolicyVersion,
-			}, now)
-			if !revoked && entry.cachedUntil.After(now) && entry.expiresAt.After(now) {
-				if now.Sub(entry.lastSeenAt) >= touchSessionInterval {
-					s.recordTouch(p.SessionID, now)
-					entry.lastSeenAt = now
-					// Preserve entry.cachedUntil so TouchSession never extends
-					// the mandatory repository revalidation deadline.
-					s.tokens.put(sum, entry)
-				}
-				return Principal{
-					User:       p.User.Clone(),
-					SessionID:  p.SessionID,
-					Protocol:   p.Protocol,
-					DeviceID:   p.DeviceID,
-					ClientName: p.ClientName,
-				}, nil
-			}
-			// Stale, expired, or revoked: evict and fall through to authoritative repo.
-			s.tokens.delete(sum)
-		}
+	if p, ok := s.resolveTokenFromCache(sum, now); ok {
+		return p, nil
 	}
 
+	if s.tokenFlight != nil {
+		res, err, shared := s.tokenFlight.DoShared(ctx, sum, func(flightCtx context.Context) (tokenFlightResult, error) {
+			flightNow := s.now().UTC()
+			if p, ok := s.resolveTokenFromCache(sum, flightNow); ok {
+				return tokenFlightResult{principal: p}, nil
+			}
+			p, err := s.resolveTokenFromRepo(flightCtx, sum, flightNow)
+			if err != nil {
+				return tokenFlightResult{}, err
+			}
+			return tokenFlightResult{principal: p}, nil
+		})
+		if err != nil {
+			return Principal{}, err
+		}
+		p := res.principal
+		if shared {
+			p.User = p.User.Clone()
+		}
+		return p, nil
+	}
+
+	return s.resolveTokenFromRepo(ctx, sum, now)
+}
+
+func (s *Service) resolveTokenFromCache(sum [32]byte, now time.Time) (Principal, bool) {
+	if s.tokens == nil {
+		return Principal{}, false
+	}
+	entry, ok := s.tokens.get(sum)
+	if !ok {
+		return Principal{}, false
+	}
+	p := entry.principal
+	revoked := s.revocations.IsTicketRevoked(ticket.Claims{
+		UserID:        p.User.ID,
+		SessionID:     p.SessionID,
+		AuthGen:       p.User.AuthGen,
+		PolicyVersion: p.User.PolicyVersion,
+	}, now)
+	if !revoked && entry.cachedUntil.After(now) && entry.expiresAt.After(now) {
+		if now.Sub(entry.lastSeenAt) >= touchSessionInterval {
+			s.recordTouch(p.SessionID, now)
+			entry.lastSeenAt = now
+			// Preserve entry.cachedUntil so TouchSession never extends
+			// the mandatory repository revalidation deadline.
+			s.tokens.put(sum, entry)
+		}
+		return Principal{
+			User:       p.User.Clone(),
+			SessionID:  p.SessionID,
+			Protocol:   p.Protocol,
+			DeviceID:   p.DeviceID,
+			ClientName: p.ClientName,
+		}, true
+	}
+	// Stale, expired, or revoked: evict and fall through to authoritative repo.
+	s.tokens.delete(sum)
+	return Principal{}, false
+}
+
+func (s *Service) resolveTokenFromRepo(ctx context.Context, sum [32]byte, now time.Time) (Principal, error) {
 	sess, user, err := s.repo.GetSessionByTokenHash(ctx, sum[:])
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {

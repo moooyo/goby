@@ -81,13 +81,53 @@ type AssetItemIDResolver interface {
 	ResolveAssetItemID(ctx context.Context, assetID int64) (int64, error)
 }
 
-func (n *Node) startPeriodicJobs(ctx context.Context) {
-	if n.blobs == nil || n.liveBlobLister == nil || n.jobsRunner == nil {
-		return
+const defaultKeyRingSyncInterval = 60 * time.Second
+
+// invalidateAssetAndItems performs targeted local & cross-node DetailCache +
+// AssetResolver invalidation for all catalog items referencing assetID (across
+// both media_versions and playable_segments) without triggering a full-library
+// RefreshLibrary wipe or leaving peer DetailCaches stale.
+func (n *Node) invalidateAssetAndItems(ctx context.Context, assetID, libraryID int64, fallbackItemID int64, reason string) {
+	if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok && assetID > 0 {
+		inv.InvalidateAsset(assetID)
 	}
-	interval := n.blobGCInterval
-	if interval <= 0 {
-		interval = defaultBlobGCInterval
+	var itemIDs []int64
+	if r, ok := n.assetResolver.(interface {
+		ResolveAssetItemIDs(context.Context, int64) ([]int64, error)
+	}); ok && assetID > 0 {
+		if resolved, err := r.ResolveAssetItemIDs(ctx, assetID); err == nil && len(resolved) > 0 {
+			itemIDs = resolved
+		}
+	}
+	if len(itemIDs) == 0 && fallbackItemID > 0 {
+		itemIDs = []int64{fallbackItemID}
+	}
+	if n.catalog != nil {
+		for _, id := range itemIDs {
+			if id > 0 {
+				n.catalog.InvalidateDetail(id)
+			}
+		}
+	}
+	if n.eventBus != nil {
+		payload := map[string]any{
+			"asset_id":   assetID,
+			"library_id": libraryID,
+			"asset_only": true,
+			"reason":     reason,
+		}
+		if len(itemIDs) > 0 {
+			payload["item_ids"] = itemIDs
+		}
+		_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, payload)
+	}
+}
+
+func (n *Node) startPeriodicJobs(ctx context.Context) {
+	runBlobGC := n.blobs != nil && n.liveBlobLister != nil && n.jobsRunner != nil
+	runKeySync := n.keyStore != nil
+	if !runBlobGC && !runKeySync {
+		return
 	}
 
 	bgCtx, cancel := context.WithCancel(ctx)
@@ -95,29 +135,57 @@ func (n *Node) startPeriodicJobs(ctx context.Context) {
 	n.bgCancel = cancel
 	n.mu.Unlock()
 
-	n.bgWG.Add(1)
-	go func() {
-		defer n.bgWG.Done()
-		tk := time.NewTicker(interval)
-		defer tk.Stop()
-		for {
-			select {
-			case <-bgCtx.Done():
-				return
-			case <-tk.C:
-				enqCtx, enqCancel := context.WithTimeout(bgCtx, 10*time.Second)
-				_, _, err := n.jobsRunner.Enqueue(enqCtx, jobs.EnqueueRequest{
-					Kind:        jobs.KindBlobGC,
-					ResourceKey: blobGCResourceKey,
-					Priority:    200,
-				})
-				enqCancel()
-				if err != nil && !errors.Is(err, context.Canceled) {
-					n.logger.Warn("periodic blob_gc enqueue failed", "node_id", n.cfg.NodeID, "err", err)
+	if runBlobGC {
+		interval := n.blobGCInterval
+		if interval <= 0 {
+			interval = defaultBlobGCInterval
+		}
+		n.bgWG.Add(1)
+		go func() {
+			defer n.bgWG.Done()
+			tk := time.NewTicker(interval)
+			defer tk.Stop()
+			for {
+				select {
+				case <-bgCtx.Done():
+					return
+				case <-tk.C:
+					enqCtx, enqCancel := context.WithTimeout(bgCtx, 10*time.Second)
+					_, _, err := n.jobsRunner.Enqueue(enqCtx, jobs.EnqueueRequest{
+						Kind:        jobs.KindBlobGC,
+						ResourceKey: blobGCResourceKey,
+						Priority:    200,
+					})
+					enqCancel()
+					if err != nil && !errors.Is(err, context.Canceled) {
+						n.logger.Warn("periodic blob_gc enqueue failed", "node_id", n.cfg.NodeID, "err", err)
+					}
 				}
 			}
-		}
-	}()
+		}()
+	}
+
+	if runKeySync {
+		n.bgWG.Add(1)
+		go func() {
+			defer n.bgWG.Done()
+			tk := time.NewTicker(defaultKeyRingSyncInterval)
+			defer tk.Stop()
+			for {
+				select {
+				case <-bgCtx.Done():
+					return
+				case <-tk.C:
+					syncCtx, syncCancel := context.WithTimeout(bgCtx, 5*time.Second)
+					err := n.syncKeyRingsFromStore(syncCtx, false)
+					syncCancel()
+					if err != nil && !errors.Is(err, context.Canceled) {
+						n.logger.Warn("periodic key ring reconciliation failed", "node_id", n.cfg.NodeID, "err", err)
+					}
+				}
+			}
+		}()
+	}
 }
 
 func (n *Node) stopPeriodicJobs() {
@@ -398,20 +466,7 @@ func (n *Node) registerJobHandlers(
 
 		if !mediaplane.IsCMAFIndexableContainer(asset.Container, asset.RelPath) {
 			if markersUpdated {
-				if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
-					inv.InvalidateAsset(asset.AssetID)
-				}
-				if n.catalog != nil {
-					_ = n.catalog.RefreshLibrary(ctx, asset.LibraryID)
-				}
-				if n.eventBus != nil {
-					_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-						"asset_id":   asset.AssetID,
-						"library_id": asset.LibraryID,
-						"asset_only": true,
-						"reason":     "build_media_index",
-					})
-				}
+				n.invalidateAssetAndItems(ctx, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
 			}
 			return nil
 		}
@@ -420,20 +475,7 @@ func (n *Node) registerJobHandlers(
 			if !markersUpdated {
 				return
 			}
-			if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
-				inv.InvalidateAsset(asset.AssetID)
-			}
-			if n.catalog != nil {
-				_ = n.catalog.RefreshLibrary(ctx, asset.LibraryID)
-			}
-			if n.eventBus != nil {
-				_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-					"asset_id":   asset.AssetID,
-					"library_id": asset.LibraryID,
-					"asset_only": true,
-					"reason":     "build_media_index",
-				})
-			}
+			n.invalidateAssetAndItems(ctx, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
 		}
 
 		var raw []byte
@@ -481,20 +523,7 @@ func (n *Node) registerJobHandlers(
 			}
 		}
 
-		if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
-			inv.InvalidateAsset(asset.AssetID)
-		}
-		if n.catalog != nil {
-			_ = n.catalog.RefreshLibrary(ctx, asset.LibraryID)
-		}
-		if n.eventBus != nil {
-			_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-				"asset_id":   asset.AssetID,
-				"library_id": asset.LibraryID,
-				"asset_only": true,
-				"reason":     "build_media_index",
-			})
-		}
+		n.invalidateAssetAndItems(ctx, asset.AssetID, asset.LibraryID, asset.ItemID, "build_media_index")
 		return nil
 	})
 

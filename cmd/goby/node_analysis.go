@@ -108,17 +108,7 @@ func (n *Node) runMediaAnalysis(
 	}
 
 	if updated {
-		if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
-			inv.InvalidateAsset(payload.AssetID)
-		}
-		if n.eventBus != nil {
-			_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-				"asset_id":   payload.AssetID,
-				"library_id": libraryID,
-				"asset_only": true,
-				"reason":     "media_analysis",
-			})
-		}
+		n.invalidateAssetAndItems(ctx, payload.AssetID, libraryID, 0, "media_analysis")
 	}
 	return nil
 }

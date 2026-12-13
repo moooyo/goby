@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
 use std::fs;
+use std::io;
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
@@ -24,6 +25,13 @@ use crate::tokenizer::{
     FoldTokenizer, TOKENIZER_CJK_BIGRAM, TOKENIZER_EDGE_PREFIX, TOKENIZER_FOLD,
 };
 use crate::wire::{AccessFilter, GridRequest, SearchDocument, SearchRequest, StoredSummary};
+
+/// On-disk Tantivy index format version. Tracks Tantivy schema, tokenizer rules,
+/// `StoredSummary` layout, `name_initial` Unicode alphabetic classification, and
+/// the `community_rating` NULL sentinel (`< 0.0`). Bump whenever an incompatible
+/// indexing change requires wiping local segments and `sync.seq` for a clean rebuild.
+pub const INDEX_FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION_FILE: &str = "format.ver";
 
 const DEFAULT_WRITER_HEAP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PREFIX_QUERY_CHARS: usize = 12;
@@ -85,6 +93,35 @@ pub struct SearchWriter {
     fields: Fields,
 }
 
+fn dir_has_entries(dir: &Path) -> io::Result<bool> {
+    let mut entries = fs::read_dir(dir)?;
+    Ok(entries.next().transpose()?.is_some())
+}
+
+fn wipe_dir_contents(dir: &Path) -> io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_format_version(dir: &Path) -> io::Result<()> {
+    let ver_path = dir.join(FORMAT_VERSION_FILE);
+    let tmp_path = dir.join(format!("{FORMAT_VERSION_FILE}.tmp"));
+    fs::write(&tmp_path, format!("{INDEX_FORMAT_VERSION}\n"))?;
+    fs::rename(&tmp_path, &ver_path)?;
+    Ok(())
+}
+
 pub fn open_engine(
     index_dir: Option<&Path>,
     writer_heap_mb: usize,
@@ -98,8 +135,23 @@ pub fn open_engine(
     let index = match index_dir {
         Some(dir) => {
             fs::create_dir_all(dir)?;
+            let expected_ver = INDEX_FORMAT_VERSION.to_string();
+            if dir_has_entries(dir)? {
+                let found_ver = fs::read_to_string(dir.join(FORMAT_VERSION_FILE))
+                    .ok()
+                    .map(|s| s.trim().to_string());
+                if found_ver.as_deref() != Some(expected_ver.as_str()) {
+                    eprintln!(
+                        "goby-search: index format version mismatch in {} (found {:?}, want {}); wiping index directory",
+                        dir.display(),
+                        found_ver,
+                        INDEX_FORMAT_VERSION
+                    );
+                    wipe_dir_contents(dir)?;
+                }
+            }
             let mmap = MmapDirectory::open(dir)?;
-            match Index::open_or_create(mmap, schema.clone()) {
+            let idx = match Index::open_or_create(mmap, schema.clone()) {
                 Ok(idx) => idx,
                 Err(err) => {
                     if matches!(
@@ -109,7 +161,7 @@ pub fn open_engine(
                             | tantivy::TantivyError::IncompatibleIndex(_)
                     ) {
                         // Clean-room schema upgrade or corrupted local index: wipe and recreate.
-                        let _ = fs::remove_dir_all(dir);
+                        let _ = wipe_dir_contents(dir);
                         fs::create_dir_all(dir)?;
                         let fresh = MmapDirectory::open(dir)?;
                         Index::create_in_dir(dir, schema)
@@ -119,7 +171,9 @@ pub fn open_engine(
                         return Err(err);
                     }
                 }
-            }
+            };
+            write_format_version(dir)?;
+            idx
         }
         None => Index::create_in_ram(schema),
     };
@@ -457,13 +511,27 @@ impl SearchReader {
         }
 
         let name_sw = req.name_starts_with.trim().to_lowercase();
+        let mut name_prefix: Option<Arc<Vec<u8>>> = None;
         if !name_sw.is_empty() {
-            let initial = name_initial_key(&name_sw);
-            let t = Term::from_field_text(self.fields.name_initial, &initial);
-            clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(t, IndexRecordOption::Basic)),
-            ));
+            if name_sw == "#" {
+                let t = Term::from_field_text(self.fields.name_initial, "#");
+                clauses.push((
+                    Occur::Must,
+                    Box::new(TermQuery::new(t, IndexRecordOption::Basic)),
+                ));
+            } else {
+                if let Some(ch) = name_sw.chars().next() {
+                    if ch.is_ascii_alphabetic() {
+                        let initial = ch.to_ascii_lowercase().to_string();
+                        let t = Term::from_field_text(self.fields.name_initial, &initial);
+                        clauses.push((
+                            Occur::Must,
+                            Box::new(TermQuery::new(t, IndexRecordOption::Basic)),
+                        ));
+                    }
+                }
+                name_prefix = Some(Arc::new(name_sw.into_bytes()));
+            }
         }
 
         let codec = req.codec.trim().to_lowercase();
@@ -527,6 +595,7 @@ impl SearchReader {
             limit: req.limit,
             include_ids: include_set,
             exclude_ids: exclude_set,
+            name_prefix,
         };
 
         let searcher = self.reader.searcher();
@@ -736,7 +805,7 @@ fn encode_kind(kind: &str) -> u64 {
 
 fn name_initial_key(s: &str) -> String {
     match s.trim().chars().next() {
-        Some(ch) if ch.is_ascii_alphabetic() => ch.to_ascii_lowercase().to_string(),
+        Some(ch) if ch.is_alphabetic() => ch.to_lowercase().to_string(),
         _ => "#".to_string(),
     }
 }
@@ -843,6 +912,7 @@ struct GridCollector {
     limit: usize,
     include_ids: Option<Arc<HashSet<i64>>>,
     exclude_ids: Option<Arc<HashSet<i64>>>,
+    name_prefix: Option<Arc<Vec<u8>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -850,7 +920,7 @@ enum SegSortVal {
     Ord(Option<u64>),
     Int(i64),
     NullableInt(Option<i64>),
-    Float(f64),
+    NullableFloat(Option<f64>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -878,11 +948,23 @@ impl SegGridEntry {
                 (None, Some(_)) => Ordering::Greater,
                 (None, None) => Ordering::Equal,
             },
+            (SegSortVal::NullableFloat(a), SegSortVal::NullableFloat(b)) => match (a, b) {
+                (Some(av), Some(bv)) => {
+                    let c = av.total_cmp(&bv);
+                    if self.desc {
+                        c.reverse()
+                    } else {
+                        c
+                    }
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
             _ => {
                 let primary = match (self.val, other.val) {
                     (SegSortVal::Ord(a), SegSortVal::Ord(b)) => a.cmp(&b),
                     (SegSortVal::Int(a), SegSortVal::Int(b)) => a.cmp(&b),
-                    (SegSortVal::Float(a), SegSortVal::Float(b)) => a.total_cmp(&b),
                     _ => Ordering::Equal,
                 };
                 if self.desc {
@@ -936,10 +1018,13 @@ struct GridSegmentCollector {
     keep_k: usize,
     include_ids: Option<Arc<HashSet<i64>>>,
     exclude_ids: Option<Arc<HashSet<i64>>>,
+    name_prefix: Option<Arc<Vec<u8>>>,
     item_id_col: Option<tantivy::columnar::Column<u64>>,
     int_col: Option<tantivy::columnar::Column<i64>>,
     float_col: Option<tantivy::columnar::Column<f64>>,
     bytes_col: Option<tantivy::columnar::BytesColumn>,
+    prefix_col: Option<tantivy::columnar::BytesColumn>,
+    prefix_buf: Vec<u8>,
     total: usize,
     heap: BinaryHeap<SegGridEntry>,
     flat: Vec<SegGridEntry>,
@@ -996,14 +1081,19 @@ fn cmp_seg_entries_cross(
                 c
             }
         }
-        (SegSortVal::Float(x), SegSortVal::Float(y)) => {
-            let c = x.total_cmp(&y);
-            if a.desc {
-                c.reverse()
-            } else {
-                c
+        (SegSortVal::NullableFloat(av), SegSortVal::NullableFloat(bv)) => match (av, bv) {
+            (Some(x), Some(y)) => {
+                let c = x.total_cmp(&y);
+                if a.desc {
+                    c.reverse()
+                } else {
+                    c
+                }
             }
-        }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        },
         _ => Ordering::Equal,
     };
     ordered.then_with(|| {
@@ -1053,14 +1143,19 @@ fn cmp_entry_to_pivot(
                 c
             }
         }
-        (SegSortVal::Float(x), SegSortVal::Float(y)) => {
-            let c = x.total_cmp(&y);
-            if e.desc {
-                c.reverse()
-            } else {
-                c
+        (SegSortVal::NullableFloat(ev), SegSortVal::NullableFloat(pv)) => match (ev, pv) {
+            (Some(x), Some(y)) => {
+                let c = x.total_cmp(&y);
+                if e.desc {
+                    c.reverse()
+                } else {
+                    c
+                }
             }
-        }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        },
         _ => Ordering::Equal,
     };
     ordered.then_with(|| {
@@ -1089,6 +1184,11 @@ impl Collector for GridCollector {
             SortMode::PremiereDate => (ff.i64("premiere_day").ok(), None, None),
             SortMode::CommunityRating => (None, ff.f64("community_rating").ok(), None),
         };
+        let prefix_col = if self.name_prefix.is_some() {
+            ff.bytes("sort_title_key").ok().flatten()
+        } else {
+            None
+        };
         let keep_k = self.offset.saturating_add(self.limit);
         let use_flat = keep_k > DEEP_COLLECT_FLAT_THRESHOLD;
         Ok(GridSegmentCollector {
@@ -1098,10 +1198,17 @@ impl Collector for GridCollector {
             keep_k,
             include_ids: self.include_ids.clone(),
             exclude_ids: self.exclude_ids.clone(),
+            name_prefix: self.name_prefix.clone(),
             item_id_col,
             int_col,
             float_col,
             bytes_col,
+            prefix_col,
+            prefix_buf: if self.name_prefix.is_some() {
+                Vec::with_capacity(64)
+            } else {
+                Vec::new()
+            },
             total: 0,
             heap: if use_flat {
                 BinaryHeap::new()
@@ -1345,6 +1452,17 @@ impl SegmentCollector for GridSegmentCollector {
                 return;
             }
         }
+        if let Some(ref prefix) = self.name_prefix {
+            let ord = self.prefix_col.as_ref().and_then(|bc| bc.ords().first(doc));
+            resolve_entry_bytes(&self.prefix_col, ord, &mut self.prefix_buf);
+            let trimmed = match std::str::from_utf8(&self.prefix_buf) {
+                Ok(s) => s.trim_start().as_bytes(),
+                Err(_) => self.prefix_buf.as_slice(),
+            };
+            if !trimmed.starts_with(prefix.as_slice()) {
+                return;
+            }
+        }
         self.total += 1;
         if self.keep_k == 0 {
             return;
@@ -1381,12 +1499,12 @@ impl SegmentCollector for GridSegmentCollector {
                 SegSortVal::NullableInt(opt)
             }
             SortMode::CommunityRating => {
-                let v = self
+                let opt = self
                     .float_col
                     .as_ref()
                     .and_then(|c| c.first(doc))
-                    .unwrap_or(0.0);
-                SegSortVal::Float(v)
+                    .filter(|&v| v.is_finite() && v >= 0.0);
+                SegSortVal::NullableFloat(opt)
             }
         };
 
@@ -1728,5 +1846,216 @@ mod tests {
         assert_eq!(reader.stats().0, 3);
         assert!(writer.release_idle_writer().expect("final release"));
         assert!(!writer.has_writer());
+    }
+
+    struct TestTempDir(std::path::PathBuf);
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+            static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+            let n = NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "goby-search-test-{}-{}-{}",
+                label,
+                std::process::id(),
+                n
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn format_version_mismatch_wipes_index_and_sync_seq_while_matching_preserves_docs() {
+        let tmp = TestTempDir::new("format-ver");
+        let dir = tmp.path();
+        let ver_path = dir.join(FORMAT_VERSION_FILE);
+        let seq_path = dir.join("sync.seq");
+
+        // 1. Fresh open writes INDEX_FORMAT_VERSION and indexes a doc.
+        {
+            let (reader, mut writer) = open_engine(Some(dir), 16).expect("fresh open");
+            assert_eq!(
+                fs::read_to_string(&ver_path).expect("read format.ver").trim(),
+                INDEX_FORMAT_VERSION.to_string()
+            );
+            writer
+                .upsert_batch(&[make_doc(1, "Alpha")], true)
+                .expect("upsert");
+            assert_eq!(reader.stats().0, 1);
+            writer.release_idle_writer().expect("release writer 1");
+            fs::write(&seq_path, "100:50\n").expect("write sync.seq");
+        }
+
+        // 2. Reopen with matching format.ver preserves existing docs and sync.seq.
+        {
+            let (reader, _writer) = open_engine(Some(dir), 16).expect("matching reopen");
+            assert_eq!(reader.stats().0, 1);
+            assert!(seq_path.exists(), "sync.seq must be preserved on matching format.ver");
+        }
+
+        // 3. Reopen with older format.ver wipes stale docs and sync.seq, then writes current version.
+        fs::write(&ver_path, "1\n").expect("write old format.ver");
+        {
+            let (reader, mut writer) = open_engine(Some(dir), 16).expect("older ver reopen");
+            assert_eq!(reader.stats().0, 0, "stale docs must be wiped on version mismatch");
+            assert!(!seq_path.exists(), "sync.seq must be wiped on version mismatch");
+            assert_eq!(
+                fs::read_to_string(&ver_path).expect("read rewritten format.ver").trim(),
+                INDEX_FORMAT_VERSION.to_string()
+            );
+            writer
+                .upsert_batch(&[make_doc(2, "Beta")], true)
+                .expect("upsert beta");
+            assert_eq!(reader.stats().0, 1);
+            writer.release_idle_writer().expect("release writer 2");
+            fs::write(&seq_path, "101:51\n").expect("write sync.seq 2");
+        }
+
+        // 4. Reopen with missing format.ver also wipes stale docs and sync.seq.
+        fs::remove_file(&ver_path).expect("remove format.ver");
+        {
+            let (reader, _writer) = open_engine(Some(dir), 16).expect("missing ver reopen");
+            assert_eq!(reader.stats().0, 0, "stale docs must be wiped when format.ver is missing");
+            assert!(!seq_path.exists(), "sync.seq must be wiped when format.ver is missing");
+            assert_eq!(
+                fs::read_to_string(&ver_path).expect("read recreated format.ver").trim(),
+                INDEX_FORMAT_VERSION.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn name_starts_with_supports_ascii_multichar_unicode_and_hash() {
+        let (reader, mut writer) = open_engine(None, 16).expect("open_engine");
+        writer
+            .upsert_batch(
+                &[
+                    make_doc(1, "Star Wars"),
+                    make_doc(2, "Star Trek"),
+                    make_doc(3, "Spider-Man"),
+                    make_doc(4, "星际穿越"),
+                ],
+                true,
+            )
+            .expect("seg1");
+        writer
+            .upsert_batch(
+                &[
+                    make_doc(5, "星之卡比"),
+                    make_doc(6, "École de la Vie"),
+                    make_doc(7, "2001: A Space Odyssey"),
+                    make_doc(8, "[Rec]"),
+                ],
+                true,
+            )
+            .expect("seg2");
+
+        // Single ASCII letter "s" matches all S-titles.
+        let mut req = base_grid_req("sort_title");
+        req.name_starts_with = "s".to_string();
+        let (ids_s, _, total_s) = reader.query_grid(&req).expect("s");
+        assert_eq!(total_s, 3);
+        assert_eq!(ids_s, vec![3, 2, 1]);
+
+        // Multi-char ASCII prefix "star" (case-insensitive) excludes "Spider-Man".
+        req.name_starts_with = "STAR".to_string();
+        let (ids_star, _, total_star) = reader.query_grid(&req).expect("star");
+        assert_eq!(total_star, 2);
+        assert_eq!(ids_star, vec![2, 1]);
+
+        // Multi-char prefix also works when sorting by a non-title field (added_at).
+        let mut req_added = base_grid_req("added_at");
+        req_added.name_starts_with = "star".to_string();
+        let (ids_star_added, _, total_star_added) = reader.query_grid(&req_added).expect("star added_at");
+        assert_eq!(total_star_added, 2);
+        assert_eq!(ids_star_added, vec![1, 2]);
+
+        // CJK single-char and multi-char prefixes.
+        req.name_starts_with = "星".to_string();
+        let (ids_cjk1, _, total_cjk1) = reader.query_grid(&req).expect("cjk1");
+        assert_eq!(total_cjk1, 2);
+        assert_eq!(ids_cjk1, vec![5, 4]);
+
+        req.name_starts_with = "星际".to_string();
+        let (ids_cjk2, _, total_cjk2) = reader.query_grid(&req).expect("cjk2");
+        assert_eq!(total_cjk2, 1);
+        assert_eq!(ids_cjk2, vec![4]);
+
+        // Accented Latin prefix (both lowercase and uppercase).
+        req.name_starts_with = "é".to_string();
+        let (ids_acc, _, total_acc) = reader.query_grid(&req).expect("accent lower");
+        assert_eq!(total_acc, 1);
+        assert_eq!(ids_acc, vec![6]);
+
+        req.name_starts_with = "É".to_string();
+        let (ids_acc_upper, _, total_acc_upper) = reader.query_grid(&req).expect("accent upper");
+        assert_eq!(total_acc_upper, 1);
+        assert_eq!(ids_acc_upper, vec![6]);
+
+        // "#" matches strictly non-alphabetic titles ("2001...", "[Rec]") and NOT CJK/accented titles.
+        req.name_starts_with = "#".to_string();
+        let (ids_hash, _, total_hash) = reader.query_grid(&req).expect("hash");
+        assert_eq!(total_hash, 2);
+        assert_eq!(ids_hash, vec![7, 8]);
+    }
+
+    #[test]
+    fn community_rating_nulls_last_in_asc_and_desc_and_clamps_summary() {
+        let (reader, mut writer) = open_engine(None, 16).expect("open_engine");
+
+        let mut rated_high = make_doc(1, "High");
+        rated_high.community_rating = 8.0;
+
+        let mut unrated_a = make_doc(2, "Unrated A");
+        unrated_a.community_rating = -1.0;
+
+        let mut rated_low = make_doc(3, "Low");
+        rated_low.community_rating = 2.5;
+
+        let mut rated_zero = make_doc(4, "Zero");
+        rated_zero.community_rating = 0.0;
+
+        let mut unrated_b = make_doc(5, "Unrated B");
+        unrated_b.community_rating = -1.0;
+
+        // Split across two segments to verify both single-segment and cross-segment ordering.
+        writer
+            .upsert_batch(&[rated_high, unrated_a, rated_zero], true)
+            .expect("seg1");
+        writer
+            .upsert_batch(&[rated_low, unrated_b], true)
+            .expect("seg2");
+
+        let mut req = base_grid_req("community_rating");
+        req.desc = false;
+        let (ids_asc, sums_asc, total_asc) = reader.query_grid(&req).expect("asc");
+        assert_eq!(total_asc, 5);
+        // ASC NULLS LAST: [0.0 (4), 2.5 (3), 8.0 (1), NULL (2), NULL (5)]
+        assert_eq!(ids_asc, vec![4, 3, 1, 2, 5]);
+        assert_eq!(sums_asc[3].id, 2);
+        assert_eq!(sums_asc[3].community_rating, 0.0, "unrated summary must clamp sentinel to 0.0");
+        assert_eq!(sums_asc[4].id, 5);
+        assert_eq!(sums_asc[4].community_rating, 0.0, "unrated summary must clamp sentinel to 0.0");
+
+        req.desc = true;
+        let (ids_desc, sums_desc, total_desc) = reader.query_grid(&req).expect("desc");
+        assert_eq!(total_desc, 5);
+        // DESC NULLS LAST: [8.0 (1), 2.5 (3), 0.0 (4), NULL (5), NULL (2)]
+        assert_eq!(ids_desc, vec![1, 3, 4, 5, 2]);
+        assert_eq!(sums_desc[3].community_rating, 0.0);
+        assert_eq!(sums_desc[4].community_rating, 0.0);
     }
 }

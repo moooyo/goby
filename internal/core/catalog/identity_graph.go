@@ -213,7 +213,8 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 
 	// 3. Losslessly merge user_item_state across target + sources per user_id.
 	uRows, err := tx.Query(ctx, `
-		SELECT user_id, watched, position_ms, play_count, favorite, last_played_at
+		SELECT user_id, watched, position_ms, play_count, favorite, last_played_at,
+		       position_updated_at, watched_updated_at, favorite_updated_at
 		FROM user_item_state
 		WHERE item_id = ANY($1::bigint[])
 		ORDER BY user_id ASC, item_id ASC
@@ -225,7 +226,10 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 	var affectedUserIDs []int64
 	for uRows.Next() {
 		var st rawUserState
-		if err := uRows.Scan(&st.userID, &st.watched, &st.positionMS, &st.playCount, &st.favorite, &st.lastPlayedAt); err != nil {
+		if err := uRows.Scan(
+			&st.userID, &st.watched, &st.positionMS, &st.playCount, &st.favorite, &st.lastPlayedAt,
+			&st.positionUpdatedAt, &st.watchedUpdatedAt, &st.favoriteUpdatedAt,
+		); err != nil {
 			uRows.Close()
 			return MergeResult{}, nil, err
 		}
@@ -243,16 +247,35 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 	for _, uid := range affectedUserIDs {
 		merged := mergeUserPlaystates(byUser[uid])
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO user_item_state (user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+			INSERT INTO user_item_state (
+				user_id, item_id, watched, position_ms, play_count, favorite,
+				last_played_at, position_updated_at, watched_updated_at, favorite_updated_at, updated_at
+			)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
 			ON CONFLICT (user_id, item_id) DO UPDATE SET
-				watched        = EXCLUDED.watched,
-				position_ms    = EXCLUDED.position_ms,
-				play_count     = EXCLUDED.play_count,
-				favorite       = EXCLUDED.favorite,
-				last_played_at = EXCLUDED.last_played_at,
-				updated_at     = now()`,
-			uid, targetItemID, merged.watched, merged.positionMS, merged.playCount, merged.favorite, merged.lastPlayedAt,
+				watched             = EXCLUDED.watched,
+				position_ms         = EXCLUDED.position_ms,
+				play_count          = EXCLUDED.play_count,
+				favorite            = EXCLUDED.favorite,
+				last_played_at      = EXCLUDED.last_played_at,
+				position_updated_at = COALESCE(
+					GREATEST(user_item_state.position_updated_at, EXCLUDED.position_updated_at),
+					EXCLUDED.position_updated_at,
+					user_item_state.position_updated_at
+				),
+				watched_updated_at  = COALESCE(
+					GREATEST(user_item_state.watched_updated_at, EXCLUDED.watched_updated_at),
+					EXCLUDED.watched_updated_at,
+					user_item_state.watched_updated_at
+				),
+				favorite_updated_at = COALESCE(
+					GREATEST(user_item_state.favorite_updated_at, EXCLUDED.favorite_updated_at),
+					EXCLUDED.favorite_updated_at,
+					user_item_state.favorite_updated_at
+				),
+				updated_at          = now()`,
+			uid, targetItemID, merged.watched, merged.positionMS, merged.playCount, merged.favorite,
+			merged.lastPlayedAt, merged.positionUpdatedAt, merged.watchedUpdatedAt, merged.favoriteUpdatedAt,
 		); err != nil {
 			return MergeResult{}, nil, fmt.Errorf("catalog: merge user_item_state user %d: %w", uid, err)
 		}
@@ -576,9 +599,11 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 	// Losslessly copy user_item_state onto the new item and collect exact affected user IDs.
 	uRows, err := tx.Query(ctx, `
 		INSERT INTO user_item_state (
-			user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, updated_at
+			user_id, item_id, watched, position_ms, play_count, favorite,
+			last_played_at, position_updated_at, watched_updated_at, favorite_updated_at, updated_at
 		)
-		SELECT user_id, $1, watched, position_ms, play_count, favorite, last_played_at, now()
+		SELECT user_id, $1, watched, position_ms, play_count, favorite,
+		       last_played_at, position_updated_at, watched_updated_at, favorite_updated_at, now()
 		FROM user_item_state
 		WHERE item_id = $2
 		ON CONFLICT (user_id, item_id) DO NOTHING
@@ -902,12 +927,35 @@ func (s *Service) FindItemsByExternalID(ctx context.Context, libraryID int64, pr
 }
 
 type rawUserState struct {
-	userID       int64
-	watched      bool
-	positionMS   int64
-	playCount    int32
-	favorite     bool
-	lastPlayedAt *time.Time
+	userID            int64
+	watched           bool
+	positionMS        int64
+	playCount         int32
+	favorite          bool
+	lastPlayedAt      *time.Time
+	positionUpdatedAt *time.Time
+	watchedUpdatedAt  *time.Time
+	favoriteUpdatedAt *time.Time
+}
+
+func maxTimePtr(a, b *time.Time) *time.Time {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	case b.After(*a):
+		return b
+	default:
+		return a
+	}
+}
+
+func coalesceTimePtr(primary, fallback *time.Time) *time.Time {
+	if primary != nil {
+		return primary
+	}
+	return fallback
 }
 
 func mergeUserPlaystates(states []rawUserState) rawUserState {
@@ -916,11 +964,15 @@ func mergeUserPlaystates(states []rawUserState) rawUserState {
 	}
 	var watched, favorite bool
 	var playCount int32
+	var posUpdatedAt, watUpdatedAt, favUpdatedAt *time.Time
 	latest := states[0]
 	for i, st := range states {
 		watched = watched || st.watched
 		favorite = favorite || st.favorite
 		playCount += st.playCount
+		posUpdatedAt = maxTimePtr(posUpdatedAt, coalesceTimePtr(st.positionUpdatedAt, st.lastPlayedAt))
+		watUpdatedAt = maxTimePtr(watUpdatedAt, st.watchedUpdatedAt)
+		favUpdatedAt = maxTimePtr(favUpdatedAt, st.favoriteUpdatedAt)
 		if i > 0 && isNewerPlaystate(st.lastPlayedAt, st.positionMS, latest.lastPlayedAt, latest.positionMS) {
 			latest = st
 		}
@@ -930,12 +982,15 @@ func mergeUserPlaystates(states []rawUserState) rawUserState {
 		posMS = 0
 	}
 	return rawUserState{
-		userID:       states[0].userID,
-		watched:      watched,
-		positionMS:   posMS,
-		playCount:    playCount,
-		favorite:     favorite,
-		lastPlayedAt: latest.lastPlayedAt,
+		userID:            states[0].userID,
+		watched:           watched,
+		positionMS:        posMS,
+		playCount:         playCount,
+		favorite:          favorite,
+		lastPlayedAt:      latest.lastPlayedAt,
+		positionUpdatedAt: posUpdatedAt,
+		watchedUpdatedAt:  watUpdatedAt,
+		favoriteUpdatedAt: favUpdatedAt,
 	}
 }
 

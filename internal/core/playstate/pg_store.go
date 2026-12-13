@@ -4,12 +4,31 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/moooyo/goby/internal/platform/bus"
 )
+
+const (
+	defaultTelemetryQueueSize     = 4096
+	defaultTelemetryFlushInterval = 500 * time.Millisecond
+	defaultTelemetryBatchSize     = 256
+)
+
+// TxEventPublisher is an optional interface implemented by *bus.PGBus for
+// publishing durable cluster events atomically inside an existing PostgreSQL
+// transaction.
+type TxEventPublisher interface {
+	PublishTx(ctx context.Context, tx pgx.Tx, topic bus.Topic, payload any) (int64, error)
+}
+
+var _ TxEventPublisher = (*bus.PGBus)(nil)
 
 const (
 	pgUpsertBatchSQL = `
@@ -517,16 +536,81 @@ const (
 			position_ms, duration_ms, client_name, device_id, delivery_tier
 		)
 		VALUES ($1, $2, NULLIF($3::bigint, 0), NULLIF($4::bigint, 0), $5, $6, $7, $8, $9, $10)`
+
+	pgInsertPlaybackEventBatchSQL = `
+		INSERT INTO playback_events (
+			user_id, item_id, asset_id, session_id, event_kind,
+			position_ms, duration_ms, client_name, device_id, delivery_tier
+		)
+		SELECT
+			u.user_id, u.item_id, NULLIF(u.asset_id, 0), NULLIF(u.session_id, 0), u.event_kind,
+			u.position_ms, u.duration_ms, u.client_name, u.device_id, u.delivery_tier
+		FROM unnest(
+			$1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::text[],
+			$6::bigint[], $7::bigint[], $8::text[], $9::text[], $10::text[]
+		) AS u(
+			user_id, item_id, asset_id, session_id, event_kind,
+			position_ms, duration_ms, client_name, device_id, delivery_tier
+		)`
 )
 
 // PGStore persists playstate batches using bulk UNNEST into user_item_state.
 type PGStore struct {
 	pool *pgxpool.Pool
+
+	txPubMu sync.RWMutex
+	txPub   TxEventPublisher
+
+	telemetryMu            sync.RWMutex
+	telemetryCh            chan PlaybackEvent
+	telemetryStopCh        chan context.Context
+	telemetryDoneCh        chan struct{}
+	telemetryStopErr       error
+	telemetryRunning       atomic.Bool
+	telemetryFlushInterval time.Duration
+	telemetryBatchSize     int
+	telemetryQueueSize     int
+	telemetryFlushFn       func(ctx context.Context, batch []PlaybackEvent) error
 }
 
 // NewPGStore returns a PostgreSQL 17 playstate store.
 func NewPGStore(pool *pgxpool.Pool) *PGStore {
 	return &PGStore{pool: pool}
+}
+
+// SetTxPublisher configures an optional transactional bus publisher (e.g. *bus.PGBus)
+// so critical playstate mutations emit TopicPlaystate atomically inside the same PG tx.
+func (p *PGStore) SetTxPublisher(pub TxEventPublisher) {
+	if p == nil {
+		return
+	}
+	p.txPubMu.Lock()
+	p.txPub = pub
+	p.txPubMu.Unlock()
+}
+
+func (p *PGStore) getTxPublisher() TxEventPublisher {
+	if p == nil {
+		return nil
+	}
+	p.txPubMu.RLock()
+	pub := p.txPub
+	p.txPubMu.RUnlock()
+	return pub
+}
+
+// PublishesPlaystateInTx reports whether critical store mutations already emit
+// TopicPlaystate inside their PostgreSQL transaction so Service can skip
+// issuing a redundant second Publish after commit.
+func (p *PGStore) PublishesPlaystateInTx() bool {
+	return p.getTxPublisher() != nil
+}
+
+func eventUnixMS(t time.Time) int64 {
+	if t.IsZero() {
+		return time.Now().UTC().UnixMilli()
+	}
+	return t.UTC().UnixMilli()
 }
 
 func scanItemState(row pgx.Row) (ItemState, error) {
@@ -675,7 +759,35 @@ func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelt
 }
 
 func (p *PGStore) SetFavoriteState(ctx context.Context, userID, itemID int64, favorite bool, updatedAt time.Time) (ItemState, error) {
-	return scanItemState(p.pool.QueryRow(ctx, pgSetFavoriteStateSQL, userID, itemID, favorite, nullableUTC(updatedAt)))
+	eventMS := eventUnixMS(updatedAt)
+	txPub := p.getTxPublisher()
+	if txPub == nil {
+		st, err := scanItemState(p.pool.QueryRow(ctx, pgSetFavoriteStateSQL, userID, itemID, favorite, nullableUTC(updatedAt)))
+		if err != nil {
+			return ItemState{}, err
+		}
+		st.EventUnixMS = eventMS
+		return st, nil
+	}
+
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return ItemState{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	st, err := scanItemState(tx.QueryRow(ctx, pgSetFavoriteStateSQL, userID, itemID, favorite, nullableUTC(updatedAt)))
+	if err != nil {
+		return ItemState{}, err
+	}
+	st.EventUnixMS = eventMS
+	if _, err := txPub.PublishTx(ctx, tx, bus.TopicPlaystate, st); err != nil {
+		return ItemState{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ItemState{}, err
+	}
+	return st, nil
 }
 
 type pgExecer interface {
@@ -754,11 +866,234 @@ func (p *PGStore) RefreshContainerRollups(ctx context.Context, userID int64, ite
 	return tx.Commit(ctx)
 }
 
-// RecordPlaybackEvent appends a playback lifecycle or watch-state event into
-// playback_events.
-func (p *PGStore) RecordPlaybackEvent(ctx context.Context, ev PlaybackEvent) error {
-	if p == nil || p.pool == nil || ev.UserID <= 0 || ev.ItemID <= 0 || ev.EventKind == "" {
+// StartTelemetry launches the background micro-batcher for playback_events.
+// Calling StartTelemetry when already running is a no-op.
+func (p *PGStore) StartTelemetry(ctx context.Context) {
+	if p == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.telemetryMu.Lock()
+	if p.telemetryRunning.Load() {
+		p.telemetryMu.Unlock()
+		return
+	}
+	qSize := p.telemetryQueueSize
+	if qSize <= 0 {
+		qSize = defaultTelemetryQueueSize
+	}
+	flushInt := p.telemetryFlushInterval
+	if flushInt <= 0 {
+		flushInt = defaultTelemetryFlushInterval
+	}
+	batchSz := p.telemetryBatchSize
+	if batchSz <= 0 {
+		batchSz = defaultTelemetryBatchSize
+	}
+	ch := make(chan PlaybackEvent, qSize)
+	stopCh := make(chan context.Context, 1)
+	doneCh := make(chan struct{})
+	p.telemetryCh = ch
+	p.telemetryStopCh = stopCh
+	p.telemetryDoneCh = doneCh
+	p.telemetryStopErr = nil
+	p.telemetryRunning.Store(true)
+	p.telemetryMu.Unlock()
+
+	go p.runTelemetryLoop(ctx, ch, stopCh, doneCh, flushInt, batchSz)
+}
+
+// StopTelemetry stops the background telemetry micro-batcher and flushes all
+// buffered playback_events before returning.
+func (p *PGStore) StopTelemetry(ctx context.Context) error {
+	if p == nil {
 		return nil
+	}
+	p.telemetryMu.Lock()
+	doneCh := p.telemetryDoneCh
+	stopCh := p.telemetryStopCh
+	wasRunning := p.telemetryRunning.Swap(false)
+	p.telemetryMu.Unlock()
+
+	if doneCh == nil {
+		return nil
+	}
+	if wasRunning && stopCh != nil {
+		flushCtx := ctx
+		if flushCtx == nil {
+			flushCtx = context.Background()
+		}
+		select {
+		case stopCh <- flushCtx:
+		default:
+		}
+	}
+	<-doneCh
+
+	p.telemetryMu.Lock()
+	err := p.telemetryStopErr
+	p.telemetryMu.Unlock()
+	return err
+}
+
+func (p *PGStore) runTelemetryLoop(
+	ctx context.Context,
+	ch chan PlaybackEvent,
+	stopCh chan context.Context,
+	doneCh chan struct{},
+	flushInterval time.Duration,
+	batchSize int,
+) {
+	defer close(doneCh)
+
+	ticker := time.NewTicker(flushInterval)
+	defer ticker.Stop()
+
+	batch := make([]PlaybackEvent, 0, batchSize)
+	flush := func(flushCtx context.Context) error {
+		if len(batch) == 0 {
+			return nil
+		}
+		err := p.flushPlaybackEvents(flushCtx, batch)
+		batch = batch[:0]
+		return err
+	}
+
+	drainAndFlush := func(flushCtx context.Context) {
+		var firstErr error
+		if err := flush(flushCtx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		for {
+			select {
+			case ev := <-ch:
+				batch = append(batch, ev)
+				if len(batch) >= batchSize {
+					if err := flush(flushCtx); err != nil && firstErr == nil {
+						firstErr = err
+					}
+				}
+			default:
+				if err := flush(flushCtx); err != nil && firstErr == nil {
+					firstErr = err
+				}
+				p.telemetryMu.Lock()
+				p.telemetryStopErr = firstErr
+				p.telemetryMu.Unlock()
+				return
+			}
+		}
+	}
+
+	for {
+		select {
+		case ev := <-ch:
+			batch = append(batch, ev)
+			if len(batch) >= batchSize {
+				flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = flush(flushCtx)
+				cancel()
+			}
+		case <-ticker.C:
+			if len(batch) > 0 {
+				flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = flush(flushCtx)
+				cancel()
+			}
+		case flushCtx := <-stopCh:
+			// StopTelemetry already acquired telemetryMu.Lock and cleared telemetryRunning.
+			drainAndFlush(flushCtx)
+			return
+		case <-ctx.Done():
+			p.telemetryMu.Lock()
+			if p.telemetryCh == ch {
+				p.telemetryRunning.Store(false)
+			}
+			p.telemetryMu.Unlock()
+
+			// Prefer a StopTelemetry context if one was already sent; otherwise use a bounded shutdown flush context.
+			select {
+			case flushCtx := <-stopCh:
+				drainAndFlush(flushCtx)
+			default:
+				flushCtx, cancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
+				drainAndFlush(flushCtx)
+				cancel()
+			}
+			return
+		}
+	}
+}
+
+func (p *PGStore) flushPlaybackEvents(ctx context.Context, batch []PlaybackEvent) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if p.telemetryFlushFn != nil {
+		cp := make([]PlaybackEvent, len(batch))
+		copy(cp, batch)
+		return p.telemetryFlushFn(ctx, cp)
+	}
+	if p.pool == nil {
+		return nil
+	}
+	n := len(batch)
+	userIDs := make([]int64, n)
+	itemIDs := make([]int64, n)
+	assetIDs := make([]int64, n)
+	sessionIDs := make([]int64, n)
+	eventKinds := make([]string, n)
+	posMS := make([]int64, n)
+	durMS := make([]int64, n)
+	clientNames := make([]string, n)
+	deviceIDs := make([]string, n)
+	deliveryTiers := make([]string, n)
+	for i, ev := range batch {
+		userIDs[i] = ev.UserID
+		itemIDs[i] = ev.ItemID
+		assetIDs[i] = ev.AssetID
+		sessionIDs[i] = ev.SessionID
+		eventKinds[i] = ev.EventKind
+		posMS[i] = max(ev.PositionMS, 0)
+		durMS[i] = max(ev.DurationMS, 0)
+		clientNames[i] = ev.ClientName
+		deviceIDs[i] = ev.DeviceID
+		deliveryTiers[i] = ev.DeliveryTier
+	}
+	_, err := p.pool.Exec(ctx, pgInsertPlaybackEventBatchSQL,
+		userIDs, itemIDs, assetIDs, sessionIDs, eventKinds,
+		posMS, durMS, clientNames, deviceIDs, deliveryTiers,
+	)
+	return err
+}
+
+// RecordPlaybackEvent appends a playback lifecycle or watch-state event into
+// playback_events. When the background telemetry batcher is running, events are
+// enqueued non-blockingly (dropping cleanly if full so telemetry never stalls
+// stop storms); otherwise it falls back to a direct single-row insert.
+func (p *PGStore) RecordPlaybackEvent(ctx context.Context, ev PlaybackEvent) error {
+	if p == nil || ev.UserID <= 0 || ev.ItemID <= 0 || ev.EventKind == "" {
+		return nil
+	}
+	if p.pool == nil && p.telemetryFlushFn == nil {
+		return nil
+	}
+
+	p.telemetryMu.RLock()
+	if p.telemetryRunning.Load() && p.telemetryCh != nil {
+		select {
+		case p.telemetryCh <- ev:
+		default:
+		}
+		p.telemetryMu.RUnlock()
+		return nil
+	}
+	p.telemetryMu.RUnlock()
+
+	if p.telemetryFlushFn != nil {
+		return p.telemetryFlushFn(ctx, []PlaybackEvent{ev})
 	}
 	_, err := p.pool.Exec(ctx, pgInsertPlaybackEventSQL,
 		ev.UserID,
@@ -796,6 +1131,12 @@ func (p *PGStore) SetWatchedState(ctx context.Context, userID, itemID int64, wat
 	if err := refreshContainerRollupsExec(ctx, tx, userID, []int64{itemID}); err != nil {
 		return ItemState{}, err
 	}
+	st.EventUnixMS = eventUnixMS(updatedAt)
+	if txPub := p.getTxPublisher(); txPub != nil {
+		if _, err := txPub.PublishTx(ctx, tx, bus.TopicPlaystate, st); err != nil {
+			return ItemState{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return ItemState{}, err
 	}
@@ -830,8 +1171,19 @@ func (p *PGStore) RecordStoppedState(ctx context.Context, userID, itemID, positi
 	if err != nil {
 		return ItemState{}, err
 	}
-	if err := refreshContainerRollupsExec(ctx, tx, userID, []int64{itemID}); err != nil {
-		return ItemState{}, err
+	// Flip-only container rollups: ordinary mid-episode stop/pause (<90%) does not
+	// change watched_count or NextUp last_watched_*, so skip advisory locks and
+	// cross-scheme container recomputation on the hot stop path.
+	if completed {
+		if err := refreshContainerRollupsExec(ctx, tx, userID, []int64{itemID}); err != nil {
+			return ItemState{}, err
+		}
+	}
+	st.EventUnixMS = eventUnixMS(updatedAt)
+	if txPub := p.getTxPublisher(); txPub != nil {
+		if _, err := txPub.PublishTx(ctx, tx, bus.TopicPlaystate, st); err != nil {
+			return ItemState{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return ItemState{}, err

@@ -408,17 +408,30 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	rows, err := tx.Query(ctx, `
-		UPDATE media_assets AS a
-		SET rel_path   = u.new_rel_path,
-		    mtime_ns   = u.mtime_ns,
-		    status     = 'active',
-		    updated_at = now()
-		FROM unnest($2::bigint[], $3::text[], $4::bigint[]) AS u(asset_id, new_rel_path, mtime_ns),
-		     media_versions AS v
-		WHERE a.id = u.asset_id
-		  AND a.library_id = $1
-		  AND v.id = a.version_id
-		RETURNING v.item_id, a.version_id, a.id, a.rel_path, a.media_revision`,
+		WITH updated AS (
+			UPDATE media_assets AS a
+			SET rel_path   = u.new_rel_path,
+			    mtime_ns   = u.mtime_ns,
+			    status     = 'active',
+			    updated_at = now()
+			FROM unnest($2::bigint[], $3::text[], $4::bigint[]) AS u(asset_id, new_rel_path, mtime_ns)
+			WHERE a.id = u.asset_id
+			  AND a.library_id = $1
+			RETURNING a.id AS asset_id, a.version_id, a.rel_path, a.media_revision
+		),
+		affected AS (
+			SELECT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision
+			FROM updated u
+			JOIN media_versions v ON v.id = u.version_id
+			UNION
+			SELECT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision
+			FROM updated u
+			JOIN playable_segments ps ON ps.asset_id = u.asset_id
+			JOIN media_versions v ON v.id = ps.version_id
+		)
+		SELECT item_id, version_id, asset_id, rel_path, media_revision
+		FROM affected
+		ORDER BY asset_id ASC, version_id ASC, item_id ASC`,
 		libraryID, assetIDs, newPaths, mtimes,
 	)
 	if err != nil {
@@ -840,24 +853,27 @@ func (r *PGRepository) replaceMediaStreams(ctx context.Context, tx pgx.Tx, asset
 
 	const insertStreamSQL = `
 		INSERT INTO media_streams (
-			asset_id, stream_index, kind, codec, profile, bit_depth, chroma,
-			width, height, is_interlaced, color_space, color_transfer, dv_profile,
+			asset_id, stream_index, kind, codec, profile, codec_level, bit_depth, chroma,
+			width, height, bitrate_bps, frame_rate, is_interlaced, color_space, color_transfer, dv_profile,
 			channels, channel_layout, sample_rate, language, title,
 			is_default, is_forced, is_external, blob_key
 		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7,
-			$8, $9, $10, $11, $12, $13,
-			$14, $15, $16, $17, $18,
-			$19, $20, $21, $22
+			$1, $2, $3, $4, $5, $6, $7, $8,
+			$9, $10, $11, $12, $13, $14, $15, $16,
+			$17, $18, $19, $20, $21,
+			$22, $23, $24, $25
 		)
 		ON CONFLICT (asset_id, stream_index) DO UPDATE SET
 			kind           = EXCLUDED.kind,
 			codec          = EXCLUDED.codec,
 			profile        = EXCLUDED.profile,
+			codec_level    = EXCLUDED.codec_level,
 			bit_depth      = EXCLUDED.bit_depth,
 			chroma         = EXCLUDED.chroma,
 			width          = EXCLUDED.width,
 			height         = EXCLUDED.height,
+			bitrate_bps    = EXCLUDED.bitrate_bps,
+			frame_rate     = EXCLUDED.frame_rate,
 			is_interlaced  = EXCLUDED.is_interlaced,
 			color_space    = EXCLUDED.color_space,
 			color_transfer = EXCLUDED.color_transfer,
@@ -888,8 +904,8 @@ func (r *PGRepository) replaceMediaStreams(ctx context.Context, tx pgx.Tx, asset
 			codec = "unknown"
 		}
 		pgBatch.Queue(insertStreamSQL,
-			assetID, idx, st.Kind, codec, st.Profile, int16(st.BitDepth), st.Chroma,
-			st.Width, st.Height, st.Interlaced, st.ColorSpace, st.ColorTransfer, int16(st.DVProfile),
+			assetID, idx, st.Kind, codec, st.Profile, max(st.CodecLevel, 0), int16(st.BitDepth), st.Chroma,
+			st.Width, st.Height, max(st.BitrateBPS, int64(0)), max(st.FrameRate, float32(0)), st.Interlaced, st.ColorSpace, st.ColorTransfer, int16(st.DVProfile),
 			int16(st.Channels), st.ChannelLayout, st.SampleRate, st.Language, st.Title,
 			st.IsDefault, st.IsForced, false, "",
 		)
@@ -902,8 +918,8 @@ func (r *PGRepository) replaceMediaStreams(ctx context.Context, tx pgx.Tx, asset
 			continue
 		}
 		pgBatch.Queue(insertStreamSQL,
-			assetID, nextExternalIdx, "subtitle", info.Codec, "", int16(0), "",
-			0, 0, false, "", "", int16(0),
+			assetID, nextExternalIdx, "subtitle", info.Codec, "", 0, int16(0), "",
+			0, 0, int64(0), float32(0), false, "", "", int16(0),
 			int16(0), "", 0, info.Language, info.Title,
 			info.IsDefault, info.IsForced, true, "",
 		)
@@ -1186,24 +1202,27 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 	if len(facts.Streams) > 0 || len(externalStreams) > 0 {
 		const insertStreamSQL = `
 			INSERT INTO media_streams (
-				asset_id, stream_index, kind, codec, profile, bit_depth, chroma,
-				width, height, is_interlaced, color_space, color_transfer, dv_profile,
+				asset_id, stream_index, kind, codec, profile, codec_level, bit_depth, chroma,
+				width, height, bitrate_bps, frame_rate, is_interlaced, color_space, color_transfer, dv_profile,
 				channels, channel_layout, sample_rate, language, title,
 				is_default, is_forced, is_external, blob_key
 			) VALUES (
-				$1, $2, $3, $4, $5, $6, $7,
-				$8, $9, $10, $11, $12, $13,
-				$14, $15, $16, $17, $18,
-				$19, $20, $21, $22
+				$1, $2, $3, $4, $5, $6, $7, $8,
+				$9, $10, $11, $12, $13, $14, $15, $16,
+				$17, $18, $19, $20, $21,
+				$22, $23, $24, $25
 			)
 			ON CONFLICT (asset_id, stream_index) DO UPDATE SET
 				kind           = EXCLUDED.kind,
 				codec          = EXCLUDED.codec,
 				profile        = EXCLUDED.profile,
+				codec_level    = EXCLUDED.codec_level,
 				bit_depth      = EXCLUDED.bit_depth,
 				chroma         = EXCLUDED.chroma,
 				width          = EXCLUDED.width,
 				height         = EXCLUDED.height,
+				bitrate_bps    = EXCLUDED.bitrate_bps,
+				frame_rate     = EXCLUDED.frame_rate,
 				is_interlaced  = EXCLUDED.is_interlaced,
 				color_space    = EXCLUDED.color_space,
 				color_transfer = EXCLUDED.color_transfer,
@@ -1236,8 +1255,8 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 				codec = "unknown"
 			}
 			pgBatch.Queue(insertStreamSQL,
-				assetID, idx, st.Kind, codec, st.Profile, int16(st.BitDepth), st.Chroma,
-				st.Width, st.Height, st.Interlaced, st.ColorSpace, st.ColorTransfer, int16(st.DVProfile),
+				assetID, idx, st.Kind, codec, st.Profile, max(st.CodecLevel, 0), int16(st.BitDepth), st.Chroma,
+				st.Width, st.Height, max(st.BitrateBPS, int64(0)), max(st.FrameRate, float32(0)), st.Interlaced, st.ColorSpace, st.ColorTransfer, int16(st.DVProfile),
 				int16(st.Channels), st.ChannelLayout, st.SampleRate, st.Language, st.Title,
 				st.IsDefault, st.IsForced, false, "",
 			)
@@ -1245,8 +1264,8 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 		nextExtIdx := maxIdx + 1
 		for _, es := range externalStreams {
 			pgBatch.Queue(insertStreamSQL,
-				assetID, nextExtIdx, es.kind, es.codec, "", int16(0), "",
-				0, 0, false, "", "", int16(0),
+				assetID, nextExtIdx, es.kind, es.codec, "", 0, int16(0), "",
+				0, 0, int64(0), float32(0), false, "", "", int16(0),
 				int16(0), "", 0, es.language, es.title,
 				es.isDefault, es.isForced, true, es.blobKey,
 			)

@@ -39,10 +39,13 @@ type StreamFacts struct {
 	Kind          string // "video", "audio", or "subtitle"
 	Codec         string
 	Profile       string
+	CodecLevel    int
 	BitDepth      int
 	Chroma        string // e.g. "4:2:0", "4:2:2", "4:4:4", "4:0:0"
 	Width         int
 	Height        int
+	BitrateBPS    int64
+	FrameRate     float32
 	ColorSpace    string
 	ColorTransfer string
 	DVProfile     int

@@ -11,11 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/storage"
@@ -182,15 +184,27 @@ const (
 	assetCachePerShrd = 256 // 4,096 hot assets bounded in memory
 )
 
+const (
+	defaultAssetCacheTTL    = 10 * time.Minute
+	defaultAssetFlightLimit = 4096
+)
+
 type cachedAssetEntry struct {
-	assetID int64
+	assetID  int64
+	meta     mediaplane.AssetMeta
+	backend  storage.Backend
+	storedAt time.Time
+	el       *list.Element
+}
+
+type resolvedAssetResult struct {
 	meta    mediaplane.AssetMeta
 	backend storage.Backend
-	el      *list.Element
 }
 
 type assetCacheShard struct {
-	mu    sync.RWMutex
+	mu    sync.Mutex
+	epoch uint64
 	items map[int64]*cachedAssetEntry
 	order *list.List // front = newest, back = oldest
 }
@@ -198,6 +212,9 @@ type assetCacheShard struct {
 type pgAssetResolver struct {
 	pool    *pgxpool.Pool
 	storage *pgStorageCache
+	ttl     time.Duration
+	now     func() time.Time
+	flight  *singleflight.Group[int64, resolvedAssetResult]
 	shards  [assetCacheShards]assetCacheShard
 }
 
@@ -205,12 +222,29 @@ func newPGAssetResolver(pool *pgxpool.Pool, storageCache *pgStorageCache) *pgAss
 	r := &pgAssetResolver{
 		pool:    pool,
 		storage: storageCache,
+		ttl:     defaultAssetCacheTTL,
+		now:     time.Now,
+		flight:  singleflight.New[int64, resolvedAssetResult](defaultAssetFlightLimit),
 	}
 	for i := range r.shards {
 		r.shards[i].items = make(map[int64]*cachedAssetEntry, 64)
 		r.shards[i].order = list.New()
 	}
 	return r
+}
+
+func (r *pgAssetResolver) nowFn() time.Time {
+	if r != nil && r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+func (r *pgAssetResolver) effectiveTTL() time.Duration {
+	if r != nil && r.ttl > 0 {
+		return r.ttl
+	}
+	return defaultAssetCacheTTL
 }
 
 func (r *pgAssetResolver) shard(assetID int64) *assetCacheShard {
@@ -221,12 +255,57 @@ func (r *pgAssetResolver) shard(assetID int64) *assetCacheShard {
 	return &r.shards[h&(assetCacheShards-1)]
 }
 
+func (r *pgAssetResolver) getCached(assetID int64) (mediaplane.AssetMeta, storage.Backend, uint64, bool) {
+	sh := r.shard(assetID)
+	now := r.nowFn()
+	ttl := r.effectiveTTL()
+
+	sh.mu.Lock()
+	epoch := sh.epoch
+	if ent, ok := sh.items[assetID]; ok {
+		if ttl > 0 && !ent.storedAt.IsZero() && now.Sub(ent.storedAt) > ttl {
+			if sh.order != nil && ent.el != nil {
+				sh.order.Remove(ent.el)
+				ent.el = nil
+			}
+			delete(sh.items, assetID)
+			sh.mu.Unlock()
+			return mediaplane.AssetMeta{}, nil, epoch, false
+		}
+		if sh.order != nil && ent.el != nil {
+			sh.order.MoveToFront(ent.el)
+		}
+		meta, backend := ent.meta, ent.backend
+		sh.mu.Unlock()
+		return meta, backend, epoch, true
+	}
+	sh.mu.Unlock()
+	return mediaplane.AssetMeta{}, nil, epoch, false
+}
+
 func (r *pgAssetResolver) putCached(assetID int64, meta mediaplane.AssetMeta, backend storage.Backend) {
 	if r == nil || assetID <= 0 {
 		return
 	}
 	sh := r.shard(assetID)
 	sh.mu.Lock()
+	r.putCachedLocked(sh, assetID, meta, backend, r.nowFn())
+	sh.mu.Unlock()
+}
+
+func (r *pgAssetResolver) putCachedIfEpoch(assetID int64, expectEpoch uint64, meta mediaplane.AssetMeta, backend storage.Backend) {
+	if r == nil || assetID <= 0 {
+		return
+	}
+	sh := r.shard(assetID)
+	sh.mu.Lock()
+	if sh.epoch == expectEpoch {
+		r.putCachedLocked(sh, assetID, meta, backend, r.nowFn())
+	}
+	sh.mu.Unlock()
+}
+
+func (r *pgAssetResolver) putCachedLocked(sh *assetCacheShard, assetID int64, meta mediaplane.AssetMeta, backend storage.Backend, now time.Time) {
 	if sh.items == nil {
 		sh.items = make(map[int64]*cachedAssetEntry, 64)
 	}
@@ -236,30 +315,31 @@ func (r *pgAssetResolver) putCached(assetID int64, meta mediaplane.AssetMeta, ba
 	if existing, exists := sh.items[assetID]; exists {
 		existing.meta = meta
 		existing.backend = backend
+		existing.storedAt = now
 		if existing.el != nil {
 			sh.order.MoveToFront(existing.el)
 		} else {
 			existing.el = sh.order.PushFront(existing)
 		}
-	} else {
-		for len(sh.items) >= assetCachePerShrd {
-			back := sh.order.Back()
-			if back == nil {
-				break
-			}
-			evict := back.Value.(*cachedAssetEntry)
-			sh.order.Remove(back)
-			delete(sh.items, evict.assetID)
-		}
-		ent := &cachedAssetEntry{
-			assetID: assetID,
-			meta:    meta,
-			backend: backend,
-		}
-		ent.el = sh.order.PushFront(ent)
-		sh.items[assetID] = ent
+		return
 	}
-	sh.mu.Unlock()
+	for len(sh.items) >= assetCachePerShrd {
+		back := sh.order.Back()
+		if back == nil {
+			break
+		}
+		evict := back.Value.(*cachedAssetEntry)
+		sh.order.Remove(back)
+		delete(sh.items, evict.assetID)
+	}
+	ent := &cachedAssetEntry{
+		assetID:  assetID,
+		meta:     meta,
+		backend:  backend,
+		storedAt: now,
+	}
+	ent.el = sh.order.PushFront(ent)
+	sh.items[assetID] = ent
 }
 
 func (r *pgAssetResolver) InvalidateAsset(assetID int64) {
@@ -268,6 +348,7 @@ func (r *pgAssetResolver) InvalidateAsset(assetID int64) {
 	}
 	sh := r.shard(assetID)
 	sh.mu.Lock()
+	sh.epoch++
 	if ent, ok := sh.items[assetID]; ok {
 		if sh.order != nil && ent.el != nil {
 			sh.order.Remove(ent.el)
@@ -285,6 +366,7 @@ func (r *pgAssetResolver) InvalidateLibrary(libraryID int64) {
 	for i := range r.shards {
 		sh := &r.shards[i]
 		sh.mu.Lock()
+		sh.epoch++
 		for id, ent := range sh.items {
 			if ent.meta.LibraryID == libraryID {
 				if sh.order != nil && ent.el != nil {
@@ -305,6 +387,7 @@ func (r *pgAssetResolver) InvalidateAll() {
 	for i := range r.shards {
 		sh := &r.shards[i]
 		sh.mu.Lock()
+		sh.epoch++
 		clear(sh.items)
 		if sh.order != nil {
 			sh.order.Init()
@@ -319,187 +402,239 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 	if r == nil || r.pool == nil {
 		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
 	}
-	sh := r.shard(assetID)
-	sh.mu.RLock()
-	if ent, ok := sh.items[assetID]; ok {
-		sh.mu.RUnlock()
-		return ent.meta, ent.backend, nil
+	if meta, backend, _, ok := r.getCached(assetID); ok {
+		return meta, backend, nil
 	}
-	sh.mu.RUnlock()
 
-	var (
-		meta       mediaplane.AssetMeta
-		storageURI string
-	)
-	err := r.pool.QueryRow(ctx, `
-		SELECT
-			ma.id, COALESCE(mv.item_id, ps_mv.item_id, 0), ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
-			ma.container, ma.duration_ms, ma.media_revision, ma.probe_source,
-			ma.index_blob_key, ma.index_version, l.storage_uri
-		FROM media_assets ma
-		LEFT JOIN media_versions mv ON mv.id = ma.version_id
-		LEFT JOIN LATERAL (
-			SELECT mv2.item_id
-			FROM playable_segments ps
-			JOIN media_versions mv2 ON mv2.id = ps.version_id
-			WHERE ps.asset_id = ma.id
-			ORDER BY ps.version_id ASC, ps.part_index ASC
-			LIMIT 1
-		) ps_mv ON mv.item_id IS NULL
-		JOIN libraries l ON l.id = ma.library_id
-		WHERE ma.id = $1 AND ma.status = 'active'
-	`, assetID).Scan(
-		&meta.AssetID,
-		&meta.ItemID,
-		&meta.LibraryID,
-		&meta.RelPath,
-		&meta.FileSize,
-		&meta.MtimeNS,
-		&meta.Container,
-		&meta.DurationMS,
-		&meta.MediaRevision,
-		&meta.ProbeSource,
-		&meta.IndexBlobKey,
-		&meta.IndexVersion,
-		&storageURI,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
+	load := func(loadCtx context.Context) (resolvedAssetResult, error) {
+		if meta, backend, _, ok := r.getCached(assetID); ok {
+			return resolvedAssetResult{meta: meta, backend: backend}, nil
 		}
-		return mediaplane.AssetMeta{}, nil, err
+		sh := r.shard(assetID)
+		sh.mu.Lock()
+		startEpoch := sh.epoch
+		sh.mu.Unlock()
+
+		var batch pgx.Batch
+		batch.Queue(`
+			SELECT
+				ma.id, COALESCE(mv.item_id, ps_mv.item_id, 0), ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
+				ma.container, ma.duration_ms, ma.media_revision, ma.probe_source,
+				ma.index_blob_key, ma.index_version, l.storage_uri
+			FROM media_assets ma
+			LEFT JOIN media_versions mv ON mv.id = ma.version_id
+			LEFT JOIN LATERAL (
+				SELECT mv2.item_id
+				FROM playable_segments ps
+				JOIN media_versions mv2 ON mv2.id = ps.version_id
+				WHERE ps.asset_id = ma.id
+				ORDER BY ps.version_id ASC, ps.part_index ASC
+				LIMIT 1
+			) ps_mv ON mv.item_id IS NULL
+			JOIN libraries l ON l.id = ma.library_id AND l.deleted_at IS NULL
+			WHERE ma.id = $1 AND ma.status = 'active'
+		`, assetID)
+		batch.Queue(`
+			SELECT
+				stream_index, kind, codec, profile, bit_depth, chroma, width, height,
+				color_space, color_transfer, dv_profile, is_interlaced,
+				language, title, channels, is_default, is_forced, is_external, blob_key
+			FROM media_streams
+			WHERE asset_id = $1
+			ORDER BY stream_index ASC
+		`, assetID)
+		batch.Queue(`
+			SELECT filename, mime_type, blob_key
+			FROM media_attachments
+			WHERE asset_id = $1
+			ORDER BY filename ASC
+		`, assetID)
+
+		br := r.pool.SendBatch(loadCtx, &batch)
+		defer func() { _ = br.Close() }()
+
+		var (
+			meta       mediaplane.AssetMeta
+			storageURI string
+		)
+		err := br.QueryRow().Scan(
+			&meta.AssetID,
+			&meta.ItemID,
+			&meta.LibraryID,
+			&meta.RelPath,
+			&meta.FileSize,
+			&meta.MtimeNS,
+			&meta.Container,
+			&meta.DurationMS,
+			&meta.MediaRevision,
+			&meta.ProbeSource,
+			&meta.IndexBlobKey,
+			&meta.IndexVersion,
+			&storageURI,
+		)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return resolvedAssetResult{}, mediaplane.ErrAssetNotFound
+			}
+			return resolvedAssetResult{}, err
+		}
+
+		rows, err := br.Query()
+		if err != nil {
+			return resolvedAssetResult{}, err
+		}
+		for rows.Next() {
+			var (
+				idx           int32
+				kind          string
+				codec         string
+				profile       string
+				bitDepth      int16
+				chroma        string
+				width         int32
+				height        int32
+				colorSpace    string
+				colorTransfer string
+				dvProfile     int16
+				isInterlaced  bool
+				language      string
+				title         string
+				channels      int16
+				isDefault     bool
+				isForced      bool
+				isExternal    bool
+				blobKey       string
+			)
+			if err := rows.Scan(
+				&idx, &kind, &codec, &profile, &bitDepth, &chroma, &width, &height,
+				&colorSpace, &colorTransfer, &dvProfile, &isInterlaced,
+				&language, &title, &channels, &isDefault, &isForced, &isExternal, &blobKey,
+			); err != nil {
+				rows.Close()
+				return resolvedAssetResult{}, err
+			}
+			switch strings.ToLower(strings.TrimSpace(kind)) {
+			case "video":
+				if meta.Video == nil {
+					meta.Video = &mediaplane.VideoTrackMeta{
+						Index:         int(idx),
+						Codec:         codec,
+						Profile:       profile,
+						BitDepth:      int(bitDepth),
+						Chroma:        chroma,
+						Width:         int(width),
+						Height:        int(height),
+						ColorSpace:    colorSpace,
+						ColorTransfer: colorTransfer,
+						DVProfile:     int(dvProfile),
+						Interlaced:    isInterlaced,
+					}
+				}
+			case "audio":
+				meta.AudioTracks = append(meta.AudioTracks, mediaplane.TrackMeta{
+					Index:     int(idx),
+					Codec:     codec,
+					Language:  language,
+					Title:     title,
+					Channels:  int(channels),
+					IsDefault: isDefault,
+				})
+			case "subtitle":
+				meta.Subtitles = append(meta.Subtitles, mediaplane.SubtitleMeta{
+					Index:      int(idx),
+					Codec:      codec,
+					Language:   language,
+					Title:      title,
+					IsDefault:  isDefault,
+					IsForced:   isForced,
+					IsExternal: isExternal,
+					BlobKey:    blobKey,
+				})
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return resolvedAssetResult{}, err
+		}
+		rows.Close()
+
+		attRows, err := br.Query()
+		if err != nil {
+			return resolvedAssetResult{}, err
+		}
+		for attRows.Next() {
+			var att mediaplane.AttachmentMeta
+			if err := attRows.Scan(&att.Filename, &att.MimeType, &att.BlobKey); err != nil {
+				attRows.Close()
+				return resolvedAssetResult{}, err
+			}
+			meta.Attachments = append(meta.Attachments, att)
+		}
+		if err := attRows.Err(); err != nil {
+			attRows.Close()
+			return resolvedAssetResult{}, err
+		}
+		attRows.Close()
+
+		backend, err := r.storage.BackendForURI(storageURI)
+		if err != nil {
+			return resolvedAssetResult{}, err
+		}
+
+		r.putCachedIfEpoch(assetID, startEpoch, meta, backend)
+		return resolvedAssetResult{meta: meta, backend: backend}, nil
 	}
 
+	if r.flight != nil {
+		res, err := r.flight.Do(ctx, assetID, load)
+		return res.meta, res.backend, err
+	}
+	res, err := load(ctx)
+	return res.meta, res.backend, err
+}
+
+func (r *pgAssetResolver) ResolveAssetItemIDs(ctx context.Context, assetID int64) ([]int64, error) {
+	if r == nil || r.pool == nil || assetID <= 0 {
+		return nil, nil
+	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT
-			stream_index, kind, codec, profile, bit_depth, chroma, width, height,
-			color_space, color_transfer, dv_profile, is_interlaced,
-			language, title, channels, is_default, is_forced, is_external, blob_key
-		FROM media_streams
-		WHERE asset_id = $1
-		ORDER BY stream_index ASC
+		SELECT DISTINCT item_id
+		FROM (
+			SELECT mv.item_id
+			FROM media_assets ma
+			JOIN media_versions mv ON mv.id = ma.version_id
+			WHERE ma.id = $1 AND ma.version_id IS NOT NULL
+			UNION
+			SELECT mv.item_id
+			FROM playable_segments ps
+			JOIN media_versions mv ON mv.id = ps.version_id
+			WHERE ps.asset_id = $1
+		) items
+		WHERE item_id > 0
+		ORDER BY item_id ASC
 	`, assetID)
 	if err != nil {
-		return mediaplane.AssetMeta{}, nil, err
+		return nil, err
 	}
 	defer rows.Close()
-
+	var ids []int64
 	for rows.Next() {
-		var (
-			idx           int32
-			kind          string
-			codec         string
-			profile       string
-			bitDepth      int16
-			chroma        string
-			width         int32
-			height        int32
-			colorSpace    string
-			colorTransfer string
-			dvProfile     int16
-			isInterlaced  bool
-			language      string
-			title         string
-			channels      int16
-			isDefault     bool
-			isForced      bool
-			isExternal    bool
-			blobKey       string
-		)
-		if err := rows.Scan(
-			&idx, &kind, &codec, &profile, &bitDepth, &chroma, &width, &height,
-			&colorSpace, &colorTransfer, &dvProfile, &isInterlaced,
-			&language, &title, &channels, &isDefault, &isForced, &isExternal, &blobKey,
-		); err != nil {
-			return mediaplane.AssetMeta{}, nil, err
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
 		}
-		switch strings.ToLower(strings.TrimSpace(kind)) {
-		case "video":
-			if meta.Video == nil {
-				meta.Video = &mediaplane.VideoTrackMeta{
-					Index:         int(idx),
-					Codec:         codec,
-					Profile:       profile,
-					BitDepth:      int(bitDepth),
-					Chroma:        chroma,
-					Width:         int(width),
-					Height:        int(height),
-					ColorSpace:    colorSpace,
-					ColorTransfer: colorTransfer,
-					DVProfile:     int(dvProfile),
-					Interlaced:    isInterlaced,
-				}
-			}
-		case "audio":
-			meta.AudioTracks = append(meta.AudioTracks, mediaplane.TrackMeta{
-				Index:     int(idx),
-				Codec:     codec,
-				Language:  language,
-				Title:     title,
-				Channels:  int(channels),
-				IsDefault: isDefault,
-			})
-		case "subtitle":
-			meta.Subtitles = append(meta.Subtitles, mediaplane.SubtitleMeta{
-				Index:      int(idx),
-				Codec:      codec,
-				Language:   language,
-				Title:      title,
-				IsDefault:  isDefault,
-				IsForced:   isForced,
-				IsExternal: isExternal,
-				BlobKey:    blobKey,
-			})
-		}
+		ids = append(ids, id)
 	}
-	if err := rows.Err(); err != nil {
-		return mediaplane.AssetMeta{}, nil, err
-	}
-
-	attRows, err := r.pool.Query(ctx, `
-		SELECT filename, mime_type, blob_key
-		FROM media_attachments
-		WHERE asset_id = $1
-		ORDER BY filename ASC
-	`, assetID)
-	if err != nil {
-		return mediaplane.AssetMeta{}, nil, err
-	}
-	defer attRows.Close()
-
-	for attRows.Next() {
-		var att mediaplane.AttachmentMeta
-		if err := attRows.Scan(&att.Filename, &att.MimeType, &att.BlobKey); err != nil {
-			return mediaplane.AssetMeta{}, nil, err
-		}
-		meta.Attachments = append(meta.Attachments, att)
-	}
-	if err := attRows.Err(); err != nil {
-		return mediaplane.AssetMeta{}, nil, err
-	}
-
-	backend, err := r.storage.BackendForURI(storageURI)
-	if err != nil {
-		return mediaplane.AssetMeta{}, nil, err
-	}
-
-	r.putCached(assetID, meta, backend)
-
-	return meta, backend, nil
+	return ids, rows.Err()
 }
 
 func (r *pgAssetResolver) ResolveAssetLibraryID(ctx context.Context, assetID int64) (int64, bool) {
 	if r == nil || r.pool == nil || assetID <= 0 {
 		return 0, false
 	}
-	sh := r.shard(assetID)
-	sh.mu.RLock()
-	if ent, ok := sh.items[assetID]; ok && ent.meta.LibraryID > 0 {
-		libID := ent.meta.LibraryID
-		sh.mu.RUnlock()
-		return libID, true
+	if meta, _, _, ok := r.getCached(assetID); ok && meta.LibraryID > 0 {
+		return meta.LibraryID, true
 	}
-	sh.mu.RUnlock()
 
 	var libID int64
 	if err := r.pool.QueryRow(ctx, `SELECT library_id FROM media_assets WHERE id = $1`, assetID).Scan(&libID); err != nil {
@@ -512,14 +647,9 @@ func (r *pgAssetResolver) ResolveAssetItemID(ctx context.Context, assetID int64)
 	if r == nil || r.pool == nil || assetID <= 0 {
 		return 0, false
 	}
-	sh := r.shard(assetID)
-	sh.mu.RLock()
-	if ent, ok := sh.items[assetID]; ok && ent.meta.ItemID > 0 {
-		itemID := ent.meta.ItemID
-		sh.mu.RUnlock()
-		return itemID, true
+	if meta, _, _, ok := r.getCached(assetID); ok && meta.ItemID > 0 {
+		return meta.ItemID, true
 	}
-	sh.mu.RUnlock()
 
 	var itemID int64
 	if err := r.pool.QueryRow(ctx, `

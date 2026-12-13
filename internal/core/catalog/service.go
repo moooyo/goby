@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/platform/bus"
 )
 
@@ -91,9 +92,15 @@ type Service struct {
 	searchEngine SearchEngine
 	pgDirect     bool
 
-	catalogGen       atomic.Uint64
-	userPlaystateGen [playstateGenBuckets]atomic.Uint64
-	playstateAllGen  atomic.Uint64
+	globalCatalogGen  atomic.Uint64
+	allLibsCatalogGen atomic.Uint64
+	libCatalogGen     [libraryGenBuckets]atomic.Uint64
+	userPlaystateGen  [playstateGenBuckets]atomic.Uint64
+	playstateAllGen   atomic.Uint64
+
+	homeFlight   *singleflight.Group[homeFlightKey, HomeResult]
+	resumeFlight *singleflight.Group[homeFlightKey, []ItemSummary]
+	nextUpFlight *singleflight.Group[homeFlightKey, []ItemSummary]
 
 	libsMu           sync.RWMutex
 	cachedLibs       []LibraryView
@@ -167,15 +174,46 @@ func NewService(idx *Index, repo Repository) *Service {
 		repo:           repo,
 		detailCache:    idx.detailCache,
 		homeCache:      newUserHomeCache(defaultHomeCacheCap),
+		homeFlight:     singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
+		resumeFlight:   singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
+		nextUpFlight:   singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
 		pgDirect:       pgDirect,
 		detailInflight: make(map[int64]*detailLoadCall),
 	}
 }
 
-func (s *Service) bumpCatalogGen() {
+func (s *Service) bumpGlobalCatalogGen() {
 	if s != nil {
-		s.catalogGen.Add(1)
+		s.globalCatalogGen.Add(1)
 	}
+}
+
+func (s *Service) bumpLibraryCatalogGen(libraryID int64) {
+	if s == nil {
+		return
+	}
+	if libraryID <= 0 {
+		s.globalCatalogGen.Add(1)
+		return
+	}
+	s.libCatalogGen[uint64(libraryID)&(libraryGenBuckets-1)].Add(1)
+	s.allLibsCatalogGen.Add(1)
+}
+
+func (s *Service) effectiveCatalogGen(access UserAccess) uint64 {
+	if s == nil {
+		return 0
+	}
+	gen := s.globalCatalogGen.Load()
+	if access.AllLibraries {
+		return gen + s.allLibsCatalogGen.Load()
+	}
+	for libID := range access.AllowedLibraries {
+		if libID > 0 {
+			gen += s.libCatalogGen[uint64(libID)&(libraryGenBuckets-1)].Load()
+		}
+	}
+	return gen
 }
 
 func (s *Service) bumpUserPlaystateGen(userID int64) {
@@ -215,7 +253,7 @@ func (s *Service) InvalidateDetail(itemID int64) {
 	if s.detailCache != nil {
 		s.detailCache.InvalidateItem(itemID)
 	}
-	s.bumpCatalogGen()
+	s.bumpGlobalCatalogGen()
 }
 
 // InvalidateLibraryDetails evicts all cached ItemDetails belonging to libraryID.
@@ -226,7 +264,7 @@ func (s *Service) InvalidateLibraryDetails(libraryID int64) {
 	if s.detailCache != nil {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
-	s.bumpCatalogGen()
+	s.bumpLibraryCatalogGen(libraryID)
 }
 
 // InvalidateUser evicts cached playstate, write-through deltas, and cached Home
@@ -327,7 +365,7 @@ func (s *Service) RefreshAll(ctx context.Context) error {
 		if s.detailCache != nil {
 			s.detailCache.InvalidateAll()
 		}
-		s.bumpCatalogGen()
+		s.bumpGlobalCatalogGen()
 		return nil
 	}
 	libs, err := s.repo.ListLibraries(ctx)
@@ -344,7 +382,7 @@ func (s *Service) RefreshAll(ctx context.Context) error {
 	if s.detailCache != nil {
 		s.detailCache.InvalidateAll()
 	}
-	s.bumpCatalogGen()
+	s.bumpGlobalCatalogGen()
 	return nil
 }
 
@@ -361,7 +399,7 @@ func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 		if s.detailCache != nil {
 			s.detailCache.InvalidateLibrary(libraryID)
 		}
-		s.bumpCatalogGen()
+		s.bumpLibraryCatalogGen(libraryID)
 		return nil
 	}
 	data, err := s.repo.LoadLibraryShard(ctx, libraryID)
@@ -372,7 +410,7 @@ func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 	if s.detailCache != nil {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
-	s.bumpCatalogGen()
+	s.bumpLibraryCatalogGen(libraryID)
 	return nil
 }
 
@@ -399,7 +437,7 @@ func (s *Service) RemoveLibrary(libraryID int64) {
 	if s.detailCache != nil {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
-	s.bumpCatalogGen()
+	s.bumpGlobalCatalogGen()
 }
 
 // RefreshItems invalidates cached ItemDetails for itemIDs. In PG-direct mode,
@@ -413,7 +451,7 @@ func (s *Service) RefreshItems(ctx context.Context, libraryID int64, itemIDs []i
 		}
 	}
 	if s.pgDirect {
-		s.bumpCatalogGen()
+		s.bumpLibraryCatalogGen(libraryID)
 		return nil
 	}
 	if s.repo == nil {
@@ -457,7 +495,7 @@ func (s *Service) RefreshItems(ctx context.Context, libraryID int64, itemIDs []i
 				}
 			}
 			if s.index.ApplyDelta(libraryID, loaded, missingIDs) {
-				s.bumpCatalogGen()
+				s.bumpLibraryCatalogGen(libraryID)
 				return nil
 			}
 		}

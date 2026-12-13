@@ -64,9 +64,10 @@ type BusConfig struct {
 	DirectDatabaseURL string
 
 	// NATS 2.x Core + JetStream settings (used by nats).
-	NATSURL    string
-	NATSToken  string
-	NATSStream string
+	NATSURL      string
+	NATSToken    string
+	NATSStream   string
+	NATSReplicas int
 }
 
 // Validate checks backend-specific BusConfig invariants.
@@ -110,10 +111,11 @@ func NewDeferred(ctx context.Context, cfg BusConfig) (StateStream, error) {
 		return NewPGBusDeferred(cfg.PGPool, cfg.NodeID)
 	case BackendNATS:
 		return NewNATSBusDeferred(ctx, NATSConfig{
-			NodeID: cfg.NodeID,
-			URL:    cfg.NATSURL,
-			Token:  cfg.NATSToken,
-			Stream: cfg.NATSStream,
+			NodeID:   cfg.NodeID,
+			URL:      cfg.NATSURL,
+			Token:    cfg.NATSToken,
+			Stream:   cfg.NATSStream,
+			Replicas: cfg.NATSReplicas,
 		})
 	default:
 		return nil, fmt.Errorf("bus: unsupported backend %q", cfg.Backend)

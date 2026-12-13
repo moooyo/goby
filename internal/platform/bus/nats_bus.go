@@ -39,6 +39,7 @@ type NATSConfig struct {
 	Password       string
 	CredsFile      string
 	Stream         string
+	Replicas       int // JetStream stream replica count (0 defaults to 1)
 	TLSConfig      *tls.Config
 	ConnectTimeout time.Duration
 	RequestTimeout time.Duration
@@ -222,11 +223,16 @@ func (b *NATSBus) ensureStream(ctx context.Context) error {
 		return fmt.Errorf("bus/nats: lookup stream %s: %w", b.cfg.Stream, err)
 	}
 
+	replicas := b.cfg.Replicas
+	if replicas < 1 {
+		replicas = 1
+	}
 	stream, err = b.js.CreateOrUpdateStream(reqCtx, jetstream.StreamConfig{
 		Name:      b.cfg.Stream,
 		Subjects:  []string{natsStateWildcard},
 		Retention: jetstream.LimitsPolicy,
 		Storage:   jetstream.FileStorage,
+		Replicas:  replicas,
 		MaxAge:    defaultNATSStreamMaxAge,
 		Discard:   jetstream.DiscardOld,
 	})

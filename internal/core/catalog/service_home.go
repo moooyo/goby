@@ -28,7 +28,7 @@ func (s *Service) HomeResume(ctx context.Context, access UserAccess, limit int) 
 				psGen  uint64
 			)
 			if canCache {
-				catGen = s.catalogGen.Load()
+				catGen = s.effectiveCatalogGen(access)
 				psGen = s.currentPlaystateGen(access.UserID)
 			}
 
@@ -46,11 +46,42 @@ func (s *Service) HomeResume(ctx context.Context, access UserAccess, limit int) 
 				cacheKey = homeCacheKey{
 					userID:   access.UserID,
 					kind:     homeKindResume,
+					allLibs:  access.AllLibraries,
 					limit:    limit,
 					libsHash: hashLibraryIDs(sortedLibIDs),
 				}
 				if cached, ok := s.homeCache.GetSection(cacheKey, sortedLibIDs, catGen, psGen); ok {
 					return cached, nil
+				}
+				if s.resumeFlight != nil {
+					queryLibIDs := slices.Clone(sortedLibIDs)
+					flightKey := homeFlightKey{
+						cacheKey: cacheKey,
+						catGen:   catGen,
+						psGen:    psGen,
+					}
+					items, err, shared := s.resumeFlight.DoShared(ctx, flightKey, func(flightCtx context.Context) ([]ItemSummary, error) {
+						if cached, ok := s.homeCache.GetSection(cacheKey, queryLibIDs, catGen, psGen); ok {
+							return cached, nil
+						}
+						loaded, err := secRepo.QueryHomeResume(flightCtx, access, queryLibIDs, limit)
+						if err != nil {
+							return nil, err
+						}
+						deltas := s.index.getWriteThroughDeltas(access.UserID)
+						loaded = s.overlayWriteThroughResume(flightCtx, access, loaded, deltas, limit)
+						if s.effectiveCatalogGen(access) == catGen && s.currentPlaystateGen(access.UserID) == psGen {
+							s.homeCache.SetSection(cacheKey, queryLibIDs, catGen, psGen, loaded)
+						}
+						return loaded, nil
+					})
+					if err != nil {
+						return nil, err
+					}
+					if shared {
+						return cloneItemSummaries(items), nil
+					}
+					return items, nil
 				}
 			}
 
@@ -61,7 +92,7 @@ func (s *Service) HomeResume(ctx context.Context, access UserAccess, limit int) 
 			}
 			deltas := s.index.getWriteThroughDeltas(access.UserID)
 			items = s.overlayWriteThroughResume(ctx, access, items, deltas, limit)
-			if canCache && s.catalogGen.Load() == catGen && s.currentPlaystateGen(access.UserID) == psGen {
+			if canCache && s.effectiveCatalogGen(access) == catGen && s.currentPlaystateGen(access.UserID) == psGen {
 				s.homeCache.SetSection(cacheKey, sortedLibIDs, catGen, psGen, items)
 			}
 			return items, nil
@@ -87,7 +118,7 @@ func (s *Service) HomeNextUp(ctx context.Context, access UserAccess, limit int) 
 				psGen  uint64
 			)
 			if canCache {
-				catGen = s.catalogGen.Load()
+				catGen = s.effectiveCatalogGen(access)
 				psGen = s.currentPlaystateGen(access.UserID)
 			}
 
@@ -105,11 +136,42 @@ func (s *Service) HomeNextUp(ctx context.Context, access UserAccess, limit int) 
 				cacheKey = homeCacheKey{
 					userID:   access.UserID,
 					kind:     homeKindNextUp,
+					allLibs:  access.AllLibraries,
 					limit:    limit,
 					libsHash: hashLibraryIDs(sortedLibIDs),
 				}
 				if cached, ok := s.homeCache.GetSection(cacheKey, sortedLibIDs, catGen, psGen); ok {
 					return cached, nil
+				}
+				if s.nextUpFlight != nil {
+					queryLibIDs := slices.Clone(sortedLibIDs)
+					flightKey := homeFlightKey{
+						cacheKey: cacheKey,
+						catGen:   catGen,
+						psGen:    psGen,
+					}
+					items, err, shared := s.nextUpFlight.DoShared(ctx, flightKey, func(flightCtx context.Context) ([]ItemSummary, error) {
+						if cached, ok := s.homeCache.GetSection(cacheKey, queryLibIDs, catGen, psGen); ok {
+							return cached, nil
+						}
+						loaded, err := secRepo.QueryHomeNextUp(flightCtx, access, queryLibIDs, limit)
+						if err != nil {
+							return nil, err
+						}
+						deltas := s.index.getWriteThroughDeltas(access.UserID)
+						loaded = filterWriteThroughNextUp(loaded, deltas)
+						if s.effectiveCatalogGen(access) == catGen && s.currentPlaystateGen(access.UserID) == psGen {
+							s.homeCache.SetSection(cacheKey, queryLibIDs, catGen, psGen, loaded)
+						}
+						return loaded, nil
+					})
+					if err != nil {
+						return nil, err
+					}
+					if shared {
+						return cloneItemSummaries(items), nil
+					}
+					return items, nil
 				}
 			}
 
@@ -120,7 +182,7 @@ func (s *Service) HomeNextUp(ctx context.Context, access UserAccess, limit int) 
 			}
 			deltas := s.index.getWriteThroughDeltas(access.UserID)
 			items = filterWriteThroughNextUp(items, deltas)
-			if canCache && s.catalogGen.Load() == catGen && s.currentPlaystateGen(access.UserID) == psGen {
+			if canCache && s.effectiveCatalogGen(access) == catGen && s.currentPlaystateGen(access.UserID) == psGen {
 				s.homeCache.SetSection(cacheKey, sortedLibIDs, catGen, psGen, items)
 			}
 			return items, nil
@@ -181,7 +243,7 @@ func (s *Service) homePG(ctx context.Context, access UserAccess, limit int) (Hom
 		psGen  uint64
 	)
 	if canCache {
-		catGen = s.catalogGen.Load()
+		catGen = s.effectiveCatalogGen(access)
 		psGen = s.currentPlaystateGen(access.UserID)
 	}
 
@@ -202,14 +264,54 @@ func (s *Service) homePG(ctx context.Context, access UserAccess, limit int) (Hom
 		cacheKey = homeCacheKey{
 			userID:   access.UserID,
 			kind:     homeKindFull,
+			allLibs:  access.AllLibraries,
 			limit:    limit,
 			libsHash: hashLibraryIDs(sortedLibIDs),
 		}
 		if cached, ok := s.homeCache.GetFull(cacheKey, sortedLibIDs, catGen, psGen); ok {
 			return cached, nil
 		}
+		if s.homeFlight != nil {
+			queryLibIDs := slices.Clone(sortedLibIDs)
+			flightKey := homeFlightKey{
+				cacheKey: cacheKey,
+				catGen:   catGen,
+				psGen:    psGen,
+			}
+			res, err, shared := s.homeFlight.DoShared(ctx, flightKey, func(flightCtx context.Context) (HomeResult, error) {
+				if cached, ok := s.homeCache.GetFull(cacheKey, queryLibIDs, catGen, psGen); ok {
+					return cached, nil
+				}
+				loaded, err := s.loadHomePG(flightCtx, access, limit)
+				if err != nil {
+					return HomeResult{}, err
+				}
+				if s.effectiveCatalogGen(access) == catGen && s.currentPlaystateGen(access.UserID) == psGen {
+					s.homeCache.SetFull(cacheKey, queryLibIDs, catGen, psGen, loaded)
+				}
+				return loaded, nil
+			})
+			if err != nil {
+				return HomeResult{}, err
+			}
+			if shared {
+				return cloneHomeResult(res), nil
+			}
+			return res, nil
+		}
 	}
 
+	res, err := s.loadHomePG(ctx, access, limit)
+	if err != nil {
+		return HomeResult{}, err
+	}
+	if canCache && s.effectiveCatalogGen(access) == catGen && s.currentPlaystateGen(access.UserID) == psGen {
+		s.homeCache.SetFull(cacheKey, sortedLibIDs, catGen, psGen, res)
+	}
+	return res, nil
+}
+
+func (s *Service) loadHomePG(ctx context.Context, access UserAccess, limit int) (HomeResult, error) {
 	libs, err := s.getLibrariesPG(ctx)
 	if err != nil {
 		return HomeResult{}, err
@@ -244,10 +346,6 @@ func (s *Service) homePG(ctx context.Context, access UserAccess, limit int) (Hom
 				applyWriteThroughDelta(&res.Latest[i], d)
 			}
 		}
-	}
-
-	if canCache && s.catalogGen.Load() == catGen && s.currentPlaystateGen(access.UserID) == psGen {
-		s.homeCache.SetFull(cacheKey, sortedLibIDs, catGen, psGen, res)
 	}
 	return res, nil
 }

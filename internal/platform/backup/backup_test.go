@@ -170,13 +170,14 @@ func TestBackupTableCoverageMatchesBaselineSchema(t *testing.T) {
 	re := regexp.MustCompile(`CREATE TABLE IF NOT EXISTS ([a-z_]+)`)
 
 	skipped := map[string]bool{
-		"goby_schema_migrations": true,
-		"search_outbox":          true,
-		"search_outbox_state":    true,
-		"jobs":                   true,
-		"cluster_events":         true,
-		"cluster_nodes":          true,
-		"compute_workers":        true,
+		"goby_schema_migrations":  true,
+		"goby_security_key_rings": true,
+		"search_outbox":           true,
+		"search_outbox_state":     true,
+		"jobs":                    true,
+		"cluster_events":          true,
+		"cluster_nodes":           true,
+		"compute_workers":         true,
 	}
 
 	persistentSet := make(map[string]bool, len(backupPersistentTables))
