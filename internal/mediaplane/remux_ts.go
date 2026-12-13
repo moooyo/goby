@@ -161,8 +161,15 @@ func (s *Service) ServeRemuxTSSegment(ctx context.Context, w http.ResponseWriter
 	}
 	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		var ra io.ReaderAt
-		if cached.index.Container == "mkv" && s.clusterCache != nil {
-			ra = s.clusterCache.newReaderAt(computeCtx, backend, asset)
+		if s.blockCache != nil {
+			var bcra *BlockCachedReaderAt
+			if cached.index.Container == "mkv" {
+				bcra = s.newMKVReaderAt(computeCtx, backend, asset)
+			} else {
+				bcra = s.blockCache.WrapLazyReaderAt(computeCtx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
+			}
+			defer func() { _ = bcra.Close() }()
+			ra = bcra
 		} else {
 			rac, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
 			if openErr != nil {
@@ -456,8 +463,15 @@ func (s *Service) ServeHybridTSSegment(
 	}
 	data, err := s.segments.GetOrCompute(ctx, tsKey, func(computeCtx context.Context) ([]byte, error) {
 		var ra io.ReaderAt
-		if cached.index.Container == "mkv" && s.clusterCache != nil {
-			ra = s.clusterCache.newReaderAt(computeCtx, backend, asset)
+		if s.blockCache != nil {
+			var bcra *BlockCachedReaderAt
+			if cached.index.Container == "mkv" {
+				bcra = s.newMKVReaderAt(computeCtx, backend, asset)
+			} else {
+				bcra = s.blockCache.WrapLazyReaderAt(computeCtx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
+			}
+			defer func() { _ = bcra.Close() }()
+			ra = bcra
 		} else {
 			rac, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
 			if openErr != nil {

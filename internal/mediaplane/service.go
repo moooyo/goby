@@ -206,12 +206,11 @@ type Config struct {
 	Blobs                   blob.Store
 	SharedFonts             *SharedFontLibrary // optional read-only operator font directory (GOBY_FONT_DIR)
 	Transcoder              TranscodeProvider
-	IndexCacheMaxItems      int
-	IndexCacheMaxBytes      int64
-	MKVClusterCacheMaxBytes int64
-	BlockCacheBlockSize     int64 // aligned read-ahead block size (default 2 MiB, max 8 MiB)
-	BlockCacheMaxBytes      int64 // total BlockReadAheadCache LRU budget (default 64 MiB)
-	GridDurationMS          int64
+	IndexCacheMaxItems  int
+	IndexCacheMaxBytes  int64
+	BlockCacheBlockSize int64 // aligned read-ahead block size (default 2 MiB, max 8 MiB)
+	BlockCacheMaxBytes  int64 // total unified BlockReadAheadCache LRU budget (default 128 MiB)
+	GridDurationMS      int64
 	IndexBuilder            MediaIndexBuilder
 	OnIndexMiss             func(ctx context.Context, asset AssetMeta)
 	Now                     func() time.Time
@@ -231,10 +230,9 @@ type Service struct {
 	transcoder   TranscodeProvider
 	gridMS       int64
 	now          func() time.Time
-	indexCache   *mediaIndexCache
-	clusterCache *mkvClusterCache
-	blockCache   *BlockReadAheadCache
-	imaging      *imageService
+	indexCache *mediaIndexCache
+	blockCache *BlockReadAheadCache
+	imaging    *imageService
 	fonts        *fontService
 	pgs          *pgsStreamService
 
@@ -292,7 +290,6 @@ func NewService(cfg Config) (*Service, error) {
 		gridMS:         gridMS,
 		now:            nowFn,
 		indexCache:     newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
-		clusterCache:   newMKVClusterCache(cfg.MKVClusterCacheMaxBytes),
 		blockCache:     NewBlockReadAheadCache(cfg.BlockCacheBlockSize, cfg.BlockCacheMaxBytes),
 		imaging:        newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
 		fonts:          newFontService(),
@@ -328,28 +325,11 @@ func (s *Service) Close() error {
 	return s.blockCache.Close()
 }
 
-func (s *Service) newMKVReaderAt(ctx context.Context, backend storage.Backend, asset AssetMeta) io.ReaderAt {
-	var spanReader cmaf.SpanReaderAt
-	if s.clusterCache != nil {
-		ra := s.clusterCache.newReaderAt(ctx, backend, asset)
-		if sr, ok := ra.(cmaf.SpanReaderAt); ok {
-			spanReader = sr
-		}
+func (s *Service) newMKVReaderAt(ctx context.Context, backend storage.Backend, asset AssetMeta) *BlockCachedReaderAt {
+	if s.blockCache == nil {
+		return nil
 	}
-	var blockReader *BlockCachedReaderAt
-	if s.blockCache != nil {
-		blockReader = s.blockCache.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
-	}
-	if spanReader != nil && blockReader != nil {
-		return &hybridMKVReaderAt{
-			spanReader:  spanReader,
-			blockReader: blockReader,
-		}
-	}
-	if spanReader != nil {
-		return spanReader.(io.ReaderAt)
-	}
-	return blockReader
+	return s.blockCache.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
 }
 
 // IndexStats returns cumulative precomputed goby.idx.v2 L2 index blob counters.
@@ -847,8 +827,10 @@ func (s *Service) ExtractEmbeddedSubtitle(
 
 	compute := func(computeCtx context.Context) ([]byte, error) {
 		var ra io.ReaderAt
-		if s.clusterCache != nil || s.blockCache != nil {
-			ra = s.newMKVReaderAt(computeCtx, backend, asset)
+		if s.blockCache != nil {
+			bcra := s.newMKVReaderAt(computeCtx, backend, asset)
+			defer func() { _ = bcra.Close() }()
+			ra = bcra
 		} else {
 			rac, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
 			if openErr != nil {

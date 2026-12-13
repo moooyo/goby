@@ -116,7 +116,7 @@ flowchart TB
 | Tier | Scenario | Execution Path | Profile |
 | --- | --- | --- | --- |
 | **Tier 0: Direct Play** | Native container + codecs | 0-DB ticket check -> POSIX `sendfile(2)` (`OpenSeekable` / `limitedReadCloser.WriteTo`) or Range read | Near-zero CPU; line-rate I/O |
-| **Tier 1: Pure-Go Remux** | Codecs compatible; repackaging / multi-audio / TS HLS needed | Pure-Go `kernel/cmaf` (`cmaf`, `cmaf/hls`, `cmaf/stream`) or `kernel/mpegts` over precomputed `goby.idx.v2` + 64 MiB `mkvClusterCache`; zero FFmpeg | >70k RPS warm; <1ms cold init |
+| **Tier 1: Pure-Go Remux** | Codecs compatible; repackaging / multi-audio / TS HLS needed | Pure-Go `kernel/cmaf` (`cmaf`, `cmaf/hls`, `cmaf/stream`) or `kernel/mpegts` over precomputed `goby.idx.v2` + unified 128 MiB `BlockReadAheadCache`; zero FFmpeg | >70k RPS warm; <1ms cold init |
 | **Tier 2: Demuxed Hybrid** | Video compatible, audio incompatible (TrueHD/DTS-HD/EAC3) | Pure-Go `kernel/cmaf` video copy + audio-only transcode & alignment in Rust `goby-media-engine` (`mediaframe.rs`) | <5% CPU of full transcode |
 | **Tier 3: Deterministic Transcode** | Video transcode, resize, HDR/DV tone-map, or subtitle burn-in | `4.0s` GOP + `250ms` initial / `500ms` steady-state atomic `mediaframe.v1` parts feeding native `/media/v1/assets/{assetId}/stream` and compat LL-HLS `#EXT-X-PART`; video/audio track-decoupled for 100% cross-language segment reuse | 42–148ms GPU seek TTFS; zero sequential pre-roll waste |
 

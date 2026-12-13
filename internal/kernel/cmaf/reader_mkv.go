@@ -379,8 +379,9 @@ func decodeMKVBlockGroupPayload(buf []byte) (blk MKVDecodedBlock, blockDur uint6
 }
 
 // SpanReaderAt is an optional io.ReaderAt extension implemented by read-only
-// cluster caches (such as mediaplane.mkvClusterCache) to return an immutable
-// borrowed byte slice covering [off, off+length) with zero allocation and zero copy.
+// block caches (such as mediaplane.BlockReadAheadCache) to return an immutable
+// borrowed byte slice covering [off, off+length) with zero allocation and zero copy
+// when the span lies within a single cached block.
 type SpanReaderAt interface {
 	ReadSpan(off, length int64) ([]byte, error)
 }

@@ -375,9 +375,10 @@ func (s *Service) streamMKVRawWindow(
 		ra      io.ReaderAt
 		closeRA func()
 	)
-	if s.clusterCache != nil || s.blockCache != nil {
-		ra = s.newMKVReaderAt(ctx, backend, asset)
-		closeRA = func() {}
+	if s.blockCache != nil {
+		bcra := s.newMKVReaderAt(ctx, backend, asset)
+		ra = bcra
+		closeRA = func() { _ = bcra.Close() }
 	} else {
 		rac, _, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
 		if openErr != nil {

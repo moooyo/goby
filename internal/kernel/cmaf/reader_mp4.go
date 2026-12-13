@@ -668,9 +668,12 @@ func (idx *MultiAudioIndex) SegmentByteRange(seg SegmentSpec) (offset int64, len
 			endCue = startCue + 1
 		}
 		startOff := m.cues[startCue].clusterOffset
+		// Match readMKVSegmentTracks's +1 lookahead cue scan span so
+		// BlockReadAheadCache.PrefetchRange warms every block the next
+		// sequential MKV segment will read.
 		endOff := m.segEndOffset
-		if endCue < len(m.cues) && m.cues[endCue].clusterOffset > startOff {
-			endOff = m.cues[endCue].clusterOffset
+		if endCue+1 < len(m.cues) && m.cues[endCue+1].clusterOffset > startOff {
+			endOff = m.cues[endCue+1].clusterOffset
 		}
 		if endOff <= startOff {
 			return 0, 0, false

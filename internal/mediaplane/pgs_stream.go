@@ -436,8 +436,10 @@ func (s *Service) ServePGSWindow(
 					}
 				}
 				var ra io.ReaderAt
-				if s.clusterCache != nil || s.blockCache != nil {
-					ra = s.newMKVReaderAt(fctx, backend, asset)
+				if s.blockCache != nil {
+					bcra := s.newMKVReaderAt(fctx, backend, asset)
+					defer func() { _ = bcra.Close() }()
+					ra = bcra
 				} else {
 					rac, _, openErr := backend.OpenReaderAt(fctx, asset.RelPath)
 					if openErr != nil {

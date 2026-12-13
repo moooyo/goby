@@ -267,8 +267,9 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		cacheHit = false
 		seq := uint32(physicalIdx + 1)
-		if cached.index.Container == "mkv" && (s.clusterCache != nil || s.blockCache != nil) {
+		if cached.index.Container == "mkv" && s.blockCache != nil {
 			ra := s.newMKVReaderAt(computeCtx, backend, asset)
+			defer func() { _ = ra.Close() }()
 			if isVideo {
 				return cached.index.BuildVideoMediaSegment(ra, seq, segSpec)
 			}

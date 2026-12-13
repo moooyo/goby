@@ -19,8 +19,8 @@ const (
 	DefaultBlockCacheBlockSize int64 = 2 << 20
 	// MaxBlockCacheBlockSize caps configurable aligned block sizes at 8 MiB.
 	MaxBlockCacheBlockSize int64 = 8 << 20
-	// DefaultBlockCacheMaxBytes is the default total LRU memory budget (64 MiB).
-	DefaultBlockCacheMaxBytes int64 = 64 << 20
+	// DefaultBlockCacheMaxBytes is the default total unified LRU memory budget (128 MiB).
+	DefaultBlockCacheMaxBytes int64 = 128 << 20
 
 	defaultBlockLoadTimeout      = 30 * time.Second
 	defaultBlockPrefetchWorkers  = 4
@@ -582,34 +582,4 @@ func (r *BlockCachedReaderAt) Close() error {
 		return ra.Close()
 	}
 	return nil
-}
-
-// hybridMKVReaderAt combines mkvClusterCache for <=8 MiB whole-cluster ReadSpan
-// borrowing with BlockReadAheadCache for >8 MiB streaming ReadAt scans so large
-// MKV clusters never degenerate into 256 KiB per-call OpenRange storms.
-type hybridMKVReaderAt struct {
-	spanReader  cmaf.SpanReaderAt
-	blockReader *BlockCachedReaderAt
-}
-
-var (
-	_ io.ReaderAt       = (*hybridMKVReaderAt)(nil)
-	_ cmaf.SpanReaderAt = (*hybridMKVReaderAt)(nil)
-)
-
-func (h *hybridMKVReaderAt) ReadSpan(off, length int64) ([]byte, error) {
-	if h.spanReader != nil {
-		return h.spanReader.ReadSpan(off, length)
-	}
-	return h.blockReader.ReadSpan(off, length)
-}
-
-func (h *hybridMKVReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	if h.blockReader != nil {
-		return h.blockReader.ReadAt(p, off)
-	}
-	if ra, ok := h.spanReader.(io.ReaderAt); ok {
-		return ra.ReadAt(p, off)
-	}
-	return 0, io.ErrUnexpectedEOF
 }

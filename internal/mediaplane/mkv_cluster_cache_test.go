@@ -345,9 +345,9 @@ func TestMKVClusterLRUCacheDeduplicatesVideoAudioAndSubtitleReads(t *testing.T) 
 	counting := &countingOpenRangeBackend{Backend: memStore}
 
 	svc, err := NewService(Config{
-		Signer:                  newTestSigner(t),
-		Blobs:                   memBlobs,
-		MKVClusterCacheMaxBytes: 8 << 20,
+		Signer:             newTestSigner(t),
+		Blobs:              memBlobs,
+		BlockCacheMaxBytes: 8 << 20,
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				701: {
@@ -428,31 +428,40 @@ func TestMKVClusterLRUCacheDeduplicatesVideoAudioAndSubtitleReads(t *testing.T) 
 	}
 }
 
-func TestMKVClusterCacheLRUEvictionAndSingleflightSurvivesCancel(t *testing.T) {
-	// 1. LRU eviction bound.
-	cache := newMKVClusterCache(100)
-	cache.put(mkvClusterCacheKey{assetID: 1, mediaRev: 1, offset: 0, length: 40}, make([]byte, 40))
-	cache.put(mkvClusterCacheKey{assetID: 1, mediaRev: 1, offset: 40, length: 40}, make([]byte, 40))
-	cache.put(mkvClusterCacheKey{assetID: 1, mediaRev: 1, offset: 80, length: 40}, make([]byte, 40))
-	if _, ok := cache.get(mkvClusterCacheKey{assetID: 1, mediaRev: 1, offset: 0, length: 40}); ok {
-		t.Fatal("expected oldest entry (offset=0) to be evicted beyond 100-byte LRU cap")
+func TestUnifiedBlockCacheDefaultBudgetAndSingleflightSurvivesCancel(t *testing.T) {
+	if DefaultBlockCacheMaxBytes != 128<<20 {
+		t.Fatalf("DefaultBlockCacheMaxBytes = %d, want 128 MiB", DefaultBlockCacheMaxBytes)
 	}
-	if _, ok := cache.get(mkvClusterCacheKey{assetID: 1, mediaRev: 1, offset: 80, length: 40}); !ok {
-		t.Fatal("expected newest entry (offset=80) to remain cached")
+
+	// 1. LRU eviction bound on unified BlockReadAheadCache.
+	cache := NewBlockReadAheadCache(64, 128)
+	defer func() { _ = cache.Close() }()
+	k0 := makeBlockKey(1, 1, "", 0)
+	k1 := makeBlockKey(1, 1, "", 1)
+	k2 := makeBlockKey(1, 1, "", 2)
+	cache.put(k0, make([]byte, 64))
+	cache.put(k1, make([]byte, 64))
+	cache.put(k2, make([]byte, 64))
+	if _, ok := cache.get(k0); ok {
+		t.Fatal("expected oldest block (index=0) to be evicted beyond 128-byte LRU cap")
+	}
+	if _, ok := cache.get(k2); !ok {
+		t.Fatal("expected newest block (index=2) to remain cached")
 	}
 
 	// 2. Singleflight survives Caller A cancellation (context.WithoutCancel).
-	sfCache := newMKVClusterCache(1 << 20)
+	sfCache := NewBlockReadAheadCache(1<<20, 4<<20)
+	defer func() { _ = sfCache.Close() }()
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var loads atomic.Int64
 
 	ctxA, cancelA := context.WithCancel(context.Background())
-	key := mkvClusterCacheKey{assetID: 9, mediaRev: 1, offset: 0, length: 16}
+	key := makeBlockKey(9, 1, "", 0)
 
 	errACh := make(chan error, 1)
 	go func() {
-		_, err := sfCache.getOrLoad(ctxA, key, func(loadCtx context.Context) ([]byte, error) {
+		_, err := sfCache.getOrLoadBlockWith(ctxA, key, 16, func(loadCtx context.Context, _, _ int64) ([]byte, error) {
 			loads.Add(1)
 			close(started)
 			<-release
@@ -471,7 +480,7 @@ func TestMKVClusterCacheLRUEvictionAndSingleflightSurvivesCancel(t *testing.T) {
 	var errB error
 	go func() {
 		defer wg.Done()
-		dataB, errB = sfCache.getOrLoad(context.Background(), key, func(context.Context) ([]byte, error) {
+		dataB, errB = sfCache.getOrLoadBlockWith(context.Background(), key, 16, func(context.Context, int64, int64) ([]byte, error) {
 			t.Error("coalesced waiter must not invoke load twice")
 			return nil, errors.New("unexpected duplicate load")
 		})
@@ -492,6 +501,203 @@ func TestMKVClusterCacheLRUEvictionAndSingleflightSurvivesCancel(t *testing.T) {
 	if loads.Load() != 1 {
 		t.Fatalf("expected singleflight load count=1, got %d", loads.Load())
 	}
+}
+
+func TestUnifiedBlockCacheMKVPrefetchWarmsNextSegment(t *testing.T) {
+	// Build a 2-cluster MKV where cluster 0 and cluster 1 live in separate aligned blocks.
+	mkvBytes, built := buildMultiClusterBlockTestMKV(t)
+	idxBlobBytes, err := cmaftest.MarshalMultiAudioIndex(built, 1000, cmaftest.IndexEncodeOptions{})
+	if err != nil {
+		t.Fatalf("MarshalMultiAudioIndex: %v", err)
+	}
+	memBlobs := blob.NewMemoryStore()
+	idxBlobKey, _, err := memBlobs.Put(context.Background(), bytes.NewReader(idxBlobBytes))
+	if err != nil {
+		t.Fatalf("blobs.Put: %v", err)
+	}
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/prefetch.mkv": mkvBytes})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+	counting := &countingOpenRangeBackend{Backend: memStore}
+
+	svc, err := NewService(Config{
+		Signer:              newTestSigner(t),
+		Blobs:               memBlobs,
+		GridDurationMS:      4000,
+		BlockCacheBlockSize: 64 << 10, // 64 KiB aligned blocks so cluster 0 & cluster 1 span distinct blocks
+		BlockCacheMaxBytes:  8 << 20,
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				702: {
+					AssetID:       702,
+					LibraryID:     1,
+					RelPath:       "movies/prefetch.mkv",
+					FileSize:      int64(len(mkvBytes)),
+					Container:     "mkv",
+					DurationMS:    12000,
+					MediaRevision: 1,
+					IndexBlobKey:  idxBlobKey,
+					IndexVersion:  int16(cmaf.IndexFormatVersion),
+					Video:         &VideoTrackMeta{Index: 0, Codec: "h264", Width: 1920, Height: 1080},
+					AudioTracks: []TrackMeta{
+						{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true},
+					},
+				},
+			},
+			backend: counting,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	// Serve seg 0 -> loads cluster 0's blocks and triggers async PrefetchRange for seg 1.
+	rec := httptest.NewRecorder()
+	if err := svc.ServeRemuxSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), 702, "video", 0); err != nil {
+		t.Fatalf("ServeRemuxSegment(video, 0): %v", err)
+	}
+
+	// Wait briefly for the background prefetch worker to populate cluster 1's blocks.
+	deadline := time.Now().Add(2 * time.Second)
+	for svc.BlockCache().Stats().Prefetches == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if svc.BlockCache().Stats().Prefetches == 0 {
+		t.Fatal("expected async PrefetchRange to warm seg 1 blocks in unified BlockReadAheadCache")
+	}
+	// Let the in-flight prefetch goroutine finish storing its blocks.
+	time.Sleep(30 * time.Millisecond)
+	beforeSeg1 := counting.openRangeCalls.Load()
+
+	// Serving seg 1 video + audio MUST hit the prefetched unified BlockReadAheadCache with ZERO extra OpenRange calls!
+	rec = httptest.NewRecorder()
+	if err := svc.ServeRemuxSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), 702, "video", 1); err != nil {
+		t.Fatalf("ServeRemuxSegment(video, 1): %v", err)
+	}
+	rec = httptest.NewRecorder()
+	if err := svc.ServeRemuxSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), 702, "audio-1", 1); err != nil {
+		t.Fatalf("ServeRemuxSegment(audio-1, 1): %v", err)
+	}
+	if afterSeg1 := counting.openRangeCalls.Load(); afterSeg1 != beforeSeg1 {
+		t.Fatalf("expected 0 foreground OpenRange calls for prefetched MKV seg 1, got %d extra (%d -> %d)",
+			afterSeg1-beforeSeg1, beforeSeg1, afterSeg1)
+	}
+}
+
+func buildMultiClusterBlockTestMKV(t *testing.T) ([]byte, *cmaftest.BuiltIndex) {
+	t.Helper()
+	avcc := []byte{
+		0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1,
+		0x00, 0x04, 0x67, 0x64, 0x00, 0x28,
+		0x01, 0x00, 0x02, 0x68, 0xEE,
+	}
+	infoEl := testEBMLElem(0x1549A966, append(
+		testEBMLUint(0x2AD7B1, 1_000_000),
+		testEBMLFloat64(0x4489, 12000.0)...,
+	))
+	vTrack := testEBMLElem(0xAE, bytes.Join([][]byte{
+		testEBMLUint(0xD7, 1),
+		testEBMLUint(0x83, 1),
+		testEBMLUint(0x23E383, 1_000_000_000),
+		testEBMLElem(0x86, []byte("V_MPEG4/ISO/AVC")),
+		testEBMLElem(0x63A2, avcc),
+		testEBMLElem(0xE0, append(testEBMLUint(0xB0, 1920), testEBMLUint(0xBA, 1080)...)),
+	}, nil))
+	aTrack := testEBMLElem(0xAE, bytes.Join([][]byte{
+		testEBMLUint(0xD7, 2),
+		testEBMLUint(0x83, 2),
+		testEBMLUint(0x23E383, 1_000_000_000),
+		testEBMLElem(0x86, []byte("A_AAC")),
+		testEBMLElem(0x63A2, []byte{0x11, 0x90}),
+		testEBMLElem(0xE1, append(testEBMLFloat64(0xB5, 48000), testEBMLUint(0x9F, 2)...)),
+	}, nil))
+	tracksEl := testEBMLElem(0x1654AE6B, append(vTrack, aTrack...))
+
+	makeFrame := func(tag byte, size int) []byte {
+		payload := make([]byte, size)
+		payload[0] = 0x65
+		payload[1] = tag
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
+		return append(hdr[:], payload...)
+	}
+	makeCluster := func(ts uint64, tag byte) []byte {
+		var body []byte
+		body = append(body, testEBMLUint(0xE7, ts)...)
+		for i := 0; i < 4; i++ {
+			rel := int16(i * 1000)
+			body = append(body, testEBMLElem(0xA3, testMKVBlock(1, rel, i == 0, makeFrame(tag+byte(i), 24<<10)))...)
+			body = append(body, testEBMLElem(0xA3, testMKVBlock(2, rel, true, []byte{0x21, tag, byte(i)}))...)
+		}
+		return testEBMLElem(0x1F43B675, body)
+	}
+
+	c0 := makeCluster(0, 0x10)
+	c1 := makeCluster(4000, 0x20)
+	c2 := makeCluster(8000, 0x30)
+	ebmlHdr := testEBMLElem(0x1A45DFA3, testEBMLElem(0x4282, []byte("matroska")))
+	segBody := bytes.Join([][]byte{infoEl, tracksEl, c0, c1, c2}, nil)
+	segHdr := append(testEBMLID(0x18538067), testEBMLSize(uint64(len(segBody)))...)
+	mkvBytes := bytes.Join([][]byte{ebmlHdr, segHdr, segBody}, nil)
+	segDataOff := int64(len(ebmlHdr) + len(segHdr))
+	off0 := segDataOff + int64(len(infoEl)+len(tracksEl))
+	off1 := off0 + int64(len(c0))
+	off2 := off1 + int64(len(c1))
+	cues := []cmaftest.MKVCueEntry{
+		{CueTime: 0, TimeMS: 0, ClusterOffset: off0},
+		{CueTime: 4000, TimeMS: 4000, ClusterOffset: off1},
+		{CueTime: 8000, TimeMS: 8000, ClusterOffset: off2},
+	}
+	vCfg := cmaf.TrackConfig{
+		TrackID:       1,
+		Codec:         cmaf.CodecH264,
+		Timescale:     1000,
+		Duration:      12000,
+		Language:      "und",
+		Width:         1920,
+		Height:        1080,
+		CodecConfig:   avcc,
+		NALLengthSize: 4,
+	}
+	built := &cmaftest.BuiltIndex{
+		Container:     "mkv",
+		DurationMS:    12000,
+		VideoTrack:    &vCfg,
+		VideoTrackIdx: 0,
+		AudioTracks: []cmaf.MultiAudioTrack{
+			{
+				ContainerTrackIndex: 1,
+				TrackNumber:         2,
+				CodecID:             "A_AAC",
+				CMAFMuxable:         true,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecAAC,
+					Timescale:   48000,
+					Duration:    12000 * 48,
+					Channels:    2,
+					SampleSize:  16,
+					Language:    "eng",
+					CodecConfig: []byte{0x11, 0x90},
+				},
+			},
+		},
+		Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cues),
+		MKV: &cmaftest.MKVIndexData{
+			FileSize:       int64(len(mkvBytes)),
+			SegDataOffset:  segDataOff,
+			SegEndOffset:   int64(len(mkvBytes)),
+			TimestampScale: 1_000_000,
+			Video:          &cmaftest.MKVTrackInfo{TrackNumber: 1, DefaultDurNs: 1_000_000_000},
+			Audios:         []*cmaftest.MKVTrackInfo{{TrackNumber: 2, DefaultDurNs: 1_000_000_000}},
+			RawHeader:      cmaftest.BuildMKVRawHeader(ebmlHdr, infoEl, tracksEl),
+			Cues:           cues,
+		},
+	}
+	return mkvBytes, built
 }
 
 func TestMediaIndexCacheSingleflightSurvivesFirstCallerCancel(t *testing.T) {

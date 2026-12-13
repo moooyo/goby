@@ -39,9 +39,11 @@ func BenchmarkMKVClusterCacheRemuxAndRawWindow(b *testing.B) {
 		FileSize:      int64(len(mkvBytes)),
 		Container:     "mkv",
 	}
-	cc := newMKVClusterCache(64 << 20)
+	bc := NewBlockReadAheadCache(0, DefaultBlockCacheMaxBytes)
+	defer func() { _ = bc.Close() }()
 	ctx := context.Background()
-	ra := cc.newReaderAt(ctx, memStore, asset)
+	ra := bc.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, memStore, asset.RelPath)
+	defer func() { _ = ra.Close() }()
 
 	// Warm the cluster cache once before measuring cache-hit steady state.
 	if _, err := idx.BuildVideoMediaSegment(ra, 1, segs[0]); err != nil {
