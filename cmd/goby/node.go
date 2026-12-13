@@ -952,6 +952,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			}
 			return out.Bytes(), ct, nil
 		})
+		mediaPlaneSvc.SetMediaIndexBuilder(&rustMediaIndexBuilder{pool: bgPool})
 	}
 
 	diagnostics := playback.NewDecisionLog(256)

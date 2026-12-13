@@ -185,6 +185,24 @@ type IndexStats struct {
 	BlobCorrupt uint64
 }
 
+// ErrIndexBuilderUnavailable is returned by a MediaIndexBuilder when the
+// resident Rust helper pool is disabled or temporarily unavailable, allowing
+// mediaplane L3 fallback to index directly in Go.
+var ErrIndexBuilderUnavailable = errors.New("mediaplane: external index builder unavailable")
+
+// MediaIndexBuilder constructs a binary goby.idx.v2 index blob for an asset
+// (implemented in production by the resident Rust goby-gpu-helper pool).
+type MediaIndexBuilder interface {
+	BuildMediaIndex(
+		ctx context.Context,
+		backend storage.Backend,
+		relPath string,
+		sourceMtimeNS int64,
+		videoIdx int,
+		audioIdxs []int,
+	) ([]byte, error)
+}
+
 // Config configures a protocol-neutral mediaplane Service.
 type Config struct {
 	Signer                  *ticket.Signer
@@ -225,6 +243,7 @@ type Service struct {
 
 	onIndexMiss      func(ctx context.Context, asset AssetMeta)
 	onIndexMissSem   chan struct{}
+	indexBuilder     MediaIndexBuilder
 	indexBlobHits    atomic.Uint64
 	indexBlobMisses  atomic.Uint64
 	indexBlobCorrupt atomic.Uint64
@@ -288,7 +307,16 @@ func NewService(cfg Config) (*Service, error) {
 	}, nil
 }
 
-// IndexStats returns cumulative precomputed goby.idx.v1 L2 index blob counters.
+// SetMediaIndexBuilder attaches an external goby.idx.v2 builder (the resident
+// Rust goby-gpu-helper background pool in production) used on L2 index misses.
+func (s *Service) SetMediaIndexBuilder(b MediaIndexBuilder) {
+	if s == nil {
+		return
+	}
+	s.indexBuilder = b
+}
+
+// IndexStats returns cumulative precomputed goby.idx.v2 L2 index blob counters.
 func (s *Service) IndexStats() IndexStats {
 	if s == nil {
 		return IndexStats{}

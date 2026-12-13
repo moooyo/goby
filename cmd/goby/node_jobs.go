@@ -409,48 +409,78 @@ func (n *Node) registerJobHandlers(
 			return nil
 		}
 
-		ra, size, err := backend.OpenReaderAt(ctx, asset.RelPath)
-		if err != nil {
-			if errors.Is(err, storage.ErrNotFound) {
-				return nil
+		publishMarkersIfUpdated := func() {
+			if !markersUpdated {
+				return
 			}
-			return err
+			if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
+				inv.InvalidateAsset(asset.AssetID)
+			}
+			if n.catalog != nil {
+				_ = n.catalog.RefreshLibrary(ctx, asset.LibraryID)
+			}
+			if n.eventBus != nil {
+				_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+					"asset_id":   asset.AssetID,
+					"library_id": asset.LibraryID,
+					"asset_only": true,
+					"reason":     "build_media_index",
+				})
+			}
 		}
-		defer func() { _ = ra.Close() }()
 
 		videoIdx, audioIdxs := mediaplane.ResolveIndexTrackSelection(asset)
-		idx, err := cmaf.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
-		if err != nil && len(audioIdxs) > 0 {
-			idx, err = cmaf.IndexMultiAudio(ra, size, videoIdx, nil)
-		}
-		if err != nil {
-			if errors.Is(err, cmaf.ErrUnsupported) {
-				if markersUpdated {
-					if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
-						inv.InvalidateAsset(asset.AssetID)
-					}
-					if n.catalog != nil {
-						_ = n.catalog.RefreshLibrary(ctx, asset.LibraryID)
-					}
-					if n.eventBus != nil {
-						_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-							"asset_id":   asset.AssetID,
-							"library_id": asset.LibraryID,
-							"asset_only": true,
-							"reason":     "build_media_index",
-						})
-					}
-				}
+		var raw []byte
+		if n.bgPool != nil && n.bgPool.Enabled() {
+			rustRaw, rustErr := runRustBuildMediaIndex(
+				ctx,
+				n.bgPool,
+				backend,
+				asset.RelPath,
+				asset.MtimeNS,
+				videoIdx,
+				audioIdxs,
+			)
+			if rustErr == nil {
+				raw = rustRaw
+			} else if errors.Is(rustErr, storage.ErrNotFound) {
 				return nil
+			} else if errors.Is(rustErr, cmaf.ErrUnsupported) {
+				publishMarkersIfUpdated()
+				return nil
+			} else if !errors.Is(rustErr, gpupool.ErrFallbackRequired) {
+				return rustErr
 			}
-			return err
 		}
 
-		raw, err := cmaf.MarshalMultiAudioIndex(idx, asset.MtimeNS, cmaf.IndexEncodeOptions{
-			IncludePrebuiltInits: true,
-		})
-		if err != nil {
-			return fmt.Errorf("jobs: marshal media index for asset %d: %w", asset.AssetID, err)
+		if len(raw) == 0 {
+			ra, size, err := backend.OpenReaderAt(ctx, asset.RelPath)
+			if err != nil {
+				if errors.Is(err, storage.ErrNotFound) {
+					return nil
+				}
+				return err
+			}
+			defer func() { _ = ra.Close() }()
+
+			idx, err := cmaf.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
+			if err != nil && len(audioIdxs) > 0 {
+				idx, err = cmaf.IndexMultiAudio(ra, size, videoIdx, nil)
+			}
+			if err != nil {
+				if errors.Is(err, cmaf.ErrUnsupported) {
+					publishMarkersIfUpdated()
+					return nil
+				}
+				return err
+			}
+
+			raw, err = cmaf.MarshalMultiAudioIndex(idx, asset.MtimeNS, cmaf.IndexEncodeOptions{
+				IncludePrebuiltInits: true,
+			})
+			if err != nil {
+				return fmt.Errorf("jobs: marshal media index for asset %d: %w", asset.AssetID, err)
+			}
 		}
 
 		blobKey, _, err := n.blobs.Put(ctx, bytes.NewReader(raw))

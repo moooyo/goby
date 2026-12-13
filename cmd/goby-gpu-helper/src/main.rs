@@ -5,6 +5,7 @@ mod detect_markers;
 mod extract_subs;
 mod hw;
 mod imaging;
+mod index;
 mod mediaframe;
 mod probe;
 mod session;
@@ -256,6 +257,7 @@ fn emit_ready(
         supported_jobs: vec![
             "transcode".to_string(),
             "probe".to_string(),
+            "build_index".to_string(),
             "extract_subs".to_string(),
             "build_bif".to_string(),
             "resize_image".to_string(),
@@ -458,6 +460,39 @@ fn execute_job(
                 };
                 let jid = spec.job_id.clone();
                 let (r, val) = probe::run_probe(&spec, in_file, cancel);
+                (jid, r, val)
+            }
+            "build_index" => {
+                let spec = match index::parse_build_index_spec(pending.spec) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        drop(in_file);
+                        drop(out_file);
+                        emit_job_error(
+                            ctrl_writer,
+                            req_id,
+                            "",
+                            "invalid_request",
+                            &format!("malformed build_index spec JSON: {}", e),
+                            false,
+                        );
+                        return;
+                    }
+                };
+                let Some(out_file) = out_file else {
+                    drop(in_file);
+                    emit_job_error(
+                        ctrl_writer,
+                        req_id,
+                        &spec.job_id,
+                        "invalid_request",
+                        "build_index job requires an attached 'out' fd",
+                        false,
+                    );
+                    return;
+                };
+                let jid = spec.job_id.clone();
+                let (r, val) = index::run_build_index(&spec, in_file, out_file, cancel);
                 (jid, r, val)
             }
             "extract_subs" => {

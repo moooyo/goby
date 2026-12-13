@@ -13,8 +13,10 @@ import (
 	"sync/atomic"
 
 	"github.com/moooyo/goby/internal/kernel/bif"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -388,4 +390,107 @@ func runRustDetectMarkers(
 		return nil, fmt.Errorf("rust_media_jobs: decode detect_markers output: %w", err)
 	}
 	return parsed.Markers, nil
+}
+
+type rustBuildIndexSpec struct {
+	JobID             string `json:"job_id"`
+	InputURL          string `json:"input_url,omitempty"`
+	SourceMtimeNS     int64  `json:"source_mtime_ns"`
+	VideoTrackIdx     int    `json:"video_track_idx"`
+	AudioTrackIdxs    []int  `json:"audio_track_idxs,omitempty"`
+	FallbackAutoAudio bool   `json:"fallback_auto_audio"`
+}
+
+// runRustBuildMediaIndex dispatches a `build_index` job to the resident Rust
+// helper pool over zero-copy SCM_RIGHTS file descriptors, returning a validated
+// binary `goby.idx.v2` blob ready for direct BlobStore persistence or L1 decoding.
+func runRustBuildMediaIndex(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	backend storage.Backend,
+	relPath string,
+	sourceMtimeNS int64,
+	videoIdx int,
+	audioIdxs []int,
+) ([]byte, error) {
+	if pool == nil || !pool.Enabled() {
+		return nil, gpupool.FallbackError{Reason: "background helper pool disabled"}
+	}
+	inFile, streamReader, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	spec := rustBuildIndexSpec{
+		JobID:             fmt.Sprintf("idx-%d", rustMediaJobSeq.Add(1)),
+		SourceMtimeNS:     sourceMtimeNS,
+		VideoTrackIdx:     videoIdx,
+		AudioTrackIdxs:    append([]int(nil), audioIdxs...),
+		FallbackAutoAudio: len(audioIdxs) > 0,
+	}
+
+	var raw []byte
+	_, err = pool.RunJobWithFDs(
+		ctx,
+		helperwire.JobKindBuildIndex,
+		spec,
+		inFile,
+		streamReader,
+		true,
+		func(r io.Reader) (bool, error) {
+			data, rerr := io.ReadAll(io.LimitReader(r, cmaf.MaxIndexMemoryBytes+1))
+			if rerr != nil {
+				return false, rerr
+			}
+			if int64(len(data)) > cmaf.MaxIndexMemoryBytes {
+				return false, cmaf.ErrFallback{Reason: "index_blob_too_large"}
+			}
+			raw = data
+			return false, nil
+		},
+	)
+	if err != nil {
+		var jerr gpupool.JobError
+		if errors.As(err, &jerr) && jerr.Code == "unsupported" {
+			return nil, cmaf.ErrFallback{Reason: strings.TrimSpace(jerr.Message)}
+		}
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, gpupool.FallbackError{Reason: "empty build_index payload from helper"}
+	}
+	if _, _, verr := cmaf.UnmarshalMultiAudioSummary(raw, 0); verr != nil {
+		return nil, fmt.Errorf("rust_media_jobs: invalid goby.idx.v2 blob from helper: %w", verr)
+	}
+	return raw, nil
+}
+
+// rustMediaIndexBuilder adapts the resident background gpupool.Pool to
+// mediaplane.MediaIndexBuilder for L3 index misses.
+type rustMediaIndexBuilder struct {
+	pool *gpupool.Pool
+}
+
+var _ mediaplane.MediaIndexBuilder = (*rustMediaIndexBuilder)(nil)
+
+func (b *rustMediaIndexBuilder) BuildMediaIndex(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	sourceMtimeNS int64,
+	videoIdx int,
+	audioIdxs []int,
+) ([]byte, error) {
+	if b == nil || b.pool == nil || !b.pool.Enabled() {
+		return nil, mediaplane.ErrIndexBuilderUnavailable
+	}
+	raw, err := runRustBuildMediaIndex(ctx, b.pool, backend, relPath, sourceMtimeNS, videoIdx, audioIdxs)
+	if err != nil {
+		if errors.Is(err, gpupool.ErrFallbackRequired) {
+			return nil, mediaplane.ErrIndexBuilderUnavailable
+		}
+		return nil, err
+	}
+	return raw, nil
 }

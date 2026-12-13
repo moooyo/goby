@@ -58,6 +58,17 @@ func (e FallbackError) Error() string {
 
 func (e FallbackError) Unwrap() error { return ErrFallbackRequired }
 
+// JobError carries a deterministic non-fallback error code and message emitted
+// by goby-gpu-helper (e.g. code="unsupported" for non-indexable media).
+type JobError struct {
+	Code    string
+	Message string
+}
+
+func (e JobError) Error() string {
+	return fmt.Sprintf("gpu helper job error (%s): %s", e.Code, e.Message)
+}
+
 // Config configures a persistent resident goby-gpu-helper Pool communicating
 // over an inherited anonymous AF_UNIX socketpair with SCM_RIGHTS fd passing.
 type Config struct {
@@ -997,7 +1008,7 @@ func (p *Pool) runJobWithFDs(
 			p.fallbackJobs.Add(1)
 			return nil, FallbackError{Reason: fmt.Sprintf("%s: %s", helperErrPay.Code, helperErrPay.Message)}
 		}
-		return nil, fmt.Errorf("gpu helper job error (%s): %s", helperErrPay.Code, helperErrPay.Message)
+		return nil, JobError{Code: helperErrPay.Code, Message: helperErrPay.Message}
 	}
 
 	p.jobsServed.Add(1)
