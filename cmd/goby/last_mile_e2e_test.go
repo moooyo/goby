@@ -32,6 +32,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
+	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -493,10 +494,10 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	}
 	defer func() { _ = sched.Close() }()
 
-	adapter := &schedulerTranscodeAdapter{
-		scheduler: sched,
-		blobs:     memBlobs,
-	}
+	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+		Scheduler: sched,
+		Blobs:     memBlobs,
+	})
 
 	// 1. Widescreen TranscodeSpec + DemuxWindowReader propagates exact dimensions and DemuxRemapped.
 	_, err = adapter.EnsureSegment(ctx, mediaplane.TranscodeRequest{
@@ -606,12 +607,12 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	}
 	defer func() { _ = memBackend.Close() }()
 
-	adapterWithRange := &schedulerTranscodeAdapter{
-		scheduler:   sched,
-		blobs:       memBlobs,
-		internalURL: "http://127.0.0.1:8096",
-		signer:      signer,
-	}
+	adapterWithRange := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+		Scheduler:   sched,
+		Blobs:       memBlobs,
+		InternalURL: "http://127.0.0.1:8096",
+		Signer:      signer,
+	})
 
 	hdrPgsProfile := playback.EncodeProfileToken(playback.ProfileSpec{
 		Label:            "2160p-20m",
@@ -884,7 +885,7 @@ func TestNodePeerSegmentFetchAndScheduleForwarding(t *testing.T) {
 		t.Fatalf("NewScheduler: %v", err)
 	}
 	defer func() { _ = sched.Close() }()
-	adapter := &schedulerTranscodeAdapter{scheduler: sched}
+	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{Scheduler: sched})
 	schedule := []cmaf.SegmentSpec{
 		{StartMS: 0, EndMS: 3840},
 		{StartMS: 3840, EndMS: 8120},
@@ -1028,9 +1029,9 @@ func TestProgressiveSlotGovernanceHardwarePropagationAndClusterCodecs(t *testing
 	}
 	defer sched.Close()
 
-	adapter := &schedulerTranscodeAdapter{
-		scheduler: sched,
-	}
+	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+		Scheduler: sched,
+	})
 
 	// 1. Saturate the single pool slot -> ServeProgressive must return poolBusyError (503).
 	release, err := sched.AcquireDirectSlot(ctx)
@@ -1064,7 +1065,7 @@ func TestProgressiveSlotGovernanceHardwarePropagationAndClusterCodecs(t *testing
 		Filters:    ffmpeg.FilterCap{ScaleVAAPI: true},
 	}
 	adapter.SetLocalHardware(vaapiHW)
-	spec := adapter.buildProgressiveSpec("/tmp/demo.mkv", "mp4", mediaplane.ProgressiveRequest{
+	spec := adapter.BuildProgressiveSpec("/tmp/demo.mkv", "mp4", mediaplane.ProgressiveRequest{
 		Asset: mediaplane.AssetMeta{
 			AssetID: 1,
 			RelPath: "demo.mkv",
@@ -1106,16 +1107,16 @@ func TestProgressiveSlotGovernanceHardwarePropagationAndClusterCodecs(t *testing
 	}); err != nil {
 		t.Fatalf("Heartbeat gpu-intel: %v", err)
 	}
-	codecs := probeServerVideoCodecs(ctx, "/nonexistent-ffmpeg", reg)
+	codecs := compute.ProbeServerVideoCodecs(ctx, "/nonexistent-ffmpeg", reg)
 	if strings.Join(codecs, ",") != "h264,hevc,av1" {
-		t.Fatalf("probeServerVideoCodecs = %v, want [h264 hevc av1]", codecs)
+		t.Fatalf("ProbeServerVideoCodecs = %v, want [h264 hevc av1]", codecs)
 	}
 	if err := reg.MarkDraining(ctx, "gpu-intel", true); err != nil {
 		t.Fatalf("MarkDraining: %v", err)
 	}
-	codecsAfterDrain := probeServerVideoCodecs(ctx, "/nonexistent-ffmpeg", reg)
+	codecsAfterDrain := compute.ProbeServerVideoCodecs(ctx, "/nonexistent-ffmpeg", reg)
 	if strings.Join(codecsAfterDrain, ",") != "h264,hevc" {
-		t.Fatalf("probeServerVideoCodecs after drain = %v, want [h264 hevc]", codecsAfterDrain)
+		t.Fatalf("ProbeServerVideoCodecs after drain = %v, want [h264 hevc]", codecsAfterDrain)
 	}
 }
 
@@ -1144,7 +1145,7 @@ func TestSchedulerTranscodeAdapterZeroDoublePutEndToEnd(t *testing.T) {
 	}
 	defer sched.Close()
 
-	adapter := &schedulerTranscodeAdapter{scheduler: sched}
+	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{Scheduler: sched})
 	if !adapter.CachesSegments() {
 		t.Fatalf("expected schedulerTranscodeAdapter.CachesSegments() == true")
 	}

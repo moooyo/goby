@@ -26,6 +26,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/mediaplane"
+	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/search"
 )
@@ -670,7 +671,7 @@ func (a indexBlobStatsAdapter) IndexBlobStats() adminapi.IndexBlobStatsSnapshot 
 }
 
 type computeRouterStatsAdapter struct {
-	router *computeRouter
+	router *mpcompute.Router
 }
 
 func (a computeRouterStatsAdapter) ComputeRouterStats() adminapi.ComputeRouterStatsSnapshot {

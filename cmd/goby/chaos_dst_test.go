@@ -32,6 +32,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
+	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -286,7 +287,7 @@ func TestChaosDST_MultiNodeComputeOwnerCrashAndNonStickyLB(t *testing.T) {
 		}
 	})
 
-	ownerKey := computeOwnerKey(assetID, mediaRev, profileHash, track)
+	ownerKey := mpcompute.OwnerKey(assetID, mediaRev, profileHash, track)
 	owners := nodes[0].ComputeRing().OwnersForKey(ownerKey, 3)
 	if len(owners) != 3 {
 		t.Fatalf("expected 3 ring owners, got %v", owners)

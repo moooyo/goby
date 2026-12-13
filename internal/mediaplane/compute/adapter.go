@@ -1,4 +1,4 @@
-package main
+package compute
 
 import (
 	"context"
@@ -9,27 +9,21 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	adminapi "github.com/moooyo/goby/internal/api/admin"
-	"github.com/moooyo/goby/internal/core/catalog"
-	"github.com/moooyo/goby/internal/core/compute"
-	"github.com/moooyo/goby/internal/core/metadata"
+	corecompute "github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
-	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -46,21 +40,43 @@ func (e poolBusyError) PoolExhausted() bool    { return true }
 func (e poolBusyError) RetryAfterSeconds() int { return e.retryAfterSec }
 
 const (
-	defaultBurnSubMaxBytes int64 = 16 << 20 // 16 MiB cap so 64 MiB OCI tmpfs cannot be exhausted
-	defaultBurnSubMaxFiles       = 64
-	staleBurnSubTmpAge           = 5 * time.Minute
+	defaultBurnSubMaxBytes     int64 = 16 << 20 // 16 MiB cap so 64 MiB OCI tmpfs cannot be exhausted
+	defaultBurnSubMaxFiles           = 64
+	defaultBurnSubFontMaxBytes int64 = 32 << 20
+	staleBurnSubTmpAge               = 5 * time.Minute
 )
 
 var globalBurnSubMu sync.Mutex
 
-type schedulerTranscodeAdapter struct {
-	scheduler     *compute.Scheduler
+// AdapterConfig configures an Adapter bridging compute.Scheduler (and optional
+// consistent-hash peer Router + resident warmPool) to mediaplane.TranscodeProvider.
+type AdapterConfig struct {
+	Scheduler       *corecompute.Scheduler
+	Blobs           blob.Store
+	WarmPool        *gpupool.Pool
+	InternalURL     string
+	Signer          *ticket.Signer
+	Now             func() time.Time
+	ComputeRouter   *Router
+	Logger          *slog.Logger
+	LocalHardware   ffmpeg.HardwareMatrix
+	BurnSubDir      string
+	BurnSubMaxBytes int64
+	BurnSubMaxFiles int
+}
+
+// Adapter implements mediaplane.TranscodeProvider and
+// mediaplane.MediaFrameTranscodeProvider on top of compute.Scheduler,
+// consistent-hash peer compute routing, burn-in subtitle/font tmpfs caching,
+// and direct progressive streaming via the resident Rust media engine pool.
+type Adapter struct {
+	scheduler     *corecompute.Scheduler
 	blobs         blob.Store
 	warmPool      *gpupool.Pool
 	internalURL   string
 	signer        *ticket.Signer
 	now           func() time.Time
-	computeRouter *computeRouter
+	computeRouter *Router
 	logger        *slog.Logger
 
 	burnSubDir      string
@@ -72,34 +88,62 @@ type schedulerTranscodeAdapter struct {
 }
 
 var (
-	_ mediaplane.TranscodeProvider           = (*schedulerTranscodeAdapter)(nil)
-	_ mediaplane.MediaFrameTranscodeProvider = (*schedulerTranscodeAdapter)(nil)
+	_ mediaplane.TranscodeProvider           = (*Adapter)(nil)
+	_ mediaplane.MediaFrameTranscodeProvider = (*Adapter)(nil)
 )
+
+// NewAdapter constructs a mediaplane transcode Adapter.
+func NewAdapter(cfg AdapterConfig) *Adapter {
+	return &Adapter{
+		scheduler:       cfg.Scheduler,
+		blobs:           cfg.Blobs,
+		warmPool:        cfg.WarmPool,
+		internalURL:     cfg.InternalURL,
+		signer:          cfg.Signer,
+		now:             cfg.Now,
+		computeRouter:   cfg.ComputeRouter,
+		logger:          cfg.Logger,
+		burnSubDir:      cfg.BurnSubDir,
+		burnSubMaxBytes: cfg.BurnSubMaxBytes,
+		burnSubMaxFiles: cfg.BurnSubMaxFiles,
+		localHW:         cfg.LocalHardware,
+	}
+}
+
+// SetComputeRouter attaches a consistent-hash peer Router to the adapter.
+func (a *Adapter) SetComputeRouter(r *Router) {
+	if a == nil {
+		return
+	}
+	a.computeRouter = r
+}
 
 // CachesSegments reports that compute.Scheduler already writes emitted segments
 // into the shared segcache.Store and coalesces in-flight segment requests, so
 // mediaplane skips wrapping EnsureSegment in segcache.GetOrCompute (avoiding
 // duplicate L1/S3 Put writes).
-func (a *schedulerTranscodeAdapter) CachesSegments() bool {
+func (a *Adapter) CachesSegments() bool {
 	return a.scheduler != nil
 }
 
 // SetLocalHardware configures the local node's probed hardware acceleration
 // matrix for direct progressive transcode streams.
-func (a *schedulerTranscodeAdapter) SetLocalHardware(hw ffmpeg.HardwareMatrix) {
+func (a *Adapter) SetLocalHardware(hw ffmpeg.HardwareMatrix) {
 	a.hwMu.Lock()
 	a.localHW = hw
 	a.hwMu.Unlock()
 }
 
-func (a *schedulerTranscodeAdapter) getLocalHardware() ffmpeg.HardwareMatrix {
+func (a *Adapter) getLocalHardware() ffmpeg.HardwareMatrix {
 	a.hwMu.RLock()
 	hw := a.localHW
 	a.hwMu.RUnlock()
 	return hw
 }
 
-func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
+// EnsureSegment produces or fetches a transcoded segment, routing to the
+// stream's consistent-hash Compute Owner when cluster routing is active.
+func (a *Adapter) EnsureSegment(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
 	if a.scheduler == nil {
 		return nil, mediaplane.ErrNoTranscoder
 	}
@@ -109,7 +153,9 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 	return a.ensureSegmentLocal(ctx, req)
 }
 
-func (a *schedulerTranscodeAdapter) StreamSegmentFrames(
+// StreamSegmentFrames streams verbatim mediaframe.v1 parts for a transcoded
+// segment, routing through the consistent-hash Compute Owner when active.
+func (a *Adapter) StreamSegmentFrames(
 	ctx context.Context,
 	req mediaplane.TranscodeRequest,
 	writePart func(hdr mediaframe.Header, payload []byte) error,
@@ -118,25 +164,25 @@ func (a *schedulerTranscodeAdapter) StreamSegmentFrames(
 		return false, mediaplane.ErrNoTranscoder
 	}
 	if a.computeRouter != nil {
-		streamKey := computeOwnerKey(req.Asset.AssetID, req.Asset.MediaRevision, req.ProfileHash, req.Track)
+		streamKey := OwnerKey(req.Asset.AssetID, req.Asset.MediaRevision, req.ProfileHash, req.Track)
 		return a.computeRouter.RouteOrLocalMediaFrames(
 			ctx,
 			streamKey,
 			req,
 			func(lctx context.Context, onPart func(mediaframe.Header, []byte) error) (bool, error) {
-				return a.streamSegmentFramesLocal(lctx, req, onPart)
+				return a.StreamSegmentFramesLocal(lctx, req, onPart)
 			},
 			writePart,
 		)
 	}
-	return a.streamSegmentFramesLocal(ctx, req, writePart)
+	return a.StreamSegmentFramesLocal(ctx, req, writePart)
 }
 
-func (a *schedulerTranscodeAdapter) ensureSegmentLocal(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
+func (a *Adapter) ensureSegmentLocal(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
 	if a.scheduler == nil {
 		return nil, mediaplane.ErrNoTranscoder
 	}
-	segReq, err := a.buildSegmentRequest(ctx, req)
+	segReq, err := a.BuildSegmentRequest(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +193,9 @@ func (a *schedulerTranscodeAdapter) ensureSegmentLocal(ctx context.Context, req 
 	return data, nil
 }
 
-func (a *schedulerTranscodeAdapter) streamSegmentFramesLocal(
+// StreamSegmentFramesLocal executes a segment transcode directly on the local
+// compute.Scheduler without peer forwarding.
+func (a *Adapter) StreamSegmentFramesLocal(
 	ctx context.Context,
 	req mediaplane.TranscodeRequest,
 	writePart func(hdr mediaframe.Header, payload []byte) error,
@@ -155,7 +203,7 @@ func (a *schedulerTranscodeAdapter) streamSegmentFramesLocal(
 	if a.scheduler == nil {
 		return false, mediaplane.ErrNoTranscoder
 	}
-	segReq, err := a.buildSegmentRequest(ctx, req)
+	segReq, err := a.BuildSegmentRequest(ctx, req)
 	if err != nil {
 		return false, err
 	}
@@ -168,20 +216,23 @@ func (a *schedulerTranscodeAdapter) streamSegmentFramesLocal(
 
 func mapComputeError(err error) error {
 	switch {
-	case errors.Is(err, compute.ErrPoolBusy):
+	case errors.Is(err, corecompute.ErrPoolBusy):
 		return poolBusyError{err: err, retryAfterSec: 2}
-	case errors.Is(err, compute.ErrPreempted):
+	case errors.Is(err, corecompute.ErrPreempted):
 		return fmt.Errorf("%w: %w", mediaplane.ErrRequestPreempted, err)
-	case errors.Is(err, compute.ErrStreamIdle):
+	case errors.Is(err, corecompute.ErrStreamIdle):
 		return fmt.Errorf("%w: %w", mediaplane.ErrStreamIdle, err)
-	case errors.Is(err, compute.ErrNoMatchingWorker):
+	case errors.Is(err, corecompute.ErrNoMatchingWorker):
 		return fmt.Errorf("%w: %w", mediaplane.ErrWorkerUnavailable, err)
 	default:
 		return err
 	}
 }
 
-func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req mediaplane.TranscodeRequest) (compute.SegmentRequest, error) {
+// BuildSegmentRequest translates a mediaplane.TranscodeRequest into a
+// compute.SegmentRequest with confined POSIX FD opening, scoped internal Range
+// URLs, Demux-at-Edge window metadata, and materialized burn-in subtitles/fonts.
+func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.TranscodeRequest) (corecompute.SegmentRequest, error) {
 	var (
 		inputPath     string
 		openLocalFile func(context.Context) (*os.File, error)
@@ -191,7 +242,7 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 		// handles directly inside os.Root on dispatch (eliminating ConfinedPath
 		// symlink TOCTOU windows).
 		if _, err := posix.Stat(ctx, req.Asset.RelPath); err != nil {
-			return compute.SegmentRequest{}, err
+			return corecompute.SegmentRequest{}, err
 		}
 		relPath := req.Asset.RelPath
 		openLocalFile = func(openCtx context.Context) (*os.File, error) {
@@ -205,7 +256,7 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 	} else if req.Claims.SegmentStartMS > 0 && req.Asset.DurationMS > req.Claims.SegmentStartMS {
 		totalDurMS = req.Asset.DurationMS - req.Claims.SegmentStartMS
 	}
-	segReq := compute.SegmentRequest{
+	segReq := corecompute.SegmentRequest{
 		SessionID:       req.Claims.SessionID,
 		AssetID:         req.Asset.AssetID,
 		MediaRevision:   req.Asset.MediaRevision,
@@ -354,7 +405,7 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 						segReq.DemuxInputFormat = ""
 						segReq.DemuxRemapped = false
 					}
-				} else if p, bErr := a.materializeBurnSubtitle(ctx, req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); bErr == nil && p != "" {
+				} else if p, bErr := a.MaterializeBurnSubtitle(ctx, req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); bErr == nil && p != "" {
 					burnSubPath = p
 					if len(req.Asset.Attachments) > 0 {
 						if fdir, fErr := a.materializeBurnSubtitleFonts(ctx, req.Asset.AssetID, req.Asset.MediaRevision, req.Asset.Attachments); fErr == nil && fdir != "" {
@@ -429,7 +480,7 @@ func (a *schedulerTranscodeAdapter) buildSegmentRequest(ctx context.Context, req
 		}
 		segReq.WindowSpec = wSpec
 	default:
-		return compute.SegmentRequest{}, mediaplane.ErrInvalidRequest
+		return corecompute.SegmentRequest{}, mediaplane.ErrInvalidRequest
 	}
 
 	return segReq, nil
@@ -454,10 +505,10 @@ func readInlineBurnSubtitleFile(path string) ([]byte, string, bool) {
 	return raw, ext, true
 }
 
-// materializeBurnSubtitle writes a content-addressed subtitle blob into a
+// MaterializeBurnSubtitle writes a content-addressed subtitle blob into a
 // deterministic temp cache path under os.TempDir() (writable tmpfs even on
 // read-only OCI containers) so FFmpeg's subtitles filter can burn it in.
-func (a *schedulerTranscodeAdapter) materializeBurnSubtitle(ctx context.Context, subs []mediaplane.SubtitleMeta, subIdx int) (string, error) {
+func (a *Adapter) MaterializeBurnSubtitle(ctx context.Context, subs []mediaplane.SubtitleMeta, subIdx int) (string, error) {
 	if a.blobs == nil || subIdx < 0 {
 		return "", nil
 	}
@@ -562,12 +613,10 @@ func (a *schedulerTranscodeAdapter) materializeBurnSubtitle(ctx context.Context,
 	return dst, nil
 }
 
-const defaultBurnSubFontMaxBytes int64 = 32 << 20
-
 // materializeBurnSubtitleFonts writes embedded font attachments (e.g. MKV ASS fonts)
 // into a deterministic per-asset subdirectory inside the burn-subtitle cache dir so
 // libass can load them via FFmpeg's `subtitles=...:fontsdir=...` option.
-func (a *schedulerTranscodeAdapter) materializeBurnSubtitleFonts(
+func (a *Adapter) materializeBurnSubtitleFonts(
 	ctx context.Context,
 	assetID int64,
 	mediaRev int32,
@@ -788,7 +837,9 @@ func evictBurnSubCacheLocked(dir, keepPath string, maxBytes int64, maxFiles int,
 	}
 }
 
-func (a *schedulerTranscodeAdapter) ServeProgressive(
+// ServeProgressive streams a progressive transcoded container directly from the
+// resident Rust media engine pool, guarded by compute.Scheduler direct slots.
+func (a *Adapter) ServeProgressive(
 	ctx context.Context,
 	w http.ResponseWriter,
 	r *http.Request,
@@ -801,7 +852,7 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		}
 		release, slotErr := a.scheduler.AcquireDirectSlot(slotCtx)
 		if slotErr != nil {
-			if errors.Is(slotErr, compute.ErrPoolBusy) {
+			if errors.Is(slotErr, corecompute.ErrPoolBusy) {
 				return poolBusyError{err: slotErr, retryAfterSec: 2}
 			}
 			return slotErr
@@ -833,14 +884,14 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		}
 		defer func() { _ = rc.Close() }()
 		inputReader = rc
-		inputMode = compute.InputModeDemuxStream
+		inputMode = corecompute.InputModeDemuxStream
 	}
 
 	container := strings.ToLower(strings.TrimSpace(req.Container))
 	if container == "" {
 		container = "mp4"
 	}
-	progSpec := a.buildProgressiveSpec(inputPath, container, req)
+	progSpec := a.BuildProgressiveSpec(inputPath, container, req)
 
 	switch container {
 	case "mkv":
@@ -916,7 +967,9 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 	})
 }
 
-func (a *schedulerTranscodeAdapter) buildProgressiveSpec(
+// BuildProgressiveSpec constructs an ffmpeg.ProgressiveSpec from a progressive
+// streaming request and the adapter's probed local hardware matrix.
+func (a *Adapter) BuildProgressiveSpec(
 	inputPath string,
 	container string,
 	req mediaplane.ProgressiveRequest,
@@ -1047,10 +1100,6 @@ func openConfinedLocalFile(ctx context.Context, backend storage.Backend, relPath
 	return f, true, nil
 }
 
-func resolvePOSIXInputPath(backend storage.Backend, relPath string) (string, error) {
-	return storage.ResolvePOSIXPath(backend, relPath)
-}
-
 func inferTranscodeProfile(profileHash string) (vcodec, acodec string, width, height int, bitrateBPS int64) {
 	lower := strings.ToLower(profileHash)
 	vcodec = "h264"
@@ -1092,409 +1141,4 @@ func classifySourceHDR(colorTransfer string, dvProfile int) string {
 	default:
 		return ffmpeg.HDRNone
 	}
-}
-
-// --- Adapter: catalog.Service -> adminapi.CatalogStatsProvider ---
-
-type catalogMetricsAdapter struct {
-	svc *catalog.Service
-}
-
-func (a catalogMetricsAdapter) CatalogMetrics() adminapi.CatalogMetricsSnapshot {
-	if a.svc == nil {
-		return adminapi.CatalogMetricsSnapshot{}
-	}
-	st := a.svc.Stats()
-	return adminapi.CatalogMetricsSnapshot{
-		LoadedShards:   st.LoadedShards,
-		DegradedShards: st.DegradedShards,
-		TotalItems:     st.TotalItems,
-		MemoryBytes:    st.MemoryBytes,
-		MaxMemoryBytes: st.MaxMemoryBytes,
-		CachedUsers:    st.CachedUsers,
-		PatchCount:     st.PatchCount,
-		RebuildCount:   st.RebuildCount,
-	}
-}
-
-// --- Adapter: metadata.Service -> adminapi.MetadataAdmin ---
-
-type metadataAdminAdapter struct {
-	svc *metadata.Service
-}
-
-var _ adminapi.MetadataAdmin = (*metadataAdminAdapter)(nil)
-
-func (a *metadataAdminAdapter) GetMetadata(ctx context.Context, itemID int64) (adminapi.MetadataDocument, error) {
-	stored, err := a.svc.Get(ctx, itemID)
-	if err != nil {
-		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
-	}
-	return toAdminMetadataDocument(stored), nil
-}
-
-func (a *metadataAdminAdapter) UpdateMetadata(
-	ctx context.Context,
-	itemID int64,
-	doc metacodec.CanonicalMetadata,
-	lockFields []string,
-) (adminapi.MetadataDocument, error) {
-	stored, err := a.svc.UpdateManual(ctx, itemID, doc, lockFields)
-	if err != nil {
-		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
-	}
-	return toAdminMetadataDocument(stored), nil
-}
-
-func (a *metadataAdminAdapter) ImportMetadata(
-	ctx context.Context,
-	itemID int64,
-	format string,
-	r io.Reader,
-) (adminapi.MetadataDocument, error) {
-	stored, err := a.svc.ImportReader(ctx, itemID, format, r)
-	if err != nil {
-		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
-	}
-	return toAdminMetadataDocument(stored), nil
-}
-
-func (a *metadataAdminAdapter) ExportMetadata(
-	ctx context.Context,
-	itemID int64,
-	format string,
-	w io.Writer,
-) (string, error) {
-	if err := a.svc.ExportItem(ctx, itemID, format, w); err != nil {
-		return "", mapMetadataAdminError(err)
-	}
-	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "emby_nfo":
-		return "application/xml; charset=utf-8", nil
-	default:
-		// Both "goby" and "plex" codecs encode JSON documents.
-		return "application/json; charset=utf-8", nil
-	}
-}
-
-func (a *metadataAdminAdapter) ListMetadataProviders(_ context.Context) []string {
-	return a.svc.ProviderNames()
-}
-
-func (a *metadataAdminAdapter) SearchMetadata(
-	ctx context.Context,
-	provider string,
-	req adminapi.MetadataSearchRequest,
-) ([]adminapi.MetadataCandidate, error) {
-	cands, err := a.svc.SearchProviders(ctx, provider, metadata.ProviderSearchRequest{
-		Query:    req.Query,
-		Kind:     req.Kind,
-		Year:     req.Year,
-		Language: req.Language,
-	})
-	if err != nil {
-		return nil, mapMetadataAdminError(err)
-	}
-	out := make([]adminapi.MetadataCandidate, len(cands))
-	for i, c := range cands {
-		out[i] = adminapi.MetadataCandidate{
-			Provider:      c.Provider,
-			ExternalID:    c.ExternalID,
-			Title:         c.Title,
-			OriginalTitle: c.OriginalTitle,
-			Year:          c.Year,
-			Overview:      c.Overview,
-			PosterURL:     c.PosterURL,
-			Kind:          c.Kind,
-			Confidence:    c.Confidence,
-		}
-	}
-	return out, nil
-}
-
-func (a *metadataAdminAdapter) ScrapeMetadata(
-	ctx context.Context,
-	itemID int64,
-	provider string,
-	externalID string,
-	unlockAll bool,
-) (adminapi.MetadataDocument, error) {
-	doc, locks, err := a.svc.ReidentifyItem(ctx, itemID, provider, externalID, unlockAll)
-	if err != nil {
-		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
-	}
-	if locks == nil {
-		locks = []string{}
-	}
-	return adminapi.MetadataDocument{
-		ItemID:       itemID,
-		Metadata:     doc,
-		LockedFields: locks,
-	}, nil
-}
-
-func (a *metadataAdminAdapter) UnlockMetadataFields(
-	ctx context.Context,
-	itemID int64,
-	fields []string,
-	unlockAll bool,
-) (adminapi.MetadataDocument, error) {
-	var (
-		stored metadata.StoredMetadata
-		err    error
-	)
-	if unlockAll {
-		stored, err = a.svc.UnlockAllFields(ctx, itemID)
-	} else {
-		stored, err = a.svc.UnlockFields(ctx, itemID, fields)
-	}
-	if err != nil {
-		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
-	}
-	return toAdminMetadataDocument(stored), nil
-}
-
-func toAdminMetadataDocument(stored metadata.StoredMetadata) adminapi.MetadataDocument {
-	locks := stored.LockedFields
-	if locks == nil {
-		locks = []string{}
-	}
-	return adminapi.MetadataDocument{
-		ItemID:       stored.ItemID,
-		Metadata:     stored.Canonical,
-		LockedFields: locks,
-	}
-}
-
-func mapMetadataAdminError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, metadata.ErrNotFound) {
-		return fmt.Errorf("%w: %v", adminapi.ErrMetadataNotFound, err)
-	}
-	if errors.Is(err, metadata.ErrUnknownProvider) {
-		return fmt.Errorf("%w: %v", adminapi.ErrUnknownMetadataProvider, err)
-	}
-	return err
-}
-
-// --- Adapter: catalog.Service -> adminapi.IdentityGraphAdmin ---
-
-type identityGraphAdminAdapter struct {
-	svc *catalog.Service
-}
-
-var _ adminapi.IdentityGraphAdmin = (*identityGraphAdminAdapter)(nil)
-
-func (a *identityGraphAdminAdapter) MergeItems(
-	ctx context.Context,
-	targetItemID int64,
-	sourceItemIDs []int64,
-) (adminapi.MergeItemsResult, error) {
-	res, err := a.svc.MergeItems(ctx, targetItemID, sourceItemIDs)
-	if err != nil {
-		return adminapi.MergeItemsResult{}, mapIdentityGraphAdminError(err)
-	}
-	return adminapi.MergeItemsResult{
-		TargetItemID:     res.TargetItemID,
-		MergedSourceIDs:  res.MergedSourceIDs,
-		MovedVersions:    res.MovedVersions,
-		MergedPlaystates: res.MergedPlaystates,
-		LibraryID:        res.LibraryID,
-	}, nil
-}
-
-func (a *identityGraphAdminAdapter) SplitVersion(
-	ctx context.Context,
-	sourceItemID int64,
-	versionID int64,
-	title string,
-) (adminapi.SplitVersionResult, error) {
-	res, err := a.svc.SplitVersion(ctx, sourceItemID, versionID, title)
-	if err != nil {
-		return adminapi.SplitVersionResult{}, mapIdentityGraphAdminError(err)
-	}
-	return adminapi.SplitVersionResult{
-		SourceItemID:     res.SourceItemID,
-		NewItemID:        res.NewItemID,
-		MovedVersionID:   res.MovedVersionID,
-		CopiedPlaystates: res.CopiedPlaystates,
-		LibraryID:        res.LibraryID,
-	}, nil
-}
-
-func mapIdentityGraphAdminError(err error) error {
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, catalog.ErrNotFound):
-		return fmt.Errorf("%w: %v", adminapi.ErrIdentityItemNotFound, err)
-	case errors.Is(err, catalog.ErrInvalidMerge):
-		return fmt.Errorf("%w: %v", adminapi.ErrInvalidMergeRequest, err)
-	case errors.Is(err, catalog.ErrCannotSplitSingleVersion):
-		return fmt.Errorf("%w: %v", adminapi.ErrCannotSplitVersion, err)
-	default:
-		return err
-	}
-}
-
-const defaultServerVideoCodecsTTL = 5 * time.Second
-
-// serverVideoCodecProvider dynamically unions local probed encoders (software +
-// local GPU hardware) with live healthy remote compute_workers encode
-// capabilities, caching briefly and invalidating immediately on TopicWorkerState
-// so GPU workers that start AFTER goby are immediately visible to PlaybackPlanner.
-type serverVideoCodecProvider struct {
-	localCodecs []string
-	registry    *compute.WorkerRegistry
-	now         func() time.Time
-	ttl         time.Duration
-
-	mu       sync.Mutex
-	cached   []string
-	cachedAt time.Time
-	unsub    func()
-}
-
-func newServerVideoCodecProvider(
-	localSWEncoders []string,
-	localHW ffmpeg.HardwareMatrix,
-	registry *compute.WorkerRegistry,
-	eventBus bus.Bus,
-	now func() time.Time,
-) *serverVideoCodecProvider {
-	if now == nil {
-		now = func() time.Time { return time.Now().UTC() }
-	}
-	baseLocal := mergeHardwareEncodeCodecs(localSWEncoders, localHW)
-	p := &serverVideoCodecProvider{
-		localCodecs: baseLocal,
-		registry:    registry,
-		now:         now,
-		ttl:         defaultServerVideoCodecsTTL,
-	}
-	if eventBus != nil {
-		p.unsub = eventBus.Subscribe(bus.TopicWorkerState, func(context.Context, bus.Event) {
-			p.Invalidate()
-		})
-	}
-	return p
-}
-
-// Invalidate clears the cached cluster codec union so the next Codecs() call
-// queries live worker capabilities immediately.
-func (p *serverVideoCodecProvider) Invalidate() {
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	p.cachedAt = time.Time{}
-	p.mu.Unlock()
-}
-
-// Close detaches the bus.TopicWorkerState subscription cleanly.
-func (p *serverVideoCodecProvider) Close() {
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	unsub := p.unsub
-	p.unsub = nil
-	p.mu.Unlock()
-	if unsub != nil {
-		unsub()
-	}
-}
-
-// Codecs returns the live canonical union of local and healthy remote worker
-// video encode codecs.
-func (p *serverVideoCodecProvider) Codecs() []string {
-	if p == nil {
-		return nil
-	}
-	now := p.now()
-	p.mu.Lock()
-	if !p.cachedAt.IsZero() && now.Sub(p.cachedAt) < p.ttl {
-		out := append([]string(nil), p.cached...)
-		p.mu.Unlock()
-		return out
-	}
-	p.mu.Unlock()
-
-	var clusterCodecs []string
-	if p.registry != nil {
-		qCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		clusterCodecs = p.registry.ClusterVideoCodecs(qCtx)
-		cancel()
-	}
-	merged := mergeVideoCodecs(p.localCodecs, clusterCodecs)
-
-	p.mu.Lock()
-	p.cached = merged
-	p.cachedAt = p.now()
-	out := append([]string(nil), merged...)
-	p.mu.Unlock()
-	return out
-}
-
-// probeServerVideoCodecs returns the canonical union of locally compiled Rust
-// media engine video encoders and active remote compute workers' verified
-// hardware encoders.
-func probeServerVideoCodecs(ctx context.Context, helperBin string, registry *compute.WorkerRegistry) []string {
-	_, localCodecs := compute.ProbeHardwareWithEncoders(ctx, helperBin, ffmpeg.BackendSoftware, "")
-	var clusterCodecs []string
-	if registry != nil {
-		clusterCodecs = registry.ClusterVideoCodecs(ctx)
-	}
-	return mergeVideoCodecs(localCodecs, clusterCodecs)
-}
-
-func mergeVideoCodecs(groups ...[]string) []string {
-	seen := make(map[string]struct{}, 4)
-	for _, group := range groups {
-		for _, raw := range group {
-			c := strings.ToLower(strings.TrimSpace(raw))
-			switch c {
-			case "":
-				continue
-			case "avc", "avc1":
-				c = "h264"
-			case "h265", "hev1", "hvc1":
-				c = "hevc"
-			case "av01":
-				c = "av1"
-			}
-			seen[c] = struct{}{}
-		}
-	}
-	if len(seen) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(seen))
-	for _, preferred := range []string{"h264", "hevc", "av1"} {
-		if _, ok := seen[preferred]; ok {
-			out = append(out, preferred)
-			delete(seen, preferred)
-		}
-	}
-	if len(seen) > 0 {
-		rest := make([]string, 0, len(seen))
-		for c := range seen {
-			rest = append(rest, c)
-		}
-		sort.Strings(rest)
-		out = append(out, rest...)
-	}
-	return out
-}
-
-func resolveLocalHelperBin(cfg Config, _ ffmpeg.HardwareMatrix) string {
-	if explicit := strings.TrimSpace(cfg.HelperBin); explicit != "" {
-		return explicit
-	}
-	if found, err := exec.LookPath("goby-gpu-helper"); err == nil {
-		return found
-	}
-	return ""
 }

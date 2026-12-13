@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -23,8 +22,7 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playstate"
-	"github.com/moooyo/goby/internal/kernel/ffmpeg"
-	"github.com/moooyo/goby/internal/kernel/gpupool"
+	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/cluster"
@@ -196,20 +194,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	return node, nil
 }
 
-func mergeHardwareEncodeCodecs(swCodecs []string, hw ffmpeg.HardwareMatrix) []string {
-	if len(hw.Encode) == 0 {
-		return swCodecs
-	}
-	merged := append([]string(nil), swCodecs...)
-	for _, capEntry := range hw.Encode {
-		c := strings.ToLower(strings.TrimSpace(capEntry.Codec))
-		if c != "" && !slices.Contains(merged, c) {
-			merged = append(merged, c)
-		}
-	}
-	return merged
-}
-
 // Start warms caches, launches background loops (playstate flush, job runner,
 // protocol adapters), and binds HTTP servers when ListenAddr is set.
 func (n *Node) Start(ctx context.Context) error {
@@ -261,53 +245,7 @@ func (n *Node) Start(ctx context.Context) error {
 		}
 	}
 
-	if n.warmPool != nil {
-		if n.localHW.Backend != "" && n.localHW.Backend != ffmpeg.BackendSoftware {
-			warmCtx, warmCancel := context.WithTimeout(ctx, 15*time.Second)
-			warmRes := gpupool.WarmupGPUCaches(warmCtx, resolveLocalHelperBin(n.cfg, n.localHW), n.localHW, n.warmPool.CacheDir())
-			warmCancel()
-			n.warmPool.SetWarmupResult(warmRes)
-		}
-		startCtx, startCancel := context.WithTimeout(ctx, 15*time.Second)
-		if startErr := n.warmPool.Start(startCtx); startErr != nil {
-			n.logger.Error("resident Rust media engine interactive pool startup had errors",
-				"node_id", n.cfg.NodeID,
-				"err", startErr,
-			)
-		} else {
-			st := n.warmPool.Stats()
-			n.logger.Info("local warm GPU helper pool initialized",
-				"node_id", n.cfg.NodeID,
-				"pool_size", st.PoolSize,
-				"warm_ready", st.WarmReady,
-				"shaders_warmed", st.ShadersWarmed,
-				"cache_dir", st.CacheDir,
-			)
-		}
-		startCancel()
-	}
-
-	if n.audioPool != nil {
-		audStartCtx, audStartCancel := context.WithTimeout(ctx, 15*time.Second)
-		if startErr := n.audioPool.Start(audStartCtx); startErr != nil {
-			n.logger.Warn("audio CPU media engine pool startup had errors",
-				"node_id", n.cfg.NodeID,
-				"err", startErr,
-			)
-		}
-		audStartCancel()
-	}
-
-	if n.bgPool != nil {
-		bgStartCtx, bgStartCancel := context.WithTimeout(ctx, 15*time.Second)
-		if startErr := n.bgPool.Start(bgStartCtx); startErr != nil {
-			n.logger.Warn("background media engine pool startup had errors",
-				"node_id", n.cfg.NodeID,
-				"err", startErr,
-			)
-		}
-		bgStartCancel()
-	}
+	n.helperRuntime.Start(ctx)
 
 	if n.searchClient != nil {
 		searchStartCtx, searchStartCancel := context.WithTimeout(ctx, 15*time.Second)
@@ -478,20 +416,8 @@ func (n *Node) Close(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
-	if n.bgPool != nil {
-		if err := n.bgPool.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if n.audioPool != nil {
-		if err := n.audioPool.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if n.warmPool != nil {
-		if err := n.warmPool.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
+	if err := n.helperRuntime.Close(ctx); err != nil {
+		errs = append(errs, err)
 	}
 	if n.codecProvider != nil {
 		n.codecProvider.Close()
@@ -586,7 +512,7 @@ func buildInternalHandler(peerSegH, peerComputeH http.Handler) http.Handler {
 				return
 			}
 			http.NotFound(w, r)
-		case p == internalComputeSegmentPath:
+		case p == mpcompute.InternalComputeSegmentPath:
 			if peerComputeH != nil {
 				peerComputeH.ServeHTTP(w, r)
 				return
@@ -629,7 +555,7 @@ func buildPrimaryHandler(adminH, apiV1H, mediaH, peerSegH, peerComputeH, embyH, 
 				return
 			}
 			http.NotFound(w, r)
-		case p == internalComputeSegmentPath:
+		case p == mpcompute.InternalComputeSegmentPath:
 			if peerComputeH != nil {
 				peerComputeH.ServeHTTP(w, r)
 				return

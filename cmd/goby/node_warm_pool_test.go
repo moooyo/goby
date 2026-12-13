@@ -22,6 +22,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
 	"github.com/moooyo/goby/internal/mediaplane"
+	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -480,11 +481,11 @@ func TestNodeTranscodePureOSRootFDPassing(t *testing.T) {
 	}
 	defer func() { _ = node.Close(context.Background()) }()
 
-	adapter := &schedulerTranscodeAdapter{
-		scheduler: node.Scheduler(),
-		warmPool:  node.warmPool,
-		localHW:   hw,
-	}
+	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+		Scheduler:     node.Scheduler(),
+		WarmPool:      node.warmPool,
+		LocalHardware: hw,
+	})
 
 	asset := mediaplane.AssetMeta{
 		AssetID:       501,
@@ -584,10 +585,10 @@ func TestServeProgressiveUsesRawFMP4Framing(t *testing.T) {
 	}
 	defer func() { _ = pool.Close(context.Background()) }()
 
-	adapter := &schedulerTranscodeAdapter{
-		warmPool: pool,
-		localHW:  hw,
-	}
+	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+		WarmPool:      pool,
+		LocalHardware: hw,
+	})
 	rec := httptest.NewRecorder()
 	httpReq := httptest.NewRequest(http.MethodGet, "/media/v1/assets/88/progressive", nil)
 	err = adapter.ServeProgressive(ctx, rec, httpReq, mediaplane.ProgressiveRequest{

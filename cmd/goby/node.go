@@ -31,14 +31,13 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
-	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
+	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/cluster"
-	"github.com/moooyo/goby/internal/platform/netguard"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/s3client"
 	"github.com/moooyo/goby/internal/platform/search"
@@ -122,8 +121,9 @@ type Node struct {
 	keyStore         SecurityKeyStore
 	computeRing      *cluster.Ring
 	leaseManager     *cluster.LeaseManager
-	computeRouter    *computeRouter
-	codecProvider    *serverVideoCodecProvider
+	computeRouter    *mpcompute.Router
+	codecProvider    *compute.ServerVideoCodecProvider
+	helperRuntime    *compute.HelperRuntime
 	localHW          ffmpeg.HardwareMatrix
 	warmPool         *gpupool.Pool
 	audioPool        *gpupool.Pool
@@ -481,141 +481,28 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	workers := compute.NewWorkerRegistry(workerRepo, eventBus, 0)
 	workers.SetClock(nowFn)
 
-	helperBin := resolveLocalHelperBin(cfg, ffmpeg.HardwareMatrix{})
-	var localHW ffmpeg.HardwareMatrix
-	var localSWEncoders []string
-	if deps.LocalHardware != nil {
-		localHW = *deps.LocalHardware
-		if helperBin != "" {
-			probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, localSWEncoders = compute.ProbeHardwareWithEncoders(probeCtx, helperBin, ffmpeg.BackendSoftware, "")
-			probeCancel()
-		}
-	} else {
-		backend := strings.ToLower(strings.TrimSpace(cfg.HWBackend))
-		if backend == "" {
-			backend = ffmpeg.BackendSoftware
-		}
-		if helperBin != "" {
-			probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			localHW, localSWEncoders = compute.ProbeHardwareWithEncoders(probeCtx, helperBin, backend, cfg.HWDevice)
-			probeCancel()
-			if backend != ffmpeg.BackendSoftware {
-				logger.Info("local hardware probe complete",
-					"node_id", cfg.NodeID,
-					"helper_bin", helperBin,
-					"requested_backend", backend,
-					"backend", localHW.Backend,
-					"device", localHW.DevicePath,
-					"vendor", localHW.Vendor,
-					"decode_codecs", len(localHW.Decode),
-					"encode_codecs", len(localHW.Encode),
-				)
-			}
-		} else {
-			localHW = ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
-		}
-	}
-
-	var warmPool *gpupool.Pool
-	var (
-		audioPool *gpupool.Pool
-		bgPool    *gpupool.Pool
-	)
-	if helperBin != "" {
-		resolvedCacheDir, _, cacheErr := gpupool.PrepareGPUCacheEnv(cfg.GPUCacheDir)
-		if cacheErr != nil {
-			logger.Warn("failed to prepare local GPU shader cache directory",
-				"node_id", cfg.NodeID,
-				"cache_dir", cfg.GPUCacheDir,
-				"err", cacheErr,
-			)
-		}
-		warmPool = gpupool.New(gpupool.Config{
-			HelperBin:        helperBin,
-			HelperArgs:       cfg.HelperArgs,
-			Lane:             helperwire.LaneInteractive,
-			PoolSize:         cfg.WarmPoolSize,
-			MinWarmProcs:     1,
-			IdleReapTimeout:  5 * time.Minute,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			AcquireWait:      3 * time.Second,
-			CacheDir:         resolvedCacheDir,
-			Hardware:         localHW,
-			Logger:           logger,
-		})
-		// Dedicated lightweight software pool for interactive CPU-only audio
-		// transcoding (zero GPU/VRAM context, scale-to-zero when idle, isolated
-		// from background scan/BIF workloads).
-		audioPool = gpupool.New(gpupool.Config{
-			HelperBin:        helperBin,
-			HelperArgs:       cfg.HelperArgs,
-			Lane:             helperwire.LaneInteractive,
-			PoolSize:         4,
-			MinWarmProcs:     0,
-			IdleReapTimeout:  60 * time.Second,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			AcquireWait:      3 * time.Second,
-			CacheDir:         resolvedCacheDir,
-			Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
-			Logger:           logger,
-		})
-		bgPool = gpupool.New(gpupool.Config{
-			HelperBin:        helperBin,
-			HelperArgs:       cfg.HelperArgs,
-			Lane:             helperwire.LaneBackground,
-			PoolSize:         4,
-			MinWarmProcs:     0,
-			IdleReapTimeout:  60 * time.Second,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			AcquireWait:      3 * time.Second,
-			CacheDir:         resolvedCacheDir,
-			Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
-			Logger:           logger,
-		})
-	}
-	tcRunner := deps.TranscodeRunner
-	if tcRunner == nil {
-		localExec := &compute.HelperPoolRunner{
-			Pool:      warmPool,
-			AudioPool: audioPool,
-			Hardware:  localHW,
-		}
-		if workerAuth != nil {
-			workerClient := &http.Client{
-				Transport: &http.Transport{
-					Proxy: http.ProxyFromEnvironment,
-					DialContext: netguard.NewSafeDialContext(&net.Dialer{
-						Timeout:   5 * time.Second,
-						KeepAlive: 30 * time.Second,
-					}, netguard.Options{
-						AllowLoopback: true,
-						AllowPrivate:  true,
-					}),
-					ForceAttemptHTTP2:     true,
-					MaxIdleConns:          128,
-					MaxIdleConnsPerHost:   32,
-					IdleConnTimeout:       90 * time.Second,
-					TLSHandshakeTimeout:   10 * time.Second,
-					ResponseHeaderTimeout: 30 * time.Second,
-					ExpectContinueTimeout: 1 * time.Second,
-				},
-				CheckRedirect: netguard.DisableRedirects,
-			}
-			tcRunner = &compute.HybridRunner{
-				Remote: &compute.RemoteWorkerRunner{
-					Registry: workers,
-					Auth:     workerAuth,
-					CallerID: cfg.NodeID,
-					Client:   workerClient,
-					Now:      nowFn,
-				},
-				Local: localExec,
-			}
-		} else {
-			tcRunner = localExec
-		}
-	}
+	helperRT := compute.BuildHelperPoolsAndRunner(compute.HelperRuntimeConfig{
+		NodeID:           cfg.NodeID,
+		HelperBin:        cfg.HelperBin,
+		HelperArgs:       cfg.HelperArgs,
+		HWBackend:        cfg.HWBackend,
+		HWDevice:         cfg.HWDevice,
+		LocalHardware:    deps.LocalHardware,
+		GPUCacheDir:      cfg.GPUCacheDir,
+		WarmPoolSize:     cfg.WarmPoolSize,
+		MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+		TranscodeRunner:  deps.TranscodeRunner,
+		Workers:          workers,
+		WorkerAuth:       workerAuth,
+		Now:              nowFn,
+		Logger:           logger,
+	})
+	localHW := helperRT.LocalHW
+	localSWEncoders := helperRT.LocalSWEncoders
+	warmPool := helperRT.WarmPool
+	audioPool := helperRT.AudioPool
+	bgPool := helperRT.BGPool
+	tcRunner := helperRT.Runner
 	schedCfg := deps.SchedulerConfig
 	if schedCfg.MaxPoolSlots <= 0 && cfg.MaxPoolSlots > 0 {
 		schedCfg.MaxPoolSlots = cfg.MaxPoolSlots
@@ -639,38 +526,34 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: init compute scheduler: %w", err)
 	}
 
-	transcodeAdapter := &schedulerTranscodeAdapter{
-		scheduler:   scheduler,
-		blobs:       blobs,
-		warmPool:    warmPool,
-		internalURL: cfg.InternalURL,
-		signer:      signer,
-		now:         nowFn,
-		logger:      logger,
-	}
-	transcodeAdapter.SetLocalHardware(localHW)
+	transcodeAdapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+		Scheduler:     scheduler,
+		Blobs:         blobs,
+		WarmPool:      warmPool,
+		InternalURL:   cfg.InternalURL,
+		Signer:        signer,
+		Now:           nowFn,
+		Logger:        logger,
+		LocalHardware: localHW,
+	})
 
 	var (
-		cRouter            *computeRouter
+		cRouter            *mpcompute.Router
 		peerComputeHandler http.Handler
 	)
 	if workerAuth != nil {
-		computeHC := deps.ComputeHTTPClient
-		if computeHC == nil {
-			computeHC = newDefaultComputeHTTPClient()
-		}
-		cRouter = &computeRouter{
-			ring:              computeRing,
-			auth:              workerAuth,
-			nodeID:            cfg.NodeID,
-			httpClient:        computeHC,
-			forwardTimeout:    defaultComputeForwardTimeout,
-			segments:          segments,
-			adapter:           transcodeAdapter,
-			localMediaFrameFn: transcodeAdapter.streamSegmentFramesLocal,
-			now:               nowFn,
-		}
-		transcodeAdapter.computeRouter = cRouter
+		cRouter = mpcompute.NewRouter(mpcompute.RouterConfig{
+			Ring:              computeRing,
+			Auth:              workerAuth,
+			NodeID:            cfg.NodeID,
+			HTTPClient:        deps.ComputeHTTPClient,
+			ForwardTimeout:    mpcompute.DefaultForwardTimeout,
+			Segments:          segments,
+			Adapter:           transcodeAdapter,
+			LocalMediaFrameFn: transcodeAdapter.StreamSegmentFramesLocal,
+			Now:               nowFn,
+		})
+		transcodeAdapter.SetComputeRouter(cRouter)
 		peerComputeHandler = http.HandlerFunc(cRouter.ServeInternalComputeSegment)
 	}
 
@@ -713,7 +596,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	if cRouter != nil {
-		cRouter.mediaPlane = mediaPlaneSvc
+		cRouter.SetMediaPlane(mediaPlaneSvc)
 	}
 	if bgPool != nil {
 		mediaPlaneSvc.SetExternalResizer(func(rctx context.Context, src []byte, width, height, quality int, format string) ([]byte, string, error) {
@@ -732,7 +615,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	diagnostics := playback.NewDecisionLog(256)
-	codecProvider := newServerVideoCodecProvider(localSWEncoders, localHW, workers, eventBus, nowFn)
+	codecProvider := compute.NewServerVideoCodecProvider(localSWEncoders, localHW, workers, eventBus, nowFn)
 	loginRLCfg := identity.DefaultLoginRateLimiterConfig()
 	loginRLCfg.TrustedProxies = cfg.TrustedProxies
 	loginRLCfg.Now = nowFn
@@ -795,9 +678,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Workers:       workers,
 		Jobs:          jobsRunner,
 		JobsQueue:     jobQueue,
-		Metadata:      &metadataAdminAdapter{svc: metadataSvc},
+		Metadata:      adminapi.NewMetadataAdmin(metadataSvc),
 		ExportBlobs:   blobs,
-		IdentityGraph: &identityGraphAdminAdapter{svc: catalogSvc},
+		IdentityGraph: adminapi.NewIdentityGraphAdmin(catalogSvc),
 		Libraries:     deps.LibraryAdmin,
 		OnLibraryDeleted: func(libraryID int64) {
 			catalogSvc.RemoveLibrary(libraryID)
@@ -810,7 +693,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		SetupLock:          deps.SetupLock,
 		SegmentStats:       segments,
 		SchedulerStats:     scheduler,
-		CatalogStats:       catalogMetricsAdapter{svc: catalogSvc},
+		CatalogStats:       adminapi.NewCatalogMetricsProvider(catalogSvc),
 		HTTPMetrics:        httpStats,
 		PGPoolStats:        pgPoolStats,
 		IndexBlobStats:     indexBlobStatsAdapter{svc: mediaPlaneSvc},
@@ -951,6 +834,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		leaseManager:     leaseManager,
 		computeRouter:    cRouter,
 		codecProvider:    codecProvider,
+		helperRuntime:    helperRT,
 		localHW:          localHW,
 		warmPool:         warmPool,
 		audioPool:        audioPool,

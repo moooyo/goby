@@ -16,6 +16,7 @@ import (
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
+	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/netguard"
@@ -150,26 +151,26 @@ func TestResolvePOSIXInputPathConfinement(t *testing.T) {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
 
-	if got, err := resolvePOSIXInputPath(posix, "movies/demo.mkv"); err != nil || got != wantReal {
-		t.Fatalf("resolvePOSIXInputPath(movies/demo.mkv) = (%q, %v), want (%q, nil)", got, err, wantReal)
+	if got, err := storage.ResolvePOSIXPath(posix, "movies/demo.mkv"); err != nil || got != wantReal {
+		t.Fatalf("ResolvePOSIXPath(movies/demo.mkv) = (%q, %v), want (%q, nil)", got, err, wantReal)
 	}
-	if got, err := resolvePOSIXInputPath(posix, "intra.mkv"); err != nil || got != wantReal {
-		t.Fatalf("resolvePOSIXInputPath(intra.mkv) = (%q, %v), want (%q, nil)", got, err, wantReal)
+	if got, err := storage.ResolvePOSIXPath(posix, "intra.mkv"); err != nil || got != wantReal {
+		t.Fatalf("ResolvePOSIXPath(intra.mkv) = (%q, %v), want (%q, nil)", got, err, wantReal)
 	}
-	if got, err := resolvePOSIXInputPath(posix, "escape.mkv"); !errors.Is(err, storage.ErrOutsideRoot) {
-		t.Fatalf("resolvePOSIXInputPath(escape.mkv) = (%q, %v), want ErrOutsideRoot", got, err)
+	if got, err := storage.ResolvePOSIXPath(posix, "escape.mkv"); !errors.Is(err, storage.ErrOutsideRoot) {
+		t.Fatalf("ResolvePOSIXPath(escape.mkv) = (%q, %v), want ErrOutsideRoot", got, err)
 	}
 	if _, err := os.Stat("/etc/hosts"); err == nil {
-		if got, err := resolvePOSIXInputPath(posix, "hosts.mkv"); !errors.Is(err, storage.ErrOutsideRoot) {
-			t.Fatalf("resolvePOSIXInputPath(hosts.mkv) = (%q, %v), want ErrOutsideRoot", got, err)
+		if got, err := storage.ResolvePOSIXPath(posix, "hosts.mkv"); !errors.Is(err, storage.ErrOutsideRoot) {
+			t.Fatalf("ResolvePOSIXPath(hosts.mkv) = (%q, %v), want ErrOutsideRoot", got, err)
 		}
 	}
 
 	// Non-POSIX backends return empty path with nil error so callers stream via OpenRange.
 	mem := storage.NewMemoryBackend()
 	defer func() { _ = mem.Close() }()
-	if got, err := resolvePOSIXInputPath(mem, "movies/demo.mkv"); err != nil || got != "" {
-		t.Fatalf("resolvePOSIXInputPath(MemoryBackend) = (%q, %v), want (\"\", nil)", got, err)
+	if got, err := storage.ResolvePOSIXPath(mem, "movies/demo.mkv"); err != nil || got != "" {
+		t.Fatalf("ResolvePOSIXPath(MemoryBackend) = (%q, %v), want (\"\", nil)", got, err)
 	}
 
 	// rustMediaProber must reject escaping symlinks before opening or sending fds to the helper.
@@ -223,13 +224,13 @@ func TestMaterializeBurnSubtitleBoundedLRUEviction(t *testing.T) {
 	cacheDir := t.TempDir()
 
 	curTime := time.Unix(1_730_000_000, 0).UTC()
-	adapter := &schedulerTranscodeAdapter{
-		blobs:           blobs,
-		burnSubDir:      cacheDir,
-		burnSubMaxBytes: 500,
-		burnSubMaxFiles: 3,
-		now:             func() time.Time { return curTime },
-	}
+	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+		Blobs:           blobs,
+		BurnSubDir:      cacheDir,
+		BurnSubMaxBytes: 500,
+		BurnSubMaxFiles: 3,
+		Now:             func() time.Time { return curTime },
+	})
 
 	putSub := func(idx int, size int) mediaplane.SubtitleMeta {
 		payload := bytes.Repeat([]byte{byte('a' + idx)}, size)
@@ -246,7 +247,7 @@ func TestMaterializeBurnSubtitleBoundedLRUEviction(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		subs[i] = putSub(i, 150)
 		curTime = curTime.Add(time.Minute)
-		p, err := adapter.materializeBurnSubtitle(ctx, subs, i)
+		p, err := adapter.MaterializeBurnSubtitle(ctx, subs, i)
 		if err != nil {
 			t.Fatalf("materialize[%d]: %v", i, err)
 		}
@@ -254,7 +255,7 @@ func TestMaterializeBurnSubtitleBoundedLRUEviction(t *testing.T) {
 		// Touch sub[0] right after sub[1] so sub[1] becomes the LRU victim instead of sub[0].
 		if i == 1 {
 			curTime = curTime.Add(time.Minute)
-			if _, err := adapter.materializeBurnSubtitle(ctx, subs, 0); err != nil {
+			if _, err := adapter.MaterializeBurnSubtitle(ctx, subs, 0); err != nil {
 				t.Fatalf("touch sub[0]: %v", err)
 			}
 		}
@@ -289,7 +290,7 @@ func TestMaterializeBurnSubtitleBoundedLRUEviction(t *testing.T) {
 
 	// Oversized single subtitle (> maxBytes) must be rejected without leaving tmp files.
 	oversized := putSub(9, 600)
-	if _, err := adapter.materializeBurnSubtitle(ctx, []mediaplane.SubtitleMeta{oversized}, 9); err == nil {
+	if _, err := adapter.MaterializeBurnSubtitle(ctx, []mediaplane.SubtitleMeta{oversized}, 9); err == nil {
 		t.Fatal("expected error for subtitle exceeding burnSubMaxBytes")
 	}
 	entriesAfter, _ := os.ReadDir(cacheDir)
@@ -304,7 +305,7 @@ func TestSecuritySSRFConfinementBoundaries(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Default compute router HTTP client blocks cloud IMDS and disables redirects.
-	computeClient := newDefaultComputeHTTPClient()
+	computeClient := mpcompute.NewDefaultHTTPClient()
 	if _, err := computeClient.Get("http://169.254.169.254/latest/meta-data/"); !errors.Is(err, netguard.ErrBlockedAddress) {
 		t.Fatalf("compute HTTP client Get(IMDS) = %v, want ErrBlockedAddress", err)
 	}

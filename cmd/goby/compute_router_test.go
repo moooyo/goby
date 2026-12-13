@@ -26,6 +26,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
+	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -200,7 +201,7 @@ func TestComputeOwnerRouting3NodeNonStickyChaos(t *testing.T) {
 	}()
 
 	// Identify the deterministic primary and backup owners for this stream.
-	ownerKey := computeOwnerKey(assetID, mediaRev, profileHash, track)
+	ownerKey := mpcompute.OwnerKey(assetID, mediaRev, profileHash, track)
 	owners := nodes[0].ComputeRing().OwnersForKey(ownerKey, 3)
 	if len(owners) != 3 {
 		t.Fatalf("expected 3 owners on ring, got %v", owners)
@@ -380,7 +381,7 @@ func TestComputeRouterLoopPreventionAndAuth(t *testing.T) {
 	probeRing := cluster.NewRing(cluster.RingConfig{SelfURL: urlA, PeerURLs: peers})
 	var assetOwnedByA int64 = -1
 	for id := int64(1); id <= 1000; id++ {
-		if probeRing.OwnerForKey(computeOwnerKey(id, 1, "1080p-h264", "muxed")) == urlA {
+		if probeRing.OwnerForKey(mpcompute.OwnerKey(id, 1, "1080p-h264", "muxed")) == urlA {
 			assetOwnedByA = id
 			break
 		}
@@ -450,7 +451,7 @@ func TestComputeRouterLoopPreventionAndAuth(t *testing.T) {
 	srvB.Start()
 	defer srvB.Close()
 
-	payload := internalComputeSegmentRequest{
+	payload := mpcompute.InternalSegmentRequest{
 		SessionID:     55,
 		UserID:        1,
 		AssetID:       assetOwnedByA,
@@ -470,7 +471,7 @@ func TestComputeRouterLoopPreventionAndAuth(t *testing.T) {
 	}
 
 	// 1. Unauthenticated request -> 401.
-	unauthReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, urlB+internalComputeSegmentPath, bytes.NewReader(rawBody))
+	unauthReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, urlB+mpcompute.InternalComputeSegmentPath, bytes.NewReader(rawBody))
 	unauthResp, err := http.DefaultClient.Do(unauthReq)
 	if err != nil {
 		t.Fatalf("unauth POST: %v", err)
@@ -481,8 +482,8 @@ func TestComputeRouterLoopPreventionAndAuth(t *testing.T) {
 	}
 
 	// 2. Tampered body digest -> 401.
-	tamperReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, urlB+internalComputeSegmentPath, bytes.NewReader(rawBody))
-	if err := auth.SignRequest(tamperReq, "node-a", sha256HexBytes([]byte("different-body")), time.Now().UTC()); err != nil {
+	tamperReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, urlB+mpcompute.InternalComputeSegmentPath, bytes.NewReader(rawBody))
+	if err := auth.SignRequest(tamperReq, "node-a", mpcompute.SHA256HexBytes([]byte("different-body")), time.Now().UTC()); err != nil {
 		t.Fatalf("SignRequest tamper: %v", err)
 	}
 	tamperResp, err := http.DefaultClient.Do(tamperReq)
@@ -496,10 +497,10 @@ func TestComputeRouterLoopPreventionAndAuth(t *testing.T) {
 
 	// 3. Valid signed request with X-Goby-Compute-Hop: 1 sent to NON-OWNER nodeB must execute
 	//    locally on nodeB and NEVER forward to owner nodeA (zero loop).
-	hopReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, urlB+internalComputeSegmentPath, bytes.NewReader(rawBody))
+	hopReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, urlB+mpcompute.InternalComputeSegmentPath, bytes.NewReader(rawBody))
 	hopReq.Header.Set("Content-Type", "application/json")
-	hopReq.Header.Set(headerComputeHop, "1")
-	if err := auth.SignRequest(hopReq, "node-a", sha256HexBytes(rawBody), time.Now().UTC()); err != nil {
+	hopReq.Header.Set(mpcompute.HeaderComputeHop, "1")
+	if err := auth.SignRequest(hopReq, "node-a", mpcompute.SHA256HexBytes(rawBody), time.Now().UTC()); err != nil {
 		t.Fatalf("SignRequest hop: %v", err)
 	}
 	hopResp, err := http.DefaultClient.Do(hopReq)
@@ -543,7 +544,7 @@ func TestComputeRouterSemanticErrorsDoNotTripBreakerOrFailover(t *testing.T) {
 		primaryHits.Add(1)
 		_, _ = io.Copy(io.Discard, r.Body)
 		if code, _ := nextErrCode.Load().(string); code != "" {
-			w.Header().Set(headerComputeError, code)
+			w.Header().Set(mpcompute.HeaderComputeError, code)
 		}
 		if retry, _ := nextRetry.Load().(string); retry != "" {
 			w.Header().Set("Retry-After", retry)
@@ -563,7 +564,7 @@ func TestComputeRouterSemanticErrorsDoNotTripBreakerOrFailover(t *testing.T) {
 	// Find an assetID whose primary owner is primarySrv.URL.
 	var assetID int64 = -1
 	for id := int64(1); id <= 1000; id++ {
-		if ring.OwnerForKey(computeOwnerKey(id, 1, "1080p-h264", "muxed")) == primarySrv.URL {
+		if ring.OwnerForKey(mpcompute.OwnerKey(id, 1, "1080p-h264", "muxed")) == primarySrv.URL {
 			assetID = id
 			break
 		}
@@ -588,21 +589,21 @@ func TestComputeRouterSemanticErrorsDoNotTripBreakerOrFailover(t *testing.T) {
 	}
 	defer func() { _ = sched.Close() }()
 
-	adapter := &schedulerTranscodeAdapter{
-		scheduler: sched,
-		now:       time.Now,
-	}
-	router := &computeRouter{
-		ring:           ring,
-		auth:           auth,
-		nodeID:         "self-node",
-		httpClient:     primarySrv.Client(),
-		forwardTimeout: 2 * time.Second,
-		segments:       localCache,
-		adapter:        adapter,
-		now:            time.Now,
-	}
-	adapter.computeRouter = router
+	adapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+		Scheduler: sched,
+		Now:       time.Now,
+	})
+	router := mpcompute.NewRouter(mpcompute.RouterConfig{
+		Ring:           ring,
+		Auth:           auth,
+		NodeID:         "self-node",
+		HTTPClient:     primarySrv.Client(),
+		ForwardTimeout: 2 * time.Second,
+		Segments:       localCache,
+		Adapter:        adapter,
+		Now:            time.Now,
+	})
+	adapter.SetComputeRouter(router)
 
 	req := mediaplane.TranscodeRequest{
 		Mode: mediaplane.TranscodeModeWindowCMAF,
@@ -629,7 +630,7 @@ func TestComputeRouterSemanticErrorsDoNotTripBreakerOrFailover(t *testing.T) {
 		{
 			name:      "503 pool_busy",
 			status:    http.StatusServiceUnavailable,
-			errHeader: computeErrorPoolBusy,
+			errHeader: mpcompute.ErrorPoolBusy,
 			retryHdr:  "3",
 			checkErr: func(err error) bool {
 				var pe interface {
@@ -642,19 +643,19 @@ func TestComputeRouterSemanticErrorsDoNotTripBreakerOrFailover(t *testing.T) {
 		{
 			name:      "503 no_matching_worker",
 			status:    http.StatusServiceUnavailable,
-			errHeader: computeErrorNoMatchingWorker,
+			errHeader: mpcompute.ErrorNoMatchingWorker,
 			checkErr:  func(err error) bool { return errors.Is(err, mediaplane.ErrWorkerUnavailable) },
 		},
 		{
 			name:      "409 preempted",
 			status:    http.StatusConflict,
-			errHeader: computeErrorPreempted,
+			errHeader: mpcompute.ErrorPreempted,
 			checkErr:  func(err error) bool { return errors.Is(err, mediaplane.ErrRequestPreempted) },
 		},
 		{
 			name:      "504 stream_idle",
 			status:    http.StatusGatewayTimeout,
-			errHeader: computeErrorStreamIdle,
+			errHeader: mpcompute.ErrorStreamIdle,
 			checkErr:  func(err error) bool { return errors.Is(err, mediaplane.ErrStreamIdle) },
 		},
 		{
@@ -813,7 +814,7 @@ func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
 	}
 	defer func() { _ = ownerSched.Close() }()
 
-	ownerAdapter := &schedulerTranscodeAdapter{scheduler: ownerSched, now: time.Now}
+	ownerAdapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{Scheduler: ownerSched, Now: time.Now})
 	ownerMP, err := mediaplane.NewService(mediaplane.Config{
 		Signer:         signer,
 		Assets:         resolver,
@@ -825,16 +826,16 @@ func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("owner mediaplane.NewService: %v", err)
 	}
-	ownerRouter := &computeRouter{
-		auth:       auth,
-		nodeID:     "owner-node",
-		segments:   ownerCache,
-		mediaPlane: ownerMP,
-		adapter:    ownerAdapter,
-		now:        time.Now,
-	}
+	ownerRouter := mpcompute.NewRouter(mpcompute.RouterConfig{
+		Auth:       auth,
+		NodeID:     "owner-node",
+		Segments:   ownerCache,
+		MediaPlane: ownerMP,
+		Adapter:    ownerAdapter,
+		Now:        time.Now,
+	})
 	ownerMux := http.NewServeMux()
-	ownerMux.HandleFunc(internalComputeSegmentPath, ownerRouter.ServeInternalComputeSegment)
+	ownerMux.HandleFunc(mpcompute.InternalComputeSegmentPath, ownerRouter.ServeInternalComputeSegment)
 	ownerSrv := httptest.NewServer(ownerMux)
 	defer ownerSrv.Close()
 
@@ -854,7 +855,7 @@ func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
 	}
 	defer func() { _ = peerSched.Close() }()
 
-	peerAdapter := &schedulerTranscodeAdapter{scheduler: peerSched, now: time.Now}
+	peerAdapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{Scheduler: peerSched, Now: time.Now})
 	peerMP, err := mediaplane.NewService(mediaplane.Config{
 		Signer:         signer,
 		Assets:         resolver,
@@ -868,7 +869,7 @@ func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
 	}
 
 	// Pick a selfURL that hashes away from ownerKey so ownerSrv is primary owner.
-	ownerKey := computeOwnerKey(assetID, mediaRev, profileHash, track)
+	ownerKey := mpcompute.OwnerKey(assetID, mediaRev, profileHash, track)
 	selfURL := "http://peer-self.invalid:8096"
 	var ring *cluster.Ring
 	for attempt := 0; attempt < 4096; attempt++ {
@@ -889,18 +890,18 @@ func TestComputeRouterProgressiveChunkForwardingAndCacheBackfill(t *testing.T) {
 	}
 	_ = selfURL
 
-	peerRouter := &computeRouter{
-		ring:           ring,
-		auth:           auth,
-		nodeID:         "peer-node",
-		httpClient:     ownerSrv.Client(),
-		forwardTimeout: 5 * time.Second,
-		segments:       peerCache,
-		mediaPlane:     peerMP,
-		adapter:        peerAdapter,
-		now:            time.Now,
-	}
-	peerAdapter.computeRouter = peerRouter
+	peerRouter := mpcompute.NewRouter(mpcompute.RouterConfig{
+		Ring:           ring,
+		Auth:           auth,
+		NodeID:         "peer-node",
+		HTTPClient:     ownerSrv.Client(),
+		ForwardTimeout: 5 * time.Second,
+		Segments:       peerCache,
+		MediaPlane:     peerMP,
+		Adapter:        peerAdapter,
+		Now:            time.Now,
+	})
+	peerAdapter.SetComputeRouter(peerRouter)
 
 	peerSrv := httptest.NewServer(peerMP.Handler())
 	defer peerSrv.Close()
@@ -1057,7 +1058,7 @@ func TestComputeRouterPropagatesRequestIDHeader(t *testing.T) {
 	defer ownerSrv.Close()
 
 	assetID := int64(777)
-	ownerKey := computeOwnerKey(assetID, 1, "1080p", "muxed")
+	ownerKey := mpcompute.OwnerKey(assetID, 1, "1080p", "muxed")
 	var ring *cluster.Ring
 	for attempt := 0; attempt < 4096; attempt++ {
 		candSelf := fmt.Sprintf("http://reqid-self-%d.invalid:8096", attempt)
@@ -1074,14 +1075,14 @@ func TestComputeRouterPropagatesRequestIDHeader(t *testing.T) {
 		t.Fatalf("could not construct ring mapping %s to %s", ownerKey, ownerSrv.URL)
 	}
 
-	router := &computeRouter{
-		ring:           ring,
-		auth:           auth,
-		nodeID:         "edge-a",
-		httpClient:     ownerSrv.Client(),
-		forwardTimeout: 5 * time.Second,
-		now:            time.Now,
-	}
+	router := mpcompute.NewRouter(mpcompute.RouterConfig{
+		Ring:           ring,
+		Auth:           auth,
+		NodeID:         "edge-a",
+		HTTPClient:     ownerSrv.Client(),
+		ForwardTimeout: 5 * time.Second,
+		Now:            time.Now,
+	})
 
 	got, err := router.RouteOrLocal(ctx, mediaplane.TranscodeRequest{
 		Mode: mediaplane.TranscodeModeWindowCMAF,
@@ -1196,13 +1197,13 @@ func TestComputeRouterPropagatesAuthGenAndPolicyVersion(t *testing.T) {
 	var ownerLogBuf bytes.Buffer
 	ownerLogger := slog.New(slog.NewTextHandler(&ownerLogBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
 
-	ownerAdapter := &schedulerTranscodeAdapter{
-		scheduler:   ownerSched,
-		internalURL: "http://owner-internal.local:8096",
-		signer:      signer,
-		now:         time.Now,
-		logger:      ownerLogger,
-	}
+	ownerAdapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
+		Scheduler:   ownerSched,
+		InternalURL: "http://owner-internal.local:8096",
+		Signer:      signer,
+		Now:         time.Now,
+		Logger:      ownerLogger,
+	})
 	ownerMP, err := mediaplane.NewService(mediaplane.Config{
 		Signer:         signer,
 		Assets:         resolver,
@@ -1214,17 +1215,17 @@ func TestComputeRouterPropagatesAuthGenAndPolicyVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("owner mediaplane.NewService: %v", err)
 	}
-	ownerRouter := &computeRouter{
-		auth:              auth,
-		nodeID:            "owner-node",
-		segments:          ownerCache,
-		mediaPlane:        ownerMP,
-		adapter:           ownerAdapter,
-		localMediaFrameFn: ownerAdapter.streamSegmentFramesLocal,
-		now:               time.Now,
-	}
+	ownerRouter := mpcompute.NewRouter(mpcompute.RouterConfig{
+		Auth:              auth,
+		NodeID:            "owner-node",
+		Segments:          ownerCache,
+		MediaPlane:        ownerMP,
+		Adapter:           ownerAdapter,
+		LocalMediaFrameFn: ownerAdapter.StreamSegmentFramesLocal,
+		Now:               time.Now,
+	})
 	ownerMux := http.NewServeMux()
-	ownerMux.HandleFunc(internalComputeSegmentPath, ownerRouter.ServeInternalComputeSegment)
+	ownerMux.HandleFunc(mpcompute.InternalComputeSegmentPath, ownerRouter.ServeInternalComputeSegment)
 	ownerSrv := httptest.NewServer(ownerMux)
 	defer ownerSrv.Close()
 
@@ -1232,7 +1233,7 @@ func TestComputeRouterPropagatesAuthGenAndPolicyVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("peer NewRingStore: %v", err)
 	}
-	ownerKey := computeOwnerKey(assetID, mediaRev, profileHash, track)
+	ownerKey := mpcompute.OwnerKey(assetID, mediaRev, profileHash, track)
 	var ring *cluster.Ring
 	for attempt := 0; attempt < 4096; attempt++ {
 		candSelf := fmt.Sprintf("http://authgen-peer-%d.invalid:8096", attempt)
@@ -1249,15 +1250,15 @@ func TestComputeRouterPropagatesAuthGenAndPolicyVersion(t *testing.T) {
 		t.Fatalf("could not construct ring mapping %s to %s", ownerKey, ownerSrv.URL)
 	}
 
-	peerRouter := &computeRouter{
-		ring:           ring,
-		auth:           auth,
-		nodeID:         "peer-node",
-		httpClient:     ownerSrv.Client(),
-		forwardTimeout: 5 * time.Second,
-		segments:       peerCache,
-		now:            time.Now,
-	}
+	peerRouter := mpcompute.NewRouter(mpcompute.RouterConfig{
+		Ring:           ring,
+		Auth:           auth,
+		NodeID:         "peer-node",
+		HTTPClient:     ownerSrv.Client(),
+		ForwardTimeout: 5 * time.Second,
+		Segments:       peerCache,
+		Now:            time.Now,
+	})
 
 	got, err := peerRouter.RouteOrLocal(ctx, mediaplane.TranscodeRequest{
 		Mode:          mediaplane.TranscodeModeWindowCMAF,
@@ -1305,7 +1306,7 @@ func TestComputeRouterPropagatesAuthGenAndPolicyVersion(t *testing.T) {
 	// Verify signing failure (missing AuthGen under strict mode) emits a warning log
 	// rather than silently discarding the error.
 	ownerLogBuf.Reset()
-	segReq, err := ownerAdapter.buildSegmentRequest(ctx, mediaplane.TranscodeRequest{
+	segReq, err := ownerAdapter.BuildSegmentRequest(ctx, mediaplane.TranscodeRequest{
 		Mode:          mediaplane.TranscodeModeWindowCMAF,
 		Asset:         resolver.assets[assetID],
 		Backend:       posixBackend,
@@ -1470,7 +1471,7 @@ func TestComputeRouterRouteOrLocalMediaFramesPreservesAtomicParts(t *testing.T) 
 	}
 	defer func() { _ = ownerSched.Close() }()
 
-	ownerAdapter := &schedulerTranscodeAdapter{scheduler: ownerSched, now: time.Now}
+	ownerAdapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{Scheduler: ownerSched, Now: time.Now})
 	ownerMP, err := mediaplane.NewService(mediaplane.Config{
 		Signer:         signer,
 		Assets:         resolver,
@@ -1482,17 +1483,17 @@ func TestComputeRouterRouteOrLocalMediaFramesPreservesAtomicParts(t *testing.T) 
 	if err != nil {
 		t.Fatalf("owner mediaplane.NewService: %v", err)
 	}
-	ownerRouter := &computeRouter{
-		auth:              auth,
-		nodeID:            "owner-mf-node",
-		segments:          ownerCache,
-		mediaPlane:        ownerMP,
-		adapter:           ownerAdapter,
-		localMediaFrameFn: ownerAdapter.streamSegmentFramesLocal,
-		now:               time.Now,
-	}
+	ownerRouter := mpcompute.NewRouter(mpcompute.RouterConfig{
+		Auth:              auth,
+		NodeID:            "owner-mf-node",
+		Segments:          ownerCache,
+		MediaPlane:        ownerMP,
+		Adapter:           ownerAdapter,
+		LocalMediaFrameFn: ownerAdapter.StreamSegmentFramesLocal,
+		Now:               time.Now,
+	})
 	ownerMux := http.NewServeMux()
-	ownerMux.HandleFunc(internalComputeSegmentPath, ownerRouter.ServeInternalComputeSegment)
+	ownerMux.HandleFunc(mpcompute.InternalComputeSegmentPath, ownerRouter.ServeInternalComputeSegment)
 	ownerSrv := httptest.NewServer(ownerMux)
 	defer ownerSrv.Close()
 
@@ -1511,7 +1512,7 @@ func TestComputeRouterRouteOrLocalMediaFramesPreservesAtomicParts(t *testing.T) 
 	}
 	defer func() { _ = peerSched.Close() }()
 
-	ownerKey := computeOwnerKey(assetID, mediaRev, profileHash, track)
+	ownerKey := mpcompute.OwnerKey(assetID, mediaRev, profileHash, track)
 	var ring *cluster.Ring
 	for attempt := 0; attempt < 4096; attempt++ {
 		candSelf := fmt.Sprintf("http://mf-peer-%d.invalid:8096", attempt)
@@ -1528,19 +1529,19 @@ func TestComputeRouterRouteOrLocalMediaFramesPreservesAtomicParts(t *testing.T) 
 		t.Fatalf("could not construct ring mapping %s to %s", ownerKey, ownerSrv.URL)
 	}
 
-	peerAdapter := &schedulerTranscodeAdapter{scheduler: peerSched, now: time.Now}
-	peerRouter := &computeRouter{
-		ring:              ring,
-		auth:              auth,
-		nodeID:            "peer-mf-node",
-		httpClient:        ownerSrv.Client(),
-		forwardTimeout:    5 * time.Second,
-		segments:          peerCache,
-		adapter:           peerAdapter,
-		localMediaFrameFn: peerAdapter.streamSegmentFramesLocal,
-		now:               time.Now,
-	}
-	peerAdapter.computeRouter = peerRouter
+	peerAdapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{Scheduler: peerSched, Now: time.Now})
+	peerRouter := mpcompute.NewRouter(mpcompute.RouterConfig{
+		Ring:              ring,
+		Auth:              auth,
+		NodeID:            "peer-mf-node",
+		HTTPClient:        ownerSrv.Client(),
+		ForwardTimeout:    5 * time.Second,
+		Segments:          peerCache,
+		Adapter:           peerAdapter,
+		LocalMediaFrameFn: peerAdapter.StreamSegmentFramesLocal,
+		Now:               time.Now,
+	})
+	peerAdapter.SetComputeRouter(peerRouter)
 
 	var gotParts []mediaFramePartSpec
 	_, err = peerAdapter.StreamSegmentFrames(ctx, mediaplane.TranscodeRequest{
