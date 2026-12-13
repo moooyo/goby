@@ -13,6 +13,9 @@ members = [
     "bins/goby-cpu-helper",
     "bins/goby-font-helper",
 ]
+exclude = [
+    "crates/goby-index/fuzz",
+]
 
 [workspace.package]
 version = "0.1.0"

@@ -1072,4 +1072,81 @@ mod tests {
         drop(reader);
         let _ = handle.join();
     }
+
+    #[test]
+    fn adversarial_fuzz_smoke_never_panics() {
+        use crate::codec::crc32c;
+        use crate::types::{
+            build_dfla_payload, normalize_iso639_lang, opus_head_to_dops, parse_flac_metadata,
+            rescale_i64, synthesize_aac_asc, synthesize_dac3_from_frame,
+            synthesize_dec3_from_frame,
+        };
+
+        // Deterministic xorshift64 PRNG so every `cargo test` run stress-tests
+        // MP4/MKV parsers and codec helpers against malformed/adversarial inputs
+        // without requiring nightly libFuzzer.
+        let mut state: u64 = 0x5EED_60B7_1D3F_A519;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let seeds: &[&[u8]] = &[
+            &[],
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41\x00\x00\x00\x08moov",
+            b"\x00\x00\x00\x01moov\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x08trak",
+            b"\x1A\x45\xDF\xA3\x93\x42\x82\x88matroska\x18\x53\x80\x67\x01\xFF\xFF\xFF\xFF\xFF\xFF\xFF",
+            b"\x1A\x45\xDF\xA3\x84\x42\x82\x82mk\x18\x53\x80\x67\x90\x16\x54\xAE\x6B\x88\xAE\x86\xD7\x81\x01\x83\x81\x01",
+            b"OpusHead\x01\x02\x38\x01\x80\xBB\x00\x00\x00\x00\x00",
+            b"fLaC\x80\x00\x00\x22\x10\x00\x10\x00\x00\x00\x00\x00\x00\x00\x0B\xB8\x02\xF0\x00\x00\x00\x00",
+            b"\x0B\x77\x00\x00\x1C\x00\x00\x00\x00\x00",
+        ];
+
+        for iter in 0..1024usize {
+            let base = seeds[iter % seeds.len()];
+            let target_len = (next_u64() as usize) % 256;
+            let mut buf = Vec::with_capacity(base.len() + target_len);
+            buf.extend_from_slice(base);
+            for _ in 0..target_len {
+                buf.push((next_u64() & 0xFF) as u8);
+            }
+            // Apply random byte mutations to structure headers as well.
+            if !buf.is_empty() {
+                let flips = 1 + ((next_u64() as usize) % 6);
+                for _ in 0..flips {
+                    let pos = (next_u64() as usize) % buf.len();
+                    buf[pos] ^= ((next_u64() & 0xFF) as u8).max(1);
+                }
+            }
+
+            let reader = SliceReader::new(&buf);
+            if let Ok(idx) = index_multi_audio(&reader, 0, &[1]) {
+                let _ = marshal_multi_audio_index(&idx, iter as i64);
+            }
+            if let Ok(idx) = index_multi_audio_mp4(&reader, 0, &[1]) {
+                let _ = marshal_multi_audio_index(&idx, iter as i64);
+            }
+            if let Ok(idx) = index_multi_audio_mkv(&reader, 0, &[1]) {
+                let _ = marshal_multi_audio_index(&idx, iter as i64);
+            }
+
+            let _ = crc32c(&buf);
+            let _ = opus_head_to_dops(&buf);
+            let _ = build_dfla_payload(&buf);
+            let _ = parse_flac_metadata(&buf);
+            let _ = synthesize_dac3_from_frame(&buf);
+            let _ = synthesize_dec3_from_frame(&buf);
+            if let Ok(s) = std::str::from_utf8(&buf) {
+                let _ = normalize_iso639_lang(s);
+            }
+            let _ = synthesize_aac_asc(
+                (next_u64() as i32) % 32,
+                (next_u64() as i32).wrapping_abs() % 192_000,
+                (next_u64() as i32) % 16,
+            );
+            let _ = rescale_i64(next_u64() as i64, next_u64() as i64, next_u64() as i64);
+        }
+    }
 }
