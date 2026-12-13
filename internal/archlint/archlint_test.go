@@ -277,10 +277,12 @@ func TestNoCLIFfmpegInProductionCode(t *testing.T) {
 }
 
 // TestNoGoMediaIndexBuilderInProductionCode enforces that production Go code
-// never imports the test-only Go container index builder package
-// (internal/kernel/cmaf/cmaftest) or invokes its index builder entry points.
-// Production goby.idx.v2 index building runs exclusively in the resident Rust
-// goby-gpu-helper (kind="build_index").
+// never imports the test-only Go index fixture package
+// (internal/kernel/cmaf/cmaftest) or invokes its serializer entry points, and
+// permanently locks retirement of the duplicate pure-Go MP4/MKV container
+// parsers (cmaftest must contain zero mp4.go/mkv.go parser files and <= 1,200
+// non-test LOC). Production goby.idx.v2 index building runs exclusively in
+// Rust crates/goby-index via goby-cpu-helper (kind="build_index").
 func TestNoGoMediaIndexBuilderInProductionCode(t *testing.T) {
 	root := repoRoot(t)
 	forbiddenImport := modulePath + "/internal/kernel/cmaf/cmaftest"
@@ -288,7 +290,10 @@ func TestNoGoMediaIndexBuilderInProductionCode(t *testing.T) {
 		"IndexMultiAudio(",
 		"MarshalMultiAudioIndex(",
 		"BuildIndexBlob(",
+		"BuildRegisteredIndexBlob(",
 	}
+	const maxCMAFTestNonTestLOC = 1200
+	cmaftestLOC := 0
 	for _, top := range []string{"cmd", "internal"} {
 		base := filepath.Join(root, top)
 		_ = filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
@@ -298,6 +303,16 @@ func TestNoGoMediaIndexBuilderInProductionCode(t *testing.T) {
 			rel, _ := filepath.Rel(root, path)
 			rel = filepath.ToSlash(rel)
 			if strings.HasPrefix(rel, "internal/kernel/cmaf/cmaftest/") {
+				baseName := filepath.Base(rel)
+				if baseName == "mp4.go" || baseName == "mkv.go" {
+					t.Errorf("forbidden duplicate Go container parser %s; container parsing belongs exclusively in Rust crates/goby-index", rel)
+				}
+				data, rerr := os.ReadFile(path)
+				if rerr != nil {
+					t.Errorf("read %s: %v", rel, rerr)
+					return nil
+				}
+				cmaftestLOC += strings.Count(string(data), "\n")
 				return nil
 			}
 			fset := token.NewFileSet()
@@ -309,7 +324,7 @@ func TestNoGoMediaIndexBuilderInProductionCode(t *testing.T) {
 			for _, imp := range file.Imports {
 				impPath := strings.Trim(imp.Path.Value, `"`)
 				if impPath == forbiddenImport || strings.HasPrefix(impPath, forbiddenImport+"/") {
-					t.Errorf("%s imports test-only %s in production code; production goby.idx.v2 index building must run in Rust goby-gpu-helper", rel, impPath)
+					t.Errorf("%s imports test-only %s in production code; production goby.idx.v2 index building must run in Rust goby-cpu-helper", rel, impPath)
 				}
 			}
 			data, rerr := os.ReadFile(path)
@@ -320,11 +335,14 @@ func TestNoGoMediaIndexBuilderInProductionCode(t *testing.T) {
 			src := string(data)
 			for _, tok := range forbiddenCalls {
 				if strings.Contains(src, tok) {
-					t.Errorf("%s calls %s in production code; production goby.idx.v2 index building must run in Rust goby-gpu-helper", rel, tok)
+					t.Errorf("%s calls %s in production code; production goby.idx.v2 index building must run in Rust goby-cpu-helper", rel, tok)
 				}
 			}
 			return nil
 		})
+	}
+	if cmaftestLOC > maxCMAFTestNonTestLOC {
+		t.Errorf("internal/kernel/cmaf/cmaftest non-test LOC = %d, exceeds cap %d; do not reintroduce Go container parsers", cmaftestLOC, maxCMAFTestNonTestLOC)
 	}
 }
 

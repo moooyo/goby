@@ -11,7 +11,9 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
@@ -234,13 +236,14 @@ func TestPG17Wave0Hardening(t *testing.T) {
 		t.Fatalf("expected Favorite=true, Watched=false in PG, got %+v", stAfter)
 	}
 
-	// 6. Catalog PGRepository: case-insensitive BlockedTags SQL fallback & kinds filter before LIMIT.
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO catalog_metadata (item_id, tags)
-		VALUES ($1, ARRAY['NSFW', 'Sci-Fi'])
-		ON CONFLICT (item_id) DO UPDATE SET tags = EXCLUDED.tags
-	`, liveItemID); err != nil {
-		t.Fatalf("upsert catalog_metadata tags: %v", err)
+	// 6. Catalog PGRepository: case-insensitive BlockedTags SQL fallback (via Go tag normalization) & kinds filter before LIMIT.
+	metaRepo := metadata.NewPGRepository(pool)
+	if _, err := metaRepo.Update(ctx, liveItemID, func(existing metadata.StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+		doc := existing.Canonical
+		doc.Tags = []string{"NSFW", "Sci-Fi"}
+		return doc, existing.LockedFields, nil
+	}); err != nil {
+		t.Fatalf("upsert catalog_metadata tags via metadata.PGRepository: %v", err)
 	}
 	var seriesID int64
 	if err := pool.QueryRow(ctx, `

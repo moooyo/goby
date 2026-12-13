@@ -163,7 +163,7 @@ func (r *trackingAssetResolver) InvalidateAll()          {}
 func TestBuildMediaIndexBroadcastsCatalogDeltaToPeerAssetCache(t *testing.T) {
 	ctx := context.Background()
 	mediaDir := t.TempDir()
-	mp4Bytes := buildSyntheticMP4(t)
+	mp4Bytes := buildSyntheticAVMP4()
 	if err := os.WriteFile(filepath.Join(mediaDir, "movie.mp4"), mp4Bytes, 0o644); err != nil {
 		t.Fatalf("write movie.mp4: %v", err)
 	}
@@ -211,8 +211,8 @@ func TestBuildMediaIndexBroadcastsCatalogDeltaToPeerAssetCache(t *testing.T) {
 	cfgA := baseCfg
 	cfgA.NodeID = "node-idx-a"
 	nodeA, err := NewNode(cfgA, Dependencies{
-		Bus:           sharedBus,
-		Blobs:         blobStore,
+		Bus:               sharedBus,
+		Blobs:             blobStore,
 		JobQueue:          jobQ,
 		AssetResolver:     resolverA,
 		MediaIndexBuilder: testGoMediaIndexBuilder{},

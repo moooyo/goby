@@ -19,8 +19,6 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
-	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/mediaframe"
@@ -881,33 +879,30 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 	t.Run("AVSyncAndPTSMonotonicity_AcrossTiersAndRandomSeek", func(t *testing.T) {
 		workDir := t.TempDir()
 
-		// --- Tier 1: Pure-Go CMAF Remux + goby.idx.v1 round-trip ---
+		// --- Tier 1: Real Rust goby-cpu-helper goby.idx.v2 + Pure-Go CMAF Remux ---
 		f, err := os.Open(sdrFixturePath)
 		if err != nil {
 			t.Fatalf("open SDR fixture: %v", err)
 		}
 		defer func() { _ = f.Close() }()
-		fi, err := f.Stat()
-		if err != nil {
-			t.Fatalf("stat SDR fixture: %v", err)
-		}
 
-		origIdx, err := cmaftest.BuildIndex(f, fi.Size(), 0, []int{1})
-		if err != nil {
-			t.Fatalf("cmaftest.BuildIndex: %v", err)
+		_, rtIdx, prebuilt := buildIndexViaRealRustHelper(t, ctx, sdrFixturePath, 0, []int{1})
+		var videoInit, audioInit []byte
+		if prebuilt != nil && len(prebuilt.Video) > 0 {
+			videoInit = prebuilt.Video
+		} else {
+			videoInit, err = rtIdx.BuildVideoInitSegment()
+			if err != nil {
+				t.Fatalf("BuildVideoInitSegment: %v", err)
+			}
 		}
-		idxBlob, err := cmaftest.MarshalMultiAudioIndex(origIdx, fi.ModTime().UnixNano(), cmaftest.IndexEncodeOptions{
-			IncludePrebuiltInits: true,
-		})
-		if err != nil {
-			t.Fatalf("cmaftest.MarshalMultiAudioIndex: %v", err)
-		}
-		rtIdx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(idxBlob, fi.Size())
-		if err != nil {
-			t.Fatalf("cmaf.UnmarshalMultiAudioIndex: %v", err)
-		}
-		if prebuilt == nil || len(prebuilt.Video) == 0 || len(prebuilt.Audios) != 1 || len(prebuilt.Audios[0]) == 0 {
-			t.Fatalf("expected prebuilt video+audio init segments after goby.idx.v1 round-trip, got %+v", prebuilt)
+		if prebuilt != nil && len(prebuilt.Audios) == 1 && len(prebuilt.Audios[0]) > 0 {
+			audioInit = prebuilt.Audios[0]
+		} else {
+			audioInit, err = rtIdx.BuildAudioInitSegment(0)
+			if err != nil {
+				t.Fatalf("BuildAudioInitSegment(0): %v", err)
+			}
 		}
 
 		segs := rtIdx.Segments(4000)
@@ -916,8 +911,8 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		}
 
 		var tier1Vid, tier1Aud bytes.Buffer
-		tier1Vid.Write(prebuilt.Video)
-		tier1Aud.Write(prebuilt.Audios[0])
+		tier1Vid.Write(videoInit)
+		tier1Aud.Write(audioInit)
 		for i, seg := range segs {
 			vSeg, verr := rtIdx.BuildVideoMediaSegment(f, uint32(i+1), seg)
 			if verr != nil {
@@ -1203,31 +1198,19 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 			t.Fatalf("open HDR10 fixture: %v", err)
 		}
 		defer func() { _ = f.Close() }()
-		fi, err := f.Stat()
-		if err != nil {
-			t.Fatalf("stat HDR10 fixture: %v", err)
-		}
 
-		idx, err := cmaftest.BuildIndex(f, fi.Size(), 0, nil)
-		if err != nil {
-			t.Fatalf("cmaftest.BuildIndex(HDR10): %v", err)
-		}
-		if idx.VideoTrack == nil || idx.VideoTrack.ColorInfo == nil {
+		_, rtIdx, prebuilt := buildIndexViaRealRustHelper(t, ctx, hdrSrcPath, 0, nil)
+		if rtIdx.VideoTrack == nil || rtIdx.VideoTrack.ColorInfo == nil {
 			t.Fatalf("expected non-nil VideoTrack.ColorInfo after indexing HDR10 MP4")
 		}
-
-		blobBytes, err := cmaftest.MarshalMultiAudioIndex(idx, fi.ModTime().UnixNano(), cmaftest.IndexEncodeOptions{
-			IncludePrebuiltInits: true,
-		})
-		if err != nil {
-			t.Fatalf("MarshalMultiAudioIndex(HDR10): %v", err)
-		}
-		rtIdx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(blobBytes, fi.Size())
-		if err != nil {
-			t.Fatalf("UnmarshalMultiAudioIndex(HDR10): %v", err)
-		}
-		if prebuilt == nil || len(prebuilt.Video) == 0 {
-			t.Fatal("expected prebuilt HDR10 video init.mp4 from goby.idx.v1")
+		var hdrVideoInit []byte
+		if prebuilt != nil && len(prebuilt.Video) > 0 {
+			hdrVideoInit = prebuilt.Video
+		} else {
+			hdrVideoInit, err = rtIdx.BuildVideoInitSegment()
+			if err != nil {
+				t.Fatalf("BuildVideoInitSegment(HDR10): %v", err)
+			}
 		}
 
 		segs := rtIdx.Segments(4000)
@@ -1241,7 +1224,7 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 
 		hdrRemuxPath := filepath.Join(workDir, "hdr10_remux.mp4")
 		var remuxBuf bytes.Buffer
-		remuxBuf.Write(prebuilt.Video)
+		remuxBuf.Write(hdrVideoInit)
 		remuxBuf.Write(seg0)
 		if err := os.WriteFile(hdrRemuxPath, remuxBuf.Bytes(), 0o600); err != nil {
 			t.Fatalf("write hdr10_remux.mp4: %v", err)

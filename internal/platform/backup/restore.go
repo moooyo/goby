@@ -196,8 +196,8 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, blobStore blob.Store, opts
 		return RestoreResult{}, err
 	}
 
-	// Discard restore-triggered search_outbox entries and reset the pruned floor
-	// watermark; goby-search cold-rebuilds cleanly after sync.seq removal.
+	// Ensure search_outbox is empty and reset the pruned floor watermark;
+	// goby-search cold-rebuilds cleanly after sync.seq removal.
 	if _, err := tx.Exec(ctx, `TRUNCATE TABLE search_outbox RESTART IDENTITY`); err != nil {
 		return RestoreResult{}, fmt.Errorf("restore: clear search_outbox: %w", err)
 	}
@@ -427,14 +427,6 @@ func restoreTablesStagedTx(ctx context.Context, tx pgx.Tx, archivePath string) e
 func restoreOneTableFromReaderTx(ctx context.Context, tx pgx.Tx, table string, r io.Reader) error {
 	if !isAllowedBackupTable(table) {
 		return fmt.Errorf("restore: table %q not in allowlist", table)
-	}
-
-	// catalog_items insert triggers automatically populate library_item_counts;
-	// clear before replaying the exact snapshotted library_item_counts rows.
-	if table == "library_item_counts" {
-		if _, err := tx.Exec(ctx, `DELETE FROM library_item_counts`); err != nil {
-			return fmt.Errorf("restore: clear trigger-populated library_item_counts: %w", err)
-		}
 	}
 
 	ident := pgx.Identifier{table}.Sanitize()

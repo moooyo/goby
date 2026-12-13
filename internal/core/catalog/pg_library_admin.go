@@ -3,8 +3,11 @@ package catalog
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 var (
@@ -67,8 +70,29 @@ func (r *PGRepository) CreateLibraryRecord(ctx context.Context, name, kind, stor
 	if err := r.ensurePool(); err != nil {
 		return LibraryAdminRecord{}, err
 	}
+	txBus := r.getTxEventBus()
+	if txBus == nil {
+		var rec LibraryAdminRecord
+		err := r.pool.QueryRow(ctx, `
+			INSERT INTO libraries (name, kind, storage_uri)
+			VALUES ($1, $2, $3)
+			RETURNING id, name, kind, storage_uri, default_ordering_scheme`,
+			name, kind, storageURI,
+		).Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme)
+		if err != nil {
+			return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
+		}
+		return rec, nil
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return LibraryAdminRecord{}, fmt.Errorf("catalog: begin create library tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var rec LibraryAdminRecord
-	err := r.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO libraries (name, kind, storage_uri)
 		VALUES ($1, $2, $3)
 		RETURNING id, name, kind, storage_uri, default_ordering_scheme`,
@@ -77,43 +101,103 @@ func (r *PGRepository) CreateLibraryRecord(ctx context.Context, name, kind, stor
 	if err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
 	}
-	return rec, nil
-}
-
-// UpdateLibraryRecord updates mutable attributes on an active media library.
-func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64, name, defaultOrderingScheme *string) (LibraryAdminRecord, error) {
-	if err := r.ensurePool(); err != nil {
-		return LibraryAdminRecord{}, err
+	if _, err := pg.PublishOrDeferCatalogDeltaTx(ctx, tx, txBus, map[string]any{"library_id": rec.ID}); err != nil {
+		return LibraryAdminRecord{}, fmt.Errorf("catalog: publish create library delta tx: %w", err)
 	}
-	var rec LibraryAdminRecord
-	err := r.pool.QueryRow(ctx, `
-		UPDATE libraries l
-		SET name = COALESCE($2, l.name),
-		    default_ordering_scheme = COALESCE($3, l.default_ordering_scheme),
-		    updated_at = now()
-		WHERE l.id = $1
-		  AND l.deleted_at IS NULL
-		RETURNING l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
-		          COALESCE((SELECT SUM(lic.item_count) FROM library_item_counts lic WHERE lic.library_id = l.id), 0)::int`,
-		libraryID, name, defaultOrderingScheme,
-	).Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme, &rec.ItemCount)
-	if err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
 	}
 	return rec, nil
 }
 
-// DeleteLibraryRecord deletes a media library by ID.
+// UpdateLibraryRecord updates mutable attributes on an active media library
+// inside a transaction and emits SearchOutboxReindexLibrary (op=4) when
+// default_ordering_scheme changes.
+func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64, name, defaultOrderingScheme *string) (LibraryAdminRecord, error) {
+	if err := r.ensurePool(); err != nil {
+		return LibraryAdminRecord{}, err
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return LibraryAdminRecord{}, fmt.Errorf("catalog: begin update library tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		rec       LibraryAdminRecord
+		oldScheme string
+	)
+	err = tx.QueryRow(ctx, `
+		WITH old AS (
+			SELECT id, default_ordering_scheme
+			FROM libraries
+			WHERE id = $1
+			  AND deleted_at IS NULL
+			FOR UPDATE
+		)
+		UPDATE libraries l
+		SET name = COALESCE($2, l.name),
+		    default_ordering_scheme = COALESCE($3, l.default_ordering_scheme),
+		    updated_at = now()
+		FROM old
+		WHERE l.id = old.id
+		RETURNING l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
+		          old.default_ordering_scheme,
+		          COALESCE((SELECT SUM(lic.item_count) FROM library_item_counts lic WHERE lic.library_id = l.id), 0)::int`,
+		libraryID, name, defaultOrderingScheme,
+	).Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme, &oldScheme, &rec.ItemCount)
+	if err != nil {
+		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
+	}
+	if oldScheme != rec.DefaultOrderingScheme {
+		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxReindexLibrary, rec.ID, nil); err != nil {
+			return LibraryAdminRecord{}, fmt.Errorf("catalog: record library reindex outbox: %w", err)
+		}
+	}
+	if txBus := r.getTxEventBus(); txBus != nil {
+		if _, err := pg.PublishOrDeferCatalogDeltaTx(ctx, tx, txBus, map[string]any{"library_id": rec.ID}); err != nil {
+			return LibraryAdminRecord{}, fmt.Errorf("catalog: publish update library delta tx: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
+	}
+	return rec, nil
+}
+
+// DeleteLibraryRecord deletes a media library by ID inside a transaction and
+// emits SearchOutboxDeleteLibrary (op=3) so Tantivy evicts all documents in the
+// deleted library.
 func (r *PGRepository) DeleteLibraryRecord(ctx context.Context, libraryID int64) error {
 	if err := r.ensurePool(); err != nil {
 		return err
 	}
-	tag, err := r.pool.Exec(ctx, `DELETE FROM libraries WHERE id = $1`, libraryID)
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("catalog: begin delete library tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `DELETE FROM libraries WHERE id = $1`, libraryID)
 	if err != nil {
 		return mapLibraryAdminPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrLibraryNotFound
+	}
+	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxDeleteLibrary, libraryID, nil); err != nil {
+		return fmt.Errorf("catalog: record library delete outbox: %w", err)
+	}
+	if txBus := r.getTxEventBus(); txBus != nil {
+		if _, err := pg.PublishOrDeferCatalogDeltaTx(ctx, tx, txBus, map[string]any{
+			"library_id": libraryID,
+			"deleted":    true,
+		}); err != nil {
+			return fmt.Errorf("catalog: publish delete library delta tx: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return mapLibraryAdminPGError(err)
 	}
 	return nil
 }

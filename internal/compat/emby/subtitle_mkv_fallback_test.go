@@ -13,6 +13,7 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -39,11 +40,7 @@ func (testGoMediaIndexBuilder) BuildMediaIndex(
 	defer func() { _ = ra.Close() }()
 
 	opts := cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true}
-	blob, err := cmaftest.BuildIndexBlob(ra, size, videoIdx, audioIdxs, sourceMtimeNS, opts)
-	if err != nil && len(audioIdxs) > 0 {
-		blob, err = cmaftest.BuildIndexBlob(ra, size, videoIdx, nil, sourceMtimeNS, opts)
-	}
-	return blob, err
+	return cmaftest.BuildRegisteredIndexBlob(ra, size, videoIdx, audioIdxs, sourceMtimeNS, opts)
 }
 
 func buildMinimalSubtitleMKV(t *testing.T) []byte {
@@ -126,7 +123,45 @@ func buildMinimalSubtitleMKV(t *testing.T) []byte {
 	cl := el(0x1F43B675, cBody)
 	cPos := uint64(len(info) + len(tracks))
 	cues := el(0x1C53BB6B, el(0xBB, append(uEl(0xB3, 0), el(0xB7, append(uEl(0xF7, 1), uEl(0xF1, cPos)...))...)))
-	return append(el(0x1A45DFA3, el(0x4282, []byte("matroska"))), el(0x18538067, bytes.Join([][]byte{info, tracks, cl, cues}, nil))...)
+	ebmlHdr := el(0x1A45DFA3, el(0x4282, []byte("matroska")))
+	segBody := bytes.Join([][]byte{info, tracks, cl, cues}, nil)
+	segElem := el(0x18538067, segBody)
+	mkvBytes := append(ebmlHdr, segElem...)
+	segDataOff := int64(len(mkvBytes) - len(segBody))
+	cueEntries := []cmaftest.MKVCueEntry{{CueTime: 0, TimeMS: 0, ClusterOffset: segDataOff + int64(cPos)}}
+	vCfg := cmaf.TrackConfig{
+		TrackID:       1,
+		Codec:         cmaf.CodecH264,
+		Timescale:     1000,
+		Duration:      4000,
+		Language:      "und",
+		Width:         1280,
+		Height:        720,
+		CodecConfig:   avcc,
+		NALLengthSize: 4,
+	}
+	built := &cmaftest.BuiltIndex{
+		Container:     "mkv",
+		DurationMS:    4000,
+		VideoTrack:    &vCfg,
+		VideoTrackIdx: 0,
+		SubtitleTracks: []cmaf.SubtitleTrack{
+			{ContainerTrackIndex: 1, TrackNumber: 2, CodecID: "S_TEXT/UTF8", Language: "eng"},
+			{ContainerTrackIndex: 2, TrackNumber: 3, CodecID: "S_TEXT/ASS", Language: "zho", CodecPrivate: assHdr},
+		},
+		Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cueEntries),
+		MKV: &cmaftest.MKVIndexData{
+			FileSize:       int64(len(mkvBytes)),
+			SegDataOffset:  segDataOff,
+			SegEndOffset:   int64(len(mkvBytes)),
+			TimestampScale: 1_000_000,
+			Video:          &cmaftest.MKVTrackInfo{TrackNumber: 1, DefaultDurNs: 1_000_000_000},
+			RawHeader:      cmaftest.BuildMKVRawHeader(ebmlHdr, info, tracks),
+			Cues:           cueEntries,
+		},
+	}
+	cmaftest.RegisterFixture(mkvBytes, built)
+	return mkvBytes
 }
 
 type singleMKVAssetResolver struct {

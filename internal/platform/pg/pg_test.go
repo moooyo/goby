@@ -26,7 +26,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 	}
 	sql := baseline.SQL
 
-	// Verify clean-room and Wave 1 retired-artifact invariants.
+	// Verify clean-room and Wave 1/Wave 2 retired-artifact invariants.
 	for _, forbidden := range []string{
 		"ticks", "EnableAllFolders", "is_hidden", "notification_journal_state",
 		"auth_epoch", "catalog_epoch", "UNLOGGED",
@@ -35,6 +35,7 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"catalog_item_search_tokens", "catalog_item_cjk_bigrams",
 		"catalog_item_genres", "library_genre_counts",
 		"goby_user_container_state_ins", "user_item_state_resume_v2_idx",
+		"CREATE TRIGGER", "CREATE OR REPLACE FUNCTION", "CREATE FUNCTION",
 	} {
 		if strings.Contains(sql, forbidden) {
 			t.Errorf("baseline schema contains forbidden legacy or retired token %q", forbidden)
@@ -120,24 +121,10 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"CREATE INDEX IF NOT EXISTS audit_logs_created_idx",
 		"CREATE INDEX IF NOT EXISTS audit_logs_actor_created_idx",
 		"CREATE OR REPLACE VIEW v_version_playable_summary AS",
-		"CREATE TRIGGER catalog_metadata_normalize_tags_trg",
-		"CREATE TRIGGER users_normalize_blocked_tags_trg",
-		"CREATE TRIGGER catalog_items_lib_counts_ins_trg",
-		"CREATE TRIGGER catalog_items_lib_counts_del_trg",
-		"CREATE TRIGGER catalog_items_lib_counts_upd_trg",
+		"item_ids   BIGINT[] NOT NULL DEFAULT '{}'",
 		"CREATE INDEX IF NOT EXISTS search_outbox_created_at_idx",
 		"CREATE INDEX IF NOT EXISTS search_outbox_txid_seq_idx",
-		"CREATE TRIGGER catalog_items_search_outbox_ins_trg",
-		"CREATE TRIGGER catalog_items_search_outbox_upd_trg",
-		"CREATE TRIGGER catalog_items_search_outbox_del_trg",
-		"CREATE TRIGGER catalog_metadata_search_outbox_ins_trg",
-		"CREATE TRIGGER media_versions_search_outbox_upd_trg",
-		"CREATE TRIGGER media_assets_search_outbox_upd_trg",
-		"CREATE TRIGGER media_streams_search_outbox_ins_trg",
-		"CREATE TRIGGER item_entities_search_outbox_ins_trg",
-		"CREATE TRIGGER entities_search_outbox_upd_trg",
-		"CREATE TRIGGER libraries_search_outbox_del_trg",
-		"CREATE TRIGGER libraries_search_outbox_upd_trg",
+		"CREATE TABLE IF NOT EXISTS search_outbox_state",
 	} {
 		if !strings.Contains(sql, mustContain) {
 			t.Errorf("baseline schema missing required clause %q", mustContain)

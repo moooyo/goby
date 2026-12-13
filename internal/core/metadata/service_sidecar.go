@@ -272,16 +272,10 @@ func (s *Service) ImportSidecarWithHints(
 		}
 	}
 
-	stored, err := s.repo.Update(ctx, itemID, func(latest StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, "sidecar", func(latest StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
 		merged := metacodec.ApplyWithLocks(latest.Canonical, incoming, latest.LockedFields)
 		return merged, latest.LockedFields, nil
 	})
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-
-	s.publishDelta(ctx, stored, "sidecar")
-	return stored, nil
 }
 
 // UpdateManual applies an administrator's manual metadata edit and appends
@@ -310,7 +304,7 @@ func (s *Service) UpdateManual(
 		toLock = editedFieldsFromPatch(patch)
 	}
 
-	stored, err := s.repo.Update(ctx, itemID, func(existing StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, "manual_update", func(existing StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
 		// Admin edits intentionally override existing locks.
 		merged := metacodec.ApplyWithLocks(existing.Canonical, patch, nil)
 
@@ -319,12 +313,6 @@ func (s *Service) UpdateManual(
 		combinedLocks = append(combinedLocks, toLock...)
 		return merged, combinedLocks, nil
 	})
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-
-	s.publishDelta(ctx, stored, "manual_update")
-	return stored, nil
 }
 
 // UnlockFields removes the specified fields from itemID's locked_fields list
@@ -347,7 +335,7 @@ func (s *Service) UnlockFields(ctx context.Context, itemID int64, fields []strin
 		}
 	}
 
-	stored, err := s.repo.Update(ctx, itemID, func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, "unlock", func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
 		if !exists {
 			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}
@@ -359,12 +347,6 @@ func (s *Service) UnlockFields(ctx context.Context, itemID int64, fields []strin
 		}
 		return existing.Canonical, remaining, nil
 	})
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-
-	s.publishDelta(ctx, stored, "unlock")
-	return stored, nil
 }
 
 // UnlockAllFields clears all locked_fields for itemID so future imports,
@@ -380,16 +362,10 @@ func (s *Service) UnlockAllFields(ctx context.Context, itemID int64) (StoredMeta
 		return StoredMetadata{}, err
 	}
 
-	stored, err := s.repo.Update(ctx, itemID, func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, "unlock", func(existing StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
 		if !exists {
 			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}
 		return existing.Canonical, nil, nil
 	})
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-
-	s.publishDelta(ctx, stored, "unlock")
-	return stored, nil
 }

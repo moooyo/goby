@@ -14,7 +14,7 @@ import (
 func BenchmarkMKVClusterCacheRemuxAndRawWindow(b *testing.B) {
 	// Build a realistic high-bitrate MKV cluster (~2 MiB per cluster) to measure
 	// cluster-cache read allocations and CPU during Tier 1 remux & Demux-at-Edge.
-	mkvBytes := buildLargePayloadMultiTrackMKV(b, 4, 512<<10)
+	mkvBytes, built := buildLargePayloadMultiTrackMKV(b, 4, 512<<10)
 	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
 		"movies/4k-remux.mkv": mkvBytes,
 	})
@@ -23,9 +23,9 @@ func BenchmarkMKVClusterCacheRemuxAndRawWindow(b *testing.B) {
 	}
 	defer func() { _ = memStore.Close() }()
 
-	idx, err := cmaftest.IndexMultiAudio(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, []int{1})
+	idx, err := cmaftest.UnmarshalBuiltIndex(built)
 	if err != nil {
-		b.Fatalf("IndexMultiAudio: %v", err)
+		b.Fatalf("UnmarshalBuiltIndex: %v", err)
 	}
 	segs := idx.Segments(4000)
 	if len(segs) == 0 {
@@ -72,7 +72,7 @@ func BenchmarkMKVClusterCacheRemuxAndRawWindow(b *testing.B) {
 	})
 }
 
-func buildLargePayloadMultiTrackMKV(b *testing.B, numClusters, videoFrameBytes int) []byte {
+func buildLargePayloadMultiTrackMKV(b *testing.B, numClusters, videoFrameBytes int) ([]byte, *cmaftest.BuiltIndex) {
 	b.Helper()
 	ebmlElem := func(id uint32, payload []byte) []byte {
 		return testEBMLElem(id, payload)
@@ -121,6 +121,7 @@ func buildLargePayloadMultiTrackMKV(b *testing.B, numClusters, videoFrameBytes i
 
 	var clusters [][]byte
 	var cuePoints [][]byte
+	var cuePos []uint64
 	clusterOff := uint64(len(infoEl) + len(tracksEl))
 	for c := 0; c < numClusters; c++ {
 		ts := uint64(c * 4000)
@@ -132,8 +133,9 @@ func buildLargePayloadMultiTrackMKV(b *testing.B, numClusters, videoFrameBytes i
 		}
 		cl := ebmlElem(0x1F43B675, body)
 		clusters = append(clusters, cl)
-		cuePos := ebmlElem(0xB7, append(ebmlUint(0xF7, 1), ebmlUint(0xF1, clusterOff)...))
-		cuePoints = append(cuePoints, ebmlElem(0xBB, append(ebmlUint(0xB3, ts), cuePos...)))
+		cuePos = append(cuePos, clusterOff)
+		cuePosEl := ebmlElem(0xB7, append(ebmlUint(0xF7, 1), ebmlUint(0xF1, clusterOff)...))
+		cuePoints = append(cuePoints, ebmlElem(0xBB, append(ebmlUint(0xB3, ts), cuePosEl...)))
 		clusterOff += uint64(len(cl))
 	}
 	cuesEl := ebmlElem(0x1C53BB6B, bytes.Join(cuePoints, nil))
@@ -143,5 +145,62 @@ func buildLargePayloadMultiTrackMKV(b *testing.B, numClusters, videoFrameBytes i
 	parts := [][]byte{hdr, segHdr, infoEl, tracksEl}
 	parts = append(parts, clusters...)
 	parts = append(parts, cuesEl)
-	return bytes.Join(parts, nil)
+	mkvBytes := bytes.Join(parts, nil)
+	segDataOff := int64(len(hdr) + len(segHdr))
+	cues := make([]cmaftest.MKVCueEntry, numClusters)
+	for c := 0; c < numClusters; c++ {
+		ts := int64(c * 4000)
+		cues[c] = cmaftest.MKVCueEntry{
+			CueTime:       ts,
+			TimeMS:        ts,
+			ClusterOffset: segDataOff + int64(cuePos[c]),
+		}
+	}
+	vCfg := cmaf.TrackConfig{
+		TrackID:       1,
+		Codec:         cmaf.CodecH264,
+		Timescale:     1000,
+		Duration:      uint64(numClusters * 4000),
+		Language:      "und",
+		Width:         3840,
+		Height:        2160,
+		CodecConfig:   avcc,
+		NALLengthSize: 4,
+	}
+	built := &cmaftest.BuiltIndex{
+		Container:     "mkv",
+		DurationMS:    int64(numClusters * 4000),
+		VideoTrack:    &vCfg,
+		VideoTrackIdx: 0,
+		AudioTracks: []cmaf.MultiAudioTrack{
+			{
+				ContainerTrackIndex: 1,
+				TrackNumber:         2,
+				CodecID:             "A_AAC",
+				CMAFMuxable:         true,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecAAC,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    2,
+					SampleSize:  16,
+					Language:    "und",
+					CodecConfig: []byte{0x11, 0x90},
+				},
+			},
+		},
+		Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cues),
+		MKV: &cmaftest.MKVIndexData{
+			FileSize:       int64(len(mkvBytes)),
+			SegDataOffset:  segDataOff,
+			SegEndOffset:   int64(len(mkvBytes)),
+			TimestampScale: 1_000_000,
+			Video:          &cmaftest.MKVTrackInfo{TrackNumber: 1, DefaultDurNs: 1_000_000_000},
+			Audios:         []*cmaftest.MKVTrackInfo{{TrackNumber: 2, DefaultDurNs: 21_333_333}},
+			RawHeader:      cmaftest.BuildMKVRawHeader(hdr, infoEl, tracksEl),
+			Cues:           cues,
+		},
+	}
+	return mkvBytes, built
 }

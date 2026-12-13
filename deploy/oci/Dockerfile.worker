@@ -35,7 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY cmd/goby-gpu-helper ./cmd/goby-gpu-helper
 RUN mkdir -p /out \
     && cd cmd/goby-gpu-helper \
-    && cargo build --release --locked \
+    && cargo build --release --locked --bin goby-gpu-helper \
     && cp target/release/goby-gpu-helper /out/goby-gpu-helper
 
 FROM debian:trixie-slim AS runtime-slim

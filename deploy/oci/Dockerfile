@@ -66,8 +66,10 @@ COPY cmd/goby-gpu-helper ./cmd/goby-gpu-helper
 COPY cmd/goby-search ./cmd/goby-search
 RUN mkdir -p /out \
     && (cd cmd/goby-gpu-helper \
-        && cargo build --release --locked \
-        && cp target/release/goby-gpu-helper /out/goby-gpu-helper) \
+        && cargo build --release --locked --bin goby-gpu-helper --bin goby-cpu-helper --bin goby-font-helper \
+        && cp target/release/goby-gpu-helper /out/goby-gpu-helper \
+        && cp target/release/goby-cpu-helper /out/goby-cpu-helper \
+        && cp target/release/goby-font-helper /out/goby-font-helper) \
     && (cd cmd/goby-search \
         && cargo build --release --locked \
         && cp target/release/goby-search /out/goby-search)
@@ -89,6 +91,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R 10001:10001 /var/lib/goby /var/cache/goby
 COPY --from=builder /out/goby /usr/local/bin/goby
 COPY --from=helper-builder /out/goby-gpu-helper /usr/local/bin/goby-gpu-helper
+COPY --from=helper-builder /out/goby-cpu-helper /usr/local/bin/goby-cpu-helper
+COPY --from=helper-builder /out/goby-font-helper /usr/local/bin/goby-font-helper
 COPY --from=helper-builder /out/goby-search /usr/local/bin/goby-search
 ENV XDG_CACHE_HOME=/tmp
 USER 10001:10001

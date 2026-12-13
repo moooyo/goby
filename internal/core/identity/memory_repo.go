@@ -6,6 +6,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 // MemoryRepository is a thread-safe in-memory Repository implementation intended
@@ -56,9 +58,7 @@ func (r *MemoryRepository) CreateUser(_ context.Context, user User) (User, error
 	if u.AuthGen <= 0 {
 		u.AuthGen = 1
 	}
-	if u.BlockedTags == nil {
-		u.BlockedTags = []string{}
-	}
+	u.BlockedTags = pg.NormalizeLowerTags(u.BlockedTags)
 	if u.AllowedLibraries == nil {
 		u.AllowedLibraries = []int64{}
 	}
@@ -127,6 +127,7 @@ func (r *MemoryRepository) UpdateUserPolicy(_ context.Context, userID int64, upd
 	}
 	u = u.Clone()
 	applyPolicyUpdate(&u, update)
+	u.BlockedTags = pg.NormalizeLowerTags(u.BlockedTags)
 	u.PolicyVersion++
 	u.AuthGen++
 	u.UpdatedAt = now.UTC()

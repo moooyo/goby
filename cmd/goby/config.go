@@ -70,6 +70,8 @@ type Config struct {
 	HWBackend              string
 	HWDevice               string
 	HelperBin              string
+	CPUHelperBin           string
+	FontHelperBin          string
 	HelperArgs             []string
 	WarmPoolSize           int
 	MaxPoolSlots           int
@@ -285,6 +287,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		HWBackend:              p.lower("GOBY_HW_BACKEND", ""),
 		HWDevice:               p.str("GOBY_HW_DEVICE", ""),
 		HelperBin:              p.str("GOBY_HELPER_BIN", ""),
+		CPUHelperBin:           p.str("GOBY_CPU_HELPER_BIN", ""),
+		FontHelperBin:          p.str("GOBY_FONT_HELPER_BIN", ""),
 		WarmPoolSize:           p.posInt("GOBY_WARM_POOL_SIZE", 0),
 		MaxPoolSlots:           p.intRange("GOBY_MAX_POOL_SLOTS", 0, 1, 4096),
 		QueueTimeout:           p.durationMaxSec("GOBY_QUEUE_TIMEOUT", 60),
@@ -406,6 +410,8 @@ func (c Config) Validate() error {
 		{"GOBY_WORKER_KEYS_FILE", c.WorkerKeysFile},
 		{"GOBY_HW_DEVICE", c.HWDevice},
 		{"GOBY_HELPER_BIN", c.HelperBin},
+		{"GOBY_CPU_HELPER_BIN", c.CPUHelperBin},
+		{"GOBY_FONT_HELPER_BIN", c.FontHelperBin},
 		{"GOBY_GPU_CACHE_DIR", c.GPUCacheDir},
 		{"GOBY_INTERNAL_LISTEN_ADDR", c.InternalListenAddr},
 		{"GOBY_METRICS_TOKEN", c.MetricsToken},

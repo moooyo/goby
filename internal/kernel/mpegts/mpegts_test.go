@@ -2,9 +2,11 @@ package mpegts
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -12,10 +14,13 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
 )
 
 func makeTestAVCC(nalLenSize int) []byte {
@@ -39,7 +44,7 @@ func makeTestHVCC() []byte {
 	pps := []byte{0x44, 0x01, 0xC1, 0x73, 0xD1, 0x89}
 
 	out := make([]byte, 23)
-	out[0] = 0x01 // configurationVersion
+	out[0] = 0x01  // configurationVersion
 	out[21] = 0xFF // lengthSizeMinusOne = 3 -> 4-byte NAL length
 	out[22] = 0x03 // 3 arrays (VPS, SPS, PPS)
 
@@ -693,7 +698,7 @@ func TestDTSInterleavingAnd33BitWraparound(t *testing.T) {
 	var ptsVals []uint64
 	for off := 0; off < len(wrapTS); off += PacketSize {
 		pkt := wrapTS[off : off+PacketSize]
-		if (pkt[1]&0x40) == 0 {
+		if (pkt[1] & 0x40) == 0 {
 			continue
 		}
 		pid := uint16(pkt[1]&0x1F)<<8 | uint16(pkt[2])
@@ -711,12 +716,152 @@ func TestDTSInterleavingAnd33BitWraparound(t *testing.T) {
 	}
 }
 
+func resolveTestCPUHelperBin() string {
+	if p := strings.TrimSpace(os.Getenv("GOBY_CPU_HELPER_BIN")); p != "" {
+		return p
+	}
+	if primary := strings.TrimSpace(os.Getenv("GOBY_HELPER_BIN")); primary != "" {
+		sibling := filepath.Join(filepath.Dir(primary), "goby-cpu-helper")
+		if info, err := os.Stat(sibling); err == nil && !info.IsDir() {
+			return sibling
+		}
+		return primary
+	}
+	if p, err := exec.LookPath("goby-cpu-helper"); err == nil {
+		return p
+	}
+	return ""
+}
+
+func indexMP4ViaRustHelper(t *testing.T, pool *gpupool.Pool, f *os.File, size, mtimeNS int64, videoIdx int, audioIdxs []int) *cmaf.MultiAudioIndex {
+	t.Helper()
+	spec := struct {
+		JobID             string `json:"job_id"`
+		SourceMtimeNS     int64  `json:"source_mtime_ns"`
+		VideoTrackIdx     int    `json:"video_track_idx"`
+		AudioTrackIdxs    []int  `json:"audio_track_idxs,omitempty"`
+		FallbackAutoAudio bool   `json:"fallback_auto_audio,omitempty"`
+	}{
+		JobID:             "mpegts-test-idx",
+		SourceMtimeNS:     mtimeNS,
+		VideoTrackIdx:     videoIdx,
+		AudioTrackIdxs:    audioIdxs,
+		FallbackAutoAudio: len(audioIdxs) > 0,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var blob []byte
+	if _, err := pool.RunJobWithFDs(
+		ctx,
+		helperwire.JobKindBuildIndex,
+		spec,
+		f,
+		nil,
+		true,
+		func(r io.Reader) (bool, error) {
+			data, rerr := io.ReadAll(io.LimitReader(r, cmaf.MaxIndexMemoryBytes+1))
+			if rerr != nil {
+				return false, rerr
+			}
+			blob = data
+			return false, nil
+		},
+	); err != nil {
+		t.Fatalf("Rust build_index: %v", err)
+	}
+	idx, _, err := cmaf.UnmarshalMultiAudioIndex(blob, size)
+	if err != nil {
+		t.Fatalf("UnmarshalMultiAudioIndex: %v", err)
+	}
+	return idx
+}
+
+func TestBuildSegmentFromSyntheticCMAFIndex(t *testing.T) {
+	vSamples := [][]byte{
+		append(binary.BigEndian.AppendUint32(nil, 4), 0x65, 0x01, 0x02, 0x03),
+		append(binary.BigEndian.AppendUint32(nil, 4), 0x41, 0x04, 0x05, 0x06),
+		append(binary.BigEndian.AppendUint32(nil, 4), 0x65, 0x07, 0x08, 0x09),
+		append(binary.BigEndian.AppendUint32(nil, 4), 0x41, 0x0A, 0x0B, 0x0C),
+	}
+	aSamples := [][]byte{
+		{0x21, 0x10, 0x01, 0xAA},
+		{0x21, 0x10, 0x02, 0xBB},
+		{0x21, 0x10, 0x03, 0xCC},
+		{0x21, 0x10, 0x04, 0xDD},
+	}
+	mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+		MovieTimescale: 1000,
+		MovieDuration:  4000,
+		Video: &cmaftest.SyntheticMP4TrackSpec{
+			ContainerTrackIndex: 0,
+			Config: cmaf.TrackConfig{
+				TrackID:       1,
+				Codec:         cmaf.CodecH264,
+				Timescale:     90000,
+				Width:         1280,
+				Height:        720,
+				CodecConfig:   makeTestAVCC(4),
+				NALLengthSize: 4,
+			},
+			Samples: vSamples,
+			STTS:    []cmaftest.MP4STTSEntry{{Count: 4, Delta: 90000}},
+			STSS:    []uint32{1, 3},
+		},
+		Audios: []cmaftest.SyntheticMP4TrackSpec{
+			{
+				ContainerTrackIndex: 1,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecAAC,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    2,
+					SampleSize:  16,
+					CodecConfig: []byte{0x11, 0x90},
+				},
+				Samples: aSamples,
+				STTS:    []cmaftest.MP4STTSEntry{{Count: 4, Delta: 48000}},
+			},
+		},
+	})
+	idx, err := cmaftest.UnmarshalBuiltIndex(built)
+	if err != nil {
+		t.Fatalf("UnmarshalBuiltIndex: %v", err)
+	}
+	r := bytes.NewReader(mp4Bytes)
+	segs := idx.Segments(2000)
+	if len(segs) != 2 {
+		t.Fatalf("expected 2 segments, got %d", len(segs))
+	}
+	for i, seg := range segs {
+		vTrack, err := idx.ReadVideoSegment(r, seg)
+		if err != nil {
+			t.Fatalf("ReadVideoSegment(%d): %v", i, err)
+		}
+		aTrack, err := idx.ReadAudioSegment(r, 0, seg)
+		if err != nil {
+			t.Fatalf("ReadAudioSegment(%d): %v", i, err)
+		}
+		tsBytes, err := BuildSegment(idx.VideoTrack, &vTrack, &idx.AudioTracks[0].Config, &aTrack)
+		if err != nil {
+			t.Fatalf("BuildSegment(%d): %v", i, err)
+		}
+		if len(tsBytes) == 0 || len(tsBytes)%PacketSize != 0 {
+			t.Fatalf("seg %d invalid TS length: %d", i, len(tsBytes))
+		}
+	}
+}
+
 // TestFFmpegFFprobeValidation synthesizes real H.264+AAC (with B-frames) and
-// HEVC+AC-3 MP4 fixtures via ffmpeg, indexes them with cmaftest.IndexMultiAudio,
-// muxes initial and middle seek segments with BuildSegment, and validates every
-// segment with ffprobe (stream detection, timestamps, A/V sync < 25ms) and
-// ffmpeg full decode (zero errors/warnings).
+// HEVC+AC-3 MP4 fixtures via ffmpeg, indexes them with the real Rust
+// goby-cpu-helper (build_index), muxes initial and middle seek segments with
+// BuildSegment, and validates every segment with ffprobe (stream detection,
+// timestamps, A/V sync < 25ms) and ffmpeg full decode (zero errors/warnings).
 func TestFFmpegFFprobeValidation(t *testing.T) {
+	helperBin := resolveTestCPUHelperBin()
+	if helperBin == "" {
+		t.Skip("goby-cpu-helper not found (set GOBY_CPU_HELPER_BIN/GOBY_HELPER_BIN or put on PATH); skipping real bitstream validation")
+	}
 	ffmpegPath, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		t.Skip("ffmpeg not found in PATH; skipping real bitstream validation")
@@ -725,6 +870,25 @@ func TestFFmpegFFprobeValidation(t *testing.T) {
 	if err != nil {
 		t.Skip("ffprobe not found in PATH; skipping real bitstream validation")
 	}
+
+	pool := gpupool.New(gpupool.Config{
+		HelperBin:      helperBin,
+		Lane:           helperwire.LaneBackground,
+		PoolSize:       1,
+		StartupTimeout: 10 * time.Second,
+		CancelTimeout:  3 * time.Second,
+		CacheDir:       t.TempDir(),
+	})
+	startCtx, startCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer startCancel()
+	if err := pool.Start(startCtx); err != nil {
+		t.Fatalf("pool.Start(%s): %v", helperBin, err)
+	}
+	t.Cleanup(func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		_ = pool.Close(closeCtx)
+	})
 
 	tmpDir := t.TempDir()
 
@@ -793,10 +957,7 @@ func TestFFmpegFFprobeValidation(t *testing.T) {
 				t.Fatalf("stat mp4: %v", err)
 			}
 
-			idx, err := cmaftest.IndexMultiAudio(f, st.Size(), 0, []int{1})
-			if err != nil {
-				t.Fatalf("IndexMultiAudio: %v", err)
-			}
+			idx := indexMP4ViaRustHelper(t, pool, f, st.Size(), st.ModTime().UnixNano(), 0, []int{1})
 			segs := idx.Segments(2000)
 			if len(segs) < 2 {
 				t.Fatalf("expected at least 2 segments, got %d", len(segs))

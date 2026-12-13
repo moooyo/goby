@@ -18,13 +18,9 @@ import (
 
 func TestPrecomputedIndexBlobColdStartZeroStorageReads(t *testing.T) {
 	ctx := context.Background()
-	mp4Bytes := buildSyntheticAVMP4()
+	mp4Bytes, origIdx := buildSyntheticAVMP4Fixture()
 
 	// Precompute goby.idx.v2 with embedded prebuilt init.mp4 segments.
-	origIdx, err := cmaftest.BuildIndex(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
-	if err != nil {
-		t.Fatalf("BuildIndex: %v", err)
-	}
 	wantVInit, err := origIdx.BuildVideoInitSegment()
 	if err != nil {
 		t.Fatalf("BuildVideoInitSegment: %v", err)

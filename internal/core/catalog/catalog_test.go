@@ -1996,8 +1996,8 @@ func TestSearchSyncerCompositeCursorOutOfOrderTxIDAndPersistence(t *testing.T) {
 			11: {ItemID: 11, LibraryID: 1, Kind: "movie", Title: "TxB Film"},
 		},
 		outbox: []SearchOutboxEntry{
-			{TxID: 100, Seq: 49, Op: SearchOutboxOpUpsertItem, ItemID: 11, LibraryID: 1},
-			{TxID: 99, Seq: 50, Op: SearchOutboxOpUpsertItem, ItemID: 10, LibraryID: 1},
+			{TxID: 100, Seq: 49, Op: SearchOutboxOpUpsertItem, ItemIDs: []int64{11}, LibraryID: 1},
+			{TxID: 99, Seq: 50, Op: SearchOutboxOpUpsertItem, ItemIDs: []int64{10}, LibraryID: 1},
 		},
 		activeLibs: []int64{1},
 	}
@@ -2152,7 +2152,7 @@ func TestSearchSyncerOutboxFloorTriggersRebuildOnlyWhenBehind(t *testing.T) {
 	baseStore.mu.Lock()
 	baseStore.docsByID[3] = search.Document{ItemID: 3, LibraryID: 1, Kind: "movie", Title: "Gamma"}
 	baseStore.outbox = []SearchOutboxEntry{
-		{TxID: 105, Seq: 55, Op: SearchOutboxOpUpsertItem, ItemID: 3, LibraryID: 1},
+		{TxID: 105, Seq: 55, Op: SearchOutboxOpUpsertItem, ItemIDs: []int64{3}, LibraryID: 1},
 	}
 	baseStore.mu.Unlock()
 	eng.mu.Lock()
@@ -2261,7 +2261,7 @@ func TestSearchSyncerOutboxFloorTriggersRebuildOnlyWhenBehind(t *testing.T) {
 	}
 
 	// Verify searchDocFromJoinsSQL traverses playable_segments for video codecs/height,
-	// and baseline SQL defines search_outbox_state + playable_segments triggers.
+	// and baseline SQL defines search_outbox_state + array-coalesced item_ids with zero triggers.
 	if !strings.Contains(searchDocFromJoinsSQL, "JOIN playable_segments ps ON ps.version_id = mv.id") {
 		t.Fatalf("searchDocFromJoinsSQL missing playable_segments video join:\n%s", searchDocFromJoinsSQL)
 	}
@@ -2272,15 +2272,63 @@ func TestSearchSyncerOutboxFloorTriggersRebuildOnlyWhenBehind(t *testing.T) {
 	migSQL := string(migBytes)
 	for _, must := range []string{
 		"CREATE TABLE IF NOT EXISTS search_outbox_state",
-		"playable_segments_search_outbox_ins_trg",
-		"playable_segments_search_outbox_upd_trg",
-		"playable_segments_search_outbox_del_trg",
-		"JOIN playable_segments ps ON ps.asset_id = n.id",
-		"SELECT ps.version_id FROM playable_segments ps WHERE ps.asset_id = ma.id",
+		"item_ids   BIGINT[] NOT NULL DEFAULT '{}'",
 	} {
 		if !strings.Contains(migSQL, must) {
 			t.Errorf("0001_baseline.sql missing expected clause %q", must)
 		}
+	}
+	if strings.Contains(migSQL, "CREATE TRIGGER") {
+		t.Errorf("0001_baseline.sql must not contain any CREATE TRIGGER statements")
+	}
+}
+
+func TestSearchSyncerCoalescedArrayItemIDsExpansion(t *testing.T) {
+	ctx := context.Background()
+	eng := &stubSearchEngine{indexDir: t.TempDir(), docCount: 1}
+	store := &stubSearchStore{
+		watermark: SearchOutboxCursor{TxID: 10, Seq: 1},
+		xmin:      20,
+		docsByID: map[int64]search.Document{
+			1: {ItemID: 1, LibraryID: 1, Kind: "movie", Title: "One"},
+			2: {ItemID: 2, LibraryID: 1, Kind: "movie", Title: "Two"},
+			4: {ItemID: 4, LibraryID: 2, Kind: "movie", Title: "Four"},
+		},
+		outbox: []SearchOutboxEntry{
+			// Coalesced upsert of items [1, 2, 3] (3 is missing from PG -> must be deleted).
+			{TxID: 11, Seq: 2, Op: SearchOutboxOpUpsertItem, ItemIDs: []int64{1, 2, 3}, LibraryID: 1},
+			// Later coalesced delete overrides item 2 and deletes item 5.
+			{TxID: 12, Seq: 3, Op: SearchOutboxOpDeleteItem, ItemIDs: []int64{2, 5}, LibraryID: 1},
+			// Coalesced upsert for item 4 in library 2.
+			{TxID: 13, Seq: 4, Op: SearchOutboxOpUpsertItem, ItemIDs: []int64{4}, LibraryID: 2},
+		},
+		activeLibs: []int64{1, 2},
+	}
+
+	syncer := NewSearchSyncer(store, eng, nil, SearchSyncerConfig{})
+	syncer.mu.Lock()
+	syncer.lastCursor = SearchOutboxCursor{TxID: 10, Seq: 1}
+	syncer.initialized = true
+	syncer.mu.Unlock()
+
+	applied, err := syncer.CatchUp(ctx)
+	if err != nil {
+		t.Fatalf("CatchUp: %v", err)
+	}
+	if applied != 3 {
+		t.Fatalf("CatchUp applied = %d, want 3 outbox rows", applied)
+	}
+
+	eng.mu.Lock()
+	upserted := slices.Clone(eng.upsertedIDs)
+	deleted := slices.Clone(eng.deletedItems)
+	eng.mu.Unlock()
+
+	if !slices.Equal(upserted, []int64{1, 4}) {
+		t.Fatalf("upserted item IDs = %v, want [1 4]", upserted)
+	}
+	if !slices.Equal(deleted, []int64{2, 3, 5}) {
+		t.Fatalf("deleted item IDs = %v, want [2 3 5]", deleted)
 	}
 }
 

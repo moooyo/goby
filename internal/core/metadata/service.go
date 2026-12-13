@@ -158,8 +158,17 @@ type Service struct {
 	providers map[string]providerEntry
 }
 
+type txDeltaUpdater interface {
+	SetEventBus(b bus.Bus)
+	PublishesCatalogDeltaInTx() bool
+	UpdateWithDeltaReason(ctx context.Context, itemID int64, reason string, fn UpdateFunc) (StoredMetadata, error)
+}
+
 // NewService constructs a metadata Service wired to repo, blobs, and eventBus.
 func NewService(repo Repository, blobs blob.Store, eventBus bus.Bus, opts ...Option) *Service {
+	if txRepo, ok := repo.(txDeltaUpdater); ok {
+		txRepo.SetEventBus(eventBus)
+	}
 	s := &Service{
 		repo:                  repo,
 		blobs:                 blobs,
@@ -175,6 +184,18 @@ func NewService(repo Repository, blobs blob.Store, eventBus bus.Bus, opts ...Opt
 		}
 	}
 	return s
+}
+
+func (s *Service) updateAndPublish(ctx context.Context, itemID int64, reason string, fn UpdateFunc) (StoredMetadata, error) {
+	if txRepo, ok := s.repo.(txDeltaUpdater); ok && txRepo.PublishesCatalogDeltaInTx() {
+		return txRepo.UpdateWithDeltaReason(ctx, itemID, reason, fn)
+	}
+	stored, err := s.repo.Update(ctx, itemID, fn)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+	s.publishDelta(ctx, stored, reason)
+	return stored, nil
 }
 
 func (s *Service) searchTimeout() time.Duration {
@@ -534,7 +555,7 @@ func (s *Service) persistFetchedMetadata(
 		return StoredMetadata{}, err
 	}
 
-	stored, err := s.repo.Update(ctx, itemID, func(latest StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, deltaReason, func(latest StoredMetadata, exists bool) (metacodec.CanonicalMetadata, []string, error) {
 		if requireExists && !exists {
 			return metacodec.CanonicalMetadata{}, nil, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}
@@ -545,12 +566,6 @@ func (s *Service) persistFetchedMetadata(
 		merged := metacodec.ApplyWithLocks(latest.Canonical, prepared, locks)
 		return merged, locks, nil
 	})
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-
-	s.publishDelta(ctx, stored, deltaReason)
-	return stored, nil
 }
 
 func normalizeCandidateProviders(cands []ProviderCandidate, defaultProvider string) []ProviderCandidate {
@@ -604,14 +619,8 @@ func (s *Service) ImportReader(
 		return StoredMetadata{}, err
 	}
 
-	stored, err := s.repo.Update(ctx, itemID, func(existing StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+	return s.updateAndPublish(ctx, itemID, "import", func(existing StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
 		merged := metacodec.ApplyWithLocks(existing.Canonical, incoming, existing.LockedFields)
 		return merged, existing.LockedFields, nil
 	})
-	if err != nil {
-		return StoredMetadata{}, err
-	}
-
-	s.publishDelta(ctx, stored, "import")
-	return stored, nil
 }

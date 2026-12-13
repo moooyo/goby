@@ -344,10 +344,10 @@ func TestWave2PureGoMPEGTSFinalMuxingFromSharedCMAFSegcache(t *testing.T) {
 	// Build synthetic CMAF video + audio init & media segments using kernel/cmaf,
 	// feed them through a stub TranscodeProvider, and verify Tier 3 transcode-ts
 	// muxes valid 188-byte MPEG-TS packets in pure Go while populating shared CMAF segcache!
-	mp4Bytes := buildMultiGOPSyntheticAVMP4(2, 4, 512, 128)
-	idx, err := cmaftest.IndexMultiAudio(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
+	mp4Bytes, built := buildMultiGOPSyntheticAVMP4Fixture(2, 4, 512, 128)
+	idx, err := cmaftest.UnmarshalBuiltIndex(built)
 	if err != nil {
-		t.Fatalf("IndexMultiAudio: %v", err)
+		t.Fatalf("UnmarshalBuiltIndex: %v", err)
 	}
 	vInit, err := idx.BuildVideoInitSegment()
 	if err != nil {

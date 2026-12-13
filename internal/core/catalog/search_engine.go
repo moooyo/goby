@@ -86,7 +86,7 @@ type SearchOutboxEntry struct {
 	TxID      uint64
 	Seq       int64
 	Op        int16
-	ItemID    int64
+	ItemIDs   []int64
 	LibraryID int64
 }
 
@@ -844,8 +844,10 @@ func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, entries []SearchOu
 	for _, e := range entries {
 		switch e.Op {
 		case SearchOutboxOpUpsertItem, SearchOutboxOpDeleteItem:
-			if e.ItemID > 0 {
-				pendingItems[e.ItemID] = e.Op
+			for _, id := range e.ItemIDs {
+				if id > 0 {
+					pendingItems[id] = e.Op
+				}
 			}
 		case SearchOutboxOpDeleteLibrary:
 			if err := flushItems(); err != nil {

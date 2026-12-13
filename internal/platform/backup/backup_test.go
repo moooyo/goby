@@ -724,6 +724,12 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 	`, libID).Scan(&epID); err != nil {
 		t.Fatalf("insert episode: %v", err)
 	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO library_item_counts (library_id, kind, item_count)
+		VALUES ($1, 'movie', 1), ($1, 'series', 1), ($1, 'episode', 1)
+	`, libID); err != nil {
+		t.Fatalf("seed library_item_counts: %v", err)
+	}
 
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO catalog_item_external_ids (item_id, provider, ext_id)

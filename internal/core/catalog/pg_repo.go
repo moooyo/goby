@@ -11,6 +11,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 var (
@@ -147,11 +150,48 @@ type PGRepository struct {
 
 	homeLatestMu    sync.RWMutex
 	homeLatestCache map[string]*homeLatestCacheEntry
+
+	eventBusMu sync.RWMutex
+	eventBus   bus.Bus
 }
 
 // NewPGRepository constructs a PostgreSQL 17 catalog repository using pool.
 func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
+}
+
+// SetEventBus attaches a cluster event bus to PGRepository. When b implements
+// pg.TxEventPublisher (*bus.PGBus), catalog mutations publish TopicCatalogDelta
+// atomically inside the same PostgreSQL transaction.
+func (r *PGRepository) SetEventBus(b bus.Bus) {
+	if r == nil {
+		return
+	}
+	r.eventBusMu.Lock()
+	r.eventBus = b
+	r.eventBusMu.Unlock()
+}
+
+// PublishesCatalogDeltaInTx reports whether PGRepository currently publishes
+// TopicCatalogDelta inside PostgreSQL transactions via pg.TxEventPublisher.
+func (r *PGRepository) PublishesCatalogDeltaInTx() bool {
+	return r.getTxEventBus() != nil
+}
+
+func (r *PGRepository) getTxEventBus() bus.Bus {
+	if r == nil {
+		return nil
+	}
+	r.eventBusMu.RLock()
+	b := r.eventBus
+	r.eventBusMu.RUnlock()
+	if b == nil {
+		return nil
+	}
+	if _, ok := b.(pg.TxEventPublisher); ok {
+		return b
+	}
+	return nil
 }
 
 // SupportsLongTail reports that PGRepository executes full multi-facet SQL queries.

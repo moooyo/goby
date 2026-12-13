@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 const maxMultiEpisodeSpan = 8
@@ -201,16 +202,18 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 	// missing paths or multi-version duplicates execute bulk UNNEST paths.
 	flatMovies, tvEpisodes, remainder := partitionBulkAssets(sortedAssets)
 	records := make([]UpsertedRecord, 0, len(sortedAssets))
+	countDeltas := make(map[pg.LibraryCountKey]int)
+	affectedItemIDs := make([]int64, 0, len(sortedAssets))
 
 	if len(flatMovies) > 0 {
-		recs, err := r.upsertFlatMovieBatchBulk(ctx, tx, libraryID, flatMovies)
+		recs, err := r.upsertFlatMovieBatchBulk(ctx, tx, libraryID, flatMovies, countDeltas, &affectedItemIDs)
 		if err != nil {
 			return nil, err
 		}
 		records = append(records, recs...)
 	}
 	if len(tvEpisodes) > 0 {
-		recs, err := r.upsertTVEpisodeBatchBulk(ctx, tx, libraryID, tvEpisodes)
+		recs, err := r.upsertTVEpisodeBatchBulk(ctx, tx, libraryID, tvEpisodes, countDeltas, &affectedItemIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -236,7 +239,7 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 				ep := asset.Parsed.EpisodeNumber + i
 				epParsed := ExpandMultiEpisodeParsed(asset.Parsed, ep)
 
-				itemID, seriesID, seasonID, err := r.upsertHierarchy(ctx, tx, libraryID, epParsed, itemCache)
+				itemID, seriesID, seasonID, err := r.upsertHierarchy(ctx, tx, libraryID, epParsed, itemCache, countDeltas, &affectedItemIDs)
 				if err != nil {
 					return nil, err
 				}
@@ -275,7 +278,7 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 			continue
 		}
 
-		itemID, seriesID, seasonID, err := r.upsertHierarchy(ctx, tx, libraryID, asset.Parsed, itemCache)
+		itemID, seriesID, seasonID, err := r.upsertHierarchy(ctx, tx, libraryID, asset.Parsed, itemCache, countDeltas, &affectedItemIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -318,16 +321,11 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 	}
 
 	if len(batch.MissingPaths) > 0 {
-		if _, err := tx.Exec(ctx, `
-			UPDATE media_assets
-			SET status = 'missing', updated_at = now()
-			WHERE library_id = $1
-			  AND status = 'active'
-			  AND rel_path = ANY($2::text[])`,
-			libraryID, batch.MissingPaths,
-		); err != nil {
+		_, missingItemIDs, err := markMissingAssetsTx(ctx, tx, libraryID, batch.MissingPaths)
+		if err != nil {
 			return nil, err
 		}
+		affectedItemIDs = append(affectedItemIDs, missingItemIDs...)
 	}
 
 	if len(remainder) > 0 {
@@ -346,10 +344,56 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 		}
 	}
 
+	if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, countDeltas); err != nil {
+		return nil, err
+	}
+	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, libraryID, affectedItemIDs); err != nil {
+		return nil, err
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return records, nil
+}
+
+func markMissingAssetsTx(ctx context.Context, tx pgx.Tx, libraryID int64, relPaths []string) (int, []int64, error) {
+	if len(relPaths) == 0 {
+		return 0, nil, nil
+	}
+	var (
+		markedCount int
+		itemIDs     []int64
+	)
+	err := tx.QueryRow(ctx, `
+		WITH updated AS (
+			UPDATE media_assets
+			SET status = 'missing', updated_at = now()
+			WHERE library_id = $1
+			  AND status = 'active'
+			  AND rel_path = ANY($2::text[])
+			RETURNING id, version_id
+		),
+		affected AS (
+			SELECT mv.item_id
+			FROM updated u
+			JOIN media_versions mv ON mv.id = u.version_id
+			WHERE u.version_id IS NOT NULL
+			UNION
+			SELECT mv.item_id
+			FROM updated u
+			JOIN playable_segments ps ON ps.asset_id = u.id
+			JOIN media_versions mv ON mv.id = ps.version_id
+		)
+		SELECT
+			(SELECT COUNT(*)::int FROM updated),
+			COALESCE(ARRAY(SELECT item_id FROM affected WHERE item_id > 0 ORDER BY item_id ASC), '{}'::bigint[])`,
+		libraryID, relPaths,
+	).Scan(&markedCount, &itemIDs)
+	if err != nil {
+		return 0, nil, err
+	}
+	return markedCount, itemIDs, nil
 }
 
 // MarkMissing transitions active media_assets at relPaths to status='missing'
@@ -362,18 +406,23 @@ func (r *PGRepository) MarkMissing(ctx context.Context, libraryID int64, relPath
 		return 0, nil
 	}
 
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE media_assets
-		SET status = 'missing', updated_at = now()
-		WHERE library_id = $1
-		  AND status = 'active'
-		  AND rel_path = ANY($2::text[])`,
-		libraryID, relPaths,
-	)
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return int(tag.RowsAffected()), nil
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	marked, itemIDs, err := markMissingAssetsTx(ctx, tx, libraryID, relPaths)
+	if err != nil {
+		return 0, err
+	}
+	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, libraryID, itemIDs); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return marked, nil
 }
 
 // RelocateAssets updates rel_path and mtime_ns in-place for moved or renamed
@@ -408,28 +457,37 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	rows, err := tx.Query(ctx, `
-		WITH updated AS (
+		WITH prev AS (
+			SELECT a.id, a.status AS old_status
+			FROM media_assets a
+			JOIN unnest($2::bigint[]) AS u(asset_id) ON a.id = u.asset_id
+			WHERE a.library_id = $1
+			ORDER BY a.id ASC
+			FOR UPDATE
+		),
+		updated AS (
 			UPDATE media_assets AS a
 			SET rel_path   = u.new_rel_path,
 			    mtime_ns   = u.mtime_ns,
 			    status     = 'active',
 			    updated_at = now()
 			FROM unnest($2::bigint[], $3::text[], $4::bigint[]) AS u(asset_id, new_rel_path, mtime_ns)
+			JOIN prev p ON p.id = u.asset_id
 			WHERE a.id = u.asset_id
 			  AND a.library_id = $1
-			RETURNING a.id AS asset_id, a.version_id, a.rel_path, a.media_revision
+			RETURNING a.id AS asset_id, a.version_id, a.rel_path, a.media_revision, (p.old_status <> 'active') AS status_changed
 		),
 		affected AS (
-			SELECT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision
+			SELECT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision, u.status_changed
 			FROM updated u
 			JOIN media_versions v ON v.id = u.version_id
 			UNION
-			SELECT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision
+			SELECT v.item_id, v.id AS version_id, u.asset_id, u.rel_path, u.media_revision, u.status_changed
 			FROM updated u
 			JOIN playable_segments ps ON ps.asset_id = u.asset_id
 			JOIN media_versions v ON v.id = ps.version_id
 		)
-		SELECT item_id, version_id, asset_id, rel_path, media_revision
+		SELECT item_id, version_id, asset_id, rel_path, media_revision, status_changed
 		FROM affected
 		ORDER BY asset_id ASC, version_id ASC, item_id ASC`,
 		libraryID, assetIDs, newPaths, mtimes,
@@ -439,16 +497,27 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 	}
 
 	records := make([]UpsertedRecord, 0, len(sortedMoves))
+	var outboxItemIDs []int64
 	for rows.Next() {
-		var rec UpsertedRecord
-		if err := rows.Scan(&rec.ItemID, &rec.VersionID, &rec.AssetID, &rec.RelPath, &rec.MediaRevision); err != nil {
+		var (
+			rec           UpsertedRecord
+			statusChanged bool
+		)
+		if err := rows.Scan(&rec.ItemID, &rec.VersionID, &rec.AssetID, &rec.RelPath, &rec.MediaRevision, &statusChanged); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		records = append(records, rec)
+		if statusChanged && rec.ItemID > 0 {
+			outboxItemIDs = append(outboxItemIDs, rec.ItemID)
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, libraryID, outboxItemIDs); err != nil {
 		return nil, err
 	}
 
@@ -464,6 +533,8 @@ func (r *PGRepository) upsertHierarchy(
 	libraryID int64,
 	parsed ParsedMedia,
 	itemCache map[string]int64,
+	countDeltas map[pg.LibraryCountKey]int,
+	affectedItemIDs *[]int64,
 ) (itemID, seriesID, seasonID int64, err error) {
 	scheme := normalizeOrderingScheme(parsed.OrderingScheme)
 
@@ -480,7 +551,7 @@ func (r *PGRepository) upsertHierarchy(
 			}
 			seriesID, err = r.upsertCatalogItem(
 				ctx, tx, libraryID, ItemKindSeries,
-				parsed.SeriesCanonicalKey, seriesTitle, seriesSort, parsed.ReleaseYear, itemCache,
+				parsed.SeriesCanonicalKey, seriesTitle, seriesSort, parsed.ReleaseYear, itemCache, countDeltas, affectedItemIDs,
 			)
 			if err != nil {
 				return 0, 0, 0, err
@@ -495,7 +566,7 @@ func (r *PGRepository) upsertHierarchy(
 			seasonSort := fmt.Sprintf("Season %04d", parsed.SeasonNumber)
 			seasonID, err = r.upsertCatalogItem(
 				ctx, tx, libraryID, ItemKindSeason,
-				parsed.SeasonCanonicalKey, seasonTitle, seasonSort, 0, itemCache,
+				parsed.SeasonCanonicalKey, seasonTitle, seasonSort, 0, itemCache, countDeltas, affectedItemIDs,
 			)
 			if err != nil {
 				return 0, 0, 0, err
@@ -512,7 +583,7 @@ func (r *PGRepository) upsertHierarchy(
 
 		epID, err := r.upsertCatalogItem(
 			ctx, tx, libraryID, ItemKindEpisode,
-			parsed.CanonicalKey, parsed.Title, parsed.SortTitle, parsed.ReleaseYear, itemCache,
+			parsed.CanonicalKey, parsed.Title, parsed.SortTitle, parsed.ReleaseYear, itemCache, countDeltas, affectedItemIDs,
 		)
 		if err != nil {
 			return 0, 0, 0, err
@@ -554,7 +625,7 @@ func (r *PGRepository) upsertHierarchy(
 			}
 			albumID, err = r.upsertCatalogItem(
 				ctx, tx, libraryID, ItemKindAlbum,
-				parsed.AlbumCanonicalKey, albumTitle, albumSort, parsed.ReleaseYear, itemCache,
+				parsed.AlbumCanonicalKey, albumTitle, albumSort, parsed.ReleaseYear, itemCache, countDeltas, affectedItemIDs,
 			)
 			if err != nil {
 				return 0, 0, 0, err
@@ -563,7 +634,7 @@ func (r *PGRepository) upsertHierarchy(
 
 		trackID, err := r.upsertCatalogItem(
 			ctx, tx, libraryID, ItemKindTrack,
-			parsed.CanonicalKey, parsed.Title, parsed.SortTitle, parsed.ReleaseYear, itemCache,
+			parsed.CanonicalKey, parsed.Title, parsed.SortTitle, parsed.ReleaseYear, itemCache, countDeltas, affectedItemIDs,
 		)
 		if err != nil {
 			return 0, 0, 0, err
@@ -585,7 +656,7 @@ func (r *PGRepository) upsertHierarchy(
 		kind := normalizeCatalogKind(parsed.Kind)
 		id, err := r.upsertCatalogItem(
 			ctx, tx, libraryID, kind,
-			parsed.CanonicalKey, parsed.Title, parsed.SortTitle, parsed.ReleaseYear, itemCache,
+			parsed.CanonicalKey, parsed.Title, parsed.SortTitle, parsed.ReleaseYear, itemCache, countDeltas, affectedItemIDs,
 		)
 		if err != nil {
 			return 0, 0, 0, err
@@ -609,6 +680,8 @@ func (r *PGRepository) upsertCatalogItem(
 	sortTitle string,
 	releaseYear int16,
 	cache map[string]int64,
+	countDeltas map[pg.LibraryCountKey]int,
+	affectedItemIDs *[]int64,
 ) (int64, error) {
 	cacheKey := dbScopedCanonicalKey(libraryID, canonicalKey)
 	if id, ok := cache[cacheKey]; ok {
@@ -627,7 +700,10 @@ func (r *PGRepository) upsertCatalogItem(
 		yearPtr = &y
 	}
 
-	var id int64
+	var (
+		id       int64
+		inserted bool
+	)
 	err := tx.QueryRow(ctx, `
 		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
 		VALUES ($1, $2, $3, $4, $5, $6)
@@ -636,13 +712,19 @@ func (r *PGRepository) upsertCatalogItem(
 			sort_title   = COALESCE(NULLIF(catalog_items.sort_title, ''), EXCLUDED.sort_title),
 			release_year = COALESCE(catalog_items.release_year, EXCLUDED.release_year),
 			updated_at   = now()
-		RETURNING id`,
+		RETURNING id, (xmax = 0)`,
 		libraryID, kind, canonicalKey, title, sortTitle, yearPtr,
-	).Scan(&id)
+	).Scan(&id, &inserted)
 	if err != nil {
 		return 0, err
 	}
 	cache[cacheKey] = id
+	if inserted && countDeltas != nil {
+		countDeltas[pg.LibraryCountKey{LibraryID: libraryID, Kind: kind}]++
+	}
+	if affectedItemIDs != nil && id > 0 {
+		*affectedItemIDs = append(*affectedItemIDs, id)
+	}
 	return id, nil
 }
 
@@ -1132,40 +1214,43 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 	bitrateBPS := max(facts.BitrateBPS, int64(0))
 	container := strings.TrimSpace(facts.Container)
 
-	var tagRows int64
+	var assetLibraryID int64
 	if mediaRevision > 0 {
-		tag, execErr := tx.Exec(ctx, `
+		execErr := tx.QueryRow(ctx, `
 			UPDATE media_assets
 			SET container    = COALESCE(NULLIF($2, ''), container),
 			    duration_ms  = $3,
 			    bitrate_bps  = $4,
 			    probe_source = $5,
 			    updated_at   = now()
-			WHERE id = $1 AND media_revision = $6 AND status = 'active'`,
+			WHERE id = $1 AND media_revision = $6 AND status = 'active'
+			RETURNING library_id`,
 			assetID, container, durationMS, bitrateBPS, probeSource, mediaRevision,
-		)
+		).Scan(&assetLibraryID)
+		if errors.Is(execErr, pgx.ErrNoRows) {
+			return false, nil, nil
+		}
 		if execErr != nil {
 			return false, nil, fmt.Errorf("ingest: update media_assets probe facts: %w", execErr)
 		}
-		tagRows = tag.RowsAffected()
 	} else {
-		tag, execErr := tx.Exec(ctx, `
+		execErr := tx.QueryRow(ctx, `
 			UPDATE media_assets
 			SET container    = COALESCE(NULLIF($2, ''), container),
 			    duration_ms  = $3,
 			    bitrate_bps  = $4,
 			    probe_source = $5,
 			    updated_at   = now()
-			WHERE id = $1 AND status = 'active'`,
+			WHERE id = $1 AND status = 'active'
+			RETURNING library_id`,
 			assetID, container, durationMS, bitrateBPS, probeSource,
-		)
+		).Scan(&assetLibraryID)
+		if errors.Is(execErr, pgx.ErrNoRows) {
+			return false, nil, nil
+		}
 		if execErr != nil {
 			return false, nil, fmt.Errorf("ingest: update media_assets probe facts: %w", execErr)
 		}
-		tagRows = tag.RowsAffected()
-	}
-	if tagRows == 0 {
-		return false, nil, nil
 	}
 
 	// Preserve any external sidecar subtitle rows before replacing embedded streams
@@ -1378,6 +1463,10 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 		return false, nil, err
 	}
 	idRows.Close()
+
+	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, assetLibraryID, itemIDs); err != nil {
+		return false, nil, fmt.Errorf("ingest: record search outbox for probe facts: %w", err)
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return false, nil, fmt.Errorf("ingest: commit probe update tx: %w", err)

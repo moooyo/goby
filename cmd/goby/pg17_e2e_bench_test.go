@@ -864,6 +864,12 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		t.Fatalf("seed 50k items: %v", err)
 	}
 	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO library_item_counts (library_id, kind, item_count)
+		VALUES ($1, 'movie', 39500)
+		ON CONFLICT (library_id, kind) DO UPDATE SET item_count = library_item_counts.item_count + EXCLUDED.item_count`, movieLibID); err != nil {
+		t.Fatalf("seed 50k library_item_counts: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
 		INSERT INTO users (username, password_hash, role, allow_transcode)
 		SELECT 'user_' || g, '$2a$10$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'user', true
 		FROM generate_series(1, 5000) g`); err != nil {
@@ -1345,12 +1351,26 @@ func TestPG17CJKBigramOrderedSearchAccuracy(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT COALESCE(MAX(seq), 0) FROM search_outbox`).Scan(&seqBefore); err != nil {
 		t.Fatalf("read search_outbox max seq before delete: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET deleted_at = NOW() WHERE id = $1`, idToDelete); err != nil {
-		t.Fatalf("soft-delete: %v", err)
+	{
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin soft-delete tx: %v", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE catalog_items SET deleted_at = NOW() WHERE id = $1`, idToDelete); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("soft-delete: %v", err)
+		}
+		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxDelete, libAllowed, []int64{idToDelete}); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("RecordSearchOutboxTx soft-delete: %v", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit soft-delete tx: %v", err)
+		}
 	}
 	var seqAfter int64
 	var opAfter int16
-	if err := pool.QueryRow(ctx, `SELECT seq, op FROM search_outbox WHERE item_id = $1 ORDER BY seq DESC LIMIT 1`, idToDelete).Scan(&seqAfter, &opAfter); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT seq, op FROM search_outbox WHERE $1 = ANY(item_ids) ORDER BY seq DESC LIMIT 1`, idToDelete).Scan(&seqAfter, &opAfter); err != nil {
 		t.Fatalf("read search_outbox after delete: %v", err)
 	}
 	if seqAfter <= seqBefore || opAfter != 2 {

@@ -10,11 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
@@ -137,15 +137,75 @@ func TestRustBuildMediaIndex_UnsupportedMapsToCMAFError(t *testing.T) {
 	}
 }
 
-func TestRealRustBuildMediaIndexParityAndRemux(t *testing.T) {
-	helperBin := strings.TrimSpace(os.Getenv("GOBY_HELPER_BIN"))
+func resolveTestCPUHelperBin() string {
+	return compute.ResolveSiblingHelperBin(
+		strings.TrimSpace(os.Getenv("GOBY_CPU_HELPER_BIN")),
+		strings.TrimSpace(os.Getenv("GOBY_HELPER_BIN")),
+		"goby-cpu-helper",
+		nil,
+	)
+}
+
+func buildIndexViaRealRustHelper(
+	t *testing.T,
+	ctx context.Context,
+	filePath string,
+	videoIdx int,
+	audioIdxs []int,
+) ([]byte, *cmaf.MultiAudioIndex, *cmaf.PrebuiltInits) {
+	t.Helper()
+	helperBin := resolveTestCPUHelperBin()
 	if helperBin == "" {
-		t.Skip("set GOBY_HELPER_BIN to run real Rust build_index parity & remux test")
+		t.Skip("goby-cpu-helper not found (set GOBY_CPU_HELPER_BIN or GOBY_HELPER_BIN or put goby-cpu-helper on PATH)")
+	}
+	fi, err := os.Stat(filePath)
+	if err != nil {
+		t.Fatalf("stat %s: %v", filePath, err)
+	}
+	backend, err := storage.NewPOSIXBackend(filepath.Dir(filePath))
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	pool := gpupool.New(gpupool.Config{
+		HelperBin:      helperBin,
+		Lane:           helperwire.LaneBackground,
+		PoolSize:       1,
+		StartupTimeout: 10 * time.Second,
+		CancelTimeout:  3 * time.Second,
+		CacheDir:       t.TempDir(),
+	})
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("pool.Start(%s): %v", helperBin, err)
+	}
+	defer func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		_ = pool.Close(closeCtx)
+	}()
+
+	blobBytes, err := media.RunBuildMediaIndex(ctx, pool, backend, filepath.Base(filePath), fi.ModTime().UnixNano(), videoIdx, audioIdxs)
+	if err != nil {
+		t.Fatalf("media.RunBuildMediaIndex(%s): %v", filepath.Base(filePath), err)
+	}
+	idx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(blobBytes, fi.Size())
+	if err != nil {
+		t.Fatalf("UnmarshalMultiAudioIndex(%s): %v", filepath.Base(filePath), err)
+	}
+	return blobBytes, idx, prebuilt
+}
+
+func TestRealRustBuildMediaIndexParityAndRemux(t *testing.T) {
+	helperBin := resolveTestCPUHelperBin()
+	if helperBin == "" {
+		t.Skip("set GOBY_CPU_HELPER_BIN or GOBY_HELPER_BIN to run real Rust build_index & remux test")
 	}
 	ffmpegBin, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		t.Skip("ffmpeg not found in PATH")
 	}
+	ffprobeBin, _ := exec.LookPath("ffprobe")
 
 	// Pick a universally available H.264 encoder (libx264 or openh264) for CMAF-valid fixtures.
 	encOut, _ := exec.Command(ffmpegBin, "-hide_banner", "-encoders").CombinedOutput()
@@ -237,7 +297,7 @@ func TestRealRustBuildMediaIndexParityAndRemux(t *testing.T) {
 		_ = pool.Close(closeCtx)
 	}()
 
-	verifyParity := func(relPath string, videoIdx int, audioIdxs []int) []byte {
+	verifyRustIndex := func(relPath, wantContainer string, videoIdx int, audioIdxs []int, wantAudioLangs []string, wantAudioCodecs []cmaf.Codec, wantSubCount int) []byte {
 		t.Helper()
 		ra, size, err := backend.OpenReaderAt(ctx, relPath)
 		if err != nil {
@@ -245,106 +305,104 @@ func TestRealRustBuildMediaIndexParityAndRemux(t *testing.T) {
 		}
 		defer func() { _ = ra.Close() }()
 
-		goIdx, err := cmaftest.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
-		if err != nil {
-			t.Fatalf("Go IndexMultiAudio(%s): %v", relPath, err)
-		}
-
 		mtimeNS := int64(1735689600_000000000)
 		rustBlob, err := media.RunBuildMediaIndex(ctx, pool, backend, relPath, mtimeNS, videoIdx, audioIdxs)
 		if err != nil {
 			t.Fatalf("Rust media.RunBuildMediaIndex(%s): %v", relPath, err)
 		}
 
-		rustIdx, _, err := cmaf.UnmarshalMultiAudioIndex(rustBlob, size)
+		rustIdx, prebuilt, err := cmaf.UnmarshalMultiAudioIndex(rustBlob, size)
 		if err != nil {
 			t.Fatalf("UnmarshalMultiAudioIndex(%s): %v", relPath, err)
 		}
-
-		if rustIdx.Container != goIdx.Container {
-			t.Fatalf("%s Container: rust=%q go=%q", relPath, rustIdx.Container, goIdx.Container)
+		if rustIdx.Container != wantContainer {
+			t.Fatalf("%s Container = %q, want %q", relPath, rustIdx.Container, wantContainer)
 		}
-		if rustIdx.DurationMS != goIdx.DurationMS || rustIdx.OriginMS != goIdx.OriginMS {
-			t.Fatalf("%s Duration/Origin: rust=(%d,%d) go=(%d,%d)",
-				relPath, rustIdx.DurationMS, rustIdx.OriginMS, goIdx.DurationMS, goIdx.OriginMS)
+		if rustIdx.DurationMS < 5000 || rustIdx.DurationMS > 7000 {
+			t.Fatalf("%s DurationMS = %d, want ~6000", relPath, rustIdx.DurationMS)
 		}
-		if !reflect.DeepEqual(rustIdx.VideoTrack, goIdx.VideoTrack) {
-			t.Fatalf("%s VideoTrack mismatch:\nrust=%+v\ngo  =%+v", relPath, rustIdx.VideoTrack, goIdx.VideoTrack)
+		if rustIdx.VideoTrack == nil || rustIdx.VideoTrack.Codec != cmaf.CodecH264 || rustIdx.VideoTrack.Width != 320 || rustIdx.VideoTrack.Height != 180 {
+			t.Fatalf("%s unexpected VideoTrack: %+v", relPath, rustIdx.VideoTrack)
 		}
-		if !reflect.DeepEqual(rustIdx.AudioTracks, goIdx.AudioTracks) {
-			t.Fatalf("%s AudioTracks mismatch:\nrust=%+v\ngo  =%+v", relPath, rustIdx.AudioTracks, goIdx.AudioTracks)
+		if len(rustIdx.AudioTracks) != len(wantAudioLangs) {
+			t.Fatalf("%s AudioTracks len = %d, want %d", relPath, len(rustIdx.AudioTracks), len(wantAudioLangs))
 		}
-		if !reflect.DeepEqual(rustIdx.SubtitleTracks, goIdx.SubtitleTracks) {
-			t.Fatalf("%s SubtitleTracks mismatch:\nrust=%+v\ngo  =%+v", relPath, rustIdx.SubtitleTracks, goIdx.SubtitleTracks)
+		for i, tr := range rustIdx.AudioTracks {
+			if tr.Config.Language != wantAudioLangs[i] || tr.Config.Codec != wantAudioCodecs[i] || !tr.CMAFMuxable {
+				t.Fatalf("%s AudioTracks[%d] = %+v, want lang=%q codec=%q muxable=true",
+					relPath, i, tr, wantAudioLangs[i], wantAudioCodecs[i])
+			}
 		}
-		if !reflect.DeepEqual(rustIdx.Keyframes, goIdx.Keyframes) {
-			t.Fatalf("%s Keyframes mismatch: rust=%d go=%d", relPath, len(rustIdx.Keyframes), len(goIdx.Keyframes))
+		if len(rustIdx.SubtitleTracks) != wantSubCount {
+			t.Fatalf("%s SubtitleTracks len = %d, want %d", relPath, len(rustIdx.SubtitleTracks), wantSubCount)
 		}
-		if rustIdx.GlobalMaxReorderDepth != goIdx.GlobalMaxReorderDepth || rustIdx.VideoReorderShift != goIdx.VideoReorderShift {
-			t.Fatalf("%s Reorder mismatch: rust=(%d,%d) go=(%d,%d)",
-				relPath, rustIdx.GlobalMaxReorderDepth, rustIdx.VideoReorderShift,
-				goIdx.GlobalMaxReorderDepth, goIdx.VideoReorderShift)
-		}
-		if !bytes.Equal(rustIdx.MKVRawHeader(), goIdx.MKVRawHeader()) {
-			t.Fatalf("%s MKVRawHeader mismatch: rust=%d go=%d",
-				relPath, len(rustIdx.MKVRawHeader()), len(goIdx.MKVRawHeader()))
+		if len(rustIdx.Keyframes) < 2 {
+			t.Fatalf("%s expected >=2 keyframes, got %d", relPath, len(rustIdx.Keyframes))
 		}
 
-		// Verify byte-identical Tier 1 CMAF init.mp4 and seg 0 media segment!
-		goVInit, err := goIdx.BuildVideoInitSegment()
-		if err != nil {
-			t.Fatalf("go BuildVideoInitSegment: %v", err)
-		}
+		// Verify Tier 1 CMAF init.mp4 and seg 0 media segment remux cleanly.
 		rustVInit, err := rustIdx.BuildVideoInitSegment()
 		if err != nil {
 			t.Fatalf("rust BuildVideoInitSegment: %v", err)
 		}
-		if !bytes.Equal(rustVInit, goVInit) {
-			t.Fatalf("%s video init.mp4 mismatch", relPath)
+		if !bytes.Contains(rustVInit, []byte("ftyp")) || !bytes.Contains(rustVInit, []byte("moov")) {
+			t.Fatalf("%s video init missing ftyp/moov", relPath)
+		}
+		if prebuilt != nil && len(prebuilt.Video) > 0 && !bytes.Equal(prebuilt.Video, rustVInit) {
+			t.Fatalf("%s prebuilt video init mismatch", relPath)
 		}
 
 		segs := rustIdx.Segments(4000)
 		if len(segs) == 0 {
 			t.Fatalf("%s expected >=1 segments", relPath)
 		}
-		goVSeg, err := goIdx.BuildVideoMediaSegment(ra, 1, segs[0])
-		if err != nil {
-			t.Fatalf("go BuildVideoMediaSegment: %v", err)
-		}
 		rustVSeg, err := rustIdx.BuildVideoMediaSegment(ra, 1, segs[0])
 		if err != nil {
 			t.Fatalf("rust BuildVideoMediaSegment: %v", err)
 		}
-		if !bytes.Equal(rustVSeg, goVSeg) {
-			t.Fatalf("%s video seg 0 bytes mismatch (rust=%d go=%d)", relPath, len(rustVSeg), len(goVSeg))
+		if !bytes.Contains(rustVSeg, []byte("moof")) || !bytes.Contains(rustVSeg, []byte("mdat")) {
+			t.Fatalf("%s video seg 0 missing moof/mdat", relPath)
+		}
+
+		if ffprobeBin != "" {
+			vRemuxPath := filepath.Join(rootDir, relPath+".vseg0.mp4")
+			if err := os.WriteFile(vRemuxPath, append(append([]byte(nil), rustVInit...), rustVSeg...), 0o600); err != nil {
+				t.Fatalf("write remux video: %v", err)
+			}
+			probeOut, perr := exec.CommandContext(ctx, ffprobeBin, "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", vRemuxPath).CombinedOutput()
+			if perr != nil || !strings.Contains(string(probeOut), "h264") {
+				t.Fatalf("%s ffprobe remux video failed: err=%v out=%s", relPath, perr, probeOut)
+			}
 		}
 
 		for aPos := range rustIdx.AudioTracks {
-			goAInit, err := goIdx.BuildAudioInitSegment(aPos)
-			if err != nil {
-				t.Fatalf("go BuildAudioInitSegment(%d): %v", aPos, err)
-			}
 			rustAInit, err := rustIdx.BuildAudioInitSegment(aPos)
 			if err != nil {
 				t.Fatalf("rust BuildAudioInitSegment(%d): %v", aPos, err)
-			}
-			if !bytes.Equal(rustAInit, goAInit) {
-				t.Fatalf("%s audio[%d] init.mp4 mismatch", relPath, aPos)
-			}
-			goASeg, err := goIdx.BuildAudioMediaSegment(ra, aPos, 1, segs[0])
-			if err != nil {
-				t.Fatalf("go BuildAudioMediaSegment(%d): %v", aPos, err)
 			}
 			rustASeg, err := rustIdx.BuildAudioMediaSegment(ra, aPos, 1, segs[0])
 			if err != nil {
 				t.Fatalf("rust BuildAudioMediaSegment(%d): %v", aPos, err)
 			}
-			if !bytes.Equal(rustASeg, goASeg) {
-				t.Fatalf("%s audio[%d] seg 0 bytes mismatch", relPath, aPos)
+			if !bytes.Contains(rustASeg, []byte("moof")) || !bytes.Contains(rustASeg, []byte("mdat")) {
+				t.Fatalf("%s audio[%d] seg 0 missing moof/mdat", relPath, aPos)
+			}
+			if ffprobeBin != "" {
+				aRemuxPath := filepath.Join(rootDir, relPath+".aseg0.mp4")
+				if err := os.WriteFile(aRemuxPath, append(append([]byte(nil), rustAInit...), rustASeg...), 0o600); err != nil {
+					t.Fatalf("write remux audio: %v", err)
+				}
+				probeOut, perr := exec.CommandContext(ctx, ffprobeBin, "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", aRemuxPath).CombinedOutput()
+				if perr != nil || !strings.Contains(string(probeOut), "audio") {
+					t.Fatalf("%s ffprobe remux audio[%d] failed: err=%v out=%s", relPath, aPos, perr, probeOut)
+				}
 			}
 		}
 
 		if rustIdx.Container == "mkv" {
+			if !rustIdx.HasMKVRawHeader() {
+				t.Fatalf("%s expected MKV raw header", relPath)
+			}
 			var winBuf bytes.Buffer
 			if err := cmaf.WriteMKVRawWindow(ctx, ra, rustIdx, 0, 4000, &winBuf); err != nil {
 				t.Fatalf("WriteMKVRawWindow from rust index: %v", err)
@@ -352,14 +410,18 @@ func TestRealRustBuildMediaIndexParityAndRemux(t *testing.T) {
 			if winBuf.Len() == 0 {
 				t.Fatal("WriteMKVRawWindow produced empty buffer")
 			}
+			cues, err := cmaf.ExtractMKVTextSubtitles(ra, rustIdx, rustIdx.SubtitleTracks[0].TrackNumber, 0, 0)
+			if err != nil || len(cues) == 0 || !strings.Contains(cues[0].Text, "Hello Rust Indexer") {
+				t.Fatalf("ExtractMKVTextSubtitles from rust index: cues=%+v err=%v", cues, err)
+			}
 		}
 
 		return rustBlob
 	}
 
-	mp4Blob := verifyParity("sample.mp4", 0, []int{1, 2})
-	mkvBlob := verifyParity("sample.mkv", 0, []int{1, 2})
-	t.Logf("Rust build_index parity PASS: mp4_blob=%dB mkv_blob=%dB", len(mp4Blob), len(mkvBlob))
+	mp4Blob := verifyRustIndex("sample.mp4", "mp4", 0, []int{1, 2}, []string{"eng", "jpn"}, []cmaf.Codec{cmaf.CodecAAC, cmaf.CodecAAC}, 0)
+	mkvBlob := verifyRustIndex("sample.mkv", "mkv", 0, []int{1, 2}, []string{"eng", "zho"}, []cmaf.Codec{cmaf.CodecAAC, cmaf.CodecAC3}, 1)
+	t.Logf("Rust build_index & remux PASS: mp4_blob=%dB mkv_blob=%dB", len(mp4Blob), len(mkvBlob))
 
 	// Verify fused Phase 2 probe+build_index executes BOTH in 1 single helper IPC call.
 	beforeJobs := pool.Stats().JobsServed
@@ -487,9 +549,5 @@ func (testGoMediaIndexBuilder) BuildMediaIndex(
 	defer func() { _ = ra.Close() }()
 
 	opts := cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true}
-	blob, err := cmaftest.BuildIndexBlob(ra, size, videoIdx, audioIdxs, sourceMtimeNS, opts)
-	if err != nil && len(audioIdxs) > 0 {
-		blob, err = cmaftest.BuildIndexBlob(ra, size, videoIdx, nil, sourceMtimeNS, opts)
-	}
-	return blob, err
+	return cmaftest.BuildRegisteredIndexBlob(ra, size, videoIdx, audioIdxs, sourceMtimeNS, opts)
 }

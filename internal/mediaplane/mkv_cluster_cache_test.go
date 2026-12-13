@@ -107,7 +107,7 @@ func testMKVBlock(trackNum uint64, relTS int16, keyframe bool, payload []byte) [
 	return append(out, payload...)
 }
 
-func buildTestMultiTrackMKV(t *testing.T, numClusters int) []byte {
+func buildTestMultiTrackMKVFixture(t *testing.T, numClusters int) ([]byte, *cmaftest.BuiltIndex) {
 	t.Helper()
 	// Minimal valid H.264 avcC (4-byte NAL length prefix).
 	avcc := []byte{
@@ -188,6 +188,7 @@ func buildTestMultiTrackMKV(t *testing.T, numClusters int) []byte {
 	var (
 		clusters [][]byte
 		cuePts   [][]byte
+		cuePos   []uint64
 	)
 	curPos := uint64(len(info) + len(tracks))
 	for c := 0; c < numClusters; c++ {
@@ -219,6 +220,7 @@ func buildTestMultiTrackMKV(t *testing.T, numClusters int) []byte {
 
 		cl := testEBMLElem(0x1F43B675, body)
 		clusters = append(clusters, cl)
+		cuePos = append(cuePos, curPos)
 		tp := testEBMLElem(0xB7, append(testEBMLUint(0xF7, 1), testEBMLUint(0xF1, curPos)...))
 		cuePts = append(cuePts, testEBMLElem(0xBB, append(testEBMLUint(0xB3, ts), tp...)))
 		curPos += uint64(len(cl))
@@ -227,17 +229,103 @@ func buildTestMultiTrackMKV(t *testing.T, numClusters int) []byte {
 	cues := testEBMLElem(0x1C53BB6B, bytes.Join(cuePts, nil))
 	ebmlHdr := testEBMLElem(0x1A45DFA3, testEBMLElem(0x4282, []byte("matroska")))
 	segBody := bytes.Join(append(append([][]byte{info, tracks}, clusters...), cues), nil)
-	return append(ebmlHdr, testEBMLElem(0x18538067, segBody)...)
+	segElem := testEBMLElem(0x18538067, segBody)
+	mkvBytes := append(ebmlHdr, segElem...)
+	segDataOff := int64(len(mkvBytes) - len(segBody))
+
+	cueEntries := make([]cmaftest.MKVCueEntry, numClusters)
+	for c := 0; c < numClusters; c++ {
+		ts := int64(c * 4000)
+		cueEntries[c] = cmaftest.MKVCueEntry{
+			CueTime:       ts,
+			TimeMS:        ts,
+			ClusterOffset: segDataOff + int64(cuePos[c]),
+		}
+	}
+	vCfg := cmaf.TrackConfig{
+		TrackID:       1,
+		Codec:         cmaf.CodecH264,
+		Timescale:     1000,
+		Duration:      uint64(numClusters * 4000),
+		Language:      "und",
+		Width:         1920,
+		Height:        1080,
+		CodecConfig:   avcc,
+		NALLengthSize: 4,
+	}
+	built := &cmaftest.BuiltIndex{
+		Container:     "mkv",
+		DurationMS:    int64(numClusters * 4000),
+		VideoTrack:    &vCfg,
+		VideoTrackIdx: 0,
+		AudioTracks: []cmaf.MultiAudioTrack{
+			{
+				ContainerTrackIndex: 1,
+				TrackNumber:         2,
+				CodecID:             "A_AAC",
+				Title:               "English AAC",
+				CMAFMuxable:         true,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecAAC,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    2,
+					SampleSize:  16,
+					Language:    "eng",
+					CodecConfig: aacASC,
+				},
+			},
+			{
+				ContainerTrackIndex: 2,
+				TrackNumber:         3,
+				CodecID:             "A_TRUEHD",
+				Title:               "English TrueHD",
+				CMAFMuxable:         false,
+				Config: cmaf.TrackConfig{
+					TrackID:    3,
+					Codec:      cmaf.CodecTrueHD,
+					Timescale:  48000,
+					SampleRate: 48000,
+					Channels:   8,
+					SampleSize: 16,
+					Language:   "eng",
+				},
+			},
+		},
+		SubtitleTracks: []cmaf.SubtitleTrack{
+			{ContainerTrackIndex: 3, TrackNumber: 4, CodecID: "S_TEXT/UTF8", Language: "eng"},
+			{ContainerTrackIndex: 4, TrackNumber: 5, CodecID: "S_TEXT/ASS", Language: "zho", CodecPrivate: assHdr},
+			{ContainerTrackIndex: 5, TrackNumber: 6, CodecID: "S_HDMV/PGS", Language: "eng"},
+		},
+		Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cueEntries),
+		MKV: &cmaftest.MKVIndexData{
+			FileSize:       int64(len(mkvBytes)),
+			SegDataOffset:  segDataOff,
+			SegEndOffset:   int64(len(mkvBytes)),
+			TimestampScale: 1_000_000,
+			Video:          &cmaftest.MKVTrackInfo{TrackNumber: 1, DefaultDurNs: 1_000_000_000},
+			Audios: []*cmaftest.MKVTrackInfo{
+				{TrackNumber: 2},
+				{TrackNumber: 3},
+			},
+			RawHeader: cmaftest.BuildMKVRawHeader(ebmlHdr, info, tracks),
+			Cues:      cueEntries,
+		},
+	}
+	cmaftest.RegisterFixture(mkvBytes, built)
+	return mkvBytes, built
+}
+
+func buildTestMultiTrackMKV(t *testing.T, numClusters int) []byte {
+	data, _ := buildTestMultiTrackMKVFixture(t, numClusters)
+	return data
 }
 
 func TestMKVClusterLRUCacheDeduplicatesVideoAudioAndSubtitleReads(t *testing.T) {
 	// Single-cluster MKV with video (H.264), AAC, TrueHD, and SRT/ASS subtitles.
-	mkvBytes := buildTestMultiTrackMKV(t, 1)
+	mkvBytes, origIdx := buildTestMultiTrackMKVFixture(t, 1)
 
-	origIdx, err := cmaftest.BuildIndex(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, []int{1, 2})
-	if err != nil {
-		t.Fatalf("BuildIndex: %v", err)
-	}
 	idxBlobBytes, err := cmaftest.MarshalMultiAudioIndex(origIdx, 1000, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
 	if err != nil {
 		t.Fatalf("MarshalMultiAudioIndex: %v", err)
@@ -582,16 +670,16 @@ func (b *failAudioBackend) OpenReaderAt(ctx context.Context, relPath string) (st
 }
 
 func TestStreamDemuxWindowPropagatesAudioReadErrors(t *testing.T) {
-	mp4Bytes := buildMultiGOPSyntheticAVMP4(2, 4, 2048, 256)
+	mp4Bytes, built := buildMultiGOPSyntheticAVMP4Fixture(2, 4, 2048, 256)
 	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/fail.mp4": mp4Bytes})
 	if err != nil {
 		t.Fatalf("NewMemoryBackendFromMap: %v", err)
 	}
 	defer func() { _ = memStore.Close() }()
 
-	idx, err := cmaftest.IndexMultiAudio(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
+	idx, err := cmaftest.UnmarshalBuiltIndex(built)
 	if err != nil {
-		t.Fatalf("IndexMultiAudio: %v", err)
+		t.Fatalf("UnmarshalBuiltIndex: %v", err)
 	}
 	svc, err := NewService(Config{Signer: newTestSigner(t)})
 	if err != nil {

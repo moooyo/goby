@@ -212,7 +212,7 @@ func (r *PGRepository) FetchSearchOutboxAfterCursor(
 		limit = 1000
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT seq, txid::text, op, item_id, library_id
+		SELECT seq, txid::text, op, item_ids, library_id
 		FROM search_outbox
 		WHERE (txid, seq) > ($1::text::xid8, $2::bigint)
 		  AND txid < pg_snapshot_xmin(pg_current_snapshot())
@@ -232,7 +232,7 @@ func (r *PGRepository) FetchSearchOutboxAfterCursor(
 			e        SearchOutboxEntry
 			txidText string
 		)
-		if err := rows.Scan(&e.Seq, &txidText, &e.Op, &e.ItemID, &e.LibraryID); err != nil {
+		if err := rows.Scan(&e.Seq, &txidText, &e.Op, &e.ItemIDs, &e.LibraryID); err != nil {
 			return nil, maxCursor, fmt.Errorf("catalog: scan search outbox: %w", err)
 		}
 		txid, err := strconv.ParseUint(txidText, 10, 64)

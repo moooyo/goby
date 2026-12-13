@@ -77,17 +77,17 @@ func MarshalMultiAudioIndex(idx *BuiltIndex, sourceMtimeNS int64, opts IndexEnco
 	)
 	switch idx.Container {
 	case "mp4":
-		if idx.mp4 == nil {
+		if idx.MP4 == nil {
 			return nil, fmt.Errorf("%w: missing mp4 tables", cmaf.ErrInvalidIndexBlob)
 		}
 		containerKind = indexContainerMP4
-		sourceFileSize = idx.mp4.fileSize
+		sourceFileSize = idx.MP4.FileSize
 	case "mkv":
-		if idx.mkv == nil {
+		if idx.MKV == nil {
 			return nil, fmt.Errorf("%w: missing mkv tables", cmaf.ErrInvalidIndexBlob)
 		}
 		containerKind = indexContainerMKV
-		sourceFileSize = idx.mkv.fileSize
+		sourceFileSize = idx.MKV.FileSize
 	default:
 		return nil, fmt.Errorf("%w: unsupported container %q", cmaf.ErrInvalidIndexBlob, idx.Container)
 	}
@@ -415,21 +415,21 @@ func encodeContainerTablesSection(idx *BuiltIndex) ([]byte, error) {
 }
 
 func encodeMP4TablesSection(idx *BuiltIndex) ([]byte, error) {
-	m := idx.mp4
+	m := idx.MP4
 	if m == nil {
 		return nil, fmt.Errorf("%w: missing mp4 index", cmaf.ErrInvalidIndexBlob)
 	}
-	tables := make([]*mp4TrackTable, 0, 1+len(m.audios))
+	tables := make([]*MP4TrackTable, 0, 1+len(m.Audios))
 	if idx.VideoTrackIdx >= 0 {
-		if m.video == nil {
+		if m.Video == nil {
 			return nil, fmt.Errorf("%w: missing mp4 video table", cmaf.ErrInvalidIndexBlob)
 		}
-		tables = append(tables, m.video)
+		tables = append(tables, m.Video)
 	}
-	if len(m.audios) != len(idx.AudioTracks) {
+	if len(m.Audios) != len(idx.AudioTracks) {
 		return nil, fmt.Errorf("%w: mp4 audio table count mismatch", cmaf.ErrInvalidIndexBlob)
 	}
-	for _, a := range m.audios {
+	for _, a := range m.Audios {
 		if a == nil {
 			return nil, fmt.Errorf("%w: nil mp4 audio table", cmaf.ErrInvalidIndexBlob)
 		}
@@ -437,8 +437,8 @@ func encodeMP4TablesSection(idx *BuiltIndex) ([]byte, error) {
 	}
 
 	var w binWriter
-	w.putUvarint(uint64(m.movieTimescale))
-	w.putUvarint(m.movieDuration)
+	w.putUvarint(uint64(m.MovieTimescale))
+	w.putUvarint(m.MovieDuration)
 	w.putUvarint(uint64(len(tables)))
 
 	for _, tbl := range tables {
@@ -449,124 +449,124 @@ func encodeMP4TablesSection(idx *BuiltIndex) ([]byte, error) {
 	return w.buf, nil
 }
 
-func encodeMP4TrackTable(w *binWriter, tbl *mp4TrackTable) error {
-	w.putUvarint(uint64(tbl.sampleCount))
-	w.putUvarint(uint64(tbl.constSize))
-	w.putSvarint(tbl.totalDuration)
-	w.putSvarint(tbl.editShift)
-	w.putSvarint(tbl.dtsShift)
-	w.putSvarint(int64(tbl.ctsShift))
+func encodeMP4TrackTable(w *binWriter, tbl *MP4TrackTable) error {
+	w.putUvarint(uint64(tbl.SampleCount))
+	w.putUvarint(uint64(tbl.ConstSize))
+	w.putSvarint(tbl.TotalDuration)
+	w.putSvarint(tbl.EditShift)
+	w.putSvarint(tbl.DTSShift)
+	w.putSvarint(int64(tbl.CTSShift))
 
-	w.putUvarint(uint64(len(tbl.stts)))
-	for _, e := range tbl.stts {
-		w.putUvarint(uint64(e.count))
-		w.putUvarint(uint64(e.delta))
+	w.putUvarint(uint64(len(tbl.STTS)))
+	for _, e := range tbl.STTS {
+		w.putUvarint(uint64(e.Count))
+		w.putUvarint(uint64(e.Delta))
 	}
 
-	w.putUvarint(uint64(len(tbl.ctts)))
-	for _, e := range tbl.ctts {
-		w.putUvarint(uint64(e.count))
-		w.putSvarint(int64(e.offset))
+	w.putUvarint(uint64(len(tbl.CTTS)))
+	for _, e := range tbl.CTTS {
+		w.putUvarint(uint64(e.Count))
+		w.putSvarint(int64(e.Offset))
 	}
 
-	w.putUvarint(uint64(len(tbl.stsc)))
+	w.putUvarint(uint64(len(tbl.STSC)))
 	var prevChunk uint32
-	for _, e := range tbl.stsc {
-		if e.firstChunk <= prevChunk || e.samplesPerChunk == 0 {
+	for _, e := range tbl.STSC {
+		if e.FirstChunk <= prevChunk || e.SamplesPerChunk == 0 {
 			return fmt.Errorf("%w: invalid stsc entry", cmaf.ErrInvalidIndexBlob)
 		}
-		w.putUvarint(uint64(e.firstChunk - prevChunk))
-		w.putUvarint(uint64(e.samplesPerChunk))
-		prevChunk = e.firstChunk
+		w.putUvarint(uint64(e.FirstChunk - prevChunk))
+		w.putUvarint(uint64(e.SamplesPerChunk))
+		prevChunk = e.FirstChunk
 	}
 
-	if tbl.hasSTSS {
+	if tbl.HasSTSS {
 		w.putByte(1)
-		w.putUvarint(uint64(len(tbl.stss)))
-		w.putDeltaU32(tbl.stss)
+		w.putUvarint(uint64(len(tbl.STSS)))
+		w.putDeltaU32(tbl.STSS)
 	} else {
 		w.putByte(0)
 	}
 
-	if len(tbl.co64) > 0 {
+	if len(tbl.CO64) > 0 {
 		w.putByte(1)
-		w.putUvarint(uint64(len(tbl.co64)))
+		w.putUvarint(uint64(len(tbl.CO64)))
 		var prev uint64
-		for _, off := range tbl.co64 {
+		for _, off := range tbl.CO64 {
 			w.putSvarint(int64(off - prev))
 			prev = off
 		}
 	} else {
 		w.putByte(0)
-		w.putUvarint(uint64(len(tbl.stco32)))
-		w.putDeltaU32(tbl.stco32)
+		w.putUvarint(uint64(len(tbl.STCO32)))
+		w.putDeltaU32(tbl.STCO32)
 	}
 
-	if tbl.constSize == 0 {
-		if uint32(len(tbl.sampleSizes)) != tbl.sampleCount {
+	if tbl.ConstSize == 0 {
+		if uint32(len(tbl.SampleSizes)) != tbl.SampleCount {
 			return fmt.Errorf("%w: sampleSizes length mismatch", cmaf.ErrInvalidIndexBlob)
 		}
-		w.putDeltaU32(tbl.sampleSizes)
+		w.putDeltaU32(tbl.SampleSizes)
 	}
 	return nil
 }
 
 func encodeMKVTablesSection(idx *BuiltIndex) ([]byte, error) {
-	m := idx.mkv
+	m := idx.MKV
 	if m == nil {
 		return nil, fmt.Errorf("%w: missing mkv index", cmaf.ErrInvalidIndexBlob)
 	}
-	if m.segDataOffset < 0 || m.segEndOffset < m.segDataOffset || m.timestampScale == 0 {
+	if m.SegDataOffset < 0 || m.SegEndOffset < m.SegDataOffset || m.TimestampScale == 0 {
 		return nil, fmt.Errorf("%w: invalid mkv segment bounds", cmaf.ErrInvalidIndexBlob)
 	}
-	if idx.VideoTrackIdx >= 0 && m.video == nil {
+	if idx.VideoTrackIdx >= 0 && m.Video == nil {
 		return nil, fmt.Errorf("%w: missing mkv video info", cmaf.ErrInvalidIndexBlob)
 	}
-	if len(m.audios) != len(idx.AudioTracks) {
+	if len(m.Audios) != len(idx.AudioTracks) {
 		return nil, fmt.Errorf("%w: mkv audio info count mismatch", cmaf.ErrInvalidIndexBlob)
 	}
-	if len(m.cues) > indexMaxMKVCues {
+	if len(m.Cues) > indexMaxMKVCues {
 		return nil, fmt.Errorf("%w: too many mkv cues", cmaf.ErrInvalidIndexBlob)
 	}
-	if int64(len(m.rawHeader)) > cmaf.MaxMKVHeaderElementBytes {
+	if int64(len(m.RawHeader)) > cmaf.MaxMKVHeaderElementBytes {
 		return nil, fmt.Errorf("%w: mkv raw header too large", cmaf.ErrInvalidIndexBlob)
 	}
 
 	var w binWriter
-	w.putUvarint(uint64(m.segDataOffset))
-	w.putUvarint(uint64(m.segEndOffset))
-	w.putUvarint(m.timestampScale)
+	w.putUvarint(uint64(m.SegDataOffset))
+	w.putUvarint(uint64(m.SegEndOffset))
+	w.putUvarint(m.TimestampScale)
 
 	if idx.VideoTrackIdx >= 0 {
-		w.putUvarint(m.video.trackNumber)
-		w.putUvarint(m.video.defaultDurNs)
+		w.putUvarint(m.Video.TrackNumber)
+		w.putUvarint(m.Video.DefaultDurNs)
 	}
-	for _, a := range m.audios {
+	for _, a := range m.Audios {
 		if a == nil {
 			return nil, fmt.Errorf("%w: nil mkv audio info", cmaf.ErrInvalidIndexBlob)
 		}
-		w.putUvarint(a.trackNumber)
-		w.putUvarint(a.defaultDurNs)
+		w.putUvarint(a.TrackNumber)
+		w.putUvarint(a.DefaultDurNs)
 	}
 
-	w.putBytes(m.rawHeader)
+	w.putBytes(m.RawHeader)
 
-	w.putUvarint(uint64(len(m.cues)))
-	if len(m.cues) > 0 {
+	w.putUvarint(uint64(len(m.Cues)))
+	if len(m.Cues) > 0 {
 		var prevCueTime int64
-		for _, c := range m.cues {
-			w.putSvarint(c.cueTime - prevCueTime)
-			prevCueTime = c.cueTime
+		for _, c := range m.Cues {
+			w.putSvarint(c.CueTime - prevCueTime)
+			prevCueTime = c.CueTime
 		}
 		var prevTimeMS int64
-		for _, c := range m.cues {
-			w.putSvarint(c.timeMS - prevTimeMS)
-			prevTimeMS = c.timeMS
+		for _, c := range m.Cues {
+			w.putSvarint(c.TimeMS - prevTimeMS)
+			prevTimeMS = c.TimeMS
 		}
 		var prevOff int64
-		for _, c := range m.cues {
-			w.putSvarint(c.clusterOffset - prevOff)
-			prevOff = c.clusterOffset
+		for _, c := range m.Cues {
+			w.putSvarint(c.ClusterOffset - prevOff)
+			prevOff = c.ClusterOffset
 		}
 	}
 	return w.buf, nil
@@ -587,254 +587,4 @@ func (w *binWriter) putDeltaU32(vals []uint32) {
 		w.putSvarint(cur - prev)
 		prev = cur
 	}
-}
-
-// --- Builder-only codec config parsing / synthesis helpers ---
-
-func parseESDSFullBox(payload []byte) (asc []byte, objectType byte, ok bool) {
-	if len(payload) < 8 {
-		return nil, 0, false
-	}
-	b := payload[4:]
-	pos := 0
-	readLen := func() (int, bool) {
-		val := 0
-		for i := 0; i < 4; i++ {
-			if pos >= len(b) {
-				return 0, false
-			}
-			cur := b[pos]
-			pos++
-			val = (val << 7) | int(cur&0x7F)
-			if (cur & 0x80) == 0 {
-				return val, true
-			}
-		}
-		return val, true
-	}
-
-	if pos >= len(b) || b[pos] != 0x03 {
-		return nil, 0, false
-	}
-	pos++
-	if _, ok := readLen(); !ok || pos+3 > len(b) {
-		return nil, 0, false
-	}
-	flags := b[pos+2]
-	pos += 3
-	if (flags & 0x80) != 0 {
-		pos += 2
-	}
-	if (flags & 0x40) != 0 {
-		if pos >= len(b) {
-			return nil, 0, false
-		}
-		pos += 1 + int(b[pos])
-	}
-	if (flags & 0x20) != 0 {
-		pos += 2
-	}
-	if pos >= len(b) || b[pos] != 0x04 {
-		return nil, 0, false
-	}
-	pos++
-	if _, ok := readLen(); !ok || pos+13 > len(b) {
-		return nil, 0, false
-	}
-	objectType = b[pos]
-	pos += 13
-	if objectType != 0x40 {
-		return nil, objectType, true
-	}
-	if pos >= len(b) || b[pos] != 0x05 {
-		return nil, 0, false
-	}
-	pos++
-	ascLen, ok := readLen()
-	if !ok || ascLen < 2 || pos+ascLen > len(b) {
-		return nil, 0, false
-	}
-	out := make([]byte, ascLen)
-	copy(out, b[pos:pos+ascLen])
-	return out, objectType, true
-}
-
-var aacSampleRateTable = [...]int{
-	96000, 88200, 64000, 48000, 44100, 32000,
-	24000, 22050, 16000, 12000, 11025, 8000, 7350,
-}
-
-func synthesizeAACAudioSpecificConfig(aot, sampleRate, channels int) ([]byte, error) {
-	if aot <= 0 || aot > 30 || channels <= 0 || channels > 8 {
-		return nil, cmaf.ErrFallback{Reason: "aac_invalid_params"}
-	}
-	srIdx := -1
-	for i, sr := range aacSampleRateTable {
-		if sr == sampleRate {
-			srIdx = i
-			break
-		}
-	}
-	if srIdx < 0 {
-		return nil, cmaf.ErrFallback{Reason: "aac_unsupported_sample_rate"}
-	}
-	chCfg := channels
-	if channels == 8 {
-		chCfg = 7
-	}
-	b0 := byte(aot<<3) | byte((srIdx>>1)&0x07)
-	b1 := byte((srIdx&0x01)<<7) | byte((chCfg&0x0F)<<3)
-	return []byte{b0, b1}, nil
-}
-
-func parseFLACMetadata(in []byte) (sampleRate uint32, channels uint16, bitDepth uint16, ok bool) {
-	dfla, err := cmaf.BuildDFLaPayload(in)
-	if err != nil || len(dfla) < 4+4+34 {
-		return 0, 0, 0, false
-	}
-	si := dfla[8 : 8+34]
-	val := binary.BigEndian.Uint32(si[10:14])
-	sr := val >> 12
-	ch := ((val >> 9) & 0x07) + 1
-	bd := ((val >> 4) & 0x1F) + 1
-	if sr == 0 || ch == 0 {
-		return 0, 0, 0, false
-	}
-	return sr, uint16(ch), uint16(bd), true
-}
-
-var ac3SampleRateTable = [...]uint32{48000, 44100, 32000}
-
-var ac3ChannelCounts = [...]uint16{2, 1, 2, 3, 3, 4, 4, 5}
-
-func synthesizeDAC3FromFrame(frame []byte) (dac3 []byte, sampleRate uint32, channels uint16, err error) {
-	if len(frame) < 8 || frame[0] != 0x0B || frame[1] != 0x77 {
-		return nil, 0, 0, cmaf.ErrFallback{Reason: "ac3_invalid_syncframe"}
-	}
-	fscod := (frame[4] >> 6) & 0x03
-	frmsizecod := frame[4] & 0x3F
-	bsid := (frame[5] >> 3) & 0x1F
-	bsmod := frame[5] & 0x07
-	if bsid > 10 || int(fscod) >= len(ac3SampleRateTable) {
-		return nil, 0, 0, cmaf.ErrFallback{Reason: "ac3_invalid_header"}
-	}
-	br := cmafBitReader{data: frame[6:]}
-	acmod, ok := br.readBits(3)
-	if !ok {
-		return nil, 0, 0, cmaf.ErrFallback{Reason: "ac3_truncated_header"}
-	}
-	if (acmod&0x01) != 0 && acmod != 1 {
-		if !br.skipBits(2) {
-			return nil, 0, 0, cmaf.ErrFallback{Reason: "ac3_truncated_header"}
-		}
-	}
-	if (acmod & 0x04) != 0 {
-		if !br.skipBits(2) {
-			return nil, 0, 0, cmaf.ErrFallback{Reason: "ac3_truncated_header"}
-		}
-	}
-	if acmod == 2 {
-		if !br.skipBits(2) {
-			return nil, 0, 0, cmaf.ErrFallback{Reason: "ac3_truncated_header"}
-		}
-	}
-	lfeon, ok := br.readBits(1)
-	if !ok {
-		return nil, 0, 0, cmaf.ErrFallback{Reason: "ac3_truncated_header"}
-	}
-	bitRateCode := frmsizecod >> 1
-	val := uint32(fscod)<<22 |
-		uint32(bsid)<<17 |
-		uint32(bsmod)<<14 |
-		uint32(acmod)<<11 |
-		uint32(lfeon)<<10 |
-		uint32(bitRateCode)<<5
-	dac3 = []byte{byte(val >> 16), byte(val >> 8), byte(val)}
-	ch := ac3ChannelCounts[acmod]
-	if lfeon != 0 {
-		ch++
-	}
-	return dac3, ac3SampleRateTable[fscod], ch, nil
-}
-
-func synthesizeDEC3FromFrame(frame []byte) (dec3 []byte, sampleRate uint32, channels uint16, err error) {
-	if len(frame) < 8 || frame[0] != 0x0B || frame[1] != 0x77 {
-		return nil, 0, 0, cmaf.ErrFallback{Reason: "eac3_invalid_syncframe"}
-	}
-	br := cmafBitReader{data: frame[2:]}
-	strmtyp, ok1 := br.readBits(2)
-	_, ok2 := br.readBits(3)
-	frmsiz, ok3 := br.readBits(11)
-	fscod, ok4 := br.readBits(2)
-	fscod2OrBlk, ok5 := br.readBits(2)
-	acmod, ok6 := br.readBits(3)
-	lfeon, ok7 := br.readBits(1)
-	bsid, ok8 := br.readBits(5)
-	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 {
-		return nil, 0, 0, cmaf.ErrFallback{Reason: "eac3_truncated_header"}
-	}
-	if strmtyp != 0 || bsid < 11 || bsid > 16 || int(fscod) >= len(ac3SampleRateTable) {
-		return nil, 0, 0, cmaf.ErrFallback{Reason: "eac3_unsupported_header"}
-	}
-	frameBytes := int(frmsiz+1) * 2
-	if len(frame) > frameBytes+2 && frame[frameBytes] == 0x0B && frame[frameBytes+1] == 0x77 {
-		return nil, 0, 0, cmaf.ErrFallback{Reason: "eac3_dependent_substream"}
-	}
-	var numBlocks uint32
-	switch fscod2OrBlk {
-	case 0:
-		numBlocks = 1
-	case 1:
-		numBlocks = 2
-	case 2:
-		numBlocks = 3
-	default:
-		numBlocks = 6
-	}
-	sr := ac3SampleRateTable[fscod]
-	dataRateKbps := (uint64(frameBytes) * 8 * uint64(sr)) / (uint64(numBlocks) * 256 * 1000)
-	if dataRateKbps > 0x1FFF {
-		dataRateKbps = 0x1FFF
-	}
-	b01 := uint16(dataRateKbps) << 3
-	b234 := uint32(fscod)<<22 |
-		uint32(bsid)<<17 |
-		uint32(acmod)<<10 |
-		uint32(lfeon)<<9
-	dec3 = []byte{
-		byte(b01 >> 8), byte(b01),
-		byte(b234 >> 16), byte(b234 >> 8), byte(b234),
-	}
-	ch := ac3ChannelCounts[acmod]
-	if lfeon != 0 {
-		ch++
-	}
-	return dec3, sr, ch, nil
-}
-
-type cmafBitReader struct {
-	data []byte
-	pos  int
-}
-
-func (r *cmafBitReader) readBits(n int) (uint32, bool) {
-	if n < 0 || n > 32 || r.pos+n > len(r.data)*8 {
-		return 0, false
-	}
-	var v uint32
-	for i := 0; i < n; i++ {
-		byteIdx := r.pos >> 3
-		bitIdx := 7 - (r.pos & 7)
-		v = (v << 1) | uint32((r.data[byteIdx]>>bitIdx)&1)
-		r.pos++
-	}
-	return v, true
-}
-
-func (r *cmafBitReader) skipBits(n int) bool {
-	if n < 0 || r.pos+n > len(r.data)*8 {
-		return false
-	}
-	r.pos += n
-	return true
 }

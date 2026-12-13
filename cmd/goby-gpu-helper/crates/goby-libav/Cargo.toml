@@ -1,0 +1,9 @@
+[package]
+name = "goby-libav"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+goby-helper-wire.workspace = true
+goby-mediaframe.workspace = true

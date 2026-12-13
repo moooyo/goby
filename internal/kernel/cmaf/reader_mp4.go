@@ -54,7 +54,10 @@ type mp4TrackTable struct {
 	// Edit list timing adjustments (in track media timescale):
 	// effectivePTS(i) = dts(i) + cts(i) + editShift
 	// Muxing uses adjDTS(i) = dts(i) + dtsShift, adjCTS(i) = cts(i) + ctsShift,
-	// with dtsShift + ctsShift == editShift and adjDTS >= 0 for all emitted samples.
+	// with dtsShift + ctsShift == editShift. When a negative dtsShift pushes
+	// leading decode times below 0 on the initial segment, buildMP4SegmentTrack
+	// clamps the leading DTS prefix monotonically from 0 while preserving
+	// adjDTS + adjCTS == effectivePTS and adjCTS >= 0 (trun v0).
 	editShift int64
 	dtsShift  int64
 	ctsShift  int32
@@ -469,8 +472,86 @@ func assignSampleBuf(req sampleReadReq, data []byte, videoBufs, audioBufs [][]by
 }
 
 func buildMP4SegmentTrack(tbl *mp4TrackTable, trackID uint32, start int, bufs [][]byte, isAudio bool) (SegmentTrack, error) {
-	samples := make([]Sample, len(bufs))
-	baseDTS := max(int64(0), tbl.dtsAt(start)+tbl.dtsShift)
+	n := len(bufs)
+	samples := make([]Sample, n)
+	if n == 0 {
+		return SegmentTrack{
+			TrackID:             trackID,
+			Codec:               tbl.cfg.Codec,
+			BaseMediaDecodeTime: 0,
+			Samples:             samples,
+		}, nil
+	}
+
+	rawBaseDTS := tbl.dtsAt(start) + tbl.dtsShift
+	if rawBaseDTS >= 0 {
+		for i, raw := range bufs {
+			sIdx := start + i
+			norm, err := NormalizeSample(tbl.cfg, raw)
+			if err != nil {
+				return SegmentTrack{}, err
+			}
+			isSync := true
+			if !isAudio {
+				isSync = tbl.isSyncSample(sIdx)
+			}
+			samples[i] = Sample{
+				Data:      norm,
+				Duration:  tbl.durationAt(sIdx),
+				CTSOffset: tbl.ctsAt(sIdx) + tbl.ctsShift,
+				IsSync:    isSync,
+			}
+		}
+		return SegmentTrack{
+			TrackID:             trackID,
+			Codec:               tbl.cfg.Codec,
+			BaseMediaDecodeTime: uint64(rawBaseDTS),
+			Samples:             samples,
+		}, nil
+	}
+
+	// When a negative dtsShift (from an edit list skipping initial B-frame
+	// reorder delay or pre-roll) pushes the leading decode times below 0,
+	// tfdt cannot encode negative timestamps. Clamp only the leading negative
+	// DTS prefix monotonically starting at 0 while preserving every sample's
+	// exact presentation time (adjDTS + adjCTS == wantPTS) and keeping
+	// adjCTS >= 0 so the segment emits trun v0 with zero FFmpeg/MSE dts_shift
+	// drift and exact cross-segment tfdt continuity.
+	minStep := int64(1)
+	if tbl.cfg.Timescale > 90_000 {
+		minStep = (int64(tbl.cfg.Timescale) + 89_999) / 90_000
+	}
+
+	wantDTS := make([]int64, n)
+	wantPTS := make([]int64, n)
+	origDur := make([]uint32, n)
+	adjDTS := make([]int64, n)
+
+	curRawDTS := rawBaseDTS
+	for i := 0; i < n; i++ {
+		sIdx := start + i
+		dur := tbl.durationAt(sIdx)
+		origDur[i] = dur
+		wantDTS[i] = curRawDTS
+		wantPTS[i] = curRawDTS + int64(tbl.ctsAt(sIdx)) + int64(tbl.ctsShift)
+		curRawDTS += int64(dur)
+
+		d := wantDTS[i]
+		if i == 0 {
+			if d < 0 {
+				d = 0
+			}
+		} else if d <= adjDTS[i-1] {
+			step := minStep
+			if step > 1 && adjDTS[i-1]+step > wantPTS[i] {
+				step = 1
+			}
+			d = adjDTS[i-1] + step
+		}
+		adjDTS[i] = d
+	}
+
+	segEndRawDTS := curRawDTS
 	for i, raw := range bufs {
 		sIdx := start + i
 		norm, err := NormalizeSample(tbl.cfg, raw)
@@ -481,17 +562,31 @@ func buildMP4SegmentTrack(tbl *mp4TrackTable, trackID uint32, start int, bufs []
 		if !isAudio {
 			isSync = tbl.isSyncSample(sIdx)
 		}
+		var dur uint32
+		if i+1 < n {
+			dur = uint32(adjDTS[i+1] - adjDTS[i])
+		} else if segEndRawDTS > adjDTS[i] {
+			dur = uint32(segEndRawDTS - adjDTS[i])
+		} else {
+			dur = origDur[i]
+		}
+		cts64 := wantPTS[i] - adjDTS[i]
+		if cts64 < 0 {
+			cts64 = 0
+		} else if cts64 > math.MaxInt32 {
+			cts64 = math.MaxInt32
+		}
 		samples[i] = Sample{
 			Data:      norm,
-			Duration:  tbl.durationAt(sIdx),
-			CTSOffset: tbl.ctsAt(sIdx) + tbl.ctsShift,
+			Duration:  dur,
+			CTSOffset: int32(cts64),
 			IsSync:    isSync,
 		}
 	}
 	return SegmentTrack{
 		TrackID:             trackID,
 		Codec:               tbl.cfg.Codec,
-		BaseMediaDecodeTime: uint64(baseDTS),
+		BaseMediaDecodeTime: uint64(adjDTS[0]),
 		Samples:             samples,
 	}, nil
 }

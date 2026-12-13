@@ -13,7 +13,6 @@ import (
 
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
-	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
@@ -208,12 +207,15 @@ func TestPG17Wave1DualChannelBusAndAuthGen(t *testing.T) {
 }
 
 // TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles verifies PR-M1 against real FFmpeg:
-//   - Synthesizes a real MKV containing H.264 video + non-CMAF PCM audio + embedded SRT text subtitle.
-//   - Indexes it in pure Go via cmaftest.BuildIndex and round-trips goby.idx.v2 binary codec.
+//   - Synthesizes a real MKV containing H.264/AV1 video + non-CMAF PCM audio + embedded SRT text subtitle.
+//   - Indexes it via the real Rust goby-cpu-helper (build_index) into goby.idx.v2 and decodes via UnmarshalMultiAudioIndex.
 //   - Slices a raw Matroska Demux-at-Edge window via cmaf.WriteMKVRawWindow and proves real FFmpeg
 //     cleanly decodes both video and non-CMAF PCM audio from the sliced stream.
 //   - Extracts embedded SRT subtitles on the fly via cmaf.ExtractMKVTextSubtitles + RenderWebVTT.
 func TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles(t *testing.T) {
+	if resolveTestCPUHelperBin() == "" {
+		t.Skip("goby-cpu-helper not available (set GOBY_CPU_HELPER_BIN/GOBY_HELPER_BIN or put on PATH)")
+	}
 	ffmpegBin, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		t.Skip("ffmpeg not available")
@@ -278,33 +280,13 @@ func TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles(t *testing.T) {
 		t.Fatalf("open mkv: %v", err)
 	}
 	defer func() { _ = f.Close() }()
-	fi, err := f.Stat()
-	if err != nil {
-		t.Fatalf("stat mkv: %v", err)
-	}
 
-	idx, err := cmaftest.BuildIndex(f, fi.Size(), 0, nil)
-	if err != nil {
-		t.Fatalf("BuildIndex(real MKV): %v", err)
+	_, idx2, _ := buildIndexViaRealRustHelper(t, ctx, mkvPath, 0, nil)
+	if len(idx2.AudioTracks) != 1 || idx2.AudioTracks[0].CMAFMuxable {
+		t.Fatalf("expected 1 non-CMAF PCM audio track, got %+v", idx2.AudioTracks)
 	}
-	if len(idx.AudioTracks) != 1 || idx.AudioTracks[0].CMAFMuxable {
-		t.Fatalf("expected 1 non-CMAF PCM audio track, got %+v", idx.AudioTracks)
-	}
-	if len(idx.SubtitleTracks) != 1 {
-		t.Fatalf("expected 1 embedded subtitle track, got %+v", idx.SubtitleTracks)
-	}
-
-	// Round-trip through goby.idx.v2 binary serializer.
-	blobBytes, err := cmaftest.MarshalMultiAudioIndex(idx, fi.ModTime().UnixNano(), cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
-	if err != nil {
-		t.Fatalf("MarshalMultiAudioIndex(v2): %v", err)
-	}
-	idx2, _, err := cmaf.UnmarshalMultiAudioIndex(blobBytes, fi.Size())
-	if err != nil {
-		t.Fatalf("UnmarshalMultiAudioIndex(v2): %v", err)
-	}
-	if len(idx2.AudioTracks) != 1 || len(idx2.SubtitleTracks) != 1 {
-		t.Fatalf("v2 round-trip lost tracks: audio=%d sub=%d", len(idx2.AudioTracks), len(idx2.SubtitleTracks))
+	if len(idx2.SubtitleTracks) != 1 {
+		t.Fatalf("expected 1 embedded subtitle track, got %+v", idx2.SubtitleTracks)
 	}
 
 	// Slice raw Matroska window [4000ms, 8000ms) and verify real ffprobe sees video + pcm_s16le + subrip.

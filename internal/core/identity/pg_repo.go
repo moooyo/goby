@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 // PGRepository persists identity, library grants, sessions, and revocations
@@ -32,10 +34,7 @@ func (r *PGRepository) CreateUser(ctx context.Context, user User) (User, error) 
 	if err != nil {
 		return User{}, err
 	}
-	blockedTags := user.BlockedTags
-	if blockedTags == nil {
-		blockedTags = []string{}
-	}
+	blockedTags := pg.NormalizeLowerTags(user.BlockedTags)
 	libs := normalizeLibraryIDs(user.AllowedLibraries)
 
 	tx, err := r.pool.Begin(ctx)
@@ -259,9 +258,7 @@ func (r *PGRepository) UpdateUserPolicy(ctx context.Context, userID int64, updat
 	if err != nil {
 		return User{}, err
 	}
-	if u.BlockedTags == nil {
-		u.BlockedTags = []string{}
-	}
+	u.BlockedTags = pg.NormalizeLowerTags(u.BlockedTags)
 
 	err = tx.QueryRow(ctx, `
 		UPDATE users

@@ -7,9 +7,10 @@ import (
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
-// testGoMediaIndexBuilder implements MediaIndexBuilder using the pure-Go test
-// reference builder so standalone `go test ./internal/mediaplane/...` runs
-// without spawning the Rust goby-gpu-helper binary.
+// testGoMediaIndexBuilder implements MediaIndexBuilder using lockstep
+// synthetic fixtures registered in cmaftest so standalone
+// `go test ./internal/mediaplane/...` runs offline without container parsing
+// or spawning the Rust goby-cpu-helper binary.
 type testGoMediaIndexBuilder struct{}
 
 var _ MediaIndexBuilder = testGoMediaIndexBuilder{}
@@ -29,9 +30,5 @@ func (testGoMediaIndexBuilder) BuildMediaIndex(
 	defer func() { _ = ra.Close() }()
 
 	opts := cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true}
-	blob, err := cmaftest.BuildIndexBlob(ra, size, videoIdx, audioIdxs, sourceMtimeNS, opts)
-	if err != nil && len(audioIdxs) > 0 {
-		blob, err = cmaftest.BuildIndexBlob(ra, size, videoIdx, nil, sourceMtimeNS, opts)
-	}
-	return blob, err
+	return cmaftest.BuildRegisteredIndexBlob(ra, size, videoIdx, audioIdxs, sourceMtimeNS, opts)
 }

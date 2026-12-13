@@ -10,218 +10,6 @@ import (
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 )
 
-type synthMultiMP4Track struct {
-	synthMP4Track
-	language string
-}
-
-func buildMultiAudioSyntheticMP4(movieTS, movieDur uint32, tracks []synthMultiMP4Track) []byte {
-	ftypW := newBoxWriter(32)
-	ftyp := ftypW.beginBox("ftyp")
-	ftypW.fourCC("isom")
-	ftypW.u32(0)
-	ftypW.fourCC("isom")
-	ftypW.endBox(ftyp)
-	ftypBytes := ftypW.bytes()
-
-	mdatBase := len(ftypBytes) + 8
-	var mdatPayload []byte
-	type trackLayout struct {
-		chunkOffsets []uint64
-		stsc         []mp4STSCEntry
-	}
-	layouts := make([]trackLayout, len(tracks))
-	for ti, tr := range tracks {
-		stride := tr.chunkStride
-		if stride <= 0 {
-			stride = 1
-		}
-		var offsets []uint64
-		var stsc []mp4STSCEntry
-		for s := 0; s < len(tr.samples); {
-			chunkNum := uint32(len(offsets) + 1)
-			offsets = append(offsets, uint64(mdatBase+len(mdatPayload)))
-			cnt := stride
-			if s+cnt > len(tr.samples) {
-				cnt = len(tr.samples) - s
-			}
-			if len(stsc) == 0 || stsc[len(stsc)-1].samplesPerChunk != uint32(cnt) {
-				stsc = append(stsc, mp4STSCEntry{firstChunk: chunkNum, samplesPerChunk: uint32(cnt)})
-			}
-			for k := 0; k < cnt; k++ {
-				mdatPayload = append(mdatPayload, tr.samples[s+k]...)
-			}
-			s += cnt
-		}
-		layouts[ti] = trackLayout{chunkOffsets: offsets, stsc: stsc}
-	}
-
-	w := newBoxWriter(len(ftypBytes) + len(mdatPayload) + 4096)
-	w.raw(ftypBytes)
-
-	mdat := w.beginBox("mdat")
-	w.raw(mdatPayload)
-	w.endBox(mdat)
-
-	moov := w.beginBox("moov")
-	mvhd := w.beginFullBox("mvhd", 0, 0)
-	w.u32(0)
-	w.u32(0)
-	w.u32(movieTS)
-	w.u32(movieDur)
-	w.i32(0x00010000)
-	w.i16(0x0100)
-	w.zeros(10)
-	w.raw(identityMatrix[:])
-	w.zeros(24)
-	w.u32(uint32(len(tracks) + 1))
-	w.endBox(mvhd)
-
-	for ti, tr := range tracks {
-		trak := w.beginBox("trak")
-
-		tkhd := w.beginFullBox("tkhd", 0, 3)
-		w.u32(0)
-		w.u32(0)
-		w.u32(uint32(ti + 1))
-		w.u32(0)
-		w.u32(movieDur)
-		w.zeros(8)
-		w.i16(0)
-		w.i16(0)
-		w.i16(0)
-		w.u16(0)
-		w.raw(identityMatrix[:])
-		w.u32(uint32(tr.width) << 16)
-		w.u32(uint32(tr.height) << 16)
-		w.endBox(tkhd)
-
-		if len(tr.elst) > 0 {
-			edts := w.beginBox("edts")
-			elst := w.beginBox("elst")
-			w.raw(tr.elst)
-			w.endBox(elst)
-			w.endBox(edts)
-		}
-
-		mdia := w.beginBox("mdia")
-		mdhd := w.beginFullBox("mdhd", 0, 0)
-		w.u32(0)
-		w.u32(0)
-		w.u32(tr.timescale)
-		var mdDur uint32
-		for _, e := range tr.stts {
-			mdDur += e.count * e.delta
-		}
-		w.u32(mdDur)
-		w.u16(encodeISO639Lang(tr.language))
-		w.u16(0)
-		w.endBox(mdhd)
-
-		hdlr := w.beginFullBox("hdlr", 0, 0)
-		w.u32(0)
-		w.fourCC(tr.handler)
-		w.zeros(12)
-		w.u8(0)
-		w.endBox(hdlr)
-
-		minf := w.beginBox("minf")
-		stbl := w.beginBox("stbl")
-
-		stsd := w.beginFullBox("stsd", 0, 0)
-		w.u32(1)
-		se := w.beginBox(tr.fourCC)
-		if tr.handler == "vide" {
-			w.zeros(6)
-			w.u16(1)
-			w.zeros(16)
-			w.u16(tr.width)
-			w.u16(tr.height)
-			w.u32(0x00480000)
-			w.u32(0x00480000)
-			w.u32(0)
-			w.u16(1)
-			w.zeros(32)
-			w.u16(0x0018)
-			w.u16(0xFFFF)
-		} else {
-			w.zeros(6)
-			w.u16(1)
-			w.zeros(8)
-			w.u16(tr.channels)
-			w.u16(16)
-			w.u16(0)
-			w.u16(0)
-			w.u32(tr.sampleRate << 16)
-		}
-		if tr.cfgBoxType != "" {
-			cb := w.beginBox(tr.cfgBoxType)
-			w.raw(tr.cfgPayload)
-			w.endBox(cb)
-		}
-		w.endBox(se)
-		w.endBox(stsd)
-
-		stts := w.beginFullBox("stts", 0, 0)
-		w.u32(uint32(len(tr.stts)))
-		for _, e := range tr.stts {
-			w.u32(e.count)
-			w.u32(e.delta)
-		}
-		w.endBox(stts)
-
-		if len(tr.ctts) > 0 {
-			ctts := w.beginFullBox("ctts", 1, 0)
-			w.u32(uint32(len(tr.ctts)))
-			for _, e := range tr.ctts {
-				w.u32(e.count)
-				w.i32(e.offset)
-			}
-			w.endBox(ctts)
-		}
-
-		if len(tr.stss) > 0 {
-			stss := w.beginFullBox("stss", 0, 0)
-			w.u32(uint32(len(tr.stss)))
-			for _, s := range tr.stss {
-				w.u32(s)
-			}
-			w.endBox(stss)
-		}
-
-		stsc := w.beginFullBox("stsc", 0, 0)
-		w.u32(uint32(len(layouts[ti].stsc)))
-		for _, e := range layouts[ti].stsc {
-			w.u32(e.firstChunk)
-			w.u32(e.samplesPerChunk)
-			w.u32(1)
-		}
-		w.endBox(stsc)
-
-		stsz := w.beginFullBox("stsz", 0, 0)
-		w.u32(0)
-		w.u32(uint32(len(tr.samples)))
-		for _, s := range tr.samples {
-			w.u32(uint32(len(s)))
-		}
-		w.endBox(stsz)
-
-		stco := w.beginFullBox("stco", 0, 0)
-		w.u32(uint32(len(layouts[ti].chunkOffsets)))
-		for _, off := range layouts[ti].chunkOffsets {
-			w.u32(uint32(off))
-		}
-		w.endBox(stco)
-
-		w.endBox(stbl)
-		w.endBox(minf)
-		w.endBox(mdia)
-		w.endBox(trak)
-	}
-	w.endBox(moov)
-	return w.bytes()
-}
-
 func inspectSingleTrackInit(t *testing.T, initBytes []byte) (trackID uint32, handler string, timescale uint32, lang string) {
 	t.Helper()
 	top := parseBoxTree(t, initBytes)
@@ -313,84 +101,74 @@ func TestMultiAudioMP4DemuxAndTFDTAlignment(t *testing.T) {
 		a1Samples[i] = []byte{0xFC, byte(i + 1), 0xDD, 0xCC}
 	}
 
-	makeDelayELST := func(movieDelayMS uint32, movieDurMS uint32) []byte {
-		w := newBoxWriter(36)
-		w.u8(0)
-		w.u24(0)
-		w.u32(2)
-		w.u32(movieDelayMS)
-		w.i32(-1)
-		w.i16(1)
-		w.i16(0)
-		w.u32(movieDurMS)
-		w.i32(0)
-		w.i16(1)
-		w.i16(0)
-		return w.bytes()
-	}
-	elstBytes := makeDelayELST(500, 2000)
-
 	opusDOps, err := cmaf.OpusHeadToDOps(sampleOpusHead(6, 312, 48000, 0, 1, []byte{4, 2, 0, 4, 1, 2, 3, 5}))
 	if err != nil {
 		t.Fatalf("OpusHeadToDOps: %v", err)
 	}
 
-	mp4Bytes := buildMultiAudioSyntheticMP4(1000, 2500, []synthMultiMP4Track{
-		{
-			synthMP4Track: synthMP4Track{
-				handler:     "vide",
-				timescale:   90000,
-				width:       1920,
-				height:      1080,
-				fourCC:      "avc1",
-				cfgBoxType:  "avcC",
-				cfgPayload:  sampleAVCC(4),
-				elst:        elstBytes,
-				stts:        []mp4STTSEntry{{count: 8, delta: 22500}},
-				stss:        []uint32{1, 5},
-				samples:     vSamples,
-				chunkStride: 2,
+	mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+		MovieTimescale: 1000,
+		MovieDuration:  2500,
+		Video: &cmaftest.SyntheticMP4TrackSpec{
+			ContainerTrackIndex: 0,
+			Config: cmaf.TrackConfig{
+				TrackID:       1,
+				Codec:         cmaf.CodecH264,
+				Timescale:     90000,
+				Width:         1920,
+				Height:        1080,
+				Language:      "und",
+				CodecConfig:   sampleAVCC(4),
+				NALLengthSize: 4,
 			},
-			language: "und",
+			EditShift:   45000, // +500ms @ 90kHz
+			STTS:        []cmaftest.MP4STTSEntry{{Count: 8, Delta: 22500}},
+			STSS:        []uint32{1, 5},
+			Samples:     vSamples,
+			ChunkStride: 2,
 		},
-		{
-			synthMP4Track: synthMP4Track{
-				handler:     "soun",
-				timescale:   48000,
-				sampleRate:  48000,
-				channels:    2,
-				fourCC:      "mp4a",
-				cfgBoxType:  "esds",
-				cfgPayload:  cmaf.BuildESDSPayload(sampleAACASC(2, 3, 2), 128000, 128000),
-				elst:        elstBytes,
-				stts:        []mp4STTSEntry{{count: 8, delta: 12000}},
-				samples:     a0Samples,
-				chunkStride: 2,
+		Audios: []cmaftest.SyntheticMP4TrackSpec{
+			{
+				ContainerTrackIndex: 1,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecAAC,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    2,
+					SampleSize:  16,
+					Language:    "eng",
+					CodecConfig: sampleAACASC(2, 3, 2),
+				},
+				EditShift:   24000, // +500ms @ 48kHz
+				STTS:        []cmaftest.MP4STTSEntry{{Count: 8, Delta: 12000}},
+				Samples:     a0Samples,
+				ChunkStride: 2,
 			},
-			language: "eng",
-		},
-		{
-			synthMP4Track: synthMP4Track{
-				handler:     "soun",
-				timescale:   48000,
-				sampleRate:  48000,
-				channels:    6,
-				fourCC:      "Opus",
-				cfgBoxType:  "dOps",
-				cfgPayload:  opusDOps,
-				elst:        elstBytes,
-				stts:        []mp4STTSEntry{{count: 8, delta: 12000}},
-				samples:     a1Samples,
-				chunkStride: 2,
+			{
+				ContainerTrackIndex: 2,
+				Config: cmaf.TrackConfig{
+					TrackID:     3,
+					Codec:       cmaf.CodecOpus,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    6,
+					SampleSize:  16,
+					Language:    "jpn",
+					CodecConfig: opusDOps,
+				},
+				EditShift:   24000, // +500ms @ 48kHz
+				STTS:        []cmaftest.MP4STTSEntry{{Count: 8, Delta: 12000}},
+				Samples:     a1Samples,
+				ChunkStride: 2,
 			},
-			language: "jpn",
 		},
 	})
 
 	r := bytes.NewReader(mp4Bytes)
-	idx, err := cmaftest.IndexMultiAudio(r, int64(len(mp4Bytes)), 0, []int{1, 2})
+	idx, err := cmaftest.UnmarshalBuiltIndex(built)
 	if err != nil {
-		t.Fatalf("IndexMultiAudio(MP4): %v", err)
+		t.Fatalf("UnmarshalBuiltIndex(MP4): %v", err)
 	}
 	if idx.Container != "mp4" {
 		t.Fatalf("Container = %q, want mp4", idx.Container)
@@ -576,13 +354,86 @@ func TestMultiAudioMKVDemuxAndTFDTAlignment(t *testing.T) {
 	}
 	cuesElem := ebmlElem(mkvIDCues, append(makeCuePoint(1000, c0Pos), makeCuePoint(2000, c1Pos)...))
 
+	ebmlHdr := makeMKVHeader()
 	segPayload := bytes.Join([][]byte{infoElem, tracksElem, c0, c1, cuesElem}, nil)
-	mkvBytes := append(makeMKVHeader(), ebmlElem(mkvIDSegment, segPayload)...)
+	segHdr := appendEBMLSize(appendEBMLID(nil, mkvIDSegment), uint64(len(segPayload)))
+	mkvBytes := bytes.Join([][]byte{ebmlHdr, segHdr, segPayload}, nil)
+	segDataOff := int64(len(ebmlHdr) + len(segHdr))
+	cues := []cmaftest.MKVCueEntry{
+		{CueTime: 1000, TimeMS: 1000, ClusterOffset: segDataOff + int64(c0Pos)},
+		{CueTime: 2000, TimeMS: 2000, ClusterOffset: segDataOff + int64(c1Pos)},
+	}
+	vCfg := cmaf.TrackConfig{
+		TrackID:       1,
+		Codec:         cmaf.CodecHEVC,
+		Timescale:     1000,
+		Duration:      3000,
+		Language:      "und",
+		Width:         1920,
+		Height:        1080,
+		CodecConfig:   hvcc,
+		NALLengthSize: 4,
+	}
+	builtMKV := &cmaftest.BuiltIndex{
+		Container:     "mkv",
+		DurationMS:    3000,
+		OriginMS:      1000,
+		VideoTrack:    &vCfg,
+		VideoTrackIdx: 0,
+		AudioTracks: []cmaf.MultiAudioTrack{
+			{
+				ContainerTrackIndex: 1,
+				TrackNumber:         2,
+				CodecID:             "A_AAC",
+				CMAFMuxable:         true,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecAAC,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    2,
+					SampleSize:  16,
+					Language:    "eng",
+					CodecConfig: aacASC,
+				},
+			},
+			{
+				ContainerTrackIndex: 2,
+				TrackNumber:         3,
+				CodecID:             "A_AC3",
+				CMAFMuxable:         true,
+				Config: cmaf.TrackConfig{
+					TrackID:     3,
+					Codec:       cmaf.CodecAC3,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    6,
+					SampleSize:  16,
+					Language:    "jpn",
+					CodecConfig: []byte{0x10, 0x3D, 0xC0},
+				},
+			},
+		},
+		Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cues),
+		MKV: &cmaftest.MKVIndexData{
+			FileSize:       int64(len(mkvBytes)),
+			SegDataOffset:  segDataOff,
+			SegEndOffset:   int64(len(mkvBytes)),
+			TimestampScale: 1_000_000,
+			Video:          &cmaftest.MKVTrackInfo{TrackNumber: 1, DefaultDurNs: 500_000_000},
+			Audios: []*cmaftest.MKVTrackInfo{
+				{TrackNumber: 2, DefaultDurNs: 500_000_000},
+				{TrackNumber: 3, DefaultDurNs: 500_000_000},
+			},
+			RawHeader: cmaftest.BuildMKVRawHeader(ebmlHdr, infoElem, tracksElem),
+			Cues:      cues,
+		},
+	}
 
 	r := bytes.NewReader(mkvBytes)
-	idx, err := cmaftest.IndexMultiAudio(r, int64(len(mkvBytes)), 0, []int{1, 2})
+	idx, err := cmaftest.UnmarshalBuiltIndex(builtMKV)
 	if err != nil {
-		t.Fatalf("IndexMultiAudio(MKV): %v", err)
+		t.Fatalf("UnmarshalBuiltIndex(MKV): %v", err)
 	}
 	if idx.Container != "mkv" {
 		t.Fatalf("Container = %q, want mkv", idx.Container)
@@ -706,19 +557,5 @@ func TestSingleTrackInitHelpersAndValidation(t *testing.T) {
 	}
 	if _, err := cmaf.BuildAudioOnlyInitSegment(cmaf.TrackConfig{Codec: cmaf.CodecH264, Timescale: 90000}); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for video codec in BuildAudioOnlyInitSegment, got %v", err)
-	}
-
-	dummy := bytes.NewReader(make([]byte, 32))
-	if _, err := cmaftest.IndexMultiAudio(dummy, 32, -1, nil); !errors.Is(err, cmaf.ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported for no tracks, got %v", err)
-	}
-	if _, err := cmaftest.IndexMultiAudio(dummy, 32, 0, []int{0}); !errors.Is(err, cmaf.ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported for duplicate video/audio index, got %v", err)
-	}
-	if _, err := cmaftest.IndexMultiAudio(dummy, 32, 0, []int{1, 1}); !errors.Is(err, cmaf.ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported for duplicate audio index, got %v", err)
-	}
-	if _, err := cmaftest.IndexMultiAudio(dummy, 32, 0, []int{-1}); !errors.Is(err, cmaf.ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported for negative audio index, got %v", err)
 	}
 }

@@ -22,6 +22,8 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -3073,7 +3075,7 @@ func decodeJSON(t *testing.T, resp *http.Response, dst any) {
 	}
 }
 
-// --- Synthetic AV MP4 builder (parseable by kernel/cmaf pure-Go remuxer) ---
+// --- Synthetic AV MP4 builder (lockstep fixture registered in cmaftest) ---
 
 func buildSyntheticTestMP4() []byte {
 	videoSamples := make([][]byte, 8)
@@ -3093,191 +3095,45 @@ func buildSyntheticTestMP4() []byte {
 		audioSamples[i] = []byte{0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C, byte(i), 0x55}
 	}
 
-	avcC := makeTestAVCC()
-	esds := makeTestESDS(2, 3, 2)
-
-	type trackDef struct {
-		handler    string
-		fourCC     string
-		timescale  uint32
-		delta      uint32
-		width      uint16
-		height     uint16
-		channels   uint16
-		sampleRate uint32
-		lang       string
-		cfgType    string
-		cfgPayload []byte
-		samples    [][]byte
-		stss       []uint32
-	}
-	tracks := []trackDef{
-		{
-			handler: "vide", fourCC: "avc1", timescale: 1000, delta: 1000,
-			width: 1280, height: 720, lang: "und",
-			cfgType: "avcC", cfgPayload: avcC, samples: videoSamples, stss: []uint32{1, 5},
+	data, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+		MovieTimescale: 1000,
+		MovieDuration:  8000,
+		Video: &cmaftest.SyntheticMP4TrackSpec{
+			ContainerTrackIndex: 0,
+			Config: cmaf.TrackConfig{
+				TrackID:       1,
+				Codec:         cmaf.CodecH264,
+				Timescale:     1000,
+				Width:         1280,
+				Height:        720,
+				Language:      "und",
+				CodecConfig:   makeTestAVCC(),
+				NALLengthSize: 4,
+			},
+			Samples: videoSamples,
+			STTS:    []cmaftest.MP4STTSEntry{{Count: 8, Delta: 1000}},
+			STSS:    []uint32{1, 5},
 		},
-		{
-			handler: "soun", fourCC: "mp4a", timescale: 48000, delta: 48000,
-			channels: 2, sampleRate: 48000, lang: "eng",
-			cfgType: "esds", cfgPayload: esds, samples: audioSamples,
+		Audios: []cmaftest.SyntheticMP4TrackSpec{
+			{
+				ContainerTrackIndex: 1,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecAAC,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    2,
+					SampleSize:  16,
+					Language:    "eng",
+					CodecConfig: []byte{0x11, 0x90},
+				},
+				Samples: audioSamples,
+				STTS:    []cmaftest.MP4STTSEntry{{Count: 8, Delta: 48000}},
+			},
 		},
-	}
-
-	var ftypBuf bytes.Buffer
-	writeTestMP4Box(&ftypBuf, "ftyp", func(b *bytes.Buffer) {
-		b.WriteString("isom")
-		_ = binary.Write(b, binary.BigEndian, uint32(0))
-		b.WriteString("isom")
 	})
-	ftypBytes := ftypBuf.Bytes()
-
-	mdatBase := len(ftypBytes) + 8
-	var mdatPayload []byte
-	chunkOffsets := make([][]uint32, len(tracks))
-	for ti, tr := range tracks {
-		offs := make([]uint32, len(tr.samples))
-		for si, s := range tr.samples {
-			offs[si] = uint32(mdatBase + len(mdatPayload))
-			mdatPayload = append(mdatPayload, s...)
-		}
-		chunkOffsets[ti] = offs
-	}
-
-	var out bytes.Buffer
-	out.Write(ftypBytes)
-	writeTestMP4Box(&out, "mdat", func(b *bytes.Buffer) { b.Write(mdatPayload) })
-
-	identityMatrix := []byte{
-		0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
-		0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x00, 0x00, 0x00,
-	}
-
-	writeTestMP4Box(&out, "moov", func(moov *bytes.Buffer) {
-		writeTestMP4FullBox(moov, "mvhd", 0, 0, func(b *bytes.Buffer) {
-			_ = binary.Write(b, binary.BigEndian, uint32(0))
-			_ = binary.Write(b, binary.BigEndian, uint32(0))
-			_ = binary.Write(b, binary.BigEndian, uint32(1000))
-			_ = binary.Write(b, binary.BigEndian, uint32(8000))
-			_ = binary.Write(b, binary.BigEndian, int32(0x00010000))
-			_ = binary.Write(b, binary.BigEndian, int16(0x0100))
-			b.Write(make([]byte, 10))
-			b.Write(identityMatrix)
-			b.Write(make([]byte, 24))
-			_ = binary.Write(b, binary.BigEndian, uint32(len(tracks)+1))
-		})
-
-		for ti, tr := range tracks {
-			writeTestMP4Box(moov, "trak", func(trak *bytes.Buffer) {
-				writeTestMP4FullBox(trak, "tkhd", 0, 3, func(b *bytes.Buffer) {
-					_ = binary.Write(b, binary.BigEndian, uint32(0))
-					_ = binary.Write(b, binary.BigEndian, uint32(0))
-					_ = binary.Write(b, binary.BigEndian, uint32(ti+1))
-					_ = binary.Write(b, binary.BigEndian, uint32(0))
-					_ = binary.Write(b, binary.BigEndian, uint32(8000))
-					b.Write(make([]byte, 8))
-					_ = binary.Write(b, binary.BigEndian, int16(0))
-					_ = binary.Write(b, binary.BigEndian, int16(0))
-					_ = binary.Write(b, binary.BigEndian, int16(0))
-					_ = binary.Write(b, binary.BigEndian, uint16(0))
-					b.Write(identityMatrix)
-					_ = binary.Write(b, binary.BigEndian, uint32(tr.width)<<16)
-					_ = binary.Write(b, binary.BigEndian, uint32(tr.height)<<16)
-				})
-
-				writeTestMP4Box(trak, "mdia", func(mdia *bytes.Buffer) {
-					writeTestMP4FullBox(mdia, "mdhd", 0, 0, func(b *bytes.Buffer) {
-						_ = binary.Write(b, binary.BigEndian, uint32(0))
-						_ = binary.Write(b, binary.BigEndian, uint32(0))
-						_ = binary.Write(b, binary.BigEndian, tr.timescale)
-						_ = binary.Write(b, binary.BigEndian, uint32(len(tr.samples))*tr.delta)
-						_ = binary.Write(b, binary.BigEndian, encodeTestLang(tr.lang))
-						_ = binary.Write(b, binary.BigEndian, uint16(0))
-					})
-
-					writeTestMP4FullBox(mdia, "hdlr", 0, 0, func(b *bytes.Buffer) {
-						_ = binary.Write(b, binary.BigEndian, uint32(0))
-						b.WriteString(tr.handler)
-						b.Write(make([]byte, 12))
-						b.WriteByte(0)
-					})
-
-					writeTestMP4Box(mdia, "minf", func(minf *bytes.Buffer) {
-						writeTestMP4Box(minf, "stbl", func(stbl *bytes.Buffer) {
-							writeTestMP4FullBox(stbl, "stsd", 0, 0, func(b *bytes.Buffer) {
-								_ = binary.Write(b, binary.BigEndian, uint32(1))
-								writeTestMP4Box(b, tr.fourCC, func(se *bytes.Buffer) {
-									if tr.handler == "vide" {
-										se.Write(make([]byte, 6))
-										_ = binary.Write(se, binary.BigEndian, uint16(1))
-										se.Write(make([]byte, 16))
-										_ = binary.Write(se, binary.BigEndian, tr.width)
-										_ = binary.Write(se, binary.BigEndian, tr.height)
-										_ = binary.Write(se, binary.BigEndian, uint32(0x00480000))
-										_ = binary.Write(se, binary.BigEndian, uint32(0x00480000))
-										_ = binary.Write(se, binary.BigEndian, uint32(0))
-										_ = binary.Write(se, binary.BigEndian, uint16(1))
-										se.Write(make([]byte, 32))
-										_ = binary.Write(se, binary.BigEndian, uint16(0x0018))
-										_ = binary.Write(se, binary.BigEndian, uint16(0xFFFF))
-									} else {
-										se.Write(make([]byte, 6))
-										_ = binary.Write(se, binary.BigEndian, uint16(1))
-										se.Write(make([]byte, 8))
-										_ = binary.Write(se, binary.BigEndian, tr.channels)
-										_ = binary.Write(se, binary.BigEndian, uint16(16))
-										_ = binary.Write(se, binary.BigEndian, uint16(0))
-										_ = binary.Write(se, binary.BigEndian, uint16(0))
-										_ = binary.Write(se, binary.BigEndian, tr.sampleRate<<16)
-									}
-									writeTestMP4Box(se, tr.cfgType, func(cb *bytes.Buffer) { cb.Write(tr.cfgPayload) })
-								})
-							})
-
-							writeTestMP4FullBox(stbl, "stts", 0, 0, func(b *bytes.Buffer) {
-								_ = binary.Write(b, binary.BigEndian, uint32(1))
-								_ = binary.Write(b, binary.BigEndian, uint32(len(tr.samples)))
-								_ = binary.Write(b, binary.BigEndian, tr.delta)
-							})
-
-							if len(tr.stss) > 0 {
-								writeTestMP4FullBox(stbl, "stss", 0, 0, func(b *bytes.Buffer) {
-									_ = binary.Write(b, binary.BigEndian, uint32(len(tr.stss)))
-									for _, idx := range tr.stss {
-										_ = binary.Write(b, binary.BigEndian, idx)
-									}
-								})
-							}
-
-							writeTestMP4FullBox(stbl, "stsc", 0, 0, func(b *bytes.Buffer) {
-								_ = binary.Write(b, binary.BigEndian, uint32(1))
-								_ = binary.Write(b, binary.BigEndian, uint32(1))
-								_ = binary.Write(b, binary.BigEndian, uint32(1))
-								_ = binary.Write(b, binary.BigEndian, uint32(1))
-							})
-
-							writeTestMP4FullBox(stbl, "stsz", 0, 0, func(b *bytes.Buffer) {
-								_ = binary.Write(b, binary.BigEndian, uint32(0))
-								_ = binary.Write(b, binary.BigEndian, uint32(len(tr.samples)))
-								for _, s := range tr.samples {
-									_ = binary.Write(b, binary.BigEndian, uint32(len(s)))
-								}
-							})
-
-							writeTestMP4FullBox(stbl, "stco", 0, 0, func(b *bytes.Buffer) {
-								_ = binary.Write(b, binary.BigEndian, uint32(len(chunkOffsets[ti])))
-								for _, off := range chunkOffsets[ti] {
-									_ = binary.Write(b, binary.BigEndian, off)
-								}
-							})
-						})
-					})
-				})
-			})
-		}
-	})
-	return out.Bytes()
+	cmaftest.RegisterFixture(data, built)
+	return data
 }
 
 func makeTestAVCC() []byte {
@@ -3290,46 +3146,6 @@ func makeTestAVCC() []byte {
 	b = binary.BigEndian.AppendUint16(b, uint16(len(pps)))
 	b = append(b, pps...)
 	return b
-}
-
-func makeTestESDS(aot, srIdx, ch int) []byte {
-	asc := []byte{
-		byte(aot<<3) | byte((srIdx>>1)&0x07),
-		byte((srIdx&1)<<7) | byte((ch&0x0F)<<3),
-	}
-	return []byte{
-		0, 0, 0, 0,
-		0x03, 0x19, 0x00, 0x02, 0x00,
-		0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00,
-		0x00, 0x01, 0xF4, 0x00, 0x00, 0x01, 0xF4, 0x00,
-		0x05, 0x02, asc[0], asc[1],
-		0x06, 0x01, 0x02,
-	}
-}
-
-func writeTestMP4Box(dst *bytes.Buffer, boxType string, fn func(*bytes.Buffer)) {
-	var body bytes.Buffer
-	fn(&body)
-	_ = binary.Write(dst, binary.BigEndian, uint32(8+body.Len()))
-	dst.WriteString(boxType)
-	dst.Write(body.Bytes())
-}
-
-func writeTestMP4FullBox(dst *bytes.Buffer, boxType string, version byte, flags uint32, fn func(*bytes.Buffer)) {
-	writeTestMP4Box(dst, boxType, func(b *bytes.Buffer) {
-		b.WriteByte(version)
-		b.WriteByte(byte(flags >> 16))
-		b.WriteByte(byte(flags >> 8))
-		b.WriteByte(byte(flags))
-		fn(b)
-	})
-}
-
-func encodeTestLang(lang string) uint16 {
-	if len(lang) != 3 {
-		lang = "und"
-	}
-	return uint16(lang[0]-0x60)<<10 | uint16(lang[1]-0x60)<<5 | uint16(lang[2]-0x60)
 }
 
 func TestEmbyJSONBodySizeLimit(t *testing.T) {

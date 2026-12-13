@@ -1,0 +1,10 @@
+[package]
+name = "goby-audio"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+goby-libav.workspace = true
+goby-mediaframe.workspace = true
+goby-helper-wire.workspace = true

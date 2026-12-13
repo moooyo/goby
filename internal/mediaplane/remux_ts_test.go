@@ -20,13 +20,9 @@ import (
 
 func TestRemuxTSRoutesColdIndexBlobAndSegCache(t *testing.T) {
 	ctx := context.Background()
-	mp4Bytes := buildSyntheticAVMP4()
+	mp4Bytes, origIdx := buildSyntheticAVMP4Fixture()
 
 	// Precompute goby.idx.v2 index blob for cold-start zero-seek verification.
-	origIdx, err := cmaftest.BuildIndex(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, []int{1})
-	if err != nil {
-		t.Fatalf("BuildIndex: %v", err)
-	}
 	idxBlobBytes, err := cmaftest.MarshalMultiAudioIndex(origIdx, 1735689600_000000000, cmaftest.IndexEncodeOptions{
 		IncludePrebuiltInits: true,
 	})

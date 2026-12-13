@@ -18,29 +18,18 @@ func TestIndexCodecRoundTripMP4ComplexAndCompressed(t *testing.T) {
 	aacASC := sampleAACASC(2, 3, 2) // 48kHz stereo AAC-LC
 	dops := []byte{0, 2, 0x01, 0x38, 0x00, 0x00, 0xBB, 0x80, 0x00, 0x00, 0}
 
-	// Build extra stsd child boxes for HDR10 + Dolby Vision.
 	mdcvPayload := make([]byte, 24)
 	for i := range mdcvPayload {
 		mdcvPayload[i] = byte(i + 1)
 	}
 	clliPayload := []byte{0x03, 0xE8, 0x01, 0x90}
 	dvcCPayload := []byte{0x01, 0x00, 0x10, 0x16, 0x00, 0x00, 0x00, 0x00}
-	ew := newBoxWriter(128)
-	b := ew.beginBox("mdcv")
-	ew.raw(mdcvPayload)
-	ew.endBox(b)
-	b = ew.beginBox("clli")
-	ew.raw(clliPayload)
-	ew.endBox(b)
-	b = ew.beginBox("dvcC")
-	ew.raw(dvcCPayload)
-	ew.endBox(b)
 
 	// 2,500 video frames (> 2*MP4TimeCheckpointInterval and > 4 KiB Section 2 to trigger deflate).
 	const videoSamplesCount = 2500
 	videoSamples := make([][]byte, videoSamplesCount)
 	var stss []uint32
-	var ctts []mp4CTTSEntry
+	var ctts []cmaftest.MP4CTTSEntry
 	for i := 0; i < videoSamplesCount; i++ {
 		isSync := i%25 == 0
 		if isSync {
@@ -71,7 +60,7 @@ func TestIndexCodecRoundTripMP4ComplexAndCompressed(t *testing.T) {
 		case 3:
 			cts = 0
 		}
-		ctts = append(ctts, mp4CTTSEntry{count: 1, offset: cts})
+		ctts = append(ctts, cmaftest.MP4CTTSEntry{Count: 1, Offset: cts})
 	}
 
 	// 250 audio samples per audio track covering same 100s span (400ms each at 48kHz = 19200 ticks).
@@ -83,72 +72,71 @@ func TestIndexCodecRoundTripMP4ComplexAndCompressed(t *testing.T) {
 		a1Samples[i] = []byte{0xFC, byte(i), 0x33, 0x44}
 	}
 
-	// Build an edit list shifting video by +500 movie ticks (500ms).
-	elstW := newBoxWriter(32)
-	elstW.u8(0)
-	elstW.zeros(3)
-	elstW.u32(2)
-	elstW.u32(500)
-	elstW.i32(-1)
-	elstW.i16(1)
-	elstW.i16(0)
-	elstW.u32(100000)
-	elstW.i32(0)
-	elstW.i16(1)
-	elstW.i16(0)
-
-	mp4Data := buildSyntheticMP4(1000, 100500, []synthMP4Track{
-		{
-			handler:     "vide",
-			fourCC:      "dvh1",
-			timescale:   25000,
-			width:       3840,
-			height:      2160,
-			cfgBoxType:  "hvcC",
-			cfgPayload:  hvcc,
-			pasp:        [2]uint32{1, 1},
-			colr:        &cmaf.ColorInfo{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true},
-			extraSTSD:   ew.bytes(),
-			samples:     videoSamples,
-			stts:        []mp4STTSEntry{{count: videoSamplesCount, delta: 1000}},
-			ctts:        ctts,
-			stss:        stss,
-			elst:        elstW.bytes(),
-			useCO64:     true,
-			chunkStride: 5,
+	mp4Data, orig := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+		MovieTimescale: 1000,
+		MovieDuration:  100500,
+		Video: &cmaftest.SyntheticMP4TrackSpec{
+			ContainerTrackIndex: 0,
+			Config: cmaf.TrackConfig{
+				TrackID:           1,
+				Codec:             cmaf.CodecHEVC,
+				SampleEntryType:   "dvh1",
+				Timescale:         25000,
+				Width:             3840,
+				Height:            2160,
+				PixelAspect:       [2]uint32{1, 1},
+				ColorInfo:         &cmaf.ColorInfo{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9, FullRange: true},
+				MasteringDisplay:  mdcvPayload,
+				ContentLightLevel: clliPayload,
+				DVConfigBoxType:   "dvcC",
+				DVConfig:          dvcCPayload,
+				CodecConfig:       hvcc,
+				NALLengthSize:     4,
+			},
+			Samples:     videoSamples,
+			STTS:        []cmaftest.MP4STTSEntry{{Count: videoSamplesCount, Delta: 1000}},
+			CTTS:        ctts,
+			STSS:        stss,
+			EditShift:   12500, // +500ms edit list @ 25kHz
+			UseCO64:     true,
+			ChunkStride: 5,
 		},
-		{
-			handler:     "soun",
-			fourCC:      "mp4a",
-			timescale:   48000,
-			channels:    2,
-			sampleRate:  48000,
-			cfgBoxType:  "esds",
-			cfgPayload:  cmaf.BuildESDSPayload(aacASC, 0, 0),
-			samples:     a0Samples,
-			stts:        []mp4STTSEntry{{count: audioSamplesCount, delta: 19200}},
-			chunkStride: 4,
+		Audios: []cmaftest.SyntheticMP4TrackSpec{
+			{
+				ContainerTrackIndex: 1,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecAAC,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    2,
+					SampleSize:  16,
+					CodecConfig: aacASC,
+				},
+				Samples:     a0Samples,
+				STTS:        []cmaftest.MP4STTSEntry{{Count: audioSamplesCount, Delta: 19200}},
+				ChunkStride: 4,
+			},
+			{
+				ContainerTrackIndex: 2,
+				Config: cmaf.TrackConfig{
+					TrackID:     3,
+					Codec:       cmaf.CodecOpus,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    2,
+					SampleSize:  16,
+					CodecConfig: dops,
+				},
+				Samples:     a1Samples,
+				STTS:        []cmaftest.MP4STTSEntry{{Count: audioSamplesCount, Delta: 19200}},
+				UseCO64:     true,
+				ChunkStride: 3,
+			},
 		},
-		{
-			handler:     "soun",
-			fourCC:      "Opus",
-			timescale:   48000,
-			channels:    2,
-			sampleRate:  48000,
-			cfgBoxType:  "dOps",
-			cfgPayload:  dops,
-			samples:     a1Samples,
-			stts:        []mp4STTSEntry{{count: audioSamplesCount, delta: 19200}},
-			useCO64:     true,
-			chunkStride: 3,
-		},
-	}, nil, nil, 0)
+	})
 
 	r := bytes.NewReader(mp4Data)
-	orig, err := cmaftest.BuildIndex(r, int64(len(mp4Data)), 0, []int{1, 2})
-	if err != nil {
-		t.Fatalf("BuildIndex(mp4): %v", err)
-	}
 
 	const mtimeNS int64 = 1735689600_123456789
 	blob, err := cmaftest.MarshalMultiAudioIndex(orig, mtimeNS, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
@@ -371,13 +359,81 @@ func TestIndexCodecRoundTripMKVMultiAudio(t *testing.T) {
 	cuesElem := ebmlElem(mkvIDCues, append(makeCuePoint(1000, c0Pos), makeCuePoint(2000, c1Pos)...))
 	ebmlHdr := ebmlElem(mkvIDHeader, ebmlElem(mkvIDDocType, []byte("matroska")))
 	segBody := bytes.Join([][]byte{infoElem, tracksElem, c0, c1, cuesElem}, nil)
-	mkvData := append(ebmlHdr, ebmlElem(mkvIDSegment, segBody)...)
+	segHdr := appendEBMLSize(appendEBMLID(nil, mkvIDSegment), uint64(len(segBody)))
+	mkvData := bytes.Join([][]byte{ebmlHdr, segHdr, segBody}, nil)
+	segDataOff := int64(len(ebmlHdr) + len(segHdr))
+	cues := []cmaftest.MKVCueEntry{
+		{CueTime: 1000, TimeMS: 1000, ClusterOffset: segDataOff + int64(c0Pos)},
+		{CueTime: 2000, TimeMS: 2000, ClusterOffset: segDataOff + int64(c1Pos)},
+	}
+	vCfg := cmaf.TrackConfig{
+		TrackID:       1,
+		Codec:         cmaf.CodecHEVC,
+		Timescale:     1000,
+		Duration:      3000,
+		Language:      "und",
+		Width:         1920,
+		Height:        1080,
+		CodecConfig:   hvcc,
+		NALLengthSize: 4,
+	}
+	orig := &cmaftest.BuiltIndex{
+		Container:     "mkv",
+		DurationMS:    3000,
+		OriginMS:      1000,
+		VideoTrack:    &vCfg,
+		VideoTrackIdx: 0,
+		AudioTracks: []cmaf.MultiAudioTrack{
+			{
+				ContainerTrackIndex: 1,
+				TrackNumber:         2,
+				CodecID:             "A_AAC",
+				CMAFMuxable:         true,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecAAC,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    2,
+					SampleSize:  16,
+					Language:    "eng",
+					CodecConfig: aacASC,
+				},
+			},
+			{
+				ContainerTrackIndex: 2,
+				TrackNumber:         3,
+				CodecID:             "A_AC3",
+				CMAFMuxable:         true,
+				Config: cmaf.TrackConfig{
+					TrackID:     3,
+					Codec:       cmaf.CodecAC3,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    6,
+					SampleSize:  16,
+					Language:    "jpn",
+					CodecConfig: []byte{0x10, 0x3D, 0xC0},
+				},
+			},
+		},
+		Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cues),
+		MKV: &cmaftest.MKVIndexData{
+			FileSize:       int64(len(mkvData)),
+			SegDataOffset:  segDataOff,
+			SegEndOffset:   int64(len(mkvData)),
+			TimestampScale: 1_000_000,
+			Video:          &cmaftest.MKVTrackInfo{TrackNumber: 1, DefaultDurNs: 500_000_000},
+			Audios: []*cmaftest.MKVTrackInfo{
+				{TrackNumber: 2, DefaultDurNs: 500_000_000},
+				{TrackNumber: 3, DefaultDurNs: 500_000_000},
+			},
+			RawHeader: cmaftest.BuildMKVRawHeader(ebmlHdr, infoElem, tracksElem),
+			Cues:      cues,
+		},
+	}
 
 	r := bytes.NewReader(mkvData)
-	orig, err := cmaftest.BuildIndex(r, int64(len(mkvData)), 0, []int{1, 2})
-	if err != nil {
-		t.Fatalf("BuildIndex(mkv): %v", err)
-	}
 
 	blob, err := cmaftest.MarshalMultiAudioIndex(orig, 424242, cmaftest.IndexEncodeOptions{
 		IncludePrebuiltInits: true,
@@ -558,43 +614,49 @@ func makeSmallValidMP4IndexBlob(t *testing.T) []byte {
 	t.Helper()
 	avcc := sampleAVCC(4)
 	aacASC := sampleAACASC(2, 3, 2)
-	mp4Data := buildMultiAudioSyntheticMP4(1000, 2000, []synthMultiMP4Track{
-		{
-			language: "und",
-			synthMP4Track: synthMP4Track{
-				handler:    "vide",
-				fourCC:     "avc1",
-				timescale:  1000,
-				width:      1280,
-				height:     720,
-				cfgBoxType: "avcC",
-				cfgPayload: avcc,
-				samples: [][]byte{
-					append(binary.BigEndian.AppendUint32(nil, 4), 0x65, 0x01, 0x02, 0x03),
-					append(binary.BigEndian.AppendUint32(nil, 4), 0x41, 0x04, 0x05, 0x06),
-				},
-				stts: []mp4STTSEntry{{count: 2, delta: 1000}},
-				stss: []uint32{1},
+	_, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+		MovieTimescale: 1000,
+		MovieDuration:  2000,
+		Video: &cmaftest.SyntheticMP4TrackSpec{
+			ContainerTrackIndex: 0,
+			Config: cmaf.TrackConfig{
+				TrackID:       1,
+				Codec:         cmaf.CodecH264,
+				Timescale:     1000,
+				Language:      "und",
+				Width:         1280,
+				Height:        720,
+				CodecConfig:   avcc,
+				NALLengthSize: 4,
 			},
+			Samples: [][]byte{
+				append(binary.BigEndian.AppendUint32(nil, 4), 0x65, 0x01, 0x02, 0x03),
+				append(binary.BigEndian.AppendUint32(nil, 4), 0x41, 0x04, 0x05, 0x06),
+			},
+			STTS: []cmaftest.MP4STTSEntry{{Count: 2, Delta: 1000}},
+			STSS: []uint32{1},
 		},
-		{
-			language: "eng",
-			synthMP4Track: synthMP4Track{
-				handler:    "soun",
-				fourCC:     "mp4a",
-				timescale:  48000,
-				channels:   2,
-				sampleRate: 48000,
-				cfgBoxType: "esds",
-				cfgPayload: cmaf.BuildESDSPayload(aacASC, 0, 0),
-				samples:    [][]byte{{0x21, 0x01, 0x02}, {0x21, 0x03, 0x04}},
-				stts:       []mp4STTSEntry{{count: 2, delta: 48000}},
+		Audios: []cmaftest.SyntheticMP4TrackSpec{
+			{
+				ContainerTrackIndex: 1,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecAAC,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    2,
+					SampleSize:  16,
+					Language:    "eng",
+					CodecConfig: aacASC,
+				},
+				Samples: [][]byte{{0x21, 0x01, 0x02}, {0x21, 0x03, 0x04}},
+				STTS:    []cmaftest.MP4STTSEntry{{Count: 2, Delta: 48000}},
 			},
 		},
 	})
-	blob, err := cmaftest.BuildIndexBlob(bytes.NewReader(mp4Data), int64(len(mp4Data)), 0, []int{1}, 123456, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
+	blob, err := cmaftest.MarshalMultiAudioIndex(built, 123456, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
 	if err != nil {
-		t.Fatalf("BuildIndexBlob: %v", err)
+		t.Fatalf("MarshalMultiAudioIndex: %v", err)
 	}
 	return blob
 }

@@ -1,12 +1,35 @@
-[package]
-name = "goby-gpu-helper"
+[workspace]
+resolver = "2"
+members = [
+    "crates/goby-helper-wire",
+    "crates/goby-mediaframe",
+    "crates/goby-index",
+    "crates/goby-libav",
+    "crates/goby-audio",
+    "crates/goby-video",
+    "crates/goby-cpu-jobs",
+    "crates/goby-font-subset",
+    "bins/goby-gpu-helper",
+    "bins/goby-cpu-helper",
+    "bins/goby-font-helper",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
 publish = false
 
-[dependencies]
+[workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+goby-helper-wire = { path = "crates/goby-helper-wire" }
+goby-mediaframe = { path = "crates/goby-mediaframe" }
+goby-index = { path = "crates/goby-index" }
+goby-libav = { path = "crates/goby-libav" }
+goby-audio = { path = "crates/goby-audio" }
+goby-video = { path = "crates/goby-video" }
+goby-cpu-jobs = { path = "crates/goby-cpu-jobs" }
+goby-font-subset = { path = "crates/goby-font-subset" }
 
 [profile.release]
 opt-level = 3

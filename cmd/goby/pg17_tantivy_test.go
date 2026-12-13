@@ -13,7 +13,10 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/search"
 )
 
@@ -148,6 +151,15 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 				t.Fatalf("insert playstate %s: %v", s.key, err)
 			}
 		}
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO library_item_counts (library_id, kind, item_count)
+		SELECT library_id, kind, COUNT(*)::int
+		FROM catalog_items
+		WHERE deleted_at IS NULL
+		GROUP BY library_id, kind
+	`); err != nil {
+		t.Fatalf("seed library_item_counts: %v", err)
 	}
 
 	pgRepo := catalog.NewPGRepository(pool)
@@ -316,8 +328,28 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	}
 
 	// 5. Transactional search_outbox incremental catch-up on soft-delete & metadata update (zero manual item IDs).
-	if _, err := pool.Exec(ctx, `UPDATE catalog_items SET deleted_at = now() WHERE id = $1`, ids[1]); err != nil {
-		t.Fatalf("soft-delete Inception: %v", err)
+	{
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin soft-delete tx: %v", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE catalog_items SET deleted_at = now() WHERE id = $1`, ids[1]); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("soft-delete Inception: %v", err)
+		}
+		if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, map[pg.LibraryCountKey]int{
+			{LibraryID: libMovies, Kind: "movie"}: -1,
+		}); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("decrement library_item_counts: %v", err)
+		}
+		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxDelete, libMovies, []int64{ids[1]}); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("RecordSearchOutboxTx soft-delete: %v", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit soft-delete tx: %v", err)
+		}
 	}
 	appliedDel, err := syncer.CatchUp(ctx)
 	if err != nil {
@@ -372,12 +404,32 @@ func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 
 	// Insert 1 new movie while goby-search is offline.
 	var newID int64
-	if err := pool.QueryRow(ctx, `
-		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
-		VALUES ($1, 'movie', 'm-resume', 'Dune Part Two', 'dune part two', 2024)
-		RETURNING id
-	`, libMovies).Scan(&newID); err != nil {
-		t.Fatalf("insert Dune while offline: %v", err)
+	{
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin offline insert tx: %v", err)
+		}
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
+			VALUES ($1, 'movie', 'm-resume', 'Dune Part Two', 'dune part two', 2024)
+			RETURNING id
+		`, libMovies).Scan(&newID); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("insert Dune while offline: %v", err)
+		}
+		if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, map[pg.LibraryCountKey]int{
+			{LibraryID: libMovies, Kind: "movie"}: 1,
+		}); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("increment library_item_counts: %v", err)
+		}
+		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, libMovies, []int64{newID}); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("RecordSearchOutboxTx offline insert: %v", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit offline insert tx: %v", err)
+		}
 	}
 
 	client2 := search.NewClient(search.Config{BinPath: searchBin, IndexDir: indexDir})
@@ -470,6 +522,13 @@ func TestPG17Tantivy10kLatencyComparison(t *testing.T) {
 		FROM ins_items i
 	`, libID, totalItems); err != nil {
 		t.Fatalf("seed 10k items: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO library_item_counts (library_id, kind, item_count)
+		VALUES ($1, 'movie', $2)
+		ON CONFLICT (library_id, kind) DO UPDATE SET item_count = EXCLUDED.item_count
+	`, libID, totalItems); err != nil {
+		t.Fatalf("seed 10k library_item_counts: %v", err)
 	}
 	// Mark 500 items watched for benchuser.
 	if _, err := pool.Exec(ctx, `
@@ -627,6 +686,12 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 	sourceID, _ := insertMovie(libMain, "matrix-dup", "Matrix Duplicate Copy", "1965-05-01")
 	undatedID, _ := insertMovie(libMain, "undated-film", "Mystery Undated Film", "")
 	doomedID, _ := insertMovie(libDoomed, "doomed-film", "Ghost Library Film", "2022-01-01")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO library_item_counts (library_id, kind, item_count)
+		VALUES ($1, 'movie', 3), ($2, 'movie', 1)
+	`, libMain, libDoomed); err != nil {
+		t.Fatalf("seed library_item_counts: %v", err)
+	}
 
 	var entityID int64
 	if err := pool.QueryRow(ctx, `
@@ -705,9 +770,16 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 		t.Fatalf("expected merged hard-deleted source (%d) to be evicted from Tantivy, got %+v (err=%v)", sourceID, dupHits, err)
 	}
 
-	// 3. Entity rename -> search_outbox op=1 must reindex linked targetID.
-	if _, err := pool.Exec(ctx, `UPDATE entities SET name = 'KeanuReevesRenamed', norm_name = 'keanureevesrenamed' WHERE id = $1`, entityID); err != nil {
-		t.Fatalf("rename entity: %v", err)
+	// 3. Entity update via metadata.PGRepository -> coalesced search_outbox op=1 must reindex linked targetID.
+	metaRepo := metadata.NewPGRepository(pool)
+	if _, err := metaRepo.Update(ctx, targetID, func(existing metadata.StoredMetadata, _ bool) (metacodec.CanonicalMetadata, []string, error) {
+		doc := existing.Canonical
+		doc.Entities = []metacodec.EntityRef{
+			{Kind: "person", Name: "KeanuReevesRenamed", Role: "actor", SortOrder: 0},
+		}
+		return doc, existing.LockedFields, nil
+	}); err != nil {
+		t.Fatalf("update entity via metadata.PGRepository: %v", err)
 	}
 	if _, err := syncer.CatchUp(ctx); err != nil {
 		t.Fatalf("CatchUp after entity rename: %v", err)
@@ -717,9 +789,9 @@ func TestPG17SearchOutboxHardDeletesAndLibraryOps(t *testing.T) {
 		t.Fatalf("Search after entity rename = %+v (err=%v), want %d", entHits, err, targetID)
 	}
 
-	// 4. Hard-delete libDoomed -> search_outbox op=3 must evict doomedID with zero ghosts.
-	if _, err := pool.Exec(ctx, `DELETE FROM libraries WHERE id = $1`, libDoomed); err != nil {
-		t.Fatalf("delete libDoomed: %v", err)
+	// 4. Hard-delete libDoomed via catalog.PGRepository.DeleteLibraryRecord -> search_outbox op=3 must evict doomedID with zero ghosts.
+	if err := pgRepo.DeleteLibraryRecord(ctx, libDoomed); err != nil {
+		t.Fatalf("DeleteLibraryRecord(libDoomed): %v", err)
 	}
 	if _, err := syncer.CatchUp(ctx); err != nil {
 		t.Fatalf("CatchUp after DeleteLibrary: %v", err)
@@ -814,10 +886,13 @@ func TestPG17SearchOutboxOutOfOrderTxIDNoSkip(t *testing.T) {
 	`, lib2ID).Scan(&itemBID); err != nil {
 		t.Fatalf("txB insert item: %v", err)
 	}
+	if err := pg.RecordSearchOutboxTx(ctx, txB, pg.SearchOutboxUpsert, lib2ID, []int64{itemBID}); err != nil {
+		t.Fatalf("txB RecordSearchOutboxTx: %v", err)
+	}
 	var txBStr string
 	var seqB int64
 	if err := txB.QueryRow(ctx, `
-		SELECT txid::text, seq FROM search_outbox WHERE item_id = $1 ORDER BY seq DESC LIMIT 1
+		SELECT txid::text, seq FROM search_outbox WHERE $1 = ANY(item_ids) ORDER BY seq DESC LIMIT 1
 	`, itemBID).Scan(&txBStr, &seqB); err != nil {
 		t.Fatalf("txB read outbox row: %v", err)
 	}
@@ -835,9 +910,12 @@ func TestPG17SearchOutboxOutOfOrderTxIDNoSkip(t *testing.T) {
 	`, libID).Scan(&itemAID); err != nil {
 		t.Fatalf("txA insert item: %v", err)
 	}
+	if err := pg.RecordSearchOutboxTx(ctx, txA, pg.SearchOutboxUpsert, libID, []int64{itemAID}); err != nil {
+		t.Fatalf("txA RecordSearchOutboxTx: %v", err)
+	}
 	var seqA int64
 	if err := txA.QueryRow(ctx, `
-		SELECT seq FROM search_outbox WHERE item_id = $1 ORDER BY seq DESC LIMIT 1
+		SELECT seq FROM search_outbox WHERE $1 = ANY(item_ids) ORDER BY seq DESC LIMIT 1
 	`, itemAID).Scan(&seqA); err != nil {
 		t.Fatalf("txA read outbox row: %v", err)
 	}

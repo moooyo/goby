@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -505,3 +506,74 @@ func firstLineDiff(actual, expected []byte) string {
 	}
 	return "byte length mismatch"
 }
+
+// TestOutboxWriteBoundaryAndZeroTriggersGuardrail enforces the Wave 2
+// application-boundary outbox architecture:
+//  1. 0001_baseline.sql must contain zero CREATE TRIGGER statements.
+//  2. Production Go code outside blessed write-boundary packages must never
+//     issue direct SQL writes (INSERT INTO / UPDATE / DELETE FROM) against the
+//     10 Tantivy search-projected tables, preventing silent search_outbox or
+//     library_item_counts drift.
+func TestOutboxWriteBoundaryAndZeroTriggersGuardrail(t *testing.T) {
+	root := repoRoot(t)
+
+	// 1. Baseline migration must contain zero PostgreSQL triggers.
+	baselinePath := filepath.Join(root, "internal", "platform", "pg", "migrations", "0001_baseline.sql")
+	baselineBytes, err := os.ReadFile(baselinePath)
+	if err != nil {
+		t.Fatalf("read baseline migration: %v", err)
+	}
+	createTriggerRe := regexp.MustCompile(`(?i)\bCREATE\s+TRIGGER\b`)
+	if loc := createTriggerRe.FindIndex(baselineBytes); loc != nil {
+		t.Errorf("internal/platform/pg/migrations/0001_baseline.sql contains CREATE TRIGGER; all triggers must remain replaced by Go transactional outbox helpers")
+	}
+
+	// 2. Restrict direct SQL writes to the 10 search-projected tables strictly
+	//    to the blessed Go write-boundary packages.
+	blessedWriterPkgs := map[string]bool{
+		"internal/core/ingest":    true,
+		"internal/core/metadata":  true,
+		"internal/core/catalog":   true,
+		"internal/core/media":     true,
+		"internal/platform/backup": true,
+		"internal/platform/pg":    true,
+	}
+
+	projectedWriteRe := regexp.MustCompile(
+		`(?i)\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(catalog_items|catalog_metadata|catalog_orderings|media_versions|playable_segments|media_assets|media_streams|item_entities|entities|libraries)\b`,
+	)
+
+	walkProductionGoFiles(t, root, func(relPath string, fset *token.FileSet, file *ast.File) {
+		pkgDir := filepath.ToSlash(filepath.Dir(relPath))
+		if blessedWriterPkgs[pkgDir] {
+			return
+		}
+
+		ast.Inspect(file, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			s, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				return true
+			}
+			m := projectedWriteRe.FindStringSubmatch(s)
+			if m == nil {
+				return true
+			}
+			// Allow internal/core/catalog/diagnostics strictly for non-projected
+			// media_assets.probe_source resets (never version_id/status/duration_ms).
+			if pkgDir == "internal/core/catalog/diagnostics" &&
+				strings.EqualFold(m[1], "media_assets") &&
+				strings.Contains(s, "probe_source") {
+				return true
+			}
+			pos := fset.Position(lit.Pos())
+			t.Errorf("%s:%d (%s) writes directly to search-projected table %q outside blessed writer packages; route mutations through blessed transactional outbox repositories",
+				relPath, pos.Line, pkgDir, m[1])
+			return true
+		})
+	})
+}
+

@@ -194,6 +194,12 @@ func TestPG17FourReplicaAndScanBottleneckProfile(t *testing.T) {
 		t.Fatalf("seed 50k: %v", err)
 	}
 	if _, err := pool4.Exec(ctx, `
+		INSERT INTO library_item_counts (library_id, kind, item_count)
+		VALUES ($1, 'movie', 40000)
+		ON CONFLICT (library_id, kind) DO UPDATE SET item_count = library_item_counts.item_count + EXCLUDED.item_count`, libIDs4[0]); err != nil {
+		t.Fatalf("seed 50k library_item_counts: %v", err)
+	}
+	if _, err := pool4.Exec(ctx, `
 		INSERT INTO users (username, password_hash, role, allow_transcode)
 		SELECT 'u_' || g, '$2a$10$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'user', true
 		FROM generate_series(1, 2000) g`); err != nil {

@@ -352,6 +352,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	helperRT := compute.BuildHelperPoolsAndRunner(compute.HelperRuntimeConfig{
 		NodeID:           cfg.NodeID,
 		HelperBin:        cfg.HelperBin,
+		CPUHelperBin:     cfg.CPUHelperBin,
+		FontHelperBin:    cfg.FontHelperBin,
 		HelperArgs:       cfg.HelperArgs,
 		HWBackend:        cfg.HWBackend,
 		HWDevice:         cfg.HWDevice,
@@ -449,21 +451,28 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if cRouter != nil {
 		cRouter.SetMediaPlane(mediaPlaneSvc)
 	}
-	if helperRT.BGPool != nil {
-		bgPool := helperRT.BGPool
+	if helperRT.FastCPUPool != nil {
+		fastPool := helperRT.FastCPUPool
 		mediaPlaneSvc.SetExternalResizer(func(rctx context.Context, src []byte, width, height, quality int, format string) ([]byte, string, error) {
-			return media.ResizeImage(rctx, bgPool, src, width, height, quality, format)
+			return media.ResizeImage(rctx, fastPool, src, width, height, quality, format)
 		})
+	}
+	if helperRT.FontPool != nil {
+		fontPool := helperRT.FontPool
 		mediaPlaneSvc.SetExternalFontSubsetter(func(rctx context.Context, src []byte, faceIndex uint32, codepoints []uint32, outputFormat string) ([]byte, string, error) {
-			return media.SubsetFont(rctx, bgPool, src, faceIndex, codepoints, outputFormat)
+			return media.SubsetFont(rctx, fontPool, src, faceIndex, codepoints, outputFormat)
 		})
 	}
-	indexBuilder := deps.MediaIndexBuilder
-	if indexBuilder == nil && helperRT.BGPool != nil {
-		indexBuilder = media.NewRustMediaIndexBuilder(helperRT.BGPool)
+	interactiveIndexBuilder := deps.MediaIndexBuilder
+	if interactiveIndexBuilder == nil && helperRT.FastCPUPool != nil {
+		interactiveIndexBuilder = media.NewRustMediaIndexBuilder(helperRT.FastCPUPool)
 	}
-	if indexBuilder != nil {
-		mediaPlaneSvc.SetMediaIndexBuilder(indexBuilder)
+	if interactiveIndexBuilder != nil {
+		mediaPlaneSvc.SetMediaIndexBuilder(interactiveIndexBuilder)
+	}
+	bgIndexBuilder := deps.MediaIndexBuilder
+	if bgIndexBuilder == nil && helperRT.BGPool != nil {
+		bgIndexBuilder = media.NewRustMediaIndexBuilder(helperRT.BGPool)
 	}
 
 	diagnostics := playback.NewDecisionLog(256)
@@ -697,7 +706,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Blobs:                 blobs,
 		EventBus:              eventBus,
 		AssetResolver:         deps.AssetResolver,
-		IndexBuilder:          indexBuilder,
+		IndexBuilder:          bgIndexBuilder,
 		TargetResolver:        deps.LibraryTargetResolver,
 		LiveBlobLister:        deps.LiveBlobKeyLister,
 		ExternalSubtitleStore: deps.ExternalSubtitleStore,

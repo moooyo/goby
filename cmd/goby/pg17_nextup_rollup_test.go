@@ -90,6 +90,12 @@ func TestPG17GoMaintainedNextUpRollups(t *testing.T) {
 	`, seriesID, seasonID); err != nil {
 		t.Fatalf("insert container_item_counts: %v", err)
 	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO library_item_counts (library_id, kind, item_count)
+		VALUES ($1, 'series', 1), ($1, 'season', 1), ($1, 'episode', 3)
+	`, libID); err != nil {
+		t.Fatalf("insert library_item_counts: %v", err)
+	}
 
 	psStore := playstate.NewPGStore(pool)
 	catRepo := catalog.NewPGRepository(pool)
@@ -401,6 +407,12 @@ func TestPG17MergeItemsCrossSeasonClearsSourceUserContainerState(t *testing.T) {
 		VALUES ($1, 'aired', 2), ($2, 'aired', 1), ($3, 'aired', 1)
 	`, seriesID, seasonA, seasonB); err != nil {
 		t.Fatalf("insert container_item_counts: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO library_item_counts (library_id, kind, item_count)
+		VALUES ($1, 'series', 1), ($1, 'season', 2), ($1, 'episode', 2)
+	`, libID); err != nil {
+		t.Fatalf("insert library_item_counts: %v", err)
 	}
 
 	psStore := playstate.NewPGStore(pool)

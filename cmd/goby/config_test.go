@@ -571,6 +571,46 @@ func TestLoadConfigLogLevelAndMetricsToken(t *testing.T) {
 	}
 }
 
+func TestLoadConfigSpecializedHelperBins(t *testing.T) {
+	cfg, err := LoadConfig(func(k string) string {
+		switch k {
+		case "GOBY_HELPER_BIN":
+			return "/usr/local/bin/goby-gpu-helper"
+		case "GOBY_CPU_HELPER_BIN":
+			return "/usr/local/bin/goby-cpu-helper"
+		case "GOBY_FONT_HELPER_BIN":
+			return "/usr/local/bin/goby-font-helper"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("LoadConfig specialized helpers: %v", err)
+	}
+	if cfg.HelperBin != "/usr/local/bin/goby-gpu-helper" ||
+		cfg.CPUHelperBin != "/usr/local/bin/goby-cpu-helper" ||
+		cfg.FontHelperBin != "/usr/local/bin/goby-font-helper" {
+		t.Fatalf("unexpected helper bins: gpu=%q cpu=%q font=%q", cfg.HelperBin, cfg.CPUHelperBin, cfg.FontHelperBin)
+	}
+
+	for _, tc := range []struct {
+		env string
+		val string
+	}{
+		{"GOBY_CPU_HELPER_BIN", "/tmp/bad\ncpu"},
+		{"GOBY_FONT_HELPER_BIN", "/tmp/bad\rfont"},
+	} {
+		if _, err := LoadConfig(func(k string) string {
+			if k == tc.env {
+				return tc.val
+			}
+			return ""
+		}); err == nil {
+			t.Fatalf("expected error for control chars in %s", tc.env)
+		}
+	}
+}
+
 func TestInternalListenAddrIsolatesPeerRoutesFromPublicHandler(t *testing.T) {
 	ctx := context.Background()
 	cfg := Config{

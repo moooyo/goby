@@ -1,0 +1,17 @@
+[package]
+name = "goby-cpu-helper"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "goby-cpu-helper"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+goby-helper-wire.workspace = true
+goby-libav.workspace = true
+goby-audio.workspace = true
+goby-index.workspace = true
+goby-cpu-jobs.workspace = true

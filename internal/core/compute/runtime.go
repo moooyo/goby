@@ -6,6 +6,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -21,6 +24,8 @@ import (
 type HelperRuntimeConfig struct {
 	NodeID           string
 	HelperBin        string
+	CPUHelperBin     string
+	FontHelperBin    string
 	HelperArgs       []string
 	HWBackend        string
 	HWDevice         string
@@ -35,27 +40,70 @@ type HelperRuntimeConfig struct {
 	Logger           *slog.Logger
 }
 
-// HelperRuntime holds the three isolated resident Rust helper pools
-// (interactive video/GPU, interactive CPU audio, background scan/BIF/index),
-// probed hardware capabilities, and assembled transcode BackendRunner.
+// HelperRuntime holds the five latency- and dependency-isolated resident Rust
+// helper pools:
+//   - WarmPool    (`goby-gpu-helper`): interactive GPU/video transcoding
+//   - AudioPool   (`goby-cpu-helper`): interactive CPU-only audio_cmaf transcoding
+//   - FastCPUPool (`goby-cpu-helper`): interactive low-latency resize_image & playback L3-miss build_index
+//   - BGPool      (`goby-cpu-helper`): background batch probe, ingest build_index, extract_subs, build_bif, detect_markers
+//   - FontPool    (`goby-font-helper`): interactive ASS subset_font (zero libav* footprint)
 type HelperRuntime struct {
 	HelperBin       string
+	CPUHelperBin    string
+	FontHelperBin   string
 	LocalHW         ffmpeg.HardwareMatrix
 	LocalSWEncoders []string
 	WarmPool        *gpupool.Pool
 	AudioPool       *gpupool.Pool
+	FastCPUPool     *gpupool.Pool
 	BGPool          *gpupool.Pool
+	FontPool        *gpupool.Pool
 	Runner          BackendRunner
 
 	nodeID string
 	logger *slog.Logger
 }
 
+// ResolveSiblingHelperBin resolves a specialized helper binary (such as
+// goby-cpu-helper or goby-font-helper) with deterministic fallback:
+//  1. Explicit configuredBin when non-empty.
+//  2. primaryHelperBin directly when helperArgs are provided (test subprocess harnesses).
+//  3. Sibling file `<dir(primaryHelperBin)>/<binaryName>` if it exists as a regular file.
+//  4. PATH lookup for binaryName when primaryHelperBin is empty or named goby-gpu-helper.
+//  5. Fallback to primaryHelperBin so single-binary mock harnesses remain compatible.
+func ResolveSiblingHelperBin(configuredBin, primaryHelperBin, binaryName string, helperArgs []string) string {
+	if explicit := strings.TrimSpace(configuredBin); explicit != "" {
+		return explicit
+	}
+	if len(helperArgs) > 0 {
+		return primaryHelperBin
+	}
+	if primaryHelperBin != "" {
+		sibling := filepath.Join(filepath.Dir(primaryHelperBin), binaryName)
+		if info, err := os.Stat(sibling); err == nil && !info.IsDir() {
+			return sibling
+		}
+		if filepath.Base(primaryHelperBin) == "goby-gpu-helper" {
+			if found, err := exec.LookPath(binaryName); err == nil {
+				return found
+			}
+		}
+		return primaryHelperBin
+	}
+	if found, err := exec.LookPath(binaryName); err == nil {
+		return found
+	}
+	return ""
+}
+
 // BuildHelperPoolsAndRunner probes local hardware/software encoders, constructs
-// the three lane-isolated resident Rust helper pools, and wires the local or
-// hybrid remote+local transcode BackendRunner.
+// the five lane- and dependency-isolated resident Rust helper pools, and wires
+// the local or hybrid remote+local transcode BackendRunner.
 func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 	helperBin := ResolveLocalHelperBin(cfg.HelperBin)
+	cpuHelperBin := ResolveSiblingHelperBin(cfg.CPUHelperBin, helperBin, "goby-cpu-helper", cfg.HelperArgs)
+	fontHelperBin := ResolveSiblingHelperBin(cfg.FontHelperBin, helperBin, "goby-font-helper", cfg.HelperArgs)
+
 	var (
 		localHW         ffmpeg.HardwareMatrix
 		localSWEncoders []string
@@ -94,11 +142,13 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 	}
 
 	var (
-		warmPool  *gpupool.Pool
-		audioPool *gpupool.Pool
-		bgPool    *gpupool.Pool
+		warmPool    *gpupool.Pool
+		audioPool   *gpupool.Pool
+		fastCPUPool *gpupool.Pool
+		bgPool      *gpupool.Pool
+		fontPool    *gpupool.Pool
 	)
-	if helperBin != "" {
+	if helperBin != "" || cpuHelperBin != "" || fontHelperBin != "" {
 		resolvedCacheDir, _, cacheErr := gpupool.PrepareGPUCacheEnv(cfg.GPUCacheDir)
 		if cacheErr != nil && cfg.Logger != nil {
 			cfg.Logger.Warn("failed to prepare local GPU shader cache directory",
@@ -107,48 +157,89 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 				"err", cacheErr,
 			)
 		}
-		warmPool = gpupool.New(gpupool.Config{
-			HelperBin:        helperBin,
-			HelperArgs:       cfg.HelperArgs,
-			Lane:             helperwire.LaneInteractive,
-			PoolSize:         cfg.WarmPoolSize,
-			MinWarmProcs:     1,
-			IdleReapTimeout:  5 * time.Minute,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			AcquireWait:      3 * time.Second,
-			CacheDir:         resolvedCacheDir,
-			Hardware:         localHW,
-			Logger:           cfg.Logger,
-		})
-		// Dedicated lightweight software pool for interactive CPU-only audio
-		// transcoding (zero GPU/VRAM context, scale-to-zero when idle, isolated
-		// from background scan/BIF workloads).
-		audioPool = gpupool.New(gpupool.Config{
-			HelperBin:        helperBin,
-			HelperArgs:       cfg.HelperArgs,
-			Lane:             helperwire.LaneInteractive,
-			PoolSize:         4,
-			MinWarmProcs:     0,
-			IdleReapTimeout:  60 * time.Second,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			AcquireWait:      3 * time.Second,
-			CacheDir:         resolvedCacheDir,
-			Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
-			Logger:           cfg.Logger,
-		})
-		bgPool = gpupool.New(gpupool.Config{
-			HelperBin:        helperBin,
-			HelperArgs:       cfg.HelperArgs,
-			Lane:             helperwire.LaneBackground,
-			PoolSize:         4,
-			MinWarmProcs:     0,
-			IdleReapTimeout:  60 * time.Second,
-			MaxJobsPerHelper: cfg.MaxJobsPerHelper,
-			AcquireWait:      3 * time.Second,
-			CacheDir:         resolvedCacheDir,
-			Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
-			Logger:           cfg.Logger,
-		})
+		argsFor := func(bin string) []string {
+			if bin == helperBin {
+				return cfg.HelperArgs
+			}
+			return nil
+		}
+		swHW := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+		if helperBin != "" {
+			warmPool = gpupool.New(gpupool.Config{
+				HelperBin:        helperBin,
+				HelperArgs:       cfg.HelperArgs,
+				Lane:             helperwire.LaneInteractive,
+				PoolSize:         cfg.WarmPoolSize,
+				MinWarmProcs:     1,
+				IdleReapTimeout:  5 * time.Minute,
+				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+				AcquireWait:      3 * time.Second,
+				CacheDir:         resolvedCacheDir,
+				Hardware:         localHW,
+				Logger:           cfg.Logger,
+			})
+		}
+		if cpuHelperBin != "" {
+			// Dedicated elastic CPU pool for interactive audio_cmaf transcoding.
+			audioPool = gpupool.New(gpupool.Config{
+				HelperBin:        cpuHelperBin,
+				HelperArgs:       argsFor(cpuHelperBin),
+				Lane:             helperwire.LaneInteractive,
+				PoolSize:         4,
+				MinWarmProcs:     0,
+				IdleReapTimeout:  60 * time.Second,
+				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+				AcquireWait:      3 * time.Second,
+				CacheDir:         resolvedCacheDir,
+				Hardware:         swHW,
+				Logger:           cfg.Logger,
+			})
+			// Dedicated elastic CPU pool for interactive low-latency resize_image
+			// and playback L3-miss build_index so batch scans/BIF never head-of-line block UI or playback.
+			fastCPUPool = gpupool.New(gpupool.Config{
+				HelperBin:        cpuHelperBin,
+				HelperArgs:       argsFor(cpuHelperBin),
+				Lane:             helperwire.LaneInteractive,
+				PoolSize:         4,
+				MinWarmProcs:     0,
+				IdleReapTimeout:  60 * time.Second,
+				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+				AcquireWait:      3 * time.Second,
+				CacheDir:         resolvedCacheDir,
+				Hardware:         swHW,
+				Logger:           cfg.Logger,
+			})
+			// Background batch pool for probe, ingest build_index, extract_subs, build_bif, detect_markers.
+			bgPool = gpupool.New(gpupool.Config{
+				HelperBin:        cpuHelperBin,
+				HelperArgs:       argsFor(cpuHelperBin),
+				Lane:             helperwire.LaneBackground,
+				PoolSize:         4,
+				MinWarmProcs:     0,
+				IdleReapTimeout:  60 * time.Second,
+				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+				AcquireWait:      3 * time.Second,
+				CacheDir:         resolvedCacheDir,
+				Hardware:         swHW,
+				Logger:           cfg.Logger,
+			})
+		}
+		if fontHelperBin != "" {
+			// Dedicated zero-libav elastic pool for interactive ASS font subsetting.
+			fontPool = gpupool.New(gpupool.Config{
+				HelperBin:        fontHelperBin,
+				HelperArgs:       argsFor(fontHelperBin),
+				Lane:             helperwire.LaneInteractive,
+				PoolSize:         4,
+				MinWarmProcs:     0,
+				IdleReapTimeout:  60 * time.Second,
+				MaxJobsPerHelper: cfg.MaxJobsPerHelper,
+				AcquireWait:      3 * time.Second,
+				CacheDir:         resolvedCacheDir,
+				Hardware:         swHW,
+				Logger:           cfg.Logger,
+			})
+		}
 	}
 
 	tcRunner := cfg.TranscodeRunner
@@ -196,14 +287,32 @@ func BuildHelperPoolsAndRunner(cfg HelperRuntimeConfig) *HelperRuntime {
 
 	return &HelperRuntime{
 		HelperBin:       helperBin,
+		CPUHelperBin:    cpuHelperBin,
+		FontHelperBin:   fontHelperBin,
 		LocalHW:         localHW,
 		LocalSWEncoders: localSWEncoders,
 		WarmPool:        warmPool,
 		AudioPool:       audioPool,
+		FastCPUPool:     fastCPUPool,
 		BGPool:          bgPool,
+		FontPool:        fontPool,
 		Runner:          tcRunner,
 		nodeID:          cfg.NodeID,
 		logger:          cfg.Logger,
+	}
+}
+
+func (rt *HelperRuntime) startElasticPool(ctx context.Context, pool *gpupool.Pool, label string) {
+	if pool == nil {
+		return
+	}
+	startCtx, startCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer startCancel()
+	if err := pool.Start(startCtx); err != nil && rt.logger != nil {
+		rt.logger.Warn(label+" media engine pool startup had errors",
+			"node_id", rt.nodeID,
+			"err", err,
+		)
 	}
 }
 
@@ -241,48 +350,29 @@ func (rt *HelperRuntime) Start(ctx context.Context) {
 		startCancel()
 	}
 
-	if rt.AudioPool != nil {
-		audStartCtx, audStartCancel := context.WithTimeout(ctx, 15*time.Second)
-		if startErr := rt.AudioPool.Start(audStartCtx); startErr != nil && rt.logger != nil {
-			rt.logger.Warn("audio CPU media engine pool startup had errors",
-				"node_id", rt.nodeID,
-				"err", startErr,
-			)
-		}
-		audStartCancel()
-	}
-
-	if rt.BGPool != nil {
-		bgStartCtx, bgStartCancel := context.WithTimeout(ctx, 15*time.Second)
-		if startErr := rt.BGPool.Start(bgStartCtx); startErr != nil && rt.logger != nil {
-			rt.logger.Warn("background media engine pool startup had errors",
-				"node_id", rt.nodeID,
-				"err", startErr,
-			)
-		}
-		bgStartCancel()
-	}
+	rt.startElasticPool(ctx, rt.AudioPool, "audio CPU")
+	rt.startElasticPool(ctx, rt.FastCPUPool, "fast interactive CPU")
+	rt.startElasticPool(ctx, rt.BGPool, "background CPU")
+	rt.startElasticPool(ctx, rt.FontPool, "font subset")
 }
 
-// Close gracefully terminates the background, audio, and interactive warm helper pools.
+// Close gracefully terminates all configured resident helper pools.
 func (rt *HelperRuntime) Close(ctx context.Context) error {
 	if rt == nil {
 		return nil
 	}
 	var errs []error
-	if rt.BGPool != nil {
-		if err := rt.BGPool.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if rt.AudioPool != nil {
-		if err := rt.AudioPool.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if rt.WarmPool != nil {
-		if err := rt.WarmPool.Close(ctx); err != nil {
-			errs = append(errs, err)
+	for _, pool := range []*gpupool.Pool{
+		rt.BGPool,
+		rt.FastCPUPool,
+		rt.FontPool,
+		rt.AudioPool,
+		rt.WarmPool,
+	} {
+		if pool != nil {
+			if err := pool.Close(ctx); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)

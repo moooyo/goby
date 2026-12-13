@@ -7,6 +7,8 @@ import (
 	"sort"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 type bulkCatalogItem struct {
@@ -300,6 +302,8 @@ func (r *PGRepository) upsertFlatMovieBatchBulk(
 	tx pgx.Tx,
 	libraryID int64,
 	assets []ScannedAsset,
+	countDeltas map[pg.LibraryCountKey]int,
+	affectedItemIDs *[]int64,
 ) ([]UpsertedRecord, error) {
 	movieItems := make([]bulkCatalogItem, len(assets))
 	for i, a := range assets {
@@ -315,7 +319,7 @@ func (r *PGRepository) upsertFlatMovieBatchBulk(
 	})
 
 	// 1. Bulk UNNEST upsert movie catalog_items.
-	itemIDsByKey, allNewItems, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindMovie, movieItems)
+	itemIDsByKey, allNewItems, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindMovie, movieItems, countDeltas, affectedItemIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -343,11 +347,13 @@ func (r *PGRepository) upsertTVEpisodeBatchBulk(
 	tx pgx.Tx,
 	libraryID int64,
 	assets []ScannedAsset,
+	countDeltas map[pg.LibraryCountKey]int,
+	affectedItemIDs *[]int64,
 ) ([]UpsertedRecord, error) {
 	seriesItems, seasonItems, epItems := buildTVBulkHierarchyItems(assets)
 
 	// 1. Bulk UNNEST upsert unique Series catalog_items.
-	seriesIDs, _, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindSeries, seriesItems)
+	seriesIDs, _, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindSeries, seriesItems, countDeltas, affectedItemIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +374,7 @@ func (r *PGRepository) upsertTVEpisodeBatchBulk(
 	}
 
 	// 2. Bulk UNNEST upsert unique Season catalog_items (when present).
-	seasonIDs, _, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindSeason, seasonItems)
+	seasonIDs, _, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindSeason, seasonItems, countDeltas, affectedItemIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -380,7 +386,7 @@ func (r *PGRepository) upsertTVEpisodeBatchBulk(
 	}
 
 	// 4. Bulk UNNEST upsert Episode catalog_items.
-	epIDsByKey, allNewEpisodes, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindEpisode, epItems)
+	epIDsByKey, allNewEpisodes, err := r.bulkUpsertCatalogItems(ctx, tx, libraryID, ItemKindEpisode, epItems, countDeltas, affectedItemIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -432,6 +438,8 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 	libraryID int64,
 	kind string,
 	items []bulkCatalogItem,
+	countDeltas map[pg.LibraryCountKey]int,
+	affectedItemIDs *[]int64,
 ) (map[string]int64, bool, error) {
 	idByKey := make(map[string]int64, len(items))
 	if len(items) == 0 {
@@ -477,6 +485,7 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 		return nil, false, err
 	}
 	allNew := true
+	insertedCount := 0
 	for rows.Next() {
 		var ck string
 		var id int64
@@ -486,13 +495,21 @@ func (r *PGRepository) bulkUpsertCatalogItems(
 			return nil, false, err
 		}
 		idByKey[ck] = id
-		if !inserted {
+		if affectedItemIDs != nil && id > 0 {
+			*affectedItemIDs = append(*affectedItemIDs, id)
+		}
+		if inserted {
+			insertedCount++
+		} else {
 			allNew = false
 		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, false, err
+	}
+	if insertedCount > 0 && countDeltas != nil {
+		countDeltas[pg.LibraryCountKey{LibraryID: libraryID, Kind: kind}] += insertedCount
 	}
 	return idByKey, allNew, nil
 }

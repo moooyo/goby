@@ -14,6 +14,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 // Identity graph domain errors.
@@ -96,9 +97,10 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 		id        int64
 		libraryID int64
 		kind      string
+		deletedAt *time.Time
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT id, library_id, kind
+		SELECT id, library_id, kind, deleted_at
 		FROM catalog_items
 		WHERE id = ANY($1::bigint[])
 		ORDER BY id ASC
@@ -109,7 +111,7 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 	found := make(map[int64]lockedItem, len(allIDs))
 	for rows.Next() {
 		var it lockedItem
-		if err := rows.Scan(&it.id, &it.libraryID, &it.kind); err != nil {
+		if err := rows.Scan(&it.id, &it.libraryID, &it.kind, &it.deletedAt); err != nil {
 			rows.Close()
 			return MergeResult{}, nil, err
 		}
@@ -283,6 +285,7 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 
 	// 4. Re-parent catalog_orderings before deleting sources so merging Series/Seasons
 	// never orphans child Seasons/Episodes via ON DELETE SET NULL.
+	upsertItemIDs := []int64{targetItemID}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
 		SELECT DISTINCT ON (scheme) $1, scheme, parent_id, series_id, group_num, item_num
@@ -296,25 +299,53 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 	); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: copy target orderings: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `
+	pRows, err := tx.Query(ctx, `
 		UPDATE catalog_orderings
 		SET parent_id = $1
 		WHERE parent_id = ANY($2::bigint[])
 		  AND item_id <> $1
-		  AND NOT (item_id = ANY($2::bigint[]))`,
+		  AND NOT (item_id = ANY($2::bigint[]))
+		RETURNING item_id`,
 		targetItemID, dedupSources,
-	); err != nil {
+	)
+	if err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: reparent orderings parent_id: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `
+	for pRows.Next() {
+		var cid int64
+		if err := pRows.Scan(&cid); err != nil {
+			pRows.Close()
+			return MergeResult{}, nil, fmt.Errorf("catalog: scan reparented parent_id item: %w", err)
+		}
+		upsertItemIDs = append(upsertItemIDs, cid)
+	}
+	pRows.Close()
+	if err := pRows.Err(); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: iterate reparented parent_id items: %w", err)
+	}
+	sRows, err := tx.Query(ctx, `
 		UPDATE catalog_orderings
 		SET series_id = $1
 		WHERE series_id = ANY($2::bigint[])
 		  AND item_id <> $1
-		  AND NOT (item_id = ANY($2::bigint[]))`,
+		  AND NOT (item_id = ANY($2::bigint[]))
+		RETURNING item_id`,
 		targetItemID, dedupSources,
-	); err != nil {
+	)
+	if err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: reparent orderings series_id: %w", err)
+	}
+	for sRows.Next() {
+		var cid int64
+		if err := sRows.Scan(&cid); err != nil {
+			sRows.Close()
+			return MergeResult{}, nil, fmt.Errorf("catalog: scan reparented series_id item: %w", err)
+		}
+		upsertItemIDs = append(upsertItemIDs, cid)
+	}
+	sRows.Close()
+	if err := sRows.Err(); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: iterate reparented series_id items: %w", err)
 	}
 
 	// 5. Re-point collection_entries from sources to target without duplicating target in a collection.
@@ -404,6 +435,36 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 	// affected containers (both target and source seasons/series) across affected users.
 	if err := refreshUserContainerStateByContainerIDsTx(ctx, tx, affectedUserIDs, survivingContainers); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: refresh user_container_state on merge: %w", err)
+	}
+
+	// 11. Apply deferred library_item_counts decrements, coalesced search_outbox
+	// mutations (1 upsert row + 1 delete row), and transactional PGBus notification.
+	countDeltas := make(map[pg.LibraryCountKey]int, 1)
+	for _, id := range dedupSources {
+		if src := found[id]; src.deletedAt == nil {
+			countDeltas[pg.LibraryCountKey{LibraryID: src.libraryID, Kind: src.kind}]--
+		}
+	}
+	if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, countDeltas); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: apply library_item_counts on merge: %w", err)
+	}
+	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, target.libraryID, upsertItemIDs); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: record search outbox upsert on merge: %w", err)
+	}
+	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxDelete, target.libraryID, dedupSources); err != nil {
+		return MergeResult{}, nil, fmt.Errorf("catalog: record search outbox delete on merge: %w", err)
+	}
+	if txBus := r.getTxEventBus(); txBus != nil {
+		involved := make([]int64, 0, len(dedupSources)+1)
+		involved = append(involved, targetItemID)
+		involved = append(involved, dedupSources...)
+		if _, err := pg.PublishOrDeferCatalogDeltaTx(ctx, tx, txBus, map[string]any{
+			"library_id":        target.libraryID,
+			"item_ids":          involved,
+			"affected_user_ids": affectedUserIDs,
+		}); err != nil {
+			return MergeResult{}, nil, fmt.Errorf("catalog: publish merge delta tx: %w", err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -638,6 +699,24 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 
 	if err := refreshUserContainerStateTx(ctx, tx, affectedUserIDs, []int64{sourceItemID, newItemID}); err != nil {
 		return SplitResult{}, fmt.Errorf("catalog: refresh user_container_state on split: %w", err)
+	}
+
+	if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, map[pg.LibraryCountKey]int{
+		{LibraryID: libraryID, Kind: kind}: 1,
+	}); err != nil {
+		return SplitResult{}, fmt.Errorf("catalog: apply library_item_counts on split: %w", err)
+	}
+	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, libraryID, []int64{sourceItemID, newItemID}); err != nil {
+		return SplitResult{}, fmt.Errorf("catalog: record search outbox on split: %w", err)
+	}
+	if txBus := r.getTxEventBus(); txBus != nil {
+		if _, err := pg.PublishOrDeferCatalogDeltaTx(ctx, tx, txBus, map[string]any{
+			"library_id":        libraryID,
+			"item_ids":          []int64{sourceItemID, newItemID},
+			"affected_user_ids": affectedUserIDs,
+		}); err != nil {
+			return SplitResult{}, fmt.Errorf("catalog: publish split delta tx: %w", err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -876,11 +955,13 @@ func (s *Service) MergeItems(ctx context.Context, targetItemID int64, sourceItem
 		_ = s.RefreshLibrary(ctx, res.LibraryID)
 	}
 	if s.eventBus != nil {
-		_ = s.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-			"library_id":        res.LibraryID,
-			"item_ids":          involved,
-			"affected_user_ids": affectedUsers,
-		})
+		if txRepo, ok := s.repo.(txCatalogDeltaRepo); !ok || !txRepo.PublishesCatalogDeltaInTx() {
+			_ = s.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+				"library_id":        res.LibraryID,
+				"item_ids":          involved,
+				"affected_user_ids": affectedUsers,
+			})
+		}
 	}
 	return res, nil
 }
@@ -908,11 +989,13 @@ func (s *Service) SplitVersion(ctx context.Context, sourceItemID int64, versionI
 		_ = s.RefreshLibrary(ctx, res.LibraryID)
 	}
 	if s.eventBus != nil {
-		_ = s.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-			"library_id":        res.LibraryID,
-			"item_ids":          []int64{res.SourceItemID, res.NewItemID},
-			"affected_user_ids": res.AffectedUserIDs,
-		})
+		if txRepo, ok := s.repo.(txCatalogDeltaRepo); !ok || !txRepo.PublishesCatalogDeltaInTx() {
+			_ = s.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+				"library_id":        res.LibraryID,
+				"item_ids":          []int64{res.SourceItemID, res.NewItemID},
+				"affected_user_ids": res.AffectedUserIDs,
+			})
+		}
 	}
 	return res, nil
 }
@@ -1133,7 +1216,7 @@ func mergeCatalogMetadataTx(ctx context.Context, tx pgx.Tx, targetItemID int64, 
 			locked_fields  = EXCLUDED.locked_fields,
 			updated_at     = now()`,
 		targetItemID, merged.formatVersion, merged.overview, merged.tagline,
-		nonNilStrings(merged.studioNames), nonNilStrings(merged.genres), nonNilStrings(merged.tags),
+		nonNilStrings(merged.studioNames), pg.NormalizeLowerTags(merged.genres), pg.NormalizeLowerTags(merged.tags),
 		string(extBytes), string(ratingsBytes), string(artworkBytes), string(extraBytes),
 		nonNilStrings(merged.lockedFields),
 	); err != nil {

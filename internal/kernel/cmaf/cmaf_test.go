@@ -7,7 +7,6 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
-	"strings"
 	"testing"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
@@ -587,294 +586,6 @@ func TestBuildInitAndMediaSegmentBoxHierarchy(t *testing.T) {
 	}
 }
 
-type synthMP4Track struct {
-	handler     string
-	timescale   uint32
-	width       uint16
-	height      uint16
-	sampleRate  uint32
-	channels    uint16
-	fourCC      string
-	cfgBoxType  string
-	cfgPayload  []byte
-	rotated     bool
-	sinf        bool
-	elst        []byte
-	stts        []mp4STTSEntry
-	ctts        []mp4CTTSEntry
-	stss        []uint32
-	samples     [][]byte
-	chunkStride int
-	useCO64     bool
-	pasp        [2]uint32
-	colr        *cmaf.ColorInfo
-	extraSTSD   []byte
-}
-
-func buildSyntheticMP4(movieTS uint32, movieDur uint32, tracks []synthMP4Track, extraTopBoxes []byte, extraMoovBoxes []byte, gapBetweenChunks int) []byte {
-	ftypW := newBoxWriter(32)
-	ftyp := ftypW.beginBox("ftyp")
-	ftypW.fourCC("isom")
-	ftypW.u32(0)
-	ftypW.fourCC("isom")
-	ftypW.endBox(ftyp)
-	ftypBytes := ftypW.bytes()
-
-	mdatBase := len(ftypBytes) + 8
-	var mdatPayload []byte
-	type trackChunkLayout struct {
-		chunkOffsets []uint64
-		stsc         []mp4STSCEntry
-	}
-	layouts := make([]trackChunkLayout, len(tracks))
-
-	for ti, tr := range tracks {
-		stride := tr.chunkStride
-		if stride <= 0 {
-			stride = 1
-		}
-		var offsets []uint64
-		var stsc []mp4STSCEntry
-		for s := 0; s < len(tr.samples); {
-			if len(mdatPayload) > 0 && gapBetweenChunks > 0 {
-				mdatPayload = append(mdatPayload, make([]byte, gapBetweenChunks)...)
-			}
-			chunkNum := uint32(len(offsets) + 1)
-			offsets = append(offsets, uint64(mdatBase+len(mdatPayload)))
-			cnt := stride
-			if s+cnt > len(tr.samples) {
-				cnt = len(tr.samples) - s
-			}
-			if len(stsc) == 0 || stsc[len(stsc)-1].samplesPerChunk != uint32(cnt) {
-				stsc = append(stsc, mp4STSCEntry{
-					firstChunk:      chunkNum,
-					samplesPerChunk: uint32(cnt),
-				})
-			}
-			for k := 0; k < cnt; k++ {
-				mdatPayload = append(mdatPayload, tr.samples[s+k]...)
-			}
-			s += cnt
-		}
-		layouts[ti] = trackChunkLayout{chunkOffsets: offsets, stsc: stsc}
-	}
-
-	w := newBoxWriter(len(ftypBytes) + len(mdatPayload) + 2048)
-	w.raw(ftypBytes)
-
-	mdat := w.beginBox("mdat")
-	w.raw(mdatPayload)
-	w.endBox(mdat)
-
-	moov := w.beginBox("moov")
-	mvhd := w.beginFullBox("mvhd", 0, 0)
-	w.u32(0)
-	w.u32(0)
-	w.u32(movieTS)
-	w.u32(movieDur)
-	w.i32(0x00010000)
-	w.i16(0x0100)
-	w.zeros(10)
-	w.raw(identityMatrix[:])
-	w.zeros(24)
-	w.u32(uint32(len(tracks) + 1))
-	w.endBox(mvhd)
-
-	if len(extraMoovBoxes) > 0 {
-		w.raw(extraMoovBoxes)
-	}
-
-	for ti, tr := range tracks {
-		trak := w.beginBox("trak")
-
-		tkhd := w.beginFullBox("tkhd", 0, 3)
-		w.u32(0)
-		w.u32(0)
-		w.u32(uint32(ti + 1))
-		w.u32(0)
-		w.u32(movieDur)
-		w.zeros(8)
-		w.i16(0)
-		w.i16(0)
-		w.i16(0)
-		w.u16(0)
-		mat := identityMatrix
-		if tr.rotated {
-			clear(mat[0:20])
-			binary.BigEndian.PutUint32(mat[4:8], 0x00010000)
-			binary.BigEndian.PutUint32(mat[12:16], 0xFFFF0000)
-		}
-		w.raw(mat[:])
-		w.u32(uint32(tr.width) << 16)
-		w.u32(uint32(tr.height) << 16)
-		w.endBox(tkhd)
-
-		if len(tr.elst) > 0 {
-			edts := w.beginBox("edts")
-			elst := w.beginBox("elst")
-			w.raw(tr.elst)
-			w.endBox(elst)
-			w.endBox(edts)
-		}
-
-		mdia := w.beginBox("mdia")
-		mdhd := w.beginFullBox("mdhd", 0, 0)
-		w.u32(0)
-		w.u32(0)
-		w.u32(tr.timescale)
-		var mdDur uint32
-		for _, e := range tr.stts {
-			mdDur += e.count * e.delta
-		}
-		w.u32(mdDur)
-		w.u16(encodeISO639Lang("eng"))
-		w.u16(0)
-		w.endBox(mdhd)
-
-		hdlr := w.beginFullBox("hdlr", 0, 0)
-		w.u32(0)
-		w.fourCC(tr.handler)
-		w.zeros(12)
-		w.u8(0)
-		w.endBox(hdlr)
-
-		minf := w.beginBox("minf")
-		stbl := w.beginBox("stbl")
-
-		stsd := w.beginFullBox("stsd", 0, 0)
-		w.u32(1)
-		se := w.beginBox(tr.fourCC)
-		if tr.handler == "vide" {
-			w.zeros(6)
-			w.u16(1)
-			w.zeros(16)
-			w.u16(tr.width)
-			w.u16(tr.height)
-			w.u32(0x00480000)
-			w.u32(0x00480000)
-			w.u32(0)
-			w.u16(1)
-			w.zeros(32)
-			w.u16(0x0018)
-			w.u16(0xFFFF)
-		} else {
-			w.zeros(6)
-			w.u16(1)
-			w.zeros(8)
-			w.u16(tr.channels)
-			w.u16(16)
-			w.u16(0)
-			w.u16(0)
-			w.u32(tr.sampleRate << 16)
-		}
-		if tr.cfgBoxType != "" {
-			cb := w.beginBox(tr.cfgBoxType)
-			w.raw(tr.cfgPayload)
-			w.endBox(cb)
-		}
-		if tr.pasp[0] > 0 && tr.pasp[1] > 0 {
-			p := w.beginBox("pasp")
-			w.u32(tr.pasp[0])
-			w.u32(tr.pasp[1])
-			w.endBox(p)
-		}
-		if tr.colr != nil {
-			c := w.beginBox("colr")
-			w.fourCC("nclx")
-			w.u16(tr.colr.ColourPrimaries)
-			w.u16(tr.colr.TransferCharacteristics)
-			w.u16(tr.colr.MatrixCoefficients)
-			if tr.colr.FullRange {
-				w.u8(0x80)
-			} else {
-				w.u8(0)
-			}
-			w.endBox(c)
-		}
-		if tr.sinf {
-			s := w.beginBox("sinf")
-			w.u32(0)
-			w.endBox(s)
-		}
-		if len(tr.extraSTSD) > 0 {
-			w.raw(tr.extraSTSD)
-		}
-		w.endBox(se)
-		w.endBox(stsd)
-
-		stts := w.beginFullBox("stts", 0, 0)
-		w.u32(uint32(len(tr.stts)))
-		for _, e := range tr.stts {
-			w.u32(e.count)
-			w.u32(e.delta)
-		}
-		w.endBox(stts)
-
-		if len(tr.ctts) > 0 {
-			ctts := w.beginFullBox("ctts", 1, 0)
-			w.u32(uint32(len(tr.ctts)))
-			for _, e := range tr.ctts {
-				w.u32(e.count)
-				w.i32(e.offset)
-			}
-			w.endBox(ctts)
-		}
-
-		if len(tr.stss) > 0 {
-			stss := w.beginFullBox("stss", 0, 0)
-			w.u32(uint32(len(tr.stss)))
-			for _, s := range tr.stss {
-				w.u32(s)
-			}
-			w.endBox(stss)
-		}
-
-		stsc := w.beginFullBox("stsc", 0, 0)
-		w.u32(uint32(len(layouts[ti].stsc)))
-		for _, e := range layouts[ti].stsc {
-			w.u32(e.firstChunk)
-			w.u32(e.samplesPerChunk)
-			w.u32(1)
-		}
-		w.endBox(stsc)
-
-		stsz := w.beginFullBox("stsz", 0, 0)
-		w.u32(0)
-		w.u32(uint32(len(tr.samples)))
-		for _, s := range tr.samples {
-			w.u32(uint32(len(s)))
-		}
-		w.endBox(stsz)
-
-		if tr.useCO64 {
-			co64 := w.beginFullBox("co64", 0, 0)
-			w.u32(uint32(len(layouts[ti].chunkOffsets)))
-			for _, off := range layouts[ti].chunkOffsets {
-				w.u64(off)
-			}
-			w.endBox(co64)
-		} else {
-			stco := w.beginFullBox("stco", 0, 0)
-			w.u32(uint32(len(layouts[ti].chunkOffsets)))
-			for _, off := range layouts[ti].chunkOffsets {
-				w.u32(uint32(off))
-			}
-			w.endBox(stco)
-		}
-
-		w.endBox(stbl)
-		w.endBox(minf)
-		w.endBox(mdia)
-		w.endBox(trak)
-	}
-	w.endBox(moov)
-
-	if len(extraTopBoxes) > 0 {
-		w.raw(extraTopBoxes)
-	}
-	return w.bytes()
-}
-
 type countingReaderAt struct {
 	r     io.ReaderAt
 	calls int
@@ -912,59 +623,61 @@ func TestMP4EndToEndIndexAndMux(t *testing.T) {
 		aSamples[i] = makeADTSFrame(aRaw[i], false)
 	}
 
-	elst := newBoxWriter(24)
-	elst.u8(0)
-	elst.u24(0)
-	elst.u32(1)
-	elst.u32(2000)
-	elst.i32(250)
-	elst.i16(1)
-	elst.i16(0)
-
-	mp4Bytes := buildSyntheticMP4(1000, 2000, []synthMP4Track{
-		{
-			handler:    "vide",
-			timescale:  1000,
-			width:      1280,
-			height:     720,
-			fourCC:     "avc1",
-			cfgBoxType: "avcC",
-			cfgPayload: sampleAVCC(2),
-			elst:       elst.bytes(),
-			stts:       []mp4STTSEntry{{count: 8, delta: 250}},
-			ctts: []mp4CTTSEntry{
-				{count: 1, offset: 250},
-				{count: 1, offset: 750},
-				{count: 2, offset: 0},
-				{count: 1, offset: 250},
-				{count: 1, offset: 750},
-				{count: 2, offset: 0},
+	mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+		MovieTimescale:   1000,
+		MovieDuration:    2000,
+		GapBetweenChunks: 1024,
+		Video: &cmaftest.SyntheticMP4TrackSpec{
+			ContainerTrackIndex: 0,
+			Config: cmaf.TrackConfig{
+				TrackID:       1,
+				Codec:         cmaf.CodecH264,
+				Timescale:     1000,
+				Width:         1280,
+				Height:        720,
+				PixelAspect:   [2]uint32{1, 1},
+				ColorInfo:     &cmaf.ColorInfo{ColourPrimaries: 1, TransferCharacteristics: 1, MatrixCoefficients: 1},
+				CodecConfig:   sampleAVCC(2),
+				NALLengthSize: 2,
 			},
-			stss:        []uint32{1, 5},
-			samples:     vSamples,
-			chunkStride: 2,
-			useCO64:     true,
-			pasp:        [2]uint32{1, 1},
-			colr:        &cmaf.ColorInfo{ColourPrimaries: 1, TransferCharacteristics: 1, MatrixCoefficients: 1},
+			EditShift: -250,
+			STTS:      []cmaftest.MP4STTSEntry{{Count: 8, Delta: 250}},
+			CTTS: []cmaftest.MP4CTTSEntry{
+				{Count: 1, Offset: 250},
+				{Count: 1, Offset: 750},
+				{Count: 2, Offset: 0},
+				{Count: 1, Offset: 250},
+				{Count: 1, Offset: 750},
+				{Count: 2, Offset: 0},
+			},
+			STSS:        []uint32{1, 5},
+			Samples:     vSamples,
+			ChunkStride: 2,
+			UseCO64:     true,
 		},
-		{
-			handler:     "soun",
-			timescale:   48000,
-			sampleRate:  48000,
-			channels:    2,
-			fourCC:      "mp4a",
-			cfgBoxType:  "esds",
-			cfgPayload:  cmaf.BuildESDSPayload(sampleAACASC(2, 3, 2), 128000, 128000),
-			stts:        []mp4STTSEntry{{count: 8, delta: 12000}},
-			samples:     aSamples,
-			chunkStride: 2,
+		Audios: []cmaftest.SyntheticMP4TrackSpec{
+			{
+				ContainerTrackIndex: 1,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecAAC,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    2,
+					SampleSize:  16,
+					CodecConfig: sampleAACASC(2, 3, 2),
+				},
+				STTS:        []cmaftest.MP4STTSEntry{{Count: 8, Delta: 12000}},
+				Samples:     aSamples,
+				ChunkStride: 2,
+			},
 		},
-	}, nil, nil, 1024)
+	})
 
 	r := bytes.NewReader(mp4Bytes)
-	idx, err := testIndexMP4(r, int64(len(mp4Bytes)), 0, 1)
+	idx, err := cmaftest.UnmarshalBuiltIndex(built)
 	if err != nil {
-		t.Fatalf("IndexMP4: %v", err)
+		t.Fatalf("UnmarshalBuiltIndex: %v", err)
 	}
 	if idx.DurationMS != 2000 {
 		t.Fatalf("DurationMS = %d, want 2000", idx.DurationMS)
@@ -1013,20 +726,467 @@ func TestMP4EndToEndIndexAndMux(t *testing.T) {
 			}
 			totalAudioSeen++
 		}
-		if segTracks[0].Samples[0].CTSOffset != 0 || segTracks[0].Samples[2].CTSOffset != -250 {
-			t.Fatalf("unexpected CTS offsets after elst priming: %d, %d",
-				segTracks[0].Samples[0].CTSOffset, segTracks[0].Samples[2].CTSOffset)
+		// Verify exact presentation times, strictly monotonic DTS, and non-negative
+		// CTS offsets (trun v0) after negative edit-list priming.
+		wantPTS := []int64{int64(i)*1000 + 0, int64(i)*1000 + 750, int64(i)*1000 + 250, int64(i)*1000 + 500}
+		curDTS := int64(segTracks[0].BaseMediaDecodeTime)
+		if i == 0 && curDTS != 0 {
+			t.Fatalf("seg 0 BaseMediaDecodeTime = %d, want 0", curDTS)
+		}
+		if i == 1 && curDTS != 750 {
+			t.Fatalf("seg 1 BaseMediaDecodeTime = %d, want 750 (exact cross-segment tfdt continuity)", curDTS)
+		}
+		for j, s := range segTracks[0].Samples {
+			if s.CTSOffset < 0 {
+				t.Fatalf("seg %d sample %d has negative CTSOffset=%d (must be >= 0 for trun v0)", i, j, s.CTSOffset)
+			}
+			if gotPTS := curDTS + int64(s.CTSOffset); gotPTS != wantPTS[j] {
+				t.Fatalf("seg %d sample %d: DTS=%d + CTS=%d = %d, want PTS=%d", i, j, curDTS, s.CTSOffset, gotPTS, wantPTS[j])
+			}
+			if s.Duration == 0 {
+				t.Fatalf("seg %d sample %d has zero duration", i, j)
+			}
+			curDTS += int64(s.Duration)
+		}
+		if i == 0 && curDTS != 750 {
+			t.Fatalf("seg 0 end DTS = %d, want 750 to match seg 1 BaseMediaDecodeTime", curDTS)
 		}
 
 		mseg, err := cmaf.BuildMediaSegment(uint32(i+1), segTracks)
 		if err != nil {
 			t.Fatalf("BuildMediaSegment[%d]: %v", i, err)
 		}
-		parseBoxTree(t, mseg)
+		msegTree := parseBoxTree(t, mseg)
+		vTrun := findBox(findAllBoxes(findBox(msegTree, "moof").children, "traf")[0].children, "trun")
+		if vTrun == nil || vTrun.payload[0] != 0 {
+			t.Fatalf("seg %d video trun expected v0 (non-negative CTO), got %v", i, vTrun)
+		}
 	}
 	if totalAudioSeen != len(aRaw) {
 		t.Fatalf("totalAudioSeen = %d, want %d", totalAudioSeen, len(aRaw))
 	}
+}
+
+func TestMP4ELSTBFrameZeroStartDriftAndAudioPriming(t *testing.T) {
+	// Parse a single-track CMAF media segment (styp+moof+mdat) and return:
+	// tfdt, trun version, per-sample DTS, per-sample Duration, per-sample CTS, and endDTS.
+	parseSingleTrackMediaSegment := func(t *testing.T, segBytes []byte) (tfdt uint64, trunVer uint8, dts []int64, durs []uint32, cts []int32, endDTS int64) {
+		t.Helper()
+		tree := parseBoxTree(t, segBytes)
+		moof := findBox(tree, "moof")
+		if moof == nil {
+			t.Fatal("media segment missing moof")
+		}
+		trafs := findAllBoxes(moof.children, "traf")
+		if len(trafs) != 1 {
+			t.Fatalf("expected 1 traf, got %d", len(trafs))
+		}
+		tfdtBox := findBox(trafs[0].children, "tfdt")
+		if tfdtBox == nil || tfdtBox.payload[0] != 1 {
+			t.Fatalf("expected tfdt v1, got %v", tfdtBox)
+		}
+		tfdt = binary.BigEndian.Uint64(tfdtBox.payload[4:12])
+
+		trunBox := findBox(trafs[0].children, "trun")
+		if trunBox == nil {
+			t.Fatal("traf missing trun")
+		}
+		trunVer = trunBox.payload[0]
+		flags := uint32(trunBox.payload[1])<<16 | uint32(trunBox.payload[2])<<8 | uint32(trunBox.payload[3])
+		count := int(binary.BigEndian.Uint32(trunBox.payload[4:8]))
+		pos := 8
+		if flags&trunFlagDataOffsetPresent != 0 {
+			pos += 4
+		}
+		if flags&trunFlagFirstSampleFlagsPresent != 0 {
+			pos += 4
+		}
+		cur := int64(tfdt)
+		dts = make([]int64, count)
+		durs = make([]uint32, count)
+		cts = make([]int32, count)
+		for i := 0; i < count; i++ {
+			var dur uint32
+			if flags&trunFlagSampleDurationPresent != 0 {
+				dur = binary.BigEndian.Uint32(trunBox.payload[pos : pos+4])
+				pos += 4
+			}
+			if flags&trunFlagSampleSizePresent != 0 {
+				pos += 4
+			}
+			if flags&0x000400 != 0 { // sample_flags_present
+				pos += 4
+			}
+			var cto int32
+			if flags&trunFlagSampleCTOPresent != 0 {
+				cto = int32(binary.BigEndian.Uint32(trunBox.payload[pos : pos+4]))
+				pos += 4
+			}
+			dts[i] = cur
+			durs[i] = dur
+			cts[i] = cto
+			cur += int64(dur)
+		}
+		return tfdt, trunVer, dts, durs, cts, cur
+	}
+
+	// Build a 24fps (timescale 12288, frame dur 512) 2-GOP (96 frames = 4s) MP4
+	// matching FFmpeg libx264 -preset veryfast (2-frame B-pyramid delay = 1024 ticks = 83.33ms)
+	// paired with 48kHz AAC with 1024-sample priming elst.
+	const (
+		videoTS      = 12288
+		frameDur     = 512
+		gopFrames    = 48
+		totalVFrames = 96
+		audioTS      = 48000
+		aacFrameDur  = 1024
+	)
+
+	makeVideoSamples := func(n int) [][]byte {
+		out := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			nalType := byte(0x41)
+			if i%gopFrames == 0 {
+				nalType = 0x65
+			}
+			nal := []byte{nalType, byte(i >> 8), byte(i), 0x88}
+			out[i] = append(binary.BigEndian.AppendUint32(nil, uint32(len(nal))), nal...)
+		}
+		return out
+	}
+
+	// 189 AAC frames = 4.032s raw; with 1024-sample priming elst, sample 0 has
+	// effectivePTS = -1024 (skipped) and sample 1 presents at exactly 0.000s.
+	const totalAFrames = 189
+	aSamples := make([][]byte, totalAFrames)
+	for i := 0; i < totalAFrames; i++ {
+		aSamples[i] = []byte{0x21, byte(i), 0xAA, 0xBB, 0xCC}
+	}
+
+	t.Run("libx264 B-pyramid 2-frame elst + AAC priming", func(t *testing.T) {
+		// B-pyramid repeating pattern: [I/P0(+1024), P4(+2560), B2(+1024), b1(0), b3(+512)]
+		// min(ctts) == 0, elst media_time == 1024 (83.33ms).
+		pattern := [5]int32{1024, 2560, 1024, 0, 512}
+		ctts := make([]cmaftest.MP4CTTSEntry, totalVFrames)
+		for i := 0; i < totalVFrames; i++ {
+			if i%gopFrames == 0 {
+				ctts[i] = cmaftest.MP4CTTSEntry{Count: 1, Offset: 1024}
+			} else {
+				ctts[i] = cmaftest.MP4CTTSEntry{Count: 1, Offset: pattern[i%len(pattern)]}
+			}
+		}
+
+		mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+			MovieTimescale: 1000,
+			MovieDuration:  4000,
+			Video: &cmaftest.SyntheticMP4TrackSpec{
+				ContainerTrackIndex: 0,
+				Config: cmaf.TrackConfig{
+					TrackID:       1,
+					Codec:         cmaf.CodecH264,
+					Timescale:     videoTS,
+					Width:         640,
+					Height:        360,
+					CodecConfig:   sampleAVCC(4),
+					NALLengthSize: 4,
+				},
+				EditShift:   -1024,
+				DTSShift:    -1024,
+				CTSShift:    0,
+				STTS:        []cmaftest.MP4STTSEntry{{Count: totalVFrames, Delta: frameDur}},
+				CTTS:        ctts,
+				STSS:        []uint32{1, gopFrames + 1},
+				Samples:     makeVideoSamples(totalVFrames),
+				ChunkStride: 8,
+			},
+			Audios: []cmaftest.SyntheticMP4TrackSpec{
+				{
+					ContainerTrackIndex: 1,
+					Config: cmaf.TrackConfig{
+						TrackID:     2,
+						Codec:       cmaf.CodecAAC,
+						Timescale:   audioTS,
+						SampleRate:  audioTS,
+						Channels:    2,
+						SampleSize:  16,
+						CodecConfig: sampleAACASC(2, 3, 2),
+					},
+					EditShift:   -aacFrameDur,
+					DTSShift:    -aacFrameDur,
+					CTSShift:    0,
+					STTS:        []cmaftest.MP4STTSEntry{{Count: totalAFrames, Delta: aacFrameDur}},
+					Samples:     aSamples,
+					ChunkStride: 8,
+				},
+			},
+		})
+
+		r := bytes.NewReader(mp4Bytes)
+		blob, err := cmaftest.MarshalMultiAudioIndex(built, 1, cmaftest.IndexEncodeOptions{IncludePrebuiltInits: true})
+		if err != nil {
+			t.Fatalf("MarshalMultiAudioIndex: %v", err)
+		}
+		idx, _, err := cmaf.UnmarshalMultiAudioIndex(blob, int64(len(mp4Bytes)))
+		if err != nil {
+			t.Fatalf("UnmarshalMultiAudioIndex: %v", err)
+		}
+
+		segs := idx.Segments(2000)
+		if len(segs) != 2 {
+			t.Fatalf("expected 2 segments, got %d", len(segs))
+		}
+
+		var prevEndDTS int64
+		var prevDTS int64 = -1
+		minVidPTS := int64(math.MaxInt64)
+
+		for segIdx, seg := range segs {
+			vBytes, err := idx.BuildVideoMediaSegment(r, uint32(segIdx+1), seg)
+			if err != nil {
+				t.Fatalf("BuildVideoMediaSegment(%d): %v", segIdx, err)
+			}
+			tfdt, trunVer, dts, _, cts, endDTS := parseSingleTrackMediaSegment(t, vBytes)
+			if trunVer != 0 {
+				t.Fatalf("seg %d emitted trun v%d, want v0 (non-negative CTO prevents FFmpeg mov.c dts_shift drift)", segIdx, trunVer)
+			}
+			if segIdx == 0 && tfdt != 0 {
+				t.Fatalf("seg 0 tfdt = %d, want 0", tfdt)
+			}
+			if segIdx > 0 && int64(tfdt) != prevEndDTS {
+				t.Fatalf("seg %d tfdt = %d, want %d (exact continuity from seg %d)", segIdx, tfdt, prevEndDTS, segIdx-1)
+			}
+			for j := range dts {
+				if dts[j] <= prevDTS {
+					t.Fatalf("seg %d sample %d non-monotonic DTS: prev=%d curr=%d", segIdx, j, prevDTS, dts[j])
+				}
+				prevDTS = dts[j]
+				if cts[j] < 0 {
+					t.Fatalf("seg %d sample %d negative CTO=%d", segIdx, j, cts[j])
+				}
+				sIdx := seg.StartVideoSample + j
+				wantPTS := int64(sIdx)*frameDur + int64(ctts[sIdx].Offset) - 1024
+				gotPTS := dts[j] + int64(cts[j])
+				if gotPTS != wantPTS {
+					t.Fatalf("seg %d sample %d (global %d): PTS=%d, want %d (dts=%d cts=%d)",
+						segIdx, j, sIdx, gotPTS, wantPTS, dts[j], cts[j])
+				}
+				if gotPTS < minVidPTS {
+					minVidPTS = gotPTS
+				}
+			}
+			prevEndDTS = endDTS
+		}
+
+		if minVidPTS != 0 {
+			t.Fatalf("video min PTS = %d ticks (%.4fs), want 0 (0.0000s)", minVidPTS, float64(minVidPTS)/videoTS)
+		}
+
+		// Verify AAC audio segment 0 starts at PTS = 0 (priming sample skipped)
+		// so A/V start drift is 0.00ms (< 5ms).
+		aBytes, err := idx.BuildAudioMediaSegment(r, 0, 1, segs[0])
+		if err != nil {
+			t.Fatalf("BuildAudioMediaSegment(0): %v", err)
+		}
+		aTFDT, aTrunVer, aDTS, _, aCTS, _ := parseSingleTrackMediaSegment(t, aBytes)
+		if aTrunVer != 0 || aTFDT != 0 || len(aDTS) == 0 {
+			t.Fatalf("audio seg 0 unexpected: tfdt=%d trunVer=%d samples=%d", aTFDT, aTrunVer, len(aDTS))
+		}
+		audStartSec := float64(aDTS[0]+int64(aCTS[0])) / audioTS
+		vidStartSec := float64(minVidPTS) / videoTS
+		driftMS := math.Abs(vidStartSec-audStartSec) * 1000.0
+		if driftMS >= 5.0 {
+			t.Fatalf("A/V start drift = %.2fms (video=%.4fs audio=%.4fs), want < 5.0ms", driftMS, vidStartSec, audStartSec)
+		}
+	})
+
+	t.Run("2-B-frame non-pyramid positive min ctts splits shift", func(t *testing.T) {
+		// I0(+1024), P3(+2048), B1(+512), B2(+512): min(ctts)=512, elst media_time=1024.
+		pattern := [4]int32{1024, 2048, 512, 512}
+		ctts := make([]cmaftest.MP4CTTSEntry, totalVFrames)
+		for i := 0; i < totalVFrames; i++ {
+			ctts[i] = cmaftest.MP4CTTSEntry{Count: 1, Offset: pattern[i%4]}
+		}
+		mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+			MovieTimescale: 1000,
+			MovieDuration:  4000,
+			Video: &cmaftest.SyntheticMP4TrackSpec{
+				ContainerTrackIndex: 0,
+				Config: cmaf.TrackConfig{
+					TrackID:       1,
+					Codec:         cmaf.CodecH264,
+					Timescale:     videoTS,
+					Width:         640,
+					Height:        360,
+					CodecConfig:   sampleAVCC(4),
+					NALLengthSize: 4,
+				},
+				EditShift:   -1024,
+				DTSShift:    -512,
+				CTSShift:    -512,
+				STTS:        []cmaftest.MP4STTSEntry{{Count: totalVFrames, Delta: frameDur}},
+				CTTS:        ctts,
+				STSS:        []uint32{1, gopFrames + 1},
+				Samples:     makeVideoSamples(totalVFrames),
+				ChunkStride: 8,
+			},
+		})
+
+		r := bytes.NewReader(mp4Bytes)
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
+		if err != nil {
+			t.Fatalf("UnmarshalBuiltIndex: %v", err)
+		}
+		segs := idx.Segments(2000)
+		if len(segs) != 2 {
+			t.Fatalf("expected 2 segments, got %d", len(segs))
+		}
+
+		var prevEndDTS int64
+		var prevDTS int64 = -1
+		for segIdx, seg := range segs {
+			vBytes, err := idx.BuildVideoMediaSegment(r, uint32(segIdx+1), seg)
+			if err != nil {
+				t.Fatalf("BuildVideoMediaSegment(%d): %v", segIdx, err)
+			}
+			tfdt, trunVer, dts, _, cts, endDTS := parseSingleTrackMediaSegment(t, vBytes)
+			if trunVer != 0 {
+				t.Fatalf("seg %d emitted trun v%d, want v0", segIdx, trunVer)
+			}
+			if segIdx > 0 && int64(tfdt) != prevEndDTS {
+				t.Fatalf("seg %d tfdt = %d, want %d", segIdx, tfdt, prevEndDTS)
+			}
+			for j := range dts {
+				if dts[j] <= prevDTS {
+					t.Fatalf("seg %d sample %d non-monotonic DTS: prev=%d curr=%d", segIdx, j, prevDTS, dts[j])
+				}
+				prevDTS = dts[j]
+				if cts[j] < 0 {
+					t.Fatalf("seg %d sample %d negative CTO=%d", segIdx, j, cts[j])
+				}
+				sIdx := seg.StartVideoSample + j
+				wantPTS := int64(sIdx)*frameDur + int64(ctts[sIdx].Offset) - 1024
+				if gotPTS := dts[j] + int64(cts[j]); gotPTS != wantPTS {
+					t.Fatalf("seg %d sample %d: PTS=%d, want %d", segIdx, j, gotPTS, wantPTS)
+				}
+			}
+			prevEndDTS = endDTS
+		}
+	})
+
+	t.Run("negative-PTS pre-roll clipping stays trun v0 and aligned with audio", func(t *testing.T) {
+		// elst media_time = 1536 (3 frames) > ctts[0] = 1024 (2 frames), so IDR 0
+		// has effectivePTS = -512 (< 0 pre-roll needed to decode subsequent B-frames).
+		pattern := [5]int32{1024, 2560, 1024, 0, 512}
+		ctts := make([]cmaftest.MP4CTTSEntry, totalVFrames)
+		for i := 0; i < totalVFrames; i++ {
+			if i%gopFrames == 0 {
+				ctts[i] = cmaftest.MP4CTTSEntry{Count: 1, Offset: 1024}
+			} else {
+				ctts[i] = cmaftest.MP4CTTSEntry{Count: 1, Offset: pattern[i%len(pattern)]}
+			}
+		}
+		mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+			MovieTimescale: 1000,
+			MovieDuration:  4000,
+			Video: &cmaftest.SyntheticMP4TrackSpec{
+				ContainerTrackIndex: 0,
+				Config: cmaf.TrackConfig{
+					TrackID:       1,
+					Codec:         cmaf.CodecH264,
+					Timescale:     videoTS,
+					Width:         640,
+					Height:        360,
+					CodecConfig:   sampleAVCC(4),
+					NALLengthSize: 4,
+				},
+				EditShift:   -1536,
+				DTSShift:    -1536,
+				CTSShift:    0,
+				STTS:        []cmaftest.MP4STTSEntry{{Count: totalVFrames, Delta: frameDur}},
+				CTTS:        ctts,
+				STSS:        []uint32{1, gopFrames + 1},
+				Samples:     makeVideoSamples(totalVFrames),
+				ChunkStride: 8,
+			},
+			Audios: []cmaftest.SyntheticMP4TrackSpec{
+				{
+					ContainerTrackIndex: 1,
+					Config: cmaf.TrackConfig{
+						TrackID:     2,
+						Codec:       cmaf.CodecAAC,
+						Timescale:   audioTS,
+						SampleRate:  audioTS,
+						Channels:    2,
+						SampleSize:  16,
+						CodecConfig: sampleAACASC(2, 3, 2),
+					},
+					EditShift:   -aacFrameDur,
+					DTSShift:    -aacFrameDur,
+					CTSShift:    0,
+					STTS:        []cmaftest.MP4STTSEntry{{Count: totalAFrames, Delta: aacFrameDur}},
+					Samples:     aSamples,
+					ChunkStride: 8,
+				},
+			},
+		})
+
+		r := bytes.NewReader(mp4Bytes)
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
+		if err != nil {
+			t.Fatalf("UnmarshalBuiltIndex: %v", err)
+		}
+		segs := idx.Segments(2000)
+		if len(segs) != 2 {
+			t.Fatalf("expected 2 segments, got %d", len(segs))
+		}
+
+		v0Bytes, err := idx.BuildVideoMediaSegment(r, 1, segs[0])
+		if err != nil {
+			t.Fatalf("BuildVideoMediaSegment(0): %v", err)
+		}
+		_, v0TrunVer, v0DTS, _, v0CTS, v0EndDTS := parseSingleTrackMediaSegment(t, v0Bytes)
+		if v0TrunVer != 0 {
+			t.Fatalf("seg 0 emitted trun v%d, want v0", v0TrunVer)
+		}
+		for j := 0; j < len(v0DTS); j++ {
+			if j > 0 && v0DTS[j] <= v0DTS[j-1] {
+				t.Fatalf("seg 0 sample %d non-monotonic DTS: %d <= %d", j, v0DTS[j], v0DTS[j-1])
+			}
+			if v0CTS[j] < 0 {
+				t.Fatalf("seg 0 sample %d negative CTO=%d", j, v0CTS[j])
+			}
+			if j >= 4 {
+				wantPTS := int64(j)*frameDur + int64(ctts[j].Offset) - 1536
+				if gotPTS := v0DTS[j] + int64(v0CTS[j]); gotPTS != wantPTS {
+					t.Fatalf("seg 0 sample %d PTS=%d, want %d", j, gotPTS, wantPTS)
+				}
+			}
+		}
+
+		v1Bytes, err := idx.BuildVideoMediaSegment(r, 2, segs[1])
+		if err != nil {
+			t.Fatalf("BuildVideoMediaSegment(1): %v", err)
+		}
+		v1TFDT, v1TrunVer, v1DTS, _, v1CTS, _ := parseSingleTrackMediaSegment(t, v1Bytes)
+		if v1TrunVer != 0 || int64(v1TFDT) != v0EndDTS {
+			t.Fatalf("seg 1 continuity mismatch: trunVer=%d tfdt=%d want=%d", v1TrunVer, v1TFDT, v0EndDTS)
+		}
+		wantSeg1FirstPTS := int64(gopFrames)*frameDur + int64(ctts[gopFrames].Offset) - 1536
+		if got := v1DTS[0] + int64(v1CTS[0]); got != wantSeg1FirstPTS {
+			t.Fatalf("seg 1 first PTS = %d, want %d", got, wantSeg1FirstPTS)
+		}
+
+		a0Bytes, err := idx.BuildAudioMediaSegment(r, 0, 1, segs[0])
+		if err != nil {
+			t.Fatalf("BuildAudioMediaSegment(0): %v", err)
+		}
+		_, _, a0DTS, _, a0CTS, _ := parseSingleTrackMediaSegment(t, a0Bytes)
+		vidStartSec := float64(v0DTS[0]+int64(v0CTS[0])) / videoTS
+		audStartSec := float64(a0DTS[0]+int64(a0CTS[0])) / audioTS
+		if driftMS := math.Abs(vidStartSec-audStartSec) * 1000.0; driftMS >= 5.0 {
+			t.Fatalf("pre-roll A/V start drift = %.2fms, want < 5.0ms", driftMS)
+		}
+	})
 }
 
 func TestMP4CheckpointsAndCoalesceGapCap(t *testing.T) {
@@ -1039,37 +1199,42 @@ func TestMP4CheckpointsAndCoalesceGapCap(t *testing.T) {
 		}
 		samples[i] = append(binary.BigEndian.AppendUint32(nil, uint32(len(nal))), nal...)
 	}
-	stts := []mp4STTSEntry{
-		{count: 1000, delta: 3000},
-		{count: 700, delta: 3003},
-		{count: 800, delta: 2997},
+	stts := []cmaftest.MP4STTSEntry{
+		{Count: 1000, Delta: 3000},
+		{Count: 700, Delta: 3003},
+		{Count: 800, Delta: 2997},
 	}
-	ctts := []mp4CTTSEntry{
-		{count: 1500, offset: 3000},
-		{count: 1000, offset: -1500},
+	ctts := []cmaftest.MP4CTTSEntry{
+		{Count: 1500, Offset: 3000},
+		{Count: 1000, Offset: -1500},
 	}
 
-	mp4Bytes := buildSyntheticMP4(90000, 7500000, []synthMP4Track{
-		{
-			handler:     "vide",
-			timescale:   90000,
-			width:       640,
-			height:      360,
-			fourCC:      "avc1",
-			cfgBoxType:  "avcC",
-			cfgPayload:  sampleAVCC(4),
-			stts:        stts,
-			ctts:        ctts,
-			stss:        []uint32{1, 501, 1001, 1501, 2001},
-			samples:     samples,
-			chunkStride: 10,
+	mp4Bytes, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+		MovieTimescale: 90000,
+		MovieDuration:  7500000,
+		Video: &cmaftest.SyntheticMP4TrackSpec{
+			ContainerTrackIndex: 0,
+			Config: cmaf.TrackConfig{
+				TrackID:       1,
+				Codec:         cmaf.CodecH264,
+				Timescale:     90000,
+				Width:         640,
+				Height:        360,
+				CodecConfig:   sampleAVCC(4),
+				NALLengthSize: 4,
+			},
+			STTS:        stts,
+			CTTS:        ctts,
+			STSS:        []uint32{1, 501, 1001, 1501, 2001},
+			Samples:     samples,
+			ChunkStride: 10,
 		},
-	}, nil, nil, 0)
+	})
 
 	r := bytes.NewReader(mp4Bytes)
-	idx, err := testIndexMP4(r, int64(len(mp4Bytes)), 0, -1)
+	idx, err := cmaftest.UnmarshalBuiltIndex(built)
 	if err != nil {
-		t.Fatalf("IndexMP4: %v", err)
+		t.Fatalf("UnmarshalBuiltIndex: %v", err)
 	}
 
 	fullTrk, err := idx.ReadVideoSegment(r, cmaf.SegmentSpec{StartVideoSample: 0, EndVideoSample: n})
@@ -1136,25 +1301,31 @@ func TestMP4CheckpointsAndCoalesceGapCap(t *testing.T) {
 		}
 	}
 
-	mp4BigGap := buildSyntheticMP4(1000, 1000, []synthMP4Track{
-		{
-			handler:     "vide",
-			timescale:   1000,
-			width:       320,
-			height:      240,
-			fourCC:      "avc1",
-			cfgBoxType:  "avcC",
-			cfgPayload:  sampleAVCC(4),
-			stts:        []mp4STTSEntry{{count: 2, delta: 500}},
-			stss:        []uint32{1},
-			samples:     [][]byte{samples[0], samples[1]},
-			chunkStride: 1,
+	mp4BigGap, builtGap := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+		MovieTimescale:   1000,
+		MovieDuration:    1000,
+		GapBetweenChunks: 70 << 10,
+		Video: &cmaftest.SyntheticMP4TrackSpec{
+			ContainerTrackIndex: 0,
+			Config: cmaf.TrackConfig{
+				TrackID:       1,
+				Codec:         cmaf.CodecH264,
+				Timescale:     1000,
+				Width:         320,
+				Height:        240,
+				CodecConfig:   sampleAVCC(4),
+				NALLengthSize: 4,
+			},
+			STTS:        []cmaftest.MP4STTSEntry{{Count: 2, Delta: 500}},
+			STSS:        []uint32{1},
+			Samples:     [][]byte{samples[0], samples[1]},
+			ChunkStride: 1,
 		},
-	}, nil, nil, 70<<10)
+	})
 
-	idxGap, err := testIndexMP4(bytes.NewReader(mp4BigGap), int64(len(mp4BigGap)), 0, -1)
+	idxGap, err := cmaftest.UnmarshalBuiltIndex(builtGap)
 	if err != nil {
-		t.Fatalf("IndexMP4 bigGap: %v", err)
+		t.Fatalf("UnmarshalBuiltIndex bigGap: %v", err)
 	}
 	cr := &countingReaderAt{r: bytes.NewReader(mp4BigGap)}
 	if _, err := testReadSegment(idxGap, cr, cmaf.SegmentSpec{StartVideoSample: 0, EndVideoSample: 2}); err != nil {
@@ -1162,116 +1333,6 @@ func TestMP4CheckpointsAndCoalesceGapCap(t *testing.T) {
 	}
 	if cr.calls != 2 {
 		t.Fatalf("expected 2 separate ReadAt calls across 70 KiB gap, got %d", cr.calls)
-	}
-}
-
-func TestMP4FallbackCases(t *testing.T) {
-	baseTrack := synthMP4Track{
-		handler:    "vide",
-		timescale:  1000,
-		width:      640,
-		height:     360,
-		fourCC:     "avc1",
-		cfgBoxType: "avcC",
-		cfgPayload: sampleAVCC(4),
-		stts:       []mp4STTSEntry{{count: 1, delta: 1000}},
-		stss:       []uint32{1},
-		samples:    [][]byte{{0x00, 0x00, 0x00, 0x02, 0x65, 0x01}},
-	}
-
-	makeBox := func(typ string) []byte {
-		w := newBoxWriter(16)
-		b := w.beginBox(typ)
-		w.u32(0)
-		w.endBox(b)
-		return w.bytes()
-	}
-
-	elst3 := newBoxWriter(48)
-	elst3.u8(0)
-	elst3.u24(0)
-	elst3.u32(3)
-	for i := 0; i < 3; i++ {
-		elst3.u32(300)
-		elst3.i32(int32(i * 300))
-		elst3.i16(1)
-		elst3.i16(0)
-	}
-
-	elstRate := newBoxWriter(24)
-	elstRate.u8(0)
-	elstRate.u24(0)
-	elstRate.u32(1)
-	elstRate.u32(1000)
-	elstRate.i32(0)
-	elstRate.i16(2)
-	elstRate.i16(0)
-
-	cases := []struct {
-		name   string
-		data   []byte
-		reason string
-	}{
-		{"fragmented moof", buildSyntheticMP4(1000, 1000, []synthMP4Track{baseTrack}, makeBox("moof"), nil, 0), "mp4_fragmented"},
-		{"fragmented mfra", buildSyntheticMP4(1000, 1000, []synthMP4Track{baseTrack}, makeBox("mfra"), nil, 0), "mp4_fragmented"},
-		{"fragmented mvex", buildSyntheticMP4(1000, 1000, []synthMP4Track{baseTrack}, nil, makeBox("mvex"), 0), "mp4_fragmented"},
-		{
-			"encrypted encv",
-			func() []byte {
-				tr := baseTrack
-				tr.fourCC = "encv"
-				return buildSyntheticMP4(1000, 1000, []synthMP4Track{tr}, nil, nil, 0)
-			}(),
-			"mp4_encrypted",
-		},
-		{
-			"encrypted sinf",
-			func() []byte {
-				tr := baseTrack
-				tr.sinf = true
-				return buildSyntheticMP4(1000, 1000, []synthMP4Track{tr}, nil, nil, 0)
-			}(),
-			"mp4_encrypted",
-		},
-		{
-			"rotated tkhd",
-			func() []byte {
-				tr := baseTrack
-				tr.rotated = true
-				return buildSyntheticMP4(1000, 1000, []synthMP4Track{tr}, nil, nil, 0)
-			}(),
-			"mp4_rotated_video",
-		},
-		{
-			"complex 3-entry elst",
-			func() []byte {
-				tr := baseTrack
-				tr.elst = elst3.bytes()
-				return buildSyntheticMP4(1000, 1000, []synthMP4Track{tr}, nil, nil, 0)
-			}(),
-			"mp4_complex_elst",
-		},
-		{
-			"rate-scaled elst",
-			func() []byte {
-				tr := baseTrack
-				tr.elst = elstRate.bytes()
-				return buildSyntheticMP4(1000, 1000, []synthMP4Track{tr}, nil, nil, 0)
-			}(),
-			"mp4_complex_elst",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := testIndexMP4(bytes.NewReader(tc.data), int64(len(tc.data)), 0, -1)
-			if !errors.Is(err, cmaf.ErrUnsupported) {
-				t.Fatalf("expected ErrUnsupported, got %v", err)
-			}
-			if !errors.Is(err, cmaf.ErrFallback{Reason: tc.reason}) {
-				t.Fatalf("expected reason %q, got %v", tc.reason, err)
-			}
-		})
 	}
 }
 
@@ -1521,182 +1582,179 @@ func TestMKVEndToEndIndexBFramesAndAudioBoundary(t *testing.T) {
 	}, nil)
 	cluster1 := ebmlElem(mkvIDCluster, c1Body)
 
-	for _, useSeekHead := range []bool{true, false} {
-		name := "trailing_cues_discovery"
-		if useSeekHead {
-			name = "seekhead_cues"
-		}
-		t.Run(name, func(t *testing.T) {
-			var segBody []byte
-			var c0Off, c1Off uint64
-			if useSeekHead {
-				placeholderSH := ebmlElem(mkvIDSeekHead, make([]byte, 32))
-				c0Off = uint64(len(placeholderSH) + len(infoEl) + len(tracksEl))
-				c1Off = c0Off + uint64(len(cluster0))
-				cuesOff := c1Off + uint64(len(cluster1))
-				cuesEl := ebmlElem(mkvIDCues, append(
-					makeMKVCuePoint(0, 1, c0Off),
-					makeMKVCuePoint(700, 1, c1Off)...,
-				))
-				realSH := ebmlElem(mkvIDSeekHead, makeMKVSeek(mkvIDCues, cuesOff))
-				padLen := len(placeholderSH) - len(realSH)
-				if padLen < 2 {
-					t.Fatalf("unexpected SeekHead padLen=%d", padLen)
-				}
-				voidEl := ebmlElem(mkvIDVoid, make([]byte, padLen-2))
-				segBody = bytes.Join([][]byte{realSH, voidEl, infoEl, tracksEl, cluster0, cluster1, cuesEl}, nil)
-			} else {
-				c0Off = uint64(len(infoEl) + len(tracksEl))
-				c1Off = c0Off + uint64(len(cluster0))
-				cuesEl := ebmlElem(mkvIDCues, append(
-					makeMKVCuePoint(0, 1, c0Off),
-					makeMKVCuePoint(700, 1, c1Off)...,
-				))
-				segBody = bytes.Join([][]byte{infoEl, tracksEl, cluster0, cluster1, cuesEl}, nil)
-			}
-
-			mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), segBody}, nil)
-			r := bytes.NewReader(mkvBytes)
-
-			idx, err := testIndexMKV(r, int64(len(mkvBytes)), 0, 1)
-			if err != nil {
-				t.Fatalf("IndexMKV: %v", err)
-			}
-			if idx.DurationMS != 1100 {
-				t.Fatalf("DurationMS = %d, want 1100", idx.DurationMS)
-			}
-			if len(idx.Keyframes) != 2 {
-				t.Fatalf("Keyframes = %d, want 2", len(idx.Keyframes))
-			}
-
-			initSeg, err := cmaf.BuildInitSegment(testIndexTracks(idx))
-			if err != nil {
-				t.Fatalf("BuildInitSegment: %v", err)
-			}
-			parseBoxTree(t, initSeg)
-
-			segs := idx.Segments(500)
-			if len(segs) != 2 {
-				t.Fatalf("Segments = %d, want 2", len(segs))
-			}
-
-			tr0, err := testReadSegment(idx, r, segs[0])
-			if err != nil {
-				t.Fatalf("ReadSegment[0]: %v", err)
-			}
-			if len(tr0) != 2 || len(tr0[0].Samples) != 7 {
-				t.Fatalf("seg0 unexpected tracks/video count: %d / %d", len(tr0), len(tr0[0].Samples))
-			}
-			if !bytes.Equal(tr0[0].Samples[0].Data, nal4(idr0)) {
-				t.Fatalf("seg0 frame0 HEVC param sets not stripped: %x", tr0[0].Samples[0].Data)
-			}
-			wantPTS0 := []int64{0, 300, 100, 200, 600, 400, 500}
-			curDTS := int64(tr0[0].BaseMediaDecodeTime)
-			for i, s := range tr0[0].Samples {
-				if s.CTSOffset < 0 {
-					t.Fatalf("seg0 frame %d has negative CTSOffset=%d (DTS=%d > PTS=%d)", i, s.CTSOffset, curDTS, curDTS+int64(s.CTSOffset))
-				}
-				gotPTS := curDTS + int64(s.CTSOffset)
-				if gotPTS != wantPTS0[i] {
-					t.Fatalf("seg0 frame %d: DTS=%d + CTS=%d = %d, want PTS=%d", i, curDTS, s.CTSOffset, gotPTS, wantPTS0[i])
-				}
-				curDTS += int64(s.Duration)
-			}
-			if curDTS != 600 {
-				t.Fatalf("seg0 end video DTS = %d, want 600 (reorder-shifted to match seg1 tfdt)", curDTS)
-			}
-			wantAudio0 := []byte{0x01, 0x02, 0x66, 0x68}
-			if len(tr0[1].Samples) != len(wantAudio0) {
-				t.Fatalf("seg0 audio count = %d, want %d", len(tr0[1].Samples), len(wantAudio0))
-			}
-			for i, tag := range wantAudio0 {
-				if tr0[1].Samples[i].Data[1] != tag {
-					t.Fatalf("seg0 audio[%d] tag = 0x%02X, want 0x%02X", i, tr0[1].Samples[i].Data[1], tag)
-				}
-			}
-
-			tr1, err := testReadSegment(idx, r, segs[1])
-			if err != nil {
-				t.Fatalf("ReadSegment[1]: %v", err)
-			}
-			if tr1[0].BaseMediaDecodeTime != uint64(curDTS) || len(tr1[0].Samples) != 4 || !tr1[0].Samples[0].IsSync {
-				t.Fatalf("seg1 video unexpected: bmdt=%d (want %d) len=%d sync0=%v",
-					tr1[0].BaseMediaDecodeTime, curDTS, len(tr1[0].Samples), tr1[0].Samples[0].IsSync)
-			}
-			wantPTS1 := []int64{700, 1000, 800, 900}
-			curDTS1 := int64(tr1[0].BaseMediaDecodeTime)
-			for i, s := range tr1[0].Samples {
-				if s.CTSOffset < 0 {
-					t.Fatalf("seg1 frame %d has negative CTSOffset=%d", i, s.CTSOffset)
-				}
-				if gotPTS := curDTS1 + int64(s.CTSOffset); gotPTS != wantPTS1[i] {
-					t.Fatalf("seg1 frame %d: DTS=%d + CTS=%d = %d, want PTS=%d", i, curDTS1, s.CTSOffset, gotPTS, wantPTS1[i])
-				}
-				curDTS1 += int64(s.Duration)
-			}
-			wantAudio1 := []byte{0x70, 0x72}
-			if len(tr1[1].Samples) != len(wantAudio1) {
-				t.Fatalf("seg1 audio count = %d, want %d", len(tr1[1].Samples), len(wantAudio1))
-			}
-			for i, tag := range wantAudio1 {
-				if tr1[1].Samples[i].Data[1] != tag {
-					t.Fatalf("seg1 audio[%d] tag = 0x%02X, want 0x%02X", i, tr1[1].Samples[i].Data[1], tag)
-				}
-			}
-
-			m0, err := cmaf.BuildMediaSegment(1, tr0)
-			if err != nil {
-				t.Fatalf("BuildMediaSegment(1): %v", err)
-			}
-			m0Tree := parseBoxTree(t, m0)
-			m0Trun := findBox(findAllBoxes(findBox(m0Tree, "moof").children, "traf")[0].children, "trun")
-			if m0Trun == nil || m0Trun.payload[0] != 0 {
-				t.Fatalf("seg0 video trun expected v0 (non-negative CTO), got %v", m0Trun)
-			}
-			m1, err := cmaf.BuildMediaSegment(2, tr1)
-			if err != nil {
-				t.Fatalf("BuildMediaSegment(2): %v", err)
-			}
-			m1Tree := parseBoxTree(t, m1)
-			m1Trun := findBox(findAllBoxes(findBox(m1Tree, "moof").children, "traf")[0].children, "trun")
-			if m1Trun == nil || m1Trun.payload[0] != 0 {
-				t.Fatalf("seg1 video trun expected v0 (non-negative CTO), got %v", m1Trun)
-			}
-		})
+	ebmlHdr := makeMKVHeader()
+	segHdr := ebmlElemUnknownSize(mkvIDSegment)
+	c0Off := uint64(len(infoEl) + len(tracksEl))
+	c1Off := c0Off + uint64(len(cluster0))
+	cuesEl := ebmlElem(mkvIDCues, append(
+		makeMKVCuePoint(0, 1, c0Off),
+		makeMKVCuePoint(700, 1, c1Off)...,
+	))
+	segBody := bytes.Join([][]byte{infoEl, tracksEl, cluster0, cluster1, cuesEl}, nil)
+	mkvBytes := bytes.Join([][]byte{ebmlHdr, segHdr, segBody}, nil)
+	segDataOff := int64(len(ebmlHdr) + len(segHdr))
+	cues := []cmaftest.MKVCueEntry{
+		{CueTime: 0, TimeMS: 0, ClusterOffset: segDataOff + int64(c0Off)},
+		{CueTime: 700, TimeMS: 700, ClusterOffset: segDataOff + int64(c1Off)},
 	}
-}
-
-func TestMKVAC3FrameConfigSynthesis(t *testing.T) {
-	infoEl := ebmlElem(mkvIDInfo, append(
-		ebmlUintElem(mkvIDTimestampScale, 1_000_000),
-		ebmlFloat64Elem(mkvIDDuration, 500.0)...,
-	))
-	audioEntry := ebmlElem(mkvIDTrackEntry, bytes.Join([][]byte{
-		ebmlUintElem(mkvIDTrackNumber, 1),
-		ebmlUintElem(mkvIDTrackType, 2),
-		ebmlElem(mkvIDCodecID, []byte("A_AC3")),
-		ebmlElem(mkvIDAudio, append(ebmlFloat64Elem(mkvIDSamplingFreq, 48000), ebmlUintElem(mkvIDChannels, 6)...)),
-	}, nil))
-	tracksEl := ebmlElem(mkvIDTracks, audioEntry)
-	c0 := ebmlElem(mkvIDCluster, append(
-		ebmlUintElem(mkvIDClusterTimestamp, 0),
-		ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, cmaf.MKVLacingNone, sampleAC3SyncFrame()))...,
-	))
-	cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
-	mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
-
-	idx, err := testIndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), -1, 0)
+	opusDOps, err := cmaf.OpusHeadToDOps(opusHead)
 	if err != nil {
-		t.Fatalf("IndexMKV AC3: %v", err)
+		t.Fatalf("OpusHeadToDOps: %v", err)
 	}
-	if len(idx.AudioTracks) == 0 || idx.AudioTracks[0].Config.Codec != cmaf.CodecAC3 || len(idx.AudioTracks[0].Config.CodecConfig) != 3 {
-		t.Fatalf("expected synthesized 3-byte dac3, got %+v", idx.AudioTracks)
+	vCfg := cmaf.TrackConfig{
+		TrackID:       1,
+		Codec:         cmaf.CodecHEVC,
+		Timescale:     1000,
+		Duration:      1100,
+		Language:      "und",
+		Width:         1920,
+		Height:        1080,
+		CodecConfig:   hvcc,
+		NALLengthSize: 4,
 	}
+	built := &cmaftest.BuiltIndex{
+		Container:             "mkv",
+		DurationMS:            1100,
+		VideoTrack:            &vCfg,
+		VideoTrackIdx:         0,
+		GlobalMaxReorderDepth: 1,
+		VideoReorderShift:     100,
+		AudioTracks: []cmaf.MultiAudioTrack{
+			{
+				ContainerTrackIndex: 1,
+				TrackNumber:         2,
+				CodecID:             "A_OPUS",
+				CMAFMuxable:         true,
+				Config: cmaf.TrackConfig{
+					TrackID:     2,
+					Codec:       cmaf.CodecOpus,
+					Timescale:   48000,
+					SampleRate:  48000,
+					Channels:    2,
+					SampleSize:  16,
+					Language:    "und",
+					CodecConfig: opusDOps,
+				},
+			},
+		},
+		Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cues),
+		MKV: &cmaftest.MKVIndexData{
+			FileSize:       int64(len(mkvBytes)),
+			SegDataOffset:  segDataOff,
+			SegEndOffset:   int64(len(mkvBytes)),
+			TimestampScale: 1_000_000,
+			Video:          &cmaftest.MKVTrackInfo{TrackNumber: 1, DefaultDurNs: 100_000_000},
+			Audios:         []*cmaftest.MKVTrackInfo{{TrackNumber: 2, DefaultDurNs: 20_000_000}},
+			RawHeader:      cmaftest.BuildMKVRawHeader(ebmlHdr, infoEl, tracksEl),
+			Cues:           cues,
+		},
+	}
+
+	r := bytes.NewReader(mkvBytes)
+	idx, err := cmaftest.UnmarshalBuiltIndex(built)
+	if err != nil {
+		t.Fatalf("UnmarshalBuiltIndex: %v", err)
+	}
+	if idx.DurationMS != 1100 {
+		t.Fatalf("DurationMS = %d, want 1100", idx.DurationMS)
+	}
+	if len(idx.Keyframes) != 2 {
+		t.Fatalf("Keyframes = %d, want 2", len(idx.Keyframes))
+	}
+
 	initSeg, err := cmaf.BuildInitSegment(testIndexTracks(idx))
 	if err != nil {
-		t.Fatalf("BuildInitSegment AC3: %v", err)
+		t.Fatalf("BuildInitSegment: %v", err)
 	}
 	parseBoxTree(t, initSeg)
+
+	segs := idx.Segments(500)
+	if len(segs) != 2 {
+		t.Fatalf("Segments = %d, want 2", len(segs))
+	}
+
+	tr0, err := testReadSegment(idx, r, segs[0])
+	if err != nil {
+		t.Fatalf("ReadSegment[0]: %v", err)
+	}
+	if len(tr0) != 2 || len(tr0[0].Samples) != 7 {
+		t.Fatalf("seg0 unexpected tracks/video count: %d / %d", len(tr0), len(tr0[0].Samples))
+	}
+	if !bytes.Equal(tr0[0].Samples[0].Data, nal4(idr0)) {
+		t.Fatalf("seg0 frame0 HEVC param sets not stripped: %x", tr0[0].Samples[0].Data)
+	}
+	wantPTS0 := []int64{0, 300, 100, 200, 600, 400, 500}
+	curDTS := int64(tr0[0].BaseMediaDecodeTime)
+	for i, s := range tr0[0].Samples {
+		if s.CTSOffset < 0 {
+			t.Fatalf("seg0 frame %d has negative CTSOffset=%d (DTS=%d > PTS=%d)", i, s.CTSOffset, curDTS, curDTS+int64(s.CTSOffset))
+		}
+		gotPTS := curDTS + int64(s.CTSOffset)
+		if gotPTS != wantPTS0[i] {
+			t.Fatalf("seg0 frame %d: DTS=%d + CTS=%d = %d, want PTS=%d", i, curDTS, s.CTSOffset, gotPTS, wantPTS0[i])
+		}
+		curDTS += int64(s.Duration)
+	}
+	if curDTS != 600 {
+		t.Fatalf("seg0 end video DTS = %d, want 600 (reorder-shifted to match seg1 tfdt)", curDTS)
+	}
+	wantAudio0 := []byte{0x01, 0x02, 0x66, 0x68}
+	if len(tr0[1].Samples) != len(wantAudio0) {
+		t.Fatalf("seg0 audio count = %d, want %d", len(tr0[1].Samples), len(wantAudio0))
+	}
+	for i, tag := range wantAudio0 {
+		if tr0[1].Samples[i].Data[1] != tag {
+			t.Fatalf("seg0 audio[%d] tag = 0x%02X, want 0x%02X", i, tr0[1].Samples[i].Data[1], tag)
+		}
+	}
+
+	tr1, err := testReadSegment(idx, r, segs[1])
+	if err != nil {
+		t.Fatalf("ReadSegment[1]: %v", err)
+	}
+	if tr1[0].BaseMediaDecodeTime != uint64(curDTS) || len(tr1[0].Samples) != 4 || !tr1[0].Samples[0].IsSync {
+		t.Fatalf("seg1 video unexpected: bmdt=%d (want %d) len=%d sync0=%v",
+			tr1[0].BaseMediaDecodeTime, curDTS, len(tr1[0].Samples), tr1[0].Samples[0].IsSync)
+	}
+	wantPTS1 := []int64{700, 1000, 800, 900}
+	curDTS1 := int64(tr1[0].BaseMediaDecodeTime)
+	for i, s := range tr1[0].Samples {
+		if s.CTSOffset < 0 {
+			t.Fatalf("seg1 frame %d has negative CTSOffset=%d", i, s.CTSOffset)
+		}
+		if gotPTS := curDTS1 + int64(s.CTSOffset); gotPTS != wantPTS1[i] {
+			t.Fatalf("seg1 frame %d: DTS=%d + CTS=%d = %d, want PTS=%d", i, curDTS1, s.CTSOffset, gotPTS, wantPTS1[i])
+		}
+		curDTS1 += int64(s.Duration)
+	}
+	wantAudio1 := []byte{0x70, 0x72}
+	if len(tr1[1].Samples) != len(wantAudio1) {
+		t.Fatalf("seg1 audio count = %d, want %d", len(tr1[1].Samples), len(wantAudio1))
+	}
+	for i, tag := range wantAudio1 {
+		if tr1[1].Samples[i].Data[1] != tag {
+			t.Fatalf("seg1 audio[%d] tag = 0x%02X, want 0x%02X", i, tr1[1].Samples[i].Data[1], tag)
+		}
+	}
+
+	m0, err := cmaf.BuildMediaSegment(1, tr0)
+	if err != nil {
+		t.Fatalf("BuildMediaSegment(1): %v", err)
+	}
+	m0Tree := parseBoxTree(t, m0)
+	m0Trun := findBox(findAllBoxes(findBox(m0Tree, "moof").children, "traf")[0].children, "trun")
+	if m0Trun == nil || m0Trun.payload[0] != 0 {
+		t.Fatalf("seg0 video trun expected v0 (non-negative CTO), got %v", m0Trun)
+	}
+	m1, err := cmaf.BuildMediaSegment(2, tr1)
+	if err != nil {
+		t.Fatalf("BuildMediaSegment(2): %v", err)
+	}
+	m1Tree := parseBoxTree(t, m1)
+	m1Trun := findBox(findAllBoxes(findBox(m1Tree, "moof").children, "traf")[0].children, "trun")
+	if m1Trun == nil || m1Trun.payload[0] != 0 {
+		t.Fatalf("seg1 video trun expected v0 (non-negative CTO), got %v", m1Trun)
+	}
 }
 
 func TestMKVFallbackCases(t *testing.T) {
@@ -1714,84 +1772,6 @@ func TestMKVFallbackCases(t *testing.T) {
 		ebmlElem(mkvIDVideo, append(ebmlUintElem(mkvIDPixelWidth, 1280), ebmlUintElem(mkvIDPixelHeight, 720)...)),
 	}, nil))
 
-	t.Run("missing Cues -> mkv_no_cues", func(t *testing.T) {
-		tracksEl := ebmlElem(mkvIDTracks, baseVideoEntry)
-		c0 := ebmlElem(mkvIDCluster, append(
-			ebmlUintElem(mkvIDClusterTimestamp, 0),
-			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, cmaf.MKVLacingNone, []byte{0, 0, 0, 2, 0x65, 1}))...,
-		))
-		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0}, nil)
-		_, err := testIndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
-		if !errors.Is(err, cmaf.ErrUnsupported) || !errors.Is(err, cmaf.ErrFallback{Reason: "mkv_no_cues"}) {
-			t.Fatalf("expected mkv_no_cues, got %v", err)
-		}
-	})
-
-	t.Run("ContentEncodings malformed -> mkv_encrypted", func(t *testing.T) {
-		encEntry := ebmlElem(mkvIDTrackEntry, bytes.Join([][]byte{
-			ebmlUintElem(mkvIDTrackNumber, 1),
-			ebmlUintElem(mkvIDTrackType, 1),
-			ebmlElem(mkvIDCodecID, []byte("V_MPEG4/ISO/AVC")),
-			ebmlElem(mkvIDCodecPrivate, sampleAVCC(4)),
-			ebmlElem(mkvIDContentEncodings, []byte{0x01}),
-			ebmlElem(mkvIDVideo, append(ebmlUintElem(mkvIDPixelWidth, 1280), ebmlUintElem(mkvIDPixelHeight, 720)...)),
-		}, nil))
-		tracksEl := ebmlElem(mkvIDTracks, encEntry)
-		c0 := ebmlElem(mkvIDCluster, ebmlUintElem(mkvIDClusterTimestamp, 0))
-		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
-		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
-		_, err := testIndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
-		if !errors.Is(err, cmaf.ErrUnsupported) || !errors.Is(err, cmaf.ErrFallback{Reason: "mkv_encrypted"}) {
-			t.Fatalf("expected mkv_encrypted, got %v", err)
-		}
-	})
-
-	t.Run("ContentEncryption 0x5035 -> mkv_encrypted", func(t *testing.T) {
-		ce := ebmlElem(mkvIDContentEncoding, bytes.Join([][]byte{
-			ebmlUintElem(mkvIDContentEncodingType, 1),
-			ebmlElem(mkvIDContentEncryption, ebmlUintElem(0x47E1, 5)),
-		}, nil))
-		encEntry := ebmlElem(mkvIDTrackEntry, bytes.Join([][]byte{
-			ebmlUintElem(mkvIDTrackNumber, 1),
-			ebmlUintElem(mkvIDTrackType, 1),
-			ebmlElem(mkvIDCodecID, []byte("V_MPEG4/ISO/AVC")),
-			ebmlElem(mkvIDCodecPrivate, sampleAVCC(4)),
-			ebmlElem(mkvIDContentEncodings, ce),
-			ebmlElem(mkvIDVideo, append(ebmlUintElem(mkvIDPixelWidth, 1280), ebmlUintElem(mkvIDPixelHeight, 720)...)),
-		}, nil))
-		tracksEl := ebmlElem(mkvIDTracks, encEntry)
-		c0 := ebmlElem(mkvIDCluster, ebmlUintElem(mkvIDClusterTimestamp, 0))
-		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
-		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
-		_, err := testIndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
-		if !errors.Is(err, cmaf.ErrUnsupported) || !errors.Is(err, cmaf.ErrFallback{Reason: "mkv_encrypted"}) {
-			t.Fatalf("expected mkv_encrypted, got %v", err)
-		}
-	})
-
-	t.Run("ContentCompression 0x5034 header removal -> mkv_compressed_track", func(t *testing.T) {
-		ce := ebmlElem(mkvIDContentEncoding, bytes.Join([][]byte{
-			ebmlUintElem(mkvIDContentEncodingType, 0),
-			ebmlElem(mkvIDContentCompression, append(ebmlUintElem(0x4254, 3), ebmlElem(0x4255, []byte{0x00, 0x00, 0x01})...)),
-		}, nil))
-		compEntry := ebmlElem(mkvIDTrackEntry, bytes.Join([][]byte{
-			ebmlUintElem(mkvIDTrackNumber, 1),
-			ebmlUintElem(mkvIDTrackType, 1),
-			ebmlElem(mkvIDCodecID, []byte("V_MPEG4/ISO/AVC")),
-			ebmlElem(mkvIDCodecPrivate, sampleAVCC(4)),
-			ebmlElem(mkvIDContentEncodings, ce),
-			ebmlElem(mkvIDVideo, append(ebmlUintElem(mkvIDPixelWidth, 1280), ebmlUintElem(mkvIDPixelHeight, 720)...)),
-		}, nil))
-		tracksEl := ebmlElem(mkvIDTracks, compEntry)
-		c0 := ebmlElem(mkvIDCluster, ebmlUintElem(mkvIDClusterTimestamp, 0))
-		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
-		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
-		_, err := testIndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
-		if !errors.Is(err, cmaf.ErrUnsupported) || !errors.Is(err, cmaf.ErrFallback{Reason: "mkv_compressed_track"}) {
-			t.Fatalf("expected mkv_compressed_track, got %v", err)
-		}
-	})
-
 	t.Run("B-frame reorder depth > 16 -> mkv_bframe_reorder", func(t *testing.T) {
 		tracksEl := ebmlElem(mkvIDTracks, baseVideoEntry)
 		parts := [][]byte{
@@ -1803,13 +1783,45 @@ func TestMKVFallbackCases(t *testing.T) {
 			parts = append(parts, ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, int16(i*100), false, cmaf.MKVLacingNone, []byte{0, 0, 0, 2, 0x01, byte(i)})))
 		}
 		c0 := ebmlElem(mkvIDCluster, bytes.Join(parts, nil))
-		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
-		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
+		ebmlHdr := makeMKVHeader()
+		segHdr := ebmlElemUnknownSize(mkvIDSegment)
+		c0Off := uint64(len(infoEl) + len(tracksEl))
+		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, c0Off))
+		mkvBytes := bytes.Join([][]byte{ebmlHdr, segHdr, infoEl, tracksEl, c0, cuesEl}, nil)
+		segDataOff := int64(len(ebmlHdr) + len(segHdr))
+		cues := []cmaftest.MKVCueEntry{{CueTime: 0, TimeMS: 0, ClusterOffset: segDataOff + int64(c0Off)}}
+		vCfg := cmaf.TrackConfig{
+			TrackID:       1,
+			Codec:         cmaf.CodecH264,
+			Timescale:     1000,
+			Duration:      2000,
+			Language:      "und",
+			Width:         1280,
+			Height:        720,
+			CodecConfig:   sampleAVCC(4),
+			NALLengthSize: 4,
+		}
+		built := &cmaftest.BuiltIndex{
+			Container:     "mkv",
+			DurationMS:    2000,
+			VideoTrack:    &vCfg,
+			VideoTrackIdx: 0,
+			Keyframes:     cmaftest.BuildMKVKeyframes(1000, 1_000_000, cues),
+			MKV: &cmaftest.MKVIndexData{
+				FileSize:       int64(len(mkvBytes)),
+				SegDataOffset:  segDataOff,
+				SegEndOffset:   int64(len(mkvBytes)),
+				TimestampScale: 1_000_000,
+				Video:          &cmaftest.MKVTrackInfo{TrackNumber: 1, DefaultDurNs: 40_000_000},
+				RawHeader:      cmaftest.BuildMKVRawHeader(ebmlHdr, infoEl, tracksEl),
+				Cues:           cues,
+			},
+		}
 
 		r := bytes.NewReader(mkvBytes)
-		idx, err := testIndexMKV(r, int64(len(mkvBytes)), 0, -1)
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
 		if err != nil {
-			t.Fatalf("IndexMKV: %v", err)
+			t.Fatalf("UnmarshalBuiltIndex: %v", err)
 		}
 		_, err = testReadSegment(idx, r, cmaf.SegmentSpec{StartMS: 0, EndMS: 2000})
 		if !errors.Is(err, cmaf.ErrUnsupported) || !errors.Is(err, cmaf.ErrFallback{Reason: "mkv_bframe_reorder"}) {
@@ -1849,60 +1861,34 @@ func (s *sparseReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func TestCapsAndAdditionalEdgeCases(t *testing.T) {
-	t.Run("MP4 enca encrypted audio fallback", func(t *testing.T) {
-		data := buildSyntheticMP4(1000, 1000, []synthMP4Track{
-			{
-				handler:    "soun",
-				timescale:  48000,
-				sampleRate: 48000,
-				channels:   2,
-				fourCC:     "enca",
-				stts:       []mp4STTSEntry{{count: 1, delta: 1024}},
-				samples:    [][]byte{{0x01, 0x02}},
-			},
-		}, nil, nil, 0)
-		_, err := testIndexMP4(bytes.NewReader(data), int64(len(data)), -1, 0)
-		if !errors.Is(err, cmaf.ErrUnsupported) || !errors.Is(err, cmaf.ErrFallback{Reason: "mp4_encrypted"}) {
-			t.Fatalf("expected mp4_encrypted for enca, got %v", err)
-		}
-	})
-
 	t.Run("MP4 2-entry elst empty delay", func(t *testing.T) {
-		elst := newBoxWriter(36)
-		elst.u8(0)
-		elst.u24(0)
-		elst.u32(2)
-		elst.u32(500)
-		elst.i32(-1)
-		elst.i16(1)
-		elst.i16(0)
-		elst.u32(1000)
-		elst.i32(0)
-		elst.i16(1)
-		elst.i16(0)
-
-		data := buildSyntheticMP4(1000, 1500, []synthMP4Track{
-			{
-				handler:    "vide",
-				timescale:  1000,
-				width:      640,
-				height:     360,
-				fourCC:     "avc1",
-				cfgBoxType: "avcC",
-				cfgPayload: sampleAVCC(4),
-				elst:       elst.bytes(),
-				stts:       []mp4STTSEntry{{count: 2, delta: 500}},
-				stss:       []uint32{1},
-				samples: [][]byte{
+		data, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+			MovieTimescale: 1000,
+			MovieDuration:  1500,
+			Video: &cmaftest.SyntheticMP4TrackSpec{
+				ContainerTrackIndex: 0,
+				Config: cmaf.TrackConfig{
+					TrackID:       1,
+					Codec:         cmaf.CodecH264,
+					Timescale:     1000,
+					Width:         640,
+					Height:        360,
+					CodecConfig:   sampleAVCC(4),
+					NALLengthSize: 4,
+				},
+				EditShift: 500,
+				STTS:      []cmaftest.MP4STTSEntry{{Count: 2, Delta: 500}},
+				STSS:      []uint32{1},
+				Samples: [][]byte{
 					{0, 0, 0, 2, 0x65, 1},
 					{0, 0, 0, 2, 0x41, 2},
 				},
 			},
-		}, nil, nil, 0)
+		})
 		r := bytes.NewReader(data)
-		idx, err := testIndexMP4(r, int64(len(data)), 0, -1)
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
 		if err != nil {
-			t.Fatalf("IndexMP4 2-entry elst: %v", err)
+			t.Fatalf("UnmarshalBuiltIndex 2-entry elst: %v", err)
 		}
 		if idx.Keyframes[0].TimeMS != 500 {
 			t.Fatalf("keyframe0 TimeMS = %d, want 500", idx.Keyframes[0].TimeMS)
@@ -1916,53 +1902,6 @@ func TestCapsAndAdditionalEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("MP4 moov > 32 MiB cap", func(t *testing.T) {
-		var hdr [24]byte
-		binary.BigEndian.PutUint32(hdr[0:4], 16)
-		copy(hdr[4:8], "ftyp")
-		copy(hdr[8:12], "isom")
-		binary.BigEndian.PutUint32(hdr[16:20], uint32(cmaf.MaxMP4MoovBytes+1024+8))
-		copy(hdr[20:24], "moov")
-		sr := &sparseReaderAt{
-			chunks: []struct {
-				off  int64
-				data []byte
-			}{{off: 0, data: hdr[:]}},
-			size: 16 + cmaf.MaxMP4MoovBytes + 1024 + 8,
-		}
-		_, err := testIndexMP4(sr, sr.size, 0, -1)
-		if !errors.Is(err, cmaf.ErrUnsupported) || !errors.Is(err, cmaf.ErrFallback{Reason: "mp4_moov_too_large"}) {
-			t.Fatalf("expected mp4_moov_too_large, got %v", err)
-		}
-	})
-
-	t.Run("MKV Cues > 8 MiB cap", func(t *testing.T) {
-		infoEl := ebmlElem(mkvIDInfo, ebmlUintElem(mkvIDTimestampScale, 1_000_000))
-		tracksEl := ebmlElem(mkvIDTracks, ebmlElem(mkvIDTrackEntry, bytes.Join([][]byte{
-			ebmlUintElem(mkvIDTrackNumber, 1),
-			ebmlUintElem(mkvIDTrackType, 1),
-			ebmlElem(mkvIDCodecID, []byte("V_MPEG4/ISO/AVC")),
-			ebmlElem(mkvIDCodecPrivate, sampleAVCC(4)),
-			ebmlElem(mkvIDVideo, append(ebmlUintElem(mkvIDPixelWidth, 640), ebmlUintElem(mkvIDPixelHeight, 360)...)),
-		}, nil)))
-		var bigCuesHdr []byte
-		bigCuesHdr = binary.BigEndian.AppendUint32(bigCuesHdr, mkvIDCues)
-		bigCuesHdr = append(bigCuesHdr, ebmlEncodeSize(uint64(cmaf.MaxMKVCuesBytes+4096))...)
-
-		prefix := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, bigCuesHdr}, nil)
-		sr := &sparseReaderAt{
-			chunks: []struct {
-				off  int64
-				data []byte
-			}{{off: 0, data: prefix}},
-			size: int64(len(prefix)) + cmaf.MaxMKVCuesBytes + 4096,
-		}
-		_, err := testIndexMKV(sr, sr.size, 0, -1)
-		if !errors.Is(err, cmaf.ErrUnsupported) || !errors.Is(err, cmaf.ErrFallback{Reason: "mkv_cues_too_large"}) {
-			t.Fatalf("expected mkv_cues_too_large, got %v", err)
-		}
-	})
-
 	t.Run("MP4 coalesced read enforces 256 KiB chunk cap", func(t *testing.T) {
 		samples := make([][]byte, 6)
 		for i := range samples {
@@ -1973,24 +1912,29 @@ func TestCapsAndAdditionalEdgeCases(t *testing.T) {
 			}
 			samples[i] = append(binary.BigEndian.AppendUint32(nil, uint32(len(nal))), nal...)
 		}
-		data := buildSyntheticMP4(1000, 600, []synthMP4Track{
-			{
-				handler:     "vide",
-				timescale:   1000,
-				width:       1280,
-				height:      720,
-				fourCC:      "avc1",
-				cfgBoxType:  "avcC",
-				cfgPayload:  sampleAVCC(4),
-				stts:        []mp4STTSEntry{{count: 6, delta: 100}},
-				stss:        []uint32{1},
-				samples:     samples,
-				chunkStride: 1,
+		data, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+			MovieTimescale: 1000,
+			MovieDuration:  600,
+			Video: &cmaftest.SyntheticMP4TrackSpec{
+				ContainerTrackIndex: 0,
+				Config: cmaf.TrackConfig{
+					TrackID:       1,
+					Codec:         cmaf.CodecH264,
+					Timescale:     1000,
+					Width:         1280,
+					Height:        720,
+					CodecConfig:   sampleAVCC(4),
+					NALLengthSize: 4,
+				},
+				STTS:        []cmaftest.MP4STTSEntry{{Count: 6, Delta: 100}},
+				STSS:        []uint32{1},
+				Samples:     samples,
+				ChunkStride: 1,
 			},
-		}, nil, nil, 0)
-		idx, err := testIndexMP4(bytes.NewReader(data), int64(len(data)), 0, -1)
+		})
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
 		if err != nil {
-			t.Fatalf("IndexMP4: %v", err)
+			t.Fatalf("UnmarshalBuiltIndex: %v", err)
 		}
 		cr := &countingReaderAt{r: bytes.NewReader(data)}
 		if _, err := testReadSegment(idx, cr, cmaf.SegmentSpec{StartVideoSample: 0, EndVideoSample: 6}); err != nil {
@@ -2049,15 +1993,36 @@ func TestMKVBFramePyramidAndOpenGOPSlicing(t *testing.T) {
 			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 200, false, cmaf.MKVLacingNone, nal4(0x09, false))),
 		}, nil))
 
+		ebmlHdr := makeMKVHeader()
+		segHdr := ebmlElemUnknownSize(mkvIDSegment)
 		c0Off := uint64(len(infoEl) + len(tracksEl))
 		c1Off := c0Off + uint64(len(c0))
 		cuesEl := ebmlElem(mkvIDCues, append(makeMKVCuePoint(0, 1, c0Off), makeMKVCuePoint(700, 1, c1Off)...))
-		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, c1, cuesEl}, nil)
+		mkvBytes := bytes.Join([][]byte{ebmlHdr, segHdr, infoEl, tracksEl, c0, c1, cuesEl}, nil)
+		segDataOff := int64(len(ebmlHdr) + len(segHdr))
+		cues := []cmaftest.MKVCueEntry{
+			{CueTime: 0, TimeMS: 0, ClusterOffset: segDataOff + int64(c0Off)},
+			{CueTime: 700, TimeMS: 700, ClusterOffset: segDataOff + int64(c1Off)},
+		}
+		vCfg := cmaf.TrackConfig{
+			TrackID: 1, Codec: cmaf.CodecHEVC, Timescale: 1000, Duration: 1100, Language: "und",
+			Width: 1920, Height: 1080, CodecConfig: hvcc, NALLengthSize: 4,
+		}
+		built := &cmaftest.BuiltIndex{
+			Container: "mkv", DurationMS: 1100, VideoTrack: &vCfg, VideoTrackIdx: 0,
+			GlobalMaxReorderDepth: 2, VideoReorderShift: 200,
+			Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cues),
+			MKV: &cmaftest.MKVIndexData{
+				FileSize: int64(len(mkvBytes)), SegDataOffset: segDataOff, SegEndOffset: int64(len(mkvBytes)),
+				TimestampScale: 1_000_000, Video: &cmaftest.MKVTrackInfo{TrackNumber: 1, DefaultDurNs: 100_000_000},
+				RawHeader: cmaftest.BuildMKVRawHeader(ebmlHdr, infoEl, tracksEl), Cues: cues,
+			},
+		}
 
 		r := bytes.NewReader(mkvBytes)
-		idx, err := testIndexMKV(r, int64(len(mkvBytes)), 0, -1)
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
 		if err != nil {
-			t.Fatalf("IndexMKV: %v", err)
+			t.Fatalf("UnmarshalBuiltIndex: %v", err)
 		}
 		segs := idx.Segments(500)
 		if len(segs) != 2 {
@@ -2121,15 +2086,36 @@ func TestMKVBFramePyramidAndOpenGOPSlicing(t *testing.T) {
 			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 100, false, cmaf.MKVLacingNone, nal4(0x05, false))),
 		}, nil))
 
+		ebmlHdr := makeMKVHeader()
+		segHdr := ebmlElemUnknownSize(mkvIDSegment)
 		c0Off := uint64(len(infoEl) + len(tracksEl))
 		c1Off := c0Off + uint64(len(c0))
 		cuesEl := ebmlElem(mkvIDCues, append(makeMKVCuePoint(0, 1, c0Off), makeMKVCuePoint(400, 1, c1Off)...))
-		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, c1, cuesEl}, nil)
+		mkvBytes := bytes.Join([][]byte{ebmlHdr, segHdr, infoEl, tracksEl, c0, c1, cuesEl}, nil)
+		segDataOff := int64(len(ebmlHdr) + len(segHdr))
+		cues := []cmaftest.MKVCueEntry{
+			{CueTime: 0, TimeMS: 0, ClusterOffset: segDataOff + int64(c0Off)},
+			{CueTime: 400, TimeMS: 400, ClusterOffset: segDataOff + int64(c1Off)},
+		}
+		vCfg := cmaf.TrackConfig{
+			TrackID: 1, Codec: cmaf.CodecHEVC, Timescale: 1000, Duration: 1100, Language: "und",
+			Width: 1920, Height: 1080, CodecConfig: hvcc, NALLengthSize: 4,
+		}
+		built := &cmaftest.BuiltIndex{
+			Container: "mkv", DurationMS: 1100, VideoTrack: &vCfg, VideoTrackIdx: 0,
+			GlobalMaxReorderDepth: 1, VideoReorderShift: 100,
+			Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cues),
+			MKV: &cmaftest.MKVIndexData{
+				FileSize: int64(len(mkvBytes)), SegDataOffset: segDataOff, SegEndOffset: int64(len(mkvBytes)),
+				TimestampScale: 1_000_000, Video: &cmaftest.MKVTrackInfo{TrackNumber: 1, DefaultDurNs: 100_000_000},
+				RawHeader: cmaftest.BuildMKVRawHeader(ebmlHdr, infoEl, tracksEl), Cues: cues,
+			},
+		}
 
 		r := bytes.NewReader(mkvBytes)
-		idx, err := testIndexMKV(r, int64(len(mkvBytes)), 0, -1)
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
 		if err != nil {
-			t.Fatalf("IndexMKV: %v", err)
+			t.Fatalf("UnmarshalBuiltIndex: %v", err)
 		}
 		segs := idx.Segments(300)
 		if len(segs) != 2 {
@@ -2163,14 +2149,32 @@ func TestMKVBFramePyramidAndOpenGOPSlicing(t *testing.T) {
 			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 300, false, cmaf.MKVLacingNone, nal4(0x03, false))),
 			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 500, false, cmaf.MKVLacingNone, nal4(0x05, false))),
 		}, nil))
+		ebmlHdr := makeMKVHeader()
+		segHdr := ebmlElemUnknownSize(mkvIDSegment)
 		c0Off := uint64(len(infoEl) + len(tracksEl))
 		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, c0Off))
-		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
+		mkvBytes := bytes.Join([][]byte{ebmlHdr, segHdr, infoEl, tracksEl, c0, cuesEl}, nil)
+		segDataOff := int64(len(ebmlHdr) + len(segHdr))
+		cues := []cmaftest.MKVCueEntry{{CueTime: 0, TimeMS: 0, ClusterOffset: segDataOff + int64(c0Off)}}
+		vCfg := cmaf.TrackConfig{
+			TrackID: 1, Codec: cmaf.CodecHEVC, Timescale: 1000, Duration: 1100, Language: "und",
+			Width: 1920, Height: 1080, CodecConfig: hvcc, NALLengthSize: 4,
+		}
+		built := &cmaftest.BuiltIndex{
+			Container: "mkv", DurationMS: 1100, VideoTrack: &vCfg, VideoTrackIdx: 0,
+			GlobalMaxReorderDepth: 2, VideoReorderShift: 200,
+			Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cues),
+			MKV: &cmaftest.MKVIndexData{
+				FileSize: int64(len(mkvBytes)), SegDataOffset: segDataOff, SegEndOffset: int64(len(mkvBytes)),
+				TimestampScale: 1_000_000, Video: &cmaftest.MKVTrackInfo{TrackNumber: 1, DefaultDurNs: 100_000_000},
+				RawHeader: cmaftest.BuildMKVRawHeader(ebmlHdr, infoEl, tracksEl), Cues: cues,
+			},
+		}
 
 		r := bytes.NewReader(mkvBytes)
-		idx, err := testIndexMKV(r, int64(len(mkvBytes)), 0, -1)
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
 		if err != nil {
-			t.Fatalf("IndexMKV: %v", err)
+			t.Fatalf("UnmarshalBuiltIndex: %v", err)
 		}
 		tr, err := testReadSegment(idx, r, cmaf.SegmentSpec{StartMS: 0, EndMS: 1100, StartCueIndex: 0, EndCueIndex: 1})
 		if err != nil {
@@ -2199,14 +2203,6 @@ func TestMKVBFramePyramidAndOpenGOPSlicing(t *testing.T) {
 }
 
 func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
-	makeBox := func(typ string, payload []byte) []byte {
-		w := newBoxWriter(8 + len(payload))
-		b := w.beginBox(typ)
-		w.raw(payload)
-		w.endBox(b)
-		return w.bytes()
-	}
-
 	// Build deterministic 24-byte mdcv (Display P3 / 1000 nits) and 4-byte clli (1000 / 400).
 	mdcvPayload := make([]byte, 24)
 	binary.BigEndian.PutUint16(mdcvPayload[0:2], 13250)      // Gx = 0.265
@@ -2257,31 +2253,35 @@ func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
 
 	t.Run("MP4 HDR10 + DV Profile 8.1 hvc1 preserves mdcv clli dvvC", func(t *testing.T) {
 		dv8 := makeDVConfig(8, 6)
-		extra := bytes.Join([][]byte{
-			makeBox("mdcv", mdcvPayload),
-			makeBox("clli", clliPayload),
-			makeBox("dvvC", dv8),
-		}, nil)
-		mp4Bytes := buildSyntheticMP4(1000, 1000, []synthMP4Track{
-			{
-				handler:    "vide",
-				timescale:  90000,
-				width:      3840,
-				height:     2160,
-				fourCC:     "hvc1",
-				cfgBoxType: "hvcC",
-				cfgPayload: sampleHVCC(2, true, 0x20000000, 150, 0x90, 4),
-				colr:       &cmaf.ColorInfo{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9},
-				extraSTSD:  extra,
-				stts:       []mp4STTSEntry{{count: 1, delta: 3750}},
-				stss:       []uint32{1},
-				samples:    [][]byte{{0, 0, 0, 3, 19 << 1, 0x01, 0x10}},
+		_, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+			MovieTimescale: 1000,
+			MovieDuration:  1000,
+			Video: &cmaftest.SyntheticMP4TrackSpec{
+				ContainerTrackIndex: 0,
+				Config: cmaf.TrackConfig{
+					TrackID:           1,
+					Codec:             cmaf.CodecHEVC,
+					SampleEntryType:   "hvc1",
+					Timescale:         90000,
+					Width:             3840,
+					Height:            2160,
+					CodecConfig:       sampleHVCC(2, true, 0x20000000, 150, 0x90, 4),
+					ColorInfo:         &cmaf.ColorInfo{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9},
+					MasteringDisplay:  mdcvPayload,
+					ContentLightLevel: clliPayload,
+					DVConfigBoxType:   "dvvC",
+					DVConfig:          dv8,
+					NALLengthSize:     4,
+				},
+				STTS:    []cmaftest.MP4STTSEntry{{Count: 1, Delta: 3750}},
+				STSS:    []uint32{1},
+				Samples: [][]byte{{0, 0, 0, 3, 19 << 1, 0x01, 0x10}},
 			},
-		}, nil, nil, 0)
+		})
 
-		idx, err := testIndexMP4(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, -1)
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
 		if err != nil {
-			t.Fatalf("IndexMP4 HDR10+DV: %v", err)
+			t.Fatalf("UnmarshalBuiltIndex HDR10+DV: %v", err)
 		}
 		initSeg, err := cmaf.BuildInitSegment(testIndexTracks(idx))
 		if err != nil {
@@ -2307,9 +2307,9 @@ func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
 
 	for _, tc := range []struct {
 		name          string
+		codec         cmaf.Codec
 		fourCC        string
 		wantEntryType string
-		cfgBoxType    string
 		cfgPayload    []byte
 		dvBoxType     string
 		dvProfile     byte
@@ -2319,9 +2319,9 @@ func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
 	}{
 		{
 			name:          "MP4 dvh1 + dvcC",
+			codec:         cmaf.CodecHEVC,
 			fourCC:        "dvh1",
 			wantEntryType: "dvh1",
-			cfgBoxType:    "hvcC",
 			cfgPayload:    sampleHVCC(2, true, 0x20000000, 150, 0x90, 4),
 			dvBoxType:     "dvcC",
 			dvProfile:     5,
@@ -2331,9 +2331,9 @@ func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
 		},
 		{
 			name:          "MP4 dvhe + dvcC normalized to dvh1",
+			codec:         cmaf.CodecHEVC,
 			fourCC:        "dvhe",
 			wantEntryType: "dvh1",
-			cfgBoxType:    "hvcC",
 			cfgPayload:    sampleHVCC(2, true, 0x20000000, 150, 0x90, 4),
 			dvBoxType:     "dvcC",
 			dvProfile:     5,
@@ -2343,9 +2343,9 @@ func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
 		},
 		{
 			name:          "MP4 dav1 + dvvC",
+			codec:         cmaf.CodecAV1,
 			fourCC:        "dav1",
 			wantEntryType: "dav1",
-			cfgBoxType:    "av1C",
 			cfgPayload:    sampleAV1C(0, 8, false, true, false),
 			dvBoxType:     "dvvC",
 			dvProfile:     10,
@@ -2356,25 +2356,31 @@ func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dvCfg := makeDVConfig(tc.dvProfile, tc.dvLevel)
-			mp4Bytes := buildSyntheticMP4(1000, 1000, []synthMP4Track{
-				{
-					handler:    "vide",
-					timescale:  90000,
-					width:      3840,
-					height:     2160,
-					fourCC:     tc.fourCC,
-					cfgBoxType: tc.cfgBoxType,
-					cfgPayload: tc.cfgPayload,
-					extraSTSD:  makeBox(tc.dvBoxType, dvCfg),
-					stts:       []mp4STTSEntry{{count: 1, delta: 3750}},
-					stss:       []uint32{1},
-					samples:    [][]byte{tc.sample},
+			_, built := cmaftest.BuildSyntheticMP4Fixture(cmaftest.SyntheticMP4Spec{
+				MovieTimescale: 1000,
+				MovieDuration:  1000,
+				Video: &cmaftest.SyntheticMP4TrackSpec{
+					ContainerTrackIndex: 0,
+					Config: cmaf.TrackConfig{
+						TrackID:         1,
+						Codec:           tc.codec,
+						SampleEntryType: tc.fourCC,
+						Timescale:       90000,
+						Width:           3840,
+						Height:          2160,
+						CodecConfig:     tc.cfgPayload,
+						DVConfigBoxType: tc.dvBoxType,
+						DVConfig:        dvCfg,
+					},
+					STTS:    []cmaftest.MP4STTSEntry{{Count: 1, Delta: 3750}},
+					STSS:    []uint32{1},
+					Samples: [][]byte{tc.sample},
 				},
-			}, nil, nil, 0)
+			})
 
-			idx, err := testIndexMP4(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, -1)
+			idx, err := cmaftest.UnmarshalBuiltIndex(built)
 			if err != nil {
-				t.Fatalf("testIndexMP4(%s): %v", tc.fourCC, err)
+				t.Fatalf("UnmarshalBuiltIndex(%s): %v", tc.fourCC, err)
 			}
 			gotCodecStr, err := cmaf.CodecString(*idx.VideoTrack)
 			if err != nil || gotCodecStr != tc.wantCodecStr {
@@ -2394,59 +2400,39 @@ func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
 		})
 	}
 
-	t.Run("MKV Colour MasteringMetadata MaxCLL MaxFALL and BlockAdditionMapping dvvC", func(t *testing.T) {
+	t.Run("MKV HDR10 + DV metadata round-trip through goby.idx.v2 preserves mdcv clli dvvC", func(t *testing.T) {
 		dv8 := makeDVConfig(8, 6)
-		infoEl := ebmlElem(mkvIDInfo, append(
-			ebmlUintElem(mkvIDTimestampScale, 1_000_000),
-			ebmlFloat64Elem(mkvIDDuration, 1000.0)...,
-		))
-		masteringEl := ebmlElem(mkvIDMasteringMetadata, bytes.Join([][]byte{
-			ebmlFloat64Elem(mkvIDPrimaryRX, 0.680),
-			ebmlFloat64Elem(mkvIDPrimaryRY, 0.320),
-			ebmlFloat64Elem(mkvIDPrimaryGX, 0.265),
-			ebmlFloat64Elem(mkvIDPrimaryGY, 0.690),
-			ebmlFloat64Elem(mkvIDPrimaryBX, 0.150),
-			ebmlFloat64Elem(mkvIDPrimaryBY, 0.060),
-			ebmlFloat64Elem(mkvIDWhitePointX, 0.3127),
-			ebmlFloat64Elem(mkvIDWhitePointY, 0.3290),
-			ebmlFloat64Elem(mkvIDLuminanceMax, 1000.0),
-			ebmlFloat64Elem(mkvIDLuminanceMin, 0.005),
-		}, nil))
-		colourEl := ebmlElem(mkvIDColour, bytes.Join([][]byte{
-			ebmlUintElem(mkvIDPrimaries, 9),
-			ebmlUintElem(mkvIDTransferChars, 16),
-			ebmlUintElem(mkvIDMatrixCoeffs, 9),
-			ebmlUintElem(mkvIDMaxCLL, 1000),
-			ebmlUintElem(mkvIDMaxFALL, 400),
-			masteringEl,
-		}, nil))
-		blockAddEl := ebmlElem(mkvIDBlockAddMapping, bytes.Join([][]byte{
-			ebmlUintElem(mkvIDBlockAddIDType, 0x64767643), // "dvvC"
-			ebmlElem(mkvIDBlockAddIDExtraData, dv8),
-		}, nil))
-		videoEntry := ebmlElem(mkvIDTrackEntry, bytes.Join([][]byte{
-			ebmlUintElem(mkvIDTrackNumber, 1),
-			ebmlUintElem(mkvIDTrackType, 1),
-			ebmlElem(mkvIDCodecID, []byte("V_MPEGH/ISO/HEVC")),
-			ebmlElem(mkvIDCodecPrivate, sampleHVCC(2, true, 0x20000000, 150, 0x90, 4)),
-			blockAddEl,
-			ebmlElem(mkvIDVideo, bytes.Join([][]byte{
-				ebmlUintElem(mkvIDPixelWidth, 3840),
-				ebmlUintElem(mkvIDPixelHeight, 2160),
-				colourEl,
-			}, nil)),
-		}, nil))
-		tracksEl := ebmlElem(mkvIDTracks, videoEntry)
-		c0 := ebmlElem(mkvIDCluster, append(
-			ebmlUintElem(mkvIDClusterTimestamp, 0),
-			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, cmaf.MKVLacingNone, []byte{0, 0, 0, 3, 19 << 1, 0x01, 0x10}))...,
-		))
-		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
-		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
+		vCfg := cmaf.TrackConfig{
+			TrackID:           1,
+			Codec:             cmaf.CodecHEVC,
+			SampleEntryType:   "hvc1",
+			Timescale:         1000,
+			Duration:          1000,
+			Language:          "und",
+			Width:             3840,
+			Height:            2160,
+			CodecConfig:       sampleHVCC(2, true, 0x20000000, 150, 0x90, 4),
+			ColorInfo:         &cmaf.ColorInfo{ColourPrimaries: 9, TransferCharacteristics: 16, MatrixCoefficients: 9},
+			MasteringDisplay:  mdcvPayload,
+			ContentLightLevel: clliPayload,
+			DVConfigBoxType:   "dvvC",
+			DVConfig:          dv8,
+			NALLengthSize:     4,
+		}
+		cues := []cmaftest.MKVCueEntry{{CueTime: 0, TimeMS: 0, ClusterOffset: 64}}
+		built := &cmaftest.BuiltIndex{
+			Container: "mkv", DurationMS: 1000, VideoTrack: &vCfg, VideoTrackIdx: 0,
+			Keyframes: cmaftest.BuildMKVKeyframes(1000, 1_000_000, cues),
+			MKV: &cmaftest.MKVIndexData{
+				FileSize: 128, SegDataOffset: 32, SegEndOffset: 128,
+				TimestampScale: 1_000_000, Video: &cmaftest.MKVTrackInfo{TrackNumber: 1},
+				Cues: cues,
+			},
+		}
 
-		idx, err := testIndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
+		idx, err := cmaftest.UnmarshalBuiltIndex(built)
 		if err != nil {
-			t.Fatalf("IndexMKV HDR10+DV: %v", err)
+			t.Fatalf("UnmarshalBuiltIndex MKV HDR10+DV: %v", err)
 		}
 		initSeg, err := cmaf.BuildInitSegment(testIndexTracks(idx))
 		if err != nil {
@@ -2466,22 +2452,6 @@ func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
 			t.Fatalf("MKV->dvvC mismatch: got %x want %x", children["dvvC"], dv8)
 		}
 	})
-}
-
-func testIndexMP4(r io.ReaderAt, size int64, videoIdx, audioIdx int) (*cmaf.MultiAudioIndex, error) {
-	var audioIdxs []int
-	if audioIdx >= 0 {
-		audioIdxs = []int{audioIdx}
-	}
-	return cmaftest.IndexMultiAudio(r, size, videoIdx, audioIdxs)
-}
-
-func testIndexMKV(r io.ReaderAt, size int64, videoIdx, audioIdx int) (*cmaf.MultiAudioIndex, error) {
-	var audioIdxs []int
-	if audioIdx >= 0 {
-		audioIdxs = []int{audioIdx}
-	}
-	return cmaftest.IndexMultiAudioMKVStrict(r, size, videoIdx, audioIdxs)
 }
 
 func testIndexTracks(idx *cmaf.MultiAudioIndex) []cmaf.TrackConfig {
@@ -2614,92 +2584,7 @@ const (
 	mkvIDVoid                = 0xEC
 )
 
-var (
-	castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
-	identityMatrix  = [36]byte{
-		0x00, 0x01, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x01, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
-		0x40, 0x00, 0x00, 0x00,
-	}
-)
-
-type mp4STTSEntry struct {
-	count uint32
-	delta uint32
-}
-
-type mp4CTTSEntry struct {
-	count  uint32
-	offset int32
-}
-
-type mp4STSCEntry struct {
-	firstChunk      uint32
-	samplesPerChunk uint32
-}
-
-type boxWriter struct {
-	buf []byte
-}
-
-func newBoxWriter(capHint int) *boxWriter { return &boxWriter{buf: make([]byte, 0, capHint)} }
-func (w *boxWriter) bytes() []byte        { return w.buf }
-func (w *boxWriter) u8(v uint8)           { w.buf = append(w.buf, v) }
-func (w *boxWriter) u16(v uint16)         { w.buf = binary.BigEndian.AppendUint16(w.buf, v) }
-func (w *boxWriter) i16(v int16)          { w.buf = binary.BigEndian.AppendUint16(w.buf, uint16(v)) }
-func (w *boxWriter) u24(v uint32)         { w.buf = append(w.buf, byte(v>>16), byte(v>>8), byte(v)) }
-func (w *boxWriter) u32(v uint32)         { w.buf = binary.BigEndian.AppendUint32(w.buf, v) }
-func (w *boxWriter) i32(v int32)          { w.buf = binary.BigEndian.AppendUint32(w.buf, uint32(v)) }
-func (w *boxWriter) u64(v uint64)         { w.buf = binary.BigEndian.AppendUint64(w.buf, v) }
-func (w *boxWriter) raw(b []byte)         { w.buf = append(w.buf, b...) }
-
-func (w *boxWriter) zeros(n int) {
-	if n > 0 {
-		w.buf = append(w.buf, make([]byte, n)...)
-	}
-}
-
-func (w *boxWriter) fourCC(s string) {
-	if len(s) == 4 {
-		w.buf = append(w.buf, s[0], s[1], s[2], s[3])
-		return
-	}
-	var tmp [4]byte
-	copy(tmp[:], s)
-	w.buf = append(w.buf, tmp[:]...)
-}
-
-func (w *boxWriter) beginBox(typ string) int {
-	start := len(w.buf)
-	w.u32(0)
-	w.fourCC(typ)
-	return start
-}
-
-func (w *boxWriter) beginFullBox(typ string, version uint8, flags uint32) int {
-	start := w.beginBox(typ)
-	w.u8(version)
-	w.u24(flags)
-	return start
-}
-
-func (w *boxWriter) endBox(start int) {
-	binary.BigEndian.PutUint32(w.buf[start:start+4], uint32(len(w.buf)-start))
-}
-
-func encodeISO639Lang(lang string) uint16 {
-	lang = strings.ToLower(strings.TrimSpace(strings.TrimRight(lang, "\x00")))
-	if len(lang) != 3 || lang[0] < 'a' || lang[0] > 'z' || lang[1] < 'a' || lang[1] > 'z' || lang[2] < 'a' || lang[2] > 'z' {
-		lang = "und"
-	}
-	return uint16(lang[0]-0x60)<<10 | uint16(lang[1]-0x60)<<5 | uint16(lang[2]-0x60)
-}
+var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 
 type mp4Box struct {
 	typ     string

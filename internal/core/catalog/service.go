@@ -134,11 +134,19 @@ func hasPendingProbeAsset(detail *ItemDetail) bool {
 	return false
 }
 
+type txCatalogDeltaRepo interface {
+	SetEventBus(b bus.Bus)
+	PublishesCatalogDeltaInTx() bool
+}
+
 // SetEventBus attaches a cluster event bus so transactional mutations (such as
 // identity merge/split) publish compact TopicCatalogDelta notifications.
 func (s *Service) SetEventBus(b bus.Bus) {
 	if s != nil {
 		s.eventBus = b
+		if txRepo, ok := s.repo.(txCatalogDeltaRepo); ok {
+			txRepo.SetEventBus(b)
+		}
 	}
 }
 

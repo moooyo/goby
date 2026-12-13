@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 // PGRepository implements Repository against Goby's RFC v1.2 PostgreSQL 17
@@ -20,6 +23,9 @@ import (
 // catalog_orderings).
 type PGRepository struct {
 	pool *pgxpool.Pool
+
+	eventBusMu sync.RWMutex
+	eventBus   bus.Bus
 }
 
 var (
@@ -30,6 +36,40 @@ var (
 // NewPGRepository creates a PostgreSQL-backed metadata Repository.
 func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
+}
+
+// SetEventBus attaches a cluster event bus to PGRepository. When b implements
+// pg.TxEventPublisher (*bus.PGBus), metadata updates publish TopicCatalogDelta
+// atomically inside the same PostgreSQL transaction.
+func (r *PGRepository) SetEventBus(b bus.Bus) {
+	if r == nil {
+		return
+	}
+	r.eventBusMu.Lock()
+	r.eventBus = b
+	r.eventBusMu.Unlock()
+}
+
+// PublishesCatalogDeltaInTx reports whether PGRepository publishes
+// TopicCatalogDelta atomically inside PostgreSQL transactions.
+func (r *PGRepository) PublishesCatalogDeltaInTx() bool {
+	return r.getTxEventBus() != nil
+}
+
+func (r *PGRepository) getTxEventBus() bus.Bus {
+	if r == nil {
+		return nil
+	}
+	r.eventBusMu.RLock()
+	b := r.eventBus
+	r.eventBusMu.RUnlock()
+	if b == nil {
+		return nil
+	}
+	if _, ok := b.(pg.TxEventPublisher); ok {
+		return b
+	}
+	return nil
 }
 
 func (r *PGRepository) ensurePool() error {
@@ -152,6 +192,27 @@ func (r *PGRepository) Update(
 	itemID int64,
 	fn UpdateFunc,
 ) (StoredMetadata, error) {
+	return r.updateWithDeltaReason(ctx, itemID, "", fn)
+}
+
+// UpdateWithDeltaReason executes Update and, when PGRepository is wired with a
+// transactional bus (*bus.PGBus), publishes CatalogDeltaEvent inside the same
+// PostgreSQL transaction before commit.
+func (r *PGRepository) UpdateWithDeltaReason(
+	ctx context.Context,
+	itemID int64,
+	reason string,
+	fn UpdateFunc,
+) (StoredMetadata, error) {
+	return r.updateWithDeltaReason(ctx, itemID, reason, fn)
+}
+
+func (r *PGRepository) updateWithDeltaReason(
+	ctx context.Context,
+	itemID int64,
+	reason string,
+	fn UpdateFunc,
+) (StoredMetadata, error) {
 	if err := ctx.Err(); err != nil {
 		return StoredMetadata{}, err
 	}
@@ -236,6 +297,17 @@ func (r *PGRepository) Update(
 	if err != nil {
 		return StoredMetadata{}, err
 	}
+	if reason != "" {
+		if txBus := r.getTxEventBus(); txBus != nil {
+			if _, err := pg.PublishOrDeferCatalogDeltaTx(ctx, tx, txBus, CatalogDeltaEvent{
+				LibraryID: stored.LibraryID,
+				ItemID:    stored.ItemID,
+				Reason:    reason,
+			}); err != nil {
+				return StoredMetadata{}, fmt.Errorf("metadata: publish delta tx: %w", err)
+			}
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return StoredMetadata{}, fmt.Errorf("metadata: commit update tx: %w", err)
 	}
@@ -268,18 +340,29 @@ func saveTx(
 		communityRating = &v
 	}
 
-	var libraryID int64
-	var itemUpdatedAt time.Time
+	var (
+		libraryID     int64
+		newKind       string
+		oldKind       string
+		deletedAt     *time.Time
+		itemUpdatedAt time.Time
+	)
 	err = tx.QueryRow(ctx, `
-		UPDATE catalog_items
+		WITH old AS (
+			SELECT id, kind, deleted_at
+			FROM catalog_items
+			WHERE id = $1
+			FOR UPDATE
+		)
+		UPDATE catalog_items ci
 		SET
-			kind             = CASE WHEN $2 <> '' THEN $2 ELSE kind END,
-			canonical_key    = CASE WHEN $3 <> '' THEN $3 ELSE canonical_key END,
-			title            = CASE WHEN $4 <> '' THEN $4 ELSE title END,
+			kind             = CASE WHEN $2 <> '' THEN $2 ELSE ci.kind END,
+			canonical_key    = CASE WHEN $3 <> '' THEN $3 ELSE ci.canonical_key END,
+			title            = CASE WHEN $4 <> '' THEN $4 ELSE ci.title END,
 			sort_title       = CASE
 				WHEN $5 <> '' THEN $5
-				WHEN $4 <> '' AND sort_title = '' THEN $4
-				ELSE sort_title
+				WHEN $4 <> '' AND ci.sort_title = '' THEN $4
+				ELSE ci.sort_title
 			END,
 			original_title   = $6,
 			release_year     = $7,
@@ -287,8 +370,9 @@ func saveTx(
 			parental_rating  = $9,
 			community_rating = $10,
 			updated_at       = now()
-		WHERE id = $1
-		RETURNING library_id, updated_at
+		FROM old
+		WHERE ci.id = old.id
+		RETURNING ci.library_id, ci.kind, old.kind, old.deleted_at, ci.updated_at
 	`,
 		itemID,
 		prepared.Kind,
@@ -300,12 +384,21 @@ func saveTx(
 		premiereDate,
 		parentalScore,
 		communityRating,
-	).Scan(&libraryID, &itemUpdatedAt)
+	).Scan(&libraryID, &newKind, &oldKind, &deletedAt, &itemUpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return StoredMetadata{}, fmt.Errorf("%w: item %d", ErrNotFound, itemID)
 		}
 		return StoredMetadata{}, fmt.Errorf("metadata: update catalog_items %d: %w", itemID, err)
+	}
+
+	if deletedAt == nil && oldKind != newKind {
+		if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, map[pg.LibraryCountKey]int{
+			{LibraryID: libraryID, Kind: oldKind}: -1,
+			{LibraryID: libraryID, Kind: newKind}: 1,
+		}); err != nil {
+			return StoredMetadata{}, fmt.Errorf("metadata: update library_item_counts on kind change %d: %w", itemID, err)
+		}
 	}
 
 	extJSON, err := marshalJSONObject(prepared.ExternalIDs)
@@ -336,9 +429,19 @@ func saveTx(
 	}
 
 	studios := nonNilStringSlice(prepared.Studios)
-	genres := nonNilStringSlice(prepared.Genres)
-	tags := nonNilStringSlice(prepared.Tags)
+	genres := pg.NormalizeLowerTags(prepared.Genres)
+	tags := pg.NormalizeLowerTags(prepared.Tags)
 	locksArr := nonNilStringSlice(locks)
+	if len(genres) > 0 {
+		prepared.Genres = genres
+	} else {
+		prepared.Genres = nil
+	}
+	if len(tags) > 0 {
+		prepared.Tags = tags
+	} else {
+		prepared.Tags = nil
+	}
 
 	var metaUpdatedAt time.Time
 	err = tx.QueryRow(ctx, `
@@ -389,7 +492,8 @@ func saveTx(
 		return StoredMetadata{}, err
 	}
 
-	if err := syncItemEntitiesTx(ctx, tx, itemID, prepared.Entities); err != nil {
+	renamedItemIDs, err := syncItemEntitiesTx(ctx, tx, itemID, prepared.Entities)
+	if err != nil {
 		return StoredMetadata{}, err
 	}
 
@@ -417,6 +521,24 @@ func saveTx(
 					item_num  = EXCLUDED.item_num
 			`, itemID, o.Scheme, existingParentID, existingSeriesID, o.GroupNum, o.ItemNum); err != nil {
 				return StoredMetadata{}, fmt.Errorf("metadata: upsert catalog_orderings %d (%s): %w", itemID, o.Scheme, err)
+			}
+		}
+	}
+
+	if deletedAt == nil {
+		outboxItemIDs := make([]int64, 0, 1+len(renamedItemIDs))
+		outboxItemIDs = append(outboxItemIDs, itemID)
+		outboxItemIDs = append(outboxItemIDs, renamedItemIDs...)
+		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, libraryID, outboxItemIDs); err != nil {
+			return StoredMetadata{}, fmt.Errorf("metadata: record search outbox %d: %w", itemID, err)
+		}
+	} else {
+		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxDelete, libraryID, []int64{itemID}); err != nil {
+			return StoredMetadata{}, fmt.Errorf("metadata: record search outbox delete %d: %w", itemID, err)
+		}
+		if len(renamedItemIDs) > 0 {
+			if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, 0, renamedItemIDs); err != nil {
+				return StoredMetadata{}, fmt.Errorf("metadata: record search outbox renamed entities %d: %w", itemID, err)
 			}
 		}
 	}

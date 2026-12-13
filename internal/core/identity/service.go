@@ -19,6 +19,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 const (
@@ -1140,23 +1141,7 @@ func cloneMapOrEmpty(m map[string]any) map[string]any {
 }
 
 func normalizeTags(tags []string) []string {
-	if len(tags) == 0 {
-		return []string{}
-	}
-	seen := make(map[string]struct{}, len(tags))
-	out := make([]string, 0, len(tags))
-	for _, t := range tags {
-		t = strings.TrimSpace(t)
-		if t == "" {
-			continue
-		}
-		if _, ok := seen[t]; ok {
-			continue
-		}
-		seen[t] = struct{}{}
-		out = append(out, t)
-	}
-	return out
+	return pg.NormalizeLowerTags(tags)
 }
 
 func normalizeLibraryIDs(ids []int64) []int64 {

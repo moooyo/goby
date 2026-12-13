@@ -18,6 +18,11 @@ type libraryAdminAdapter struct {
 
 var _ LibraryAdmin = (*libraryAdminAdapter)(nil)
 
+type txCatalogDeltaStore interface {
+	SetEventBus(b bus.Bus)
+	PublishesCatalogDeltaInTx() bool
+}
+
 // NewLibraryAdmin wraps a catalog.LibraryAdminStore as a LibraryAdmin with
 // mediaRoot storage confinement and catalog-delta event publishing.
 // Returns nil when store is nil.
@@ -25,11 +30,19 @@ func NewLibraryAdmin(store catalog.LibraryAdminStore, eventBus bus.Bus, mediaRoo
 	if store == nil {
 		return nil
 	}
+	if txStore, ok := store.(txCatalogDeltaStore); ok {
+		txStore.SetEventBus(eventBus)
+	}
 	return &libraryAdminAdapter{
 		store:     store,
 		eventBus:  eventBus,
 		mediaRoot: mediaRoot,
 	}
+}
+
+func (a *libraryAdminAdapter) publishesInTx() bool {
+	txStore, ok := a.store.(txCatalogDeltaStore)
+	return ok && txStore.PublishesCatalogDeltaInTx()
 }
 
 func (a *libraryAdminAdapter) ListLibraries(ctx context.Context) ([]LibrarySummary, error) {
@@ -59,7 +72,7 @@ func (a *libraryAdminAdapter) CreateLibrary(ctx context.Context, input CreateLib
 		return LibrarySummary{}, mapLibraryAdminError(err)
 	}
 	lib := librarySummaryFromRecord(rec)
-	if a.eventBus != nil {
+	if a.eventBus != nil && !a.publishesInTx() {
 		_ = a.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{"library_id": lib.ID})
 	}
 	return lib, nil
@@ -74,7 +87,7 @@ func (a *libraryAdminAdapter) UpdateLibrary(ctx context.Context, libraryID int64
 		return LibrarySummary{}, mapLibraryAdminError(err)
 	}
 	lib := librarySummaryFromRecord(rec)
-	if a.eventBus != nil {
+	if a.eventBus != nil && !a.publishesInTx() {
 		_ = a.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{"library_id": lib.ID})
 	}
 	return lib, nil
@@ -87,7 +100,7 @@ func (a *libraryAdminAdapter) DeleteLibrary(ctx context.Context, libraryID int64
 	if err := a.store.DeleteLibraryRecord(ctx, libraryID); err != nil {
 		return mapLibraryAdminError(err)
 	}
-	if a.eventBus != nil {
+	if a.eventBus != nil && !a.publishesInTx() {
 		_ = a.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
 			"library_id": libraryID,
 			"deleted":    true,

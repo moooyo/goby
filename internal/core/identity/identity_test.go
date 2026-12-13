@@ -55,7 +55,7 @@ func TestUserCreateListAndBcryptAuthenticateResolve(t *testing.T) {
 		Password:          "s3cr3t-pass!",
 		Role:              RoleUser,
 		MaxParentalRating: &rating,
-		BlockedTags:       []string{"horror", "spoiler", "horror"},
+		BlockedTags:       []string{" Spoiler ", "HORROR", "horror", ""},
 		MaxBitrateBPS:     8_000_000,
 		MaxActiveSessions: 2,
 		AllowDownload:     true,

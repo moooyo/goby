@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -21,9 +22,14 @@ import (
 )
 
 func TestRealRustHelperFontSubsetEndToEnd(t *testing.T) {
-	helperBin := strings.TrimSpace(os.Getenv("GOBY_GPU_HELPER_BIN"))
+	helperBin := compute.ResolveSiblingHelperBin(
+		strings.TrimSpace(os.Getenv("GOBY_FONT_HELPER_BIN")),
+		strings.TrimSpace(os.Getenv("GOBY_GPU_HELPER_BIN")),
+		"goby-font-helper",
+		nil,
+	)
 	if helperBin == "" {
-		t.Skip("GOBY_GPU_HELPER_BIN not set; skipping real Rust font subset E2E")
+		t.Skip("GOBY_FONT_HELPER_BIN / GOBY_GPU_HELPER_BIN not set; skipping real Rust font subset E2E")
 	}
 	if _, err := os.Stat(helperBin); err != nil {
 		t.Skipf("helper binary %q unavailable: %v", helperBin, err)
