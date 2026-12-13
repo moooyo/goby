@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/moooyo/goby/internal/kernel/textfold"
@@ -89,9 +90,14 @@ type Service struct {
 	index        *Index
 	repo         Repository
 	detailCache  *detailCache
+	homeCache    *userHomeCache
 	eventBus     bus.Bus
 	searchEngine SearchEngine
 	pgDirect     bool
+
+	catalogGen       atomic.Uint64
+	userPlaystateGen [playstateGenBuckets]atomic.Uint64
+	playstateAllGen  atomic.Uint64
 
 	libsMu           sync.RWMutex
 	cachedLibs       []LibraryView
@@ -164,23 +170,90 @@ func NewService(idx *Index, repo Repository) *Service {
 		index:          idx,
 		repo:           repo,
 		detailCache:    idx.detailCache,
+		homeCache:      newUserHomeCache(defaultHomeCacheCap),
 		pgDirect:       pgDirect,
 		detailInflight: make(map[int64]*detailLoadCall),
 	}
 }
 
+func (s *Service) bumpCatalogGen() {
+	if s != nil {
+		s.catalogGen.Add(1)
+	}
+}
+
+func (s *Service) bumpUserPlaystateGen(userID int64) {
+	if s == nil {
+		return
+	}
+	if userID == 0 {
+		s.playstateAllGen.Add(1)
+		return
+	}
+	s.userPlaystateGen[uint64(userID)&(playstateGenBuckets-1)].Add(1)
+}
+
+func (s *Service) bumpAllPlaystateGen() {
+	if s != nil {
+		s.playstateAllGen.Add(1)
+	}
+}
+
+func (s *Service) currentPlaystateGen(userID int64) uint64 {
+	if s == nil {
+		return 0
+	}
+	slot := uint64(userID) & (playstateGenBuckets - 1)
+	gen := s.userPlaystateGen[slot].Load() + s.playstateAllGen.Load()
+	if s.index != nil {
+		gen += s.index.userInvalidGen[slot].Load() + s.index.userInvalidAllGen.Load()
+	}
+	return gen
+}
+
 // InvalidateDetail evicts a single item's cached ItemDetail on catalog delta events.
 func (s *Service) InvalidateDetail(itemID int64) {
-	if s != nil && s.detailCache != nil {
+	if s == nil {
+		return
+	}
+	if s.detailCache != nil {
 		s.detailCache.InvalidateItem(itemID)
 	}
+	s.bumpCatalogGen()
 }
 
 // InvalidateLibraryDetails evicts all cached ItemDetails belonging to libraryID.
 func (s *Service) InvalidateLibraryDetails(libraryID int64) {
-	if s != nil && s.detailCache != nil {
+	if s == nil {
+		return
+	}
+	if s.detailCache != nil {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
+	s.bumpCatalogGen()
+}
+
+// InvalidateUser evicts cached playstate, write-through deltas, and cached Home
+// results for userID.
+func (s *Service) InvalidateUser(userID int64) {
+	if s == nil {
+		return
+	}
+	if s.index != nil {
+		s.index.InvalidateUser(userID)
+	}
+	s.bumpUserPlaystateGen(userID)
+}
+
+// InvalidateAllUsers evicts cached playstate and cached Home results for all users.
+func (s *Service) InvalidateAllUsers() {
+	if s == nil {
+		return
+	}
+	if s.index != nil {
+		s.index.InvalidateAllUsers()
+	}
+	s.bumpAllPlaystateGen()
 }
 
 // Index returns the underlying Index.
@@ -220,6 +293,31 @@ func (s *Service) getLibrariesPG(ctx context.Context) ([]LibraryView, error) {
 	return s.refreshCachedLibraries(ctx)
 }
 
+func (s *Service) collectAllowedLibIDsPG(ctx context.Context, access UserAccess, dst []int64) ([]int64, error) {
+	s.libsMu.RLock()
+	if s.cachedLibsLoaded {
+		for _, lib := range s.cachedLibs {
+			if access.AllowsLibrary(lib.ID) {
+				dst = append(dst, lib.ID)
+			}
+		}
+		s.libsMu.RUnlock()
+		return dst, nil
+	}
+	s.libsMu.RUnlock()
+
+	libs, err := s.refreshCachedLibraries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, lib := range libs {
+		if access.AllowsLibrary(lib.ID) {
+			dst = append(dst, lib.ID)
+		}
+	}
+	return dst, nil
+}
+
 // RefreshAll refreshes library navigation views and invalidates DetailCache.
 // In PG-direct mode, no full-library items are loaded into Go heap.
 func (s *Service) RefreshAll(ctx context.Context) error {
@@ -233,6 +331,7 @@ func (s *Service) RefreshAll(ctx context.Context) error {
 		if s.detailCache != nil {
 			s.detailCache.InvalidateAll()
 		}
+		s.bumpCatalogGen()
 		return nil
 	}
 	libs, err := s.repo.ListLibraries(ctx)
@@ -249,6 +348,7 @@ func (s *Service) RefreshAll(ctx context.Context) error {
 	if s.detailCache != nil {
 		s.detailCache.InvalidateAll()
 	}
+	s.bumpCatalogGen()
 	return nil
 }
 
@@ -265,6 +365,7 @@ func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 		if s.detailCache != nil {
 			s.detailCache.InvalidateLibrary(libraryID)
 		}
+		s.bumpCatalogGen()
 		return nil
 	}
 	data, err := s.repo.LoadLibraryShard(ctx, libraryID)
@@ -275,6 +376,7 @@ func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 	if s.detailCache != nil {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
+	s.bumpCatalogGen()
 	return nil
 }
 
@@ -301,6 +403,7 @@ func (s *Service) RemoveLibrary(libraryID int64) {
 	if s.detailCache != nil {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
+	s.bumpCatalogGen()
 }
 
 // RefreshItems invalidates cached ItemDetails for itemIDs. In PG-direct mode,
@@ -314,6 +417,7 @@ func (s *Service) RefreshItems(ctx context.Context, libraryID int64, itemIDs []i
 		}
 	}
 	if s.pgDirect {
+		s.bumpCatalogGen()
 		return nil
 	}
 	if s.repo == nil {
@@ -357,6 +461,7 @@ func (s *Service) RefreshItems(ctx context.Context, libraryID int64, itemIDs []i
 				}
 			}
 			if s.index.ApplyDelta(libraryID, loaded, missingIDs) {
+				s.bumpCatalogGen()
 				return nil
 			}
 		}
@@ -369,12 +474,14 @@ func (s *Service) RefreshItems(ctx context.Context, libraryID int64, itemIDs []i
 // overlay for instant Read-Your-Writes across all catalog reads.
 func (s *Service) ApplyPlaystate(userID, itemID int64, state UserItemSummary) {
 	s.index.ApplyUserStateDelta(userID, itemID, state)
+	s.bumpUserPlaystateGen(userID)
 }
 
 // ApplyProgressDelta synchronously merges an incremental playback position update
 // into the write-through overlay without overwriting Watched, Favorite, or PlayCount.
 func (s *Service) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix int64) {
 	s.index.ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix)
+	s.bumpUserPlaystateGen(userID)
 }
 
 func (s *Service) hydrateUser(ctx context.Context, userID int64) (map[int64]UserItemSummary, error) {
@@ -493,20 +600,49 @@ func (s *Service) HomeResume(ctx context.Context, access UserAccess, limit int) 
 	}
 	if s.pgDirect {
 		if secRepo, ok := s.repo.(HomeSectionRepository); ok {
-			libs, err := s.ListLibraries(ctx, access)
-			if err != nil || len(libs) == 0 {
+			canCache := s.homeCache != nil && !access.HasItemFilters()
+			var (
+				catGen uint64
+				psGen  uint64
+			)
+			if canCache {
+				catGen = s.catalogGen.Load()
+				psGen = s.currentPlaystateGen(access.UserID)
+			}
+
+			var libBuf [16]int64
+			sortedLibIDs, err := s.collectAllowedLibIDsPG(ctx, access, libBuf[:0])
+			if err != nil || len(sortedLibIDs) == 0 {
 				return nil, err
 			}
-			libIDs := make([]int64, len(libs))
-			for i, l := range libs {
-				libIDs[i] = l.ID
+			if !slices.IsSorted(sortedLibIDs) {
+				slices.Sort(sortedLibIDs)
 			}
-			items, err := secRepo.QueryHomeResume(ctx, access, libIDs, limit)
+
+			var cacheKey homeCacheKey
+			if canCache {
+				cacheKey = homeCacheKey{
+					userID:   access.UserID,
+					kind:     homeKindResume,
+					limit:    limit,
+					libsHash: hashLibraryIDs(sortedLibIDs),
+				}
+				if cached, ok := s.homeCache.GetSection(cacheKey, sortedLibIDs, catGen, psGen); ok {
+					return cached, nil
+				}
+			}
+
+			queryLibIDs := slices.Clone(sortedLibIDs)
+			items, err := secRepo.QueryHomeResume(ctx, access, queryLibIDs, limit)
 			if err != nil {
 				return nil, err
 			}
 			deltas := s.index.getWriteThroughDeltas(access.UserID)
-			return s.overlayWriteThroughResume(ctx, access, items, deltas, limit), nil
+			items = s.overlayWriteThroughResume(ctx, access, items, deltas, limit)
+			if canCache && s.catalogGen.Load() == catGen && s.currentPlaystateGen(access.UserID) == psGen {
+				s.homeCache.SetSection(cacheKey, sortedLibIDs, catGen, psGen, items)
+			}
+			return items, nil
 		}
 	}
 	home, err := s.Home(ctx, access, limit)
@@ -523,20 +659,49 @@ func (s *Service) HomeNextUp(ctx context.Context, access UserAccess, limit int) 
 	}
 	if s.pgDirect {
 		if secRepo, ok := s.repo.(HomeSectionRepository); ok {
-			libs, err := s.ListLibraries(ctx, access)
-			if err != nil || len(libs) == 0 {
+			canCache := s.homeCache != nil && !access.HasItemFilters()
+			var (
+				catGen uint64
+				psGen  uint64
+			)
+			if canCache {
+				catGen = s.catalogGen.Load()
+				psGen = s.currentPlaystateGen(access.UserID)
+			}
+
+			var libBuf [16]int64
+			sortedLibIDs, err := s.collectAllowedLibIDsPG(ctx, access, libBuf[:0])
+			if err != nil || len(sortedLibIDs) == 0 {
 				return nil, err
 			}
-			libIDs := make([]int64, len(libs))
-			for i, l := range libs {
-				libIDs[i] = l.ID
+			if !slices.IsSorted(sortedLibIDs) {
+				slices.Sort(sortedLibIDs)
 			}
-			items, err := secRepo.QueryHomeNextUp(ctx, access, libIDs, limit)
+
+			var cacheKey homeCacheKey
+			if canCache {
+				cacheKey = homeCacheKey{
+					userID:   access.UserID,
+					kind:     homeKindNextUp,
+					limit:    limit,
+					libsHash: hashLibraryIDs(sortedLibIDs),
+				}
+				if cached, ok := s.homeCache.GetSection(cacheKey, sortedLibIDs, catGen, psGen); ok {
+					return cached, nil
+				}
+			}
+
+			queryLibIDs := slices.Clone(sortedLibIDs)
+			items, err := secRepo.QueryHomeNextUp(ctx, access, queryLibIDs, limit)
 			if err != nil {
 				return nil, err
 			}
 			deltas := s.index.getWriteThroughDeltas(access.UserID)
-			return filterWriteThroughNextUp(items, deltas), nil
+			items = filterWriteThroughNextUp(items, deltas)
+			if canCache && s.catalogGen.Load() == catGen && s.currentPlaystateGen(access.UserID) == psGen {
+				s.homeCache.SetSection(cacheKey, sortedLibIDs, catGen, psGen, items)
+			}
+			return items, nil
 		}
 	}
 	home, err := s.Home(ctx, access, limit)
@@ -588,6 +753,41 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 }
 
 func (s *Service) homePG(ctx context.Context, access UserAccess, limit int) (HomeResult, error) {
+	canCache := s.homeCache != nil && !access.HasItemFilters()
+	var (
+		catGen uint64
+		psGen  uint64
+	)
+	if canCache {
+		catGen = s.catalogGen.Load()
+		psGen = s.currentPlaystateGen(access.UserID)
+	}
+
+	var libBuf [16]int64
+	sortedLibIDs, err := s.collectAllowedLibIDsPG(ctx, access, libBuf[:0])
+	if err != nil {
+		return HomeResult{}, err
+	}
+	if len(sortedLibIDs) == 0 {
+		return HomeResult{}, nil
+	}
+	if !slices.IsSorted(sortedLibIDs) {
+		slices.Sort(sortedLibIDs)
+	}
+
+	var cacheKey homeCacheKey
+	if canCache {
+		cacheKey = homeCacheKey{
+			userID:   access.UserID,
+			kind:     homeKindFull,
+			limit:    limit,
+			libsHash: hashLibraryIDs(sortedLibIDs),
+		}
+		if cached, ok := s.homeCache.GetFull(cacheKey, sortedLibIDs, catGen, psGen); ok {
+			return cached, nil
+		}
+	}
+
 	libs, err := s.getLibrariesPG(ctx)
 	if err != nil {
 		return HomeResult{}, err
@@ -622,6 +822,10 @@ func (s *Service) homePG(ctx context.Context, access UserAccess, limit int) (Hom
 				applyWriteThroughDelta(&res.Latest[i], d)
 			}
 		}
+	}
+
+	if canCache && s.catalogGen.Load() == catGen && s.currentPlaystateGen(access.UserID) == psGen {
+		s.homeCache.SetFull(cacheKey, sortedLibIDs, catGen, psGen, res)
 	}
 	return res, nil
 }

@@ -110,12 +110,14 @@ type Index struct {
 	rebuildCount int64
 	touchClock   atomic.Int64
 
-	userMu       sync.Mutex
-	users        map[int64]*userEntry
-	userLRU      *list.List
-	userInflight map[int64]*userLoadCall
-	deltaTTL     time.Duration
-	nowFn        func() time.Time
+	userMu            sync.Mutex
+	users             map[int64]*userEntry
+	userLRU           *list.List
+	userInflight      map[int64]*userLoadCall
+	deltaTTL          time.Duration
+	nowFn             func() time.Time
+	userInvalidGen    [playstateGenBuckets]atomic.Uint64
+	userInvalidAllGen atomic.Uint64
 }
 
 // NewIndex constructs an Index with the given budget configuration.
@@ -448,6 +450,7 @@ func (idx *Index) ApplyUserStateDelta(userID, itemID int64, state UserItemSummar
 		expiresAt:    now.Add(idx.userDeltaTTL()),
 	}
 	idx.userMu.Unlock()
+	idx.userInvalidGen[uint64(userID)&(playstateGenBuckets-1)].Add(1)
 }
 
 // ApplyProgressDelta synchronously merges an incremental playback position update
@@ -495,6 +498,7 @@ func (idx *Index) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix 
 		}
 	}
 	idx.userMu.Unlock()
+	idx.userInvalidGen[uint64(userID)&(playstateGenBuckets-1)].Add(1)
 }
 
 // InvalidateUser evicts cached playstate and write-through deltas for userID.
@@ -505,6 +509,11 @@ func (idx *Index) InvalidateUser(userID int64) {
 		delete(idx.users, userID)
 	}
 	idx.userMu.Unlock()
+	if userID == 0 {
+		idx.userInvalidAllGen.Add(1)
+	} else {
+		idx.userInvalidGen[uint64(userID)&(playstateGenBuckets-1)].Add(1)
+	}
 }
 
 // InvalidateAllUsers evicts all cached user playstate entries.
@@ -513,6 +522,7 @@ func (idx *Index) InvalidateAllUsers() {
 	idx.users = make(map[int64]*userEntry)
 	idx.userLRU.Init()
 	idx.userMu.Unlock()
+	idx.userInvalidAllGen.Add(1)
 }
 
 func (idx *Index) getOrLoadUserStates(ctx context.Context, userID int64, loader func(context.Context, int64) (map[int64]UserItemSummary, error)) (map[int64]UserItemSummary, error) {
