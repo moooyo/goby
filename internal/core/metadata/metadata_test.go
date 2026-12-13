@@ -70,7 +70,7 @@ func TestImportSidecarNFOAndArtwork(t *testing.T) {
 		mu     sync.Mutex
 		events []CatalogDeltaEvent
 	)
-	unsub := eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+	unsub := eventBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
 		var delta CatalogDeltaEvent
 		if err := json.Unmarshal(ev.Payload, &delta); err == nil {
 			mu.Lock()

@@ -25,6 +25,8 @@ const (
 	SearchOutboxOpDeleteLibrary int16 = 3
 	// SearchOutboxOpReindexLibrary clears and re-streams all active items of library_id.
 	SearchOutboxOpReindexLibrary int16 = 4
+	// SearchOutboxOpInvalidate signals non-Tantivy asset/detail/library cache invalidation.
+	SearchOutboxOpInvalidate int16 = 5
 
 	coldRebuildCommitTimeout = 120 * time.Second
 
@@ -83,11 +85,206 @@ func parseSearchOutboxCursor(raw string) (SearchOutboxCursor, bool) {
 
 // SearchOutboxEntry represents one transactional mutation recorded in search_outbox.
 type SearchOutboxEntry struct {
-	TxID      uint64
-	Seq       int64
-	Op        int16
-	ItemIDs   []int64
-	LibraryID int64
+	TxID            uint64
+	Seq             int64
+	Op              int16
+	ItemIDs         []int64
+	LibraryID       int64
+	AssetIDs        []int64
+	AffectedUserIDs []int64
+}
+
+// LibraryProjectionDelta summarizes coalesced outbox mutations for a single
+// library within one projector drain cycle.
+type LibraryProjectionDelta struct {
+	LibraryID        int64
+	Deleted          bool
+	Reindexed        bool
+	LibraryOnly      bool
+	UpsertedItemIDs  []int64
+	DeletedItemIDs   []int64
+	InvalidatedItems []int64
+	AssetIDs         []int64
+	AssetOnly        bool
+}
+
+// CatalogProjectionBatch summarizes one committed search_outbox drain cycle (or
+// full reset/rebuild) so node-local caches and WebSocket hubs execute strictly
+// AFTER Tantivy commits, locked to the exact same (txid, seq) cut.
+type CatalogProjectionBatch struct {
+	FullReset          bool
+	InitialCatchUp     bool
+	InvalidateAllUsers bool
+	Libraries          []LibraryProjectionDelta
+	AssetIDs           []int64
+	AffectedUserIDs    []int64
+	Reason             string
+}
+
+// IsEmpty reports whether the batch carries zero cache or client mutations.
+func (b CatalogProjectionBatch) IsEmpty() bool {
+	return !b.FullReset &&
+		!b.InvalidateAllUsers &&
+		len(b.Libraries) == 0 &&
+		len(b.AssetIDs) == 0 &&
+		len(b.AffectedUserIDs) == 0
+}
+
+type projectionAccumulator struct {
+	byLib  map[int64]*libDeltaBuilder
+	assets map[int64]struct{}
+	users  map[int64]struct{}
+}
+
+type libDeltaBuilder struct {
+	libraryID   int64
+	deleted     bool
+	reindexed   bool
+	libraryOnly bool
+	hasCatalog  bool
+	upserted    map[int64]struct{}
+	deletedIDs  map[int64]struct{}
+	invalidated map[int64]struct{}
+	assets      map[int64]struct{}
+}
+
+func newProjectionAccumulator() *projectionAccumulator {
+	return &projectionAccumulator{
+		byLib:  make(map[int64]*libDeltaBuilder),
+		assets: make(map[int64]struct{}),
+		users:  make(map[int64]struct{}),
+	}
+}
+
+func (a *projectionAccumulator) lib(libraryID int64) *libDeltaBuilder {
+	if libraryID < 0 {
+		libraryID = 0
+	}
+	b := a.byLib[libraryID]
+	if b == nil {
+		b = &libDeltaBuilder{
+			libraryID:   libraryID,
+			upserted:    make(map[int64]struct{}),
+			deletedIDs:  make(map[int64]struct{}),
+			invalidated: make(map[int64]struct{}),
+			assets:      make(map[int64]struct{}),
+		}
+		a.byLib[libraryID] = b
+	}
+	return b
+}
+
+func (a *projectionAccumulator) recordEntry(e SearchOutboxEntry) {
+	for _, uid := range e.AffectedUserIDs {
+		if uid > 0 {
+			a.users[uid] = struct{}{}
+		}
+	}
+	for _, aid := range e.AssetIDs {
+		if aid > 0 {
+			a.assets[aid] = struct{}{}
+		}
+	}
+
+	lb := a.lib(e.LibraryID)
+	for _, aid := range e.AssetIDs {
+		if aid > 0 {
+			lb.assets[aid] = struct{}{}
+		}
+	}
+
+	switch e.Op {
+	case SearchOutboxOpUpsertItem:
+		lb.hasCatalog = true
+		for _, id := range e.ItemIDs {
+			if id > 0 {
+				lb.upserted[id] = struct{}{}
+			}
+		}
+	case SearchOutboxOpDeleteItem:
+		lb.hasCatalog = true
+		for _, id := range e.ItemIDs {
+			if id > 0 {
+				lb.deletedIDs[id] = struct{}{}
+			}
+		}
+	case SearchOutboxOpDeleteLibrary:
+		if e.LibraryID > 0 {
+			lb.hasCatalog = true
+			lb.deleted = true
+		}
+	case SearchOutboxOpReindexLibrary:
+		if e.LibraryID > 0 {
+			lb.hasCatalog = true
+			lb.reindexed = true
+		}
+	case SearchOutboxOpInvalidate:
+		for _, id := range e.ItemIDs {
+			if id > 0 {
+				lb.invalidated[id] = struct{}{}
+			}
+		}
+		// Library-scoped op=5 with no item_ids and no asset_ids indicates library
+		// metadata changed (CreateLibrary / UpdateLibrary name).
+		if e.LibraryID > 0 && len(e.ItemIDs) == 0 && len(e.AssetIDs) == 0 {
+			lb.libraryOnly = true
+			lb.hasCatalog = true
+		}
+	}
+}
+
+func (a *projectionAccumulator) recordDeletedLibrary(libraryID int64) {
+	if libraryID <= 0 {
+		return
+	}
+	lb := a.lib(libraryID)
+	lb.deleted = true
+	lb.hasCatalog = true
+}
+
+func sortedKeysInt64(m map[int64]struct{}) []int64 {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+func (a *projectionAccumulator) build(fullReset, initialCatchUp bool) CatalogProjectionBatch {
+	batch := CatalogProjectionBatch{
+		FullReset:       fullReset,
+		InitialCatchUp:  initialCatchUp,
+		AssetIDs:        sortedKeysInt64(a.assets),
+		AffectedUserIDs: sortedKeysInt64(a.users),
+	}
+	if len(a.byLib) > 0 {
+		libIDs := make([]int64, 0, len(a.byLib))
+		for id := range a.byLib {
+			libIDs = append(libIDs, id)
+		}
+		sort.Slice(libIDs, func(i, j int) bool { return libIDs[i] < libIDs[j] })
+		batch.Libraries = make([]LibraryProjectionDelta, 0, len(libIDs))
+		for _, id := range libIDs {
+			lb := a.byLib[id]
+			d := LibraryProjectionDelta{
+				LibraryID:        lb.libraryID,
+				Deleted:          lb.deleted,
+				Reindexed:        lb.reindexed,
+				LibraryOnly:      lb.libraryOnly,
+				UpsertedItemIDs:  sortedKeysInt64(lb.upserted),
+				DeletedItemIDs:   sortedKeysInt64(lb.deletedIDs),
+				InvalidatedItems: sortedKeysInt64(lb.invalidated),
+				AssetIDs:         sortedKeysInt64(lb.assets),
+				AssetOnly:        !lb.hasCatalog && !lb.deleted && !lb.reindexed && !lb.libraryOnly,
+			}
+			batch.Libraries = append(batch.Libraries, d)
+		}
+	}
+	return batch
 }
 
 // SearchEngine is the protocol-neutral search and multi-facet grid boundary.
@@ -422,15 +619,18 @@ func intersectIDs(a, b []int64) []int64 {
 	return out
 }
 
-// SearchSyncer keeps a node-local Tantivy SearchEngine synchronized with
-// PostgreSQL 17 using the transactional search_outbox table guarded by the
-// pg_snapshot_xmin(pg_current_snapshot()) MVCC visibility fence, with the
-// committed outbox cursor persisted on disk (<IndexDir>/sync.seq).
+// SearchSyncer is the unified node-local catalog outbox projector. It drains
+// PostgreSQL 17's transactional search_outbox strictly behind
+// pg_snapshot_xmin(pg_current_snapshot()) in composite (txid, seq) order,
+// commits updates to the optional Tantivy SearchEngine, and then invokes
+// OnProjection so local caches (Detail/Asset/Home/User) and local WebSockets
+// observe the exact same committed cut.
 type SearchSyncer struct {
-	store    SearchStore
-	engine   SearchEngine
-	eventBus bus.Bus
-	logger   *slog.Logger
+	store        SearchStore
+	engine       SearchEngine
+	eventBus     bus.Bus
+	logger       *slog.Logger
+	onProjection func(context.Context, CatalogProjectionBatch)
 
 	debounce      time.Duration
 	batchSize     int
@@ -439,15 +639,17 @@ type SearchSyncer struct {
 
 	syncMu sync.Mutex // serializes CatchUp / FullRebuild executions
 
-	mu              sync.Mutex
-	lastCursor      SearchOutboxCursor
-	initialized     bool
-	verifyLibs      bool
-	restarted       bool
-	deletedLibs     map[int64]struct{}
-	knownLibs       map[int64]struct{}
-	wakeCh          chan struct{}
-	immediateWakeCh chan struct{}
+	mu                sync.Mutex
+	lastCursor        SearchOutboxCursor
+	initialWatermark  SearchOutboxCursor
+	hasInitWatermark  bool
+	initialized       bool
+	verifyLibs        bool
+	restarted         bool
+	deletedLibs       map[int64]struct{}
+	knownLibs         map[int64]struct{}
+	wakeCh            chan struct{}
+	immediateWakeCh   chan struct{}
 
 	cancel     context.CancelFunc
 	unsubDelta func()
@@ -456,16 +658,19 @@ type SearchSyncer struct {
 }
 
 // SearchSyncerConfig configures SearchSyncer debounce, batch size, fallback cursor poll,
-// and periodic search_outbox retention pruning.
+// periodic search_outbox retention pruning, and post-commit cache/WS projection hook.
 type SearchSyncerConfig struct {
 	Debounce      time.Duration
 	BatchSize     int
 	PollInterval  time.Duration
 	PruneInterval time.Duration
+	OnProjection  func(context.Context, CatalogProjectionBatch)
 	Logger        *slog.Logger
 }
 
 // NewSearchSyncer constructs a transactional search_outbox SearchSyncer.
+// engine may be nil (e.g. GOBY_SEARCH_BACKEND=pg) so outbox-driven cache
+// invalidation, WebSocket notification, and retention pruning still run.
 func NewSearchSyncer(store SearchStore, engine SearchEngine, eventBus bus.Bus, cfg SearchSyncerConfig) *SearchSyncer {
 	if cfg.Debounce <= 0 {
 		cfg.Debounce = 100 * time.Millisecond
@@ -488,6 +693,7 @@ func NewSearchSyncer(store SearchStore, engine SearchEngine, eventBus bus.Bus, c
 		engine:          engine,
 		eventBus:        eventBus,
 		logger:          logger,
+		onProjection:    cfg.OnProjection,
 		debounce:        cfg.Debounce,
 		batchSize:       cfg.BatchSize,
 		pollInterval:    cfg.PollInterval,
@@ -499,8 +705,69 @@ func NewSearchSyncer(store SearchStore, engine SearchEngine, eventBus bus.Bus, c
 	}
 }
 
-func (sy *SearchSyncer) seqFilePath() string {
-	dir := strings.TrimSpace(sy.engine.IndexDir())
+// SetOnProjection attaches or replaces the post-commit local projection hook.
+func (sy *SearchSyncer) SetOnProjection(fn func(context.Context, CatalogProjectionBatch)) {
+	if sy == nil {
+		return
+	}
+	sy.mu.Lock()
+	sy.onProjection = fn
+	sy.mu.Unlock()
+}
+
+// SetInitialWatermark seeds the starting MVCC watermark captured before the
+// node's initial catalog snapshot (RefreshAll) so cache-only projectors never
+// miss mutations committed between RefreshAll and Start.
+func (sy *SearchSyncer) SetInitialWatermark(cur SearchOutboxCursor) {
+	if sy == nil {
+		return
+	}
+	sy.mu.Lock()
+	sy.initialWatermark = cur
+	sy.hasInitWatermark = true
+	sy.mu.Unlock()
+}
+
+// DetachEngine clears the Tantivy engine reference (e.g. after startup failure)
+// while keeping outbox projection, cache invalidation, and pruning operational.
+func (sy *SearchSyncer) DetachEngine() {
+	if sy == nil {
+		return
+	}
+	sy.syncMu.Lock()
+	sy.mu.Lock()
+	sy.engine = nil
+	sy.mu.Unlock()
+	sy.syncMu.Unlock()
+}
+
+// WakeImmediate triggers an immediate outbox drain without waiting for debounce.
+func (sy *SearchSyncer) WakeImmediate() {
+	if sy == nil {
+		return
+	}
+	sy.signalImmediateWake()
+}
+
+func (sy *SearchSyncer) currentEngine() SearchEngine {
+	sy.mu.Lock()
+	eng := sy.engine
+	sy.mu.Unlock()
+	return eng
+}
+
+func (sy *SearchSyncer) currentOnProjection() func(context.Context, CatalogProjectionBatch) {
+	sy.mu.Lock()
+	fn := sy.onProjection
+	sy.mu.Unlock()
+	return fn
+}
+
+func (sy *SearchSyncer) seqFilePath(eng SearchEngine) string {
+	if eng == nil {
+		return ""
+	}
+	dir := strings.TrimSpace(eng.IndexDir())
 	if dir == "" {
 		return ""
 	}
@@ -508,7 +775,8 @@ func (sy *SearchSyncer) seqFilePath() string {
 }
 
 func (sy *SearchSyncer) loadPersistedCursor(ctx context.Context) (SearchOutboxCursor, bool) {
-	path := sy.seqFilePath()
+	eng := sy.currentEngine()
+	path := sy.seqFilePath(eng)
 	if path == "" {
 		return SearchOutboxCursor{}, false
 	}
@@ -521,14 +789,14 @@ func (sy *SearchSyncer) loadPersistedCursor(ctx context.Context) (SearchOutboxCu
 		return SearchOutboxCursor{}, false
 	}
 	// If the local index was wiped/recreated (e.g. schema upgrade), reset cursor to {0, 0}.
-	if st, err := sy.engine.Stats(ctx); err == nil && st.DocCount == 0 {
+	if st, err := eng.Stats(ctx); err == nil && st.DocCount == 0 {
 		return SearchOutboxCursor{}, false
 	}
 	return cur, true
 }
 
-func (sy *SearchSyncer) persistCursor(cur SearchOutboxCursor) {
-	path := sy.seqFilePath()
+func (sy *SearchSyncer) persistCursor(eng SearchEngine, cur SearchOutboxCursor) {
+	path := sy.seqFilePath(eng)
 	if path == "" {
 		return
 	}
@@ -540,7 +808,7 @@ func (sy *SearchSyncer) persistCursor(cur SearchOutboxCursor) {
 }
 
 // LastCursor returns the highest composite (txid, seq) search_outbox cursor
-// committed into Tantivy.
+// committed by the projector.
 func (sy *SearchSyncer) LastCursor() SearchOutboxCursor {
 	sy.mu.Lock()
 	defer sy.mu.Unlock()
@@ -554,13 +822,16 @@ func (sy *SearchSyncer) LastSeq() int64 {
 	return sy.lastCursor.Seq
 }
 
-func (sy *SearchSyncer) commitWithTimeout(ctx context.Context, timeout time.Duration) error {
+func (sy *SearchSyncer) commitWithTimeout(ctx context.Context, eng SearchEngine, timeout time.Duration) error {
+	if eng == nil {
+		return nil
+	}
 	if timeout <= 0 {
-		return sy.engine.Commit(ctx)
+		return eng.Commit(ctx)
 	}
 	commitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return sy.engine.Commit(commitCtx)
+	return eng.Commit(commitCtx)
 }
 
 func (sy *SearchSyncer) recordKnownLibs(ids ...int64) {
@@ -579,104 +850,122 @@ func (sy *SearchSyncer) removeKnownLib(id int64) {
 	sy.mu.Unlock()
 }
 
-// CatchUp synchronizes Tantivy with PostgreSQL. On cold start (uninitialized),
-// it snapshots the safe search_outbox watermark BEFORE streaming all active
-// catalog_items keyset-paginated so concurrent transactions are never skipped.
-// On warm incremental sync, it drains search_outbox strictly behind
-// pg_snapshot_xmin(pg_current_snapshot()).
+// CatchUp synchronizes the optional Tantivy engine and local catalog caches
+// with PostgreSQL in strict (txid, seq) order behind pg_snapshot_xmin().
 func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 	sy.syncMu.Lock()
 	defer sy.syncMu.Unlock()
 
 	sy.mu.Lock()
+	eng := sy.engine
+	onProj := sy.onProjection
 	delLibs := make([]int64, 0, len(sy.deletedLibs))
 	for id := range sy.deletedLibs {
 		delLibs = append(delLibs, id)
 	}
 	curCursor := sy.lastCursor
 	initialized := sy.initialized
+	wasInitialized := initialized
+	initWatermark := sy.initialWatermark
+	hasInitWatermark := sy.hasInitWatermark
 	verifyLibs := sy.verifyLibs
 	restarted := sy.restarted
 	sy.mu.Unlock()
 
 	// If goby-search restarted with an empty index (e.g. in-RAM mode or wiped dir),
 	// force a clean cold rebuild from watermark + keyset scan.
-	if restarted && initialized {
-		if st, stErr := sy.engine.Stats(ctx); stErr == nil && st.DocCount == 0 && !curCursor.IsZero() {
+	if eng != nil && restarted && initialized {
+		if st, stErr := eng.Stats(ctx); stErr == nil && st.DocCount == 0 && !curCursor.IsZero() {
 			initialized = false
 			curCursor = SearchOutboxCursor{}
 		}
 	}
 
+	floorReset := false
 	// If our saved cursor has fallen behind the pruned search_outbox floor, reset
-	// the local Tantivy index and trigger a clean full rebuild so a lagging node
+	// the local index/caches and trigger a clean full rebuild so a lagging node
 	// never misses pruned outbox entries.
 	if initialized && !curCursor.IsZero() {
 		if pruner, ok := sy.store.(SearchOutboxPruner); ok {
 			floor, floorErr := pruner.SearchOutboxFloor(ctx)
 			if floorErr != nil {
-				sy.logger.Warn("tantivy search_outbox floor check failed", "err", floorErr)
+				sy.logger.Warn("catalog projector search_outbox floor check failed", "err", floorErr)
 			} else if !floor.IsZero() && cursorBehind(curCursor, floor) {
 				sy.logger.Warn(
-					"tantivy cursor behind pruned search_outbox floor; triggering full rebuild",
+					"catalog projector cursor behind pruned search_outbox floor; triggering full reset",
 					"cursor", curCursor.String(),
 					"floor", floor.String(),
 				)
-				if err := sy.engine.Reset(ctx); err != nil {
-					return applied, err
+				if eng != nil {
+					if err := eng.Reset(ctx); err != nil {
+						return applied, err
+					}
 				}
 				initialized = false
+				floorReset = true
 				curCursor = SearchOutboxCursor{}
 				sy.mu.Lock()
 				sy.lastCursor = SearchOutboxCursor{}
 				sy.initialized = false
 				sy.mu.Unlock()
-				sy.persistCursor(SearchOutboxCursor{})
+				sy.persistCursor(eng, SearchOutboxCursor{})
 			}
 		}
 	}
 
 	dirty := false
 	needsLongCommit := false
+	acc := newProjectionAccumulator()
 
-	// Cold build: snapshot the safe MVCC watermark FIRST, then stream active catalog_items.
+	// Cold build: snapshot the safe MVCC watermark FIRST, then stream active
+	// catalog_items when a Tantivy engine is attached.
 	if !initialized {
-		watermark, err := sy.store.SafeSearchOutboxWatermark(ctx)
-		if err != nil {
-			return applied, err
+		var watermark SearchOutboxCursor
+		if eng == nil && hasInitWatermark && !floorReset {
+			watermark = initWatermark
+		} else {
+			var wmErr error
+			watermark, wmErr = sy.store.SafeSearchOutboxWatermark(ctx)
+			if wmErr != nil {
+				return applied, wmErr
+			}
 		}
-		activeLibs, err := sy.store.ListActiveSearchLibraryIDs(ctx)
-		if err != nil {
-			return applied, err
-		}
+		var activeLibs []int64
+		if eng != nil {
+			var libErr error
+			activeLibs, libErr = sy.store.ListActiveSearchLibraryIDs(ctx)
+			if libErr != nil {
+				return applied, libErr
+			}
 
-		var afterItemID int64
-		for {
-			docs, maxItemID, err := sy.store.FetchSearchDocsPage(ctx, 0, afterItemID, sy.batchSize)
-			if err != nil {
-				return applied, err
+			var afterItemID int64
+			for {
+				docs, maxItemID, err := sy.store.FetchSearchDocsPage(ctx, 0, afterItemID, sy.batchSize)
+				if err != nil {
+					return applied, err
+				}
+				if len(docs) == 0 {
+					break
+				}
+				if err := eng.UpsertBatch(ctx, docs, false); err != nil {
+					return applied, err
+				}
+				dirty = true
+				needsLongCommit = true
+				applied += len(docs)
+				afterItemID = maxItemID
+				if len(docs) < sy.batchSize {
+					break
+				}
 			}
-			if len(docs) == 0 {
-				break
-			}
-			if err := sy.engine.UpsertBatch(ctx, docs, false); err != nil {
-				return applied, err
-			}
-			dirty = true
-			needsLongCommit = true
-			applied += len(docs)
-			afterItemID = maxItemID
-			if len(docs) < sy.batchSize {
-				break
-			}
-		}
 
-		if dirty {
-			if err := sy.commitWithTimeout(ctx, coldRebuildCommitTimeout); err != nil {
-				return applied, err
+			if dirty {
+				if err := sy.commitWithTimeout(ctx, eng, coldRebuildCommitTimeout); err != nil {
+					return applied, err
+				}
+				dirty = false
+				needsLongCommit = false
 			}
-			dirty = false
-			needsLongCommit = false
 		}
 
 		curCursor = watermark
@@ -685,26 +974,32 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 		sy.lastCursor = curCursor
 		sy.initialized = true
 		sy.restarted = false
-		sy.knownLibs = make(map[int64]struct{}, len(activeLibs))
-		for _, id := range activeLibs {
-			sy.knownLibs[id] = struct{}{}
+		sy.hasInitWatermark = false
+		if eng != nil {
+			sy.knownLibs = make(map[int64]struct{}, len(activeLibs))
+			for _, id := range activeLibs {
+				sy.knownLibs[id] = struct{}{}
+			}
 		}
 		sy.mu.Unlock()
-		sy.persistCursor(curCursor)
+		sy.persistCursor(eng, curCursor)
 	}
 
 	// Delete explicitly notified libraries (do NOT clear sy.deletedLibs until Commit succeeds!).
 	sort.Slice(delLibs, func(i, j int) bool { return delLibs[i] < delLibs[j] })
 	for _, libID := range delLibs {
-		if err := sy.engine.DeleteLibrary(ctx, libID, false); err != nil {
-			return applied, err
+		acc.recordDeletedLibrary(libID)
+		if eng != nil {
+			if err := eng.DeleteLibrary(ctx, libID, false); err != nil {
+				return applied, err
+			}
+			dirty = true
 		}
-		dirty = true
 	}
 
 	// Verify active libraries against PG on TopicEpochReset (prevents ghost libraries).
 	var verifiedActiveLibs []int64
-	if verifyLibs {
+	if verifyLibs && eng != nil {
 		activeLibs, err := sy.store.ListActiveSearchLibraryIDs(ctx)
 		if err != nil {
 			return applied, err
@@ -724,7 +1019,8 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 		sy.mu.Unlock()
 		sort.Slice(ghostLibs, func(i, j int) bool { return ghostLibs[i] < ghostLibs[j] })
 		for _, ghostID := range ghostLibs {
-			if err := sy.engine.DeleteLibrary(ctx, ghostID, false); err != nil {
+			acc.recordDeletedLibrary(ghostID)
+			if err := eng.DeleteLibrary(ctx, ghostID, false); err != nil {
 				return applied, err
 			}
 			dirty = true
@@ -741,15 +1037,20 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 			break
 		}
 
-		batchDirty, batchLongCommit, err := sy.applyOutboxBatch(ctx, entries)
-		if err != nil {
-			return applied, err
+		for _, e := range entries {
+			acc.recordEntry(e)
 		}
-		if batchDirty {
-			dirty = true
-		}
-		if batchLongCommit {
-			needsLongCommit = true
+		if eng != nil {
+			batchDirty, batchLongCommit, err := sy.applyOutboxBatch(ctx, eng, entries)
+			if err != nil {
+				return applied, err
+			}
+			if batchDirty {
+				dirty = true
+			}
+			if batchLongCommit {
+				needsLongCommit = true
+			}
 		}
 		applied += len(entries)
 		curCursor = maxCursor
@@ -758,12 +1059,12 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 		}
 	}
 
-	if dirty {
+	if dirty && eng != nil {
 		var commitErr error
 		if needsLongCommit {
-			commitErr = sy.commitWithTimeout(ctx, coldRebuildCommitTimeout)
+			commitErr = sy.commitWithTimeout(ctx, eng, coldRebuildCommitTimeout)
 		} else {
-			commitErr = sy.engine.Commit(ctx)
+			commitErr = eng.Commit(ctx)
 		}
 		if commitErr != nil {
 			return applied, commitErr
@@ -780,19 +1081,35 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 	}
 	if verifyLibs {
 		sy.verifyLibs = false
-		sy.knownLibs = make(map[int64]struct{}, len(verifiedActiveLibs))
-		for _, id := range verifiedActiveLibs {
-			sy.knownLibs[id] = struct{}{}
+		if eng != nil {
+			sy.knownLibs = make(map[int64]struct{}, len(verifiedActiveLibs))
+			for _, id := range verifiedActiveLibs {
+				sy.knownLibs[id] = struct{}{}
+			}
 		}
 	}
 	sy.mu.Unlock()
 
-	sy.persistCursor(curCursor)
-	sy.engine.SetReady(true)
+	sy.persistCursor(eng, curCursor)
+	if eng != nil {
+		eng.SetReady(true)
+	}
+
+	// Strictly AFTER Tantivy commits and cursor advances, project onto local
+	// caches and (for live incremental batches only) local WebSocket clients.
+	if onProj != nil {
+		batch := acc.build(floorReset, !wasInitialized || floorReset)
+		if floorReset {
+			batch.InvalidateAllUsers = true
+		}
+		if !batch.IsEmpty() {
+			onProj(ctx, batch)
+		}
+	}
 	return applied, nil
 }
 
-func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, entries []SearchOutboxEntry) (dirty bool, longCommit bool, err error) {
+func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, eng SearchEngine, entries []SearchOutboxEntry) (dirty bool, longCommit bool, err error) {
 	pendingItems := make(map[int64]int16)
 
 	flushItems := func() error {
@@ -822,7 +1139,7 @@ func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, entries []SearchOu
 				deleteIDs = append(deleteIDs, missingIDs...)
 			}
 			if len(docs) > 0 {
-				if err := sy.engine.UpsertBatch(ctx, docs, false); err != nil {
+				if err := eng.UpsertBatch(ctx, docs, false); err != nil {
 					return err
 				}
 				for i := range docs {
@@ -833,7 +1150,7 @@ func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, entries []SearchOu
 		}
 		if len(deleteIDs) > 0 {
 			sort.Slice(deleteIDs, func(i, j int) bool { return deleteIDs[i] < deleteIDs[j] })
-			if err := sy.engine.DeleteItems(ctx, deleteIDs, false); err != nil {
+			if err := eng.DeleteItems(ctx, deleteIDs, false); err != nil {
 				return err
 			}
 			dirty = true
@@ -854,7 +1171,7 @@ func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, entries []SearchOu
 				return dirty, longCommit, err
 			}
 			if e.LibraryID > 0 {
-				if err := sy.engine.DeleteLibrary(ctx, e.LibraryID, false); err != nil {
+				if err := eng.DeleteLibrary(ctx, e.LibraryID, false); err != nil {
 					return dirty, longCommit, err
 				}
 				sy.removeKnownLib(e.LibraryID)
@@ -865,7 +1182,7 @@ func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, entries []SearchOu
 				return dirty, longCommit, err
 			}
 			if e.LibraryID > 0 {
-				if err := sy.engine.DeleteLibrary(ctx, e.LibraryID, false); err != nil {
+				if err := eng.DeleteLibrary(ctx, e.LibraryID, false); err != nil {
 					return dirty, longCommit, err
 				}
 				dirty = true
@@ -879,7 +1196,7 @@ func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, entries []SearchOu
 					if len(docs) == 0 {
 						break
 					}
-					if err := sy.engine.UpsertBatch(ctx, docs, false); err != nil {
+					if err := eng.UpsertBatch(ctx, docs, false); err != nil {
 						return dirty, longCommit, err
 					}
 					sy.recordKnownLibs(e.LibraryID)
@@ -889,6 +1206,8 @@ func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, entries []SearchOu
 					}
 				}
 			}
+		case SearchOutboxOpInvalidate:
+			// Cache/detail/asset-only invalidation: zero Tantivy work required.
 		}
 	}
 
@@ -898,21 +1217,37 @@ func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, entries []SearchOu
 	return dirty, longCommit, nil
 }
 
-// FullRebuild wipes Tantivy and rebuilds cleanly from a fresh MVCC watermark.
+// FullRebuild wipes Tantivy (when attached), rebuilds cleanly from a fresh MVCC
+// watermark, and resets local catalog caches without flooding WebSocket clients.
 func (sy *SearchSyncer) FullRebuild(ctx context.Context) (int, error) {
 	sy.syncMu.Lock()
-	if err := sy.engine.Reset(ctx); err != nil {
-		sy.syncMu.Unlock()
-		return 0, err
+	eng := sy.currentEngine()
+	if eng != nil {
+		if err := eng.Reset(ctx); err != nil {
+			sy.syncMu.Unlock()
+			return 0, err
+		}
 	}
 	sy.mu.Lock()
 	sy.lastCursor = SearchOutboxCursor{}
 	sy.initialized = false
+	sy.hasInitWatermark = false
 	sy.mu.Unlock()
-	sy.persistCursor(SearchOutboxCursor{})
+	sy.persistCursor(eng, SearchOutboxCursor{})
 	sy.syncMu.Unlock()
 
-	return sy.CatchUp(ctx)
+	applied, err := sy.CatchUp(ctx)
+	if err != nil {
+		return applied, err
+	}
+	if onProj := sy.currentOnProjection(); onProj != nil {
+		onProj(ctx, CatalogProjectionBatch{
+			FullReset:          true,
+			InitialCatchUp:     true,
+			InvalidateAllUsers: true,
+		})
+	}
+	return applied, nil
 }
 
 func (sy *SearchSyncer) signalImmediateWake() {
@@ -922,29 +1257,31 @@ func (sy *SearchSyncer) signalImmediateWake() {
 	}
 }
 
-// Start resumes from the persisted outbox cursor, subscribes to TopicCatalogDelta
+// Start resumes from the persisted outbox cursor, subscribes to TopicCatalogWakeup
 // and TopicEpochReset for low-latency wakeups and ghost-library reconciliation,
 // hooks subprocess restart notifications, and polls as a safety net.
 func (sy *SearchSyncer) Start(parentCtx context.Context) {
 	ctx, cancel := context.WithCancel(parentCtx)
 	sy.cancel = cancel
 
-	if ra, ok := sy.engine.(restartAwareSearchEngine); ok {
-		ra.SetOnRestart(func() {
-			sy.mu.Lock()
-			sy.restarted = true
-			sy.verifyLibs = true
-			sy.mu.Unlock()
-			sy.signalImmediateWake()
-		})
+	if eng := sy.currentEngine(); eng != nil {
+		if ra, ok := eng.(restartAwareSearchEngine); ok {
+			ra.SetOnRestart(func() {
+				sy.mu.Lock()
+				sy.restarted = true
+				sy.verifyLibs = true
+				sy.mu.Unlock()
+				sy.signalImmediateWake()
+			})
+		}
 	}
 
 	if sy.eventBus != nil {
-		sy.unsubDelta = sy.eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+		sy.unsubDelta = sy.eventBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
 			var payload struct {
 				LibraryID int64 `json:"library_id"`
 				Deleted   bool  `json:"deleted"`
-				AssetOnly bool  `json:"asset_only"`
+				Immediate bool  `json:"immediate"`
 			}
 			if len(ev.Payload) > 0 {
 				_ = json.Unmarshal(ev.Payload, &payload)
@@ -953,6 +1290,10 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 				sy.mu.Lock()
 				sy.deletedLibs[payload.LibraryID] = struct{}{}
 				sy.mu.Unlock()
+			}
+			if payload.Immediate {
+				sy.signalImmediateWake()
+				return
 			}
 			select {
 			case sy.wakeCh <- struct{}{}:
@@ -972,20 +1313,20 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 		defer sy.wg.Done()
 		resumed, hasPersisted := sy.loadPersistedCursor(ctx)
 		sy.mu.Lock()
-		sy.lastCursor = resumed
-		sy.initialized = hasPersisted
 		if hasPersisted {
+			sy.lastCursor = resumed
+			sy.initialized = true
 			sy.verifyLibs = true
 		}
 		sy.mu.Unlock()
 
 		if n, err := sy.CatchUp(ctx); err != nil {
 			if ctx.Err() == nil {
-				sy.logger.Warn("tantivy initial catch-up failed; staying on PG fallback", "err", err)
+				sy.logger.Warn("catalog projector initial catch-up failed", "err", err)
 			}
 		} else {
 			cur := sy.LastCursor()
-			sy.logger.Info("tantivy search index ready", "applied", n, "last_txid", cur.TxID, "last_seq", cur.Seq)
+			sy.logger.Info("catalog outbox projector ready", "applied", n, "last_txid", cur.TxID, "last_seq", cur.Seq, "tantivy", sy.currentEngine() != nil)
 		}
 
 		pollTicker := time.NewTicker(sy.pollInterval)
@@ -1005,7 +1346,7 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 				return
 			case <-sy.immediateWakeCh:
 				if _, err := sy.CatchUp(ctx); err != nil && ctx.Err() == nil {
-					sy.logger.Warn("tantivy immediate catch-up failed", "err", err)
+					sy.logger.Warn("catalog projector immediate catch-up failed", "err", err)
 				}
 			case <-sy.wakeCh:
 				timer := time.NewTimer(sy.debounce)
@@ -1018,11 +1359,11 @@ func (sy *SearchSyncer) Start(parentCtx context.Context) {
 				case <-timer.C:
 				}
 				if _, err := sy.CatchUp(ctx); err != nil && ctx.Err() == nil {
-					sy.logger.Warn("tantivy delta catch-up failed", "err", err)
+					sy.logger.Warn("catalog projector delta catch-up failed", "err", err)
 				}
 			case <-pollTicker.C:
 				if _, err := sy.CatchUp(ctx); err != nil && ctx.Err() == nil {
-					sy.logger.Warn("tantivy safety cursor poll failed", "err", err)
+					sy.logger.Warn("catalog projector safety cursor poll failed", "err", err)
 				}
 			case <-pruneCh:
 				pruneCtx, pruneCancel := context.WithTimeout(ctx, searchOutboxPruneTimeout)
@@ -1045,8 +1386,10 @@ func (sy *SearchSyncer) Close() {
 	if sy == nil {
 		return
 	}
-	if ra, ok := sy.engine.(restartAwareSearchEngine); ok {
-		ra.SetOnRestart(nil)
+	if eng := sy.currentEngine(); eng != nil {
+		if ra, ok := eng.(restartAwareSearchEngine); ok {
+			ra.SetOnRestart(nil)
+		}
 	}
 	if sy.unsubDelta != nil {
 		sy.unsubDelta()

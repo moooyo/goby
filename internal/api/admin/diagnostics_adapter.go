@@ -86,14 +86,12 @@ func (a *mediaDiagnosticsAdminAdapter) ReprobeAsset(
 		return ReprobeAssetResponse{}, mapDiagnosticsError(err)
 	}
 	a.invalidate(target.AssetID)
-	if a.eventBus != nil {
-		_ = a.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-			"asset_id":   target.AssetID,
-			"library_id": target.LibraryID,
-			"asset_only": true,
-			"reason":     "reprobe",
-		})
-	}
+	_ = bus.PublishCatalogWakeup(ctx, a.eventBus, map[string]any{
+		"asset_id":   target.AssetID,
+		"library_id": target.LibraryID,
+		"asset_only": true,
+		"reason":     "reprobe",
+	})
 
 	jobID, inserted, err := a.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
 		Kind:        jobs.KindBuildMediaIndex,
@@ -156,8 +154,8 @@ func (a *mediaDiagnosticsAdminAdapter) ReprobeLibrary(
 		}
 	}
 
-	if len(targets) > 0 && a.eventBus != nil {
-		_ = a.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+	if len(targets) > 0 {
+		_ = bus.PublishCatalogWakeup(ctx, a.eventBus, map[string]any{
 			"library_id": libraryID,
 			"asset_only": true,
 			"reason":     "reprobe_library",

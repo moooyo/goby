@@ -446,7 +446,7 @@ func TestServiceReidentifyFanOutAndUnlockAll(t *testing.T) {
 		mu      sync.Mutex
 		reasons []string
 	)
-	unsub := evBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+	unsub := evBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
 		var d CatalogDeltaEvent
 		if json.Unmarshal(ev.Payload, &d) == nil {
 			mu.Lock()

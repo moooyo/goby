@@ -192,7 +192,7 @@ func TestBuildMediaIndexBroadcastsCatalogDeltaToPeerAssetCache(t *testing.T) {
 
 	var deltaPayloads []map[string]any
 	var deltaMu sync.Mutex
-	unsub := sharedBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+	unsub := sharedBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
 		var m map[string]any
 		if json.Unmarshal(ev.Payload, &m) == nil {
 			deltaMu.Lock()
@@ -275,7 +275,7 @@ func TestBuildMediaIndexBroadcastsCatalogDeltaToPeerAssetCache(t *testing.T) {
 	}
 	deltaMu.Unlock()
 	if gotEvents == 0 || !sawAssetOnly {
-		t.Fatalf("expected TopicCatalogDelta with asset_only=true, got %+v", deltaPayloads)
+		t.Fatalf("expected TopicCatalogWakeup with asset_only=true, got %+v", deltaPayloads)
 	}
 }
 

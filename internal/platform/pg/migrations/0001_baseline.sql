@@ -148,12 +148,14 @@ CREATE INDEX IF NOT EXISTS catalog_items_lib_rating_active_idx
     WHERE deleted_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS search_outbox (
-    seq        BIGSERIAL PRIMARY KEY,
-    txid       xid8 NOT NULL DEFAULT pg_current_xact_id(),
-    op         SMALLINT NOT NULL CHECK (op IN (1, 2, 3, 4)), -- 1 = upsert items, 2 = delete items, 3 = delete library, 4 = reindex library
-    item_ids   BIGINT[] NOT NULL DEFAULT '{}',
-    library_id BIGINT NOT NULL DEFAULT 0,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    seq               BIGSERIAL PRIMARY KEY,
+    txid              xid8 NOT NULL DEFAULT pg_current_xact_id(),
+    op                SMALLINT NOT NULL CHECK (op IN (1, 2, 3, 4, 5)), -- 1 = upsert items, 2 = delete items, 3 = delete library, 4 = reindex library, 5 = asset/detail/library cache invalidation only
+    item_ids          BIGINT[] NOT NULL DEFAULT '{}',
+    library_id        BIGINT NOT NULL DEFAULT 0,
+    asset_ids         BIGINT[] NOT NULL DEFAULT '{}',
+    affected_user_ids BIGINT[] NOT NULL DEFAULT '{}',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS search_outbox_created_at_idx

@@ -159,7 +159,7 @@ func InvalidateAssetAndItems(
 		if len(itemIDs) > 0 {
 			payload["item_ids"] = itemIDs
 		}
-		_ = eventBus.Publish(ctx, bus.TopicCatalogDelta, payload)
+		_ = bus.PublishCatalogWakeup(ctx, eventBus, payload)
 	}
 }
 
@@ -417,7 +417,7 @@ func (a *Analyzer) EnsureAssetProbedEx(
 				}
 			}
 			if a.eventBus != nil {
-				_ = a.eventBus.Publish(flightCtx, bus.TopicCatalogDelta, map[string]any{
+				_ = bus.PublishCatalogWakeup(flightCtx, a.eventBus, map[string]any{
 					"asset_id":   assetID,
 					"library_id": libraryID,
 					"item_ids":   itemIDs,

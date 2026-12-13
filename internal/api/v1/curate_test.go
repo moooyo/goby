@@ -49,7 +49,7 @@ func (c *stubMediaCurator) UpsertManualMarker(ctx context.Context, itemID, libra
 	}
 	c.repo.mu.Unlock()
 	c.catSvc.InvalidateDetail(itemID)
-	_ = c.evBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{"library_id": libraryID, "item_id": itemID, "reason": "manual_marker"})
+	_ = c.evBus.Publish(ctx, bus.TopicCatalogWakeup, map[string]any{"library_id": libraryID, "item_id": itemID, "reason": "manual_marker"})
 	return marker, nil
 }
 
@@ -69,7 +69,7 @@ func (c *stubMediaCurator) DeleteMarker(ctx context.Context, itemID, libraryID, 
 	}
 	c.repo.mu.Unlock()
 	c.catSvc.InvalidateDetail(itemID)
-	_ = c.evBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{"library_id": libraryID, "item_id": itemID, "reason": "delete_marker"})
+	_ = c.evBus.Publish(ctx, bus.TopicCatalogWakeup, map[string]any{"library_id": libraryID, "item_id": itemID, "reason": "delete_marker"})
 	return nil
 }
 
@@ -101,7 +101,7 @@ func (c *stubMediaCurator) AddExternalSubtitle(ctx context.Context, itemID, libr
 	}
 	c.repo.mu.Unlock()
 	c.catSvc.InvalidateDetail(itemID)
-	_ = c.evBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{"library_id": libraryID, "item_id": itemID, "reason": "upload_subtitle"})
+	_ = c.evBus.Publish(ctx, bus.TopicCatalogWakeup, map[string]any{"library_id": libraryID, "item_id": itemID, "reason": "upload_subtitle"})
 	return stream, nil
 }
 

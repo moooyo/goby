@@ -13,6 +13,7 @@ import (
 	"github.com/coder/websocket"
 
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/platform/bus"
@@ -290,15 +291,15 @@ func TestEventsWebSocketRBACPlaystateAndRevocation(t *testing.T) {
 	}
 	bob.expectNone(t, 150*time.Millisecond)
 
-	// 2. Catalog delta for Library 1 -> both Alice and Bob receive deduplicated item_ids.
-	if err := env.bus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-		"library_id": int64(1),
-		"item_id":    int64(101),
-		"item_ids":   []int64{101, 102},
-		"upserted":   2,
-	}); err != nil {
-		t.Fatalf("publish TopicCatalogDelta lib 1: %v", err)
-	}
+	// 2. Post-projection catalog batch for Library 1 -> both Alice and Bob receive deduplicated item_ids.
+	env.handler.NotifyCatalogProjected(catalog.CatalogProjectionBatch{
+		Libraries: []catalog.LibraryProjectionDelta{
+			{
+				LibraryID:       1,
+				UpsertedItemIDs: []int64{101, 102},
+			},
+		},
+	})
 	for name, r := range map[string]*wsEventReader{"alice1": alice1, "alice2": alice2, "bob": bob} {
 		ev := r.next(t, 2*time.Second)
 		if ev.Type != apiv1.EventTypeCatalogChanged || ev.LibraryID != 1 || ev.Upserted != 2 || !slices.Equal(ev.ItemIDs, []int64{101, 102}) {
@@ -306,14 +307,16 @@ func TestEventsWebSocketRBACPlaystateAndRevocation(t *testing.T) {
 		}
 	}
 
-	// 3. Catalog delta for Library 2 -> Alice receives it; Bob MUST NOT (RBAC).
-	if err := env.bus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-		"library_id": int64(2),
-		"item_id":    int64(202),
-		"reason":     "metadata_refresh",
-	}); err != nil {
-		t.Fatalf("publish TopicCatalogDelta lib 2: %v", err)
-	}
+	// 3. Post-projection catalog batch for Library 2 -> Alice receives it; Bob MUST NOT (RBAC).
+	env.handler.NotifyCatalogProjected(catalog.CatalogProjectionBatch{
+		Reason: "metadata_refresh",
+		Libraries: []catalog.LibraryProjectionDelta{
+			{
+				LibraryID:       2,
+				UpsertedItemIDs: []int64{202},
+			},
+		},
+	})
 	evA := alice1.next(t, 2*time.Second)
 	if evA.Type != apiv1.EventTypeCatalogChanged || evA.LibraryID != 2 || evA.ItemID != 202 || evA.Reason != "metadata_refresh" {
 		t.Fatalf("alice1 unexpected lib2 event: %+v", evA)
@@ -321,25 +324,38 @@ func TestEventsWebSocketRBACPlaystateAndRevocation(t *testing.T) {
 	_ = alice2.next(t, 2*time.Second)
 	bob.expectNone(t, 150*time.Millisecond)
 
-	// 4. Internal asset_only=true delta must NOT spam WebSocket clients.
-	if err := env.bus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-		"library_id": int64(1),
-		"asset_id":   int64(501),
-		"asset_only": true,
-		"reason":     "build_media_index",
-	}); err != nil {
-		t.Fatalf("publish asset_only delta: %v", err)
-	}
+	// 4. Internal asset_only=true batch with zero item_ids AND InitialCatchUp batches must NOT spam WebSocket clients.
+	env.handler.NotifyCatalogProjected(catalog.CatalogProjectionBatch{
+		Reason: "build_media_index",
+		Libraries: []catalog.LibraryProjectionDelta{
+			{
+				LibraryID: 1,
+				AssetIDs:  []int64{501},
+				AssetOnly: true,
+			},
+		},
+	})
+	env.handler.NotifyCatalogProjected(catalog.CatalogProjectionBatch{
+		InitialCatchUp: true,
+		Libraries: []catalog.LibraryProjectionDelta{
+			{
+				LibraryID:       1,
+				UpsertedItemIDs: []int64{999},
+			},
+		},
+	})
 	alice1.expectNone(t, 120*time.Millisecond)
 	bob.expectNone(t, 120*time.Millisecond)
 
-	// 5. Boolean deleted=true library removal event is preserved as library_deleted=true.
-	if err := env.bus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-		"library_id": int64(1),
-		"deleted":    true,
-	}); err != nil {
-		t.Fatalf("publish deleted lib delta: %v", err)
-	}
+	// 5. Deleted library batch is preserved as library_deleted=true.
+	env.handler.NotifyCatalogProjected(catalog.CatalogProjectionBatch{
+		Libraries: []catalog.LibraryProjectionDelta{
+			{
+				LibraryID: 1,
+				Deleted:   true,
+			},
+		},
+	})
 	evDel := bob.next(t, 2*time.Second)
 	if evDel.Type != apiv1.EventTypeCatalogChanged || evDel.LibraryID != 1 || !evDel.LibraryDeleted {
 		t.Fatalf("bob unexpected library_deleted event: %+v", evDel)

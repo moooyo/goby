@@ -90,14 +90,15 @@ func TestEmbyWebSocketLiveUserDataAndLibraryChangedPush(t *testing.T) {
 		t.Fatalf("unexpected UserDataList[0]: %+v", gotUD)
 	}
 
-	// 2. Publish bus.TopicCatalogDelta for Library 1 -> both Alice and Bob receive LibraryChanged.
-	if err := env.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-		"library_id": int64(1),
-		"upserted":   1,
-		"item_ids":   []int64{101, 102},
-	}); err != nil {
-		t.Fatalf("publish TopicCatalogDelta lib 1: %v", err)
-	}
+	// 2. Post-projection catalog batch for Library 1 -> both Alice and Bob receive LibraryChanged.
+	env.adapter.NotifyCatalogProjected(catalog.CatalogProjectionBatch{
+		Libraries: []catalog.LibraryProjectionDelta{
+			{
+				LibraryID:       1,
+				UpsertedItemIDs: []int64{101, 102},
+			},
+		},
+	})
 
 	for name, conn := range map[string]*websocket.Conn{"alice": aliceConn, "bob": bobConn} {
 		_, payload, err := conn.Read(ctx)
@@ -120,13 +121,22 @@ func TestEmbyWebSocketLiveUserDataAndLibraryChangedPush(t *testing.T) {
 		}
 	}
 
-	// 3. Publish bus.TopicCatalogDelta for Library 2 -> Alice receives it, Bob MUST NOT (RBAC).
-	if err := env.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-		"library_id": int64(2),
-		"item_id":    int64(203),
-	}); err != nil {
-		t.Fatalf("publish TopicCatalogDelta lib 2: %v", err)
-	}
+	// 3. Post-projection catalog batch for Library 2 -> Alice receives it, Bob MUST NOT (RBAC).
+	// Also verify InitialCatchUp batches are suppressed.
+	env.adapter.NotifyCatalogProjected(catalog.CatalogProjectionBatch{
+		InitialCatchUp: true,
+		Libraries: []catalog.LibraryProjectionDelta{
+			{LibraryID: 1, UpsertedItemIDs: []int64{999}},
+		},
+	})
+	env.adapter.NotifyCatalogProjected(catalog.CatalogProjectionBatch{
+		Libraries: []catalog.LibraryProjectionDelta{
+			{
+				LibraryID:       2,
+				UpsertedItemIDs: []int64{203},
+			},
+		},
+	})
 
 	_, aliceLib2, err := aliceConn.Read(ctx)
 	if err != nil {

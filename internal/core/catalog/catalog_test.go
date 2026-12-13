@@ -1252,7 +1252,7 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 	}
 
 	// 4. Service.SplitVersion invalidates ONLY affected_user_ids (leaving unrelated users cached!)
-	//    and publishes affected_user_ids on TopicCatalogDelta without invalidate_users.
+	//    and publishes affected_user_ids on TopicCatalogWakeup without invalidate_users.
 	ctx := context.Background()
 	base := newMemRepo()
 	base.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie}, []ItemSummary{
@@ -1281,7 +1281,7 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 
 	var deltaPayload map[string]any
 	var deltaMu sync.Mutex
-	unsub := evBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+	unsub := evBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
 		deltaMu.Lock()
 		defer deltaMu.Unlock()
 		_ = json.Unmarshal(ev.Payload, &deltaPayload)
@@ -1323,14 +1323,14 @@ func TestIdentityGraphMergeMetadataPlaystateAndTargetedSplitInvalidation(t *test
 	deltaMu.Lock()
 	defer deltaMu.Unlock()
 	if deltaPayload == nil {
-		t.Fatalf("expected TopicCatalogDelta event from SplitVersion")
+		t.Fatalf("expected TopicCatalogWakeup event from SplitVersion")
 	}
 	if _, hasLegacy := deltaPayload["invalidate_users"]; hasLegacy {
-		t.Fatalf("TopicCatalogDelta must not include invalidate_users key: %+v", deltaPayload)
+		t.Fatalf("TopicCatalogWakeup must not include invalidate_users key: %+v", deltaPayload)
 	}
 	rawUIDs, ok := deltaPayload["affected_user_ids"].([]any)
 	if !ok || len(rawUIDs) != 2 || int64(rawUIDs[0].(float64)) != 1 || int64(rawUIDs[1].(float64)) != 2 {
-		t.Fatalf("unexpected affected_user_ids in TopicCatalogDelta: %+v", deltaPayload)
+		t.Fatalf("unexpected affected_user_ids in TopicCatalogWakeup: %+v", deltaPayload)
 	}
 }
 
@@ -2272,7 +2272,9 @@ func TestSearchSyncerOutboxFloorTriggersRebuildOnlyWhenBehind(t *testing.T) {
 	migSQL := string(migBytes)
 	for _, must := range []string{
 		"CREATE TABLE IF NOT EXISTS search_outbox_state",
-		"item_ids   BIGINT[] NOT NULL DEFAULT '{}'",
+		"item_ids          BIGINT[] NOT NULL DEFAULT '{}'",
+		"asset_ids         BIGINT[] NOT NULL DEFAULT '{}'",
+		"affected_user_ids BIGINT[] NOT NULL DEFAULT '{}'",
 	} {
 		if !strings.Contains(migSQL, must) {
 			t.Errorf("0001_baseline.sql missing expected clause %q", must)
@@ -2590,5 +2592,166 @@ func TestIndexUserOverlay64ShardsConcurrentRaceAndIsolation(t *testing.T) {
 		if len(d) != 1 || !d[itemID].state.Watched || d[itemID].state.PositionMS != 9_999 || d[itemID].state.LastPlayedUnix != 50_001 {
 			t.Fatalf("uid %d (shard %d) unexpected post-reset delta: %+v", uid, i, d)
 		}
+	}
+}
+
+func TestSearchSyncerUnifiedOutboxProjectorOrderingAndOp5(t *testing.T) {
+	ctx := context.Background()
+	eng := &stubSearchEngine{indexDir: t.TempDir(), docCount: 1}
+	store := &stubSearchStore{
+		watermark: SearchOutboxCursor{TxID: 10, Seq: 1},
+		xmin:      30,
+		docsByID: map[int64]search.Document{
+			101: {ItemID: 101, LibraryID: 1, Kind: "movie", Title: "Dune"},
+		},
+		outbox: []SearchOutboxEntry{
+			{
+				TxID:            11,
+				Seq:             2,
+				Op:              SearchOutboxOpUpsertItem,
+				ItemIDs:         []int64{101},
+				LibraryID:       1,
+				AssetIDs:        []int64{501},
+				AffectedUserIDs: []int64{7, 9},
+			},
+		},
+		activeLibs: []int64{1},
+	}
+
+	var (
+		mu             sync.Mutex
+		batches        []CatalogProjectionBatch
+		commitAtProj   int
+	)
+	syncer := NewSearchSyncer(store, eng, nil, SearchSyncerConfig{
+		OnProjection: func(_ context.Context, b CatalogProjectionBatch) {
+			eng.mu.Lock()
+			c := eng.commitCalls
+			eng.mu.Unlock()
+			mu.Lock()
+			commitAtProj = c
+			batches = append(batches, b)
+			mu.Unlock()
+		},
+	})
+
+	// 1. Cold start: InitialCatchUp must be true so WebSockets are never flooded on startup.
+	if _, err := syncer.CatchUp(ctx); err != nil {
+		t.Fatalf("cold CatchUp: %v", err)
+	}
+	mu.Lock()
+	if len(batches) != 1 || !batches[0].InitialCatchUp {
+		t.Fatalf("expected 1 InitialCatchUp batch on cold start with trailing outbox row, got %+v", batches)
+	}
+	if commitAtProj < 1 {
+		t.Fatalf("expected Tantivy Commit before OnProjection, commitAtProj=%d", commitAtProj)
+	}
+	batches = nil
+	mu.Unlock()
+
+	eng.mu.Lock()
+	commitsBeforeOp5 := eng.commitCalls
+	upsertsBeforeOp5 := len(eng.upsertedIDs)
+	eng.mu.Unlock()
+
+	// 2. Live incremental op=5 (asset invalidation + library-only invalidation):
+	//    must perform ZERO Tantivy commits/upserts and emit InitialCatchUp=false.
+	store.outbox = append(store.outbox,
+		SearchOutboxEntry{
+			TxID:      12,
+			Seq:       3,
+			Op:        SearchOutboxOpInvalidate,
+			LibraryID: 1,
+			ItemIDs:   []int64{101},
+			AssetIDs:  []int64{501},
+		},
+		SearchOutboxEntry{
+			TxID:      13,
+			Seq:       4,
+			Op:        SearchOutboxOpInvalidate,
+			LibraryID: 2,
+		},
+	)
+	if _, err := syncer.CatchUp(ctx); err != nil {
+		t.Fatalf("op=5 CatchUp: %v", err)
+	}
+
+	eng.mu.Lock()
+	if eng.commitCalls != commitsBeforeOp5 || len(eng.upsertedIDs) != upsertsBeforeOp5 {
+		t.Fatalf("op=5 unexpectedly touched Tantivy: commits %d->%d upserts %d->%d",
+			commitsBeforeOp5, eng.commitCalls, upsertsBeforeOp5, len(eng.upsertedIDs))
+	}
+	eng.mu.Unlock()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 1 {
+		t.Fatalf("expected 1 incremental batch, got %d", len(batches))
+	}
+	got := batches[0]
+	if got.InitialCatchUp || got.FullReset {
+		t.Fatalf("expected live incremental batch (InitialCatchUp=false, FullReset=false), got %+v", got)
+	}
+	if !slices.Equal(got.AssetIDs, []int64{501}) {
+		t.Fatalf("batch.AssetIDs = %v, want [501]", got.AssetIDs)
+	}
+	if len(got.Libraries) != 2 {
+		t.Fatalf("expected 2 library deltas, got %+v", got.Libraries)
+	}
+	if !got.Libraries[0].AssetOnly || !slices.Equal(got.Libraries[0].InvalidatedItems, []int64{101}) {
+		t.Fatalf("lib 1 delta mismatch: %+v", got.Libraries[0])
+	}
+	if got.Libraries[1].AssetOnly || !got.Libraries[1].LibraryOnly || got.Libraries[1].LibraryID != 2 {
+		t.Fatalf("lib 2 delta mismatch: %+v", got.Libraries[1])
+	}
+}
+
+func TestSearchSyncerCacheOnlyPGBackendWithoutTantivy(t *testing.T) {
+	ctx := context.Background()
+	store := &stubSearchStore{
+		watermark: SearchOutboxCursor{TxID: 5, Seq: 1},
+		xmin:      30,
+		outbox: []SearchOutboxEntry{
+			{
+				TxID:            6,
+				Seq:             2,
+				Op:              SearchOutboxOpUpsertItem,
+				LibraryID:       3,
+				ItemIDs:         []int64{77},
+				AssetIDs:        []int64{88},
+				AffectedUserIDs: []int64{12},
+			},
+		},
+	}
+
+	var batches []CatalogProjectionBatch
+	syncer := NewSearchSyncer(store, nil, nil, SearchSyncerConfig{
+		OnProjection: func(_ context.Context, b CatalogProjectionBatch) {
+			batches = append(batches, b)
+		},
+	})
+	// Capture watermark before simulated RefreshAll.
+	syncer.SetInitialWatermark(SearchOutboxCursor{TxID: 5, Seq: 1})
+
+	// Initial catch-up drains txid=6 committed right after watermark (InitialCatchUp=true).
+	if applied, err := syncer.CatchUp(ctx); err != nil || applied != 1 {
+		t.Fatalf("initial cache-only CatchUp: applied=%d err=%v", applied, err)
+	}
+	if len(batches) != 1 || !batches[0].InitialCatchUp || !slices.Equal(batches[0].AffectedUserIDs, []int64{12}) {
+		t.Fatalf("unexpected initial cache-only batch: %+v", batches)
+	}
+
+	// Next live mutation drains with InitialCatchUp=false.
+	store.outbox = append(store.outbox, SearchOutboxEntry{
+		TxID:      7,
+		Seq:       3,
+		Op:        SearchOutboxOpDeleteLibrary,
+		LibraryID: 3,
+	})
+	if applied, err := syncer.CatchUp(ctx); err != nil || applied != 1 {
+		t.Fatalf("live cache-only CatchUp: applied=%d err=%v", applied, err)
+	}
+	if len(batches) != 2 || batches[1].InitialCatchUp || len(batches[1].Libraries) != 1 || !batches[1].Libraries[0].Deleted {
+		t.Fatalf("unexpected live cache-only batch: %+v", batches)
 	}
 }

@@ -575,5 +575,19 @@ func TestOutboxWriteBoundaryAndZeroTriggersGuardrail(t *testing.T) {
 			return true
 		})
 	})
+
+	// 3. Enforce single catalog change stream: TopicCatalogDelta is retired
+	//    and must never be re-introduced; catalog mutations flow strictly
+	//    through transactional search_outbox + ephemeral TopicCatalogWakeup.
+	walkProductionGoFiles(t, root, func(relPath string, fset *token.FileSet, file *ast.File) {
+		ast.Inspect(file, func(n ast.Node) bool {
+			ident, ok := n.(*ast.Ident)
+			if ok && ident.Name == "TopicCatalogDelta" {
+				pos := fset.Position(ident.Pos())
+				t.Errorf("%s:%d references retired TopicCatalogDelta; catalog mutations must flow exclusively through search_outbox + TopicCatalogWakeup", relPath, pos.Line)
+			}
+			return true
+		})
+	})
 }
 

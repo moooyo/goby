@@ -563,12 +563,12 @@ func (b *PGBus) PublishTx(ctx context.Context, tx pgx.Tx, topic Topic, payload a
 }
 
 // Publish emits an event over the dual-channel PostgreSQL bus:
-//   - Durable topics (TopicRevocation, TopicCatalogDelta, TopicPlaystate) write
+//   - Durable topics (TopicRevocation, TopicPlaystate, TopicKeyRotation) write
 //     full JSON payloads of any size into cluster_events and send a tiny seq
 //     pointer envelope over pg_notify in the same transaction.
-//   - Ephemeral topics (TopicJobsWakeup, TopicLiveSession, TopicWorkerState,
-//     TopicSeekPreempt) send compact JSON directly over pg_notify with zero
-//     writes to cluster_events.
+//   - Ephemeral topics (TopicCatalogWakeup, TopicJobsWakeup, TopicLiveSession,
+//     TopicWorkerState, TopicSeekPreempt) send compact JSON directly over
+//     pg_notify with zero writes to cluster_events.
 func (b *PGBus) Publish(ctx context.Context, topic Topic, payload any) error {
 	raw, err := marshalPayload(payload)
 	if err != nil {

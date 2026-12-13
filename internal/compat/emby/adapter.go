@@ -147,7 +147,6 @@ type Adapter struct {
 	unsubRC         func()
 	unsubRevocation func()
 	unsubPlaystate  func()
-	unsubCatalog    func()
 }
 
 var _ compat.Adapter = (*Adapter)(nil)
@@ -321,17 +320,30 @@ func (a *Adapter) Start(_ context.Context) error {
 		}
 		a.pushUserDataChanged(st)
 	})
-	a.unsubCatalog = a.eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
-		if len(ev.Payload) == 0 {
-			return
-		}
-		var delta catalogDeltaBusMsg
-		if err := json.Unmarshal(ev.Payload, &delta); err != nil {
-			return
-		}
-		a.pushLibraryChanged(delta)
-	})
 	return nil
+}
+
+// NotifyCatalogProjected pushes post-projection LibraryChanged notifications to
+// authorized local Emby WebSocket clients strictly after the outbox projector
+// commits Tantivy and refreshes local caches.
+func (a *Adapter) NotifyCatalogProjected(batch catalog.CatalogProjectionBatch) {
+	if a == nil || batch.InitialCatchUp || batch.FullReset {
+		return
+	}
+	for _, lib := range batch.Libraries {
+		itemIDs := make([]int64, 0, len(lib.UpsertedItemIDs)+len(lib.DeletedItemIDs)+len(lib.InvalidatedItems))
+		itemIDs = append(itemIDs, lib.UpsertedItemIDs...)
+		itemIDs = append(itemIDs, lib.DeletedItemIDs...)
+		itemIDs = append(itemIDs, lib.InvalidatedItems...)
+		if lib.AssetOnly && len(itemIDs) == 0 {
+			continue
+		}
+		a.pushLibraryChanged(catalogDeltaBusMsg{
+			LibraryID: lib.LibraryID,
+			ItemIDs:   itemIDs,
+			Upserted:  len(lib.UpsertedItemIDs),
+		})
+	}
 }
 
 // Close detaches any event-bus subscriptions and closes open WebSocket connections.
@@ -340,11 +352,9 @@ func (a *Adapter) Close() error {
 	unsubRC := a.unsubRC
 	unsubRev := a.unsubRevocation
 	unsubPS := a.unsubPlaystate
-	unsubCat := a.unsubCatalog
 	a.unsubRC = nil
 	a.unsubRevocation = nil
 	a.unsubPlaystate = nil
-	a.unsubCatalog = nil
 	a.busMu.Unlock()
 	if unsubRC != nil {
 		unsubRC()
@@ -354,9 +364,6 @@ func (a *Adapter) Close() error {
 	}
 	if unsubPS != nil {
 		unsubPS()
-	}
-	if unsubCat != nil {
-		unsubCat()
 	}
 	a.closeAllWS()
 	return nil

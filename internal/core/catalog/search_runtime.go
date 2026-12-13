@@ -15,26 +15,31 @@ import (
 
 const defaultSearchStartTimeout = 15 * time.Second
 
-// SearchRuntimeConfig configures optional Tantivy full-text search wiring.
+// SearchRuntimeConfig configures the unified catalog outbox projector and
+// optional Tantivy full-text search engine wiring.
 type SearchRuntimeConfig struct {
-	NodeID      string
-	Backend     string
-	BinPath     string
-	IndexDir    string
-	BlobDir     string
-	SearchStore SearchStore
-	CatalogRepo Repository
-	EventBus    bus.Bus
-	Catalog     *Service
-	Logger      *slog.Logger
+	NodeID       string
+	Backend      string
+	BinPath      string
+	IndexDir     string
+	BlobDir      string
+	SearchStore  SearchStore
+	CatalogRepo  Repository
+	EventBus     bus.Bus
+	Catalog      *Service
+	OnProjection func(context.Context, CatalogProjectionBatch)
+	Logger       *slog.Logger
 }
 
-// SearchRuntime owns the optional Tantivy search client, outbox syncer, and
-// restart counter. A nil *SearchRuntime is safe to Start and Close as a no-op.
+// SearchRuntime owns the unified search_outbox projector, optional Tantivy
+// search client, and restart counter. A nil *SearchRuntime is safe to Start
+// and Close as a no-op.
 type SearchRuntime struct {
 	Client   *search.Client
 	Syncer   *SearchSyncer
 	Restarts *atomic.Int64
+	store    SearchStore
+	catalog  *Service
 	nodeID   string
 	logger   *slog.Logger
 }
@@ -55,9 +60,9 @@ func (e *restartCountingSearchEngine) SetOnRestart(fn func()) {
 	})
 }
 
-// NewSearchRuntime initializes the optional Tantivy search client and syncer
-// when Backend is "tantivy" and a SearchStore is available, and attaches the
-// client to cfg.Catalog.
+// NewSearchRuntime initializes the unified search_outbox projector whenever a
+// SearchStore is available, and additionally attaches the Tantivy search client
+// when Backend is "tantivy".
 func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 	logger := cfg.Logger
 	if logger == nil {
@@ -65,11 +70,9 @@ func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 	}
 	rt := &SearchRuntime{
 		Restarts: &atomic.Int64{},
+		catalog:  cfg.Catalog,
 		nodeID:   cfg.NodeID,
 		logger:   logger,
-	}
-	if !strings.EqualFold(strings.TrimSpace(cfg.Backend), "tantivy") {
-		return rt
 	}
 	searchStore := cfg.SearchStore
 	if searchStore == nil {
@@ -78,50 +81,93 @@ func NewSearchRuntime(cfg SearchRuntimeConfig) *SearchRuntime {
 	if searchStore == nil {
 		return rt
 	}
-	indexDir := strings.TrimSpace(cfg.IndexDir)
-	if indexDir == "" && strings.TrimSpace(cfg.BlobDir) != "" {
-		indexDir = filepath.Join(filepath.Dir(cfg.BlobDir), "search-index")
+	rt.store = searchStore
+
+	var engine SearchEngine
+	if strings.EqualFold(strings.TrimSpace(cfg.Backend), "tantivy") {
+		indexDir := strings.TrimSpace(cfg.IndexDir)
+		if indexDir == "" && strings.TrimSpace(cfg.BlobDir) != "" {
+			indexDir = filepath.Join(filepath.Dir(cfg.BlobDir), "search-index")
+		}
+		client := search.NewClient(search.Config{
+			BinPath:  cfg.BinPath,
+			IndexDir: indexDir,
+			OnRestart: func() {
+				rt.Restarts.Add(1)
+			},
+			Logger: logger,
+		})
+		if cfg.Catalog != nil {
+			cfg.Catalog.SetSearchEngine(client)
+		}
+		rt.Client = client
+		engine = &restartCountingSearchEngine{Client: client, restarts: rt.Restarts}
 	}
-	client := search.NewClient(search.Config{
-		BinPath:  cfg.BinPath,
-		IndexDir: indexDir,
-		OnRestart: func() {
-			rt.Restarts.Add(1)
-		},
-		Logger: logger,
-	})
-	syncer := NewSearchSyncer(
+
+	rt.Syncer = NewSearchSyncer(
 		searchStore,
-		&restartCountingSearchEngine{Client: client, restarts: rt.Restarts},
+		engine,
 		cfg.EventBus,
-		SearchSyncerConfig{Logger: logger},
+		SearchSyncerConfig{
+			OnProjection: cfg.OnProjection,
+			Logger:       logger,
+		},
 	)
-	if cfg.Catalog != nil {
-		cfg.Catalog.SetSearchEngine(client)
-	}
-	rt.Client = client
-	rt.Syncer = syncer
 	return rt
 }
 
-// Start launches the Tantivy search subprocess and starts the outbox syncer on
-// success, falling back gracefully to PostgreSQL search on startup failure.
+// HasProjector reports whether the unified PostgreSQL search_outbox projector
+// is active for this node.
+func (r *SearchRuntime) HasProjector() bool {
+	return r != nil && r.Syncer != nil
+}
+
+// SetOnProjection attaches the post-commit local cache & WebSocket projection
+// callback before Start.
+func (r *SearchRuntime) SetOnProjection(fn func(context.Context, CatalogProjectionBatch)) {
+	if r != nil && r.Syncer != nil {
+		r.Syncer.SetOnProjection(fn)
+	}
+}
+
+// CaptureInitialWatermark snapshots the safe MVCC search_outbox watermark
+// before the node loads its initial catalog snapshot (RefreshAll) so cache-only
+// projectors never miss concurrent mutations committed during startup.
+func (r *SearchRuntime) CaptureInitialWatermark(ctx context.Context) error {
+	if r == nil || r.Syncer == nil || r.store == nil {
+		return nil
+	}
+	wm, err := r.store.SafeSearchOutboxWatermark(ctx)
+	if err != nil {
+		return err
+	}
+	r.Syncer.SetInitialWatermark(wm)
+	return nil
+}
+
+// Start launches the optional Tantivy search subprocess and starts the unified
+// outbox projector. If Tantivy fails to start, the projector detaches the search
+// engine and continues driving local cache invalidation and WebSocket updates.
 func (r *SearchRuntime) Start(ctx context.Context) {
-	if r == nil || r.Client == nil {
+	if r == nil || r.Syncer == nil {
 		return
 	}
-	startCtx, cancel := context.WithTimeout(ctx, defaultSearchStartTimeout)
-	defer cancel()
-	if err := r.Client.Start(startCtx); err != nil {
-		r.logger.Warn("tantivy goby-search startup failed; falling back to PostgreSQL search",
-			"node_id", r.nodeID,
-			"err", err,
-		)
-		return
+	if r.Client != nil {
+		startCtx, cancel := context.WithTimeout(ctx, defaultSearchStartTimeout)
+		err := r.Client.Start(startCtx)
+		cancel()
+		if err != nil {
+			r.logger.Warn("tantivy goby-search startup failed; falling back to PostgreSQL search while keeping outbox projector active",
+				"node_id", r.nodeID,
+				"err", err,
+			)
+			if r.catalog != nil {
+				r.catalog.SetSearchEngine(nil)
+			}
+			r.Syncer.DetachEngine()
+		}
 	}
-	if r.Syncer != nil {
-		r.Syncer.Start(ctx)
-	}
+	r.Syncer.Start(ctx)
 }
 
 // Close stops the outbox syncer and terminates the Tantivy search subprocess.

@@ -182,7 +182,7 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 	}
 
 	// 3. Admin triggers library scan job -> jobs.Runner claims KindLibraryScan -> ingest.Scanner
-	//    probes the synthetic MP4 via POSIXBackend -> publishes TopicCatalogDelta -> CQRS shard refreshes!
+	//    probes the synthetic MP4 via POSIXBackend -> publishes TopicCatalogWakeup -> CQRS shard refreshes!
 	var scanResp adminapi.ScanLibraryResponse
 	doJSON(t, client, http.MethodPost, srv.URL+"/admin/v1/libraries/1/scan", adminLogin.AccessToken, map[string]any{
 		"force": false,

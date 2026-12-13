@@ -12,28 +12,46 @@ import (
 type Topic string
 
 const (
-	TopicRevocation   Topic = "goby_revocation"
-	TopicCatalogDelta Topic = "goby_catalog_delta"
-	TopicPlaystate    Topic = "goby_playstate"
-	TopicJobsWakeup   Topic = "goby_jobs_wakeup"
-	TopicLiveSession  Topic = "goby_live_session"
-	TopicWorkerState  Topic = "goby_worker_state"
-	TopicSeekPreempt  Topic = "seek.preempt"
-	TopicKeyRotation  Topic = "security.key_rotation"
-	TopicEpochReset   Topic = "goby_epoch_reset"
+	TopicRevocation    Topic = "goby_revocation"
+	TopicCatalogWakeup Topic = "goby_catalog_wakeup"
+	TopicPlaystate     Topic = "goby_playstate"
+	TopicJobsWakeup    Topic = "goby_jobs_wakeup"
+	TopicLiveSession   Topic = "goby_live_session"
+	TopicWorkerState   Topic = "goby_worker_state"
+	TopicSeekPreempt   Topic = "seek.preempt"
+	TopicKeyRotation   Topic = "security.key_rotation"
+	TopicEpochReset    Topic = "goby_epoch_reset"
 )
 
 // IsDurableTopic reports whether t carries durable cluster state that must be
 // persisted in cluster_events for reconnect catch-up and gap recovery.
-// Ephemeral signaling topics (job wakeups, live sessions, worker heartbeats,
-// seek preemption) use pure pg_notify with zero outbox writes.
+// Catalog mutations are persisted transactionally in search_outbox instead and
+// signal peers via the ephemeral TopicCatalogWakeup channel.
+// Ephemeral signaling topics (catalog wakeups, job wakeups, live sessions,
+// worker heartbeats, seek preemption) use pure pg_notify / NATS Core with zero
+// cluster_events writes.
 func IsDurableTopic(t Topic) bool {
 	switch t {
-	case TopicRevocation, TopicCatalogDelta, TopicPlaystate, TopicKeyRotation:
+	case TopicRevocation, TopicPlaystate, TopicKeyRotation:
 		return true
 	default:
 		return false
 	}
+}
+
+// PublishCatalogWakeup emits an ephemeral TopicCatalogWakeup signal on non-PG
+// buses (NATSBus / MemoryBus) after a catalog or asset mutation. On PGBus it is
+// a no-op because PostgreSQL transactional outbox writers already emit
+// pg_notify('goby_bus', '{"topic":"goby_catalog_wakeup"}') atomically inside
+// the mutating transaction.
+func PublishCatalogWakeup(ctx context.Context, b Bus, hint any) error {
+	if b == nil {
+		return nil
+	}
+	if _, isPG := b.(*PGBus); isPG {
+		return nil
+	}
+	return b.Publish(ctx, TopicCatalogWakeup, hint)
 }
 
 // EpochResetPayload is emitted locally on TopicEpochReset whenever a node

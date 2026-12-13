@@ -448,23 +448,16 @@ func (r *PGRepository) MergeItems(ctx context.Context, targetItemID int64, sourc
 	if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, countDeltas); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: apply library_item_counts on merge: %w", err)
 	}
-	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, target.libraryID, upsertItemIDs); err != nil {
+	if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+		Op:              pg.SearchOutboxUpsert,
+		LibraryID:       target.libraryID,
+		ItemIDs:         upsertItemIDs,
+		AffectedUserIDs: affectedUserIDs,
+	}); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: record search outbox upsert on merge: %w", err)
 	}
 	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxDelete, target.libraryID, dedupSources); err != nil {
 		return MergeResult{}, nil, fmt.Errorf("catalog: record search outbox delete on merge: %w", err)
-	}
-	if txBus := r.getTxEventBus(); txBus != nil {
-		involved := make([]int64, 0, len(dedupSources)+1)
-		involved = append(involved, targetItemID)
-		involved = append(involved, dedupSources...)
-		if _, err := pg.PublishOrDeferCatalogDeltaTx(ctx, tx, txBus, map[string]any{
-			"library_id":        target.libraryID,
-			"item_ids":          involved,
-			"affected_user_ids": affectedUserIDs,
-		}); err != nil {
-			return MergeResult{}, nil, fmt.Errorf("catalog: publish merge delta tx: %w", err)
-		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -706,17 +699,13 @@ func (r *PGRepository) SplitVersion(ctx context.Context, sourceItemID int64, ver
 	}); err != nil {
 		return SplitResult{}, fmt.Errorf("catalog: apply library_item_counts on split: %w", err)
 	}
-	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, libraryID, []int64{sourceItemID, newItemID}); err != nil {
+	if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+		Op:              pg.SearchOutboxUpsert,
+		LibraryID:       libraryID,
+		ItemIDs:         []int64{sourceItemID, newItemID},
+		AffectedUserIDs: affectedUserIDs,
+	}); err != nil {
 		return SplitResult{}, fmt.Errorf("catalog: record search outbox on split: %w", err)
-	}
-	if txBus := r.getTxEventBus(); txBus != nil {
-		if _, err := pg.PublishOrDeferCatalogDeltaTx(ctx, tx, txBus, map[string]any{
-			"library_id":        libraryID,
-			"item_ids":          []int64{sourceItemID, newItemID},
-			"affected_user_ids": affectedUserIDs,
-		}); err != nil {
-			return SplitResult{}, fmt.Errorf("catalog: publish split delta tx: %w", err)
-		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -930,7 +919,7 @@ func (r *PGRepository) FindItemsByExternalID(ctx context.Context, libraryID int6
 }
 
 // MergeItems executes a transactional lossless merge, evicts affected item details
-// and user playstate caches, refreshes the library CQRS shard, and publishes TopicCatalogDelta.
+// and user playstate caches, refreshes the library CQRS shard, and publishes search_outbox + TopicCatalogWakeup.
 func (s *Service) MergeItems(ctx context.Context, targetItemID int64, sourceItemIDs []int64) (MergeResult, error) {
 	igRepo, ok := s.repo.(IdentityGraphRepository)
 	if !ok {
@@ -954,20 +943,17 @@ func (s *Service) MergeItems(ctx context.Context, targetItemID int64, sourceItem
 	if res.LibraryID > 0 {
 		_ = s.RefreshLibrary(ctx, res.LibraryID)
 	}
-	if s.eventBus != nil {
-		if txRepo, ok := s.repo.(txCatalogDeltaRepo); !ok || !txRepo.PublishesCatalogDeltaInTx() {
-			_ = s.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-				"library_id":        res.LibraryID,
-				"item_ids":          involved,
-				"affected_user_ids": affectedUsers,
-			})
-		}
-	}
+	_ = bus.PublishCatalogWakeup(ctx, s.eventBus, map[string]any{
+		"library_id":        res.LibraryID,
+		"item_ids":          involved,
+		"affected_user_ids": affectedUsers,
+		"immediate":         true,
+	})
 	return res, nil
 }
 
 // SplitVersion executes a transactional lossless version split, evicts affected
-// caches, refreshes the library CQRS shard, and publishes TopicCatalogDelta.
+// caches, refreshes the library CQRS shard, and signals non-PG peers.
 func (s *Service) SplitVersion(ctx context.Context, sourceItemID int64, versionID int64, newTitle string) (SplitResult, error) {
 	igRepo, ok := s.repo.(IdentityGraphRepository)
 	if !ok {
@@ -988,15 +974,12 @@ func (s *Service) SplitVersion(ctx context.Context, sourceItemID int64, versionI
 	if res.LibraryID > 0 {
 		_ = s.RefreshLibrary(ctx, res.LibraryID)
 	}
-	if s.eventBus != nil {
-		if txRepo, ok := s.repo.(txCatalogDeltaRepo); !ok || !txRepo.PublishesCatalogDeltaInTx() {
-			_ = s.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-				"library_id":        res.LibraryID,
-				"item_ids":          []int64{res.SourceItemID, res.NewItemID},
-				"affected_user_ids": res.AffectedUserIDs,
-			})
-		}
-	}
+	_ = bus.PublishCatalogWakeup(ctx, s.eventBus, map[string]any{
+		"library_id":        res.LibraryID,
+		"item_ids":          []int64{res.SourceItemID, res.NewItemID},
+		"affected_user_ids": res.AffectedUserIDs,
+		"immediate":         true,
+	})
 	return res, nil
 }
 

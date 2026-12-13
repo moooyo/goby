@@ -195,6 +195,9 @@ func (n *Node) Start(ctx context.Context) error {
 		return fmt.Errorf("goby-next: warm revocations: %w", err)
 	}
 	n.identity.StartPruneLoop(ctx, 0)
+	if err := n.searchRuntime.CaptureInitialWatermark(ctx); err != nil {
+		return fmt.Errorf("goby-next: capture catalog outbox watermark: %w", err)
+	}
 	if err := n.catalog.RefreshAll(ctx); err != nil {
 		return fmt.Errorf("goby-next: initial catalog refresh: %w", err)
 	}

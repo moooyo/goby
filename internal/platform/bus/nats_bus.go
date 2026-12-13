@@ -49,13 +49,13 @@ type NATSConfig struct {
 
 // NATSBus implements StateStream over NATS 2.x using the official nats.go and
 // jetstream SDKs:
-//   - Durable state topics (TopicRevocation, TopicCatalogDelta, TopicPlaystate)
+//   - Durable state topics (TopicRevocation, TopicPlaystate, TopicKeyRotation)
 //     publish with JetStream publish-acks to goby.state.<topic> on the configured
 //     stream (default GOBY_STATE) and consume via a JetStream OrderedConsumer
 //     supporting CurrentWatermark + StartFrom(W0) and gap/reset TopicEpochReset.
-//   - Ephemeral signaling topics (TopicJobsWakeup, TopicLiveSession,
-//     TopicWorkerState, TopicSeekPreempt) use pure NATS Core goby.signal.<topic>
-//     with zero JetStream persistence overhead.
+//   - Ephemeral signaling topics (TopicCatalogWakeup, TopicJobsWakeup,
+//     TopicLiveSession, TopicWorkerState, TopicSeekPreempt) use pure NATS Core
+//     goby.signal.<topic> with zero JetStream persistence overhead.
 type NATSBus struct {
 	cfg     NATSConfig
 	nc      *nats.Conn
@@ -586,7 +586,7 @@ func (b *NATSBus) enqueueDurableEvent(ev Event) {
 	select {
 	case b.dispatchCh <- ev:
 	default:
-		// Never silently lose durable state (e.g. TopicRevocation / TopicCatalogDelta):
+		// Never silently lose durable state (e.g. TopicRevocation / TopicPlaystate):
 		// latch an overflow watermark so dispatchLoop emits TopicEpochReset as soon
 		// as queue headroom returns and subscribers reconcile from PostgreSQL.
 		b.recordDispatchOverflow(ev.Seq)

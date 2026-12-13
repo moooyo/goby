@@ -778,10 +778,10 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	defer func() { _ = eventBus.Close() }()
 	prober := &spyProber{}
 
-	// Subscribe to bus.TopicCatalogDelta to verify delta notifications.
+	// Subscribe to bus.TopicCatalogWakeup to verify delta notifications.
 	var deltaMu sync.Mutex
 	var deltaEvents []CatalogDeltaEvent
-	unsub := eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+	unsub := eventBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
 		var d CatalogDeltaEvent
 		if err := json.Unmarshal(ev.Payload, &d); err == nil {
 			deltaMu.Lock()
@@ -926,13 +926,13 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 		t.Fatalf("claimed jobs: metadata_import=%d subtitle_extract=%d build_media_index=%d, want 6, 1, and 6", metaJobs, subJobs, idxJobs)
 	}
 
-	// Verify TopicCatalogDelta published for both libraries.
+	// Verify TopicCatalogWakeup published for both libraries.
 	deltaMu.Lock()
 	coldDeltaCount := len(deltaEvents)
 	deltaEvents = nil
 	deltaMu.Unlock()
 	if coldDeltaCount != 2 {
-		t.Fatalf("cold TopicCatalogDelta events = %d, want 2", coldDeltaCount)
+		t.Fatalf("cold TopicCatalogWakeup events = %d, want 2", coldDeltaCount)
 	}
 
 	// --- 2. Warm no-change rescan ---
@@ -951,7 +951,7 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	warmDeltaCount := len(deltaEvents)
 	deltaMu.Unlock()
 	if warmDeltaCount != 0 {
-		t.Fatalf("expected 0 TopicCatalogDelta events on no-change warm rescan, got %d", warmDeltaCount)
+		t.Fatalf("expected 0 TopicCatalogWakeup events on no-change warm rescan, got %d", warmDeltaCount)
 	}
 
 	// --- 3. Incremental delta rescan (1 new, 1 modified, 1 deleted) ---
@@ -994,7 +994,7 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 		t.Fatalf("modified asset = %+v, want MediaRevision=2 ProbeSource=%q", a, probe.SourcePending)
 	}
 
-	// Verify TopicCatalogDelta published with exact delta counts.
+	// Verify TopicCatalogWakeup published with exact delta counts.
 	deltaMu.Lock()
 	defer deltaMu.Unlock()
 	if len(deltaEvents) != 1 || deltaEvents[0].LibraryID != 1 || deltaEvents[0].Upserted != 2 || deltaEvents[0].MarkedMissing != 1 {
@@ -1329,7 +1329,7 @@ func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
 
 	var deltaMu sync.Mutex
 	var deltaEvents []CatalogDeltaEvent
-	unsub := eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+	unsub := eventBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
 		var d CatalogDeltaEvent
 		if err := json.Unmarshal(ev.Payload, &d); err == nil {
 			deltaMu.Lock()
@@ -1489,7 +1489,7 @@ func TestScannerCatalogDeltaEventIncludesItemIDsForSmallScans(t *testing.T) {
 
 	var deltaMu sync.Mutex
 	var deltaEvents []CatalogDeltaEvent
-	unsub := eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+	unsub := eventBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
 		var d CatalogDeltaEvent
 		if err := json.Unmarshal(ev.Payload, &d); err == nil {
 			deltaMu.Lock()

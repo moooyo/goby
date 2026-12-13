@@ -157,7 +157,7 @@ func TestPGBusDispatchDedup(t *testing.T) {
 	// Concurrent overlapping sequences must deliver every sequence exactly once.
 	var concMu sync.Mutex
 	seen := make(map[int64]int)
-	b.Subscribe(TopicCatalogDelta, func(_ context.Context, ev Event) {
+	b.Subscribe(TopicPlaystate, func(_ context.Context, ev Event) {
 		concMu.Lock()
 		seen[ev.Seq]++
 		concMu.Unlock()
@@ -172,7 +172,7 @@ func TestPGBusDispatchDedup(t *testing.T) {
 				for seq := int64(7); seq <= 50; seq++ {
 					_ = b.dispatchDedup(ctx, Event{
 						Seq:       seq,
-						Topic:     TopicCatalogDelta,
+						Topic:     TopicPlaystate,
 						NodeID:    "node-remote",
 						Timestamp: ts,
 					})
@@ -182,7 +182,7 @@ func TestPGBusDispatchDedup(t *testing.T) {
 				for seq := int64(50); seq >= 7; seq-- {
 					_ = b.dispatchDedup(ctx, Event{
 						Seq:       seq,
-						Topic:     TopicCatalogDelta,
+						Topic:     TopicPlaystate,
 						NodeID:    "node-remote",
 						Timestamp: ts,
 					})
@@ -388,7 +388,7 @@ func TestSeqTrackerMaxWindowBoundsMemory(t *testing.T) {
 func TestValidatePGEventSizeAccountsForSeqAndTimestamp(t *testing.T) {
 	// Construct an event that fits without Seq, but exceeds maxPGPayload once a max int64 Seq is added.
 	baseEv := Event{
-		Topic:     TopicCatalogDelta,
+		Topic:     TopicPlaystate,
 		NodeID:    "node-1",
 		Timestamp: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
 	}
@@ -415,7 +415,7 @@ func TestValidatePGEventSizeAccountsForSeqAndTimestamp(t *testing.T) {
 
 	// A comfortably smaller payload passes.
 	smallEv := Event{
-		Topic:     TopicCatalogDelta,
+		Topic:     TopicPlaystate,
 		NodeID:    "node-1",
 		Timestamp: baseEv.Timestamp,
 		Payload:   json.RawMessage(`{"library_id":1}`),
@@ -442,13 +442,13 @@ func TestIsUndefinedTableErr(t *testing.T) {
 }
 
 func TestIsDurableTopicClassification(t *testing.T) {
-	durable := []Topic{TopicRevocation, TopicCatalogDelta, TopicPlaystate}
+	durable := []Topic{TopicRevocation, TopicPlaystate, TopicKeyRotation}
 	for _, topic := range durable {
 		if !IsDurableTopic(topic) {
 			t.Errorf("IsDurableTopic(%q) = false, want true", topic)
 		}
 	}
-	ephemeral := []Topic{TopicJobsWakeup, TopicLiveSession, TopicWorkerState, TopicSeekPreempt, TopicEpochReset, Topic("custom_signal")}
+	ephemeral := []Topic{TopicCatalogWakeup, TopicJobsWakeup, TopicLiveSession, TopicWorkerState, TopicSeekPreempt, TopicEpochReset, Topic("custom_signal")}
 	for _, topic := range ephemeral {
 		if IsDurableTopic(topic) {
 			t.Errorf("IsDurableTopic(%q) = true, want false", topic)
@@ -519,7 +519,7 @@ func TestPGBusDualChannelLargeDurableAndEphemeralPublish(t *testing.T) {
 		t.Fatalf("test setup error: payload only %d bytes, want >10KB", len(rawCheck))
 	}
 
-	if err := b.Publish(ctx, TopicCatalogDelta, largePayload); err != nil {
+	if err := b.Publish(ctx, TopicPlaystate, largePayload); err != nil {
 		t.Fatalf("Publish(>10KB durable topic) failed: %v", err)
 	}
 	if outboxInserts.Load() != 1 {
@@ -535,14 +535,14 @@ func TestPGBusDualChannelLargeDurableAndEphemeralPublish(t *testing.T) {
 	if err := json.Unmarshal([]byte(notifiedPayloads[0]), &ref); err != nil {
 		t.Fatalf("unmarshal ref pointer: %v", err)
 	}
-	if !ref.Ref || ref.Seq != 1 || ref.Topic != TopicCatalogDelta || ref.NodeID != "node-a" {
+	if !ref.Ref || ref.Seq != 1 || ref.Topic != TopicPlaystate || ref.NodeID != "node-a" {
 		t.Fatalf("unexpected ref pointer: %+v", ref)
 	}
 
 	// Receiver resolves ref:true pointer from cluster_events and dispatches full >10KB payload.
 	var gotCatalog Event
 	var gotCatalogCount atomic.Int32
-	b.Subscribe(TopicCatalogDelta, func(_ context.Context, ev Event) {
+	b.Subscribe(TopicPlaystate, func(_ context.Context, ev Event) {
 		gotCatalogCount.Add(1)
 		gotCatalog = ev
 	})
@@ -634,8 +634,8 @@ func TestPGBusEpochResetOnWindowOverflowAndPurgedGap(t *testing.T) {
 		fetchCatchUpFn: func(_ context.Context, afterSeq int64) ([]Event, error) {
 			if afterSeq < 1001 {
 				return []Event{
-					{Seq: 1001, Topic: TopicCatalogDelta, NodeID: "node-b", Timestamp: now, Payload: json.RawMessage(`{"library_id":1}`)},
-					{Seq: 1002, Topic: TopicCatalogDelta, NodeID: "node-b", Timestamp: now, Payload: json.RawMessage(`{"library_id":2}`)},
+					{Seq: 1001, Topic: TopicPlaystate, NodeID: "node-b", Timestamp: now, Payload: json.RawMessage(`{"library_id":1}`)},
+					{Seq: 1002, Topic: TopicPlaystate, NodeID: "node-b", Timestamp: now, Payload: json.RawMessage(`{"library_id":2}`)},
 				}, nil
 			}
 			return nil, nil
@@ -651,7 +651,7 @@ func TestPGBusEpochResetOnWindowOverflowAndPurgedGap(t *testing.T) {
 		purgeResets = append(purgeResets, p)
 	})
 	var replayed []int64
-	bPurged.Subscribe(TopicCatalogDelta, func(_ context.Context, ev Event) {
+	bPurged.Subscribe(TopicPlaystate, func(_ context.Context, ev Event) {
 		replayed = append(replayed, ev.Seq)
 	})
 
@@ -788,7 +788,7 @@ func runBusContractSuite(t *testing.T, h busParityHarness) {
 	ctx := context.Background()
 
 	// 1. Durable state topics deliver faithfully.
-	durableTopics := []Topic{TopicRevocation, TopicCatalogDelta, TopicPlaystate}
+	durableTopics := []Topic{TopicRevocation, TopicPlaystate, TopicKeyRotation}
 	durableCh := make(chan Event, len(durableTopics)*2)
 	var unsubs []func()
 	for _, topic := range durableTopics {
@@ -800,8 +800,8 @@ func runBusContractSuite(t *testing.T, h busParityHarness) {
 	if err := h.emitDurable(ctx, TopicRevocation, map[string]any{"scope": "session", "target_id": 77}); err != nil {
 		t.Fatalf("[%s] emitDurable(TopicRevocation): %v", h.name, err)
 	}
-	if err := h.emitDurable(ctx, TopicCatalogDelta, map[string]any{"library_id": 3, "item_id": 101}); err != nil {
-		t.Fatalf("[%s] emitDurable(TopicCatalogDelta): %v", h.name, err)
+	if err := h.emitDurable(ctx, TopicKeyRotation, map[string]any{"active_epoch": 2}); err != nil {
+		t.Fatalf("[%s] emitDurable(TopicKeyRotation): %v", h.name, err)
 	}
 	if err := h.emitDurable(ctx, TopicPlaystate, map[string]any{"UserID": 5, "ItemID": 101, "Watched": true}); err != nil {
 		t.Fatalf("[%s] emitDurable(TopicPlaystate): %v", h.name, err)
@@ -822,7 +822,7 @@ func runBusContractSuite(t *testing.T, h busParityHarness) {
 	}
 
 	// 2. Ephemeral signaling topics deliver with Seq==0 and zero durable persistence writes.
-	ephemeralTopics := []Topic{TopicJobsWakeup, TopicLiveSession, TopicWorkerState, TopicSeekPreempt}
+	ephemeralTopics := []Topic{TopicCatalogWakeup, TopicJobsWakeup, TopicLiveSession, TopicWorkerState, TopicSeekPreempt}
 	ephCh := make(chan Event, len(ephemeralTopics)*2)
 	for _, topic := range ephemeralTopics {
 		unsubs = append(unsubs, h.bus.Subscribe(topic, func(_ context.Context, ev Event) {
@@ -1024,7 +1024,7 @@ func TestPGBusCoalescedBatchedNotifyFetch(t *testing.T) {
 		}
 		outbox[seq] = Event{
 			Seq:       seq,
-			Topic:     TopicCatalogDelta,
+			Topic:     TopicPlaystate,
 			NodeID:    "node-writer",
 			Timestamp: now,
 			Payload:   json.RawMessage(fmt.Sprintf(`{"seq":%d}`, seq)),
@@ -1079,7 +1079,7 @@ func TestPGBusCoalescedBatchedNotifyFetch(t *testing.T) {
 		recvMu   sync.Mutex
 		received = make(map[int64]int)
 	)
-	b.Subscribe(TopicCatalogDelta, func(_ context.Context, ev Event) {
+	b.Subscribe(TopicPlaystate, func(_ context.Context, ev Event) {
 		recvMu.Lock()
 		received[ev.Seq]++
 		recvMu.Unlock()
@@ -1099,7 +1099,7 @@ func TestPGBusCoalescedBatchedNotifyFetch(t *testing.T) {
 		}
 		raw, err := json.Marshal(pgNotifyRef{
 			Seq:    seq,
-			Topic:  TopicCatalogDelta,
+			Topic:  TopicPlaystate,
 			NodeID: "node-writer",
 			Ref:    true,
 		})
@@ -1137,13 +1137,13 @@ func TestPGBusCoalescedBatchedNotifyFetch(t *testing.T) {
 	mu.Lock()
 	outbox[25] = Event{
 		Seq:       25,
-		Topic:     TopicCatalogDelta,
+		Topic:     TopicPlaystate,
 		NodeID:    "node-writer",
 		Timestamp: now,
 		Payload:   json.RawMessage(`{"seq":25}`),
 	}
 	mu.Unlock()
-	raw25, _ := json.Marshal(pgNotifyRef{Seq: 25, Topic: TopicCatalogDelta, NodeID: "node-writer", Ref: true})
+	raw25, _ := json.Marshal(pgNotifyRef{Seq: 25, Topic: TopicPlaystate, NodeID: "node-writer", Ref: true})
 	if err := b.handleNotificationPayload(runCtx, string(raw25)); err != nil {
 		t.Fatalf("handleNotificationPayload(25): %v", err)
 	}

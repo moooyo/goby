@@ -369,10 +369,7 @@ func (s *Service) loadOrEmpty(ctx context.Context, itemID int64) (StoredMetadata
 }
 
 func (s *Service) publishDelta(ctx context.Context, stored StoredMetadata, reason string) {
-	if s.bus == nil {
-		return
-	}
-	_ = s.bus.Publish(ctx, bus.TopicCatalogDelta, CatalogDeltaEvent{
+	_ = bus.PublishCatalogWakeup(ctx, s.bus, CatalogDeltaEvent{
 		LibraryID: stored.LibraryID,
 		ItemID:    stored.ItemID,
 		Reason:    reason,

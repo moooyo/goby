@@ -314,7 +314,7 @@ func RegisterAll(deps Deps) {
 			if itemID > 0 {
 				ev["item_id"] = itemID
 			}
-			_ = deps.EventBus.Publish(ctx, bus.TopicCatalogDelta, ev)
+			_ = bus.PublishCatalogWakeup(ctx, deps.EventBus, ev)
 		}
 		return nil
 	})

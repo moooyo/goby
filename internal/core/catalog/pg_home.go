@@ -155,6 +155,7 @@ func (r *PGRepository) QueryHomeFallback(
 			SELECT txid, seq
 			FROM search_outbox
 			WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
+			  AND op <> 5
 			ORDER BY txid DESC, seq DESC
 			LIMIT 1
 		)
@@ -165,6 +166,7 @@ func (r *PGRepository) QueryHomeFallback(
 				SELECT 1
 				FROM search_outbox
 				WHERE txid >= pg_snapshot_xmin(pg_current_snapshot())
+				  AND op <> 5
 				LIMIT 1
 			) AS has_unsettled,
 			uis.item_id,
@@ -180,6 +182,7 @@ func (r *PGRepository) QueryHomeFallback(
 			SELECT txid, seq
 			FROM search_outbox
 			WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
+			  AND op <> 5
 			ORDER BY txid DESC, seq DESC
 			LIMIT 1
 		)
@@ -190,6 +193,7 @@ func (r *PGRepository) QueryHomeFallback(
 				SELECT 1
 				FROM search_outbox
 				WHERE txid >= pg_snapshot_xmin(pg_current_snapshot())
+				  AND op <> 5
 				LIMIT 1
 			),
 			COALESCE((SELECT SUM(item_count) FROM library_item_counts WHERE library_id = ANY($1::bigint[]) AND kind = 'series'), 0)::int`

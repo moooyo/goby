@@ -7,14 +7,12 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 )
 
@@ -23,9 +21,6 @@ import (
 // catalog_orderings).
 type PGRepository struct {
 	pool *pgxpool.Pool
-
-	eventBusMu sync.RWMutex
-	eventBus   bus.Bus
 }
 
 var (
@@ -36,40 +31,6 @@ var (
 // NewPGRepository creates a PostgreSQL-backed metadata Repository.
 func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
-}
-
-// SetEventBus attaches a cluster event bus to PGRepository. When b implements
-// pg.TxEventPublisher (*bus.PGBus), metadata updates publish TopicCatalogDelta
-// atomically inside the same PostgreSQL transaction.
-func (r *PGRepository) SetEventBus(b bus.Bus) {
-	if r == nil {
-		return
-	}
-	r.eventBusMu.Lock()
-	r.eventBus = b
-	r.eventBusMu.Unlock()
-}
-
-// PublishesCatalogDeltaInTx reports whether PGRepository publishes
-// TopicCatalogDelta atomically inside PostgreSQL transactions.
-func (r *PGRepository) PublishesCatalogDeltaInTx() bool {
-	return r.getTxEventBus() != nil
-}
-
-func (r *PGRepository) getTxEventBus() bus.Bus {
-	if r == nil {
-		return nil
-	}
-	r.eventBusMu.RLock()
-	b := r.eventBus
-	r.eventBusMu.RUnlock()
-	if b == nil {
-		return nil
-	}
-	if _, ok := b.(pg.TxEventPublisher); ok {
-		return b
-	}
-	return nil
 }
 
 func (r *PGRepository) ensurePool() error {
@@ -296,17 +257,6 @@ func (r *PGRepository) updateWithDeltaReason(
 	stored, err := saveTx(ctx, tx, itemID, doc, lockedFields)
 	if err != nil {
 		return StoredMetadata{}, err
-	}
-	if reason != "" {
-		if txBus := r.getTxEventBus(); txBus != nil {
-			if _, err := pg.PublishOrDeferCatalogDeltaTx(ctx, tx, txBus, CatalogDeltaEvent{
-				LibraryID: stored.LibraryID,
-				ItemID:    stored.ItemID,
-				Reason:    reason,
-			}); err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: publish delta tx: %w", err)
-			}
-		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return StoredMetadata{}, fmt.Errorf("metadata: commit update tx: %w", err)

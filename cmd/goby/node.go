@@ -676,17 +676,28 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		catalogSvc.SetOnDemandProber(pipelines.Analyzer.OnDemandProbeItem)
 	}
 
-	unsubSync := media.SubscribeCatalogSync(media.CatalogSyncConfig{
+	syncCfg := media.CatalogSyncConfig{
 		NodeID:        cfg.NodeID,
 		EventBus:      eventBus,
 		Catalog:       catalogSvc,
 		AssetResolver: deps.AssetResolver,
-		EpochResets:   &n.busEpochResets,
+		OutboxDriven:  searchRuntime.HasProjector(),
+		OnProjected: func(batch catalog.CatalogProjectionBatch) {
+			apiV1Handler.NotifyCatalogProjected(batch)
+			if embyAdapter != nil {
+				embyAdapter.NotifyCatalogProjected(batch)
+			}
+		},
+		EpochResets: &n.busEpochResets,
 		OnEpochReset: func(evCtx context.Context) error {
 			return keyManager.SyncFromStore(evCtx, true)
 		},
 		Logger: logger,
+	}
+	searchRuntime.SetOnProjection(func(projCtx context.Context, batch catalog.CatalogProjectionBatch) {
+		media.ApplyCatalogProjection(projCtx, syncCfg, batch)
 	})
+	unsubSync := media.SubscribeCatalogSync(syncCfg)
 	unsubKeyRotation := keyManager.SubscribeKeyRotation()
 	n.unsubCatalog = func() {
 		unsubSync()

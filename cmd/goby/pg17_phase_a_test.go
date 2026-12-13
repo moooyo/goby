@@ -10,8 +10,11 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 // TestPG17PhaseAStopBleedingInvariants verifies all RFC v4.0 Phase A PostgreSQL 17
@@ -220,5 +223,185 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 	}
 	if updated.UIPrefs["sub_lang"] != "zh" {
 		t.Fatalf("updated ui_prefs = %+v, want sub_lang=zh", updated.UIPrefs)
+	}
+}
+
+// TestPG17UnifiedCatalogOutboxProjectorE2E verifies the unified single-stream
+// catalog outbox projector end-to-end against a real PostgreSQL 17 instance:
+//  1. Catalog/library/ingest/media-index/curator writes emit ZERO cluster_events rows.
+//  2. Transactional pg_notify('goby_bus', '{"topic":"goby_catalog_wakeup"}') wakes
+//     a peer node's outbox projector (even with SearchBackend="pg" / no Tantivy).
+//  3. Op=5 (SetMediaIndexBlob + UpsertManualMarker) surgically invalidates the
+//     peer's PGAssetResolver and DetailCache via search_outbox.
+func TestPG17UnifiedCatalogOutboxProjectorE2E(t *testing.T) {
+	dbURL := requirePG17TestURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	resetPool := resetCleanRoomDB(t, ctx, dbURL)
+	resetPool.Close()
+
+	pools, err := pg.Open(ctx, pg.Config{DatabaseURL: dbURL})
+	if err != nil {
+		t.Fatalf("pg.Open: %v", err)
+	}
+	defer pools.Close()
+	if err := pg.Migrate(ctx, pools.DirectPool()); err != nil {
+		t.Fatalf("pg.Migrate: %v", err)
+	}
+
+	fg := pools.Foreground
+	catRepo := catalog.NewPGRepository(fg)
+	ingestRepo := ingest.NewPGRepository(fg)
+	indexStore := media.NewPGMediaIndexStore(fg)
+
+	mediaDir := t.TempDir()
+	storageCache := storage.NewConfinedCache(mediaDir)
+	defer storageCache.Close()
+
+	// Peer node B listens via PGBus and runs the unified outbox projector (no Tantivy).
+	busB, err := bus.NewPGBus(ctx, pools.DirectPool(), "peer-node-b")
+	if err != nil {
+		t.Fatalf("NewPGBus B: %v", err)
+	}
+	defer func() { _ = busB.Close() }()
+
+	assetResolverB := media.NewPGAssetResolver(fg, storageCache)
+	catSvcB := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+
+	projectedCh := make(chan catalog.CatalogProjectionBatch, 16)
+	syncCfgB := media.CatalogSyncConfig{
+		NodeID:        "peer-node-b",
+		EventBus:      busB,
+		Catalog:       catSvcB,
+		AssetResolver: assetResolverB,
+		OutboxDriven:  true,
+		OnProjected: func(b catalog.CatalogProjectionBatch) {
+			select {
+			case projectedCh <- b:
+			default:
+			}
+		},
+	}
+
+	rtB := catalog.NewSearchRuntime(catalog.SearchRuntimeConfig{
+		NodeID:      "peer-node-b",
+		Backend:     "pg",
+		SearchStore: catRepo,
+		CatalogRepo: catRepo,
+		EventBus:    busB,
+		Catalog:     catSvcB,
+		OnProjection: func(pCtx context.Context, b catalog.CatalogProjectionBatch) {
+			media.ApplyCatalogProjection(pCtx, syncCfgB, b)
+		},
+	})
+	if !rtB.HasProjector() {
+		t.Fatal("expected SearchRuntime to create unified outbox projector even with Backend=pg")
+	}
+	if err := rtB.CaptureInitialWatermark(ctx); err != nil {
+		t.Fatalf("CaptureInitialWatermark: %v", err)
+	}
+	rtB.Start(ctx)
+	defer func() { _ = rtB.Close(context.Background()) }()
+
+	// Give PGBus LISTEN + projector initial catch-up a brief moment to settle.
+	time.Sleep(150 * time.Millisecond)
+
+	// 1. Create a library and ingest a movie on "node A" (direct PG repository writes).
+	libRec, err := catRepo.CreateLibraryRecord(ctx, "Movies Unified", "movie", "file://"+mediaDir)
+	if err != nil {
+		t.Fatalf("CreateLibraryRecord: %v", err)
+	}
+	recs, err := ingestRepo.UpsertBatch(ctx, libRec.ID, ingest.IngestBatch{
+		Assets: []ingest.ScannedAsset{
+			{
+				RelPath:  "Arrival (2016).mp4",
+				FileSize: 2048,
+				MtimeNS:  1000,
+				Parsed: ingest.ParsedMedia{
+					Kind:         ingest.ItemKindMovie,
+					CanonicalKey: "movie:arrival-2016",
+					Title:        "Arrival",
+					ReleaseYear:  2016,
+				},
+			},
+		},
+	})
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("UpsertBatch: recs=%+v err=%v", recs, err)
+	}
+	assetID := recs[0].AssetID
+	itemID := recs[0].ItemID
+
+	// Wait for peer B's projector to receive the live projection from pg_notify.
+	waitProj := func(desc string, match func(catalog.CatalogProjectionBatch) bool) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case b := <-projectedCh:
+				if match(b) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for peer B projection: %s", desc)
+			}
+		}
+	}
+	waitProj("ingest upsert", func(b catalog.CatalogProjectionBatch) bool {
+		for _, lib := range b.Libraries {
+			if lib.LibraryID == libRec.ID && slices.Contains(lib.UpsertedItemIDs, itemID) {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 2. Warm peer B's PGAssetResolver cache (index_blob_key is initially empty).
+	metaBefore, _, err := assetResolverB.ResolveAsset(ctx, assetID)
+	if err != nil {
+		t.Fatalf("ResolveAsset before: %v", err)
+	}
+	if metaBefore.IndexBlobKey != "" {
+		t.Fatalf("expected empty initial IndexBlobKey, got %q", metaBefore.IndexBlobKey)
+	}
+
+	// 3. Persist index blob via PGMediaIndexStore (op=5) -> peer B must automatically
+	//    invalidate its PGAssetResolver cache via search_outbox + pg_notify!
+	if err := indexStore.SetMediaIndexBlob(ctx, assetID, recs[0].MediaRevision, "sha256:idxblob-unified", 2); err != nil {
+		t.Fatalf("SetMediaIndexBlob: %v", err)
+	}
+	waitProj("op=5 SetMediaIndexBlob", func(b catalog.CatalogProjectionBatch) bool {
+		return slices.Contains(b.AssetIDs, assetID)
+	})
+
+	metaAfter, _, err := assetResolverB.ResolveAsset(ctx, assetID)
+	if err != nil {
+		t.Fatalf("ResolveAsset after: %v", err)
+	}
+	if metaAfter.IndexBlobKey != "sha256:idxblob-unified" {
+		t.Fatalf("peer B PGAssetResolver stayed stale: got %q, want %q", metaAfter.IndexBlobKey, "sha256:idxblob-unified")
+	}
+
+	// 4. Verify UpsertManualMarker also records op=5 cleanly.
+	if _, err := catRepo.UpsertManualMarker(ctx, assetID, catalog.MediaMarker{
+		Kind:    "intro",
+		StartMS: 10_000,
+		EndMS:   40_000,
+		Title:   "Intro",
+	}); err != nil {
+		t.Fatalf("UpsertManualMarker: %v", err)
+	}
+	waitProj("op=5 UpsertManualMarker", func(b catalog.CatalogProjectionBatch) bool {
+		return slices.Contains(b.AssetIDs, assetID)
+	})
+
+	// 5. Verify ZERO rows were written to cluster_events across all catalog/library/asset mutations!
+	var clusterEventCount int64
+	if err := fg.QueryRow(ctx, `SELECT COUNT(*) FROM cluster_events`).Scan(&clusterEventCount); err != nil {
+		t.Fatalf("count cluster_events: %v", err)
+	}
+	if clusterEventCount != 0 {
+		t.Fatalf("expected 0 cluster_events rows for catalog/asset mutations, got %d", clusterEventCount)
 	}
 }

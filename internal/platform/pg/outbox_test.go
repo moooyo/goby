@@ -6,10 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-
-	"github.com/moooyo/goby/internal/platform/bus"
 )
 
 type spyExecCall struct {
@@ -65,26 +62,38 @@ func TestRecordSearchOutboxExec(t *testing.T) {
 
 	// 1. Empty or non-positive item IDs skip write for op=1 and op=2.
 	spy := &spyTxExecer{}
-	if err := recordSearchOutboxExec(ctx, spy, SearchOutboxUpsert, 10, []int64{0, -5}); err != nil {
+	if err := recordCatalogOutboxExec(ctx, spy, CatalogOutboxRecord{Op: SearchOutboxUpsert, LibraryID: 10, ItemIDs: []int64{0, -5}}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if err := recordSearchOutboxExec(ctx, spy, SearchOutboxDelete, 10, nil); err != nil {
+	if err := recordCatalogOutboxExec(ctx, spy, CatalogOutboxRecord{Op: SearchOutboxDelete, LibraryID: 10}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := recordCatalogOutboxExec(ctx, spy, CatalogOutboxRecord{Op: SearchOutboxInvalidate}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(spy.calls) != 0 {
-		t.Fatalf("expected 0 SQL calls for empty/non-positive itemIDs, got %d", len(spy.calls))
+		t.Fatalf("expected 0 SQL calls for empty/non-positive records, got %d", len(spy.calls))
 	}
 
-	// 2. Item ops deduplicate, filter non-positive, and sort item_ids into ONE row.
-	if err := recordSearchOutboxExec(ctx, spy, SearchOutboxUpsert, 7, []int64{30, 10, -1, 20, 10, 0, 30}); err != nil {
-		t.Fatalf("recordSearchOutboxExec upsert: %v", err)
+	// 2. Item ops deduplicate, filter non-positive, and sort item_ids/asset_ids/affected_user_ids into ONE row + pg_notify.
+	if err := recordCatalogOutboxExec(ctx, spy, CatalogOutboxRecord{
+		Op:              SearchOutboxUpsert,
+		LibraryID:       7,
+		ItemIDs:         []int64{30, 10, -1, 20, 10, 0, 30},
+		AssetIDs:        []int64{99, 12, 99, 0},
+		AffectedUserIDs: []int64{5, 2, 5, -3},
+	}); err != nil {
+		t.Fatalf("recordCatalogOutboxExec upsert: %v", err)
 	}
 	if len(spy.calls) != 1 {
 		t.Fatalf("expected 1 SQL call, got %d", len(spy.calls))
 	}
 	call := spy.calls[0]
-	if !strings.Contains(call.sql, "INSERT INTO search_outbox (op, item_ids, library_id)") {
+	if !strings.Contains(call.sql, "INSERT INTO search_outbox (op, item_ids, library_id, asset_ids, affected_user_ids)") {
 		t.Fatalf("unexpected SQL: %s", call.sql)
+	}
+	if !strings.Contains(call.sql, "SELECT pg_notify($6, $7) FROM ins") {
+		t.Fatalf("expected transactional pg_notify in SQL: %s", call.sql)
 	}
 	if call.args[0].(int16) != SearchOutboxUpsert {
 		t.Fatalf("op arg = %v, want %d", call.args[0], SearchOutboxUpsert)
@@ -95,24 +104,49 @@ func TestRecordSearchOutboxExec(t *testing.T) {
 	if call.args[2].(int64) != 7 {
 		t.Fatalf("library_id arg = %v, want 7", call.args[2])
 	}
+	if gotAssets := call.args[3].([]int64); !slices.Equal(gotAssets, []int64{12, 99}) {
+		t.Fatalf("asset_ids arg = %v, want [12 99]", gotAssets)
+	}
+	if gotUsers := call.args[4].([]int64); !slices.Equal(gotUsers, []int64{2, 5}) {
+		t.Fatalf("affected_user_ids arg = %v, want [2 5]", gotUsers)
+	}
+	if call.args[5].(string) != catalogWakeupChannel || call.args[6].(string) != catalogWakeupPayload {
+		t.Fatalf("pg_notify args = (%v, %v), want (%q, %q)", call.args[5], call.args[6], catalogWakeupChannel, catalogWakeupPayload)
+	}
 
-	// 3. Library ops skip non-positive libraryID and write empty item_ids otherwise.
+	// 3. Library ops skip non-positive libraryID and write empty arrays otherwise.
 	spy = &spyTxExecer{}
-	if err := recordSearchOutboxExec(ctx, spy, SearchOutboxDeleteLibrary, 0, []int64{1, 2}); err != nil {
+	if err := recordCatalogOutboxExec(ctx, spy, CatalogOutboxRecord{Op: SearchOutboxDeleteLibrary, LibraryID: 0, ItemIDs: []int64{1, 2}}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(spy.calls) != 0 {
 		t.Fatalf("expected 0 calls for libraryID=0, got %d", len(spy.calls))
 	}
-	if err := recordSearchOutboxExec(ctx, spy, SearchOutboxReindexLibrary, 42, []int64{99}); err != nil {
-		t.Fatalf("recordSearchOutboxExec reindex library: %v", err)
+	if err := recordCatalogOutboxExec(ctx, spy, CatalogOutboxRecord{Op: SearchOutboxReindexLibrary, LibraryID: 42, ItemIDs: []int64{99}}); err != nil {
+		t.Fatalf("recordCatalogOutboxExec reindex library: %v", err)
 	}
-	if len(spy.calls) != 1 || spy.calls[0].args[0].(int16) != SearchOutboxReindexLibrary || spy.calls[0].args[1].(int64) != 42 {
+	if len(spy.calls) != 1 || spy.calls[0].args[0].(int16) != SearchOutboxReindexLibrary || spy.calls[0].args[2].(int64) != 42 {
 		t.Fatalf("unexpected library op call: %+v", spy.calls)
 	}
+	if len(spy.calls[0].args[1].([]int64)) != 0 {
+		t.Fatalf("expected empty item_ids for library op, got %v", spy.calls[0].args[1])
+	}
 
-	// 4. Invalid op returns error.
-	if err := recordSearchOutboxExec(ctx, spy, 99, 1, []int64{1}); err == nil {
+	// 4. Op=5 (SearchOutboxInvalidate) supports asset-only and library-only invalidations.
+	spy = &spyTxExecer{}
+	if err := recordCatalogOutboxExec(ctx, spy, CatalogOutboxRecord{
+		Op:        SearchOutboxInvalidate,
+		LibraryID: 9,
+		AssetIDs:  []int64{777},
+	}); err != nil {
+		t.Fatalf("recordCatalogOutboxExec invalidate: %v", err)
+	}
+	if len(spy.calls) != 1 || spy.calls[0].args[0].(int16) != SearchOutboxInvalidate {
+		t.Fatalf("unexpected invalidate call: %+v", spy.calls)
+	}
+
+	// 5. Invalid op returns error.
+	if err := recordCatalogOutboxExec(ctx, spy, CatalogOutboxRecord{Op: 99, LibraryID: 1, ItemIDs: []int64{1}}); err == nil {
 		t.Fatal("expected error for invalid op 99")
 	}
 }
@@ -153,61 +187,5 @@ func TestApplyLibraryItemCountDeltasExecOrderingAndSemantics(t *testing.T) {
 
 	if spy.calls[2].args[0].(int64) != 2 || spy.calls[2].args[1].(string) != "series" || spy.calls[2].args[2].(int) != 1 {
 		t.Fatalf("call[2] args = %v, want [2 series 1]", spy.calls[2].args)
-	}
-}
-
-type spyTxBus struct {
-	bus.Bus
-	txTopics []bus.Topic
-	txCount  int
-}
-
-func (s *spyTxBus) PublishTx(_ context.Context, _ pgx.Tx, topic bus.Topic, _ any) (int64, error) {
-	s.txCount++
-	s.txTopics = append(s.txTopics, topic)
-	return int64(s.txCount), nil
-}
-
-type stubPgxTx struct {
-	pgx.Tx
-}
-
-func TestPublishOrDeferCatalogDeltaTx(t *testing.T) {
-	ctx := context.Background()
-
-	// 1. Non-transactional bus (MemoryBus) defers publish to postCommit callback.
-	memBus := bus.NewMemoryBus("test-defer")
-	defer func() { _ = memBus.Close() }()
-	gotEvents := 0
-	unsub := memBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, _ bus.Event) {
-		gotEvents++
-	})
-	defer unsub()
-
-	postCommit, err := PublishOrDeferCatalogDeltaTx(ctx, &stubPgxTx{}, memBus, map[string]any{"library_id": 1})
-	if err != nil {
-		t.Fatalf("PublishOrDeferCatalogDeltaTx(MemoryBus): %v", err)
-	}
-	if gotEvents != 0 {
-		t.Fatalf("MemoryBus should not publish before postCommit, got %d", gotEvents)
-	}
-	postCommit()
-	if gotEvents != 1 {
-		t.Fatalf("MemoryBus should publish on postCommit, got %d", gotEvents)
-	}
-
-	// 2. Transactional bus (implements TxEventPublisher) publishes inside tx and postCommit is a no-op.
-	txSpy := &spyTxBus{Bus: memBus}
-	gotEvents = 0
-	postCommit2, err := PublishOrDeferCatalogDeltaTx(ctx, &stubPgxTx{}, txSpy, map[string]any{"library_id": 2})
-	if err != nil {
-		t.Fatalf("PublishOrDeferCatalogDeltaTx(TxEventPublisher): %v", err)
-	}
-	if txSpy.txCount != 1 || txSpy.txTopics[0] != bus.TopicCatalogDelta {
-		t.Fatalf("expected 1 PublishTx on TopicCatalogDelta, got count=%d topics=%v", txSpy.txCount, txSpy.txTopics)
-	}
-	postCommit2()
-	if gotEvents != 0 {
-		t.Fatalf("postCommit should be no-op when published in tx, got %d direct publishes", gotEvents)
 	}
 }

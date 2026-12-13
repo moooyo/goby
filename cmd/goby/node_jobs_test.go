@@ -463,7 +463,7 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 		mu          sync.Mutex
 		deltaEvents []map[string]any
 	)
-	unsub := evBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+	unsub := evBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
 		var m map[string]any
 		if err := json.Unmarshal(ev.Payload, &m); err == nil {
 			mu.Lock()
@@ -533,7 +533,7 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 		t.Fatalf("Enqueue scan: %v", err)
 	}
 
-	// 2. SubtitleExtract resolves item_id via AssetItemIDResolver when absent from payload and publishes it on TopicCatalogDelta.
+	// 2. SubtitleExtract resolves item_id via AssetItemIDResolver when absent from payload and publishes it on TopicCatalogWakeup.
 	_, _, err = runner.Enqueue(ctx, jobs.EnqueueRequest{
 		Kind:        jobs.KindSubtitleExtract,
 		ResourceKey: "sub:99",
@@ -577,13 +577,13 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 	}
 
 	if !foundScanDelta {
-		t.Fatalf("expected library_scan TopicCatalogDelta event")
+		t.Fatalf("expected library_scan TopicCatalogWakeup event")
 	}
 	if catRepo.listLibrariesCalls.Load() != 0 {
 		t.Fatalf("small delta scan should not force full RefreshLibrary, got %d ListLibraries calls", catRepo.listLibrariesCalls.Load())
 	}
 	if !foundSubDelta1 || !foundSubDelta99 {
-		t.Fatalf("expected both subtitle_extract TopicCatalogDelta events (asset 1=%v, asset 99=%v)", foundSubDelta1, foundSubDelta99)
+		t.Fatalf("expected both subtitle_extract TopicCatalogWakeup events (asset 1=%v, asset 99=%v)", foundSubDelta1, foundSubDelta99)
 	}
 
 	mu.Lock()

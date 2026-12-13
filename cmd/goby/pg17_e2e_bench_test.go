@@ -461,13 +461,13 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 	defer func() { _ = busB.Close() }()
 
 	gotCh := make(chan bus.Event, 4)
-	unsub := busB.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+	unsub := busB.Subscribe(bus.TopicPlaystate, func(_ context.Context, ev bus.Event) {
 		gotCh <- ev
 	})
 	defer unsub()
 	time.Sleep(150 * time.Millisecond)
 
-	if err := busA.Publish(ctx, bus.TopicCatalogDelta, map[string]int64{"library_id": 77}); err != nil {
+	if err := busA.Publish(ctx, bus.TopicPlaystate, map[string]int64{"library_id": 77}); err != nil {
 		t.Fatalf("busA.Publish: %v", err)
 	}
 	select {

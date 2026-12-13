@@ -70,7 +70,7 @@ func TestValidateNATSConfig(t *testing.T) {
 }
 
 func TestNATSSubjectTopicMapping(t *testing.T) {
-	durable := []Topic{TopicRevocation, TopicCatalogDelta, TopicPlaystate}
+	durable := []Topic{TopicRevocation, TopicPlaystate, TopicKeyRotation}
 	for _, topic := range durable {
 		subj := natsSubjectForTopic(topic)
 		want := natsStatePrefix + string(topic)
@@ -83,7 +83,7 @@ func TestNATSSubjectTopicMapping(t *testing.T) {
 		}
 	}
 
-	ephemeral := []Topic{TopicJobsWakeup, TopicLiveSession, TopicWorkerState, TopicSeekPreempt}
+	ephemeral := []Topic{TopicCatalogWakeup, TopicJobsWakeup, TopicLiveSession, TopicWorkerState, TopicSeekPreempt}
 	for _, topic := range ephemeral {
 		subj := natsSubjectForTopic(topic)
 		want := natsSignalPrefix + string(topic)
@@ -108,7 +108,7 @@ func TestNATSEnvelopeEncodeDecode(t *testing.T) {
 	fixedTS := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	largeBlob := strings.Repeat("Z", 20*1024)
 
-	encoded, err := encodeNATSEvent("node-pub", fixedTS, TopicCatalogDelta, map[string]any{
+	encoded, err := encodeNATSEvent("node-pub", fixedTS, TopicPlaystate, map[string]any{
 		"library_id": 7,
 		"blob":       largeBlob,
 	})
@@ -116,11 +116,11 @@ func TestNATSEnvelopeEncodeDecode(t *testing.T) {
 		t.Fatalf("encodeNATSEvent: %v", err)
 	}
 
-	ev, err := decodeNATSEvent(natsStatePrefix+string(TopicCatalogDelta), encoded, 42)
+	ev, err := decodeNATSEvent(natsStatePrefix+string(TopicPlaystate), encoded, 42)
 	if err != nil {
 		t.Fatalf("decodeNATSEvent: %v", err)
 	}
-	if ev.Seq != 42 || ev.Topic != TopicCatalogDelta || ev.NodeID != "node-pub" || !ev.Timestamp.Equal(fixedTS) {
+	if ev.Seq != 42 || ev.Topic != TopicPlaystate || ev.NodeID != "node-pub" || !ev.Timestamp.Equal(fixedTS) {
 		t.Fatalf("decoded metadata mismatch: %+v", ev)
 	}
 	var body map[string]any

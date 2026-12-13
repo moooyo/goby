@@ -76,7 +76,7 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 
 	var deltaEvents []bus.Event
 	var deltaMu sync.Mutex
-	unsub := evBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+	unsub := evBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
 		deltaMu.Lock()
 		deltaEvents = append(deltaEvents, ev)
 		deltaMu.Unlock()

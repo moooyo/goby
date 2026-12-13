@@ -140,7 +140,7 @@ type ScanStats struct {
 	Duration         time.Duration
 }
 
-// CatalogDeltaEvent is published on bus.TopicCatalogDelta when a scan modifies
+// CatalogDeltaEvent is published on bus.TopicCatalogWakeup when a scan modifies
 // a library's catalog items or assets so CQRS shards refresh incrementally.
 type CatalogDeltaEvent struct {
 	LibraryID     int64   `json:"library_id"`
@@ -768,7 +768,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 		sort.Slice(stats.ItemIDs, func(i, j int) bool { return stats.ItemIDs[i] < stats.ItemIDs[j] })
 	}
 
-	// Phase 4: Publish compact event-bus notifications for CQRS refresh and job wakeup.
+	// Phase 4: Emit ephemeral wakeup notifications for non-PG buses and job runners.
 	if s.eventBus != nil {
 		if stats.Upserted > 0 || stats.Relocated > 0 || stats.MarkedMissing > 0 {
 			ev := CatalogDeltaEvent{
@@ -780,7 +780,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 			if stats.MarkedMissing == 0 && len(stats.ItemIDs) > 0 {
 				ev.ItemIDs = stats.ItemIDs
 			}
-			_ = s.eventBus.Publish(ctx, bus.TopicCatalogDelta, ev)
+			_ = bus.PublishCatalogWakeup(ctx, s.eventBus, ev)
 		}
 		if stats.JobsEnqueued > 0 {
 			_ = s.eventBus.Publish(ctx, bus.TopicJobsWakeup, map[string]any{

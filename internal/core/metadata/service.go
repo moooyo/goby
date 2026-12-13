@@ -38,7 +38,7 @@ var (
 	webpMagic = []byte{'W', 'E', 'B', 'P'}
 )
 
-// CatalogDeltaEvent is published on bus.TopicCatalogDelta whenever metadata
+// CatalogDeltaEvent is published on bus.TopicCatalogWakeup whenever metadata
 // mutations change a catalog item so CQRS shards refresh incrementally.
 type CatalogDeltaEvent struct {
 	LibraryID int64  `json:"library_id,omitempty"`
@@ -158,17 +158,8 @@ type Service struct {
 	providers map[string]providerEntry
 }
 
-type txDeltaUpdater interface {
-	SetEventBus(b bus.Bus)
-	PublishesCatalogDeltaInTx() bool
-	UpdateWithDeltaReason(ctx context.Context, itemID int64, reason string, fn UpdateFunc) (StoredMetadata, error)
-}
-
 // NewService constructs a metadata Service wired to repo, blobs, and eventBus.
 func NewService(repo Repository, blobs blob.Store, eventBus bus.Bus, opts ...Option) *Service {
-	if txRepo, ok := repo.(txDeltaUpdater); ok {
-		txRepo.SetEventBus(eventBus)
-	}
 	s := &Service{
 		repo:                  repo,
 		blobs:                 blobs,
@@ -187,9 +178,6 @@ func NewService(repo Repository, blobs blob.Store, eventBus bus.Bus, opts ...Opt
 }
 
 func (s *Service) updateAndPublish(ctx context.Context, itemID int64, reason string, fn UpdateFunc) (StoredMetadata, error) {
-	if txRepo, ok := s.repo.(txDeltaUpdater); ok && txRepo.PublishesCatalogDeltaInTx() {
-		return txRepo.UpdateWithDeltaReason(ctx, itemID, reason, fn)
-	}
 	stored, err := s.repo.Update(ctx, itemID, fn)
 	if err != nil {
 		return StoredMetadata{}, err

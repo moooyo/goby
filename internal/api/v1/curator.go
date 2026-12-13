@@ -47,14 +47,13 @@ func (c *mediaCurator) notifyItemUpdated(ctx context.Context, itemID, libraryID 
 	if c.catalog != nil {
 		c.catalog.InvalidateDetail(itemID)
 	}
-	if c.eventBus != nil {
-		_ = c.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-			"library_id": libraryID,
-			"item_id":    itemID,
-			"item_ids":   []int64{itemID},
-			"reason":     reason,
-		})
-	}
+	_ = bus.PublishCatalogWakeup(ctx, c.eventBus, map[string]any{
+		"library_id": libraryID,
+		"item_id":    itemID,
+		"item_ids":   []int64{itemID},
+		"asset_only": true,
+		"reason":     reason,
+	})
 }
 
 func (c *mediaCurator) UpsertManualMarker(

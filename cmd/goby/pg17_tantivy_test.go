@@ -46,7 +46,7 @@ func requireTantivyBin(t *testing.T) string {
 //   - Static RBAC parity (AllowedLibraries, MaxParentalRating, BlockedTags)
 //   - Per-user sparse Watched / Unwatched / Favorite filtering with zero write amplification
 //   - All 4 sort fields (sort_title, added_at, premiere_date, community_rating) asc/desc + pagination
-//   - Debounced incremental TopicCatalogDelta sync & soft-delete removal
+//   - Debounced incremental TopicCatalogWakeup sync & soft-delete removal
 func TestPG17TantivySearchAndFacetParity(t *testing.T) {
 	dbURL := requirePG17TestURL(t)
 	searchBin := requireTantivyBin(t)

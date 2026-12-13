@@ -320,12 +320,19 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 		})
 	}
 
+	var affectedAssetIDs []int64
+	for _, rec := range records {
+		if rec.AssetID > 0 {
+			affectedAssetIDs = append(affectedAssetIDs, rec.AssetID)
+		}
+	}
 	if len(batch.MissingPaths) > 0 {
-		_, missingItemIDs, err := markMissingAssetsTx(ctx, tx, libraryID, batch.MissingPaths)
+		_, missingItemIDs, missingAssetIDs, err := markMissingAssetsTx(ctx, tx, libraryID, batch.MissingPaths)
 		if err != nil {
 			return nil, err
 		}
 		affectedItemIDs = append(affectedItemIDs, missingItemIDs...)
+		affectedAssetIDs = append(affectedAssetIDs, missingAssetIDs...)
 	}
 
 	if len(remainder) > 0 {
@@ -347,8 +354,23 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 	if err := pg.ApplyLibraryItemCountDeltasTx(ctx, tx, countDeltas); err != nil {
 		return nil, err
 	}
-	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, libraryID, affectedItemIDs); err != nil {
-		return nil, err
+	if len(affectedItemIDs) > 0 {
+		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+			Op:        pg.SearchOutboxUpsert,
+			LibraryID: libraryID,
+			ItemIDs:   affectedItemIDs,
+			AssetIDs:  affectedAssetIDs,
+		}); err != nil {
+			return nil, err
+		}
+	} else if len(affectedAssetIDs) > 0 {
+		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+			Op:        pg.SearchOutboxInvalidate,
+			LibraryID: libraryID,
+			AssetIDs:  affectedAssetIDs,
+		}); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -357,13 +379,14 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 	return records, nil
 }
 
-func markMissingAssetsTx(ctx context.Context, tx pgx.Tx, libraryID int64, relPaths []string) (int, []int64, error) {
+func markMissingAssetsTx(ctx context.Context, tx pgx.Tx, libraryID int64, relPaths []string) (int, []int64, []int64, error) {
 	if len(relPaths) == 0 {
-		return 0, nil, nil
+		return 0, nil, nil, nil
 	}
 	var (
 		markedCount int
 		itemIDs     []int64
+		assetIDs    []int64
 	)
 	err := tx.QueryRow(ctx, `
 		WITH updated AS (
@@ -387,13 +410,14 @@ func markMissingAssetsTx(ctx context.Context, tx pgx.Tx, libraryID int64, relPat
 		)
 		SELECT
 			(SELECT COUNT(*)::int FROM updated),
-			COALESCE(ARRAY(SELECT item_id FROM affected WHERE item_id > 0 ORDER BY item_id ASC), '{}'::bigint[])`,
+			COALESCE(ARRAY(SELECT item_id FROM affected WHERE item_id > 0 ORDER BY item_id ASC), '{}'::bigint[]),
+			COALESCE(ARRAY(SELECT id FROM updated WHERE id > 0 ORDER BY id ASC), '{}'::bigint[])`,
 		libraryID, relPaths,
-	).Scan(&markedCount, &itemIDs)
+	).Scan(&markedCount, &itemIDs, &assetIDs)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
-	return markedCount, itemIDs, nil
+	return markedCount, itemIDs, assetIDs, nil
 }
 
 // MarkMissing transitions active media_assets at relPaths to status='missing'
@@ -412,12 +436,27 @@ func (r *PGRepository) MarkMissing(ctx context.Context, libraryID int64, relPath
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	marked, itemIDs, err := markMissingAssetsTx(ctx, tx, libraryID, relPaths)
+	marked, itemIDs, assetIDs, err := markMissingAssetsTx(ctx, tx, libraryID, relPaths)
 	if err != nil {
 		return 0, err
 	}
-	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, libraryID, itemIDs); err != nil {
-		return 0, err
+	if len(itemIDs) > 0 {
+		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+			Op:        pg.SearchOutboxUpsert,
+			LibraryID: libraryID,
+			ItemIDs:   itemIDs,
+			AssetIDs:  assetIDs,
+		}); err != nil {
+			return 0, err
+		}
+	} else if len(assetIDs) > 0 {
+		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+			Op:        pg.SearchOutboxInvalidate,
+			LibraryID: libraryID,
+			AssetIDs:  assetIDs,
+		}); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
@@ -517,8 +556,34 @@ func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, move
 		return nil, err
 	}
 
-	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, libraryID, outboxItemIDs); err != nil {
-		return nil, err
+	relocatedAssetIDs := make([]int64, 0, len(records))
+	relocatedItemIDs := make([]int64, 0, len(records))
+	for _, rec := range records {
+		if rec.AssetID > 0 {
+			relocatedAssetIDs = append(relocatedAssetIDs, rec.AssetID)
+		}
+		if rec.ItemID > 0 {
+			relocatedItemIDs = append(relocatedItemIDs, rec.ItemID)
+		}
+	}
+	if len(outboxItemIDs) > 0 {
+		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+			Op:        pg.SearchOutboxUpsert,
+			LibraryID: libraryID,
+			ItemIDs:   outboxItemIDs,
+			AssetIDs:  relocatedAssetIDs,
+		}); err != nil {
+			return nil, err
+		}
+	} else if len(relocatedAssetIDs) > 0 {
+		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+			Op:        pg.SearchOutboxInvalidate,
+			LibraryID: libraryID,
+			ItemIDs:   relocatedItemIDs,
+			AssetIDs:  relocatedAssetIDs,
+		}); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -1464,8 +1529,23 @@ func (r *PGRepository) UpdateAssetProbeFacts(
 	}
 	idRows.Close()
 
-	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxUpsert, assetLibraryID, itemIDs); err != nil {
-		return false, nil, fmt.Errorf("ingest: record search outbox for probe facts: %w", err)
+	if len(itemIDs) > 0 {
+		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+			Op:        pg.SearchOutboxUpsert,
+			LibraryID: assetLibraryID,
+			ItemIDs:   itemIDs,
+			AssetIDs:  []int64{assetID},
+		}); err != nil {
+			return false, nil, fmt.Errorf("ingest: record search outbox for probe facts: %w", err)
+		}
+	} else {
+		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+			Op:        pg.SearchOutboxInvalidate,
+			LibraryID: assetLibraryID,
+			AssetIDs:  []int64{assetID},
+		}); err != nil {
+			return false, nil, fmt.Errorf("ingest: record asset invalidation outbox for probe facts: %w", err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {

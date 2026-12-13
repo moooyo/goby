@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 // Diagnostic category constants accepted by DiagnosticsStore.QueryMediaDiagnostics.
@@ -906,8 +907,14 @@ func (s *DiagnosticsStore) ResetAssetProbePending(ctx context.Context, assetID i
 	if assetID <= 0 {
 		return AssetReprobeTarget{}, catalog.ErrNotFound
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return AssetReprobeTarget{}, fmt.Errorf("catalog: begin reset asset %d probe_source tx: %w", assetID, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var target AssetReprobeTarget
-	err := s.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		UPDATE media_assets ma
 		SET probe_source = 'pending',
 		    updated_at   = NOW()
@@ -923,6 +930,16 @@ func (s *DiagnosticsStore) ResetAssetProbePending(ctx context.Context, assetID i
 	}
 	if err != nil {
 		return AssetReprobeTarget{}, fmt.Errorf("catalog: reset asset %d probe_source: %w", assetID, err)
+	}
+	if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+		Op:        pg.SearchOutboxInvalidate,
+		LibraryID: target.LibraryID,
+		AssetIDs:  []int64{target.AssetID},
+	}); err != nil {
+		return AssetReprobeTarget{}, fmt.Errorf("catalog: record asset %d reprobe outbox: %w", assetID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return AssetReprobeTarget{}, fmt.Errorf("catalog: commit reset asset %d probe_source: %w", assetID, err)
 	}
 	return target, nil
 }
@@ -1015,22 +1032,43 @@ func (s *DiagnosticsStore) ResetLibraryProbesPending(
 		`
 	}
 
-	rows, err := s.pool.Query(ctx, query, libraryID, limit)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: begin reset library %d probes tx: %w", libraryID, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, query, libraryID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: reset library %d probes (%s): %w", libraryID, normScope, err)
 	}
-	defer rows.Close()
 
 	targets := make([]AssetReprobeTarget, 0)
+	assetIDs := make([]int64, 0)
 	for rows.Next() {
 		var t AssetReprobeTarget
 		if err := rows.Scan(&t.AssetID, &t.LibraryID, &t.RelPath, &t.MediaRevision); err != nil {
+			rows.Close()
 			return nil, fmt.Errorf("catalog: scan reprobe target: %w", err)
 		}
 		targets = append(targets, t)
+		assetIDs = append(assetIDs, t.AssetID)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if len(assetIDs) > 0 && normScope != ReprobeScopePending {
+		if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+			Op:        pg.SearchOutboxInvalidate,
+			LibraryID: libraryID,
+			AssetIDs:  assetIDs,
+		}); err != nil {
+			return nil, fmt.Errorf("catalog: record library %d reprobe outbox: %w", libraryID, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("catalog: commit reset library %d probes: %w", libraryID, err)
 	}
 	return targets, nil
 }

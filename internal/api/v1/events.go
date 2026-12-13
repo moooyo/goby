@@ -93,7 +93,6 @@ type eventHub struct {
 	hub            *wshub.Hub[*eventWSConn]
 
 	unsubMu          sync.Mutex
-	unsubCatalog     func()
 	unsubPlaystate   func()
 	unsubRevocation  func()
 	unsubLiveSession func()
@@ -142,20 +141,44 @@ func (h *Handler) SetTrustedProxies(entries []string) {
 	h.events.setTrustedProxies(entries)
 }
 
+// NotifyCatalogProjected pushes post-projection catalog.changed events to
+// authorized local WebSocket clients strictly after the outbox projector has
+// committed Tantivy and invalidated local caches. Initial cold-start / full-reset
+// batches are suppressed so startup never floods connected clients.
+func (h *Handler) NotifyCatalogProjected(batch catalog.CatalogProjectionBatch) {
+	if h == nil || h.events == nil || batch.InitialCatchUp || batch.FullReset {
+		return
+	}
+	for _, lib := range batch.Libraries {
+		itemIDs := make([]int64, 0, len(lib.UpsertedItemIDs)+len(lib.DeletedItemIDs)+len(lib.InvalidatedItems))
+		itemIDs = append(itemIDs, lib.UpsertedItemIDs...)
+		itemIDs = append(itemIDs, lib.DeletedItemIDs...)
+		itemIDs = append(itemIDs, lib.InvalidatedItems...)
+		if lib.AssetOnly && len(itemIDs) == 0 {
+			continue
+		}
+		var deletedRaw json.RawMessage
+		if lib.Deleted {
+			deletedRaw = json.RawMessage("true")
+		}
+		var singleItemID int64
+		if len(itemIDs) == 1 {
+			singleItemID = itemIDs[0]
+		}
+		h.events.pushCatalogChanged(catalogDeltaBusPayload{
+			LibraryID: lib.LibraryID,
+			Deleted:   deletedRaw,
+			ItemID:    singleItemID,
+			ItemIDs:   itemIDs,
+			Upserted:  len(lib.UpsertedItemIDs),
+			Reason:    batch.Reason,
+		})
+	}
+}
+
 func (hub *eventHub) subscribeBus() {
 	hub.unsubMu.Lock()
 	defer hub.unsubMu.Unlock()
-
-	hub.unsubCatalog = hub.eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
-		if len(ev.Payload) == 0 {
-			return
-		}
-		var delta catalogDeltaBusPayload
-		if err := json.Unmarshal(ev.Payload, &delta); err != nil {
-			return
-		}
-		hub.pushCatalogChanged(delta)
-	})
 
 	hub.unsubPlaystate = hub.eventBus.Subscribe(bus.TopicPlaystate, func(_ context.Context, ev bus.Event) {
 		if len(ev.Payload) == 0 {
@@ -204,13 +227,11 @@ func (hub *eventHub) Close() error {
 		return nil
 	}
 	hub.unsubMu.Lock()
-	unsubCat := hub.unsubCatalog
 	unsubPS := hub.unsubPlaystate
 	unsubRev := hub.unsubRevocation
 	unsubLive := hub.unsubLiveSession
 	unsubWorker := hub.unsubWorkerState
 	unsubJobs := hub.unsubJobsWakeup
-	hub.unsubCatalog = nil
 	hub.unsubPlaystate = nil
 	hub.unsubRevocation = nil
 	hub.unsubLiveSession = nil
@@ -218,9 +239,6 @@ func (hub *eventHub) Close() error {
 	hub.unsubJobsWakeup = nil
 	hub.unsubMu.Unlock()
 
-	if unsubCat != nil {
-		unsubCat()
-	}
 	if unsubPS != nil {
 		unsubPS()
 	}

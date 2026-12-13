@@ -19,7 +19,23 @@ const (
 	SearchOutboxDelete         int16 = 2
 	SearchOutboxDeleteLibrary  int16 = 3
 	SearchOutboxReindexLibrary int16 = 4
+	SearchOutboxInvalidate     int16 = 5
 )
+
+const (
+	catalogWakeupChannel = "goby_bus"
+	catalogWakeupPayload = `{"topic":"goby_catalog_wakeup"}`
+)
+
+// CatalogOutboxRecord describes one coalesced transactional catalog/asset change
+// recorded in search_outbox and signaled via transactional pg_notify.
+type CatalogOutboxRecord struct {
+	Op              int16
+	LibraryID       int64
+	ItemIDs         []int64
+	AssetIDs        []int64
+	AffectedUserIDs []int64
+}
 
 // LibraryCountKey identifies one (library_id, kind) bucket in library_item_counts.
 type LibraryCountKey struct {
@@ -39,53 +55,122 @@ type txExecer interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 }
 
-// RecordSearchOutboxTx inserts one coalesced row into search_outbox inside tx.
+// RecordSearchOutboxTx inserts one coalesced row into search_outbox inside tx
+// and emits an ephemeral transactional pg_notify wakeup on goby_catalog_wakeup.
 // For item-level ops (SearchOutboxUpsert / SearchOutboxDelete), positive itemIDs
 // are deduplicated and sorted ascending; empty slices are skipped without writing.
 // For library-level ops (SearchOutboxDeleteLibrary / SearchOutboxReindexLibrary),
 // non-positive libraryIDs are skipped and item_ids is written as an empty array.
 func RecordSearchOutboxTx(ctx context.Context, tx pgx.Tx, op int16, libraryID int64, itemIDs []int64) error {
-	if tx == nil {
-		return errors.New("pg: nil tx in RecordSearchOutboxTx")
-	}
-	return recordSearchOutboxExec(ctx, tx, op, libraryID, itemIDs)
+	return RecordCatalogOutboxTx(ctx, tx, CatalogOutboxRecord{
+		Op:        op,
+		LibraryID: libraryID,
+		ItemIDs:   itemIDs,
+	})
 }
 
-func recordSearchOutboxExec(ctx context.Context, exec txExecer, op int16, libraryID int64, itemIDs []int64) error {
-	switch op {
-	case SearchOutboxUpsert, SearchOutboxDelete:
-		normIDs := normalizePositiveItemIDs(itemIDs)
-		if len(normIDs) == 0 {
-			return nil
-		}
-		if libraryID < 0 {
-			libraryID = 0
-		}
-		if _, err := exec.Exec(ctx, `
-			INSERT INTO search_outbox (op, item_ids, library_id)
-			VALUES ($1, $2::bigint[], $3)`,
-			op, normIDs, libraryID,
-		); err != nil {
-			return fmt.Errorf("pg: insert search_outbox (op=%d): %w", op, err)
-		}
-		return nil
-
-	case SearchOutboxDeleteLibrary, SearchOutboxReindexLibrary:
-		if libraryID <= 0 {
-			return nil
-		}
-		if _, err := exec.Exec(ctx, `
-			INSERT INTO search_outbox (op, item_ids, library_id)
-			VALUES ($1, '{}'::bigint[], $2)`,
-			op, libraryID,
-		); err != nil {
-			return fmt.Errorf("pg: insert search_outbox (op=%d, library=%d): %w", op, libraryID, err)
-		}
-		return nil
-
-	default:
-		return fmt.Errorf("pg: invalid search_outbox op %d", op)
+// RecordCatalogOutboxTx inserts one coalesced CatalogOutboxRecord into
+// search_outbox inside tx and emits an ephemeral pg_notify wakeup in a single
+// SQL round-trip so every node's unified catalog outbox projector wakes on commit.
+func RecordCatalogOutboxTx(ctx context.Context, tx pgx.Tx, rec CatalogOutboxRecord) error {
+	if tx == nil {
+		return errors.New("pg: nil tx in RecordCatalogOutboxTx")
 	}
+	return recordCatalogOutboxExec(ctx, tx, rec)
+}
+
+// RecordAssetInvalidationTx resolves the owning library_id and all affected
+// catalog item_ids (including multi-episode playable_segments) for assetID inside
+// tx and appends one SearchOutboxInvalidate (op=5) row so all nodes surgically
+// invalidate AssetCache and DetailCache without triggering Tantivy work.
+func RecordAssetInvalidationTx(ctx context.Context, tx pgx.Tx, assetID int64) error {
+	if tx == nil {
+		return errors.New("pg: nil tx in RecordAssetInvalidationTx")
+	}
+	if assetID <= 0 {
+		return nil
+	}
+	var (
+		libraryID int64
+		itemIDs   []int64
+	)
+	err := tx.QueryRow(ctx, `
+		SELECT
+			ma.library_id,
+			COALESCE(ARRAY(
+				SELECT DISTINCT item_id
+				FROM (
+					SELECT mv.item_id
+					FROM media_versions mv
+					WHERE mv.id = ma.version_id
+					UNION ALL
+					SELECT mv2.item_id
+					FROM playable_segments ps
+					JOIN media_versions mv2 ON mv2.id = ps.version_id
+					WHERE ps.asset_id = ma.id
+				) affected
+				WHERE item_id > 0
+				ORDER BY item_id ASC
+			), '{}'::bigint[])
+		FROM media_assets ma
+		WHERE ma.id = $1`,
+		assetID,
+	).Scan(&libraryID, &itemIDs)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("pg: resolve asset %d owners for outbox invalidation: %w", assetID, err)
+	}
+	return recordCatalogOutboxExec(ctx, tx, CatalogOutboxRecord{
+		Op:        SearchOutboxInvalidate,
+		LibraryID: libraryID,
+		ItemIDs:   itemIDs,
+		AssetIDs:  []int64{assetID},
+	})
+}
+
+func recordCatalogOutboxExec(ctx context.Context, exec txExecer, rec CatalogOutboxRecord) error {
+	normItems := normalizePositiveIDs(rec.ItemIDs)
+	normAssets := normalizePositiveIDs(rec.AssetIDs)
+	normUsers := normalizePositiveIDs(rec.AffectedUserIDs)
+	libID := rec.LibraryID
+	if libID < 0 {
+		libID = 0
+	}
+
+	switch rec.Op {
+	case SearchOutboxUpsert, SearchOutboxDelete:
+		if len(normItems) == 0 {
+			return nil
+		}
+	case SearchOutboxDeleteLibrary, SearchOutboxReindexLibrary:
+		if libID <= 0 {
+			return nil
+		}
+		normItems = []int64{}
+		normAssets = []int64{}
+		normUsers = []int64{}
+	case SearchOutboxInvalidate:
+		if libID <= 0 && len(normItems) == 0 && len(normAssets) == 0 && len(normUsers) == 0 {
+			return nil
+		}
+	default:
+		return fmt.Errorf("pg: invalid search_outbox op %d", rec.Op)
+	}
+
+	if _, err := exec.Exec(ctx, `
+		WITH ins AS (
+			INSERT INTO search_outbox (op, item_ids, library_id, asset_ids, affected_user_ids)
+			VALUES ($1, $2::bigint[], $3, $4::bigint[], $5::bigint[])
+			RETURNING 1
+		)
+		SELECT pg_notify($6, $7) FROM ins`,
+		rec.Op, normItems, libID, normAssets, normUsers, catalogWakeupChannel, catalogWakeupPayload,
+	); err != nil {
+		return fmt.Errorf("pg: insert search_outbox (op=%d, library=%d): %w", rec.Op, libID, err)
+	}
+	return nil
 }
 
 // ApplyLibraryItemCountDeltasTx applies net (library_id, kind) item_count deltas
@@ -180,33 +265,9 @@ func NormalizeLowerTags(tags []string) []string {
 	return out
 }
 
-// PublishOrDeferCatalogDeltaTx publishes a TopicCatalogDelta event atomically
-// inside tx when eventBus implements TxEventPublisher (*bus.PGBus), returning a
-// no-op postCommit callback. For non-transactional buses (*bus.NATSBus,
-// *bus.MemoryBus), it returns a postCommit callback to invoke after tx.Commit().
-func PublishOrDeferCatalogDeltaTx(
-	ctx context.Context,
-	tx pgx.Tx,
-	eventBus bus.Bus,
-	payload any,
-) (postCommit func(), err error) {
-	if eventBus == nil {
-		return func() {}, nil
-	}
-	if txPub, ok := eventBus.(TxEventPublisher); ok && tx != nil {
-		if _, err := txPub.PublishTx(ctx, tx, bus.TopicCatalogDelta, payload); err != nil {
-			return nil, err
-		}
-		return func() {}, nil
-	}
-	return func() {
-		_ = eventBus.Publish(ctx, bus.TopicCatalogDelta, payload)
-	}, nil
-}
-
-func normalizePositiveItemIDs(ids []int64) []int64 {
+func normalizePositiveIDs(ids []int64) []int64 {
 	if len(ids) == 0 {
-		return nil
+		return []int64{}
 	}
 	out := make([]int64, 0, len(ids))
 	for _, id := range ids {
@@ -215,7 +276,7 @@ func normalizePositiveItemIDs(ids []int64) []int64 {
 		}
 	}
 	if len(out) == 0 {
-		return nil
+		return []int64{}
 	}
 	slices.Sort(out)
 	return slices.Compact(out)

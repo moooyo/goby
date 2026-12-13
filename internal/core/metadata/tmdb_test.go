@@ -158,7 +158,7 @@ func TestTMDBScraperMovieSearchDetailsAndServiceIntegration(t *testing.T) {
 		mu     sync.Mutex
 		events []CatalogDeltaEvent
 	)
-	unsub := eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+	unsub := eventBus.Subscribe(bus.TopicCatalogWakeup, func(_ context.Context, ev bus.Event) {
 		var delta CatalogDeltaEvent
 		if err := json.Unmarshal(ev.Payload, &delta); err == nil {
 			mu.Lock()
@@ -270,7 +270,7 @@ func TestTMDBScraperMovieSearchDetailsAndServiceIntegration(t *testing.T) {
 		}
 	}
 
-	// Verify bus.TopicCatalogDelta received both manual_update (seed) and scrape events.
+	// Verify bus.TopicCatalogWakeup received both manual_update (seed) and scrape events.
 	mu.Lock()
 	defer mu.Unlock()
 	if len(events) != 2 {

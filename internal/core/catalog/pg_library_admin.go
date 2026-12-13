@@ -65,26 +65,12 @@ func (r *PGRepository) ListLibraryAdminRecords(ctx context.Context) ([]LibraryAd
 	return out, rows.Err()
 }
 
-// CreateLibraryRecord inserts a new media library row and returns its record.
+// CreateLibraryRecord inserts a new media library row inside a transaction and
+// records a SearchOutboxInvalidate (op=5) entry so all nodes refresh library views.
 func (r *PGRepository) CreateLibraryRecord(ctx context.Context, name, kind, storageURI string) (LibraryAdminRecord, error) {
 	if err := r.ensurePool(); err != nil {
 		return LibraryAdminRecord{}, err
 	}
-	txBus := r.getTxEventBus()
-	if txBus == nil {
-		var rec LibraryAdminRecord
-		err := r.pool.QueryRow(ctx, `
-			INSERT INTO libraries (name, kind, storage_uri)
-			VALUES ($1, $2, $3)
-			RETURNING id, name, kind, storage_uri, default_ordering_scheme`,
-			name, kind, storageURI,
-		).Scan(&rec.ID, &rec.Name, &rec.Kind, &rec.StorageURI, &rec.DefaultOrderingScheme)
-		if err != nil {
-			return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
-		}
-		return rec, nil
-	}
-
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return LibraryAdminRecord{}, fmt.Errorf("catalog: begin create library tx: %w", err)
@@ -101,8 +87,11 @@ func (r *PGRepository) CreateLibraryRecord(ctx context.Context, name, kind, stor
 	if err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
 	}
-	if _, err := pg.PublishOrDeferCatalogDeltaTx(ctx, tx, txBus, map[string]any{"library_id": rec.ID}); err != nil {
-		return LibraryAdminRecord{}, fmt.Errorf("catalog: publish create library delta tx: %w", err)
+	if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+		Op:        pg.SearchOutboxInvalidate,
+		LibraryID: rec.ID,
+	}); err != nil {
+		return LibraryAdminRecord{}, fmt.Errorf("catalog: record create library outbox: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
@@ -112,7 +101,7 @@ func (r *PGRepository) CreateLibraryRecord(ctx context.Context, name, kind, stor
 
 // UpdateLibraryRecord updates mutable attributes on an active media library
 // inside a transaction and emits SearchOutboxReindexLibrary (op=4) when
-// default_ordering_scheme changes.
+// default_ordering_scheme changes, or SearchOutboxInvalidate (op=5) otherwise.
 func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64, name, defaultOrderingScheme *string) (LibraryAdminRecord, error) {
 	if err := r.ensurePool(); err != nil {
 		return LibraryAdminRecord{}, err
@@ -149,15 +138,15 @@ func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64,
 	if err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
 	}
+	outboxOp := pg.SearchOutboxInvalidate
 	if oldScheme != rec.DefaultOrderingScheme {
-		if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxReindexLibrary, rec.ID, nil); err != nil {
-			return LibraryAdminRecord{}, fmt.Errorf("catalog: record library reindex outbox: %w", err)
-		}
+		outboxOp = pg.SearchOutboxReindexLibrary
 	}
-	if txBus := r.getTxEventBus(); txBus != nil {
-		if _, err := pg.PublishOrDeferCatalogDeltaTx(ctx, tx, txBus, map[string]any{"library_id": rec.ID}); err != nil {
-			return LibraryAdminRecord{}, fmt.Errorf("catalog: publish update library delta tx: %w", err)
-		}
+	if err := pg.RecordCatalogOutboxTx(ctx, tx, pg.CatalogOutboxRecord{
+		Op:        outboxOp,
+		LibraryID: rec.ID,
+	}); err != nil {
+		return LibraryAdminRecord{}, fmt.Errorf("catalog: record update library outbox: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return LibraryAdminRecord{}, mapLibraryAdminPGError(err)
@@ -166,8 +155,8 @@ func (r *PGRepository) UpdateLibraryRecord(ctx context.Context, libraryID int64,
 }
 
 // DeleteLibraryRecord deletes a media library by ID inside a transaction and
-// emits SearchOutboxDeleteLibrary (op=3) so Tantivy evicts all documents in the
-// deleted library.
+// emits SearchOutboxDeleteLibrary (op=3) so all nodes evict Tantivy docs and
+// local library caches.
 func (r *PGRepository) DeleteLibraryRecord(ctx context.Context, libraryID int64) error {
 	if err := r.ensurePool(); err != nil {
 		return err
@@ -187,14 +176,6 @@ func (r *PGRepository) DeleteLibraryRecord(ctx context.Context, libraryID int64)
 	}
 	if err := pg.RecordSearchOutboxTx(ctx, tx, pg.SearchOutboxDeleteLibrary, libraryID, nil); err != nil {
 		return fmt.Errorf("catalog: record library delete outbox: %w", err)
-	}
-	if txBus := r.getTxEventBus(); txBus != nil {
-		if _, err := pg.PublishOrDeferCatalogDeltaTx(ctx, tx, txBus, map[string]any{
-			"library_id": libraryID,
-			"deleted":    true,
-		}); err != nil {
-			return fmt.Errorf("catalog: publish delete library delta tx: %w", err)
-		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return mapLibraryAdminPGError(err)

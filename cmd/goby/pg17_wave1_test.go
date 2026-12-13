@@ -78,12 +78,12 @@ func TestPG17Wave1DualChannelBusAndAuthGen(t *testing.T) {
 		"library_id": int64(42),
 		"blob":       strings.Repeat("x", 16384),
 	}
-	if err := pubBus.Publish(ctx, bus.TopicCatalogDelta, largePayload); err != nil {
+	if err := pubBus.Publish(ctx, bus.TopicPlaystate, largePayload); err != nil {
 		t.Fatalf("Publish(>16KB durable): %v", err)
 	}
 
 	gotLarge := make(chan int, 1)
-	unsubLarge := subBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+	unsubLarge := subBus.Subscribe(bus.TopicPlaystate, func(_ context.Context, ev bus.Event) {
 		var m map[string]any
 		if uerr := json.Unmarshal(ev.Payload, &m); uerr == nil {
 			if s, ok := m["blob"].(string); ok {
