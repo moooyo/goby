@@ -58,6 +58,7 @@ export interface UsePlayerInputOptions {
   updateVolume: (nextVol: number, showHud?: boolean) => void;
   updatePlaybackRate: (nextRate: number, showHud?: boolean) => void;
   toggleMute: (showHud?: boolean) => void;
+  toggleNightAudio: () => void;
   cycleSubtitles: () => void;
   toggleFullscreen: () => void;
   togglePip: () => void;
@@ -100,6 +101,7 @@ export function usePlayerInput({
   updateVolume,
   updatePlaybackRate,
   toggleMute,
+  toggleNightAudio,
   cycleSubtitles,
   toggleFullscreen,
   togglePip,
@@ -272,6 +274,11 @@ export function usePlayerInput({
           event.preventDefault();
           toggleMute(true);
           break;
+        case 'a':
+        case 'A':
+          event.preventDefault();
+          toggleNightAudio();
+          break;
         case 'c':
         case 'C':
           event.preventDefault();
@@ -354,6 +361,7 @@ export function usePlayerInput({
     updatePlaybackRate,
     playbackRateRef,
     toggleMute,
+    toggleNightAudio,
     cycleSubtitles,
     toggleFullscreen,
     pipSupported,

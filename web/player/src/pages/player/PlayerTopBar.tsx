@@ -9,6 +9,7 @@ export interface PlayerTopBarProps {
   session: PlaybackSessionResponse | null;
   activeHeightBadge: string;
   wasmAudioActive: boolean;
+  nightAudioActive: boolean;
   videoFitBadge: string;
   localSubtitleLabel?: string;
   hasEpisodes: boolean;
@@ -16,6 +17,7 @@ export interface PlayerTopBarProps {
   showStats: boolean;
   showShortcuts: boolean;
   onExit: () => void;
+  onToggleNightAudio: () => void;
   onCycleVideoFit: () => void;
   onPickLocalSubtitle: () => void;
   onClearLocalSubtitle: () => void;
@@ -34,6 +36,7 @@ export function PlayerTopBar({
   session,
   activeHeightBadge,
   wasmAudioActive,
+  nightAudioActive,
   videoFitBadge,
   localSubtitleLabel,
   hasEpisodes,
@@ -41,6 +44,7 @@ export function PlayerTopBar({
   showStats,
   showShortcuts,
   onExit,
+  onToggleNightAudio,
   onCycleVideoFit,
   onPickLocalSubtitle,
   onClearLocalSubtitle,
@@ -136,6 +140,21 @@ export function PlayerTopBar({
             <span>Episodes</span>
           </button>
         )}
+        <button
+          type="button"
+          className={`btn btn--ghost ${nightAudioActive ? 'is-active' : ''}`}
+          data-testid="toggle-night-audio-btn"
+          title="Night Audio — dialogue boost & dynamic range compression (A)"
+          aria-label="Toggle Night Audio"
+          aria-pressed={nightAudioActive}
+          onClick={(e) => {
+            blurOnPointerClick(e);
+            onToggleNightAudio();
+          }}
+        >
+          <Icon name="audio" size={16} />
+          <span>{nightAudioActive ? 'Night On' : 'Night'}</span>
+        </button>
         <button
           type="button"
           className="btn btn--ghost btn--icon"

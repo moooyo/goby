@@ -3053,3 +3053,47 @@ button.user-pill.is-active {
   height: 100%;
   background: var(--acc, #e5a00d);
 }
+
+/* Dual secondary subtitle overlay (top-safe non-overlapping caption band) */
+.player-secondary-sub {
+  position: absolute;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 16;
+  max-width: min(82%, 920px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.player-secondary-sub__line {
+  padding: 4px 12px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, calc(var(--goby-sub-bg-alpha, 0.72) * 0.9));
+  color: rgba(244, 246, 250, 0.92);
+  font-size: calc(15px * var(--goby-sub-scale, 1));
+  line-height: 1.4;
+  white-space: pre-line;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
+.subtitle-tune-popover__dual {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.subtitle-tune-popover__dual select {
+  width: 100%;
+  margin-top: 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font-size: 12px;
+}

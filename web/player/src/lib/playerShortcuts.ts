@@ -110,6 +110,7 @@ export const PLAYER_SHORTCUT_LEGEND: readonly ShortcutLegendEntry[] = [
   { keys: ['0–9'], description: 'Jump to 0%–90%' },
   { keys: ['<', '>'], description: 'Playback speed down / up' },
   { keys: ['M'], description: 'Mute / Unmute' },
+  { keys: ['A'], description: 'Toggle Night Audio (dialogue boost)' },
   { keys: ['C'], description: 'Cycle subtitle track' },
   { keys: ['[', ']'], description: 'Subtitle sync ±100ms' },
   { keys: ['S'], description: 'Skip active Intro / Credits' },

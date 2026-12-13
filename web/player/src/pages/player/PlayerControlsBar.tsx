@@ -24,6 +24,9 @@ export interface PlayerControlsBarProps {
   activeQualityOptionId: string;
   selectedAudioIdx: number | undefined;
   selectedSubIdx: number;
+  secondarySubIdx: number;
+  secondarySubCandidates: readonly import('../../lib/api.ts').SubtitleTrackDTO[];
+  hasLocalSubtitle: boolean;
   showSubTune: boolean;
   subtitleOffsetMs: number;
   canUpdatePrefs: boolean;
@@ -51,6 +54,7 @@ export interface PlayerControlsBarProps {
   onQualityChange: (nextId: string) => void;
   onAudioChange: (nextIdx: number) => void;
   onSubtitleChange: (nextIdx: number) => void;
+  onSecondarySubtitleChange: (nextIdx: number) => void;
   onToggleSubTune: () => void;
   onCloseSubTune: () => void;
   onAdjustSubtitleOffsetMs: (delta: number) => void;
@@ -81,6 +85,9 @@ export function PlayerControlsBar({
   activeQualityOptionId,
   selectedAudioIdx,
   selectedSubIdx,
+  secondarySubIdx,
+  secondarySubCandidates,
+  hasLocalSubtitle,
   showSubTune,
   subtitleOffsetMs,
   canUpdatePrefs,
@@ -108,6 +115,7 @@ export function PlayerControlsBar({
   onQualityChange,
   onAudioChange,
   onSubtitleChange,
+  onSecondarySubtitleChange,
   onToggleSubTune,
   onCloseSubTune,
   onAdjustSubtitleOffsetMs,
@@ -343,7 +351,7 @@ export function PlayerControlsBar({
                   </select>
                 </label>
 
-                {selectedSubIdx >= 0 && session.subtitle_delivery !== 'burn_in' && (
+                {(selectedSubIdx >= 0 || hasLocalSubtitle) && session.subtitle_delivery !== 'burn_in' && (
                   <div className="subtitle-tune-anchor" ref={subTuneAnchorRef}>
                     <button
                       type="button"
@@ -462,6 +470,27 @@ export function PlayerControlsBar({
                                 value={subBottomOffset}
                                 onChange={(e) => onSubBottomOffsetChange(Number(e.target.value))}
                               />
+                            </label>
+                          </div>
+                        )}
+
+                        {secondarySubCandidates.length > 0 && (
+                          <div className="subtitle-tune-popover__dual">
+                            <label className="subtitle-tune-popover__slider">
+                              <span>Secondary Subtitle (Dual)</span>
+                              <select
+                                aria-label="Secondary subtitle track"
+                                data-testid="secondary-subtitle-select"
+                                value={secondarySubIdx}
+                                onChange={(e) => onSecondarySubtitleChange(Number(e.target.value))}
+                              >
+                                <option value={-1}>Off</option>
+                                {secondarySubCandidates.map((track) => (
+                                  <option key={track.index} value={track.index}>
+                                    {formatSubtitleLabel(track)}
+                                  </option>
+                                ))}
+                              </select>
                             </label>
                           </div>
                         )}

@@ -53,6 +53,9 @@ import {
   parseLocalSubtitleText,
   type LocalSubtitleTrack,
 } from '../lib/subtitles/localSubtitle.ts';
+import { listSecondarySubtitleCandidates } from '../lib/subtitles/dualSubtitle.ts';
+import { VideoAudioEnhancer, type AudioEnhanceMode } from '../lib/audioEnhancer.ts';
+import { useSecondarySubtitle } from './player/useSecondarySubtitle.ts';
 import { PlayerEpisodeDrawer } from './player/PlayerEpisodeDrawer.tsx';
 import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
 import { PlayerOverlays } from './player/PlayerOverlays.tsx';
@@ -119,6 +122,9 @@ export function PlayerPage({
   const [selectedAudioIdx, setSelectedAudioIdx] = useState<number | undefined>(undefined);
   const [negotiatedAudioIdx, setNegotiatedAudioIdx] = useState<number | undefined>(undefined);
   const [selectedSubIdx, setSelectedSubIdx] = useState<number>(-1);
+  const [secondarySubIdx, setSecondarySubIdx] = useState<number>(-1);
+  const [nightAudioMode, setNightAudioMode] = useState<AudioEnhanceMode>('off');
+  const audioEnhancerRef = useRef<VideoAudioEnhancer | null>(null);
   const [subtitleOffsetMs, setSubtitleOffsetMs] = useState<number>(0);
   const [showSubTune, setShowSubTune] = useState<boolean>(false);
   const [renegotiateNonce, setRenegotiateNonce] = useState(0);
@@ -143,6 +149,7 @@ export function PlayerPage({
     setShowShortcuts(false);
     setShowEpisodes(false);
     setLocalSubtitle(null);
+    setSecondarySubIdx(-1);
     setShowMobileSheet(false);
     setShowSubTune(false);
     setSelectedAudioIdx(undefined);
@@ -546,11 +553,49 @@ export function PlayerPage({
     return '';
   }, [activeHlsLevelIdx, hlsLevels, videoHeightPx, qualityCap, sourceVideoMeta]);
 
+  const secondarySubCandidates = useMemo(
+    () => listSecondarySubtitleCandidates(session?.subtitle_tracks, selectedSubIdx),
+    [session?.subtitle_tracks, selectedSubIdx],
+  );
+
+  const secondarySubLines = useSecondarySubtitle({
+    session,
+    secondarySubIdx,
+    positionMs,
+    subtitleOffsetMs,
+  });
+
+  useEffect(() => {
+    return () => {
+      audioEnhancerRef.current?.destroy();
+      audioEnhancerRef.current = null;
+    };
+  }, []);
+
+  const toggleNightAudio = useCallback(() => {
+    setNightAudioMode((prev) => {
+      const next: AudioEnhanceMode = prev === 'night' ? 'off' : 'night';
+      if (!audioEnhancerRef.current) {
+        audioEnhancerRef.current = new VideoAudioEnhancer();
+      }
+      const ok = audioEnhancerRef.current.apply(videoRef.current, next);
+      if (!ok && next === 'night') {
+        onNotify('Night Audio is unavailable in this browser.');
+        return 'off';
+      }
+      flashHud(next === 'night' ? 'Night Audio: On' : 'Night Audio: Off', 'audio');
+      return next;
+    });
+  }, [flashHud, onNotify]);
+
   const handleSubtitleChange = useCallback(
     (nextIdx: number) => {
       subPreferenceTouchedRef.current = true;
       setLocalSubtitle(null);
       setSelectedSubIdx(nextIdx);
+      if (nextIdx >= 0 && nextIdx === secondarySubIdx) {
+        setSecondarySubIdx(-1);
+      }
       if (nextIdx < 0) {
         setShowSubTune(false);
       }
@@ -738,6 +783,7 @@ export function PlayerPage({
     updateVolume,
     updatePlaybackRate,
     toggleMute,
+    toggleNightAudio,
     cycleSubtitles,
     toggleFullscreen,
     togglePip,
@@ -1080,6 +1126,15 @@ export function PlayerPage({
 
         <canvas ref={assCanvasRef} className="player-ass-canvas" data-subtitle-layer="ass" aria-hidden="true" />
         <canvas ref={pgsCanvasRef} className="player-ass-canvas" data-subtitle-layer="bitmap" aria-hidden="true" />
+        {secondarySubLines.length > 0 && (
+          <div className="player-secondary-sub" data-testid="player-secondary-sub" aria-live="off">
+            {secondarySubLines.map((line, i) => (
+              <div key={i} className="player-secondary-sub__line">
+                {line}
+              </div>
+            ))}
+          </div>
+        )}
 
         <PlayerOverlays
           hudFeedback={hudFeedback}
@@ -1179,6 +1234,7 @@ export function PlayerPage({
         session={session}
         activeHeightBadge={activeHeightBadge}
         wasmAudioActive={wasmAudioActive}
+        nightAudioActive={nightAudioMode === 'night'}
         videoFitBadge={formatVideoFitShortBadge(videoFit)}
         localSubtitleLabel={localSubtitle?.label}
         hasEpisodes={hasEpisodes}
@@ -1186,6 +1242,7 @@ export function PlayerPage({
         showStats={showStats}
         showShortcuts={showShortcuts}
         onExit={handleExit}
+        onToggleNightAudio={toggleNightAudio}
         onCycleVideoFit={cycleVideoFit}
         onPickLocalSubtitle={() => localSubInputRef.current?.click()}
         onClearLocalSubtitle={() => {
@@ -1222,6 +1279,9 @@ export function PlayerPage({
         activeQualityOptionId={activeQualityOptionId}
         selectedAudioIdx={selectedAudioIdx}
         selectedSubIdx={selectedSubIdx}
+        secondarySubIdx={secondarySubIdx}
+        secondarySubCandidates={secondarySubCandidates}
+        hasLocalSubtitle={localSubtitle !== null}
         showSubTune={showSubTune}
         subtitleOffsetMs={subtitleOffsetMs}
         canUpdatePrefs={Boolean(onUpdatePrefs)}
@@ -1277,6 +1337,7 @@ export function PlayerPage({
         onQualityChange={handleQualityChange}
         onAudioChange={handleAudioChange}
         onSubtitleChange={handleSubtitleChange}
+        onSecondarySubtitleChange={setSecondarySubIdx}
         onToggleSubTune={() => setShowSubTune((v) => !v)}
         onCloseSubTune={() => setShowSubTune(false)}
         onAdjustSubtitleOffsetMs={handleAdjustSubtitleOffsetMs}
