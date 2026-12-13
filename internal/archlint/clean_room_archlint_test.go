@@ -19,7 +19,16 @@ import (
 const (
 	cleanRoomMaxFilesPerPkg = 40
 	cleanRoomMaxLOCPerPkg   = 12000
+	cmdGobyMaxLOC           = 2000
 )
+
+var forbiddenCmdGobySQLCalls = map[string]bool{
+	"Query":     true,
+	"QueryRow":  true,
+	"Exec":      true,
+	"SendBatch": true,
+	"Begin":     true,
+}
 
 var cleanRoomTopDirs = []string{
 	"internal/kernel",
@@ -169,10 +178,34 @@ func TestCleanRoomArchitectureGuardrails(t *testing.T) {
 					t.Errorf("%s (core/ingest) imports %q; fast scan ingest must remain decoupled from metadata enrichment", relPath, imp)
 				}
 			}
+
+			// 7a. Composition root cmd/goby must never import SQL or pgx drivers directly.
+			if pkgDir == "cmd/goby" {
+				if imp == "database/sql" || imp == "github.com/jackc/pgx" || strings.HasPrefix(imp, "github.com/jackc/pgx/") {
+					t.Errorf("%s (cmd/goby) imports %q; composition root must remain SQL/pgx-free", relPath, imp)
+				}
+			}
+		}
+
+		// 7b. Composition root cmd/goby must not invoke raw SQL query/exec methods indirectly (e.g. via pg.Pools).
+		if pkgDir == "cmd/goby" {
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || !forbiddenCmdGobySQLCalls[sel.Sel.Name] {
+					return true
+				}
+				pos := fset.Position(sel.Sel.Pos())
+				t.Errorf("%s:%d (cmd/goby) calls .%s(...); move SQL execution into owning internal/* store packages", relPath, pos.Line, sel.Sel.Name)
+				return true
+			})
 		}
 	})
 
-	// 7. Cohesion budgets per clean-room package.
+	// 8. Cohesion budgets per clean-room package.
 	for pkg, st := range statsByPkg {
 		if !isCleanRoomPkg(pkg) {
 			continue
@@ -183,6 +216,15 @@ func TestCleanRoomArchitectureGuardrails(t *testing.T) {
 		if st.loc > cleanRoomMaxLOCPerPkg {
 			t.Errorf("package %s has %d non-test LOC (max %d); split by subdomain", pkg, st.loc, cleanRoomMaxLOCPerPkg)
 		}
+	}
+
+	// 9. Permanent composition-root LOC cap for cmd/goby.
+	cmdGobyStats := statsByPkg["cmd/goby"]
+	if cmdGobyStats == nil {
+		t.Fatalf("cmd/goby package stats missing from clean-room walk")
+	}
+	if cmdGobyStats.loc > cmdGobyMaxLOC {
+		t.Errorf("package cmd/goby has %d non-test LOC (max %d); keep cmd/goby a thin composition root", cmdGobyStats.loc, cmdGobyMaxLOC)
 	}
 }
 

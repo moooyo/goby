@@ -8,11 +8,11 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
+	"github.com/moooyo/goby/internal/api/router"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/compute"
@@ -23,13 +23,10 @@ import (
 	"github.com/moooyo/goby/internal/core/media"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playstate"
-	mpcompute "github.com/moooyo/goby/internal/mediaplane/compute"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/cluster"
 	"github.com/moooyo/goby/internal/platform/pg"
-	"github.com/moooyo/goby/internal/platform/s3client"
-	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -44,20 +41,30 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parseSlogLevel(cfg.LogLevel)}))
 
+	ok := false
+	var cleanups []func()
+	addCleanup := func(fn func()) { cleanups = append(cleanups, fn) }
+	defer func() {
+		if !ok {
+			for i := len(cleanups) - 1; i >= 0; i-- {
+				cleanups[i]()
+			}
+		}
+	}()
+
 	pools, err := pg.Open(ctx, cfg.pgConfig())
 	if err != nil {
 		return nil, fmt.Errorf("goby-next: open postgres pools: %w", err)
 	}
+	addCleanup(pools.Close)
 
 	directPool := pools.DirectPool()
 	if err := pg.Migrate(ctx, directPool); err != nil {
-		pools.Close()
 		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
 	}
 
 	backendKind, err := bus.ParseBackendKind(cfg.BusBackend)
 	if err != nil {
-		pools.Close()
 		return nil, fmt.Errorf("goby-next: parse event bus backend: %w", err)
 	}
 	eventBus, err := bus.NewDeferred(ctx, bus.BusConfig{
@@ -71,64 +78,27 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		NATSReplicas:      cfg.NATSReplicas,
 	})
 	if err != nil {
-		pools.Close()
 		return nil, fmt.Errorf("goby-next: start event bus (%s): %w", backendKind, err)
 	}
+	addCleanup(func() { _ = eventBus.Close() })
 
-	ringStore, err := segcache.NewRingStoreWithConfig(segcache.Config{
-		MaxBytes: int64(cfg.SegCacheMaxMB) << 20,
-		SpillDir: cfg.SegCacheSpillDir,
-		NodeID:   cfg.NodeID,
+	blobStore, s3c, err := blob.BuildStore(blob.StoreConfig{
+		BlobDir:        cfg.BlobDir,
+		S3Endpoint:     cfg.S3Endpoint,
+		S3Region:       cfg.S3Region,
+		S3Bucket:       cfg.S3Bucket,
+		S3AccessKey:    cfg.S3AccessKey,
+		S3SecretKey:    cfg.S3SecretKey,
+		S3SessionToken: cfg.S3SessionToken,
+		S3Prefix:       cfg.S3Prefix,
+		S3PathStyle:    cfg.S3PathStyle,
 	})
 	if err != nil {
-		_ = eventBus.Close()
-		pools.Close()
-		return nil, fmt.Errorf("goby-next: init segcache: %w", err)
-	}
-
-	var (
-		blobStore blob.Store
-		s3c       *s3client.Client
-	)
-	if cfg.S3Endpoint != "" && cfg.S3Bucket != "" {
-		var s3Err error
-		s3c, s3Err = s3client.New(s3client.Config{
-			Endpoint:        cfg.S3Endpoint,
-			Region:          cfg.S3Region,
-			Bucket:          cfg.S3Bucket,
-			AccessKeyID:     cfg.S3AccessKey,
-			SecretAccessKey: cfg.S3SecretKey,
-			SessionToken:    cfg.S3SessionToken,
-			UsePathStyle:    cfg.S3PathStyle,
-		})
-		if s3Err != nil {
-			_ = ringStore.Close()
-			_ = eventBus.Close()
-			pools.Close()
-			return nil, fmt.Errorf("goby-next: init S3 client: %w", s3Err)
-		}
-		blobStore, err = blob.NewS3Store(s3c, cfg.S3Prefix)
-		if err != nil {
-			_ = ringStore.Close()
-			_ = eventBus.Close()
-			pools.Close()
-			return nil, fmt.Errorf("goby-next: init S3 blob store: %w", err)
-		}
-	} else {
-		blobDir := cfg.BlobDir
-		if blobDir == "" {
-			blobDir = filepath.Join(os.TempDir(), "goby-blobs")
-		}
-		blobStore, err = blob.NewLocalCAS(blobDir)
-		if err != nil {
-			_ = ringStore.Close()
-			_ = eventBus.Close()
-			pools.Close()
-			return nil, fmt.Errorf("goby-next: init local blob CAS: %w", err)
-		}
+		return nil, fmt.Errorf("goby-next: %w", err)
 	}
 
 	storageCache := storage.NewConfinedCache(cfg.MediaRoot)
+	addCleanup(storageCache.Close)
 	assetResolver := media.NewPGAssetResolver(pools.Foreground, storageCache)
 	libAdmin := adminapi.NewLibraryAdmin(catalog.NewPGRepository(pools.Foreground), eventBus, cfg.MediaRoot)
 	setupLock := newPGSetupLock(pools)
@@ -143,7 +113,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		Pools:             pools,
 		Bus:               eventBus,
 		Blobs:             blobStore,
-		Segments:          ringStore,
 		SegmentS3Client:   s3c,
 		SegmentS3Prefix:   cfg.S3Prefix,
 		KeyRingStore:      identity.NewPGSecurityKeyStore(pools.Foreground),
@@ -175,19 +144,15 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 
 	node, err := NewNode(cfg, deps)
 	if err != nil {
-		_ = ringStore.Close()
-		storageCache.Close()
-		_ = eventBus.Close()
-		pools.Close()
 		return nil, err
 	}
 	node.ownsPools = true
 	node.ownsBus = true
 	node.ownedStorage = storageCache
-	node.ownedRingStore = ringStore
 	if node.ticketSigner != nil {
 		node.ticketSigner.SetRequireAuthGen(true)
 	}
+	ok = true
 	if err := applyEnvBootstrap(ctx, cfg, node, setupLock, libAdmin); err != nil {
 		_ = node.Close(context.Background())
 		return nil, err
@@ -247,83 +212,31 @@ func (n *Node) Start(ctx context.Context) error {
 	}
 
 	n.helperRuntime.Start(ctx)
-
-	if n.searchClient != nil {
-		searchStartCtx, searchStartCancel := context.WithTimeout(ctx, 15*time.Second)
-		if startErr := n.searchClient.Start(searchStartCtx); startErr != nil {
-			n.logger.Warn("tantivy goby-search startup failed; falling back to PostgreSQL search",
-				"node_id", n.cfg.NodeID,
-				"err", startErr,
-			)
-		} else if n.searchSyncer != nil {
-			n.searchSyncer.Start(ctx)
-		}
-		searchStartCancel()
-	}
-
+	n.searchRuntime.Start(ctx)
 	n.playstate.Start(ctx)
 	n.jobsRunner.Start(ctx)
 	n.startPeriodicJobs(ctx)
 
-	if strings.TrimSpace(n.cfg.ListenAddr) != "" {
-		ln, err := net.Listen("tcp", n.cfg.ListenAddr)
+	if addr := strings.TrimSpace(n.cfg.ListenAddr); addr != "" {
+		ln, srv, err := n.startHTTPListener("primary", addr, n.primaryHandler, "enable_emby", n.cfg.EnableEmby)
 		if err != nil {
 			_ = n.Close(context.Background())
-			return fmt.Errorf("goby-next: listen primary %s: %w", n.cfg.ListenAddr, err)
-		}
-		srv := &http.Server{
-			Handler:           n.primaryHandler,
-			Protocols:         newH2CProtocols(),
-			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       60 * time.Second,
+			return err
 		}
 		n.mu.Lock()
-		n.primaryLn = ln
-		n.primarySrv = srv
+		n.primaryLn, n.primarySrv = ln, srv
 		n.mu.Unlock()
-
-		n.srvWG.Add(1)
-		go func() {
-			defer n.srvWG.Done()
-			n.logger.Info("goby-next primary listener started",
-				"node_id", n.cfg.NodeID,
-				"addr", ln.Addr().String(),
-				"enable_emby", n.cfg.EnableEmby,
-			)
-			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				n.logger.Error("primary HTTP server exited with error", "node_id", n.cfg.NodeID, "err", err)
-			}
-		}()
 	}
 
-	if n.internalHandler != nil && strings.TrimSpace(n.cfg.InternalListenAddr) != "" {
-		ln, err := net.Listen("tcp", n.cfg.InternalListenAddr)
+	if addr := strings.TrimSpace(n.cfg.InternalListenAddr); n.internalHandler != nil && addr != "" {
+		ln, srv, err := n.startHTTPListener("internal", addr, n.internalHandler)
 		if err != nil {
 			_ = n.Close(context.Background())
-			return fmt.Errorf("goby-next: listen internal %s: %w", n.cfg.InternalListenAddr, err)
-		}
-		srv := &http.Server{
-			Handler:           n.internalHandler,
-			Protocols:         newH2CProtocols(),
-			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       60 * time.Second,
+			return err
 		}
 		n.mu.Lock()
-		n.internalLn = ln
-		n.internalSrv = srv
+		n.internalLn, n.internalSrv = ln, srv
 		n.mu.Unlock()
-
-		n.srvWG.Add(1)
-		go func() {
-			defer n.srvWG.Done()
-			n.logger.Info("goby-next internal listener started",
-				"node_id", n.cfg.NodeID,
-				"addr", ln.Addr().String(),
-			)
-			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				n.logger.Error("internal HTTP server exited with error", "node_id", n.cfg.NodeID, "err", err)
-			}
-		}()
 	}
 
 	if n.leaseManager != nil {
@@ -336,14 +249,27 @@ func (n *Node) Start(ctx context.Context) error {
 	return nil
 }
 
-// newH2CProtocols enables HTTP/1.1 alongside unencrypted HTTP/2 (h2c) so LAN,
-// Docker, and proxy-to-origin connections multiplex concurrent segment pulls
-// over a single TCP connection without external dependencies.
-func newH2CProtocols() *http.Protocols {
-	var protocols http.Protocols
-	protocols.SetHTTP1(true)
-	protocols.SetUnencryptedHTTP2(true)
-	return &protocols
+func (n *Node) startHTTPListener(label, addr string, handler http.Handler, extraAttrs ...any) (net.Listener, *http.Server, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("goby-next: listen %s %s: %w", label, addr, err)
+	}
+	srv := &http.Server{
+		Handler:           handler,
+		Protocols:         router.NewH2CProtocols(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	logAttrs := append([]any{"node_id", n.cfg.NodeID, "addr", ln.Addr().String()}, extraAttrs...)
+	n.srvWG.Add(1)
+	go func() {
+		defer n.srvWG.Done()
+		n.logger.Info("goby-next "+label+" listener started", logAttrs...)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			n.logger.Error(label+" HTTP server exited with error", "node_id", n.cfg.NodeID, "err", err)
+		}
+	}()
+	return ln, srv, nil
 }
 
 // Close gracefully shuts down HTTP listeners, jobs runner, playstate flusher,
@@ -365,21 +291,20 @@ func (n *Node) Close(ctx context.Context) error {
 	n.mu.Unlock()
 
 	var errs []error
+	addErr := func(err error) {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if n.leaseManager != nil {
-		if err := n.leaseManager.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
+		addErr(n.leaseManager.Close(ctx))
 	}
-	if primarySrv != nil {
-		if err := primarySrv.Shutdown(ctx); err != nil {
-			_ = primarySrv.Close()
-			errs = append(errs, err)
-		}
-	}
-	if internalSrv != nil {
-		if err := internalSrv.Shutdown(ctx); err != nil {
-			_ = internalSrv.Close()
-			errs = append(errs, err)
+	for _, srv := range []*http.Server{primarySrv, internalSrv} {
+		if srv != nil {
+			if err := srv.Shutdown(ctx); err != nil {
+				_ = srv.Close()
+				errs = append(errs, err)
+			}
 		}
 	}
 	n.srvWG.Wait()
@@ -390,69 +315,34 @@ func (n *Node) Close(ctx context.Context) error {
 		n.playstate.Stop()
 	}
 	if n.scheduler != nil {
-		if err := n.scheduler.Close(); err != nil {
-			errs = append(errs, err)
-		}
+		addErr(n.scheduler.Close())
 	}
-	if n.peerStore != nil {
-		if err := n.peerStore.WaitReplications(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if n.ownedTieredStore != nil {
-		if err := n.ownedTieredStore.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if n.ownedRingStore != nil {
-		if err := n.ownedRingStore.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if n.searchSyncer != nil {
-		n.searchSyncer.Close()
-	}
-	if n.searchClient != nil {
-		if err := n.searchClient.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if err := n.helperRuntime.Close(ctx); err != nil {
-		errs = append(errs, err)
-	}
+	addErr(n.segStack.Close(ctx))
+	addErr(n.searchRuntime.Close(ctx))
+	addErr(n.helperRuntime.Close(ctx))
 	if n.codecProvider != nil {
 		n.codecProvider.Close()
 	}
 	if n.workers != nil {
-		if err := n.workers.Close(); err != nil {
-			errs = append(errs, err)
-		}
+		addErr(n.workers.Close())
 	}
 	if n.apiV1 != nil {
-		if err := n.apiV1.Close(); err != nil {
-			errs = append(errs, err)
-		}
+		addErr(n.apiV1.Close())
 	}
 	if n.embyAdapter != nil {
-		if err := n.embyAdapter.Close(); err != nil {
-			errs = append(errs, err)
-		}
+		addErr(n.embyAdapter.Close())
 	}
 	if n.unsubCatalog != nil {
 		n.unsubCatalog()
 	}
 	if n.identity != nil {
-		if err := n.identity.Close(); err != nil {
-			errs = append(errs, err)
-		}
+		addErr(n.identity.Close())
 	}
 	if n.ownedStorage != nil {
 		n.ownedStorage.Close()
 	}
 	if n.ownsBus && n.eventBus != nil {
-		if err := n.eventBus.Close(); err != nil {
-			errs = append(errs, err)
-		}
+		addErr(n.eventBus.Close())
 	}
 	if n.ownsPools && n.pools != nil {
 		n.pools.Close()
@@ -498,82 +388,4 @@ func (n *Node) stopPeriodicJobs() {
 		cancel()
 	}
 	n.bgWG.Wait()
-}
-
-// buildInternalHandler mounts strictly the mutual-HMAC authenticated peer-to-peer
-// internal routes (/internal/v1/segments/* and /internal/v1/compute/segment) for
-// dedicated private-interface isolation when GOBY_INTERNAL_LISTEN_ADDR is set.
-func buildInternalHandler(peerSegH, peerComputeH http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		switch {
-		case strings.HasPrefix(p, "/internal/v1/segments/"):
-			if peerSegH != nil {
-				peerSegH.ServeHTTP(w, r)
-				return
-			}
-			http.NotFound(w, r)
-		case p == mpcompute.InternalComputeSegmentPath:
-			if peerComputeH != nil {
-				peerComputeH.ServeHTTP(w, r)
-				return
-			}
-			http.NotFound(w, r)
-		default:
-			http.NotFound(w, r)
-		}
-	})
-}
-
-func isExplicitWebUIPath(p string) bool {
-	if p == "/" || p == "/admin" || strings.HasPrefix(p, "/admin/") || strings.HasPrefix(p, "/assets/") {
-		return true
-	}
-	switch p {
-	case "/index.html", "/favicon.ico", "/favicon.svg", "/manifest.webmanifest":
-		return true
-	}
-	return false
-}
-
-// buildPrimaryHandler mounts native /healthz, /admin/v1/*, /api/v1/*, /media/v1/*,
-// internal peer-segment / compute-owner routes, optional embedded/static Web UI
-// (/ and /admin/), and the Emby compatibility adapter with strict prefix isolation
-// so neither the Web UI nor Emby can ever shadow core API routes.
-func buildPrimaryHandler(adminH, apiV1H, mediaH, peerSegH, peerComputeH, embyH, uiH http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		switch {
-		case p == "/healthz" || p == "/admin/v1" || strings.HasPrefix(p, "/admin/v1/"):
-			adminH.ServeHTTP(w, r)
-		case p == "/api/v1" || strings.HasPrefix(p, "/api/v1/"):
-			apiV1H.ServeHTTP(w, r)
-		case p == "/media/v1" || strings.HasPrefix(p, "/media/v1/"):
-			mediaH.ServeHTTP(w, r)
-		case strings.HasPrefix(p, "/internal/v1/segments/"):
-			if peerSegH != nil {
-				peerSegH.ServeHTTP(w, r)
-				return
-			}
-			http.NotFound(w, r)
-		case p == mpcompute.InternalComputeSegmentPath:
-			if peerComputeH != nil {
-				peerComputeH.ServeHTTP(w, r)
-				return
-			}
-			http.NotFound(w, r)
-		case uiH != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) && isExplicitWebUIPath(p):
-			uiH.ServeHTTP(w, r)
-		default:
-			if embyH != nil {
-				embyH.ServeHTTP(w, r)
-				return
-			}
-			if uiH != nil {
-				uiH.ServeHTTP(w, r)
-				return
-			}
-			http.NotFound(w, r)
-		}
-	})
 }

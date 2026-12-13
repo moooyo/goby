@@ -100,6 +100,109 @@ type Config struct {
 	BootstrapLibraryPath   string
 }
 
+type envParser struct {
+	getenv func(string) string
+	err    error
+}
+
+func (p *envParser) str(key, def string) string {
+	if v := strings.TrimSpace(p.getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func (p *envParser) lower(key, def string) string {
+	return strings.ToLower(p.str(key, def))
+}
+
+func (p *envParser) boolVal(key string, def bool) bool {
+	raw := strings.TrimSpace(p.getenv(key))
+	if p.err != nil || raw == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(raw)
+	if err != nil {
+		p.err = fmt.Errorf("config: invalid %s %q: %w", key, raw, err)
+		return def
+	}
+	return b
+}
+
+func (p *envParser) parsePosInt(key string, bitSize int) (int64, bool) {
+	raw := strings.TrimSpace(p.getenv(key))
+	if p.err != nil || raw == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(raw, 10, bitSize)
+	if err != nil || v <= 0 {
+		p.err = fmt.Errorf("config: invalid %s %q: must be positive integer", key, raw)
+		return 0, false
+	}
+	return v, true
+}
+
+func (p *envParser) posInt(key string, def int) int {
+	if v, ok := p.parsePosInt(key, strconv.IntSize); ok {
+		return int(v)
+	}
+	return def
+}
+
+func (p *envParser) posInt32(key string, def int32) int32 {
+	if v, ok := p.parsePosInt(key, 32); ok {
+		return int32(v)
+	}
+	return def
+}
+
+func (p *envParser) posInt64(key string, def int64) int64 {
+	if v, ok := p.parsePosInt(key, 64); ok {
+		return v
+	}
+	return def
+}
+
+func (p *envParser) intRange(key string, def, minVal, maxVal int) int {
+	raw := strings.TrimSpace(p.getenv(key))
+	if p.err != nil || raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < minVal || v > maxVal {
+		p.err = fmt.Errorf("config: invalid %s %q: must be integer in [%d, %d]", key, raw, minVal, maxVal)
+		return def
+	}
+	return v
+}
+
+func (p *envParser) durationMaxSec(key string, maxSec int) time.Duration {
+	raw := strings.TrimSpace(p.getenv(key))
+	if p.err != nil || raw == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 || d > time.Duration(maxSec)*time.Second {
+		p.err = fmt.Errorf("config: invalid %s %q: must be duration in (0s, %ds]", key, raw, maxSec)
+		return 0
+	}
+	return d
+}
+
+func (p *envParser) keyRing(keysEnv, fileEnv string) (string, string) {
+	keys := p.getenv(keysEnv)
+	file := strings.TrimSpace(p.getenv(fileEnv))
+	if p.err == nil && strings.TrimSpace(keys) == "" && file != "" {
+		raw, err := identity.ReadKeyRingFile(file)
+		if err != nil {
+			p.err = fmt.Errorf("config: read %s %q: %w", fileEnv, file, err)
+			return "", file
+		}
+		keys = raw
+	}
+	return keys, file
+}
+
 // LoadConfigFromEnv reads goby-next configuration from process environment variables.
 func LoadConfigFromEnv() (Config, error) {
 	return LoadConfig(os.Getenv)
@@ -110,8 +213,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
+	p := envParser{getenv: getenv}
 
-	nodeID := strings.TrimSpace(getenv("GOBY_NODE_ID"))
+	nodeID := p.str("GOBY_NODE_ID", "")
 	if nodeID == "" {
 		if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
 			nodeID = "goby-" + strings.TrimSpace(host)
@@ -120,200 +224,21 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		}
 	}
 
-	listenAddr := strings.TrimSpace(getenv("GOBY_LISTEN"))
-	if listenAddr == "" {
-		listenAddr = defaultListenAddr
-	}
-
-	enableEmby := true
-	if raw := strings.TrimSpace(getenv("GOBY_ENABLE_EMBY")); raw != "" {
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("config: invalid GOBY_ENABLE_EMBY %q: %w", raw, err)
-		}
-		enableEmby = b
-	}
-
-	serveUI := true
-	if raw := strings.TrimSpace(getenv("GOBY_SERVE_UI")); raw != "" {
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("config: invalid GOBY_SERVE_UI %q: %w", raw, err)
-		}
-		serveUI = b
-	}
-
-	autoSecrets := false
-	if raw := strings.TrimSpace(getenv("GOBY_AUTO_SECRETS")); raw != "" {
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("config: invalid GOBY_AUTO_SECRETS %q: %w", raw, err)
-		}
-		autoSecrets = b
-	}
-
-	segCacheMaxMB := defaultSegCacheMaxMB
-	if raw := strings.TrimSpace(getenv("GOBY_SEGCACHE_MAX_MB")); raw != "" {
-		v, err := strconv.Atoi(raw)
-		if err != nil || v <= 0 {
-			return Config{}, fmt.Errorf("config: invalid GOBY_SEGCACHE_MAX_MB %q: must be positive integer", raw)
-		}
-		segCacheMaxMB = v
-	}
-
-	transcodeGridMS := defaultTranscodeGridMS
-	if raw := strings.TrimSpace(getenv("GOBY_TRANSCODE_GRID_MS")); raw != "" {
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || v <= 0 {
-			return Config{}, fmt.Errorf("config: invalid GOBY_TRANSCODE_GRID_MS %q: must be positive integer", raw)
-		}
-		transcodeGridMS = v
-	}
-
-	s3PathStyle := false
-	if raw := strings.TrimSpace(getenv("GOBY_S3_PATH_STYLE")); raw != "" {
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("config: invalid GOBY_S3_PATH_STYLE %q: %w", raw, err)
-		}
-		s3PathStyle = b
-	}
-
-	pgFGConns := pg.DefaultForegroundConns
-	if raw := strings.TrimSpace(getenv("GOBY_PG_FG_CONNS")); raw != "" {
-		v, err := strconv.ParseInt(raw, 10, 32)
-		if err != nil || v <= 0 {
-			return Config{}, fmt.Errorf("config: invalid GOBY_PG_FG_CONNS %q: must be positive integer", raw)
-		}
-		pgFGConns = int32(v)
-	}
-
-	pgBGConns := pg.DefaultBackgroundConns
-	if raw := strings.TrimSpace(getenv("GOBY_PG_BG_CONNS")); raw != "" {
-		v, err := strconv.ParseInt(raw, 10, 32)
-		if err != nil || v <= 0 {
-			return Config{}, fmt.Errorf("config: invalid GOBY_PG_BG_CONNS %q: must be positive integer", raw)
-		}
-		pgBGConns = int32(v)
-	}
-
-	pgSimpleProtocol := false
-	if raw := strings.TrimSpace(getenv("GOBY_PG_SIMPLE_PROTOCOL")); raw != "" {
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("config: invalid GOBY_PG_SIMPLE_PROTOCOL %q: %w", raw, err)
-		}
-		pgSimpleProtocol = b
-	}
-
-	warmPoolSize := 0
-	if raw := strings.TrimSpace(getenv("GOBY_WARM_POOL_SIZE")); raw != "" {
-		v, err := strconv.Atoi(raw)
-		if err != nil || v <= 0 {
-			return Config{}, fmt.Errorf("config: invalid GOBY_WARM_POOL_SIZE %q: must be positive integer", raw)
-		}
-		warmPoolSize = v
-	}
-
-	maxPoolSlots := 0
-	if raw := strings.TrimSpace(getenv("GOBY_MAX_POOL_SLOTS")); raw != "" {
-		v, err := strconv.Atoi(raw)
-		if err != nil || v <= 0 || v > 4096 {
-			return Config{}, fmt.Errorf("config: invalid GOBY_MAX_POOL_SLOTS %q: must be integer in [1, 4096]", raw)
-		}
-		maxPoolSlots = v
-	}
-
-	var queueTimeout time.Duration
-	if raw := strings.TrimSpace(getenv("GOBY_QUEUE_TIMEOUT")); raw != "" {
-		d, err := time.ParseDuration(raw)
-		if err != nil || d <= 0 || d > 60*time.Second {
-			return Config{}, fmt.Errorf("config: invalid GOBY_QUEUE_TIMEOUT %q: must be duration in (0s, 60s]", raw)
-		}
-		queueTimeout = d
-	}
-
-	maxJobsPerHelper := 0
-	if raw := strings.TrimSpace(getenv("GOBY_MAX_JOBS_PER_HELPER")); raw != "" {
-		v, err := strconv.Atoi(raw)
-		if err != nil || v <= 0 {
-			return Config{}, fmt.Errorf("config: invalid GOBY_MAX_JOBS_PER_HELPER %q: must be positive integer", raw)
-		}
-		maxJobsPerHelper = v
-	}
-
 	var peerURLs []string
-	if raw := strings.TrimSpace(getenv("GOBY_PEER_URLS")); raw != "" {
+	if raw := p.str("GOBY_PEER_URLS", ""); raw != "" {
 		for part := range strings.SplitSeq(raw, ",") {
-			u := strings.TrimRight(strings.TrimSpace(part), "/")
-			if u != "" {
+			if u := strings.TrimRight(strings.TrimSpace(part), "/"); u != "" {
 				peerURLs = append(peerURLs, u)
 			}
 		}
 	}
 
-	logLevel := strings.ToLower(strings.TrimSpace(getenv("GOBY_LOG_LEVEL")))
-	if logLevel == "" {
-		logLevel = defaultLogLevel
-	}
-
-	databaseURL := strings.TrimSpace(getenv("GOBY_DATABASE_URL"))
-	directDatabaseURL := strings.TrimSpace(getenv("GOBY_DATABASE_DIRECT_URL"))
-	if directDatabaseURL == "" {
-		directDatabaseURL = databaseURL
-	}
-
-	busBackend := strings.ToLower(strings.TrimSpace(getenv("GOBY_BUS_BACKEND")))
-	if busBackend == "" {
-		busBackend = string(bus.BackendPGOutbox)
-	}
-	searchBackend := strings.ToLower(strings.TrimSpace(getenv("GOBY_SEARCH_BACKEND")))
-	if searchBackend == "" {
-		searchBackend = "tantivy"
-	}
-	natsStream := strings.TrimSpace(getenv("GOBY_NATS_STREAM"))
-	if natsStream == "" {
-		natsStream = bus.DefaultNATSStream
-	}
-	natsReplicas := 0
-	if raw := strings.TrimSpace(getenv("GOBY_NATS_REPLICAS")); raw != "" {
-		v, err := strconv.Atoi(raw)
-		if err != nil || v < 1 || v > 5 {
-			return Config{}, fmt.Errorf("config: invalid GOBY_NATS_REPLICAS %q: must be integer in [1, 5]", raw)
-		}
-		natsReplicas = v
-	}
-	allowSharedFSBlobs := false
-	if raw := strings.TrimSpace(getenv("GOBY_ALLOW_SHARED_FS_BLOBS")); raw != "" {
-		b, err := strconv.ParseBool(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("config: invalid GOBY_ALLOW_SHARED_FS_BLOBS %q: %w", raw, err)
-		}
-		allowSharedFSBlobs = b
-	}
-
-	ticketKeys := getenv("GOBY_TICKET_KEYS")
-	ticketKeysFile := strings.TrimSpace(getenv("GOBY_TICKET_KEYS_FILE"))
-	if strings.TrimSpace(ticketKeys) == "" && ticketKeysFile != "" {
-		raw, err := identity.ReadKeyRingFile(ticketKeysFile)
-		if err != nil {
-			return Config{}, fmt.Errorf("config: read GOBY_TICKET_KEYS_FILE %q: %w", ticketKeysFile, err)
-		}
-		ticketKeys = raw
-	}
-
-	workerSharedKeys := getenv("GOBY_WORKER_SHARED_KEYS")
-	workerKeysFile := strings.TrimSpace(getenv("GOBY_WORKER_KEYS_FILE"))
-	if strings.TrimSpace(workerSharedKeys) == "" && workerKeysFile != "" {
-		raw, err := identity.ReadKeyRingFile(workerKeysFile)
-		if err != nil {
-			return Config{}, fmt.Errorf("config: read GOBY_WORKER_KEYS_FILE %q: %w", workerKeysFile, err)
-		}
-		workerSharedKeys = raw
-	}
+	databaseURL := p.str("GOBY_DATABASE_URL", "")
+	ticketKeys, ticketKeysFile := p.keyRing("GOBY_TICKET_KEYS", "GOBY_TICKET_KEYS_FILE")
+	workerSharedKeys, workerKeysFile := p.keyRing("GOBY_WORKER_SHARED_KEYS", "GOBY_WORKER_KEYS_FILE")
 
 	var trustedProxies []string
-	if raw := strings.TrimSpace(getenv("GOBY_TRUSTED_PROXIES")); raw != "" {
+	if raw := p.str("GOBY_TRUSTED_PROXIES", ""); p.err == nil && raw != "" {
 		parsed, err := identity.ParseTrustedProxies(raw)
 		if err != nil {
 			return Config{}, fmt.Errorf("config: invalid GOBY_TRUSTED_PROXIES %q: %w", raw, err)
@@ -323,70 +248,73 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 	cfg := Config{
 		NodeID:                 nodeID,
-		ListenAddr:             listenAddr,
-		InternalListenAddr:     strings.TrimSpace(getenv("GOBY_INTERNAL_LISTEN_ADDR")),
-		LogLevel:               logLevel,
-		MetricsToken:           strings.TrimSpace(getenv("GOBY_METRICS_TOKEN")),
-		WebhookToken:           strings.TrimSpace(getenv("GOBY_WEBHOOK_TOKEN")),
-		EnableEmby:             enableEmby,
-		ServeUI:                serveUI,
-		UIDir:                  strings.TrimSpace(getenv("GOBY_UI_DIR")),
-		AutoSecrets:            autoSecrets,
-		SecretsFile:            strings.TrimSpace(getenv("GOBY_SECRETS_FILE")),
+		ListenAddr:             p.str("GOBY_LISTEN", defaultListenAddr),
+		InternalListenAddr:     p.str("GOBY_INTERNAL_LISTEN_ADDR", ""),
+		LogLevel:               p.lower("GOBY_LOG_LEVEL", defaultLogLevel),
+		MetricsToken:           p.str("GOBY_METRICS_TOKEN", ""),
+		WebhookToken:           p.str("GOBY_WEBHOOK_TOKEN", ""),
+		EnableEmby:             p.boolVal("GOBY_ENABLE_EMBY", true),
+		ServeUI:                p.boolVal("GOBY_SERVE_UI", true),
+		UIDir:                  p.str("GOBY_UI_DIR", ""),
+		AutoSecrets:            p.boolVal("GOBY_AUTO_SECRETS", false),
+		SecretsFile:            p.str("GOBY_SECRETS_FILE", ""),
 		DatabaseURL:            databaseURL,
-		DirectDatabaseURL:      directDatabaseURL,
-		PGForegroundConns:      pgFGConns,
-		PGBackgroundConns:      pgBGConns,
-		PGSimpleProtocol:       pgSimpleProtocol,
-		BusBackend:             busBackend,
-		NATSURL:                strings.TrimSpace(getenv("GOBY_NATS_URL")),
-		NATSToken:              strings.TrimSpace(getenv("GOBY_NATS_TOKEN")),
-		NATSStream:             natsStream,
-		NATSReplicas:           natsReplicas,
-		AllowSharedFSBlobs:     allowSharedFSBlobs,
+		DirectDatabaseURL:      p.str("GOBY_DATABASE_DIRECT_URL", databaseURL),
+		PGForegroundConns:      p.posInt32("GOBY_PG_FG_CONNS", pg.DefaultForegroundConns),
+		PGBackgroundConns:      p.posInt32("GOBY_PG_BG_CONNS", pg.DefaultBackgroundConns),
+		PGSimpleProtocol:       p.boolVal("GOBY_PG_SIMPLE_PROTOCOL", false),
+		BusBackend:             p.lower("GOBY_BUS_BACKEND", string(bus.BackendPGOutbox)),
+		NATSURL:                p.str("GOBY_NATS_URL", ""),
+		NATSToken:              p.str("GOBY_NATS_TOKEN", ""),
+		NATSStream:             p.str("GOBY_NATS_STREAM", bus.DefaultNATSStream),
+		NATSReplicas:           p.intRange("GOBY_NATS_REPLICAS", 0, 1, 5),
+		AllowSharedFSBlobs:     p.boolVal("GOBY_ALLOW_SHARED_FS_BLOBS", false),
 		TicketSecret:           getenv("GOBY_TICKET_SECRET"),
 		TicketKeys:             ticketKeys,
 		TicketKeysFile:         ticketKeysFile,
 		WorkerSharedSecret:     getenv("GOBY_WORKER_SHARED_SECRET"),
 		WorkerSharedKeys:       workerSharedKeys,
 		WorkerKeysFile:         workerKeysFile,
-		MediaRoot:              strings.TrimSpace(getenv("GOBY_MEDIA_ROOT")),
-		BlobDir:                strings.TrimSpace(getenv("GOBY_BLOB_DIR")),
-		SegCacheMaxMB:          segCacheMaxMB,
-		SegCacheSpillDir:       strings.TrimSpace(getenv("GOBY_SEGCACHE_SPILL_DIR")),
-		SearchBackend:          searchBackend,
-		SearchBin:              strings.TrimSpace(getenv("GOBY_SEARCH_BIN")),
-		SearchIndexDir:         strings.TrimSpace(getenv("GOBY_SEARCH_INDEX_DIR")),
-		HWBackend:              strings.ToLower(strings.TrimSpace(getenv("GOBY_HW_BACKEND"))),
-		HWDevice:               strings.TrimSpace(getenv("GOBY_HW_DEVICE")),
-		HelperBin:              strings.TrimSpace(getenv("GOBY_HELPER_BIN")),
-		WarmPoolSize:           warmPoolSize,
-		MaxPoolSlots:           maxPoolSlots,
-		QueueTimeout:           queueTimeout,
-		MaxJobsPerHelper:       maxJobsPerHelper,
-		GPUCacheDir:            strings.TrimSpace(getenv("GOBY_GPU_CACHE_DIR")),
-		TranscodeGridMS:        transcodeGridMS,
-		InternalURL:            strings.TrimRight(strings.TrimSpace(getenv("GOBY_INTERNAL_URL")), "/"),
+		MediaRoot:              p.str("GOBY_MEDIA_ROOT", ""),
+		BlobDir:                p.str("GOBY_BLOB_DIR", ""),
+		SegCacheMaxMB:          p.posInt("GOBY_SEGCACHE_MAX_MB", defaultSegCacheMaxMB),
+		SegCacheSpillDir:       p.str("GOBY_SEGCACHE_SPILL_DIR", ""),
+		SearchBackend:          p.lower("GOBY_SEARCH_BACKEND", "tantivy"),
+		SearchBin:              p.str("GOBY_SEARCH_BIN", ""),
+		SearchIndexDir:         p.str("GOBY_SEARCH_INDEX_DIR", ""),
+		HWBackend:              p.lower("GOBY_HW_BACKEND", ""),
+		HWDevice:               p.str("GOBY_HW_DEVICE", ""),
+		HelperBin:              p.str("GOBY_HELPER_BIN", ""),
+		WarmPoolSize:           p.posInt("GOBY_WARM_POOL_SIZE", 0),
+		MaxPoolSlots:           p.intRange("GOBY_MAX_POOL_SLOTS", 0, 1, 4096),
+		QueueTimeout:           p.durationMaxSec("GOBY_QUEUE_TIMEOUT", 60),
+		MaxJobsPerHelper:       p.posInt("GOBY_MAX_JOBS_PER_HELPER", 0),
+		GPUCacheDir:            p.str("GOBY_GPU_CACHE_DIR", ""),
+		TranscodeGridMS:        p.posInt64("GOBY_TRANSCODE_GRID_MS", defaultTranscodeGridMS),
+		InternalURL:            strings.TrimRight(p.str("GOBY_INTERNAL_URL", ""), "/"),
 		PeerURLs:               peerURLs,
-		S3Endpoint:             strings.TrimSpace(getenv("GOBY_S3_ENDPOINT")),
-		S3Region:               strings.TrimSpace(getenv("GOBY_S3_REGION")),
-		S3Bucket:               strings.TrimSpace(getenv("GOBY_S3_BUCKET")),
-		S3AccessKey:            strings.TrimSpace(getenv("GOBY_S3_ACCESS_KEY")),
+		S3Endpoint:             p.str("GOBY_S3_ENDPOINT", ""),
+		S3Region:               p.str("GOBY_S3_REGION", ""),
+		S3Bucket:               p.str("GOBY_S3_BUCKET", ""),
+		S3AccessKey:            p.str("GOBY_S3_ACCESS_KEY", ""),
 		S3SecretKey:            getenv("GOBY_S3_SECRET_KEY"),
 		S3SessionToken:         getenv("GOBY_S3_SESSION_TOKEN"),
-		S3Prefix:               strings.TrimSpace(getenv("GOBY_S3_PREFIX")),
-		S3PathStyle:            s3PathStyle,
-		TMDBAPIKey:             strings.TrimSpace(getenv("GOBY_TMDB_API_KEY")),
-		TMDBLanguage:           strings.TrimSpace(getenv("GOBY_TMDB_LANGUAGE")),
-		TMDBBaseURL:            strings.TrimSpace(getenv("GOBY_TMDB_BASE_URL")),
-		TMDBImageBaseURL:       strings.TrimSpace(getenv("GOBY_TMDB_IMAGE_BASE_URL")),
-		MetadataProviders:      strings.TrimSpace(getenv("GOBY_METADATA_PROVIDERS")),
+		S3Prefix:               p.str("GOBY_S3_PREFIX", ""),
+		S3PathStyle:            p.boolVal("GOBY_S3_PATH_STYLE", false),
+		TMDBAPIKey:             p.str("GOBY_TMDB_API_KEY", ""),
+		TMDBLanguage:           p.str("GOBY_TMDB_LANGUAGE", ""),
+		TMDBBaseURL:            p.str("GOBY_TMDB_BASE_URL", ""),
+		TMDBImageBaseURL:       p.str("GOBY_TMDB_IMAGE_BASE_URL", ""),
+		MetadataProviders:      p.str("GOBY_METADATA_PROVIDERS", ""),
 		TrustedProxies:         trustedProxies,
-		BootstrapAdminUser:     strings.TrimSpace(getenv("GOBY_BOOTSTRAP_ADMIN_USER")),
+		BootstrapAdminUser:     p.str("GOBY_BOOTSTRAP_ADMIN_USER", ""),
 		BootstrapAdminPassword: getenv("GOBY_BOOTSTRAP_ADMIN_PASSWORD"),
-		BootstrapLibraryName:   strings.TrimSpace(getenv("GOBY_BOOTSTRAP_LIBRARY_NAME")),
-		BootstrapLibraryKind:   strings.TrimSpace(getenv("GOBY_BOOTSTRAP_LIBRARY_KIND")),
-		BootstrapLibraryPath:   strings.TrimSpace(getenv("GOBY_BOOTSTRAP_LIBRARY_PATH")),
+		BootstrapLibraryName:   p.str("GOBY_BOOTSTRAP_LIBRARY_NAME", ""),
+		BootstrapLibraryKind:   p.str("GOBY_BOOTSTRAP_LIBRARY_KIND", ""),
+		BootstrapLibraryPath:   p.str("GOBY_BOOTSTRAP_LIBRARY_PATH", ""),
+	}
+	if p.err != nil {
+		return Config{}, p.err
 	}
 	if cfg.AutoSecrets {
 		res, err := identity.EnsureAutoSecrets(identity.AutoSecretsInput{
@@ -417,9 +345,6 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.NodeID) == "" {
 		return errors.New("config: GOBY_NODE_ID must not be empty")
 	}
-	if strings.ContainsAny(c.NodeID, "\x00\r\n") {
-		return errors.New("config: GOBY_NODE_ID contains control characters")
-	}
 	if c.SegCacheMaxMB <= 0 {
 		return errors.New("config: GOBY_SEGCACHE_MAX_MB must be > 0")
 	}
@@ -440,9 +365,6 @@ func (c Config) Validate() error {
 			return fmt.Errorf("config: invalid GOBY_TICKET_KEYS: %w", err)
 		}
 	}
-	if strings.ContainsAny(c.TicketKeysFile, "\x00\r\n") {
-		return errors.New("config: GOBY_TICKET_KEYS_FILE contains control characters")
-	}
 	if c.WorkerSharedSecret != "" && len(c.WorkerSharedSecret) < minSecretBytes {
 		return fmt.Errorf("config: GOBY_WORKER_SHARED_SECRET must be at least %d bytes", minSecretBytes)
 	}
@@ -451,22 +373,10 @@ func (c Config) Validate() error {
 			return fmt.Errorf("config: invalid GOBY_WORKER_SHARED_KEYS: %w", err)
 		}
 	}
-	if strings.ContainsAny(c.WorkerKeysFile, "\x00\r\n") {
-		return errors.New("config: GOBY_WORKER_KEYS_FILE contains control characters")
-	}
 	switch strings.ToLower(strings.TrimSpace(c.HWBackend)) {
 	case "", ffmpeg.BackendSoftware, ffmpeg.BackendVAAPI, ffmpeg.BackendNVENC, ffmpeg.BackendCUDA, ffmpeg.BackendQSV, ffmpeg.BackendVulkan, ffmpeg.BackendVideoToolbox:
 	default:
 		return fmt.Errorf("config: unsupported GOBY_HW_BACKEND %q", c.HWBackend)
-	}
-	if strings.ContainsAny(c.HWDevice, "\x00\r\n") {
-		return errors.New("config: GOBY_HW_DEVICE contains control characters")
-	}
-	if strings.ContainsAny(c.HelperBin, "\x00\r\n") {
-		return errors.New("config: GOBY_HELPER_BIN contains control characters")
-	}
-	if strings.ContainsAny(c.GPUCacheDir, "\x00\r\n") {
-		return errors.New("config: GOBY_GPU_CACHE_DIR contains control characters")
 	}
 	if c.WarmPoolSize < 0 {
 		return errors.New("config: GOBY_WARM_POOL_SIZE must be >= 0")
@@ -490,39 +400,33 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("config: unsupported GOBY_SEARCH_BACKEND %q (must be pg|tantivy)", c.SearchBackend)
 	}
-	if strings.ContainsAny(c.InternalListenAddr, "\x00\r\n") {
-		return errors.New("config: GOBY_INTERNAL_LISTEN_ADDR contains control characters")
-	}
-	if strings.ContainsAny(c.MetricsToken, "\x00\r\n") {
-		return errors.New("config: GOBY_METRICS_TOKEN contains control characters")
-	}
-	if strings.ContainsAny(c.WebhookToken, "\x00\r\n") {
-		return errors.New("config: GOBY_WEBHOOK_TOKEN contains control characters")
-	}
-	if strings.ContainsAny(c.UIDir, "\x00\r\n") {
-		return errors.New("config: GOBY_UI_DIR contains control characters")
-	}
-	if strings.ContainsAny(c.SecretsFile, "\x00\r\n") {
-		return errors.New("config: GOBY_SECRETS_FILE contains control characters")
+	for _, f := range []struct{ env, val string }{
+		{"GOBY_NODE_ID", c.NodeID},
+		{"GOBY_TICKET_KEYS_FILE", c.TicketKeysFile},
+		{"GOBY_WORKER_KEYS_FILE", c.WorkerKeysFile},
+		{"GOBY_HW_DEVICE", c.HWDevice},
+		{"GOBY_HELPER_BIN", c.HelperBin},
+		{"GOBY_GPU_CACHE_DIR", c.GPUCacheDir},
+		{"GOBY_INTERNAL_LISTEN_ADDR", c.InternalListenAddr},
+		{"GOBY_METRICS_TOKEN", c.MetricsToken},
+		{"GOBY_WEBHOOK_TOKEN", c.WebhookToken},
+		{"GOBY_UI_DIR", c.UIDir},
+		{"GOBY_SECRETS_FILE", c.SecretsFile},
+		{"GOBY_NATS_URL", c.NATSURL},
+		{"GOBY_NATS_TOKEN", c.NATSToken},
+		{"GOBY_NATS_STREAM", c.NATSStream},
+		{"GOBY_METADATA_PROVIDERS", c.MetadataProviders},
+	} {
+		if strings.ContainsAny(f.val, "\x00\r\n") {
+			return fmt.Errorf("config: %s contains control characters", f.env)
+		}
 	}
 	busKind, err := bus.ParseBackendKind(c.BusBackend)
 	if err != nil {
 		return fmt.Errorf("config: invalid GOBY_BUS_BACKEND: %w", err)
 	}
-	if strings.ContainsAny(c.NATSURL, "\x00\r\n") {
-		return errors.New("config: GOBY_NATS_URL contains control characters")
-	}
-	if strings.ContainsAny(c.NATSToken, "\x00\r\n") {
-		return errors.New("config: GOBY_NATS_TOKEN contains control characters")
-	}
-	if strings.ContainsAny(c.NATSStream, "\x00\r\n") {
-		return errors.New("config: GOBY_NATS_STREAM contains control characters")
-	}
 	if busKind == bus.BackendNATS && strings.TrimSpace(c.NATSURL) == "" {
 		return errors.New("config: GOBY_NATS_URL is required when GOBY_BUS_BACKEND=nats")
-	}
-	if strings.ContainsAny(c.MetadataProviders, "\x00\r\n") {
-		return errors.New("config: GOBY_METADATA_PROVIDERS contains control characters")
 	}
 	if strings.TrimSpace(c.MetadataProviders) != "" {
 		if _, err := metadata.ParseProviderSpecs(c.MetadataProviders); err != nil {
@@ -540,7 +444,7 @@ func (c Config) ValidateForPG() error {
 	if strings.TrimSpace(c.DatabaseURL) == "" {
 		return errors.New("config: GOBY_DATABASE_URL is required")
 	}
-	ticketKeys, err := c.resolveTicketKeys()
+	ticketKeys, err := identity.ResolveKeyRingSource(c.TicketKeys, c.TicketKeysFile)
 	if err != nil {
 		return fmt.Errorf("config: read GOBY_TICKET_KEYS_FILE: %w", err)
 	}
@@ -552,20 +456,6 @@ func (c Config) ValidateForPG() error {
 		return errors.New("config: multi-node HA (GOBY_PEER_URLS) requires shared S3 storage (GOBY_S3_ENDPOINT + GOBY_S3_BUCKET) or explicit GOBY_ALLOW_SHARED_FS_BLOBS=true")
 	}
 	return nil
-}
-
-func (c Config) resolveTicketKeys() (string, error) {
-	if strings.TrimSpace(c.TicketKeys) != "" || strings.TrimSpace(c.TicketKeysFile) == "" {
-		return c.TicketKeys, nil
-	}
-	return identity.ReadKeyRingFile(strings.TrimSpace(c.TicketKeysFile))
-}
-
-func (c Config) resolveWorkerKeys() (string, error) {
-	if strings.TrimSpace(c.WorkerSharedKeys) != "" || strings.TrimSpace(c.WorkerKeysFile) == "" {
-		return c.WorkerSharedKeys, nil
-	}
-	return identity.ReadKeyRingFile(strings.TrimSpace(c.WorkerKeysFile))
 }
 
 func (c Config) withDefaults() Config {

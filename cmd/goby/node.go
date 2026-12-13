@@ -2,20 +2,17 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
-	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
+	"github.com/moooyo/goby/internal/api/router"
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/core/catalog"
@@ -42,10 +39,8 @@ import (
 	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/s3client"
-	"github.com/moooyo/goby/internal/platform/search"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
-	"github.com/moooyo/goby/internal/webui"
 )
 
 // Dependencies supplies clean-room substrates for constructing a homogeneous Node.
@@ -105,7 +100,6 @@ type Dependencies struct {
 type Node struct {
 	cfg    Config
 	logger *slog.Logger
-	now    func() time.Time
 
 	pools        *pg.Pools
 	ownsPools    bool
@@ -113,46 +107,34 @@ type Node struct {
 	ownsBus      bool
 	ownedStorage *storage.ConfinedCache
 
-	blobs            blob.Store
-	segments         segcache.Store
-	peerStore        *segcache.PeerStore
-	ownedTieredStore *segcache.TieredStore
-	ownedRingStore   *segcache.RingStore
-	ticketSigner     *ticket.Signer
-	workerAuth       *workerwire.Authenticator
-	keyManager       *identity.KeyRingManager
-	computeRing      *cluster.Ring
-	leaseManager     *cluster.LeaseManager
-	computeRouter    *mpcompute.Router
-	codecProvider    *compute.ServerVideoCodecProvider
-	helperRuntime    *compute.HelperRuntime
-	localHW          ffmpeg.HardwareMatrix
-	warmPool         *gpupool.Pool
-	audioPool        *gpupool.Pool
-	bgPool           *gpupool.Pool
-	indexBuilder     media.MediaIndexBuilder
-	searchClient     *search.Client
-	searchSyncer     *catalog.SearchSyncer
-	searchRestarts   *atomic.Int64
-	identity         *identity.Service
-	catalog          *catalog.Service
-	collections      *collections.Service
-	playstate        *playstate.Service
-	metadata         *metadata.Service
-	scanner          *ingest.Scanner
-	analyzer         *media.Analyzer
-	subtitles        *media.SubtitlePipeline
-	jobQueue         jobs.Queue
-	jobsRunner       *jobs.Runner
-	workers          *compute.WorkerRegistry
-	scheduler        *compute.Scheduler
-	assetResolver    media.AssetResolver
-	mediaPlane       *mediaplane.Service
+	blobs         blob.Store
+	segments      segcache.Store
+	segStack      *segcache.Stack
+	ticketSigner  *ticket.Signer
+	workerAuth    *workerwire.Authenticator
+	keyManager    *identity.KeyRingManager
+	computeRing   *cluster.Ring
+	leaseManager  *cluster.LeaseManager
+	computeRouter *mpcompute.Router
+	codecProvider *compute.ServerVideoCodecProvider
+	helperRuntime *compute.HelperRuntime
+	localHW       ffmpeg.HardwareMatrix
+	warmPool      *gpupool.Pool
+	bgPool        *gpupool.Pool
+	searchRuntime *catalog.SearchRuntime
+	identity      *identity.Service
+	catalog       *catalog.Service
+	playstate     *playstate.Service
+	metadata      *metadata.Service
+	scanner       *ingest.Scanner
+	jobsRunner    *jobs.Runner
+	workers       *compute.WorkerRegistry
+	scheduler     *compute.Scheduler
+	mediaPlane    *mediaplane.Service
 
 	busEpochResets atomic.Int64
 
 	apiV1       *apiv1.Handler
-	adminAPI    *adminapi.Handler
 	embyAdapter *emby.Adapter
 
 	primaryHandler  http.Handler
@@ -190,11 +172,23 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 
+	ok := false
+	var cleanups []func()
+	addCleanup := func(fn func()) { cleanups = append(cleanups, fn) }
+	defer func() {
+		if !ok {
+			for i := len(cleanups) - 1; i >= 0; i-- {
+				cleanups[i]()
+			}
+		}
+	}()
+
 	eventBus := deps.Bus
 	ownsBus := false
 	if eventBus == nil {
 		eventBus = bus.NewMemoryBus(cfg.NodeID)
 		ownsBus = true
+		addCleanup(func() { _ = eventBus.Close() })
 	}
 
 	blobs := deps.Blobs
@@ -202,73 +196,21 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		blobs = blob.NewMemoryStore()
 	}
 
-	var ownedRingStore *segcache.RingStore
-	segments := deps.Segments
-	if segments == nil {
-		var err error
-		ownedRingStore, err = segcache.NewRingStoreWithConfig(segcache.Config{
-			MaxBytes: int64(cfg.SegCacheMaxMB) << 20,
-			SpillDir: cfg.SegCacheSpillDir,
-			NodeID:   cfg.NodeID,
-		})
-		if err != nil {
-			if ownsBus {
-				_ = eventBus.Close()
-			}
-			return nil, fmt.Errorf("goby-next: init segment cache: %w", err)
-		}
-		segments = ownedRingStore
-	}
-
 	signer := deps.TicketSigner
 	if signer == nil {
-		rawTicketKeys, err := cfg.resolveTicketKeys()
+		var err error
+		signer, err = identity.BuildTicketSigner(cfg.TicketKeys, cfg.TicketKeysFile, cfg.TicketSecret)
 		if err != nil {
-			if ownsBus {
-				_ = eventBus.Close()
-			}
-			return nil, fmt.Errorf("goby-next: read ticket keys file: %w", err)
-		}
-		ring, err := ticket.ParseKeyRing(rawTicketKeys, cfg.TicketSecret)
-		if err != nil {
-			if ownsBus {
-				_ = eventBus.Close()
-			}
-			return nil, fmt.Errorf("goby-next: init ticket key ring: %w", err)
-		}
-		signer, err = ticket.NewSigner(ring)
-		if err != nil {
-			if ownsBus {
-				_ = eventBus.Close()
-			}
-			return nil, fmt.Errorf("goby-next: init ticket signer: %w", err)
+			return nil, fmt.Errorf("goby-next: %w", err)
 		}
 	}
 
 	workerAuth := deps.WorkerAuth
 	if workerAuth == nil {
-		rawWorkerKeys, err := cfg.resolveWorkerKeys()
+		var err error
+		workerAuth, err = identity.BuildWorkerAuthenticator(cfg.WorkerSharedKeys, cfg.WorkerKeysFile, cfg.WorkerSharedSecret)
 		if err != nil {
-			if ownsBus {
-				_ = eventBus.Close()
-			}
-			return nil, fmt.Errorf("goby-next: read worker keys file: %w", err)
-		}
-		if strings.TrimSpace(rawWorkerKeys) != "" || cfg.WorkerSharedSecret != "" {
-			ring, err := workerwire.ParseKeyRing(rawWorkerKeys, cfg.WorkerSharedSecret)
-			if err != nil {
-				if ownsBus {
-					_ = eventBus.Close()
-				}
-				return nil, fmt.Errorf("goby-next: init worker key ring: %w", err)
-			}
-			workerAuth, err = workerwire.NewAuthenticatorWithKeyRing(ring)
-			if err != nil {
-				if ownsBus {
-					_ = eventBus.Close()
-				}
-				return nil, fmt.Errorf("goby-next: init worker authenticator: %w", err)
-			}
+			return nil, fmt.Errorf("goby-next: %w", err)
 		}
 	}
 
@@ -284,48 +226,30 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		})
 	}
 
-	var (
-		peerStore        *segcache.PeerStore
-		peerSegHandler   http.Handler
-		ownedTieredStore *segcache.TieredStore
-		leaseManager     *cluster.LeaseManager
-	)
-	if enableClusterMesh {
-		var err error
-		peerStore, err = segcache.NewPeerStore(segments, segcache.PeerConfig{
-			Ring:       computeRing,
-			SelfURL:    cfg.InternalURL,
-			PeerURLs:   cfg.PeerURLs,
-			Auth:       workerAuth,
-			NodeID:     cfg.NodeID,
-			HTTPClient: deps.ComputeHTTPClient,
-			Now:        nowFn,
-		})
-		if err != nil {
-			if ownsBus {
-				_ = eventBus.Close()
-			}
-			return nil, fmt.Errorf("goby-next: init peer segcache: %w", err)
-		}
-		segments = peerStore
-		peerSegHandler = http.HandlerFunc(peerStore.ServeInternalSegment)
+	segStack, err := segcache.BuildStack(segcache.StackConfig{
+		Base:           deps.Segments,
+		MaxBytes:       int64(cfg.SegCacheMaxMB) << 20,
+		SpillDir:       cfg.SegCacheSpillDir,
+		NodeID:         cfg.NodeID,
+		EnablePeerMesh: enableClusterMesh,
+		Ring:           computeRing,
+		SelfURL:        cfg.InternalURL,
+		PeerURLs:       cfg.PeerURLs,
+		Auth:           workerAuth,
+		HTTPClient:     deps.ComputeHTTPClient,
+		S3Client:       deps.SegmentS3Client,
+		S3Prefix:       deps.SegmentS3Prefix,
+		Now:            nowFn,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("goby-next: %w", err)
 	}
-	// Wrap L1 (RingStore, or PeerStore(RingStore) in HA mesh) with shared S3 L2
-	// AFTER PeerStore so reads always check L1 -> LAN Peer -> S3 L2, writes
-	// upload to S3 exactly once, and DeletePrefix sweeps S3 once instead of N times.
-	if deps.SegmentS3Client != nil {
-		var err error
-		ownedTieredStore, err = segcache.NewTieredStore(segments, deps.SegmentS3Client, deps.SegmentS3Prefix)
-		if err != nil {
-			if ownsBus {
-				_ = eventBus.Close()
-			}
-			return nil, fmt.Errorf("goby-next: init S3 tiered segcache: %w", err)
-		}
-		segments = ownedTieredStore
-	}
+	addCleanup(func() { _ = segStack.Close(context.Background()) })
+	segments := segStack.Store
+	peerSegHandler := segStack.PeerHandler
+
+	var leaseManager *cluster.LeaseManager
 	if deps.ClusterLeaseStore != nil && computeRing != nil && cfg.InternalURL != "" {
-		var err error
 		leaseManager, err = cluster.NewLeaseManager(deps.ClusterLeaseStore, computeRing, cluster.LeaseConfig{
 			NodeID:         cfg.NodeID,
 			InternalURL:    cfg.InternalURL,
@@ -333,9 +257,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Logger:         logger,
 		})
 		if err != nil {
-			if ownsBus {
-				_ = eventBus.Close()
-			}
 			return nil, fmt.Errorf("goby-next: init cluster lease manager: %w", err)
 		}
 	}
@@ -345,42 +266,24 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		identityRepo = identity.NewMemoryRepository()
 	}
 	idOpts := append([]identity.Option{identity.WithClock(nowFn)}, deps.IdentityOpts...)
-	// identity.NewService subscribes identitySvc.RevocationCache() to bus.TopicRevocation.
 	identitySvc := identity.NewService(identityRepo, eventBus, idOpts...)
+	addCleanup(func() { _ = identitySvc.Close() })
 
-	catalogIdx := catalog.NewIndex(catalog.DefaultIndexConfig())
-	catalogSvc := catalog.NewService(catalogIdx, deps.CatalogRepo)
+	catalogSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), deps.CatalogRepo)
 	catalogSvc.SetEventBus(eventBus)
 
-	searchRestarts := &atomic.Int64{}
-	var (
-		searchClient *search.Client
-		searchSyncer *catalog.SearchSyncer
-	)
-	if strings.EqualFold(strings.TrimSpace(cfg.SearchBackend), "tantivy") {
-		searchStore := deps.SearchCatalogRepo
-		if searchStore == nil {
-			searchStore, _ = deps.CatalogRepo.(catalog.SearchStore)
-		}
-		if searchStore != nil {
-			indexDir := strings.TrimSpace(cfg.SearchIndexDir)
-			if indexDir == "" && strings.TrimSpace(cfg.BlobDir) != "" {
-				indexDir = filepath.Join(filepath.Dir(cfg.BlobDir), "search-index")
-			}
-			searchClient = search.NewClient(search.Config{
-				BinPath:  cfg.SearchBin,
-				IndexDir: indexDir,
-				OnRestart: func() {
-					searchRestarts.Add(1)
-				},
-				Logger: logger,
-			})
-			searchSyncer = catalog.NewSearchSyncer(searchStore, adminapi.NewRestartCountingSearchEngine(searchClient, searchRestarts), eventBus, catalog.SearchSyncerConfig{
-				Logger: logger,
-			})
-			catalogSvc.SetSearchEngine(searchClient)
-		}
-	}
+	searchRuntime := catalog.NewSearchRuntime(catalog.SearchRuntimeConfig{
+		NodeID:      cfg.NodeID,
+		Backend:     cfg.SearchBackend,
+		BinPath:     cfg.SearchBin,
+		IndexDir:    cfg.SearchIndexDir,
+		BlobDir:     cfg.BlobDir,
+		SearchStore: deps.SearchCatalogRepo,
+		CatalogRepo: deps.CatalogRepo,
+		EventBus:    eventBus,
+		Catalog:     catalogSvc,
+		Logger:      logger,
+	})
 
 	collectionsRepo := deps.CollectionsRepo
 	if collectionsRepo == nil {
@@ -402,10 +305,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		psCfg.NodeID = cfg.NodeID
 	}
 	playstateSvc := playstate.NewService(psStore, eventBus, psCfg)
-
-	// Synchronous Read-Your-Writes: critical playstate deltas update the full
-	// local CQRS summary, while regular progress heartbeats merge only position
-	// and timestamp so Watched/Favorite flags are never clobbered.
 	playstateSvc.OnDelta(func(st playstate.ItemState) {
 		if st.PartialProgress {
 			catalogSvc.ApplyProgressDelta(st.UserID, st.ItemID, st.PositionMS, st.LastPlayedUnix)
@@ -428,49 +327,18 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		metaRepo = metadata.NewMemoryRepository()
 	}
 	metadataSvc := metadata.NewService(metaRepo, blobs, eventBus)
-	if strings.TrimSpace(cfg.TMDBAPIKey) != "" {
-		tmdbScraper, err := metadata.NewTMDBScraper(metadata.TMDBConfig{
-			APIKey:       cfg.TMDBAPIKey,
-			Language:     cfg.TMDBLanguage,
-			BaseURL:      cfg.TMDBBaseURL,
-			ImageBaseURL: cfg.TMDBImageBaseURL,
-		})
-		if err != nil {
-			if ownsBus {
-				_ = eventBus.Close()
-			}
-			return nil, fmt.Errorf("goby-next: init tmdb scraper: %w", err)
-		}
-		if err := metadataSvc.RegisterScraper(tmdbScraper); err != nil {
-			if ownsBus {
-				_ = eventBus.Close()
-			}
-			return nil, fmt.Errorf("goby-next: register tmdb scraper: %w", err)
-		}
+	metaReg, err := metadata.NewDefaultRegistry(metadata.DefaultRegistryConfig{
+		TMDBAPIKey:        cfg.TMDBAPIKey,
+		TMDBLanguage:      cfg.TMDBLanguage,
+		TMDBBaseURL:       cfg.TMDBBaseURL,
+		TMDBImageBaseURL:  cfg.TMDBImageBaseURL,
+		MetadataProviders: cfg.MetadataProviders,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("goby-next: %w", err)
 	}
-	if strings.TrimSpace(cfg.MetadataProviders) != "" {
-		providerSpecs, err := metadata.ParseProviderSpecs(cfg.MetadataProviders)
-		if err != nil {
-			if ownsBus {
-				_ = eventBus.Close()
-			}
-			return nil, fmt.Errorf("goby-next: parse metadata providers: %w", err)
-		}
-		for _, spec := range providerSpecs {
-			hp, err := metadata.NewHTTPProvider(spec)
-			if err != nil {
-				if ownsBus {
-					_ = eventBus.Close()
-				}
-				return nil, fmt.Errorf("goby-next: init metadata provider %q: %w", spec.Name, err)
-			}
-			if err := metadataSvc.RegisterProvider(hp); err != nil {
-				if ownsBus {
-					_ = eventBus.Close()
-				}
-				return nil, fmt.Errorf("goby-next: register metadata provider %q: %w", spec.Name, err)
-			}
-		}
+	if err := metaReg.Register(metadataSvc); err != nil {
+		return nil, fmt.Errorf("goby-next: %w", err)
 	}
 
 	workerRepo := deps.WorkerRepo
@@ -479,6 +347,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	workers := compute.NewWorkerRegistry(workerRepo, eventBus, 0)
 	workers.SetClock(nowFn)
+	addCleanup(func() { _ = workers.Close() })
 
 	helperRT := compute.BuildHelperPoolsAndRunner(compute.HelperRuntimeConfig{
 		NodeID:           cfg.NodeID,
@@ -496,12 +365,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Now:              nowFn,
 		Logger:           logger,
 	})
-	localHW := helperRT.LocalHW
-	localSWEncoders := helperRT.LocalSWEncoders
-	warmPool := helperRT.WarmPool
-	audioPool := helperRT.AudioPool
-	bgPool := helperRT.BGPool
-	tcRunner := helperRT.Runner
 	schedCfg := deps.SchedulerConfig
 	if schedCfg.MaxPoolSlots <= 0 && cfg.MaxPoolSlots > 0 {
 		schedCfg.MaxPoolSlots = cfg.MaxPoolSlots
@@ -515,25 +378,21 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if schedCfg.NodeID == "" {
 		schedCfg.NodeID = cfg.NodeID
 	}
-	scheduler, err := compute.NewScheduler(tcRunner, segments, schedCfg)
+	scheduler, err := compute.NewScheduler(helperRT.Runner, segments, schedCfg)
 	if err != nil {
-		_ = workers.Close()
-		_ = identitySvc.Close()
-		if ownsBus {
-			_ = eventBus.Close()
-		}
 		return nil, fmt.Errorf("goby-next: init compute scheduler: %w", err)
 	}
+	addCleanup(func() { _ = scheduler.Close() })
 
 	transcodeAdapter := mpcompute.NewAdapter(mpcompute.AdapterConfig{
 		Scheduler:     scheduler,
 		Blobs:         blobs,
-		WarmPool:      warmPool,
+		WarmPool:      helperRT.WarmPool,
 		InternalURL:   cfg.InternalURL,
 		Signer:        signer,
 		Now:           nowFn,
 		Logger:        logger,
-		LocalHardware: localHW,
+		LocalHardware: helperRT.LocalHW,
 	})
 
 	var (
@@ -561,8 +420,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		jobQueue = jobs.NewMemoryQueue()
 	}
 	mediaProber := deps.Prober
-	if bgPool != nil {
-		mediaProber = media.NewRustMediaProber(bgPool, mediaProber)
+	if helperRT.BGPool != nil {
+		mediaProber = media.NewRustMediaProber(helperRT.BGPool, mediaProber)
 	}
 	probeRepo, _ := deps.IngestRepo.(ingest.AssetProbeRepository)
 	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, eventBus, mediaProber, ingest.ScannerConfig{})
@@ -585,19 +444,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Now:            nowFn,
 	})
 	if err != nil {
-		_ = scheduler.Close()
-		_ = workers.Close()
-		_ = identitySvc.Close()
-		if ownsBus {
-			_ = eventBus.Close()
-		}
 		return nil, fmt.Errorf("goby-next: init mediaplane: %w", err)
 	}
-
 	if cRouter != nil {
 		cRouter.SetMediaPlane(mediaPlaneSvc)
 	}
-	if bgPool != nil {
+	if helperRT.BGPool != nil {
+		bgPool := helperRT.BGPool
 		mediaPlaneSvc.SetExternalResizer(func(rctx context.Context, src []byte, width, height, quality int, format string) ([]byte, string, error) {
 			return media.ResizeImage(rctx, bgPool, src, width, height, quality, format)
 		})
@@ -606,15 +459,15 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		})
 	}
 	indexBuilder := deps.MediaIndexBuilder
-	if indexBuilder == nil && bgPool != nil {
-		indexBuilder = media.NewRustMediaIndexBuilder(bgPool)
+	if indexBuilder == nil && helperRT.BGPool != nil {
+		indexBuilder = media.NewRustMediaIndexBuilder(helperRT.BGPool)
 	}
 	if indexBuilder != nil {
 		mediaPlaneSvc.SetMediaIndexBuilder(indexBuilder)
 	}
 
 	diagnostics := playback.NewDecisionLog(256)
-	codecProvider := compute.NewServerVideoCodecProvider(localSWEncoders, localHW, workers, eventBus, nowFn)
+	codecProvider := compute.NewServerVideoCodecProvider(helperRT.LocalSWEncoders, helperRT.LocalHW, workers, eventBus, nowFn)
 	loginRLCfg := identity.DefaultLoginRateLimiterConfig()
 	loginRLCfg.TrustedProxies = cfg.TrustedProxies
 	loginRLCfg.Now = nowFn
@@ -646,33 +499,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	apiV1Handler.SetTrustedProxies(cfg.TrustedProxies)
 
 	httpStats := obs.NewHTTPMetrics()
-	var (
-		pgPoolStats   adminapi.PGPoolStatsProvider
-		healthChecker func(ctx context.Context) error
-	)
-	if deps.Pools != nil {
-		pools := deps.Pools
-		pgPoolStats = adminapi.PGPoolStatsFunc(func() []adminapi.PGPoolStatsSnapshot {
-			raw := pools.Stats()
-			out := make([]adminapi.PGPoolStatsSnapshot, len(raw))
-			for i, s := range raw {
-				out[i] = adminapi.PGPoolStatsSnapshot{
-					Pool:          s.Pool,
-					AcquiredConns: s.AcquiredConns,
-					IdleConns:     s.IdleConns,
-					TotalConns:    s.TotalConns,
-					MaxConns:      s.MaxConns,
-				}
-			}
-			return out
-		})
-		if deps.Pools.Foreground != nil {
-			fgPool := deps.Pools.Foreground
-			healthChecker = func(ctx context.Context) error {
-				return fgPool.Ping(ctx)
-			}
-		}
-	}
+	pgPoolStats, healthChecker, mediaDiag := buildPGAdminProviders(deps, jobsRunner, eventBus)
 
 	keyStore := deps.KeyRingStore
 	if keyStore == nil && deps.Pools != nil && deps.Pools.Foreground != nil {
@@ -688,26 +515,6 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		WorkerKeysFile: cfg.WorkerKeysFile,
 		Logger:         logger,
 	})
-
-	var mediaDiag adminapi.MediaDiagnosticsAdmin
-	if deps.Pools != nil {
-		diagPool := deps.Pools.Background
-		if diagPool == nil {
-			diagPool = deps.Pools.Foreground
-		}
-		if diagPool != nil {
-			var invFn func(int64)
-			if inv, ok := deps.AssetResolver.(interface{ InvalidateAsset(int64) }); ok {
-				invFn = inv.InvalidateAsset
-			}
-			mediaDiag = adminapi.NewMediaDiagnosticsAdmin(
-				catalogdiag.NewDiagnosticsStore(diagPool),
-				jobsRunner,
-				invFn,
-				eventBus,
-			)
-		}
-	}
 
 	adminAPIHandler := adminapi.NewHandler(adminapi.Config{
 		NodeID:        cfg.NodeID,
@@ -770,150 +577,85 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		embyHandler = embyAdapter.Handler()
 	}
 
-	defaultPrimaryGroup := "/other"
-	if cfg.EnableEmby {
-		defaultPrimaryGroup = "/emby"
-	}
-
-	var (
-		primaryPeerSegH     = peerSegHandler
-		primaryPeerComputeH = peerComputeHandler
-		internalHandler     http.Handler
-	)
-	if strings.TrimSpace(cfg.InternalListenAddr) != "" {
-		// Isolate peer-to-peer internal routes exclusively onto the dedicated
-		// internal listener, removing them from the public primary handler.
-		primaryPeerSegH = nil
-		primaryPeerComputeH = nil
-		internalHandler = obs.WrapObservability(
-			buildInternalHandler(peerSegHandler, peerComputeHandler),
-			logger,
-			httpStats,
-			"/internal",
-		)
-	}
-
-	uiHandler, _ := webui.NewHandler(webui.Config{
-		Enabled: cfg.ServeUI,
-		Dir:     cfg.UIDir,
-	})
-	pprofHandler := adminapi.NewPprofHandler(identitySvc, cfg.MetricsToken)
-	primaryMux := http.NewServeMux()
-	primaryMux.Handle("/admin/v1/debug/pprof/", pprofHandler)
-	primaryMux.Handle("/admin/v1/debug/pprof", pprofHandler)
-	primaryMux.Handle("/", buildPrimaryHandler(
-		adminAPIHandler.Routes(),
-		apiV1Handler.Routes(),
-		mediaPlaneSvc.Handler(),
-		primaryPeerSegH,
-		primaryPeerComputeH,
-		embyHandler,
-		uiHandler,
-	))
-
-	primaryHandler := obs.WrapObservability(
-		primaryMux,
-		logger,
-		httpStats,
-		defaultPrimaryGroup,
-		identity.NewTrustedProxyIPResolver(cfg.TrustedProxies),
-	)
-
-	var (
-		pgMediaStore    *media.PGMediaStore
-		attStore        media.MediaAttachmentStore
-		markerStore     media.MediaMarkerStore
-		autoMarkerStore media.AutoMarkerStore
-		itemIDResolver  media.AssetItemIDResolver
-	)
-	if deps.Pools != nil && deps.Pools.Background != nil {
-		pgMediaStore = media.NewPGMediaStore(deps.Pools.Background)
-		attStore = pgMediaStore
-		markerStore = pgMediaStore
-		autoMarkerStore = pgMediaStore
-		itemIDResolver = pgMediaStore
-	}
-
-	analyzer := media.NewAnalyzer(media.AnalyzerConfig{
-		Logger:          logger,
-		Blobs:           blobs,
-		BGPool:          bgPool,
-		Prober:          mediaProber,
-		ProbeRepo:       probeRepo,
-		TargetResolver:  deps.LibraryTargetResolver,
-		AssetResolver:   deps.AssetResolver,
-		Catalog:         catalogSvc,
-		EventBus:        eventBus,
-		JobsRunner:      jobsRunner,
-		AttachmentStore: attStore,
-		MarkerStore:     markerStore,
-		AutoMarkerStore: autoMarkerStore,
-	})
-	subPipeline := media.NewSubtitlePipeline(media.SubtitlePipelineConfig{
-		Blobs:           blobs,
-		BGPool:          bgPool,
-		AttachmentStore: attStore,
-		Logger:          logger,
+	primaryHandler, internalHandler := router.AssembleHandlers(router.AssemblyConfig{
+		EnableEmby:         cfg.EnableEmby,
+		ServeUI:            cfg.ServeUI,
+		UIDir:              cfg.UIDir,
+		InternalListenAddr: cfg.InternalListenAddr,
+		MetricsToken:       cfg.MetricsToken,
+		TrustedProxies:     cfg.TrustedProxies,
+		Identity:           identitySvc,
+		Admin:              adminAPIHandler.Routes(),
+		APIV1:              apiV1Handler.Routes(),
+		Media:              mediaPlaneSvc.Handler(),
+		PeerSegment:        peerSegHandler,
+		PeerCompute:        peerComputeHandler,
+		Emby:               embyHandler,
+		HTTPStats:          httpStats,
+		Logger:             logger,
 	})
 
-	n := &Node{
-		cfg:              cfg,
-		logger:           logger,
-		now:              nowFn,
-		pools:            deps.Pools,
-		eventBus:         eventBus,
-		ownsBus:          ownsBus,
-		blobs:            blobs,
-		segments:         segments,
-		peerStore:        peerStore,
-		ownedTieredStore: ownedTieredStore,
-		ownedRingStore:   ownedRingStore,
-		ticketSigner:     signer,
-		workerAuth:       workerAuth,
-		keyManager:       keyManager,
-		computeRing:      computeRing,
-		leaseManager:     leaseManager,
-		computeRouter:    cRouter,
-		codecProvider:    codecProvider,
-		helperRuntime:    helperRT,
-		localHW:          localHW,
-		warmPool:         warmPool,
-		audioPool:        audioPool,
-		bgPool:           bgPool,
-		indexBuilder:     indexBuilder,
-		searchClient:     searchClient,
-		searchSyncer:     searchSyncer,
-		searchRestarts:   searchRestarts,
-		identity:         identitySvc,
-		catalog:          catalogSvc,
-		collections:      collectionsSvc,
-		playstate:        playstateSvc,
-		metadata:         metadataSvc,
-		scanner:          scanner,
-		analyzer:         analyzer,
-		subtitles:        subPipeline,
-		jobQueue:         jobQueue,
-		jobsRunner:       jobsRunner,
-		workers:          workers,
-		scheduler:        scheduler,
-		assetResolver:    deps.AssetResolver,
-		mediaPlane:       mediaPlaneSvc,
-		apiV1:            apiV1Handler,
-		adminAPI:         adminAPIHandler,
-		embyAdapter:      embyAdapter,
-		primaryHandler:   primaryHandler,
-		internalHandler:  internalHandler,
-		liveBlobLister:   deps.LiveBlobKeyLister,
-		blobGCInterval:   deps.BlobGCInterval,
+	pCfg := media.PipelinesConfig{
+		Logger:         logger,
+		Blobs:          blobs,
+		BGPool:         helperRT.BGPool,
+		Prober:         mediaProber,
+		ProbeRepo:      probeRepo,
+		TargetResolver: deps.LibraryTargetResolver,
+		AssetResolver:  deps.AssetResolver,
+		Catalog:        catalogSvc,
+		EventBus:       eventBus,
+		JobsRunner:     jobsRunner,
 	}
 	var jobCacheTTL time.Duration
 	if deps.Pools != nil && deps.Pools.Background != nil {
+		pCfg.BackgroundPG = deps.Pools.Background
 		jobCacheTTL = adminapi.DefaultExtendedJobStatsCacheTTL
 	}
+	pipelines := media.BuildPipelines(pCfg)
+
+	n := &Node{
+		cfg:             cfg,
+		logger:          logger,
+		pools:           deps.Pools,
+		eventBus:        eventBus,
+		ownsBus:         ownsBus,
+		blobs:           blobs,
+		segments:        segments,
+		segStack:        segStack,
+		ticketSigner:    signer,
+		workerAuth:      workerAuth,
+		keyManager:      keyManager,
+		computeRing:     computeRing,
+		leaseManager:    leaseManager,
+		computeRouter:   cRouter,
+		codecProvider:   codecProvider,
+		helperRuntime:   helperRT,
+		localHW:         helperRT.LocalHW,
+		warmPool:        helperRT.WarmPool,
+		bgPool:          helperRT.BGPool,
+		searchRuntime:   searchRuntime,
+		identity:        identitySvc,
+		catalog:         catalogSvc,
+		playstate:       playstateSvc,
+		metadata:        metadataSvc,
+		scanner:         scanner,
+		jobsRunner:      jobsRunner,
+		workers:         workers,
+		scheduler:       scheduler,
+		mediaPlane:      mediaPlaneSvc,
+		apiV1:           apiV1Handler,
+		embyAdapter:     embyAdapter,
+		primaryHandler:  primaryHandler,
+		internalHandler: internalHandler,
+		liveBlobLister:  deps.LiveBlobKeyLister,
+		blobGCInterval:  deps.BlobGCInterval,
+	}
+
 	adminAPIHandler.SetExtendedOpsMetrics(adminapi.NewExtendedOpsMetricsCollector(adminapi.ExtendedOpsMetricsConfig{
-		SearchClient:   searchClient,
-		SearchSyncer:   searchSyncer,
-		SearchRestarts: searchRestarts,
+		SearchClient:   searchRuntime.Client,
+		SearchSyncer:   searchRuntime.Syncer,
+		SearchRestarts: searchRuntime.Restarts,
 		ComputeRing:    computeRing,
 		Identity:       identitySvc,
 		BusEpochResets: &n.busEpochResets,
@@ -922,117 +664,26 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Now:            nowFn,
 	}))
 	if mediaProber != nil && probeRepo != nil {
-		catalogSvc.SetOnDemandProber(analyzer.OnDemandProbeItem)
+		catalogSvc.SetOnDemandProber(pipelines.Analyzer.OnDemandProbeItem)
 	}
 
-	// Subscribe bus.TopicCatalogDelta -> incremental catalog.Service.RefreshItems (or RefreshLibrary fallback)
-	// + detail/asset cache invalidation.
-	type assetCacheInvalidator interface {
-		InvalidateAsset(assetID int64)
-		InvalidateLibrary(libraryID int64)
-		InvalidateAll()
-	}
-	assetInv, _ := deps.AssetResolver.(assetCacheInvalidator)
-	n.unsubCatalog = eventBus.Subscribe(bus.TopicCatalogDelta, func(evCtx context.Context, ev bus.Event) {
-		var payload struct {
-			LibraryID       int64   `json:"library_id"`
-			Deleted         bool    `json:"deleted"`
-			ItemID          int64   `json:"item_id"`
-			ItemIDs         []int64 `json:"item_ids"`
-			AssetID         int64   `json:"asset_id"`
-			AssetOnly       bool    `json:"asset_only"`
-			AffectedUserIDs []int64 `json:"affected_user_ids"`
-			InvalidateUsers bool    `json:"invalidate_users"`
-		}
-		if len(ev.Payload) > 0 {
-			_ = json.Unmarshal(ev.Payload, &payload)
-		}
-		if payload.InvalidateUsers {
-			catalogSvc.Index().InvalidateAllUsers()
-		} else {
-			for _, uid := range payload.AffectedUserIDs {
-				if uid > 0 {
-					catalogSvc.Index().InvalidateUser(uid)
-				}
-			}
-		}
-		if payload.Deleted && payload.LibraryID > 0 {
-			if assetInv != nil {
-				assetInv.InvalidateLibrary(payload.LibraryID)
-			}
-			catalogSvc.RemoveLibrary(payload.LibraryID)
-			return
-		}
-		if payload.ItemID > 0 {
-			catalogSvc.InvalidateDetail(payload.ItemID)
-		}
-		for _, id := range payload.ItemIDs {
-			if id > 0 {
-				catalogSvc.InvalidateDetail(id)
-			}
-		}
-		if assetInv != nil {
-			if payload.AssetID > 0 {
-				assetInv.InvalidateAsset(payload.AssetID)
-			} else if payload.LibraryID > 0 {
-				assetInv.InvalidateLibrary(payload.LibraryID)
-			} else {
-				assetInv.InvalidateAll()
-			}
-		}
-		if payload.AssetOnly {
-			return
-		}
-		if payload.LibraryID > 0 {
-			targetIDs := payload.ItemIDs
-			if len(targetIDs) == 0 && payload.ItemID > 0 {
-				targetIDs = []int64{payload.ItemID}
-			}
-			if len(targetIDs) > 0 {
-				if err := catalogSvc.RefreshItems(evCtx, payload.LibraryID, targetIDs); err != nil && !errors.Is(err, catalog.ErrNotFound) {
-					logger.Warn("catalog incremental refresh failed", "node_id", cfg.NodeID, "library_id", payload.LibraryID, "err", err)
-				}
-				return
-			}
-			if err := catalogSvc.RefreshLibrary(evCtx, payload.LibraryID); err != nil {
-				if errors.Is(err, catalog.ErrNotFound) {
-					catalogSvc.RemoveLibrary(payload.LibraryID)
-				} else {
-					logger.Warn("catalog delta refresh failed", "node_id", cfg.NodeID, "library_id", payload.LibraryID, "err", err)
-				}
-			}
-			return
-		}
-		if err := catalogSvc.RefreshAll(evCtx); err != nil {
-			logger.Warn("catalog full refresh failed", "node_id", cfg.NodeID, "err", err)
-		}
-	})
-	unsubEpoch := eventBus.Subscribe(bus.TopicEpochReset, func(evCtx context.Context, ev bus.Event) {
-		n.busEpochResets.Add(1)
-		logger.Warn("event bus epoch reset received; reloading full catalog snapshot and security key rings",
-			"node_id", cfg.NodeID,
-			"payload", string(ev.Payload),
-		)
-		catalogSvc.Index().InvalidateAllUsers()
-		if assetInv != nil {
-			assetInv.InvalidateAll()
-		}
-		if err := catalogSvc.RefreshAll(evCtx); err != nil {
-			logger.Warn("catalog epoch-reset full refresh failed", "node_id", cfg.NodeID, "err", err)
-		}
-		if err := keyManager.SyncFromStore(evCtx, true); err != nil {
-			logger.Warn("security key ring epoch-reset reload failed", "node_id", cfg.NodeID, "err", err)
-		}
+	unsubSync := media.SubscribeCatalogSync(media.CatalogSyncConfig{
+		NodeID:        cfg.NodeID,
+		EventBus:      eventBus,
+		Catalog:       catalogSvc,
+		AssetResolver: deps.AssetResolver,
+		EpochResets:   &n.busEpochResets,
+		OnEpochReset: func(evCtx context.Context) error {
+			return keyManager.SyncFromStore(evCtx, true)
+		},
+		Logger: logger,
 	})
 	unsubKeyRotation := keyManager.SubscribeKeyRotation()
-	unsubDelta := n.unsubCatalog
 	n.unsubCatalog = func() {
-		unsubDelta()
-		unsubEpoch()
+		unsubSync()
 		unsubKeyRotation()
 	}
 
-	// Register homogeneous background job handlers.
 	handlers.RegisterAll(handlers.Deps{
 		NodeID:                cfg.NodeID,
 		Logger:                logger,
@@ -1051,26 +702,71 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		LiveBlobLister:        deps.LiveBlobKeyLister,
 		ExternalSubtitleStore: deps.ExternalSubtitleStore,
 		MediaIndexStore:       deps.MediaIndexStore,
-		AssetItemIDResolver:   itemIDResolver,
-		Analyzer:              analyzer,
-		Subtitles:             subPipeline,
+		AssetItemIDResolver:   pipelines.AssetItemIDResolver,
+		Analyzer:              pipelines.Analyzer,
+		Subtitles:             pipelines.Subtitles,
 	})
 
+	ok = true
 	return n, nil
+}
+
+func buildPGAdminProviders(
+	deps Dependencies,
+	jobsRunner *jobs.Runner,
+	eventBus bus.Bus,
+) (adminapi.PGPoolStatsProvider, func(context.Context) error, adminapi.MediaDiagnosticsAdmin) {
+	if deps.Pools == nil {
+		return nil, nil, nil
+	}
+	pools := deps.Pools
+	pgPoolStats := adminapi.PGPoolStatsFunc(func() []adminapi.PGPoolStatsSnapshot {
+		raw := pools.Stats()
+		out := make([]adminapi.PGPoolStatsSnapshot, len(raw))
+		for i, s := range raw {
+			out[i] = adminapi.PGPoolStatsSnapshot{
+				Pool:          s.Pool,
+				AcquiredConns: s.AcquiredConns,
+				IdleConns:     s.IdleConns,
+				TotalConns:    s.TotalConns,
+				MaxConns:      s.MaxConns,
+			}
+		}
+		return out
+	})
+	var healthChecker func(context.Context) error
+	if pools.Foreground != nil {
+		fgPool := pools.Foreground
+		healthChecker = fgPool.Ping
+	}
+	var mediaDiag adminapi.MediaDiagnosticsAdmin
+	diagPool := pools.Background
+	if diagPool == nil {
+		diagPool = pools.Foreground
+	}
+	if diagPool != nil {
+		var invFn func(int64)
+		if inv, ok := deps.AssetResolver.(interface{ InvalidateAsset(int64) }); ok {
+			invFn = inv.InvalidateAsset
+		}
+		mediaDiag = adminapi.NewMediaDiagnosticsAdmin(
+			catalogdiag.NewDiagnosticsStore(diagPool),
+			jobsRunner,
+			invFn,
+			eventBus,
+		)
+	}
+	return pgPoolStats, healthChecker, mediaDiag
 }
 
 // Handler returns the primary HTTP handler mounting /healthz, /admin/v1/*,
 // /api/v1/*, /media/v1/*, and (when EnableEmby is true) the Emby adapter.
-func (n *Node) Handler() http.Handler {
-	return n.primaryHandler
-}
+func (n *Node) Handler() http.Handler { return n.primaryHandler }
 
 // InternalHandler returns the dedicated internal peer-to-peer HTTP handler
 // mounting /internal/v1/segments/* and /internal/v1/compute/segment when
 // InternalListenAddr is configured, or nil in single-listener setups.
-func (n *Node) InternalHandler() http.Handler {
-	return n.internalHandler
-}
+func (n *Node) InternalHandler() http.Handler { return n.internalHandler }
 
 // PrimaryAddr returns the bound TCP address of the primary HTTP listener after Start,
 // or empty string if no HTTP listener is running.
