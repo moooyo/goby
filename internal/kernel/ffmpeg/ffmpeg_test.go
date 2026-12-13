@@ -231,4 +231,26 @@ func TestSpecValidation(t *testing.T) {
 	}).Validate(); err != nil {
 		t.Fatalf("ProgressiveSpec with BackendVideoToolbox failed: %v", err)
 	}
+
+	if err := (WindowTranscodeSpec{
+		Input:            "/media/dovi.mkv",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+		VideoCodec:       "hevc",
+		SourceHDR:        HDRDolbyVision,
+		DVProfile:        8,
+		DVBLCompatID:     1,
+	}).Validate(); err != nil {
+		t.Fatalf("valid DoVi WindowTranscodeSpec failed: %v", err)
+	}
+
+	if err := (WindowTranscodeSpec{
+		Input:            "/media/dovi.mkv",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: -1,
+		VideoCodec:       "hevc",
+		DVProfile:        -1,
+	}).Validate(); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("expected ErrInvalidSpec for negative DVProfile, got %v", err)
+	}
 }

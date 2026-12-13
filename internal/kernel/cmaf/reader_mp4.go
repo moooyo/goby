@@ -413,9 +413,14 @@ func (t *mp4TrackTable) appendReadReqs(reqs []sampleReadReq, role, start, end in
 }
 
 func executeCoalescedReads(r io.ReaderAt, reqs []sampleReadReq, videoBufs, audioBufs [][]byte) error {
+	return executeCoalescedReadsWithPolicy(r, reqs, videoBufs, audioBufs, DefaultCoalescePolicy())
+}
+
+func executeCoalescedReadsWithPolicy(r io.ReaderAt, reqs []sampleReadReq, videoBufs, audioBufs [][]byte, policy CoalescePolicy) error {
 	if len(reqs) == 0 {
 		return nil
 	}
+	p := policy.normalized()
 	sort.Slice(reqs, func(i, j int) bool {
 		return reqs[i].offset < reqs[j].offset
 	})
@@ -433,7 +438,7 @@ func executeCoalescedReads(r io.ReaderAt, reqs []sampleReadReq, videoBufs, audio
 			if nextEnd > newEnd {
 				newEnd = nextEnd
 			}
-			if gap <= CoalesceMaxGapBytes && newEnd-batchStart <= CoalesceMaxChunkBytes {
+			if gap <= p.MaxGapBytes && newEnd-batchStart <= p.MaxChunkBytes {
 				batchEnd = newEnd
 				j++
 			} else {
@@ -461,6 +466,218 @@ func executeCoalescedReads(r io.ReaderAt, reqs []sampleReadReq, videoBufs, audio
 		i = j
 	}
 	return nil
+}
+
+// ReadVideoSegmentWithPolicy extracts and normalizes video-only samples for seg
+// using the caller-provided MP4 read coalescing policy.
+func (idx *MultiAudioIndex) ReadVideoSegmentWithPolicy(r io.ReaderAt, seg SegmentSpec, policy CoalescePolicy) (SegmentTrack, error) {
+	if idx == nil || r == nil {
+		return SegmentTrack{}, ErrFallback{Reason: "nil_index_or_reader"}
+	}
+	if idx.VideoTrack == nil {
+		return SegmentTrack{}, ErrFallback{Reason: "video_track_not_found"}
+	}
+	if idx.Container == "mp4" {
+		return idx.readMP4VideoSegmentWithPolicy(r, seg, policy)
+	}
+	return idx.ReadVideoSegment(r, seg)
+}
+
+// ReadAudioSegmentWithPolicy extracts and normalizes audio-only samples for
+// audioPos using the caller-provided MP4 read coalescing policy.
+func (idx *MultiAudioIndex) ReadAudioSegmentWithPolicy(r io.ReaderAt, audioPos int, seg SegmentSpec, policy CoalescePolicy) (SegmentTrack, error) {
+	if idx == nil || r == nil {
+		return SegmentTrack{}, ErrFallback{Reason: "nil_index_or_reader"}
+	}
+	if audioPos < 0 || audioPos >= len(idx.AudioTracks) {
+		return SegmentTrack{}, ErrFallback{Reason: "audio_track_not_found"}
+	}
+	if !idx.AudioTracks[audioPos].CMAFMuxable {
+		return SegmentTrack{}, ErrFallback{Reason: "audio_track_not_cmaf_muxable"}
+	}
+	if idx.Container == "mp4" {
+		return idx.readMP4AudioSegmentWithPolicy(r, audioPos, seg, policy)
+	}
+	return idx.ReadAudioSegment(r, audioPos, seg)
+}
+
+// BuildVideoMediaSegmentWithPolicy reads and muxes a single video-only CMAF
+// media segment (track_ID = 1) using policy for MP4 read coalescing.
+func (idx *MultiAudioIndex) BuildVideoMediaSegmentWithPolicy(r io.ReaderAt, seq uint32, seg SegmentSpec, policy CoalescePolicy) ([]byte, error) {
+	tr, err := idx.ReadVideoSegmentWithPolicy(r, seg, policy)
+	if err != nil {
+		return nil, err
+	}
+	return BuildSingleTrackMediaSegment(seq, tr)
+}
+
+// BuildAudioMediaSegmentWithPolicy reads and muxes a single audio-only CMAF
+// media segment (track_ID = 1) using policy for MP4 read coalescing.
+func (idx *MultiAudioIndex) BuildAudioMediaSegmentWithPolicy(r io.ReaderAt, audioPos int, seq uint32, seg SegmentSpec, policy CoalescePolicy) ([]byte, error) {
+	tr, err := idx.ReadAudioSegmentWithPolicy(r, audioPos, seg, policy)
+	if err != nil {
+		return nil, err
+	}
+	return BuildSingleTrackMediaSegment(seq, tr)
+}
+
+func (idx *MultiAudioIndex) readMP4VideoSegmentWithPolicy(r io.ReaderAt, seg SegmentSpec, policy CoalescePolicy) (SegmentTrack, error) {
+	m := idx.mp4
+	if m == nil || m.video == nil {
+		return SegmentTrack{}, ErrFallback{Reason: "mp4_not_indexed"}
+	}
+	vStart, vEnd := selectMP4VideoRange(m.video, seg)
+	vCount := vEnd - vStart
+	if vCount <= 0 {
+		return SegmentTrack{}, ErrFallback{Reason: "segment_empty"}
+	}
+	reqs, err := m.video.appendReadReqs(make([]sampleReadReq, 0, vCount), 0, vStart, vEnd, m.fileSize)
+	if err != nil {
+		return SegmentTrack{}, err
+	}
+	videoBufs := make([][]byte, vCount)
+	if err := executeCoalescedReadsWithPolicy(r, reqs, videoBufs, nil, policy); err != nil {
+		return SegmentTrack{}, err
+	}
+	return buildMP4SegmentTrack(m.video, 1, vStart, videoBufs, false)
+}
+
+func (idx *MultiAudioIndex) readMP4AudioSegmentWithPolicy(r io.ReaderAt, audioPos int, seg SegmentSpec, policy CoalescePolicy) (SegmentTrack, error) {
+	m := idx.mp4
+	if m == nil || audioPos < 0 || audioPos >= len(m.audios) || m.audios[audioPos] == nil {
+		return SegmentTrack{}, ErrFallback{Reason: "mp4_not_indexed"}
+	}
+	audio := m.audios[audioPos]
+	_, _, winStartMS, winEndMS, isLastSeg := resolveMP4SegmentWindow(m.video, seg, idx.DurationMS)
+	aStart, aEnd := selectMP4AudioRange(audio, winStartMS, winEndMS, isLastSeg)
+	aCount := aEnd - aStart
+	if aCount <= 0 {
+		return SegmentTrack{}, ErrFallback{Reason: "segment_empty"}
+	}
+	reqs, err := audio.appendReadReqs(make([]sampleReadReq, 0, aCount), 1, aStart, aEnd, m.fileSize)
+	if err != nil {
+		return SegmentTrack{}, err
+	}
+	audioBufs := make([][]byte, aCount)
+	if err := executeCoalescedReadsWithPolicy(r, reqs, nil, audioBufs, policy); err != nil {
+		return SegmentTrack{}, err
+	}
+	return buildMP4SegmentTrack(audio, 1, aStart, audioBufs, true)
+}
+
+func (t *mp4TrackTable) sampleByteOffset(sampleIdx int) (int64, int64, bool) {
+	if t == nil || sampleIdx < 0 || uint32(sampleIdx) >= t.sampleCount {
+		return 0, 0, false
+	}
+	chunkIdx, chunkFirstSample, _, ok := t.locateSampleChunk(uint32(sampleIdx))
+	if !ok {
+		return 0, 0, false
+	}
+	base, ok := t.chunkOffset(chunkIdx)
+	if !ok {
+		return 0, 0, false
+	}
+	off := base
+	if t.constSize != 0 {
+		off += int64(uint32(sampleIdx)-chunkFirstSample) * int64(t.constSize)
+	} else {
+		for s := int(chunkFirstSample); s < sampleIdx; s++ {
+			off += int64(t.sampleSizes[s])
+		}
+	}
+	sz := int64(t.sampleSize(sampleIdx))
+	return off, sz, true
+}
+
+// SegmentByteRange returns the approximate bounding container byte span
+// [offset, offset+length) covering seg so callers can asynchronously prefetch
+// seg N+1 into a block read-ahead cache.
+func (idx *MultiAudioIndex) SegmentByteRange(seg SegmentSpec) (offset int64, length int64, ok bool) {
+	if idx == nil {
+		return 0, 0, false
+	}
+	switch idx.Container {
+	case "mp4":
+		m := idx.mp4
+		if m == nil {
+			return 0, 0, false
+		}
+		var (
+			hasSpan bool
+			minOff  int64
+			maxEnd  int64
+		)
+		expand := func(off, sz int64) {
+			if off < 0 || sz <= 0 {
+				return
+			}
+			end := off + sz
+			if !hasSpan {
+				minOff, maxEnd, hasSpan = off, end, true
+				return
+			}
+			if off < minOff {
+				minOff = off
+			}
+			if end > maxEnd {
+				maxEnd = end
+			}
+		}
+		if m.video != nil {
+			vStart, vEnd := selectMP4VideoRange(m.video, seg)
+			if vEnd > vStart {
+				if off, sz, ok := m.video.sampleByteOffset(vStart); ok {
+					expand(off, sz)
+				}
+				if off, sz, ok := m.video.sampleByteOffset(vEnd - 1); ok {
+					expand(off, sz)
+				}
+			}
+		}
+		if !hasSpan && len(m.audios) > 0 && m.audios[0] != nil {
+			_, _, winStartMS, winEndMS, isLastSeg := resolveMP4SegmentWindow(m.video, seg, idx.DurationMS)
+			aStart, aEnd := selectMP4AudioRange(m.audios[0], winStartMS, winEndMS, isLastSeg)
+			if aEnd > aStart {
+				if off, sz, ok := m.audios[0].sampleByteOffset(aStart); ok {
+					expand(off, sz)
+				}
+				if off, sz, ok := m.audios[0].sampleByteOffset(aEnd - 1); ok {
+					expand(off, sz)
+				}
+			}
+		}
+		if !hasSpan || maxEnd <= minOff {
+			return 0, 0, false
+		}
+		return minOff, maxEnd - minOff, true
+
+	case "mkv":
+		m := idx.mkv
+		if m == nil || len(m.cues) == 0 {
+			return 0, 0, false
+		}
+		startCue := seg.StartCueIndex
+		if startCue < 0 {
+			startCue = 0
+		}
+		if startCue >= len(m.cues) {
+			return 0, 0, false
+		}
+		endCue := seg.EndCueIndex
+		if endCue <= startCue {
+			endCue = startCue + 1
+		}
+		startOff := m.cues[startCue].clusterOffset
+		endOff := m.segEndOffset
+		if endCue < len(m.cues) && m.cues[endCue].clusterOffset > startOff {
+			endOff = m.cues[endCue].clusterOffset
+		}
+		if endOff <= startOff {
+			return 0, 0, false
+		}
+		return startOff, endOff - startOff, true
+	}
+	return 0, 0, false
 }
 
 func assignSampleBuf(req sampleReadReq, data []byte, videoBufs, audioBufs [][]byte) {

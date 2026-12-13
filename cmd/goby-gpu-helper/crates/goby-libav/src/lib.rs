@@ -21,7 +21,7 @@ pub mod ffi {
     include!(concat!(env!("OUT_DIR"), "/libav_bindings.rs"));
 }
 
-pub const AVIO_BUF_SIZE: usize = 65536;
+pub const AVIO_BUF_SIZE: usize = 262144;
 
 pub fn set_log_level_warning() {
     unsafe {
@@ -752,6 +752,10 @@ impl AvFormatInput {
             let mut opts = AvDict::new();
             if job.input_mode == "range_url" {
                 opts.set("protocol_whitelist", "http,https,tcp,tls");
+                opts.set("reconnect", "1");
+                opts.set("reconnect_streamed", "1");
+                opts.set("reconnect_delay_max", "5");
+                opts.set("rw_timeout", "15000000");
             } else {
                 opts.set("protocol_whitelist", "file");
             }

@@ -47,6 +47,10 @@ type RustProbeStreamFact struct {
 	ColorSpace    string  `json:"color_space"`
 	ColorTransfer string  `json:"color_transfer"`
 	DVProfile     int     `json:"dv_profile"`
+	DVBLCompatID  int     `json:"dv_bl_compat_id,omitempty"`
+	DVELPresent   bool    `json:"dv_el_present,omitempty"`
+	HDR10Plus     bool    `json:"hdr10_plus,omitempty"`
+	IsVFR         bool    `json:"is_vfr,omitempty"`
 	Interlaced    bool    `json:"interlaced"`
 	Channels      int     `json:"channels"`
 	ChannelLayout string  `json:"channel_layout"`
@@ -120,22 +124,48 @@ func (p *RustMediaProber) Probe(ctx context.Context, backend storage.Backend, re
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	spec := RustProbeSpec{
+		JobID: "probe:" + relPath,
+	}
+
 	// Validate path confinement before checking pool availability so escaping
 	// symlinks are always rejected with storage.ErrOutsideRoot.
-	inFile, inputReader, closer, err := OpenProbeInput(runCtx, backend, relPath)
-	if err != nil {
-		return probe.AssetFacts{}, fmt.Errorf("rust_probe: open %s: %w", relPath, err)
+	var (
+		inFile      *os.File
+		inputReader io.Reader
+		closer      io.Closer
+		closeProxy  func()
+		err         error
+	)
+	useRangeProxy := false
+	if storage.BackendProfile(backend) == storage.ProfileRemoteObject {
+		useRangeProxy = true
+	} else if _, isSeekable := backend.(storage.SeekableOpener); !isSeekable {
+		if st, statErr := backend.Stat(runCtx, relPath); statErr == nil && st.Size > MaxRustProbePipeBytes {
+			useRangeProxy = true
+		}
 	}
-	if closer != nil {
-		defer func() { _ = closer.Close() }()
+
+	if useRangeProxy {
+		var rangeURL string
+		rangeURL, _, closeProxy, err = OpenRangeProxy(runCtx, backend, relPath)
+		if err != nil {
+			return probe.AssetFacts{}, fmt.Errorf("rust_probe: open range proxy %s: %w", relPath, err)
+		}
+		defer closeProxy()
+		spec.InputURL = rangeURL
+	} else {
+		inFile, inputReader, closer, err = OpenProbeInput(runCtx, backend, relPath)
+		if err != nil {
+			return probe.AssetFacts{}, fmt.Errorf("rust_probe: open %s: %w", relPath, err)
+		}
+		if closer != nil {
+			defer func() { _ = closer.Close() }()
+		}
 	}
 
 	if p == nil || p.pool == nil {
 		return p.delegateFallback(ctx, backend, relPath, gpupool.FallbackError{Reason: "rust probe pool unavailable"})
-	}
-
-	spec := RustProbeSpec{
-		JobID: "probe:" + relPath,
 	}
 
 	rawResult, err := p.pool.RunJobWithFDs(
@@ -305,6 +335,10 @@ func DecodeRustProbeResult(raw json.RawMessage, containerHint string) (probe.Ass
 			ColorSpace:    strings.ToLower(strings.TrimSpace(st.ColorSpace)),
 			ColorTransfer: strings.ToLower(strings.TrimSpace(st.ColorTransfer)),
 			DVProfile:     st.DVProfile,
+			DVBLCompatID:  st.DVBLCompatID,
+			DVELPresent:   kind == probe.KindVideo && st.DVELPresent,
+			HDR10Plus:     kind == probe.KindVideo && st.HDR10Plus,
+			IsVFR:         kind == probe.KindVideo && st.IsVFR,
 			Interlaced:    kind == probe.KindVideo && st.Interlaced,
 			Channels:      st.Channels,
 			ChannelLayout: strings.TrimSpace(st.ChannelLayout),

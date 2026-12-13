@@ -208,6 +208,8 @@ type Config struct {
 	IndexCacheMaxItems      int
 	IndexCacheMaxBytes      int64
 	MKVClusterCacheMaxBytes int64
+	BlockCacheBlockSize     int64 // aligned read-ahead block size (default 2 MiB, max 8 MiB)
+	BlockCacheMaxBytes      int64 // total BlockReadAheadCache LRU budget (default 64 MiB)
 	GridDurationMS          int64
 	IndexBuilder            MediaIndexBuilder
 	OnIndexMiss             func(ctx context.Context, asset AssetMeta)
@@ -229,6 +231,7 @@ type Service struct {
 	now          func() time.Time
 	indexCache   *mediaIndexCache
 	clusterCache *mkvClusterCache
+	blockCache   *BlockReadAheadCache
 	imaging      *imageService
 	fonts        *fontService
 	pgs          *pgsStreamService
@@ -287,6 +290,7 @@ func NewService(cfg Config) (*Service, error) {
 		now:            nowFn,
 		indexCache:     newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
 		clusterCache:   newMKVClusterCache(cfg.MKVClusterCacheMaxBytes),
+		blockCache:     NewBlockReadAheadCache(cfg.BlockCacheBlockSize, cfg.BlockCacheMaxBytes),
 		imaging:        newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
 		fonts:          newFontService(),
 		pgs:            newPGSStreamService(),
@@ -303,6 +307,46 @@ func (s *Service) SetMediaIndexBuilder(b MediaIndexBuilder) {
 		return
 	}
 	s.indexBuilder = b
+}
+
+// BlockCache returns the Service's unified BlockReadAheadCache.
+func (s *Service) BlockCache() *BlockReadAheadCache {
+	if s == nil {
+		return nil
+	}
+	return s.blockCache
+}
+
+// Close stops background block prefetch workers and releases cached buffers.
+func (s *Service) Close() error {
+	if s == nil || s.blockCache == nil {
+		return nil
+	}
+	return s.blockCache.Close()
+}
+
+func (s *Service) newMKVReaderAt(ctx context.Context, backend storage.Backend, asset AssetMeta) io.ReaderAt {
+	var spanReader cmaf.SpanReaderAt
+	if s.clusterCache != nil {
+		ra := s.clusterCache.newReaderAt(ctx, backend, asset)
+		if sr, ok := ra.(cmaf.SpanReaderAt); ok {
+			spanReader = sr
+		}
+	}
+	var blockReader *BlockCachedReaderAt
+	if s.blockCache != nil {
+		blockReader = s.blockCache.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
+	}
+	if spanReader != nil && blockReader != nil {
+		return &hybridMKVReaderAt{
+			spanReader:  spanReader,
+			blockReader: blockReader,
+		}
+	}
+	if spanReader != nil {
+		return spanReader.(io.ReaderAt)
+	}
+	return blockReader
 }
 
 // IndexStats returns cumulative precomputed goby.idx.v2 L2 index blob counters.
@@ -512,6 +556,14 @@ func (s *Service) ServeDirect(ctx context.Context, w http.ResponseWriter, r *htt
 			return mapStorageError(openErr)
 		}
 		rs, closer, size = rsc, rsc, sz
+	} else if s.blockCache != nil {
+		st, statErr := backend.Stat(ctx, asset.RelPath)
+		if statErr != nil {
+			return mapStorageError(statErr)
+		}
+		bcra := s.blockCache.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, st.Size, backend, asset.RelPath)
+		closer, size = bcra, st.Size
+		rs = io.NewSectionReader(bcra, 0, size)
 	} else {
 		ra, sz, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
 		if openErr != nil {
@@ -792,8 +844,8 @@ func (s *Service) ExtractEmbeddedSubtitle(
 
 	compute := func(computeCtx context.Context) ([]byte, error) {
 		var ra io.ReaderAt
-		if s.clusterCache != nil {
-			ra = s.clusterCache.newReaderAt(computeCtx, backend, asset)
+		if s.clusterCache != nil || s.blockCache != nil {
+			ra = s.newMKVReaderAt(computeCtx, backend, asset)
 		} else {
 			rac, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
 			if openErr != nil {

@@ -204,6 +204,10 @@ pub struct JobStartPayload {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub source_hdr: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub dv_profile: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub dv_bl_compat_id: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub source_interlaced: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub preserve_hdr: bool,
@@ -294,6 +298,18 @@ pub fn parse_transcode_spec(spec: serde_json::Value) -> Result<JobStartPayload, 
         )));
     }
     Ok(serde_json::from_value(spec)?)
+}
+
+/// Serializes any `Serialize` value to compact UTF-8 JSON bytes using the
+/// workspace's `serde_json` dependency without requiring downstream crates to
+/// depend on `serde_json` directly.
+pub fn to_json_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, WireError> {
+    Ok(serde_json::to_vec(value)?)
+}
+
+/// Deserializes any `Deserialize` value from UTF-8 JSON bytes.
+pub fn from_json_slice<'a, T: Deserialize<'a>>(raw: &'a [u8]) -> Result<T, WireError> {
+    Ok(serde_json::from_slice(raw)?)
 }
 
 /// Reads one control frame (`[4B big-endian u32 json_len][json_bytes]`) and any
@@ -460,7 +476,7 @@ mod tests {
         }
 
         let run: IncomingMessage = serde_json::from_slice(
-            br#"{"op":"run","id":3,"kind":"transcode","fds":["in","out"],"spec":{"job_id":"j1","mode":"window_cmaf","video_stream_index":0,"audio_stream_index":-1,"burn_subtitle_fonts_dir":"/tmp/fonts"}}"#,
+            br#"{"op":"run","id":3,"kind":"transcode","fds":["in","out"],"spec":{"job_id":"j1","mode":"window_cmaf","video_stream_index":0,"audio_stream_index":-1,"burn_subtitle_fonts_dir":"/tmp/fonts","dv_profile":8,"dv_bl_compat_id":1}}"#,
         )
         .unwrap();
         match run {
@@ -473,6 +489,8 @@ mod tests {
                 assert_eq!(job.video_stream_index, Some(0));
                 assert_eq!(job.audio_stream_index, Some(-1));
                 assert_eq!(job.burn_subtitle_fonts_dir, "/tmp/fonts");
+                assert_eq!(job.dv_profile, 8);
+                assert_eq!(job.dv_bl_compat_id, 1);
             }
             other => panic!("unexpected: {:?}", other),
         }

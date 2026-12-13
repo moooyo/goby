@@ -1160,3 +1160,147 @@ func TestPlanAudioOnlyAssetTranscode(t *testing.T) {
 	}
 }
 
+func TestDolbyVisionProfiles5_7_8PlanningAcrossClients(t *testing.T) {
+	hdr10OnlyClient := ClientCapability{
+		Containers:       []string{"mp4", "mkv"},
+		VideoCodecs:      []string{"h264", "hevc", "av1"},
+		AudioCodecs:      []string{"aac", "eac3"},
+		MaxWidth:         3840,
+		MaxHeight:        2160,
+		MaxBitrateBPS:    50_000_000,
+		MaxAudioChannels: 6,
+		Supports10Bit:    true,
+		SupportsHDR:      true,
+		SupportsDV:       false,
+	}
+	dvClient := hdr10OnlyClient
+	dvClient.SupportsDV = true
+
+	sdrClient := hdr10OnlyClient
+	sdrClient.SupportsHDR = false
+	sdrClient.SupportsDV = false
+
+	mkAsset := func(container, audioCodec string, v VideoStream) AssetDescriptor {
+		return AssetDescriptor{
+			AssetID:      700,
+			Container:    container,
+			DurationMS:   600_000,
+			BitrateBPS:   25_000_000,
+			Video:        &v,
+			AudioStreams: []AudioStream{{Index: 1, Codec: audioCodec, Channels: 6, IsDefault: true}},
+		}
+	}
+
+	dvP81 := VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, HDR: true, DolbyVision: true, DVProfile: 8, DVBLCompatID: 1}
+	dvP7 := VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, HDR: true, DolbyVision: true, DVProfile: 7, DVBLCompatID: 6}
+	dvP5 := VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, HDR: true, DolbyVision: true, DVProfile: 5, DVBLCompatID: 0}
+	dvUnknown := VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, HDR: true, DolbyVision: true, DVProfile: 0, DVBLCompatID: 0}
+
+	t.Run("HDR10-only client allows Direct Play, Remux, Hybrid, and 10-bit PreserveHDR for P8.1 and P7", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			v    VideoStream
+		}{
+			{"Profile_8.1", dvP81},
+			{"Profile_7", dvP7},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Tier 0 Direct Play
+				p0, err := Plan(PlanRequest{Asset: mkAsset("mp4", "eac3", tc.v), Client: hdr10OnlyClient, AllowTranscode: false})
+				if err != nil || p0.Tier != TierDirectPlay || p0.ToneMapSDR {
+					t.Fatalf("Tier 0: got (%+v, %v), want TierDirectPlay with ToneMapSDR=false", p0, err)
+				}
+
+				// Tier 1 CMAF Remux (container not in client.Containers)
+				remuxClient := hdr10OnlyClient
+				remuxClient.Containers = []string{"mp4"}
+				p1, err := Plan(PlanRequest{Asset: mkAsset("mkv", "eac3", tc.v), Client: remuxClient, AllowTranscode: false})
+				if err != nil || p1.Tier != TierCMAFRemux || p1.ToneMapSDR {
+					t.Fatalf("Tier 1: got (%+v, %v), want TierCMAFRemux with ToneMapSDR=false", p1, err)
+				}
+
+				// Tier 2 Demuxed Hybrid (incompatible TrueHD audio, video copied verbatim)
+				p2, err := Plan(PlanRequest{Asset: mkAsset("mkv", "truehd", tc.v), Client: remuxClient, AllowTranscode: true})
+				if err != nil || p2.Tier != TierDemuxedHybrid || p2.ToneMapSDR {
+					t.Fatalf("Tier 2: got (%+v, %v), want TierDemuxedHybrid with ToneMapSDR=false", p2, err)
+				}
+
+				// Tier 3 Transcode (forced by bitrate ceiling) keeps 10-bit HDR (ToneMapSDR=false -> PreserveHDR)
+				p3, err := Plan(PlanRequest{
+					Asset:             mkAsset("mkv", "eac3", tc.v),
+					Client:            hdr10OnlyClient,
+					UserMaxBitrateBPS: 8_000_000,
+					AllowTranscode:    true,
+				})
+				if err != nil || p3.Tier != TierWindowTranscode || p3.TargetVideoCodec != "hevc" || p3.TargetBitDepth != 10 || p3.ToneMapSDR {
+					t.Fatalf("Tier 3 PreserveHDR: got (%+v, %v), want hevc 10-bit ToneMapSDR=false", p3, err)
+				}
+			})
+		}
+	})
+
+	t.Run("HDR10-only client strictly rejects P5 and legacy unknown DV from DirectPlay/Remux/PreserveHDR", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			v    VideoStream
+		}{
+			{"Profile_5", dvP5},
+			{"Legacy_Unknown_DV", dvUnknown},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := Plan(PlanRequest{
+					Asset:          mkAsset("mp4", "eac3", tc.v),
+					Client:         hdr10OnlyClient,
+					AllowTranscode: true,
+				})
+				if err != nil {
+					t.Fatalf("Plan: %v", err)
+				}
+				if p.Tier != TierWindowTranscode || !p.ToneMapSDR {
+					t.Fatalf("expected TierWindowTranscode + ToneMapSDR=true for %s on HDR10-only client, got %+v", tc.name, p)
+				}
+			})
+		}
+	})
+
+	t.Run("DV-capable client Direct Plays P5, P7, and P8.1", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			v    VideoStream
+		}{
+			{"Profile_5", dvP5},
+			{"Profile_7", dvP7},
+			{"Profile_8.1", dvP81},
+		} {
+			p, err := Plan(PlanRequest{
+				Asset:          mkAsset("mp4", "eac3", tc.v),
+				Client:         dvClient,
+				AllowTranscode: false,
+			})
+			if err != nil || p.Tier != TierDirectPlay {
+				t.Fatalf("DV client %s: got (%+v, %v), want TierDirectPlay", tc.name, p, err)
+			}
+		}
+	})
+
+	t.Run("SDR client tone-maps P5, P7, and P8.1 to SDR", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			v    VideoStream
+		}{
+			{"Profile_5", dvP5},
+			{"Profile_7", dvP7},
+			{"Profile_8.1", dvP81},
+		} {
+			p, err := Plan(PlanRequest{
+				Asset:          mkAsset("mp4", "eac3", tc.v),
+				Client:         sdrClient,
+				AllowTranscode: true,
+			})
+			if err != nil || p.Tier != TierWindowTranscode || !p.ToneMapSDR {
+				t.Fatalf("SDR client %s: got (%+v, %v), want TierWindowTranscode + ToneMapSDR=true", tc.name, p, err)
+			}
+		}
+	})
+}
+

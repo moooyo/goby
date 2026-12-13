@@ -95,17 +95,20 @@ type AssetDescriptor struct {
 
 // VideoStream describes the primary video track.
 type VideoStream struct {
-	Index         int
-	Codec         string
-	Profile       string
-	BitDepth      int
-	Chroma        string
-	Width         int
-	Height        int
-	HDR           bool
-	DolbyVision   bool
-	Interlaced    bool
-	BitrateBPS    int64
+	Index        int
+	Codec        string
+	Profile      string
+	BitDepth     int
+	Chroma       string
+	Width        int
+	Height       int
+	HDR          bool
+	HDR10Plus    bool
+	DolbyVision  bool
+	DVProfile    int
+	DVBLCompatID int
+	Interlaced   bool
+	BitrateBPS   int64
 }
 
 // AudioStream describes one candidate audio track.
@@ -500,7 +503,9 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	toneMapSDR := false
 	if video != nil {
 		if video.DolbyVision {
-			toneMapSDR = !clientSupportsVideoDV(client, targetVideo) || targetBitDepth < 10
+			canKeepHDR := clientSupportsVideoDV(client, targetVideo) ||
+				(clientSupportsVideoHDR(client, targetVideo) && hasHDR10CompatibleBaseLayer(*video))
+			toneMapSDR = !canKeepHDR || targetBitDepth < 10
 		} else if video.HDR {
 			toneMapSDR = !clientSupportsVideoHDR(client, targetVideo) || targetBitDepth < 10
 		}
@@ -719,6 +724,24 @@ func resolvedBitDepth(bitDepth int) int {
 	return bitDepth
 }
 
+// hasHDR10CompatibleBaseLayer reports whether a Dolby Vision stream carries an
+// HDR10-compatible base layer playable on HDR10-only (non-DV) displays:
+//   - Profile 8.1 (DVProfile == 8 with DVBLCompatID == 1, or unspecified 0)
+//   - Profile 7 (UHD Blu-ray dual-layer, HDR10 base layer)
+//   - Any non-Profile-5 Dolby Vision stream explicitly declaring DVBLCompatID == 1
+//
+// Legacy/unknown Dolby Vision streams (DolbyVision == true with DVProfile == 0
+// and DVBLCompatID == 0) and Profile 5 (IPTPQc2) return false conservatively so
+// they require DV support or SDR tone-mapping.
+func hasHDR10CompatibleBaseLayer(v VideoStream) bool {
+	if !v.DolbyVision || v.DVProfile == 5 {
+		return false
+	}
+	return v.DVBLCompatID == 1 ||
+		v.DVProfile == 7 ||
+		(v.DVProfile == 8 && v.DVBLCompatID == 0)
+}
+
 func isVideoCompatible(v *VideoStream, c ClientCapability, maxBitrate, totalBitrate int64) bool {
 	if v == nil {
 		return true
@@ -741,7 +764,7 @@ func isVideoCompatible(v *VideoStream, c ClientCapability, maxBitrate, totalBitr
 		} else if v.BitDepth >= 10 && !c.Supports10Bit {
 			return false
 		}
-		if v.DolbyVision && !vc.SupportsDV {
+		if v.DolbyVision && !vc.SupportsDV && !(vc.SupportsHDR && hasHDR10CompatibleBaseLayer(*v)) {
 			return false
 		}
 		if v.HDR && !vc.SupportsHDR {
@@ -765,7 +788,7 @@ func isVideoCompatible(v *VideoStream, c ClientCapability, maxBitrate, totalBitr
 		if v.BitDepth >= 10 && !c.Supports10Bit {
 			return false
 		}
-		if v.DolbyVision && !c.SupportsDV {
+		if v.DolbyVision && !c.SupportsDV && !(c.SupportsHDR && hasHDR10CompatibleBaseLayer(*v)) {
 			return false
 		}
 		if v.HDR && !c.SupportsHDR {

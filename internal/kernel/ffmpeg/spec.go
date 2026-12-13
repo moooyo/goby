@@ -135,8 +135,10 @@ type WindowTranscodeSpec struct {
 	SourceBitDepth   int    // 8, 10, or 12; defaults to 8
 	SourceChroma     string // "420", "422", "444"; defaults to "420"
 	SourceHDR        string // "", "sdr", "hdr10", "hlg", "dolbyvision"
+	DVProfile        int    // optional Dolby Vision profile (e.g. 5, 7, 8); 0 if unknown/non-DV
+	DVBLCompatID     int    // optional Dolby Vision base-layer signal compatibility ID (1=HDR10, 6=Blu-ray HDR10)
 	SourceInterlaced bool
-	PreserveHDR      bool // when true on HDR10/HLG sources, preserve BT.2020 10-bit HDR instead of tone-mapping to SDR
+	PreserveHDR      bool // when true on HDR10/HLG/HDR10-compat DoVi sources, preserve BT.2020 10-bit HDR instead of tone-mapping to SDR
 
 	AudioCodec      string // "", "copy", "aac", or "opus"
 	AudioChannels   int
@@ -174,6 +176,8 @@ type ProgressiveSpec struct {
 	SourceBitDepth   int
 	SourceChroma     string
 	SourceHDR        string
+	DVProfile        int
+	DVBLCompatID     int
 	SourceInterlaced bool
 
 	AudioCodec      string // "", "copy", "aac", or "opus"
@@ -271,6 +275,9 @@ func (s WindowTranscodeSpec) Validate() error {
 	}
 	if err := validateSourceVideo(s.SourceBitDepth, s.SourceChroma, s.SourceHDR); err != nil {
 		return err
+	}
+	if s.DVProfile < 0 || s.DVBLCompatID < 0 {
+		return invalidSpec("dolby vision metadata must be non-negative")
 	}
 
 	acodec := strings.ToLower(strings.TrimSpace(s.AudioCodec))

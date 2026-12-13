@@ -7,9 +7,11 @@ pub mod types;
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +32,7 @@ const MAX_PIPE_INDEX_INPUT_BYTES: u64 = 32 << 20;
 #[serde(default)]
 pub struct BuildIndexSpec {
     pub job_id: String,
+    pub input_mode: String,
     pub input_url: String,
     pub source_mtime_ns: i64,
     pub video_track_idx: i32,
@@ -186,9 +189,330 @@ pub fn index_multi_audio(
     Err(IndexError::unsupported("unsupported_container"))
 }
 
+const LOOPBACK_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const LOOPBACK_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const LOOPBACK_HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HTTP_HEADER_LINES: usize = 128;
+
+/// Safe, stdlib-only HTTP/1.1 persistent-connection Range reader restricted
+/// strictly to loopback (`127.0.0.1` / `[::1]` / `localhost`) URLs so
+/// `build_index` can index arbitrarily large S3/WebDAV MKV/MP4 files via Goby's
+/// ephemeral `LoopbackRangeProxy` with zero 32 MiB pipe buffering limit.
+pub struct LoopbackHttpRangeReader {
+    addr: SocketAddr,
+    host_header: String,
+    path: String,
+    size: u64,
+    conn: Mutex<Option<BufReader<TcpStream>>>,
+}
+
+fn parse_loopback_http_url(raw_url: &str) -> io::Result<(SocketAddr, String, String)> {
+    let trimmed = raw_url.trim();
+    let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "range_url must use http:// loopback scheme",
+        )
+    })?;
+    if rest.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "range_url contains invalid control or whitespace characters",
+        ));
+    }
+    let slash_idx = rest.find('/').ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "range_url missing request path")
+    })?;
+    let authority = &rest[..slash_idx];
+    let path = &rest[slash_idx..];
+    if authority.is_empty() || path.is_empty() || authority.contains('@') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "range_url has invalid authority or path",
+        ));
+    }
+
+    let (ip, port): (IpAddr, u16) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']').ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "unterminated IPv6 host")
+        })?;
+        let host_str = &after_open[..close];
+        let ip: IpAddr = host_str.parse().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid IPv6 loopback host")
+        })?;
+        let port_part = &after_open[close + 1..];
+        let port = if port_part.is_empty() {
+            80
+        } else if let Some(p) = port_part.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid loopback port")
+            })?
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "malformed IPv6 authority",
+            ));
+        };
+        (ip, port)
+    } else {
+        let (host_str, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                let port = p.parse::<u16>().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid loopback port")
+                })?;
+                (h, port)
+            }
+            None => (authority, 80),
+        };
+        let ip = if host_str.eq_ignore_ascii_case("localhost") {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            host_str.parse::<IpAddr>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "range_url host is not a loopback address",
+                )
+            })?
+        };
+        (ip, port)
+    };
+
+    if !ip.is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("range_url host {} is not loopback", ip),
+        ));
+    }
+    if port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "range_url port must be non-zero",
+        ));
+    }
+
+    Ok((
+        SocketAddr::new(ip, port),
+        authority.to_string(),
+        path.to_string(),
+    ))
+}
+
+struct ParsedHttpResponseHead {
+    status: u16,
+    content_length: Option<u64>,
+    close_conn: bool,
+}
+
+fn read_http_response_head(
+    reader: &mut BufReader<TcpStream>,
+) -> io::Result<ParsedHttpResponseHead> {
+    let mut status_line = String::new();
+    let n = reader.read_line(&mut status_line)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "loopback proxy closed connection before status line",
+        ));
+    }
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected HTTP version {:?}", version),
+        ));
+    }
+    let status: u16 = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status code")
+        })?;
+
+    let mut content_length: Option<u64> = None;
+    let mut close_conn = version == "HTTP/1.0";
+    for _ in 0..MAX_HTTP_HEADER_LINES {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "loopback proxy closed connection in headers",
+            ));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return Ok(ParsedHttpResponseHead {
+                status,
+                content_length,
+                close_conn,
+            });
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            let v = val.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse::<u64>().ok();
+            } else if name.eq_ignore_ascii_case("connection")
+                && v.eq_ignore_ascii_case("close")
+            {
+                close_conn = true;
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "HTTP response exceeded header line limit",
+    ))
+}
+
+fn connect_loopback(addr: SocketAddr) -> io::Result<BufReader<TcpStream>> {
+    let stream = TcpStream::connect_timeout(&addr, LOOPBACK_HTTP_CONNECT_TIMEOUT)?;
+    stream.set_read_timeout(Some(LOOPBACK_HTTP_READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(LOOPBACK_HTTP_WRITE_TIMEOUT))?;
+    let _ = stream.set_nodelay(true);
+    Ok(BufReader::with_capacity(64 * 1024, stream))
+}
+
+fn is_retryable_keepalive_err(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
+impl LoopbackHttpRangeReader {
+    pub fn open(url: &str) -> io::Result<Self> {
+        let (addr, host_header, path) = parse_loopback_http_url(url)?;
+        let mut reader = connect_loopback(addr)?;
+        let req = format!(
+            "HEAD {} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n\r\n",
+            path, host_header
+        );
+        reader.get_mut().write_all(req.as_bytes())?;
+        reader.get_mut().flush()?;
+
+        let head = read_http_response_head(&mut reader)?;
+        if head.status != 200 {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("loopback HEAD returned HTTP {}", head.status),
+            ));
+        }
+        let size = head.content_length.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "loopback HEAD response missing Content-Length",
+            )
+        })?;
+        let cached_conn = if head.close_conn { None } else { Some(reader) };
+        Ok(Self {
+            addr,
+            host_header,
+            path,
+            size,
+            conn: Mutex::new(cached_conn),
+        })
+    }
+}
+
+impl IndexReader for LoopbackHttpRangeReader {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end_excl = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "offset overflow"))?;
+        if end_excl > self.size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "read past end of loopback range source",
+            ));
+        }
+        let end_incl = end_excl - 1;
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nRange: bytes={}-{}\r\nConnection: keep-alive\r\n\r\n",
+            self.path, self.host_header, offset, end_incl
+        );
+
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "loopback conn mutex poisoned"))?;
+
+        for attempt in 0..2 {
+            let reused = guard.is_some();
+            let mut reader = match guard.take() {
+                Some(r) => r,
+                None => connect_loopback(self.addr)?,
+            };
+
+            let write_res = {
+                let stream = reader.get_mut();
+                stream.write_all(req.as_bytes()).and_then(|_| stream.flush())
+            };
+            if let Err(e) = write_res {
+                if attempt == 0 && reused && is_retryable_keepalive_err(&e) {
+                    continue;
+                }
+                return Err(e);
+            }
+
+            let head = match read_http_response_head(&mut reader) {
+                Ok(h) => h,
+                Err(e) => {
+                    if attempt == 0 && reused && is_retryable_keepalive_err(&e) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+
+            let ok_full = head.status == 200 && offset == 0 && (buf.len() as u64) == self.size;
+            if head.status != 206 && !ok_full {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("loopback Range GET returned HTTP {}", head.status),
+                ));
+            }
+            if let Some(cl) = head.content_length {
+                if cl != buf.len() as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "loopback Range GET Content-Length {} != requested {}",
+                            cl,
+                            buf.len()
+                        ),
+                    ));
+                }
+            }
+
+            reader.read_exact(buf)?;
+            if !head.close_conn {
+                *guard = Some(reader);
+            }
+            return Ok(());
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "loopback Range GET failed after reconnect",
+        ))
+    }
+}
+
 enum InputSource {
     File(FileReader),
     Memory(Vec<u8>),
+    HttpRange(LoopbackHttpRangeReader),
 }
 
 impl InputSource {
@@ -196,6 +520,7 @@ impl InputSource {
         match self {
             Self::File(f) => f,
             Self::Memory(buf) => buf,
+            Self::HttpRange(http) => http,
         }
     }
 }
@@ -221,6 +546,14 @@ fn open_input_source(
                 return Err(IndexError::io(
                     "build_index requires an input fd or input_url",
                 ));
+            }
+            if spec.input_mode == "range_url"
+                || spec.input_url.starts_with("http://")
+                || spec.input_url.starts_with("https://")
+            {
+                let http_reader = LoopbackHttpRangeReader::open(&spec.input_url)
+                    .map_err(|e| IndexError::io(format!("open range_url: {}", e)))?;
+                return Ok(InputSource::HttpRange(http_reader));
             }
             File::open(&spec.input_url)
                 .map_err(|e| IndexError::io(format!("open {}: {}", spec.input_url, e)))?
@@ -580,5 +913,163 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(select_index_tracks_from_probe(&mp4), (0, vec![1, 3]));
+    }
+
+    #[test]
+    fn loopback_http_range_reader_rejects_non_loopback_and_non_http() {
+        for bad in [
+            "http://10.0.0.1:8080/range/abc",
+            "http://169.254.169.254/latest/meta-data",
+            "http://192.168.1.10:9000/range/abc",
+            "http://example.com:8080/range/abc",
+            "https://127.0.0.1:8443/range/abc",
+            "file:///etc/passwd",
+            "http://127.0.0.1:8080/bad\r\nInjected: 1",
+            "http://user:pass@127.0.0.1:8080/range/abc",
+        ] {
+            let err = parse_loopback_http_url(bad).expect_err(bad);
+            assert!(
+                err.kind() == io::ErrorKind::PermissionDenied
+                    || err.kind() == io::ErrorKind::InvalidInput,
+                "unexpected error kind for {}: {:?}",
+                bad,
+                err
+            );
+        }
+
+        let (addr, host, path) =
+            parse_loopback_http_url("http://127.0.0.1:12345/range/deadbeef").unwrap();
+        assert_eq!(addr.port(), 12345);
+        assert!(addr.ip().is_loopback());
+        assert_eq!(host, "127.0.0.1:12345");
+        assert_eq!(path, "/range/deadbeef");
+
+        let (v6_addr, _, v6_path) =
+            parse_loopback_http_url("http://[::1]:54321/range/cafe").unwrap();
+        assert!(v6_addr.ip().is_loopback());
+        assert_eq!(v6_addr.port(), 54321);
+        assert_eq!(v6_path, "/range/cafe");
+    }
+
+    #[test]
+    fn loopback_http_range_reader_reads_ranges_and_reconnects_on_eof() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let payload: Arc<Vec<u8>> = Arc::new((0..4096usize).map(|i| (i % 251) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_payload = Arc::clone(&payload);
+        let handle = thread::spawn(move || {
+            let mut served_conns = 0usize;
+            for stream_res in listener.incoming() {
+                let stream = match stream_res {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                served_conns += 1;
+                let mut reader = BufReader::new(stream);
+                let mut reqs_on_conn = 0usize;
+                loop {
+                    let mut req_line = String::new();
+                    match reader.read_line(&mut req_line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let mut range_hdr = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':') {
+                            if k.eq_ignore_ascii_case("range") {
+                                range_hdr = v.trim().to_string();
+                            }
+                        }
+                    }
+
+                    reqs_on_conn += 1;
+                    if path != "/range/testtoken" {
+                        let _ = reader.get_mut().write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        break;
+                    }
+
+                    if method == "HEAD" {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n",
+                            srv_payload.len()
+                        );
+                        let _ = reader.get_mut().write_all(resp.as_bytes());
+                        let _ = reader.get_mut().flush();
+                        continue;
+                    }
+
+                    if method == "GET" {
+                        let spec = range_hdr.strip_prefix("bytes=").unwrap_or("0-0");
+                        let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", "0"));
+                        let start: usize = s_str.parse().unwrap_or(0);
+                        let end: usize = e_str.parse().unwrap_or(0);
+                        let slice = &srv_payload[start..=end];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            start,
+                            end,
+                            srv_payload.len(),
+                            slice.len()
+                        );
+                        let _ = reader.get_mut().write_all(resp.as_bytes());
+                        let _ = reader.get_mut().write_all(slice);
+                        let _ = reader.get_mut().flush();
+
+                        // Simulate an unexpected server idle close after the first GET
+                        // on connection 1 to exercise transparent keep-alive reconnect.
+                        if served_conns == 1 && reqs_on_conn >= 2 {
+                            break;
+                        }
+                        if served_conns >= 2 && reqs_on_conn >= 2 {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        let url = format!("http://{}/range/testtoken", addr);
+        let reader = LoopbackHttpRangeReader::open(&url).unwrap();
+        assert_eq!(reader.size(), payload.len() as u64);
+
+        // First Range GET reuses the HEAD keep-alive connection.
+        let mut buf1 = [0u8; 256];
+        reader.read_exact_at(&mut buf1, 100).unwrap();
+        assert_eq!(&buf1[..], &payload[100..356]);
+
+        // Second Range GET hits simulated EOF from connection 1 and reconnects transparently.
+        let mut buf2 = [0u8; 512];
+        reader.read_exact_at(&mut buf2, 1024).unwrap();
+        assert_eq!(&buf2[..], &payload[1024..1536]);
+
+        // Third Range GET reuses connection 2.
+        let mut buf3 = [0u8; 64];
+        reader.read_exact_at(&mut buf3, 4032).unwrap();
+        assert_eq!(&buf3[..], &payload[4032..4096]);
+
+        // Past-EOF read returns UnexpectedEof without issuing a bad network request.
+        let mut oob = [0u8; 16];
+        let oob_err = reader.read_exact_at(&mut oob, 4090).unwrap_err();
+        assert_eq!(oob_err.kind(), io::ErrorKind::UnexpectedEof);
+
+        drop(reader);
+        let _ = handle.join();
     }
 }

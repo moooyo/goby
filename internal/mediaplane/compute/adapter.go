@@ -478,10 +478,12 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 			wSpec.SourceBitDepth = v.BitDepth
 			wSpec.SourceChroma = v.Chroma
 			wSpec.SourceHDR = classifySourceHDR(v.ColorTransfer, v.DVProfile)
+			wSpec.DVProfile = v.DVProfile
 			wSpec.SourceInterlaced = v.Interlaced
 		}
 		if resolvedSpec != nil && !resolvedSpec.ToneMapSDR &&
-			(wSpec.SourceHDR == ffmpeg.HDR10 || wSpec.SourceHDR == ffmpeg.HDRHLG) &&
+			(wSpec.SourceHDR == ffmpeg.HDR10 || wSpec.SourceHDR == ffmpeg.HDRHLG ||
+				(wSpec.SourceHDR == ffmpeg.HDRDolbyVision && ffmpeg.IsHDR10CompatibleDolbyVision(wSpec.DVProfile, wSpec.DVBLCompatID))) &&
 			wSpec.TargetBitDepth >= 10 {
 			wSpec.PreserveHDR = true
 		}
@@ -918,6 +920,8 @@ func (a *Adapter) ServeProgressive(
 		SourceCodec:      progSpec.SourceCodec,
 		SourceBitDepth:   progSpec.SourceBitDepth,
 		SourceHDR:        progSpec.SourceHDR,
+		DVProfile:        progSpec.DVProfile,
+		DVBLCompatID:     progSpec.DVBLCompatID,
 		SourceInterlaced: progSpec.SourceInterlaced,
 		TargetCodec:      progSpec.VideoCodec,
 		TargetBitDepth:   progSpec.TargetBitDepth,
@@ -1039,6 +1043,7 @@ func (a *Adapter) BuildProgressiveSpec(
 		progSpec.SourceBitDepth = v.BitDepth
 		progSpec.SourceChroma = v.Chroma
 		progSpec.SourceHDR = classifySourceHDR(v.ColorTransfer, v.DVProfile)
+		progSpec.DVProfile = v.DVProfile
 		progSpec.SourceInterlaced = v.Interlaced
 	}
 	return progSpec

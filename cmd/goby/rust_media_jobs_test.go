@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -151,7 +152,13 @@ func runRustMediaJobsMockHelper() int {
 				}
 			}
 
-			if inFD == nil || (msg.Kind != helperwire.JobKindDetectMarkers && outFD == nil) {
+			var inputMeta struct {
+				InputMode string `json:"input_mode"`
+				InputURL  string `json:"input_url"`
+			}
+			_ = json.Unmarshal(msg.Spec, &inputMeta)
+
+			if (inFD == nil && inputMeta.InputURL == "") || (msg.Kind != helperwire.JobKindDetectMarkers && outFD == nil) {
 				closeAll()
 				_ = conn.Send(helperwire.Message{
 					Op:      helperwire.OpErr,
@@ -162,15 +169,29 @@ func runRustMediaJobsMockHelper() int {
 				continue
 			}
 
-			// Verify input fd is readable via SCM_RIGHTS.
-			inPayload, readErr := io.ReadAll(inFD)
+			// Read input bytes either from the attached SCM_RIGHTS fd or the ephemeral loopback range_url.
+			var (
+				inPayload []byte
+				readErr   error
+			)
+			if inFD != nil {
+				inPayload, readErr = io.ReadAll(inFD)
+			} else {
+				resp, herr := http.Get(inputMeta.InputURL)
+				if herr != nil {
+					readErr = herr
+				} else {
+					inPayload, readErr = io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+				}
+			}
 			if readErr != nil || len(inPayload) == 0 {
 				closeAll()
 				_ = conn.Send(helperwire.Message{
 					Op:      helperwire.OpErr,
 					ID:      msg.ID,
 					Code:    "input_read_failed",
-					Message: fmt.Sprintf("failed reading input fd: %v", readErr),
+					Message: fmt.Sprintf("failed reading input: %v", readErr),
 				})
 				continue
 			}

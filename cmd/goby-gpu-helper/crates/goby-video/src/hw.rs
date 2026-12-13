@@ -1,11 +1,15 @@
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void, CStr};
+use std::path::Path;
 use std::ptr;
 use std::time::Duration;
 
 use goby_audio::{AudioSessionCache, AudioSessionKey, CachedAudioSession};
 use goby_helper_wire::HelloPayload;
-use goby_libav::{av_err_string, av_nopts, ffi, to_cstring, AvBufferRef, AvFilterGraph};
+use goby_libav::{
+    av_err_eagain, av_err_eof, av_err_string, av_nopts, ffi, libav_version_string, rational,
+    to_cstring, AvBufferRef, AvDict, AvFilterGraph, AvFrame,
+};
 
 use crate::session::{CachedStreamSession, StreamSessionKey};
 
@@ -114,20 +118,23 @@ impl CachedVideoGraph {
 /// synchronous borrowing inside libavcodec's `hw_get_format` callback.
 ///
 /// Drop order matters: `cached_stream`, `cached_audio_session`, `cached_vgraph`,
-/// and `cached_dec_hw_frames` hold libav references into `hw_device_ctx` /
-/// `vulkan_ctx` and therefore MUST be declared before the device contexts.
+/// and `cached_dec_hw_frames` hold libav references into `vulkan_ctx`,
+/// `hw_device_ctx`, and `vaapi_parent_ctx`, and therefore MUST be declared
+/// before the device contexts (`vaapi_parent_ctx` drops last).
 pub struct PersistentHwState {
     pub cached_stream: RefCell<Option<CachedStreamSession>>,
     pub audio_cache: AudioSessionCache,
     pub cached_vgraph: RefCell<Option<CachedVideoGraph>>,
     pub cached_dec_hw_frames: RefCell<Option<CachedDecHwFrames>>,
-    pub hw_device_ctx: Option<AvBufferRef>,
     pub vulkan_ctx: Option<AvBufferRef>,
+    pub hw_device_ctx: Option<AvBufferRef>,
+    pub vaapi_parent_ctx: Option<AvBufferRef>,
     pub hw_device_type: ffi::AVHWDeviceType,
     pub hw_context_warm: bool,
     pub hw_backend: String,
     pub hw_device: String,
     pub vaapi_vulkan_reverse_hwmap: bool,
+    pub qsv_low_power: bool,
     pub dec_frames_epoch: Cell<u64>,
 }
 
@@ -144,13 +151,15 @@ impl PersistentHwState {
             audio_cache: AudioSessionCache::new(),
             cached_vgraph: RefCell::new(None),
             cached_dec_hw_frames: RefCell::new(None),
-            hw_device_ctx: None,
             vulkan_ctx: None,
+            hw_device_ctx: None,
+            vaapi_parent_ctx: None,
             hw_device_type: ffi::AV_HWDEVICE_TYPE_NONE,
             hw_context_warm: false,
             hw_backend: "software".to_string(),
             hw_device: String::new(),
             vaapi_vulkan_reverse_hwmap: false,
+            qsv_low_power: false,
             dec_frames_epoch: Cell::new(0),
         }
     }
@@ -226,6 +235,8 @@ impl PersistentHwState {
         self.release_persistent_caches();
         self.vulkan_ctx = None;
         self.hw_device_ctx = None;
+        self.vaapi_parent_ctx = None;
+        self.qsv_low_power = false;
 
         if !hello.cache_dir.is_empty() {
             let xdg_path = if hello.cache_dir.ends_with("/xdg_cache") {
@@ -280,15 +291,17 @@ impl PersistentHwState {
             .unwrap_or(ptr::null());
 
         let mut raw_ctx: *mut ffi::AVBufferRef = ptr::null_mut();
-        let mut err = unsafe {
-            ffi::av_hwdevice_ctx_create(&mut raw_ctx, req_type, dev_ptr, ptr::null_mut(), 0)
-        };
-        if err < 0 && req_type == ffi::AV_HWDEVICE_TYPE_QSV && !dev_ptr.is_null() {
-            // On Linux, QSV frequently derives from a VA-API DRM render node.
-            let mut va_raw: *mut ffi::AVBufferRef = ptr::null_mut();
+        let mut va_parent_raw: *mut ffi::AVBufferRef = ptr::null_mut();
+        let mut err: c_int = -1;
+
+        // On Linux DRM render nodes, initialize QSV derived from a retained
+        // VA-API parent context so we can both map QSV <-> VA-API zero-copy
+        // AND derive Vulkan from the VA-API parent (FFmpeg rejects direct
+        // QSV -> Vulkan derivation).
+        if req_type == ffi::AV_HWDEVICE_TYPE_QSV && !dev_ptr.is_null() {
             if unsafe {
                 ffi::av_hwdevice_ctx_create(
-                    &mut va_raw,
+                    &mut va_parent_raw,
                     ffi::AV_HWDEVICE_TYPE_VAAPI,
                     dev_ptr,
                     ptr::null_mut(),
@@ -300,12 +313,23 @@ impl PersistentHwState {
                     ffi::av_hwdevice_ctx_create_derived(
                         &mut raw_ctx,
                         ffi::AV_HWDEVICE_TYPE_QSV,
-                        va_raw,
+                        va_parent_raw,
                         0,
                     )
                 };
-                unsafe { ffi::av_buffer_unref(&mut va_raw) };
+                if err < 0 {
+                    unsafe {
+                        ffi::av_buffer_unref(&mut raw_ctx);
+                        ffi::av_buffer_unref(&mut va_parent_raw);
+                    }
+                }
             }
+        }
+
+        if err < 0 {
+            err = unsafe {
+                ffi::av_hwdevice_ctx_create(&mut raw_ctx, req_type, dev_ptr, ptr::null_mut(), 0)
+            };
         }
 
         if err < 0 {
@@ -315,22 +339,44 @@ impl PersistentHwState {
                 self.hw_device,
                 av_err_string(err)
             );
-            unsafe { ffi::av_buffer_unref(&mut raw_ctx) };
+            unsafe {
+                ffi::av_buffer_unref(&mut raw_ctx);
+                ffi::av_buffer_unref(&mut va_parent_raw);
+            }
             self.hw_device_type = ffi::AV_HWDEVICE_TYPE_NONE;
             self.hw_context_warm = false;
             return;
         }
 
+        self.vaapi_parent_ctx = AvBufferRef::from_raw(va_parent_raw);
         self.hw_device_ctx = AvBufferRef::from_raw(raw_ctx);
         self.hw_device_type = req_type;
         self.hw_context_warm = self.hw_device_ctx.is_some();
+
+        if req_type == ffi::AV_HWDEVICE_TYPE_QSV && self.hw_context_warm {
+            if std::env::var("GOBY_QSV_LOW_POWER").ok().as_deref() != Some("0") {
+                self.qsv_low_power = micro_probe_hw_encoder_with_opt(
+                    self,
+                    "h264_qsv",
+                    ffi::AV_PIX_FMT_NV12,
+                    Some(("low_power", "1")),
+                );
+            }
+        }
 
         if req_type == ffi::AV_HWDEVICE_TYPE_VAAPI
             || req_type == ffi::AV_HWDEVICE_TYPE_CUDA
             || req_type == ffi::AV_HWDEVICE_TYPE_QSV
         {
-            if let Some(ref dev_ctx) = self.hw_device_ctx {
-                // Best-effort pre-derive Vulkan context so RADV/CUDA/QSV libplacebo stays warm in RAM.
+            // For Intel QSV, derive Vulkan from the retained VA-API parent context
+            // rather than directly from qsv_ctx (which FFmpeg rejects).
+            let vk_source = if req_type == ffi::AV_HWDEVICE_TYPE_QSV {
+                self.vaapi_parent_ctx.as_ref()
+            } else {
+                self.hw_device_ctx.as_ref()
+            };
+            if let Some(dev_ctx) = vk_source {
+                // Best-effort pre-derive Vulkan context so RADV/ANV/CUDA libplacebo stays warm in RAM.
                 let mut vk_raw: *mut ffi::AVBufferRef = ptr::null_mut();
                 let vk_err = unsafe {
                     ffi::av_hwdevice_ctx_create_derived(
@@ -544,10 +590,11 @@ impl PersistentHwState {
 
 impl Drop for PersistentHwState {
     fn drop(&mut self) {
-        // Explicit teardown order: filter graph -> decoder frames -> vulkan -> hw device.
+        // Explicit teardown order: filter graph -> decoder frames -> vulkan -> hw device -> vaapi parent.
         self.release_persistent_caches();
         self.vulkan_ctx = None;
         self.hw_device_ctx = None;
+        self.vaapi_parent_ctx = None;
     }
 }
 
@@ -611,41 +658,64 @@ pub unsafe extern "C" fn hw_get_format(
 #[allow(dead_code)]
 fn _assert_c_void_compatible(_p: *const c_void) {}
 
-#[derive(Debug, Clone, Default, serde::Serialize)]
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeCodecCap {
     pub codec: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<String>,
     pub max_bit_depth: i32,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chroma: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeFilterCap {
+    #[serde(default)]
     pub scale_vaapi: bool,
+    #[serde(default)]
     pub deinterlace_vaapi: bool,
+    #[serde(default)]
     pub vulkan_libplacebo: bool,
+    #[serde(default)]
     pub vulkan_yadif: bool,
+    #[serde(default)]
     pub vaapi_vulkan_reverse_hwmap: bool,
+    #[serde(default)]
     pub scale_cuda: bool,
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub tonemap_cuda: bool,
+    #[serde(default)]
     pub scale_qsv: bool,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HardwareProbeOutput {
     pub backend: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub device_path: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vendor: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decode: Vec<ProbeCodecCap>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub encode: Vec<ProbeCodecCap>,
+    #[serde(default)]
     pub filters: ProbeFilterCap,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub software_encoders: Vec<String>,
+}
+
+const HW_PROBE_CACHE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CachedHardwareProbe {
+    schema_version: u32,
+    fingerprint: String,
+    output: HardwareProbeOutput,
 }
 
 fn has_av_encoder(name: &str) -> bool {
@@ -676,22 +746,499 @@ pub fn probe_software_video_encoders() -> Vec<String> {
     out
 }
 
+/// Reads PCI vendor and device IDs from `/sys/class/drm/<render>/device/{vendor,device}`.
+pub fn read_drm_pci_ids(device_path: &str) -> (String, String) {
+    if device_path.is_empty() {
+        return (String::new(), String::new());
+    }
+    let Some(base) = Path::new(device_path).file_name().and_then(|s| s.to_str()) else {
+        return (String::new(), String::new());
+    };
+    let vendor = std::fs::read_to_string(format!("/sys/class/drm/{}/device/vendor", base))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let device = std::fs::read_to_string(format!("/sys/class/drm/{}/device/device", base))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    (vendor, device)
+}
+
+fn read_driver_version_hint(vendor_id: &str, backend: &str) -> String {
+    let candidates: &[&str] = if backend.eq_ignore_ascii_case("nvenc")
+        || backend.eq_ignore_ascii_case("cuda")
+        || vendor_id == "0x10de"
+    {
+        &["/proc/driver/nvidia/version"]
+    } else if vendor_id == "0x1002" {
+        &["/sys/module/amdgpu/version"]
+    } else if vendor_id == "0x8086" || backend.eq_ignore_ascii_case("qsv") {
+        &["/sys/module/xe/version", "/sys/module/i915/version"]
+    } else {
+        &[]
+    };
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Some(first_line) = raw.lines().next() {
+                let trimmed = first_line.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Returns true for AMD PCI device IDs with known Mesa radeonsi / RADV quirks
+/// where VA-API VPP deinterlacing or Vulkan->VA-API reverse hwmap produces
+/// hangs or blank/corrupted frames (e.g., gfx1150 Strix Point / Strix Halo).
+pub fn is_known_bad_amd_vaapi_quirk(vendor_id: &str, device_id: &str) -> bool {
+    if !vendor_id.eq_ignore_ascii_case("0x1002") {
+        return false;
+    }
+    matches!(
+        device_id.trim().to_ascii_lowercase().as_str(),
+        "0x150e" | "0x1586"
+    )
+}
+
+/// Computes a deterministic, filesystem-safe quirk-cache fingerprint from the
+/// backend, DRM device path, PCI vendor/device IDs, driver version hint, and
+/// libav version string using 64-bit FNV-1a (zero external dependencies).
+pub fn hw_probe_fingerprint(
+    backend: &str,
+    device_path: &str,
+    vendor_id: &str,
+    device_id: &str,
+    driver_ver: &str,
+    libav_ver: &str,
+) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let feed = |h: &mut u64, s: &str| {
+        for &b in s.as_bytes() {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+        *h ^= u64::from(b'|');
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    let clean_backend: String = backend
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    feed(&mut hash, &clean_backend);
+    feed(&mut hash, device_path);
+    feed(&mut hash, vendor_id);
+    feed(&mut hash, device_id);
+    feed(&mut hash, driver_ver);
+    feed(&mut hash, libav_ver);
+    format!(
+        "{}-{:016x}",
+        if clean_backend.is_empty() {
+            "hw"
+        } else {
+            clean_backend.as_str()
+        },
+        hash
+    )
+}
+
+fn hw_probe_cache_file(cache_dir: &Path, fingerprint: &str) -> std::path::PathBuf {
+    cache_dir.join(format!("hwprobe.{}.json", fingerprint))
+}
+
+fn load_cached_hw_probe(cache_dir: &Path, fingerprint: &str) -> Option<HardwareProbeOutput> {
+    let path = hw_probe_cache_file(cache_dir, fingerprint);
+    let raw = std::fs::read(&path).ok()?;
+    let cached: CachedHardwareProbe = goby_helper_wire::wire::from_json_slice(&raw).ok()?;
+    if cached.schema_version != HW_PROBE_CACHE_SCHEMA_VERSION || cached.fingerprint != fingerprint {
+        return None;
+    }
+    Some(cached.output)
+}
+
+fn save_cached_hw_probe(cache_dir: &Path, fingerprint: &str, output: &HardwareProbeOutput) {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let payload = CachedHardwareProbe {
+        schema_version: HW_PROBE_CACHE_SCHEMA_VERSION,
+        fingerprint: fingerprint.to_string(),
+        output: output.clone(),
+    };
+    let Ok(bytes) = goby_helper_wire::wire::to_json_vec(&payload) else {
+        return;
+    };
+    let target = hw_probe_cache_file(cache_dir, fingerprint);
+    let tmp = cache_dir.join(format!(
+        "hwprobe.{}.tmp.{}",
+        fingerprint,
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, &bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Computes `(min_y, max_y, variance)` over an 8-bit luma plane.
+pub fn compute_luma_stats(plane: &[u8], linesize: usize, width: usize, height: usize) -> (u8, u8, f64) {
+    if width == 0 || height == 0 || linesize < width {
+        return (0, 0, 0.0);
+    }
+    let needed = (height - 1).saturating_mul(linesize).saturating_add(width);
+    if plane.len() < needed {
+        return (0, 0, 0.0);
+    }
+    let mut min_y = u8::MAX;
+    let mut max_y = u8::MIN;
+    let mut sum = 0f64;
+    let mut sum_sq = 0f64;
+    let count = (width * height) as f64;
+    for r in 0..height {
+        let row = &plane[r * linesize..r * linesize + width];
+        for &px in row {
+            if px < min_y {
+                min_y = px;
+            }
+            if px > max_y {
+                max_y = px;
+            }
+            let v = f64::from(px);
+            sum += v;
+            sum_sq += v * v;
+        }
+    }
+    let mean = sum / count;
+    let var = (sum_sq / count - mean * mean).max(0.0);
+    (min_y, max_y, var)
+}
+
+/// Returns true when an 8-bit luma plane has genuine non-blank pixel variation,
+/// rejecting all-zero/all-16 black or flat corrupted GPU output frames.
+pub fn is_non_blank_luma(plane: &[u8], linesize: usize, width: usize, height: usize) -> bool {
+    let (min_y, max_y, var) = compute_luma_stats(plane, linesize, width, height);
+    max_y.saturating_sub(min_y) >= 8 && var >= 4.0
+}
+
+unsafe fn fill_test_pattern_nv12(frame: *mut ffi::AVFrame, width: i32, height: i32) {
+    let w = width as usize;
+    let h = height as usize;
+    let y_ls = (*frame).linesize[0] as usize;
+    let uv_ls = (*frame).linesize[1] as usize;
+    if !(*frame).data[0].is_null() && y_ls >= w {
+        for r in 0..h {
+            let row = std::slice::from_raw_parts_mut((*frame).data[0].add(r * y_ls), w);
+            for (c, px) in row.iter_mut().enumerate() {
+                *px = (32 + ((r * 3 + c * 2) % 180)) as u8;
+            }
+        }
+    }
+    if !(*frame).data[1].is_null() && uv_ls >= w {
+        for r in 0..(h / 2) {
+            let row = std::slice::from_raw_parts_mut((*frame).data[1].add(r * uv_ls), w);
+            row.fill(128);
+        }
+    }
+}
+
+unsafe fn fill_test_pattern_p010(frame: *mut ffi::AVFrame, width: i32, height: i32) {
+    let w = width as usize;
+    let h = height as usize;
+    let y_ls = (*frame).linesize[0] as usize;
+    let uv_ls = (*frame).linesize[1] as usize;
+    if !(*frame).data[0].is_null() && y_ls >= w * 2 {
+        for r in 0..h {
+            let row = std::slice::from_raw_parts_mut((*frame).data[0].add(r * y_ls), w * 2);
+            for c in 0..w {
+                let y10 = (128 + ((r * 8 + c * 4) % 700)) as u16;
+                let le = (y10 << 6).to_le_bytes();
+                row[c * 2] = le[0];
+                row[c * 2 + 1] = le[1];
+            }
+        }
+    }
+    if !(*frame).data[1].is_null() && uv_ls >= w * 2 {
+        let neutral = (512u16 << 6).to_le_bytes();
+        for r in 0..(h / 2) {
+            let row = std::slice::from_raw_parts_mut((*frame).data[1].add(r * uv_ls), w * 2);
+            for c in 0..w {
+                row[c * 2] = neutral[0];
+                row[c * 2 + 1] = neutral[1];
+            }
+        }
+    }
+}
+
+/// Runs a 1-frame 64x64 filtergraph micro-probe in-process and verifies that at
+/// least one output frame is produced with non-blank luma variance.
+fn run_one_frame_filter_micro_probe(
+    hw: &PersistentHwState,
+    filter_descr: &str,
+    in_pix_fmt: ffi::AVPixelFormat,
+    hdr_pq: bool,
+    interlaced: bool,
+    use_vulkan: bool,
+) -> bool {
+    const W: i32 = 64;
+    const H: i32 = 64;
+
+    let Some(mut graph) = AvFilterGraph::alloc() else {
+        return false;
+    };
+    let (Some(mut in_frame), Some(mut out_frame)) = (AvFrame::alloc(), AvFrame::alloc()) else {
+        return false;
+    };
+    let (Some(buf_name), Some(sink_name), Some(in_label), Some(out_label), Some(descr_cstr)) = (
+        to_cstring("buffer"),
+        to_cstring("buffersink"),
+        to_cstring("in"),
+        to_cstring("out"),
+        to_cstring(filter_descr),
+    ) else {
+        return false;
+    };
+
+    unsafe {
+        (*graph.as_mut_ptr()).nb_threads = 1;
+        let buffersrc = ffi::avfilter_get_by_name(buf_name.as_ptr());
+        let buffersink = ffi::avfilter_get_by_name(sink_name.as_ptr());
+        if buffersrc.is_null() || buffersink.is_null() {
+            return false;
+        }
+        let src_ctx =
+            ffi::avfilter_graph_alloc_filter(graph.as_mut_ptr(), buffersrc, in_label.as_ptr());
+        if src_ctx.is_null() {
+            return false;
+        }
+        let par = ffi::av_buffersrc_parameters_alloc();
+        if par.is_null() {
+            return false;
+        }
+        (*par).format = in_pix_fmt as c_int;
+        (*par).time_base = rational(1, 30);
+        (*par).width = W;
+        (*par).height = H;
+        (*par).sample_aspect_ratio = rational(1, 1);
+        (*par).frame_rate = rational(30, 1);
+        let cs = if hdr_pq {
+            ffi::AVCOL_SPC_BT2020_NCL
+        } else {
+            ffi::AVCOL_SPC_BT709
+        };
+        ffi::goby_buffersrc_set_color(par, cs, ffi::AVCOL_RANGE_MPEG);
+        let set_rc = ffi::av_buffersrc_parameters_set(src_ctx, par);
+        ffi::av_free(par as *mut c_void);
+        if set_rc < 0 || ffi::avfilter_init_str(src_ctx, ptr::null()) < 0 {
+            return false;
+        }
+
+        let mut sink_ctx: *mut ffi::AVFilterContext = ptr::null_mut();
+        if ffi::avfilter_graph_create_filter(
+            &mut sink_ctx,
+            buffersink,
+            out_label.as_ptr(),
+            ptr::null(),
+            ptr::null_mut(),
+            graph.as_mut_ptr(),
+        ) < 0
+        {
+            return false;
+        }
+
+        let mut outputs = ffi::avfilter_inout_alloc();
+        let mut inputs = ffi::avfilter_inout_alloc();
+        if outputs.is_null() || inputs.is_null() {
+            ffi::avfilter_inout_free(&mut inputs);
+            ffi::avfilter_inout_free(&mut outputs);
+            return false;
+        }
+        (*outputs).name = ffi::av_strdup(in_label.as_ptr());
+        (*outputs).filter_ctx = src_ctx;
+        (*outputs).pad_idx = 0;
+        (*outputs).next = ptr::null_mut();
+        (*inputs).name = ffi::av_strdup(out_label.as_ptr());
+        (*inputs).filter_ctx = sink_ctx;
+        (*inputs).pad_idx = 0;
+        (*inputs).next = ptr::null_mut();
+
+        let parse_rc = ffi::avfilter_graph_parse_ptr(
+            graph.as_mut_ptr(),
+            descr_cstr.as_ptr(),
+            &mut inputs,
+            &mut outputs,
+            ptr::null_mut(),
+        );
+        ffi::avfilter_inout_free(&mut inputs);
+        ffi::avfilter_inout_free(&mut outputs);
+        if parse_rc < 0 {
+            return false;
+        }
+
+        let nb_filters = (*graph.as_mut_ptr()).nb_filters;
+        let filters = (*graph.as_mut_ptr()).filters;
+        let mut seen_libplacebo = false;
+        for i in 0..nb_filters {
+            let fc = *filters.add(i as usize);
+            let fname = if !(*fc).filter.is_null() && !(*(*fc).filter).name.is_null() {
+                CStr::from_ptr((*(*fc).filter).name).to_str().unwrap_or("")
+            } else {
+                ""
+            };
+            if fname == "libplacebo" {
+                seen_libplacebo = true;
+            }
+            let dev = if use_vulkan
+                && hw.vulkan_ctx.is_some()
+                && (fname == "libplacebo" || (fname == "hwmap" && !seen_libplacebo))
+            {
+                hw.vulkan_ctx.as_ref()
+            } else {
+                hw.hw_device_ctx.as_ref()
+            };
+            if let Some(dev_ref) = dev {
+                ffi::av_buffer_unref(&mut (*fc).hw_device_ctx);
+                (*fc).hw_device_ctx = ffi::av_buffer_ref(dev_ref.as_ptr());
+            }
+        }
+
+        if ffi::avfilter_graph_config(graph.as_mut_ptr(), ptr::null_mut()) < 0 {
+            return false;
+        }
+
+        let fp = in_frame.as_mut_ptr();
+        (*fp).format = in_pix_fmt as c_int;
+        (*fp).width = W;
+        (*fp).height = H;
+        (*fp).pts = 0;
+        (*fp).color_range = ffi::AVCOL_RANGE_MPEG;
+        if hdr_pq {
+            (*fp).color_primaries = ffi::AVCOL_PRI_BT2020;
+            (*fp).color_trc = ffi::AVCOL_TRC_SMPTE2084;
+            (*fp).colorspace = ffi::AVCOL_SPC_BT2020_NCL;
+        } else {
+            (*fp).color_primaries = ffi::AVCOL_PRI_BT709;
+            (*fp).color_trc = ffi::AVCOL_TRC_BT709;
+            (*fp).colorspace = ffi::AVCOL_SPC_BT709;
+        }
+        if interlaced {
+            (*fp).flags |= ffi::AV_FRAME_FLAG_INTERLACED as c_int;
+        }
+        if ffi::av_frame_get_buffer(fp, 32) < 0 {
+            return false;
+        }
+        if in_pix_fmt == ffi::AV_PIX_FMT_P010LE {
+            fill_test_pattern_p010(fp, W, H);
+        } else {
+            fill_test_pattern_nv12(fp, W, H);
+        }
+
+        if ffi::av_buffersrc_add_frame_flags(src_ctx, fp, ffi::AV_BUFFERSRC_FLAG_PUSH as c_int) < 0 {
+            return false;
+        }
+        let _ = ffi::av_buffersrc_add_frame_flags(src_ctx, ptr::null_mut(), 0);
+
+        let eagain = av_err_eagain();
+        let eof = av_err_eof();
+        for _ in 0..4 {
+            let rc = ffi::av_buffersink_get_frame(sink_ctx, out_frame.as_mut_ptr());
+            if rc == eagain || rc == eof || rc < 0 {
+                break;
+            }
+            let ofp = out_frame.as_ptr();
+            let ow = (*ofp).width as usize;
+            let oh = (*ofp).height as usize;
+            let ls = (*ofp).linesize[0];
+            let valid = ow >= (W as usize)
+                && oh >= (H as usize)
+                && ls >= W
+                && !(*ofp).data[0].is_null()
+                && {
+                    let ls_usize = ls as usize;
+                    let slice = std::slice::from_raw_parts((*ofp).data[0], ls_usize * oh);
+                    is_non_blank_luma(slice, ls_usize, ow, oh)
+                };
+            out_frame.unref();
+            if valid {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn micro_probe_deinterlace_vaapi(hw: &PersistentHwState, vendor_id: &str, device_id: &str) -> bool {
+    if hw.hw_device_type != ffi::AV_HWDEVICE_TYPE_VAAPI
+        || hw.hw_device_ctx.is_none()
+        || !has_av_filter("deinterlace_vaapi")
+        || is_known_bad_amd_vaapi_quirk(vendor_id, device_id)
+    {
+        return false;
+    }
+    run_one_frame_filter_micro_probe(
+        hw,
+        "format=nv12,hwupload,deinterlace_vaapi=mode=default,hwdownload,format=nv12",
+        ffi::AV_PIX_FMT_NV12,
+        false,
+        true,
+        false,
+    )
+}
+
+fn micro_probe_vaapi_vulkan_reverse_hwmap(
+    hw: &PersistentHwState,
+    vendor_id: &str,
+    device_id: &str,
+) -> bool {
+    if hw.hw_device_type != ffi::AV_HWDEVICE_TYPE_VAAPI
+        || hw.hw_device_ctx.is_none()
+        || hw.vulkan_ctx.is_none()
+        || !has_av_filter("libplacebo")
+        || is_known_bad_amd_vaapi_quirk(vendor_id, device_id)
+    {
+        return false;
+    }
+    run_one_frame_filter_micro_probe(
+        hw,
+        "format=p010le,hwupload,hwmap,libplacebo=w=64:h=64:format=nv12:colorspace=bt709:\
+        color_primaries=bt709:color_trc=bt709:range=tv:tonemapping=bt.2390:peak_detect=0,\
+        hwmap=derive_device=vaapi:reverse=1,hwdownload,format=nv12",
+        ffi::AV_PIX_FMT_P010LE,
+        true,
+        false,
+        true,
+    )
+}
+
+fn micro_probe_warmup_libplacebo(hw: &PersistentHwState) -> bool {
+    if hw.vulkan_ctx.is_none() || !has_av_filter("libplacebo") {
+        return false;
+    }
+    run_one_frame_filter_micro_probe(
+        hw,
+        "libplacebo=w=64:h=64:format=nv12:colorspace=bt709:color_primaries=bt709:\
+        color_trc=bt709:range=tv:tonemapping=bt.2390:peak_detect=1:\
+        scene_threshold_low=1.0:scene_threshold_high=3.0,format=nv12",
+        ffi::AV_PIX_FMT_P010LE,
+        true,
+        false,
+        true,
+    )
+}
+
 fn detect_gpu_vendor_sysfs(backend: &str, device_path: &str) -> String {
     if backend.eq_ignore_ascii_case("nvenc") || backend.eq_ignore_ascii_case("cuda") {
         return "nvidia".to_string();
     }
-    if !device_path.is_empty() {
-        if let Some(base) = std::path::Path::new(device_path).file_name().and_then(|s| s.to_str()) {
-            let sys_vendor = format!("/sys/class/drm/{}/device/vendor", base);
-            if let Ok(raw) = std::fs::read_to_string(sys_vendor) {
-                match raw.trim().to_ascii_lowercase().as_str() {
-                    "0x1002" => return "amd".to_string(),
-                    "0x8086" => return "intel".to_string(),
-                    "0x10de" => return "nvidia".to_string(),
-                    _ => {}
-                }
-            }
-        }
+    let (vendor_id, _) = read_drm_pci_ids(device_path);
+    match vendor_id.as_str() {
+        "0x1002" => return "amd".to_string(),
+        "0x8086" => return "intel".to_string(),
+        "0x10de" => return "nvidia".to_string(),
+        _ => {}
     }
     if backend.eq_ignore_ascii_case("qsv") {
         return "intel".to_string();
@@ -721,6 +1268,15 @@ fn micro_probe_hw_encoder(
     enc_name: &str,
     sw_fmt: ffi::AVPixelFormat,
 ) -> bool {
+    micro_probe_hw_encoder_with_opt(hw, enc_name, sw_fmt, None)
+}
+
+fn micro_probe_hw_encoder_with_opt(
+    hw: &PersistentHwState,
+    enc_name: &str,
+    sw_fmt: ffi::AVPixelFormat,
+    extra_opt: Option<(&str, &str)>,
+) -> bool {
     let Some(c_name) = to_cstring(enc_name) else {
         return false;
     };
@@ -731,6 +1287,10 @@ fn micro_probe_hw_encoder(
     let ctx = unsafe { ffi::avcodec_alloc_context3(enc) };
     if ctx.is_null() {
         return false;
+    }
+    let mut opts = AvDict::new();
+    if let Some((k, v)) = extra_opt {
+        opts.set(k, v);
     }
     let ok = unsafe {
         (*ctx).width = 256;
@@ -774,8 +1334,9 @@ fn micro_probe_hw_encoder(
             (*ctx).hw_device_ctx = ffi::av_buffer_ref(dev.as_ptr());
         }
 
-        frames_ok && ffi::avcodec_open2(ctx, enc, ptr::null_mut()) >= 0
+        frames_ok && ffi::avcodec_open2(ctx, enc, opts.as_mut_ptr_ptr()) >= 0
     };
+    drop(opts);
     unsafe {
         let mut p = ctx;
         ffi::avcodec_free_context(&mut p);
@@ -806,7 +1367,9 @@ fn codec_supports_hw_decode(codec_id: ffi::AVCodecID, hw_type: ffi::AVHWDeviceTy
 }
 
 /// Probes local software and hardware video encode/decode/filter capabilities
-/// directly via libavcodec/libavfilter/libavutil (zero CLI ffmpeg forks).
+/// directly via libavcodec/libavfilter/libavutil (zero CLI ffmpeg forks),
+/// caching verified capability/quirk probe results under `GOBY_GPU_CACHE_DIR`
+/// keyed by PCI vendor/device ID, driver version, and libav version.
 pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) -> HardwareProbeOutput {
     let sw_encoders = probe_software_video_encoders();
     let backend_norm = requested_backend.trim().to_ascii_lowercase();
@@ -818,10 +1381,45 @@ pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) ->
         };
     }
 
+    let resolved_device = {
+        let trimmed = requested_device.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else if backend_norm == "vaapi" || backend_norm == "qsv" {
+            "/dev/dri/renderD128".to_string()
+        } else if backend_norm == "cuda" || backend_norm == "nvenc" {
+            "0".to_string()
+        } else {
+            String::new()
+        }
+    };
+
+    let (vendor_id, device_id) = read_drm_pci_ids(&resolved_device);
+    let driver_ver = read_driver_version_hint(&vendor_id, &backend_norm);
+    let libav_ver = libav_version_string();
+    let fingerprint = hw_probe_fingerprint(
+        &backend_norm,
+        &resolved_device,
+        &vendor_id,
+        &device_id,
+        &driver_ver,
+        &libav_ver,
+    );
+    let cache_dir = std::env::var("GOBY_GPU_CACHE_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref dir) = cache_dir {
+        if let Some(cached) = load_cached_hw_probe(Path::new(dir), &fingerprint) {
+            return cached;
+        }
+    }
+
     let mut hw = PersistentHwState::new();
     let hello = HelloPayload {
         hw_backend: backend_norm.clone(),
-        hw_device: requested_device.trim().to_string(),
+        hw_device: resolved_device.clone(),
         cache_dir: String::new(),
         vaapi_vulkan_reverse_hwmap: false,
         lane: "interactive".to_string(),
@@ -874,14 +1472,25 @@ pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) ->
 
     let has_libplacebo = hw.vulkan_ctx.is_some() && has_av_filter("libplacebo");
     let has_yadif_vk = hw.vulkan_ctx.is_some() && has_av_filter("yadif_vulkan");
+    let is_cuda_backend = backend_norm == "nvenc" || backend_norm == "cuda";
+    let deint_vaapi = if backend_norm == "vaapi" {
+        micro_probe_deinterlace_vaapi(&hw, &vendor_id, &device_id)
+    } else {
+        false
+    };
+    let rev_hwmap = if backend_norm == "vaapi" && has_libplacebo {
+        micro_probe_vaapi_vulkan_reverse_hwmap(&hw, &vendor_id, &device_id)
+    } else {
+        false
+    };
     let filters = ProbeFilterCap {
         scale_vaapi: backend_norm == "vaapi" && has_av_filter("scale_vaapi"),
-        deinterlace_vaapi: false, // Keep conservative (AMD gfx1150 VA-API VPP deinterlace unsafe)
+        deinterlace_vaapi: deint_vaapi,
         vulkan_libplacebo: has_libplacebo,
         vulkan_yadif: has_yadif_vk,
-        vaapi_vulkan_reverse_hwmap: false,
-        scale_cuda: (backend_norm == "nvenc" || backend_norm == "cuda")
-            && (has_av_filter("scale_cuda") || has_av_filter("scale_npp")),
+        vaapi_vulkan_reverse_hwmap: rev_hwmap,
+        scale_cuda: is_cuda_backend && has_av_filter("scale_cuda"),
+        tonemap_cuda: is_cuda_backend && has_av_filter("tonemap_cuda"),
         scale_qsv: backend_norm == "qsv" && has_av_filter("scale_qsv"),
     };
 
@@ -894,7 +1503,7 @@ pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) ->
     }
 
     let vendor = detect_gpu_vendor_sysfs(&backend_norm, &hw.hw_device);
-    HardwareProbeOutput {
+    let output = HardwareProbeOutput {
         backend: backend_norm,
         device_path: hw.hw_device.clone(),
         vendor,
@@ -902,11 +1511,17 @@ pub fn probe_hardware_matrix(requested_backend: &str, requested_device: &str) ->
         encode: encode_caps,
         filters,
         software_encoders: sw_encoders,
+    };
+
+    if let Some(ref dir) = cache_dir {
+        save_cached_hw_probe(Path::new(dir), &fingerprint, &output);
     }
+    output
 }
 
-/// Pre-warms hardware encoder context and optional Vulkan libplacebo shaders
-/// directly in-process via libavcodec/libavfilter (zero CLI ffmpeg forks).
+/// Pre-warms hardware encoder context and compiles Vulkan `libplacebo` SPIR-V
+/// shaders via a real 1-frame 64x64 micro-probe at startup so the first viewer's
+/// HDR seek never stalls on shader compilation.
 pub fn warmup_gpu_caches(requested_backend: &str, requested_device: &str, cache_dir: &str) -> i32 {
     let backend_norm = requested_backend.trim().to_ascii_lowercase();
     if backend_norm.is_empty() || backend_norm == "software" || backend_norm == "cpu" {
@@ -931,8 +1546,144 @@ pub fn warmup_gpu_caches(requested_backend: &str, requested_device: &str, cache_
             warmed += 1;
         }
     }
-    if hw.vulkan_ctx.is_some() && has_av_filter("libplacebo") {
+    if micro_probe_warmup_libplacebo(&hw) {
         warmed += 1;
     }
     warmed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amd_vaapi_quirk_guard_flags_known_gfx1150_and_allows_intel_and_other_amd() {
+        assert!(is_known_bad_amd_vaapi_quirk("0x1002", "0x150e"));
+        assert!(is_known_bad_amd_vaapi_quirk("0x1002", "0x1586"));
+        assert!(is_known_bad_amd_vaapi_quirk("0X1002", "0X150E"));
+        assert!(!is_known_bad_amd_vaapi_quirk("0x1002", "0x744c")); // healthy RDNA3
+        assert!(!is_known_bad_amd_vaapi_quirk("0x8086", "0x56a0")); // Intel Arc
+        assert!(!is_known_bad_amd_vaapi_quirk("0x8086", "0x150e")); // non-AMD vendor
+        assert!(!is_known_bad_amd_vaapi_quirk("", ""));
+    }
+
+    #[test]
+    fn luma_variance_check_rejects_blank_and_accepts_patterned_frames() {
+        let blank_zero = vec![0u8; 64 * 64];
+        assert!(!is_non_blank_luma(&blank_zero, 64, 64, 64));
+
+        let blank_tv_black = vec![16u8; 64 * 64];
+        assert!(!is_non_blank_luma(&blank_tv_black, 64, 64, 64));
+
+        let mut patterned = vec![0u8; 64 * 64];
+        for r in 0..64 {
+            for c in 0..64 {
+                patterned[r * 64 + c] = (32 + ((r * 3 + c * 2) % 180)) as u8;
+            }
+        }
+        assert!(is_non_blank_luma(&patterned, 64, 64, 64));
+
+        // Short buffer safely returns false instead of panicking.
+        assert!(!is_non_blank_luma(&patterned[..100], 64, 64, 64));
+    }
+
+    #[test]
+    fn hw_probe_fingerprint_and_disk_cache_round_trip() {
+        let fp1 = hw_probe_fingerprint(
+            "vaapi",
+            "/dev/dri/renderD128",
+            "0x8086",
+            "0x56a0",
+            "6.12.0",
+            "ffmpeg-7.1",
+        );
+        let fp2 = hw_probe_fingerprint(
+            "vaapi",
+            "/dev/dri/renderD128",
+            "0x8086",
+            "0x56a0",
+            "6.12.0",
+            "ffmpeg-7.1",
+        );
+        let fp_new_drv = hw_probe_fingerprint(
+            "vaapi",
+            "/dev/dri/renderD128",
+            "0x8086",
+            "0x56a0",
+            "6.13.0",
+            "ffmpeg-7.1",
+        );
+        assert_eq!(fp1, fp2);
+        assert_ne!(fp1, fp_new_drv);
+        assert!(fp1.starts_with("vaapi-"));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "goby-hwprobe-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let sample = HardwareProbeOutput {
+            backend: "vaapi".to_string(),
+            device_path: "/dev/dri/renderD128".to_string(),
+            vendor: "intel".to_string(),
+            decode: vec![ProbeCodecCap {
+                codec: "hevc".to_string(),
+                profiles: Vec::new(),
+                max_bit_depth: 10,
+                chroma: vec!["420".to_string()],
+            }],
+            encode: vec![ProbeCodecCap {
+                codec: "h264".to_string(),
+                profiles: Vec::new(),
+                max_bit_depth: 8,
+                chroma: vec!["420".to_string()],
+            }],
+            filters: ProbeFilterCap {
+                scale_vaapi: true,
+                deinterlace_vaapi: true,
+                vulkan_libplacebo: true,
+                vulkan_yadif: false,
+                vaapi_vulkan_reverse_hwmap: true,
+                scale_cuda: false,
+                tonemap_cuda: false,
+                scale_qsv: false,
+            },
+            software_encoders: vec!["h264".to_string()],
+        };
+
+        assert!(load_cached_hw_probe(&tmp_dir, &fp1).is_none());
+        save_cached_hw_probe(&tmp_dir, &fp1, &sample);
+        let loaded = load_cached_hw_probe(&tmp_dir, &fp1).expect("cached probe hit");
+        assert_eq!(loaded, sample);
+        // Mismatched fingerprint misses cleanly.
+        assert!(load_cached_hw_probe(&tmp_dir, &fp_new_drv).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn probe_filter_cap_serializes_tonemap_cuda_only_when_true() {
+        let without = ProbeFilterCap {
+            scale_cuda: true,
+            tonemap_cuda: false,
+            ..Default::default()
+        };
+        let raw_without =
+            String::from_utf8(goby_helper_wire::wire::to_json_vec(&without).unwrap()).unwrap();
+        assert!(raw_without.contains("\"scale_cuda\":true"));
+        assert!(!raw_without.contains("tonemap_cuda"));
+
+        let with = ProbeFilterCap {
+            scale_cuda: true,
+            tonemap_cuda: true,
+            ..Default::default()
+        };
+        let raw_with =
+            String::from_utf8(goby_helper_wire::wire::to_json_vec(&with).unwrap()).unwrap();
+        assert!(raw_with.contains("\"tonemap_cuda\":true"));
+        let roundtrip: ProbeFilterCap =
+            goby_helper_wire::wire::from_json_slice(raw_with.as_bytes()).unwrap();
+        assert_eq!(roundtrip, with);
+    }
 }

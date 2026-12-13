@@ -7,11 +7,28 @@ use serde::{Deserialize, Serialize};
 
 use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
 use goby_libav::{
-    av_err_eof, av_nopts, ffi, pix_fmt_name, rational, to_cstring, AvFormatInput, AvPacket,
+    av_err_eagain, av_err_eof, av_nopts, ffi, pix_fmt_name, rational, to_cstring, AvCodecCtx,
+    AvFormatInput, AvFrame, AvPacket,
 };
 
 /// Maximum number of video packets inspected when computing exact B-frame reorder depth.
 const MAX_REORDER_SCAN_PACKETS: usize = 128;
+
+/// Maximum number of decoded video frames inspected for true frame-level interlace
+/// and dynamic HDR10+ side-data detection.
+const MAX_INTERLACE_PROBE_FRAMES: usize = 12;
+
+/// Maximum number of packets read while searching for frames to decode during
+/// best-effort frame-level probing (prevents stalls on corrupt or audio-heavy files).
+const MAX_INTERLACE_PROBE_PACKETS: usize = 96;
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 /// Request payload for `op: "run", kind: "probe"`.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -44,6 +61,14 @@ pub struct ProbeStreamFact {
     pub color_space: String,
     pub color_transfer: String,
     pub dv_profile: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub dv_bl_compat_id: i32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dv_el_present: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hdr10_plus: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_vfr: bool,
     pub interlaced: bool,
     pub channels: i32,
     pub channel_layout: String,
@@ -257,25 +282,128 @@ unsafe fn extract_bit_depth_and_chroma(par: *const ffi::AVCodecParameters) -> (i
     infer_bit_depth_and_chroma_from_name(&name, (*par).bits_per_raw_sample)
 }
 
-unsafe fn extract_dv_profile(par: *const ffi::AVCodecParameters) -> i32 {
+/// Parsed fields from FFmpeg's `AVDOVIDecoderConfigurationRecord`
+/// (`AV_PKT_DATA_DOVI_CONF` stream side data).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DoviConfig {
+    pub dv_profile: i32,
+    pub rpu_present: bool,
+    pub el_present: bool,
+    pub bl_present: bool,
+    pub bl_compat_id: i32,
+}
+
+/// Parses FFmpeg's unpacked `AVDOVIDecoderConfigurationRecord` C struct bytes
+/// (as stored in `AV_PKT_DATA_DOVI_CONF` stream side data).
+///
+/// Layout in `<libavutil/dovi_meta.h>` (eight consecutive `uint8_t` fields, zero padding):
+///   - byte 0: `dv_version_major`
+///   - byte 1: `dv_version_minor`
+///   - byte 2: `dv_profile`
+///   - byte 3: `dv_level`
+///   - byte 4: `rpu_present_flag`
+///   - byte 5: `el_present_flag`
+///   - byte 6: `bl_present_flag`
+///   - byte 7: `dv_bl_signal_compatibility_id` (0..15; 1=HDR10, 2=SDR, 4=HLG, 6=Blu-ray HDR10)
+pub fn parse_av_dovi_conf_record(data: &[u8]) -> DoviConfig {
+    let dv_profile = if data.len() >= 3 {
+        let prof = data[2] as i32;
+        if prof > 0 { prof } else { 5 }
+    } else {
+        5
+    };
+    let rpu_present = data.len() >= 5 && (data[4] & 1) != 0;
+    let el_present = data.len() >= 6 && (data[5] & 1) != 0;
+    let bl_present = data.len() >= 7 && (data[6] & 1) != 0;
+    let bl_compat_id = if data.len() >= 8 {
+        (data[7] & 0x0f) as i32
+    } else {
+        0
+    };
+    DoviConfig {
+        dv_profile,
+        rpu_present,
+        el_present,
+        bl_present,
+        bl_compat_id,
+    }
+}
+
+unsafe fn extract_dovi_config(par: *const ffi::AVCodecParameters) -> DoviConfig {
     if (*par).coded_side_data.is_null() || (*par).nb_coded_side_data <= 0 {
-        return 0;
+        return DoviConfig::default();
     }
     for i in 0..((*par).nb_coded_side_data as usize) {
         let sd = &*(*par).coded_side_data.add(i);
         if sd.type_ == ffi::AV_PKT_DATA_DOVI_CONF {
-            // AVDOVIDecoderConfigurationRecord begins with:
-            //   uint8_t dv_version_major;
-            //   uint8_t dv_version_minor;
-            //   uint8_t dv_profile;
-            if !sd.data.is_null() && (sd.size as usize) >= 3 {
-                let prof = *sd.data.add(2) as i32;
-                return if prof > 0 { prof } else { 5 };
+            if !sd.data.is_null() && (sd.size as usize) > 0 {
+                let bytes = std::slice::from_raw_parts(sd.data, sd.size as usize);
+                return parse_av_dovi_conf_record(bytes);
             }
-            return 5;
+            return DoviConfig {
+                dv_profile: 5,
+                ..DoviConfig::default()
+            };
         }
     }
-    0
+    DoviConfig::default()
+}
+
+unsafe fn has_stream_hdr10_plus(par: *const ffi::AVCodecParameters) -> bool {
+    if (*par).coded_side_data.is_null() || (*par).nb_coded_side_data <= 0 {
+        return false;
+    }
+    for i in 0..((*par).nb_coded_side_data as usize) {
+        let sd = &*(*par).coded_side_data.add(i);
+        if sd.type_ == ffi::AV_PKT_DATA_DYNAMIC_HDR10_PLUS {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects variable frame rate (VFR) streams where `r_frame_rate` exceeds 120 fps
+/// (e.g. MKV `1000/1` timebase) or diverges from `avg_frame_rate` by more than 5%.
+pub fn detect_vfr(r_num: i32, r_den: i32, avg_num: i32, avg_den: i32) -> bool {
+    let r_fps = if r_num > 0 && r_den > 0 {
+        let v = (r_num as f64) / (r_den as f64);
+        if v.is_finite() && v > 0.0 { Some(v) } else { None }
+    } else {
+        None
+    };
+    let avg_fps = if avg_num > 0 && avg_den > 0 {
+        let v = (avg_num as f64) / (avg_den as f64);
+        if v.is_finite() && v > 0.0 { Some(v) } else { None }
+    } else {
+        None
+    };
+
+    if let Some(r) = r_fps {
+        if r > 120.0 {
+            return true;
+        }
+        if let Some(avg) = avg_fps {
+            if ((r - avg).abs() / avg) > 0.05 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Decides whether a stream is truly interlaced from decoded frame flag counts.
+/// If >= 25% of decoded frames carry `AV_FRAME_FLAG_INTERLACED`, returns `true`;
+/// if frames were decoded and < 25% are interlaced (including 0% on H.264 MBAFF
+/// progressive encodes), returns `false`; if zero frames decoded, returns `fallback`.
+pub fn classify_interlaced_from_frame_counts(
+    decoded_frames: usize,
+    interlaced_frames: usize,
+    fallback: bool,
+) -> bool {
+    if decoded_frames == 0 {
+        return fallback;
+    }
+    interlaced_frames.saturating_mul(4) >= decoded_frames
 }
 
 unsafe fn extract_channel_layout(par: *const ffi::AVCodecParameters) -> String {
@@ -572,17 +700,133 @@ pub fn compute_reorder_depth(pts_sequence: &[i64]) -> i32 {
     max_depth as i32
 }
 
+struct FrameProbeOutcome {
+    decoded_frames: usize,
+    interlaced_frames: usize,
+    hdr10_plus: bool,
+}
+
+/// Best-effort bounded frame-level probe decoding up to `max_frames` video frames
+/// to inspect `AV_FRAME_FLAG_INTERLACED` and frame-level `AV_FRAME_DATA_DYNAMIC_HDR_PLUS`.
+/// Optionally appends encountered video packet PTS values to `pts_out` so reorder
+/// depth scanning works seamlessly even on non-seekable input streams.
+unsafe fn probe_video_frames(
+    fmt: *mut ffi::AVFormatContext,
+    video_stream_index: i32,
+    max_frames: usize,
+    cancel: &Arc<CancelState>,
+    mut pts_out: Option<&mut Vec<i64>>,
+) -> FrameProbeOutcome {
+    let mut out = FrameProbeOutcome {
+        decoded_frames: 0,
+        interlaced_frames: 0,
+        hdr10_plus: false,
+    };
+    if max_frames == 0 || fmt.is_null() || video_stream_index < 0 {
+        return out;
+    }
+    let nb_streams = (*fmt).nb_streams as usize;
+    if (video_stream_index as usize) >= nb_streams || (*fmt).streams.is_null() {
+        return out;
+    }
+    let st = *(*fmt).streams.add(video_stream_index as usize);
+    if st.is_null() || (*st).codecpar.is_null() {
+        return out;
+    }
+    let par = (*st).codecpar;
+    let dec = ffi::avcodec_find_decoder((*par).codec_id);
+    if dec.is_null() {
+        return out;
+    }
+    let Some(mut dec_ctx) = AvCodecCtx::alloc(dec) else {
+        return out;
+    };
+    if ffi::avcodec_parameters_to_context(dec_ctx.as_mut_ptr(), par) < 0 {
+        return out;
+    }
+    (*dec_ctx.as_mut_ptr()).thread_count = 2;
+    if ffi::avcodec_open2(dec_ctx.as_mut_ptr(), dec, ptr::null_mut()) < 0 {
+        return out;
+    }
+
+    let (Some(mut pkt), Some(mut frame)) = (AvPacket::alloc(), AvFrame::alloc()) else {
+        return out;
+    };
+    let nopts = av_nopts();
+    let eagain = av_err_eagain();
+    let eof = av_err_eof();
+    let interlaced_flag = ffi::AV_FRAME_FLAG_INTERLACED as c_int;
+
+    let drain_frames = |ctx: *mut ffi::AVCodecContext,
+                        fr: &mut AvFrame,
+                        outcome: &mut FrameProbeOutcome| {
+        while outcome.decoded_frames < max_frames {
+            let rc = ffi::avcodec_receive_frame(ctx, fr.as_mut_ptr());
+            if rc == eagain || rc == eof || rc < 0 {
+                break;
+            }
+            outcome.decoded_frames += 1;
+            if ((*fr.as_ptr()).flags & interlaced_flag) != 0 {
+                outcome.interlaced_frames += 1;
+            }
+            if !ffi::av_frame_get_side_data(fr.as_ptr(), ffi::AV_FRAME_DATA_DYNAMIC_HDR_PLUS)
+                .is_null()
+            {
+                outcome.hdr10_plus = true;
+            }
+            fr.unref();
+        }
+    };
+
+    let mut packets_read = 0usize;
+    while out.decoded_frames < max_frames && packets_read < MAX_INTERLACE_PROBE_PACKETS {
+        if cancel.is_canceled_or_shutdown() {
+            break;
+        }
+        let rc = ffi::av_read_frame(fmt, pkt.as_mut_ptr());
+        if rc < 0 {
+            break;
+        }
+        packets_read += 1;
+        let stream_idx = (*pkt.as_ptr()).stream_index;
+        if stream_idx != video_stream_index {
+            pkt.unref();
+            continue;
+        }
+        let pts = (*pkt.as_ptr()).pts;
+        if let Some(ref mut pts_seq) = pts_out {
+            if pts != nopts && pts_seq.len() < MAX_REORDER_SCAN_PACKETS {
+                pts_seq.push(pts);
+            }
+        }
+        let send_rc = ffi::avcodec_send_packet(dec_ctx.as_mut_ptr(), pkt.as_ptr());
+        pkt.unref();
+        if send_rc < 0 && send_rc != eagain {
+            continue;
+        }
+        drain_frames(dec_ctx.as_mut_ptr(), &mut frame, &mut out);
+    }
+
+    if out.decoded_frames < max_frames && !cancel.is_canceled_or_shutdown() {
+        let _ = ffi::avcodec_send_packet(dec_ctx.as_mut_ptr(), ptr::null());
+        drain_frames(dec_ctx.as_mut_ptr(), &mut frame, &mut out);
+    }
+
+    out
+}
+
 unsafe fn scan_video_reorder_depth(
     fmt: *mut ffi::AVFormatContext,
     video_stream_index: i32,
     cancel: &Arc<CancelState>,
+    mut pts_seq: Vec<i64>,
 ) -> i32 {
     let Some(mut pkt) = AvPacket::alloc() else {
-        return 0;
+        return compute_reorder_depth(&pts_seq);
     };
     let nopts = av_nopts();
     let eof = av_err_eof();
-    let mut pts_seq = Vec::with_capacity(MAX_REORDER_SCAN_PACKETS);
+    pts_seq.reserve(MAX_REORDER_SCAN_PACKETS.saturating_sub(pts_seq.len()));
 
     while pts_seq.len() < MAX_REORDER_SCAN_PACKETS {
         if cancel.is_canceled_or_shutdown() {
@@ -643,8 +887,18 @@ pub fn run_probe(
     let fmt = input.as_mut_ptr();
     let nopts = av_nopts();
 
-    let (container, duration_ms, bitrate_bps, streams, chapters, primary_video_idx, header_delay) =
-        unsafe {
+    let (
+        container,
+        duration_ms,
+        bitrate_bps,
+        mut streams,
+        chapters,
+        primary_video_idx,
+        primary_video_pos,
+        primary_need_interlace_probe,
+        primary_need_hdr10_plus_probe,
+        header_delay,
+    ) = unsafe {
             let raw_format = if !(*fmt).iformat.is_null() {
                 cstr_to_string((*(*fmt).iformat).name)
             } else {
@@ -668,6 +922,9 @@ pub fn run_probe(
             let nb_streams = (*fmt).nb_streams as usize;
             let mut streams = Vec::with_capacity(nb_streams);
             let mut primary_video_idx: Option<i32> = None;
+            let mut primary_video_pos: Option<usize> = None;
+            let mut primary_need_interlace_probe = false;
+            let mut primary_need_hdr10_plus_probe = false;
             let mut header_delay: i32 = 0;
 
             if !(*fmt).streams.is_null() {
@@ -694,50 +951,99 @@ pub fn run_probe(
                     let profile =
                         cstr_to_string(ffi::avcodec_profile_name((*par).codec_id, (*par).profile));
 
-                    let (bit_depth, chroma, width, height, color_space, color_transfer, dv_profile, interlaced) =
-                        if kind == "video" {
-                            if primary_video_idx.is_none() {
-                                primary_video_idx = Some((*st).index);
-                                if (*par).video_delay > 0 {
-                                    header_delay = (*par).video_delay;
-                                }
+                    let (
+                        bit_depth,
+                        chroma,
+                        width,
+                        height,
+                        color_space,
+                        color_transfer,
+                        dovi,
+                        hdr10_plus,
+                        is_vfr,
+                        interlaced,
+                    ) = if kind == "video" {
+                        let is_primary = primary_video_idx.is_none();
+                        if is_primary {
+                            primary_video_idx = Some((*st).index);
+                            primary_video_pos = Some(streams.len());
+                            if (*par).video_delay > 0 {
+                                header_delay = (*par).video_delay;
                             }
-                            let (bd, ch) = extract_bit_depth_and_chroma(par);
-                            let cs = if (*par).color_space != ffi::AVCOL_SPC_UNSPECIFIED {
-                                normalize_color_name(&cstr_to_string(ffi::av_color_space_name(
-                                    (*par).color_space,
-                                )))
-                            } else {
-                                String::new()
-                            };
-                            let trc = if (*par).color_trc != ffi::AVCOL_TRC_UNSPECIFIED {
-                                normalize_color_name(&cstr_to_string(ffi::av_color_transfer_name(
-                                    (*par).color_trc,
-                                )))
-                            } else {
-                                String::new()
-                            };
-                            let dv = extract_dv_profile(par);
-                            let mut inter = (*par).field_order == ffi::AV_FIELD_TT
-                                || (*par).field_order == ffi::AV_FIELD_BB
-                                || (*par).field_order == ffi::AV_FIELD_TB
-                                || (*par).field_order == ffi::AV_FIELD_BT;
-                            if !inter
-                                && codec == "h264"
-                                && (*par).field_order == ffi::AV_FIELD_UNKNOWN
-                                && !(*par).extradata.is_null()
-                                && (*par).extradata_size > 0
-                            {
-                                let extradata = std::slice::from_raw_parts(
-                                    (*par).extradata as *const u8,
-                                    (*par).extradata_size as usize,
-                                );
-                                inter = h264_extradata_is_interlaced(extradata);
-                            }
-                            (bd, ch, (*par).width, (*par).height, cs, trc, dv, inter)
+                        }
+                        let (bd, ch) = extract_bit_depth_and_chroma(par);
+                        let cs = if (*par).color_space != ffi::AVCOL_SPC_UNSPECIFIED {
+                            normalize_color_name(&cstr_to_string(ffi::av_color_space_name(
+                                (*par).color_space,
+                            )))
                         } else {
-                            (0, String::new(), 0, 0, String::new(), String::new(), 0, false)
+                            String::new()
                         };
+                        let trc = if (*par).color_trc != ffi::AVCOL_TRC_UNSPECIFIED {
+                            normalize_color_name(&cstr_to_string(ffi::av_color_transfer_name(
+                                (*par).color_trc,
+                            )))
+                        } else {
+                            String::new()
+                        };
+                        let dv = extract_dovi_config(par);
+                        let stream_hdr10_plus = has_stream_hdr10_plus(par);
+                        let vfr = detect_vfr(
+                            (*st).r_frame_rate.num,
+                            (*st).r_frame_rate.den,
+                            (*st).avg_frame_rate.num,
+                            (*st).avg_frame_rate.den,
+                        );
+                        let mut inter = (*par).field_order == ffi::AV_FIELD_TT
+                            || (*par).field_order == ffi::AV_FIELD_BB
+                            || (*par).field_order == ffi::AV_FIELD_TB
+                            || (*par).field_order == ffi::AV_FIELD_BT;
+                        let mut sps_mbaff = false;
+                        if codec == "h264"
+                            && !(*par).extradata.is_null()
+                            && (*par).extradata_size > 0
+                        {
+                            let extradata = std::slice::from_raw_parts(
+                                (*par).extradata as *const u8,
+                                (*par).extradata_size as usize,
+                            );
+                            sps_mbaff = h264_extradata_is_interlaced(extradata);
+                            if !inter && (*par).field_order == ffi::AV_FIELD_UNKNOWN {
+                                inter = sps_mbaff;
+                            }
+                        }
+                        if is_primary {
+                            primary_need_interlace_probe =
+                                (*par).field_order == ffi::AV_FIELD_UNKNOWN || sps_mbaff;
+                            primary_need_hdr10_plus_probe = !stream_hdr10_plus
+                                && (*par).color_trc == ffi::AVCOL_TRC_SMPTE2084;
+                        }
+                        (
+                            bd,
+                            ch,
+                            (*par).width,
+                            (*par).height,
+                            cs,
+                            trc,
+                            dv,
+                            stream_hdr10_plus,
+                            vfr,
+                            inter,
+                        )
+                    } else {
+                        (
+                            0,
+                            String::new(),
+                            0,
+                            0,
+                            String::new(),
+                            String::new(),
+                            DoviConfig::default(),
+                            false,
+                            false,
+                            false,
+                        )
+                    };
 
                     let (channels, channel_layout, sample_rate) = if kind == "audio" {
                         (
@@ -791,7 +1097,11 @@ pub fn run_probe(
                         frame_rate,
                         color_space,
                         color_transfer,
-                        dv_profile,
+                        dv_profile: dovi.dv_profile,
+                        dv_bl_compat_id: dovi.bl_compat_id,
+                        dv_el_present: dovi.el_present,
+                        hdr10_plus,
+                        is_vfr,
                         interlaced,
                         channels,
                         channel_layout,
@@ -840,14 +1150,54 @@ pub fn run_probe(
                 streams,
                 chapters,
                 primary_video_idx,
+                primary_video_pos,
+                primary_need_interlace_probe,
+                primary_need_hdr10_plus_probe,
                 header_delay,
             )
         };
 
+    let mut collected_pts = Vec::new();
+    if let (Some(v_idx), Some(v_pos)) = (primary_video_idx, primary_video_pos) {
+        let probe_frames = if primary_need_interlace_probe {
+            MAX_INTERLACE_PROBE_FRAMES
+        } else if primary_need_hdr10_plus_probe {
+            1
+        } else {
+            0
+        };
+        if probe_frames > 0 && !cancel.is_canceled_or_shutdown() {
+            let outcome = unsafe {
+                probe_video_frames(
+                    fmt,
+                    v_idx,
+                    probe_frames,
+                    cancel,
+                    if spec.scan_reorder_depth {
+                        Some(&mut collected_pts)
+                    } else {
+                        None
+                    },
+                )
+            };
+            if primary_need_interlace_probe {
+                let fallback = streams[v_pos].interlaced;
+                streams[v_pos].interlaced = classify_interlaced_from_frame_counts(
+                    outcome.decoded_frames,
+                    outcome.interlaced_frames,
+                    fallback,
+                );
+            }
+            if outcome.hdr10_plus {
+                streams[v_pos].hdr10_plus = true;
+            }
+        }
+    }
+
     let mut max_video_reorder_depth = header_delay.max(0);
     if spec.scan_reorder_depth {
         if let Some(v_idx) = primary_video_idx {
-            let scanned = unsafe { scan_video_reorder_depth(fmt, v_idx, cancel) };
+            let scanned = unsafe { scan_video_reorder_depth(fmt, v_idx, cancel, collected_pts) };
             if scanned > max_video_reorder_depth {
                 max_video_reorder_depth = scanned;
             }
@@ -1216,5 +1566,101 @@ mod tests {
                 case
             );
         }
+    }
+
+    #[test]
+    fn parse_av_dovi_conf_record_extracts_profiles_5_7_and_8_1() {
+        // Profile 5: major=1, minor=0, profile=5, level=6, rpu=1, el=0, bl=1, bl_compat=0
+        let p5 = parse_av_dovi_conf_record(&[1, 0, 5, 6, 1, 0, 1, 0]);
+        assert_eq!(p5.dv_profile, 5);
+        assert!(p5.rpu_present);
+        assert!(!p5.el_present);
+        assert!(p5.bl_present);
+        assert_eq!(p5.bl_compat_id, 0);
+
+        // Profile 7 (UHD Blu-ray dual-layer): rpu=1, el=1, bl=1, bl_compat=6
+        let p7 = parse_av_dovi_conf_record(&[1, 0, 7, 6, 1, 1, 1, 6]);
+        assert_eq!(p7.dv_profile, 7);
+        assert!(p7.rpu_present);
+        assert!(p7.el_present);
+        assert!(p7.bl_present);
+        assert_eq!(p7.bl_compat_id, 6);
+
+        // Profile 8.1 (HDR10-compatible base layer): rpu=1, el=0, bl=1, bl_compat=1
+        let p81 = parse_av_dovi_conf_record(&[1, 0, 8, 6, 1, 0, 1, 1]);
+        assert_eq!(p81.dv_profile, 8);
+        assert!(p81.rpu_present);
+        assert!(!p81.el_present);
+        assert!(p81.bl_present);
+        assert_eq!(p81.bl_compat_id, 1);
+
+        // Truncated record safely defaults profile to 5 and compat_id to 0
+        let short = parse_av_dovi_conf_record(&[1, 0]);
+        assert_eq!(short.dv_profile, 5);
+        assert_eq!(short.bl_compat_id, 0);
+        assert!(!short.el_present);
+    }
+
+    #[test]
+    fn detect_vfr_catches_high_timebase_and_rate_divergence() {
+        // Constant 23.976 fps CFR
+        assert!(!detect_vfr(24000, 1001, 24000, 1001));
+        // Constant 30 fps CFR with minor <5% container rounding
+        assert!(!detect_vfr(30, 1, 2997, 100));
+        // Classic MKV 1000/1 VFR fake r_frame_rate
+        assert!(detect_vfr(1000, 1, 24000, 1001));
+        assert!(detect_vfr(1000, 1, 0, 0));
+        // Divergent VFR (60 fps r_frame_rate vs 24 fps avg_frame_rate)
+        assert!(detect_vfr(60, 1, 24, 1));
+        // Missing rates safely return false
+        assert!(!detect_vfr(0, 1, 0, 1));
+    }
+
+    #[test]
+    fn classify_interlaced_from_frame_counts_eliminates_mbaff_false_positives() {
+        // 0 decoded frames -> keep header/SPS fallback
+        assert!(classify_interlaced_from_frame_counts(0, 0, true));
+        assert!(!classify_interlaced_from_frame_counts(0, 0, false));
+        // H.264 MBAFF progressive (SPS fallback=true, 0/12 frames interlaced) -> false!
+        assert!(!classify_interlaced_from_frame_counts(12, 0, true));
+        // 2/12 (16.7%) < 25% -> false
+        assert!(!classify_interlaced_from_frame_counts(12, 2, false));
+        // 3/12 (25%) >= 25% -> true
+        assert!(classify_interlaced_from_frame_counts(12, 3, false));
+        // 12/12 (100%) interlaced -> true
+        assert!(classify_interlaced_from_frame_counts(12, 12, false));
+    }
+
+    #[test]
+    fn probe_stream_fact_serializes_rich_fields_conditionally() {
+        let sdr = ProbeStreamFact {
+            stream_index: 0,
+            kind: "video".to_string(),
+            codec: "h264".to_string(),
+            ..Default::default()
+        };
+        let sdr_json = serde_json::to_value(&sdr).unwrap();
+        assert!(sdr_json.get("dv_bl_compat_id").is_none());
+        assert!(sdr_json.get("dv_el_present").is_none());
+        assert!(sdr_json.get("hdr10_plus").is_none());
+        assert!(sdr_json.get("is_vfr").is_none());
+
+        let dv81 = ProbeStreamFact {
+            stream_index: 0,
+            kind: "video".to_string(),
+            codec: "hevc".to_string(),
+            dv_profile: 8,
+            dv_bl_compat_id: 1,
+            dv_el_present: false,
+            hdr10_plus: true,
+            is_vfr: true,
+            ..Default::default()
+        };
+        let dv_json = serde_json::to_value(&dv81).unwrap();
+        assert_eq!(dv_json["dv_profile"], 8);
+        assert_eq!(dv_json["dv_bl_compat_id"], 1);
+        assert!(dv_json.get("dv_el_present").is_none());
+        assert_eq!(dv_json["hdr10_plus"], true);
+        assert_eq!(dv_json["is_vfr"], true);
     }
 }

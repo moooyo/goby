@@ -56,6 +56,7 @@ type ExtractedFont struct {
 // RustExtractSubsSpec mirrors cmd/goby-gpu-helper/src/extract_subs.rs ExtractSubsSpec.
 type RustExtractSubsSpec struct {
 	JobID              string `json:"job_id"`
+	InputMode          string `json:"input_mode,omitempty"`
 	InputURL           string `json:"input_url,omitempty"`
 	InputFormat        string `json:"input_format,omitempty"`
 	StreamIndices      []int  `json:"stream_indices,omitempty"`
@@ -65,6 +66,7 @@ type RustExtractSubsSpec struct {
 // RustBuildBIFSpec mirrors cmd/goby-gpu-helper/src/bif.rs BuildBIFSpec.
 type RustBuildBIFSpec struct {
 	JobID       string `json:"job_id"`
+	InputMode   string `json:"input_mode,omitempty"`
 	InputURL    string `json:"input_url,omitempty"`
 	InputFormat string `json:"input_format,omitempty"`
 	IntervalMS  int64  `json:"interval_ms"`
@@ -75,6 +77,7 @@ type RustBuildBIFSpec struct {
 // RustDetectMarkersSpec mirrors cmd/goby-gpu-helper/src/markers.rs DetectMarkersSpec.
 type RustDetectMarkersSpec struct {
 	JobID              string  `json:"job_id"`
+	InputMode          string  `json:"input_mode,omitempty"`
 	InputURL           string  `json:"input_url,omitempty"`
 	InputFormat        string  `json:"input_format,omitempty"`
 	DurationMS         int64   `json:"duration_ms,omitempty"`
@@ -102,6 +105,7 @@ type RustDetectMarkersOutput struct {
 // RustBuildIndexSpec mirrors cmd/goby-gpu-helper/src/build_index.rs BuildIndexSpec.
 type RustBuildIndexSpec struct {
 	JobID             string `json:"job_id"`
+	InputMode         string `json:"input_mode,omitempty"`
 	InputURL          string `json:"input_url,omitempty"`
 	SourceMtimeNS     int64  `json:"source_mtime_ns"`
 	VideoTrackIdx     int    `json:"video_track_idx"`
@@ -231,44 +235,47 @@ func ParseExtractedSubStream(r io.Reader) (subs []ExtractedSub, fonts []Extracte
 }
 
 // openRustMediaJobInput opens a read-only *os.File for zero-copy SCM_RIGHTS
-// pread when the storage backend is POSIX-backed, falling back to a streaming
-// OpenRange reader for remote/in-memory backends.
+// pread when the storage backend is POSIX-backed, or starts an ephemeral
+// 127.0.0.1:0 LoopbackRangeProxy (input_mode="range_url") for non-POSIX remote
+// or in-memory backends so arbitrarily large files remain seekable with zero
+// 32 MiB pipe buffering cap.
 func openRustMediaJobInput(
 	ctx context.Context,
 	backend storage.Backend,
 	relPath string,
-) (inFile *os.File, streamReader io.ReadCloser, cleanup func(), err error) {
+) (inFile *os.File, rangeURL string, cleanup func(), err error) {
 	if backend == nil {
-		return nil, nil, nil, errors.New("rust_media_jobs: nil storage backend")
+		return nil, "", nil, errors.New("rust_media_jobs: nil storage backend")
 	}
 	if strings.TrimSpace(relPath) == "" {
-		return nil, nil, nil, errors.New("rust_media_jobs: empty relPath")
+		return nil, "", nil, errors.New("rust_media_jobs: empty relPath")
 	}
 
 	if posixPath, perr := storage.ResolvePOSIXPath(backend, relPath); perr == nil && posixPath != "" {
 		if f, oerr := os.Open(posixPath); oerr == nil {
-			return f, nil, func() { _ = f.Close() }, nil
+			return f, "", func() { _ = f.Close() }, nil
 		}
 	}
 
 	if so, ok := backend.(storage.SeekableOpener); ok {
 		if rsc, _, serr := so.OpenSeekable(ctx, relPath); serr == nil {
 			if f, isFile := rsc.(*os.File); isFile {
-				return f, nil, func() { _ = f.Close() }, nil
+				return f, "", func() { _ = f.Close() }, nil
 			}
 			_ = rsc.Close()
 		}
 	}
 
-	rc, err := backend.OpenRange(ctx, relPath, 0, 0)
+	proxyURL, _, closeFn, err := OpenRangeProxy(ctx, backend, relPath)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, "", nil, err
 	}
-	return nil, rc, func() { _ = rc.Close() }, nil
+	return nil, proxyURL, closeFn, nil
 }
 
 // RunExtractSubtitles dispatches an extract_subs job to the warm Rust helper
-// pool over SCM_RIGHTS fds without forking CLI ffmpeg.
+// pool over SCM_RIGHTS fds (POSIX) or ephemeral loopback range_url (remote)
+// without forking CLI ffmpeg.
 func RunExtractSubtitles(
 	ctx context.Context,
 	pool *gpupool.Pool,
@@ -280,7 +287,7 @@ func RunExtractSubtitles(
 	if pool == nil || !pool.Enabled() {
 		return nil, nil, gpupool.FallbackError{Reason: "background helper pool disabled"}
 	}
-	inFile, streamReader, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -290,6 +297,10 @@ func RunExtractSubtitles(
 		JobID:              fmt.Sprintf("sub-%d", rustMediaJobSeq.Add(1)),
 		StreamIndices:      append([]int(nil), streamIndices...),
 		ExtractAttachments: extractFonts,
+	}
+	if inFile == nil && rangeURL != "" {
+		spec.InputMode = "range_url"
+		spec.InputURL = rangeURL
 	}
 
 	var (
@@ -301,7 +312,7 @@ func RunExtractSubtitles(
 		helperwire.JobKindExtractSubs,
 		spec,
 		inFile,
-		streamReader,
+		nil,
 		true,
 		func(r io.Reader) (bool, error) {
 			var perr error
@@ -316,7 +327,8 @@ func RunExtractSubtitles(
 }
 
 // RunBuildBIF dispatches a build_bif job to the warm Rust helper pool over
-// SCM_RIGHTS fds, returning a validated Roku BIF v0 archive without forking CLI ffmpeg.
+// SCM_RIGHTS fds (POSIX) or ephemeral loopback range_url (remote), returning a
+// validated Roku BIF v0 archive without forking CLI ffmpeg.
 func RunBuildBIF(
 	ctx context.Context,
 	pool *gpupool.Pool,
@@ -335,7 +347,7 @@ func RunBuildBIF(
 		width = DefaultRustBIFWidth
 	}
 
-	inFile, streamReader, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -347,6 +359,10 @@ func RunBuildBIF(
 		Width:      width,
 		MaxFrames:  DefaultRustBIFMaxFrames,
 	}
+	if inFile == nil && rangeURL != "" {
+		spec.InputMode = "range_url"
+		spec.InputURL = rangeURL
+	}
 
 	var raw []byte
 	_, err = pool.RunJobWithFDs(
@@ -354,7 +370,7 @@ func RunBuildBIF(
 		helperwire.JobKindBuildBIF,
 		spec,
 		inFile,
-		streamReader,
+		nil,
 		true,
 		func(r io.Reader) (bool, error) {
 			data, rerr := io.ReadAll(io.LimitReader(r, bif.MaxArchiveBytes+1))
@@ -390,7 +406,7 @@ func RunDetectMarkers(
 	if pool == nil || !pool.Enabled() {
 		return nil, gpupool.FallbackError{Reason: "background helper pool disabled"}
 	}
-	inFile, streamReader, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -400,13 +416,17 @@ func RunDetectMarkers(
 		JobID:      fmt.Sprintf("markers-%d", rustMediaJobSeq.Add(1)),
 		DurationMS: durationMS,
 	}
+	if inFile == nil && rangeURL != "" {
+		spec.InputMode = "range_url"
+		spec.InputURL = rangeURL
+	}
 
 	rawRes, err := pool.RunJobWithFDs(
 		ctx,
 		helperwire.JobKindDetectMarkers,
 		spec,
 		inFile,
-		streamReader,
+		nil,
 		false,
 		nil,
 	)
@@ -425,9 +445,10 @@ func RunDetectMarkers(
 
 // RunProbeAndBuildMediaIndex executes Phase 2 libavformat media probing and
 // goby.idx.v2 index building in a single Rust helper IPC round-trip over one
-// SCM_RIGHTS input file descriptor. When the container/codec cannot be Tier 1
-// indexed, indexBlob is nil and indexUnsupportedReason carries the reason while
-// facts still contains the complete probed stream and chapter metadata.
+// SCM_RIGHTS input file descriptor (POSIX) or ephemeral loopback range_url
+// (remote S3/WebDAV). When the container/codec cannot be Tier 1 indexed,
+// indexBlob is nil and indexUnsupportedReason carries the reason while facts
+// still contains the complete probed stream and chapter metadata.
 func RunProbeAndBuildMediaIndex(
 	ctx context.Context,
 	pool *gpupool.Pool,
@@ -438,22 +459,20 @@ func RunProbeAndBuildMediaIndex(
 	if pool == nil || !pool.Enabled() {
 		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "background helper pool disabled"}
 	}
-	inFile, streamReader, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
 	if err != nil {
 		return probe.AssetFacts{}, nil, "", err
 	}
 	defer cleanup()
 
-	// Non-POSIX backends (stream pipes) cannot be rewound between libavformat
-	// probing and pread indexing; delegate to separate probe + build_index.
-	if inFile == nil {
-		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "fused probe+index requires seekable file fd"}
-	}
-
 	spec := RustBuildIndexSpec{
 		JobID:         fmt.Sprintf("probe-idx-%d", rustMediaJobSeq.Add(1)),
 		SourceMtimeNS: sourceMtimeNS,
 		IncludeProbe:  true,
+	}
+	if inFile == nil && rangeURL != "" {
+		spec.InputMode = "range_url"
+		spec.InputURL = rangeURL
 	}
 
 	var raw []byte
@@ -462,7 +481,7 @@ func RunProbeAndBuildMediaIndex(
 		helperwire.JobKindBuildIndex,
 		spec,
 		inFile,
-		streamReader,
+		nil,
 		true,
 		func(r io.Reader) (bool, error) {
 			data, rerr := io.ReadAll(io.LimitReader(r, cmaf.MaxIndexMemoryBytes+1))
@@ -503,8 +522,9 @@ func RunProbeAndBuildMediaIndex(
 }
 
 // RunBuildMediaIndex dispatches a build_index job to the resident Rust helper
-// pool over zero-copy SCM_RIGHTS file descriptors, returning a validated binary
-// goby.idx.v2 blob ready for direct BlobStore persistence or L1 decoding.
+// pool over zero-copy SCM_RIGHTS file descriptors (POSIX) or ephemeral
+// loopback range_url (remote), returning a validated binary goby.idx.v2 blob
+// ready for direct BlobStore persistence or L1 decoding.
 func RunBuildMediaIndex(
 	ctx context.Context,
 	pool *gpupool.Pool,
@@ -517,7 +537,7 @@ func RunBuildMediaIndex(
 	if pool == nil || !pool.Enabled() {
 		return nil, gpupool.FallbackError{Reason: "background helper pool disabled"}
 	}
-	inFile, streamReader, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	inFile, rangeURL, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -530,6 +550,10 @@ func RunBuildMediaIndex(
 		AudioTrackIdxs:    append([]int(nil), audioIdxs...),
 		FallbackAutoAudio: len(audioIdxs) > 0,
 	}
+	if inFile == nil && rangeURL != "" {
+		spec.InputMode = "range_url"
+		spec.InputURL = rangeURL
+	}
 
 	var raw []byte
 	_, err = pool.RunJobWithFDs(
@@ -537,7 +561,7 @@ func RunBuildMediaIndex(
 		helperwire.JobKindBuildIndex,
 		spec,
 		inFile,
-		streamReader,
+		nil,
 		true,
 		func(r io.Reader) (bool, error) {
 			data, rerr := io.ReadAll(io.LimitReader(r, cmaf.MaxIndexMemoryBytes+1))

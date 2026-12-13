@@ -86,6 +86,10 @@ mod tests {
         );
         assert_eq!(
             deinterlace_filter_for_backend("vaapi", "vaapi"),
+            "deinterlace_vaapi=mode=default"
+        );
+        assert_eq!(
+            deinterlace_filter_for_backend("software", "vaapi"),
             "bwdif=mode=0:parity=-1:deint=1"
         );
         assert_eq!(
@@ -151,15 +155,16 @@ mod tests {
         );
         assert_eq!(qsv_fg, "vpp_qsv=deinterlace=2");
 
-        let vaapi_job = JobStartPayload {
+        // Unverified VA-API (e.g. AMD gfx1150 -> filter_backend="software") falls back to safe CPU bwdif.
+        let vaapi_sw_deint_job = JobStartPayload {
             source_interlaced: true,
             decode_backend: "vaapi".to_string(),
-            filter_backend: "vaapi".to_string(),
+            filter_backend: "software".to_string(),
             encode_backend: "vaapi".to_string(),
             ..Default::default()
         };
-        let vaapi_fg = build_filter_descr(
-            &vaapi_job,
+        let vaapi_sw_fg = build_filter_descr(
+            &vaapi_sw_deint_job,
             true,
             ffi::AV_PIX_FMT_VAAPI,
             ffi::AV_PIX_FMT_NV12,
@@ -173,9 +178,37 @@ mod tests {
             "nv12",
             "yuv420p",
         );
-        assert!(vaapi_fg.starts_with("hwdownload,format=nv12,bwdif=mode=0:parity=-1:deint=1,"));
-        assert!(vaapi_fg.contains("hwupload=extra_hw_frames=64,scale_vaapi=w=1280:h=720:format=nv12"));
-        assert!(!vaapi_fg.contains("deinterlace_vaapi"));
+        assert!(vaapi_sw_fg.starts_with("hwdownload,format=nv12,bwdif=mode=0:parity=-1:deint=1,"));
+        assert!(vaapi_sw_fg.contains("hwupload=extra_hw_frames=64,scale_vaapi=w=1280:h=720:format=nv12"));
+        assert!(!vaapi_sw_fg.contains("deinterlace_vaapi"));
+
+        // Verified VA-API (filter_backend="vaapi") stays 100% zero-copy via deinterlace_vaapi.
+        let vaapi_hw_deint_job = JobStartPayload {
+            source_interlaced: true,
+            decode_backend: "vaapi".to_string(),
+            filter_backend: "vaapi".to_string(),
+            encode_backend: "vaapi".to_string(),
+            ..Default::default()
+        };
+        let vaapi_hw_fg = build_filter_descr(
+            &vaapi_hw_deint_job,
+            true,
+            ffi::AV_PIX_FMT_VAAPI,
+            ffi::AV_PIX_FMT_NV12,
+            true,
+            false,
+            false,
+            true,
+            1280,
+            720,
+            8,
+            "nv12",
+            "yuv420p",
+        );
+        assert_eq!(
+            vaapi_hw_fg,
+            "deinterlace_vaapi=mode=default,scale_vaapi=w=1280:h=720:format=nv12"
+        );
 
         let vt_job = JobStartPayload {
             source_interlaced: false,
@@ -242,7 +275,19 @@ mod tests {
 
         job.video_codec = "hevc".to_string();
         job.source_hdr = "dolbyvision".to_string();
-        assert!(!should_preserve_hdr(&job));
+        assert!(!should_preserve_hdr(&job)); // unknown DV profile 0 stays conservative
+
+        job.dv_profile = 5;
+        job.dv_bl_compat_id = 0;
+        assert!(!should_preserve_hdr(&job)); // Profile 5 rejected
+
+        job.dv_profile = 8;
+        job.dv_bl_compat_id = 1;
+        assert!(should_preserve_hdr(&job)); // Profile 8.1 allowed
+
+        job.dv_profile = 7;
+        job.dv_bl_compat_id = 6;
+        assert!(should_preserve_hdr(&job)); // Profile 7 allowed
     }
 
     #[test]

@@ -9,10 +9,130 @@ use goby_libav::{
 use crate::hw::{CachedVideoGraph, PersistentHwState, VideoGraphKey};
 
 use super::filters::{
-    build_filter_descr, can_run_vulkan_hdr, configure_filter_graph, is_hlg_source,
-    should_preserve_hdr,
+    build_filter_descr_ex, can_run_cuda_hdr, can_run_qsv_hdr, can_run_vulkan_hdr,
+    configure_filter_graph, is_hdr_source, is_hlg_source, should_preserve_hdr,
+    HdrFilterCapabilities,
 };
 use super::pipeline::{resolve_chunk_duration_ms, resolve_first_chunk_duration_ms};
+
+/// Resolves a safe encoder framerate clamped to `[1, 120]` fps.
+/// When VFR containers (such as MKV with `1000/1` timebase) report `r_fps > 120`,
+/// falls back to `avg_frame_rate` clamped to `[1, 120]` so `gop_size` and HW VBV
+/// rate control never blow up.
+pub fn resolve_clamped_framerate(
+    sink_fr: ffi::AVRational,
+    guessed_fr: ffi::AVRational,
+    avg_fr: ffi::AVRational,
+) -> ffi::AVRational {
+    let fps_of = |q: ffi::AVRational| -> Option<f64> {
+        if q.num > 0 && q.den > 0 {
+            let v = (q.num as f64) / (q.den as f64);
+            if v.is_finite() && v > 0.0 {
+                return Some(v);
+            }
+        }
+        None
+    };
+
+    if let Some(fps) = fps_of(sink_fr) {
+        if (1.0..=120.0).contains(&fps) {
+            return sink_fr;
+        }
+    }
+    if let Some(fps) = fps_of(guessed_fr) {
+        if (1.0..=120.0).contains(&fps) {
+            return guessed_fr;
+        }
+    }
+    if let Some(avg_fps) = fps_of(avg_fr) {
+        if avg_fps > 120.0 {
+            return rational(120, 1);
+        }
+        if avg_fps < 1.0 {
+            return rational(1, 1);
+        }
+        return avg_fr;
+    }
+    if let Some(fps) = fps_of(sink_fr).or_else(|| fps_of(guessed_fr)) {
+        if fps > 120.0 {
+            return rational(120, 1);
+        }
+        return rational(1, 1);
+    }
+    rational(30, 1)
+}
+
+/// Copies static HDR10 mastering display (`mdcv`) and content light level (`clli`)
+/// side-data from the input stream `codecpar` (or decoded `first_frame` SEI fallback)
+/// onto the output stream `codecpar->coded_side_data` for `PreserveHDR` outputs.
+unsafe fn copy_hdr_static_side_data(
+    in_par: *const ffi::AVCodecParameters,
+    first_frame: *const ffi::AVFrame,
+    out_par: *mut ffi::AVCodecParameters,
+) {
+    if out_par.is_null() {
+        return;
+    }
+    let pairs: &[(ffi::AVPacketSideDataType, ffi::AVFrameSideDataType)] = &[
+        (
+            ffi::AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
+            ffi::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+        ),
+        (
+            ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL,
+            ffi::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+        ),
+    ];
+
+    for &(pkt_sd_type, frame_sd_type) in pairs {
+        if !ffi::av_packet_side_data_get(
+            (*out_par).coded_side_data,
+            (*out_par).nb_coded_side_data,
+            pkt_sd_type,
+        )
+        .is_null()
+        {
+            continue;
+        }
+
+        let mut src_ptr: *const u8 = ptr::null();
+        let mut src_size: usize = 0;
+
+        if !in_par.is_null() && !(*in_par).coded_side_data.is_null() && (*in_par).nb_coded_side_data > 0
+        {
+            let in_sd = ffi::av_packet_side_data_get(
+                (*in_par).coded_side_data,
+                (*in_par).nb_coded_side_data,
+                pkt_sd_type,
+            );
+            if !in_sd.is_null() && !(*in_sd).data.is_null() && ((*in_sd).size as usize) > 0 {
+                src_ptr = (*in_sd).data;
+                src_size = (*in_sd).size as usize;
+            }
+        }
+
+        if src_ptr.is_null() && !first_frame.is_null() {
+            let f_sd = ffi::av_frame_get_side_data(first_frame, frame_sd_type);
+            if !f_sd.is_null() && !(*f_sd).data.is_null() && ((*f_sd).size as usize) > 0 {
+                src_ptr = (*f_sd).data;
+                src_size = (*f_sd).size as usize;
+            }
+        }
+
+        if !src_ptr.is_null() && src_size > 0 {
+            let dst = ffi::av_packet_side_data_new(
+                &mut (*out_par).coded_side_data,
+                &mut (*out_par).nb_coded_side_data,
+                pkt_sd_type,
+                src_size,
+                0,
+            );
+            if !dst.is_null() && !(*dst).data.is_null() {
+                ptr::copy_nonoverlapping(src_ptr, (*dst).data, src_size);
+            }
+        }
+    }
+}
 
 pub fn resolve_video_encoder_name(codec: &str, encode_backend: &str) -> Option<&'static str> {
     let is_sw = encode_backend.is_empty() || encode_backend.eq_ignore_ascii_case("software");
@@ -334,17 +454,24 @@ impl<'a> VideoEncPipe<'a> {
         let target_h = job.target_height;
         let need_scale = target_w > 0 && target_h > 0 && (target_w != frame_w || target_h != frame_h);
         let use_vulkan_hdr = can_run_vulkan_hdr(job, self.hw);
+        let use_cuda_hdr = !use_vulkan_hdr && can_run_cuda_hdr(job, self.hw);
+        let use_qsv_hdr = !use_vulkan_hdr && !use_cuda_hdr && can_run_qsv_hdr(job, self.hw);
         let use_reverse_hwmap =
             job.vaapi_vulkan_reverse_hwmap || self.hw.vaapi_vulkan_reverse_hwmap;
 
-        let filter_descr = build_filter_descr(
+        let filter_descr = build_filter_descr_ex(
             job,
             decoded_hw,
             frame_fmt as ffi::AVPixelFormat,
             src_sw_fmt,
             use_hw_encode,
-            use_vulkan_hdr,
-            use_reverse_hwmap,
+            HdrFilterCapabilities {
+                use_vulkan_hdr,
+                use_cuda_hdr,
+                use_qsv_hdr,
+                use_reverse_hwmap,
+                has_qsv_vaapi_parent: self.hw.vaapi_parent_ctx.is_some(),
+            },
             need_scale,
             target_w,
             target_h,
@@ -520,18 +647,20 @@ impl<'a> VideoEncPipe<'a> {
             (*ctx).sample_aspect_ratio = ffi::av_buffersink_get_sample_aspect_ratio(self.sink_ctx);
             (*ctx).time_base = rational(1, 90000);
 
-            let mut fr = ffi::av_buffersink_get_frame_rate(self.sink_ctx);
-            if fr.num <= 0 || fr.den <= 0 {
-                fr = ffi::av_guess_frame_rate(ifmt, in_vstream, ptr::null_mut());
-            }
-            if fr.num <= 0 || fr.den <= 0 {
-                fr = rational(30, 1);
-            }
+            let sink_fr = ffi::av_buffersink_get_frame_rate(self.sink_ctx);
+            let guessed_fr = ffi::av_guess_frame_rate(ifmt, in_vstream, ptr::null_mut());
+            let avg_fr = (*in_vstream).avg_frame_rate;
+            let fr = resolve_clamped_framerate(sink_fr, guessed_fr, avg_fr);
             (*ctx).framerate = fr;
 
             let gop = (ffi::av_rescale_q(self.grid_ms, rational(1, 1000), av_inv_q(fr)) + 15)
                 .clamp(12, 600);
             (*ctx).gop_size = gop as c_int;
+            if use_hw_encode {
+                // Align HW encoders (NVENC/QSV/VA-API/VideoToolbox) with startup probe
+                // and minimize 250ms first-chunk TTFS by disabling B-frame reorder latency.
+                (*ctx).max_b_frames = 0;
+            }
 
             let bitrate = if job.video_bitrate_bps > 0 {
                 job.video_bitrate_bps
@@ -553,7 +682,8 @@ impl<'a> VideoEncPipe<'a> {
                 (*ctx).flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
             }
 
-            if use_vulkan_hdr {
+            let is_tonemapped_sdr = is_hdr_source(&job.source_hdr) && !preserve_hdr;
+            if is_tonemapped_sdr {
                 (*ctx).color_primaries = ffi::AVCOL_PRI_BT709;
                 (*ctx).color_trc = ffi::AVCOL_TRC_BT709;
                 (*ctx).colorspace = ffi::AVCOL_SPC_BT709;
@@ -642,6 +772,9 @@ impl<'a> VideoEncPipe<'a> {
         } else if job.encode_backend.eq_ignore_ascii_case("qsv") {
             vopts.set("idr_interval", "0");
             vopts.set("forced_idr", "1");
+            if self.hw.qsv_low_power {
+                vopts.set("low_power", "1");
+            }
         } else if job.encode_backend.eq_ignore_ascii_case("videotoolbox") {
             vopts.set("realtime", "1");
             if job.video_codec.eq_ignore_ascii_case("h264")
@@ -699,6 +832,13 @@ impl<'a> VideoEncPipe<'a> {
                 (*(*self.out_stream).codecpar).codec_tag = mktag_hvc1();
             } else {
                 (*(*self.out_stream).codecpar).codec_tag = 0;
+            }
+            if preserve_hdr {
+                copy_hdr_static_side_data(
+                    (*in_vstream).codecpar,
+                    first_frame,
+                    (*self.out_stream).codecpar,
+                );
             }
         }
 
@@ -1056,5 +1196,100 @@ impl Drop for VideoEncPipe<'_> {
         self.sink_ctx = ptr::null_mut();
         self.enc_ctx = None;
         self.initialized = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_clamped_framerate_handles_cfr_and_mkv_1000fps_vfr() {
+        // Normal CFR 23.976 fps from sink
+        let fr = resolve_clamped_framerate(
+            rational(24000, 1001),
+            rational(24000, 1001),
+            rational(24000, 1001),
+        );
+        assert_eq!((fr.num, fr.den), (24000, 1001));
+
+        // MKV 1000/1 VFR sink + guessed falls back to avg_frame_rate
+        let vfr = resolve_clamped_framerate(
+            rational(1000, 1),
+            rational(1000, 1),
+            rational(24000, 1001),
+        );
+        assert_eq!((vfr.num, vfr.den), (24000, 1001));
+
+        // MKV 1000/1 VFR with missing avg_frame_rate clamps to 120/1
+        let clamped_hi = resolve_clamped_framerate(rational(1000, 1), rational(0, 1), rational(0, 1));
+        assert_eq!((clamped_hi.num, clamped_hi.den), (120, 1));
+
+        // Tiny avg_frame_rate clamps to 1/1
+        let clamped_lo = resolve_clamped_framerate(rational(0, 1), rational(0, 1), rational(1, 10));
+        assert_eq!((clamped_lo.num, clamped_lo.den), (1, 1));
+
+        // All invalid falls back to 30/1
+        let fallback = resolve_clamped_framerate(rational(0, 1), rational(0, 0), rational(-1, 1));
+        assert_eq!((fallback.num, fallback.den), (30, 1));
+    }
+
+    #[test]
+    fn copy_hdr_static_side_data_transfers_mdcv_and_clli_to_output_codecpar() {
+        unsafe {
+            let mut in_par = ffi::avcodec_parameters_alloc();
+            let mut out_par = ffi::avcodec_parameters_alloc();
+            assert!(!in_par.is_null() && !out_par.is_null());
+
+            let mdcv_bytes: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+            let clli_bytes: [u8; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+
+            let mdcv_in = ffi::av_packet_side_data_new(
+                &mut (*in_par).coded_side_data,
+                &mut (*in_par).nb_coded_side_data,
+                ffi::AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
+                mdcv_bytes.len(),
+                0,
+            );
+            assert!(!mdcv_in.is_null());
+            ptr::copy_nonoverlapping(mdcv_bytes.as_ptr(), (*mdcv_in).data, mdcv_bytes.len());
+
+            let clli_in = ffi::av_packet_side_data_new(
+                &mut (*in_par).coded_side_data,
+                &mut (*in_par).nb_coded_side_data,
+                ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL,
+                clli_bytes.len(),
+                0,
+            );
+            assert!(!clli_in.is_null());
+            ptr::copy_nonoverlapping(clli_bytes.as_ptr(), (*clli_in).data, clli_bytes.len());
+
+            copy_hdr_static_side_data(in_par, ptr::null(), out_par);
+
+            let mdcv_out = ffi::av_packet_side_data_get(
+                (*out_par).coded_side_data,
+                (*out_par).nb_coded_side_data,
+                ffi::AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
+            );
+            assert!(!mdcv_out.is_null());
+            assert_eq!(
+                std::slice::from_raw_parts((*mdcv_out).data, (*mdcv_out).size as usize),
+                &mdcv_bytes
+            );
+
+            let clli_out = ffi::av_packet_side_data_get(
+                (*out_par).coded_side_data,
+                (*out_par).nb_coded_side_data,
+                ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL,
+            );
+            assert!(!clli_out.is_null());
+            assert_eq!(
+                std::slice::from_raw_parts((*clli_out).data, (*clli_out).size as usize),
+                &clli_bytes
+            );
+
+            ffi::avcodec_parameters_free(&mut in_par);
+            ffi::avcodec_parameters_free(&mut out_par);
+        }
     }
 }

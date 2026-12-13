@@ -118,4 +118,53 @@ func TestAdapterBuildSegmentRequestAudioBitrateScaling(t *testing.T) {
 			t.Fatalf("expected 0 audio bitrate for video-only WindowSpec, got %+v", videoOnlyReq.WindowSpec)
 		}
 	})
+
+	t.Run("WindowCMAF PreserveHDR distinguishes DoVi P8.1/P7 from DoVi P5", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			dvProfile    int
+			wantPreserve bool
+		}{
+			{"DoVi_P8", 8, true},
+			{"DoVi_P7", 7, true},
+			{"DoVi_P5", 5, false},
+		} {
+			req, err := adapter.BuildSegmentRequest(ctx, mediaplane.TranscodeRequest{
+				Mode:          mediaplane.TranscodeModeWindowCMAF,
+				Track:         "video",
+				AudioTrackIdx: -1,
+				GridMS:        4000,
+				Asset: mediaplane.AssetMeta{
+					AssetID: 99,
+					Video: &mediaplane.VideoTrackMeta{
+						Index:         0,
+						Codec:         "hevc",
+						BitDepth:      10,
+						Chroma:        "4:2:0",
+						ColorTransfer: "smpte2084",
+						DVProfile:     tc.dvProfile,
+					},
+				},
+				Spec: &mediaplane.TranscodeSpec{
+					VideoCodec:       "hevc",
+					TargetBitDepth:   10,
+					ToneMapSDR:       false,
+					SelectedAudioIdx: -1,
+					BurnSubtitleIdx:  -1,
+				},
+			})
+			if err != nil {
+				t.Fatalf("%s: BuildSegmentRequest: %v", tc.name, err)
+			}
+			if req.WindowSpec == nil {
+				t.Fatalf("%s: nil WindowSpec", tc.name)
+			}
+			if req.WindowSpec.DVProfile != tc.dvProfile {
+				t.Fatalf("%s: DVProfile = %d, want %d", tc.name, req.WindowSpec.DVProfile, tc.dvProfile)
+			}
+			if req.WindowSpec.PreserveHDR != tc.wantPreserve {
+				t.Fatalf("%s: PreserveHDR = %v, want %v", tc.name, req.WindowSpec.PreserveHDR, tc.wantPreserve)
+			}
+		}
+	})
 }

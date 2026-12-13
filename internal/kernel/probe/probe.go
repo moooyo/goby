@@ -49,6 +49,10 @@ type StreamFacts struct {
 	ColorSpace    string
 	ColorTransfer string
 	DVProfile     int
+	DVBLCompatID  int
+	DVELPresent   bool
+	HDR10Plus     bool
+	IsVFR         bool
 	Interlaced    bool
 	Channels      int
 	ChannelLayout string

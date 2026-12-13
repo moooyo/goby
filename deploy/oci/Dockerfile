@@ -3,9 +3,13 @@
 # Bundles embedded web/player (/) and web/admin (/admin/) SPAs via -tags embed_ui.
 # Multi-target runtime:
 #   - runtime-slim (default `runtime`): lean image without Mesa/LLVM GPU drivers (~300 MB smaller),
-#     ideal for Direct Play/Remux, remote goby-worker pools, or NVIDIA container runtime.
-#   - runtime-gpu: adds Mesa VA-API / Vulkan (libplacebo) drivers (+ optional ENABLE_INTEL_QSV=1 on amd64)
-#     for local AMD/Intel hardware transcoding and 4K HDR tone-mapping.
+#     including `libvulkan1` (~150 KB loader) so NVIDIA container runtime
+#     (`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility,graphics`) can load the host Vulkan ICD
+#     for `libplacebo` HDR/DoVi tone-mapping without installing Mesa/AMD drivers. Ideal for
+#     Direct Play/Remux, remote goby-worker pools, or NVIDIA hosts.
+#   - runtime-gpu: adds Mesa VA-API / Vulkan (`libplacebo`) drivers for local AMD/Intel hardware
+#     transcoding and 4K HDR tone-mapping. Pass `--build-arg ENABLE_INTEL_QSV=1` on amd64 to
+#     install `intel-media-va-driver`, `libvpl2`, and `libmfx-gen1.2` for Intel Quick Sync / Arc.
 
 FROM --platform=$BUILDPLATFORM node:22-alpine AS ui-player-builder
 WORKDIR /app
@@ -82,6 +86,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavfilter10 \
       libavutil59 \
       libswresample5 \
+      libvulkan1 \
       libharfbuzz-subset0 \
       libwoff1 \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/* \

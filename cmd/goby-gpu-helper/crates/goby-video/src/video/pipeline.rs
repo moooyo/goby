@@ -19,7 +19,7 @@ use super::encoder::{resolve_video_encoder_name, VideoEncPipe};
 use super::filters::{
     build_hdr_tonemap_cpu_filter_descr, can_run_vulkan_hdr, configure_filter_graph,
     has_bitmap_subtitle_burn, has_unsupported_filter_graph, is_dolby_vision_source,
-    should_preserve_hdr, should_tonemap_before_bitmap_burn,
+    is_hdr10_compat_dolby_vision, should_preserve_hdr, should_tonemap_before_bitmap_burn,
 };
 
 pub fn resolve_chunk_duration_ms(grid_ms: i64, chunk_ms: i64) -> i64 {
@@ -97,11 +97,15 @@ pub fn run_window_cmaf(
     }
     let preserve_hdr = should_preserve_hdr(job);
     let allow_vk_hdr = can_run_vulkan_hdr(job, hw);
-    if is_dolby_vision_source(&job.source_hdr) && !preserve_hdr && !allow_vk_hdr {
+    if is_dolby_vision_source(&job.source_hdr)
+        && !preserve_hdr
+        && !allow_vk_hdr
+        && !is_hdr10_compat_dolby_vision(job)
+    {
         return JobResult::error(
             "unsupported",
             false,
-            "dolby vision tone-mapping requires vulkan libplacebo filter",
+            "dolby vision profile 5 tone-mapping requires vulkan libplacebo filter",
         );
     }
     if (job.filter_backend.eq_ignore_ascii_case("vulkan") && !allow_vk_hdr)

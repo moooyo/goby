@@ -58,6 +58,7 @@ type FilterCap struct {
 	VulkanYadif             bool `json:"vulkan_yadif"`
 	VAAPIVulkanReverseHWMap bool `json:"vaapi_vulkan_reverse_hwmap"`
 	ScaleCUDA               bool `json:"scale_cuda"`
+	TonemapCUDA             bool `json:"tonemap_cuda,omitempty"`
 	ScaleQSV                bool `json:"scale_qsv"`
 }
 
@@ -79,6 +80,8 @@ type BackendRequest struct {
 	SourceBitDepth   int
 	SourceChroma     string
 	SourceHDR        string
+	DVProfile        int
+	DVBLCompatID     int
 	SourceInterlaced bool
 	PreserveHDR      bool
 	TargetCodec      string
@@ -199,7 +202,7 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 		srcDepth = 8
 	}
 	hdr := normalizeHDR(req.SourceHDR)
-	preserveHDR := shouldPreserveHDR(hdr, req.PreserveHDR, req.TargetCodec)
+	preserveHDR := shouldPreserveHDR(hdr, req.DVProfile, req.DVBLCompatID, req.PreserveHDR, req.TargetCodec)
 	dstDepth := req.TargetBitDepth
 	if preserveHDR {
 		dstDepth = 10
@@ -212,9 +215,10 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 	}
 	toneMapHDR := hdr != HDRNone && !preserveHDR
 
-	// Select decode backend. Dolby Vision requires software decode so RPU side
-	// data reaches libplacebo intact.
-	if hdr != HDRDolbyVision && m.SupportsDecode(req.SourceCodec, srcDepth, srcChroma) {
+	// Select decode backend. Dolby Vision tone-mapping requires software decode
+	// so RPU side-data reaches libplacebo intact; when PreserveHDR keeps the
+	// HDR10 base layer (Profile 7 / 8.1), hardware decode can be used directly.
+	if (hdr != HDRDolbyVision || preserveHDR) && m.SupportsDecode(req.SourceCodec, srcDepth, srcChroma) {
 		switch backend {
 		case BackendVAAPI:
 			sel.Decode = BackendVAAPI
@@ -246,7 +250,11 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 	// Select filter backend and VA-API zero-copy eligibility.
 	switch {
 	case toneMapHDR:
-		if m.Filters.VulkanLibplacebo && !req.SourceInterlaced {
+		if hdr != HDRDolbyVision &&
+			sel.Decode == BackendCUDA && sel.Encode == BackendNVENC &&
+			m.Filters.TonemapCUDA && !req.SourceInterlaced && !req.BurnSubtitle {
+			sel.Filter = BackendCUDA
+		} else if m.Filters.VulkanLibplacebo && !req.SourceInterlaced {
 			sel.Filter = BackendVulkan
 		} else {
 			sel.Filter = BackendSoftware
@@ -276,7 +284,7 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 			sel.ZeroCopyVAAPI = true
 		} else if sel.Decode == BackendCUDA && sel.Encode == BackendNVENC &&
 			!req.BurnSubtitle && m.Filters.ScaleCUDA && (dstDepth == 8 || dstDepth == 10) {
-			sel.Filter = BackendNVENC
+			sel.Filter = BackendCUDA
 		} else if sel.Decode == BackendQSV && sel.Encode == BackendQSV &&
 			!req.BurnSubtitle && m.Filters.ScaleQSV && (dstDepth == 8 || dstDepth == 10) {
 			sel.Filter = BackendQSV
@@ -360,12 +368,28 @@ func normalizeHDR(s string) string {
 	}
 }
 
-func shouldPreserveHDR(hdr string, preserve bool, targetCodec string) bool {
+// IsHDR10CompatibleDolbyVision reports whether a Dolby Vision stream carries an
+// HDR10-compatible base layer (Profile 7 or Profile 8.1) suitable for 10-bit
+// HDR10 preservation or standard PQ tone-mapping. Profile 5 (IPTPQc2) and
+// unknown Profile 0 always return false.
+func IsHDR10CompatibleDolbyVision(dvProfile, dvBLCompatID int) bool {
+	if dvProfile == 5 {
+		return false
+	}
+	return dvBLCompatID == 1 ||
+		dvProfile == 7 ||
+		(dvProfile == 8 && dvBLCompatID == 0)
+}
+
+func shouldPreserveHDR(hdr string, dvProfile, dvBLCompatID int, preserve bool, targetCodec string) bool {
 	if !preserve {
 		return false
 	}
 	if normalizeCodec(targetCodec) == "h264" {
 		return false
 	}
-	return hdr == HDR10 || hdr == HDRHLG
+	if hdr == HDR10 || hdr == HDRHLG {
+		return true
+	}
+	return hdr == HDRDolbyVision && IsHDR10CompatibleDolbyVision(dvProfile, dvBLCompatID)
 }

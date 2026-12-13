@@ -36,9 +36,47 @@ const (
 	CoalesceMaxGapBytes   int64 = 64 << 10  // 64 KiB
 	CoalesceMaxChunkBytes int64 = 256 << 10 // 256 KiB
 
+	// Remote/cached coalesced ReaderAt read batching thresholds.
+	RemoteCoalesceMaxGapBytes   int64 = 1 << 20 // 1 MiB
+	RemoteCoalesceMaxChunkBytes int64 = 4 << 20 // 4 MiB
+
 	// Checkpoint stride for O(log N) MP4 stts/ctts timestamp lookups.
 	MP4TimeCheckpointInterval uint32 = 1024
 )
+
+// CoalescePolicy tunes ReaderAt read batching thresholds for MP4 sample
+// extraction. Zero values default to CoalesceMaxGapBytes and CoalesceMaxChunkBytes.
+type CoalescePolicy struct {
+	MaxGapBytes   int64
+	MaxChunkBytes int64
+}
+
+// DefaultCoalescePolicy returns the baseline coalescing thresholds (64 KiB gap, 256 KiB chunk).
+func DefaultCoalescePolicy() CoalescePolicy {
+	return CoalescePolicy{
+		MaxGapBytes:   CoalesceMaxGapBytes,
+		MaxChunkBytes: CoalesceMaxChunkBytes,
+	}
+}
+
+// RemoteCoalescePolicy returns wider coalescing thresholds (1 MiB gap, 4 MiB chunk)
+// tailored for BlockReadAheadCache and remote object storage backends.
+func RemoteCoalescePolicy() CoalescePolicy {
+	return CoalescePolicy{
+		MaxGapBytes:   RemoteCoalesceMaxGapBytes,
+		MaxChunkBytes: RemoteCoalesceMaxChunkBytes,
+	}
+}
+
+func (p CoalescePolicy) normalized() CoalescePolicy {
+	if p.MaxGapBytes <= 0 {
+		p.MaxGapBytes = CoalesceMaxGapBytes
+	}
+	if p.MaxChunkBytes <= 0 {
+		p.MaxChunkBytes = CoalesceMaxChunkBytes
+	}
+	return p
+}
 
 // ErrUnsupported is the sentinel error matched by every ErrFallback via errors.Is.
 var (

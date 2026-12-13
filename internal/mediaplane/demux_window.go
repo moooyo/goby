@@ -375,8 +375,8 @@ func (s *Service) streamMKVRawWindow(
 		ra      io.ReaderAt
 		closeRA func()
 	)
-	if s.clusterCache != nil {
-		ra = s.clusterCache.newReaderAt(ctx, backend, asset)
+	if s.clusterCache != nil || s.blockCache != nil {
+		ra = s.newMKVReaderAt(ctx, backend, asset)
 		closeRA = func() {}
 	} else {
 		rac, _, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
@@ -456,9 +456,28 @@ func (s *Service) streamDemuxWindow(
 		return nil, 0, err
 	}
 
-	ra, _, err := backend.OpenReaderAt(ctx, asset.RelPath)
-	if err != nil {
-		return nil, 0, mapStorageError(err)
+	var (
+		ra      io.ReaderAt
+		closeRA func()
+		policy  = cmaf.DefaultCoalescePolicy()
+	)
+	isRemoteBackend := false
+	switch backend.(type) {
+	case *storage.S3Backend, *storage.WebDAVBackend:
+		isRemoteBackend = true
+	}
+	if isRemoteBackend && s.blockCache != nil {
+		bcra := s.blockCache.WrapReaderAt(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
+		ra = bcra
+		closeRA = func() { _ = bcra.Close() }
+		policy = cmaf.RemoteCoalescePolicy()
+	} else {
+		rac, _, openErr := backend.OpenReaderAt(ctx, asset.RelPath)
+		if openErr != nil {
+			return nil, 0, mapStorageError(openErr)
+		}
+		ra = rac
+		closeRA = func() { _ = rac.Close() }
 	}
 
 	pr, pw := io.Pipe()
@@ -473,7 +492,7 @@ func (s *Service) streamDemuxWindow(
 
 	go func() {
 		defer close(done)
-		defer func() { _ = ra.Close() }()
+		defer closeRA()
 
 		if _, wErr := pw.Write(initBytes); wErr != nil {
 			_ = pw.CloseWithError(wErr)
@@ -492,7 +511,7 @@ func (s *Service) streamDemuxWindow(
 			)
 			switch {
 			case includeVideo && audioPos >= 0:
-				vTr, vErr := cached.index.ReadVideoSegment(ra, seg)
+				vTr, vErr := cached.index.ReadVideoSegmentWithPolicy(ra, seg, policy)
 				if vErr != nil {
 					_ = pw.CloseWithError(vErr)
 					return
@@ -500,7 +519,7 @@ func (s *Service) streamDemuxWindow(
 				vTr.TrackID = 1
 				tracks := make([]cmaf.SegmentTrack, 0, 2)
 				tracks = append(tracks, vTr)
-				aTr, aErr := cached.index.ReadAudioSegment(ra, audioPos, seg)
+				aTr, aErr := cached.index.ReadAudioSegmentWithPolicy(ra, audioPos, seg, policy)
 				if aErr != nil {
 					// Tail segments whose video extends slightly past audio may return
 					// segment_empty; propagate all real storage/read/malformed errors
@@ -515,9 +534,9 @@ func (s *Service) streamDemuxWindow(
 				}
 				segBytes, segErr = cmaf.BuildMediaSegment(seq, tracks)
 			case includeVideo:
-				segBytes, segErr = cached.index.BuildVideoMediaSegment(ra, seq, seg)
+				segBytes, segErr = cached.index.BuildVideoMediaSegmentWithPolicy(ra, seq, seg, policy)
 			default:
-				segBytes, segErr = cached.index.BuildAudioMediaSegment(ra, audioPos, seq, seg)
+				segBytes, segErr = cached.index.BuildAudioMediaSegmentWithPolicy(ra, audioPos, seq, seg, policy)
 			}
 			if segErr != nil {
 				_ = pw.CloseWithError(segErr)

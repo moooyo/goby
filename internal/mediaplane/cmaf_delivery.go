@@ -267,12 +267,21 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		cacheHit = false
 		seq := uint32(physicalIdx + 1)
-		if cached.index.Container == "mkv" && s.clusterCache != nil {
-			ra := s.clusterCache.newReaderAt(computeCtx, backend, asset)
+		if cached.index.Container == "mkv" && (s.clusterCache != nil || s.blockCache != nil) {
+			ra := s.newMKVReaderAt(computeCtx, backend, asset)
 			if isVideo {
 				return cached.index.BuildVideoMediaSegment(ra, seq, segSpec)
 			}
 			return cached.index.BuildAudioMediaSegment(ra, audioPos, seq, segSpec)
+		}
+		if s.blockCache != nil {
+			bcra := s.blockCache.WrapLazyReaderAt(computeCtx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
+			defer func() { _ = bcra.Close() }()
+			policy := cmaf.RemoteCoalescePolicy()
+			if isVideo {
+				return cached.index.BuildVideoMediaSegmentWithPolicy(bcra, seq, segSpec, policy)
+			}
+			return cached.index.BuildAudioMediaSegmentWithPolicy(bcra, audioPos, seq, segSpec, policy)
 		}
 		ra, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
 		if openErr != nil {
@@ -286,6 +295,14 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 	})
 	if err != nil {
 		return err
+	}
+
+	// Trigger non-blocking background prefetch for seg N+1 when serving a cold
+	// segment so sequential video/audio playback hits warm aligned blocks.
+	if !cacheHit && s.blockCache != nil && physicalIdx+1 < len(cached.segments) {
+		if nextOff, nextLen, ok := cached.index.SegmentByteRange(cached.segments[physicalIdx+1]); ok {
+			s.blockCache.PrefetchRange(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath, nextOff, nextLen)
+		}
 	}
 
 	ct := contentTypeISOSegment
