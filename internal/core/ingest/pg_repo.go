@@ -1058,8 +1058,346 @@ func normalizeCatalogKind(kind string) string {
 }
 
 func normalizeProbeSource(src string) string {
-	if src == "ffprobe" {
-		return "ffprobe"
+	switch strings.ToLower(strings.TrimSpace(src)) {
+	case probe.SourceRust, "rust_probe":
+		return probe.SourceRust
+	case probe.SourceFailed:
+		return probe.SourceFailed
+	default:
+		return probe.SourcePending
 	}
-	return "native"
+}
+
+// AssetProbeRepository persists Phase 2 / on-demand Rust probe facts back onto
+// an existing media_assets row without clobbering newer rescans or external
+// sidecar subtitle streams.
+type AssetProbeRepository interface {
+	UpdateAssetProbeFacts(ctx context.Context, assetID int64, mediaRevision int32, facts probe.AssetFacts) (updated bool, itemIDs []int64, err error)
+	MarkAssetProbeFailed(ctx context.Context, assetID int64, mediaRevision int32) (bool, error)
+}
+
+var _ AssetProbeRepository = (*PGRepository)(nil)
+
+type preservedExternalStream struct {
+	kind      string
+	codec     string
+	language  string
+	title     string
+	isDefault bool
+	isForced  bool
+	blobKey   string
+}
+
+// UpdateAssetProbeFacts atomically persists Rust probe metadata onto media_assets,
+// replaces embedded media_streams while preserving and re-indexing external
+// sidecar streams, backfills unprobed playable_segments windows (including
+// multi-episode chapter splits), and replaces container chapter markers.
+func (r *PGRepository) UpdateAssetProbeFacts(
+	ctx context.Context,
+	assetID int64,
+	mediaRevision int32,
+	facts probe.AssetFacts,
+) (bool, []int64, error) {
+	if r == nil || r.pool == nil || assetID <= 0 {
+		return false, nil, nil
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return false, nil, fmt.Errorf("ingest: begin probe update tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	probeSource := normalizeProbeSource(facts.ProbeSource)
+	if probeSource == probe.SourcePending {
+		probeSource = probe.SourceRust
+	}
+	durationMS := max(facts.DurationMS, int64(0))
+	bitrateBPS := max(facts.BitrateBPS, int64(0))
+	container := strings.TrimSpace(facts.Container)
+
+	var tagRows int64
+	if mediaRevision > 0 {
+		tag, execErr := tx.Exec(ctx, `
+			UPDATE media_assets
+			SET container    = COALESCE(NULLIF($2, ''), container),
+			    duration_ms  = $3,
+			    bitrate_bps  = $4,
+			    probe_source = $5,
+			    updated_at   = now()
+			WHERE id = $1 AND media_revision = $6 AND status = 'active'`,
+			assetID, container, durationMS, bitrateBPS, probeSource, mediaRevision,
+		)
+		if execErr != nil {
+			return false, nil, fmt.Errorf("ingest: update media_assets probe facts: %w", execErr)
+		}
+		tagRows = tag.RowsAffected()
+	} else {
+		tag, execErr := tx.Exec(ctx, `
+			UPDATE media_assets
+			SET container    = COALESCE(NULLIF($2, ''), container),
+			    duration_ms  = $3,
+			    bitrate_bps  = $4,
+			    probe_source = $5,
+			    updated_at   = now()
+			WHERE id = $1 AND status = 'active'`,
+			assetID, container, durationMS, bitrateBPS, probeSource,
+		)
+		if execErr != nil {
+			return false, nil, fmt.Errorf("ingest: update media_assets probe facts: %w", execErr)
+		}
+		tagRows = tag.RowsAffected()
+	}
+	if tagRows == 0 {
+		return false, nil, nil
+	}
+
+	// Preserve any external sidecar subtitle rows before replacing embedded streams
+	// so stream_index never collides with Phase 1 external rows numbered from 0.
+	extRows, err := tx.Query(ctx, `
+		SELECT kind, codec, language, title, is_default, is_forced, blob_key
+		FROM media_streams
+		WHERE asset_id = $1 AND is_external = TRUE
+		ORDER BY stream_index ASC`,
+		assetID,
+	)
+	if err != nil {
+		return false, nil, fmt.Errorf("ingest: load external streams for asset %d: %w", assetID, err)
+	}
+	var externalStreams []preservedExternalStream
+	for extRows.Next() {
+		var es preservedExternalStream
+		if err := extRows.Scan(&es.kind, &es.codec, &es.language, &es.title, &es.isDefault, &es.isForced, &es.blobKey); err != nil {
+			extRows.Close()
+			return false, nil, fmt.Errorf("ingest: scan external stream: %w", err)
+		}
+		externalStreams = append(externalStreams, es)
+	}
+	if err := extRows.Err(); err != nil {
+		extRows.Close()
+		return false, nil, err
+	}
+	extRows.Close()
+
+	if _, err := tx.Exec(ctx, `DELETE FROM media_streams WHERE asset_id = $1`, assetID); err != nil {
+		return false, nil, fmt.Errorf("ingest: clear media_streams for asset %d: %w", assetID, err)
+	}
+
+	if len(facts.Streams) > 0 || len(externalStreams) > 0 {
+		const insertStreamSQL = `
+			INSERT INTO media_streams (
+				asset_id, stream_index, kind, codec, profile, bit_depth, chroma,
+				width, height, is_interlaced, color_space, color_transfer, dv_profile,
+				channels, channel_layout, sample_rate, language, title,
+				is_default, is_forced, is_external, blob_key
+			) VALUES (
+				$1, $2, $3, $4, $5, $6, $7,
+				$8, $9, $10, $11, $12, $13,
+				$14, $15, $16, $17, $18,
+				$19, $20, $21, $22
+			)
+			ON CONFLICT (asset_id, stream_index) DO UPDATE SET
+				kind           = EXCLUDED.kind,
+				codec          = EXCLUDED.codec,
+				profile        = EXCLUDED.profile,
+				bit_depth      = EXCLUDED.bit_depth,
+				chroma         = EXCLUDED.chroma,
+				width          = EXCLUDED.width,
+				height         = EXCLUDED.height,
+				is_interlaced  = EXCLUDED.is_interlaced,
+				color_space    = EXCLUDED.color_space,
+				color_transfer = EXCLUDED.color_transfer,
+				dv_profile     = EXCLUDED.dv_profile,
+				channels       = EXCLUDED.channels,
+				channel_layout = EXCLUDED.channel_layout,
+				sample_rate    = EXCLUDED.sample_rate,
+				language       = EXCLUDED.language,
+				title          = EXCLUDED.title,
+				is_default     = EXCLUDED.is_default,
+				is_forced      = EXCLUDED.is_forced,
+				is_external    = EXCLUDED.is_external,
+				blob_key       = EXCLUDED.blob_key`
+
+		pgBatch := &pgx.Batch{}
+		maxIdx := -1
+		for i, st := range facts.Streams {
+			if st.Kind != probe.KindVideo && st.Kind != probe.KindAudio && st.Kind != probe.KindSubtitle {
+				continue
+			}
+			idx := st.Index
+			if idx < 0 {
+				idx = i
+			}
+			if idx > maxIdx {
+				maxIdx = idx
+			}
+			codec := st.Codec
+			if codec == "" {
+				codec = "unknown"
+			}
+			pgBatch.Queue(insertStreamSQL,
+				assetID, idx, st.Kind, codec, st.Profile, int16(st.BitDepth), st.Chroma,
+				st.Width, st.Height, st.Interlaced, st.ColorSpace, st.ColorTransfer, int16(st.DVProfile),
+				int16(st.Channels), st.ChannelLayout, st.SampleRate, st.Language, st.Title,
+				st.IsDefault, st.IsForced, false, "",
+			)
+		}
+		nextExtIdx := maxIdx + 1
+		for _, es := range externalStreams {
+			pgBatch.Queue(insertStreamSQL,
+				assetID, nextExtIdx, es.kind, es.codec, "", int16(0), "",
+				0, 0, false, "", "", int16(0),
+				int16(0), "", 0, es.language, es.title,
+				es.isDefault, es.isForced, true, es.blobKey,
+			)
+			nextExtIdx++
+		}
+		br := tx.SendBatch(ctx, pgBatch)
+		for i := 0; i < pgBatch.Len(); i++ {
+			if _, err := br.Exec(); err != nil {
+				_ = br.Close()
+				return false, nil, fmt.Errorf("ingest: insert probed streams for asset %d: %w", assetID, err)
+			}
+		}
+		if err := br.Close(); err != nil {
+			return false, nil, fmt.Errorf("ingest: close probed streams batch: %w", err)
+		}
+	}
+
+	// Backfill playable_segments windows that were created with end_ms = 0 in Phase 1.
+	if durationMS > 0 {
+		type segRow struct {
+			versionID int64
+			partIndex int
+		}
+		segRows, err := tx.Query(ctx, `
+			SELECT version_id, part_index
+			FROM playable_segments
+			WHERE asset_id = $1 AND start_ms = 0 AND end_ms = 0
+			ORDER BY version_id ASC, part_index ASC`,
+			assetID,
+		)
+		if err != nil {
+			return false, nil, fmt.Errorf("ingest: load unprobed playable_segments: %w", err)
+		}
+		var segs []segRow
+		for segRows.Next() {
+			var sr segRow
+			if err := segRows.Scan(&sr.versionID, &sr.partIndex); err != nil {
+				segRows.Close()
+				return false, nil, err
+			}
+			segs = append(segs, sr)
+		}
+		if err := segRows.Err(); err != nil {
+			segRows.Close()
+			return false, nil, err
+		}
+		segRows.Close()
+
+		if len(segs) == 1 {
+			if _, err := tx.Exec(ctx, `
+				UPDATE playable_segments
+				SET end_ms = $3
+				WHERE version_id = $1 AND part_index = $2 AND asset_id = $4`,
+				segs[0].versionID, segs[0].partIndex, durationMS, assetID,
+			); err != nil {
+				return false, nil, fmt.Errorf("ingest: update playable_segments duration: %w", err)
+			}
+		} else if len(segs) > 1 {
+			slices := ComputeMultiEpisodeSlices(durationMS, facts.Chapters, len(segs))
+			for i, sr := range segs {
+				if _, err := tx.Exec(ctx, `
+					UPDATE playable_segments
+					SET start_ms = $3, end_ms = $4
+					WHERE version_id = $1 AND part_index = $2 AND asset_id = $5`,
+					sr.versionID, sr.partIndex, slices[i].StartMS, slices[i].EndMS, assetID,
+				); err != nil {
+					return false, nil, fmt.Errorf("ingest: update multi-episode playable_segments: %w", err)
+				}
+			}
+		}
+	}
+
+	// Persist container chapters when probed.
+	if len(facts.Chapters) > 0 {
+		if err := r.replaceContainerMarkers(ctx, tx, assetID, ScannedAsset{Facts: facts}); err != nil {
+			return false, nil, fmt.Errorf("ingest: replace probed chapters for asset %d: %w", assetID, err)
+		}
+	}
+
+	// Collect affected catalog_item IDs for DetailCache invalidation.
+	idRows, err := tx.Query(ctx, `
+		SELECT DISTINCT item_id FROM (
+			SELECT mv.item_id
+			FROM media_assets ma
+			JOIN media_versions mv ON mv.id = ma.version_id
+			WHERE ma.id = $1
+			UNION
+			SELECT mv.item_id
+			FROM playable_segments ps
+			JOIN media_versions mv ON mv.id = ps.version_id
+			WHERE ps.asset_id = $1
+		) affected
+		WHERE item_id > 0`,
+		assetID,
+	)
+	if err != nil {
+		return false, nil, fmt.Errorf("ingest: query affected items for asset %d: %w", assetID, err)
+	}
+	var itemIDs []int64
+	for idRows.Next() {
+		var id int64
+		if err := idRows.Scan(&id); err != nil {
+			idRows.Close()
+			return false, nil, err
+		}
+		itemIDs = append(itemIDs, id)
+	}
+	if err := idRows.Err(); err != nil {
+		idRows.Close()
+		return false, nil, err
+	}
+	idRows.Close()
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, nil, fmt.Errorf("ingest: commit probe update tx: %w", err)
+	}
+	return true, itemIDs, nil
+}
+
+// MarkAssetProbeFailed marks an active media asset as probe_source='failed'
+// after a deterministic probe error so on-demand playback does not repeatedly
+// re-probe corrupt files.
+func (r *PGRepository) MarkAssetProbeFailed(ctx context.Context, assetID int64, mediaRevision int32) (bool, error) {
+	if r == nil || r.pool == nil || assetID <= 0 {
+		return false, nil
+	}
+	var (
+		tagRows int64
+		err     error
+	)
+	if mediaRevision > 0 {
+		tag, execErr := r.pool.Exec(ctx, `
+			UPDATE media_assets
+			SET probe_source = 'failed', updated_at = now()
+			WHERE id = $1 AND media_revision = $2 AND probe_source = 'pending' AND status = 'active'`,
+			assetID, mediaRevision,
+		)
+		err = execErr
+		tagRows = tag.RowsAffected()
+	} else {
+		tag, execErr := r.pool.Exec(ctx, `
+			UPDATE media_assets
+			SET probe_source = 'failed', updated_at = now()
+			WHERE id = $1 AND probe_source = 'pending' AND status = 'active'`,
+			assetID,
+		)
+		err = execErr
+		tagRows = tag.RowsAffected()
+	}
+	if err != nil {
+		return false, fmt.Errorf("ingest: mark asset %d probe failed: %w", assetID, err)
+	}
+	return tagRows > 0, nil
 }

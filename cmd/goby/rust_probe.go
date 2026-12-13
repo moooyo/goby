@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	probeSourceRust       = "rust_probe"
+	probeSourceRust       = probe.SourceRust
 	defaultRustProbeLimit = 30 * time.Second
 	maxRustProbePipeBytes = 16 << 20
 )
@@ -72,29 +72,23 @@ type rustProbeResult struct {
 }
 
 // rustMediaProber executes zero-fork libavformat media probing on a resident
-// background gpupool.Pool via SCM_RIGHTS file descriptor passing, transparently
-// delegating to an optional fallback prober (e.g. ffprobeFallbackProber) when
-// the pool is disabled or declines a job with gpupool.ErrFallbackRequired.
+// background gpupool.Pool via SCM_RIGHTS file descriptor passing, optionally
+// delegating to a test fallback prober when the pool is disabled or declines a
+// job with gpupool.ErrFallbackRequired.
 type rustMediaProber struct {
 	pool     *gpupool.Pool
-	fallback ingest.FallbackProber
+	fallback ingest.Prober
 	timeout  time.Duration
 }
 
-var _ ingest.FallbackProber = (*rustMediaProber)(nil)
+var _ ingest.Prober = (*rustMediaProber)(nil)
 
-func newRustMediaProber(pool *gpupool.Pool, fallback ingest.FallbackProber) *rustMediaProber {
+func newRustMediaProber(pool *gpupool.Pool, fallback ingest.Prober) *rustMediaProber {
 	return &rustMediaProber{
 		pool:     pool,
 		fallback: fallback,
 		timeout:  defaultRustProbeLimit,
 	}
-}
-
-// ProbeFallback implements ingest.FallbackProber so rustMediaProber can be
-// wired directly into ingest.Scanner as a zero-fork replacement for ffprobe.
-func (p *rustMediaProber) ProbeFallback(ctx context.Context, backend storage.Backend, relPath string) (probe.AssetFacts, error) {
-	return p.Probe(ctx, backend, relPath)
 }
 
 // Probe extracts container, elementary stream, and chapter facts for relPath
@@ -171,7 +165,7 @@ func (p *rustMediaProber) delegateFallback(
 	origErr error,
 ) (probe.AssetFacts, error) {
 	if p != nil && p.fallback != nil {
-		return p.fallback.ProbeFallback(ctx, backend, relPath)
+		return p.fallback.Probe(ctx, backend, relPath)
 	}
 	return probe.AssetFacts{}, origErr
 }

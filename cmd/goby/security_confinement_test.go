@@ -173,8 +173,8 @@ func TestResolvePOSIXInputPathConfinement(t *testing.T) {
 
 	// rustMediaProber must reject escaping symlinks before opening or sending fds to the helper.
 	prober := newRustMediaProber(nil, nil)
-	if _, err := prober.ProbeFallback(context.Background(), posix, "escape.mkv"); !errors.Is(err, storage.ErrOutsideRoot) {
-		t.Fatalf("ProbeFallback(escape.mkv) err = %v, want ErrOutsideRoot", err)
+	if _, err := prober.Probe(context.Background(), posix, "escape.mkv"); !errors.Is(err, storage.ErrOutsideRoot) {
+		t.Fatalf("Probe(escape.mkv) err = %v, want ErrOutsideRoot", err)
 	}
 }
 

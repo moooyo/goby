@@ -627,7 +627,12 @@ pub fn run_probe(
 
     let mut input = match AvFormatInput::open(&dummy_job, in_file, cancel) {
         Ok(v) => v,
-        Err(job_res) => return (job_res, None),
+        Err(mut job_res) => {
+            if job_res.code == "input_open_failed" || job_res.code == "probe_failed" {
+                job_res.fallback_ok = false;
+            }
+            return (job_res, None);
+        }
     };
 
     let fmt = input.as_mut_ptr();

@@ -120,10 +120,10 @@ type SidecarDigestRepository interface {
 	UpdateSidecarDigests(ctx context.Context, libraryID int64, updates []SidecarDigestUpdate) error
 }
 
-// FallbackProber is invoked only when the pure-Go kernel/probe returns ok=false
-// (e.g., exotic containers, HDR/Dolby Vision streams, or fragmented MP4).
-type FallbackProber interface {
-	ProbeFallback(ctx context.Context, backend storage.Backend, relPath string) (probe.AssetFacts, error)
+// Prober extracts authoritative technical container, stream, and chapter facts
+// for a media file via the resident Rust libavformat engine.
+type Prober interface {
+	Probe(ctx context.Context, backend storage.Backend, relPath string) (probe.AssetFacts, error)
 }
 
 // ScanStats summarizes one library scan pass.
@@ -131,8 +131,8 @@ type ScanStats struct {
 	LibraryID        int64
 	FilesVisited     int
 	UnchangedSkipped int
-	ProbedNative     int
-	ProbedFallback   int
+	Probed           int
+	PendingProbe     int
 	Upserted         int
 	Relocated        int
 	MarkedMissing    int
@@ -194,6 +194,9 @@ type ScannerConfig struct {
 	Workers      int
 	BatchSize    int
 	WalkPageSize int
+	// SyncProbe forces inline Prober execution during Phase 1 scan instead of
+	// deferring container probing to Phase 2 background jobs + on-demand playback.
+	SyncProbe bool
 }
 
 // LibraryTarget describes one library root to scan read-only.
@@ -204,15 +207,15 @@ type LibraryTarget struct {
 	Backend   storage.Backend
 }
 
-// Scanner executes Stage 1 fast read-only scans (RFC v1.2 Section 4.1):
-// paginated walk, O(1) unchanged skip, pure-Go probing with bounded workers,
-// batched MVCC upserts, non-destructive missing marking, async job enqueueing,
-// and catalog delta publication.
+// Scanner executes Phase 1 fast read-only library scans: paginated walk, O(1)
+// unchanged skip, fast partial fingerprinting, batched MVCC upserts with
+// probe_source='pending', non-destructive missing marking, async Phase 2
+// probe/index/metadata job enqueueing, and catalog delta publication.
 type Scanner struct {
 	repo     Repository
 	queue    jobs.Queue
 	eventBus bus.Bus
-	fallback FallbackProber
+	prober   Prober
 	cfg      ScannerConfig
 }
 
@@ -221,7 +224,7 @@ func NewScanner(
 	repo Repository,
 	queue jobs.Queue,
 	eventBus bus.Bus,
-	fallback FallbackProber,
+	prober Prober,
 	cfg ScannerConfig,
 ) *Scanner {
 	if cfg.Workers <= 0 {
@@ -237,7 +240,7 @@ func NewScanner(
 		repo:     repo,
 		queue:    queue,
 		eventBus: eventBus,
-		fallback: fallback,
+		prober:   prober,
 		cfg:      cfg,
 	}
 }
@@ -280,8 +283,8 @@ type probeTask struct {
 
 type probeResult struct {
 	asset        ScannedAsset
-	probedNative bool
-	probedFallbk bool
+	probed       bool
+	pendingProbe bool
 	err          error
 }
 
@@ -1226,11 +1229,11 @@ func (s *Scanner) probeAndUpsert(
 			stats.Errors++
 			continue
 		}
-		if res.probedNative {
-			stats.ProbedNative++
+		if res.probed {
+			stats.Probed++
 		}
-		if res.probedFallbk {
-			stats.ProbedFallback++
+		if res.pendingProbe {
+			stats.PendingProbe++
 		}
 		batch = append(batch, res.asset)
 
@@ -1262,43 +1265,44 @@ func (s *Scanner) probeAndUpsert(
 func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probeTask) probeResult {
 	parsed := ParsePath(target.Kind, task.relPath)
 
-	readerAt, size, err := target.Backend.OpenReaderAt(ctx, task.relPath)
-	if err != nil {
-		return probeResult{err: fmt.Errorf("ingest: open %s: %w", task.relPath, err)}
-	}
-	facts, ok := probe.Probe(readerAt, size)
 	fingerprint := task.fingerprint
-	var fpErr error
 	if fingerprint == "" {
+		readerAt, size, err := target.Backend.OpenReaderAt(ctx, task.relPath)
+		if err != nil {
+			return probeResult{err: fmt.Errorf("ingest: open %s: %w", task.relPath, err)}
+		}
+		var fpErr error
 		fingerprint, fpErr = ComputeFingerprint(readerAt, size)
-	}
-	_ = readerAt.Close()
-	if fpErr != nil {
-		return probeResult{err: fmt.Errorf("ingest: fingerprint %s: %w", task.relPath, fpErr)}
+		_ = readerAt.Close()
+		if fpErr != nil {
+			return probeResult{err: fmt.Errorf("ingest: fingerprint %s: %w", task.relPath, fpErr)}
+		}
 	}
 
-	probedNative := false
-	probedFallback := false
-	if ok {
-		probedNative = true
+	var (
+		facts        probe.AssetFacts
+		probed       bool
+		pendingProbe bool
+	)
+	if s.cfg.SyncProbe && s.prober != nil {
+		pFacts, pErr := s.prober.Probe(ctx, target.Backend, task.relPath)
+		if pErr != nil {
+			return probeResult{err: fmt.Errorf("ingest: probe %s: %w", task.relPath, pErr)}
+		}
+		facts = pFacts
+		if facts.Container == "" {
+			facts.Container = ContainerHint(task.relPath)
+		}
 		if facts.ProbeSource == "" {
-			facts.ProbeSource = probe.SourceNative
+			facts.ProbeSource = probe.SourceRust
 		}
-	} else if s.fallback != nil {
-		fbFacts, fbErr := s.fallback.ProbeFallback(ctx, target.Backend, task.relPath)
-		if fbErr != nil {
-			return probeResult{err: fmt.Errorf("ingest: fallback probe %s: %w", task.relPath, fbErr)}
-		}
-		facts = fbFacts
-		if facts.ProbeSource == "" {
-			facts.ProbeSource = "ffprobe"
-		}
-		probedFallback = true
+		probed = true
 	} else {
 		facts = probe.AssetFacts{
 			Container:   ContainerHint(task.relPath),
-			ProbeSource: probe.SourceNative,
+			ProbeSource: probe.SourcePending,
 		}
+		pendingProbe = true
 	}
 
 	return probeResult{
@@ -1316,8 +1320,8 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 			SidecarDigest:    task.sidecarDigest,
 			MediaRevision:    task.nextRevision,
 		},
-		probedNative: probedNative,
-		probedFallbk: probedFallback,
+		probed:       probed,
+		pendingProbe: pendingProbe,
 	}
 }
 
@@ -1492,8 +1496,10 @@ func (s *Scanner) upsertBatchAndBuildJobs(
 			})
 		}
 
-		// Enqueue precomputed CMAF container index build once per physical asset for indexable containers.
-		if isCMAFIndexableContainer(asset.Facts.Container, asset.RelPath) {
+		// Enqueue Phase 2 Rust media probe + precomputed CMAF container index build
+		// once per physical asset (all pending assets get probed; indexable containers
+		// additionally build goby.idx.v2).
+		if asset.Facts.ProbeSource == probe.SourcePending || isCMAFIndexableContainer(asset.Facts.Container, asset.RelPath) {
 			idxKey := fmt.Sprintf("lib:%d:asset:%s:rev:%d", libraryID, asset.RelPath, rev)
 			if primaryRec.AssetID > 0 {
 				idxKey = "asset:" + strconv.FormatInt(primaryRec.AssetID, 10)

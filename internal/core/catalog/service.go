@@ -99,6 +99,47 @@ type Service struct {
 
 	detailFlightMu sync.Mutex
 	detailInflight map[int64]*detailLoadCall
+
+	probeHookMu    sync.RWMutex
+	onDemandProber func(ctx context.Context, detail *ItemDetail) bool
+}
+
+// SetOnDemandProber registers an optional callback invoked by GetDetailStatic
+// when an RBAC-authorized item contains active assets with probe_source='pending'.
+// Returning true signals that probe facts were persisted so GetDetailStatic
+// invalidates DetailCache and reloads the freshly probed ItemDetail once.
+func (s *Service) SetOnDemandProber(fn func(ctx context.Context, detail *ItemDetail) bool) {
+	if s == nil {
+		return
+	}
+	s.probeHookMu.Lock()
+	s.onDemandProber = fn
+	s.probeHookMu.Unlock()
+}
+
+func (s *Service) getOnDemandProber() func(ctx context.Context, detail *ItemDetail) bool {
+	if s == nil {
+		return nil
+	}
+	s.probeHookMu.RLock()
+	fn := s.onDemandProber
+	s.probeHookMu.RUnlock()
+	return fn
+}
+
+func hasPendingProbeAsset(detail *ItemDetail) bool {
+	if detail == nil {
+		return false
+	}
+	for i := range detail.Versions {
+		for j := range detail.Versions[i].Assets {
+			a := &detail.Versions[i].Assets[j]
+			if a.Status == "active" && a.ProbeSource == "pending" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // SetEventBus attaches a cluster event bus so transactional mutations (such as
@@ -1442,6 +1483,15 @@ func (s *Service) GetDetailStatic(ctx context.Context, access UserAccess, itemID
 
 	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
 		return nil, ErrForbidden
+	}
+
+	if hasPendingProbeAsset(detail) {
+		if prober := s.getOnDemandProber(); prober != nil && prober(ctx, detail) {
+			s.InvalidateDetail(itemID)
+			if reloaded, rerr := s.loadDetailSingleflight(ctx, itemID); rerr == nil && reloaded != nil {
+				detail = reloaded
+			}
+		}
 	}
 	return detail, nil
 }

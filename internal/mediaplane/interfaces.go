@@ -48,6 +48,7 @@ type AssetMeta struct {
 	Container     string
 	DurationMS    int64
 	MediaRevision int32
+	ProbeSource   string
 	IndexBlobKey  string
 	IndexVersion  int16
 	ContentType   string

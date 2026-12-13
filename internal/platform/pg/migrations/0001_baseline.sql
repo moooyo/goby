@@ -253,7 +253,7 @@ CREATE TABLE IF NOT EXISTS media_assets (
     index_version  SMALLINT NOT NULL DEFAULT 0,
     media_revision INTEGER NOT NULL DEFAULT 1,
     status         TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'missing')),
-    probe_source   TEXT NOT NULL DEFAULT 'native' CHECK (probe_source IN ('native', 'ffprobe')),
+    probe_source   TEXT NOT NULL DEFAULT 'pending' CHECK (probe_source IN ('pending', 'rust', 'failed')),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (library_id, rel_path)
 );

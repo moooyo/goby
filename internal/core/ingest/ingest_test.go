@@ -347,14 +347,14 @@ func (r *memoryRepo) RelocateAssets(_ context.Context, libraryID int64, moves []
 	return records, nil
 }
 
-// --- Spy FallbackProber ---
+// --- Spy Prober ---
 
-type spyFallbackProber struct {
+type spyProber struct {
 	calls atomic.Int64
 	facts probe.AssetFacts
 }
 
-func (s *spyFallbackProber) ProbeFallback(_ context.Context, _ storage.Backend, _ string) (probe.AssetFacts, error) {
+func (s *spyProber) Probe(_ context.Context, _ storage.Backend, _ string) (probe.AssetFacts, error) {
 	s.calls.Add(1)
 	return s.facts, nil
 }
@@ -771,7 +771,7 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	queue := jobs.NewMemoryQueue()
 	eventBus := bus.NewMemoryBus("test-node")
 	defer func() { _ = eventBus.Close() }()
-	fallback := &spyFallbackProber{}
+	prober := &spyProber{}
 
 	// Subscribe to bus.TopicCatalogDelta to verify delta notifications.
 	var deltaMu sync.Mutex
@@ -814,12 +814,12 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	mustPut(tvBackend, "Andor/Season 1/Andor - S01E01 - Kassa.mkv", ep1Bytes, t0)
 	mustPut(tvBackend, "Andor/Season 1/Andor - S01E02 - That Would Be Me.mp4", ep2Bytes, t0)
 
-	scanner := NewScanner(repo, queue, eventBus, fallback, ScannerConfig{
+	scanner := NewScanner(repo, queue, eventBus, prober, ScannerConfig{
 		Workers:   4,
 		BatchSize: 64,
 	})
 
-	// --- 1. Cold scan (concurrent across both libraries) ---
+	// --- 1. Cold scan (Phase 1 fast scan, concurrent across both libraries) ---
 	coldStats, err := scanner.ScanLibraries(ctx, []LibraryTarget{
 		{LibraryID: 1, Kind: LibraryKindMovie, Backend: movieBackend},
 		{LibraryID: 2, Kind: LibraryKindTV, Backend: tvBackend},
@@ -831,14 +831,14 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	movieCold := coldStats[0]
 	tvCold := coldStats[1]
 
-	if movieCold.FilesVisited != 6 || movieCold.UnchangedSkipped != 0 || movieCold.ProbedNative != 4 || movieCold.ProbedFallback != 0 || movieCold.Upserted != 4 || movieCold.MarkedMissing != 0 {
+	if movieCold.FilesVisited != 6 || movieCold.UnchangedSkipped != 0 || movieCold.Probed != 0 || movieCold.PendingProbe != 4 || movieCold.Upserted != 4 || movieCold.MarkedMissing != 0 {
 		t.Fatalf("unexpected movie cold stats: %+v", movieCold)
 	}
-	if tvCold.FilesVisited != 2 || tvCold.UnchangedSkipped != 0 || tvCold.ProbedNative != 2 || tvCold.ProbedFallback != 0 || tvCold.Upserted != 2 || tvCold.MarkedMissing != 0 {
+	if tvCold.FilesVisited != 2 || tvCold.UnchangedSkipped != 0 || tvCold.Probed != 0 || tvCold.PendingProbe != 2 || tvCold.Upserted != 2 || tvCold.MarkedMissing != 0 {
 		t.Fatalf("unexpected tv cold stats: %+v", tvCold)
 	}
-	if fallback.calls.Load() != 0 {
-		t.Fatalf("expected 0 fallback probe invocations, got %d", fallback.calls.Load())
+	if prober.calls.Load() != 0 {
+		t.Fatalf("expected 0 synchronous probe invocations in Phase 1 fast scan, got %d", prober.calls.Load())
 	}
 
 	// Verify multi-version movie grouping: Dune (2024) has 1 catalog_item and 2 media_versions (4K & 1080p).
@@ -860,13 +860,13 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 		t.Fatalf("Matrix (1999) media_versions = %d, want 1", len(repo.versionsByItem[matrixItem.ID]))
 	}
 
-	// Verify sidecar subtitle attached to Dune 4K MKV.
+	// Verify sidecar subtitle attached to Dune 4K MKV and pending probe state.
 	dune4kAsset := repo.assetsByLibPath["1:Dune (2024)/Dune (2024) - 4K.mkv"]
 	if dune4kAsset == nil || len(dune4kAsset.SidecarSubtitles) != 1 || dune4kAsset.SidecarSubtitles[0] != "Dune (2024)/Dune (2024) - 4K.en.srt" {
 		t.Fatalf("unexpected Dune 4K sidecar subtitles: %+v", dune4kAsset)
 	}
-	if dune4kAsset.DurationMS != 155_000 {
-		t.Fatalf("Dune 4K DurationMS = %d, want 155000", dune4kAsset.DurationMS)
+	if dune4kAsset.ProbeSource != probe.SourcePending {
+		t.Fatalf("Dune 4K ProbeSource = %q, want %q", dune4kAsset.ProbeSource, probe.SourcePending)
 	}
 
 	// Verify TV hierarchy: Series -> Season 1 -> S01E01 & S01E02.
@@ -881,15 +881,15 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 		t.Fatalf("unexpected ep2 ordering: %+v", ord)
 	}
 
-	// Verify async jobs enqueued:
+	// Verify async jobs enqueued in Phase 1:
 	// MetadataImport: Dune (1, deduped across 2 versions), Matrix (1, deduped across 2 parts),
 	//                 Andor Series (1), Andor Season 1 (1), Andor E1 (1), Andor E2 (1) = 6
-	// SubtitleExtract: Dune 4K (embedded ASS + sidecar SRT), Andor E1 (embedded ASS), Andor E2 (embedded tx3g) = 3
-	// BuildMediaIndex: 4 movie assets + 2 TV episode assets (all MKV/MP4) = 6
-	// Total = 15 jobs.
+	// SubtitleExtract: Dune 4K (sidecar SRT; embedded subtitles are enqueued after Phase 2 Rust probe) = 1
+	// BuildMediaIndex (Phase 2 Rust probe + CMAF index): 4 movie assets + 2 TV episode assets = 6
+	// Total = 13 jobs.
 	totalColdJobs := movieCold.JobsEnqueued + tvCold.JobsEnqueued
-	if totalColdJobs != 15 {
-		t.Fatalf("total cold JobsEnqueued = %d, want 15 (movie=%d tv=%d)", totalColdJobs, movieCold.JobsEnqueued, tvCold.JobsEnqueued)
+	if totalColdJobs != 13 {
+		t.Fatalf("total cold JobsEnqueued = %d, want 13 (movie=%d tv=%d)", totalColdJobs, movieCold.JobsEnqueued, tvCold.JobsEnqueued)
 	}
 
 	var metaJobs, subJobs, idxJobs int
@@ -917,8 +917,8 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 		}
 		_ = queue.Complete(ctx, j.ID, "test-worker")
 	}
-	if metaJobs != 6 || subJobs != 3 || idxJobs != 6 {
-		t.Fatalf("claimed jobs: metadata_import=%d subtitle_extract=%d build_media_index=%d, want 6, 3, and 6", metaJobs, subJobs, idxJobs)
+	if metaJobs != 6 || subJobs != 1 || idxJobs != 6 {
+		t.Fatalf("claimed jobs: metadata_import=%d subtitle_extract=%d build_media_index=%d, want 6, 1, and 6", metaJobs, subJobs, idxJobs)
 	}
 
 	// Verify TopicCatalogDelta published for both libraries.
@@ -939,7 +939,7 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("warm ScanLibrary failed: %v", err)
 	}
-	if warmStats.FilesVisited != 6 || warmStats.UnchangedSkipped != 4 || warmStats.ProbedNative != 0 || warmStats.ProbedFallback != 0 || warmStats.Upserted != 0 || warmStats.MarkedMissing != 0 || warmStats.JobsEnqueued != 0 {
+	if warmStats.FilesVisited != 6 || warmStats.UnchangedSkipped != 4 || warmStats.Probed != 0 || warmStats.PendingProbe != 0 || warmStats.Upserted != 0 || warmStats.MarkedMissing != 0 || warmStats.JobsEnqueued != 0 {
 		t.Fatalf("unexpected warm rescan stats: %+v", warmStats)
 	}
 	deltaMu.Lock()
@@ -969,11 +969,11 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 		t.Fatalf("delta ScanLibrary failed: %v", err)
 	}
 
-	if deltaStats.UnchangedSkipped != 2 || deltaStats.ProbedNative != 2 || deltaStats.ProbedFallback != 0 || deltaStats.Upserted != 2 || deltaStats.MarkedMissing != 1 {
+	if deltaStats.UnchangedSkipped != 2 || deltaStats.Probed != 0 || deltaStats.PendingProbe != 2 || deltaStats.Upserted != 2 || deltaStats.MarkedMissing != 1 {
 		t.Fatalf("unexpected incremental delta stats: %+v", deltaStats)
 	}
-	if fallback.calls.Load() != 0 {
-		t.Fatalf("expected 0 fallback probes after delta scan, got %d", fallback.calls.Load())
+	if prober.calls.Load() != 0 {
+		t.Fatalf("expected 0 synchronous probes after delta scan, got %d", prober.calls.Load())
 	}
 
 	// Deleted asset is marked missing, while canonical Dune catalog_item remains intact.
@@ -984,9 +984,9 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 		t.Fatal("canonical Dune catalog_item was unexpectedly deleted")
 	}
 
-	// Modified asset bumped MediaRevision to 2.
-	if a := repo.assetsByLibPath["1:Dune (2024)/Dune (2024) - 1080p.mp4"]; a == nil || a.MediaRevision != 2 || a.DurationMS != 156_000 {
-		t.Fatalf("modified asset = %+v, want MediaRevision=2 DurationMS=156000", a)
+	// Modified asset bumped MediaRevision to 2 and reset probe_source to pending.
+	if a := repo.assetsByLibPath["1:Dune (2024)/Dune (2024) - 1080p.mp4"]; a == nil || a.MediaRevision != 2 || a.ProbeSource != probe.SourcePending {
+		t.Fatalf("modified asset = %+v, want MediaRevision=2 ProbeSource=%q", a, probe.SourcePending)
 	}
 
 	// Verify TopicCatalogDelta published with exact delta counts.
@@ -995,22 +995,22 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	if len(deltaEvents) != 1 || deltaEvents[0].LibraryID != 1 || deltaEvents[0].Upserted != 2 || deltaEvents[0].MarkedMissing != 1 {
 		t.Fatalf("unexpected delta bus events: %+v", deltaEvents)
 	}
-	if deltaStats.JobsEnqueued != 6 {
-		// 2 MetadataImport (Inception + Dune) + 2 SubtitleExtract (Inception + modified Dune 1080p with sub) + 2 BuildMediaIndex
-		t.Fatalf("delta JobsEnqueued = %d, want 6", deltaStats.JobsEnqueued)
+	if deltaStats.JobsEnqueued != 4 {
+		// 2 MetadataImport (Inception + Dune) + 2 BuildMediaIndex (Phase 2 Rust probe + CMAF index)
+		t.Fatalf("delta JobsEnqueued = %d, want 4", deltaStats.JobsEnqueued)
 	}
 }
 
-func TestScannerFallbackProberAndBatchFlushing(t *testing.T) {
+func TestScannerSyncProberAndBatchFlushing(t *testing.T) {
 	ctx := context.Background()
 	backend := storage.NewMemoryBackend()
 	repo := newMemoryRepo()
-	fallback := &spyFallbackProber{
+	prober := &spyProber{
 		facts: probe.AssetFacts{
 			Container:   "avi",
 			DurationMS:  95_000,
 			BitrateBPS:  1_200_000,
-			ProbeSource: "ffprobe",
+			ProbeSource: probe.SourceRust,
 			Streams: []probe.StreamFacts{
 				{Index: 0, Kind: probe.KindVideo, Codec: "mpeg4", Width: 720, Height: 480},
 			},
@@ -1018,7 +1018,6 @@ func TestScannerFallbackProberAndBatchFlushing(t *testing.T) {
 	}
 
 	t0 := time.Now().UnixNano()
-	// 4 native MP4s + 1 exotic AVI that forces FallbackProber.
 	for i := 1; i <= 4; i++ {
 		name := fmt.Sprintf("Movie %d (202%d).mp4", i, i)
 		if err := backend.Put(name, buildSyntheticMP4(uint32(10_000*i), 0, false), t0, ""); err != nil {
@@ -1029,9 +1028,10 @@ func TestScannerFallbackProberAndBatchFlushing(t *testing.T) {
 		t.Fatalf("Put(avi): %v", err)
 	}
 
-	scanner := NewScanner(repo, nil, nil, fallback, ScannerConfig{
+	scanner := NewScanner(repo, nil, nil, prober, ScannerConfig{
 		Workers:   2,
 		BatchSize: 2,
+		SyncProbe: true,
 	})
 	stats, err := scanner.ScanLibrary(ctx, LibraryTarget{
 		LibraryID: 9,
@@ -1042,18 +1042,18 @@ func TestScannerFallbackProberAndBatchFlushing(t *testing.T) {
 		t.Fatalf("ScanLibrary failed: %v", err)
 	}
 
-	if stats.ProbedNative != 4 || stats.ProbedFallback != 1 || stats.Upserted != 5 {
+	if stats.Probed != 5 || stats.PendingProbe != 0 || stats.Upserted != 5 {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
-	if fallback.calls.Load() != 1 {
-		t.Fatalf("fallback calls = %d, want 1", fallback.calls.Load())
+	if prober.calls.Load() != 5 {
+		t.Fatalf("prober calls = %d, want 5", prober.calls.Load())
 	}
 	// BatchSize=2 with 5 files -> 3 UpsertBatch calls (2, 2, 1).
 	if repo.upsertCalls != 3 {
 		t.Fatalf("UpsertBatch calls = %d (batchSizes=%v), want 3", repo.upsertCalls, repo.batchSizes)
 	}
-	if a := repo.assetsByLibPath["9:Classic (1998).avi"]; a == nil || a.ProbeSource != "ffprobe" || a.DurationMS != 95_000 {
-		t.Fatalf("unexpected fallback asset: %+v", a)
+	if a := repo.assetsByLibPath["9:Classic (1998).avi"]; a == nil || a.ProbeSource != probe.SourceRust || a.DurationMS != 95_000 {
+		t.Fatalf("unexpected probed asset: %+v", a)
 	}
 }
 
@@ -1355,9 +1355,9 @@ func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
 	if coldStats.Upserted != 1 || coldStats.Relocated != 0 || coldStats.MarkedMissing != 0 {
 		t.Fatalf("unexpected cold stats: %+v", coldStats)
 	}
-	// Expect 1 MetadataImport + 1 SubtitleExtract + 1 BuildMediaIndex job on initial ingest.
-	if coldStats.JobsEnqueued != 3 {
-		t.Fatalf("cold JobsEnqueued = %d, want 3", coldStats.JobsEnqueued)
+	// Expect 1 MetadataImport + 1 BuildMediaIndex (Phase 2 Rust probe + index) on initial ingest.
+	if coldStats.JobsEnqueued != 2 {
+		t.Fatalf("cold JobsEnqueued = %d, want 2", coldStats.JobsEnqueued)
 	}
 
 	origAsset := repo.assetsByLibPath["1:"+origPath]
@@ -1404,7 +1404,7 @@ func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("relocate ScanLibrary: %v", err)
 	}
-	if relocStats.Relocated != 1 || relocStats.Upserted != 0 || relocStats.MarkedMissing != 0 || relocStats.ProbedNative != 0 {
+	if relocStats.Relocated != 1 || relocStats.Upserted != 0 || relocStats.MarkedMissing != 0 || relocStats.Probed != 0 || relocStats.PendingProbe != 0 {
 		t.Fatalf("unexpected relocate stats: %+v", relocStats)
 	}
 	if relocStats.JobsEnqueued != 0 {
@@ -2129,16 +2129,16 @@ func (b *failingOpenBackend) OpenReaderAt(ctx context.Context, relPath string) (
 	return b.Backend.OpenReaderAt(ctx, relPath)
 }
 
-type failingFallbackProber struct {
+type failingProber struct {
 	failPath string
 	err      error
 }
 
-func (p *failingFallbackProber) ProbeFallback(_ context.Context, _ storage.Backend, relPath string) (probe.AssetFacts, error) {
+func (p *failingProber) Probe(_ context.Context, _ storage.Backend, relPath string) (probe.AssetFacts, error) {
 	if relPath == p.failPath {
 		return probe.AssetFacts{}, p.err
 	}
-	return probe.AssetFacts{Container: "mkv", ProbeSource: "ffprobe"}, nil
+	return probe.AssetFacts{Container: "mkv", ProbeSource: probe.SourceRust}, nil
 }
 
 func TestScannerSingleFileErrorToleranceAndDiscFragmentSkip(t *testing.T) {
@@ -2163,13 +2163,13 @@ func TestScannerSingleFileErrorToleranceAndDiscFragmentSkip(t *testing.T) {
 			"Movies/Unreadable (2024).mp4": errors.New("simulated EIO"),
 		},
 	}
-	fallback := &failingFallbackProber{
+	prober := &failingProber{
 		failPath: "Movies/CorruptFallback (2024).avi",
-		err:      errors.New("simulated ffprobe failure"),
+		err:      errors.New("simulated rust probe failure"),
 	}
 
 	repo := newMemoryRepo()
-	scanner := NewScanner(repo, nil, nil, fallback, ScannerConfig{Workers: 4, BatchSize: 2})
+	scanner := NewScanner(repo, nil, nil, prober, ScannerConfig{Workers: 4, BatchSize: 2, SyncProbe: true})
 
 	stats, err := scanner.ScanLibrary(ctx, LibraryTarget{
 		LibraryID: 1,
@@ -2479,99 +2479,24 @@ func TestScannerSidecarDigestPreventsInfiniteRescanStorm(t *testing.T) {
 	}
 }
 
-func TestScannerPureGo4KHDRDolbyVisionZeroFallback(t *testing.T) {
+func TestScannerTwoPhasePendingAndAllContainerJobs(t *testing.T) {
 	ctx := context.Background()
 	backend := storage.NewMemoryBackend()
 	repo := newMemoryRepo()
-	fallback := &spyFallbackProber{
-		facts: probe.AssetFacts{Container: "mp4", DurationMS: 1000, ProbeSource: "ffprobe"},
-	}
-
-	makeHVCC10 := func() []byte {
-		b := make([]byte, 23)
-		b[0] = 1
-		b[1] = 2     // Main 10
-		b[12] = 153  // L5.1
-		b[16] = 0xFD // 4:2:0
-		b[17] = 0xFA // 10-bit
-		b[18] = 0xFA // 10-bit
-		b[21] = 0xFF
-		return b
-	}
-	makeColr := func(prim, trc, mat uint16) []byte {
-		p := make([]byte, 11)
-		copy(p[0:4], "nclx")
-		binary.BigEndian.PutUint16(p[4:6], prim)
-		binary.BigEndian.PutUint16(p[6:8], trc)
-		binary.BigEndian.PutUint16(p[8:10], mat)
-		return mp4Box("colr", p)
-	}
-	makeDVCC := func(profile int) []byte {
-		b := make([]byte, 24)
-		b[0] = 1
-		b[2] = byte((profile & 0x7f) << 1)
-		return mp4Box("dvcC", b)
-	}
-	make4KMP4 := func(fourCC string, movieDur uint32, vChildren []byte, extraMoov []byte) []byte {
-		ftyp := mp4Box("ftyp", []byte("isom\x00\x00\x00\x00isom"))
-		mvhdBody := make([]byte, 96)
-		binary.BigEndian.PutUint32(mvhdBody[8:12], 1000)
-		binary.BigEndian.PutUint32(mvhdBody[12:16], movieDur)
-		mvhd := mp4FullBox("mvhd", 0, 0, mvhdBody)
-
-		tkhdBody := make([]byte, 80)
-		binary.BigEndian.PutUint32(tkhdBody[8:12], 1)
-		binary.BigEndian.PutUint32(tkhdBody[36:40], 0x00010000)
-		binary.BigEndian.PutUint32(tkhdBody[52:56], 0x00010000)
-		binary.BigEndian.PutUint32(tkhdBody[68:72], 0x40000000)
-		binary.BigEndian.PutUint32(tkhdBody[72:76], 3840<<16)
-		binary.BigEndian.PutUint32(tkhdBody[76:80], 2160<<16)
-		tkhd := mp4FullBox("tkhd", 0, 3, tkhdBody)
-
-		mdhdBody := make([]byte, 20)
-		binary.BigEndian.PutUint32(mdhdBody[8:12], 90000)
-		mdhd := mp4FullBox("mdhd", 0, 0, mdhdBody)
-		hdlrBody := make([]byte, 21)
-		copy(hdlrBody[4:8], "vide")
-		hdlr := mp4FullBox("hdlr", 0, 0, hdlrBody)
-
-		vEntry := make([]byte, 78)
-		binary.BigEndian.PutUint16(vEntry[24:26], 3840)
-		binary.BigEndian.PutUint16(vEntry[26:28], 2160)
-		vEntry = append(vEntry, vChildren...)
-		stsd := mp4FullBox("stsd", 0, 0, append([]byte{0, 0, 0, 1}, mp4Box(fourCC, vEntry)...))
-		trak := mp4Box("trak", bytes.Join([][]byte{
-			tkhd,
-			mp4Box("mdia", bytes.Join([][]byte{mdhd, hdlr, mp4Box("minf", mp4Box("stbl", stsd))}, nil)),
-		}, nil))
-		moov := mp4Box("moov", bytes.Join([][]byte{mvhd, trak, extraMoov}, nil))
-		return bytes.Join([][]byte{ftyp, moov, mp4Box("mdat", make([]byte, 128))}, nil)
+	queue := jobs.NewMemoryQueue()
+	prober := &spyProber{
+		facts: probe.AssetFacts{Container: "mp4", DurationMS: 1000, ProbeSource: probe.SourceRust},
 	}
 
 	t0 := time.Now().UnixNano()
-	// 1. 4K HDR10 PQ + Dolby Vision Profile 8 MP4
-	dv8Children := bytes.Join([][]byte{
-		mp4Box("hvcC", makeHVCC10()),
-		makeColr(9, 16, 9),
-		makeDVCC(8),
-	}, nil)
-	if err := backend.Put("Dune HDR DV (2024).mp4", make4KMP4("dvh1", 90_000, dv8Children, nil), t0, ""); err != nil {
-		t.Fatalf("Put dv8: %v", err)
+	if err := backend.Put("Dune HDR DV (2024).mp4", []byte("synthetic-mp4-payload-bytes"), t0, ""); err != nil {
+		t.Fatalf("Put mp4: %v", err)
+	}
+	if err := backend.Put("Classic Film (1998).avi", []byte("RIFF\x00\x00\x00\x00AVI stub-payload"), t0, ""); err != nil {
+		t.Fatalf("Put avi: %v", err)
 	}
 
-	// 2. Fragmented 4K HLG MP4 with mvex/mehd and mvhd duration=0
-	hlgChildren := bytes.Join([][]byte{
-		mp4Box("hvcC", makeHVCC10()),
-		makeColr(9, 18, 9),
-	}, nil)
-	mehdBody := make([]byte, 4)
-	binary.BigEndian.PutUint32(mehdBody, 60_000)
-	mvex := mp4Box("mvex", mp4FullBox("mehd", 0, 0, mehdBody))
-	if err := backend.Put("Planet Earth HLG (2024).mp4", make4KMP4("hvc1", 0, hlgChildren, mvex), t0, ""); err != nil {
-		t.Fatalf("Put hlg: %v", err)
-	}
-
-	scanner := NewScanner(repo, nil, nil, fallback, ScannerConfig{Workers: 2, BatchSize: 8})
+	scanner := NewScanner(repo, queue, nil, prober, ScannerConfig{Workers: 2, BatchSize: 8})
 	stats, err := scanner.ScanLibrary(ctx, LibraryTarget{
 		LibraryID: 42,
 		Kind:      LibraryKindMovie,
@@ -2580,16 +2505,31 @@ func TestScannerPureGo4KHDRDolbyVisionZeroFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ScanLibrary: %v", err)
 	}
-	if stats.ProbedNative != 2 || stats.ProbedFallback != 0 || fallback.calls.Load() != 0 {
-		t.Fatalf("expected ProbedNative=2 ProbedFallback=0 fallbackCalls=0, got stats=%+v calls=%d", stats, fallback.calls.Load())
+	if stats.Probed != 0 || stats.PendingProbe != 2 || prober.calls.Load() != 0 {
+		t.Fatalf("expected Probed=0 PendingProbe=2 proberCalls=0, got stats=%+v calls=%d", stats, prober.calls.Load())
 	}
-	dvAsset := repo.assetsByLibPath["42:Dune HDR DV (2024).mp4"]
-	if dvAsset == nil || len(dvAsset.Streams) != 1 || dvAsset.Streams[0].DVProfile != 8 || dvAsset.Streams[0].ColorTransfer != "smpte2084" || dvAsset.Streams[0].BitDepth != 10 {
-		t.Fatalf("unexpected DV8 asset facts: %+v", dvAsset)
+	for _, rel := range []string{"42:Dune HDR DV (2024).mp4", "42:Classic Film (1998).avi"} {
+		a := repo.assetsByLibPath[rel]
+		if a == nil || a.ProbeSource != probe.SourcePending {
+			t.Fatalf("asset %s = %+v, want probe_source=%q", rel, a, probe.SourcePending)
+		}
 	}
-	hlgAsset := repo.assetsByLibPath["42:Planet Earth HLG (2024).mp4"]
-	if hlgAsset == nil || hlgAsset.DurationMS != 60_000 || len(hlgAsset.Streams) != 1 || hlgAsset.Streams[0].ColorTransfer != "arib-std-b67" {
-		t.Fatalf("unexpected HLG fragmented asset facts: %+v", hlgAsset)
+
+	// Both the MP4 and the non-CMAF AVI must enqueue Phase 2 KindBuildMediaIndex jobs.
+	var idxJobs int
+	for {
+		j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindBuildMediaIndex}, time.Minute)
+		if err != nil {
+			t.Fatalf("ClaimNext: %v", err)
+		}
+		if j == nil {
+			break
+		}
+		idxJobs++
+		_ = queue.Complete(ctx, j.ID, "w1")
+	}
+	if idxJobs != 2 {
+		t.Fatalf("enqueued Phase 2 probe/index jobs = %d, want 2 (MP4 + AVI)", idxJobs)
 	}
 }
 

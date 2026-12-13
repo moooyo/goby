@@ -221,8 +221,8 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 		t.Fatalf("ScanLibrary: %v", err)
 	}
 	t.Logf("PG17 ScanLibrary stats: %+v", scanStats)
-	if scanStats.ProbedNative == 0 || scanStats.Upserted == 0 {
-		t.Fatalf("expected native probes and upserts > 0, got %+v", scanStats)
+	if scanStats.Upserted == 0 || (scanStats.Probed+scanStats.PendingProbe) == 0 {
+		t.Fatalf("expected scanned assets and upserts > 0, got %+v", scanStats)
 	}
 
 	// Refresh CQRS shards on both homogeneous nodes.
@@ -824,9 +824,9 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 		t.Fatalf("Cold ScanLibraries: %v", err)
 	}
 	coldWall := time.Since(t0)
-	var coldNative, coldUpserted int
+	var coldPending, coldUpserted int
 	for _, st := range coldResults {
-		coldNative += st.ProbedNative
+		coldPending += st.PendingProbe + st.Probed
 		coldUpserted += st.Upserted
 	}
 
@@ -843,10 +843,10 @@ func TestPG17ScaleBenchmarks(t *testing.T) {
 	var warmSkipped, warmProbed int
 	for _, st := range warmResults {
 		warmSkipped += st.UnchangedSkipped
-		warmProbed += st.ProbedNative + st.ProbedFallback
+		warmProbed += st.Probed + st.PendingProbe
 	}
-	fmt.Printf("BENCH1_SCAN cold_wall=%.3fs cold_files_per_s=%.1f native_probes=%d upserted=%d warm_wall=%.3fs warm_files_per_s=%.1f warm_skipped=%d warm_probed=%d\n",
-		coldWall.Seconds(), float64(coldUpserted)/coldWall.Seconds(), coldNative, coldUpserted,
+	fmt.Printf("BENCH1_SCAN cold_wall=%.3fs cold_files_per_s=%.1f pending_probes=%d upserted=%d warm_wall=%.3fs warm_files_per_s=%.1f warm_skipped=%d warm_probed=%d\n",
+		coldWall.Seconds(), float64(coldUpserted)/coldWall.Seconds(), coldPending, coldUpserted,
 		warmWall.Seconds(), float64(warmSkipped)/warmWall.Seconds(), warmSkipped, warmProbed)
 
 	// -------------------------------------------------------------------------

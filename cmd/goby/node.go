@@ -36,6 +36,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/singleflight"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -112,7 +113,7 @@ type Dependencies struct {
 	TranscodeRunner       compute.BackendRunner
 	LocalHardware         *ffmpeg.HardwareMatrix
 	SchedulerConfig       compute.SchedulerConfig
-	FallbackProber        ingest.FallbackProber
+	Prober                ingest.Prober
 	LibraryTargetResolver LibraryTargetResolver
 	LiveBlobKeyLister     LiveBlobKeyLister
 	ExternalSubtitleStore ExternalSubtitleStore
@@ -164,8 +165,12 @@ type Node struct {
 	collections      *collections.Service
 	playstate        *playstate.Service
 	metadata         *metadata.Service
-	scanner          *ingest.Scanner
-	jobQueue         jobs.Queue
+	scanner        *ingest.Scanner
+	mediaProber    ingest.Prober
+	probeRepo      ingest.AssetProbeRepository
+	targetResolver LibraryTargetResolver
+	probeFlight    *singleflight.Group[int64, probeFlightResult]
+	jobQueue       jobs.Queue
 	jobsRunner       *jobs.Runner
 	workers          *compute.WorkerRegistry
 	scheduler        *compute.Scheduler
@@ -858,11 +863,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if jobQueue == nil {
 		jobQueue = jobs.NewMemoryQueue()
 	}
-	fallbackProber := deps.FallbackProber
+	mediaProber := deps.Prober
 	if bgPool != nil {
-		fallbackProber = newRustMediaProber(bgPool, fallbackProber)
+		mediaProber = newRustMediaProber(bgPool, mediaProber)
 	}
-	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, eventBus, fallbackProber, ingest.ScannerConfig{})
+	probeRepo, _ := deps.IngestRepo.(ingest.AssetProbeRepository)
+	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, eventBus, mediaProber, ingest.ScannerConfig{})
 
 	jobsCfg := deps.JobsConfig
 	if jobsCfg.NodeID == "" {
@@ -1141,6 +1147,10 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		playstate:       playstateSvc,
 		metadata:        metadataSvc,
 		scanner:         scanner,
+		mediaProber:     mediaProber,
+		probeRepo:       probeRepo,
+		targetResolver:  deps.LibraryTargetResolver,
+		probeFlight:     singleflight.New[int64, probeFlightResult](defaultRustProbeLimit),
 		jobQueue:        jobQueue,
 		jobsRunner:      jobsRunner,
 		workers:         workers,
@@ -1157,6 +1167,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	rotatorAdapter.node = n
 	adminAPIHandler.SetExtendedOpsMetrics(newExtendedOpsMetricsAdapter(n))
+	if mediaProber != nil && probeRepo != nil {
+		catalogSvc.SetOnDemandProber(n.onDemandProbeItem)
+	}
 
 	// Subscribe bus.TopicCatalogDelta -> incremental catalog.Service.RefreshItems (or RefreshLibrary fallback)
 	// + detail/asset cache invalidation.

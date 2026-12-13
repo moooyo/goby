@@ -317,7 +317,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 	err := r.pool.QueryRow(ctx, `
 		SELECT
 			ma.id, COALESCE(mv.item_id, ps_mv.item_id, 0), ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
-			ma.container, ma.duration_ms, ma.media_revision,
+			ma.container, ma.duration_ms, ma.media_revision, ma.probe_source,
 			ma.index_blob_key, ma.index_version, l.storage_uri
 		FROM media_assets ma
 		LEFT JOIN media_versions mv ON mv.id = ma.version_id
@@ -341,6 +341,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 		&meta.Container,
 		&meta.DurationMS,
 		&meta.MediaRevision,
+		&meta.ProbeSource,
 		&meta.IndexBlobKey,
 		&meta.IndexVersion,
 		&storageURI,

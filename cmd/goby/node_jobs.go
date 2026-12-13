@@ -17,6 +17,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/subtitle"
@@ -341,7 +342,70 @@ func (n *Node) registerJobHandlers(
 				}
 			}
 		}
-		if backend == nil || !mediaplane.IsCMAFIndexableContainer(asset.Container, asset.RelPath) {
+		if backend == nil {
+			return nil
+		}
+
+		// Phase 2 authoritative Rust media probe for assets ingested with
+		// probe_source='pending' during Phase 1 fast scan.
+		var probedChapters []probe.ChapterFacts
+		if asset.ProbeSource == probe.SourcePending || (asset.ProbeSource == "" && asset.Video == nil && len(asset.AudioTracks) == 0) {
+			facts, probedNow, probeErr := n.ensureAssetProbed(
+				ctx,
+				asset.AssetID,
+				asset.LibraryID,
+				asset.RelPath,
+				asset.MediaRevision,
+				backend,
+				defaultRustProbeLimit,
+			)
+			if probeErr != nil && n.logger != nil {
+				n.logger.Warn("background rust media probe failed",
+					"asset_id", asset.AssetID,
+					"rel_path", asset.RelPath,
+					"err", probeErr,
+				)
+			}
+			if probedNow {
+				probedChapters = facts.Chapters
+				if refreshed, refreshedBE, rerr := n.assetResolver.ResolveAsset(ctx, payload.AssetID); rerr == nil {
+					asset = refreshed
+					if refreshedBE != nil {
+						backend = refreshedBE
+					}
+				}
+			}
+		}
+
+		// Extract/promote container chapters and run fast background Intro/Credits
+		// detection for full-length videos (>= 3 minutes) regardless of whether the
+		// container/codec supports Tier 1 CMAF remux indexing.
+		markersUpdated, mErr := n.analyzeChaptersAndMarkers(ctx, asset.AssetID, backend, asset.RelPath, asset.DurationMS, probedChapters, subStore)
+		if mErr != nil && n.logger != nil {
+			n.logger.Debug("background chapter/marker analysis skipped",
+				"asset_id", asset.AssetID,
+				"rel_path", asset.RelPath,
+				"err", mErr,
+			)
+		}
+
+		if !mediaplane.IsCMAFIndexableContainer(asset.Container, asset.RelPath) {
+			if markersUpdated {
+				if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
+					inv.InvalidateAsset(asset.AssetID)
+				}
+				if n.catalog != nil {
+					_ = n.catalog.RefreshLibrary(ctx, asset.LibraryID)
+				}
+				if n.eventBus != nil {
+					_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+						"asset_id":   asset.AssetID,
+						"library_id": asset.LibraryID,
+						"asset_only": true,
+						"reason":     "build_media_index",
+					})
+				}
+			}
 			return nil
 		}
 
@@ -353,18 +417,6 @@ func (n *Node) registerJobHandlers(
 			return err
 		}
 		defer func() { _ = ra.Close() }()
-
-		// Extract container chapters and run fast background Intro/Credits detection
-		// for full-length videos (>= 3 minutes) regardless of whether the video codec
-		// supports Tier 1 CMAF remux indexing (e.g. MPEG-4, VC-1, VP9).
-		markersUpdated, mErr := n.analyzeChaptersAndMarkers(ctx, asset.AssetID, backend, asset.RelPath, asset.DurationMS, subStore)
-		if mErr != nil && n.logger != nil {
-			n.logger.Debug("background chapter/marker analysis skipped",
-				"asset_id", asset.AssetID,
-				"rel_path", asset.RelPath,
-				"err", mErr,
-			)
-		}
 
 		videoIdx, audioIdxs := mediaplane.ResolveIndexTrackSelection(asset)
 		idx, err := cmaf.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
@@ -1055,7 +1107,7 @@ func (n *Node) runMediaAnalysis(
 		updated = true
 	}
 
-	if markersUpdated, mErr := n.analyzeChaptersAndMarkers(ctx, payload.AssetID, backend, relPath, 0, subStore); mErr != nil {
+	if markersUpdated, mErr := n.analyzeChaptersAndMarkers(ctx, payload.AssetID, backend, relPath, 0, nil, subStore); mErr != nil {
 		return mErr
 	} else if markersUpdated {
 		updated = true
@@ -1077,31 +1129,206 @@ func (n *Node) runMediaAnalysis(
 	return nil
 }
 
+const defaultOnDemandProbeTimeout = 5 * time.Second
+
+type probeFlightResult struct {
+	facts   probe.AssetFacts
+	updated bool
+}
+
+// onDemandProbeItem probes any pending active assets attached to detail via
+// singleflight-deduplicated Rust libavformat probing so first-touch Detail and
+// PlaybackInfo/Session calls always observe complete stream, HDR, subtitle,
+// and duration metadata even immediately after a Phase 1 fast scan.
+func (n *Node) onDemandProbeItem(ctx context.Context, detail *catalog.ItemDetail) bool {
+	if n == nil || detail == nil || n.mediaProber == nil || n.probeRepo == nil {
+		return false
+	}
+	probedAny := false
+	seen := make(map[int64]struct{}, 4)
+	for i := range detail.Versions {
+		for j := range detail.Versions[i].Assets {
+			a := &detail.Versions[i].Assets[j]
+			if a.ID <= 0 || a.Status != "active" || a.ProbeSource != probe.SourcePending {
+				continue
+			}
+			if _, dup := seen[a.ID]; dup {
+				continue
+			}
+			seen[a.ID] = struct{}{}
+
+			var backend storage.Backend
+			if n.targetResolver != nil && detail.LibraryID > 0 {
+				if tgt, err := n.targetResolver(ctx, detail.LibraryID); err == nil {
+					backend = tgt.Backend
+				}
+			}
+			if backend == nil && n.assetResolver != nil {
+				if _, be, err := n.assetResolver.ResolveAsset(ctx, a.ID); err == nil {
+					backend = be
+				}
+			}
+			if backend == nil {
+				continue
+			}
+
+			_, updated, err := n.ensureAssetProbed(ctx, a.ID, detail.LibraryID, a.RelPath, a.MediaRevision, backend, defaultOnDemandProbeTimeout)
+			if err != nil && n.logger != nil {
+				n.logger.Debug("on-demand rust probe skipped",
+					"item_id", detail.ID,
+					"asset_id", a.ID,
+					"rel_path", a.RelPath,
+					"err", err,
+				)
+			}
+			if updated {
+				probedAny = true
+			}
+		}
+	}
+	return probedAny
+}
+
+func isTransientProbeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, gpupool.ErrFallbackRequired) ||
+		errors.Is(err, storage.ErrNotFound) ||
+		errors.Is(err, storage.ErrOutsideRoot)
+}
+
+// ensureAssetProbed executes singleflight-coalesced Rust probing for assetID,
+// atomically persists probe facts (streams, duration, bitrate, chapters, and
+// playable_segments windows), invalidates local and peer caches, and enqueues
+// embedded subtitle extraction when subtitle tracks are discovered.
+func (n *Node) ensureAssetProbed(
+	ctx context.Context,
+	assetID int64,
+	libraryID int64,
+	relPath string,
+	mediaRevision int32,
+	backend storage.Backend,
+	timeout time.Duration,
+) (probe.AssetFacts, bool, error) {
+	if n == nil || assetID <= 0 || backend == nil || n.mediaProber == nil || n.probeRepo == nil {
+		return probe.AssetFacts{}, false, nil
+	}
+	if timeout <= 0 {
+		timeout = defaultRustProbeLimit
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	run := func(flightCtx context.Context) (probeFlightResult, error) {
+		facts, err := n.mediaProber.Probe(flightCtx, backend, relPath)
+		if err != nil {
+			if !isTransientProbeError(err) {
+				if ok, merr := n.probeRepo.MarkAssetProbeFailed(flightCtx, assetID, mediaRevision); merr == nil && ok {
+					if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
+						inv.InvalidateAsset(assetID)
+					}
+					return probeFlightResult{updated: true}, err
+				}
+			}
+			return probeFlightResult{}, err
+		}
+		if facts.ProbeSource == "" || facts.ProbeSource == probe.SourcePending {
+			facts.ProbeSource = probe.SourceRust
+		}
+		updated, itemIDs, uerr := n.probeRepo.UpdateAssetProbeFacts(flightCtx, assetID, mediaRevision, facts)
+		if uerr != nil {
+			return probeFlightResult{}, uerr
+		}
+		if updated {
+			if len(facts.Chapters) > 0 {
+				_ = n.replaceContainerChapters(flightCtx, assetID, facts.Chapters, nil)
+			}
+			if inv, ok := n.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
+				inv.InvalidateAsset(assetID)
+			}
+			if n.catalog != nil {
+				for _, itemID := range itemIDs {
+					n.catalog.InvalidateDetail(itemID)
+				}
+			}
+			if n.eventBus != nil {
+				_ = n.eventBus.Publish(flightCtx, bus.TopicCatalogDelta, map[string]any{
+					"asset_id":   assetID,
+					"library_id": libraryID,
+					"item_ids":   itemIDs,
+					"asset_only": true,
+					"reason":     "rust_probe",
+				})
+			}
+			if n.jobsRunner != nil {
+				var embeddedSubIndices []int
+				for _, st := range facts.Streams {
+					if st.Kind == probe.KindSubtitle {
+						embeddedSubIndices = append(embeddedSubIndices, st.Index)
+					}
+				}
+				if len(embeddedSubIndices) > 0 {
+					var primaryItemID int64
+					if len(itemIDs) > 0 {
+						primaryItemID = itemIDs[0]
+					}
+					enqCtx, enqCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_, _, _ = n.jobsRunner.Enqueue(enqCtx, jobs.EnqueueRequest{
+						Kind:        jobs.KindSubtitleExtract,
+						ResourceKey: fmt.Sprintf("lib:%d:asset:%s:rev:%d:embedded", libraryID, relPath, mediaRevision),
+						Priority:    140,
+						Payload: ingest.SubtitleExtractPayload{
+							LibraryID:             libraryID,
+							ItemID:                primaryItemID,
+							AssetID:               assetID,
+							RelPath:               relPath,
+							MediaRevision:         mediaRevision,
+							EmbeddedStreamIndices: embeddedSubIndices,
+						},
+					})
+					enqCancel()
+				}
+			}
+		}
+		return probeFlightResult{facts: facts, updated: updated}, nil
+	}
+
+	var (
+		res probeFlightResult
+		err error
+	)
+	if n.probeFlight != nil {
+		res, err = n.probeFlight.Do(probeCtx, assetID, run)
+	} else {
+		res, err = run(probeCtx)
+	}
+	return res.facts, res.updated, err
+}
+
 func (n *Node) analyzeChaptersAndMarkers(
 	ctx context.Context,
 	assetID int64,
 	backend storage.Backend,
 	relPath string,
 	durationMS int64,
+	knownChapters []probe.ChapterFacts,
 	subStore ExternalSubtitleStore,
 ) (bool, error) {
 	updated := false
-	var chapters []probe.ChapterFacts
+	chapters := knownChapters
 	var chErr error
-	if ra, size, rerr := backend.OpenReaderAt(ctx, relPath); rerr == nil {
-		facts, ok := probe.Probe(ra, size)
-		_ = ra.Close()
-		if ok {
-			if len(facts.Chapters) > 0 {
-				chapters = facts.Chapters
-			}
+	if len(chapters) == 0 && n.mediaProber != nil {
+		if facts, perr := n.mediaProber.Probe(ctx, backend, relPath); perr != nil {
+			chErr = perr
+		} else {
+			chapters = facts.Chapters
 			if durationMS <= 0 && facts.DurationMS > 0 {
 				durationMS = facts.DurationMS
 			}
 		}
-	}
-	if len(chapters) == 0 && n.bgPool != nil && n.bgPool.Enabled() {
-		chapters, chErr = newRustMediaProber(n.bgPool, nil).ProbeChapters(ctx, backend, relPath)
 	}
 	if chErr != nil {
 		if n.logger != nil {
