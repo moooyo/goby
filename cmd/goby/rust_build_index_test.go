@@ -359,6 +359,25 @@ func TestRealRustBuildMediaIndexParityAndRemux(t *testing.T) {
 	mkvBlob := verifyParity("sample.mkv", 0, []int{1, 2})
 	t.Logf("Rust build_index parity PASS: mp4_blob=%dB mkv_blob=%dB", len(mp4Blob), len(mkvBlob))
 
+	// Verify fused Phase 2 probe+build_index executes BOTH in 1 single helper IPC call.
+	beforeJobs := pool.Stats().JobsServed
+	fusedFacts, fusedBlob, unsupReason, err := runRustProbeAndBuildMediaIndex(ctx, pool, backend, "sample.mkv", 1735689600_000000000)
+	if err != nil {
+		t.Fatalf("runRustProbeAndBuildMediaIndex(sample.mkv): %v", err)
+	}
+	if pool.Stats().JobsServed != beforeJobs+1 {
+		t.Fatalf("expected fused probe+index to consume 1 helper job, got delta=%d", pool.Stats().JobsServed-beforeJobs)
+	}
+	if unsupReason != "" || len(fusedBlob) == 0 {
+		t.Fatalf("expected valid fused MKV index blob, got len=%d reason=%q", len(fusedBlob), unsupReason)
+	}
+	if fusedFacts.Container != "mkv" || fusedFacts.DurationMS <= 0 || len(fusedFacts.Streams) < 4 {
+		t.Fatalf("unexpected fused probe facts: %+v", fusedFacts)
+	}
+	if _, _, err := cmaf.UnmarshalMultiAudioIndex(fusedBlob, 0); err != nil {
+		t.Fatalf("UnmarshalMultiAudioIndex(fusedBlob): %v", err)
+	}
+
 	// Corrupt file must deterministically return cmaf.ErrUnsupported (no fallback loop).
 	if _, err := runRustBuildMediaIndex(ctx, pool, backend, "corrupt.mkv", 0, 0, nil); !errors.Is(err, cmaf.ErrUnsupported) {
 		t.Fatalf("expected cmaf.ErrUnsupported for corrupt.mkv, got %v", err)

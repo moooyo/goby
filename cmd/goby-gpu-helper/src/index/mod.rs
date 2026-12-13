@@ -12,6 +12,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::av::CancelState;
+use crate::probe::{self, ProbeResult, ProbeSpec};
 use crate::wire::JobResult;
 
 use self::codec::marshal_multi_audio_index;
@@ -34,6 +35,10 @@ pub struct BuildIndexSpec {
     pub video_track_idx: i32,
     pub audio_track_idxs: Vec<i32>,
     pub fallback_auto_audio: bool,
+    /// When true, fuses Phase 2 libavformat probing and goby.idx.v2 index
+    /// building into a single helper IPC round-trip over one input fd,
+    /// automatically selecting video/audio tracks from the probed streams.
+    pub include_probe: bool,
 }
 
 /// Structured telemetry emitted in `OutgoingMessage::Done.result` alongside the
@@ -47,6 +52,10 @@ pub struct BuildIndexResult {
     pub subtitle_track_count: usize,
     pub keyframe_count: usize,
     pub blob_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ProbeResult>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub index_unsupported_reason: String,
 }
 
 pub trait IndexReader {
@@ -210,8 +219,36 @@ fn open_input_source(spec: &BuildIndexSpec, in_file: Option<File>) -> Result<Inp
     Ok(InputSource::Memory(buf))
 }
 
+fn is_cmaf_muxable_audio_codec(codec: &str) -> bool {
+    matches!(codec, "aac" | "opus" | "ac3" | "eac3" | "flac")
+}
+
+/// Selects canonical 0-based video and audio stream indices from probed stream
+/// facts, matching Go `mediaplane.ResolveIndexTrackSelection`.
+fn select_index_tracks_from_probe(probe_res: &ProbeResult) -> (i32, Vec<i32>) {
+    let is_mkv = matches!(probe_res.container.as_str(), "mkv" | "webm");
+    let video_idx = probe_res
+        .streams
+        .iter()
+        .find(|s| s.kind == "video")
+        .map(|s| s.stream_index)
+        .unwrap_or(-1);
+    let mut audio_idxs = Vec::new();
+    for st in &probe_res.streams {
+        if st.kind != "audio" || st.stream_index == video_idx || st.stream_index < 0 {
+            continue;
+        }
+        if is_mkv || is_cmaf_muxable_audio_codec(st.codec.as_str()) {
+            audio_idxs.push(st.stream_index);
+        }
+    }
+    (video_idx, audio_idxs)
+}
+
 /// Executes a `kind: "build_index"` job, writing the serialized binary `goby.idx.v2`
-/// blob to `out_file` and returning summary telemetry JSON.
+/// blob to `out_file` and returning summary telemetry JSON. When `spec.include_probe`
+/// is true, executes libavformat probing first on a duplicated handle of the same
+/// input fd and auto-selects index tracks in one IPC round-trip.
 pub fn run_build_index(
     spec: &BuildIndexSpec,
     in_file: Option<File>,
@@ -222,9 +259,79 @@ pub fn run_build_index(
         return (JobResult::canceled(0), None);
     }
 
-    let source = match open_input_source(spec, in_file) {
+    let mut probed: Option<ProbeResult> = None;
+    let mut video_track_idx = spec.video_track_idx;
+    let mut audio_track_idxs = spec.audio_track_idxs.clone();
+    let mut fallback_auto_audio = spec.fallback_auto_audio;
+
+    let index_in_file = if spec.include_probe {
+        // Duplicate the regular input file fd so libavformat probing (which
+        // seeks via lseek) and pure-Rust index building (which reads via pread)
+        // share one SCM_RIGHTS transfer without reopening the file.
+        let (probe_fd, keep_fd) = match in_file {
+            Some(f) => match f.try_clone() {
+                Ok(cloned) => (Some(cloned), Some(f)),
+                Err(e) => {
+                    return (
+                        JobResult::error("input_open_failed", false, format!("dup input fd: {}", e)),
+                        None,
+                    );
+                }
+            },
+            None => (None, None),
+        };
+
+        let probe_spec = ProbeSpec {
+            job_id: spec.job_id.clone(),
+            input_url: spec.input_url.clone(),
+            input_format: String::new(),
+            scan_reorder_depth: false,
+        };
+        let (probe_job_res, probe_val) = probe::run_probe(&probe_spec, probe_fd, cancel);
+        if probe_job_res.canceled || cancel.is_canceled_or_shutdown() {
+            return (JobResult::canceled(0), None);
+        }
+        if !probe_job_res.ok {
+            return (probe_job_res, None);
+        }
+        let parsed_probe: ProbeResult = match probe_val.and_then(|v| serde_json::from_value(v).ok()) {
+            Some(p) => p,
+            None => {
+                return (
+                    JobResult::error("probe_failed", false, "failed to decode probe result"),
+                    None,
+                );
+            }
+        };
+
+        let (sel_v, sel_a) = select_index_tracks_from_probe(&parsed_probe);
+        video_track_idx = sel_v;
+        audio_track_idxs = sel_a;
+        fallback_auto_audio = !audio_track_idxs.is_empty();
+        probed = Some(parsed_probe);
+        keep_fd
+    } else {
+        in_file
+    };
+
+    if cancel.is_canceled_or_shutdown() {
+        return (JobResult::canceled(0), None);
+    }
+
+    let source = match open_input_source(spec, index_in_file) {
         Ok(s) => s,
         Err(IndexError::Unsupported(reason)) => {
+            if let Some(p) = probed {
+                let summary = BuildIndexResult {
+                    container: p.container.clone(),
+                    duration_ms: p.duration_ms,
+                    video_track_idx,
+                    probe: Some(p),
+                    index_unsupported_reason: reason,
+                    ..Default::default()
+                };
+                return (JobResult::success(0), serde_json::to_value(&summary).ok());
+            }
             return (JobResult::error("unsupported", false, reason), None);
         }
         Err(IndexError::Io(msg)) => {
@@ -237,10 +344,10 @@ pub fn run_build_index(
     }
 
     let reader = source.as_reader();
-    let idx_res = match index_multi_audio(reader, spec.video_track_idx, &spec.audio_track_idxs) {
+    let idx_res = match index_multi_audio(reader, video_track_idx, &audio_track_idxs) {
         Ok(idx) => Ok(idx),
-        Err(e) if spec.fallback_auto_audio && !spec.audio_track_idxs.is_empty() => {
-            index_multi_audio(reader, spec.video_track_idx, &[]).map_err(|_| e)
+        Err(e) if fallback_auto_audio && !audio_track_idxs.is_empty() => {
+            index_multi_audio(reader, video_track_idx, &[]).map_err(|_| e)
         }
         Err(e) => Err(e),
     };
@@ -248,6 +355,17 @@ pub fn run_build_index(
     let idx = match idx_res {
         Ok(i) => i,
         Err(IndexError::Unsupported(reason)) => {
+            if let Some(p) = probed {
+                let summary = BuildIndexResult {
+                    container: p.container.clone(),
+                    duration_ms: p.duration_ms,
+                    video_track_idx,
+                    probe: Some(p),
+                    index_unsupported_reason: reason,
+                    ..Default::default()
+                };
+                return (JobResult::success(0), serde_json::to_value(&summary).ok());
+            }
             return (JobResult::error("unsupported", false, reason), None);
         }
         Err(IndexError::Io(msg)) => {
@@ -262,6 +380,17 @@ pub fn run_build_index(
     let blob = match marshal_multi_audio_index(&idx, spec.source_mtime_ns) {
         Ok(b) => b,
         Err(IndexError::Unsupported(reason)) => {
+            if let Some(p) = probed {
+                let summary = BuildIndexResult {
+                    container: p.container.clone(),
+                    duration_ms: p.duration_ms,
+                    video_track_idx,
+                    probe: Some(p),
+                    index_unsupported_reason: reason,
+                    ..Default::default()
+                };
+                return (JobResult::success(0), serde_json::to_value(&summary).ok());
+            }
             return (JobResult::error("unsupported", false, reason), None);
         }
         Err(IndexError::Io(msg)) => {
@@ -287,6 +416,8 @@ pub fn run_build_index(
         subtitle_track_count: idx.subtitle_tracks.len(),
         keyframe_count: idx.keyframes.len(),
         blob_bytes: blob.len(),
+        probe: probed,
+        index_unsupported_reason: String::new(),
     };
 
     let result_val = serde_json::to_value(&summary).ok();
@@ -338,5 +469,34 @@ mod tests {
             index_multi_audio(&dummy, 0, &[-1]).unwrap_err(),
             IndexError::unsupported("invalid_audio_track_idx")
         );
+    }
+
+    #[test]
+    fn select_index_tracks_from_probe_matches_container_rules() {
+        use crate::probe::ProbeStreamFact;
+
+        let mkv = ProbeResult {
+            container: "mkv".to_string(),
+            streams: vec![
+                ProbeStreamFact { stream_index: 0, kind: "video".to_string(), codec: "hevc".to_string(), ..Default::default() },
+                ProbeStreamFact { stream_index: 1, kind: "audio".to_string(), codec: "truehd".to_string(), ..Default::default() },
+                ProbeStreamFact { stream_index: 2, kind: "audio".to_string(), codec: "aac".to_string(), ..Default::default() },
+                ProbeStreamFact { stream_index: 3, kind: "subtitle".to_string(), codec: "subrip".to_string(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(select_index_tracks_from_probe(&mkv), (0, vec![1, 2]));
+
+        let mp4 = ProbeResult {
+            container: "mp4".to_string(),
+            streams: vec![
+                ProbeStreamFact { stream_index: 0, kind: "video".to_string(), codec: "h264".to_string(), ..Default::default() },
+                ProbeStreamFact { stream_index: 1, kind: "audio".to_string(), codec: "aac".to_string(), ..Default::default() },
+                ProbeStreamFact { stream_index: 2, kind: "audio".to_string(), codec: "dts".to_string(), ..Default::default() },
+                ProbeStreamFact { stream_index: 3, kind: "audio".to_string(), codec: "ac3".to_string(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(select_index_tracks_from_probe(&mp4), (0, vec![1, 3]));
     }
 }

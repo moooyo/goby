@@ -346,18 +346,25 @@ func (n *Node) registerJobHandlers(
 			return nil
 		}
 
-		// Phase 2 authoritative Rust media probe for assets ingested with
-		// probe_source='pending' during Phase 1 fast scan.
-		var probedChapters []probe.ChapterFacts
+		// Phase 2 authoritative Rust media probe (+ fused goby.idx.v2 build in
+		// one helper IPC round-trip when backed by the warm Rust pool).
+		var (
+			probedChapters        []probe.ChapterFacts
+			alreadyProbed         bool
+			fusedIndexBlob        []byte
+			fusedIndexUnsupported bool
+		)
 		if asset.ProbeSource == probe.SourcePending || (asset.ProbeSource == "" && asset.Video == nil && len(asset.AudioTracks) == 0) {
-			facts, probedNow, probeErr := n.ensureAssetProbed(
+			probeRes, probeErr := n.ensureAssetProbedEx(
 				ctx,
 				asset.AssetID,
 				asset.LibraryID,
 				asset.RelPath,
+				asset.MtimeNS,
 				asset.MediaRevision,
 				backend,
 				defaultRustProbeLimit,
+				true,
 			)
 			if probeErr != nil && n.logger != nil {
 				n.logger.Warn("background rust media probe failed",
@@ -366,8 +373,11 @@ func (n *Node) registerJobHandlers(
 					"err", probeErr,
 				)
 			}
-			if probedNow {
-				probedChapters = facts.Chapters
+			if probeRes.updated {
+				alreadyProbed = true
+				probedChapters = probeRes.facts.Chapters
+				fusedIndexBlob = probeRes.indexBlob
+				fusedIndexUnsupported = probeRes.indexUnsupported
 				if refreshed, refreshedBE, rerr := n.assetResolver.ResolveAsset(ctx, payload.AssetID); rerr == nil {
 					asset = refreshed
 					if refreshedBE != nil {
@@ -380,7 +390,7 @@ func (n *Node) registerJobHandlers(
 		// Extract/promote container chapters and run fast background Intro/Credits
 		// detection for full-length videos (>= 3 minutes) regardless of whether the
 		// container/codec supports Tier 1 CMAF remux indexing.
-		markersUpdated, mErr := n.analyzeChaptersAndMarkers(ctx, asset.AssetID, backend, asset.RelPath, asset.DurationMS, probedChapters, subStore)
+		markersUpdated, mErr := n.analyzeChaptersAndMarkers(ctx, asset.AssetID, backend, asset.RelPath, asset.DurationMS, probedChapters, alreadyProbed, subStore)
 		if mErr != nil && n.logger != nil {
 			n.logger.Debug("background chapter/marker analysis skipped",
 				"asset_id", asset.AssetID,
@@ -429,29 +439,38 @@ func (n *Node) registerJobHandlers(
 			}
 		}
 
-		if n.indexBuilder == nil {
+		var raw []byte
+		switch {
+		case len(fusedIndexBlob) > 0:
+			raw = fusedIndexBlob
+		case fusedIndexUnsupported:
 			publishMarkersIfUpdated()
 			return nil
-		}
-
-		videoIdx, audioIdxs := mediaplane.ResolveIndexTrackSelection(asset)
-		raw, buildErr := n.indexBuilder.BuildMediaIndex(
-			ctx,
-			backend,
-			asset.RelPath,
-			asset.MtimeNS,
-			videoIdx,
-			audioIdxs,
-		)
-		if buildErr != nil {
-			if errors.Is(buildErr, storage.ErrNotFound) {
-				return nil
-			}
-			if errors.Is(buildErr, cmaf.ErrUnsupported) || errors.Is(buildErr, mediaplane.ErrIndexBuilderUnavailable) {
+		default:
+			if n.indexBuilder == nil {
 				publishMarkersIfUpdated()
 				return nil
 			}
-			return buildErr
+			videoIdx, audioIdxs := mediaplane.ResolveIndexTrackSelection(asset)
+			var buildErr error
+			raw, buildErr = n.indexBuilder.BuildMediaIndex(
+				ctx,
+				backend,
+				asset.RelPath,
+				asset.MtimeNS,
+				videoIdx,
+				audioIdxs,
+			)
+			if buildErr != nil {
+				if errors.Is(buildErr, storage.ErrNotFound) {
+					return nil
+				}
+				if errors.Is(buildErr, cmaf.ErrUnsupported) || errors.Is(buildErr, mediaplane.ErrIndexBuilderUnavailable) {
+					publishMarkersIfUpdated()
+					return nil
+				}
+				return buildErr
+			}
 		}
 
 		blobKey, _, err := n.blobs.Put(ctx, bytes.NewReader(raw))
@@ -1108,7 +1127,7 @@ func (n *Node) runMediaAnalysis(
 		updated = true
 	}
 
-	if markersUpdated, mErr := n.analyzeChaptersAndMarkers(ctx, payload.AssetID, backend, relPath, 0, nil, subStore); mErr != nil {
+	if markersUpdated, mErr := n.analyzeChaptersAndMarkers(ctx, payload.AssetID, backend, relPath, 0, nil, false, subStore); mErr != nil {
 		return mErr
 	} else if markersUpdated {
 		updated = true
@@ -1133,8 +1152,10 @@ func (n *Node) runMediaAnalysis(
 const defaultOnDemandProbeTimeout = 5 * time.Second
 
 type probeFlightResult struct {
-	facts   probe.AssetFacts
-	updated bool
+	facts            probe.AssetFacts
+	updated          bool
+	indexBlob        []byte
+	indexUnsupported bool
 }
 
 // onDemandProbeItem probes any pending active assets attached to detail via
@@ -1214,8 +1235,23 @@ func (n *Node) ensureAssetProbed(
 	backend storage.Backend,
 	timeout time.Duration,
 ) (probe.AssetFacts, bool, error) {
+	res, err := n.ensureAssetProbedEx(ctx, assetID, libraryID, relPath, 0, mediaRevision, backend, timeout, false)
+	return res.facts, res.updated, err
+}
+
+func (n *Node) ensureAssetProbedEx(
+	ctx context.Context,
+	assetID int64,
+	libraryID int64,
+	relPath string,
+	sourceMtimeNS int64,
+	mediaRevision int32,
+	backend storage.Backend,
+	timeout time.Duration,
+	wantIndex bool,
+) (probeFlightResult, error) {
 	if n == nil || assetID <= 0 || backend == nil || n.mediaProber == nil || n.probeRepo == nil {
-		return probe.AssetFacts{}, false, nil
+		return probeFlightResult{}, nil
 	}
 	if timeout <= 0 {
 		timeout = defaultRustProbeLimit
@@ -1224,7 +1260,37 @@ func (n *Node) ensureAssetProbed(
 	defer cancel()
 
 	run := func(flightCtx context.Context) (probeFlightResult, error) {
-		facts, err := n.mediaProber.Probe(flightCtx, backend, relPath)
+		var (
+			facts            probe.AssetFacts
+			indexBlob        []byte
+			indexUnsupported bool
+			err              error
+			usedFused        bool
+		)
+		// When running Phase 2 background probe+index against the resident Rust
+		// helper pool (default *rustMediaProber), fuse libavformat probe and
+		// goby.idx.v2 build into one single helper IPC round-trip.
+		if wantIndex && n.bgPool != nil && n.bgPool.Enabled() {
+			if _, isRustProber := n.mediaProber.(*rustMediaProber); isRustProber {
+				var unsupReason string
+				facts, indexBlob, unsupReason, err = runRustProbeAndBuildMediaIndex(
+					flightCtx,
+					n.bgPool,
+					backend,
+					relPath,
+					sourceMtimeNS,
+				)
+				if err == nil {
+					usedFused = true
+					indexUnsupported = len(indexBlob) == 0 && unsupReason != ""
+				} else if !errors.Is(err, gpupool.ErrFallbackRequired) {
+					usedFused = true
+				}
+			}
+		}
+		if !usedFused {
+			facts, err = n.mediaProber.Probe(flightCtx, backend, relPath)
+		}
 		if err != nil {
 			if !isTransientProbeError(err) {
 				if ok, merr := n.probeRepo.MarkAssetProbeFailed(flightCtx, assetID, mediaRevision); merr == nil && ok {
@@ -1294,7 +1360,12 @@ func (n *Node) ensureAssetProbed(
 				}
 			}
 		}
-		return probeFlightResult{facts: facts, updated: updated}, nil
+		return probeFlightResult{
+			facts:            facts,
+			updated:          updated,
+			indexBlob:        indexBlob,
+			indexUnsupported: indexUnsupported,
+		}, nil
 	}
 
 	var (
@@ -1306,7 +1377,7 @@ func (n *Node) ensureAssetProbed(
 	} else {
 		res, err = run(probeCtx)
 	}
-	return res.facts, res.updated, err
+	return res, err
 }
 
 func (n *Node) analyzeChaptersAndMarkers(
@@ -1316,12 +1387,13 @@ func (n *Node) analyzeChaptersAndMarkers(
 	relPath string,
 	durationMS int64,
 	knownChapters []probe.ChapterFacts,
+	alreadyProbed bool,
 	subStore ExternalSubtitleStore,
 ) (bool, error) {
 	updated := false
 	chapters := knownChapters
 	var chErr error
-	if len(chapters) == 0 && n.mediaProber != nil {
+	if !alreadyProbed && len(chapters) == 0 && n.mediaProber != nil {
 		if facts, perr := n.mediaProber.Probe(ctx, backend, relPath); perr != nil {
 			chErr = perr
 		} else {

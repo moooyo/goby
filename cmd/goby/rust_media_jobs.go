@@ -12,10 +12,12 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/kernel/bif"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/gpupool"
 	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -399,6 +401,98 @@ type rustBuildIndexSpec struct {
 	VideoTrackIdx     int    `json:"video_track_idx"`
 	AudioTrackIdxs    []int  `json:"audio_track_idxs,omitempty"`
 	FallbackAutoAudio bool   `json:"fallback_auto_audio"`
+	IncludeProbe      bool   `json:"include_probe,omitempty"`
+}
+
+type rustBuildIndexOutput struct {
+	Container              string          `json:"container"`
+	DurationMS             int64           `json:"duration_ms"`
+	VideoTrackIdx          int             `json:"video_track_idx"`
+	AudioTrackCount        int             `json:"audio_track_count"`
+	SubtitleTrackCount     int             `json:"subtitle_track_count"`
+	KeyframeCount          int             `json:"keyframe_count"`
+	BlobBytes              int             `json:"blob_bytes"`
+	Probe                  json.RawMessage `json:"probe,omitempty"`
+	IndexUnsupportedReason string          `json:"index_unsupported_reason,omitempty"`
+}
+
+// runRustProbeAndBuildMediaIndex executes Phase 2 libavformat media probing and
+// goby.idx.v2 index building in a single Rust helper IPC round-trip over one
+// SCM_RIGHTS input file descriptor. When the container/codec cannot be Tier 1
+// indexed, indexBlob is nil and indexUnsupportedReason carries the reason while
+// facts still contains the complete probed stream and chapter metadata.
+func runRustProbeAndBuildMediaIndex(
+	ctx context.Context,
+	pool *gpupool.Pool,
+	backend storage.Backend,
+	relPath string,
+	sourceMtimeNS int64,
+) (facts probe.AssetFacts, indexBlob []byte, indexUnsupportedReason string, err error) {
+	if pool == nil || !pool.Enabled() {
+		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "background helper pool disabled"}
+	}
+	inFile, streamReader, cleanup, err := openRustMediaJobInput(ctx, backend, relPath)
+	if err != nil {
+		return probe.AssetFacts{}, nil, "", err
+	}
+	defer cleanup()
+
+	// Non-POSIX backends (stream pipes) cannot be rewound between libavformat
+	// probing and pread indexing; delegate to separate probe + build_index.
+	if inFile == nil {
+		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "fused probe+index requires seekable file fd"}
+	}
+
+	spec := rustBuildIndexSpec{
+		JobID:         fmt.Sprintf("probe-idx-%d", rustMediaJobSeq.Add(1)),
+		SourceMtimeNS: sourceMtimeNS,
+		IncludeProbe:  true,
+	}
+
+	var raw []byte
+	rawRes, err := pool.RunJobWithFDs(
+		ctx,
+		helperwire.JobKindBuildIndex,
+		spec,
+		inFile,
+		streamReader,
+		true,
+		func(r io.Reader) (bool, error) {
+			data, rerr := io.ReadAll(io.LimitReader(r, cmaf.MaxIndexMemoryBytes+1))
+			if rerr != nil {
+				return false, rerr
+			}
+			if int64(len(data)) > cmaf.MaxIndexMemoryBytes {
+				return false, cmaf.ErrFallback{Reason: "index_blob_too_large"}
+			}
+			raw = data
+			return false, nil
+		},
+	)
+	if err != nil {
+		return probe.AssetFacts{}, nil, "", err
+	}
+	if len(rawRes) == 0 {
+		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "empty fused probe+index result payload"}
+	}
+	var out rustBuildIndexOutput
+	if err := json.Unmarshal(rawRes, &out); err != nil {
+		return probe.AssetFacts{}, nil, "", fmt.Errorf("rust_media_jobs: decode fused probe+index result: %w", err)
+	}
+	if len(out.Probe) == 0 {
+		return probe.AssetFacts{}, nil, "", gpupool.FallbackError{Reason: "missing probe payload in fused build_index result"}
+	}
+	facts, _, err = decodeRustProbeResult(out.Probe, ingest.ContainerHint(relPath))
+	if err != nil {
+		return probe.AssetFacts{}, nil, "", fmt.Errorf("rust_media_jobs: decode fused probe facts: %w", err)
+	}
+	if len(raw) > 0 {
+		if _, _, verr := cmaf.UnmarshalMultiAudioSummary(raw, 0); verr != nil {
+			return facts, nil, "invalid_index_blob", nil
+		}
+		indexBlob = raw
+	}
+	return facts, indexBlob, strings.TrimSpace(out.IndexUnsupportedReason), nil
 }
 
 // runRustBuildMediaIndex dispatches a `build_index` job to the resident Rust
