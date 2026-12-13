@@ -1231,6 +1231,177 @@ func TestPlaybackSessionGridInterlacedAndFontURLs(t *testing.T) {
 	}
 }
 
+func TestPlaybackSessionPerTrackSubtitleFontURLs(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	evBus := bus.NewMemoryBus("node-font-test")
+	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+		identity.WithBcryptCost(bcrypt.MinCost),
+		identity.WithClock(nowFn),
+	)
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	_, err := idSvc.CreateUser(context.Background(), identity.CreateUserInput{
+		Username:         "animefan",
+		Password:         "anime-password-123",
+		Role:             identity.RoleAdmin,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	blobStore := blob.NewMemoryStore()
+	assCHS := "[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default,SubFont\n[Events]\nFormat: Style, Text\nDialogue: Default,字幕测试\n"
+	assKey, _, err := blobStore.Put(context.Background(), strings.NewReader(assCHS))
+	if err != nil {
+		t.Fatalf("put ass: %v", err)
+	}
+	fontBytes1 := append([]byte{0x00, 0x01, 0x00, 0x00}, bytes.Repeat([]byte("A"), 2048)...)
+	fontKey1, _, err := blobStore.Put(context.Background(), bytes.NewReader(fontBytes1))
+	if err != nil {
+		t.Fatalf("put font1: %v", err)
+	}
+
+	catRepo := newStubCatalogRepo()
+	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Anime", Kind: catalog.LibraryKindMovie, ItemCount: 1}
+	summary := catalog.ItemSummary{
+		ID:          303,
+		LibraryID:   1,
+		Kind:        catalog.KindMovie,
+		Title:       "Subsetted Anime",
+		SortTitle:   "Subsetted Anime",
+		DurationMS:  120_000,
+		AddedAtUnix: now.UnixMilli(),
+	}
+	catRepo.shards[1] = []catalog.ItemSummary{summary}
+	catRepo.details[303] = &catalog.ItemDetail{
+		ItemSummary: summary,
+		Versions: []catalog.MediaVersion{{
+			ID: 3001, ItemID: 303, Label: "1080p", IsDefault: true,
+			Assets: []catalog.MediaAsset{{
+				ID: 701, VersionID: 3001, LibraryID: 1, RelPath: "anime/ep1.mp4",
+				Container: "mp4", DurationMS: 120_000, BitrateBPS: 4_000_000, MediaRevision: 1, Status: "active",
+				Streams: []catalog.MediaStream{
+					{AssetID: 701, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+					{AssetID: 701, StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true},
+					{AssetID: 701, StreamIndex: 2, Kind: "subtitle", Codec: "ass", Language: "zh", BlobKey: assKey, IsDefault: true},
+				},
+				Attachments: []catalog.MediaAttachment{
+					{AssetID: 701, Filename: "SubFont.ttf", MimeType: "font/ttf", BlobKey: fontKey1},
+				},
+			}},
+		}},
+	}
+	catIdx := catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20})
+	catSvc := catalog.NewService(catIdx, catRepo)
+	if err := catSvc.RefreshAll(context.Background()); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: bytes.Repeat([]byte("k"), 32)}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"anime/ep1.mp4": []byte("mp4")})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:      signer,
+		Revocations: idSvc.RevocationCache(),
+		Blobs:       blobStore,
+		Assets: &staticTestAssetResolver{
+			meta: mediaplane.AssetMeta{
+				AssetID:       701,
+				RelPath:       "anime/ep1.mp4",
+				MediaRevision: 1,
+				Subtitles:     []mediaplane.SubtitleMeta{{Index: 2, Codec: "ass", Language: "zh", BlobKey: assKey}},
+				Attachments:   []mediaplane.AttachmentMeta{{Filename: "SubFont.ttf", MimeType: "font/ttf", BlobKey: fontKey1}},
+			},
+			backend: memBackend,
+		},
+		Now: nowFn,
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+	fakeWOFF2 := []byte("wOF2subset-ok")
+	mpSvc.SetExternalFontSubsetter(func(_ context.Context, _ []byte, _ uint32, _ []uint32, _ string) ([]byte, string, error) {
+		return fakeWOFF2, "font/woff2", nil
+	})
+
+	h := apiv1.NewHandler(apiv1.Config{
+		NodeID:     "node-font-test",
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		MediaPlane: mpSvc,
+		Now:        nowFn,
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/api/v1/", h.Routes())
+	mux.Handle("/media/v1/", mpSvc.Handler())
+
+	loginRec := doJSON(t, mux, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"username": "animefan",
+		"password": "anime-password-123",
+	})
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp apiv1.LoginResponse
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginResp)
+
+	subIdx := 2
+	sessRec := doJSON(t, mux, http.MethodPost, "/api/v1/playback/sessions", loginResp.AccessToken, apiv1.CreatePlaybackSessionRequest{
+		ItemID:          303,
+		PreferredSubIdx: &subIdx,
+		Client: apiv1.ClientCapability{
+			Containers:       []string{"mp4"},
+			VideoCodecs:      []string{"h264"},
+			AudioCodecs:      []string{"aac"},
+			MaxWidth:         1920,
+			MaxHeight:        1080,
+			MaxBitrateBPS:    20_000_000,
+			MaxAudioChannels: 2,
+			ClientASS:        true,
+		},
+	})
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("session status=%d body=%s", sessRec.Code, sessRec.Body.String())
+	}
+	var sess apiv1.PlaybackSessionResponse
+	if err := json.Unmarshal(sessRec.Body.Bytes(), &sess); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+	if len(sess.SubtitleTracks) != 1 || len(sess.SubtitleTracks[0].FontURLs) != 1 {
+		t.Fatalf("expected 1 per-track font_url on ASS subtitle, got %+v", sess.SubtitleTracks)
+	}
+	subFontURL := sess.SubtitleTracks[0].FontURLs[0]
+	if !strings.Contains(subFontURL, "/media/v1/assets/701/sub/2/fonts/"+fontKey1) {
+		t.Fatalf("unexpected per-track font URL: %q", subFontURL)
+	}
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, subFontURL, nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "font/woff2" || !bytes.Equal(rec.Body.Bytes(), fakeWOFF2) {
+		t.Fatalf("GET %q = (%d, %q, %q), want (200, font/woff2, %q)", subFontURL, rec.Code, rec.Header().Get("Content-Type"), rec.Body.Bytes(), fakeWOFF2)
+	}
+}
+
+type staticTestAssetResolver struct {
+	meta    mediaplane.AssetMeta
+	backend storage.Backend
+}
+
+func (r *staticTestAssetResolver) ResolveAsset(_ context.Context, assetID int64) (mediaplane.AssetMeta, storage.Backend, error) {
+	if assetID != r.meta.AssetID {
+		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
+	}
+	return r.meta, r.backend, nil
+}
+
 func TestPlaybackSessionTicketGrantsAndProgressNotFound(t *testing.T) {
 	env := setupTestEnv(t)
 	ctx := context.Background()

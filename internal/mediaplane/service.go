@@ -240,6 +240,7 @@ type Service struct {
 	indexCache        *mediaIndexCache
 	clusterCache      *mkvClusterCache
 	imaging           *imageService
+	fonts             *fontService
 	llhls             *llhlsTracker
 
 	onIndexMiss      func(ctx context.Context, asset AssetMeta)
@@ -302,6 +303,7 @@ func NewService(cfg Config) (*Service, error) {
 		indexCache:        newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
 		clusterCache:      newMKVClusterCache(cfg.MKVClusterCacheMaxBytes),
 		imaging:           newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
+		fonts:             newFontService(),
 		llhls:             newLLHLSTracker(defaultLLHLSMaxStreams),
 		indexBuilder:      cfg.IndexBuilder,
 		onIndexMiss:       cfg.OnIndexMiss,

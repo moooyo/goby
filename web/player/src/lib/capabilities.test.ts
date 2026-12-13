@@ -100,6 +100,7 @@ test('resolveAssFontUrls resolves trusted /media/v1/ font URLs, deduplicates, an
       '/media/v1/blobs/aaa111?ticket=t1',
       'https://evil.example.net/media/v1/blobs/bbb222',
       '/media/v1/blobs/ccc333?ticket=t2',
+      '/media/v1/assets/42/sub/2/fonts/ddd444?face=2&ticket=t3',
       '',
     ],
     (raw) => client.resolveMediaUrl(raw),
@@ -108,6 +109,7 @@ test('resolveAssFontUrls resolves trusted /media/v1/ font URLs, deduplicates, an
   assert.deepEqual(urls, [
     'https://goby.example.com/media/v1/blobs/aaa111?ticket=t1',
     'https://goby.example.com/media/v1/blobs/ccc333?ticket=t2',
+    'https://goby.example.com/media/v1/assets/42/sub/2/fonts/ddd444?face=2&ticket=t3',
   ]);
 });
 

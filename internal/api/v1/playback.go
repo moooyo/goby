@@ -15,6 +15,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/mediaplane"
 )
 
 // ClientCapability is the protocol-neutral JSON wire form of playback.ClientCapability.
@@ -181,15 +182,16 @@ type AudioTrackDTO struct {
 
 // SubtitleTrackDTO describes a selectable subtitle stream and its optional signed URL.
 type SubtitleTrackDTO struct {
-	Index      int    `json:"index"`
-	Codec      string `json:"codec"`
-	Language   string `json:"language,omitempty"`
-	Title      string `json:"title,omitempty"`
-	IsDefault  bool   `json:"is_default"`
-	IsForced   bool   `json:"is_forced"`
-	IsExternal bool   `json:"is_external"`
-	BlobKey    string `json:"blob_key,omitempty"`
-	URL        string `json:"url,omitempty"`
+	Index      int      `json:"index"`
+	Codec      string   `json:"codec"`
+	Language   string   `json:"language,omitempty"`
+	Title      string   `json:"title,omitempty"`
+	IsDefault  bool     `json:"is_default"`
+	IsForced   bool     `json:"is_forced"`
+	IsExternal bool     `json:"is_external"`
+	BlobKey    string   `json:"blob_key,omitempty"`
+	URL        string   `json:"url,omitempty"`
+	FontURLs   []string `json:"font_urls,omitempty"`
 }
 
 // MarkerDTO describes a timed chapter, intro, recap, or credits segment in milliseconds.
@@ -416,6 +418,20 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 	audioTracks := make([]AudioTrackDTO, 0)
 	subTracks := make([]SubtitleTrackDTO, 0)
 	blobClaims := blobClaimsForPrincipal(principal)
+
+	fontAssetMeta := mediaplane.AssetMeta{
+		AssetID:       asset.ID,
+		MediaRevision: asset.MediaRevision,
+		Attachments:   make([]mediaplane.AttachmentMeta, 0, len(asset.Attachments)),
+	}
+	for _, att := range asset.Attachments {
+		fontAssetMeta.Attachments = append(fontAssetMeta.Attachments, mediaplane.AttachmentMeta{
+			Filename: att.Filename,
+			MimeType: att.MimeType,
+			BlobKey:  att.BlobKey,
+		})
+	}
+
 	for _, st := range asset.Streams {
 		switch strings.ToLower(strings.TrimSpace(st.Kind)) {
 		case "audio":
@@ -444,6 +460,16 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 				if signedURL, bErr := h.mediaPlane.SignedBlobURL(st.BlobKey, blobClaims, h.ticketTTL); bErr == nil {
 					subDTO.URL = signedURL
 				}
+			}
+			if h.mediaPlane != nil && len(fontAssetMeta.Attachments) > 0 {
+				subDTO.FontURLs = h.mediaPlane.PlanSubtitleFontURLs(r.Context(), fontAssetMeta, mediaplane.SubtitleMeta{
+					Index:      int(st.StreamIndex),
+					Codec:      st.Codec,
+					Language:   st.Language,
+					Title:      st.Title,
+					IsExternal: st.IsExternal,
+					BlobKey:    st.BlobKey,
+				}, tok)
 			}
 			subTracks = append(subTracks, subDTO)
 		}

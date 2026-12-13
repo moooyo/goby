@@ -3,6 +3,7 @@ mod av;
 mod bif;
 mod detect_markers;
 mod extract_subs;
+mod font_subset;
 mod hw;
 mod imaging;
 mod index;
@@ -263,6 +264,7 @@ fn emit_ready(
             "build_bif".to_string(),
             "resize_image".to_string(),
             "detect_markers".to_string(),
+            "subset_font".to_string(),
         ],
         max_concurrent_jobs: 1,
     };
@@ -614,6 +616,39 @@ fn execute_job(
                 };
                 let jid = spec.job_id.clone();
                 let (r, val) = detect_markers::run_detect_markers(&spec, in_file, cancel);
+                (jid, r, val)
+            }
+            "subset_font" => {
+                let spec = match font_subset::parse_subset_font_spec(pending.spec) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        drop(in_file);
+                        drop(out_file);
+                        emit_job_error(
+                            ctrl_writer,
+                            req_id,
+                            "",
+                            "invalid_request",
+                            &format!("malformed subset_font spec JSON: {}", e),
+                            true,
+                        );
+                        return;
+                    }
+                };
+                let Some(out_file) = out_file else {
+                    drop(in_file);
+                    emit_job_error(
+                        ctrl_writer,
+                        req_id,
+                        &spec.job_id,
+                        "invalid_request",
+                        "subset_font job requires an attached 'out' fd",
+                        true,
+                    );
+                    return;
+                };
+                let jid = spec.job_id.clone();
+                let (r, val) = font_subset::run_subset_font(&spec, in_file, out_file, cancel);
                 (jid, r, val)
             }
             other => {

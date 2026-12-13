@@ -1,0 +1,357 @@
+package mediaplane
+
+import (
+	"bytes"
+	"container/list"
+	"context"
+	"encoding/binary"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf16"
+
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+type fontTestNameRec struct {
+	platformID uint16
+	encodingID uint16
+	langID     uint16
+	nameID     uint16
+	text       string
+}
+
+func makeTestSFNT(recs []fontTestNameRec, padBytes int) []byte {
+	var strBuf bytes.Buffer
+	type encRec struct {
+		p, e, l, n, ln, off uint16
+	}
+	var enc []encRec
+	for _, r := range recs {
+		off := uint16(strBuf.Len())
+		u16 := utf16.Encode([]rune(r.text))
+		raw := make([]byte, len(u16)*2)
+		for i, v := range u16 {
+			binary.BigEndian.PutUint16(raw[i*2:i*2+2], v)
+		}
+		strBuf.Write(raw)
+		enc = append(enc, encRec{r.platformID, r.encodingID, r.langID, r.nameID, uint16(len(raw)), off})
+	}
+	var nameTbl bytes.Buffer
+	_ = binary.Write(&nameTbl, binary.BigEndian, uint16(0))
+	_ = binary.Write(&nameTbl, binary.BigEndian, uint16(len(enc)))
+	_ = binary.Write(&nameTbl, binary.BigEndian, uint16(6+len(enc)*12))
+	for _, r := range enc {
+		_ = binary.Write(&nameTbl, binary.BigEndian, r.p)
+		_ = binary.Write(&nameTbl, binary.BigEndian, r.e)
+		_ = binary.Write(&nameTbl, binary.BigEndian, r.l)
+		_ = binary.Write(&nameTbl, binary.BigEndian, r.n)
+		_ = binary.Write(&nameTbl, binary.BigEndian, r.ln)
+		_ = binary.Write(&nameTbl, binary.BigEndian, r.off)
+	}
+	nameTbl.Write(strBuf.Bytes())
+
+	var sfnt bytes.Buffer
+	_ = binary.Write(&sfnt, binary.BigEndian, uint32(0x00010000))
+	_ = binary.Write(&sfnt, binary.BigEndian, uint16(1))
+	_ = binary.Write(&sfnt, binary.BigEndian, uint16(16))
+	_ = binary.Write(&sfnt, binary.BigEndian, uint16(0))
+	_ = binary.Write(&sfnt, binary.BigEndian, uint16(0))
+	_ = binary.Write(&sfnt, binary.BigEndian, uint32(0x6E616D65)) // "name"
+	_ = binary.Write(&sfnt, binary.BigEndian, uint32(0))
+	_ = binary.Write(&sfnt, binary.BigEndian, uint32(28))
+	_ = binary.Write(&sfnt, binary.BigEndian, uint32(nameTbl.Len()))
+	sfnt.Write(nameTbl.Bytes())
+	if padBytes > 0 {
+		sfnt.Write(make([]byte, padBytes))
+	}
+	return sfnt.Bytes()
+}
+
+func makeTestTTC(faces [][]fontTestNameRec, padBytes int) []byte {
+	n := uint32(len(faces))
+	var out bytes.Buffer
+	out.Write(make([]byte, 12+int(n)*4))
+	offsets := make([]uint32, n)
+	for i, recs := range faces {
+		for out.Len()%4 != 0 {
+			out.WriteByte(0)
+		}
+		faceOff := uint32(out.Len())
+		offsets[i] = faceOff
+		sfnt := makeTestSFNT(recs, 0)
+		rel := binary.BigEndian.Uint32(sfnt[20:24])
+		binary.BigEndian.PutUint32(sfnt[20:24], faceOff+rel)
+		out.Write(sfnt)
+	}
+	if padBytes > 0 {
+		out.Write(make([]byte, padBytes))
+	}
+	buf := out.Bytes()
+	binary.BigEndian.PutUint32(buf[0:4], 0x74746366) // "ttcf"
+	binary.BigEndian.PutUint32(buf[4:8], 0x00010000)
+	binary.BigEndian.PutUint32(buf[8:12], n)
+	for i, off := range offsets {
+		binary.BigEndian.PutUint32(buf[12+i*4:16+i*4], off)
+	}
+	return buf
+}
+
+func TestPlanAndServeSubtitleFontSubsetCachingAndFallback(t *testing.T) {
+	ctx := context.Background()
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte("0123456789abcdef0123456789abcdef")},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	store := blob.NewMemoryStore()
+
+	assCHS := `[V4+ Styles]
+Format: Name, Fontname
+Style: Default,方正兰亭黑_GBK
+Style: Sign,Noto Sans CJK SC
+[Events]
+Format: Style, Text
+Dialogue: Default,简体中文字幕
+Dialogue: Sign,看板文字
+`
+	assBlobKey, _, err := store.Put(ctx, strings.NewReader(assCHS))
+	if err != nil {
+		t.Fatalf("put ass: %v", err)
+	}
+
+	fontSCBytes := makeTestSFNT([]fontTestNameRec{
+		{platformID: 3, encodingID: 1, langID: 0x0804, nameID: 1, text: "方正兰亭黑_GBK"},
+	}, 4096)
+	fontSCKey, _, err := store.Put(ctx, bytes.NewReader(fontSCBytes))
+	if err != nil {
+		t.Fatalf("put fontSC: %v", err)
+	}
+
+	fontJPBytes := makeTestSFNT([]fontTestNameRec{
+		{platformID: 3, encodingID: 1, langID: 0x0411, nameID: 1, text: "小塚ゴシック Pr6N"},
+	}, 4096)
+	fontJPKey, _, err := store.Put(ctx, bytes.NewReader(fontJPBytes))
+	if err != nil {
+		t.Fatalf("put fontJP: %v", err)
+	}
+
+	fontTTCBytes := makeTestTTC([][]fontTestNameRec{
+		{{platformID: 3, encodingID: 1, langID: 0x0409, nameID: 1, text: "Noto Sans CJK JP"}},
+		{{platformID: 3, encodingID: 1, langID: 0x0409, nameID: 1, text: "Noto Sans CJK TC"}},
+		{{platformID: 3, encodingID: 1, langID: 0x0409, nameID: 1, text: "Noto Sans CJK SC"}},
+	}, 4096)
+	fontTTCKey, _, err := store.Put(ctx, bytes.NewReader(fontTTCBytes))
+	if err != nil {
+		t.Fatalf("put fontTTC: %v", err)
+	}
+
+	unrelatedKey, _, err := store.Put(ctx, strings.NewReader("not-attached-to-asset"))
+	if err != nil {
+		t.Fatalf("put unrelated: %v", err)
+	}
+
+	asset := AssetMeta{
+		AssetID:       42,
+		RelPath:       "anime/ep01.mkv",
+		MediaRevision: 1,
+		Subtitles: []SubtitleMeta{
+			{Index: 2, Codec: "ass", Language: "zh", BlobKey: assBlobKey},
+			{Index: 3, Codec: "srt", Language: "en"},
+		},
+		Attachments: []AttachmentMeta{
+			{Filename: "FZLTHJW.TTF", MimeType: "font/ttf", BlobKey: fontSCKey},
+			{Filename: "KozGoPr6N.otf", MimeType: "font/otf", BlobKey: fontJPKey},
+			{Filename: "NotoSansCJK.ttc", MimeType: "application/x-truetype-font", BlobKey: fontTTCKey},
+		},
+	}
+
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"anime/ep01.mkv": []byte("stub"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	resolver := &mapAssetResolver{
+		assets:  map[int64]AssetMeta{42: asset},
+		backend: memBackend,
+	}
+	svc, err := NewService(Config{
+		Signer: signer,
+		Assets: resolver,
+		Blobs:  store,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	tok, _, err := signer.Sign(ticket.Claims{
+		UserID:        1,
+		SessionID:     1,
+		AssetID:       42,
+		MediaRevision: 1,
+		AuthGen:       1,
+		AllowedPrefix: "/media/v1/assets/42/",
+	}, time.Now(), time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	// 1. PlanSubtitleFontURLs selects ONLY fontSC (face 0) + fontTTC (face=2), dropping unreferenced fontJP.
+	planned := svc.PlanSubtitleFontURLs(ctx, asset, asset.Subtitles[0], tok)
+	if len(planned) != 2 {
+		t.Fatalf("planned font URLs = %#v, want 2 (SC + TTC face 2)", planned)
+	}
+	if !strings.Contains(planned[0], "/sub/2/fonts/"+fontSCKey+"?") {
+		t.Fatalf("planned[0] = %q, want fontSC subset URL", planned[0])
+	}
+	if !strings.Contains(planned[1], "/sub/2/fonts/"+fontTTCKey+"?face=2&") {
+		t.Fatalf("planned[1] = %q, want fontTTC face=2 subset URL", planned[1])
+	}
+	// Non-ASS tracks return nil.
+	if srtURLs := svc.PlanSubtitleFontURLs(ctx, asset, asset.Subtitles[1], tok); len(srtURLs) != 0 {
+		t.Fatalf("expected no font URLs for SRT track, got %v", srtURLs)
+	}
+
+	// 2. Wire stub subsetter and verify cold miss -> L1 hit -> 304 -> L2 hit -> singleflight.
+	var calls atomic.Int32
+	fakeWOFF2 := append([]byte("wOF2"), bytes.Repeat([]byte{0x42}, 128)...)
+	svc.SetExternalFontSubsetter(func(_ context.Context, src []byte, faceIndex uint32, codepoints []uint32, outputFormat string) ([]byte, string, error) {
+		calls.Add(1)
+		if outputFormat != "woff2" {
+			t.Errorf("outputFormat = %q, want woff2", outputFormat)
+		}
+		if !slices.Contains(codepoints, uint32('简')) || !slices.Contains(codepoints, uint32('看')) {
+			t.Errorf("expected CJK dialogue codepoints in subset request")
+		}
+		if len(src) < 100 {
+			t.Errorf("unexpectedly small input font len=%d", len(src))
+		}
+		// Encode faceIndex into payload byte so we can assert TTC face forwarding.
+		out := append([]byte(nil), fakeWOFF2...)
+		out[4] = byte(faceIndex)
+		return out, "font/woff2", nil
+	})
+
+	handler := svc.Handler()
+
+	// Cold miss on TTC face=2.
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, planned[1], nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("GET cold subset status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	if got := rec1.Header().Get("Content-Type"); got != "font/woff2" {
+		t.Fatalf("Content-Type = %q, want font/woff2", got)
+	}
+	if got := rec1.Header().Get("X-Goby-Font-Subset"); got != "miss" {
+		t.Fatalf("X-Goby-Font-Subset = %q, want miss", got)
+	}
+	if rec1.Body.Bytes()[4] != 2 {
+		t.Fatalf("expected faceIndex=2 forwarded to subsetter, got %d", rec1.Body.Bytes()[4])
+	}
+	etag := rec1.Header().Get("ETag")
+	if etag == "" {
+		t.Fatalf("missing ETag header")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("subsetter calls = %d, want 1", calls.Load())
+	}
+
+	// L1 cache hit.
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, planned[1], nil))
+	if rec2.Code != http.StatusOK || rec2.Header().Get("X-Goby-Font-Subset") != "hit" {
+		t.Fatalf("L1 hit status=%d header=%q", rec2.Code, rec2.Header().Get("X-Goby-Font-Subset"))
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected L1 hit with 0 new subsetter calls, got %d", calls.Load())
+	}
+
+	// Conditional 304.
+	req304 := httptest.NewRequest(http.MethodGet, planned[1], nil)
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	handler.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("If-None-Match status = %d, want 304", rec304.Code)
+	}
+
+	// Clear L1 -> L2 hit with 0 new subsetter calls.
+	svc.fonts.l1Mu.Lock()
+	svc.fonts.l1Map = make(map[string]*list.Element)
+	svc.fonts.l1Order.Init()
+	svc.fonts.l1Bytes = 0
+	svc.fonts.l1Mu.Unlock()
+
+	recL2 := httptest.NewRecorder()
+	handler.ServeHTTP(recL2, httptest.NewRequest(http.MethodGet, planned[1], nil))
+	if recL2.Code != http.StatusOK || recL2.Header().Get("X-Goby-Font-Subset") != "hit" {
+		t.Fatalf("L2 hit status=%d header=%q", recL2.Code, recL2.Header().Get("X-Goby-Font-Subset"))
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected L2 hit with 0 new subsetter calls, got %d", calls.Load())
+	}
+
+	// 3. Singleflight coalescing under concurrent cold requests on fontSC.
+	gate := make(chan struct{})
+	var scCalls atomic.Int32
+	svc.SetExternalFontSubsetter(func(_ context.Context, _ []byte, _ uint32, _ []uint32, _ string) ([]byte, string, error) {
+		scCalls.Add(1)
+		<-gate
+		return fakeWOFF2, "font/woff2", nil
+	})
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRecorder()
+			handler.ServeHTTP(r, httptest.NewRequest(http.MethodGet, planned[0], nil))
+			if r.Code != http.StatusOK {
+				t.Errorf("concurrent GET status=%d", r.Code)
+			}
+		}()
+	}
+	time.Sleep(30 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	if scCalls.Load() != 1 {
+		t.Fatalf("expected singleflight to coalesce 6 concurrent requests into 1 call, got %d", scCalls.Load())
+	}
+
+	// 4. Transparent passthrough when subsetter errors.
+	svc.SetExternalFontSubsetter(func(_ context.Context, _ []byte, _ uint32, _ []uint32, _ string) ([]byte, string, error) {
+		return nil, "", errors.New("corrupt font table")
+	})
+	jpURL := buildSubtitleFontURL(42, 2, fontJPKey, 0, tok)
+	recFallback := httptest.NewRecorder()
+	handler.ServeHTTP(recFallback, httptest.NewRequest(http.MethodGet, jpURL, nil))
+	if recFallback.Code != http.StatusOK {
+		t.Fatalf("fallback status=%d, want 200", recFallback.Code)
+	}
+	if recFallback.Header().Get("X-Goby-Font-Subset") != "passthrough" {
+		t.Fatalf("fallback header=%q, want passthrough", recFallback.Header().Get("X-Goby-Font-Subset"))
+	}
+	if !bytes.Equal(recFallback.Body.Bytes(), fontJPBytes) {
+		t.Fatalf("fallback body len=%d, want exact original font bytes len=%d", recFallback.Body.Len(), len(fontJPBytes))
+	}
+
+	// 5. Security invariant: unrelated blobKey not attached to asset returns 404.
+	badURL := buildSubtitleFontURL(42, 2, unrelatedKey, 0, tok)
+	rec404 := httptest.NewRecorder()
+	handler.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, badURL, nil))
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("unrelated blob status=%d, want 404", rec404.Code)
+	}
+}

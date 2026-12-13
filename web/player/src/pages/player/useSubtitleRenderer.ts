@@ -110,7 +110,11 @@ export function useSubtitleRenderer({
           const bundle = await loadJassubRuntime();
           if (controller.signal.aborted) return;
 
-          const embeddedFontUrls = resolveAssFontUrls(session.font_urls, (rawUrl) =>
+          const rawFontUrls =
+            track.font_urls && track.font_urls.length > 0
+              ? track.font_urls
+              : session.font_urls;
+          const embeddedFontUrls = resolveAssFontUrls(rawFontUrls, (rawUrl) =>
             api.resolveMediaUrl(rawUrl),
           );
 

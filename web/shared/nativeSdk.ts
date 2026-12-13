@@ -306,6 +306,7 @@ export interface SubtitleTrackDTO {
   is_external: boolean;
   blob_key?: string;
   url?: string;
+  font_urls?: string[];
 }
 
 export interface MarkerDTO {

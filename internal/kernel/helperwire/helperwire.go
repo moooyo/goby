@@ -65,6 +65,7 @@ const (
 	JobKindBuildBIF      = "build_bif"
 	JobKindResizeImage   = "resize_image"
 	JobKindDetectMarkers = "detect_markers"
+	JobKindSubsetFont    = "subset_font"
 )
 
 // File descriptor role constants carried in Message.FDs.

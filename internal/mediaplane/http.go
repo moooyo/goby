@@ -59,6 +59,7 @@ func (s *Service) Handler() http.Handler {
 	// WebVTT HLS subtitle playlists & tracks (shared across Tier 1, Tier 2, and Tier 3)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/main.m3u8", s.handleSubtitlePlaylist)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/sub.vtt", s.handleSubtitleVTT)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/sub/{track}/fonts/{blobKey}", s.handleSubtitleFont)
 
 	// Trickplay BIF scrub thumbnails (authenticated via asset capability ticket)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/trickplay.bif", s.handleTrickplayBIF)
@@ -479,6 +480,34 @@ func (s *Service) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.ServeTrickplayBIF(r.Context(), w, r, assetID); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleSubtitleFont(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var faceIndex uint32
+	if rawFace := strings.TrimSpace(r.URL.Query().Get("face")); rawFace != "" {
+		v, pErr := strconv.ParseUint(rawFace, 10, 32)
+		if pErr != nil || v >= maxFontSubsetFaceIndex {
+			writeError(w, ErrInvalidRequest)
+			return
+		}
+		faceIndex = uint32(v)
+	}
+	if err := s.ServeSubtitleFont(
+		r.Context(),
+		w,
+		r,
+		assetID,
+		r.PathValue("track"),
+		r.PathValue("blobKey"),
+		faceIndex,
+	); err != nil {
 		writeError(w, err)
 	}
 }

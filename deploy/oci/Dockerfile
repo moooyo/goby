@@ -52,12 +52,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       cargo \
       bindgen \
       clang \
+      g++ \
       pkg-config \
       libavformat-dev \
       libavcodec-dev \
       libavfilter-dev \
       libavutil-dev \
       libswresample-dev \
+      libharfbuzz-dev \
+      libwoff-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY cmd/goby-gpu-helper ./cmd/goby-gpu-helper
 COPY cmd/goby-search ./cmd/goby-search
@@ -77,6 +80,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libavfilter10 \
       libavutil59 \
       libswresample5 \
+      libharfbuzz-subset0 \
+      libwoff1 \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/locale/* \
     && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby \
     && mkdir -p /var/lib/goby/blobs /var/lib/goby/search-index /var/cache/goby/segcache /media \

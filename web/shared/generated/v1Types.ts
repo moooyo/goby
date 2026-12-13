@@ -1078,6 +1078,26 @@ export interface V1Operations {
       200: unknown;
     };
   };
+  /** Per-track subsetted (WOFF2/SFNT) embedded font for client ASS rendering with transparent raw fallback */
+  serveSubtitleFont: {
+    method: 'GET';
+    path: '/media/v1/assets/{assetId}/sub/{track}/fonts/{blobKey}';
+    pathParams: {
+      assetId: number;
+      track: string;
+      blobKey: string;
+    };
+    queryParams: {
+      face?: number;
+    };
+    responses: {
+      200: unknown;
+      304: void;
+      401: unknown;
+      403: unknown;
+      404: unknown;
+    };
+  };
   /** Immutable Roku/Emby/Jellyfin BIF v0 trickplay scrub thumbnail archive for an asset */
   serveTrickplayBIF: {
     method: 'GET';
@@ -1195,6 +1215,7 @@ export interface V1Routes {
   'GET /media/v1/assets/{assetId}/transcode-ts/{profile}/{track}/seg/{segment}': V1Operations['serveTranscodeTSSegment'];
   'GET /media/v1/assets/{assetId}/sub/{track}/main.m3u8': V1Operations['serveSubtitlePlaylist'];
   'GET /media/v1/assets/{assetId}/sub/{track}/sub.vtt': V1Operations['serveSubtitleVTT'];
+  'GET /media/v1/assets/{assetId}/sub/{track}/fonts/{blobKey}': V1Operations['serveSubtitleFont'];
   'GET /media/v1/assets/{assetId}/trickplay.bif': V1Operations['serveTrickplayBIF'];
   'GET /media/v1/blobs/{blobKey}': V1Operations['serveBlob'];
   'GET /media/v1/images/{blobKey}': V1Operations['serveImage'];

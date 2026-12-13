@@ -798,6 +798,34 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			}
 			return out.Bytes(), ct, nil
 		})
+		mediaPlaneSvc.SetExternalFontSubsetter(func(rctx context.Context, src []byte, faceIndex uint32, codepoints []uint32, outputFormat string) ([]byte, string, error) {
+			if !bgPool.Enabled() {
+				return nil, "", gpupool.ErrFallbackRequired
+			}
+			var out bytes.Buffer
+			rawRes, rerr := bgPool.RunJobWithFDs(rctx, helperwire.JobKindSubsetFont, map[string]any{
+				"job_id":        "font-subset",
+				"face_index":    faceIndex,
+				"codepoints":    codepoints,
+				"output_format": outputFormat,
+			}, nil, bytes.NewReader(src), true, func(r io.Reader) (bool, error) {
+				_, cerr := io.Copy(&out, r)
+				return false, cerr
+			})
+			if rerr != nil {
+				return nil, "", rerr
+			}
+			ct := ""
+			if len(rawRes) > 0 {
+				var meta struct {
+					ContentType string `json:"content_type"`
+				}
+				if json.Unmarshal(rawRes, &meta) == nil {
+					ct = meta.ContentType
+				}
+			}
+			return out.Bytes(), ct, nil
+		})
 	}
 	indexBuilder := deps.MediaIndexBuilder
 	if indexBuilder == nil && bgPool != nil {
