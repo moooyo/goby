@@ -42,10 +42,17 @@ import { usePlayerChrome } from './player/usePlayerChrome.ts';
 import { usePlayerInput } from './player/usePlayerInput.ts';
 import { useMediaSession } from './player/useMediaSession.ts';
 import { isWasmAudioActiveForSession } from '../lib/playerStats.ts';
+import {
+  formatVideoFitLabel,
+  formatVideoFitShortBadge,
+  nextVideoFitMode,
+  type VideoFitMode,
+} from '../lib/videoFit.ts';
 import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
 import { PlayerOverlays } from './player/PlayerOverlays.tsx';
 import { PlayerTopBar } from './player/PlayerTopBar.tsx';
 import { PlayerControlsBar } from './player/PlayerControlsBar.tsx';
+import { Icon } from '../components/Icons';
 
 export function PlayerPage({
   itemId,
@@ -94,6 +101,8 @@ export function PlayerPage({
   const [controlsFocused, setControlsFocused] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showStats, setShowStats] = useState(false);
+  const [videoFit, setVideoFit] = useState<VideoFitMode>('contain');
+  const [longPressBoostRate, setLongPressBoostRate] = useState<number | null>(null);
   const [showMobileSheet, setShowMobileSheet] = useState(false);
 
   const [selectedAudioIdx, setSelectedAudioIdx] = useState<number | undefined>(undefined);
@@ -628,7 +637,32 @@ export function PlayerPage({
 
   const effectiveDurationMs = Math.max(durationMs, session?.duration_ms ?? 0, 1);
 
-  const { handleVideoPointerDown, handleVideoClick } = usePlayerInput({
+  const cycleVideoFit = useCallback(() => {
+    setVideoFit((prev) => {
+      const next = nextVideoFitMode(prev);
+      flashHud(`Zoom: ${formatVideoFitLabel(next)}`, 'fullscreen');
+      return next;
+    });
+  }, [flashHud]);
+
+  const handleTemporarySpeedChange = useCallback((boostRate: number | null) => {
+    setLongPressBoostRate(boostRate);
+    const v = videoRef.current;
+    if (!v) return;
+    v.playbackRate = boostRate ?? playbackRateRef.current;
+  }, [videoRef, playbackRateRef]);
+
+  const isVideoPaused = useCallback(() => {
+    const v = videoRef.current;
+    return !v || v.paused;
+  }, [videoRef]);
+
+  const {
+    handleVideoPointerDown,
+    handleVideoPointerMove,
+    handleVideoPointerUpOrCancel,
+    handleVideoClick,
+  } = usePlayerInput({
     subTuneAnchorRef,
     showShortcuts,
     setShowShortcuts,
@@ -660,6 +694,9 @@ export function PlayerPage({
     cycleSubtitles,
     toggleFullscreen,
     togglePip,
+    cycleVideoFit,
+    onTemporarySpeedChange: handleTemporarySpeedChange,
+    isVideoPaused,
     triggerSkipActiveMarker,
     handlePlayNextEpisode,
   });
@@ -845,9 +882,13 @@ export function PlayerPage({
       <div className="player-viewport">
         <video
           ref={videoRef}
-          className="player-video"
+          className={`player-video ${videoFit !== 'contain' ? `player-video--${videoFit}` : ''}`}
           playsInline
           onPointerDown={handleVideoPointerDown}
+          onPointerMove={handleVideoPointerMove}
+          onPointerUp={handleVideoPointerUpOrCancel}
+          onPointerCancel={handleVideoPointerUpOrCancel}
+          onPointerLeave={handleVideoPointerUpOrCancel}
           onClick={handleVideoClick}
           onPlay={(e) => {
             setPaused(false);
@@ -1001,6 +1042,13 @@ export function PlayerPage({
           isPip={isPip}
           onTogglePip={togglePip}
         />
+        {longPressBoostRate !== null && (
+          <div className="player-speed-boost-pill" data-testid="player-speed-boost-pill" aria-live="polite">
+            <Icon name="skipForward" size={14} />
+            <span>{longPressBoostRate}× Speed</span>
+          </div>
+        )}
+
         <PlayerStatsOverlay
           open={showStats}
           videoRef={videoRef}
@@ -1022,9 +1070,11 @@ export function PlayerPage({
         session={session}
         activeHeightBadge={activeHeightBadge}
         wasmAudioActive={wasmAudioActive}
+        videoFitBadge={formatVideoFitShortBadge(videoFit)}
         showStats={showStats}
         showShortcuts={showShortcuts}
         onExit={handleExit}
+        onCycleVideoFit={cycleVideoFit}
         onToggleStats={() => setShowStats((v) => !v)}
         onToggleShortcuts={() => setShowShortcuts((v) => !v)}
         onToggleWatched={() => {

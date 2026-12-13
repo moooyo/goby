@@ -116,6 +116,7 @@ export const PLAYER_SHORTCUT_LEGEND: readonly ShortcutLegendEntry[] = [
   { keys: ['N'], description: 'Play next episode' },
   { keys: ['P'], description: 'Picture-in-Picture' },
   { keys: ['F'], description: 'Toggle fullscreen' },
+  { keys: ['Z'], description: 'Cycle video zoom (Fit / Fill / Stretch)' },
   { keys: ['I'], description: 'Toggle playback technical info' },
   { keys: ['?'], description: 'Toggle shortcuts help' },
   { keys: ['Esc'], description: 'Close overlay or exit player' },

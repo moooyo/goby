@@ -9,9 +9,11 @@ export interface PlayerTopBarProps {
   session: PlaybackSessionResponse | null;
   activeHeightBadge: string;
   wasmAudioActive: boolean;
+  videoFitBadge: string;
   showStats: boolean;
   showShortcuts: boolean;
   onExit: () => void;
+  onCycleVideoFit: () => void;
   onToggleStats: () => void;
   onToggleShortcuts: () => void;
   onToggleWatched: () => void;
@@ -26,9 +28,11 @@ export function PlayerTopBar({
   session,
   activeHeightBadge,
   wasmAudioActive,
+  videoFitBadge,
   showStats,
   showShortcuts,
   onExit,
+  onCycleVideoFit,
   onToggleStats,
   onToggleShortcuts,
   onToggleWatched,
@@ -67,6 +71,20 @@ export function PlayerTopBar({
             <span className="tier-pill tier-pill--muted" data-testid="wasm-audio-badge">
               WASM FLAC
             </span>
+          )}
+          {videoFitBadge && (
+            <button
+              type="button"
+              className="tier-pill tier-pill--muted tier-pill--interactive"
+              data-testid="video-fit-badge"
+              title="Cycle video zoom (Z)"
+              onClick={(e) => {
+                blurOnPointerClick(e);
+                onCycleVideoFit();
+              }}
+            >
+              {videoFitBadge}
+            </button>
           )}
           {session?.subtitle_delivery === 'burn_in' && (
             <span className="tier-pill tier-pill--muted">Sub Burn-in</span>

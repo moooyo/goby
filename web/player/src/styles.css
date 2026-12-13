@@ -2850,3 +2850,37 @@ button.user-pill.is-active {
 .player-stats-card__accent {
   color: #6ee7b7;
 }
+
+.player-video--cover {
+  object-fit: cover;
+}
+
+.player-video--fill {
+  object-fit: fill;
+}
+
+.tier-pill--interactive {
+  cursor: pointer;
+}
+
+.player-speed-boost-pill {
+  position: absolute;
+  top: 76px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(12, 14, 18, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}

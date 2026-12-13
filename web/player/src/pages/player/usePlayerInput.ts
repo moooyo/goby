@@ -18,6 +18,11 @@ import {
   resolveModalShortcutAction,
   shouldIgnorePlayerShortcut,
 } from '../../lib/playerShortcuts.ts';
+import {
+  LONG_PRESS_MOVE_TOLERANCE_PX,
+  LONG_PRESS_SPEED_DELAY_MS,
+  resolveLongPressBoostRate,
+} from '../../lib/videoFit.ts';
 import type { IconName } from '../../components/Icons';
 import { DOUBLE_CLICK_DELAY_MS, DOUBLE_TAP_WINDOW_MS } from './types.ts';
 
@@ -53,6 +58,9 @@ export interface UsePlayerInputOptions {
   cycleSubtitles: () => void;
   toggleFullscreen: () => void;
   togglePip: () => void;
+  cycleVideoFit: () => void;
+  onTemporarySpeedChange: (boostRate: number | null) => void;
+  isVideoPaused: () => boolean;
   triggerSkipActiveMarker: () => void;
   handlePlayNextEpisode: () => void;
 }
@@ -89,6 +97,9 @@ export function usePlayerInput({
   cycleSubtitles,
   toggleFullscreen,
   togglePip,
+  cycleVideoFit,
+  onTemporarySpeedChange,
+  isVideoPaused,
   triggerSkipActiveMarker,
   handlePlayNextEpisode,
 }: UsePlayerInputOptions) {
@@ -96,10 +107,29 @@ export function usePlayerInput({
   const lastPointerTypeRef = useRef<string>('mouse');
   const lastTapRef = useRef<{ time: number; zone: 'left' | 'center' | 'right' } | null>(null);
   const tapTimerRef = useRef<number | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressActiveRef = useRef<boolean>(false);
+  const suppressNextClickRef = useRef<boolean>(false);
 
-  // Clear click/tap gesture timers on unmount.
+  const endLongPressBoost = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressOriginRef.current = null;
+    if (longPressActiveRef.current) {
+      longPressActiveRef.current = false;
+      onTemporarySpeedChange(null);
+    }
+  }, [onTemporarySpeedChange]);
+
+  // Clear click/tap/long-press gesture timers on unmount or window blur.
   useEffect(() => {
+    const onWindowBlur = () => endLongPressBoost();
+    window.addEventListener('blur', onWindowBlur);
     return () => {
+      window.removeEventListener('blur', onWindowBlur);
       if (clickTimerRef.current !== null) {
         window.clearTimeout(clickTimerRef.current);
         clickTimerRef.current = null;
@@ -108,8 +138,9 @@ export function usePlayerInput({
         window.clearTimeout(tapTimerRef.current);
         tapTimerRef.current = null;
       }
+      endLongPressBoost();
     };
-  }, []);
+  }, [endLongPressBoost]);
 
   // Keyboard shortcuts while player is mounted.
   useEffect(() => {
@@ -262,6 +293,11 @@ export function usePlayerInput({
             handlePlayNextEpisode();
           }
           break;
+        case 'z':
+        case 'Z':
+          event.preventDefault();
+          cycleVideoFit();
+          break;
         case 'i':
         case 'I':
           event.preventDefault();
@@ -302,6 +338,7 @@ export function usePlayerInput({
     toggleFullscreen,
     pipSupported,
     togglePip,
+    cycleVideoFit,
     activeMarker,
     triggerSkipActiveMarker,
     nextEpisode,
@@ -325,12 +362,48 @@ export function usePlayerInput({
     return () => document.removeEventListener('pointerdown', onPointerDown);
   }, [showSubTune, subTuneAnchorRef, setShowSubTune]);
 
-  const handleVideoPointerDown = useCallback((event: ReactPointerEvent<HTMLVideoElement>) => {
-    lastPointerTypeRef.current = event.pointerType || 'mouse';
-  }, []);
+  const handleVideoPointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLVideoElement>) => {
+      lastPointerTypeRef.current = event.pointerType || 'mouse';
+      if (event.button !== 0 || showShortcuts || showMobileSheet) return;
+      if (isVideoPaused()) return;
+
+      endLongPressBoost();
+      longPressOriginRef.current = { x: event.clientX, y: event.clientY };
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressTimerRef.current = null;
+        if (isVideoPaused()) return;
+        longPressActiveRef.current = true;
+        suppressNextClickRef.current = true;
+        onTemporarySpeedChange(resolveLongPressBoostRate(playbackRateRef.current));
+      }, LONG_PRESS_SPEED_DELAY_MS);
+    },
+    [showShortcuts, showMobileSheet, isVideoPaused, endLongPressBoost, onTemporarySpeedChange, playbackRateRef],
+  );
+
+  const handleVideoPointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLVideoElement>) => {
+      const origin = longPressOriginRef.current;
+      if (!origin || longPressActiveRef.current) return;
+      const dx = event.clientX - origin.x;
+      const dy = event.clientY - origin.y;
+      if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_TOLERANCE_PX) {
+        endLongPressBoost();
+      }
+    },
+    [endLongPressBoost],
+  );
+
+  const handleVideoPointerUpOrCancel = useCallback(() => {
+    endLongPressBoost();
+  }, [endLongPressBoost]);
 
   const handleVideoClick = useCallback(
     (event: ReactMouseEvent<HTMLVideoElement>) => {
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
       const pointerType = lastPointerTypeRef.current;
 
       if (pointerType === 'touch') {
@@ -393,6 +466,8 @@ export function usePlayerInput({
 
   return {
     handleVideoPointerDown,
+    handleVideoPointerMove,
+    handleVideoPointerUpOrCancel,
     handleVideoClick,
   };
 }
