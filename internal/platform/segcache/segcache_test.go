@@ -620,11 +620,10 @@ func TestRingStoreStateSpillingServesRAMHits(t *testing.T) {
 
 	// Simulate the exact in-flight window while k0 is transitioning to disk
 	// before processSpillTask completes.
-	k0Str := k0.String()
-	shIdx := ringShardIndex(k0Str)
+	shIdx := ringShardIndex(k0)
 	sh := &store.shards[shIdx]
 	sh.mu.Lock()
-	entry0 := sh.items[k0Str]
+	entry0 := sh.items[k0]
 	if entry0 == nil || entry0.state != stateInRAM {
 		sh.mu.Unlock()
 		t.Fatalf("expected k0 in stateInRAM, got %+v", entry0)

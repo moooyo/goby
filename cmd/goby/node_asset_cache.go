@@ -26,26 +26,41 @@ import (
 type pgStorageCache struct {
 	mediaRoot string
 
-	mu       sync.Mutex
+	mu       sync.RWMutex
+	byURI    map[string]*storage.POSIXBackend
 	backends map[string]*storage.POSIXBackend
 }
 
 func newPGStorageCache(mediaRoot string) *pgStorageCache {
 	return &pgStorageCache{
 		mediaRoot: strings.TrimSpace(mediaRoot),
+		byURI:     make(map[string]*storage.POSIXBackend),
 		backends:  make(map[string]*storage.POSIXBackend),
 	}
 }
 
 func (c *pgStorageCache) BackendForURI(storageURI string) (storage.Backend, error) {
-	dir, err := resolveStorageDir(c.mediaRoot, storageURI)
+	raw := strings.TrimSpace(storageURI)
+
+	c.mu.RLock()
+	if b, ok := c.byURI[raw]; ok {
+		c.mu.RUnlock()
+		return b, nil
+	}
+	c.mu.RUnlock()
+
+	dir, err := resolveStorageDir(c.mediaRoot, raw)
 	if err != nil {
 		return nil, err
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if b, ok := c.byURI[raw]; ok {
+		return b, nil
+	}
 	if b, ok := c.backends[dir]; ok {
+		c.byURI[raw] = b
 		return b, nil
 	}
 	b, err := storage.NewPOSIXBackend(dir)
@@ -53,6 +68,7 @@ func (c *pgStorageCache) BackendForURI(storageURI string) (storage.Backend, erro
 		return nil, err
 	}
 	c.backends[dir] = b
+	c.byURI[raw] = b
 	return b, nil
 }
 
@@ -63,6 +79,7 @@ func (c *pgStorageCache) Close() {
 		_ = b.Close()
 		delete(c.backends, k)
 	}
+	clear(c.byURI)
 }
 
 func resolveStorageDir(mediaRoot, storageURI string) (string, error) {

@@ -200,6 +200,54 @@ type cachedMKVReaderAt struct {
 	fileSize int64
 }
 
+func (r *cachedMKVReaderAt) loadSpan(off, wantLen int64) ([]byte, error) {
+	key := mkvClusterCacheKey{
+		assetID:  r.assetID,
+		mediaRev: r.mediaRev,
+		offset:   off,
+		length:   wantLen,
+	}
+	return r.cache.getOrLoad(r.ctx, key, func(loadCtx context.Context) ([]byte, error) {
+		rc, openErr := r.backend.OpenRange(loadCtx, r.relPath, off, wantLen)
+		if openErr != nil {
+			return nil, mapStorageError(openErr)
+		}
+		defer func() { _ = rc.Close() }()
+		buf := make([]byte, wantLen)
+		n, readErr := io.ReadFull(rc, buf)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return nil, readErr
+		}
+		return buf[:n], nil
+	})
+}
+
+// ReadSpan implements cmaf.SpanReaderAt, returning an immutable borrowed slice
+// directly from mkvClusterCache with zero allocation and zero copy on cache hit.
+func (r *cachedMKVReaderAt) ReadSpan(off, length int64) ([]byte, error) {
+	if length <= 0 {
+		return nil, nil
+	}
+	if off < 0 {
+		return nil, errors.New("mediaplane: negative ReadSpan offset")
+	}
+	if r.fileSize > 0 && off >= r.fileSize {
+		return nil, io.EOF
+	}
+	wantLen := length
+	if r.fileSize > 0 && off+wantLen > r.fileSize {
+		wantLen = r.fileSize - off
+	}
+	data, err := r.loadSpan(off, wantLen)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) < length {
+		return data, io.EOF
+	}
+	return data, nil
+}
+
 func (r *cachedMKVReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -216,24 +264,7 @@ func (r *cachedMKVReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		wantLen = r.fileSize - off
 	}
 
-	key := mkvClusterCacheKey{
-		assetID:  r.assetID,
-		mediaRev: r.mediaRev,
-		offset:   off,
-		length:   wantLen,
-	}
-	data, err := r.cache.getOrLoad(r.ctx, key, func(loadCtx context.Context) ([]byte, error) {
-		rc, openErr := r.backend.OpenRange(loadCtx, r.relPath, off, wantLen)
-		if openErr != nil {
-			return nil, mapStorageError(openErr)
-		}
-		defer func() { _ = rc.Close() }()
-		buf, readErr := io.ReadAll(io.LimitReader(rc, wantLen))
-		if readErr != nil {
-			return nil, readErr
-		}
-		return buf, nil
-	})
+	data, err := r.loadSpan(off, wantLen)
 	if err != nil {
 		return 0, err
 	}

@@ -239,7 +239,7 @@ func (s *PeerStore) GetOrCompute(ctx context.Context, key SegmentKey, compute fu
 		return nil, err
 	}
 
-	return s.flights.Do(ctx, key.String(), func(computeCtx context.Context) ([]byte, error) {
+	return s.flights.Do(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		if data, err := s.local.Get(computeCtx, key); err == nil {
 			return data, nil
 		}

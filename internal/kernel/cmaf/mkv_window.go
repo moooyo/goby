@@ -111,8 +111,8 @@ func WriteMKVRawWindowWithExtraCues(ctx context.Context, r io.ReaderAt, idx *Mul
 
 		spanLen := spanEnd - spanStart
 		if spanLen <= mkvClusterSingleReadCap {
-			buf := make([]byte, spanLen)
-			if _, err := readFullAt(r, buf, spanStart); err != nil {
+			buf, err := borrowSpanAt(r, spanStart, spanLen)
+			if err != nil {
 				return err
 			}
 			writeBytes := buf

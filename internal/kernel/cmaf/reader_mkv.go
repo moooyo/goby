@@ -437,9 +437,35 @@ func decodeMKVBlockGroupPayload(buf []byte) (blk MKVDecodedBlock, blockDur uint6
 	return blk, blockDur, true, nil
 }
 
+// SpanReaderAt is an optional io.ReaderAt extension implemented by read-only
+// cluster caches (such as mediaplane.mkvClusterCache) to return an immutable
+// borrowed byte slice covering [off, off+length) with zero allocation and zero copy.
+type SpanReaderAt interface {
+	ReadSpan(off, length int64) ([]byte, error)
+}
+
+func borrowSpanAt(r io.ReaderAt, off, length int64) ([]byte, error) {
+	if sr, ok := r.(SpanReaderAt); ok {
+		buf, err := sr.ReadSpan(off, length)
+		if err == nil && int64(len(buf)) == length {
+			return buf, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, io.ErrUnexpectedEOF
+	}
+	buf := make([]byte, length)
+	if _, err := readFullAt(r, buf, off); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
 // walkMKVClusterSpan walks all Matroska Cluster blocks within [spanStart, spanEnd).
-// Spans <= mkvClusterSingleReadCap are read in a single ReaderAt call to maximize
-// MKV cluster LRU cache hit rate across video, audio, and subtitle readers.
+// Spans <= mkvClusterSingleReadCap are read in a single ReaderAt call (or borrowed
+// zero-copy via SpanReaderAt) to maximize MKV cluster LRU cache hit rate across
+// video, audio, and subtitle readers.
 // Larger spans (including >32 MiB 4K REMUX clusters) are streamed element-by-element.
 func walkMKVClusterSpan(
 	r io.ReaderAt,
@@ -455,8 +481,8 @@ func walkMKVClusterSpan(
 		return walkMKVClusterSpanStreaming(r, spanStart, spanEnd, onClusterTS, onBlock)
 	}
 
-	spanBuf := make([]byte, spanLen)
-	if _, err := readFullAt(r, spanBuf, spanStart); err != nil {
+	spanBuf, err := borrowSpanAt(r, spanStart, spanLen)
+	if err != nil {
 		return false, err
 	}
 

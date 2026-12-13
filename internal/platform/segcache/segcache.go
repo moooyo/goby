@@ -124,7 +124,7 @@ const (
 )
 
 type ringEntry struct {
-	key       string
+	key       SegmentKey
 	shardIdx  int
 	assetID   int64
 	mediaRev  int32
@@ -139,7 +139,7 @@ type ringEntry struct {
 }
 
 type spillTask struct {
-	key      string
+	key      SegmentKey
 	shardIdx int
 	entry    *ringEntry
 	gen      uint64
@@ -148,7 +148,7 @@ type spillTask struct {
 }
 
 type spillRef struct {
-	key      string
+	key      SegmentKey
 	shardIdx int
 	entry    *ringEntry
 	gen      uint64
@@ -159,12 +159,12 @@ type spillRef struct {
 // flightGroup coalesces concurrent segment computations per key via
 // kernel/singleflight while returning immutable copied byte slices.
 type flightGroup struct {
-	group *singleflight.Group[string, []byte]
+	group *singleflight.Group[SegmentKey, []byte]
 }
 
 func newFlightGroup() *flightGroup {
 	return &flightGroup{
-		group: singleflight.New[string, []byte](defaultFlightTimeout),
+		group: singleflight.New[SegmentKey, []byte](defaultFlightTimeout),
 	}
 }
 
@@ -172,7 +172,7 @@ func (g *flightGroup) Coalesced() int64 {
 	return g.group.Coalesced()
 }
 
-func (g *flightGroup) Do(ctx context.Context, key string, fn func(context.Context) ([]byte, error)) ([]byte, error) {
+func (g *flightGroup) Do(ctx context.Context, key SegmentKey, fn func(context.Context) ([]byte, error)) ([]byte, error) {
 	return g.group.Do(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		data, err := fn(computeCtx)
 		if err != nil {
@@ -189,7 +189,7 @@ func (g *flightGroup) Do(ctx context.Context, key string, fn func(context.Contex
 
 type ringShard struct {
 	mu          sync.Mutex
-	items       map[string]*ringEntry
+	items       map[SegmentKey]*ringEntry
 	ramLRU      *list.List // strictly stateInRAM entries; front=MRU, back=LRU
 	oldestTouch atomic.Uint64
 }
@@ -203,17 +203,29 @@ func (sh *ringShard) updateOldestTouchLocked() {
 	sh.oldestTouch.Store(back.Value.(*ringEntry).touchSeq)
 }
 
-func ringShardIndex(key string) int {
+func ringShardIndex(key SegmentKey) int {
 	const (
 		offset64 = 14695981039346656037
 		prime64  = 1099511628211
 	)
 	var h uint64 = offset64
-	for i := 0; i < len(key); i++ {
-		h ^= uint64(key[i])
+	h ^= uint64(key.AssetID)
+	h *= prime64
+	h ^= uint64(uint32(key.MediaRevision))
+	h *= prime64
+	h ^= uint64(key.Index)
+	h *= prime64
+	for i := 0; i < len(key.ProfileHash); i++ {
+		h ^= uint64(key.ProfileHash[i])
 		h *= prime64
 	}
-	return int(h & (ringShardCount - 1))
+	h ^= 0xff
+	h *= prime64
+	for i := 0; i < len(key.Track); i++ {
+		h ^= uint64(key.Track[i])
+		h *= prime64
+	}
+	return int((h ^ (h >> 32)) & (ringShardCount - 1))
 }
 
 // RingStore implements a 64-shard, zero-copy bounded LRU in-memory segment cache
@@ -303,7 +315,7 @@ func NewRingStoreWithConfig(cfg Config) (*RingStore, error) {
 		flights:         newFlightGroup(),
 	}
 	for i := range s.shards {
-		s.shards[i].items = make(map[string]*ringEntry)
+		s.shards[i].items = make(map[SegmentKey]*ringEntry)
 		s.shards[i].ramLRU = list.New()
 	}
 	if spillDir != "" {
@@ -410,11 +422,10 @@ func sweepOrphanSpillFiles(dir string) error {
 // Get retrieves a cached segment from RAM (zero-copy immutable slice) or
 // optional NVMe spill. Callers must treat the returned slice as read-only.
 func (s *RingStore) Get(_ context.Context, key SegmentKey) ([]byte, error) {
-	k := key.String()
-	sh := &s.shards[ringShardIndex(k)]
+	sh := &s.shards[ringShardIndex(key)]
 
 	sh.mu.Lock()
-	entry, ok := sh.items[k]
+	entry, ok := sh.items[key]
 	if !ok {
 		sh.mu.Unlock()
 		s.misses.Add(1)
@@ -452,7 +463,7 @@ func (s *RingStore) Get(_ context.Context, key SegmentKey) ([]byte, error) {
 		if err != nil || len(raw) == 0 {
 			var removePaths []string
 			sh.mu.Lock()
-			if cur, exists := sh.items[k]; exists && cur == entry && cur.gen == gen && cur.state == stateSpilled {
+			if cur, exists := sh.items[key]; exists && cur == entry && cur.gen == gen && cur.state == stateSpilled {
 				s.removeEntryLocked(sh, cur, &removePaths)
 			}
 			sh.mu.Unlock()
@@ -482,19 +493,18 @@ func (s *RingStore) Put(_ context.Context, key SegmentKey, data []byte) error {
 	if len(data) == 0 {
 		return errors.New("segcache: empty segment")
 	}
-	k := key.String()
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	size := int64(len(cp))
 
-	shardIdx := ringShardIndex(k)
+	shardIdx := ringShardIndex(key)
 	sh := &s.shards[shardIdx]
 	gen := s.genSeq.Add(1)
 	touch := s.touchSeq.Add(1)
 
 	var removePaths []string
 	sh.mu.Lock()
-	if old, exists := sh.items[k]; exists {
+	if old, exists := sh.items[key]; exists {
 		switch old.state {
 		case stateInRAM:
 			s.usedBytes.Add(-old.size)
@@ -523,7 +533,7 @@ func (s *RingStore) Put(_ context.Context, key SegmentKey, data []byte) error {
 		sh.updateOldestTouchLocked()
 	} else {
 		entry := &ringEntry{
-			key:      k,
+			key:      key,
 			shardIdx: shardIdx,
 			assetID:  key.AssetID,
 			mediaRev: key.MediaRevision,
@@ -534,7 +544,7 @@ func (s *RingStore) Put(_ context.Context, key SegmentKey, data []byte) error {
 			size:     size,
 		}
 		entry.ramEl = sh.ramLRU.PushFront(entry)
-		sh.items[k] = entry
+		sh.items[key] = entry
 		s.entries.Add(1)
 		s.usedBytes.Add(size)
 		sh.updateOldestTouchLocked()
@@ -542,7 +552,7 @@ func (s *RingStore) Put(_ context.Context, key SegmentKey, data []byte) error {
 	sh.mu.Unlock()
 
 	removeFiles(removePaths)
-	s.evictToBudget(k, gen)
+	s.evictToBudget(key, gen)
 	return nil
 }
 
@@ -557,7 +567,7 @@ func (s *RingStore) GetOrCompute(ctx context.Context, key SegmentKey, compute fu
 		return nil, err
 	}
 
-	return s.flights.Do(ctx, key.String(), func(computeCtx context.Context) ([]byte, error) {
+	return s.flights.Do(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		data, err := compute(computeCtx)
 		if err == nil && len(data) > 0 {
 			_ = s.Put(computeCtx, key, data)
@@ -608,7 +618,7 @@ func (s *RingStore) Stats() Stats {
 // evictToBudget evicts globally oldest stateInRAM entries across the 64 shards
 // until usedBytes <= maxBytes. Selecting victims scans only the 64 atomic
 // oldestTouch timestamps (never touching spilled entries).
-func (s *RingStore) evictToBudget(protectedKey string, protectedGen uint64) {
+func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) {
 	for s.usedBytes.Load() > s.maxBytes {
 		victimShard := -1
 		var minTouch uint64
@@ -713,7 +723,7 @@ func (s *RingStore) evictToBudget(protectedKey string, protectedGen uint64) {
 	}
 }
 
-func (s *RingStore) evictOneFromShard(shardIdx int, protectedKey string, protectedGen uint64) bool {
+func (s *RingStore) evictOneFromShard(shardIdx int, protectedKey SegmentKey, protectedGen uint64) bool {
 	sh := &s.shards[shardIdx]
 	var (
 		task    spillTask
@@ -899,8 +909,8 @@ func (s *RingStore) unlinkSpillLocked(entry *ringEntry) {
 	s.spillMu.Unlock()
 }
 
-func (s *RingStore) spillFilePath(key string, gen uint64) string {
-	sum := sha256.Sum256([]byte(key))
+func (s *RingStore) spillFilePath(key SegmentKey, gen uint64) string {
+	sum := sha256.Sum256([]byte(key.String()))
 	name := fmt.Sprintf("%s_%d.seg", hex.EncodeToString(sum[:16]), gen)
 	return filepath.Join(s.spillDir, name)
 }
