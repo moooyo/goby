@@ -78,10 +78,7 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 			sess.gen++
 			close(sess.genCh)
 			sess.genCh = make(chan struct{})
-			if sess.pendingStartCh != nil {
-				close(sess.pendingStartCh)
-				sess.pendingStartCh = nil
-			}
+			s.clearPendingStartLocked(sess, nil)
 			if sess.stream != nil {
 				if sess.stream.markPreempted() {
 					sess.stream.cancel()
@@ -125,8 +122,7 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 		sess.gen++
 		close(sess.genCh)
 		sess.genCh = make(chan struct{})
-		close(sess.pendingStartCh)
-		sess.pendingStartCh = nil
+		s.clearPendingStartLocked(sess, nil)
 	}
 	if preemptStream && sess.stream != nil {
 		if sess.stream.markPreempted() {
@@ -407,7 +403,10 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error, sess *sessionSt
 	// st.done (preemption, ReleaseSession, Close) observe updated slot ownership.
 	s.mu.Lock()
 	if m := s.byStream[st.streamKey]; m != nil {
-		delete(m, st)
+		if _, existed := m[st]; existed {
+			delete(m, st)
+			s.activeStreamsCount.Add(-1)
+		}
 		if len(m) == 0 {
 			delete(s.byStream, st.streamKey)
 		}
@@ -514,12 +513,28 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		return
 	}
 
+	k := sessionStreamKey{sessionID: req.SessionID, streamKey: sKey}
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return
+	}
+	if bt := s.sessionBatches[k]; bt != nil {
+		if bt.batchLen <= 0 || (req.SegmentIndex >= bt.batchStart && req.SegmentIndex < bt.batchStart+bt.batchLen/2) {
+			s.mu.RUnlock()
+			return
+		}
+	} else if s.defaultBatchSize() <= 0 {
+		s.mu.RUnlock()
+		return
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return
 	}
-	k := sessionStreamKey{sessionID: req.SessionID, streamKey: sKey}
 	bt := s.sessionBatches[k]
 	if bt == nil {
 		bLen := s.defaultBatchSize()
@@ -708,6 +723,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 			s.byStream[sKey] = make(map[*activeStream]struct{})
 		}
 		s.byStream[sKey][st] = struct{}{}
+		s.activeStreamsCount.Add(1)
 		s.notifyCacheUpdateLocked()
 		s.mu.Unlock()
 
@@ -776,9 +792,9 @@ func (s *Scheduler) acquireSlotForSegment(
 		if data, cerr := s.cache.Get(ctx, key); cerr == nil {
 			return data, false, false, nil
 		}
-		s.mu.Lock()
+		s.mu.RLock()
 		hasPeer := !s.closed && s.findCoveringPeerLocked(sKey, key.Index, nil) != nil
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		if hasPeer {
 			return nil, true, false, nil
 		}
@@ -843,7 +859,7 @@ func (s *Scheduler) findCoveringPeerLocked(sKey streamIdentity, segIdx int, excl
 
 func (s *Scheduler) findCoveringPendingStartLocked(sKey streamIdentity, segIdx int, exclude *sessionState) chan struct{} {
 	maxSkip := s.crossSessionForwardSkip()
-	for _, peerSess := range s.sessions {
+	for peerSess := range s.pendingByStream[sKey] {
 		if peerSess == exclude || peerSess.pendingStartCh == nil {
 			continue
 		}

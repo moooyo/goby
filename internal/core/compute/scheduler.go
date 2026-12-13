@@ -248,25 +248,27 @@ type Scheduler struct {
 	prefetchSem  chan struct{}
 	preemptPubCh chan seekPreemptEvent
 
-	mu             sync.Mutex
-	closed         bool
-	unsubPreempt   func()
-	cacheNotify    chan struct{}
-	sessions       map[sessionLaneKey]*sessionState
-	byStream       map[streamIdentity]map[*activeStream]struct{}
-	starting       map[segcache.SegmentKey]chan struct{}
-	sessionBatches map[sessionStreamKey]*batchTracker
-	prefetchSeq    uint64
+	mu              sync.RWMutex
+	closed          bool
+	unsubPreempt    func()
+	cacheNotify     chan struct{}
+	sessions        map[sessionLaneKey]*sessionState
+	byStream        map[streamIdentity]map[*activeStream]struct{}
+	pendingByStream map[streamIdentity]map[*sessionState]struct{}
+	starting        map[segcache.SegmentKey]chan struct{}
+	sessionBatches  map[sessionStreamKey]*batchTracker
+	prefetchSeq     uint64
 
 	wg sync.WaitGroup
 
-	ephemeralSeq    atomic.Uint64
-	fgWaiters       atomic.Int64
-	cacheHits       atomic.Int64
-	coalescedWaits  atomic.Int64
-	preemptions     atomic.Int64
-	poolBusyRejects atomic.Int64
-	overlapSaves    atomic.Int64
+	ephemeralSeq       atomic.Uint64
+	activeStreamsCount atomic.Int64
+	fgWaiters          atomic.Int64
+	cacheHits          atomic.Int64
+	coalescedWaits     atomic.Int64
+	preemptions        atomic.Int64
+	poolBusyRejects    atomic.Int64
+	overlapSaves       atomic.Int64
 }
 
 // NewScheduler creates a compute Scheduler backed by runner and cache.
@@ -318,19 +320,20 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	prefetchCap := max(cfg.MaxPoolSlots, 4)
 	s := &Scheduler{
-		runner:         runner,
-		cache:          cache,
-		cfg:            cfg,
-		nodeID:         nodeID,
-		baseCtx:        baseCtx,
-		baseCancel:     baseCancel,
-		poolSem:        make(chan struct{}, cfg.MaxPoolSlots),
-		prefetchSem:    make(chan struct{}, prefetchCap),
-		cacheNotify:    make(chan struct{}),
-		sessions:       make(map[sessionLaneKey]*sessionState),
-		byStream:       make(map[streamIdentity]map[*activeStream]struct{}),
-		starting:       make(map[segcache.SegmentKey]chan struct{}),
-		sessionBatches: make(map[sessionStreamKey]*batchTracker),
+		runner:          runner,
+		cache:           cache,
+		cfg:             cfg,
+		nodeID:          nodeID,
+		baseCtx:         baseCtx,
+		baseCancel:      baseCancel,
+		poolSem:         make(chan struct{}, cfg.MaxPoolSlots),
+		prefetchSem:     make(chan struct{}, prefetchCap),
+		cacheNotify:     make(chan struct{}),
+		sessions:        make(map[sessionLaneKey]*sessionState),
+		byStream:        make(map[streamIdentity]map[*activeStream]struct{}),
+		pendingByStream: make(map[streamIdentity]map[*sessionState]struct{}),
+		starting:        make(map[segcache.SegmentKey]chan struct{}),
+		sessionBatches:  make(map[sessionStreamKey]*batchTracker),
 	}
 	if cfg.EventBus != nil {
 		s.preemptPubCh = make(chan seekPreemptEvent, 64)
@@ -633,13 +636,8 @@ func (s *Scheduler) streamSegment(
 		if normalizedStartSeg < 0 {
 			normalizedStartSeg = 0
 		}
-		if sess.pendingStartCh != nil {
-			close(sess.pendingStartCh)
-		}
 		myPendingStartCh := make(chan struct{})
-		sess.pendingStreamKey = sKey
-		sess.pendingStartSeg = normalizedStartSeg
-		sess.pendingStartCh = myPendingStartCh
+		s.setPendingStartLocked(sess, sKey, normalizedStartSeg, myPendingStartCh)
 
 		oldStream := sess.stream
 		if oldStream != nil {
@@ -686,10 +684,7 @@ func (s *Scheduler) streamSegment(
 		abortPending := func() {
 			s.mu.Lock()
 			sess.pendingCount--
-			if sess.pendingStartCh == myPendingStartCh {
-				close(sess.pendingStartCh)
-				sess.pendingStartCh = nil
-			}
+			s.clearPendingStartLocked(sess, myPendingStartCh)
 			s.maybeReleaseSlotLocked(sess)
 			if myStartCh != nil && s.starting[key] == myStartCh {
 				delete(s.starting, key)
@@ -869,14 +864,12 @@ func (s *Scheduler) streamSegment(
 		}
 		sess.stream = st
 		sess.pendingCount--
-		if sess.pendingStartCh == myPendingStartCh {
-			close(sess.pendingStartCh)
-			sess.pendingStartCh = nil
-		}
+		s.clearPendingStartLocked(sess, myPendingStartCh)
 		if s.byStream[sKey] == nil {
 			s.byStream[sKey] = make(map[*activeStream]struct{})
 		}
 		s.byStream[sKey][st] = struct{}{}
+		s.activeStreamsCount.Add(1)
 		s.notifyCacheUpdateLocked()
 		if myStartCh != nil && s.starting[key] == myStartCh {
 			delete(s.starting, key)
@@ -949,10 +942,7 @@ func (s *Scheduler) ReleaseSession(sessionID int64) {
 		sess.gen++
 		close(sess.genCh)
 		sess.genCh = make(chan struct{})
-		if sess.pendingStartCh != nil {
-			close(sess.pendingStartCh)
-			sess.pendingStartCh = nil
-		}
+		s.clearPendingStartLocked(sess, nil)
 		if sess.stream != nil {
 			sess.stream.markPreempted()
 			sess.stream.cancel()
@@ -1022,10 +1012,7 @@ func (s *Scheduler) Close() error {
 		sess.gen++
 		close(sess.genCh)
 		sess.genCh = make(chan struct{})
-		if sess.pendingStartCh != nil {
-			close(sess.pendingStartCh)
-			sess.pendingStartCh = nil
-		}
+		s.clearPendingStartLocked(sess, nil)
 		if sess.stream != nil {
 			sess.stream.cancel()
 		}
@@ -1052,7 +1039,7 @@ func (s *Scheduler) Close() error {
 
 // Stats returns a point-in-time snapshot of scheduler utilization and counters.
 func (s *Scheduler) Stats() SchedulerStats {
-	s.mu.Lock()
+	s.mu.RLock()
 	uniqueSessions := make(map[int64]struct{}, len(s.sessions))
 	for lk := range s.sessions {
 		uniqueSessions[lk.sessionID] = struct{}{}
@@ -1063,7 +1050,7 @@ func (s *Scheduler) Stats() SchedulerStats {
 		activeStreams += len(m)
 	}
 	usedSlots := len(s.poolSem)
-	s.mu.Unlock()
+	s.mu.RUnlock()
 
 	return SchedulerStats{
 		ActiveSessions:  activeSessions,

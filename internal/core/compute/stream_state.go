@@ -426,16 +426,19 @@ func (s *Scheduler) streamFromActive(
 }
 
 func (s *Scheduler) advanceSessionCursorIfMatching(sessionID int64, sKey streamIdentity, segIdx int) {
-	if sessionID <= 0 || segIdx < 0 {
+	if sessionID <= 0 || segIdx < 0 || s.activeStreamsCount.Load() == 0 {
 		return
 	}
-	s.mu.Lock()
+	s.mu.RLock()
 	sess := s.sessions[sessionLaneKey{sessionID: sessionID, lane: sessionLaneForTrack(sKey.track)}]
-	if sess == nil || sess.stream == nil || sess.stream.streamKey != sKey {
-		s.mu.Unlock()
+	var st *activeStream
+	if sess != nil && sess.stream != nil && sess.stream.streamKey == sKey {
+		st = sess.stream
+	}
+	s.mu.RUnlock()
+	if st == nil {
 		return
 	}
-	st := sess.stream
 	if !st.advanceCursorIfInWindow(segIdx, s.cfg.LookaheadSegments) {
 		// Session sought outside the active stream's sequential window into cached
 		// segments; cancel/retire the obsolete stream cleanly rather than waking
@@ -445,7 +448,51 @@ func (s *Scheduler) advanceSessionCursorIfMatching(sessionID int64, sKey streamI
 			s.preemptions.Add(1)
 		}
 	}
-	s.mu.Unlock()
+}
+
+// setPendingStartLocked replaces sess's in-flight pending start and maintains
+// the pendingByStream index. Caller must hold s.mu.
+func (s *Scheduler) setPendingStartLocked(sess *sessionState, sKey streamIdentity, startSeg int, ch chan struct{}) {
+	if sess.pendingStartCh != nil {
+		if m := s.pendingByStream[sess.pendingStreamKey]; m != nil {
+			delete(m, sess)
+			if len(m) == 0 {
+				delete(s.pendingByStream, sess.pendingStreamKey)
+			}
+		}
+		close(sess.pendingStartCh)
+	}
+	sess.pendingStreamKey = sKey
+	sess.pendingStartSeg = startSeg
+	sess.pendingStartCh = ch
+	if ch != nil {
+		m := s.pendingByStream[sKey]
+		if m == nil {
+			m = make(map[*sessionState]struct{})
+			s.pendingByStream[sKey] = m
+		}
+		m[sess] = struct{}{}
+	}
+}
+
+// clearPendingStartLocked removes sess from pendingByStream and closes its
+// pendingStartCh when it matches expectedCh (or unconditionally when expectedCh
+// is nil). Caller must hold s.mu.
+func (s *Scheduler) clearPendingStartLocked(sess *sessionState, expectedCh chan struct{}) {
+	if expectedCh != nil && sess.pendingStartCh != expectedCh {
+		return
+	}
+	if sess.pendingStartCh == nil {
+		return
+	}
+	if m := s.pendingByStream[sess.pendingStreamKey]; m != nil {
+		delete(m, sess)
+		if len(m) == 0 {
+			delete(s.pendingByStream, sess.pendingStreamKey)
+		}
+	}
+	close(sess.pendingStartCh)
+	sess.pendingStartCh = nil
 }
 
 // retireObsoleteSessionLocked cancels any obsolete active stream or pending
@@ -460,10 +507,7 @@ func (s *Scheduler) retireObsoleteSessionLocked(sess *sessionState, targetKey st
 		sess.gen++
 		close(sess.genCh)
 		sess.genCh = make(chan struct{})
-		if sess.pendingStartCh != nil {
-			close(sess.pendingStartCh)
-			sess.pendingStartCh = nil
-		}
+		s.clearPendingStartLocked(sess, nil)
 		if sess.stream != nil {
 			if sess.stream.markPreempted() {
 				sess.stream.cancel()
@@ -496,8 +540,8 @@ func (s *Scheduler) notifyCacheUpdateLocked() {
 }
 
 func (s *Scheduler) cacheNotifyCh() <-chan struct{} {
-	s.mu.Lock()
+	s.mu.RLock()
 	ch := s.cacheNotify
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	return ch
 }
