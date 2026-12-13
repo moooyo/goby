@@ -76,7 +76,9 @@ export class VobSubCanvasRenderer {
    * playback and layout observers to render synchronized bitmap subtitles.
    */
   async load(): Promise<void> {
-    const ctx = this.canvas.getContext('2d');
+    const ctx =
+      this.canvas.getContext('2d', { alpha: true, desynchronized: true }) ??
+      this.canvas.getContext('2d');
     if (!ctx) {
       throw new Error('Unable to acquire 2D canvas context for VobSub subtitles');
     }
