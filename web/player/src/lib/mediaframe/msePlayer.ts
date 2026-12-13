@@ -6,6 +6,7 @@ import type {
 } from '../../../../shared/nativeSdk.ts';
 import { ThroughputAbrController } from './abr.ts';
 import { CmafFrameError, CmafFragmentFramer } from './cmafFramer.ts';
+import { type WasmAudioDecoder, WasmAudioWorkerClient } from './wasmAudioClient.ts';
 
 interface ManagedMediaSourceCtor {
   new (): ManagedMediaSourceInstance;
@@ -41,6 +42,7 @@ export interface NativeMediaFramePlayerOptions {
   onAudioTrackChanged?: (track: NativeStreamAudioTrackDTO) => void;
   onFallback?: (reason: string, detail?: NativeFallbackDetail) => void;
   onError?: (message: string) => void;
+  wasmAudioDecoder?: WasmAudioDecoder;
 }
 
 function trackMimeType(kind: 'video' | 'audio', codec: string): string {
@@ -167,6 +169,8 @@ export class NativeMediaFramePlayer {
   private readonly onAudioTrackChanged?: (track: NativeStreamAudioTrackDTO) => void;
   private readonly onFallback?: (reason: string, detail?: NativeFallbackDetail) => void;
   private readonly onError?: (message: string) => void;
+  private wasmAudio: WasmAudioDecoder | null = null;
+  private readonly ownsWasmAudio: boolean;
   private readonly engine: DetectedMseEngine;
 
   private readonly videoVariants: NativeStreamVideoVariantDTO[];
@@ -205,6 +209,8 @@ export class NativeMediaFramePlayer {
     this.onAudioTrackChanged = opts.onAudioTrackChanged;
     this.onFallback = opts.onFallback;
     this.onError = opts.onError;
+    this.wasmAudio = opts.wasmAudioDecoder ?? null;
+    this.ownsWasmAudio = !opts.wasmAudioDecoder;
     this.engine = engine;
 
     this.videoVariants = (opts.manifest.video_variants ?? []).filter((v) =>
@@ -300,6 +306,8 @@ export class NativeMediaFramePlayer {
         init_url: target.init_url,
         segment_url_template: target.segment_url_template,
         seek_url_template: target.seek_url_template,
+        wasm_raw: target.wasm_raw,
+        channels: target.channels,
       },
       nextMime,
       Math.round(nowSec * 1000),
@@ -383,6 +391,21 @@ export class NativeMediaFramePlayer {
       URL.revokeObjectURL(this.objectUrl);
       this.objectUrl = null;
     }
+    if (this.wasmAudio) {
+      if (this.ownsWasmAudio) {
+        this.wasmAudio.destroy();
+      } else {
+        this.wasmAudio.reset();
+      }
+      this.wasmAudio = null;
+    }
+  }
+
+  private getWasmAudioDecoder(): WasmAudioDecoder {
+    if (!this.wasmAudio) {
+      this.wasmAudio = new WasmAudioWorkerClient();
+    }
+    return this.wasmAudio;
   }
 
   private applyVideoVariantIndex(idx: number): boolean {
@@ -814,7 +837,7 @@ export class NativeMediaFramePlayer {
     myEpoch: number,
     signal: AbortSignal,
   ): Promise<boolean> {
-    if (tp.initSent) return true;
+    if (tp.initSent || tp.track.wasm_raw) return true;
     const initUrl = this.resolveUrl(tp.track.init_url);
     const cached = this.initCache.get(initUrl);
     if (cached) {
@@ -908,6 +931,7 @@ export class NativeMediaFramePlayer {
 
     let pendingSeekMs: number | null = fromMs > 0 && hasVariableGopSeek ? Math.floor(fromMs) : null;
     let segRetries = 0;
+    let wasmFirstInEpoch = true;
     const framer = new CmafFragmentFramer();
 
     while (!this.destroyed && myEpoch === tp.epoch && !signal.aborted) {
@@ -950,15 +974,43 @@ export class NativeMediaFramePlayer {
           }
           throw new RetryableSegmentError(`CMAF segment HTTP ${resp.status}`);
         }
-        if (!resp.body) {
-          throw new RetryableSegmentError('CMAF segment empty response body');
-        }
 
         const cached = (resp.headers?.get('X-Goby-Cache') ?? '').toUpperCase() === 'HIT';
         const hdrSegIdx = parseNonNegativeHeaderInt(resp.headers?.get('X-Goby-Seg-Index'));
         const hdrSegCount = parseNonNegativeHeaderInt(resp.headers?.get('X-Goby-Seg-Count'));
         if (hdrSegCount !== null && hdrSegCount > 0) {
           knownTotalSegs = hdrSegCount;
+        }
+
+        if (tp.track.wasm_raw) {
+          const rawBuf = new Uint8Array(await resp.arrayBuffer());
+          if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
+          const resolvedIdx = hdrSegIdx !== null ? hdrSegIdx : segIdx;
+          const isLastSeg = Number.isFinite(knownTotalSegs) && resolvedIdx + 1 >= knownTotalSegs;
+          const decoded = await this.getWasmAudioDecoder().transcode(rawBuf, {
+            sequenceNumber: resolvedIdx + 1,
+            targetChannels: tp.track.channels ?? 2,
+            reset: wasmFirstInEpoch,
+            flushEof: isLastSeg,
+            needInit: !tp.initSent,
+          });
+          wasmFirstInEpoch = false;
+          if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
+          if (!tp.initSent && decoded.initSegment && decoded.initSegment.byteLength > 0) {
+            tp.initSent = true;
+            this.enqueueAppend(tp, decoded.initSegment, true);
+          }
+          if (decoded.mediaSegment && decoded.mediaSegment.byteLength > 0) {
+            this.enqueueAppend(tp, decoded.mediaSegment);
+          }
+          segRetries = 0;
+          pendingSeekMs = null;
+          segIdx = resolvedIdx + 1;
+          continue;
+        }
+
+        if (!resp.body) {
+          throw new RetryableSegmentError('CMAF segment empty response body');
         }
 
         const reader = resp.body.getReader();

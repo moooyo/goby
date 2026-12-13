@@ -253,6 +253,29 @@ func resolveRemuxTrack(idx *cmaf.MultiAudioIndex, track string) (isVideo bool, a
 	return false, -1, "", ErrTrackNotFound
 }
 
+func resolveRawAudioTrack(idx *cmaf.MultiAudioIndex, track string) (audioPos int, canonical string, err error) {
+	raw, ok := strings.CutPrefix(track, "raw-audio-")
+	if !ok {
+		return -1, "", ErrTrackNotFound
+	}
+	n, parseErr := strconv.Atoi(raw)
+	if parseErr != nil || n < 0 {
+		return -1, "", ErrTrackNotFound
+	}
+	for pos, tr := range idx.AudioTracks {
+		if tr.ContainerTrackIndex == n {
+			if cmaf.RawAudioCodecIDFromCodec(tr.Config.Codec, tr.CodecID) == cmaf.RawAudioCodecUnknown {
+				return -1, "", ErrTrackNotFound
+			}
+			return pos, fmt.Sprintf("raw-audio-%d", tr.ContainerTrackIndex), nil
+		}
+	}
+	if n < len(idx.AudioTracks) && cmaf.RawAudioCodecIDFromCodec(idx.AudioTracks[n].Config.Codec, idx.AudioTracks[n].CodecID) != cmaf.RawAudioCodecUnknown {
+		return n, fmt.Sprintf("raw-audio-%d", idx.AudioTracks[n].ContainerTrackIndex), nil
+	}
+	return -1, "", ErrTrackNotFound
+}
+
 func parseHybridAudioTrack(track string) (audioIdx int, canonical string, err error) {
 	if track == "audio" {
 		return -1, "audio", nil

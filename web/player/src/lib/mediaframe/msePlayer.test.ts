@@ -1007,3 +1007,101 @@ test('ABR ignores cold X-Goby-Cache MISS segments and does not down-switch on en
     URL.revokeObjectURL = origRevokeObjectURL;
   }
 });
+
+test('wasm_raw audio track fetches .gbra segments, transcodes via WasmAudioDecoder, and appends synthesized fLaC init+media to MSE', async () => {
+  const { engine, getMediaSource } = makeEngine();
+  const video = new MockVideoElement();
+  const origFetch = globalThis.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  const requestedUrls: string[] = [];
+  const transcodeCalls: Array<{ seq: number; reset: boolean; flushEof: boolean; needInit: boolean; channels: number }> = [];
+  let decoderResetCalled = false;
+
+  URL.createObjectURL = () => 'blob:mock-wasm-audio';
+  URL.revokeObjectURL = () => {};
+
+  const fakeInit = new Uint8Array([0x00, 0x00, 0x00, 0x08, 0x66, 0x74, 0x79, 0x70]);
+  const fakeMedia = new Uint8Array([0x00, 0x00, 0x00, 0x08, 0x6d, 0x6f, 0x6f, 0x66]);
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    requestedUrls.push(url);
+    const isSeg0 = url.includes('/seg/0.gbra');
+    return new Response(new Uint8Array([0x47, 0x42, 0x52, 0x41, isSeg0 ? 1 : 2]), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/vnd.goby.raw-audio',
+        'X-Goby-Seg-Index': isSeg0 ? '0' : '1',
+        'X-Goby-Seg-Count': '2',
+      },
+    });
+  }) as typeof fetch;
+
+  try {
+    const manifest: NativeStreamManifestDTO = {
+      duration_ms: 8000,
+      grid_duration_ms: 4000,
+      audio: {
+        codec: 'fLaC',
+        init_url: '',
+        segment_url_template: '/media/v1/assets/9/remux/raw-audio-1/seg/{index}.gbra?ticket=t',
+        seek_url_template: '/media/v1/assets/9/remux/raw-audio-1/seg/at.gbra?from_ms={ms}&ticket=t',
+        wasm_raw: true,
+        channels: 2,
+      },
+    };
+    const player = new NativeMediaFramePlayer(
+      {
+        video: video as unknown as HTMLVideoElement,
+        manifest,
+        resolveUrl: (p) => `http://localhost${p}`,
+        wasmAudioDecoder: {
+          async transcode(_gbra, opts) {
+            transcodeCalls.push({
+              seq: opts.sequenceNumber,
+              reset: opts.reset,
+              flushEof: opts.flushEof,
+              needInit: opts.needInit,
+              channels: opts.targetChannels,
+            });
+            return {
+              initSegment: opts.needInit ? fakeInit : undefined,
+              mediaSegment: fakeMedia,
+            };
+          },
+          reset() {
+            decoderResetCalled = true;
+          },
+          destroy() {},
+        },
+      },
+      engine,
+    );
+    player.attach();
+    const ms = getMediaSource();
+    ms.triggerSourceOpen();
+
+    await waitFor(() => ms.ended, 3000);
+    assert.deepEqual(
+      requestedUrls,
+      [
+        'http://localhost/media/v1/assets/9/remux/raw-audio-1/seg/0.gbra?ticket=t',
+        'http://localhost/media/v1/assets/9/remux/raw-audio-1/seg/1.gbra?ticket=t',
+      ],
+    );
+    assert.deepEqual(transcodeCalls, [
+      { seq: 1, reset: true, flushEof: false, needInit: true, channels: 2 },
+      { seq: 2, reset: false, flushEof: true, needInit: false, channels: 2 },
+    ]);
+    assert.equal(ms.sourceBuffers.length, 1);
+    assert.equal(ms.sourceBuffers[0]!.appendedChunks.length, 3);
+    player.destroy();
+    assert.equal(decoderResetCalled, true);
+  } finally {
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});

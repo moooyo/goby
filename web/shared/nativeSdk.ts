@@ -256,6 +256,7 @@ export interface ClientCapability {
   client_pgs?: boolean;
   client_vobsub?: boolean;
   client_vtt?: boolean;
+  client_wasm_audio_codecs?: string[];
   prefer_cmaf_hls?: boolean;
 }
 
@@ -335,6 +336,8 @@ export interface NativeStreamTrackDTO {
   init_url: string;
   segment_url_template: string;
   seek_url_template?: string;
+  wasm_raw?: boolean;
+  channels?: number;
 }
 
 export interface NativeStreamVideoVariantDTO {
@@ -359,6 +362,7 @@ export interface NativeStreamAudioTrackDTO {
   init_url: string;
   segment_url_template: string;
   seek_url_template?: string;
+  wasm_raw?: boolean;
 }
 
 export interface NativeStreamManifestDTO {

@@ -101,6 +101,8 @@ export interface PlaybackSessionResponse {
       init_url?: string;
       segment_url_template?: string;
       seek_url_template?: string;
+      wasm_raw?: boolean;
+      channels?: number;
     };
     video_variants?: {
       id?: string;
@@ -123,6 +125,7 @@ export interface PlaybackSessionResponse {
       init_url?: string;
       segment_url_template?: string;
       seek_url_template?: string;
+      wasm_raw?: boolean;
     }[];
   };
   expires_at_unix_ms?: number;

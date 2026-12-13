@@ -72,9 +72,10 @@ type ClientCapability struct {
 	ClientASS        bool // e.g. JASSUB WASM or native ASS renderer
 	ClientPGS        bool // client-side bitmap PGS decoder
 	ClientVobSub     bool // client-side bitmap DVD VobSub decoder
-	ClientVTT        bool // standard WebVTT / SRT external text subtitles
-	PreferCMAFHLS    bool
-	PreferMPEGTS     bool
+	ClientVTT             bool     // standard WebVTT / SRT external text subtitles
+	ClientWasmAudioCodecs []string // e.g. "truehd", "mlp", "dts", "ac3", "eac3" decoded client-side via WASM->FLAC CMAF
+	PreferCMAFHLS         bool
+	PreferMPEGTS          bool
 
 	DirectPlayProfiles []ContainerProfile
 	VideoConstraints   map[string]CodecConstraint // keyed by normalized codec name, e.g. "h264", "hevc", "av1"
@@ -303,6 +304,7 @@ type MediaPlan struct {
 	TargetChannels    int
 	TargetBitDepth    int
 	ToneMapSDR        bool
+	ClientWasmAudio   bool // true when Tier 1 CMAF remux delivers raw audio packets (.gbra) for client WASM->FLAC decode
 	TranscodeReason   string
 }
 
@@ -377,7 +379,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 			}
 			return plan, nil
 		}
-	} else if !req.ForceTranscode && videoOK && audioOK && cmafContainerOK && isCMAFAudioCodec(audio) {
+	} else if !req.ForceTranscode && videoOK && cmafContainerOK && ((audioOK && isCMAFAudioCodec(audio)) || (audio != nil && !audioOK && clientSupportsWasmAudioCodec(client, audio.Codec) && isRawAudioWasmCodec(audio))) {
 		plan.Tier = TierCMAFRemux
 		plan.DeliveryContainer = ContainerCMAF
 		plan.ProfileHash = "cmaf-remux"
@@ -388,8 +390,14 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 			plan.TargetBitDepth = resolvedBitDepth(video.BitDepth)
 		}
 		if audio != nil {
-			plan.TargetAudioCodec = normalize(audio.Codec)
-			plan.TargetChannels = audio.Channels
+			if audioOK && isCMAFAudioCodec(audio) {
+				plan.TargetAudioCodec = normalize(audio.Codec)
+				plan.TargetChannels = audio.Channels
+			} else {
+				plan.ClientWasmAudio = true
+				plan.TargetAudioCodec = "flac"
+				plan.TargetChannels = clampWasmAudioChannels(audio.Channels, client)
+			}
 		}
 		return plan, nil
 	}
@@ -683,6 +691,19 @@ func planZeroTranscodePassthrough(
 			fillAudioMeta(&plan, audio)
 			return plan, true
 		}
+		if wasmAudio, wasmOK := pickZeroTranscodeWasmAudio(asset.AudioStreams, req.PreferredAudioIdx, client); wasmOK {
+			plan.Tier = TierCMAFRemux
+			plan.DeliveryContainer = ContainerCMAF
+			plan.ProfileHash = "cmaf-remux"
+			plan.ClientWasmAudio = true
+			fillVideoMeta(&plan)
+			if wasmAudio != nil {
+				plan.SelectedAudioIdx = wasmAudio.Index
+				plan.TargetAudioCodec = "flac"
+				plan.TargetChannels = clampWasmAudioChannels(wasmAudio.Channels, client)
+			}
+			return plan, true
+		}
 	}
 
 	return MediaPlan{}, false
@@ -757,6 +778,69 @@ func pickZeroTranscodeAudio(
 	}
 	if bestRelaxed != nil {
 		return bestRelaxed, true
+	}
+	return nil, false
+}
+
+func clientSupportsWasmAudioCodec(c ClientCapability, codec string) bool {
+	if len(c.ClientWasmAudioCodecs) == 0 {
+		return false
+	}
+	return hasCodec(c.ClientWasmAudioCodecs, codec)
+}
+
+func isRawAudioWasmCodec(a *AudioStream) bool {
+	if a == nil {
+		return false
+	}
+	switch normalize(a.Codec) {
+	case "truehd", "mlp", "dts", "dca", "ac3", "eac3":
+		return true
+	default:
+		return false
+	}
+}
+
+func clampWasmAudioChannels(srcCh int, c ClientCapability) int {
+	ch := srcCh
+	if ch <= 0 {
+		ch = 2
+	}
+	if ch > 6 {
+		ch = 6
+	}
+	if c.MaxAudioChannels > 0 && ch > c.MaxAudioChannels {
+		ch = c.MaxAudioChannels
+	}
+	if ch != 6 {
+		ch = 2
+	}
+	return ch
+}
+
+func pickZeroTranscodeWasmAudio(streams []AudioStream, preferred *int, client ClientCapability) (*AudioStream, bool) {
+	if len(streams) == 0 || len(client.ClientWasmAudioCodecs) == 0 {
+		return nil, false
+	}
+	if preferred != nil {
+		a := pickAudio(streams, preferred)
+		if a != nil && clientSupportsWasmAudioCodec(client, a.Codec) && isRawAudioWasmCodec(a) {
+			return a, true
+		}
+		return nil, false
+	}
+	var best *AudioStream
+	for i := range streams {
+		a := &streams[i]
+		if !clientSupportsWasmAudioCodec(client, a.Codec) || !isRawAudioWasmCodec(a) {
+			continue
+		}
+		if best == nil || (a.IsDefault && !best.IsDefault) {
+			best = a
+		}
+	}
+	if best != nil {
+		return best, true
 	}
 	return nil, false
 }

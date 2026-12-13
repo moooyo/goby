@@ -150,3 +150,20 @@ test('buildClientCapability reflects client_pgs from subtitle capabilities and c
     resetClientSubtitleCircuitBreakers();
   }
 });
+
+test('buildClientCapability advertises client_wasm_audio_codecs when MSE + FLAC + WASM are supported', () => {
+  const cap = buildClientCapability({
+    canPlayType: (mime) => (mime.includes('fLaC') || mime.includes('mp4a') ? 'probably' : ''),
+    supportsMseHls: true,
+    supportsNativeHls: false,
+  });
+  assert.deepEqual(cap.client_wasm_audio_codecs, ['truehd', 'mlp', 'dts', 'ac3', 'eac3']);
+
+  const capDisabled = buildClientCapability({
+    canPlayType: (mime) => (mime.includes('mp4a') ? 'probably' : ''),
+    supportsMseHls: true,
+    supportsNativeHls: false,
+    supportsWasmAudio: false,
+  });
+  assert.equal(capDisabled.client_wasm_audio_codecs, undefined);
+});

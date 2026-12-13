@@ -1852,6 +1852,10 @@ components:
                   type: string
                 seek_url_template:
                   type: string
+                wasm_raw:
+                  type: boolean
+                channels:
+                  type: integer
             video_variants:
               type: array
               items:
@@ -1899,6 +1903,8 @@ components:
                     type: string
                   seek_url_template:
                     type: string
+                  wasm_raw:
+                    type: boolean
         expires_at_unix_ms:
           type: integer
           format: int64

@@ -324,6 +324,96 @@ func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, 
 	return nil
 }
 
+// ServeRemuxRawAudioSegment delivers a zero-transcode GBRA v1 raw audio segment
+// ({N}.gbra or at.gbra?from_ms=...) for browser WASM audio decoding (e.g., TrueHD,
+// MLP, DTS, AC-3, E-AC-3) directly from the unified BlockReadAheadCache and segcache.
+func (s *Service) ServeRemuxRawAudioSegment(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, track string, segIndex int) error {
+	if segIndex < 0 && segIndex != seekByTimeSegmentIndex {
+		return ErrInvalidSegment
+	}
+	asset, backend, err := s.resolveAsset(ctx, assetID)
+	if err != nil {
+		return err
+	}
+	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	if err != nil {
+		return err
+	}
+	audioPos, canonicalTrack, err := resolveRawAudioTrack(cached.index, track)
+	if err != nil {
+		return err
+	}
+	win := resolveMediaWindow(ctx, nil, max(cached.index.DurationMS, asset.DurationMS))
+	segments, firstIdx := sliceWindowSegments(cached.segments, win)
+	if len(segments) == 0 {
+		return ErrInvalidSegment
+	}
+
+	isSeekAlias := segIndex == seekByTimeSegmentIndex
+	if isSeekAlias {
+		fromMS, parseErr := parseSeekFromMS(r)
+		if parseErr != nil {
+			return parseErr
+		}
+		segIndex = findSegmentIndexForMS(segments, win.startMS+fromMS)
+	}
+	if segIndex < 0 || segIndex >= len(segments) {
+		return ErrInvalidSegment
+	}
+	physicalIdx := firstIdx + segIndex
+	segSpec := cached.segments[physicalIdx]
+
+	key := segcache.SegmentKey{
+		AssetID:       asset.AssetID,
+		MediaRevision: asset.MediaRevision,
+		ProfileHash:   "cmaf-remux-raw",
+		Track:         canonicalTrack,
+		Index:         physicalIdx,
+	}
+	cacheHit := true
+	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
+		cacheHit = false
+		if cached.index.Container == "mkv" && s.blockCache != nil {
+			ra := s.newMKVReaderAt(computeCtx, backend, asset)
+			defer func() { _ = ra.Close() }()
+			return cached.index.BuildRawAudioSegment(ra, audioPos, segSpec)
+		}
+		if s.blockCache != nil {
+			bcra := s.blockCache.WrapLazyReaderAt(computeCtx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath)
+			defer func() { _ = bcra.Close() }()
+			return cached.index.BuildRawAudioSegmentWithPolicy(bcra, audioPos, segSpec, cmaf.RemoteCoalescePolicy())
+		}
+		ra, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
+		if openErr != nil {
+			return nil, mapStorageError(openErr)
+		}
+		defer func() { _ = ra.Close() }()
+		return cached.index.BuildRawAudioSegment(ra, audioPos, segSpec)
+	})
+	if err != nil {
+		return err
+	}
+
+	if !cacheHit && s.blockCache != nil && physicalIdx+1 < len(cached.segments) {
+		if nextOff, nextLen, ok := cached.index.SegmentByteRange(cached.segments[physicalIdx+1]); ok {
+			s.blockCache.PrefetchRange(ctx, asset.AssetID, asset.MediaRevision, asset.FileSize, backend, asset.RelPath, nextOff, nextLen)
+		}
+	}
+
+	cc := cacheControlImmutable
+	if isSeekAlias {
+		cc = cacheControlNoStore
+	}
+	status := "HIT"
+	if !cacheHit {
+		status = "MISS"
+	}
+	relEndMS := max(int64(0), segments[segIndex].EndMS-win.startMS)
+	setCMAFSegmentHeaders(w, status, segIndex, len(segments), relEndMS)
+	writeBytesResponse(w, r, "application/vnd.goby.raw-audio", cc, data)
+	return nil
+}
+
 // ServeHybridAudioSegment implements Tier 2 Demuxed Hybrid and Tier 3 Audio
 // CMAF init.mp4 (segIndex == -1), {N}.m4s (segIndex >= 0), and
 // at.m4s?from_ms=... delivery over standard progressive Chunked CMAF.

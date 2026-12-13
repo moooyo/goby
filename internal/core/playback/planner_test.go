@@ -1450,3 +1450,65 @@ func TestAllowTranscodeFalseZeroTranscodePassthroughPolicies(t *testing.T) {
 	})
 }
 
+func TestClientWasmAudioTier1RemuxWithAndWithoutAllowTranscode(t *testing.T) {
+	wasmBrowser := ClientCapability{
+		Containers:            []string{"mp4", "webm", "cmaf"},
+		VideoCodecs:           []string{"h264", "hevc", "av1"},
+		AudioCodecs:           []string{"aac", "opus", "flac"},
+		ClientWasmAudioCodecs: []string{"truehd", "mlp", "dts", "ac3", "eac3"},
+		MaxWidth:              3840,
+		MaxHeight:             2160,
+		MaxBitrateBPS:         80_000_000,
+		MaxAudioChannels:      2,
+		Supports10Bit:         true,
+		SupportsHDR:           true,
+		ClientVTT:             true,
+		ClientASS:             true,
+		ClientPGS:             true,
+		PreferCMAFHLS:         true,
+	}
+
+	singleTrueHD := AssetDescriptor{
+		AssetID:    950,
+		Container:  "mkv",
+		DurationMS: 7_200_000,
+		BitrateBPS: 45_000_000,
+		Video:      &VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, HDR: true},
+		AudioStreams: []AudioStream{
+			{Index: 1, Codec: "truehd", Channels: 8, Language: "eng", IsDefault: true},
+			{Index: 2, Codec: "dts", Channels: 6, Language: "jpn"},
+		},
+	}
+
+	// 1. Even with AllowTranscode=true, WASM-capable browser gets zero-CPU Tier 1 CMAF Remux!
+	planAllow, err := Plan(PlanRequest{Asset: singleTrueHD, Client: wasmBrowser, AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("Plan(AllowTranscode=true): %v", err)
+	}
+	if planAllow.Tier != TierCMAFRemux || !planAllow.ClientWasmAudio || planAllow.TargetAudioCodec != "flac" || planAllow.TargetChannels != 2 {
+		t.Fatalf("expected TierCMAFRemux + ClientWasmAudio=true + flac 2ch, got %+v", planAllow)
+	}
+	if got := SelectedAudioRFC6381Codec(singleTrueHD, planAllow); got != "fLaC" {
+		t.Fatalf("SelectedAudioRFC6381Codec = %q, want fLaC", got)
+	}
+
+	// 2. With AllowTranscode=false on a TrueHD-only Blu-ray MKV (even on SDR 1080p browser), Tier 1 WASM Remux succeeds!
+	sdrWasm := wasmBrowser
+	sdrWasm.SupportsHDR = false
+	sdrWasm.MaxWidth = 1920
+	sdrWasm.MaxHeight = 1080
+	planNoTC, err := Plan(PlanRequest{Asset: singleTrueHD, Client: sdrWasm, AllowTranscode: false})
+	if err != nil {
+		t.Fatalf("Plan(AllowTranscode=false): %v", err)
+	}
+	if planNoTC.Tier != TierCMAFRemux || !planNoTC.ClientWasmAudio || planNoTC.SelectedAudioIdx != 1 {
+		t.Fatalf("expected AllowTranscode=false WASM Tier 1 Remux on TrueHD track 1, got %+v", planNoTC)
+	}
+
+	// 3. FilterCMAFAudioTracks exposes both TrueHD and DTS as WasmRaw fLaC tracks.
+	tracks := FilterCMAFAudioTracks(singleTrueHD, planNoTC, sdrWasm)
+	if len(tracks) != 2 || !tracks[0].WasmRaw || !tracks[1].WasmRaw || tracks[0].Codec != "fLaC" || tracks[1].Codec != "fLaC" {
+		t.Fatalf("unexpected FilterCMAFAudioTracks: %+v", tracks)
+	}
+}
+

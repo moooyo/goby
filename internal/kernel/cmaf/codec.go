@@ -130,7 +130,7 @@ func NormalizeSample(cfg TrackConfig, sample []byte) ([]byte, error) {
 		return NormalizeAV1Sample(sample)
 	case CodecAAC:
 		return StripADTS(sample)
-	case CodecOpus, CodecAC3, CodecEAC3, CodecFLAC:
+	case CodecOpus, CodecAC3, CodecEAC3, CodecFLAC, CodecTrueHD, CodecDTS, CodecPCM:
 		return sample, nil
 	default:
 		return nil, ErrFallback{Reason: "unsupported_codec"}

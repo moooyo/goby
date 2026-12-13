@@ -426,6 +426,25 @@ func TestMKVClusterLRUCacheDeduplicatesVideoAudioAndSubtitleReads(t *testing.T) 
 	if !strings.Contains(rec.Body.String(), "[Script Info]") || !strings.Contains(rec.Body.String(), `Dialogue: 0,0:00:00.60,0:00:02.40,Default,,0,0,0,,{\i1}Hello{\i0} ASS`) {
 		t.Fatalf("unexpected ASS subtitle body:\n%s", rec.Body.String())
 	}
+
+	// 6. Serve raw GBRA TrueHD segment (track 2) from the SAME cached MKV cluster -> still 1 total OpenRange call!
+	rec = httptest.NewRecorder()
+	if err := svc.ServeRemuxRawAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), 701, "raw-audio-2", 0); err != nil {
+		t.Fatalf("ServeRemuxRawAudioSegment(raw-audio-2, 0): %v", err)
+	}
+	if rec.Header().Get("Content-Type") != "application/vnd.goby.raw-audio" {
+		t.Fatalf("unexpected raw audio Content-Type: %q", rec.Header().Get("Content-Type"))
+	}
+	parsedRaw, err := cmaf.UnmarshalRawAudioSegment(rec.Body.Bytes())
+	if err != nil {
+		t.Fatalf("UnmarshalRawAudioSegment: %v", err)
+	}
+	if parsedRaw.CodecID != cmaf.RawAudioCodecTrueHD || parsedRaw.Channels != 8 || len(parsedRaw.Packets) == 0 {
+		t.Fatalf("unexpected TrueHD GBRA payload: %+v", parsedRaw)
+	}
+	if calls := counting.openRangeCalls.Load(); calls != 1 {
+		t.Fatalf("expected OpenRange call count to remain 1 after raw TrueHD segment (unified BlockReadAheadCache hit), got %d", calls)
+	}
 }
 
 func TestUnifiedBlockCacheDefaultBudgetAndSingleflightSurvivesCancel(t *testing.T) {

@@ -34,30 +34,32 @@ type ClientCapability struct {
 	ClientASS        bool     `json:"client_ass,omitempty"`
 	ClientPGS        bool     `json:"client_pgs,omitempty"`
 	ClientVobSub     bool     `json:"client_vobsub,omitempty"`
-	ClientVTT        bool     `json:"client_vtt,omitempty"`
-	PreferCMAFHLS    bool     `json:"prefer_cmaf_hls,omitempty"`
-	PreferMPEGTS     bool     `json:"prefer_mpegts,omitempty"`
+	ClientVTT             bool     `json:"client_vtt,omitempty"`
+	ClientWasmAudioCodecs []string `json:"client_wasm_audio_codecs,omitempty"`
+	PreferCMAFHLS         bool     `json:"prefer_cmaf_hls,omitempty"`
+	PreferMPEGTS          bool     `json:"prefer_mpegts,omitempty"`
 }
 
 // ToCore converts ClientCapability into playback.ClientCapability.
 func (c ClientCapability) ToCore() playback.ClientCapability {
 	return playback.ClientCapability{
-		Containers:       c.Containers,
-		VideoCodecs:      c.VideoCodecs,
-		AudioCodecs:      c.AudioCodecs,
-		MaxWidth:         c.MaxWidth,
-		MaxHeight:        c.MaxHeight,
-		MaxBitrateBPS:    c.MaxBitrateBPS,
-		MaxAudioChannels: c.MaxAudioChannels,
-		SupportsHDR:      c.SupportsHDR,
-		SupportsDV:       c.SupportsDV,
-		Supports10Bit:    c.Supports10Bit,
-		ClientASS:        c.ClientASS,
-		ClientPGS:        c.ClientPGS,
-		ClientVobSub:     c.ClientVobSub,
-		ClientVTT:        c.ClientVTT,
-		PreferCMAFHLS:    c.PreferCMAFHLS,
-		PreferMPEGTS:     c.PreferMPEGTS,
+		Containers:            c.Containers,
+		VideoCodecs:           c.VideoCodecs,
+		AudioCodecs:           c.AudioCodecs,
+		MaxWidth:              c.MaxWidth,
+		MaxHeight:             c.MaxHeight,
+		MaxBitrateBPS:         c.MaxBitrateBPS,
+		MaxAudioChannels:      c.MaxAudioChannels,
+		SupportsHDR:           c.SupportsHDR,
+		SupportsDV:            c.SupportsDV,
+		Supports10Bit:         c.Supports10Bit,
+		ClientASS:             c.ClientASS,
+		ClientPGS:             c.ClientPGS,
+		ClientVobSub:          c.ClientVobSub,
+		ClientVTT:             c.ClientVTT,
+		ClientWasmAudioCodecs: c.ClientWasmAudioCodecs,
+		PreferCMAFHLS:         c.PreferCMAFHLS,
+		PreferMPEGTS:          c.PreferMPEGTS,
 	}
 }
 
@@ -102,6 +104,9 @@ func (c *ClientCapability) UnmarshalJSON(data []byte) error {
 	merged.ClientPGS = merged.ClientPGS || core.ClientPGS
 	merged.ClientVobSub = merged.ClientVobSub || core.ClientVobSub
 	merged.ClientVTT = merged.ClientVTT || core.ClientVTT
+	if len(merged.ClientWasmAudioCodecs) == 0 && len(core.ClientWasmAudioCodecs) > 0 {
+		merged.ClientWasmAudioCodecs = core.ClientWasmAudioCodecs
+	}
 	merged.PreferCMAFHLS = merged.PreferCMAFHLS || core.PreferCMAFHLS
 	merged.PreferMPEGTS = merged.PreferMPEGTS || core.PreferMPEGTS
 	*c = merged
@@ -194,6 +199,8 @@ type NativeStreamTrackDTO struct {
 	InitURL            string `json:"init_url"`
 	SegmentURLTemplate string `json:"segment_url_template"`
 	SeekURLTemplate    string `json:"seek_url_template,omitempty"`
+	WasmRaw            bool   `json:"wasm_raw,omitempty"`
+	Channels           int    `json:"channels,omitempty"`
 }
 
 // NativeStreamVideoVariantDTO describes one selectable video quality rung for
@@ -222,6 +229,7 @@ type NativeStreamAudioTrackDTO struct {
 	InitURL            string `json:"init_url"`
 	SegmentURLTemplate string `json:"segment_url_template"`
 	SeekURLTemplate    string `json:"seek_url_template,omitempty"`
+	WasmRaw            bool   `json:"wasm_raw,omitempty"`
 }
 
 // NativeStreamManifestDTO carries standard Chunked CMAF track URLs, ABR video
@@ -784,6 +792,8 @@ func buildNativeStreamManifest(asset catalog.MediaAsset, plan playback.MediaPlan
 			InitURL:            urls.initURL,
 			SegmentURLTemplate: urls.segTemplate,
 			SeekURLTemplate:    urls.seekTemplate,
+			WasmRaw:            plan.ClientWasmAudio,
+			Channels:           plan.TargetChannels,
 		}
 	}
 
@@ -801,6 +811,7 @@ func buildNativeStreamManifest(asset catalog.MediaAsset, plan playback.MediaPlan
 			InitURL:            urls.initURL,
 			SegmentURLTemplate: urls.segTemplate,
 			SeekURLTemplate:    urls.seekTemplate,
+			WasmRaw:            spec.WasmRaw,
 		})
 	}
 	return m
@@ -832,7 +843,18 @@ func nativeVideoVariantURLs(assetID int64, qTicket string, v playback.VideoVaria
 	}
 }
 
+func buildRawAudioTrackURLs(basePath, qTicket string) cmafTrackURLs {
+	return cmafTrackURLs{
+		initURL:      "",
+		segTemplate:  fmt.Sprintf("%s/seg/{index}.gbra?%s", basePath, qTicket),
+		seekTemplate: fmt.Sprintf("%s/seg/at.gbra?from_ms={ms}&%s", basePath, qTicket),
+	}
+}
+
 func nativePrimaryAudioURLs(assetID int64, qTicket string, plan playback.MediaPlan) cmafTrackURLs {
+	if plan.ClientWasmAudio && plan.SelectedAudioIdx >= 0 {
+		return buildRawAudioTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/raw-audio-%d", assetID, plan.SelectedAudioIdx), qTicket)
+	}
 	track := fmt.Sprintf("audio-%d", plan.SelectedAudioIdx)
 	if plan.SelectedAudioIdx < 0 {
 		track = "audio"
@@ -852,6 +874,9 @@ func nativePrimaryAudioURLs(assetID int64, qTicket string, plan playback.MediaPl
 }
 
 func nativeAudioTrackURLs(assetID int64, qTicket string, spec playback.AudioTrackSpec) cmafTrackURLs {
+	if spec.WasmRaw && spec.Index >= 0 {
+		return buildRawAudioTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/raw-audio-%d", assetID, spec.Index), qTicket)
+	}
 	track := fmt.Sprintf("audio-%d", spec.Index)
 	if spec.Index < 0 {
 		track = "audio"

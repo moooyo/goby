@@ -1,0 +1,126 @@
+import type { WasmAudioWorkerRequest, WasmAudioWorkerResponse } from './wasmAudioWorker.ts';
+
+export interface WasmAudioTranscodeOptions {
+  readonly sequenceNumber: number;
+  readonly targetChannels: number;
+  readonly reset: boolean;
+  readonly flushEof: boolean;
+  readonly needInit: boolean;
+}
+
+export interface WasmAudioTranscodeResult {
+  readonly initSegment?: Uint8Array;
+  readonly mediaSegment?: Uint8Array;
+}
+
+export interface WasmAudioDecoder {
+  transcode(gbra: Uint8Array, opts: WasmAudioTranscodeOptions): Promise<WasmAudioTranscodeResult>;
+  reset(): void;
+  destroy(): void;
+}
+
+/**
+ * Main-thread client managing the lazy Web Worker that decodes GBRA v1
+ * TrueHD/MLP/DTS/AC-3/E-AC-3 segments into lossless CMAF fLaC fragments for MSE.
+ */
+export class WasmAudioWorkerClient implements WasmAudioDecoder {
+  private worker: Worker | null = null;
+  private nextId = 1;
+  private pending = new Map<
+    number,
+    {
+      resolve: (res: WasmAudioTranscodeResult) => void;
+      reject: (err: Error) => void;
+    }
+  >();
+  private destroyed = false;
+  private readonly wasmModuleUrl: string;
+
+  constructor(wasmModuleUrl = '/wasm/goby_audio.mjs') {
+    this.wasmModuleUrl = wasmModuleUrl;
+  }
+
+  private ensureWorker(): Worker {
+    if (this.destroyed) {
+      throw new Error('WasmAudioWorkerClient has been destroyed');
+    }
+    if (!this.worker) {
+      const w = new Worker(new URL('./wasmAudioWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+      w.onmessage = (ev: MessageEvent<WasmAudioWorkerResponse>) => {
+        const msg = ev.data;
+        const entry = this.pending.get(msg.id);
+        if (!entry) return;
+        this.pending.delete(msg.id);
+        if (!msg.ok) {
+          entry.reject(new Error(msg.error));
+          return;
+        }
+        entry.resolve({
+          initSegment: msg.initSegment ? new Uint8Array(msg.initSegment) : undefined,
+          mediaSegment: msg.mediaSegment ? new Uint8Array(msg.mediaSegment) : undefined,
+        });
+      };
+      w.onerror = (ev: ErrorEvent) => {
+        const err = new Error(ev.message || 'WASM audio worker error');
+        for (const [, p] of this.pending) {
+          p.reject(err);
+        }
+        this.pending.clear();
+      };
+      this.worker = w;
+    }
+    return this.worker;
+  }
+
+  transcode(gbra: Uint8Array, opts: WasmAudioTranscodeOptions): Promise<WasmAudioTranscodeResult> {
+    const worker = this.ensureWorker();
+    const id = this.nextId;
+    this.nextId += 1;
+
+    // Copy into an owned ArrayBuffer so Transferable zero-copy handoff never detaches caller slices.
+    const owned = gbra.slice().buffer as ArrayBuffer;
+    const req: WasmAudioWorkerRequest = {
+      id,
+      kind: 'transcode',
+      gbra: owned,
+      sequenceNumber: opts.sequenceNumber,
+      targetChannels: opts.targetChannels,
+      reset: opts.reset,
+      flushEof: opts.flushEof,
+      needInit: opts.needInit,
+      wasmModuleUrl: this.wasmModuleUrl,
+    };
+
+    return new Promise<WasmAudioTranscodeResult>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      worker.postMessage(req, [owned]);
+    });
+  }
+
+  reset(): void {
+    if (!this.worker || this.destroyed) return;
+    const id = this.nextId;
+    this.nextId += 1;
+    this.worker.postMessage({ id, kind: 'reset' } satisfies WasmAudioWorkerRequest);
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    for (const [, p] of this.pending) {
+      p.reject(new Error('WASM audio client destroyed'));
+    }
+    this.pending.clear();
+    if (this.worker) {
+      try {
+        this.worker.postMessage({ id: 0, kind: 'destroy' } satisfies WasmAudioWorkerRequest);
+      } catch {
+        // Ignore postMessage failure during teardown.
+      }
+      this.worker.terminate();
+      this.worker = null;
+    }
+  }
+}

@@ -25,6 +25,7 @@ type AudioTrackSpec struct {
 	IsDefault   bool
 	Tier        DeliveryTier // TierCMAFRemux, TierDemuxedHybrid, or TierWindowTranscode
 	ProfileHash string       // Encoded profile token for hybrid/transcode audio tracks
+	WasmRaw     bool         // true when served as raw GBRA segments for browser WASM->FLAC decode
 }
 
 // RFC6381VideoCodec formats an RFC 6381 MIME codecs parameter for a video codec,
@@ -278,6 +279,9 @@ func FilterCMAFAudioTracks(desc AssetDescriptor, plan MediaPlan, client ClientCa
 		canRemuxTrack := IsCMAFRemuxableAudioCodec(srcCodec) &&
 			(len(clientAudioSet) == 0 || clientSupportsSrc) &&
 			(maxCh <= 0 || srcCh <= maxCh)
+		canWasmRawTrack := !canRemuxTrack &&
+			clientSupportsWasmAudioCodec(client, srcCodec) &&
+			isRawAudioWasmCodec(&st)
 
 		spec := AudioTrackSpec{
 			Index:     idx,
@@ -289,12 +293,17 @@ func FilterCMAFAudioTracks(desc AssetDescriptor, plan MediaPlan, client ClientCa
 
 		switch plan.Tier {
 		case TierCMAFRemux:
-			if !canRemuxTrack {
-				continue
+			if canRemuxTrack {
+				spec.Codec = RFC6381AudioCodec(srcCodec)
+				spec.Tier = TierCMAFRemux
+				tracks = append(tracks, spec)
+			} else if canWasmRawTrack {
+				spec.Codec = "fLaC"
+				spec.Channels = clampWasmAudioChannels(srcCh, client)
+				spec.Tier = TierCMAFRemux
+				spec.WasmRaw = true
+				tracks = append(tracks, spec)
 			}
-			spec.Codec = RFC6381AudioCodec(srcCodec)
-			spec.Tier = TierCMAFRemux
-			tracks = append(tracks, spec)
 
 		case TierDemuxedHybrid:
 			if idx == plan.SelectedAudioIdx {
@@ -305,6 +314,12 @@ func FilterCMAFAudioTracks(desc AssetDescriptor, plan MediaPlan, client ClientCa
 			} else if canRemuxTrack {
 				spec.Codec = RFC6381AudioCodec(srcCodec)
 				spec.Tier = TierCMAFRemux
+				tracks = append(tracks, spec)
+			} else if canWasmRawTrack {
+				spec.Codec = "fLaC"
+				spec.Channels = clampWasmAudioChannels(srcCh, client)
+				spec.Tier = TierCMAFRemux
+				spec.WasmRaw = true
 				tracks = append(tracks, spec)
 			}
 

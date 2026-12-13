@@ -12,6 +12,7 @@ export interface CapabilityProbeEnv {
   readonly supportsHdrDisplay?: boolean;
   readonly supportsMseHls?: boolean;
   readonly supportsNativeHls?: boolean;
+  readonly supportsWasmAudio?: boolean;
   readonly maxWidth?: number;
   readonly maxHeight?: number;
   readonly maxBitrateBps?: number;
@@ -155,6 +156,15 @@ export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapab
   const maxWidth = env.maxWidth ?? Math.max(1920, defaultScreenDimension('width') ?? 1920);
   const maxHeight = env.maxHeight ?? Math.max(1080, defaultScreenDimension('height') ?? 1080);
 
+  const supportsWasmAudio =
+    env.supportsWasmAudio ??
+    (typeof WebAssembly === 'object' &&
+      supportsMseHls &&
+      audioCodecs.includes('flac'));
+  const wasmAudioCodecs = supportsWasmAudio
+    ? ['truehd', 'mlp', 'dts', 'ac3', 'eac3']
+    : undefined;
+
   return {
     containers,
     video_codecs: videoCodecs,
@@ -170,6 +180,7 @@ export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapab
     client_pgs: subCaps.pgs,
     client_vobsub: subCaps.vobsub,
     client_vtt: true,
+    ...(wasmAudioCodecs ? { client_wasm_audio_codecs: wasmAudioCodecs } : {}),
     prefer_cmaf_hls: supportsMseHls || supportsNativeHls,
   };
 }

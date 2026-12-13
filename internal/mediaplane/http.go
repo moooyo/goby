@@ -167,6 +167,17 @@ func (s *Service) handleRemuxSegment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	track := r.PathValue("track")
+	if strings.HasPrefix(track, "raw-audio-") {
+		segIdx, pErr := parseGBRASegmentIndex(r.PathValue("segment"))
+		if pErr != nil {
+			writeError(w, pErr)
+			return
+		}
+		if err := s.ServeRemuxRawAudioSegment(withRequestClaims(r.Context(), claims), w, r, assetID, track, segIdx); err != nil {
+			writeError(w, err)
+		}
+		return
+	}
 	segIdx, err := parseM4SSegmentIndex(r.PathValue("segment"))
 	if err != nil {
 		writeError(w, err)
@@ -569,10 +580,18 @@ func parseAssetID(raw string) (int64, error) {
 }
 
 func parseM4SSegmentIndex(segment string) (int, error) {
-	if segment == "at.m4s" {
+	return parseSuffixedSegmentIndex(segment, ".m4s")
+}
+
+func parseGBRASegmentIndex(segment string) (int, error) {
+	return parseSuffixedSegmentIndex(segment, ".gbra")
+}
+
+func parseSuffixedSegmentIndex(segment, suffix string) (int, error) {
+	if segment == "at"+suffix {
 		return seekByTimeSegmentIndex, nil
 	}
-	raw, ok := strings.CutSuffix(segment, ".m4s")
+	raw, ok := strings.CutSuffix(segment, suffix)
 	if !ok || raw == "" {
 		return -1, ErrInvalidSegment
 	}
