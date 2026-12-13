@@ -126,8 +126,8 @@ type TranscodeProvider interface {
 
 // MediaFrameTranscodeProvider is optionally implemented by TranscodeProvider
 // adapters capable of streaming sub-segment CMAF parts paired with verbatim
-// mediaframe.v1 Header metadata (from live Rust/worker streams or cached
-// mediaframe.SegmentBundle entries).
+// mediaframe.v1 Header metadata (from live Rust/worker streams or warm segcache
+// entries).
 type MediaFrameTranscodeProvider interface {
 	StreamSegmentFrames(ctx context.Context, req TranscodeRequest, writePart func(hdr mediaframe.Header, payload []byte) error) (fromCache bool, err error)
 }

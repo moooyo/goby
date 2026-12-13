@@ -132,7 +132,7 @@ func TestConsumeHelperOutputMediaFrameChunkedAndCoalesced(t *testing.T) {
 	}
 }
 
-func TestRemoteWorkerVerbatimMediaFramePassthroughAndSegmentBundle(t *testing.T) {
+func TestRemoteWorkerVerbatimMediaFramePassthroughAndRawSegCache(t *testing.T) {
 	auth, err := workerwire.NewAuthenticator([]byte("0123456789abcdef0123456789abcdef"))
 	if err != nil {
 		t.Fatalf("NewAuthenticator: %v", err)
@@ -227,32 +227,34 @@ func TestRemoteWorkerVerbatimMediaFramePassthroughAndSegmentBundle(t *testing.T)
 		t.Fatalf("cold part[1] = %+v %q", coldParts[1].Header, coldParts[1].Payload)
 	}
 
-	// 2. segcache holds an immutable SegmentBundle!
+	// 2. segcache holds raw concatenated fMP4 segment bytes directly.
+	wantRaw := append(append([]byte(nil), p0...), p1...)
 	cachedRaw, err := cache.Get(ctx, req.CacheKey(3))
-	if err != nil || !mediaframe.IsBundle(cachedRaw) {
-		t.Fatalf("expected SegmentBundle in segcache, err=%v isBundle=%v", err, mediaframe.IsBundle(cachedRaw))
+	if err != nil || !bytes.Equal(cachedRaw, wantRaw) {
+		t.Fatalf("expected raw concatenated bytes in segcache, got (%q, %v), want %q", cachedRaw, err, wantRaw)
 	}
 
-	// 3. Warm StreamSegmentFrames decodes SegmentBundle verbatim with FlagCached set.
+	// 3. Warm StreamSegmentFrames emits a single TypePart with FlagCached|FlagFinalPart and raw payload.
 	var warmParts []mediaframe.Frame
 	fromCache, _, err = sched.StreamSegmentFrames(ctx, req, func(hdr mediaframe.Header, payload []byte) error {
 		warmParts = append(warmParts, mediaframe.Frame{Header: hdr, Payload: append([]byte(nil), payload...)})
 		return nil
 	})
-	if err != nil || !fromCache || len(warmParts) != 2 {
+	if err != nil || !fromCache || len(warmParts) != 1 {
 		t.Fatalf("warm StreamSegmentFrames = (fromCache:%v parts:%d err:%v)", fromCache, len(warmParts), err)
 	}
-	if warmParts[0].Header.DurationUS != 240_000 || warmParts[0].Header.Flags&mediaframe.FlagCached == 0 || !warmParts[0].Header.IsIDR() {
-		t.Fatalf("warm part[0] = %+v", warmParts[0].Header)
-	}
-	if warmParts[1].Header.DurationUS != 510_000 || warmParts[1].Header.Flags&mediaframe.FlagCached == 0 || !warmParts[1].Header.IsFinalPart() {
-		t.Fatalf("warm part[1] = %+v", warmParts[1].Header)
+	if warmParts[0].Header.Type != mediaframe.TypePart ||
+		warmParts[0].Header.Flags&mediaframe.FlagCached == 0 ||
+		!warmParts[0].Header.IsFinalPart() ||
+		warmParts[0].Header.SegIndex != 3 ||
+		!bytes.Equal(warmParts[0].Payload, wantRaw) {
+		t.Fatalf("warm part[0] = (%+v, %q), want raw %q", warmParts[0].Header, warmParts[0].Payload, wantRaw)
 	}
 
-	// 4. FetchSegment / raw StreamSegment strips the SegmentBundle header cleanly.
+	// 4. FetchSegment / raw StreamSegment returns the exact cached raw fMP4 bytes.
 	rawSeg, err := sched.FetchSegment(ctx, req)
-	if err != nil || !bytes.Equal(rawSeg, append(append([]byte(nil), p0...), p1...)) {
-		t.Fatalf("FetchSegment raw = %q err=%v, want %q", rawSeg, err, append(append([]byte(nil), p0...), p1...))
+	if err != nil || !bytes.Equal(rawSeg, wantRaw) {
+		t.Fatalf("FetchSegment raw = %q err=%v, want %q", rawSeg, err, wantRaw)
 	}
 }
 
@@ -824,7 +826,7 @@ func TestRemoteWorkerVerbatimMediaFrameV1TransportAndTypeSegDone(t *testing.T) {
 		},
 	}
 
-	// 1. Cold StreamSegmentFrames over verbatim mediaframe.v1 + TypeSegDone builds a valid SegmentBundle with zero empty parts.
+	// 1. Cold StreamSegmentFrames over verbatim mediaframe.v1 + TypeSegDone commits concatenated raw fMP4 bytes with zero empty parts.
 	var coldParts []mediaframe.Frame
 	fromCache, _, err := sched.StreamSegmentFrames(ctx, req, func(hdr mediaframe.Header, payload []byte) error {
 		coldParts = append(coldParts, mediaframe.Frame{Header: hdr, Payload: append([]byte(nil), payload...)})
@@ -840,13 +842,10 @@ func TestRemoteWorkerVerbatimMediaFrameV1TransportAndTypeSegDone(t *testing.T) {
 		t.Fatalf("cold payloads mismatch: %q, %q", coldParts[0].Payload, coldParts[1].Payload)
 	}
 
+	wantRaw := append(append([]byte(nil), p0...), p1...)
 	cachedRaw, err := cache.Get(ctx, req.CacheKey(4))
-	if err != nil || !mediaframe.IsBundle(cachedRaw) {
-		t.Fatalf("expected SegmentBundle in segcache after TypeSegDone, err=%v isBundle=%v", err, mediaframe.IsBundle(cachedRaw))
-	}
-	partsMeta, rawPay, ok := mediaframe.DecodeBundle(cachedRaw)
-	if !ok || len(partsMeta) != 2 || !partsMeta[1].IsFinalPart() || !bytes.Equal(rawPay, append(append([]byte(nil), p0...), p1...)) {
-		t.Fatalf("unexpected decoded SegmentBundle: ok=%v parts=%+v pay=%q", ok, partsMeta, rawPay)
+	if err != nil || !bytes.Equal(cachedRaw, wantRaw) {
+		t.Fatalf("expected raw concatenated fMP4 bytes in segcache after TypeSegDone, got (%q, %v), want %q", cachedRaw, err, wantRaw)
 	}
 
 	// 2. TypeError with deterministic bad_input returns ErrUnsupportedInput without blacklisting worker.

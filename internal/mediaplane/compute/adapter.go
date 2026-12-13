@@ -348,6 +348,7 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 			AudioStreamIndex:  audioIdx,
 			AudioCodec:        audioCodec,
 			Channels:          channels,
+			BitrateBPS:        DefaultAudioBitrateBPS(audioCodec, channels),
 			StartMS:           req.StartMS,
 			DurationMS:        audioDurCapMS,
 			SegmentDurationMS: req.GridMS,
@@ -444,6 +445,11 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 			windowDurCapMS = req.Claims.SegmentEndMS - req.StartMS
 		}
 
+		var audioBitrateBPS int64
+		if !isVideoOnly && acodec != "" && !strings.EqualFold(acodec, "copy") {
+			audioBitrateBPS = DefaultAudioBitrateBPS(acodec, audioChannels)
+		}
+
 		wSpec := &ffmpeg.WindowTranscodeSpec{
 			Input:                   inputPath,
 			VideoStreamIndex:        0,
@@ -458,6 +464,7 @@ func (a *Adapter) BuildSegmentRequest(ctx context.Context, req mediaplane.Transc
 			TargetBitDepth:          targetBitDepth,
 			AudioCodec:              acodec,
 			AudioChannels:           audioChannels,
+			AudioBitrateBPS:         audioBitrateBPS,
 			BurnSubtitlePath:        burnSubPath,
 			BurnSubtitleFontsDir:    burnSubFontsDir,
 			BurnSubtitleData:        burnSubData,
@@ -1004,6 +1011,10 @@ func (a *Adapter) BuildProgressiveSpec(
 			audioIdx = decoded.SelectedAudioIdx
 		}
 	}
+	var audioBitrateBPS int64
+	if audioIdx >= 0 && acodec != "" && !strings.EqualFold(acodec, "copy") {
+		audioBitrateBPS = DefaultAudioBitrateBPS(acodec, audioChannels)
+	}
 	progSpec := ffmpeg.ProgressiveSpec{
 		Input:            inputPath,
 		Container:        container,
@@ -1017,6 +1028,7 @@ func (a *Adapter) BuildProgressiveSpec(
 		TargetBitDepth:   targetBitDepth,
 		AudioCodec:       acodec,
 		AudioChannels:    audioChannels,
+		AudioBitrateBPS:  audioBitrateBPS,
 	}
 	if hw := a.getLocalHardware(); hw.Backend != "" {
 		progSpec.Hardware = hw
@@ -1126,6 +1138,38 @@ func inferTranscodeProfile(profileHash string) (vcodec, acodec string, width, he
 		return vcodec, acodec, 854, 480, 1_500_000
 	default:
 		return vcodec, acodec, 1920, 1080, 4_000_000
+	}
+}
+
+// DefaultAudioBitrateBPS returns a channel-scaled default audio bitrate in bits
+// per second for AAC and Opus transcodes when no explicit bitrate is provided.
+func DefaultAudioBitrateBPS(codec string, channels int) int64 {
+	if channels <= 0 {
+		channels = 2
+	}
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "opus", "libopus":
+		switch {
+		case channels <= 2:
+			return 128_000
+		case channels <= 4:
+			return 192_000
+		case channels <= 6:
+			return 256_000
+		default:
+			return 384_000
+		}
+	default:
+		switch {
+		case channels <= 2:
+			return 192_000
+		case channels <= 4:
+			return 256_000
+		case channels <= 6:
+			return 384_000
+		default:
+			return 512_000
+		}
 	}
 }
 

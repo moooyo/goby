@@ -980,3 +980,158 @@ func TestPOSIXSendfileZeroCopyAndOpenSeekable(t *testing.T) {
 		t.Fatalf("Content-Range = %q, want bytes 10-25/%d", got, len(payload))
 	}
 }
+
+func TestPOSIXBackendFilteredStreamWalkerSkipsStatAndPreservesOrder(t *testing.T) {
+	baseDir := t.TempDir()
+	outsideDir := filepath.Join(baseDir, "outside")
+	rootDir := filepath.Join(baseDir, "media-root")
+
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	secretFile := filepath.Join(outsideDir, "secret.mkv")
+	if err := os.WriteFile(secretFile, []byte("outside-secret"), 0o644); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+
+	matchingFiles := []string{
+		"movies/Dune (2024)/Dune (2024).mkv",
+		"movies/Dune (2024)/Dune (2024).nfo",
+		"movies/Dune (2024)/Dune (2024).en.srt",
+		"movies/Dune (2024)/poster.jpg",
+		"tv/Andor/Season 1/S01E01.mp4",
+	}
+	nonMatchingFiles := []string{
+		".DS_Store",
+		"Thumbs.db",
+		"movies/Dune (2024)/notes.txt",
+		"movies/Dune (2024)/manual.pdf",
+		"movies/Dune (2024)/extras.zip",
+		"tv/Andor/Season 1/debug.log",
+		"tv/Andor/Season 1/random.db",
+	}
+	// Large flat directory (> inlineStatCap) mixing matching and non-matching files.
+	for i := 0; i < 20; i++ {
+		matchingFiles = append(matchingFiles, fmt.Sprintf("flat/film-%02d.mkv", i))
+		nonMatchingFiles = append(nonMatchingFiles, fmt.Sprintf("flat/junk-%02d.txt", i))
+	}
+
+	for _, rel := range append(slices.Clone(matchingFiles), nonMatchingFiles...) {
+		full := filepath.Join(rootDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, []byte(rel), 0o644); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+	}
+
+	// Valid in-root symlinks (matching + non-matching) and an escaping symlink.
+	if err := os.Symlink("movies/Dune (2024)/Dune (2024).mkv", filepath.Join(rootDir, "alias.mkv")); err != nil {
+		t.Fatalf("symlink alias.mkv: %v", err)
+	}
+	if err := os.Symlink("movies/Dune (2024)/notes.txt", filepath.Join(rootDir, "alias.txt")); err != nil {
+		t.Fatalf("symlink alias.txt: %v", err)
+	}
+	if err := os.Symlink(secretFile, filepath.Join(rootDir, "escape.mkv")); err != nil {
+		t.Fatalf("symlink escape.mkv: %v", err)
+	}
+
+	b, err := NewPOSIXBackend(rootDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	nameFilter := func(name string) bool {
+		switch filepath.Ext(name) {
+		case ".mkv", ".mp4", ".nfo", ".srt", ".jpg":
+			return true
+		default:
+			return false
+		}
+	}
+
+	var statMu sync.Mutex
+	statted := make(map[string]int)
+	b.onWalkStat = func(relPath string) {
+		statMu.Lock()
+		statted[relPath]++
+		statMu.Unlock()
+	}
+
+	ctx := context.Background()
+	var got []string
+	err = b.WalkStreamFiltered(ctx, "", WalkOptions{
+		NameFilter: nameFilter,
+		Workers:    2,
+	}, func(e FileEntry) error {
+		got = append(got, e.RelPath)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkStreamFiltered: %v", err)
+	}
+
+	want := append(slices.Clone(matchingFiles), "alias.mkv")
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("WalkStreamFiltered got %v, want %v", got, want)
+	}
+
+	// Non-matching regular files must NEVER have incurred a root.Stat call.
+	for _, skipped := range nonMatchingFiles {
+		if c := statted[skipped]; c != 0 {
+			t.Errorf("non-matching regular file %q was statted %d times, want 0", skipped, c)
+		}
+	}
+	// Matching regular files were statted once each.
+	for _, matched := range matchingFiles {
+		if c := statted[matched]; c != 1 {
+			t.Errorf("matching regular file %q was statted %d times, want 1", matched, c)
+		}
+	}
+
+	// Single-file prefix must also obey NameFilter.
+	var singleHit []string
+	if err := b.WalkStreamFiltered(ctx, "movies/Dune (2024)/notes.txt", WalkOptions{NameFilter: nameFilter}, func(e FileEntry) error {
+		singleHit = append(singleHit, e.RelPath)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkStreamFiltered non-matching file prefix: %v", err)
+	}
+	if len(singleHit) != 0 {
+		t.Fatalf("expected non-matching single-file prefix to emit 0 entries, got %v", singleHit)
+	}
+
+	if err := b.WalkStreamFiltered(ctx, "movies/Dune (2024)/Dune (2024).mkv", WalkOptions{NameFilter: nameFilter}, func(e FileEntry) error {
+		singleHit = append(singleHit, e.RelPath)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkStreamFiltered matching file prefix: %v", err)
+	}
+	if !slices.Equal(singleHit, []string{"movies/Dune (2024)/Dune (2024).mkv"}) {
+		t.Fatalf("matching single-file prefix got %v", singleHit)
+	}
+
+	// SetWalkWorkers configures default concurrency cleanly and resets on <= 0.
+	b.onWalkStat = nil
+	b.SetWalkWorkers(2)
+	if w := b.effectiveWalkWorkers(); w != 2 {
+		t.Fatalf("effectiveWalkWorkers after SetWalkWorkers(2) = %d, want 2", w)
+	}
+	var got2 []string
+	if err := b.WalkStreamFiltered(ctx, "", WalkOptions{NameFilter: nameFilter}, func(e FileEntry) error {
+		got2 = append(got2, e.RelPath)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkStreamFiltered with SetWalkWorkers(2): %v", err)
+	}
+	if !slices.Equal(got2, want) {
+		t.Fatalf("WalkStreamFiltered(SetWalkWorkers=2) got %v, want %v", got2, want)
+	}
+	b.SetWalkWorkers(0)
+	if w := b.effectiveWalkWorkers(); w != defaultWalkWorkers {
+		t.Fatalf("effectiveWalkWorkers after SetWalkWorkers(0) = %d, want %d", w, defaultWalkWorkers)
+	}
+}

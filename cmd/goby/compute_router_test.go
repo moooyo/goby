@@ -1592,7 +1592,7 @@ func TestComputeRouterRouteOrLocalMediaFramesPreservesAtomicParts(t *testing.T) 
 		t.Fatalf("expected peerRouter Forwarded=1, got %+v", st)
 	}
 
-	// Peer local segcache must have been backfilled as a verbatim SegmentBundle!
+	// Peer local segcache must have been backfilled with raw concatenated fMP4 bytes.
 	segKey := segcache.SegmentKey{
 		AssetID:       assetID,
 		MediaRevision: mediaRev,
@@ -1604,21 +1604,12 @@ func TestComputeRouterRouteOrLocalMediaFramesPreservesAtomicParts(t *testing.T) 
 	if cerr != nil {
 		t.Fatalf("peerCache.Get(seg 0): %v", cerr)
 	}
-	bParts, bPayload, ok := mediaframe.DecodeBundle(cachedRaw)
-	if !ok || len(bParts) != len(wantParts) {
-		t.Fatalf("expected peer local cache SegmentBundle with %d parts, ok=%v len=%d", len(wantParts), ok, len(bParts))
+	var wantConcat []byte
+	for _, want := range wantParts {
+		wantConcat = append(wantConcat, want.payload...)
 	}
-	for i, want := range wantParts {
-		if bParts[i].PartIndex != want.hdr.PartIndex ||
-			bParts[i].StartUS != want.hdr.StartUS ||
-			bParts[i].DurationUS != want.hdr.DurationUS ||
-			bParts[i].Flags != want.hdr.Flags {
-			t.Fatalf("cached bundle part[%d] meta mismatch: got %+v want %+v", i, bParts[i], want.hdr)
-		}
-		slice, sok := bParts[i].Slice(bPayload)
-		if !sok || !bytes.Equal(slice, want.payload) {
-			t.Fatalf("cached bundle part[%d] payload mismatch (ok=%v len=%d)", i, sok, len(slice))
-		}
+	if !bytes.Equal(cachedRaw, wantConcat) {
+		t.Fatalf("peer local cache raw payload mismatch: len got=%d want=%d", len(cachedRaw), len(wantConcat))
 	}
 
 	// Verify mid-stream abort in mediaframe.v1 mode surfaces an error and does NOT pollute peerCache.

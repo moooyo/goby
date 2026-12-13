@@ -12,12 +12,12 @@ services:
           devices:
             - driver: nvidia
               count: ${GOBY_NVIDIA_GPU_COUNT:-1}
-              capabilities: [gpu, video, compute, utility]
+              capabilities: [gpu, video, compute, utility, graphics]
     security_opt:
       - no-new-privileges:true
     environment:
       NVIDIA_VISIBLE_DEVICES: "${NVIDIA_VISIBLE_DEVICES:-all}"
-      NVIDIA_DRIVER_CAPABILITIES: "video,compute,utility"
+      NVIDIA_DRIVER_CAPABILITIES: "video,compute,utility,graphics"
       GOBY_WORKER_HW_BACKEND: nvenc
       GOBY_WORKER_HW_DEVICE: "${GOBY_NVIDIA_HW_DEVICE:-0}"
       GOBY_WORKER_HELPER_BIN: /usr/local/bin/goby-gpu-helper

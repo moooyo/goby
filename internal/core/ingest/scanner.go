@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	defaultScanWorkers   = 8
-	defaultScanBatchSize = 512
+	defaultScanWorkers            = 8
+	defaultScanBatchSize          = 512
+	defaultMaxConcurrentLibraries = 2
 
 	maxTargetedDeltaItemIDs = 32
 
@@ -36,6 +37,7 @@ type ExistingAsset struct {
 	RelPath       string
 	FileSize      int64
 	MtimeNS       int64
+	ETag          string
 	MediaRevision int32
 	Fingerprint   string
 	Status        string
@@ -48,6 +50,7 @@ type ScannedAsset struct {
 	RelPath          string
 	FileSize         int64
 	MtimeNS          int64
+	ETag             string
 	Fingerprint      string
 	Parsed           ParsedMedia
 	Facts            probe.AssetFacts
@@ -189,6 +192,17 @@ type ScannerConfig struct {
 	Workers      int
 	BatchSize    int
 	WalkPageSize int
+	// WalkWorkers overrides per-library directory/stat concurrency when the backend
+	// supports storage.FilteredStreamWalker. Zero preserves the backend default.
+	WalkWorkers int
+	// MaxConcurrentLibraries bounds cross-library scan concurrency via an internal
+	// I/O semaphore to avoid stat storms across multiple libraries sharing a NAS.
+	// Zero uses defaultMaxConcurrentLibraries (2).
+	MaxConcurrentLibraries int
+	// MtimeTolerance allows unchanged-file skipping when |prev.MtimeNS - entry.MtimeNS|
+	// is within this tolerance (e.g. SMB/CIFS or FAT mtime rounding) and FileSize matches.
+	// Zero requires exact MtimeNS equality unless both entries supply matching ETags.
+	MtimeTolerance time.Duration
 	// SyncProbe forces inline Prober execution during Phase 1 scan instead of
 	// deferring container probing to Phase 2 background jobs + on-demand playback.
 	SyncProbe bool
@@ -212,6 +226,7 @@ type Scanner struct {
 	eventBus bus.Bus
 	prober   Prober
 	cfg      ScannerConfig
+	libSem   chan struct{}
 }
 
 // NewScanner constructs a Scanner with normalized defaults (Workers=8, BatchSize=512).
@@ -231,17 +246,25 @@ func NewScanner(
 	if cfg.WalkPageSize <= 0 {
 		cfg.WalkPageSize = storage.DefaultWalkPageSize
 	}
+	if cfg.MaxConcurrentLibraries <= 0 {
+		cfg.MaxConcurrentLibraries = defaultMaxConcurrentLibraries
+	}
+	if cfg.MtimeTolerance < 0 {
+		cfg.MtimeTolerance = 0
+	}
 	return &Scanner{
 		repo:     repo,
 		queue:    queue,
 		eventBus: eventBus,
 		prober:   prober,
 		cfg:      cfg,
+		libSem:   make(chan struct{}, cfg.MaxConcurrentLibraries),
 	}
 }
 
-// ScanLibraries scans multiple libraries concurrently, taking advantage of
-// PostgreSQL 17 MVCC transactions with zero global single-writer lock.
+// ScanLibraries scans multiple libraries concurrently up to MaxConcurrentLibraries,
+// taking advantage of PostgreSQL 17 MVCC transactions while preventing cross-library
+// stat storms against shared NAS mounts.
 func (s *Scanner) ScanLibraries(ctx context.Context, targets []LibraryTarget) ([]ScanStats, error) {
 	if len(targets) == 0 {
 		return nil, nil
@@ -249,15 +272,28 @@ func (s *Scanner) ScanLibraries(ctx context.Context, targets []LibraryTarget) ([
 	results := make([]ScanStats, len(targets))
 	errs := make([]error, len(targets))
 
+	limit := s.cfg.MaxConcurrentLibraries
+	if limit <= 0 {
+		limit = defaultMaxConcurrentLibraries
+	}
+	workerCount := min(limit, len(targets))
+	idxCh := make(chan int, len(targets))
+	for i := range targets {
+		idxCh <- i
+	}
+	close(idxCh)
+
 	var wg sync.WaitGroup
-	for i, target := range targets {
+	for w := 0; w < workerCount; w++ {
 		wg.Add(1)
-		go func(idx int, tgt LibraryTarget) {
+		go func() {
 			defer wg.Done()
-			st, err := s.ScanLibrary(ctx, tgt)
-			results[idx] = st
-			errs[idx] = err
-		}(i, target)
+			for idx := range idxCh {
+				st, err := s.ScanLibrary(ctx, targets[idx])
+				results[idx] = st
+				errs[idx] = err
+			}
+		}()
 	}
 	wg.Wait()
 
@@ -296,6 +332,35 @@ func isAssetActive(status string) bool {
 	return status == "" || status == "active"
 }
 
+// isRelevantScanFilename reports whether a base filename matches a supported
+// media or local sidecar file so FilteredStreamWalker can skip Stat syscalls on
+// unrelated files (e.g. .txt, .DS_Store, .pdf, .zip, Thumbs.db).
+func isRelevantScanFilename(name string) bool {
+	return IsVideoFile(name) || IsAudioFile(name) || IsSidecarFile(name)
+}
+
+func isUnchangedMedia(prev ExistingAsset, entry storage.FileEntry, mtimeTolerance time.Duration) bool {
+	if !isAssetActive(prev.Status) || prev.FileSize != entry.Size {
+		return false
+	}
+	if prev.ETag != "" && entry.ETag != "" {
+		return prev.ETag == entry.ETag
+	}
+	if prev.MtimeNS == entry.MtimeNS {
+		return true
+	}
+	if mtimeTolerance > 0 {
+		var delta int64
+		if entry.MtimeNS >= prev.MtimeNS {
+			delta = entry.MtimeNS - prev.MtimeNS
+		} else {
+			delta = prev.MtimeNS - entry.MtimeNS
+		}
+		return delta >= 0 && delta <= mtimeTolerance.Nanoseconds()
+	}
+	return false
+}
+
 // ScanLibrary executes a complete (or prefix-scoped) read-only scan of target.
 func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanStats, error) {
 	start := time.Now()
@@ -309,6 +374,15 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 	}
 	if target.Backend == nil {
 		return stats, errors.New("ingest: library storage backend is nil")
+	}
+
+	if s.libSem != nil {
+		select {
+		case s.libSem <- struct{}{}:
+			defer func() { <-s.libSem }()
+		case <-ctx.Done():
+			return stats, ctx.Err()
+		}
 	}
 
 	existing, err := s.repo.LoadExistingAssets(ctx, target.LibraryID)
@@ -334,7 +408,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 		switch {
 		case IsMediaFile(rel):
 			seenMedia[rel] = struct{}{}
-			if prev, ok := existing[rel]; ok && isAssetActive(prev.Status) && prev.FileSize == entry.Size && prev.MtimeNS == entry.MtimeNS {
+			if prev, ok := existing[rel]; ok && isUnchangedMedia(prev, entry, s.cfg.MtimeTolerance) {
 				stats.UnchangedSkipped++
 				unchangedMedia = append(unchangedMedia, unchangedMediaFile{relPath: rel, existing: prev})
 				return nil
@@ -364,8 +438,20 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 		return nil
 	}
 
-	// Phase 1: Single-pass streaming WalkStream when supported, otherwise paginated cursor Walk.
-	if sw, ok := target.Backend.(storage.StreamWalker); ok {
+	// Phase 1: Prefer FilteredStreamWalker (pre-stat extension filter + bounded workers),
+	// then StreamWalker, falling back to paginated cursor Walk.
+	if fsw, ok := target.Backend.(storage.FilteredStreamWalker); ok {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		walkOpts := storage.WalkOptions{
+			NameFilter: isRelevantScanFilename,
+			Workers:    s.cfg.WalkWorkers,
+		}
+		if err := fsw.WalkStreamFiltered(ctx, target.Prefix, walkOpts, visitEntry); err != nil {
+			return stats, fmt.Errorf("ingest: walk library %d: %w", target.LibraryID, err)
+		}
+	} else if sw, ok := target.Backend.(storage.StreamWalker); ok {
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}

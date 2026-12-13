@@ -64,6 +64,8 @@ var (
 	ErrInvalidFrameType = errors.New("mediaframe: invalid frame type")
 	// ErrPayloadTooLarge indicates payload_len exceeds MaxPayloadBytes.
 	ErrPayloadTooLarge = errors.New("mediaframe: payload exceeds 32 MiB cap")
+	// ErrInvalidFrameBytes indicates a serialized frame buffer is truncated or length-mismatched.
+	ErrInvalidFrameBytes = errors.New("mediaframe: invalid serialized frame bytes")
 )
 
 // Header is the exact 32-byte naturally-aligned big-endian wire header:
@@ -266,6 +268,42 @@ func DecodeErrorPayload(payload []byte) (ErrorPayload, error) {
 		return ErrorPayload{}, err
 	}
 	return ep, nil
+}
+
+// EncodeFrameBytes serializes a single mediaframe.v1 frame ([32B header][payload])
+// into one contiguous byte slice suitable for embedding inside workerwire frames.
+func EncodeFrameBytes(h Header, payload []byte) ([]byte, error) {
+	if uint64(len(payload)) > uint64(MaxPayloadBytes) {
+		return nil, fmt.Errorf("%w: %d", ErrPayloadTooLarge, len(payload))
+	}
+	h.Version = Version1
+	h.PayloadLen = uint32(len(payload))
+	out := make([]byte, HeaderSize+len(payload))
+	var hdrBuf [HeaderSize]byte
+	if err := EncodeHeader(&hdrBuf, h); err != nil {
+		return nil, err
+	}
+	copy(out[:HeaderSize], hdrBuf[:])
+	copy(out[HeaderSize:], payload)
+	return out, nil
+}
+
+// DecodeFrameBytes parses a serialized [32B header][payload] frame and returns
+// the decoded Header alongside a zero-copy sub-slice of payload.
+func DecodeFrameBytes(raw []byte) (Header, []byte, error) {
+	if len(raw) < HeaderSize {
+		return Header{}, nil, fmt.Errorf("%w: len=%d < %d", ErrInvalidFrameBytes, len(raw), HeaderSize)
+	}
+	var hdrBuf [HeaderSize]byte
+	copy(hdrBuf[:], raw[:HeaderSize])
+	h, err := DecodeHeader(&hdrBuf)
+	if err != nil {
+		return Header{}, nil, err
+	}
+	if uint64(len(raw)-HeaderSize) != uint64(h.PayloadLen) {
+		return Header{}, nil, fmt.Errorf("%w: payload len=%d want %d", ErrInvalidFrameBytes, len(raw)-HeaderSize, h.PayloadLen)
+	}
+	return h, raw[HeaderSize:], nil
 }
 
 func writeAll(w io.Writer, b []byte) error {

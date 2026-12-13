@@ -10,7 +10,6 @@ pub const MAX_MKV_CLUSTER_BYTES: usize = 256 << 20; // 256 MiB
 pub const MAX_MKV_BLOCK_BYTES: usize = 32 << 20; // 32 MiB
 pub const MKV_TRAILING_CUES_SCAN_BYTES: u64 = 64 << 10; // 64 KiB
 pub const MAX_MKV_REORDER_DEPTH: usize = 16;
-pub const MKV_CLUSTER_SINGLE_READ_CAP: usize = 8 << 20; // 8 MiB
 pub const MP4_TIME_CHECKPOINT_INTERVAL: u32 = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

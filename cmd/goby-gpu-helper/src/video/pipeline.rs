@@ -6,7 +6,8 @@ use std::sync::Arc;
 use crate::audio::AudioPipe;
 use crate::av::{
     av_err_eagain, av_err_eof, av_err_string, av_nopts, ffi, mktag_hvc1, rational, to_cstring,
-    AvCodecCtx, AvDict, AvFormatInput, AvFormatOutput, AvFrame, AvPacket, CancelState,
+    AvCodecCtx, AvDict, AvFilterGraph, AvFormatInput, AvFormatOutput, AvFrame, AvPacket,
+    CancelState,
 };
 use crate::hw::{
     hw_get_format, is_hw_backend_name, parse_hw_backend_type, HwDecodeOpaque, PersistentHwState,
@@ -17,7 +18,9 @@ use crate::wire::{JobResult, JobStartPayload};
 use super::bitmap_sub::BitmapSubtitleBurner;
 use super::encoder::{resolve_video_encoder_name, VideoEncPipe};
 use super::filters::{
-    can_run_vulkan_hdr, has_unsupported_filter_graph, is_dolby_vision_source, should_preserve_hdr,
+    build_hdr_tonemap_cpu_filter_descr, can_run_vulkan_hdr, configure_filter_graph,
+    has_bitmap_subtitle_burn, has_unsupported_filter_graph, is_dolby_vision_source,
+    should_preserve_hdr, should_tonemap_before_bitmap_burn,
 };
 
 pub fn resolve_chunk_duration_ms(grid_ms: i64, chunk_ms: i64) -> i64 {
@@ -85,8 +88,7 @@ pub fn run_window_cmaf(
     out_file: File,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
-    let burn_bitmap = !job.burn_subtitle_codec.trim().is_empty()
-        && job.burn_subtitle_stream_index.unwrap_or(-1) >= 0;
+    let burn_bitmap = has_bitmap_subtitle_burn(job);
     if !job.burn_subtitle_codec.trim().is_empty() && !burn_bitmap {
         return JobResult::error(
             "invalid_stream",
@@ -415,9 +417,11 @@ pub fn run_window_cmaf(
 
     let res = run_window_cmaf_body(
         job,
+        hw,
         output_fmt,
         enc_name,
         use_hw_encode,
+        allow_vk_hdr,
         burn_bitmap,
         reused_session,
         header_written,
@@ -462,12 +466,311 @@ pub fn run_window_cmaf(
     res
 }
 
+/// Pre-blend HDR->SDR tone-mapping graph used exclusively when bitmap subtitle
+/// burn-in (`BitmapSubtitleBurner`) is active on an HDR/DoVi source being
+/// tone-mapped to SDR. Running tone-mapping before blending guarantees BT.709
+/// SDR subtitle pixels are composited onto SDR frames rather than raw 10-bit
+/// PQ/HLG/Dolby Vision pixels.
+struct HdrTonemapPreBlend {
+    _graph: AvFilterGraph,
+    src_ctx: *mut ffi::AVFilterContext,
+    sink_ctx: *mut ffi::AVFilterContext,
+    src_tb: ffi::AVRational,
+}
+
+impl HdrTonemapPreBlend {
+    #[allow(clippy::too_many_arguments)]
+    fn init(
+        hw: &PersistentHwState,
+        job: &JobStartPayload,
+        ifmt: *mut ffi::AVFormatContext,
+        in_vstream: *mut ffi::AVStream,
+        first_frame: *const ffi::AVFrame,
+        use_hw_encode: bool,
+        use_vulkan_hdr: bool,
+    ) -> Result<Self, JobResult> {
+        let dst_depth = if job.target_bit_depth == 10 { 10 } else { 8 };
+        let dst_cpu_fmt = if use_hw_encode {
+            if dst_depth == 10 {
+                "p010le"
+            } else {
+                "nv12"
+            }
+        } else if dst_depth == 10 {
+            "yuv420p10le"
+        } else {
+            "yuv420p"
+        };
+
+        let (
+            frame_w,
+            frame_h,
+            frame_fmt,
+            frame_hw_frames,
+            src_tb,
+            src_sar,
+            src_fr,
+            color_space,
+            color_range,
+        ) = unsafe {
+            let f = &*first_frame;
+            let par = &*(*in_vstream).codecpar;
+            (
+                f.width,
+                f.height,
+                f.format,
+                f.hw_frames_ctx,
+                (*in_vstream).time_base,
+                f.sample_aspect_ratio,
+                ffi::av_guess_frame_rate(ifmt, in_vstream, ptr::null_mut()),
+                if f.colorspace != ffi::AVCOL_SPC_UNSPECIFIED {
+                    f.colorspace
+                } else {
+                    par.color_space
+                },
+                if f.color_range != ffi::AVCOL_RANGE_UNSPECIFIED {
+                    f.color_range
+                } else {
+                    par.color_range
+                },
+            )
+        };
+
+        let target_w = job.target_width;
+        let target_h = job.target_height;
+        let need_scale =
+            target_w > 0 && target_h > 0 && (target_w != frame_w || target_h != frame_h);
+        let descr = build_hdr_tonemap_cpu_filter_descr(
+            job,
+            use_vulkan_hdr,
+            need_scale,
+            target_w,
+            target_h,
+            dst_cpu_fmt,
+        );
+        let graph_threads = if job.threads > 0 { job.threads } else { 2 };
+
+        let (graph, src_ctx, sink_ctx) = configure_filter_graph(
+            hw,
+            &descr,
+            graph_threads,
+            frame_fmt,
+            src_tb,
+            frame_w,
+            frame_h,
+            src_sar,
+            src_fr,
+            color_space,
+            color_range,
+            frame_hw_frames,
+            use_vulkan_hdr,
+        )?;
+
+        Ok(Self {
+            _graph: graph,
+            src_ctx,
+            sink_ctx,
+            src_tb,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_window_cmaf_body(
+fn composite_and_encode_frame(
     job: &JobStartPayload,
     output_fmt: &str,
     enc_name: &'static str,
     use_hw_encode: bool,
+    ifmt: &mut AvFormatInput,
+    ofmt: &mut AvFormatOutput,
+    in_vstream: *mut ffi::AVStream,
+    vp: &mut VideoEncPipe<'_>,
+    ap: &mut AudioPipe,
+    sub_burner: Option<&BitmapSubtitleBurner>,
+    frame: *mut ffi::AVFrame,
+    frame_us: i64,
+    vfilt_frame: *mut ffi::AVFrame,
+    venc_pkt: *mut ffi::AVPacket,
+    header_written: &mut bool,
+    target_start_us: i64,
+    rel_origin_set: &mut bool,
+    rel_origin_us: &mut i64,
+    video_reached_end: &mut bool,
+    cancel: &CancelState,
+) -> Result<(), JobResult> {
+    let nopts = av_nopts();
+    if !vp.initialized {
+        vp.init(
+            job,
+            ifmt.as_mut_ptr(),
+            in_vstream,
+            ofmt.as_mut_ptr(),
+            frame as *const ffi::AVFrame,
+            enc_name,
+            use_hw_encode,
+        )?;
+        let herr = write_output_header(ofmt.as_mut_ptr(), output_fmt, vp.chunk_ms);
+        if herr < 0 {
+            if cancel.is_canceled_or_shutdown() {
+                return Err(JobResult::canceled(vp.encoded_frames));
+            }
+            return Err(JobResult::error(
+                "mux_header_failed",
+                true,
+                format!("avformat_write_header failed: {}", av_err_string(herr)),
+            ));
+        }
+        ofmt.flush_pb();
+        *header_written = true;
+        if ap.enabled {
+            let aerr = ap.flush_pending(ofmt.as_mut_ptr());
+            if aerr < 0 {
+                if cancel.is_canceled_or_shutdown() {
+                    return Err(JobResult::canceled(vp.encoded_frames));
+                }
+                return Err(JobResult::error(
+                    "mux_write_failed",
+                    false,
+                    "failed flushing pending audio packets",
+                ));
+            }
+        }
+    }
+
+    if let Some(burner) = sub_burner {
+        if frame_us != nopts {
+            burner.composite_onto_frame(frame, frame_us);
+        }
+    }
+
+    let perr = vp.push_frame_to_graph(frame);
+    if perr < 0 {
+        return Err(JobResult::error(
+            "filter_failed",
+            true,
+            format!("buffersrc_add_frame failed: {}", av_err_string(perr)),
+        ));
+    }
+
+    let eerr = vp.pull_and_encode(
+        job,
+        ofmt.as_mut_ptr(),
+        vfilt_frame,
+        venc_pkt,
+        target_start_us,
+        rel_origin_set,
+        rel_origin_us,
+        video_reached_end,
+        cancel,
+    );
+    if eerr < 0 {
+        if cancel.is_canceled_or_shutdown() {
+            return Err(JobResult::canceled(vp.encoded_frames));
+        }
+        return Err(JobResult::error(
+            "video_encode_failed",
+            false,
+            format!("video encode failed: {}", av_err_string(eerr)),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_tonemap_pipe(
+    tm: &mut HdrTonemapPreBlend,
+    tm_frame: &mut AvFrame,
+    fallback_frame_us: i64,
+    job: &JobStartPayload,
+    output_fmt: &str,
+    enc_name: &'static str,
+    use_hw_encode: bool,
+    ifmt: &mut AvFormatInput,
+    ofmt: &mut AvFormatOutput,
+    in_vstream: *mut ffi::AVStream,
+    vp: &mut VideoEncPipe<'_>,
+    ap: &mut AudioPipe,
+    sub_burner: Option<&BitmapSubtitleBurner>,
+    vfilt_frame: *mut ffi::AVFrame,
+    venc_pkt: *mut ffi::AVPacket,
+    header_written: &mut bool,
+    target_start_us: i64,
+    rel_origin_set: &mut bool,
+    rel_origin_us: &mut i64,
+    video_reached_end: &mut bool,
+    cancel: &CancelState,
+) -> Result<(), JobResult> {
+    let eagain = av_err_eagain();
+    let eof = av_err_eof();
+    let nopts = av_nopts();
+    let tm_sink_tb = unsafe { ffi::av_buffersink_get_time_base(tm.sink_ctx) };
+
+    loop {
+        if cancel.is_canceled_or_shutdown() {
+            return Err(JobResult::canceled(vp.encoded_frames));
+        }
+        let rerr = unsafe { ffi::av_buffersink_get_frame(tm.sink_ctx, tm_frame.as_mut_ptr()) };
+        if rerr == eagain || rerr == eof {
+            return Ok(());
+        }
+        if rerr < 0 {
+            return Err(JobResult::error(
+                "filter_failed",
+                true,
+                format!("hdr tonemap buffersink failed: {}", av_err_string(rerr)),
+            ));
+        }
+
+        let tm_pts = unsafe { (*tm_frame.as_ptr()).pts };
+        let tm_frame_us = if tm_pts != nopts {
+            unsafe { ffi::av_rescale_q(tm_pts, tm_sink_tb, rational(1, 1_000_000)) }
+        } else {
+            fallback_frame_us
+        };
+        if tm_pts != nopts && (tm_sink_tb.num != tm.src_tb.num || tm_sink_tb.den != tm.src_tb.den) {
+            unsafe {
+                (*tm_frame.as_mut_ptr()).pts = ffi::av_rescale_q(tm_pts, tm_sink_tb, tm.src_tb);
+            }
+        }
+
+        let res = composite_and_encode_frame(
+            job,
+            output_fmt,
+            enc_name,
+            use_hw_encode,
+            ifmt,
+            ofmt,
+            in_vstream,
+            vp,
+            ap,
+            sub_burner,
+            tm_frame.as_mut_ptr(),
+            tm_frame_us,
+            vfilt_frame,
+            venc_pkt,
+            header_written,
+            target_start_us,
+            rel_origin_set,
+            rel_origin_us,
+            video_reached_end,
+            cancel,
+        );
+        tm_frame.unref();
+        res?;
+        if *video_reached_end {
+            return Ok(());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_window_cmaf_body(
+    job: &JobStartPayload,
+    hw: &PersistentHwState,
+    output_fmt: &str,
+    enc_name: &'static str,
+    use_hw_encode: bool,
+    allow_vk_hdr: bool,
     burn_bitmap: bool,
     reused_session: bool,
     mut header_written: bool,
@@ -489,6 +792,18 @@ fn run_window_cmaf_body(
         match BitmapSubtitleBurner::open(ifmt.as_mut_ptr(), req_idx, vw, vh) {
             Ok(b) => Some(b),
             Err(res) => return res,
+        }
+    } else {
+        None
+    };
+    let tonemap_before_bitmap = sub_burner.is_some() && should_tonemap_before_bitmap_burn(job);
+    let mut tm_pipe: Option<HdrTonemapPreBlend> = None;
+    let mut tm_frame: Option<AvFrame> = if tonemap_before_bitmap {
+        match AvFrame::alloc() {
+            Some(f) => Some(f),
+            None => {
+                return JobResult::error("oom", false, "failed to allocate tonemap frame buffer")
+            }
         }
     } else {
         None
@@ -665,90 +980,97 @@ fn run_window_cmaf_body(
                         continue;
                     }
 
-                    if !vp.initialized {
-                        if let Err(res) = vp.init(
+                    if tonemap_before_bitmap {
+                        if tm_pipe.is_none() {
+                            match HdrTonemapPreBlend::init(
+                                hw,
+                                job,
+                                ifmt.as_mut_ptr(),
+                                in_vstream,
+                                vdec_frame.as_ptr(),
+                                use_hw_encode,
+                                allow_vk_hdr,
+                            ) {
+                                Ok(pipe) => tm_pipe = Some(pipe),
+                                Err(res) => {
+                                    vdec_frame.unref();
+                                    pkt.unref();
+                                    return res;
+                                }
+                            }
+                        }
+                        let tm = tm_pipe.as_mut().unwrap();
+                        let tperr = unsafe {
+                            ffi::av_buffersrc_add_frame_flags(
+                                tm.src_ctx,
+                                vdec_frame.as_mut_ptr(),
+                                (ffi::AV_BUFFERSRC_FLAG_KEEP_REF | ffi::AV_BUFFERSRC_FLAG_PUSH)
+                                    as c_int,
+                            )
+                        };
+                        vdec_frame.unref();
+                        if tperr < 0 {
+                            pkt.unref();
+                            return JobResult::error(
+                                "filter_failed",
+                                true,
+                                format!("hdr tonemap buffersrc failed: {}", av_err_string(tperr)),
+                            );
+                        }
+                        if let Err(res) = drain_tonemap_pipe(
+                            tm,
+                            tm_frame.as_mut().unwrap(),
+                            frame_us,
                             job,
-                            ifmt.as_mut_ptr(),
-                            in_vstream,
-                            ofmt.as_mut_ptr(),
-                            vdec_frame.as_ptr(),
+                            output_fmt,
                             enc_name,
                             use_hw_encode,
+                            ifmt,
+                            ofmt,
+                            in_vstream,
+                            vp,
+                            ap,
+                            sub_burner.as_ref(),
+                            vfilt_frame.as_mut_ptr(),
+                            venc_pkt.as_mut_ptr(),
+                            &mut header_written,
+                            target_start_us,
+                            &mut rel_origin_set,
+                            &mut rel_origin_us,
+                            &mut video_reached_end,
+                            cancel,
                         ) {
-                            vdec_frame.unref();
                             pkt.unref();
                             return res;
                         }
-                        let herr = write_output_header(ofmt.as_mut_ptr(), output_fmt, vp.chunk_ms);
-                        if herr < 0 {
-                            vdec_frame.unref();
+                    } else {
+                        let res = composite_and_encode_frame(
+                            job,
+                            output_fmt,
+                            enc_name,
+                            use_hw_encode,
+                            ifmt,
+                            ofmt,
+                            in_vstream,
+                            vp,
+                            ap,
+                            sub_burner.as_ref(),
+                            vdec_frame.as_mut_ptr(),
+                            frame_us,
+                            vfilt_frame.as_mut_ptr(),
+                            venc_pkt.as_mut_ptr(),
+                            &mut header_written,
+                            target_start_us,
+                            &mut rel_origin_set,
+                            &mut rel_origin_us,
+                            &mut video_reached_end,
+                            cancel,
+                        );
+                        vdec_frame.unref();
+                        if let Err(err_res) = res {
                             pkt.unref();
-                            if cancel.is_canceled_or_shutdown() {
-                                return JobResult::canceled(vp.encoded_frames);
-                            }
-                            return JobResult::error(
-                                "mux_header_failed",
-                                true,
-                                format!("avformat_write_header failed: {}", av_err_string(herr)),
-                            );
+                            return err_res;
                         }
-                        ofmt.flush_pb();
-                        header_written = true;
-                        if ap.enabled {
-                            let aerr = ap.flush_pending(ofmt.as_mut_ptr());
-                            if aerr < 0 {
-                                vdec_frame.unref();
-                                pkt.unref();
-                                if cancel.is_canceled_or_shutdown() {
-                                    return JobResult::canceled(vp.encoded_frames);
-                                }
-                                return JobResult::error(
-                                    "mux_write_failed",
-                                    false,
-                                    "failed flushing pending audio packets",
-                                );
-                            }
-                        }
-                    }
-
-                    if let Some(ref burner) = sub_burner {
-                        if frame_us != nopts {
-                            burner.composite_onto_frame(vdec_frame.as_mut_ptr(), frame_us);
-                        }
-                    }
-
-                    let perr = vp.push_frame_to_graph(vdec_frame.as_mut_ptr());
-                    vdec_frame.unref();
-                    if perr < 0 {
-                        pkt.unref();
-                        return JobResult::error(
-                            "filter_failed",
-                            true,
-                            format!("buffersrc_add_frame failed: {}", av_err_string(perr)),
-                        );
-                    }
-
-                    let eerr = vp.pull_and_encode(
-                        job,
-                        ofmt.as_mut_ptr(),
-                        vfilt_frame.as_mut_ptr(),
-                        venc_pkt.as_mut_ptr(),
-                        target_start_us,
-                        &mut rel_origin_set,
-                        &mut rel_origin_us,
-                        &mut video_reached_end,
-                        cancel,
-                    );
-                    if eerr < 0 {
-                        pkt.unref();
-                        if cancel.is_canceled_or_shutdown() {
-                            return JobResult::canceled(vp.encoded_frames);
-                        }
-                        return JobResult::error(
-                            "video_encode_failed",
-                            false,
-                            format!("video encode failed: {}", av_err_string(eerr)),
-                        );
                     }
                     if video_reached_end {
                         break;
@@ -860,57 +1182,135 @@ fn run_window_cmaf_body(
                 vdec_frame.unref();
                 continue;
             }
-            if !vp.initialized {
-                if let Err(res) = vp.init(
+            if tonemap_before_bitmap {
+                if tm_pipe.is_none() {
+                    match HdrTonemapPreBlend::init(
+                        hw,
+                        job,
+                        ifmt.as_mut_ptr(),
+                        in_vstream,
+                        vdec_frame.as_ptr(),
+                        use_hw_encode,
+                        allow_vk_hdr,
+                    ) {
+                        Ok(pipe) => tm_pipe = Some(pipe),
+                        Err(res) => {
+                            vdec_frame.unref();
+                            return res;
+                        }
+                    }
+                }
+                let tm = tm_pipe.as_mut().unwrap();
+                let tperr = unsafe {
+                    ffi::av_buffersrc_add_frame_flags(
+                        tm.src_ctx,
+                        vdec_frame.as_mut_ptr(),
+                        (ffi::AV_BUFFERSRC_FLAG_KEEP_REF | ffi::AV_BUFFERSRC_FLAG_PUSH) as c_int,
+                    )
+                };
+                vdec_frame.unref();
+                if tperr < 0 {
+                    break;
+                }
+                let was_init = vp.initialized;
+                if let Err(res) = drain_tonemap_pipe(
+                    tm,
+                    tm_frame.as_mut().unwrap(),
+                    frame_us,
                     job,
-                    ifmt.as_mut_ptr(),
-                    in_vstream,
-                    ofmt.as_mut_ptr(),
-                    vdec_frame.as_ptr(),
+                    output_fmt,
                     enc_name,
                     use_hw_encode,
+                    ifmt,
+                    ofmt,
+                    in_vstream,
+                    vp,
+                    ap,
+                    sub_burner.as_ref(),
+                    vfilt_frame.as_mut_ptr(),
+                    venc_pkt.as_mut_ptr(),
+                    &mut header_written,
+                    target_start_us,
+                    &mut rel_origin_set,
+                    &mut rel_origin_us,
+                    &mut video_reached_end,
+                    cancel,
                 ) {
-                    vdec_frame.unref();
-                    return res;
+                    if !was_init || cancel.is_canceled_or_shutdown() {
+                        return res;
+                    }
+                    break;
                 }
-                let herr = write_output_header(ofmt.as_mut_ptr(), output_fmt, vp.chunk_ms);
-                if herr < 0 {
-                    vdec_frame.unref();
-                    return JobResult::error(
-                        "mux_header_failed",
-                        true,
-                        "avformat_write_header failed",
-                    );
+                if video_reached_end {
+                    break;
                 }
-                header_written = true;
-                if ap.enabled {
-                    let _ = ap.flush_pending(ofmt.as_mut_ptr());
+            } else {
+                let was_init = vp.initialized;
+                let res = composite_and_encode_frame(
+                    job,
+                    output_fmt,
+                    enc_name,
+                    use_hw_encode,
+                    ifmt,
+                    ofmt,
+                    in_vstream,
+                    vp,
+                    ap,
+                    sub_burner.as_ref(),
+                    vdec_frame.as_mut_ptr(),
+                    frame_us,
+                    vfilt_frame.as_mut_ptr(),
+                    venc_pkt.as_mut_ptr(),
+                    &mut header_written,
+                    target_start_us,
+                    &mut rel_origin_set,
+                    &mut rel_origin_us,
+                    &mut video_reached_end,
+                    cancel,
+                );
+                vdec_frame.unref();
+                if let Err(err_res) = res {
+                    if !was_init || cancel.is_canceled_or_shutdown() {
+                        return err_res;
+                    }
+                    break;
+                }
+                if video_reached_end {
+                    break;
                 }
             }
-            if let Some(ref burner) = sub_burner {
-                if frame_us != nopts {
-                    burner.composite_onto_frame(vdec_frame.as_mut_ptr(), frame_us);
-                }
+        }
+    }
+
+    // Flush the pre-blend HDR->SDR tone-map graph before draining VideoEncPipe.
+    if !video_reached_end && !cancel.is_canceled_or_shutdown() {
+        if let Some(ref mut tm) = tm_pipe {
+            unsafe {
+                let _ = ffi::av_buffersrc_add_frame_flags(tm.src_ctx, ptr::null_mut(), 0);
             }
-            let perr = vp.push_frame_to_graph(vdec_frame.as_mut_ptr());
-            vdec_frame.unref();
-            if perr < 0 {
-                break;
-            }
-            let eerr = vp.pull_and_encode(
+            let _ = drain_tonemap_pipe(
+                tm,
+                tm_frame.as_mut().unwrap(),
+                nopts,
                 job,
-                ofmt.as_mut_ptr(),
+                output_fmt,
+                enc_name,
+                use_hw_encode,
+                ifmt,
+                ofmt,
+                in_vstream,
+                vp,
+                ap,
+                sub_burner.as_ref(),
                 vfilt_frame.as_mut_ptr(),
                 venc_pkt.as_mut_ptr(),
+                &mut header_written,
                 target_start_us,
                 &mut rel_origin_set,
                 &mut rel_origin_us,
                 &mut video_reached_end,
                 cancel,
             );
-            if eerr < 0 || video_reached_end {
-                break;
-            }
         }
     }
 

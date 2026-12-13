@@ -91,6 +91,27 @@ type StreamWalker interface {
 	WalkStream(ctx context.Context, prefix string, fn func(FileEntry) error) error
 }
 
+// WalkOptions tunes optional streaming walk behavior such as pre-stat filename
+// filtering and bounded worker concurrency. Zero values preserve backend defaults.
+type WalkOptions struct {
+	// NameFilter, when non-nil, is invoked with each regular file's base name
+	// before issuing a Stat syscall. Returning false skips the file without
+	// calling Stat or emitting it. Directories are always traversed so nested
+	// matching files are discovered.
+	NameFilter func(name string) bool
+
+	// Workers overrides the concurrent directory/stat worker count for this walk
+	// when > 0. Zero uses the backend's configured default.
+	Workers int
+}
+
+// FilteredStreamWalker is an optional fast-path interface implemented by backends
+// that can apply pre-stat filename filtering and configurable concurrency in a
+// single streaming traversal pass.
+type FilteredStreamWalker interface {
+	WalkStreamFiltered(ctx context.Context, prefix string, opts WalkOptions, fn func(FileEntry) error) error
+}
+
 // CleanRelPath validates and slash-normalizes a storage-relative path.
 // It rejects empty paths, NUL bytes, absolute paths, backslashes, root dots,
 // and any ".." path traversal segments.

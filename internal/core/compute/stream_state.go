@@ -273,40 +273,32 @@ type batchTracker struct {
 
 func deliverCachedSegment(segIdx int, data []byte, writeChunk SegmentChunkSink, writePart SegmentPartSink) (int, error) {
 	if writePart != nil {
-		if parts, payload, ok := mediaframe.DecodeBundle(data); ok {
-			wrote := 0
-			for _, pm := range parts {
-				slice, sok := pm.Slice(payload)
-				if !sok || len(slice) == 0 {
-					continue
-				}
-				hdr := mediaframe.Header{
-					Version:    mediaframe.Version1,
-					Type:       mediaframe.TypePart,
-					Flags:      pm.Flags | mediaframe.FlagCached,
-					SegIndex:   uint32(max(0, segIdx)),
-					PartIndex:  pm.PartIndex,
-					StartUS:    pm.StartUS,
-					DurationUS: pm.DurationUS,
-					PayloadLen: pm.Length,
-				}
-				if werr := writePart(hdr, slice); werr != nil {
-					return wrote, werr
-				}
-				wrote += len(slice)
-			}
-			return wrote, nil
+		if len(data) == 0 {
+			return 0, nil
 		}
-		if werr := writePart(mediaframe.Header{}, data); werr != nil {
+		hdr := mediaframe.Header{
+			Version:    mediaframe.Version1,
+			Type:       mediaframe.TypePart,
+			Flags:      mediaframe.FlagCached | mediaframe.FlagFinalPart,
+			SegIndex:   uint32(max(0, segIdx)),
+			PartIndex:  0,
+			PayloadLen: uint32(len(data)),
+		}
+		if segIdx < 0 {
+			hdr.Type = mediaframe.TypeInit
+			hdr.Flags = mediaframe.FlagCached
+			hdr.SegIndex = mediaframe.NoSegment
+			hdr.PartIndex = mediaframe.NoPart
+		}
+		if werr := writePart(hdr, data); werr != nil {
 			return 0, werr
 		}
 		return len(data), nil
 	}
-	raw := mediaframe.RawPayload(data)
-	if werr := writeChunk(raw); werr != nil {
+	if werr := writeChunk(data); werr != nil {
 		return 0, werr
 	}
-	return len(raw), nil
+	return len(data), nil
 }
 
 func deliverInFlightPart(p inFlightPart, writeChunk SegmentChunkSink, writePart SegmentPartSink) error {

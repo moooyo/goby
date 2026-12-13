@@ -1,5 +1,5 @@
 // Package hls generates RFC 8216 / HLS v7 CMAF master, VOD natural-GOP,
-// fixed-grid, and Low-Latency HLS playlists.
+// and fixed-grid playlists.
 package hls
 
 import (
@@ -16,10 +16,6 @@ const (
 	// DefaultGridDurationMS is the default deterministic fixed-grid segment
 	// length in milliseconds for Tier 3 windowed transcodes (4.0s).
 	DefaultGridDurationMS int64 = 4_000
-
-	// DefaultLLHLSPartTargetMS is the default Low-Latency HLS partial segment
-	// target duration in milliseconds (0.500s).
-	DefaultLLHLSPartTargetMS int64 = 500
 
 	// DefaultAudioGroupID is the HLS EXT-X-MEDIA GROUP-ID for demuxed audio renditions.
 	DefaultAudioGroupID = "audio"
@@ -456,129 +452,6 @@ func BuildFixedGridPlaylist(spec FixedGridPlaylistSpec) ([]byte, error) {
 		b.WriteString(entry.String())
 	}
 	b.WriteString(endList)
-	return []byte(b.String()), nil
-}
-
-// LLHLSPartSpec describes one completed partial CMAF media segment (#EXT-X-PART).
-type LLHLSPartSpec struct {
-	DurationMS  int64
-	URI         string
-	Independent bool
-}
-
-// LLHLSSegmentSpec describes one parent segment slot in an LL-HLS playlist.
-type LLHLSSegmentSpec struct {
-	DurationMS int64
-	URI        string
-	Complete   bool
-	Parts      []LLHLSPartSpec
-}
-
-// LLHLSPlaylistSpec configures BuildLLHLSPlaylist for RFC 8216bis / HLS v7+.
-type LLHLSPlaylistSpec struct {
-	InitURI           string
-	TargetDurationSec int
-	PartTargetMS      int64
-	PartHoldBackMS    int64
-	MediaSequence     int
-	StartMS           int64
-	Segments          []LLHLSSegmentSpec
-	PreloadHintURI    string
-	EndList           bool
-}
-
-// BuildLLHLSPlaylist generates a spec-compliant Low-Latency HLS (HLS v7+)
-// media playlist emitting #EXT-X-SERVER-CONTROL, #EXT-X-PART-INF, #EXT-X-PART,
-// finalized parent #EXTINF entries, and #EXT-X-PRELOAD-HINT.
-func BuildLLHLSPlaylist(spec LLHLSPlaylistSpec) ([]byte, error) {
-	if !ValidManifestURI(spec.InitURI) || spec.MediaSequence < 0 || spec.StartMS < 0 ||
-		(len(spec.Segments) == 0 && spec.PreloadHintURI == "") ||
-		(!spec.EndList && spec.PreloadHintURI != "" && !ValidManifestURI(spec.PreloadHintURI)) {
-		return nil, ErrInvalidManifest
-	}
-	if len(spec.Segments) > MaxManifestSegments {
-		return nil, ErrManifestLimit
-	}
-
-	partTargetMS := spec.PartTargetMS
-	if partTargetMS <= 0 {
-		partTargetMS = DefaultLLHLSPartTargetMS
-	}
-	var maxSegDurMS, maxPartDurMS int64
-	for _, seg := range spec.Segments {
-		var partSumMS int64
-		for _, p := range seg.Parts {
-			if p.DurationMS <= 0 || !ValidManifestURI(p.URI) {
-				return nil, ErrInvalidManifest
-			}
-			partSumMS += p.DurationMS
-			maxPartDurMS = max(maxPartDurMS, p.DurationMS)
-		}
-		if seg.Complete {
-			if seg.DurationMS <= 0 || !ValidManifestURI(seg.URI) {
-				return nil, ErrInvalidManifest
-			}
-			maxSegDurMS = max(maxSegDurMS, seg.DurationMS)
-		} else {
-			maxSegDurMS = max(maxSegDurMS, max(seg.DurationMS, partSumMS))
-		}
-	}
-	partTargetMS = max(partTargetMS, maxPartDurMS)
-
-	partHoldBackMS := spec.PartHoldBackMS
-	if partHoldBackMS <= 0 {
-		partHoldBackMS = partTargetMS * 3
-	} else if partHoldBackMS < partTargetMS*2 {
-		return nil, ErrInvalidManifest
-	}
-
-	computedTarget := max(1, int(roundedSecondsMS(maxSegDurMS)))
-	targetSec := spec.TargetDurationSec
-	if targetSec <= 0 {
-		targetSec = computedTarget
-	} else if targetSec < computedTarget {
-		return nil, ErrInvalidManifest
-	}
-
-	var b strings.Builder
-	b.Grow(384 + len(spec.Segments)*192)
-	fmt.Fprintf(&b, "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:%d\n#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=%s\n#EXT-X-PART-INF:PART-TARGET=%s\n#EXT-X-MEDIA-SEQUENCE:%d\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=%q\n",
-		targetSec, FormatDurationMS(partHoldBackMS), FormatDurationMS(partTargetMS), spec.MediaSequence, spec.InitURI)
-	if spec.StartMS > 0 {
-		fmt.Fprintf(&b, "#EXT-X-START:TIME-OFFSET=%s,PRECISE=YES\n", FormatDurationMS(spec.StartMS))
-	}
-
-	const endList = "#EXT-X-ENDLIST\n"
-	tail := ""
-	if spec.EndList {
-		tail = endList
-	} else if spec.PreloadHintURI != "" {
-		tail = fmt.Sprintf("#EXT-X-PRELOAD-HINT:TYPE=PART,URI=%q\n", spec.PreloadHintURI)
-	}
-	if b.Len()+len(tail) > MaxManifestBytes {
-		return nil, ErrManifestLimit
-	}
-	for _, seg := range spec.Segments {
-		for _, p := range seg.Parts {
-			indep := ""
-			if p.Independent {
-				indep = ",INDEPENDENT=YES"
-			}
-			line := fmt.Sprintf("#EXT-X-PART:DURATION=%s,URI=%q%s\n", FormatDurationMS(p.DurationMS), p.URI, indep)
-			if len(line)+len(tail) > MaxManifestBytes-b.Len() {
-				return nil, ErrManifestLimit
-			}
-			b.WriteString(line)
-		}
-		if seg.Complete {
-			entry := fmt.Sprintf("#EXTINF:%s,\n%s\n", FormatDurationMS(seg.DurationMS), seg.URI)
-			if len(entry)+len(tail) > MaxManifestBytes-b.Len() {
-				return nil, ErrManifestLimit
-			}
-			b.WriteString(entry)
-		}
-	}
-	b.WriteString(tail)
 	return []byte(b.String()), nil
 }
 

@@ -232,6 +232,7 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 			RelPath:          task.relPath,
 			FileSize:         task.entry.Size,
 			MtimeNS:          task.entry.MtimeNS,
+			ETag:             task.entry.ETag,
 			Fingerprint:      fingerprint,
 			Parsed:           parsed,
 			Facts:            facts,

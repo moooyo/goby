@@ -408,13 +408,6 @@ func (s *Service) serveTranscodeMaster(ctx context.Context, w http.ResponseWrite
 			query = "start_ms=" + rawStart
 		}
 	}
-	if llVal := strings.TrimSpace(ticket.ExtractQueryParam(rawQuery, "ll")); llVal == "1" || strings.EqualFold(llVal, "true") {
-		if query != "" {
-			query += "&ll=1"
-		} else {
-			query = "ll=1"
-		}
-	}
 
 	variants := make([]hls.VideoRendition, 0, len(playback.StandardLadder)+1)
 	variants = append(variants, hls.VideoRendition{
@@ -870,14 +863,12 @@ func buildTranscodeRFC6381Codecs(vcodec, acodec string, width, height, bitDepth 
 
 // ServeTranscodePlaylist implements Tier 3 Windowed Deterministic Transcode
 // 0ms fixed-grid video media playlist generation purely from the active window
-// duration (or AssetMeta.DurationMS when unwindowed). When LL-HLS parameters
-// (ll=1 or _HLS_msn/_HLS_part) are present, it serves a spec-compliant LL-HLS
-// playlist with #EXT-X-PART, #EXT-X-PRELOAD-HINT, and optional blocking reload.
+// duration (or AssetMeta.DurationMS when unwindowed).
 func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, profile, rawQuery string) error {
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
 	}
-	asset, backend, err := s.resolveAsset(ctx, assetID)
+	asset, _, err := s.resolveAsset(ctx, assetID)
 	if err != nil {
 		return err
 	}
@@ -888,13 +879,6 @@ func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWri
 	startMS, err := parseStartMSQuery(rawQuery)
 	if err != nil {
 		return err
-	}
-	llParams, err := parseLLHLSPlaylistParams(rawQuery)
-	if err != nil {
-		return err
-	}
-	if llParams.enabled {
-		return s.serveTranscodeLLHLSPlaylist(ctx, w, r, asset, backend, profile, rawQuery, win, startMS, llParams)
 	}
 	tq := ticketQueryOnly(rawQuery)
 	body, err := hls.BuildFixedGridPlaylist(hls.FixedGridPlaylistSpec{

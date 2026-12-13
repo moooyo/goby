@@ -6,7 +6,7 @@ use super::types::{
     ContainerTables, IndexError, Keyframe, MkvCueEntry, MkvMultiAudioIndex, MkvTrackInfo,
     MultiAudioIndex, MultiAudioTrack, SubtitleTrack, TrackConfig, MAX_INDEX_MEMORY_BYTES,
     MAX_MKV_BLOCK_BYTES, MAX_MKV_CLUSTER_BYTES, MAX_MKV_CUES_BYTES, MAX_MKV_HEADER_ELEMENT_BYTES,
-    MAX_MKV_REORDER_DEPTH, MKV_CLUSTER_SINGLE_READ_CAP, MKV_TRAILING_CUES_SCAN_BYTES,
+    MAX_MKV_REORDER_DEPTH, MKV_TRAILING_CUES_SCAN_BYTES,
 };
 use super::IndexReader;
 
@@ -78,6 +78,7 @@ const MKV_ID_SIMPLE_BLOCK: u32 = 0xA3;
 const MKV_ID_BLOCK_GROUP: u32 = 0xA0;
 const MKV_ID_BLOCK: u32 = 0xA1;
 const MKV_ID_BLOCK_DURATION: u32 = 0x9B;
+const MKV_ID_REFERENCE_BLOCK: u32 = 0xFB;
 const MKV_ID_CHAPTERS: u32 = 0x1043_A770;
 const MKV_ID_ATTACHMENTS: u32 = 0x1941_A469;
 const MKV_ID_TAGS: u32 = 0x1254_C367;
@@ -96,8 +97,6 @@ struct MkvContainerMeta {
 
 struct MkvDecodedBlock<'a> {
     track_number: u64,
-    relative_ts: i16,
-    keyframe: bool,
     frames: Vec<&'a [u8]>,
 }
 
@@ -998,12 +997,18 @@ fn parse_mkv_track_entry_box_ex(
                 }
                 cfg.codec = Codec::Hevc;
                 cfg.nal_length_size = usize::from(cfg.codec_config[21] & 0x03) + 1;
+                if !cfg.dv_config.is_empty() {
+                    cfg.sample_entry_type = "dvh1".to_string();
+                }
             }
             "V_AV1" => {
                 if cfg.codec_config.len() < 4 || cfg.codec_config[0] != 0x81 {
                     return Err(IndexError::unsupported("av1_invalid_av1c"));
                 }
                 cfg.codec = Codec::Av1;
+                if !cfg.dv_config.is_empty() {
+                    cfg.sample_entry_type = "dav1".to_string();
+                }
             }
             _ => return Err(IndexError::unsupported("mkv_unsupported_video_codec")),
         }
@@ -1582,20 +1587,15 @@ fn parse_mkv_cues_box(
     Ok(dedup)
 }
 
-fn decode_mkv_block<'a>(
-    block: &'a [u8],
-    is_simple_block: bool,
-) -> Result<MkvDecodedBlock<'a>, IndexError> {
+fn decode_mkv_block<'a>(block: &'a [u8]) -> Result<MkvDecodedBlock<'a>, IndexError> {
     let Some((t_num, t_len, unknown)) = read_ebml_size(block, 0) else {
         return Err(IndexError::unsupported("mkv_invalid_block_header"));
     };
     if unknown || t_num == 0 || t_len + 3 > block.len() {
         return Err(IndexError::unsupported("mkv_invalid_block_header"));
     }
-    let rel_ts = i16::from_be_bytes([block[t_len], block[t_len + 1]]);
     let flags = block[t_len + 2];
     let lacing = (flags >> 1) & 0x03;
-    let keyframe = is_simple_block && (flags & 0x80) != 0;
     let mut pos = t_len + 3;
 
     let frames = match lacing {
@@ -1701,8 +1701,6 @@ fn decode_mkv_block<'a>(
 
     Ok(MkvDecodedBlock {
         track_number: t_num,
-        relative_ts: rel_ts,
-        keyframe,
         frames,
     })
 }
@@ -1744,7 +1742,7 @@ fn populate_mkv_audio_config_from_cluster(
         }
         match cid {
             MKV_ID_SIMPLE_BLOCK => {
-                if let Ok(blk) = decode_mkv_block(&buf[p_start..p_end], true) {
+                if let Ok(blk) = decode_mkv_block(&buf[p_start..p_end]) {
                     if blk.track_number == audio.track_number && !blk.frames.is_empty() {
                         first_frame = Some(blk.frames[0].to_vec());
                     }
@@ -1753,7 +1751,7 @@ fn populate_mkv_audio_config_from_cluster(
             MKV_ID_BLOCK_GROUP => {
                 walk_ebml(&buf[p_start..p_end], |bid, bp| {
                     if bid == MKV_ID_BLOCK && first_frame.is_none() {
-                        if let Ok(blk) = decode_mkv_block(bp, false) {
+                        if let Ok(blk) = decode_mkv_block(bp) {
                             if blk.track_number == audio.track_number && !blk.frames.is_empty() {
                                 first_frame = Some(blk.frames[0].to_vec());
                             }
@@ -1830,6 +1828,108 @@ fn compute_mkv_gop_reorder(pts: &[i64]) -> (usize, i64) {
     (max_reorder, max_shift)
 }
 
+struct MkvBlockHeader {
+    track_number: u64,
+    relative_ts: i16,
+    keyframe: bool,
+    frame_count: usize,
+}
+
+/// Small stack-backed sliding window for header-only EBML cluster traversal.
+/// Adjacent metadata/header elements hit the 64-byte window with zero extra reads,
+/// while large video/audio frame payloads are skipped directly by offset without
+/// reading their bytes.
+struct HeaderSkipWindow<'a> {
+    r: &'a dyn IndexReader,
+    limit: u64,
+    buf_start: u64,
+    buf_len: usize,
+    buf: [u8; 64],
+}
+
+impl<'a> HeaderSkipWindow<'a> {
+    fn new(r: &'a dyn IndexReader, limit: u64) -> Self {
+        Self {
+            r,
+            limit,
+            buf_start: 0,
+            buf_len: 0,
+            buf: [0u8; 64],
+        }
+    }
+
+    fn peek(&mut self, offset: u64, max_len: usize) -> Option<&[u8]> {
+        if offset >= self.limit || max_len == 0 {
+            return None;
+        }
+        let need = (self.limit - offset).min(max_len as u64) as usize;
+        let buf_end = self.buf_start.saturating_add(self.buf_len as u64);
+        if offset >= self.buf_start && offset.saturating_add(need as u64) <= buf_end {
+            let rel = (offset - self.buf_start) as usize;
+            return Some(&self.buf[rel..rel + need]);
+        }
+        let read_len = (self.limit - offset).min(self.buf.len() as u64) as usize;
+        if read_len < need {
+            return None;
+        }
+        self.r.read_exact_at(&mut self.buf[..read_len], offset).ok()?;
+        self.buf_start = offset;
+        self.buf_len = read_len;
+        Some(&self.buf[..need])
+    }
+
+    fn read_ebml_header(&mut self, offset: u64) -> Option<(u32, u64, usize, bool)> {
+        if offset >= self.limit {
+            return None;
+        }
+        let buf_end = self.buf_start.saturating_add(self.buf_len as u64);
+        if offset >= self.buf_start && offset < buf_end {
+            let rel = (offset - self.buf_start) as usize;
+            if let Some(hdr) = read_ebml_header(&self.buf[rel..self.buf_len], 0) {
+                return Some(hdr);
+            }
+        }
+        let slice = self.peek(offset, 12)?;
+        read_ebml_header(slice, 0)
+    }
+}
+
+fn decode_mkv_block_header_only(
+    win: &mut HeaderSkipWindow<'_>,
+    payload_off: u64,
+    payload_len: u64,
+    is_simple_block: bool,
+) -> Option<MkvBlockHeader> {
+    if payload_len < 4 {
+        return None;
+    }
+    let peek_len = payload_len.min(12) as usize;
+    let data = win.peek(payload_off, peek_len)?;
+    let (t_num, t_len, unknown) = read_ebml_size(data, 0)?;
+    if unknown || t_num == 0 || (t_len + 3) as u64 > payload_len || t_len + 3 > data.len() {
+        return None;
+    }
+    let rel_ts = i16::from_be_bytes([data[t_len], data[t_len + 1]]);
+    let flags = data[t_len + 2];
+    let lacing = (flags >> 1) & 0x03;
+    let keyframe = is_simple_block && (flags & 0x80) != 0;
+    let frame_count = if lacing == 0 {
+        1
+    } else {
+        let count_pos = t_len + 3;
+        if (count_pos as u64) >= payload_len || count_pos >= data.len() {
+            return None;
+        }
+        usize::from(data[count_pos]) + 1
+    };
+    Some(MkvBlockHeader {
+        track_number: t_num,
+        relative_ts: rel_ts,
+        keyframe,
+        frame_count,
+    })
+}
+
 fn compute_mkv_global_video_reorder(
     r: &dyn IndexReader,
     seg_end_offset: u64,
@@ -1844,7 +1944,7 @@ fn compute_mkv_global_video_reorder(
         return (0, 0);
     }
 
-    const MAX_SAMPLED_CUES: usize = 32;
+    const MAX_SAMPLED_CUES: usize = 16;
     const MAX_FRAMES_PER_SAMPLE_CUE: usize = 96;
 
     let mut sample_indices = Vec::new();
@@ -1908,21 +2008,23 @@ fn compute_mkv_global_video_reorder(
             }
         }
         let mut points: Vec<(i64, bool)> = Vec::new();
-        walk_mkv_cluster_span(
+        walk_mkv_cluster_span_headers(
             r,
             cluster_off,
             limit,
             seg_end_offset,
+            Some(video.track_number),
             |blk, c_ts, b_dur| {
                 if blk.track_number != video.track_number {
                     return false;
                 }
                 let mut frame_dur_ns = video.default_dur_ns as i64;
-                if b_dur > 0 && !blk.frames.is_empty() {
-                    frame_dur_ns = (b_dur.saturating_mul(timestamp_scale) / blk.frames.len() as u64) as i64;
+                if b_dur > 0 && blk.frame_count > 0 {
+                    frame_dur_ns =
+                        (b_dur.saturating_mul(timestamp_scale) / blk.frame_count as u64) as i64;
                 }
                 let base_ns = (c_ts + i64::from(blk.relative_ts)) * (timestamp_scale as i64);
-                for i in 0..blk.frames.len() {
+                for i in 0..blk.frame_count {
                     if points.len() >= MAX_FRAMES_PER_SAMPLE_CUE {
                         return true;
                     }
@@ -1943,51 +2045,52 @@ fn compute_mkv_global_video_reorder(
     (max_depth, max_shift)
 }
 
-fn walk_mkv_cluster_span<F>(
+fn walk_mkv_cluster_span_headers<F>(
     r: &dyn IndexReader,
     start_off: u64,
     end_off: u64,
     seg_end_offset: u64,
+    target_track: Option<u64>,
     mut on_block: F,
 ) where
-    F: FnMut(&MkvDecodedBlock<'_>, i64, u64) -> bool,
+    F: FnMut(&MkvBlockHeader, i64, u64) -> bool,
 {
-    let end_off = end_off.min(seg_end_offset);
+    let end_off = end_off
+        .min(seg_end_offset)
+        .min(start_off.saturating_add(MAX_MKV_CLUSTER_BYTES as u64));
     if start_off >= end_off {
         return;
     }
-    let span = (end_off - start_off) as usize;
-    if span > MAX_MKV_CLUSTER_BYTES {
-        return;
-    }
-    let read_len = span.min(MKV_CLUSTER_SINGLE_READ_CAP);
-    let mut buf = vec![0u8; read_len];
-    if r.read_exact_at(&mut buf, start_off).is_err() {
-        return;
-    }
 
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        let Some((id, sz, hl, unk)) = read_ebml_header(&buf, pos) else {
+    let mut win = HeaderSkipWindow::new(r, end_off);
+    let mut pos = start_off;
+    while pos < end_off {
+        let Some((id, sz, hl, unk)) = win.read_ebml_header(pos) else {
             break;
         };
         if id != MKV_ID_CLUSTER {
-            if is_mkv_top_level_id(id) {
+            if is_mkv_top_level_id(id) || unk {
                 break;
             }
-            if unk {
+            let Some(next) = pos.checked_add(hl as u64).and_then(|p| p.checked_add(sz)) else {
                 break;
-            }
-            pos = pos.saturating_add(hl).saturating_add(sz as usize);
+            };
+            pos = next;
             continue;
         }
-        let payload_start = pos + hl;
+        let payload_start = pos.saturating_add(hl as u64);
         let payload_end = if unk {
-            buf.len()
+            end_off
         } else {
-            payload_start.saturating_add(sz as usize).min(buf.len())
+            payload_start.saturating_add(sz).min(end_off)
         };
-        if walk_mkv_cluster_payload(&buf[payload_start..payload_end], &mut on_block) {
+        if walk_mkv_cluster_payload_headers(
+            &mut win,
+            payload_start,
+            payload_end,
+            target_track,
+            &mut on_block,
+        ) {
             return;
         }
         if unk {
@@ -1997,64 +2100,111 @@ fn walk_mkv_cluster_span<F>(
     }
 }
 
-fn walk_mkv_cluster_payload<F>(payload: &[u8], on_block: &mut F) -> bool
+fn walk_mkv_cluster_payload_headers<F>(
+    win: &mut HeaderSkipWindow<'_>,
+    payload_start: u64,
+    payload_end: u64,
+    target_track: Option<u64>,
+    on_block: &mut F,
+) -> bool
 where
-    F: FnMut(&MkvDecodedBlock<'_>, i64, u64) -> bool,
+    F: FnMut(&MkvBlockHeader, i64, u64) -> bool,
 {
+    const MAX_ELEMENTS_PER_SAMPLE_CUE: usize = 4096;
+
     let mut cluster_ts = 0i64;
-    let mut pos = 0usize;
-    while pos < payload.len() {
-        let Some((cid, csz, chl, cunk)) = read_ebml_header(payload, pos) else {
+    let mut pos = payload_start;
+    let mut elements = 0usize;
+    while pos < payload_end && elements < MAX_ELEMENTS_PER_SAMPLE_CUE {
+        elements += 1;
+        let Some((cid, csz, chl, cunk)) = win.read_ebml_header(pos) else {
             break;
         };
-        if is_mkv_top_level_id(cid) {
+        if is_mkv_top_level_id(cid) || cunk {
             break;
         }
-        if cunk {
+        let p_start = pos.saturating_add(chl as u64);
+        let Some(p_end) = p_start.checked_add(csz) else {
+            break;
+        };
+        if p_end > payload_end {
             break;
         }
-        let p_start = pos + chl;
-        let p_end = p_start.saturating_add(csz as usize);
-        if p_end > payload.len() {
-            break;
-        }
-        let cp = &payload[p_start..p_end];
         match cid {
             MKV_ID_CLUSTER_TIMESTAMP => {
-                if let Some(v) = ebml_uint(cp) {
-                    cluster_ts = v as i64;
+                if csz > 0 && csz <= 8 {
+                    if let Some(ts_bytes) = win.peek(p_start, csz as usize) {
+                        if let Some(v) = ebml_uint(ts_bytes) {
+                            cluster_ts = v as i64;
+                        }
+                    }
                 }
             }
             MKV_ID_SIMPLE_BLOCK => {
-                if cp.len() <= MAX_MKV_BLOCK_BYTES {
-                    if let Ok(blk) = decode_mkv_block(cp, true) {
-                        if on_block(&blk, cluster_ts, 0) {
+                if csz <= MAX_MKV_BLOCK_BYTES as u64 {
+                    if let Some(blk) = decode_mkv_block_header_only(win, p_start, csz, true) {
+                        if target_track.is_none_or(|t| blk.track_number == t)
+                            && on_block(&blk, cluster_ts, 0)
+                        {
                             return true;
                         }
                     }
                 }
             }
             MKV_ID_BLOCK_GROUP => {
-                if cp.len() <= MAX_MKV_BLOCK_BYTES {
-                    let mut block_bytes: Option<&[u8]> = None;
+                if csz <= MAX_MKV_BLOCK_BYTES as u64 {
+                    let mut block_hdr: Option<MkvBlockHeader> = None;
                     let mut block_dur = 0u64;
-                    walk_ebml(cp, |bid, bp| {
+                    let mut has_reference = false;
+                    let mut bg_pos = p_start;
+                    while bg_pos < p_end {
+                        let Some((bid, bsz, bhl, bunk)) = win.read_ebml_header(bg_pos) else {
+                            break;
+                        };
+                        if bunk {
+                            break;
+                        }
+                        let bp_start = bg_pos.saturating_add(bhl as u64);
+                        let Some(bp_end) = bp_start.checked_add(bsz) else {
+                            break;
+                        };
+                        if bp_end > p_end {
+                            break;
+                        }
                         match bid {
-                            MKV_ID_BLOCK => block_bytes = Some(bp),
-                            MKV_ID_BLOCK_DURATION => {
-                                if let Some(v) = ebml_uint(bp) {
-                                    block_dur = v;
+                            MKV_ID_BLOCK => {
+                                if let Some(hdr) =
+                                    decode_mkv_block_header_only(win, bp_start, bsz, false)
+                                {
+                                    if target_track.is_some_and(|t| hdr.track_number != t) {
+                                        block_hdr = None;
+                                        break;
+                                    }
+                                    block_hdr = Some(hdr);
                                 }
+                            }
+                            MKV_ID_BLOCK_DURATION => {
+                                if bsz > 0 && bsz <= 8 {
+                                    if let Some(dur_bytes) = win.peek(bp_start, bsz as usize) {
+                                        if let Some(v) = ebml_uint(dur_bytes) {
+                                            block_dur = v;
+                                        }
+                                    }
+                                }
+                            }
+                            MKV_ID_REFERENCE_BLOCK => {
+                                has_reference = true;
                             }
                             _ => {}
                         }
-                        true
-                    });
-                    if let Some(bb) = block_bytes {
-                        if let Ok(blk) = decode_mkv_block(bb, false) {
-                            if on_block(&blk, cluster_ts, block_dur) {
-                                return true;
-                            }
+                        bg_pos = bp_end;
+                    }
+                    if let Some(mut blk) = block_hdr {
+                        // In Matroska BlockGroup (0xA0), absence of ReferenceBlock (0xFB)
+                        // marks the block as a keyframe (matching Go decodeMKVBlockGroupPayload).
+                        blk.keyframe = !has_reference;
+                        if on_block(&blk, cluster_ts, block_dur) {
+                            return true;
                         }
                     }
                 }
@@ -2312,4 +2462,397 @@ fn append_ebml_element(dst: &mut Vec<u8>, id: u32, payload: &[u8]) {
     append_ebml_id(dst, id);
     append_ebml_size(dst, payload.len() as u64);
     dst.extend_from_slice(payload);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct CountingReader<'a> {
+        data: &'a [u8],
+        bytes_read: AtomicU64,
+        read_calls: AtomicU64,
+    }
+
+    impl<'a> CountingReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self {
+                data,
+                bytes_read: AtomicU64::new(0),
+                read_calls: AtomicU64::new(0),
+            }
+        }
+
+        fn bytes_read(&self) -> u64 {
+            self.bytes_read.load(Ordering::Relaxed)
+        }
+
+        fn read_calls(&self) -> u64 {
+            self.read_calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl IndexReader for CountingReader<'_> {
+        fn size(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+            let start = offset as usize;
+            let end = start
+                .checked_add(buf.len())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "offset overflow"))?;
+            if end > self.data.len() {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected eof"));
+            }
+            buf.copy_from_slice(&self.data[start..end]);
+            self.bytes_read
+                .fetch_add(buf.len() as u64, Ordering::Relaxed);
+            self.read_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    fn ebml_uint_elem(id: u32, val: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        if val == 0 {
+            append_ebml_element(&mut out, id, &[0]);
+        } else {
+            let bytes = val.to_be_bytes();
+            let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+            append_ebml_element(&mut out, id, &bytes[first..]);
+        }
+        out
+    }
+
+    fn build_simple_block_elem(track: u8, rel_ts: i16, keyframe: bool, payload_len: usize) -> Vec<u8> {
+        let mut payload = vec![0u8; 4 + payload_len];
+        payload[0] = 0x80 | track;
+        payload[1..3].copy_from_slice(&rel_ts.to_be_bytes());
+        payload[3] = if keyframe { 0x80 } else { 0x00 };
+        let mut out = Vec::new();
+        append_ebml_element(&mut out, MKV_ID_SIMPLE_BLOCK, &payload);
+        out
+    }
+
+    fn build_block_group_elem(
+        track: u8,
+        rel_ts: i16,
+        payload_len: usize,
+        ref_block: Option<i8>,
+        ref_before_block: bool,
+        block_dur: Option<u64>,
+    ) -> Vec<u8> {
+        let mut blk = vec![0u8; 4 + payload_len];
+        blk[0] = 0x80 | track;
+        blk[1..3].copy_from_slice(&rel_ts.to_be_bytes());
+        blk[3] = 0x00;
+
+        let mut bg_payload = Vec::new();
+        if let Some(d) = block_dur {
+            bg_payload.extend_from_slice(&ebml_uint_elem(MKV_ID_BLOCK_DURATION, d));
+        }
+        if ref_before_block {
+            if let Some(rb) = ref_block {
+                append_ebml_element(&mut bg_payload, MKV_ID_REFERENCE_BLOCK, &rb.to_be_bytes());
+            }
+        }
+        append_ebml_element(&mut bg_payload, MKV_ID_BLOCK, &blk);
+        if !ref_before_block {
+            if let Some(rb) = ref_block {
+                append_ebml_element(&mut bg_payload, MKV_ID_REFERENCE_BLOCK, &rb.to_be_bytes());
+            }
+        }
+
+        let mut out = Vec::new();
+        append_ebml_element(&mut out, MKV_ID_BLOCK_GROUP, &bg_payload);
+        out
+    }
+
+    fn build_valid_hvcc() -> Vec<u8> {
+        let mut hvcc = vec![0u8; 23];
+        hvcc[0] = 1;
+        hvcc[1] = 1;
+        hvcc[12] = 150;
+        hvcc[21] = 0xFF;
+        hvcc
+    }
+
+    fn build_valid_av1c() -> Vec<u8> {
+        vec![0x81, 0x08, 0x0C, 0x00]
+    }
+
+    fn build_dovi_block_add_mapping(id_type: u64, dv_bytes: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&ebml_uint_elem(MKV_ID_BLOCK_ADD_ID_TYPE, id_type));
+        append_ebml_element(&mut payload, MKV_ID_BLOCK_ADD_ID_EXTRA_DATA, dv_bytes);
+        let mut out = Vec::new();
+        append_ebml_element(&mut out, MKV_ID_BLOCK_ADD_MAPPING, &payload);
+        out
+    }
+
+    fn build_test_mkv_with_clusters(
+        video_codec_id: &str,
+        codec_private: &[u8],
+        dv_mapping: Option<(u64, &[u8])>,
+        clusters: &[(u64, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut ebml_payload = Vec::new();
+        append_ebml_element(&mut ebml_payload, MKV_ID_DOC_TYPE, b"matroska");
+        let mut ebml_hdr = Vec::new();
+        append_ebml_element(&mut ebml_hdr, MKV_ID_HEADER, &ebml_payload);
+
+        let mut info_payload = Vec::new();
+        info_payload.extend_from_slice(&ebml_uint_elem(MKV_ID_TIMESTAMP_SCALE, 1_000_000));
+        let mut info_elem = Vec::new();
+        append_ebml_element(&mut info_elem, MKV_ID_INFO, &info_payload);
+
+        let mut video_dims = Vec::new();
+        video_dims.extend_from_slice(&ebml_uint_elem(MKV_ID_PIXEL_WIDTH, 3840));
+        video_dims.extend_from_slice(&ebml_uint_elem(MKV_ID_PIXEL_HEIGHT, 2160));
+        let mut track_entry_payload = Vec::new();
+        track_entry_payload.extend_from_slice(&ebml_uint_elem(MKV_ID_TRACK_NUMBER, 1));
+        track_entry_payload.extend_from_slice(&ebml_uint_elem(MKV_ID_TRACK_TYPE, 1));
+        track_entry_payload.extend_from_slice(&ebml_uint_elem(MKV_ID_DEFAULT_DURATION, 40_000_000));
+        append_ebml_element(&mut track_entry_payload, MKV_ID_CODEC_ID, video_codec_id.as_bytes());
+        append_ebml_element(&mut track_entry_payload, MKV_ID_CODEC_PRIVATE, codec_private);
+        append_ebml_element(&mut track_entry_payload, MKV_ID_VIDEO, &video_dims);
+        if let Some((dv_type, dv_bytes)) = dv_mapping {
+            track_entry_payload.extend_from_slice(&build_dovi_block_add_mapping(dv_type, dv_bytes));
+        }
+        let mut tracks_payload = Vec::new();
+        append_ebml_element(&mut tracks_payload, MKV_ID_TRACK_ENTRY, &track_entry_payload);
+        let mut tracks_elem = Vec::new();
+        append_ebml_element(&mut tracks_elem, MKV_ID_TRACKS, &tracks_payload);
+
+        let mut seg_body = Vec::new();
+        seg_body.extend_from_slice(&info_elem);
+        seg_body.extend_from_slice(&tracks_elem);
+
+        let mut cues_payload = Vec::new();
+        for (cue_time, cluster_payload) in clusters {
+            let cluster_rel_pos = seg_body.len() as u64;
+            append_ebml_element(&mut seg_body, MKV_ID_CLUSTER, cluster_payload);
+
+            let mut ctp = Vec::new();
+            ctp.extend_from_slice(&ebml_uint_elem(MKV_ID_CUE_TRACK, 1));
+            ctp.extend_from_slice(&ebml_uint_elem(MKV_ID_CUE_CLUSTER_POSITION, cluster_rel_pos));
+            let mut cp = Vec::new();
+            cp.extend_from_slice(&ebml_uint_elem(MKV_ID_CUE_TIME, *cue_time));
+            append_ebml_element(&mut cp, MKV_ID_CUE_TRACK_POSITIONS, &ctp);
+            append_ebml_element(&mut cues_payload, MKV_ID_CUE_POINT, &cp);
+        }
+        append_ebml_element(&mut seg_body, MKV_ID_CUES, &cues_payload);
+
+        let mut file = ebml_hdr;
+        append_ebml_element(&mut file, MKV_ID_SEGMENT, &seg_body);
+        file
+    }
+
+    #[test]
+    fn test_reorder_probe_skips_payload_bytes() {
+        // Build 20 Cues, each containing 8 large 32 KiB video frames (with B-frame
+        // reorder depth 2: PTS 0, 120, 40, 80, 240, 160, 200, 280 ms) plus interleaved
+        // 2 KiB audio blocks -> > 5.4 MiB of total cluster payload bytes.
+        let mut clusters = Vec::new();
+        let frame_pattern: [(i16, bool); 8] = [
+            (0, true),
+            (120, false),
+            (40, false),
+            (80, false),
+            (240, false),
+            (160, false),
+            (200, false),
+            (280, false),
+        ];
+        for c in 0..20u64 {
+            let cluster_ts = c * 1000;
+            let mut cp = Vec::new();
+            cp.extend_from_slice(&ebml_uint_elem(MKV_ID_CLUSTER_TIMESTAMP, cluster_ts));
+            for &(rel_ts, is_key) in &frame_pattern {
+                cp.extend_from_slice(&build_simple_block_elem(1, rel_ts, is_key, 32 * 1024));
+                cp.extend_from_slice(&build_simple_block_elem(2, rel_ts, true, 2 * 1024));
+            }
+            clusters.push((cluster_ts, cp));
+        }
+
+        let mkv = build_test_mkv_with_clusters("V_MPEGH/ISO/HEVC", &build_valid_hvcc(), None, &clusters);
+        let total_size = mkv.len() as u64;
+        assert!(total_size > 5 * 1024 * 1024, "expected >5 MiB synthetic MKV");
+
+        let meta = read_mkv_container_meta(&CountingReader::new(&mkv), total_size).unwrap();
+        let (video_track, _, _, _) =
+            parse_mkv_tracks_box_multi(&meta.tracks_payload, meta.timestamp_scale, 0, &[]).unwrap();
+        let cues = parse_mkv_cues_box(
+            &meta.cues_payload,
+            meta.seg_data_offset,
+            meta.seg_end_offset,
+            meta.timestamp_scale,
+            1,
+        )
+        .unwrap();
+
+        let probe_reader = CountingReader::new(&mkv);
+        let (depth, shift) = compute_mkv_global_video_reorder(
+            &probe_reader,
+            meta.seg_end_offset,
+            meta.timestamp_scale,
+            video_track.as_ref(),
+            &cues,
+        );
+
+        assert_eq!(depth, 2, "expected exact B-frame reorder depth 2");
+        // Timescale is 1000 (1_000_000_000 / 1_000_000); rawDTS [0,40,80,120] vs
+        // PTS [0,120,40,80] yields max(rawDTS[i] - PTS[i]) = 80 - 40 = 40 ticks.
+        assert_eq!(shift, 40, "expected exact reorder shift 40 ticks");
+
+        assert!(probe_reader.read_calls() > 0);
+        // Header-only payload skipping must read far less than the >5.4 MiB cluster data
+        // (16 sampled cues * 16 blocks * <=64 B ≈ ~16 KiB).
+        assert!(
+            probe_reader.bytes_read() < 64 * 1024,
+            "reorder probe read {} bytes (expected < 64 KiB for >5 MiB clusters)",
+            probe_reader.bytes_read()
+        );
+    }
+
+    #[test]
+    fn test_block_group_reference_block_keyframe_detection() {
+        // Build a cluster using BlockGroup (0xA0) with two GOPs:
+        // - GOP 1: keyframe (no ReferenceBlock) at 0ms, then B-reordered frames at 120ms, 40ms, 80ms
+        //   (testing ReferenceBlock both BEFORE and AFTER the Block payload).
+        // - GOP 2: keyframe (no ReferenceBlock) at 160ms, then a P-frame at 200ms with ReferenceBlock.
+        // Also interleave an audio BlockGroup (track 2) with a large payload.
+        let mut cp = Vec::new();
+        cp.extend_from_slice(&ebml_uint_elem(MKV_ID_CLUSTER_TIMESTAMP, 1000));
+        cp.extend_from_slice(&build_block_group_elem(1, 0, 8 * 1024, None, false, Some(40)));
+        cp.extend_from_slice(&build_block_group_elem(2, 0, 4 * 1024, None, false, Some(20)));
+        cp.extend_from_slice(&build_block_group_elem(1, 120, 8 * 1024, Some(-40), false, Some(40)));
+        cp.extend_from_slice(&build_block_group_elem(1, 40, 8 * 1024, Some(-40), true, Some(40)));
+        cp.extend_from_slice(&build_block_group_elem(1, 80, 8 * 1024, Some(-40), false, Some(40)));
+        cp.extend_from_slice(&build_block_group_elem(1, 160, 8 * 1024, None, false, Some(40)));
+        cp.extend_from_slice(&build_block_group_elem(1, 200, 8 * 1024, Some(-40), false, Some(40)));
+
+        let mut cluster_bytes = Vec::new();
+        append_ebml_element(&mut cluster_bytes, MKV_ID_CLUSTER, &cp);
+
+        let reader = CountingReader::new(&cluster_bytes);
+        let mut seen: Vec<(i16, bool, u64)> = Vec::new();
+        walk_mkv_cluster_span_headers(
+            &reader,
+            0,
+            cluster_bytes.len() as u64,
+            cluster_bytes.len() as u64,
+            Some(1),
+            |blk, _c_ts, b_dur| {
+                seen.push((blk.relative_ts, blk.keyframe, b_dur));
+                false
+            },
+        );
+
+        assert_eq!(
+            seen,
+            vec![
+                (0, true, 40),
+                (120, false, 40),
+                (40, false, 40),
+                (80, false, 40),
+                (160, true, 40),
+                (200, false, 40),
+            ],
+            "BlockGroup without ReferenceBlock must be keyframe=true; with ReferenceBlock must be keyframe=false"
+        );
+        // Verify payload bytes (~52 KiB) were skipped.
+        assert!(
+            reader.bytes_read() < 2048,
+            "BlockGroup walker read {} bytes (expected < 2 KiB)",
+            reader.bytes_read()
+        );
+
+        // Also verify full reorder computation on BlockGroup-only MKV.
+        let mkv = build_test_mkv_with_clusters(
+            "V_MPEGH/ISO/HEVC",
+            &build_valid_hvcc(),
+            None,
+            &[(1000, cp)],
+        );
+        let idx = index_multi_audio_mkv(&CountingReader::new(&mkv), 0, &[]).unwrap();
+        assert_eq!(idx.global_max_reorder_depth, 2);
+        assert_eq!(idx.video_reorder_shift, 40);
+    }
+
+    #[test]
+    fn test_mkv_dovi_sample_entry_type() {
+        let dv_payload: [u8; 24] = [
+            0x01, 0x00, 0x10, 0x36, // profile 8, level 6
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut cp = Vec::new();
+        cp.extend_from_slice(&ebml_uint_elem(MKV_ID_CLUSTER_TIMESTAMP, 0));
+        cp.extend_from_slice(&build_simple_block_elem(1, 0, true, 64));
+
+        // 1. HEVC + dvcC -> sample_entry_type == "dvh1"
+        let mkv_hevc_dvcc = build_test_mkv_with_clusters(
+            "V_MPEGH/ISO/HEVC",
+            &build_valid_hvcc(),
+            Some((0x6476_6343, &dv_payload)),
+            &[(0, cp.clone())],
+        );
+        let idx_dvcc = index_multi_audio_mkv(&CountingReader::new(&mkv_hevc_dvcc), 0, &[]).unwrap();
+        let v_dvcc = idx_dvcc.video_track.as_ref().unwrap();
+        assert_eq!(v_dvcc.sample_entry_type, "dvh1");
+        assert_eq!(v_dvcc.dv_config_box_type, "dvcC");
+        assert_eq!(v_dvcc.dv_config, dv_payload);
+
+        // 2. HEVC + dvvC -> sample_entry_type == "dvh1"
+        let mkv_hevc_dvvc = build_test_mkv_with_clusters(
+            "V_MPEGH/ISO/HEVC",
+            &build_valid_hvcc(),
+            Some((0x6476_7643, &dv_payload)),
+            &[(0, cp.clone())],
+        );
+        let idx_dvvc = index_multi_audio_mkv(&CountingReader::new(&mkv_hevc_dvvc), 0, &[]).unwrap();
+        let v_dvvc = idx_dvvc.video_track.as_ref().unwrap();
+        assert_eq!(v_dvvc.sample_entry_type, "dvh1");
+        assert_eq!(v_dvvc.dv_config_box_type, "dvvC");
+
+        // 3. HEVC without DoVi -> sample_entry_type == ""
+        let mkv_hevc_sdr = build_test_mkv_with_clusters(
+            "V_MPEGH/ISO/HEVC",
+            &build_valid_hvcc(),
+            None,
+            &[(0, cp.clone())],
+        );
+        let idx_sdr = index_multi_audio_mkv(&CountingReader::new(&mkv_hevc_sdr), 0, &[]).unwrap();
+        assert_eq!(idx_sdr.video_track.as_ref().unwrap().sample_entry_type, "");
+
+        // 4. AV1 + dvvC -> sample_entry_type == "dav1"
+        let mkv_av1_dv = build_test_mkv_with_clusters(
+            "V_AV1",
+            &build_valid_av1c(),
+            Some((0x6476_7643, &dv_payload)),
+            &[(0, cp.clone())],
+        );
+        let idx_av1_dv = index_multi_audio_mkv(&CountingReader::new(&mkv_av1_dv), 0, &[]).unwrap();
+        let v_av1_dv = idx_av1_dv.video_track.as_ref().unwrap();
+        assert_eq!(v_av1_dv.sample_entry_type, "dav1");
+        assert_eq!(v_av1_dv.dv_config_box_type, "dvvC");
+
+        // 5. AV1 without DoVi -> sample_entry_type == ""
+        let mkv_av1_sdr = build_test_mkv_with_clusters(
+            "V_AV1",
+            &build_valid_av1c(),
+            None,
+            &[(0, cp)],
+        );
+        let idx_av1_sdr =
+            index_multi_audio_mkv(&CountingReader::new(&mkv_av1_sdr), 0, &[]).unwrap();
+        assert_eq!(
+            idx_av1_sdr.video_track.as_ref().unwrap().sample_entry_type,
+            ""
+        );
+    }
 }

@@ -8,16 +8,19 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 var (
-	_ Backend        = (*POSIXBackend)(nil)
-	_ StreamWalker   = (*POSIXBackend)(nil)
-	_ SeekableOpener = (*POSIXBackend)(nil)
+	_ Backend              = (*POSIXBackend)(nil)
+	_ StreamWalker         = (*POSIXBackend)(nil)
+	_ FilteredStreamWalker = (*POSIXBackend)(nil)
+	_ SeekableOpener       = (*POSIXBackend)(nil)
 )
 
 const (
@@ -31,10 +34,12 @@ var errWalkPageFull = errors.New("storage: walk page full")
 // Go's stdlib os.Root so symbolic links can never escape the media root.
 // All operations are strictly read-only.
 type POSIXBackend struct {
-	rootDir   string
-	root      *os.Root
-	closeOnce sync.Once
-	closeErr  error
+	rootDir     string
+	root        *os.Root
+	walkWorkers atomic.Int32
+	onWalkStat  func(relPath string) // optional unit-test hook invoked before walk root.Stat calls
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 // NewPOSIXBackend opens rootDir with os.OpenRoot for strictly read-only,
@@ -51,6 +56,36 @@ func NewPOSIXBackend(rootDir string) (*POSIXBackend, error) {
 		rootDir: rootDir,
 		root:    root,
 	}, nil
+}
+
+// SetWalkWorkers configures the default concurrent directory/stat worker count
+// used by Walk and WalkStream when WalkOptions.Workers is 0. Passing <= 0
+// restores the built-in default (8 workers).
+func (b *POSIXBackend) SetWalkWorkers(workers int) {
+	if b == nil {
+		return
+	}
+	if workers <= 0 {
+		b.walkWorkers.Store(0)
+		return
+	}
+	b.walkWorkers.Store(int32(workers))
+}
+
+func (b *POSIXBackend) effectiveWalkWorkers() int {
+	if b != nil {
+		if w := int(b.walkWorkers.Load()); w > 0 {
+			return w
+		}
+	}
+	return defaultWalkWorkers
+}
+
+func (b *POSIXBackend) statPath(relPath string) (fs.FileInfo, error) {
+	if b.onWalkStat != nil {
+		b.onWalkStat(relPath)
+	}
+	return b.root.Stat(relPath)
 }
 
 // RootDir returns the root directory path passed to NewPOSIXBackend.
@@ -249,11 +284,12 @@ func (b *POSIXBackend) Walk(ctx context.Context, prefix, cursor string, pageSize
 	}
 
 	collected := make([]FileEntry, 0, min(pageSize+1, 256))
-	prefetchCap := min(defaultWalkPrefetch, pageSize)
+	workers := b.effectiveWalkWorkers()
+	prefetchCap := min(defaultWalkPrefetch, pageSize, max(workers*2, 1))
 	if prefetchCap < 1 {
 		prefetchCap = 1
 	}
-	walker := newPOSIXWalker(ctx, b, cursor, defaultWalkWorkers, prefetchCap, prefetchCap)
+	walker := newPOSIXWalker(ctx, b, cursor, workers, prefetchCap, prefetchCap, nil)
 	defer walker.close()
 
 	err = walker.walkDir(cleanPrefix, nil, nil, func(entry FileEntry) error {
@@ -286,6 +322,20 @@ func (b *POSIXBackend) Walk(ctx context.Context, prefix, cursor string, pageSize
 // and ancestor cycle detection. Traversal stops immediately when fn returns a
 // non-nil error or ctx is canceled.
 func (b *POSIXBackend) WalkStream(ctx context.Context, prefix string, fn func(FileEntry) error) error {
+	return b.WalkStreamFiltered(ctx, prefix, WalkOptions{}, fn)
+}
+
+// WalkStreamFiltered enumerates regular files beneath prefix in deterministic
+// UTF-8 lexical order, applying opts.NameFilter before issuing Stat syscalls on
+// regular files and bounding directory/stat concurrency to opts.Workers (or the
+// backend's configured default when <= 0). Directories are always traversed and
+// symlink confinement / ancestor cycle detection remain strictly enforced.
+func (b *POSIXBackend) WalkStreamFiltered(
+	ctx context.Context,
+	prefix string,
+	opts WalkOptions,
+	fn func(FileEntry) error,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -299,7 +349,7 @@ func (b *POSIXBackend) WalkStream(ctx context.Context, prefix string, fn func(Fi
 	}
 
 	if cleanPrefix != "" {
-		info, err := b.root.Stat(cleanPrefix)
+		info, err := b.statPath(cleanPrefix)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
@@ -308,13 +358,21 @@ func (b *POSIXBackend) WalkStream(ctx context.Context, prefix string, fn func(Fi
 		}
 		if !info.IsDir() {
 			if info.Mode().IsRegular() {
+				if opts.NameFilter != nil && !opts.NameFilter(path.Base(cleanPrefix)) {
+					return nil
+				}
 				return fn(fileEntryFromInfo(cleanPrefix, info))
 			}
 			return nil
 		}
 	}
 
-	walker := newPOSIXWalker(ctx, b, "", defaultWalkWorkers, defaultWalkPrefetch, defaultWalkPrefetch)
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = b.effectiveWalkWorkers()
+	}
+	prefetchCap := min(defaultWalkPrefetch, max(workers*2, 1))
+	walker := newPOSIXWalker(ctx, b, "", workers, prefetchCap, prefetchCap, opts.NameFilter)
 	defer walker.close()
 
 	return walker.walkDir(cleanPrefix, nil, nil, fn)
@@ -352,6 +410,7 @@ type posixWalker struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 	cursor        string
+	nameFilter    func(name string) bool
 	prefetchCap   int
 	inlineStatCap int
 	workCh        chan func()
@@ -365,6 +424,7 @@ func newPOSIXWalker(
 	workers int,
 	prefetchCap int,
 	inlineStatCap int,
+	nameFilter func(name string) bool,
 ) *posixWalker {
 	if workers < 1 {
 		workers = 1
@@ -375,6 +435,7 @@ func newPOSIXWalker(
 		ctx:           walkCtx,
 		cancel:        cancel,
 		cursor:        cursor,
+		nameFilter:    nameFilter,
 		prefetchCap:   prefetchCap,
 		inlineStatCap: inlineStatCap,
 		workCh:        make(chan func(), workers*4),
@@ -477,6 +538,9 @@ func (w *posixWalker) readDir(dirRel string, ancestors []fs.FileInfo) dirReadRes
 			})
 
 		case mode.IsRegular():
+			if w.nameFilter != nil && !w.nameFilter(name) {
+				continue
+			}
 			if w.cursor != "" && childPath <= w.cursor {
 				continue
 			}
@@ -492,7 +556,7 @@ func (w *posixWalker) readDir(dirRel string, ancestors []fs.FileInfo) dirReadRes
 			if w.cursor != "" && childPath <= w.cursor && canPruneDir(childPath+"/", w.cursor) {
 				continue
 			}
-			info, err := w.backend.root.Stat(childPath)
+			info, err := w.backend.statPath(childPath)
 			if err != nil {
 				if isSkippableWalkError(err) {
 					continue
@@ -515,6 +579,9 @@ func (w *posixWalker) readDir(dirRel string, ancestors []fs.FileInfo) dirReadRes
 					info:      info,
 				})
 			} else if info.Mode().IsRegular() {
+				if w.nameFilter != nil && !w.nameFilter(name) {
+					continue
+				}
 				if w.cursor != "" && childPath <= w.cursor {
 					continue
 				}
@@ -544,7 +611,7 @@ func (w *posixWalker) readDir(dirRel string, ancestors []fs.FileInfo) dirReadRes
 			if err := w.ctx.Err(); err != nil {
 				return dirReadResult{err: err}
 			}
-			info, err := w.backend.root.Stat(items[i].relPath)
+			info, err := w.backend.statPath(items[i].relPath)
 			if err != nil {
 				if isSkippableWalkError(err) {
 					items[i].skip = true
@@ -628,7 +695,7 @@ func (w *posixWalker) walkDir(
 				fut := &statFuture{done: make(chan struct{})}
 				rel := item.relPath
 				if !w.trySubmit(func() {
-					fut.info, fut.err = w.backend.root.Stat(rel)
+					fut.info, fut.err = w.backend.statPath(rel)
 					close(fut.done)
 				}) {
 					return
@@ -686,7 +753,7 @@ func (w *posixWalker) walkDir(
 				info = fut.info
 			} else {
 				var err error
-				info, err = w.backend.root.Stat(item.relPath)
+				info, err = w.backend.statPath(item.relPath)
 				if err != nil {
 					if isSkippableWalkError(err) {
 						continue

@@ -209,7 +209,6 @@ type Config struct {
 	IndexCacheMaxBytes      int64
 	MKVClusterCacheMaxBytes int64
 	GridDurationMS          int64
-	LLHLSBlockTimeout       time.Duration
 	IndexBuilder            MediaIndexBuilder
 	OnIndexMiss             func(ctx context.Context, asset AssetMeta)
 	Now                     func() time.Time
@@ -225,16 +224,14 @@ type Service struct {
 	segments          segcache.Store
 	imageL2           segcache.Store
 	blobs             blob.Store
-	transcoder        TranscodeProvider
-	gridMS            int64
-	llhlsBlockTimeout time.Duration
-	now               func() time.Time
-	indexCache        *mediaIndexCache
-	clusterCache      *mkvClusterCache
-	imaging           *imageService
-	fonts             *fontService
-	pgs               *pgsStreamService
-	llhls             *llhlsTracker
+	transcoder   TranscodeProvider
+	gridMS       int64
+	now          func() time.Time
+	indexCache   *mediaIndexCache
+	clusterCache *mkvClusterCache
+	imaging      *imageService
+	fonts        *fontService
+	pgs          *pgsStreamService
 
 	onIndexMiss      func(ctx context.Context, asset AssetMeta)
 	onIndexMissSem   chan struct{}
@@ -274,34 +271,28 @@ func NewService(cfg Config) (*Service, error) {
 	if gridMS <= 0 {
 		gridMS = hls.DefaultGridDurationMS
 	}
-	llhlsBlockTimeout := cfg.LLHLSBlockTimeout
-	if llhlsBlockTimeout <= 0 {
-		llhlsBlockTimeout = defaultLLHLSBlockTimeout
-	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &Service{
-		signer:            cfg.Signer,
-		revocations:       cfg.Revocations,
-		assets:            cfg.Assets,
-		segments:          segStore,
-		imageL2:           imageL2,
-		blobs:             cfg.Blobs,
-		transcoder:        cfg.Transcoder,
-		gridMS:            gridMS,
-		llhlsBlockTimeout: llhlsBlockTimeout,
-		now:               nowFn,
-		indexCache:        newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
-		clusterCache:      newMKVClusterCache(cfg.MKVClusterCacheMaxBytes),
-		imaging:           newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
-		fonts:             newFontService(),
-		pgs:               newPGSStreamService(),
-		llhls:             newLLHLSTracker(defaultLLHLSMaxStreams),
-		indexBuilder:      cfg.IndexBuilder,
-		onIndexMiss:       cfg.OnIndexMiss,
-		onIndexMissSem:    make(chan struct{}, 16),
+		signer:         cfg.Signer,
+		revocations:    cfg.Revocations,
+		assets:         cfg.Assets,
+		segments:       segStore,
+		imageL2:        imageL2,
+		blobs:          cfg.Blobs,
+		transcoder:     cfg.Transcoder,
+		gridMS:         gridMS,
+		now:            nowFn,
+		indexCache:     newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
+		clusterCache:   newMKVClusterCache(cfg.MKVClusterCacheMaxBytes),
+		imaging:        newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
+		fonts:          newFontService(),
+		pgs:            newPGSStreamService(),
+		indexBuilder:   cfg.IndexBuilder,
+		onIndexMiss:    cfg.OnIndexMiss,
+		onIndexMissSem: make(chan struct{}, 16),
 	}, nil
 }
 

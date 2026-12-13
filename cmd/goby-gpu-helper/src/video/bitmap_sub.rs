@@ -319,7 +319,9 @@ impl BitmapSubtitleBurner {
     }
 
     /// Alpha-blends the currently active subtitle cue (if visible at `frame_us`)
-    /// directly onto `frame`'s YUV planes.
+    /// directly onto `frame`'s CPU-writable SDR BT.709 YUV planes. For HDR/DoVi
+    /// sources being tone-mapped to SDR, callers must run HDR->SDR tone-mapping
+    /// before invoking this method.
     pub fn composite_onto_frame(&self, frame: *mut ffi::AVFrame, frame_us: i64) {
         let Some(ref cue) = self.active_cue else {
             return;

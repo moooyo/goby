@@ -1051,15 +1051,12 @@ func evaluateWorkerMatch(m ffmpeg.HardwareMatrix, req CapabilityRequirement) (bo
 	if req.RequireHardware && hdr != ffmpeg.HDRNone && !req.PreserveHDR && !m.Filters.VulkanLibplacebo {
 		return false, 0
 	}
-	if req.RequireHardware && req.SourceInterlaced && !m.Filters.DeinterlaceVAAPI && !m.Filters.VulkanYadif {
-		return false, 0
-	}
-
 	// Score how completely the worker accelerates the requested pipeline via kernel/ffmpeg's
 	// proven SelectBackend matrix.
-	score := 0
+	var sel ffmpeg.BackendSelection
+	haveSel := false
 	if req.SourceCodec != "" || req.TargetCodec != "" || hdr != ffmpeg.HDRNone || req.SourceInterlaced {
-		sel := m.SelectBackend(ffmpeg.BackendRequest{
+		sel = m.SelectBackend(ffmpeg.BackendRequest{
 			SourceCodec:      req.SourceCodec,
 			SourceBitDepth:   srcDepth,
 			SourceChroma:     req.SourceChroma,
@@ -1070,6 +1067,22 @@ func evaluateWorkerMatch(m ffmpeg.HardwareMatrix, req CapabilityRequirement) (bo
 			TargetBitDepth:   dstDepth,
 			BurnSubtitle:     req.BurnSubtitle,
 		})
+		haveSel = true
+	}
+
+	if req.RequireHardware && req.SourceInterlaced {
+		hasHWDeinterlace := m.Filters.DeinterlaceVAAPI ||
+			m.Filters.VulkanYadif ||
+			(haveSel && sel.Filter != ffmpeg.BackendSoftware) ||
+			((backend == ffmpeg.BackendCUDA || backend == ffmpeg.BackendNVENC) && m.Filters.ScaleCUDA) ||
+			(backend == ffmpeg.BackendQSV && m.Filters.ScaleQSV)
+		if !hasHWDeinterlace {
+			return false, 0
+		}
+	}
+
+	score := 0
+	if haveSel {
 		if sel.Encode != ffmpeg.BackendSoftware {
 			score += 4
 		}

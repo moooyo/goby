@@ -3762,8 +3762,8 @@ func TestRemoteWorkerShortBatchReleasesSlotsImmediatelyAndPrefetchesAt50Percent(
 	}
 	for i := 0; i < 4; i++ {
 		data, cerr := cache.Get(ctx, baseReq.CacheKey(i))
-		if cerr != nil || string(mediaframe.RawPayload(data)) != fmt.Sprintf("batch-seg-%d", i) {
-			t.Fatalf("expected batch segment %d warm in cache, got (%q, %v)", i, string(mediaframe.RawPayload(data)), cerr)
+		if cerr != nil || string(data) != fmt.Sprintf("batch-seg-%d", i) {
+			t.Fatalf("expected batch segment %d warm in cache, got (%q, %v)", i, string(data), cerr)
 		}
 	}
 

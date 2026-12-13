@@ -15,6 +15,61 @@ use crate::wire::{JobResult, JobStartPayload};
 
 const MAX_PENDING_AUDIO_PKTS: usize = 4096;
 
+const DOWNMIX_CENTER_MIX_LEVEL: f64 = 0.70710678;
+const DOWNMIX_SURROUND_MIX_LEVEL: f64 = 0.70710678;
+const DOWNMIX_LFE_MIX_LEVEL: f64 = 0.5;
+const DOWNMIX_REMATRIX_MAXVAL: f64 = 1.0;
+
+/// Returns a channel-scaled default audio bitrate in bits/s when no explicit
+/// bitrate (`audio_bitrate_bps <= 0`) is requested.
+pub(crate) fn default_audio_bitrate_bps(is_opus: bool, channels: i32) -> i64 {
+    let ch = if channels <= 0 { 2 } else { channels };
+    if is_opus {
+        match ch {
+            ..=2 => 128_000,
+            3..=4 => 192_000,
+            5..=6 => 256_000,
+            _ => 384_000,
+        }
+    } else {
+        match ch {
+            ..=2 => 192_000,
+            3..=4 => 256_000,
+            5..=6 => 384_000,
+            _ => 512_000,
+        }
+    }
+}
+
+/// Configures dialogue-preserving, clip-safe downmix matrix options on an
+/// uninitialized `SwrContext` whenever downmixing multi-channel (`> 2ch`)
+/// input to stereo (`2ch`).
+unsafe fn configure_swr_downmix_opts(
+    swr: *mut ffi::SwrContext,
+    in_channels: c_int,
+    out_channels: c_int,
+) -> c_int {
+    if in_channels <= 2 || out_channels != 2 {
+        return 0;
+    }
+    let opts: [(&str, f64); 4] = [
+        ("center_mix_level", DOWNMIX_CENTER_MIX_LEVEL),
+        ("surround_mix_level", DOWNMIX_SURROUND_MIX_LEVEL),
+        ("lfe_mix_level", DOWNMIX_LFE_MIX_LEVEL),
+        ("rematrix_maxval", DOWNMIX_REMATRIX_MAXVAL),
+    ];
+    for (name, val) in opts {
+        let Some(cname) = to_cstring(name) else {
+            continue;
+        };
+        let rc = ffi::av_opt_set_double(swr as *mut c_void, cname.as_ptr(), val, 0);
+        if rc < 0 {
+            return rc;
+        }
+    }
+    0
+}
+
 pub struct AudioPipe {
     pub enabled: bool,
     pub copy_mode: bool,
@@ -24,6 +79,9 @@ pub struct AudioPipe {
     dec_ctx: Option<AvCodecCtx>,
     enc_ctx: Option<AvCodecCtx>,
     swr_ctx: Option<SwrCtx>,
+    swr_in_layout: Option<AvChannelLayout>,
+    swr_in_sample_rate: c_int,
+    swr_in_sample_fmt: ffi::AVSampleFormat,
     fifo: Option<AvAudioFifo>,
     dec_frame: Option<AvFrame>,
     enc_frame: Option<AvFrame>,
@@ -59,6 +117,9 @@ impl AudioPipe {
             dec_ctx: None,
             enc_ctx: None,
             swr_ctx: None,
+            swr_in_layout: None,
+            swr_in_sample_rate: 0,
+            swr_in_sample_fmt: ffi::AV_SAMPLE_FMT_NONE,
             fifo: None,
             dec_frame: None,
             enc_frame: None,
@@ -201,6 +262,9 @@ impl AudioPipe {
         };
 
         self.swr_ctx = None;
+        self.swr_in_layout = None;
+        self.swr_in_sample_rate = 0;
+        self.swr_in_sample_fmt = ffi::AV_SAMPLE_FMT_NONE;
         if let Some(ref mut fifo) = self.fifo {
             unsafe {
                 ffi::av_audio_fifo_reset(fifo.as_mut_ptr());
@@ -452,10 +516,8 @@ impl AudioPipe {
         let sample_fmt = unsafe { ffi::goby_pick_audio_sample_fmt(enc_ctx.as_ptr(), enc) };
         let bitrate = if job.audio_bitrate_bps > 0 {
             job.audio_bitrate_bps
-        } else if is_opus {
-            128000
         } else {
-            192000
+            default_audio_bitrate_bps(is_opus, channels)
         };
 
         unsafe {
@@ -704,9 +766,6 @@ impl AudioPipe {
     }
 
     fn ensure_swr(&mut self, in_frame: *const ffi::AVFrame) -> c_int {
-        if self.swr_ctx.is_some() {
-            return 0;
-        }
         let dec_ptr = self.dec_ctx.as_ref().unwrap().as_ptr();
         let enc_ptr = self.enc_ctx.as_ref().unwrap().as_ptr();
 
@@ -740,6 +799,29 @@ impl AudioPipe {
             }
         };
 
+        // Reuse the existing SwrContext only when the decoded frame's channel
+        // layout, sample rate, and sample format all match; otherwise cleanly
+        // drop and rebuild so mid-stream layout transitions (e.g. 5.1 -> 2.0)
+        // never feed mismatched buffers into libswresample.
+        if self.swr_ctx.is_some()
+            && self.swr_in_sample_rate == in_sr
+            && self.swr_in_sample_fmt == in_fmt
+            && self
+                .swr_in_layout
+                .as_ref()
+                .map(|prev| unsafe {
+                    ffi::av_channel_layout_compare(&prev.inner, &in_layout.inner) == 0
+                })
+                .unwrap_or(false)
+        {
+            return 0;
+        }
+
+        self.swr_ctx = None;
+        self.swr_in_layout = None;
+        self.swr_in_sample_rate = 0;
+        self.swr_in_sample_fmt = ffi::AV_SAMPLE_FMT_NONE;
+
         let mut raw_swr: *mut ffi::SwrContext = ptr::null_mut();
         let err = unsafe {
             ffi::swr_alloc_set_opts2(
@@ -754,7 +836,6 @@ impl AudioPipe {
                 ptr::null_mut(),
             )
         };
-        drop(in_layout);
         if err < 0 {
             return err;
         }
@@ -762,11 +843,23 @@ impl AudioPipe {
             Some(s) => s,
             None => return av_err_enomem(),
         };
+
+        let out_channels = unsafe { (*enc_ptr).ch_layout.nb_channels };
+        let opt_err = unsafe {
+            configure_swr_downmix_opts(swr.as_mut_ptr(), in_layout.inner.nb_channels, out_channels)
+        };
+        if opt_err < 0 {
+            return opt_err;
+        }
+
         let init_err = unsafe { ffi::swr_init(swr.as_mut_ptr()) };
         if init_err < 0 {
             return init_err;
         }
         self.swr_ctx = Some(swr);
+        self.swr_in_layout = Some(in_layout);
+        self.swr_in_sample_rate = in_sr;
+        self.swr_in_sample_fmt = in_fmt;
         0
     }
 
@@ -1810,5 +1903,110 @@ mod tests {
             seek_parts,
             vec![(2, 0, 2 * stride + 1), (2, 1, 2 * stride + 2)]
         );
+    }
+
+    #[test]
+    fn default_audio_bitrate_scales_with_channel_count_for_aac_and_opus() {
+        // AAC
+        assert_eq!(default_audio_bitrate_bps(false, 0), 192_000);
+        assert_eq!(default_audio_bitrate_bps(false, 1), 192_000);
+        assert_eq!(default_audio_bitrate_bps(false, 2), 192_000);
+        assert_eq!(default_audio_bitrate_bps(false, 3), 256_000);
+        assert_eq!(default_audio_bitrate_bps(false, 4), 256_000);
+        assert_eq!(default_audio_bitrate_bps(false, 5), 384_000);
+        assert_eq!(default_audio_bitrate_bps(false, 6), 384_000);
+        assert_eq!(default_audio_bitrate_bps(false, 8), 512_000);
+
+        // Opus
+        assert_eq!(default_audio_bitrate_bps(true, 0), 128_000);
+        assert_eq!(default_audio_bitrate_bps(true, 1), 128_000);
+        assert_eq!(default_audio_bitrate_bps(true, 2), 128_000);
+        assert_eq!(default_audio_bitrate_bps(true, 4), 192_000);
+        assert_eq!(default_audio_bitrate_bps(true, 6), 256_000);
+        assert_eq!(default_audio_bitrate_bps(true, 8), 384_000);
+    }
+
+    #[test]
+    fn ensure_swr_sets_downmix_options_and_rebuilds_on_input_change() {
+        let codec_name = to_cstring("aac").expect("cstring");
+        let enc = unsafe { ffi::avcodec_find_encoder_by_name(codec_name.as_ptr()) };
+        let dec = unsafe { ffi::avcodec_find_decoder(ffi::AV_CODEC_ID_AAC) };
+        if enc.is_null() || dec.is_null() {
+            return;
+        }
+        let mut enc_ctx = AvCodecCtx::alloc(enc).expect("alloc aac enc ctx");
+        let dec_ctx = AvCodecCtx::alloc(dec).expect("alloc aac dec ctx");
+        let open_rc = unsafe {
+            let ep = enc_ctx.as_mut_ptr();
+            (*ep).sample_fmt = ffi::goby_pick_audio_sample_fmt(ep, enc);
+            (*ep).sample_rate = ffi::goby_pick_audio_sample_rate(ep, enc, 48_000);
+            (*ep).time_base = rational(1, (*ep).sample_rate);
+            ffi::av_channel_layout_default(&mut (*ep).ch_layout, 2);
+            ffi::avcodec_open2(ep, enc, ptr::null_mut())
+        };
+        assert!(open_rc >= 0, "open aac encoder failed: {}", open_rc);
+
+        let mut ap = AudioPipe::disabled();
+        ap.enabled = true;
+        ap.dec_ctx = Some(dec_ctx);
+        ap.enc_ctx = Some(enc_ctx);
+
+        let get_opt = |swr: *mut ffi::SwrContext, name: &str| -> f64 {
+            let cname = to_cstring(name).unwrap();
+            let mut val: f64 = -1.0;
+            let rc = unsafe { ffi::av_opt_get_double(swr as *mut c_void, cname.as_ptr(), 0, &mut val) };
+            assert!(rc >= 0, "av_opt_get_double({}) failed: {}", name, rc);
+            val
+        };
+
+        // 1. 5.1ch -> stereo downmix must configure downmix matrix & clip-safe options.
+        let mut frame = AvFrame::alloc().expect("alloc frame");
+        unsafe {
+            let fp = frame.as_mut_ptr();
+            ffi::av_channel_layout_default(&mut (*fp).ch_layout, 6);
+            (*fp).sample_rate = 48_000;
+            (*fp).format = ffi::AV_SAMPLE_FMT_FLTP as c_int;
+        }
+        assert_eq!(ap.ensure_swr(frame.as_ptr()), 0);
+        let swr_51_ptr = ap.swr_ctx.as_mut().unwrap().as_mut_ptr();
+        assert!((get_opt(swr_51_ptr, "center_mix_level") - DOWNMIX_CENTER_MIX_LEVEL).abs() < 1e-6);
+        assert!((get_opt(swr_51_ptr, "surround_mix_level") - DOWNMIX_SURROUND_MIX_LEVEL).abs() < 1e-6);
+        assert!((get_opt(swr_51_ptr, "lfe_mix_level") - DOWNMIX_LFE_MIX_LEVEL).abs() < 1e-6);
+        assert!((get_opt(swr_51_ptr, "rematrix_maxval") - DOWNMIX_REMATRIX_MAXVAL).abs() < 1e-6);
+        assert_eq!(ap.swr_in_layout.as_ref().unwrap().inner.nb_channels, 6);
+        assert_eq!(ap.swr_in_sample_rate, 48_000);
+        assert_eq!(ap.swr_in_sample_fmt, ffi::AV_SAMPLE_FMT_FLTP);
+
+        // 2. Identical frame params must reuse the existing SwrContext without rebuilding.
+        assert_eq!(ap.ensure_swr(frame.as_ptr()), 0);
+        assert_eq!(ap.swr_ctx.as_mut().unwrap().as_mut_ptr(), swr_51_ptr);
+
+        // 3. Mid-stream channel layout change (5.1 -> 2.0) must cleanly rebuild SwrContext.
+        unsafe {
+            let fp = frame.as_mut_ptr();
+            ffi::av_channel_layout_uninit(&mut (*fp).ch_layout);
+            ffi::av_channel_layout_default(&mut (*fp).ch_layout, 2);
+        }
+        assert_eq!(ap.ensure_swr(frame.as_ptr()), 0);
+        assert_eq!(ap.swr_in_layout.as_ref().unwrap().inner.nb_channels, 2);
+        let swr_20_ptr = ap.swr_ctx.as_mut().unwrap().as_mut_ptr();
+        assert!(
+            (get_opt(swr_20_ptr, "lfe_mix_level") - 0.0).abs() < 1e-6,
+            "stereo->stereo rebuilt SwrContext must not retain 5.1 LFE downmix"
+        );
+
+        // 4. Mid-stream sample rate change (48000 -> 44100) must rebuild SwrContext.
+        unsafe {
+            (*frame.as_mut_ptr()).sample_rate = 44_100;
+        }
+        assert_eq!(ap.ensure_swr(frame.as_ptr()), 0);
+        assert_eq!(ap.swr_in_sample_rate, 44_100);
+
+        // 5. Mid-stream sample format change (FLTP -> S16) must rebuild SwrContext.
+        unsafe {
+            (*frame.as_mut_ptr()).format = ffi::AV_SAMPLE_FMT_S16 as c_int;
+        }
+        assert_eq!(ap.ensure_swr(frame.as_ptr()), 0);
+        assert_eq!(ap.swr_in_sample_fmt, ffi::AV_SAMPLE_FMT_S16);
     }
 }

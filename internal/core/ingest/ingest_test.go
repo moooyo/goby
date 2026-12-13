@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -61,6 +63,7 @@ type memAsset struct {
 	RelPath          string
 	FileSize         int64
 	MtimeNS          int64
+	ETag             string
 	Fingerprint      string
 	MediaRevision    int32
 	Status           string
@@ -116,6 +119,7 @@ func (r *memoryRepo) LoadExistingAssets(_ context.Context, libraryID int64) (map
 				RelPath:       a.RelPath,
 				FileSize:      a.FileSize,
 				MtimeNS:       a.MtimeNS,
+				ETag:          a.ETag,
 				MediaRevision: a.MediaRevision,
 				Fingerprint:   a.Fingerprint,
 				Status:        a.Status,
@@ -253,6 +257,7 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 			RelPath:          asset.RelPath,
 			FileSize:         asset.FileSize,
 			MtimeNS:          asset.MtimeNS,
+			ETag:             asset.ETag,
 			Fingerprint:      asset.Fingerprint,
 			MediaRevision:    rev,
 			Status:           "active",
@@ -2648,5 +2653,261 @@ func TestPartitionBulkAssetsMixedAndMultiVersion(t *testing.T) {
 	movies2, eps2, rem2 := partitionBulkAssets([]ScannedAsset{m1, ep1, ep2})
 	if len(movies2) != 0 || len(eps2) != 2 || len(rem2) != 1 {
 		t.Fatalf("singleton partition counts = (%d, %d, %d), want (0, 2, 1)", len(movies2), len(eps2), len(rem2))
+	}
+}
+
+func TestScannerFilteredStreamWalkerSkipsIrrelevantFiles(t *testing.T) {
+	ctx := context.Background()
+	rootDir := t.TempDir()
+
+	writeFile := func(rel string, data []byte) {
+		t.Helper()
+		full := filepath.Join(rootDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+	}
+
+	// Relevant media and sidecars (6 files total).
+	writeFile("Dune (2024)/Dune (2024).mkv", buildSyntheticMKV(155_000, 3840, 2160, false))
+	writeFile("Dune (2024)/Dune (2024).en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"))
+	writeFile("Dune (2024)/Dune (2024).nfo", []byte("<movie><title>Dune</title></movie>"))
+	writeFile("Dune (2024)/Dune (2024).goby.json", []byte(`{"format_version":1}`))
+	writeFile("Dune (2024)/poster.jpg", []byte("jpeg"))
+	writeFile("Dune (2024)/Dune (2024)-fanart.png", []byte("png"))
+
+	// Unrelated files that FilteredStreamWalker must skip before Stat.
+	writeFile(".DS_Store", []byte("junk"))
+	writeFile("Thumbs.db", []byte("junk"))
+	writeFile("Dune (2024)/readme.txt", []byte("notes"))
+	writeFile("Dune (2024)/booklet.pdf", []byte("pdf"))
+	writeFile("Dune (2024)/extras.zip", []byte("zip"))
+	writeFile("Dune (2024)/screenshot.jpg", []byte("not-artwork-sidecar"))
+
+	backend, err := storage.NewPOSIXBackend(rootDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	repo := newMemoryRepo()
+	queue := jobs.NewMemoryQueue()
+	scanner := NewScanner(repo, queue, nil, nil, ScannerConfig{
+		Workers:     2,
+		WalkWorkers: 2,
+		BatchSize:   16,
+	})
+
+	stats, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("ScanLibrary: %v", err)
+	}
+	if stats.FilesVisited != 6 || stats.Upserted != 1 {
+		t.Fatalf("expected FilesVisited=6 (only media+sidecars) and Upserted=1, got %+v", stats)
+	}
+
+	asset := repo.assetsByLibPath["1:Dune (2024)/Dune (2024).mkv"]
+	if asset == nil || !slices.Equal(asset.SidecarSubtitles, []string{"Dune (2024)/Dune (2024).en.srt"}) {
+		t.Fatalf("expected sidecar subtitle attached on filtered walk, got %+v", asset)
+	}
+
+	// Verify metadata job received NFO, goby.json, poster, and fanart hints.
+	j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindMetadataImport}, time.Minute)
+	if err != nil || j == nil {
+		t.Fatalf("expected metadata_import job, got j=%v err=%v", j, err)
+	}
+	var mp MetadataImportPayload
+	if err := json.Unmarshal(j.Payload, &mp); err != nil {
+		t.Fatalf("unmarshal metadata payload: %v", err)
+	}
+	if len(mp.SidecarMetadata) != 2 || len(mp.SidecarPosters) != 1 || len(mp.SidecarBackdrops) != 1 {
+		t.Fatalf("expected 2 metadata, 1 poster, 1 backdrop sidecars, got %+v", mp)
+	}
+}
+
+type concurrencyTrackingBackend struct {
+	*storage.MemoryBackend
+	inFlight    *atomic.Int32
+	maxInFlight *atomic.Int32
+	delay       time.Duration
+}
+
+func (b *concurrencyTrackingBackend) WalkStream(ctx context.Context, prefix string, fn func(storage.FileEntry) error) error {
+	cur := b.inFlight.Add(1)
+	for {
+		prev := b.maxInFlight.Load()
+		if cur <= prev || b.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer b.inFlight.Add(-1)
+
+	select {
+	case <-time.After(b.delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.MemoryBackend.WalkStream(ctx, prefix, fn)
+}
+
+func TestScannerMaxConcurrentLibrariesSemaphore(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	var inFlight, maxInFlight atomic.Int32
+	targets := make([]LibraryTarget, 0, 6)
+	for i := 1; i <= 6; i++ {
+		mem := storage.NewMemoryBackend()
+		name := fmt.Sprintf("Movie %d (2024).mp4", i)
+		if err := mem.Put(name, buildSyntheticMP4(uint32(10_000*i), 0, false), t0, ""); err != nil {
+			t.Fatalf("Put(%s): %v", name, err)
+		}
+		targets = append(targets, LibraryTarget{
+			LibraryID: int64(i),
+			Kind:      LibraryKindMovie,
+			Backend: &concurrencyTrackingBackend{
+				MemoryBackend: mem,
+				inFlight:      &inFlight,
+				maxInFlight:   &maxInFlight,
+				delay:         25 * time.Millisecond,
+			},
+		})
+	}
+
+	repo := newMemoryRepo()
+	scanner := NewScanner(repo, nil, nil, nil, ScannerConfig{
+		Workers:                2,
+		BatchSize:              16,
+		MaxConcurrentLibraries: 2,
+	})
+
+	results, err := scanner.ScanLibraries(ctx, targets)
+	if err != nil {
+		t.Fatalf("ScanLibraries: %v", err)
+	}
+	if len(results) != 6 {
+		t.Fatalf("results len = %d, want 6", len(results))
+	}
+	for i, st := range results {
+		if st.Upserted != 1 {
+			t.Fatalf("library %d Upserted = %d, want 1", i+1, st.Upserted)
+		}
+	}
+	if peak := maxInFlight.Load(); peak > 2 || peak < 1 {
+		t.Fatalf("peak concurrent library scans = %d, want in [1, 2]", peak)
+	}
+
+	// Direct concurrent ScanLibrary calls on the same Scanner also honor MaxConcurrentLibraries=1.
+	maxInFlight.Store(0)
+	serialScanner := NewScanner(newMemoryRepo(), nil, nil, nil, ScannerConfig{
+		Workers:                2,
+		BatchSize:              16,
+		MaxConcurrentLibraries: 1,
+	})
+	var wg sync.WaitGroup
+	for _, tgt := range targets[:3] {
+		wg.Add(1)
+		go func(lt LibraryTarget) {
+			defer wg.Done()
+			if _, err := serialScanner.ScanLibrary(ctx, lt); err != nil {
+				t.Errorf("ScanLibrary(%d): %v", lt.LibraryID, err)
+			}
+		}(tgt)
+	}
+	wg.Wait()
+	if peak := maxInFlight.Load(); peak != 1 {
+		t.Fatalf("serial Scanner peak concurrent scans = %d, want 1", peak)
+	}
+}
+
+func TestScannerMtimeToleranceAndETagUnchangedSkip(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC).UnixNano()
+	mp4Bytes := buildSyntheticMP4(60_000, 0, false)
+	mp4Modified := buildSyntheticMP4(60_000, 128, false)
+
+	// 1. MtimeTolerance = 2s skips SMB/CIFS mtime rounding drift when size is unchanged.
+	mem := storage.NewMemoryBackend()
+	if err := mem.Put("Film (2024).mp4", mp4Bytes, t0, ""); err != nil {
+		t.Fatalf("Put cold: %v", err)
+	}
+	repo := newMemoryRepo()
+	scanner := NewScanner(repo, nil, nil, nil, ScannerConfig{
+		Workers:        2,
+		BatchSize:      16,
+		MtimeTolerance: 2 * time.Second,
+	})
+	target := LibraryTarget{LibraryID: 1, Kind: LibraryKindMovie, Backend: mem}
+
+	stCold, err := scanner.ScanLibrary(ctx, target)
+	if err != nil || stCold.Upserted != 1 {
+		t.Fatalf("cold scan: stats=%+v err=%v", stCold, err)
+	}
+
+	// Shift mtime forward by +900ms (within 2s tolerance) -> must skip.
+	_ = mem.Put("Film (2024).mp4", mp4Bytes, t0+int64(900*time.Millisecond), "")
+	stWithinPos, err := scanner.ScanLibrary(ctx, target)
+	if err != nil || stWithinPos.UnchangedSkipped != 1 || stWithinPos.Upserted != 0 {
+		t.Fatalf("+900ms drift within 2s tolerance should skip: stats=%+v err=%v", stWithinPos, err)
+	}
+
+	// Shift mtime backward by -1500ms (within 2s tolerance) -> must skip.
+	_ = mem.Put("Film (2024).mp4", mp4Bytes, t0-int64(1500*time.Millisecond), "")
+	stWithinNeg, err := scanner.ScanLibrary(ctx, target)
+	if err != nil || stWithinNeg.UnchangedSkipped != 1 || stWithinNeg.Upserted != 0 {
+		t.Fatalf("-1500ms drift within 2s tolerance should skip: stats=%+v err=%v", stWithinNeg, err)
+	}
+
+	// Change file size even with mtime within tolerance -> must rescan.
+	_ = mem.Put("Film (2024).mp4", mp4Modified, t0+int64(500*time.Millisecond), "")
+	stSizeChanged, err := scanner.ScanLibrary(ctx, target)
+	if err != nil || stSizeChanged.UnchangedSkipped != 0 || stSizeChanged.Upserted != 1 {
+		t.Fatalf("size change within tolerance must rescan: stats=%+v err=%v", stSizeChanged, err)
+	}
+
+	// Shift mtime by +3s (exceeds 2s tolerance) with same size -> must rescan.
+	_ = mem.Put("Film (2024).mp4", mp4Modified, t0+int64(3500*time.Millisecond), "")
+	stOverTol, err := scanner.ScanLibrary(ctx, target)
+	if err != nil || stOverTol.UnchangedSkipped != 0 || stOverTol.Upserted != 1 {
+		t.Fatalf("mtime delta > 2s tolerance must rescan: stats=%+v err=%v", stOverTol, err)
+	}
+
+	// 2. Default MtimeTolerance = 0 requires exact mtime equality (even 1ns triggers rescan).
+	memExact := storage.NewMemoryBackend()
+	_ = memExact.Put("Exact (2024).mp4", mp4Bytes, t0, "")
+	exactScanner := NewScanner(newMemoryRepo(), nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	exactTarget := LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: memExact}
+	if st, err := exactScanner.ScanLibrary(ctx, exactTarget); err != nil || st.Upserted != 1 {
+		t.Fatalf("exact cold scan: stats=%+v err=%v", st, err)
+	}
+	_ = memExact.Put("Exact (2024).mp4", mp4Bytes, t0+1, "")
+	if st, err := exactScanner.ScanLibrary(ctx, exactTarget); err != nil || st.UnchangedSkipped != 0 || st.Upserted != 1 {
+		t.Fatalf("exact scanner should rescan on +1ns mtime delta: stats=%+v err=%v", st, err)
+	}
+
+	// 3. ETag comparison takes precedence when both persisted and storage entries supply ETag.
+	memETag := storage.NewMemoryBackend()
+	_ = memETag.Put("Remote (2024).mp4", mp4Bytes, t0, "etag-v1")
+	etagScanner := NewScanner(newMemoryRepo(), nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	etagTarget := LibraryTarget{LibraryID: 3, Kind: LibraryKindMovie, Backend: memETag}
+	if st, err := etagScanner.ScanLibrary(ctx, etagTarget); err != nil || st.Upserted != 1 {
+		t.Fatalf("etag cold scan: stats=%+v err=%v", st, err)
+	}
+	// Same size + same ETag with large mtime drift -> must skip.
+	_ = memETag.Put("Remote (2024).mp4", mp4Bytes, t0+int64(10*time.Minute), "etag-v1")
+	if st, err := etagScanner.ScanLibrary(ctx, etagTarget); err != nil || st.UnchangedSkipped != 1 || st.Upserted != 0 {
+		t.Fatalf("matching ETag should skip unchanged file despite mtime drift: stats=%+v err=%v", st, err)
+	}
+	// Changed ETag with identical size and mtime -> must rescan.
+	_ = memETag.Put("Remote (2024).mp4", mp4Bytes, t0, "etag-v2")
+	if st, err := etagScanner.ScanLibrary(ctx, etagTarget); err != nil || st.UnchangedSkipped != 0 || st.Upserted != 1 {
+		t.Fatalf("changed ETag must trigger rescan even with identical size and mtime: stats=%+v err=%v", st, err)
 	}
 }

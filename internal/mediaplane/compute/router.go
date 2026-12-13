@@ -563,11 +563,9 @@ func (r *Router) forwardToOwnerMediaFrames(
 
 	mr := mediaframe.NewReader(resp.Body)
 	var (
-		bundleBuild  mediaframe.BundleBuilder
-		rawAccum     bytes.Buffer
-		totalBytes   int64
-		allPartsMeta = true
-		sawEOS       = false
+		rawAccum   bytes.Buffer
+		totalBytes int64
+		sawEOS     = false
 	)
 	for {
 		frame, rerr := mr.ReadFrame()
@@ -613,14 +611,7 @@ func (r *Router) forwardToOwnerMediaFrames(
 				settled = true
 				return wroteAny, nil, errors.New("compute router: oversized segment response")
 			}
-			if frame.Header.Type == mediaframe.TypePart {
-				cp := make([]byte, len(frame.Payload))
-				copy(cp, frame.Payload)
-				bundleBuild.AddPart(frame.Header, cp)
-			} else {
-				allPartsMeta = false
-				_, _ = rawAccum.Write(frame.Payload)
-			}
+			_, _ = rawAccum.Write(frame.Payload)
 			wroteAny = true
 			if werr := onPart(frame.Header, frame.Payload); werr != nil {
 				r.ring.RecordSuccess(ownerURL)
@@ -662,9 +653,7 @@ func (r *Router) forwardToOwnerMediaFrames(
 		Track:         req.Track,
 		Index:         req.SegmentIndex,
 	}
-	if allPartsMeta && bundleBuild.Len() > 0 {
-		r.backfillLocalCache(ctx, segKey, bundleBuild.Build())
-	} else if rawAccum.Len() > 0 {
+	if rawAccum.Len() > 0 {
 		r.backfillLocalCache(ctx, segKey, rawAccum.Bytes())
 	}
 	return wroteAny, nil, nil

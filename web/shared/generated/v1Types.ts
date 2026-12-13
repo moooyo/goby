@@ -931,18 +931,13 @@ export interface V1Operations {
       200: unknown;
     };
   };
-  /** Tier 3 deterministic fixed-grid or LL-HLS (#EXT-X-PART) CMAF media playlist */
+  /** Tier 3 deterministic fixed-grid CMAF media playlist */
   serveTranscodePlaylist: {
     method: 'GET';
     path: '/media/v1/assets/{assetId}/transcode/{profile}/main.m3u8';
     pathParams: {
       assetId: number;
       profile: string;
-    };
-    queryParams: {
-      ll?: '1';
-      _HLS_msn?: number;
-      _HLS_part?: number;
     };
     responses: {
       200: unknown;
@@ -960,7 +955,7 @@ export interface V1Operations {
       200: unknown;
     };
   };
-  /** Tier 3 windowed deterministic transcode fMP4 media segment ({segIdx}.m4s) or atomic LL-HLS 500ms partial segment ({segIdx}.{partIdx}.m4s) */
+  /** Tier 3 windowed deterministic transcode fMP4 media segment ({segIdx}.m4s) */
   serveTranscodeSegment: {
     method: 'GET';
     path: '/media/v1/assets/{assetId}/transcode/{profile}/seg/{segment}';
@@ -973,18 +968,13 @@ export interface V1Operations {
       200: unknown;
     };
   };
-  /** Tier 3 decoupled video-only deterministic fixed-grid or LL-HLS (#EXT-X-PART) CMAF media playlist */
+  /** Tier 3 decoupled video-only deterministic fixed-grid CMAF media playlist */
   serveTranscodeVideoPlaylist: {
     method: 'GET';
     path: '/media/v1/assets/{assetId}/transcode/{profile}/video/main.m3u8';
     pathParams: {
       assetId: number;
       profile: string;
-    };
-    queryParams: {
-      ll?: '1';
-      _HLS_msn?: number;
-      _HLS_part?: number;
     };
     responses: {
       200: unknown;
@@ -1002,7 +992,7 @@ export interface V1Operations {
       200: unknown;
     };
   };
-  /** Tier 3 decoupled video-only fMP4 media segment ({segIdx}.m4s) or atomic LL-HLS 500ms partial segment ({segIdx}.{partIdx}.m4s) */
+  /** Tier 3 decoupled video-only fMP4 media segment ({segIdx}.m4s) */
   serveTranscodeVideoSegment: {
     method: 'GET';
     path: '/media/v1/assets/{assetId}/transcode/{profile}/video/seg/{segment}';

@@ -333,12 +333,6 @@ func (s *Service) handleTranscodeSegment(w http.ResponseWriter, r *http.Request)
 	}
 	profile := r.PathValue("profile")
 	segment := r.PathValue("segment")
-	if segIdx, partIdx, ok := parseM4SPartIndex(segment); ok {
-		if err := s.ServeTranscodePart(withRequestClaims(r.Context(), claims), w, r, claims, assetID, profile, segIdx, partIdx); err != nil {
-			writeError(w, err)
-		}
-		return
-	}
 	segIdx, err := parseM4SSegmentIndex(segment)
 	if err != nil {
 		writeError(w, err)

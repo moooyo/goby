@@ -158,7 +158,7 @@ type SegmentChunkSink func(chunk []byte) error
 
 // SegmentPartSink receives progressive CMAF parts paired with verbatim
 // mediaframe.v1 Header metadata (when produced by Rust goby-gpu-helper or
-// decoded from a cached mediaframe.SegmentBundle; hdr.Type == 0 when absent).
+// served from warm segcache; hdr.Type == 0 when absent).
 type SegmentPartSink func(hdr mediaframe.Header, payload []byte) error
 
 // BackendRunner executes a CMAF transcode stream (either via local resident
@@ -364,10 +364,10 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 }
 
 // StreamSegment streams the requested CMAF init (-1) or media (>=0) segment to
-// writeChunk as raw fMP4 bytes (stripping any SegmentBundle header with zero
-// copy). Warm cache hits invoke writeChunk once with fromCache=true; cold and
-// coalesced in-flight requests invoke writeChunk progressively as each
-// sub-segment moof+mdat chunk arrives until the segment completes.
+// writeChunk as raw fMP4 bytes. Warm cache hits invoke writeChunk once with
+// fromCache=true; cold and coalesced in-flight requests invoke writeChunk
+// progressively as each sub-segment moof+mdat chunk arrives until the segment
+// completes.
 func (s *Scheduler) StreamSegment(
 	ctx context.Context,
 	rawReq SegmentRequest,
@@ -381,7 +381,7 @@ func (s *Scheduler) StreamSegment(
 
 // StreamSegmentFrames streams the requested CMAF init (-1) or media (>=0)
 // segment to writePart while preserving verbatim mediaframe.v1 Header metadata
-// from both warm segcache SegmentBundle entries and live Rust/worker streams.
+// from live Rust/worker streams and emitting cached segments with FlagCached.
 func (s *Scheduler) StreamSegmentFrames(
 	ctx context.Context,
 	rawReq SegmentRequest,

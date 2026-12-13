@@ -225,40 +225,23 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 			return nil
 		}
 
-		// Final chunk/marker for segIdx: assemble the complete immutable segment
-		// (as a self-describing mediaframe.SegmentBundle when verbatim PartMeta
-		// headers are present, or raw bytes for init.mp4 / legacy runners),
-		// verify the stream was not canceled/preempted, commit ONCE to segcache,
-		// then mark complete and wake all progressive subscribers.
+		// Final chunk/marker for segIdx: assemble the complete immutable raw fMP4
+		// segment bytes, verify the stream was not canceled/preempted, commit ONCE
+		// to segcache, then mark complete and wake all progressive subscribers.
 		seg.mu.Lock()
 		if len(chunk) > 0 {
 			seg.parts = append(seg.parts, inFlightPart{hdr: hdr, hasHdr: hasHdr, data: chunk})
 			seg.totalSize += len(chunk)
 		}
 		var completeBytes []byte
-		allHaveHdr := segIdx >= 0 && len(seg.parts) > 0
-		for _, p := range seg.parts {
-			if !p.hasHdr {
-				allHaveHdr = false
-				break
-			}
-		}
-		if allHaveHdr {
-			var bb mediaframe.BundleBuilder
+		switch len(seg.parts) {
+		case 0:
+		case 1:
+			completeBytes = seg.parts[0].data
+		default:
+			completeBytes = make([]byte, 0, seg.totalSize)
 			for _, p := range seg.parts {
-				bb.AddPart(p.hdr, p.data)
-			}
-			completeBytes = bb.Build()
-		} else {
-			switch len(seg.parts) {
-			case 0:
-			case 1:
-				completeBytes = seg.parts[0].data
-			default:
-				completeBytes = make([]byte, 0, seg.totalSize)
-				for _, p := range seg.parts {
-					completeBytes = append(completeBytes, p.data...)
-				}
+				completeBytes = append(completeBytes, p.data...)
 			}
 		}
 		seg.mu.Unlock()
