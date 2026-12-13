@@ -208,6 +208,8 @@ pub struct JobStartPayload {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub burn_subtitle_path: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub burn_subtitle_fonts_dir: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub burn_subtitle_codec: String,
     #[serde(default)]
     pub burn_subtitle_stream_index: Option<i32>,
@@ -444,7 +446,7 @@ mod tests {
         }
 
         let run: IncomingMessage = serde_json::from_slice(
-            br#"{"op":"run","id":3,"kind":"transcode","fds":["in","out"],"spec":{"job_id":"j1","mode":"window_cmaf","video_stream_index":0,"audio_stream_index":-1}}"#,
+            br#"{"op":"run","id":3,"kind":"transcode","fds":["in","out"],"spec":{"job_id":"j1","mode":"window_cmaf","video_stream_index":0,"audio_stream_index":-1,"burn_subtitle_fonts_dir":"/tmp/fonts"}}"#,
         )
         .unwrap();
         match run {
@@ -456,6 +458,7 @@ mod tests {
                 assert_eq!(job.job_id, "j1");
                 assert_eq!(job.video_stream_index, Some(0));
                 assert_eq!(job.audio_stream_index, Some(-1));
+                assert_eq!(job.burn_subtitle_fonts_dir, "/tmp/fonts");
             }
             other => panic!("unexpected: {:?}", other),
         }

@@ -14,6 +14,7 @@ use crate::hw::{
 use crate::session::{CachedStreamSession, StreamSessionKey};
 use crate::wire::{JobResult, JobStartPayload};
 
+use super::bitmap_sub::BitmapSubtitleBurner;
 use super::encoder::{resolve_video_encoder_name, VideoEncPipe};
 use super::filters::{
     can_run_vulkan_hdr, has_unsupported_filter_graph, is_dolby_vision_source, should_preserve_hdr,
@@ -84,14 +85,13 @@ pub fn run_window_cmaf(
     out_file: File,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
-    if !job.burn_subtitle_codec.trim().is_empty() {
+    let burn_bitmap = !job.burn_subtitle_codec.trim().is_empty()
+        && job.burn_subtitle_stream_index.unwrap_or(-1) >= 0;
+    if !job.burn_subtitle_codec.trim().is_empty() && !burn_bitmap {
         return JobResult::error(
-            "unsupported",
+            "invalid_stream",
             true,
-            format!(
-                "bitmap subtitle burn-in ('{}') is not supported in goby-gpu-helper",
-                job.burn_subtitle_codec.trim()
-            ),
+            "bitmap subtitle burn-in requires non-negative burn_subtitle_stream_index",
         );
     }
     let preserve_hdr = should_preserve_hdr(job);
@@ -132,7 +132,10 @@ pub fn run_window_cmaf(
             );
         }
     }
-    let want_hw_decode = is_hw_backend_name(&job.decode_backend);
+    // Force software video decode for bitmap subtitle burn-in so decoded frames
+    // are immediately CPU-writable YUV without extra HW download round-trips,
+    // while keeping hardware encode (`use_hw_encode`) intact via `hwupload`.
+    let want_hw_decode = !burn_bitmap && is_hw_backend_name(&job.decode_backend);
     let dec_hw_type = parse_hw_backend_type(&job.decode_backend);
     if want_hw_decode && (hw.hw_device_ctx.is_none() || dec_hw_type != hw.hw_device_type) {
         return JobResult::error(
@@ -415,6 +418,7 @@ pub fn run_window_cmaf(
         output_fmt,
         enc_name,
         use_hw_encode,
+        burn_bitmap,
         reused_session,
         header_written,
         &mut ifmt,
@@ -464,6 +468,7 @@ fn run_window_cmaf_body(
     output_fmt: &str,
     enc_name: &'static str,
     use_hw_encode: bool,
+    burn_bitmap: bool,
     reused_session: bool,
     mut header_written: bool,
     ifmt: &mut AvFormatInput,
@@ -475,6 +480,20 @@ fn run_window_cmaf_body(
     ap: &mut AudioPipe,
     cancel: &Arc<CancelState>,
 ) -> JobResult {
+    let mut sub_burner = if burn_bitmap {
+        let (vw, vh) = unsafe {
+            let par = (*in_vstream).codecpar;
+            ((*par).width, (*par).height)
+        };
+        let req_idx = job.burn_subtitle_stream_index.unwrap_or(-1) as c_int;
+        match BitmapSubtitleBurner::open(ifmt.as_mut_ptr(), req_idx, vw, vh) {
+            Ok(b) => Some(b),
+            Err(res) => return res,
+        }
+    } else {
+        None
+    };
+
     let nopts = av_nopts();
     let is_seekable = ifmt.is_seekable();
     let start_time = unsafe { (*ifmt.as_mut_ptr()).start_time };
@@ -506,6 +525,9 @@ fn run_window_cmaf_body(
                     true,
                     format!("in-place av_seek_frame failed: {}", av_err_string(serr)),
                 );
+            }
+            if let Some(ref mut b) = sub_burner {
+                b.flush();
             }
         }
         trim_enabled = job.start_ms > 0;
@@ -631,14 +653,16 @@ fn run_window_cmaf_body(
                         t
                     };
 
-                    if trim_enabled && fts != nopts {
-                        let frame_us = unsafe {
+                    let frame_us = if fts != nopts {
+                        unsafe {
                             ffi::av_rescale_q(fts, (*in_vstream).time_base, rational(1, 1_000_000))
-                        };
-                        if frame_us < target_start_us {
-                            vdec_frame.unref();
-                            continue;
                         }
+                    } else {
+                        nopts
+                    };
+                    if trim_enabled && frame_us != nopts && frame_us < target_start_us {
+                        vdec_frame.unref();
+                        continue;
                     }
 
                     if !vp.initialized {
@@ -684,6 +708,12 @@ fn run_window_cmaf_body(
                                     "failed flushing pending audio packets",
                                 );
                             }
+                        }
+                    }
+
+                    if let Some(ref burner) = sub_burner {
+                        if frame_us != nopts {
+                            burner.composite_onto_frame(vdec_frame.as_mut_ptr(), frame_us);
                         }
                     }
 
@@ -777,6 +807,12 @@ fn run_window_cmaf_body(
                     format!("window audio encode failed: {}", av_err_string(aerr)),
                 );
             }
+        } else if let Some(burner) = sub_burner
+            .as_mut()
+            .filter(|b| stream_idx == b.stream_index())
+        {
+            burner.decode_packet(pkt.as_ptr(), burner.stream_time_base());
+            pkt.unref();
         } else {
             pkt.unref();
         }
@@ -813,14 +849,16 @@ fn run_window_cmaf_body(
                 t
             };
 
-            if trim_enabled && fts != nopts {
-                let frame_us = unsafe {
+            let frame_us = if fts != nopts {
+                unsafe {
                     ffi::av_rescale_q(fts, (*in_vstream).time_base, rational(1, 1_000_000))
-                };
-                if frame_us < target_start_us {
-                    vdec_frame.unref();
-                    continue;
                 }
+            } else {
+                nopts
+            };
+            if trim_enabled && frame_us != nopts && frame_us < target_start_us {
+                vdec_frame.unref();
+                continue;
             }
             if !vp.initialized {
                 if let Err(res) = vp.init(
@@ -847,6 +885,11 @@ fn run_window_cmaf_body(
                 header_written = true;
                 if ap.enabled {
                     let _ = ap.flush_pending(ofmt.as_mut_ptr());
+                }
+            }
+            if let Some(ref burner) = sub_burner {
+                if frame_us != nopts {
+                    burner.composite_onto_frame(vdec_frame.as_mut_ptr(), frame_us);
                 }
             }
             let perr = vp.push_frame_to_graph(vdec_frame.as_mut_ptr());

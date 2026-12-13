@@ -584,7 +584,10 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 
 	case "window_cmaf", "progressive":
 		fg := payload.FilterGraph
-		if strings.Contains(fg, "overlay=") || strings.TrimSpace(payload.BurnSubtitleCodec) != "" {
+		if strings.Contains(fg, "overlay=") {
+			return false
+		}
+		if bc := strings.TrimSpace(payload.BurnSubtitleCodec); bc != "" && !helperSupportsBitmapSubtitleCodec(bc) {
 			return false
 		}
 		if payload.AudioCodec != "" && payload.AudioStreamIndex >= 0 {
@@ -664,6 +667,17 @@ func HelperSupportsJob(payload helperwire.JobStartPayload, hw ffmpeg.HardwareMat
 
 func normalizePoolHWBackend(backend string) string {
 	return normalizeHWBackend(backend)
+}
+
+func helperSupportsBitmapSubtitleCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "pgs", "hdmv_pgs_subtitle", "pgssub",
+		"vobsub", "dvd_subtitle", "dvdsub",
+		"dvb_subtitle", "dvbsub":
+		return true
+	default:
+		return false
+	}
 }
 
 func helperSupportsVideoCodec(codec, encodeBackend string) bool {

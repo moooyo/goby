@@ -184,6 +184,7 @@ type JobStartPayload struct {
 	FilterGraph             string `json:"filter_graph,omitempty"`
 	Threads                 int    `json:"threads,omitempty"`
 	BurnSubtitlePath        string `json:"burn_subtitle_path,omitempty"`
+	BurnSubtitleFontsDir    string `json:"burn_subtitle_fonts_dir,omitempty"`
 	BurnSubtitleCodec       string `json:"burn_subtitle_codec,omitempty"`
 	BurnSubtitleStreamIndex *int   `json:"burn_subtitle_stream_index,omitempty"`
 	OutputContainer         string `json:"output_container,omitempty"`

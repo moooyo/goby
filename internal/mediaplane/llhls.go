@@ -310,6 +310,16 @@ func newLLHLSTracker(maxStreams int) *llhlsTracker {
 	}
 }
 
+func (t *llhlsTracker) getIfActive(key llhlsStreamKey, now time.Time) *llhlsStream {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if st, ok := t.streams[key]; ok {
+		st.lastTouch = now
+		return st
+	}
+	return nil
+}
+
 func (t *llhlsTracker) getOrCreate(key llhlsStreamKey, now time.Time) *llhlsStream {
 	t.mu.Lock()
 	defer t.mu.Unlock()

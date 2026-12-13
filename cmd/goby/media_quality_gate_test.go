@@ -1422,3 +1422,193 @@ func TestMediaQualityRegressionGate(t *testing.T) {
 		})
 	})
 }
+
+func makeSyntheticPGSBoxSUP(canvasW, canvasH, boxX, boxY, boxW, boxH uint16) []byte {
+	var out bytes.Buffer
+	appendSeg := func(pts90k uint32, segType byte, payload []byte) {
+		var hdr [13]byte
+		hdr[0], hdr[1] = 'P', 'G'
+		binary.BigEndian.PutUint32(hdr[2:6], pts90k)
+		binary.BigEndian.PutUint32(hdr[6:10], 0)
+		hdr[10] = segType
+		binary.BigEndian.PutUint16(hdr[11:13], uint16(len(payload)))
+		out.Write(hdr[:])
+		out.Write(payload)
+	}
+
+	// Display set 1 at t = 0.5s (45000 ticks @ 90kHz): Epoch Start with a solid bright-white box.
+	ptsShow := uint32(45_000)
+	var pcs []byte
+	pcs = binary.BigEndian.AppendUint16(pcs, canvasW)
+	pcs = binary.BigEndian.AppendUint16(pcs, canvasH)
+	pcs = append(pcs, 0x10) // framerate byte
+	pcs = binary.BigEndian.AppendUint16(pcs, 1)
+	pcs = append(pcs, 0x80, 0x00, 0x00, 1) // epoch start, palette_update=0, palette_id=0, num_objects=1
+	pcs = binary.BigEndian.AppendUint16(pcs, 0)
+	pcs = append(pcs, 0, 0) // window_id=0, cropped=0
+	pcs = binary.BigEndian.AppendUint16(pcs, boxX)
+	pcs = binary.BigEndian.AppendUint16(pcs, boxY)
+	appendSeg(ptsShow, 0x16, pcs)
+
+	var wds []byte
+	wds = append(wds, 1, 0) // 1 window, id=0
+	wds = binary.BigEndian.AppendUint16(wds, boxX)
+	wds = binary.BigEndian.AppendUint16(wds, boxY)
+	wds = binary.BigEndian.AppendUint16(wds, boxW)
+	wds = binary.BigEndian.AppendUint16(wds, boxH)
+	appendSeg(ptsShow, 0x17, wds)
+
+	// PDS: palette_id=0, version=0, entry 1 = bright white (Y=235, Cr=128, Cb=128, Alpha=255)
+	pds := []byte{0, 0, 1, 235, 128, 128, 255}
+	appendSeg(ptsShow, 0x14, pds)
+
+	// ODS: RLE solid box of palette index 1 (boxW <= 63 per run or 2-byte run)
+	var rle []byte
+	for row := uint16(0); row < boxH; row++ {
+		rem := boxW
+		for rem > 0 {
+			run := rem
+			if run > 63 {
+				run = 63
+			}
+			// 0x00, 0x80|run, color_idx (color run of 3..63 pixels)
+			rle = append(rle, 0x00, byte(0x80|run), 1)
+			rem -= run
+		}
+		rle = append(rle, 0x00, 0x00) // end of line
+	}
+	var ods []byte
+	ods = binary.BigEndian.AppendUint16(ods, 0) // object_id=0
+	ods = append(ods, 0, 0xC0)                  // version=0, first+last in sequence
+	dataLen := uint32(4 + len(rle))
+	ods = append(ods, byte(dataLen>>16), byte(dataLen>>8), byte(dataLen))
+	ods = binary.BigEndian.AppendUint16(ods, boxW)
+	ods = binary.BigEndian.AppendUint16(ods, boxH)
+	ods = append(ods, rle...)
+	appendSeg(ptsShow, 0x15, ods)
+	appendSeg(ptsShow, 0x80, nil)
+
+	// Display set 2 at t = 3.0s (270000 ticks @ 90kHz): empty PCS clears screen.
+	ptsClear := uint32(270_000)
+	var clearPCS []byte
+	clearPCS = binary.BigEndian.AppendUint16(clearPCS, canvasW)
+	clearPCS = binary.BigEndian.AppendUint16(clearPCS, canvasH)
+	clearPCS = append(clearPCS, 0x10)
+	clearPCS = binary.BigEndian.AppendUint16(clearPCS, 2)
+	clearPCS = append(clearPCS, 0x00, 0x00, 0x00, 0) // normal, 0 objects
+	appendSeg(ptsClear, 0x16, clearPCS)
+	appendSeg(ptsClear, 0x80, nil)
+
+	return out.Bytes()
+}
+
+// TestRustPGSBitmapSubtitleBurnIn_EndToEnd verifies real libavcodec PGS bitmap
+// subtitle decoding + YUV alpha compositing inside goby-gpu-helper end-to-end.
+func TestRustPGSBitmapSubtitleBurnIn_EndToEnd(t *testing.T) {
+	env := probeMQEnv(t)
+	if !env.encoders["libx264"] {
+		t.Skip("libx264 not available; skipping PGS bitmap burn-in E2E")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	dir := t.TempDir()
+	supPath := filepath.Join(dir, "box.sup")
+	if err := os.WriteFile(supPath, makeSyntheticPGSBoxSUP(320, 180, 100, 60, 120, 60), 0o600); err != nil {
+		t.Fatalf("write box.sup: %v", err)
+	}
+	mkvPath := filepath.Join(dir, "black_with_pgs.mkv")
+	cmd := exec.CommandContext(ctx, env.ffmpegBin,
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "color=c=black:s=320x180:r=24:d=4",
+		"-f", "sup", "-i", supPath,
+		"-map", "0:v:0", "-map", "1:s:0",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+		"-c:s", "copy",
+		mkvPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mux black_with_pgs.mkv failed: %v\n%s", err, string(out))
+	}
+
+	runner := newMQHelperRunner(t, ctx)
+	var initSeg, seg0 []byte
+	err := runner.RunStreamProgressive(ctx, compute.SegmentRequest{
+		SessionID:      2001,
+		AssetID:        9201,
+		MediaRevision:  1,
+		ProfileHash:    "pgs-burn-e2e",
+		Track:          "video",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           compute.ModeWindowCMAF,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			Input:                   mkvPath,
+			VideoStreamIndex:        0,
+			AudioStreamIndex:        -1,
+			GridDurationMS:          4000,
+			ChunkDurationMS:         500,
+			VideoCodec:              "h264",
+			TargetWidth:             320,
+			TargetHeight:            180,
+			VideoBitrateBPS:         1_500_000,
+			BurnSubtitleCodec:       "pgs",
+			BurnSubtitleStreamIndex: 1,
+			Threads:                 2,
+		},
+	}, func(segIdx int, chunk []byte, _ bool) error {
+		if segIdx == -1 {
+			initSeg = append(initSeg, chunk...)
+		} else if segIdx == 0 {
+			seg0 = append(seg0, chunk...)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("PGS burn-in RunStreamProgressive failed: %v", err)
+	}
+	if len(initSeg) == 0 || len(seg0) == 0 {
+		t.Fatalf("empty output: init=%d seg0=%d", len(initSeg), len(seg0))
+	}
+
+	outMP4 := filepath.Join(dir, "burned_seg0.mp4")
+	if err := os.WriteFile(outMP4, append(append([]byte(nil), initSeg...), seg0...), 0o600); err != nil {
+		t.Fatalf("write burned_seg0.mp4: %v", err)
+	}
+
+	// Sample frame at t=1.5s (inside [0.5s, 3.0s] active PGS cue) -> must contain bright white box (YMAX >= 200).
+	probeYMax := func(atSec string) float64 {
+		c := exec.CommandContext(ctx, env.ffmpegBin,
+			"-hide_banner", "-loglevel", "info",
+			"-ss", atSec, "-i", outMP4, "-frames:v", "1",
+			"-vf", "signalstats,metadata=print:file=-",
+			"-f", "null", "-",
+		)
+		raw, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("signalstats at %s failed: %v\n%s", atSec, err, string(raw))
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			if idx := strings.Index(line, "lavfi.signalstats.YMAX="); idx >= 0 {
+				vStr := strings.TrimSpace(line[idx+len("lavfi.signalstats.YMAX="):])
+				var v float64
+				if _, err := fmt.Sscanf(vStr, "%f", &v); err == nil {
+					return v
+				}
+			}
+		}
+		t.Fatalf("YMAX not found in signalstats at %s:\n%s", atSec, string(raw))
+		return 0
+	}
+
+	ymaxActive := probeYMax("1.5")
+	ymaxCleared := probeYMax("3.5")
+	t.Logf("PGS bitmap burn-in verified: active(1.5s) YMAX=%.1f, cleared(3.5s) YMAX=%.1f", ymaxActive, ymaxCleared)
+	if ymaxActive < 200 {
+		t.Fatalf("expected burned-in bright white PGS box at 1.5s (YMAX >= 200), got %.1f", ymaxActive)
+	}
+	if ymaxCleared > 40 {
+		t.Fatalf("expected PGS clear-screen black frame at 3.5s (YMAX <= 40), got %.1f", ymaxCleared)
+	}
+}

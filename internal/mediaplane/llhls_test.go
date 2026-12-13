@@ -655,3 +655,113 @@ func TestLLHLSDerivesPartsDirectlyFromSegmentBundleWithoutMOOFReparsing(t *testi
 		t.Fatalf("full seg/0.m4s = (%d, %q), want (200, %q)", fullRec.Code, fullRec.Body.Bytes(), wantFull)
 	}
 }
+
+type mockMFProgressiveTranscoder struct {
+	parts []struct {
+		hdr  mediaframe.Header
+		data []byte
+	}
+}
+
+func (m *mockMFProgressiveTranscoder) EnsureSegment(_ context.Context, _ TranscodeRequest) ([]byte, error) {
+	var out []byte
+	for _, p := range m.parts {
+		out = append(out, p.data...)
+	}
+	return out, nil
+}
+
+func (m *mockMFProgressiveTranscoder) ServeProgressive(_ context.Context, _ http.ResponseWriter, _ *http.Request, _ ProgressiveRequest) error {
+	return ErrNoTranscoder
+}
+
+func (m *mockMFProgressiveTranscoder) StreamSegment(_ context.Context, _ TranscodeRequest, writeChunk func([]byte) error) (bool, error) {
+	for _, p := range m.parts {
+		if err := writeChunk(p.data); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+func (m *mockMFProgressiveTranscoder) StreamSegmentFrames(_ context.Context, _ TranscodeRequest, writePart func(mediaframe.Header, []byte) error) (bool, error) {
+	for _, p := range m.parts {
+		if err := writePart(p.hdr, p.data); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+func TestStandardTranscodeSegmentSkipsLLHLSPartDoubleCaching(t *testing.T) {
+	dir := t.TempDir()
+	posixStore, err := storage.NewPOSIXBackend(dir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer posixStore.Close()
+
+	segStore, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	defer segStore.Close()
+
+	p0 := []byte("PART0-CMAF")
+	p1 := []byte("PART1-CMAF")
+	tc := &mockMFProgressiveTranscoder{
+		parts: []struct {
+			hdr  mediaframe.Header
+			data []byte
+		}{
+			{
+				hdr:  mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR, SegIndex: 0, PartIndex: 0, StartUS: 0, DurationUS: 250_000},
+				data: p0,
+			},
+			{
+				hdr:  mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagFinalPart, SegIndex: 0, PartIndex: 1, StartUS: 250_000, DurationUS: 500_000},
+				data: p1,
+			},
+		},
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets:  map[int64]AssetMeta{956: {AssetID: 956, RelPath: "movie.mkv", Container: "mkv", DurationMS: 4_000, MediaRevision: 1}},
+			backend: posixStore,
+		},
+		Segments:       segStore,
+		Transcoder:     tc,
+		GridDurationMS: 4_000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID: 1, SessionID: 1, AssetID: 956, MediaRevision: 1, AllowTranscode: true,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	// Normal Chunked CMAF fetch with zero LL-HLS subscribers must NOT write part:* keys into segcache.
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/956/transcode/1080p-h264/video/seg/0.m4s?ticket="+tok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("seg/0.m4s status = %d, want 200", rec.Code)
+	}
+	for partIdx := 0; partIdx < 2; partIdx++ {
+		partKey := llhlsPartCacheKey(956, 1, "1080p-h264", "video", 0, partIdx)
+		if _, err := segStore.Get(context.Background(), partKey); err == nil {
+			t.Fatalf("unexpected LL-HLS part:%d double-cached during normal Chunked CMAF delivery", partIdx)
+		}
+	}
+
+	// A late LL-HLS client must still be able to serve parts zero-copy from the cached SegmentBundle parent!
+	partRec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(partRec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/956/transcode/1080p-h264/seg/0.1.m4s?ticket="+tok, nil))
+	if partRec.Code != http.StatusOK || !bytes.Equal(partRec.Body.Bytes(), p1) {
+		t.Fatalf("late LL-HLS part 1 = (%d, %q), want (200, %q)", partRec.Code, partRec.Body.Bytes(), p1)
+	}
+}

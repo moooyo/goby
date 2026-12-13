@@ -154,6 +154,7 @@ type WindowTranscodeSpec struct {
 	AudioSampleRate int
 
 	BurnSubtitlePath        string
+	BurnSubtitleFontsDir    string
 	BurnSubtitleData        []byte // optional inlined text subtitle bytes (<= MaxInlineBurnSubtitleBytes) for remote-safe burn-in
 	BurnSubtitleExt         string // optional text subtitle extension (".srt", ".vtt", ".ass", ".ssa") for BurnSubtitleData
 	BurnSubtitleStreamIndex int    // input stream index for bitmap subtitle burn-in when BurnSubtitleCodec is set
@@ -299,6 +300,9 @@ func (s WindowTranscodeSpec) Validate() error {
 	}
 
 	if err := validateOptionalPath(s.BurnSubtitlePath, "burn subtitle path"); err != nil {
+		return err
+	}
+	if err := validateOptionalPath(s.BurnSubtitleFontsDir, "burn subtitle fonts dir"); err != nil {
 		return err
 	}
 	if len(s.BurnSubtitleData) > MaxInlineBurnSubtitleBytes {

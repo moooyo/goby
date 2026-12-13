@@ -394,7 +394,15 @@ pub(super) fn build_filter_descr(
         }
         if need_burn_sub {
             let escaped = escape_ffmpeg_filter_path(&job.burn_subtitle_path);
-            chain.push(format!("subtitles=filename='{}'", escaped));
+            if !job.burn_subtitle_fonts_dir.is_empty() {
+                let escaped_fonts = escape_ffmpeg_filter_path(&job.burn_subtitle_fonts_dir);
+                chain.push(format!(
+                    "subtitles=filename='{}':fontsdir='{}'",
+                    escaped, escaped_fonts
+                ));
+            } else {
+                chain.push(format!("subtitles=filename='{}'", escaped));
+            }
         }
         if use_hw_encode {
             chain.push(format!("format={}", dst_hw_fmt));

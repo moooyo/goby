@@ -133,6 +133,7 @@ func BuildHelperPayload(
 		payload.EncodeBackend = sel.Encode
 		payload.Threads = s.Threads
 		payload.BurnSubtitlePath = s.BurnSubtitlePath
+		payload.BurnSubtitleFontsDir = s.BurnSubtitleFontsDir
 		payload.BurnSubtitleCodec = s.BurnSubtitleCodec
 		if s.BurnSubtitleStreamIndex >= 0 {
 			idx := s.BurnSubtitleStreamIndex
@@ -181,8 +182,9 @@ func BuildHelperPayload(
 // output consumer shared by local HelperPoolRunner and remote goby-worker.
 type MediaFrameConsumeOptions struct {
 	Chunked        bool
-	MaxSegments    int // 0 = continuous until EOS/EOF; >0 = stop once N final segments emitted
+	MaxSegments    int  // 0 = continuous until EOS/EOF; >0 = stop once N final segments emitted
 	ErrorOnInitEOF bool
+	RequireEOS     bool // when true, raw io.EOF before TypeEOS returns io.ErrUnexpectedEOF
 }
 
 // ConsumeMediaFrameStream consumes a structured 32-byte mediaframe.v1 stream
@@ -213,6 +215,8 @@ func ConsumeMediaFrameStreamParts(
 	fr := mediaframe.NewReader(r)
 	completed := 0
 	initSeen := false
+	openSeg := -1
+	lastFinalizedSeg := -1
 	var (
 		accSeg   int = -1
 		accHdr   mediaframe.Header
@@ -250,14 +254,40 @@ func ConsumeMediaFrameStreamParts(
 			if !initSeen && opts.ErrorOnInitEOF {
 				return false, fmt.Errorf("read cmaf init: %w", io.EOF)
 			}
+			if opts.RequireEOS {
+				return false, io.ErrUnexpectedEOF
+			}
 			return false, nil
 		}
 		if rerr != nil {
 			return false, fmt.Errorf("read mediaframe: %w", rerr)
 		}
 		switch f.Header.Type {
-		case mediaframe.TypeHeartbeat, mediaframe.TypeSegDone:
+		case mediaframe.TypeHeartbeat:
 			continue
+		case mediaframe.TypeSegDone:
+			if f.Header.SegIndex == mediaframe.NoSegment {
+				continue
+			}
+			segIdx := int(f.Header.SegIndex)
+			if opts.Chunked {
+				if segIdx != lastFinalizedSeg && (openSeg == segIdx || segIdx >= 0) {
+					if err := emit(segIdx, f.Header, nil, true); err != nil {
+						return false, err
+					}
+					lastFinalizedSeg = segIdx
+					openSeg = -1
+					completed++
+				}
+			} else {
+				if accSeg == segIdx && len(accBuf) > 0 && segIdx != lastFinalizedSeg {
+					if err := flushAccum(); err != nil {
+						return false, err
+					}
+					lastFinalizedSeg = segIdx
+					completed++
+				}
+			}
 		case mediaframe.TypeInit:
 			initSeen = true
 			if err := emit(-1, f.Header, f.Payload, true); err != nil {
@@ -267,17 +297,34 @@ func ConsumeMediaFrameStreamParts(
 			segIdx := int(f.Header.SegIndex)
 			isFinal := f.Header.IsFinalPart()
 			if opts.Chunked {
+				if openSeg >= 0 && openSeg != segIdx && openSeg != lastFinalizedSeg {
+					if err := emit(openSeg, mediaframe.Header{Type: mediaframe.TypeSegDone, SegIndex: uint32(openSeg)}, nil, true); err != nil {
+						return false, err
+					}
+					lastFinalizedSeg = openSeg
+					openSeg = -1
+					completed++
+					if opts.MaxSegments > 0 && completed >= opts.MaxSegments {
+						return true, nil
+					}
+				}
 				if err := emit(segIdx, f.Header, f.Payload, isFinal); err != nil {
 					return false, err
 				}
 				if isFinal {
+					lastFinalizedSeg = segIdx
+					openSeg = -1
 					completed++
+				} else {
+					openSeg = segIdx
 				}
 			} else {
 				if accSeg != segIdx && len(accBuf) > 0 {
+					prevSeg := accSeg
 					if err := flushAccum(); err != nil {
 						return false, err
 					}
+					lastFinalizedSeg = prevSeg
 					completed++
 					if opts.MaxSegments > 0 && completed >= opts.MaxSegments {
 						return true, nil
@@ -287,6 +334,7 @@ func ConsumeMediaFrameStreamParts(
 					if err := emit(segIdx, f.Header, f.Payload, true); err != nil {
 						return false, err
 					}
+					lastFinalizedSeg = segIdx
 					completed++
 					accSeg = -1
 					accDurUS = 0
@@ -304,15 +352,28 @@ func ConsumeMediaFrameStreamParts(
 						if err := flushAccum(); err != nil {
 							return false, err
 						}
+						lastFinalizedSeg = segIdx
 						completed++
 					}
 				}
 			}
 		case mediaframe.TypeEOS:
-			if len(accBuf) > 0 && accSeg >= 0 {
+			if opts.Chunked {
+				if openSeg >= 0 && openSeg != lastFinalizedSeg {
+					if err := emit(openSeg, mediaframe.Header{Type: mediaframe.TypeSegDone, SegIndex: uint32(openSeg)}, nil, true); err != nil {
+						return false, err
+					}
+					lastFinalizedSeg = openSeg
+					openSeg = -1
+					completed++
+				}
+			} else if len(accBuf) > 0 && accSeg >= 0 {
+				prevSeg := accSeg
 				if err := flushAccum(); err != nil {
 					return false, err
 				}
+				lastFinalizedSeg = prevSeg
+				completed++
 			}
 			return false, nil
 		case mediaframe.TypeError:

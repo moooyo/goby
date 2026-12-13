@@ -1,3 +1,4 @@
+mod bitmap_sub;
 mod encoder;
 mod filters;
 mod pipeline;
@@ -291,6 +292,84 @@ mod tests {
         assert!(!safe_fallback.contains("reverse=1"));
         assert!(safe_fallback.contains("hwdownload,format=nv12"));
         assert!(safe_fallback.contains("hwupload=extra_hw_frames=64"));
+    }
+
+    #[test]
+    fn subtitle_burn_filter_descr_supports_fontsdir_and_bitmap_sw_dec_hw_enc() {
+        let ass_job = JobStartPayload {
+            burn_subtitle_path: "/tmp/sub:1/ep'01.ass".to_string(),
+            burn_subtitle_fonts_dir: "/tmp/fonts:1/a'42".to_string(),
+            encode_backend: "vaapi".to_string(),
+            ..Default::default()
+        };
+        let ass_fg = build_filter_descr(
+            &ass_job,
+            false,
+            ffi::AV_PIX_FMT_YUV420P,
+            ffi::AV_PIX_FMT_YUV420P,
+            true,
+            false,
+            false,
+            true,
+            1280,
+            720,
+            8,
+            "nv12",
+            "yuv420p",
+        );
+        assert_eq!(
+            ass_fg,
+            "scale=w=1280:h=720,subtitles=filename='/tmp/sub\\:1/ep\\'01.ass':fontsdir='/tmp/fonts\\:1/a\\'42',format=nv12,hwupload=extra_hw_frames=64"
+        );
+
+        let srt_job = JobStartPayload {
+            burn_subtitle_path: "/tmp/sub.srt".to_string(),
+            ..Default::default()
+        };
+        let srt_fg = build_filter_descr(
+            &srt_job,
+            false,
+            ffi::AV_PIX_FMT_YUV420P,
+            ffi::AV_PIX_FMT_YUV420P,
+            false,
+            false,
+            false,
+            false,
+            0,
+            0,
+            8,
+            "nv12",
+            "yuv420p",
+        );
+        assert_eq!(srt_fg, "subtitles=filename='/tmp/sub.srt',format=yuv420p");
+
+        // Bitmap subtitle burn-in forces SW decode (!decoded_hw) while keeping HW encode via hwupload.
+        let pgs_vaapi_job = JobStartPayload {
+            burn_subtitle_codec: "pgs".to_string(),
+            burn_subtitle_stream_index: Some(2),
+            encode_backend: "vaapi".to_string(),
+            ..Default::default()
+        };
+        let pgs_vaapi_fg = build_filter_descr(
+            &pgs_vaapi_job,
+            false,
+            ffi::AV_PIX_FMT_YUV420P,
+            ffi::AV_PIX_FMT_YUV420P,
+            true,
+            false,
+            false,
+            true,
+            1280,
+            720,
+            8,
+            "nv12",
+            "yuv420p",
+        );
+        assert_eq!(
+            pgs_vaapi_fg,
+            "format=nv12,hwupload=extra_hw_frames=64,scale_vaapi=w=1280:h=720:format=nv12"
+        );
+        assert!(!pgs_vaapi_fg.contains("subtitles="));
     }
 
     #[test]

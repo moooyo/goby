@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2702,5 +2703,263 @@ func TestLoadConfigHelperSessionsDefaultAndVideoToolbox(t *testing.T) {
 	if explicitCfg.HWBackend != ffmpeg.BackendVideoToolbox {
 		t.Fatalf("worker HWBackend = %q, want %q", explicitCfg.HWBackend, ffmpeg.BackendVideoToolbox)
 	}
+}
+
+func TestWorkerVerbatimMediaFrameV1StreamingAndH2C(t *testing.T) {
+	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	now := time.Now().UTC()
+
+	t.Run("warm_pool_verbatim_mediaframe_v1_zero_copy", func(t *testing.T) {
+		var helperOut bytes.Buffer
+		fw := mediaframe.NewWriter(&helperOut)
+		_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, StreamEpoch: 7, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT-BOX"))
+		_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR, StreamEpoch: 7, SegIndex: 2, PartIndex: 0, StartUS: 8_000_000, DurationUS: 500_000}, []byte("PART-0"))
+		_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo, StreamEpoch: 7, SegIndex: 2, PartIndex: 1, StartUS: 8_500_000, DurationUS: 500_000}, []byte("PART-1"))
+		_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeSegDone, Flags: mediaframe.FlagVideo, StreamEpoch: 7, SegIndex: 2, PartIndex: mediaframe.NoPart}, nil)
+		_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR, StreamEpoch: 7, SegIndex: 3, PartIndex: 0, StartUS: 12_000_000, DurationUS: 500_000}, []byte("PART-SEG3-BEYOND-WINDOW"))
+		_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagFinalPart, StreamEpoch: 7, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
+
+		wp := newFakeWorkerWarmPoolExecutor(t, helperOut.Bytes(), ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware})
+		srv := NewWorkerServer(testConfig(2), auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, wp, testLogger())
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		job := workerwire.WindowJobHeader{
+			JobID:          "job-verbatim-mf",
+			Mode:           modeWindowCMAF,
+			InputMode:      inputModeRangeURL,
+			SourceRangeURL: "http://edge/media/v1/assets/1/direct",
+			StartSegment:   2,
+			WindowSegments: 1,
+			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				VideoStreamIndex: 0,
+				AudioStreamIndex: -1,
+				VideoCodec:       "h264",
+				GridDurationMS:   4000,
+				ChunkDurationMS:  500,
+			},
+		}
+		req := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", job, nil, now)
+		req.Header.Set("Accept", mediaframe.ContentType)
+
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST verbatim mediaframe: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("status=%d body=%s", resp.StatusCode, string(body))
+		}
+		if ct := resp.Header.Get("Content-Type"); ct != mediaframe.ContentType {
+			t.Fatalf("Content-Type = %q, want %q", ct, mediaframe.ContentType)
+		}
+
+		// Decode directly with mediaframe.NewReader (proving zero workerwire wrapper!).
+		mr := mediaframe.NewReader(resp.Body)
+		var frames []mediaframe.Frame
+		for {
+			f, rerr := mr.ReadFrame()
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				t.Fatalf("mediaframe.ReadFrame: %v", rerr)
+			}
+			frames = append(frames, f)
+		}
+		if len(frames) != 5 {
+			t.Fatalf("got %d mediaframe frames, want 5 (TypeInit, TypePart*2, TypeSegDone, TypeEOS): %+v", len(frames), frames)
+		}
+		if frames[0].Header.Type != mediaframe.TypeInit || string(frames[0].Payload) != "INIT-BOX" {
+			t.Fatalf("frame[0] = %+v %q", frames[0].Header, frames[0].Payload)
+		}
+		if frames[1].Header.Type != mediaframe.TypePart || frames[1].Header.SegIndex != 2 || frames[1].Header.PartIndex != 0 || !frames[1].Header.IsIDR() || frames[1].Header.DurationUS != 500_000 || string(frames[1].Payload) != "PART-0" {
+			t.Fatalf("frame[1] = %+v %q", frames[1].Header, frames[1].Payload)
+		}
+		if frames[2].Header.Type != mediaframe.TypePart || frames[2].Header.SegIndex != 2 || frames[2].Header.PartIndex != 1 || frames[2].Header.IsFinalPart() || string(frames[2].Payload) != "PART-1" {
+			t.Fatalf("frame[2] = %+v %q", frames[2].Header, frames[2].Payload)
+		}
+		if frames[3].Header.Type != mediaframe.TypeSegDone || frames[3].Header.SegIndex != 2 || len(frames[3].Payload) != 0 {
+			t.Fatalf("frame[3] = %+v len=%d", frames[3].Header, len(frames[3].Payload))
+		}
+		if frames[4].Header.Type != mediaframe.TypeEOS {
+			t.Fatalf("frame[4] = %+v, want TypeEOS", frames[4].Header)
+		}
+	})
+
+	t.Run("mid_stream_error_emits_TypeError_in_mediaframe_mode", func(t *testing.T) {
+		exec := &mockStreamExecutor{
+			fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+				if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("INIT")}); err != nil {
+					return err
+				}
+				return errors.New("vaapi surface lost mid-window")
+			},
+		}
+		srv := NewWorkerServer(testConfig(2), auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, exec, testLogger())
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		job := workerwire.WindowJobHeader{
+			JobID:          "job-mf-err",
+			Mode:           modeWindowCMAF,
+			InputMode:      inputModeRangeURL,
+			SourceRangeURL: "http://edge/media/v1/assets/1/direct",
+			StartSegment:   0,
+			WindowSegments: 1,
+			WindowSpec:     &ffmpeg.WindowTranscodeSpec{VideoStreamIndex: 0, AudioStreamIndex: -1, VideoCodec: "h264"},
+		}
+		req := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", job, nil, now)
+		req.Header.Set("Accept", mediaframe.ContentType)
+
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST error test: %v", err)
+		}
+		defer resp.Body.Close()
+
+		mr := mediaframe.NewReader(resp.Body)
+		f0, err := mr.ReadFrame()
+		if err != nil || f0.Header.Type != mediaframe.TypeInit {
+			t.Fatalf("f0 = (%+v, %v), want TypeInit", f0.Header, err)
+		}
+		f1, err := mr.ReadFrame()
+		if err != nil || f1.Header.Type != mediaframe.TypeError {
+			t.Fatalf("f1 = (%+v, %v), want TypeError", f1.Header, err)
+		}
+		ep, err := mediaframe.DecodeErrorPayload(f1.Payload)
+		if err != nil || !strings.Contains(ep.Message, "vaapi surface lost mid-window") {
+			t.Fatalf("TypeError payload = (%+v, %v)", ep, err)
+		}
+	})
+
+	t.Run("h2c_full_duplex_demux_stream_verbatim_mediaframe", func(t *testing.T) {
+		const totalBodySize = 1 << 20
+		expectedBody := bytes.Repeat([]byte("H2C-DUPLEX-FRAME"), totalBodySize/16)
+
+		var gotProtoMajor int
+		exec := &mockStreamExecutor{
+			fn: func(_ context.Context, _ workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error {
+				head := make([]byte, 32<<10)
+				if _, err := io.ReadFull(input, head); err != nil {
+					return err
+				}
+				if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("INIT-H2C")}); err != nil {
+					return err
+				}
+				rest, err := io.ReadAll(input)
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(append(head, rest...), expectedBody) {
+					return errors.New("h2c demux_stream body mismatch")
+				}
+				f0, _ := mediaframe.EncodeFrameBytes(mediaframe.Header{
+					Type:       mediaframe.TypePart,
+					Flags:      mediaframe.FlagVideo | mediaframe.FlagIDR,
+					SegIndex:   0,
+					PartIndex:  0,
+					DurationUS: 500_000,
+				}, []byte("H2C-PART-0"))
+				if err := emit(workerwire.SegmentFrame{Index: 0, Flags: workerwire.FlagPartialChunk | workerwire.FlagMediaFrame, Data: f0}); err != nil {
+					return err
+				}
+				return emit(workerwire.SegmentFrame{Index: 0})
+			},
+		}
+		srv := NewWorkerServer(testConfig(2), auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, exec, testLogger())
+		wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotProtoMajor = r.ProtoMajor
+			srv.Handler().ServeHTTP(w, r)
+		})
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		httpSrv := newWorkerHTTPServer(ln.Addr().String(), wrapped)
+		go func() { _ = httpSrv.Serve(ln) }()
+		defer func() { _ = httpSrv.Close() }()
+
+		clientProtos := new(http.Protocols)
+		clientProtos.SetUnencryptedHTTP2(true)
+		h2cClient := &http.Client{
+			Transport: &http.Transport{Protocols: clientProtos},
+		}
+		defer h2cClient.CloseIdleConnections()
+
+		job := workerwire.WindowJobHeader{
+			JobID:            "job-h2c-duplex",
+			Mode:             modeWindowCMAF,
+			InputMode:        inputModeDemuxStream,
+			DemuxInputFormat: "mp4",
+			StartSegment:     0,
+			WindowSegments:   1,
+			WindowSpec:       &ffmpeg.WindowTranscodeSpec{VideoStreamIndex: 0, AudioStreamIndex: -1, VideoCodec: "h264"},
+		}
+		specRaw, err := json.Marshal(job)
+		if err != nil {
+			t.Fatalf("marshal job: %v", err)
+		}
+		pr, pw := io.Pipe()
+		writeErrCh := make(chan error, 1)
+		go func() {
+			_, werr := pw.Write(expectedBody)
+			_ = pw.Close()
+			writeErrCh <- werr
+		}()
+		req, err := http.NewRequest(http.MethodPost, "http://"+ln.Addr().String()+"/worker/v1/transcode/window", pr)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Accept", mediaframe.ContentType)
+		req.Header.Set(HeaderJobSpec, string(specRaw))
+		if err := auth.SignRequest(req, "edge-1", JobSpecHash(string(specRaw)), now); err != nil {
+			t.Fatalf("SignRequest: %v", err)
+		}
+
+		resp, err := h2cClient.Do(req)
+		if err != nil {
+			t.Fatalf("h2c POST: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK || resp.ProtoMajor != 2 || gotProtoMajor != 2 {
+			t.Fatalf("h2c response status=%d resp.ProtoMajor=%d srv.ProtoMajor=%d", resp.StatusCode, resp.ProtoMajor, gotProtoMajor)
+		}
+		if ct := resp.Header.Get("Content-Type"); ct != mediaframe.ContentType {
+			t.Fatalf("h2c Content-Type = %q, want %q", ct, mediaframe.ContentType)
+		}
+
+		mr := mediaframe.NewReader(resp.Body)
+		var types []mediaframe.FrameType
+		for {
+			f, rerr := mr.ReadFrame()
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				t.Fatalf("h2c ReadFrame: %v", rerr)
+			}
+			types = append(types, f.Header.Type)
+		}
+		if werr := <-writeErrCh; werr != nil {
+			t.Fatalf("h2c body write err: %v", werr)
+		}
+		wantTypes := []mediaframe.FrameType{mediaframe.TypeInit, mediaframe.TypePart, mediaframe.TypeSegDone, mediaframe.TypeEOS}
+		if len(types) != len(wantTypes) {
+			t.Fatalf("h2c frame types = %v, want %v", types, wantTypes)
+		}
+		for i := range wantTypes {
+			if types[i] != wantTypes[i] {
+				t.Fatalf("h2c frame[%d] = %v, want %v", i, types[i], wantTypes[i])
+			}
+		}
+	})
 }
 

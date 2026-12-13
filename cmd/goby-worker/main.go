@@ -121,18 +121,7 @@ func main() {
 	}
 
 	workerSrv := NewWorkerServer(cfg, auth, hw, executor, logger)
-
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
-	protocols.SetUnencryptedHTTP2(true)
-
-	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           workerSrv.Handler(),
-		Protocols:         protocols,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
+	httpSrv := newWorkerHTTPServer(cfg.ListenAddr, workerSrv.Handler())
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -195,6 +184,22 @@ func main() {
 		shutdownCancel()
 		closeWarmPool()
 		logger.Info("goby-worker-next stopped", "worker_id", cfg.WorkerID)
+	}
+}
+
+// newWorkerHTTPServer constructs the worker HTTP server configured for both
+// HTTP/1.1 and unencrypted HTTP/2 (h2c) so demux_stream runs full-duplex
+// without HTTP/1.1 proxy buffering deadlocks.
+func newWorkerHTTPServer(addr string, handler http.Handler) *http.Server {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		Protocols:         protocols,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 }
 

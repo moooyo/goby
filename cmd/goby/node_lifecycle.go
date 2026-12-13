@@ -130,25 +130,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	libAdmin := &pgLibraryAdmin{pool: pools.Foreground, eventBus: eventBus, mediaRoot: cfg.MediaRoot}
 	setupLock := newPGSetupLock(pools)
 
-	helperBin := resolveLocalHelperBin(cfg, ffmpeg.HardwareMatrix{})
-	var localHW *ffmpeg.HardwareMatrix
-	if backend := strings.ToLower(strings.TrimSpace(cfg.HWBackend)); backend != "" && backend != ffmpeg.BackendSoftware {
-		probeCtx, probeCancel := context.WithTimeout(ctx, 30*time.Second)
-		hw := compute.ProbeHardware(probeCtx, helperBin, backend, cfg.HWDevice)
-		probeCancel()
-		localHW = &hw
-		logger.Info("local hardware probe complete",
-			"node_id", cfg.NodeID,
-			"helper_bin", helperBin,
-			"requested_backend", backend,
-			"backend", hw.Backend,
-			"device", hw.DevicePath,
-			"vendor", hw.Vendor,
-			"decode_codecs", len(hw.Decode),
-			"encode_codecs", len(hw.Encode),
-		)
-	}
-
 	var leaseStore cluster.LeaseStore
 	if strings.TrimSpace(cfg.InternalURL) != "" {
 		leaseStore = cluster.NewPGLeaseStore(pools.Foreground)
@@ -164,7 +145,6 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		SegmentS3Prefix:   cfg.S3Prefix,
 		KeyRingStore:      newPGSecurityKeyStore(pools.Foreground),
 		ClusterLeaseStore: leaseStore,
-		LocalHardware:     localHW,
 		IdentityRepo:      identity.NewPGRepository(pools.Foreground),
 		IdentityOpts:      []identity.Option{identity.WithRequireAuthGen(true)},
 		CatalogRepo:       catalog.NewPGRepository(pools.Foreground),

@@ -171,8 +171,13 @@ func (s *Service) serveTranscodedCMAFSegment(
 				profileHash:   p.profile,
 				track:         p.trackKey,
 			}
-			llStream = s.llhls.getOrCreate(sKey, s.now())
-			llStarted, _ = llStream.beginSegment(p.segIndex, true)
+			// Publish live LL-HLS parts ONLY when an LL-HLS client is actively
+			// subscribed to this stream. Normal Chunked CMAF / VOD HLS clients
+			// avoid 2x segcache write amplification; late LL-HLS part requests
+			// slice zero-copy from the cached SegmentBundle ("GP") parent entry.
+			if llStream = s.llhls.getIfActive(sKey, s.now()); llStream != nil {
+				llStarted, _ = llStream.beginSegment(p.segIndex, true)
+			}
 		}
 		partIdx := 0
 		partPutCtx := context.WithoutCancel(ctx)

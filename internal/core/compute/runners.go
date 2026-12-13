@@ -161,15 +161,29 @@ type HelperPoolRunner struct {
 	// lightweight software helper pool (zero GPU/VRAM context, scale-to-zero)
 	// so audio transcodes never occupy GPU video helper slots. Falls back to
 	// Pool when nil or disabled.
-	AudioPool *gpupool.Pool
-	Hardware  ffmpeg.HardwareMatrix
-	Fallback  ProgressiveBackendRunner // optional test-only fallback when helper declines a job
-	PoisonTTL time.Duration            // defaults to 5m
-	Now       func() time.Time
+	AudioPool     *gpupool.Pool
+	Hardware      ffmpeg.HardwareMatrix
+	Fallback      ProgressiveBackendRunner // optional test-only fallback when helper declines a job
+	BatchSegments int                      // short-batch size per dispatch; defaults to DefaultRemoteBatchSegments (4), <0 disables batching
+	PoisonTTL     time.Duration            // defaults to 5m
+	Now           func() time.Time
 
 	jobSeq   atomic.Uint64
 	poisonMu sync.Mutex
 	poison   map[poisonAssetKey]poisonAssetEntry
+}
+
+// BatchSize returns the short-batch segment count produced per local helper
+// dispatch (defaulting to DefaultRemoteBatchSegments = 4; negative disables
+// batching for continuous streaming).
+func (r *HelperPoolRunner) BatchSize() int {
+	if r == nil || r.BatchSegments < 0 {
+		return 0
+	}
+	if r.BatchSegments > 0 {
+		return r.BatchSegments
+	}
+	return DefaultRemoteBatchSegments
 }
 
 func (r *HelperPoolRunner) poolForMode(mode string) *gpupool.Pool {
@@ -185,6 +199,7 @@ func (r *HelperPoolRunner) poolForMode(mode string) *gpupool.Pool {
 var (
 	_ ProgressiveBackendRunner = (*HelperPoolRunner)(nil)
 	_ MediaFrameBackendRunner  = (*HelperPoolRunner)(nil)
+	_ BatchRunner              = (*HelperPoolRunner)(nil)
 	_ ProgressiveBackendRunner = (*RemoteWorkerRunner)(nil)
 	_ MediaFrameBackendRunner  = (*RemoteWorkerRunner)(nil)
 	_ ProgressiveBackendRunner = (*HybridRunner)(nil)
@@ -467,6 +482,12 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 		return fmt.Errorf("%w: goby-gpu-helper does not support requested transcode pipeline", ErrUnsupportedInput)
 	}
 
+	maxSegs := r.BatchSize()
+	if req.MaxBatchSegments > 0 && (maxSegs == 0 || req.MaxBatchSegments < maxSegs) {
+		maxSegs = req.MaxBatchSegments
+	}
+	setActiveBatchSize(ctx, maxSegs)
+
 	for attempt := 0; attempt < 2; attempt++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -481,7 +502,17 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 			cleanupIn   func()
 		)
 		if req.DemuxWindowReader != nil {
-			rc, preRollMS, derr := req.DemuxWindowReader(ctx, payload.StartMS, durMS)
+			demuxWinMS := durMS
+			if demuxWinMS <= 0 && maxSegs > 0 {
+				demuxWinMS = int64(maxSegs) * gridMS
+				if useAudioSchedule {
+					endIdx := min(len(req.SegmentSchedule), startSeg+maxSegs+2)
+					if schedWinMS := req.SegmentSchedule[endIdx-1].EndMS - startMS; schedWinMS > demuxWinMS {
+						demuxWinMS = schedWinMS
+					}
+				}
+			}
+			rc, preRollMS, derr := req.DemuxWindowReader(ctx, payload.StartMS, demuxWinMS)
 			if derr != nil {
 				return fmt.Errorf("compute: open demux window stream: %w", derr)
 			}
@@ -517,7 +548,8 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 		emittedAny := false
 		runErr := targetPool.RunJob(ctx, payload, inputReader, func(outR io.Reader) (bool, error) {
 			return ConsumeMediaFrameStreamParts(outR, MediaFrameConsumeOptions{
-				Chunked: chunked,
+				Chunked:     chunked,
+				MaxSegments: maxSegs,
 			}, func(segIndex int, hdr mediaframe.Header, data []byte, isFinal bool) error {
 				emittedAny = true
 				return emitPart(segIndex, hdr, data, isFinal)
@@ -1017,6 +1049,7 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 		return false, false, fmt.Errorf("compute: build remote worker request: %w", reqErr)
 	}
 	httpReq.Header.Set("Content-Type", contentType)
+	httpReq.Header.Set("Accept", mediaframe.ContentType)
 	httpReq.Header.Set(HeaderJobSpec, string(specJSON))
 	reqid.InjectHTTP(ctx, httpReq.Header)
 
@@ -1092,6 +1125,39 @@ func (r *RemoteWorkerRunner) runCandidateStream(
 			return false, false, fmt.Errorf("compute: remote worker %q returned HTTP %d: %s", worker.WorkerID, resp.StatusCode, msg)
 		}
 		return false, false, fmt.Errorf("compute: remote worker %q returned HTTP %d", worker.WorkerID, resp.StatusCode)
+	}
+
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), mediaframe.ContentType) {
+		var emitErr error
+		_, mfErr := ConsumeMediaFrameStreamParts(resp.Body, MediaFrameConsumeOptions{
+			Chunked:    true,
+			RequireEOS: true,
+		}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
+			emittedAny = true
+			if err := emitPart(segIdx, hdr, data, isFinal); err != nil {
+				emitErr = err
+				return err
+			}
+			return nil
+		})
+		if emitErr != nil {
+			return emittedAny, false, emitErr
+		}
+		if mfErr == nil {
+			return emittedAny, false, nil
+		}
+		if ctx.Err() != nil {
+			return emittedAny, false, ctx.Err()
+		}
+		if isDeterministicInputErrorMessage(mfErr.Error()) {
+			return emittedAny, false, fmt.Errorf("%w: remote worker %q stream error: %v", ErrUnsupportedInput, worker.WorkerID, mfErr)
+		}
+		r.Registry.MarkWorkerUnhealthy(worker.WorkerID, r.unhealthyBackoff())
+		wrapped := fmt.Errorf("compute: remote worker %q mediaframe stream error: %w", worker.WorkerID, mfErr)
+		if !emittedAny {
+			return false, true, remoteUnreachableError{err: wrapped}
+		}
+		return true, false, wrapped
 	}
 
 	for {

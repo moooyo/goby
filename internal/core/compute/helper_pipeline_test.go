@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -555,6 +556,318 @@ func TestHelperPoolRunnerRoutesAudioToDedicatedCPUPool(t *testing.T) {
 	}
 	if got := rFallback.poolForMode(ModeAudioCMAF); got != videoPool {
 		t.Fatalf("poolForMode(audio_cmaf) with disabled AudioPool = %p, want videoPool %p", got, videoPool)
+	}
+}
+
+func TestConsumeMediaFrameStreamTypeSegDoneAndDeduplication(t *testing.T) {
+	type emitted struct {
+		idx   int
+		typ   mediaframe.FrameType
+		data  string
+		final bool
+	}
+
+	t.Run("zero_delay_non_final_parts_finalized_by_TypeSegDone", func(t *testing.T) {
+		build := func() *bytes.Buffer {
+			var buf bytes.Buffer
+			w := mediaframe.NewWriter(&buf)
+			_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT"))
+			_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagIDR | mediaframe.FlagVideo, SegIndex: 5, PartIndex: 0, StartUS: 20_000_000, DurationUS: 500_000}, []byte("S5P0"))
+			_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo, SegIndex: 5, PartIndex: 1, StartUS: 20_500_000, DurationUS: 500_000}, []byte("S5P1"))
+			_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypeSegDone, Flags: mediaframe.FlagVideo, SegIndex: 5, PartIndex: mediaframe.NoPart}, nil)
+			_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagIDR | mediaframe.FlagVideo, SegIndex: 6, PartIndex: 0, StartUS: 24_000_000, DurationUS: 500_000}, []byte("S6P0"))
+			_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypeSegDone, Flags: mediaframe.FlagVideo, SegIndex: 6, PartIndex: mediaframe.NoPart}, nil)
+			_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
+			return &buf
+		}
+
+		// Chunked mode with MaxSegments=1 must emit INIT, S5P0(non-final), S5P1(non-final), TypeSegDone(empty, final), then stop before seg 6.
+		var gotChunked []emitted
+		reached, err := ConsumeMediaFrameStreamParts(build(), MediaFrameConsumeOptions{Chunked: true, MaxSegments: 1}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
+			gotChunked = append(gotChunked, emitted{idx: segIdx, typ: hdr.Type, data: string(data), final: isFinal})
+			return nil
+		})
+		if err != nil || !reached {
+			t.Fatalf("chunked MaxSegments=1: reached=%v err=%v", reached, err)
+		}
+		if len(gotChunked) != 4 ||
+			gotChunked[0].idx != -1 ||
+			gotChunked[1].idx != 5 || gotChunked[1].data != "S5P0" || gotChunked[1].final ||
+			gotChunked[2].idx != 5 || gotChunked[2].data != "S5P1" || gotChunked[2].final ||
+			gotChunked[3].idx != 5 || gotChunked[3].typ != mediaframe.TypeSegDone || gotChunked[3].data != "" || !gotChunked[3].final {
+			t.Fatalf("unexpected chunked TypeSegDone emissions: %+v", gotChunked)
+		}
+
+		// Coalesced mode must flush accumulated parts on TypeSegDone and emit both seg 5 and seg 6 cleanly.
+		var gotCoalesced []emitted
+		reached, err = ConsumeMediaFrameStreamParts(build(), MediaFrameConsumeOptions{Chunked: false}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
+			gotCoalesced = append(gotCoalesced, emitted{idx: segIdx, typ: hdr.Type, data: string(data), final: isFinal})
+			return nil
+		})
+		if err != nil || reached {
+			t.Fatalf("coalesced TypeSegDone: reached=%v err=%v", reached, err)
+		}
+		if len(gotCoalesced) != 3 ||
+			gotCoalesced[1].idx != 5 || gotCoalesced[1].data != "S5P0S5P1" || !gotCoalesced[1].final ||
+			gotCoalesced[2].idx != 6 || gotCoalesced[2].data != "S6P0" || !gotCoalesced[2].final {
+			t.Fatalf("unexpected coalesced TypeSegDone emissions: %+v", gotCoalesced)
+		}
+	})
+
+	t.Run("legacy_FlagFinalPart_plus_TypeSegDone_does_not_double_complete", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := mediaframe.NewWriter(&buf)
+		_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT"))
+		_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagIDR | mediaframe.FlagVideo, SegIndex: 5, PartIndex: 0}, []byte("S5P0"))
+		_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagFinalPart | mediaframe.FlagVideo, SegIndex: 5, PartIndex: 1}, []byte("S5P1"))
+		_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypeSegDone, Flags: mediaframe.FlagVideo, SegIndex: 5, PartIndex: mediaframe.NoPart}, nil)
+		_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagIDR | mediaframe.FlagFinalPart | mediaframe.FlagVideo, SegIndex: 6, PartIndex: 0}, []byte("S6P0"))
+		_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypeSegDone, Flags: mediaframe.FlagVideo, SegIndex: 6, PartIndex: mediaframe.NoPart}, nil)
+		_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
+
+		var got []emitted
+		// MaxSegments=2 proves seg 5 only counted once (otherwise seg 6 would never be read!).
+		reached, err := ConsumeMediaFrameStreamParts(&buf, MediaFrameConsumeOptions{Chunked: true, MaxSegments: 2}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
+			got = append(got, emitted{idx: segIdx, typ: hdr.Type, data: string(data), final: isFinal})
+			return nil
+		})
+		if err != nil || !reached {
+			t.Fatalf("legacy dedup: reached=%v err=%v", reached, err)
+		}
+		if len(got) != 4 ||
+			got[0].idx != -1 ||
+			got[1].idx != 5 || got[1].final ||
+			got[2].idx != 5 || !got[2].final || got[2].data != "S5P1" ||
+			got[3].idx != 6 || !got[3].final || got[3].data != "S6P0" {
+			t.Fatalf("unexpected legacy dedup emissions: %+v", got)
+		}
+	})
+
+	t.Run("defensive_finalization_on_segment_switch_and_EOS_without_TypeSegDone", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := mediaframe.NewWriter(&buf)
+		_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT"))
+		_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagIDR | mediaframe.FlagVideo, SegIndex: 1, PartIndex: 0}, []byte("S1P0"))
+		_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagIDR | mediaframe.FlagVideo, SegIndex: 2, PartIndex: 0}, []byte("S2P0"))
+		_ = w.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
+
+		var got []emitted
+		_, err := ConsumeMediaFrameStreamParts(&buf, MediaFrameConsumeOptions{Chunked: true, RequireEOS: true}, func(segIdx int, hdr mediaframe.Header, data []byte, isFinal bool) error {
+			got = append(got, emitted{idx: segIdx, typ: hdr.Type, data: string(data), final: isFinal})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("defensive finalization err=%v", err)
+		}
+		if len(got) != 5 ||
+			got[1].idx != 1 || got[1].final ||
+			got[2].idx != 1 || got[2].typ != mediaframe.TypeSegDone || !got[2].final ||
+			got[3].idx != 2 || got[3].final ||
+			got[4].idx != 2 || got[4].typ != mediaframe.TypeSegDone || !got[4].final {
+			t.Fatalf("unexpected defensive finalization emissions: %+v", got)
+		}
+
+		// RequireEOS must fail with io.ErrUnexpectedEOF on raw EOF before TypeEOS.
+		var trunc bytes.Buffer
+		tw := mediaframe.NewWriter(&trunc)
+		_ = tw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT"))
+		_, err = ConsumeMediaFrameStreamParts(&trunc, MediaFrameConsumeOptions{Chunked: true, RequireEOS: true}, func(int, mediaframe.Header, []byte, bool) error { return nil })
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("RequireEOS truncated err = %v, want io.ErrUnexpectedEOF", err)
+		}
+	})
+}
+
+func TestHelperPoolRunnerBatchRunnerShortBatchCap(t *testing.T) {
+	// 1. Verify BatchRunner contract and default/custom/disabled batch sizes.
+	var br BatchRunner = &HelperPoolRunner{}
+	if got := br.BatchSize(); got != DefaultRemoteBatchSegments {
+		t.Fatalf("default BatchSize() = %d, want %d", got, DefaultRemoteBatchSegments)
+	}
+	if got := (&HelperPoolRunner{BatchSegments: 2}).BatchSize(); got != 2 {
+		t.Fatalf("custom BatchSize() = %d, want 2", got)
+	}
+	if got := (&HelperPoolRunner{BatchSegments: -1}).BatchSize(); got != 0 {
+		t.Fatalf("disabled BatchSize() = %d, want 0", got)
+	}
+
+	// 2. Verify HelperPoolRunner stops cleanly after BatchSize() segments on an 8-segment helper stream.
+	streamBytes := buildSyntheticCMAFStream(t, false, 0, 8, 4000)
+	runner := newFakeHelperPoolRunner(t, streamBytes)
+	runner.BatchSegments = 2
+
+	req := SegmentRequest{
+		SessionID:      1,
+		AssetID:        77,
+		MediaRevision:  1,
+		ProfileHash:    "720p-h264",
+		Track:          "video",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			Input:            "/tmp/fake-short-batch.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: 1,
+			VideoCodec:       "h264",
+			AudioCodec:       "aac",
+		},
+	}
+
+	var emittedSegs []int
+	if err := runner.RunStreamFrames(context.Background(), req, func(segIdx int, _ mediaframe.Header, _ []byte, isFinal bool) error {
+		if segIdx >= 0 && isFinal {
+			emittedSegs = append(emittedSegs, segIdx)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("RunStreamFrames(BatchSegments=2): %v", err)
+	}
+	if len(emittedSegs) != 2 || emittedSegs[0] != 0 || emittedSegs[1] != 1 {
+		t.Fatalf("short-batch emitted segments = %v, want [0 1]", emittedSegs)
+	}
+
+	// 3. Verify req.MaxBatchSegments clamps below BatchSize().
+	req.MaxBatchSegments = 1
+	emittedSegs = nil
+	if err := runner.RunStreamFrames(context.Background(), req, func(segIdx int, _ mediaframe.Header, _ []byte, isFinal bool) error {
+		if segIdx >= 0 && isFinal {
+			emittedSegs = append(emittedSegs, segIdx)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("RunStreamFrames(MaxBatchSegments=1): %v", err)
+	}
+	if len(emittedSegs) != 1 || emittedSegs[0] != 0 {
+		t.Fatalf("clamped emitted segments = %v, want [0]", emittedSegs)
+	}
+}
+
+func TestRemoteWorkerVerbatimMediaFrameV1TransportAndTypeSegDone(t *testing.T) {
+	auth, err := workerwire.NewAuthenticator([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, time.Minute)
+
+	p0 := []byte("moof0-mdat0-idr-v1")
+	p1 := []byte("moof1-mdat1-steady-v1")
+	var (
+		mode       atomic.Int32 // 0 = ok (TypeInit->TypePart*2->TypeSegDone->TypeEOS), 1 = TypeError bad_input, 2 = truncated without TypeEOS
+		sawAccept  atomic.Value
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAccept.Store(r.Header.Get("Accept"))
+		w.Header().Set("Content-Type", mediaframe.ContentType)
+		w.WriteHeader(http.StatusOK)
+		fw := mediaframe.NewWriter(w)
+		switch mode.Load() {
+		case 0:
+			_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT-V1"))
+			_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR, SegIndex: 4, PartIndex: 0, StartUS: 16_000_000, DurationUS: 500_000}, p0)
+			_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo, SegIndex: 4, PartIndex: 1, StartUS: 16_500_000, DurationUS: 500_000}, p1)
+			_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeSegDone, Flags: mediaframe.FlagVideo, SegIndex: 4, PartIndex: mediaframe.NoPart}, nil)
+			_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeEOS, Flags: mediaframe.FlagFinalPart, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, nil)
+		case 1:
+			_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT-V1"))
+			_ = fw.WriteError(0, mediaframe.ErrorPayload{Code: "bad_input", Message: "moov atom not found"})
+		case 2:
+			_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypeInit, Flags: mediaframe.FlagVideo, SegIndex: mediaframe.NoSegment, PartIndex: mediaframe.NoPart}, []byte("INIT-V1"))
+			_ = fw.WriteFrame(mediaframe.Header{Type: mediaframe.TypePart, Flags: mediaframe.FlagVideo | mediaframe.FlagIDR, SegIndex: 4, PartIndex: 0}, p0)
+			// Deliberately omit TypeEOS to simulate worker crash mid-stream.
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	if err := reg.Heartbeat(ctx, WorkerRecord{
+		WorkerID:     "w-mf-v1",
+		AdvertiseURL: srv.URL,
+		Capabilities: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		EncodeSlots:  2,
+		FreeSlots:    2,
+	}); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+
+	cache, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := &RemoteWorkerRunner{
+		Registry:         reg,
+		Auth:             auth,
+		Client:           srv.Client(),
+		BatchSegments:    1,
+		UnhealthyBackoff: time.Minute,
+	}
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{MaxPoolSlots: 2})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	req := SegmentRequest{
+		SessionID:      1,
+		AssetID:        911,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "video",
+		SegmentIndex:   4,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+		SourceRangeURL: "http://internal/direct",
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			Input:        "http://internal/direct",
+			VideoCodec:   "h264",
+			TargetWidth:  1920,
+			TargetHeight: 1080,
+		},
+	}
+
+	// 1. Cold StreamSegmentFrames over verbatim mediaframe.v1 + TypeSegDone builds a valid SegmentBundle with zero empty parts.
+	var coldParts []mediaframe.Frame
+	fromCache, _, err := sched.StreamSegmentFrames(ctx, req, func(hdr mediaframe.Header, payload []byte) error {
+		coldParts = append(coldParts, mediaframe.Frame{Header: hdr, Payload: append([]byte(nil), payload...)})
+		return nil
+	})
+	if err != nil || fromCache || len(coldParts) != 2 {
+		t.Fatalf("cold StreamSegmentFrames = (fromCache:%v parts:%d err:%v)", fromCache, len(coldParts), err)
+	}
+	if gotAccept, _ := sawAccept.Load().(string); gotAccept != mediaframe.ContentType {
+		t.Fatalf("Accept header = %q, want %q", gotAccept, mediaframe.ContentType)
+	}
+	if !bytes.Equal(coldParts[0].Payload, p0) || !bytes.Equal(coldParts[1].Payload, p1) {
+		t.Fatalf("cold payloads mismatch: %q, %q", coldParts[0].Payload, coldParts[1].Payload)
+	}
+
+	cachedRaw, err := cache.Get(ctx, req.CacheKey(4))
+	if err != nil || !mediaframe.IsBundle(cachedRaw) {
+		t.Fatalf("expected SegmentBundle in segcache after TypeSegDone, err=%v isBundle=%v", err, mediaframe.IsBundle(cachedRaw))
+	}
+	partsMeta, rawPay, ok := mediaframe.DecodeBundle(cachedRaw)
+	if !ok || len(partsMeta) != 2 || !partsMeta[1].IsFinalPart() || !bytes.Equal(rawPay, append(append([]byte(nil), p0...), p1...)) {
+		t.Fatalf("unexpected decoded SegmentBundle: ok=%v parts=%+v pay=%q", ok, partsMeta, rawPay)
+	}
+
+	// 2. TypeError with deterministic bad_input returns ErrUnsupportedInput without blacklisting worker.
+	mode.Store(1)
+	err = runner.RunStreamFrames(ctx, req, func(int, mediaframe.Header, []byte, bool) error { return nil })
+	if !errors.Is(err, ErrUnsupportedInput) {
+		t.Fatalf("TypeError bad_input err = %v, want ErrUnsupportedInput", err)
+	}
+	if cands, cerr := reg.SelectCandidates(ctx, CapabilityRequirement{}); cerr != nil || len(cands) != 1 {
+		t.Fatalf("healthy worker blacklisted on bad_input TypeError: cands=%+v err=%v", cands, cerr)
+	}
+
+	// 3. Truncated verbatim mediaframe.v1 stream without TypeEOS returns io.ErrUnexpectedEOF and marks worker unhealthy.
+	mode.Store(2)
+	err = runner.RunStreamFrames(ctx, req, func(int, mediaframe.Header, []byte, bool) error { return nil })
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated mediaframe.v1 err = %v, want io.ErrUnexpectedEOF", err)
+	}
+	if cands, cerr := reg.SelectCandidates(ctx, CapabilityRequirement{}); cerr == nil && len(cands) > 0 {
+		t.Fatalf("expected truncated worker to be marked unhealthy, still got %+v", cands)
 	}
 }
 

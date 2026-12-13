@@ -212,17 +212,12 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		}
 
 		hasHdr := segIdx >= 0 && hdr.Type == mediaframe.TypePart
-		var chunkCopy []byte
-		if len(chunk) > 0 {
-			chunkCopy = make([]byte, len(chunk))
-			copy(chunkCopy, chunk)
-		}
 
 		if !isFinal {
-			if len(chunkCopy) > 0 {
+			if len(chunk) > 0 {
 				seg.mu.Lock()
-				seg.parts = append(seg.parts, inFlightPart{hdr: hdr, hasHdr: hasHdr, data: chunkCopy})
-				seg.totalSize += len(chunkCopy)
+				seg.parts = append(seg.parts, inFlightPart{hdr: hdr, hasHdr: hasHdr, data: chunk})
+				seg.totalSize += len(chunk)
 				close(seg.notify)
 				seg.notify = make(chan struct{})
 				seg.mu.Unlock()
@@ -236,9 +231,9 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		// verify the stream was not canceled/preempted, commit ONCE to segcache,
 		// then mark complete and wake all progressive subscribers.
 		seg.mu.Lock()
-		if len(chunkCopy) > 0 {
-			seg.parts = append(seg.parts, inFlightPart{hdr: hdr, hasHdr: hasHdr, data: chunkCopy})
-			seg.totalSize += len(chunkCopy)
+		if len(chunk) > 0 {
+			seg.parts = append(seg.parts, inFlightPart{hdr: hdr, hasHdr: hasHdr, data: chunk})
+			seg.totalSize += len(chunk)
 		}
 		var completeBytes []byte
 		allHaveHdr := segIdx >= 0 && len(seg.parts) > 0

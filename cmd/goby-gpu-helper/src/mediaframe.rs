@@ -91,19 +91,11 @@ pub struct MediaFrameConfig {
     pub track_flags: u8, // FLAG_VIDEO or FLAG_AUDIO
 }
 
-struct PendingPart {
-    seg_index: u32,
-    part_index: u16,
-    start_us: i64,
-    duration_us: u32,
-    is_idr: bool,
-    payload: Vec<u8>,
-}
-
 /// Captures raw fMP4 boxes produced by libavformat inside `file_avio_write`,
 /// applies canonical seek-anchor tfdt rebasing and monotonic mfhd sequencing
 /// in-place, and emits structured 32-byte `mediaframe.v1` frames (`INIT`,
-/// `PART`, `SEG_DONE`, `EOS`) so Go never has to re-parse fMP4 boxes.
+/// `PART`, `SEG_DONE`, `EOS`) immediately without 1-chunk buffering so Go
+/// receives the first chunk as soon as it finishes encoding.
 pub struct MediaFrameMuxSink {
     cfg: MediaFrameConfig,
     buf: Vec<u8>,
@@ -120,7 +112,6 @@ pub struct MediaFrameMuxSink {
     current_seg_start_us: i64,
     current_seg_dur_us: u64,
     next_part_index: u16,
-    pending_part: Option<PendingPart>,
     finished: bool,
 }
 
@@ -150,7 +141,6 @@ impl MediaFrameMuxSink {
             current_seg_start_us: 0,
             current_seg_dur_us: 0,
             next_part_index: 0,
-            pending_part: None,
             finished: false,
         }
     }
@@ -177,17 +167,16 @@ impl MediaFrameMuxSink {
         self.drain_boxes(out)
     }
 
-    /// Flushes any final pending PART (stamped with FLAG_FINAL_PART), emits
-    /// SEG_DONE, and emits terminal EOS.
+    /// Flushes any trailing boxes, emits `TYPE_SEG_DONE` for the last active
+    /// segment (if any), and emits terminal `TYPE_EOS`.
     pub fn finish<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
         if self.finished {
             return Ok(());
         }
         self.finished = true;
         self.drain_boxes(out)?;
-        if let Some(last) = self.pending_part.take() {
-            self.write_part(out, &last, true)?;
-            self.write_seg_done(out, last.seg_index)?;
+        if let Some(last_seg) = self.current_seg.take() {
+            self.write_seg_done(out, last_seg)?;
         }
         let eos = Header {
             frame_type: TYPE_EOS,
@@ -294,16 +283,10 @@ impl MediaFrameMuxSink {
 
                         let seg_index = self.resolve_seg_index(start_us);
 
-                        // Flush previous pending PART: if segment advanced, mark FINAL_PART + SEG_DONE.
-                        if let Some(prev) = self.pending_part.take() {
-                            let seg_changed = seg_index != prev.seg_index;
-                            self.write_part(out, &prev, seg_changed)?;
-                            if seg_changed {
-                                self.write_seg_done(out, prev.seg_index)?;
-                            }
-                        }
-
                         if self.current_seg != Some(seg_index) {
+                            if let Some(prev_seg) = self.current_seg {
+                                self.write_seg_done(out, prev_seg)?;
+                            }
                             self.current_seg = Some(seg_index);
                             self.current_seg_start_us = start_us;
                             self.current_seg_dur_us = 0;
@@ -326,18 +309,16 @@ impl MediaFrameMuxSink {
                         };
                         let _ = patch_moof_in_place(&mut moof, seq, self.rebase_delta_ticks);
 
-                        let mut payload = Vec::with_capacity(moof.len() + box_bytes.len());
-                        payload.extend_from_slice(&moof);
-                        payload.extend_from_slice(&box_bytes);
-
-                        self.pending_part = Some(PendingPart {
+                        self.write_part(
+                            out,
                             seg_index,
                             part_index,
                             start_us,
-                            duration_us: meta.duration_us,
-                            is_idr: meta.is_idr,
-                            payload,
-                        });
+                            meta.duration_us,
+                            meta.is_idr,
+                            &moof,
+                            &box_bytes,
+                        )?;
                     }
                 }
                 _ => {
@@ -351,26 +332,35 @@ impl MediaFrameMuxSink {
         Ok(())
     }
 
-    fn write_part<W: Write>(&self, out: &mut W, part: &PendingPart, is_final: bool) -> io::Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn write_part<W: Write>(
+        &self,
+        out: &mut W,
+        seg_index: u32,
+        part_index: u16,
+        start_us: i64,
+        duration_us: u32,
+        is_idr: bool,
+        moof: &[u8],
+        mdat: &[u8],
+    ) -> io::Result<()> {
         let mut flags = self.cfg.track_flags;
-        if part.is_idr {
+        if is_idr {
             flags |= FLAG_IDR;
-        }
-        if is_final {
-            flags |= FLAG_FINAL_PART;
         }
         let hdr = Header {
             frame_type: TYPE_PART,
             flags,
             stream_epoch: self.cfg.stream_epoch,
-            seg_index: part.seg_index,
-            part_index: part.part_index,
-            start_us: part.start_us,
-            duration_us: part.duration_us,
-            payload_len: part.payload.len() as u32,
+            seg_index,
+            part_index,
+            start_us,
+            duration_us,
+            payload_len: (moof.len() + mdat.len()) as u32,
         };
         out.write_all(&hdr.encode())?;
-        out.write_all(&part.payload)
+        out.write_all(moof)?;
+        out.write_all(mdat)
     }
 
     fn write_seg_done<W: Write>(&self, out: &mut W, seg_index: u32) -> io::Result<()> {
@@ -746,31 +736,86 @@ mod tests {
             schedule: Vec::new(),
             track_flags: FLAG_VIDEO,
         });
+
+        let parse_frames = |wire: &[u8]| -> Vec<Header> {
+            let mut off = 0usize;
+            let mut frames = Vec::new();
+            while off < wire.len() {
+                let hdr = &wire[off..off + HEADER_SIZE];
+                assert_eq!(&hdr[0..2], b"GF");
+                assert_eq!(hdr[2] >> 4, VERSION_1);
+                let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+                frames.push(Header {
+                    frame_type: hdr[2] & 0x0F,
+                    flags: hdr[3],
+                    stream_epoch: u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]),
+                    seg_index: u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]),
+                    part_index: u16::from_be_bytes([hdr[12], hdr[13]]),
+                    start_us: i64::from_be_bytes([
+                        hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+                    ]),
+                    duration_us: u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]),
+                    payload_len: plen,
+                });
+                off += HEADER_SIZE + plen as usize;
+            }
+            assert_eq!(off, wire.len());
+            frames
+        };
+
+        // Pushing only ftyp+moov+moof0+mdat0 must emit TYPE_INIT and TYPE_PART immediately
+        // without waiting for a 2nd fragment or finish() (zero 1-chunk TTFS delay).
         let mut wire = Vec::new();
-        for chunk in [&ftyp, &moov, &moof0, &mdat0, &moof1, &mdat1, &moof2, &mdat2] {
+        for chunk in [&ftyp, &moov, &moof0, &mdat0] {
             sink.push_bytes(chunk, &mut wire).unwrap();
         }
-        sink.finish(&mut wire).unwrap();
-
-        // Parse emitted frames back and verify sequence:
-        // INIT -> PART(seg0,p0,IDR) -> PART(seg0,p1,FINAL) -> SEG_DONE(seg0) -> PART(seg1,p0,IDR|FINAL) -> SEG_DONE(seg1) -> EOS
-        let mut off = 0usize;
-        let mut types = Vec::new();
-        let mut flags_list = Vec::new();
-        let mut segs = Vec::new();
-        while off < wire.len() {
-            let hdr = &wire[off..off + HEADER_SIZE];
-            assert_eq!(&hdr[0..2], b"GF");
-            assert_eq!(hdr[2] >> 4, VERSION_1);
-            types.push(hdr[2] & 0x0F);
-            flags_list.push(hdr[3]);
-            segs.push(u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]));
-            let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
-            off += HEADER_SIZE + plen;
-        }
-        assert_eq!(off, wire.len());
+        let immediate = parse_frames(&wire);
         assert_eq!(
-            types,
+            immediate.iter().map(|f| f.frame_type).collect::<Vec<_>>(),
+            vec![TYPE_INIT, TYPE_PART]
+        );
+        assert_eq!(immediate[1].seg_index, 0);
+        assert_eq!(immediate[1].part_index, 0);
+        assert_eq!(immediate[1].start_us, 0);
+        assert_eq!(immediate[1].duration_us, 250_000);
+        assert_ne!(immediate[1].flags & FLAG_IDR, 0);
+        assert_eq!(immediate[1].flags & FLAG_FINAL_PART, 0);
+
+        // Push 2nd fragment in seg 0 -> emitted immediately without SEG_DONE.
+        for chunk in [&moof1, &mdat1] {
+            sink.push_bytes(chunk, &mut wire).unwrap();
+        }
+        let after_second = parse_frames(&wire);
+        assert_eq!(
+            after_second.iter().map(|f| f.frame_type).collect::<Vec<_>>(),
+            vec![TYPE_INIT, TYPE_PART, TYPE_PART]
+        );
+        assert_eq!(after_second[2].seg_index, 0);
+        assert_eq!(after_second[2].part_index, 1);
+        assert_eq!(after_second[2].flags & (FLAG_IDR | FLAG_FINAL_PART), 0);
+
+        // Push 1st fragment in seg 1 -> emits SEG_DONE(seg 0) immediately before PART(seg 1, p0).
+        for chunk in [&moof2, &mdat2] {
+            sink.push_bytes(chunk, &mut wire).unwrap();
+        }
+        let after_seg1 = parse_frames(&wire);
+        assert_eq!(
+            after_seg1.iter().map(|f| f.frame_type).collect::<Vec<_>>(),
+            vec![TYPE_INIT, TYPE_PART, TYPE_PART, TYPE_SEG_DONE, TYPE_PART]
+        );
+        assert_eq!(after_seg1[3].seg_index, 0);
+        assert_eq!(after_seg1[3].start_us, 0);
+        assert_eq!(after_seg1[3].duration_us, 750_000);
+        assert_eq!(after_seg1[4].seg_index, 1);
+        assert_eq!(after_seg1[4].part_index, 0);
+        assert_ne!(after_seg1[4].flags & FLAG_IDR, 0);
+        assert_eq!(after_seg1[4].flags & FLAG_FINAL_PART, 0);
+
+        // finish() emits SEG_DONE(seg 1) followed by terminal EOS.
+        sink.finish(&mut wire).unwrap();
+        let all = parse_frames(&wire);
+        assert_eq!(
+            all.iter().map(|f| f.frame_type).collect::<Vec<_>>(),
             vec![
                 TYPE_INIT,
                 TYPE_PART,
@@ -781,11 +826,12 @@ mod tests {
                 TYPE_EOS,
             ]
         );
-        assert_eq!(segs, vec![NO_SEGMENT, 0, 0, 0, 1, 1, NO_SEGMENT]);
-        assert_ne!(flags_list[1] & FLAG_IDR, 0);
-        assert_eq!(flags_list[1] & FLAG_FINAL_PART, 0);
-        assert_ne!(flags_list[2] & FLAG_FINAL_PART, 0);
-        assert_ne!(flags_list[4] & (FLAG_IDR | FLAG_FINAL_PART), 0);
+        assert_eq!(
+            all.iter().map(|f| f.seg_index).collect::<Vec<_>>(),
+            vec![NO_SEGMENT, 0, 0, 0, 1, 1, NO_SEGMENT]
+        );
+        assert_eq!(all[5].start_us, 4_000_000);
+        assert_eq!(all[5].duration_us, 500_000);
     }
 
     #[test]
@@ -892,19 +938,25 @@ mod tests {
         let mut off = 0usize;
         let mut part_segs = Vec::new();
         let mut part_flags = Vec::new();
+        let mut done_segs = Vec::new();
         while off < wire.len() {
             let hdr = &wire[off..off + HEADER_SIZE];
             let ftype = hdr[2] & 0x0F;
+            let seg = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
             let plen = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
             if ftype == TYPE_PART {
-                part_segs.push(u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]));
+                part_segs.push(seg);
                 part_flags.push(hdr[3]);
+            } else if ftype == TYPE_SEG_DONE {
+                done_segs.push(seg);
             }
             off += HEADER_SIZE + plen;
         }
         assert_eq!(part_segs, vec![10, 11, 12]);
+        assert_eq!(done_segs, vec![10, 11, 12]);
         for fl in part_flags {
-            assert_ne!(fl & (FLAG_AUDIO | FLAG_FINAL_PART), 0);
+            assert_ne!(fl & FLAG_AUDIO, 0);
+            assert_eq!(fl & FLAG_FINAL_PART, 0);
         }
     }
 

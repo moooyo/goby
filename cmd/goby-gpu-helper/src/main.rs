@@ -32,9 +32,10 @@ use crate::wire::{
 const CONTROL_FD: RawFd = 3;
 
 /// Default idle TTL (seconds) before the single worker thread evicts pinned
-/// VRAM caches (`cached_stream`, `cached_vgraph`, `cached_dec_hw_frames`) while
-/// keeping the lightweight `AVHWDeviceContext` warm. Overridable via
-/// `GOBY_HELPER_IDLE_VRAM_TTL_SECS` (0 disables idle eviction).
+/// VRAM and session caches (`cached_stream`, `cached_audio_session`,
+/// `cached_vgraph`, `cached_dec_hw_frames`) while keeping the lightweight
+/// `AVHWDeviceContext` warm. Overridable via `GOBY_HELPER_IDLE_VRAM_TTL_SECS`
+/// (0 disables idle eviction).
 const DEFAULT_IDLE_VRAM_TTL_SECS: u64 = 60;
 
 fn resolve_idle_vram_ttl() -> Duration {
@@ -429,7 +430,7 @@ fn execute_job(
                 };
                 let jid = job.job_id.clone();
                 let r = match job.mode.as_str() {
-                    "audio_cmaf" => audio::run_audio_cmaf(&job, in_file, out_file, cancel),
+                    "audio_cmaf" => audio::run_audio_cmaf(&job, hw, in_file, out_file, cancel),
                     "window_cmaf" | "progressive" => {
                         video::run_window_cmaf(&job, hw, in_file, out_file, cancel)
                     }
@@ -697,6 +698,7 @@ fn worker_main(
         let job_id = pending.id;
         let stream_key = pending.stream_key.clone();
         execute_job(pending, &hw, &ctrl_writer);
+        hw.evict_expired_audio_session(idle_vram_ttl);
         dispatcher.finish_job(job_id, &stream_key);
     }
     drop(hw);

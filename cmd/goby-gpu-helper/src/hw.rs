@@ -1,9 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr;
+use std::time::Duration;
 
 use crate::av::{av_err_string, av_nopts, ffi, to_cstring, AvBufferRef, AvFilterGraph};
-use crate::session::{CachedStreamSession, StreamSessionKey};
+use crate::session::{AudioSessionKey, CachedAudioSession, CachedStreamSession, StreamSessionKey};
 use crate::wire::HelloPayload;
 
 pub struct CachedDecHwFrames {
@@ -110,11 +111,12 @@ impl CachedVideoGraph {
 /// Fault Domain`, zero `Send`/`Sync` sharing); `RefCell` permits safe
 /// synchronous borrowing inside libavcodec's `hw_get_format` callback.
 ///
-/// Drop order matters: `cached_stream`, `cached_vgraph`, and `cached_dec_hw_frames`
-/// hold libav references into `hw_device_ctx` / `vulkan_ctx` and therefore MUST be
-/// declared before the device contexts.
+/// Drop order matters: `cached_stream`, `cached_audio_session`, `cached_vgraph`,
+/// and `cached_dec_hw_frames` hold libav references into `hw_device_ctx` /
+/// `vulkan_ctx` and therefore MUST be declared before the device contexts.
 pub struct PersistentHwState {
     pub cached_stream: RefCell<Option<CachedStreamSession>>,
+    pub cached_audio_session: RefCell<Option<CachedAudioSession>>,
     pub cached_vgraph: RefCell<Option<CachedVideoGraph>>,
     pub cached_dec_hw_frames: RefCell<Option<CachedDecHwFrames>>,
     pub hw_device_ctx: Option<AvBufferRef>,
@@ -131,6 +133,7 @@ impl PersistentHwState {
     pub fn new() -> Self {
         Self {
             cached_stream: RefCell::new(None),
+            cached_audio_session: RefCell::new(None),
             cached_vgraph: RefCell::new(None),
             cached_dec_hw_frames: RefCell::new(None),
             hw_device_ctx: None,
@@ -171,6 +174,39 @@ impl PersistentHwState {
         *self.cached_stream.borrow_mut() = Some(sess);
     }
 
+    pub fn invalidate_audio_session(&self) {
+        self.cached_audio_session.borrow_mut().take();
+    }
+
+    pub fn take_cached_audio(&self, key: &AudioSessionKey) -> Option<CachedAudioSession> {
+        let mut slot = self.cached_audio_session.borrow_mut();
+        if let Some(sess) = slot.as_ref() {
+            if sess.matches(key) {
+                return slot.take();
+            }
+        }
+        // Drop any mismatched audio session immediately so its open file descriptor
+        // and decoder context are reclaimed before opening a different stream.
+        slot.take();
+        None
+    }
+
+    pub fn return_cached_audio(&self, sess: CachedAudioSession) {
+        *self.cached_audio_session.borrow_mut() = Some(sess);
+    }
+
+    pub fn evict_expired_audio_session(&self, ttl: Duration) {
+        if ttl.is_zero() {
+            return;
+        }
+        let mut slot = self.cached_audio_session.borrow_mut();
+        if let Some(sess) = slot.as_ref() {
+            if sess.last_used.elapsed() >= ttl {
+                slot.take();
+            }
+        }
+    }
+
     pub fn invalidate_vgraph(&self) {
         self.cached_vgraph.borrow_mut().take();
     }
@@ -182,6 +218,7 @@ impl PersistentHwState {
 
     pub fn release_persistent_caches(&self) {
         self.invalidate_stream_session();
+        self.invalidate_audio_session();
         self.invalidate_vgraph();
         self.invalidate_dec_hw_frames();
     }
@@ -189,6 +226,7 @@ impl PersistentHwState {
     #[allow(dead_code)]
     pub fn has_persistent_caches(&self) -> bool {
         self.cached_stream.borrow().is_some()
+            || self.cached_audio_session.borrow().is_some()
             || self.cached_vgraph.borrow().is_some()
             || self.cached_dec_hw_frames.borrow().is_some()
     }

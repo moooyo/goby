@@ -1059,11 +1059,44 @@ func TestHelperSupportsJobInterlacedAndVideoToolbox(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "bitmap PGS burn subtitle codec rejected",
+			name: "bitmap PGS burn subtitle codec supported",
 			payload: func() helperwire.JobStartPayload {
 				p := baseInterlaced
 				p.SourceInterlaced = false
 				p.BurnSubtitleCodec = "pgs"
+				return p
+			}(),
+			hw:   testVAAPIMatrix(false),
+			want: true,
+		},
+		{
+			name: "bitmap VobSub burn subtitle codec supported",
+			payload: func() helperwire.JobStartPayload {
+				p := baseInterlaced
+				p.SourceInterlaced = false
+				p.BurnSubtitleCodec = "vobsub"
+				return p
+			}(),
+			hw:   testVAAPIMatrix(false),
+			want: true,
+		},
+		{
+			name: "bitmap DVB burn subtitle codec supported",
+			payload: func() helperwire.JobStartPayload {
+				p := baseInterlaced
+				p.SourceInterlaced = false
+				p.BurnSubtitleCodec = "dvb_subtitle"
+				return p
+			}(),
+			hw:   testVAAPIMatrix(false),
+			want: true,
+		},
+		{
+			name: "unknown bitmap burn subtitle codec rejected",
+			payload: func() helperwire.JobStartPayload {
+				p := baseInterlaced
+				p.SourceInterlaced = false
+				p.BurnSubtitleCodec = "xsub"
 				return p
 			}(),
 			hw:   testVAAPIMatrix(false),
