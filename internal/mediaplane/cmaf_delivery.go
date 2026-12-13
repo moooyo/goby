@@ -1,0 +1,601 @@
+package mediaplane
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/moooyo/goby/internal/core/playback"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/cmaf/hls"
+	"github.com/moooyo/goby/internal/kernel/mediaframe"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/segcache"
+)
+
+const (
+	// seekByTimeSegmentIndex is passed internally when a client fetches
+	// .../seg/at.m4s?from_ms=<ms> to resolve a variable-GOP or grid segment
+	// index by presentation timestamp without polling .m3u8 playlists.
+	seekByTimeSegmentIndex = -2
+
+	headerGobyCache    = "X-Goby-Cache"
+	headerGobySegIndex = "X-Goby-Seg-Index"
+	headerGobySegCount = "X-Goby-Seg-Count"
+	headerGobySegEndMS = "X-Goby-Seg-End-MS"
+)
+
+func parseSeekFromMS(r *http.Request) (int64, error) {
+	if r == nil {
+		return 0, nil
+	}
+	raw := strings.TrimSpace(r.URL.Query().Get("from_ms"))
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0, ErrInvalidRequest
+	}
+	return v, nil
+}
+
+// findSegmentIndexForMS returns the 0-based index in segments containing
+// targetMS (clamped cleanly to [0, len(segments)-1]).
+func findSegmentIndexForMS(segments []cmaf.SegmentSpec, targetMS int64) int {
+	if len(segments) == 0 || targetMS <= 0 {
+		return 0
+	}
+	for i, seg := range segments {
+		if targetMS < seg.EndMS {
+			return i
+		}
+	}
+	return len(segments) - 1
+}
+
+func setCMAFSegmentHeaders(w http.ResponseWriter, cacheStatus string, segIndex, segCount int, segEndMS int64) {
+	if cacheStatus != "" {
+		w.Header().Set(headerGobyCache, cacheStatus)
+	}
+	if segIndex >= 0 {
+		w.Header().Set(headerGobySegIndex, strconv.Itoa(segIndex))
+	}
+	if segCount > 0 {
+		w.Header().Set(headerGobySegCount, strconv.Itoa(segCount))
+	}
+	if segEndMS > 0 {
+		w.Header().Set(headerGobySegEndMS, strconv.FormatInt(segEndMS, 10))
+	}
+}
+
+func (s *Service) totalGridSegments(durationMS int64) int {
+	gridMS := s.gridMS
+	if gridMS <= 0 {
+		gridMS = playback.DefaultGridDurationMS
+	}
+	if durationMS <= 0 {
+		return 1
+	}
+	full := durationMS / gridMS
+	rem := durationMS % gridMS
+	if full == 0 {
+		return 1
+	}
+	if rem >= hls.MinFixedGridTailMS {
+		return int(full + 1)
+	}
+	return int(full)
+}
+
+func (s *Service) resolveGridSeekSegmentIndex(durationMS, fromMS int64) int {
+	gridMS := s.gridMS
+	if gridMS <= 0 {
+		gridMS = playback.DefaultGridDurationMS
+	}
+	total := s.totalGridSegments(durationMS)
+	if fromMS <= 0 {
+		return 0
+	}
+	idx := int(fromMS / gridMS)
+	if idx >= total {
+		idx = total - 1
+	}
+	if idx < 0 {
+		idx = 0
+	}
+	return idx
+}
+
+type transcodedCMAFSegmentParams struct {
+	asset         AssetMeta
+	profile       string
+	trackKey      string
+	key           segcache.SegmentKey
+	contentType   string
+	cacheControl  string
+	segIndex      int
+	segCount      int
+	segEndMS      int64
+	durMS         int64
+	publishLLHLS  bool
+	buildReq      func(context.Context) TranscodeRequest
+}
+
+// serveTranscodedCMAFSegment unifies Tier 2 Hybrid Audio and Tier 3 Windowed
+// Transcode delivery over standard Chunked CMAF:
+//   - Warm segcache hits serve immutable raw fMP4 bytes with exact Content-Length
+//     and X-Goby-Cache: HIT.
+//   - Cold misses on media segments (segIndex >= 0) progressively flush each
+//     atomic moof+mdat part as Rust emits it (X-Goby-Cache: MISS), preserving
+//     sub-100ms TTFS while sharing the exact same cache entries as HLS/LL-HLS.
+func (s *Service) serveTranscodedCMAFSegment(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	p transcodedCMAFSegmentParams,
+) error {
+	// Warm segcache fast path: serve with exact Content-Length and zero chunked overhead.
+	if s.segments != nil {
+		if data, hitErr := s.segments.Get(ctx, p.key); hitErr == nil {
+			setCMAFSegmentHeaders(w, "HIT", p.segIndex, p.segCount, p.segEndMS)
+			writeBytesResponse(w, r, p.contentType, p.cacheControl, mediaframe.RawPayload(data))
+			return nil
+		}
+	}
+
+	// Cold miss progressive streaming path for media segments when supported by transcoder.
+	mfProg, hasMF := s.transcoder.(MediaFrameTranscodeProvider)
+	prog, hasProg := s.transcoder.(ProgressiveTranscodeProvider)
+	if (hasMF || hasProg) && p.segIndex >= 0 && (r == nil || r.Method != http.MethodHead) {
+		req := p.buildReq(ctx)
+		flusher, _ := w.(http.Flusher)
+		headersWritten := false
+		cacher, hasCacher := s.transcoder.(segmentCachingTranscoder)
+		shouldPutCache := s.segments != nil && (!hasCacher || !cacher.CachesSegments())
+		var (
+			cacheBuf     []byte
+			bundleBuild  mediaframe.BundleBuilder
+			allPartsMeta = true
+		)
+
+		var (
+			llStream  *llhlsStream
+			llStarted bool
+		)
+		if p.publishLLHLS {
+			sKey := llhlsStreamKey{
+				assetID:       p.asset.AssetID,
+				mediaRevision: p.asset.MediaRevision,
+				profileHash:   p.profile,
+				track:         p.trackKey,
+			}
+			llStream = s.llhls.getOrCreate(sKey, s.now())
+			llStarted, _ = llStream.beginSegment(p.segIndex, true)
+		}
+		partIdx := 0
+		partPutCtx := context.WithoutCancel(ctx)
+
+		handleChunk := func(hdr mediaframe.Header, chunk []byte) error {
+			if len(chunk) == 0 {
+				return nil
+			}
+			if llStarted && llStream != nil {
+				s.publishLLHLSChunkWithHeader(partPutCtx, llStream, p.asset, p.profile, p.trackKey, p.segIndex, partIdx, p.durMS, hdr, chunk)
+				partIdx++
+			}
+			if !headersWritten {
+				setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.segEndMS)
+				w.Header().Set("Content-Type", p.contentType)
+				w.Header().Set("Cache-Control", cacheControlNoStore)
+				w.WriteHeader(http.StatusOK)
+				headersWritten = true
+			}
+			if shouldPutCache {
+				if hdr.Type == mediaframe.TypePart {
+					cp := make([]byte, len(chunk))
+					copy(cp, chunk)
+					bundleBuild.AddPart(hdr, cp)
+				} else {
+					allPartsMeta = false
+				}
+				cacheBuf = append(cacheBuf, chunk...)
+			}
+			if _, werr := w.Write(chunk); werr != nil {
+				return werr
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return nil
+		}
+
+		var streamErr error
+		if hasMF {
+			_, streamErr = mfProg.StreamSegmentFrames(ctx, req, handleChunk)
+		} else {
+			_, streamErr = prog.StreamSegment(ctx, req, func(chunk []byte) error {
+				return handleChunk(mediaframe.Header{}, chunk)
+			})
+		}
+		if streamErr != nil {
+			if llStarted && llStream != nil {
+				llStream.completeSegment(p.segIndex, streamErr)
+			}
+			if !headersWritten {
+				return streamErr
+			}
+			// Abort the HTTP response so proxies and players never observe a clean
+			// chunked EOF over a truncated segment.
+			panic(http.ErrAbortHandler)
+		}
+		if shouldPutCache && len(cacheBuf) > 0 {
+			if allPartsMeta && bundleBuild.Len() > 0 {
+				_ = s.segments.Put(partPutCtx, p.key, bundleBuild.Build())
+			} else {
+				_ = s.segments.Put(partPutCtx, p.key, cacheBuf)
+			}
+		}
+		if (llStarted || partIdx > 0) && llStream != nil {
+			llStream.completeSegment(p.segIndex, nil)
+		}
+		if !headersWritten {
+			setCMAFSegmentHeaders(w, "MISS", p.segIndex, p.segCount, p.segEndMS)
+			w.Header().Set("Content-Type", p.contentType)
+			w.Header().Set("Cache-Control", cacheControlNoStore)
+			w.WriteHeader(http.StatusOK)
+		}
+		return nil
+	}
+
+	// Non-progressive / init.mp4 / HEAD fallback via EnsureSegment + singleflight.
+	cacheHit := true
+	data, err := s.getOrEnsureTranscodedSegment(ctx, p.key, func(computeCtx context.Context) ([]byte, error) {
+		cacheHit = false
+		if s.transcoder == nil {
+			return nil, ErrNoTranscoder
+		}
+		return s.transcoder.EnsureSegment(computeCtx, p.buildReq(computeCtx))
+	})
+	if err != nil {
+		return err
+	}
+
+	status := "HIT"
+	if !cacheHit {
+		status = "MISS"
+	}
+	setCMAFSegmentHeaders(w, status, p.segIndex, p.segCount, p.segEndMS)
+	writeBytesResponse(w, r, p.contentType, p.cacheControl, mediaframe.RawPayload(data))
+	return nil
+}
+
+// ServeRemuxSegment implements Tier 1 Pure-Go CMAF Remux {N}.m4s (and
+// at.m4s?from_ms=...) generation via segcache.Store with zero FFmpeg execution.
+func (s *Service) ServeRemuxSegment(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, track string, segIndex int) error {
+	if segIndex < 0 && segIndex != seekByTimeSegmentIndex {
+		return ErrInvalidSegment
+	}
+	asset, backend, err := s.resolveAsset(ctx, assetID)
+	if err != nil {
+		return err
+	}
+	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	if err != nil {
+		return err
+	}
+	isVideo, audioPos, canonicalTrack, err := resolveRemuxTrack(cached.index, track)
+	if err != nil {
+		return err
+	}
+	win := resolveMediaWindow(ctx, nil, max(cached.index.DurationMS, asset.DurationMS))
+	segments, firstIdx := sliceWindowSegments(cached.segments, win)
+	if len(segments) == 0 {
+		return ErrInvalidSegment
+	}
+
+	isSeekAlias := segIndex == seekByTimeSegmentIndex
+	if isSeekAlias {
+		fromMS, parseErr := parseSeekFromMS(r)
+		if parseErr != nil {
+			return parseErr
+		}
+		segIndex = findSegmentIndexForMS(segments, win.startMS+fromMS)
+	}
+	if segIndex < 0 || segIndex >= len(segments) {
+		return ErrInvalidSegment
+	}
+	physicalIdx := firstIdx + segIndex
+	segSpec := cached.segments[physicalIdx]
+
+	key := segcache.SegmentKey{
+		AssetID:       asset.AssetID,
+		MediaRevision: asset.MediaRevision,
+		ProfileHash:   "cmaf-remux",
+		Track:         canonicalTrack,
+		Index:         physicalIdx,
+	}
+	cacheHit := true
+	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
+		cacheHit = false
+		seq := uint32(physicalIdx + 1)
+		if cached.index.Container == "mkv" && s.clusterCache != nil {
+			ra := s.clusterCache.newReaderAt(computeCtx, backend, asset)
+			if isVideo {
+				return cached.index.BuildVideoMediaSegment(ra, seq, segSpec)
+			}
+			return cached.index.BuildAudioMediaSegment(ra, audioPos, seq, segSpec)
+		}
+		ra, _, openErr := backend.OpenReaderAt(computeCtx, asset.RelPath)
+		if openErr != nil {
+			return nil, mapStorageError(openErr)
+		}
+		defer func() { _ = ra.Close() }()
+		if isVideo {
+			return cached.index.BuildVideoMediaSegment(ra, seq, segSpec)
+		}
+		return cached.index.BuildAudioMediaSegment(ra, audioPos, seq, segSpec)
+	})
+	if err != nil {
+		return err
+	}
+
+	ct := contentTypeISOSegment
+	if !isVideo {
+		ct = contentTypeMP4Audio
+	}
+	cc := cacheControlImmutable
+	if isSeekAlias {
+		cc = cacheControlNoStore
+	}
+	status := "HIT"
+	if !cacheHit {
+		status = "MISS"
+	}
+	relEndMS := max(segSpec.EndMS-win.startMS, int64(0))
+	setCMAFSegmentHeaders(w, status, segIndex, len(segments), relEndMS)
+	writeBytesResponse(w, r, ct, cc, data)
+	return nil
+}
+
+// ServeHybridAudioSegment implements Tier 2 Demuxed Hybrid and Tier 3 Audio
+// CMAF init.mp4 (segIndex == -1), {N}.m4s (segIndex >= 0), and
+// at.m4s?from_ms=... delivery over standard progressive Chunked CMAF.
+func (s *Service) ServeHybridAudioSegment(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	claims ticket.Claims,
+	assetID int64,
+	profile, track string,
+	segIndex int,
+) error {
+	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
+		return err
+	}
+	if segIndex < -1 && segIndex != seekByTimeSegmentIndex {
+		return ErrInvalidSegment
+	}
+	audioIdx, canonicalTrack, err := parseHybridAudioTrack(track)
+	if err != nil {
+		return err
+	}
+	asset, backend, err := s.resolveAsset(ctx, assetID)
+	if err != nil {
+		return err
+	}
+	if err := validateTicketAssetRevision(claims, asset); err != nil {
+		return err
+	}
+	if audioIdx < 0 {
+		audioIdx = defaultAudioTrackIndex(asset)
+		if audioIdx >= 0 {
+			canonicalTrack = "audio-" + strconv.Itoa(audioIdx)
+		}
+	}
+
+	var (
+		cached      *cachedMediaIndex
+		schedule    []cmaf.SegmentSpec
+		startMS     int64
+		durMS       int64
+		segCount    int
+		relEndMS    int64
+		cacheIdx    = segIndex
+		trackKey    = canonicalTrack
+		reqSegIndex = segIndex
+		isSeekAlias = segIndex == seekByTimeSegmentIndex
+	)
+	if idxCached, idxErr := s.getOrLoadIndex(ctx, asset, backend); idxErr == nil && len(idxCached.segments) > 0 {
+		cached = idxCached
+		schedule = idxCached.segments
+		win := resolveMediaWindow(ctx, &claims, max(idxCached.index.DurationMS, asset.DurationMS))
+		sliced, firstIdx := sliceWindowSegments(schedule, win)
+		segCount = len(sliced)
+		if isSeekAlias {
+			if segCount == 0 {
+				return ErrInvalidSegment
+			}
+			fromMS, parseErr := parseSeekFromMS(r)
+			if parseErr != nil {
+				return parseErr
+			}
+			segIndex = findSegmentIndexForMS(sliced, win.startMS+fromMS)
+		}
+		if segIndex >= 0 {
+			if segIndex >= len(sliced) {
+				return ErrInvalidSegment
+			}
+			physicalIdx := firstIdx + segIndex
+			cacheIdx = physicalIdx
+			reqSegIndex = physicalIdx
+			startMS = schedule[physicalIdx].StartMS
+			durMS = schedule[physicalIdx].DurationMS()
+			relEndMS = max(schedule[physicalIdx].EndMS-win.startMS, int64(0))
+		} else if win.active && firstIdx > 0 && firstIdx < len(schedule) {
+			startMS = schedule[firstIdx].StartMS
+		}
+	} else {
+		win := resolveMediaWindow(ctx, &claims, asset.DurationMS)
+		segCount = s.totalGridSegments(win.durationMS)
+		if isSeekAlias {
+			fromMS, parseErr := parseSeekFromMS(r)
+			if parseErr != nil {
+				return parseErr
+			}
+			segIndex = s.resolveGridSeekSegmentIndex(win.durationMS, fromMS)
+			cacheIdx = segIndex
+			reqSegIndex = segIndex
+		}
+		var relStartMS int64
+		relStartMS, durMS, err = s.gridSlotBounds(win.durationMS, segIndex)
+		if err != nil {
+			return err
+		}
+		startMS = win.startMS + relStartMS
+		if segIndex == -1 {
+			startMS = win.startMS
+		} else {
+			relEndMS = relStartMS + durMS
+		}
+		trackKey = windowScopedTrack(canonicalTrack, win)
+	}
+
+	key := segcache.SegmentKey{
+		AssetID:       asset.AssetID,
+		MediaRevision: asset.MediaRevision,
+		ProfileHash:   profile,
+		Track:         trackKey,
+		Index:         cacheIdx,
+	}
+	cc := cacheControlImmutable
+	if isSeekAlias {
+		cc = cacheControlNoStore
+	}
+
+	return s.serveTranscodedCMAFSegment(ctx, w, r, transcodedCMAFSegmentParams{
+		asset:        asset,
+		profile:      profile,
+		trackKey:     trackKey,
+		key:          key,
+		contentType:  contentTypeMP4Audio,
+		cacheControl: cc,
+		segIndex:     segIndex,
+		segCount:     segCount,
+		segEndMS:     relEndMS,
+		durMS:        durMS,
+		publishLLHLS: false,
+		buildReq: func(computeCtx context.Context) TranscodeRequest {
+			var specPtr *TranscodeSpec
+			if spec, ok := s.LookupTranscodeSpec(profile); ok {
+				specCopy := spec
+				specPtr = &specCopy
+			}
+			req := TranscodeRequest{
+				Mode:            TranscodeModeAudioCMAF,
+				Asset:           asset,
+				Backend:         backend,
+				Claims:          claims,
+				ProfileHash:     profile,
+				Track:           trackKey,
+				AudioTrackIdx:   audioIdx,
+				SegmentIndex:    reqSegIndex,
+				GridMS:          s.gridMS,
+				StartMS:         startMS,
+				DurationMS:      durMS,
+				Spec:            specPtr,
+				SegmentSchedule: schedule,
+			}
+			if cached != nil && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+				s.attachDemuxWindowReader(&req, cached, asset, backend, false, audioIdx, false)
+			}
+			return req
+		},
+	})
+}
+
+// ServeTranscodeSegment implements Tier 3 Windowed Deterministic Transcode
+// video-only init.mp4 (segIndex == -1), {N}.m4s (segIndex >= 0), and
+// at.m4s?from_ms=... delivery over standard progressive Chunked CMAF.
+func (s *Service) ServeTranscodeSegment(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	claims ticket.Claims,
+	assetID int64,
+	profile string,
+	segIndex int,
+) error {
+	if err := s.authorizeTranscodeProfile(claims, profile); err != nil {
+		return err
+	}
+	if decoded, ok := playback.DecodeProfileToken(strings.TrimSpace(profile)); ok && decoded.IsAudioOnly() {
+		return ErrInvalidRequest
+	}
+	if segIndex < -1 && segIndex != seekByTimeSegmentIndex {
+		return ErrInvalidSegment
+	}
+	asset, backend, err := s.resolveAsset(ctx, assetID)
+	if err != nil {
+		return err
+	}
+	if err := validateTicketAssetRevision(claims, asset); err != nil {
+		return err
+	}
+	win := resolveMediaWindow(ctx, &claims, asset.DurationMS)
+	segCount := s.totalGridSegments(win.durationMS)
+	isSeekAlias := segIndex == seekByTimeSegmentIndex
+	if isSeekAlias {
+		fromMS, parseErr := parseSeekFromMS(r)
+		if parseErr != nil {
+			return parseErr
+		}
+		segIndex = s.resolveGridSeekSegmentIndex(win.durationMS, fromMS)
+	}
+	relStartMS, durMS, err := s.gridSlotBounds(win.durationMS, segIndex)
+	if err != nil {
+		return err
+	}
+	startMS := win.startMS + relStartMS
+	relEndMS := int64(0)
+	if segIndex == -1 {
+		startMS = win.startMS
+	} else {
+		relEndMS = relStartMS + durMS
+	}
+	trackKey := windowScopedTrack("video", win)
+
+	key := segcache.SegmentKey{
+		AssetID:       asset.AssetID,
+		MediaRevision: asset.MediaRevision,
+		ProfileHash:   profile,
+		Track:         trackKey,
+		Index:         segIndex,
+	}
+	ct := contentTypeISOSegment
+	if segIndex == -1 {
+		ct = contentTypeMP4Video
+	}
+	cc := cacheControlImmutable
+	if isSeekAlias {
+		cc = cacheControlNoStore
+	}
+
+	return s.serveTranscodedCMAFSegment(ctx, w, r, transcodedCMAFSegmentParams{
+		asset:        asset,
+		profile:      profile,
+		trackKey:     trackKey,
+		key:          key,
+		contentType:  ct,
+		cacheControl: cc,
+		segIndex:     segIndex,
+		segCount:     segCount,
+		segEndMS:     relEndMS,
+		durMS:        durMS,
+		publishLLHLS: true,
+		buildReq: func(computeCtx context.Context) TranscodeRequest {
+			return s.buildTranscodeVideoRequest(computeCtx, asset, backend, claims, profile, trackKey, segIndex, startMS, durMS)
+		},
+	})
+}

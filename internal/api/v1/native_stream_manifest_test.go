@@ -44,11 +44,14 @@ func TestBuildNativeStreamManifestVariantsAndAudioTracks(t *testing.T) {
 		if len(m.AudioTracks) != 2 {
 			t.Fatalf("AudioTracks len = %d, want 2 (aac+opus, excluding dts): %+v", len(m.AudioTracks), m.AudioTracks)
 		}
-		if m.AudioTracks[0].Index != 1 || !m.AudioTracks[0].IsDefault || !strings.Contains(m.AudioTracks[0].StreamURLTemplate, "track=audio-1") {
+		if m.AudioTracks[0].Index != 1 || !m.AudioTracks[0].IsDefault || !strings.Contains(m.AudioTracks[0].SegmentURLTemplate, "/remux/audio-1/seg/{index}.m4s") {
 			t.Fatalf("AudioTracks[0] = %+v", m.AudioTracks[0])
 		}
-		if m.AudioTracks[1].Index != 2 || m.AudioTracks[1].IsDefault || !strings.Contains(m.AudioTracks[1].StreamURLTemplate, "track=audio-2") {
+		if m.AudioTracks[1].Index != 2 || m.AudioTracks[1].IsDefault || !strings.Contains(m.AudioTracks[1].SegmentURLTemplate, "/remux/audio-2/seg/{index}.m4s") {
 			t.Fatalf("AudioTracks[1] = %+v", m.AudioTracks[1])
+		}
+		if !strings.Contains(m.VideoVariants[0].InitURL, "/remux/video/init.mp4") || !strings.Contains(m.VideoVariants[0].SeekURLTemplate, "/remux/video/seg/at.m4s?from_ms={ms}") {
+			t.Fatalf("VideoVariants[0] = %+v", m.VideoVariants[0])
 		}
 	})
 
@@ -91,8 +94,11 @@ func TestBuildNativeStreamManifestVariantsAndAudioTracks(t *testing.T) {
 		if len(m.AudioTracks) != 3 {
 			t.Fatalf("expected all 3 audio tracks hot-switchable in Tier 3, got %d: %+v", len(m.AudioTracks), m.AudioTracks)
 		}
-		if !strings.Contains(m.AudioTracks[2].StreamURLTemplate, "audio-aac-c2-a3") {
-			t.Fatalf("expected DTS track 3 encoded as audio-aac-c2-a3, got %q", m.AudioTracks[2].StreamURLTemplate)
+		if !strings.Contains(m.AudioTracks[2].SegmentURLTemplate, "/hybrid/audio-aac-c2-a3/audio/audio-3/seg/{index}.m4s") {
+			t.Fatalf("expected DTS track 3 encoded as /hybrid/audio-aac-c2-a3/audio/audio-3/seg/{index}.m4s, got %q", m.AudioTracks[2].SegmentURLTemplate)
+		}
+		if !strings.Contains(m.VideoVariants[0].InitURL, "/transcode/") || !strings.Contains(m.VideoVariants[0].SegmentURLTemplate, "/seg/{index}.m4s") || m.VideoVariants[0].SeekURLTemplate != "" {
+			t.Fatalf("unexpected deterministic-grid VideoVariants[0]: %+v", m.VideoVariants[0])
 		}
 	})
 

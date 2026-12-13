@@ -328,7 +328,9 @@ export interface PlaybackSessionRequest {
 
 export interface NativeStreamTrackDTO {
   codec: string;
-  stream_url_template: string;
+  init_url: string;
+  segment_url_template: string;
+  seek_url_template?: string;
 }
 
 export interface NativeStreamVideoVariantDTO {
@@ -338,7 +340,9 @@ export interface NativeStreamVideoVariantDTO {
   height: number;
   bitrate_bps: number;
   codec: string;
-  stream_url_template: string;
+  init_url: string;
+  segment_url_template: string;
+  seek_url_template?: string;
 }
 
 export interface NativeStreamAudioTrackDTO {
@@ -348,7 +352,9 @@ export interface NativeStreamAudioTrackDTO {
   language?: string;
   title?: string;
   is_default: boolean;
-  stream_url_template: string;
+  init_url: string;
+  segment_url_template: string;
+  seek_url_template?: string;
 }
 
 export interface NativeStreamManifestDTO {

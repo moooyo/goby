@@ -5,13 +5,7 @@ import type {
   NativeStreamVideoVariantDTO,
 } from '../../../../shared/nativeSdk.ts';
 import { ThroughputAbrController } from './abr.ts';
-import {
-  MEDIAFRAME_NO_SEGMENT,
-  MediaFrameFlag,
-  MediaFrameParser,
-  MediaFrameType,
-  decodeErrorPayload,
-} from './parser.ts';
+import { CmafFrameError, CmafFragmentFramer } from './cmafFramer.ts';
 
 interface ManagedMediaSourceCtor {
   new (): ManagedMediaSourceInstance;
@@ -116,6 +110,15 @@ function isNonRetryableHttpStatus(status: number): boolean {
   return status === 400 || status === 401 || status === 403 || status === 404 || status === 410;
 }
 
+function parseNonNegativeHeaderInt(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 0) return null;
+  return n;
+}
+
 class RetryableSegmentError extends Error {
   constructor(message: string) {
     super(message);
@@ -158,6 +161,7 @@ export class NativeMediaFramePlayer {
   private readonly videoVariants: NativeStreamVideoVariantDTO[];
   private readonly audioTracks: NativeStreamAudioTrackDTO[];
   private readonly abr = new ThroughputAbrController();
+  private readonly initCache = new Map<string, Uint8Array>();
 
   private mediaSource: ManagedMediaSourceInstance | MediaSource | null = null;
   private objectUrl: string | null = null;
@@ -280,7 +284,12 @@ export class NativeMediaFramePlayer {
     const nowSec = Math.max(0, this.video.currentTime);
     this.restartSingleTrack(
       audioPipeline,
-      { codec: target.codec, stream_url_template: target.stream_url_template },
+      {
+        codec: target.codec,
+        init_url: target.init_url,
+        segment_url_template: target.segment_url_template,
+        seek_url_template: target.seek_url_template,
+      },
       nextMime,
       Math.round(nowSec * 1000),
       Math.max(0, nowSec - 0.1),
@@ -383,7 +392,12 @@ export class NativeMediaFramePlayer {
     const replaceFromSec = nowSec + 0.4;
     this.restartSingleTrack(
       videoPipeline,
-      { codec: variant.codec, stream_url_template: variant.stream_url_template },
+      {
+        codec: variant.codec,
+        init_url: variant.init_url,
+        segment_url_template: variant.segment_url_template,
+        seek_url_template: variant.seek_url_template,
+      },
       nextMime,
       Math.round(nowSec * 1000),
       replaceFromSec,
@@ -683,7 +697,8 @@ export class NativeMediaFramePlayer {
   ): void {
     const trackChanged =
       nextMimeType !== tp.mimeType ||
-      nextTrack.stream_url_template !== tp.track.stream_url_template;
+      nextTrack.init_url !== tp.track.init_url ||
+      nextTrack.segment_url_template !== tp.track.segment_url_template;
     tp.epoch += 1;
     const myEpoch = tp.epoch;
     tp.pendingRewindSec = null;
@@ -769,19 +784,52 @@ export class NativeMediaFramePlayer {
   }
 
   private buildSegmentUrl(
-    template: string,
-    fromMs: number,
-    epoch: number,
-    skipInit: boolean,
-    segIdx: number | null = null,
+    track: NativeStreamTrackDTO,
+    segIdx: number,
+    seekFromMs: number | null,
   ): string {
-    const sep = template.includes('?') ? '&' : '?';
-    const segParam = segIdx !== null && segIdx >= 0 ? `seg_idx=${Math.floor(segIdx)}&` : '';
-    let raw = `${template}${sep}${segParam}from_ms=${Math.max(0, Math.floor(fromMs))}&epoch=${epoch}&max_segs=1`;
-    if (skipInit) {
-      raw += '&skip_init=1';
+    if (seekFromMs !== null && seekFromMs > 0 && track.seek_url_template) {
+      return this.resolveUrl(
+        track.seek_url_template.replace('{ms}', String(Math.max(0, Math.floor(seekFromMs)))),
+      );
     }
-    return this.resolveUrl(raw);
+    return this.resolveUrl(
+      track.segment_url_template.replace('{index}', String(Math.max(0, Math.floor(segIdx)))),
+    );
+  }
+
+  private async ensureTrackInit(
+    tp: TrackPipeline,
+    myEpoch: number,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (tp.initSent) return true;
+    const initUrl = this.resolveUrl(tp.track.init_url);
+    const cached = this.initCache.get(initUrl);
+    if (cached) {
+      tp.initSent = true;
+      this.enqueueAppend(tp, cached, true);
+      return true;
+    }
+
+    const resp = await fetch(initUrl, { signal, credentials: 'omit' });
+    if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return false;
+    if (!resp.ok) {
+      if (isNonRetryableHttpStatus(resp.status)) {
+        this.failOrFallback(`CMAF init HTTP ${resp.status}`);
+        return false;
+      }
+      throw new RetryableSegmentError(`CMAF init HTTP ${resp.status}`);
+    }
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return false;
+    if (buf.byteLength === 0) {
+      throw new RetryableSegmentError('CMAF init empty response body');
+    }
+    this.initCache.set(initUrl, buf);
+    tp.initSent = true;
+    this.enqueueAppend(tp, buf, true);
+    return true;
   }
 
   private sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -833,23 +881,22 @@ export class NativeMediaFramePlayer {
   ): Promise<void> {
     const gridMs = this.manifest.grid_duration_ms > 0 ? this.manifest.grid_duration_ms : 4000;
     const durationMs = this.manifest.duration_ms > 0 ? this.manifest.duration_ms : 0;
-    const totalSegs =
+    const defaultTotalSegs =
       durationMs > 0 ? Math.max(1, Math.ceil(durationMs / gridMs)) : Number.POSITIVE_INFINITY;
-    const isRemuxOrHybrid = /[?&]tier=(remux|hybrid)(?:&|$)/i.test(tp.track.stream_url_template);
+    const hasVariableGopSeek = Boolean(tp.track.seek_url_template);
 
+    let knownTotalSegs = hasVariableGopSeek ? Number.POSITIVE_INFINITY : defaultTotalSegs;
     let segIdx = Math.max(0, Math.floor(fromMs / gridMs));
-    if (Number.isFinite(totalSegs) && segIdx >= totalSegs) {
-      segIdx = totalSegs - 1;
+    if (!hasVariableGopSeek && Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
+      segIdx = knownTotalSegs - 1;
     }
 
-    let nextFromMs = Math.max(0, Math.floor(fromMs));
-    let nextSegIdx: number | null = null;
-    let isFirstFetch = true;
+    let pendingSeekMs: number | null = fromMs > 0 && hasVariableGopSeek ? Math.floor(fromMs) : null;
     let segRetries = 0;
-    const parser = new MediaFrameParser();
+    const framer = new CmafFragmentFramer();
 
     while (!this.destroyed && myEpoch === tp.epoch && !signal.aborted) {
-      if (!isRemuxOrHybrid && segIdx >= totalSegs) {
+      if (pendingSeekMs === null && Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
         tp.eosReceived = true;
         this.maybeEndOfStream();
         return;
@@ -860,48 +907,50 @@ export class NativeMediaFramePlayer {
       await this.waitForBufferBudget(tp, myEpoch, signal);
       if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
 
-      const reqFromMs = isFirstFetch ? nextFromMs : isRemuxOrHybrid ? nextFromMs : segIdx * gridMs;
-      let url: string;
       try {
-        url = this.buildSegmentUrl(
-          tp.track.stream_url_template,
-          reqFromMs,
-          myEpoch,
-          tp.initSent,
-          nextSegIdx,
-        );
-      } catch (err) {
-        this.failOrFallback(err instanceof Error ? err.message : 'Invalid native stream URL');
-        return;
-      }
+        const initReady = await this.ensureTrackInit(tp, myEpoch, signal);
+        if (!initReady || this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
 
-      parser.reset();
+        let url: string;
+        try {
+          url = this.buildSegmentUrl(tp.track, segIdx, pendingSeekMs);
+        } catch (err) {
+          this.failOrFallback(err instanceof Error ? err.message : 'Invalid CMAF segment URL');
+          return;
+        }
 
-      try {
+        framer.reset();
         const resp = await fetch(url, { signal, credentials: 'omit' });
         if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
         if (!resp.ok) {
-          if (isNonRetryableHttpStatus(resp.status)) {
-            this.failOrFallback(`Native stream HTTP ${resp.status}`);
+          // Past-the-end 404 on sequential pull signals clean end-of-stream.
+          if (resp.status === 404 && pendingSeekMs === null && segIdx > 0) {
+            tp.eosReceived = true;
+            this.maybeEndOfStream();
             return;
           }
-          throw new RetryableSegmentError(`Native stream HTTP ${resp.status}`);
+          if (isNonRetryableHttpStatus(resp.status)) {
+            this.failOrFallback(`CMAF segment HTTP ${resp.status}`);
+            return;
+          }
+          throw new RetryableSegmentError(`CMAF segment HTTP ${resp.status}`);
         }
         if (!resp.body) {
-          throw new RetryableSegmentError('Native stream empty response body');
+          throw new RetryableSegmentError('CMAF segment empty response body');
+        }
+
+        const cached = (resp.headers?.get('X-Goby-Cache') ?? '').toUpperCase() === 'HIT';
+        const hdrSegIdx = parseNonNegativeHeaderInt(resp.headers?.get('X-Goby-Seg-Index'));
+        const hdrSegCount = parseNonNegativeHeaderInt(resp.headers?.get('X-Goby-Seg-Count'));
+        if (hdrSegCount !== null && hdrSegCount > 0) {
+          knownTotalSegs = hdrSegCount;
         }
 
         const reader = resp.body.getReader();
-        let respReceivedAt = performance.now();
+        const respReceivedAt = performance.now();
         let firstChunkAt: number | null = null;
         let lastChunkAt = respReceivedAt;
         let segBytes = 0;
-        let sawPart = false;
-        let allPartsCached = true;
-        let maxPartEndUs = 0;
-        let lastSegIdx = -1;
-        let sawEos = false;
-        let isFinalEos = false;
 
         try {
           while (!this.destroyed && myEpoch === tp.epoch && !signal.aborted) {
@@ -914,98 +963,20 @@ export class NativeMediaFramePlayer {
               firstChunkAt = readEnd;
             }
             lastChunkAt = readEnd;
+            segBytes += value.byteLength;
 
-            const frames = parser.push(value);
-            for (const frame of frames) {
-              if (this.destroyed || myEpoch !== tp.epoch) return;
-              if (frame.header.streamEpoch !== myEpoch) continue;
-
-              switch (frame.header.type) {
-                case MediaFrameType.Init:
-                  tp.initSent = true;
-                  this.enqueueAppend(tp, frame.payload, true);
-                  break;
-                case MediaFrameType.Part: {
-                  if ((frame.header.flags & MediaFrameFlag.Discontinuity) !== 0) {
-                    tp.ops.push({ kind: 'abort' });
-                    this.drainOps(tp);
-                    tp.initSent = false;
-                    tp.initAppended = false;
-                  }
-                  sawPart = true;
-                  segBytes += frame.payload.byteLength;
-                  if ((frame.header.flags & MediaFrameFlag.Cached) === 0) {
-                    allPartsCached = false;
-                  }
-                  if (
-                    frame.header.segIndex !== MEDIAFRAME_NO_SEGMENT &&
-                    frame.header.segIndex > lastSegIdx
-                  ) {
-                    lastSegIdx = frame.header.segIndex;
-                  }
-                  const partEndUs = frame.header.startUs + frame.header.durationUs;
-                  if (partEndUs > maxPartEndUs) {
-                    maxPartEndUs = partEndUs;
-                  }
-                  if (frame.payload.byteLength > 0) {
-                    this.enqueueAppend(tp, frame.payload);
-                  }
-                  break;
-                }
-                case MediaFrameType.SegDone: {
-                  if (
-                    frame.header.segIndex !== MEDIAFRAME_NO_SEGMENT &&
-                    frame.header.segIndex > lastSegIdx
-                  ) {
-                    lastSegIdx = frame.header.segIndex;
-                  }
-                  if (sawPart && segBytes > 0) {
-                    const transferMs = allPartsCached
-                      ? lastChunkAt - respReceivedAt
-                      : firstChunkAt !== null
-                        ? lastChunkAt - firstChunkAt
-                        : 0;
-                    const switched = this.evaluateVideoAbr(
-                      tp,
-                      segBytes,
-                      transferMs,
-                      allPartsCached,
-                      readEnd,
-                    );
-                    if (switched) {
-                      await reader.cancel().catch(() => undefined);
-                      return;
-                    }
-                  }
-                  segBytes = 0;
-                  sawPart = false;
-                  allPartsCached = true;
-                  firstChunkAt = null;
-                  respReceivedAt = readEnd;
-                  break;
-                }
-                case MediaFrameType.Heartbeat:
-                  break;
-                case MediaFrameType.EOS:
-                  sawEos = true;
-                  isFinalEos = (frame.header.flags & MediaFrameFlag.FinalPart) !== 0;
-                  break;
-                case MediaFrameType.Error: {
-                  const ep = decodeErrorPayload(frame.payload);
-                  if (ep.retryable) {
-                    throw new RetryableSegmentError(`${ep.code}: ${ep.message}`);
-                  }
-                  this.failOrFallback(`${ep.code}: ${ep.message}`);
-                  return;
-                }
+            let fragments: Uint8Array[];
+            try {
+              fragments = framer.push(value);
+            } catch (ferr) {
+              if (ferr instanceof CmafFrameError) {
+                throw new RetryableSegmentError(ferr.message);
               }
-
-              if (sawEos) break;
+              throw ferr;
             }
-
-            if (sawEos) {
-              await reader.cancel().catch(() => undefined);
-              break;
+            for (const frag of fragments) {
+              if (this.destroyed || myEpoch !== tp.epoch) return;
+              this.enqueueAppend(tp, frag);
             }
           }
         } finally {
@@ -1018,13 +989,22 @@ export class NativeMediaFramePlayer {
 
         if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
 
-        if (!sawEos) {
-          throw new RetryableSegmentError('Native stream truncated before EOS');
+        let trailing: Uint8Array[];
+        try {
+          trailing = framer.finish();
+        } catch (ferr) {
+          if (ferr instanceof CmafFrameError) {
+            throw new RetryableSegmentError(ferr.message);
+          }
+          throw ferr;
+        }
+        for (const frag of trailing) {
+          if (this.destroyed || myEpoch !== tp.epoch) return;
+          this.enqueueAppend(tp, frag);
         }
 
-        // Flush ABR sample for warm cache hits (which emit TypePart* + TypeEOS without TypeSegDone).
-        if (sawPart && segBytes > 0) {
-          const transferMs = allPartsCached
+        if (segBytes > 0) {
+          const transferMs = cached
             ? lastChunkAt - respReceivedAt
             : firstChunkAt !== null
               ? lastChunkAt - firstChunkAt
@@ -1033,71 +1013,28 @@ export class NativeMediaFramePlayer {
             tp,
             segBytes,
             transferMs,
-            allPartsCached,
+            cached,
             lastChunkAt,
           );
           if (switched) return;
         }
 
         segRetries = 0;
+        pendingSeekMs = null;
+        const resolvedIdx = hdrSegIdx !== null ? hdrSegIdx : segIdx;
+        segIdx = resolvedIdx + 1;
 
-        if (isFinalEos) {
+        if (Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
           tp.eosReceived = true;
           this.maybeEndOfStream();
           return;
-        }
-
-        isFirstFetch = false;
-        if (lastSegIdx >= 0) {
-          nextSegIdx = lastSegIdx + 1;
-          segIdx = nextSegIdx;
-          if (isRemuxOrHybrid) {
-            nextFromMs = maxPartEndUs > 0 ? Math.round(maxPartEndUs / 1000) : segIdx * gridMs;
-          } else {
-            if (segIdx >= totalSegs) {
-              tp.eosReceived = true;
-              this.maybeEndOfStream();
-              return;
-            }
-            nextFromMs = segIdx * gridMs;
-          }
-        } else {
-          segIdx += 1;
-          if (isRemuxOrHybrid) {
-            if (maxPartEndUs > 0) {
-              const endMs = Math.round(maxPartEndUs / 1000);
-              if (endMs > reqFromMs) {
-                nextFromMs = endMs;
-              } else if (segIdx >= totalSegs) {
-                tp.eosReceived = true;
-                this.maybeEndOfStream();
-                return;
-              } else {
-                nextFromMs = segIdx * gridMs;
-              }
-            } else {
-              if (segIdx >= totalSegs) {
-                tp.eosReceived = true;
-                this.maybeEndOfStream();
-                return;
-              }
-              nextFromMs = segIdx * gridMs;
-            }
-          } else {
-            if (segIdx >= totalSegs) {
-              tp.eosReceived = true;
-              this.maybeEndOfStream();
-              return;
-            }
-            nextFromMs = segIdx * gridMs;
-          }
         }
       } catch (err) {
         if (signal.aborted || this.destroyed || myEpoch !== tp.epoch) return;
         if (err instanceof Error && err.name === 'AbortError') return;
 
         segRetries += 1;
-        const msg = err instanceof Error ? err.message : 'Native stream read failed';
+        const msg = err instanceof Error ? err.message : 'CMAF stream read failed';
         if (segRetries > NativeMediaFramePlayer.MAX_SEGMENT_RETRIES) {
           this.failOrFallback(msg);
           return;
@@ -1329,5 +1266,3 @@ export class NativeMediaFramePlayer {
     this.onError?.(reason);
   }
 }
-
-export { MediaFrameFlag };

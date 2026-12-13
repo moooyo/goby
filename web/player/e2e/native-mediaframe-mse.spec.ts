@@ -5,22 +5,31 @@ const USERNAME = process.env.GOBY_E2E_USER || 'alice';
 const PASSWORD = process.env.GOBY_E2E_PASS || 'alice-e2e-pass';
 const EXPECTED_ITEM = process.env.GOBY_E2E_ITEM || 'Cosmos Demo';
 
-interface NativeStreamReq {
-  track: string;
-  profile: string;
-  fromMs: number;
-  epoch: number;
+interface CmafReq {
+  pathname: string;
+  isVideo: boolean;
+  isAudio: boolean;
 }
 
-test.describe('Native mediaframe.v1 MSE player E2E (zero hls.js, ABR & multi-audio hot-switch)', () => {
-  test('plays native /media/v1/stream with zero .m3u8 requests, scrubs cleanly, and hot-switches ABR video & audio without renegotiation', async ({
+function classifyCmafPath(pathname: string): CmafReq | null {
+  if (!pathname.startsWith('/media/v1/assets/')) return null;
+  if (!pathname.endsWith('/init.mp4') && !pathname.endsWith('.m4s')) return null;
+  const isAudio = pathname.includes('/audio/') || pathname.includes('/remux/audio-');
+  const isVideo = !isAudio && (pathname.includes('/transcode/') || pathname.includes('/remux/video/'));
+  if (!isVideo && !isAudio) return null;
+  return { pathname, isVideo, isAudio };
+}
+
+test.describe('Unified Standard Chunked CMAF MSE player E2E (zero hls.js, ABR & multi-audio hot-switch)', () => {
+  test('plays standard CMAF /init.mp4 + /seg/{index}.m4s with zero .m3u8 requests, scrubs cleanly, and hot-switches ABR video & audio without renegotiation', async ({
     page,
   }) => {
     const pageErrors: string[] = [];
     const hlsPlaylistRequests: string[] = [];
-    const streamRequests: NativeStreamReq[] = [];
+    const legacyStreamRequests: string[] = [];
+    const cmafRequests: CmafReq[] = [];
     let sessionPostCount = 0;
-    let streamErrorStatuses = 0;
+    let cmafErrorStatuses = 0;
 
     page.on('pageerror', (err) => {
       pageErrors.push(err.message);
@@ -32,16 +41,15 @@ test.describe('Native mediaframe.v1 MSE player E2E (zero hls.js, ABR & multi-aud
         if (u.pathname.endsWith('.m3u8')) {
           hlsPlaylistRequests.push(u.pathname);
         }
+        if (/^\/media\/v1\/assets\/\d+\/stream$/.test(u.pathname)) {
+          legacyStreamRequests.push(u.pathname);
+        }
         if (u.pathname.includes('/api/v1/playback/sessions') && req.method() === 'POST') {
           sessionPostCount += 1;
         }
-        if (/^\/media\/v1\/assets\/\d+\/stream$/.test(u.pathname)) {
-          streamRequests.push({
-            track: u.searchParams.get('track') || '',
-            profile: u.searchParams.get('profile') || '',
-            fromMs: Number(u.searchParams.get('from_ms') || '0'),
-            epoch: Number(u.searchParams.get('epoch') || '0'),
-          });
+        const classified = classifyCmafPath(u.pathname);
+        if (classified) {
+          cmafRequests.push(classified);
         }
       } catch {
         // Ignore non-HTTP URLs.
@@ -51,8 +59,8 @@ test.describe('Native mediaframe.v1 MSE player E2E (zero hls.js, ABR & multi-aud
     page.on('response', (res) => {
       try {
         const u = new URL(res.url());
-        if (/^\/media\/v1\/assets\/\d+\/stream$/.test(u.pathname) && res.status() >= 400) {
-          streamErrorStatuses += 1;
+        if (classifyCmafPath(u.pathname) && res.status() >= 400) {
+          cmafErrorStatuses += 1;
         }
       } catch {
         // Ignore non-HTTP URLs.
@@ -77,7 +85,7 @@ test.describe('Native mediaframe.v1 MSE player E2E (zero hls.js, ABR & multi-aud
     await page.locator('.media-card__hit', { hasText: EXPECTED_ITEM }).first().click();
     await expect(page.getByRole('heading', { name: EXPECTED_ITEM })).toBeVisible();
 
-    // 2. Start playback and confirm native /media/v1/assets/{id}/stream MSE decode (zero .m3u8).
+    // 2. Start playback and confirm standard CMAF MSE decode (zero .m3u8, zero legacy /stream).
     await page.locator('.detail-actions button.btn--primary').click();
 
     await page.waitForFunction(
@@ -90,8 +98,9 @@ test.describe('Native mediaframe.v1 MSE player E2E (zero hls.js, ABR & multi-aud
 
     expect(sessionPostCount).toBe(1);
     expect(hlsPlaylistRequests).toEqual([]);
-    const initialVideoReqs = streamRequests.filter((r) => r.track === 'video');
-    expect(initialVideoReqs.length).toBeGreaterThanOrEqual(1);
+    expect(legacyStreamRequests).toEqual([]);
+    const initialVideoReqs = cmafRequests.filter((r) => r.isVideo);
+    expect(initialVideoReqs.length).toBeGreaterThanOrEqual(2); // init.mp4 + >=1 segment
 
     // Confirm real playback advances currentTime smoothly.
     const t0 = await page.evaluate(() => document.querySelector('video')?.currentTime ?? 0);
@@ -108,14 +117,13 @@ test.describe('Native mediaframe.v1 MSE player E2E (zero hls.js, ABR & multi-aud
     const lowerVariant = qualityValues.find((v) => v !== 'auto' && v.includes('480'));
     expect(lowerVariant).toBeTruthy();
 
-    const videoCountBeforeAbr = streamRequests.filter((r) => r.track === 'video').length;
-    const maxEpochBeforeAbr = Math.max(...streamRequests.map((r) => r.epoch));
+    const videoCountBeforeAbr = cmafRequests.filter((r) => r.isVideo).length;
     await qualitySelect.selectOption(lowerVariant!);
 
     await expect
-      .poll(() => streamRequests.filter((r) => r.track === 'video').length, {
+      .poll(() => cmafRequests.filter((r) => r.isVideo).length, {
         timeout: 10_000,
-        message: 'Expected native MSE player to open a new video stream for manual ABR switch',
+        message: 'Expected native MSE player to fetch new CMAF video variant init+segments on manual ABR switch',
       })
       .toBeGreaterThan(videoCountBeforeAbr);
 
@@ -126,8 +134,6 @@ test.describe('Native mediaframe.v1 MSE player E2E (zero hls.js, ABR & multi-aud
       },
       { timeout: 10_000 },
     );
-    const latestVideoReq = streamRequests.filter((r) => r.track === 'video').at(-1)!;
-    expect(latestVideoReq.epoch).toBeGreaterThan(maxEpochBeforeAbr);
     expect(sessionPostCount).toBe(1);
 
     // 4. Zero-renegotiation multi-audio track hot-switch via UI dropdown.
@@ -140,13 +146,13 @@ test.describe('Native mediaframe.v1 MSE player E2E (zero hls.js, ABR & multi-aud
     const curAudioVal = await audioSelect.inputValue();
     const nextAudioVal = audioOptionValues.find((v) => v !== curAudioVal)!;
 
-    const audioCountBeforeSwitch = streamRequests.filter((r) => r.track.startsWith('audio')).length;
+    const audioCountBeforeSwitch = cmafRequests.filter((r) => r.isAudio).length;
     await audioSelect.selectOption(nextAudioVal);
 
     await expect
-      .poll(() => streamRequests.filter((r) => r.track.startsWith('audio')).length, {
+      .poll(() => cmafRequests.filter((r) => r.isAudio).length, {
         timeout: 10_000,
-        message: 'Expected native MSE player to hot-switch audio track via /media/v1/stream',
+        message: 'Expected native MSE player to hot-switch audio track via standard CMAF audio URLs',
       })
       .toBeGreaterThan(audioCountBeforeSwitch);
 
@@ -159,11 +165,11 @@ test.describe('Native mediaframe.v1 MSE player E2E (zero hls.js, ABR & multi-aud
     );
     expect(sessionPostCount).toBe(1);
 
-    // 5. Seek forward via +10s button and verify epoch increments with zero errors.
-    const reqsBeforeSeek = streamRequests.length;
+    // 5. Seek forward via +10s button and verify zero errors.
+    const reqsBeforeSeek = cmafRequests.length;
     await page.getByRole('button', { name: '+10s' }).click();
     await expect
-      .poll(() => streamRequests.length, { timeout: 10_000 })
+      .poll(() => cmafRequests.length, { timeout: 10_000 })
       .toBeGreaterThan(reqsBeforeSeek);
 
     await page.waitForFunction(
@@ -185,14 +191,15 @@ test.describe('Native mediaframe.v1 MSE player E2E (zero hls.js, ABR & multi-aud
     });
 
     console.log(
-      `NATIVE_MSE_E2E_METRICS sessions=${sessionPostCount} stream_reqs=${streamRequests.length} ` +
+      `NATIVE_MSE_E2E_METRICS sessions=${sessionPostCount} cmaf_reqs=${cmafRequests.length} ` +
         `hls_m3u8=${hlsPlaylistRequests.length} final_res=${finalState.width}x${finalState.height} ` +
         `final_time=${finalState.currentTime.toFixed(2)}s page_errors=${pageErrors.length}`,
     );
 
     expect(finalState.error).toBeNull();
     expect(hlsPlaylistRequests).toEqual([]);
-    expect(streamErrorStatuses).toBe(0);
+    expect(legacyStreamRequests).toEqual([]);
+    expect(cmafErrorStatuses).toBe(0);
     expect(pageErrors).toEqual([]);
     expect(sessionPostCount).toBe(1);
   });

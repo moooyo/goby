@@ -785,14 +785,12 @@ test.describe('Real Browser Playback & Timeline Continuity E2E Gate', () => {
       }
     });
 
-    // 7. Load that live Tier 3 stream in Chromium <video> via web/player's native mediaframe.v1 MSE player.
+    // 7. Load that live Tier 3 stream in Chromium <video> via web/player's unified Chunked CMAF MSE player.
     const transcodeResponses: Array<{ url: string; status: number }> = [];
     page.on('response', (res) => {
       try {
         const u = new URL(res.url());
-        const isTier3 =
-          u.pathname.includes('/transcode/') ||
-          (u.pathname.endsWith('/stream') && u.searchParams.get('tier') === 'transcode');
+        const isTier3 = u.pathname.includes('/transcode/');
         if (isTier3 && res.status() === 200) {
           transcodeResponses.push({ url: u.pathname + u.search, status: res.status() });
         }

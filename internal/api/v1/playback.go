@@ -200,39 +200,46 @@ type MarkerDTO struct {
 	Source  string `json:"source,omitempty"`
 }
 
-// NativeStreamTrackDTO describes one track endpoint for the native MSE /
-// ManagedMediaSource mediaframe.v1 player (zero .m3u8 polling).
+// NativeStreamTrackDTO describes one standard Chunked CMAF track endpoint for
+// the native MSE / ManagedMediaSource player (zero .m3u8 polling, shared
+// immutable /init.mp4 and /seg/{index}.m4s URLs with HLS/CDN).
 type NativeStreamTrackDTO struct {
-	Codec             string `json:"codec"`
-	StreamURLTemplate string `json:"stream_url_template"`
+	Codec              string `json:"codec"`
+	InitURL            string `json:"init_url"`
+	SegmentURLTemplate string `json:"segment_url_template"`
+	SeekURLTemplate    string `json:"seek_url_template,omitempty"`
 }
 
 // NativeStreamVideoVariantDTO describes one selectable video quality rung for
 // zero-renegotiation native MSE ABR / manual quality hot-switching.
 type NativeStreamVideoVariantDTO struct {
-	ID                string `json:"id"`
-	Label             string `json:"label"`
-	Width             int    `json:"width"`
-	Height            int    `json:"height"`
-	BitrateBPS        int64  `json:"bitrate_bps"`
-	Codec             string `json:"codec"`
-	StreamURLTemplate string `json:"stream_url_template"`
+	ID                 string `json:"id"`
+	Label              string `json:"label"`
+	Width              int    `json:"width"`
+	Height             int    `json:"height"`
+	BitrateBPS         int64  `json:"bitrate_bps"`
+	Codec              string `json:"codec"`
+	InitURL            string `json:"init_url"`
+	SegmentURLTemplate string `json:"segment_url_template"`
+	SeekURLTemplate    string `json:"seek_url_template,omitempty"`
 }
 
 // NativeStreamAudioTrackDTO describes one selectable audio track endpoint for
 // zero-renegotiation native MSE audio hot-switching.
 type NativeStreamAudioTrackDTO struct {
-	Index             int    `json:"index"`
-	Codec             string `json:"codec"`
-	Channels          int    `json:"channels,omitempty"`
-	Language          string `json:"language,omitempty"`
-	Title             string `json:"title,omitempty"`
-	IsDefault         bool   `json:"is_default"`
-	StreamURLTemplate string `json:"stream_url_template"`
+	Index              int    `json:"index"`
+	Codec              string `json:"codec"`
+	Channels           int    `json:"channels,omitempty"`
+	Language           string `json:"language,omitempty"`
+	Title              string `json:"title,omitempty"`
+	IsDefault          bool   `json:"is_default"`
+	InitURL            string `json:"init_url"`
+	SegmentURLTemplate string `json:"segment_url_template"`
+	SeekURLTemplate    string `json:"seek_url_template,omitempty"`
 }
 
-// NativeStreamManifestDTO carries track stream templates, ABR video variants,
-// and hot-switchable audio tracks for Goby's native mediaframe.v1 player.
+// NativeStreamManifestDTO carries standard Chunked CMAF track URLs, ABR video
+// variants, and hot-switchable audio tracks for Goby's native MSE player.
 type NativeStreamManifestDTO struct {
 	DurationMS     int64                         `json:"duration_ms"`
 	GridDurationMS int64                         `json:"grid_duration_ms"`
@@ -731,79 +738,110 @@ func buildNativeStreamManifest(asset catalog.MediaAsset, plan playback.MediaPlan
 	if variants := playback.BuildVideoVariantLadder(desc, plan); len(variants) > 0 {
 		m.VideoVariants = make([]NativeStreamVideoVariantDTO, 0, len(variants))
 		for _, v := range variants {
-			streamURL := nativeVideoVariantURL(asset.ID, qTicket, v)
+			urls := nativeVideoVariantURLs(asset.ID, qTicket, v)
 			m.VideoVariants = append(m.VideoVariants, NativeStreamVideoVariantDTO{
-				ID:                v.ID,
-				Label:             v.Label,
-				Width:             v.Width,
-				Height:            v.Height,
-				BitrateBPS:        v.BitrateBPS,
-				Codec:             v.Codec,
-				StreamURLTemplate: streamURL,
+				ID:                 v.ID,
+				Label:              v.Label,
+				Width:              v.Width,
+				Height:             v.Height,
+				BitrateBPS:         v.BitrateBPS,
+				Codec:              v.Codec,
+				InitURL:            urls.initURL,
+				SegmentURLTemplate: urls.segTemplate,
+				SeekURLTemplate:    urls.seekTemplate,
 			})
 		}
 		m.Video = &NativeStreamTrackDTO{
-			Codec:             m.VideoVariants[0].Codec,
-			StreamURLTemplate: m.VideoVariants[0].StreamURLTemplate,
+			Codec:              m.VideoVariants[0].Codec,
+			InitURL:            m.VideoVariants[0].InitURL,
+			SegmentURLTemplate: m.VideoVariants[0].SegmentURLTemplate,
+			SeekURLTemplate:    m.VideoVariants[0].SeekURLTemplate,
 		}
 	}
 
 	if plan.SelectedAudioIdx >= 0 {
+		urls := nativePrimaryAudioURLs(asset.ID, qTicket, plan)
 		m.Audio = &NativeStreamTrackDTO{
-			Codec:             playback.SelectedAudioRFC6381Codec(desc, plan),
-			StreamURLTemplate: nativePrimaryAudioURL(asset.ID, qTicket, plan),
+			Codec:              playback.SelectedAudioRFC6381Codec(desc, plan),
+			InitURL:            urls.initURL,
+			SegmentURLTemplate: urls.segTemplate,
+			SeekURLTemplate:    urls.seekTemplate,
 		}
 	}
 
 	audioSpecs := playback.FilterCMAFAudioTracks(desc, plan, client)
 	m.AudioTracks = make([]NativeStreamAudioTrackDTO, 0, len(audioSpecs))
 	for _, spec := range audioSpecs {
+		urls := nativeAudioTrackURLs(asset.ID, qTicket, spec)
 		m.AudioTracks = append(m.AudioTracks, NativeStreamAudioTrackDTO{
-			Index:             spec.Index,
-			Codec:             spec.Codec,
-			Channels:          spec.Channels,
-			Language:          spec.Language,
-			Title:             spec.Title,
-			IsDefault:         spec.IsDefault,
-			StreamURLTemplate: nativeAudioTrackURL(asset.ID, qTicket, spec),
+			Index:              spec.Index,
+			Codec:              spec.Codec,
+			Channels:           spec.Channels,
+			Language:           spec.Language,
+			Title:              spec.Title,
+			IsDefault:          spec.IsDefault,
+			InitURL:            urls.initURL,
+			SegmentURLTemplate: urls.segTemplate,
+			SeekURLTemplate:    urls.seekTemplate,
 		})
 	}
 	return m
 }
 
-func nativeVideoVariantURL(assetID int64, qTicket string, v playback.VideoVariantSpec) string {
+type cmafTrackURLs struct {
+	initURL      string
+	segTemplate  string
+	seekTemplate string
+}
+
+func buildCMAFTrackURLs(basePath, qTicket string, variableGOP bool) cmafTrackURLs {
+	u := cmafTrackURLs{
+		initURL:     fmt.Sprintf("%s/init.mp4?%s", basePath, qTicket),
+		segTemplate: fmt.Sprintf("%s/seg/{index}.m4s?%s", basePath, qTicket),
+	}
+	if variableGOP {
+		u.seekTemplate = fmt.Sprintf("%s/seg/at.m4s?from_ms={ms}&%s", basePath, qTicket)
+	}
+	return u
+}
+
+func nativeVideoVariantURLs(assetID int64, qTicket string, v playback.VideoVariantSpec) cmafTrackURLs {
 	switch v.Tier {
-	case playback.TierCMAFRemux:
-		return fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=remux&track=video", assetID, qTicket)
-	case playback.TierDemuxedHybrid:
-		return fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=hybrid&track=video", assetID, qTicket)
+	case playback.TierCMAFRemux, playback.TierDemuxedHybrid:
+		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/video", assetID), qTicket, true)
 	default:
-		return fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=transcode&track=video&profile=%s", assetID, qTicket, url.QueryEscape(v.ProfileHash))
+		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/transcode/%s", assetID, url.PathEscape(v.ProfileHash)), qTicket, false)
 	}
 }
 
-func nativePrimaryAudioURL(assetID int64, qTicket string, plan playback.MediaPlan) string {
+func nativePrimaryAudioURLs(assetID int64, qTicket string, plan playback.MediaPlan) cmafTrackURLs {
+	track := fmt.Sprintf("audio-%d", plan.SelectedAudioIdx)
+	if plan.SelectedAudioIdx < 0 {
+		track = "audio"
+	}
 	switch plan.Tier {
 	case playback.TierCMAFRemux:
-		return fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=remux&track=audio-%d", assetID, qTicket, plan.SelectedAudioIdx)
+		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/%s", assetID, track), qTicket, true)
 	case playback.TierDemuxedHybrid:
-		return fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=hybrid&track=audio-%d&profile=%s", assetID, qTicket, plan.SelectedAudioIdx, url.QueryEscape(plan.ProfileHash))
+		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/audio/%s", assetID, url.PathEscape(plan.ProfileHash), track), qTicket, true)
 	default:
 		audioProfile := plan.AudioProfileHash
 		if audioProfile == "" {
 			audioProfile = plan.ProfileHash
 		}
-		return fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=transcode&track=audio&profile=%s", assetID, qTicket, url.QueryEscape(audioProfile))
+		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/audio/%s", assetID, url.PathEscape(audioProfile), track), qTicket, true)
 	}
 }
 
-func nativeAudioTrackURL(assetID int64, qTicket string, spec playback.AudioTrackSpec) string {
+func nativeAudioTrackURLs(assetID int64, qTicket string, spec playback.AudioTrackSpec) cmafTrackURLs {
+	track := fmt.Sprintf("audio-%d", spec.Index)
+	if spec.Index < 0 {
+		track = "audio"
+	}
 	switch spec.Tier {
 	case playback.TierCMAFRemux:
-		return fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=remux&track=audio-%d", assetID, qTicket, spec.Index)
-	case playback.TierDemuxedHybrid:
-		return fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=hybrid&track=audio-%d&profile=%s", assetID, qTicket, spec.Index, url.QueryEscape(spec.ProfileHash))
+		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/remux/%s", assetID, track), qTicket, true)
 	default:
-		return fmt.Sprintf("/media/v1/assets/%d/stream?%s&tier=transcode&track=audio&profile=%s", assetID, qTicket, url.QueryEscape(spec.ProfileHash))
+		return buildCMAFTrackURLs(fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/audio/%s", assetID, url.PathEscape(spec.ProfileHash), track), qTicket, true)
 	}
 }

@@ -4,9 +4,9 @@ import type { NativeStreamVideoVariantDTO } from '../../../../shared/nativeSdk.t
 import { ThroughputAbrController } from './abr.ts';
 
 const LADDER: NativeStreamVideoVariantDTO[] = [
-  { id: '1080p-8m', label: '1080p-8m', width: 1920, height: 1080, bitrate_bps: 8_000_000, codec: 'avc1.640028', stream_url_template: '/v0' },
-  { id: '720p-3m', label: '720p-3m', width: 1280, height: 720, bitrate_bps: 3_000_000, codec: 'avc1.640028', stream_url_template: '/v1' },
-  { id: '480p-1500k', label: '480p-1500k', width: 854, height: 480, bitrate_bps: 1_500_000, codec: 'avc1.640028', stream_url_template: '/v2' },
+  { id: '1080p-8m', label: '1080p-8m', width: 1920, height: 1080, bitrate_bps: 8_000_000, codec: 'avc1.640028', init_url: '/v0/init.mp4', segment_url_template: '/v0/seg/{index}.m4s' },
+  { id: '720p-3m', label: '720p-3m', width: 1280, height: 720, bitrate_bps: 3_000_000, codec: 'avc1.640028', init_url: '/v1/init.mp4', segment_url_template: '/v1/seg/{index}.m4s' },
+  { id: '480p-1500k', label: '480p-1500k', width: 854, height: 480, bitrate_bps: 1_500_000, codec: 'avc1.640028', init_url: '/v2/init.mp4', segment_url_template: '/v2/seg/{index}.m4s' },
 ];
 
 test('ABR steps down under sustained low throughput and avoids flapping on upgrade', () => {

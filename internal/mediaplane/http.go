@@ -20,9 +20,6 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/direct", s.handleDirect)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/download", s.handleDownload)
 
-	// Native mediaframe.v1 progressive CMAF stream (MSE / ManagedMediaSource)
-	mux.HandleFunc("GET /media/v1/assets/{assetId}/stream", s.handleNativeStream)
-
 	// Tier 1: Pure-Go CMAF Remux
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/master.m3u8", s.handleRemuxMaster)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/{track}/main.m3u8", s.handleRemuxPlaylist)
@@ -525,6 +522,9 @@ func parseAssetID(raw string) (int64, error) {
 }
 
 func parseM4SSegmentIndex(segment string) (int, error) {
+	if segment == "at.m4s" {
+		return seekByTimeSegmentIndex, nil
+	}
 	raw, ok := strings.CutSuffix(segment, ".m4s")
 	if !ok || raw == "" {
 		return -1, ErrInvalidSegment
