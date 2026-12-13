@@ -444,3 +444,35 @@ func TestRealRustBuildMediaIndexParityAndRemux(t *testing.T) {
 		t.Fatal("remux video/seg/0.m4s missing moof/mdat boxes")
 	}
 }
+
+// testGoMediaIndexBuilder implements mediaplane.MediaIndexBuilder for pure-Go
+// cmd/goby unit tests that do not launch a compiled Rust goby-gpu-helper binary.
+type testGoMediaIndexBuilder struct{}
+
+var _ mediaplane.MediaIndexBuilder = testGoMediaIndexBuilder{}
+
+func (testGoMediaIndexBuilder) BuildMediaIndex(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	sourceMtimeNS int64,
+	videoIdx int,
+	audioIdxs []int,
+) ([]byte, error) {
+	ra, size, err := backend.OpenReaderAt(ctx, relPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = ra.Close() }()
+
+	idx, err := cmaf.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
+	if err != nil && len(audioIdxs) > 0 {
+		idx, err = cmaf.IndexMultiAudio(ra, size, videoIdx, nil)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return cmaf.MarshalMultiAudioIndex(idx, sourceMtimeNS, cmaf.IndexEncodeOptions{
+		IncludePrebuiltInits: true,
+	})
+}

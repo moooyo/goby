@@ -1,0 +1,603 @@
+package cmaf
+
+import (
+	"io"
+	"math"
+	"sort"
+)
+
+type mp4STTSEntry struct {
+	count uint32
+	delta uint32
+}
+
+type mp4CTTSEntry struct {
+	count  uint32
+	offset int32
+}
+
+type mp4TimeCheckpoint struct {
+	sampleIdx   uint32
+	entryIdx    uint32
+	entryOffset uint32
+	cumDTS      int64
+}
+
+type mp4CTSCheckpoint struct {
+	sampleIdx   uint32
+	entryIdx    uint32
+	entryOffset uint32
+}
+
+type mp4STSCEntry struct {
+	firstChunk      uint32 // 1-based
+	samplesPerChunk uint32
+	firstSample     uint32 // 0-based cumulative sample index at firstChunk
+}
+
+type mp4TrackTable struct {
+	cfg           TrackConfig
+	sampleCount   uint32
+	constSize     uint32   // non-zero when stsz has uniform sample size
+	sampleSizes   []uint32 // nil when constSize != 0
+	stco32        []uint32 // populated when stco is present
+	co64          []uint64 // populated when co64 is present
+	stsc          []mp4STSCEntry
+	stss          []uint32 // 1-based sync sample indices; nil means all samples are sync
+	hasSTSS       bool
+	stts          []mp4STTSEntry
+	sttsCheckpts  []mp4TimeCheckpoint
+	ctts          []mp4CTTSEntry
+	cttsCheckpts  []mp4CTSCheckpoint
+	totalDuration int64
+
+	// Edit list timing adjustments (in track media timescale):
+	// effectivePTS(i) = dts(i) + cts(i) + editShift
+	// Muxing uses adjDTS(i) = dts(i) + dtsShift, adjCTS(i) = cts(i) + ctsShift,
+	// with dtsShift + ctsShift == editShift and adjDTS >= 0 for all emitted samples.
+	editShift int64
+	dtsShift  int64
+	ctsShift  int32
+	rawELST   []byte
+}
+
+func readFullAt(r io.ReaderAt, buf []byte, off int64) (int, error) {
+	n, err := r.ReadAt(buf, off)
+	if err == io.EOF && n == len(buf) {
+		return n, nil
+	}
+	return n, err
+}
+
+func populateSTSCFirstSamples(entries []mp4STSCEntry) error {
+	if len(entries) == 0 {
+		return ErrFallback{Reason: "mp4_truncated_stsc"}
+	}
+	var cumSamples uint64
+	for i := range entries {
+		firstChunk := entries[i].firstChunk
+		spc := entries[i].samplesPerChunk
+		if firstChunk == 0 || spc == 0 || (i > 0 && firstChunk <= entries[i-1].firstChunk) {
+			return ErrFallback{Reason: "mp4_invalid_stsc"}
+		}
+		if i > 0 {
+			chunksInPrev := uint64(firstChunk - entries[i-1].firstChunk)
+			cumSamples += chunksInPrev * uint64(entries[i-1].samplesPerChunk)
+			if cumSamples > math.MaxUint32 {
+				return ErrFallback{Reason: "mp4_invalid_stsc"}
+			}
+		}
+		entries[i].firstSample = uint32(cumSamples)
+	}
+	return nil
+}
+
+func buildSTTSCheckpoints(entries []mp4STTSEntry, memSoFar int64) ([]mp4TimeCheckpoint, int64, int64, error) {
+	var checkpoints []mp4TimeCheckpoint
+	var curSample uint32
+	var curDTS int64
+	var nextCk uint32
+
+	for i, e := range entries {
+		if e.count == 0 {
+			continue
+		}
+		runEnd := curSample + e.count
+		if runEnd < curSample {
+			return nil, 0, 0, ErrFallback{Reason: "mp4_invalid_stts"}
+		}
+		for nextCk < runEnd {
+			inRun := nextCk - curSample
+			checkpoints = append(checkpoints, mp4TimeCheckpoint{
+				sampleIdx:   nextCk,
+				entryIdx:    uint32(i),
+				entryOffset: inRun,
+				cumDTS:      curDTS + int64(inRun)*int64(e.delta),
+			})
+			if memSoFar+int64(len(checkpoints))*24 > MaxIndexMemoryBytes {
+				return nil, 0, 0, ErrFallback{Reason: "mp4_index_too_large"}
+			}
+			if nextCk > math.MaxUint32-MP4TimeCheckpointInterval {
+				nextCk = math.MaxUint32
+				break
+			}
+			nextCk += MP4TimeCheckpointInterval
+		}
+		curSample = runEnd
+		curDTS += int64(e.count) * int64(e.delta)
+	}
+	return checkpoints, curDTS, int64(len(checkpoints)) * 24, nil
+}
+
+func buildCTTSCheckpoints(entries []mp4CTTSEntry, memSoFar int64) ([]mp4CTSCheckpoint, int64, error) {
+	var checkpoints []mp4CTSCheckpoint
+	var curSample uint32
+	var nextCk uint32
+
+	for i, e := range entries {
+		if e.count == 0 {
+			continue
+		}
+		runEnd := curSample + e.count
+		if runEnd < curSample {
+			return nil, 0, ErrFallback{Reason: "mp4_invalid_ctts"}
+		}
+		for nextCk < runEnd {
+			checkpoints = append(checkpoints, mp4CTSCheckpoint{
+				sampleIdx:   nextCk,
+				entryIdx:    uint32(i),
+				entryOffset: nextCk - curSample,
+			})
+			if memSoFar+int64(len(checkpoints))*12 > MaxIndexMemoryBytes {
+				return nil, 0, ErrFallback{Reason: "mp4_index_too_large"}
+			}
+			if nextCk > math.MaxUint32-MP4TimeCheckpointInterval {
+				nextCk = math.MaxUint32
+				break
+			}
+			nextCk += MP4TimeCheckpointInterval
+		}
+		curSample = runEnd
+	}
+	return checkpoints, int64(len(checkpoints)) * 12, nil
+}
+
+func (t *mp4TrackTable) chunkCount() uint32 {
+	if len(t.co64) > 0 {
+		return uint32(len(t.co64))
+	}
+	return uint32(len(t.stco32))
+}
+
+func (t *mp4TrackTable) chunkOffset(chunkIdx uint32) (int64, bool) {
+	if len(t.co64) > 0 {
+		if int(chunkIdx) >= len(t.co64) {
+			return 0, false
+		}
+		return int64(t.co64[chunkIdx]), true
+	}
+	if int(chunkIdx) >= len(t.stco32) {
+		return 0, false
+	}
+	return int64(t.stco32[chunkIdx]), true
+}
+
+func (t *mp4TrackTable) sampleSize(idx int) uint32 {
+	if t.constSize != 0 {
+		return t.constSize
+	}
+	if idx < 0 || idx >= len(t.sampleSizes) {
+		return 0
+	}
+	return t.sampleSizes[idx]
+}
+
+func (t *mp4TrackTable) dtsAt(idx int) int64 {
+	if idx <= 0 || len(t.stts) == 0 {
+		return 0
+	}
+	uIdx := uint32(idx)
+	ckIdx := int(uIdx / MP4TimeCheckpointInterval)
+	var eIdx, eOff, curSample uint32
+	var dts int64
+	if ckIdx < len(t.sttsCheckpts) {
+		ck := t.sttsCheckpts[ckIdx]
+		eIdx = ck.entryIdx
+		eOff = ck.entryOffset
+		curSample = ck.sampleIdx
+		dts = ck.cumDTS
+	} else if len(t.sttsCheckpts) > 0 {
+		ck := t.sttsCheckpts[len(t.sttsCheckpts)-1]
+		eIdx = ck.entryIdx
+		eOff = ck.entryOffset
+		curSample = ck.sampleIdx
+		dts = ck.cumDTS
+	}
+	for int(eIdx) < len(t.stts) && curSample < uIdx {
+		avail := t.stts[eIdx].count - eOff
+		need := uIdx - curSample
+		if need < avail {
+			dts += int64(need) * int64(t.stts[eIdx].delta)
+			return dts
+		}
+		dts += int64(avail) * int64(t.stts[eIdx].delta)
+		curSample += avail
+		eIdx++
+		eOff = 0
+	}
+	return dts
+}
+
+func (t *mp4TrackTable) durationAt(idx int) uint32 {
+	if idx < 0 || len(t.stts) == 0 {
+		return 0
+	}
+	uIdx := uint32(idx)
+	ckIdx := int(uIdx / MP4TimeCheckpointInterval)
+	var eIdx, eOff, curSample uint32
+	if ckIdx < len(t.sttsCheckpts) {
+		ck := t.sttsCheckpts[ckIdx]
+		eIdx = ck.entryIdx
+		eOff = ck.entryOffset
+		curSample = ck.sampleIdx
+	} else if len(t.sttsCheckpts) > 0 {
+		ck := t.sttsCheckpts[len(t.sttsCheckpts)-1]
+		eIdx = ck.entryIdx
+		eOff = ck.entryOffset
+		curSample = ck.sampleIdx
+	}
+	for int(eIdx) < len(t.stts) {
+		avail := t.stts[eIdx].count - eOff
+		if uIdx < curSample+avail {
+			return t.stts[eIdx].delta
+		}
+		curSample += avail
+		eIdx++
+		eOff = 0
+	}
+	return t.stts[len(t.stts)-1].delta
+}
+
+func (t *mp4TrackTable) ctsAt(idx int) int32 {
+	if idx < 0 || len(t.ctts) == 0 {
+		return 0
+	}
+	uIdx := uint32(idx)
+	ckIdx := int(uIdx / MP4TimeCheckpointInterval)
+	var eIdx, eOff, curSample uint32
+	if ckIdx < len(t.cttsCheckpts) {
+		ck := t.cttsCheckpts[ckIdx]
+		eIdx = ck.entryIdx
+		eOff = ck.entryOffset
+		curSample = ck.sampleIdx
+	} else if len(t.cttsCheckpts) > 0 {
+		ck := t.cttsCheckpts[len(t.cttsCheckpts)-1]
+		eIdx = ck.entryIdx
+		eOff = ck.entryOffset
+		curSample = ck.sampleIdx
+	}
+	for int(eIdx) < len(t.ctts) {
+		avail := t.ctts[eIdx].count - eOff
+		if uIdx < curSample+avail {
+			return t.ctts[eIdx].offset
+		}
+		curSample += avail
+		eIdx++
+		eOff = 0
+	}
+	return 0
+}
+
+func (t *mp4TrackTable) sampleAtDTS(targetDTS int64) int {
+	if targetDTS <= 0 || t.sampleCount == 0 || len(t.stts) == 0 {
+		return 0
+	}
+	if targetDTS >= t.totalDuration {
+		return int(t.sampleCount)
+	}
+	var eIdx, eOff, curSample uint32
+	var dts int64
+	if len(t.sttsCheckpts) > 0 {
+		ckPos := sort.Search(len(t.sttsCheckpts), func(i int) bool {
+			return t.sttsCheckpts[i].cumDTS > targetDTS
+		}) - 1
+		if ckPos < 0 {
+			ckPos = 0
+		}
+		ck := t.sttsCheckpts[ckPos]
+		eIdx = ck.entryIdx
+		eOff = ck.entryOffset
+		curSample = ck.sampleIdx
+		dts = ck.cumDTS
+	}
+	for int(eIdx) < len(t.stts) {
+		e := t.stts[eIdx]
+		avail := e.count - eOff
+		runDur := int64(avail) * int64(e.delta)
+		if dts+runDur > targetDTS {
+			if e.delta == 0 {
+				return int(curSample)
+			}
+			rem := targetDTS - dts
+			step := uint32((rem + int64(e.delta) - 1) / int64(e.delta))
+			return int(curSample + step)
+		}
+		dts += runDur
+		curSample += avail
+		eIdx++
+		eOff = 0
+	}
+	return int(t.sampleCount)
+}
+
+func (t *mp4TrackTable) isSyncSample(idx int) bool {
+	if !t.hasSTSS {
+		return true
+	}
+	target := uint32(idx + 1)
+	pos := sort.Search(len(t.stss), func(i int) bool {
+		return t.stss[i] >= target
+	})
+	return pos < len(t.stss) && t.stss[pos] == target
+}
+
+func (t *mp4TrackTable) locateSampleChunk(sampleIdx uint32) (chunkIdx uint32, chunkFirstSample uint32, spc uint32, ok bool) {
+	if len(t.stsc) == 0 || sampleIdx >= t.sampleCount {
+		return 0, 0, 0, false
+	}
+	pos := sort.Search(len(t.stsc), func(i int) bool {
+		return t.stsc[i].firstSample > sampleIdx
+	}) - 1
+	if pos < 0 {
+		return 0, 0, 0, false
+	}
+	e := t.stsc[pos]
+	rel := sampleIdx - e.firstSample
+	chunkDelta := rel / e.samplesPerChunk
+	chunkIdx = (e.firstChunk - 1) + chunkDelta
+	chunkFirstSample = e.firstSample + chunkDelta*e.samplesPerChunk
+	return chunkIdx, chunkFirstSample, e.samplesPerChunk, true
+}
+
+func (t *mp4TrackTable) sampleOffsetAndSize(idx int) (int64, uint32, error) {
+	if idx < 0 || uint32(idx) >= t.sampleCount {
+		return 0, 0, ErrFallback{Reason: "mp4_sample_out_of_range"}
+	}
+	chunkIdx, chunkFirstSample, _, ok := t.locateSampleChunk(uint32(idx))
+	if !ok {
+		return 0, 0, ErrFallback{Reason: "mp4_invalid_stsc_lookup"}
+	}
+	base, ok := t.chunkOffset(chunkIdx)
+	if !ok {
+		return 0, 0, ErrFallback{Reason: "mp4_chunk_out_of_range"}
+	}
+	if t.constSize != 0 {
+		off := base + int64(uint32(idx)-chunkFirstSample)*int64(t.constSize)
+		return off, t.constSize, nil
+	}
+	off := base
+	for s := int(chunkFirstSample); s < idx; s++ {
+		off += int64(t.sampleSizes[s])
+	}
+	return off, t.sampleSizes[idx], nil
+}
+
+type sampleReadReq struct {
+	trackRole int // 0 = video, 1 = audio
+	samplePos int // index into the track's output sample slice
+	offset    int64
+	size      int
+}
+
+func (t *mp4TrackTable) appendReadReqs(reqs []sampleReadReq, role, start, end int, fileSize int64) ([]sampleReadReq, error) {
+	if start >= end {
+		return reqs, nil
+	}
+	var curChunk uint32
+	var curChunkEndSample uint32
+	var curOffset int64
+	haveChunk := false
+
+	for i := start; i < end; i++ {
+		sz := int(t.sampleSize(i))
+		var off int64
+		if haveChunk && uint32(i) < curChunkEndSample {
+			off = curOffset
+			curOffset += int64(sz)
+		} else {
+			chunkIdx, chunkFirstSample, spc, ok := t.locateSampleChunk(uint32(i))
+			if !ok {
+				return nil, ErrFallback{Reason: "mp4_invalid_stsc_lookup"}
+			}
+			base, ok := t.chunkOffset(chunkIdx)
+			if !ok {
+				return nil, ErrFallback{Reason: "mp4_chunk_out_of_range"}
+			}
+			off = base
+			if t.constSize != 0 {
+				off += int64(uint32(i)-chunkFirstSample) * int64(t.constSize)
+			} else {
+				for s := int(chunkFirstSample); s < i; s++ {
+					off += int64(t.sampleSizes[s])
+				}
+			}
+			curChunk = chunkIdx
+			curChunkEndSample = chunkFirstSample + spc
+			curOffset = off + int64(sz)
+			haveChunk = true
+		}
+		if off < 0 || off+int64(sz) > fileSize {
+			return nil, ErrFallback{Reason: "mp4_sample_past_eof"}
+		}
+		reqs = append(reqs, sampleReadReq{
+			trackRole: role,
+			samplePos: i - start,
+			offset:    off,
+			size:      sz,
+		})
+	}
+	_ = curChunk
+	return reqs, nil
+}
+
+func executeCoalescedReads(r io.ReaderAt, reqs []sampleReadReq, videoBufs, audioBufs [][]byte) error {
+	if len(reqs) == 0 {
+		return nil
+	}
+	sort.Slice(reqs, func(i, j int) bool {
+		return reqs[i].offset < reqs[j].offset
+	})
+
+	i := 0
+	for i < len(reqs) {
+		batchStart := reqs[i].offset
+		batchEnd := batchStart + int64(reqs[i].size)
+		j := i + 1
+		for j < len(reqs) {
+			nextStart := reqs[j].offset
+			nextEnd := nextStart + int64(reqs[j].size)
+			gap := nextStart - batchEnd
+			newEnd := batchEnd
+			if nextEnd > newEnd {
+				newEnd = nextEnd
+			}
+			if gap <= CoalesceMaxGapBytes && newEnd-batchStart <= CoalesceMaxChunkBytes {
+				batchEnd = newEnd
+				j++
+			} else {
+				break
+			}
+		}
+
+		chunkLen := int(batchEnd - batchStart)
+		if chunkLen == 0 {
+			for k := i; k < j; k++ {
+				assignSampleBuf(reqs[k], nil, videoBufs, audioBufs)
+			}
+			i = j
+			continue
+		}
+		buf := make([]byte, chunkLen)
+		if _, err := readFullAt(r, buf, batchStart); err != nil {
+			return err
+		}
+		for k := i; k < j; k++ {
+			rel := int(reqs[k].offset - batchStart)
+			end := rel + reqs[k].size
+			assignSampleBuf(reqs[k], buf[rel:end], videoBufs, audioBufs)
+		}
+		i = j
+	}
+	return nil
+}
+
+func assignSampleBuf(req sampleReadReq, data []byte, videoBufs, audioBufs [][]byte) {
+	if req.trackRole == 0 {
+		videoBufs[req.samplePos] = data
+	} else {
+		audioBufs[req.samplePos] = data
+	}
+}
+
+func buildMP4SegmentTrack(tbl *mp4TrackTable, trackID uint32, start int, bufs [][]byte, isAudio bool) (SegmentTrack, error) {
+	samples := make([]Sample, len(bufs))
+	baseDTS := max(int64(0), tbl.dtsAt(start)+tbl.dtsShift)
+	for i, raw := range bufs {
+		sIdx := start + i
+		norm, err := NormalizeSample(tbl.cfg, raw)
+		if err != nil {
+			return SegmentTrack{}, err
+		}
+		isSync := true
+		if !isAudio {
+			isSync = tbl.isSyncSample(sIdx)
+		}
+		samples[i] = Sample{
+			Data:      norm,
+			Duration:  tbl.durationAt(sIdx),
+			CTSOffset: tbl.ctsAt(sIdx) + tbl.ctsShift,
+			IsSync:    isSync,
+		}
+	}
+	return SegmentTrack{
+		TrackID:             trackID,
+		Codec:               tbl.cfg.Codec,
+		BaseMediaDecodeTime: uint64(baseDTS),
+		Samples:             samples,
+	}, nil
+}
+
+func resolveMP4SegmentWindow(video *mp4TrackTable, seg SegmentSpec, durationMS int64) (vStart, vEnd int, winStartMS, winEndMS int64, isLastSeg bool) {
+	winStartMS, winEndMS = seg.StartMS, seg.EndMS
+	if video != nil && video.sampleCount > 0 {
+		vStart, vEnd = selectMP4VideoRange(video, seg)
+		if vEnd == int(video.sampleCount) {
+			isLastSeg = true
+		}
+		if vEnd > vStart && winEndMS <= winStartMS {
+			startPTS := video.dtsAt(vStart) + int64(video.ctsAt(vStart)) + video.editShift
+			winStartMS = RescaleInt64(startPTS, MillisecondsPerSecond, int64(video.cfg.Timescale))
+			if vEnd < int(video.sampleCount) {
+				endPTS := video.dtsAt(vEnd) + int64(video.ctsAt(vEnd)) + video.editShift
+				winEndMS = RescaleInt64(endPTS, MillisecondsPerSecond, int64(video.cfg.Timescale))
+			} else {
+				winEndMS = durationMS
+			}
+		}
+	} else if seg.EndMS >= durationMS {
+		isLastSeg = true
+	}
+	return vStart, vEnd, winStartMS, winEndMS, isLastSeg
+}
+
+func selectMP4AudioRange(audio *mp4TrackTable, winStartMS, winEndMS int64, isLastSeg bool) (int, int) {
+	if audio.sampleCount == 0 {
+		return 0, 0
+	}
+	ts := int64(audio.cfg.Timescale)
+	approxStartDTS := RescaleInt64(winStartMS, ts, MillisecondsPerSecond) - audio.editShift
+	start := audio.sampleAtDTS(approxStartDTS)
+	for start > 0 {
+		prevPTS := audio.dtsAt(start-1) + int64(audio.ctsAt(start-1)) + audio.editShift
+		if prevPTS < 0 {
+			break
+		}
+		if RescaleInt64(prevPTS, MillisecondsPerSecond, ts) >= winStartMS {
+			start--
+		} else {
+			break
+		}
+	}
+	for start < int(audio.sampleCount) {
+		pts := audio.dtsAt(start) + int64(audio.ctsAt(start)) + audio.editShift
+		if pts >= 0 && RescaleInt64(pts, MillisecondsPerSecond, ts) >= winStartMS {
+			break
+		}
+		start++
+	}
+	if isLastSeg {
+		return start, int(audio.sampleCount)
+	}
+
+	approxEndDTS := RescaleInt64(winEndMS, ts, MillisecondsPerSecond) - audio.editShift
+	end := audio.sampleAtDTS(approxEndDTS)
+	if end < start {
+		end = start
+	}
+	for end > start {
+		prevPTS := audio.dtsAt(end-1) + int64(audio.ctsAt(end-1)) + audio.editShift
+		if RescaleInt64(prevPTS, MillisecondsPerSecond, ts) >= winEndMS {
+			end--
+		} else {
+			break
+		}
+	}
+	for end < int(audio.sampleCount) {
+		pts := audio.dtsAt(end) + int64(audio.ctsAt(end)) + audio.editShift
+		if RescaleInt64(pts, MillisecondsPerSecond, ts) >= winEndMS {
+			break
+		}
+		end++
+	}
+	return start, end
+}

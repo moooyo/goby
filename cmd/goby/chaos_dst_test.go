@@ -1172,8 +1172,9 @@ func TestChaosDST_EventBusReorderDropAndCorruptIndexFallback(t *testing.T) {
 			IdentityRepo:   idRepo,
 			IdentityOpts:   []identity.Option{identity.WithBcryptCost(bcrypt.MinCost)},
 			PlaystateStore: psStore,
-			JobQueue:       jobQueue,
-			AssetResolver:  resolver,
+			JobQueue:          jobQueue,
+			AssetResolver:     resolver,
+			MediaIndexBuilder: testGoMediaIndexBuilder{},
 			PlaystateConfig: playstate.Config{
 				NodeID:        id,
 				FlushInterval: 100 * time.Millisecond,

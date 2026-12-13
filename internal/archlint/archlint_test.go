@@ -276,6 +276,43 @@ func TestNoCLIFfmpegInProductionCode(t *testing.T) {
 	}
 }
 
+// TestNoGoMediaIndexBuilderInProductionCode enforces that production Go code
+// never calls the test-only Go container index builders (cmaf.IndexMultiAudio
+// or cmaf.MarshalMultiAudioIndex). Production goby.idx.v2 index building runs
+// exclusively in the resident Rust goby-gpu-helper (kind="build_index").
+func TestNoGoMediaIndexBuilderInProductionCode(t *testing.T) {
+	root := repoRoot(t)
+	forbiddenCalls := []string{
+		"IndexMultiAudio(",
+		"MarshalMultiAudioIndex(",
+	}
+	for _, top := range []string{"cmd", "internal"} {
+		base := filepath.Join(root, top)
+		_ = filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, path)
+			rel = filepath.ToSlash(rel)
+			if strings.HasPrefix(rel, "internal/kernel/cmaf/test_builder_") {
+				return nil
+			}
+			data, rerr := os.ReadFile(path)
+			if rerr != nil {
+				t.Errorf("read %s: %v", rel, rerr)
+				return nil
+			}
+			src := string(data)
+			for _, token := range forbiddenCalls {
+				if strings.Contains(src, token) {
+					t.Errorf("%s calls %s in production code; production goby.idx.v2 index building must run in Rust goby-gpu-helper", rel, token)
+				}
+			}
+			return nil
+		})
+	}
+}
+
 // TestNoNASPathsInTestsOrScripts enforces the repository-side prohibition against
 // referencing NAS mounts or CIFS/NFS/SMB paths and destructive shared-cache
 // cleanup commands in tests and verification scripts.

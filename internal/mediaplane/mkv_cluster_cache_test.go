@@ -469,8 +469,9 @@ func TestRawMKVDemuxAtEdgeSupportsTrueHDAndSubtitlesInTier2AndTier3(t *testing.T
 
 	mockTC := &mockTranscodeProvider{nodeTag: "mkv-demux"}
 	svc, err := NewService(Config{
-		Signer:     newTestSigner(t),
-		Transcoder: mockTC,
+		Signer:       newTestSigner(t),
+		Transcoder:   mockTC,
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				702: {

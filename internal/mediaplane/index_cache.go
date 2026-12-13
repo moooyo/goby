@@ -53,54 +53,33 @@ func (s *Service) getOrLoadIndex(ctx context.Context, asset AssetMeta, backend s
 			s.indexBlobCorrupt.Add(1)
 		}
 
-		// L3: build goby.idx.v2 via the resident Rust helper when attached,
-		// falling back to direct Go indexing only when the external builder is
-		// unavailable (e.g. unit tests without goby-gpu-helper).
+		// L3: build goby.idx.v2 via the attached MediaIndexBuilder (the resident
+		// Rust goby-gpu-helper background pool in production). Production Go
+		// code never runs container index parsers directly.
 		s.indexBlobMisses.Add(1)
-		var (
-			idx      *cmaf.MultiAudioIndex
-			prebuilt *cmaf.PrebuiltInits
-		)
-		if s.indexBuilder != nil {
-			raw, buildErr := s.indexBuilder.BuildMediaIndex(
-				loadCtx,
-				backend,
-				asset.RelPath,
-				asset.MtimeNS,
-				videoIdx,
-				audioIdxs,
-			)
-			if buildErr == nil {
-				decoded, decPrebuilt, decErr := cmaf.UnmarshalMultiAudioIndex(raw, asset.FileSize)
-				if decErr == nil {
-					idx = decoded
-					prebuilt = decPrebuilt
-				}
-			} else if !errors.Is(buildErr, ErrIndexBuilderUnavailable) {
-				if errors.Is(buildErr, storage.ErrNotFound) || errors.Is(buildErr, storage.ErrOutsideRoot) || errors.Is(buildErr, storage.ErrInvalidPath) {
-					return nil, mapStorageError(buildErr)
-				}
-				return nil, buildErr
-			}
+		if s.indexBuilder == nil {
+			return nil, cmaf.ErrFallback{Reason: "index_builder_unavailable"}
 		}
-
-		if idx == nil {
-			ra, size, err := backend.OpenReaderAt(loadCtx, asset.RelPath)
-			if err != nil {
-				return nil, mapStorageError(err)
+		raw, buildErr := s.indexBuilder.BuildMediaIndex(
+			loadCtx,
+			backend,
+			asset.RelPath,
+			asset.MtimeNS,
+			videoIdx,
+			audioIdxs,
+		)
+		if buildErr != nil {
+			if errors.Is(buildErr, ErrIndexBuilderUnavailable) {
+				return nil, cmaf.ErrFallback{Reason: "index_builder_unavailable"}
 			}
-			defer func() { _ = ra.Close() }()
-
-			idx, err = cmaf.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
-			if err != nil && len(audioIdxs) > 0 {
-				// Fall back to video-only (or MKV auto-discovered) indexing so Tier 2
-				// Demuxed Hybrid can still serve pure-Go CMAF video even when audio
-				// track metadata is out of sync or non-CMAF.
-				idx, err = cmaf.IndexMultiAudio(ra, size, videoIdx, nil)
+			if errors.Is(buildErr, storage.ErrNotFound) || errors.Is(buildErr, storage.ErrOutsideRoot) || errors.Is(buildErr, storage.ErrInvalidPath) {
+				return nil, mapStorageError(buildErr)
 			}
-			if err != nil {
-				return nil, err
-			}
+			return nil, buildErr
+		}
+		idx, prebuilt, decErr := cmaf.UnmarshalMultiAudioIndex(raw, asset.FileSize)
+		if decErr != nil {
+			return nil, decErr
 		}
 
 		if s.onIndexMiss != nil && isCMAFIndexableContainer(asset.Container, asset.RelPath) {

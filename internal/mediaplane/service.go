@@ -218,6 +218,7 @@ type Config struct {
 	MKVClusterCacheMaxBytes int64
 	GridDurationMS          int64
 	LLHLSBlockTimeout       time.Duration
+	IndexBuilder            MediaIndexBuilder
 	OnIndexMiss             func(ctx context.Context, asset AssetMeta)
 	Now                     func() time.Time
 }
@@ -302,6 +303,7 @@ func NewService(cfg Config) (*Service, error) {
 		clusterCache:      newMKVClusterCache(cfg.MKVClusterCacheMaxBytes),
 		imaging:           newImageService(defaultImageCacheEntries, defaultImageCacheBytes),
 		llhls:             newLLHLSTracker(defaultLLHLSMaxStreams),
+		indexBuilder:      cfg.IndexBuilder,
 		onIndexMiss:       cfg.OnIndexMiss,
 		onIndexMissSem:    make(chan struct{}, 16),
 	}, nil

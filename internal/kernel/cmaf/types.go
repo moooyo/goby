@@ -6,7 +6,6 @@ package cmaf
 
 import (
 	"errors"
-	"io"
 	"math/bits"
 	"strings"
 )
@@ -286,55 +285,6 @@ func (s SegmentSpec) DurationMS() int64 {
 	return s.EndMS - s.StartMS
 }
 
-// Index holds bounded container metadata and sample/cue tables for MP4 or MKV.
-type Index struct {
-	Container  string // "mp4" or "mkv"
-	DurationMS int64
-	VideoTrack *TrackConfig
-	AudioTrack *TrackConfig
-	Keyframes  []Keyframe
-
-	memoryBytes int64
-	mp4         *mp4Index
-	mkv         *mkvIndex
-}
-
-// Tracks returns the active TrackConfigs (video first, then audio) ready for BuildInitSegment.
-func (idx *Index) Tracks() []TrackConfig {
-	if idx == nil {
-		return nil
-	}
-	tracks := make([]TrackConfig, 0, 2)
-	if idx.VideoTrack != nil {
-		tracks = append(tracks, *idx.VideoTrack)
-	}
-	if idx.AudioTrack != nil {
-		tracks = append(tracks, *idx.AudioTrack)
-	}
-	return tracks
-}
-
-// MemoryBytes returns the approximate in-memory footprint of the parsed index tables.
-func (idx *Index) MemoryBytes() int64 {
-	if idx == nil {
-		return 0
-	}
-	return idx.memoryBytes
-}
-
-// Segments partitions the indexed media into keyframe-aligned SegmentSpecs targeting
-// at least targetDurationMS per segment (defaulting to DefaultSegmentDurationMS when <= 0).
-func (idx *Index) Segments(targetDurationMS int64) []SegmentSpec {
-	if idx == nil {
-		return nil
-	}
-	totalVideoSamples := 0
-	if idx.mp4 != nil && idx.mp4.video != nil {
-		totalVideoSamples = int(idx.mp4.video.sampleCount)
-	}
-	return partitionSegments(idx.Keyframes, 0, idx.DurationMS, totalVideoSamples, targetDurationMS)
-}
-
 func partitionSegments(keyframes []Keyframe, originMS, durationMS int64, totalVideoSamples int, targetDurationMS int64) []SegmentSpec {
 	if targetDurationMS <= 0 {
 		targetDurationMS = DefaultSegmentDurationMS
@@ -374,22 +324,6 @@ func partitionSegments(keyframes []Keyframe, originMS, durationMS int64, totalVi
 		i = j
 	}
 	return segs
-}
-
-// ReadSegment extracts and normalizes media samples for seg from r, returning
-// SegmentTracks ready to pass directly to BuildMediaSegment.
-func (idx *Index) ReadSegment(r io.ReaderAt, seg SegmentSpec) ([]SegmentTrack, error) {
-	if idx == nil || r == nil {
-		return nil, ErrFallback{Reason: "nil_index_or_reader"}
-	}
-	switch idx.Container {
-	case "mp4":
-		return idx.readMP4Segment(r, seg)
-	case "mkv":
-		return idx.readMKVSegment(r, seg)
-	default:
-		return nil, ErrFallback{Reason: "unknown_container"}
-	}
 }
 
 // RescaleInt64 computes round-to-nearest (val * num) / den using 128-bit

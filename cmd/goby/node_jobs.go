@@ -429,58 +429,29 @@ func (n *Node) registerJobHandlers(
 			}
 		}
 
-		videoIdx, audioIdxs := mediaplane.ResolveIndexTrackSelection(asset)
-		var raw []byte
-		if n.bgPool != nil && n.bgPool.Enabled() {
-			rustRaw, rustErr := runRustBuildMediaIndex(
-				ctx,
-				n.bgPool,
-				backend,
-				asset.RelPath,
-				asset.MtimeNS,
-				videoIdx,
-				audioIdxs,
-			)
-			if rustErr == nil {
-				raw = rustRaw
-			} else if errors.Is(rustErr, storage.ErrNotFound) {
-				return nil
-			} else if errors.Is(rustErr, cmaf.ErrUnsupported) {
-				publishMarkersIfUpdated()
-				return nil
-			} else if !errors.Is(rustErr, gpupool.ErrFallbackRequired) {
-				return rustErr
-			}
+		if n.indexBuilder == nil {
+			publishMarkersIfUpdated()
+			return nil
 		}
 
-		if len(raw) == 0 {
-			ra, size, err := backend.OpenReaderAt(ctx, asset.RelPath)
-			if err != nil {
-				if errors.Is(err, storage.ErrNotFound) {
-					return nil
-				}
-				return err
+		videoIdx, audioIdxs := mediaplane.ResolveIndexTrackSelection(asset)
+		raw, buildErr := n.indexBuilder.BuildMediaIndex(
+			ctx,
+			backend,
+			asset.RelPath,
+			asset.MtimeNS,
+			videoIdx,
+			audioIdxs,
+		)
+		if buildErr != nil {
+			if errors.Is(buildErr, storage.ErrNotFound) {
+				return nil
 			}
-			defer func() { _ = ra.Close() }()
-
-			idx, err := cmaf.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
-			if err != nil && len(audioIdxs) > 0 {
-				idx, err = cmaf.IndexMultiAudio(ra, size, videoIdx, nil)
+			if errors.Is(buildErr, cmaf.ErrUnsupported) || errors.Is(buildErr, mediaplane.ErrIndexBuilderUnavailable) {
+				publishMarkersIfUpdated()
+				return nil
 			}
-			if err != nil {
-				if errors.Is(err, cmaf.ErrUnsupported) {
-					publishMarkersIfUpdated()
-					return nil
-				}
-				return err
-			}
-
-			raw, err = cmaf.MarshalMultiAudioIndex(idx, asset.MtimeNS, cmaf.IndexEncodeOptions{
-				IncludePrebuiltInits: true,
-			})
-			if err != nil {
-				return fmt.Errorf("jobs: marshal media index for asset %d: %w", asset.AssetID, err)
-			}
+			return buildErr
 		}
 
 		blobKey, _, err := n.blobs.Put(ctx, bytes.NewReader(raw))

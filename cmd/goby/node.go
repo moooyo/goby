@@ -112,6 +112,7 @@ type Dependencies struct {
 	LiveBlobKeyLister     LiveBlobKeyLister
 	ExternalSubtitleStore ExternalSubtitleStore
 	MediaIndexStore       MediaIndexStore
+	MediaIndexBuilder     mediaplane.MediaIndexBuilder
 	AssetLibraryResolver  func(ctx context.Context, assetID int64) (int64, bool)
 	AssetItemResolver     func(ctx context.Context, assetID int64) (int64, bool)
 	LibraryAdmin          adminapi.LibraryAdmin
@@ -151,6 +152,7 @@ type Node struct {
 	localHW          ffmpeg.HardwareMatrix
 	warmPool         *gpupool.Pool
 	bgPool           *gpupool.Pool
+	indexBuilder     mediaplane.MediaIndexBuilder
 	searchClient     *search.Client
 	searchSyncer     *catalog.SearchSyncer
 	searchRestarts   *atomic.Int64
@@ -755,7 +757,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			}
 			return out.Bytes(), ct, nil
 		})
-		mediaPlaneSvc.SetMediaIndexBuilder(&rustMediaIndexBuilder{pool: bgPool})
+	}
+	indexBuilder := deps.MediaIndexBuilder
+	if indexBuilder == nil && bgPool != nil {
+		indexBuilder = &rustMediaIndexBuilder{pool: bgPool}
+	}
+	if indexBuilder != nil {
+		mediaPlaneSvc.SetMediaIndexBuilder(indexBuilder)
 	}
 
 	diagnostics := playback.NewDecisionLog(256)
@@ -942,6 +950,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		localHW:         localHW,
 		warmPool:        warmPool,
 		bgPool:          bgPool,
+		indexBuilder:    indexBuilder,
 		searchClient:    searchClient,
 		searchSyncer:    searchSyncer,
 		searchRestarts:  searchRestarts,

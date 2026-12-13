@@ -12,11 +12,42 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
+
+type testGoMediaIndexBuilder struct{}
+
+var _ mediaplane.MediaIndexBuilder = testGoMediaIndexBuilder{}
+
+func (testGoMediaIndexBuilder) BuildMediaIndex(
+	ctx context.Context,
+	backend storage.Backend,
+	relPath string,
+	sourceMtimeNS int64,
+	videoIdx int,
+	audioIdxs []int,
+) ([]byte, error) {
+	ra, size, err := backend.OpenReaderAt(ctx, relPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = ra.Close() }()
+
+	idx, err := cmaf.IndexMultiAudio(ra, size, videoIdx, audioIdxs)
+	if err != nil && len(audioIdxs) > 0 {
+		idx, err = cmaf.IndexMultiAudio(ra, size, videoIdx, nil)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return cmaf.MarshalMultiAudioIndex(idx, sourceMtimeNS, cmaf.IndexEncodeOptions{
+		IncludePrebuiltInits: true,
+	})
+}
 
 func buildMinimalSubtitleMKV(t *testing.T) []byte {
 	t.Helper()
@@ -127,7 +158,8 @@ func TestEmbySubtitleOnTheFlyMKVFallbackWhenBlobKeyEmpty(t *testing.T) {
 		t.Fatalf("NewSigner: %v", err)
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer: signer,
+		Signer:       signer,
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &singleMKVAssetResolver{
 			meta: mediaplane.AssetMeta{
 				AssetID:       9001,

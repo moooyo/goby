@@ -977,7 +977,8 @@ func TestEmbyLegacyTVZeroTranscodeTSHLS(t *testing.T) {
 
 	// MediaPlane has NO Transcoder (proves zero FFmpeg execution).
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer: signer,
+		Signer:       signer,
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &testAssetResolver{
 			backend: memBackend,
 			assets: map[int64]mediaplane.AssetMeta{

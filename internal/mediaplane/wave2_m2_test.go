@@ -43,10 +43,11 @@ func TestWave2DecoupledTier3CrossAudioSegcacheSharingAndSubtitles(t *testing.T) 
 	mockTC := &mockTranscodeProvider{nodeTag: "node-1"}
 
 	svc, err := NewService(Config{
-		Signer:     newTestSigner(t),
-		Segments:   segStore,
-		Blobs:      blobStore,
-		Transcoder: mockTC,
+		Signer:       newTestSigner(t),
+		Segments:     segStore,
+		Blobs:        blobStore,
+		Transcoder:   mockTC,
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				9501: {
@@ -225,6 +226,7 @@ func TestWave2PlayableSegmentsWindowAcrossAllTiers(t *testing.T) {
 		Blobs:          blobStore,
 		Transcoder:     mockTC,
 		GridDurationMS: 4000,
+		IndexBuilder:   testGoMediaIndexBuilder{},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				9601: {
@@ -378,8 +380,9 @@ func TestWave2PureGoMPEGTSFinalMuxingFromSharedCMAFSegcache(t *testing.T) {
 
 	cmafTC := &cmafStubTranscoder{vInit: vInit, vSeg: vSeg0, aInit: aInit, aSeg: aSeg0}
 	svc, err := NewService(Config{
-		Signer:     newTestSigner(t),
-		Transcoder: cmafTC,
+		Signer:       newTestSigner(t),
+		Transcoder:   cmafTC,
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				9701: {

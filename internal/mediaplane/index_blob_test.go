@@ -187,9 +187,10 @@ func TestCorruptIndexBlobFallsBackToStorageAndSelfHeals(t *testing.T) {
 
 	missCh := make(chan AssetMeta, 1)
 	svc, err := NewService(Config{
-		Signer: newTestSigner(t),
-		Assets: resolver,
-		Blobs:  blobStore,
+		Signer:       newTestSigner(t),
+		Assets:       resolver,
+		Blobs:        blobStore,
+		IndexBuilder: testGoMediaIndexBuilder{},
 		OnIndexMiss: func(_ context.Context, asset AssetMeta) {
 			select {
 			case missCh <- asset:

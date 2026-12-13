@@ -356,8 +356,9 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 		t.Fatalf("NewSigner: %v", err)
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer:      signer,
-		Revocations: idSvc.RevocationCache(),
+		Signer:       signer,
+		Revocations:  idSvc.RevocationCache(),
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &testAssetResolver{
 			assets: map[int64]mediaplane.AssetMeta{
 				movieAssetID: {
@@ -1111,8 +1112,9 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 		t.Fatalf("NewSigner: %v", err)
 	}
 	mpSvc, err := mediaplane.NewService(mediaplane.Config{
-		Signer:      signer,
-		Revocations: idSvc.RevocationCache(),
+		Signer:       signer,
+		Revocations:  idSvc.RevocationCache(),
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &testAssetResolver{
 			assets: map[int64]mediaplane.AssetMeta{
 				movieAssetID: {

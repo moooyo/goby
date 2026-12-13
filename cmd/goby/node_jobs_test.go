@@ -760,8 +760,9 @@ func TestBuildMediaIndexJobOnMissSelfHealBlobGCAndColdNode(t *testing.T) {
 		Bus:             evBus,
 		Blobs:           blobStore,
 		JobQueue:        jobQueue,
-		AssetResolver:   resolverStore,
-		MediaIndexStore: resolverStore,
+		AssetResolver:     resolverStore,
+		MediaIndexStore:   resolverStore,
+		MediaIndexBuilder: testGoMediaIndexBuilder{},
 		LiveBlobKeyLister: func(_ context.Context) (map[string]struct{}, error) {
 			return resolverStore.liveKeys(), nil
 		},

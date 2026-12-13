@@ -109,6 +109,7 @@ func TestZeroCompatNativeLoop(t *testing.T) {
 		IngestRepo:            catStore,
 		JobQueue:              jobs.NewMemoryQueue(),
 		AssetResolver:         catStore,
+		MediaIndexBuilder:     testGoMediaIndexBuilder{},
 		LibraryTargetResolver: catStore.LibraryTarget,
 		JobsConfig: jobs.RunnerConfig{
 			NodeID:           "node-native",
@@ -504,9 +505,10 @@ func TestTwoNodeHomogeneousHAAndInstantRevocation(t *testing.T) {
 			PlaystateStore:  sharedPlaystateStore,
 			MetadataRepo:    sharedMetaRepo,
 			IngestRepo:      sharedCatalog,
-			JobQueue:        jobs.NewMemoryQueue(),
-			AssetResolver:   sharedCatalog,
-			TranscodeRunner: runner,
+			JobQueue:          jobs.NewMemoryQueue(),
+			AssetResolver:     sharedCatalog,
+			MediaIndexBuilder: testGoMediaIndexBuilder{},
+			TranscodeRunner:   runner,
 			SchedulerConfig: schedCfg,
 		})
 		if err != nil {

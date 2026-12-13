@@ -957,7 +957,7 @@ func TestMP4EndToEndIndexAndMux(t *testing.T) {
 	}, nil, nil, 1024)
 
 	r := bytes.NewReader(mp4Bytes)
-	idx, err := IndexMP4(r, int64(len(mp4Bytes)), 0, 1)
+	idx, err := testIndexMP4(r, int64(len(mp4Bytes)), 0, 1)
 	if err != nil {
 		t.Fatalf("IndexMP4: %v", err)
 	}
@@ -971,7 +971,7 @@ func TestMP4EndToEndIndexAndMux(t *testing.T) {
 		t.Fatalf("unexpected keyframe timestamps: %+v", idx.Keyframes)
 	}
 
-	initSeg, err := BuildInitSegment(idx.Tracks())
+	initSeg, err := BuildInitSegment(testIndexTracks(idx))
 	if err != nil {
 		t.Fatalf("BuildInitSegment: %v", err)
 	}
@@ -985,7 +985,7 @@ func TestMP4EndToEndIndexAndMux(t *testing.T) {
 	totalAudioSeen := 0
 	for i, segSpec := range segs {
 		cr := &countingReaderAt{r: r}
-		segTracks, err := idx.ReadSegment(cr, segSpec)
+		segTracks, err := testReadSegment(idx, cr, segSpec)
 		if err != nil {
 			t.Fatalf("ReadSegment[%d]: %v", i, err)
 		}
@@ -1061,7 +1061,7 @@ func TestMP4CheckpointsAndCoalesceGapCap(t *testing.T) {
 		},
 	}, nil, nil, 0)
 
-	idx, err := IndexMP4(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, -1)
+	idx, err := testIndexMP4(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, -1)
 	if err != nil {
 		t.Fatalf("IndexMP4: %v", err)
 	}
@@ -1115,12 +1115,12 @@ func TestMP4CheckpointsAndCoalesceGapCap(t *testing.T) {
 		},
 	}, nil, nil, 70<<10)
 
-	idxGap, err := IndexMP4(bytes.NewReader(mp4BigGap), int64(len(mp4BigGap)), 0, -1)
+	idxGap, err := testIndexMP4(bytes.NewReader(mp4BigGap), int64(len(mp4BigGap)), 0, -1)
 	if err != nil {
 		t.Fatalf("IndexMP4 bigGap: %v", err)
 	}
 	cr := &countingReaderAt{r: bytes.NewReader(mp4BigGap)}
-	if _, err := idxGap.ReadSegment(cr, SegmentSpec{StartVideoSample: 0, EndVideoSample: 2}); err != nil {
+	if _, err := testReadSegment(idxGap, cr, SegmentSpec{StartVideoSample: 0, EndVideoSample: 2}); err != nil {
 		t.Fatalf("ReadSegment bigGap: %v", err)
 	}
 	if cr.calls != 2 {
@@ -1227,7 +1227,7 @@ func TestMP4FallbackCases(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := IndexMP4(bytes.NewReader(tc.data), int64(len(tc.data)), 0, -1)
+			_, err := testIndexMP4(bytes.NewReader(tc.data), int64(len(tc.data)), 0, -1)
 			if !errors.Is(err, ErrUnsupported) {
 				t.Fatalf("expected ErrUnsupported, got %v", err)
 			}
@@ -1521,7 +1521,7 @@ func TestMKVEndToEndIndexBFramesAndAudioBoundary(t *testing.T) {
 			mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), segBody}, nil)
 			r := bytes.NewReader(mkvBytes)
 
-			idx, err := IndexMKV(r, int64(len(mkvBytes)), 0, 1)
+			idx, err := testIndexMKV(r, int64(len(mkvBytes)), 0, 1)
 			if err != nil {
 				t.Fatalf("IndexMKV: %v", err)
 			}
@@ -1532,7 +1532,7 @@ func TestMKVEndToEndIndexBFramesAndAudioBoundary(t *testing.T) {
 				t.Fatalf("Keyframes = %d, want 2", len(idx.Keyframes))
 			}
 
-			initSeg, err := BuildInitSegment(idx.Tracks())
+			initSeg, err := BuildInitSegment(testIndexTracks(idx))
 			if err != nil {
 				t.Fatalf("BuildInitSegment: %v", err)
 			}
@@ -1543,7 +1543,7 @@ func TestMKVEndToEndIndexBFramesAndAudioBoundary(t *testing.T) {
 				t.Fatalf("Segments = %d, want 2", len(segs))
 			}
 
-			tr0, err := idx.ReadSegment(r, segs[0])
+			tr0, err := testReadSegment(idx, r, segs[0])
 			if err != nil {
 				t.Fatalf("ReadSegment[0]: %v", err)
 			}
@@ -1578,7 +1578,7 @@ func TestMKVEndToEndIndexBFramesAndAudioBoundary(t *testing.T) {
 				}
 			}
 
-			tr1, err := idx.ReadSegment(r, segs[1])
+			tr1, err := testReadSegment(idx, r, segs[1])
 			if err != nil {
 				t.Fatalf("ReadSegment[1]: %v", err)
 			}
@@ -1648,14 +1648,14 @@ func TestMKVAC3FrameConfigSynthesis(t *testing.T) {
 	cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
 	mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
 
-	idx, err := IndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), -1, 0)
+	idx, err := testIndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), -1, 0)
 	if err != nil {
 		t.Fatalf("IndexMKV AC3: %v", err)
 	}
-	if idx.AudioTrack == nil || idx.AudioTrack.Codec != CodecAC3 || len(idx.AudioTrack.CodecConfig) != 3 {
-		t.Fatalf("expected synthesized 3-byte dac3, got %+v", idx.AudioTrack)
+	if len(idx.AudioTracks) == 0 || idx.AudioTracks[0].Config.Codec != CodecAC3 || len(idx.AudioTracks[0].Config.CodecConfig) != 3 {
+		t.Fatalf("expected synthesized 3-byte dac3, got %+v", idx.AudioTracks)
 	}
-	initSeg, err := BuildInitSegment(idx.Tracks())
+	initSeg, err := BuildInitSegment(testIndexTracks(idx))
 	if err != nil {
 		t.Fatalf("BuildInitSegment AC3: %v", err)
 	}
@@ -1684,7 +1684,7 @@ func TestMKVFallbackCases(t *testing.T) {
 			ebmlElem(mkvIDSimpleBlock, makeMKVSimpleBlock(1, 0, true, MKVLacingNone, []byte{0, 0, 0, 2, 0x65, 1}))...,
 		))
 		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0}, nil)
-		_, err := IndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
+		_, err := testIndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
 		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ErrFallback{Reason: "mkv_no_cues"}) {
 			t.Fatalf("expected mkv_no_cues, got %v", err)
 		}
@@ -1703,7 +1703,7 @@ func TestMKVFallbackCases(t *testing.T) {
 		c0 := ebmlElem(mkvIDCluster, ebmlUintElem(mkvIDClusterTimestamp, 0))
 		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
 		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
-		_, err := IndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
+		_, err := testIndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
 		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ErrFallback{Reason: "mkv_encrypted"}) {
 			t.Fatalf("expected mkv_encrypted, got %v", err)
 		}
@@ -1726,7 +1726,7 @@ func TestMKVFallbackCases(t *testing.T) {
 		c0 := ebmlElem(mkvIDCluster, ebmlUintElem(mkvIDClusterTimestamp, 0))
 		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
 		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
-		_, err := IndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
+		_, err := testIndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
 		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ErrFallback{Reason: "mkv_encrypted"}) {
 			t.Fatalf("expected mkv_encrypted, got %v", err)
 		}
@@ -1749,7 +1749,7 @@ func TestMKVFallbackCases(t *testing.T) {
 		c0 := ebmlElem(mkvIDCluster, ebmlUintElem(mkvIDClusterTimestamp, 0))
 		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
 		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
-		_, err := IndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
+		_, err := testIndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
 		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ErrFallback{Reason: "mkv_compressed_track"}) {
 			t.Fatalf("expected mkv_compressed_track, got %v", err)
 		}
@@ -1770,11 +1770,11 @@ func TestMKVFallbackCases(t *testing.T) {
 		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
 
 		r := bytes.NewReader(mkvBytes)
-		idx, err := IndexMKV(r, int64(len(mkvBytes)), 0, -1)
+		idx, err := testIndexMKV(r, int64(len(mkvBytes)), 0, -1)
 		if err != nil {
 			t.Fatalf("IndexMKV: %v", err)
 		}
-		_, err = idx.ReadSegment(r, SegmentSpec{StartMS: 0, EndMS: 2000})
+		_, err = testReadSegment(idx, r, SegmentSpec{StartMS: 0, EndMS: 2000})
 		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ErrFallback{Reason: "mkv_bframe_reorder"}) {
 			t.Fatalf("expected mkv_bframe_reorder, got %v", err)
 		}
@@ -1824,7 +1824,7 @@ func TestCapsAndAdditionalEdgeCases(t *testing.T) {
 				samples:    [][]byte{{0x01, 0x02}},
 			},
 		}, nil, nil, 0)
-		_, err := IndexMP4(bytes.NewReader(data), int64(len(data)), -1, 0)
+		_, err := testIndexMP4(bytes.NewReader(data), int64(len(data)), -1, 0)
 		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ErrFallback{Reason: "mp4_encrypted"}) {
 			t.Fatalf("expected mp4_encrypted for enca, got %v", err)
 		}
@@ -1863,14 +1863,14 @@ func TestCapsAndAdditionalEdgeCases(t *testing.T) {
 			},
 		}, nil, nil, 0)
 		r := bytes.NewReader(data)
-		idx, err := IndexMP4(r, int64(len(data)), 0, -1)
+		idx, err := testIndexMP4(r, int64(len(data)), 0, -1)
 		if err != nil {
 			t.Fatalf("IndexMP4 2-entry elst: %v", err)
 		}
 		if idx.Keyframes[0].TimeMS != 500 {
 			t.Fatalf("keyframe0 TimeMS = %d, want 500", idx.Keyframes[0].TimeMS)
 		}
-		tracks, err := idx.ReadSegment(r, SegmentSpec{StartVideoSample: 0, EndVideoSample: 2})
+		tracks, err := testReadSegment(idx, r, SegmentSpec{StartVideoSample: 0, EndVideoSample: 2})
 		if err != nil {
 			t.Fatalf("ReadSegment 2-entry elst: %v", err)
 		}
@@ -1893,7 +1893,7 @@ func TestCapsAndAdditionalEdgeCases(t *testing.T) {
 			}{{off: 0, data: hdr[:]}},
 			size: 16 + MaxMP4MoovBytes + 1024 + 8,
 		}
-		_, err := IndexMP4(sr, sr.size, 0, -1)
+		_, err := testIndexMP4(sr, sr.size, 0, -1)
 		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ErrFallback{Reason: "mp4_moov_too_large"}) {
 			t.Fatalf("expected mp4_moov_too_large, got %v", err)
 		}
@@ -1920,7 +1920,7 @@ func TestCapsAndAdditionalEdgeCases(t *testing.T) {
 			}{{off: 0, data: prefix}},
 			size: int64(len(prefix)) + MaxMKVCuesBytes + 4096,
 		}
-		_, err := IndexMKV(sr, sr.size, 0, -1)
+		_, err := testIndexMKV(sr, sr.size, 0, -1)
 		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ErrFallback{Reason: "mkv_cues_too_large"}) {
 			t.Fatalf("expected mkv_cues_too_large, got %v", err)
 		}
@@ -1951,12 +1951,12 @@ func TestCapsAndAdditionalEdgeCases(t *testing.T) {
 				chunkStride: 1,
 			},
 		}, nil, nil, 0)
-		idx, err := IndexMP4(bytes.NewReader(data), int64(len(data)), 0, -1)
+		idx, err := testIndexMP4(bytes.NewReader(data), int64(len(data)), 0, -1)
 		if err != nil {
 			t.Fatalf("IndexMP4: %v", err)
 		}
 		cr := &countingReaderAt{r: bytes.NewReader(data)}
-		if _, err := idx.ReadSegment(cr, SegmentSpec{StartVideoSample: 0, EndVideoSample: 6}); err != nil {
+		if _, err := testReadSegment(idx, cr, SegmentSpec{StartVideoSample: 0, EndVideoSample: 6}); err != nil {
 			t.Fatalf("ReadSegment: %v", err)
 		}
 		if cr.calls != 2 {
@@ -2018,7 +2018,7 @@ func TestMKVBFramePyramidAndOpenGOPSlicing(t *testing.T) {
 		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, c1, cuesEl}, nil)
 
 		r := bytes.NewReader(mkvBytes)
-		idx, err := IndexMKV(r, int64(len(mkvBytes)), 0, -1)
+		idx, err := testIndexMKV(r, int64(len(mkvBytes)), 0, -1)
 		if err != nil {
 			t.Fatalf("IndexMKV: %v", err)
 		}
@@ -2027,7 +2027,7 @@ func TestMKVBFramePyramidAndOpenGOPSlicing(t *testing.T) {
 			t.Fatalf("Segments len = %d, want 2", len(segs))
 		}
 
-		tr0, err := idx.ReadSegment(r, segs[0])
+		tr0, err := testReadSegment(idx, r, segs[0])
 		if err != nil {
 			t.Fatalf("ReadSegment[0]: %v", err)
 		}
@@ -2046,7 +2046,7 @@ func TestMKVBFramePyramidAndOpenGOPSlicing(t *testing.T) {
 			dts0 += int64(s.Duration)
 		}
 
-		tr1, err := idx.ReadSegment(r, segs[1])
+		tr1, err := testReadSegment(idx, r, segs[1])
 		if err != nil {
 			t.Fatalf("ReadSegment[1]: %v", err)
 		}
@@ -2090,7 +2090,7 @@ func TestMKVBFramePyramidAndOpenGOPSlicing(t *testing.T) {
 		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, c1, cuesEl}, nil)
 
 		r := bytes.NewReader(mkvBytes)
-		idx, err := IndexMKV(r, int64(len(mkvBytes)), 0, -1)
+		idx, err := testIndexMKV(r, int64(len(mkvBytes)), 0, -1)
 		if err != nil {
 			t.Fatalf("IndexMKV: %v", err)
 		}
@@ -2098,14 +2098,14 @@ func TestMKVBFramePyramidAndOpenGOPSlicing(t *testing.T) {
 		if len(segs) != 2 {
 			t.Fatalf("Segments len = %d, want 2", len(segs))
 		}
-		tr0, err := idx.ReadSegment(r, segs[0])
+		tr0, err := testReadSegment(idx, r, segs[0])
 		if err != nil {
 			t.Fatalf("ReadSegment[0]: %v", err)
 		}
 		if len(tr0[0].Samples) != 4 {
 			t.Fatalf("seg0 sample count = %d, want 4 (including trailing B(200) from cluster 1)", len(tr0[0].Samples))
 		}
-		tr1, err := idx.ReadSegment(r, segs[1])
+		tr1, err := testReadSegment(idx, r, segs[1])
 		if err != nil {
 			t.Fatalf("ReadSegment[1]: %v", err)
 		}
@@ -2131,11 +2131,11 @@ func TestMKVBFramePyramidAndOpenGOPSlicing(t *testing.T) {
 		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
 
 		r := bytes.NewReader(mkvBytes)
-		idx, err := IndexMKV(r, int64(len(mkvBytes)), 0, -1)
+		idx, err := testIndexMKV(r, int64(len(mkvBytes)), 0, -1)
 		if err != nil {
 			t.Fatalf("IndexMKV: %v", err)
 		}
-		tr, err := idx.ReadSegment(r, SegmentSpec{StartMS: 0, EndMS: 1100, StartCueIndex: 0, EndCueIndex: 1})
+		tr, err := testReadSegment(idx, r, SegmentSpec{StartMS: 0, EndMS: 1100, StartCueIndex: 0, EndCueIndex: 1})
 		if err != nil {
 			t.Fatalf("ReadSegment: %v", err)
 		}
@@ -2242,11 +2242,11 @@ func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
 			},
 		}, nil, nil, 0)
 
-		idx, err := IndexMP4(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, -1)
+		idx, err := testIndexMP4(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, -1)
 		if err != nil {
 			t.Fatalf("IndexMP4 HDR10+DV: %v", err)
 		}
-		initSeg, err := BuildInitSegment(idx.Tracks())
+		initSeg, err := BuildInitSegment(testIndexTracks(idx))
 		if err != nil {
 			t.Fatalf("BuildInitSegment HDR10+DV: %v", err)
 		}
@@ -2335,15 +2335,15 @@ func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
 				},
 			}, nil, nil, 0)
 
-			idx, err := IndexMP4(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, -1)
+			idx, err := testIndexMP4(bytes.NewReader(mp4Bytes), int64(len(mp4Bytes)), 0, -1)
 			if err != nil {
-				t.Fatalf("IndexMP4(%s): %v", tc.fourCC, err)
+				t.Fatalf("testIndexMP4(%s): %v", tc.fourCC, err)
 			}
 			gotCodecStr, err := CodecString(*idx.VideoTrack)
 			if err != nil || gotCodecStr != tc.wantCodecStr {
 				t.Fatalf("CodecString = %q (err=%v), want %q", gotCodecStr, err, tc.wantCodecStr)
 			}
-			initSeg, err := BuildInitSegment(idx.Tracks())
+			initSeg, err := BuildInitSegment(testIndexTracks(idx))
 			if err != nil {
 				t.Fatalf("BuildInitSegment(%s): %v", tc.fourCC, err)
 			}
@@ -2407,11 +2407,11 @@ func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
 		cuesEl := ebmlElem(mkvIDCues, makeMKVCuePoint(0, 1, uint64(len(infoEl)+len(tracksEl))))
 		mkvBytes := bytes.Join([][]byte{makeMKVHeader(), ebmlElemUnknownSize(mkvIDSegment), infoEl, tracksEl, c0, cuesEl}, nil)
 
-		idx, err := IndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
+		idx, err := testIndexMKV(bytes.NewReader(mkvBytes), int64(len(mkvBytes)), 0, -1)
 		if err != nil {
 			t.Fatalf("IndexMKV HDR10+DV: %v", err)
 		}
-		initSeg, err := BuildInitSegment(idx.Tracks())
+		initSeg, err := BuildInitSegment(testIndexTracks(idx))
 		if err != nil {
 			t.Fatalf("BuildInitSegment MKV HDR10+DV: %v", err)
 		}
@@ -2429,4 +2429,66 @@ func TestCMAFHDR10AndDolbyVisionPreservation(t *testing.T) {
 			t.Fatalf("MKV->dvvC mismatch: got %x want %x", children["dvvC"], dv8)
 		}
 	})
+}
+
+func testIndexMP4(r io.ReaderAt, size int64, videoIdx, audioIdx int) (*MultiAudioIndex, error) {
+	var audioIdxs []int
+	if audioIdx >= 0 {
+		audioIdxs = []int{audioIdx}
+	}
+	return IndexMultiAudio(r, size, videoIdx, audioIdxs)
+}
+
+func testIndexMKV(r io.ReaderAt, size int64, videoIdx, audioIdx int) (*MultiAudioIndex, error) {
+	var audioIdxs []int
+	if audioIdx >= 0 {
+		audioIdxs = []int{audioIdx}
+	}
+	return indexMultiAudioMKVCore(r, size, videoIdx, audioIdxs, false)
+}
+
+func testIndexTracks(idx *MultiAudioIndex) []TrackConfig {
+	tracks := make([]TrackConfig, 0, 2)
+	if idx.VideoTrack != nil {
+		vt := *idx.VideoTrack
+		vt.TrackID = 1
+		tracks = append(tracks, vt)
+	}
+	if len(idx.AudioTracks) > 0 {
+		at := idx.AudioTracks[0].Config
+		if idx.VideoTrack != nil {
+			at.TrackID = 2
+		} else {
+			at.TrackID = 1
+		}
+		tracks = append(tracks, at)
+	}
+	return tracks
+}
+
+func testReadSegment(idx *MultiAudioIndex, r io.ReaderAt, seg SegmentSpec) ([]SegmentTrack, error) {
+	var out []SegmentTrack
+	if idx.VideoTrack != nil {
+		vt, err := idx.ReadVideoSegment(r, seg)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, vt)
+	}
+	if len(idx.AudioTracks) > 0 {
+		at, err := idx.ReadAudioSegment(r, 0, seg)
+		if err != nil && !errors.Is(err, ErrFallback{Reason: "segment_empty"}) {
+			return nil, err
+		}
+		if len(at.Samples) > 0 {
+			if idx.VideoTrack != nil {
+				at.TrackID = 2
+			}
+			out = append(out, at)
+		}
+	}
+	if len(out) == 0 {
+		return nil, ErrFallback{Reason: "segment_empty"}
+	}
+	return out, nil
 }

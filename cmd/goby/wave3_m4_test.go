@@ -272,8 +272,9 @@ func TestBuildMediaIndexBroadcastsCatalogDeltaToPeerAssetCache(t *testing.T) {
 	nodeA, err := NewNode(cfgA, Dependencies{
 		Bus:           sharedBus,
 		Blobs:         blobStore,
-		JobQueue:      jobQ,
-		AssetResolver: resolverA,
+		JobQueue:          jobQ,
+		AssetResolver:     resolverA,
+		MediaIndexBuilder: testGoMediaIndexBuilder{},
 		JobsConfig: jobs.RunnerConfig{
 			Concurrency:      1,
 			LeaseDuration:    5 * time.Second,

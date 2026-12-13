@@ -314,8 +314,9 @@ func TestTier1PureGoCMAFRemuxZeroFFmpeg(t *testing.T) {
 
 	// Transcoder is intentionally nil to prove Tier 1 runs 100% pure-Go with zero FFmpeg.
 	svc, err := NewService(Config{
-		Signer:   newTestSigner(t),
-		Segments: segStore,
+		Signer:       newTestSigner(t),
+		Segments:     segStore,
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				101: {
@@ -447,8 +448,9 @@ func TestTier2DemuxedHybridPureGoVideoAndTranscodedAudioOnly(t *testing.T) {
 
 	mockTC := &mockTranscodeProvider{nodeTag: "node1"}
 	svc, err := NewService(Config{
-		Signer:     newTestSigner(t),
-		Transcoder: mockTC,
+		Signer:       newTestSigner(t),
+		Transcoder:   mockTC,
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				202: {
@@ -840,7 +842,8 @@ func TestIndexCacheConcurrentSingleflight(t *testing.T) {
 
 	countingBackend := &countingReaderAtBackend{Backend: memStore, opens: &openCount}
 	svc, err := NewService(Config{
-		Signer: newTestSigner(t),
+		Signer:       newTestSigner(t),
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				55: {
@@ -1273,7 +1276,8 @@ func TestServeHybridMasterSubpathAndPrefixResolution(t *testing.T) {
 	defer func() { _ = memStore.Close() }()
 
 	svc, err := NewService(Config{
-		Signer: newTestSigner(t),
+		Signer:       newTestSigner(t),
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				202: {
@@ -1495,8 +1499,9 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 
 	mockTC := &mockTranscodeProvider{nodeTag: "demux-node"}
 	svc, err := NewService(Config{
-		Signer:     newTestSigner(t),
-		Transcoder: mockTC,
+		Signer:       newTestSigner(t),
+		Transcoder:   mockTC,
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				501: {
@@ -2210,8 +2215,9 @@ func TestTier2HybridAudioNaturalGOPPlaylistAndScheduleAlignment(t *testing.T) {
 
 	mockTC := &mockTranscodeProvider{nodeTag: "align-node"}
 	svc, err := NewService(Config{
-		Signer:     newTestSigner(t),
-		Transcoder: mockTC,
+		Signer:       newTestSigner(t),
+		Transcoder:   mockTC,
+		IndexBuilder: testGoMediaIndexBuilder{},
 		Assets: &mapAssetResolver{
 			assets: map[int64]AssetMeta{
 				601: {
