@@ -15,6 +15,7 @@ import type {
 } from '../api/adminClient';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastStack';
+import { classifyWebhookIngestError } from '../lib/adminHelpers';
 
 export interface LibrariesPageProps {
   client: AdminClient;
@@ -138,8 +139,7 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [initialLibsLoading, setInitialLibsLoading] = useState(true);
   const [manualLibsRefreshing, setManualLibsRefreshing] = useState(false);
-  const [scanningId, setScanningId] = useState<number | null>(null);
-  const [exportingLibId, setExportingLibId] = useState<number | null>(null);
+  const [busyActionKeys, setBusyActionKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [exportCodec, setExportCodec] = useState<MetadataFormat>('goby');
   const [forceScan, setForceScan] = useState(false);
   const [expandedPrefixLibId, setExpandedPrefixLibId] = useState<number | null>(null);
@@ -151,6 +151,9 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
   const [editName, setEditName] = useState('');
   const [editOrdering, setEditOrdering] = useState<'' | OrderingScheme>('');
   const [savingEdit, setSavingEdit] = useState(false);
+  const [editFocusNonce, setEditFocusNonce] = useState(0);
+  const editLibraryPanelRef = useRef<HTMLDivElement | null>(null);
+  const editLibraryNameInputRef = useRef<HTMLInputElement | null>(null);
 
   // ConfirmDialog delete state
   const [pendingDeleteLib, setPendingDeleteLib] = useState<LibrarySummary | null>(null);
@@ -170,10 +173,28 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
   const [jobStateFilter, setJobStateFilter] = useState<'' | JobState>('');
   const [jobKindFilter, setJobKindFilter] = useState('');
   const [expandedErrorJobId, setExpandedErrorJobId] = useState<number | null>(null);
-  const [downloadingJobId, setDownloadingJobId] = useState<number | null>(null);
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [jobsLastUpdated, setJobsLastUpdated] = useState<string | null>(null);
   const jobsLoadedRef = useRef(false);
+
+  const markBusy = useCallback((key: string) => {
+    setBusyActionKeys((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  }, []);
+
+  const clearBusy = useCallback((key: string) => {
+    setBusyActionKeys((prev) => {
+      if (!prev.has(key)) {
+        return prev;
+      }
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  }, []);
 
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -275,10 +296,21 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
       return undefined;
     }
     const timer = window.setInterval(() => {
-      void loadJobs({ silent: true });
+      if (!document.hidden) {
+        void loadJobs({ silent: true });
+      }
     }, 5000);
     return () => window.clearInterval(timer);
   }, [jobsAutoPoll, loadJobs]);
+
+  // Smoothly scroll below-table Edit Library panel into view and focus its first control.
+  useEffect(() => {
+    if (!editingLibrary || editFocusNonce === 0) {
+      return;
+    }
+    editLibraryPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    editLibraryNameInputRef.current?.focus({ preventScroll: true });
+  }, [editingLibrary, editFocusNonce]);
 
   const availableJobKinds = useMemo(() => {
     const set = new Set<string>(STANDARD_JOB_KINDS);
@@ -290,11 +322,12 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
     return Array.from(set).sort();
   }, [jobs]);
 
-  async function handleScanLibrary(library: LibrarySummary, force: boolean, explicitPrefix?: string) {
-    setScanningId(library.id);
+  async function handleScanLibrary(library: LibrarySummary, force: boolean, explicitPrefix: string) {
+    const busyKey = `scan:${library.id}`;
+    markBusy(busyKey);
     setError(null);
     setSuccess(null);
-    const prefix = (explicitPrefix ?? scanPrefixes[library.id] ?? '').trim();
+    const prefix = explicitPrefix.trim();
     try {
       const res = await client.enqueueLibraryScan(library.id, {
         force,
@@ -325,12 +358,13 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
       setError(msg);
       pushToast('err', msg);
     } finally {
-      setScanningId(null);
+      clearBusy(busyKey);
     }
   }
 
   async function handleExportLibraryMetadata(library: LibrarySummary) {
-    setExportingLibId(library.id);
+    const busyKey = `export:${library.id}`;
+    markBusy(busyKey);
     setError(null);
     setSuccess(null);
     try {
@@ -350,12 +384,13 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
       setError(msg);
       pushToast('err', msg);
     } finally {
-      setExportingLibId(null);
+      clearBusy(busyKey);
     }
   }
 
   async function handleDownloadExportArchive(job: BackgroundJob, blobKey: string) {
-    setDownloadingJobId(job.id);
+    const busyKey = `download:${job.id}`;
+    markBusy(busyKey);
     setJobsError(null);
     try {
       const { blob, filename } = await client.downloadMetadataExport(blobKey);
@@ -377,7 +412,7 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
       setJobsError(msg);
       pushToast('err', msg);
     } finally {
-      setDownloadingJobId(null);
+      clearBusy(busyKey);
     }
   }
 
@@ -387,6 +422,7 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
     setEditOrdering(lib.default_ordering_scheme ?? '');
     setError(null);
     setSuccess(null);
+    setEditFocusNonce((n) => n + 1);
   }
 
   async function handleSaveLibraryEdit(event: FormEvent<HTMLFormElement>) {
@@ -517,8 +553,9 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
     setTriggeringWebhook(true);
     setError(null);
     setSuccess(null);
+    const trimmedWebhookToken = webhookTokenInput.trim();
     try {
-      const res = await client.triggerWebhookIngest(payload, webhookTokenInput || undefined);
+      const res = await client.triggerWebhookIngest(payload, trimmedWebhookToken || undefined);
       setWebhookResult(res);
       setWebhookPathsText('');
       const msg = `Webhook ingest queued ${res.jobs_enqueued} job(s) for library #${res.library_id} (${res.prefixes.length} prefix(es)).`;
@@ -526,13 +563,13 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
       pushToast('ok', msg);
       void loadJobs({ silent: true });
     } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
+      const classified = classifyWebhookIngestError(err, trimmedWebhookToken);
+      if (classified.shouldLogout) {
         onUnauthorized();
         return;
       }
-      const msg = err instanceof Error ? err.message : 'Failed to trigger webhook ingest.';
-      setError(msg);
-      pushToast('err', msg);
+      setError(classified.message);
+      pushToast('err', classified.message);
     } finally {
       setTriggeringWebhook(false);
     }
@@ -638,8 +675,8 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
               </thead>
               <tbody>
                 {libraries.map((lib) => {
-                  const busy = scanningId === lib.id;
-                  const exporting = exportingLibId === lib.id;
+                  const busy = busyActionKeys.has(`scan:${lib.id}`);
+                  const exporting = busyActionKeys.has(`export:${lib.id}`);
                   const prefixOpen = expandedPrefixLibId === lib.id;
                   const prefixVal = scanPrefixes[lib.id] ?? '';
 
@@ -659,8 +696,11 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
                             </span>
                           )}
                           {prefixVal.trim() && (
-                            <span className="badge badge-warn" title={`Prefix: ${prefixVal.trim()}`}>
-                              prefix
+                            <span
+                              className="badge badge-warn"
+                              title={`Subpath draft: ${prefixVal.trim()} (used only by Scan Subpath)`}
+                            >
+                              subpath draft
                             </span>
                           )}
                         </td>
@@ -674,8 +714,9 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
                             <button
                               type="button"
                               className="btn btn-primary btn-sm"
+                              title="Trigger a full library scan"
                               disabled={busy}
-                              onClick={() => void handleScanLibrary(lib, forceScan)}
+                              onClick={() => void handleScanLibrary(lib, forceScan, '')}
                             >
                               {busy ? 'Scanning...' : 'Scan'}
                             </button>
@@ -777,7 +818,7 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
       </div>
 
       {editingLibrary && (
-        <div className="panel panel-highlight">
+        <div ref={editLibraryPanelRef} className="panel panel-highlight">
           <div className="panel-header">
             <div>
               <h2 className="panel-title">
@@ -800,6 +841,7 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
             <div className="field">
               <label htmlFor="edit-library-name">Library Name</label>
               <input
+                ref={editLibraryNameInputRef}
                 id="edit-library-name"
                 type="text"
                 value={editName}
@@ -929,7 +971,7 @@ export function LibrariesPage({ client, realtimeTick = 0, onUnauthorized }: Libr
                   const exportBlobKey = extractExportBlobKey(job);
                   const hasError = Boolean(job.last_error && job.last_error.trim().length > 0);
                   const errorExpanded = expandedErrorJobId === job.id;
-                  const downloading = downloadingJobId === job.id;
+                  const downloading = busyActionKeys.has(`download:${job.id}`);
 
                   return (
                     <Fragment key={job.id}>

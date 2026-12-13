@@ -11,18 +11,23 @@ import type {
   AdminClient,
   HealthAlertSeverity,
   HealthResponse,
+  MediaDiagnosticsCategory,
   MediaDiagnosticsSummary,
   RotateKeysResponse,
   WorkerRecord,
 } from '../api/adminClient';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastStack';
+import { pickPrimaryDiagnosticsCategory } from '../lib/adminHelpers';
+import type { AdminRealtimeStatus } from '../lib/events';
+import { formatAdminHash } from '../router';
 
 export interface OverviewPageProps {
   client: AdminClient;
   realtimeTick?: number;
+  realtimeStatus?: AdminRealtimeStatus;
   onHealthUpdate: (health: HealthResponse) => void;
-  onOpenDiagnostics?: () => void;
+  onOpenDiagnostics?: (category?: MediaDiagnosticsCategory) => void;
   onUnauthorized: () => void;
 }
 
@@ -40,6 +45,7 @@ function severityBadgeClass(sev: HealthAlertSeverity): string {
 export function OverviewPage({
   client,
   realtimeTick = 0,
+  realtimeStatus = 'disconnected',
   onHealthUpdate,
   onOpenDiagnostics,
   onUnauthorized,
@@ -51,6 +57,7 @@ export function OverviewPage({
   const [metricsText, setMetricsText] = useState('');
   const [mediaDiagSummary, setMediaDiagSummary] = useState<MediaDiagnosticsSummary | null>(null);
   const [metricFilter, setMetricFilter] = useState('');
+  const [autoRefresh, setAutoRefresh] = useState(true);
   const [initialLoading, setInitialLoading] = useState(true);
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -115,6 +122,26 @@ export function OverviewPage({
     [client, onHealthUpdate, onUnauthorized],
   );
 
+  const refreshTelemetry = useCallback(async () => {
+    try {
+      const [healthRes, metricsRes] = await Promise.all([
+        client.getHealth(),
+        client.getMetrics(),
+      ]);
+      setHealth(healthRes);
+      onHealthUpdate(healthRes);
+      setMetricsText(metricsRes);
+      setRefreshedAt(new Date().toLocaleTimeString());
+      setError(null);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to refresh node telemetry.');
+    }
+  }, [client, onHealthUpdate, onUnauthorized]);
+
   useEffect(() => {
     void loadOverview({ silent: false });
   }, [loadOverview]);
@@ -124,6 +151,32 @@ export function OverviewPage({
       void loadOverview({ silent: true });
     }
   }, [realtimeTick, loadOverview]);
+
+  // Run 10s fallback polling while WebSocket is disconnected and tab is visible.
+  useEffect(() => {
+    if (realtimeStatus === 'connected') {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void loadOverview({ silent: true });
+      }
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [realtimeStatus, loadOverview]);
+
+  // Keep /admin/v1/metrics and /healthz fresh while WebSocket is connected (toggleable 15s interval).
+  useEffect(() => {
+    if (!autoRefresh || realtimeStatus !== 'connected') {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void refreshTelemetry();
+      }
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [autoRefresh, realtimeStatus, refreshTelemetry]);
 
   const parsedMetrics = useMemo(() => parseOpenMetrics(metricsText), [metricsText]);
   const healthAlerts = useMemo(
@@ -230,14 +283,16 @@ export function OverviewPage({
     (mediaDiagSummary.unmatched_items > 0 ||
       mediaDiagSummary.missing_artwork_items > 0 ||
       mediaDiagSummary.probe_failed_assets > 0 ||
+      mediaDiagSummary.probe_pending_assets > 0 ||
       mediaDiagSummary.missing_assets > 0 ||
-      mediaDiagSummary.duplicate_groups > 0);
+      mediaDiagSummary.duplicate_groups > 0 ||
+      mediaDiagSummary.orphan_assets > 0);
 
-  function handleJumpToDiagnostics() {
+  function handleJumpToDiagnostics(category?: MediaDiagnosticsCategory) {
     if (onOpenDiagnostics) {
-      onOpenDiagnostics();
+      onOpenDiagnostics(category);
     } else if (typeof window !== 'undefined') {
-      window.location.hash = '#/diagnostics';
+      window.location.hash = formatAdminHash('diagnostics', { category });
     }
   }
 
@@ -251,6 +306,24 @@ export function OverviewPage({
           </p>
         </div>
         <div className="page-actions">
+          {realtimeStatus === 'connected' ? (
+            <label className="checkbox-row" htmlFor="overview-auto-refresh">
+              <input
+                id="overview-auto-refresh"
+                type="checkbox"
+                checked={autoRefresh}
+                onChange={(e) => setAutoRefresh(e.target.checked)}
+              />
+              <span>Auto-refresh metrics (15s)</span>
+            </label>
+          ) : (
+            <span
+              className="badge badge-warn"
+              title="WebSocket disconnected; Overview polls every 10s while this tab is visible"
+            >
+              Polling fallback (10s)
+            </span>
+          )}
           {refreshedAt && <span className="muted-mono">Updated {refreshedAt}</span>}
           <button
             type="button"
@@ -308,42 +381,80 @@ export function OverviewPage({
           <div className="media-health-callout-body">
             <div className="media-health-callout-title">Media Health Summary</div>
             <div className="tag-row">
-              {mediaDiagSummary.unmatched_items > 0 && (
-                <span className="badge badge-warn">
-                  {mediaDiagSummary.unmatched_items} unmatched
-                </span>
-              )}
-              {mediaDiagSummary.missing_artwork_items > 0 && (
-                <span className="badge badge-warn">
-                  {mediaDiagSummary.missing_artwork_items} missing poster
-                </span>
-              )}
               {mediaDiagSummary.probe_failed_assets > 0 && (
-                <span className="badge badge-err">
+                <button
+                  type="button"
+                  className="badge badge-err badge-interactive"
+                  onClick={() => handleJumpToDiagnostics('probe_failed')}
+                >
                   {mediaDiagSummary.probe_failed_assets} probe failed
-                </span>
+                </button>
               )}
               {mediaDiagSummary.missing_assets > 0 && (
-                <span className="badge badge-err">
+                <button
+                  type="button"
+                  className="badge badge-err badge-interactive"
+                  onClick={() => handleJumpToDiagnostics('missing_files')}
+                >
                   {mediaDiagSummary.missing_assets} missing files
-                </span>
+                </button>
+              )}
+              {mediaDiagSummary.unmatched_items > 0 && (
+                <button
+                  type="button"
+                  className="badge badge-warn badge-interactive"
+                  onClick={() => handleJumpToDiagnostics('unmatched')}
+                >
+                  {mediaDiagSummary.unmatched_items} unmatched
+                </button>
+              )}
+              {mediaDiagSummary.missing_artwork_items > 0 && (
+                <button
+                  type="button"
+                  className="badge badge-warn badge-interactive"
+                  onClick={() => handleJumpToDiagnostics('missing_artwork')}
+                >
+                  {mediaDiagSummary.missing_artwork_items} missing poster
+                </button>
+              )}
+              {mediaDiagSummary.probe_pending_assets > 0 && (
+                <button
+                  type="button"
+                  className="badge badge-warn badge-interactive"
+                  onClick={() => handleJumpToDiagnostics('probe_pending')}
+                >
+                  {mediaDiagSummary.probe_pending_assets} probe pending
+                </button>
               )}
               {mediaDiagSummary.duplicate_groups > 0 && (
-                <span className="badge badge-warn">
+                <button
+                  type="button"
+                  className="badge badge-warn badge-interactive"
+                  onClick={() => handleJumpToDiagnostics('duplicates')}
+                >
                   {mediaDiagSummary.duplicate_groups} duplicate group(s)
-                </span>
+                </button>
               )}
               {mediaDiagSummary.orphan_assets > 0 && (
-                <span className="badge badge-neutral">
+                <button
+                  type="button"
+                  className="badge badge-neutral badge-interactive"
+                  title="Active assets not attached to any media version — inspect Media Health for remediation"
+                  onClick={() =>
+                    handleJumpToDiagnostics(pickPrimaryDiagnosticsCategory(mediaDiagSummary))
+                  }
+                >
                   {mediaDiagSummary.orphan_assets} orphan asset(s)
-                </span>
+                </button>
               )}
             </div>
           </div>
           <button
             type="button"
             className="btn btn-primary btn-sm"
-            onClick={handleJumpToDiagnostics}
+            onClick={() =>
+              handleJumpToDiagnostics(pickPrimaryDiagnosticsCategory(mediaDiagSummary))
+            }
           >
             Inspect Media Health
           </button>

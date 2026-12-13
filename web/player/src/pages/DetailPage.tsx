@@ -24,10 +24,12 @@ import { Icon } from '../components/Icons';
 
 interface DetailPageProps {
   itemId: number;
+  initialSeasonId?: number;
   revision: number;
   allowDownload?: boolean;
   isAdmin?: boolean;
   onBack: () => void;
+  onSeasonChange?: (itemId: number, seasonId: number | null) => void;
   onOpenItem: (item: ItemSummary) => void;
   onPlayItem: (itemId: number, restart?: boolean, assetId?: number) => void;
   onPlayTracks?: (tracks: readonly ItemSummary[], startIndex?: number) => void;
@@ -53,10 +55,12 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 
 export function DetailPage({
   itemId,
+  initialSeasonId,
   revision,
   allowDownload = false,
   isAdmin = false,
   onBack,
+  onSeasonChange,
   onOpenItem,
   onPlayItem,
   onPlayTracks,
@@ -96,6 +100,8 @@ export function DetailPage({
 
   const loadedItemIdRef = useRef<number | null>(null);
   const loadedEpisodesKeyRef = useRef<string>('');
+  const initialSeasonIdRef = useRef<number | undefined>(initialSeasonId);
+  initialSeasonIdRef.current = initialSeasonId;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -137,9 +143,14 @@ export function DetailPage({
           const onlySeasons = seasonList.filter((entry) => entry.kind === 'season');
           if (onlySeasons.length > 0) {
             setSeasons(onlySeasons);
-            setSelectedSeasonId((prev) =>
-              prev && onlySeasons.some((s) => s.id === prev) ? prev : onlySeasons[0]!.id,
-            );
+            const desiredSeason = initialSeasonIdRef.current;
+            setSelectedSeasonId((prev) => {
+              if (prev && onlySeasons.some((s) => s.id === prev)) return prev;
+              if (desiredSeason && onlySeasons.some((s) => s.id === desiredSeason)) {
+                return desiredSeason;
+              }
+              return onlySeasons[0]!.id;
+            });
           } else {
             // Flat series without explicit season containers.
             setSeasons([]);
@@ -812,7 +823,10 @@ export function DetailPage({
                 role="tab"
                 aria-selected={selectedSeasonId === season.id}
                 className={`season-tab ${selectedSeasonId === season.id ? 'is-active' : ''}`}
-                onClick={() => setSelectedSeasonId(season.id)}
+                onClick={() => {
+                  setSelectedSeasonId(season.id);
+                  onSeasonChange?.(itemId, season.id);
+                }}
               >
                 <span>{season.title || `Season ${season.group_num ?? ''}`}</span>
                 {(season.user_state?.unplayed_count ?? 0) > 0 && (

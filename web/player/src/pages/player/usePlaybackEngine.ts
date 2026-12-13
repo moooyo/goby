@@ -30,6 +30,12 @@ import {
 } from '../../lib/quality.ts';
 import { resolveNextEpisode } from '../../lib/upNext.ts';
 import { matchPreferredTrackIndex, type UserPlaybackPrefs } from '../../lib/preferences.ts';
+import {
+  resolveInitialSubtitlePreference,
+  resolveNativeFallbackAction,
+  resolveRequestedSubIdx,
+} from '../../lib/playbackHelpers.ts';
+import { detectSubtitleCapabilities } from '../../lib/subtitles/subtitleCapabilities.ts';
 import { HEARTBEAT_INTERVAL_MS, isHlsStream } from './types.ts';
 
 export interface UsePlaybackEngineOptions {
@@ -52,6 +58,7 @@ export interface UsePlaybackEngineOptions {
   setSelectedSubIdx: Dispatch<SetStateAction<number>>;
   subPreferenceTouchedRef: MutableRefObject<boolean>;
   renegotiateNonce: number;
+  setRenegotiateNonce: Dispatch<SetStateAction<number>>;
   setPositionMs: Dispatch<SetStateAction<number>>;
   setDurationMs: Dispatch<SetStateAction<number>>;
   setEnded: Dispatch<SetStateAction<boolean>>;
@@ -81,6 +88,7 @@ export function usePlaybackEngine({
   setSelectedSubIdx,
   subPreferenceTouchedRef,
   renegotiateNonce,
+  setRenegotiateNonce,
   setPositionMs,
   setDurationMs,
   setEnded,
@@ -102,9 +110,11 @@ export function usePlaybackEngine({
   const [videoHeightPx, setVideoHeightPx] = useState<number>(0);
   const [bifReadyNonce, setBifReadyNonce] = useState(0);
   const currentAssetKey = `${itemId}:${assetId ?? 0}`;
+  const mediaTargetKey = `${itemId}:${assetId ?? 0}:${restart ? '1' : '0'}`;
   const [forceTranscodeKey, setForceTranscodeKey] = useState<string>('');
   const forceTranscode = forceTranscodeKey === currentAssetKey;
 
+  const sessionMediaKeyRef = useRef<string>(mediaTargetKey);
   const prefTracksAppliedRef = useRef<boolean>(false);
   const nativePlayerRef = useRef<NativeMediaFramePlayer | null>(null);
   const scrubTrackerRef = useRef<ScrubCommitTracker>(new ScrubCommitTracker());
@@ -120,6 +130,23 @@ export function usePlaybackEngine({
   const unloadFlushedRef = useRef(false);
   const onAssetResetRef = useRef(onAssetReset);
   onAssetResetRef.current = onAssetReset;
+
+  const sendStopOnce = useCallback(() => {
+    if (stoppedRef.current) return;
+    const active = activeSessionRef.current;
+    if (!active) return;
+    stoppedRef.current = true;
+    const finalPos = latestPosMsRef.current;
+    const finalDur = latestDurMsRef.current || active.duration_ms;
+    void api
+      .reportStop({
+        item_id: active.item_id,
+        position_ms: finalPos,
+        duration_ms: finalDur,
+      })
+      .then(() => onStateChanged())
+      .catch(() => undefined);
+  }, [onStateChanged]);
 
   // Fetch canonical rendition ladder once for quality switching.
   useEffect(() => {
@@ -138,6 +165,7 @@ export function usePlaybackEngine({
   // Load item metadata for title + watched/favorite header buttons + source dimensions.
   useEffect(() => {
     const controller = new AbortController();
+    setItem(null);
     setNextEpisode(null);
     setEnded(false);
     api
@@ -168,6 +196,24 @@ export function usePlaybackEngine({
   // 1-RTT playback session bootstrap via POST /api/v1/playback/sessions.
   useEffect(() => {
     const controller = new AbortController();
+    const isMediaChange = sessionMediaKeyRef.current !== mediaTargetKey;
+    if (isMediaChange) {
+      sendStopOnce();
+      sessionMediaKeyRef.current = mediaTargetKey;
+      prefTracksAppliedRef.current = false;
+      subPreferenceTouchedRef.current = false;
+      resumeTargetMsRef.current = restart ? 0 : undefined;
+      latestPosMsRef.current = 0;
+      latestDurMsRef.current = 0;
+      activeSessionRef.current = null;
+      setSession(null);
+      setPositionMs(0);
+      setDurationMs(0);
+      setHlsLevels([]);
+      setActiveHlsLevelIdx(-1);
+      setVideoHeightPx(0);
+    }
+
     setLoading(true);
     setError('');
     setEnded(false);
@@ -185,15 +231,20 @@ export function usePlaybackEngine({
       maxBitrateBps: qualityCap?.bitrateBps,
     });
 
-    const preferredSubIdx =
-      selectedSubIdx >= 0 ? selectedSubIdx : subPreferenceTouchedRef.current ? -1 : undefined;
+    const effectiveSelectedSubIdx = isMediaChange ? -1 : selectedSubIdx;
+    const effectiveNegotiatedAudioIdx = isMediaChange ? undefined : negotiatedAudioIdx;
+    const preferredSubIdx = resolveRequestedSubIdx({
+      selectedSubIdx: effectiveSelectedSubIdx,
+      subPreferenceTouched: subPreferenceTouchedRef.current,
+      preferredSubLang: prefs.preferred_sub_lang,
+    });
 
     api
       .startPlaybackSession(
         {
           item_id: itemId,
           asset_id: assetId,
-          preferred_audio_idx: negotiatedAudioIdx,
+          preferred_audio_idx: effectiveNegotiatedAudioIdx,
           preferred_sub_idx: preferredSubIdx,
           start_position_ms: resumeTargetMsRef.current,
           force_transcode: forceTranscode || undefined,
@@ -202,44 +253,53 @@ export function usePlaybackEngine({
         controller.signal,
       )
       .then((resp) => {
+        if (controller.signal.aborted) return;
         activeSessionRef.current = resp;
         setSession(resp);
         setPositionMs(resp.position_ms);
         setDurationMs(resp.duration_ms);
         latestPosMsRef.current = resp.position_ms;
         latestDurMsRef.current = resp.duration_ms;
-        if (selectedAudioIdx === undefined && resp.selected_audio_idx >= 0) {
+        if ((isMediaChange || selectedAudioIdx === undefined) && resp.selected_audio_idx >= 0) {
           setSelectedAudioIdx(resp.selected_audio_idx);
         }
         if (!prefTracksAppliedRef.current) {
           prefTracksAppliedRef.current = true;
+          let audioChanged = false;
           const prefAudio = matchPreferredTrackIndex(resp.audio_tracks, prefs.preferred_audio_lang);
           if (prefAudio !== undefined && prefAudio !== resp.selected_audio_idx) {
+            audioChanged = true;
             setSelectedAudioIdx(prefAudio);
             resumeTargetMsRef.current = resp.position_ms;
             setNegotiatedAudioIdx(prefAudio);
           }
           if (!subPreferenceTouchedRef.current) {
-            if (prefs.preferred_sub_lang === 'off') {
+            const subCaps = detectSubtitleCapabilities();
+            const subDecision = resolveInitialSubtitlePreference({
+              session: resp,
+              preferredSubLang: prefs.preferred_sub_lang,
+              currentSelectedSubIdx: effectiveSelectedSubIdx,
+              clientAssEnabled: subCaps.ass,
+              clientPgsEnabled: subCaps.pgs,
+              clientVobSubEnabled: subCaps.vobsub,
+            });
+            if (subDecision.markTouched) {
               subPreferenceTouchedRef.current = true;
-              setSelectedSubIdx(-1);
-            } else {
-              const prefSub = matchPreferredTrackIndex(
-                resp.subtitle_tracks,
-                prefs.preferred_sub_lang,
-              );
-              if (prefSub !== undefined) {
-                subPreferenceTouchedRef.current = true;
-                setSelectedSubIdx(prefSub);
-              } else if (resp.selected_sub_idx >= 0 && selectedSubIdx < 0) {
-                setSelectedSubIdx(resp.selected_sub_idx);
+            }
+            if (subDecision.nextSubIdx !== effectiveSelectedSubIdx) {
+              setSelectedSubIdx(subDecision.nextSubIdx);
+            }
+            if (subDecision.shouldRenegotiate) {
+              resumeTargetMsRef.current = resp.position_ms;
+              if (!audioChanged) {
+                setRenegotiateNonce((n) => n + 1);
               }
             }
           }
         } else if (
           !subPreferenceTouchedRef.current &&
           resp.selected_sub_idx >= 0 &&
-          selectedSubIdx < 0
+          effectiveSelectedSubIdx < 0
         ) {
           setSelectedSubIdx(resp.selected_sub_idx);
         }
@@ -256,26 +316,9 @@ export function usePlaybackEngine({
       });
 
     return () => controller.abort();
-    // Only re-negotiate when itemId, assetId, negotiated audio track, quality cap, forceTranscode fallback, or explicit renegotiation changes.
+    // Only re-negotiate when itemId, assetId, restart, negotiated audio track, quality cap, forceTranscode fallback, or explicit renegotiation changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [itemId, assetId, negotiatedAudioIdx, qualityCap, forceTranscode, renegotiateNonce]);
-
-  const sendStopOnce = useCallback(() => {
-    if (stoppedRef.current) return;
-    const active = activeSessionRef.current;
-    if (!active) return;
-    stoppedRef.current = true;
-    const finalPos = latestPosMsRef.current;
-    const finalDur = latestDurMsRef.current || active.duration_ms;
-    void api
-      .reportStop({
-        item_id: active.item_id,
-        position_ms: finalPos,
-        duration_ms: finalDur,
-      })
-      .then(() => onStateChanged())
-      .catch(() => undefined);
-  }, [onStateChanged]);
+  }, [itemId, assetId, restart, negotiatedAudioIdx, qualityCap, forceTranscode, renegotiateNonce]);
 
   // Flush playback position via keepalive fetch when closing/reloading the browser tab.
   useEffect(() => {
@@ -463,24 +506,33 @@ export function usePlaybackEngine({
               setVideoHeightPx(variant.height);
             }
           },
-          onFallback: (_reason, detail) => {
+          onFallback: (reason, detail) => {
             if (nativePlayerRef.current === nativePlayer) {
               nativePlayerRef.current = null;
             }
             nativePlayer = null;
             // Unindexable Tier 1/2 assets (e.g., cue-less MKVs) return HTTP 422 on
             // /remux/.../init.mp4; transparently renegotiate once onto Tier 3 transcode.
-            if (
-              detail?.httpStatus === 422 &&
-              !forceTranscode &&
-              (session.tier === 'cmaf_remux' || session.tier === 'demuxed_hybrid')
-            ) {
+            // Only fall back to native HLS when the browser actually supports it;
+            // otherwise surface the real failure reason truthfully.
+            const action = resolveNativeFallbackAction({
+              reason,
+              httpStatus: detail?.httpStatus,
+              tier: session.tier,
+              forceTranscode,
+              supportsNativeHls: video.canPlayType('application/vnd.apple.mpegurl') !== '',
+            });
+            if (action.kind === 'force_transcode') {
               resumeTargetMsRef.current =
                 latestPosMsRef.current > 0 ? latestPosMsRef.current : session.position_ms;
               setForceTranscodeKey(currentAssetKey);
               return;
             }
-            attachNativeVideoOrSafariHls();
+            if (action.kind === 'safari_hls') {
+              attachNativeVideoOrSafariHls();
+              return;
+            }
+            setError(action.message);
           },
           onError: (msg) => {
             setError(`Playback error (${msg}).`);
@@ -565,6 +617,7 @@ export function usePlaybackEngine({
     session,
     loading,
     error,
+    setError,
     nextEpisode,
     renditionLadder,
     hlsLevels,

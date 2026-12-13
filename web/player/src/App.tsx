@@ -13,6 +13,11 @@ import {
   setQueueAndPlay,
   type AudioQueueState,
 } from './lib/audioQueue.ts';
+import {
+  parseItemSeasonQuery,
+  ScrollPositionCache,
+  serializeItemSeasonQuery,
+} from './lib/routeQuery.ts';
 import { Icon } from './components/Icons';
 import { MusicPlayerBar } from './components/MusicPlayerBar';
 import { LoginPage } from './pages/LoginPage';
@@ -28,7 +33,7 @@ type Route =
   | { page: 'home' }
   | { page: 'library'; id: number; query?: string }
   | { page: 'collections'; id?: number }
-  | { page: 'item'; id: number }
+  | { page: 'item'; id: number; seasonId?: number }
   | { page: 'search'; query?: string }
   | { page: 'settings' }
   | { page: 'play'; id: number; restart?: boolean; assetId?: number };
@@ -57,7 +62,8 @@ function readRoute(): Route {
   }
   if (page === 'item') {
     const id = parsePositiveId(rawId);
-    if (id) return { page: 'item', id };
+    const seasonId = parseItemSeasonQuery(queryPart);
+    if (id) return seasonId ? { page: 'item', id, seasonId } : { page: 'item', id };
   }
   if (page === 'play') {
     const id = parsePositiveId(rawId);
@@ -81,8 +87,10 @@ function routeToHash(route: Route): string {
       return route.query ? `#/library/${route.id}?${route.query}` : `#/library/${route.id}`;
     case 'collections':
       return route.id ? `#/collections/${route.id}` : '#/collections';
-    case 'item':
-      return `#/item/${route.id}`;
+    case 'item': {
+      const q = serializeItemSeasonQuery(route.seasonId);
+      return q ? `#/item/${route.id}?${q}` : `#/item/${route.id}`;
+    }
     case 'search':
       return route.query ? `#/search?${route.query}` : '#/search';
     case 'settings':
@@ -127,6 +135,80 @@ export function App() {
   const [audioQueue, setAudioQueue] = useState<AudioQueueState>(EMPTY_AUDIO_QUEUE);
   const routePageRef = useRef<Route['page']>(route.page);
   routePageRef.current = route.page;
+  const scrollCacheRef = useRef<ScrollPositionCache>(new ScrollPositionCache(50));
+  const currentHashRef = useRef<string>(location.hash || routeToHash(route));
+  const restoringScrollRef = useRef<boolean>(false);
+  const cancelScrollRestoreRef = useRef<(() => void) | null>(null);
+
+  const cancelPendingScrollRestore = useCallback(() => {
+    if (cancelScrollRestoreRef.current) {
+      cancelScrollRestoreRef.current();
+      cancelScrollRestoreRef.current = null;
+    }
+    restoringScrollRef.current = false;
+  }, []);
+
+  const restoreScrollPosition = useCallback(
+    (targetY: number) => {
+      cancelPendingScrollRestore();
+      if (targetY <= 0) {
+        const rafId = window.requestAnimationFrame(() => {
+          window.scrollTo(0, 0);
+        });
+        cancelScrollRestoreRef.current = () => window.cancelAnimationFrame(rafId);
+        return;
+      }
+
+      restoringScrollRef.current = true;
+      let cancelled = false;
+      let rafId: number | null = null;
+      let timerId: number | null = null;
+      let attempts = 0;
+      const maxAttempts = 20;
+
+      const finish = () => {
+        if (cancelled) return;
+        cancelled = true;
+        restoringScrollRef.current = false;
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        if (timerId !== null) window.clearTimeout(timerId);
+        window.removeEventListener('wheel', finish);
+        window.removeEventListener('touchstart', finish);
+        window.removeEventListener('pointerdown', finish);
+        window.removeEventListener('keydown', finish);
+        if (cancelScrollRestoreRef.current === finish) {
+          cancelScrollRestoreRef.current = null;
+        }
+      };
+
+      const attemptRestore = () => {
+        if (cancelled) return;
+        attempts += 1;
+        window.scrollTo(0, targetY);
+        const maxScrollable = Math.max(
+          0,
+          document.documentElement.scrollHeight - window.innerHeight,
+        );
+        const reachedTarget = Math.abs(window.scrollY - targetY) <= 2;
+        if (reachedTarget || (maxScrollable >= targetY && attempts >= 2) || attempts >= maxAttempts) {
+          finish();
+          return;
+        }
+        timerId = window.setTimeout(() => {
+          timerId = null;
+          rafId = window.requestAnimationFrame(attemptRestore);
+        }, 60);
+      };
+
+      window.addEventListener('wheel', finish, { passive: true });
+      window.addEventListener('touchstart', finish, { passive: true });
+      window.addEventListener('pointerdown', finish, { passive: true });
+      window.addEventListener('keydown', finish, { passive: true });
+      cancelScrollRestoreRef.current = finish;
+      rafId = window.requestAnimationFrame(attemptRestore);
+    },
+    [cancelPendingScrollRestore],
+  );
 
   const notify = useCallback((message: string) => setToast(message), []);
   const bumpRevision = useCallback(() => setRevision((v) => v + 1), []);
@@ -138,19 +220,27 @@ export function App() {
     await api.updatePreferences(toUiPrefsPatch(patch));
   }, []);
 
-  const navigate = useCallback((next: Route) => {
-    const hash = routeToHash(next);
-    if (location.hash !== hash) {
-      history.pushState({ goby: true }, '', hash);
-    }
-    setRoute(next);
-    window.scrollTo(0, 0);
-  }, []);
+  const navigate = useCallback(
+    (next: Route) => {
+      cancelPendingScrollRestore();
+      scrollCacheRef.current.save(currentHashRef.current, window.scrollY);
+      const hash = routeToHash(next);
+      if (location.hash !== hash) {
+        history.pushState({ goby: true }, '', hash);
+      }
+      currentHashRef.current = hash;
+      setRoute(next);
+      window.scrollTo(0, 0);
+    },
+    [cancelPendingScrollRestore],
+  );
 
   const replaceLibraryQuery = useCallback((libraryId: number, query: string) => {
     const nextHash = routeToHash({ page: 'library', id: libraryId, query: query || undefined });
     if (location.hash !== nextHash) {
       history.replaceState(history.state ?? { goby: true }, '', nextHash);
+      currentHashRef.current = nextHash;
+      scrollCacheRef.current.save(nextHash, window.scrollY);
     }
   }, []);
 
@@ -158,6 +248,21 @@ export function App() {
     const nextHash = routeToHash({ page: 'search', query: query || undefined });
     if (location.hash !== nextHash) {
       history.replaceState(history.state ?? { goby: true }, '', nextHash);
+      currentHashRef.current = nextHash;
+      scrollCacheRef.current.save(nextHash, window.scrollY);
+    }
+  }, []);
+
+  const replaceItemSeason = useCallback((itemId: number, seasonId: number | null) => {
+    const nextHash = routeToHash({
+      page: 'item',
+      id: itemId,
+      seasonId: seasonId ?? undefined,
+    });
+    if (location.hash !== nextHash) {
+      history.replaceState(history.state ?? { goby: true }, '', nextHash);
+      currentHashRef.current = nextHash;
+      scrollCacheRef.current.save(nextHash, window.scrollY);
     }
   }, []);
 
@@ -170,13 +275,37 @@ export function App() {
   }, [navigate]);
 
   useEffect(() => {
+    const onScroll = () => {
+      if (restoringScrollRef.current || routePageRef.current === 'play') return;
+      scrollCacheRef.current.save(currentHashRef.current, window.scrollY);
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
+  useEffect(() => {
     const onPopState = () => {
-      setRoute(readRoute());
-      window.scrollTo(0, 0);
+      const nextRoute = readRoute();
+      const nextHash = location.hash || routeToHash(nextRoute);
+      currentHashRef.current = nextHash;
+      setRoute(nextRoute);
+      if (nextRoute.page === 'play') {
+        cancelPendingScrollRestore();
+        return;
+      }
+      const savedY = scrollCacheRef.current.get(nextHash);
+      if (savedY !== undefined) {
+        restoreScrollPosition(savedY);
+      } else {
+        cancelPendingScrollRestore();
+      }
     };
     window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      cancelPendingScrollRestore();
+    };
+  }, [cancelPendingScrollRestore, restoreScrollPosition]);
 
   useEffect(() => {
     const syncSession = () => {
@@ -326,6 +455,7 @@ export function App() {
       setViews([]);
       setAudioQueue(EMPTY_AUDIO_QUEUE);
       setRoute({ page: 'home' });
+      currentHashRef.current = '#/home';
       history.replaceState({}, '', '#/home');
     }
   }, []);
@@ -402,6 +532,7 @@ export function App() {
 
   const activeLibrary =
     route.page === 'library' ? views.find((v) => v.id === route.id) : undefined;
+  const hasVisibleMusicBar = audioQueue.items.length > 0 && route.page !== 'play';
 
   return (
     <ErrorBoundary>
@@ -499,7 +630,7 @@ export function App() {
 
       <main
         className={`app-main ${route.page === 'play' ? 'app-main--player' : ''} ${
-          audioQueue.items.length > 0 && route.page !== 'play' ? 'app-main--has-music-bar' : ''
+          hasVisibleMusicBar ? 'app-main--has-music-bar' : ''
         }`}
       >
         {route.page === 'home' && (
@@ -541,10 +672,12 @@ export function App() {
         {route.page === 'item' && (
           <DetailPage
             itemId={route.id}
+            initialSeasonId={route.seasonId}
             revision={revision}
             allowDownload={Boolean(session.user.allow_download)}
             isAdmin={session.user.role === 'admin'}
             onBack={goBack}
+            onSeasonChange={replaceItemSeason}
             onOpenItem={openItem}
             onPlayItem={playById}
             onPlayTracks={playTracks}
@@ -569,7 +702,7 @@ export function App() {
 
         {route.page === 'play' && (
           <PlayerPage
-            key={`${route.id}-${route.assetId ?? 'default'}-${route.restart ? 'restart' : 'resume'}`}
+            key="player-page"
             itemId={route.id}
             assetId={route.assetId}
             restart={route.restart}
@@ -594,7 +727,10 @@ export function App() {
       />
 
       {toast && (
-        <div className="toast" role="status">
+        <div
+          className={`toast ${hasVisibleMusicBar ? 'toast--above-music-bar' : ''}`}
+          role="status"
+        >
           {toast}
         </div>
       )}

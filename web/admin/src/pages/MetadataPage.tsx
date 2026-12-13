@@ -22,6 +22,7 @@ import type {
 } from '../api/adminClient';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastStack';
+import { parseExternalIdsStrict } from '../lib/adminHelpers';
 
 export interface MetadataPageProps {
   client: AdminClient;
@@ -48,6 +49,13 @@ const CODEC_FORMATS: ReadonlyArray<{ id: MetadataFormat; label: string; ext: str
 
 type PendingMetadataConfirm =
   | { kind: 'unlock_all'; itemId: number; lockedCount: number }
+  | {
+      kind: 'apply_match';
+      itemId: number;
+      candidate: MetadataCandidate;
+      unlockAll: boolean;
+      lockedCount: number;
+    }
   | { kind: 'merge'; targetId: number; sourceIds: number[] }
   | { kind: 'split'; sourceItemId: number; versionId: number; title?: string };
 
@@ -70,26 +78,6 @@ function formatExternalIds(ids?: Record<string, string>): string {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}=${v}`)
     .join('\n');
-}
-
-function parseExternalIds(raw: string): Record<string, string> | undefined {
-  const out: Record<string, string> = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      continue;
-    }
-    const eq = trimmed.indexOf('=');
-    if (eq <= 0) {
-      continue;
-    }
-    const key = trimmed.slice(0, eq).trim();
-    const value = trimmed.slice(eq + 1).trim();
-    if (key && value) {
-      out[key] = value;
-    }
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function parsePositiveIdList(raw: string): number[] | null {
@@ -184,7 +172,7 @@ export function MetadataPage({
   onUnauthorized,
 }: MetadataPageProps) {
   const { pushToast } = useToast();
-  const [itemIdInput, setItemIdInput] = useState(initialItemId ? String(initialItemId) : '1');
+  const [itemIdInput, setItemIdInput] = useState(initialItemId ? String(initialItemId) : '');
   const [loadedDoc, setLoadedDoc] = useState<MetadataDocument | null>(null);
   const [loadedItemDetail, setLoadedItemDetail] = useState<CatalogItemDetail | null>(null);
   const [posterBroken, setPosterBroken] = useState(false);
@@ -261,6 +249,7 @@ export function MetadataPage({
   // Confirmation dialog state
   const [pendingConfirm, setPendingConfirm] = useState<PendingMetadataConfirm | null>(null);
   const lastDeepLinkedIdRef = useRef<number | undefined>(undefined);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -307,25 +296,46 @@ export function MetadataPage({
     setStudiosCsv(listToCsv(meta.studios));
     setExternalIdsText(formatExternalIds(meta.external_ids));
     setLockedFields(doc.locked_fields ?? []);
-    if (meta.title) {
-      setReidQuery(meta.title);
-    }
+    setReidQuery(meta.title ?? '');
     setReidYear(meta.release_year ? String(meta.release_year) : '');
     setReidKind((meta.kind as CanonicalKind) || '');
   }, []);
 
   const loadItemById = useCallback(
-    async (itemId: number) => {
+    async (itemId: number, opts: { preserveMergeResult?: boolean } = {}) => {
+      const reqId = ++requestSeqRef.current;
       setLoading(true);
       setError(null);
       setNotice(null);
       setPosterBroken(false);
       setBackdropBroken(false);
+      // Reset per-item transient state immediately so Movie A's state can never leak into Movie B.
+      setReidCandidates([]);
+      setReidHasSearched(false);
+      setReidQuery('');
+      setReidYear('');
+      setReidKind('');
+      setBrokenCandidatePosters({});
+      setReidApplyingKey(null);
+      setImportPayload('');
+      setExportOutput('');
+      setExportContentType('');
+      if (!opts.preserveMergeResult) {
+        setMergeResult(null);
+      }
+      setSplitResult(null);
+      setSplitVersionManual('');
+      setSplitTitleInput('');
+
       try {
         const [metaSettled, detailSettled] = await Promise.allSettled([
           client.getItemMetadata(itemId),
           client.getCatalogItem(itemId),
         ]);
+
+        if (reqId !== requestSeqRef.current) {
+          return;
+        }
 
         if (
           (metaSettled.status === 'rejected' &&
@@ -361,6 +371,9 @@ export function MetadataPage({
         onItemLoaded?.(doc.item_id);
         setNotice(`Loaded canonical metadata for item #${doc.item_id}.`);
       } catch (err: unknown) {
+        if (reqId !== requestSeqRef.current) {
+          return;
+        }
         if (err instanceof AdminApiError && err.status === 401) {
           onUnauthorized();
           return;
@@ -369,7 +382,9 @@ export function MetadataPage({
         setError(msg);
         pushToast('err', msg);
       } finally {
-        setLoading(false);
+        if (reqId === requestSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [client, hydrateEditor, onItemLoaded, onUnauthorized, pushToast],
@@ -477,16 +492,22 @@ export function MetadataPage({
     }
   }
 
+  const externalIdsValidation = useMemo(
+    () => parseExternalIdsStrict(externalIdsText),
+    [externalIdsText],
+  );
+
   function handleUnlockFields(fields: string[], unlockAll: boolean) {
-    const itemId = loadedDoc?.item_id ?? parseItemId();
-    if (itemId === null) {
+    if (!loadedDoc) {
+      setError('Load a catalog item first before unlocking metadata fields.');
       return;
     }
+    const itemId = loadedDoc.item_id;
     if (unlockAll) {
       setPendingConfirm({
         kind: 'unlock_all',
         itemId,
-        lockedCount: loadedDoc?.locked_fields.length ?? lockedFields.length,
+        lockedCount: loadedDoc.locked_fields.length,
       });
       return;
     }
@@ -535,11 +556,31 @@ export function MetadataPage({
     }
   }
 
-  async function handleApplyCandidate(cand: MetadataCandidate) {
-    const itemId = loadedDoc?.item_id ?? parseItemId();
-    if (itemId === null) {
+  function handleRequestApplyCandidate(cand: MetadataCandidate) {
+    if (!loadedDoc) {
+      setError('Load a catalog item first before applying a provider match.');
       return;
     }
+    const lockedCount = loadedDoc.locked_fields.length;
+    if (reidUnlockAll || lockedCount > 0) {
+      setPendingConfirm({
+        kind: 'apply_match',
+        itemId: loadedDoc.item_id,
+        candidate: cand,
+        unlockAll: reidUnlockAll,
+        lockedCount,
+      });
+      return;
+    }
+    void executeApplyCandidate(loadedDoc.item_id, cand, false);
+  }
+
+  async function executeApplyCandidate(
+    itemId: number,
+    cand: MetadataCandidate,
+    unlockAll: boolean,
+  ) {
+    const seqAtStart = requestSeqRef.current;
     const key = `${cand.provider}:${cand.external_id}`;
     setReidApplyingKey(key);
     setError(null);
@@ -548,13 +589,20 @@ export function MetadataPage({
       const updated = await client.scrapeItemMetadata(itemId, {
         provider: cand.provider,
         external_id: cand.external_id,
-        unlock_all: reidUnlockAll,
+        unlock_all: unlockAll,
       });
+      if (seqAtStart !== requestSeqRef.current) {
+        return;
+      }
       hydrateEditor(updated);
+      setPendingConfirm(null);
       // Refresh catalog detail so updated artwork/poster previews appear immediately.
       void client
         .getCatalogItem(updated.item_id)
         .then((det) => {
+          if (seqAtStart !== requestSeqRef.current) {
+            return;
+          }
           setLoadedItemDetail(det);
           setPosterBroken(false);
           setBackdropBroken(false);
@@ -564,6 +612,9 @@ export function MetadataPage({
       setNotice(msg);
       pushToast('ok', msg);
     } catch (err: unknown) {
+      if (seqAtStart !== requestSeqRef.current) {
+        return;
+      }
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
         return;
@@ -571,17 +622,21 @@ export function MetadataPage({
       const msg = err instanceof Error ? err.message : 'Failed to apply metadata match.';
       setError(msg);
       pushToast('err', msg);
+      setPendingConfirm(null);
     } finally {
-      setReidApplyingKey(null);
+      if (seqAtStart === requestSeqRef.current) {
+        setReidApplyingKey(null);
+      }
     }
   }
 
   async function handleSaveMetadata(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const itemId = loadedDoc?.item_id ?? parseItemId();
-    if (itemId === null) {
+    if (!loadedDoc) {
+      setError('Load a catalog item first before saving metadata.');
       return;
     }
+    const itemId = loadedDoc.item_id;
 
     const parsedYear = releaseYear.trim() ? Number.parseInt(releaseYear.trim(), 10) : undefined;
     if (parsedYear !== undefined && (!Number.isFinite(parsedYear) || parsedYear < 0)) {
@@ -595,10 +650,14 @@ export function MetadataPage({
       setError('Community rating must be a valid number.');
       return;
     }
+    if (externalIdsValidation.errors.length > 0) {
+      setError(`Invalid External IDs: ${externalIdsValidation.errors[0]}`);
+      return;
+    }
 
-    const base = loadedDoc?.metadata;
+    const base = loadedDoc.metadata;
     const nextMeta: CanonicalMetadata = {
-      ...(base ?? {}),
+      ...base,
       format: 'goby.meta.v1',
       version: 1,
       kind,
@@ -614,7 +673,7 @@ export function MetadataPage({
       genres: csvToList(genresCsv),
       tags: csvToList(tagsCsv),
       studios: csvToList(studiosCsv),
-      external_ids: parseExternalIds(externalIdsText),
+      external_ids: externalIdsValidation.value,
     };
 
     setSaving(true);
@@ -644,10 +703,11 @@ export function MetadataPage({
 
   async function handleImport(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const itemId = loadedDoc?.item_id ?? parseItemId();
-    if (itemId === null) {
+    if (!loadedDoc) {
+      setError('Load a catalog item first before importing metadata.');
       return;
     }
+    const itemId = loadedDoc.item_id;
     if (!importPayload.trim()) {
       setError('Paste or upload a metadata payload to import.');
       return;
@@ -684,10 +744,11 @@ export function MetadataPage({
   }
 
   async function handleExport() {
-    const itemId = loadedDoc?.item_id ?? parseItemId();
-    if (itemId === null) {
+    if (!loadedDoc) {
+      setError('Load a catalog item first before exporting metadata.');
       return;
     }
+    const itemId = loadedDoc.item_id;
     setExporting(true);
     setError(null);
     setNotice(null);
@@ -818,7 +879,7 @@ export function MetadataPage({
       setNotice(msg);
       pushToast('ok', msg);
       if (loadedDoc?.item_id === res.target_item_id) {
-        void loadItemById(res.target_item_id);
+        void loadItemById(res.target_item_id, { preserveMergeResult: true });
       }
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
@@ -845,10 +906,11 @@ export function MetadataPage({
     setError(null);
     setNotice(null);
 
-    const sourceItemId = loadedDoc?.item_id ?? parseItemId();
-    if (sourceItemId === null) {
+    if (!loadedDoc) {
+      setError('Load a catalog item first before splitting a media version.');
       return;
     }
+    const sourceItemId = loadedDoc.item_id;
     const rawVersion = effectiveSplitVersionRaw.trim();
     const versionId = /^\d+$/.test(rawVersion) ? Number.parseInt(rawVersion, 10) : NaN;
     if (!Number.isSafeInteger(versionId) || versionId <= 0) {
@@ -865,6 +927,7 @@ export function MetadataPage({
   }
 
   async function executeSplitVersion(sourceItemId: number, versionId: number, newTitle?: string) {
+    const seqAtStart = requestSeqRef.current;
     setSplitting(true);
     setError(null);
     setNotice(null);
@@ -884,6 +947,9 @@ export function MetadataPage({
         void client
           .getCatalogItem(sourceItemId)
           .then((det) => {
+            if (seqAtStart !== requestSeqRef.current) {
+              return;
+            }
             setLoadedItemDetail(det);
             const remaining = det.versions ?? [];
             setSplitVersionSelect(remaining.length > 0 ? String(remaining[0].id) : '__manual__');
@@ -906,7 +972,9 @@ export function MetadataPage({
 
   const posterUrl = loadedItemDetail?.poster_url || loadedItemDetail?.artwork_urls?.poster;
   const backdropUrl = loadedItemDetail?.backdrop_url || loadedItemDetail?.artwork_urls?.backdrop;
-  const confirmBusy = unlocking || merging || splitting;
+  const confirmBusy = unlocking || merging || splitting || reidApplyingKey !== null;
+  const itemIdInputDiffers =
+    loadedDoc !== null && itemIdInput.trim() !== String(loadedDoc.item_id);
 
   return (
     <section className="page">
@@ -993,12 +1061,17 @@ export function MetadataPage({
               type="number"
               min={1}
               step={1}
+              placeholder="Enter item ID"
               value={itemIdInput}
               onChange={(e) => setItemIdInput(e.target.value)}
               required
             />
           </div>
-          <button type="submit" className="btn btn-primary" disabled={loading}>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={loading || !itemIdInput.trim()}
+          >
             {loading ? 'Loading...' : 'Load Metadata'}
           </button>
           {loadedDoc && (
@@ -1007,7 +1080,26 @@ export function MetadataPage({
             </span>
           )}
         </form>
+
+        {itemIdInputDiffers && loadedDoc && (
+          <div className="alert alert-warn" role="status">
+            Catalog Item ID input (<code>{itemIdInput.trim() || 'blank'}</code>) differs from
+            currently loaded item <code>#{loadedDoc.item_id}</code>. Click{' '}
+            <strong>Load Metadata</strong> to switch items; all edits below still target loaded
+            item <code>#{loadedDoc.item_id}</code>.
+          </div>
+        )}
       </div>
+
+      {!loadedDoc && (
+        <div className="panel" role="status">
+          <div className="empty-state">
+            No catalog item loaded yet. Search by title or enter a Catalog Item ID above and click{' '}
+            <strong>Load Metadata</strong> to edit canonical fields, re-identify against providers,
+            import/export codecs, or split attached versions.
+          </div>
+        </div>
+      )}
 
       {loadedDoc && (
         <div className="panel">
@@ -1107,15 +1199,17 @@ export function MetadataPage({
         </div>
       )}
 
-      <div className="panel">
-        <div className="panel-header">
-          <div>
-            <h2 className="panel-title">Canonical Fields &amp; Lock Controls</h2>
-            <p className="panel-subtitle">
-              Locked fields are preserved verbatim whenever sidecars or external codecs are imported.
-            </p>
-          </div>
-        </div>
+      {loadedDoc && (
+        <>
+          <div className="panel">
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">Canonical Fields &amp; Lock Controls</h2>
+                <p className="panel-subtitle">
+                  Editing item <code>#{loadedDoc.item_id}</code>. Locked fields are preserved verbatim whenever sidecars or external codecs are imported.
+                </p>
+              </div>
+            </div>
 
         <form className="form-grid" onSubmit={handleSaveMetadata}>
           <div className="field">
@@ -1267,8 +1361,17 @@ export function MetadataPage({
               rows={3}
               placeholder={'tmdb=12345\nimdb=tt0133093'}
               value={externalIdsText}
+              aria-invalid={externalIdsValidation.errors.length > 0 ? 'true' : undefined}
               onChange={(e) => setExternalIdsText(e.target.value)}
             />
+            {externalIdsValidation.errors.length > 0 && (
+              <div className="field-error" role="alert">
+                {externalIdsValidation.errors[0]}
+                {externalIdsValidation.errors.length > 1
+                  ? ` (+${externalIdsValidation.errors.length - 1} more)`
+                  : ''}
+              </div>
+            )}
           </div>
 
           <div className="field field-wide">
@@ -1322,7 +1425,11 @@ export function MetadataPage({
           </div>
 
           <div className="form-actions field-wide">
-            <button type="submit" className="btn btn-primary" disabled={saving}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={saving || externalIdsValidation.errors.length > 0}
+            >
               {saving ? 'Saving...' : 'Save Canonical Metadata'}
             </button>
           </div>
@@ -1486,7 +1593,7 @@ export function MetadataPage({
                         type="button"
                         className="btn btn-primary btn-sm"
                         disabled={reidApplyingKey !== null}
-                        onClick={() => void handleApplyCandidate(cand)}
+                        onClick={() => handleRequestApplyCandidate(cand)}
                       >
                         {applying ? 'Applying...' : 'Apply Match'}
                       </button>
@@ -1609,6 +1716,8 @@ export function MetadataPage({
           </div>
         </div>
       </div>
+        </>
+      )}
 
       <div className="panel">
         <div className="panel-header">
@@ -1760,96 +1869,110 @@ export function MetadataPage({
             <div>
               <h3 className="subpanel-title">Split Version Off Selected Item</h3>
               <p className="panel-subtitle">
-                Detaches one <code>version_id</code> from item{' '}
-                <code>#{loadedDoc?.item_id ?? (itemIdInput.trim() || '?')}</code> into a new catalog item and copies playstates.
+                {loadedDoc ? (
+                  <>
+                    Detaches one <code>version_id</code> from item{' '}
+                    <code>#{loadedDoc.item_id}</code> into a new catalog item and copies playstates.
+                  </>
+                ) : (
+                  'Load a catalog item above to inspect and split an attached media version.'
+                )}
               </p>
             </div>
 
-            <form className="form-stack" onSubmit={handleRequestSplitVersion}>
-              {loadedVersions.length > 0 && (
-                <div className="field">
-                  <label htmlFor="split-version-select">Select Attached Version</label>
-                  <select
-                    id="split-version-select"
-                    value={splitVersionSelect}
-                    onChange={(e) => setSplitVersionSelect(e.target.value)}
-                    disabled={splitting}
-                  >
-                    {loadedVersions.map((ver) => {
-                      const info = describeMediaVersion(ver);
-                      return (
-                        <option key={ver.id} value={String(ver.id)}>
-                          #{ver.id} · {ver.label || 'Default'} ({info.summary}) — {info.filePath}
-                        </option>
-                      );
-                    })}
-                    <option value="__manual__">Enter custom version ID manually...</option>
-                  </select>
-                </div>
-              )}
-
-              {(loadedVersions.length === 0 || splitVersionSelect === '__manual__') && (
-                <div className="field">
-                  <label htmlFor="split-version-id">Version ID to Split</label>
-                  <input
-                    id="split-version-id"
-                    type="number"
-                    min={1}
-                    step={1}
-                    placeholder="e.g. 305"
-                    value={splitVersionManual}
-                    onChange={(e) => setSplitVersionManual(e.target.value)}
-                    disabled={splitting}
-                    required
-                  />
-                </div>
-              )}
-
-              <div className="field">
-                <label htmlFor="split-title">New Item Title (optional)</label>
-                <input
-                  id="split-title"
-                  type="text"
-                  placeholder="Leave blank to inherit source title"
-                  value={splitTitleInput}
-                  onChange={(e) => setSplitTitleInput(e.target.value)}
-                  disabled={splitting}
-                />
+            {!loadedDoc ? (
+              <div className="empty-state">
+                Load a catalog item above to enable version splitting.
               </div>
+            ) : (
+              <>
+                <form className="form-stack" onSubmit={handleRequestSplitVersion}>
+                  {loadedVersions.length > 0 && (
+                    <div className="field">
+                      <label htmlFor="split-version-select">Select Attached Version</label>
+                      <select
+                        id="split-version-select"
+                        value={splitVersionSelect}
+                        onChange={(e) => setSplitVersionSelect(e.target.value)}
+                        disabled={splitting}
+                      >
+                        {loadedVersions.map((ver) => {
+                          const info = describeMediaVersion(ver);
+                          return (
+                            <option key={ver.id} value={String(ver.id)}>
+                              #{ver.id} · {ver.label || 'Default'} ({info.summary}) — {info.filePath}
+                            </option>
+                          );
+                        })}
+                        <option value="__manual__">Enter custom version ID manually...</option>
+                      </select>
+                    </div>
+                  )}
 
-              <div className="action-row">
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={splitting || !effectiveSplitVersionRaw.trim()}
-                >
-                  {splitting ? 'Splitting...' : 'Split Version'}
-                </button>
-              </div>
-            </form>
+                  {(loadedVersions.length === 0 || splitVersionSelect === '__manual__') && (
+                    <div className="field">
+                      <label htmlFor="split-version-id">Version ID to Split</label>
+                      <input
+                        id="split-version-id"
+                        type="number"
+                        min={1}
+                        step={1}
+                        placeholder="e.g. 305"
+                        value={splitVersionManual}
+                        onChange={(e) => setSplitVersionManual(e.target.value)}
+                        disabled={splitting}
+                        required
+                      />
+                    </div>
+                  )}
 
-            {splitResult && (
-              <div className="alert alert-ok" role="status">
-                <div>
-                  Created new item <code>#{splitResult.new_item_id}</code> from item{' '}
-                  <code>#{splitResult.source_item_id}</code> (moved version{' '}
-                  <code>#{splitResult.moved_version_id}</code> · copied{' '}
-                  <strong>{splitResult.copied_playstates}</strong> playstate(s)).
-                </div>
-                <div className="action-row" style={{ marginTop: 8 }}>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => {
-                      setItemIdInput(String(splitResult.new_item_id));
-                      lastDeepLinkedIdRef.current = splitResult.new_item_id;
-                      void loadItemById(splitResult.new_item_id);
-                    }}
-                  >
-                    Load Item #{splitResult.new_item_id}
-                  </button>
-                </div>
-              </div>
+                  <div className="field">
+                    <label htmlFor="split-title">New Item Title (optional)</label>
+                    <input
+                      id="split-title"
+                      type="text"
+                      placeholder="Leave blank to inherit source title"
+                      value={splitTitleInput}
+                      onChange={(e) => setSplitTitleInput(e.target.value)}
+                      disabled={splitting}
+                    />
+                  </div>
+
+                  <div className="action-row">
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={splitting || !effectiveSplitVersionRaw.trim()}
+                    >
+                      {splitting ? 'Splitting...' : 'Split Version'}
+                    </button>
+                  </div>
+                </form>
+
+                {splitResult && (
+                  <div className="alert alert-ok" role="status">
+                    <div>
+                      Created new item <code>#{splitResult.new_item_id}</code> from item{' '}
+                      <code>#{splitResult.source_item_id}</code> (moved version{' '}
+                      <code>#{splitResult.moved_version_id}</code> · copied{' '}
+                      <strong>{splitResult.copied_playstates}</strong> playstate(s)).
+                    </div>
+                    <div className="action-row" style={{ marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => {
+                          setItemIdInput(String(splitResult.new_item_id));
+                          lastDeepLinkedIdRef.current = splitResult.new_item_id;
+                          void loadItemById(splitResult.new_item_id);
+                        }}
+                      >
+                        Load Item #{splitResult.new_item_id}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -1860,11 +1983,13 @@ export function MetadataPage({
         title={
           pendingConfirm?.kind === 'unlock_all'
             ? `Unlock All Metadata Fields for Item #${pendingConfirm.itemId}?`
-            : pendingConfirm?.kind === 'merge'
-              ? `Confirm Lossless Merge into Item #${pendingConfirm.targetId}?`
-              : pendingConfirm?.kind === 'split'
-                ? `Split Version #${pendingConfirm.versionId} Off Item #${pendingConfirm.sourceItemId}?`
-                : ''
+            : pendingConfirm?.kind === 'apply_match'
+              ? `Apply Provider Match to Item #${pendingConfirm.itemId}?`
+              : pendingConfirm?.kind === 'merge'
+                ? `Confirm Lossless Merge into Item #${pendingConfirm.targetId}?`
+                : pendingConfirm?.kind === 'split'
+                  ? `Split Version #${pendingConfirm.versionId} Off Item #${pendingConfirm.sourceItemId}?`
+                  : ''
         }
         description={
           pendingConfirm?.kind === 'unlock_all' ? (
@@ -1872,6 +1997,31 @@ export function MetadataPage({
               Unlocking all <strong>{pendingConfirm.lockedCount}</strong> locked field(s) allows
               future sidecar imports and provider scrapes to overwrite your manual edits on item{' '}
               <code>#{pendingConfirm.itemId}</code>.
+            </>
+          ) : pendingConfirm?.kind === 'apply_match' ? (
+            <>
+              Applying match <strong>{pendingConfirm.candidate.title}</strong> (
+              <code>
+                {pendingConfirm.candidate.provider}:{pendingConfirm.candidate.external_id}
+              </code>
+              ) to item <code>#{pendingConfirm.itemId}</code>.{' '}
+              {pendingConfirm.unlockAll ? (
+                <>
+                  <strong>Unlock all locked fields</strong> is checked — all{' '}
+                  {pendingConfirm.lockedCount > 0 ? (
+                    <strong>{pendingConfirm.lockedCount}</strong>
+                  ) : (
+                    'existing'
+                  )}{' '}
+                  locked field(s) will be unlocked and overwritten by provider metadata.
+                </>
+              ) : (
+                <>
+                  This item currently has <strong>{pendingConfirm.lockedCount}</strong> locked
+                  field(s) that will be preserved while unlocked fields are overwritten by provider
+                  metadata.
+                </>
+              )}
             </>
           ) : pendingConfirm?.kind === 'merge' ? (
             <>
@@ -1898,11 +2048,19 @@ export function MetadataPage({
         confirmLabel={
           pendingConfirm?.kind === 'unlock_all'
             ? 'Unlock All Fields'
-            : pendingConfirm?.kind === 'merge'
-              ? 'Confirm Merge'
-              : 'Confirm Split'
+            : pendingConfirm?.kind === 'apply_match'
+              ? pendingConfirm.unlockAll
+                ? 'Unlock & Apply Match'
+                : 'Apply Match'
+              : pendingConfirm?.kind === 'merge'
+                ? 'Confirm Merge'
+                : 'Confirm Split'
         }
-        variant="danger"
+        variant={
+          pendingConfirm?.kind === 'apply_match' && !pendingConfirm.unlockAll
+            ? 'primary'
+            : 'danger'
+        }
         busy={confirmBusy}
         onConfirm={() => {
           if (!pendingConfirm) {
@@ -1910,6 +2068,12 @@ export function MetadataPage({
           }
           if (pendingConfirm.kind === 'unlock_all') {
             void executeUnlockFields(pendingConfirm.itemId, [], true);
+          } else if (pendingConfirm.kind === 'apply_match') {
+            void executeApplyCandidate(
+              pendingConfirm.itemId,
+              pendingConfirm.candidate,
+              pendingConfirm.unlockAll,
+            );
           } else if (pendingConfirm.kind === 'merge') {
             void executeMerge(pendingConfirm.targetId, pendingConfirm.sourceIds);
           } else if (pendingConfirm.kind === 'split') {

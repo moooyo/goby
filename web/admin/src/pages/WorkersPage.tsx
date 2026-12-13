@@ -3,10 +3,12 @@ import { AdminApiError } from '../api/adminClient';
 import type { AdminClient, CodecCap, WorkerRecord } from '../api/adminClient';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastStack';
+import type { AdminRealtimeStatus } from '../lib/events';
 
 export interface WorkersPageProps {
   client: AdminClient;
   realtimeTick?: number;
+  realtimeStatus?: AdminRealtimeStatus;
   onUnauthorized: () => void;
 }
 
@@ -35,7 +37,12 @@ function formatHeartbeat(iso: string): string {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
 }
 
-export function WorkersPage({ client, realtimeTick = 0, onUnauthorized }: WorkersPageProps) {
+export function WorkersPage({
+  client,
+  realtimeTick = 0,
+  realtimeStatus = 'disconnected',
+  onUnauthorized,
+}: WorkersPageProps) {
   const { pushToast } = useToast();
   const [workers, setWorkers] = useState<WorkerRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -94,6 +101,19 @@ export function WorkersPage({ client, realtimeTick = 0, onUnauthorized }: Worker
       void loadWorkers({ silent: true });
     }
   }, [realtimeTick, loadWorkers]);
+
+  // Run 10s fallback polling while WebSocket is disconnected and tab is visible.
+  useEffect(() => {
+    if (realtimeStatus === 'connected') {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void loadWorkers({ silent: true });
+      }
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [realtimeStatus, loadWorkers]);
 
   async function executeWorkerAction(action: PendingWorkerAction) {
     const { workerId, drain } = action;
@@ -199,8 +219,19 @@ export function WorkersPage({ client, realtimeTick = 0, onUnauthorized }: Worker
                   return (
                     <tr
                       key={worker.worker_id}
-                      className={selected ? 'is-selected' : undefined}
+                      tabIndex={0}
+                      aria-selected={selected}
+                      className={`is-clickable${selected ? ' is-selected' : ''}`}
                       onClick={() => setSelectedId(worker.worker_id)}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) {
+                          return;
+                        }
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedId(worker.worker_id);
+                        }
+                      }}
                     >
                       <td className="mono"><strong>{worker.worker_id}</strong></td>
                       <td className="mono">{worker.advertise_url}</td>

@@ -1,3 +1,4 @@
+import { useEffect, useRef, type RefObject } from 'react';
 import type { ItemSummary, MarkerDTO, PlaybackSessionResponse } from '../../lib/api.ts';
 import { formatEpisodeCode, formatSubtitleLabel, formatTimestampMs } from '../../lib/format.ts';
 import type { QualityOption } from '../../lib/quality.ts';
@@ -7,9 +8,64 @@ import { PLAYER_SHORTCUT_LEGEND } from '../../lib/playerShortcuts.ts';
 import { Icon } from '../../components/Icons';
 import { blurOnPointerClick, type HudFeedback } from './types.ts';
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function useModalFocusTrap(active: boolean, containerRef: RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    if (!active) return;
+    const container = containerRef.current;
+    if (!container) return;
+
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    const getFocusable = () =>
+      Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        (el) => el.offsetParent !== null || el.getClientRects().length > 0,
+      );
+
+    const initialFocusables = getFocusable();
+    if (initialFocusables.length > 0) {
+      initialFocusables[0]!.focus();
+    } else {
+      container.focus();
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab') return;
+      const focusables = getFocusable();
+      if (focusables.length === 0) {
+        event.preventDefault();
+        container.focus();
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const current = document.activeElement as HTMLElement | null;
+      if (event.shiftKey) {
+        if (!current || current === first || !container.contains(current)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!current || current === last || !container.contains(current)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      if (previouslyFocused && previouslyFocused.isConnected && typeof previouslyFocused.focus === 'function') {
+        previouslyFocused.focus();
+      }
+    };
+  }, [active, containerRef]);
+}
+
 export interface PlayerOverlaysProps {
   hudFeedback: HudFeedback | null;
   loading: boolean;
+  buffering: boolean;
   error: string;
   onRetry: () => void;
   onExit: () => void;
@@ -53,11 +109,15 @@ export interface PlayerOverlaysProps {
   chapters: readonly MarkerDTO[];
   activeChapter: MarkerDTO | null;
   onSelectChapter: (startMs: number) => void;
+  pipSupported: boolean;
+  isPip: boolean;
+  onTogglePip: () => void;
 }
 
 export function PlayerOverlays({
   hudFeedback,
   loading,
+  buffering,
   error,
   onRetry,
   onExit,
@@ -101,7 +161,16 @@ export function PlayerOverlays({
   chapters,
   activeChapter,
   onSelectChapter,
+  pipSupported,
+  isPip,
+  onTogglePip,
 }: PlayerOverlaysProps) {
+  const shortcutsDialogRef = useRef<HTMLDivElement>(null);
+  const mobileSheetRef = useRef<HTMLDivElement>(null);
+
+  useModalFocusTrap(showShortcuts, shortcutsDialogRef);
+  useModalFocusTrap(showMobileSheet, mobileSheetRef);
+
   return (
     <>
       {hudFeedback && (
@@ -113,6 +182,18 @@ export function PlayerOverlays({
         >
           {hudFeedback.icon && <Icon name={hudFeedback.icon} size={20} />}
           <span>{hudFeedback.label}</span>
+        </div>
+      )}
+
+      {buffering && !loading && !error && (
+        <div
+          className="player-buffering"
+          data-testid="player-buffering"
+          role="status"
+          aria-live="polite"
+          aria-label="Buffering"
+        >
+          <div className="spinner" />
         </div>
       )}
 
@@ -215,6 +296,8 @@ export function PlayerOverlays({
           }}
         >
           <div
+            ref={shortcutsDialogRef}
+            tabIndex={-1}
             className="shortcuts-modal"
             role="dialog"
             aria-modal="true"
@@ -258,6 +341,8 @@ export function PlayerOverlays({
           }}
         >
           <div
+            ref={mobileSheetRef}
+            tabIndex={-1}
             className="player-mobile-sheet"
             role="dialog"
             aria-modal="true"
@@ -447,6 +532,22 @@ export function PlayerOverlays({
                     ))}
                   </select>
                 </label>
+              )}
+
+              {pipSupported && (
+                <button
+                  type="button"
+                  className={`btn btn--ghost btn--block player-mobile-sheet__action ${
+                    isPip ? 'is-active' : ''
+                  }`}
+                  onClick={() => {
+                    onTogglePip();
+                    onCloseMobileSheet();
+                  }}
+                >
+                  <Icon name="pip" size={16} />
+                  <span>{isPip ? 'Exit Picture-in-Picture' : 'Picture-in-Picture'}</span>
+                </button>
               )}
             </div>
           </div>

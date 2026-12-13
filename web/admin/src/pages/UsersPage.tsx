@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   AdminApiError,
@@ -20,6 +20,8 @@ import type {
 } from '../api/adminClient';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastStack';
+import { buildUserPolicyUpdateRequest } from '../lib/adminHelpers';
+import type { LibraryAccessMode } from '../lib/adminHelpers';
 
 export interface UsersPageProps {
   client: AdminClient;
@@ -34,8 +36,8 @@ interface PolicyDraft {
   allowTranscode: boolean;
   allowDownload: boolean;
   maxParentalRating: string;
-  clearMaxParental: boolean;
   blockedTags: string;
+  libraryAccessMode: LibraryAccessMode;
   allowedLibraryIds: number[];
 }
 
@@ -43,9 +45,11 @@ type PendingConfirm =
   | { kind: 'disable_user'; user: AdminUser }
   | { kind: 'revoke_user_session'; userId: number; username: string; sessionId: number }
   | { kind: 'revoke_manual_session'; sessionId: number }
-  | { kind: 'self_demote'; user: AdminUser; req: UpdateUserPolicyRequest };
+  | { kind: 'self_demote'; user: AdminUser; req: UpdateUserPolicyRequest }
+  | { kind: 'self_reset_password'; user: AdminUser; password: string };
 
 function userToPolicyDraft(user: AdminUser): PolicyDraft {
+  const allowedIds = [...(user.allowed_libraries ?? [])].sort((a, b) => a - b);
   return {
     role: user.role,
     maxBitrateMbps: bpsToMbpsInput(user.max_bitrate_bps ?? 0),
@@ -56,9 +60,9 @@ function userToPolicyDraft(user: AdminUser): PolicyDraft {
       user.max_parental_rating !== undefined && user.max_parental_rating !== null
         ? String(user.max_parental_rating)
         : '',
-    clearMaxParental: false,
     blockedTags: (user.blocked_tags ?? []).join(', '),
-    allowedLibraryIds: [...(user.allowed_libraries ?? [])].sort((a, b) => a - b),
+    libraryAccessMode: allowedIds.length > 0 ? 'restricted' : 'all',
+    allowedLibraryIds: allowedIds,
   };
 }
 
@@ -114,6 +118,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   const [newAllowDownload, setNewAllowDownload] = useState(false);
   const [newMaxParentalRating, setNewMaxParentalRating] = useState('');
   const [newBlockedTags, setNewBlockedTags] = useState('');
+  const [newLibraryAccessMode, setNewLibraryAccessMode] = useState<LibraryAccessMode>('all');
   const [newAllowedLibraryIds, setNewAllowedLibraryIds] = useState<number[]>([]);
   const [creating, setCreating] = useState(false);
 
@@ -121,12 +126,18 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   const [editingUser, setEditingUser] = useState<AdminUser | null>(null);
   const [policyDraft, setPolicyDraft] = useState<PolicyDraft | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
+  const [editPanelFocusNonce, setEditPanelFocusNonce] = useState(0);
+  const editPolicyPanelRef = useRef<HTMLDivElement | null>(null);
+  const editRoleSelectRef = useRef<HTMLSelectElement | null>(null);
 
   // Reset password inline form
   const [resetPasswordUser, setResetPasswordUser] = useState<AdminUser | null>(null);
   const [resetPasswordValue, setResetPasswordValue] = useState('');
   const [resetPasswordConfirm, setResetPasswordConfirm] = useState('');
   const [resettingPassword, setResettingPassword] = useState(false);
+  const [resetPanelFocusNonce, setResetPanelFocusNonce] = useState(0);
+  const resetPasswordPanelRef = useRef<HTMLDivElement | null>(null);
+  const resetPasswordInputRef = useRef<HTMLInputElement | null>(null);
 
   // Per-user active sessions expandable panel
   const [expandedSessionsUserId, setExpandedSessionsUserId] = useState<number | null>(null);
@@ -194,6 +205,24 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  // Smoothly scroll below-table Edit Policy panel into view and focus its first control.
+  useEffect(() => {
+    if (!editingUser || editPanelFocusNonce === 0) {
+      return;
+    }
+    editPolicyPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    editRoleSelectRef.current?.focus({ preventScroll: true });
+  }, [editingUser, editPanelFocusNonce]);
+
+  // Smoothly scroll below-table Reset Password panel into view and focus its first control.
+  useEffect(() => {
+    if (!resetPasswordUser || resetPanelFocusNonce === 0) {
+      return;
+    }
+    resetPasswordPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    resetPasswordInputRef.current?.focus({ preventScroll: true });
+  }, [resetPasswordUser, resetPanelFocusNonce]);
 
   const loadUserSessions = useCallback(
     async (userId: number) => {
@@ -270,6 +299,13 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       return;
     }
 
+    if (newLibraryAccessMode === 'restricted' && newAllowedLibraryIds.length === 0) {
+      setError(
+        'Select at least one library when restricting library access, or choose "All libraries (unrestricted)".',
+      );
+      return;
+    }
+
     const req: CreateUserRequest = {
       username: newUsername.trim(),
       password: newPassword,
@@ -279,7 +315,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       allow_transcode: newAllowTranscode,
       allow_download: newAllowDownload,
       blocked_tags: parseCsvStrings(newBlockedTags),
-      allowed_libraries: newAllowedLibraryIds,
+      allowed_libraries: newLibraryAccessMode === 'all' ? [] : newAllowedLibraryIds,
     };
 
     if (newMaxParentalRating.trim() !== '') {
@@ -300,6 +336,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       setNewMaxBitrateMbps('');
       setNewBlockedTags('');
       setNewMaxParentalRating('');
+      setNewLibraryAccessMode('all');
       setNewAllowedLibraryIds([]);
       const msg = `Created user "${created.username}" (ID #${created.id}).`;
       setNotice(msg);
@@ -323,6 +360,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     setResetPasswordUser(null);
     setError(null);
     setNotice(null);
+    setEditPanelFocusNonce((n) => n + 1);
   }
 
   function startResetPassword(user: AdminUser) {
@@ -333,6 +371,41 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     setPolicyDraft(null);
     setError(null);
     setNotice(null);
+    setResetPanelFocusNonce((n) => n + 1);
+  }
+
+  async function executeResetPassword(targetUser: AdminUser, password: string) {
+    setResettingPassword(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await client.resetUserPassword(targetUser.id, password);
+      // Clear cached active sessions for this user because password reset revokes all sessions.
+      setSessionsByUser((prev) => {
+        if (!(targetUser.id in prev)) {
+          return prev;
+        }
+        return { ...prev, [targetUser.id]: [] };
+      });
+      setPendingConfirm(null);
+      const msg = `Reset password for "${targetUser.username}" (#${targetUser.id}) and revoked all active sessions.`;
+      setNotice(msg);
+      pushToast('ok', msg);
+      setResetPasswordUser(null);
+      setResetPasswordValue('');
+      setResetPasswordConfirm('');
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to reset user password.';
+      setError(msg);
+      pushToast('err', msg);
+      setPendingConfirm(null);
+    } finally {
+      setResettingPassword(false);
+    }
   }
 
   async function handleResetPassword(event: FormEvent<HTMLFormElement>) {
@@ -349,28 +422,16 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       return;
     }
 
-    setResettingPassword(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await client.resetUserPassword(resetPasswordUser.id, resetPasswordValue);
-      const msg = `Reset password for "${resetPasswordUser.username}" (#${resetPasswordUser.id}).`;
-      setNotice(msg);
-      pushToast('ok', msg);
-      setResetPasswordUser(null);
-      setResetPasswordValue('');
-      setResetPasswordConfirm('');
-    } catch (err: unknown) {
-      if (err instanceof AdminApiError && err.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      const msg = err instanceof Error ? err.message : 'Failed to reset user password.';
-      setError(msg);
-      pushToast('err', msg);
-    } finally {
-      setResettingPassword(false);
+    if (resetPasswordUser.id === currentUserId) {
+      setPendingConfirm({
+        kind: 'self_reset_password',
+        user: resetPasswordUser,
+        password: resetPasswordValue,
+      });
+      return;
     }
+
+    await executeResetPassword(resetPasswordUser, resetPasswordValue);
   }
 
   async function executeSavePolicy(targetUser: AdminUser, req: UpdateUserPolicyRequest) {
@@ -408,37 +469,12 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     setError(null);
     setNotice(null);
 
-    const maxBitrate = mbpsInputToBps(policyDraft.maxBitrateMbps);
-    const maxSessions = Number.parseInt(policyDraft.maxActiveSessions.trim() || '0', 10);
-    if (maxBitrate === null) {
-      setError('Max bitrate (Mbps) must be a valid non-negative number (or blank for unlimited).');
+    const built = buildUserPolicyUpdateRequest(editingUser.max_parental_rating, policyDraft);
+    if (!built.ok) {
+      setError(built.error);
       return;
     }
-    if (!Number.isFinite(maxSessions) || maxSessions < 0) {
-      setError('Max active sessions must be a non-negative integer.');
-      return;
-    }
-
-    const req: UpdateUserPolicyRequest = {
-      role: policyDraft.role,
-      max_bitrate_bps: maxBitrate,
-      max_active_sessions: maxSessions,
-      allow_transcode: policyDraft.allowTranscode,
-      allow_download: policyDraft.allowDownload,
-      blocked_tags: parseCsvStrings(policyDraft.blockedTags),
-      allowed_libraries: policyDraft.allowedLibraryIds,
-    };
-
-    if (policyDraft.clearMaxParental) {
-      req.clear_max_parental = true;
-    } else if (policyDraft.maxParentalRating.trim() !== '') {
-      const parsedRating = Number.parseInt(policyDraft.maxParentalRating.trim(), 10);
-      if (!Number.isFinite(parsedRating) || parsedRating < 0) {
-        setError('Max parental rating must be a non-negative integer.');
-        return;
-      }
-      req.max_parental_rating = parsedRating;
-    }
+    const req = built.request;
 
     if (
       editingUser.id === currentUserId &&
@@ -648,8 +684,10 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
 
   function renderLibraryPicker(
     prefixId: string,
+    mode: LibraryAccessMode,
     selectedIds: number[],
-    onChange: (next: number[]) => void,
+    onModeChange: (nextMode: LibraryAccessMode) => void,
+    onIdsChange: (nextIds: number[]) => void,
   ) {
     const allIds = libraries.map((lib) => lib.id).sort((a, b) => a - b);
     const unknownIds = selectedIds.filter((id) => !libraries.some((lib) => lib.id === id));
@@ -658,78 +696,147 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       <div className="field field-wide">
         <div className="picker-header">
           <span className="field-group-label">
-            Allowed Libraries ({selectedIds.length === 0 ? 'All / Unrestricted' : `${selectedIds.length} selected`})
+            Allowed Libraries (
+            {mode === 'all'
+              ? 'All libraries (unrestricted)'
+              : `${selectedIds.length} selected`}
+            )
           </span>
-          {libraries.length > 0 && (
+          {mode === 'restricted' && libraries.length > 0 && (
             <div className="action-row">
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
-                onClick={() => onChange(allIds)}
+                onClick={() => onIdsChange(allIds)}
               >
                 Select All
               </button>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
-                onClick={() => onChange([])}
+                onClick={() => {
+                  onModeChange('all');
+                  onIdsChange([]);
+                }}
               >
-                Clear
+                Allow All Libraries
               </button>
             </div>
           )}
         </div>
 
-        {librariesError ? (
+        <div
+          className="checkbox-group"
+          role="radiogroup"
+          aria-label="Allowed libraries access mode"
+        >
+          <label className="checkbox-row" htmlFor={`${prefixId}-lib-mode-all`}>
+            <input
+              id={`${prefixId}-lib-mode-all`}
+              type="radio"
+              name={`${prefixId}-lib-access-mode`}
+              checked={mode === 'all'}
+              onChange={() => {
+                onModeChange('all');
+                onIdsChange([]);
+              }}
+            />
+            <span>All libraries (unrestricted)</span>
+          </label>
+          <label className="checkbox-row" htmlFor={`${prefixId}-lib-mode-restricted`}>
+            <input
+              id={`${prefixId}-lib-mode-restricted`}
+              type="radio"
+              name={`${prefixId}-lib-access-mode`}
+              checked={mode === 'restricted'}
+              onChange={() => onModeChange('restricted')}
+            />
+            <span>Restrict to selected libraries</span>
+          </label>
+        </div>
+
+        {mode === 'all' ? (
+          <div className="muted-mono">
+            This user has unrestricted access to all current and future libraries.
+          </div>
+        ) : librariesError ? (
           <div className="alert alert-warn" role="alert">
             Unable to load libraries ({librariesError}). Refresh the page to configure library
             grants.
           </div>
         ) : libraries.length === 0 ? (
           <div className="muted-mono">
-            No libraries configured yet. Create a library in the Libraries tab to scope access.
+            No libraries configured yet. Create a library in the Libraries tab or choose &ldquo;All
+            libraries (unrestricted)&rdquo;.
           </div>
         ) : (
-          <div className="library-picker-grid">
-            {libraries.map((lib) => {
-              const checked = selectedIds.includes(lib.id);
-              const inputId = `${prefixId}-lib-${lib.id}`;
-              return (
-                <label
-                  key={lib.id}
-                  htmlFor={inputId}
-                  className={`library-picker-item${checked ? ' is-checked' : ''}`}
-                >
-                  <input
-                    id={inputId}
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => onChange(toggleLibraryId(selectedIds, lib.id))}
-                  />
-                  <span className="library-picker-name">{lib.name}</span>
-                  <span className="badge badge-acc">{lib.kind}</span>
-                  <span className="muted-mono">#{lib.id}</span>
-                </label>
-              );
-            })}
-            {unknownIds.map((id) => {
-              const inputId = `${prefixId}-lib-${id}`;
-              return (
-                <label key={id} htmlFor={inputId} className="library-picker-item is-checked">
-                  <input
-                    id={inputId}
-                    type="checkbox"
-                    checked
-                    onChange={() => onChange(toggleLibraryId(selectedIds, id))}
-                  />
-                  <span className="library-picker-name">Library #{id}</span>
-                  <span className="badge badge-neutral">unlisted</span>
-                </label>
-              );
-            })}
-          </div>
+          <>
+            <div className="library-picker-grid">
+              {libraries.map((lib) => {
+                const checked = selectedIds.includes(lib.id);
+                const inputId = `${prefixId}-lib-${lib.id}`;
+                return (
+                  <label
+                    key={lib.id}
+                    htmlFor={inputId}
+                    className={`library-picker-item${checked ? ' is-checked' : ''}`}
+                  >
+                    <input
+                      id={inputId}
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => onIdsChange(toggleLibraryId(selectedIds, lib.id))}
+                    />
+                    <span className="library-picker-name">{lib.name}</span>
+                    <span className="badge badge-acc">{lib.kind}</span>
+                    <span className="muted-mono">#{lib.id}</span>
+                  </label>
+                );
+              })}
+              {unknownIds.map((id) => {
+                const inputId = `${prefixId}-lib-${id}`;
+                return (
+                  <label key={id} htmlFor={inputId} className="library-picker-item is-checked">
+                    <input
+                      id={inputId}
+                      type="checkbox"
+                      checked
+                      onChange={() => onIdsChange(toggleLibraryId(selectedIds, id))}
+                    />
+                    <span className="library-picker-name">Library #{id}</span>
+                    <span className="badge badge-neutral">unlisted</span>
+                  </label>
+                );
+              })}
+            </div>
+            {selectedIds.length === 0 && (
+              <div className="field-error" role="alert">
+                Select at least one library, or switch to &ldquo;All libraries (unrestricted)&rdquo;.
+              </div>
+            )}
+          </>
         )}
       </div>
+    );
+  }
+
+  function renderUserLibrariesCell(user: AdminUser) {
+    const allowed = user.allowed_libraries ?? [];
+    if (allowed.length === 0) {
+      return <span className="badge badge-ok">All</span>;
+    }
+    const resolvedNames = allowed.map((id) => {
+      const lib = libraries.find((entry) => entry.id === id);
+      return lib ? lib.name : `#${id}`;
+    });
+    const label =
+      allowed.length === 1
+        ? resolvedNames[0]
+        : `${allowed.length} libraries`;
+    return (
+      <span className="badge badge-acc" title={resolvedNames.join(', ')}>
+        {label}
+      </span>
     );
   }
 
@@ -737,7 +844,8 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     togglingUserId !== null ||
     revokingSessionId !== null ||
     revokingSession ||
-    savingPolicy;
+    savingPolicy ||
+    resettingPassword;
 
   return (
     <section className="page">
@@ -789,6 +897,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
                   <th>Max Bitrate</th>
                   <th>Max Sessions</th>
                   <th>Capabilities</th>
+                  <th>Libraries</th>
                   <th>Parental / Tags</th>
                   <th>Policy Ver</th>
                   <th>Actions</th>
@@ -839,6 +948,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
                             </span>
                           </div>
                         </td>
+                        <td>{renderUserLibrariesCell(user)}</td>
                         <td className="mono">
                           {formatParentalRatingLabel(user.max_parental_rating)}
                           {user.blocked_tags && user.blocked_tags.length > 0
@@ -895,7 +1005,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
 
                       {sessionsExpanded && (
                         <tr className="subpanel-row">
-                          <td colSpan={10}>
+                          <td colSpan={11}>
                             <div className="subpanel">
                               <div className="panel-header">
                                 <div>
@@ -987,14 +1097,15 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       </div>
 
       {resetPasswordUser && (
-        <div className="panel panel-highlight">
+        <div ref={resetPasswordPanelRef} className="panel panel-highlight">
           <div className="panel-header">
             <div>
               <h2 className="panel-title">
                 Reset Password: {resetPasswordUser.username} (#{resetPasswordUser.id})
               </h2>
               <p className="panel-subtitle">
-                Calls <code>POST /admin/v1/users/{resetPasswordUser.id}/password</code>.
+                Calls <code>POST /admin/v1/users/{resetPasswordUser.id}/password</code>. Resetting
+                a password immediately revokes all active sessions for this user across the cluster.
               </p>
             </div>
             <button
@@ -1010,10 +1121,18 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
             </button>
           </div>
 
+          {resetPasswordUser.id === currentUserId && (
+            <div className="alert alert-warn" role="status">
+              You are resetting your own administrator password. All of your active sessions
+              (including this browser session) will be revoked immediately.
+            </div>
+          )}
+
           <form className="form-grid" onSubmit={handleResetPassword}>
             <div className="field">
               <label htmlFor="reset-password-input">New Password (min 8 chars)</label>
               <input
+                ref={resetPasswordInputRef}
                 id="reset-password-input"
                 type="password"
                 autoComplete="new-password"
@@ -1047,7 +1166,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       )}
 
       {editingUser && policyDraft && (
-        <div className="panel panel-highlight">
+        <div ref={editPolicyPanelRef} className="panel panel-highlight">
           <div className="panel-header">
             <div>
               <h2 className="panel-title">
@@ -1073,6 +1192,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
             <div className="field">
               <label htmlFor="edit-role">Role</label>
               <select
+                ref={editRoleSelectRef}
                 id="edit-role"
                 value={policyDraft.role}
                 onChange={(e) =>
@@ -1106,7 +1226,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
               'edit-parental',
               'edit-parental-preset',
               policyDraft.maxParentalRating,
-              policyDraft.clearMaxParental,
+              false,
               (next) => setPolicyDraft({ ...policyDraft, maxParentalRating: next }),
             )}
 
@@ -1123,8 +1243,18 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
               />
             </div>
 
-            {renderLibraryPicker('edit', policyDraft.allowedLibraryIds, (next) =>
-              setPolicyDraft({ ...policyDraft, allowedLibraryIds: next }),
+            {renderLibraryPicker(
+              'edit',
+              policyDraft.libraryAccessMode,
+              policyDraft.allowedLibraryIds,
+              (nextMode) =>
+                setPolicyDraft((prev) =>
+                  prev ? { ...prev, libraryAccessMode: nextMode } : prev,
+                ),
+              (nextIds) =>
+                setPolicyDraft((prev) =>
+                  prev ? { ...prev, allowedLibraryIds: nextIds } : prev,
+                ),
             )}
 
             <div className="checkbox-group field-wide">
@@ -1151,22 +1281,18 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
                 />
                 <span>Allow direct download</span>
               </label>
-
-              <label className="checkbox-row" htmlFor="edit-clear-parental">
-                <input
-                  id="edit-clear-parental"
-                  type="checkbox"
-                  checked={policyDraft.clearMaxParental}
-                  onChange={(e) =>
-                    setPolicyDraft({ ...policyDraft, clearMaxParental: e.target.checked })
-                  }
-                />
-                <span>Clear max parental rating limit</span>
-              </label>
             </div>
 
             <div className="form-actions field-wide">
-              <button type="submit" className="btn btn-primary" disabled={savingPolicy}>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={
+                  savingPolicy ||
+                  (policyDraft.libraryAccessMode === 'restricted' &&
+                    policyDraft.allowedLibraryIds.length === 0)
+                }
+              >
                 {savingPolicy ? 'Saving Policy...' : 'Save Policy'}
               </button>
             </div>
@@ -1254,7 +1380,13 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
               />
             </div>
 
-            {renderLibraryPicker('create', newAllowedLibraryIds, setNewAllowedLibraryIds)}
+            {renderLibraryPicker(
+              'create',
+              newLibraryAccessMode,
+              newAllowedLibraryIds,
+              setNewLibraryAccessMode,
+              setNewAllowedLibraryIds,
+            )}
 
             <div className="checkbox-group field-wide">
               <label className="checkbox-row" htmlFor="create-transcode">
@@ -1279,7 +1411,14 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
             </div>
 
             <div className="form-actions field-wide">
-              <button type="submit" className="btn btn-primary" disabled={creating}>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={
+                  creating ||
+                  (newLibraryAccessMode === 'restricted' && newAllowedLibraryIds.length === 0)
+                }
+              >
                 {creating ? 'Creating...' : 'Create User'}
               </button>
             </div>
@@ -1328,7 +1467,9 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
                 ? `Revoke Session #${pendingConfirm.sessionId}?`
                 : pendingConfirm?.kind === 'self_demote'
                   ? 'Demote Your Own Administrator Account?'
-                  : ''
+                  : pendingConfirm?.kind === 'self_reset_password'
+                    ? 'Reset Your Own Administrator Password?'
+                    : ''
         }
         description={
           pendingConfirm?.kind === 'disable_user' ? (
@@ -1354,6 +1495,12 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
               <code>admin</code> to <code>user</code> will immediately remove your administrator
               privileges for subsequent <code>/admin/v1</code> requests.
             </>
+          ) : pendingConfirm?.kind === 'self_reset_password' ? (
+            <>
+              Resetting your own password (<strong>{pendingConfirm.user.username}</strong>)
+              immediately revokes all of your active sessions across the cluster, including this
+              administration session. You will need to sign in again with the new password.
+            </>
           ) : null
         }
         confirmLabel={
@@ -1361,7 +1508,9 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
             ? 'Disable User'
             : pendingConfirm?.kind === 'self_demote'
               ? 'Demote Self'
-              : 'Revoke Session'
+              : pendingConfirm?.kind === 'self_reset_password'
+                ? 'Reset Own Password'
+                : 'Revoke Session'
         }
         variant="danger"
         busy={confirmBusy}
@@ -1377,6 +1526,8 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
             void executeManualRevokeSession(pendingConfirm.sessionId);
           } else if (pendingConfirm.kind === 'self_demote') {
             void executeSavePolicy(pendingConfirm.user, pendingConfirm.req);
+          } else if (pendingConfirm.kind === 'self_reset_password') {
+            void executeResetPassword(pendingConfirm.user, pendingConfirm.password);
           }
         }}
         onCancel={() => setPendingConfirm(null)}

@@ -480,6 +480,17 @@ pre,
   margin-top: 10px;
 }
 
+.field-error {
+  font-size: 12px;
+  color: var(--err);
+  line-height: 1.4;
+}
+
+.field input[aria-invalid='true'],
+.field textarea[aria-invalid='true'] {
+  border-color: var(--err);
+}
+
 .field label,
 .field-group-label {
   font-size: 12px;
@@ -552,6 +563,7 @@ pre,
   font-family: inherit;
   font-size: 13px;
   font-weight: 600;
+  text-decoration: none;
   cursor: pointer;
   transition: opacity 120ms ease, background 120ms ease;
 }
@@ -628,6 +640,21 @@ pre,
   color: var(--ink2);
 }
 
+.badge-interactive {
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: border-color 120ms ease, transform 120ms ease;
+}
+
+.badge-interactive:hover {
+  border-color: currentColor;
+}
+
+.badge-interactive:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 2px;
+}
+
 .alert {
   padding: 11px 14px;
   border-radius: 10px;
@@ -687,6 +714,15 @@ pre,
 
 .data-table tbody tr.is-selected {
   background: var(--acc-soft);
+}
+
+.data-table tbody tr.is-clickable {
+  cursor: pointer;
+}
+
+.data-table tbody tr.is-clickable:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: -2px;
 }
 
 .empty-state {
@@ -1600,6 +1636,7 @@ pre,
     z-index: 850;
     width: min(290px, 84vw);
     overflow-y: auto;
+    visibility: hidden;
     transform: translateX(-105%);
     transition: transform 180ms ease;
     border-right: 1px solid var(--line2);
@@ -1607,6 +1644,7 @@ pre,
   }
 
   .admin-sidebar.is-open {
+    visibility: visible;
     transform: translateX(0);
   }
 

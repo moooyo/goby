@@ -161,11 +161,7 @@ export function MusicPlayerBar({
   // Stop reporting cleanly on unmount.
   useEffect(() => () => reportCurrentStop(), [reportCurrentStop]);
 
-  if (!track || suspended) {
-    return <audio ref={audioRef} className="sr-only" />;
-  }
-
-  const posterUrl = track.poster_url ? api.resolveMediaUrl(track.poster_url) : '';
+  const posterUrl = track?.poster_url ? api.resolveMediaUrl(track.poster_url) : '';
   const totalMs = Math.max(durationMs, session?.duration_ms ?? 0, 1);
 
   const togglePlay = () => {
@@ -200,9 +196,10 @@ export function MusicPlayerBar({
   };
 
   return (
-    <aside className="music-bar" aria-label="Music player">
+    <>
       <audio
         ref={audioRef}
+        className="sr-only"
         onPlay={() => setPaused(false)}
         onPause={() => setPaused(true)}
         onTimeUpdate={(e) => {
@@ -217,7 +214,9 @@ export function MusicPlayerBar({
         onEnded={() => handleNext(false)}
       />
 
-      {showDrawer && (
+      {track && !suspended && (
+        <aside className="music-bar" aria-label="Music player">
+          {showDrawer && (
         <div className="music-queue-drawer" role="region" aria-label="Playback queue">
           <div className="music-queue-drawer__header">
             <strong>Queue ({queue.items.length})</strong>
@@ -402,5 +401,7 @@ export function MusicPlayerBar({
         </div>
       </div>
     </aside>
+      )}
+    </>
   );
 }

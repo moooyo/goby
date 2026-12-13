@@ -143,3 +143,63 @@ export function serializeSearchQuery(state: SearchQueryState): string {
   if (state.kind && VALID_SEARCH_KINDS.has(state.kind)) params.set('kind', state.kind);
   return params.toString();
 }
+
+export function parseItemSeasonQuery(rawQuery?: string | null): number | undefined {
+  if (!rawQuery) {
+    return undefined;
+  }
+  const cleaned = rawQuery.startsWith('?') ? rawQuery.slice(1) : rawQuery;
+  const params = new URLSearchParams(cleaned);
+  const raw = params.get('season')?.trim();
+  if (!raw) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || String(parsed) !== raw) {
+    return undefined;
+  }
+  return parsed;
+}
+
+export function serializeItemSeasonQuery(seasonId?: number | null): string {
+  if (typeof seasonId !== 'number' || !Number.isSafeInteger(seasonId) || seasonId <= 0) {
+    return '';
+  }
+  const params = new URLSearchParams();
+  params.set('season', String(seasonId));
+  return params.toString();
+}
+
+/**
+ * Bounded LRU cache mapping route hashes to saved vertical scroll offsets.
+ */
+export class ScrollPositionCache {
+  private readonly maxEntries: number;
+  private readonly entries = new Map<string, number>();
+
+  constructor(maxEntries = 50) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
+
+  save(hash: string, scrollY: number): void {
+    if (!hash || !Number.isFinite(scrollY) || scrollY < 0) {
+      return;
+    }
+    const normalizedY = Math.round(scrollY);
+    this.entries.delete(hash);
+    this.entries.set(hash, normalizedY);
+    while (this.entries.size > this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.entries.delete(oldestKey);
+    }
+  }
+
+  get(hash: string): number | undefined {
+    return this.entries.get(hash);
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}

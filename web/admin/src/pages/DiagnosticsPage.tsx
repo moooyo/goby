@@ -17,12 +17,17 @@ import type {
 } from '../api/adminClient';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastStack';
+import type { AdminRealtimeStatus } from '../lib/events';
 import { formatAdminHash } from '../router';
 
 export interface DiagnosticsPageProps {
   client: AdminClient;
+  initialCategory?: MediaDiagnosticsCategory;
+  onCategoryChange?: (category: MediaDiagnosticsCategory) => void;
+  onOpenLibraries?: () => void;
   librariesTick?: number;
   refreshTick?: number;
+  realtimeStatus?: AdminRealtimeStatus;
   onOpenMetadata: (itemId: number) => void;
   onUnauthorized: () => void;
 }
@@ -173,15 +178,21 @@ interface PendingMergeConfirm {
 
 export function DiagnosticsPage({
   client,
+  initialCategory,
+  onCategoryChange,
+  onOpenLibraries,
   librariesTick = 0,
   refreshTick = 0,
+  realtimeStatus = 'disconnected',
   onOpenMetadata,
   onUnauthorized,
 }: DiagnosticsPageProps) {
   const { pushToast } = useToast();
 
   // Filter & navigation state
-  const [category, setCategory] = useState<MediaDiagnosticsCategory>('unmatched');
+  const [category, setCategory] = useState<MediaDiagnosticsCategory>(
+    initialCategory ?? 'unmatched',
+  );
   const [libraryFilter, setLibraryFilter] = useState<string>('');
   const [kindFilter, setKindFilter] = useState<string>('');
   const [searchInput, setSearchInput] = useState<string>('');
@@ -197,16 +208,49 @@ export function DiagnosticsPage({
   const [error, setError] = useState<string | null>(null);
   const [refreshedAt, setRefreshedAt] = useState<string | null>(null);
 
-  // Action & confirmation state
-  const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
+  // Action & confirmation state (per-row Set prevents concurrent actions clearing each other's lock)
+  const [busyActionKeys, setBusyActionKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedTargets, setSelectedTargets] = useState<Record<string, number>>({});
   const [pendingBatchReprobe, setPendingBatchReprobe] = useState<PendingBatchReprobe | null>(null);
   const [batchReprobing, setBatchReprobing] = useState(false);
   const [pendingMerge, setPendingMerge] = useState<PendingMergeConfirm | null>(null);
   const [merging, setMerging] = useState(false);
+  const [pendingRootRescan, setPendingRootRescan] = useState<MediaDiagnosticEntry | null>(null);
 
   const hasLoadedRef = useRef(false);
   const requestSeqRef = useRef(0);
+
+  const markBusy = useCallback((key: string) => {
+    setBusyActionKeys((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  }, []);
+
+  const clearBusy = useCallback((key: string) => {
+    setBusyActionKeys((prev) => {
+      if (!prev.has(key)) {
+        return prev;
+      }
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  }, []);
+
+  // Sync active category tab when navigated via #/diagnostics?category=<tab>.
+  useEffect(() => {
+    if (initialCategory) {
+      setCategory((prev) => {
+        if (prev !== initialCategory) {
+          setOffset(0);
+          return initialCategory;
+        }
+        return prev;
+      });
+    }
+  }, [initialCategory]);
 
   // Debounce text search input
   useEffect(() => {
@@ -314,6 +358,19 @@ export function DiagnosticsPage({
     }
   }, [refreshTick, loadDiagnostics]);
 
+  // Run 10s fallback polling while WebSocket is disconnected and tab is visible.
+  useEffect(() => {
+    if (realtimeStatus === 'connected') {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void loadDiagnostics({ silent: true });
+      }
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [realtimeStatus, loadDiagnostics]);
+
   const summary = report?.summary ?? EMPTY_SUMMARY;
   const activeTabMeta = CATEGORY_TABS.find((t) => t.id === category) ?? CATEGORY_TABS[0];
   const refreshBusy = initialLoading || manualRefreshing;
@@ -336,6 +393,15 @@ export function DiagnosticsPage({
     if (next !== category) {
       setCategory(next);
       setOffset(0);
+      onCategoryChange?.(next);
+    }
+  }
+
+  function handleOpenLibraries() {
+    if (onOpenLibraries) {
+      onOpenLibraries();
+    } else if (typeof window !== 'undefined') {
+      window.location.hash = '#/libraries';
     }
   }
 
@@ -354,7 +420,7 @@ export function DiagnosticsPage({
       return;
     }
     const key = `rescrape:${entry.item_id}`;
-    setBusyActionKey(key);
+    markBusy(key);
     try {
       const res = await client.rescrapeItem(entry.item_id);
       const label = entry.title ? `"${entry.title}"` : `item #${entry.item_id}`;
@@ -367,7 +433,7 @@ export function DiagnosticsPage({
       }
       pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue metadata scrape.');
     } finally {
-      setBusyActionKey(null);
+      clearBusy(key);
     }
   }
 
@@ -376,7 +442,7 @@ export function DiagnosticsPage({
       return;
     }
     const key = `reprobe:${entry.asset_id}`;
-    setBusyActionKey(key);
+    markBusy(key);
     try {
       const res = await client.reprobeAsset(entry.asset_id);
       pushToast('ok', `Queued re-probe job #${res.job_id} for asset #${res.asset_id}.`);
@@ -388,14 +454,14 @@ export function DiagnosticsPage({
       }
       pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue asset re-probe.');
     } finally {
-      setBusyActionKey(null);
+      clearBusy(key);
     }
   }
 
-  async function handleRescanFolder(entry: MediaDiagnosticEntry) {
+  async function executeRescanEntry(entry: MediaDiagnosticEntry) {
     const prefix = parentDirPrefix(entry.rel_path ?? '');
     const key = `rescan:${entry.library_id}:${entry.asset_id ?? entry.rel_path ?? ''}`;
-    setBusyActionKey(key);
+    markBusy(key);
     try {
       const res = await client.triggerLibraryScan(entry.library_id, {
         force: true,
@@ -405,8 +471,9 @@ export function DiagnosticsPage({
         'ok',
         prefix
           ? `Queued folder rescan job #${res.job_id} for "${prefix}".`
-          : `Queued library rescan job #${res.job_id} for "${entry.library_name}".`,
+          : `Queued full library rescan job #${res.job_id} for "${entry.library_name}".`,
       );
+      setPendingRootRescan(null);
       void loadDiagnostics({ silent: true });
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
@@ -414,9 +481,19 @@ export function DiagnosticsPage({
         return;
       }
       pushToast('err', err instanceof Error ? err.message : 'Failed to enqueue folder rescan.');
+      setPendingRootRescan(null);
     } finally {
-      setBusyActionKey(null);
+      clearBusy(key);
     }
+  }
+
+  function handleRequestRescan(entry: MediaDiagnosticEntry) {
+    const prefix = parentDirPrefix(entry.rel_path ?? '');
+    if (!prefix) {
+      setPendingRootRescan(entry);
+      return;
+    }
+    void executeRescanEntry(entry);
   }
 
   function handleRequestBatchReprobe() {
@@ -639,6 +716,24 @@ export function DiagnosticsPage({
         </div>
       </div>
 
+      {summary.orphan_assets > 0 && (
+        <div className="alert alert-warn diag-error-banner" role="status">
+          <span>
+            <strong>{summary.orphan_assets} orphan asset(s) detected:</strong> active media
+            asset record(s) are not linked to any catalog version (typically left behind after an
+            interrupted scan or moved media files). Trigger a forced library scan or inspect
+            recent Background Jobs in Libraries to reconcile them.
+          </span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={handleOpenLibraries}
+          >
+            Open Libraries &amp; Jobs
+          </button>
+        </div>
+      )}
+
       {error && (
         <div className="alert alert-err diag-error-banner" role="alert">
           <span>{error}</span>
@@ -690,6 +785,15 @@ export function DiagnosticsPage({
               >
                 {category === 'probe_failed' ? 'Re-probe All Failed' : 'Re-probe All Pending'}
               </button>
+              {category === 'probe_failed' && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={handleOpenLibraries}
+                >
+                  Background Jobs
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -823,7 +927,7 @@ export function DiagnosticsPage({
                 <tbody>
                   {report.items.map((entry, idx) => {
                     const rowKey = `meta-${entry.item_id ?? idx}-${entry.asset_id ?? idx}`;
-                    const scrapeBusy = busyActionKey === `rescrape:${entry.item_id}`;
+                    const scrapeBusy = busyActionKeys.has(`rescrape:${entry.item_id}`);
                     return (
                       <tr key={rowKey}>
                         <td>
@@ -905,14 +1009,14 @@ export function DiagnosticsPage({
                     <th>Item</th>
                     <th>Library</th>
                     <th>File Path</th>
-                    <th>Probe State</th>
+                    <th>{category === 'probe_failed' ? 'Probe State & Failure Details' : 'Probe State'}</th>
                     <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {report.items.map((entry, idx) => {
                     const rowKey = `probe-${entry.asset_id ?? idx}-${entry.item_id ?? idx}`;
-                    const reprobeBusy = busyActionKey === `reprobe:${entry.asset_id}`;
+                    const reprobeBusy = busyActionKeys.has(`reprobe:${entry.asset_id}`);
                     const stateText =
                       entry.probe_source ||
                       (category === 'probe_failed' ? 'failed' : 'pending');
@@ -936,9 +1040,28 @@ export function DiagnosticsPage({
                           )}
                         </td>
                         <td>
-                          <span className={`badge ${probeStateBadgeClass(stateText)}`}>
-                            {stateText}
-                          </span>
+                          <div className="diag-title-cell">
+                            <div className="tag-row">
+                              <span className={`badge ${probeStateBadgeClass(stateText)}`}>
+                                {stateText}
+                              </span>
+                              {entry.status && entry.status !== 'active' && (
+                                <span className="badge badge-neutral">{entry.status}</span>
+                              )}
+                              {entry.issues.map((issue) => (
+                                <span key={issue} className="badge badge-err">
+                                  {formatIssueLabel(issue)}
+                                </span>
+                              ))}
+                            </div>
+                            {category === 'probe_failed' && (
+                              <span className="muted-mono">
+                                {entry.issues.length > 0
+                                  ? 'Check Background Jobs in Libraries for full probe stderr.'
+                                  : 'Probe failed — inspect Background Jobs in Libraries for error logs.'}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td>
                           <div className="action-row">
@@ -950,6 +1073,18 @@ export function DiagnosticsPage({
                             >
                               {reprobeBusy ? 'Queuing...' : 'Re-probe'}
                             </button>
+                            {category === 'probe_failed' && (
+                              <a
+                                href="#/libraries"
+                                className="btn btn-ghost btn-sm"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  handleOpenLibraries();
+                                }}
+                              >
+                                View Jobs
+                              </a>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -973,9 +1108,9 @@ export function DiagnosticsPage({
                 <tbody>
                   {report.items.map((entry, idx) => {
                     const rowKey = `missing-${entry.asset_id ?? idx}-${entry.rel_path ?? idx}`;
-                    const rescanBusy =
-                      busyActionKey ===
-                      `rescan:${entry.library_id}:${entry.asset_id ?? entry.rel_path ?? ''}`;
+                    const rescanKey = `rescan:${entry.library_id}:${entry.asset_id ?? entry.rel_path ?? ''}`;
+                    const rescanBusy = busyActionKeys.has(rescanKey);
+                    const isRootLevel = parentDirPrefix(entry.rel_path ?? '') === '';
                     return (
                       <tr key={rowKey}>
                         <td>
@@ -997,9 +1132,13 @@ export function DiagnosticsPage({
                               type="button"
                               className="btn btn-primary btn-sm"
                               disabled={rescanBusy}
-                              onClick={() => void handleRescanFolder(entry)}
+                              onClick={() => handleRequestRescan(entry)}
                             >
-                              {rescanBusy ? 'Scanning...' : 'Rescan Folder'}
+                              {rescanBusy
+                                ? 'Scanning...'
+                                : isRootLevel
+                                  ? 'Rescan Library'
+                                  : 'Rescan Folder'}
                             </button>
                             {entry.item_id && entry.item_id > 0 ? (
                               <button
@@ -1075,6 +1214,39 @@ export function DiagnosticsPage({
         busy={batchReprobing}
         onConfirm={() => void handleConfirmBatchReprobe()}
         onCancel={() => setPendingBatchReprobe(null)}
+      />
+
+      <ConfirmDialog
+        open={pendingRootRescan !== null}
+        title={
+          pendingRootRescan
+            ? `Force Full Rescan of Library "${pendingRootRescan.library_name}"?`
+            : 'Force Full Library Rescan?'
+        }
+        description={
+          pendingRootRescan ? (
+            <p style={{ margin: 0 }}>
+              <code>{pendingRootRescan.rel_path || '(library root)'}</code> sits at the root of{' '}
+              <strong>{pendingRootRescan.library_name}</strong> (no parent subfolder prefix).
+              Confirming will enqueue a <strong>forced full-library scan</strong> across the entire
+              library.
+            </p>
+          ) : null
+        }
+        confirmLabel="Rescan Full Library"
+        variant="danger"
+        busy={
+          pendingRootRescan !== null &&
+          busyActionKeys.has(
+            `rescan:${pendingRootRescan.library_id}:${pendingRootRescan.asset_id ?? pendingRootRescan.rel_path ?? ''}`,
+          )
+        }
+        onConfirm={() => {
+          if (pendingRootRescan) {
+            void executeRescanEntry(pendingRootRescan);
+          }
+        }}
+        onCancel={() => setPendingRootRescan(null)}
       />
 
       <ConfirmDialog

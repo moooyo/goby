@@ -1361,6 +1361,24 @@ p {
   }
 }
 
+.player-buffering {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 23;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  background: rgba(12, 12, 15, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+
 .player-overlay {
   position: absolute;
   inset: 0;
@@ -2137,12 +2155,17 @@ p {
   right: max(20px, env(safe-area-inset-right));
   bottom: max(20px, env(safe-area-inset-bottom));
   z-index: 60;
+  pointer-events: none;
   padding: 10px 16px;
   border-radius: 10px;
   background: var(--s2);
   border: 1px solid var(--line2);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
   font-size: 13px;
+}
+
+.toast--above-music-bar {
+  bottom: max(96px, calc(84px + env(safe-area-inset-bottom)));
 }
 
 /* Clickable user-pill button in topbar */
@@ -2703,14 +2726,62 @@ button.user-pill.is-active {
     right: 12px;
     width: min(340px, calc(100vw - 24px));
   }
+
+  .toast--above-music-bar {
+    bottom: max(144px, calc(132px + env(safe-area-inset-bottom)));
+  }
 }
 
-@media (max-width: 480px) {
+@media (max-width: 640px) {
   .topbar__inner {
-    gap: 10px;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      'brand tools'
+      'nav nav';
+    align-items: center;
+    gap: 8px 12px;
+    padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 10px max(12px, env(safe-area-inset-left));
+  }
+
+  .brand-btn {
+    grid-area: brand;
+  }
+
+  .topbar__tools {
+    grid-area: tools;
+    justify-self: end;
+    gap: 6px;
+  }
+
+  .topnav {
+    grid-area: nav;
+    width: 100%;
+    min-width: 0;
+    padding: 2px 18px 2px 0;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 22px), transparent 100%);
+    -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 22px), transparent 100%);
+  }
+
+  .topnav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .topnav__link {
+    padding: 7px 12px;
+    font-size: 13px;
   }
 
   .user-pill {
+    display: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .player-seek-btn,
+  .player-pip-btn {
     display: none;
   }
 

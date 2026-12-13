@@ -58,6 +58,30 @@ export function shouldIgnorePlayerShortcut(event: ShortcutKeyEventLike): boolean
   return false;
 }
 
+export type ModalShortcutAction = 'close_modal' | 'toggle_shortcuts' | 'block' | 'passthrough';
+
+/**
+ * Isolates player keyboard shortcuts whenever a modal overlay (shortcuts help or
+ * mobile settings sheet) is open so keys like Space/N/J/L/F never control the
+ * underlying video behind the dialog.
+ */
+export function resolveModalShortcutAction(params: {
+  readonly key: string;
+  readonly showShortcuts: boolean;
+  readonly showMobileSheet: boolean;
+}): ModalShortcutAction {
+  if (!params.showShortcuts && !params.showMobileSheet) {
+    return 'passthrough';
+  }
+  if (params.key === 'Escape') {
+    return 'close_modal';
+  }
+  if (params.key === '?' && params.showShortcuts) {
+    return 'toggle_shortcuts';
+  }
+  return 'block';
+}
+
 /**
  * Converts a digit key ('0'..'9') to a target seek position in milliseconds (0%..90%).
  * Returns null for non-digit keys or invalid durations.

@@ -8,6 +8,7 @@ export const HEARTBEAT_INTERVAL_MS = 8_000;
 export const CHROME_AUTO_HIDE_MS = 3_000;
 export const INLINE_PREFS_DEBOUNCE_MS = 300;
 export const HUD_FEEDBACK_MS = 850;
+export const BUFFERING_DEBOUNCE_MS = 250;
 export const DOUBLE_CLICK_DELAY_MS = 210;
 export const DOUBLE_TAP_WINDOW_MS = 270;
 

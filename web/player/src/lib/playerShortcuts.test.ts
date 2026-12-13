@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   digitKeyToSeekMs,
+  resolveModalShortcutAction,
   shouldIgnorePlayerShortcut,
   type ShortcutTargetLike,
 } from './playerShortcuts.ts';
@@ -56,4 +57,46 @@ test('digitKeyToSeekMs maps 0-9 to 0%-90% of duration and rejects non-digits or 
   assert.equal(digitKeyToSeekMs('10', 100_000), null);
   assert.equal(digitKeyToSeekMs('3', 0), null);
   assert.equal(digitKeyToSeekMs('3', Number.NaN), null);
+});
+
+test('resolveModalShortcutAction blocks all playback shortcuts while shortcuts or mobile sheet modal is open', () => {
+  // No modal open -> passthrough.
+  assert.equal(
+    resolveModalShortcutAction({ key: ' ', showShortcuts: false, showMobileSheet: false }),
+    'passthrough',
+  );
+  assert.equal(
+    resolveModalShortcutAction({ key: 'f', showShortcuts: false, showMobileSheet: false }),
+    'passthrough',
+  );
+
+  // Shortcuts modal open: Escape closes, ? toggles, all playback keys blocked.
+  assert.equal(
+    resolveModalShortcutAction({ key: 'Escape', showShortcuts: true, showMobileSheet: false }),
+    'close_modal',
+  );
+  assert.equal(
+    resolveModalShortcutAction({ key: '?', showShortcuts: true, showMobileSheet: false }),
+    'toggle_shortcuts',
+  );
+  for (const key of [' ', 'k', 'j', 'l', 'n', 'N', 'f', 'F', 'm', 'c', 's', '0', 'ArrowLeft', 'ArrowRight']) {
+    assert.equal(
+      resolveModalShortcutAction({ key, showShortcuts: true, showMobileSheet: false }),
+      'block',
+      `Expected key "${key}" to be blocked while shortcuts modal is open`,
+    );
+  }
+
+  // Mobile sheet open: Escape closes, playback keys and ? are blocked.
+  assert.equal(
+    resolveModalShortcutAction({ key: 'Escape', showShortcuts: false, showMobileSheet: true }),
+    'close_modal',
+  );
+  for (const key of [' ', 'j', 'l', 'n', 'f', '?', 'ArrowUp']) {
+    assert.equal(
+      resolveModalShortcutAction({ key, showShortcuts: false, showMobileSheet: true }),
+      'block',
+      `Expected key "${key}" to be blocked while mobile sheet is open`,
+    );
+  }
 });

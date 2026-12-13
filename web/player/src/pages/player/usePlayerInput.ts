@@ -13,7 +13,11 @@ import type { ItemSummary, MarkerDTO } from '../../lib/api.ts';
 import { formatTimestampMs } from '../../lib/format.ts';
 import { stepPlaybackSpeed } from '../../lib/upNext.ts';
 import { formatSubtitleOffsetMs } from '../../lib/preferences.ts';
-import { digitKeyToSeekMs, shouldIgnorePlayerShortcut } from '../../lib/playerShortcuts.ts';
+import {
+  digitKeyToSeekMs,
+  resolveModalShortcutAction,
+  shouldIgnorePlayerShortcut,
+} from '../../lib/playerShortcuts.ts';
 import type { IconName } from '../../components/Icons';
 import { DOUBLE_CLICK_DELAY_MS, DOUBLE_TAP_WINDOW_MS } from './types.ts';
 
@@ -38,7 +42,6 @@ export interface UsePlayerInputOptions {
   wakeChrome: () => void;
   toggleChromeIdleOnTap: () => void;
   flashHud: (label: string, icon?: IconName) => void;
-  onNotify: (message: string) => void;
   togglePlayPause: (showHud?: boolean) => void;
   seekByMs: (deltaMs: number, showHud?: boolean) => void;
   seekToMs: (targetMs: number) => void;
@@ -73,7 +76,6 @@ export function usePlayerInput({
   wakeChrome,
   toggleChromeIdleOnTap,
   flashHud,
-  onNotify,
   togglePlayPause,
   seekByMs,
   seekToMs,
@@ -120,18 +122,33 @@ export function usePlayerInput({
         return;
       }
 
-      if (event.key === 'Escape') {
+      const modalAction = resolveModalShortcutAction({
+        key: event.key,
+        showShortcuts,
+        showMobileSheet,
+      });
+      if (modalAction === 'close_modal') {
         event.preventDefault();
         if (showShortcuts) {
           setShowShortcuts(false);
-          return;
+        } else if (showMobileSheet) {
+          setShowMobileSheet(false);
         }
+        return;
+      }
+      if (modalAction === 'toggle_shortcuts') {
+        event.preventDefault();
+        setShowShortcuts(false);
+        return;
+      }
+      if (modalAction === 'block') {
+        return;
+      }
+
+      if (event.key === 'Escape') {
+        event.preventDefault();
         if (showSubTune) {
           setShowSubTune(false);
-          return;
-        }
-        if (showMobileSheet) {
-          setShowMobileSheet(false);
           return;
         }
         handleExit();
@@ -160,7 +177,6 @@ export function usePlayerInput({
           setSubtitleOffsetMs((prev) => {
             const next = Math.max(-30_000, prev - 100);
             const label = formatSubtitleOffsetMs(next);
-            onNotify(`Subtitle timing: ${label}`);
             flashHud(`Subtitles ${label}`, 'subtitles');
             return next;
           });
@@ -170,7 +186,6 @@ export function usePlayerInput({
           setSubtitleOffsetMs((prev) => {
             const next = Math.min(30_000, prev + 100);
             const label = formatSubtitleOffsetMs(next);
-            onNotify(`Subtitle timing: ${label}`);
             flashHud(`Subtitles ${label}`, 'subtitles');
             return next;
           });
@@ -261,7 +276,6 @@ export function usePlayerInput({
     seekToMs,
     flashHud,
     togglePlayPause,
-    onNotify,
     seekByMs,
     updateVolume,
     volumeRef,

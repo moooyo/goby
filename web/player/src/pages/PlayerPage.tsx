@@ -25,6 +25,11 @@ import {
   type UserPlaybackPrefs,
 } from '../lib/preferences.ts';
 import {
+  computeRetryResumeTargetMs,
+  formatVideoMediaError,
+} from '../lib/playbackHelpers.ts';
+import {
+  BUFFERING_DEBOUNCE_MS,
   INLINE_PREFS_DEBOUNCE_MS,
   resolveStoredQualityCap,
   type PlayerPageProps,
@@ -63,7 +68,11 @@ export function PlayerPage({
     [initialLocalPrefs.qualityCap],
   );
 
+  const mediaKey = `${itemId}:${assetId ?? 0}:${restart ? 'restart' : 'resume'}`;
+  const [trackedMediaKey, setTrackedMediaKey] = useState(mediaKey);
+
   const [paused, setPaused] = useState(true);
+  const [buffering, setBuffering] = useState(false);
   const [muted, setMuted] = useState(initialLocalPrefs.muted);
   const [volume, setVolume] = useState(initialLocalPrefs.volume);
   const [playbackRate, setPlaybackRate] = useState<number>(initialLocalPrefs.playbackRate);
@@ -77,8 +86,9 @@ export function PlayerPage({
   const [subBgOpacity, setSubBgOpacity] = useState<number>(prefs.subtitle_bg_opacity);
   const [subBottomOffset, setSubBottomOffset] = useState<number>(prefs.subtitle_bottom_offset);
 
-  // Overlays and controls hover state.
+  // Overlays and controls hover/focus state.
   const [hoveringControls, setHoveringControls] = useState(false);
+  const [controlsFocused, setControlsFocused] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showMobileSheet, setShowMobileSheet] = useState(false);
 
@@ -96,10 +106,32 @@ export function PlayerPage({
   const [scrubPreview, setScrubPreview] = useState<ScrubPreviewState | null>(null);
   const [scrubbingMs, setScrubbingMs] = useState<number | null>(null);
 
+  // Reset per-episode UI state synchronously when switching episodes so PlayerPage
+  // never needs to remount (preserving active fullscreen across Up Next transitions).
+  if (trackedMediaKey !== mediaKey) {
+    setTrackedMediaKey(mediaKey);
+    setPaused(true);
+    setBuffering(false);
+    setEnded(false);
+    setPositionMs(0);
+    setDurationMs(0);
+    setControlsFocused(false);
+    setShowShortcuts(false);
+    setShowMobileSheet(false);
+    setShowSubTune(false);
+    setSelectedAudioIdx(undefined);
+    setNegotiatedAudioIdx(undefined);
+    setSelectedSubIdx(-1);
+    setSubtitleOffsetMs(0);
+    setScrubPreview(null);
+    setScrubbingMs(null);
+  }
+
   const volumeRef = useRef<number>(volume);
   const mutedRef = useRef<boolean>(muted);
   const playbackRateRef = useRef<number>(playbackRate);
   const subPreferenceTouchedRef = useRef(false);
+  const bufferingTimerRef = useRef<number | null>(null);
   const prefsDebounceTimerRef = useRef<number | null>(null);
   const pendingPrefsPatchRef = useRef<Partial<UserPlaybackPrefs>>({});
   const onUpdatePrefsRef = useRef(onUpdatePrefs);
@@ -148,10 +180,36 @@ export function PlayerPage({
     [flushDebouncedPrefs],
   );
 
+  const clearBuffering = useCallback(() => {
+    if (bufferingTimerRef.current !== null) {
+      window.clearTimeout(bufferingTimerRef.current);
+      bufferingTimerRef.current = null;
+    }
+    setBuffering(false);
+  }, []);
+
+  const scheduleBuffering = useCallback(() => {
+    if (bufferingTimerRef.current !== null) return;
+    bufferingTimerRef.current = window.setTimeout(() => {
+      bufferingTimerRef.current = null;
+      setBuffering(true);
+    }, BUFFERING_DEBOUNCE_MS);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (bufferingTimerRef.current !== null) {
+        window.clearTimeout(bufferingTimerRef.current);
+        bufferingTimerRef.current = null;
+      }
+    };
+  }, [mediaKey]);
+
   const handleAssetReset = useCallback(() => {
+    clearBuffering();
     setScrubbingMs(null);
     setScrubPreview(null);
-  }, []);
+  }, [clearBuffering]);
 
   const {
     item,
@@ -159,6 +217,7 @@ export function PlayerPage({
     session,
     loading,
     error,
+    setError,
     nextEpisode,
     renditionLadder,
     hlsLevels,
@@ -196,6 +255,7 @@ export function PlayerPage({
     setSelectedSubIdx,
     subPreferenceTouchedRef,
     renegotiateNonce,
+    setRenegotiateNonce,
     setPositionMs,
     setDurationMs,
     setEnded,
@@ -206,9 +266,14 @@ export function PlayerPage({
   });
 
   const handleSubtitleFallbackRenegotiate = useCallback(() => {
-    resumeTargetMsRef.current = latestPosMsRef.current;
+    clearBuffering();
+    resumeTargetMsRef.current = computeRetryResumeTargetMs({
+      hasSession: session !== null,
+      latestPosMs: latestPosMsRef.current,
+      currentResumeTargetMs: resumeTargetMsRef.current,
+    });
     setRenegotiateNonce((n) => n + 1);
-  }, [resumeTargetMsRef, latestPosMsRef]);
+  }, [clearBuffering, session, resumeTargetMsRef, latestPosMsRef]);
 
   const { vttBlobUrl } = useSubtitleRenderer({
     videoRef,
@@ -269,6 +334,7 @@ export function PlayerPage({
     !error &&
     scrubbingMs === null &&
     !hoveringControls &&
+    !controlsFocused &&
     !showSubTune &&
     !showShortcuts &&
     !showMobileSheet &&
@@ -492,16 +558,14 @@ export function PlayerPage({
     const curPos = tracks.findIndex((t) => t.index === selectedSubIdx);
     if (curPos < 0 || curPos === tracks.length - 1) {
       handleSubtitleChange(-1);
-      onNotify('Subtitles Off');
       flashHud('Subtitles Off', 'subtitles');
       return;
     }
     const next = tracks[curPos + 1]!;
     handleSubtitleChange(next.index);
     const label = formatSubtitleLabel(next);
-    onNotify(`Subtitles: ${label}`);
     flashHud(`Subtitles: ${label}`, 'subtitles');
-  }, [session, selectedSubIdx, handleSubtitleChange, onNotify, flashHud]);
+  }, [session, selectedSubIdx, handleSubtitleChange, flashHud]);
 
   const handleQualityChange = useCallback(
     (nextId: string) => {
@@ -581,7 +645,6 @@ export function PlayerPage({
     wakeChrome,
     toggleChromeIdleOnTap,
     flashHud,
-    onNotify,
     togglePlayPause,
     seekByMs,
     seekToMs,
@@ -743,7 +806,11 @@ export function PlayerPage({
             setEnded(false);
             e.currentTarget.playbackRate = playbackRateRef.current;
           }}
+          onWaiting={scheduleBuffering}
+          onPlaying={clearBuffering}
+          onCanPlay={clearBuffering}
           onPause={() => {
+            clearBuffering();
             setPaused(true);
             if (session) {
               void api
@@ -756,6 +823,13 @@ export function PlayerPage({
                 })
                 .catch(() => undefined);
             }
+          }}
+          onError={(e) => {
+            clearBuffering();
+            if (!session) return;
+            const el = e.currentTarget;
+            if (!el.getAttribute('src') && !el.srcObject) return;
+            setError(formatVideoMediaError(el.error));
           }}
           onLoadedData={() => {
             scheduleBifPrefetch();
@@ -780,6 +854,7 @@ export function PlayerPage({
             }
           }}
           onSeeked={(e) => {
+            clearBuffering();
             const ms = secondsToMs(e.currentTarget.currentTime);
             latestPosMsRef.current = ms;
             setPositionMs(ms);
@@ -799,6 +874,7 @@ export function PlayerPage({
             }
           }}
           onEnded={() => {
+            clearBuffering();
             setPaused(true);
             setEnded(true);
             latestPosMsRef.current = latestDurMsRef.current;
@@ -829,6 +905,7 @@ export function PlayerPage({
         <PlayerOverlays
           hudFeedback={hudFeedback}
           loading={loading}
+          buffering={buffering}
           error={error}
           onRetry={handleSubtitleFallbackRenegotiate}
           onExit={handleExit}
@@ -872,6 +949,9 @@ export function PlayerPage({
           chapters={chapters}
           activeChapter={activeChapter}
           onSelectChapter={seekToMs}
+          pipSupported={pipSupported}
+          isPip={isPip}
+          onTogglePip={togglePip}
         />
       </div>
 
@@ -921,6 +1001,7 @@ export function PlayerPage({
         pipSupported={pipSupported}
         isPip={isPip}
         onHoverChange={setHoveringControls}
+        onFocusChange={setControlsFocused}
         onWakeChrome={wakeChrome}
         onScrubTrackPointerMove={updateScrubPreviewFromClientX}
         onScrubTrackPointerLeave={() => {

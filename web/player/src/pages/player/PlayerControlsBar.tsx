@@ -35,6 +35,7 @@ export interface PlayerControlsBarProps {
   pipSupported: boolean;
   isPip: boolean;
   onHoverChange: (hovering: boolean) => void;
+  onFocusChange: (focused: boolean) => void;
   onWakeChrome: () => void;
   onScrubTrackPointerMove: (clientX: number) => void;
   onScrubTrackPointerLeave: () => void;
@@ -91,6 +92,7 @@ export function PlayerControlsBar({
   pipSupported,
   isPip,
   onHoverChange,
+  onFocusChange,
   onWakeChrome,
   onScrubTrackPointerMove,
   onScrubTrackPointerLeave,
@@ -195,7 +197,16 @@ export function PlayerControlsBar({
         </span>
       </div>
 
-      <div className="player-bar">
+      <div
+        className="player-bar"
+        onFocus={() => onFocusChange(true)}
+        onBlur={(e) => {
+          const next = e.relatedTarget as Node | null;
+          if (!next || !e.currentTarget.contains(next)) {
+            onFocusChange(false);
+          }
+        }}
+      >
         <div className="player-bar__group">
           <button
             type="button"
@@ -211,7 +222,7 @@ export function PlayerControlsBar({
 
           <button
             type="button"
-            className="btn btn--ghost"
+            className="btn btn--ghost player-seek-btn"
             onClick={(e) => {
               blurOnPointerClick(e);
               onSeekByMs(-10_000);
@@ -221,7 +232,7 @@ export function PlayerControlsBar({
           </button>
           <button
             type="button"
-            className="btn btn--ghost"
+            className="btn btn--ghost player-seek-btn"
             onClick={(e) => {
               blurOnPointerClick(e);
               onSeekByMs(10_000);
@@ -250,6 +261,7 @@ export function PlayerControlsBar({
             step={0.05}
             value={muted ? 0 : volume}
             aria-label="Volume"
+            onPointerUp={(e) => e.currentTarget.blur()}
             onChange={(e) => onVolumeChange(Number(e.target.value))}
           />
         </div>
@@ -494,7 +506,7 @@ export function PlayerControlsBar({
           {pipSupported && (
             <button
               type="button"
-              className={`btn btn--ghost btn--icon ${isPip ? 'is-active' : ''}`}
+              className={`btn btn--ghost btn--icon player-pip-btn ${isPip ? 'is-active' : ''}`}
               aria-label={isPip ? 'Exit picture-in-picture' : 'Picture-in-picture'}
               title="Picture-in-Picture (P)"
               onClick={(e) => {

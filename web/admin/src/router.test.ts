@@ -3,8 +3,10 @@ import test from 'node:test';
 import {
   ADMIN_SECTIONS,
   DEFAULT_ADMIN_SECTION,
+  DIAGNOSTICS_CATEGORIES,
   formatAdminHash,
   isAdminSection,
+  isDiagnosticsCategory,
   parseAdminHash,
   parseAdminRoute,
 } from './router.ts';
@@ -46,7 +48,7 @@ test('parseAdminRoute and formatAdminHash support deep-linking #/metadata/<itemI
   assert.equal(formatAdminHash('overview', 42), '#/overview');
 });
 
-test('parseAdminRoute resolves #/diagnostics and shorthand aliases #/health and #/media-health', () => {
+test('parseAdminRoute resolves #/diagnostics, category query params, and shorthand aliases', () => {
   assert.deepEqual(parseAdminRoute('#/diagnostics'), { section: 'diagnostics' });
   assert.deepEqual(parseAdminRoute('#diagnostics'), { section: 'diagnostics' });
   assert.deepEqual(parseAdminRoute('#/health'), { section: 'diagnostics' });
@@ -54,7 +56,32 @@ test('parseAdminRoute resolves #/diagnostics and shorthand aliases #/health and 
   assert.deepEqual(parseAdminRoute('#/media-health'), { section: 'diagnostics' });
   assert.deepEqual(parseAdminRoute('#/MEDIA-HEALTH?category=duplicates'), {
     section: 'diagnostics',
+    category: 'duplicates',
   });
+  for (const category of DIAGNOSTICS_CATEGORIES) {
+    assert.equal(isDiagnosticsCategory(category), true);
+    assert.deepEqual(parseAdminRoute(`#/diagnostics?category=${category}`), {
+      section: 'diagnostics',
+      category,
+    });
+    assert.deepEqual(parseAdminRoute(`#/diagnostics?category=${category.toUpperCase()}&foo=1`), {
+      section: 'diagnostics',
+      category,
+    });
+    assert.equal(
+      formatAdminHash('diagnostics', { category }),
+      `#/diagnostics?category=${category}`,
+    );
+  }
+  // Unknown or blank category is ignored cleanly.
+  assert.deepEqual(parseAdminRoute('#/diagnostics?category=unknown_tab'), {
+    section: 'diagnostics',
+  });
+  assert.deepEqual(parseAdminRoute('#/diagnostics?category='), {
+    section: 'diagnostics',
+  });
+  assert.equal(isDiagnosticsCategory('unknown_tab'), false);
+
   assert.equal(parseAdminHash('#/health'), 'diagnostics');
   assert.equal(formatAdminHash('diagnostics'), '#/diagnostics');
   assert.equal(isAdminSection('diagnostics'), true);

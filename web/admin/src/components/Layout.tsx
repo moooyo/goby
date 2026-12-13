@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import gobyIcon from '../assets/goby.svg';
 import type { AdminUser, HealthResponse } from '../api/adminClient';
@@ -29,6 +29,13 @@ const NAV_ITEMS: ReadonlyArray<{ id: AdminSection; label: string; hint: string }
   { id: 'workers', label: 'Compute Workers', hint: 'Hardware fleet & drain' },
 ];
 
+function detectMobileViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(max-width: 900px)').matches;
+}
+
 export function Layout({
   section,
   onSelectSection,
@@ -41,6 +48,64 @@ export function Layout({
   children,
 }: LayoutProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState(detectMobileViewport);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+  const wasDrawerOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const mq = window.matchMedia('(max-width: 900px)');
+    const handleChange = () => {
+      const mobile = mq.matches;
+      setIsMobileViewport(mobile);
+      if (!mobile) {
+        setDrawerOpen(false);
+      }
+    };
+    handleChange();
+    mq.addEventListener('change', handleChange);
+    return () => {
+      mq.removeEventListener('change', handleChange);
+    };
+  }, []);
+
+  const sidebarHiddenOnMobile = isMobileViewport && !drawerOpen;
+
+  // Apply native inert property/attribute so closed mobile drawer controls are unreachable by Tab.
+  useEffect(() => {
+    const el = sidebarRef.current as (HTMLElement & { inert: boolean }) | null;
+    if (!el) {
+      return;
+    }
+    el.inert = sidebarHiddenOnMobile;
+    if (sidebarHiddenOnMobile) {
+      el.setAttribute('inert', '');
+    } else {
+      el.removeAttribute('inert');
+    }
+  }, [sidebarHiddenOnMobile]);
+
+  // Move focus into the drawer on open and restore focus to the Menu button on close.
+  useEffect(() => {
+    if (drawerOpen) {
+      wasDrawerOpenRef.current = true;
+      const sidebar = sidebarRef.current;
+      if (sidebar) {
+        const target =
+          sidebar.querySelector<HTMLElement>('.nav-item.is-active') ??
+          sidebar.querySelector<HTMLElement>('button:not([disabled]), [href]');
+        target?.focus();
+      }
+    } else if (wasDrawerOpenRef.current) {
+      wasDrawerOpenRef.current = false;
+      if (isMobileViewport) {
+        menuButtonRef.current?.focus();
+      }
+    }
+  }, [drawerOpen, isMobileViewport]);
 
   useEffect(() => {
     if (!drawerOpen) {
@@ -48,6 +113,7 @@ export function Layout({
     }
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.preventDefault();
         setDrawerOpen(false);
       }
     };
@@ -80,6 +146,7 @@ export function Layout({
             title={health ? `Node ${health.node_id}: ${health.status}` : 'Checking node...'}
           />
           <button
+            ref={menuButtonRef}
             type="button"
             className="btn btn-ghost btn-sm"
             aria-expanded={drawerOpen}
@@ -100,9 +167,11 @@ export function Layout({
       )}
 
       <aside
+        ref={sidebarRef}
         id="admin-sidebar-nav"
         className={`admin-sidebar${drawerOpen ? ' is-open' : ''}`}
         aria-label="Primary administration navigation"
+        aria-hidden={sidebarHiddenOnMobile ? 'true' : undefined}
       >
         <div className="brand-block">
           <img src={gobyIcon} alt="" className="brand-icon" width={34} height={34} />

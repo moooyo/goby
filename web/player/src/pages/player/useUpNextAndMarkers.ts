@@ -55,6 +55,8 @@ export function useUpNextAndMarkers({
 
   useEffect(() => {
     setUpNextDismissed(false);
+    setUpNextCountdown(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
+    autoSkippedMarkersRef.current.clear();
   }, [itemId]);
 
   const handlePlayNextEpisode = useCallback(() => {

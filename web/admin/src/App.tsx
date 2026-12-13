@@ -10,7 +10,7 @@ import gobyIcon from './assets/goby.svg';
 import { Layout } from './components/Layout';
 import { ToastProvider } from './components/ToastStack';
 import { AdminRealtimeClient, type AdminRealtimeStatus } from './lib/events';
-import type { AdminRoute, AdminSection } from './router';
+import type { AdminRoute, AdminSection, DiagnosticsRouteCategory } from './router';
 import { formatAdminHash, parseAdminRoute } from './router';
 import { DiagnosticsPage } from './pages/DiagnosticsPage';
 import { LibrariesPage } from './pages/LibrariesPage';
@@ -108,6 +108,29 @@ export function App() {
     }
   }, []);
 
+  const handleNavigateToDiagnostics = useCallback((category?: DiagnosticsRouteCategory) => {
+    const nextRoute: AdminRoute = category
+      ? { section: 'diagnostics', category }
+      : { section: 'diagnostics' };
+    setRoute(nextRoute);
+    const targetHash = formatAdminHash('diagnostics', { category });
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+  }, []);
+
+  const handleSyncDiagnosticsHash = useCallback((category: DiagnosticsRouteCategory) => {
+    const targetHash = formatAdminHash('diagnostics', { category });
+    setRoute((prev) =>
+      prev.section === 'diagnostics' && prev.category === category
+        ? prev
+        : { section: 'diagnostics', category },
+    );
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(null, '', targetHash);
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     client
@@ -156,7 +179,10 @@ export function App() {
     setAuthNotice(null);
     const target = parseAdminRoute(window.location.hash);
     setRoute(target);
-    const canonicalHash = formatAdminHash(target.section, target.itemId);
+    const canonicalHash = formatAdminHash(target.section, {
+      itemId: target.itemId,
+      category: target.category,
+    });
     if (window.location.hash !== canonicalHash) {
       window.history.replaceState(null, '', canonicalHash);
     }
@@ -365,8 +391,9 @@ export function App() {
           <OverviewPage
             client={client}
             realtimeTick={overviewTick}
+            realtimeStatus={realtimeStatus}
             onHealthUpdate={setHealth}
-            onOpenDiagnostics={() => handleSelectSection('diagnostics')}
+            onOpenDiagnostics={handleNavigateToDiagnostics}
             onUnauthorized={handleUnauthorized}
           />
         )}
@@ -395,8 +422,12 @@ export function App() {
         {section === 'diagnostics' && (
           <DiagnosticsPage
             client={client}
+            initialCategory={route.category}
+            onCategoryChange={handleSyncDiagnosticsHash}
+            onOpenLibraries={() => handleSelectSection('libraries')}
             librariesTick={librariesTick}
             refreshTick={diagnosticsTick}
+            realtimeStatus={realtimeStatus}
             onOpenMetadata={handleNavigateToMetadata}
             onUnauthorized={handleUnauthorized}
           />
@@ -413,6 +444,7 @@ export function App() {
           <WorkersPage
             client={client}
             realtimeTick={workersTick}
+            realtimeStatus={realtimeStatus}
             onUnauthorized={handleUnauthorized}
           />
         )}
