@@ -13,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/bif"
@@ -224,7 +225,7 @@ func TestEmbyTrickplayBIFAndDirectDownloadRoutes(t *testing.T) {
 	hidden := catalog.ItemSummary{ID: 201, LibraryID: 2, Kind: catalog.KindMovie, Title: "Hidden", SortTitle: "Hidden"}
 
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 2},
 				Items:   []catalog.ItemSummary{movie1, movie2},
@@ -539,7 +540,7 @@ func TestEmbyTrickplayBIFRejectsStalePolicyVersionAndNilIdentity(t *testing.T) {
 
 	movie := catalog.ItemSummary{ID: 101, LibraryID: 1, Kind: catalog.KindMovie, Title: "Arrival", SortTitle: "Arrival", ReleaseYear: 2016}
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
 				Items:   []catalog.ItemSummary{movie},

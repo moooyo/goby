@@ -12,12 +12,9 @@ import (
 
 // Repository defines the persistence boundary for core/catalog.
 // Production deployments backed by PostgreSQL 17 (*PGRepository) serve all
-// catalog reads directly from PG17 as the single source of truth; in-memory
-// unit-test stubs use the lightweight mem_index.go helper.
+// catalog reads directly from PG17 as the single source of truth.
 type Repository interface {
 	ListLibraries(ctx context.Context) ([]LibraryView, error)
-	LoadLibraryShard(ctx context.Context, libraryID int64) (LibraryShardData, error)
-	LoadUserState(ctx context.Context, userID int64) (map[int64]UserItemSummary, error)
 	GetItemDetail(ctx context.Context, itemID int64) (*ItemDetail, error)
 	QueryLongTail(ctx context.Context, access UserAccess, filter LongTailFilter) ([]ItemSummary, int, error)
 	QueryLibraryFallback(ctx context.Context, access UserAccess, libraryID int64, kind ItemKind, sortBy SortField, desc bool, offset, limit int) ([]ItemSummary, int, error)
@@ -48,12 +45,6 @@ type AlbumDrillDownFallbackRepository interface {
 	QueryAlbumDrillDownFallback(ctx context.Context, access UserAccess, albumID int64) ([]ItemSummary, error)
 }
 
-// ItemSummaryLoader is an optional extension of Repository that loads a small targeted
-// set of compact ItemSummary projections for incremental patching in stub mode.
-type ItemSummaryLoader interface {
-	LoadItemSummaries(ctx context.Context, libraryID int64, itemIDs []int64) ([]ItemSummary, error)
-}
-
 // BatchDetailRepository is an optional extension of Repository that hydrates
 // multiple ItemDetail records in a single pipelined database round-trip.
 type BatchDetailRepository interface {
@@ -66,23 +57,16 @@ type LongTailCapableRepository interface {
 	SupportsLongTail() bool
 }
 
-// pgSingleSourceRepo marks a Repository (such as *PGRepository) that serves
-// all catalog reads directly from PostgreSQL 17 without Go-heap library shards.
-type pgSingleSourceRepo interface {
-	IsPGSingleSource() bool
-}
-
 type detailLoadCall struct {
 	done   chan struct{}
 	detail *ItemDetail // immutable canonical detail (UserState cleared)
 	err    error
 }
 
-// Service serves protocol-neutral catalog queries. When backed by *PGRepository,
-// Service queries PostgreSQL 17 directly as the single source of truth while
-// keeping DetailCache for hot ItemDetail reads and write-through playstate
-// overlays for instant Read-Your-Writes. When backed by an in-memory test stub,
-// Service serves from the lightweight Index in mem_index.go.
+// Service serves protocol-neutral catalog queries directly against the backing
+// Repository (PostgreSQL 17 in production) while keeping DetailCache for hot
+// ItemDetail reads, HomeCache for Home/Resume/NextUp shelves, and the 64-shard
+// write-through playstate overlay in Index for instant Read-Your-Writes.
 type Service struct {
 	index        *Index
 	repo         Repository
@@ -90,7 +74,6 @@ type Service struct {
 	homeCache    *userHomeCache
 	eventBus     bus.Bus
 	searchEngine SearchEngine
-	pgDirect     bool
 
 	globalCatalogGen  atomic.Uint64
 	allLibsCatalogGen atomic.Uint64
@@ -165,10 +148,6 @@ func NewService(idx *Index, repo Repository) *Service {
 	if idx == nil {
 		idx = NewIndex(DefaultIndexConfig())
 	}
-	pgDirect := false
-	if r, ok := repo.(pgSingleSourceRepo); ok && r.IsPGSingleSource() {
-		pgDirect = true
-	}
 	return &Service{
 		index:          idx,
 		repo:           repo,
@@ -177,7 +156,6 @@ func NewService(idx *Index, repo Repository) *Service {
 		homeFlight:     singleflight.New[homeFlightKey, HomeResult](singleflightLoadTimeout),
 		resumeFlight:   singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
 		nextUpFlight:   singleflight.New[homeFlightKey, []ItemSummary](singleflightLoadTimeout),
-		pgDirect:       pgDirect,
 		detailInflight: make(map[int64]*detailLoadCall),
 	}
 }
@@ -304,6 +282,9 @@ func (s *Service) Stats() IndexStats {
 }
 
 func (s *Service) refreshCachedLibraries(ctx context.Context) ([]LibraryView, error) {
+	if s.repo == nil {
+		return nil, nil
+	}
 	libs, err := s.repo.ListLibraries(ctx)
 	if err != nil {
 		return nil, err
@@ -353,31 +334,12 @@ func (s *Service) collectAllowedLibIDsPG(ctx context.Context, access UserAccess,
 }
 
 // RefreshAll refreshes library navigation views and invalidates DetailCache.
-// In PG-direct mode, no full-library items are loaded into Go heap.
 func (s *Service) RefreshAll(ctx context.Context) error {
 	if s.repo == nil {
 		return nil
 	}
-	if s.pgDirect {
-		if _, err := s.refreshCachedLibraries(ctx); err != nil {
-			return err
-		}
-		if s.detailCache != nil {
-			s.detailCache.InvalidateAll()
-		}
-		s.bumpGlobalCatalogGen()
-		return nil
-	}
-	libs, err := s.repo.ListLibraries(ctx)
-	if err != nil {
+	if _, err := s.refreshCachedLibraries(ctx); err != nil {
 		return err
-	}
-	for _, lib := range libs {
-		data, err := s.repo.LoadLibraryShard(ctx, lib.ID)
-		if err != nil {
-			return err
-		}
-		s.index.ReplaceLibrary(data)
 	}
 	if s.detailCache != nil {
 		s.detailCache.InvalidateAll()
@@ -386,27 +348,15 @@ func (s *Service) RefreshAll(ctx context.Context) error {
 	return nil
 }
 
-// RefreshLibrary refreshes a single library's metadata and invalidates its DetailCache entries.
-// In PG-direct mode, no full-library items are loaded into Go heap.
+// RefreshLibrary refreshes library navigation metadata and invalidates
+// DetailCache entries belonging to libraryID.
 func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 	if s.repo == nil {
 		return ErrNotFound
 	}
-	if s.pgDirect {
-		if _, err := s.refreshCachedLibraries(ctx); err != nil {
-			return err
-		}
-		if s.detailCache != nil {
-			s.detailCache.InvalidateLibrary(libraryID)
-		}
-		s.bumpLibraryCatalogGen(libraryID)
-		return nil
-	}
-	data, err := s.repo.LoadLibraryShard(ctx, libraryID)
-	if err != nil {
+	if _, err := s.refreshCachedLibraries(ctx); err != nil {
 		return err
 	}
-	s.index.ReplaceLibrary(data)
 	if s.detailCache != nil {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
@@ -414,8 +364,8 @@ func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 	return nil
 }
 
-// RemoveLibrary removes a deleted library from cached views / in-memory index
-// and evicts any cached item details belonging to that library.
+// RemoveLibrary removes a deleted library from cached navigation views and
+// evicts any cached item details belonging to that library.
 func (s *Service) RemoveLibrary(libraryID int64) {
 	if s == nil {
 		return
@@ -431,18 +381,15 @@ func (s *Service) RemoveLibrary(libraryID int64) {
 		s.cachedLibs = filtered
 	}
 	s.libsMu.Unlock()
-	if s.index != nil {
-		s.index.RemoveLibrary(libraryID)
-	}
 	if s.detailCache != nil {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
 	s.bumpGlobalCatalogGen()
 }
 
-// RefreshItems invalidates cached ItemDetails for itemIDs. In PG-direct mode,
-// PostgreSQL 17 is already authoritative so no Go-heap shard patching is performed.
-func (s *Service) RefreshItems(ctx context.Context, libraryID int64, itemIDs []int64) error {
+// RefreshItems invalidates cached ItemDetails for itemIDs and advances the
+// library catalog generation so cached Home views refresh on the next read.
+func (s *Service) RefreshItems(_ context.Context, libraryID int64, itemIDs []int64) error {
 	if s.detailCache != nil {
 		for _, id := range itemIDs {
 			if id > 0 {
@@ -450,58 +397,8 @@ func (s *Service) RefreshItems(ctx context.Context, libraryID int64, itemIDs []i
 			}
 		}
 	}
-	if s.pgDirect {
-		s.bumpLibraryCatalogGen(libraryID)
-		return nil
-	}
-	if s.repo == nil {
-		return s.RefreshLibrary(ctx, libraryID)
-	}
-
-	uniqueIDs := make([]int64, 0, len(itemIDs))
-	seen := make(map[int64]struct{}, len(itemIDs))
-	for _, id := range itemIDs {
-		if id <= 0 {
-			continue
-		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		uniqueIDs = append(uniqueIDs, id)
-	}
-	if len(uniqueIDs) == 0 || len(uniqueIDs) > maxPatchItems {
-		return s.RefreshLibrary(ctx, libraryID)
-	}
-
-	sh, ok := s.index.getShardSnapshot(libraryID)
-	if !ok || sh.degraded {
-		return s.RefreshLibrary(ctx, libraryID)
-	}
-
-	if loader, ok := s.repo.(ItemSummaryLoader); ok {
-		loaded, err := loader.LoadItemSummaries(ctx, libraryID, uniqueIDs)
-		if err == nil {
-			var missingIDs []int64
-			if len(loaded) < len(uniqueIDs) {
-				present := make(map[int64]struct{}, len(loaded))
-				for i := range loaded {
-					present[loaded[i].ID] = struct{}{}
-				}
-				for _, id := range uniqueIDs {
-					if _, ok := present[id]; !ok {
-						missingIDs = append(missingIDs, id)
-					}
-				}
-			}
-			if s.index.ApplyDelta(libraryID, loaded, missingIDs) {
-				s.bumpLibraryCatalogGen(libraryID)
-				return nil
-			}
-		}
-	}
-
-	return s.RefreshLibrary(ctx, libraryID)
+	s.bumpLibraryCatalogGen(libraryID)
+	return nil
 }
 
 // ApplyPlaystate synchronously writes a playstate transition into the write-through
@@ -516,17 +413,6 @@ func (s *Service) ApplyPlaystate(userID, itemID int64, state UserItemSummary) {
 func (s *Service) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix int64) {
 	s.index.ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix)
 	s.bumpUserPlaystateGen(userID)
-}
-
-func (s *Service) hydrateUser(ctx context.Context, userID int64) (map[int64]UserItemSummary, error) {
-	if userID == 0 {
-		return nil, nil
-	}
-	var loader func(context.Context, int64) (map[int64]UserItemSummary, error)
-	if s.repo != nil {
-		loader = s.repo.LoadUserState
-	}
-	return s.index.getOrLoadUserStates(ctx, userID, loader)
 }
 
 func (s *Service) overlayWriteThroughList(userID int64, items []ItemSummary) {
@@ -551,24 +437,6 @@ func (s *Service) overlayWriteThroughItem(userID int64, it *ItemSummary) {
 	}
 }
 
-func overlayFallbackItemState(it *ItemSummary, states map[int64]UserItemSummary) {
-	if len(states) == 0 {
-		return
-	}
-	st, ok := states[it.ID]
-	if !ok {
-		return
-	}
-	if it.Kind.IsContainer() {
-		st.UnplayedCount = it.UserState.UnplayedCount
-		st.PlayedPercent = it.UserState.PlayedPercent
-		if it.UserState.Watched {
-			st.Watched = true
-		}
-	}
-	it.UserState = st
-}
-
 // UserItemStatePointLoader is an optional Repository capability that loads
 // live UserItemSummary records strictly for the requested itemIDs instead of
 // scanning a user's entire watch history.
@@ -579,33 +447,7 @@ type UserItemStatePointLoader interface {
 // ListLibraries returns the libraries visible to access from the in-memory
 // library cache (zero PostgreSQL round trips on warm reads).
 func (s *Service) ListLibraries(ctx context.Context, access UserAccess) ([]LibraryView, error) {
-	if s.pgDirect {
-		libs, err := s.getLibrariesPG(ctx)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]LibraryView, 0, len(libs))
-		for _, lib := range libs {
-			if access.AllowsLibrary(lib.ID) {
-				out = append(out, lib)
-			}
-		}
-		return out, nil
-	}
-	shards := s.index.snapshotShards()
-	if len(shards) > 0 {
-		out := make([]LibraryView, 0, len(shards))
-		for _, sh := range shards {
-			if access.AllowsLibrary(sh.library.ID) {
-				out = append(out, sh.library)
-			}
-		}
-		return out, nil
-	}
-	if s.repo == nil {
-		return nil, nil
-	}
-	libs, err := s.repo.ListLibraries(ctx)
+	libs, err := s.getLibrariesPG(ctx)
 	if err != nil {
 		return nil, err
 	}

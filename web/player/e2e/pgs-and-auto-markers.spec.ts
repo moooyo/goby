@@ -56,14 +56,14 @@ test.describe('Browser-side PGS zero-transcode Canvas rendering & automatic Skip
     expect(sessResp.status()).toBe(200);
     const sessJson = (await sessResp.json()) as {
       subtitle_delivery: string;
-      subtitle_tracks: Array<{ index: number; codec: string; url?: string }>;
+      subtitle_tracks: Array<{ index: number; codec: string; url?: string; manifest_url?: string }>;
       markers?: Array<{ kind: string; start_ms: number; end_ms: number; source?: string }>;
     };
 
     expect(sessJson.subtitle_delivery).not.toBe('burn_in');
     const pgsTrack = sessJson.subtitle_tracks.find((t) => t.codec === 'pgs');
     expect(pgsTrack).toBeTruthy();
-    expect(pgsTrack?.url).toBeTruthy();
+    expect(pgsTrack?.url || pgsTrack?.manifest_url).toBeTruthy();
     const introMarker = (sessJson.markers ?? []).find((m) => m.kind === 'intro');
     const creditsMarker = (sessJson.markers ?? []).find((m) => m.kind === 'credits');
     expect(introMarker).toBeTruthy();
@@ -71,7 +71,12 @@ test.describe('Browser-side PGS zero-transcode Canvas rendering & automatic Skip
     expect(introMarker?.source).toBe('auto_detect');
 
     page.on('response', (res) => {
-      if (pgsTrack?.url && res.url().includes(pgsTrack.url) && res.status() === 200) {
+      if (res.status() !== 200) return;
+      if (
+        (pgsTrack?.url && res.url().includes(pgsTrack.url)) ||
+        (pgsTrack?.manifest_url && res.url().includes(pgsTrack.manifest_url)) ||
+        res.url().includes('/pgs/0.sup')
+      ) {
         supBlobFetchCount += 1;
       }
     });
@@ -101,8 +106,9 @@ test.describe('Browser-side PGS zero-transcode Canvas rendering & automatic Skip
       .poll(
         async () =>
           page.evaluate(() => {
-            const canvases = document.querySelectorAll('canvas.player-ass-canvas');
-            const pgsCanvas = canvases[1] as HTMLCanvasElement | undefined;
+            const pgsCanvas = document.querySelector(
+              'canvas.player-ass-canvas[data-subtitle-layer="bitmap"]',
+            ) as HTMLCanvasElement | null;
             if (!pgsCanvas || pgsCanvas.width === 0 || pgsCanvas.height === 0) return 0;
             const ctx = pgsCanvas.getContext('2d');
             if (!ctx) return 0;
@@ -121,7 +127,9 @@ test.describe('Browser-side PGS zero-transcode Canvas rendering & automatic Skip
       .toBeGreaterThan(200)
       .then(() =>
         page.evaluate(() => {
-          const pgsCanvas = document.querySelectorAll('canvas.player-ass-canvas')[1] as HTMLCanvasElement;
+          const pgsCanvas = document.querySelector(
+            'canvas.player-ass-canvas[data-subtitle-layer="bitmap"]',
+          ) as HTMLCanvasElement;
           const ctx = pgsCanvas.getContext('2d')!;
           const data = ctx.getImageData(0, 0, pgsCanvas.width, pgsCanvas.height).data;
           let count = 0;

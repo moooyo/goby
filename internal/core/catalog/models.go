@@ -237,13 +237,6 @@ type LibraryView struct {
 	DefaultOrdering OrderingScheme `json:"default_ordering,omitempty"`
 }
 
-// LibraryShardData is the snapshot payload returned by Repository.LoadLibraryShard
-// to build or atomically replace a single library's CQRS shard.
-type LibraryShardData struct {
-	Library LibraryView
-	Items   []ItemSummary
-}
-
 // UserAccess captures the normalized RBAC policy evaluated on every catalog read.
 type UserAccess struct {
 	UserID            int64

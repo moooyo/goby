@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
@@ -200,7 +201,7 @@ func newP4EmbyEnv(t *testing.T) *p4EmbyEnv {
 	}
 
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 3},
 				Items:   []catalog.ItemSummary{movie1, movie2, movie3},
@@ -934,7 +935,7 @@ func TestEmbyLegacyTVZeroTranscodeTSHLS(t *testing.T) {
 		AddedAtUnix: 1700000200000, DurationMS: 8000,
 	}
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
 				Items:   []catalog.ItemSummary{movie1},
@@ -1231,10 +1232,10 @@ func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 
 	// Simulate fresh PostgreSQL sequence collision:
 	// libraries.id = 1 AND catalog_items.id = 1 (a Series!).
-	idx := catalog.NewIndex(catalog.DefaultIndexConfig())
-	idx.ReplaceLibrary(catalog.LibraryShardData{
-		Library: catalog.LibraryView{ID: 1, Name: "Mixed Media", Kind: catalog.LibraryKindMixed, ItemCount: 6},
-		Items: []catalog.ItemSummary{
+	catRepo := catalogtest.NewMemoryRepository()
+	catRepo.SetLibrary(
+		catalog.LibraryView{ID: 1, Name: "Mixed Media", Kind: catalog.LibraryKindMixed, ItemCount: 6},
+		[]catalog.ItemSummary{
 			{ID: 1, LibraryID: 1, Kind: catalog.KindSeries, Title: "Andor", SortTitle: "andor"},
 			{ID: 2, LibraryID: 1, Kind: catalog.KindSeason, ParentID: 1, SeriesID: 1, GroupNum: 1, Title: "Season 1", SortTitle: "season 01"},
 			{ID: 3, LibraryID: 1, Kind: catalog.KindEpisode, ParentID: 2, SeriesID: 1, GroupNum: 1, ItemNum: 1, Title: "Kassa", SortTitle: "kassa"},
@@ -1242,8 +1243,8 @@ func TestEmbyParentIDLibraryCollisionWithSeriesItem1(t *testing.T) {
 			{ID: 100, LibraryID: 1, Kind: catalog.KindSeries, Title: "Severance", SortTitle: "severance"},
 			{ID: 101, LibraryID: 1, Kind: catalog.KindSeason, ParentID: 100, SeriesID: 100, GroupNum: 1, Title: "Season 1", SortTitle: "season 01"},
 		},
-	})
-	catSvc := catalog.NewService(idx, nil)
+	)
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 
 	adapter := NewAdapter(Config{
 		ServerName: "Goby",

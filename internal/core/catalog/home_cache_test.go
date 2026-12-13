@@ -59,20 +59,10 @@ func newHomeCacheTestRepo() *homeCacheTestRepo {
 	}
 }
 
-func (r *homeCacheTestRepo) IsPGSingleSource() bool { return true }
-
 func (r *homeCacheTestRepo) ListLibraries(context.Context) ([]LibraryView, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return cloneLibraryViews(r.libs), nil
-}
-
-func (r *homeCacheTestRepo) LoadLibraryShard(context.Context, int64) (LibraryShardData, error) {
-	return LibraryShardData{}, nil
-}
-
-func (r *homeCacheTestRepo) LoadUserState(context.Context, int64) (map[int64]UserItemSummary, error) {
-	return map[int64]UserItemSummary{}, nil
 }
 
 func (r *homeCacheTestRepo) GetItemDetail(_ context.Context, itemID int64) (*ItemDetail, error) {

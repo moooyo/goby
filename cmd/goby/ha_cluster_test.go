@@ -23,6 +23,7 @@ import (
 	adminapi "github.com/moooyo/goby/internal/api/admin"
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
@@ -1843,26 +1844,15 @@ func (s *memCatalogStore) ListLibraries(_ context.Context) ([]catalog.LibraryVie
 	return out, nil
 }
 
-func (s *memCatalogStore) LoadLibraryShard(_ context.Context, libraryID int64) (catalog.LibraryShardData, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	lib, ok := s.libraries[libraryID]
-	if !ok {
-		return catalog.LibraryShardData{}, catalog.ErrNotFound
+func (s *memCatalogStore) itemsByLibLocked() map[int64][]catalog.ItemSummary {
+	out := make(map[int64][]catalog.ItemSummary, len(s.libraries))
+	for libID := range s.libraries {
+		out[libID] = nil
 	}
-	var items []catalog.ItemSummary
 	for _, d := range s.items {
-		if d.LibraryID == libraryID {
-			items = append(items, d.ItemSummary)
-		}
+		out[d.LibraryID] = append(out[d.LibraryID], d.ItemSummary)
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
-	lib.ItemCount = len(items)
-	return catalog.LibraryShardData{Library: lib, Items: items}, nil
-}
-
-func (s *memCatalogStore) LoadUserState(_ context.Context, _ int64) (map[int64]catalog.UserItemSummary, error) {
-	return map[int64]catalog.UserItemSummary{}, nil
+	return out
 }
 
 func (s *memCatalogStore) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
@@ -1880,8 +1870,76 @@ func (s *memCatalogStore) QueryLongTail(_ context.Context, _ catalog.UserAccess,
 	return nil, 0, nil
 }
 
-func (s *memCatalogStore) QueryLibraryFallback(_ context.Context, _ catalog.UserAccess, _ int64, _ catalog.ItemKind, _ catalog.SortField, _ bool, _, _ int) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
+func (s *memCatalogStore) userStatesLocked(ctx context.Context, userID int64) map[int64]catalog.UserItemSummary {
+	if userID == 0 || s.playstateStore == nil {
+		return nil
+	}
+	out := make(map[int64]catalog.UserItemSummary)
+	for id := range s.items {
+		if st, ok, err := s.playstateStore.Get(ctx, userID, id); err == nil && ok {
+			out[id] = catalog.UserItemSummary{
+				Watched:        st.Watched,
+				PositionMS:     st.PositionMS,
+				PlayCount:      st.PlayCount,
+				Favorite:       st.Favorite,
+				LastPlayedUnix: st.LastPlayedUnix,
+			}
+		}
+	}
+	return out
+}
+
+func (s *memCatalogStore) QueryLibraryFallback(ctx context.Context, access catalog.UserAccess, libraryID int64, kind catalog.ItemKind, sortBy catalog.SortField, desc bool, offset, limit int) ([]catalog.ItemSummary, int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.libraries[libraryID]; !ok {
+		return nil, 0, nil
+	}
+	var libItems []catalog.ItemSummary
+	for _, d := range s.items {
+		if d.LibraryID == libraryID {
+			libItems = append(libItems, d.ItemSummary)
+		}
+	}
+	items, total := catalogtest.QueryLibrary(libItems, s.userStatesLocked(ctx, access.UserID), access, kind, sortBy, desc, offset, limit)
+	return items, total, nil
+}
+
+func (s *memCatalogStore) QueryHomeFallback(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	resume, nextUp, latest := catalogtest.QueryHome(s.itemsByLibLocked(), s.userStatesLocked(ctx, access.UserID), access, libraryIDs, limit)
+	return resume, nextUp, latest, nil
+}
+
+func (s *memCatalogStore) QuerySearchFallback(ctx context.Context, access catalog.UserAccess, libraryIDs []int64, query string, kinds []catalog.ItemKind, limit int) ([]catalog.ItemSummary, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return catalogtest.QuerySearch(s.itemsByLibLocked(), s.userStatesLocked(ctx, access.UserID), access, libraryIDs, query, kinds, limit), nil
+}
+
+func (s *memCatalogStore) QuerySeriesDrillDownFallback(ctx context.Context, access catalog.UserAccess, seriesID, seasonID int64) ([]catalog.ItemSummary, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return catalogtest.QuerySeriesDrillDown(s.itemsByLibLocked(), s.userStatesLocked(ctx, access.UserID), access, seriesID, seasonID)
+}
+
+func (s *memCatalogStore) QueryAlbumDrillDownFallback(ctx context.Context, access catalog.UserAccess, albumID int64) ([]catalog.ItemSummary, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return catalogtest.QueryAlbumDrillDown(s.itemsByLibLocked(), s.userStatesLocked(ctx, access.UserID), access, albumID)
+}
+
+func (s *memCatalogStore) QueryItemSummaryFallback(ctx context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return catalogtest.QueryItemSummary(s.itemsByLibLocked(), s.userStatesLocked(ctx, access.UserID), access, itemID)
+}
+
+func (s *memCatalogStore) LoadUserItemStates(ctx context.Context, userID int64, itemIDs []int64) (map[int64]catalog.UserItemSummary, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return catalogtest.LoadUserItemStates(s.itemsByLibLocked(), s.userStatesLocked(ctx, userID), catalog.UserAccess{UserID: userID, AllLibraries: true}, itemIDs), nil
 }
 
 // mediaplane.AssetResolver implementation

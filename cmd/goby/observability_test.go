@@ -18,6 +18,7 @@ import (
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -244,12 +245,19 @@ func TestNodeMetricsScrapeTokenStopPlaybackAndDeleteLibrary(t *testing.T) {
 		},
 	}
 
+	catRepo := catalogtest.NewMemoryRepository()
+	catRepo.SetLibrary(
+		catalog.LibraryView{ID: 10, Name: "Movies", Kind: "movie"},
+		[]catalog.ItemSummary{{ID: 1001, LibraryID: 10, Kind: catalog.KindMovie, Title: "Arrival", SortTitle: "arrival"}},
+	)
+
 	node, err := NewNode(Config{
 		NodeID:       "node-obs-1",
 		LogLevel:     "info",
 		MetricsToken: "prometheus-static-token-xyz",
 		TicketSecret: strings.Repeat("m", 32),
 	}, Dependencies{
+		CatalogRepo:  catRepo,
 		LibraryAdmin: libAdmin,
 	})
 	if err != nil {
@@ -257,11 +265,14 @@ func TestNodeMetricsScrapeTokenStopPlaybackAndDeleteLibrary(t *testing.T) {
 	}
 	defer func() { _ = node.Close(ctx) }()
 
-	// Seed a catalog shard for library 10 and an active playback stream for session 777.
-	node.Catalog().Index().ReplaceLibrary(catalog.LibraryShardData{
-		Library: catalog.LibraryView{ID: 10, Name: "Movies", Kind: "movie"},
-		Items:   []catalog.ItemSummary{{ID: 1001, LibraryID: 10, Kind: catalog.KindMovie, Title: "Arrival", SortTitle: "arrival"}},
-	})
+	// Warm library cache + DetailCache for library 10 and seed an active playback stream for session 777.
+	allAccess := catalog.UserAccess{UserID: 1, AllLibraries: true}
+	if libs, err := node.Catalog().ListLibraries(ctx, allAccess); err != nil || len(libs) != 1 {
+		t.Fatalf("expected 1 cached library before delete, got len=%d err=%v", len(libs), err)
+	}
+	if _, err := node.Catalog().GetDetail(ctx, allAccess, 1001); err != nil {
+		t.Fatalf("warm GetDetail(1001): %v", err)
+	}
 	node.Playstate().ReportHeartbeat(ctx, playstate.ActiveStream{
 		SessionID: 777, UserID: 1, ItemID: 1001, AssetID: 1, Tier: "direct_play", PositionMS: 1000,
 	}, time.Now().UTC())
@@ -320,9 +331,9 @@ func TestNodeMetricsScrapeTokenStopPlaybackAndDeleteLibrary(t *testing.T) {
 		t.Fatal("expected active stream 777 cleared after admin stop")
 	}
 
-	// 4. Delete library via admin API and verify CQRS catalog shard is evicted immediately.
-	if node.Catalog().Stats().LoadedShards != 1 {
-		t.Fatalf("expected 1 loaded shard before delete, got %d", node.Catalog().Stats().LoadedShards)
+	// 4. Delete library via admin API and verify cached library view & DetailCache are evicted immediately.
+	if node.Catalog().Stats().DetailCacheBytes == 0 {
+		t.Fatal("expected non-zero DetailCacheBytes before library delete")
 	}
 	reqDel, _ := http.NewRequest(http.MethodDelete, srv.URL+"/admin/v1/libraries/10", nil)
 	reqDel.Header.Set("Authorization", "Bearer "+adminTok)
@@ -331,8 +342,11 @@ func TestNodeMetricsScrapeTokenStopPlaybackAndDeleteLibrary(t *testing.T) {
 		t.Fatalf("DELETE library 10: resp=%v err=%v", respDel, err)
 	}
 	_ = respDel.Body.Close()
-	if node.Catalog().Stats().LoadedShards != 0 {
-		t.Fatalf("expected 0 loaded shards after library delete, got %d", node.Catalog().Stats().LoadedShards)
+	if libs, err := node.Catalog().ListLibraries(ctx, allAccess); err != nil || len(libs) != 0 {
+		t.Fatalf("expected 0 cached libraries after library delete, got len=%d err=%v", len(libs), err)
+	}
+	if node.Catalog().Stats().DetailCacheBytes != 0 {
+		t.Fatalf("expected DetailCacheBytes=0 after library delete, got %d", node.Catalog().Stats().DetailCacheBytes)
 	}
 }
 

@@ -21,7 +21,7 @@ var (
 	_ AlbumDrillDownFallbackRepository = (*PGRepository)(nil)
 	_ BatchDetailRepository            = (*PGRepository)(nil)
 	_ LongTailCapableRepository        = (*PGRepository)(nil)
-	_ pgSingleSourceRepo               = (*PGRepository)(nil)
+	_ UserItemStatePointLoader         = (*PGRepository)(nil)
 )
 
 const pageDurationsCTE = `page_durations AS (
@@ -159,12 +159,6 @@ func (r *PGRepository) SupportsLongTail() bool {
 	return r != nil && r.pool != nil
 }
 
-// IsPGSingleSource reports that PGRepository serves catalog reads directly from
-// PostgreSQL 17 without materializing full library shards in Go heap.
-func (r *PGRepository) IsPGSingleSource() bool {
-	return true
-}
-
 func (r *PGRepository) ensurePool() error {
 	if r == nil || r.pool == nil {
 		return errors.New("catalog: nil pg pool")
@@ -210,154 +204,6 @@ func (r *PGRepository) ListLibraries(ctx context.Context) ([]LibraryView, error)
 		return nil, fmt.Errorf("catalog: iterate libraries: %w", err)
 	}
 	return out, nil
-}
-
-// LoadLibraryShard loads all compact ItemSummary records for a single library using
-// that library's configured default_ordering_scheme.
-func (r *PGRepository) LoadLibraryShard(ctx context.Context, libraryID int64) (LibraryShardData, error) {
-	if err := r.ensurePool(); err != nil {
-		return LibraryShardData{}, err
-	}
-
-	var lib LibraryView
-	var kind, scheme string
-	err := r.pool.QueryRow(ctx, `
-		SELECT id, name, kind, default_ordering_scheme
-		FROM libraries
-		WHERE id = $1
-	`, libraryID).Scan(&lib.ID, &lib.Name, &kind, &scheme)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return LibraryShardData{}, ErrNotFound
-		}
-		return LibraryShardData{}, fmt.Errorf("catalog: load library %d: %w", libraryID, err)
-	}
-	lib.Kind = LibraryKind(kind)
-	if scheme == "" {
-		scheme = string(OrderingAired)
-	}
-	lib.DefaultOrdering = OrderingScheme(scheme)
-
-	const q = `
-		WITH seg_durations AS (
-			SELECT
-				ps.version_id,
-				SUM(CASE WHEN ps.end_ms > ps.start_ms THEN ps.end_ms - ps.start_ms ELSE ma.duration_ms END)::bigint AS duration_ms
-			FROM playable_segments ps
-			JOIN media_assets ma ON ma.id = ps.asset_id AND ma.status = 'active'
-			WHERE ma.library_id = $1
-			GROUP BY ps.version_id
-		),
-		asset_durations AS (
-			SELECT
-				ma.version_id,
-				SUM(ma.duration_ms)::bigint AS duration_ms
-			FROM media_assets ma
-			WHERE ma.library_id = $1 AND ma.status = 'active'
-			GROUP BY ma.version_id
-		),
-		item_durations AS (
-			SELECT DISTINCT ON (mv.item_id)
-				mv.item_id,
-				COALESCE(sd.duration_ms, ad.duration_ms, 0) AS duration_ms
-			FROM media_versions mv
-			LEFT JOIN seg_durations sd ON sd.version_id = mv.id
-			LEFT JOIN asset_durations ad ON ad.version_id = mv.id
-			WHERE sd.version_id IS NOT NULL OR ad.version_id IS NOT NULL
-			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
-		)
-		SELECT
-			ci.id,
-			ci.library_id,
-			ci.kind,
-			ci.title,
-			ci.sort_title,
-			ci.original_title,
-			ci.release_year,
-			ci.premiere_date,
-			ci.parental_rating,
-			ci.community_rating,
-			ci.added_at,
-			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
-			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
-			COALESCE(dur.duration_ms, 0) AS duration_ms,
-			co.series_id,
-			co.parent_id,
-			co.group_num,
-			co.item_num,
-			COALESCE(cm.tags, '{}'::text[]) AS tags
-		FROM catalog_items ci
-		LEFT JOIN catalog_orderings co
-			ON co.item_id = ci.id AND co.scheme = $2
-		LEFT JOIN catalog_metadata cm
-			ON cm.item_id = ci.id
-		LEFT JOIN item_durations dur
-			ON dur.item_id = ci.id
-		WHERE ci.library_id = $1 AND ci.deleted_at IS NULL
-		ORDER BY ci.id ASC
-	`
-	rows, err := r.pool.Query(ctx, q, libraryID, scheme)
-	if err != nil {
-		return LibraryShardData{}, fmt.Errorf("catalog: load library shard %d: %w", libraryID, err)
-	}
-	defer rows.Close()
-
-	var items []ItemSummary
-	for rows.Next() {
-		it, err := scanItemSummaryRow(rows)
-		if err != nil {
-			return LibraryShardData{}, fmt.Errorf("catalog: scan shard item: %w", err)
-		}
-		items = append(items, it)
-	}
-	if err := rows.Err(); err != nil {
-		return LibraryShardData{}, fmt.Errorf("catalog: iterate shard items: %w", err)
-	}
-	lib.ItemCount = len(items)
-	return LibraryShardData{Library: lib, Items: items}, nil
-}
-
-// LoadUserState hydrates all persisted playstate rows for userID from user_item_state.
-func (r *PGRepository) LoadUserState(ctx context.Context, userID int64) (map[int64]UserItemSummary, error) {
-	if err := r.ensurePool(); err != nil {
-		return nil, err
-	}
-
-	const q = `
-		SELECT item_id, watched, position_ms, play_count, favorite, last_played_at
-		FROM user_item_state
-		WHERE user_id = $1
-	`
-	rows, err := r.pool.Query(ctx, q, userID)
-	if err != nil {
-		return nil, fmt.Errorf("catalog: load user state %d: %w", userID, err)
-	}
-	defer rows.Close()
-
-	states := make(map[int64]UserItemSummary)
-	for rows.Next() {
-		var itemID int64
-		var st UserItemSummary
-		var lastPlayed *time.Time
-		if err := rows.Scan(
-			&itemID,
-			&st.Watched,
-			&st.PositionMS,
-			&st.PlayCount,
-			&st.Favorite,
-			&lastPlayed,
-		); err != nil {
-			return nil, fmt.Errorf("catalog: scan user state: %w", err)
-		}
-		if lastPlayed != nil {
-			st.LastPlayedUnix = lastPlayed.UTC().UnixMilli()
-		}
-		states[itemID] = st
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("catalog: iterate user state: %w", err)
-	}
-	return states, nil
 }
 
 // GetItemDetail hydrates full rich metadata, media versions/assets/streams/attachments,
@@ -1037,47 +883,6 @@ func buildOrderByClause(sortBy SortField, desc bool) string {
 
 type rowScanner interface {
 	Scan(dest ...any) error
-}
-
-func scanItemSummaryRow(rows rowScanner) (ItemSummary, error) {
-	var (
-		it              ItemSummary
-		kind            string
-		releaseYear     *int16
-		premiereDate    *time.Time
-		parentalRating  *int16
-		communityRating *float32
-		addedAt         time.Time
-		seriesID        *int64
-		parentID        *int64
-		groupNum        *int32
-		itemNum         *int32
-	)
-	if err := rows.Scan(
-		&it.ID,
-		&it.LibraryID,
-		&kind,
-		&it.Title,
-		&it.SortTitle,
-		&it.OriginalTitle,
-		&releaseYear,
-		&premiereDate,
-		&parentalRating,
-		&communityRating,
-		&addedAt,
-		&it.PosterBlobKey,
-		&it.BackdropBlobKey,
-		&it.DurationMS,
-		&seriesID,
-		&parentID,
-		&groupNum,
-		&itemNum,
-		&it.Tags,
-	); err != nil {
-		return ItemSummary{}, err
-	}
-	applyScannedItemFields(&it, kind, releaseYear, premiereDate, parentalRating, communityRating, addedAt, seriesID, parentID, groupNum, itemNum)
-	return it, nil
 }
 
 func scanItemSummaryWithUserRow(rows rowScanner) (ItemSummary, error) {

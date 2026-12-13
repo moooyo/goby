@@ -481,12 +481,6 @@ type memOnDemandProbeStore struct {
 func (s *memOnDemandProbeStore) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
 	return nil, nil
 }
-func (s *memOnDemandProbeStore) LoadLibraryShard(context.Context, int64) (catalog.LibraryShardData, error) {
-	return catalog.LibraryShardData{}, nil
-}
-func (s *memOnDemandProbeStore) LoadUserState(context.Context, int64) (map[int64]catalog.UserItemSummary, error) {
-	return map[int64]catalog.UserItemSummary{}, nil
-}
 func (s *memOnDemandProbeStore) QueryLongTail(context.Context, catalog.UserAccess, catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
 	return nil, 0, nil
 }

@@ -664,18 +664,31 @@ func TestNodeTopicEpochResetRefreshesCatalogAndRevocations(t *testing.T) {
 		t.Fatalf("CreateUser: %v", err)
 	}
 
+	access := catalog.UserAccess{UserID: user.ID, AllLibraries: true}
+	// Warm library cache and DetailCache before the simulated partition.
+	if libs, err := node.Catalog().ListLibraries(ctx, access); err != nil || len(libs) != 1 {
+		t.Fatalf("expected 1 library before partition, got len=%d err=%v", len(libs), err)
+	}
+	if det, err := node.Catalog().GetDetail(ctx, access, item1); err != nil || det.Title != "Dune" {
+		t.Fatalf("expected cached item1 title=Dune before partition, got det=%+v err=%v", det, err)
+	}
+
 	// Simulate mutations applied while this node was partitioned (directly in repos, bypassing evBus).
-	item2, _ := catRepo.SeedMovie(1, "Dune Part Two", 2024, "Movies/Dune2 (2024).mp4", []byte("stub"))
+	catRepo.AddLibrary(catalog.LibraryView{ID: 2, Name: "TV Shows", Kind: catalog.LibraryKind("tv")}, nil)
+	catRepo.mu.Lock()
+	d1 := catRepo.items[item1]
+	d1.Title = "Dune (Director's Cut)"
+	catRepo.items[item1] = d1
+	catRepo.mu.Unlock()
 	if _, err := idRepo.SetUserDisabled(ctx, user.ID, true, time.Now().UTC()); err != nil {
 		t.Fatalf("SetUserDisabled direct: %v", err)
 	}
 
-	access := catalog.UserAccess{UserID: user.ID, AllLibraries: true}
-	if _, err := node.Catalog().GetItemSummary(ctx, access, item1); err != nil {
-		t.Fatalf("expected item1 before epoch reset: %v", err)
+	if libs, err := node.Catalog().ListLibraries(ctx, access); err != nil || len(libs) != 1 {
+		t.Fatalf("expected library 2 absent from cached views before TopicEpochReset, got len=%d err=%v", len(libs), err)
 	}
-	if _, err := node.Catalog().GetItemSummary(ctx, access, item2); err == nil {
-		t.Fatal("expected item2 to be absent before TopicEpochReset")
+	if det, err := node.Catalog().GetDetail(ctx, access, item1); err != nil || det.Title != "Dune" {
+		t.Fatalf("expected stale DetailCache title=Dune before TopicEpochReset, got det=%+v err=%v", det, err)
 	}
 	if node.Identity().RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, AuthGen: 1}, time.Now().UTC()) {
 		t.Fatal("expected user not yet revoked before TopicEpochReset")
@@ -690,8 +703,11 @@ func TestNodeTopicEpochResetRefreshesCatalogAndRevocations(t *testing.T) {
 		t.Fatalf("Publish(TopicEpochReset): %v", err)
 	}
 
-	if _, err := node.Catalog().GetItemSummary(ctx, access, item2); err != nil {
-		t.Fatalf("expected item2 visible after TopicEpochReset catalog RefreshAll: %v", err)
+	if libs, err := node.Catalog().ListLibraries(ctx, access); err != nil || len(libs) != 2 {
+		t.Fatalf("expected 2 libraries visible after TopicEpochReset catalog RefreshAll, got len=%d err=%v", len(libs), err)
+	}
+	if det, err := node.Catalog().GetDetail(ctx, access, item1); err != nil || det.Title != "Dune (Director's Cut)" {
+		t.Fatalf("expected refreshed item1 detail after TopicEpochReset, got det=%+v err=%v", det, err)
 	}
 	if !node.Identity().RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, AuthGen: 1}, time.Now().UTC()) {
 		t.Fatal("expected disabled user revoked after TopicEpochReset identity WarmRevocations")

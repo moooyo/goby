@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -199,7 +200,7 @@ func TestEmbyP1ConsumptionGapsAndMaxActiveSessions(t *testing.T) {
 	}
 
 	baseRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
 				Items:   []catalog.ItemSummary{movieSum},

@@ -19,18 +19,6 @@ func (r *countingDetailRepo) ListLibraries(context.Context) ([]LibraryView, erro
 	return []LibraryView{{ID: 1, Name: "Movies", Kind: "movie"}}, nil
 }
 
-func (r *countingDetailRepo) LoadLibraryShard(context.Context, int64) (LibraryShardData, error) {
-	t, _ := r.title.Load().(string)
-	return LibraryShardData{
-		Library: LibraryView{ID: 1, Name: "Movies", Kind: "movie"},
-		Items:   []ItemSummary{{ID: 42, LibraryID: 1, Kind: KindMovie, Title: t}},
-	}, nil
-}
-
-func (r *countingDetailRepo) LoadUserState(context.Context, int64) (map[int64]UserItemSummary, error) {
-	return map[int64]UserItemSummary{}, nil
-}
-
 func (r *countingDetailRepo) GetItemDetail(ctx context.Context, itemID int64) (*ItemDetail, error) {
 	r.calls.Add(1)
 	if r.delay > 0 {
@@ -373,11 +361,6 @@ func TestDetailCacheDeepCopiesPlayableSegmentsAndUserInvalidation(t *testing.T) 
 
 	idx := NewIndex(DefaultIndexConfig())
 	idx.ApplyUserStateDelta(11, 77, UserItemSummary{Watched: true, PlayCount: 2})
-	if _, err := idx.getOrLoadUserStates(context.Background(), 11, func(context.Context, int64) (map[int64]UserItemSummary, error) {
-		return map[int64]UserItemSummary{77: {Watched: true, PlayCount: 2}}, nil
-	}); err != nil {
-		t.Fatalf("getOrLoadUserStates: %v", err)
-	}
 	if idx.Stats().CachedUsers != 1 {
 		t.Fatalf("CachedUsers = %d, want 1", idx.Stats().CachedUsers)
 	}

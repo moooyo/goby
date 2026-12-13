@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/cmaf/cmaftest"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
@@ -192,7 +193,7 @@ func TestEmbySubtitleOnTheFlyMKVFallbackWhenBlobKeyEmpty(t *testing.T) {
 
 	summary := catalog.ItemSummary{ID: 901, LibraryID: 1, Kind: "movie", Title: "Sub Test"}
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movies"},
 				Items:   []catalog.ItemSummary{summary},

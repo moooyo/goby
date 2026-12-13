@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
@@ -41,12 +42,7 @@ func (f *memSubtitleCatalogFixture) ListLibraries(context.Context) ([]catalog.Li
 	return []catalog.LibraryView{f.library}, nil
 }
 
-func (f *memSubtitleCatalogFixture) LoadLibraryShard(_ context.Context, libraryID int64) (catalog.LibraryShardData, error) {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	if libraryID != f.library.ID {
-		return catalog.LibraryShardData{}, catalog.ErrNotFound
-	}
+func (f *memSubtitleCatalogFixture) summaryLocked() catalog.ItemSummary {
 	title := f.item.Title
 	poster := f.item.PosterBlobKey
 	if stored, err := f.metaRepo.Get(context.Background(), f.item.ID); err == nil {
@@ -57,23 +53,16 @@ func (f *memSubtitleCatalogFixture) LoadLibraryShard(_ context.Context, libraryI
 			poster = stored.Canonical.Artwork["poster"]
 		}
 	}
-	return catalog.LibraryShardData{
-		Library: f.library,
-		Items: []catalog.ItemSummary{{
-			ID:            f.item.ID,
-			LibraryID:     f.library.ID,
-			Kind:          f.item.Kind,
-			Title:         title,
-			SortTitle:     strings.ToLower(title),
-			ReleaseYear:   f.item.ReleaseYear,
-			DurationMS:    f.item.DurationMS,
-			PosterBlobKey: poster,
-		}},
-	}, nil
-}
-
-func (f *memSubtitleCatalogFixture) LoadUserState(context.Context, int64) (map[int64]catalog.UserItemSummary, error) {
-	return map[int64]catalog.UserItemSummary{}, nil
+	return catalog.ItemSummary{
+		ID:            f.item.ID,
+		LibraryID:     f.library.ID,
+		Kind:          f.item.Kind,
+		Title:         title,
+		SortTitle:     strings.ToLower(title),
+		ReleaseYear:   f.item.ReleaseYear,
+		DurationMS:    f.item.DurationMS,
+		PosterBlobKey: poster,
+	}
 }
 
 func (f *memSubtitleCatalogFixture) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
@@ -112,8 +101,43 @@ func (f *memSubtitleCatalogFixture) QueryLongTail(context.Context, catalog.UserA
 	return nil, 0, nil
 }
 
-func (f *memSubtitleCatalogFixture) QueryLibraryFallback(context.Context, catalog.UserAccess, int64, catalog.ItemKind, catalog.SortField, bool, int, int) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
+func (f *memSubtitleCatalogFixture) QueryLibraryFallback(_ context.Context, access catalog.UserAccess, libraryID int64, kind catalog.ItemKind, sortBy catalog.SortField, desc bool, offset, limit int) ([]catalog.ItemSummary, int, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if libraryID != f.library.ID {
+		return nil, 0, nil
+	}
+	items, total := catalogtest.QueryLibrary([]catalog.ItemSummary{f.summaryLocked()}, nil, access, kind, sortBy, desc, offset, limit)
+	return items, total, nil
+}
+
+func (f *memSubtitleCatalogFixture) QueryHomeFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	byLib := map[int64][]catalog.ItemSummary{f.library.ID: {f.summaryLocked()}}
+	resume, nextUp, latest := catalogtest.QueryHome(byLib, nil, access, libraryIDs, limit)
+	return resume, nextUp, latest, nil
+}
+
+func (f *memSubtitleCatalogFixture) QuerySearchFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, query string, kinds []catalog.ItemKind, limit int) ([]catalog.ItemSummary, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	byLib := map[int64][]catalog.ItemSummary{f.library.ID: {f.summaryLocked()}}
+	return catalogtest.QuerySearch(byLib, nil, access, libraryIDs, query, kinds, limit), nil
+}
+
+func (f *memSubtitleCatalogFixture) QuerySeriesDrillDownFallback(_ context.Context, access catalog.UserAccess, seriesID, seasonID int64) ([]catalog.ItemSummary, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	byLib := map[int64][]catalog.ItemSummary{f.library.ID: {f.summaryLocked()}}
+	return catalogtest.QuerySeriesDrillDown(byLib, nil, access, seriesID, seasonID)
+}
+
+func (f *memSubtitleCatalogFixture) QueryItemSummaryFallback(_ context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	byLib := map[int64][]catalog.ItemSummary{f.library.ID: {f.summaryLocked()}}
+	return catalogtest.QueryItemSummary(byLib, nil, access, itemID)
 }
 
 func (f *memSubtitleCatalogFixture) ReplaceExternalSubtitles(_ context.Context, assetID int64, subs []ExternalSubtitleRecord) error {

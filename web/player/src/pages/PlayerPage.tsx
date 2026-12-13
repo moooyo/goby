@@ -823,8 +823,8 @@ export function PlayerPage({
           )}
         </video>
 
-        <canvas ref={assCanvasRef} className="player-ass-canvas" aria-hidden="true" />
-        <canvas ref={pgsCanvasRef} className="player-ass-canvas" aria-hidden="true" />
+        <canvas ref={assCanvasRef} className="player-ass-canvas" data-subtitle-layer="ass" aria-hidden="true" />
+        <canvas ref={pgsCanvasRef} className="player-ass-canvas" data-subtitle-layer="bitmap" aria-hidden="true" />
 
         <PlayerOverlays
           hudFeedback={hudFeedback}

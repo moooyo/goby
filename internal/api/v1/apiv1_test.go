@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,7 @@ import (
 
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
@@ -57,6 +59,15 @@ func newStubCatalogRepo() *stubCatalogRepo {
 	}
 }
 
+func (r *stubCatalogRepo) upsertUserState(userID, itemID int64, st catalog.UserItemSummary) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.states[userID] == nil {
+		r.states[userID] = make(map[int64]catalog.UserItemSummary)
+	}
+	r.states[userID][itemID] = st
+}
+
 func (r *stubCatalogRepo) ListLibraries(_ context.Context) ([]catalog.LibraryView, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -64,41 +75,25 @@ func (r *stubCatalogRepo) ListLibraries(_ context.Context) ([]catalog.LibraryVie
 	for _, l := range r.libs {
 		out = append(out, l)
 	}
-	return out, nil
-}
-
-func (r *stubCatalogRepo) LoadLibraryShard(_ context.Context, libraryID int64) (catalog.LibraryShardData, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	lib, ok := r.libs[libraryID]
-	if !ok {
-		return catalog.LibraryShardData{}, catalog.ErrNotFound
-	}
-	return catalog.LibraryShardData{
-		Library: lib,
-		Items:   append([]catalog.ItemSummary(nil), r.shards[libraryID]...),
-	}, nil
-}
-
-func (r *stubCatalogRepo) LoadUserState(_ context.Context, userID int64) (map[int64]catalog.UserItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make(map[int64]catalog.UserItemSummary)
-	for k, v := range r.states[userID] {
-		out[k] = v
-	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
 
 func (r *stubCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	d, ok := r.details[itemID]
-	if !ok {
-		return nil, catalog.ErrNotFound
+	if d, ok := r.details[itemID]; ok {
+		cp := *d
+		return &cp, nil
 	}
-	cp := *d
-	return &cp, nil
+	for _, items := range r.shards {
+		for _, it := range items {
+			if it.ID == itemID {
+				return &catalog.ItemDetail{ItemSummary: it, Tags: slices.Clone(it.Tags)}, nil
+			}
+		}
+	}
+	return nil, catalog.ErrNotFound
 }
 
 func (r *stubCatalogRepo) QueryLongTail(_ context.Context, access catalog.UserAccess, filter catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
@@ -113,8 +108,48 @@ func (r *stubCatalogRepo) QueryLongTail(_ context.Context, access catalog.UserAc
 	return nil, 0, nil
 }
 
-func (r *stubCatalogRepo) QueryLibraryFallback(_ context.Context, _ catalog.UserAccess, _ int64, _ catalog.ItemKind, _ catalog.SortField, _ bool, _, _ int) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
+func (r *stubCatalogRepo) QueryLibraryFallback(_ context.Context, access catalog.UserAccess, libraryID int64, kind catalog.ItemKind, sortBy catalog.SortField, desc bool, offset, limit int) ([]catalog.ItemSummary, int, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	items, total := catalogtest.QueryLibrary(r.shards[libraryID], r.states[access.UserID], access, kind, sortBy, desc, offset, limit)
+	return items, total, nil
+}
+
+func (r *stubCatalogRepo) QueryHomeFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	resume, nextUp, latest := catalogtest.QueryHome(r.shards, r.states[access.UserID], access, libraryIDs, limit)
+	return resume, nextUp, latest, nil
+}
+
+func (r *stubCatalogRepo) QuerySearchFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, query string, kinds []catalog.ItemKind, limit int) ([]catalog.ItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return catalogtest.QuerySearch(r.shards, r.states[access.UserID], access, libraryIDs, query, kinds, limit), nil
+}
+
+func (r *stubCatalogRepo) QuerySeriesDrillDownFallback(_ context.Context, access catalog.UserAccess, seriesID, seasonID int64) ([]catalog.ItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return catalogtest.QuerySeriesDrillDown(r.shards, r.states[access.UserID], access, seriesID, seasonID)
+}
+
+func (r *stubCatalogRepo) QueryAlbumDrillDownFallback(_ context.Context, access catalog.UserAccess, albumID int64) ([]catalog.ItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return catalogtest.QueryAlbumDrillDown(r.shards, r.states[access.UserID], access, albumID)
+}
+
+func (r *stubCatalogRepo) QueryItemSummaryFallback(_ context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return catalogtest.QueryItemSummary(r.shards, r.states[access.UserID], access, itemID)
+}
+
+func (r *stubCatalogRepo) LoadUserItemStates(_ context.Context, userID int64, itemIDs []int64) (map[int64]catalog.UserItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return catalogtest.LoadUserItemStates(r.shards, r.states[userID], catalog.UserAccess{UserID: userID, AllLibraries: true}, itemIDs), nil
 }
 
 type stubAssetResolver struct {
@@ -328,13 +363,15 @@ func setupTestEnv(t *testing.T) *testEnv {
 	psStore := playstate.NewMemoryStore()
 	psSvc := playstate.NewService(psStore, evBus, playstate.Config{NodeID: "node-test-1"})
 	psSvc.OnDelta(func(st playstate.ItemState) {
-		catSvc.ApplyPlaystate(st.UserID, st.ItemID, catalog.UserItemSummary{
+		sum := catalog.UserItemSummary{
 			Watched:        st.Watched,
 			PositionMS:     st.PositionMS,
 			PlayCount:      st.PlayCount,
 			Favorite:       st.Favorite,
 			LastPlayedUnix: st.LastPlayedUnix,
-		})
+		}
+		catRepo.upsertUserState(st.UserID, st.ItemID, sum)
+		catSvc.ApplyPlaystate(st.UserID, st.ItemID, sum)
 	})
 
 	signer, err := ticket.NewSigner(ticket.KeyRing{

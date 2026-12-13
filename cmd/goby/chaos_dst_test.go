@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
@@ -1416,189 +1417,13 @@ func TestChaosDST_EventBusReorderDropAndCorruptIndexFallback(t *testing.T) {
 }
 
 // =============================================================================
-// Test 4: Catalog Concurrent Mutations, Eviction, Heartbeats & Consistency
+// Test 4: Catalog Concurrent Write-Through Playstate Overlay, Cache & Queries
 // =============================================================================
 
-type chaosCatalogRepo struct {
-	mu      sync.RWMutex
-	libs    map[int64]catalog.LibraryView
-	items   map[int64][]catalog.ItemSummary
-	uStates map[int64]map[int64]catalog.UserItemSummary
-}
-
-func newChaosCatalogRepo() *chaosCatalogRepo {
-	return &chaosCatalogRepo{
-		libs:    make(map[int64]catalog.LibraryView),
-		items:   make(map[int64][]catalog.ItemSummary),
-		uStates: make(map[int64]map[int64]catalog.UserItemSummary),
-	}
-}
-
-func (r *chaosCatalogRepo) SetLibrary(data catalog.LibraryShardData) {
-	r.mu.Lock()
-	r.libs[data.Library.ID] = data.Library
-	cp := make([]catalog.ItemSummary, len(data.Items))
-	copy(cp, data.Items)
-	r.items[data.Library.ID] = cp
-	r.mu.Unlock()
-}
-
-func (r *chaosCatalogRepo) ListLibraries(_ context.Context) ([]catalog.LibraryView, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]catalog.LibraryView, 0, len(r.libs))
-	for _, lib := range r.libs {
-		out = append(out, lib)
-	}
-	return out, nil
-}
-
-func (r *chaosCatalogRepo) LoadLibraryShard(_ context.Context, libraryID int64) (catalog.LibraryShardData, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	lib, ok := r.libs[libraryID]
-	if !ok {
-		return catalog.LibraryShardData{}, catalog.ErrNotFound
-	}
-	cp := make([]catalog.ItemSummary, len(r.items[libraryID]))
-	copy(cp, r.items[libraryID])
-	return catalog.LibraryShardData{Library: lib, Items: cp}, nil
-}
-
-func (r *chaosCatalogRepo) LoadUserState(_ context.Context, userID int64) (map[int64]catalog.UserItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	src := r.uStates[userID]
-	out := make(map[int64]catalog.UserItemSummary, len(src))
-	for k, v := range src {
-		out[k] = v
-	}
-	return out, nil
-}
-
-func (r *chaosCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, list := range r.items {
-		for _, it := range list {
-			if it.ID == itemID {
-				return &catalog.ItemDetail{ItemSummary: it}, nil
-			}
-		}
-	}
-	return nil, catalog.ErrNotFound
-}
-
-func (r *chaosCatalogRepo) QueryLongTail(_ context.Context, _ catalog.UserAccess, _ catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
-}
-
-func (r *chaosCatalogRepo) QueryLibraryFallback(_ context.Context, _ catalog.UserAccess, libraryID int64, kind catalog.ItemKind, _ catalog.SortField, _ bool, offset, limit int) ([]catalog.ItemSummary, int, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	src := r.items[libraryID]
-	filtered := make([]catalog.ItemSummary, 0, len(src))
-	for _, it := range src {
-		if kind == "" || it.Kind == kind {
-			filtered = append(filtered, it)
-		}
-	}
-	total := len(filtered)
-	if offset >= total {
-		return nil, total, nil
-	}
-	end := total
-	if limit > 0 && offset+limit < end {
-		end = offset + limit
-	}
-	return filtered[offset:end], total, nil
-}
-
-func (r *chaosCatalogRepo) QueryHomeFallback(_ context.Context, _ catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	var latest []catalog.ItemSummary
-	for _, libID := range libraryIDs {
-		for _, it := range r.items[libID] {
-			if it.Kind != catalog.KindSeason {
-				latest = append(latest, it)
-				if limit > 0 && len(latest) >= limit {
-					return nil, nil, latest, nil
-				}
-			}
-		}
-	}
-	return nil, nil, latest, nil
-}
-
-func (r *chaosCatalogRepo) QuerySearchFallback(_ context.Context, _ catalog.UserAccess, libraryIDs []int64, query string, kinds []catalog.ItemKind, limit int) ([]catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	q := strings.ToLower(strings.TrimSpace(query))
-	var kindSet map[catalog.ItemKind]struct{}
-	if len(kinds) > 0 {
-		kindSet = make(map[catalog.ItemKind]struct{}, len(kinds))
-		for _, k := range kinds {
-			kindSet[k] = struct{}{}
-		}
-	}
-	var out []catalog.ItemSummary
-	for _, libID := range libraryIDs {
-		for _, it := range r.items[libID] {
-			if len(kindSet) > 0 {
-				if _, ok := kindSet[it.Kind]; !ok {
-					continue
-				}
-			}
-			if strings.Contains(strings.ToLower(it.Title), q) {
-				out = append(out, it)
-				if limit > 0 && len(out) >= limit {
-					return out, nil
-				}
-			}
-		}
-	}
-	return out, nil
-}
-
-func (r *chaosCatalogRepo) QuerySeriesDrillDownFallback(_ context.Context, _ catalog.UserAccess, seriesID, seasonID int64) ([]catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	var out []catalog.ItemSummary
-	for _, list := range r.items {
-		for _, it := range list {
-			if seasonID == 0 {
-				if it.Kind == catalog.KindSeason && it.SeriesID == seriesID {
-					out = append(out, it)
-				}
-			} else {
-				if it.Kind == catalog.KindEpisode && it.ParentID == seasonID {
-					out = append(out, it)
-				}
-			}
-		}
-	}
-	return out, nil
-}
-
-func (r *chaosCatalogRepo) QueryItemSummaryFallback(_ context.Context, _ catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, list := range r.items {
-		for _, it := range list {
-			if it.ID == itemID {
-				return it, nil
-			}
-		}
-	}
-	return catalog.ItemSummary{}, catalog.ErrNotFound
-}
-
-func buildChaosLibraryShard(libID int64, variant int) catalog.LibraryShardData {
+func buildChaosLibraryData(libID int64, variant int) (catalog.LibraryView, []catalog.ItemSummary) {
 	baseID := libID * 10_000
 	items := make([]catalog.ItemSummary, 0, 48)
 
-	// 36 movies with EN + CJK titles for rich N-gram Search Tier memory footprint.
 	for m := 0; m < 36; m++ {
 		id := baseID + int64(m+1)
 		title := fmt.Sprintf("Starlight Odyssey Lib%d Film%02d V%d 星际漫游", libID, m, variant)
@@ -1616,7 +1441,6 @@ func buildChaosLibraryShard(libID int64, variant int) catalog.LibraryShardData {
 		})
 	}
 
-	// 1 Series -> 2 Seasons -> 6 Episodes for Euler-Tour subtree progress & drill-down.
 	seriesID := baseID + 500
 	items = append(items, catalog.ItemSummary{
 		ID:          seriesID,
@@ -1658,15 +1482,12 @@ func buildChaosLibraryShard(libID int64, variant int) catalog.LibraryShardData {
 		}
 	}
 
-	return catalog.LibraryShardData{
-		Library: catalog.LibraryView{
-			ID:        libID,
-			Name:      fmt.Sprintf("ChaosLib-%d", libID),
-			Kind:      catalog.LibraryKindMixed,
-			ItemCount: len(items),
-		},
-		Items: items,
-	}
+	return catalog.LibraryView{
+		ID:        libID,
+		Name:      fmt.Sprintf("ChaosLib-%d", libID),
+		Kind:      catalog.LibraryKindMixed,
+		ItemCount: len(items),
+	}, items
 }
 
 func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) {
@@ -1675,54 +1496,27 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	// Calibrate tight MaxMemoryBytes against one real shard so Phase-1 Search-Tier
-	// shedding and Phase-2/3 Core-Tier eviction both trigger reliably across 6 libraries.
-	probeIdx := catalog.NewIndex(catalog.DefaultIndexConfig())
-	sampleLib := buildChaosLibraryShard(1, 0)
-	probeIdx.ReplaceLibrary(sampleLib)
-	probeStats := probeIdx.Stats()
-	corePerShard := probeStats.MemoryBytes - probeStats.SearchMemoryBytes
-	searchPerShard := probeStats.SearchMemoryBytes
-	if corePerShard <= 0 || searchPerShard <= 0 {
-		t.Fatalf("unexpected probe shard footprint: %+v", probeStats)
-	}
-
-	// Budget holds ~2 Core Tiers + 1 Search Tier (forcing repeated Phase-1 Search shedding
-	// AND Phase-2/3 Core eviction when 6 libraries churn concurrently).
-	tightBudget := 2*corePerShard + searchPerShard
-
-	repo := newChaosCatalogRepo()
+	repo := catalogtest.NewMemoryRepository()
 	idx := catalog.NewIndex(catalog.IndexConfig{
-		MaxMemoryBytes: tightBudget,
-		MaxCachedUsers: 64,
+		MaxMemoryBytes: catalog.DefaultMaxMemoryBytes,
+		MaxCachedUsers: 16,
 	})
 	svc := catalog.NewService(idx, repo)
 
 	const numLibs = 6
 	for libID := int64(1); libID <= numLibs; libID++ {
-		sh := buildChaosLibraryShard(libID, 0)
-		repo.SetLibrary(sh)
-		idx.ReplaceLibrary(sh)
+		lib, items := buildChaosLibraryData(libID, 0)
+		repo.SetLibrary(lib, items)
+	}
+	if err := svc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
 	}
 
 	var (
-		sawCoreOnly atomic.Bool
-		sawDegraded atomic.Bool
-		wg          sync.WaitGroup
-		errCh       = make(chan error, 64)
+		wg    sync.WaitGroup
+		errCh = make(chan error, 64)
 	)
 
-	recordBudgetObs := func() {
-		st := idx.Stats()
-		if st.CoreOnlyShards > 0 {
-			sawCoreOnly.Store(true)
-		}
-		if st.DegradedShards > 0 {
-			sawDegraded.Store(true)
-		}
-	}
-
-	// Launch 16 concurrent goroutines exercising all mutation and query paths under -race.
 	const (
 		numGoroutines = 16
 		opsPerWorker  = 100
@@ -1735,55 +1529,39 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 			defer wg.Done()
 			for op := 0; op < opsPerWorker; op++ {
 				libID := int64(1 + wRNG.IntN(numLibs))
-				userID := int64(1 + wRNG.IntN(32))
+				userID := int64(1 + wRNG.IntN(64))
 				access := catalog.UserAccess{UserID: userID, AllLibraries: true}
 
 				switch workerID % 4 {
 				case 0:
-					// ReplaceLibrary churn triggering progressive eviction.
-					sh := buildChaosLibraryShard(libID, op+1)
-					repo.SetLibrary(sh)
-					idx.ReplaceLibrary(sh)
-					recordBudgetObs()
+					lib, items := buildChaosLibraryData(libID, op+1)
+					repo.SetLibrary(lib, items)
+					_ = svc.RefreshLibrary(ctx, libID)
 
 				case 1:
-					// ApplyDelta upserts + removes.
 					baseID := libID * 10_000
-					upsertID := baseID + int64(800+wRNG.IntN(20))
-					removeID := baseID + int64(800+wRNG.IntN(20))
-					if removeID == upsertID {
-						removeID = baseID + 825
+					itemID := baseID + int64(1+wRNG.IntN(36))
+					_ = svc.RefreshItems(ctx, libID, []int64{itemID})
+					if _, err := svc.GetDetail(ctx, access, itemID); err != nil && !errors.Is(err, catalog.ErrNotFound) {
+						errCh <- fmt.Errorf("GetDetail(item=%d): %w", itemID, err)
+						return
 					}
-					upsert := catalog.ItemSummary{
-						ID:          upsertID,
-						LibraryID:   libID,
-						Kind:        catalog.KindMovie,
-						Title:       fmt.Sprintf("Delta Nebula %d-%d 星云", libID, op),
-						SortTitle:   fmt.Sprintf("delta nebula %d-%d", libID, op),
-						ReleaseYear: 2026,
-						AddedAtUnix: 1700010000 + int64(op),
-						DurationMS:  5_400_000,
-					}
-					idx.ApplyDelta(libID, []catalog.ItemSummary{upsert}, []int64{removeID})
-					recordBudgetObs()
 
 				case 2:
-					// Concurrent ApplyUserStateDelta & ApplyProgressDelta heartbeats.
 					baseID := libID * 10_000
 					epID := baseID + 700 + int64((1+wRNG.IntN(2))*10+(1+wRNG.IntN(3)))
 					if op%2 == 0 {
-						idx.ApplyUserStateDelta(userID, epID, catalog.UserItemSummary{
+						svc.ApplyPlaystate(userID, epID, catalog.UserItemSummary{
 							Watched:        wRNG.IntN(2) == 1,
 							PositionMS:     int64(wRNG.IntN(600_000)),
 							Favorite:       wRNG.IntN(3) == 0,
 							LastPlayedUnix: 1700020000000 + int64(op*1000),
 						})
 					} else {
-						idx.ApplyProgressDelta(userID, epID, int64(10_000+wRNG.IntN(500_000)), 1700020000000+int64(op*1000))
+						svc.ApplyProgressDelta(userID, epID, int64(10_000+wRNG.IntN(500_000)), 1700020000000+int64(op*1000))
 					}
 
 				case 3:
-					// Concurrent Home, BrowseLibrary, SeriesDrillDown, and Search queries.
 					switch op % 4 {
 					case 0:
 						if _, err := svc.Home(ctx, access, 10); err != nil {
@@ -1811,7 +1589,6 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 							return
 						}
 					}
-					recordBudgetObs()
 				}
 			}
 		}()
@@ -1823,102 +1600,38 @@ func TestChaosDST_CatalogConcurrentMutationsEvictionAndHeartbeats(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Invariant 1: Bounded memory after quiescence.
+	// Invariant: bounded 64-shard user overlay LRU (MaxCachedUsers=16) and zero legacy shards.
 	afterStats := idx.Stats()
-	t.Logf("Catalog chaos post-storm stats: memory=%dB max=%dB loaded=%d coreOnly=%d degraded=%d patches=%d rebuilds=%d",
-		afterStats.MemoryBytes, afterStats.MaxMemoryBytes, afterStats.LoadedShards,
-		afterStats.CoreOnlyShards, afterStats.DegradedShards, afterStats.PatchCount, afterStats.RebuildCount)
-
-	if afterStats.MemoryBytes > afterStats.MaxMemoryBytes {
-		t.Fatalf("memory budget exceeded after quiescence: MemoryBytes=%d > MaxMemoryBytes=%d",
-			afterStats.MemoryBytes, afterStats.MaxMemoryBytes)
+	if afterStats.LoadedShards != 0 || afterStats.DegradedShards != 0 {
+		t.Fatalf("expected 0 legacy shards in PG-direct mode, got %+v", afterStats)
 	}
-	if !sawCoreOnly.Load() && !sawDegraded.Load() {
-		t.Fatalf("tight budget (%dB) did not trigger Search-Tier shedding or Core-Tier eviction", tightBudget)
+	if afterStats.CachedUsers > 16 {
+		t.Fatalf("user overlay LRU exceeded MaxCachedUsers=16: got %d", afterStats.CachedUsers)
 	}
 
-	// Invariant 2: Exact Search & Euler-Tour consistency after quiescence.
-	// Clear libs 2..6 so canonical lib 1 stays fully hot with its Search Tier intact.
-	for libID := int64(2); libID <= numLibs; libID++ {
-		idx.RemoveLibrary(libID)
-	}
-
-	canonicalLib1 := catalog.LibraryShardData{
-		Library: catalog.LibraryView{ID: 1, Name: "CanonicalLib", Kind: catalog.LibraryKindMixed},
-		Items: []catalog.ItemSummary{
-			{ID: 9050, LibraryID: 1, Kind: catalog.KindMovie, Title: "Obsolete Phantom", SortTitle: "obsolete phantom", AddedAtUnix: 100},
-			{ID: 9051, LibraryID: 1, Kind: catalog.KindMovie, Title: "Persistent Beacon", SortTitle: "persistent beacon", AddedAtUnix: 101},
-			{ID: 9000, LibraryID: 1, Kind: catalog.KindSeries, Title: "Euler Saga", SortTitle: "euler saga", AddedAtUnix: 102},
-			{ID: 9001, LibraryID: 1, Kind: catalog.KindSeason, Title: "Season 1", SortTitle: "season 01", SeriesID: 9000, ParentID: 9000, GroupNum: 1, AddedAtUnix: 103},
-			{ID: 9002, LibraryID: 1, Kind: catalog.KindSeason, Title: "Season 2", SortTitle: "season 02", SeriesID: 9000, ParentID: 9000, GroupNum: 2, AddedAtUnix: 104},
-			{ID: 9011, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Pilot", SortTitle: "ep01", SeriesID: 9000, ParentID: 9001, GroupNum: 1, ItemNum: 1, DurationMS: 1800_000, AddedAtUnix: 105},
-			{ID: 9012, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Rising", SortTitle: "ep02", SeriesID: 9000, ParentID: 9001, GroupNum: 1, ItemNum: 2, DurationMS: 1800_000, AddedAtUnix: 106},
-			{ID: 9013, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Removed Episode", SortTitle: "ep03", SeriesID: 9000, ParentID: 9001, GroupNum: 1, ItemNum: 3, DurationMS: 1800_000, AddedAtUnix: 107},
-			{ID: 9021, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Season Two Open", SortTitle: "s2ep01", SeriesID: 9000, ParentID: 9002, GroupNum: 2, ItemNum: 1, DurationMS: 1800_000, AddedAtUnix: 108},
-			{ID: 9022, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Season Two Mid", SortTitle: "s2ep02", SeriesID: 9000, ParentID: 9002, GroupNum: 2, ItemNum: 2, DurationMS: 1800_000, AddedAtUnix: 109},
-		},
-	}
-	repo.SetLibrary(canonicalLib1)
-	if degraded := idx.ReplaceLibrary(canonicalLib1); degraded {
-		t.Fatalf("canonicalLib1 unexpectedly degraded under budget %dB", tightBudget)
-	}
-
-	// Apply incremental delta: upsert 1 EN+CJK movie + 1 new S2 episode; remove 1 movie + 1 S1 episode.
-	patched := idx.ApplyDelta(1, []catalog.ItemSummary{
-		{ID: 9100, LibraryID: 1, Kind: catalog.KindMovie, Title: "Quantum Nebula 量子星云", SortTitle: "quantum nebula", AddedAtUnix: 200},
-		{ID: 9023, LibraryID: 1, Kind: catalog.KindEpisode, Title: "Season Two Finale", SortTitle: "s2ep03", SeriesID: 9000, ParentID: 9002, GroupNum: 2, ItemNum: 3, DurationMS: 1800_000, AddedAtUnix: 201},
-	}, []int64{9050, 9013})
-	if !patched {
-		t.Fatal("expected ApplyDelta on hot canonicalLib1 to patch incrementally")
-	}
-
+	// Verify exact Read-Your-Writes overlay consistency after quiescence.
 	const verifyUserID int64 = 77
-	idx.InvalidateUser(verifyUserID)
+	svc.InvalidateUser(verifyUserID)
 	verifyAccess := catalog.UserAccess{UserID: verifyUserID, AllLibraries: true}
-	// Mark 9011 (S1E1) and 9021 (S2E1) watched; mark 9012 (S1E2) in-progress.
-	idx.ApplyUserStateDelta(verifyUserID, 9011, catalog.UserItemSummary{Watched: true, LastPlayedUnix: 1000})
-	idx.ApplyUserStateDelta(verifyUserID, 9021, catalog.UserItemSummary{Watched: true, LastPlayedUnix: 2000})
-	idx.ApplyProgressDelta(verifyUserID, 9012, 120_000, 3000)
-
-	// Search consistency: upserted EN+CJK movie is found; removed movie is gone.
-	enHits, err := svc.Search(ctx, verifyAccess, "Quantum", nil, 10)
-	if err != nil || len(enHits) != 1 || enHits[0].ID != 9100 {
-		t.Fatalf("Search(\"Quantum\") = (%+v, %v), want single item ID=9100", enHits, err)
-	}
-	cjkHits, err := svc.Search(ctx, verifyAccess, "量子星云", nil, 10)
-	if err != nil || len(cjkHits) != 1 || cjkHits[0].ID != 9100 {
-		t.Fatalf("Search(\"量子星云\") = (%+v, %v), want single item ID=9100", cjkHits, err)
-	}
-	removedHits, err := svc.Search(ctx, verifyAccess, "Obsolete Phantom", nil, 10)
-	if err != nil || len(removedHits) != 0 {
-		t.Fatalf("Search(\"Obsolete Phantom\") = (%+v, %v), want 0 hits after removal", removedHits, err)
-	}
-
-	// Euler-Tour subtree consistency:
-	// Surviving episodes: S1 = {9011(W), 9012} (1 unplayed / 2 total = 50%);
-	//                     S2 = {9021(W), 9022, 9023} (2 unplayed / 3 total);
-	//                     Series 9000 = 2 watched / 5 total -> UnplayedCount=3, PlayedPercent=40.
-	seasons, err := svc.SeriesDrillDown(ctx, verifyAccess, 9000, 0)
-	if err != nil || len(seasons) != 2 {
-		t.Fatalf("SeriesDrillDown(9000, 0) = (%d seasons, %v), want 2 seasons", len(seasons), err)
-	}
-	if seasons[0].ID != 9001 || seasons[0].UserState.UnplayedCount != 1 {
-		t.Fatalf("Season 1 Euler state mismatch: %+v, want ID=9001 UnplayedCount=1", seasons[0].UserState)
-	}
-	if seasons[1].ID != 9002 || seasons[1].UserState.UnplayedCount != 2 {
-		t.Fatalf("Season 2 Euler state mismatch: %+v, want ID=9002 UnplayedCount=2", seasons[1].UserState)
-	}
-
-	seriesSummary, err := svc.GetItemSummary(ctx, verifyAccess, 9000)
+	svc.ApplyPlaystate(verifyUserID, 10001, catalog.UserItemSummary{
+		Watched:        false,
+		Favorite:       true,
+		PlayCount:      2,
+		PositionMS:     120_000,
+		LastPlayedUnix: 1800000000000,
+	})
+	sum, err := svc.GetItemSummary(ctx, verifyAccess, 10001)
 	if err != nil {
-		t.Fatalf("GetItemSummary(9000): %v", err)
+		t.Fatalf("GetItemSummary(10001): %v", err)
 	}
-	if seriesSummary.UserState.UnplayedCount != 3 || seriesSummary.UserState.PlayedPercent != 40 {
-		t.Fatalf("Series 9000 Euler progress mismatch: %+v, want UnplayedCount=3 PlayedPercent=40", seriesSummary.UserState)
+	if !sum.UserState.Favorite || sum.UserState.PlayCount != 2 || sum.UserState.PositionMS != 120_000 {
+		t.Fatalf("write-through overlay mismatch: %+v", sum.UserState)
 	}
-
-	finalStats := idx.Stats()
-	if finalStats.MemoryBytes > finalStats.MaxMemoryBytes {
-		t.Fatalf("final memory budget exceeded: %d > %d", finalStats.MemoryBytes, finalStats.MaxMemoryBytes)
+	home, err := svc.Home(ctx, verifyAccess, 10)
+	if err != nil {
+		t.Fatalf("Home(verifyUserID): %v", err)
+	}
+	if len(home.Resume) == 0 || home.Resume[0].ID != 10001 || home.Resume[0].UserState.PositionMS != 120_000 {
+		t.Fatalf("expected item 10001 promoted into Home().Resume, got %+v", home.Resume)
 	}
 }

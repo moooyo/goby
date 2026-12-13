@@ -14,6 +14,7 @@ import (
 
 	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
@@ -71,21 +72,21 @@ func setupEmbyCollectionTestEnv(t *testing.T) *embyColTestEnv {
 		t.Fatalf("create bob: %v", err)
 	}
 
-	idx := catalog.NewIndex(catalog.DefaultIndexConfig())
-	idx.ReplaceLibrary(catalog.LibraryShardData{
-		Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 2},
-		Items: []catalog.ItemSummary{
+	catRepo := catalogtest.NewMemoryRepository()
+	catRepo.SetLibrary(
+		catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 2},
+		[]catalog.ItemSummary{
 			{ID: 1, LibraryID: 1, Kind: catalog.KindMovie, Title: "Arrival", SortTitle: "arrival", ReleaseYear: 2016},
 			{ID: 2, LibraryID: 1, Kind: catalog.KindMovie, Title: "Dune", SortTitle: "dune", ReleaseYear: 2021},
 		},
-	})
-	idx.ReplaceLibrary(catalog.LibraryShardData{
-		Library: catalog.LibraryView{ID: 2, Name: "Restricted", Kind: catalog.LibraryKindMovie, ItemCount: 1},
-		Items: []catalog.ItemSummary{
+	)
+	catRepo.SetLibrary(
+		catalog.LibraryView{ID: 2, Name: "Restricted", Kind: catalog.LibraryKindMovie, ItemCount: 1},
+		[]catalog.ItemSummary{
 			{ID: 3, LibraryID: 2, Kind: catalog.KindMovie, Title: "Top Secret", SortTitle: "top secret", ReleaseYear: 2025},
 		},
-	})
-	catSvc := catalog.NewService(idx, nil)
+	)
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
 	colSvc := collections.NewService(collections.NewMemoryRepository())
 	colSvc.SetClock(nowFn)
 

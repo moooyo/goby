@@ -399,20 +399,12 @@ func (s *stubSubtitleItemResolverStore) ResolveAssetItemID(_ context.Context, as
 }
 
 type countingCatalogRepo struct {
-	loadShardCalls atomic.Int32
+	listLibrariesCalls atomic.Int32
 }
 
 func (r *countingCatalogRepo) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
+	r.listLibrariesCalls.Add(1)
 	return []catalog.LibraryView{{ID: 1, Name: "Movies", Kind: "movie"}}, nil
-}
-
-func (r *countingCatalogRepo) LoadLibraryShard(_ context.Context, libraryID int64) (catalog.LibraryShardData, error) {
-	r.loadShardCalls.Add(1)
-	return catalog.LibraryShardData{Library: catalog.LibraryView{ID: libraryID, Name: "Movies", Kind: "movie"}}, nil
-}
-
-func (r *countingCatalogRepo) LoadUserState(context.Context, int64) (map[int64]catalog.UserItemSummary, error) {
-	return map[int64]catalog.UserItemSummary{}, nil
 }
 
 func (r *countingCatalogRepo) GetItemDetail(context.Context, int64) (*catalog.ItemDetail, error) {
@@ -578,8 +570,8 @@ func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
 	if !foundScanDelta {
 		t.Fatalf("expected library_scan TopicCatalogDelta event")
 	}
-	if catRepo.loadShardCalls.Load() != 0 {
-		t.Fatalf("small delta scan should not force full RefreshLibrary, got %d LoadLibraryShard calls", catRepo.loadShardCalls.Load())
+	if catRepo.listLibrariesCalls.Load() != 0 {
+		t.Fatalf("small delta scan should not force full RefreshLibrary, got %d ListLibraries calls", catRepo.listLibrariesCalls.Load())
 	}
 	if !foundSubDelta1 || !foundSubDelta99 {
 		t.Fatalf("expected both subtitle_extract TopicCatalogDelta events (asset 1=%v, asset 99=%v)", foundSubDelta1, foundSubDelta99)

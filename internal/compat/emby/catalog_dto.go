@@ -449,15 +449,6 @@ func (a *Adapter) isAccessibleLibrary(ctx context.Context, access catalog.UserAc
 	if id <= 0 || !access.AllowsLibrary(id) || a.catalog == nil {
 		return false
 	}
-	if idx := a.catalog.Index(); idx != nil {
-		if idx.ShardGeneration(id) > 0 {
-			return true
-		}
-		stats := idx.Stats()
-		if stats.LoadedShards > 0 || stats.DegradedShards > 0 {
-			return false
-		}
-	}
 	views, err := a.catalog.ListLibraries(ctx, access)
 	if err != nil {
 		return false

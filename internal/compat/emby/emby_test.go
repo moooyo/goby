@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/catalog/catalogtest"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
@@ -31,9 +34,30 @@ import (
 
 type testCatalogRepo struct {
 	mu          sync.RWMutex
-	shards      map[int64]catalog.LibraryShardData
+	shards      map[int64]catalogtest.LibraryData
 	details     map[int64]*catalog.ItemDetail
+	states      map[int64]map[int64]catalog.UserItemSummary
 	detailCalls atomic.Int64
+}
+
+func (r *testCatalogRepo) upsertUserState(userID, itemID int64, st catalog.UserItemSummary) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.states == nil {
+		r.states = make(map[int64]map[int64]catalog.UserItemSummary)
+	}
+	if r.states[userID] == nil {
+		r.states[userID] = make(map[int64]catalog.UserItemSummary)
+	}
+	r.states[userID][itemID] = st
+}
+
+func (r *testCatalogRepo) itemsByLibLocked() map[int64][]catalog.ItemSummary {
+	out := make(map[int64][]catalog.ItemSummary, len(r.shards))
+	for id, sh := range r.shards {
+		out[id] = sh.Items
+	}
+	return out
 }
 
 func (r *testCatalogRepo) ListLibraries(_ context.Context) ([]catalog.LibraryView, error) {
@@ -43,41 +67,78 @@ func (r *testCatalogRepo) ListLibraries(_ context.Context) ([]catalog.LibraryVie
 	for _, s := range r.shards {
 		out = append(out, s.Library)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
-}
-
-func (r *testCatalogRepo) LoadLibraryShard(_ context.Context, libraryID int64) (catalog.LibraryShardData, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	sh, ok := r.shards[libraryID]
-	if !ok {
-		return catalog.LibraryShardData{}, catalog.ErrNotFound
-	}
-	return sh, nil
-}
-
-func (r *testCatalogRepo) LoadUserState(_ context.Context, _ int64) (map[int64]catalog.UserItemSummary, error) {
-	return map[int64]catalog.UserItemSummary{}, nil
 }
 
 func (r *testCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
 	r.detailCalls.Add(1)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	d, ok := r.details[itemID]
-	if !ok {
-		return nil, catalog.ErrNotFound
+	if d, ok := r.details[itemID]; ok {
+		cp := *d
+		return &cp, nil
 	}
-	cp := *d
-	return &cp, nil
+	for _, sh := range r.shards {
+		for _, it := range sh.Items {
+			if it.ID == itemID {
+				return &catalog.ItemDetail{ItemSummary: it, Tags: slices.Clone(it.Tags)}, nil
+			}
+		}
+	}
+	return nil, catalog.ErrNotFound
 }
 
 func (r *testCatalogRepo) QueryLongTail(_ context.Context, _ catalog.UserAccess, _ catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
 	return nil, 0, nil
 }
 
-func (r *testCatalogRepo) QueryLibraryFallback(_ context.Context, _ catalog.UserAccess, _ int64, _ catalog.ItemKind, _ catalog.SortField, _ bool, _, _ int) ([]catalog.ItemSummary, int, error) {
-	return nil, 0, nil
+func (r *testCatalogRepo) QueryLibraryFallback(_ context.Context, access catalog.UserAccess, libraryID int64, kind catalog.ItemKind, sortBy catalog.SortField, desc bool, offset, limit int) ([]catalog.ItemSummary, int, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	sh, ok := r.shards[libraryID]
+	if !ok {
+		return nil, 0, nil
+	}
+	items, total := catalogtest.QueryLibrary(sh.Items, r.states[access.UserID], access, kind, sortBy, desc, offset, limit)
+	return items, total, nil
+}
+
+func (r *testCatalogRepo) QueryHomeFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, limit int) ([]catalog.ItemSummary, []catalog.ItemSummary, []catalog.ItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	resume, nextUp, latest := catalogtest.QueryHome(r.itemsByLibLocked(), r.states[access.UserID], access, libraryIDs, limit)
+	return resume, nextUp, latest, nil
+}
+
+func (r *testCatalogRepo) QuerySearchFallback(_ context.Context, access catalog.UserAccess, libraryIDs []int64, query string, kinds []catalog.ItemKind, limit int) ([]catalog.ItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return catalogtest.QuerySearch(r.itemsByLibLocked(), r.states[access.UserID], access, libraryIDs, query, kinds, limit), nil
+}
+
+func (r *testCatalogRepo) QuerySeriesDrillDownFallback(_ context.Context, access catalog.UserAccess, seriesID, seasonID int64) ([]catalog.ItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return catalogtest.QuerySeriesDrillDown(r.itemsByLibLocked(), r.states[access.UserID], access, seriesID, seasonID)
+}
+
+func (r *testCatalogRepo) QueryAlbumDrillDownFallback(_ context.Context, access catalog.UserAccess, albumID int64) ([]catalog.ItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return catalogtest.QueryAlbumDrillDown(r.itemsByLibLocked(), r.states[access.UserID], access, albumID)
+}
+
+func (r *testCatalogRepo) QueryItemSummaryFallback(_ context.Context, access catalog.UserAccess, itemID int64) (catalog.ItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return catalogtest.QueryItemSummary(r.itemsByLibLocked(), r.states[access.UserID], access, itemID)
+}
+
+func (r *testCatalogRepo) LoadUserItemStates(_ context.Context, userID int64, itemIDs []int64) (map[int64]catalog.UserItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return catalogtest.LoadUserItemStates(r.itemsByLibLocked(), r.states[userID], catalog.UserAccess{UserID: userID, AllLibraries: true}, itemIDs), nil
 }
 
 type testAssetResolver struct {
@@ -241,7 +302,7 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	}
 
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 2},
 				Items:   []catalog.ItemSummary{movieSummary, movie2Summary},
@@ -336,13 +397,15 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 		ActiveTTL:     5 * time.Minute,
 	})
 	psSvc.OnDelta(func(st playstate.ItemState) {
-		catSvc.ApplyPlaystate(st.UserID, st.ItemID, catalog.UserItemSummary{
+		sum := catalog.UserItemSummary{
 			Watched:        st.Watched,
 			PositionMS:     st.PositionMS,
 			PlayCount:      st.PlayCount,
 			Favorite:       st.Favorite,
 			LastPlayedUnix: st.LastPlayedUnix,
-		})
+		}
+		catRepo.upsertUserState(st.UserID, st.ItemID, sum)
+		catSvc.ApplyPlaystate(st.UserID, st.ItemID, sum)
 	})
 
 	// 6. MediaPlane service with synthetic MP4 + blob store + stateless HMAC signer.
@@ -1017,7 +1080,7 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 	}
 
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
 				Items:   []catalog.ItemSummary{movieSummary},
@@ -1690,7 +1753,7 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 		AddedAtUnix: now.UnixMilli(),
 	}
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
 				Items:   []catalog.ItemSummary{summary},
@@ -1894,7 +1957,7 @@ func TestEmbyPlaybackInfoServerVideoCodecsAndInterlaced(t *testing.T) {
 	const itemID int64 = 5501
 	const assetID int64 = 6501
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie},
 				Items:   []catalog.ItemSummary{{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Interlaced", SortTitle: "Interlaced", DurationMS: 60_000}},
@@ -2030,7 +2093,7 @@ func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
 		privItemID int64 = 2002
 	)
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Public Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
 				Items: []catalog.ItemSummary{
@@ -2244,7 +2307,7 @@ func TestEmbyBlobTicketPreAuthNoIdentityLookupAndNilIdentityFailClosed(t *testin
 		assetID int64 = 201
 	)
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movie"},
 				Items: []catalog.ItemSummary{{
@@ -2412,7 +2475,7 @@ func TestEmbyBlobTicketPreAuthNoCatalogLookupAndCrossObjectReplay(t *testing.T) 
 		assetBID  int64 = 402
 	)
 	baseCatRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: "movie"},
 				Items: []catalog.ItemSummary{
@@ -2602,7 +2665,7 @@ func TestEmbyBaseItemChaptersExcludeNonChapterMarkers(t *testing.T) {
 		segmentsOnlyID int64 = 502
 	)
 	catRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Shows", Kind: "series"},
 				Items: []catalog.ItemSummary{
@@ -2885,7 +2948,7 @@ func TestEmbyProjectItemsBatchGetDetailsAndLongTailDeN1(t *testing.T) {
 	}
 
 	baseRepo := &testCatalogRepo{
-		shards: map[int64]catalog.LibraryShardData{
+		shards: map[int64]catalogtest.LibraryData{
 			1: {
 				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: totalItems},
 				Items:   items,
