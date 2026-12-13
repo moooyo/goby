@@ -125,9 +125,14 @@ func main() {
 
 	workerSrv := NewWorkerServer(cfg, auth, hw, executor, logger)
 
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           workerSrv.Handler(),
+		Protocols:         protocols,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}

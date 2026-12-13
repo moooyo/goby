@@ -459,6 +459,16 @@ func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Requ
 
 	var input io.Reader
 	if job.InputMode == inputModeDemuxStream {
+		// Go's HTTP/1.1 server closes r.Body as soon as response headers are
+		// written unless EnableFullDuplex() is called, which truncates multi-MB
+		// demux_stream inputs mid-packet right after TypeInit flushes.
+		if err := http.NewResponseController(w).EnableFullDuplex(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			s.logger.Warn("failed to enable full-duplex HTTP/1.1 streaming for demux_stream",
+				"request_id", reqID,
+				"job_id", job.JobID,
+				"err", err,
+			)
+		}
 		input = r.Body
 	}
 

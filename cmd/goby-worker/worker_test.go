@@ -2405,6 +2405,148 @@ func TestWorkerBurnSubtitleBodyPreambleLargeASS(t *testing.T) {
 	}
 }
 
+func TestWorkerServerDemuxStreamFullDuplexNoTruncation(t *testing.T) {
+	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+
+	const (
+		initReadBytes = 64 << 10
+		totalBodySize = 4 << 20
+	)
+	expectedBody := bytes.Repeat([]byte("ABCDEF0123456789"), totalBodySize/16)
+
+	var (
+		gotReadBytes int
+		gotHash      string
+		readErr      error
+	)
+	exec := &mockStreamExecutor{
+		fn: func(ctx context.Context, job workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error {
+			if input == nil {
+				return errors.New("expected non-nil demux_stream input")
+			}
+			// Read only the first 64 KiB (like fMP4 init + start of seg 0), then
+			// immediately emit TypeInit (which calls w.WriteHeader(200) + Flush()).
+			// Without http.ResponseController.EnableFullDuplex(), Go's HTTP/1.1
+			// server closes r.Body here and truncates the remaining ~3.94 MiB.
+			head := make([]byte, initReadBytes)
+			if _, err := io.ReadFull(input, head); err != nil {
+				readErr = fmt.Errorf("read initial %d bytes: %w", initReadBytes, err)
+				return readErr
+			}
+			if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init-bytes")}); err != nil {
+				return err
+			}
+
+			// Now drain the remaining ~3.94 MiB AFTER response headers flushed.
+			rest, err := io.ReadAll(input)
+			gotReadBytes = len(head) + len(rest)
+			if err != nil {
+				readErr = fmt.Errorf("drain remaining body after WriteHeader: %w", err)
+				return readErr
+			}
+			full := append(head, rest...)
+			gotHash = sha256Hex(full)
+			return emit(workerwire.SegmentFrame{Index: 0, Data: []byte("seg-0-bytes")})
+		},
+	}
+
+	srv := NewWorkerServer(Config{WorkerID: "w-duplex", EncodeSlots: 2}, auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, exec, nil)
+	srv.nowFunc = func() time.Time { return now }
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	job := workerwire.WindowJobHeader{
+		JobID:            "job-full-duplex",
+		Mode:             modeWindowCMAF,
+		InputMode:        inputModeDemuxStream,
+		DemuxInputFormat: "mp4",
+		StartSegment:     0,
+		WindowSegments:   2,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+		},
+	}
+	specJSON, err := json.Marshal(job)
+	if err != nil {
+		t.Fatalf("marshal job: %v", err)
+	}
+
+	// Stream the 4 MiB body via io.Pipe so the writer cannot finish before the
+	// server flushes HTTP 200 headers + TypeInit.
+	pr, pw := io.Pipe()
+	writeDone := make(chan error, 1)
+	go func() {
+		_, werr := pw.Write(expectedBody)
+		_ = pw.Close()
+		writeDone <- werr
+	}()
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/worker/v1/transcode/window", pr)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set(HeaderJobSpec, string(specJSON))
+	if err := auth.SignRequest(req, "edge-1", JobSpecHash(string(specJSON)), now); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST demux_stream: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	var gotFrames []int32
+	var gotEndOK bool
+	for {
+		fr, ferr := workerwire.ReadSegmentFrame(resp.Body)
+		if errors.Is(ferr, io.EOF) {
+			break
+		}
+		if ferr != nil {
+			t.Fatalf("ReadSegmentFrame: %v", ferr)
+		}
+		if fr.Flags&workerwire.FlagStreamError != 0 {
+			t.Fatalf("unexpected FlagStreamError: %s", string(fr.Data))
+		}
+		if fr.Flags&workerwire.FlagStreamEndOK != 0 {
+			gotEndOK = true
+			break
+		}
+		gotFrames = append(gotFrames, fr.Index)
+	}
+	if werr := <-writeDone; werr != nil {
+		t.Fatalf("request body pipe write error: %v", werr)
+	}
+	if readErr != nil {
+		t.Fatalf("worker read error: %v", readErr)
+	}
+	if !gotEndOK {
+		t.Fatal("missing FlagStreamEndOK")
+	}
+	if len(gotFrames) != 2 || gotFrames[0] != -1 || gotFrames[1] != 0 {
+		t.Fatalf("got frames %v, want [-1 0]", gotFrames)
+	}
+	if gotReadBytes != totalBodySize {
+		t.Fatalf("worker received %d bytes, want %d (truncated mid-stream!)", gotReadBytes, totalBodySize)
+	}
+	wantHash := sha256Hex(expectedBody)
+	if gotHash != wantHash {
+		t.Fatalf("worker body sha256=%s, want %s", gotHash, wantHash)
+	}
+}
+
 func TestWorkerServerSameSessionSeekPreemptsAndReusesSlot(t *testing.T) {
 	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
 	if err != nil {
