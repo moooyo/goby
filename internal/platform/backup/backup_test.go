@@ -793,8 +793,8 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 	})
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO catalog_metadata (item_id, overview, tagline, studio_names, genres, tags, artwork, extra)
-		VALUES ($1, 'Linguist communicates with aliens.', 'Why are they here?', ARRAY['21 Laps'], ARRAY['Sci-Fi', 'Drama'], ARRAY['First Contact'], $2::jsonb, '{"budget":47000000}'::jsonb)
-	`, movieID, string(artworkJSON)); err != nil {
+		VALUES ($1, 'Linguist communicates with aliens.', 'Why are they here?', ARRAY['21 Laps'], $2::text[], $3::text[], $4::jsonb, '{"budget":47000000}'::jsonb)
+	`, movieID, pg.NormalizeLowerTags([]string{"Sci-Fi", "Drama"}), pg.NormalizeLowerTags([]string{"First Contact"}), string(artworkJSON)); err != nil {
 		t.Fatalf("insert catalog_metadata: %v", err)
 	}
 
@@ -964,8 +964,8 @@ func TestPG17BackupRestoreRoundTrip(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT genres FROM catalog_metadata WHERE item_id = $1`, movieID).Scan(&gotGenres); err != nil {
 		t.Fatalf("query restored catalog_metadata: %v", err)
 	}
-	if len(gotGenres) != 2 || gotGenres[0] != "sci-fi" || gotGenres[1] != "drama" {
-		t.Fatalf("restored genres = %v, want [sci-fi drama]", gotGenres)
+	if len(gotGenres) != 2 || gotGenres[0] != "drama" || gotGenres[1] != "sci-fi" {
+		t.Fatalf("restored genres = %v, want [drama sci-fi]", gotGenres)
 	}
 	if err := pool.QueryRow(ctx, `SELECT item_count FROM library_item_counts WHERE library_id = $1 AND kind = 'movie'`, libID).Scan(&gotMovieCnt); err != nil {
 		t.Fatalf("query restored library_item_counts: %v", err)
