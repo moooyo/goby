@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/compute"
@@ -129,7 +130,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 
 	storageCache := storage.NewConfinedCache(cfg.MediaRoot)
 	assetResolver := media.NewPGAssetResolver(pools.Foreground, storageCache)
-	libAdmin := &pgLibraryAdmin{pool: pools.Foreground, eventBus: eventBus, mediaRoot: cfg.MediaRoot}
+	libAdmin := adminapi.NewLibraryAdmin(catalog.NewPGRepository(pools.Foreground), eventBus, cfg.MediaRoot)
 	setupLock := newPGSetupLock(pools)
 
 	var leaseStore cluster.LeaseStore
@@ -145,7 +146,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		Segments:          ringStore,
 		SegmentS3Client:   s3c,
 		SegmentS3Prefix:   cfg.S3Prefix,
-		KeyRingStore:      newPGSecurityKeyStore(pools.Foreground),
+		KeyRingStore:      identity.NewPGSecurityKeyStore(pools.Foreground),
 		ClusterLeaseStore: leaseStore,
 		IdentityRepo:      identity.NewPGRepository(pools.Foreground),
 		IdentityOpts:      []identity.Option{identity.WithRequireAuthGen(true)},
@@ -222,7 +223,7 @@ func (n *Node) Start(ctx context.Context) error {
 		}
 	}
 
-	if err := n.syncKeyRingsFromStore(ctx, false); err != nil {
+	if err := n.keyManager.SyncFromStore(ctx, false); err != nil {
 		return fmt.Errorf("goby-next: load persisted key rings: %w", err)
 	}
 	if err := n.identity.WarmRevocations(ctx); err != nil {
@@ -461,7 +462,7 @@ func (n *Node) Close(ctx context.Context) error {
 
 func (n *Node) startPeriodicJobs(ctx context.Context) {
 	runBlobGC := n.blobs != nil && n.liveBlobLister != nil && n.jobsRunner != nil
-	runKeySync := n.keyStore != nil
+	runKeySync := n.keyManager.HasKeyStore()
 	if !runBlobGC && !runKeySync {
 		return
 	}
@@ -483,7 +484,7 @@ func (n *Node) startPeriodicJobs(ctx context.Context) {
 		n.bgWG.Add(1)
 		go func() {
 			defer n.bgWG.Done()
-			n.runKeyRingSyncLoop(bgCtx)
+			n.keyManager.RunSyncLoop(bgCtx)
 		}()
 	}
 }

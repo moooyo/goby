@@ -24,6 +24,17 @@ type LibraryAdminRecord struct {
 	ItemCount             int
 }
 
+// LibraryAdminStore abstracts administrative media library CRUD persistence.
+// Satisfied by *PGRepository.
+type LibraryAdminStore interface {
+	ListLibraryAdminRecords(ctx context.Context) ([]LibraryAdminRecord, error)
+	CreateLibraryRecord(ctx context.Context, name, kind, storageURI string) (LibraryAdminRecord, error)
+	UpdateLibraryRecord(ctx context.Context, libraryID int64, name, defaultOrderingScheme *string) (LibraryAdminRecord, error)
+	DeleteLibraryRecord(ctx context.Context, libraryID int64) error
+}
+
+var _ LibraryAdminStore = (*PGRepository)(nil)
+
 // ListLibraryAdminRecords returns all active libraries with their summed item counts.
 func (r *PGRepository) ListLibraryAdminRecords(ctx context.Context) ([]LibraryAdminRecord, error) {
 	if err := r.ensurePool(); err != nil {

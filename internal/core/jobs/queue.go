@@ -492,6 +492,42 @@ func (q *PGQueue) UpdatePayload(ctx context.Context, jobID int64, payload any) e
 	return err
 }
 
+// CountByState returns the current counts of queued, running, and failed jobs.
+func (q *PGQueue) CountByState(ctx context.Context) (queued, running, failed int64, err error) {
+	if q == nil || q.pool == nil {
+		return 0, 0, 0, nil
+	}
+	rows, err := q.pool.Query(ctx, `
+		SELECT state, COUNT(*)
+		FROM jobs
+		WHERE state IN ('queued', 'running', 'failed')
+		GROUP BY state
+	`)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var state string
+		var cnt int64
+		if scanErr := rows.Scan(&state, &cnt); scanErr != nil {
+			return 0, 0, 0, scanErr
+		}
+		switch JobState(state) {
+		case StateQueued:
+			queued = cnt
+		case StateRunning:
+			running = cnt
+		case StateFailed:
+			failed = cnt
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, 0, err
+	}
+	return queued, running, failed, nil
+}
+
 // MemoryQueue is an in-memory Queue implementation for unit and multi-node tests.
 type MemoryQueue struct {
 	mu     sync.Mutex
@@ -792,4 +828,24 @@ func (m *MemoryQueue) UpdatePayload(_ context.Context, jobID int64, payload any)
 		j.UpdatedAt = time.Now().UTC()
 	}
 	return nil
+}
+
+// CountByState returns the current counts of queued, running, and failed jobs.
+func (m *MemoryQueue) CountByState(_ context.Context) (queued, running, failed int64, err error) {
+	if m == nil {
+		return 0, 0, 0, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, j := range m.jobs {
+		switch j.State {
+		case StateQueued:
+			queued++
+		case StateRunning:
+			running++
+		case StateFailed:
+			failed++
+		}
+	}
+	return queued, running, failed, nil
 }

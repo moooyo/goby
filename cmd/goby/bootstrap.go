@@ -6,15 +6,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	adminapi "github.com/moooyo/goby/internal/api/admin"
-	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
-	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
-	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const pgSetupAdvisoryLockKey int64 = 0x676f6279_73657475 // "gobysetu"
@@ -23,125 +18,18 @@ const pgSetupAdvisoryLockKey int64 = 0x676f6279_73657475 // "gobysetu"
 // replicas using a PostgreSQL session advisory lock on a direct session-mode
 // connection (pools.Direct, falling back to pools.Background in tests).
 type pgSetupLock struct {
-	pool *pgxpool.Pool
+	pools *pg.Pools
 }
 
 func newPGSetupLock(pools *pg.Pools) *pgSetupLock {
-	return &pgSetupLock{pool: pools.DirectPool()}
+	return &pgSetupLock{pools: pools}
 }
 
 func (l *pgSetupLock) WithSetupLock(ctx context.Context, fn func(context.Context) error) error {
-	if l == nil || l.pool == nil {
+	if l == nil || l.pools == nil {
 		return fn(ctx)
 	}
-	conn, err := l.pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("setup lock acquire: %w", err)
-	}
-	defer conn.Release()
-
-	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", pgSetupAdvisoryLockKey); err != nil {
-		return fmt.Errorf("setup advisory lock: %w", err)
-	}
-	defer func() {
-		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", pgSetupAdvisoryLockKey)
-	}()
-	return fn(ctx)
-}
-
-// pgLibraryAdmin implements adminapi.LibraryAdmin against PostgreSQL 17.
-type pgLibraryAdmin struct {
-	pool      *pgxpool.Pool
-	eventBus  bus.Bus
-	mediaRoot string
-}
-
-func (a *pgLibraryAdmin) ListLibraries(ctx context.Context) ([]adminapi.LibrarySummary, error) {
-	if a == nil || a.pool == nil {
-		return nil, errors.New("library admin: nil pg pool")
-	}
-	records, err := catalog.NewPGRepository(a.pool).ListLibraryAdminRecords(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]adminapi.LibrarySummary, 0, len(records))
-	for _, rec := range records {
-		out = append(out, librarySummaryFromRecord(rec))
-	}
-	return out, nil
-}
-
-func (a *pgLibraryAdmin) CreateLibrary(ctx context.Context, input adminapi.CreateLibraryInput) (adminapi.LibrarySummary, error) {
-	if a == nil || a.pool == nil {
-		return adminapi.LibrarySummary{}, errors.New("library admin: nil pg pool")
-	}
-	if _, err := storage.ResolveStorageDir(a.mediaRoot, input.StorageURI); err != nil {
-		return adminapi.LibrarySummary{}, fmt.Errorf("%w: %v", adminapi.ErrInvalidStorageURI, err)
-	}
-	rec, err := catalog.NewPGRepository(a.pool).CreateLibraryRecord(ctx, input.Name, input.Kind, input.StorageURI)
-	if err != nil {
-		return adminapi.LibrarySummary{}, mapLibraryAdminError(err)
-	}
-	lib := librarySummaryFromRecord(rec)
-	if a.eventBus != nil {
-		_ = a.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{"library_id": lib.ID})
-	}
-	return lib, nil
-}
-
-func (a *pgLibraryAdmin) UpdateLibrary(ctx context.Context, libraryID int64, input adminapi.UpdateLibraryInput) (adminapi.LibrarySummary, error) {
-	if a == nil || a.pool == nil {
-		return adminapi.LibrarySummary{}, errors.New("library admin: nil pg pool")
-	}
-	rec, err := catalog.NewPGRepository(a.pool).UpdateLibraryRecord(ctx, libraryID, input.Name, input.DefaultOrderingScheme)
-	if err != nil {
-		return adminapi.LibrarySummary{}, mapLibraryAdminError(err)
-	}
-	lib := librarySummaryFromRecord(rec)
-	if a.eventBus != nil {
-		_ = a.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{"library_id": lib.ID})
-	}
-	return lib, nil
-}
-
-func (a *pgLibraryAdmin) DeleteLibrary(ctx context.Context, libraryID int64) error {
-	if a == nil || a.pool == nil {
-		return errors.New("library admin: nil pg pool")
-	}
-	if err := catalog.NewPGRepository(a.pool).DeleteLibraryRecord(ctx, libraryID); err != nil {
-		return mapLibraryAdminError(err)
-	}
-	if a.eventBus != nil {
-		_ = a.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
-			"library_id": libraryID,
-			"deleted":    true,
-		})
-	}
-	return nil
-}
-
-func librarySummaryFromRecord(rec catalog.LibraryAdminRecord) adminapi.LibrarySummary {
-	return adminapi.LibrarySummary{
-		ID:                    rec.ID,
-		Name:                  rec.Name,
-		Kind:                  rec.Kind,
-		StorageURI:            rec.StorageURI,
-		DefaultOrderingScheme: rec.DefaultOrderingScheme,
-		ItemCount:             rec.ItemCount,
-	}
-}
-
-func mapLibraryAdminError(err error) error {
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, catalog.ErrLibraryNotFound):
-		return adminapi.ErrLibraryNotFound
-	case errors.Is(err, catalog.ErrLibraryNameConflict):
-		return adminapi.ErrLibraryConflict
-	default:
-		return err
-	}
+	return l.pools.WithAdvisoryLock(ctx, pgSetupAdvisoryLockKey, fn)
 }
 
 // applyEnvBootstrap idempotently creates an initial admin user (and optional

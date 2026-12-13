@@ -25,6 +25,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/reqid"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/cluster"
+	"github.com/moooyo/goby/internal/platform/obs"
 )
 
 func TestObservabilityRequestIDAndTraceparent(t *testing.T) {
@@ -34,8 +35,8 @@ func TestObservabilityRequestIDAndTraceparent(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	metrics := newHTTPMetrics()
-	h := wrapObservability(inner, nil, metrics, "/other")
+	metrics := obs.NewHTTPMetrics()
+	h := obs.WrapObservability(inner, nil, metrics, "/other")
 
 	// 1. Incoming X-Request-Id is preserved in response header and context.
 	req1 := httptest.NewRequest(http.MethodGet, "/api/v1/home", nil)
@@ -61,7 +62,7 @@ func TestObservabilityRequestIDAndTraceparent(t *testing.T) {
 	rec3 := httptest.NewRecorder()
 	h.ServeHTTP(rec3, req3)
 	genID := rec3.Header().Get("X-Request-Id")
-	if len(genID) != 32 || !isLowerOrUpperHex(genID) || seenCtxID != genID {
+	if len(genID) != 32 || !obs.IsHexString(genID) || seenCtxID != genID {
 		t.Fatalf("expected generated 32-hex ID, got header=%q ctx=%q", genID, seenCtxID)
 	}
 }
@@ -69,7 +70,7 @@ func TestObservabilityRequestIDAndTraceparent(t *testing.T) {
 func TestObservabilityStructuredAccessLogRedactionAndHealthzSuppression(t *testing.T) {
 	var logBuf bytes.Buffer
 	infoLogger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	metrics := newHTTPMetrics()
+	metrics := obs.NewHTTPMetrics()
 
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" && r.URL.Query().Get("fail") == "1" {
@@ -80,7 +81,7 @@ func TestObservabilityStructuredAccessLogRedactionAndHealthzSuppression(t *testi
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("hello"))
 	})
-	h := wrapObservability(inner, infoLogger, metrics, "/other")
+	h := obs.WrapObservability(inner, infoLogger, metrics, "/other")
 
 	// 1. /healthz 200 OK must NOT emit noisy access log at info level.
 	recHealth := httptest.NewRecorder()
@@ -128,7 +129,7 @@ func TestObservabilityStructuredAccessLogRedactionAndHealthzSuppression(t *testi
 	// 4. At debug level, /healthz 200 OK IS logged.
 	var debugBuf bytes.Buffer
 	debugLogger := slog.New(slog.NewJSONHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	hDebug := wrapObservability(inner, debugLogger, metrics, "/other")
+	hDebug := obs.WrapObservability(inner, debugLogger, metrics, "/other")
 	hDebug.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if !strings.Contains(debugBuf.String(), `"/healthz"`) {
 		t.Fatalf("expected /healthz logged at debug level, got: %s", debugBuf.String())
@@ -136,12 +137,12 @@ func TestObservabilityStructuredAccessLogRedactionAndHealthzSuppression(t *testi
 }
 
 func TestObservabilityHTTPMetricsConcurrencyAndGrouping(t *testing.T) {
-	metrics := newHTTPMetrics()
+	metrics := obs.NewHTTPMetrics()
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("x"))
 	})
-	h := wrapObservability(inner, nil, metrics, "/emby")
+	h := obs.WrapObservability(inner, nil, metrics, "/emby")
 
 	paths := []string{
 		"/api/v1/items/1",
@@ -164,7 +165,7 @@ func TestObservabilityHTTPMetricsConcurrencyAndGrouping(t *testing.T) {
 	}
 	wg.Wait()
 
-	snap := metrics.HTTPMetrics()
+	snap := metrics.Snapshot()
 	byGroup := map[string]uint64{}
 	for _, c := range snap.Requests {
 		byGroup[c.Group] += c.Count
@@ -376,7 +377,7 @@ func (b *syncLogBuffer) Reset() {
 func TestObservabilityExcludesStreamingAndHijackedWSFromHistogram(t *testing.T) {
 	var logBuf syncLogBuffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	metrics := newHTTPMetrics()
+	metrics := obs.NewHTTPMetrics()
 
 	var (
 		seenMu    sync.Mutex
@@ -405,7 +406,7 @@ func TestObservabilityExcludesStreamingAndHijackedWSFromHistogram(t *testing.T) 
 		_, _ = w.Write([]byte("payload"))
 	})
 
-	h := wrapObservability(inner, logger, metrics, "/emby")
+	h := obs.WrapObservability(inner, logger, metrics, "/emby")
 
 	// 1. Direct Play / streaming paths must increment request counters but NOT populate duration histograms.
 	streamingPaths := []string{
@@ -430,7 +431,7 @@ func TestObservabilityExcludesStreamingAndHijackedWSFromHistogram(t *testing.T) 
 		}
 	}
 
-	snap := metrics.HTTPMetrics()
+	snap := metrics.Snapshot()
 	if len(snap.Histograms) != 0 {
 		t.Fatalf("expected 0 API duration histograms for streaming routes, got %+v", snap.Histograms)
 	}
@@ -500,7 +501,7 @@ func TestObservabilityExcludesStreamingAndHijackedWSFromHistogram(t *testing.T) 
 		}
 	}
 
-	snapAfterWS := metrics.HTTPMetrics()
+	snapAfterWS := metrics.Snapshot()
 	if len(snapAfterWS.Histograms) != 0 {
 		t.Fatalf("hijacked WebSocket polluted API duration histograms: %+v", snapAfterWS.Histograms)
 	}
@@ -517,7 +518,7 @@ func TestObservabilityExcludesStreamingAndHijackedWSFromHistogram(t *testing.T) 
 	// 3. Regular API calls still record into API duration histograms.
 	apiRec := httptest.NewRecorder()
 	h.ServeHTTP(apiRec, httptest.NewRequest(http.MethodGet, "/api/v1/items/1", nil))
-	snapAPI := metrics.HTTPMetrics()
+	snapAPI := metrics.Snapshot()
 	if len(snapAPI.Histograms) != 1 || snapAPI.Histograms[0].Group != "/api/v1" || snapAPI.Histograms[0].Count != 1 {
 		t.Fatalf("expected /api/v1 histogram count=1, got %+v", snapAPI.Histograms)
 	}
@@ -540,8 +541,8 @@ func TestObservabilityStreamingPathExclusions(t *testing.T) {
 		{"/media/v1/assets/1/streaming", false},
 	}
 	for _, tc := range cases {
-		if got := isStreamingOrWebSocketPath(tc.path); got != tc.want {
-			t.Errorf("isStreamingOrWebSocketPath(%q) = %v, want %v", tc.path, got, tc.want)
+		if got := obs.IsStreamingOrWebSocketPath(tc.path); got != tc.want {
+			t.Errorf("obs.IsStreamingOrWebSocketPath(%q) = %v, want %v", tc.path, got, tc.want)
 		}
 	}
 }
@@ -549,14 +550,14 @@ func TestObservabilityStreamingPathExclusions(t *testing.T) {
 func TestObservabilityRecordsMetricsAndLogOnErrAbortHandler(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	metrics := newHTTPMetrics()
+	metrics := obs.NewHTTPMetrics()
 
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("partial-segment"))
 		panic(http.ErrAbortHandler)
 	})
-	h := wrapObservability(inner, logger, metrics, "/other")
+	h := obs.WrapObservability(inner, logger, metrics, "/other")
 
 	req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/42/transcode/p0/seg/0.m4s", nil)
 	req.RemoteAddr = "10.0.0.9:12345"
@@ -575,7 +576,7 @@ func TestObservabilityRecordsMetricsAndLogOnErrAbortHandler(t *testing.T) {
 		t.Fatalf("expected re-panic http.ErrAbortHandler, got %v", recovered)
 	}
 
-	snap := metrics.HTTPMetrics()
+	snap := metrics.Snapshot()
 	foundReq := false
 	for _, c := range snap.Requests {
 		if c.Group == "/media/v1" && c.Method == http.MethodGet && c.Status == "200" && c.Count == 1 {
@@ -604,12 +605,12 @@ func TestObservabilityRecordsMetricsAndLogOnErrAbortHandler(t *testing.T) {
 func TestObservabilityProxyAwareClientIP(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	metrics := newHTTPMetrics()
+	metrics := obs.NewHTTPMetrics()
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	resolver := newTrustedProxyIPResolver([]string{"127.0.0.1/32", "10.0.0.0/8"})
-	h := wrapObservability(inner, logger, metrics, "/other", resolver)
+	resolver := identity.NewTrustedProxyIPResolver([]string{"127.0.0.1/32", "10.0.0.0/8"})
+	h := obs.WrapObservability(inner, logger, metrics, "/other", resolver)
 
 	// 1. Trusted proxy hop resolves X-Forwarded-For client IP.
 	reqTrusted := httptest.NewRequest(http.MethodGet, "/api/v1/home", nil)

@@ -1,18 +1,15 @@
-package main
+package adminapi
 
 import (
 	"context"
 	"errors"
 	"fmt"
 
-	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/catalog/diagnostics"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
-	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/bus"
-	"github.com/moooyo/goby/internal/platform/pg"
 )
 
 const (
@@ -21,48 +18,48 @@ const (
 	priorityRescrapeItem   int16 = 60
 )
 
-type mediaDiagnosticsStore interface {
+// DiagnosticsStore abstracts catalog diagnostics queries and reprobe/rescrape
+// mutations. Satisfied by *diagnostics.DiagnosticsStore.
+type DiagnosticsStore interface {
 	QueryMediaDiagnostics(ctx context.Context, filter diagnostics.MediaDiagnosticsFilter) (diagnostics.MediaDiagnosticsReport, error)
 	ResetAssetProbePending(ctx context.Context, assetID int64) (diagnostics.AssetReprobeTarget, error)
 	ResetLibraryProbesPending(ctx context.Context, libraryID int64, scope string, limit int) ([]diagnostics.AssetReprobeTarget, error)
 	GetItemRescrapeTarget(ctx context.Context, itemID int64) (diagnostics.ItemRescrapeTarget, error)
 }
 
-type nodeMediaDiagnosticsAdapter struct {
-	store         mediaDiagnosticsStore
-	jobsRunner    *jobs.Runner
-	assetResolver mediaplane.AssetResolver
-	eventBus      bus.Bus
+type mediaDiagnosticsAdminAdapter struct {
+	store           DiagnosticsStore
+	jobsRunner      *jobs.Runner
+	invalidateAsset func(int64)
+	eventBus        bus.Bus
 }
 
-func newNodeMediaDiagnosticsAdapter(
-	pools *pg.Pools,
+var _ MediaDiagnosticsAdmin = (*mediaDiagnosticsAdminAdapter)(nil)
+
+// NewMediaDiagnosticsAdmin constructs a MediaDiagnosticsAdmin backed by store,
+// job runner, an optional asset cache invalidation callback, and event bus.
+// Returns nil when store is nil.
+func NewMediaDiagnosticsAdmin(
+	store DiagnosticsStore,
 	jobsRunner *jobs.Runner,
-	assetResolver mediaplane.AssetResolver,
+	invalidateAsset func(int64),
 	eventBus bus.Bus,
-) adminapi.MediaDiagnosticsAdmin {
-	if pools == nil {
+) MediaDiagnosticsAdmin {
+	if store == nil {
 		return nil
 	}
-	pool := pools.Background
-	if pool == nil {
-		pool = pools.Foreground
-	}
-	if pool == nil {
-		return nil
-	}
-	return &nodeMediaDiagnosticsAdapter{
-		store:         diagnostics.NewDiagnosticsStore(pool),
-		jobsRunner:    jobsRunner,
-		assetResolver: assetResolver,
-		eventBus:      eventBus,
+	return &mediaDiagnosticsAdminAdapter{
+		store:           store,
+		jobsRunner:      jobsRunner,
+		invalidateAsset: invalidateAsset,
+		eventBus:        eventBus,
 	}
 }
 
-func (a *nodeMediaDiagnosticsAdapter) QueryMediaDiagnostics(
+func (a *mediaDiagnosticsAdminAdapter) QueryMediaDiagnostics(
 	ctx context.Context,
-	filter adminapi.MediaDiagnosticsFilter,
-) (adminapi.MediaDiagnosticsReport, error) {
+	filter MediaDiagnosticsFilter,
+) (MediaDiagnosticsReport, error) {
 	rep, err := a.store.QueryMediaDiagnostics(ctx, diagnostics.MediaDiagnosticsFilter{
 		LibraryID: filter.LibraryID,
 		Category:  filter.Category,
@@ -72,23 +69,23 @@ func (a *nodeMediaDiagnosticsAdapter) QueryMediaDiagnostics(
 		Offset:    filter.Offset,
 	})
 	if err != nil {
-		return adminapi.MediaDiagnosticsReport{}, mapDiagnosticsError(err)
+		return MediaDiagnosticsReport{}, mapDiagnosticsError(err)
 	}
 	return convertDiagnosticsReport(rep), nil
 }
 
-func (a *nodeMediaDiagnosticsAdapter) ReprobeAsset(
+func (a *mediaDiagnosticsAdminAdapter) ReprobeAsset(
 	ctx context.Context,
 	assetID int64,
-) (adminapi.ReprobeAssetResponse, error) {
+) (ReprobeAssetResponse, error) {
 	if a.jobsRunner == nil {
-		return adminapi.ReprobeAssetResponse{}, errors.New("diagnostics: job runner unavailable")
+		return ReprobeAssetResponse{}, errors.New("diagnostics: job runner unavailable")
 	}
 	target, err := a.store.ResetAssetProbePending(ctx, assetID)
 	if err != nil {
-		return adminapi.ReprobeAssetResponse{}, mapDiagnosticsError(err)
+		return ReprobeAssetResponse{}, mapDiagnosticsError(err)
 	}
-	a.invalidateAsset(target.AssetID)
+	a.invalidate(target.AssetID)
 	if a.eventBus != nil {
 		_ = a.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
 			"asset_id":   target.AssetID,
@@ -110,10 +107,10 @@ func (a *nodeMediaDiagnosticsAdapter) ReprobeAsset(
 		},
 	})
 	if err != nil {
-		return adminapi.ReprobeAssetResponse{}, fmt.Errorf("diagnostics: enqueue reprobe for asset %d: %w", assetID, err)
+		return ReprobeAssetResponse{}, fmt.Errorf("diagnostics: enqueue reprobe for asset %d: %w", assetID, err)
 	}
 
-	return adminapi.ReprobeAssetResponse{
+	return ReprobeAssetResponse{
 		AssetID:   target.AssetID,
 		LibraryID: target.LibraryID,
 		RelPath:   target.RelPath,
@@ -123,23 +120,23 @@ func (a *nodeMediaDiagnosticsAdapter) ReprobeAsset(
 	}, nil
 }
 
-func (a *nodeMediaDiagnosticsAdapter) ReprobeLibrary(
+func (a *mediaDiagnosticsAdminAdapter) ReprobeLibrary(
 	ctx context.Context,
 	libraryID int64,
 	scope string,
 	limit int,
-) (adminapi.ReprobeLibraryResponse, error) {
+) (ReprobeLibraryResponse, error) {
 	if a.jobsRunner == nil {
-		return adminapi.ReprobeLibraryResponse{}, errors.New("diagnostics: job runner unavailable")
+		return ReprobeLibraryResponse{}, errors.New("diagnostics: job runner unavailable")
 	}
 	targets, err := a.store.ResetLibraryProbesPending(ctx, libraryID, scope, limit)
 	if err != nil {
-		return adminapi.ReprobeLibraryResponse{}, mapDiagnosticsError(err)
+		return ReprobeLibraryResponse{}, mapDiagnosticsError(err)
 	}
 
 	enqueued := 0
 	for _, target := range targets {
-		a.invalidateAsset(target.AssetID)
+		a.invalidate(target.AssetID)
 		_, inserted, enqErr := a.jobsRunner.Enqueue(ctx, jobs.EnqueueRequest{
 			Kind:        jobs.KindBuildMediaIndex,
 			ResourceKey: fmt.Sprintf("reprobe:asset:%d", target.AssetID),
@@ -152,7 +149,7 @@ func (a *nodeMediaDiagnosticsAdapter) ReprobeLibrary(
 			},
 		})
 		if enqErr != nil {
-			return adminapi.ReprobeLibraryResponse{}, fmt.Errorf("diagnostics: enqueue reprobe for asset %d: %w", target.AssetID, enqErr)
+			return ReprobeLibraryResponse{}, fmt.Errorf("diagnostics: enqueue reprobe for asset %d: %w", target.AssetID, enqErr)
 		}
 		if inserted {
 			enqueued++
@@ -167,7 +164,7 @@ func (a *nodeMediaDiagnosticsAdapter) ReprobeLibrary(
 		})
 	}
 
-	return adminapi.ReprobeLibraryResponse{
+	return ReprobeLibraryResponse{
 		LibraryID:     libraryID,
 		Scope:         scope,
 		MatchedAssets: len(targets),
@@ -176,16 +173,16 @@ func (a *nodeMediaDiagnosticsAdapter) ReprobeLibrary(
 	}, nil
 }
 
-func (a *nodeMediaDiagnosticsAdapter) RescrapeItem(
+func (a *mediaDiagnosticsAdminAdapter) RescrapeItem(
 	ctx context.Context,
 	itemID int64,
-) (adminapi.RescrapeItemResponse, error) {
+) (RescrapeItemResponse, error) {
 	if a.jobsRunner == nil {
-		return adminapi.RescrapeItemResponse{}, errors.New("diagnostics: job runner unavailable")
+		return RescrapeItemResponse{}, errors.New("diagnostics: job runner unavailable")
 	}
 	target, err := a.store.GetItemRescrapeTarget(ctx, itemID)
 	if err != nil {
-		return adminapi.RescrapeItemResponse{}, mapDiagnosticsError(err)
+		return RescrapeItemResponse{}, mapDiagnosticsError(err)
 	}
 
 	payload := ingest.MetadataImportPayload{
@@ -208,10 +205,10 @@ func (a *nodeMediaDiagnosticsAdapter) RescrapeItem(
 		Payload:     payload,
 	})
 	if err != nil {
-		return adminapi.RescrapeItemResponse{}, fmt.Errorf("diagnostics: enqueue rescrape for item %d: %w", itemID, err)
+		return RescrapeItemResponse{}, fmt.Errorf("diagnostics: enqueue rescrape for item %d: %w", itemID, err)
 	}
 
-	return adminapi.RescrapeItemResponse{
+	return RescrapeItemResponse{
 		ItemID:    target.ItemID,
 		LibraryID: target.LibraryID,
 		RelPath:   target.RelPath,
@@ -221,13 +218,11 @@ func (a *nodeMediaDiagnosticsAdapter) RescrapeItem(
 	}, nil
 }
 
-func (a *nodeMediaDiagnosticsAdapter) invalidateAsset(assetID int64) {
-	if a.assetResolver == nil || assetID <= 0 {
+func (a *mediaDiagnosticsAdminAdapter) invalidate(assetID int64) {
+	if a.invalidateAsset == nil || assetID <= 0 {
 		return
 	}
-	if inv, ok := a.assetResolver.(interface{ InvalidateAsset(int64) }); ok {
-		inv.InvalidateAsset(assetID)
-	}
+	a.invalidateAsset(assetID)
 }
 
 func mapDiagnosticsError(err error) error {
@@ -235,22 +230,22 @@ func mapDiagnosticsError(err error) error {
 		return nil
 	}
 	if errors.Is(err, catalog.ErrNotFound) {
-		return adminapi.ErrDiagnosticTargetNotFound
+		return ErrDiagnosticTargetNotFound
 	}
 	if errors.Is(err, diagnostics.ErrInvalidDiagnosticsFilter) {
-		return fmt.Errorf("%w: %v", adminapi.ErrInvalidMediaDiagnosticsRequest, err)
+		return fmt.Errorf("%w: %v", ErrInvalidMediaDiagnosticsRequest, err)
 	}
 	return err
 }
 
-func convertDiagnosticsReport(in diagnostics.MediaDiagnosticsReport) adminapi.MediaDiagnosticsReport {
-	items := make([]adminapi.MediaDiagnosticEntry, len(in.Items))
+func convertDiagnosticsReport(in diagnostics.MediaDiagnosticsReport) MediaDiagnosticsReport {
+	items := make([]MediaDiagnosticEntry, len(in.Items))
 	for i, it := range in.Items {
 		issues := it.Issues
 		if issues == nil {
 			issues = []string{}
 		}
-		items[i] = adminapi.MediaDiagnosticEntry{
+		items[i] = MediaDiagnosticEntry{
 			ItemID:          it.ItemID,
 			LibraryID:       it.LibraryID,
 			LibraryName:     it.LibraryName,
@@ -272,11 +267,11 @@ func convertDiagnosticsReport(in diagnostics.MediaDiagnosticsReport) adminapi.Me
 		}
 	}
 
-	dups := make([]adminapi.MediaDuplicateGroup, len(in.Duplicates))
+	dups := make([]MediaDuplicateGroup, len(in.Duplicates))
 	for i, grp := range in.Duplicates {
-		dupItems := make([]adminapi.MediaDuplicateItem, len(grp.Items))
+		dupItems := make([]MediaDuplicateItem, len(grp.Items))
 		for j, di := range grp.Items {
-			dupItems[j] = adminapi.MediaDuplicateItem{
+			dupItems[j] = MediaDuplicateItem{
 				ItemID:       di.ItemID,
 				Title:        di.Title,
 				ReleaseYear:  di.ReleaseYear,
@@ -286,7 +281,7 @@ func convertDiagnosticsReport(in diagnostics.MediaDiagnosticsReport) adminapi.Me
 				HasPoster:    di.HasPoster,
 			}
 		}
-		dups[i] = adminapi.MediaDuplicateGroup{
+		dups[i] = MediaDuplicateGroup{
 			MatchType:   grp.MatchType,
 			MatchKey:    grp.MatchKey,
 			LibraryID:   grp.LibraryID,
@@ -296,8 +291,8 @@ func convertDiagnosticsReport(in diagnostics.MediaDiagnosticsReport) adminapi.Me
 		}
 	}
 
-	return adminapi.MediaDiagnosticsReport{
-		Summary: adminapi.MediaDiagnosticsSummary{
+	return MediaDiagnosticsReport{
+		Summary: MediaDiagnosticsSummary{
 			UnmatchedItems:      in.Summary.UnmatchedItems,
 			MissingArtworkItems: in.Summary.MissingArtworkItems,
 			ProbeFailedAssets:   in.Summary.ProbeFailedAssets,

@@ -453,6 +453,39 @@ func ClientIP(r *http.Request) string {
 	return normalizeClientIP(r.RemoteAddr)
 }
 
+// NewTrustedProxyIPResolver builds a proxy-aware client IP resolver honoring
+// X-Forwarded-For / X-Real-IP strictly when r.RemoteAddr belongs to one of
+// trustedProxies. Returns nil when trustedProxies is empty so callers fall back
+// to raw r.RemoteAddr.
+func NewTrustedProxyIPResolver(trustedProxies []string) func(*http.Request) string {
+	if len(trustedProxies) == 0 {
+		return nil
+	}
+	prefixes := make([]netip.Prefix, 0, len(trustedProxies))
+	for _, raw := range trustedProxies {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if p, err := netip.ParsePrefix(entry); err == nil {
+				prefixes = append(prefixes, p.Masked())
+			}
+			continue
+		}
+		if addr, err := netip.ParseAddr(entry); err == nil {
+			addr = addr.Unmap()
+			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	if len(prefixes) == 0 {
+		return nil
+	}
+	return func(r *http.Request) string {
+		return ClientIPWithTrustedProxies(r, prefixes)
+	}
+}
+
 // ClientIP extracts the canonical client IP for r, honoring X-Forwarded-For /
 // X-Real-IP only when the direct peer r.RemoteAddr belongs to a configured
 // TrustedProxies IP/CIDR. When no trusted proxies are configured, it falls back

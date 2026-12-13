@@ -19,6 +19,7 @@ import (
 	apiv1 "github.com/moooyo/goby/internal/api/v1"
 	"github.com/moooyo/goby/internal/compat/emby"
 	"github.com/moooyo/goby/internal/core/catalog"
+	catalogdiag "github.com/moooyo/goby/internal/core/catalog/diagnostics"
 	"github.com/moooyo/goby/internal/core/collections"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -38,6 +39,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/cluster"
+	"github.com/moooyo/goby/internal/platform/obs"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/s3client"
 	"github.com/moooyo/goby/internal/platform/search"
@@ -61,7 +63,7 @@ type Dependencies struct {
 	SegmentS3Prefix   string
 	TicketSigner      *ticket.Signer
 	WorkerAuth        *workerwire.Authenticator
-	KeyRingStore      SecurityKeyStore
+	KeyRingStore      identity.SecurityKeyStore
 	ComputeRing       *cluster.Ring
 	ClusterLeaseStore cluster.LeaseStore
 	ComputeHTTPClient *http.Client
@@ -118,7 +120,7 @@ type Node struct {
 	ownedRingStore   *segcache.RingStore
 	ticketSigner     *ticket.Signer
 	workerAuth       *workerwire.Authenticator
-	keyStore         SecurityKeyStore
+	keyManager       *identity.KeyRingManager
 	computeRing      *cluster.Ring
 	leaseManager     *cluster.LeaseManager
 	computeRouter    *mpcompute.Router
@@ -373,10 +375,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 				},
 				Logger: logger,
 			})
-			searchSyncer = catalog.NewSearchSyncer(searchStore, &restartCountingSearchEngine{
-				Client:   searchClient,
-				restarts: searchRestarts,
-			}, eventBus, catalog.SearchSyncerConfig{
+			searchSyncer = catalog.NewSearchSyncer(searchStore, adminapi.NewRestartCountingSearchEngine(searchClient, searchRestarts), eventBus, catalog.SearchSyncerConfig{
 				Logger: logger,
 			})
 			catalogSvc.SetSearchEngine(searchClient)
@@ -623,7 +622,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	var mediaCurator apiv1.MediaCurator
 	if deps.Pools != nil && deps.Pools.Foreground != nil {
-		mediaCurator = newPGMediaCurator(deps.Pools.Foreground, blobs, catalogSvc, eventBus)
+		mediaCurator = apiv1.NewMediaCurator(catalog.NewPGRepository(deps.Pools.Foreground), blobs, catalogSvc, eventBus)
 	}
 
 	apiV1Handler := apiv1.NewHandler(apiv1.Config{
@@ -646,13 +645,27 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	})
 	apiV1Handler.SetTrustedProxies(cfg.TrustedProxies)
 
-	httpStats := newHTTPMetrics()
+	httpStats := obs.NewHTTPMetrics()
 	var (
 		pgPoolStats   adminapi.PGPoolStatsProvider
 		healthChecker func(ctx context.Context) error
 	)
 	if deps.Pools != nil {
-		pgPoolStats = pgPoolStatsAdapter{pools: deps.Pools}
+		pools := deps.Pools
+		pgPoolStats = adminapi.PGPoolStatsFunc(func() []adminapi.PGPoolStatsSnapshot {
+			raw := pools.Stats()
+			out := make([]adminapi.PGPoolStatsSnapshot, len(raw))
+			for i, s := range raw {
+				out[i] = adminapi.PGPoolStatsSnapshot{
+					Pool:          s.Pool,
+					AcquiredConns: s.AcquiredConns,
+					IdleConns:     s.IdleConns,
+					TotalConns:    s.TotalConns,
+					MaxConns:      s.MaxConns,
+				}
+			}
+			return out
+		})
 		if deps.Pools.Foreground != nil {
 			fgPool := deps.Pools.Foreground
 			healthChecker = func(ctx context.Context) error {
@@ -663,10 +676,38 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	keyStore := deps.KeyRingStore
 	if keyStore == nil && deps.Pools != nil && deps.Pools.Foreground != nil {
-		keyStore = newPGSecurityKeyStore(deps.Pools.Foreground)
+		keyStore = identity.NewPGSecurityKeyStore(deps.Pools.Foreground)
 	}
+	keyManager := identity.NewKeyRingManager(identity.KeyRingManagerConfig{
+		NodeID:         cfg.NodeID,
+		TicketSigner:   signer,
+		WorkerAuth:     workerAuth,
+		KeyStore:       keyStore,
+		EventBus:       eventBus,
+		TicketKeysFile: cfg.TicketKeysFile,
+		WorkerKeysFile: cfg.WorkerKeysFile,
+		Logger:         logger,
+	})
 
-	rotatorAdapter := &keyRotatorAdapter{signer: signer, workerAuth: workerAuth}
+	var mediaDiag adminapi.MediaDiagnosticsAdmin
+	if deps.Pools != nil {
+		diagPool := deps.Pools.Background
+		if diagPool == nil {
+			diagPool = deps.Pools.Foreground
+		}
+		if diagPool != nil {
+			var invFn func(int64)
+			if inv, ok := deps.AssetResolver.(interface{ InvalidateAsset(int64) }); ok {
+				invFn = inv.InvalidateAsset
+			}
+			mediaDiag = adminapi.NewMediaDiagnosticsAdmin(
+				catalogdiag.NewDiagnosticsStore(diagPool),
+				jobsRunner,
+				invFn,
+				eventBus,
+			)
+		}
+	}
 
 	adminAPIHandler := adminapi.NewHandler(adminapi.Config{
 		NodeID:        cfg.NodeID,
@@ -694,13 +735,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		SegmentStats:       segments,
 		SchedulerStats:     scheduler,
 		CatalogStats:       adminapi.NewCatalogMetricsProvider(catalogSvc),
-		HTTPMetrics:        httpStats,
+		HTTPMetrics:        adminapi.NewHTTPMetricsProvider(httpStats),
 		PGPoolStats:        pgPoolStats,
-		IndexBlobStats:     indexBlobStatsAdapter{svc: mediaPlaneSvc},
-		ComputeRouterStats: computeRouterStatsAdapter{router: cRouter},
-		KeyRotator:         rotatorAdapter,
+		IndexBlobStats:     adminapi.NewIndexBlobStatsProvider(mediaPlaneSvc),
+		ComputeRouterStats: adminapi.NewComputeRouterStatsProvider(cRouter),
+		KeyRotator:         adminapi.NewKeyRotator(keyManager, signer, workerAuth),
 		Diagnostics:        diagnostics,
-		MediaDiagnostics:   newNodeMediaDiagnosticsAdapter(deps.Pools, jobsRunner, deps.AssetResolver, eventBus),
+		MediaDiagnostics:   mediaDiag,
 		HealthChecker:      healthChecker,
 		Now:                nowFn,
 	})
@@ -744,7 +785,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		// internal listener, removing them from the public primary handler.
 		primaryPeerSegH = nil
 		primaryPeerComputeH = nil
-		internalHandler = wrapObservability(
+		internalHandler = obs.WrapObservability(
 			buildInternalHandler(peerSegHandler, peerComputeHandler),
 			logger,
 			httpStats,
@@ -756,7 +797,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Enabled: cfg.ServeUI,
 		Dir:     cfg.UIDir,
 	})
-	pprofHandler := newAdminPprofHandler(identitySvc, cfg.MetricsToken)
+	pprofHandler := adminapi.NewPprofHandler(identitySvc, cfg.MetricsToken)
 	primaryMux := http.NewServeMux()
 	primaryMux.Handle("/admin/v1/debug/pprof/", pprofHandler)
 	primaryMux.Handle("/admin/v1/debug/pprof", pprofHandler)
@@ -770,12 +811,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		uiHandler,
 	))
 
-	primaryHandler := wrapObservability(
+	primaryHandler := obs.WrapObservability(
 		primaryMux,
 		logger,
 		httpStats,
 		defaultPrimaryGroup,
-		newTrustedProxyIPResolver(cfg.TrustedProxies),
+		identity.NewTrustedProxyIPResolver(cfg.TrustedProxies),
 	)
 
 	var (
@@ -829,7 +870,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		ownedRingStore:   ownedRingStore,
 		ticketSigner:     signer,
 		workerAuth:       workerAuth,
-		keyStore:         keyStore,
+		keyManager:       keyManager,
 		computeRing:      computeRing,
 		leaseManager:     leaseManager,
 		computeRouter:    cRouter,
@@ -865,8 +906,21 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		liveBlobLister:   deps.LiveBlobKeyLister,
 		blobGCInterval:   deps.BlobGCInterval,
 	}
-	rotatorAdapter.node = n
-	adminAPIHandler.SetExtendedOpsMetrics(newExtendedOpsMetricsAdapter(n))
+	var jobCacheTTL time.Duration
+	if deps.Pools != nil && deps.Pools.Background != nil {
+		jobCacheTTL = adminapi.DefaultExtendedJobStatsCacheTTL
+	}
+	adminAPIHandler.SetExtendedOpsMetrics(adminapi.NewExtendedOpsMetricsCollector(adminapi.ExtendedOpsMetricsConfig{
+		SearchClient:   searchClient,
+		SearchSyncer:   searchSyncer,
+		SearchRestarts: searchRestarts,
+		ComputeRing:    computeRing,
+		Identity:       identitySvc,
+		BusEpochResets: &n.busEpochResets,
+		JobQueue:       jobQueue,
+		JobCacheTTL:    jobCacheTTL,
+		Now:            nowFn,
+	}))
 	if mediaProber != nil && probeRepo != nil {
 		catalogSvc.SetOnDemandProber(analyzer.OnDemandProbeItem)
 	}
@@ -966,33 +1020,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		if err := catalogSvc.RefreshAll(evCtx); err != nil {
 			logger.Warn("catalog epoch-reset full refresh failed", "node_id", cfg.NodeID, "err", err)
 		}
-		if err := n.syncKeyRingsFromStore(evCtx, true); err != nil {
+		if err := keyManager.SyncFromStore(evCtx, true); err != nil {
 			logger.Warn("security key ring epoch-reset reload failed", "node_id", cfg.NodeID, "err", err)
 		}
 	})
-	unsubKeyRotation := eventBus.Subscribe(bus.TopicKeyRotation, func(evCtx context.Context, ev bus.Event) {
-		if ev.NodeID != "" && ev.NodeID == cfg.NodeID {
-			return
-		}
-		var payload keyRotationEvent
-		if len(ev.Payload) > 0 {
-			_ = json.Unmarshal(ev.Payload, &payload)
-		}
-		reloadCtx := evCtx
-		if reloadCtx == nil {
-			reloadCtx = context.Background()
-		}
-		reloadCtx, cancel := context.WithTimeout(reloadCtx, 5*time.Second)
-		defer cancel()
-		if err := n.reloadKeyRingKind(reloadCtx, payload.Kind, true); err != nil {
-			logger.Warn("cluster key rotation reload failed",
-				"node_id", cfg.NodeID,
-				"kind", payload.Kind,
-				"active_epoch", payload.ActiveEpoch,
-				"err", err,
-			)
-		}
-	})
+	unsubKeyRotation := keyManager.SubscribeKeyRotation()
 	unsubDelta := n.unsubCatalog
 	n.unsubCatalog = func() {
 		unsubDelta()
@@ -1098,4 +1130,29 @@ func (n *Node) WarmPoolStats() *gpupool.Stats {
 	}
 	st := n.warmPool.Stats()
 	return &st
+}
+
+// RotateTicketKeys delegates live ticket key ring rotation to the node's KeyRingManager.
+func (n *Node) RotateTicketKeys(ring ticket.KeyRing) error {
+	return n.keyManager.RotateTicketKeys(ring)
+}
+
+// RotateTicketKeysContext is the context-aware variant of RotateTicketKeys.
+func (n *Node) RotateTicketKeysContext(ctx context.Context, ring ticket.KeyRing) error {
+	return n.keyManager.RotateTicketKeysContext(ctx, ring)
+}
+
+// RotateWorkerKeys delegates live worker key ring rotation to the node's KeyRingManager.
+func (n *Node) RotateWorkerKeys(ring workerwire.KeyRing) error {
+	return n.keyManager.RotateWorkerKeys(ring)
+}
+
+// RotateWorkerKeysContext is the context-aware variant of RotateWorkerKeys.
+func (n *Node) RotateWorkerKeysContext(ctx context.Context, ring workerwire.KeyRing) error {
+	return n.keyManager.RotateWorkerKeysContext(ctx, ring)
+}
+
+// ReloadKeysFromFiles re-reads configured key ring files and rotates live key rings.
+func (n *Node) ReloadKeysFromFiles() error {
+	return n.keyManager.ReloadKeysFromFiles()
 }

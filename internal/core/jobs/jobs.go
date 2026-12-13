@@ -77,6 +77,7 @@ type Queue interface {
 	Fail(ctx context.Context, jobID int64, workerID string, errMsg string, retryAfter time.Duration) error
 	ReclaimExpired(ctx context.Context) (int64, error)
 	ListRecent(ctx context.Context, limit int, state JobState, kind string) ([]Job, error)
+	CountByState(ctx context.Context) (queued, running, failed int64, err error)
 }
 
 // PrunableQueue is an optional extension implemented by queues that support

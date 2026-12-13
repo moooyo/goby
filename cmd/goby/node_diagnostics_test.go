@@ -61,9 +61,9 @@ func (r *diagTrackingAssetResolver) InvalidateAsset(assetID int64) {
 }
 
 func TestNewNodeMediaDiagnosticsAdapterNilPools(t *testing.T) {
-	got := newNodeMediaDiagnosticsAdapter(nil, nil, nil, nil)
+	got := adminapi.NewMediaDiagnosticsAdmin(nil, nil, nil, nil)
 	if got != nil {
-		t.Fatalf("expected untyped nil interface when pools is nil, got %#v", got)
+		t.Fatalf("expected untyped nil interface when store is nil, got %#v", got)
 	}
 }
 
@@ -105,12 +105,7 @@ func TestNodeMediaDiagnosticsAdapterActions(t *testing.T) {
 		},
 	}
 
-	adapter := &nodeMediaDiagnosticsAdapter{
-		store:         store,
-		jobsRunner:    runner,
-		assetResolver: resolver,
-		eventBus:      evBus,
-	}
+	adapter := adminapi.NewMediaDiagnosticsAdmin(store, runner, resolver.InvalidateAsset, evBus)
 
 	// 1. ReprobeAsset resets probe, invalidates cache, publishes delta, enqueues build_media_index.
 	aResp, err := adapter.ReprobeAsset(ctx, 55)

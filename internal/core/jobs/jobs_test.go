@@ -755,3 +755,36 @@ func TestPGQueueSQLUsesServerSideNowAndQueuedDedup(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryQueueCountByState(t *testing.T) {
+	ctx := context.Background()
+	q := NewMemoryQueue()
+	if _, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:1", MaxAttempts: 1}); err != nil {
+		t.Fatalf("enqueue 1: %v", err)
+	}
+	if _, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:2", MaxAttempts: 1}); err != nil {
+		t.Fatalf("enqueue 2: %v", err)
+	}
+	if _, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "lib:3", MaxAttempts: 1}); err != nil {
+		t.Fatalf("enqueue 3: %v", err)
+	}
+	j1, err := q.ClaimNext(ctx, "w1", []string{KindLibraryScan}, time.Minute)
+	if err != nil || j1 == nil {
+		t.Fatalf("claim 1: %v %v", j1, err)
+	}
+	j2, err := q.ClaimNext(ctx, "w1", []string{KindLibraryScan}, time.Minute)
+	if err != nil || j2 == nil {
+		t.Fatalf("claim 2: %v %v", j2, err)
+	}
+	if err := q.Fail(ctx, j2.ID, "w1", "boom", time.Second); err != nil {
+		t.Fatalf("fail 2: %v", err)
+	}
+
+	queued, running, failed, err := q.CountByState(ctx)
+	if err != nil {
+		t.Fatalf("CountByState: %v", err)
+	}
+	if queued != 1 || running != 1 || failed != 1 {
+		t.Fatalf("CountByState = (%d, %d, %d), want (1, 1, 1)", queued, running, failed)
+	}
+}

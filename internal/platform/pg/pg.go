@@ -103,6 +103,79 @@ func (p *Pools) DirectPool() *pgxpool.Pool {
 	return p.Foreground
 }
 
+// PoolStats captures point-in-time connection statistics for one named PG pool.
+type PoolStats struct {
+	Pool          string
+	AcquiredConns int32
+	IdleConns     int32
+	TotalConns    int32
+	MaxConns      int32
+}
+
+// Stats returns point-in-time connection statistics for each distinct pool
+// ("foreground", "background", and "direct" when distinct).
+func (p *Pools) Stats() []PoolStats {
+	if p == nil {
+		return nil
+	}
+	out := make([]PoolStats, 0, 2)
+	if p.Foreground != nil {
+		st := p.Foreground.Stat()
+		out = append(out, PoolStats{
+			Pool:          "foreground",
+			AcquiredConns: st.AcquiredConns(),
+			IdleConns:     st.IdleConns(),
+			TotalConns:    st.TotalConns(),
+			MaxConns:      st.MaxConns(),
+		})
+	}
+	if p.Background != nil {
+		st := p.Background.Stat()
+		out = append(out, PoolStats{
+			Pool:          "background",
+			AcquiredConns: st.AcquiredConns(),
+			IdleConns:     st.IdleConns(),
+			TotalConns:    st.TotalConns(),
+			MaxConns:      st.MaxConns(),
+		})
+	}
+	if p.Direct != nil && p.Direct != p.Background && p.Direct != p.Foreground {
+		st := p.Direct.Stat()
+		out = append(out, PoolStats{
+			Pool:          "direct",
+			AcquiredConns: st.AcquiredConns(),
+			IdleConns:     st.IdleConns(),
+			TotalConns:    st.TotalConns(),
+			MaxConns:      st.MaxConns(),
+		})
+	}
+	return out
+}
+
+// WithAdvisoryLock executes fn while holding a PostgreSQL session advisory lock
+// keyed by lockKey on the direct session-mode pool (falling back to Background
+// or Foreground when Direct is unset). When p or its direct pool is nil, fn is
+// executed directly without locking.
+func (p *Pools) WithAdvisoryLock(ctx context.Context, lockKey int64, fn func(context.Context) error) error {
+	pool := p.DirectPool()
+	if pool == nil {
+		return fn(ctx)
+	}
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("pg: advisory lock acquire: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", lockKey); err != nil {
+		return fmt.Errorf("pg: acquire advisory lock: %w", err)
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", lockKey)
+	}()
+	return fn(ctx)
+}
+
 // Open initializes isolated PostgreSQL 17 connection pools. When DirectDatabaseURL
 // differs from DatabaseURL, a dedicated session-mode Direct pool is opened with
 // SimpleProtocol disabled; otherwise Direct cleanly shares the Background pool.

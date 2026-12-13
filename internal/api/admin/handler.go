@@ -37,7 +37,7 @@ var (
 	// ErrUnknownMetadataProvider indicates the requested metadata provider is not registered.
 	ErrUnknownMetadataProvider = errors.New("adminapi: unknown metadata provider")
 	// ErrKeyRingNotConfigured indicates the requested signing or auth key ring is not active on this node.
-	ErrKeyRingNotConfigured = errors.New("adminapi: key ring not configured")
+	ErrKeyRingNotConfigured = identity.ErrKeyRingNotConfigured
 )
 
 // KeyRingStatus reports non-secret active epoch metadata for ticket and worker key rings.

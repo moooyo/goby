@@ -1,15 +1,10 @@
 package main
 
 import (
-	"crypto/rand"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -31,7 +26,6 @@ const (
 	minTranscodeGridMS     int64 = 1000
 	maxTranscodeGridMS     int64 = 10000
 	minSecretBytes               = 32
-	maxKeyRingFileBytes          = 64 << 10
 )
 
 // Config holds runtime settings for a homogeneous stateless goby-next node.
@@ -301,7 +295,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	ticketKeys := getenv("GOBY_TICKET_KEYS")
 	ticketKeysFile := strings.TrimSpace(getenv("GOBY_TICKET_KEYS_FILE"))
 	if strings.TrimSpace(ticketKeys) == "" && ticketKeysFile != "" {
-		raw, err := readKeyRingFile(ticketKeysFile)
+		raw, err := identity.ReadKeyRingFile(ticketKeysFile)
 		if err != nil {
 			return Config{}, fmt.Errorf("config: read GOBY_TICKET_KEYS_FILE %q: %w", ticketKeysFile, err)
 		}
@@ -311,7 +305,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	workerSharedKeys := getenv("GOBY_WORKER_SHARED_KEYS")
 	workerKeysFile := strings.TrimSpace(getenv("GOBY_WORKER_KEYS_FILE"))
 	if strings.TrimSpace(workerSharedKeys) == "" && workerKeysFile != "" {
-		raw, err := readKeyRingFile(workerKeysFile)
+		raw, err := identity.ReadKeyRingFile(workerKeysFile)
 		if err != nil {
 			return Config{}, fmt.Errorf("config: read GOBY_WORKER_KEYS_FILE %q: %w", workerKeysFile, err)
 		}
@@ -395,9 +389,22 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		BootstrapLibraryPath:   strings.TrimSpace(getenv("GOBY_BOOTSTRAP_LIBRARY_PATH")),
 	}
 	if cfg.AutoSecrets {
-		if err := ensureAutoSecrets(&cfg); err != nil {
+		res, err := identity.EnsureAutoSecrets(identity.AutoSecretsInput{
+			SecretsFile:        cfg.SecretsFile,
+			BlobDir:            cfg.BlobDir,
+			TicketSecret:       cfg.TicketSecret,
+			TicketKeys:         cfg.TicketKeys,
+			TicketKeysFile:     cfg.TicketKeysFile,
+			WorkerSharedSecret: cfg.WorkerSharedSecret,
+			WorkerSharedKeys:   cfg.WorkerSharedKeys,
+			WorkerKeysFile:     cfg.WorkerKeysFile,
+		})
+		if err != nil {
 			return Config{}, err
 		}
+		cfg.SecretsFile = res.SecretsFile
+		cfg.TicketSecret = res.TicketSecret
+		cfg.WorkerSharedSecret = res.WorkerSharedSecret
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -551,169 +558,14 @@ func (c Config) resolveTicketKeys() (string, error) {
 	if strings.TrimSpace(c.TicketKeys) != "" || strings.TrimSpace(c.TicketKeysFile) == "" {
 		return c.TicketKeys, nil
 	}
-	return readKeyRingFile(strings.TrimSpace(c.TicketKeysFile))
+	return identity.ReadKeyRingFile(strings.TrimSpace(c.TicketKeysFile))
 }
 
 func (c Config) resolveWorkerKeys() (string, error) {
 	if strings.TrimSpace(c.WorkerSharedKeys) != "" || strings.TrimSpace(c.WorkerKeysFile) == "" {
 		return c.WorkerSharedKeys, nil
 	}
-	return readKeyRingFile(strings.TrimSpace(c.WorkerKeysFile))
-}
-
-func readKeyRingFile(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(f, maxKeyRingFileBytes+1))
-	if err != nil {
-		return "", err
-	}
-	if len(raw) > maxKeyRingFileBytes {
-		return "", fmt.Errorf("key ring file exceeds %d bytes", maxKeyRingFileBytes)
-	}
-	return strings.TrimSpace(string(raw)), nil
-}
-
-type autoSecretsFile struct {
-	TicketSecret       string `json:"ticket_secret"`
-	WorkerSharedSecret string `json:"worker_shared_secret"`
-}
-
-// ensureAutoSecrets loads or generates persistent first-boot secrets when
-// GOBY_AUTO_SECRETS=true and either ticket or worker secrets are unset.
-func ensureAutoSecrets(cfg *Config) error {
-	if cfg == nil || !cfg.AutoSecrets {
-		return nil
-	}
-
-	needTicket := strings.TrimSpace(cfg.TicketSecret) == "" &&
-		strings.TrimSpace(cfg.TicketKeys) == "" &&
-		strings.TrimSpace(cfg.TicketKeysFile) == ""
-	needWorker := strings.TrimSpace(cfg.WorkerSharedSecret) == "" &&
-		strings.TrimSpace(cfg.WorkerSharedKeys) == "" &&
-		strings.TrimSpace(cfg.WorkerKeysFile) == ""
-	if !needTicket && !needWorker {
-		return nil
-	}
-
-	secretsPath := strings.TrimSpace(cfg.SecretsFile)
-	if secretsPath == "" {
-		if blobDir := strings.TrimSpace(cfg.BlobDir); blobDir != "" {
-			secretsPath = filepath.Join(blobDir, ".goby-secrets.json")
-			cfg.SecretsFile = secretsPath
-		}
-	}
-	if secretsPath == "" {
-		return errors.New("config: GOBY_AUTO_SECRETS requires GOBY_SECRETS_FILE or GOBY_BLOB_DIR")
-	}
-	if strings.ContainsAny(secretsPath, "\x00\r\n") {
-		return errors.New("config: GOBY_SECRETS_FILE contains control characters")
-	}
-
-	var stored autoSecretsFile
-	if f, err := os.Open(secretsPath); err == nil {
-		raw, readErr := io.ReadAll(io.LimitReader(f, maxKeyRingFileBytes+1))
-		_ = f.Close()
-		if readErr != nil {
-			return fmt.Errorf("config: read auto-secrets file %q: %w", secretsPath, readErr)
-		}
-		if len(raw) > maxKeyRingFileBytes {
-			return fmt.Errorf("config: auto-secrets file %q exceeds %d bytes", secretsPath, maxKeyRingFileBytes)
-		}
-		if err := json.Unmarshal(raw, &stored); err != nil {
-			return fmt.Errorf("config: parse auto-secrets file %q: %w", secretsPath, err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("config: open auto-secrets file %q: %w", secretsPath, err)
-	}
-
-	dirty := false
-	if len(stored.TicketSecret) < minSecretBytes {
-		sec, err := generateRandomSecret()
-		if err != nil {
-			return fmt.Errorf("config: generate ticket secret: %w", err)
-		}
-		stored.TicketSecret = sec
-		dirty = true
-	}
-	if len(stored.WorkerSharedSecret) < minSecretBytes {
-		sec, err := generateRandomSecret()
-		if err != nil {
-			return fmt.Errorf("config: generate worker shared secret: %w", err)
-		}
-		stored.WorkerSharedSecret = sec
-		dirty = true
-	}
-
-	if dirty {
-		if err := writeAutoSecretsAtomic(secretsPath, stored); err != nil {
-			return err
-		}
-	}
-
-	if needTicket {
-		cfg.TicketSecret = stored.TicketSecret
-	}
-	if needWorker {
-		cfg.WorkerSharedSecret = stored.WorkerSharedSecret
-	}
-	return nil
-}
-
-func generateRandomSecret() (string, error) {
-	buf := make([]byte, minSecretBytes)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(buf), nil
-}
-
-func writeAutoSecretsAtomic(path string, payload autoSecretsFile) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("config: create auto-secrets directory %q: %w", dir, err)
-	}
-	encoded, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return fmt.Errorf("config: marshal auto-secrets: %w", err)
-	}
-	encoded = append(encoded, '\n')
-
-	tmp, err := os.CreateTemp(dir, ".goby-secrets-*.tmp")
-	if err != nil {
-		return fmt.Errorf("config: create temp auto-secrets file: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("config: chmod temp auto-secrets file: %w", err)
-	}
-	if _, err := tmp.Write(encoded); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("config: write temp auto-secrets file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("config: sync temp auto-secrets file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("config: close temp auto-secrets file: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("config: rename auto-secrets file: %w", err)
-	}
-	cleanup = false
-	return nil
+	return identity.ReadKeyRingFile(strings.TrimSpace(c.WorkerKeysFile))
 }
 
 func (c Config) withDefaults() Config {

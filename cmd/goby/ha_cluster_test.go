@@ -1035,32 +1035,32 @@ func TestHomogeneousDistributedJobClaiming(t *testing.T) {
 
 type memSecurityKeyStore struct {
 	mu    sync.RWMutex
-	rings map[string]PersistedKeyRing
+	rings map[string]identity.PersistedKeyRing
 }
 
 func newMemSecurityKeyStore() *memSecurityKeyStore {
-	return &memSecurityKeyStore{rings: make(map[string]PersistedKeyRing)}
+	return &memSecurityKeyStore{rings: make(map[string]identity.PersistedKeyRing)}
 }
 
 func (s *memSecurityKeyStore) EnsureSchema(context.Context) error { return nil }
 
-func (s *memSecurityKeyStore) LoadKeyRing(_ context.Context, kind string) (PersistedKeyRing, bool, error) {
+func (s *memSecurityKeyStore) LoadKeyRing(_ context.Context, kind string) (identity.PersistedKeyRing, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	r, ok := s.rings[kind]
 	if !ok {
-		return PersistedKeyRing{}, false, nil
+		return identity.PersistedKeyRing{}, false, nil
 	}
 	r.ActiveKey = append([]byte(nil), r.ActiveKey...)
 	r.PreviousKey = append([]byte(nil), r.PreviousKey...)
 	return r, true, nil
 }
 
-func (s *memSecurityKeyStore) SaveKeyRing(_ context.Context, ring PersistedKeyRing) error {
+func (s *memSecurityKeyStore) SaveKeyRing(_ context.Context, ring identity.PersistedKeyRing) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cur, ok := s.rings[ring.Kind]; ok && ring.ActiveEpoch < cur.ActiveEpoch {
-		return ErrStaleKeyEpoch
+		return identity.ErrStaleKeyEpoch
 	}
 	cp := ring
 	cp.ActiveKey = append([]byte(nil), ring.ActiveKey...)
@@ -1322,8 +1322,8 @@ func TestHAClusterRejectsStaleKeyEpochRotation(t *testing.T) {
 	}
 
 	// Simulate another HA peer advancing the persisted cluster store to epoch 5.
-	if err := keyStore.SaveKeyRing(ctx, PersistedKeyRing{
-		Kind:          keyRingKindTicket,
+	if err := keyStore.SaveKeyRing(ctx, identity.PersistedKeyRing{
+		Kind:          identity.KeyRingKindTicket,
 		ActiveEpoch:   5,
 		ActiveKey:     epoch5TicketSecret,
 		PreviousEpoch: 4,
@@ -1331,8 +1331,8 @@ func TestHAClusterRejectsStaleKeyEpochRotation(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SaveKeyRing(ticket epoch 5): %v", err)
 	}
-	if err := keyStore.SaveKeyRing(ctx, PersistedKeyRing{
-		Kind:          keyRingKindWorker,
+	if err := keyStore.SaveKeyRing(ctx, identity.PersistedKeyRing{
+		Kind:          identity.KeyRingKindWorker,
 		ActiveEpoch:   5,
 		ActiveKey:     epoch5WorkerSecret,
 		PreviousEpoch: 4,
@@ -1347,7 +1347,7 @@ func TestHAClusterRejectsStaleKeyEpochRotation(t *testing.T) {
 		ActiveEpoch: 4,
 		Keys:        map[uint32][]byte{4: epoch4TicketSecret},
 	})
-	if !errors.Is(tErr, ErrStaleKeyEpoch) {
+	if !errors.Is(tErr, identity.ErrStaleKeyEpoch) {
 		t.Fatalf("RotateTicketKeysContext(stale epoch 4) = %v, want ErrStaleKeyEpoch", tErr)
 	}
 	if gotEp, gotCnt := nodeA.ticketSigner.KeyRingStats(); gotEp != 2 || gotCnt != 2 {
@@ -1358,7 +1358,7 @@ func TestHAClusterRejectsStaleKeyEpochRotation(t *testing.T) {
 		ActiveEpoch: 4,
 		Keys:        map[uint32][]byte{4: epoch4WorkerSecret},
 	})
-	if !errors.Is(wErr, ErrStaleKeyEpoch) {
+	if !errors.Is(wErr, identity.ErrStaleKeyEpoch) {
 		t.Fatalf("RotateWorkerKeysContext(stale epoch 4) = %v, want ErrStaleKeyEpoch", wErr)
 	}
 	if gotEp, gotCnt := nodeA.workerAuth.KeyRingStats(); gotEp != 2 || gotCnt != 2 {

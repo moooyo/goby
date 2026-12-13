@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	adminapi "github.com/moooyo/goby/internal/api/admin"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/platform/pg"
@@ -37,7 +38,7 @@ func TestPG17PhaseAStopBleedingInvariants(t *testing.T) {
 	fg := pools.Foreground
 	catRepo := catalog.NewPGRepository(fg)
 	idRepo := identity.NewPGRepository(fg)
-	libAdmin := &pgLibraryAdmin{pool: fg}
+	libAdmin := adminapi.NewLibraryAdmin(catRepo, nil, "")
 
 	// 1. Create active + soft-deleted libraries and verify ListLibraries filtering + library_item_counts.
 	var activeLibID, deletedLibID int64
