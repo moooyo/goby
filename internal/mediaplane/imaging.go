@@ -31,11 +31,11 @@ const (
 	defaultImageQuality       = 85
 	defaultImageFlightTimeout = 30 * time.Second
 	maxImageSourceBytes       = 32 << 20   // 32 MiB cap when decoding source artwork
-	maxImagePixels           = 64_000_000 // 64 MP cap to prevent PNG/JPEG decompression OOM bombs
-	imageCacheShards         = 16
-	defaultImageCacheEntries = 512
-	defaultImageCacheBytes   = 64 << 20 // 64 MiB L1 in-memory LRU budget
-	defaultImageL2CacheBytes = 64 << 20 // 64 MiB isolated L2 cache budget (decoupled from video segments)
+	maxImagePixels            = 64_000_000 // 64 MP cap to prevent PNG/JPEG decompression OOM bombs
+	imageCacheShards          = 16
+	defaultImageCacheEntries  = 512
+	defaultImageCacheBytes    = 64 << 20 // 64 MiB L1 in-memory LRU budget
+	defaultImageL2CacheBytes  = 64 << 20 // 64 MiB isolated L2 cache budget (decoupled from video segments)
 )
 
 var (

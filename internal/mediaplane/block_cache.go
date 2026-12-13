@@ -22,9 +22,9 @@ const (
 	// DefaultBlockCacheMaxBytes is the default total unified LRU memory budget (128 MiB).
 	DefaultBlockCacheMaxBytes int64 = 128 << 20
 
-	defaultBlockLoadTimeout      = 30 * time.Second
-	defaultBlockPrefetchWorkers  = 4
-	maxPrefetchBlocksPerCall     = 4
+	defaultBlockLoadTimeout     = 30 * time.Second
+	defaultBlockPrefetchWorkers = 4
+	maxPrefetchBlocksPerCall    = 4
 )
 
 type blockCacheKey struct {

@@ -182,7 +182,7 @@ func BuildHelperPayload(
 // output consumer shared by local HelperPoolRunner and remote goby-worker.
 type MediaFrameConsumeOptions struct {
 	Chunked        bool
-	MaxSegments    int  // 0 = continuous until EOS/EOF; >0 = stop once N final segments emitted
+	MaxSegments    int // 0 = continuous until EOS/EOF; >0 = stop once N final segments emitted
 	ErrorOnInitEOF bool
 	RequireEOS     bool // when true, raw io.EOF before TypeEOS returns io.ErrUnexpectedEOF
 }

@@ -754,8 +754,8 @@ func TestRemoteWorkerVerbatimMediaFrameV1TransportAndTypeSegDone(t *testing.T) {
 	p0 := []byte("moof0-mdat0-idr-v1")
 	p1 := []byte("moof1-mdat1-steady-v1")
 	var (
-		mode       atomic.Int32 // 0 = ok (TypeInit->TypePart*2->TypeSegDone->TypeEOS), 1 = TypeError bad_input, 2 = truncated without TypeEOS
-		sawAccept  atomic.Value
+		mode      atomic.Int32 // 0 = ok (TypeInit->TypePart*2->TypeSegDone->TypeEOS), 1 = TypeError bad_input, 2 = truncated without TypeEOS
+		sawAccept atomic.Value
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sawAccept.Store(r.Header.Get("Accept"))
@@ -868,4 +868,3 @@ func TestRemoteWorkerVerbatimMediaFrameV1TransportAndTypeSegDone(t *testing.T) {
 		t.Fatalf("expected truncated worker to be marked unhealthy, still got %+v", cands)
 	}
 }
-
