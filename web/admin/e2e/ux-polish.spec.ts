@@ -2019,7 +2019,7 @@ test.describe('Goby Admin UX Polish E2E (Hermetic Chromium)', () => {
     const harness = await installAdminMocks(page);
     await signIn(page);
 
-    // Overview displays the Media Health Summary callout and jumps to #/diagnostics.
+    // Overview displays the Media Health Summary callout and jumps to the highest-severity non-zero tab.
     const mediaCallout = page.locator('.media-health-callout');
     await expect(mediaCallout).toBeVisible();
     await expect(mediaCallout).toContainText('1 unmatched');
@@ -2027,10 +2027,11 @@ test.describe('Goby Admin UX Polish E2E (Hermetic Chromium)', () => {
     await mediaCallout.getByRole('button', { name: /Inspect Media Health/i }).click();
 
     await expect(page.getByRole('heading', { name: 'Media Health & Diagnostics' })).toBeVisible();
-    await expect(page).toHaveURL(/#\/diagnostics$/);
+    await expect(page).toHaveURL(/#\/diagnostics\?category=probe_failed$/);
     await expect(page.getByText('Orphan Assets: 2')).toBeVisible();
 
     // 1. Unmatched tab: Auto-Scrape queues rescrape + Identify jumps directly to #/metadata/42.
+    await page.getByRole('tab', { name: /Unmatched/i }).click();
     const unmatchedRow = page.locator('tbody tr', { hasText: 'Dune.2021.Unmatched.Rip' }).first();
     await expect(unmatchedRow).toBeVisible();
 
