@@ -528,13 +528,9 @@ export class NativeMediaFramePlayer {
         this.mediaSource.removeEventListener('startstreaming', this.handleStartStreaming);
         this.mediaSource.removeEventListener('endstreaming', this.handleEndStreaming);
       }
-      if (this.mediaSource.readyState === 'open') {
-        try {
-          this.mediaSource.endOfStream();
-        } catch {
-          // Ignore endOfStream race during teardown.
-        }
-      }
+      // Do NOT call mediaSource.endOfStream() during teardown: Chromium treats
+      // endOfStream() before HAVE_METADATA as a fatal DEMUXER_ERROR_COULD_NOT_OPEN
+      // on <video>, masking real fallback/renegotiation flows (e.g. 422 force_transcode).
       this.mediaSource = null;
     }
 

@@ -918,6 +918,8 @@ test('HTTP 422 on remux init.mp4 fails immediately without retry and reports htt
     );
     assert.ok(requestedUrls.length <= 2, `HTTP 422 must not be retried, got ${JSON.stringify(requestedUrls)}`);
     assert.equal(fallbackStatus, 422);
+    // Teardown before HAVE_METADATA must NOT invoke endOfStream() (Chromium emits DEMUXER_ERROR_COULD_NOT_OPEN).
+    assert.equal(ms.ended, false);
     player.destroy();
   } finally {
     globalThis.fetch = origFetch;
