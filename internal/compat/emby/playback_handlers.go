@@ -334,36 +334,31 @@ func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	q := r.URL.Query()
 	access := userAccessFromUser(principal.User)
-	detail, err := a.catalog.GetDetailStatic(r.Context(), access, itemID)
+	asset, err := a.deliveryAsset(r.Context(), access, itemID, queryParam(q, "MediaSourceId"), 0)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
-
-	q := r.URL.Query()
-	assetID := selectAssetID(detail.Versions, queryParam(q, "MediaSourceId"))
-	if assetID <= 0 {
+	if asset.ID <= 0 {
 		writeEmbyError(w, http.StatusNotFound, "no playable asset found")
 		return
 	}
 
-	staticParam := strings.ToLower(strings.TrimSpace(queryParam(q, "Static")))
-	wantVideoCodec := strings.TrimSpace(queryParam(q, "VideoCodec"))
-	wantAudioCodec := strings.TrimSpace(queryParam(q, "AudioCodec"))
-	wantBitrate := queryInt64(q, "MaxStreamingBitrate", 0)
-	if wantBitrate <= 0 {
-		wantBitrate = queryInt64(q, "VideoBitRate", 0)
+	staticParam := strings.TrimSpace(queryParam(q, "Static"))
+	needsTranscode := strings.EqualFold(staticParam, "false")
+	if !needsTranscode && !isOriginal && !strings.EqualFold(staticParam, "true") {
+		needsTranscode = strings.TrimSpace(queryParam(q, "VideoCodec")) != "" || strings.TrimSpace(queryParam(q, "AudioCodec")) != "" ||
+			queryInt64(q, "MaxStreamingBitrate", 0) > 0 || queryInt64(q, "VideoBitRate", 0) > 0
 	}
-	needsTranscode := staticParam == "false" ||
-		(!isOriginal && staticParam != "true" && (wantVideoCodec != "" || wantAudioCodec != "" || wantBitrate > 0))
 	if needsTranscode {
 		writeEmbyError(w, http.StatusNotImplemented, "progressive transcoding is unsupported; use HLS transcoding")
 		return
 	}
 
 	// Direct in-process zero-copy delegation (NO HTTP 302 redirect).
-	if err := a.mediaPlane.ServeDirect(r.Context(), w, r, assetID); err != nil {
+	if err := a.mediaPlane.ServeDirect(r.Context(), w, r, asset.ID); err != nil {
 		writeMediaPlaneError(w, err)
 	}
 }
@@ -391,16 +386,14 @@ func (a *Adapter) handleAudioStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	q := r.URL.Query()
 	access := userAccessFromUser(principal.User)
-	detail, err := a.catalog.GetDetailStatic(r.Context(), access, itemID)
+	asset, err := a.deliveryAsset(r.Context(), access, itemID, queryParam(q, "MediaSourceId"), 0)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
-
-	q := r.URL.Query()
-	assetID := selectAssetID(detail.Versions, queryParam(q, "MediaSourceId"))
-	if assetID <= 0 {
+	if asset.ID <= 0 {
 		writeEmbyError(w, http.StatusNotFound, "no playable asset found")
 		return
 	}
@@ -409,7 +402,7 @@ func (a *Adapter) handleAudioStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := a.mediaPlane.ServeDirect(r.Context(), w, r, assetID); err != nil {
+	if err := a.mediaPlane.ServeDirect(r.Context(), w, r, asset.ID); err != nil {
 		writeMediaPlaneError(w, err)
 	}
 }
@@ -656,14 +649,13 @@ func (a *Adapter) handleItemDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	detail, err := a.catalog.GetDetailStatic(r.Context(), userAccessFromUser(principal.User), itemID)
+	asset, err := a.deliveryAsset(r.Context(), userAccessFromUser(principal.User), itemID, queryParam(r.URL.Query(), "MediaSourceId"), 0)
 	if err != nil {
 		writeCatalogError(w, err)
 		return
 	}
 
-	asset, ok := selectAsset(detail.Versions, queryParam(r.URL.Query(), "MediaSourceId"))
-	if !ok || asset.ID <= 0 {
+	if asset.ID <= 0 {
 		writeEmbyError(w, http.StatusNotFound, "no downloadable asset found")
 		return
 	}
@@ -714,7 +706,8 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var assetID int64
+	var access catalog.UserAccess
+	var requiredID int64
 	if tok := extractEmbyToken(r); tok != "" {
 		if a.identity == nil {
 			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
@@ -729,12 +722,7 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired token")
 			return
 		}
-		detail, err := a.catalog.GetDetailStatic(r.Context(), userAccessFromUser(p.User), itemID)
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		assetID = selectAssetID(detail.Versions, queryParam(r.URL.Query(), "MediaSourceId"))
+		access = userAccessFromUser(p.User)
 	} else if ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam) != "" {
 		if a.identity == nil {
 			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
@@ -766,76 +754,53 @@ func (a *Adapter) handleTrickplayBIF(w http.ResponseWriter, r *http.Request) {
 			writeEmbyError(w, http.StatusUnauthorized, "stale ticket policy")
 			return
 		}
-		access := userAccessFromUser(u)
-		detail, err := a.catalog.GetDetailStatic(r.Context(), access, itemID)
-		if err != nil {
-			writeCatalogError(w, err)
-			return
-		}
-		if claims.AssetID > 0 {
-			if !assetBelongsToVersions(detail.Versions, claims.AssetID) {
-				writeEmbyError(w, http.StatusForbidden, "ticket asset does not belong to item")
-				return
-			}
-			assetID = claims.AssetID
-		} else {
-			assetID = selectAssetID(detail.Versions, queryParam(r.URL.Query(), "MediaSourceId"))
-		}
+		access = userAccessFromUser(u)
+		requiredID = claims.AssetID
 	} else {
 		writeEmbyError(w, http.StatusUnauthorized, "missing authentication token")
 		return
 	}
 
-	if assetID <= 0 {
+	asset, err := a.deliveryAsset(r.Context(), access, itemID, queryParam(r.URL.Query(), "MediaSourceId"), requiredID)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+	if requiredID > 0 && asset.ID != requiredID {
+		writeEmbyError(w, http.StatusForbidden, "ticket asset does not belong to item")
+		return
+	}
+	if asset.ID <= 0 {
 		writeEmbyError(w, http.StatusNotFound, "no playable asset found")
 		return
 	}
-
-	if err := a.mediaPlane.ServeTrickplayBIF(r.Context(), w, r, assetID); err != nil {
+	if err := a.mediaPlane.ServeTrickplayBIF(r.Context(), w, r, asset.ID); err != nil {
 		writeMediaPlaneError(w, err)
 	}
 }
 
-func assetBelongsToVersions(versions []catalog.MediaVersion, assetID int64) bool {
-	for _, v := range versions {
-		for _, asset := range v.Assets {
-			if asset.ID == assetID {
-				return true
-			}
+// A ticket-bound asset must match exactly. A client preference instead falls
+// back to the last default asset, or the first asset if there is no default.
+func (a *Adapter) deliveryAsset(ctx context.Context, access catalog.UserAccess, itemID int64, raw string, requiredID int64) (catalog.DeliveryAsset, error) {
+	want := requiredID
+	if want <= 0 && strings.TrimSpace(raw) != "" {
+		if id, err := idcodec.ParseFlexibleID(raw); err == nil {
+			want = id
 		}
 	}
-	return false
-}
-
-func selectAsset(versions []catalog.MediaVersion, rawMediaSourceID string) (catalog.MediaAsset, bool) {
-	var wantID int64
-	if strings.TrimSpace(rawMediaSourceID) != "" {
-		if id, err := idcodec.ParseFlexibleID(rawMediaSourceID); err == nil {
-			wantID = id
+	var selected catalog.DeliveryAsset
+	found := false
+	err := a.catalog.VisitDeliveryAssets(ctx, access, itemID, func(asset catalog.DeliveryAsset) bool {
+		if want > 0 && want == asset.ID {
+			selected = asset
+			return false
 		}
-	}
-	var fallback catalog.MediaAsset
-	var hasFallback bool
-	for _, v := range versions {
-		for _, asset := range v.Assets {
-			if wantID > 0 && asset.ID == wantID {
-				return asset, true
-			}
-			if !hasFallback || v.IsDefault {
-				fallback = asset
-				hasFallback = true
-			}
+		if requiredID <= 0 && (!found || asset.IsDefault) {
+			selected, found = asset, true
 		}
-	}
-	return fallback, hasFallback
-}
-
-func selectAssetID(versions []catalog.MediaVersion, rawMediaSourceID string) int64 {
-	asset, ok := selectAsset(versions, rawMediaSourceID)
-	if !ok {
-		return 0
-	}
-	return asset.ID
+		return true
+	})
+	return selected, err
 }
 
 func writeMediaPlaneError(w http.ResponseWriter, err error) {

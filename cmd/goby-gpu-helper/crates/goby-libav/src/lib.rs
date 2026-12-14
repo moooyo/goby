@@ -626,6 +626,18 @@ impl AvFormatInput {
         in_file: Option<File>,
         cancel: &Arc<CancelState>,
     ) -> Result<Self, JobResult> {
+        let mut input = Self::open_headers(job, in_file, cancel)?;
+        input.find_stream_info()?;
+        Ok(input)
+    }
+
+    /// Only for consumers which can validate all required parameters from
+    /// demuxer headers. Fall back to find_stream_info on the same input.
+    pub fn open_headers(
+        job: &JobStartPayload,
+        in_file: Option<File>,
+        cancel: &Arc<CancelState>,
+    ) -> Result<Self, JobResult> {
         let mut fmt = unsafe { ffi::avformat_alloc_context() };
         if fmt.is_null() {
             return Err(JobResult::error(
@@ -788,17 +800,19 @@ impl AvFormatInput {
             ));
         }
 
-        let input = Self {
+        Ok(Self {
             fmt,
             pb: pb_guard,
             _read_opaque: read_opaque,
             _cancel: Arc::clone(cancel),
             seekable,
-        };
+        })
+    }
 
-        let probe_err = unsafe { ffi::avformat_find_stream_info(input.fmt, ptr::null_mut()) };
+    pub fn find_stream_info(&mut self) -> Result<(), JobResult> {
+        let probe_err = unsafe { ffi::avformat_find_stream_info(self.fmt, ptr::null_mut()) };
         if probe_err < 0 {
-            if cancel.is_canceled_or_shutdown() {
+            if self._cancel.is_canceled_or_shutdown() {
                 return Err(JobResult::canceled(0));
             }
             return Err(JobResult::error(
@@ -811,7 +825,7 @@ impl AvFormatInput {
             ));
         }
 
-        Ok(input)
+        Ok(())
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut ffi::AVFormatContext {

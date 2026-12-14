@@ -191,6 +191,18 @@ func (r *HelperPoolRunner) BatchSize() int {
 	return DefaultRemoteBatchSegments
 }
 
+// End isolated software jumps at the encoder, rather than waiting for a
+// fragment of the next GOP just to identify the end of the current one.
+// Preserve shorter part windows and leave audio schedules and hardware alone.
+func boundSoftwareJump(p *helperwire.JobStartPayload, seek bool, batch int) {
+	if !seek || batch != 1 || p.Mode != ModeWindowCMAF || p.AudioStreamIndex >= 0 || p.EncodeBackend != ffmpeg.BackendSoftware || p.GridDurationMS <= 0 {
+		return
+	}
+	if p.DurationMS <= 0 || p.DurationMS > p.GridDurationMS {
+		p.DurationMS = p.GridDurationMS
+	}
+}
+
 func (r *HelperPoolRunner) poolForMode(mode string) *gpupool.Pool {
 	exec := r.executor()
 	return exec.PoolForMode(mode)
@@ -348,6 +360,7 @@ func (r *HelperPoolRunner) RunStreamFrames(ctx context.Context, rawReq SegmentRe
 		maxSegs = req.MaxBatchSegments
 	}
 	setActiveBatchSize(ctx, maxSegs)
+	boundSoftwareJump(&basePayload, req.SeekByTime, maxSegs)
 
 	execErr := exec.Execute(ctx, HelperExecRequest{
 		Payload:       basePayload,

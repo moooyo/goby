@@ -1001,7 +1001,9 @@ func (s *Scheduler) streamSegment(
 				limit = state.noteJump(time.Now(), req.SegmentIndex)
 				s.intentStates[sess.laneKey] = state
 			}
-			if limit {
+			// Under contention the next viewer's requested segment takes
+			// precedence over speculative work after even a first jump.
+			if limit || s.fgWaiters.Load() > 0 {
 				startReq.MaxBatchSegments = 1
 			} else {
 				startReq.SeekByTime = false // record the normal prefetch window
@@ -1030,6 +1032,7 @@ func (s *Scheduler) streamSegment(
 		}
 		streamParent := reqid.WithContext(s.baseCtx, reqid.FromContext(ctx))
 		st := newActiveStream(streamParent, sess.id, sKey, startReq.SegmentIndex)
+		st.jumpStart = req.SeekByTime
 		if b := s.effectiveBatchSize(startReq); b > 0 {
 			st.batchSize.Store(int32(b))
 		}

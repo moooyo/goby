@@ -535,6 +535,9 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 
 		curBatch = int(st.batchSize.Load())
 		if curBatch > 0 {
+			if st.jumpStart && segIdx+1 < st.startSeg+curBatch && s.fgWaiters.Load() > 0 && s.yieldJumpLookahead(st, segIdx) {
+				return errBatchComplete
+			}
 			if !recordedBatch && req.SessionID > 0 && !req.SeekByTime {
 				recordedBatch = true
 				s.mu.Lock()
@@ -604,6 +607,24 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 		return nil
 	}
 	return runErr
+}
+
+// A viewer may queue while the first segment of a jump is being encoded.
+// Shrink coverage atomically with subscriber admission. Never cut off a
+// requested segment, even if the requester joined from a different session.
+func (s *Scheduler) yieldJumpLookahead(st *activeStream, segIdx int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fgWaiters.Load() == 0 {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.hasUnemittedSubscriberLocked() {
+		return false
+	}
+	st.batchSize.Store(int32(segIdx - st.startSeg + 1))
+	return true
 }
 
 func (s *Scheduler) finishStream(st *activeStream, runErr error) {

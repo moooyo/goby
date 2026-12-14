@@ -32,6 +32,11 @@ func (r *costRunner) RunStreamFrames(ctx context.Context, req compute.SegmentReq
 			}
 			r.bytes.Add(int64(len(p)))
 			if final {
+				// All requested fixture windows are full grid segments. A
+				// shortened job must not return only a valid leading fragment.
+				if h.Type != mediaframe.TypeSegDone || h.DurationUS < 3_900_000 || h.DurationUS > 4_100_000 {
+					return fmt.Errorf("segment %d: unexpected terminal frame %d, duration %d us", i, h.Type, h.DurationUS)
+				}
 				r.segments.Add(1)
 			}
 		}
@@ -45,13 +50,17 @@ func TestSoftwareJumpOutputCost(t *testing.T) {
 	if path == "" || helper == "" {
 		t.Skip("requires disposable local cost fixture and Rust helper")
 	}
+	slots := 4
+	if os.Getenv("GOBY_COST_SATURATED") == "1" {
+		slots = 2
+	}
 	for _, tc := range []struct{ seek, resume bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
 		seek, resume := tc.seek, tc.resume
 		t.Run(fmt.Sprintf("time_addressed_%t_resume_%t", seek, resume), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 			defer cancel()
 			hw := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
-			pool := gpupool.New(gpupool.Config{HelperBin: helper, Lane: helperwire.LaneInteractive, PoolSize: 4, MaxJobsPerHelper: 256, Hardware: hw})
+			pool := gpupool.New(gpupool.Config{HelperBin: helper, Lane: helperwire.LaneInteractive, PoolSize: slots, MaxJobsPerHelper: 256, Hardware: hw})
 			if err := pool.Start(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -62,7 +71,7 @@ func TestSoftwareJumpOutputCost(t *testing.T) {
 			}
 			defer cache.Close()
 			runner := &costRunner{HelperPoolRunner: &compute.HelperPoolRunner{Pool: pool, Hardware: hw}}
-			sched, err := compute.NewScheduler(runner, cache, compute.SchedulerConfig{MaxPoolSlots: 4, QueueTimeout: 15 * time.Second})
+			sched, err := compute.NewScheduler(runner, cache, compute.SchedulerConfig{MaxPoolSlots: slots, QueueTimeout: 15 * time.Second})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -116,7 +125,7 @@ func TestSoftwareJumpOutputCost(t *testing.T) {
 			if waste < 0 || runner.segments.Load() < 32 {
 				t.Fatal("inconsistent output counters")
 			}
-			t.Logf("COST seek=%t resume=%t foreground=24 sequential=8 elapsed_ms=%d emitted_segments=%d emitted_bytes=%d requested_bytes=%d unconsumed_bytes=%d foreground_p95_ms=%.2f bystander_p95_ms=%.2f", seek, resume, time.Since(start).Milliseconds(), runner.segments.Load(), runner.bytes.Load(), consumed.Load(), waste, others.p95, bystander.p95)
+			t.Logf("COST slots=%d seek=%t resume=%t foreground=24 sequential=8 elapsed_ms=%d emitted_segments=%d emitted_bytes=%d requested_bytes=%d unconsumed_bytes=%d foreground_p95_ms=%.2f bystander_p95_ms=%.2f", slots, seek, resume, time.Since(start).Milliseconds(), runner.segments.Load(), runner.bytes.Load(), consumed.Load(), waste, others.p95, bystander.p95)
 		})
 	}
 }

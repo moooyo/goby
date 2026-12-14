@@ -175,25 +175,52 @@ func (s *Service) Search(ctx context.Context, access UserAccess, query string, k
 // stream, remux/subtitle delivery) use this to stay strictly zero-DB-RTT on
 // DetailCache hits.
 func (s *Service) GetDetailStatic(ctx context.Context, access UserAccess, itemID int64) (*ItemDetail, error) {
+	return s.authorizedDetail(ctx, access, itemID, true)
+}
+
+// DeliveryAsset is an immutable projection without streams, attachments or user state.
+type DeliveryAsset struct {
+	ID                 int64
+	RelPath, Container string
+	IsDefault          bool
+}
+
+// VisitDeliveryAssets checks the same policy as GetDetailStatic but exposes
+// only scalar values. A repeated Range needs no copy of the media tree.
+func (s *Service) VisitDeliveryAssets(ctx context.Context, access UserAccess, itemID int64, visit func(DeliveryAsset) bool) error {
+	detail, err := s.authorizedDetail(ctx, access, itemID, false)
+	if err != nil {
+		return err
+	}
+	for i := range detail.Versions {
+		version := &detail.Versions[i]
+		for j := range version.Assets {
+			asset := &version.Assets[j]
+			if !visit(DeliveryAsset{ID: asset.ID, RelPath: asset.RelPath, Container: asset.Container, IsDefault: version.IsDefault}) {
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) authorizedDetail(ctx context.Context, access UserAccess, itemID int64, cloneHit bool) (*ItemDetail, error) {
 	if s.repo == nil {
 		return nil, ErrNotFound
 	}
-	var detail *ItemDetail
-	if s.detailCache != nil {
-		if cached, ok := s.detailCache.Get(itemID); ok {
-			detail = cached
-		}
-	}
-	if detail == nil {
-		loaded, err := s.loadDetailSingleflight(ctx, itemID)
+	detail, hit := s.detailCache.snapshot(itemID)
+	if !hit {
+		var err error
+		detail, err = s.loadDetailSingleflight(ctx, itemID)
 		if err != nil {
 			return nil, err
 		}
-		detail = loaded
 	}
-
 	if !access.AllowsItem(&detail.ItemSummary) || !access.AllowsTags(detail.Tags) {
 		return nil, ErrForbidden
+	}
+	if hit && cloneHit {
+		return cloneItemDetail(detail), nil
 	}
 	return detail, nil
 }

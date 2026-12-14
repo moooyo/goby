@@ -67,6 +67,7 @@ type activeStream struct {
 	sessionID int64
 	streamKey streamIdentity
 	startSeg  int
+	jumpStart bool // immutable after registration; only yield speculative work
 
 	ctx    context.Context
 	cancel context.CancelFunc

@@ -172,7 +172,7 @@ impl ThumbnailPipeline {
         let mut graph = AvFilterGraph::alloc()
             .ok_or_else(|| JobResult::error("oom", false, "failed to allocate AVFilterGraph"))?;
         unsafe {
-            (*graph.as_mut_ptr()).nb_threads = 2;
+            (*graph.as_mut_ptr()).nb_threads = 1;
         }
 
         let buf_name = to_cstring("buffer").unwrap();
@@ -620,7 +620,9 @@ pub fn run_build_bif(
         let ctx = vdec_ctx.as_mut_ptr();
         // Ultra-fast keyframe-only decode for trickplay thumbnails.
         (*ctx).skip_frame = ffi::AVDISCARD_NONKEY;
-        (*ctx).thread_count = 2;
+        // Frame threading otherwise decodes ahead into the next GOP to
+        // release one thumbnail, only to discard it on the following seek.
+        (*ctx).thread_count = if ifmt.is_seekable() { 1 } else { 2 };
     }
 
     let open_err = unsafe { ffi::avcodec_open2(vdec_ctx.as_mut_ptr(), vdec, ptr::null_mut()) };

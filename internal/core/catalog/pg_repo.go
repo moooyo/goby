@@ -325,42 +325,39 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 		ORDER BY ia.target_version_id ASC, ia.seg_part_index ASC, ma.id ASC
 	`
 
+	// A freshly scanned library may not have planner statistics yet. Resolve
+	// one item's versions first, then probe the version/asset indexes for just
+	// those rows. OFFSET 0 keeps the correlated lookups from being flattened
+	// into repeated full-table scans. Bulk queries keep their normal joins.
+	const pointAssetIDs = `
+		FROM (
+			SELECT DISTINCT src.asset_id
+			FROM media_versions mv
+			CROSS JOIN LATERAL (
+				SELECT id AS asset_id FROM media_assets WHERE version_id = mv.id
+				UNION ALL
+				SELECT asset_id FROM playable_segments WHERE version_id = mv.id
+				OFFSET 0
+			) src
+			WHERE mv.item_id = $1
+		) ids
+		CROSS JOIN LATERAL `
+	const bulkAssetIDs = ` IN (
+		SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = ANY($1::bigint[])
+		UNION
+		SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = ANY($1::bigint[])
+	)`
 	const streamsQ = `
 		SELECT
 			ms.asset_id, ms.stream_index, ms.kind, ms.codec, ms.profile, ms.bit_depth, ms.chroma,
 			ms.width, ms.height, ms.color_space, ms.color_transfer, ms.dv_profile, ms.is_interlaced,
 			ms.channels, ms.channel_layout, ms.sample_rate, ms.language, ms.title,
-			ms.is_default, ms.is_forced, ms.is_external, ms.blob_key
-		FROM media_streams ms
-		WHERE ms.asset_id IN (
-			SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = ANY($1::bigint[])
-			UNION
-			SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = ANY($1::bigint[])
-		)
-		ORDER BY ms.asset_id ASC, ms.stream_index ASC
-	`
-
-	const attachmentsQ = `
-		SELECT att.asset_id, att.filename, att.mime_type, att.blob_key
-		FROM media_attachments att
-		WHERE att.asset_id IN (
-			SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = ANY($1::bigint[])
-			UNION
-			SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = ANY($1::bigint[])
-		)
-		ORDER BY att.asset_id ASC, att.filename ASC
-	`
-
-	const markersQ = `
-		SELECT mm.asset_id, mm.kind, mm.start_ms, mm.end_ms, mm.title, mm.source
-		FROM media_markers mm
-		WHERE mm.asset_id IN (
-			SELECT ma.id FROM media_assets ma JOIN media_versions mv ON mv.id = ma.version_id WHERE mv.item_id = ANY($1::bigint[])
-			UNION
-			SELECT ps.asset_id FROM playable_segments ps JOIN media_versions mv ON mv.id = ps.version_id WHERE mv.item_id = ANY($1::bigint[])
-		)
-		ORDER BY mm.start_ms ASC, mm.kind ASC
-	`
+			ms.is_default, ms.is_forced, ms.is_external, ms.blob_key`
+	const streamsOrder = ` ORDER BY ms.asset_id, ms.stream_index`
+	const attachmentsQ = `SELECT att.asset_id, att.filename, att.mime_type, att.blob_key`
+	const attachmentsOrder = ` ORDER BY att.asset_id, att.filename`
+	const markersQ = `SELECT mm.asset_id, mm.kind, mm.start_ms, mm.end_ms, mm.title, mm.source`
+	const markersOrder = ` ORDER BY mm.start_ms, mm.kind`
 
 	const entitiesQ = `
 		SELECT
@@ -376,9 +373,15 @@ func (r *PGRepository) GetItemDetails(ctx context.Context, itemIDs []int64) (map
 	batch.Queue(versionsQ, uniqueIDs)
 	batch.Queue(segmentsQ, uniqueIDs)
 	batch.Queue(assetsQ, uniqueIDs)
-	batch.Queue(streamsQ, uniqueIDs)
-	batch.Queue(attachmentsQ, uniqueIDs)
-	batch.Queue(markersQ, uniqueIDs)
+	if len(uniqueIDs) == 1 {
+		batch.Queue(streamsQ+pointAssetIDs+`(SELECT * FROM media_streams WHERE asset_id = ids.asset_id OFFSET 0) ms`+streamsOrder, uniqueIDs[0])
+		batch.Queue(attachmentsQ+pointAssetIDs+`(SELECT * FROM media_attachments WHERE asset_id = ids.asset_id OFFSET 0) att`+attachmentsOrder, uniqueIDs[0])
+		batch.Queue(markersQ+pointAssetIDs+`(SELECT * FROM media_markers WHERE asset_id = ids.asset_id OFFSET 0) mm`+markersOrder, uniqueIDs[0])
+	} else {
+		batch.Queue(streamsQ+` FROM media_streams ms WHERE ms.asset_id`+bulkAssetIDs+streamsOrder, uniqueIDs)
+		batch.Queue(attachmentsQ+` FROM media_attachments att WHERE att.asset_id`+bulkAssetIDs+attachmentsOrder, uniqueIDs)
+		batch.Queue(markersQ+` FROM media_markers mm WHERE mm.asset_id`+bulkAssetIDs+markersOrder, uniqueIDs)
+	}
 	batch.Queue(entitiesQ, uniqueIDs)
 
 	br := r.pool.SendBatch(ctx, batch)

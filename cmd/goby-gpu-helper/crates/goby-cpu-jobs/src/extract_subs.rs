@@ -527,6 +527,44 @@ fn infer_font_mime(filename: &str) -> &'static str {
     }
 }
 
+// Matroska declares its tracks and font attachments in the header. Text
+// extraction needs no decoded video or audio. Keep full discovery for bitmap
+// tracks, missing codec private data, invalid indices and other containers.
+fn has_text_track_headers(input: &mut AvFormatInput, indices: &[i32]) -> bool {
+    let fmt = unsafe { &*input.as_mut_ptr() };
+    if fmt.iformat.is_null() || fmt.streams.is_null() || fmt.nb_streams == 0 {
+        return false;
+    }
+    let name = unsafe { (*fmt.iformat).name };
+    if name.is_null() || unsafe { CStr::from_ptr(name) }.to_bytes() != b"matroska,webm" {
+        return false;
+    }
+    indices.iter().all(|&idx| {
+        if idx < 0 || idx as u32 >= fmt.nb_streams {
+            return false;
+        }
+        let Some(stream) = (unsafe { (*fmt.streams.add(idx as usize)).as_ref() }) else {
+            return false;
+        };
+        let Some(par) = (unsafe { stream.codecpar.as_ref() }) else {
+            return false;
+        };
+        if par.codec_type != ffi::AVMEDIA_TYPE_SUBTITLE
+            || stream.time_base.num <= 0
+            || stream.time_base.den <= 0
+        {
+            return false;
+        }
+        match SubFormat::from_codec_id(par.codec_id) {
+            Some(SubFormat::Ass | SubFormat::Ssa) => {
+                par.extradata_size > 0 && !par.extradata.is_null()
+            }
+            Some(SubFormat::Srt | SubFormat::WebVtt) => true,
+            _ => false,
+        }
+    })
+}
+
 /// Extracts requested embedded text subtitle streams and optional font attachments
 /// in a single sequential libavformat pass over `in_file` (or `spec.input_url`),
 /// writing length-prefixed binary records directly to `out_file`.
@@ -554,11 +592,16 @@ pub fn run_extract_subs(
         ..Default::default()
     };
 
-    let mut ifmt = match AvFormatInput::open(&open_job, in_file, cancel) {
+    let mut ifmt = match AvFormatInput::open_headers(&open_job, in_file, cancel) {
         Ok(i) => i,
         Err(res) => return res,
     };
 
+    if !has_text_track_headers(&mut ifmt, &spec.stream_indices) {
+        if let Err(res) = ifmt.find_stream_info() {
+            return res;
+        }
+    }
     let fmt_ptr = ifmt.as_mut_ptr();
     let nb_streams = unsafe { (*fmt_ptr).nb_streams };
     let mut emitted_count: i64 = 0;

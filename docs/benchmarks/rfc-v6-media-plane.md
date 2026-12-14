@@ -2,6 +2,8 @@
 
 This supplements the [control-plane measurements](rfc-v6-control-plane.md). The comparison point is `72875e13`. These are fixed-work samples on a shared Linux amd64 host, not capacity limits, presented-frame times, or certification of any GPU or client. Only disposable local media was used. Each median below is taken separately across three runs unless marked otherwise. Small differences and tails are particularly sensitive to host contention.
 
+For subsequent changes against `e134ee3c`, see the [ingestion, seek contention and direct delivery follow-up](ingestion-seek-direct.md).
+
 ## Media and reproducibility
 
 Use a new directory on a large, sparse-capable local volume. FFmpeg with libx264 and DejaVu Sans are required. Do not copy the sparse fixture with a tool that materializes holes. Run from the repository root, with build outputs separate from fixtures:

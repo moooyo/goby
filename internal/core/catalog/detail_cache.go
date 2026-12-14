@@ -118,6 +118,13 @@ func (c *detailCache) ShardEpoch(itemID int64) uint64 {
 }
 
 func (c *detailCache) Get(itemID int64) (*ItemDetail, bool) {
+	detail, ok := c.snapshot(itemID)
+	return cloneItemDetail(detail), ok
+}
+
+// snapshot never exposes the cached tree outside catalog. The tree stays
+// immutable even after eviction; callers may read it after dropping sh.mu.
+func (c *detailCache) snapshot(itemID int64) (*ItemDetail, bool) {
 	if c == nil || itemID <= 0 {
 		return nil, false
 	}
@@ -139,35 +146,18 @@ func (c *detailCache) Get(itemID int64) (*ItemDetail, bool) {
 	sh.lru.MoveToFront(ent.elem)
 	immutable := ent.detail
 	sh.mu.Unlock()
-	return cloneItemDetail(immutable), true
+	return immutable, true
 }
 
 // GetSummary returns a lightweight copy of the cached ItemSummary without
 // deep-cloning versions, assets, streams, entities, or markers. Used by hot
 // playback progress/heartbeat RBAC checks to avoid PostgreSQL round trips.
 func (c *detailCache) GetSummary(itemID int64) (ItemSummary, bool) {
-	if c == nil || itemID <= 0 {
-		return ItemSummary{}, false
-	}
-	now := c.now()
-	sh := c.shard(itemID)
-	sh.mu.Lock()
-	ent, ok := sh.items[itemID]
+	detail, ok := c.snapshot(itemID)
 	if !ok {
-		sh.mu.Unlock()
 		return ItemSummary{}, false
 	}
-	if c.ttl > 0 && now.Sub(ent.storedAt) >= c.ttl {
-		delete(sh.items, itemID)
-		sh.lru.Remove(ent.elem)
-		c.estBytes.Add(-ent.estBytes)
-		sh.mu.Unlock()
-		return ItemSummary{}, false
-	}
-	sh.lru.MoveToFront(ent.elem)
-	summary := ent.detail.ItemSummary
-	sh.mu.Unlock()
-	return summary, true
+	return detail.ItemSummary, true
 }
 
 func (c *detailCache) Set(detail *ItemDetail) {
