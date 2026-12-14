@@ -122,18 +122,67 @@ Collapse the current 7–8 overlapping cache layers into three clear layers:
 
 ### Delivery paths and server-side rate limiting
 
-- **Two Web Player delivery paths.** First-party playback uses strictly **Direct HTTP File** (native `<video>` Range) or **Unified Track-Independent CMAF/MSE** (video copy or window-encode; audio copy, client WASM, or server encode; client GPU subtitles or burn-in).
+- **Two Web Player delivery paths.** First-party playback uses strictly **Direct HTTP File** (native `<video>` HTTP Range) or **Unified Track-Independent CMAF/MSE** (video copy or window-encode; audio copy, client WASM, or server encode; client GPU subtitles or burn-in).
 - **Thin HLS shell only.** Isolate HLS `.m3u8` generation strictly as a thin formatting layer over the same CMAF segment endpoints for Emby third-party clients and legacy Safari, with zero hidden fallback re-planning inside delivery handlers.
-- **Server-side protection stays strictly on the server.** Enforce per-user concurrent media downloads and optional token-bucket bandwidth limits directly in Go HTTP middleware inside `goby`. Delete `playback_buffering_policy`, its revision/bus sync (`buffering.go`), and ingress asset-affinity requirements.
-- **Client Service Worker Range bridge (optional pure-client optimization).** The `/goby-range-sw.js` 2 MiB parallel Range bridge exists solely to work around external ISP/proxy per-TCP-connection throttling during `<video>` direct play (not to rate-limit users). If remote single-connection throttling is not a real requirement, remove it completely; if kept, keep it strictly client-side with a static server ceiling and zero database/policy synchronization.
+- **Remove the Service Worker Range bridge completely.** Delete `/goby-range-sw.js`, `web/player/src/lib/directRange.ts`, the Player parallel-direct-range setting, and the Admin live buffering-policy controls. Native `<video>` handles direct byte ranges without Service Worker interception or 2 MiB chunk reassembly; ahead buffering for packaged playback stays inside the MSE/MMS CMAF `segmentPump.ts` with zero Service Worker dependency.
+- **Server-side rate limiting lives strictly on the server.** Enforce per-user concurrent media downloads and optional token-bucket bandwidth limits directly in Go HTTP middleware inside `goby`. Delete `playback_buffering_policy`, its revision/bus sync (`internal/core/playstate/buffering.go`), and ingress asset-affinity requirements.
 
-### Worker I/O and simplified compute scheduling
+### Unified `goby-media-worker` design
 
-- **Zero per-job loopback HTTP servers.** Delete `LoopbackRangeProxy` (`internal/core/media/range_proxy.go`). Pass POSIX file paths/FDs locally, presigned URLs directly for S3/WebDAV where permissible, or route through **one** shared internal UDS/loopback range endpoint on `goby`.
+Replace Go `cmd/goby-worker`, Go `internal/kernel/gpupool`, the three Rust helper binaries (`goby-gpu-helper`, `goby-cpu-helper`, `goby-font-helper`), and the dual wire layers (`helperwire` + `workerwire`) with **one Rust binary (`goby-media-worker`)** built from a single Cargo workspace (`cmd/goby-media-worker/`):
+
+```mermaid
+flowchart LR
+    Goby["goby (single Go worker client)"] -->|"HTTP/2 + mediaframe.v1 (local UDS or remote TLS)"| Sup["goby-media-worker serve (crash-safe Rust supervisor)"]
+    Sup -->|"internal pipe"| GPU["exec --profile gpu (PersistentHwState: window_cmaf, audio_cmaf)"]
+    Sup -->|"internal pipe"| CPU["exec --profile cpu (no GPU init: probe, audio_cmaf, bif, markers, subs, imaging)"]
+    Sup -->|"internal pipe"| Font["exec --profile font (no GPU/libav: subset_font)"]
+```
+
+#### Single binary, three isolated child profiles
+
+The `goby-media-worker` executable runs in two modes via self-exec (`std::env::current_exe()`):
+
+- **`goby-media-worker serve`**: Runs the HTTP/2 server, hardware capability probe, warm child pool, slot accounting, and (in remote mode) periodic 5-second memory heartbeats to `goby`. The supervisor process **never** initializes Vulkan/VAAPI/NVENC/QSV drivers or runs `libav` decoding/encoding in-process, keeping it tiny (~10 MiB RSS) and immune to native media crashes.
+- **`goby-media-worker exec --profile <gpu|cpu|font>`**: Isolated child subprocesses managed exclusively by the Rust supervisor:
+  - `gpu`: Holds `PersistentHwState` (`goby-video`, `goby-placebo`, `goby-audio`), serves `window_cmaf` and `audio_cmaf`, keeps a bounded warm pool (default `min_warm=1`), reaps idle children, and recycles after `max_jobs` (e.g., 256) to bound driver memory leaks.
+  - `cpu`: Skips GPU initialization completely (zero VRAM footprint), holds `AudioSessionCache` (`goby-audio`, `goby-cpu-jobs`, `goby-libav`), and serves `probe`, `audio_cmaf`, `bif`, `detect_markers`, `extract_subs`, `imaging`, and exotic container demux.
+  - `font`: Skips both GPU and `libav` initialization (`goby-font-subset`) and serves `subset_font`.
+
+A segfault or driver hang inside any child kills only that child; the supervisor emits a structured `mediaframe.v1` `ERROR` frame (or HTTP error), respawns with bounded backoff, and leaves `goby` and other active jobs unaffected.
+
+#### Unified HTTP/2 + `mediaframe.v1` contract
+
+Local (`--listen unix:///run/goby/worker.sock`, `0600` socket permissions) and remote (`--listen https://0.0.0.0:9443` with TLS + static Bearer token or mTLS) expose the exact same four endpoints, eliminating HMAC nonce-replay shards, clock-skew checks, and key-epoch rotation headers:
+
+| Endpoint | Purpose | Transport |
+| --- | --- | --- |
+| `GET /v1/capabilities` | Hardware codec matrix, total/free slots per profile, draining state | JSON |
+| `POST /v1/stream` | `window_cmaf` / `audio_cmaf` streaming encode | JSON `X-Goby-Spec` + optional `demux_stream`/subtitle body → `application/vnd.goby.mediaframe.v1` stream |
+| `POST /v1/jobs/{kind}` | Bounded one-shot jobs (`probe`, `bif`, `detect_markers`, `extract_subs`, `imaging`, `subset_font`) | JSON spec (or inline bytes) → JSON metadata or binary output |
+| `POST /v1/drain`, `GET /healthz` | Withdraw new capacity while active jobs finish; liveness | JSON / HTTP status |
+
+**Fast cancellation:** When `goby` cancels an HTTP/2 `POST /v1/stream` request (stale seek with zero remaining subscribers), the supervisor flips the child's `CancelState` immediately and sends `SIGKILL` if the child does not exit or abort within 250ms, reclaiming the encode slot promptly.
+
+#### Source media access without `LoopbackRangeProxy`
+
+Delete `internal/core/media/range_proxy.go` (`LoopbackRangeProxy`, which currently spawns an ephemeral `127.0.0.1:0` HTTP server per helper job):
+
+- **Local POSIX:** Pass the read-only file path directly to the local worker (zero-copy via OS page cache).
+- **S3 / WebDAV:** Pass a short-lived **Presigned URL** (for S3) directly in the job spec so `goby-media-worker` reads source ranges without Go-in-the-middle byte copying.
+- **Fallback (remote worker reading POSIX on `goby`, or private WebDAV credentials):** Serve through **one** shared internal range route on `goby` (`GET /internal/range/{signed_token}`) backed by `block_cache` / `ServeContent`, or push bounded windows as the `POST /v1/stream` `demux_stream` request body.
+
+#### Consolidation deletion inventory (~14,000 LOC removed)
+
+- **Go removed (~6,950 LOC):** `cmd/goby-worker/`, `internal/kernel/gpupool/`, `internal/kernel/helperwire/`, `internal/kernel/workerwire/`, `internal/mediaplane/compute/adapter.go`, `internal/core/media/range_proxy.go`, and `internal/kernel/ffmpeg/` (replaced by one thin ~300-LOC `internal/kernel/workerclient` package holding the HTTP/2 client and request/capability DTOs).
+- **Rust removed (~7,360 LOC):** `crates/goby-index/` (6,840 LOC), `bins/goby-gpu-helper/`, `bins/goby-cpu-helper/`, `bins/goby-font-helper/` (523 LOC), and the external Go-facing portions of `crates/goby-helper-wire/` (shrunk to a minimal internal supervisor↔child pipe protocol).
+
+### Simplified compute scheduling
+
 - **Two-rule compute scheduler.** Replace the multi-class credit, burst-rescue, and cost-estimation heuristics in `internal/core/compute/slot_pool.go` with:
   1. **Strict two-tier priority:** `immediate playhead demand` ordered by Earliest Deadline First (EDF), strictly ahead of speculative `prefetch`.
-  2. **Small work units + immediate cancellation:** Force single-segment batches (e.g., 2s GOP/segments) whenever slots are contested, and immediately interrupt/cancel an in-flight worker job when a seek obsoletes it and zero other subscribers remain.
-- **In-memory worker registry.** Delete the `compute_workers` PG table; remote `goby-media-worker` instances register via lightweight heartbeats held in `goby` memory.
+  2. **Small work units + immediate cancellation:** Force single-segment batches (e.g., 2s GOP/segments) whenever slots are contested, and immediately cancel the HTTP/2 `POST /v1/stream` call when a seek obsoletes it and zero other subscribers remain.
+- **In-memory worker registry.** Delete the `compute_workers` PG table; remote `goby-media-worker` instances register via 5-second heartbeats held strictly in `goby` memory.
 
 ## Library ingest, catalog maintenance, and testing
 
@@ -160,7 +209,7 @@ Collapse the current 7–8 overlapping cache layers into three clear layers:
 
 Each phase preserves a passing build and working server on `main`:
 
-1. **Phase 1 — Control-plane & schema pruning:** Remove 6 node roles (`roles.go`), `cluster_events`/`internal/platform/bus`, `revocations`, `goby_security_key_rings`/`keyring_manager`, `auth_state_txid` MVCC reconciliation, `playback_buffering_policy`, `wshub` (replace with SSE), and `compute_workers`.
+1. **Phase 1 — Control-plane, SW bridge & schema pruning:** Remove 6 node roles (`roles.go`), `cluster_events`/`internal/platform/bus`, `revocations`, `goby_security_key_rings`/`keyring_manager`, `auth_state_txid` MVCC reconciliation, `playback_buffering_policy`, `/goby-range-sw.js` and `web/player/src/lib/directRange.ts` (replacing with server-side Go middleware limits), `wshub` (replace with SSE), and `compute_workers`.
 2. **Phase 2 — Playstate & search simplification:** Move active leases to memory, fold stop idempotency into `user_item_state`, enable 10–30s batched progress flushes, and switch `goby-search` from `search_outbox` to in-process queue + `search_updated_at` sweep.
 3. **Phase 3 — Storage, cache & backup teardown:** Split derivatives into local NVMe cache dirs, move small custom blobs out of CAS, remove `internal/platform/blob` GC, `internal/platform/backup`, `dataset_generation`, S3 segment tier, worker `window_cache`, and 4-level `detail_cache` (move route facts into signed media URLs).
 4. **Phase 4 — Unified media executor & pure-Go indexing:** Delete Rust `crates/goby-index` and `index_codec` (pure-Go on-demand MP4/MKV indexing); consolidate `cmd/goby-worker` + 3 Rust helpers + `internal/kernel/gpupool` into single Rust `goby-media-worker` speaking `mediaframe.v1`; delete `LoopbackRangeProxy`; simplify `slot_pool.go` to EDF + immediate stale-seek cancellation.
