@@ -1,0 +1,349 @@
+/* Video Player */
+.player-shell {
+  position: relative;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background: #000;
+  color: var(--ink);
+  user-select: none;
+}
+
+.player-shell--idle {
+  cursor: none;
+}
+
+.player-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: max(14px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) 28px max(20px, env(safe-area-inset-left));
+  background: linear-gradient(
+    180deg,
+    rgba(8, 8, 10, 0.9) 0%,
+    rgba(8, 8, 10, 0.54) 65%,
+    rgba(8, 8, 10, 0) 100%
+  );
+  transition: opacity 0.24s ease, transform 0.24s ease;
+}
+
+.player-shell--idle .player-topbar {
+  opacity: 0;
+  transform: translateY(-10px);
+}
+
+.player-topbar:hover,
+.player-topbar:focus-within {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.player-topbar__left,
+.player-topbar__right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.player-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.player-title strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tier-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 11px;
+  background: var(--acc-soft);
+  color: var(--acc);
+  white-space: nowrap;
+}
+
+.tier-pill--muted {
+  background: var(--s2);
+  color: var(--ink2);
+  border: 1px solid var(--line);
+}
+
+.player-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  background: #000;
+  overflow: hidden;
+}
+
+.player-video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+
+.player-video--cover {
+  object-fit: cover;
+}
+
+.player-video--fill {
+  object-fit: fill;
+}
+
+.tier-pill--interactive {
+  cursor: pointer;
+}
+
+.player-controls {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  padding: 28px max(20px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  background: linear-gradient(
+    0deg,
+    rgba(8, 8, 10, 0.94) 0%,
+    rgba(8, 8, 10, 0.68) 68%,
+    rgba(8, 8, 10, 0) 100%
+  );
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: opacity 0.24s ease, transform 0.24s ease;
+}
+
+.player-shell--idle .player-controls {
+  opacity: 0;
+  transform: translateY(10px);
+}
+
+.player-controls:hover,
+.player-controls:focus-within {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+@media (hover: none) {
+  .player-shell--idle .player-topbar,
+  .player-shell--idle .player-controls {
+    pointer-events: none;
+  }
+}
+
+.player-scrubber {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.player-scrubber__track {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  touch-action: none;
+}
+
+.player-scrubber__buffered {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: 50%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  transform: translateY(-50%);
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.player-scrubber__buffered-fill {
+  height: 100%;
+  background: rgba(255, 255, 255, 0.34);
+  transition: width 0.25s linear;
+}
+
+.player-scrubber__hover-line {
+  position: absolute;
+  top: 50%;
+  width: 2px;
+  height: 14px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.85);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.player-time--toggle {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  text-align: right;
+}
+
+.player-time--toggle:hover {
+  color: var(--ink);
+}
+
+.player-scrubber__track input[type='range'] {
+  width: 100%;
+  accent-color: var(--acc);
+  position: relative;
+  z-index: 2;
+}
+
+.player-scrubber__ticks {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: 50%;
+  height: 12px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.player-scrubber__tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.72);
+  transform: translateX(-50%);
+}
+
+.scrub-preview {
+  position: absolute;
+  bottom: calc(100% + 12px);
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 10px;
+  background: rgba(17, 17, 19, 0.94);
+  border: 1px solid var(--line2);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.6);
+  white-space: nowrap;
+}
+
+.scrub-preview__img {
+  display: block;
+  width: 168px;
+  max-height: 112px;
+  object-fit: cover;
+  border-radius: 6px;
+  background: #000;
+}
+
+.scrub-preview__meta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  max-width: 180px;
+}
+
+.scrub-preview__time {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink);
+}
+
+.scrub-preview__chapter {
+  font-size: 11px;
+  color: var(--ink2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 172px;
+}
+
+.player-time {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink2);
+  min-width: 54px;
+}
+
+.player-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.player-bar__group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.player-bar__secondary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.player-mobile-sheet-btn {
+  display: none;
+}
+
+.volume-slider {
+  width: 88px;
+  accent-color: var(--acc);
+}
+
+.track-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  height: 40px;
+  border-radius: 10px;
+  background: rgba(24, 24, 28, 0.88);
+  border: 1px solid var(--line2);
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.track-picker select {
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  outline: none;
+  max-width: 210px;
+  cursor: pointer;
+}
+
+.track-picker select option {
+  background: #17171a;
+  color: var(--ink);
+}

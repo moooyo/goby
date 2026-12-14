@@ -1,0 +1,695 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type {
+  JassubConstructorOptions,
+  JassubInstanceLike,
+  JassubRuntimeBundle,
+} from '../ass/jassubRuntime.ts';
+import type { LocalSubtitleTrack } from '../localSubtitle.ts';
+import type { PgsCanvasRendererOptions, SubtitleVideoFitMode } from '../pgs/renderer.ts';
+import type { VobSubCanvasRendererOptions } from '../vobsub/renderer.ts';
+import {
+  AssSubtitleAdapter,
+  PgsSubtitleAdapter,
+  VobSubSubtitleAdapter,
+  VttSubtitleAdapter,
+  createSubtitleAdapter,
+  isTransientSubtitleFetchError,
+  resolveSubtitleSource,
+  type PgsRendererLike,
+  type SubtitleAdapterMountContext,
+  type SubtitleSessionLike,
+  type VobSubRendererLike,
+} from './index.ts';
+
+function flushMicrotasks(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function makeFakeHost(): {
+  host: HTMLDivElement;
+  replaceChildrenCalls: number;
+} {
+  const state = { replaceChildrenCalls: 0 };
+  const host = {
+    replaceChildren() {
+      state.replaceChildrenCalls += 1;
+    },
+  } as unknown as HTMLDivElement;
+  return {
+    host,
+    get replaceChildrenCalls() {
+      return state.replaceChildrenCalls;
+    },
+  };
+}
+
+function makeMountContext(overrides: Partial<SubtitleAdapterMountContext> = {}): {
+  ctx: SubtitleAdapterMountContext;
+  vttUrls: string[];
+  notifications: string[];
+  fallbacks: number;
+  hostTracker: ReturnType<typeof makeFakeHost>;
+} {
+  const vttUrls: string[] = [];
+  const notifications: string[] = [];
+  let fallbacks = 0;
+  const hostTracker = makeFakeHost();
+
+  const ctx: SubtitleAdapterMountContext = {
+    video: { textTracks: [] } as unknown as HTMLVideoElement,
+    assHost: hostTracker.host,
+    bitmapCanvas: {} as unknown as HTMLCanvasElement,
+    offsetMs: 0,
+    bottomOffset: 0,
+    videoFit: 'contain',
+    onVttBlobUrlChange: (url) => vttUrls.push(url),
+    onNotify: (msg) => notifications.push(msg),
+    onFallbackRenegotiate: () => {
+      fallbacks += 1;
+    },
+    ...overrides,
+  };
+
+  return {
+    ctx,
+    vttUrls,
+    notifications,
+    get fallbacks() {
+      return fallbacks;
+    },
+    hostTracker,
+  };
+}
+
+const dummyJassubRuntime = async (): Promise<JassubRuntimeBundle> => ({
+  createInstance: () => {
+    throw new Error('not expected to instantiate');
+  },
+  assets: {
+    workerUrl: '/worker.js',
+    wasmUrl: '/jassub.wasm',
+    modernWasmUrl: '/jassub-modern.wasm',
+    wasmWorkerUrl: '/jassub-worker.js',
+    modernWasmWorkerUrl: '/jassub-modern-worker.js',
+    defaultFontUrl: '/default.woff2',
+  },
+});
+
+const identityUrl = (raw: string) => (raw.startsWith('/') ? `https://media.local${raw}` : raw);
+
+test('isTransientSubtitleFetchError classifies network errors, 429, and 5xx as transient', () => {
+  assert.equal(isTransientSubtitleFetchError(new TypeError('Failed to fetch')), true);
+  assert.equal(isTransientSubtitleFetchError(new Error('HTTP 429 Too Many Requests')), true);
+  assert.equal(isTransientSubtitleFetchError(new Error('HTTP 502 Bad Gateway')), true);
+  assert.equal(isTransientSubtitleFetchError(new Error('HTTP 503')), true);
+  assert.equal(isTransientSubtitleFetchError(new Error('HTTP 404 Not Found')), false);
+  assert.equal(isTransientSubtitleFetchError(new Error('WASM OOM')), false);
+  assert.equal(isTransientSubtitleFetchError('string error'), false);
+});
+
+test('resolveSubtitleSource selects local VTT, ASS (with session fonts), and PGS tracks', () => {
+  const session: SubtitleSessionLike = {
+    subtitle_tracks: [],
+    font_urls: ['/fonts/a.woff2', '/fonts/b.ttf'],
+  };
+
+  const localVtt: LocalSubtitleTrack = {
+    id: 'local:1',
+    filename: 'en.srt',
+    label: 'en',
+    codec: 'vtt',
+    content: 'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n',
+  };
+  assert.deepEqual(
+    resolveSubtitleSource({
+      session,
+      selectedSubIdx: -1,
+      localSubtitle: localVtt,
+      resolveMediaUrl: identityUrl,
+    }),
+    { kind: 'vtt', origin: 'local', rawVtt: localVtt.content },
+  );
+
+  const localAss: LocalSubtitleTrack = {
+    id: 'local:2',
+    filename: 'jp.ass',
+    label: 'jp',
+    codec: 'ass',
+    content: '[Script Info]\nTitle: Test\n',
+  };
+  assert.deepEqual(
+    resolveSubtitleSource({
+      session,
+      selectedSubIdx: -1,
+      localSubtitle: localAss,
+      resolveMediaUrl: identityUrl,
+    }),
+    {
+      kind: 'ass',
+      origin: 'local',
+      content: localAss.content,
+      fontUrls: ['https://media.local/fonts/a.woff2', 'https://media.local/fonts/b.ttf'],
+    },
+  );
+
+  const localPgs: LocalSubtitleTrack = {
+    id: 'local:3',
+    filename: 'bd.sup',
+    label: 'bd',
+    codec: 'pgs',
+    content: '',
+    objectUrl: 'blob:local-pgs-1',
+  };
+  assert.deepEqual(
+    resolveSubtitleSource({
+      session,
+      selectedSubIdx: -1,
+      localSubtitle: localPgs,
+      resolveMediaUrl: identityUrl,
+    }),
+    { kind: 'pgs', origin: 'local', url: 'blob:local-pgs-1' },
+  );
+
+  // Missing objectUrl for local PGS resolves cleanly to null.
+  assert.equal(
+    resolveSubtitleSource({
+      session,
+      selectedSubIdx: -1,
+      localSubtitle: { ...localPgs, objectUrl: undefined },
+      resolveMediaUrl: identityUrl,
+    }),
+    null,
+  );
+});
+
+test('resolveSubtitleSource selects server tracks, respects burn_in, capabilities, and font fallback', () => {
+  const session: SubtitleSessionLike = {
+    subtitle_delivery: 'client',
+    font_urls: ['/fonts/session.woff2'],
+    subtitle_tracks: [
+      { index: 0, codec: 'webvtt', url: '/subs/0.vtt' },
+      { index: 1, codec: 'ass', url: '/subs/1.ass', font_urls: ['/fonts/track.woff2'] },
+      { index: 2, codec: 'ssa', url: '/subs/2.ssa' },
+      { index: 3, codec: 'hdmv_pgs_subtitle', url: '/subs/3.sup', manifest_url: '/subs/3/manifest.json' },
+      { index: 4, codec: 'dvd_subtitle', url: '/subs/4.gvob' },
+      { index: 5, codec: 'unknown_codec', url: '/subs/5.bin' },
+    ],
+  };
+
+  assert.deepEqual(
+    resolveSubtitleSource({
+      session,
+      selectedSubIdx: 0,
+      localSubtitle: null,
+      resolveMediaUrl: identityUrl,
+    }),
+    { kind: 'vtt', origin: 'server', url: 'https://media.local/subs/0.vtt' },
+  );
+
+  // Track-specific font_urls take priority over session font_urls.
+  assert.deepEqual(
+    resolveSubtitleSource({
+      session,
+      selectedSubIdx: 1,
+      localSubtitle: null,
+      resolveMediaUrl: identityUrl,
+    }),
+    {
+      kind: 'ass',
+      origin: 'server',
+      url: 'https://media.local/subs/1.ass',
+      fontUrls: ['https://media.local/fonts/track.woff2'],
+    },
+  );
+
+  // Track without font_urls falls back to session font_urls.
+  assert.deepEqual(
+    resolveSubtitleSource({
+      session,
+      selectedSubIdx: 2,
+      localSubtitle: null,
+      resolveMediaUrl: identityUrl,
+    }),
+    {
+      kind: 'ass',
+      origin: 'server',
+      url: 'https://media.local/subs/2.ssa',
+      fontUrls: ['https://media.local/fonts/session.woff2'],
+    },
+  );
+
+  // PGS requires capability check.
+  assert.equal(
+    resolveSubtitleSource({
+      session,
+      selectedSubIdx: 3,
+      localSubtitle: null,
+      resolveMediaUrl: identityUrl,
+      canRenderPgs: () => false,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    resolveSubtitleSource({
+      session,
+      selectedSubIdx: 3,
+      localSubtitle: null,
+      resolveMediaUrl: identityUrl,
+      canRenderPgs: () => true,
+    }),
+    {
+      kind: 'pgs',
+      origin: 'server',
+      url: 'https://media.local/subs/3.sup',
+      manifestUrl: 'https://media.local/subs/3/manifest.json',
+    },
+  );
+
+  // VobSub requires capability check.
+  assert.equal(
+    resolveSubtitleSource({
+      session,
+      selectedSubIdx: 4,
+      localSubtitle: null,
+      resolveMediaUrl: identityUrl,
+      canRenderVobSub: () => false,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    resolveSubtitleSource({
+      session,
+      selectedSubIdx: 4,
+      localSubtitle: null,
+      resolveMediaUrl: identityUrl,
+      canRenderVobSub: () => true,
+    }),
+    { kind: 'vobsub', origin: 'server', url: 'https://media.local/subs/4.gvob' },
+  );
+
+  // Unknown codec, burn_in, and disabled track index all return null.
+  assert.equal(
+    resolveSubtitleSource({ session, selectedSubIdx: 5, localSubtitle: null, resolveMediaUrl: identityUrl }),
+    null,
+  );
+  assert.equal(
+    resolveSubtitleSource({
+      session: { ...session, subtitle_delivery: 'burn_in' },
+      selectedSubIdx: 0,
+      localSubtitle: null,
+      resolveMediaUrl: identityUrl,
+    }),
+    null,
+  );
+  assert.equal(
+    resolveSubtitleSource({ session, selectedSubIdx: -1, localSubtitle: null, resolveMediaUrl: identityUrl }),
+    null,
+  );
+});
+
+test('createSubtitleAdapter returns the matching concrete adapter class for each source kind', () => {
+  const deps = { loadAssRuntime: dummyJassubRuntime, resolveMediaUrl: identityUrl };
+
+  const vtt = createSubtitleAdapter({ kind: 'vtt', origin: 'local', rawVtt: 'WEBVTT\n' }, deps);
+  const ass = createSubtitleAdapter({ kind: 'ass', origin: 'local', content: '', fontUrls: [] }, deps);
+  const pgs = createSubtitleAdapter({ kind: 'pgs', origin: 'local', url: 'blob:1' }, deps);
+  const vobsub = createSubtitleAdapter({ kind: 'vobsub', origin: 'server', url: '/a.gvob' }, deps);
+
+  assert.ok(vtt instanceof VttSubtitleAdapter);
+  assert.ok(ass instanceof AssSubtitleAdapter);
+  assert.ok(pgs instanceof PgsSubtitleAdapter);
+  assert.ok(vobsub instanceof VobSubSubtitleAdapter);
+  assert.equal(vtt.kind, 'vtt');
+  assert.equal(ass.kind, 'ass');
+  assert.equal(pgs.kind, 'pgs');
+  assert.equal(vobsub.kind, 'vobsub');
+});
+
+test('VttSubtitleAdapter mutates parsed VTTCues in-place, debounces Blob sync, and revokes URLs on destroy', () => {
+  const blobs: string[] = [];
+  const revoked: string[] = [];
+  let timerCb: (() => void) | null = null;
+  let clearedTimers = 0;
+
+  const cue1 = { startTime: 2.0, endTime: 4.0, line: 'auto' as number | 'auto' };
+  const cue2 = { startTime: 5.0, endTime: 6.0, line: 20 as number | 'auto' };
+  const video = {
+    textTracks: [{ cues: [cue1, cue2] }],
+  } as unknown as HTMLVideoElement;
+
+  const adapter = new VttSubtitleAdapter(
+    {
+      kind: 'vtt',
+      origin: 'local',
+      rawVtt: 'WEBVTT\n\n00:00:02.000 --> 00:00:04.000\nLine 1\n',
+    },
+    {
+      createBlobUrl: (vtt) => {
+        blobs.push(vtt);
+        return `blob:vtt-${blobs.length}`;
+      },
+      revokeBlobUrl: (url) => revoked.push(url),
+      setTimeoutImpl: (cb) => {
+        timerCb = cb;
+        return 42;
+      },
+      clearTimeoutImpl: () => {
+        clearedTimers += 1;
+        timerCb = null;
+      },
+    },
+  );
+
+  const harness = makeMountContext({ video, offsetMs: 0, bottomOffset: 0 });
+  adapter.mount(harness.ctx);
+
+  assert.deepEqual(harness.vttUrls, ['blob:vtt-1']);
+  assert.equal(harness.hostTracker.replaceChildrenCalls, 1);
+
+  // Redundant setOffset with identical values is a no-op.
+  adapter.setOffset(0, 0);
+  assert.equal(blobs.length, 1);
+
+  // Fast-path cue mutation updates start/end and default line, preserves explicit line.
+  adapter.setOffset(500, 6);
+  assert.equal(cue1.startTime, 2.5);
+  assert.equal(cue1.endTime, 4.5);
+  assert.equal(cue1.line, 90); // 96 - 6
+  assert.equal(cue2.startTime, 5.5);
+  assert.equal(cue2.endTime, 6.5);
+  assert.equal(cue2.line, 20); // explicit line preserved
+  assert.equal(blobs.length, 1); // Blob not rebuilt until debounce fires
+
+  // Second tick cancels prior debounce timer and updates relative to original baseline.
+  adapter.update({ offsetMs: -1000, bottomOffset: 10 });
+  assert.equal(clearedTimers, 1);
+  assert.equal(cue1.startTime, 1.0);
+  assert.equal(cue1.endTime, 3.0);
+  assert.equal(cue1.line, 86); // 96 - 10
+
+  // Firing debounced sync rebuilds Blob with final offset/bottom and revokes previous URL.
+  assert.ok(timerCb !== null);
+  (timerCb as () => void)();
+  assert.equal(blobs.length, 2);
+  assert.match(blobs[1]!, /00:00:01\.000 --> 00:00:03\.000 line:86%/);
+  assert.deepEqual(revoked, ['blob:vtt-1']);
+  assert.deepEqual(harness.vttUrls, ['blob:vtt-1', 'blob:vtt-2']);
+
+  // Destroy revokes active Blob URL and is idempotent.
+  adapter.destroy();
+  adapter.destroy();
+  assert.deepEqual(revoked, ['blob:vtt-1', 'blob:vtt-2']);
+});
+
+test('VttSubtitleAdapter fetches server SRT, converts to WebVTT, and falls back to Blob rebuild without parsed cues', async () => {
+  const blobs: string[] = [];
+  const revoked: string[] = [];
+  const adapter = new VttSubtitleAdapter(
+    { kind: 'vtt', origin: 'server', url: 'https://media.local/sub.srt' },
+    {
+      fetchImpl: (async () =>
+        new Response('1\n00:00:01,000 --> 00:00:02,500\nHello\n', { status: 200 })) as typeof fetch,
+      createBlobUrl: (vtt) => {
+        blobs.push(vtt);
+        return `blob:srv-${blobs.length}`;
+      },
+      revokeBlobUrl: (url) => revoked.push(url),
+    },
+  );
+
+  const harness = makeMountContext({ offsetMs: 250, bottomOffset: 0 });
+  adapter.mount(harness.ctx);
+  await flushMicrotasks();
+
+  assert.deepEqual(harness.vttUrls, ['', 'blob:srv-1']);
+  assert.match(blobs[0]!, /^WEBVTT\n\n1\n00:00:01\.250 --> 00:00:02\.750\nHello/);
+
+  // No parsed textTracks cues -> fallback path regenerates Blob immediately.
+  adapter.setOffset(1000, 4);
+  assert.equal(blobs.length, 2);
+  assert.match(blobs[1]!, /00:00:02\.000 --> 00:00:03\.500 line:92%/);
+  assert.deepEqual(revoked, ['blob:srv-1']);
+
+  adapter.destroy();
+  assert.deepEqual(revoked, ['blob:srv-1', 'blob:srv-2']);
+});
+
+test('AssSubtitleAdapter mounts fresh canvas, applies live offset & resize, and tears down cleanly', async () => {
+  let createdOpts: JassubConstructorOptions | null = null;
+  let resizeCalls: Array<boolean | undefined> = [];
+  let destroyedCount = 0;
+  let canvasRemoved = 0;
+
+  const fakeCanvas = {
+    remove() {
+      canvasRemoved += 1;
+    },
+  } as unknown as HTMLCanvasElement;
+
+  const fakeInstance: JassubInstanceLike = {
+    ready: Promise.resolve(),
+    timeOffset: 0,
+    async resize(force?: boolean) {
+      resizeCalls.push(force);
+    },
+    async destroy() {
+      destroyedCount += 1;
+    },
+  };
+
+  const adapter = new AssSubtitleAdapter(
+    {
+      kind: 'ass',
+      origin: 'server',
+      url: 'https://media.local/subs/1.ass',
+      fontUrls: ['https://media.local/fonts/anime.woff2'],
+    },
+    {
+      fetchImpl: (async () => new Response('[Script Info]\nTitle: Ep1\n', { status: 200 })) as typeof fetch,
+      loadRuntime: async () => ({
+        createInstance: (opts) => {
+          createdOpts = opts;
+          fakeInstance.timeOffset = opts.timeOffset;
+          return fakeInstance;
+        },
+        assets: (await dummyJassubRuntime()).assets,
+      }),
+      mountCanvas: () => fakeCanvas,
+    },
+  );
+
+  const harness = makeMountContext({ offsetMs: 500 });
+  adapter.mount(harness.ctx);
+  await flushMicrotasks();
+
+  assert.deepEqual(harness.vttUrls, ['']);
+  assert.ok(createdOpts !== null);
+  const opts = createdOpts as JassubConstructorOptions;
+  assert.equal(opts.canvas, fakeCanvas);
+  assert.equal(opts.timeOffset, -0.5);
+  assert.deepEqual(opts.fonts, ['https://media.local/fonts/anime.woff2']);
+  assert.equal(opts.libassMemoryLimit, 64);
+
+  adapter.setOffset(-1250);
+  await flushMicrotasks();
+  assert.equal(fakeInstance.timeOffset, 1.25);
+  assert.deepEqual(resizeCalls, [true]);
+
+  adapter.resize(false);
+  await flushMicrotasks();
+  assert.deepEqual(resizeCalls, [true, false]);
+
+  adapter.destroy();
+  adapter.destroy();
+  assert.equal(destroyedCount, 1);
+  assert.equal(canvasRemoved, 1);
+});
+
+test('AssSubtitleAdapter separates transient network errors from permanent circuit-breaker fallback', async () => {
+  let disabledCount = 0;
+  const transientAdapter = new AssSubtitleAdapter(
+    { kind: 'ass', origin: 'server', url: 'https://media.local/sub.ass', fontUrls: [] },
+    {
+      fetchImpl: (async () => new Response('Unavailable', { status: 503 })) as typeof fetch,
+      loadRuntime: dummyJassubRuntime,
+      disableAss: () => {
+        disabledCount += 1;
+      },
+    },
+  );
+  const h1 = makeMountContext();
+  transientAdapter.mount(h1.ctx);
+  await flushMicrotasks();
+
+  assert.equal(disabledCount, 0);
+  assert.equal(h1.fallbacks, 0);
+  assert.equal(h1.notifications.length, 1);
+  assert.match(h1.notifications[0]!, /Temporary subtitle network error/);
+  transientAdapter.destroy();
+
+  const permanentAdapter = new AssSubtitleAdapter(
+    { kind: 'ass', origin: 'server', url: 'https://media.local/sub.ass', fontUrls: [] },
+    {
+      fetchImpl: (async () => new Response('[Script Info]\n', { status: 200 })) as typeof fetch,
+      loadRuntime: async () => {
+        throw new Error('WASM instantiate failed');
+      },
+      disableAss: () => {
+        disabledCount += 1;
+      },
+    },
+  );
+  const h2 = makeMountContext();
+  permanentAdapter.mount(h2.ctx);
+  await flushMicrotasks();
+
+  assert.equal(disabledCount, 1);
+  assert.equal(h2.fallbacks, 1);
+  assert.match(h2.notifications[0]!, /Client ASS subtitle fallback: WASM instantiate failed/);
+  permanentAdapter.destroy();
+});
+
+test('PgsSubtitleAdapter drives PgsCanvasRenderer lifecycle, offset, videoFit, and fallback', async () => {
+  let receivedOpts: PgsCanvasRendererOptions | null = null;
+  const offsets: number[] = [];
+  const fits: SubtitleVideoFitMode[] = [];
+  let disposed = 0;
+
+  const fakeRenderer: PgsRendererLike = {
+    async load() {},
+    setTimeOffsetMs: (ms) => offsets.push(ms),
+    setVideoFit: (fit) => fits.push(fit),
+    dispose: () => {
+      disposed += 1;
+    },
+  };
+
+  const adapter = new PgsSubtitleAdapter(
+    {
+      kind: 'pgs',
+      origin: 'server',
+      url: 'https://media.local/subs/3.sup',
+      manifestUrl: 'https://media.local/subs/3/manifest.json',
+    },
+    {
+      createRenderer: (opts) => {
+        receivedOpts = opts;
+        return fakeRenderer;
+      },
+      resolveWindowUrl: identityUrl,
+    },
+  );
+
+  const harness = makeMountContext({ offsetMs: 100, videoFit: 'cover' });
+  adapter.mount(harness.ctx);
+  await flushMicrotasks();
+
+  assert.ok(receivedOpts !== null);
+  assert.equal((receivedOpts as PgsCanvasRendererOptions).manifestUrl, 'https://media.local/subs/3/manifest.json');
+  assert.equal((receivedOpts as PgsCanvasRendererOptions).timeOffsetMs, 100);
+  assert.equal((receivedOpts as PgsCanvasRendererOptions).videoFit, 'cover');
+
+  adapter.update({ offsetMs: -200, videoFit: 'fill' });
+  assert.deepEqual(offsets, [-200]);
+  assert.deepEqual(fits, ['fill']);
+
+  adapter.destroy();
+  assert.equal(disposed, 1);
+
+  // Permanent failure trips PGS circuit breaker and renegotiates.
+  let pgsDisabled = 0;
+  const failingAdapter = new PgsSubtitleAdapter(
+    { kind: 'pgs', origin: 'server', url: 'https://media.local/subs/3.sup' },
+    {
+      createRenderer: () => ({
+        async load() {
+          throw new Error('Corrupt PGS segment');
+        },
+        setTimeOffsetMs() {},
+        setVideoFit() {},
+        dispose() {},
+      }),
+      disablePgs: () => {
+        pgsDisabled += 1;
+      },
+    },
+  );
+  const hFail = makeMountContext();
+  failingAdapter.mount(hFail.ctx);
+  await flushMicrotasks();
+
+  assert.equal(pgsDisabled, 1);
+  assert.equal(hFail.fallbacks, 1);
+  assert.match(hFail.notifications[0]!, /Client PGS subtitle fallback: Corrupt PGS segment/);
+  failingAdapter.destroy();
+});
+
+test('VobSubSubtitleAdapter drives VobSubCanvasRenderer lifecycle, offset, videoFit, and fallback', async () => {
+  let receivedOpts: VobSubCanvasRendererOptions | null = null;
+  const offsets: number[] = [];
+  const fits: SubtitleVideoFitMode[] = [];
+  let disposed = 0;
+
+  const fakeRenderer: VobSubRendererLike = {
+    async load() {},
+    setTimeOffsetMs: (ms) => offsets.push(ms),
+    setVideoFit: (fit) => fits.push(fit),
+    dispose: () => {
+      disposed += 1;
+    },
+  };
+
+  const adapter = new VobSubSubtitleAdapter(
+    { kind: 'vobsub', origin: 'server', url: 'https://media.local/subs/4.gvob' },
+    {
+      createRenderer: (opts) => {
+        receivedOpts = opts;
+        return fakeRenderer;
+      },
+    },
+  );
+
+  const harness = makeMountContext({ offsetMs: 50, videoFit: 'contain' });
+  adapter.mount(harness.ctx);
+  await flushMicrotasks();
+
+  assert.ok(receivedOpts !== null);
+  assert.equal((receivedOpts as VobSubCanvasRendererOptions).url, 'https://media.local/subs/4.gvob');
+  assert.equal((receivedOpts as VobSubCanvasRendererOptions).timeOffsetMs, 50);
+
+  adapter.setOffset(300);
+  adapter.update({ videoFit: 'cover' });
+  assert.deepEqual(offsets, [300]);
+  assert.deepEqual(fits, ['cover']);
+
+  adapter.destroy();
+  assert.equal(disposed, 1);
+
+  // Permanent failure trips VobSub circuit breaker and renegotiates.
+  let vobsubDisabled = 0;
+  const failingAdapter = new VobSubSubtitleAdapter(
+    { kind: 'vobsub', origin: 'server', url: 'https://media.local/subs/4.gvob' },
+    {
+      createRenderer: () => ({
+        async load() {
+          throw new Error('Invalid GVOB magic');
+        },
+        setTimeOffsetMs() {},
+        setVideoFit() {},
+        dispose() {},
+      }),
+      disableVobSub: () => {
+        vobsubDisabled += 1;
+      },
+    },
+  );
+  const hFail = makeMountContext();
+  failingAdapter.mount(hFail.ctx);
+  await flushMicrotasks();
+
+  assert.equal(vobsubDisabled, 1);
+  assert.equal(hFail.fallbacks, 1);
+  assert.match(hFail.notifications[0]!, /Client VobSub subtitle fallback: Invalid GVOB magic/);
+  failingAdapter.destroy();
+});
