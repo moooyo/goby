@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type MutableRefObject, type RefObject } from 'react';
 import type { ItemDetail, ItemSummary } from '../../lib/api.ts';
 import {
   buildMediaSessionMetadata,
@@ -10,8 +10,9 @@ export interface UseMediaSessionOptions {
   readonly itemId: number;
   readonly item: ItemDetail | null;
   readonly artworkUrl: string;
+  readonly videoRef: RefObject<HTMLVideoElement | null>;
+  readonly latestPosMsRef: MutableRefObject<number>;
   readonly paused: boolean;
-  readonly positionMs: number;
   readonly durationMs: number;
   readonly playbackRate: number;
   readonly nextEpisode: ItemSummary | null;
@@ -37,8 +38,9 @@ export function useMediaSession({
   itemId,
   item,
   artworkUrl,
+  videoRef,
+  latestPosMsRef,
   paused,
-  positionMs,
   durationMs,
   playbackRate,
   nextEpisode,
@@ -83,19 +85,49 @@ export function useMediaSession({
     }
   }, [itemId, item, artworkUrl]);
 
-  // Sync playing / paused state.
+  // Sync playing / paused state and position state on playback transitions.
+  // OS MediaSession extrapolates position using playbackRate, so syncing on
+  // state/seek/rate/duration transitions avoids 4Hz OS IPC on every timeupdate.
   useEffect(() => {
     const ms = getNavigatorMediaSession();
     if (!ms) return;
     ms.playbackState = paused ? 'paused' : 'playing';
-  }, [paused]);
+    syncMediaSessionPosition(ms, durationMs, latestPosMsRef.current, playbackRate);
+  }, [itemId, paused, durationMs, playbackRate, latestPosMsRef]);
 
-  // Sync position bar state.
   useEffect(() => {
+    const video = videoRef.current;
     const ms = getNavigatorMediaSession();
-    if (!ms) return;
-    syncMediaSessionPosition(ms, durationMs, positionMs, playbackRate);
-  }, [durationMs, positionMs, playbackRate]);
+    if (!video || !ms) return;
+
+    const syncFromVideo = () => {
+      const posMs = Number.isFinite(video.currentTime)
+        ? Math.max(0, Math.round(video.currentTime * 1000))
+        : latestPosMsRef.current;
+      const durMs =
+        Number.isFinite(video.duration) && video.duration > 0
+          ? Math.round(video.duration * 1000)
+          : durationMs;
+      const rate =
+        Number.isFinite(video.playbackRate) && video.playbackRate > 0
+          ? video.playbackRate
+          : playbackRate;
+      syncMediaSessionPosition(ms, durMs, posMs, rate);
+    };
+
+    video.addEventListener('seeked', syncFromVideo);
+    video.addEventListener('play', syncFromVideo);
+    video.addEventListener('pause', syncFromVideo);
+    video.addEventListener('ratechange', syncFromVideo);
+    video.addEventListener('durationchange', syncFromVideo);
+    return () => {
+      video.removeEventListener('seeked', syncFromVideo);
+      video.removeEventListener('play', syncFromVideo);
+      video.removeEventListener('pause', syncFromVideo);
+      video.removeEventListener('ratechange', syncFromVideo);
+      video.removeEventListener('durationchange', syncFromVideo);
+    };
+  }, [videoRef, latestPosMsRef, durationMs, playbackRate]);
 
   // Register action handlers & clean up on unmount.
   const canNext = Boolean(nextEpisode && hasOnPlayItem);

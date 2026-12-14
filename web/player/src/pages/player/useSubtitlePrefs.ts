@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
 import { INLINE_PREFS_DEBOUNCE_MS } from './types.ts';
 
@@ -88,12 +88,25 @@ export function useSubtitlePrefs({ prefs, onUpdatePrefs }: UseSubtitlePrefsOptio
     [scheduleDebouncedPrefsPatch],
   );
 
-  const playerStageStyle = {
-    '--goby-sub-scale': String(subFontScale),
-    '--goby-sub-bg-alpha': String(subBgOpacity),
-    '--goby-sub-bottom': `${subBottomOffset}%`,
-    '--goby-sub-brightness': String(subBrightness),
-  } as CSSProperties;
+  useEffect(() => {
+    return () => {
+      if (prefsDebounceTimerRef.current !== null) {
+        window.clearTimeout(prefsDebounceTimerRef.current);
+        prefsDebounceTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const playerStageStyle = useMemo(
+    () =>
+      ({
+        '--goby-sub-scale': String(subFontScale),
+        '--goby-sub-bg-alpha': String(subBgOpacity),
+        '--goby-sub-bottom': `${subBottomOffset}%`,
+        '--goby-sub-brightness': String(subBrightness),
+      }) as CSSProperties,
+    [subFontScale, subBgOpacity, subBottomOffset, subBrightness],
+  );
 
   return {
     subFontScale,

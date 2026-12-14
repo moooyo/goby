@@ -24,7 +24,7 @@ export interface UsePlayerTransportOptions {
   latestDurMsRef: MutableRefObject<number>;
   mutedRef: MutableRefObject<boolean>;
   playbackRateRef: MutableRefObject<number>;
-  setPositionMs: Dispatch<SetStateAction<number>>;
+  onPositionMs: (ms: number) => void;
   setVolume: Dispatch<SetStateAction<number>>;
   setMuted: Dispatch<SetStateAction<boolean>>;
   setPlaybackRate: Dispatch<SetStateAction<number>>;
@@ -42,7 +42,7 @@ export function usePlayerTransport({
   latestDurMsRef,
   mutedRef,
   playbackRateRef,
-  setPositionMs,
+  onPositionMs,
   setVolume,
   setMuted,
   setPlaybackRate,
@@ -113,14 +113,14 @@ export function usePlayerTransport({
       );
       video.currentTime = nextSec;
       const nextMs = secondsToMs(nextSec);
-      setPositionMs(nextMs);
+      onPositionMs(nextMs);
       latestPosMsRef.current = nextMs;
       if (showHud) {
         const sec = Math.round(deltaMs / 1000);
         flashHud(sec > 0 ? `+${sec}s` : `${sec}s`, sec > 0 ? 'skipForward' : 'restart');
       }
     },
-    [videoRef, flashHud, latestDurMsRef, latestPosMsRef, setPositionMs],
+    [videoRef, flashHud, latestDurMsRef, latestPosMsRef, onPositionMs],
   );
 
   const updateVolume = useCallback(

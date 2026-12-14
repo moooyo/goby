@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react';
+import { memo, useEffect, useState, type RefObject } from 'react';
 import type { PlaybackSessionResponse } from '../../lib/api.ts';
 import {
   probeVideoHardwareDecode,
@@ -18,7 +18,7 @@ export interface PlayerStatsOverlayProps {
   readonly onClose: () => void;
 }
 
-export function PlayerStatsOverlay({
+export const PlayerStatsOverlay = memo(function PlayerStatsOverlay({
   open,
   videoRef,
   session,
@@ -150,4 +150,4 @@ export function PlayerStatsOverlay({
       </dl>
     </aside>
   );
-}
+});

@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { ItemDetail, PlaybackSessionResponse } from '../../lib/api.ts';
 import { formatTierLabel } from '../../lib/format.ts';
 import { Icon } from '../../components/Icons';
@@ -30,7 +31,7 @@ export interface PlayerTopBarProps {
   onWakeChrome: () => void;
 }
 
-export function PlayerTopBar({
+export const PlayerTopBar = memo(function PlayerTopBar({
   itemId,
   item,
   session,
@@ -227,4 +228,4 @@ export function PlayerTopBar({
       </div>
     </header>
   );
-}
+});

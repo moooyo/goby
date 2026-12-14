@@ -67,7 +67,7 @@ export interface UsePlaybackEngineOptions {
   userSubTouchedRef: MutableRefObject<boolean>;
   renegotiateNonce: number;
   setRenegotiateNonce: Dispatch<SetStateAction<number>>;
-  setPositionMs: Dispatch<SetStateAction<number>>;
+  onPositionMs: (ms: number) => void;
   setDurationMs: Dispatch<SetStateAction<number>>;
   setEnded: Dispatch<SetStateAction<boolean>>;
   setIsPip: Dispatch<SetStateAction<boolean>>;
@@ -99,7 +99,7 @@ export function usePlaybackEngine({
   userSubTouchedRef,
   renegotiateNonce,
   setRenegotiateNonce,
-  setPositionMs,
+  onPositionMs,
   setDurationMs,
   setEnded,
   setIsPip,
@@ -129,6 +129,7 @@ export function usePlaybackEngine({
   const prefTracksAppliedRef = useRef<boolean>(false);
   const seriesMemoryAppliedRef = useRef<boolean>(false);
   const itemSeriesIdRef = useRef<number | undefined>(undefined);
+  const initialAudioTrackIdxRef = useRef<number | undefined>(undefined);
   const nativePlayerRef = useRef<NativeMediaFramePlayer | null>(null);
   const scrubTrackerRef = useRef<ScrubCommitTracker>(new ScrubCommitTracker());
   const bifCacheRef = useRef<BifThumbnailCache | null>(null);
@@ -227,11 +228,12 @@ export function usePlaybackEngine({
       userAudioTouchedRef.current = false;
       userSubTouchedRef.current = false;
       resumeTargetMsRef.current = restart ? 0 : undefined;
+      initialAudioTrackIdxRef.current = undefined;
       latestPosMsRef.current = 0;
       latestDurMsRef.current = 0;
       activeSessionRef.current = null;
       setSession(null);
-      setPositionMs(0);
+      onPositionMs(0);
       setDurationMs(0);
       setHlsLevels([]);
       setActiveHlsLevelIdx(-1);
@@ -279,14 +281,13 @@ export function usePlaybackEngine({
       .then((resp) => {
         if (controller.signal.aborted) return;
         activeSessionRef.current = resp;
-        setSession(resp);
-        setPositionMs(resp.position_ms);
-        setDurationMs(resp.duration_ms);
-        latestPosMsRef.current = resp.position_ms;
-        latestDurMsRef.current = resp.duration_ms;
-        if ((isMediaChange || selectedAudioIdx === undefined) && resp.selected_audio_idx >= 0) {
-          setSelectedAudioIdx(resp.selected_audio_idx);
-        }
+        let preferredHotAudioIdx: number | undefined;
+        let prefAudioNeedsRenegotiation = false;
+        let resolvedInitialAudioIdx =
+          (isMediaChange || selectedAudioIdx === undefined) && resp.selected_audio_idx >= 0
+            ? resp.selected_audio_idx
+            : undefined;
+
         if (!prefTracksAppliedRef.current) {
           prefTracksAppliedRef.current = true;
           const knownSeriesId = itemSeriesIdRef.current;
@@ -294,15 +295,27 @@ export function usePlaybackEngine({
             seriesMemoryAppliedRef.current = true;
           }
           const remembered = loadRememberedTrackChoice(itemId, knownSeriesId);
-          let audioChanged = false;
           const prefAudio =
             matchRememberedAudioTrack(resp.audio_tracks, remembered?.audio) ??
             matchPreferredTrackIndex(resp.audio_tracks, prefs.preferred_audio_lang);
           if (prefAudio !== undefined && prefAudio !== resp.selected_audio_idx) {
-            audioChanged = true;
-            setSelectedAudioIdx(prefAudio);
-            resumeTargetMsRef.current = resp.position_ms;
-            setNegotiatedAudioIdx(prefAudio);
+            resolvedInitialAudioIdx = prefAudio;
+            // If the preferred audio track is already exposed as a hot-switchable
+            // MSE track in native_stream, start directly on it instead of paying a
+            // second POST /api/v1/playback/sessions renegotiation RTT.
+            const mseEngine = detectNativeMseEngine(resp.native_stream);
+            const hotAudio = mseEngine
+              ? resp.native_stream?.audio_tracks?.find(
+                  (a) =>
+                    a.index === prefAudio &&
+                    mseEngine.ctor.isTypeSupported(`audio/mp4; codecs="${a.codec}"`),
+                )
+              : undefined;
+            if (hotAudio) {
+              preferredHotAudioIdx = prefAudio;
+            } else {
+              prefAudioNeedsRenegotiation = true;
+            }
           }
           if (!subPreferenceTouchedRef.current) {
             const subCaps = detectSubtitleCapabilities();
@@ -324,7 +337,7 @@ export function usePlaybackEngine({
               });
               if (switchDecision.mode === 'renegotiate') {
                 resumeTargetMsRef.current = resp.position_ms;
-                if (!audioChanged) {
+                if (!prefAudioNeedsRenegotiation) {
                   setRenegotiateNonce((n) => n + 1);
                 }
               }
@@ -345,7 +358,7 @@ export function usePlaybackEngine({
               }
               if (subDecision.shouldRenegotiate) {
                 resumeTargetMsRef.current = resp.position_ms;
-                if (!audioChanged) {
+                if (!prefAudioNeedsRenegotiation) {
                   setRenegotiateNonce((n) => n + 1);
                 }
               }
@@ -357,6 +370,20 @@ export function usePlaybackEngine({
           effectiveSelectedSubIdx < 0
         ) {
           setSelectedSubIdx(resp.selected_sub_idx);
+        }
+
+        initialAudioTrackIdxRef.current = preferredHotAudioIdx;
+        setSession(resp);
+        onPositionMs(resp.position_ms);
+        setDurationMs(resp.duration_ms);
+        latestPosMsRef.current = resp.position_ms;
+        latestDurMsRef.current = resp.duration_ms;
+        if (resolvedInitialAudioIdx !== undefined) {
+          setSelectedAudioIdx(resolvedInitialAudioIdx);
+        }
+        if (prefAudioNeedsRenegotiation && resolvedInitialAudioIdx !== undefined) {
+          resumeTargetMsRef.current = resp.position_ms;
+          setNegotiatedAudioIdx(resolvedInitialAudioIdx);
         }
       })
       .catch((err) => {
@@ -546,9 +573,17 @@ export function usePlaybackEngine({
     }
 
     const useHls = isHlsStream(session, resolvedUrl);
+    let nativeOwnsInitialSeek = false;
 
     const onLoadedMetadata = () => {
-      if (startSec > 0 && Number.isFinite(video.duration) && startSec < video.duration - 1) {
+      // NativeMediaFramePlayer owns initial seeking in handleSourceOpen(); setting
+      // video.currentTime a second time here can restart MSE pipelines on non-zero PTS.
+      if (
+        !nativeOwnsInitialSeek &&
+        startSec > 0 &&
+        Number.isFinite(video.duration) &&
+        startSec < video.duration - 1
+      ) {
         video.currentTime = startSec;
       }
       if (Number.isFinite(video.duration) && video.duration > 0) {
@@ -565,6 +600,7 @@ export function usePlaybackEngine({
     };
 
     const attachNativeVideoOrSafariHls = () => {
+      nativeOwnsInitialSeek = false;
       if (useHls && !video.canPlayType('application/vnd.apple.mpegurl')) {
         setError('This browser does not support native MSE/ManagedMediaSource or HLS playback.');
         return;
@@ -576,13 +612,17 @@ export function usePlaybackEngine({
 
     const nativeEngine = useHls ? detectNativeMseEngine(session.native_stream) : null;
     if (nativeEngine && session.native_stream) {
+      nativeOwnsInitialSeek = true;
       video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+      const initialAudioTrackIdx = initialAudioTrackIdxRef.current;
+      initialAudioTrackIdxRef.current = undefined;
       nativePlayer = new NativeMediaFramePlayer(
         {
           video,
           manifest: session.native_stream,
           resolveUrl: (raw) => api.resolveMediaUrl(raw),
           startSec,
+          initialAudioTrackIdx,
           onReady: () => {
             const variants = nativePlayer?.getVideoVariants() ?? [];
             if (variants.length > 0) {

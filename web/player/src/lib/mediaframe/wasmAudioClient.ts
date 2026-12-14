@@ -15,6 +15,7 @@ export interface WasmAudioTranscodeResult {
 
 export interface WasmAudioDecoder {
   transcode(gbra: Uint8Array, opts: WasmAudioTranscodeOptions): Promise<WasmAudioTranscodeResult>;
+  prewarm?(): void;
   reset(): void;
   destroy(): void;
 }
@@ -34,10 +35,37 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
     }
   >();
   private destroyed = false;
+  private unhealthy = false;
+  private prewarmed = false;
   private readonly wasmModuleUrl: string;
 
   constructor(wasmModuleUrl = '/wasm/goby_audio.mjs') {
     this.wasmModuleUrl = wasmModuleUrl;
+  }
+
+  get moduleUrl(): string {
+    return this.wasmModuleUrl;
+  }
+
+  isHealthy(): boolean {
+    return !this.destroyed && !this.unhealthy;
+  }
+
+  prewarm(): void {
+    if (this.destroyed || this.prewarmed) return;
+    this.prewarmed = true;
+    try {
+      const worker = this.ensureWorker();
+      const id = this.nextId;
+      this.nextId += 1;
+      worker.postMessage({
+        id,
+        kind: 'prewarm',
+        wasmModuleUrl: this.wasmModuleUrl,
+      } satisfies WasmAudioWorkerRequest);
+    } catch {
+      this.prewarmed = false;
+    }
   }
 
   private ensureWorker(): Worker {
@@ -63,6 +91,7 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
         });
       };
       w.onerror = (ev: ErrorEvent) => {
+        this.unhealthy = true;
         const err = new Error(ev.message || 'WASM audio worker error');
         for (const [, p] of this.pending) {
           p.reject(err);
@@ -122,5 +151,33 @@ export class WasmAudioWorkerClient implements WasmAudioDecoder {
       this.worker.terminate();
       this.worker = null;
     }
+  }
+}
+
+// Single-slot reusable Worker pool so episode switches and renegotiations
+// avoid re-spawning the Worker and re-compiling /wasm/goby_audio.wasm.
+let pooledWasmClient: WasmAudioWorkerClient | null = null;
+
+export function acquireSharedWasmAudioDecoder(
+  wasmModuleUrl = '/wasm/goby_audio.mjs',
+): WasmAudioWorkerClient {
+  if (pooledWasmClient && pooledWasmClient.isHealthy() && pooledWasmClient.moduleUrl === wasmModuleUrl) {
+    const reused = pooledWasmClient;
+    pooledWasmClient = null;
+    return reused;
+  }
+  return new WasmAudioWorkerClient(wasmModuleUrl);
+}
+
+export function releaseSharedWasmAudioDecoder(client: WasmAudioWorkerClient): void {
+  if (!client.isHealthy()) {
+    client.destroy();
+    return;
+  }
+  client.reset();
+  if (!pooledWasmClient) {
+    pooledWasmClient = client;
+  } else if (pooledWasmClient !== client) {
+    client.destroy();
   }
 }

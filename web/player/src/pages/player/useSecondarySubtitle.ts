@@ -1,15 +1,26 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, type PlaybackSessionResponse } from '../../lib/api.ts';
 import {
   findActiveVttCues,
   parseWebVttCues,
   type ParsedVttCue,
 } from '../../lib/subtitles/dualSubtitle.ts';
+import type { PlaybackClock } from './playbackClock.ts';
+
+const EMPTY_LINES: readonly string[] = [];
+
+function sameLines(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 export interface UseSecondarySubtitleOptions {
   readonly session: PlaybackSessionResponse | null;
   readonly secondarySubIdx: number;
-  readonly positionMs: number;
+  readonly playbackClock: PlaybackClock;
   readonly subtitleOffsetMs: number;
 }
 
@@ -20,10 +31,11 @@ export interface UseSecondarySubtitleOptions {
 export function useSecondarySubtitle({
   session,
   secondarySubIdx,
-  positionMs,
+  playbackClock,
   subtitleOffsetMs,
 }: UseSecondarySubtitleOptions): readonly string[] {
   const [cues, setCues] = useState<ParsedVttCue[]>([]);
+  const [lines, setLines] = useState<readonly string[]>(EMPTY_LINES);
 
   useEffect(() => {
     if (!session || secondarySubIdx < 0) {
@@ -63,8 +75,18 @@ export function useSecondarySubtitle({
     return () => controller.abort();
   }, [session, secondarySubIdx]);
 
-  return useMemo(
-    () => findActiveVttCues(cues, positionMs, subtitleOffsetMs),
-    [cues, positionMs, subtitleOffsetMs],
-  );
+  useEffect(() => {
+    if (cues.length === 0) {
+      setLines((prev) => (prev.length === 0 ? prev : EMPTY_LINES));
+      return;
+    }
+    const update = (posMs: number) => {
+      const next = findActiveVttCues(cues, posMs, subtitleOffsetMs);
+      setLines((prev) => (sameLines(prev, next) ? prev : next.length === 0 ? EMPTY_LINES : next));
+    };
+    update(playbackClock.getPositionMs());
+    return playbackClock.subscribe(update);
+  }, [cues, playbackClock, subtitleOffsetMs]);
+
+  return lines;
 }

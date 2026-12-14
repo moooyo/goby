@@ -27,7 +27,7 @@ import type { LocalSubtitleTrack } from '../../lib/subtitles/localSubtitle.ts';
 
 export interface UseSubtitleRendererOptions {
   videoRef: RefObject<HTMLVideoElement | null>;
-  assCanvasRef: RefObject<HTMLCanvasElement | null>;
+  assContainerRef: RefObject<HTMLDivElement | null>;
   pgsCanvasRef: RefObject<HTMLCanvasElement | null>;
   session: PlaybackSessionResponse | null;
   selectedSubIdx: number;
@@ -38,9 +38,26 @@ export interface UseSubtitleRendererOptions {
   onFallbackRenegotiate: () => void;
 }
 
+/**
+ * Mounts a fresh <canvas> inside the ASS host container for each JASSUB instance.
+ * JASSUB calls transferControlToOffscreen() in its constructor and removes its
+ * canvas in destroy(), so reusing a single React-managed <canvas> across track or
+ * episode switches throws InvalidStateError on the second instance.
+ */
+function mountFreshAssCanvas(host: HTMLDivElement | null): HTMLCanvasElement | undefined {
+  if (!host) return undefined;
+  host.replaceChildren();
+  const canvas = document.createElement('canvas');
+  canvas.className = 'player-ass-canvas';
+  canvas.dataset.subtitleLayer = 'ass';
+  canvas.setAttribute('aria-hidden', 'true');
+  host.appendChild(canvas);
+  return canvas;
+}
+
 export function useSubtitleRenderer({
   videoRef,
-  assCanvasRef,
+  assContainerRef,
   pgsCanvasRef,
   session,
   selectedSubIdx,
@@ -70,13 +87,14 @@ export function useSubtitleRenderer({
   // External subtitles: local temporary subtitle OR server ASS/PGS/VobSub/VTT track.
   useEffect(() => {
     const video = videoRef.current;
-    const canvas = assCanvasRef.current;
+    const assHost = assContainerRef.current;
     const pgsCanvas = pgsCanvasRef.current;
     if (!video) return;
 
     if (localSubtitle) {
       const controller = new AbortController();
       let jassubInstance: JassubInstanceLike | null = null;
+      let mountedAssCanvas: HTMLCanvasElement | undefined;
 
       if (localSubtitle.codec === 'ass') {
         rawVttRef.current = '';
@@ -92,9 +110,10 @@ export function useSubtitleRenderer({
             const embeddedFontUrls = resolveAssFontUrls(session?.font_urls, (rawUrl) =>
               api.resolveMediaUrl(rawUrl),
             );
+            mountedAssCanvas = mountFreshAssCanvas(assHost);
             jassubInstance = bundle.createInstance({
               video,
-              canvas: canvas ?? undefined,
+              canvas: mountedAssCanvas,
               subContent: localSubtitle.content,
               timeOffset: -(subtitleOffsetMsRef.current / 1000),
               workerUrl: bundle.assets.workerUrl,
@@ -122,6 +141,7 @@ export function useSubtitleRenderer({
           }
         })();
       } else {
+        assHost?.replaceChildren();
         rawVttRef.current = localSubtitle.content;
         const processed = buildProcessedVtt(
           localSubtitle.content,
@@ -144,6 +164,7 @@ export function useSubtitleRenderer({
           }
           void jassubInstance.destroy().catch(() => undefined);
         }
+        mountedAssCanvas?.remove();
         if (vttBlobUrlRef.current) {
           URL.revokeObjectURL(vttBlobUrlRef.current);
           vttBlobUrlRef.current = '';
@@ -152,7 +173,16 @@ export function useSubtitleRenderer({
       };
     }
 
-    if (!session) return;
+    if (!session) {
+      assHost?.replaceChildren();
+      rawVttRef.current = '';
+      if (vttBlobUrlRef.current) {
+        URL.revokeObjectURL(vttBlobUrlRef.current);
+        vttBlobUrlRef.current = '';
+      }
+      setVttBlobUrl('');
+      return;
+    }
 
     const track: SubtitleTrackDTO | undefined =
       selectedSubIdx >= 0
@@ -193,6 +223,7 @@ export function useSubtitleRenderer({
 
     const controller = new AbortController();
     let jassubInstance: JassubInstanceLike | null = null;
+    let mountedAssCanvas: HTMLCanvasElement | undefined;
     let pgsRenderer: PgsCanvasRenderer | null = null;
     let vobsubRenderer: VobSubCanvasRenderer | null = null;
 
@@ -220,9 +251,10 @@ export function useSubtitleRenderer({
             api.resolveMediaUrl(rawUrl),
           );
 
+          mountedAssCanvas = mountFreshAssCanvas(assHost);
           jassubInstance = bundle.createInstance({
             video,
-            canvas: canvas ?? undefined,
+            canvas: mountedAssCanvas,
             subContent: scriptText,
             timeOffset: -(subtitleOffsetMsRef.current / 1000),
             workerUrl: bundle.assets.workerUrl,
@@ -341,6 +373,7 @@ export function useSubtitleRenderer({
         }
         void jassubInstance.destroy().catch(() => undefined);
       }
+      mountedAssCanvas?.remove();
       if (pgsRenderer) {
         if (pgsRendererRef.current === pgsRenderer) {
           pgsRendererRef.current = null;
@@ -361,7 +394,7 @@ export function useSubtitleRenderer({
     };
   }, [
     videoRef,
-    assCanvasRef,
+    assContainerRef,
     pgsCanvasRef,
     session,
     selectedSubIdx,

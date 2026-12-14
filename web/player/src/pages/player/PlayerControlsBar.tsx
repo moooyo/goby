@@ -1,16 +1,139 @@
-import type { RefObject } from 'react';
+import { memo, useEffect, useState, type RefObject } from 'react';
 import type { MarkerDTO, PlaybackSessionResponse } from '../../lib/api.ts';
 import { formatSubtitleLabel, formatTimestampMs } from '../../lib/format.ts';
 import type { QualityOption } from '../../lib/quality.ts';
 import { formatPlaybackSpeedLabel, PLAYBACK_SPEED_OPTIONS } from '../../lib/upNext.ts';
 import { formatSubtitleOffsetMs } from '../../lib/preferences.ts';
 import { Icon } from '../../components/Icons';
+import type { PlaybackClock } from './playbackClock.ts';
 import { blurOnPointerClick, type ScrubPreviewState } from './types.ts';
+
+interface PlayerScrubberProps {
+  scrubberTrackRef: RefObject<HTMLDivElement | null>;
+  playbackClock: PlaybackClock;
+  scrubbingMs: number | null;
+  isChromeHidden: boolean;
+  durationMs: number;
+  sessionDurationMs?: number;
+  effectiveDurationMs: number;
+  scrubPreview: ScrubPreviewState | null;
+  chapters: readonly MarkerDTO[];
+  onScrubTrackPointerMove: (clientX: number) => void;
+  onScrubTrackPointerLeave: () => void;
+  onScrubPointerDown: (currentMs: number) => void;
+  onScrubPointerEnd: () => void;
+  onScrubBlur: () => void;
+  onScrubChange: (nextMs: number) => void;
+}
+
+const PlayerScrubber = memo(function PlayerScrubber({
+  scrubberTrackRef,
+  playbackClock,
+  scrubbingMs,
+  isChromeHidden,
+  durationMs,
+  sessionDurationMs,
+  effectiveDurationMs,
+  scrubPreview,
+  chapters,
+  onScrubTrackPointerMove,
+  onScrubTrackPointerLeave,
+  onScrubPointerDown,
+  onScrubPointerEnd,
+  onScrubBlur,
+  onScrubChange,
+}: PlayerScrubberProps) {
+  const [clockPositionMs, setClockPositionMs] = useState<number>(() => playbackClock.getPositionMs());
+
+  // Subscribe to PlaybackClock only while chrome is visible or actively scrubbing.
+  // When controls are hidden during normal playback, this component stays completely idle.
+  useEffect(() => {
+    if (isChromeHidden && scrubbingMs === null) return undefined;
+    setClockPositionMs(playbackClock.getPositionMs());
+    return playbackClock.subscribe(setClockPositionMs);
+  }, [playbackClock, isChromeHidden, scrubbingMs]);
+
+  const displayedPositionMs = scrubbingMs ?? clockPositionMs;
+
+  return (
+    <div className="player-scrubber">
+      <span className="player-time">{formatTimestampMs(displayedPositionMs)}</span>
+      <div
+        className="player-scrubber__track"
+        ref={scrubberTrackRef}
+        onPointerEnter={(e) => onScrubTrackPointerMove(e.clientX)}
+        onPointerMove={(e) => onScrubTrackPointerMove(e.clientX)}
+        onPointerLeave={onScrubTrackPointerLeave}
+      >
+        {scrubPreview && (
+          <div
+            className="scrub-preview"
+            data-testid="scrub-preview"
+            style={{ left: `${Math.max(8, Math.min(92, scrubPreview.ratio * 100))}%` }}
+          >
+            {scrubPreview.thumbUrl && (
+              <img
+                src={scrubPreview.thumbUrl}
+                alt=""
+                className="scrub-preview__img"
+                draggable={false}
+              />
+            )}
+            <div className="scrub-preview__meta">
+              <span className="scrub-preview__time">
+                {formatTimestampMs(scrubPreview.ms)}
+              </span>
+              {scrubPreview.chapterTitle && (
+                <span className="scrub-preview__chapter">{scrubPreview.chapterTitle}</span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {chapters.length > 0 && (
+          <div className="player-scrubber__ticks" aria-hidden="true">
+            {chapters.map((ch, idx) => {
+              if (ch.start_ms <= 0 || ch.start_ms >= effectiveDurationMs) return null;
+              const pct = (ch.start_ms / effectiveDurationMs) * 100;
+              return (
+                <span
+                  key={`${ch.start_ms}-${idx}`}
+                  className="player-scrubber__tick"
+                  style={{ left: `${pct}%` }}
+                  title={ch.title || `Chapter ${idx + 1}`}
+                />
+              );
+            })}
+          </div>
+        )}
+
+        <input
+          type="range"
+          min={0}
+          max={effectiveDurationMs}
+          step={1000}
+          value={Math.min(displayedPositionMs, effectiveDurationMs)}
+          aria-label="Seek position"
+          onPointerDown={() => onScrubPointerDown(displayedPositionMs)}
+          onPointerUp={onScrubPointerEnd}
+          onPointerCancel={onScrubPointerEnd}
+          onBlur={onScrubBlur}
+          onChange={(e) => onScrubChange(Number(e.target.value))}
+        />
+      </div>
+      <span className="player-time">
+        {formatTimestampMs(durationMs || sessionDurationMs)}
+      </span>
+    </div>
+  );
+});
 
 export interface PlayerControlsBarProps {
   scrubberTrackRef: RefObject<HTMLDivElement | null>;
   subTuneAnchorRef: RefObject<HTMLDivElement | null>;
-  displayedPositionMs: number;
+  playbackClock: PlaybackClock;
+  scrubbingMs: number | null;
+  isChromeHidden: boolean;
   durationMs: number;
   effectiveDurationMs: number;
   scrubPreview: ScrubPreviewState | null;
@@ -43,7 +166,7 @@ export interface PlayerControlsBarProps {
   onWakeChrome: () => void;
   onScrubTrackPointerMove: (clientX: number) => void;
   onScrubTrackPointerLeave: () => void;
-  onScrubPointerDown: () => void;
+  onScrubPointerDown: (currentMs: number) => void;
   onScrubPointerEnd: () => void;
   onScrubBlur: () => void;
   onScrubChange: (nextMs: number) => void;
@@ -70,10 +193,12 @@ export interface PlayerControlsBarProps {
   onToggleFullscreen: () => void;
 }
 
-export function PlayerControlsBar({
+export const PlayerControlsBar = memo(function PlayerControlsBar({
   scrubberTrackRef,
   subTuneAnchorRef,
-  displayedPositionMs,
+  playbackClock,
+  scrubbingMs,
+  isChromeHidden,
   durationMs,
   effectiveDurationMs,
   scrubPreview,
@@ -139,75 +264,23 @@ export function PlayerControlsBar({
       onPointerLeave={() => onHoverChange(false)}
       onFocus={onWakeChrome}
     >
-      <div className="player-scrubber">
-        <span className="player-time">{formatTimestampMs(displayedPositionMs)}</span>
-        <div
-          className="player-scrubber__track"
-          ref={scrubberTrackRef}
-          onPointerEnter={(e) => onScrubTrackPointerMove(e.clientX)}
-          onPointerMove={(e) => onScrubTrackPointerMove(e.clientX)}
-          onPointerLeave={onScrubTrackPointerLeave}
-        >
-          {scrubPreview && (
-            <div
-              className="scrub-preview"
-              data-testid="scrub-preview"
-              style={{ left: `${Math.max(8, Math.min(92, scrubPreview.ratio * 100))}%` }}
-            >
-              {scrubPreview.thumbUrl && (
-                <img
-                  src={scrubPreview.thumbUrl}
-                  alt=""
-                  className="scrub-preview__img"
-                  draggable={false}
-                />
-              )}
-              <div className="scrub-preview__meta">
-                <span className="scrub-preview__time">
-                  {formatTimestampMs(scrubPreview.ms)}
-                </span>
-                {scrubPreview.chapterTitle && (
-                  <span className="scrub-preview__chapter">{scrubPreview.chapterTitle}</span>
-                )}
-              </div>
-            </div>
-          )}
-
-          {chapters.length > 0 && (
-            <div className="player-scrubber__ticks" aria-hidden="true">
-              {chapters.map((ch, idx) => {
-                if (ch.start_ms <= 0 || ch.start_ms >= effectiveDurationMs) return null;
-                const pct = (ch.start_ms / effectiveDurationMs) * 100;
-                return (
-                  <span
-                    key={`${ch.start_ms}-${idx}`}
-                    className="player-scrubber__tick"
-                    style={{ left: `${pct}%` }}
-                    title={ch.title || `Chapter ${idx + 1}`}
-                  />
-                );
-              })}
-            </div>
-          )}
-
-          <input
-            type="range"
-            min={0}
-            max={effectiveDurationMs}
-            step={1000}
-            value={Math.min(displayedPositionMs, effectiveDurationMs)}
-            aria-label="Seek position"
-            onPointerDown={onScrubPointerDown}
-            onPointerUp={onScrubPointerEnd}
-            onPointerCancel={onScrubPointerEnd}
-            onBlur={onScrubBlur}
-            onChange={(e) => onScrubChange(Number(e.target.value))}
-          />
-        </div>
-        <span className="player-time">
-          {formatTimestampMs(durationMs || session?.duration_ms)}
-        </span>
-      </div>
+      <PlayerScrubber
+        scrubberTrackRef={scrubberTrackRef}
+        playbackClock={playbackClock}
+        scrubbingMs={scrubbingMs}
+        isChromeHidden={isChromeHidden}
+        durationMs={durationMs}
+        sessionDurationMs={session?.duration_ms}
+        effectiveDurationMs={effectiveDurationMs}
+        scrubPreview={scrubPreview}
+        chapters={chapters}
+        onScrubTrackPointerMove={onScrubTrackPointerMove}
+        onScrubTrackPointerLeave={onScrubTrackPointerLeave}
+        onScrubPointerDown={onScrubPointerDown}
+        onScrubPointerEnd={onScrubPointerEnd}
+        onScrubBlur={onScrubBlur}
+        onScrubChange={onScrubChange}
+      />
 
       <div
         className="player-bar"
@@ -579,4 +652,4 @@ export function PlayerControlsBar({
       </div>
     </footer>
   );
-}
+});

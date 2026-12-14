@@ -647,6 +647,7 @@ test('VobSubCanvasRenderer renders via requestVideoFrameCallback, honors timeOff
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 720, height: 480 }),
   };
 
+  let videoRectReads = 0;
   const mockVideo = {
     currentTime: 2.5,
     paused: false,
@@ -655,7 +656,10 @@ test('VobSubCanvasRenderer renders via requestVideoFrameCallback, honors timeOff
     videoHeight: 480,
     clientWidth: 720,
     clientHeight: 480,
-    getBoundingClientRect: () => ({ left: 0, top: 0, width: 720, height: 480 }),
+    getBoundingClientRect: () => {
+      videoRectReads += 1;
+      return { left: 0, top: 0, width: 720, height: 480 };
+    },
     addEventListener: (ev: string, fn: () => void) => {
       if (!listeners.has(ev)) listeners.set(ev, new Set());
       listeners.get(ev)!.add(fn);
@@ -715,23 +719,32 @@ test('VobSubCanvasRenderer renders via requestVideoFrameCallback, honors timeOff
     assert.deepEqual(drawCalls[0], { dx: 100, dy: 200, dw: 4, dh: 2 });
     assert.ok(rvfcCallback, 'expected requestVideoFrameCallback to be registered while playing');
 
-    // Frame callback advancing past cue end (4.0s) clears canvas without drawing
+    // Frame callback advancing within same cue must NOT trigger forced DOM layout reads
     const cb = rvfcCallback as (now: number, meta: { mediaTime?: number }) => void;
+    const rectReadsAfterLoad = videoRectReads;
+    cb(16, { mediaTime: 2.6 });
+    cb(32, { mediaTime: 2.7 });
+    assert.equal(videoRectReads, rectReadsAfterLoad);
+
+    // Frame callback advancing past cue end (4.0s) clears canvas without re-reading layout
     const clearsBefore = clearCount;
-    cb(16, { mediaTime: 4.5 });
+    cb(48, { mediaTime: 4.5 });
     assert.equal(drawCalls.length, 1);
     assert.equal(clearCount, clearsBefore + 1);
+    assert.equal(videoRectReads, rectReadsAfterLoad);
 
     // Shifting timeOffsetMs by +1000ms delays cue to [3.0s, 5.0s); video.currentTime=2.5 -> inactive, 3.5 -> active
     mockVideo.currentTime = 3.5;
     renderer.setTimeOffsetMs(1000);
     assert.equal(drawCalls.length, 2);
 
-    // Dispose cancels rVFC, detaches listeners, and clears canvas
+    // Dispose cancels rVFC, detaches listeners, clears canvas, and shrinks backing store to 0x0
     const clearsBeforeDispose = clearCount;
     renderer.dispose();
     assert.equal(canceledRvfcHandle, 42);
     assert.equal(clearCount, clearsBeforeDispose + 1);
+    assert.equal(mockCanvas.width, 0);
+    assert.equal(mockCanvas.height, 0);
     for (const set of listeners.values()) {
       assert.equal(set.size, 0);
     }

@@ -530,12 +530,22 @@ test.describe('Client-side Subtitles Browser E2E (ASS WOFF2 Subset + Chunked PGS
     await expect.poll(() => countOpaquePixels('bitmap'), { timeout: 10_000 }).toBeGreaterThan(500);
     const vobsubPixels = await countOpaquePixels('bitmap');
 
-    // Verify all three switches happened with strictly 1 playback session (zero burn-in renegotiation).
+    // Switch back to ASS track (index 2) to verify JASSUB remounts cleanly on a fresh canvas
+    // without throwing transferControlToOffscreen InvalidStateError or falling back to burn-in.
+    await page.evaluate(() => {
+      const v = document.querySelector('video');
+      if (v) v.currentTime = 1.5;
+    });
+    await subSelect.selectOption('2');
+    await expect.poll(() => countOpaquePixels('ass'), { timeout: 15_000 }).toBeGreaterThan(200);
+    const assReenterPixels = await countOpaquePixels('ass');
+
+    // Verify all switches happened with strictly 1 playback session (zero burn-in renegotiation).
     expect(fetched.sessionPosts).toBe(1);
     expect(pageErrors).toEqual([]);
 
     console.log(
-      `SUBTITLES_ALL_MODES_E2E_METRICS ass_px=${assPixels} ass_subset_hits=${fetched.assSubsetFontHits} raw_font_hits=${fetched.rawFontHits} ` +
+      `SUBTITLES_ALL_MODES_E2E_METRICS ass_px=${assPixels} ass_reenter_px=${assReenterPixels} ass_subset_hits=${fetched.assSubsetFontHits} raw_font_hits=${fetched.rawFontHits} ` +
         `pgs_w0_px=${pgsWin0Pixels} pgs_w1_px=${pgsWin1Pixels} pgs_full_hits=${fetched.pgsFullHits} ` +
         `vobsub_px=${vobsubPixels} sessions=${fetched.sessionPosts} page_errors=${pageErrors.length}`,
     );

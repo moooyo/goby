@@ -6,7 +6,12 @@ import type {
 } from '../../../../shared/nativeSdk.ts';
 import { ThroughputAbrController } from './abr.ts';
 import { CmafFrameError, CmafFragmentFramer } from './cmafFramer.ts';
-import { type WasmAudioDecoder, WasmAudioWorkerClient } from './wasmAudioClient.ts';
+import {
+  acquireSharedWasmAudioDecoder,
+  releaseSharedWasmAudioDecoder,
+  type WasmAudioDecoder,
+  WasmAudioWorkerClient,
+} from './wasmAudioClient.ts';
 
 interface ManagedMediaSourceCtor {
   new (): ManagedMediaSourceInstance;
@@ -37,6 +42,7 @@ export interface NativeMediaFramePlayerOptions {
   manifest: NativeStreamManifestDTO;
   resolveUrl: (rawPath: string) => string;
   startSec?: number;
+  initialAudioTrackIdx?: number;
   onReady?: () => void;
   onVideoVariantChanged?: (variant: NativeStreamVideoVariantDTO, index: number) => void;
   onAudioTrackChanged?: (track: NativeStreamAudioTrackDTO) => void;
@@ -103,6 +109,13 @@ interface TrackPipeline {
   pendingRewindSec: number | null;
   quotaRetries: number;
   quotaRetryTimer: ReturnType<typeof setTimeout> | null;
+  pausedForForwardBuffer: boolean;
+  backpressureWake: Array<() => void>;
+}
+
+interface PrefetchedFetch {
+  readonly controller: AbortController;
+  readonly promise: Promise<Response>;
 }
 
 function isQuotaExceededError(err: unknown): boolean {
@@ -170,13 +183,16 @@ export class NativeMediaFramePlayer {
   private readonly onFallback?: (reason: string, detail?: NativeFallbackDetail) => void;
   private readonly onError?: (message: string) => void;
   private wasmAudio: WasmAudioDecoder | null = null;
-  private readonly ownsWasmAudio: boolean;
+  private readonly usesPooledWasmAudio: boolean;
   private readonly engine: DetectedMseEngine;
 
   private readonly videoVariants: NativeStreamVideoVariantDTO[];
   private readonly audioTracks: NativeStreamAudioTrackDTO[];
+  private readonly initialAudioTrack: NativeStreamTrackDTO | undefined;
   private readonly abr = new ThroughputAbrController();
   private readonly initCache = new Map<string, Uint8Array>();
+  private readonly prefetchedInit = new Map<string, PrefetchedFetch>();
+  private readonly prefetchedSeg = new Map<string, PrefetchedFetch>();
 
   private mediaSource: ManagedMediaSourceInstance | MediaSource | null = null;
   private objectUrl: string | null = null;
@@ -191,7 +207,6 @@ export class NativeMediaFramePlayer {
   private lastGapJumpAtMs = -Infinity;
   private stallPendingGapCheck = false;
   private mmsStreamingAllowed = true;
-  private backpressureWake: Array<() => void> = [];
 
   // Tighter buffer bounds for ManagedMediaSource (iOS Safari memory budget).
   // bufferAheadSec shrinks dynamically under QuotaExceededError pressure.
@@ -210,7 +225,7 @@ export class NativeMediaFramePlayer {
     this.onFallback = opts.onFallback;
     this.onError = opts.onError;
     this.wasmAudio = opts.wasmAudioDecoder ?? null;
-    this.ownsWasmAudio = !opts.wasmAudioDecoder;
+    this.usesPooledWasmAudio = !opts.wasmAudioDecoder;
     this.engine = engine;
 
     this.videoVariants = (opts.manifest.video_variants ?? []).filter((v) =>
@@ -219,8 +234,23 @@ export class NativeMediaFramePlayer {
     this.audioTracks = (opts.manifest.audio_tracks ?? []).filter((a) =>
       engine.ctor.isTypeSupported(trackMimeType('audio', a.codec)),
     );
-    const defaultAudio = this.audioTracks.find((a) => a.is_default) ?? this.audioTracks[0];
+    const requestedAudio =
+      opts.initialAudioTrackIdx !== undefined
+        ? this.audioTracks.find((a) => a.index === opts.initialAudioTrackIdx)
+        : undefined;
+    const defaultAudio =
+      requestedAudio ?? this.audioTracks.find((a) => a.is_default) ?? this.audioTracks[0];
     this.activeAudioTrackIdx = defaultAudio ? defaultAudio.index : -1;
+    this.initialAudioTrack = requestedAudio
+      ? {
+          codec: requestedAudio.codec,
+          init_url: requestedAudio.init_url,
+          segment_url_template: requestedAudio.segment_url_template,
+          seek_url_template: requestedAudio.seek_url_template,
+          wasm_raw: requestedAudio.wasm_raw,
+          channels: requestedAudio.channels,
+        }
+      : opts.manifest.audio;
 
     if (engine.kind === 'managed') {
       this.evictBehindSec = 15;
@@ -339,6 +369,99 @@ export class NativeMediaFramePlayer {
     this.video.addEventListener('playing', this.handleVideoPlaying);
     this.video.addEventListener('waiting', this.handleVideoStall);
     this.video.addEventListener('stalled', this.handleVideoStall);
+
+    // Overlap initial init.mp4 + first segment fetches and WASM audio compilation
+    // with MediaSource sourceopen so TTFF does not pay a sequential RTT waterfall.
+    this.prefetchInitialTracks();
+  }
+
+  private computeInitialPullPosition(
+    track: NativeStreamTrackDTO,
+    fromMs: number,
+  ): { segIdx: number; pendingSeekMs: number | null; knownTotalSegs: number } {
+    const gridMs = this.manifest.grid_duration_ms > 0 ? this.manifest.grid_duration_ms : 4000;
+    const durationMs = this.manifest.duration_ms > 0 ? this.manifest.duration_ms : 0;
+    const defaultTotalSegs =
+      durationMs > 0 ? Math.max(1, Math.ceil(durationMs / gridMs)) : Number.POSITIVE_INFINITY;
+    const hasVariableGopSeek = Boolean(track.seek_url_template);
+    const knownTotalSegs = hasVariableGopSeek ? Number.POSITIVE_INFINITY : defaultTotalSegs;
+    let segIdx = Math.max(0, Math.floor(fromMs / gridMs));
+    if (!hasVariableGopSeek && Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
+      segIdx = knownTotalSegs - 1;
+    }
+    const pendingSeekMs = fromMs > 0 && hasVariableGopSeek ? Math.floor(fromMs) : null;
+    return { segIdx, pendingSeekMs, knownTotalSegs };
+  }
+
+  private startPrefetch(cache: Map<string, PrefetchedFetch>, url: string): void {
+    if (cache.has(url)) return;
+    const controller = new AbortController();
+    const promise = fetch(url, { signal: controller.signal, credentials: 'omit' });
+    // Prevent unhandled rejection if destroyed or aborted before consumption.
+    promise.catch(() => undefined);
+    cache.set(url, { controller, promise });
+  }
+
+  private prefetchInitialTracks(): void {
+    const startMs = Math.round(this.startSec * 1000);
+    const initialTracks: NativeStreamTrackDTO[] = [];
+    if (this.manifest.video) initialTracks.push(this.manifest.video);
+    if (this.initialAudioTrack) initialTracks.push(this.initialAudioTrack);
+
+    for (const track of initialTracks) {
+      if (track.wasm_raw) {
+        this.getWasmAudioDecoder().prewarm?.();
+      } else if (track.init_url) {
+        try {
+          const initUrl = this.resolveUrl(track.init_url);
+          if (!this.initCache.has(initUrl)) {
+            this.startPrefetch(this.prefetchedInit, initUrl);
+          }
+        } catch {
+          // Defer invalid URL error handling to pumpTrack after sourceopen.
+        }
+      }
+
+      try {
+        const { segIdx, pendingSeekMs } = this.computeInitialPullPosition(track, startMs);
+        const segUrl = this.buildSegmentUrl(track, segIdx, pendingSeekMs);
+        this.startPrefetch(this.prefetchedSeg, segUrl);
+      } catch {
+        // Defer invalid URL error handling to pumpTrack after sourceopen.
+      }
+    }
+  }
+
+  private abortAllPrefetches(): void {
+    for (const entry of this.prefetchedInit.values()) {
+      entry.controller.abort();
+    }
+    this.prefetchedInit.clear();
+    for (const entry of this.prefetchedSeg.values()) {
+      entry.controller.abort();
+    }
+    this.prefetchedSeg.clear();
+  }
+
+  private fetchWithPrefetch(
+    cache: Map<string, PrefetchedFetch>,
+    url: string,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    const prefetched = cache.get(url);
+    if (!prefetched) {
+      return fetch(url, { signal, credentials: 'omit' });
+    }
+    cache.delete(url);
+    if (signal.aborted) {
+      prefetched.controller.abort();
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    const forwardAbort = () => prefetched.controller.abort();
+    signal.addEventListener('abort', forwardAbort, { once: true });
+    return prefetched.promise.finally(() => {
+      signal.removeEventListener('abort', forwardAbort);
+    });
   }
 
   destroy(): void {
@@ -347,6 +470,7 @@ export class NativeMediaFramePlayer {
     this.pendingInitialSeekSec = null;
     this.lastGapJumpTarget = null;
     this.stallPendingGapCheck = false;
+    this.abortAllPrefetches();
 
     this.video.removeEventListener('seeking', this.handleVideoSeeking);
     this.video.removeEventListener('timeupdate', this.handleVideoTimeUpdate);
@@ -354,6 +478,7 @@ export class NativeMediaFramePlayer {
     this.video.removeEventListener('waiting', this.handleVideoStall);
     this.video.removeEventListener('stalled', this.handleVideoStall);
 
+    this.wakeAllBackpressure();
     for (const tp of this.tracks) {
       tp.epoch += 1;
       tp.pendingRewindSec = null;
@@ -366,7 +491,6 @@ export class NativeMediaFramePlayer {
       tp.ops.length = 0;
     }
     this.tracks = [];
-    this.wakeBackpressure();
 
     if (this.mediaSource) {
       this.mediaSource.removeEventListener('sourceopen', this.handleSourceOpen);
@@ -392,7 +516,9 @@ export class NativeMediaFramePlayer {
       this.objectUrl = null;
     }
     if (this.wasmAudio) {
-      if (this.ownsWasmAudio) {
+      if (this.usesPooledWasmAudio && this.wasmAudio instanceof WasmAudioWorkerClient) {
+        releaseSharedWasmAudioDecoder(this.wasmAudio);
+      } else if (this.usesPooledWasmAudio) {
         this.wasmAudio.destroy();
       } else {
         this.wasmAudio.reset();
@@ -403,7 +529,7 @@ export class NativeMediaFramePlayer {
 
   private getWasmAudioDecoder(): WasmAudioDecoder {
     if (!this.wasmAudio) {
-      this.wasmAudio = new WasmAudioWorkerClient();
+      this.wasmAudio = acquireSharedWasmAudioDecoder();
     }
     return this.wasmAudio;
   }
@@ -576,12 +702,19 @@ export class NativeMediaFramePlayer {
 
   private handleStartStreaming = (): void => {
     this.mmsStreamingAllowed = true;
-    this.wakeBackpressure();
+    this.wakeAllBackpressure();
   };
 
   private handleEndStreaming = (): void => {
     this.mmsStreamingAllowed = false;
   };
+
+  private isMediaSourceWritable(): boolean {
+    return (
+      this.mediaSource !== null &&
+      (this.mediaSource.readyState === 'open' || this.mediaSource.readyState === 'ended')
+    );
+  }
 
   private handleSourceOpen = (): void => {
     if (this.destroyed || !this.mediaSource) return;
@@ -593,8 +726,8 @@ export class NativeMediaFramePlayer {
       if (this.manifest.video) {
         this.tracks.push(this.createTrackPipeline('video', this.manifest.video));
       }
-      if (this.manifest.audio) {
-        this.tracks.push(this.createTrackPipeline('audio', this.manifest.audio));
+      if (this.initialAudioTrack) {
+        this.tracks.push(this.createTrackPipeline('audio', this.initialAudioTrack));
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to initialize SourceBuffers';
@@ -611,6 +744,10 @@ export class NativeMediaFramePlayer {
         // Ignore initial seek rejection before first frame.
       }
     }
+
+    // Enable initial PTS/IDR gap check so non-zero start PTS (e.g. 42ms MKV)
+    // nudges cleanly on first updateend even while paused.
+    this.stallPendingGapCheck = true;
 
     const startMs = Math.round(this.startSec * 1000);
     for (const tp of this.tracks) {
@@ -641,6 +778,8 @@ export class NativeMediaFramePlayer {
       pendingRewindSec: null,
       quotaRetries: 0,
       quotaRetryTimer: null,
+      pausedForForwardBuffer: false,
+      backpressureWake: [],
     };
     sb.addEventListener('updateend', () => {
       if (tp.pendingRewindSec !== null && !tp.sourceBuffer.updating) {
@@ -649,6 +788,16 @@ export class NativeMediaFramePlayer {
         this.rewindTrackAfterForwardEviction(tp, rewindSec);
       }
       this.drainOps(tp);
+      // Wake per-track backpressure as soon as ops drain below threshold so
+      // paused pre-buffering never stalls waiting for timeupdate events.
+      if (
+        this.mmsStreamingAllowed &&
+        !tp.pausedForForwardBuffer &&
+        tp.ops.length < 4 &&
+        this.bufferedAheadSec(tp) < this.bufferAheadSec
+      ) {
+        this.wakeTrackBackpressure(tp);
+      }
       if (this.stallPendingGapCheck) {
         this.tryJumpBufferGap();
       }
@@ -683,6 +832,8 @@ export class NativeMediaFramePlayer {
     if (this.isTimeBufferedInAllTracks(targetSec)) {
       return;
     }
+    // Check for small leading PTS/IDR gaps on updateend even when seeking while paused.
+    this.stallPendingGapCheck = true;
     const targetMs = Math.max(0, Math.round(targetSec * 1000));
     for (const tp of this.tracks) {
       this.restartSingleTrack(tp, tp.track, tp.mimeType, targetMs, null);
@@ -694,9 +845,14 @@ export class NativeMediaFramePlayer {
     const nowSec = this.video.currentTime;
     for (const tp of this.tracks) {
       this.evictBehind(tp, nowSec);
-    }
-    if (this.shouldResumePumping()) {
-      this.wakeBackpressure();
+      if (
+        this.mmsStreamingAllowed &&
+        tp.ops.length < 4 &&
+        this.bufferedAheadSec(tp) < this.resumeBufferAheadSec
+      ) {
+        tp.pausedForForwardBuffer = false;
+        this.wakeTrackBackpressure(tp);
+      }
     }
   };
 
@@ -749,7 +905,8 @@ export class NativeMediaFramePlayer {
       tp.initAppended = false;
     }
     tp.track = nextTrack;
-    this.wakeBackpressure();
+    tp.pausedForForwardBuffer = false;
+    this.wakeTrackBackpressure(tp);
 
     if (this.mediaSource?.readyState === 'open' && !tp.sourceBuffer.updating) {
       try {
@@ -778,7 +935,7 @@ export class NativeMediaFramePlayer {
   }
 
   private rewindTrackAfterForwardEviction(tp: TrackPipeline, rewindSec: number): void {
-    if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return;
+    if (this.destroyed || !this.isMediaSourceWritable()) return;
     tp.epoch += 1;
     const myEpoch = tp.epoch;
     if (tp.quotaRetryTimer !== null) {
@@ -789,9 +946,10 @@ export class NativeMediaFramePlayer {
     tp.ops = tp.ops.filter((op) => op.kind === 'changeType');
     tp.eosReceived = false;
     tp.initSent = tp.initAppended;
-    this.wakeBackpressure();
+    tp.pausedForForwardBuffer = false;
+    this.wakeTrackBackpressure(tp);
 
-    if (!tp.sourceBuffer.updating) {
+    if (this.mediaSource!.readyState === 'open' && !tp.sourceBuffer.updating) {
       try {
         tp.sourceBuffer.abort();
       } catch {
@@ -846,7 +1004,7 @@ export class NativeMediaFramePlayer {
       return true;
     }
 
-    const resp = await fetch(initUrl, { signal, credentials: 'omit' });
+    const resp = await this.fetchWithPrefetch(this.prefetchedInit, initUrl, signal);
     if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return false;
     if (!resp.ok) {
       if (isNonRetryableHttpStatus(resp.status)) {
@@ -917,19 +1075,10 @@ export class NativeMediaFramePlayer {
     myEpoch: number,
     signal: AbortSignal,
   ): Promise<void> {
-    const gridMs = this.manifest.grid_duration_ms > 0 ? this.manifest.grid_duration_ms : 4000;
-    const durationMs = this.manifest.duration_ms > 0 ? this.manifest.duration_ms : 0;
-    const defaultTotalSegs =
-      durationMs > 0 ? Math.max(1, Math.ceil(durationMs / gridMs)) : Number.POSITIVE_INFINITY;
-    const hasVariableGopSeek = Boolean(tp.track.seek_url_template);
-
-    let knownTotalSegs = hasVariableGopSeek ? Number.POSITIVE_INFINITY : defaultTotalSegs;
-    let segIdx = Math.max(0, Math.floor(fromMs / gridMs));
-    if (!hasVariableGopSeek && Number.isFinite(knownTotalSegs) && segIdx >= knownTotalSegs) {
-      segIdx = knownTotalSegs - 1;
-    }
-
-    let pendingSeekMs: number | null = fromMs > 0 && hasVariableGopSeek ? Math.floor(fromMs) : null;
+    const initPos = this.computeInitialPullPosition(tp.track, fromMs);
+    let knownTotalSegs = initPos.knownTotalSegs;
+    let segIdx = initPos.segIdx;
+    let pendingSeekMs: number | null = initPos.pendingSeekMs;
     let segRetries = 0;
     let wasmFirstInEpoch = true;
     const framer = new CmafFragmentFramer();
@@ -947,9 +1096,6 @@ export class NativeMediaFramePlayer {
       if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
 
       try {
-        const initReady = await this.ensureTrackInit(tp, myEpoch, signal);
-        if (!initReady || this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
-
         let url: string;
         try {
           url = this.buildSegmentUrl(tp.track, segIdx, pendingSeekMs);
@@ -958,8 +1104,22 @@ export class NativeMediaFramePlayer {
           return;
         }
 
+        // Launch init.mp4 and the first media segment in parallel on the wire,
+        // while keeping SourceBuffer.appendBuffer strictly ordered (init first).
+        const initPromise = this.ensureTrackInit(tp, myEpoch, signal);
+        const segPromise = this.fetchWithPrefetch(this.prefetchedSeg, url, signal);
+        segPromise.catch(() => undefined);
+
+        const initReady = await initPromise;
+        if (!initReady || this.destroyed || myEpoch !== tp.epoch || signal.aborted) {
+          void segPromise
+            .then((r) => r.body?.cancel().catch(() => undefined))
+            .catch(() => undefined);
+          return;
+        }
+
         framer.reset();
-        const resp = await fetch(url, { signal, credentials: 'omit' });
+        const resp = await segPromise;
         if (this.destroyed || myEpoch !== tp.epoch || signal.aborted) return;
         if (!resp.ok) {
           // Past-the-end 404 on sequential pull signals clean end-of-stream.
@@ -1122,15 +1282,19 @@ export class NativeMediaFramePlayer {
   }
 
   private drainOps(tp: TrackPipeline): void {
-    if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return;
+    // Allow readyState === 'ended' because MSE transitions 'ended' -> 'open'
+    // when appendBuffer()/remove() runs (e.g. seeking backward after playback ends).
+    if (this.destroyed || !this.isMediaSourceWritable()) return;
     while (!tp.sourceBuffer.updating && tp.ops.length > 0) {
       const next = tp.ops[0]!;
       if (next.kind === 'abort') {
         tp.ops.shift();
-        try {
-          tp.sourceBuffer.abort();
-        } catch {
-          // Safe to ignore when SourceBuffer has no active segment parser state.
+        if (this.mediaSource!.readyState === 'open') {
+          try {
+            tp.sourceBuffer.abort();
+          } catch {
+            // Safe to ignore when SourceBuffer has no active segment parser state.
+          }
         }
         continue;
       }
@@ -1229,7 +1393,7 @@ export class NativeMediaFramePlayer {
   }
 
   private evictBehind(tp: TrackPipeline, nowSec: number, behindWindow = this.evictBehindSec): boolean {
-    if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return false;
+    if (this.destroyed || !this.isMediaSourceWritable()) return false;
     if (tp.sourceBuffer.updating) return false;
     const br = tp.sourceBuffer.buffered;
     if (br.length === 0) return false;
@@ -1248,7 +1412,7 @@ export class NativeMediaFramePlayer {
   }
 
   private evictForward(tp: TrackPipeline, nowSec: number, keepAheadSec = 6): number | null {
-    if (this.destroyed || !this.mediaSource || this.mediaSource.readyState !== 'open') return null;
+    if (this.destroyed || !this.isMediaSourceWritable()) return null;
     if (tp.sourceBuffer.updating) return null;
     const br = tp.sourceBuffer.buffered;
     if (br.length === 0) return null;
@@ -1278,24 +1442,21 @@ export class NativeMediaFramePlayer {
     return 0;
   }
 
-  private shouldResumePumping(): boolean {
-    if (!this.mmsStreamingAllowed) return false;
-    return this.tracks.some((tp) => this.bufferedAheadSec(tp) < this.resumeBufferAheadSec && tp.ops.length < 4);
-  }
-
   private async waitForBufferBudget(tp: TrackPipeline, myEpoch: number, signal: AbortSignal): Promise<void> {
-    while (
-      !this.destroyed &&
-      myEpoch === tp.epoch &&
-      !signal.aborted &&
-      (!this.mmsStreamingAllowed ||
-        tp.ops.length >= 6 ||
-        this.bufferedAheadSec(tp) >= this.bufferAheadSec)
-    ) {
+    while (!this.destroyed && myEpoch === tp.epoch && !signal.aborted) {
+      const ahead = this.bufferedAheadSec(tp);
+      if (ahead >= this.bufferAheadSec) {
+        tp.pausedForForwardBuffer = true;
+      } else if (tp.pausedForForwardBuffer && ahead < this.resumeBufferAheadSec) {
+        tp.pausedForForwardBuffer = false;
+      }
+      if (this.mmsStreamingAllowed && tp.ops.length < 6 && !tp.pausedForForwardBuffer) {
+        return;
+      }
       await new Promise<void>((resolve) => {
         const onAbort = () => resolve();
         signal.addEventListener('abort', onAbort, { once: true });
-        this.backpressureWake.push(() => {
+        tp.backpressureWake.push(() => {
           signal.removeEventListener('abort', onAbort);
           resolve();
         });
@@ -1303,10 +1464,16 @@ export class NativeMediaFramePlayer {
     }
   }
 
-  private wakeBackpressure(): void {
-    if (this.backpressureWake.length === 0) return;
-    const callbacks = this.backpressureWake.splice(0, this.backpressureWake.length);
+  private wakeTrackBackpressure(tp: TrackPipeline): void {
+    if (tp.backpressureWake.length === 0) return;
+    const callbacks = tp.backpressureWake.splice(0, tp.backpressureWake.length);
     for (const cb of callbacks) cb();
+  }
+
+  private wakeAllBackpressure(): void {
+    for (const tp of this.tracks) {
+      this.wakeTrackBackpressure(tp);
+    }
   }
 
   private maybeEndOfStream(): void {

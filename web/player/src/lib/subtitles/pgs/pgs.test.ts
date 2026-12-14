@@ -651,6 +651,8 @@ test('PgsCanvasRenderer streams chunked windows on demand and prefetches next wi
 
   try {
     const listeners = new Map<string, Set<() => void>>();
+    let videoRectReads = 0;
+    let canvasRectReads = 0;
     const video = {
       currentTime: 2.5,
       paused: true,
@@ -659,7 +661,10 @@ test('PgsCanvasRenderer streams chunked windows on demand and prefetches next wi
       clientHeight: 1080,
       videoWidth: 1920,
       videoHeight: 1080,
-      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+      getBoundingClientRect: () => {
+        videoRectReads += 1;
+        return { left: 0, top: 0, width: 1920, height: 1080 };
+      },
       addEventListener: (ev: string, fn: () => void) => {
         if (!listeners.has(ev)) listeners.set(ev, new Set());
         listeners.get(ev)!.add(fn);
@@ -686,7 +691,10 @@ test('PgsCanvasRenderer streams chunked windows on demand and prefetches next wi
       height: 0,
       style: { pointerEvents: '' },
       getContext: () => fakeCtx,
-      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+      getBoundingClientRect: () => {
+        canvasRectReads += 1;
+        return { left: 0, top: 0, width: 1920, height: 1080 };
+      },
     } as unknown as HTMLCanvasElement;
 
     const renderer = new PgsCanvasRenderer({
@@ -705,7 +713,28 @@ test('PgsCanvasRenderer streams chunked windows on demand and prefetches next wi
     assert.ok(!requestedUrls.some((u) => u.includes('/pgs/3.sup')));
     assert.ok(!requestedUrls.some((u) => u.includes('full.sup')));
 
+    // Steady-state timeupdate frames on the same cue must NOT trigger forced layout reflows.
+    const videoReadsAfterLoad = videoRectReads;
+    const canvasReadsAfterLoad = canvasRectReads;
+    for (const fn of listeners.get('timeupdate') ?? []) {
+      fn();
+      fn();
+      fn();
+    }
+    assert.equal(videoRectReads, videoReadsAfterLoad);
+    assert.equal(canvasRectReads, canvasReadsAfterLoad);
+
+    // Explicit resize event refreshes layout once.
+    for (const fn of listeners.get('resize') ?? []) {
+      fn();
+    }
+    assert.equal(videoRectReads, videoReadsAfterLoad + 1);
+    assert.equal(canvasRectReads, canvasReadsAfterLoad + 1);
+
     renderer.dispose();
+    // Dispose must release GPU framebuffer memory by resetting canvas backing store to 0x0.
+    assert.equal(canvas.width, 0);
+    assert.equal(canvas.height, 0);
   } finally {
     globalThis.fetch = origFetch;
   }

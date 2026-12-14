@@ -41,6 +41,11 @@ export type WasmAudioWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly kind: 'prewarm';
+      readonly wasmModuleUrl?: string;
+    }
+  | {
+      readonly id: number;
       readonly kind: 'reset';
     }
   | {
@@ -93,6 +98,12 @@ function handleRequest(req: WasmAudioWorkerRequest): Promise<{
   resp: WasmAudioWorkerResponse;
   transfer: Transferable[];
 }> {
+  if (req.kind === 'prewarm') {
+    return ensureModule(req.wasmModuleUrl ?? '/wasm/goby_audio.mjs').then(() => ({
+      resp: { id: req.id, ok: true },
+      transfer: [],
+    }));
+  }
   if (req.kind === 'reset') {
     if (modInstance && audioCtxPtr) {
       modInstance._goby_audio_reset(audioCtxPtr);

@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useState,
   type Dispatch,
   type MutableRefObject,
   type RefObject,
@@ -14,17 +15,17 @@ import {
   type BifThumbnailCache,
 } from '../../lib/bif.ts';
 import type { ScrubCommitTracker } from '../../lib/playbackTuning.ts';
+import type { PlaybackClock } from './playbackClock.ts';
 import type { ScrubPreviewState } from './types.ts';
 
 export interface UseScrubPreviewOptions {
   scrubberTrackRef: RefObject<HTMLDivElement | null>;
   markers: readonly MarkerDTO[] | undefined;
-  positionMs: number;
+  playbackClock: PlaybackClock;
   effectiveDurationMs: number;
   bifReadyNonce: number;
   bifCacheRef: MutableRefObject<BifThumbnailCache | null>;
   scrubTrackerRef: MutableRefObject<ScrubCommitTracker>;
-  scrubPreview: ScrubPreviewState | null;
   setScrubPreview: Dispatch<SetStateAction<ScrubPreviewState | null>>;
   setScrubbingMs: Dispatch<SetStateAction<number | null>>;
   ensureBifLoaded: () => void;
@@ -34,19 +35,34 @@ export interface UseScrubPreviewOptions {
 export function useScrubPreview({
   scrubberTrackRef,
   markers,
-  positionMs,
+  playbackClock,
   effectiveDurationMs,
   bifReadyNonce,
   bifCacheRef,
   scrubTrackerRef,
-  scrubPreview,
   setScrubPreview,
   setScrubbingMs,
   ensureBifLoaded,
   seekToMs,
 }: UseScrubPreviewOptions) {
   const chapters = useMemo(() => extractChapterMarkers(markers), [markers]);
-  const activeChapter = useMemo(() => findActiveChapter(chapters, positionMs), [chapters, positionMs]);
+  const [activeChapter, setActiveChapter] = useState<MarkerDTO | null>(null);
+
+  // Only update React state when playback crosses into a different chapter.
+  useEffect(() => {
+    if (chapters.length === 0) {
+      setActiveChapter((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const update = (posMs: number) => {
+      const next = findActiveChapter(chapters, posMs);
+      setActiveChapter((prev) =>
+        prev?.start_ms === next?.start_ms && prev?.title === next?.title ? prev : next,
+      );
+    };
+    update(playbackClock.getPositionMs());
+    return playbackClock.subscribe(update);
+  }, [chapters, playbackClock]);
 
   // Refresh active hover thumbnail once a lazy BIF fetch finishes.
   useEffect(() => {
@@ -97,14 +113,16 @@ export function useScrubPreview({
       }
       const thumbUrl = bifCacheRef.current?.getUrlAtMs(nextMs) ?? null;
       const ch = findActiveChapter(chapters, nextMs);
-      if (scrubPreview || scrubTrackerRef.current.isDragging()) {
-        setScrubPreview({
+      const isDragging = scrubTrackerRef.current.isDragging();
+      setScrubPreview((prev) => {
+        if (!prev && !isDragging) return prev;
+        return {
           ms: nextMs,
           ratio: Math.max(0, Math.min(1, nextMs / effectiveDurationMs)),
           thumbUrl,
           chapterTitle: ch?.title,
-        });
-      }
+        };
+      });
     },
     [
       scrubTrackerRef,
@@ -112,7 +130,6 @@ export function useScrubPreview({
       setScrubbingMs,
       bifCacheRef,
       chapters,
-      scrubPreview,
       setScrubPreview,
       effectiveDurationMs,
     ],

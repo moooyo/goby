@@ -6,6 +6,13 @@ import {
   shouldTickUpNextCountdown,
 } from '../../lib/upNext.ts';
 import type { UserPlaybackPrefs } from '../../lib/preferences.ts';
+import type { PlaybackClock } from './playbackClock.ts';
+
+function isSameMarker(a: MarkerDTO | undefined, b: MarkerDTO | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.kind === b.kind && a.start_ms === b.start_ms && a.end_ms === b.end_ms && a.title === b.title;
+}
 
 export interface UseUpNextAndMarkersOptions {
   itemId: number;
@@ -13,7 +20,7 @@ export interface UseUpNextAndMarkersOptions {
   nextEpisode: ItemSummary | null;
   loading: boolean;
   error: string;
-  positionMs: number;
+  playbackClock: PlaybackClock;
   durationMs: number;
   paused: boolean;
   ended: boolean;
@@ -32,7 +39,7 @@ export function useUpNextAndMarkers({
   nextEpisode,
   loading,
   error,
-  positionMs,
+  playbackClock,
   durationMs,
   paused,
   ended,
@@ -47,6 +54,8 @@ export function useUpNextAndMarkers({
   const [upNextDismissed, setUpNextDismissed] = useState(false);
   const [upNextCountdown, setUpNextCountdown] = useState<number>(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
   const [autoPlayNext, setAutoPlayNext] = useState<boolean>(prefs.auto_play_next);
+  const [upNextVisible, setUpNextVisible] = useState(false);
+  const [activeMarker, setActiveMarker] = useState<MarkerDTO | undefined>(undefined);
   const autoSkippedMarkersRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -56,6 +65,8 @@ export function useUpNextAndMarkers({
   useEffect(() => {
     setUpNextDismissed(false);
     setUpNextCountdown(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
+    setUpNextVisible(false);
+    setActiveMarker(undefined);
     autoSkippedMarkersRef.current.clear();
   }, [itemId]);
 
@@ -66,20 +77,53 @@ export function useUpNextAndMarkers({
     onPlayItem(nextEpisode.id, false);
   }, [nextEpisode, onPlayItem, flushDebouncedPrefs, sendStopOnce]);
 
-  const creditsMarker = session?.markers.find((m) => m.kind === 'credits');
-  const upNextVisible = Boolean(
-    nextEpisode &&
-      onPlayItem &&
-      !upNextDismissed &&
-      !loading &&
-      !error &&
-      shouldShowUpNext({
-        positionMs,
-        durationMs: durationMs || session?.duration_ms || 0,
-        ended,
-        creditsStartMs: creditsMarker?.start_ms,
-      }),
+  const creditsMarker = useMemo(
+    () => session?.markers.find((m) => m.kind === 'credits'),
+    [session?.markers],
   );
+
+  // Subscribe to PlaybackClock and only commit React state when upNextVisible
+  // or activeMarker actually crosses a boundary (a handful of times per video).
+  useEffect(() => {
+    const canShowUpNext = Boolean(nextEpisode && onPlayItem && !upNextDismissed && !loading && !error);
+    const effectiveDurMs = durationMs || session?.duration_ms || 0;
+    const markers = session?.markers;
+
+    const evaluate = (posMs: number) => {
+      const nextVisible =
+        canShowUpNext &&
+        shouldShowUpNext({
+          positionMs: posMs,
+          durationMs: effectiveDurMs,
+          ended,
+          creditsStartMs: creditsMarker?.start_ms,
+        });
+      setUpNextVisible((prev) => (prev === nextVisible ? prev : nextVisible));
+
+      const nextMarker = markers?.find(
+        (m) =>
+          (m.kind === 'intro' || m.kind === 'recap' || m.kind === 'credits') &&
+          posMs >= m.start_ms &&
+          posMs < m.end_ms - 1000,
+      );
+      setActiveMarker((prev) => (isSameMarker(prev, nextMarker) ? prev : nextMarker));
+    };
+
+    evaluate(playbackClock.getPositionMs());
+    return playbackClock.subscribe(evaluate);
+  }, [
+    playbackClock,
+    nextEpisode,
+    onPlayItem,
+    upNextDismissed,
+    loading,
+    error,
+    durationMs,
+    session?.duration_ms,
+    session?.markers,
+    ended,
+    creditsMarker,
+  ]);
 
   // Reset Up Next countdown only when card hides or auto-play is disabled.
   useEffect(() => {
@@ -109,13 +153,6 @@ export function useUpNextAndMarkers({
       handlePlayNextEpisode();
     }
   }, [upNextShouldTick, upNextCountdown, handlePlayNextEpisode]);
-
-  const activeMarker: MarkerDTO | undefined = session?.markers.find(
-    (m) =>
-      (m.kind === 'intro' || m.kind === 'recap' || m.kind === 'credits') &&
-      positionMs >= m.start_ms &&
-      positionMs < m.end_ms - 1000,
-  );
 
   // Honor user auto-skip Intro / Credits preferences at most once per marker interval.
   useEffect(() => {

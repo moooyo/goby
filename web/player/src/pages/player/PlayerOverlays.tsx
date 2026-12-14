@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from 'react';
+import { memo, useEffect, useRef, type RefObject } from 'react';
 import type { ItemSummary, MarkerDTO, PlaybackSessionResponse } from '../../lib/api.ts';
 import { formatEpisodeCode, formatSubtitleLabel, formatTimestampMs } from '../../lib/format.ts';
 import type { QualityOption } from '../../lib/quality.ts';
@@ -116,7 +116,7 @@ export interface PlayerOverlaysProps {
   onTogglePip: () => void;
 }
 
-export function PlayerOverlays({
+export const PlayerOverlays = memo(function PlayerOverlays({
   hudFeedback,
   loading,
   buffering,
@@ -570,4 +570,4 @@ export function PlayerOverlays({
       )}
     </>
   );
-}
+});

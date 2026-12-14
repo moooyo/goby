@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { ItemSummary } from '../../lib/api.ts';
 import { computeEpisodeProgressPct, groupEpisodesBySeason } from '../../lib/episodes.ts';
 import { formatEpisodeCode, formatTimestampMs } from '../../lib/format.ts';
@@ -14,7 +14,7 @@ export interface PlayerEpisodeDrawerProps {
   readonly onClose: () => void;
 }
 
-export function PlayerEpisodeDrawer({
+export const PlayerEpisodeDrawer = memo(function PlayerEpisodeDrawer({
   open,
   currentItemId,
   currentSeasonNum,
@@ -161,4 +161,4 @@ export function PlayerEpisodeDrawer({
       </aside>
     </div>
   );
-}
+});

@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../lib/api.ts';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, type PlaybackSessionResponse } from '../lib/api.ts';
 import { formatSubtitleLabel, msToSeconds, secondsToMs } from '../lib/format.ts';
 import { DEFAULT_RENDITION_LADDER, type QualityCap } from '../lib/quality.ts';
 import { DEFAULT_USER_PREFS, loadLocalPlaybackPrefs } from '../lib/preferences.ts';
 import { computeRetryResumeTargetMs, formatVideoMediaError } from '../lib/playbackHelpers.ts';
 import { formatVideoFitShortBadge } from '../lib/videoFit.ts';
 import { Icon, type IconName } from '../components/Icons';
+import { PlaybackClock } from './player/playbackClock.ts';
 import {
   BUFFERING_DEBOUNCE_MS,
   resolveStoredQualityCap,
@@ -30,6 +31,35 @@ import { PlayerOverlays } from './player/PlayerOverlays.tsx';
 import { PlayerStatsOverlay } from './player/PlayerStatsOverlay.tsx';
 import { PlayerTopBar } from './player/PlayerTopBar.tsx';
 
+const SecondarySubtitleOverlay = memo(function SecondarySubtitleOverlay({
+  session,
+  secondarySubIdx,
+  playbackClock,
+  subtitleOffsetMs,
+}: {
+  session: PlaybackSessionResponse | null;
+  secondarySubIdx: number;
+  playbackClock: PlaybackClock;
+  subtitleOffsetMs: number;
+}) {
+  const lines = useSecondarySubtitle({
+    session,
+    secondarySubIdx,
+    playbackClock,
+    subtitleOffsetMs,
+  });
+  if (lines.length === 0) return null;
+  return (
+    <div className="player-secondary-sub" data-testid="player-secondary-sub" aria-live="off">
+      {lines.map((line, i) => (
+        <div key={i} className="player-secondary-sub__line">
+          {line}
+        </div>
+      ))}
+    </div>
+  );
+});
+
 export function PlayerPage({
   itemId,
   assetId,
@@ -43,10 +73,15 @@ export function PlayerPage({
 }: PlayerPageProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const assCanvasRef = useRef<HTMLCanvasElement>(null);
+  const assContainerRef = useRef<HTMLDivElement>(null);
   const pgsCanvasRef = useRef<HTMLCanvasElement>(null);
   const scrubberTrackRef = useRef<HTMLDivElement>(null);
   const subTuneAnchorRef = useRef<HTMLDivElement>(null);
+  const playbackClockRef = useRef<PlaybackClock | null>(null);
+  if (!playbackClockRef.current) {
+    playbackClockRef.current = new PlaybackClock();
+  }
+  const playbackClock = playbackClockRef.current;
 
   const initialLocalPrefs = useMemo(() => loadLocalPlaybackPrefs(), []);
   const initialQualityCap = useMemo(
@@ -64,7 +99,6 @@ export function PlayerPage({
   const [playbackRate, setPlaybackRate] = useState<number>(initialLocalPrefs.playbackRate);
   const [isPip, setIsPip] = useState(false);
   const [ended, setEnded] = useState(false);
-  const [positionMs, setPositionMs] = useState(0);
   const [durationMs, setDurationMs] = useState(0);
 
   const [hoveringControls, setHoveringControls] = useState(false);
@@ -105,10 +139,10 @@ export function PlayerPage({
   // never needs to remount (preserving active fullscreen across Up Next transitions).
   if (trackedMediaKey !== mediaKey) {
     setTrackedMediaKey(mediaKey);
+    playbackClock.reset(0);
     setPaused(true);
     setBuffering(false);
     setEnded(false);
-    setPositionMs(0);
     setDurationMs(0);
     setControlsFocused(false);
     setShowShortcuts(false);
@@ -177,6 +211,13 @@ export function PlayerPage({
     };
   }, [mediaKey]);
 
+  const emitPositionMs = useCallback(
+    (ms: number) => {
+      playbackClock.emit(ms);
+    },
+    [playbackClock],
+  );
+
   const handleAssetReset = useCallback(() => {
     clearBuffering();
     setScrubbingMs(null);
@@ -231,7 +272,7 @@ export function PlayerPage({
     userSubTouchedRef,
     renegotiateNonce,
     setRenegotiateNonce,
-    setPositionMs,
+    onPositionMs: emitPositionMs,
     setDurationMs,
     setEnded,
     setIsPip,
@@ -252,7 +293,7 @@ export function PlayerPage({
 
   const { vttBlobUrl } = useSubtitleRenderer({
     videoRef,
-    assCanvasRef,
+    assContainerRef,
     pgsCanvasRef,
     session,
     selectedSubIdx,
@@ -269,10 +310,10 @@ export function PlayerPage({
       if (!video) return;
       const safeMs = Math.max(0, targetMs);
       video.currentTime = msToSeconds(safeMs);
-      setPositionMs(safeMs);
+      playbackClock.emit(safeMs);
       latestPosMsRef.current = safeMs;
     },
-    [latestPosMsRef],
+    [latestPosMsRef, playbackClock],
   );
 
   const {
@@ -291,7 +332,7 @@ export function PlayerPage({
     nextEpisode,
     loading,
     error,
-    positionMs,
+    playbackClock,
     durationMs,
     paused,
     ended,
@@ -342,7 +383,7 @@ export function PlayerPage({
     latestDurMsRef,
     mutedRef,
     playbackRateRef,
-    setPositionMs,
+    onPositionMs: emitPositionMs,
     setVolume,
     setMuted,
     setPlaybackRate,
@@ -397,13 +438,6 @@ export function PlayerPage({
     onNotify,
   });
 
-  const secondarySubLines = useSecondarySubtitle({
-    session,
-    secondarySubIdx,
-    positionMs,
-    subtitleOffsetMs,
-  });
-
   const effectiveDurationMs = Math.max(durationMs, session?.duration_ms ?? 0, 1);
 
   const {
@@ -415,12 +449,11 @@ export function PlayerPage({
   } = useScrubPreview({
     scrubberTrackRef,
     markers: session?.markers,
-    positionMs,
+    playbackClock,
     effectiveDurationMs,
     bifReadyNonce,
     bifCacheRef,
     scrubTrackerRef,
-    scrubPreview,
     setScrubPreview,
     setScrubbingMs,
     ensureBifLoaded,
@@ -515,8 +548,9 @@ export function PlayerPage({
     itemId,
     item,
     artworkUrl: mediaArtworkUrl,
+    videoRef,
+    latestPosMsRef,
     paused,
-    positionMs,
     durationMs: effectiveDurationMs,
     playbackRate,
     nextEpisode,
@@ -538,7 +572,7 @@ export function PlayerPage({
     onNextEpisode: handlePlayNextEpisode,
   });
 
-  async function handleToggleWatched() {
+  const handleToggleWatched = useCallback(async () => {
     if (!item) return;
     try {
       const updated = await api.setWatched(item.id, !item.user_state.watched);
@@ -550,9 +584,9 @@ export function PlayerPage({
     } catch {
       onNotify('Unable to update watched status.');
     }
-  }
+  }, [item, setItem, onStateChanged, onNotify]);
 
-  async function handleToggleFavorite() {
+  const handleToggleFavorite = useCallback(async () => {
     if (!item) return;
     try {
       const updated = await api.setFavorite(item.id, !item.user_state.favorite);
@@ -564,7 +598,7 @@ export function PlayerPage({
     } catch {
       onNotify('Unable to update favorite status.');
     }
-  }
+  }, [item, setItem, onStateChanged, onNotify]);
 
   const handleAdjustSubtitleOffsetMs = useCallback((delta: number) => {
     setSubtitleOffsetMs((v) => Math.max(-30_000, Math.min(30_000, v + delta)));
@@ -574,7 +608,61 @@ export function PlayerPage({
     setSubtitleOffsetMs(0);
   }, []);
 
-  const displayedPositionMs = scrubbingMs ?? positionMs;
+  const handleCloseShortcuts = useCallback(() => setShowShortcuts(false), []);
+  const handleCloseMobileSheet = useCallback(() => setShowMobileSheet(false), []);
+  const handleCloseEpisodes = useCallback(() => setShowEpisodes(false), []);
+  const handleCloseStats = useCallback(() => setShowStats(false), []);
+  const handleToggleEpisodes = useCallback(() => setShowEpisodes((v) => !v), []);
+  const handleToggleStats = useCallback(() => setShowStats((v) => !v), []);
+  const handleToggleShortcuts = useCallback(() => setShowShortcuts((v) => !v), []);
+  const handleToggleSubTune = useCallback(() => setShowSubTune((v) => !v), []);
+  const handleCloseSubTune = useCallback(() => setShowSubTune(false), []);
+  const handleToggleMobileSheet = useCallback(() => setShowMobileSheet((v) => !v), []);
+  const handleToggleWatchedClick = useCallback(() => {
+    void handleToggleWatched();
+  }, [handleToggleWatched]);
+  const handleToggleFavoriteClick = useCallback(() => {
+    void handleToggleFavorite();
+  }, [handleToggleFavorite]);
+  const handlePlaybackRateSelect = useCallback(
+    (rate: number) => updatePlaybackRate(rate, true),
+    [updatePlaybackRate],
+  );
+  const handleScrubTrackPointerLeave = useCallback(() => {
+    if (!scrubTrackerRef.current.isDragging()) {
+      setScrubPreview(null);
+    }
+  }, [scrubTrackerRef]);
+  const handleScrubPointerDown = useCallback(
+    (currentMs: number) => {
+      ensureBifLoaded();
+      scrubTrackerRef.current.beginPointerDrag(currentMs);
+      setScrubbingMs(currentMs);
+    },
+    [ensureBifLoaded, scrubTrackerRef],
+  );
+  const handleScrubPointerEnd = useCallback(() => {
+    commitActiveScrub();
+    setScrubPreview(null);
+  }, [commitActiveScrub]);
+  const handleControlPlayPause = useCallback(() => togglePlayPause(false), [togglePlayPause]);
+  const handleControlSeekByMs = useCallback(
+    (deltaMs: number) => seekByMs(deltaMs, true),
+    [seekByMs],
+  );
+  const handleControlMute = useCallback(() => toggleMute(false), [toggleMute]);
+  const handleControlVolume = useCallback(
+    (nextVol: number) => updateVolume(nextVol, false),
+    [updateVolume],
+  );
+
+  const activeBitrateBps = useMemo(
+    () =>
+      activeHlsLevelIdx >= 0
+        ? hlsLevels.find((l) => l.index === activeHlsLevelIdx)?.bitrate
+        : undefined,
+    [activeHlsLevelIdx, hlsLevels],
+  );
 
   return (
     <div
@@ -654,7 +742,7 @@ export function PlayerPage({
             const ms = secondsToMs(e.currentTarget.currentTime);
             if (!scrubTrackerRef.current.isDragging()) {
               latestPosMsRef.current = ms;
-              setPositionMs(ms);
+              playbackClock.emit(ms);
             }
           }}
           onDurationChange={(e) => {
@@ -673,7 +761,7 @@ export function PlayerPage({
             clearBuffering();
             const ms = secondsToMs(e.currentTarget.currentTime);
             latestPosMsRef.current = ms;
-            setPositionMs(ms);
+            playbackClock.emit(ms);
             if (!e.currentTarget.ended) {
               setEnded(false);
             }
@@ -694,6 +782,7 @@ export function PlayerPage({
             setPaused(true);
             setEnded(true);
             latestPosMsRef.current = latestDurMsRef.current;
+            playbackClock.emit(latestDurMsRef.current);
             sendStopOnce();
           }}
         >
@@ -715,27 +804,19 @@ export function PlayerPage({
           )}
         </video>
 
-        <canvas
-          ref={assCanvasRef}
-          className="player-ass-canvas"
-          data-subtitle-layer="ass"
-          aria-hidden="true"
-        />
+        <div ref={assContainerRef} style={{ display: 'contents' }} aria-hidden="true" />
         <canvas
           ref={pgsCanvasRef}
           className="player-ass-canvas"
           data-subtitle-layer="bitmap"
           aria-hidden="true"
         />
-        {secondarySubLines.length > 0 && (
-          <div className="player-secondary-sub" data-testid="player-secondary-sub" aria-live="off">
-            {secondarySubLines.map((line, i) => (
-              <div key={i} className="player-secondary-sub__line">
-                {line}
-              </div>
-            ))}
-          </div>
-        )}
+        <SecondarySubtitleOverlay
+          session={session}
+          secondarySubIdx={secondarySubIdx}
+          playbackClock={playbackClock}
+          subtitleOffsetMs={subtitleOffsetMs}
+        />
 
         <PlayerOverlays
           hudFeedback={hudFeedback}
@@ -758,9 +839,9 @@ export function PlayerPage({
           onDismissUpNext={dismissUpNext}
           onToggleAutoPlayNext={handleToggleAutoPlayNext}
           showShortcuts={showShortcuts}
-          onCloseShortcuts={() => setShowShortcuts(false)}
+          onCloseShortcuts={handleCloseShortcuts}
           showMobileSheet={showMobileSheet}
-          onCloseMobileSheet={() => setShowMobileSheet(false)}
+          onCloseMobileSheet={handleCloseMobileSheet}
           session={session}
           qualityOptions={qualityOptions}
           activeQualityOptionId={activeQualityOptionId}
@@ -782,7 +863,7 @@ export function PlayerPage({
           onSubBottomOffsetChange={handleInlineSubBottomOffset}
           onSubBrightnessChange={handleInlineSubBrightness}
           playbackRate={playbackRate}
-          onPlaybackRateChange={(rate) => updatePlaybackRate(rate, true)}
+          onPlaybackRateChange={handlePlaybackRateSelect}
           chapters={chapters}
           activeChapter={activeChapter}
           onSelectChapter={seekToMs}
@@ -818,7 +899,7 @@ export function PlayerPage({
           currentSeasonNum={item?.group_num}
           episodes={seriesEpisodes}
           onSelectEpisode={handleSelectEpisodeFromDrawer}
-          onClose={() => setShowEpisodes(false)}
+          onClose={handleCloseEpisodes}
         />
 
         <PlayerStatsOverlay
@@ -827,12 +908,8 @@ export function PlayerPage({
           session={session}
           selectedAudioIdx={selectedAudioIdx}
           selectedSubIdx={selectedSubIdx}
-          activeBitrateBps={
-            activeHlsLevelIdx >= 0
-              ? hlsLevels.find((l) => l.index === activeHlsLevelIdx)?.bitrate
-              : undefined
-          }
-          onClose={() => setShowStats(false)}
+          activeBitrateBps={activeBitrateBps}
+          onClose={handleCloseStats}
         />
       </div>
 
@@ -854,15 +931,11 @@ export function PlayerPage({
         onCycleVideoFit={cycleVideoFit}
         onPickLocalSubtitle={pickLocalSubtitle}
         onClearLocalSubtitle={clearLocalSubtitle}
-        onToggleEpisodes={() => setShowEpisodes((v) => !v)}
-        onToggleStats={() => setShowStats((v) => !v)}
-        onToggleShortcuts={() => setShowShortcuts((v) => !v)}
-        onToggleWatched={() => {
-          void handleToggleWatched();
-        }}
-        onToggleFavorite={() => {
-          void handleToggleFavorite();
-        }}
+        onToggleEpisodes={handleToggleEpisodes}
+        onToggleStats={handleToggleStats}
+        onToggleShortcuts={handleToggleShortcuts}
+        onToggleWatched={handleToggleWatchedClick}
+        onToggleFavorite={handleToggleFavoriteClick}
         onHoverChange={setHoveringControls}
         onWakeChrome={wakeChrome}
       />
@@ -870,7 +943,9 @@ export function PlayerPage({
       <PlayerControlsBar
         scrubberTrackRef={scrubberTrackRef}
         subTuneAnchorRef={subTuneAnchorRef}
-        displayedPositionMs={displayedPositionMs}
+        playbackClock={playbackClock}
+        scrubbingMs={scrubbingMs}
+        isChromeHidden={isChromeHidden}
         durationMs={durationMs}
         effectiveDurationMs={effectiveDurationMs}
         scrubPreview={scrubPreview}
@@ -902,41 +977,30 @@ export function PlayerPage({
         onFocusChange={setControlsFocused}
         onWakeChrome={wakeChrome}
         onScrubTrackPointerMove={updateScrubPreviewFromClientX}
-        onScrubTrackPointerLeave={() => {
-          if (!scrubTrackerRef.current.isDragging()) {
-            setScrubPreview(null);
-          }
-        }}
-        onScrubPointerDown={() => {
-          ensureBifLoaded();
-          scrubTrackerRef.current.beginPointerDrag(displayedPositionMs);
-          setScrubbingMs(displayedPositionMs);
-        }}
-        onScrubPointerEnd={() => {
-          commitActiveScrub();
-          setScrubPreview(null);
-        }}
+        onScrubTrackPointerLeave={handleScrubTrackPointerLeave}
+        onScrubPointerDown={handleScrubPointerDown}
+        onScrubPointerEnd={handleScrubPointerEnd}
         onScrubBlur={commitActiveScrub}
         onScrubChange={handleScrubChange}
-        onTogglePlayPause={() => togglePlayPause(false)}
-        onSeekByMs={(deltaMs) => seekByMs(deltaMs, true)}
-        onToggleMute={() => toggleMute(false)}
-        onVolumeChange={(nextVol) => updateVolume(nextVol, false)}
+        onTogglePlayPause={handleControlPlayPause}
+        onSeekByMs={handleControlSeekByMs}
+        onToggleMute={handleControlMute}
+        onVolumeChange={handleControlVolume}
         onSelectChapter={seekToMs}
         onQualityChange={handleQualityChange}
         onAudioChange={handleAudioChange}
         onSubtitleChange={handleSubtitleChange}
         onSecondarySubtitleChange={setSecondarySubIdx}
-        onToggleSubTune={() => setShowSubTune((v) => !v)}
-        onCloseSubTune={() => setShowSubTune(false)}
+        onToggleSubTune={handleToggleSubTune}
+        onCloseSubTune={handleCloseSubTune}
         onAdjustSubtitleOffsetMs={handleAdjustSubtitleOffsetMs}
         onResetSubtitleOffsetMs={handleResetSubtitleOffsetMs}
         onSubFontScaleChange={handleInlineSubFontScale}
         onSubBgOpacityChange={handleInlineSubBgOpacity}
         onSubBottomOffsetChange={handleInlineSubBottomOffset}
         onSubBrightnessChange={handleInlineSubBrightness}
-        onPlaybackRateChange={(rate) => updatePlaybackRate(rate, true)}
-        onToggleMobileSheet={() => setShowMobileSheet((v) => !v)}
+        onPlaybackRateChange={handlePlaybackRateSelect}
+        onToggleMobileSheet={handleToggleMobileSheet}
         onTogglePip={togglePip}
         onToggleFullscreen={toggleFullscreen}
       />

@@ -153,7 +153,7 @@ export class PgsCanvasRenderer {
   private rvfcId: number | null = null;
   private disposed = false;
 
-  // Deduplication cache to avoid redundant Canvas redraws.
+  // Deduplication and layout cache to avoid per-frame forced layout reflows and redundant redraws.
   private lastCueKey = '';
   private lastBackingW = 0;
   private lastBackingH = 0;
@@ -161,6 +161,16 @@ export class PgsCanvasRenderer {
   private lastRectY = -1;
   private lastRectW = -1;
   private lastRectH = -1;
+  private lastVideoW = -1;
+  private lastVideoH = -1;
+  private layoutDirty = true;
+  private cachedCanvasCssW = 0;
+  private cachedCanvasCssH = 0;
+  private cachedVideoBoxW = 0;
+  private cachedVideoBoxH = 0;
+  private cachedOffsetX = 0;
+  private cachedOffsetY = 0;
+  private cachedDpr = 1;
 
   constructor(options: PgsCanvasRendererOptions) {
     this.video = options.video as VideoWithRVFC;
@@ -302,6 +312,13 @@ export class PgsCanvasRenderer {
     if (this.ctx && this.canvas.width > 0 && this.canvas.height > 0) {
       this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
     }
+    // Shrink backing stores to 0x0 to release GPU framebuffer memory when disposed.
+    this.canvas.width = 0;
+    this.canvas.height = 0;
+    if (this.offscreenCanvas) {
+      this.offscreenCanvas.width = 0;
+      this.offscreenCanvas.height = 0;
+    }
 
     this.ctx = null;
     this.offscreenCtx = null;
@@ -317,6 +334,7 @@ export class PgsCanvasRenderer {
   };
 
   private readonly onLayoutChange = (): void => {
+    this.layoutDirty = true;
     this.render(true);
   };
 
@@ -345,9 +363,13 @@ export class PgsCanvasRenderer {
 
     if (typeof ResizeObserver === 'function') {
       this.resizeObserver = new ResizeObserver(() => {
+        this.layoutDirty = true;
         this.render(true);
       });
       this.resizeObserver.observe(this.video);
+      if ((this.canvas as unknown) !== (this.video as unknown)) {
+        this.resizeObserver.observe(this.canvas);
+      }
     }
   }
 
@@ -534,6 +556,29 @@ export class PgsCanvasRenderer {
     return { key: `full:${found.index}`, cue: found.cue };
   }
 
+  private measureLayout(): boolean {
+    const videoRect = this.video.getBoundingClientRect();
+    const canvasRect = this.canvas.getBoundingClientRect();
+    const canvasCssW = Math.round(canvasRect.width || this.video.clientWidth);
+    const canvasCssH = Math.round(canvasRect.height || this.video.clientHeight);
+    if (canvasCssW <= 0 || canvasCssH <= 0) {
+      this.layoutDirty = true;
+      return false;
+    }
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    this.cachedDpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(rawDpr, 2) : 1;
+    this.cachedCanvasCssW = canvasCssW;
+    this.cachedCanvasCssH = canvasCssH;
+    this.cachedVideoBoxW = videoRect.width || this.video.clientWidth;
+    this.cachedVideoBoxH = videoRect.height || this.video.clientHeight;
+    this.cachedOffsetX =
+      videoRect.width > 0 && canvasRect.width > 0 ? videoRect.left - canvasRect.left : 0;
+    this.cachedOffsetY =
+      videoRect.height > 0 && canvasRect.height > 0 ? videoRect.top - canvasRect.top : 0;
+    this.layoutDirty = false;
+    return true;
+  }
+
   private render(force: boolean, explicitMediaTimeSec?: number): void {
     if (this.disposed || !this.ctx) return;
     if (!this.manifest && !this.fullTrack) return;
@@ -545,30 +590,41 @@ export class PgsCanvasRenderer {
     const effectiveSec = Math.max(0, rawTimeSec - this.timeOffsetMs / 1000);
     const { key: cueKey, cue } = this.resolveCueForTime(effectiveSec);
 
-    const videoRect = this.video.getBoundingClientRect();
-    const canvasRect = this.canvas.getBoundingClientRect();
+    const videoW = this.video.videoWidth || 0;
+    const videoH = this.video.videoHeight || 0;
 
-    const canvasCssW = Math.round(canvasRect.width || this.video.clientWidth);
-    const canvasCssH = Math.round(canvasRect.height || this.video.clientHeight);
-    if (canvasCssW <= 0 || canvasCssH <= 0) {
+    // Fast path: skip forced DOM layout reads (getBoundingClientRect) on steady-state frames.
+    if (
+      !force &&
+      !this.layoutDirty &&
+      cueKey === this.lastCueKey &&
+      this.lastBackingW > 0 &&
+      videoW === this.lastVideoW &&
+      videoH === this.lastVideoH
+    ) {
       return;
     }
 
-    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
-    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(rawDpr, 2) : 1;
-    const backingW = Math.max(1, Math.round(canvasCssW * dpr));
-    const backingH = Math.max(1, Math.round(canvasCssH * dpr));
+    if (force || this.layoutDirty || this.cachedCanvasCssW <= 0 || this.cachedCanvasCssH <= 0) {
+      if (!this.measureLayout()) {
+        return;
+      }
+    }
 
-    const intrinsicW = this.video.videoWidth || cue?.videoWidth || 1920;
-    const intrinsicH = this.video.videoHeight || cue?.videoHeight || 1080;
+    const dpr = this.cachedDpr;
+    const backingW = Math.max(1, Math.round(this.cachedCanvasCssW * dpr));
+    const backingH = Math.max(1, Math.round(this.cachedCanvasCssH * dpr));
+
+    const intrinsicW = videoW || cue?.videoWidth || 1920;
+    const intrinsicH = videoH || cue?.videoHeight || 1080;
 
     const contentRect = computeVideoContentRect({
-      videoBoxWidth: videoRect.width || this.video.clientWidth,
-      videoBoxHeight: videoRect.height || this.video.clientHeight,
+      videoBoxWidth: this.cachedVideoBoxW,
+      videoBoxHeight: this.cachedVideoBoxH,
       intrinsicWidth: intrinsicW,
       intrinsicHeight: intrinsicH,
-      offsetX: videoRect.width > 0 && canvasRect.width > 0 ? videoRect.left - canvasRect.left : 0,
-      offsetY: videoRect.height > 0 && canvasRect.height > 0 ? videoRect.top - canvasRect.top : 0,
+      offsetX: this.cachedOffsetX,
+      offsetY: this.cachedOffsetY,
     });
 
     const layoutUnchanged =
@@ -580,6 +636,8 @@ export class PgsCanvasRenderer {
       Math.abs(contentRect.height - this.lastRectH) < 0.5;
 
     if (!force && cueKey === this.lastCueKey && layoutUnchanged) {
+      this.lastVideoW = videoW;
+      this.lastVideoH = videoH;
       return;
     }
 
@@ -597,6 +655,8 @@ export class PgsCanvasRenderer {
     this.lastRectY = contentRect.y;
     this.lastRectW = contentRect.width;
     this.lastRectH = contentRect.height;
+    this.lastVideoW = videoW;
+    this.lastVideoH = videoH;
 
     if (!cue || cue.objects.length === 0 || contentRect.width <= 0 || contentRect.height <= 0) {
       return;
