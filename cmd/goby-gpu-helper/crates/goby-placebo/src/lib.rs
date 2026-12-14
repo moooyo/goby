@@ -10,7 +10,9 @@ pub use device::{
     PlCache, PlGpuContext, PlLog, PlVulkan, DEFAULT_CACHE_MAX_OBJECT_BYTES,
     DEFAULT_CACHE_MAX_TOTAL_BYTES,
 };
-pub use interop::{render_avframe, strip_hdr_side_data, FrameMappingKind};
+pub use interop::{
+    check_non_blank_luma, render_avframe, render_frame_auto, strip_hdr_side_data, FrameMappingKind,
+};
 pub use overlay::{BitmapOverlayCue, GpuBitmapOverlayCache, OverlayRect};
 pub use pool::OutputSurfacePool;
 
@@ -18,14 +20,22 @@ pub use pool::OutputSurfacePool;
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::ptr;
 
     #[test]
     fn libplacebo_version_and_capabilities() {
         let ver = ffi::api_version();
         assert!(ver >= 300, "unexpected PL_API_VER: {}", ver);
         let ver_str = ffi::version_string();
-        assert!(!ver_str.is_empty() && ver_str != "unknown", "version='{}'", ver_str);
-        assert!(ffi::has_vulkan(), "expected Debian Trixie libplacebo to include Vulkan support");
+        assert!(
+            !ver_str.is_empty() && ver_str != "unknown",
+            "version='{}'",
+            ver_str
+        );
+        assert!(
+            ffi::has_vulkan(),
+            "expected Debian Trixie libplacebo to include Vulkan support"
+        );
     }
 
     #[test]
@@ -79,19 +89,43 @@ mod tests {
     }
 
     #[test]
-    fn output_pool_key_and_overlay_cache() {
+    fn output_pool_key_slot_recycling_and_drop_safety() {
         let key = OutputPoolKey {
-            hw_type: 1,
-            sw_format: 2,
-            width: 1920,
-            height: 1080,
+            hw_type: goby_libav::ffi::AV_HWDEVICE_TYPE_NONE as i32,
+            sw_format: goby_libav::ffi::AV_PIX_FMT_NV12 as i32,
+            width: 64,
+            height: 64,
         };
         let mut pool = OutputSurfacePool::new(key, 3);
         assert!(pool.matches(&key));
+        assert!(pool.hw_frames_ctx().is_none());
+        assert_eq!(pool.capacity(), 3);
+
+        let mut other_res = key;
+        other_res.height = 128;
+        assert!(!pool.matches(&other_res));
+
+        let mut other_fmt = key;
+        other_fmt.sw_format = goby_libav::ffi::AV_PIX_FMT_P010LE as i32;
+        assert!(!pool.matches(&other_fmt));
+
         assert_eq!(pool.acquire_slot_index(), 0);
         assert_eq!(pool.acquire_slot_index(), 1);
         assert_eq!(pool.acquire_slot_index(), 2);
         assert_eq!(pool.acquire_slot_index(), 0);
+
+        let f1 = pool.alloc_frame().expect("alloc software pooled frame");
+        let f2 = pool.alloc_frame().expect("alloc second software pooled frame");
+        unsafe {
+            assert_eq!((*f1.as_ptr()).width, 64);
+            assert_eq!((*f1.as_ptr()).height, 64);
+            assert_eq!((*f1.as_ptr()).format, goby_libav::ffi::AV_PIX_FMT_NV12 as i32);
+            assert!(!(*f1.as_ptr()).data[0].is_null());
+            assert!(!(*f2.as_ptr()).data[0].is_null());
+        }
+        drop(f1);
+        drop(f2);
+        drop(pool);
 
         let mut overlay_cache = GpuBitmapOverlayCache::new();
         assert!(overlay_cache.needs_upload(42));
@@ -136,6 +170,68 @@ mod tests {
 
             let mut f = frame;
             goby_libav::ffi::av_frame_free(&mut f);
+        }
+    }
+
+    #[test]
+    fn check_non_blank_luma_detects_blank_and_patterned_sw_frames() {
+        unsafe {
+            assert!(!check_non_blank_luma(ptr::null()));
+
+            // 8-bit NV12 test frame.
+            let mut nv12 = goby_libav::AvFrame::alloc().expect("alloc nv12");
+            let fp = nv12.as_mut_ptr();
+            (*fp).format = goby_libav::ffi::AV_PIX_FMT_NV12 as i32;
+            (*fp).width = 64;
+            (*fp).height = 64;
+            assert!(goby_libav::ffi::av_frame_get_buffer(fp, 32) >= 0);
+
+            let ls = (*fp).linesize[0] as usize;
+            // All-zero black frame -> rejected.
+            for r in 0..64usize {
+                std::slice::from_raw_parts_mut((*fp).data[0].add(r * ls), 64).fill(0);
+            }
+            assert!(!check_non_blank_luma(nv12.as_ptr()));
+
+            // Flat TV-level black (16) -> rejected.
+            for r in 0..64usize {
+                std::slice::from_raw_parts_mut((*fp).data[0].add(r * ls), 64).fill(16);
+            }
+            assert!(!check_non_blank_luma(nv12.as_ptr()));
+
+            // Genuine gradient pattern -> accepted.
+            for r in 0..64usize {
+                let row = std::slice::from_raw_parts_mut((*fp).data[0].add(r * ls), 64);
+                for (c, px) in row.iter_mut().enumerate() {
+                    *px = (32 + ((r * 3 + c * 2) % 180)) as u8;
+                }
+            }
+            assert!(check_non_blank_luma(nv12.as_ptr()));
+
+            // 10-bit P010LE test frame.
+            let mut p010 = goby_libav::AvFrame::alloc().expect("alloc p010");
+            let pfp = p010.as_mut_ptr();
+            (*pfp).format = goby_libav::ffi::AV_PIX_FMT_P010LE as i32;
+            (*pfp).width = 64;
+            (*pfp).height = 64;
+            assert!(goby_libav::ffi::av_frame_get_buffer(pfp, 32) >= 0);
+
+            let pls = (*pfp).linesize[0] as usize;
+            for r in 0..64usize {
+                std::slice::from_raw_parts_mut((*pfp).data[0].add(r * pls), 128).fill(0);
+            }
+            assert!(!check_non_blank_luma(p010.as_ptr()));
+
+            for r in 0..64usize {
+                let row = std::slice::from_raw_parts_mut((*pfp).data[0].add(r * pls), 128);
+                for c in 0..64usize {
+                    let y10 = (128 + ((r * 8 + c * 4) % 700)) as u16;
+                    let le = (y10 << 6).to_le_bytes();
+                    row[c * 2] = le[0];
+                    row[c * 2 + 1] = le[1];
+                }
+            }
+            assert!(check_non_blank_luma(p010.as_ptr()));
         }
     }
 }

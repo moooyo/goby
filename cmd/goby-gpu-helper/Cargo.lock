@@ -110,6 +110,7 @@ dependencies = [
  "goby-helper-wire",
  "goby-libav",
  "goby-mediaframe",
+ "goby-placebo",
  "serde",
 ]
 

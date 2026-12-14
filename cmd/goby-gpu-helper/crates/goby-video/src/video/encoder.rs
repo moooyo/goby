@@ -4,8 +4,9 @@ use std::ptr;
 use goby_helper_wire::{CancelState, JobResult, JobStartPayload};
 use goby_libav::{
     av_err_eagain, av_err_eof, av_err_exit, av_err_string, av_inv_q, av_nopts, ffi, mktag_hvc1,
-    rational, to_cstring, AvCodecCtx, AvDict, AvFilterGraph, AvFrame, AvPacket,
+    rational, to_cstring, AvBufferRef, AvCodecCtx, AvDict, AvFilterGraph, AvFrame, AvPacket,
 };
+use goby_placebo::{PipelineMode, PlaceboPreset, RenderRequest};
 use crate::hw::{CachedVideoGraph, PersistentHwState, VideoGraphKey};
 
 use super::filters::{
@@ -202,6 +203,92 @@ pub fn resolve_video_encoder_name(codec: &str, encode_backend: &str) -> Option<&
     None
 }
 
+pub(crate) fn is_job_eligible_for_direct_placebo(
+    mode: PipelineMode,
+    has_pl_ctx: bool,
+    has_vaapi_device: bool,
+    has_vaapi_interop: bool,
+    job: &JobStartPayload,
+) -> bool {
+    if mode != PipelineMode::Placebo || !has_pl_ctx {
+        return false;
+    }
+    // Interlaced GPU deinterlacing moves in RFC Phase 2.
+    if job.source_interlaced {
+        return false;
+    }
+    // Text (libass) and bitmap (PGS/VobSub) GPU subtitle overlays move in RFC Phase 3.
+    if !job.burn_subtitle_path.is_empty() || !job.burn_subtitle_codec.trim().is_empty() {
+        return false;
+    }
+    // Explicit custom FFmpeg filter_graph strings remain on AVFilterGraph.
+    if !job.filter_graph.trim().is_empty() {
+        return false;
+    }
+    // Target format must resolve to NV12 / P010LE / YUV420P / YUV420P10LE (8-bit or 10-bit).
+    if job.target_bit_depth != 0 && job.target_bit_depth != 8 && job.target_bit_depth != 10 {
+        return false;
+    }
+    let enc_is_sw =
+        job.encode_backend.is_empty() || job.encode_backend.eq_ignore_ascii_case("software");
+    let enc_is_vaapi = job.encode_backend.eq_ignore_ascii_case("vaapi");
+    if !enc_is_sw && !(enc_is_vaapi && has_vaapi_device && has_vaapi_interop) {
+        return false;
+    }
+    let dec_is_sw =
+        job.decode_backend.is_empty() || job.decode_backend.eq_ignore_ascii_case("software");
+    let dec_is_vaapi = job.decode_backend.eq_ignore_ascii_case("vaapi") && has_vaapi_interop;
+    let dec_is_vulkan = job.decode_backend.eq_ignore_ascii_case("vulkan");
+    if !dec_is_sw && !dec_is_vaapi && !dec_is_vulkan {
+        return false;
+    }
+    true
+}
+
+/// Pure eligibility predicate determining whether `job` can bypass
+/// `AVFilterGraph` and run directly through `crates/goby-placebo` when
+/// `GOBY_VIDEO_PIPELINE=placebo` is enabled.
+pub fn can_use_direct_placebo_pipeline(job: &JobStartPayload, hw: &PersistentHwState) -> bool {
+    let has_vaapi_device =
+        hw.hw_device_type == ffi::AV_HWDEVICE_TYPE_VAAPI && hw.hw_device_ctx.is_some();
+    is_job_eligible_for_direct_placebo(
+        PipelineMode::from_env(),
+        hw.pl_ctx.is_some(),
+        has_vaapi_device,
+        goby_placebo::ffi::has_vaapi(),
+        job,
+    )
+}
+
+unsafe fn stamp_preserve_hdr_color(
+    job: &JobStartPayload,
+    src: *const ffi::AVFrame,
+    dst: *mut ffi::AVFrame,
+) {
+    (*dst).color_primaries = if (*src).color_primaries != ffi::AVCOL_PRI_UNSPECIFIED {
+        (*src).color_primaries
+    } else {
+        ffi::AVCOL_PRI_BT2020
+    };
+    (*dst).color_trc = if (*src).color_trc != ffi::AVCOL_TRC_UNSPECIFIED {
+        (*src).color_trc
+    } else if is_hlg_source(&job.source_hdr) {
+        ffi::AVCOL_TRC_ARIB_STD_B67
+    } else {
+        ffi::AVCOL_TRC_SMPTE2084
+    };
+    (*dst).colorspace = if (*src).colorspace != ffi::AVCOL_SPC_UNSPECIFIED {
+        (*src).colorspace
+    } else {
+        ffi::AVCOL_SPC_BT2020_NCL
+    };
+    (*dst).color_range = if (*src).color_range != ffi::AVCOL_RANGE_UNSPECIFIED {
+        (*src).color_range
+    } else {
+        ffi::AVCOL_RANGE_MPEG
+    };
+}
+
 pub(super) struct VideoEncPipe<'a> {
     hw: &'a PersistentHwState,
     owned_graph: Option<AvFilterGraph>,
@@ -210,6 +297,13 @@ pub(super) struct VideoEncPipe<'a> {
     pub(super) src_ctx: *mut ffi::AVFilterContext,
     sink_ctx: *mut ffi::AVFilterContext,
     pub(super) filter_failed: bool,
+    use_direct_placebo: bool,
+    placebo_req: RenderRequest,
+    placebo_dst_w: i32,
+    placebo_dst_h: i32,
+    placebo_dst_sw_fmt: ffi::AVPixelFormat,
+    placebo_dst_sar: ffi::AVRational,
+    placebo_dst_is_vaapi: bool,
     src_tb: ffi::AVRational,
     pts_offset: i64,
     pts_offset_set: bool,
@@ -244,6 +338,13 @@ impl<'a> VideoEncPipe<'a> {
             src_ctx: ptr::null_mut(),
             sink_ctx: ptr::null_mut(),
             filter_failed: false,
+            use_direct_placebo: false,
+            placebo_req: RenderRequest::default(),
+            placebo_dst_w: 0,
+            placebo_dst_h: 0,
+            placebo_dst_sw_fmt: ffi::AV_PIX_FMT_NONE,
+            placebo_dst_sar: rational(1, 1),
+            placebo_dst_is_vaapi: false,
             src_tb: rational(0, 1),
             pts_offset: 0,
             pts_offset_set: false,
@@ -310,6 +411,7 @@ impl<'a> VideoEncPipe<'a> {
         self.owned_graph = None;
         self.init_dec_frames_epoch = dec_frames_epoch;
         self.filter_failed = false;
+        self.use_direct_placebo = false;
         self.src_tb = unsafe { (*in_vstream).time_base };
         self.pts_offset = 0;
         self.pts_offset_set = false;
@@ -453,55 +555,6 @@ impl<'a> VideoEncPipe<'a> {
         let target_w = job.target_width;
         let target_h = job.target_height;
         let need_scale = target_w > 0 && target_h > 0 && (target_w != frame_w || target_h != frame_h);
-        let use_vulkan_hdr = can_run_vulkan_hdr(job, self.hw);
-        let use_cuda_hdr = !use_vulkan_hdr && can_run_cuda_hdr(job, self.hw);
-        let use_qsv_hdr = !use_vulkan_hdr && !use_cuda_hdr && can_run_qsv_hdr(job, self.hw);
-        let use_reverse_hwmap =
-            job.vaapi_vulkan_reverse_hwmap || self.hw.vaapi_vulkan_reverse_hwmap;
-
-        let filter_descr = build_filter_descr_ex(
-            job,
-            decoded_hw,
-            frame_fmt as ffi::AVPixelFormat,
-            src_sw_fmt,
-            use_hw_encode,
-            HdrFilterCapabilities {
-                use_vulkan_hdr,
-                use_cuda_hdr,
-                use_qsv_hdr,
-                use_reverse_hwmap,
-                has_qsv_vaapi_parent: self.hw.vaapi_parent_ctx.is_some(),
-            },
-            need_scale,
-            target_w,
-            target_h,
-            dst_depth,
-            dst_hw_fmt,
-            dst_sw_fmt,
-        );
-
-        let hw_frames_data = unsafe {
-            if !frame_hw_frames.is_null() {
-                (*frame_hw_frames).data as usize
-            } else {
-                0
-            }
-        };
-        let hw_frames_cacheable = !decoded_hw
-            || self
-                .hw
-                .cached_dec_frames_data_addr()
-                .map(|addr| addr == hw_frames_data && hw_frames_data != 0)
-                .unwrap_or(false);
-        // Scope cached AVFilterGraph reuse strictly to consecutive jobs/seeks
-        // sharing the same non-empty stream_key on progressive sources. Never
-        // cache stateful temporal deinterlace graphs (bwdif/yadif_cuda/vpp_qsv)
-        // across seeks, or buffered tail frames from t1 would leak into t2.
-        let graph_cacheable = hw_frames_cacheable
-            && !job.stream_key.is_empty()
-            && !job.source_interlaced
-            && job.burn_subtitle_path.is_empty()
-            && job.burn_subtitle_codec.trim().is_empty();
         self.init_dec_frames_epoch = self.hw.dec_frames_epoch();
 
         let (src_tb, src_sar, src_fr, color_space, color_range, color_primaries, color_trc) = unsafe {
@@ -533,91 +586,219 @@ impl<'a> VideoEncPipe<'a> {
                 },
             )
         };
-        let graph_threads = if job.threads > 0 { job.threads } else { 2 };
 
         self.src_tb = src_tb;
         self.pts_offset = 0;
         self.pts_offset_set = false;
         self.filter_failed = false;
 
-        {
-            let should_inval = self
-                .hw
-                .cached_vgraph
-                .borrow()
-                .as_ref()
-                .map(|g| g.last_pushed_pts != nopts && g.last_pushed_pts > (i64::MAX / 4))
-                .unwrap_or(false);
-            if should_inval {
-                self.hw.invalidate_vgraph();
+        let frame_fmt_ok_for_placebo = !decoded_hw
+            || frame_fmt == (ffi::AV_PIX_FMT_VAAPI as c_int)
+            || frame_fmt == (ffi::AV_PIX_FMT_VULKAN as c_int);
+        let want_direct_placebo =
+            frame_fmt_ok_for_placebo && can_use_direct_placebo_pipeline(job, self.hw);
+
+        let direct_out_w = if target_w > 0 { target_w } else { frame_w };
+        let direct_out_h = if target_h > 0 { target_h } else { frame_h };
+        let direct_sw_fmt = if use_hw_encode {
+            if dst_depth == 10 {
+                ffi::AV_PIX_FMT_P010LE
+            } else {
+                ffi::AV_PIX_FMT_NV12
+            }
+        } else if dst_depth == 10 {
+            ffi::AV_PIX_FMT_YUV420P10LE
+        } else {
+            ffi::AV_PIX_FMT_YUV420P
+        };
+        let direct_sar = if need_scale {
+            rational(1, 1)
+        } else if src_sar.num > 0 && src_sar.den > 0 {
+            src_sar
+        } else {
+            rational(1, 1)
+        };
+
+        let mut placebo_hw_frames: Option<AvBufferRef> = None;
+        let mut direct_placebo_active = false;
+        if want_direct_placebo && direct_out_w > 0 && direct_out_h > 0 {
+            if use_hw_encode {
+                match self.hw.ensure_vaapi_output_pool(
+                    direct_sw_fmt,
+                    direct_out_w,
+                    direct_out_h,
+                    16,
+                ) {
+                    Ok(frames_ref) => {
+                        placebo_hw_frames = Some(frames_ref);
+                        direct_placebo_active = true;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "goby-gpu-helper: direct libplacebo VA-API output pool failed ({}); falling back to avfilter",
+                            err
+                        );
+                    }
+                }
+            } else {
+                direct_placebo_active = true;
             }
         }
 
-        let graph_key = VideoGraphKey {
-            stream_key: job.stream_key.clone(),
-            hw_frames_data,
-            filter_descr: filter_descr.clone(),
-            width: frame_w,
-            height: frame_h,
-            format: frame_fmt,
-            sw_format: src_sw_fmt,
-            color_space,
-            color_range,
-            color_primaries,
-            color_trc,
-            tb_num: src_tb.num,
-            tb_den: src_tb.den,
-            sar_num: src_sar.num,
-            sar_den: src_sar.den,
-            fr_num: src_fr.num,
-            fr_den: src_fr.den,
-            use_vulkan_hdr,
-            preserve_hdr,
-            vaapi_vulkan_reverse_hwmap: use_reverse_hwmap,
-            source_interlaced: job.source_interlaced,
-            threads: graph_threads,
-        };
+        let mut graph_cacheable = false;
+        let mut pending_graph_key: Option<VideoGraphKey> = None;
 
-        let cached_hit = if graph_cacheable {
-            self.hw.checkout_matching_vgraph(&graph_key)
-        } else {
-            None
-        };
-
-        if let Some(g) = cached_hit {
-            // Exclusively own the resident AVFilterGraph for this job (zero UAF even if
-            // hw_get_format replaces the decoder surface pool mid-stream).
-            self.src_ctx = g.src_ctx;
-            self.sink_ctx = g.sink_ctx;
+        if direct_placebo_active {
             self.owned_graph = None;
-            self.checked_out_graph = Some(g);
+            self.checked_out_graph = None;
+            self.src_ctx = ptr::null_mut();
+            self.sink_ctx = ptr::null_mut();
+            self.use_direct_placebo = true;
+            self.placebo_req = RenderRequest {
+                preset: PlaceboPreset::from_env(),
+                preserve_hdr,
+                deinterlace: false,
+            };
+            self.placebo_dst_w = direct_out_w;
+            self.placebo_dst_h = direct_out_h;
+            self.placebo_dst_sw_fmt = direct_sw_fmt;
+            self.placebo_dst_sar = direct_sar;
+            self.placebo_dst_is_vaapi = use_hw_encode;
+            self.hw.flush_placebo_cache();
         } else {
-            // Drop any previous stream's cached filter graph cleanly before rebuilding.
-            self.hw.invalidate_vgraph();
+            self.use_direct_placebo = false;
 
-            let (graph, src_ctx, sink_ctx) = configure_filter_graph(
-                self.hw,
-                &filter_descr,
-                graph_threads,
-                frame_fmt,
-                src_tb,
-                frame_w,
-                frame_h,
-                src_sar,
-                src_fr,
+            let use_vulkan_hdr = can_run_vulkan_hdr(job, self.hw);
+            let use_cuda_hdr = !use_vulkan_hdr && can_run_cuda_hdr(job, self.hw);
+            let use_qsv_hdr = !use_vulkan_hdr && !use_cuda_hdr && can_run_qsv_hdr(job, self.hw);
+            let use_reverse_hwmap =
+                job.vaapi_vulkan_reverse_hwmap || self.hw.vaapi_vulkan_reverse_hwmap;
+
+            let filter_descr = build_filter_descr_ex(
+                job,
+                decoded_hw,
+                frame_fmt as ffi::AVPixelFormat,
+                src_sw_fmt,
+                use_hw_encode,
+                HdrFilterCapabilities {
+                    use_vulkan_hdr,
+                    use_cuda_hdr,
+                    use_qsv_hdr,
+                    use_reverse_hwmap,
+                    has_qsv_vaapi_parent: self.hw.vaapi_parent_ctx.is_some(),
+                },
+                need_scale,
+                target_w,
+                target_h,
+                dst_depth,
+                dst_hw_fmt,
+                dst_sw_fmt,
+            );
+
+            let hw_frames_data = unsafe {
+                if !frame_hw_frames.is_null() {
+                    (*frame_hw_frames).data as usize
+                } else {
+                    0
+                }
+            };
+            let hw_frames_cacheable = !decoded_hw
+                || self
+                    .hw
+                    .cached_dec_frames_data_addr()
+                    .map(|addr| addr == hw_frames_data && hw_frames_data != 0)
+                    .unwrap_or(false);
+            // Scope cached AVFilterGraph reuse strictly to consecutive jobs/seeks
+            // sharing the same non-empty stream_key on progressive sources. Never
+            // cache stateful temporal deinterlace graphs (bwdif/yadif_cuda/vpp_qsv)
+            // across seeks, or buffered tail frames from t1 would leak into t2.
+            graph_cacheable = hw_frames_cacheable
+                && !job.stream_key.is_empty()
+                && !job.source_interlaced
+                && job.burn_subtitle_path.is_empty()
+                && job.burn_subtitle_codec.trim().is_empty();
+            let graph_threads = if job.threads > 0 { job.threads } else { 2 };
+
+            {
+                let should_inval = self
+                    .hw
+                    .cached_vgraph
+                    .borrow()
+                    .as_ref()
+                    .map(|g| g.last_pushed_pts != nopts && g.last_pushed_pts > (i64::MAX / 4))
+                    .unwrap_or(false);
+                if should_inval {
+                    self.hw.invalidate_vgraph();
+                }
+            }
+
+            let graph_key = VideoGraphKey {
+                stream_key: job.stream_key.clone(),
+                hw_frames_data,
+                filter_descr: filter_descr.clone(),
+                width: frame_w,
+                height: frame_h,
+                format: frame_fmt,
+                sw_format: src_sw_fmt,
                 color_space,
                 color_range,
-                frame_hw_frames,
+                color_primaries,
+                color_trc,
+                tb_num: src_tb.num,
+                tb_den: src_tb.den,
+                sar_num: src_sar.num,
+                sar_den: src_sar.den,
+                fr_num: src_fr.num,
+                fr_den: src_fr.den,
                 use_vulkan_hdr,
-            )?;
+                preserve_hdr,
+                vaapi_vulkan_reverse_hwmap: use_reverse_hwmap,
+                source_interlaced: job.source_interlaced,
+                threads: graph_threads,
+            };
 
-            self.owned_graph = Some(graph);
-            self.checked_out_graph = None;
-            self.src_ctx = src_ctx;
-            self.sink_ctx = sink_ctx;
+            let cached_hit = if graph_cacheable {
+                self.hw.checkout_matching_vgraph(&graph_key)
+            } else {
+                None
+            };
+
+            if let Some(g) = cached_hit {
+                // Exclusively own the resident AVFilterGraph for this job (zero UAF even if
+                // hw_get_format replaces the decoder surface pool mid-stream).
+                self.src_ctx = g.src_ctx;
+                self.sink_ctx = g.sink_ctx;
+                self.owned_graph = None;
+                self.checked_out_graph = Some(g);
+            } else {
+                // Drop any previous stream's cached filter graph cleanly before rebuilding.
+                self.hw.invalidate_vgraph();
+
+                let (graph, src_ctx, sink_ctx) = configure_filter_graph(
+                    self.hw,
+                    &filter_descr,
+                    graph_threads,
+                    frame_fmt,
+                    src_tb,
+                    frame_w,
+                    frame_h,
+                    src_sar,
+                    src_fr,
+                    color_space,
+                    color_range,
+                    frame_hw_frames,
+                    use_vulkan_hdr,
+                )?;
+
+                self.owned_graph = Some(graph);
+                self.checked_out_graph = None;
+                self.src_ctx = src_ctx;
+                self.sink_ctx = sink_ctx;
+            }
+            pending_graph_key = Some(graph_key);
         }
 
-        // Open video encoder reusing persistent hw_device_ctx & buffersink hw_frames_ctx.
+        // Open video encoder reusing persistent hw_device_ctx & output hw_frames_ctx.
         let mut venc = {
             let name = to_cstring(enc_name).unwrap();
             unsafe { ffi::avcodec_find_encoder_by_name(name.as_ptr()) }
@@ -641,13 +822,34 @@ impl<'a> VideoEncPipe<'a> {
 
         unsafe {
             let ctx = enc_ctx.as_mut_ptr();
-            (*ctx).width = ffi::av_buffersink_get_w(self.sink_ctx);
-            (*ctx).height = ffi::av_buffersink_get_h(self.sink_ctx);
-            (*ctx).pix_fmt = ffi::av_buffersink_get_format(self.sink_ctx) as ffi::AVPixelFormat;
-            (*ctx).sample_aspect_ratio = ffi::av_buffersink_get_sample_aspect_ratio(self.sink_ctx);
+            let (enc_w, enc_h, enc_pix_fmt, enc_sar, sink_fr) = if self.use_direct_placebo {
+                let pix_fmt = if self.placebo_dst_is_vaapi {
+                    ffi::AV_PIX_FMT_VAAPI
+                } else {
+                    self.placebo_dst_sw_fmt
+                };
+                (
+                    self.placebo_dst_w,
+                    self.placebo_dst_h,
+                    pix_fmt,
+                    self.placebo_dst_sar,
+                    rational(0, 1),
+                )
+            } else {
+                (
+                    ffi::av_buffersink_get_w(self.sink_ctx),
+                    ffi::av_buffersink_get_h(self.sink_ctx),
+                    ffi::av_buffersink_get_format(self.sink_ctx) as ffi::AVPixelFormat,
+                    ffi::av_buffersink_get_sample_aspect_ratio(self.sink_ctx),
+                    ffi::av_buffersink_get_frame_rate(self.sink_ctx),
+                )
+            };
+            (*ctx).width = enc_w;
+            (*ctx).height = enc_h;
+            (*ctx).pix_fmt = enc_pix_fmt;
+            (*ctx).sample_aspect_ratio = enc_sar;
             (*ctx).time_base = rational(1, 90000);
 
-            let sink_fr = ffi::av_buffersink_get_frame_rate(self.sink_ctx);
             let guessed_fr = ffi::av_guess_frame_rate(ifmt, in_vstream, ptr::null_mut());
             let avg_fr = (*in_vstream).avg_frame_rate;
             let fr = resolve_clamped_framerate(sink_fr, guessed_fr, avg_fr);
@@ -700,9 +902,15 @@ impl<'a> VideoEncPipe<'a> {
                 (*ctx).color_range = ffi::AVCOL_RANGE_MPEG;
             }
 
-            let sink_hw_frames = ffi::av_buffersink_get_hw_frames_ctx(self.sink_ctx);
-            if !sink_hw_frames.is_null() {
-                (*ctx).hw_frames_ctx = ffi::av_buffer_ref(sink_hw_frames);
+            if self.use_direct_placebo {
+                if let Some(ref frames_ref) = placebo_hw_frames {
+                    (*ctx).hw_frames_ctx = ffi::av_buffer_ref(frames_ref.as_ptr());
+                }
+            } else {
+                let sink_hw_frames = ffi::av_buffersink_get_hw_frames_ctx(self.sink_ctx);
+                if !sink_hw_frames.is_null() {
+                    (*ctx).hw_frames_ctx = ffi::av_buffer_ref(sink_hw_frames);
+                }
             }
             if use_hw_encode {
                 if let Some(ref dev_ctx) = self.hw.hw_device_ctx {
@@ -854,7 +1062,9 @@ impl<'a> VideoEncPipe<'a> {
         self.enc_drained = false;
 
         if graph_cacheable {
-            if let Some(graph) = self.owned_graph.take() {
+            if let (Some(graph), Some(graph_key)) =
+                (self.owned_graph.take(), pending_graph_key.take())
+            {
                 self.checked_out_graph = Some(PersistentHwState::new_cached_vgraph(
                     graph,
                     self.src_ctx,
@@ -1028,6 +1238,292 @@ impl<'a> VideoEncPipe<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn encode_and_mux_frame(
+        &mut self,
+        job: &JobStartPayload,
+        ofmt: *mut ffi::AVFormatContext,
+        frame: *mut ffi::AVFrame,
+        frame_tb: ffi::AVRational,
+        enc_pkt: *mut ffi::AVPacket,
+        target_start_us: i64,
+        rel_origin_set: &mut bool,
+        rel_origin_us: &mut i64,
+        reached_end: &mut bool,
+        cancel: &CancelState,
+    ) -> c_int {
+        let nopts = av_nopts();
+        let enc_ptr = self.enc_ctx.as_mut().unwrap().as_mut_ptr();
+        let frame_us = unsafe {
+            if (*frame).pts != nopts {
+                ffi::av_rescale_q((*frame).pts, frame_tb, rational(1, 1_000_000))
+            } else {
+                let fr = (*enc_ptr).framerate;
+                let step_us = if fr.num > 0 && fr.den > 0 {
+                    ffi::av_rescale_q(1, av_inv_q(fr), rational(1, 1_000_000))
+                } else {
+                    33333
+                };
+                (if *rel_origin_set {
+                    *rel_origin_us
+                } else {
+                    target_start_us
+                }) + self.encoded_frames * step_us
+            }
+        };
+
+        if !*rel_origin_set {
+            *rel_origin_set = true;
+            *rel_origin_us = target_start_us.min(frame_us);
+        }
+
+        let rel_us = (frame_us - *rel_origin_us).max(0);
+        if job.duration_ms > 0 && rel_us >= job.duration_ms * 1000 {
+            *reached_end = true;
+            unsafe { ffi::av_frame_unref(frame) };
+            return 0;
+        }
+
+        // Enforce deterministic closed-GOP keyframes on every grid_duration_ms boundary.
+        unsafe {
+            if rel_us >= self.next_kf_rel_us {
+                (*frame).pict_type = ffi::AV_PICTURE_TYPE_I;
+                ffi::goby_frame_set_key(frame, 1);
+                let grid_us = self.grid_ms * 1000;
+                self.next_kf_rel_us = ((rel_us / grid_us) + 1) * grid_us;
+            } else {
+                (*frame).pict_type = ffi::AV_PICTURE_TYPE_NONE;
+                ffi::goby_frame_set_key(frame, 0);
+            }
+        }
+
+        let mut out_pts = unsafe {
+            ffi::av_rescale_q(
+                rel_us + job.start_ms * 1000,
+                rational(1, 1_000_000),
+                (*enc_ptr).time_base,
+            )
+        };
+        if self.last_enc_pts != nopts && out_pts <= self.last_enc_pts {
+            out_pts = self.last_enc_pts + 1;
+        }
+        self.last_enc_pts = out_pts;
+        let feed_pts = if self.enc_epoch_base > 0 {
+            if !self.enc_origin_set {
+                self.enc_out_origin = out_pts;
+                self.enc_origin_set = true;
+            }
+            let internal_pts = self.enc_epoch_base + (out_pts - self.enc_out_origin);
+            self.enc_last_internal_pts = internal_pts;
+            internal_pts
+        } else {
+            if out_pts > self.enc_last_internal_pts {
+                self.enc_last_internal_pts = out_pts;
+            }
+            out_pts
+        };
+        unsafe {
+            (*frame).pts = feed_pts;
+        }
+
+        let serr = unsafe {
+            let rc = ffi::avcodec_send_frame(enc_ptr, frame);
+            ffi::av_frame_unref(frame);
+            rc
+        };
+        if serr < 0 {
+            return serr;
+        }
+        self.encoded_frames += 1;
+
+        self.drain_encoder(ofmt, enc_pkt, cancel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_frame_placebo(
+        &mut self,
+        job: &JobStartPayload,
+        ofmt: *mut ffi::AVFormatContext,
+        in_frame: *mut ffi::AVFrame,
+        filt_frame: *mut ffi::AVFrame,
+        enc_pkt: *mut ffi::AVPacket,
+        target_start_us: i64,
+        rel_origin_set: &mut bool,
+        rel_origin_us: &mut i64,
+        reached_end: &mut bool,
+        cancel: &CancelState,
+    ) -> Result<(), JobResult> {
+        if cancel.is_canceled_or_shutdown() {
+            return Err(JobResult::canceled(self.encoded_frames));
+        }
+        let Some(pl_ctx) = self.hw.pl_ctx.as_ref() else {
+            self.filter_failed = true;
+            return Err(JobResult::error(
+                "filter_failed",
+                true,
+                "direct libplacebo context unavailable",
+            ));
+        };
+
+        let eerr = if self.placebo_dst_is_vaapi {
+            let mut hw_dst = match self.hw.alloc_placebo_vaapi_output_frame() {
+                Ok(f) => f,
+                Err(err) => {
+                    self.filter_failed = true;
+                    return Err(JobResult::error("filter_failed", true, err));
+                }
+            };
+            let dst_ptr = hw_dst.as_mut_ptr();
+            unsafe {
+                (*dst_ptr).pts = (*in_frame).pts;
+                (*dst_ptr).sample_aspect_ratio = self.placebo_dst_sar;
+                if self.placebo_req.preserve_hdr {
+                    stamp_preserve_hdr_color(job, in_frame, dst_ptr);
+                }
+            }
+            if let Err(err) = unsafe {
+                goby_placebo::render_frame_auto(pl_ctx, in_frame, dst_ptr, &self.placebo_req)
+            } {
+                self.filter_failed = true;
+                return Err(JobResult::error("filter_failed", true, err));
+            }
+            self.encode_and_mux_frame(
+                job,
+                ofmt,
+                dst_ptr,
+                self.src_tb,
+                enc_pkt,
+                target_start_us,
+                rel_origin_set,
+                rel_origin_us,
+                reached_end,
+                cancel,
+            )
+        } else {
+            let alloc_rc = unsafe {
+                ffi::av_frame_unref(filt_frame);
+                (*filt_frame).format = self.placebo_dst_sw_fmt as c_int;
+                (*filt_frame).width = self.placebo_dst_w;
+                (*filt_frame).height = self.placebo_dst_h;
+                (*filt_frame).sample_aspect_ratio = self.placebo_dst_sar;
+                ffi::av_frame_get_buffer(filt_frame, 32)
+            };
+            if alloc_rc < 0 {
+                self.filter_failed = true;
+                return Err(JobResult::error(
+                    "oom",
+                    false,
+                    format!(
+                        "av_frame_get_buffer for placebo output failed: {}",
+                        av_err_string(alloc_rc)
+                    ),
+                ));
+            }
+            unsafe {
+                (*filt_frame).pts = (*in_frame).pts;
+                if self.placebo_req.preserve_hdr {
+                    stamp_preserve_hdr_color(job, in_frame, filt_frame);
+                }
+            }
+            if let Err(err) = unsafe {
+                goby_placebo::render_frame_auto(pl_ctx, in_frame, filt_frame, &self.placebo_req)
+            } {
+                unsafe { ffi::av_frame_unref(filt_frame) };
+                self.filter_failed = true;
+                return Err(JobResult::error("filter_failed", true, err));
+            }
+            self.encode_and_mux_frame(
+                job,
+                ofmt,
+                filt_frame,
+                self.src_tb,
+                enc_pkt,
+                target_start_us,
+                rel_origin_set,
+                rel_origin_us,
+                reached_end,
+                cancel,
+            )
+        };
+
+        if eerr < 0 {
+            if cancel.is_canceled_or_shutdown() {
+                return Err(JobResult::canceled(self.encoded_frames));
+            }
+            return Err(JobResult::error(
+                "video_encode_failed",
+                false,
+                format!("video encode failed: {}", av_err_string(eerr)),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Processes a single decoded frame through either the direct `libplacebo`
+    /// GPU render pass or the legacy `AVFilterGraph` push/pull path, then
+    /// encodes and muxes the resulting output frame(s).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_and_encode_frame(
+        &mut self,
+        job: &JobStartPayload,
+        ofmt: *mut ffi::AVFormatContext,
+        in_frame: *mut ffi::AVFrame,
+        filt_frame: *mut ffi::AVFrame,
+        enc_pkt: *mut ffi::AVPacket,
+        target_start_us: i64,
+        rel_origin_set: &mut bool,
+        rel_origin_us: &mut i64,
+        reached_end: &mut bool,
+        cancel: &CancelState,
+    ) -> Result<(), JobResult> {
+        if self.use_direct_placebo {
+            return self.push_frame_placebo(
+                job,
+                ofmt,
+                in_frame,
+                filt_frame,
+                enc_pkt,
+                target_start_us,
+                rel_origin_set,
+                rel_origin_us,
+                reached_end,
+                cancel,
+            );
+        }
+
+        let perr = self.push_frame_to_graph(in_frame);
+        if perr < 0 {
+            return Err(JobResult::error(
+                "filter_failed",
+                true,
+                format!("buffersrc_add_frame failed: {}", av_err_string(perr)),
+            ));
+        }
+
+        let eerr = self.pull_and_encode(
+            job,
+            ofmt,
+            filt_frame,
+            enc_pkt,
+            target_start_us,
+            rel_origin_set,
+            rel_origin_us,
+            reached_end,
+            cancel,
+        );
+        if eerr < 0 {
+            if cancel.is_canceled_or_shutdown() {
+                return Err(JobResult::canceled(self.encoded_frames));
+            }
+            return Err(JobResult::error(
+                "video_encode_failed",
+                false,
+                format!("video encode failed: {}", av_err_string(eerr)),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn pull_and_encode(
         &mut self,
         job: &JobStartPayload,
@@ -1040,6 +1536,9 @@ impl<'a> VideoEncPipe<'a> {
         reached_end: &mut bool,
         cancel: &CancelState,
     ) -> c_int {
+        if self.use_direct_placebo || self.sink_ctx.is_null() {
+            return 0;
+        }
         let eagain = av_err_eagain();
         let eof = av_err_eof();
         let nopts = av_nopts();
@@ -1073,92 +1572,20 @@ impl<'a> VideoEncPipe<'a> {
                 }
             }
 
-            let enc_ptr = self.enc_ctx.as_mut().unwrap().as_mut_ptr();
-            let frame_us = unsafe {
-                if (*filt_frame).pts != nopts {
-                    ffi::av_rescale_q((*filt_frame).pts, sink_tb, rational(1, 1_000_000))
-                } else {
-                    let fr = (*enc_ptr).framerate;
-                    let step_us = if fr.num > 0 && fr.den > 0 {
-                        ffi::av_rescale_q(1, av_inv_q(fr), rational(1, 1_000_000))
-                    } else {
-                        33333
-                    };
-                    (if *rel_origin_set {
-                        *rel_origin_us
-                    } else {
-                        target_start_us
-                    }) + self.encoded_frames * step_us
-                }
-            };
-
-            if !*rel_origin_set {
-                *rel_origin_set = true;
-                *rel_origin_us = target_start_us.min(frame_us);
-            }
-
-            let rel_us = (frame_us - *rel_origin_us).max(0);
-            if job.duration_ms > 0 && rel_us >= job.duration_ms * 1000 {
-                *reached_end = true;
-                unsafe { ffi::av_frame_unref(filt_frame) };
-                return 0;
-            }
-
-            // Enforce deterministic closed-GOP keyframes on every grid_duration_ms boundary.
-            unsafe {
-                if rel_us >= self.next_kf_rel_us {
-                    (*filt_frame).pict_type = ffi::AV_PICTURE_TYPE_I;
-                    ffi::goby_frame_set_key(filt_frame, 1);
-                    let grid_us = self.grid_ms * 1000;
-                    self.next_kf_rel_us = ((rel_us / grid_us) + 1) * grid_us;
-                } else {
-                    (*filt_frame).pict_type = ffi::AV_PICTURE_TYPE_NONE;
-                    ffi::goby_frame_set_key(filt_frame, 0);
-                }
-            }
-
-            let mut out_pts = unsafe {
-                ffi::av_rescale_q(
-                    rel_us + job.start_ms * 1000,
-                    rational(1, 1_000_000),
-                    (*enc_ptr).time_base,
-                )
-            };
-            if self.last_enc_pts != nopts && out_pts <= self.last_enc_pts {
-                out_pts = self.last_enc_pts + 1;
-            }
-            self.last_enc_pts = out_pts;
-            let feed_pts = if self.enc_epoch_base > 0 {
-                if !self.enc_origin_set {
-                    self.enc_out_origin = out_pts;
-                    self.enc_origin_set = true;
-                }
-                let internal_pts = self.enc_epoch_base + (out_pts - self.enc_out_origin);
-                self.enc_last_internal_pts = internal_pts;
-                internal_pts
-            } else {
-                if out_pts > self.enc_last_internal_pts {
-                    self.enc_last_internal_pts = out_pts;
-                }
-                out_pts
-            };
-            unsafe {
-                (*filt_frame).pts = feed_pts;
-            }
-
-            let serr = unsafe {
-                let rc = ffi::avcodec_send_frame(enc_ptr, filt_frame);
-                ffi::av_frame_unref(filt_frame);
-                rc
-            };
-            if serr < 0 {
-                return serr;
-            }
-            self.encoded_frames += 1;
-
-            let derr = self.drain_encoder(ofmt, enc_pkt, cancel);
-            if derr < 0 {
-                return derr;
+            let rc = self.encode_and_mux_frame(
+                job,
+                ofmt,
+                filt_frame,
+                sink_tb,
+                enc_pkt,
+                target_start_us,
+                rel_origin_set,
+                rel_origin_us,
+                reached_end,
+                cancel,
+            );
+            if rc < 0 || *reached_end {
+                return rc;
             }
         }
     }
@@ -1197,6 +1624,7 @@ impl Drop for VideoEncPipe<'_> {
         self.src_ctx = ptr::null_mut();
         self.sink_ctx = ptr::null_mut();
         self.enc_ctx = None;
+        self.use_direct_placebo = false;
         self.initialized = false;
     }
 }
@@ -1293,5 +1721,156 @@ mod tests {
             ffi::avcodec_parameters_free(&mut in_par);
             ffi::avcodec_parameters_free(&mut out_par);
         }
+    }
+
+    #[test]
+    fn direct_placebo_pipeline_eligibility_rejects_missing_ctx_interlaced_and_subtitles() {
+        let base_sw_job = JobStartPayload {
+            video_codec: "h264".to_string(),
+            decode_backend: "software".to_string(),
+            encode_backend: "software".to_string(),
+            target_width: 1280,
+            target_height: 720,
+            target_bit_depth: 8,
+            ..Default::default()
+        };
+
+        // Software-only PersistentHwState has pl_ctx == None -> always false.
+        let hw_no_pl = PersistentHwState::software_only();
+        assert!(!can_use_direct_placebo_pipeline(&base_sw_job, &hw_no_pl));
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            false,
+            false,
+            true,
+            &base_sw_job
+        ));
+
+        // AvFilter mode (default) -> always false even when pl_ctx is present.
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::AvFilter,
+            true,
+            true,
+            true,
+            &base_sw_job
+        ));
+
+        // Progressive SW job with Placebo mode + pl_ctx -> eligible.
+        assert!(is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            false,
+            false,
+            &base_sw_job
+        ));
+
+        // 10-bit progressive SW job (YUV420P10LE) -> eligible.
+        let mut job_10bit = base_sw_job.clone();
+        job_10bit.target_bit_depth = 10;
+        assert!(is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            false,
+            false,
+            &job_10bit
+        ));
+
+        // Unsupported bit depth (12-bit) -> rejected.
+        let mut job_12bit = base_sw_job.clone();
+        job_12bit.target_bit_depth = 12;
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            true,
+            &job_12bit
+        ));
+
+        // Interlaced source -> rejected (moves in Phase 2).
+        let mut interlaced = base_sw_job.clone();
+        interlaced.source_interlaced = true;
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            true,
+            &interlaced
+        ));
+
+        // Text subtitle burn-in -> rejected (moves in Phase 3).
+        let mut text_sub = base_sw_job.clone();
+        text_sub.burn_subtitle_path = "/tmp/ep01.ass".to_string();
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            true,
+            &text_sub
+        ));
+
+        // Bitmap subtitle burn-in -> rejected (moves in Phase 3).
+        let mut bmp_sub = base_sw_job.clone();
+        bmp_sub.burn_subtitle_codec = "pgs".to_string();
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            true,
+            &bmp_sub
+        ));
+
+        // Custom filter_graph override -> rejected.
+        let mut custom_fg = base_sw_job.clone();
+        custom_fg.filter_graph = "scale=640:360".to_string();
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            true,
+            &custom_fg
+        ));
+
+        // VA-API HW decode + VA-API HW encode requires both VA-API device & interop.
+        let vaapi_job = JobStartPayload {
+            video_codec: "hevc".to_string(),
+            decode_backend: "vaapi".to_string(),
+            encode_backend: "vaapi".to_string(),
+            target_width: 1920,
+            target_height: 1080,
+            target_bit_depth: 10,
+            ..Default::default()
+        };
+        assert!(is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            true,
+            &vaapi_job
+        ));
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            false,
+            true,
+            &vaapi_job
+        ));
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            false,
+            &vaapi_job
+        ));
+
+        // CUDA/QSV backends stay on AVFilterGraph until Phase 2.
+        let mut cuda_job = base_sw_job.clone();
+        cuda_job.encode_backend = "nvenc".to_string();
+        assert!(!is_job_eligible_for_direct_placebo(
+            PipelineMode::Placebo,
+            true,
+            true,
+            true,
+            &cuda_job
+        ));
     }
 }

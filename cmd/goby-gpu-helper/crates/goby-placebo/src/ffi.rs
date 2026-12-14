@@ -30,3 +30,8 @@ pub fn version_string() -> String {
 pub fn has_vulkan() -> bool {
     unsafe { goby_pl_has_vulkan() != 0 }
 }
+
+/// Reports whether `goby-placebo` was built with VA-API DMA-BUF zero-copy interop.
+pub fn has_vaapi() -> bool {
+    unsafe { goby_pl_has_vaapi() != 0 }
+}

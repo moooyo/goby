@@ -3,6 +3,7 @@ mod encoder;
 mod filters;
 mod pipeline;
 
+pub use encoder::can_use_direct_placebo_pipeline;
 pub use pipeline::run_window_cmaf;
 
 #[cfg(test)]

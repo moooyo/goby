@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include <libplacebo/cache.h>
+#include <libplacebo/gpu.h>
 #include <libplacebo/log.h>
 #include <libplacebo/renderer.h>
 #include <libplacebo/vulkan.h>
@@ -21,6 +22,7 @@ enum goby_pl_preset {
 int goby_pl_api_ver(void);
 const char *goby_pl_version(void);
 int goby_pl_has_vulkan(void);
+int goby_pl_has_vaapi(void);
 
 pl_log goby_pl_log_create(int log_level);
 pl_cache goby_pl_cache_create(size_t max_object_size, size_t max_total_size);
@@ -34,10 +36,37 @@ pl_gpu goby_pl_vulkan_gpu(pl_vulkan vk);
 void goby_pl_strip_hdr_side_data(struct AVFrame *frame);
 
 /*
+ * Allocates a VA-API AVHWFramesContext output surface pool (`AV_PIX_FMT_VAAPI`,
+ * `sw_format` = `NV12` or `P010LE`, `initial_pool_size = pool_size`).
+ * Returns a newly allocated AVBufferRef owned by the caller, or NULL on error.
+ */
+struct AVBufferRef *goby_pl_vaapi_create_output_frames(
+    struct AVBufferRef *vaapi_dev_ref,
+    int sw_pix_fmt,
+    int width,
+    int height,
+    int pool_size
+);
+
+/*
+ * Exports a VA-API AVFrame via `vaExportSurfaceHandle` (DRM_PRIME_2, separate
+ * layers) and imports each plane into a `pl_tex` (`PL_HANDLE_DMA_BUF`).
+ * Closes all exported DMA-BUF FDs on both success and error paths.
+ * Returns 0 on success or a negative status code on failure.
+ */
+int goby_pl_vaapi_export_import_tex(
+    pl_gpu gpu,
+    const struct AVFrame *va_frame,
+    int writable,
+    pl_tex out_planes[4],
+    int *out_num_planes
+);
+
+/*
  * Renders src AVFrame into dst AVFrame through pl_renderer using
- * <libplacebo/utils/libav.h> (pl_map_avframe_ex / pl_render_image /
- * pl_unmap_avframe). Supports both AV_PIX_FMT_VULKAN frames and software
- * AVFrames. Returns 0 on success or a negative error code on failure.
+ * <libplacebo/utils/libav.h> (pl_map_avframe_ex / pl_frame_recreate_from_avframe /
+ * pl_render_image / pl_download_avframe). Supports AV_PIX_FMT_VULKAN and
+ * software AVFrames. Returns 0 on success or a negative error code on failure.
  */
 int goby_pl_render_avframe(
     pl_renderer rr,
@@ -47,5 +76,29 @@ int goby_pl_render_avframe(
     int preset,
     int preserve_hdr
 );
+
+/*
+ * Renders src AVFrame (AV_PIX_FMT_VAAPI via DMA-BUF export/import, or
+ * software/Vulkan via pl_map_avframe_ex) directly into dst AVFrame
+ * (AV_PIX_FMT_VAAPI via DMA-BUF render targets, Vulkan via pl_map_avframe_ex,
+ * or software via pl_frame_recreate_from_avframe + pl_download_avframe).
+ * Strips HDR side data and stamps BT.709 color tags when `!preserve_hdr`.
+ * Returns 0 on success or a negative error code on failure.
+ */
+int goby_pl_render_vaapi_to_vaapi(
+    pl_renderer rr,
+    pl_gpu gpu,
+    const struct AVFrame *src,
+    struct AVFrame *dst,
+    int preset,
+    int preserve_hdr
+);
+
+/*
+ * Startup 1-frame sanity helper: downloads HW frames if needed and checks
+ * whether the luma plane contains genuine non-blank pixel variation
+ * (max_y - min_y >= 8 && variance >= 4.0). Returns 1 if non-blank, 0 otherwise.
+ */
+int goby_pl_check_non_blank_luma(const struct AVFrame *frame);
 
 #endif

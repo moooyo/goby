@@ -117,15 +117,18 @@ impl CachedVideoGraph {
 /// Fault Domain`, zero `Send`/`Sync` sharing); `RefCell` permits safe
 /// synchronous borrowing inside libavcodec's `hw_get_format` callback.
 ///
-/// Drop order matters: `cached_stream`, `cached_audio_session`, `cached_vgraph`,
-/// and `cached_dec_hw_frames` hold libav references into `vulkan_ctx`,
-/// `hw_device_ctx`, and `vaapi_parent_ctx`, and therefore MUST be declared
-/// before the device contexts (`vaapi_parent_ctx` drops last).
+/// Drop order matters: `cached_stream`, `audio_cache`, `cached_vgraph`,
+/// `pl_output_pool`, `cached_dec_hw_frames`, and `pl_ctx` hold libav/Vulkan
+/// references into `vulkan_ctx`, `hw_device_ctx`, and `vaapi_parent_ctx`, and
+/// therefore MUST be declared before the device contexts (`vaapi_parent_ctx`
+/// drops last).
 pub struct PersistentHwState {
     pub cached_stream: RefCell<Option<CachedStreamSession>>,
     pub audio_cache: AudioSessionCache,
     pub cached_vgraph: RefCell<Option<CachedVideoGraph>>,
+    pub pl_output_pool: RefCell<Option<goby_placebo::OutputSurfacePool>>,
     pub cached_dec_hw_frames: RefCell<Option<CachedDecHwFrames>>,
+    pub pl_ctx: Option<goby_placebo::PlGpuContext>,
     pub vulkan_ctx: Option<AvBufferRef>,
     pub hw_device_ctx: Option<AvBufferRef>,
     pub vaapi_parent_ctx: Option<AvBufferRef>,
@@ -150,7 +153,9 @@ impl PersistentHwState {
             cached_stream: RefCell::new(None),
             audio_cache: AudioSessionCache::new(),
             cached_vgraph: RefCell::new(None),
+            pl_output_pool: RefCell::new(None),
             cached_dec_hw_frames: RefCell::new(None),
+            pl_ctx: None,
             vulkan_ctx: None,
             hw_device_ctx: None,
             vaapi_parent_ctx: None,
@@ -211,6 +216,72 @@ impl PersistentHwState {
         self.cached_vgraph.borrow_mut().take();
     }
 
+    pub fn invalidate_pl_output_pool(&self) {
+        self.pl_output_pool.borrow_mut().take();
+    }
+
+    pub fn flush_placebo_cache(&self) {
+        if let Some(ref ctx) = self.pl_ctx {
+            ctx.flush_cache();
+        }
+    }
+
+    /// Reuses or allocates a VA-API `OutputSurfacePool` matching `(sw_format,
+    /// width, height)` and returns a cloned `AVBufferRef` to its
+    /// `AVHWFramesContext` for attaching directly to `AVCodecContext`.
+    pub fn ensure_vaapi_output_pool(
+        &self,
+        sw_format: ffi::AVPixelFormat,
+        width: i32,
+        height: i32,
+        pool_size: usize,
+    ) -> Result<AvBufferRef, String> {
+        let vaapi_dev = if self.hw_device_type == ffi::AV_HWDEVICE_TYPE_VAAPI {
+            self.hw_device_ctx.as_ref()
+        } else if self.hw_device_type == ffi::AV_HWDEVICE_TYPE_QSV {
+            self.vaapi_parent_ctx.as_ref()
+        } else {
+            None
+        }
+        .ok_or_else(|| "no VA-API device context available for placebo output pool".to_string())?;
+
+        let key = goby_placebo::OutputPoolKey {
+            hw_type: ffi::AV_HWDEVICE_TYPE_VAAPI as i32,
+            sw_format: sw_format as i32,
+            width,
+            height,
+        };
+        let mut slot = self.pl_output_pool.borrow_mut();
+        if let Some(ref existing) = *slot {
+            if existing.matches(&key) {
+                if let Some(frames_ref) = existing.hw_frames_ctx().and_then(|r| r.try_clone()) {
+                    return Ok(frames_ref);
+                }
+            }
+        }
+        // Release any mismatched pool before allocating a new one.
+        slot.take();
+
+        let pool = goby_placebo::OutputSurfacePool::new_vaapi(
+            vaapi_dev, sw_format, width, height, pool_size,
+        )?;
+        let frames_ref = pool
+            .hw_frames_ctx()
+            .and_then(|r| r.try_clone())
+            .ok_or_else(|| "VA-API OutputSurfacePool missing AVHWFramesContext".to_string())?;
+        *slot = Some(pool);
+        Ok(frames_ref)
+    }
+
+    /// Allocates a fresh pooled VA-API `AvFrame` from the active `pl_output_pool`.
+    pub fn alloc_placebo_vaapi_output_frame(&self) -> Result<AvFrame, String> {
+        let mut slot = self.pl_output_pool.borrow_mut();
+        let pool = slot
+            .as_mut()
+            .ok_or_else(|| "pl_output_pool is not initialized".to_string())?;
+        pool.alloc_frame()
+    }
+
     pub fn invalidate_dec_hw_frames(&self) {
         self.invalidate_stream_session();
         self.cached_dec_hw_frames.borrow_mut().take();
@@ -220,7 +291,11 @@ impl PersistentHwState {
         self.invalidate_stream_session();
         self.invalidate_audio_session();
         self.invalidate_vgraph();
+        self.invalidate_pl_output_pool();
         self.invalidate_dec_hw_frames();
+        if let Some(ref ctx) = self.pl_ctx {
+            let _ = ctx.save_cache_if_dirty();
+        }
     }
 
     #[allow(dead_code)]
@@ -228,11 +303,76 @@ impl PersistentHwState {
         self.cached_stream.borrow().is_some()
             || self.audio_cache.is_populated()
             || self.cached_vgraph.borrow().is_some()
+            || self.pl_output_pool.borrow().is_some()
             || self.cached_dec_hw_frames.borrow().is_some()
+    }
+
+    fn init_placebo_context(&mut self, hello_cache_dir: &str) {
+        if goby_placebo::PipelineMode::from_env() != goby_placebo::PipelineMode::Placebo {
+            return;
+        }
+        let cache_dir = if !hello_cache_dir.trim().is_empty() {
+            Some(hello_cache_dir.trim().to_string())
+        } else {
+            std::env::var("GOBY_GPU_CACHE_DIR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let cache_path = cache_dir.map(|dir| {
+            let (vendor_id, device_id) = read_drm_pci_ids(&self.hw_device);
+            let driver_ver = read_driver_version_hint(&vendor_id, &self.hw_backend);
+            let version_key = format!(
+                "{}+pl{}",
+                libav_version_string(),
+                goby_placebo::ffi::api_version()
+            );
+            let fp = hw_probe_fingerprint(
+                &self.hw_backend,
+                &self.hw_device,
+                &vendor_id,
+                &device_id,
+                &driver_ver,
+                &version_key,
+            );
+            Path::new(&dir).join(format!("pl_cache.{}.bin", fp))
+        });
+
+        let pl_res = if let Some(ref vk_ctx) = self.vulkan_ctx {
+            unsafe {
+                goby_placebo::PlGpuContext::import_from_av_vulkan_ctx(
+                    vk_ctx.as_ptr().cast::<goby_placebo::ffi::AVBufferRef>(),
+                    cache_path.as_deref(),
+                )
+            }
+            .or_else(|import_err| {
+                eprintln!(
+                    "goby-gpu-helper: pl_vulkan_import failed ({}); retrying headless pl_vulkan",
+                    import_err
+                );
+                goby_placebo::PlGpuContext::new_headless(false, cache_path.as_deref())
+            })
+        } else {
+            goby_placebo::PlGpuContext::new_headless(false, cache_path.as_deref())
+        };
+
+        match pl_res {
+            Ok(ctx) => {
+                self.pl_ctx = Some(ctx);
+            }
+            Err(err) => {
+                eprintln!(
+                    "goby-gpu-helper: direct libplacebo init skipped (falling back to avfilter): {}",
+                    err
+                );
+                self.pl_ctx = None;
+            }
+        }
     }
 
     pub fn init(&mut self, hello: &HelloPayload) {
         self.release_persistent_caches();
+        self.pl_ctx = None;
         self.vulkan_ctx = None;
         self.hw_device_ctx = None;
         self.vaapi_parent_ctx = None;
@@ -269,6 +409,7 @@ impl PersistentHwState {
         if req_type == ffi::AV_HWDEVICE_TYPE_NONE {
             self.hw_device_type = ffi::AV_HWDEVICE_TYPE_NONE;
             self.hw_context_warm = false;
+            self.init_placebo_context(&hello.cache_dir);
             return;
         }
 
@@ -400,6 +541,8 @@ impl PersistentHwState {
         } else if req_type == ffi::AV_HWDEVICE_TYPE_VULKAN {
             self.vulkan_ctx = self.hw_device_ctx.as_ref().and_then(|c| c.try_clone());
         }
+
+        self.init_placebo_context(&hello.cache_dir);
     }
 
     /// Returns a borrowed reference to the warm hardware device context when
@@ -590,8 +733,11 @@ impl PersistentHwState {
 
 impl Drop for PersistentHwState {
     fn drop(&mut self) {
-        // Explicit teardown order: filter graph -> decoder frames -> vulkan -> hw device -> vaapi parent.
+        // Explicit teardown order: cached stream / audio / filter graph /
+        // pl_output_pool / decoder frames -> pl_ctx -> vulkan -> hw device ->
+        // vaapi parent.
         self.release_persistent_caches();
+        self.pl_ctx = None;
         self.vulkan_ctx = None;
         self.hw_device_ctx = None;
         self.vaapi_parent_ctx = None;

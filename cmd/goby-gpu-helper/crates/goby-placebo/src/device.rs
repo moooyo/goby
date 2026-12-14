@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -38,7 +39,7 @@ impl Drop for PlLog {
 pub struct PlCache {
     raw: ffi::pl_cache,
     path: Option<PathBuf>,
-    dirty: bool,
+    dirty: Cell<bool>,
 }
 
 impl PlCache {
@@ -50,7 +51,7 @@ impl PlCache {
         Ok(Self {
             raw,
             path: None,
-            dirty: false,
+            dirty: Cell::new(false),
         })
     }
 
@@ -62,12 +63,12 @@ impl PlCache {
         self.path = Some(path);
     }
 
-    pub fn mark_dirty(&mut self) {
-        self.dirty = true;
+    pub fn mark_dirty(&self) {
+        self.dirty.set(true);
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty.get()
     }
 
     /// Loads serialized `pl_cache` entries from `path` if the file exists.
@@ -85,8 +86,7 @@ impl PlCache {
         Ok(ok)
     }
 
-    /// Atomically serializes `pl_cache` to `path` via `.tmp.<pid>` + `rename`.
-    pub fn save_to_file(&mut self, path: &Path) -> Result<usize, String> {
+    fn write_snapshot(&self, path: &Path) -> Result<usize, String> {
         let needed = unsafe { ffi::goby_pl_cache_save_buf(self.raw, ptr::null_mut(), 0) };
         let mut buf = vec![0u8; needed];
         let written = if needed > 0 {
@@ -115,19 +115,25 @@ impl PlCache {
             .map_err(|e| format!("write pl_cache tmp '{}': {}", tmp_path.display(), e))?;
         fs::rename(&tmp_path, path)
             .map_err(|e| format!("rename pl_cache '{}' -> '{}': {}", tmp_path.display(), path.display(), e))?;
-        self.path = Some(path.to_path_buf());
-        self.dirty = false;
+        self.dirty.set(false);
         Ok(written)
     }
 
-    pub fn save_if_dirty(&mut self) -> Result<Option<usize>, String> {
-        if !self.dirty {
+    /// Atomically serializes `pl_cache` to `path` via `.tmp.<pid>` + `rename`.
+    pub fn save_to_file(&mut self, path: &Path) -> Result<usize, String> {
+        let written = self.write_snapshot(path)?;
+        self.path = Some(path.to_path_buf());
+        Ok(written)
+    }
+
+    pub fn save_if_dirty(&self) -> Result<Option<usize>, String> {
+        if !self.dirty.get() {
             return Ok(None);
         }
-        let Some(path) = self.path.clone() else {
+        let Some(ref path) = self.path else {
             return Ok(None);
         };
-        self.save_to_file(&path).map(Some)
+        self.write_snapshot(path).map(Some)
     }
 }
 
@@ -192,6 +198,9 @@ impl Drop for PlVulkan {
 
 /// Process-wide GPU rendering context owning `pl_renderer` -> `pl_cache` ->
 /// `pl_vulkan` -> `pl_log` in strict top-to-bottom Rust `Drop` order.
+///
+/// Accessed exclusively from the single owning helper worker thread (`!Send`,
+/// `!Sync`).
 pub struct PlGpuContext {
     renderer: ffi::pl_renderer,
     cache: PlCache,
@@ -262,17 +271,17 @@ impl PlGpuContext {
 
     /// Resets `pl_renderer` temporal state (peak-detection rolling average and
     /// deinterlace history) on seek in O(1) without destroying the context.
-    pub fn flush_cache(&mut self) {
+    pub fn flush_cache(&self) {
         if !self.renderer.is_null() {
             unsafe { ffi::pl_renderer_flush_cache(self.renderer) };
         }
     }
 
-    pub fn mark_cache_dirty(&mut self) {
+    pub fn mark_cache_dirty(&self) {
         self.cache.mark_dirty();
     }
 
-    pub fn save_cache_if_dirty(&mut self) -> Result<Option<usize>, String> {
+    pub fn save_cache_if_dirty(&self) -> Result<Option<usize>, String> {
         self.cache.save_if_dirty()
     }
 }

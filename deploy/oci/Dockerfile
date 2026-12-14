@@ -66,6 +66,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libplacebo-dev \
       libvulkan-dev \
       libdrm-dev \
+      libva-dev \
       libharfbuzz-dev \
       libwoff-dev \
     && rm -rf /var/lib/apt/lists/*

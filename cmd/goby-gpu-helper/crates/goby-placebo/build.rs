@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const PLACEBO_PKGS: &[&str] = &["libplacebo", "libavutil"];
+const VAAPI_PKGS: &[&str] = &["libva", "libdrm"];
 
 fn run_pkg_config(flag: &str, pkgs: &[&str]) -> Vec<String> {
     let output = Command::new("pkg-config")
@@ -27,6 +28,19 @@ fn run_pkg_config(flag: &str, pkgs: &[&str]) -> Vec<String> {
         .collect()
 }
 
+fn try_pkg_config(flag: &str, pkgs: &[&str]) -> Option<Vec<String>> {
+    let output = Command::new("pkg-config")
+        .arg(flag)
+        .args(pkgs)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    Some(stdout.split_whitespace().map(str::to_owned).collect())
+}
+
 fn emit_link_flags(libs: &[String]) {
     for flag in libs {
         if let Some(lib) = flag.strip_prefix("-l") {
@@ -38,13 +52,25 @@ fn emit_link_flags(libs: &[String]) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-changed=placebo_shims.h");
     println!("cargo:rerun-if-changed=placebo_shims.c");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let cflags = run_pkg_config("--cflags", PLACEBO_PKGS);
-    let libs = run_pkg_config("--libs", PLACEBO_PKGS);
+    let mut cflags = run_pkg_config("--cflags", PLACEBO_PKGS);
+    let mut libs = run_pkg_config("--libs", PLACEBO_PKGS);
+
+    if let (Some(va_cflags), Some(va_libs)) = (
+        try_pkg_config("--cflags", VAAPI_PKGS),
+        try_pkg_config("--libs", VAAPI_PKGS),
+    ) {
+        cflags.extend(va_cflags);
+        cflags.push("-DGOBY_PL_HAVE_VAAPI=1".to_string());
+        libs.extend(va_libs);
+    } else {
+        cflags.push("-DGOBY_PL_HAVE_VAAPI=0".to_string());
+    }
 
     // 1. Compile C11 libplacebo + libav interop shims (PL_LIBAV_IMPLEMENTATION).
     let shim_obj = out_dir.join("placebo_shims.o");

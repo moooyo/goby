@@ -8,6 +8,7 @@
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
+#include <libavutil/pixdesc.h>
 
 #include <libplacebo/cache.h>
 #include <libplacebo/colorspace.h>
@@ -20,6 +21,14 @@
 #include <libplacebo/tone_mapping.h>
 #include <libplacebo/utils/libav.h>
 #include <libplacebo/vulkan.h>
+
+#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+#include <unistd.h>
+#include <drm_fourcc.h>
+#include <va/va.h>
+#include <va/va_drmcommon.h>
+#include <libavutil/hwcontext_vaapi.h>
+#endif
 
 #include "placebo_shims.h"
 
@@ -34,6 +43,14 @@ const char *goby_pl_version(void) {
 int goby_pl_has_vulkan(void) {
 #ifdef PL_HAVE_VULKAN
     return PL_HAVE_VULKAN ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+int goby_pl_has_vaapi(void) {
+#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    return 1;
 #else
     return 0;
 #endif
@@ -176,6 +193,517 @@ void goby_pl_strip_hdr_side_data(struct AVFrame *frame) {
     av_frame_remove_side_data(frame, AV_FRAME_DATA_DOVI_METADATA);
 }
 
+struct AVBufferRef *goby_pl_vaapi_create_output_frames(
+    struct AVBufferRef *vaapi_dev_ref,
+    int sw_pix_fmt,
+    int width,
+    int height,
+    int pool_size
+) {
+#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    if (!vaapi_dev_ref || width <= 0 || height <= 0) {
+        return NULL;
+    }
+    if (pool_size <= 0) {
+        pool_size = 8;
+    }
+    AVBufferRef *frames_ref = av_hwframe_ctx_alloc(vaapi_dev_ref);
+    if (!frames_ref) {
+        return NULL;
+    }
+    AVHWFramesContext *fc = (AVHWFramesContext *)frames_ref->data;
+    fc->format = AV_PIX_FMT_VAAPI;
+    fc->sw_format = (enum AVPixelFormat)sw_pix_fmt;
+    fc->width = width;
+    fc->height = height;
+    fc->initial_pool_size = pool_size;
+
+    if (av_hwframe_ctx_init(frames_ref) < 0) {
+        av_buffer_unref(&frames_ref);
+        return NULL;
+    }
+    return frames_ref;
+#else
+    (void)vaapi_dev_ref;
+    (void)sw_pix_fmt;
+    (void)width;
+    (void)height;
+    (void)pool_size;
+    return NULL;
+#endif
+}
+
+#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+static int goby_pl_drm_format_info(
+    uint32_t drm_format,
+    uint32_t layer_idx,
+    int *out_comps,
+    int *out_depth,
+    uint32_t *out_pixel_bytes,
+    uint32_t *out_sub_w,
+    uint32_t *out_sub_h
+) {
+    switch (drm_format) {
+    case DRM_FORMAT_R8:
+        *out_comps = 1;
+        *out_depth = 8;
+        *out_pixel_bytes = 1;
+        *out_sub_w = (layer_idx > 0) ? 2u : 1u;
+        *out_sub_h = (layer_idx > 0) ? 2u : 1u;
+        return 0;
+    case DRM_FORMAT_GR88:
+    case DRM_FORMAT_RG88:
+        *out_comps = 2;
+        *out_depth = 8;
+        *out_pixel_bytes = 2;
+        *out_sub_w = 2u;
+        *out_sub_h = 2u;
+        return 0;
+#ifdef DRM_FORMAT_R16
+    case DRM_FORMAT_R16:
+        *out_comps = 1;
+        *out_depth = 16;
+        *out_pixel_bytes = 2;
+        *out_sub_w = (layer_idx > 0) ? 2u : 1u;
+        *out_sub_h = (layer_idx > 0) ? 2u : 1u;
+        return 0;
+#endif
+#ifdef DRM_FORMAT_GR1616
+    case DRM_FORMAT_GR1616:
+#ifdef DRM_FORMAT_RG1616
+    case DRM_FORMAT_RG1616:
+#endif
+        *out_comps = 2;
+        *out_depth = 16;
+        *out_pixel_bytes = 4;
+        *out_sub_w = 2u;
+        *out_sub_h = 2u;
+        return 0;
+#endif
+    default:
+        return -1;
+    }
+}
+
+static int goby_pl_frame_from_vaapi(
+    struct pl_frame *out,
+    const struct AVFrame *va_frame,
+    pl_tex planes[4],
+    int num_planes
+) {
+    if (!out || !va_frame || !va_frame->hw_frames_ctx || !va_frame->hw_frames_ctx->data) {
+        return -1;
+    }
+    const AVHWFramesContext *fc = (const AVHWFramesContext *)va_frame->hw_frames_ctx->data;
+    AVFrame sw_proxy = *va_frame;
+    sw_proxy.format = (int)fc->sw_format;
+    sw_proxy.hw_frames_ctx = NULL;
+
+    memset(out, 0, sizeof(*out));
+    if (!pl_frame_from_avframe(out, &sw_proxy)) {
+        return -2;
+    }
+    if (num_planes != out->num_planes) {
+        return -3;
+    }
+    for (int i = 0; i < num_planes; i++) {
+        out->planes[i].texture = planes[i];
+    }
+    return 0;
+}
+#endif
+
+int goby_pl_vaapi_export_import_tex(
+    pl_gpu gpu,
+    const struct AVFrame *va_frame,
+    int writable,
+    pl_tex out_planes[4],
+    int *out_num_planes
+) {
+#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+    if (!gpu || !va_frame || !out_planes || !out_num_planes) {
+        return -1;
+    }
+    for (int i = 0; i < 4; i++) {
+        out_planes[i] = NULL;
+    }
+    *out_num_planes = 0;
+
+    if (va_frame->format != AV_PIX_FMT_VAAPI ||
+        !va_frame->hw_frames_ctx ||
+        !va_frame->hw_frames_ctx->data) {
+        return -2;
+    }
+    const AVHWFramesContext *fc = (const AVHWFramesContext *)va_frame->hw_frames_ctx->data;
+    if (!fc->device_ctx ||
+        fc->device_ctx->type != AV_HWDEVICE_TYPE_VAAPI ||
+        !fc->device_ctx->hwctx) {
+        return -2;
+    }
+    const AVVAAPIDeviceContext *va_dev = (const AVVAAPIDeviceContext *)fc->device_ctx->hwctx;
+    VADisplay va_dpy = va_dev->display;
+    VASurfaceID surface_id = (VASurfaceID)(uintptr_t)va_frame->data[3];
+    if (!va_dpy || surface_id == VA_INVALID_SURFACE) {
+        return -2;
+    }
+
+    if (!writable) {
+        (void)vaSyncSurface(va_dpy, surface_id);
+    }
+
+    VADRMPRIMESurfaceDescriptor desc;
+    memset(&desc, 0, sizeof(desc));
+    for (int i = 0; i < 4; i++) {
+        desc.objects[i].fd = -1;
+    }
+
+    uint32_t export_flags = VA_EXPORT_SURFACE_SEPARATE_LAYERS |
+        (writable ? VA_EXPORT_SURFACE_WRITE_ONLY : VA_EXPORT_SURFACE_READ_ONLY);
+    VAStatus vst = vaExportSurfaceHandle(
+        va_dpy,
+        surface_id,
+        VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+        export_flags,
+        &desc
+    );
+    if (vst != VA_STATUS_SUCCESS) {
+        return -3;
+    }
+
+    int rc = 0;
+    if (desc.num_layers == 0 || desc.num_layers > 4 ||
+        desc.num_objects == 0 || desc.num_objects > 4) {
+        rc = -4;
+        goto cleanup;
+    }
+
+    uint32_t base_w = desc.width > 0
+        ? desc.width
+        : (va_frame->width > 0 ? (uint32_t)va_frame->width : 0u);
+    uint32_t base_h = desc.height > 0
+        ? desc.height
+        : (va_frame->height > 0 ? (uint32_t)va_frame->height : 0u);
+    if (base_w == 0 || base_h == 0) {
+        rc = -4;
+        goto cleanup;
+    }
+
+    enum pl_fmt_caps req_caps = writable ? PL_FMT_CAP_RENDERABLE : PL_FMT_CAP_SAMPLEABLE;
+
+    for (uint32_t l = 0; l < desc.num_layers; l++) {
+        int num_comps = 0;
+        int depth = 0;
+        uint32_t pixel_bytes = 0;
+        uint32_t sub_w = 1;
+        uint32_t sub_h = 1;
+        if (goby_pl_drm_format_info(
+                desc.layers[l].drm_format,
+                l,
+                &num_comps,
+                &depth,
+                &pixel_bytes,
+                &sub_w,
+                &sub_h) != 0) {
+            rc = -5;
+            goto cleanup;
+        }
+        if (desc.layers[l].num_planes < 1) {
+            rc = -6;
+            goto cleanup;
+        }
+        uint32_t obj_idx = desc.layers[l].object_index[0];
+        if (obj_idx >= desc.num_objects || desc.objects[obj_idx].fd < 0) {
+            rc = -7;
+            goto cleanup;
+        }
+
+        pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, num_comps, depth, depth, req_caps);
+        if (!fmt) {
+            rc = -8;
+            goto cleanup;
+        }
+
+        uint32_t plane_w = (base_w + sub_w - 1u) / sub_w;
+        uint32_t plane_h = (base_h + sub_h - 1u) / sub_h;
+        uint32_t tex_w = plane_w;
+        uint64_t mod = desc.objects[obj_idx].drm_format_modifier;
+        uint32_t pitch = desc.layers[l].pitch[0];
+        if (mod == DRM_FORMAT_MOD_LINEAR &&
+            pitch >= plane_w * pixel_bytes &&
+            (pitch % pixel_bytes) == 0u) {
+            tex_w = pitch / pixel_bytes;
+        }
+
+        struct pl_tex_params tp = {
+            .w = (int)tex_w,
+            .h = (int)plane_h,
+            .format = fmt,
+            .sampleable = !writable,
+            .renderable = writable != 0,
+            .blit_dst = writable && ((fmt->caps & PL_FMT_CAP_BLITTABLE) != 0),
+            .import_handle = PL_HANDLE_DMA_BUF,
+            .shared_mem = {
+                .handle = { .fd = desc.objects[obj_idx].fd },
+                .size = (size_t)desc.objects[obj_idx].size,
+                .offset = (size_t)desc.layers[l].offset[0],
+                .drm_format_mod = mod,
+            },
+        };
+        pl_tex tex = pl_tex_create(gpu, &tp);
+        if (!tex && tp.blit_dst) {
+            tp.blit_dst = false;
+            tex = pl_tex_create(gpu, &tp);
+        }
+        if (!tex) {
+            rc = -9;
+            goto cleanup;
+        }
+        out_planes[l] = tex;
+    }
+
+    *out_num_planes = (int)desc.num_layers;
+
+cleanup:
+    if (rc != 0) {
+        for (int i = 0; i < 4; i++) {
+            if (out_planes[i]) {
+                pl_tex_destroy(gpu, &out_planes[i]);
+            }
+        }
+        *out_num_planes = 0;
+    }
+    for (uint32_t i = 0; i < desc.num_objects && i < 4u; i++) {
+        if (desc.objects[i].fd >= 0) {
+            close(desc.objects[i].fd);
+            desc.objects[i].fd = -1;
+        }
+    }
+    return rc;
+#else
+    (void)gpu;
+    (void)va_frame;
+    (void)writable;
+    if (out_planes) {
+        for (int i = 0; i < 4; i++) {
+            out_planes[i] = NULL;
+        }
+    }
+    if (out_num_planes) {
+        *out_num_planes = 0;
+    }
+    return -1;
+#endif
+}
+
+static void goby_pl_init_render_params(
+    struct pl_render_params *render_params,
+    struct pl_color_map_params *color_map,
+    struct pl_peak_detect_params *peak_detect,
+    int preset,
+    int preserve_hdr
+) {
+    *render_params =
+        (preset == GOBY_PL_PRESET_FAST) ? pl_render_fast_params : pl_render_default_params;
+    *color_map = pl_color_map_default_params;
+    *peak_detect = pl_peak_detect_default_params;
+
+    color_map->tone_mapping_function = &pl_tone_map_bt2390;
+    color_map->gamut_mapping = &pl_gamut_map_perceptual;
+    peak_detect->smoothing_period = 20.0f;
+    peak_detect->scene_threshold_low = 1.0f;
+    peak_detect->scene_threshold_high = 3.0f;
+
+    render_params->color_map_params = color_map;
+    render_params->peak_detect_params = preserve_hdr ? NULL : peak_detect;
+
+    if (preset == GOBY_PL_PRESET_BALANCED) {
+        render_params->upscaler = &pl_filter_spline36;
+        render_params->downscaler = &pl_filter_hermite;
+    } else if (preset == GOBY_PL_PRESET_QUALITY) {
+        render_params->upscaler = &pl_filter_ewa_lanczos;
+        render_params->downscaler = &pl_filter_mitchell;
+    }
+}
+
+static int goby_pl_render_internal(
+    pl_renderer rr,
+    pl_gpu gpu,
+    const struct AVFrame *src,
+    struct AVFrame *dst,
+    int preset,
+    int preserve_hdr,
+    int allow_vaapi
+) {
+    if (!rr || !gpu || !src || !dst) {
+        return -1;
+    }
+
+    pl_tex src_tex[4] = {0};
+    pl_tex dst_tex[4] = {0};
+    struct pl_frame src_frame = {0};
+    struct pl_frame dst_frame = {0};
+    bool src_mapped = false;
+    bool dst_mapped = false;
+    bool dst_recreated = false;
+    bool dst_is_vaapi = false;
+    AVFrame *drm_src = NULL;
+    int rc = 0;
+
+    if (src->format == AV_PIX_FMT_VAAPI) {
+#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+        if (!allow_vaapi) {
+            return -2;
+        }
+        /* For Dolby Vision VA-API inputs, prefer DRM_PRIME + pl_map_avframe_ex
+         * so libplacebo maps AV_FRAME_DATA_DOVI_METADATA automatically. */
+        if (av_frame_get_side_data(src, AV_FRAME_DATA_DOVI_METADATA) != NULL) {
+            drm_src = av_frame_alloc();
+            if (drm_src) {
+                drm_src->format = AV_PIX_FMT_DRM_PRIME;
+                if (av_hwframe_map(drm_src, src, AV_HWFRAME_MAP_READ) == 0 &&
+                    av_frame_copy_props(drm_src, src) >= 0) {
+                    struct pl_avframe_params map_src = {
+                        .frame = drm_src,
+                        .tex = src_tex,
+                        .map_dovi = true,
+                    };
+                    if (pl_map_avframe_ex(gpu, &src_frame, &map_src)) {
+                        src_mapped = true;
+                    } else {
+                        for (int i = 0; i < 4; i++) {
+                            pl_tex_destroy(gpu, &src_tex[i]);
+                        }
+                        av_frame_free(&drm_src);
+                    }
+                } else {
+                    av_frame_free(&drm_src);
+                }
+            }
+        }
+        if (!src_mapped) {
+            int src_num_planes = 0;
+            if (goby_pl_vaapi_export_import_tex(gpu, src, 0, src_tex, &src_num_planes) != 0 ||
+                goby_pl_frame_from_vaapi(&src_frame, src, src_tex, src_num_planes) != 0) {
+                rc = -2;
+                goto cleanup;
+            }
+        }
+#else
+        (void)allow_vaapi;
+        return -2;
+#endif
+    } else {
+        struct pl_avframe_params map_src = {
+            .frame = (AVFrame *)src,
+            .tex = src_tex,
+            .map_dovi = true,
+        };
+        if (!pl_map_avframe_ex(gpu, &src_frame, &map_src)) {
+            rc = -2;
+            goto cleanup;
+        }
+        src_mapped = true;
+    }
+
+    if (dst->format == AV_PIX_FMT_VAAPI) {
+#if defined(GOBY_PL_HAVE_VAAPI) && GOBY_PL_HAVE_VAAPI && defined(PL_HAVE_VULKAN) && PL_HAVE_VULKAN
+        if (!allow_vaapi) {
+            rc = -3;
+            goto cleanup;
+        }
+        int dst_num_planes = 0;
+        if (goby_pl_vaapi_export_import_tex(gpu, dst, 1, dst_tex, &dst_num_planes) != 0 ||
+            goby_pl_frame_from_vaapi(&dst_frame, dst, dst_tex, dst_num_planes) != 0) {
+            rc = -3;
+            goto cleanup;
+        }
+        dst_is_vaapi = true;
+#else
+        (void)allow_vaapi;
+        rc = -3;
+        goto cleanup;
+#endif
+    } else if (dst->format == AV_PIX_FMT_VULKAN) {
+        struct pl_avframe_params map_dst = {
+            .frame = dst,
+            .tex = dst_tex,
+            .map_dovi = false,
+        };
+        if (!pl_map_avframe_ex(gpu, &dst_frame, &map_dst)) {
+            rc = -3;
+            goto cleanup;
+        }
+        dst_mapped = true;
+    } else {
+        if (!dst->buf[0] && av_frame_get_buffer(dst, 32) < 0) {
+            rc = -3;
+            goto cleanup;
+        }
+        if (!pl_frame_recreate_from_avframe(gpu, &dst_frame, dst_tex, dst)) {
+            rc = -3;
+            goto cleanup;
+        }
+        dst_recreated = true;
+    }
+
+    if (!preserve_hdr) {
+        dst_frame.color = pl_color_space_bt709;
+        dst_frame.repr.sys = PL_COLOR_SYSTEM_BT_709;
+        dst_frame.repr.levels = PL_COLOR_LEVELS_LIMITED;
+    } else {
+        if (dst_frame.color.primaries == PL_COLOR_PRIM_UNKNOWN) {
+            dst_frame.color.primaries = src_frame.color.primaries;
+        }
+        if (dst_frame.color.transfer == PL_COLOR_TRC_UNKNOWN) {
+            dst_frame.color.transfer = src_frame.color.transfer;
+        }
+        if (dst_frame.repr.sys == PL_COLOR_SYSTEM_UNKNOWN) {
+            dst_frame.repr.sys = src_frame.repr.sys;
+        }
+        if (dst_frame.repr.levels == PL_COLOR_LEVELS_UNKNOWN) {
+            dst_frame.repr.levels = PL_COLOR_LEVELS_LIMITED;
+        }
+    }
+
+    struct pl_render_params render_params;
+    struct pl_color_map_params color_map;
+    struct pl_peak_detect_params peak_detect;
+    goby_pl_init_render_params(&render_params, &color_map, &peak_detect, preset, preserve_hdr);
+
+    bool ok = pl_render_image(rr, &src_frame, &dst_frame, &render_params);
+    if (ok && dst_is_vaapi) {
+        pl_gpu_finish(gpu);
+    }
+    if (ok && dst_recreated) {
+        ok = pl_download_avframe(gpu, &dst_frame, dst);
+    }
+    if (ok) {
+        if (!preserve_hdr) {
+            goby_pl_strip_hdr_side_data(dst);
+        }
+        pl_avframe_set_color(dst, dst_frame.color);
+        pl_avframe_set_repr(dst, dst_frame.repr);
+    } else {
+        rc = -4;
+    }
+
+cleanup:
+    if (dst_mapped) {
+        pl_unmap_avframe(gpu, &dst_frame);
+    }
+    if (src_mapped) {
+        pl_unmap_avframe(gpu, &src_frame);
+    }
+    for (int i = 0; i < 4; i++) {
+        pl_tex_destroy(gpu, &dst_tex[i]);
+        pl_tex_destroy(gpu, &src_tex[i]);
+    }
+    if (drm_src) {
+        av_frame_free(&drm_src);
+    }
+    return rc;
+}
+
 int goby_pl_render_avframe(
     pl_renderer rr,
     pl_gpu gpu,
@@ -184,76 +712,111 @@ int goby_pl_render_avframe(
     int preset,
     int preserve_hdr
 ) {
-    if (!rr || !gpu || !src || !dst) {
-        return -1;
+    return goby_pl_render_internal(rr, gpu, src, dst, preset, preserve_hdr, 0);
+}
+
+int goby_pl_render_vaapi_to_vaapi(
+    pl_renderer rr,
+    pl_gpu gpu,
+    const struct AVFrame *src,
+    struct AVFrame *dst,
+    int preset,
+    int preserve_hdr
+) {
+    return goby_pl_render_internal(rr, gpu, src, dst, preset, preserve_hdr, 1);
+}
+
+static int goby_pl_check_sw_luma(const struct AVFrame *frame) {
+    if (!frame || frame->width <= 0 || frame->height <= 0 ||
+        !frame->data[0] || frame->linesize[0] <= 0) {
+        return 0;
+    }
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((enum AVPixelFormat)frame->format);
+    if (!desc || desc->nb_components < 1) {
+        return 0;
+    }
+    int depth = desc->comp[0].depth;
+    if (depth <= 0 || depth > 16) {
+        return 0;
     }
 
-    pl_tex src_tex[4] = {0};
-    struct pl_avframe_params map_src = {
-        .frame = (AVFrame *)src,
-        .tex = src_tex,
-        .map_dovi = true,
-    };
-    struct pl_frame src_frame = {0};
-    if (!pl_map_avframe_ex(gpu, &src_frame, &map_src)) {
-        return -2;
-    }
+    int w = frame->width;
+    int h = frame->height;
+    int ls = frame->linesize[0];
+    uint8_t min_y = 255;
+    uint8_t max_y = 0;
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    double count = (double)w * (double)h;
 
-    pl_tex dst_tex[4] = {0};
-    struct pl_avframe_params map_dst = {
-        .frame = dst,
-        .tex = dst_tex,
-        .map_dovi = false,
-    };
-    struct pl_frame dst_frame = {0};
-    if (!pl_map_avframe_ex(gpu, &dst_frame, &map_dst)) {
-        pl_unmap_avframe(gpu, &src_frame);
-        for (int i = 0; i < 4; i++) {
-            pl_tex_destroy(gpu, &src_tex[i]);
+    if (depth <= 8) {
+        if (ls < w) {
+            return 0;
         }
-        return -3;
+        for (int r = 0; r < h; r++) {
+            const uint8_t *row = frame->data[0] + (size_t)r * (size_t)ls;
+            for (int c = 0; c < w; c++) {
+                uint8_t px = row[c];
+                if (px < min_y) {
+                    min_y = px;
+                }
+                if (px > max_y) {
+                    max_y = px;
+                }
+                double v = (double)px;
+                sum += v;
+                sum_sq += v * v;
+            }
+        }
+    } else {
+        if (ls < w * 2) {
+            return 0;
+        }
+        int rshift = desc->comp[0].shift + depth - 8;
+        if (rshift < 0) {
+            rshift = 0;
+        }
+        for (int r = 0; r < h; r++) {
+            const uint8_t *row = frame->data[0] + (size_t)r * (size_t)ls;
+            for (int c = 0; c < w; c++) {
+                uint16_t sample = (uint16_t)row[c * 2] | ((uint16_t)row[c * 2 + 1] << 8);
+                uint8_t px = (uint8_t)((sample >> rshift) & 0xFFu);
+                if (px < min_y) {
+                    min_y = px;
+                }
+                if (px > max_y) {
+                    max_y = px;
+                }
+                double v = (double)px;
+                sum += v;
+                sum_sq += v * v;
+            }
+        }
     }
 
-    if (!preserve_hdr) {
-        dst_frame.color = pl_color_space_bt709;
-        dst_frame.repr.sys = PL_COLOR_SYSTEM_BT_709;
-        dst_frame.repr.levels = PL_COLOR_LEVELS_LIMITED;
+    double mean = sum / count;
+    double var = (sum_sq / count) - (mean * mean);
+    if (var < 0.0) {
+        var = 0.0;
     }
+    return ((int)max_y - (int)min_y >= 8 && var >= 4.0) ? 1 : 0;
+}
 
-    struct pl_render_params render_params =
-        (preset == GOBY_PL_PRESET_FAST) ? pl_render_fast_params : pl_render_default_params;
-    struct pl_color_map_params color_map = pl_color_map_default_params;
-    struct pl_peak_detect_params peak_detect = pl_peak_detect_default_params;
-
-    color_map.tone_mapping_function = &pl_tone_map_bt2390;
-    color_map.gamut_mapping = &pl_gamut_map_perceptual;
-    peak_detect.smoothing_period = 20.0f;
-    peak_detect.scene_threshold_low = 1.0f;
-    peak_detect.scene_threshold_high = 3.0f;
-
-    render_params.color_map_params = &color_map;
-    render_params.peak_detect_params = preserve_hdr ? NULL : &peak_detect;
-
-    if (preset == GOBY_PL_PRESET_BALANCED) {
-        render_params.upscaler = &pl_filter_spline36;
-        render_params.downscaler = &pl_filter_hermite;
-    } else if (preset == GOBY_PL_PRESET_QUALITY) {
-        render_params.upscaler = &pl_filter_ewa_lanczos;
-        render_params.downscaler = &pl_filter_mitchell;
+int goby_pl_check_non_blank_luma(const struct AVFrame *frame) {
+    if (!frame || frame->width <= 0 || frame->height <= 0) {
+        return 0;
     }
-
-    bool ok = pl_render_image(rr, &src_frame, &dst_frame, &render_params);
-    if (ok && !preserve_hdr) {
-        goby_pl_strip_hdr_side_data(dst);
-        pl_avframe_set_color(dst, dst_frame.color);
-        pl_avframe_set_repr(dst, dst_frame.repr);
+    if (frame->hw_frames_ctx != NULL) {
+        AVFrame *sw = av_frame_alloc();
+        if (!sw) {
+            return 0;
+        }
+        int ok = 0;
+        if (av_hwframe_transfer_data(sw, frame, 0) >= 0) {
+            ok = goby_pl_check_sw_luma(sw);
+        }
+        av_frame_free(&sw);
+        return ok;
     }
-
-    pl_unmap_avframe(gpu, &dst_frame);
-    pl_unmap_avframe(gpu, &src_frame);
-    for (int i = 0; i < 4; i++) {
-        pl_tex_destroy(gpu, &dst_tex[i]);
-        pl_tex_destroy(gpu, &src_tex[i]);
-    }
-    return ok ? 0 : -4;
+    return goby_pl_check_sw_luma(frame);
 }

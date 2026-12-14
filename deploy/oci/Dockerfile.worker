@@ -38,6 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libplacebo-dev \
       libvulkan-dev \
       libdrm-dev \
+      libva-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY cmd/goby-gpu-helper ./cmd/goby-gpu-helper
 RUN mkdir -p /out \

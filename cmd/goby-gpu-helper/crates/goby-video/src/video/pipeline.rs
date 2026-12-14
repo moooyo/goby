@@ -15,7 +15,7 @@ use crate::hw::{
 use crate::session::{CachedStreamSession, StreamSessionKey};
 
 use super::bitmap_sub::BitmapSubtitleBurner;
-use super::encoder::{resolve_video_encoder_name, VideoEncPipe};
+use super::encoder::{can_use_direct_placebo_pipeline, resolve_video_encoder_name, VideoEncPipe};
 use super::filters::{
     build_hdr_tonemap_cpu_filter_descr, can_run_vulkan_hdr, configure_filter_graph,
     has_bitmap_subtitle_burn, has_unsupported_filter_graph, is_dolby_vision_source,
@@ -85,7 +85,8 @@ pub fn run_window_cmaf(
         );
     }
     let preserve_hdr = should_preserve_hdr(job);
-    let allow_vk_hdr = can_run_vulkan_hdr(job, hw);
+    let allow_vk_hdr =
+        can_run_vulkan_hdr(job, hw) || can_use_direct_placebo_pipeline(job, hw);
     if is_dolby_vision_source(&job.source_hdr)
         && !preserve_hdr
         && !allow_vk_hdr
@@ -625,18 +626,10 @@ fn composite_and_encode_frame(
         }
     }
 
-    let perr = vp.push_frame_to_graph(frame);
-    if perr < 0 {
-        return Err(JobResult::error(
-            "filter_failed",
-            true,
-            format!("buffersrc_add_frame failed: {}", av_err_string(perr)),
-        ));
-    }
-
-    let eerr = vp.pull_and_encode(
+    vp.push_and_encode_frame(
         job,
         ofmt.as_mut_ptr(),
+        frame,
         vfilt_frame,
         venc_pkt,
         target_start_us,
@@ -644,18 +637,7 @@ fn composite_and_encode_frame(
         rel_origin_us,
         video_reached_end,
         cancel,
-    );
-    if eerr < 0 {
-        if cancel.is_canceled_or_shutdown() {
-            return Err(JobResult::canceled(vp.encoded_frames));
-        }
-        return Err(JobResult::error(
-            "video_encode_failed",
-            false,
-            format!("video encode failed: {}", av_err_string(eerr)),
-        ));
-    }
-    Ok(())
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -823,6 +805,7 @@ fn run_window_cmaf_body(
             if let Some(ref mut b) = sub_burner {
                 b.flush();
             }
+            hw.flush_placebo_cache();
         }
         trim_enabled = job.start_ms > 0;
         target_start_us = base_us + job.start_ms.max(0) * 1000;
