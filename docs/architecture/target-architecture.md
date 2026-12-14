@@ -79,7 +79,16 @@ Because one `goby` instance owns all writes:
   - Opaque session tokens persisted in `auth_sessions` behind a 30–60s in-process LRU (evicted synchronously on logout or account disable).
   - Standard `golang.org/x/time/rate` (or reverse-proxy rate limiting) for login protection.
 - **Stateless signed media URLs.** Playback negotiation mints a 2–5 minute HMAC-signed grant embedding the immutable route descriptor `(asset_id, storage_id, rel_path, media_revision, size, etag, allowed_actions)`. Media delivery validates the signature and serves bytes directly without querying `catalog` or `detail_cache`. Replacing a file bumps `media_revision`, which naturally mints a new URL and cache key.
-- **SSE replaces WebSockets.** Replace `internal/platform/wshub` with standard HTTP Server-Sent Events (`text/event-stream`) for lightweight Admin/Player refresh hints (scan progress, job completion).
+- **SSE replaces WebSockets for first-party UIs.** Replace `internal/platform/wshub` and `internal/api/v1/events.go` WS logic with standard HTTP Server-Sent Events (`text/event-stream`) for lightweight Admin/Player refresh hints (scan progress, job completion). Third-party Emby clients keep only a minimal KeepAlive-only `/embywebsocket` stub inside `internal/compat/emby`.
+- **Keep outbound SSRF protection.** Retain `internal/platform/netguard` (244 LOC) for WebDAV and TMDB outbound HTTP safety.
+
+### Startup, graceful shutdown, and retention
+
+With multi-stage event-stream watermarking removed, the single-instance lifecycle is linear and guarantees zero watch-progress loss on clean restarts:
+
+1. **Startup:** Open PostgreSQL pools → load the signing secret (auto-generating and persisting one on first boot if unset in env so restarts do not invalidate live 2–5 minute media URLs) → spawn local `goby-search` (triggering async timestamp catch-up) and run one-shot `goby-media-worker` hardware capability probing → start the HTTP listener and background job/retention loops.
+2. **Graceful shutdown:** Stop accepting new HTTP requests → **synchronously flush all dirty in-memory playstate rows to PostgreSQL** → stop background jobs and cancel/reap local `goby-media-worker` and `goby-search` subprocesses → close PostgreSQL pools.
+3. **Retention:** Without a separate `maintenance` node role, `goby` runs a lightweight daily cleanup loop pruning append-only `playback_events` and `audit_logs` beyond a configurable retention window (default 90 days).
 
 ## Single-node Tantivy search
 
@@ -125,7 +134,7 @@ Collapse the current 7–8 overlapping cache layers into three clear layers:
 - **Two Web Player delivery paths.** First-party playback uses strictly **Direct HTTP File** (native `<video>` HTTP Range) or **Unified Track-Independent CMAF/MSE** (video copy or window-encode; audio copy, client WASM, or server encode; client GPU subtitles or burn-in).
 - **Thin HLS shell only.** Isolate HLS `.m3u8` generation strictly as a thin formatting layer over the same CMAF segment endpoints for Emby third-party clients and legacy Safari, with zero hidden fallback re-planning inside delivery handlers.
 - **Remove the Service Worker Range bridge completely.** Delete `/goby-range-sw.js`, `web/player/src/lib/directRange.ts`, the Player parallel-direct-range setting, and the Admin live buffering-policy controls. Native `<video>` handles direct byte ranges without Service Worker interception or 2 MiB chunk reassembly; ahead buffering for packaged playback stays inside the MSE/MMS CMAF `segmentPump.ts` with zero Service Worker dependency.
-- **Server-side rate limiting lives strictly on the server.** Enforce per-user concurrent media downloads and optional token-bucket bandwidth limits directly in Go HTTP middleware inside `goby`. Delete `playback_buffering_policy`, its revision/bus sync (`internal/core/playstate/buffering.go`), and ingress asset-affinity requirements.
+- **Server-side rate limiting lives strictly on the server (including Emby).** Enforce per-user concurrent media downloads and optional token-bucket bandwidth limits directly in Go HTTP middleware inside `goby`, wrapping **both** `/media/v1/*` and all Emby streaming/download routes with zero bypass. Delete `playback_buffering_policy`, its revision/bus sync (`internal/core/playstate/buffering.go`), and ingress asset-affinity requirements.
 
 ### Unified local `goby-media-worker` design (zero Rust server)
 
@@ -180,6 +189,27 @@ Delete `internal/core/media/range_proxy.go` (`LoopbackRangeProxy`, which current
 - **Asynchronous catalog counts and lean metadata.** Refresh `library_item_counts` and `container_item_counts` asynchronously after scan completion (or via 60s cached `COUNT(*)`) to remove write-time hot-row lock contention. Simplify `identity_graph` merges/splits so they do not lock tens of thousands of user playstate rows or maintain undo chains. Keep one-way read-only `.nfo` import and drop the proprietary `.goby.json` bidirectional export codec (`internal/kernel/metacodec`, `service_export.go`).
 - **Real PG17 tests instead of hand-written memory DBs.** Delete hand-written in-memory PostgreSQL emulators (`catalogtest/memory_repo.go`, `identity/memory_repo.go`, `playstate/memory_store.go`, `catalog/mem_index.go`) and run repository tests against fast ephemeral PG17 template databases / per-test rolled-back transactions.
 
+## Emby compatibility adapter simplification
+
+Keep `internal/compat/emby` strictly as a thin, one-way read-and-playback translation shell for modern third-party clients (Infuse, VidHub, Emby/Jellyfin apps, Kodi), shrinking it from ~7,300 LOC to ~3,000–3,500 LOC:
+
+- **Remove Emby Remote Control / Cast / PlayTo and bus fanout.** Delete `topicEmbyRemoteControl`, the 16,384-entry 24-hour `remoteCaps` cache/pruner, `POST /emby/Sessions/{id}/Playing/{command}` relay, `bus.Bus` and `wshub` dependencies, and WebSocket `LibraryChanged`/`UserDataChanged` broadcast fanout. Return `204 No Content` for `POST /emby/Sessions/Capabilities[/Full]` and shrink `websocket.go` (388 LOC) to a ~40-line KeepAlive-only `/embywebsocket` stub.
+- **Unify media delivery and rate limiting.** Route Emby stream, download, image, BIF, and subtitle delivery through the same signed-URL / `mediaplane` HTTP chain wrapped by the shared Go concurrency and token-bucket rate-limit middleware. Eliminate per-request `catalog.GetDetail` re-fetches and CAS `BlobKey` lookups in `subtitle_handlers.go`.
+- **Trim `device_profile.go` (936 → ~300 LOC).** Focus translation on the four profile fields modern players rely on (`DirectPlayProfiles`, `MaxStreamingBitrate`, video `CodecProfiles` codec/profile/level/bit-depth, and `SubtitleProfiles` delivery method) mapped directly into `playback.ClientCapabilities`.
+- **Keep Emby focused on consumption and playstate.** Retain browsing, search, playback, resume, played/favorite toggles, and read-only Collections/Playlists (`GET`), while replacing niche extras (`ThemeMedia`, `Intros`, `SpecialFeatures`, `LocalTrailers`, `DisplayPreferences`) with minimal empty/`204` stubs rather than hundreds of lines of DTO mapping.
+
+## Frontend, API contracts, deployment, and `archlint` alignment
+
+Backend simplification stays in lockstep with UI, OpenAPI, OCI packaging, and CI guardrails:
+
+- **Admin UI and API cleanup.** Remove `web/admin/src/pages/WorkersPage.tsx` and `internal/api/v1/workers.go`; remove `internal/api/admin/buffering.go` and live parallel-buffering controls; remove the custom CAS backup/verify/restore command generator from `RecoveryPage.tsx` and `internal/api/admin/recovery.go`; trim multi-node, outbox, CAS-GC, and remote-worker sections from `DiagnosticsPage.tsx` and `internal/core/catalog/diagnostics/diagnostics.go`. Update `docs/api/v1-openapi.yaml`, `docs/api/admin-v1-openapi.yaml`, and `web/shared/generated/*` in the same commit whenever routes change.
+- **Minimal OCI deployment (`deploy/oci/`).** Build on the existing `internal/webui` asset-embedding skeleton so Web Player (`/`) and Web Admin (`/admin`) ship inside the single `goby` binary/image. Delete `Dockerfile.worker`, `compose.homogeneous-ha.yaml`, `compose.ha-proxy.override.yaml`, asset-affinity `Caddyfile.example` rules, and standalone frontend `nginx.conf` files, leaving **1 `Dockerfile`, 1 `compose.yaml` (`goby` + `postgres:17`), optional GPU device overrides, and `goby.env.example`**.
+- **Retire obsolete `internal/archlint` guardrails in lockstep:**
+  - Phase 1–5: Update `TestCleanRoomArchitectureGuardrails` as roles, bus, and CAS are removed.
+  - Phase 2: Retire `TestOutboxWriteBoundaryAndZeroTriggersGuardrail` together with `internal/platform/pg/outbox.go`.
+  - Phase 4: Retire `TestNoGoMediaIndexBuilderInProductionCode` when pure-Go MP4/MKV indexing replaces Rust `crates/goby-index`.
+  - Phase 5: Retire `TestPlayerNginxProxyContract` and `TestAdminNginxAndCaddyProxyContracts` once Web UIs are embedded inside `goby`.
+
 ## Schema and removal inventory
 
 ### Tables removed from the 37-table baseline (~25 tables remaining)
@@ -198,8 +228,8 @@ Delete `internal/core/media/range_proxy.go` (`LoopbackRangeProxy`, which current
 
 Each phase preserves a passing build and working server on `main`:
 
-1. **Phase 1 — Control-plane, SW bridge & schema pruning:** Remove 6 node roles (`roles.go`), `cluster_events`/`internal/platform/bus`, `revocations`, `goby_security_key_rings`/`keyring_manager`, `auth_state_txid` MVCC reconciliation, `playback_buffering_policy`, `/goby-range-sw.js` and `web/player/src/lib/directRange.ts` (replacing with server-side Go middleware limits), `wshub` (replace with SSE), and the remote worker tier (`cmd/goby-worker`, `workerwire`, `compute_workers`, `remote_runner.go`, `registry.go`, Admin Workers UI/API).
-2. **Phase 2 — Playstate & search simplification:** Move active leases to memory, fold stop idempotency into `user_item_state`, enable 10–30s batched progress flushes, and switch `goby-search` from `search_outbox` to in-process queue + `search_updated_at` sweep.
-3. **Phase 3 — Storage, cache & backup teardown:** Split derivatives into local NVMe cache dirs, move small custom blobs out of CAS, remove `internal/platform/blob` GC, `internal/platform/backup`, `dataset_generation`, S3 segment tier, and 4-level `detail_cache` (move route facts into signed media URLs).
-4. **Phase 4 — Local `goby-media-worker` & pure-Go indexing:** Delete Rust `crates/goby-index` and `index_codec` (pure-Go on-demand MP4/MKV indexing); collapse 3 Rust helpers into one zero-network local `goby-media-worker --profile <gpu|cpu|font>` binary managed by a ~300-LOC Go subprocess pool (`internal/kernel/mediaproc`); delete `LoopbackRangeProxy`; simplify `slot_pool.go` to EDF + immediate stale-seek cancellation.
-5. **Phase 5 — Ingest, catalog & test cleanup:** Replace byte-ordered partitioned scan/cursor with directory-tree reconciliation + seen-ID bitmap; simplify `identity_graph`, `.nfo`-only import, and replace hand-written memory repos with PG17 template tests; embed Web Player and Admin UI into single `goby` image.
+1. **Phase 1 — Control-plane, SW bridge, remote workers & Emby bus pruning:** Remove 6 node roles (`roles.go`), `cluster_events`/`internal/platform/bus`, `revocations`, `goby_security_key_rings`/`keyring_manager`, `auth_state_txid` MVCC reconciliation, `playback_buffering_policy`, `/goby-range-sw.js` and `web/player/src/lib/directRange.ts` (replacing with unified server-side Go middleware limits covering both `/media/v1/*` and Emby), `wshub` (replace with SSE for first-party UIs and ~40-LOC KeepAlive stub for Emby), Emby Remote Control/Cast (`topicEmbyRemoteControl`, `remoteCaps`), and the remote worker tier (`cmd/goby-worker`, `workerwire`, `compute_workers`, `remote_runner.go`, `registry.go`, `WorkersPage.tsx`, `api/v1/workers.go`); sync OpenAPI and generated TS SDK.
+2. **Phase 2 — Playstate & search simplification:** Move active leases to memory (with synchronous dirty-progress flush on graceful shutdown), fold stop idempotency into `user_item_state`, enable 10–30s batched progress flushes, add daily 90-day retention pruning for `playback_events`/`audit_logs`, switch `goby-search` from `search_outbox` to in-process queue + `search_updated_at` sweep, and delete `internal/platform/pg/outbox.go` + `TestOutboxWriteBoundaryAndZeroTriggersGuardrail`.
+3. **Phase 3 — Storage, cache & backup teardown:** Split derivatives into local NVMe cache dirs, move small custom blobs out of CAS, remove `internal/platform/blob` GC, `internal/platform/backup`, `dataset_generation`, S3 segment tier, `RecoveryPage.tsx` CAS command generator, and 4-level `detail_cache` (move route facts into signed media URLs shared by Native and Emby).
+4. **Phase 4 — Local `goby-media-worker` & pure-Go indexing:** Delete Rust `crates/goby-index` and `index_codec` (pure-Go on-demand MP4/MKV indexing; retire `TestNoGoMediaIndexBuilderInProductionCode`); collapse 3 Rust helpers into one zero-network local `goby-media-worker --profile <gpu|cpu|font>` binary managed by a ~300-LOC Go subprocess pool (`internal/kernel/mediaproc`); delete `LoopbackRangeProxy`; simplify `slot_pool.go` to EDF + immediate stale-seek cancellation.
+5. **Phase 5 — Ingest, catalog, Emby trim, embedded UI & test cleanup:** Replace byte-ordered partitioned scan/cursor with directory-tree reconciliation + seen-ID bitmap; simplify `identity_graph`, `.nfo`-only import, `DiagnosticsPage.tsx`, and Emby `device_profile.go`/niche extras; replace hand-written memory repos with PG17 template tests; embed Web Player and Admin UI via `internal/webui`, prune `deploy/oci/` to 2 containers, and retire Nginx/Caddy proxy archlint contracts.
