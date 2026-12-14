@@ -97,16 +97,19 @@ jobs:
           GOBY_CPU_HELPER_BIN: /usr/local/bin/goby-cpu-helper
           GOBY_FONT_HELPER_BIN: /usr/local/bin/goby-font-helper
           GOBY_SEARCH_BIN: /usr/local/bin/goby-search
+          GOBY_RUN_GRID_COST: "1"
+          GOBY_GRID_SIZE: "10000"
+          GOBY_GRID_SHUFFLE: "1"
         run: |
           set -o pipefail
           go test -mod=readonly -v -count=1 -timeout 8m \
-            -run '^(TestRustHDR10SubtitleBurnIn_EndToEnd|TestPG17ReviewedEdition|TestPG17DeliveryPointAndBatchParity|TestPG17PlaybackInstanceReceipts|TestPG17ConcurrentAdmissionBatch|TestPG17SearchProjectionPageBoundaries|TestPG17TwoNodeE2EAndRealFFmpeg|TestPG17TantivySearchAndFacetParity|TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles|TestRealRustHelperFontSubsetEndToEnd)$' \
+            -run '^(TestRustHDR10SubtitleBurnIn_EndToEnd|TestPG17ReviewedEdition|TestPG17DeliveryPointAndBatchParity|TestPG17PlaybackInstanceReceipts|TestPG17ConcurrentAdmissionBatch|TestPG17SearchProjectionPageBoundaries|TestPG17TwoNodeE2EAndRealFFmpeg|TestPG17GridCost|TestPG17TantivySearchAndFacetParity|TestPG17SearchOutboxHardDeletesAndLibraryOps|TestPG17SearchOutboxOutOfOrderTxIDNoSkip|TestWave1RealFFmpegMKVIdxV2RawWindowAndSubtitles|TestRealRustHelperFontSubsetEndToEnd)$' \
             ./cmd/goby | tee /tmp/pg17-helper-e2e.log
           if grep -q -- '--- SKIP:' /tmp/pg17-helper-e2e.log; then
             echo "Required PG17/helper E2E test skipped unexpectedly." >&2
             exit 1
           fi
-          test "$(grep -c '^--- PASS:' /tmp/pg17-helper-e2e.log)" -eq 10
+          test "$(grep -c '^--- PASS:' /tmp/pg17-helper-e2e.log)" -eq 13
           grep -q 'Real FFmpeg Tier 2 Audio-Only CMAF verified:' /tmp/pg17-helper-e2e.log
           grep -q 'Real FFmpeg Tier 3 4s-Grid CMAF verified:' /tmp/pg17-helper-e2e.log
           go test -mod=readonly -p 1 -v -count=1 -timeout 5m \

@@ -553,7 +553,8 @@ func (r *PGRepository) LoadUserStatesForSummaries(ctx context.Context, userID in
 	}
 
 	// 1. Direct PK lookup on user_item_state(user_id, item_id) — zero catalog_items join.
-	states := make(map[int64]UserItemSummary, len(allIDs))
+	// Most pages have only a few touched titles. Grow with returned rows, not page size.
+	states := make(map[int64]UserItemSummary)
 	rows, err := r.pool.Query(ctx, `
 		SELECT item_id, watched, position_ms, play_count, favorite, last_played_at
 		FROM user_item_state

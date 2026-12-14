@@ -215,7 +215,7 @@ impl From<&SearchDocument> for StoredSummary {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AccessFilter {
     #[serde(default)]
     pub all_libraries: bool,
@@ -242,7 +242,7 @@ fn default_search_limit() -> usize {
     25
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GridRequest {
     #[serde(default)]
     pub access: AccessFilter,

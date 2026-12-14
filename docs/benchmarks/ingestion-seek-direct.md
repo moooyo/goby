@@ -2,6 +2,8 @@
 
 Comparison point: `e134ee3c`. Use the [media-plane fixtures and protocol](rfc-v6-media-plane.md), with `--rich 1024`. The test host was shared Linux amd64; no NAS, physical GPU, real browser, or external media was involved. These are fixed-work experiments, not a capacity estimate. The independent Emby Server comparison in the earlier report was not repeated. The HTTP tests here compare two Goby versions through their compatibility routes.
 
+See the [catalog grid scaling follow-up](catalog-grid-scaling.md) for isolated ranking and viewer-state measurements up to one million items.
+
 ## Complete ingestion
 
 For each run start with an empty local CAS, cache, search projection and isolated PostgreSQL 17 database. Enable `pg_stat_statements` at startup on both sides. Mount only the synthetic movie directory read-only. Keep the app (including helper and search children) and database on the same four CPUs. Measure the sum of their cgroup CPU usage deltas from app launch to each milestone. PostgreSQL startup is excluded, polling queries are included. Do not estimate helper CPU by summing only the processes still alive when the run ends: helpers recycle.

@@ -56,9 +56,10 @@ type writeThroughDelta struct {
 }
 
 type userEntry struct {
-	userID int64
-	deltas map[int64]writeThroughDelta
-	elem   *list.Element
+	nextExpiry time.Time // lower bound; overwrites may delay but never advance an expiry
+	userID     int64
+	deltas     map[int64]writeThroughDelta
+	elem       *list.Element
 }
 
 type userOverlayShard struct {
@@ -137,13 +138,24 @@ func (idx *Index) userDeltaTTL() time.Duration {
 	return defaultUserDeltaTTL
 }
 
+func (u *userEntry) noteExpiry(at time.Time) {
+	if !at.IsZero() && (u.nextExpiry.IsZero() || at.Before(u.nextExpiry)) {
+		u.nextExpiry = at
+	}
+}
+
+// Avoid scanning all recent updates on every heartbeat. A refresh can leave
+// an early deadline, which costs one extra scan but never masks an expiry.
 func (idx *Index) pruneExpiredDeltasLocked(u *userEntry, now time.Time) {
-	if u == nil || len(u.deltas) == 0 {
+	if u == nil || len(u.deltas) == 0 || now.Before(u.nextExpiry) {
 		return
 	}
+	u.nextExpiry = time.Time{}
 	for id, d := range u.deltas {
 		if !d.expiresAt.IsZero() && !now.Before(d.expiresAt) {
 			delete(u.deltas, id)
+		} else {
+			u.noteExpiry(d.expiresAt)
 		}
 	}
 }
@@ -252,10 +264,12 @@ func (idx *Index) ApplyUserStateDelta(userID, itemID int64, state UserItemSummar
 	sh.mu.Lock()
 	u, overflow := idx.ensureUserLocked(sh, userID)
 	idx.pruneExpiredDeltasLocked(u, now)
+	expiresAt := now.Add(idx.userDeltaTTL())
+	u.noteExpiry(expiresAt)
 	u.deltas[itemID] = writeThroughDelta{
 		state:        state,
 		progressOnly: false,
-		expiresAt:    now.Add(idx.userDeltaTTL()),
+		expiresAt:    expiresAt,
 	}
 	sh.mu.Unlock()
 	idx.userInvalidGen[uint64(userID)&(playstateGenBuckets-1)].Add(1)
@@ -303,6 +317,7 @@ func (idx *Index) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix 
 			expiresAt:    expiresAt,
 		}
 	}
+	u.noteExpiry(expiresAt)
 	sh.mu.Unlock()
 	idx.userInvalidGen[uint64(userID)&(playstateGenBuckets-1)].Add(1)
 	if overflow {

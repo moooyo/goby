@@ -373,12 +373,39 @@ func (s *Service) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix 
 }
 
 func (s *Service) overlayWriteThroughList(userID int64, items []ItemSummary) {
-	deltas := s.index.getWriteThroughDeltas(userID)
-	if len(deltas) == 0 || len(items) == 0 {
+	if userID == 0 || len(items) == 0 {
 		return
 	}
+	// Keep a consistent overlay for the whole page. Large exports still take
+	// a snapshot so an unbounded list cannot hold a shard lock for its walk.
+	const maxLockedPage = 128
+	if len(items) > maxLockedPage {
+		deltas := s.index.getWriteThroughDeltas(userID)
+		if len(deltas) == 0 {
+			return
+		}
+		for i := range items {
+			if d, ok := deltas[items[i].ID]; ok {
+				applyWriteThroughDelta(&items[i], d)
+			}
+		}
+		return
+	}
+	sh := s.index.userShard(userID)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	u := sh.users[userID]
+	if u == nil || len(u.deltas) == 0 {
+		return
+	}
+	now := s.index.now()
 	for i := range items {
-		if d, ok := deltas[items[i].ID]; ok {
+		id := items[i].ID
+		if d, ok := u.deltas[id]; ok {
+			if !d.expiresAt.IsZero() && !now.Before(d.expiresAt) {
+				delete(u.deltas, id)
+				continue
+			}
 			applyWriteThroughDelta(&items[i], d)
 		}
 	}

@@ -534,10 +534,6 @@ func (s *Service) queryGridViaEngine(
 		return nil, 0, false, nil
 	}
 
-	libs, err := s.getLibrariesPG(ctx)
-	if err != nil {
-		return nil, 0, false, err
-	}
 	var allowedLibs []int64
 	if len(filter.LibraryIDs) > 0 {
 		for _, id := range filter.LibraryIDs {
@@ -546,10 +542,10 @@ func (s *Service) queryGridViaEngine(
 			}
 		}
 	} else {
-		for _, l := range libs {
-			if access.AllowsLibrary(l.ID) {
-				allowedLibs = append(allowedLibs, l.ID)
-			}
+		var err error
+		allowedLibs, err = s.collectAllowedLibIDsPG(ctx, access, nil)
+		if err != nil {
+			return nil, 0, false, err
 		}
 	}
 	if len(allowedLibs) == 0 {

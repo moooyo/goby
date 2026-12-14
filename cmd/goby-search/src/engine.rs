@@ -75,8 +75,11 @@ pub struct Fields {
     pub summary_json: Field,
 }
 
-/// Lock-free concurrent read handle shared across worker threads via Arc.
+mod grid_windows;
+
+/// Shared reader. Rank windows belong to a specific Tantivy searcher generation.
 pub struct SearchReader {
+    windows: grid_windows::GridWindows,
     reader: IndexReader,
     fields: Fields,
 }
@@ -182,7 +185,11 @@ pub fn open_engine(
         .reader_builder()
         .reload_policy(ReloadPolicy::Manual)
         .try_into()?;
-    let shared_reader = Arc::new(SearchReader { reader, fields });
+    let shared_reader = Arc::new(SearchReader {
+        windows: grid_windows::GridWindows::default(),
+        reader,
+        fields,
+    });
     let search_writer = SearchWriter {
         index,
         writer_heap_bytes: heap,
@@ -213,7 +220,7 @@ impl SearchWriter {
             if self.dirty {
                 writer.commit()?;
                 self.dirty = false;
-                self.reader.reader.reload()?;
+                self.reader.reload()?;
             }
             let _ = writer.wait_merging_threads();
             trim_glibc_heap();
@@ -230,7 +237,7 @@ impl SearchWriter {
         w.delete_all_documents()?;
         w.commit()?;
         self.dirty = false;
-        self.reader.reader.reload()?;
+        self.reader.reload()?;
         Ok(())
     }
 
@@ -293,12 +300,19 @@ impl SearchWriter {
             w.commit()?;
             self.dirty = false;
         }
-        self.reader.reader.reload()?;
+        self.reader.reload()?;
         Ok(())
     }
 }
 
 impl SearchReader {
+    fn reload(&self) -> tantivy::Result<()> {
+        self.reader.reload()?;
+        let generation = self.reader.searcher().generation().generation_id();
+        self.windows.retire_before(generation);
+        Ok(())
+    }
+
     pub fn stats(&self) -> (u64, usize) {
         let searcher = self.reader.searcher();
         (searcher.num_docs(), searcher.segment_readers().len())
@@ -406,7 +420,7 @@ impl SearchReader {
         let mut summaries = Vec::with_capacity(top_docs.len());
         let mut order = Vec::with_capacity(top_docs.len());
         for (score, addr) in top_docs {
-            let summary = load_stored_summary(&searcher, self.fields.summary_json, addr)
+            let (summary, _) = load_stored_summary(&searcher, self.fields.summary_json, addr)
                 .ok_or_else(|| {
                     tantivy::TantivyError::SystemError("missing stored search summary".into())
                 })?;
@@ -437,9 +451,21 @@ impl SearchReader {
             }
         }
 
+        let searcher = self.reader.searcher();
+        self.windows.page(&searcher, self.fields.summary_json, req, |window, plan| {
+            self.rank_grid(&searcher, window, plan)
+        })
+    }
+
+    fn rank_grid(
+        &self,
+        searcher: &Searcher,
+        req: &GridRequest,
+        plan: Option<grid_windows::Plan>,
+    ) -> tantivy::Result<GridResult> {
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         if !append_access_clauses(&mut clauses, self.fields, &req.access, &req.library_ids) {
-            return Ok((Vec::new(), Vec::new(), 0));
+            return Ok(GridResult::default());
         }
 
         if !req.kinds.is_empty() {
@@ -600,17 +626,20 @@ impl SearchReader {
             name_prefix,
         };
 
-        let searcher = self.reader.searcher();
-        let res = searcher.search(&query, &collector)?;
-        let mut ids = Vec::with_capacity(res.hits.len());
-        let mut summaries = Vec::with_capacity(res.hits.len());
-        for (id, addr) in res.hits {
-            ids.push(id);
-            if let Some(sum) = load_stored_summary(&searcher, self.fields.summary_json, addr) {
-                summaries.push(sum);
-            }
+        if let Some(plan) = plan {
+            let ranks = plan.get_or_build(|| {
+                let full = GridCollector { offset: 0, limit: usize::MAX, ..collector };
+                let mut ranks = searcher.search(&query, &full)?;
+                ranks.sort_segments();
+                for seg in &mut ranks.active {
+                    seg.entries.shrink_to_fit();
+                }
+                Ok(ranks)
+            })?;
+            return ranks.page(req.offset, req.limit);
         }
-        Ok((ids, summaries, res.total))
+        let mut ranks = searcher.search(&query, &collector)?;
+        ranks.select(req.offset, req.limit)
     }
 }
 
@@ -618,10 +647,10 @@ fn load_stored_summary(
     searcher: &Searcher,
     summary_field: Field,
     addr: DocAddress,
-) -> Option<StoredSummary> {
+) -> Option<(StoredSummary, usize)> {
     let doc: TantivyDocument = searcher.doc(addr).ok()?;
     let raw = doc.get_first(summary_field)?.as_bytes()?;
-    serde_json::from_slice(raw).ok()
+    Some((serde_json::from_slice(raw).ok()?, raw.len()))
 }
 
 fn to_tantivy_doc(fields: Fields, d: &SearchDocument) -> TantivyDocument {
@@ -897,6 +926,7 @@ impl SortMode {
     }
 }
 
+#[derive(Default)]
 struct GridResult {
     hits: Vec<(i64, DocAddress)>,
     total: usize,
@@ -1038,134 +1068,50 @@ fn resolve_entry_bytes(
     }
 }
 
-fn cmp_seg_entries_cross(
-    a_col: &Option<tantivy::columnar::BytesColumn>,
+// Title ordinals are segment-local. For all other sort modes the normal
+// comparator already handles missing values, direction and the item ID tie.
+fn cmp_resolved(
     a: &SegGridEntry,
-    a_buf: &mut Vec<u8>,
-    b_col: &Option<tantivy::columnar::BytesColumn>,
+    a_bytes: &[u8],
     b: &SegGridEntry,
-    b_buf: &mut Vec<u8>,
+    b_bytes: &[u8],
 ) -> Ordering {
-    let ordered = match (a.val, b.val) {
-        (SegSortVal::Ord(ao), SegSortVal::Ord(bo)) => {
-            resolve_entry_bytes(a_col, ao, a_buf);
-            resolve_entry_bytes(b_col, bo, b_buf);
-            let c = a_buf.as_slice().cmp(b_buf.as_slice());
-            if a.desc {
-                c.reverse()
-            } else {
-                c
-            }
-        }
-        (SegSortVal::NullableInt(av), SegSortVal::NullableInt(bv)) => match (av, bv) {
-            (Some(x), Some(y)) => {
-                let c = x.cmp(&y);
-                if a.desc {
-                    c.reverse()
-                } else {
-                    c
-                }
-            }
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        },
-        (SegSortVal::Int(x), SegSortVal::Int(y)) => {
-            let c = x.cmp(&y);
-            if a.desc {
-                c.reverse()
-            } else {
-                c
-            }
-        }
-        (SegSortVal::NullableFloat(av), SegSortVal::NullableFloat(bv)) => match (av, bv) {
-            (Some(x), Some(y)) => {
-                let c = x.total_cmp(&y);
-                if a.desc {
-                    c.reverse()
-                } else {
-                    c
-                }
-            }
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        },
-        _ => Ordering::Equal,
-    };
-    ordered.then_with(|| {
-        if a.desc {
-            b.item_id.cmp(&a.item_id)
-        } else {
-            a.item_id.cmp(&b.item_id)
-        }
-    })
+    if matches!(a.val, SegSortVal::Ord(_)) {
+        let order = a_bytes.cmp(b_bytes).then_with(|| a.item_id.cmp(&b.item_id));
+        if a.desc { order.reverse() } else { order }
+    } else {
+        a.cmp_output(b)
+    }
 }
 
 fn cmp_entry_to_pivot(
-    seg_col: &Option<tantivy::columnar::BytesColumn>,
-    e: &SegGridEntry,
-    e_buf: &mut Vec<u8>,
+    col: &Option<tantivy::columnar::BytesColumn>,
+    entry: &SegGridEntry,
+    buf: &mut Vec<u8>,
     pivot: &SegGridEntry,
     pivot_bytes: &[u8],
 ) -> Ordering {
-    let ordered = match (e.val, pivot.val) {
-        (SegSortVal::Ord(eo), SegSortVal::Ord(_)) => {
-            resolve_entry_bytes(seg_col, eo, e_buf);
-            let c = e_buf.as_slice().cmp(pivot_bytes);
-            if e.desc {
-                c.reverse()
-            } else {
-                c
-            }
+    if let SegSortVal::Ord(ord) = entry.val {
+        resolve_entry_bytes(col, ord, buf);
+    }
+    cmp_resolved(entry, buf, pivot, pivot_bytes)
+}
+
+fn resolve_head(seg: &SegmentGridFruit, pos: usize, buf: &mut Vec<u8>) {
+    if let Some(entry) = seg.entries.get(pos) {
+        if let SegSortVal::Ord(ord) = entry.val {
+            resolve_entry_bytes(&seg.bytes_col, ord, buf);
         }
-        (SegSortVal::NullableInt(ev), SegSortVal::NullableInt(pv)) => match (ev, pv) {
-            (Some(x), Some(y)) => {
-                let c = x.cmp(&y);
-                if e.desc {
-                    c.reverse()
-                } else {
-                    c
-                }
-            }
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        },
-        (SegSortVal::Int(x), SegSortVal::Int(y)) => {
-            let c = x.cmp(&y);
-            if e.desc {
-                c.reverse()
-            } else {
-                c
-            }
-        }
-        (SegSortVal::NullableFloat(ev), SegSortVal::NullableFloat(pv)) => match (ev, pv) {
-            (Some(x), Some(y)) => {
-                let c = x.total_cmp(&y);
-                if e.desc {
-                    c.reverse()
-                } else {
-                    c
-                }
-            }
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        },
-        _ => Ordering::Equal,
-    };
-    ordered.then_with(|| {
-        if e.desc {
-            pivot.item_id.cmp(&e.item_id)
-        } else {
-            e.item_id.cmp(&pivot.item_id)
-        }
-    })
+    }
+}
+
+struct GridRanks {
+    total: usize,
+    active: Vec<SegmentGridFruit>,
 }
 
 impl Collector for GridCollector {
-    type Fruit = GridResult;
+    type Fruit = GridRanks;
     type Child = GridSegmentCollector;
 
     fn for_segment(
@@ -1227,7 +1173,7 @@ impl Collector for GridCollector {
     fn merge_fruits(
         &self,
         segment_fruits: Vec<SegmentGridFruit>,
-    ) -> tantivy::Result<GridResult> {
+    ) -> tantivy::Result<GridRanks> {
         let mut total = 0usize;
         let mut active: Vec<SegmentGridFruit> = Vec::with_capacity(segment_fruits.len());
         for sf in segment_fruits {
@@ -1236,7 +1182,21 @@ impl Collector for GridCollector {
                 active.push(sf);
             }
         }
-        if self.limit == 0 || self.offset >= total || active.is_empty() {
+        Ok(GridRanks { total, active })
+    }
+}
+
+impl GridRanks {
+    fn sort_segments(&mut self) {
+        for seg in &mut self.active {
+            seg.entries.sort_unstable_by(|a, b| a.cmp_output(b));
+        }
+    }
+
+    fn select(&mut self, offset: usize, limit: usize) -> tantivy::Result<GridResult> {
+        let total = self.total;
+        let active = &mut self.active;
+        if limit == 0 || offset >= total || active.is_empty() {
             return Ok(GridResult {
                 hits: Vec::new(),
                 total,
@@ -1248,18 +1208,18 @@ impl Collector for GridCollector {
         if active.len() == 1 {
             let mut seg = active.pop().unwrap();
             let n = seg.entries.len();
-            if self.offset >= n {
+            if offset >= n {
                 return Ok(GridResult {
                     hits: Vec::new(),
                     total,
                 });
             }
-            if self.offset > 0 {
+            if offset > 0 {
                 seg.entries
-                    .select_nth_unstable_by(self.offset, |a, b| a.cmp_output(b));
+                    .select_nth_unstable_by(offset, |a, b| a.cmp_output(b));
             }
-            let tail = &mut seg.entries[self.offset..];
-            let take = self.limit.min(tail.len());
+            let tail = &mut seg.entries[offset..];
+            let take = limit.min(tail.len());
             if take < tail.len() {
                 tail.select_nth_unstable_by(take, |a, b| a.cmp_output(b));
             }
@@ -1272,18 +1232,22 @@ impl Collector for GridCollector {
             return Ok(GridResult { hits, total });
         }
 
-        // Fast Path B: multiple non-empty segments -> sort each segment strictly on raw
-        // local ordinals (zero allocations), then run O(S * log^2(N)) k-way order-statistic
-        // selection to jump directly to `offset` with minimal lazy ord_to_bytes probes, and
-        // extract only the `limit` winners.
-        for seg in &mut active {
-            seg.entries.sort_unstable_by(|a, b| a.cmp_output(b));
-        }
+        self.sort_segments();
+        self.page(offset, limit)
+    }
 
+    // Immutable sorted segment runs can serve arbitrary offsets. Order-statistic
+    // selection resolves only the pivots and the heads needed by the page.
+    fn page(&self, offset: usize, limit: usize) -> tantivy::Result<GridResult> {
+        let total = self.total;
+        if limit == 0 || offset >= total {
+            return Ok(GridResult { hits: Vec::new(), total });
+        }
+        let active = &self.active;
         let s_count = active.len();
         let mut start = vec![0usize; s_count];
         let mut end: Vec<usize> = active.iter().map(|s| s.entries.len()).collect();
-        let mut rem = self.offset;
+        let mut rem = offset;
         let mut pivot_buf = Vec::with_capacity(64);
         let mut probe_buf = Vec::with_capacity(64);
         let mut less_counts = vec![0usize; s_count];
@@ -1308,6 +1272,7 @@ impl Collector for GridCollector {
             };
             if non_empty == 1 {
                 start[p] = (start[p] + rem).min(end[p]);
+                rem = 0;
                 break;
             }
 
@@ -1358,70 +1323,40 @@ impl Collector for GridCollector {
                     start[s] += less_counts[s];
                 }
                 rem -= total_less;
-                // Advance remaining equal-to-pivot elements directly.
-                while rem > 0 {
-                    let mut best_s = None;
-                    for s in 0..s_count {
-                        if start[s] < active[s].entries.len() {
-                            match best_s {
-                                None => best_s = Some(s),
-                                Some(bs) => {
-                                    if cmp_seg_entries_cross(
-                                        &active[s].bytes_col,
-                                        &active[s].entries[start[s]],
-                                        &mut probe_buf,
-                                        &active[bs].bytes_col,
-                                        &active[bs].entries[start[bs]],
-                                        &mut pivot_buf,
-                                    ) == Ordering::Less
-                                    {
-                                        best_s = Some(s);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let Some(bs) = best_s else {
-                        break;
-                    };
-                    start[bs] += 1;
-                    rem -= 1;
-                }
+                // The remaining offset, if any, lies inside the equal run.
                 break;
             }
         }
 
-        // Extract strictly `limit` winners starting from `start[s]` across all segments.
-        let mut hits = Vec::with_capacity(self.limit);
-        for _ in 0..self.limit {
-            let mut best_s: Option<usize> = None;
-            for s in 0..s_count {
-                if start[s] >= active[s].entries.len() {
-                    continue;
-                }
-                match best_s {
-                    None => best_s = Some(s),
-                    Some(bs) => {
-                        if cmp_seg_entries_cross(
-                            &active[s].bytes_col,
-                            &active[s].entries[start[s]],
-                            &mut probe_buf,
-                            &active[bs].bytes_col,
-                            &active[bs].entries[start[bs]],
-                            &mut pivot_buf,
-                        ) == Ordering::Less
-                        {
-                            best_s = Some(s);
-                        }
-                    }
-                }
+        // Only the winning segment changes its head in a k-way merge. Keep
+        // the resolved title for all others instead of decoding both sides
+        // of every comparison from the term dictionaries again.
+        let mut heads = vec![Vec::new(); s_count];
+        for s in 0..s_count {
+            resolve_head(&active[s], start[s], &mut heads[s]);
+        }
+        let take = limit.min(total - offset);
+        let mut hits = Vec::with_capacity(take);
+        while hits.len() < take {
+            let winner = (0..s_count)
+                .filter(|&s| start[s] < active[s].entries.len())
+                .min_by(|&a, &b| {
+                    cmp_resolved(
+                        &active[a].entries[start[a]],
+                        &heads[a],
+                        &active[b].entries[start[b]],
+                        &heads[b],
+                    )
+                });
+            let Some(s) = winner else { break };
+            let e = active[s].entries[start[s]];
+            start[s] += 1;
+            if rem > 0 {
+                rem -= 1;
+            } else {
+                hits.push((e.item_id, DocAddress::new(active[s].segment_ord, e.doc)));
             }
-            let Some(bs) = best_s else {
-                break;
-            };
-            let e = active[bs].entries[start[bs]];
-            start[bs] += 1;
-            hits.push((e.item_id, DocAddress::new(active[bs].segment_ord, e.doc)));
+            resolve_head(&active[s], start[s], &mut heads[s]);
         }
         Ok(GridResult { hits, total })
     }
@@ -1817,6 +1752,84 @@ mod tests {
                 .collect();
             assert_eq!(ids, want, "desc mismatch at offset={} limit={}", offset, limit);
         }
+    }
+
+    #[test]
+    fn grid_windows_follow_reader_visibility_and_policy() {
+        let (reader, mut writer) = open_engine(None, 16).unwrap();
+        let mut tagged = make_doc(2, "bravo");
+        tagged.tags = vec!["private".into()];
+        tagged.parental_rating = 18;
+        writer.upsert_batch(&[make_doc(1, "alpha"), tagged], true).unwrap();
+        let req = base_grid_req("sort_title");
+        let ids = |q: &GridRequest| reader.query_grid(q).unwrap().0;
+        assert_eq!(ids(&req), vec![1, 2]);
+        let mut restricted = req.clone();
+        restricted.access.blocked_tags = vec!["PRIVATE".into()];
+        assert_eq!(ids(&restricted), vec![1]);
+        restricted.access.blocked_tags.clear();
+        restricted.access.max_parental_rating = Some(12);
+        assert_eq!(ids(&restricted), vec![1]);
+        restricted.access.all_libraries = false;
+        restricted.access.allowed_library_ids = vec![2];
+        assert!(ids(&restricted).is_empty());
+        let mut reversed = req.clone();
+        reversed.desc = true;
+        assert_eq!(ids(&reversed), vec![2, 1]);
+        let mut row = reader.query_grid(&req).unwrap().1;
+        row[1].tags.clear();
+        assert_eq!(reader.query_grid(&req).unwrap().1[1].tags, vec!["private"]);
+
+        writer.upsert_batch(&[make_doc(3, "aardvark")], false).unwrap();
+        assert_eq!(ids(&req), vec![1, 2]);
+        writer.release_idle_writer().unwrap();
+        assert_eq!(ids(&req), vec![3, 1, 2]);
+        writer.delete_items(&[1], true).unwrap();
+        assert_eq!(ids(&req), vec![3, 2]);
+        writer.delete_library(1, true).unwrap();
+        assert!(ids(&req).is_empty());
+        writer.upsert_batch(&[make_doc(1, "replacement")], true).unwrap();
+        assert_eq!(reader.query_grid(&req).unwrap().1[0].title, "replacement");
+        writer.reset().unwrap();
+        assert!(ids(&req).is_empty());
+    }
+
+    #[test]
+    fn promoted_ranks_match_uncached_pages_across_sorts_and_commits() {
+        let (reader, mut writer) = open_engine(None, 16).unwrap();
+        for block in 0..3 {
+            let docs: Vec<_> = (1..=1600).map(|i| {
+                let id = block * 1600 + i;
+                let mut doc = make_doc(id, &format!("title-{:04}", id * 173 % 521));
+                doc.premiere_day = (id % 3 != 0).then_some(id % 41);
+                doc.community_rating = if id % 4 == 0 { -1.0 } else { (id % 10) as f32 };
+                doc
+            }).collect();
+            writer.upsert_batch(&docs, true).unwrap();
+        }
+        for sort in ["sort_title", "added_at", "premiere_date", "community_rating"] {
+            for desc in [false, true] {
+                let mut req = base_grid_req(sort);
+                req.desc = desc;
+                req.limit = 24;
+                for offset in [2112, 2880, 3792, 2400, 4776, 4799, 4800] {
+                    req.offset = offset;
+                    let (ids, rows, total) = reader.query_grid(&req).unwrap();
+                    let mut uncached = req.clone();
+                    uncached.exclude_ids = vec![999999];
+                    let direct = reader.query_grid(&uncached).unwrap();
+                    assert_eq!(total, 4800);
+                    assert_eq!(ids, direct.0, "{sort} desc={desc} at {offset}");
+                    assert!(ids.iter().copied().eq(rows.iter().map(|r| r.id)));
+                }
+            }
+        }
+        writer.delete_items(&[1, 2], true).unwrap();
+        let mut req = base_grid_req("community_rating");
+        req.limit = 24;
+        req.desc = true;
+        req.offset = 2400;
+        assert_eq!(reader.query_grid(&req).unwrap().2, 4798);
     }
 
     #[test]
