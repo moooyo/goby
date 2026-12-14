@@ -351,9 +351,8 @@ impl BitmapSubtitleBurner {
     }
 
     /// Alpha-blends the currently active subtitle cue (if visible at `frame_us`)
-    /// directly onto `frame`'s CPU-writable SDR BT.709 YUV planes. For HDR/DoVi
-    /// sources being tone-mapped to SDR, callers must run HDR->SDR tone-mapping
-    /// before invoking this method.
+    /// directly onto `frame`'s CPU-writable SDR BT.709 YUV planes (non-Vulkan
+    /// CPU fallback path).
     pub fn composite_onto_frame(&self, frame: *mut ffi::AVFrame, frame_us: i64) {
         let Some(ref cue) = self.active_cue else {
             return;
@@ -361,18 +360,14 @@ impl BitmapSubtitleBurner {
         if !cue.is_active_at(frame_us) || frame.is_null() {
             return;
         }
-
         let pix_fmt = unsafe { (*frame).format as ffi::AVPixelFormat };
-        if !matches!(
-            pix_fmt,
-            ffi::AV_PIX_FMT_YUV420P
-                | ffi::AV_PIX_FMT_NV12
-                | ffi::AV_PIX_FMT_YUV420P10LE
-                | ffi::AV_PIX_FMT_P010LE
-        ) {
-            return;
-        }
-
+        let (semi_planar, shift_10bit) = match pix_fmt {
+            ffi::AV_PIX_FMT_YUV420P => (false, None),
+            ffi::AV_PIX_FMT_NV12 => (true, None),
+            ffi::AV_PIX_FMT_YUV420P10LE => (false, Some(2u32)),
+            ffi::AV_PIX_FMT_P010LE => (true, Some(6u32)),
+            _ => return,
+        };
         if unsafe { ffi::av_frame_make_writable(frame) } < 0 {
             return;
         }
@@ -385,110 +380,42 @@ impl BitmapSubtitleBurner {
         let fh = frame_h as usize;
         let cw = (fw + 1) / 2;
         let ch = (fh + 1) / 2;
+        let bpc = if shift_10bit.is_some() { 2 } else { 1 };
 
         unsafe {
             let f = &mut *frame;
-            match pix_fmt {
-                ffi::AV_PIX_FMT_YUV420P => {
-                    let (p0, p1, p2) = (f.data[0], f.data[1], f.data[2]);
-                    let (ls0, ls1, ls2) = (f.linesize[0], f.linesize[1], f.linesize[2]);
-                    if p0.is_null()
-                        || p1.is_null()
-                        || p2.is_null()
-                        || ls0 < frame_w
-                        || ls1 < cw as c_int
-                        || ls2 < cw as c_int
-                    {
-                        return;
-                    }
-                    let y_plane = std::slice::from_raw_parts_mut(p0, fh * ls0 as usize);
-                    let u_plane = std::slice::from_raw_parts_mut(p1, ch * ls1 as usize);
-                    let v_plane = std::slice::from_raw_parts_mut(p2, ch * ls2 as usize);
-                    composite_cue_yuv420p(
-                        cue,
-                        frame_w,
-                        frame_h,
-                        y_plane,
-                        ls0 as usize,
-                        u_plane,
-                        ls1 as usize,
-                        v_plane,
-                        ls2 as usize,
-                    );
-                }
-                ffi::AV_PIX_FMT_NV12 => {
-                    let (p0, p1) = (f.data[0], f.data[1]);
-                    let (ls0, ls1) = (f.linesize[0], f.linesize[1]);
-                    if p0.is_null()
-                        || p1.is_null()
-                        || ls0 < frame_w
-                        || ls1 < (cw * 2) as c_int
-                    {
-                        return;
-                    }
-                    let y_plane = std::slice::from_raw_parts_mut(p0, fh * ls0 as usize);
-                    let uv_plane = std::slice::from_raw_parts_mut(p1, ch * ls1 as usize);
-                    composite_cue_nv12(
-                        cue,
-                        frame_w,
-                        frame_h,
-                        y_plane,
-                        ls0 as usize,
-                        uv_plane,
-                        ls1 as usize,
-                    );
-                }
-                ffi::AV_PIX_FMT_YUV420P10LE => {
-                    let (p0, p1, p2) = (f.data[0], f.data[1], f.data[2]);
-                    let (ls0, ls1, ls2) = (f.linesize[0], f.linesize[1], f.linesize[2]);
-                    if p0.is_null()
-                        || p1.is_null()
-                        || p2.is_null()
-                        || ls0 < (fw * 2) as c_int
-                        || ls1 < (cw * 2) as c_int
-                        || ls2 < (cw * 2) as c_int
-                    {
-                        return;
-                    }
-                    let y_plane = std::slice::from_raw_parts_mut(p0, fh * ls0 as usize);
-                    let u_plane = std::slice::from_raw_parts_mut(p1, ch * ls1 as usize);
-                    let v_plane = std::slice::from_raw_parts_mut(p2, ch * ls2 as usize);
-                    composite_cue_yuv420p10le(
-                        cue,
-                        frame_w,
-                        frame_h,
-                        y_plane,
-                        ls0 as usize,
-                        u_plane,
-                        ls1 as usize,
-                        v_plane,
-                        ls2 as usize,
-                    );
-                }
-                ffi::AV_PIX_FMT_P010LE => {
-                    let (p0, p1) = (f.data[0], f.data[1]);
-                    let (ls0, ls1) = (f.linesize[0], f.linesize[1]);
-                    if p0.is_null()
-                        || p1.is_null()
-                        || ls0 < (fw * 2) as c_int
-                        || ls1 < (cw * 4) as c_int
-                    {
-                        return;
-                    }
-                    let y_plane = std::slice::from_raw_parts_mut(p0, fh * ls0 as usize);
-                    let uv_plane = std::slice::from_raw_parts_mut(p1, ch * ls1 as usize);
-                    composite_cue_p010le(
-                        cue,
-                        frame_w,
-                        frame_h,
-                        y_plane,
-                        ls0 as usize,
-                        uv_plane,
-                        ls1 as usize,
-                    );
-                }
-                _ => {}
+            let (p0, ls0) = (f.data[0], f.linesize[0]);
+            if p0.is_null() || ls0 < (fw * bpc) as c_int {
+                return;
             }
+            let y_plane = std::slice::from_raw_parts_mut(p0, fh * ls0 as usize);
+            let chroma = if semi_planar {
+                let (p1, ls1) = (f.data[1], f.linesize[1]);
+                if p1.is_null() || ls1 < (cw * 2 * bpc) as c_int {
+                    return;
+                }
+                ChromaPlanes::SemiPlanar {
+                    uv: std::slice::from_raw_parts_mut(p1, ch * ls1 as usize),
+                    uv_ls: ls1 as usize,
+                }
+            } else {
+                let (p1, p2) = (f.data[1], f.data[2]);
+                let (ls1, ls2) = (f.linesize[1], f.linesize[2]);
+                if p1.is_null()
+                    || p2.is_null()
+                    || ls1 < (cw * bpc) as c_int
+                    || ls2 < (cw * bpc) as c_int
+                {
+                    return;
+                }
+                ChromaPlanes::Planar {
+                    u: std::slice::from_raw_parts_mut(p1, ch * ls1 as usize),
+                    u_ls: ls1 as usize,
+                    v: std::slice::from_raw_parts_mut(p2, ch * ls2 as usize),
+                    v_ls: ls2 as usize,
+                }
+            };
+            composite_cue_planes(cue, frame_w, frame_h, y_plane, ls0 as usize, chroma, shift_10bit);
         }
     }
 }
@@ -541,37 +468,29 @@ fn rgb_to_yuv_bt709(r: i32, g: i32, b: i32) -> (u8, u8, u8) {
 }
 
 #[inline]
-fn blend_u8(dst: u8, src: u8, a: u8) -> u8 {
+fn blend_sample(dst: u32, src: u32, a: u8) -> u32 {
     if a == 255 {
         src
     } else {
         let a32 = a as u32;
-        let inv = 255 - a32;
-        ((src as u32 * a32 + dst as u32 * inv + 127) / 255) as u8
+        (src * a32 + dst * (255 - a32) + 127) / 255
     }
 }
 
 #[inline]
-fn blend_u16(dst: u16, src: u16, a: u8) -> u16 {
-    if a == 255 {
-        src
-    } else {
-        let a32 = a as u32;
-        let inv = 255 - a32;
-        ((src as u32 * a32 + dst as u32 * inv + 127) / 255) as u16
+fn blend_plane_sample(buf: &mut [u8], off: usize, src8: u8, a: u8, shift_10bit: Option<u32>) {
+    match shift_10bit {
+        None => {
+            buf[off] = blend_sample(buf[off] as u32, src8 as u32, a) as u8;
+        }
+        Some(shift) => {
+            let cur = u16::from_le_bytes([buf[off], buf[off + 1]]) as u32;
+            let blended = blend_sample(cur, (src8 as u32) << shift, a) as u16;
+            let le = blended.to_le_bytes();
+            buf[off] = le[0];
+            buf[off + 1] = le[1];
+        }
     }
-}
-
-#[inline]
-fn read_u16_le(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
-}
-
-#[inline]
-fn write_u16_le(buf: &mut [u8], off: usize, val: u16) {
-    let bytes = val.to_le_bytes();
-    buf[off] = bytes[0];
-    buf[off + 1] = bytes[1];
 }
 
 struct ScaledRect {
@@ -705,18 +624,29 @@ fn sample_chroma_uv_alpha(
     Some((u, v, avg_a))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn composite_cue_yuv420p(
+enum ChromaPlanes<'a> {
+    Planar {
+        u: &'a mut [u8],
+        u_ls: usize,
+        v: &'a mut [u8],
+        v_ls: usize,
+    },
+    SemiPlanar {
+        uv: &'a mut [u8],
+        uv_ls: usize,
+    },
+}
+
+fn composite_cue_planes(
     cue: &ActiveCue,
     frame_w: i32,
     frame_h: i32,
     y_plane: &mut [u8],
     y_ls: usize,
-    u_plane: &mut [u8],
-    u_ls: usize,
-    v_plane: &mut [u8],
-    v_ls: usize,
+    mut chroma: ChromaPlanes<'_>,
+    shift_10bit: Option<u32>,
 ) {
+    let bpc = if shift_10bit.is_some() { 2 } else { 1 };
     let cw_frame = (frame_w as usize + 1) / 2;
     let ch_frame = (frame_h as usize + 1) / 2;
     for rect in &cue.rects {
@@ -733,8 +663,7 @@ fn composite_cue_yuv420p(
                     continue;
                 }
                 let (sy, _, _) = rgb_to_yuv_bt709(px[0] as i32, px[1] as i32, px[2] as i32);
-                let idx = row + dx;
-                y_plane[idx] = blend_u8(y_plane[idx], sy, a);
+                blend_plane_sample(y_plane, row + dx * bpc, sy, a, shift_10bit);
             }
         }
         let cy0 = sr.y0 / 2;
@@ -742,177 +671,21 @@ fn composite_cue_yuv420p(
         let cx0 = sr.x0 / 2;
         let cx1 = ((sr.x1 + 1) / 2).min(cw_frame);
         for cy in cy0..cy1 {
-            let u_row = cy * u_ls;
-            let v_row = cy * v_ls;
             for cx in cx0..cx1 {
                 let Some((su, sv, a)) = sample_chroma_uv_alpha(rect, &sr, cx, cy) else {
                     continue;
                 };
-                let ui = u_row + cx;
-                let vi = v_row + cx;
-                u_plane[ui] = blend_u8(u_plane[ui], su, a);
-                v_plane[vi] = blend_u8(v_plane[vi], sv, a);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn composite_cue_nv12(
-    cue: &ActiveCue,
-    frame_w: i32,
-    frame_h: i32,
-    y_plane: &mut [u8],
-    y_ls: usize,
-    uv_plane: &mut [u8],
-    uv_ls: usize,
-) {
-    let cw_frame = (frame_w as usize + 1) / 2;
-    let ch_frame = (frame_h as usize + 1) / 2;
-    for rect in &cue.rects {
-        let Some(sr) = compute_scaled_rect(rect, cue.canvas_w, cue.canvas_h, frame_w, frame_h)
-        else {
-            continue;
-        };
-        for dy in sr.y0..sr.y1 {
-            let row = dy * y_ls;
-            for dx in sr.x0..sr.x1 {
-                let px = sample_rect_rgba(rect, &sr, dx, dy);
-                let a = px[3];
-                if a == 0 {
-                    continue;
+                match &mut chroma {
+                    ChromaPlanes::Planar { u, u_ls, v, v_ls } => {
+                        blend_plane_sample(u, cy * *u_ls + cx * bpc, su, a, shift_10bit);
+                        blend_plane_sample(v, cy * *v_ls + cx * bpc, sv, a, shift_10bit);
+                    }
+                    ChromaPlanes::SemiPlanar { uv, uv_ls } => {
+                        let off = cy * *uv_ls + cx * 2 * bpc;
+                        blend_plane_sample(uv, off, su, a, shift_10bit);
+                        blend_plane_sample(uv, off + bpc, sv, a, shift_10bit);
+                    }
                 }
-                let (sy, _, _) = rgb_to_yuv_bt709(px[0] as i32, px[1] as i32, px[2] as i32);
-                let idx = row + dx;
-                y_plane[idx] = blend_u8(y_plane[idx], sy, a);
-            }
-        }
-        let cy0 = sr.y0 / 2;
-        let cy1 = ((sr.y1 + 1) / 2).min(ch_frame);
-        let cx0 = sr.x0 / 2;
-        let cx1 = ((sr.x1 + 1) / 2).min(cw_frame);
-        for cy in cy0..cy1 {
-            let uv_row = cy * uv_ls;
-            for cx in cx0..cx1 {
-                let Some((su, sv, a)) = sample_chroma_uv_alpha(rect, &sr, cx, cy) else {
-                    continue;
-                };
-                let off = uv_row + cx * 2;
-                uv_plane[off] = blend_u8(uv_plane[off], su, a);
-                uv_plane[off + 1] = blend_u8(uv_plane[off + 1], sv, a);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn composite_cue_yuv420p10le(
-    cue: &ActiveCue,
-    frame_w: i32,
-    frame_h: i32,
-    y_plane: &mut [u8],
-    y_ls: usize,
-    u_plane: &mut [u8],
-    u_ls: usize,
-    v_plane: &mut [u8],
-    v_ls: usize,
-) {
-    let cw_frame = (frame_w as usize + 1) / 2;
-    let ch_frame = (frame_h as usize + 1) / 2;
-    for rect in &cue.rects {
-        let Some(sr) = compute_scaled_rect(rect, cue.canvas_w, cue.canvas_h, frame_w, frame_h)
-        else {
-            continue;
-        };
-        for dy in sr.y0..sr.y1 {
-            let row = dy * y_ls;
-            for dx in sr.x0..sr.x1 {
-                let px = sample_rect_rgba(rect, &sr, dx, dy);
-                let a = px[3];
-                if a == 0 {
-                    continue;
-                }
-                let (sy8, _, _) = rgb_to_yuv_bt709(px[0] as i32, px[1] as i32, px[2] as i32);
-                let sy10 = (sy8 as u16) << 2;
-                let off = row + dx * 2;
-                let cur = read_u16_le(y_plane, off);
-                write_u16_le(y_plane, off, blend_u16(cur, sy10, a));
-            }
-        }
-        let cy0 = sr.y0 / 2;
-        let cy1 = ((sr.y1 + 1) / 2).min(ch_frame);
-        let cx0 = sr.x0 / 2;
-        let cx1 = ((sr.x1 + 1) / 2).min(cw_frame);
-        for cy in cy0..cy1 {
-            let u_row = cy * u_ls;
-            let v_row = cy * v_ls;
-            for cx in cx0..cx1 {
-                let Some((su8, sv8, a)) = sample_chroma_uv_alpha(rect, &sr, cx, cy) else {
-                    continue;
-                };
-                let su10 = (su8 as u16) << 2;
-                let sv10 = (sv8 as u16) << 2;
-                let u_off = u_row + cx * 2;
-                let v_off = v_row + cx * 2;
-                let cur_u = read_u16_le(u_plane, u_off);
-                let cur_v = read_u16_le(v_plane, v_off);
-                write_u16_le(u_plane, u_off, blend_u16(cur_u, su10, a));
-                write_u16_le(v_plane, v_off, blend_u16(cur_v, sv10, a));
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn composite_cue_p010le(
-    cue: &ActiveCue,
-    frame_w: i32,
-    frame_h: i32,
-    y_plane: &mut [u8],
-    y_ls: usize,
-    uv_plane: &mut [u8],
-    uv_ls: usize,
-) {
-    let cw_frame = (frame_w as usize + 1) / 2;
-    let ch_frame = (frame_h as usize + 1) / 2;
-    for rect in &cue.rects {
-        let Some(sr) = compute_scaled_rect(rect, cue.canvas_w, cue.canvas_h, frame_w, frame_h)
-        else {
-            continue;
-        };
-        for dy in sr.y0..sr.y1 {
-            let row = dy * y_ls;
-            for dx in sr.x0..sr.x1 {
-                let px = sample_rect_rgba(rect, &sr, dx, dy);
-                let a = px[3];
-                if a == 0 {
-                    continue;
-                }
-                let (sy8, _, _) = rgb_to_yuv_bt709(px[0] as i32, px[1] as i32, px[2] as i32);
-                let sy16 = (sy8 as u16) << 6;
-                let off = row + dx * 2;
-                let cur = read_u16_le(y_plane, off);
-                write_u16_le(y_plane, off, blend_u16(cur, sy16, a));
-            }
-        }
-        let cy0 = sr.y0 / 2;
-        let cy1 = ((sr.y1 + 1) / 2).min(ch_frame);
-        let cx0 = sr.x0 / 2;
-        let cx1 = ((sr.x1 + 1) / 2).min(cw_frame);
-        for cy in cy0..cy1 {
-            let uv_row = cy * uv_ls;
-            for cx in cx0..cx1 {
-                let Some((su8, sv8, a)) = sample_chroma_uv_alpha(rect, &sr, cx, cy) else {
-                    continue;
-                };
-                let su16 = (su8 as u16) << 6;
-                let sv16 = (sv8 as u16) << 6;
-                let u_off = uv_row + cx * 4;
-                let v_off = u_off + 2;
-                let cur_u = read_u16_le(uv_plane, u_off);
-                let cur_v = read_u16_le(uv_plane, v_off);
-                write_u16_le(uv_plane, u_off, blend_u16(cur_u, su16, a));
-                write_u16_le(uv_plane, v_off, blend_u16(cur_v, sv16, a));
             }
         }
     }
@@ -921,6 +694,10 @@ fn composite_cue_p010le(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes([buf[off], buf[off + 1]])
+    }
 
     fn pack_argb(a: u8, r: u8, g: u8, b: u8) -> [u8; 4] {
         let c: u32 = ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
@@ -990,12 +767,36 @@ mod tests {
         let mut y420 = vec![16u8; 8 * 8];
         let mut u420 = vec![128u8; 4 * 4];
         let mut v420 = vec![128u8; 4 * 4];
-        composite_cue_yuv420p(&cue, 8, 8, &mut y420, 8, &mut u420, 4, &mut v420, 4);
+        composite_cue_planes(
+            &cue,
+            8,
+            8,
+            &mut y420,
+            8,
+            ChromaPlanes::Planar {
+                u: &mut u420,
+                u_ls: 4,
+                v: &mut v420,
+                v_ls: 4,
+            },
+            None,
+        );
 
         // NV12 8x8 frame filled with black (Y=16, UV=128).
         let mut y_nv12 = vec![16u8; 8 * 8];
         let mut uv_nv12 = vec![128u8; 4 * 8];
-        composite_cue_nv12(&cue, 8, 8, &mut y_nv12, 8, &mut uv_nv12, 8);
+        composite_cue_planes(
+            &cue,
+            8,
+            8,
+            &mut y_nv12,
+            8,
+            ChromaPlanes::SemiPlanar {
+                uv: &mut uv_nv12,
+                uv_ls: 8,
+            },
+            None,
+        );
 
         assert_eq!(y420, y_nv12);
 
@@ -1011,7 +812,7 @@ mod tests {
         assert_eq!(uv_nv12[8 + 3], rv);
 
         // Half-alpha white at (0..2, 0..2) -> blended luma between 16 and 235.
-        let expected_half_y = blend_u8(16, wy, 128);
+        let expected_half_y = blend_sample(16, wy as u32, 128) as u8;
         assert_eq!(y420[0], expected_half_y);
         assert_eq!(y420[1], expected_half_y);
         assert_eq!(u420[0], 128);
@@ -1047,7 +848,20 @@ mod tests {
         let mut y10 = vec![0u8; 4 * 4 * 2];
         let mut u10 = vec![0u8; 2 * 2 * 2];
         let mut v10 = vec![0u8; 2 * 2 * 2];
-        composite_cue_yuv420p10le(&cue, 4, 4, &mut y10, 8, &mut u10, 4, &mut v10, 4);
+        composite_cue_planes(
+            &cue,
+            4,
+            4,
+            &mut y10,
+            8,
+            ChromaPlanes::Planar {
+                u: &mut u10,
+                u_ls: 4,
+                v: &mut v10,
+                v_ls: 4,
+            },
+            Some(2),
+        );
         assert_eq!(read_u16_le(&y10, 0), (wy as u16) << 2);
         assert_eq!(read_u16_le(&u10, 0), 128u16 << 2);
         assert_eq!(read_u16_le(&v10, 0), 128u16 << 2);
@@ -1056,7 +870,18 @@ mod tests {
         // P010LE (MSB-aligned 16-bit: << 6)
         let mut yp010 = vec![0u8; 4 * 4 * 2];
         let mut uvp010 = vec![0u8; 2 * 2 * 4];
-        composite_cue_p010le(&cue, 4, 4, &mut yp010, 8, &mut uvp010, 8);
+        composite_cue_planes(
+            &cue,
+            4,
+            4,
+            &mut yp010,
+            8,
+            ChromaPlanes::SemiPlanar {
+                uv: &mut uvp010,
+                uv_ls: 8,
+            },
+            Some(6),
+        );
         assert_eq!(read_u16_le(&yp010, 0), (wy as u16) << 6);
         assert_eq!(read_u16_le(&uvp010, 0), 128u16 << 6);
         assert_eq!(read_u16_le(&uvp010, 2), 128u16 << 6);
@@ -1095,7 +920,20 @@ mod tests {
         let mut y = vec![16u8; 8 * 8];
         let mut u = vec![128u8; 4 * 4];
         let mut v = vec![128u8; 4 * 4];
-        composite_cue_yuv420p(&cue, 8, 8, &mut y, 8, &mut u, 4, &mut v, 4);
+        composite_cue_planes(
+            &cue,
+            8,
+            8,
+            &mut y,
+            8,
+            ChromaPlanes::Planar {
+                u: &mut u,
+                u_ls: 4,
+                v: &mut v,
+                v_ls: 4,
+            },
+            None,
+        );
 
         // Scaled [2..6, 2..6] must be white.
         for dy in 2..6 {
