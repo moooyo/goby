@@ -63,6 +63,10 @@ test('deviceMemory boundary enforces >= 2 GiB when exposed and allows undefined 
   resetClientSubtitleCircuitBreakers();
 
   assert.deepEqual(
+    detectSubtitleCapabilities({ ...fullEnv, hasTransferControlToOffscreen: false }),
+    { ass: false, pgs: true, vobsub: true },
+  );
+  assert.deepEqual(
     detectSubtitleCapabilities({ ...fullEnv, deviceMemory: undefined }),
     { ass: true, pgs: true, vobsub: true },
   );

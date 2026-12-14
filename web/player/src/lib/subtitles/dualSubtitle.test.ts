@@ -42,3 +42,22 @@ test('listSecondarySubtitleCandidates returns only text tracks with URLs excludi
     [3],
   );
 });
+
+test('parseWebVttCues drops ruby furigana annotations cleanly and binary-searches overlapping cues', () => {
+  const vtt = `WEBVTT
+
+00:00:01.000 --> 00:00:10.000
+<ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>テスト
+
+00:00:02.000 --> 00:00:04.000
+Nested short cue
+
+00:00:05.000 --> 00:00:07.000
+Second nested cue
+`;
+  const cues = parseWebVttCues(vtt);
+  assert.equal(cues[0]!.text, '漢字テスト');
+  // At 4.5s, nested cue [2s..4s] has ended, but enclosing cue [1s..10s] must still be active!
+  assert.deepEqual(findActiveVttCues(cues, 4500), ['漢字テスト']);
+  assert.deepEqual(findActiveVttCues(cues, 6000), ['漢字テスト', 'Second nested cue']);
+});

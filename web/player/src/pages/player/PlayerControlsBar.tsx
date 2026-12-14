@@ -10,6 +10,7 @@ import { blurOnPointerClick, type ScrubPreviewState } from './types.ts';
 
 interface PlayerScrubberProps {
   scrubberTrackRef: RefObject<HTMLDivElement | null>;
+  videoRef?: RefObject<HTMLVideoElement | null>;
   playbackClock: PlaybackClock;
   scrubbingMs: number | null;
   isChromeHidden: boolean;
@@ -28,6 +29,7 @@ interface PlayerScrubberProps {
 
 const PlayerScrubber = memo(function PlayerScrubber({
   scrubberTrackRef,
+  videoRef,
   playbackClock,
   scrubbingMs,
   isChromeHidden,
@@ -44,6 +46,8 @@ const PlayerScrubber = memo(function PlayerScrubber({
   onScrubChange,
 }: PlayerScrubberProps) {
   const [clockPositionMs, setClockPositionMs] = useState<number>(() => playbackClock.getPositionMs());
+  const [bufferedPct, setBufferedPct] = useState<number>(0);
+  const [showRemaining, setShowRemaining] = useState<boolean>(false);
 
   // Subscribe to PlaybackClock only while chrome is visible or actively scrubbing.
   // When controls are hidden during normal playback, this component stays completely idle.
@@ -53,7 +57,52 @@ const PlayerScrubber = memo(function PlayerScrubber({
     return playbackClock.subscribe(setClockPositionMs);
   }, [playbackClock, isChromeHidden, scrubbingMs]);
 
+  // Track active buffered end percentage only while scrubber is visible.
+  useEffect(() => {
+    const video = videoRef?.current;
+    if (!video || (isChromeHidden && scrubbingMs === null)) return undefined;
+    const syncBuffered = () => {
+      const br = video.buffered;
+      if (!br || br.length === 0 || effectiveDurationMs <= 1) {
+        setBufferedPct((prev) => (prev === 0 ? prev : 0));
+        return;
+      }
+      const nowSec = video.currentTime;
+      let endSec = 0;
+      for (let i = 0; i < br.length; i += 1) {
+        if (nowSec >= br.start(i) - 0.5 && nowSec <= br.end(i)) {
+          endSec = br.end(i);
+          break;
+        }
+      }
+      if (endSec === 0) {
+        endSec = br.end(br.length - 1);
+      }
+      const pct = Math.max(0, Math.min(100, Math.round((endSec * 1000 / effectiveDurationMs) * 1000) / 10));
+      setBufferedPct((prev) => (Math.abs(prev - pct) < 0.2 ? prev : pct));
+    };
+    syncBuffered();
+    video.addEventListener('progress', syncBuffered);
+    video.addEventListener('timeupdate', syncBuffered);
+    video.addEventListener('seeked', syncBuffered);
+    return () => {
+      video.removeEventListener('progress', syncBuffered);
+      video.removeEventListener('timeupdate', syncBuffered);
+      video.removeEventListener('seeked', syncBuffered);
+    };
+  }, [videoRef, isChromeHidden, scrubbingMs, effectiveDurationMs]);
+
   const displayedPositionMs = scrubbingMs ?? clockPositionMs;
+  const totalMs = durationMs || sessionDurationMs || 0;
+  const remainingMs = Math.max(0, totalMs - displayedPositionMs);
+
+  // Clamp hover preview dynamically against track width so narrow viewports never clip it.
+  let previewLeftPct = scrubPreview ? scrubPreview.ratio * 100 : 50;
+  if (scrubPreview) {
+    const trackW = scrubberTrackRef.current?.clientWidth ?? 0;
+    const halfPreviewPct = trackW > 0 ? Math.min(45, (96 / trackW) * 100) : 10;
+    previewLeftPct = Math.max(halfPreviewPct, Math.min(100 - halfPreviewPct, previewLeftPct));
+  }
 
   return (
     <div className="player-scrubber">
@@ -65,29 +114,42 @@ const PlayerScrubber = memo(function PlayerScrubber({
         onPointerMove={(e) => onScrubTrackPointerMove(e.clientX)}
         onPointerLeave={onScrubTrackPointerLeave}
       >
-        {scrubPreview && (
-          <div
-            className="scrub-preview"
-            data-testid="scrub-preview"
-            style={{ left: `${Math.max(8, Math.min(92, scrubPreview.ratio * 100))}%` }}
-          >
-            {scrubPreview.thumbUrl && (
-              <img
-                src={scrubPreview.thumbUrl}
-                alt=""
-                className="scrub-preview__img"
-                draggable={false}
-              />
-            )}
-            <div className="scrub-preview__meta">
-              <span className="scrub-preview__time">
-                {formatTimestampMs(scrubPreview.ms)}
-              </span>
-              {scrubPreview.chapterTitle && (
-                <span className="scrub-preview__chapter">{scrubPreview.chapterTitle}</span>
-              )}
-            </div>
+        {bufferedPct > 0 && (
+          <div className="player-scrubber__buffered" aria-hidden="true">
+            <div className="player-scrubber__buffered-fill" style={{ width: `${bufferedPct}%` }} />
           </div>
+        )}
+
+        {scrubPreview && (
+          <>
+            <span
+              className="player-scrubber__hover-line"
+              style={{ left: `${scrubPreview.ratio * 100}%` }}
+              aria-hidden="true"
+            />
+            <div
+              className="scrub-preview"
+              data-testid="scrub-preview"
+              style={{ left: `${previewLeftPct}%` }}
+            >
+              {scrubPreview.thumbUrl && (
+                <img
+                  src={scrubPreview.thumbUrl}
+                  alt=""
+                  className="scrub-preview__img"
+                  draggable={false}
+                />
+              )}
+              <div className="scrub-preview__meta">
+                <span className="scrub-preview__time">
+                  {formatTimestampMs(scrubPreview.ms)}
+                </span>
+                {scrubPreview.chapterTitle && (
+                  <span className="scrub-preview__chapter">{scrubPreview.chapterTitle}</span>
+                )}
+              </div>
+            </div>
+          </>
         )}
 
         {chapters.length > 0 && (
@@ -114,16 +176,44 @@ const PlayerScrubber = memo(function PlayerScrubber({
           step={1000}
           value={Math.min(displayedPositionMs, effectiveDurationMs)}
           aria-label="Seek position"
-          onPointerDown={() => onScrubPointerDown(displayedPositionMs)}
-          onPointerUp={onScrubPointerEnd}
+          aria-valuetext={`${formatTimestampMs(displayedPositionMs)} of ${formatTimestampMs(totalMs)}`}
+          onPointerDown={(e) => {
+            try {
+              e.currentTarget.setPointerCapture?.(e.pointerId);
+            } catch {
+              // Ignore synthetic pointer events without active pointerId.
+            }
+            onScrubPointerDown(displayedPositionMs);
+          }}
+          onPointerUp={(e) => {
+            try {
+              if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                e.currentTarget.releasePointerCapture?.(e.pointerId);
+              }
+            } catch {
+              // Ignore release errors.
+            }
+            onScrubPointerEnd();
+          }}
           onPointerCancel={onScrubPointerEnd}
           onBlur={onScrubBlur}
           onChange={(e) => onScrubChange(Number(e.target.value))}
         />
       </div>
-      <span className="player-time">
-        {formatTimestampMs(durationMs || sessionDurationMs)}
-      </span>
+      <button
+        type="button"
+        className="player-time player-time--toggle"
+        title={showRemaining ? 'Show total duration' : 'Show remaining time'}
+        aria-label={showRemaining ? 'Remaining time' : 'Total duration'}
+        onClick={(e) => {
+          blurOnPointerClick(e);
+          setShowRemaining((v) => !v);
+        }}
+      >
+        {showRemaining && totalMs > 0
+          ? `-${formatTimestampMs(remainingMs)}`
+          : formatTimestampMs(totalMs)}
+      </button>
     </div>
   );
 });
@@ -131,9 +221,11 @@ const PlayerScrubber = memo(function PlayerScrubber({
 export interface PlayerControlsBarProps {
   scrubberTrackRef: RefObject<HTMLDivElement | null>;
   subTuneAnchorRef: RefObject<HTMLDivElement | null>;
+  videoRef?: RefObject<HTMLVideoElement | null>;
   playbackClock: PlaybackClock;
   scrubbingMs: number | null;
   isChromeHidden: boolean;
+  isFullscreen?: boolean;
   durationMs: number;
   effectiveDurationMs: number;
   scrubPreview: ScrubPreviewState | null;
@@ -196,9 +288,11 @@ export interface PlayerControlsBarProps {
 export const PlayerControlsBar = memo(function PlayerControlsBar({
   scrubberTrackRef,
   subTuneAnchorRef,
+  videoRef,
   playbackClock,
   scrubbingMs,
   isChromeHidden,
+  isFullscreen = false,
   durationMs,
   effectiveDurationMs,
   scrubPreview,
@@ -266,6 +360,7 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
     >
       <PlayerScrubber
         scrubberTrackRef={scrubberTrackRef}
+        videoRef={videoRef}
         playbackClock={playbackClock}
         scrubbingMs={scrubbingMs}
         isChromeHidden={isChromeHidden}
@@ -346,6 +441,7 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
             step={0.05}
             value={muted ? 0 : volume}
             aria-label="Volume"
+            aria-valuetext={muted ? 'Muted' : `${Math.round(volume * 100)}%`}
             onPointerUp={(e) => e.currentTarget.blur()}
             onChange={(e) => onVolumeChange(Number(e.target.value))}
           />
@@ -436,6 +532,7 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
                         showSubTune || subtitleOffsetMs !== 0 ? 'is-active' : ''
                       }`}
                       aria-label="Subtitle timing and style"
+                      aria-haspopup="dialog"
                       aria-expanded={showSubTune}
                       title="Subtitle timing offset ([ / ]) and style"
                       onClick={(e) => {
@@ -626,6 +723,7 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
               type="button"
               className={`btn btn--ghost btn--icon player-pip-btn ${isPip ? 'is-active' : ''}`}
               aria-label={isPip ? 'Exit picture-in-picture' : 'Picture-in-picture'}
+              aria-pressed={isPip}
               title="Picture-in-Picture (P)"
               onClick={(e) => {
                 blurOnPointerClick(e);
@@ -638,9 +736,10 @@ export const PlayerControlsBar = memo(function PlayerControlsBar({
 
           <button
             type="button"
-            className="btn btn--ghost btn--icon"
-            aria-label="Toggle fullscreen"
-            title="Fullscreen (F)"
+            className={`btn btn--ghost btn--icon ${isFullscreen ? 'is-active' : ''}`}
+            aria-label={isFullscreen ? 'Exit fullscreen' : 'Toggle fullscreen'}
+            aria-pressed={isFullscreen}
+            title={isFullscreen ? 'Exit Fullscreen (F)' : 'Fullscreen (F)'}
             onClick={(e) => {
               blurOnPointerClick(e);
               onToggleFullscreen();

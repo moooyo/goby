@@ -61,16 +61,17 @@ export function shouldIgnorePlayerShortcut(event: ShortcutKeyEventLike): boolean
 export type ModalShortcutAction = 'close_modal' | 'toggle_shortcuts' | 'block' | 'passthrough';
 
 /**
- * Isolates player keyboard shortcuts whenever a modal overlay (shortcuts help or
- * mobile settings sheet) is open so keys like Space/N/J/L/F never control the
- * underlying video behind the dialog.
+ * Isolates player keyboard shortcuts whenever a modal overlay (shortcuts help,
+ * mobile settings sheet, or episode drawer) is open so keys like Space/N/J/L/F
+ * never control the underlying video behind the dialog.
  */
 export function resolveModalShortcutAction(params: {
   readonly key: string;
   readonly showShortcuts: boolean;
   readonly showMobileSheet: boolean;
+  readonly showEpisodes?: boolean;
 }): ModalShortcutAction {
-  if (!params.showShortcuts && !params.showMobileSheet) {
+  if (!params.showShortcuts && !params.showMobileSheet && !params.showEpisodes) {
     return 'passthrough';
   }
   if (params.key === 'Escape') {
@@ -78,6 +79,9 @@ export function resolveModalShortcutAction(params: {
   }
   if (params.key === '?' && params.showShortcuts) {
     return 'toggle_shortcuts';
+  }
+  if ((params.key === 'e' || params.key === 'E') && params.showEpisodes) {
+    return 'close_modal';
   }
   return 'block';
 }
@@ -108,6 +112,7 @@ export const PLAYER_SHORTCUT_LEGEND: readonly ShortcutLegendEntry[] = [
   { keys: ['→', 'L'], description: 'Forward 10 seconds' },
   { keys: ['↑', '↓'], description: 'Volume ±5%' },
   { keys: ['0–9'], description: 'Jump to 0%–90%' },
+  { keys: [',', '.'], description: 'Previous / Next frame (paused)' },
   { keys: ['<', '>'], description: 'Playback speed down / up' },
   { keys: ['M'], description: 'Mute / Unmute' },
   { keys: ['A'], description: 'Toggle Night Audio (dialogue boost)' },

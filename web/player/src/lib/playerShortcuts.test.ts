@@ -99,4 +99,36 @@ test('resolveModalShortcutAction blocks all playback shortcuts while shortcuts o
       `Expected key "${key}" to be blocked while mobile sheet is open`,
     );
   }
+
+  // Episode drawer open: Escape and E close, all playback shortcuts are blocked.
+  assert.equal(
+    resolveModalShortcutAction({
+      key: 'Escape',
+      showShortcuts: false,
+      showMobileSheet: false,
+      showEpisodes: true,
+    }),
+    'close_modal',
+  );
+  assert.equal(
+    resolveModalShortcutAction({
+      key: 'e',
+      showShortcuts: false,
+      showMobileSheet: false,
+      showEpisodes: true,
+    }),
+    'close_modal',
+  );
+  for (const key of [' ', 'j', 'l', 'n', 'f', '0', 'ArrowLeft']) {
+    assert.equal(
+      resolveModalShortcutAction({
+        key,
+        showShortcuts: false,
+        showMobileSheet: false,
+        showEpisodes: true,
+      }),
+      'block',
+      `Expected key "${key}" to be blocked while episode drawer is open`,
+    );
+  }
 });

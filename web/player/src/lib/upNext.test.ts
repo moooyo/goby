@@ -6,6 +6,7 @@ import {
   formatVersionOptionLabel,
   PLAYBACK_SPEED_OPTIONS,
   resolveNextEpisode,
+  resolvePreviousEpisode,
   shouldShowUpNext,
   shouldTickUpNextCountdown,
   stepPlaybackSpeed,
@@ -85,6 +86,10 @@ test('resolveNextEpisode advances within a season and across season boundaries',
 
   const afterFinal = resolveNextEpisode(eps[0]!, eps);
   assert.equal(afterFinal, null);
+
+  assert.equal(resolvePreviousEpisode(eps[0]!, eps)?.id, 11);
+  assert.equal(resolvePreviousEpisode(eps[2]!, eps)?.id, 10);
+  assert.equal(resolvePreviousEpisode(eps[1]!, eps), null);
 });
 
 test('shouldShowUpNext triggers on ended, credits marker, or near end of long episodes', () => {

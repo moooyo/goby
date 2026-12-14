@@ -29,7 +29,7 @@ import {
   type HlsLevelSummary,
   type QualityCap,
 } from '../../lib/quality.ts';
-import { resolveNextEpisode } from '../../lib/upNext.ts';
+import { resolveNextEpisode, resolvePreviousEpisode } from '../../lib/upNext.ts';
 import { matchPreferredTrackIndex, type UserPlaybackPrefs } from '../../lib/preferences.ts';
 import {
   loadRememberedTrackChoice,
@@ -112,6 +112,7 @@ export function usePlaybackEngine({
   const [session, setSession] = useState<PlaybackSessionResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [previousEpisode, setPreviousEpisode] = useState<ItemSummary | null>(null);
   const [nextEpisode, setNextEpisode] = useState<ItemSummary | null>(null);
   const [seriesEpisodes, setSeriesEpisodes] = useState<ItemSummary[]>([]);
   const [renditionLadder, setRenditionLadder] = useState<readonly RenditionInfo[]>(
@@ -183,6 +184,7 @@ export function usePlaybackEngine({
     const controller = new AbortController();
     itemSeriesIdRef.current = undefined;
     setItem(null);
+    setPreviousEpisode(null);
     setNextEpisode(null);
     setSeriesEpisodes([]);
     setEnded(false);
@@ -199,6 +201,7 @@ export function usePlaybackEngine({
   // Resolve the next episode in the season/series when watching a TV episode.
   useEffect(() => {
     if (!item || item.kind !== 'episode' || !item.series_id) {
+      setPreviousEpisode(null);
       setNextEpisode(null);
       setSeriesEpisodes([]);
       return;
@@ -210,6 +213,7 @@ export function usePlaybackEngine({
         if (!controller.signal.aborted) {
           const eps = resp.items ?? [];
           setSeriesEpisodes(eps);
+          setPreviousEpisode(resolvePreviousEpisode(item, eps));
           setNextEpisode(resolveNextEpisode(item, eps));
         }
       })
@@ -791,6 +795,7 @@ export function usePlaybackEngine({
     loading,
     error,
     setError,
+    previousEpisode,
     nextEpisode,
     seriesEpisodes,
     renditionLadder,

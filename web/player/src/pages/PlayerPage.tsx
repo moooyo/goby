@@ -4,7 +4,7 @@ import { formatSubtitleLabel, msToSeconds, secondsToMs } from '../lib/format.ts'
 import { DEFAULT_RENDITION_LADDER, type QualityCap } from '../lib/quality.ts';
 import { DEFAULT_USER_PREFS, loadLocalPlaybackPrefs } from '../lib/preferences.ts';
 import { computeRetryResumeTargetMs, formatVideoMediaError } from '../lib/playbackHelpers.ts';
-import { formatVideoFitShortBadge } from '../lib/videoFit.ts';
+import { formatVideoFitLabel, formatVideoFitShortBadge } from '../lib/videoFit.ts';
 import { Icon, type IconName } from '../components/Icons';
 import { PlaybackClock } from './player/playbackClock.ts';
 import {
@@ -52,7 +52,7 @@ const SecondarySubtitleOverlay = memo(function SecondarySubtitleOverlay({
   return (
     <div className="player-secondary-sub" data-testid="player-secondary-sub" aria-live="off">
       {lines.map((line, i) => (
-        <div key={i} className="player-secondary-sub__line">
+        <div key={i} className="player-secondary-sub__line" dir="auto">
           {line}
         </div>
       ))}
@@ -72,6 +72,7 @@ export function PlayerPage({
   onNotify,
 }: PlayerPageProps) {
   const stageRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const assContainerRef = useRef<HTMLDivElement>(null);
   const pgsCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -172,7 +173,12 @@ export function PlayerPage({
   mutedRef.current = muted;
   playbackRateRef.current = playbackRate;
 
-  const pipSupported = typeof document !== 'undefined' && Boolean(document.pictureInPictureEnabled);
+  const pipSupported =
+    typeof document !== 'undefined' &&
+    (Boolean(document.pictureInPictureEnabled) ||
+      Boolean(
+        (window as unknown as { documentPictureInPicture?: unknown }).documentPictureInPicture,
+      ));
 
   const {
     subFontScale,
@@ -236,6 +242,7 @@ export function PlayerPage({
     loading,
     error,
     setError,
+    previousEpisode,
     nextEpisode,
     seriesEpisodes,
     renditionLadder,
@@ -296,7 +303,7 @@ export function PlayerPage({
     setRenegotiateNonce((n) => n + 1);
   }, [clearBuffering, session, resumeTargetMsRef, latestPosMsRef]);
 
-  const { vttBlobUrl } = useSubtitleRenderer({
+  const { vttBlobUrl, setVideoFit: setSubtitleVideoFit } = useSubtitleRenderer({
     videoRef,
     assContainerRef,
     pgsCanvasRef,
@@ -328,6 +335,8 @@ export function PlayerPage({
     autoPlayNext,
     nextEpisodeThumbUrl,
     activeMarker,
+    undoAutoSkip,
+    handleUndoAutoSkip,
     dismissUpNext,
     handlePlayNextEpisode,
     handleToggleAutoPlayNext,
@@ -350,26 +359,38 @@ export function PlayerPage({
     onNotify,
   });
 
-  const canAutoHide =
-    !paused &&
+  const allowManualHide =
     !loading &&
     !error &&
-    scrubbingMs === null &&
-    !hoveringControls &&
-    !controlsFocused &&
     !showSubTune &&
     !showShortcuts &&
     !showMobileSheet &&
+    !showEpisodes &&
     !upNextVisible;
 
+  const canAutoHide =
+    allowManualHide &&
+    !paused &&
+    !showStats &&
+    scrubbingMs === null &&
+    !hoveringControls &&
+    !controlsFocused;
+
   const { hudFeedback, flashHud, isChromeHidden, wakeChrome, toggleChromeIdleOnTap } =
-    usePlayerChrome(canAutoHide);
+    usePlayerChrome(canAutoHide, allowManualHide);
   flashHudRef.current = flashHud;
+
+  const hasCustomSubtitleOverlay = Boolean(
+    secondarySubIdx >= 0 ||
+      (localSubtitle && (localSubtitle.codec === 'ass' || localSubtitle.codec === 'pgs')) ||
+      (selectedSubIdx >= 0 && !vttBlobUrl && session?.subtitle_delivery !== 'burn_in'),
+  );
 
   const {
     videoFit,
     nightAudioMode,
     longPressBoostRate,
+    isFullscreen,
     togglePlayPause,
     seekByMs,
     updateVolume,
@@ -383,6 +404,7 @@ export function PlayerPage({
     isVideoPaused,
   } = usePlayerTransport({
     stageRef,
+    viewportRef,
     videoRef,
     latestPosMsRef,
     latestDurMsRef,
@@ -392,12 +414,18 @@ export function PlayerPage({
     setVolume,
     setMuted,
     setPlaybackRate,
+    setIsPip,
+    hasCustomSubtitleOverlay,
     vttBlobUrl,
     selectedSubIdx,
     localSubtitle,
     flashHud,
     onNotify,
   });
+
+  useEffect(() => {
+    setSubtitleVideoFit(videoFit);
+  }, [videoFit, setSubtitleVideoFit]);
 
   const {
     qualityOptions,
@@ -475,9 +503,22 @@ export function PlayerPage({
   const triggerSkipActiveMarker = useCallback(() => {
     if (!activeMarker) return;
     seekToMs(activeMarker.end_ms);
-    const label = activeMarker.title || (activeMarker.kind === 'credits' ? 'Credits' : 'Intro');
+    const label =
+      activeMarker.title ||
+      (activeMarker.kind === 'credits'
+        ? 'Credits'
+        : activeMarker.kind === 'recap'
+          ? 'Recap'
+          : 'Intro');
     flashHud(`Skipped ${label}`, 'skipForward');
   }, [activeMarker, seekToMs, flashHud]);
+
+  const handlePlayPreviousEpisode = useCallback(() => {
+    if (!previousEpisode || !onPlayItem) return;
+    flushDebouncedPrefs();
+    sendStopOnce();
+    onPlayItem(previousEpisode.id, false);
+  }, [previousEpisode, onPlayItem, flushDebouncedPrefs, sendStopOnce]);
 
   const hasEpisodes = Boolean(seriesEpisodes.length > 1 && onPlayItem);
 
@@ -518,6 +559,7 @@ export function PlayerPage({
     playbackRateRef,
     pipSupported,
     activeMarker,
+    upNextVisible,
     nextEpisode,
     hasOnPlayItem: Boolean(onPlayItem),
     handleExit,
@@ -560,6 +602,7 @@ export function PlayerPage({
     paused,
     durationMs: effectiveDurationMs,
     playbackRate,
+    previousEpisode,
     nextEpisode,
     hasOnPlayItem: Boolean(onPlayItem),
     onPlay: () => {
@@ -576,6 +619,7 @@ export function PlayerPage({
     },
     onSeekByMs: (deltaMs) => seekByMs(deltaMs, false),
     onSeekToMs: (targetMs) => seekToMs(targetMs),
+    onPreviousEpisode: handlePlayPreviousEpisode,
     onNextEpisode: handlePlayNextEpisode,
   });
 
@@ -692,7 +736,7 @@ export function PlayerPage({
       <input
         ref={localSubInputRef}
         type="file"
-        accept=".srt,.vtt,.ass,.ssa"
+        accept=".srt,.vtt,.ass,.ssa,.sup"
         style={{ display: 'none' }}
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -702,7 +746,7 @@ export function PlayerPage({
           }
         }}
       />
-      <div className="player-viewport">
+      <div className="player-viewport" ref={viewportRef}>
         <video
           ref={videoRef}
           className={`player-video ${videoFit !== 'contain' ? `player-video--${videoFit}` : ''}`}
@@ -843,6 +887,8 @@ export function PlayerPage({
           onExit={handleExit}
           activeMarker={activeMarker}
           onSkipActiveMarker={triggerSkipActiveMarker}
+          undoAutoSkip={undoAutoSkip}
+          onUndoAutoSkip={handleUndoAutoSkip}
           upNextVisible={upNextVisible}
           nextEpisode={nextEpisode}
           nextEpisodeThumbUrl={nextEpisodeThumbUrl}
@@ -866,6 +912,15 @@ export function PlayerPage({
           onAudioChange={handleAudioChange}
           selectedSubIdx={selectedSubIdx}
           onSubtitleChange={handleSubtitleChange}
+          secondarySubIdx={secondarySubIdx}
+          secondarySubCandidates={secondarySubCandidates}
+          onSecondarySubtitleChange={setSecondarySubIdx}
+          hasLocalSubtitle={localSubtitle !== null}
+          onPickLocalSubtitle={pickLocalSubtitle}
+          nightAudioActive={nightAudioMode === 'night'}
+          onToggleNightAudio={toggleNightAudio}
+          videoFitLabel={formatVideoFitLabel(videoFit)}
+          onCycleVideoFit={cycleVideoFit}
           subtitleOffsetMs={subtitleOffsetMs}
           onAdjustSubtitleOffsetMs={handleAdjustSubtitleOffsetMs}
           onResetSubtitleOffsetMs={handleResetSubtitleOffsetMs}
@@ -904,7 +959,7 @@ export function PlayerPage({
             <div className="player-drop-overlay__card">
               <Icon name="subtitles" size={28} />
               <strong>Drop subtitle to load</strong>
-              <span>Supports .srt, .vtt, .ass, .ssa (local only)</span>
+              <span>Supports .srt, .vtt, .ass, .ssa, .sup (local only)</span>
             </div>
           </div>
         )}
@@ -959,9 +1014,11 @@ export function PlayerPage({
       <PlayerControlsBar
         scrubberTrackRef={scrubberTrackRef}
         subTuneAnchorRef={subTuneAnchorRef}
+        videoRef={videoRef}
         playbackClock={playbackClock}
         scrubbingMs={scrubbingMs}
         isChromeHidden={isChromeHidden}
+        isFullscreen={isFullscreen}
         durationMs={durationMs}
         effectiveDurationMs={effectiveDurationMs}
         scrubPreview={scrubPreview}

@@ -33,6 +33,11 @@ export interface UseUpNextAndMarkersOptions {
   onNotify: (message: string) => void;
 }
 
+export interface AutoSkipUndoState {
+  readonly label: string;
+  readonly fromMs: number;
+}
+
 export function useUpNextAndMarkers({
   itemId,
   session,
@@ -56,7 +61,10 @@ export function useUpNextAndMarkers({
   const [autoPlayNext, setAutoPlayNext] = useState<boolean>(prefs.auto_play_next);
   const [upNextVisible, setUpNextVisible] = useState(false);
   const [activeMarker, setActiveMarker] = useState<MarkerDTO | undefined>(undefined);
+  const [undoAutoSkip, setUndoAutoSkip] = useState<AutoSkipUndoState | null>(null);
   const autoSkippedMarkersRef = useRef<Set<string>>(new Set());
+  const undoTimerRef = useRef<number | null>(null);
+  const prefetchedNextIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     setAutoPlayNext(prefs.auto_play_next);
@@ -67,8 +75,23 @@ export function useUpNextAndMarkers({
     setUpNextCountdown(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
     setUpNextVisible(false);
     setActiveMarker(undefined);
+    setUndoAutoSkip(null);
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
     autoSkippedMarkersRef.current.clear();
+    prefetchedNextIdRef.current = null;
   }, [itemId]);
+
+  useEffect(() => {
+    return () => {
+      if (undoTimerRef.current !== null) {
+        window.clearTimeout(undoTimerRef.current);
+        undoTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handlePlayNextEpisode = useCallback(() => {
     if (!nextEpisode || !onPlayItem) return;
@@ -107,6 +130,17 @@ export function useUpNextAndMarkers({
           posMs < m.end_ms - 1000,
       );
       setActiveMarker((prev) => (isSameMarker(prev, nextMarker) ? prev : nextMarker));
+
+      // Silently pre-warm next episode metadata in the final 60s so transitions feel instant.
+      if (
+        nextEpisode &&
+        prefetchedNextIdRef.current !== nextEpisode.id &&
+        effectiveDurMs > 0 &&
+        effectiveDurMs - posMs <= 60_000
+      ) {
+        prefetchedNextIdRef.current = nextEpisode.id;
+        void api.getItem(nextEpisode.id).catch(() => undefined);
+      }
     };
 
     evaluate(playbackClock.getPositionMs());
@@ -154,20 +188,35 @@ export function useUpNextAndMarkers({
     }
   }, [upNextShouldTick, upNextCountdown, handlePlayNextEpisode]);
 
-  // Honor user auto-skip Intro / Credits preferences at most once per marker interval.
+  // Honor user auto-skip Intro / Recap / Credits preferences at most once per marker interval.
   useEffect(() => {
     if (!activeMarker || loading || error) return;
-    const shouldSkipIntro = activeMarker.kind === 'intro' && prefs.auto_skip_intro;
+    const shouldSkipIntro =
+      (activeMarker.kind === 'intro' || activeMarker.kind === 'recap') && prefs.auto_skip_intro;
     const shouldSkipCredits =
       activeMarker.kind === 'credits' && prefs.auto_skip_credits && !upNextVisible;
     if (!shouldSkipIntro && !shouldSkipCredits) return;
     const key = `${activeMarker.kind}:${activeMarker.start_ms}:${activeMarker.end_ms}`;
     if (autoSkippedMarkersRef.current.has(key)) return;
     autoSkippedMarkersRef.current.add(key);
+    const label =
+      activeMarker.title ||
+      (activeMarker.kind === 'credits'
+        ? 'Credits'
+        : activeMarker.kind === 'recap'
+          ? 'Recap'
+          : 'Intro');
+    const fromMs = playbackClock.getPositionMs();
     seekToMs(activeMarker.end_ms);
-    onNotify(
-      `Auto-skipped ${activeMarker.title || (activeMarker.kind === 'credits' ? 'Credits' : 'Intro')}`,
-    );
+    setUndoAutoSkip({ label, fromMs });
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+    }
+    undoTimerRef.current = window.setTimeout(() => {
+      undoTimerRef.current = null;
+      setUndoAutoSkip(null);
+    }, 5_000);
+    onNotify(`Auto-skipped ${label}`);
   }, [
     activeMarker,
     loading,
@@ -175,9 +224,20 @@ export function useUpNextAndMarkers({
     prefs.auto_skip_intro,
     prefs.auto_skip_credits,
     upNextVisible,
+    playbackClock,
     seekToMs,
     onNotify,
   ]);
+
+  const handleUndoAutoSkip = useCallback(() => {
+    if (!undoAutoSkip) return;
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    seekToMs(undoAutoSkip.fromMs);
+    setUndoAutoSkip(null);
+  }, [undoAutoSkip, seekToMs]);
 
   const handleToggleAutoPlayNext = useCallback(
     (next: boolean) => {
@@ -211,6 +271,8 @@ export function useUpNextAndMarkers({
     autoPlayNext,
     nextEpisodeThumbUrl,
     activeMarker,
+    undoAutoSkip,
+    handleUndoAutoSkip,
     dismissUpNext: useCallback(() => setUpNextDismissed(true), []),
     handlePlayNextEpisode,
     handleToggleAutoPlayNext,

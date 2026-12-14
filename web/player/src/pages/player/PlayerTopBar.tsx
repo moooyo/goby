@@ -204,6 +204,7 @@ export const PlayerTopBar = memo(function PlayerTopBar({
               className={`btn btn--ghost btn--icon ${item.user_state.watched ? 'is-active' : ''}`}
               title={item.user_state.watched ? 'Watched' : 'Mark watched'}
               aria-label="Toggle watched"
+              aria-pressed={item.user_state.watched}
               onClick={(e) => {
                 blurOnPointerClick(e);
                 onToggleWatched();
@@ -216,6 +217,7 @@ export const PlayerTopBar = memo(function PlayerTopBar({
               className={`btn btn--ghost btn--icon ${item.user_state.favorite ? 'is-active' : ''}`}
               title={item.user_state.favorite ? 'Favorited' : 'Favorite'}
               aria-label="Toggle favorite"
+              aria-pressed={item.user_state.favorite}
               onClick={(e) => {
                 blurOnPointerClick(e);
                 onToggleFavorite();

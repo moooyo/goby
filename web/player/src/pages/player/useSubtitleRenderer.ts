@@ -4,7 +4,7 @@ import {
   loadJassubRuntime,
   type JassubInstanceLike,
 } from '../../lib/subtitles/ass/jassubRuntime.ts';
-import { PgsCanvasRenderer } from '../../lib/subtitles/pgs/renderer.ts';
+import { PgsCanvasRenderer, type SubtitleVideoFitMode } from '../../lib/subtitles/pgs/renderer.ts';
 import { VobSubCanvasRenderer } from '../../lib/subtitles/vobsub/renderer.ts';
 import {
   canRenderClientPGS,
@@ -25,6 +25,25 @@ import {
 } from '../../lib/subtitles/vtt.ts';
 import type { LocalSubtitleTrack } from '../../lib/subtitles/localSubtitle.ts';
 
+function isTransientSubtitleFetchError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'TypeError') return true; // Network offline / connection reset
+  const m = /^HTTP (\d{3})\b/.exec(err.message);
+  if (m) {
+    const code = Number(m[1]);
+    return code === 429 || (code >= 500 && code <= 599);
+  }
+  return false;
+}
+
+interface VttCueBaseline {
+  readonly cue: VTTCue;
+  readonly origStart: number;
+  readonly origEnd: number;
+  readonly origLine: number | 'auto';
+  readonly hadExplicitLine: boolean;
+}
+
 export interface UseSubtitleRendererOptions {
   videoRef: RefObject<HTMLVideoElement | null>;
   assContainerRef: RefObject<HTMLDivElement | null>;
@@ -34,6 +53,7 @@ export interface UseSubtitleRendererOptions {
   localSubtitle: LocalSubtitleTrack | null;
   subtitleOffsetMs: number;
   subBottomOffset: number;
+  videoFit?: SubtitleVideoFitMode;
   onNotify: (message: string) => void;
   onFallbackRenegotiate: () => void;
 }
@@ -64,17 +84,24 @@ export function useSubtitleRenderer({
   localSubtitle,
   subtitleOffsetMs,
   subBottomOffset,
+  videoFit = 'contain',
   onNotify,
   onFallbackRenegotiate,
-}: UseSubtitleRendererOptions): { vttBlobUrl: string } {
+}: UseSubtitleRendererOptions): { vttBlobUrl: string; setVideoFit: (fit: SubtitleVideoFitMode) => void } {
   const [vttBlobUrl, setVttBlobUrl] = useState<string>('');
 
   const subtitleOffsetMsRef = useRef<number>(subtitleOffsetMs);
   subtitleOffsetMsRef.current = subtitleOffsetMs;
   const subBottomOffsetRef = useRef<number>(subBottomOffset);
   subBottomOffsetRef.current = subBottomOffset;
+  const videoFitRef = useRef<SubtitleVideoFitMode>(videoFit);
+  videoFitRef.current = videoFit;
   const rawVttRef = useRef<string>('');
   const vttBlobUrlRef = useRef<string>('');
+  const vttAppliedOffsetMsRef = useRef<number>(0);
+  const vttAppliedBottomOffsetRef = useRef<number>(0);
+  const vttBaselineRef = useRef<{ url: string; entries: VttCueBaseline[] } | null>(null);
+  const vttBlobSyncTimerRef = useRef<number | null>(null);
   const jassubRef = useRef<JassubInstanceLike | null>(null);
   const pgsRendererRef = useRef<PgsCanvasRenderer | null>(null);
   const vobsubRendererRef = useRef<VobSubCanvasRenderer | null>(null);
@@ -95,13 +122,44 @@ export function useSubtitleRenderer({
       const controller = new AbortController();
       let jassubInstance: JassubInstanceLike | null = null;
       let mountedAssCanvas: HTMLCanvasElement | undefined;
+      let localPgsRenderer: PgsCanvasRenderer | null = null;
 
-      if (localSubtitle.codec === 'ass') {
+      if (localSubtitle.codec === 'pgs' && localSubtitle.objectUrl) {
+        assHost?.replaceChildren();
         rawVttRef.current = '';
         if (vttBlobUrlRef.current) {
           URL.revokeObjectURL(vttBlobUrlRef.current);
           vttBlobUrlRef.current = '';
         }
+        vttBaselineRef.current = null;
+        setVttBlobUrl('');
+        if (pgsCanvas) {
+          const renderer = new PgsCanvasRenderer({
+            video,
+            canvas: pgsCanvas,
+            url: localSubtitle.objectUrl,
+            timeOffsetMs: subtitleOffsetMsRef.current,
+            videoFit: videoFitRef.current,
+          });
+          localPgsRenderer = renderer;
+          pgsRendererRef.current = renderer;
+          void renderer.load().catch((err) => {
+            if (!controller.signal.aborted) {
+              onNotify(
+                err instanceof Error
+                  ? `Local PGS render error: ${err.message}`
+                  : 'Unable to render local PGS subtitle.',
+              );
+            }
+          });
+        }
+      } else if (localSubtitle.codec === 'ass') {
+        rawVttRef.current = '';
+        if (vttBlobUrlRef.current) {
+          URL.revokeObjectURL(vttBlobUrlRef.current);
+          vttBlobUrlRef.current = '';
+        }
+        vttBaselineRef.current = null;
         setVttBlobUrl('');
         void (async () => {
           try {
@@ -143,16 +201,17 @@ export function useSubtitleRenderer({
       } else {
         assHost?.replaceChildren();
         rawVttRef.current = localSubtitle.content;
-        const processed = buildProcessedVtt(
-          localSubtitle.content,
-          subtitleOffsetMsRef.current,
-          subBottomOffsetRef.current,
-        );
+        const appliedOffset = subtitleOffsetMsRef.current;
+        const appliedBottom = subBottomOffsetRef.current;
+        const processed = buildProcessedVtt(localSubtitle.content, appliedOffset, appliedBottom);
         const nextUrl = URL.createObjectURL(new Blob([processed], { type: 'text/vtt' }));
         if (vttBlobUrlRef.current) {
           URL.revokeObjectURL(vttBlobUrlRef.current);
         }
         vttBlobUrlRef.current = nextUrl;
+        vttAppliedOffsetMsRef.current = appliedOffset;
+        vttAppliedBottomOffsetRef.current = appliedBottom;
+        vttBaselineRef.current = null;
         setVttBlobUrl(nextUrl);
       }
 
@@ -164,11 +223,18 @@ export function useSubtitleRenderer({
           }
           void jassubInstance.destroy().catch(() => undefined);
         }
+        if (localPgsRenderer) {
+          if (pgsRendererRef.current === localPgsRenderer) {
+            pgsRendererRef.current = null;
+          }
+          localPgsRenderer.dispose();
+        }
         mountedAssCanvas?.remove();
         if (vttBlobUrlRef.current) {
           URL.revokeObjectURL(vttBlobUrlRef.current);
           vttBlobUrlRef.current = '';
         }
+        vttBaselineRef.current = null;
         rawVttRef.current = '';
       };
     }
@@ -273,6 +339,14 @@ export function useSubtitleRenderer({
           await jassubInstance.ready;
         } catch (err) {
           if (controller.signal.aborted) return;
+          if (isTransientSubtitleFetchError(err)) {
+            onNotify(
+              err instanceof Error
+                ? `Temporary subtitle network error (${err.message}); please retry.`
+                : 'Temporary subtitle network error; please retry.',
+            );
+            return;
+          }
           disableClientASS();
           onNotify(
             err instanceof Error
@@ -293,11 +367,20 @@ export function useSubtitleRenderer({
           manifestUrl: resolvedManifestUrl,
           resolveWindowUrl: (raw) => api.resolveMediaUrl(raw),
           timeOffsetMs: subtitleOffsetMsRef.current,
+          videoFit: videoFitRef.current,
         });
         pgsRenderer = renderer;
         pgsRendererRef.current = renderer;
         void renderer.load().catch((err) => {
           if (controller.signal.aborted) return;
+          if (isTransientSubtitleFetchError(err)) {
+            onNotify(
+              err instanceof Error
+                ? `Temporary PGS subtitle network error (${err.message}).`
+                : 'Temporary PGS subtitle network error.',
+            );
+            return;
+          }
           disableClientPGS();
           onNotify(
             err instanceof Error
@@ -316,11 +399,20 @@ export function useSubtitleRenderer({
           canvas: pgsCanvas,
           url: resolvedSubUrl,
           timeOffsetMs: subtitleOffsetMsRef.current,
+          videoFit: videoFitRef.current,
         });
         vobsubRenderer = renderer;
         vobsubRendererRef.current = renderer;
         void renderer.load().catch((err) => {
           if (controller.signal.aborted) return;
+          if (isTransientSubtitleFetchError(err)) {
+            onNotify(
+              err instanceof Error
+                ? `Temporary VobSub network error (${err.message}).`
+                : 'Temporary VobSub network error.',
+            );
+            return;
+          }
           disableClientVobSub();
           onNotify(
             err instanceof Error
@@ -342,16 +434,17 @@ export function useSubtitleRenderer({
           if (controller.signal.aborted) return;
           const vtt = srtToWebVtt(raw);
           rawVttRef.current = vtt;
-          const processed = buildProcessedVtt(
-            vtt,
-            subtitleOffsetMsRef.current,
-            subBottomOffsetRef.current,
-          );
+          const appliedOffset = subtitleOffsetMsRef.current;
+          const appliedBottom = subBottomOffsetRef.current;
+          const processed = buildProcessedVtt(vtt, appliedOffset, appliedBottom);
           const nextUrl = URL.createObjectURL(new Blob([processed], { type: 'text/vtt' }));
           if (vttBlobUrlRef.current) {
             URL.revokeObjectURL(vttBlobUrlRef.current);
           }
           vttBlobUrlRef.current = nextUrl;
+          vttAppliedOffsetMsRef.current = appliedOffset;
+          vttAppliedBottomOffsetRef.current = appliedBottom;
+          vttBaselineRef.current = null;
           setVttBlobUrl(nextUrl);
         } catch {
           if (!controller.signal.aborted) {
@@ -404,11 +497,19 @@ export function useSubtitleRenderer({
     buildProcessedVtt,
   ]);
 
+  // Keep PGS/VobSub overlay geometry aligned when cycling Contain / Cover / Fill zoom modes.
+  useEffect(() => {
+    pgsRendererRef.current?.setVideoFit(videoFit);
+    vobsubRendererRef.current?.setVideoFit(videoFit);
+  }, [videoFit]);
+
   // Apply live subtitle timing offset and vertical bottom offset without network re-fetch.
   useEffect(() => {
     if (jassubRef.current) {
       jassubRef.current.timeOffset = -(subtitleOffsetMs / 1000);
-      void jassubRef.current.resize(true).catch(() => undefined);
+      void jassubRef.current.ready
+        .then(() => jassubRef.current?.resize(true))
+        .catch(() => undefined);
     }
     if (pgsRendererRef.current) {
       pgsRendererRef.current.setTimeOffsetMs(subtitleOffsetMs);
@@ -416,16 +517,101 @@ export function useSubtitleRenderer({
     if (vobsubRendererRef.current) {
       vobsubRendererRef.current.setTimeOffsetMs(subtitleOffsetMs);
     }
-    if (rawVttRef.current) {
+    if (rawVttRef.current && vttBlobUrlRef.current) {
+      // Skip redundant rebuild if the Blob was just created with these exact values.
+      if (
+        subtitleOffsetMs === vttAppliedOffsetMsRef.current &&
+        subBottomOffset === vttAppliedBottomOffsetRef.current
+      ) {
+        return;
+      }
+
+      // Fast path: mutate loaded VTTCue instances in-place to avoid remounting
+      // <track> and flickering on every slider tick.
+      const video = videoRef.current;
+      const activeTrack =
+        video?.textTracks && video.textTracks.length > 0
+          ? video.textTracks[video.textTracks.length - 1]
+          : null;
+      const cueList = activeTrack?.cues;
+      if (cueList && cueList.length > 0) {
+        if (!vttBaselineRef.current || vttBaselineRef.current.url !== vttBlobUrlRef.current) {
+          const baseOffsetSec = vttAppliedOffsetMsRef.current / 1000;
+          const baseBottom = vttAppliedBottomOffsetRef.current;
+          const entries: VttCueBaseline[] = [];
+          for (let i = 0; i < cueList.length; i += 1) {
+            const cue = cueList[i] as VTTCue;
+            const origLine = cue.line;
+            const hadExplicitLine =
+              baseBottom > 0
+                ? origLine !== 'auto' && origLine !== Math.max(50, Math.min(96, 96 - Math.round(baseBottom)))
+                : origLine !== 'auto';
+            entries.push({
+              cue,
+              origStart: Math.max(0, cue.startTime - baseOffsetSec),
+              origEnd: Math.max(0.001, cue.endTime - baseOffsetSec),
+              origLine: hadExplicitLine ? origLine : 'auto',
+              hadExplicitLine,
+            });
+          }
+          vttBaselineRef.current = { url: vttBlobUrlRef.current, entries };
+        }
+        const deltaSec = subtitleOffsetMs / 1000;
+        const clampedBottom = Math.round(Math.min(16, Math.max(0, subBottomOffset)));
+        const nextLine: number | 'auto' =
+          clampedBottom > 0 ? Math.max(50, Math.min(96, 96 - clampedBottom)) : 'auto';
+        for (const entry of vttBaselineRef.current.entries) {
+          const nextStart = Math.max(0, entry.origStart + deltaSec);
+          const nextEnd = Math.max(nextStart + 0.001, entry.origEnd + deltaSec);
+          entry.cue.startTime = nextStart;
+          entry.cue.endTime = nextEnd;
+          if (!entry.hadExplicitLine) {
+            entry.cue.line = nextLine;
+          }
+        }
+        vttAppliedOffsetMsRef.current = subtitleOffsetMs;
+        vttAppliedBottomOffsetRef.current = subBottomOffset;
+
+        // Debounce syncing the underlying Blob URL once slider movement settles so
+        // native fullscreen / PiP re-reads also observe the finalized VTT payload.
+        if (vttBlobSyncTimerRef.current !== null) {
+          window.clearTimeout(vttBlobSyncTimerRef.current);
+        }
+        const capturedRaw = rawVttRef.current;
+        const capturedOffset = subtitleOffsetMs;
+        const capturedBottom = subBottomOffset;
+        vttBlobSyncTimerRef.current = window.setTimeout(() => {
+          vttBlobSyncTimerRef.current = null;
+          if (rawVttRef.current !== capturedRaw || !rawVttRef.current) return;
+          const processed = buildProcessedVtt(capturedRaw, capturedOffset, capturedBottom);
+          const nextUrl = URL.createObjectURL(new Blob([processed], { type: 'text/vtt' }));
+          if (vttBlobUrlRef.current) {
+            URL.revokeObjectURL(vttBlobUrlRef.current);
+          }
+          vttBlobUrlRef.current = nextUrl;
+          vttBaselineRef.current = null;
+          setVttBlobUrl(nextUrl);
+        }, 250);
+        return () => {
+          if (vttBlobSyncTimerRef.current !== null) {
+            window.clearTimeout(vttBlobSyncTimerRef.current);
+            vttBlobSyncTimerRef.current = null;
+          }
+        };
+      }
+
+      // Fallback when browser has not yet parsed VTTCue objects: regenerate Blob URL.
       const processed = buildProcessedVtt(rawVttRef.current, subtitleOffsetMs, subBottomOffset);
       const nextUrl = URL.createObjectURL(new Blob([processed], { type: 'text/vtt' }));
-      if (vttBlobUrlRef.current) {
-        URL.revokeObjectURL(vttBlobUrlRef.current);
-      }
+      URL.revokeObjectURL(vttBlobUrlRef.current);
       vttBlobUrlRef.current = nextUrl;
+      vttAppliedOffsetMsRef.current = subtitleOffsetMs;
+      vttAppliedBottomOffsetRef.current = subBottomOffset;
+      vttBaselineRef.current = null;
       setVttBlobUrl(nextUrl);
     }
-  }, [subtitleOffsetMs, subBottomOffset, buildProcessedVtt]);
+    return undefined;
+  }, [videoRef, subtitleOffsetMs, subBottomOffset, buildProcessedVtt]);
 
   // Synchronize HTMLMediaElement.textTracks mode so dynamically mounted/removed WebVTT
   // <track> elements immediately display cues or turn completely off in Chromium/WebKit.
@@ -455,5 +641,11 @@ export function useSubtitleRenderer({
     };
   }, [videoRef, vttBlobUrl, selectedSubIdx, session]);
 
-  return { vttBlobUrl };
+  const setVideoFit = useCallback((fit: SubtitleVideoFitMode) => {
+    videoFitRef.current = fit;
+    pgsRendererRef.current?.setVideoFit(fit);
+    vobsubRendererRef.current?.setVideoFit(fit);
+  }, []);
+
+  return { vttBlobUrl, setVideoFit };
 }

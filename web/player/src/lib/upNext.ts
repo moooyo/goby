@@ -65,6 +65,36 @@ export function resolveNextEpisode(
   return ordered[currentIdx + 1] ?? null;
 }
 
+export function resolvePreviousEpisode(
+  current: Pick<ItemSummary, 'id' | 'kind' | 'series_id' | 'group_num' | 'item_num'>,
+  episodes: readonly ItemSummary[],
+): ItemSummary | null {
+  if (current.kind !== 'episode' || !current.series_id) {
+    return null;
+  }
+  const onlyEpisodes = episodes.filter((ep) => ep.kind === 'episode');
+  if (onlyEpisodes.length === 0) {
+    return null;
+  }
+  const hasOrdering = onlyEpisodes.some(
+    (ep) => (ep.group_num ?? 0) > 0 || (ep.item_num ?? 0) > 0,
+  );
+  const ordered = hasOrdering
+    ? [...onlyEpisodes].sort((a, b) => {
+        const seasonDelta = (a.group_num ?? 0) - (b.group_num ?? 0);
+        if (seasonDelta !== 0) return seasonDelta;
+        const epDelta = (a.item_num ?? 0) - (b.item_num ?? 0);
+        if (epDelta !== 0) return epDelta;
+        return a.id - b.id;
+      })
+    : [...onlyEpisodes];
+  const currentIdx = ordered.findIndex((ep) => ep.id === current.id);
+  if (currentIdx <= 0) {
+    return null;
+  }
+  return ordered[currentIdx - 1] ?? null;
+}
+
 export interface UpNextTriggerParams {
   readonly positionMs: number;
   readonly durationMs: number;

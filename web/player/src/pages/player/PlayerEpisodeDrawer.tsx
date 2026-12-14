@@ -14,6 +14,9 @@ export interface PlayerEpisodeDrawerProps {
   readonly onClose: () => void;
 }
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export const PlayerEpisodeDrawer = memo(function PlayerEpisodeDrawer({
   open,
   currentItemId,
@@ -26,7 +29,48 @@ export const PlayerEpisodeDrawer = memo(function PlayerEpisodeDrawer({
   const [selectedSeason, setSelectedSeason] = useState<number>(
     currentSeasonNum ?? seasons[0]?.seasonNumber ?? 1,
   );
+  const drawerRef = useRef<HTMLElement>(null);
   const activeRowRef = useRef<HTMLButtonElement | null>(null);
+
+  // Trap keyboard focus inside the modal drawer and restore prior focus on close.
+  useEffect(() => {
+    if (!open) return;
+    const container = drawerRef.current;
+    if (!container) return;
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    const getFocusable = () =>
+      Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        (el) => el.offsetParent !== null,
+      );
+    const focusables = getFocusable();
+    (activeRowRef.current ?? focusables[0])?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab') return;
+      const items = getFocusable();
+      if (items.length === 0) return;
+      const first = items[0]!;
+      const last = items[items.length - 1]!;
+      const current = document.activeElement as HTMLElement | null;
+      if (event.shiftKey) {
+        if (!current || current === first || !container.contains(current)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!current || current === last || !container.contains(current)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    container.addEventListener('keydown', onKeyDown);
+    return () => {
+      container.removeEventListener('keydown', onKeyDown);
+      if (previouslyFocused && document.contains(previouslyFocused)) {
+        previouslyFocused.focus();
+      }
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -63,6 +107,7 @@ export const PlayerEpisodeDrawer = memo(function PlayerEpisodeDrawer({
       onPointerDown={(e) => e.stopPropagation()}
     >
       <aside
+        ref={drawerRef}
         className="player-episode-drawer"
         role="dialog"
         aria-modal="true"
@@ -95,7 +140,7 @@ export const PlayerEpisodeDrawer = memo(function PlayerEpisodeDrawer({
 
         {seasons.length > 1 && (
           <div className="player-episode-drawer__seasons" role="tablist" aria-label="Seasons">
-            {seasons.map((s) => (
+            {seasons.map((s, idx) => (
               <button
                 key={s.seasonNumber}
                 type="button"
@@ -107,6 +152,14 @@ export const PlayerEpisodeDrawer = memo(function PlayerEpisodeDrawer({
                 onClick={(e) => {
                   blurOnPointerClick(e);
                   setSelectedSeason(s.seasonNumber);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    const dir = e.key === 'ArrowRight' ? 1 : -1;
+                    const nextIdx = (idx + dir + seasons.length) % seasons.length;
+                    setSelectedSeason(seasons[nextIdx]!.seasonNumber);
+                  }
                 }}
               >
                 {s.seasonNumber === 0 ? 'Specials' : `S${s.seasonNumber}`}

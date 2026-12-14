@@ -421,7 +421,18 @@ export function findVobSubCueIndexAtTime(track: VobSubTrack, timeSec: number): n
     return -1;
   }
 
-  return timeSec < cues[candidate]!.endSec ? candidate : -1;
+  if (timeSec < cues[candidate]!.endSec) {
+    return candidate;
+  }
+
+  // Handle overlapping cues where an earlier longer cue still covers `timeSec`
+  // after a shorter nested cue has ended.
+  for (let i = candidate - 1; i >= 0 && candidate - i <= 16; i -= 1) {
+    if (timeSec < cues[i]!.endSec) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 /**

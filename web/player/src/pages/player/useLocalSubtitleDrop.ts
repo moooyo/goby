@@ -1,7 +1,16 @@
-import { useCallback, useRef, useState, type DragEvent, type MutableRefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type DragEvent,
+  type MutableRefObject,
+  type SetStateAction,
+} from 'react';
 import {
   detectLocalSubtitleExtension,
-  parseLocalSubtitleText,
+  parseLocalSubtitleBytes,
+  validateLocalSubtitleFile,
   type LocalSubtitleTrack,
 } from '../../lib/subtitles/localSubtitle.ts';
 import type { IconName } from '../../components/Icons';
@@ -16,26 +25,76 @@ export function useLocalSubtitleDrop({ flashHudRef, onNotify }: UseLocalSubtitle
   const [isDraggingSubtitle, setIsDraggingSubtitle] = useState(false);
   const dragDepthRef = useRef(0);
   const localSubInputRef = useRef<HTMLInputElement | null>(null);
+  const ownedObjectUrlRef = useRef<string | null>(null);
+
+  const revokeOwnedObjectUrl = useCallback(() => {
+    if (ownedObjectUrlRef.current) {
+      URL.revokeObjectURL(ownedObjectUrlRef.current);
+      ownedObjectUrlRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      revokeOwnedObjectUrl();
+    };
+  }, [revokeOwnedObjectUrl]);
+
+  const setLocalSubtitleSafe = useCallback(
+    (action: SetStateAction<LocalSubtitleTrack | null>) => {
+      setLocalSubtitle((prev) => {
+        const next = typeof action === 'function' ? action(prev) : action;
+        if (!next || next.objectUrl !== ownedObjectUrlRef.current) {
+          revokeOwnedObjectUrl();
+        }
+        ownedObjectUrlRef.current = next?.objectUrl ?? null;
+        return next;
+      });
+    },
+    [revokeOwnedObjectUrl],
+  );
 
   const loadLocalSubtitleFile = useCallback(
     async (file: File) => {
       try {
-        const text = await file.text();
-        const parsed = parseLocalSubtitleText(file.name, text, file.size);
-        setLocalSubtitle(parsed);
+        // Validate extension and size BEFORE reading bytes into RAM.
+        const ext = validateLocalSubtitleFile(file.name, file.size);
+        if (ext === '.sup') {
+          const objectUrl = URL.createObjectURL(file);
+          const label = file.name.replace(/\.[^.]+$/, '') || file.name;
+          const parsed: LocalSubtitleTrack = {
+            id: `local:${file.name}:${Date.now()}`,
+            filename: file.name,
+            label,
+            codec: 'pgs',
+            content: '',
+            objectUrl,
+          };
+          setLocalSubtitleSafe(parsed);
+          flashHudRef.current(`Local PGS: ${parsed.label}`, 'subtitles');
+          onNotify(`Loaded local PGS subtitle: ${parsed.filename}`);
+          return;
+        }
+        const buf = await file.arrayBuffer();
+        const parsed = parseLocalSubtitleBytes(file.name, new Uint8Array(buf));
+        setLocalSubtitleSafe(parsed);
         flashHudRef.current(`Local Sub: ${parsed.label}`, 'subtitles');
-        onNotify(`Loaded local subtitle: ${parsed.filename}`);
+        const encSuffix =
+          parsed.encoding && parsed.encoding !== 'utf-8'
+            ? ` (${parsed.encoding.toUpperCase()})`
+            : '';
+        onNotify(`Loaded local subtitle: ${parsed.filename}${encSuffix}`);
       } catch (err) {
         onNotify(err instanceof Error ? err.message : 'Unable to load subtitle file.');
       }
     },
-    [flashHudRef, onNotify],
+    [flashHudRef, onNotify, setLocalSubtitleSafe],
   );
 
   const clearLocalSubtitle = useCallback(() => {
-    setLocalSubtitle(null);
+    setLocalSubtitleSafe(null);
     flashHudRef.current('Local subtitle cleared', 'subtitles');
-  }, [flashHudRef]);
+  }, [flashHudRef, setLocalSubtitleSafe]);
 
   const pickLocalSubtitle = useCallback(() => {
     localSubInputRef.current?.click();
@@ -76,7 +135,7 @@ export function useLocalSubtitleDrop({ flashHudRef, onNotify }: UseLocalSubtitle
 
   return {
     localSubtitle,
-    setLocalSubtitle,
+    setLocalSubtitle: setLocalSubtitleSafe,
     isDraggingSubtitle,
     localSubInputRef,
     loadLocalSubtitleFile,

@@ -6,6 +6,7 @@ export interface SubtitleCapabilityEnv {
   readonly hasWebAssembly?: boolean;
   readonly hasWorker?: boolean;
   readonly hasCanvas?: boolean;
+  readonly hasTransferControlToOffscreen?: boolean;
   readonly hasCreateImageBitmap?: boolean;
   /** navigator.deviceMemory in GiB when exposed by the browser (undefined on Safari/Firefox). */
   readonly deviceMemory?: number | undefined;
@@ -35,6 +36,7 @@ export function probeSubtitleCapabilityEnv(): SubtitleCapabilityEnv {
   const globals = globalThis as typeof globalThis & {
     navigator?: { deviceMemory?: unknown };
     document?: { createElement?: (tag: string) => unknown };
+    HTMLCanvasElement?: { prototype?: { transferControlToOffscreen?: unknown } };
     OffscreenCanvas?: unknown;
     createImageBitmap?: unknown;
     Worker?: unknown;
@@ -61,6 +63,13 @@ export function probeSubtitleCapabilityEnv(): SubtitleCapabilityEnv {
     }
   }
 
+  // JASSUB unconditionally calls canvas.transferControlToOffscreen(); check it when
+  // HTMLCanvasElement exists in a browser DOM environment.
+  const hasTransferControlToOffscreen =
+    typeof globals.HTMLCanvasElement === 'function'
+      ? typeof globals.HTMLCanvasElement.prototype?.transferControlToOffscreen === 'function'
+      : hasCanvas;
+
   const rawMemory = globals.navigator?.deviceMemory;
   const deviceMemory = typeof rawMemory === 'number' ? rawMemory : undefined;
 
@@ -68,6 +77,7 @@ export function probeSubtitleCapabilityEnv(): SubtitleCapabilityEnv {
     hasWebAssembly,
     hasWorker,
     hasCanvas,
+    hasTransferControlToOffscreen,
     hasCreateImageBitmap,
     deviceMemory,
   };
@@ -132,6 +142,7 @@ export function detectSubtitleCapabilities(
     Boolean(env.hasWebAssembly) &&
     Boolean(env.hasWorker) &&
     Boolean(env.hasCanvas) &&
+    env.hasTransferControlToOffscreen !== false &&
     memoryOk;
   const pgs =
     !clientPgsDisabled &&

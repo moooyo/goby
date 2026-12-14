@@ -37,9 +37,11 @@ type VideoWithRVFC = HTMLVideoElement & {
   cancelVideoFrameCallback?: (handle: number) => void;
 };
 
+export type SubtitleVideoFitMode = 'contain' | 'cover' | 'fill';
+
 /**
  * Computes the rendered video content rectangle inside an overlay canvas,
- * accounting for `object-fit: contain` letterboxing/pillarboxing and any offset
+ * accounting for `object-fit` (`contain` / `cover` / `fill`) and any offset
  * between the `<video>` element and the overlay `<canvas>`.
  */
 export function computeVideoContentRect(params: {
@@ -49,6 +51,7 @@ export function computeVideoContentRect(params: {
   readonly intrinsicHeight: number;
   readonly offsetX?: number;
   readonly offsetY?: number;
+  readonly videoFit?: SubtitleVideoFitMode;
 }): VideoContentRect {
   const {
     videoBoxWidth,
@@ -57,18 +60,38 @@ export function computeVideoContentRect(params: {
     intrinsicHeight,
     offsetX = 0,
     offsetY = 0,
+    videoFit = 'contain',
   } = params;
 
   if (videoBoxWidth <= 0 || videoBoxHeight <= 0) {
     return { x: offsetX, y: offsetY, width: 0, height: 0 };
   }
 
-  if (intrinsicWidth <= 0 || intrinsicHeight <= 0) {
+  if (videoFit === 'fill' || intrinsicWidth <= 0 || intrinsicHeight <= 0) {
     return { x: offsetX, y: offsetY, width: videoBoxWidth, height: videoBoxHeight };
   }
 
   const videoAspect = intrinsicWidth / intrinsicHeight;
   const boxAspect = videoBoxWidth / videoBoxHeight;
+
+  if (videoFit === 'cover') {
+    if (videoAspect > boxAspect) {
+      const width = videoBoxHeight * videoAspect;
+      return {
+        x: offsetX + (videoBoxWidth - width) / 2,
+        y: offsetY,
+        width,
+        height: videoBoxHeight,
+      };
+    }
+    const height = videoBoxWidth / videoAspect;
+    return {
+      x: offsetX,
+      y: offsetY + (videoBoxHeight - height) / 2,
+      width: videoBoxWidth,
+      height,
+    };
+  }
 
   if (videoAspect > boxAspect) {
     const height = videoBoxWidth / videoAspect;
@@ -123,6 +146,7 @@ export interface PgsCanvasRendererOptions {
   readonly manifestUrl?: string;
   readonly resolveWindowUrl?: (rawUrl: string) => string;
   readonly timeOffsetMs?: number;
+  readonly videoFit?: SubtitleVideoFitMode;
 }
 
 export class PgsCanvasRenderer {
@@ -135,6 +159,7 @@ export class PgsCanvasRenderer {
   private readonly workerClient = new PgsDecodeWorkerClient();
 
   private timeOffsetMs = 0;
+  private videoFit: SubtitleVideoFitMode = 'contain';
   private ctx: CanvasRenderingContext2D | null = null;
   private offscreenCanvas: HTMLCanvasElement | null = null;
   private offscreenCtx: CanvasRenderingContext2D | null = null;
@@ -179,7 +204,14 @@ export class PgsCanvasRenderer {
     this.manifestUrl = options.manifestUrl?.trim() ? options.manifestUrl.trim() : null;
     this.resolveWindowUrl = options.resolveWindowUrl ?? ((raw) => raw);
     this.timeOffsetMs = Number.isFinite(options.timeOffsetMs) ? Math.round(options.timeOffsetMs!) : 0;
+    this.videoFit = options.videoFit ?? 'contain';
     this.canvas.style.pointerEvents = 'none';
+  }
+
+  setVideoFit(fit: SubtitleVideoFitMode): void {
+    if (this.videoFit === fit) return;
+    this.videoFit = fit;
+    this.render(true);
   }
 
   /**
@@ -587,8 +619,9 @@ export class PgsCanvasRenderer {
       explicitMediaTimeSec !== undefined && Number.isFinite(explicitMediaTimeSec)
         ? explicitMediaTimeSec
         : this.video.currentTime;
-    const effectiveSec = Math.max(0, rawTimeSec - this.timeOffsetMs / 1000);
-    const { key: cueKey, cue } = this.resolveCueForTime(effectiveSec);
+    const effectiveSec = rawTimeSec - this.timeOffsetMs / 1000;
+    const { key: cueKey, cue } =
+      effectiveSec < 0 ? { key: 'before-zero', cue: null } : this.resolveCueForTime(effectiveSec);
 
     const videoW = this.video.videoWidth || 0;
     const videoH = this.video.videoHeight || 0;
@@ -625,6 +658,7 @@ export class PgsCanvasRenderer {
       intrinsicHeight: intrinsicH,
       offsetX: this.cachedOffsetX,
       offsetY: this.cachedOffsetY,
+      videoFit: this.videoFit,
     });
 
     const layoutUnchanged =

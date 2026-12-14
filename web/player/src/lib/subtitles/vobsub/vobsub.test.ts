@@ -554,6 +554,17 @@ test('parseGvob parses GVOB v1 header, default dimensions, sorted cues, RGBA dec
   // Backward seek
   assert.equal(findVobSubCueIndexAtTime(track, 2.5), 0);
   assert.equal(findVobSubCueIndexAtTime(track, Number.NaN), -1);
+
+  // Overlapping cues: long cue [10s..20s] remains active after nested cue [11s..13s] ends
+  const overlapTrack = {
+    ...track,
+    cues: [
+      { ...track.cues[0]!, startMs: 10_000, endMs: 20_000, startSec: 10, endSec: 20 },
+      { ...track.cues[1]!, startMs: 11_000, endMs: 13_000, startSec: 11, endSec: 13 },
+    ],
+  };
+  assert.equal(findVobSubCueIndexAtTime(overlapTrack, 12), 1);
+  assert.equal(findVobSubCueIndexAtTime(overlapTrack, 15), 0);
 });
 
 test('parseGvob rejects invalid magic/version and handles empty or truncated buffers safely', () => {

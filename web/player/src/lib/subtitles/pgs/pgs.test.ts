@@ -583,6 +583,31 @@ test('computeVideoContentRect handles letterboxing, pillarboxing, and canvas off
   assert.equal(pillarbox.height, 1080);
   assert.equal(pillarbox.x, 250);
   assert.equal(pillarbox.y, 20);
+
+  // object-fit: cover on 16:9 video in 1000x1000 square box scales height to 1000 and crops sides
+  const covered = computeVideoContentRect({
+    videoBoxWidth: 1000,
+    videoBoxHeight: 1000,
+    intrinsicWidth: 1920,
+    intrinsicHeight: 1080,
+    videoFit: 'cover',
+  });
+  assert.equal(covered.height, 1000);
+  assert.ok(covered.width > 1777 && covered.width < 1778);
+  assert.ok(covered.x < -388 && covered.x > -389);
+  assert.equal(covered.y, 0);
+
+  // object-fit: fill stretches to exact box bounds
+  const filled = computeVideoContentRect({
+    videoBoxWidth: 1000,
+    videoBoxHeight: 1000,
+    intrinsicWidth: 1920,
+    intrinsicHeight: 1080,
+    offsetX: 5,
+    offsetY: 10,
+    videoFit: 'fill',
+  });
+  assert.deepEqual(filled, { x: 5, y: 10, width: 1000, height: 1000 });
 });
 
 test('PgsCanvasRenderer streams chunked windows on demand and prefetches next window', async () => {

@@ -30,8 +30,20 @@ export function srtToWebVtt(raw: string): string {
     return `${normalized}\n`;
   }
   const converted = normalized.replace(
-    /^(\d{2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}),(\d{3})(.*)$/gm,
-    '$1.$2 --> $3.$4$5',
+    /^(\d{1,2}):(\d{2}):(\d{2}),(\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2}),(\d{1,3})(.*)$/gm,
+    (
+      _full,
+      h1: string,
+      m1: string,
+      s1: string,
+      ms1: string,
+      h2: string,
+      m2: string,
+      s2: string,
+      ms2: string,
+      rest: string,
+    ) =>
+      `${h1.padStart(2, '0')}:${m1}:${s1}.${ms1.padEnd(3, '0')} --> ${h2.padStart(2, '0')}:${m2}:${s2}.${ms2.padEnd(3, '0')}${rest}`,
   );
   return `WEBVTT\n\n${converted}\n`;
 }
@@ -82,7 +94,7 @@ export function shiftVttTimestamps(vtt: string, offsetMs: number): string {
   }
   const delta = Math.round(offsetMs);
   return vtt.replace(
-    /^((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})(\s*-->\s*)((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})(.*)$/gm,
+    /^((?:\d{1,}:)?\d{2}:\d{2}\.\d{1,3})(\s*-->\s*)((?:\d{1,}:)?\d{2}:\d{2}\.\d{1,3})(.*)$/gm,
     (_full, startTs: string, arrow: string, endTs: string, rest: string) => {
       const nextStart = Math.max(0, parseVttTimestampMs(startTs) + delta);
       const nextEnd = Math.max(nextStart + 1, parseVttTimestampMs(endTs) + delta);

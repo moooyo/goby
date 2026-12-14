@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, type RefObject } from 'react';
-import type { ItemSummary, MarkerDTO, PlaybackSessionResponse } from '../../lib/api.ts';
+import type { ItemSummary, MarkerDTO, PlaybackSessionResponse, SubtitleTrackDTO } from '../../lib/api.ts';
 import { formatEpisodeCode, formatSubtitleLabel, formatTimestampMs } from '../../lib/format.ts';
 import type { QualityOption } from '../../lib/quality.ts';
 import { formatPlaybackSpeedLabel, PLAYBACK_SPEED_OPTIONS } from '../../lib/upNext.ts';
@@ -7,6 +7,7 @@ import { formatSubtitleOffsetMs } from '../../lib/preferences.ts';
 import { PLAYER_SHORTCUT_LEGEND } from '../../lib/playerShortcuts.ts';
 import { Icon } from '../../components/Icons';
 import { blurOnPointerClick, type HudFeedback } from './types.ts';
+import type { AutoSkipUndoState } from './useUpNextAndMarkers.ts';
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -71,6 +72,8 @@ export interface PlayerOverlaysProps {
   onExit: () => void;
   activeMarker: MarkerDTO | undefined;
   onSkipActiveMarker: () => void;
+  undoAutoSkip?: AutoSkipUndoState | null;
+  onUndoAutoSkip?: () => void;
   upNextVisible: boolean;
   nextEpisode: ItemSummary | null;
   nextEpisodeThumbUrl: string;
@@ -94,6 +97,15 @@ export interface PlayerOverlaysProps {
   onAudioChange: (nextIdx: number) => void;
   selectedSubIdx: number;
   onSubtitleChange: (nextIdx: number) => void;
+  secondarySubIdx?: number;
+  secondarySubCandidates?: readonly SubtitleTrackDTO[];
+  onSecondarySubtitleChange?: (nextIdx: number) => void;
+  hasLocalSubtitle?: boolean;
+  onPickLocalSubtitle?: () => void;
+  nightAudioActive?: boolean;
+  onToggleNightAudio?: () => void;
+  videoFitLabel?: string;
+  onCycleVideoFit?: () => void;
   subtitleOffsetMs: number;
   onAdjustSubtitleOffsetMs: (delta: number) => void;
   onResetSubtitleOffsetMs: () => void;
@@ -125,6 +137,8 @@ export const PlayerOverlays = memo(function PlayerOverlays({
   onExit,
   activeMarker,
   onSkipActiveMarker,
+  undoAutoSkip = null,
+  onUndoAutoSkip,
   upNextVisible,
   nextEpisode,
   nextEpisodeThumbUrl,
@@ -148,6 +162,15 @@ export const PlayerOverlays = memo(function PlayerOverlays({
   onAudioChange,
   selectedSubIdx,
   onSubtitleChange,
+  secondarySubIdx = -1,
+  secondarySubCandidates = [],
+  onSecondarySubtitleChange,
+  hasLocalSubtitle = false,
+  onPickLocalSubtitle,
+  nightAudioActive = false,
+  onToggleNightAudio,
+  videoFitLabel = 'Fit',
+  onCycleVideoFit,
   subtitleOffsetMs,
   onAdjustSubtitleOffsetMs,
   onResetSubtitleOffsetMs,
@@ -177,17 +200,16 @@ export const PlayerOverlays = memo(function PlayerOverlays({
 
   return (
     <>
-      {hudFeedback && (
-        <div
-          key={hudFeedback.id}
-          className="player-hud-feedback"
-          role="status"
-          aria-live="polite"
-        >
-          {hudFeedback.icon && <Icon name={hudFeedback.icon} size={20} />}
-          <span>{hudFeedback.label}</span>
-        </div>
-      )}
+      {/* Keep the live region mounted so screen readers announce sequential HUD updates reliably. */}
+      <div
+        className={`player-hud-feedback ${hudFeedback ? '' : 'is-hidden'}`}
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {hudFeedback?.icon && <Icon name={hudFeedback.icon} size={20} />}
+        <span>{hudFeedback?.label ?? ''}</span>
+      </div>
 
       {buffering && !loading && !error && (
         <div
@@ -202,8 +224,8 @@ export const PlayerOverlays = memo(function PlayerOverlays({
       )}
 
       {loading && (
-        <div className="player-overlay">
-          <div className="spinner" aria-label="Loading stream" />
+        <div className="player-overlay" role="status" aria-live="polite">
+          <div className="spinner" aria-hidden="true" />
           <p>Preparing stream…</p>
         </div>
       )}
@@ -235,8 +257,29 @@ export const PlayerOverlays = memo(function PlayerOverlays({
         >
           <Icon name="skipForward" size={16} />
           <span>
-            Skip {activeMarker.title || (activeMarker.kind === 'credits' ? 'Credits' : 'Intro')}
+            Skip{' '}
+            {activeMarker.title ||
+              (activeMarker.kind === 'credits'
+                ? 'Credits'
+                : activeMarker.kind === 'recap'
+                  ? 'Recap'
+                  : 'Intro')}
           </span>
+        </button>
+      )}
+
+      {undoAutoSkip && onUndoAutoSkip && !activeMarker && !upNextVisible && (
+        <button
+          type="button"
+          className="skip-marker-btn skip-marker-btn--undo"
+          data-testid="undo-autoskip-btn"
+          onClick={(e) => {
+            blurOnPointerClick(e);
+            onUndoAutoSkip();
+          }}
+        >
+          <Icon name="restart" size={16} />
+          <span>Undo Skip {undoAutoSkip.label}</span>
         </button>
       )}
 
@@ -420,7 +463,9 @@ export const PlayerOverlays = memo(function PlayerOverlays({
                 </label>
               )}
 
-              {session && selectedSubIdx >= 0 && session.subtitle_delivery !== 'burn_in' && (
+              {session &&
+                (selectedSubIdx >= 0 || hasLocalSubtitle) &&
+                session.subtitle_delivery !== 'burn_in' && (
                 <div className="player-mobile-sheet__subtune">
                   <div className="subtitle-tune-popover__header">
                     <span>Subtitle Sync</span>
@@ -516,6 +561,23 @@ export const PlayerOverlays = memo(function PlayerOverlays({
                 </div>
               )}
 
+              {secondarySubCandidates.length > 0 && onSecondarySubtitleChange && (
+                <label className="player-mobile-sheet__field">
+                  <span>Secondary Subtitle (Dual)</span>
+                  <select
+                    value={secondarySubIdx}
+                    onChange={(e) => onSecondarySubtitleChange(Number(e.target.value))}
+                  >
+                    <option value={-1}>Off</option>
+                    {secondarySubCandidates.map((track) => (
+                      <option key={track.index} value={track.index}>
+                        {formatSubtitleLabel(track)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
               <label className="player-mobile-sheet__field">
                 <span>Playback Speed</span>
                 <select
@@ -547,6 +609,45 @@ export const PlayerOverlays = memo(function PlayerOverlays({
                     ))}
                   </select>
                 </label>
+              )}
+
+              {onToggleNightAudio && (
+                <button
+                  type="button"
+                  className={`btn btn--ghost btn--block player-mobile-sheet__action ${
+                    nightAudioActive ? 'is-active' : ''
+                  }`}
+                  aria-pressed={nightAudioActive}
+                  onClick={() => onToggleNightAudio()}
+                >
+                  <Icon name="audio" size={16} />
+                  <span>{nightAudioActive ? 'Night Audio: On' : 'Night Audio (Dialogue Boost)'}</span>
+                </button>
+              )}
+
+              {onCycleVideoFit && (
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--block player-mobile-sheet__action"
+                  onClick={() => onCycleVideoFit()}
+                >
+                  <Icon name="fullscreen" size={16} />
+                  <span>{`Video Zoom: ${videoFitLabel}`}</span>
+                </button>
+              )}
+
+              {onPickLocalSubtitle && (
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--block player-mobile-sheet__action"
+                  onClick={() => {
+                    onCloseMobileSheet();
+                    onPickLocalSubtitle();
+                  }}
+                >
+                  <Icon name="subtitles" size={16} />
+                  <span>Load Local Subtitle (.srt / .vtt / .ass / .sup)</span>
+                </button>
               )}
 
               {pipSupported && (

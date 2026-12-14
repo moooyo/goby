@@ -21,6 +21,9 @@ function parseTimestampToMs(raw: string): number | null {
 
 function stripVttMarkup(raw: string): string {
   return raw
+    // Drop ruby furigana annotations so <ruby>漢字<rt>かんじ</rt></ruby> does not concatenate into "漢字かんじ".
+    .replace(/<rt\b[^>]*>[\s\S]*?<\/rt>/gi, '')
+    .replace(/<rp\b[^>]*>[\s\S]*?<\/rp>/gi, '')
     .replace(/<[^>]+>/g, '')
     .replace(/\{\\[^}]+\}/g, '')
     .replace(/&amp;/g, '&')
@@ -77,14 +80,38 @@ export function findActiveVttCues(
 ): string[] {
   if (cues.length === 0 || !Number.isFinite(positionMs)) return [];
   const target = positionMs - offsetMs;
-  const active: string[] = [];
-  for (const cue of cues) {
-    if (cue.startMs > target) break;
-    if (target >= cue.startMs && target < cue.endMs) {
-      active.push(cue.text);
+  if (target < cues[0]!.startMs) return [];
+
+  // Binary search for the rightmost cue with startMs <= target.
+  let lo = 0;
+  let hi = cues.length - 1;
+  let right = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cues[mid]!.startMs <= target) {
+      right = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
     }
   }
-  return active;
+  if (right < 0) return [];
+
+  // Scan backwards across the narrow overlapping window (preserving sorted cue order).
+  const matched: string[] = [];
+  for (let i = right; i >= 0; i -= 1) {
+    const cue = cues[i]!;
+    if (target < cue.endMs) {
+      matched.push(cue.text);
+    } else if (target - cue.startMs > 60_000) {
+      // Cues older than 60s before target are safely outside realistic overlapping spans.
+      break;
+    }
+  }
+  if (matched.length > 1) {
+    matched.reverse();
+  }
+  return matched;
 }
 
 export function listSecondarySubtitleCandidates(

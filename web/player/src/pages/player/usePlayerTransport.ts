@@ -17,8 +17,20 @@ import { formatPlaybackSpeedLabel } from '../../lib/upNext.ts';
 import { formatVideoFitLabel, nextVideoFitMode, type VideoFitMode } from '../../lib/videoFit.ts';
 import type { LocalSubtitleTrack } from '../../lib/subtitles/localSubtitle.ts';
 
+interface DocumentPipApi {
+  window?: Window | null;
+  requestWindow(options?: { width?: number; height?: number }): Promise<Window>;
+}
+
+type SafariPipVideo = HTMLVideoElement & {
+  webkitSupportsPresentationMode?: (mode: string) => boolean;
+  webkitPresentationMode?: string;
+  webkitSetPresentationMode?: (mode: string) => void;
+};
+
 export interface UsePlayerTransportOptions {
   stageRef: RefObject<HTMLDivElement | null>;
+  viewportRef?: RefObject<HTMLDivElement | null>;
   videoRef: RefObject<HTMLVideoElement | null>;
   latestPosMsRef: MutableRefObject<number>;
   latestDurMsRef: MutableRefObject<number>;
@@ -28,6 +40,8 @@ export interface UsePlayerTransportOptions {
   setVolume: Dispatch<SetStateAction<number>>;
   setMuted: Dispatch<SetStateAction<boolean>>;
   setPlaybackRate: Dispatch<SetStateAction<number>>;
+  setIsPip?: Dispatch<SetStateAction<boolean>>;
+  hasCustomSubtitleOverlay?: boolean;
   vttBlobUrl: string;
   selectedSubIdx: number;
   localSubtitle: LocalSubtitleTrack | null;
@@ -37,6 +51,7 @@ export interface UsePlayerTransportOptions {
 
 export function usePlayerTransport({
   stageRef,
+  viewportRef,
   videoRef,
   latestPosMsRef,
   latestDurMsRef,
@@ -46,6 +61,8 @@ export function usePlayerTransport({
   setVolume,
   setMuted,
   setPlaybackRate,
+  setIsPip,
+  hasCustomSubtitleOverlay = false,
   vttBlobUrl,
   selectedSubIdx,
   localSubtitle,
@@ -55,36 +72,81 @@ export function usePlayerTransport({
   const [videoFit, setVideoFit] = useState<VideoFitMode>('contain');
   const [longPressBoostRate, setLongPressBoostRate] = useState<number | null>(null);
   const [nightAudioMode, setNightAudioMode] = useState<AudioEnhanceMode>('off');
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const videoFitRef = useRef<VideoFitMode>(videoFit);
   videoFitRef.current = videoFit;
   const nightAudioModeRef = useRef<AudioEnhanceMode>(nightAudioMode);
   nightAudioModeRef.current = nightAudioMode;
   const audioEnhancerRef = useRef<VideoAudioEnhancer | null>(null);
+  const docPipWindowRef = useRef<Window | null>(null);
+  const docPipPlaceholderRef = useRef<Comment | null>(null);
+
+  const restoreDocPip = useCallback(() => {
+    const viewport = viewportRef?.current;
+    const placeholder = docPipPlaceholderRef.current;
+    if (viewport && placeholder && placeholder.parentNode) {
+      placeholder.parentNode.insertBefore(viewport, placeholder);
+      placeholder.remove();
+    }
+    docPipPlaceholderRef.current = null;
+    if (docPipWindowRef.current && !docPipWindowRef.current.closed) {
+      try {
+        docPipWindowRef.current.close();
+      } catch {
+        // Ignore close race.
+      }
+    }
+    docPipWindowRef.current = null;
+    setIsPip?.(false);
+  }, [viewportRef, setIsPip]);
 
   useEffect(() => {
     return () => {
+      restoreDocPip();
       audioEnhancerRef.current?.destroy();
       audioEnhancerRef.current = null;
     };
+  }, [restoreDocPip]);
+
+  // Synchronize fullscreen state across standard Fullscreen API and iOS Safari video fullscreen.
+  useEffect(() => {
+    const syncFs = () => {
+      if (typeof document === 'undefined') return;
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      setIsFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', syncFs);
+    document.addEventListener('webkitfullscreenchange', syncFs);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFs);
+      document.removeEventListener('webkitfullscreenchange', syncFs);
+    };
   }, []);
 
-  // Keep native WebVTT tracks visible when iOS Safari enters native video fullscreen.
+  // Keep active native WebVTT track visible when iOS Safari enters native video fullscreen.
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
     const onWebkitBeginFullscreen = () => {
+      setIsFullscreen(true);
       if (video.textTracks && video.textTracks.length > 0 && vttBlobUrl) {
+        const lastIdx = video.textTracks.length - 1;
         for (let i = 0; i < video.textTracks.length; i += 1) {
           const tt = video.textTracks[i];
           if (tt) {
-            tt.mode = 'showing';
+            tt.mode = i === lastIdx ? 'showing' : 'disabled';
           }
         }
       }
     };
+    const onWebkitEndFullscreen = () => {
+      setIsFullscreen(false);
+    };
     video.addEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
+    video.addEventListener('webkitendfullscreen', onWebkitEndFullscreen);
     return () => {
       video.removeEventListener('webkitbeginfullscreen', onWebkitBeginFullscreen);
+      video.removeEventListener('webkitendfullscreen', onWebkitEndFullscreen);
     };
   }, [videoRef, vttBlobUrl]);
 
@@ -200,14 +262,102 @@ export function usePlayerTransport({
   }, [stageRef, videoRef, vttBlobUrl, selectedSubIdx, localSubtitle, onNotify]);
 
   const togglePip = useCallback(() => {
-    const video = videoRef.current;
-    if (!video || !document.pictureInPictureEnabled) return;
-    if (document.pictureInPictureElement) {
-      void document.exitPictureInPicture().catch(() => undefined);
-    } else if (typeof video.requestPictureInPicture === 'function') {
-      void video.requestPictureInPicture().catch(() => undefined);
+    const video = videoRef.current as SafariPipVideo | null;
+    if (!video) return;
+
+    // Exit active Document PiP if open.
+    if (docPipWindowRef.current && !docPipWindowRef.current.closed) {
+      restoreDocPip();
+      return;
     }
-  }, [videoRef]);
+
+    // Progressive enhancement: use Document Picture-in-Picture when custom subtitle
+    // overlays (ASS/PGS/VobSub or dual subtitles) are active so captions stay visible.
+    const docPip = (window as unknown as { documentPictureInPicture?: DocumentPipApi })
+      .documentPictureInPicture;
+    const viewport = viewportRef?.current;
+    if (hasCustomSubtitleOverlay && docPip && viewport && viewport.parentNode) {
+      void (async () => {
+        try {
+          const pipWin = await docPip.requestWindow({
+            width: Math.min(640, Math.max(360, video.videoWidth ? Math.round(video.videoWidth / 3) : 520)),
+            height: Math.min(360, Math.max(202, video.videoHeight ? Math.round(video.videoHeight / 3) : 292)),
+          });
+          // Copy stylesheets so subtitle canvas/overlay positioning remains intact in PiP.
+          for (const sheet of Array.from(document.styleSheets)) {
+            try {
+              const cssText = Array.from(sheet.cssRules)
+                .map((r) => r.cssText)
+                .join('\n');
+              const style = pipWin.document.createElement('style');
+              style.textContent = cssText;
+              pipWin.document.head.appendChild(style);
+            } catch {
+              if (sheet.href) {
+                const link = pipWin.document.createElement('link');
+                link.rel = 'stylesheet';
+                link.href = sheet.href;
+                pipWin.document.head.appendChild(link);
+              }
+            }
+          }
+          pipWin.document.body.style.margin = '0';
+          pipWin.document.body.style.background = '#000';
+          pipWin.document.body.style.overflow = 'hidden';
+          pipWin.document.body.style.width = '100vw';
+          pipWin.document.body.style.height = '100vh';
+
+          const placeholder = document.createComment('goby-doc-pip-placeholder');
+          viewport.parentNode!.insertBefore(placeholder, viewport);
+          docPipPlaceholderRef.current = placeholder;
+          docPipWindowRef.current = pipWin;
+          pipWin.document.body.appendChild(viewport);
+          setIsPip?.(true);
+
+          pipWin.addEventListener(
+            'pagehide',
+            () => {
+              restoreDocPip();
+            },
+            { once: true },
+          );
+        } catch {
+          // Fallback to standard video PiP if Document PiP is blocked.
+          if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture === 'function') {
+            void video.requestPictureInPicture().catch(() => undefined);
+          }
+        }
+      })();
+      return;
+    }
+
+    // Standard video PiP
+    if (document.pictureInPictureEnabled) {
+      if (document.pictureInPictureElement) {
+        void document.exitPictureInPicture().catch(() => undefined);
+        return;
+      }
+      if (typeof video.requestPictureInPicture === 'function') {
+        if (hasCustomSubtitleOverlay) {
+          onNotify('Standard PiP hides custom ASS/bitmap/dual subtitles in this browser.');
+        }
+        void video.requestPictureInPicture().catch(() => undefined);
+        return;
+      }
+    }
+
+    // Safari presentation mode PiP fallback
+    if (
+      typeof video.webkitSupportsPresentationMode === 'function' &&
+      video.webkitSupportsPresentationMode('picture-in-picture') &&
+      typeof video.webkitSetPresentationMode === 'function'
+    ) {
+      const nextMode =
+        video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
+      video.webkitSetPresentationMode(nextMode);
+      setIsPip?.(nextMode === 'picture-in-picture');
+    }
+  }, [videoRef, viewportRef, hasCustomSubtitleOverlay, restoreDocPip, setIsPip, onNotify]);
 
   const toggleNightAudio = useCallback(() => {
     const next: AudioEnhanceMode = nightAudioModeRef.current === 'night' ? 'off' : 'night';
@@ -252,6 +402,7 @@ export function usePlayerTransport({
     videoFit,
     nightAudioMode,
     longPressBoostRate,
+    isFullscreen,
     togglePlayPause,
     seekByMs,
     updateVolume,

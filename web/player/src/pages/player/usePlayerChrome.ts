@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { IconName } from '../../components/Icons';
 import { CHROME_AUTO_HIDE_MS, HUD_FEEDBACK_MS, type HudFeedback } from './types.ts';
 
-export function usePlayerChrome(canAutoHide: boolean) {
+export function usePlayerChrome(canAutoHide: boolean, allowManualHide = true) {
   const [chromeIdle, setChromeIdle] = useState(false);
+  const [manualHidden, setManualHidden] = useState(false);
   const [hudFeedback, setHudFeedback] = useState<HudFeedback | null>(null);
 
   const idleTimerRef = useRef<number | null>(null);
@@ -11,6 +12,9 @@ export function usePlayerChrome(canAutoHide: boolean) {
   const hudSeqRef = useRef<number>(0);
   const canAutoHideRef = useRef(canAutoHide);
   canAutoHideRef.current = canAutoHide;
+  const allowManualHideRef = useRef(allowManualHide);
+  allowManualHideRef.current = allowManualHide;
+  const isChromeHiddenRef = useRef(false);
 
   const flashHud = useCallback((label: string, icon?: IconName) => {
     hudSeqRef.current += 1;
@@ -26,6 +30,7 @@ export function usePlayerChrome(canAutoHide: boolean) {
 
   const wakeChrome = useCallback(() => {
     setChromeIdle(false);
+    setManualHidden(false);
     if (idleTimerRef.current !== null) {
       window.clearTimeout(idleTimerRef.current);
       idleTimerRef.current = null;
@@ -41,12 +46,19 @@ export function usePlayerChrome(canAutoHide: boolean) {
   }, []);
 
   const toggleChromeIdleOnTap = useCallback(() => {
-    setChromeIdle((idle) => {
-      const nextIdle = !idle;
-      if (!nextIdle && canAutoHideRef.current) {
-        if (idleTimerRef.current !== null) {
-          window.clearTimeout(idleTimerRef.current);
-        }
+    if (!allowManualHideRef.current) {
+      wakeChrome();
+      return;
+    }
+    const currentlyHidden = isChromeHiddenRef.current;
+    if (idleTimerRef.current !== null) {
+      window.clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = null;
+    }
+    if (currentlyHidden) {
+      setChromeIdle(false);
+      setManualHidden(false);
+      if (canAutoHideRef.current) {
         idleTimerRef.current = window.setTimeout(() => {
           idleTimerRef.current = null;
           if (canAutoHideRef.current) {
@@ -54,9 +66,18 @@ export function usePlayerChrome(canAutoHide: boolean) {
           }
         }, CHROME_AUTO_HIDE_MS);
       }
-      return nextIdle;
-    });
-  }, []);
+    } else {
+      // Allow hiding controls via tap even while paused so touch users can inspect a paused frame.
+      setChromeIdle(true);
+      setManualHidden(true);
+    }
+  }, [wakeChrome]);
+
+  useEffect(() => {
+    if (!allowManualHide) {
+      setManualHidden(false);
+    }
+  }, [allowManualHide]);
 
   useEffect(() => {
     if (!canAutoHide) {
@@ -97,7 +118,8 @@ export function usePlayerChrome(canAutoHide: boolean) {
     };
   }, []);
 
-  const isChromeHidden = canAutoHide && chromeIdle;
+  const isChromeHidden = (canAutoHide && chromeIdle) || (allowManualHide && manualHidden);
+  isChromeHiddenRef.current = isChromeHidden;
 
   return {
     hudFeedback,

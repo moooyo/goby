@@ -15,12 +15,14 @@ export interface UseMediaSessionOptions {
   readonly paused: boolean;
   readonly durationMs: number;
   readonly playbackRate: number;
+  readonly previousEpisode?: ItemSummary | null;
   readonly nextEpisode: ItemSummary | null;
   readonly hasOnPlayItem: boolean;
   readonly onPlay: () => void;
   readonly onPause: () => void;
   readonly onSeekByMs: (deltaMs: number) => void;
   readonly onSeekToMs: (targetMs: number) => void;
+  readonly onPreviousEpisode?: () => void;
   readonly onNextEpisode: () => void;
 }
 
@@ -43,12 +45,14 @@ export function useMediaSession({
   paused,
   durationMs,
   playbackRate,
+  previousEpisode = null,
   nextEpisode,
   hasOnPlayItem,
   onPlay,
   onPause,
   onSeekByMs,
   onSeekToMs,
+  onPreviousEpisode,
   onNextEpisode,
 }: UseMediaSessionOptions): void {
   const callbacksRef = useRef({
@@ -56,6 +60,7 @@ export function useMediaSession({
     onPause,
     onSeekByMs,
     onSeekToMs,
+    onPreviousEpisode,
     onNextEpisode,
   });
   callbacksRef.current = {
@@ -63,6 +68,7 @@ export function useMediaSession({
     onPause,
     onSeekByMs,
     onSeekToMs,
+    onPreviousEpisode,
     onNextEpisode,
   };
 
@@ -130,6 +136,7 @@ export function useMediaSession({
   }, [videoRef, latestPosMsRef, durationMs, playbackRate]);
 
   // Register action handlers & clean up on unmount.
+  const canPrev = Boolean(previousEpisode && hasOnPlayItem && onPreviousEpisode);
   const canNext = Boolean(nextEpisode && hasOnPlayItem);
   useEffect(() => {
     const ms = getNavigatorMediaSession();
@@ -161,6 +168,10 @@ export function useMediaSession({
         callbacksRef.current.onSeekToMs(Math.max(0, Math.round(details.seekTime * 1000)));
       }
     });
+    setSafe(
+      'previoustrack',
+      canPrev ? () => callbacksRef.current.onPreviousEpisode?.() : null,
+    );
     setSafe('nexttrack', canNext ? () => callbacksRef.current.onNextEpisode() : null);
 
     return () => {
@@ -169,9 +180,10 @@ export function useMediaSession({
       setSafe('seekbackward', null);
       setSafe('seekforward', null);
       setSafe('seekto', null);
+      setSafe('previoustrack', null);
       setSafe('nexttrack', null);
       ms.playbackState = 'none';
       ms.metadata = null;
     };
-  }, [canNext]);
+  }, [canPrev, canNext]);
 }

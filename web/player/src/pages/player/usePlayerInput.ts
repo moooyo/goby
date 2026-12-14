@@ -47,6 +47,7 @@ export interface UsePlayerInputOptions {
   playbackRateRef: MutableRefObject<number>;
   pipSupported: boolean;
   activeMarker: MarkerDTO | undefined;
+  upNextVisible?: boolean;
   nextEpisode: ItemSummary | null;
   hasOnPlayItem: boolean;
   handleExit: () => void;
@@ -91,6 +92,7 @@ export function usePlayerInput({
   playbackRateRef,
   pipSupported,
   activeMarker,
+  upNextVisible = false,
   nextEpisode,
   hasOnPlayItem,
   handleExit,
@@ -115,7 +117,7 @@ export function usePlayerInput({
 }: UsePlayerInputOptions) {
   const clickTimerRef = useRef<number | null>(null);
   const lastPointerTypeRef = useRef<string>('mouse');
-  const lastTapRef = useRef<{ time: number; zone: 'left' | 'center' | 'right' } | null>(null);
+  const lastTapRef = useRef<{ time: number; zone: 'left' | 'center' | 'right'; streak: number } | null>(null);
   const tapTimerRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
@@ -173,6 +175,7 @@ export function usePlayerInput({
         key: event.key,
         showShortcuts,
         showMobileSheet,
+        showEpisodes,
       });
       if (modalAction === 'close_modal') {
         event.preventDefault();
@@ -180,6 +183,8 @@ export function usePlayerInput({
           setShowShortcuts(false);
         } else if (showMobileSheet) {
           setShowMobileSheet(false);
+        } else if (showEpisodes) {
+          setShowEpisodes(false);
         }
         return;
       }
@@ -298,9 +303,23 @@ export function usePlayerInput({
             togglePip();
           }
           break;
+        case ',':
+          if (isVideoPaused()) {
+            event.preventDefault();
+            seekByMs(-42, false);
+            flashHud('Frame -1', 'restart');
+          }
+          break;
+        case '.':
+          if (isVideoPaused()) {
+            event.preventDefault();
+            seekByMs(42, false);
+            flashHud('Frame +1', 'skipForward');
+          }
+          break;
         case 's':
         case 'S':
-          if (activeMarker) {
+          if (activeMarker && !(upNextVisible && activeMarker.kind === 'credits')) {
             event.preventDefault();
             triggerSkipActiveMarker();
           }
@@ -370,6 +389,8 @@ export function usePlayerInput({
     togglePip,
     cycleVideoFit,
     activeMarker,
+    upNextVisible,
+    isVideoPaused,
     triggerSkipActiveMarker,
     nextEpisode,
     hasOnPlayItem,
@@ -445,22 +466,33 @@ export function usePlayerInput({
         const prev = lastTapRef.current;
 
         if (prev && now - prev.time <= DOUBLE_TAP_WINDOW_MS && prev.zone === zone) {
-          lastTapRef.current = null;
           if (tapTimerRef.current !== null) {
             window.clearTimeout(tapTimerRef.current);
             tapTimerRef.current = null;
           }
-          if (zone === 'left') {
-            seekByMs(-10_000, true);
-          } else if (zone === 'right') {
-            seekByMs(10_000, true);
+          if (zone === 'left' || zone === 'right') {
+            // Support cumulative multi-tap seek (-10s, -20s, -30s / +10s, +20s, +30s).
+            const nextStreak = prev.streak + 1;
+            lastTapRef.current = { time: now, zone, streak: nextStreak };
+            const deltaMs = zone === 'left' ? -10_000 : 10_000;
+            seekByMs(deltaMs, false);
+            const totalSec = nextStreak * 10;
+            flashHud(
+              zone === 'left' ? `-${totalSec}s` : `+${totalSec}s`,
+              zone === 'left' ? 'restart' : 'skipForward',
+            );
+            tapTimerRef.current = window.setTimeout(() => {
+              tapTimerRef.current = null;
+              lastTapRef.current = null;
+            }, DOUBLE_TAP_WINDOW_MS + 120);
           } else {
+            lastTapRef.current = null;
             togglePlayPause(true);
           }
           return;
         }
 
-        lastTapRef.current = { time: now, zone };
+        lastTapRef.current = { time: now, zone, streak: 0 };
         if (tapTimerRef.current !== null) {
           window.clearTimeout(tapTimerRef.current);
         }
@@ -491,7 +523,7 @@ export function usePlayerInput({
         togglePlayPause(true);
       }, DOUBLE_CLICK_DELAY_MS);
     },
-    [seekByMs, togglePlayPause, toggleFullscreen, wakeChrome, toggleChromeIdleOnTap],
+    [seekByMs, flashHud, togglePlayPause, toggleFullscreen, wakeChrome, toggleChromeIdleOnTap],
   );
 
   return {

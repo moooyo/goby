@@ -1,6 +1,6 @@
 // Overlay Canvas renderer for DVD VobSub (GVOB) bitmap subtitles.
 
-import { computeVideoContentRect } from '../pgs/renderer.ts';
+import { computeVideoContentRect, type SubtitleVideoFitMode } from '../pgs/renderer.ts';
 import {
   decodeVobSubCueRgba,
   findVobSubCueIndexAtTime,
@@ -25,6 +25,7 @@ export interface VobSubCanvasRendererOptions {
   readonly canvas: HTMLCanvasElement;
   readonly url: string;
   readonly timeOffsetMs?: number;
+  readonly videoFit?: SubtitleVideoFitMode;
 }
 
 export class VobSubCanvasRenderer {
@@ -34,6 +35,7 @@ export class VobSubCanvasRenderer {
   private readonly abortController = new AbortController();
 
   private timeOffsetMs = 0;
+  private videoFit: SubtitleVideoFitMode = 'contain';
   private ctx: CanvasRenderingContext2D | null = null;
   private offscreenCanvas: HTMLCanvasElement | null = null;
   private offscreenCtx: CanvasRenderingContext2D | null = null;
@@ -67,7 +69,14 @@ export class VobSubCanvasRenderer {
     this.canvas = options.canvas;
     this.url = options.url;
     this.timeOffsetMs = Number.isFinite(options.timeOffsetMs) ? Math.round(options.timeOffsetMs!) : 0;
+    this.videoFit = options.videoFit ?? 'contain';
     this.canvas.style.pointerEvents = 'none';
+  }
+
+  setVideoFit(fit: SubtitleVideoFitMode): void {
+    if (this.videoFit === fit) return;
+    this.videoFit = fit;
+    this.render(true);
   }
 
   /**
@@ -319,8 +328,8 @@ export class VobSubCanvasRenderer {
       mediaTimeSec !== undefined && Number.isFinite(mediaTimeSec)
         ? mediaTimeSec
         : this.video.currentTime;
-    const effectiveSec = Math.max(0, currentSec - this.timeOffsetMs / 1000);
-    const cueIdx = findVobSubCueIndexAtTime(this.track, effectiveSec);
+    const effectiveSec = currentSec - this.timeOffsetMs / 1000;
+    const cueIdx = effectiveSec < 0 ? -1 : findVobSubCueIndexAtTime(this.track, effectiveSec);
     const cue: VobSubCue | null = cueIdx >= 0 ? this.track.cues[cueIdx]! : null;
 
     const videoW = this.video.videoWidth || 0;
@@ -358,6 +367,7 @@ export class VobSubCanvasRenderer {
       intrinsicHeight: intrinsicH,
       offsetX: this.cachedOffsetX,
       offsetY: this.cachedOffsetY,
+      videoFit: this.videoFit,
     });
 
     const layoutUnchanged =

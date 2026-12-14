@@ -274,8 +274,18 @@ p {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .skeleton-block {
+  .skeleton-block,
+  .spinner,
+  .player-hud-feedback {
     animation: none;
+  }
+
+  .player-topbar,
+  .player-controls,
+  .skip-marker-btn,
+  .up-next-card,
+  .player-hud-feedback {
+    transition: none;
   }
 }
 
@@ -1343,7 +1353,15 @@ p {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
-  animation: hudPop 0.85s ease forwards;
+  opacity: 1;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.player-hud-feedback.is-hidden {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate(-50%, -50%) scale(0.95);
 }
 
 @keyframes hudPop {
@@ -1702,6 +1720,56 @@ p {
   flex: 1;
   display: flex;
   align-items: center;
+  touch-action: none;
+}
+
+.player-scrubber__buffered {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: 50%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  transform: translateY(-50%);
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.player-scrubber__buffered-fill {
+  height: 100%;
+  background: rgba(255, 255, 255, 0.34);
+  transition: width 0.25s linear;
+}
+
+.player-scrubber__hover-line {
+  position: absolute;
+  top: 50%;
+  width: 2px;
+  height: 14px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.85);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.player-time--toggle {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  text-align: right;
+}
+
+.player-time--toggle:hover {
+  color: var(--ink);
+}
+
+.skip-marker-btn--undo {
+  background: rgba(20, 22, 28, 0.9);
+  border-color: rgba(255, 255, 255, 0.28);
 }
 
 .player-scrubber__track input[type='range'] {
@@ -1846,13 +1914,13 @@ p {
   color: var(--ink);
 }
 
-@media (max-width: 767px) {
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   .player-topbar {
     padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 22px max(12px, env(safe-area-inset-left));
     gap: 8px;
   }
 
-  .player-title .tier-pill {
+  .player-title .tier-pill:not(.tier-pill--interactive) {
     display: none;
   }
 
@@ -1893,16 +1961,16 @@ p {
   }
 
   .skip-marker-btn {
-    right: 12px;
-    bottom: 116px;
+    right: max(12px, env(safe-area-inset-right));
+    bottom: calc(116px + env(safe-area-inset-bottom));
     padding: 8px 14px;
     font-size: 13px;
   }
 
   .up-next-card {
-    right: 12px;
-    bottom: 116px;
-    width: calc(100% - 24px);
+    right: max(12px, env(safe-area-inset-right));
+    bottom: calc(116px + env(safe-area-inset-bottom));
+    width: calc(100% - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
   }
 }
 
@@ -2796,10 +2864,10 @@ button.user-pill.is-active {
 
 .player-stats-card {
   position: absolute;
-  top: 72px;
-  left: 20px;
+  top: calc(72px + env(safe-area-inset-top));
+  left: max(20px, env(safe-area-inset-left));
   z-index: 24;
-  width: min(360px, calc(100vw - 40px));
+  width: min(360px, calc(100vw - 40px - env(safe-area-inset-left) - env(safe-area-inset-right)));
   padding: 12px 14px;
   border-radius: 10px;
   background: rgba(12, 14, 18, 0.84);
@@ -2873,7 +2941,7 @@ button.user-pill.is-active {
 
 .player-speed-boost-pill {
   position: absolute;
-  top: 76px;
+  top: calc(76px + env(safe-area-inset-top));
   left: 50%;
   transform: translateX(-50%);
   z-index: 25;
@@ -2934,6 +3002,9 @@ button.user-pill.is-active {
 .player-episode-drawer {
   width: min(360px, 88vw);
   height: 100%;
+  padding-top: env(safe-area-inset-top);
+  padding-right: env(safe-area-inset-right);
+  padding-bottom: env(safe-area-inset-bottom);
   display: flex;
   flex-direction: column;
   background: rgba(14, 16, 22, 0.94);
@@ -3065,7 +3136,7 @@ button.user-pill.is-active {
 /* Dual secondary subtitle overlay (top-safe non-overlapping caption band) */
 .player-secondary-sub {
   position: absolute;
-  top: 72px;
+  top: calc(72px + env(safe-area-inset-top));
   left: 50%;
   transform: translateX(-50%);
   z-index: 16;
