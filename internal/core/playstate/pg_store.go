@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/moooyo/goby/internal/platform/bus"
@@ -20,6 +21,8 @@ const (
 	defaultTelemetryQueueSize     = 4096
 	defaultTelemetryFlushInterval = 500 * time.Millisecond
 	defaultTelemetryBatchSize     = 256
+	pgProgressFlushChunkSize      = 1024
+	pgDeadlockMaxRetries          = 2
 )
 
 // TxEventPublisher is an optional interface implemented by *bus.PGBus for
@@ -86,71 +89,6 @@ const (
 				ELSE GREATEST(COALESCE(user_item_state.favorite_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.favorite_updated_at)
 			END,
 			updated_at = now()`
-
-	pgUpsertProgressBatchSQL = `
-		INSERT INTO user_item_state (
-			user_id, item_id, position_ms, last_played_at, position_updated_at,
-			resume_owner_playback_id, resume_owner_version, updated_at
-		)
-		SELECT
-			u.user_id, u.item_id, u.pos, u.lp, u.lp,
-			NULLIF(u.playback_id, 0), u.owner_version, now()
-		FROM unnest(
-			$1::bigint[], $2::bigint[], $3::bigint[], $4::timestamptz[],
-			$5::bigint[], $6::bigint[]
-		) AS u(user_id, item_id, pos, lp, playback_id, owner_version)
-		JOIN catalog_items ci ON ci.id = u.item_id
-		WHERE (
-			u.playback_id = 0
-			-- Lock in the same order as stop: lease first, then user_item_state.
-			-- A receipt-only check could see a snapshot taken before a concurrent stop.
-			OR (EXISTS (
-				SELECT 1 FROM playback_active_leases pal
-				WHERE pal.playback_id = u.playback_id AND pal.user_id = u.user_id AND pal.item_id = u.item_id
-				AND pal.owner_version = u.owner_version FOR KEY SHARE
-			) AND NOT EXISTS (
-				SELECT 1
-				FROM playback_terminal_receipts ptr
-				WHERE ptr.playback_id = u.playback_id
-			))
-		)
-		ON CONFLICT (user_id, item_id) DO UPDATE SET
-			position_ms = EXCLUDED.position_ms,
-			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
-			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
-			resume_owner_playback_id = COALESCE(EXCLUDED.resume_owner_playback_id, user_item_state.resume_owner_playback_id),
-			resume_owner_version = GREATEST(user_item_state.resume_owner_version, EXCLUDED.resume_owner_version),
-			updated_at = now()
-		WHERE (
-			(
-				EXCLUDED.resume_owner_version > 0
-				AND EXCLUDED.resume_owner_version > user_item_state.resume_owner_version
-				AND (
-					user_item_state.resume_owner_playback_id IS NOT NULL
-					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
-					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at
-				)
-			)
-			OR (
-				EXCLUDED.resume_owner_version > 0
-				AND EXCLUDED.resume_owner_version = user_item_state.resume_owner_version
-				AND (
-					user_item_state.resume_owner_playback_id IS NULL
-					OR user_item_state.resume_owner_playback_id = EXCLUDED.resume_owner_playback_id
-				)
-				AND (
-					COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
-					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at
-				)
-			)
-			OR (
-				EXCLUDED.resume_owner_version = 0
-				AND (
-					COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
-					OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at
-				)
-			)
-		)`
 
 	pgSetFavoriteStateSQL = `
 		INSERT INTO user_item_state (user_id, item_id, favorite, favorite_updated_at, updated_at)
@@ -858,6 +796,140 @@ const (
 		RETURNING committed_at`
 )
 
+// Both progress writes must enforce the same owner and manual-update fence.
+// Only the static SQL aliases differ; no runtime values are interpolated.
+const pgProgressGuardSQL = `(
+	(
+		EXCLUDED.resume_owner_version > 0
+		AND EXCLUDED.resume_owner_version = user_item_state.resume_owner_version
+		AND (user_item_state.resume_owner_playback_id IS NULL
+			OR user_item_state.resume_owner_playback_id = EXCLUDED.resume_owner_playback_id)
+		AND (COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+			OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at)
+	)
+	OR (
+		EXCLUDED.resume_owner_version > 0
+		AND EXCLUDED.resume_owner_version > user_item_state.resume_owner_version
+		AND (user_item_state.resume_owner_playback_id IS NOT NULL
+			OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+			OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at)
+	)
+	OR (
+		EXCLUDED.resume_owner_version = 0
+		AND (COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) IS NULL
+			OR COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at) < EXCLUDED.position_updated_at)
+	)
+)`
+
+var (
+	pgUpsertProgressBatchSQL = `
+		INSERT INTO user_item_state (
+			user_id, item_id, position_ms, last_played_at, position_updated_at,
+			resume_owner_playback_id, resume_owner_version, updated_at
+		)
+		SELECT
+			u.user_id, u.item_id, u.pos, u.lp, u.lp,
+			NULLIF(u.playback_id, 0), u.owner_version, now()
+		FROM unnest(
+			$1::bigint[], $2::bigint[], $3::bigint[], $4::timestamptz[],
+			$5::bigint[], $6::bigint[]
+		) AS u(user_id, item_id, pos, lp, playback_id, owner_version)
+		JOIN catalog_items ci ON ci.id = u.item_id
+		WHERE (
+			u.playback_id = 0
+			-- Lock in the same order as stop: lease first, then user_item_state.
+			-- A receipt-only check could see a snapshot taken before a concurrent stop.
+			OR (EXISTS (
+				SELECT 1 FROM playback_active_leases pal
+				WHERE pal.playback_id = u.playback_id AND pal.user_id = u.user_id AND pal.item_id = u.item_id
+				AND pal.owner_version = u.owner_version FOR KEY SHARE
+			) AND NOT EXISTS (
+				SELECT 1
+				FROM playback_terminal_receipts ptr
+				WHERE ptr.playback_id = u.playback_id
+			))
+		)
+		ON CONFLICT (user_id, item_id) DO UPDATE SET
+			position_ms = EXCLUDED.position_ms,
+			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
+			position_updated_at = GREATEST(COALESCE(user_item_state.position_updated_at, user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.position_updated_at),
+			resume_owner_playback_id = COALESCE(EXCLUDED.resume_owner_playback_id, user_item_state.resume_owner_playback_id),
+			resume_owner_version = GREATEST(user_item_state.resume_owner_version, EXCLUDED.resume_owner_version),
+			updated_at = now()
+		WHERE ` + pgProgressGuardSQL
+
+	// pgFlushCombinedHeartbeatsSQL renews dirty leases and updates existing
+	// user_item_state rows in one statement, preserving lease-before-item lock
+	// order while avoiding separate FOR KEY SHARE and ON CONFLICT lock WAL.
+	// Any playback_id whose progress row was not updated (e.g. first insert,
+	// no-op lease renewal, or concurrent stop) is returned for fallback handling
+	// via pgUpsertProgressBatchSQL so no valid progress update is ever dropped.
+	pgFlushCombinedHeartbeatsSQL = `
+		WITH renewed AS (
+			UPDATE playback_active_leases pal
+			SET expires_at      = GREATEST(pal.expires_at, COALESCE(u.expires_at, pal.expires_at)),
+				state           = CASE WHEN ` + pgLeaseStateAdvancesSQL + ` THEN u.state ELSE pal.state END,
+				last_event_seq  = GREATEST(pal.last_event_seq, u.last_event_seq),
+				intent_revision = GREATEST(pal.intent_revision, u.intent_revision),
+				plan_revision   = GREATEST(pal.plan_revision, u.plan_revision),
+				updated_at      = now()
+			FROM unnest(
+				$1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::timestamptz[],
+				$7::text[], $8::bigint[], $9::bigint[], $10::bigint[], $11::timestamptz[]
+			) AS u(
+				playback_id, user_id, item_id, owner_version, pos, lp,
+				state, last_event_seq, intent_revision, plan_revision, expires_at
+			)
+			WHERE pal.playback_id = u.playback_id
+			  AND (u.expires_at > pal.expires_at
+				OR u.last_event_seq > pal.last_event_seq
+				OR u.intent_revision > pal.intent_revision
+				OR u.plan_revision > pal.plan_revision
+				OR ` + pgLeaseStateAdvancesSQL + `)
+			RETURNING
+				pal.playback_id,
+				pal.user_id,
+				pal.item_id,
+				pal.owner_version,
+				u.pos,
+				u.lp,
+				(pal.user_id = u.user_id AND pal.item_id = u.item_id AND pal.owner_version = u.owner_version) AS owner_ok
+		),
+		updated AS (
+			UPDATE user_item_state uis
+			SET position_ms              = r.pos,
+				last_played_at           = GREATEST(COALESCE(uis.last_played_at, '-infinity'::timestamptz), r.lp),
+				position_updated_at      = GREATEST(COALESCE(uis.position_updated_at, uis.last_played_at, '-infinity'::timestamptz), r.lp),
+				resume_owner_playback_id = r.playback_id,
+				resume_owner_version     = GREATEST(uis.resume_owner_version, r.owner_version),
+				updated_at               = now()
+			FROM renewed r
+			WHERE r.owner_ok
+			  AND NOT EXISTS (
+				SELECT 1
+				FROM playback_terminal_receipts ptr
+				WHERE ptr.playback_id = r.playback_id
+			  )
+			  AND uis.user_id = r.user_id
+			  AND uis.item_id = r.item_id
+			  AND ` + strings.NewReplacer(
+		"user_item_state.", "uis.",
+		"EXCLUDED.resume_owner_playback_id", "r.playback_id",
+		"EXCLUDED.resume_owner_version", "r.owner_version",
+		"EXCLUDED.position_updated_at", "r.lp",
+	).Replace(pgProgressGuardSQL) + `
+			RETURNING r.playback_id
+		)
+		SELECT u.playback_id
+		FROM unnest($1::bigint[]) AS u(playback_id)
+		WHERE (SELECT count(*) FROM updated) < $12::bigint
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM updated upd
+			WHERE upd.playback_id = u.playback_id
+		  )`
+)
+
 // PGStore persists playstate batches using bulk UNNEST into user_item_state.
 type PGStore struct {
 	pool *pgxpool.Pool
@@ -1043,57 +1115,271 @@ func (p *PGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
 	return tx.Commit(ctx)
 }
 
-// UpsertProgressBatch persists coalesced playback position deltas in canonical
-// (user_id ASC, item_id ASC) lock order across 500-row UNNEST chunks to prevent
-// PostgreSQL 40P01 deadlocks and oversized statements. Unknown item_ids are
-// silently skipped via INNER JOIN catalog_items.
-func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelta) error {
-	if len(deltas) == 0 {
-		return nil
+func timestamptzFromUnixMilli(ms int64) pgtype.Timestamptz {
+	if ms <= 0 {
+		return pgtype.Timestamptz{}
 	}
-	ordered := slices.Clone(deltas)
-	slices.SortFunc(ordered, func(a, b ProgressDelta) int {
-		if a.UserID != b.UserID {
-			if a.UserID < b.UserID {
-				return -1
-			}
-			return 1
+	return pgtype.Timestamptz{
+		Time:  time.UnixMilli(ms).UTC(),
+		Valid: true,
+	}
+}
+
+func timestamptzFromTime(t time.Time) pgtype.Timestamptz {
+	if t.IsZero() {
+		return pgtype.Timestamptz{}
+	}
+	return pgtype.Timestamptz{
+		Time:  t.UTC(),
+		Valid: true,
+	}
+}
+
+func isPGDeadlock(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "40P01"
+}
+
+func compareProgressByUserItem(a, b ProgressDelta) int {
+	if a.UserID != b.UserID {
+		if a.UserID < b.UserID {
+			return -1
 		}
+		return 1
+	}
+	if a.ItemID != b.ItemID {
 		if a.ItemID < b.ItemID {
 			return -1
 		}
-		if a.ItemID > b.ItemID {
-			return 1
-		}
-		return 0
-	})
+		return 1
+	}
+	if a.PlaybackID < b.PlaybackID {
+		return -1
+	}
+	if a.PlaybackID > b.PlaybackID {
+		return 1
+	}
+	return 0
+}
 
-	const chunkSize = 500
-	for start := 0; start < len(ordered); start += chunkSize {
-		end := min(start+chunkSize, len(ordered))
+func isOrderedProgressByUserItem(items []ProgressDelta) bool {
+	for i := 1; i < len(items); i++ {
+		if compareProgressByUserItem(items[i-1], items[i]) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// FlushHeartbeats persists coalesced progress deltas and dirty playback lease
+// renewals together. Matched v6 heartbeats run in one combined statement per
+// chunk without intermediate sorting or struct cloning; any progress row not
+// updated by the fast path (first insert, no-op lease renewal, or unmatched row)
+// falls back to UpsertProgressBatch so progress and leases are never dropped.
+func (p *PGStore) FlushHeartbeats(ctx context.Context, deltas []ProgressDelta, leases []LeaseHeartbeatUpdate) (progressErr, leaseErr error) {
+	if p == nil || p.pool == nil || (len(deltas) == 0 && len(leases) == 0) {
+		return nil, nil
+	}
+	if len(deltas) == 0 {
+		return nil, p.RenewPlaybackLeases(ctx, leases)
+	}
+	if len(leases) == 0 {
+		return p.UpsertProgressBatch(ctx, deltas), nil
+	}
+
+	leaseIdx := make(map[int64]int, len(leases))
+	for i, l := range leases {
+		if _, dup := leaseIdx[l.PlaybackID]; dup {
+			leaseIdx[l.PlaybackID] = -1
+			continue
+		}
+		leaseIdx[l.PlaybackID] = i
+	}
+	usedLease := make([]bool, len(leases))
+	matchedLeases := 0
+
+	chunkCap := min(len(deltas), len(leases), pgProgressFlushChunkSize)
+	playbackIDs := make([]int64, 0, chunkCap)
+	userIDs := make([]int64, 0, chunkCap)
+	itemIDs := make([]int64, 0, chunkCap)
+	ownerVersions := make([]int64, 0, chunkCap)
+	posMS := make([]int64, 0, chunkCap)
+	lastPlayed := make(pgtype.FlatArray[pgtype.Timestamptz], 0, chunkCap)
+	states := make([]string, 0, chunkCap)
+	seqs := make([]int64, 0, chunkCap)
+	intents := make([]int64, 0, chunkCap)
+	plans := make([]int64, 0, chunkCap)
+	exps := make(pgtype.FlatArray[pgtype.Timestamptz], 0, chunkCap)
+	chunkDeltaIdx := make([]int, 0, chunkCap)
+
+	var fallbackProgress []ProgressDelta
+	var missedIDs []int64
+
+	flushChunk := func() error {
+		n := len(playbackIDs)
+		if n == 0 {
+			return nil
+		}
+		var err error
+		for attempt := 0; attempt <= pgDeadlockMaxRetries; attempt++ {
+			missedIDs = missedIDs[:0]
+			var rows pgx.Rows
+			rows, err = p.pool.Query(ctx, pgFlushCombinedHeartbeatsSQL,
+				playbackIDs, userIDs, itemIDs, ownerVersions, posMS, lastPlayed,
+				states, seqs, intents, plans, exps, int64(n),
+			)
+			if err == nil {
+				for rows.Next() {
+					var pid int64
+					if scanErr := rows.Scan(&pid); scanErr != nil {
+						err = scanErr
+						break
+					}
+					missedIDs = append(missedIDs, pid)
+				}
+				if err == nil {
+					err = rows.Err()
+				}
+				rows.Close()
+			}
+			if err == nil || !isPGDeadlock(err) || attempt == pgDeadlockMaxRetries || ctx.Err() != nil {
+				break
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if len(missedIDs) > 0 {
+			if len(missedIDs) == n {
+				for _, di := range chunkDeltaIdx {
+					fallbackProgress = append(fallbackProgress, deltas[di])
+				}
+			} else {
+				byPID := make(map[int64]int, n)
+				for k, pid := range playbackIDs {
+					byPID[pid] = chunkDeltaIdx[k]
+				}
+				for _, pid := range missedIDs {
+					if di, ok := byPID[pid]; ok {
+						fallbackProgress = append(fallbackProgress, deltas[di])
+					}
+				}
+			}
+		}
+		playbackIDs = playbackIDs[:0]
+		userIDs = userIDs[:0]
+		itemIDs = itemIDs[:0]
+		ownerVersions = ownerVersions[:0]
+		posMS = posMS[:0]
+		lastPlayed = lastPlayed[:0]
+		states = states[:0]
+		seqs = seqs[:0]
+		intents = intents[:0]
+		plans = plans[:0]
+		exps = exps[:0]
+		chunkDeltaIdx = chunkDeltaIdx[:0]
+		return nil
+	}
+
+	for di, d := range deltas {
+		if d.PlaybackID > 0 {
+			if li, ok := leaseIdx[d.PlaybackID]; ok && li >= 0 && !usedLease[li] {
+				usedLease[li] = true
+				matchedLeases++
+				l := leases[li]
+				playbackIDs = append(playbackIDs, l.PlaybackID)
+				userIDs = append(userIDs, d.UserID)
+				itemIDs = append(itemIDs, d.ItemID)
+				ownerVersions = append(ownerVersions, max(d.OwnerVersion, 0))
+				posMS = append(posMS, max(d.PositionMS, 0))
+				lastPlayed = append(lastPlayed, timestamptzFromUnixMilli(d.LastPlayedUnix))
+				states = append(states, string(l.State))
+				seqs = append(seqs, max(l.EventSeq, 0))
+				intents = append(intents, max(l.IntentRevision, 0))
+				plans = append(plans, max(l.PlanRevision, 0))
+				exps = append(exps, timestamptzFromTime(l.ExpiresAt))
+				chunkDeltaIdx = append(chunkDeltaIdx, di)
+				if len(playbackIDs) == pgProgressFlushChunkSize {
+					if err := flushChunk(); err != nil {
+						return err, err
+					}
+				}
+				continue
+			}
+		}
+		fallbackProgress = append(fallbackProgress, d)
+	}
+	if err := flushChunk(); err != nil {
+		return err, err
+	}
+
+	if matchedLeases < len(leases) {
+		leaseOnly := make([]LeaseHeartbeatUpdate, 0, len(leases)-matchedLeases)
+		for i, l := range leases {
+			if !usedLease[i] {
+				leaseOnly = append(leaseOnly, l)
+			}
+		}
+		leaseErr = p.RenewPlaybackLeases(ctx, leaseOnly)
+	}
+	if len(fallbackProgress) > 0 {
+		progressErr = p.UpsertProgressBatch(ctx, fallbackProgress)
+	}
+	return progressErr, leaseErr
+}
+
+// UpsertProgressBatch persists coalesced playback position deltas in canonical
+// (user_id ASC, item_id ASC) lock order across bounded UNNEST chunks to prevent
+// PostgreSQL 40P01 deadlocks and oversized statements. Unknown item_ids are
+// silently skipped via INNER JOIN catalog_items.
+func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelta) error {
+	if p == nil || p.pool == nil || len(deltas) == 0 {
+		return nil
+	}
+	ordered := deltas
+	if !isOrderedProgressByUserItem(ordered) {
+		ordered = slices.Clone(deltas)
+		slices.SortFunc(ordered, compareProgressByUserItem)
+	}
+
+	for start := 0; start < len(ordered); {
+		limit := min(start+pgProgressFlushChunkSize, len(ordered))
+		end := start + 1
+		for end < limit {
+			if ordered[end].UserID == ordered[end-1].UserID && ordered[end].ItemID == ordered[end-1].ItemID {
+				break
+			}
+			end++
+		}
 		chunk := ordered[start:end]
-		userIDs := make([]int64, len(chunk))
-		itemIDs := make([]int64, len(chunk))
-		posMS := make([]int64, len(chunk))
-		lastPlayed := make([]*time.Time, len(chunk))
-		playbackIDs := make([]int64, len(chunk))
-		ownerVersions := make([]int64, len(chunk))
+		n := len(chunk)
+		userIDs := make([]int64, n)
+		itemIDs := make([]int64, n)
+		posMS := make([]int64, n)
+		lastPlayed := make(pgtype.FlatArray[pgtype.Timestamptz], n)
+		playbackIDs := make([]int64, n)
+		ownerVersions := make([]int64, n)
 		for i, d := range chunk {
 			userIDs[i] = d.UserID
 			itemIDs[i] = d.ItemID
 			posMS[i] = max(d.PositionMS, 0)
-			if d.LastPlayedUnix > 0 {
-				ts := time.UnixMilli(d.LastPlayedUnix).UTC()
-				lastPlayed[i] = &ts
-			}
+			lastPlayed[i] = timestamptzFromUnixMilli(d.LastPlayedUnix)
 			playbackIDs[i] = max(d.PlaybackID, 0)
 			ownerVersions[i] = max(d.OwnerVersion, 0)
 		}
-		if _, err := p.pool.Exec(ctx, pgUpsertProgressBatchSQL,
-			userIDs, itemIDs, posMS, lastPlayed, playbackIDs, ownerVersions,
-		); err != nil {
+		var err error
+		for attempt := 0; attempt <= pgDeadlockMaxRetries; attempt++ {
+			_, err = p.pool.Exec(ctx, pgUpsertProgressBatchSQL,
+				userIDs, itemIDs, posMS, lastPlayed, playbackIDs, ownerVersions,
+			)
+			if err == nil || !isPGDeadlock(err) || attempt == pgDeadlockMaxRetries || ctx.Err() != nil {
+				break
+			}
+		}
+		if err != nil {
 			return err
 		}
+		start = end
 	}
 	return nil
 }
@@ -1888,28 +2174,41 @@ func (p *PGStore) ConfirmPlaybackPresented(ctx context.Context, playbackID, auth
 }
 
 // RenewPlaybackLeases extends expires_at and syncs monotonic lease state/revisions
-// for active playback instances in one bulk UNNEST UPDATE (invoked during Flush).
+// for active playback instances in bulk UNNEST UPDATE chunks (invoked during Flush).
 func (p *PGStore) RenewPlaybackLeases(ctx context.Context, updates []LeaseHeartbeatUpdate) error {
 	if p == nil || p.pool == nil || len(updates) == 0 {
 		return nil
 	}
-	n := len(updates)
-	ids := make([]int64, n)
-	states := make([]string, n)
-	seqs := make([]int64, n)
-	intents := make([]int64, n)
-	plans := make([]int64, n)
-	exps := make([]*time.Time, n)
-	for i, u := range updates {
-		ids[i] = u.PlaybackID
-		states[i] = string(u.State)
-		seqs[i] = max(u.EventSeq, 0)
-		intents[i] = max(u.IntentRevision, 0)
-		plans[i] = max(u.PlanRevision, 0)
-		exps[i] = nullableUTC(u.ExpiresAt)
+	for start := 0; start < len(updates); start += pgProgressFlushChunkSize {
+		end := min(start+pgProgressFlushChunkSize, len(updates))
+		chunk := updates[start:end]
+		n := len(chunk)
+		ids := make([]int64, n)
+		states := make([]string, n)
+		seqs := make([]int64, n)
+		intents := make([]int64, n)
+		plans := make([]int64, n)
+		exps := make(pgtype.FlatArray[pgtype.Timestamptz], n)
+		for i, u := range chunk {
+			ids[i] = u.PlaybackID
+			states[i] = string(u.State)
+			seqs[i] = max(u.EventSeq, 0)
+			intents[i] = max(u.IntentRevision, 0)
+			plans[i] = max(u.PlanRevision, 0)
+			exps[i] = timestamptzFromTime(u.ExpiresAt)
+		}
+		var err error
+		for attempt := 0; attempt <= pgDeadlockMaxRetries; attempt++ {
+			_, err = p.pool.Exec(ctx, pgRenewActiveLeasesSQL, ids, states, seqs, intents, plans, exps)
+			if err == nil || !isPGDeadlock(err) || attempt == pgDeadlockMaxRetries || ctx.Err() != nil {
+				break
+			}
+		}
+		if err != nil {
+			return err
+		}
 	}
-	_, err := p.pool.Exec(ctx, pgRenewActiveLeasesSQL, ids, states, seqs, intents, plans, exps)
-	return err
+	return nil
 }
 
 // ReleasePlaybackLease idempotently deletes an active playback lease without

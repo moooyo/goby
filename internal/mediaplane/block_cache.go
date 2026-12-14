@@ -60,10 +60,11 @@ type BlockReadAheadCache struct {
 	blockSize int64
 	maxBytes  int64
 
-	mu        sync.Mutex
-	usedBytes int64
-	items     map[blockCacheKey]*list.Element
-	lru       *list.List
+	mu               sync.Mutex
+	usedBytes        int64
+	items            map[blockCacheKey]*list.Element
+	lru              *list.List
+	prefetchInFlight map[blockCacheKey]struct{}
 
 	flights     *singleflight.Group[blockCacheKey, []byte]
 	prefetchSem chan struct{}
@@ -97,14 +98,15 @@ func NewBlockReadAheadCache(blockSize, maxBytes int64) *BlockReadAheadCache {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &BlockReadAheadCache{
-		blockSize:   blockSize,
-		maxBytes:    maxBytes,
-		items:       make(map[blockCacheKey]*list.Element),
-		lru:         list.New(),
-		flights:     singleflight.New[blockCacheKey, []byte](defaultBlockLoadTimeout),
-		prefetchSem: make(chan struct{}, defaultBlockPrefetchWorkers),
-		ctx:         ctx,
-		cancel:      cancel,
+		blockSize:        blockSize,
+		maxBytes:         maxBytes,
+		items:            make(map[blockCacheKey]*list.Element),
+		lru:              list.New(),
+		prefetchInFlight: make(map[blockCacheKey]struct{}, defaultBlockPrefetchWorkers),
+		flights:          singleflight.New[blockCacheKey, []byte](defaultBlockLoadTimeout),
+		prefetchSem:      make(chan struct{}, defaultBlockPrefetchWorkers),
+		ctx:              ctx,
+		cancel:           cancel,
 	}
 }
 
@@ -149,7 +151,8 @@ func (c *BlockReadAheadCache) Close() error {
 		c.wg.Wait()
 		c.mu.Lock()
 		c.usedBytes = 0
-		clear(c.items)
+		c.items = make(map[blockCacheKey]*list.Element)
+		c.prefetchInFlight = make(map[blockCacheKey]struct{}, defaultBlockPrefetchWorkers)
 		c.lru.Init()
 		c.mu.Unlock()
 	})
@@ -237,6 +240,13 @@ func (c *BlockReadAheadCache) getOrLoadBlock(
 		n, readErr := io.ReadFull(rc, buf)
 		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
 			return nil, readErr
+		}
+		if n > 0 && n < len(buf) {
+			// Trim short tail reads (e.g. unknown fileSize) so small blocks do not
+			// pin full-block backing arrays in LRU memory.
+			trimmed := make([]byte, n)
+			copy(trimmed, buf[:n])
+			return trimmed, nil
 		}
 		return buf[:n], nil
 	})
@@ -372,8 +382,13 @@ func (c *BlockReadAheadCache) PrefetchRange(
 			c.mu.Unlock()
 			continue
 		}
+		if _, dup := c.prefetchInFlight[key]; dup {
+			c.mu.Unlock()
+			continue
+		}
 		select {
 		case c.prefetchSem <- struct{}{}:
+			c.prefetchInFlight[key] = struct{}{}
 			c.wg.Add(1)
 			c.mu.Unlock()
 		default:
@@ -383,7 +398,12 @@ func (c *BlockReadAheadCache) PrefetchRange(
 		c.prefetches.Add(1)
 		go func(k blockCacheKey) {
 			defer c.wg.Done()
-			defer func() { <-c.prefetchSem }()
+			defer func() {
+				c.mu.Lock()
+				delete(c.prefetchInFlight, k)
+				c.mu.Unlock()
+				<-c.prefetchSem
+			}()
 			pCtx, cancel := context.WithTimeout(c.ctx, defaultBlockLoadTimeout)
 			defer cancel()
 			_, _ = c.getOrLoadBlock(pCtx, k, backend, relPath, size)
@@ -403,9 +423,9 @@ type BlockCachedReaderAt struct {
 	size                int64
 	useLazyOpenReaderAt bool
 
-	mu             sync.Mutex
-	lazyRA         storage.ReaderAtCloser
-	prefetchCancel []context.CancelFunc
+	mu     sync.Mutex
+	closed bool
+	lazyRA storage.ReaderAtCloser
 }
 
 var (
@@ -416,6 +436,10 @@ var (
 
 func (r *BlockCachedReaderAt) ensureLazyReaderAt(ctx context.Context) (storage.ReaderAtCloser, error) {
 	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, errors.New("mediaplane: reader closed")
+	}
 	if r.lazyRA != nil {
 		ra := r.lazyRA
 		r.mu.Unlock()
@@ -428,6 +452,11 @@ func (r *BlockCachedReaderAt) ensureLazyReaderAt(ctx context.Context) (storage.R
 		return nil, mapStorageError(err)
 	}
 	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		_ = ra.Close()
+		return nil, errors.New("mediaplane: reader closed")
+	}
 	if r.lazyRA != nil {
 		existing := r.lazyRA
 		r.mu.Unlock()
@@ -455,6 +484,11 @@ func (r *BlockCachedReaderAt) loadBlock(key blockCacheKey) ([]byte, error) {
 		n, readErr := ra.ReadAt(buf, blkStart)
 		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
 			return nil, readErr
+		}
+		if n > 0 && n < len(buf) {
+			trimmed := make([]byte, n)
+			copy(trimmed, buf[:n])
+			return trimmed, nil
 		}
 		return buf[:n], nil
 	})
@@ -573,14 +607,10 @@ func (r *BlockCachedReaderAt) Close() error {
 		return nil
 	}
 	r.mu.Lock()
+	r.closed = true
 	ra := r.lazyRA
 	r.lazyRA = nil
-	cancels := r.prefetchCancel
-	r.prefetchCancel = nil
 	r.mu.Unlock()
-	for _, cancel := range cancels {
-		cancel()
-	}
 	if ra != nil {
 		return ra.Close()
 	}

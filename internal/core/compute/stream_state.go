@@ -64,18 +64,20 @@ type streamSubscription struct {
 }
 
 type activeStream struct {
-	sessionID int64
-	streamKey streamIdentity
-	startSeg  int
-	jumpStart bool // immutable after registration; only yield speculative work
+	sessionID        int64
+	streamKey        streamIdentity
+	startSeg         int
+	jumpStart        bool // immutable after registration; only yield speculative work
+	isContinuousSeek bool // immutable after registration; repeated jump eligible to yield lookahead
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
 
 	// Slot ownership fields are guarded exclusively by Scheduler.mu.
-	holdsSlot bool
-	slotOwner *sessionState
+	holdsSlot   bool
+	holdsBgSlot bool
+	slotOwner   *sessionState
 
 	mu            sync.Mutex
 	cursor        int
@@ -86,6 +88,7 @@ type activeStream struct {
 	inFlight      map[int]*inFlightSegment
 	ownerAttached bool
 	isPrefetch    bool
+	trimmed       bool
 	subs          map[uint64]streamSubscription
 	nextSubID     uint64
 	preempted     bool
@@ -313,7 +316,7 @@ func (st *activeStream) covers(segIdx int, maxForwardSkip int) bool {
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.preempted {
+	if st.preempted || st.trimmed {
 		return false
 	}
 	if segIdx == -1 {
@@ -795,6 +798,7 @@ func (s *Scheduler) observeCachedDemand(req SegmentRequest, sKey streamIdentity)
 		return
 	}
 	intentAdvanced := req.IntentRevision > 0 && s.recordLocalIntentLocked(req.SessionID, lane, req.IntentRevision)
+	s.noteCachedDemandFairnessLocked(sessionLaneKey{sessionID: req.SessionID, lane: lane}, sKey, req.SegmentIndex, time.Now())
 
 	sess := s.sessions[sessionLaneKey{sessionID: req.SessionID, lane: lane}]
 	retired := false

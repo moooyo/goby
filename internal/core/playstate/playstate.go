@@ -28,6 +28,7 @@ var (
 	_ FieldUpdateStore      = (*PGStore)(nil)
 	_ TelemetryBatcher      = (*PGStore)(nil)
 	_ PlaybackInstanceStore = (*PGStore)(nil)
+	_ HeartbeatFlushStore   = (*PGStore)(nil)
 	_ Store                 = (*MemoryStore)(nil)
 	_ ProgressStore         = (*MemoryStore)(nil)
 	_ FieldUpdateStore      = (*MemoryStore)(nil)
@@ -124,6 +125,13 @@ type Store interface {
 // batch upserts that never read or overwrite watched, favorite, or play_count.
 type ProgressStore interface {
 	UpsertProgressBatch(ctx context.Context, deltas []ProgressDelta) error
+}
+
+// HeartbeatFlushStore is an optional extension of Store that persists coalesced
+// progress deltas and dirty playback lease renewals together, avoiding double
+// lease locks/lookups and extra commits on steady-state heartbeats.
+type HeartbeatFlushStore interface {
+	FlushHeartbeats(ctx context.Context, deltas []ProgressDelta, leases []LeaseHeartbeatUpdate) (progressErr, leaseErr error)
 }
 
 // FieldUpdateStore is an optional extension of Store supporting decoupled
@@ -1857,7 +1865,9 @@ func (s *Service) ClearActiveStream(ctx context.Context, sessionID int64) bool {
 
 // Flush writes all coalesced heartbeats in one batched UpsertProgressBatch call
 // (falling back to read-merge + UpsertBatch only for custom stores without
-// ProgressStore) and extends active local playback leases in PG.
+// ProgressStore) and extends active local playback leases in PG. When the store
+// implements HeartbeatFlushStore, progress deltas and dirty lease renewals are
+// flushed together in a single coordinated path.
 func (s *Service) Flush(ctx context.Context) error {
 	// A concurrent drain must not commit a newer snapshot and then have
 	// its predecessor overwrite an unsequenced pause or retry an older one.
@@ -1867,20 +1877,22 @@ func (s *Service) Flush(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	s.pendingMu.Lock()
-	var deltas []ProgressDelta
-	if len(s.pendingProgress) > 0 {
-		deltas = make([]ProgressDelta, 0, len(s.pendingProgress))
-		for k, v := range s.pendingProgress {
-			if v.PlaybackID > 0 && s.isTerminal(v.PlaybackID) {
-				delete(s.pendingProgress, k)
-				continue
-			}
-			deltas = append(deltas, v)
-			delete(s.pendingProgress, k)
+	deltas := s.detachPendingProgress()
+
+	if hfs, ok := s.store.(HeartbeatFlushStore); ok {
+		updates := s.detachDirtyLeases()
+		if len(deltas) == 0 && len(updates) == 0 {
+			return nil
 		}
+		progressErr, leaseErr := hfs.FlushHeartbeats(ctx, deltas, updates)
+		if progressErr != nil && len(deltas) > 0 {
+			s.requeueProgress(deltas)
+		}
+		if leaseErr != nil && len(updates) > 0 {
+			s.requeueDirtyLeases(updates)
+		}
+		return errors.Join(progressErr, leaseErr)
 	}
-	s.pendingMu.Unlock()
 
 	var flushErr error
 	if len(deltas) > 0 {
@@ -1911,26 +1923,7 @@ func (s *Service) Flush(ctx context.Context) error {
 			}
 		}
 		if flushErr != nil {
-			// Re-queue on transient failure without losing newer updates or reviving closed/superseded progress.
-			s.pendingMu.Lock()
-			for _, d := range deltas {
-				if d.PlaybackID > 0 && s.isTerminal(d.PlaybackID) {
-					continue
-				}
-				k := userItemKey{userID: d.UserID, itemID: d.ItemID}
-				if d.OwnerVersion > 0 {
-					if curOwner, hasOwner := s.ownerByItem[k]; hasOwner && curOwner.version > d.OwnerVersion {
-						continue
-					}
-				}
-				if critTS, hasCrit := s.lastCritical[k]; hasCrit && d.LastPlayedUnix <= critTS {
-					continue
-				}
-				if cur, queued := s.pendingProgress[k]; !queued || progressPrecedes(cur, d) {
-					s.pendingProgress[k] = d
-				}
-			}
-			s.pendingMu.Unlock()
+			s.requeueProgress(deltas)
 		}
 	}
 
@@ -1942,9 +1935,49 @@ func (s *Service) Flush(ctx context.Context) error {
 	return flushErr
 }
 
+func (s *Service) detachPendingProgress() []ProgressDelta {
+	s.pendingMu.Lock()
+	var deltas []ProgressDelta
+	if len(s.pendingProgress) > 0 {
+		deltas = make([]ProgressDelta, 0, len(s.pendingProgress))
+		for _, v := range s.pendingProgress {
+			if v.PlaybackID > 0 && s.isTerminal(v.PlaybackID) {
+				continue
+			}
+			deltas = append(deltas, v)
+		}
+		clear(s.pendingProgress)
+	}
+	s.pendingMu.Unlock()
+	return deltas
+}
+
+func (s *Service) requeueProgress(deltas []ProgressDelta) {
+	// Re-queue on transient failure without losing newer updates or reviving closed/superseded progress.
+	s.pendingMu.Lock()
+	for _, d := range deltas {
+		if d.PlaybackID > 0 && s.isTerminal(d.PlaybackID) {
+			continue
+		}
+		k := userItemKey{userID: d.UserID, itemID: d.ItemID}
+		if d.OwnerVersion > 0 {
+			if curOwner, hasOwner := s.ownerByItem[k]; hasOwner && curOwner.version > d.OwnerVersion {
+				continue
+			}
+		}
+		if critTS, hasCrit := s.lastCritical[k]; hasCrit && d.LastPlayedUnix <= critTS {
+			continue
+		}
+		if cur, queued := s.pendingProgress[k]; !queued || progressPrecedes(cur, d) {
+			s.pendingProgress[k] = d
+		}
+	}
+	s.pendingMu.Unlock()
+}
+
 // Detach dirty IDs before I/O. A newer heartbeat can enqueue the same ID
 // while this snapshot is in flight. Never acknowledge that newer report.
-func (s *Service) flushLeases(ctx context.Context, store PlaybackInstanceStore) error {
+func (s *Service) detachDirtyLeases() []LeaseHeartbeatUpdate {
 	ttl := s.effectiveLeaseTTL()
 	s.activeMu.Lock()
 	if len(s.dirtyLeases) == 0 {
@@ -1965,16 +1998,28 @@ func (s *Service) flushLeases(ctx context.Context, store PlaybackInstanceStore) 
 	}
 	clear(s.dirtyLeases)
 	s.activeMu.Unlock()
-	if err := store.RenewPlaybackLeases(ctx, updates); err != nil {
-		// Retry the current local observation, not a stale snapshot. Stop,
-		// expiry and peer takeover all remove the obligation to renew here.
-		s.activeMu.Lock()
-		for _, u := range updates {
-			if st, ok := s.active[streamKey{playback: true, id: u.PlaybackID}]; ok && st.NodeID == s.cfg.NodeID && st.UpdatedAt > 0 {
-				s.dirtyLeases[u.PlaybackID] = struct{}{}
-			}
+	return updates
+}
+
+func (s *Service) requeueDirtyLeases(updates []LeaseHeartbeatUpdate) {
+	// Retry the current local observation, not a stale snapshot. Stop,
+	// expiry and peer takeover all remove the obligation to renew here.
+	s.activeMu.Lock()
+	for _, u := range updates {
+		if st, ok := s.active[streamKey{playback: true, id: u.PlaybackID}]; ok && st.NodeID == s.cfg.NodeID && st.UpdatedAt > 0 {
+			s.dirtyLeases[u.PlaybackID] = struct{}{}
 		}
-		s.activeMu.Unlock()
+	}
+	s.activeMu.Unlock()
+}
+
+func (s *Service) flushLeases(ctx context.Context, store PlaybackInstanceStore) error {
+	updates := s.detachDirtyLeases()
+	if len(updates) == 0 {
+		return nil
+	}
+	if err := store.RenewPlaybackLeases(ctx, updates); err != nil {
+		s.requeueDirtyLeases(updates)
 		return err
 	}
 	return nil

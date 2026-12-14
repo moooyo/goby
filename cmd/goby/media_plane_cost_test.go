@@ -79,6 +79,10 @@ func TestSoftwareJumpOutputCost(t *testing.T) {
 			var consumed atomic.Int64
 			var wg sync.WaitGroup
 			var latencies [4][]float64
+			var finishBackground func()
+			if dir := os.Getenv("GOBY_COST_BACKGROUND"); dir != "" {
+				finishBackground = startBackgroundMediaCost(t, ctx, dir, sched.PlaybackPressure)
+			}
 			start := time.Now()
 			for w := range 4 {
 				wg.Go(func() {
@@ -116,6 +120,10 @@ func TestSoftwareJumpOutputCost(t *testing.T) {
 			}
 			wg.Wait()
 			sched.Close()
+			foregroundWall := time.Since(start)
+			if finishBackground != nil {
+				finishBackground()
+			}
 			if t.Failed() {
 				return
 			}
@@ -125,7 +133,7 @@ func TestSoftwareJumpOutputCost(t *testing.T) {
 			if waste < 0 || runner.segments.Load() < 32 {
 				t.Fatal("inconsistent output counters")
 			}
-			t.Logf("COST slots=%d seek=%t resume=%t foreground=24 sequential=8 elapsed_ms=%d emitted_segments=%d emitted_bytes=%d requested_bytes=%d unconsumed_bytes=%d foreground_p95_ms=%.2f bystander_p95_ms=%.2f", slots, seek, resume, time.Since(start).Milliseconds(), runner.segments.Load(), runner.bytes.Load(), consumed.Load(), waste, others.p95, bystander.p95)
+			t.Logf("COST slots=%d seek=%t resume=%t foreground=24 sequential=8 elapsed_ms=%d emitted_segments=%d emitted_bytes=%d requested_bytes=%d unconsumed_bytes=%d foreground_p95_ms=%.2f bystander_p95_ms=%.2f", slots, seek, resume, foregroundWall.Milliseconds(), runner.segments.Load(), runner.bytes.Load(), consumed.Load(), waste, others.p95, bystander.p95)
 		})
 	}
 }

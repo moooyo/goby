@@ -209,7 +209,7 @@ type BatchRunner interface {
 // preemption for Scheduler.
 type SchedulerConfig struct {
 	MaxPoolSlots           int           // defaults to 8
-	QueueTimeout           time.Duration // defaults to 2s
+	QueueTimeout           time.Duration // defaults to 8s
 	SeekDebounce           time.Duration // burst-seek debounce (defaults to 30ms; negative disables debounce)
 	SeekBurstWindow        time.Duration // adaptive window for rapid back-to-back seeks (defaults to 300ms; negative forces unconditional debounce)
 	LookaheadSegments      int           // defaults to 6 (24s on 4s grid)
@@ -232,12 +232,16 @@ type peerSeqKey struct {
 // lane) independently of sessionState lifetime so removing an idle sessionState
 // entry never resets intent monotonicity.
 type laneIntentState struct {
-	lastJumpAt    time.Time // cold, time-addressed starts only; bounded by intent history
-	lastJumpIndex int
-	intentRev     int64
-	stoppedRev    int64
-	lastNodeID    string
-	history       *list.Element
+	lastJumpAt       time.Time // cold, time-addressed starts only; bounded by intent history
+	lastJumpIndex    int
+	lastDemandAt     time.Time // recent foreground demand timestamp for seek-vs-sequential fairness
+	lastDemandSeg    int
+	lastDemandStream streamIdentity
+	discontStreak    int
+	intentRev        int64
+	stoppedRev       int64
+	lastNodeID       string
+	history          *list.Element
 }
 
 // Allow enough time to finish a software segment between jumps. Unlike
@@ -251,15 +255,20 @@ func (st *laneIntentState) noteJump(now time.Time, index int) bool {
 
 // SchedulerStats captures point-in-time scheduler utilization and event counters.
 type SchedulerStats struct {
-	ActiveSessions  int
-	ActiveStreams   int
-	UsedSlots       int
-	MaxSlots        int
-	CacheHits       int64
-	CoalescedWaits  int64
-	Preemptions     int64
-	PoolBusyRejects int64
-	OverlapSaves    int64
+	ActiveSessions      int
+	ActiveStreams       int
+	UsedSlots           int
+	MaxSlots            int
+	BackgroundUsedSlots int
+	ForegroundWaiters   int
+	CacheHits           int64
+	CoalescedWaits      int64
+	Preemptions         int64
+	PoolBusyRejects     int64
+	OverlapSaves        int64
+	SeekSlotYields      int64
+	SeekLookaheadYields int64
+	BackgroundYields    int64
 }
 
 // Scheduler coordinates windowed CMAF transcoding across sessions with:
@@ -277,7 +286,6 @@ type Scheduler struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	poolSem      chan struct{}
 	prefetchSem  chan struct{}
 	preemptPubCh chan seekPreemptEvent
 
@@ -285,6 +293,11 @@ type Scheduler struct {
 	closed          bool
 	unsubPreempt    func()
 	cacheNotify     chan struct{}
+	usedSlots       int
+	bgUsedSlots     int
+	waitQueues      [slotClassCount]list.List
+	seqGrantStreak  int
+	seekGrantStreak int
 	sessions        map[sessionLaneKey]*sessionState
 	byStream        map[streamIdentity]map[*activeStream]struct{}
 	pendingByStream map[streamIdentity]map[*sessionState]struct{}
@@ -298,15 +311,19 @@ type Scheduler struct {
 
 	wg sync.WaitGroup
 
-	ephemeralSeq       atomic.Uint64
-	peerEventSeq       atomic.Uint64
-	activeStreamsCount atomic.Int64
-	fgWaiters          atomic.Int64
-	cacheHits          atomic.Int64
-	coalescedWaits     atomic.Int64
-	preemptions        atomic.Int64
-	poolBusyRejects    atomic.Int64
-	overlapSaves       atomic.Int64
+	ephemeralSeq        atomic.Uint64
+	peerEventSeq        atomic.Uint64
+	activeStreamsCount  atomic.Int64
+	fgUsedSlots         atomic.Int64
+	fgWaiters           atomic.Int64
+	cacheHits           atomic.Int64
+	coalescedWaits      atomic.Int64
+	preemptions         atomic.Int64
+	poolBusyRejects     atomic.Int64
+	overlapSaves        atomic.Int64
+	seekSlotYields      atomic.Int64
+	seekLookaheadYields atomic.Int64
+	bgYields            atomic.Int64
 }
 
 // NewScheduler creates a compute Scheduler backed by runner and cache.
@@ -364,7 +381,6 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 		nodeID:          nodeID,
 		baseCtx:         baseCtx,
 		baseCancel:      baseCancel,
-		poolSem:         make(chan struct{}, cfg.MaxPoolSlots),
 		prefetchSem:     make(chan struct{}, prefetchCap),
 		cacheNotify:     make(chan struct{}),
 		sessions:        make(map[sessionLaneKey]*sessionState),
@@ -759,9 +775,10 @@ func (s *Scheduler) streamSegment(
 			sess.intentRev = req.IntentRevision
 		}
 		isSeek := sess.stream != nil || sess.teardownStream != nil || sess.pendingCount > 0 || sess.holdsSlot || len(sess.subs) > 0
+		now := time.Now()
+		slotCls := s.classifySlotDemandLocked(sess, req, sKey, isSeek, now)
 		applyDebounce := false
 		if isSeek && s.cfg.SeekDebounce > 0 {
-			now := time.Now()
 			if s.cfg.SeekBurstWindow == 0 {
 				// Explicit unconditional debounce mode (SeekBurstWindow < 0 configured).
 				applyDebounce = true
@@ -897,11 +914,15 @@ func (s *Scheduler) streamSegment(
 			abortPending()
 			return false, 0, ErrPreempted
 		}
+		if sess.holdsSlot && s.shouldYieldReusedSlotLocked() {
+			sess.holdsSlot = false
+			s.releaseSlotLocked(false)
+		}
 		needSlot := !sess.holdsSlot
 		s.mu.Unlock()
 
 		if needSlot {
-			cachedData, peerReady, acquired, acqErr := s.acquireSlotForSegment(ctx, myGenCh, sKey, key)
+			cachedData, peerReady, acquired, acqErr := s.acquireSlotForSegment(ctx, myGenCh, sKey, key, slotCls)
 			if cachedData != nil {
 				if req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntent(req.SessionID, lane, req.IntentRevision) {
 					abortPending()
@@ -929,7 +950,7 @@ func (s *Scheduler) streamSegment(
 			// Re-check segcache immediately after winning a pool slot in case a
 			// peer filled the segment while we were queued.
 			if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
-				<-s.poolSem
+				s.releaseSlot(false)
 				if req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntent(req.SessionID, lane, req.IntentRevision) {
 					abortPending()
 					return false, 0, ErrPreempted
@@ -947,13 +968,13 @@ func (s *Scheduler) streamSegment(
 
 			s.mu.Lock()
 			if s.closed {
-				<-s.poolSem
+				s.releaseSlotLocked(false)
 				s.mu.Unlock()
 				abortPending()
 				return false, 0, ErrSchedulerClosed
 			}
 			if sess.gen != myGen || (req.SessionID > 0 && req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) {
-				<-s.poolSem
+				s.releaseSlotLocked(false)
 				s.mu.Unlock()
 				abortPending()
 				return false, 0, ErrPreempted
@@ -961,13 +982,13 @@ func (s *Scheduler) streamSegment(
 			// Re-check covering peers after winning a pool slot so we coalesce
 			// instead of starting a duplicate encode.
 			if s.findCoveringPeerLocked(sKey, req.SegmentIndex, nil) != nil {
-				<-s.poolSem
+				s.releaseSlotLocked(false)
 				s.mu.Unlock()
 				abortPending()
 				continue
 			}
 			if sess.holdsSlot {
-				<-s.poolSem
+				s.releaseSlotLocked(false)
 			} else {
 				sess.holdsSlot = true
 			}
@@ -999,7 +1020,7 @@ func (s *Scheduler) streamSegment(
 			if req.SessionID > 0 && req.IntentRevision > 0 {
 				state := s.intentStates[sess.laneKey]
 				limit = state.noteJump(time.Now(), req.SegmentIndex)
-				s.intentStates[sess.laneKey] = state
+				s.setIntentStateLocked(sess.laneKey, state)
 			}
 			// Under contention the next viewer's requested segment takes
 			// precedence over speculative work after even a first jump.
@@ -1033,6 +1054,7 @@ func (s *Scheduler) streamSegment(
 		streamParent := reqid.WithContext(s.baseCtx, reqid.FromContext(ctx))
 		st := newActiveStream(streamParent, sess.id, sKey, startReq.SegmentIndex)
 		st.jumpStart = req.SeekByTime
+		st.isContinuousSeek = slotCls == slotClassContinuousSeek
 		if b := s.effectiveBatchSize(startReq); b > 0 {
 			st.batchSize.Store(int32(b))
 		}
@@ -1328,18 +1350,24 @@ func (s *Scheduler) Stats() SchedulerStats {
 	for _, m := range s.byStream {
 		activeStreams += len(m)
 	}
-	usedSlots := len(s.poolSem)
+	usedSlots := s.usedSlots
+	bgUsedSlots := s.bgUsedSlots
 	s.mu.RUnlock()
 
 	return SchedulerStats{
-		ActiveSessions:  activeSessions,
-		ActiveStreams:   activeStreams,
-		UsedSlots:       usedSlots,
-		MaxSlots:        s.cfg.MaxPoolSlots,
-		CacheHits:       s.cacheHits.Load(),
-		CoalescedWaits:  s.coalescedWaits.Load(),
-		Preemptions:     s.preemptions.Load(),
-		PoolBusyRejects: s.poolBusyRejects.Load(),
-		OverlapSaves:    s.overlapSaves.Load(),
+		ActiveSessions:      activeSessions,
+		ActiveStreams:       activeStreams,
+		UsedSlots:           usedSlots,
+		MaxSlots:            s.cfg.MaxPoolSlots,
+		BackgroundUsedSlots: bgUsedSlots,
+		ForegroundWaiters:   int(s.fgWaiters.Load()),
+		CacheHits:           s.cacheHits.Load(),
+		CoalescedWaits:      s.coalescedWaits.Load(),
+		Preemptions:         s.preemptions.Load(),
+		PoolBusyRejects:     s.poolBusyRejects.Load(),
+		OverlapSaves:        s.overlapSaves.Load(),
+		SeekSlotYields:      s.seekSlotYields.Load(),
+		SeekLookaheadYields: s.seekLookaheadYields.Load(),
+		BackgroundYields:    s.bgYields.Load(),
 	}
 }

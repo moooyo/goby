@@ -379,6 +379,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	if jobsCfg.NodeID == "" {
 		jobsCfg.NodeID = cfg.NodeID
 	}
+	if jobsCfg.PlaybackPressure == nil {
+		jobsCfg.PlaybackPressure = scheduler.PlaybackPressure
+	}
 	jobsRunner := jobs.NewRunner(jobQueue, eventBus, jobsCfg)
 
 	policyCtx, cancelPolicy := context.WithTimeout(context.Background(), 10*time.Second)

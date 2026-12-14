@@ -11,6 +11,7 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,13 +25,18 @@ import (
 const (
 	defaultFlightTimeout = 2 * time.Minute
 	// MaxCacheableSegmentBytes bounds whole-segment assembly and remote reads.
-	MaxCacheableSegmentBytes       = 64 << 20
-	maxSegmentBytes                = MaxCacheableSegmentBytes
-	defaultMaxBytes          int64 = 256 << 20
-	defaultMaxSpillBytes     int64 = 1 << 30 // 1 GiB default NVMe spillover budget
-	defaultMaxSpillEntries         = 16384   // safety cap on spill file count
-	ringShardCount                 = 64
-	defaultSpillQueueSize          = 256
+	MaxCacheableSegmentBytes        = 64 << 20
+	maxSegmentBytes                 = MaxCacheableSegmentBytes
+	defaultMaxBytes           int64 = 256 << 20
+	defaultMaxSpillBytes      int64 = 1 << 30 // 1 GiB default NVMe spillover budget
+	defaultMaxSpillEntries          = 16384   // safety cap on spill file count
+	defaultMaxSpillQueueBytes int64 = 64 << 20
+	ringShardCount                  = 64
+	defaultSpillQueueSize           = 256
+	cacheLinePad                    = 128
+
+	defaultPrefixDeleteEntries   = 1024
+	defaultPrefixDeleteRetention = 3 * time.Minute
 )
 
 // ErrNotFound indicates the requested segment is not cached.
@@ -121,17 +127,21 @@ type ringEntry struct {
 	state     spillState
 	spillPath string
 	size      int64
-	ramEl     *list.Element // non-nil strictly while state == stateInRAM (guarded by shard.mu)
+	ramPrev   *ringEntry // intrusive RAM LRU links (guarded by shard.mu)
+	ramNext   *ringEntry
+	inRAM     bool
 	spillEl   *list.Element // non-nil strictly while in spillLRU (guarded by store.spillMu)
 }
 
 type spillTask struct {
 	key      SegmentKey
+	prefix   prefixKey
 	shardIdx int
 	entry    *ringEntry
 	gen      uint64
 	path     string
 	data     []byte
+	size     int64
 }
 
 type spillRef struct {
@@ -156,18 +166,74 @@ func (s *RingStore) Resident(key SegmentKey) bool {
 type ringShard struct {
 	mu          sync.Mutex
 	items       map[SegmentKey]*ringEntry
-	ramLRU      *list.List // strictly stateInRAM entries; front=MRU, back=LRU
+	ramHead     *ringEntry // strictly stateInRAM entries; head=MRU, tail=LRU
+	ramTail     *ringEntry
 	oldestTouch atomic.Uint64
 	hits        atomic.Int64
+	_           [80]byte // pad ringShard to 128B (covers 64B x86 & 128B arm64 cache lines)
 }
 
 func (sh *ringShard) updateOldestTouchLocked() {
-	back := sh.ramLRU.Back()
-	if back == nil {
+	if sh.ramTail == nil {
 		sh.oldestTouch.Store(0)
 		return
 	}
-	sh.oldestTouch.Store(back.Value.(*ringEntry).touchSeq)
+	sh.oldestTouch.Store(sh.ramTail.touchSeq)
+}
+
+func (sh *ringShard) pushFrontRAMLocked(e *ringEntry) {
+	e.ramPrev = nil
+	e.ramNext = sh.ramHead
+	if sh.ramHead != nil {
+		sh.ramHead.ramPrev = e
+	} else {
+		sh.ramTail = e
+	}
+	sh.ramHead = e
+	e.inRAM = true
+}
+
+func (sh *ringShard) removeRAMLocked(e *ringEntry) {
+	if !e.inRAM {
+		return
+	}
+	if e.ramPrev != nil {
+		e.ramPrev.ramNext = e.ramNext
+	} else {
+		sh.ramHead = e.ramNext
+	}
+	if e.ramNext != nil {
+		e.ramNext.ramPrev = e.ramPrev
+	} else {
+		sh.ramTail = e.ramPrev
+	}
+	e.ramPrev = nil
+	e.ramNext = nil
+	e.inRAM = false
+}
+
+func (sh *ringShard) moveToFrontRAMLocked(e *ringEntry) {
+	if !e.inRAM {
+		sh.pushFrontRAMLocked(e)
+		return
+	}
+	if sh.ramHead == e {
+		return
+	}
+	if e.ramPrev != nil {
+		e.ramPrev.ramNext = e.ramNext
+	}
+	if e.ramNext != nil {
+		e.ramNext.ramPrev = e.ramPrev
+	} else {
+		sh.ramTail = e.ramPrev
+	}
+	e.ramPrev = nil
+	e.ramNext = sh.ramHead
+	if sh.ramHead != nil {
+		sh.ramHead.ramPrev = e
+	}
+	sh.ramHead = e
 }
 
 // Shard selection is process-local. The complete SegmentKey remains the
@@ -187,35 +253,60 @@ func ringShardIndex(key SegmentKey) int {
 //
 // Lock hierarchy (strictly enforced to prevent deadlocks):
 //
-//	shard.mu -> spillMu  (never acquire shard.mu while holding spillMu)
+//	shard.mu     -> spillMu (leaf)
+//	shard.mu     -> delMu   (leaf)
+//	spillQueueMu -> delMu   (leaf)
+//
+// Never acquire shard.mu while holding spillMu, delMu, or spillQueueMu.
 type RingStore struct {
-	maxBytes        int64
-	spillDir        string
-	maxSpillBytes   int64
-	maxSpillEntries int
+	maxBytes           int64
+	spillDir           string
+	maxSpillBytes      int64
+	maxSpillEntries    int
+	maxSpillQueueBytes int64
 
 	shards [ringShardCount]ringShard
 
-	genSeq    atomic.Uint64
-	touchSeq  atomic.Uint64
+	// touchSeq sits on its own cache line: Put advances it by 2 (even), while
+	// Get reads it via a pure shared Load and tags hits with (cur | 1) (odd),
+	// avoiding global atomic RMW bouncing on parallel read hits.
+	touchSeq atomic.Uint64
+	_        [cacheLinePad]byte
+
+	genSeq atomic.Uint64
+	_      [cacheLinePad]byte
+
 	usedBytes atomic.Int64
-	entries   atomic.Int64
-	misses    atomic.Int64
+	_         [cacheLinePad]byte
+
+	entries atomic.Int64
+	misses  atomic.Int64
+	closed  atomic.Bool
+
+	// Bounded prefix invalidation tombstones preventing concurrent computes/puts
+	// from resurrecting entries removed by DeletePrefix. latestDeleteGen lets
+	// Put bypass delMu completely whenever gen > latestDeleteGen.
+	latestDeleteGen atomic.Uint64
+	delMu           sync.Mutex
+	prefixDeletes   prefixDeleteTracker
 
 	// Dedicated spill LRU & async spill worker (isolated from RAM LRU lists).
-	spillMu        sync.Mutex
-	spillLRU       *list.List
-	spillBytes     int64
-	spilled        int64
-	spillQueueMu   sync.Mutex
-	spillClosed    bool
-	spillCh        chan spillTask
-	spillPending   int64
-	spillIdleCh    chan struct{}
-	spillWorkerWG  sync.WaitGroup
-	spillCloseOnce sync.Once
+	spillMu            sync.Mutex
+	spillLRU           *list.List
+	spillBytes         int64
+	spilled            int64
+	spillQueueMu       sync.Mutex
+	spillClosed        bool
+	spillCh            chan spillTask
+	spillPending       int64
+	spillQueuedBytes   int64
+	spillIdleCh        chan struct{}
+	spillPrefixPending map[prefixKey]int
+	spillPrefixWaiters map[prefixKey]chan struct{}
+	spillWorkerWG      sync.WaitGroup
+	closeOnce          sync.Once
 
-	flights *singleflight.Group[SegmentKey, []byte]
+	flights *singleflight.Group[flightKey, []byte]
 }
 
 // NewRingStore creates a bounded LRU segment store with default spill limits.
@@ -242,6 +333,10 @@ func NewRingStoreWithConfig(cfg Config) (*RingStore, error) {
 	if maxSpillEntries <= 0 {
 		maxSpillEntries = defaultMaxSpillEntries
 	}
+	maxSpillQueueBytes := defaultMaxSpillQueueBytes
+	if maxBytes < defaultMaxSpillQueueBytes/2 {
+		maxSpillQueueBytes = maxBytes * 2
+	}
 	spillDir := cfg.SpillDir
 	if spillDir != "" {
 		if sub := sanitizeNodeID(cfg.NodeID); sub != "" {
@@ -258,17 +353,20 @@ func NewRingStoreWithConfig(cfg Config) (*RingStore, error) {
 	idleCh := make(chan struct{})
 	close(idleCh)
 	s := &RingStore{
-		maxBytes:        maxBytes,
-		spillDir:        spillDir,
-		maxSpillBytes:   maxSpillBytes,
-		maxSpillEntries: maxSpillEntries,
-		spillLRU:        list.New(),
-		spillIdleCh:     idleCh,
-		flights:         singleflight.New[SegmentKey, []byte](defaultFlightTimeout),
+		maxBytes:           maxBytes,
+		spillDir:           spillDir,
+		maxSpillBytes:      maxSpillBytes,
+		maxSpillEntries:    maxSpillEntries,
+		maxSpillQueueBytes: maxSpillQueueBytes,
+		prefixDeletes:      newPrefixDeleteTracker(defaultPrefixDeleteEntries, defaultPrefixDeleteRetention),
+		spillLRU:           list.New(),
+		spillIdleCh:        idleCh,
+		spillPrefixPending: make(map[prefixKey]int),
+		spillPrefixWaiters: make(map[prefixKey]chan struct{}),
+		flights:            singleflight.New[flightKey, []byte](defaultFlightTimeout),
 	}
 	for i := range s.shards {
 		s.shards[i].items = make(map[SegmentKey]*ringEntry)
-		s.shards[i].ramLRU = list.New()
 	}
 	if spillDir != "" {
 		s.spillCh = make(chan spillTask, defaultSpillQueueSize)
@@ -276,6 +374,40 @@ func NewRingStoreWithConfig(cfg Config) (*RingStore, error) {
 		go s.runSpillWorker()
 	}
 	return s, nil
+}
+
+func (s *RingStore) nextGen() uint64 {
+	return s.genSeq.Add(1)
+}
+
+func (s *RingStore) recordDeletePrefix(pk prefixKey) uint64 {
+	now := time.Now()
+	s.delMu.Lock()
+	delGen := s.genSeq.Add(1)
+	s.prefixDeletes.record(pk, delGen, now)
+	s.latestDeleteGen.Store(delGen)
+	s.delMu.Unlock()
+	return delGen
+}
+
+func (s *RingStore) isPrefixDeleted(pk prefixKey, opGen uint64) bool {
+	if opGen > s.latestDeleteGen.Load() {
+		return false
+	}
+	s.delMu.Lock()
+	deleted := s.prefixDeletes.isDeleted(pk, opGen)
+	s.delMu.Unlock()
+	return deleted
+}
+
+func (s *RingStore) prefixDeleteGen(pk prefixKey) uint64 {
+	if s.latestDeleteGen.Load() == 0 {
+		return 0
+	}
+	s.delMu.Lock()
+	g := s.prefixDeletes.deleteGen(pk)
+	s.delMu.Unlock()
+	return g
 }
 
 // WaitSpills blocks until all currently queued and in-flight asynchronous NVMe
@@ -305,18 +437,82 @@ func (s *RingStore) WaitSpills(ctx context.Context) error {
 	}
 }
 
-// Close drains any queued asynchronous spill tasks and stops the background
-// spill worker goroutine cleanly.
-func (s *RingStore) Close() error {
-	if s == nil || s.spillCh == nil {
+func (s *RingStore) waitPrefixSpills(ctx context.Context, pk prefixKey) error {
+	if s == nil || s.spillDir == "" {
 		return nil
 	}
-	s.spillCloseOnce.Do(func() {
-		s.spillQueueMu.Lock()
-		s.spillClosed = true
-		close(s.spillCh)
+	s.spillQueueMu.Lock()
+	if s.spillPrefixPending[pk] == 0 {
 		s.spillQueueMu.Unlock()
-		s.spillWorkerWG.Wait()
+		return nil
+	}
+	ch, ok := s.spillPrefixWaiters[pk]
+	if !ok {
+		ch = make(chan struct{})
+		s.spillPrefixWaiters[pk] = ch
+	}
+	s.spillQueueMu.Unlock()
+
+	if ctx == nil {
+		<-ch
+		return nil
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close stops the background spill worker cleanly, releases all cached in-RAM
+// buffers, and removes ephemeral spill files owned by this store.
+func (s *RingStore) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		if s.spillCh != nil {
+			s.spillQueueMu.Lock()
+			s.spillClosed = true
+			close(s.spillCh)
+			s.spillQueueMu.Unlock()
+			s.spillWorkerWG.Wait()
+		}
+
+		var removePaths []string
+		for i := range s.shards {
+			sh := &s.shards[i]
+			sh.mu.Lock()
+			for _, entry := range sh.items {
+				if entry.state == stateSpilled {
+					if entry.spillPath != "" {
+						removePaths = append(removePaths, entry.spillPath)
+					}
+					s.unlinkSpillLocked(entry)
+				}
+				entry.data = nil
+				entry.ramPrev = nil
+				entry.ramNext = nil
+				entry.inRAM = false
+			}
+			sh.items = make(map[SegmentKey]*ringEntry)
+			sh.ramHead = nil
+			sh.ramTail = nil
+			sh.oldestTouch.Store(0)
+			sh.mu.Unlock()
+		}
+
+		s.usedBytes.Store(0)
+		s.entries.Store(0)
+
+		s.delMu.Lock()
+		s.prefixDeletes.reset()
+		s.latestDeleteGen.Store(0)
+		s.delMu.Unlock()
+
+		removeFiles(removePaths)
 	})
 	return nil
 }
@@ -406,17 +602,22 @@ func (s *RingStore) get(key SegmentKey, residentOnly bool) ([]byte, error) {
 	}
 	switch entry.state {
 	case stateInRAM:
-		entry.touchSeq = s.touchSeq.Add(1)
-		if entry.ramEl != nil {
-			wasOldest := entry.ramEl == sh.ramLRU.Back()
-			sh.ramLRU.MoveToFront(entry.ramEl)
+		touch := s.touchSeq.Load() | 1
+		if entry.touchSeq != touch {
+			entry.touchSeq = touch
+		}
+		if entry.inRAM {
+			wasOldest := entry == sh.ramTail
+			if sh.ramHead != entry {
+				sh.moveToFrontRAMLocked(entry)
+			}
 			if wasOldest {
 				sh.updateOldestTouchLocked()
 			}
 		}
 		out := entry.data
+		sh.hits.Store(sh.hits.Load() + 1)
 		sh.mu.Unlock()
-		sh.hits.Add(1)
 		return out, nil
 	case stateSpilling:
 		// Segment bytes remain resident in memory until the async spill worker
@@ -427,8 +628,8 @@ func (s *RingStore) get(key SegmentKey, residentOnly bool) ([]byte, error) {
 			return nil, ErrNotFound
 		}
 		out := entry.data
+		sh.hits.Store(sh.hits.Load() + 1)
 		sh.mu.Unlock()
-		sh.hits.Add(1)
 		return out, nil
 	case stateSpilled:
 		spillPath := entry.spillPath
@@ -469,9 +670,17 @@ func (s *RingStore) Put(_ context.Context, key SegmentKey, data []byte) error {
 	if len(data) == 0 {
 		return errors.New("segcache: empty segment")
 	}
+	if s.closed.Load() {
+		return nil
+	}
+	gen := s.genSeq.Add(1)
+	if int64(len(data)) > s.maxBytes || int64(len(data)) > maxSegmentBytes {
+		s.removeExistingForOversized(key, gen)
+		return nil
+	}
 	cp := make([]byte, len(data))
 	copy(cp, data)
-	return s.putOwned(key, cp)
+	return s.putOwnedGen(key, cp, gen)
 }
 
 // PutOwned transfers a freshly assembled, immutable segment. The caller must
@@ -490,35 +699,77 @@ func PutOwned(ctx context.Context, store Store, key SegmentKey, data []byte) err
 	return store.Put(ctx, key, data)
 }
 
+func (s *RingStore) removeExistingForOversized(key SegmentKey, gen uint64) {
+	sh := &s.shards[ringShardIndex(key)]
+	var removePaths []string
+	sh.mu.Lock()
+	if old, exists := sh.items[key]; exists && old.gen < gen {
+		s.removeEntryLocked(sh, old, &removePaths)
+	}
+	sh.mu.Unlock()
+	removeFiles(removePaths)
+}
+
 // putOwned only receives a private copy which is never returned for mutation.
 func (s *RingStore) putOwned(key SegmentKey, cp []byte) error {
+	return s.putOwnedGen(key, cp, s.genSeq.Add(1))
+}
+
+func (s *RingStore) putOwnedIfExactOrCopyGen(key SegmentKey, data []byte, gen uint64) error {
+	if len(data) == 0 || s.closed.Load() {
+		return nil
+	}
+	if int64(len(data)) > s.maxBytes || int64(len(data)) > maxSegmentBytes {
+		s.removeExistingForOversized(key, gen)
+		return nil
+	}
+	if len(data) != cap(data) {
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		data = cp
+	}
+	return s.putOwnedGen(key, data, gen)
+}
+
+func (s *RingStore) putOwnedGen(key SegmentKey, cp []byte, gen uint64) error {
+	if len(cp) == 0 || s.closed.Load() {
+		return nil
+	}
 	size := int64(len(cp))
+	if size > s.maxBytes || size > maxSegmentBytes {
+		s.removeExistingForOversized(key, gen)
+		return nil
+	}
+	pk := prefixKey{assetID: key.AssetID, mediaRevision: key.MediaRevision}
 
 	shardIdx := ringShardIndex(key)
 	sh := &s.shards[shardIdx]
-	gen := s.genSeq.Add(1)
-	touch := s.touchSeq.Add(1)
+	touch := s.touchSeq.Add(2)
 
 	var removePaths []string
 	sh.mu.Lock()
+	if s.closed.Load() || s.isPrefixDeleted(pk, gen) {
+		sh.mu.Unlock()
+		return nil
+	}
 	if old, exists := sh.items[key]; exists {
+		if old.gen > gen {
+			sh.mu.Unlock()
+			return nil
+		}
 		switch old.state {
 		case stateInRAM:
 			s.usedBytes.Add(-old.size)
-			if old.ramEl != nil {
-				sh.ramLRU.MoveToFront(old.ramEl)
-			} else {
-				old.ramEl = sh.ramLRU.PushFront(old)
-			}
+			sh.moveToFrontRAMLocked(old)
 		case stateSpilled:
 			if old.spillPath != "" {
 				removePaths = append(removePaths, old.spillPath)
 			}
 			s.unlinkSpillLocked(old)
-			old.ramEl = sh.ramLRU.PushFront(old)
+			sh.pushFrontRAMLocked(old)
 		case stateSpilling:
 			// In-flight spill worker will observe gen mismatch and remove its file.
-			old.ramEl = sh.ramLRU.PushFront(old)
+			sh.pushFrontRAMLocked(old)
 		}
 		old.gen = gen
 		old.touchSeq = touch
@@ -540,7 +791,7 @@ func (s *RingStore) putOwned(key SegmentKey, cp []byte) error {
 			state:    stateInRAM,
 			size:     size,
 		}
-		entry.ramEl = sh.ramLRU.PushFront(entry)
+		sh.pushFrontRAMLocked(entry)
 		sh.items[key] = entry
 		s.entries.Add(1)
 		s.usedBytes.Add(size)
@@ -557,6 +808,10 @@ func (s *RingStore) putOwned(key SegmentKey, cp []byte) error {
 // single compute invocation via singleflight deduplication with reference-counted
 // waiter cancellation.
 func (s *RingStore) GetOrCompute(ctx context.Context, key SegmentKey, compute func(context.Context) ([]byte, error)) ([]byte, error) {
+	return s.getOrCompute(ctx, key, false, compute)
+}
+
+func (s *RingStore) getOrCompute(ctx context.Context, key SegmentKey, computeReturnsOwned bool, compute func(context.Context) ([]byte, error)) ([]byte, error) {
 	if data, err := s.Get(ctx, key); err == nil {
 		return data, nil
 	}
@@ -564,24 +819,39 @@ func (s *RingStore) GetOrCompute(ctx context.Context, key SegmentKey, compute fu
 		return nil, err
 	}
 
-	return s.flights.Do(ctx, key, func(computeCtx context.Context) ([]byte, error) {
+	pk := prefixKey{assetID: key.AssetID, mediaRevision: key.MediaRevision}
+	delGen := s.prefixDeleteGen(pk)
+	return s.flights.Do(ctx, flightKey{key: key, delGen: delGen}, func(computeCtx context.Context) ([]byte, error) {
+		if data, err := s.Get(computeCtx, key); err == nil {
+			return data, nil
+		}
+		flightGen := s.genSeq.Add(1)
 		data, err := compute(computeCtx)
 		if err == nil && len(data) > 0 {
-			data = append([]byte(nil), data...)
-			_ = s.putOwned(key, data)
+			if !computeReturnsOwned || len(data) != cap(data) {
+				cp := make([]byte, len(data))
+				copy(cp, data)
+				data = cp
+			}
+			_ = s.putOwnedGen(key, data, flightGen)
 		}
 		return data, err
 	})
 }
 
-// DeletePrefix removes all segments for (assetID, mediaRevision) across all 64 shards.
+// DeletePrefix removes all segments for (assetID, mediaRevision) across all 64
+// shards inserted before this invalidation and waits only for in-flight spills
+// belonging to the deleted prefix.
 func (s *RingStore) DeletePrefix(ctx context.Context, assetID int64, mediaRevision int32) error {
+	pk := prefixKey{assetID: assetID, mediaRevision: mediaRevision}
+	delGen := s.recordDeletePrefix(pk)
+
 	var removePaths []string
 	for i := range s.shards {
 		sh := &s.shards[i]
 		sh.mu.Lock()
 		for _, entry := range sh.items {
-			if entry.assetID == assetID && entry.mediaRev == mediaRevision {
+			if entry.assetID == assetID && entry.mediaRev == mediaRevision && entry.gen < delGen {
 				s.removeEntryLocked(sh, entry, &removePaths)
 			}
 		}
@@ -589,7 +859,7 @@ func (s *RingStore) DeletePrefix(ctx context.Context, assetID int64, mediaRevisi
 	}
 	removeFiles(removePaths)
 	if s.spillDir != "" {
-		_ = s.WaitSpills(ctx)
+		return s.waitPrefixSpills(ctx, pk)
 	}
 	return nil
 }
@@ -621,43 +891,68 @@ func (s *RingStore) Stats() Stats {
 // until usedBytes <= maxBytes. Selecting victims scans only the 64 atomic
 // oldestTouch timestamps (never touching spilled entries).
 func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) {
+	const maxConsecutiveMisses = ringShardCount * 4
+	consecutiveMisses := 0
+
 	for s.usedBytes.Load() > s.maxBytes {
 		victimShard := -1
-		var minTouch uint64
-		for i := range s.shards {
-			t := s.shards[i].oldestTouch.Load()
-			if t == 0 {
-				continue
+		var (
+			skipMask    uint64
+			firstVictim = -1
+			locked      bool
+		)
+		for attempt := 0; attempt < 4; attempt++ {
+			cand := -1
+			var minTouch uint64
+			for i := range s.shards {
+				if skipMask&(uint64(1)<<uint(i)) != 0 {
+					continue
+				}
+				t := s.shards[i].oldestTouch.Load()
+				if t == 0 {
+					continue
+				}
+				if cand < 0 || t < minTouch {
+					minTouch = t
+					cand = i
+				}
 			}
-			if victimShard < 0 || t < minTouch {
-				minTouch = t
-				victimShard = i
+			if cand < 0 {
+				break
 			}
+			if firstVictim < 0 {
+				firstVictim = cand
+			}
+			if s.shards[cand].mu.TryLock() {
+				victimShard = cand
+				locked = true
+				break
+			}
+			skipMask |= uint64(1) << uint(cand)
 		}
-		if victimShard < 0 {
-			return
+		if !locked {
+			if firstVictim < 0 {
+				return
+			}
+			victimShard = firstVictim
+			s.shards[victimShard].mu.Lock()
 		}
 
 		sh := &s.shards[victimShard]
 		var (
-			task        spillTask
-			hasTask     bool
-			removePaths []string
-			evictedOne  bool
+			task       spillTask
+			hasTask    bool
+			evictedOne bool
 		)
 
-		sh.mu.Lock()
 		if s.usedBytes.Load() > s.maxBytes {
-			back := sh.ramLRU.Back()
-			if back != nil {
-				entry := back.Value.(*ringEntry)
-				// Never evict the single entry that was just inserted if nothing else remains.
+			entry := sh.ramTail
+			if entry != nil {
+				// Never evict the single entry that was just inserted if other entries remain.
 				if entry.key == protectedKey && entry.gen == protectedGen {
-					if sh.ramLRU.Len() > 1 {
-						back = back.Prev()
-						entry = back.Value.(*ringEntry)
+					if entry.ramPrev != nil {
+						entry = entry.ramPrev
 					} else {
-						// Check if any other shard has an in-RAM entry; if not, stop.
 						otherIdx := -1
 						var otherMin uint64
 						for i := range s.shards {
@@ -674,27 +969,32 @@ func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) 
 						if otherIdx < 0 {
 							return
 						}
-						if !s.evictOneFromShard(otherIdx, protectedKey, protectedGen) {
-							return
+						if s.evictOneFromShard(otherIdx, protectedKey, protectedGen) {
+							consecutiveMisses = 0
+						} else {
+							consecutiveMisses++
+							if consecutiveMisses >= maxConsecutiveMisses {
+								return
+							}
 						}
 						continue
 					}
 				}
-				sh.ramLRU.Remove(entry.ramEl)
-				entry.ramEl = nil
+				sh.removeRAMLocked(entry)
 				sh.updateOldestTouchLocked()
 				s.usedBytes.Add(-entry.size)
 				evictedOne = true
 
-				if s.spillDir != "" && entry.size <= s.maxSpillBytes {
+				if s.spillDir != "" && entry.size <= s.maxSpillBytes && !s.closed.Load() {
 					entry.state = stateSpilling
 					task = spillTask{
 						key:      entry.key,
+						prefix:   prefixKey{assetID: entry.assetID, mediaRevision: entry.mediaRev},
 						shardIdx: victimShard,
 						entry:    entry,
 						gen:      entry.gen,
-						path:     s.spillFilePath(entry.key, entry.gen),
 						data:     entry.data,
+						size:     entry.size,
 					}
 					hasTask = true
 				} else {
@@ -706,10 +1006,10 @@ func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) 
 		}
 		sh.mu.Unlock()
 
-		removeFiles(removePaths)
 		if hasTask {
+			task.path = s.spillFilePath(task.key, task.gen)
 			if !s.enqueueSpill(task) {
-				// Spill queue saturated or closed; drop entry cleanly without blocking Put.
+				// Spill queue saturated, byte-capped, closed, or prefix deleted: drop cleanly.
 				sh.mu.Lock()
 				if cur, exists := sh.items[task.key]; exists && cur == task.entry && cur.gen == task.gen && cur.state == stateSpilling {
 					cur.data = nil
@@ -719,8 +1019,13 @@ func (s *RingStore) evictToBudget(protectedKey SegmentKey, protectedGen uint64) 
 				sh.mu.Unlock()
 			}
 		}
-		if !evictedOne {
-			return
+		if evictedOne {
+			consecutiveMisses = 0
+		} else {
+			consecutiveMisses++
+			if consecutiveMisses >= maxConsecutiveMisses {
+				return
+			}
 		}
 	}
 }
@@ -734,23 +1039,25 @@ func (s *RingStore) evictOneFromShard(shardIdx int, protectedKey SegmentKey, pro
 	)
 	sh.mu.Lock()
 	if s.usedBytes.Load() > s.maxBytes {
-		if back := sh.ramLRU.Back(); back != nil {
-			entry := back.Value.(*ringEntry)
-			if !(entry.key == protectedKey && entry.gen == protectedGen) {
-				sh.ramLRU.Remove(entry.ramEl)
-				entry.ramEl = nil
+		if entry := sh.ramTail; entry != nil {
+			if entry.key == protectedKey && entry.gen == protectedGen {
+				entry = entry.ramPrev
+			}
+			if entry != nil {
+				sh.removeRAMLocked(entry)
 				sh.updateOldestTouchLocked()
 				s.usedBytes.Add(-entry.size)
 				evicted = true
-				if s.spillDir != "" && entry.size <= s.maxSpillBytes {
+				if s.spillDir != "" && entry.size <= s.maxSpillBytes && !s.closed.Load() {
 					entry.state = stateSpilling
 					task = spillTask{
 						key:      entry.key,
+						prefix:   prefixKey{assetID: entry.assetID, mediaRevision: entry.mediaRev},
 						shardIdx: shardIdx,
 						entry:    entry,
 						gen:      entry.gen,
-						path:     s.spillFilePath(entry.key, entry.gen),
 						data:     entry.data,
+						size:     entry.size,
 					}
 					hasTask = true
 				} else {
@@ -764,6 +1071,7 @@ func (s *RingStore) evictOneFromShard(shardIdx int, protectedKey SegmentKey, pro
 	sh.mu.Unlock()
 
 	if hasTask {
+		task.path = s.spillFilePath(task.key, task.gen)
 		if !s.enqueueSpill(task) {
 			sh.mu.Lock()
 			if cur, exists := sh.items[task.key]; exists && cur == task.entry && cur.gen == task.gen && cur.state == stateSpilling {
@@ -779,7 +1087,7 @@ func (s *RingStore) evictOneFromShard(shardIdx int, protectedKey SegmentKey, pro
 
 func (s *RingStore) enqueueSpill(task spillTask) bool {
 	s.spillQueueMu.Lock()
-	if s.spillClosed || s.spillCh == nil {
+	if s.spillClosed || s.spillCh == nil || task.size > s.maxSpillQueueBytes-s.spillQueuedBytes || s.isPrefixDeleted(task.prefix, task.gen) {
 		s.spillQueueMu.Unlock()
 		return false
 	}
@@ -789,6 +1097,8 @@ func (s *RingStore) enqueueSpill(task spillTask) bool {
 			s.spillIdleCh = make(chan struct{})
 		}
 		s.spillPending++
+		s.spillQueuedBytes += task.size
+		s.spillPrefixPending[task.prefix]++
 		s.spillQueueMu.Unlock()
 		return true
 	default:
@@ -800,9 +1110,23 @@ func (s *RingStore) enqueueSpill(task spillTask) bool {
 func (s *RingStore) runSpillWorker() {
 	defer s.spillWorkerWG.Done()
 	for task := range s.spillCh {
-		s.processSpillTask(task)
+		if !s.closed.Load() {
+			s.processSpillTask(task)
+		}
+		task.data = nil
+
 		s.spillQueueMu.Lock()
+		s.spillQueuedBytes -= task.size
 		s.spillPending--
+		if rem := s.spillPrefixPending[task.prefix] - 1; rem <= 0 {
+			delete(s.spillPrefixPending, task.prefix)
+			if ch, ok := s.spillPrefixWaiters[task.prefix]; ok {
+				close(ch)
+				delete(s.spillPrefixWaiters, task.prefix)
+			}
+		} else {
+			s.spillPrefixPending[task.prefix] = rem
+		}
 		if s.spillPending == 0 {
 			close(s.spillIdleCh)
 		}
@@ -813,10 +1137,10 @@ func (s *RingStore) runSpillWorker() {
 func (s *RingStore) processSpillTask(task spillTask) {
 	sh := &s.shards[task.shardIdx]
 
-	// Fast skip before disk write if entry was already deleted or overwritten.
+	// Fast skip before disk write if entry was already deleted, overwritten, or closed.
 	sh.mu.Lock()
 	cur, exists := sh.items[task.key]
-	stillPending := exists && cur == task.entry && cur.gen == task.gen && cur.state == stateSpilling
+	stillPending := !s.closed.Load() && exists && cur == task.entry && cur.gen == task.gen && cur.state == stateSpilling
 	sh.mu.Unlock()
 	if !stillPending {
 		return
@@ -831,7 +1155,7 @@ func (s *RingStore) processSpillTask(task spillTask) {
 
 	sh.mu.Lock()
 	cur, exists = sh.items[task.key]
-	stillValid := exists && cur == task.entry && cur.gen == task.gen && cur.state == stateSpilling
+	stillValid := !s.closed.Load() && exists && cur == task.entry && cur.gen == task.gen && cur.state == stateSpilling
 
 	switch {
 	case writeErr != nil:
@@ -911,18 +1235,18 @@ func (s *RingStore) unlinkSpillLocked(entry *ringEntry) {
 	s.spillMu.Unlock()
 }
 
-func (s *RingStore) spillFilePath(key SegmentKey, gen uint64) string {
-	sum := sha256.Sum256([]byte(key.String()))
-	name := fmt.Sprintf("%s_%d.seg", hex.EncodeToString(sum[:16]), gen)
-	return filepath.Join(s.spillDir, name)
+func (s *RingStore) spillFilePath(_ SegmentKey, gen uint64) string {
+	var buf [32]byte
+	b := strconv.AppendUint(buf[:0], gen, 16)
+	b = append(b, ".seg"...)
+	return filepath.Join(s.spillDir, string(b))
 }
 
 func (s *RingStore) removeEntryLocked(sh *ringShard, entry *ringEntry, removePaths *[]string) {
 	switch entry.state {
 	case stateInRAM:
-		if entry.ramEl != nil {
-			sh.ramLRU.Remove(entry.ramEl)
-			entry.ramEl = nil
+		if entry.inRAM {
+			sh.removeRAMLocked(entry)
 			sh.updateOldestTouchLocked()
 		}
 		s.usedBytes.Add(-entry.size)
@@ -945,4 +1269,121 @@ func removeFiles(paths []string) {
 			_ = os.Remove(p)
 		}
 	}
+}
+
+type prefixKey struct {
+	assetID       int64
+	mediaRevision int32
+}
+
+// flightKey isolates singleflight coalescing across prefix invalidations so a
+// post-DeletePrefix caller never joins an in-flight pre-delete read or compute.
+type flightKey struct {
+	key    SegmentKey
+	delGen uint64
+}
+
+type deletedPrefixRecord struct {
+	key       prefixKey
+	gen       uint64
+	deletedAt time.Time
+}
+
+// prefixDeleteTracker bounds prefix invalidation tombstones in O(1) amortized
+// time and strictly bounded memory. Evicting the oldest tombstone advances
+// floorGen so ancient in-flight operations can never resurrect a deleted prefix.
+type prefixDeleteTracker struct {
+	maxEntries int
+	retention  time.Duration
+	floorGen   uint64
+	records    map[prefixKey]*list.Element
+	order      *list.List // front=oldest (smallest gen), back=newest (largest gen)
+}
+
+func newPrefixDeleteTracker(maxEntries int, retention time.Duration) prefixDeleteTracker {
+	if maxEntries <= 0 {
+		maxEntries = defaultPrefixDeleteEntries
+	}
+	if retention <= 0 {
+		retention = defaultPrefixDeleteRetention
+	}
+	return prefixDeleteTracker{
+		maxEntries: maxEntries,
+		retention:  retention,
+		records:    make(map[prefixKey]*list.Element),
+		order:      list.New(),
+	}
+}
+
+func (t *prefixDeleteTracker) record(pk prefixKey, gen uint64, now time.Time) {
+	if t.records == nil {
+		t.records = make(map[prefixKey]*list.Element)
+		t.order = list.New()
+	}
+	t.pruneExpired(now)
+	if el, ok := t.records[pk]; ok {
+		rec := el.Value.(*deletedPrefixRecord)
+		if gen > rec.gen {
+			rec.gen = gen
+		}
+		rec.deletedAt = now
+		t.order.MoveToBack(el)
+	} else {
+		t.records[pk] = t.order.PushBack(&deletedPrefixRecord{key: pk, gen: gen, deletedAt: now})
+	}
+	for len(t.records) > t.maxEntries {
+		front := t.order.Front()
+		rec := front.Value.(*deletedPrefixRecord)
+		t.order.Remove(front)
+		delete(t.records, rec.key)
+		if rec.gen > t.floorGen {
+			t.floorGen = rec.gen
+		}
+	}
+}
+
+func (t *prefixDeleteTracker) pruneExpired(now time.Time) {
+	if t.order == nil {
+		return
+	}
+	for front := t.order.Front(); front != nil; front = t.order.Front() {
+		rec := front.Value.(*deletedPrefixRecord)
+		if now.Sub(rec.deletedAt) <= t.retention {
+			break
+		}
+		t.order.Remove(front)
+		delete(t.records, rec.key)
+		if rec.gen > t.floorGen {
+			t.floorGen = rec.gen
+		}
+	}
+}
+
+func (t *prefixDeleteTracker) isDeleted(pk prefixKey, opGen uint64) bool {
+	if opGen <= t.floorGen {
+		return true
+	}
+	if el, ok := t.records[pk]; ok {
+		return el.Value.(*deletedPrefixRecord).gen > opGen
+	}
+	return false
+}
+
+func (t *prefixDeleteTracker) deleteGen(pk prefixKey) uint64 {
+	if el, ok := t.records[pk]; ok {
+		return el.Value.(*deletedPrefixRecord).gen
+	}
+	return t.floorGen
+}
+
+func (t *prefixDeleteTracker) len() int {
+	return len(t.records)
+}
+
+func (t *prefixDeleteTracker) reset() {
+	t.records = make(map[prefixKey]*list.Element)
+	if t.order != nil {
+		t.order.Init()
+	}
+	t.floorGen = 0
 }

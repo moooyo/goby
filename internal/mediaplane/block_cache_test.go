@@ -82,6 +82,69 @@ func (r *countingRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 
 func (r *countingRangeReaderAt) Close() error { return nil }
 
+type gatedReaderBackend struct {
+	storage.Backend
+	opening, release chan struct{}
+	closed           atomic.Int32
+}
+
+type gatedReader struct {
+	*bytes.Reader
+	owner *gatedReaderBackend
+}
+
+func (r *gatedReader) Close() error {
+	r.owner.closed.Add(1)
+	return nil
+}
+
+func (b *gatedReaderBackend) OpenReaderAt(ctx context.Context, _ string) (storage.ReaderAtCloser, int64, error) {
+	close(b.opening)
+	select {
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
+	case <-b.release:
+		return &gatedReader{bytes.NewReader([]byte{1}), b}, 1, nil
+	}
+}
+
+func TestBlockReadAheadCloseDuringLazyOpen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	b := &gatedReaderBackend{opening: make(chan struct{}), release: make(chan struct{})}
+	cache := NewBlockReadAheadCache(64<<10, 1<<20)
+	defer cache.Close()
+	r := cache.WrapLazyReaderAt(ctx, 1, 1, 1, b, "fixture")
+	done := make(chan error, 1)
+	go func() { _, err := r.ensureLazyReaderAt(ctx); done <- err }()
+	select {
+	case <-b.opening:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	close(b.release)
+	if err := <-done; err == nil || b.closed.Load() != 1 {
+		t.Fatalf("late descriptor: err=%v closes=%d", err, b.closed.Load())
+	}
+}
+
+func TestBlockReadAheadDuplicatePrefetchDoesNotConsumeWorkers(t *testing.T) {
+	const block = 64 << 10
+	cache := NewBlockReadAheadCache(block, 4*block)
+	defer cache.Close()
+	b := &countingRangeBackend{gate: make(chan struct{})}
+	for range 100 {
+		cache.PrefetchRange(t.Context(), 1, 1, 2*block, b, "fixture", 0, block)
+	}
+	cache.PrefetchRange(t.Context(), 1, 1, 2*block, b, "fixture", block, block)
+	if got := cache.prefetches.Load(); got != 2 {
+		t.Fatalf("scheduled %d prefetches for two unique blocks", got)
+	}
+}
+
 func TestBlockReadAheadCache_SingleflightAndEviction(t *testing.T) {
 	t.Parallel()
 

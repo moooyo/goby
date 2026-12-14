@@ -449,6 +449,9 @@ func (r *PGRepository) FetchSearchDocsByItemIDs(
 			return nil, nil, fmt.Errorf("catalog: scan search doc by id: %w", err)
 		}
 		found[doc.ItemID] = struct{}{}
+		if docs == nil {
+			docs = make([]search.Document, 0, min(len(itemIDs), 2000))
+		}
 		docs = append(docs, doc)
 	}
 	if err := rows.Err(); err != nil {
@@ -499,6 +502,9 @@ func (r *PGRepository) FetchSearchDocsPage(
 		}
 		if doc.ItemID > maxItemID {
 			maxItemID = doc.ItemID
+		}
+		if docs == nil {
+			docs = make([]search.Document, 0, min(limit, 2000))
 		}
 		docs = append(docs, doc)
 	}

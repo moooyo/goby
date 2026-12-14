@@ -4824,8 +4824,7 @@ func TestSchedulerCrossSessionPendingStartCoalescesInitAndSeg0(t *testing.T) {
 	defer sched.Close()
 
 	ctx := context.Background()
-	sched.poolSem <- struct{}{}
-	releaseBlocker := func() { <-sched.poolSem }
+	releaseBlocker := holdSchedulerSlot(t, sched)
 
 	baseReq := SegmentRequest{
 		AssetID:        503,
@@ -5109,8 +5108,8 @@ func TestSchedulerAcquireSlotWakesImmediatelyOnCacheFill(t *testing.T) {
 
 	ctx := context.Background()
 	// Hold the only pool slot for the entire test so queued waiters can NEVER win a slot.
-	sched.poolSem <- struct{}{}
-	defer func() { <-sched.poolSem }()
+	releaseBlocker := holdSchedulerSlot(t, sched)
+	defer releaseBlocker()
 
 	req := SegmentRequest{
 		SessionID:      6001,

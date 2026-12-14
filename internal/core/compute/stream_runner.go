@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"sync/atomic"
 	"time"
 
@@ -375,32 +376,6 @@ func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
 	s.mu.Unlock()
 }
 
-func (s *Scheduler) acquireSlot(ctx context.Context, preemptCh <-chan struct{}) (bool, error) {
-	// Fast non-blocking acquire when capacity is immediately available.
-	select {
-	case s.poolSem <- struct{}{}:
-		return true, nil
-	default:
-	}
-
-	timer := time.NewTimer(s.cfg.QueueTimeout)
-	defer timer.Stop()
-
-	select {
-	case s.poolSem <- struct{}{}:
-		return true, nil
-	case <-preemptCh:
-		return false, ErrPreempted
-	case <-ctx.Done():
-		return false, ctx.Err()
-	case <-s.baseCtx.Done():
-		return false, ErrSchedulerClosed
-	case <-timer.C:
-		s.poolBusyRejects.Add(1)
-		return false, ErrPoolBusy
-	}
-}
-
 var errBatchComplete = errors.New("compute: short batch complete")
 
 func (s *Scheduler) defaultBatchSize() int {
@@ -535,8 +510,13 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 
 		curBatch = int(st.batchSize.Load())
 		if curBatch > 0 {
-			if st.jumpStart && segIdx+1 < st.startSeg+curBatch && s.fgWaiters.Load() > 0 && s.yieldJumpLookahead(st, segIdx) {
-				return errBatchComplete
+			if segIdx+1 < st.startSeg+curBatch && s.fgWaiters.Load() > 0 {
+				if st.isPrefetch && s.yieldSpeculativeLookahead(st, segIdx, true) {
+					return errBatchComplete
+				}
+				if (st.jumpStart || st.isContinuousSeek) && s.yieldSpeculativeLookahead(st, segIdx, false) {
+					return errBatchComplete
+				}
 			}
 			if !recordedBatch && req.SessionID > 0 && !req.SeekByTime {
 				recordedBatch = true
@@ -609,10 +589,10 @@ func (s *Scheduler) runStreamCore(st *activeStream, req SegmentRequest) error {
 	return runErr
 }
 
-// A viewer may queue while the first segment of a jump is being encoded.
-// Shrink coverage atomically with subscriber admission. Never cut off a
-// requested segment, even if the requester joined from a different session.
-func (s *Scheduler) yieldJumpLookahead(st *activeStream, segIdx int) bool {
+// A foreground viewer may queue while a jump, continuous seek, or background
+// prefetch/materialization stream is encoding. Shrink coverage atomically with
+// subscriber admission so we never cut off an already-subscribed peer.
+func (s *Scheduler) yieldSpeculativeLookahead(st *activeStream, segIdx int, isBg bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.fgWaiters.Load() == 0 {
@@ -623,7 +603,15 @@ func (s *Scheduler) yieldJumpLookahead(st *activeStream, segIdx int) bool {
 	if st.hasUnemittedSubscriberLocked() {
 		return false
 	}
-	st.batchSize.Store(int32(segIdx - st.startSeg + 1))
+	st.trimmed = true
+	if st.batchSize.Load() > 0 {
+		st.batchSize.Store(int32(segIdx - st.startSeg + 1))
+	}
+	if isBg {
+		s.bgYields.Add(1)
+	} else {
+		s.seekLookaheadYields.Add(1)
+	}
 	return true
 }
 
@@ -673,10 +661,12 @@ func (s *Scheduler) finishStream(st *activeStream, runErr error) {
 	}
 	if st.holdsSlot {
 		st.holdsSlot = false
-		if owner != nil && !s.closed && owner.pendingCount > 0 && !owner.holdsSlot {
+		isBg := st.holdsBgSlot
+		st.holdsBgSlot = false
+		if owner != nil && !s.closed && owner.pendingCount > 0 && !owner.holdsSlot && !isBg && !s.shouldYieldReusedSlotLocked() {
 			owner.holdsSlot = true
 		} else {
-			<-s.poolSem
+			s.releaseSlotLocked(isBg)
 		}
 	}
 	if owner != nil {
@@ -1033,7 +1023,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		releaseSlot := func() {
 			if !slotReleased {
 				slotReleased = true
-				<-s.poolSem
+				s.releaseSlot(true)
 			}
 		}
 		defer releaseSlot()
@@ -1048,7 +1038,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		}
 
 		s.mu.Lock()
-		if s.closed || pfCtx.Err() != nil || s.sessionBatches[k] != origBT ||
+		if s.closed || pfCtx.Err() != nil || s.hasForegroundWaitersLocked() || s.sessionBatches[k] != origBT ||
 			(req.IntentRevision > 0 && s.isStaleLocalIntentLocked(req.SessionID, lane, req.IntentRevision)) ||
 			s.findCoveringPeerLocked(sKey, nextStart, nil) != nil {
 			s.mu.Unlock()
@@ -1063,6 +1053,7 @@ func (s *Scheduler) maybePrefetchNextBatch(req SegmentRequest, sKey streamIdenti
 		st := newActiveStream(s.baseCtx, req.SessionID, sKey, nextStart)
 		st.isPrefetch = true
 		st.holdsSlot = true
+		st.holdsBgSlot = true
 		slotReleased = true
 		origBT.cancels[pfID] = func() *activeStream {
 			pfCancel()
@@ -1120,23 +1111,34 @@ func cloneRequestForSegment(req SegmentRequest, targetSeg int) SegmentRequest {
 	return cp
 }
 
-// acquireSlotForSegment acquires a pool slot while waking immediately if any
-// peer fills key into segcache or starts a covering stream on sKey, avoiding
-// unnecessary slot contention and 503 rejections during high-fanout bursts.
+// acquireSlotForSegment acquires a pool slot through the weighted fair arbiter
+// while keeping the waiter's FIFO queue position across cacheNotify wakeups so
+// peers filling segcache or starting a covering stream wake waiters immediately
+// without barging or priority inversion.
 func (s *Scheduler) acquireSlotForSegment(
 	ctx context.Context,
 	preemptCh <-chan struct{},
 	sKey streamIdentity,
 	key segcache.SegmentKey,
+	cls slotClass,
 ) (cachedData []byte, peerReady bool, acquired bool, err error) {
-	select {
-	case s.poolSem <- struct{}{}:
-		return nil, false, true, nil
-	default:
+	// At a cold burst the fair queues are still empty. Give already-runnable
+	// sequential requests one turn before an isolated jump can take a slot.
+	// Never sleep, hold a slot or disturb the order of existing waiters.
+	if cls == slotClassSeek && s.fgWaiters.Load() == 0 {
+		runtime.Gosched()
 	}
-
-	s.fgWaiters.Add(1)
-	defer s.fgWaiters.Add(-1)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, false, false, ErrSchedulerClosed
+	}
+	if s.tryFastAcquireForegroundSlotLocked() {
+		s.mu.Unlock()
+		return nil, false, true, nil
+	}
+	w := s.enqueueSlotWaiterLocked(cls)
+	s.mu.Unlock()
 
 	timer := time.NewTimer(s.cfg.QueueTimeout)
 	defer timer.Stop()
@@ -1144,30 +1146,37 @@ func (s *Scheduler) acquireSlotForSegment(
 	for {
 		notifyCh := s.cacheNotifyCh()
 		if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
+			s.cancelSlotWaiter(w)
 			return data, false, false, nil
 		}
 		s.mu.RLock()
 		hasPeer := !s.closed && s.findCoveringPeerLocked(sKey, key.Index, nil) != nil
 		s.mu.RUnlock()
 		if hasPeer {
+			s.cancelSlotWaiter(w)
 			return nil, true, false, nil
 		}
 
 		select {
-		case s.poolSem <- struct{}{}:
+		case <-w.grantCh:
 			return nil, false, true, nil
 		case <-notifyCh:
 			continue
 		case <-preemptCh:
+			s.cancelSlotWaiter(w)
 			return nil, false, false, ErrPreempted
 		case <-ctx.Done():
+			s.cancelSlotWaiter(w)
 			return nil, false, false, ctx.Err()
 		case <-s.baseCtx.Done():
+			s.cancelSlotWaiter(w)
 			return nil, false, false, ErrSchedulerClosed
 		case <-timer.C:
 			if data, cerr := segcache.LocalStore(s.cache).Get(ctx, key); cerr == nil {
+				s.cancelSlotWaiter(w)
 				return data, false, false, nil
 			}
+			s.cancelSlotWaiter(w)
 			s.poolBusyRejects.Add(1)
 			return nil, false, false, ErrPoolBusy
 		}
@@ -1175,19 +1184,10 @@ func (s *Scheduler) acquireSlotForSegment(
 }
 
 func (s *Scheduler) acquirePrefetchSlot() bool {
-	if s.fgWaiters.Load() > 0 {
-		return false
-	}
-	select {
-	case s.poolSem <- struct{}{}:
-		if s.fgWaiters.Load() > 0 {
-			<-s.poolSem
-			return false
-		}
-		return true
-	default:
-		return false
-	}
+	s.mu.Lock()
+	ok := s.tryAcquirePrefetchSlotLocked()
+	s.mu.Unlock()
+	return ok
 }
 
 func (s *Scheduler) crossSessionForwardSkip() int {
@@ -1255,14 +1255,14 @@ func (s *Scheduler) clampBatchAgainstPeersLocked(sKey streamIdentity, startSeg i
 	return limit
 }
 
-// maybeReleaseSlotLocked returns the session's compute slot to poolSem only when
-// neither an active stream, an exclusive teardown stream, nor any pending
-// seek/start goroutine remains. Caller must hold s.mu.
+// maybeReleaseSlotLocked returns the session's compute slot to the fair slot
+// arbiter only when neither an active stream, an exclusive teardown stream, nor
+// any pending seek/start goroutine remains. Caller must hold s.mu.
 func (s *Scheduler) maybeReleaseSlotLocked(sess *sessionState) {
 	if sess.stream == nil && sess.teardownStream == nil && sess.pendingCount == 0 {
 		if sess.holdsSlot {
 			sess.holdsSlot = false
-			<-s.poolSem
+			s.releaseSlotLocked(false)
 		}
 		if len(sess.subs) == 0 && s.sessions[sess.laneKey] == sess {
 			delete(s.sessions, sess.laneKey)

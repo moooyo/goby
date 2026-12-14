@@ -44,8 +44,39 @@ func TestPG17PlaybackTransitions(t *testing.T) {
 			if _, err := store.AdmitPlaybackLease(ctx, req, now.Add(time.Minute)); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := store.ConfirmPlaybackPresented(ctx, req.PlaybackID, 11, 1, 1, now); err != nil {
+			owner, err := store.ConfirmPlaybackPresented(ctx, req.PlaybackID, 11, 1, 1, now)
+			if err != nil {
 				t.Fatal(err)
+			}
+			// Exercise new and existing progress rows, including a newer position
+			// in the same second that needs no lease update. Both protocols must
+			// preserve the independent favorite flag.
+			service := playstate.NewService(store, nil, playstate.Config{NodeID: "writer"})
+			for i := range 3 {
+				at := now.Add(time.Duration(i+1) * time.Millisecond)
+				if i == 1 {
+					if _, err := db.Exec(ctx, `UPDATE user_item_state SET favorite=true WHERE user_id=1 AND item_id=1`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				report := playstate.PlaybackProgressReport{PlaybackID: req.PlaybackID, AuthSessionID: 11, UserID: 1, ItemID: 1,
+					EventSeq: int64(i + 1), IntentRevision: 1, PlanRevision: 1, PositionMS: int64(1000 + i), Presented: true, State: playstate.PlaybackStatePresenting, Now: at}
+				if r := service.ReportPlaybackProgress(ctx, report); !r.Accepted || r.OwnerVersion != owner {
+					t.Fatal(r)
+				}
+				if i == 2 {
+					if err := store.RenewPlaybackLeases(ctx, []playstate.LeaseHeartbeatUpdate{{PlaybackID: req.PlaybackID,
+						State: report.State, EventSeq: report.EventSeq, IntentRevision: 1, PlanRevision: 1, ExpiresAt: now.Add(90 * time.Second)}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := service.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				st, ok, err := store.Get(ctx, 1, 1)
+				if err != nil || !ok || st.PositionMS != report.PositionMS || st.ResumeOwnerVersion != owner || st.Favorite != (i > 0) || st.PlayCount != 0 {
+					t.Fatalf("progress %d: %+v %v", i, st, err)
+				}
 			}
 			renew := func(u playstate.LeaseHeartbeatUpdate) {
 				t.Helper()

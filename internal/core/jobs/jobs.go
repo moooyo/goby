@@ -122,8 +122,11 @@ type Handler func(ctx context.Context, job Job) error
 
 // RunnerConfig controls the event-driven homogeneous background job runner.
 type RunnerConfig struct {
-	NodeID              string
-	Concurrency         int
+	NodeID      string
+	Concurrency int
+	// PlaybackPressure is sampled before claiming work, never while holding
+	// a queue lease. Under contention let one job make forward progress.
+	PlaybackPressure    func() bool
 	LeaseDuration       time.Duration
 	FallbackInterval    time.Duration // Long safety fallback only; primary wake is bus.TopicJobsWakeup.
 	MaintenanceInterval time.Duration // Interval for the single maintenance loop; defaults to FallbackInterval.
@@ -142,9 +145,10 @@ type Runner struct {
 	mu       sync.RWMutex
 	handlers map[string]Handler
 
-	wakeup chan struct{}
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	claiming atomic.Int32 // workers in ClaimNext or executing a job
+	wakeup   chan struct{}
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 }
 
 // NewRunner constructs a distributed job runner for a homogeneous goby node.
@@ -420,6 +424,17 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 	}
 }
 
+func (r *Runner) reserveClaim() bool {
+	if r.claiming.CompareAndSwap(0, 1) {
+		return true
+	}
+	if r.cfg.PlaybackPressure != nil && r.cfg.PlaybackPressure() {
+		return false
+	}
+	r.claiming.Add(1)
+	return true
+}
+
 func (r *Runner) workerLoop(ctx context.Context, workerID string) {
 	defer r.wg.Done()
 	timer := time.NewTimer(r.cfg.FallbackInterval)
@@ -428,6 +443,19 @@ func (r *Runner) workerLoop(ctx context.Context, workerID string) {
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+		// Count the claim itself so simultaneous wakeups cannot all see an
+		// idle runner. Never cancel an existing job or hold a lease to wait.
+		if !r.reserveClaim() {
+			// Ignore further wakeups while yielding. The active worker drains
+			// the queue; retry even if no new enqueue arrives after recovery.
+			timer.Reset(250 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				continue
+			}
 		}
 		kinds := r.registeredKinds()
 		if len(kinds) > 0 {
@@ -440,9 +468,11 @@ func (r *Runner) workerLoop(ctx context.Context, workerID string) {
 				// Cascade-wake another idle worker in case more jobs are queued.
 				r.signalLocalN(1)
 				r.executeOne(ctx, workerID, *job)
+				r.claiming.Add(-1)
 				continue
 			}
 		}
+		r.claiming.Add(-1)
 
 		if !timer.Stop() {
 			select {

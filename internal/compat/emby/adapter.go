@@ -617,7 +617,9 @@ func canonicalizeEmbyPath(embyMux, mediaPlaneHandler http.Handler) http.Handler 
 			embyMux.ServeHTTP(w, r)
 			return
 		}
-		r2 := r.Clone(r.Context())
+		// Routing only rewrites the URL. Share the read-only headers and
+		// body instead of cloning the whole request on every media range.
+		r2 := r.WithContext(r.Context())
 		u := *r.URL
 		u.Path = canon
 		u.RawPath = ""

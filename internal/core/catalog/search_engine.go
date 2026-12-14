@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1587,7 +1588,9 @@ func (sy *SearchSyncer) catchUpSearch(ctx context.Context) (applied int, batch C
 		}
 	}
 
-	// Incremental drain of search_outbox strictly behind pg_snapshot_xmin().
+	// A page bounds outbox rows, not document IDs. Keep hot keys across
+	// pages until the next library barrier, distinct-ID limit or final drain.
+	pendingItems := make(map[int64]int16)
 	for {
 		entries, maxCursor, ferr := sy.store.FetchSearchOutboxAfterCursor(ctx, curCursor, sy.batchSize)
 		if ferr != nil {
@@ -1600,21 +1603,23 @@ func (sy *SearchSyncer) catchUpSearch(ctx context.Context) (applied int, batch C
 		for _, e := range entries {
 			acc.recordEntry(e)
 		}
-		batchDirty, batchLongCommit, aerr := sy.applyOutboxBatch(ctx, eng, entries)
-		if aerr != nil {
-			return failSearch(aerr)
+		changed, longCommit, err := sy.applyOutboxBatch(ctx, eng, pendingItems, entries)
+		if err != nil {
+			return failSearch(err)
 		}
-		if batchDirty {
-			dirty = true
-		}
-		if batchLongCommit {
-			needsLongCommit = true
-		}
+		dirty = dirty || changed
+		needsLongCommit = needsLongCommit || longCommit
 		applied += len(entries)
 		curCursor = maxCursor
 		if len(entries) < sy.batchSize {
 			break
 		}
+	}
+	if len(pendingItems) > 0 {
+		if err := sy.flushSearchItems(ctx, eng, pendingItems); err != nil {
+			return failSearch(err)
+		}
+		dirty = true
 	}
 
 	if dirty {
@@ -1743,62 +1748,75 @@ func (sy *SearchSyncer) CatchUp(ctx context.Context) (applied int, err error) {
 	return applied, nil
 }
 
-func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, eng SearchEngine, entries []SearchOutboxEntry) (dirty bool, longCommit bool, err error) {
-	pendingItems := make(map[int64]int16)
+func (sy *SearchSyncer) flushSearchItems(ctx context.Context, eng SearchEngine, pendingItems map[int64]int16) error {
+	var upsertIDs, deleteIDs []int64
+	for id, op := range pendingItems {
+		if id <= 0 {
+			continue
+		}
+		if op == SearchOutboxOpDeleteItem {
+			deleteIDs = append(deleteIDs, id)
+		} else {
+			upsertIDs = append(upsertIDs, id)
+		}
+	}
+	clear(pendingItems)
 
+	if len(upsertIDs) > 0 {
+		slices.Sort(upsertIDs)
+		docs, missingIDs, err := sy.store.FetchSearchDocsByItemIDs(ctx, upsertIDs)
+		if err != nil {
+			return err
+		}
+		if len(missingIDs) > 0 {
+			deleteIDs = append(deleteIDs, missingIDs...)
+		}
+		if len(docs) > 0 {
+			if err := eng.UpsertBatch(ctx, docs, false); err != nil {
+				return err
+			}
+			sy.mu.Lock()
+			for i := range docs {
+				if id := docs[i].LibraryID; id > 0 {
+					sy.knownLibs[id] = struct{}{}
+				}
+			}
+			sy.mu.Unlock()
+		}
+	}
+	if len(deleteIDs) > 0 {
+		slices.Sort(deleteIDs)
+		if err := eng.DeleteItems(ctx, deleteIDs, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, eng SearchEngine, pendingItems map[int64]int16, entries []SearchOutboxEntry) (dirty bool, longCommit bool, err error) {
 	flushItems := func() error {
 		if len(pendingItems) == 0 {
 			return nil
 		}
-		var upsertIDs, deleteIDs []int64
-		for id, op := range pendingItems {
-			if id <= 0 {
-				continue
-			}
-			if op == SearchOutboxOpDeleteItem {
-				deleteIDs = append(deleteIDs, id)
-			} else {
-				upsertIDs = append(upsertIDs, id)
-			}
-		}
-		clear(pendingItems)
-
-		if len(upsertIDs) > 0 {
-			sort.Slice(upsertIDs, func(i, j int) bool { return upsertIDs[i] < upsertIDs[j] })
-			docs, missingIDs, err := sy.store.FetchSearchDocsByItemIDs(ctx, upsertIDs)
-			if err != nil {
-				return err
-			}
-			if len(missingIDs) > 0 {
-				deleteIDs = append(deleteIDs, missingIDs...)
-			}
-			if len(docs) > 0 {
-				if err := eng.UpsertBatch(ctx, docs, false); err != nil {
-					return err
-				}
-				for i := range docs {
-					sy.recordKnownLibs(docs[i].LibraryID)
-				}
-				dirty = true
-			}
-		}
-		if len(deleteIDs) > 0 {
-			sort.Slice(deleteIDs, func(i, j int) bool { return deleteIDs[i] < deleteIDs[j] })
-			if err := eng.DeleteItems(ctx, deleteIDs, false); err != nil {
-				return err
-			}
-			dirty = true
-		}
-		return nil
+		dirty = true
+		return sy.flushSearchItems(ctx, eng, pendingItems)
 	}
 
 	for _, e := range entries {
 		switch e.Op {
 		case SearchOutboxOpUpsertItem, SearchOutboxOpDeleteItem:
 			for _, id := range e.ItemIDs {
-				if id > 0 {
-					pendingItems[id] = e.Op
+				if id <= 0 {
+					continue
 				}
+				if len(pendingItems) >= sy.batchSize {
+					if _, exists := pendingItems[id]; !exists {
+						if err := flushItems(); err != nil {
+							return dirty, longCommit, err
+						}
+					}
+				}
+				pendingItems[id] = e.Op
 			}
 		case SearchOutboxOpDeleteLibrary:
 			if err := flushItems(); err != nil {
@@ -1845,9 +1863,6 @@ func (sy *SearchSyncer) applyOutboxBatch(ctx context.Context, eng SearchEngine, 
 		}
 	}
 
-	if err := flushItems(); err != nil {
-		return dirty, longCommit, err
-	}
 	return dirty, longCommit, nil
 }
 
